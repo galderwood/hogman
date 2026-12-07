@@ -127,9 +127,17 @@ jobs:
 
           # Refuse downgrade via promote: candidate prerelease must be strictly
           # newer (by publishedAt) than the current promoted `latest` release.
-          cur_latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName,publishedAt)" \
-            || { echo "promote: could not fetch current latest release in $GITHUB_REPOSITORY" >&2; exit 1; }
-          python3 -c '
+          # Fail closed if the release list query fails; only allow missing `latest`
+          # when the repository explicitly has zero non-draft, non-prerelease releases
+          # (initial repository bootstrap).
+          non_pre_count="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq 'length')" \
+            || { echo "promote: could not list promoted releases in $GITHUB_REPOSITORY" >&2; exit 1; }
+          if [ "$non_pre_count" = "0" ]; then
+            echo "promote: no existing promoted release in $GITHUB_REPOSITORY — allowing initial bootstrap promotion of $tag"
+          else
+            cur_latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName,publishedAt)" \
+              || { echo "promote: could not fetch current latest release in $GITHUB_REPOSITORY" >&2; exit 1; }
+            python3 -c '
           import json, sys
           from datetime import datetime
           cand_tag, cand_pub = sys.argv[1:3]
@@ -144,6 +152,7 @@ jobs:
               sys.exit(f"promote: refusing downgrade — {cand_tag} ({cand_pub}) is not newer than current latest {lat_tag} ({lat_pub})")
           print(f"verified {cand_tag} ({cand_pub}) is newer than current latest {lat_tag} ({lat_pub})")
           ' "$tag" "$published_at_before" <<<"$cur_latest"
+          fi
 
           work="$RUNNER_TEMP/promote-verify"
           rm -rf "$work"

@@ -1,0 +1,350 @@
+# Offline Docker Compose stack for testing registrar ACME home-certificate
+# issuance, live in-memory SIGHUP renewal on embedded tsnet, mesh /api/acme/*
+# WireGuard-authenticated authorization + caps, and primary->fallback EAB
+# failover using the test-only DNS-01 stub (core/test/testdns), real Headscale,
+# real embedded-tsnet registrar, Pebble, and a minimal Caddy mock429 responder.
+
+services:
+  challenge-dns:
+    image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+    command: ["/cdns/challenge-dns", "serve"]
+    environment:
+      CDNS_LISTEN: "0.0.0.0:53"
+      CDNS_PENS_ZONE: "${ACME_PENS_ZONE:-pens.hogman.network}"
+      CDNS_GATE_NAME: "_acme-challenge.gate.hogman.test"
+      CDNS_STATE: "/cdns/state.json"
+      CDNS_API_SOCK: "/run/hogman-acme/api.sock"
+      CDNS_API_GID: "65532"
+      CDNS_ADMIN_SOCK: "/cdns/admin.sock"
+      CDNS_HOURLY_CAP: "10"
+      CDNS_WEEKLY_CAP: "10"
+      CDNS_TEST_EAB_FILE: "/cdns/test-eab.json"
+      CDNS_GTS_CONTACT: "ops@example.com"
+    volumes:
+      - "${ACME_WORKDIR:?}/cdns:/cdns"
+      - "${ACME_WORKDIR:?}/sock:/run/hogman-acme"
+    ports:
+      - "127.0.0.1:${ACME_DNS_PORT:-18054}:53/udp"
+      - "127.0.0.1:${ACME_DNS_PORT:-18054}:53/tcp"
+    networks: [acme]
+
+  # Authoritative DNS server with zero credentials/records used solely by
+  # pebble-baddns in Test 4a so DNS-01 validation receives clean NOERROR/NODATA
+  # failures while registrar writes TXT records to challenge-dns.
+  empty-dns:
+    image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+    command: ["/cdns/challenge-dns", "serve"]
+    environment:
+      CDNS_LISTEN: "0.0.0.0:53"
+      CDNS_PENS_ZONE: "${ACME_PENS_ZONE:-pens.hogman.network}"
+      CDNS_GATE_NAME: "_acme-challenge.gate.hogman.test"
+      CDNS_STATE: "/empty-cdns/state.json"
+      CDNS_API_SOCK: "/empty-cdns/api.sock"
+      CDNS_API_GID: "65532"
+      CDNS_ADMIN_SOCK: "/empty-cdns/admin.sock"
+    volumes:
+      - "${ACME_WORKDIR:?}/cdns/challenge-dns:/cdns/challenge-dns:ro"
+      - "${ACME_WORKDIR:?}/empty-cdns:/empty-cdns"
+    networks: [acme]
+
+  pebble1:
+    image: ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+    command:
+      - "-config=/config/pebble1.json"
+      - "-dnsserver=challenge-dns:53"
+      - "-strict"
+    environment:
+      PEBBLE_VA_NOSLEEP: "1"
+      PEBBLE_WFE_NONCEREJECT: "0"
+    volumes:
+      - "${ACME_WORKDIR:?}/config/pebble1.json:/config/pebble1.json:ro"
+      - "${ACME_WORKDIR:?}/certs:/certs:ro"
+    ports:
+      - "127.0.0.1:${ACME_PEBBLE1_DIR_PORT:-14001}:14000"
+      - "127.0.0.1:${ACME_PEBBLE1_MGMT_PORT:-15001}:15000"
+    depends_on: [challenge-dns]
+    networks: [acme]
+
+  pebble2:
+    image: ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+    command:
+      - "-config=/config/pebble2.json"
+      - "-dnsserver=challenge-dns:53"
+      - "-strict"
+    environment:
+      PEBBLE_VA_NOSLEEP: "1"
+      PEBBLE_WFE_NONCEREJECT: "0"
+    volumes:
+      - "${ACME_WORKDIR:?}/config/pebble2.json:/config/pebble2.json:ro"
+      - "${ACME_WORKDIR:?}/certs:/certs:ro"
+    ports:
+      - "127.0.0.1:${ACME_PEBBLE2_DIR_PORT:-14002}:14000"
+      - "127.0.0.1:${ACME_PEBBLE2_MGMT_PORT:-15002}:15000"
+    depends_on: [challenge-dns]
+    networks: [acme]
+
+  pebble-baddns:
+    image: ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+    command:
+      - "-config=/config/pebble1.json"
+      - "-dnsserver=empty-dns:53"
+      - "-strict"
+    environment:
+      PEBBLE_VA_NOSLEEP: "1"
+      PEBBLE_WFE_NONCEREJECT: "0"
+    volumes:
+      - "${ACME_WORKDIR:?}/config/pebble1.json:/config/pebble1.json:ro"
+      - "${ACME_WORKDIR:?}/certs:/certs:ro"
+    ports:
+      - "127.0.0.1:${ACME_PEBBLE_BADDNS_DIR_PORT:-14003}:14000"
+    depends_on: [empty-dns]
+    networks: [acme]
+
+  mock429:
+    image: caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
+    user: "65532:65532"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      XDG_CONFIG_HOME: "/tmp/caddy-config"
+      XDG_DATA_HOME: "/tmp/caddy-data"
+    volumes:
+      - "${ACME_WORKDIR:?}/config/mock429.Caddyfile:/etc/caddy/Caddyfile:ro"
+      - "${ACME_WORKDIR:?}/certs:/certs:ro"
+    ports:
+      - "127.0.0.1:${ACME_MOCK429_PORT:-14004}:14000"
+    networks: [acme]
+
+  headscale:
+    image: headscale/headscale:0.29.8@sha256:f549a444481d7ab0ad8b506a7ee43cadb00001a20fbaec34b56f8ccb136735e0
+    user: "65532:65532"
+    command: serve
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /var/run/headscale:uid=65532,gid=65532,mode=0700
+      - /tmp:uid=65532,gid=65532,mode=0700
+    volumes:
+      - "${ACME_WORKDIR:?}/data/headscale/config:/etc/headscale:ro"
+      - "${ACME_WORKDIR:?}/data/headscale/lib:/var/lib/headscale"
+    healthcheck:
+      test: ["CMD", "headscale", "health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [acme]
+
+  edge:
+    image: caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
+    user: "65532:65532"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=80
+    environment:
+      PUBLIC_HOST: "${ACME_PUBLIC_HOST:-gate.hogman.test}"
+      XDG_CONFIG_HOME: "/tmp/caddy-config"
+    volumes:
+      - "${ACME_WORKDIR:?}/config/edge.Caddyfile:/etc/caddy/Caddyfile:ro"
+      - "${ACME_WORKDIR:?}/data/edge:/data"
+    depends_on:
+      headscale: { condition: service_healthy }
+    networks:
+      acme:
+        aliases: ["${ACME_PUBLIC_HOST:-gate.hogman.test}"]
+
+  registrar:
+    build:
+      context: ${REGISTRAR_BUILD_CONTEXT:-..}
+      dockerfile: ${REGISTRAR_DOCKERFILE:-registrar/Dockerfile}
+    image: hogman/registrar:dev
+    user: "65532:65532"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      ZONE: "${ACME_ZONE:?}"
+      PUBLIC_HOST: "${ACME_PUBLIC_HOST:-gate.hogman.test}"
+      TEST_MODE: "true"
+      HEADSCALE_URL: "http://headscale:8080"
+      HEADSCALE_API_KEY_FILE: "/secrets/headscale_api_key"
+      TSNET_STATE_DIR: "/var/lib/registrar/tsnet"
+      TSNET_CONTROL_URL: "https://${ACME_PUBLIC_HOST:-gate.hogman.test}"
+      TSNET_HOSTNAME: "core"
+      TSNET_AUTH_KEY_FILE: "/var/lib/registrar/tsnet/.authkey"
+      TSNET_CA_FILE: "/edge-trust/root.crt"
+      PORTAL_DIR: "/srv/portal"
+      JOIN_PAGE_DIR: "/srv/join-page"
+      CHALLENGE_DNS_URL: "unix:///run/hogman-acme/api.sock"
+      CHALLENGE_DNS_TOKEN_FILE: "/secrets/challenge_dns_token"
+      SYNC_INTERVAL: "1s"
+      HOME_TLS_DIR: "/home-tls"
+      ACME_STORAGE_DIR: "/var/lib/registrar/acme"
+      ACME_CA_URL: "${ACME_CA_URL:-https://pebble1:14000/dir}"
+      ACME_FALLBACK_CA_URL: "${ACME_FALLBACK_CA_URL:-}"
+      ACME_CA_ROOT: "/certs/ca.crt"
+      ACME_RESOLVERS: "challenge-dns:53"
+      ACME_PROPAGATION_DELAY: "${ACME_PROPAGATION_DELAY:-100ms}"
+      ACME_PROPAGATION_TIMEOUT: "${ACME_PROPAGATION_TIMEOUT:-10s}"
+    volumes:
+      - "${ACME_WORKDIR:?}/data/registrar:/var/lib/registrar"
+      - "${ACME_WORKDIR:?}/data/home-tls:/home-tls"
+      - "${ACME_WORKDIR:?}/data/edge-trust:/edge-trust:ro"
+      - "../portal:/srv/portal:ro"
+      - "../join-page:/srv/join-page:ro"
+      - "${ACME_WORKDIR:?}/secrets:/secrets:ro"
+      - "${ACME_WORKDIR:?}/sock:/run/hogman-acme:ro"
+      - "${ACME_WORKDIR:?}/certs:/certs:ro"
+    healthcheck:
+      test: ["CMD", "registrar", "health"]
+      interval: 1s
+      timeout: 5s
+      retries: 90
+    depends_on:
+      headscale: { condition: service_healthy }
+      edge: { condition: service_started }
+      challenge-dns: { condition: service_started }
+      pebble1: { condition: service_started }
+      pebble2: { condition: service_started }
+    networks: [acme]
+
+  alice-laptop:
+    image: tailscale/tailscale:v1.106.3@sha256:c5566a976f36ba480daa74c8cb059eba6004e902c9998c08ab876a643ce050b4
+    hostname: alice-laptop
+    cap_add: [NET_ADMIN, NET_RAW]
+    devices: [/dev/net/tun:/dev/net/tun]
+    profiles: [clients]
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+      TS_ACCEPT_DNS: "true"
+      TS_EXTRA_ARGS: "--login-server=https://${ACME_PUBLIC_HOST:-gate.hogman.test}"
+      TS_AUTHKEY: "${ALICE_LAPTOP_KEY:-}"
+      TS_HOSTNAME: alice-laptop
+      SSL_CERT_FILE: /edge-trust/root.crt
+    volumes:
+      - "${ACME_WORKDIR:?}/data/edge-trust:/edge-trust:ro"
+    networks: [acme]
+
+  alice-laptop-tools:
+    image: nicolaka/netshoot:v0.14@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
+    init: true
+    profiles: [clients]
+    network_mode: service:alice-laptop
+    command: ["sleep", "infinity"]
+    volumes:
+      - "${ACME_WORKDIR:?}:/work:ro"
+
+  alice-srv1:
+    image: tailscale/tailscale:v1.106.3@sha256:c5566a976f36ba480daa74c8cb059eba6004e902c9998c08ab876a643ce050b4
+    hostname: alice-srv1
+    cap_add: [NET_ADMIN, NET_RAW]
+    devices: [/dev/net/tun:/dev/net/tun]
+    profiles: [clients]
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+      TS_ACCEPT_DNS: "true"
+      TS_EXTRA_ARGS: "--login-server=https://${ACME_PUBLIC_HOST:-gate.hogman.test}"
+      TS_AUTHKEY: "${ALICE_SRV1_KEY:-}"
+      TS_HOSTNAME: alice-srv1
+      SSL_CERT_FILE: /edge-trust/root.crt
+    volumes:
+      - "${ACME_WORKDIR:?}/data/edge-trust:/edge-trust:ro"
+    networks: [acme]
+
+  alice-srv1-tools:
+    image: nicolaka/netshoot:v0.14@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
+    init: true
+    profiles: [clients]
+    network_mode: service:alice-srv1
+    command: ["sleep", "infinity"]
+    volumes:
+      - "${ACME_WORKDIR:?}:/work:ro"
+
+  alice-srv2:
+    image: tailscale/tailscale:v1.106.3@sha256:c5566a976f36ba480daa74c8cb059eba6004e902c9998c08ab876a643ce050b4
+    hostname: alice-srv2
+    cap_add: [NET_ADMIN, NET_RAW]
+    devices: [/dev/net/tun:/dev/net/tun]
+    profiles: [clients]
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+      TS_ACCEPT_DNS: "true"
+      TS_EXTRA_ARGS: "--login-server=https://${ACME_PUBLIC_HOST:-gate.hogman.test}"
+      TS_AUTHKEY: "${ALICE_SRV2_KEY:-}"
+      TS_HOSTNAME: alice-srv2
+      SSL_CERT_FILE: /edge-trust/root.crt
+    volumes:
+      - "${ACME_WORKDIR:?}/data/edge-trust:/edge-trust:ro"
+    networks: [acme]
+
+  alice-srv2-tools:
+    image: nicolaka/netshoot:v0.14@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
+    init: true
+    profiles: [clients]
+    network_mode: service:alice-srv2
+    command: ["sleep", "infinity"]
+    volumes:
+      - "${ACME_WORKDIR:?}:/work:ro"
+
+  bob-srv1:
+    image: tailscale/tailscale:v1.106.3@sha256:c5566a976f36ba480daa74c8cb059eba6004e902c9998c08ab876a643ce050b4
+    hostname: bob-srv1
+    cap_add: [NET_ADMIN, NET_RAW]
+    devices: [/dev/net/tun:/dev/net/tun]
+    profiles: [clients]
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+      TS_ACCEPT_DNS: "true"
+      TS_EXTRA_ARGS: "--login-server=https://${ACME_PUBLIC_HOST:-gate.hogman.test}"
+      TS_AUTHKEY: "${BOB_SRV1_KEY:-}"
+      TS_HOSTNAME: bob-srv1
+      SSL_CERT_FILE: /edge-trust/root.crt
+    volumes:
+      - "${ACME_WORKDIR:?}/data/edge-trust:/edge-trust:ro"
+    networks: [acme]
+
+  bob-srv1-tools:
+    image: nicolaka/netshoot:v0.14@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
+    init: true
+    profiles: [clients]
+    network_mode: service:bob-srv1
+    command: ["sleep", "infinity"]
+    volumes:
+      - "${ACME_WORKDIR:?}:/work:ro"
+
+  join-e2e:
+    build:
+      context: ..
+      dockerfile: join/Dockerfile.e2e
+    image: hogman/join-e2e:test
+    profiles: [join-e2e]
+    network_mode: service:alice-srv1
+    environment:
+      HOGMAN_PEBBLE_E2E: "1"
+      ACME_ZONE: "${ACME_ZONE:?}"
+      ACME_HOME_CA_ROOT: "/work/pebble1-root.crt"
+      ACME_PEBBLE1_CA_URL: "https://pebble1:14000/dir"
+      ACME_PEBBLE2_CA_URL: "https://pebble2:14000/dir"
+      ACME_MOCK429_CA_URL: "https://mock429:14000/dir"
+      ACME_CA_ROOT: "/certs/ca.crt"
+      ACME_PEBBLE1_ROOT: "/work/pebble1-root.crt"
+      ACME_PEBBLE2_ROOT: "/work/pebble2-root.crt"
+      ACME_RESOLVER: "challenge-dns:53"
+      ACME_STATE_JSON: "/cdns/state.json"
+    volumes:
+      - "${ACME_WORKDIR:?}/certs:/certs:ro"
+      - "${ACME_WORKDIR:?}:/work:ro"
+      - "${ACME_WORKDIR:?}/cdns:/cdns:ro"
+
+networks:
+  acme:

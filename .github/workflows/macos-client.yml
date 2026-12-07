@@ -1,0 +1,64 @@
+# Non-blocking macOS client test suite: exercises Darwin-only code paths
+# (LaunchAgent plists via plutil -lint, read-only networksetup system proxy check,
+# real /bin/zsh execution of start.sh + commands.js, lsof TCP listener audit,
+# /status HMAC gate, and zero-sudo guard) on a real macOS runner.
+name: macos-client
+
+on:
+  schedule:
+    - cron: "23 8 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "core/go.mod"
+      - "core/go.sum"
+      - "core/build-tags-allowlist.txt"
+      - "core/internal/**"
+      - "core/join/**"
+      - "core/join-page/**"
+      - "core/test/macos-client.sh"
+      - "core/test/zsh-commands.sh"
+      - ".github/workflows/macos-client.yml"
+  pull_request:
+    paths:
+      - "core/go.mod"
+      - "core/go.sum"
+      - "core/build-tags-allowlist.txt"
+      - "core/internal/**"
+      - "core/join/**"
+      - "core/join-page/**"
+      - "core/test/macos-client.sh"
+      - "core/test/zsh-commands.sh"
+      - ".github/workflows/macos-client.yml"
+
+concurrency:
+  group: macos-client-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  macos-client:
+    name: macOS client (Darwin go test, zsh start.sh, plutil, lsof)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: core/go.mod
+          cache: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/Library/Caches/go-build
+          key: go-mac-v3-ts_omit-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('core/go.mod', 'core/go.sum', 'core/join/build-tags.txt') }}
+          restore-keys: |
+            go-mac-v3-ts_omit-${{ runner.os }}-${{ runner.arch }}-
+      - name: Run macOS client suite
+        run: core/test/macos-client.sh

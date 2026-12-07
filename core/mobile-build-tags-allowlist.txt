@@ -1,0 +1,23 @@
+# Allowlist of tailscale.com/feature/featuretags features kept in Hogman
+# Mobile's shared Go core (core/join/mobile/cabi).
+#
+# Mobile uses direct kernel TUN (Android VpnService / iOS NEPacketTunnelProvider)
+# instead of gVisor netstack, and never runs ACME, tsnet serve, or desktop
+# LocalAPI unix sockets — keeping binary size and iOS 50 MiB NE RSS minimal.
+#
+# Security & review rules:
+#   - Every transitive dependency of a kept feature must also be listed here.
+#   - Never allow `peerapiserver` or `logtail`.
+#   - Never remove `bakedroots` (embedded CA fallback roots).
+#
+# Regenerate checked-in mobile/build-tags.txt after editing:
+#   (cd core && go run ./join/cmd/gen-build-tags)
+
+bakedroots       # Embedded Let's Encrypt CA x509 fallback roots (trust guard)
+cachenetmap      # Disk netmap cache for faster reconnects across restarts
+dns              # tailscale.com/net/dns noop manager used by wgengine
+dnsresolvecache  # Persist resolved control-server IPs for degraded-DNS boots
+health           # Health tracker used by wgengine/ipnlocal
+ipnbus           # IPN event notifications watched by mobile Controller
+nattraversal     # STUN, disco hole punching, and UDP peer relay (needs udptransport)
+udptransport     # Direct WireGuard UDP peer transport (without it, all traffic uses DERP)

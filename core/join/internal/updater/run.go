@@ -1,0 +1,651 @@
+package updater
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/galderwood/hogman/core/internal/clierr"
+	"github.com/galderwood/hogman/core/join/internal/agent"
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
+	"github.com/galderwood/hogman/core/join/internal/nativehost"
+	"github.com/galderwood/hogman/core/join/internal/penapi"
+	"github.com/galderwood/hogman/core/join/internal/platform"
+	"github.com/galderwood/hogman/core/join/internal/state"
+	"github.com/galderwood/hogman/core/join/internal/ui"
+)
+
+const Usage = `hogman update: update hogman from GitHub Releases (or a pen's server)
+
+usage:
+  hogman update ['<link|host>']
+
+By default, resolves the latest immutable release on GitHub
+(galderwood/hogman), verifies the matching binary against
+hogman-SHA256SUMS over HTTPS, updates this computer's joined pen agents
+(restarting them if running), and updates cached share and browser-host
+binaries. Works even when this computer is not on any pen yet.
+
+Pass a pen's host/link or --pen ZONE to update from a pen's server instead
+(for firewalled networks or private test pens).
+
+options:
+  --pen ZONE        update from one specific pen's server instead of GitHub Releases
+  --dry-run         check checksums and show what would change without modifying files
+  --no-service      keep restarted agents in the background rather than a login item
+  --control-ca FILE extra certificate to trust for a custom server
+`
+
+func Run(args []string, o Options, u *ui.UI) error {
+	if len(args) > 1 {
+		return clierr.Errorf("usage: hogman update [--pen ZONE] [--dry-run] ['<link|host>']")
+	}
+	binName, err := PlatformBinaryName(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return err
+	}
+	selfPath, err := fsutil.ResolvedExePath()
+	if err != nil {
+		return err
+	}
+
+	configBase := state.ConfigBase()
+	plan, err := ResolvePlan(args, o.Pen, configBase, state.SharesBase())
+	if err != nil {
+		return err
+	}
+
+	binURL, wantHex, upToDate, err := fetchUpdateTarget(plan, binName, o, u)
+	if err != nil {
+		return err
+	}
+	if upToDate {
+		statuses := probePlanWithSpinner(plan, o, u)
+		verLabel := strings.TrimPrefix(strings.TrimSpace(o.CurrentVersion), "v")
+		reportUpToDate(plan, statuses, configBase, verLabel, o, u)
+		return nil
+	}
+
+	st := assessUpdateState(plan, configBase, selfPath, wantHex)
+	if st.selfNeedsUpdate && st.pkgManaged && !o.DryRun {
+		return clierr.Errorf("%s is managed by %s — upgrade with: %s\n"+
+			"  (after upgrading, run '%s update' if any background agents need syncing)",
+			selfPath, st.pkgMgr, st.pkgUpgradeCmd, o.binaryName())
+	}
+
+	statuses := probePlanWithSpinner(plan, o, u)
+
+	if !st.anyUpdate() {
+		reportUpToDate(plan, statuses, configBase, wantHex, o, u)
+		return nil
+	}
+
+	if o.DryRun {
+		printDryRun(plan, &st, statuses, selfPath, wantHex, o, u)
+		return nil
+	}
+
+	if err := stageUpdatedBinaries(plan, &st, configBase, selfPath, binName, binURL, wantHex, o, u); err != nil {
+		return err
+	}
+	if err := migrateTargets(plan, &st, statuses, configBase, selfPath, wantHex, o, u); err != nil {
+		return err
+	}
+
+	if verLine := QueryBinaryVersionLine(selfPath); verLine != "" {
+		u.Say("\n✓ Updated %s (SHA-256 %s).", verLine, wantHex)
+	} else {
+		u.Say("\n✓ Updated hogman (SHA-256 %s).", wantHex)
+	}
+	WarnMissingSystemProxyServices(state.LoadInstalledPenConfigs(configBase), u)
+	return nil
+}
+
+func probePlanWithSpinner(plan *Plan, o Options, u *ui.UI) map[string]penapi.PenStatus {
+	var probeSpin *ui.Spinner
+	if len(plan.Pens) > 0 || len(plan.Shares) > 0 {
+		probeSpin = u.Spin("Checking installed pens")
+	}
+	statuses := ProbePlanStatuses(plan, o, o.ProbeStatus)
+	probeSpin.Stop()
+	return statuses
+}
+
+func reportUpToDate(plan *Plan, statuses map[string]penapi.PenStatus, configBase, label string, o Options, u *ui.UI) {
+	u.Say("\n✓ %s is already up to date (%s).", o.binaryName(), label)
+	ReportNonActivePenStatuses(plan, statuses, o, u)
+	for i := range plan.Pens {
+		p := &plan.Pens[i]
+		if p.Cfg == nil || AgentRunning(p.Dir, p.Cfg) {
+			continue
+		}
+		if stVal, ok := statuses[p.Zone]; ok && stVal.Kind != penapi.PenStatusActive {
+			continue
+		}
+		u.Note("%s: stopped — run '%s start %s' to start it", p.Zone, o.binaryName(), p.Zone)
+	}
+	if !o.DryRun {
+		WarnMissingSystemProxyServices(state.LoadInstalledPenConfigs(configBase), u)
+	}
+}
+
+func fetchUpdateTarget(plan *Plan, binName string, o Options, u *ui.UI) (binURL, wantHex string, upToDate bool, err error) {
+	metaClient, err := HTTPClient(o.ControlCA, plan.ControlCA, plan.Host, 30*time.Second)
+	if err != nil {
+		return "", "", false, err
+	}
+	var sumsURL string
+	if plan.FromRelease {
+		u.Step("Checking GitHub Releases for updates (%s)", binName)
+		sp := u.Spin("Checking GitHub Releases")
+		ver, tag, dlBase, err := FetchLatestReleaseTag(metaClient, plan.ReleaseBase)
+		sp.Stop()
+		if err != nil {
+			return "", "", false, err
+		}
+		u.Note("latest release: %s (%s)", ver, tag)
+		// Compare versions before fetching or verifying release manifests so
+		// running a prerelease or newer build prints "already up to date" and
+		// exits 0 without touching installed binaries, even when GitHub's latest
+		// release is older and unsigned, while still refusing unsigned newer releases.
+		if cmp, ok := CompareReleaseVersions(o.CurrentVersion, ver); ok && cmp >= 0 {
+			if cmp > 0 {
+				u.Note("installed version (%s) is newer than latest release (%s)", strings.TrimPrefix(strings.TrimSpace(o.CurrentVersion), "v"), ver)
+			}
+			return "", "", true, nil
+		}
+		sumsURL = dlBase + "/hogman-SHA256SUMS"
+		binURL = dlBase + "/" + binName
+	} else {
+		u.Step("Checking %s for updates (%s)", plan.Host, binName)
+		sumsURL = plan.BaseURL + "/join/dl/SHA256SUMS"
+		binURL = plan.BaseURL + "/join/dl/" + binName
+	}
+	sumsSpin := u.Spin("Fetching checksums")
+	wantHex, err = FetchExpectedSHA256URL(metaClient, sumsURL, binName)
+	sumsSpin.Stop()
+	if err != nil {
+		return "", "", false, err
+	}
+	u.Note("expected SHA-256: %s", wantHex)
+	return binURL, wantHex, false, nil
+}
+
+type updateAssessment struct {
+	selfPath               string
+	selfHash               string
+	selfNeedsUpdate        bool
+	pkgMgr                 string
+	pkgUpgradeCmd          string
+	pkgManaged             bool
+	instName               string
+	oldInstName            string
+	canonicalBin           string
+	canonicalNeeded        bool
+	canonicalNeedsUpdate   bool
+	nhBin                  string
+	nhNeedsUpdate          bool
+	oldBinCanonical        string
+	hasOldBinCanonical     bool
+	anyLegacy              bool
+	anyInterrupted         bool
+	anyStaleAgent          bool
+	anyNonCanonicalService bool
+}
+
+func (a *updateAssessment) legacyCopyIn(dir string) string {
+	for _, name := range []string{a.instName, a.oldInstName} {
+		p := filepath.Join(dir, name)
+		if fsutil.SameFilePath(p, a.selfPath) || fsutil.SameFilePath(p, a.canonicalBin) {
+			continue
+		}
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+func (a *updateAssessment) anyUpdate() bool {
+	return a.selfNeedsUpdate || a.canonicalNeedsUpdate || a.nhNeedsUpdate ||
+		a.anyLegacy || a.anyInterrupted || a.anyStaleAgent || a.anyNonCanonicalService
+}
+
+func assessUpdateState(plan *Plan, configBase, selfPath, wantHex string) updateAssessment {
+	selfHash, _ := fsutil.FileSHA256(selfPath)
+	pkgMgr, pkgUpgradeCmd, pkgManaged := DetectPackageManager(selfPath, runtime.GOOS)
+	instName := state.InstalledBinaryName(runtime.GOOS)
+	oldInstName := state.LegacyBinaryName(runtime.GOOS)
+	canonicalBin := state.CanonicalBinaryPath(configBase)
+	nhBin := nativehost.BinaryPath(configBase)
+
+	canonicalNeeded := len(plan.Pens) > 0 || len(plan.Shares) > 0
+	if _, err := os.Stat(canonicalBin); err == nil {
+		canonicalNeeded = true
+	}
+	if _, err := os.Lstat(nhBin); err == nil {
+		canonicalNeeded = true
+	}
+	canonicalNeedsUpdate := false
+	if canonicalNeeded && !fsutil.SameFilePath(selfPath, canonicalBin) {
+		h, _ := fsutil.FileSHA256(canonicalBin)
+		canonicalNeedsUpdate = !DigestEqualHex(h, wantHex)
+	}
+
+	nhNeedsUpdate := false
+	if !fsutil.SameFilePath(selfPath, nhBin) {
+		if fi, err := os.Lstat(nhBin); err == nil {
+			if runtime.GOOS != "windows" {
+				nhNeedsUpdate = fi.Mode()&os.ModeSymlink == 0 || !fsutil.SameFilePath(canonicalBin, nhBin)
+			} else {
+				h, _ := fsutil.FileSHA256(nhBin)
+				nhNeedsUpdate = !DigestEqualHex(h, wantHex)
+			}
+		}
+	}
+
+	oldBinCanonical := filepath.Join(configBase, "bin", oldInstName)
+	hasOldBinCanonical := false
+	if !fsutil.SameFilePath(oldBinCanonical, selfPath) && !fsutil.SameFilePath(oldBinCanonical, canonicalBin) {
+		if _, err := os.Stat(oldBinCanonical); err == nil {
+			hasOldBinCanonical = true
+		}
+	}
+
+	st := updateAssessment{
+		selfPath:             selfPath,
+		selfHash:             selfHash,
+		selfNeedsUpdate:      !DigestEqualHex(selfHash, wantHex),
+		pkgMgr:               pkgMgr,
+		pkgUpgradeCmd:        pkgUpgradeCmd,
+		pkgManaged:           pkgManaged,
+		instName:             instName,
+		oldInstName:          oldInstName,
+		canonicalBin:         canonicalBin,
+		canonicalNeeded:      canonicalNeeded,
+		canonicalNeedsUpdate: canonicalNeedsUpdate,
+		nhBin:                nhBin,
+		nhNeedsUpdate:        nhNeedsUpdate,
+		oldBinCanonical:      oldBinCanonical,
+		hasOldBinCanonical:   hasOldBinCanonical,
+		anyLegacy:            hasOldBinCanonical,
+	}
+
+	for i := range plan.Pens {
+		if st.legacyCopyIn(plan.Pens[i].Dir) != "" {
+			st.anyLegacy = true
+		}
+		if interrupted, _ := state.ReadUpdatingMarker(plan.Pens[i].Dir); interrupted {
+			st.anyInterrupted = true
+		}
+		if AgentRunningStaleBinary(&plan.Pens[i], wantHex) {
+			st.anyStaleAgent = true
+		}
+		if platform.AgentServiceNeedsCanonical(plan.Pens[i].Zone, canonicalBin) {
+			st.anyNonCanonicalService = true
+		}
+	}
+	for i := range plan.Shares {
+		if st.legacyCopyIn(plan.Shares[i].Dir) != "" {
+			st.anyLegacy = true
+		}
+		if interrupted, _ := state.ReadUpdatingMarker(plan.Shares[i].Dir); interrupted {
+			st.anyInterrupted = true
+		}
+	}
+	return st
+}
+
+func printDryRun(plan *Plan, st *updateAssessment, statuses map[string]penapi.PenStatus, selfPath, wantHex string, o Options, u *ui.UI) {
+	u.Step("Dry run: nothing changed. Would update to %s:", wantHex)
+	if st.selfNeedsUpdate {
+		if st.pkgManaged {
+			u.Note("%s is managed by %s (upgrade with: %s)", selfPath, st.pkgMgr, st.pkgUpgradeCmd)
+		} else {
+			u.Note("%s (current %s)", selfPath, FormatDigest(st.selfHash))
+		}
+	}
+	if st.canonicalNeedsUpdate {
+		u.Note("%s", st.canonicalBin)
+	}
+	if st.nhNeedsUpdate {
+		u.Note("%s", st.nhBin)
+	}
+	reportedZones := make(map[string]bool, len(plan.Pens))
+	for i := range plan.Pens {
+		p := &plan.Pens[i]
+		reportedZones[p.Zone] = true
+		if penSt, ok := statuses[p.Zone]; ok {
+			switch penSt.Kind {
+			case penapi.PenStatusDeleted:
+				u.Note("%s", formatDeletedStatusLine(p.Zone, penSt))
+				u.Note("To remove it from this computer, run: %s leave %s", o.binaryName(), p.Zone)
+				continue
+			case penapi.PenStatusSleeping:
+				u.Note("%s", formatSleepingStatusLine(p.Zone))
+				continue
+			}
+		}
+		if legacy := st.legacyCopyIn(p.Dir); legacy != "" {
+			u.Note("consolidate %s -> %s", legacy, st.canonicalBin)
+		} else if platform.AgentServiceNeedsCanonical(p.Zone, st.canonicalBin) {
+			u.Note("migrate %s login item -> %s", p.Zone, st.canonicalBin)
+		} else if AgentRunningStaleBinary(p, wantHex) {
+			u.Note("restart stale %s agent onto %s", p.Zone, st.canonicalBin)
+		}
+	}
+	for i := range plan.Shares {
+		s := &plan.Shares[i]
+		if !reportedZones[s.Zone] {
+			reportedZones[s.Zone] = true
+			if penSt, ok := statuses[s.Zone]; ok {
+				switch penSt.Kind {
+				case penapi.PenStatusDeleted:
+					u.Note("%s", formatDeletedStatusLine(s.Zone, penSt))
+					u.Note("To remove it from this computer, run: %s leave %s", o.binaryName(), s.Zone)
+					continue
+				case penapi.PenStatusSleeping:
+					u.Note("%s", formatSleepingStatusLine(s.Zone))
+					continue
+				}
+			}
+		}
+		if legacy := st.legacyCopyIn(s.Dir); legacy != "" {
+			u.Note("consolidate %s -> %s", legacy, st.canonicalBin)
+		}
+	}
+	if st.hasOldBinCanonical {
+		u.Note("consolidate %s -> %s", st.oldBinCanonical, st.canonicalBin)
+	}
+}
+
+func checkSharedBinaryDowngrade(plan *Plan, st *updateAssessment, configBase, selfPath, verifiedSrc, binName string) error {
+	if plan == nil {
+		return nil
+	}
+	willUpdateCanonical := st.canonicalNeedsUpdate || (st.selfNeedsUpdate && fsutil.SameFilePath(selfPath, st.canonicalBin))
+	if !willUpdateCanonical {
+		return nil
+	}
+	if _, err := os.Stat(st.canonicalBin); err != nil {
+		return nil
+	}
+
+	if !plan.FromRelease {
+		if otherPens := PensOutsidePlan(configBase, plan.Pens); len(otherPens) > 0 {
+			curVer := QueryBinaryVersion(st.canonicalBin)
+			if curVer == "" {
+				return clierr.Errorf("refusing to replace shared binary %s from %s while other pens (%s) share it: could not verify the existing binary version.\n"+
+					"  Run 'hogman update' (without --pen) to update all pens from GitHub Releases.",
+					st.canonicalBin, plan.Host, strings.Join(otherPens, ", "))
+			}
+			newVer := QueryBinaryVersion(verifiedSrc)
+			if newVer == "" {
+				return clierr.Errorf("refusing to replace shared binary %s (%s) from %s while other pens (%s) share it: could not verify the downloaded %s version.\n"+
+					"  Run 'hogman update' (without --pen) to update all pens from GitHub Releases.",
+					st.canonicalBin, curVer, plan.Host, strings.Join(otherPens, ", "), binName)
+			}
+			if cmp, ok := CompareReleaseVersions(newVer, curVer); ok && cmp < 0 {
+				return clierr.Errorf("refusing to downgrade shared binary %s (%s -> %s) from %s while other pens (%s) share it.\n"+
+					"  Run 'hogman update' (without --pen) to update all pens from GitHub Releases.",
+					st.canonicalBin, curVer, newVer, plan.Host, strings.Join(otherPens, ", "))
+			}
+		}
+	}
+
+	// Whenever verifiedSrc is the running CLI binary (regardless of plan.FromRelease),
+	// refuse to let an older running binary downgrade a newer canonical binary,
+	// matching EnsureCanonicalBinary's invariant.
+	if fsutil.SameFilePath(verifiedSrc, selfPath) {
+		curVer := QueryBinaryVersion(st.canonicalBin)
+		newVer := QueryBinaryVersion(verifiedSrc)
+		if curVer != "" && newVer != "" {
+			if cmp, ok := CompareReleaseVersions(newVer, curVer); ok && cmp < 0 {
+				return clierr.Errorf("refusing to downgrade shared binary %s (%s -> %s) with older running %s",
+					st.canonicalBin, curVer, newVer, binName)
+			}
+		}
+	}
+	return nil
+}
+
+func stageUpdatedBinaries(plan *Plan, st *updateAssessment, configBase, selfPath, binName, binURL, wantHex string, o Options, u *ui.UI) error {
+	if st.selfNeedsUpdate {
+		if err := CheckDirWritable(filepath.Dir(selfPath)); err != nil {
+			return clierr.Errorf("cannot update %s (%v). Move hogman to a writable folder or re-run with write permission", selfPath, err)
+		}
+	}
+	if st.canonicalNeedsUpdate {
+		if err := os.MkdirAll(filepath.Dir(st.canonicalBin), 0o700); err != nil {
+			return clierr.Errorf("cannot prepare %s: %v", filepath.Dir(st.canonicalBin), err)
+		}
+		if err := CheckDirWritable(filepath.Dir(st.canonicalBin)); err != nil {
+			return clierr.Errorf("cannot update %s (%v)", st.canonicalBin, err)
+		}
+	}
+	if st.nhNeedsUpdate {
+		if err := CheckDirWritable(filepath.Dir(st.nhBin)); err != nil {
+			return clierr.Errorf("cannot update %s (%v)", st.nhBin, err)
+		}
+	}
+
+	verifiedSrc := selfPath
+	if st.selfNeedsUpdate {
+		// Stage downloads beside the writable target binary (never /tmp, which
+		// may be mounted noexec) so QueryBinaryVersion can verify the downloaded
+		// executable before replacing either selfPath or the shared canonical binary.
+		stagingParent := filepath.Dir(selfPath)
+		if st.canonicalNeedsUpdate {
+			stagingParent = filepath.Dir(st.canonicalBin)
+		}
+		tmpDir, err := os.MkdirTemp(stagingParent, ".hogman-update-*")
+		if err != nil {
+			return clierr.WrapErrorf(err, "cannot create update staging directory in %s: %v", stagingParent, err)
+		}
+		defer os.RemoveAll(tmpDir)
+		dlClient, err := HTTPClient(o.ControlCA, plan.ControlCA, plan.Host, 5*time.Minute)
+		if err != nil {
+			return err
+		}
+		u.Step("Downloading and verifying %s", binName)
+		dlSpin := u.Spin("Downloading %s", binName)
+		verifiedSrc, err = DownloadVerifiedBinaryURLWithProgress(dlClient, binURL, binName, wantHex, tmpDir, func(done, total int64) {
+			doneMB := float64(done) / (1024 * 1024)
+			if total > 0 {
+				totalMB := float64(total) / (1024 * 1024)
+				pct := int(done * 100 / total)
+				if pct > 100 {
+					pct = 100
+				}
+				dlSpin.Update("Downloading %s (%.1f / %.1f MB, %d%%)", binName, doneMB, totalMB, pct)
+			} else {
+				dlSpin.Update("Downloading %s (%.1f MB)", binName, doneMB)
+			}
+		})
+		dlSpin.Stop()
+		if err != nil {
+			return err
+		}
+		u.Note("checksum verified (%s)", wantHex)
+	}
+
+	if err := checkSharedBinaryDowngrade(plan, st, configBase, selfPath, verifiedSrc, binName); err != nil {
+		return err
+	}
+
+	if st.selfNeedsUpdate {
+		if err := StageAndVerify(verifiedSrc, selfPath, wantHex); err != nil {
+			return clierr.Errorf("could not replace %s: %v", selfPath, err)
+		}
+		u.Note("updated %s", selfPath)
+	}
+
+	nhTargetChanged := st.selfNeedsUpdate && (fsutil.SameFilePath(selfPath, st.canonicalBin) || fsutil.SameFilePath(selfPath, st.nhBin))
+
+	if st.canonicalNeedsUpdate {
+		if err := StageAndVerify(verifiedSrc, st.canonicalBin, wantHex); err != nil {
+			return clierr.Errorf("could not update %s: %v", st.canonicalBin, err)
+		}
+		u.Note("updated %s", st.canonicalBin)
+		nhTargetChanged = true
+	}
+
+	if st.nhNeedsUpdate {
+		srcForNH := st.canonicalBin
+		if !st.canonicalNeeded {
+			srcForNH = verifiedSrc
+		}
+		if err := nativehost.InstallBinary(srcForNH, st.nhBin); err != nil {
+			u.Note("could not update %s: %v", st.nhBin, err)
+		} else {
+			u.Note("updated %s", st.nhBin)
+			nhTargetChanged = true
+		}
+	}
+	if nhTargetChanged || st.anyStaleAgent || st.anyNonCanonicalService {
+		if n := nativehost.RestartRunning(configBase); n > 0 {
+			u.Note("restarted browser extension host")
+		}
+	}
+	return nil
+}
+
+func migrateTargets(plan *Plan, st *updateAssessment, statuses map[string]penapi.PenStatus, configBase, selfPath, wantHex string, o Options, u *ui.UI) error {
+	serviceBin := st.canonicalBin
+	if fsutil.SameFilePath(selfPath, st.canonicalBin) || !st.canonicalNeeded {
+		serviceBin = selfPath
+	}
+	ops := DefaultPenOps(u)
+	ops.RunningStale = func(p *PenTarget) bool { return AgentRunningStaleBinary(p, wantHex) }
+	// Reuse the single pre-migration ProbePlanStatuses pass so each pen is probed once (I-81).
+	byLogin := make(map[string]penapi.PenStatus, len(statuses))
+	for i := range plan.Pens {
+		p := &plan.Pens[i]
+		if p.Cfg != nil && p.Cfg.LoginServer != "" {
+			if stVal, ok := statuses[p.Zone]; ok {
+				byLogin[p.Cfg.LoginServer] = stVal
+			}
+		}
+	}
+	for i := range plan.Shares {
+		s := &plan.Shares[i]
+		if s.Cfg != nil && s.Cfg.LoginServer != "" {
+			if stVal, ok := statuses[s.Zone]; ok {
+				byLogin[s.Cfg.LoginServer] = stVal
+			}
+		}
+	}
+	fallbackProbe := o.probeStatusFn()
+	ops.ProbeStatus = func(loginServer, controlCA string, opts Options) penapi.PenStatus {
+		if cached, ok := byLogin[loginServer]; ok {
+			return cached
+		}
+		return fallbackProbe(loginServer, controlCA, opts)
+	}
+	shareOps := DefaultShareOps(u)
+	forceAll := st.selfNeedsUpdate || st.canonicalNeedsUpdate || st.hasOldBinCanonical
+	failedZones, failedShares := MigrateAll(plan, serviceBin, selfPath, st.legacyCopyIn, forceAll, o, ops, shareOps, u)
+	if st.hasOldBinCanonical && len(failedZones) == 0 && len(failedShares) == 0 {
+		if err := os.Remove(st.oldBinCanonical); err == nil {
+			u.Note("consolidated %s -> %s", st.oldBinCanonical, st.canonicalBin)
+		}
+	}
+
+	if skipped := PensOutsidePlan(configBase, plan.Pens); len(skipped) > 0 {
+		u.Note("shared binary %s updated from %s; other pens (%s) will use it on next restart (run 'hogman update' to update and restart all pens from GitHub Releases)",
+			st.canonicalBin, plan.Host, strings.Join(skipped, ", "))
+	}
+
+	if len(failedZones) > 0 || len(failedShares) > 0 {
+		var parts []string
+		if len(failedZones) > 0 {
+			parts = append(parts, fmt.Sprintf("pen(s): %s (if gone, run '%s leave --force <pen>')", strings.Join(failedZones, ", "), o.binaryName()))
+		}
+		if len(failedShares) > 0 {
+			parts = append(parts, fmt.Sprintf("share(s): %s", strings.Join(failedShares, ", ")))
+		}
+		return clierr.Errorf("updated binary (%s), but %s did not come back online", wantHex, strings.Join(parts, "; "))
+	}
+	return nil
+}
+
+func WarnMissingSystemProxyServices(configs []*state.AgentConfig, u *ui.UI) {
+	if len(configs) == 0 {
+		return
+	}
+	sys := platform.DetectSystemProxyState(configs)
+	if len(sys.MissingProxyServices) == 0 {
+		return
+	}
+	if host := agent.PickPACHost(configs); host != nil {
+		svcList := platform.FormatServiceList(sys.MissingProxyServices)
+		u.Say("\n! Automatic proxy configuration is not set on: %s", svcList)
+		u.Say("  In System Settings → Network → %s → Details… → Proxies, turn on \"Automatic proxy configuration\" and paste:", svcList)
+		u.Say("    %s", host.PACURL())
+	}
+}
+
+func FormatDigest(h string) string {
+	if h == "" {
+		return "missing"
+	}
+	return h
+}
+
+// MigrateNonCanonicalPens scans other installed pens under configBase (skipping
+// skipZone) and migrates any pen whose login job still points to a non-canonical
+// binary or still carries a legacy per-pen hogman / hogman-join binary copy onto
+// canonicalBin (used after joining a new pen so pre-canonical pens upgrade too).
+func MigrateNonCanonicalPens(configBase, skipZone, canonicalBin, selfPath string, o Options, u *ui.UI) {
+	if configBase == "" || canonicalBin == "" {
+		return
+	}
+	scanned := state.ScanInstalledPens(configBase)
+	instName := state.InstalledBinaryName(runtime.GOOS)
+	oldInstName := state.LegacyBinaryName(runtime.GOOS)
+	legacyIn := func(dir string) string {
+		for _, name := range []string{instName, oldInstName} {
+			p := filepath.Join(dir, name)
+			if fsutil.SameFilePath(p, selfPath) || fsutil.SameFilePath(p, canonicalBin) {
+				continue
+			}
+			if _, err := os.Stat(p); err == nil {
+				return p
+			}
+		}
+		return ""
+	}
+	var targets []PenTarget
+	for _, sp := range scanned.Pens {
+		if sp.Zone == "" || sp.Zone == skipZone || sp.Config == nil {
+			continue
+		}
+		if legacyIn(sp.Dir) != "" || platform.AgentServiceNeedsCanonical(sp.Zone, canonicalBin) {
+			targets = append(targets, PenTarget{Zone: sp.Zone, Dir: sp.Dir, Cfg: sp.Config})
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	statuses := ProbePlanStatuses(&Plan{Pens: targets}, o, o.ProbeStatus)
+	ops := DefaultPenOps(u)
+	byLogin := make(map[string]penapi.PenStatus, len(statuses))
+	for i := range targets {
+		if targets[i].Cfg != nil && targets[i].Cfg.LoginServer != "" {
+			if stVal, ok := statuses[targets[i].Zone]; ok {
+				byLogin[targets[i].Cfg.LoginServer] = stVal
+			}
+		}
+	}
+	fallbackProbe := o.probeStatusFn()
+	ops.ProbeStatus = func(loginServer, controlCA string, opts Options) penapi.PenStatus {
+		if cached, ok := byLogin[loginServer]; ok {
+			return cached
+		}
+		return fallbackProbe(loginServer, controlCA, opts)
+	}
+	MigratePens(targets, canonicalBin, selfPath, legacyIn, false, o, ops, u)
+}

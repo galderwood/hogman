@@ -1,0 +1,249 @@
+# Local end-to-end test: simulated member devices on a separate "outside"
+# network that can reach only the public edge, like devices on the internet.
+# They cannot reach the core services except through the mesh.
+
+x-device: &device
+  image: tailscale/tailscale:v1.106.3@sha256:c5566a976f36ba480daa74c8cb059eba6004e902c9998c08ab876a643ce050b4
+  cap_add: [NET_ADMIN, NET_RAW]
+  devices: [/dev/net/tun:/dev/net/tun]
+  networks: [outside]
+  profiles: [clients]
+  volumes:
+    - ./data/edge-trust:/edge-trust:ro
+
+x-device-env: &device-env
+  TS_STATE_DIR: /var/lib/tailscale
+  TS_USERSPACE: "false"
+  TS_ACCEPT_DNS: "true"           # members take the network's split DNS
+  TS_EXTRA_ARGS: --login-server=https://${PUBLIC_HOST}
+  SSL_CERT_FILE: /edge-trust/root.crt
+
+x-acme-env: &acme-env
+  HOGMAN_ACME_CA_ROOT: /acme/bundle.crt
+  HOGMAN_ACME_CA_URL: https://pebble:14000/dir
+  HOGMAN_ACME_RESOLVERS: hogman-run-cdns:53
+  HOGMAN_ACME_PROPAGATION_DELAY: 100ms
+  HOGMAN_ACME_PROPAGATION_TIMEOUT: 30s
+
+x-fresh-computer: &fresh-computer
+  image: tailscale/tailscale:v1.106.3@sha256:c5566a976f36ba480daa74c8cb059eba6004e902c9998c08ab876a643ce050b4
+  cap_add: [NET_ADMIN, NET_RAW]
+  devices: [/dev/net/tun:/dev/net/tun]
+  networks: [outside]
+  profiles: [clients]
+  environment:
+    <<: *acme-env
+  entrypoint: ["/bin/sh", "-c"]
+  command:
+    - >-
+      cp /edge-trust/root.crt /usr/local/share/ca-certificates/control-host.crt &&
+      cp /acme/issued-root.crt /usr/local/share/ca-certificates/acme-issued.crt &&
+      update-ca-certificates >/dev/null 2>&1;
+      exec tailscaled --state=/var/lib/tailscale/tailscaled.state --tun=tailscale0
+  volumes:
+    - ./data/edge-trust:/edge-trust:ro
+    - ./data/join-dl:/dl:ro
+    - ${ACME_DIR:?}:/acme:ro
+
+services:
+  edge:
+    networks:
+      outside:
+        aliases: ["${PUBLIC_HOST}"]
+
+  alice-laptop:
+    <<: *device
+    hostname: alice-laptop
+    environment:
+      <<: *device-env
+      TS_AUTHKEY: ${ALICE_LAPTOP_KEY:-}
+      TS_HOSTNAME: alice-laptop
+
+  bob-laptop:
+    <<: *device
+    hostname: bob-laptop
+    # Enable IPv6 on tailscale0 so IPv6 default-deny E2E probes actually traverse
+    # WireGuard rather than failing locally with ENETUNREACH.
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=0
+      - net.ipv6.conf.default.disable_ipv6=0
+    environment:
+      <<: *device-env
+      TS_AUTHKEY: ${BOB_LAPTOP_KEY:-}
+      TS_HOSTNAME: bob-laptop
+
+  alice-server:
+    <<: *device
+    hostname: alice-server
+    environment:
+      <<: *device-env
+      TS_AUTHKEY: ${ALICE_SERVER_KEY:-}
+      TS_HOSTNAME: alice-server
+
+  # A device joined straight through Headscale, bypassing the registrar.
+  # It must get no access at all.
+  stray-device:
+    <<: *device
+    hostname: stray-device
+    environment:
+      <<: *device-env
+      TS_AUTHKEY: ${STRAY_KEY:-}
+      TS_HOSTNAME: stray-device
+
+  stray-tools:
+    image: nicolaka/netshoot:v0.14@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
+    init: true
+    profiles: [clients]
+    network_mode: service:stray-device
+    command: ["sleep", "infinity"]
+    volumes:
+      - ${ACME_DIR:?}:/acme:ro
+
+  # Tools on Alice's laptop: she uses the portal API from here.
+  alice-laptop-tools:
+    image: nicolaka/netshoot:v0.14@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
+    init: true
+    profiles: [clients]
+    network_mode: service:alice-laptop
+    command: ["sleep", "infinity"]
+    volumes:
+      - ${ACME_DIR:?}:/acme:ro
+
+  # Fresh computers with nothing but Tailscale installed. Carol joins them
+  # with the join tool alone. At start they trust the control host's test
+  # certificate, as a real machine trusts the public cert of a real server.
+  carol-laptop:
+    <<: *fresh-computer
+    hostname: carol-laptop
+
+  carol-desktop:
+    <<: *fresh-computer
+    hostname: carol-desktop
+
+  # A computer with no Tailscale at all. Dave joins side by side: the join
+  # tool brings its own connection and a local proxy for pen names only.
+  dave-laptop:
+    image: nicolaka/netshoot:v0.14@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
+    init: true
+    hostname: dave-laptop
+    networks: [outside, acme]
+    profiles: [clients]
+    environment:
+      <<: *acme-env
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        cp /edge-trust/root.crt /usr/local/share/ca-certificates/control-host.crt &&
+        cp /acme/issued-root.crt /usr/local/share/ca-certificates/acme-issued.crt &&
+        update-ca-certificates >/dev/null 2>&1;
+        exec sleep infinity
+    volumes:
+      - ./data/edge-trust:/edge-trust:ro
+      - ./data/join-dl:/dl:ro
+      - ${ACME_DIR:?}:/acme:ro
+
+  # Fresh computers for the pasted join command: no /dl mount, so hogman
+  # comes from the front door exactly as /start fetches it for a person.
+  zsh-laptop: &paste-computer
+    image: nicolaka/netshoot:v0.14@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
+    init: true
+    hostname: zsh-laptop
+    networks: [outside, acme]
+    profiles: [clients]
+    environment:
+      <<: *acme-env
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        cp /edge-trust/root.crt /usr/local/share/ca-certificates/control-host.crt &&
+        cp /acme/issued-root.crt /usr/local/share/ca-certificates/acme-issued.crt &&
+        update-ca-certificates >/dev/null 2>&1;
+        exec sleep infinity
+    volumes:
+      - ./data/edge-trust:/edge-trust:ro
+      - ${ACME_DIR:?}:/acme:ro
+
+  bash-laptop:
+    <<: *paste-computer
+    hostname: bash-laptop
+
+  # A computer that isn't in the pen: it shares an app with a server (share)
+  # link, and must not be able to join as a whole computer with one.
+  dave-server:
+    image: caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
+    init: true
+    hostname: dave-server
+    networks: [outside, acme]
+    profiles: [clients]
+    environment:
+      <<: *acme-env
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        cp /edge-trust/root.crt /usr/local/share/ca-certificates/control-host.crt &&
+        cp /acme/issued-root.crt /usr/local/share/ca-certificates/acme-issued.crt &&
+        update-ca-certificates >/dev/null 2>&1;
+        exec sleep infinity
+    volumes:
+      - ./data/edge-trust:/edge-trust:ro
+      - ./data/join-dl:/dl:ro
+      - ${ACME_DIR:?}:/acme:ro
+
+  dave-server-tools:
+    image: nicolaka/netshoot:v0.14@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
+    init: true
+    profiles: [clients]
+    network_mode: service:dave-server
+    command: ["sleep", "infinity"]
+    volumes:
+      - ${ACME_DIR:?}:/acme:ro
+
+  # Alice's website, running via `hogman share` outside her laptop/server.
+  alice-share:
+    image: nicolaka/netshoot:v0.14@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
+    init: true
+    hostname: alice-share
+    networks: [outside, acme]
+    profiles: [clients]
+    environment:
+      <<: *acme-env
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        cp /edge-trust/root.crt /usr/local/share/ca-certificates/control-host.crt &&
+        cp /acme/issued-root.crt /usr/local/share/ca-certificates/acme-issued.crt &&
+        update-ca-certificates >/dev/null 2>&1;
+        exec sleep infinity
+    volumes:
+      - ./data/edge-trust:/edge-trust:ro
+      - ./data/join-dl:/dl:ro
+      - ${ACME_DIR:?}:/acme:ro
+
+  # Tools on Bob's laptop: curl, dig, openssl.
+  bob-tools:
+    image: nicolaka/netshoot:v0.14@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
+    init: true
+    profiles: [clients]
+    network_mode: service:bob-laptop
+    command: ["sleep", "infinity"]
+    volumes:
+      - ${ACME_DIR:?}:/acme:ro
+
+  # Tools on Alice's server, for checking what a server can reach.
+  alice-tools:
+    image: nicolaka/netshoot:v0.14@sha256:7f08c4aff13ff61a35d30e30c5c1ea8396eac6ab4ce19fd02d5a4b3b5d0d09a2
+    init: true
+    profiles: [clients]
+    network_mode: service:alice-server
+    command: ["sleep", "infinity"]
+    volumes:
+      - ${ACME_DIR:?}:/acme:ro
+
+networks:
+  core:
+    name: ${COMPOSE_PROJECT_NAME:-hogman-test}_core
+    external: true
+  outside: {}
+  acme:
+    name: hogman-test-acme
+    external: true

@@ -1,0 +1,1 @@
+- Client (`hogman update`): compare the running release version against GitHub's `latest` pointer before fetching or verifying release manifest signatures, returning `"already up to date"` before staging or migration when the installed version is equal to or newer than `latest` while still refusing any unsigned newer release.

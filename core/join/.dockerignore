@@ -1,0 +1,4 @@
+# Allowlist build context for Dockerfile.sidecar.prebuilt (COPY hogman-linux-* ...)
+# when built directly from core/join/. Source Dockerfiles build with context core/.
+*
+!hogman-linux-*

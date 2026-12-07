@@ -1,0 +1,1 @@
+- `core/join`: detect OS/VM suspend and sleep wakes quickly instead of waiting 55–120 s for Go monotonic receive watchdogs to expire, set Linux `TCP_USER_TIMEOUT` and TCP keepalives on outbound control/DERP connections, proactively close stale control sockets and rebind DERP relays on wake, and log relay/control disconnect and reconnect events in `agent.log` and `share.log`.

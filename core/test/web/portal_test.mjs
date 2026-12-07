@@ -1,0 +1,1859 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import test from 'node:test';
+
+import { createApiClient } from '../../portal/js/api.js';
+import { createAuditSection, formatAuditDetail } from '../../portal/js/audit.js';
+import { renderBillingBanner, renderPenDelete, renderSettingsPlan } from '../../portal/js/billing.js';
+import { createDeviceLinkAdder, createDevicesSection, renderPendingDeviceKeys } from '../../portal/js/devices.js';
+import { renderDirectory, renderOverview } from '../../portal/js/directory.js';
+import {
+  copyToClipboard,
+  createPressTwice,
+  formatDuration,
+  formatTimeLeft,
+  formatUTCDate,
+  formatUTCTime,
+  relativeTime,
+} from '../../portal/js/dom.js';
+import { createHerdSection } from '../../portal/js/herd.js';
+import { createHostBuilderSection } from '../../portal/js/host_builder.js';
+import { createInvitesSection } from '../../portal/js/invites.js';
+import { createPenCodeSection } from '../../portal/js/pen_code.js';
+import { applyWorkTheme } from '../../portal/js/theme.js';
+import { initPortal, PORTAL_VIEWS, resolvePortalView } from '../../portal/portal.js';
+
+class FakeClassList {
+  constructor() {
+    this.set = new Set();
+  }
+  add(c) { this.set.add(c); }
+  remove(c) { this.set.delete(c); }
+  contains(c) { return this.set.has(c); }
+  toggle(c, force) {
+    if (force === undefined) {
+      if (this.set.has(c)) this.set.delete(c);
+      else this.set.add(c);
+    } else if (force) {
+      this.set.add(c);
+    } else {
+      this.set.delete(c);
+    }
+  }
+}
+
+class FakeNode {
+  constructor(tag, id = '') {
+    this.tag = tag;
+    this.id = id;
+    this.type = '';
+    this.className = '';
+    this.classList = new FakeClassList();
+    this.hidden = false;
+    this.disabled = false;
+    this.isConnected = true;
+    this.value = '';
+    this.placeholder = '';
+    this.textContent = '';
+    this.dataset = {};
+    this.children = [];
+    this.onclick = null;
+    this.oninput = null;
+    this.onsubmit = null;
+  }
+  setAttribute() {}
+  addEventListener() {}
+  removeEventListener() {}
+  remove() { this.isConnected = false; }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n && typeof n === 'object') {
+        Object.defineProperty(n, 'parentNode', { value: this, writable: true, configurable: true, enumerable: false });
+      }
+      this.children.push(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.append(...nodes);
+  }
+  replaceWith(next) {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) {
+      Object.defineProperty(next, 'parentNode', { value: this.parentNode, writable: true, configurable: true, enumerable: false });
+      this.parentNode.children[idx] = next;
+    }
+  }
+  contains(target) {
+    if (target === this) return true;
+    for (const c of this.children) {
+      if (c && typeof c.contains === 'function' && c.contains(target)) return true;
+    }
+    return false;
+  }
+  querySelector(sel) {
+    const cls = sel.startsWith('.') ? sel.slice(1) : null;
+    for (const c of this.children) {
+      if (c && typeof c === 'object') {
+        if (cls && typeof c.className === 'string' && c.className.split(/\s+/).includes(cls)) return c;
+        if (typeof c.querySelector === 'function') {
+          const hit = c.querySelector(sel);
+          if (hit) return hit;
+        }
+      }
+    }
+    return null;
+  }
+  focus() {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+}
+
+function makeFakeDoc(ids = []) {
+  const byId = Object.fromEntries(ids.map(id => [id, new FakeNode('div', id)]));
+  const doc = {
+    getElementById: id => byId[id] || null,
+    createElement: tag => {
+      const node = new FakeNode(tag);
+      node.ownerDocument = doc;
+      return node;
+    },
+    createTextNode: text => ({ textContent: String(text) }),
+  };
+  for (const node of Object.values(byId)) {
+    node.ownerDocument = doc;
+  }
+  return { byId, doc };
+}
+
+function findButton(root, label) {
+  if (root.tag === 'button' && root.textContent === label) return root;
+  for (const child of root.children || []) {
+    const found = findButton(child, label);
+    if (found) return found;
+  }
+  return null;
+}
+
+test('createApiClient sends no-store JSON requests and extracts server or HTTP errors', async () => {
+  const calls = [];
+  const api = createApiClient(async (url, opts) => {
+    calls.push([url, opts]);
+    if (url === '/api/ok') {
+      return { ok: true, status: 200, async json() { return { hello: 'world' }; } };
+    }
+    if (url === '/api/err-msg') {
+      return { ok: false, status: 403, async json() { return { error: 'admins only' }; } };
+    }
+    return { ok: false, status: 502, async json() { throw new Error('not json'); } };
+  });
+
+  const ok = await api('POST', '/ok', { a: 1 });
+  assert.deepEqual(ok, { hello: 'world' });
+  assert.equal(calls[0][0], '/api/ok');
+  assert.equal(calls[0][1].cache, 'no-store');
+  assert.equal(calls[0][1].headers['Content-Type'], 'application/json');
+  assert.equal(calls[0][1].body, '{"a":1}');
+
+  await assert.rejects(() => api('GET', '/err-msg'), err => err.message === 'admins only' && err.status === 403);
+  await assert.rejects(() => api('GET', '/err-bad-json'), err => err.message === 'HTTP 502' && err.status === 502);
+});
+
+test('pressTwice requires same connected button, restores label on 2nd click/expiry, and rejects stale re-rendered buttons', () => {
+  const timers = new Map();
+  let nextId = 1;
+  const pressTwice = createPressTwice({
+    setTimer(fn) {
+      const id = nextId++;
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimer(id) {
+      timers.delete(id);
+    },
+  });
+
+  const btn1 = new FakeNode('button');
+  btn1.textContent = 'Remove';
+
+  // 1st click arms and changes text.
+  assert.equal(pressTwice('dev1', btn1, 'Remove laptop?'), false);
+  assert.equal(btn1.textContent, 'Remove laptop?');
+  assert.equal(btn1.classList.contains('armed'), true);
+
+  // 2nd click on same connected button restores original label and fires.
+  assert.equal(pressTwice('dev1', btn1, 'Remove laptop?'), true);
+  assert.equal(btn1.textContent, 'Remove');
+  assert.equal(btn1.classList.contains('armed'), false);
+  assert.equal(timers.size, 0);
+
+  // Arm btn1, then simulate DOM re-render producing a fresh btn2 with the same key:
+  // clicking btn2 must re-arm rather than firing destructively on its 1st click.
+  assert.equal(pressTwice('dev1', btn1, 'Remove laptop?'), false);
+  btn1.isConnected = false;
+  const btn2 = new FakeNode('button');
+  btn2.textContent = 'Remove';
+  assert.equal(pressTwice('dev1', btn2, 'Remove laptop?'), false);
+  assert.equal(btn2.textContent, 'Remove laptop?');
+  assert.equal(btn2.classList.contains('armed'), true);
+
+  // Timeout restores original label.
+  for (const fn of [...timers.values()]) fn();
+  assert.equal(btn2.textContent, 'Remove');
+  assert.equal(btn2.classList.contains('armed'), false);
+});
+
+test('renderBillingBanner keeps Renew now disabled on successful navigation and re-enables on error', async () => {
+  const { doc, byId } = makeFakeDoc(['billing-banner']);
+  const navigated = [];
+  let mode = 'ok';
+
+  renderBillingBanner(
+    {
+      doc,
+      api: async () => {
+        if (mode === 'ok') return { url: 'https://billing.example.com/renew/abc' };
+        if (mode === 'bad-url') return { url: 'javascript:alert(1)' };
+        throw new Error('billing service unavailable');
+      },
+      navigate: url => navigated.push(url),
+      now: () => Date.UTC(2026, 10, 26, 12, 0, 0),
+    },
+    { is_admin: true },
+    { state: 'renew_only', can_renew: true, wake_until: '2026-11-26T12:20:00Z' },
+  );
+
+  assert.equal(byId['billing-banner'].hidden, false);
+  const renewBtn = findButton(byId['billing-banner'], 'Renew now');
+  assert.ok(renewBtn, 'expected Renew now button');
+
+  // Regression check: on successful navigation, button must remain disabled
+  // instead of being re-enabled by a finally block while navigation is in flight.
+  await renewBtn.onclick();
+  assert.deepEqual(navigated, ['https://billing.example.com/renew/abc']);
+  assert.equal(renewBtn.disabled, true, 'Renew now must stay disabled during navigation');
+
+  // On API error, button re-enables and error banner displays the message.
+  mode = 'err';
+  renewBtn.disabled = false;
+  await renewBtn.onclick();
+  assert.equal(renewBtn.disabled, false);
+  const errP = byId['billing-banner'].children[1];
+  assert.equal(errP.hidden, false);
+  assert.equal(errP.textContent, 'billing service unavailable');
+
+  // Non-https URL is rejected and re-enables button.
+  mode = 'bad-url';
+  await renewBtn.onclick();
+  assert.equal(renewBtn.disabled, false);
+  assert.equal(errP.hidden, false);
+  assert.match(errP.textContent, /not returned/i);
+});
+
+test('renderPenDelete gates submit on pen name match and keeps button disabled on navigation', async () => {
+  const { doc, byId } = makeFakeDoc([
+    'pen-delete',
+    'pen-delete-name',
+    'pen-delete-lead-name',
+    'pen-delete-label',
+    'pen-delete-input',
+    'pen-delete-bullets',
+    'pen-delete-open-row',
+    'pen-delete-confirm-box',
+    'pen-delete-go',
+    'pen-delete-err',
+    'pen-delete-open',
+    'pen-delete-cancel',
+    'pen-delete-form',
+  ]);
+
+  const navigated = [];
+  let failOnce = true;
+  renderPenDelete(
+    {
+      doc,
+      api: async () => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('rate limited');
+        }
+        return { url: 'https://billing.example.com/delete/xyz' };
+      },
+      navigate: url => navigated.push(url),
+    },
+    {
+      is_owner: true,
+      pen_delete: { can_delete: true, pen: 'bobo', member_count: 3, device_count: 5, other_owners: ['bob'] },
+    },
+  );
+
+  byId['pen-delete-open'].onclick();
+  assert.equal(byId['pen-delete-go'].disabled, true);
+
+  // Oversize pasted confirmation (>63 code points) shows an explicit error instead of silently truncating.
+  byId['pen-delete-input'].value = 'a'.repeat(70);
+  byId['pen-delete-input'].oninput();
+  assert.equal(byId['pen-delete-err'].hidden, false);
+  assert.match(byId['pen-delete-err'].textContent, /max 63 characters/);
+  assert.equal(byId['pen-delete-go'].disabled, true);
+
+  byId['pen-delete-input'].value = 'BOBO';
+  byId['pen-delete-input'].oninput();
+  assert.equal(byId['pen-delete-err'].hidden, true);
+  assert.equal(byId['pen-delete-go'].disabled, false);
+
+  // First attempt fails -> error shown and button re-enabled because input still matches.
+  await byId['pen-delete-form'].onsubmit({ preventDefault() {} });
+  assert.equal(byId['pen-delete-err'].hidden, false);
+  assert.equal(byId['pen-delete-err'].textContent, 'rate limited');
+  assert.equal(byId['pen-delete-go'].disabled, false);
+
+  // Second attempt succeeds -> navigates and keeps button disabled.
+  await byId['pen-delete-form'].onsubmit({ preventDefault() {} });
+  assert.deepEqual(navigated, ['https://billing.example.com/delete/xyz']);
+  assert.equal(byId['pen-delete-go'].disabled, true);
+});
+
+test('relativeTime formats seconds, minutes, hours, days, and empty/invalid inputs', () => {
+  const now = Date.UTC(2026, 10, 26, 12, 0, 0);
+  assert.equal(relativeTime('', now), '');
+  assert.equal(relativeTime('not-a-date', now), '');
+  assert.equal(relativeTime(new Date(now - 15_000).toISOString(), now), 'just now');
+  assert.equal(relativeTime(new Date(now - 5 * 60_000).toISOString(), now), '5m ago');
+  assert.equal(relativeTime(new Date(now - 3 * 3600_000).toISOString(), now), '3h ago');
+  assert.equal(relativeTime(new Date(now - 4 * 86400_000).toISOString(), now), '4d ago');
+});
+
+test('formatUTCDate and formatUTCTime format ISO strings and Dates without string slicing', () => {
+  assert.equal(formatUTCDate('2026-11-05T09:07:00Z'), '2026-11-05');
+  assert.equal(formatUTCTime('2026-11-05T09:07:00Z'), '09:07');
+  assert.equal(formatUTCDate(new Date(Date.UTC(2026, 0, 2, 3, 4))), '2026-01-02');
+  assert.equal(formatUTCTime(new Date(Date.UTC(2026, 0, 2, 3, 4))), '03:04');
+  assert.equal(formatUTCDate('not-a-date'), '');
+  assert.equal(formatUTCTime(''), '');
+});
+
+function findByTag(root, tag) {
+  if (root.tag === tag) return root;
+  for (const child of root.children || []) {
+    const found = findByTag(child, tag);
+    if (found) return found;
+  }
+  return null;
+}
+
+test('renderDirectory provides Copy URL to all members and inline Edit note + press-twice Remove to managers', async () => {
+  const { byId, doc } = makeFakeDoc(['sites', 'sites-err', 'sites-info', 'sites-empty', 'directory', 'copy-toast']);
+  byId['copy-toast'].hidden = true;
+  const apiCalls = [];
+  const api = async (method, path, body) => {
+    apiCalls.push({ method, path, body });
+    return { ok: true };
+  };
+  let copied = '';
+  const clipboard = { writeText: async text => { copied = text; } };
+  let refreshed = 0;
+  const pressTwice = createPressTwice({ setTimer: () => 1, clearTimer() {} });
+
+  const sites = [
+    {
+      name: 'other.demo.pens.example.com',
+      member: 'alice',
+      note: 'Read-only site',
+      can_manage: false,
+    },
+    {
+      name: 'photos.demo.pens.example.com',
+      short_name: 'photos',
+      member: 'bob',
+      note: 'Old note',
+      can_manage: true,
+      remove_device_id: 42,
+    },
+    {
+      name: 'sub.app.demo.pens.example.com',
+      short_name: 'sub.app',
+      member: 'bob',
+      note: '',
+      can_manage: true,
+    },
+  ];
+
+  renderDirectory(doc, sites, {
+    api,
+    pressTwice,
+    clipboard,
+    onAfterChange: async () => { refreshed += 1; },
+  });
+
+  const items = byId.directory.children;
+  assert.equal(items.length, 3);
+
+  // Unmanaged site: Copy URL only, no Edit note or Remove buttons.
+  const copyOther = findButton(items[0], 'Copy URL');
+  assert.ok(copyOther);
+  assert.equal(findButton(items[0], 'Edit note'), null);
+  assert.equal(findButton(items[0], 'Remove'), null);
+  await copyOther.onclick();
+  assert.equal(copied, 'https://other.demo.pens.example.com');
+  assert.equal(copyOther.textContent, 'Copied');
+  assert.equal(byId['copy-toast'].hidden, false);
+  assert.equal(byId['copy-toast'].textContent, 'Copied to clipboard');
+
+  // Managed server site: inline Edit note sends PATCH /names/photos.
+  const editBtn = findButton(items[1], 'Edit note');
+  assert.ok(editBtn);
+  editBtn.onclick();
+  const form = findByTag(items[1], 'form');
+  const input = findByTag(form, 'input');
+  assert.equal(input.value, 'Old note');
+  assert.equal(input.maxLength, undefined, 'note input must not use maxLength');
+  input.value = 'Summer trip';
+  await form.onsubmit({ preventDefault() {} });
+  assert.deepEqual(apiCalls[0], {
+    method: 'PATCH',
+    path: '/names/photos',
+    body: { note: 'Summer trip' },
+  });
+  assert.equal(refreshed, 1);
+
+  // Managed sole-name server site: press-twice Remove warns about server disconnect and sends ?only_name=.
+  const rmServer = findButton(items[1], 'Remove');
+  assert.ok(rmServer);
+  await rmServer.onclick();
+  assert.equal(apiCalls.length, 1);
+  assert.equal(rmServer.textContent, 'Remove photos and disconnect its server?');
+  await rmServer.onclick();
+  assert.deepEqual(apiCalls[1], { method: 'DELETE', path: '/devices/42?only_name=photos', body: undefined });
+  assert.equal(byId['sites-info'].hidden, false);
+  assert.ok(byId['sites-info'].textContent.includes('hogman share stop photos'));
+
+  // Managed non-sole-server site: press-twice Remove calls DELETE /names/sub.app.
+  const rmName = findButton(items[2], 'Remove');
+  assert.ok(rmName);
+  await rmName.onclick();
+  await rmName.onclick();
+  assert.deepEqual(apiCalls[2], { method: 'DELETE', path: '/names/sub.app', body: undefined });
+});
+
+test('portal share_commands.js stays byte-for-byte identical to join-page commands.js and portal HTML/copy guards hold', () => {
+  const syncedPairs = [
+    ['../../join-page/commands.js', '../../portal/js/share_commands.js'],
+    ['../../join-page/tokens.css', '../../portal/tokens.css'],
+    ['../../join-page/base.css', '../../portal/base.css'],
+    ['../../join-page/hogman-32.png', '../../portal/hogman-32.png'],
+    ['../../join-page/hogman-48.png', '../../portal/hogman-48.png'],
+    ['../../join-page/hogman-icon.webp', '../../portal/hogman-icon.webp'],
+    ['../../join-page/work-favicon.svg', '../../portal/work-favicon.svg'],
+    ['../../join-page/hogman-32.png', '../../../browser-ext/src/shared/icons/hogman-32.png'],
+    ['../../join-page/hogman-48.png', '../../../browser-ext/src/shared/icons/hogman-48.png'],
+  ];
+  for (const [srcRel, dstRel] of syncedPairs) {
+    const a = fs.readFileSync(new URL(srcRel, import.meta.url));
+    const b = fs.readFileSync(new URL(dstRel, import.meta.url));
+    assert.equal(Buffer.compare(a, b), 0, `${dstRel} must stay byte-for-byte identical to ${srcRel}`);
+  }
+
+  const html = fs.readFileSync(new URL('../../portal/index.html', import.meta.url), 'utf8');
+  for (const id of ['host-name', 'host-target', 'host-note']) {
+    const m = html.match(new RegExp(`<input[^>]*id="${id}"[^>]*>`));
+    assert.ok(m, `missing #${id} input in core/portal/index.html`);
+    assert.ok(!/maxlength=/i.test(m[0]), `#${id} must not use HTML maxlength`);
+  }
+
+  // 5-view left-sidebar app shell structure: views and nav links in exact order, no duplicate Devices/Pending lists.
+  const viewSites = html.indexOf('<div id="view-sites"');
+  const viewDevices = html.indexOf('<div id="view-devices"');
+  const viewMembers = html.indexOf('<div id="view-members"');
+  const viewActivity = html.indexOf('<div id="view-activity"');
+  const viewSettings = html.indexOf('<div id="view-settings"');
+  assert.ok(
+    viewSites > 0 && viewDevices > viewSites && viewMembers > viewDevices && viewActivity > viewMembers && viewSettings > viewActivity,
+    'portal HTML must define the 5 views in order: sites, devices, members, activity, settings',
+  );
+  const navSites = html.indexOf('id="nav-sites"');
+  const navDevices = html.indexOf('id="nav-devices"');
+  const navMembers = html.indexOf('id="nav-members"');
+  const navActivity = html.indexOf('id="nav-activity"');
+  const navSettings = html.indexOf('id="nav-settings"');
+  assert.ok(
+    navSites > 0 && navDevices > navSites && navMembers > navDevices && navActivity > navMembers && navSettings > navActivity,
+    'sidebar nav must order Sites · Devices · The herd · Activity · Settings',
+  );
+
+  // Removed legacy/duplicate elements and CSP guards.
+  for (const removedId of [
+    'id="add-server"', 'id="phone-line"', 'id="host-remote-box"',
+    'id="overview"', 'id="all-devices"', 'id="my-pending-keys"', 'id="admin-pending-keys"',
+  ]) {
+    assert.ok(!html.includes(removedId), `core/portal/index.html must not contain removed/duplicate ${removedId}`);
+  }
+  assert.ok(!/\sstyle\s*=/i.test(html), 'core/portal/index.html must not contain inline style attributes');
+  assert.ok(!/<script(?![^>]*\bsrc=)[^>]*>/i.test(html), 'core/portal/index.html must not contain inline scripts');
+
+  // Drop "share link" everywhere in portal HTML/JS, and never hardcode device-key TTL in static HTML or theme.js.
+  for (const rel of [
+    '../../portal/index.html',
+    '../../portal/portal.js',
+    '../../portal/js/devices.js',
+    '../../portal/js/host_builder.js',
+    '../../portal/js/theme.js',
+  ]) {
+    const src = fs.readFileSync(new URL(rel, import.meta.url), 'utf8');
+    assert.ok(!/share link/i.test(src), `${rel} must not contain "share link"`);
+  }
+  const themeSrc = fs.readFileSync(new URL('../../portal/js/theme.js', import.meta.url), 'utf8');
+  for (const [label, src] of [['index.html', html], ['theme.js', themeSrc]]) {
+    assert.ok(!/expires in (?:1|an) hour|valid 7 days/i.test(src), `${label} must not hardcode device-key TTL`);
+  }
+});
+
+test('formatDuration and formatTimeLeft format multi-day and sub-hour TTLs cleanly', () => {
+  assert.equal(formatDuration(7 * 86400), '7 days');
+  assert.equal(formatDuration(86400), '1 day');
+  assert.equal(formatDuration(3600), '1 hour');
+  assert.equal(formatDuration(7200), '2 hours');
+  assert.equal(formatDuration(1800), '30 minutes');
+  assert.equal(formatDuration(0), '');
+
+  const now = 1_700_000_000_000;
+  const nowSec = Math.floor(now / 1000);
+  assert.equal(formatTimeLeft(nowSec + 7 * 86400, now), '7 days');
+  assert.equal(formatTimeLeft(nowSec + 24 * 3600, now), '24 hours');
+  assert.equal(formatTimeLeft(nowSec + 3600, now), '60 min');
+  assert.equal(formatTimeLeft(nowSec + 30, now), 'under 1 min');
+  assert.equal(formatTimeLeft(nowSec - 1, now), '');
+});
+
+test('createDevicesSection unifies member/admin device lists, filters Mine|All|Personal|Servers, and keeps a single pending keys list', async () => {
+  const ids = [
+    'devices-panel', 'devices', 'devices-count', 'devices-empty', 'devices-err',
+    'devices-intro', 'devices-filter-bar', 'devices-q', 'devices-filter', 'devices-refresh',
+    'device-card-hint', 'add-device-card', 'add-device-close', 'adderr',
+    'pending-keys-wrap', 'pending-keys-title', 'pending-keys', 'pending-keys-err',
+    'add-personal', 'newlink', 'qr', 'computer-line', 'linktext', 'copy', 'expires',
+  ];
+  const { byId, doc } = makeFakeDoc(ids);
+  byId.qr.removeAttribute = () => {};
+
+  const apiCalls = [];
+  const api = async (method, path, body) => {
+    apiCalls.push({ method, path, body });
+    if (method === 'POST' && path === '/devices') {
+      return {
+        id: 77,
+        code: 'k7m4-p9x2-q3w8',
+        short_join: 'demo/k7m4-p9x2-q3w8',
+        join_link: 'https://demo.gate.hogman.network/join#d=k7m4-p9x2-q3w8',
+        join_qr_svg: '<svg/>',
+        expires_at: 1_700_000_000 + 7 * 86400,
+      };
+    }
+    if (method === 'GET' && path === '/admin/devices') {
+      return [
+        { id: 1, name: 'macbook', kind: 'personal', member: 'alice', online: true },
+        { id: 2, name: 'bob-pc', kind: 'personal', member: 'bob', online: false },
+        { id: 3, name: 'photos-srv', kind: 'server', member: 'alice', online: true },
+      ];
+    }
+    if (method === 'GET' && path === '/admin/device-keys') {
+      return [
+        { id: 12, kind: 'personal', member: 'alice', created_at: 1_700_000_000, expires_at: 1_700_604_800 },
+        { id: 21, kind: 'server', member: 'bob', created_at: 1_700_000_100, expires_at: 1_700_604_900 },
+      ];
+    }
+    return { ok: true };
+  };
+  const pressTwice = createPressTwice({ setTimer: () => 1, clearTimer() {} });
+  const cancelledIds = [];
+  let createdCount = 0;
+  let isWork = false;
+  let me = {
+    is_admin: false,
+    member: { id: 1, handle: 'alice' },
+    this_device: { id: 1, name: 'macbook' },
+    device_key_ttl_seconds: 7 * 86400,
+    devices: [{ id: 1, name: 'macbook', kind: 'personal' }],
+    pending_device_keys: [
+      { id: 12, kind: 'personal', created_at: 1_700_000_000, expires_at: 1_700_604_800 },
+      { id: 13, kind: 'server', created_at: 1_700_000_100, expires_at: 1_700_604_900 },
+    ],
+  };
+
+  const section = createDevicesSection({
+    doc,
+    api,
+    pressTwice,
+    getMe: () => me,
+    getIsWork: () => isWork,
+    onAfterDelete: async () => {},
+    onAfterCancelKey: async id => { cancelledIds.push(id); },
+  });
+
+  // Regular member sees only own devices + own pending setup links; filter bar hidden; zero admin calls.
+  section.render();
+  assert.equal(byId['devices-filter-bar'].hidden, true);
+  assert.ok(byId['device-card-hint'].textContent.includes('(valid 7 days)'));
+  assert.equal(byId['pending-keys-wrap'].hidden, false);
+  assert.equal(byId['pending-keys'].children.length, 2);
+
+  // Press-twice Cancel on key #12 sends DELETE /device-keys/12.
+  const cancelBtn = findButton(byId['pending-keys'].children[0], 'Cancel');
+  assert.ok(cancelBtn);
+  await cancelBtn.onclick();
+  assert.equal(apiCalls.length, 0);
+  await cancelBtn.onclick();
+  assert.deepEqual(apiCalls[0], { method: 'DELETE', path: '/device-keys/12', body: undefined });
+  assert.deepEqual(cancelledIds, [12]);
+
+  // Changing device_key_ttl_seconds + Work theme updates card hint dynamically.
+  isWork = true;
+  me = { ...me, device_key_ttl_seconds: 3600, pending_device_keys: [] };
+  section.render();
+  assert.ok(byId['device-card-hint'].textContent.includes('workstation'));
+  assert.ok(byId['device-card-hint'].textContent.includes('(valid 1 hour)'));
+  assert.equal(byId['pending-keys-wrap'].hidden, true);
+
+  // Admin loads unified pen devices and filters Mine | All | Personal | Servers cleanly.
+  isWork = false;
+  me = { ...me, is_admin: true };
+  await section.load();
+  assert.equal(byId['devices-filter-bar'].hidden, false);
+  assert.equal(byId.devices.children.length, 3);
+  assert.equal(byId['pending-keys'].children.length, 2);
+
+  section.setScope('mine');
+  assert.equal(byId.devices.children.length, 2); // alice's macbook + photos-srv
+  assert.equal(byId['pending-keys'].children.length, 1); // only alice's pending key #12
+
+  section.setScope('server');
+  assert.equal(byId.devices.children.length, 1);
+  assert.equal(byId['pending-keys'].children.length, 2); // pen-wide pending list shows member handle
+  const headChildren = byId['pending-keys'].children[1].children[0].children[0].children;
+  assert.ok(headChildren.some(c => c.textContent === 'bob'), 'admin pending key row must show member handle');
+
+  // Personal device adder mints one-time link, shows link + QR, and hides on cancel.
+  const adder = createDeviceLinkAdder({
+    doc,
+    api,
+    clipboard: { writeText: async () => {} },
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+    now: () => 1_700_000_000_000,
+    onKeyCreated: async () => { createdCount += 1; },
+  });
+  await byId['add-personal'].onclick();
+  assert.deepEqual(apiCalls[apiCalls.length - 1], { method: 'POST', path: '/devices', body: { kind: 'personal' } });
+  assert.equal(byId.newlink.hidden, false);
+  assert.equal(byId.linktext.textContent, 'https://demo.gate.hogman.network/join#d=k7m4-p9x2-q3w8');
+  assert.ok(byId.expires.textContent.includes('7 days'));
+  assert.equal(createdCount, 1);
+
+  adder.notifyKeyCancelled(77);
+  assert.equal(byId.newlink.hidden, true);
+});
+
+test('createHostBuilderSection enforces explicit click minting, --link-stdin toggle, single-key fresh revoke, and expiry', async () => {
+  const ids = [
+    'host-mode-hint', 'host-name', 'host-name-row', 'host-private', 'host-target-label',
+    'host-target', 'host-note', 'host-note-label', 'host-preview', 'host-name-err',
+    'host-target-err', 'host-note-err', 'host-step3-title', 'host-remote-cta',
+    'host-get-cmd', 'host-remote-cta-hint', 'host-cmd-box', 'host-cmd-lead',
+    'host-cmd', 'host-copy', 'host-fresh-cmd', 'host-copied', 'host-link-expires',
+    'host-existing-box', 'host-existing-cmd', 'host-copy-existing',
+    'host-stdin-row', 'host-stdin', 'host-stdin-link-wrap', 'host-stdin-link-lead',
+    'host-stdin-link', 'host-copy-stdin-link', 'host-key-warn', 'host-wizard-tip',
+    'host-browser-details', 'host-share-link', 'host-copy-link', 'host-remote-err',
+  ];
+  const { byId, doc } = makeFakeDoc(ids);
+  const modeBtns = [
+    Object.assign(new FakeNode('button'), { dataset: { mode: 'local' } }),
+    Object.assign(new FakeNode('button'), { dataset: { mode: 'remote' } }),
+  ];
+  const osBtns = [
+    Object.assign(new FakeNode('button'), { dataset: { os: 'unix' } }),
+    Object.assign(new FakeNode('button'), { dataset: { os: 'win' } }),
+  ];
+  const presetBtns = [
+    Object.assign(new FakeNode('button'), { dataset: { preset: 'media' } }),
+    Object.assign(new FakeNode('button'), { dataset: { preset: 'port' } }),
+    Object.assign(new FakeNode('button'), { dataset: { preset: 'folder' } }),
+    Object.assign(new FakeNode('button'), { dataset: { preset: 'lan' } }),
+  ];
+  doc.querySelector = sel => {
+    if (sel === '#host-mode button[data-mode="local"]') return modeBtns[0];
+    if (sel === '#host-mode button[data-mode="remote"]') return modeBtns[1];
+    return null;
+  };
+  doc.querySelectorAll = sel => {
+    if (sel === '#host-mode button') return modeBtns;
+    if (sel === '#host-os button') return osBtns;
+    if (sel === '#host-presets button') return presetBtns;
+    return [];
+  };
+
+  let nowMs = 1_700_000_000_000;
+  let intervalFn = null;
+  let copied = '';
+  let nextKeyId = 101;
+  let keysChangedCalls = 0;
+  let failDeleteStatus = 0;
+  const apiCalls = [];
+  const api = async (method, path, body) => {
+    apiCalls.push({ method, path, body });
+    if (method === 'DELETE') {
+      if (failDeleteStatus) {
+        const err = new Error('delete error');
+        err.status = failDeleteStatus;
+        throw err;
+      }
+      return { ok: true };
+    }
+    const id = nextKeyId++;
+    const codes = ['k7m4-p9x2-q3w1', 'k7m4-p9x2-q3w2', 'k7m4-p9x2-q3w3', 'k7m4-p9x2-q3w4'];
+    const code = codes[(id - 101) % codes.length];
+    return {
+      id,
+      code,
+      short_join: `demo/${code}`,
+      join_link: `https://demo.gate.hogman.network/join#s=${code}`,
+      created_at: Math.floor(nowMs / 1000),
+      expires_at: Math.floor(nowMs / 1000) + 7 * 86400,
+    };
+  };
+
+  const sites = [{ name: 'taken.demo.pens.hogman.network', member: 'alice', note: 'Existing' }];
+  const section = createHostBuilderSection({
+    doc,
+    api,
+    clipboard: { writeText: async t => { copied = t; } },
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X)',
+    getMe: () => ({
+      zone: 'demo.pens.hogman.network',
+      this_device: { id: 1, name: 'my-mac' },
+      devices: [{ id: 1 }],
+    }),
+    getIsWork: () => false,
+    getCachedSites: () => sites,
+    onKeysChanged: async () => { keysChangedCalls += 1; },
+    setIntervalFn: fn => { intervalFn = fn; return 1; },
+    clearIntervalFn: () => { intervalFn = null; },
+    now: () => nowMs,
+  });
+
+  // Starts in local mode with Copy disabled until fields are filled; 0 API calls.
+  assert.equal(byId['host-remote-cta'].hidden, true);
+  assert.equal(byId['host-cmd-box'].hidden, false);
+  assert.equal(byId['host-copy'].disabled, true);
+  assert.ok(byId['host-mode-hint'].textContent.includes('my-mac'));
+  assert.equal(apiCalls.length, 0);
+
+  // Port 8096 (media) chip populates 8096; collision check rejects taken site name.
+  byId['host-name'].value = 'taken';
+  byId['host-name'].oninput();
+  presetBtns[0].onclick();
+  assert.equal(byId['host-target'].value, '8096');
+  assert.equal(byId['host-name-err'].hidden, false);
+  assert.ok(byId['host-name-err'].textContent.includes('already in use'));
+  assert.equal(byId['host-copy'].disabled, true);
+
+  // Unused name + folder preset produces short ~/hogman share command (0 API calls).
+  byId['host-name'].value = 'photos';
+  byId['host-name'].oninput();
+  presetBtns[2].onclick(); // ~/Photos
+  byId['host-note'].value = 'Bob\u2019s trips';
+  byId['host-note'].oninput();
+  assert.equal(byId['host-name-err'].hidden, true);
+  assert.equal(byId['host-copy'].disabled, false);
+  assert.equal(byId['host-cmd'].textContent, `~/hogman share --pen demo photos ~/Photos --note='Bob\u2019s trips'`);
+  assert.equal(byId['host-key-warn'].hidden, true);
+
+  // Windows tab doubles curly quote U+2019 cleanly in local PowerShell command.
+  osBtns[1].onclick();
+  assert.equal(
+    byId['host-cmd'].textContent,
+    `& "$env:USERPROFILE\\hogman.exe" 'share' '--pen' 'demo' 'photos' ($HOME + '\\Photos') '--note=Bob\u2019\u2019s trips'`,
+  );
+  await byId['host-copy'].onclick();
+  assert.equal(copied, byId['host-cmd'].textContent);
+
+  // Switch to Mac/Linux + remote mode: CTA visible, command box hidden, ZERO API calls before explicit click.
+  osBtns[0].onclick();
+  modeBtns[1].onclick();
+  assert.equal(byId['host-remote-cta'].hidden, false);
+  assert.equal(byId['host-cmd-box'].hidden, true);
+  assert.equal(byId['host-get-cmd'].disabled, false);
+  assert.equal(apiCalls.length, 0);
+
+  // Explicit click on "Get command for that computer" mints key #101 and reveals single command box + --code shortcut.
+  await byId['host-get-cmd'].onclick();
+  assert.deepEqual(apiCalls[0], { method: 'POST', path: '/devices', body: { kind: 'server' } });
+  assert.equal(keysChangedCalls, 1);
+  assert.equal(byId['host-remote-cta'].hidden, true);
+  assert.equal(byId['host-cmd-box'].hidden, false);
+  assert.equal(byId['host-copy'].disabled, false);
+  assert.equal(byId['host-key-warn'].hidden, false);
+  assert.ok(byId['host-link-expires'].textContent.includes('7 days'));
+  assert.ok(byId['host-cmd'].textContent.includes(`s=k7m4-p9x2-q3w1 share photos ~/Photos --note='Bob\u2019s trips'`));
+  assert.equal(byId['host-existing-box'].hidden, false);
+  assert.equal(byId['host-existing-cmd'].textContent, `~/hogman share photos ~/Photos --note='Bob\u2019s trips' --code demo/k7m4-p9x2-q3w1`);
+  assert.equal(byId['host-stdin-link-wrap'].hidden, true);
+
+  // Checking "Keep the one-time key out of shell history" removes secret from command and reveals setup link.
+  byId['host-stdin'].checked = true;
+  byId['host-stdin'].onchange();
+  assert.ok(byId['host-cmd'].textContent.includes('--link-stdin share photos ~/Photos'));
+  assert.ok(!byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w1'), 'stdin command must not embed secret code');
+  assert.equal(byId['host-existing-box'].hidden, true);
+  assert.equal(byId['host-stdin-link-wrap'].hidden, false);
+  assert.equal(byId['host-stdin-link'].textContent, 'https://demo.gate.hogman.network/join#s=k7m4-p9x2-q3w1');
+
+  // Windows + stdin emits -LinkStdin without embedding code.
+  osBtns[1].onclick();
+  assert.ok(byId['host-cmd'].textContent.includes('-LinkStdin'));
+  assert.ok(!byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w1'));
+  osBtns[0].onclick();
+
+  // "Generate a fresh command" revokes ONLY key #101 before minting key #102.
+  byId['host-stdin'].checked = false;
+  byId['host-stdin'].onchange();
+  await byId['host-fresh-cmd'].onclick();
+  assert.deepEqual(apiCalls[1], { method: 'DELETE', path: '/device-keys/101', body: undefined });
+  assert.deepEqual(apiCalls[2], { method: 'POST', path: '/devices', body: { kind: 'server' } });
+  assert.ok(byId['host-cmd'].textContent.includes('s=k7m4-p9x2-q3w2'));
+  assert.equal(keysChangedCalls, 2);
+
+  // If DELETE fails with non-404 (500), fresh generate aborts without minting a second key.
+  failDeleteStatus = 500;
+  await byId['host-fresh-cmd'].onclick();
+  assert.equal(apiCalls.length, 4); // only the failed DELETE, no POST
+  assert.equal(byId['host-remote-err'].hidden, false);
+  assert.ok(byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w2'));
+
+  // If prior key returned 404 (already used/expired), fresh generate proceeds cleanly to mint #103.
+  failDeleteStatus = 404;
+  await byId['host-fresh-cmd'].onclick();
+  assert.deepEqual(apiCalls[4], { method: 'DELETE', path: '/device-keys/102', body: undefined });
+  assert.deepEqual(apiCalls[5], { method: 'POST', path: '/devices', body: { kind: 'server' } });
+  assert.ok(byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w3'));
+  failDeleteStatus = 0;
+
+  // Private random name hides name row and works even if name box held a taken name.
+  byId['host-name'].value = 'taken';
+  byId['host-private'].checked = true;
+  byId['host-private'].onchange();
+  assert.equal(byId['host-name-row'].hidden, true);
+  assert.equal(byId['host-copy'].disabled, false);
+  assert.ok(byId['host-cmd'].textContent.includes('share --private-name ~/Photos'));
+
+  // External cancellation of key #103 clears the box and returns to CTA cleanly.
+  section.notifyKeyCancelled(103);
+  assert.equal(byId['host-remote-cta'].hidden, false);
+  assert.equal(byId['host-cmd-box'].hidden, true);
+
+  // Mint #104 and verify link expiry clears command and returns to CTA cleanly.
+  await byId['host-get-cmd'].onclick();
+  assert.equal(byId['host-cmd-box'].hidden, false);
+  nowMs += 7 * 86400 * 1000 + 1000;
+  assert.ok(intervalFn);
+  intervalFn();
+  assert.equal(byId['host-remote-cta'].hidden, false);
+  assert.equal(byId['host-cmd-box'].hidden, true);
+  assert.equal(byId['host-key-warn'].hidden, true);
+  section.refresh();
+});
+
+test('portal and join-page HTML/JS contain zero maxlength/maxLength', () => {
+  const dirs = [
+    new URL('../../portal/', import.meta.url),
+    new URL('../../join-page/', import.meta.url),
+  ];
+  const walk = (dirURL) => {
+    const out = [];
+    for (const ent of fs.readdirSync(dirURL, { withFileTypes: true })) {
+      const child = new URL(ent.name + (ent.isDirectory() ? '/' : ''), dirURL);
+      if (ent.isDirectory()) out.push(...walk(child));
+      else if (/\.(html|js|mjs)$/i.test(ent.name)) out.push(child);
+    }
+    return out;
+  };
+  let checked = 0;
+  for (const d of dirs) {
+    const files = walk(d);
+    assert.ok(files.length > 0, `expected HTML/JS files in ${d.pathname}`);
+    for (const f of files) {
+      checked++;
+      const src = fs.readFileSync(f, 'utf8');
+      assert.doesNotMatch(src, /\bmaxlength\b/i, `${f.pathname} must not use maxlength/maxLength`);
+    }
+  }
+  assert.ok(checked >= 5);
+});
+
+test('createPenCodeSection gates on admin+pen_code_supported, manages lifecycle, and enforces press-twice leak containment', async () => {
+  const ids = [
+    'pen-code-card', 'pen-code-title', 'pen-code-badge', 'pen-code-intro',
+    'pen-code-closed', 'pen-code-open-form', 'pen-code-ttl', 'pen-code-max-uses',
+    'pen-code-open-btn', 'pen-code-closed-cap',
+    'pen-code-open', 'pen-code-meta', 'pen-code-cap-note', 'pen-code-restart-note',
+    'pen-code-active-wrap', 'pen-code-qr', 'pen-code-url', 'pen-code-copy-url',
+    'pen-code-extend-ttl', 'pen-code-extend-btn', 'pen-code-rotate-btn', 'pen-code-close-btn',
+    'pen-code-leak', 'pen-code-leak-summary', 'pen-code-leak-skipped', 'pen-code-revoke-btn',
+    'pen-code-info', 'pen-code-err',
+  ];
+  const { byId, doc } = makeFakeDoc(ids);
+  byId['pen-code-qr'].removeAttribute = () => {};
+  byId['pen-code-ttl'].value = '24h';
+  byId['pen-code-max-uses'].value = '5';
+  byId['pen-code-extend-ttl'].value = '7d';
+
+  let me = { is_admin: false, pen_code_supported: false };
+  let isWork = false;
+  const apiCalls = [];
+  let serverState = {
+    open: false,
+    members_used: 2,
+    members_max: 25,
+    devices_used: 4,
+    devices_max: 50,
+    remaining_capacity: 23,
+    capacity_bottleneck: 'member_cap',
+  };
+
+  const api = async (method, path, body) => {
+    apiCalls.push({ method, path, body });
+    if (method === 'GET' && path === '/admin/pen-code') return serverState;
+    if (method === 'POST' && path === '/admin/pen-code') {
+      serverState = {
+        open: true,
+        id: 7,
+        code: 'k7m4-p9x2-q3w8',
+        short_join: 'bobo/k7m4-p9x2-q3w8',
+        url: 'https://bobo.gate.hogman.network/join#c=k7m4-p9x2-q3w8',
+        qr_svg: '<svg/>',
+        expires_at: 1_700_100_000,
+        use_count: 2,
+        max_uses: body.max_uses,
+        members_used: 4,
+        members_max: 500,
+        devices_used: 499,
+        devices_max: 500,
+        remaining_capacity: 1,
+        capacity_bottleneck: 'device_cap',
+        removable_handles: ['bob', 'carol'],
+        skipped_admin_handles: ['dave'],
+      };
+      return serverState;
+    }
+    if (method === 'POST' && path === '/admin/pen-code/extend') {
+      serverState = { ...serverState, expires_at: 1_700_700_000 };
+      return serverState;
+    }
+    if (method === 'DELETE' && path === '/admin/pen-code') {
+      serverState = {
+        open: false,
+        members_used: 4,
+        members_max: 500,
+        devices_used: 499,
+        devices_max: 500,
+        remaining_capacity: 1,
+        capacity_bottleneck: 'device_cap',
+        recent_closed: {
+          id: 7,
+          closed_at: 1_700_050_000,
+          close_reason: 'manual',
+          use_count: 2,
+          removable_handles: ['bob', 'carol'],
+          skipped_admin_handles: ['dave'],
+        },
+      };
+      return serverState;
+    }
+    if (method === 'POST' && path === '/admin/pen-code/revoke-members') {
+      serverState = {
+        open: false,
+        members_used: 2,
+        members_max: 500,
+        devices_used: 497,
+        devices_max: 500,
+        remaining_capacity: 3,
+        capacity_bottleneck: 'device_cap',
+      };
+      return { pen_code_id: body.pen_code_id, closed: true, removed: ['bob', 'carol'], skipped: ['dave'] };
+    }
+    throw new Error(`unexpected api call ${method} ${path}`);
+  };
+
+  let auditRefreshes = 0;
+  let memberRevokes = 0;
+  const copied = [];
+  const pressTwice = createPressTwice({ setTimer: () => 1, clearTimer() {} });
+  const section = createPenCodeSection({
+    doc,
+    api,
+    pressTwice,
+    clipboard: { writeText: async t => copied.push(t) },
+    getMe: () => me,
+    getIsWork: () => isWork,
+    onAuditChanged: () => { auditRefreshes += 1; },
+    onMembersRevoked: async () => { memberRevokes += 1; },
+  });
+
+  // 1. Non-admin (or rollout skew where pen_code_supported is absent) makes ZERO API calls and stays hidden.
+  await section.load();
+  assert.equal(apiCalls.length, 0);
+  assert.equal(byId['pen-code-card'].hidden, true);
+
+  me = { is_admin: true, pen_code_supported: false };
+  await section.load();
+  assert.equal(apiCalls.length, 0);
+  assert.equal(byId['pen-code-card'].hidden, true);
+
+  // 2. Admin with pen_code_supported loads Off state.
+  me = { is_admin: true, pen_code_supported: true };
+  await section.load();
+  assert.equal(apiCalls.length, 1);
+  assert.equal(byId['pen-code-card'].hidden, false);
+  assert.equal(byId['pen-code-closed'].hidden, false);
+  assert.equal(byId['pen-code-open'].hidden, true);
+  assert.equal(byId['pen-code-badge'].textContent, 'Off');
+
+  // 3. Invalid max_uses shows client error without hitting API.
+  byId['pen-code-max-uses'].value = '500';
+  await byId['pen-code-open-form'].onsubmit({ preventDefault() {} });
+  assert.equal(byId['pen-code-err'].hidden, false);
+  assert.equal(apiCalls.length, 1);
+
+  // 4. Turning on group pen code shows QR, link, device-cap bottleneck note, and leak panel.
+  byId['pen-code-max-uses'].value = '5';
+  await byId['pen-code-open-form'].onsubmit({ preventDefault() {} });
+  assert.deepEqual(apiCalls[1], { method: 'POST', path: '/admin/pen-code', body: { ttl: '24h', max_uses: 5 } });
+  assert.equal(byId['pen-code-badge'].textContent, 'Active');
+  assert.equal(byId['pen-code-url'].textContent, 'https://bobo.gate.hogman.network/join#c=k7m4-p9x2-q3w8');
+  assert.match(byId['pen-code-meta'].textContent, /^2 of 5 used · Expires /);
+  assert.equal(byId['pen-code-cap-note'].hidden, false);
+  assert.match(byId['pen-code-cap-note'].textContent, /499\/500 devices used/);
+  assert.equal(byId['pen-code-leak'].hidden, false);
+  assert.match(byId['pen-code-leak-summary'].textContent, /bob, carol/);
+  assert.match(byId['pen-code-leak-skipped'].textContent, /dave/);
+  assert.equal(byId['pen-code-revoke-btn'].textContent, 'Turn off & remove 2 members');
+
+  // Single Copy link button flashes inline 'Copied' feedback cleanly.
+  await byId['pen-code-copy-url'].onclick();
+  assert.deepEqual(copied, ['https://bobo.gate.hogman.network/join#c=k7m4-p9x2-q3w8']);
+  assert.equal(byId['pen-code-copy-url'].textContent, 'Copied');
+
+  // 5. Extend time and press-twice Replace code.
+  await byId['pen-code-extend-btn'].onclick();
+  assert.deepEqual(apiCalls[2], { method: 'POST', path: '/admin/pen-code/extend', body: { ttl: '7d' } });
+
+  await byId['pen-code-rotate-btn'].onclick();
+  assert.equal(apiCalls.length, 3, 'first click on Replace code must only arm');
+  assert.equal(byId['pen-code-rotate-btn'].textContent, 'Replace? Old link stops working now');
+  await byId['pen-code-rotate-btn'].onclick();
+  assert.deepEqual(apiCalls[3], { method: 'POST', path: '/admin/pen-code', body: { ttl: '7d', max_uses: 5 } });
+
+  // 6. Turn off code keeps post-close leak containment visible via recent_closed.
+  await byId['pen-code-close-btn'].onclick();
+  assert.deepEqual(apiCalls[4], { method: 'DELETE', path: '/admin/pen-code', body: undefined });
+  assert.equal(byId['pen-code-badge'].textContent, 'Off');
+  assert.equal(byId['pen-code-leak'].hidden, false);
+  assert.equal(byId['pen-code-revoke-btn'].textContent, 'Remove 2 members');
+
+  // 7. Leak containment requires press-twice confirmation before POST /admin/pen-code/revoke-members.
+  await byId['pen-code-revoke-btn'].onclick();
+  assert.equal(apiCalls.length, 5, 'first click on Remove members must arm without calling API');
+  assert.match(byId['pen-code-revoke-btn'].textContent, /Remove 2 members permanently\? \(bob, carol\)/);
+  await byId['pen-code-revoke-btn'].onclick();
+  assert.deepEqual(apiCalls[5], { method: 'POST', path: '/admin/pen-code/revoke-members', body: { pen_code_id: 7 } });
+  assert.equal(memberRevokes, 1);
+  assert.equal(byId['pen-code-leak'].hidden, true);
+  assert.ok(auditRefreshes >= 4);
+
+  // 8. Restart-hidden notice hides QR/URL while keeping status open.
+  serverState = {
+    open: true,
+    id: 8,
+    code_hidden_after_restart: true,
+    expires_at: 1_700_800_000,
+    use_count: 1,
+    max_uses: 10,
+    members_used: 3,
+    members_max: 25,
+    devices_used: 5,
+    devices_max: 50,
+    remaining_capacity: 9,
+    capacity_bottleneck: 'pen_code_cap',
+  };
+  await section.load();
+  assert.equal(byId['pen-code-restart-note'].hidden, false);
+  assert.equal(byId['pen-code-active-wrap'].hidden, true);
+
+  // 9. Persistent active-code banner + clear sidebar pills (ACTIVE / RENEW) without solo-owner false alerts.
+  const ovDom = makeFakeDoc([
+    'overview-pen-code-badge', 'nav-sites-count', 'nav-devices-count',
+    'nav-members-count', 'nav-invite-live', 'nav-settings-renew',
+  ]);
+  renderOverview(ovDom.doc, {
+    me: { is_admin: true, is_owner: true, owners: 1, devices: [{ id: 1 }], billing: { state: 'active' } },
+    herd: { q: '', total: 3, unfilteredTotal: 3 },
+    cachedSites: [{ name: 'blog.demo.pens.example.com' }],
+    cachedAdminDevices: [{ id: 1 }, { id: 2 }],
+    penCodeView: serverState,
+    isWork: false,
+    activeView: 'sites',
+  });
+  assert.equal(ovDom.byId['overview-pen-code-badge'].hidden, false);
+  assert.equal(ovDom.byId['nav-invite-live'].hidden, false);
+  assert.equal(ovDom.byId['nav-settings-renew'].hidden, true, 'solo owner with healthy billing must not show RENEW pill');
+  assert.equal(ovDom.byId['nav-sites-count'].textContent, '1');
+  assert.equal(ovDom.byId['nav-devices-count'].textContent, '2');
+  assert.equal(ovDom.byId['nav-members-count'].textContent, '3');
+  assert.match(ovDom.byId['overview-pen-code-badge'].textContent, /Group pen code is active.*1 of 10 used.*Expires /);
+
+  // Banner hides while already viewing #invite, while ACTIVE pill remains on the sidebar tab.
+  renderOverview(ovDom.doc, {
+    me: { is_admin: true, is_owner: true, owners: 1, devices: [{ id: 1 }], billing: { state: 'grace' } },
+    herd: { q: '', total: 3, unfilteredTotal: 3 },
+    cachedSites: [],
+    cachedAdminDevices: [],
+    penCodeView: serverState,
+    isWork: true,
+    activeView: 'invite',
+  });
+  assert.equal(ovDom.byId['overview-pen-code-badge'].hidden, true, 'active-code banner hides while on Invite tab');
+  assert.equal(ovDom.byId['nav-invite-live'].hidden, false);
+  assert.equal(ovDom.byId['nav-settings-renew'].hidden, false, 'billing grace period shows RENEW pill on Settings');
+
+  renderOverview(ovDom.doc, {
+    me: { is_admin: true, is_owner: true, owners: 1, devices: [{ id: 1 }], billing: { state: 'active' } },
+    herd: { q: '', total: 3, unfilteredTotal: 3 },
+    cachedSites: [],
+    cachedAdminDevices: [],
+    penCodeView: serverState,
+    isWork: true,
+    activeView: 'members',
+  });
+  assert.match(ovDom.byId['overview-pen-code-badge'].textContent, /Team join code is active.*1 of 10 used.*Expires /);
+
+  // 10. Herd shows pen-code provenance badge and Audit renders pen_code.* labels + warn styles.
+  const herdDom = makeFakeDoc(['herd-err', 'herd-count', 'herd-more', 'herd-q', 'herd-form', 'members', 'solo-owner']);
+  const herd = createHerdSection({
+    doc: herdDom.doc,
+    api: async () => ({
+      total: 1,
+      members: [{ id: 2, handle: 'bob', role: 'member', status: 'active', devices: 1, pen_code_id: 7 }],
+    }),
+    pressTwice,
+    getMe: () => ({ is_admin: true, is_owner: true, owners: 1, member: { id: 1 } }),
+    getIsWork: () => true,
+    onAfterKick: () => {},
+    onAuditChanged: () => {},
+    onOverviewChanged: () => {},
+  });
+  await herd.load(false);
+  const rowText = JSON.stringify(herdDom.byId.members.children);
+  assert.ok(rowText.includes('joined via join code'), 'Work Herd row must show joined via join code tag');
+
+  const auditDom = makeFakeDoc(['audit-err', 'audit-list', 'audit-count', 'audit-empty', 'audit-more', 'audit-refresh']);
+  const audit = createAuditSection({
+    doc: auditDom.doc,
+    api: async () => [
+      { action: 'pen_code.open', actor: 'alice', target: 'pen_code#7', at: 1_700_000_000 },
+      { action: 'pen_code.auto_close', actor: 'system', target: 'pen_code#7', at: 1_700_000_010 },
+      { action: 'pen_code.brute_force_alert', actor: 'system', target: 'bobo.pens.example.com', at: 1_700_000_020 },
+    ],
+    getIsWork: () => false,
+  });
+  await audit.load();
+  const tags = auditDom.byId['audit-list'].children.map(row => row.children[0].children[0].children[0]);
+  assert.equal(tags[0].textContent, 'pen code opened');
+  assert.equal(tags[0].className, 'tag');
+  assert.equal(tags[1].textContent, 'pen code auto-closed');
+  assert.equal(tags[1].className, 'tag warn');
+  assert.equal(tags[2].textContent, 'failed pen-code burst');
+  assert.equal(tags[2].className, 'tag warn');
+});
+
+test('initPortal auto-refreshes directory on focus/visibility and poll without clobbering active edits', async () => {
+  const byId = {};
+  const docListeners = new Map();
+  const winListeners = new Map();
+  let dirBusy = false;
+  const doc = {
+    visibilityState: 'visible',
+    documentElement: { dataset: {} },
+    getElementById: id => (byId[id] ||= new FakeNode('div', id)),
+    createElement: tag => new FakeNode(tag),
+    createTextNode: text => ({ textContent: String(text) }),
+    querySelectorAll: () => [],
+    querySelector: sel => (dirBusy && sel.includes('#directory') ? { busy: true } : null),
+    addEventListener: (ev, fn) => docListeners.set(ev, fn),
+    removeEventListener: ev => docListeners.delete(ev),
+  };
+  const win = {
+    addEventListener: (ev, fn) => winListeners.set(ev, fn),
+    removeEventListener: ev => winListeners.delete(ev),
+  };
+
+  let now = 10000;
+  let intervalFn = null;
+  let clearedId = null;
+  let dirRenderCount = 0;
+  const directoryNode = doc.getElementById('directory');
+  const origReplace = directoryNode.replaceChildren.bind(directoryNode);
+  directoryNode.replaceChildren = (...args) => {
+    dirRenderCount++;
+    return origReplace(...args);
+  };
+
+  let sitesResp = [
+    { name: 'blog.bobo.pens.example.com', short_name: 'blog', member: 'alice', online: true, can_manage: true },
+  ];
+  const meResp = {
+    zone: 'bobo.pens.example.com',
+    member: { id: 1, handle: 'alice' },
+    this_device: { id: 1, name: 'laptop', kind: 'personal' },
+    devices: [{ id: 1, name: 'laptop', kind: 'personal' }],
+    is_admin: false,
+    can_invite: false,
+    network: { theme: 'personal' },
+  };
+  const fetches = [];
+  const fetchFn = async url => {
+    fetches.push(url);
+    const body = url === '/api/directory' ? sitesResp : meResp;
+    return { ok: true, status: 200, async json() { return body; } };
+  };
+
+  const portal = initPortal({
+    doc,
+    win,
+    fetchFn,
+    clipboard: { writeText: async () => {} },
+    navigate: () => {},
+    setIntervalFn: fn => { intervalFn = fn; return 42; },
+    clearIntervalFn: id => { clearedId = id; },
+    nowFn: () => now,
+    autoRefreshIntervalMs: 15000,
+    autoRefreshMinGapMs: 2000,
+  });
+
+  await portal.load();
+  // Allow initial non-awaited loadDirectory() microtasks to settle.
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(byId.directory.children.length, 1);
+  assert.equal(dirRenderCount, 1);
+  assert.equal(typeof intervalFn, 'function');
+
+  // Unchanged poll tick does not re-render #directory DOM.
+  now += 15000;
+  await intervalFn();
+  assert.equal(dirRenderCount, 1, 'unchanged directory should not re-render DOM');
+
+  // New site added from another computer appears automatically on tab focus.
+  sitesResp = [
+    ...sitesResp,
+    { name: 'photos.bobo.pens.example.com', short_name: 'photos', member: 'alice', online: true, can_manage: true },
+  ];
+  now += 5000;
+  winListeners.get('focus')();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(byId.directory.children.length, 2);
+  assert.equal(dirRenderCount, 2);
+
+  // Hidden tab skips background poll completely.
+  const fetchesBeforeHidden = fetches.length;
+  doc.visibilityState = 'hidden';
+  await intervalFn();
+  assert.equal(fetches.length, fetchesBeforeHidden, 'hidden tab must not poll');
+
+  // Active inline editor / armed Remove defers background re-render until finished.
+  sitesResp = [
+    ...sitesResp,
+    { name: 'notes.bobo.pens.example.com', short_name: 'notes', member: 'alice', online: true, can_manage: true },
+  ];
+  doc.visibilityState = 'visible';
+  dirBusy = true;
+  now += 5000;
+  docListeners.get('visibilitychange')();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(byId.directory.children.length, 2, 'must not clobber active inline edit');
+  assert.equal(dirRenderCount, 2);
+
+  // Once editing ends, the next tick picks up the deferred change immediately.
+  dirBusy = false;
+  await intervalFn();
+  assert.equal(byId.directory.children.length, 3);
+  assert.equal(dirRenderCount, 3);
+
+  portal.destroy();
+  assert.equal(clearedId, 42);
+  assert.equal(docListeners.size, 0);
+  assert.equal(winListeners.size, 0);
+});
+
+test('portal copy avoids hardware brand lists', () => {
+  const brandRe = /\b(Mac mini|Raspberry Pi|mini PC|NAS)\b/i;
+  for (const rel of ['../../portal/index.html', '../../portal/js/theme.js', '../../portal/js/host_builder.js']) {
+    const src = fs.readFileSync(new URL(rel, import.meta.url), 'utf8');
+    assert.equal(brandRe.test(src), false, `${rel} should not list specific hardware brands`);
+  }
+});
+
+test('strict allowlist hash router blocks unknown/secret fragments and restricts regular members from admin views', async () => {
+  assert.deepEqual([...PORTAL_VIEWS], ['sites', 'devices', 'members', 'invite', 'activity', 'settings']);
+  const adminMe = { is_admin: true, can_invite: true, devices: [{ id: 1 }] };
+  const inviterMe = { is_admin: false, can_invite: true, devices: [{ id: 1 }] };
+  const memberMe = { is_admin: false, can_invite: false, devices: [{ id: 1 }] };
+
+  // Valid views and legacy aliases resolve cleanly.
+  assert.deepEqual(resolvePortalView('#sites', adminMe), { view: 'sites', openHost: false });
+  assert.deepEqual(resolvePortalView('#host', memberMe), { view: 'sites', openHost: true });
+  assert.deepEqual(resolvePortalView('#mine', memberMe), { view: 'devices', openHost: false });
+  assert.deepEqual(resolvePortalView('#all-devices', adminMe), { view: 'devices', openHost: false });
+  assert.deepEqual(resolvePortalView('#herd', adminMe), { view: 'members', openHost: false });
+  assert.deepEqual(resolvePortalView('#invite', adminMe), { view: 'invite', openHost: false });
+  assert.deepEqual(resolvePortalView('#invites', inviterMe), { view: 'invite', openHost: false });
+  assert.deepEqual(resolvePortalView('#members', inviterMe), { view: 'sites', openHost: false });
+  assert.deepEqual(resolvePortalView('#audit', adminMe), { view: 'activity', openHost: false });
+  assert.deepEqual(resolvePortalView('#settings', memberMe), { view: 'settings', openHost: false });
+
+  // Secret-like or untrusted hashes always fall back to 'sites' (never parsed or echoed).
+  for (const bad of ['#k=secret123', '#c=k7m4-p9x2-q3w8', '#d=k7m4-p9x2-q3w8', '#s=k7m4-p9x2-q3w8', '#i=k7m4-p9x2-q3w8', '#__proto__', '#constructor', '#<img src=x>']) {
+    assert.deepEqual(resolvePortalView(bad, adminMe), { view: 'sites', openHost: false }, `bad hash ${bad}`);
+  }
+
+  // Regular member navigating directly to #members, #invite, or #activity falls back to 'sites' and makes zero /api/admin/* calls.
+  assert.deepEqual(resolvePortalView('#members', memberMe), { view: 'sites', openHost: false });
+  assert.deepEqual(resolvePortalView('#invite', memberMe), { view: 'sites', openHost: false });
+  assert.deepEqual(resolvePortalView('#activity', memberMe), { view: 'sites', openHost: false });
+
+  const byId = {};
+  const winListeners = new Map();
+  const doc = {
+    visibilityState: 'visible',
+    documentElement: { dataset: {} },
+    getElementById: id => (byId[id] ||= new FakeNode('div', id)),
+    createElement: tag => new FakeNode(tag),
+    createTextNode: text => ({ textContent: String(text) }),
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  const win = {
+    addEventListener: (ev, fn) => winListeners.set(ev, fn),
+    removeEventListener: ev => winListeners.delete(ev),
+  };
+  const loc = { hash: '#activity' };
+  const fetched = [];
+  const portal = initPortal({
+    doc,
+    win,
+    loc,
+    fetchFn: async url => {
+      fetched.push(url);
+      if (url === '/api/directory') return { ok: true, status: 200, async json() { return []; } };
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            zone: 'demo.pens.example.com',
+            member: { id: 2, handle: 'bob', role: 'member' },
+            this_device: { id: 2, name: 'bob-laptop', kind: 'personal' },
+            devices: [{ id: 2, name: 'bob-laptop', kind: 'personal' }],
+            is_admin: false,
+            is_owner: false,
+            can_invite: false,
+            billing: { plan: 'personal', state: 'active', paid_until: '2027-01-01T00:00:00Z' },
+          };
+        },
+      };
+    },
+    clipboard: { writeText: async () => {} },
+    navigate: () => {},
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+  await portal.load();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(portal.getActiveView(), 'sites');
+  assert.equal(byId['view-sites'].hidden, false);
+  assert.equal(byId['view-activity'].hidden, true);
+  assert.equal(byId['nav-members'].hidden, true);
+  assert.equal(byId['nav-invite'].hidden, true);
+  assert.equal(byId['nav-activity'].hidden, true);
+  assert.equal(byId['nav-settings'].hidden, false);
+  assert.equal(byId['pen-delete'].hidden, true);
+  assert.ok(fetched.every(u => !u.startsWith('/api/admin/')), `regular member must not call admin APIs: ${fetched}`);
+
+  // Navigating to #settings shows read-only Pen & plan card while keeping #pen-delete hidden.
+  loc.hash = '#settings';
+  winListeners.get('hashchange')();
+  assert.equal(portal.getActiveView(), 'settings');
+  assert.equal(byId['view-settings'].hidden, false);
+  assert.equal(byId['pen-delete'].hidden, true);
+  assert.ok(byId['settings-kv'].children.some(c => c.textContent && c.textContent.includes('Paid until 2027-01-01')));
+
+  // Settings plan renderer shows Renew now for admins in grace period.
+  const planDom = makeFakeDoc(['settings-kv', 'settings-renew-row', 'settings-plan-err']);
+  renderSettingsPlan(
+    { doc: planDom.doc, api: async () => ({ url: 'https://billing.example.com/renew/1' }), navigate: () => {} },
+    {
+      zone: 'demo.pens.example.com',
+      member: { handle: 'alice', role: 'owner' },
+      this_device: { name: 'macbook' },
+      is_admin: true,
+      is_owner: true,
+      owners: 1,
+      billing: { plan: 'personal', state: 'grace', can_renew: true, grace_until: '2026-12-31T00:00:00Z' },
+    },
+  );
+  assert.equal(planDom.byId['settings-renew-row'].hidden, false);
+  assert.ok(findButton(planDom.byId['settings-renew-row'], 'Renew now'));
+
+  portal.destroy();
+});
+
+test('copyToClipboard flashes inline button state, shows auto-dismissing toast, and portal omits redundant Copy code buttons', async () => {
+  const { byId, doc } = makeFakeDoc(['copy-toast', 'b1', 'b2']);
+  byId['copy-toast'].hidden = true;
+  byId.b1.textContent = 'Copy link';
+  byId.b2.textContent = 'Copy command';
+
+  const timers = new Map();
+  let nextId = 1;
+  const cleared = [];
+  const opts = {
+    setTimer: (fn, ms) => {
+      const id = nextId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimer: id => {
+      cleared.push(id);
+      timers.delete(id);
+    },
+  };
+
+  let copied = '';
+  const okClip = { writeText: async text => { copied = text; } };
+  assert.equal(await copyToClipboard('https://demo.example/join#i=abc', byId.b1, okClip, opts), true);
+  assert.equal(copied, 'https://demo.example/join#i=abc');
+  assert.equal(byId.b1.textContent, 'Copied');
+  assert.equal(byId['copy-toast'].hidden, false);
+  assert.equal(byId['copy-toast'].textContent, 'Copied to clipboard');
+  assert.equal(byId['copy-toast'].classList.contains('is-error'), false);
+  assert.equal(timers.get(1).ms, 1600);
+  assert.equal(timers.get(2).ms, 2000);
+
+  // Rapid double-click on b1 preserves its original 'Copy link' label and cancels prior timers.
+  assert.equal(await copyToClipboard('https://demo.example/join#i=abc', byId.b1, okClip, opts), true);
+  assert.deepEqual(cleared, [1, 2]);
+  assert.equal(byId.b1.textContent, 'Copied');
+
+  // Repeat copy on a second button cancels the active toast timer and flashes b2 too.
+  assert.equal(await copyToClipboard('~/hogman join demo/abc', byId.b2, okClip, opts), true);
+  assert.deepEqual(cleared, [1, 2, 4]);
+  assert.equal(byId.b2.textContent, 'Copied');
+  assert.equal(byId['copy-toast'].hidden, false);
+
+  // Firing timers restores original labels and dismisses/clears the toast.
+  timers.get(3).fn();
+  assert.equal(byId.b1.textContent, 'Copy link');
+  timers.get(5).fn();
+  assert.equal(byId.b2.textContent, 'Copy command');
+  timers.get(6).fn();
+  assert.equal(byId['copy-toast'].hidden, true);
+  assert.equal(byId['copy-toast'].textContent, '');
+
+  // Clipboard error shows an error toast without mutating the button text.
+  const failClip = { writeText: async () => { throw new Error('denied'); } };
+  assert.equal(await copyToClipboard('secret', byId.b1, failClip, opts), false);
+  assert.equal(byId.b1.textContent, 'Copy link');
+  assert.equal(byId['copy-toast'].hidden, false);
+  assert.equal(byId['copy-toast'].textContent, 'Copy failed');
+  assert.equal(byId['copy-toast'].classList.contains('is-error'), true);
+  timers.get(7).fn();
+  assert.equal(byId['copy-toast'].hidden, true);
+  assert.equal(byId['copy-toast'].classList.contains('is-error'), false);
+
+  // Portal HTML contains the live status toast, dedicated Invite tab, clear sidebar pills, and omits removed drawers/dots/redundant copy controls.
+  const html = fs.readFileSync(new URL('../../portal/index.html', import.meta.url), 'utf8');
+  assert.match(html, /id="copy-toast"[^>]*role="status"[^>]*aria-live="polite"[^>]*hidden/);
+  assert.match(html, /id="view-invite"/);
+  assert.match(html, /id="nav-invite"/);
+  assert.match(html, /id="nav-invite-live"/);
+  assert.match(html, /id="nav-settings-renew"/);
+  for (const removedId of [
+    'invite-copy-code', 'copy-device-code', 'device-cli-wrap',
+    'pen-code-copy-code', 'pen-code-cli', 'pen-code-copy-cli',
+    'nav-members-dot', 'nav-settings-dot',
+    'toggle-pen-code-btn', 'toggle-invite-btn',
+    'close-pen-code-card', 'close-invite-card',
+  ]) {
+    assert.doesNotMatch(html, new RegExp(`id="${removedId}"`), `removed element #${removedId} still in index.html`);
+  }
+});
+
+test('pen code meta and overview banner default omitted use_count (Go omitempty 0) to 0', async () => {
+  const freshView = {
+    open: true,
+    id: 9,
+    code: 'k7m4-p9x2-q3w8',
+    short_join: 'demo/k7m4-p9x2-q3w8',
+    url: 'https://demo.gate.hogman.network/join#c=k7m4-p9x2-q3w8',
+    qr_svg: '<svg/>',
+    expires_at: 1_700_100_000,
+    max_uses: 10,
+  };
+  const penIds = [
+    'pen-code-card', 'pen-code-title', 'pen-code-badge', 'pen-code-intro',
+    'pen-code-closed', 'pen-code-closed-cap', 'pen-code-open-form', 'pen-code-ttl',
+    'pen-code-max-uses', 'pen-code-open-btn', 'pen-code-open', 'pen-code-meta',
+    'pen-code-cap-note', 'pen-code-restart-note', 'pen-code-active-wrap',
+    'pen-code-qr', 'pen-code-url', 'pen-code-copy-url', 'pen-code-extend-btn', 'pen-code-rotate-btn',
+    'pen-code-close-btn', 'pen-code-leak', 'pen-code-leak-summary',
+    'pen-code-leak-skipped', 'pen-code-revoke-btn', 'pen-code-err',
+  ];
+  const { byId, doc } = makeFakeDoc(penIds);
+  byId['pen-code-qr'].removeAttribute = () => {};
+  const section = createPenCodeSection({
+    doc,
+    api: async () => freshView,
+    pressTwice: createPressTwice({ setTimer: () => 1, clearTimer() {} }),
+    clipboard: { writeText: async () => {} },
+    getMe: () => ({ is_admin: true, pen_code_supported: true }),
+    getIsWork: () => false,
+  });
+  await section.load();
+  assert.match(byId['pen-code-meta'].textContent, /^0 of 10 used /);
+  assert.doesNotMatch(byId['pen-code-meta'].textContent, /undefined/);
+
+  const ov = makeFakeDoc([
+    'nav-sites-count', 'nav-devices-count', 'nav-members-count',
+    'nav-invite-live', 'overview-pen-code-badge', 'nav-settings-renew',
+  ]);
+  renderOverview(ov.doc, {
+    me: { is_admin: true, devices: [] },
+    cachedSites: [],
+    isWork: false,
+    penCodeView: freshView,
+  });
+  assert.match(ov.byId['overview-pen-code-badge'].textContent, /0 of 10 used/);
+  assert.doesNotMatch(ov.byId['overview-pen-code-badge'].textContent, /undefined/);
+});
+
+test('formatAuditDetail and createAuditSection format raw Unix expires_at timestamps into readable dates', async () => {
+  const formatted = formatAuditDetail('max_uses=10 expires_at=1796482843');
+  assert.ok(formatted.startsWith('max_uses=10 expires '), `unexpected formatted detail: ${formatted}`);
+  assert.doesNotMatch(formatted, /1796482843/);
+  assert.equal(formatAuditDetail('role=member'), 'role=member');
+
+  const { byId, doc } = makeFakeDoc(['audit-list', 'audit-count', 'audit-empty', 'audit-more', 'audit-refresh', 'audit-err']);
+  const audit = createAuditSection({
+    doc,
+    api: async () => [
+      { id: 1, at: 1796396400, actor: 'alice', action: 'pen_code.open', target: 'pen_code#1', detail: 'max_uses=10 expires_at=1796482843' },
+    ],
+  });
+  await audit.load();
+  const rowJSON = JSON.stringify(byId['audit-list'].children);
+  assert.ok(rowJSON.includes('max_uses=10 expires '), `expected formatted expires timestamp in row: ${rowJSON}`);
+  assert.ok(!rowJSON.includes('1796482843'), `raw Unix epoch leaked into rendered audit row: ${rowJSON}`);
+});
+
+test('closed pen-code card hides headroom note when remaining_capacity >= 100 and shows tight device/member caps', async () => {
+  const penIds = [
+    'pen-code-card', 'pen-code-title', 'pen-code-badge', 'pen-code-intro',
+    'pen-code-closed', 'pen-code-closed-cap', 'pen-code-open-form', 'pen-code-ttl',
+    'pen-code-max-uses', 'pen-code-open-btn', 'pen-code-open', 'pen-code-meta',
+    'pen-code-cap-note', 'pen-code-restart-note', 'pen-code-active-wrap',
+    'pen-code-qr', 'pen-code-url', 'pen-code-copy-url', 'pen-code-extend-btn',
+    'pen-code-rotate-btn', 'pen-code-close-btn', 'pen-code-leak', 'pen-code-leak-summary',
+    'pen-code-leak-skipped', 'pen-code-revoke-btn', 'pen-code-err',
+  ];
+  const { byId, doc } = makeFakeDoc(penIds);
+  byId['pen-code-qr'].removeAttribute = () => {};
+  let mockView = null;
+  const sec = createPenCodeSection({
+    doc,
+    api: async () => mockView,
+    getMe: () => ({ is_admin: true, pen_code_supported: true }),
+    getIsWork: () => false,
+  });
+
+  // 1. 495 remaining (>= 100 max_uses input cap): stay hidden even with device_cap bottleneck!
+  mockView = {
+    open: false,
+    remaining_capacity: 495,
+    capacity_bottleneck: 'device_cap',
+    devices_used: 5,
+    devices_max: 500,
+    members_used: 3,
+    members_max: 500,
+  };
+  await sec.load();
+  assert.equal(byId['pen-code-closed-cap'].hidden, true);
+  assert.equal(byId['pen-code-closed-cap'].textContent, '');
+
+  // 2. Tight device cap (< 100): show device headroom note.
+  mockView = {
+    open: false,
+    remaining_capacity: 7,
+    capacity_bottleneck: 'device_cap',
+    devices_used: 5,
+    devices_max: 12,
+    members_used: 3,
+    members_max: 6,
+  };
+  await sec.load();
+  assert.equal(byId['pen-code-closed-cap'].hidden, false);
+  assert.match(byId['pen-code-closed-cap'].textContent, /Room for up to 7 more joins.*5\/12 devices used/);
+
+  // 3. Tight member cap (< 100): show member headroom note.
+  mockView = {
+    open: false,
+    remaining_capacity: 3,
+    capacity_bottleneck: 'member_cap',
+    devices_used: 5,
+    devices_max: 12,
+    members_used: 3,
+    members_max: 6,
+  };
+  await sec.load();
+  assert.equal(byId['pen-code-closed-cap'].hidden, false);
+  assert.match(byId['pen-code-closed-cap'].textContent, /Room for up to 3 more joins.*3\/6 members used/);
+
+  // 4. Full (remaining_capacity === 0): show full message.
+  mockView = {
+    open: false,
+    remaining_capacity: 0,
+    capacity_bottleneck: 'member_cap',
+    devices_used: 6,
+    devices_max: 12,
+    members_used: 6,
+    members_max: 6,
+  };
+  await sec.load();
+  assert.equal(byId['pen-code-closed-cap'].hidden, false);
+  assert.match(byId['pen-code-closed-cap'].textContent, /reached its member or device limit/);
+});
+
+test('createApiClient defaults JSON header on bodyless POST/PATCH and AUDIT_ACTION_LABELS resists prototype keys', async () => {
+  const seen = [];
+  const api = createApiClient(async (url, init) => {
+    seen.push({ url, init });
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  });
+  await api('POST', '/admin/members/bob/resume');
+  assert.equal(seen[0].init.headers['Content-Type'], 'application/json');
+  assert.equal(seen[0].init.body, '{}');
+
+  const { byId, doc } = makeFakeDoc(['audit-list', 'audit-count', 'audit-empty', 'audit-more', 'audit-refresh', 'audit-err']);
+  const audit = createAuditSection({
+    doc,
+    api: async () => [{ id: 1, at: 1796396400, actor: 'sys', action: 'constructor', target: 'x' }],
+  });
+  await audit.load();
+  const rowJSON = JSON.stringify(byId['audit-list'].children);
+  assert.ok(rowJSON.includes('"constructor"'), 'Object.prototype keys must render as raw action name, not function string');
+  assert.ok(!rowJSON.includes('function Object'), 'must not resolve Object.prototype.constructor');
+});
+
+test('createInvitesSection clears active invite reveal when revoked and applyWorkTheme updates favicon', async () => {
+  const ids = [
+    'invites', 'invites-title', 'invite-err', 'invite-form', 'invite-note',
+    'invite-make', 'invite-new', 'invite-qr', 'invite-link', 'invite-exp', 'invite-copy',
+  ];
+  const { byId, doc } = makeFakeDoc(ids);
+  let openInvites = [];
+  const api = async (method, path) => {
+    if (method === 'POST' && path === '/invites') {
+      const inv = { id: 42, state: 'open', note: 'Bob', expires_at: 1_800_000_000, url: 'https://demo.gate.hogman.network/join#i=abcd-efgh-jkmn', qr_svg: '<svg/>' };
+      openInvites = [inv];
+      return inv;
+    }
+    if (method === 'DELETE' && path === '/invites/42') {
+      openInvites = [];
+      return {};
+    }
+    return openInvites;
+  };
+  const inv = createInvitesSection({
+    doc,
+    api,
+    pressTwice: createPressTwice({ setTimer: () => 1, clearTimer() {} }),
+    clipboard: { writeText: async () => {} },
+    getMe: () => ({ is_admin: true }),
+  });
+  byId['invite-note'].value = 'Bob';
+  await byId['invite-form'].onsubmit({ preventDefault() {} });
+  assert.equal(byId['invite-new'].hidden, false);
+  assert.match(byId['invite-link'].textContent, /#i=abcd-efgh-jkmn/);
+
+  const revokeBtn = byId.invites.children[0].children.find(c => c.tag === 'button');
+  await revokeBtn.onclick(); // arm
+  await revokeBtn.onclick(); // confirm
+  assert.equal(byId['invite-new'].hidden, true, 'revoking displayed invite must hide #invite-new');
+  assert.equal(byId['invite-link'].textContent, '');
+
+  // applyWorkTheme updates favicon links to /work-favicon.svg and applies work theme dataset.
+  const workDoc = makeFakeDoc(['brand-name', 'brand-tag', 'foot-links', 'foot-tagline']).doc;
+  workDoc.documentElement = { dataset: {} };
+  const iconLink = { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; } };
+  workDoc.querySelector = () => null;
+  workDoc.querySelectorAll = sel => (sel === 'link[rel="icon"]' ? [iconLink] : []);
+  applyWorkTheme(workDoc);
+  assert.equal(workDoc.documentElement.dataset.theme, 'work');
+  assert.equal(iconLink.attrs.href, '/work-favicon.svg');
+  assert.equal(iconLink.attrs.type, 'image/svg+xml');
+});
+
+test('createHerdSection handles omitted members array, refreshes owners on role change, and clears search timer on destroy', async () => {
+  const ids = ['members', 'herd-count', 'herd-more', 'herd-err', 'herd-q', 'herd-form', 'solo-owner'];
+  const { byId, doc } = makeFakeDoc(ids);
+  let ownersRefreshed = 0;
+  let clearedTimers = 0;
+  const scheduled = [];
+  const me = { member: { id: 1, handle: 'owner' }, is_owner: true, owners: 1 };
+  let mode = 'null';
+  const herd = createHerdSection({
+    doc,
+    api: async (method, path) => {
+      if (method === 'GET' && path.startsWith('/admin/herd')) {
+        if (mode === 'null') return { total: 0 };
+        return { total: 1, members: [{ id: 2, handle: 'bob', role: 'admin', status: 'active', devices: 1 }] };
+      }
+      return {};
+    },
+    pressTwice: createPressTwice({ setTimer: () => 1, clearTimer() {} }),
+    getMe: () => me,
+    getIsWork: () => false,
+    onAfterKick() {},
+    onAuditChanged() {},
+    onOverviewChanged() {},
+    onOwnersChanged() { ownersRefreshed++; },
+    setTimerFn(fn) {
+      const id = scheduled.length + 1;
+      scheduled.push({ id, fn });
+      return id;
+    },
+    clearTimerFn(id) {
+      if (id != null) clearedTimers++;
+    },
+  });
+
+  // Null/omitted r.members must not throw TypeError.
+  await herd.load(false);
+  assert.equal(byId.members.children.length, 0);
+
+  // Promote admin to owner triggers onOwnersChanged so settings/pen-delete refresh and restores focus.
+  mode = 'one';
+  await herd.load(false);
+  const row = byId.members.children[0];
+  const drawer = row.children.find(c => c.className === 'member-drawer');
+  const roleGroup = drawer.children[1];
+  const makeOwnerBtn = roleGroup.children.find(c => c.textContent === 'Make owner');
+  makeOwnerBtn.focus();
+  await makeOwnerBtn.onclick(); // arm
+  await makeOwnerBtn.onclick(); // confirm
+  assert.equal(ownersRefreshed, 1);
+  assert.equal(doc.activeElement.className, 'link manage-btn', 'redraw() must restore focus to .manage-btn');
+
+  // Pending search debounce timer is cleared by destroy().
+  byId['herd-q'].value = 'bob';
+  byId['herd-q'].oninput();
+  assert.equal(scheduled.length, 1);
+  herd.destroy();
+  assert.equal(clearedTimers, 1);
+});
+
+test('portal transitions to renew_only on background refresh, resets #host hash on close, and clears device adder on close', async () => {
+  const ids = [
+    'whoami', 'hello', 'sidebar', 'nav-backdrop', 'nav-toggle', 'nav-links',
+    'nav-sites', 'nav-devices', 'nav-members', 'nav-invite', 'nav-activity', 'nav-settings',
+    'view-sites', 'view-devices', 'view-members', 'view-invite', 'view-activity', 'view-settings',
+    'sites', 'directory', 'sites-empty', 'sites-err', 'sites-info',
+    'host', 'toggle-host-btn', 'close-host-btn',
+    'billing-banner', 'overview-pen-code-badge', 'settings-kv', 'settings-renew-row', 'settings-plan-err',
+    'pen-delete', 'add-personal', 'add-device-card', 'add-device-close', 'adderr', 'newlink', 'linktext', 'qr', 'expires', 'copy',
+    'invite-form', 'invite-note', 'invite-make', 'invite-err', 'invites', 'invites-title',
+    'herd-body', 'herd-form', 'herd-q', 'herd-more', 'herd-err', 'herd-count', 'members', 'solo-owner',
+    'audit-list', 'audit-count', 'audit-empty', 'audit-more', 'audit-refresh', 'audit-err',
+  ];
+  const { byId, doc } = makeFakeDoc(ids);
+  doc.visibilityState = 'visible';
+  let billingState = 'active';
+  const loc = { hash: '#host' };
+  let replacedHash = null;
+  const win = {
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: () => ({ matches: true }),
+    history: { replaceState(_s, _t, url) { replacedHash = url; loc.hash = url; } },
+  };
+  let nowVal = 1_700_000_000_000;
+  const portal = initPortal({
+    doc,
+    win,
+    loc,
+    nowFn: () => nowVal,
+    setIntervalFn: () => 1,
+    clearIntervalFn() {},
+    fetchFn: async url => {
+      if (url === '/api/me') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            zone: 'demo.pens.hogman.network',
+            member: { id: 1, handle: 'alice', role: 'owner' },
+            this_device: { id: 10, name: 'mac' },
+            is_admin: true,
+            is_owner: true,
+            owners: 1,
+            devices: [{ id: 10, name: 'mac', kind: 'personal' }],
+            billing: { state: billingState, can_renew: true, wake_until: '2026-12-06T00:00:00Z' },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    },
+  });
+  await portal.load();
+  assert.equal(byId.host.hidden, false);
+  assert.equal(byId.sidebar.inert, true, 'closed mobile sidebar must be inert');
+
+  // Closing #host resets location hash from #host to #sites so clicking #host again works.
+  byId['close-host-btn'].onclick();
+  assert.equal(byId.host.hidden, true);
+  assert.equal(replacedHash, '#sites');
+
+  // Background refresh transitioning to renew_only renders banner and locks down all views.
+  billingState = 'renew_only';
+  nowVal += 5000;
+  await portal.refreshInBackground({ respectGap: false });
+  assert.equal(byId['billing-banner'].hidden, false);
+  assert.equal(byId['view-sites'].hidden, true);
+  assert.equal(byId['nav-sites'].hidden, true);
+
+  // Closing #add-device-card clears the secret link and stops its interval.
+  let clearedAddTimer = 0;
+  const adder = createDeviceLinkAdder({
+    doc,
+    api: async () => ({ id: 9, join_link: 'https://demo.gate.hogman.network/join#d=k7m4-p9x2-q3w8', expires_at: 1_800_000_000, join_qr_svg: '<svg/>' }),
+    clipboard: { writeText: async () => {} },
+    setIntervalFn: () => 77,
+    clearIntervalFn(id) { if (id === 77) clearedAddTimer++; },
+  });
+  await adder.add();
+  assert.equal(byId.linktext.textContent, 'https://demo.gate.hogman.network/join#d=k7m4-p9x2-q3w8');
+  byId['add-device-close'].onclick();
+  assert.equal(byId['add-device-card'].hidden, true);
+  assert.equal(byId.linktext.textContent, '', 'closing add-device card must wipe secret link from DOM');
+  assert.equal(clearedAddTimer, 1, 'closing add-device card must stop 15s countdown timer');
+});

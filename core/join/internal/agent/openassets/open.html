@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Open {{.Zone}} · Hogman</title>
+<link rel="stylesheet" href="/open.css">
+</head>
+<body>
+<main class="shell" id="open-app" data-home-url="{{.HomeURL}}" data-zone="{{.Zone}}" data-pac-url="{{.PACURL}}">
+  <section class="card" id="open-card" hidden aria-live="polite">
+    <p class="status-pill" id="status-pill">
+      <span class="status-dot" id="status-dot" aria-hidden="true"></span>
+      <span id="status-text">Waiting for browser setup&hellip;</span>
+    </p>
+    {{if .ExtensionSupported}}
+    <h1>One last step: enable this pen in your browser</h1>
+    <p class="intro">Your computer is connected to <strong>{{.Zone}}</strong>. Because pens stay isolated by browser profile, your browser won't open pen sites until you turn it on once.</p>
+
+    <div class="step-box">
+      <p><strong>Already installed the Hogman extension?</strong> Click the Hogman icon in your browser toolbar and check the box for <code>{{.Zone}}</code>. This page will open your pen automatically as soon as you turn it on.</p>
+    </div>
+
+    <div class="ext-section">
+      <p class="ext-heading">Need the extension?</p>
+      <div class="ext-btn-row">
+        <a class="ext-btn" href="{{.ChromeURL}}" target="_blank" rel="noopener noreferrer">
+          <span class="ext-btn-title">Add to Chrome</span>
+          <span class="ext-btn-sub">Chrome Web Store &middot; Chrome, Brave, Edge, Arc, Vivaldi</span>
+        </a>
+        <a class="ext-btn" href="{{.FirefoxURL}}" target="_blank" rel="noopener noreferrer">
+          <span class="ext-btn-title">Add to Firefox</span>
+          <span class="ext-btn-sub">Firefox Add-ons (AMO) &middot; Firefox desktop</span>
+        </a>
+      </div>
+      <p class="hint">The Firefox extension passed Mozilla's automated screening; a human review on AMO may still happen.</p>
+    </div>
+
+    <p class="timeout-note" id="timeout-note" hidden>Stopped checking automatically. Once you turn on <code>{{.Zone}}</code> in the extension, click Open pen home page or Check again.</p>
+
+    <div class="actions">
+      <a class="btn primary" id="open-home" href="{{.HomeURL}}">Open {{.HomeURL}}</a>
+      <button class="btn ghost" id="check-again" type="button" hidden>Check again</button>
+    </div>
+
+    <details class="manual-pac" id="manual-pac">
+      <summary>Using Safari or setting the proxy by hand?</summary>
+      <div class="manual-pac-body">
+        <p class="hint">Paste this automatic proxy URL once into your OS or browser proxy settings (only pen sites use it; regular browsing goes direct):</p>
+        <div class="pac-row">
+          <code id="pac-url">{{.PACURL}}</code>
+          <button class="btn small ghost" id="copy-pac" type="button">Copy proxy URL</button>
+        </div>
+        <ul class="os-hints">
+          <li><strong>macOS (Safari):</strong> System Settings &rarr; Network &rarr; Details&hellip; &rarr; Proxies &rarr; Automatic proxy configuration.</li>
+          <li><strong>Windows:</strong> Settings &rarr; Network &amp; internet &rarr; Proxy &rarr; Use setup script.</li>
+          <li><strong>Firefox:</strong> Settings &rarr; Network Settings &rarr; Automatic proxy configuration URL.</li>
+        </ul>
+      </div>
+    </details>
+    {{else}}
+    <h1>One last step: set your browser's automatic proxy</h1>
+    <p class="intro">Your computer is connected to <strong>{{.Zone}}</strong>. The Hogman browser extension only covers pens on <code>hogman.network</code>, so set the one-time automatic proxy URL below to open this pen in your browser.</p>
+
+    <div class="step-box">
+      <p>Paste this automatic proxy URL once into your OS or browser proxy settings (only pen sites use it; regular browsing goes direct). This page will open your pen automatically as soon as it's active:</p>
+      <div class="pac-row">
+        <code id="pac-url">{{.PACURL}}</code>
+        <button class="btn small ghost" id="copy-pac" type="button">Copy proxy URL</button>
+      </div>
+      <ul class="os-hints">
+        <li><strong>macOS (Safari, Chrome, Brave, Edge):</strong> System Settings &rarr; Network &rarr; Details&hellip; &rarr; Proxies &rarr; Automatic proxy configuration.</li>
+        <li><strong>Windows:</strong> Settings &rarr; Network &amp; internet &rarr; Proxy &rarr; Use setup script.</li>
+        <li><strong>Linux / Firefox:</strong> Firefox Settings &rarr; Network Settings &rarr; Automatic proxy configuration URL (or GNOME Network Proxy &rarr; Automatic).</li>
+      </ul>
+      <p class="hint">Using a VPN on macOS? Pause it while opening this pen over the system proxy, or use Firefox's built-in automatic proxy setting.</p>
+    </div>
+
+    <p class="timeout-note" id="timeout-note" hidden>Stopped checking automatically. Once your automatic proxy URL is set, click Open {{.HomeURL}} or Check again.</p>
+
+    <div class="actions">
+      <a class="btn primary" id="open-home" href="{{.HomeURL}}">Open {{.HomeURL}}</a>
+      <button class="btn ghost" id="check-again" type="button" hidden>Check again</button>
+    </div>
+    {{end}}
+  </section>
+  <noscript>
+    <section class="card">
+      {{if .ExtensionSupported}}
+      <h1>One last step: enable this pen in your browser</h1>
+      <p class="intro">Your computer is connected to <strong>{{.Zone}}</strong>. Enable <code>{{.Zone}}</code> in the Hogman browser extension, then open <a href="{{.HomeURL}}">{{.HomeURL}}</a>.</p>
+      {{else}}
+      <h1>One last step: set your browser's automatic proxy</h1>
+      <p class="intro">Your computer is connected to <strong>{{.Zone}}</strong>. The Hogman browser extension only covers pens on <code>hogman.network</code>. Set your automatic proxy URL to <code>{{.PACURL}}</code>, then open <a href="{{.HomeURL}}">{{.HomeURL}}</a>.</p>
+      {{end}}
+    </section>
+  </noscript>
+</main>
+<script src="/open.js" defer></script>
+</body>
+</html>

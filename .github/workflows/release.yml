@@ -1,0 +1,303 @@
+# Publish a Hogman core prerelease from GitHub, never from a laptop.
+#
+# Start it by hand (Actions -> release -> Run workflow, or
+# `gh workflow run release.yml -f commit=<sha>`). It then waits in the
+# "release" environment until a required reviewer approves it. The environment
+# must exist with required reviewers and be limited to the main branch
+# (Settings -> Environments): without that, anyone who can start workflows could
+# publish.
+#
+# It releases only a commit that is on main and whose build, e2e, vuln, and
+# security runs all succeeded there. deploy/release.sh does the packaging and the checks
+# (GitHub's own build of that commit, provenance on every compiled file, client
+# version, root-owned archives). The packaged files and the multi-arch
+# ghcr.io/galderwood/hogman-sidecar container image (built from the exact
+# attested Linux binaries of this run) get build provenance before the GitHub
+# Release is published as a prerelease (`:$TAG` only, never `:latest`).
+#
+# After staging verification passes on the exact signed artifact, promote the
+# verified tag to `latest` (both GitHub Release and GHCR `:latest`) via
+# `.github/workflows/promote.yml`.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Commit on main to release (full SHA). Empty = main as it is when you start this run."
+        required: false
+        default: ""
+
+# One release at a time; never cancel one that is part-way through publishing.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: publish release
+    # Only from the main branch's copy of this workflow.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write       # create the GitHub Release
+      actions: read         # read run results and download the build artifact
+      attestations: write   # verify the build's provenance, store the release's
+      id-token: write       # sign the release's provenance (Sigstore, keyless)
+      packages: write       # push ghcr.io/galderwood/hogman-sidecar
+    env:
+      GH_TOKEN: ${{ github.token }}
+      COMMIT_INPUT: ${{ inputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: main
+          fetch-depth: 0    # release.sh archives the chosen commit from history
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: core/go.mod
+          cache: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Choose and check the commit
+        id: pick
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          want="${COMMIT_INPUT:-}"
+          if [ -z "$want" ]; then
+            # The commit main pointed at when the run was started, which is the
+            # one shown on the approval screen. Not origin/main: with auto-merge
+            # a pull request can land between starting the run and approving it.
+            full="$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          else
+            [[ "$want" =~ ^[0-9a-f]{40}$ ]] || { echo "commit must be a full 40-character SHA" >&2; exit 1; }
+            full="$(git rev-parse --verify "$want^{commit}")"
+          fi
+          git merge-base --is-ancestor "$full" origin/main \
+            || { echo "$full is not on main: not releasing" >&2; exit 1; }
+          # Every workflow that gates main must have succeeded for this commit,
+          # on main itself (a pull-request run tests a merge commit, not this one).
+          # Filter status/conclusion client-side instead of passing --status success
+          # so GitHub's flaky server-side status index never misreports completed green runs.
+          for wf in build.yml e2e.yml vuln.yml security.yml; do
+            ok="$(gh run list --workflow "$wf" --commit "$full" --limit 20 \
+                    --json event,status,conclusion \
+                    --jq '[.[] | select(.status == "completed" and .conclusion == "success" and .event != "pull_request")] | length')"
+            [ "${ok:-0}" -gt 0 ] || { echo "no successful $wf run on main for $full: not releasing" >&2; exit 1; }
+          done
+          sha="${full:0:7}"
+          commit_date="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y.%m.%d "$full")"
+          ver="$commit_date-$sha"
+          tag="v$ver"
+          owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/$owner_lc/hogman-sidecar"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $tag already exists on $GITHUB_REPOSITORY: not releasing" >&2
+            exit 1
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "releasing $full ($tag, sidecar $image)"
+
+      # Signing secrets are isolated strictly to this step;
+      # sidecar builds, provenance attestations, and publish never see them.
+      - name: Package and dual-sign (no publish)
+        env:
+          FULL: ${{ steps.pick.outputs.full }}
+          CORE_RELEASE_SIGNING_KEY: ${{ secrets.CORE_RELEASE_SIGNING_KEY }}
+          CORE_RELEASE_MLDSA87_KEY: ${{ secrets.CORE_RELEASE_MLDSA87_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          NO_DEPLOY=1 OUT_DIR="$RUNNER_TEMP/out" deploy/release.sh "$FULL"
+          ls -l "$RUNNER_TEMP/out"
+
+      # Build and push ghcr.io/<owner>/hogman-sidecar by digest only (no tags yet)
+      # from the exact already-attested Linux binaries packaged above (never
+      # recompiled in Docker). Version and :latest tags are applied only
+      # after Publish succeeds, so a failed attest/verify/publish never leaves
+      # :latest pointing at an unreleased image or blocks a re-run. GHCR login
+      # stays active until "Log out of GHCR" runs unconditionally at the end.
+      - name: Build and push multi-arch sidecar image (by digest)
+        id: sidecar
+        env:
+          FULL: ${{ steps.pick.outputs.full }}
+          VER: ${{ steps.pick.outputs.ver }}
+          TAG: ${{ steps.pick.outputs.tag }}
+          IMAGE: ${{ steps.pick.outputs.image }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+
+          # Extract Dockerfile.sidecar.prebuilt from the exact commit being released.
+          df="$RUNNER_TEMP/Dockerfile.sidecar.prebuilt"
+          git show "$FULL:core/join/Dockerfile.sidecar.prebuilt" > "$df"
+
+          # Stage verified Linux binaries and check sha256 against hogman-SHA256SUMS before COPY.
+          ctx="$RUNNER_TEMP/sidecar-ctx"
+          rm -rf "$ctx"
+          mkdir -p "$ctx"
+          want_amd64="$(awk '$2 == "hogman-Linux-x86_64" { print $1 }' "$RUNNER_TEMP/out/hogman-SHA256SUMS")"
+          want_arm64="$(awk '$2 == "hogman-Linux-aarch64" { print $1 }' "$RUNNER_TEMP/out/hogman-SHA256SUMS")"
+          [[ "$want_amd64" =~ ^[0-9a-f]{64}$ ]] || { echo "missing amd64 checksum in hogman-SHA256SUMS" >&2; exit 1; }
+          [[ "$want_arm64" =~ ^[0-9a-f]{64}$ ]] || { echo "missing arm64 checksum in hogman-SHA256SUMS" >&2; exit 1; }
+
+          install -m 0755 "$RUNNER_TEMP/out/hogman-Linux-x86_64" "$ctx/hogman-linux-amd64"
+          install -m 0755 "$RUNNER_TEMP/out/hogman-Linux-aarch64" "$ctx/hogman-linux-arm64"
+          printf '%s  %s\n%s  %s\n' \
+            "$want_amd64" "$ctx/hogman-linux-amd64" \
+            "$want_arm64" "$ctx/hogman-linux-arm64" \
+            | sha256sum -c --quiet -
+
+          file "$ctx/hogman-linux-amd64" | grep -q 'x86-64' \
+            || { echo "hogman-linux-amd64 is not x86-64" >&2; exit 1; }
+          file "$ctx/hogman-linux-arm64" | grep -qE 'ARM aarch64|aarch64' \
+            || { echo "hogman-linux-arm64 is not aarch64" >&2; exit 1; }
+
+          # Pre-push hardening check on local linux/amd64 build: non-root, no shell, exact version.
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false --load \
+            --build-arg "VERSION=$VER" \
+            --build-arg "REVISION=$FULL" \
+            -f "$df" -t "hogman-sidecar-prepush:$TAG" "$ctx"
+          img_user="$(docker inspect -f '{{.Config.User}}' "hogman-sidecar-prepush:$TAG")"
+          [ "$img_user" = "65532:65532" ] || { echo "unexpected sidecar User: $img_user" >&2; exit 1; }
+          docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "hogman-sidecar-prepush:$TAG" \
+            | grep -qx 'HOGMAN_DISABLE_NETNS=1' || { echo "missing HOGMAN_DISABLE_NETNS=1" >&2; exit 1; }
+          if docker run --rm --entrypoint /bin/sh "hogman-sidecar-prepush:$TAG" -c true >/dev/null 2>&1; then
+            echo "sidecar image unexpectedly contains /bin/sh" >&2
+            exit 1
+          fi
+          ver_out="$(docker run --rm "hogman-sidecar-prepush:$TAG" --version)"
+          got_ver="$(printf '%s\n' "$ver_out" | awk '{print $2}')"
+          got_ver="${got_ver#v}"
+          [ "$got_ver" = "$VER" ] && grep -q 'linux/amd64' <<<"$ver_out" \
+            || { echo "unexpected sidecar --version: $ver_out (want $VER linux/amd64)" >&2; exit 1; }
+          docker rmi -f "hogman-sidecar-prepush:$TAG" >/dev/null 2>&1 || true
+
+          # Authenticate to GHCR with GITHUB_TOKEN only (no PAT) and refuse to overwrite an existing version tag.
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          if docker buildx imagetools inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+            echo "sidecar image $IMAGE:$TAG already exists in GHCR: refusing to re-push" >&2
+            exit 1
+          fi
+
+          # Push multi-arch manifest list by digest only (no tags yet); provenance
+          # is attached below via Sigstore-signed actions/attest-build-provenance,
+          # :$TAG is applied after the GitHub prerelease publishes, and :latest
+          # moves only when promote.yml promotes this verified tag.
+          meta="$RUNNER_TEMP/sidecar-meta.json"
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --provenance=false \
+            --sbom=false \
+            --build-arg "VERSION=$VER" \
+            --build-arg "REVISION=$FULL" \
+            -f "$df" \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file "$meta" \
+            "$ctx"
+
+          digest="$(jq -r '.["containerimage.digest"] // empty' "$meta")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || { echo "unexpected pushed sidecar digest: $digest" >&2; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "pushed untagged multi-arch index $IMAGE@$digest"
+
+      # SLSA build provenance for the pushed multi-arch manifest list (check with
+      # `gh attestation verify oci://ghcr.io/galderwood/hogman-sidecar@sha256:... --repo galderwood/hogman --signer-workflow galderwood/hogman/.github/workflows/release.yml`).
+      # Uses ~/.docker/config.json from the GHCR login above to attach the OCI referrer.
+      - name: Attest sidecar image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.pick.outputs.image }}
+          subject-digest: ${{ steps.sidecar.outputs.digest }}
+          push-to-registry: true
+
+      - name: Verify pushed sidecar provenance and hardening
+        env:
+          VER: ${{ steps.pick.outputs.ver }}
+          IMAGE: ${{ steps.pick.outputs.image }}
+          DIGEST: ${{ steps.sidecar.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # Verify both the GitHub Attestations API record and the OCI referrer
+          # pushed into GHCR (GITHUB_SHA is the workflow commit recorded in the
+          # Sigstore OIDC certificate, even when releasing an older commit on main).
+          gh attestation verify "oci://$IMAGE@$DIGEST" \
+            --repo "$GITHUB_REPOSITORY" \
+            --deny-self-hosted-runners \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-digest "$GITHUB_SHA"
+          gh attestation verify "oci://$IMAGE@$DIGEST" \
+            --repo "$GITHUB_REPOSITORY" \
+            --bundle-from-oci \
+            --deny-self-hosted-runners \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-digest "$GITHUB_SHA"
+
+          insp="$(docker buildx imagetools inspect "$IMAGE@$DIGEST")"
+          grep -q 'linux/amd64' <<<"$insp" || { echo "manifest list missing linux/amd64" >&2; exit 1; }
+          grep -q 'linux/arm64' <<<"$insp" || { echo "manifest list missing linux/arm64" >&2; exit 1; }
+
+          docker pull -q "$IMAGE@$DIGEST"
+          img_user="$(docker inspect -f '{{.Config.User}}' "$IMAGE@$DIGEST")"
+          [ "$img_user" = "65532:65532" ] || { echo "pulled sidecar User = $img_user, want 65532:65532" >&2; exit 1; }
+          if docker run --rm --entrypoint /bin/sh "$IMAGE@$DIGEST" -c true >/dev/null 2>&1; then
+            echo "pulled sidecar image unexpectedly contains /bin/sh" >&2
+            exit 1
+          fi
+          ver_out="$(docker run --rm "$IMAGE@$DIGEST" --version)"
+          got_ver="$(printf '%s\n' "$ver_out" | awk '{print $2}')"
+          got_ver="${got_ver#v}"
+          [ "$got_ver" = "$VER" ] || { echo "pulled sidecar --version = $ver_out, want $VER" >&2; exit 1; }
+          echo "verified pushed $IMAGE@$DIGEST (provenance + OCI bundle OK, amd64+arm64, UID 65532, no shell, $ver_out)"
+
+      # Provenance for the files people actually download: which workflow,
+      # commit and runner packaged them. Check with
+      # `gh attestation verify FILE --repo galderwood/hogman`.
+      - name: Attest release files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/out/hogman-*
+
+      - name: Publish prerelease
+        env:
+          FULL: ${{ steps.pick.outputs.full }}
+          SIDECAR_IMAGE_REF: ${{ steps.pick.outputs.image }}:${{ steps.pick.outputs.tag }}@${{ steps.sidecar.outputs.digest }}
+        run: |
+          set -euo pipefail
+          PUBLISH_FROM="$RUNNER_TEMP/out" deploy/release.sh "$FULL"
+
+      # Tag only :$TAG on GHCR for the prerelease; :latest moves only when
+      # promote.yml promotes this verified tag after staging passes.
+      - name: Tag prerelease sidecar image
+        env:
+          TAG: ${{ steps.pick.outputs.tag }}
+          IMAGE: ${{ steps.pick.outputs.image }}
+          DIGEST: ${{ steps.sidecar.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            -t "$IMAGE:$TAG" \
+            "$IMAGE@$DIGEST"
+          got="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$IMAGE:$TAG" | jq -r .)"
+          [ "$got" = "$DIGEST" ] \
+            || { echo "$IMAGE:$TAG resolved to $got, expected $DIGEST" >&2; exit 1; }
+          echo "tagged $IMAGE:$TAG -> $DIGEST (:latest unchanged until promote.yml)"
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io >/dev/null 2>&1 || true

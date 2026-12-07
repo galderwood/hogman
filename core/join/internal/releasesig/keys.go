@@ -1,0 +1,77 @@
+package releasesig
+
+// ReleaseSigContext is the FIPS 204 domain-separation context string for
+// galderwood/hogman client release manifests (hogman-SHA256SUMS and /join/dl/SHA256SUMS).
+// Domain-separated per artifact type so signatures cannot be replayed across
+// different repositories or release channels.
+const ReleaseSigContext = "hogman-client-release-v1"
+
+// PinnedReleaseEd25519PubKeysPEM holds the pinned Ed25519 release signing public
+// keyring for galderwood/hogman client releases. Multi-key rotation uses
+// append-rotate-retire: append a new PEM block, ship a release, rotate CI secret,
+// then retire the old PEM block in a subsequent release.
+const PinnedReleaseEd25519PubKeysPEM = `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAr8KUkcvnezl/nkTO/zIih1byfLYN62hNhtI0lQzUN3g=
+-----END PUBLIC KEY-----
+`
+
+// PinnedReleaseMLDSA87PubKeysPEM holds the pinned FIPS 204 ML-DSA-87 release
+// signing public keyring for galderwood/hogman client releases.
+// Enforced with strict AND alongside PinnedReleaseEd25519PubKeysPEM.
+const PinnedReleaseMLDSA87PubKeysPEM = `-----BEGIN ML-DSA-87 PUBLIC KEY-----
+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
+-----END ML-DSA-87 PUBLIC KEY-----
+`

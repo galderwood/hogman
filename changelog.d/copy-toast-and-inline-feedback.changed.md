@@ -1,0 +1,1 @@
+- `core/portal`, `core/join-page`: upgraded the floating `#copy-toast` ("Copied to clipboard" / "Copy failed") to a high-contrast top-center pill on both dark Personal and light Work themes (with reduced-motion support), wired it across all `/join` copy buttons too, and restored brief inline `"Copied"` feedback on the clicked button itself.

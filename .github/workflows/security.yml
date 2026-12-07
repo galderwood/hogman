@@ -1,0 +1,164 @@
+# Repeatable security and correctness scanners. Same input, same answer, so
+# the blocking ones can be required checks on main.
+#
+#   staticcheck  Go correctness and deprecated/unsafe API use (blocking)
+#   gofmt        Go formatting (blocking)
+#   zizmor       GitHub Actions workflow security (blocking)
+#   gosec        Go security patterns (advisory: results go to the Security
+#                tab as code scanning alerts and new ones are shown on PRs;
+#                it does not fail the run while its existing findings, mostly
+#                path and URL taint false positives, are triaged)
+#
+# Tool versions are pinned; bump them deliberately.
+name: security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "41 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  staticcheck:
+    name: staticcheck (${{ matrix.module }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [core/join, core/registrar]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: core/go.mod
+          cache: true
+          cache-dependency-path: core/go.*
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/bin/staticcheck
+          key: tool-staticcheck-v0.8.2-${{ runner.os }}-${{ matrix.module }}-${{ hashFiles('core/go.mod') }}
+      - name: gofmt
+        working-directory: ${{ matrix.module }}
+        run: |
+          unformatted="$(gofmt -l . ../internal)"
+          if [ -n "$unformatted" ]; then
+            echo "not gofmt-formatted (run gofmt -w):" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+      - name: staticcheck
+        working-directory: ${{ matrix.module }}
+        env:
+          MODULE: ${{ matrix.module }}
+        run: |
+          set -euo pipefail
+          sc="$(go env GOPATH)/bin/staticcheck"
+          if [ ! -x "$sc" ]; then
+            go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          fi
+          case "$MODULE" in
+            core/join|core/registrar)
+              ts_tags="$(tr -d '\r\n' < build-tags.txt)"
+              export GOFLAGS="-tags=$ts_tags"
+              ;;
+          esac
+          # Check the same platforms the code is built for (in parallel for core/join).
+          if [ "$MODULE" = "core/join" ]; then
+            mkdir -p "$RUNNER_TEMP/sc-logs"
+            pids=()
+            for goos in linux darwin windows; do
+              GOOS="$goos" "$sc" ./... ../internal/... >"$RUNNER_TEMP/sc-logs/$goos.log" 2>&1 &
+              pids+=("$goos:$!")
+            done
+            rc=0
+            for item in "${pids[@]}"; do
+              goos="${item%%:*}"; pid="${item#*:}"
+              echo "== GOOS=$goos"
+              if ! wait "$pid"; then
+                rc=1
+              fi
+              cat "$RUNNER_TEMP/sc-logs/$goos.log"
+            done
+            exit "$rc"
+          else
+            echo "== GOOS=linux"
+            GOOS=linux "$sc" ./... ../internal/...
+          fi
+
+  zizmor:
+    name: zizmor (workflows)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: zizmor
+        run: |
+          pipx run 'zizmor==1.33.1' --offline --min-severity low .github/workflows
+      - name: Validate workflow shell & embedded Python syntax
+        run: python3 -IB deploy/check-workflows.py .github/workflows
+
+  gosec:
+    name: gosec (advisory, ${{ matrix.module }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write   # upload results to code scanning
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [core/join, core/registrar]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: core/go.mod
+          cache: true
+          cache-dependency-path: core/go.*
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/bin/gosec
+          key: tool-gosec-v2.30.0-${{ runner.os }}-${{ matrix.module }}-${{ hashFiles('core/go.mod') }}
+      - name: gosec
+        working-directory: ${{ matrix.module }}
+        env:
+          MODULE: ${{ matrix.module }}
+        run: |
+          set -euo pipefail
+          gs="$(go env GOPATH)/bin/gosec"
+          if [ ! -x "$gs" ]; then
+            go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+          fi
+          tags_args=()
+          case "$MODULE" in
+            core/join|core/registrar)
+              ts_tags="$(tr -d '\r\n' < build-tags.txt)"
+              export GOFLAGS="-tags=$ts_tags"
+              tags_args=(-tags "$ts_tags")
+              ;;
+          esac
+          "$gs" "${tags_args[@]}" -quiet -no-fail -tests=false -fmt sarif -out "$RUNNER_TEMP/gosec.sarif" ./... ../internal/...
+      - name: Category name
+        id: cat
+        env:
+          MODULE: ${{ matrix.module }}
+        run: echo "name=gosec-${MODULE//\//-}" >> "$GITHUB_OUTPUT"
+      - name: Upload to code scanning
+        # Pull requests from forks get a read-only token and can't upload.
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ runner.temp }}/gosec.sarif
+          category: ${{ steps.cat.outputs.name }}

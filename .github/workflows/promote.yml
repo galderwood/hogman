@@ -1,0 +1,269 @@
+# Promote a staging-verified Hogman core prerelease to `latest`.
+#
+# Runs only from main inside the protected `release` environment (requiring
+# maintainer approval). Requires an explicit tag (never "newest"), re-verifies
+# release asset SHA-256 sums, GitHub SLSA provenance (`release.yml@refs/heads/main`),
+# and the attested GHCR sidecar digest, asserts `publishedAt` (CORE_SERIAL) stays
+# invariant across promotion, then flips the release to `latest` and moves
+# `ghcr.io/<owner>/hogman-sidecar:latest` to that exact attested digest.
+name: promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Verified core prerelease tag to promote to latest (e.g. v2026.12.02-85ea840)."
+        required: true
+        type: string
+
+# Share concurrency group with release.yml so publish and promote never race.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    name: promote core prerelease to latest
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write      # flip prerelease -> latest on GitHub Releases
+      attestations: read   # re-verify SLSA provenance before promotion
+      packages: write      # tag ghcr.io/<owner>/hogman-sidecar:latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG_INPUT: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: main
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: core/go.mod
+          cache: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Validate prerelease metadata, digests, and SLSA provenance
+        id: verify
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          tag="${TAG_INPUT:-}"
+          [[ "$tag" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{7}$ ]] && [[ "$tag" != *..* ]] \
+            || { echo "promote: invalid core prerelease tag '$tag' (want vYYYY.MM.DD-<7hex>)" >&2; exit 1; }
+          ver="${tag#v}"
+          owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/$owner_lc/hogman-sidecar"
+
+          meta="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+            --json tagName,isDraft,isPrerelease,publishedAt,targetCommitish,body,assets)" \
+            || { echo "promote: release $tag not found in $GITHUB_REPOSITORY" >&2; exit 1; }
+
+          parsed="$(python3 -c '
+          import json, re, sys
+          want_tag, want_ver, want_image = sys.argv[1:4]
+          d = json.load(sys.stdin)
+          got_tag = d.get("tagName")
+          if got_tag != want_tag:
+              sys.stderr.write(f"promote: tag mismatch (got {got_tag!r}, want {want_tag!r})\n")
+              sys.exit(1)
+          if d.get("isDraft") is not False:
+              sys.stderr.write(f"promote: refusing draft release {want_tag}\n")
+              sys.exit(1)
+          if d.get("isPrerelease") is not True:
+              sys.stderr.write(f"promote: refusing {want_tag}: not a prerelease (already promoted?)\n")
+              sys.exit(1)
+          pub_at = d.get("publishedAt") or ""
+          if not isinstance(pub_at, str) or not pub_at:
+              sys.stderr.write(f"promote: missing publishedAt on {want_tag}\n")
+              sys.exit(1)
+          target = d.get("targetCommitish") or ""
+          if not re.fullmatch(r"[0-9a-f]{40}", target):
+              sys.stderr.write(f"promote: unexpected targetCommitish {target!r}\n")
+              sys.exit(1)
+          want_assets = {
+              f"hogman-{want_ver}.tar.gz",
+              f"hogman-bin-{want_ver}.tar.gz",
+              "SHA256SUMS",
+              "hogman-SHA256SUMS",
+              "hogman-SHA256SUMS.sig",
+              "hogman-SHA256SUMS.mldsa87.sig",
+              "latest",
+              "hogman-Darwin-arm64",
+              "hogman-Darwin-x86_64",
+              "hogman-Linux-x86_64",
+              "hogman-Linux-aarch64",
+              "hogman-windows-amd64.exe",
+              "hogman-windows-arm64.exe",
+          }
+          got_assets = {a.get("name") for a in d.get("assets", []) if isinstance(a, dict)}
+          if got_assets != want_assets:
+              sys.stderr.write(f"promote: asset set mismatch (missing={sorted(want_assets - got_assets)}, extra={sorted(got_assets - want_assets)})\n")
+              sys.exit(1)
+          body = d.get("body") or ""
+          pat = re.compile(re.escape(want_image) + r":" + re.escape(want_tag) + r"@(sha256:[0-9a-f]{64})")
+          matches = sorted(set(pat.findall(body)))
+          if len(matches) != 1:
+              sys.stderr.write(f"promote: expected exactly one sidecar image ref for {want_image}:{want_tag} in release notes, found {len(matches)}\n")
+              sys.exit(1)
+          print(pub_at)
+          print(target)
+          print(matches[0])
+          ' "$tag" "$ver" "$image" <<<"$meta")"
+
+          {
+            IFS= read -r published_at_before
+            IFS= read -r target_commit
+            IFS= read -r sidecar_digest
+          } <<<"$parsed"
+
+          # Refuse downgrade via promote: candidate prerelease must be strictly
+          # newer (by publishedAt) than the current promoted `latest` release.
+          cur_latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName,publishedAt)" \
+            || { echo "promote: could not fetch current latest release in $GITHUB_REPOSITORY" >&2; exit 1; }
+          python3 -c '
+          import json, sys
+          from datetime import datetime
+          cand_tag, cand_pub = sys.argv[1:3]
+          lat = json.load(sys.stdin)
+          lat_tag = lat.get("tagName") or ""
+          lat_pub = lat.get("publishedAt") or ""
+          if not lat_tag or not lat_pub:
+              sys.exit("promote: missing tagName/publishedAt on current latest release")
+          cand_dt = datetime.fromisoformat(cand_pub.replace("Z", "+00:00"))
+          lat_dt = datetime.fromisoformat(lat_pub.replace("Z", "+00:00"))
+          if cand_dt <= lat_dt:
+              sys.exit(f"promote: refusing downgrade — {cand_tag} ({cand_pub}) is not newer than current latest {lat_tag} ({lat_pub})")
+          print(f"verified {cand_tag} ({cand_pub}) is newer than current latest {lat_tag} ({lat_pub})")
+          ' "$tag" "$published_at_before" <<<"$cur_latest"
+
+          work="$RUNNER_TEMP/promote-verify"
+          rm -rf "$work"
+          mkdir -p "$work"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$work"
+
+          tarball="hogman-$ver.tar.gz"
+          bins="hogman-bin-$ver.tar.gz"
+          cli_bins=(
+            hogman-Darwin-arm64
+            hogman-Darwin-x86_64
+            hogman-Linux-x86_64
+            hogman-Linux-aarch64
+            hogman-windows-amd64.exe
+            hogman-windows-arm64.exe
+          )
+
+          got_latest="$(tr -d '\r\n' < "$work/latest")"
+          [ "$got_latest" = "$ver" ] \
+            || { echo "promote: latest asset '$got_latest' != expected '$ver'" >&2; exit 1; }
+
+          sums_names() { awk '{ sub(/^\*/, "", $2); print $2 }' "$1" | sort; }
+          [ "$(sums_names "$work/SHA256SUMS")" = "$(printf '%s\n' "$tarball" "$bins" | sort)" ] \
+            || { echo "promote: SHA256SUMS does not list exact release archives" >&2; exit 1; }
+          [ "$(sums_names "$work/hogman-SHA256SUMS")" = "$(printf '%s\n' "${cli_bins[@]}" | sort)" ] \
+            || { echo "promote: hogman-SHA256SUMS does not list exact client binaries" >&2; exit 1; }
+          ( cd "$work" && sha256sum -c --quiet SHA256SUMS && sha256sum -c --quiet hogman-SHA256SUMS )
+          ( cd core && GOPROXY=off CGO_ENABLED=0 go run ./join/cmd/release-sig verify \
+              --in "$work/hogman-SHA256SUMS" \
+              --ed-sig "$work/hogman-SHA256SUMS.sig" \
+              --mldsa87-sig "$work/hogman-SHA256SUMS.mldsa87.sig" )
+          echo "verified dual Ed25519 + ML-DSA-87 signature on hogman-SHA256SUMS against pinned keys"
+
+          # Re-verify SLSA provenance for every attested hogman-* release asset.
+          for f in "$tarball" "$bins" "hogman-SHA256SUMS" "hogman-SHA256SUMS.sig" "hogman-SHA256SUMS.mldsa87.sig" "${cli_bins[@]}"; do
+            gh attestation verify "$work/$f" \
+              --repo "$GITHUB_REPOSITORY" \
+              --deny-self-hosted-runners \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "refs/heads/main" >/dev/null
+          done
+          echo "verified asset digests and SLSA provenance (release.yml@refs/heads/main) for $tag"
+
+          # Verify GHCR sidecar :$TAG digest matches release notes AND SLSA provenance.
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          got_tag_digest="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$image:$tag" | jq -r .)"
+          [ "$got_tag_digest" = "$sidecar_digest" ] \
+            || { echo "promote: $image:$tag resolved to $got_tag_digest, expected attested $sidecar_digest" >&2; exit 1; }
+
+          gh attestation verify "oci://$image@$sidecar_digest" \
+            --repo "$GITHUB_REPOSITORY" \
+            --deny-self-hosted-runners \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "refs/heads/main" >/dev/null
+          gh attestation verify "oci://$image@$sidecar_digest" \
+            --repo "$GITHUB_REPOSITORY" \
+            --bundle-from-oci \
+            --deny-self-hosted-runners \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "refs/heads/main" >/dev/null
+          echo "verified GHCR $image:$tag == $sidecar_digest (API + OCI provenance OK)"
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$sidecar_digest" >> "$GITHUB_OUTPUT"
+          echo "published_at_before=$published_at_before" >> "$GITHUB_OUTPUT"
+          echo "target_commit=$target_commit" >> "$GITHUB_OUTPUT"
+
+      - name: Promote GitHub Release to latest and check serial invariance
+        env:
+          TAG: ${{ steps.verify.outputs.tag }}
+          VER: ${{ steps.verify.outputs.ver }}
+          PUBLISHED_AT_BEFORE: ${{ steps.verify.outputs.published_at_before }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
+
+          after="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,publishedAt)"
+          python3 -c '
+          import json, sys
+          want_pub = sys.argv[1]
+          d = json.load(sys.stdin)
+          if d.get("isDraft") is not False or d.get("isPrerelease") is not False:
+              sys.stderr.write(f"promote: unexpected post-edit release state: {d}\n")
+              sys.exit(1)
+          got_pub = d.get("publishedAt") or ""
+          if got_pub != want_pub:
+              sys.stderr.write(f"promote: publishedAt changed across promote ({want_pub!r} -> {got_pub!r}), breaking CORE_SERIAL invariance\n")
+              sys.exit(1)
+          ' "$PUBLISHED_AT_BEFORE" <<<"$after"
+
+          latest_tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q '.tagName')"
+          [ "$latest_tag" = "$TAG" ] \
+            || { echo "promote: expected latest release to be $TAG, got ${latest_tag:-<empty>}" >&2; exit 1; }
+
+          live=""
+          for _ in 1 2 3 4 5; do
+            live="$(curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest" 2>/dev/null | tr -d '\r\n' || true)"
+            [ "$live" = "$VER" ] && break
+            sleep 2
+          done
+          [ "$live" = "$VER" ] || { echo "promote: live latest returned '$live', expected '$VER'" >&2; exit 1; }
+          echo "promoted $TAG to latest (publishedAt invariant: $PUBLISHED_AT_BEFORE)"
+
+      - name: Move sidecar :latest tag to attested digest
+        env:
+          TAG: ${{ steps.verify.outputs.tag }}
+          IMAGE: ${{ steps.verify.outputs.image }}
+          DIGEST: ${{ steps.verify.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE@$DIGEST"
+          for ref in "$IMAGE:$TAG" "$IMAGE:latest"; do
+            got="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$ref" | jq -r .)"
+            [ "$got" = "$DIGEST" ] \
+              || { echo "promote: $ref resolved to $got, expected $DIGEST" >&2; exit 1; }
+          done
+          echo "tagged $IMAGE:latest -> $DIGEST (matches attested $IMAGE:$TAG)"
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io >/dev/null 2>&1 || true

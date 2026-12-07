@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0e080c">
+<title>Join · Hogman</title>
+<link rel="icon" href="/join/assets/hogman-32.png" type="image/png" sizes="32x32">
+<link rel="icon" href="/join/assets/hogman-48.png" type="image/png" sizes="48x48">
+<link rel="stylesheet" href="/join/assets/tokens.css">
+<link rel="stylesheet" href="/join/assets/base.css">
+<link rel="stylesheet" href="/join/assets/join.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="top-inner">
+    <div class="top-brand">
+      <a class="brand" id="brand-link" href="https://hogman.network/" target="_blank" rel="noopener noreferrer" aria-label="Hogman">
+        <img class="brand-icon" id="brand-icon" src="/join/assets/hogman-icon.webp" width="28" height="28" alt="">
+        <span id="brand-name">H&Ouml;GMAN</span>
+        <span class="brand-tag" id="brand-tag" hidden>Work</span>
+      </a>
+      <span class="gate-pill" id="gate-pill">Pen gate</span>
+    </div>
+    <nav id="nav-links" aria-label="Help links">
+      <a href="https://hogman.network/docs/join.html" target="_blank" rel="noopener noreferrer">Join guide</a>
+      <a href="https://hogman.network/docs/faq.html" target="_blank" rel="noopener noreferrer">FAQ</a>
+      <a href="https://hogman.network/" target="_blank" rel="noopener noreferrer">hogman.network</a>
+    </nav>
+  </div>
+</header>
+<div class="studs" aria-hidden="true"></div>
+
+<main class="shell">
+  <section class="hero">
+    <h1 id="title">Join the network</h1>
+    <p class="sub" id="what">Checking your link&hellip;</p>
+  </section>
+
+  <p class="callout ok" id="fresh-banner" role="status" hidden></p>
+  <p class="callout danger" id="err" role="alert" hidden></p>
+  <p class="callout warn" id="cert-wait" role="status" hidden></p>
+
+  <section id="mobile-pen-code" class="panel" hidden>
+    <div class="step-card">
+      <div class="step-head">
+        <span class="step-title" id="mobile-pen-code-title">Join from a Mac, Linux, or Windows computer</span>
+      </div>
+      <p class="lead" id="mobile-pen-code-lead">Phones can't join directly yet — the Hogman phone app is coming soon. Open this link on your computer, or enter this pen code with Hogman:</p>
+      <pre id="mobile-pen-code-val"></pre>
+      <p class="action-row">
+        <button id="mobile-copy-code" class="primary" type="button">Copy code</button>
+        <button id="mobile-copy-link" type="button">Copy link</button>
+        <span class="ok-msg" id="mobile-copied" aria-live="polite"></span>
+      </p>
+      <p class="field-hint" id="mobile-pen-code-hint">Already have Hogman on your computer? Run <code>~/hogman join <span id="mobile-pen-code-cmd-arg"></span></code>.</p>
+    </div>
+  </section>
+
+  <div id="main" class="panel" hidden>
+    <div class="tabs" role="group" aria-label="Operating system">
+      <button data-os="unix" type="button">Mac / Linux</button>
+      <button data-os="win" type="button">Windows</button>
+    </div>
+
+    <p id="lead" class="lead">Open Terminal on the computer you want to join, and paste this:</p>
+
+    <div id="share-builder" class="step-card share-builder" hidden>
+      <div class="step-head">
+        <span class="step-title">Configure your share</span>
+      </div>
+      <div class="field-group" id="share-name-row">
+        <label for="share-name" id="share-name-label">Site name</label>
+        <input id="share-name" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="photos">
+        <p class="field-hint" id="share-preview">Pick a short name for this site on your pen.</p>
+        <p class="field-err" id="share-name-err" role="alert" hidden></p>
+      </div>
+      <label class="check-row" for="share-private">
+        <input id="share-private" type="checkbox">
+        <span>Use a private random name (keeps your friendly label out of public certificate logs)</span>
+      </label>
+      <div class="field-group">
+        <label for="share-target" id="share-target-label">What to share</label>
+        <input id="share-target" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="8080, http://192.168.1.40, or ~/Photos">
+        <div class="preset-row" id="share-presets" aria-label="Quick examples">
+          <button type="button" class="chip" data-preset="port">Port 8080</button>
+          <button type="button" class="chip" data-preset="folder">Folder</button>
+          <button type="button" class="chip" data-preset="lan">LAN address</button>
+        </div>
+        <p class="field-err" id="share-target-err" role="alert" hidden></p>
+      </div>
+      <div class="field-group">
+        <label for="share-note" id="share-note-label">Description (optional)</label>
+        <input id="share-note" type="text" autocomplete="off" placeholder="Shown on your pen's home page">
+        <p class="field-err" id="share-note-err" role="alert" hidden></p>
+      </div>
+    </div>
+
+    <div id="unix-panel">
+      <div class="step-card">
+        <div class="step-head">
+          <span class="step-title">Run this command</span>
+        </div>
+        <pre id="cmd"></pre>
+        <p class="action-row">
+          <button id="copy" class="primary" type="button">Copy</button>
+          <span class="ok-msg" id="copied" aria-live="polite"></span>
+        </p>
+      </div>
+
+      <p class="callout warn" id="key-warn">This command embeds a one-time key — treat it like a password and don't share it.</p>
+
+      <div id="unix-existing-box" class="step-card" hidden>
+        <div class="step-head">
+          <span class="step-title">Already have Hogman installed?</span>
+        </div>
+        <pre id="cmd-existing"></pre>
+        <p class="action-row">
+          <button id="copy-existing" type="button">Copy</button>
+          <span class="ok-msg" id="copied-existing" aria-live="polite"></span>
+        </p>
+        <p class="field-hint">On an older version of Hogman? Run <code>~/hogman update</code> first.</p>
+      </div>
+
+      <details id="manual" class="manual-box">
+        <summary>Rather not pipe a script into <code>sh</code>?</summary>
+        <div class="manual-body">
+          <p><a href="/start" target="_blank" rel="noopener noreferrer">Read the script</a> first (it's short), or run the same steps by hand:</p>
+          <pre id="cmd-manual"></pre>
+        </div>
+      </details>
+
+      <div class="expect-box">
+        <p class="note-head" id="expect-head">One-time browser setup (required)</p>
+        <p class="note" id="expect-intro">Your browser can't open pen sites until you either install the Hogman browser extension (easiest) or set the automatic proxy URL by hand. Hogman never asks for your Mac or computer password.</p>
+        <ul class="note">
+          <li id="proxy-note"><strong>Using Chrome, Brave, Edge, Arc, Vivaldi, or Firefox?</strong>
+            <div class="ext-btn-row">
+              <a class="ext-btn" href="https://chromewebstore.google.com/detail/hogman/mgokdogedagoejnjmjpmbcmicbmhplkk" target="_blank" rel="noopener noreferrer">
+                <img class="ext-btn-icon" src="/join/assets/hogman-icon.webp" width="32" height="32" alt="">
+                <span class="ext-btn-copy">
+                  <span class="ext-btn-title">Add to Chrome</span>
+                  <span class="ext-btn-sub">Chrome Web Store &middot; Chrome, Brave, Edge, Arc, Vivaldi</span>
+                </span>
+                <span class="ext-btn-arrow" aria-hidden="true">&#8599;</span>
+              </a>
+              <a class="ext-btn" href="https://addons.mozilla.org/firefox/addon/hogman/" target="_blank" rel="noopener noreferrer">
+                <img class="ext-btn-icon" src="/join/assets/hogman-icon.webp" width="32" height="32" alt="">
+                <span class="ext-btn-copy">
+                  <span class="ext-btn-title">Add to Firefox</span>
+                  <span class="ext-btn-sub">Firefox Add-ons (AMO) &middot; Firefox desktop</span>
+                </span>
+                <span class="ext-btn-arrow" aria-hidden="true">&#8599;</span>
+              </a>
+            </div>
+            <p class="ext-amo-note">Available on Firefox Add-ons (AMO).</p>
+            Then open its popup and turn on <code id="proxy-zone">this pen</code>. No proxy settings needed (works alongside VPNs; store extensions cover hosted <code>*.pens.hogman.network</code> pens). <strong>Other browsers (Safari, custom domains, or no extension):</strong> set your automatic proxy URL once using the <code>http://127.0.0.1:&lt;port&gt;/proxy.pac</code> address printed by <code>hogman</code> (only pen sites use it; normal browsing goes direct):
+            <br><strong>macOS:</strong> <em>System Settings &rarr; Network &rarr; Wi-Fi (or Ethernet) &rarr; Details&hellip; &rarr; Proxies &rarr; Automatic proxy configuration</em> &rarr; paste the URL &rarr; OK.
+            <br><strong>Linux / Firefox (no extension):</strong> Firefox <em>Settings &rarr; Network Settings &rarr; Automatic proxy configuration URL</em> (or GNOME <em>Settings &rarr; Network &rarr; Network Proxy &rarr; Automatic</em>).</li>
+          <li><strong>On a Mac: &ldquo;Allow hogman to find devices on local networks?&rdquo;</strong> Either answer works.
+            <strong>Allow</strong> lets your devices in the same home or office talk to each other directly, which is faster.
+            <strong>Don't Allow</strong> sends that traffic the long way, over the internet. Nothing on your network is shared with the pen either way.</li>
+        </ul>
+        <p class="note vpn-callout" id="vpn-note"><strong>Using a VPN (ProtonVPN, WireGuard, or a work VPN)?</strong> macOS VPN apps override the system proxy while connected.
+          Use the Hogman browser extension (<a href="https://chromewebstore.google.com/detail/hogman/mgokdogedagoejnjmjpmbcmicbmhplkk" target="_blank" rel="noopener noreferrer">Chrome Web Store</a> or <a href="https://addons.mozilla.org/firefox/addon/hogman/" target="_blank" rel="noopener noreferrer">Firefox Add-ons</a> — open its popup and turn on <code id="vpn-zone">this pen</code>), or pause your VPN while visiting pen sites in Safari.</p>
+      </div>
+    </div>
+
+    <div id="win-panel" hidden>
+      <div class="step-card">
+        <div class="step-head">
+          <span class="step-title">Run this command in PowerShell</span>
+        </div>
+        <pre id="win-cmd"></pre>
+        <p class="action-row">
+          <button id="win-copy" class="primary" type="button">Copy</button>
+          <span class="ok-msg" id="win-copied" aria-live="polite"></span>
+        </p>
+      </div>
+
+      <p class="callout warn" id="win-key-warn">This command embeds a one-time key — treat it like a password and don't share it.</p>
+
+      <div id="win-existing-box" class="step-card" hidden>
+        <div class="step-head">
+          <span class="step-title">Already have Hogman installed?</span>
+        </div>
+        <pre id="win-cmd-existing"></pre>
+        <p class="action-row">
+          <button id="win-copy-existing" type="button">Copy</button>
+          <span class="ok-msg" id="win-copied-existing" aria-live="polite"></span>
+        </p>
+        <p class="field-hint">On an older version of Hogman? Run <code>&amp; "$env:USERPROFILE\hogman.exe" update</code> first.</p>
+      </div>
+
+      <details id="win-manual" class="manual-box">
+        <summary>Rather not run a fetched PowerShell script?</summary>
+        <div class="manual-body">
+          <p><a href="/start.ps1" target="_blank" rel="noopener noreferrer">Read the script</a> first (it's short), or run the same steps by hand:</p>
+          <pre id="win-cmd-manual"></pre>
+        </div>
+      </details>
+
+      <div class="expect-box">
+        <p class="note-head" id="win-expect-head">One-time browser setup (required)</p>
+        <p class="note" id="win-expect-intro">Your browser can't open pen sites until you either install the Hogman browser extension (easiest) or set the automatic proxy URL by hand. Hogman never asks for Administrator permission.</p>
+        <ul class="note">
+          <li id="win-proxy-note"><strong>Using Chrome, Edge, Brave, Vivaldi, or Firefox?</strong>
+            <div class="ext-btn-row">
+              <a class="ext-btn" href="https://chromewebstore.google.com/detail/hogman/mgokdogedagoejnjmjpmbcmicbmhplkk" target="_blank" rel="noopener noreferrer">
+                <img class="ext-btn-icon" src="/join/assets/hogman-icon.webp" width="32" height="32" alt="">
+                <span class="ext-btn-copy">
+                  <span class="ext-btn-title">Add to Chrome</span>
+                  <span class="ext-btn-sub">Chrome Web Store &middot; Chrome, Brave, Edge, Arc, Vivaldi</span>
+                </span>
+                <span class="ext-btn-arrow" aria-hidden="true">&#8599;</span>
+              </a>
+              <a class="ext-btn" href="https://addons.mozilla.org/firefox/addon/hogman/" target="_blank" rel="noopener noreferrer">
+                <img class="ext-btn-icon" src="/join/assets/hogman-icon.webp" width="32" height="32" alt="">
+                <span class="ext-btn-copy">
+                  <span class="ext-btn-title">Add to Firefox</span>
+                  <span class="ext-btn-sub">Firefox Add-ons (AMO) &middot; Firefox desktop</span>
+                </span>
+                <span class="ext-btn-arrow" aria-hidden="true">&#8599;</span>
+              </a>
+            </div>
+            <p class="ext-amo-note">Available on Firefox Add-ons (AMO).</p>
+            Then open its popup and turn on <code id="win-proxy-zone">this pen</code>. No proxy settings needed (works alongside VPNs; store extensions cover hosted <code>*.pens.hogman.network</code> pens). <strong>Other browsers (custom domains, or no extension):</strong> set your automatic proxy URL once using the <code>http://127.0.0.1:&lt;port&gt;/proxy.pac</code> address printed by <code>hogman</code> (only pen sites use it; normal browsing goes direct):
+            <br><strong>Windows:</strong> <em>Settings &rarr; Network &amp; internet &rarr; Proxy &rarr; Use setup script &rarr; Set up</em> &rarr; turn on <em>Use setup script</em> &rarr; paste the URL &rarr; Save.
+            <br><strong>Firefox (no extension):</strong> <em>Settings &rarr; Network Settings &rarr; Automatic proxy configuration URL</em>.</li>
+          <li><strong>Windows Firewall &amp; SmartScreen:</strong> If Windows Firewall prompts for <code>hogman.exe</code>, allow it on private networks (or click Cancel — your pen still works through the relay). Because the open-source binary is unsigned today, SmartScreen may ask before running it; you can verify the download against the <a href="/join/dl/SHA256SUMS" target="_blank" rel="noopener noreferrer">SHA-256 checksums</a> first.</li>
+        </ul>
+        <p class="note vpn-callout" id="win-vpn-note"><strong>Using a VPN (ProtonVPN, WireGuard, or a work VPN)?</strong>
+          Use the Hogman browser extension (<a href="https://chromewebstore.google.com/detail/hogman/mgokdogedagoejnjmjpmbcmicbmhplkk" target="_blank" rel="noopener noreferrer">Chrome Web Store</a> or <a href="https://addons.mozilla.org/firefox/addon/hogman/" target="_blank" rel="noopener noreferrer">Firefox Add-ons</a> — open its popup and turn on <code id="win-vpn-zone">this pen</code>), or set Firefox's built-in <em>Automatic proxy configuration URL</em> to the address printed by <code>hogman</code>.</p>
+      </div>
+    </div>
+
+    <div class="meta-foot">
+      <p class="muted" id="pen-code-device-note" hidden>Already a member adding a second computer for yourself? Use <strong>Add a device</strong> on your pen's home page instead.</p>
+      <p class="muted" id="join-details">The <code>hogman</code> tool <span id="redeem"></span>
+        the pen using your computer's built-in HTTPS trust store and connects you.</p>
+      <p class="muted" id="share-details" hidden>The <code>hogman</code> tool verifies the network
+        using your computer's built-in HTTPS trust store and publishes only that port or folder on
+        <strong class="zone"></strong> over HTTPS. No password is asked, and nothing else on the computer is exposed.</p>
+      <p class="muted" id="sums-line">Want to check the download first? <a href="/join/dl/SHA256SUMS" target="_blank" rel="noopener noreferrer">SHA-256 checksums</a> for every platform.</p>
+    </div>
+  </div>
+</main>
+
+<footer class="foot">
+  <p id="foot-tagline">Keep a clean pen.</p>
+  <p class="foot-links" id="foot-links">
+    <a href="https://hogman.network/" target="_blank" rel="noopener noreferrer">hogman.network</a> &middot;
+    <a href="https://hogman.network/docs/join.html" target="_blank" rel="noopener noreferrer">Join guide</a> &middot;
+    <a href="https://hogman.network/docs/security.html" target="_blank" rel="noopener noreferrer">Security</a> &middot;
+    <a href="https://hogman.network/docs/faq.html" target="_blank" rel="noopener noreferrer">FAQ</a>
+  </p>
+</footer>
+
+<div id="copy-toast" class="copy-toast" role="status" aria-live="polite" hidden></div>
+
+<script type="module" src="/join/assets/join.js"></script>
+</body>
+</html>

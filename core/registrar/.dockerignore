@@ -1,0 +1,4 @@
+# Allowlist build context for Dockerfile.prebuilt (COPY registrar.bin ...)
+# when built directly from core/registrar/. Source Dockerfile builds with context core/.
+*
+!registrar.bin

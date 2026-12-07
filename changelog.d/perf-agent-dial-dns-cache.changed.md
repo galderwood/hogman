@@ -1,0 +1,1 @@
+- `core/join`: added a bounded 5-second TTL cache with in-flight coalescing for positive pen DNS answers and `IsPeer` checks in `agent.Dial`, eliminating redundant per-`CONNECT` WireGuard UDP DNS and LocalAPI `WhoIs` storms during parallel connection bursts while immediately invalidating and retrying once on dial failure.

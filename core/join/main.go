@@ -1,0 +1,194 @@
+// Command hogman puts a device on a Hogman network in one step:
+//
+//	hogman 'https://bobo.gate.example.com/join#t=...'
+//
+// It verifies the network over this computer's built-in trusted certificates,
+// redeems the invite (or uses the device key in the link), joins side by side
+// with a local proxy for pen names only, and checks the portal loads over HTTPS.
+package main
+
+import (
+	"errors"
+	"net/http"
+	"os"
+	"strings"
+
+	"github.com/galderwood/hogman/core/internal/clierr"
+	_ "github.com/galderwood/hogman/core/internal/tsnetguard"
+	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/nativehost"
+	"github.com/galderwood/hogman/core/join/internal/penapi"
+	"github.com/galderwood/hogman/core/join/internal/platform"
+	"github.com/galderwood/hogman/core/join/internal/ui"
+)
+
+var version = "dev"
+
+func errorf(f string, a ...any) error      { return clierr.Errorf(f, a...) }
+func usageErrorf(f string, a ...any) error { return clierr.UsageErrorf(f, a...) }
+
+type options struct {
+	handle, hostname, controlCA string
+	gateDomain                  string // join: optional override for bare <pen>/<code> gate domain
+	yes, dryRun, noOpen         bool
+	jsonOut                     bool // status/share list/doctor/audit-certs: machine-readable JSON on stdout
+	includeExpired              bool // audit-certs: also include expired certificates in output
+	linkStdin                   bool // join: read join link from stdin
+	force                       bool // leave/uninstall/share stop: override checks or clean up unreachable pen
+	alongside                   bool // accepted for old scripts; it's the only way now
+	noService, noSystemProxy    bool
+	pen                         string // share/update: which pen
+	background                  bool   // share: explicit --background (now the default; kept for scripts)
+	foreground                  bool   // share: stay attached to the terminal (Ctrl-C to stop)
+	note                        string // share: one-line note for the pen directory
+	noteSet                     bool
+	privateName                 bool   // share: allocate a random private hostname on the registrar
+	stateDir                    string // share: explicit state directory (container/sidecar deployments)
+	enrollOnly                  bool   // share: enroll state into --state-dir and exit 0
+	shareCode                   string // share: short one-time server share code (--code <pen>/<code>)
+	upstreamHost                string // share: optional Host header override for unix:// upstreams
+	identityHeaders             bool   // share: pass verified X-Hogman-* caller identity headers to local upstreams
+	chromeID                    string // browser-setup: optional unpacked Chrome extension ID
+	firefoxID                   string // browser-setup: optional Firefox Gecko extension ID
+}
+
+func main() {
+	if nativehost.IsBinary(os.Args[0]) {
+		os.Exit(nativehost.RunMain())
+	}
+	os.Exit(runCLI(os.Args[1:], defaultCLIHandlers()))
+}
+
+func join(raw string, o options, u *ui.UI) error {
+	l, err := link.ParseWithGateDomain(raw, o.gateDomain)
+	if err != nil {
+		return errorf("%v", err)
+	}
+	if l.ForShare {
+		return errorf("that's a server link: it's for putting something in the pen, not for joining a computer.\n" +
+			"  Use it with share, for example: hogman share blog 8080 '<this link>'")
+	}
+	client, err := penapi.ControlClient(o.controlCA)
+	if err != nil {
+		return err
+	}
+
+	u.Step("Checking the network at %s", l.Host)
+	checkSpin := u.Spin("Checking %s", l.Host)
+	n, err := penapi.FetchNetwork(client, l.Host)
+	checkSpin.Stop()
+	if err != nil {
+		return err
+	}
+	u.Note("network: %s", n.Zone)
+
+	// Confirm the target pen and host interactively when joining with a pen code
+	// unless --yes is passed (or --dry-run, which makes no changes).
+	if l.IsPenCode && u.IsTerminal() && !o.yes && !o.dryRun {
+		if !u.Confirm("  Join " + n.Zone + " via " + l.Host + "?") {
+			return errorf("cancelled")
+		}
+	}
+
+	// One way in (D-11): the agent, which runs as this user and carries HTTPS to
+	// the pen's names and nothing else. Joining through this computer's
+	// Tailscale app was removed: it put every program on the pen and gave the
+	// pen's control server this computer's DNS, a choice that should never be
+	// one member's to make for the whole pen.
+	if ts, err := platform.FindTailscale(); err == nil {
+		if st, err := ts.Status(); err == nil && st.BackendState == "Running" && st.OnNetwork(n.Zone) {
+			return errorf("this computer is on %s through its Tailscale app, which Hogman no longer uses.\n"+
+				"  First get a fresh one-time link: open %s, press Add a device, copy the link.\n"+
+				"  Then run hogman leave %s, and join with the fresh link.", n.Zone, n.Portal, n.Zone)
+		}
+	}
+	return joinAlongside(l, n, client, o, "the pen's own small connection: HTTPS to the pen and nothing else", u)
+}
+
+func orAsk(h string) string {
+	if h == "" {
+		return "will ask"
+	}
+	return h
+}
+
+func redeemWithHandle(c *http.Client, l *link.Link, portal string, o options, u *ui.UI) (*penapi.Enrolment, error) {
+	handle := strings.ToLower(strings.TrimSpace(o.handle))
+	kindLabel := "invite"
+	switch {
+	case l.CodeHint == "d":
+		kindLabel = "device code"
+	case l.IsPenCode:
+		kindLabel = "code"
+	}
+
+	// Personal device codes (#d=) never need a handle (member is bound
+	// server-side). Bare <pen>/<code> codes without --handle are also probed
+	// with an empty handle first so personal device codes redeem in one step
+	// while invites and pen codes cleanly request a handle via handle_required.
+	if l.CodeHint == "d" || (l.ShortCode != "" && l.CodeHint == "" && handle == "") {
+		redeemSpin := u.Spin("Redeeming %s", kindLabel)
+		en, err := penapi.RedeemWithPurpose(c, l.Host, l.InviteToken, "", "personal")
+		redeemSpin.Stop()
+		if err == nil {
+			if en.Kind == "server" {
+				return nil, errorf("this is a server share code — use 'hogman share' to host a site")
+			}
+			return en, nil
+		}
+		var re *penapi.RedeemError
+		if l.CodeHint == "d" || !errors.As(err, &re) || re.Status != 400 || re.Code != "handle_required" {
+			if penapi.IsInvalidToken(err) {
+				return nil, errorf("%s", penapi.FriendlyInvalidTokenMessage(l.CodeHint, l.IsPenCode, l.ForShare))
+			}
+			if errors.As(err, &re) {
+				return nil, errorf("the %s was not accepted: %s", kindLabel, re.Msg)
+			}
+			return nil, err
+		}
+		kindLabel = "pen code"
+	}
+
+	for attempt := 0; ; attempt++ {
+		if handle == "" {
+			if !u.IsTerminal() {
+				return nil, errorf("choose a name with --handle (lowercase letters, digits, dashes)")
+			}
+			handle = strings.ToLower(u.Ask("  Choose your name on the network (lowercase letters, digits, dashes): "))
+		}
+		if !link.HandleRE.MatchString(handle) {
+			if o.handle != "" || !u.IsTerminal() {
+				return nil, errorf("%q is not a valid name: 2-32 lowercase letters, digits or dashes, starting with a letter", handle)
+			}
+			u.Note("that is not a valid name")
+			handle = ""
+			continue
+		}
+		redeemSpin := u.Spin("Redeeming %s", kindLabel)
+		en, err := penapi.RedeemWithPurpose(c, l.Host, l.InviteToken, handle, "personal")
+		redeemSpin.Stop()
+		var re *penapi.RedeemError
+		if errors.As(err, &re) {
+			isHandleTaken := re.Status == 409 && (re.Code == "handle_taken" || (re.Code == "" && strings.Contains(strings.ToLower(re.Msg), "is taken")))
+			if isHandleTaken && o.handle == "" && u.IsTerminal() && attempt < 5 {
+				u.Note("%s", re.Msg)
+				if l.IsPenCode && portal != "" {
+					u.Note("already in this network on another computer? Open %s there and click Add a device instead of using a pen code.", portal)
+				}
+				handle = ""
+				continue
+			}
+			if isHandleTaken && l.IsPenCode && portal != "" {
+				return nil, errorf("%s. Already in this network on another computer? Open %s there and click Add a device instead of using a pen code", re.Msg, portal)
+			}
+			if penapi.IsInvalidToken(err) {
+				return nil, errorf("%s", penapi.FriendlyInvalidTokenMessage(l.CodeHint, l.IsPenCode, l.ForShare))
+			}
+			return nil, errorf("the %s was not accepted: %s", kindLabel, re.Msg)
+		}
+		if err == nil && en.Kind == "server" {
+			return nil, errorf("this is a server share code — use 'hogman share' to host a site")
+		}
+		return en, err
+	}
+}

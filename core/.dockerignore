@@ -1,0 +1,26 @@
+# Allowlist build context for core/join/Dockerfile, Dockerfile.sidecar,
+# Dockerfile.e2e, and core/registrar/Dockerfile (context: core/) so stray local
+# files, runtime data/, and web assets are never baked into Go build layers.
+*
+!go.mod
+!go.sum
+!internal/
+!internal/**/*.go
+!join/
+!join/build-tags.txt
+!join/Dockerfile*
+!join/*.go
+!join/cmd/
+!join/cmd/**/*.go
+!join/internal/
+!join/internal/**/*.go
+!join/internal/agent/openassets/**
+!join/mobile/
+!join/mobile/build-tags.txt
+!join/mobile/**/*.go
+!registrar/
+!registrar/build-tags.txt
+!registrar/Dockerfile*
+!registrar/*.go
+!registrar/internal/
+!registrar/internal/**/*.go

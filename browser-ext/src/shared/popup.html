@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hogman</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<header class="hdr">
+  <div class="hdr-brand">
+    <img src="icons/hogman-32.png" alt="" width="20" height="20" class="brand-icon">
+    <h1>Hogman</h1>
+  </div>
+  <div class="hdr-actions">
+    <button id="refresh" type="button">Refresh</button>
+    <button id="pause" type="button">Pause</button>
+  </div>
+</header>
+
+<div id="banner" class="banner" role="alert" hidden></div>
+<div id="perm-row" class="banner" role="status" hidden>
+  <p>Firefox has not granted access to <code>*.pens.hogman.network</code>. Pen sites cannot be routed or blocked until permission is granted.</p>
+  <button id="perm-btn" type="button">Grant host permission</button>
+</div>
+<div id="paused-row" class="banner warn" role="status" hidden>
+  Paused: pen sites (<code>*.pens.hogman.network</code>) are blocked until resumed. Ordinary browsing is unaffected.
+</div>
+<div id="override-row" class="banner warn" role="status" hidden>
+  <p id="override-text"></p>
+  <button id="override-btn" type="button">Override OS proxy in this profile</button>
+</div>
+<div id="override-active-row" class="banner warn" role="status" hidden>
+  <p id="override-active-text"></p>
+  <button id="restore-os-proxy-btn" type="button">Restore OS proxy</button>
+</div>
+<div id="incognito-row" class="banner warn" role="status" hidden>
+  Private Windows send pen names to public DNS unless you enable "Run in Private Windows" for Hogman in Add-ons.
+</div>
+
+<section>
+  <div class="row-hdr">
+    <h2>Pens in this profile</h2>
+  </div>
+  <p class="muted hint">Blocked by default in each browser profile. Enable only the pens you want to use in this profile.</p>
+  <ul id="pen-list" class="pens"></ul>
+  <p id="empty" class="muted" hidden>No pens found. Run <code>hogman</code> to join a pen, or <code>hogman browser-setup</code> to register this browser.</p>
+</section>
+
+<footer class="ftr muted">
+  Routes enabled <code>*.pens.hogman.network</code> pens to your local <code>hogman</code> proxy; disabled pens stay blocked, and everything else goes direct (through your VPN if active).
+</footer>
+
+<script type="module" src="popup.js"></script>
+</body>
+</html>

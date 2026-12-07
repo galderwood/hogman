@@ -1,0 +1,55 @@
+# Known vulnerabilities in our Go code and its dependencies (govulncheck only
+# reports ones our code can actually reach). Runs on every PR, on main, and
+# weekly, so a new advisory against an old dependency shows up without a push.
+name: vuln
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [core/join, core/registrar]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: core/go.mod
+          cache: true
+          cache-dependency-path: core/go.*
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/bin/govulncheck
+          key: tool-govulncheck-v1.10.0-${{ runner.os }}-${{ matrix.module }}-${{ hashFiles('core/go.mod') }}
+      - name: govulncheck ${{ matrix.module }}
+        working-directory: ${{ matrix.module }}
+        env:
+          MODULE: ${{ matrix.module }}
+        run: |
+          set -euo pipefail
+          gvc="$(go env GOPATH)/bin/govulncheck"
+          if [ ! -x "$gvc" ]; then
+            go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          fi
+          case "$MODULE" in
+            core/join|core/registrar)
+              ts_tags="$(tr -d '\r\n' < build-tags.txt)"
+              export GOFLAGS="-tags=$ts_tags"
+              ;;
+          esac
+          "$gvc" ./... ../internal/...

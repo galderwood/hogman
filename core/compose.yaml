@@ -1,0 +1,151 @@
+# Hogman core node. Do not run `docker compose up` directly the first time:
+# use `./hogman up`, which bootstraps the core mesh node and renders configs.
+
+name: hogman
+
+services:
+  # --- Public foothold: the only things reachable from the internet ---------
+
+  headscale:
+    image: headscale/headscale:0.29.8@sha256:f549a444481d7ab0ad8b506a7ee43cadb00001a20fbaec34b56f8ccb136735e0
+    restart: unless-stopped
+    user: "${HOGMAN_UID:-1000}:${HOGMAN_GID:-1000}"
+    command: serve
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 0.5
+    cpu_shares: 256
+    mem_limit: 256m
+    pids_limit: 128
+    environment:
+      GOMAXPROCS: "${HEADSCALE_GOMAXPROCS:-2}"
+      GOGC: "${HEADSCALE_GOGC:-25}"
+      GOMEMLIMIT: "${HEADSCALE_GOMEMLIMIT:-180MiB}"
+    tmpfs:
+      - /var/run/headscale:uid=${HOGMAN_UID:-1000},gid=${HOGMAN_GID:-1000},mode=0700
+      - /tmp:uid=${HOGMAN_UID:-1000},gid=${HOGMAN_GID:-1000},mode=0700
+    volumes:
+      - ./data/headscale/config:/etc/headscale:ro
+      - ./data/headscale/lib:/var/lib/headscale
+    ports:
+      - "${STUN_PORT:-3478}:${STUN_PORT:-3478}/udp"   # STUN for the embedded relay (unique per pen on a shared host)
+    networks: [core]
+    healthcheck:
+      test: ["CMD", "headscale", "health"]
+      interval: 30s
+      timeout: 3s
+      retries: 20
+      start_period: 30s
+      start_interval: 2s
+
+  edge:
+    image: caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
+    restart: unless-stopped
+    user: "${HOGMAN_UID:-1000}:${HOGMAN_GID:-1000}"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # Allow unprivileged Caddy (cap_drop: ALL) to bind HTTP/HTTPS ports 80/443.
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=80
+    cpus: 0.5
+    cpu_shares: 256
+    mem_limit: 128m
+    pids_limit: 128
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST}
+      EDGE_TLS_MODE: ${EDGE_TLS_MODE:-}
+      XDG_CONFIG_HOME: /tmp/caddy-config
+      GOGC: "25"
+      GOMEMLIMIT: 96MiB
+    volumes:
+      - ./config/edge.Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/edge:/data
+      - ./join-page:/srv/join-page:ro
+      - ./data/join-dl:/srv/join-dl:ro
+    ports:
+      - "80:80"
+      - "443:443"
+    networks:
+      core:
+        # Mesh nodes on this host reach the control server without hairpin NAT.
+        aliases: ["${PUBLIC_HOST}"]
+    depends_on:
+      headscale: { condition: service_healthy }
+
+  # --- Core mesh node, authoritative DNS, portal, and registrar -------------
+  # Single unprivileged, read-only, zero-capability container:
+  #   tsnet   core (tag:infra) on the mesh — authoritative DNS (:53 UDP/TCP)
+  #           and https://home.<zone>:443 (portal static files + /api/* with
+  #           direct WireGuard peer identity via WhoIs, no X-Forwarded-For).
+  #   public  :8081 invite redemption only, via edge/front door at
+  #           https://<public host>/hogman/
+  registrar:
+    build:
+      context: ${REGISTRAR_BUILD_CONTEXT:-.}
+      # Dockerfile.prebuilt (with REGISTRAR_BUILD_CONTEXT=./registrar) when the
+      # release shipped a compiled registrar (see ./hogman).
+      dockerfile: ${REGISTRAR_DOCKERFILE:-registrar/Dockerfile}
+    image: ${REGISTRAR_IMAGE:-hogman/registrar:dev}
+    restart: unless-stopped
+    user: "${HOGMAN_UID:-1000}:${HOGMAN_GID:-1000}"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 0.25
+    cpu_shares: 256
+    mem_limit: 128m
+    pids_limit: 128
+    networks: [core]
+    environment:
+      ZONE: ${ZONE}
+      PUBLIC_HOST: ${PUBLIC_HOST}
+      CORE_MESH_IP: ${CORE_MESH_IP:-}
+      THEME: ${THEME:-}
+      TEST_MODE: ${TEST_MODE:-false}
+      MEMBERS_CAN_INVITE: ${MEMBERS_CAN_INVITE:-false}
+      MAX_MEMBERS: ${MAX_MEMBERS:-500}
+      MAX_DEVICES: ${MAX_DEVICES:-500}
+      TSNET_STATE_DIR: /var/lib/registrar/tsnet
+      TSNET_CONTROL_URL: ${TSNET_CONTROL_URL:-https://${PUBLIC_HOST}}
+      TSNET_HOSTNAME: core
+      TSNET_AUTH_KEY_FILE: /var/lib/registrar/tsnet/.authkey
+      TSNET_CA_FILE: /edge-trust/root.crt
+      TSNET_UP_TIMEOUT: ${TSNET_UP_TIMEOUT:-2m}
+      PORTAL_DIR: /srv/portal
+      JOIN_PAGE_DIR: /srv/join-page
+      CHALLENGE_DNS_URL: unix:///run/hogman-acme/api.sock
+      CHALLENGE_DNS_TOKEN_FILE: /secrets/challenge_dns_token
+      HOME_TLS_DIR: /home-tls
+      ACME_STORAGE_DIR: /var/lib/registrar/acme
+      ACME_CA_URL: ${ACME_CA_URL:-https://acme-v02.api.letsencrypt.org/directory}
+      ACME_FALLBACK_CA_URL: ${ACME_FALLBACK_CA_URL:-}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      ACME_RESOLVERS: ${ACME_RESOLVERS:-1.1.1.1:53,8.8.8.8:53}
+      GOMAXPROCS: "${REGISTRAR_GOMAXPROCS:-1}"
+      GOGC: "${REGISTRAR_GOGC:-25}"
+      GOMEMLIMIT: "${REGISTRAR_GOMEMLIMIT:-96MiB}"
+    volumes:
+      - ./data/registrar:/var/lib/registrar
+      - ./portal:/srv/portal:ro
+      - ./join-page:/srv/join-page:ro
+      - ./data/home-tls:/home-tls
+      - ./data/edge-trust:/edge-trust:ro
+      - ./data/secrets/registrar:/secrets:ro
+      - ${HOGMAN_ACME_SOCK_DIR:-/run/hogman-acme}:/run/hogman-acme:ro   # the host's challenge DNS API
+    healthcheck:
+      test: ["CMD", "registrar", "health"]
+      interval: 30s
+      timeout: 5s
+      retries: 60
+      start_period: 120s
+      start_interval: 2s
+    depends_on:
+      headscale: { condition: service_healthy }
+      edge: { condition: service_started }
+
+networks:
+  core: {}

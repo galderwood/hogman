@@ -1,0 +1,6 @@
+# External-only DERP mode (DERP_EMBEDDED=false in .env): the embedded Headscale
+# relay and STUN listener are disabled because clients use an external DERP map
+# (DERP_MAP_FILE). Drop the host UDP STUN port binding so no host port is held.
+services:
+  headscale:
+    ports: !override []

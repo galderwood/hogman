@@ -1,0 +1,6 @@
+- `browser-ext`: hardened Chrome and Firefox background workers, popup controls, and build validation:
+  - Added a 3.5s `sendNativeMessage` timeout with backoff and fail-closed fallback in Firefox `background.js`, and removed unused OS-proxy conflict fields.
+  - Fixed cold-start `"No pens found"` popup races on Chrome and Firefox by hydrating snapshots on `get_state` and pushing live `state_updated` updates to open popups.
+  - Added exponential reconnect backoff (`5s -> 60s`) in Chrome `background.js` and stopped auto-reconnect loops when the native host is missing.
+  - Added a `"Restore OS proxy"` button in the popup when Chrome OS-proxy override is active, disabled controls across all async popup actions with clean `dataset.prevDisabled` teardown, and added ARIA live roles and `:focus-visible`/`:disabled` styles.
+  - Extracted testable background controller factories and added Node unit tests for Chrome and Firefox background scripts, plus `build.py` target and staging `popup.html` marker assertions.

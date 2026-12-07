@@ -1,0 +1,426 @@
+/* Join-page layout and command card components (tokens & base chrome in tokens.css + base.css). */
+
+:root {
+  --page-max: 780px;
+}
+
+pre {
+  margin: 0 0 0.85rem;
+  padding: 0.9rem 1.05rem;
+  background: var(--surface-pre);
+  border: 1px solid var(--border-pre);
+  border-left: 3px solid var(--border-pre-accent);
+  border-radius: 6px;
+  color: var(--ink-pre);
+  font: 0.88rem/1.55 var(--mono);
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow-x: auto;
+}
+
+.gate-pill {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: var(--gate-pill-tracking);
+  color: var(--gate-pill-ink);
+  background: var(--gate-pill-bg);
+  border: 1px solid var(--gate-pill-border);
+  border-radius: 999px;
+  padding: 0.22rem 0.6rem;
+}
+
+/* ---------- Main layout ---------- */
+.shell {
+  padding: 2.1rem 1.4rem 3rem;
+}
+
+.hero {
+  margin-bottom: 1.35rem;
+}
+
+h1 {
+  font-size: clamp(1.65rem, 3.6vw, 2.25rem);
+  line-height: 1.18;
+  overflow-wrap: anywhere;
+}
+
+.sub { font-size: 1rem; }
+
+.panel {
+  padding: 1.4rem 1.5rem 1.45rem;
+}
+
+/* ---------- OS Tabs ---------- */
+.tabs {
+  display: inline-flex;
+  gap: 0.35rem;
+  padding: 0.25rem;
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  margin-bottom: 1.15rem;
+}
+
+.tabs button {
+  font: 600 0.88rem var(--text);
+  color: var(--ink-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  padding: 0.42rem 0.95rem;
+  cursor: pointer;
+  box-shadow: none;
+  transition: color 0.14s, background 0.14s, border-color 0.14s;
+}
+
+.tabs button:hover:not(:disabled) {
+  color: var(--ink);
+  background: transparent;
+  border-color: transparent;
+  filter: none;
+}
+
+.tabs button[aria-pressed="true"] {
+  color: var(--nav-hover-ink);
+  background: var(--surface-raised);
+  border-color: var(--tab-active-border);
+  box-shadow: var(--tab-active-shadow);
+}
+
+.lead {
+  margin: 0 0 1rem;
+  color: var(--ink);
+  font-size: 0.98rem;
+}
+
+/* ---------- Step cards ---------- */
+.step-card {
+  background: var(--surface-card);
+  border: 1px solid var(--border);
+  border-radius: var(--card-radius);
+  padding: 1.05rem 1.15rem 1.1rem;
+  margin-bottom: 1rem;
+}
+
+.step-head {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-bottom: 0.7rem;
+}
+
+.step-title {
+  font-weight: 700;
+  font-size: 0.98rem;
+  color: var(--ink);
+}
+
+.action-row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin: 0;
+}
+
+.ok-msg {
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--ok);
+}
+
+/* ---------- Share builder form (for=share only) ---------- */
+.share-builder {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.field-group label {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.field-group input[type="text"] {
+  width: 100%;
+  font: 0.94rem/1.35 var(--mono);
+  color: var(--ink);
+  background: var(--surface-code);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.52rem 0.7rem;
+}
+
+.field-group input[type="text"]:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.field-hint {
+  margin: 0.1rem 0 0;
+  font-size: 0.82rem;
+  color: var(--ink-muted);
+}
+
+.field-hint code {
+  font-size: 0.88em;
+}
+
+.field-err {
+  margin: 0.1rem 0 0;
+  font-size: 0.83rem;
+  font-weight: 600;
+  color: var(--danger);
+}
+
+.check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  font-size: 0.88rem;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.check-row input[type="checkbox"] {
+  margin-top: 0.22rem;
+  accent-color: var(--accent);
+}
+
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.25rem;
+}
+
+button.chip {
+  font: 600 0.78rem var(--text);
+  padding: 0.24rem 0.62rem;
+  border-radius: 999px;
+  color: var(--ink-muted);
+  background: var(--surface-code);
+  border: 1px solid var(--border);
+  box-shadow: none;
+}
+
+button.chip:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--accent);
+}
+
+/* ---------- Callouts ---------- */
+.callout {
+  margin: 0.85rem 0 0;
+  padding: 0.65rem 0.9rem;
+  line-height: 1.48;
+}
+
+#unix-existing-box,
+#win-existing-box {
+  margin-top: 0.95rem;
+}
+
+#mobile-pen-code .step-card {
+  margin-bottom: 0;
+}
+
+.callout.ok,
+.callout.danger { margin: 0 0 1.2rem; }
+
+/* ---------- Manual install disclosure ---------- */
+.manual-box {
+  margin: 0.25rem 0 1.1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--card-radius);
+  background: var(--surface-card);
+}
+
+.manual-box summary {
+  padding: 0.72rem 1rem;
+  cursor: pointer;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+  list-style: none;
+}
+
+.manual-box summary::-webkit-details-marker { display: none; }
+
+.manual-box summary::before {
+  content: "▸ ";
+  color: var(--accent);
+}
+
+.manual-box[open] summary::before {
+  content: "▾ ";
+}
+
+.manual-box summary:hover { color: var(--ink); }
+
+.manual-body {
+  padding: 0 1rem 0.95rem;
+  border-top: 1px solid var(--border-soft);
+}
+
+.manual-body p {
+  margin: 0.75rem 0 0.6rem;
+  font-size: 0.9rem;
+  color: var(--ink-muted);
+}
+
+.manual-body pre { margin-bottom: 0; }
+
+/* ---------- Mac & VPN expectations ---------- */
+.expect-box {
+  background: var(--surface-card);
+  border: 1px solid var(--border);
+  border-radius: var(--card-radius);
+  padding: 1rem 1.15rem;
+}
+
+.note-head {
+  margin: 0 0 0.55rem;
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+ul.note {
+  margin: 0;
+  padding-left: 1.2rem;
+  font-size: 0.9rem;
+  color: var(--ink-muted);
+}
+
+ul.note li { margin-bottom: 0.55rem; }
+ul.note li:last-child { margin-bottom: 0; }
+ul.note strong { color: var(--ink); }
+
+/* ---------- Browser extension install button ---------- */
+.ext-btn-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 0.7rem;
+  margin: 0.55rem 0 0.45rem;
+}
+
+.ext-amo-note {
+  margin: 0 0 0.6rem;
+  font-size: 0.8rem;
+  color: var(--ink-muted);
+}
+
+a.ext-btn {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.52rem 0.9rem 0.52rem 0.62rem;
+  background: var(--btn-bg);
+  border: 1px solid var(--accent-soft-border);
+  border-radius: var(--btn-radius);
+  box-shadow: var(--btn-shadow);
+  color: var(--ink);
+  text-decoration: none;
+  line-height: 1.25;
+  transition: border-color 0.14s, background 0.14s, filter 0.14s, transform 0.08s;
+}
+
+html[data-theme="work"] a.ext-btn {
+  border-color: var(--btn-border);
+  box-shadow: 0 1px 2px rgba(20, 24, 31, 0.06);
+}
+
+a.ext-btn:hover {
+  background: var(--btn-bg-hover);
+  border-color: var(--btn-hover-border);
+  filter: var(--btn-hover-filter);
+  text-decoration: none;
+}
+
+a.ext-btn:active {
+  transform: translateY(1px);
+}
+
+a.ext-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.ext-btn-icon {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  border-radius: 50%;
+  display: block;
+}
+
+.ext-btn-copy {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.12rem;
+  text-align: left;
+}
+
+.ext-btn-title {
+  font: 700 0.92rem/1.2 var(--text);
+  color: var(--ink);
+}
+
+.ext-btn-sub {
+  font: 500 0.76rem/1.25 var(--text);
+  color: var(--ink-muted);
+}
+
+.ext-btn-arrow {
+  margin-left: 0.2rem;
+  font-size: 0.95rem;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.vpn-callout {
+  margin: 0.85rem 0 0;
+  padding-top: 0.8rem;
+  border-top: 1px solid var(--border-soft);
+  font-size: 0.9rem;
+  color: var(--ink-muted);
+}
+
+.vpn-callout strong { color: var(--vpn-strong-ink); }
+
+/* ---------- Technical footer inside panel ---------- */
+.meta-foot {
+  margin-top: 1.25rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border-soft);
+}
+
+.meta-foot .muted {
+  margin: 0 0 0.45rem;
+  font-size: 0.86rem;
+  line-height: 1.5;
+}
+
+.meta-foot .muted:last-child { margin-bottom: 0; }
+
+/* ---------- Page footer ---------- */
+.foot { padding: 1.35rem 1.4rem 3rem; }
+
+@media (max-width: 600px) {
+  .top-inner { padding: 0.65rem 1rem; }
+  .shell { padding: 1.4rem 1rem 2.2rem; }
+  .panel { padding: 1.05rem 1rem 1.15rem; }
+  .step-card, .expect-box { padding: 0.9rem; }
+}

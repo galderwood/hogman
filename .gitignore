@@ -1,0 +1,18 @@
+.DS_Store
+
+# local environment secrets
+.env
+.env.*
+!.env.example
+
+__pycache__/
+*.pyc
+mobile/build/
+mobile/android/.gradle/
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/app/.cxx/
+mobile/android/local.properties
+mobile/ios/DerivedData/
+mobile/ios/build/
+mobile/ios/Hogman.xcodeproj/xcuserdata/

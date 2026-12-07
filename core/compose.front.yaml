@@ -1,0 +1,25 @@
+# Front-door mode (FRONT_DOOR=true in .env): this pen shares a host with other
+# pens. The host's shared front door holds ports 80/443,
+# terminates TLS, serves /join and /join/dl, blocks /api/* and /swagger*, and
+# proxies /hogman/* to this pen's registrar (registrar:8081) and everything
+# else to its headscale (:8080) over this pen's private network.
+#
+# Isolation: no container of this pen joins the host's shared front-door network.
+# Every container stays on this pen's own private network ("pen-<name>-core").
+# The front door joins each pen's private network and addresses each pen by its
+# unique container names (pen-<name>-registrar-1, pen-<name>-headscale-1).
+
+services:
+  edge:
+    # Unused behind the shared front door; standalone installs omit this file.
+    profiles: [standalone]
+
+  registrar:
+    depends_on: !override
+      headscale: { condition: service_healthy }
+
+networks:
+  core:
+    # Created by the host operator before the pen starts, so the front door can join it.
+    name: pen-${NETWORK}-core
+    external: true

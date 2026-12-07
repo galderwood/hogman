@@ -1,0 +1,1 @@
+- Add optional local `0600` Unix admin socket (`ADMIN_SOCKET`, `GET /admin/stats`) to the registrar exposing low-cardinality atomic HTTP route-template, ACL policy, Headscale sync, and ACME counters (never exposed on the mesh or public HTTP listeners).

@@ -174,12 +174,13 @@ html[data-theme="work"] .side-link[aria-current="page"] {
   margin: 0;
 }
 
-#view-invite .panel h3 {
+#invite-card h3,
+#pen-code-card h3 {
   margin: 0;
   font-size: 1.05rem;
 }
 
-#view-invite #invites-title {
+#invite-card #invites-title {
   margin-top: 1.15rem;
 }
 

@@ -263,13 +263,13 @@ export function initJoinPage({
       }
       if (!isPen && $('mobile-pen-code-lead')) {
         $('mobile-pen-code-lead').textContent = isShareMobile
-          ? 'Phones can\'t host sites directly — open this link on the computer you want to share from, or use this one-time server setup code with Hogman:'
+          ? 'Phones can\'t share directly — open this link on the computer you want to share from, or use this one-time share setup code with Hogman:'
           : 'Phones can\'t join directly yet — the Hogman phone app is coming soon. Open this link on your computer, or enter this one-time setup code with Hogman:';
       }
       $('what').textContent = isPen
         ? 'Use this pen code on a Mac, Linux, or Windows computer.'
         : (isShareMobile
-            ? 'Use this server setup code on a Mac, Linux, or Windows computer.'
+            ? 'Use this share setup code on a Mac, Linux, or Windows computer.'
             : 'Use this setup code on a Mac, Linux, or Windows computer.');
       $('mobile-pen-code').hidden = false;
       if ($('mobile-copy-code')) {

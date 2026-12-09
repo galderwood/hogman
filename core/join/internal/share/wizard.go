@@ -79,7 +79,7 @@ func RunWizard(o StartOptions, u *ui.UI, deps *WizardDeps) (*WizardResult, error
 	hostedOnly := deps.listHostedOnly(pens)
 	var penLabel string
 	if len(pens) == 0 {
-		u.Say("This computer isn't joined to a pen as a personal device yet. Open your pen's home page → Add a site → On another computer, or paste a one-time server setup link below.")
+		u.Say("This computer isn't joined to a pen as a personal device yet. Open your pen's home page → Shared → Share something → On another computer, or paste a one-time setup link below.")
 		if len(hostedOnly) > 0 {
 			parts := make([]string, 0, len(hostedOnly))
 			for _, h := range hostedOnly {
@@ -138,7 +138,7 @@ func RunWizard(o StartOptions, u *ui.UI, deps *WizardDeps) (*WizardResult, error
 
 func promptShareLink(u *ui.UI) (string, error) {
 	for {
-		raw := strings.TrimSpace(u.Ask("  Paste your one-time server setup link (Enter to cancel): "))
+		raw := strings.TrimSpace(u.Ask("  Paste your one-time setup link (Enter to cancel): "))
 		if raw == "" {
 			return "", clierr.Errorf("cancelled")
 		}
@@ -149,7 +149,7 @@ func promptShareLink(u *ui.UI) (string, error) {
 		}
 		isShareCred := (parsed.DeviceKey != "" && parsed.ForShare) || (parsed.InviteToken != "" && (parsed.ForShare || (parsed.CodeHint == "" && parsed.ShortCode != "")))
 		if !isShareCred {
-			u.Note("that looks like a personal join/invite link — use a one-time server setup code (from Add a site → On another computer on your pen's home page)")
+			u.Note("that looks like a personal join/invite link — use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
 			continue
 		}
 		return raw, nil

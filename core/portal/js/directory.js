@@ -37,7 +37,7 @@ export function renderOverview(doc, { me, herd, cachedSites, cachedAdminDevices,
 
   const pcBanner = $('overview-pen-code-badge');
   if (pcBanner) {
-    if (pcOpen && activeView !== 'invite') {
+    if (pcOpen && activeView !== 'members') {
       const label = isWork ? 'Team join code is active' : 'Group pen code is active';
       pcBanner.textContent =
         `${label} \u00b7 ${penCodeView.use_count || 0} of ${penCodeView.max_uses || 0} used \u00b7 Expires ${formatTimestamp(penCodeView.expires_at)} \u00b7 Manage \u2192`;

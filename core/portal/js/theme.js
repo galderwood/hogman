@@ -22,7 +22,6 @@ export function applyWorkTheme(doc) {
   if ($('nav-sites-label')) $('nav-sites-label').textContent = 'Bridges & apps';
   if ($('nav-members-label')) $('nav-members-label').textContent = 'Members';
   if ($('sites-title')) $('sites-title').textContent = 'Bridges & apps';
-  if ($('toggle-host-btn')) $('toggle-host-btn').textContent = '+ Add a bridge or app';
   if ($('devices-intro')) {
     $('devices-intro').textContent = 'Every enrolled staff workstation and bridge server across this pen. Remove a lost laptop or retired bridge at any time.';
   }
@@ -32,7 +31,7 @@ export function applyWorkTheme(doc) {
   if ($('status-pill-text')) $('status-pill-text').textContent = 'Connected · Private HTTPS';
 
   if ($('sites-empty')) {
-    $('sites-empty').textContent = 'No bridged devices or apps yet. Click + Add a bridge or app to put a LAN controller or internal web app into this pen.';
+    $('sites-empty').textContent = 'No bridged devices or apps yet. Use Share an app or bridge below to put a LAN controller or internal web app into this pen.';
   }
 
   if ($('add-personal')) $('add-personal').textContent = '+ Add my workstation';
@@ -44,11 +43,12 @@ export function applyWorkTheme(doc) {
       doc.createTextNode('Want to bridge equipment from an on-site computer instead? Use '),
       Object.assign(doc.createElement('a'), {
         href: '#host',
-        textContent: 'Bridges & apps \u2192 Add a bridge or app',
+        textContent: 'Bridges & apps \u2192 Share an app or bridge',
       }),
       doc.createTextNode('.'),
     );
   }
+  if ($('single-invite-title')) $('single-invite-title').textContent = 'Invite a member';
   if ($('invite-note')) {
     $('invite-note').placeholder = 'Who is it for? (e.g. Jordan \u2014 HVAC contractor, Store North)';
   }
@@ -68,7 +68,7 @@ export function applyWorkTheme(doc) {
     $('herd-recovery').textContent = 'Someone lost every enrolled device? There is no account recovery: issue a new invite, restore their role, then remove the old account (demote an old owner to admin first).';
   }
 
-  if ($('host-title')) $('host-title').textContent = 'Add a site or bridge';
+  if ($('host-title')) $('host-title').textContent = 'Share an app or bridge';
   if ($('host-guide-link')) {
     $('host-guide-link').textContent = 'Bridging guide \u2192';
     $('host-guide-link').href = 'https://work.hogman.network/docs/share.html';

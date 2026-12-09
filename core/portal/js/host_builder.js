@@ -72,19 +72,19 @@ export function createHostBuilderSection({
   const remoteErrEl = $('host-remote-err');
 
   if (!nameEl || !targetEl || !cmdEl) {
-    return { refresh() {}, notifyKeyCancelled() {}, destroy() {} };
+    return { refresh() {}, notifyKeyCancelled() {}, syncPendingKeys() {}, destroy() {} };
   }
 
   let mode = 'local'; // 'local' | 'remote'
   let os = /Windows/.test(userAgent) ? 'win' : 'unix';
-  let remoteLink = null; // { id, url, host, cleanLink, createdAt, expiresAt }
+  let remoteLink = null; // { id, url, host, cleanLink, createdAt, expiresAt, mintedAt }
   let linkTimer = null;
   let minting = false;
   let currentCmd = '';
   let currentExistingCmd = '';
   let commandReady = false;
   let lastFieldsValid = false;
-  let expiredNotice = false;
+  let clearReason = ''; // '' | 'expired' | 'used'
   const touched = { name: false, target: false, note: false };
 
   const setFieldErr = (el, msg) => {
@@ -121,8 +121,8 @@ export function createHostBuilderSection({
           : `Runs directly from this computer${devName} \u2014 already connected to this pen.`;
       } else {
         modeHintEl.textContent = isWork
-          ? 'For another computer or server on your network. It joins strictly as a bridge for this site \u2014 it cannot browse or manage the pen.'
-          : 'For another computer or always-on server. It joins strictly as a server for this site \u2014 it cannot browse or manage your pen.';
+          ? 'For another computer or server on your network. It joins strictly as a bridge for this item \u2014 it cannot browse or manage the pen.'
+          : 'For another computer or always-on server. It joins strictly to share this item \u2014 it cannot browse or manage your pen.';
       }
     }
 
@@ -179,12 +179,27 @@ export function createHostBuilderSection({
     linkTimer = null;
   };
 
-  const clearRemoteLink = ({ expired = false } = {}) => {
+  const clearRemoteLink = ({ reason = '' } = {}) => {
     remoteLink = null;
-    expiredNotice = expired;
+    clearReason = reason;
+    currentCmd = '';
+    currentExistingCmd = '';
+    commandReady = false;
     stopTimer();
+    if (cmdEl && mode === 'remote') cmdEl.textContent = '';
+    if (existingCmdEl) existingCmdEl.textContent = '';
     if (shareLinkTextEl) shareLinkTextEl.textContent = '';
     if (stdinLinkEl) stdinLinkEl.textContent = '';
+  };
+
+  const ensureRemoteStillValid = () => {
+    if (remoteLink && remoteLink.expiresAt <= now() / 1000) {
+      clearRemoteLink({ reason: 'expired' });
+      render();
+      if (onKeysChanged) Promise.resolve(onKeysChanged()).catch(() => {});
+      return false;
+    }
+    return true;
   };
 
   const render = () => {
@@ -250,7 +265,7 @@ export function createHostBuilderSection({
     lastFieldsValid = fieldsValid;
 
     if (remoteLink && remoteLink.expiresAt <= now() / 1000) {
-      clearRemoteLink({ expired: true });
+      clearRemoteLink({ reason: 'expired' });
     }
     const remoteActive = Boolean(remoteLink);
 
@@ -285,27 +300,29 @@ export function createHostBuilderSection({
         currentCmd = '';
         commandReady = false;
         cmdEl.textContent = privateName
-          ? 'Enter what to put in the pen above to build your command.'
-          : 'Enter a site name and what to put in the pen above to build your command.';
+          ? 'Enter what to share above to build your command.'
+          : 'Enter a name and what to share above to build your command.';
       }
     } else {
       if (wizardTipEl) wizardTipEl.hidden = true;
       if (!remoteActive) {
-        if (step3TitleEl) step3TitleEl.textContent = '3. Get the command for that computer';
+        if (step3TitleEl) step3TitleEl.textContent = '3. Generate a one-time setup code for that computer';
         if (remoteCtaEl) remoteCtaEl.hidden = false;
         if (cmdBoxEl) cmdBoxEl.hidden = true;
         if (getCmdBtn) getCmdBtn.disabled = minting || !fieldsValid;
         if (remoteCtaHintEl) {
-          if (expiredNotice) {
-            remoteCtaHintEl.textContent = 'The previous one-time command expired. Click above to generate a fresh command.';
+          if (clearReason === 'used') {
+            remoteCtaHintEl.textContent = 'That one-time setup code was used or cancelled. Click Generate setup code for a fresh one.';
+          } else if (clearReason === 'expired') {
+            remoteCtaHintEl.textContent = 'The previous setup code expired. Click Generate setup code for a fresh one.';
           } else if (fieldsValid) {
             remoteCtaHintEl.textContent = isWork
-              ? 'Creates a single-use bridge key for that computer only when you click.'
-              : 'Creates a single-use server key for that computer only when you click.';
+              ? 'Creates a single-use bridge setup code for that computer only when you click.'
+              : 'Creates a single-use setup code for that computer only when you click.';
           } else {
             remoteCtaHintEl.textContent = privateName
-              ? 'Enter the target above, then generate a one-time command.'
-              : 'Enter a site name and target above, then generate a one-time command.';
+              ? 'Enter the target above, then generate a one-time setup code.'
+              : 'Enter a name and target above, then generate a one-time setup code.';
           }
         }
         if (keyWarnEl) keyWarnEl.hidden = true;
@@ -331,7 +348,7 @@ export function createHostBuilderSection({
         if (stdinLinkLeadEl) {
           stdinLinkLeadEl.textContent = isWork
             ? 'When prompted, paste this one-time bridge setup link:'
-            : 'When prompted, paste this one-time server setup link:';
+            : 'When prompted, paste this one-time setup link:';
         }
         if (cmdLeadEl) {
           cmdLeadEl.hidden = false;
@@ -383,10 +400,10 @@ export function createHostBuilderSection({
             if (stdinLinkWrapEl) stdinLinkWrapEl.hidden = !useStdin;
             if (keyWarnEl) {
               const expDate = formatTimestamp(remoteLink.expiresAt);
-              const kindLabel = isWork ? 'bridge' : 'server';
+              const kindLabel = isWork ? 'bridge setup' : 'setup';
               keyWarnEl.textContent = useStdin
-                ? `One-time ${kindLabel} setup link \u2014 treat the setup link above like a password and don't share it. Works once (expires ${expDate}).`
-                : `One-time ${kindLabel} key \u2014 treat this command like a password and don't share it. Works once (expires ${expDate}).`;
+                ? `One-time ${kindLabel} link \u2014 treat the setup link above like a password and don't share it. Works once (expires ${expDate}).`
+                : `One-time ${kindLabel} code \u2014 treat this command like a password and don't share it. Works once (expires ${expDate}).`;
               keyWarnEl.hidden = false;
             }
           } else {
@@ -411,7 +428,7 @@ export function createHostBuilderSection({
     if (!revokePrevious && !lastFieldsValid) return;
     if (remoteErrEl) remoteErrEl.hidden = true;
     minting = true;
-    expiredNotice = false;
+    clearReason = '';
     if (getCmdBtn) getCmdBtn.disabled = true;
     if (freshCmdBtn) freshCmdBtn.disabled = true;
     if (copyBtn) copyBtn.disabled = true;
@@ -454,14 +471,21 @@ export function createHostBuilderSection({
         cleanLink: parsed.cleanLink,
         createdAt: r.created_at ?? null,
         expiresAt: r.expires_at,
+        mintedAt: now(),
       };
       if (copyLinkBtn) {
         copyLinkBtn.textContent = 'Copy setup link';
-        copyLinkBtn.onclick = () => copyToClipboard(parsed.cleanLink, copyLinkBtn, clipboard);
+        copyLinkBtn.onclick = () => {
+          if (!ensureRemoteStillValid() || !remoteLink) return;
+          return copyToClipboard(remoteLink.cleanLink, copyLinkBtn, clipboard);
+        };
       }
       if (copyStdinLinkBtn) {
         copyStdinLinkBtn.textContent = 'Copy setup link';
-        copyStdinLinkBtn.onclick = () => copyToClipboard(parsed.cleanLink, copyStdinLinkBtn, clipboard);
+        copyStdinLinkBtn.onclick = () => {
+          if (!ensureRemoteStillValid() || !remoteLink) return;
+          return copyToClipboard(remoteLink.cleanLink, copyStdinLinkBtn, clipboard);
+        };
       }
       stopTimer();
       const tick = () => {
@@ -470,7 +494,7 @@ export function createHostBuilderSection({
           return;
         }
         if (remoteLink.expiresAt <= now() / 1000) {
-          clearRemoteLink({ expired: true });
+          clearRemoteLink({ reason: 'expired' });
           render();
           if (onKeysChanged) Promise.resolve(onKeysChanged()).catch(() => {});
           return;
@@ -528,6 +552,7 @@ export function createHostBuilderSection({
 
   if (copyBtn) {
     copyBtn.onclick = async () => {
+      if (mode === 'remote' && !ensureRemoteStillValid()) return;
       if (!commandReady || !currentCmd) return;
       const ok = await copyToClipboard(currentCmd, copyBtn, clipboard, { doc });
       if (copiedEl) copiedEl.textContent = ok ? 'Copied.' : 'Copy failed \u2014 select the command above.';
@@ -536,6 +561,7 @@ export function createHostBuilderSection({
 
   if (copyExistingBtn) {
     copyExistingBtn.onclick = () => {
+      if (mode === 'remote' && !ensureRemoteStillValid()) return;
       if (!currentExistingCmd) return;
       return copyToClipboard(currentExistingCmd, copyExistingBtn, clipboard);
     };
@@ -555,7 +581,18 @@ export function createHostBuilderSection({
     destroy: stopTimer,
     notifyKeyCancelled(id) {
       if (remoteLink && remoteLink.id != null && remoteLink.id === id) {
-        clearRemoteLink();
+        clearRemoteLink({ reason: 'used' });
+        render();
+      }
+    },
+    syncPendingKeys(pendingKeys, { fetchedAt = null } = {}) {
+      if (minting || !remoteLink || remoteLink.id == null || !Array.isArray(pendingKeys)) return;
+      if (fetchedAt != null && remoteLink.mintedAt != null && fetchedAt < remoteLink.mintedAt) {
+        return;
+      }
+      const stillOpen = pendingKeys.some(k => k && k.id === remoteLink.id);
+      if (!stillOpen) {
+        clearRemoteLink({ reason: 'used' });
         render();
       }
     },

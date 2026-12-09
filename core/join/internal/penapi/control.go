@@ -66,7 +66,7 @@ func IsInvalidToken(err error) bool {
 // uniform-error behavior across every failure reason).
 func FriendlyInvalidTokenMessage(codeHint string, isPenCode, forShare bool) string {
 	if forShare || codeHint == "s" {
-		return "This server setup code isn't valid. It may have expired, already been used, or been cancelled. Open your pen's home page under Add a site to create a fresh one."
+		return "This share setup code isn't valid. It may have expired, already been used, or been cancelled. Open your pen's home page under Shared → Share something to generate a fresh one."
 	}
 	switch codeHint {
 	case "i":

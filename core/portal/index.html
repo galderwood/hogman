@@ -23,7 +23,7 @@
     <button id="nav-toggle" class="nav-toggle" type="button" aria-label="Toggle navigation" aria-controls="sidebar" aria-expanded="false">
       <span class="nav-toggle-bars" aria-hidden="true"></span>
     </button>
-    <a class="brand" id="mobile-brand-link" href="#sites" aria-label="Pen home">
+    <a class="brand" id="mobile-brand-link" href="#shared" aria-label="Pen home">
       <img class="brand-icon" src="/hogman-icon.webp" width="24" height="24" alt="">
       <span id="mobile-brand-name">H&Ouml;GMAN</span>
       <span class="brand-tag" id="mobile-brand-tag" hidden>Work</span>
@@ -37,7 +37,7 @@
 <div class="app-shell">
   <aside id="sidebar" class="sidebar" aria-label="Pen sidebar">
     <div class="sidebar-head">
-      <a class="brand" id="brand-link" href="#sites" aria-label="Pen home">
+      <a class="brand" id="brand-link" href="#shared" aria-label="Pen home">
         <img class="brand-icon" id="brand-icon" src="/hogman-icon.webp" width="28" height="28" alt="">
         <span id="brand-name">H&Ouml;GMAN</span>
         <span class="brand-tag" id="brand-tag" hidden>Work</span>
@@ -48,20 +48,17 @@
     </div>
 
     <nav id="nav-links" class="side-nav" aria-label="Pen sections">
-      <a class="side-link active" id="nav-sites" href="#sites" data-view="sites" aria-current="page">
-        <span class="side-link-label" id="nav-sites-label">Sites</span>
+      <a class="side-link active" id="nav-sites" href="#shared" data-view="sites" aria-current="page">
+        <span class="side-link-label" id="nav-sites-label">Shared</span>
         <span class="side-badge" id="nav-sites-count" hidden></span>
       </a>
       <a class="side-link" id="nav-devices" href="#devices" data-view="devices" hidden>
         <span class="side-link-label" id="nav-devices-label">Devices</span>
         <span class="side-badge" id="nav-devices-count" hidden></span>
       </a>
-      <a class="side-link" id="nav-members" href="#members" data-view="members" hidden>
-        <span class="side-link-label" id="nav-members-label">The herd</span>
+      <a class="side-link" id="nav-members" href="#people" data-view="members" hidden>
+        <span class="side-link-label" id="nav-members-label">People</span>
         <span class="side-badge" id="nav-members-count" hidden></span>
-      </a>
-      <a class="side-link" id="nav-invite" href="#invite" data-view="invite" hidden>
-        <span class="side-link-label" id="nav-invite-label">Invite</span>
         <span class="side-pill live" id="nav-invite-live" hidden>Active</span>
       </a>
       <a class="side-link" id="nav-activity" href="#activity" data-view="activity" hidden>
@@ -76,7 +73,7 @@
     <div class="sidebar-foot">
       <p class="sidebar-links" id="foot-links">
         <a href="https://hogman.network/docs/" id="nav-docs" target="_blank" rel="noopener noreferrer">Docs</a> &middot;
-        <a href="https://hogman.network/docs/share.html" id="nav-guide" target="_blank" rel="noopener noreferrer">Hosting</a> &middot;
+        <a href="https://hogman.network/docs/share.html" id="nav-guide" target="_blank" rel="noopener noreferrer">Sharing</a> &middot;
         <a href="https://hogman.network/docs/faq.html" id="nav-faq" target="_blank" rel="noopener noreferrer">FAQ</a>
       </p>
       <p class="sidebar-tagline" id="foot-tagline">Keep a clean pen.</p>
@@ -89,36 +86,32 @@
     </header>
 
     <section id="billing-banner" class="panel" role="status" aria-live="polite" hidden></section>
-    <a id="overview-pen-code-badge" class="pen-code-door-banner" href="#invite" hidden></a>
+    <a id="overview-pen-code-badge" class="pen-code-door-banner" href="#pen-code" hidden></a>
 
-    <!-- View 1: Sites (launchpad + toggleable 3-step Add a site builder) -->
+    <!-- View 1: Shared (active shared items + always-visible Share something builder) -->
     <div id="view-sites" class="view-pane">
       <section id="sites" class="panel">
         <div class="section-head">
-          <h2 id="sites-title">Sites in this pen</h2>
-          <div class="head-actions">
-            <button type="button" class="primary" id="toggle-host-btn" aria-expanded="false" aria-controls="host">+ Add a site</button>
-          </div>
+          <h2 id="sites-title">Shared in this pen</h2>
         </div>
-        <p class="muted hint" id="sites-empty" hidden>No sites yet. Click <strong>+ Add a site</strong> to put a web app or folder from this computer or another computer into this pen.</p>
+        <p class="muted hint" id="sites-empty" hidden>Nothing shared yet. Use <strong>Share something</strong> below to share an app, camera, or folder from this computer or another computer.</p>
         <ul class="devices site-grid" id="directory"></ul>
         <p class="error" id="sites-err" role="alert" hidden></p>
         <p class="muted hint" id="sites-info" role="status" aria-live="polite" hidden></p>
       </section>
 
-      <section id="host" class="panel" hidden>
+      <section id="host" class="panel">
         <div class="section-head">
-          <h2 id="host-title">Add a site</h2>
+          <h2 id="host-title">Share something</h2>
           <div class="head-actions">
-            <a class="section-link" id="host-guide-link" href="https://hogman.network/docs/share.html" target="_blank" rel="noopener noreferrer">Hosting guide &rarr;</a>
-            <button type="button" class="link" id="close-host-btn">Close</button>
+            <a class="section-link" id="host-guide-link" href="https://hogman.network/docs/share.html" target="_blank" rel="noopener noreferrer">Sharing guide &rarr;</a>
           </div>
         </div>
-        <p class="host-intro" id="host-intro">Put a web app (like a media hub, photo library, or dashboard) or a folder of files into this pen under its own private HTTPS address.</p>
+        <p class="host-intro" id="host-intro">Share a web app (like Home Assistant, a camera, media hub, or dashboard) or a folder of files into this pen under its own private HTTPS address.</p>
 
         <div class="host-builder">
           <div class="host-step">
-            <p class="step-title">1. Where is the app or folder running?</p>
+            <p class="step-title">1. Where is it running?</p>
             <div class="host-bar">
               <div class="seg-group" id="host-mode" role="group" aria-label="Where the app or folder is running">
                 <button type="button" class="seg active" data-mode="local" aria-pressed="true">On this computer</button>
@@ -133,17 +126,17 @@
           </div>
 
           <div class="host-step">
-            <p class="step-title" id="host-step2-title">2. What do you want to put in the pen?</p>
+            <p class="step-title" id="host-step2-title">2. What do you want to share?</p>
             <div class="host-fields">
               <div class="field-group" id="host-name-row">
-                <label for="host-name">Site name</label>
+                <label for="host-name">Name</label>
                 <input id="host-name" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="media">
                 <p class="field-hint" id="host-preview">Becomes https://&lt;name&gt;.your-pen</p>
                 <p class="field-err" id="host-name-err" role="alert" hidden></p>
               </div>
               <label class="check-row" for="host-private">
                 <input id="host-private" type="checkbox">
-                <span>Use a private random name (keeps your friendly label out of public certificate logs)</span>
+                <span>Use a private random name (keeps your label out of public certificate logs)</span>
               </label>
               <div class="field-group">
                 <label for="host-target" id="host-target-label">Port, local address, or folder on this computer</label>
@@ -169,17 +162,17 @@
 
             <div id="host-remote-cta" class="host-remote-cta" hidden>
               <div class="btn-row">
-                <button type="button" class="primary" id="host-get-cmd" disabled>Get command for that computer</button>
+                <button type="button" class="primary" id="host-get-cmd" disabled>Generate setup code</button>
               </div>
-              <p class="field-hint" id="host-remote-cta-hint">Enter a site name and target above, then generate a one-time server command.</p>
+              <p class="field-hint" id="host-remote-cta-hint">Enter a name and target above, then generate a one-time setup code for that computer.</p>
             </div>
 
             <div class="host-cmd-box" id="host-cmd-box">
               <p class="host-cmd-lead" id="host-cmd-lead" hidden></p>
-              <pre id="host-cmd">Enter a site name and what to put in the pen above to build your command.</pre>
+              <pre id="host-cmd">Enter a name and what to share above to build your command.</pre>
               <p class="btn-row">
                 <button type="button" class="primary" id="host-copy" disabled>Copy command</button>
-                <button type="button" id="host-fresh-cmd" hidden>Generate a fresh command</button>
+                <button type="button" id="host-fresh-cmd" hidden>Generate a fresh setup code</button>
                 <span class="ok-msg" id="host-copied" aria-live="polite"></span>
                 <span class="muted small" id="host-link-expires" hidden></span>
               </p>
@@ -192,11 +185,11 @@
 
               <label class="check-row host-stdin-row" id="host-stdin-row" for="host-stdin" hidden>
                 <input id="host-stdin" type="checkbox">
-                <span>Keep the one-time key out of shell history</span>
+                <span>Keep the one-time setup code out of shell history</span>
               </label>
 
               <div id="host-stdin-link-wrap" class="host-stdin-link-wrap" hidden>
-                <p class="field-hint" id="host-stdin-link-lead">When prompted, paste this one-time server setup link:</p>
+                <p class="field-hint" id="host-stdin-link-lead">When prompted, paste this one-time setup link:</p>
                 <div class="linkbox" id="host-stdin-link"></div>
                 <p class="copy-row"><button type="button" id="host-copy-stdin-link">Copy setup link</button></p>
               </div>
@@ -217,7 +210,7 @@
           </div>
         </div>
 
-        <p class="muted hint" id="host-hint-ctlog">Site names appear in public certificate logs (contents stay private) — check "Use a private random name" above if you want a random hostname.</p>
+        <p class="muted hint" id="host-hint-ctlog">Shared names appear in public certificate logs (contents stay private) — check "Use a private random name" above if you want a random hostname.</p>
       </section>
     </div>
 
@@ -254,7 +247,7 @@
             </div>
           </div>
           <p class="error" id="adderr" role="alert" hidden></p>
-          <p class="muted small card-foot-tip" id="device-card-host-tip">Want to host an app from another computer instead? Use <a href="#host">Sites &rarr; Add a site</a>.</p>
+          <p class="muted small card-foot-tip" id="device-card-host-tip">Want to share an app, camera, or folder from another computer instead? Use <a href="#host">Shared &rarr; Share something</a>.</p>
         </div>
 
         <div id="devices-filter-bar" class="filter-bar" hidden>
@@ -279,18 +272,18 @@
       </section>
     </div>
 
-    <!-- View 3: Members (The herd — existing members only) -->
+    <!-- View 3: People (members + Invite someone + Group pen code folded together) -->
     <div id="view-members" class="view-pane" hidden>
-      <section id="herd" class="panel">
+      <section id="herd" class="panel" hidden>
         <div class="section-head">
-          <h2 id="herd-title">The herd</h2>
+          <h2 id="herd-title">People in this pen</h2>
           <div class="head-actions">
             <span class="muted small herd-count" id="herd-count"></span>
           </div>
         </div>
 
         <div id="herd-body" hidden>
-          <p class="muted hint" id="herd-intro">Everyone in the pen. Suspending cuts all their devices off at once and can be undone. Kicking ends their membership for good and permanently retires their names.</p>
+          <p class="muted hint" id="herd-intro">Everyone allowed in this pen. Suspending cuts all their devices off at once and can be undone. Kicking ends their membership for good and permanently retires their names.</p>
           <p class="callout warn" id="solo-owner" hidden><strong>You're the only owner.</strong> If you lose every device, nobody can manage this pen again — there is no account recovery. Make someone you trust completely an owner (make them an admin, then an owner).</p>
           <p class="muted hint" id="herd-recovery">Someone lost every device? There is no account recovery: invite them again as a new member, give them back their role, then kick the old account (an old owner account has to be made an admin first).</p>
           <form class="row search-row" id="herd-form" role="search">
@@ -301,23 +294,15 @@
           <p class="error" id="herd-err" role="alert" hidden></p>
         </div>
       </section>
-    </div>
 
-    <!-- View 4: Invite (Invite one person + Invite a group / pen code) -->
-    <div id="view-invite" class="view-pane" hidden>
-      <div class="view-intro">
-        <h2 id="invite-view-title">Invite people</h2>
-        <p class="muted hint" id="invite-view-intro">Send a one-time link for an individual, or turn on a temporary group code when several people are joining together.</p>
-      </div>
-
-      <section id="invite-card" class="panel">
+      <section id="invite-card" class="panel" hidden>
         <div class="section-head">
-          <h3 id="single-invite-title">Invite one person</h3>
+          <h3 id="single-invite-title">Invite someone</h3>
           <span class="tag">Single-use link</span>
         </div>
         <p class="muted hint" id="single-invite-intro">Creates a private link that works once for one person and expires in 7 days. Best for inviting a specific friend, family member, or contractor you want to label and track.</p>
         <form id="invite-form" class="row">
-          <input id="invite-note" aria-label="Who is this invite for?" placeholder="Who is it for? (optional note for keepers)" autocomplete="off">
+          <input id="invite-note" aria-label="Who is this invite for?" placeholder="Who is it for? (optional note for admins)" autocomplete="off">
           <button class="primary" id="invite-make" type="submit">Create invite link</button>
         </form>
         <div id="invite-new" class="link-reveal" hidden>

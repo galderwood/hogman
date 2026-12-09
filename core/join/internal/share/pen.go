@@ -181,8 +181,8 @@ func ResolvePenConnWithHosted(pens []PenConn, hostedOnly []HostedOnlyPen, want s
 			}
 			if len(hostedMatches) == 1 {
 				z := hostedMatches[0].Zone
-				return nil, clierr.Errorf("this computer only hosts sites for %s (not joined as a personal device).\n"+
-					"  Each hosted site needs its own one-time command: open https://home.%s → Add a site → On another computer, and paste the command it gives you.",
+				return nil, clierr.Errorf("this computer only shares items for %s (not joined as a personal device).\n"+
+					"  Each shared item needs its own one-time command: open https://home.%s → Shared → Share something → On another computer, and paste the command it gives you.",
 					z, z)
 			}
 			if len(hostedMatches) > 1 {
@@ -190,20 +190,20 @@ func ResolvePenConnWithHosted(pens []PenConn, hostedOnly []HostedOnlyPen, want s
 				for i, h := range hostedMatches {
 					zs[i] = h.Zone
 				}
-				return nil, clierr.Errorf("this computer only hosts sites for %s (not joined as a personal device).\n"+
-					"  Each hosted site needs its own one-time command: open that pen's home page → Add a site → On another computer, and paste the command it gives you.",
+				return nil, clierr.Errorf("this computer only shares items for %s (not joined as a personal device).\n"+
+					"  Each shared item needs its own one-time command: open that pen's home page → Shared → Share something → On another computer, and paste the command it gives you.",
 					strings.Join(zs, ", "))
 			}
 			if len(sorted) == 0 {
 				return nil, clierr.Errorf("this computer isn't joined to %s (no joined pens).\n"+
-					"  To host a site on another pen without joining this computer, open that pen's home page → Add a site → On another computer.", query)
+					"  To share on another pen without joining this computer, open that pen's home page → Shared → Share something → On another computer.", query)
 			}
 			zs := make([]string, len(sorted))
 			for i, p := range sorted {
 				zs[i] = p.Zone
 			}
 			return nil, clierr.Errorf("this computer isn't joined to %s (joined pens: %s).\n"+
-				"  To host a site on another pen without joining this computer, open that pen's home page → Add a site → On another computer.", query, strings.Join(zs, ", "))
+				"  To share on another pen without joining this computer, open that pen's home page → Shared → Share something → On another computer.", query, strings.Join(zs, ", "))
 		default:
 			zs := make([]string, len(matches))
 			for i, p := range matches {
@@ -216,7 +216,7 @@ func ResolvePenConnWithHosted(pens []PenConn, hostedOnly []HostedOnlyPen, want s
 	switch len(sorted) {
 	case 0:
 		msg := "this computer isn't joined to a pen as a personal device yet.\n" +
-			"  To host a site on a pen, open that pen's home page → Add a site → On another computer, and paste the command it gives you."
+			"  To share on a pen, open that pen's home page → Shared → Share something → On another computer, and paste the command it gives you."
 		if len(sortedHosted) > 0 {
 			parts := make([]string, 0, len(sortedHosted))
 			for _, h := range sortedHosted {
@@ -242,7 +242,7 @@ func ResolvePenConnWithHosted(pens []PenConn, hostedOnly []HostedOnlyPen, want s
 			}
 		}
 		u.Say("")
-		u.Say("Want this site on another pen? Open that pen's home page → Add a site → On another computer, and paste the command it gives you.")
+		u.Say("Want to share on another pen? Open that pen's home page → Shared → Share something → On another computer, and paste the command it gives you.")
 		ans := strings.TrimSpace(u.Ask(fmt.Sprintf("  Choose a pen [1-%d] (Enter to cancel): ", len(sorted))))
 		if ans == "" {
 			return nil, clierr.Errorf("cancelled")

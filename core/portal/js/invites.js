@@ -1,23 +1,27 @@
 import { copyToClipboard, el, formatTimestamp, setQR, showErrorIn } from './dom.js';
 
-export function createInvitesSection({ doc, api, pressTwice, clipboard, getMe }) {
+export function createInvitesSection({ doc, api, pressTwice, clipboard, getMe, now = () => Date.now() }) {
   const $ = id => doc.getElementById(id);
   let activeInviteId = null;
+  let activeInviteMintedAt = null;
+  let minting = false;
 
   function clearActiveInvite() {
     activeInviteId = null;
+    activeInviteMintedAt = null;
     if ($('invite-new')) $('invite-new').hidden = true;
     if ($('invite-link')) $('invite-link').textContent = '';
     if ($('invite-qr')) setQR($('invite-qr'), '', false);
   }
 
-  async function load() {
-    const me = getMe();
-    const all = me.is_admin ? await api('GET', '/admin/invites?open=1') : (await api('GET', '/me')).invites;
-    const open = (all || []).filter(i => i.state === 'open');
+  function renderOpenList(open) {
+    if (activeInviteId != null && !open.some(i => i && i.id === activeInviteId)) {
+      clearActiveInvite();
+    }
     const ul = $('invites');
+    if (!ul) return;
     ul.replaceChildren();
-    $('invites-title').hidden = open.length === 0;
+    if ($('invites-title')) $('invites-title').hidden = open.length === 0;
     for (const i of open) {
       const li = el(doc, 'li');
       li.append(el(doc, 'span', 'grow', i.note || `invite #${i.id}`));
@@ -46,6 +50,13 @@ export function createInvitesSection({ doc, api, pressTwice, clipboard, getMe })
     }
   }
 
+  async function load() {
+    const me = getMe();
+    const all = me.is_admin ? await api('GET', '/admin/invites?open=1') : (await api('GET', '/me')).invites;
+    const open = (all || []).filter(i => i.state === 'open');
+    renderOpenList(open);
+  }
+
   $('invite-form').onsubmit = async ev => {
     ev.preventDefault();
     $('invite-err').hidden = true;
@@ -55,9 +66,11 @@ export function createInvitesSection({ doc, api, pressTwice, clipboard, getMe })
       return;
     }
     $('invite-make').disabled = true;
+    minting = true;
     try {
       const r = await api('POST', '/invites', { note });
       activeInviteId = r.id ?? null;
+      activeInviteMintedAt = now();
       setQR($('invite-qr'), r.qr_svg, true);
       $('invite-link').textContent = r.url;
       $('invite-exp').textContent = `Works once, until ${formatTimestamp(r.expires_at)}.`;
@@ -69,9 +82,26 @@ export function createInvitesSection({ doc, api, pressTwice, clipboard, getMe })
     } catch (e) {
       showErrorIn(doc, 'invite-err', e);
     } finally {
+      minting = false;
       $('invite-make').disabled = false;
     }
   };
 
-  return { load };
+  return {
+    load,
+    syncOpenInvites(invites, { fetchedAt = null } = {}) {
+      if (minting || !Array.isArray(invites)) return;
+      if (fetchedAt != null && activeInviteMintedAt != null && fetchedAt < activeInviteMintedAt) {
+        return;
+      }
+      const open = invites.filter(i => i && i.state === 'open');
+      if (activeInviteId != null && !open.some(i => i.id === activeInviteId)) {
+        clearActiveInvite();
+        const me = getMe();
+        if (me && !me.is_admin) {
+          renderOpenList(open);
+        }
+      }
+    },
+  };
 }

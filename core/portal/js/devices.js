@@ -79,9 +79,12 @@ export function createDeviceLinkAdder({
   const $ = id => doc.getElementById(id);
   let timer = null;
   let activeKeyId = null;
+  let activeKeyMintedAt = null;
+  let minting = false;
 
   function clearActiveLink() {
     activeKeyId = null;
+    activeKeyMintedAt = null;
     clearIntervalFn(timer);
     timer = null;
     if ($('newlink')) $('newlink').hidden = true;
@@ -94,24 +97,24 @@ export function createDeviceLinkAdder({
     if ($('add-device-card')) $('add-device-card').hidden = false;
     if ($('adderr')) $('adderr').hidden = true;
     if ($('add-personal')) $('add-personal').disabled = true;
+    minting = true;
     try {
       const r = await api('POST', '/devices', { kind: 'personal' });
       activeKeyId = r.id ?? null;
+      activeKeyMintedAt = now();
       if ($('qr')) setQR($('qr'), r.join_qr_svg, true);
       if ($('computer-line')) {
         $('computer-line').textContent = 'Open this link on your other computer and follow the steps:';
       }
       if ($('linktext')) $('linktext').textContent = r.join_link;
       if ($('newlink')) $('newlink').hidden = false;
-      if ($('copy')) {
-        $('copy').onclick = () => copyToClipboard(r.join_link, $('copy'), clipboard);
-        $('copy').textContent = 'Copy link';
-      }
       clearIntervalFn(timer);
       const tick = () => {
         const leftText = formatTimeLeft(r.expires_at, now());
         if (!leftText) {
           if ($('expires')) $('expires').textContent = 'Expired. Make a new one.';
+          if ($('linktext')) $('linktext').textContent = '';
+          if ($('copy')) $('copy').disabled = true;
           if ($('qr')) $('qr').classList.add('expired');
           clearIntervalFn(timer);
           timer = null;
@@ -121,6 +124,17 @@ export function createDeviceLinkAdder({
           $('expires').textContent = `Works once \u00b7 expires in ${leftText} (${formatTimestamp(r.expires_at)}).`;
         }
       };
+      if ($('copy')) {
+        $('copy').disabled = false;
+        $('copy').onclick = () => {
+          if (!formatTimeLeft(r.expires_at, now())) {
+            tick();
+            return;
+          }
+          return copyToClipboard(r.join_link, $('copy'), clipboard);
+        };
+        $('copy').textContent = 'Copy link';
+      }
       if ($('qr')) $('qr').classList.remove('expired');
       tick();
       timer = setIntervalFn(tick, 15000);
@@ -130,6 +144,7 @@ export function createDeviceLinkAdder({
     } catch (e) {
       showErrorIn(doc, 'adderr', e);
     } finally {
+      minting = false;
       if ($('add-personal')) $('add-personal').disabled = false;
     }
   }
@@ -143,6 +158,16 @@ export function createDeviceLinkAdder({
     destroy: clearActiveLink,
     notifyKeyCancelled(id) {
       if (activeKeyId != null && activeKeyId === id) {
+        clearActiveLink();
+      }
+    },
+    syncPendingKeys(pendingKeys, { fetchedAt = null } = {}) {
+      if (minting || activeKeyId == null || !Array.isArray(pendingKeys)) return;
+      if (fetchedAt != null && activeKeyMintedAt != null && fetchedAt < activeKeyMintedAt) {
+        return;
+      }
+      const stillOpen = pendingKeys.some(k => k && k.id === activeKeyId);
+      if (!stillOpen) {
         clearActiveLink();
       }
     },

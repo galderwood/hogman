@@ -479,7 +479,17 @@ test('portal share_commands.js stays byte-for-byte identical to join-page comman
   const navSettings = html.indexOf('id="nav-settings"');
   assert.ok(
     navSites > 0 && navDevices > navSites && navMembers > navDevices && navActivity > navMembers && navSettings > navActivity,
-    'sidebar nav must order Sites · Devices · The herd · Activity · Settings',
+    'sidebar nav must order Shared · Devices · People · Activity · Settings',
+  );
+  // #host ("Share something") is always visible on the Shared view (no hidden attribute or toggle/close buttons).
+  assert.match(html, /<section id="host" class="panel">/);
+  assert.doesNotMatch(html, /<section id="host"[^>]*\bhidden\b/);
+  // #invite-card and #pen-code-card are folded inside #view-members (no detached #view-invite or #nav-invite).
+  const inviteCardPos = html.indexOf('id="invite-card"');
+  const penCodeCardPos = html.indexOf('id="pen-code-card"');
+  assert.ok(
+    inviteCardPos > viewMembers && inviteCardPos < viewActivity && penCodeCardPos > inviteCardPos && penCodeCardPos < viewActivity,
+    'invite-card and pen-code-card must live inside #view-members',
   );
 
   // Removed legacy/duplicate elements and CSP guards.
@@ -852,7 +862,38 @@ test('createHostBuilderSection enforces explicit click minting, --link-stdin tog
   assert.equal(byId['host-remote-cta'].hidden, false);
   assert.equal(byId['host-cmd-box'].hidden, true);
 
-  // Mint #104 and verify link expiry clears command and returns to CTA cleanly.
+  // Mint #104, verify stale pre-mint pending_device_keys fetch is ignored, then redeemed key clears box immediately.
+  await byId['host-get-cmd'].onclick();
+  assert.equal(byId['host-cmd-box'].hidden, false);
+  assert.ok(byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w4'));
+  // A fetch started BEFORE minting (fetchedAt < mintedAt) must NOT wipe the freshly minted key.
+  section.syncPendingKeys([], { fetchedAt: nowMs - 100 });
+  assert.equal(byId['host-cmd-box'].hidden, false);
+  // A fetch started AFTER minting that still contains key #104 keeps it visible.
+  section.syncPendingKeys([{ id: 104, kind: 'server' }], { fetchedAt: nowMs + 100 });
+  assert.equal(byId['host-cmd-box'].hidden, false);
+  // Once key #104 is redeemed (disappears from pending_device_keys), command & code are wiped immediately.
+  section.syncPendingKeys([], { fetchedAt: nowMs + 200 });
+  assert.equal(byId['host-remote-cta'].hidden, false);
+  assert.equal(byId['host-cmd-box'].hidden, true);
+  assert.equal(byId['host-cmd'].textContent, '');
+  assert.equal(byId['host-share-link'].textContent, '');
+  assert.equal(byId['host-stdin-link'].textContent, '');
+  assert.match(byId['host-remote-cta-hint'].textContent, /used or cancelled/i);
+
+  // Mint #105 and verify Copy click rejects an expired code even if setInterval has not ticked yet.
+  await byId['host-get-cmd'].onclick();
+  assert.equal(byId['host-cmd-box'].hidden, false);
+  copied = '';
+  nowMs += 7 * 86400 * 1000 + 1000;
+  await byId['host-copy'].onclick();
+  assert.equal(copied, '', 'copying an expired setup code must be blocked even before interval ticks');
+  assert.equal(byId['host-remote-cta'].hidden, false);
+  assert.equal(byId['host-cmd-box'].hidden, true);
+  assert.equal(byId['host-key-warn'].hidden, true);
+  assert.match(byId['host-remote-cta-hint'].textContent, /expired/i);
+
+  // Mint #106 and verify interval tick expiry also clears command and returns to CTA cleanly.
   await byId['host-get-cmd'].onclick();
   assert.equal(byId['host-cmd-box'].hidden, false);
   nowMs += 7 * 86400 * 1000 + 1000;
@@ -1112,7 +1153,7 @@ test('createPenCodeSection gates on admin+pen_code_supported, manages lifecycle,
   assert.equal(ovDom.byId['nav-members-count'].textContent, '3');
   assert.match(ovDom.byId['overview-pen-code-badge'].textContent, /Group pen code is active.*1 of 10 used.*Expires /);
 
-  // Banner hides while already viewing #invite, while ACTIVE pill remains on the sidebar tab.
+  // Banner hides while already viewing People (#members, where group code lives), while ACTIVE pill remains on the sidebar tab.
   renderOverview(ovDom.doc, {
     me: { is_admin: true, is_owner: true, owners: 1, devices: [{ id: 1 }], billing: { state: 'grace' } },
     herd: { q: '', total: 3, unfilteredTotal: 3 },
@@ -1120,9 +1161,9 @@ test('createPenCodeSection gates on admin+pen_code_supported, manages lifecycle,
     cachedAdminDevices: [],
     penCodeView: serverState,
     isWork: true,
-    activeView: 'invite',
+    activeView: 'members',
   });
-  assert.equal(ovDom.byId['overview-pen-code-badge'].hidden, true, 'active-code banner hides while on Invite tab');
+  assert.equal(ovDom.byId['overview-pen-code-badge'].hidden, true, 'active-code banner hides while on People tab');
   assert.equal(ovDom.byId['nav-invite-live'].hidden, false);
   assert.equal(ovDom.byId['nav-settings-renew'].hidden, false, 'billing grace period shows RENEW pill on Settings');
 
@@ -1133,7 +1174,7 @@ test('createPenCodeSection gates on admin+pen_code_supported, manages lifecycle,
     cachedAdminDevices: [],
     penCodeView: serverState,
     isWork: true,
-    activeView: 'members',
+    activeView: 'devices',
   });
   assert.match(ovDom.byId['overview-pen-code-badge'].textContent, /Team join code is active.*1 of 10 used.*Expires /);
 
@@ -1303,32 +1344,37 @@ test('portal copy avoids hardware brand lists', () => {
 });
 
 test('strict allowlist hash router blocks unknown/secret fragments and restricts regular members from admin views', async () => {
-  assert.deepEqual([...PORTAL_VIEWS], ['sites', 'devices', 'members', 'invite', 'activity', 'settings']);
+  assert.deepEqual([...PORTAL_VIEWS], ['sites', 'devices', 'members', 'activity', 'settings']);
   const adminMe = { is_admin: true, can_invite: true, devices: [{ id: 1 }] };
   const inviterMe = { is_admin: false, can_invite: true, devices: [{ id: 1 }] };
   const memberMe = { is_admin: false, can_invite: false, devices: [{ id: 1 }] };
 
   // Valid views and legacy aliases resolve cleanly.
-  assert.deepEqual(resolvePortalView('#sites', adminMe), { view: 'sites', openHost: false });
-  assert.deepEqual(resolvePortalView('#host', memberMe), { view: 'sites', openHost: true });
-  assert.deepEqual(resolvePortalView('#mine', memberMe), { view: 'devices', openHost: false });
-  assert.deepEqual(resolvePortalView('#all-devices', adminMe), { view: 'devices', openHost: false });
-  assert.deepEqual(resolvePortalView('#herd', adminMe), { view: 'members', openHost: false });
-  assert.deepEqual(resolvePortalView('#invite', adminMe), { view: 'invite', openHost: false });
-  assert.deepEqual(resolvePortalView('#invites', inviterMe), { view: 'invite', openHost: false });
-  assert.deepEqual(resolvePortalView('#members', inviterMe), { view: 'sites', openHost: false });
-  assert.deepEqual(resolvePortalView('#audit', adminMe), { view: 'activity', openHost: false });
-  assert.deepEqual(resolvePortalView('#settings', memberMe), { view: 'settings', openHost: false });
+  assert.deepEqual(resolvePortalView('#shared', adminMe), { view: 'sites', focusHost: false, focusSection: null });
+  assert.deepEqual(resolvePortalView('#sites', adminMe), { view: 'sites', focusHost: false, focusSection: null });
+  assert.deepEqual(resolvePortalView('#host', memberMe), { view: 'sites', focusHost: true, focusSection: null });
+  assert.deepEqual(resolvePortalView('#share', memberMe), { view: 'sites', focusHost: true, focusSection: null });
+  assert.deepEqual(resolvePortalView('#mine', memberMe), { view: 'devices', focusHost: false, focusSection: null });
+  assert.deepEqual(resolvePortalView('#all-devices', adminMe), { view: 'devices', focusHost: false, focusSection: null });
+  assert.deepEqual(resolvePortalView('#people', adminMe), { view: 'members', focusHost: false, focusSection: null });
+  assert.deepEqual(resolvePortalView('#herd', adminMe), { view: 'members', focusHost: false, focusSection: null });
+  assert.deepEqual(resolvePortalView('#invite', adminMe), { view: 'members', focusHost: false, focusSection: 'invite-card' });
+  assert.deepEqual(resolvePortalView('#invites', inviterMe), { view: 'members', focusHost: false, focusSection: 'invite-card' });
+  assert.deepEqual(resolvePortalView('#pen-code', adminMe), { view: 'members', focusHost: false, focusSection: 'pen-code-card' });
+  assert.deepEqual(resolvePortalView('#members', inviterMe), { view: 'members', focusHost: false, focusSection: null });
+  assert.deepEqual(resolvePortalView('#audit', adminMe), { view: 'activity', focusHost: false, focusSection: null });
+  assert.deepEqual(resolvePortalView('#settings', memberMe), { view: 'settings', focusHost: false, focusSection: null });
 
   // Secret-like or untrusted hashes always fall back to 'sites' (never parsed or echoed).
   for (const bad of ['#k=secret123', '#c=k7m4-p9x2-q3w8', '#d=k7m4-p9x2-q3w8', '#s=k7m4-p9x2-q3w8', '#i=k7m4-p9x2-q3w8', '#__proto__', '#constructor', '#<img src=x>']) {
-    assert.deepEqual(resolvePortalView(bad, adminMe), { view: 'sites', openHost: false }, `bad hash ${bad}`);
+    assert.deepEqual(resolvePortalView(bad, adminMe), { view: 'sites', focusHost: false, focusSection: null }, `bad hash ${bad}`);
   }
 
-  // Regular member navigating directly to #members, #invite, or #activity falls back to 'sites' and makes zero /api/admin/* calls.
-  assert.deepEqual(resolvePortalView('#members', memberMe), { view: 'sites', openHost: false });
-  assert.deepEqual(resolvePortalView('#invite', memberMe), { view: 'sites', openHost: false });
-  assert.deepEqual(resolvePortalView('#activity', memberMe), { view: 'sites', openHost: false });
+  // Regular member without invite permission falls back to 'sites' and makes zero /api/admin/* calls.
+  assert.deepEqual(resolvePortalView('#people', memberMe), { view: 'sites', focusHost: false, focusSection: null });
+  assert.deepEqual(resolvePortalView('#members', memberMe), { view: 'sites', focusHost: false, focusSection: null });
+  assert.deepEqual(resolvePortalView('#invite', memberMe), { view: 'sites', focusHost: false, focusSection: null });
+  assert.deepEqual(resolvePortalView('#activity', memberMe), { view: 'sites', focusHost: false, focusSection: null });
 
   const byId = {};
   const winListeners = new Map();
@@ -1384,7 +1430,6 @@ test('strict allowlist hash router blocks unknown/secret fragments and restricts
   assert.equal(byId['view-sites'].hidden, false);
   assert.equal(byId['view-activity'].hidden, true);
   assert.equal(byId['nav-members'].hidden, true);
-  assert.equal(byId['nav-invite'].hidden, true);
   assert.equal(byId['nav-activity'].hidden, true);
   assert.equal(byId['nav-settings'].hidden, false);
   assert.equal(byId['pen-delete'].hidden, true);
@@ -1481,14 +1526,13 @@ test('copyToClipboard flashes inline button state, shows auto-dismissing toast, 
   assert.equal(byId['copy-toast'].hidden, true);
   assert.equal(byId['copy-toast'].classList.contains('is-error'), false);
 
-  // Portal HTML contains the live status toast, dedicated Invite tab, clear sidebar pills, and omits removed drawers/dots/redundant copy controls.
+  // Portal HTML contains the live status toast, 5-tab Shared/People IA (no detached Invite tab or host toggle/close), and omits removed drawers/dots/redundant copy controls.
   const html = fs.readFileSync(new URL('../../portal/index.html', import.meta.url), 'utf8');
   assert.match(html, /id="copy-toast"[^>]*role="status"[^>]*aria-live="polite"[^>]*hidden/);
-  assert.match(html, /id="view-invite"/);
-  assert.match(html, /id="nav-invite"/);
   assert.match(html, /id="nav-invite-live"/);
   assert.match(html, /id="nav-settings-renew"/);
   for (const removedId of [
+    'view-invite', 'nav-invite', 'toggle-host-btn', 'close-host-btn',
     'invite-copy-code', 'copy-device-code', 'device-cli-wrap',
     'pen-code-copy-code', 'pen-code-cli', 'pen-code-copy-cli',
     'nav-members-dot', 'nav-settings-dot',
@@ -1772,29 +1816,34 @@ test('createHerdSection handles omitted members array, refreshes owners on role 
   assert.equal(clearedTimers, 1);
 });
 
-test('portal transitions to renew_only on background refresh, resets #host hash on close, and clears device adder on close', async () => {
+test('portal transitions to renew_only on background refresh, focuses always-visible #host, and clears used/closed device links', async () => {
   const ids = [
     'whoami', 'hello', 'sidebar', 'nav-backdrop', 'nav-toggle', 'nav-links',
-    'nav-sites', 'nav-devices', 'nav-members', 'nav-invite', 'nav-activity', 'nav-settings',
-    'view-sites', 'view-devices', 'view-members', 'view-invite', 'view-activity', 'view-settings',
+    'nav-sites', 'nav-devices', 'nav-members', 'nav-activity', 'nav-settings',
+    'view-sites', 'view-devices', 'view-members', 'view-activity', 'view-settings',
     'sites', 'directory', 'sites-empty', 'sites-err', 'sites-info',
-    'host', 'toggle-host-btn', 'close-host-btn',
+    'host', 'host-name', 'host-target', 'host-cmd', 'host-private',
     'billing-banner', 'overview-pen-code-badge', 'settings-kv', 'settings-renew-row', 'settings-plan-err',
     'pen-delete', 'add-personal', 'add-device-card', 'add-device-close', 'adderr', 'newlink', 'linktext', 'qr', 'expires', 'copy',
-    'invite-form', 'invite-note', 'invite-make', 'invite-err', 'invites', 'invites-title',
-    'herd-body', 'herd-form', 'herd-q', 'herd-more', 'herd-err', 'herd-count', 'members', 'solo-owner',
+    'herd', 'herd-body', 'herd-form', 'herd-q', 'herd-more', 'herd-err', 'herd-count', 'members', 'solo-owner',
+    'invite-card', 'invite-form', 'invite-note', 'invite-make', 'invite-err', 'invites', 'invites-title',
     'audit-list', 'audit-count', 'audit-empty', 'audit-more', 'audit-refresh', 'audit-err',
   ];
   const { byId, doc } = makeFakeDoc(ids);
   doc.visibilityState = 'visible';
+  doc.querySelector = () => null;
+  doc.querySelectorAll = () => [];
+  let scrolledHost = 0;
+  let focusedName = 0;
+  byId.host.scrollIntoView = () => { scrolledHost += 1; };
+  byId['host-name'].focus = () => { focusedName += 1; };
   let billingState = 'active';
   const loc = { hash: '#host' };
-  let replacedHash = null;
   const win = {
     addEventListener() {},
     removeEventListener() {},
     matchMedia: () => ({ matches: true }),
-    history: { replaceState(_s, _t, url) { replacedHash = url; loc.hash = url; } },
+    history: { replaceState(_s, _t, url) { loc.hash = url; } },
   };
   let nowVal = 1_700_000_000_000;
   const portal = initPortal({
@@ -1815,8 +1864,10 @@ test('portal transitions to renew_only on background refresh, resets #host hash 
             this_device: { id: 10, name: 'mac' },
             is_admin: true,
             is_owner: true,
+            can_invite: true,
             owners: 1,
             devices: [{ id: 10, name: 'mac', kind: 'personal' }],
+            pending_device_keys: [],
             billing: { state: billingState, can_renew: true, wake_until: '2026-12-06T00:00:00Z' },
           }),
         };
@@ -1825,13 +1876,12 @@ test('portal transitions to renew_only on background refresh, resets #host hash 
     },
   });
   await portal.load();
-  assert.equal(byId.host.hidden, false);
+  assert.equal(byId.host.hidden, false, '#host must always stay visible on Shared view');
+  assert.equal(scrolledHost, 1, '#host hash must scroll to #host');
+  assert.equal(focusedName, 1, '#host hash must focus #host-name');
+  assert.equal(byId.herd.hidden, false, 'admin sees People list inside #view-members');
+  assert.equal(byId['invite-card'].hidden, false, 'admin sees Invite someone folded inside #view-members');
   assert.equal(byId.sidebar.inert, true, 'closed mobile sidebar must be inert');
-
-  // Closing #host resets location hash from #host to #sites so clicking #host again works.
-  byId['close-host-btn'].onclick();
-  assert.equal(byId.host.hidden, true);
-  assert.equal(replacedHash, '#sites');
 
   // Background refresh transitioning to renew_only renders banner and locks down all views.
   billingState = 'renew_only';
@@ -1841,19 +1891,117 @@ test('portal transitions to renew_only on background refresh, resets #host hash 
   assert.equal(byId['view-sites'].hidden, true);
   assert.equal(byId['nav-sites'].hidden, true);
 
-  // Closing #add-device-card clears the secret link and stops its interval.
+  // Closing or redeeming #add-device-card clears the secret link and stops its interval.
   let clearedAddTimer = 0;
+  let adderNow = 1_700_000_000_000;
   const adder = createDeviceLinkAdder({
     doc,
     api: async () => ({ id: 9, join_link: 'https://demo.gate.hogman.network/join#d=k7m4-p9x2-q3w8', expires_at: 1_800_000_000, join_qr_svg: '<svg/>' }),
     clipboard: { writeText: async () => {} },
     setIntervalFn: () => 77,
     clearIntervalFn(id) { if (id === 77) clearedAddTimer++; },
+    now: () => adderNow,
   });
   await adder.add();
   assert.equal(byId.linktext.textContent, 'https://demo.gate.hogman.network/join#d=k7m4-p9x2-q3w8');
+  // Pre-mint fetch ignored, post-mint empty pending_device_keys clears redeemed link.
+  adder.syncPendingKeys([], { fetchedAt: adderNow - 50 });
+  assert.equal(byId['add-device-card'].hidden, false);
+  adder.syncPendingKeys([], { fetchedAt: adderNow + 50 });
+  assert.equal(byId['add-device-card'].hidden, true, 'redeemed personal device link must auto-clear');
+  assert.equal(byId.linktext.textContent, '');
+  assert.equal(clearedAddTimer, 1);
+
+  await adder.add();
   byId['add-device-close'].onclick();
   assert.equal(byId['add-device-card'].hidden, true);
   assert.equal(byId.linktext.textContent, '', 'closing add-device card must wipe secret link from DOM');
-  assert.equal(clearedAddTimer, 1, 'closing add-device card must stop 15s countdown timer');
+  assert.equal(clearedAddTimer, 2, 'closing add-device card must stop 15s countdown timer');
+});
+
+test('non-admin inviter accesses People invite-card without admin herd and redeemed invites auto-clear', async () => {
+  const ids = [
+    'whoami', 'hello', 'sidebar', 'nav-backdrop', 'nav-toggle', 'nav-links',
+    'nav-sites', 'nav-devices', 'nav-members', 'nav-activity', 'nav-settings',
+    'view-sites', 'view-devices', 'view-members', 'view-activity', 'view-settings',
+    'sites', 'directory', 'sites-empty', 'sites-err', 'sites-info',
+    'host', 'billing-banner', 'overview-pen-code-badge', 'settings-kv', 'settings-renew-row', 'settings-plan-err',
+    'pen-delete', 'herd', 'herd-body', 'herd-form', 'herd-q', 'herd-more', 'herd-err', 'herd-count', 'members', 'solo-owner',
+    'invite-card', 'pen-code-card',
+    'invite-form', 'invite-note', 'invite-make', 'invite-err', 'invite-new',
+    'invite-qr', 'invite-link', 'invite-exp', 'invite-copy', 'invites', 'invites-title',
+    'audit-list', 'audit-count', 'audit-empty', 'audit-more', 'audit-refresh', 'audit-err',
+  ];
+  const { byId, doc } = makeFakeDoc(ids);
+  doc.visibilityState = 'visible';
+  doc.querySelector = () => null;
+  doc.querySelectorAll = () => [];
+  byId['invite-qr'].removeAttribute = () => {};
+  let scrolledInvite = 0;
+  byId['invite-card'].scrollIntoView = () => { scrolledInvite += 1; };
+
+  let openInvites = [];
+  const fetched = [];
+  const loc = { hash: '#invite' };
+  const portal = initPortal({
+    doc,
+    win: { addEventListener() {}, removeEventListener() {} },
+    loc,
+    setIntervalFn: () => 1,
+    clearIntervalFn() {},
+    fetchFn: async (url, init) => {
+      fetched.push(`${(init && init.method) || 'GET'} ${url}`);
+      if (url === '/api/directory') return { ok: true, status: 200, json: async () => [] };
+      if (url === '/api/invites' && init && init.method === 'POST') {
+        openInvites = [{ id: 55, note: 'Sam', role: 'member', state: 'open', expires_at: 1_800_000_000 }];
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            id: 55,
+            url: 'https://demo.gate.hogman.network/join#i=k7m4-p9x2-q3w8',
+            qr_svg: '<svg/>',
+            expires_at: 1_800_000_000,
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          zone: 'demo.pens.hogman.network',
+          member: { id: 2, handle: 'bob', role: 'member' },
+          this_device: { id: 20, name: 'bob-laptop', kind: 'personal' },
+          devices: [{ id: 20, name: 'bob-laptop', kind: 'personal' }],
+          pending_device_keys: [],
+          invites: openInvites,
+          is_admin: false,
+          is_owner: false,
+          can_invite: true,
+          billing: { plan: 'personal', state: 'active', paid_until: '2027-01-01T00:00:00Z' },
+        }),
+      };
+    },
+  });
+
+  await portal.load();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(portal.getActiveView(), 'members');
+  assert.equal(byId['nav-members'].hidden, false, 'non-admin inviter sees People tab');
+  assert.equal(byId['view-members'].hidden, false);
+  assert.equal(byId.herd.hidden, true, 'non-admin inviter must not see admin member list');
+  assert.equal(byId['invite-card'].hidden, false, 'non-admin inviter sees Invite someone');
+  assert.equal(byId['pen-code-card'].hidden, true, 'non-admin inviter must not see group pen code');
+  assert.equal(scrolledInvite, 1, '#invite hash scrolls to #invite-card inside People');
+  assert.ok(fetched.every(u => !u.includes('/api/admin/')), `non-admin inviter must not call admin endpoints: ${fetched}`);
+
+  // Minting an invite shows #invite-new; when the invite is later redeemed externally, background refresh clears it.
+  byId['invite-note'].value = 'Sam';
+  await byId['invite-form'].onsubmit({ preventDefault() {} });
+  assert.equal(byId['invite-new'].hidden, false);
+  assert.equal(byId['invite-link'].textContent, 'https://demo.gate.hogman.network/join#i=k7m4-p9x2-q3w8');
+  openInvites = [];
+  await portal.refreshInBackground({ respectGap: false });
+  assert.equal(byId['invite-new'].hidden, true, 'redeemed one-time invite must auto-clear on refresh');
+  assert.equal(byId['invite-link'].textContent, '');
 });

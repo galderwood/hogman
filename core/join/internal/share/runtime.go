@@ -128,7 +128,7 @@ func openNodeWithMonitor(ctx context.Context, dir string, c *state.ShareConfig, 
 	}
 	if !server {
 		node.Close()
-		return nil, nil, nil, nil, Permanent(clierr.Errorf("that link adds a personal device, which can't be visited. Use a one-time server setup link (from Add a site → On another computer on your pen's home page)"))
+		return nil, nil, nil, nil, Permanent(clierr.Errorf("that link adds a personal device, which can't be visited. Use a one-time setup link (from Shared → Share something → On another computer on your pen's home page)"))
 	}
 	a := agent.New(ac, node)
 	pool, err := penapi.TestACMECAPool()

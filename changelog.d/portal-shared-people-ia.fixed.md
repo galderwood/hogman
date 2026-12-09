@@ -1,0 +1,5 @@
+- `core/portal`, `core/join`, `core/join-page`: simplified portal navigation to **Shared** and **People** (5 tabs: Shared, Devices, People, Activity, Settings) and eliminated stale/used one-time setup codes:
+  - Kept the **Share something** builder always visible on the **Shared** view and removed the hide/show `+ Add a site` toggle and `Close` buttons.
+  - Folded **Invite someone** and **Invite a group (pen code)** directly into **People** (`#people`, preserving `#invite` / `#pen-code` hash aliases) instead of a detached Invite tab so sharing apps/cameras and inviting humans are clearly separated.
+  - Synced `GET /api/me` `pending_device_keys` into the **Share something** remote setup builder and **Add my device** card (guarded against pre-mint races via fetch timestamp) and cleared redeemed/expired setup codes and invites immediately from the DOM, including an explicit expiry check on copy clicks.
+  - Aligned portal, `/join`, and `hogman share` CLI copy to consistently reference **Shared → Share something** and **one-time setup code** / **share setup code** (Work theme: **Bridges & apps** / **Share an app or bridge** / **Members**).

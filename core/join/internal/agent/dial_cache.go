@@ -84,14 +84,11 @@ func (a *Agent) evictPeer(ip netip.Addr) {
 	dc.mu.Unlock()
 }
 
-func (a *Agent) storeDNSCache(key string, ips []string, ttl time.Duration) {
+func (a *Agent) storeDNSCacheLocked(dc *dialCache, key string, ips []string, ttl time.Duration) {
 	if ttl <= 0 || len(ips) == 0 {
 		return
 	}
-	dc := a.getDialCache()
 	now := a.now()
-	dc.mu.Lock()
-	defer dc.mu.Unlock()
 	if len(dc.dns) >= maxDialCacheEntries {
 		for k, ent := range dc.dns {
 			if !now.Before(ent.expires) {
@@ -108,14 +105,21 @@ func (a *Agent) storeDNSCache(key string, ips []string, ttl time.Duration) {
 	}
 }
 
-func (a *Agent) storePeerCache(ip netip.Addr, ttl time.Duration) {
-	if ttl <= 0 {
+func (a *Agent) storeDNSCache(key string, ips []string, ttl time.Duration) {
+	if ttl <= 0 || len(ips) == 0 {
 		return
 	}
 	dc := a.getDialCache()
-	now := a.now()
 	dc.mu.Lock()
-	defer dc.mu.Unlock()
+	a.storeDNSCacheLocked(dc, key, ips, ttl)
+	dc.mu.Unlock()
+}
+
+func (a *Agent) storePeerCacheLocked(dc *dialCache, ip netip.Addr, ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	now := a.now()
 	if len(dc.peers) >= maxDialCacheEntries {
 		for k, exp := range dc.peers {
 			if !now.Before(exp) {
@@ -127,6 +131,16 @@ func (a *Agent) storePeerCache(ip netip.Addr, ttl time.Duration) {
 		}
 	}
 	dc.peers[ip.Unmap()] = now.Add(ttl)
+}
+
+func (a *Agent) storePeerCache(ip netip.Addr, ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	dc := a.getDialCache()
+	dc.mu.Lock()
+	a.storePeerCacheLocked(dc, ip, ttl)
+	dc.mu.Unlock()
 }
 
 // lookupDNSCached resolves host via a.LookupDNS using the bounded TTL cache and
@@ -174,11 +188,11 @@ func (a *Agent) lookupDNSCached(ctx context.Context, host string, bypassCache bo
 		call.ips = append([]string(nil), res...)
 		call.err = lerr
 		dc.mu.Lock()
+		if lerr == nil && len(res) > 0 {
+			a.storeDNSCacheLocked(dc, key, res, ttl)
+		}
 		delete(dc.dnsInflight, key)
 		dc.mu.Unlock()
-		if lerr == nil && len(res) > 0 {
-			a.storeDNSCache(key, res, ttl)
-		}
 	}()
 
 	select {
@@ -251,11 +265,11 @@ func (a *Agent) allowedCached(ctx context.Context, ip netip.Addr) bool {
 		ok := a.IsPeer(pctx, ip)
 		call.ok = ok
 		dc.mu.Lock()
+		if ok {
+			a.storePeerCacheLocked(dc, ip, ttl)
+		}
 		delete(dc.peerInflight, ip)
 		dc.mu.Unlock()
-		if ok {
-			a.storePeerCache(ip, ttl)
-		}
 	}()
 
 	select {

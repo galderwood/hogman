@@ -43,8 +43,8 @@ func TestPenCodeCLIRejectsShare(t *testing.T) {
 		if err == nil {
 			t.Fatalf("hogman %v succeeded, want pen-code refusal", args)
 		}
-		if !strings.Contains(err.Error(), "pen code") || !strings.Contains(err.Error(), "Add a site") {
-			t.Fatalf("hogman %v error = %q, want pen-code + Add a site guidance", args, err.Error())
+		if !strings.Contains(err.Error(), "pen code") || !strings.Contains(err.Error(), "Share something") {
+			t.Fatalf("hogman %v error = %q, want pen-code + Share something guidance", args, err.Error())
 		}
 	}
 }

@@ -379,17 +379,17 @@ func fromLink(name, raw string, o StartOptions, u *ui.UI) (*state.ShareConfig, s
 		return nil, "", clierr.Errorf("%v", err)
 	}
 	if l.CodeHint == "c" {
-		return nil, "", clierr.Errorf("pen codes join a personal device, not a shared server. Use a one-time server setup code (from Add a site → On another computer on your pen's home page)")
+		return nil, "", clierr.Errorf("pen codes join a personal device, not a shared host. Use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
 	}
 	if l.CodeHint == "d" || l.CodeHint == "i" {
-		return nil, "", clierr.Errorf("that is a personal join/invite code. Use a one-time server setup code (from Add a site → On another computer on your pen's home page)")
+		return nil, "", clierr.Errorf("that is a personal join/invite code. Use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
 	}
 	if l.IsPenCode && !o.FromCode {
-		return nil, "", clierr.Errorf("pen codes join a personal device, not a shared server. To share with a one-time server setup code (from Add a site → On another computer on your pen's home page), pass --code <pen>/<code>")
+		return nil, "", clierr.Errorf("pen codes join a personal device, not a shared host. To share with a one-time setup code (from Shared → Share something → On another computer on your pen's home page), pass --code <pen>/<code>")
 	}
 	isShortServerCode := l.InviteToken != "" && (l.ForShare || (o.FromCode && l.ShortCode != ""))
 	if l.DeviceKey == "" && !isShortServerCode {
-		return nil, "", clierr.Errorf("that is an invite. Use a one-time server setup code (from Add a site → On another computer on your pen's home page)")
+		return nil, "", clierr.Errorf("that is an invite. Use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
 	}
 	client, err := penapi.ControlClient(o.ControlCA)
 	if err != nil {
@@ -407,14 +407,14 @@ func fromLink(name, raw string, o StartOptions, u *ui.UI) (*state.ShareConfig, s
 	}
 	authKey := l.DeviceKey
 	if authKey == "" {
-		redeemSpin := u.Spin("Redeeming server setup code")
+		redeemSpin := u.Spin("Redeeming share setup code")
 		en, rerr := penapi.RedeemWithPurpose(client, l.Host, l.InviteToken, "", "share")
 		redeemSpin.Stop()
 		if rerr != nil {
 			if penapi.IsInvalidToken(rerr) {
 				return nil, "", clierr.Errorf("%s", penapi.FriendlyInvalidTokenMessage(l.CodeHint, l.IsPenCode, true))
 			}
-			return nil, "", clierr.Errorf("the server setup code was not accepted: %v", rerr)
+			return nil, "", clierr.Errorf("the share setup code was not accepted: %v", rerr)
 		}
 		if en.Kind != "server" || en.AuthKey == "" {
 			return nil, "", clierr.Errorf("refusing: this code did not yield a server share key")

@@ -10,34 +10,37 @@ import { createInvitesSection } from './js/invites.js';
 import { createPenCodeSection } from './js/pen_code.js';
 import { applyWorkTheme } from './js/theme.js';
 
-export const PORTAL_VIEWS = Object.freeze(['sites', 'devices', 'members', 'invite', 'activity', 'settings']);
+export const PORTAL_VIEWS = Object.freeze(['sites', 'devices', 'members', 'activity', 'settings']);
 
 // Strict static allowlist mapping URL hashes to known views. Unknown hashes
 // (including any secret-like fragments such as #k=, #c=, #d=, #s=, #i=) are
 // never echoed to the DOM and always fall back to 'sites'.
 const HASH_VIEW_ALIASES = Object.freeze({
-  sites: { view: 'sites', openHost: false },
-  host: { view: 'sites', openHost: true },
-  devices: { view: 'devices', openHost: false },
-  mine: { view: 'devices', openHost: false },
-  'all-devices': { view: 'devices', openHost: false },
-  members: { view: 'members', openHost: false },
-  herd: { view: 'members', openHost: false },
-  invite: { view: 'invite', openHost: false },
-  invites: { view: 'invite', openHost: false },
-  'pen-code': { view: 'invite', openHost: false },
-  activity: { view: 'activity', openHost: false },
-  audit: { view: 'activity', openHost: false },
-  settings: { view: 'settings', openHost: false },
-  'pen-delete': { view: 'settings', openHost: false },
+  shared: { view: 'sites', focusHost: false, focusSection: null },
+  sites: { view: 'sites', focusHost: false, focusSection: null },
+  host: { view: 'sites', focusHost: true, focusSection: null },
+  share: { view: 'sites', focusHost: true, focusSection: null },
+  devices: { view: 'devices', focusHost: false, focusSection: null },
+  mine: { view: 'devices', focusHost: false, focusSection: null },
+  'all-devices': { view: 'devices', focusHost: false, focusSection: null },
+  people: { view: 'members', focusHost: false, focusSection: null },
+  members: { view: 'members', focusHost: false, focusSection: null },
+  herd: { view: 'members', focusHost: false, focusSection: null },
+  invite: { view: 'members', focusHost: false, focusSection: 'invite-card' },
+  invites: { view: 'members', focusHost: false, focusSection: 'invite-card' },
+  'pen-code': { view: 'members', focusHost: false, focusSection: 'pen-code-card' },
+  activity: { view: 'activity', focusHost: false, focusSection: null },
+  audit: { view: 'activity', focusHost: false, focusSection: null },
+  settings: { view: 'settings', focusHost: false, focusSection: null },
+  'pen-delete': { view: 'settings', focusHost: false, focusSection: null },
 });
 
 export function canAccessView(view, me) {
   if (view === 'sites') return true;
   if (!me || !me.devices) return false;
   if (view === 'devices' || view === 'settings') return true;
-  if (view === 'members' || view === 'activity') return Boolean(me.is_admin);
-  if (view === 'invite') return Boolean(me.can_invite || me.is_admin);
+  if (view === 'members') return Boolean(me.is_admin || me.can_invite);
+  if (view === 'activity') return Boolean(me.is_admin);
   return false;
 }
 
@@ -46,13 +49,14 @@ export function resolvePortalView(rawHash, me) {
   const entry = Object.prototype.hasOwnProperty.call(HASH_VIEW_ALIASES, key)
     ? HASH_VIEW_ALIASES[key]
     : null;
-  if (!entry) return { view: 'sites', openHost: false };
+  if (!entry) return { view: 'sites', focusHost: false, focusSection: null };
   if (!canAccessView(entry.view, me)) {
-    return { view: 'sites', openHost: false };
+    return { view: 'sites', focusHost: false, focusSection: null };
   }
   return {
     view: entry.view,
-    openHost: Boolean(entry.openHost),
+    focusHost: Boolean(entry.focusHost),
+    focusSection: entry.focusSection || null,
   };
 }
 
@@ -80,7 +84,6 @@ export function initPortal({
   let lastDirectoryJSON = null;
   let lastMeJSON = null;
   let activeView = 'sites';
-  let hostOpen = false;
   let drawerOpen = false;
   let autoRefreshTimer = null;
   let autoRefreshActive = false;
@@ -121,21 +124,27 @@ export function initPortal({
     }
   };
 
-  const setHostOpen = open => {
-    hostOpen = Boolean(open);
-    if ($('host')) $('host').hidden = !hostOpen;
-    const btn = $('toggle-host-btn');
-    if (btn) btn.setAttribute('aria-expanded', String(hostOpen));
-    if (!hostOpen && loc && String(loc.hash || '').trim().toLowerCase() === '#host') {
-      if (win && win.history && typeof win.history.replaceState === 'function') {
-        win.history.replaceState(null, '', '#sites');
-      } else {
-        loc.hash = '#sites';
-      }
+  const focusElement = el => {
+    if (!el || el.hidden) return;
+    if (typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   };
 
-  const applyView = (view, { openHost = false } = {}) => {
+  const focusHostSection = () => {
+    const hostEl = $('host');
+    if (hostEl) {
+      hostEl.hidden = false;
+      focusElement(hostEl);
+    }
+    const privateChecked = Boolean($('host-private') && $('host-private').checked);
+    const input = privateChecked ? $('host-target') : $('host-name');
+    if (input && typeof input.focus === 'function') {
+      input.focus();
+    }
+  };
+
+  const applyView = (view, { focusHost = false, focusSection = null } = {}) => {
     const target = canAccessView(view, me) ? view : 'sites';
     activeView = target;
     for (const v of PORTAL_VIEWS) {
@@ -149,7 +158,8 @@ export function initPortal({
         else if (navLink.removeAttribute) navLink.removeAttribute('aria-current');
       }
     }
-    if (target === 'sites' && openHost) setHostOpen(true);
+    if (target === 'sites' && focusHost) focusHostSection();
+    if (target === 'members' && focusSection) focusElement($(focusSection));
     refreshOverview();
     setDrawerOpen(false);
   };
@@ -157,7 +167,7 @@ export function initPortal({
   const syncViewFromHash = () => {
     if (me && me.billing && me.billing.state === 'renew_only') return;
     const resolved = resolvePortalView(loc && loc.hash ? loc.hash : '', me);
-    applyView(resolved.view, { openHost: resolved.openHost });
+    applyView(resolved.view, { focusHost: resolved.focusHost, focusSection: resolved.focusSection });
   };
 
   const updateNavVisibility = () => {
@@ -165,8 +175,7 @@ export function initPortal({
     const renewOnly = Boolean(me && me.billing && me.billing.state === 'renew_only');
     if ($('nav-sites')) $('nav-sites').hidden = renewOnly;
     if ($('nav-devices')) $('nav-devices').hidden = renewOnly || !isPersonal;
-    if ($('nav-members')) $('nav-members').hidden = renewOnly || !isPersonal || !me.is_admin;
-    if ($('nav-invite')) $('nav-invite').hidden = renewOnly || !isPersonal || !(me.can_invite || me.is_admin);
+    if ($('nav-members')) $('nav-members').hidden = renewOnly || !isPersonal || !(me.is_admin || me.can_invite);
     if ($('nav-activity')) $('nav-activity').hidden = renewOnly || !isPersonal || !me.is_admin;
     if ($('nav-settings')) $('nav-settings').hidden = renewOnly || !isPersonal;
   };
@@ -255,8 +264,21 @@ export function initPortal({
     updateNavVisibility();
   };
 
+  const syncPendingKeysFromMe = (fresh, fetchedAt) => {
+    if (!fresh) return;
+    if (Array.isArray(fresh.pending_device_keys)) {
+      hostBuilderSection.syncPendingKeys(fresh.pending_device_keys, { fetchedAt });
+      deviceAdder.syncPendingKeys(fresh.pending_device_keys, { fetchedAt });
+    }
+    if (Array.isArray(fresh.invites)) {
+      invitesSection.syncOpenInvites(fresh.invites, { fetchedAt });
+    }
+  };
+
   const refreshMeAndDelete = async ({ force = true } = {}) => {
+    const fetchedAt = nowFn();
     const fresh = await api('GET', '/me');
+    syncPendingKeysFromMe(fresh, fetchedAt);
     const snap = JSON.stringify(fresh);
     if (!force) {
       if (snap === lastMeJSON) return false;
@@ -264,6 +286,12 @@ export function initPortal({
     }
     lastMeJSON = snap;
     me = fresh;
+    if ($('herd')) $('herd').hidden = !me.is_admin;
+    if ($('herd-body')) $('herd-body').hidden = !me.is_admin;
+    if ($('invite-card')) $('invite-card').hidden = !me.can_invite;
+    if ($('pen-code-card') && !(me.is_admin && me.pen_code_supported)) {
+      $('pen-code-card').hidden = true;
+    }
     renderProfile();
     renderBillingBanner({ doc, api, navigate }, me, me.billing);
     renderPenDelete({ doc, api, navigate }, me);
@@ -278,6 +306,9 @@ export function initPortal({
     doc,
     api,
     clipboard,
+    setIntervalFn,
+    clearIntervalFn,
+    now: nowFn,
     onKeyCreated: () => refreshPendingViews(),
   });
 
@@ -288,6 +319,9 @@ export function initPortal({
     getMe: () => me,
     getIsWork: () => isWork,
     getCachedSites: () => cachedSites,
+    setIntervalFn,
+    clearIntervalFn,
+    now: nowFn,
     onKeysChanged: () => refreshPendingViews(),
   });
 
@@ -297,6 +331,7 @@ export function initPortal({
     pressTwice,
     clipboard,
     getMe: () => me,
+    now: nowFn,
   });
 
   const penCodeSection = createPenCodeSection({
@@ -359,15 +394,13 @@ export function initPortal({
     },
   });
 
-  if ($('toggle-host-btn')) $('toggle-host-btn').onclick = () => setHostOpen(!hostOpen);
-  if ($('close-host-btn')) $('close-host-btn').onclick = () => setHostOpen(false);
   if ($('nav-toggle')) $('nav-toggle').onclick = () => setDrawerOpen(!drawerOpen);
   if ($('nav-backdrop')) $('nav-backdrop').onclick = () => setDrawerOpen(false);
   if ($('overview-pen-code-badge')) {
     $('overview-pen-code-badge').onclick = ev => {
       if (ev && ev.preventDefault) ev.preventDefault();
-      if (loc) loc.hash = '#invite';
-      applyView('invite');
+      if (loc) loc.hash = '#pen-code';
+      applyView('members', { focusSection: 'pen-code-card' });
     };
   }
   if ($('nav-links') && $('nav-links').addEventListener) {
@@ -415,8 +448,13 @@ export function initPortal({
       }
       const changed = (dirRes.status === 'fulfilled' && dirRes.value)
         || (meRes.status === 'fulfilled' && meRes.value);
-      if (changed && me && me.is_admin && !isDevicesBusy() && (!me.billing || me.billing.state !== 'renew_only')) {
-        await devicesSection.load().catch(() => {});
+      if (changed && me && (!me.billing || me.billing.state !== 'renew_only')) {
+        if (me.is_admin && !isDevicesBusy()) {
+          await devicesSection.load().catch(() => {});
+        }
+        if (me.can_invite) {
+          await invitesSection.load().catch(() => {});
+        }
       }
     } finally {
       autoRefreshInFlight = false;
@@ -488,8 +526,10 @@ export function initPortal({
 
   async function load() {
     try {
+      const fetchedAt = nowFn();
       me = await api('GET', '/me');
       lastMeJSON = JSON.stringify(me);
+      syncPendingKeysFromMe(me, fetchedAt);
       renderProfile();
       renderBillingBanner({ doc, api, navigate }, me, me.billing);
       renderPenDelete({ doc, api, navigate }, me);
@@ -508,7 +548,12 @@ export function initPortal({
     });
     startAutoRefresh();
     if (!me.devices) return; // a server
+    if ($('herd')) $('herd').hidden = !me.is_admin;
+    if ($('herd-body')) $('herd-body').hidden = !me.is_admin;
     if ($('invite-card')) $('invite-card').hidden = !me.can_invite;
+    if ($('pen-code-card') && !(me.is_admin && me.pen_code_supported)) {
+      $('pen-code-card').hidden = true;
+    }
     if (me.can_invite) {
       invitesSection.load().catch(e => showErrorIn(doc, 'invite-err', e));
     }
@@ -519,7 +564,6 @@ export function initPortal({
       });
     }
     if (me.is_admin) {
-      if ($('herd-body')) $('herd-body').hidden = false;
       herdSection.updateSoloOwner();
       refreshOverview();
       herdSection.load(false).catch(e => showErrorIn(doc, 'herd-err', e));

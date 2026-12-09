@@ -79,7 +79,7 @@ func TestResolvePenConnWithHostedCopyAndBehavior(t *testing.T) {
 		"  2) beta.pens.example.test",
 		"Other pens this computer only hosts sites for (each site needs its own command):",
 		"  - gamma.pens.example.test (hosting: media)",
-		"Want this site on another pen? Open that pen's home page → Add a site → On another computer, and paste the command it gives you.",
+		"Want to share on another pen? Open that pen's home page → Shared → Share something → On another computer, and paste the command it gives you.",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("picker output missing %q\n--- output ---\n%s", want, out)
@@ -103,23 +103,23 @@ func TestResolvePenConnWithHostedCopyAndBehavior(t *testing.T) {
 	if strings.Contains(outBuf.String(), "Other pens this computer only hosts") {
 		t.Fatalf("unexpected hosted-only block when no hosted-only pens exist:\n%s", outBuf.String())
 	}
-	if !strings.Contains(outBuf.String(), "Want this site on another pen?") {
+	if !strings.Contains(outBuf.String(), "Want to share on another pen?") {
 		t.Fatalf("missing other-pen hint when no hosted-only pens exist:\n%s", outBuf.String())
 	}
 
 	// 3. Explicit --pen matching a hosted-only pen explains why and points to Add a site.
 	_, err = ResolvePenConnWithHosted(joined, hosted, "gamma", uNoHosted)
 	if err == nil ||
-		!strings.Contains(err.Error(), "this computer only hosts sites for gamma.pens.example.test (not joined as a personal device).") ||
-		!strings.Contains(err.Error(), "open https://home.gamma.pens.example.test → Add a site → On another computer") {
+		!strings.Contains(err.Error(), "this computer only shares items for gamma.pens.example.test (not joined as a personal device).") ||
+		!strings.Contains(err.Error(), "open https://home.gamma.pens.example.test → Shared → Share something → On another computer") {
 		t.Fatalf("--pen gamma err = %v", err)
 	}
 
-	// 4. Explicit --pen matching nothing points to joined pens + Add a site.
+	// 4. Explicit --pen matching nothing points to joined pens + Share something.
 	_, err = ResolvePenConnWithHosted(joined, hosted, "missing", uNoHosted)
 	if err == nil ||
 		!strings.Contains(err.Error(), "this computer isn't joined to missing (joined pens: alpha.pens.example.test, beta.pens.example.test).") ||
-		!strings.Contains(err.Error(), "open that pen's home page → Add a site → On another computer") {
+		!strings.Contains(err.Error(), "open that pen's home page → Shared → Share something → On another computer") {
 		t.Fatalf("--pen missing err = %v", err)
 	}
 

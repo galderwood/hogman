@@ -293,6 +293,7 @@ export function initPortal({
       $('pen-code-card').hidden = true;
     }
     renderProfile();
+    if (me.is_admin) herdSection.updateSoloOwner();
     renderBillingBanner({ doc, api, navigate }, me, me.billing);
     renderPenDelete({ doc, api, navigate }, me);
     refreshOverview();

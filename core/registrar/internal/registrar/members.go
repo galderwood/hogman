@@ -131,7 +131,7 @@ func (s *Service) SetRole(ctx context.Context, a Actor, handle, role string) err
 			return err
 		}
 		if !ok {
-			return conflict("%s is the only owner", handle)
+			return conflict("%s is the only active owner", handle)
 		}
 	} else if err := s.st.SetMemberRoleAudited(m.ID, role, revokeOpen, audit); err != nil {
 		return err
@@ -160,17 +160,18 @@ func (s *Service) mayMint(m *store.Member, role string) bool {
 	return false
 }
 
-// canRemove enforces owner-protection and role hierarchy for suspend, resume, and kick.
+// canRemove enforces role hierarchy and self-action protection for suspend,
+// resume, and kick. An owner (or operator CLI) may suspend, resume, or remove
+// another owner as long as at least one other active owner remains (enforced
+// atomically in the store).
 func canRemove(a Actor, m *store.Member) error {
 	switch {
 	case !a.IsAdmin():
 		return forbidden("only admins can do that")
-	case m.Role == "owner":
-		return forbidden("the owner cannot be suspended or removed")
-	case m.Role == "admin" && !a.IsOwner():
-		return forbidden("only the owner can suspend or remove an admin")
 	case a.Is(m):
 		return forbidden("you cannot do that to yourself")
+	case (m.Role == "owner" || m.Role == "admin") && !a.IsOwner():
+		return forbidden("only an owner can suspend or remove an owner or admin")
 	}
 	return nil
 }
@@ -236,6 +237,9 @@ func (s *Service) Suspend(ctx context.Context, a Actor, handle, reason string) e
 	}); err != nil {
 		if errors.Is(err, store.ErrMemberAlreadyRemoved) {
 			return conflict("member has already been removed")
+		}
+		if errors.Is(err, store.ErrLastOwner) {
+			return conflict("%s is the only active owner", handle)
 		}
 		return err
 	}
@@ -312,6 +316,9 @@ func (s *Service) kickMemberLocked(ctx context.Context, a Actor, m *store.Member
 	if err := s.st.SetMemberStatus(m.ID, "removed"); err != nil {
 		if errors.Is(err, store.ErrMemberAlreadyRemoved) {
 			return nil, conflict("member has already been removed")
+		}
+		if errors.Is(err, store.ErrLastOwner) {
+			return nil, conflict("%s is the only active owner", m.Handle)
 		}
 		return nil, err
 	}

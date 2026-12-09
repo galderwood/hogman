@@ -180,20 +180,31 @@ ul.devices li:last-child { padding-bottom: 0.15rem; }
 
 .member-drawer {
   margin-top: 0.65rem;
-  padding: 0.72rem 0.9rem;
+  padding: 0.8rem 0.95rem;
   background: var(--surface-card);
   border: 1px solid var(--border);
   border-radius: var(--drawer-radius);
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.65rem 1.35rem;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.72rem;
+}
+
+.drawer-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.drawer-block + .drawer-group {
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--border-soft);
 }
 
 .drawer-group {
   display: flex;
   align-items: center;
-  gap: 0.45rem;
+  gap: 0.5rem;
   flex-wrap: wrap;
 }
 
@@ -203,7 +214,91 @@ ul.devices li:last-child { padding-bottom: 0.15rem; }
   text-transform: uppercase;
   letter-spacing: 0.08em;
   color: var(--ink-muted);
-  margin-right: 0.15rem;
+  min-width: 3.4rem;
+}
+
+.role-hint {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+
+.seg.pending {
+  color: var(--warn-ink);
+  background: var(--warn-bg);
+}
+
+button.link.pending {
+  border-color: var(--warn-border);
+  color: var(--warn-ink);
+  background: var(--warn-bg);
+}
+
+button.link.danger.pending {
+  border-color: var(--danger);
+  color: var(--danger-ink-hover);
+  background: var(--danger-btn-hover-bg);
+}
+
+.drawer-confirm {
+  padding: 0.7rem 0.85rem;
+  border-radius: 6px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+}
+
+.drawer-confirm.is-danger {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+
+.drawer-confirm-text {
+  margin: 0;
+  flex: 1 1 16rem;
+  font-size: 0.88rem;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.drawer-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  flex: none;
+}
+
+.drawer-confirm-actions .primary,
+.drawer-confirm-actions .btn-danger {
+  font-size: 0.84rem;
+  padding: 0.36rem 0.78rem;
+}
+
+.herd-help {
+  margin-top: 0.9rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--border-soft);
+}
+
+.herd-help summary {
+  cursor: pointer;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.herd-help summary:hover {
+  color: var(--ink);
+}
+
+.herd-help p {
+  margin: 0.45rem 0 0;
+  line-height: 1.45;
 }
 
 .grow {

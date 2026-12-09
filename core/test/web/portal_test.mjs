@@ -16,7 +16,7 @@ import {
   formatUTCTime,
   relativeTime,
 } from '../../portal/js/dom.js';
-import { createHerdSection } from '../../portal/js/herd.js';
+import { createHerdSection, HERD_SEARCH_MIN_MEMBERS } from '../../portal/js/herd.js';
 import { createHostBuilderSection } from '../../portal/js/host_builder.js';
 import { createInvitesSection } from '../../portal/js/invites.js';
 import { createPenCodeSection } from '../../portal/js/pen_code.js';
@@ -1757,27 +1757,28 @@ test('createInvitesSection clears active invite reveal when revoked and applyWor
   assert.equal(iconLink.attrs.type, 'image/svg+xml');
 });
 
-test('createHerdSection handles omitted members array, refreshes owners on role change, and clears search timer on destroy', async () => {
+test('createHerdSection handles 1-step role selector, inline confirm/cancel bar, direct owner kick, and search threshold', async () => {
   const ids = ['members', 'herd-count', 'herd-more', 'herd-err', 'herd-q', 'herd-form', 'solo-owner'];
   const { byId, doc } = makeFakeDoc(ids);
   let ownersRefreshed = 0;
+  let afterKickCount = 0;
   let clearedTimers = 0;
   const scheduled = [];
+  const apiCalls = [];
   const me = { member: { id: 1, handle: 'owner' }, is_owner: true, owners: 1 };
-  let mode = 'null';
+  let herdResp = { total: 0 };
   const herd = createHerdSection({
     doc,
-    api: async (method, path) => {
+    api: async (method, path, body) => {
+      apiCalls.push({ method, path, body });
       if (method === 'GET' && path.startsWith('/admin/herd')) {
-        if (mode === 'null') return { total: 0 };
-        return { total: 1, members: [{ id: 2, handle: 'bob', role: 'admin', status: 'active', devices: 1 }] };
+        return herdResp;
       }
       return {};
     },
-    pressTwice: createPressTwice({ setTimer: () => 1, clearTimer() {} }),
     getMe: () => me,
     getIsWork: () => false,
-    onAfterKick() {},
+    onAfterKick() { afterKickCount++; },
     onAuditChanged() {},
     onOverviewChanged() {},
     onOwnersChanged() { ownersRefreshed++; },
@@ -1791,22 +1792,79 @@ test('createHerdSection handles omitted members array, refreshes owners on role 
     },
   });
 
-  // Null/omitted r.members must not throw TypeError.
+  // Null/omitted r.members must not throw TypeError, and search bar stays hidden under threshold.
   await herd.load(false);
   assert.equal(byId.members.children.length, 0);
+  assert.equal(byId['herd-form'].hidden, true, 'search bar must stay hidden below 10 members');
 
-  // Promote admin to owner triggers onOwnersChanged so settings/pen-delete refresh and restores focus.
-  mode = 'one';
+  // 1-step direct Member -> Owner promotion uses inline Confirm / Cancel bar (never stuffed into button label).
+  herdResp = {
+    total: 2,
+    members: [
+      { id: 1, handle: 'owner', role: 'owner', status: 'active', devices: 1 },
+      { id: 2, handle: 'bob', role: 'member', status: 'active', devices: 1 },
+    ],
+  };
   await herd.load(false);
-  const row = byId.members.children[0];
-  const drawer = row.children.find(c => c.className === 'member-drawer');
-  const roleGroup = drawer.children[1];
-  const makeOwnerBtn = roleGroup.children.find(c => c.textContent === 'Make owner');
-  makeOwnerBtn.focus();
-  await makeOwnerBtn.onclick(); // arm
-  await makeOwnerBtn.onclick(); // confirm
+  assert.equal(byId['herd-form'].hidden, true, 'search bar hidden for 2-person pen');
+
+  const bobRow = byId.members.children[1];
+  const drawer = bobRow.querySelector('.member-drawer');
+  const roleSeg = drawer.querySelector('.role-seg');
+  assert.deepEqual(
+    roleSeg.children.map(b => b.textContent),
+    ['Member', 'Admin', 'Owner'],
+    'role selector exposes all 3 roles in 1 step',
+  );
+  assert.ok(drawer.querySelector('.role-hint').textContent.includes('Owner:'), '1-line role scope summary present');
+
+  const ownerRoleBtn = roleSeg.children[2];
+  const confirmBox = drawer.querySelector('.drawer-confirm');
+  assert.equal(confirmBox.hidden, true);
+
+  // Clicking Owner opens inline confirm bar without mutating the Owner button label or calling API.
+  await ownerRoleBtn.onclick();
+  assert.equal(ownerRoleBtn.textContent, 'Owner', 'button label must never be replaced by a warning paragraph');
+  assert.equal(confirmBox.hidden, false);
+  assert.match(confirmBox.querySelector('.drawer-confirm-text').textContent, /Owners can do everything you can/);
+  const callsBeforeCancel = apiCalls.length;
+  confirmBox.querySelector('.drawer-confirm-cancel').onclick();
+  assert.equal(confirmBox.hidden, true, 'Cancel dismisses inline confirm bar');
+  assert.equal(apiCalls.length, callsBeforeCancel, 'Cancel makes zero API calls');
+
+  // Re-open and Confirm -> promotes bob directly from member to owner in 1 API call and restores focus.
+  await ownerRoleBtn.onclick();
+  const goPromote = confirmBox.querySelector('.drawer-confirm-go');
+  goPromote.focus();
+  await goPromote.onclick();
+  assert.equal(apiCalls[apiCalls.length - 1].path, '/admin/members/bob/role');
+  assert.deepEqual(apiCalls[apiCalls.length - 1].body, { role: 'owner' });
+  assert.equal(me.owners, 2);
+  assert.equal(byId['solo-owner'].hidden, true, 'solo-owner banner hides once 2nd owner exists');
   assert.equal(ownersRefreshed, 1);
   assert.equal(doc.activeElement.className, 'link manage-btn', 'redraw() must restore focus to .manage-btn');
+
+  // Now bob is an owner: owner can directly Kick bob via inline Confirm / Cancel bar without demoting first.
+  const bobOwnerRow = byId.members.children[1];
+  const bobOwnerDrawer = bobOwnerRow.querySelector('.member-drawer');
+  const kickBtn = bobOwnerDrawer.querySelector('.drawer-access').children.find(c => c.textContent === 'Kick');
+  kickBtn.onclick();
+  const kickConfirm = bobOwnerDrawer.querySelector('.drawer-confirm');
+  assert.equal(kickConfirm.hidden, false);
+  assert.match(kickConfirm.querySelector('.drawer-confirm-text').textContent, /permanently retires/);
+  await kickConfirm.querySelector('.drawer-confirm-go').onclick();
+  assert.equal(apiCalls[apiCalls.length - 1].path, '/admin/members/bob/kick');
+  assert.equal(me.owners, 1);
+  assert.equal(byId['solo-owner'].hidden, false, 'solo-owner banner reappears after kicking 2nd owner');
+  assert.equal(afterKickCount, 1);
+
+  // Search bar becomes visible once a pen reaches HERD_SEARCH_MIN_MEMBERS (10+).
+  herdResp = {
+    total: HERD_SEARCH_MIN_MEMBERS,
+    members: [{ id: 1, handle: 'owner', role: 'owner', status: 'active', devices: 1 }],
+  };
+  await herd.load(false);
+  assert.equal(byId['herd-form'].hidden, false, 'search bar shown at 10+ members');
 
   // Pending search debounce timer is cleared by destroy().
   byId['herd-q'].value = 'bob';
@@ -1814,6 +1872,15 @@ test('createHerdSection handles omitted members array, refreshes owners on role 
   assert.equal(scheduled.length, 1);
   herd.destroy();
   assert.equal(clearedTimers, 1);
+});
+
+test('portal People card declutters top instructions and folds lost-device recovery into collapsible details', () => {
+  const html = fs.readFileSync(new URL('../../portal/index.html', import.meta.url), 'utf8');
+  assert.ok(!html.includes('id="herd-intro"'), 'permanent Suspend/Kick intro wall removed from top of People card');
+  assert.ok(!html.includes('make them an admin, then an owner'), '2-step admin-then-owner wording removed');
+  assert.ok(!html.includes('made an admin first'), 'demote-before-kick caveat removed');
+  assert.match(html, /<details[^>]*id="herd-recovery-details"[^>]*>[\s\S]*?<summary[^>]*>Lost every device\?<\/summary>/);
+  assert.match(html, /<form[^>]*id="herd-form"[^>]*hidden>/, '#herd-form starts hidden until 10+ members');
 });
 
 test('portal transitions to renew_only on background refresh, focuses always-visible #host, and clears used/closed device links', async () => {

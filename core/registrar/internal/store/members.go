@@ -184,6 +184,25 @@ func (s *Store) SetMemberStatusAudited(id int64, status string, audit *AuditReco
 	return withImmediateTx(s.db, func(c *sql.Conn) error {
 		ctx := context.Background()
 		ts := s.unixNow()
+		if status == "suspended" || status == "removed" {
+			var role, curStatus string
+			err := c.QueryRowContext(ctx, `SELECT role, status FROM members WHERE id = ?`, id).Scan(&role, &curStatus)
+			if errors.Is(err, sql.ErrNoRows) || (err == nil && curStatus == "removed") {
+				return ErrMemberAlreadyRemoved
+			}
+			if err != nil {
+				return err
+			}
+			if role == "owner" {
+				var otherActive int
+				if err := c.QueryRowContext(ctx, `SELECT count(*) FROM members WHERE role = 'owner' AND status = 'active' AND id != ?`, id).Scan(&otherActive); err != nil {
+					return err
+				}
+				if otherActive == 0 {
+					return ErrLastOwner
+				}
+			}
+		}
 		var removed any
 		if status == "removed" {
 			removed = ts
@@ -256,12 +275,12 @@ func (s *Store) SetMemberRoleAudited(id int64, role string, revokeOpenInvites bo
 	})
 }
 
-// DemoteOwner gives an owner another role only while some other owner
+// DemoteOwner gives an owner another role only while some other active owner
 // remains, in one statement, so two owners demoting each other at the same
 // moment can never leave the pen with none (there is no account recovery).
 func (s *Store) DemoteOwner(id int64, role string) (bool, error) {
 	res, err := s.db.Exec(`UPDATE members SET role = ? WHERE id = ? AND role = 'owner'
-		AND (SELECT count(*) FROM members WHERE role = 'owner' AND status != 'removed' AND id != ?) > 0`,
+		AND (SELECT count(*) FROM members WHERE role = 'owner' AND status = 'active' AND id != ?) > 0`,
 		role, id, id)
 	if err != nil {
 		return false, err
@@ -270,8 +289,8 @@ func (s *Store) DemoteOwner(id int64, role string) (bool, error) {
 	return n == 1, err
 }
 
-// DemoteOwnerAudited atomically demotes an owner (only while another active or
-// suspended owner remains), revokes open invites minted by the demoted owner,
+// DemoteOwnerAudited atomically demotes an owner (only while another active
+// owner remains), revokes open invites minted by the demoted owner,
 // and commits both audit lines in a single BEGIN IMMEDIATE transaction.
 func (s *Store) DemoteOwnerAudited(id int64, role string, revokeOpenInvites bool, audit AuditRecord) (bool, error) {
 	var demoted bool
@@ -279,7 +298,7 @@ func (s *Store) DemoteOwnerAudited(id int64, role string, revokeOpenInvites bool
 		ctx := context.Background()
 		ts := s.unixNow()
 		res, err := c.ExecContext(ctx, `UPDATE members SET role = ? WHERE id = ? AND role = 'owner'
-			AND (SELECT count(*) FROM members WHERE role = 'owner' AND status != 'removed' AND id != ?) > 0`,
+			AND (SELECT count(*) FROM members WHERE role = 'owner' AND status = 'active' AND id != ?) > 0`,
 			role, id, id)
 		if err != nil {
 			return err
@@ -323,7 +342,7 @@ func (s *Store) DemoteOwnerAudited(id int64, role string, revokeOpenInvites bool
 
 func (s *Store) CountOwners() (int, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT count(*) FROM members WHERE role = 'owner' AND status != 'removed'`).Scan(&n)
+	err := s.db.QueryRow(`SELECT count(*) FROM members WHERE role = 'owner' AND status = 'active'`).Scan(&n)
 	return n, err
 }
 

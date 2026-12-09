@@ -1,0 +1,7 @@
+- **Portal People & Permissions UX**:
+  - Replaced the 2-step `Member -> Admin -> Owner` role ladder with a direct 1-step `Member | Admin | Owner` selector and a 1-line role scope summary.
+  - Replaced giant button-label confirmations with a crisp inline Confirm / Cancel bar explaining the consequence of promoting/demoting an owner, suspending, or permanently kicking/removing a member.
+  - Decluttered the People card: moved Suspend/Kick explanations into their inline confirm bars, folded "Lost every device?" recovery guidance into a collapsible disclosure, tightened the sole-owner warning to one line, and hid `Find someone by name` until a pen has 10+ members.
+- **Registrar owner-management parity**:
+  - Allowed owners (and operator CLI) to directly kick or suspend another owner without demoting to admin first, while atomically enforcing in SQLite that at least one other active owner remains (`409 Conflict` if not).
+  - Tightened `CountOwners` and owner demotion checks to count active owners so a suspended second owner never masks a sole-active-owner state.

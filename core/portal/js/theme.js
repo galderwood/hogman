@@ -61,11 +61,8 @@ export function applyWorkTheme(doc) {
   if ($('pen-code-qr')) $('pen-code-qr').setAttribute('alt', 'QR code for the team join code');
 
   if ($('herd-title')) $('herd-title').textContent = 'Members';
-  if ($('herd-intro')) {
-    $('herd-intro').textContent = 'Everyone with access to this pen. Suspending cuts off all their devices in ~2 seconds and is reversible. Removing ends membership permanently and retires their handle and site names.';
-  }
   if ($('herd-recovery')) {
-    $('herd-recovery').textContent = 'Someone lost every enrolled device? There is no account recovery: issue a new invite, restore their role, then remove the old account (demote an old owner to admin first).';
+    $('herd-recovery').textContent = 'There is no account recovery. Issue a new invite, restore their role, then remove the old account.';
   }
 
   if ($('host-title')) $('host-title').textContent = 'Share an app or bridge';

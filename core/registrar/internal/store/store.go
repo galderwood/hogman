@@ -442,6 +442,7 @@ var (
 	ErrHandleTaken             = errors.New("handle is taken")
 	ErrMemberAlreadyRemoved    = errors.New("member has already been removed")
 	ErrMemberRemoved           = errors.New("membership removed")
+	ErrLastOwner               = errors.New("cannot demote, suspend, or remove the only active owner")
 	ErrNotYourDevice           = errors.New("not your device")
 	ErrNameRetired             = errors.New("name is retired")
 	ErrMemberCapReached        = errors.New("member limit reached")

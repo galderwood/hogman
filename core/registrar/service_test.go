@@ -1317,3 +1317,126 @@ func TestReleaseNamesAndMarkDeviceRemoved(t *testing.T) {
 		t.Fatalf("name after MarkDeviceRemoved = %+v, err=%v; want unpointed", gotBlog, err)
 	}
 }
+
+func TestDirectRolePromotionAndOwnerKickGuard(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	cli := registrar.Actor{CLI: true}
+
+	alice, err := e.svc.AddMember(ctx, cli, "alice", "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := e.svc.AddMember(ctx, cli, "bob", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	carol, err := e.svc.AddMember(ctx, cli, "carol", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceAct := registrar.Actor{Member: alice}
+	carolAct := registrar.Actor{Member: carol}
+
+	assertKind := func(label string, err error, want registrar.ErrorKind) {
+		t.Helper()
+		var re *registrar.Error
+		if !errors.As(err, &re) || re.Kind != want {
+			t.Fatalf("%s: got err=%v, want kind=%v", label, err, want)
+		}
+	}
+
+	// Sole active owner cannot be kicked, suspended, or demoted (even via CLI).
+	_, err = e.svc.Kick(ctx, cli, "alice", "sole")
+	assertKind("cli kick sole owner", err, registrar.KindConflict)
+	assertKind("cli suspend sole owner", e.svc.Suspend(ctx, cli, "alice", "sole"), registrar.KindConflict)
+	assertKind("cli demote sole owner", e.svc.SetRole(ctx, cli, "alice", "admin"), registrar.KindConflict)
+
+	// Owner cannot kick or suspend themselves.
+	_, err = e.svc.Kick(ctx, aliceAct, "alice", "self")
+	assertKind("self kick", err, registrar.KindForbidden)
+	assertKind("self suspend", e.svc.Suspend(ctx, aliceAct, "alice", "self"), registrar.KindForbidden)
+
+	// Direct 1-step promotion: member -> owner (no intermediate admin step).
+	if err := e.svc.SetRole(ctx, aliceAct, "bob", "owner"); err != nil {
+		t.Fatalf("direct member->owner failed: %v", err)
+	}
+	if n, err := e.svc.CountOwners(); err != nil || n != 2 {
+		t.Fatalf("CountOwners after promotion = (%d, %v), want (2, nil)", n, err)
+	}
+
+	// Admin still cannot suspend or kick an owner.
+	assertKind("admin suspend owner", e.svc.Suspend(ctx, carolAct, "bob", "nope"), registrar.KindForbidden)
+	_, err = e.svc.Kick(ctx, carolAct, "bob", "nope")
+	assertKind("admin kick owner", err, registrar.KindForbidden)
+
+	// Owner can suspend another owner while another active owner remains.
+	if err := e.svc.Suspend(ctx, aliceAct, "bob", "pause"); err != nil {
+		t.Fatalf("owner suspend second owner: %v", err)
+	}
+	if n, err := e.svc.CountOwners(); err != nil || n != 1 {
+		t.Fatalf("CountOwners with suspended second owner = (%d, %v), want (1, nil)", n, err)
+	}
+
+	// While bob is suspended, alice is the sole ACTIVE owner and cannot be demoted, suspended, or kicked.
+	assertKind("demote sole active owner", e.svc.SetRole(ctx, cli, "alice", "admin"), registrar.KindConflict)
+	assertKind("suspend sole active owner", e.svc.Suspend(ctx, cli, "alice", "sole"), registrar.KindConflict)
+	_, err = e.svc.Kick(ctx, cli, "alice", "sole")
+	assertKind("kick sole active owner", err, registrar.KindConflict)
+
+	// Resuming bob restores 2 active owners; direct owner->member demotion and back works in 1 step.
+	if err := e.svc.Resume(ctx, aliceAct, "bob"); err != nil {
+		t.Fatalf("resume suspended owner: %v", err)
+	}
+	if n, err := e.svc.CountOwners(); err != nil || n != 2 {
+		t.Fatalf("CountOwners after resume = (%d, %v), want (2, nil)", n, err)
+	}
+	if err := e.svc.SetRole(ctx, aliceAct, "bob", "member"); err != nil {
+		t.Fatalf("direct owner->member failed: %v", err)
+	}
+	if err := e.svc.SetRole(ctx, aliceAct, "bob", "owner"); err != nil {
+		t.Fatalf("re-promote member->owner failed: %v", err)
+	}
+
+	// Owner can directly kick another owner without demoting first.
+	e.addDevice(t, "bob", "personal", "bob-lap", "100.64.0.22", "")
+	rep, err := e.svc.Kick(ctx, aliceAct, "bob", "direct owner kick")
+	if err != nil {
+		t.Fatalf("owner direct kick second owner: %v", err)
+	}
+	if rep.Devices != 1 {
+		t.Fatalf("direct owner kick devices_removed = %d, want 1", rep.Devices)
+	}
+	if n, err := e.svc.CountOwners(); err != nil || n != 1 {
+		t.Fatalf("CountOwners after direct owner kick = (%d, %v), want (1, nil)", n, err)
+	}
+	gotBob, err := e.st.MemberByID(bob.ID)
+	if err != nil || gotBob.Status != "removed" {
+		t.Fatalf("bob after kick = %+v, err=%v; want removed", gotBob, err)
+	}
+}
+
+func TestConcurrentOwnerKickLeavesAtLeastOneActiveOwner(t *testing.T) {
+	ctx := context.Background()
+	cli := registrar.Actor{CLI: true}
+	for round := 0; round < 12; round++ {
+		e := newTestEnv(t)
+		a, err := e.svc.AddMember(ctx, cli, "ann", "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := e.svc.AddMember(ctx, cli, "bea", "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _, _ = e.svc.Kick(ctx, registrar.Actor{Member: a}, "bea", "race") }()
+		go func() { defer wg.Done(); _, _ = e.svc.Kick(ctx, registrar.Actor{Member: b}, "ann", "race") }()
+		wg.Wait()
+		n, err := e.st.CountOwners()
+		if err != nil || n < 1 {
+			t.Fatalf("round %d: active owners = (%d, %v), want >= 1", round, n, err)
+		}
+	}
+}

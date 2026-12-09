@@ -283,15 +283,17 @@
         </div>
 
         <div id="herd-body" hidden>
-          <p class="muted hint" id="herd-intro">Everyone allowed in this pen. Suspending cuts all their devices off at once and can be undone. Kicking ends their membership for good and permanently retires their names.</p>
-          <p class="callout warn" id="solo-owner" hidden><strong>You're the only owner.</strong> If you lose every device, nobody can manage this pen again — there is no account recovery. Make someone you trust completely an owner (make them an admin, then an owner).</p>
-          <p class="muted hint" id="herd-recovery">Someone lost every device? There is no account recovery: invite them again as a new member, give them back their role, then kick the old account (an old owner account has to be made an admin first).</p>
-          <form class="row search-row" id="herd-form" role="search">
+          <p class="callout warn" id="solo-owner" hidden><strong>You're the only owner.</strong> Add a backup owner in case you lose your devices &mdash; there is no account recovery.</p>
+          <form class="row search-row" id="herd-form" role="search" hidden>
             <input id="herd-q" type="search" aria-label="Find someone by name" placeholder="Find someone by name" autocomplete="off">
           </form>
           <ul class="devices" id="members"></ul>
           <p class="more-row"><button id="herd-more" type="button" hidden>Show more</button></p>
           <p class="error" id="herd-err" role="alert" hidden></p>
+          <details class="herd-help" id="herd-recovery-details">
+            <summary id="herd-recovery-summary">Lost every device?</summary>
+            <p class="muted small" id="herd-recovery">There is no account recovery. Invite them again as a new member, give them back their role, then kick the old account.</p>
+          </details>
         </div>
       </section>
 

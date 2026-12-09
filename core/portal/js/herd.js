@@ -1,9 +1,16 @@
 import { el, showErrorIn } from './dom.js';
 
+export const HERD_SEARCH_MIN_MEMBERS = 10;
+
+const ROLE_OPTIONS = Object.freeze([
+  ['member', 'Member'],
+  ['admin', 'Admin'],
+  ['owner', 'Owner'],
+]);
+
 export function createHerdSection({
   doc,
   api,
-  pressTwice,
   getMe,
   getIsWork,
   onAfterKick,
@@ -16,6 +23,14 @@ export function createHerdSection({
 }) {
   const $ = id => doc.getElementById(id);
   const herd = { q: '', offset: 0, total: 0, unfilteredTotal: null, seq: 0 };
+  const closeDrawerByRow = new WeakMap();
+
+  function updateSearchVisibility() {
+    const form = $('herd-form');
+    if (!form) return;
+    const totalKnown = herd.unfilteredTotal !== null ? herd.unfilteredTotal : herd.total;
+    form.hidden = !(herd.q || totalKnown >= HERD_SEARCH_MIN_MEMBERS);
+  }
 
   function updateCount() {
     const shown = $('members').children.length;
@@ -24,16 +39,23 @@ export function createHerdSection({
       ? `${herd.total} match${herd.total === 1 ? '' : 'es'} for “${herd.q}”`
       : `${herd.total} ${isWork ? (herd.total === 1 ? 'member' : 'members') : 'in the pen'}${shown < herd.total ? `, showing ${shown}` : ''}`;
     $('herd-more').hidden = shown >= herd.total;
+    updateSearchVisibility();
   }
 
   function updateSoloOwner() {
     const me = getMe();
-    $('solo-owner').hidden = !(me.is_owner && me.owners === 1);
+    const banner = $('solo-owner');
+    if (banner) banner.hidden = !(me && me.is_owner && me.owners === 1);
   }
 
   function closeOtherDrawers(except) {
     for (const row of $('members').children) {
       if (row === except) continue;
+      const closeFn = closeDrawerByRow.get(row);
+      if (closeFn) {
+        closeFn();
+        continue;
+      }
       const d = row.querySelector('.member-drawer');
       const b = row.querySelector('.manage-btn');
       if (d && !d.hidden) {
@@ -74,23 +96,26 @@ export function createHerdSection({
     const drawer = el(doc, 'div', 'member-drawer');
     drawer.hidden = true;
 
-    const makeBtn = (label, danger, action, body, confirmText, after) => {
-      const b = el(doc, 'button', danger ? 'link danger' : 'link', label);
-      b.type = 'button';
-      b.onclick = async () => {
-        if (confirmText && !pressTwice(action + m.id, b, confirmText)) return;
-        b.disabled = true;
-        $('herd-err').hidden = true;
-        try {
-          await api('POST', `/admin/members/${encodeURIComponent(m.handle)}/${action}`, body || {});
-          after();
-        } catch (e) {
-          b.disabled = false;
-          showErrorIn(doc, 'herd-err', e);
-        }
-      };
-      return b;
+    const confirmBox = el(doc, 'div', 'drawer-confirm');
+    confirmBox.hidden = true;
+    confirmBox.setAttribute('role', 'region');
+    confirmBox.setAttribute('aria-live', 'polite');
+
+    let pendingTrigger = null;
+    let busy = false;
+
+    const clearConfirm = ({ restoreFocus = false } = {}) => {
+      const prev = pendingTrigger;
+      if (prev && prev.classList) prev.classList.remove('pending');
+      pendingTrigger = null;
+      confirmBox.hidden = true;
+      confirmBox.className = 'drawer-confirm';
+      confirmBox.replaceChildren();
+      if (restoreFocus && prev && typeof prev.focus === 'function') {
+        prev.focus();
+      }
     };
+
     const redraw = () => {
       const hadFocus = Boolean(
         doc.activeElement && typeof li.contains === 'function' && li.contains(doc.activeElement),
@@ -105,96 +130,269 @@ export function createHerdSection({
       }
     };
 
-    const accessGroup = el(doc, 'div', 'drawer-group');
-    accessGroup.append(el(doc, 'span', 'drawer-label', 'Access'));
-    if (m.status === 'suspended') {
-      accessGroup.append(makeBtn('Resume', false, 'resume', null, null, () => {
-        m.status = 'active';
-        redraw();
-        onAuditChanged();
-        if (onPenCodeChanged) onPenCodeChanged();
-      }));
-    } else {
-      accessGroup.append(makeBtn('Suspend', false, 'suspend',
-        { reason: isWork ? 'suspended from the portal' : 'suspended from the home page' },
-        `Suspend ${m.handle}?`, () => {
-          m.status = 'suspended';
-          redraw();
-          onAuditChanged();
-          if (onPenCodeChanged) onPenCodeChanged();
-        }));
-    }
-    accessGroup.append(makeBtn(isWork ? 'Remove' : 'Kick', true, 'kick',
-      { reason: isWork ? 'removed from the portal' : 'kicked from the home page' },
-      isWork ? `Remove ${m.handle} permanently?` : `Kick ${m.handle} for good?`,
-      () => {
-        li.remove();
-        herd.total = Math.max(0, herd.total - 1);
-        herd.offset = Math.max(0, herd.offset - 1);
-        if (herd.unfilteredTotal !== null) {
-          herd.unfilteredTotal = Math.max(0, herd.unfilteredTotal - 1);
-        }
-        updateCount();
-        onOverviewChanged();
-        onAfterKick();
-      }));
-    drawer.append(accessGroup);
+    const openConfirm = ({ trigger, message, confirmLabel, danger = false, run }) => {
+      if (busy) return;
+      if (pendingTrigger === trigger && !confirmBox.hidden) {
+        clearConfirm();
+        return;
+      }
+      clearConfirm();
+      pendingTrigger = trigger;
+      if (trigger && trigger.classList) trigger.classList.add('pending');
+      confirmBox.className = danger ? 'drawer-confirm is-danger' : 'drawer-confirm';
 
-    const roleBtns = [];
-    if (me.is_owner && m.role !== 'owner') {
-      const to = m.role === 'admin' ? 'member' : 'admin';
-      roleBtns.push(makeBtn(`Make ${to}`, false, 'role', { role: to }, null, () => {
-        m.role = to;
-        redraw();
-        onAuditChanged();
-        if (onPenCodeChanged) onPenCodeChanged();
-      }));
-    }
-    // A second owner keeps the pen recoverable if one device is lost. Owners are
-    // fully trusted: they can do everything, including demoting other owners.
-    if (me.is_owner && m.role === 'admin') {
-      roleBtns.push(makeBtn('Make owner', false, 'role', { role: 'owner' },
-        `Make ${m.handle} an owner? Owners can do everything you can, including demoting you.`,
-        () => {
-          m.role = 'owner';
-          me.owners++;
-          redraw();
-          updateSoloOwner();
-          onOverviewChanged();
-          onAuditChanged();
-          if (onPenCodeChanged) onPenCodeChanged();
-          if (onOwnersChanged) onOwnersChanged();
-        }));
-    }
-    if (me.is_owner && m.role === 'owner') {
-      roleBtns.push(makeBtn('Make admin', false, 'role', { role: 'admin' },
-        `Make ${m.handle} an admin instead of an owner?`,
-        () => {
-          m.role = 'admin';
-          me.owners--;
-          redraw();
-          updateSoloOwner();
-          onOverviewChanged();
-          onAuditChanged();
-          if (onPenCodeChanged) onPenCodeChanged();
-          if (onOwnersChanged) onOwnersChanged();
-        }));
-    }
-    if (roleBtns.length) {
+      const textEl = el(doc, 'p', 'drawer-confirm-text', message);
+      const actionsEl = el(doc, 'div', 'drawer-confirm-actions');
+      const goBtn = el(doc, 'button', danger ? 'btn-danger drawer-confirm-go' : 'primary drawer-confirm-go', confirmLabel);
+      goBtn.type = 'button';
+      const cancelBtn = el(doc, 'button', 'link drawer-confirm-cancel', 'Cancel');
+      cancelBtn.type = 'button';
+
+      cancelBtn.onclick = () => clearConfirm({ restoreFocus: true });
+      goBtn.onclick = async () => {
+        if (busy) return;
+        busy = true;
+        goBtn.disabled = true;
+        cancelBtn.disabled = true;
+        $('herd-err').hidden = true;
+        try {
+          await run();
+        } catch (e) {
+          busy = false;
+          goBtn.disabled = false;
+          cancelBtn.disabled = false;
+          showErrorIn(doc, 'herd-err', e);
+        }
+      };
+
+      actionsEl.append(goBtn, cancelBtn);
+      confirmBox.replaceChildren(textEl, actionsEl);
+      confirmBox.hidden = false;
+    };
+
+    if (me.is_owner) {
+      const roleBlock = el(doc, 'div', 'drawer-block drawer-role-block');
       const roleGroup = el(doc, 'div', 'drawer-group');
-      roleGroup.append(el(doc, 'span', 'drawer-label', 'Role'), ...roleBtns);
-      drawer.append(roleGroup);
+      roleGroup.append(el(doc, 'span', 'drawer-label', 'Role'));
+
+      const segGroup = el(doc, 'div', 'seg-group role-seg');
+      segGroup.setAttribute('role', 'group');
+      segGroup.setAttribute('aria-label', `Role for ${m.handle}`);
+
+      const roleButtons = [];
+      const setRoleButtonsDisabled = flag => {
+        for (const btn of roleButtons) btn.disabled = flag;
+      };
+
+      const applyRole = async targetRole => {
+        setRoleButtonsDisabled(true);
+        $('herd-err').hidden = true;
+        try {
+          await api('POST', `/admin/members/${encodeURIComponent(m.handle)}/role`, { role: targetRole });
+          const prevRole = m.role;
+          m.role = targetRole;
+          const ownerDelta = m.status === 'active'
+            ? (targetRole === 'owner' ? 1 : 0) - (prevRole === 'owner' ? 1 : 0)
+            : 0;
+          if (ownerDelta !== 0) {
+            me.owners = Math.max(1, (me.owners || 1) + ownerDelta);
+          }
+          redraw();
+          updateSoloOwner();
+          onOverviewChanged();
+          onAuditChanged();
+          if (onPenCodeChanged) onPenCodeChanged();
+          if ((prevRole === 'owner' || targetRole === 'owner') && onOwnersChanged) {
+            onOwnersChanged();
+          }
+        } catch (e) {
+          setRoleButtonsDisabled(false);
+          throw e;
+        }
+      };
+
+      for (const [roleVal, roleLabel] of ROLE_OPTIONS) {
+        const active = m.role === roleVal;
+        const btn = el(doc, 'button', active ? 'seg active' : 'seg', roleLabel);
+        btn.type = 'button';
+        btn.dataset.role = roleVal;
+        btn.setAttribute('aria-pressed', String(active));
+        btn.onclick = async () => {
+          if (busy) return;
+          if (roleVal === m.role) {
+            clearConfirm();
+            return;
+          }
+          if (roleVal === 'owner') {
+            openConfirm({
+              trigger: btn,
+              message: `Make ${m.handle} an owner? Owners can do everything you can, including demoting or removing you.`,
+              confirmLabel: 'Make owner',
+              danger: false,
+              run: () => applyRole('owner'),
+            });
+            return;
+          }
+          if (m.role === 'owner') {
+            openConfirm({
+              trigger: btn,
+              message: roleVal === 'admin'
+                ? `Change ${m.handle} from owner to admin? They will keep invite and member controls, but lose owner controls.`
+                : `Change ${m.handle} from owner to member? They will lose admin and owner controls.`,
+              confirmLabel: `Make ${roleVal}`,
+              danger: false,
+              run: () => applyRole(roleVal),
+            });
+            return;
+          }
+          clearConfirm();
+          busy = true;
+          try {
+            await applyRole(roleVal);
+          } catch (e) {
+            busy = false;
+            showErrorIn(doc, 'herd-err', e);
+          }
+        };
+        roleButtons.push(btn);
+        segGroup.append(btn);
+      }
+
+      roleGroup.append(segGroup);
+      roleBlock.append(
+        roleGroup,
+        el(
+          doc,
+          'p',
+          'muted small role-hint',
+          isWork
+            ? 'Member: use & share · Admin: invite & manage members · Owner: full control, roles & billing'
+            : 'Member: open & share · Admin: invite & manage members · Owner: full control, roles & billing',
+        ),
+      );
+      drawer.append(roleBlock);
     }
+
+    const accessGroup = el(doc, 'div', 'drawer-group drawer-access');
+    accessGroup.append(el(doc, 'span', 'drawer-label', 'Access'));
+
+    if (m.status === 'suspended') {
+      const resumeBtn = el(doc, 'button', 'link', 'Resume');
+      resumeBtn.type = 'button';
+      resumeBtn.onclick = async () => {
+        if (busy) return;
+        clearConfirm();
+        busy = true;
+        resumeBtn.disabled = true;
+        $('herd-err').hidden = true;
+        try {
+          await api('POST', `/admin/members/${encodeURIComponent(m.handle)}/resume`, {});
+          m.status = 'active';
+          if (m.role === 'owner') {
+            me.owners = (me.owners || 1) + 1;
+            updateSoloOwner();
+            onOverviewChanged();
+            if (onOwnersChanged) onOwnersChanged();
+          }
+          redraw();
+          onAuditChanged();
+          if (onPenCodeChanged) onPenCodeChanged();
+        } catch (e) {
+          busy = false;
+          resumeBtn.disabled = false;
+          showErrorIn(doc, 'herd-err', e);
+        }
+      };
+      accessGroup.append(resumeBtn);
+    } else {
+      const suspendBtn = el(doc, 'button', 'link', 'Suspend');
+      suspendBtn.type = 'button';
+      suspendBtn.onclick = () => {
+        openConfirm({
+          trigger: suspendBtn,
+          message: isWork
+            ? `Suspend ${m.handle}? Cuts off all their devices in ~2 seconds. You can resume them later.`
+            : `Suspend ${m.handle}? Cuts off all their devices at once. You can resume them later.`,
+          confirmLabel: 'Suspend',
+          danger: false,
+          run: async () => {
+            await api('POST', `/admin/members/${encodeURIComponent(m.handle)}/suspend`, {
+              reason: isWork ? 'suspended from the portal' : 'suspended from the home page',
+            });
+            m.status = 'suspended';
+            if (m.role === 'owner') {
+              me.owners = Math.max(1, (me.owners || 1) - 1);
+              updateSoloOwner();
+              onOverviewChanged();
+              if (onOwnersChanged) onOwnersChanged();
+            }
+            redraw();
+            onAuditChanged();
+            if (onPenCodeChanged) onPenCodeChanged();
+          },
+        });
+      };
+      accessGroup.append(suspendBtn);
+    }
+
+    const kickBtn = el(doc, 'button', 'link danger', isWork ? 'Remove' : 'Kick');
+    kickBtn.type = 'button';
+    kickBtn.onclick = () => {
+      openConfirm({
+        trigger: kickBtn,
+        message: isWork
+          ? `Remove ${m.handle} permanently? Cuts off all their devices, ends membership, and retires their handle and site names.`
+          : `Kick ${m.handle} for good? Cuts off all their devices, ends their membership, and permanently retires their handle and shared names.`,
+        confirmLabel: isWork ? 'Remove permanently' : 'Kick for good',
+        danger: true,
+        run: async () => {
+          await api('POST', `/admin/members/${encodeURIComponent(m.handle)}/kick`, {
+            reason: isWork ? 'removed from the portal' : 'kicked from the home page',
+          });
+          const wasActiveOwner = m.role === 'owner' && m.status === 'active';
+          li.remove();
+          herd.total = Math.max(0, herd.total - 1);
+          herd.offset = Math.max(0, herd.offset - 1);
+          if (herd.unfilteredTotal !== null) {
+            herd.unfilteredTotal = Math.max(0, herd.unfilteredTotal - 1);
+          }
+          if (wasActiveOwner) {
+            me.owners = Math.max(1, (me.owners || 1) - 1);
+            updateSoloOwner();
+          }
+          updateCount();
+          onOverviewChanged();
+          onAfterKick();
+        },
+      });
+    };
+    accessGroup.append(kickBtn);
+
+    drawer.append(accessGroup, confirmBox);
 
     const toggle = el(doc, 'button', 'link manage-btn', 'Manage');
     toggle.type = 'button';
     toggle.setAttribute('aria-expanded', 'false');
+    const closeThisDrawer = () => {
+      clearConfirm();
+      if (!drawer.hidden) {
+        drawer.hidden = true;
+        toggle.setAttribute('aria-expanded', 'false');
+        toggle.textContent = 'Manage';
+      }
+    };
+    closeDrawerByRow.set(li, closeThisDrawer);
+
     toggle.onclick = () => {
       const opening = drawer.hidden;
-      if (opening) closeOtherDrawers(li);
-      drawer.hidden = !opening;
-      toggle.setAttribute('aria-expanded', String(opening));
-      toggle.textContent = opening ? 'Close' : 'Manage';
+      if (opening) {
+        closeOtherDrawers(li);
+        drawer.hidden = false;
+        toggle.setAttribute('aria-expanded', 'true');
+        toggle.textContent = 'Close';
+      } else {
+        closeThisDrawer();
+      }
     };
     rightCol.append(toggle);
     li.append(drawer);

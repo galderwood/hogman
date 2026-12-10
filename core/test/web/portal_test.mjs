@@ -2072,3 +2072,131 @@ test('non-admin inviter accesses People invite-card without admin herd and redee
   assert.equal(byId['invite-new'].hidden, true, 'redeemed one-time invite must auto-clear on refresh');
   assert.equal(byId['invite-link'].textContent, '');
 });
+
+test('I-111 createHerdSection shows Needs link + Send device link only for active 0-personal-device members, confirms Owner/Admin, and wipes on close/cancel', async () => {
+  const ids = ['members', 'herd-count', 'herd-more', 'herd-err', 'herd-q', 'herd-form', 'solo-owner', 'herd-recovery'];
+  const { byId, doc } = makeFakeDoc(ids);
+  const apiCalls = [];
+  let auditLoads = 0;
+  let pendingLoads = 0;
+  let isWork = false;
+  const copied = [];
+  const clipboard = { async writeText(v) { copied.push(v); } };
+  let me = { member: { id: 1, handle: 'owner' }, is_owner: true, is_admin: true, owners: 2 };
+
+  const herdResp = {
+    total: 6,
+    members: [
+      { id: 1, handle: 'owner', role: 'owner', status: 'active', devices: 1, personal_devices: 1 },
+      { id: 2, handle: 'coowner', role: 'owner', status: 'active', devices: 0, personal_devices: 0 },
+      { id: 3, handle: 'zeromem', role: 'member', status: 'active', devices: 0, personal_devices: 0 },
+      { id: 4, handle: 'activebot', role: 'member', status: 'active', devices: 1, personal_devices: 1 },
+      { id: 5, handle: 'susp', role: 'member', status: 'suspended', devices: 0, personal_devices: 0 },
+      { id: 6, handle: 'srvonly', role: 'member', status: 'active', devices: 1, personal_devices: 0 },
+    ],
+  };
+
+  let nextKeyId = 41;
+  const herd = createHerdSection({
+    doc,
+    api: async (method, path, body) => {
+      apiCalls.push({ method, path, body });
+      if (method === 'GET' && path.startsWith('/admin/herd')) return herdResp;
+      if (method === 'POST' && path.endsWith('/device-link')) {
+        const handle = decodeURIComponent(path.split('/')[3]);
+        return {
+          id: nextKeyId++,
+          handle,
+          role: handle === 'coowner' ? 'owner' : 'member',
+          kind: 'personal',
+          join_link: `https://demo.gate.hogman.network/join#d=${handle}-code`,
+          join_qr_svg: '<svg xmlns="http://www.w3.org/2000/svg"/>',
+          expires_at: 1_800_003_600,
+          revoked_previous: 0,
+        };
+      }
+      return {};
+    },
+    clipboard,
+    getMe: () => me,
+    getIsWork: () => isWork,
+    onAfterKick() {},
+    onAuditChanged() { auditLoads++; },
+    onPendingKeysChanged() { pendingLoads++; },
+    onOverviewChanged() {},
+  });
+
+  await herd.load(false);
+  const [ownerRow, coOwnerRow, zeroMemRow, activeRow, suspRow, srvOnlyRow] = byId.members.children;
+
+  // Row badges: active 0-personal-device rows get "0 devices · Needs link" (or "0 personal · Needs link" if server-only); others do not.
+  assert.equal(coOwnerRow.querySelector('.member-needs-link').textContent, '0 devices \u00b7 Needs link');
+  assert.equal(zeroMemRow.querySelector('.member-needs-link').textContent, '0 devices \u00b7 Needs link');
+  assert.equal(srvOnlyRow.querySelector('.member-needs-link').textContent, '0 personal \u00b7 Needs link');
+  assert.equal(ownerRow.querySelector('.member-needs-link'), null);
+  assert.equal(activeRow.querySelector('.member-needs-link'), null);
+  assert.equal(suspRow.querySelector('.member-needs-link'), null);
+
+  // Send device link button ONLY present for active 0-personal-device targets.
+  assert.ok(coOwnerRow.querySelector('.member-relink-btn'));
+  assert.ok(zeroMemRow.querySelector('.member-relink-btn'));
+  assert.ok(srvOnlyRow.querySelector('.member-relink-btn'));
+  assert.equal(activeRow.querySelector('.member-relink-btn'), null);
+  assert.equal(suspRow.querySelector('.member-relink-btn'), null);
+
+  // Regular member: clicking Send device link mints immediately (no extra confirm), renders link, copies, and wipes on notifyKeyCancelled.
+  const zeroBtn = zeroMemRow.querySelector('.member-relink-btn');
+  await zeroBtn.onclick();
+  assert.equal(apiCalls[apiCalls.length - 1].path, '/admin/members/zeromem/device-link');
+  const zeroBox = zeroMemRow.querySelector('.drawer-relink');
+  assert.equal(zeroBox.hidden, false);
+  assert.match(zeroBox.querySelector('.relink-hint').textContent, /Single-use link for zeromem — expires in 1 hour/);
+  assert.equal(zeroBox.querySelector('.relink-url').textContent, 'https://demo.gate.hogman.network/join#d=zeromem-code');
+  await zeroBox.querySelector('.relink-copy').onclick();
+  assert.equal(copied[copied.length - 1], 'https://demo.gate.hogman.network/join#d=zeromem-code');
+  assert.equal(auditLoads, 1);
+  assert.equal(pendingLoads, 1);
+
+  // Canceling key #41 from Devices clears the open relink card.
+  herd.notifyKeyCancelled(41);
+  assert.equal(zeroBox.hidden, true);
+  assert.equal(zeroBox.children.length, 0);
+
+  // Co-owner target: requires inline Confirm/Cancel first, then mints after Confirm (Work copy check too).
+  isWork = true;
+  await herd.load(false);
+  const coRowWork = byId.members.children[1];
+  const coManageBtn = coRowWork.querySelector('.manage-btn');
+  coManageBtn.onclick(); // open drawer
+  const coRelinkBtn = coRowWork.querySelector('.member-relink-btn');
+  const callsBeforeCo = apiCalls.length;
+  await coRelinkBtn.onclick();
+  const coConfirm = coRowWork.querySelector('.drawer-confirm');
+  assert.equal(coConfirm.hidden, false, 'Owner target must require inline Confirm');
+  assert.match(coConfirm.querySelector('.drawer-confirm-text').textContent, /Create a 1-hour device link for coowner \(Owner\)\? Anyone with this link joins as coowner\./);
+  assert.equal(apiCalls.length, callsBeforeCo, 'must not call API before Confirm');
+
+  await coConfirm.querySelector('.drawer-confirm-go').onclick();
+  assert.equal(apiCalls[apiCalls.length - 1].path, '/admin/members/coowner/device-link');
+  const coBox = coRowWork.querySelector('.drawer-relink');
+  assert.equal(coBox.hidden, false);
+  assert.match(coBox.querySelector('.relink-hint').textContent, /Single-use reconnect link for coowner — expires in 1 hour/);
+
+  // Closing the drawer wipes the secret link from DOM immediately.
+  coManageBtn.onclick();
+  assert.equal(coBox.hidden, true);
+  assert.equal(coBox.children.length, 0);
+
+  // Non-owner admin: cannot see Manage or Send device link on Owner/Admin rows, CAN see it on 0-device Member rows.
+  me = { member: { id: 9, handle: 'admin1' }, is_owner: false, is_admin: true, owners: 2 };
+  await herd.load(false);
+  assert.equal(byId.members.children[1].querySelector('.manage-btn'), null, 'admin must not manage co-owner');
+  assert.ok(byId.members.children[2].querySelector('.member-relink-btn'), 'admin can send device link for 0-device member');
+
+  // Verify updated "Lost every device?" wording in both Consumer HTML and Work theme.
+  const html = fs.readFileSync(new URL('../../portal/index.html', import.meta.url), 'utf8');
+  assert.match(html, /click Manage &rarr; Send device link to reconnect their account/);
+  doc.documentElement = { dataset: {} };
+  applyWorkTheme(doc);
+  assert.match(byId['herd-recovery'].textContent, /open Manage → Send device link to reconnect them/);
+});

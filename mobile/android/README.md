@@ -4,7 +4,7 @@ Native Kotlin + Jetpack Compose Android client backed by the shared Go core (`co
 
 ## Prerequisites
 
-- Go 1.27.4+
+- Go 1.27.5+
 - Android SDK (API 36), NDK 28 (`28.2.13676358`), CMake `3.22.1`, JDK 17 or 21
 
 ## Build & Test

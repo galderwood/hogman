@@ -89,7 +89,8 @@ export function createHerdSection({
     const needsLink = m.status === 'active' && personalDevices === 0;
     const devText = `${m.devices} device${m.devices === 1 ? '' : 's'}`;
     if (needsLink) {
-      rightCol.append(el(doc, 'span', 'small member-devices member-needs-link', `${devText} \u00b7 Needs link`));
+      const needsLabel = m.devices > 0 ? '0 personal \u00b7 Needs link' : `${devText} \u00b7 Needs link`;
+      rightCol.append(el(doc, 'span', 'small member-devices member-needs-link', needsLabel));
     } else {
       rightCol.append(el(doc, 'span', 'muted small member-devices', devText));
     }
@@ -436,7 +437,7 @@ export function createHerdSection({
           doneBtn.onclick = () => clearRelink();
           const metaParts = [];
           if (r && r.expires_at) metaParts.push(`Expires ${formatTimestamp(r.expires_at)}`);
-          if (r && r.revoked_previous > 0) metaParts.push('Replaced previous unused link.');
+          if (r && r.revoked_previous > 0) metaParts.push('Replaced previous unused link');
           const expSpan = el(doc, 'span', 'muted small relink-exp', metaParts.join(' \u00b7 '));
           copyRow.append(copyBtn, doneBtn, expSpan);
           info.append(copyRow);

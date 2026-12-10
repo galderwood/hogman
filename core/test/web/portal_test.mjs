@@ -2085,13 +2085,14 @@ test('I-111 createHerdSection shows Needs link + Send device link only for activ
   let me = { member: { id: 1, handle: 'owner' }, is_owner: true, is_admin: true, owners: 2 };
 
   const herdResp = {
-    total: 5,
+    total: 6,
     members: [
       { id: 1, handle: 'owner', role: 'owner', status: 'active', devices: 1, personal_devices: 1 },
       { id: 2, handle: 'coowner', role: 'owner', status: 'active', devices: 0, personal_devices: 0 },
       { id: 3, handle: 'zeromem', role: 'member', status: 'active', devices: 0, personal_devices: 0 },
       { id: 4, handle: 'activebot', role: 'member', status: 'active', devices: 1, personal_devices: 1 },
       { id: 5, handle: 'susp', role: 'member', status: 'suspended', devices: 0, personal_devices: 0 },
+      { id: 6, handle: 'srvonly', role: 'member', status: 'active', devices: 1, personal_devices: 0 },
     ],
   };
 
@@ -2126,11 +2127,12 @@ test('I-111 createHerdSection shows Needs link + Send device link only for activ
   });
 
   await herd.load(false);
-  const [ownerRow, coOwnerRow, zeroMemRow, activeRow, suspRow] = byId.members.children;
+  const [ownerRow, coOwnerRow, zeroMemRow, activeRow, suspRow, srvOnlyRow] = byId.members.children;
 
-  // Row badges: active 0-personal-device rows get "0 devices · Needs link"; others do not.
+  // Row badges: active 0-personal-device rows get "0 devices · Needs link" (or "0 personal · Needs link" if server-only); others do not.
   assert.equal(coOwnerRow.querySelector('.member-needs-link').textContent, '0 devices \u00b7 Needs link');
   assert.equal(zeroMemRow.querySelector('.member-needs-link').textContent, '0 devices \u00b7 Needs link');
+  assert.equal(srvOnlyRow.querySelector('.member-needs-link').textContent, '0 personal \u00b7 Needs link');
   assert.equal(ownerRow.querySelector('.member-needs-link'), null);
   assert.equal(activeRow.querySelector('.member-needs-link'), null);
   assert.equal(suspRow.querySelector('.member-needs-link'), null);
@@ -2138,6 +2140,7 @@ test('I-111 createHerdSection shows Needs link + Send device link only for activ
   // Send device link button ONLY present for active 0-personal-device targets.
   assert.ok(coOwnerRow.querySelector('.member-relink-btn'));
   assert.ok(zeroMemRow.querySelector('.member-relink-btn'));
+  assert.ok(srvOnlyRow.querySelector('.member-relink-btn'));
   assert.equal(activeRow.querySelector('.member-relink-btn'), null);
   assert.equal(suspRow.querySelector('.member-relink-btn'), null);
 

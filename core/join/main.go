@@ -72,7 +72,10 @@ func join(raw string, o options, u *ui.UI) error {
 	if err != nil {
 		return err
 	}
+	return joinParsed(l, o, client, u)
+}
 
+func joinParsed(l *link.Link, o options, client *http.Client, u *ui.UI) error {
 	u.Step("Checking the network at %s", l.Host)
 	checkSpin := u.Spin("Checking %s", l.Host)
 	n, err := penapi.FetchNetwork(client, l.Host)
@@ -81,14 +84,6 @@ func join(raw string, o options, u *ui.UI) error {
 		return err
 	}
 	u.Note("network: %s", n.Zone)
-
-	// Confirm the target pen and host interactively when joining with a pen code
-	// unless --yes is passed (or --dry-run, which makes no changes).
-	if l.IsPenCode && u.IsTerminal() && !o.yes && !o.dryRun {
-		if !u.Confirm("  Join " + n.Zone + " via " + l.Host + "?") {
-			return errorf("cancelled")
-		}
-	}
 
 	// One way in (D-11): the agent, which runs as this user and carries HTTPS to
 	// the pen's names and nothing else. Joining through this computer's

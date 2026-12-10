@@ -295,14 +295,15 @@ func (a *Agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		a.mu.Lock()
 		st := Status{
-			Zone:      a.Cfg.Zone,
-			Up:        a.up && !a.deleted,
-			Enrolled:  a.up && !a.deleted,
-			Deleted:   a.deleted,
-			Error:     a.err,
-			IPs:       a.ips,
-			Server:    a.server,
-			BinSHA256: a.BinSHA256,
+			Zone:       a.Cfg.Zone,
+			Up:         a.up && !a.deleted,
+			Enrolled:   a.up && !a.deleted,
+			Deleted:    a.deleted,
+			NeedsLogin: a.needsLogin && !a.deleted,
+			Error:      a.err,
+			IPs:        a.ips,
+			Server:     a.server,
+			BinSHA256:  a.BinSHA256,
 		}
 		if a.deleted {
 			st.State = "deleted"

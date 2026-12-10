@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -556,6 +558,42 @@ func TestAgentStatusSetsEnrolledOnLiveStatusOverride(t *testing.T) {
 	}
 	if st.Up || !st.Enrolled || st.NeedsLogin || st.Error != "not connected to pen" {
 		t.Fatalf("unexpected /status payload: %+v", st)
+	}
+}
+
+func TestAgentStartupFailureExposesNeedsLoginOnlyForDeviceRemoved(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	tok, err := state.WriteStatusToken(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &state.AgentConfig{Zone: "bobo.pens.example.com", DNSServer: "100.64.0.1"}
+	a := New(cfg, nil)
+	a.StatusToken = tok
+	srv := httptest.NewServer(a)
+	t.Cleanup(srv.Close)
+	cfg.ProxyAddr = strings.TrimPrefix(srv.URL, "http://")
+
+	// 1. Generic startup error must NOT set NeedsLogin (fail closed).
+	a.SetStartupFailure(errors.New("tsnet.Up: dial tcp: i/o timeout"))
+	st, detail := VerifyEndpointDetail(dir, cfg)
+	if st != EndpointDown || !detail.Verified || detail.NeedsLogin || detail.Deleted {
+		t.Fatalf("generic startup failure: got (%v, %+v), want EndpointDown Verified=true NeedsLogin=false", st, detail)
+	}
+
+	// 2. Startup ErrDeviceRemoved MUST expose NeedsLogin=true even though a.up == false.
+	a.SetStartupFailure(fmt.Errorf("wrapped: %w", mesh.ErrDeviceRemoved))
+	st, detail = VerifyEndpointDetail(dir, cfg)
+	if st != EndpointDown || !detail.Verified || !detail.NeedsLogin || detail.Deleted {
+		t.Fatalf("startup ErrDeviceRemoved: got (%v, %+v), want EndpointDown Verified=true NeedsLogin=true", st, detail)
+	}
+
+	// 3. MarkDeleted clears NeedsLogin and transitions to EndpointDeleted.
+	a.MarkDeleted(1796000000)
+	st, detail = VerifyEndpointDetail(dir, cfg)
+	if st != EndpointDeleted || !detail.Verified || detail.NeedsLogin || !detail.Deleted {
+		t.Fatalf("after MarkDeleted: got (%v, %+v), want EndpointDeleted Verified=true Deleted=true NeedsLogin=false", st, detail)
 	}
 }
 

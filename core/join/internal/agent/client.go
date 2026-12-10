@@ -118,7 +118,10 @@ func WaitUpWithProgress(ctx context.Context, c *state.AgentConfig, d time.Durati
 			}
 		}
 		if err == nil && (st.Deleted || strings.EqualFold(strings.TrimSpace(st.State), "deleted")) {
-			return nil, &JoinError{Msg: fmt.Sprintf("this pen was deleted — run 'hogman leave %s' to remove it from this computer", c.Zone)}
+			return nil, &JoinError{
+				Msg:     fmt.Sprintf("this pen was deleted — run 'hogman leave %s' to remove it from this computer", c.Zone),
+				Deleted: true,
+			}
 		}
 		if err == nil && st.Error != "" {
 			// Only abort immediately on a fatal startup error (!Enrolled, e.g.
@@ -127,7 +130,10 @@ func WaitUpWithProgress(ctx context.Context, c *state.AgentConfig, d time.Durati
 			// transient state while the registrar's Sync loop adds this device's
 			// IP to Headscale's ACL policy.
 			if !st.Enrolled || st.NeedsLogin {
-				return nil, &JoinError{Msg: fmt.Sprintf("could not join the pen: %s", st.Error)}
+				return nil, &JoinError{
+					Msg:        fmt.Sprintf("could not join the pen: %s", st.Error),
+					NeedsLogin: st.NeedsLogin,
+				}
 			}
 			lastStatusErr = st.Error
 		}

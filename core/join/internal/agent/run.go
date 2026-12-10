@@ -32,8 +32,13 @@ type Status struct {
 	BinSHA256  string   `json:"bin_sha256,omitempty"`
 }
 
-// JoinError marks a fatal startup or NeedsLogin error reported by a running agent.
-type JoinError struct{ Msg string }
+// JoinError marks a fatal startup, Deleted, or NeedsLogin error reported by a
+// running agent via its authenticated /status endpoint.
+type JoinError struct {
+	Msg        string
+	NeedsLogin bool
+	Deleted    bool
+}
 
 func (e *JoinError) Error() string { return e.Msg }
 
@@ -101,12 +106,7 @@ func Run(dir string) error {
 		defer cancel()
 		st, err := mesh.UpNode(ctx, node, authKey != "")
 		if err != nil {
-			a.mu.Lock()
-			if !a.deleted {
-				a.err = err.Error()
-			}
-			a.startupFailed = true
-			a.mu.Unlock()
+			a.SetStartupFailure(err)
 			logger.Error("could not join pen", "zone", c.Zone, "err", err)
 			a.NotifyControlFailure()
 			return

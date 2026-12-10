@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Registrar & client (`core/registrar`, `core/join`): standardize invalid-token `/hogman/v1/redeem` rejections on HTTP `403` `code: "invalid_token"` with plain, helpful guidance, and render tailored user-facing invalid-token messages in `hogman join`, `hogman share`, and mobile keyed strictly off user-supplied link/command syntax (`#i=`, `#d=`, `#s=`, `#c=`, `hogman share`, or bare `<pen>/<code>`).
 
 ### Fixed
+- Client (`core/join`): expose startup `NeedsLogin` rejections (`mesh.ErrDeviceRemoved`) on the agent's authenticated `/status` endpoint, honor both verified `EndpointDeleted` and `NeedsLogin` in `hogman leave` (cleaning up locally without `--force` while keeping the sole-owner guard for transient offline/unreachable states), and automatically re-enroll with a user-supplied join link when starting an existing pen fails with verified `NeedsLogin` or `Deleted`.
 - Registrar (`core/registrar`): return uniform `invalidToken()` (HTTP `403` `code: "invalid_token"` with `InvalidToken: true`) for expired, redeemed, or revoked invites instead of leaking invite state (`"invite expired"` / `"invite redeemed"` / `"invite revoked"`) and bypassing the `/hogman/v1/redeem` brute-force fail limiter; also check invite minter and pen-code creator active status before `purpose` / `handle_required` checks so suspended-issuer codes never leak existence or type.
 
 ## [2026.12.05-c25566e] - 2026-12-05

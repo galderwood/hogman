@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -52,6 +53,7 @@ type Agent struct {
 	up                bool
 	deleted           bool
 	deletedSince      int64
+	needsLogin        bool
 	startupFailed     bool
 	err               string
 	ips               []string
@@ -189,5 +191,24 @@ func (a *Agent) SetReady(up bool, ips []string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.up = up
+	if up {
+		a.needsLogin = false
+		a.err = ""
+	}
 	a.ips = append([]string(nil), ips...)
+}
+
+// SetStartupFailure records a mesh startup error and latches NeedsLogin only
+// when the control plane explicitly returned mesh.ErrDeviceRemoved.
+func (a *Agent) SetStartupFailure(err error) {
+	if err == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.deleted {
+		a.err = err.Error()
+		a.needsLogin = errors.Is(err, mesh.ErrDeviceRemoved)
+	}
+	a.startupFailed = true
 }

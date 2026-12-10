@@ -27,6 +27,7 @@ const (
 	leaveRiskNone leaveRisk = iota
 	leaveRiskSoleOwnerLastDevice
 	leaveRiskDeleted
+	leaveRiskRevoked
 	leaveRiskSleeping
 	leaveRiskUnknown
 )
@@ -89,7 +90,11 @@ type leaveTarget struct {
 	// deleted: confirmed permanently deleted via 410 {"state":"deleted"} over
 	// pinned TLS; removes local connection, shares, and services without
 	// contacting the gone server.
-	deleted   bool
+	deleted bool
+	// revoked: verified running agent explicitly reported NeedsLogin (this
+	// device is already removed/unauthorized on the pen); skips self-delete
+	// and Logout for the personal device without requiring --force.
+	revoked   bool
 	quietDone bool
 }
 
@@ -205,6 +210,8 @@ func (r *leaveRunner) leaveCmd(args []string, o options) error {
 		}
 		if risk == leaveRiskDeleted {
 			t.deleted = true
+		} else if risk == leaveRiskRevoked {
+			t.revoked = true
 		}
 		if err := r.leaveOne(t); err != nil {
 			return err
@@ -300,6 +307,8 @@ func (r *leaveRunner) planLeave(local []leaveTarget, o options) (go_ []leaveTarg
 		}
 		if risk == leaveRiskDeleted {
 			t.deleted = true
+		} else if risk == leaveRiskRevoked {
+			t.revoked = true
 		}
 		go_ = append(go_, t)
 	}
@@ -360,7 +369,7 @@ func (r *leaveRunner) checkCanLeaveWithRisk(t leaveTarget, o options) (leaveRisk
 	checkSpin.Stop()
 	var warning string
 	switch risk {
-	case leaveRiskNone, leaveRiskDeleted:
+	case leaveRiskNone, leaveRiskDeleted, leaveRiskRevoked:
 		return risk, nil
 	case leaveRiskSoleOwnerLastDevice:
 		warning = fmt.Sprintf(
@@ -416,8 +425,13 @@ func (r *leaveRunner) checkCanLeaveWithRisk(t leaveTarget, o options) (leaveRisk
 }
 
 func (r *leaveRunner) defaultAssessLeaveRisk(cfg *state.AgentConfig, controlCA string) leaveRisk {
-	if st, d := agent.VerifyEndpointDetail(filepath.Join(r.cfgBase(), cfg.Zone), cfg); st == agent.EndpointDown && d.Verified && d.NeedsLogin {
-		return leaveRiskNone
+	if st, d := agent.VerifyEndpointDetail(filepath.Join(r.cfgBase(), cfg.Zone), cfg); d.Verified {
+		if st == agent.EndpointDeleted && d.Deleted {
+			return leaveRiskDeleted
+		}
+		if st == agent.EndpointDown && d.NeedsLogin {
+			return leaveRiskRevoked
+		}
 	}
 	if c, err := penapi.PenClient(cfg); err == nil {
 		var me penapi.MeView
@@ -470,6 +484,8 @@ func zoneList(ts []leaveTarget) string {
 func (r *leaveRunner) leaveOneTarget(t leaveTarget) error {
 	if t.deleted {
 		r.ui.Step("%s was deleted — removing its local connection, shares, and login services…", t.zone)
+	} else if t.revoked {
+		r.ui.Step("%s no longer recognizes this computer — removing its local connection and settings…", t.zone)
 	} else {
 		r.ui.Step("Leaving %s", t.zone)
 	}
@@ -491,7 +507,7 @@ func (r *leaveRunner) leaveOneTarget(t leaveTarget) error {
 		}
 	}
 	if t.cfg != nil {
-		gone := t.deleted
+		gone := t.deleted || t.revoked
 		if !gone {
 			gone = removeOwnDevice(t.zone, r.ui)
 		}
@@ -517,7 +533,7 @@ func (r *leaveRunner) leaveOneTarget(t leaveTarget) error {
 	_ = os.Remove(filepath.Join(r.shBase(), t.zone))
 	leaveSpin.Stop()
 	if !t.quietDone {
-		if t.deleted {
+		if t.deleted || t.revoked {
 			r.ui.Say("\n✓ Removed %s from this computer.", t.zone)
 		} else {
 			r.ui.Say("\n✓ Left %s.", t.zone)

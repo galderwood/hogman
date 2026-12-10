@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
@@ -463,6 +464,103 @@ func TestLeaveDeletedSleepingAndUnreachableViaProbe(t *testing.T) {
 	}
 	if len(*left) != 0 {
 		t.Fatalf("404 without --force unexpectedly left: %+v", *left)
+	}
+}
+
+func TestLeaveVerifiedRevokedAndDeletedAgentBypassForce(t *testing.T) {
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, "hogman")
+	shDir := filepath.Join(home, "hogman-shares")
+	_ = os.MkdirAll(shDir, 0o700)
+
+	// Recreated pen's gate returns HTTP 200 OK (not 410), so only the running
+	// agent's authenticated /status endpoint distinguishes revoked/deleted from
+	// a transient outage.
+	liveGate := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"zone":"recreated.pens.example.test"}`))
+	}))
+	t.Cleanup(liveGate.Close)
+	liveGateCA := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: liveGate.Certificate().Raw}))
+
+	writeAgent := func(name string, st agent.Status) {
+		t.Helper()
+		zone := name + ".pens.example.test"
+		dir := filepath.Join(cfgDir, zone)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		tok, err := state.WriteStatusToken(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Zone = zone
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			nonce := strings.TrimSpace(r.Header.Get("X-Hogman-Challenge"))
+			if nonce != "" {
+				w.Header().Set("X-Hogman-Proof", state.ComputeStatusProof(tok, nonce, zone))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(st)
+		}))
+		t.Cleanup(srv.Close)
+		cfg := &state.AgentConfig{
+			Zone:        zone,
+			LoginServer: liveGate.URL,
+			ProxyAddr:   strings.TrimPrefix(srv.URL, "http://"),
+			ControlCA:   liveGateCA,
+		}
+		if err := cfg.Save(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeAgent("revoked", agent.Status{Up: false, NeedsLogin: true, Error: "device is no longer authorized on this pen (NeedsLogin)"})
+	writeAgent("latched-del", agent.Status{Up: false, Deleted: true, State: "deleted", Error: "pen was deleted"})
+	writeAgent("transient", agent.Status{Up: false, NeedsLogin: false, Error: "dial tcp: i/o timeout"})
+
+	mkRunner := func() (*leaveRunner, *[]leaveTarget) {
+		var left []leaveTarget
+		r := &leaveRunner{
+			ui:         &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}, IsTerminalFn: func() bool { return false }},
+			configBase: func() string { return cfgDir },
+			sharesBase: func() string { return shDir },
+			probePenStatus: func(loginServer, caFile, caPEM string) penapi.PenStatus {
+				return penapi.ProbePenStatus(loginServer, caFile, caPEM, 2*time.Second)
+			},
+			leaveOne:        func(lt leaveTarget) error { left = append(left, lt); return nil },
+			sweepStaleProxy: func() {},
+			onTailscaleApp:  func(string) bool { return false },
+		}
+		return r, &left
+	}
+
+	// 1. Verified NeedsLogin (device revoked / recreated pen) leaves cleanly WITHOUT --force.
+	r, left := mkRunner()
+	if err := r.leaveCmd([]string{"revoked.pens.example.test"}, options{}); err != nil {
+		t.Fatalf("leave revoked pen without --force failed: %v", err)
+	}
+	if len(*left) != 1 || !(*left)[0].revoked || (*left)[0].deleted {
+		t.Fatalf("revoked leave target = %+v, want revoked=true deleted=false", *left)
+	}
+
+	// 2. Verified EndpointDeleted leaves cleanly WITHOUT --force even if gate now serves 200 OK.
+	r, left = mkRunner()
+	if err := r.leaveCmd([]string{"latched-del.pens.example.test"}, options{}); err != nil {
+		t.Fatalf("leave latched-deleted pen without --force failed: %v", err)
+	}
+	if len(*left) != 1 || !(*left)[0].deleted || (*left)[0].revoked {
+		t.Fatalf("latched-deleted leave target = %+v, want deleted=true revoked=false", *left)
+	}
+
+	// 3. Generic transient startup error (NeedsLogin=false) STILL fails closed and demands --force.
+	r, left = mkRunner()
+	err := r.leaveCmd([]string{"transient.pens.example.test"}, options{})
+	if err == nil || !strings.Contains(err.Error(), "leave --force transient.pens.example.test") {
+		t.Fatalf("transient down pen without --force: err = %v, want --force refusal", err)
+	}
+	if len(*left) != 0 {
+		t.Fatalf("transient down pen unexpectedly left: %+v", *left)
 	}
 }
 

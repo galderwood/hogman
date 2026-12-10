@@ -224,6 +224,7 @@ export function initPortal({
   const handleKeyCancelled = async id => {
     deviceAdder.notifyKeyCancelled(id);
     hostBuilderSection.notifyKeyCancelled(id);
+    herdSection.notifyKeyCancelled(id);
     await refreshPendingViews();
   };
 
@@ -378,11 +379,13 @@ export function initPortal({
   const herdSection = createHerdSection({
     doc,
     api,
+    clipboard,
     pressTwice,
     getMe: () => me,
     getIsWork: () => isWork,
     onOverviewChanged: refreshOverview,
     onAuditChanged: () => auditSection.load().catch(() => {}),
+    onPendingKeysChanged: () => devicesSection.loadPendingKeys().catch(() => {}),
     onPenCodeChanged: () => penCodeSection.load().catch(() => {}),
     onOwnersChanged: () => refreshMeAndDelete().catch(() => {}),
     onAfterKick: () => {

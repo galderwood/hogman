@@ -1,4 +1,4 @@
-import { el, showErrorIn } from './dom.js';
+import { copyToClipboard, el, formatTimestamp, setQR, showErrorIn } from './dom.js';
 
 export const HERD_SEARCH_MIN_MEMBERS = 10;
 
@@ -11,11 +11,13 @@ const ROLE_OPTIONS = Object.freeze([
 export function createHerdSection({
   doc,
   api,
+  clipboard = null,
   getMe,
   getIsWork,
   onAfterKick,
   onAuditChanged,
   onOverviewChanged,
+  onPendingKeysChanged = null,
   onPenCodeChanged = null,
   onOwnersChanged = null,
   setTimerFn = (fn, ms) => setTimeout(fn, ms),
@@ -24,6 +26,7 @@ export function createHerdSection({
   const $ = id => doc.getElementById(id);
   const herd = { q: '', offset: 0, total: 0, unfilteredTotal: null, seq: 0 };
   const closeDrawerByRow = new WeakMap();
+  const clearRelinkByKeyId = new Map();
 
   function updateSearchVisibility() {
     const form = $('herd-form');
@@ -82,7 +85,14 @@ export function createHerdSection({
     }
 
     const rightCol = el(doc, 'div', 'member-right');
-    rightCol.append(el(doc, 'span', 'muted small member-devices', `${m.devices} device${m.devices === 1 ? '' : 's'}`));
+    const personalDevices = typeof m.personal_devices === 'number' ? m.personal_devices : m.devices;
+    const needsLink = m.status === 'active' && personalDevices === 0;
+    const devText = `${m.devices} device${m.devices === 1 ? '' : 's'}`;
+    if (needsLink) {
+      rightCol.append(el(doc, 'span', 'small member-devices member-needs-link', `${devText} \u00b7 Needs link`));
+    } else {
+      rightCol.append(el(doc, 'span', 'muted small member-devices', devText));
+    }
     main.append(idCol, rightCol);
     li.append(main);
 
@@ -101,8 +111,25 @@ export function createHerdSection({
     confirmBox.setAttribute('role', 'region');
     confirmBox.setAttribute('aria-live', 'polite');
 
+    const relinkBox = el(doc, 'div', 'drawer-relink link-reveal');
+    relinkBox.hidden = true;
+    relinkBox.setAttribute('role', 'region');
+    relinkBox.setAttribute('aria-live', 'polite');
+
     let pendingTrigger = null;
     let busy = false;
+    let activeRelinkKeyId = null;
+
+    const clearRelink = () => {
+      if (activeRelinkKeyId != null) {
+        if (clearRelinkByKeyId.get(activeRelinkKeyId) === clearRelink) {
+          clearRelinkByKeyId.delete(activeRelinkKeyId);
+        }
+        activeRelinkKeyId = null;
+      }
+      relinkBox.hidden = true;
+      relinkBox.replaceChildren();
+    };
 
     const clearConfirm = ({ restoreFocus = false } = {}) => {
       const prev = pendingTrigger;
@@ -117,6 +144,7 @@ export function createHerdSection({
     };
 
     const redraw = () => {
+      clearRelink();
       const hadFocus = Boolean(
         doc.activeElement && typeof li.contains === 'function' && li.contains(doc.activeElement),
       );
@@ -368,13 +396,96 @@ export function createHerdSection({
     };
     accessGroup.append(kickBtn);
 
-    drawer.append(accessGroup, confirmBox);
+    if (needsLink) {
+      const deviceGroup = el(doc, 'div', 'drawer-group drawer-device');
+      deviceGroup.append(el(doc, 'span', 'drawer-label', 'Device'));
+      const relinkBtn = el(doc, 'button', 'link member-relink-btn', 'Send device link');
+      relinkBtn.type = 'button';
+
+      const mintDeviceLink = async () => {
+        relinkBtn.disabled = true;
+        $('herd-err').hidden = true;
+        try {
+          const r = await api('POST', `/admin/members/${encodeURIComponent(m.handle)}/device-link`, {});
+          clearConfirm();
+          clearRelink();
+          if (r && r.id != null) {
+            activeRelinkKeyId = r.id;
+            clearRelinkByKeyId.set(r.id, clearRelink);
+          }
+
+          const qrWrap = el(doc, 'div', 'qr');
+          const qrImg = el(doc, 'img', 'relink-qr');
+          qrImg.setAttribute('alt', `QR code for ${m.handle} device link`);
+          setQR(qrImg, r && r.join_qr_svg, true);
+
+          const info = el(doc, 'div', 'info');
+          const hintText = isWork
+            ? `Single-use reconnect link for ${m.handle} \u2014 expires in 1 hour. Deliver directly to the user; never post in shared channels or logs.`
+            : `Single-use link for ${m.handle} \u2014 expires in 1 hour. Send it directly to them (never post publicly). Cancels automatically once used.`;
+          info.append(el(doc, 'p', 'relink-hint', hintText));
+          const linkBox = el(doc, 'div', 'linkbox relink-url', (r && r.join_link) || '');
+          info.append(linkBox);
+
+          const copyRow = el(doc, 'p', 'copy-row');
+          const copyBtn = el(doc, 'button', 'relink-copy', 'Copy link');
+          copyBtn.type = 'button';
+          copyBtn.onclick = () => copyToClipboard((r && r.join_link) || '', copyBtn, clipboard);
+          const doneBtn = el(doc, 'button', 'link relink-done', 'Done');
+          doneBtn.type = 'button';
+          doneBtn.onclick = () => clearRelink();
+          const metaParts = [];
+          if (r && r.expires_at) metaParts.push(`Expires ${formatTimestamp(r.expires_at)}`);
+          if (r && r.revoked_previous > 0) metaParts.push('Replaced previous unused link.');
+          const expSpan = el(doc, 'span', 'muted small relink-exp', metaParts.join(' \u00b7 '));
+          copyRow.append(copyBtn, doneBtn, expSpan);
+          info.append(copyRow);
+
+          qrWrap.append(qrImg, info);
+          relinkBox.replaceChildren(qrWrap);
+          relinkBox.hidden = false;
+
+          onAuditChanged();
+          if (onPendingKeysChanged) onPendingKeysChanged();
+        } finally {
+          busy = false;
+          relinkBtn.disabled = false;
+        }
+      };
+
+      relinkBtn.onclick = async () => {
+        if (busy) return;
+        if (m.role === 'owner' || m.role === 'admin') {
+          const roleLabel = m.role === 'owner' ? 'Owner' : 'Admin';
+          openConfirm({
+            trigger: relinkBtn,
+            message: `Create a 1-hour device link for ${m.handle} (${roleLabel})? Anyone with this link joins as ${m.handle}.`,
+            confirmLabel: 'Confirm',
+            danger: false,
+            run: mintDeviceLink,
+          });
+          return;
+        }
+        clearConfirm();
+        busy = true;
+        try {
+          await mintDeviceLink();
+        } catch (e) {
+          showErrorIn(doc, 'herd-err', e);
+        }
+      };
+      deviceGroup.append(relinkBtn);
+      drawer.append(deviceGroup);
+    }
+
+    drawer.append(accessGroup, confirmBox, relinkBox);
 
     const toggle = el(doc, 'button', 'link manage-btn', 'Manage');
     toggle.type = 'button';
     toggle.setAttribute('aria-expanded', 'false');
     const closeThisDrawer = () => {
       clearConfirm();
+      clearRelink();
       if (!drawer.hidden) {
         drawer.hidden = true;
         toggle.setAttribute('aria-expanded', 'false');
@@ -407,7 +518,10 @@ export function createHerdSection({
     if (seq !== herd.seq) return;
     const members = Array.isArray(r && r.members) ? r.members : [];
     const total = typeof (r && r.total) === 'number' ? r.total : members.length;
-    if (!more) $('members').replaceChildren();
+    if (!more) {
+      clearRelinkByKeyId.clear();
+      $('members').replaceChildren();
+    }
     for (const m of members) $('members').append(memberRow(m));
     herd.total = total;
     if (!herd.q) herd.unfilteredTotal = total;
@@ -441,5 +555,10 @@ export function createHerdSection({
   $('herd-form').onsubmit = ev => ev.preventDefault();
   $('herd-more').onclick = () => load(true).catch(e => showErrorIn(doc, 'herd-err', e));
 
-  return { load, updateSoloOwner, getState: () => herd, destroy };
+  const notifyKeyCancelled = id => {
+    const fn = clearRelinkByKeyId.get(id);
+    if (fn) fn();
+  };
+
+  return { load, updateSoloOwner, notifyKeyCancelled, getState: () => herd, destroy };
 }

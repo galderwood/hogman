@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Portal (`core/portal`): show `0 devices · Needs link` for active members with zero personal devices, add **Manage → Send device link** (`POST /api/admin/members/{handle}/device-link`, with inline Confirm/Cancel for Owner/Admin targets, QR + one-time link reveal, and DOM wipe on drawer close or cancel), add the `device link redeemed` activity label, and update the "Lost every device?" help text for both Consumer and Work themes.
+
 ### Changed
 - Client (`core/join`): remove the redundant interactive `[y/N]` confirmation prompt from `hogman join` when joining with pen codes or bare `<pen>/<code>` shorthands (the command still prints `network: <zone>` and checks the gate over pinned TLS before redeeming).
 - Registrar & client (`core/registrar`, `core/join`): standardize invalid-token `/hogman/v1/redeem` rejections on HTTP `403` `code: "invalid_token"` with plain, helpful guidance, and render tailored user-facing invalid-token messages in `hogman join`, `hogman share`, and mobile keyed strictly off user-supplied link/command syntax (`#i=`, `#d=`, `#s=`, `#c=`, `hogman share`, or bare `<pen>/<code>`).

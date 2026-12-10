@@ -19,6 +19,7 @@ const AUDIT_ACTION_LABELS = Object.assign(Object.create(null), {
   'pen_code.brute_force_alert': 'failed pen-code burst',
   'device.key': 'device link created',
   'device.key_revoke': 'device link cancelled',
+  'device_code.redeem': 'device link redeemed',
   'device.join': 'device joined',
   'device.remove': 'device removed',
   'device.gone': 'device left',

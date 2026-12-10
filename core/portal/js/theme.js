@@ -62,7 +62,7 @@ export function applyWorkTheme(doc) {
 
   if ($('herd-title')) $('herd-title').textContent = 'Members';
   if ($('herd-recovery')) {
-    $('herd-recovery').textContent = 'There is no account recovery. Issue a new invite, restore their role, then remove the old account.';
+    $('herd-recovery').textContent = 'If a member has 0 devices, open Manage \u2192 Send device link to reconnect them (remove any lost device from Devices first). If every owner loses all devices, there is no account recovery \u2014 always maintain at least two owners.';
   }
 
   if ($('host-title')) $('host-title').textContent = 'Share an app or bridge';

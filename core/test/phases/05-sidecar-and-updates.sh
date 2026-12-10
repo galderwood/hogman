@@ -217,7 +217,7 @@ else
   docker run --rm -v "$REPO/core:/src:ro" -v "$WORK/ver-bins:/out" -w /src \
     -v hogman-gomod:/go/pkg/mod -v hogman-gocache:/root/.cache/go-build \
     -e CGO_ENABLED=0 -e GOOS=linux -e GOARCH="$DAVE_GOARCH" -e GOFLAGS="-buildvcs=false -tags=$JOIN_TS_TAGS" \
-    golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 sh -c '
+    golang:1.27-alpine@sha256:cf2fc05a29c7c40e7e14c6528ed5ca016d2b82daa1104c8004d9679589c7ed4d sh -c '
       set -e
       go build -trimpath -ldflags="-s -w -X main.version=2025.01.01-aaaaaaa" -o /out/hogman-old ./join
       go build -trimpath -ldflags="-s -w -X main.version=2099.01.01-bbbbbbb" -o /out/hogman-new ./join

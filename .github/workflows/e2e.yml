@@ -25,6 +25,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       code: ${{ steps.f.outputs.code }}
+      run_zsh: ${{ steps.f.outputs.run_zsh }}
+      run_awk: ${{ steps.f.outputs.run_awk }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,21 +41,42 @@ jobs:
           TIP: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           code=true
+          run_zsh=true
+          run_awk=true
           # Three dots: what changed on the branch since it left BASE.
           # docs/sealed-server.md embeds the compose YAML verified by pen-sidecar.
-          if [ -n "$BASE" ] && files="$(git diff --name-only "$BASE...$TIP" 2>/dev/null)"; then
+          if [ -n "$BASE" ] && files="$(git diff --name-only "$BASE...$TIP" 2>/dev/null)" && [ -n "$files" ]; then
             if ! grep -qvE '^docs/|\.md$' <<<"$files" && ! grep -qx 'docs/sealed-server.md' <<<"$files"; then
               code=false
             fi
+            run_zsh=false
+            run_awk=false
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              case "$f" in
+                README.md|core/join-page/*|core/test/zsh-commands.sh|.github/workflows/e2e.yml)
+                  run_zsh=true
+                  ;;
+              esac
+              case "$f" in
+                core/join-page/start.sh|core/test/start-sh-awk.sh|.github/workflows/e2e.yml)
+                  run_awk=true
+                  ;;
+              esac
+            done <<<"$files"
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "code changed: $code"
+          echo "run_zsh=$run_zsh" >> "$GITHUB_OUTPUT"
+          echo "run_awk=$run_awk" >> "$GITHUB_OUTPUT"
+          echo "code changed: $code (run_zsh=$run_zsh run_awk=$run_awk)"
 
   # Lightweight checks that must run on EVERY PR (including docs-only PRs,
-  # since zsh-commands.sh validates README.md and changelog-fold.sh validates
-  # changelog.d/*.md).
+  # since changelog-fold.sh validates changelog.d/*.md). Skips apt-get installs
+  # for zsh / portable awk unless README.md, join-page, or those test scripts
+  # changed, keeping pure docs PRs fast.
   quick-checks:
     name: quick checks (zsh, changelog, browser-ext)
+    needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -61,6 +84,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Commands shown to users run under zsh
+        if: needs.changes.outputs.run_zsh != 'false'
         # macOS Terminal uses zsh, where an unquoted word starting with "="
         # (like --proto =https) is replaced by a program path and fails with
         # "zsh: https not found". Run the join page's and README's commands
@@ -69,6 +93,7 @@ jobs:
           command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh >/dev/null; }
           core/test/zsh-commands.sh
       - name: start.sh SHA256SUMS parser works across portable awk implementations
+        if: needs.changes.outputs.run_awk != 'false'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq mawk gawk original-awk busybox-static >/dev/null

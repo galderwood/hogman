@@ -578,21 +578,28 @@ jobs:
         run: core/test/sidecar-check.sh
 
   # Required status check on main (keeps the exact existing check name while
-  # running the three pen suites above in parallel). Skips on draft and
-  # docs-only PRs, and fails closed if changes or any pen suite fails.
+  # running the three pen suites above in parallel). On draft PRs, exits 1
+  # immediately (no checkout) so a draft head cannot be merged as "skipped=pass"
+  # during the ready_for_review race window (D-78). Skips on ready docs-only
+  # PRs, and fails closed if changes or any pen suite fails.
   pen:
     name: pen (core/test/run.sh)
     needs: [changes, pen-core, pen-acme, pen-sidecar]
-    if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    if: ${{ always() && !cancelled() && ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) || needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Verify all pen suites passed
         env:
+          IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
           CHANGES: ${{ needs.changes.result }}
           CORE: ${{ needs.pen-core.result }}
           ACME: ${{ needs.pen-acme.result }}
           SIDECAR: ${{ needs.pen-sidecar.result }}
         run: |
+          if [ "$IS_DRAFT" = "true" ]; then
+            echo "draft: CI not run (mark PR ready for review to run required checks)" >&2
+            exit 1
+          fi
           echo "changes=$CHANGES pen-core=$CORE pen-acme=$ACME pen-sidecar=$SIDECAR"
           [ "$CHANGES" = "success" ] && [ "$CORE" = "success" ] && [ "$ACME" = "success" ] && [ "$SIDECAR" = "success" ]

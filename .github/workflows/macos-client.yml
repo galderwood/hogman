@@ -8,19 +8,8 @@ on:
   schedule:
     - cron: "23 8 * * *"
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "core/go.mod"
-      - "core/go.sum"
-      - "core/build-tags-allowlist.txt"
-      - "core/internal/**"
-      - "core/join/**"
-      - "core/join-page/**"
-      - "core/test/macos-client.sh"
-      - "core/test/zsh-commands.sh"
-      - ".github/workflows/macos-client.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "core/go.mod"
       - "core/go.sum"
@@ -42,6 +31,7 @@ permissions:
 jobs:
   macos-client:
     name: macOS client (Darwin go test, zsh start.sh, plutil, lsof)
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: macos-latest
     timeout-minutes: 20
     steps:

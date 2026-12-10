@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -193,15 +194,79 @@ func TestRedeemWithHandleNetworkFullDoesNotLoopAndHandleTakenHintsAddDevice(t *t
 		}
 	})
 
-	t.Run("pen code interactive confirm aborts when user declines", func(t *testing.T) {
-		var out bytes.Buffer
-		u := &ui.UI{In: strings.NewReader("n\n"), Out: &out, Err: &out}
-		if u.Confirm("  Join bobo.pens.hogman.test via bobo.gate.hogman.test?") {
-			t.Fatal("expected Confirm to return false on 'n'")
+	t.Run("pen code join proceeds without interactive y/N confirmation", func(t *testing.T) {
+		cfgHome := t.TempDir()
+		t.Setenv("HOME", cfgHome)
+		t.Setenv("XDG_CONFIG_HOME", cfgHome)
+		t.Setenv("APPDATA", cfgHome)
+		t.Setenv("LOCALAPPDATA", cfgHome)
+
+		netPayload, err := json.Marshal(map[string]any{
+			"zone":         "bobo.pens.example.com",
+			"login_server": "https://bobo.gate.example.com",
+			"cert_mode":    "public",
+			"portal":       "https://home.bobo.pens.example.com",
+			"dns_server":   "100.64.0.1",
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		uYes := &ui.UI{In: strings.NewReader("y\n"), Out: &out, Err: &out}
-		if !uYes.Confirm("  Join bobo.pens.hogman.test via bobo.gate.hogman.test?") {
-			t.Fatal("expected Confirm to return true on 'y'")
+
+		for _, tc := range []struct {
+			name string
+			raw  string
+		}{
+			{name: "bare pen code", raw: "bobo/k7m4-p9x2-q3w8"},
+			{name: "pen code URL", raw: "https://bobo.gate.example.com/join#c=k7m4-p9x2-q3w8"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var redeemCalls atomic.Int32
+				client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.String() {
+					case "https://bobo.gate.example.com/hogman/v1/network":
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(bytes.NewReader(netPayload)),
+							Header:     http.Header{"Content-Type": {"application/json"}},
+						}, nil
+					case "https://bobo.gate.example.com/hogman/v1/redeem":
+						redeemCalls.Add(1)
+						return &http.Response{
+							StatusCode: http.StatusConflict,
+							Body:       io.NopCloser(strings.NewReader(`{"error":"this network cannot accept new members right now","code":"network_full"}`)),
+							Header:     http.Header{"Content-Type": {"application/json"}},
+						}, nil
+					default:
+						return &http.Response{
+							StatusCode: http.StatusNotFound,
+							Body:       io.NopCloser(strings.NewReader("")),
+							Header:     make(http.Header),
+						}, nil
+					}
+				})}
+
+				l, err := link.ParseWithGateDomain(tc.raw, "gate.example.com")
+				if err != nil {
+					t.Fatalf("ParseWithGateDomain(%q): %v", tc.raw, err)
+				}
+				var out bytes.Buffer
+				u := &ui.UI{
+					In:           strings.NewReader("n\n"),
+					Out:          &out,
+					Err:          &out,
+					IsTerminalFn: func() bool { return true },
+				}
+				err = joinParsed(l, options{handle: "alice"}, client, u)
+				if err == nil || !strings.Contains(err.Error(), "cannot accept new members") {
+					t.Fatalf("joinParsed(%q) err = %v, want network_full after proceeding directly to redeem", tc.raw, err)
+				}
+				if redeemCalls.Load() != 1 {
+					t.Fatalf("redeemCalls = %d, want 1", redeemCalls.Load())
+				}
+				if strings.Contains(out.String(), "[y/N]") || strings.Contains(out.String(), "Join bobo.pens.example.com via") {
+					t.Fatalf("unexpected interactive join confirmation prompt in output:\n%s", out.String())
+				}
+			})
 		}
 	})
 }

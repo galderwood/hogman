@@ -36,6 +36,7 @@ func (a *Agent) MarkDeleted(since int64) {
 		a.deletedSince = since
 	}
 	a.up = false
+	a.needsLogin = false
 	a.ips = nil
 	a.err = "pen was deleted"
 	a.mu.Unlock()

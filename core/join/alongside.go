@@ -44,8 +44,9 @@ func startAgent(dir string, c *state.AgentConfig, o options, u *ui.UI) error {
 
 // existingPenNeedsReenroll reports whether an already-configured pen's running
 // agent explicitly proves (via verified status.token HMAC) that the control
-// plane rejected this device (NeedsLogin). Unspent authkeys from an interrupted
-// join are NOT treated as stale so we retry them without burning a fresh invite.
+// plane rejected this device (NeedsLogin) or confirmed the prior pen deleted
+// (410 tombstone). Unspent authkeys from an interrupted join are NOT treated as
+// stale so we retry them without burning a fresh invite.
 func existingPenNeedsReenroll(dir string, cfg *state.AgentConfig) bool {
 	if cfg == nil {
 		return false
@@ -53,10 +54,29 @@ func existingPenNeedsReenroll(dir string, cfg *state.AgentConfig) bool {
 	if _, err := os.Stat(filepath.Join(dir, "authkey")); err == nil {
 		return false
 	}
-	if st, detail := agent.VerifyEndpointDetail(dir, cfg); st == agent.EndpointDown && detail.Verified && detail.NeedsLogin {
-		return true
+	if st, detail := agent.VerifyEndpointDetail(dir, cfg); detail.Verified {
+		if st == agent.EndpointDown && detail.NeedsLogin {
+			return true
+		}
+		if st == agent.EndpointDeleted && detail.Deleted {
+			return true
+		}
 	}
 	return false
+}
+
+// shouldReenrollAfterStartError reports whether starting an already-enrolled
+// pen failed with a verified NeedsLogin or Deleted rejection while the caller
+// supplied a fresh invite/device key that has not yet been redeemed.
+func shouldReenrollAfterStartError(freshJoin, reenroll bool, dir string, l *link.Link, err error) bool {
+	if freshJoin || reenroll || err == nil || l == nil || (l.InviteToken == "" && l.DeviceKey == "") {
+		return false
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "authkey")); statErr == nil {
+		return false
+	}
+	var aje *agent.JoinError
+	return errors.As(err, &aje) && (aje.NeedsLogin || aje.Deleted)
 }
 
 // reenrollExistingPen acquires the new authkey BEFORE touching existing local
@@ -251,23 +271,39 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 	ctx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
 
-	u.Step("Starting the pen connection as %q", cfg.Hostname)
-	startSpin := u.Spin("Starting background agent")
-	if err := startAgent(dir, cfg, o, u); err != nil {
-		startSpin.Stop()
-		return err
-	}
-	startSpin.Update("Connecting to %s", n.Zone)
-	st, err := agent.WaitUpWithProgress(ctx, cfg, 90*time.Second, func(s *agent.Status) {
-		if s == nil {
-			startSpin.Update("Waiting for background agent")
-		} else if s.Enrolled {
-			startSpin.Update("Waiting for %s network", n.Zone)
-		} else {
-			startSpin.Update("Connecting to %s", n.Zone)
+	startAndWait := func() (*agent.Status, error) {
+		u.Step("Starting the pen connection as %q", cfg.Hostname)
+		startSpin := u.Spin("Starting background agent")
+		if err := startAgent(dir, cfg, o, u); err != nil {
+			startSpin.Stop()
+			return nil, err
 		}
-	})
-	startSpin.Stop()
+		startSpin.Update("Connecting to %s", n.Zone)
+		st, err := agent.WaitUpWithProgress(ctx, cfg, 90*time.Second, func(s *agent.Status) {
+			if s == nil {
+				startSpin.Update("Waiting for background agent")
+			} else if s.Enrolled {
+				startSpin.Update("Waiting for %s network", n.Zone)
+			} else {
+				startSpin.Update("Connecting to %s", n.Zone)
+			}
+		})
+		startSpin.Stop()
+		return st, err
+	}
+
+	st, err := startAndWait()
+	if err != nil && shouldReenrollAfterStartError(freshJoin, reenroll, dir, l, err) {
+		u.Step("Previous %s setup needs a fresh login; re-enrolling with the new link", n.Zone)
+		var rerr error
+		cfg, handle, rerr = reenrollExistingPen(dir, existing, n, hostname, o, acquireKey, platform.StopAgent)
+		if rerr != nil {
+			return rerr
+		}
+		freshJoin = true
+		reenroll = true
+		st, err = startAndWait()
+	}
 	if err != nil {
 		if shouldRollbackFreshJoin(freshJoin, dir, err) {
 			leaveAlongside(n.Zone, false, u)

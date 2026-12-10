@@ -80,7 +80,7 @@ func TestWaitUpSurvivesTransientACLSyncWindow(t *testing.T) {
 func TestWaitUpFailsFastOnStartupErrorAndReportsTransientTimeout(t *testing.T) {
 	const zone = "bobo.pens.example.com"
 
-	t.Run("fatal startup error (!Enrolled) fails fast as JoinError", func(t *testing.T) {
+	t.Run("fatal startup error (!Enrolled) fails fast as JoinError without NeedsLogin", func(t *testing.T) {
 		cfg := newVerifiedStatusServer(t, zone, func(int32) Status {
 			return Status{
 				Zone:     zone,
@@ -91,8 +91,42 @@ func TestWaitUpFailsFastOnStartupErrorAndReportsTransientTimeout(t *testing.T) {
 		})
 		_, err := WaitUpCtx(context.Background(), cfg, 10*time.Second)
 		var aje *JoinError
-		if !errors.As(err, &aje) || !strings.Contains(aje.Msg, "authkey already used") {
-			t.Fatalf("expected *JoinError for rejected authkey, got %T: %v", err, err)
+		if !errors.As(err, &aje) || !strings.Contains(aje.Msg, "authkey already used") || aje.NeedsLogin || aje.Deleted {
+			t.Fatalf("expected *JoinError(NeedsLogin=false,Deleted=false), got %T: %+v", err, aje)
+		}
+	})
+
+	t.Run("startup NeedsLogin (!Enrolled) fails fast with JoinError.NeedsLogin", func(t *testing.T) {
+		cfg := newVerifiedStatusServer(t, zone, func(int32) Status {
+			return Status{
+				Zone:       zone,
+				Up:         false,
+				Enrolled:   false,
+				NeedsLogin: true,
+				Error:      "device is no longer authorized on this pen (NeedsLogin)",
+			}
+		})
+		_, err := WaitUpCtx(context.Background(), cfg, 10*time.Second)
+		var aje *JoinError
+		if !errors.As(err, &aje) || !aje.NeedsLogin || aje.Deleted {
+			t.Fatalf("expected *JoinError(NeedsLogin=true), got %T: %+v", err, aje)
+		}
+	})
+
+	t.Run("deleted status fails fast with JoinError.Deleted", func(t *testing.T) {
+		cfg := newVerifiedStatusServer(t, zone, func(int32) Status {
+			return Status{
+				Zone:    zone,
+				Up:      false,
+				Deleted: true,
+				State:   "deleted",
+				Error:   "pen was deleted",
+			}
+		})
+		_, err := WaitUpCtx(context.Background(), cfg, 10*time.Second)
+		var aje *JoinError
+		if !errors.As(err, &aje) || !aje.Deleted || aje.NeedsLogin {
+			t.Fatalf("expected *JoinError(Deleted=true), got %T: %+v", err, aje)
 		}
 	})
 
@@ -108,8 +142,8 @@ func TestWaitUpFailsFastOnStartupErrorAndReportsTransientTimeout(t *testing.T) {
 		})
 		_, err := WaitUpCtx(context.Background(), cfg, 10*time.Second)
 		var aje *JoinError
-		if !errors.As(err, &aje) || !strings.Contains(aje.Msg, "device removed from pen") {
-			t.Fatalf("expected *JoinError on NeedsLogin, got %T: %v", err, err)
+		if !errors.As(err, &aje) || !strings.Contains(aje.Msg, "device removed from pen") || !aje.NeedsLogin {
+			t.Fatalf("expected *JoinError(NeedsLogin=true) on NeedsLogin, got %T: %+v", err, aje)
 		}
 	})
 

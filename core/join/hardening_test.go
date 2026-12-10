@@ -338,6 +338,79 @@ func TestRedTeamJoinRollbackAndReenrollPreserveInvite(t *testing.T) {
 	}
 }
 
+func TestReenrollDetectsStartupNeedsLoginDeletedAndPostStartErrors(t *testing.T) {
+	makeAgentDir := func(zone string, st agent.Status) (string, *state.AgentConfig) {
+		t.Helper()
+		dir := t.TempDir()
+		tok, err := state.WriteStatusToken(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Zone = zone
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			nonce := strings.TrimSpace(r.Header.Get("X-Hogman-Challenge"))
+			if nonce != "" {
+				w.Header().Set("X-Hogman-Proof", state.ComputeStatusProof(tok, nonce, zone))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(st)
+		}))
+		t.Cleanup(srv.Close)
+		cfg := &state.AgentConfig{
+			Zone:        zone,
+			LoginServer: "https://gate.example.test",
+			ProxyAddr:   strings.TrimPrefix(srv.URL, "http://"),
+		}
+		return dir, cfg
+	}
+
+	dirNL, cfgNL := makeAgentDir("nl.pens.example.test", agent.Status{Up: false, NeedsLogin: true, Error: "device removed"})
+	if !existingPenNeedsReenroll(dirNL, cfgNL) {
+		t.Fatal("existingPenNeedsReenroll should be true for verified EndpointDown + NeedsLogin")
+	}
+
+	dirDel, cfgDel := makeAgentDir("del.pens.example.test", agent.Status{Up: false, Deleted: true, State: "deleted"})
+	if !existingPenNeedsReenroll(dirDel, cfgDel) {
+		t.Fatal("existingPenNeedsReenroll should be true for verified EndpointDeleted")
+	}
+
+	dirErr, cfgErr := makeAgentDir("err.pens.example.test", agent.Status{Up: false, NeedsLogin: false, Error: "i/o timeout"})
+	if existingPenNeedsReenroll(dirErr, cfgErr) {
+		t.Fatal("existingPenNeedsReenroll must be false for generic EndpointDown without NeedsLogin")
+	}
+
+	// Post-start automatic re-enroll fires ONLY for existing pens with a fresh
+	// invite/device key, no unspent authkey, and verified NeedsLogin or Deleted.
+	freshLink := &link.Link{InviteToken: "d-code"}
+	noCredLink := &link.Link{}
+	nlErr := &agent.JoinError{Msg: "NeedsLogin", NeedsLogin: true}
+	delErr := &agent.JoinError{Msg: "deleted", Deleted: true}
+	genericErr := &agent.JoinError{Msg: "transient startup error"}
+
+	if !shouldReenrollAfterStartError(false, false, dirNL, freshLink, nlErr) {
+		t.Fatal("expected post-start reenroll on verified JoinError.NeedsLogin")
+	}
+	if !shouldReenrollAfterStartError(false, false, dirDel, freshLink, delErr) {
+		t.Fatal("expected post-start reenroll on verified JoinError.Deleted")
+	}
+	if shouldReenrollAfterStartError(false, false, dirErr, freshLink, genericErr) {
+		t.Fatal("must not reenroll on generic JoinError without NeedsLogin/Deleted")
+	}
+	if shouldReenrollAfterStartError(true, false, dirNL, freshLink, nlErr) {
+		t.Fatal("must not reenroll when already on a freshJoin")
+	}
+	if shouldReenrollAfterStartError(false, true, dirNL, freshLink, nlErr) {
+		t.Fatal("must not reenroll twice when reenroll already ran")
+	}
+	if shouldReenrollAfterStartError(false, false, dirNL, noCredLink, nlErr) {
+		t.Fatal("must not reenroll when caller supplied no invite/device key")
+	}
+	_ = os.WriteFile(filepath.Join(dirNL, "authkey"), []byte("unspent"), 0o600)
+	if shouldReenrollAfterStartError(false, false, dirNL, freshLink, nlErr) {
+		t.Fatal("must not reenroll when an unspent authkey is on disk")
+	}
+}
+
 func TestRedTeamInstalledBinaryDirect(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

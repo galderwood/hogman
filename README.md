@@ -212,7 +212,7 @@ Read the step-by-step map in [How Hogman works](docs/how-hogman-works.md) or the
   (names only, never site contents). Your pen's keeper and `hogman.network` (as control-plane host)
   can see membership, devices, and mesh DNS lookups, and a compromised host could in principle add a
   rogue device or request a CT-logged certificate. Payloads stay end-to-end encrypted with
-  WireGuard + TLS 1.3.
+  WireGuard + TLS.
 - **No account recovery:** lose every device in a pen and that account is gone; we don't offer
   account recovery. Hosted pens run on our servers, so whoever operates the server could technically
   act on a pen (for example, create a device key); we don't. **If you own a pen, appoint a second

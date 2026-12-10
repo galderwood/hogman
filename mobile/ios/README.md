@@ -5,7 +5,7 @@ Native SwiftUI iOS client + `NEPacketTunnelProvider` Network Extension backed by
 ## Prerequisites
 
 - Apple Silicon macOS with Xcode 16+ (iOS 16.0+ deployment target; the XCFramework ships an `arm64` iOS Simulator slice)
-- Go 1.27.4+
+- Go 1.27.5+
 
 ## Build & Test on Simulator (No Developer Account Required)
 

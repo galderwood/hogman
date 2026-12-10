@@ -1,14 +1,13 @@
-# Compile Hogman's own programs for every commit on main (and on demand).
-# Releases are built only here, never on a laptop: release.yml runs
-# deploy/release.sh, which downloads this artifact for the exact commit it
-# releases and checks GitHub's signed build provenance for every file before
-# publishing anything.
+# Compile Hogman's own programs on demand (workflow_dispatch before release) and
+# check build-script changes on non-draft PRs (D-78). Releases are built only
+# here, never on a laptop: release.yml runs deploy/release.sh, which downloads
+# this artifact for the exact commit it releases and checks GitHub's signed
+# build provenance for every file before publishing anything.
 name: build
 
 on:
-  push:
-    branches: [main]
   pull_request:   # only to check changes to the build itself
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - ".github/workflows/build.yml"
       - "deploy/build-bins.sh"
@@ -16,6 +15,10 @@ on:
       - "core/join/build-tags.txt"
       - "core/registrar/build-tags.txt"
   workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -25,7 +28,7 @@ jobs:
   # permissions so unmerged PR changes never hold signing capabilities.
   check-pr:
     name: check build (pull request)
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

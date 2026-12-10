@@ -14,18 +14,70 @@ name: security
 
 on:
   pull_request:
-  push:
-    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
-    - cron: "41 6 * * 1"
+    - cron: "41 6 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  changes:
+    name: changes
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run_go: ${{ steps.changes.outputs.run_go }}
+      run_zizmor: ${{ steps.changes.outputs.run_zizmor }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Classify changed paths for security scanners
+        id: changes
+        run: |
+          set -euo pipefail
+          run_go=false
+          run_zizmor=false
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            changed="$(git diff --name-only HEAD^1 HEAD || true)"
+            if [ -z "$changed" ]; then
+              run_go=true
+              run_zizmor=true
+            else
+              while IFS= read -r f; do
+                [ -n "$f" ] || continue
+                case "$f" in
+                  *.go|*/go.mod|*/go.sum|go.mod|go.sum|core/build-tags-allowlist.txt|core/mobile-build-tags-allowlist.txt|*/build-tags.txt|.github/workflows/security.yml)
+                    run_go=true
+                    ;;
+                esac
+                case "$f" in
+                  .github/workflows/*|.github/actions/*|deploy/check-workflows.py)
+                    run_zizmor=true
+                    ;;
+                esac
+              done <<<"$changed"
+            fi
+          else
+            run_go=true
+            run_zizmor=true
+          fi
+          echo "run_go=$run_go" >> "$GITHUB_OUTPUT"
+          echo "run_zizmor=$run_zizmor" >> "$GITHUB_OUTPUT"
+          echo "Security path gates: run_go=$run_go run_zizmor=$run_zizmor"
+
   staticcheck:
     name: staticcheck (${{ matrix.module }})
+    needs: changes
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_go != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -95,6 +147,8 @@ jobs:
 
   zizmor:
     name: zizmor (workflows)
+    needs: changes
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_zizmor != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -109,6 +163,8 @@ jobs:
 
   gosec:
     name: gosec (advisory, ${{ matrix.module }})
+    needs: changes
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_go != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

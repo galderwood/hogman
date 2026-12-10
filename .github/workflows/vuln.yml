@@ -1,22 +1,65 @@
 # Known vulnerabilities in our Go code and its dependencies (govulncheck only
-# reports ones our code can actually reach). Runs on every PR, on main, and
-# weekly, so a new advisory against an old dependency shows up without a push.
+# reports ones our code can actually reach). Runs on non-draft Go/module PRs,
+# nightly on main, and on workflow_dispatch (including pre-release verification
+# for release.yml), while draft and docs-only PRs skip cleanly (D-78).
 name: vuln
 
 on:
   pull_request:
-  push:
-    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
-    - cron: "17 6 * * 1"
+    - cron: "17 6 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: vuln-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  changes:
+    name: changes
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run_go: ${{ steps.changes.outputs.run_go }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Classify changed paths for govulncheck
+        id: changes
+        run: |
+          set -euo pipefail
+          run_go=false
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            changed="$(git diff --name-only HEAD^1 HEAD || true)"
+            if [ -z "$changed" ]; then
+              run_go=true
+            else
+              while IFS= read -r f; do
+                [ -n "$f" ] || continue
+                case "$f" in
+                  *.go|*/go.mod|*/go.sum|go.mod|go.sum|core/build-tags-allowlist.txt|core/mobile-build-tags-allowlist.txt|*/build-tags.txt|.github/workflows/vuln.yml)
+                    run_go=true
+                    ;;
+                esac
+              done <<<"$changed"
+            fi
+          else
+            run_go=true
+          fi
+          echo "run_go=$run_go" >> "$GITHUB_OUTPUT"
+          echo "Vuln path gate: run_go=$run_go"
+
   govulncheck:
     name: govulncheck
+    needs: changes
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_go != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:

@@ -3,17 +3,20 @@
 # Caddy, Tailscale clients) and plays out a pen's life against them.
 name: e2e
 
-# These checks are required on main, so they must always report. A change that
-# touches only docs or Markdown runs the small "changes" job and skips the
-# suites (a skipped job counts as passed).
+# These checks are required on main, so they must always report. Draft PRs skip
+# all jobs (0 runner minutes). Ready PRs that touch only docs, Markdown, or
+# changelog.d/ run only the ~5s "changes" classifier and skip every downstream
+# job (a skipped job counts as passed). Full main runs happen nightly and via
+# workflow_dispatch (including pre-release verification for release.yml).
 on:
   pull_request:
-  push:
-    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "11 7 * * *"
   workflow_dispatch:
 
 concurrency:
-  group: e2e-${{ github.ref }}
+  group: e2e-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -22,9 +25,14 @@ permissions:
 jobs:
   changes:
     name: changes
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       code: ${{ steps.f.outputs.code }}
+      run_win: ${{ steps.f.outputs.run_win }}
+      run_zsh: ${{ steps.f.outputs.run_zsh }}
+      run_awk: ${{ steps.f.outputs.run_awk }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,22 +46,53 @@ jobs:
           # against BASE would count other PRs' changes as this one's.
           TIP: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          set -euo pipefail
           code=true
+          run_win=true
+          run_zsh=true
+          run_awk=true
           # Three dots: what changed on the branch since it left BASE.
           # docs/sealed-server.md embeds the compose YAML verified by pen-sidecar.
-          if [ -n "$BASE" ] && files="$(git diff --name-only "$BASE...$TIP" 2>/dev/null)"; then
-            if ! grep -qvE '^docs/|\.md$' <<<"$files" && ! grep -qx 'docs/sealed-server.md' <<<"$files"; then
+          # Fail closed: on non-PR events or if the diff is empty/unavailable, run everything.
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "$BASE" ] && files="$(git diff --name-only "$BASE...$TIP" 2>/dev/null)" && [ -n "$files" ]; then
+            if ! grep -qvE '^docs/|\.md$|^changelog\.d/' <<<"$files" && ! grep -qx 'docs/sealed-server.md' <<<"$files"; then
               code=false
             fi
+            run_win=false
+            run_zsh=false
+            run_awk=false
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              case "$f" in
+                core/go.mod|core/go.sum|core/build-tags-allowlist.txt|core/internal/*|core/join/*|core/join-page/*|.github/workflows/e2e.yml)
+                  run_win=true
+                  ;;
+              esac
+              case "$f" in
+                README.md|core/join-page/*|core/test/zsh-commands.sh|.github/workflows/e2e.yml)
+                  run_zsh=true
+                  ;;
+              esac
+              case "$f" in
+                core/join-page/start.sh|core/test/start-sh-awk.sh|.github/workflows/e2e.yml)
+                  run_awk=true
+                  ;;
+              esac
+            done <<<"$files"
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "code changed: $code"
+          echo "run_win=$run_win" >> "$GITHUB_OUTPUT"
+          echo "run_zsh=$run_zsh" >> "$GITHUB_OUTPUT"
+          echo "run_awk=$run_awk" >> "$GITHUB_OUTPUT"
+          echo "code changed: $code (run_win=$run_win run_zsh=$run_zsh run_awk=$run_awk)"
 
-  # Lightweight checks that must run on EVERY PR (including docs-only PRs,
-  # since zsh-commands.sh validates README.md and changelog-fold.sh validates
-  # changelog.d/*.md).
+  # Lightweight checks skipped on docs-only PRs (D-78). Skips apt-get installs
+  # for zsh / portable awk unless README.md, join-page, or those test scripts
+  # changed.
   quick-checks:
     name: quick checks (zsh, changelog, browser-ext)
+    needs: changes
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -61,6 +100,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Commands shown to users run under zsh
+        if: needs.changes.outputs.run_zsh != 'false'
         # macOS Terminal uses zsh, where an unquoted word starting with "="
         # (like --proto =https) is replaced by a program path and fails with
         # "zsh: https not found". Run the join page's and README's commands
@@ -69,6 +109,7 @@ jobs:
           command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh >/dev/null; }
           core/test/zsh-commands.sh
       - name: start.sh SHA256SUMS parser works across portable awk implementations
+        if: needs.changes.outputs.run_awk != 'false'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq mawk gawk original-awk busybox-static >/dev/null
@@ -98,7 +139,7 @@ jobs:
   compose:
     name: public-certificate pen compose
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -113,7 +154,7 @@ jobs:
   unit:
     name: go unit & fuzz (-race)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -155,7 +196,7 @@ jobs:
   windows-client:
     name: windows client (go test)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_win != 'false' }}
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -263,7 +304,7 @@ jobs:
   images:
     name: docker image builds
     needs: [changes, quick-checks]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ success() && needs.changes.result == 'success' && needs.quick-checks.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -306,7 +347,7 @@ jobs:
   prebuilt:
     name: prebuild e2e binaries
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -409,7 +450,7 @@ jobs:
   pen-core:
     name: pen core (core/test/run.sh)
     needs: [changes, prebuilt]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ success() && needs.changes.result == 'success' && needs.prebuilt.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -437,7 +478,7 @@ jobs:
   pen-acme:
     name: pen ACME (core/test/acme-pebble.sh)
     needs: [changes, prebuilt]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ success() && needs.changes.result == 'success' && needs.prebuilt.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -482,7 +523,7 @@ jobs:
   pen-sidecar:
     name: pen sidecar (core/test/sidecar-check.sh)
     needs: [changes, prebuilt]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ success() && needs.changes.result == 'success' && needs.prebuilt.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -537,19 +578,28 @@ jobs:
         run: core/test/sidecar-check.sh
 
   # Required status check on main (keeps the exact existing check name while
-  # running the three pen suites above in parallel).
+  # running the three pen suites above in parallel). On draft PRs, exits 1
+  # immediately (no checkout) so a draft head cannot be merged as "skipped=pass"
+  # during the ready_for_review race window (D-78). Skips on ready docs-only
+  # PRs, and fails closed if changes or any pen suite fails.
   pen:
     name: pen (core/test/run.sh)
     needs: [changes, pen-core, pen-acme, pen-sidecar]
-    if: always() && needs.changes.outputs.code == 'true'
+    if: ${{ always() && !cancelled() && ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) || needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Verify all pen suites passed
         env:
+          IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true }}
+          CHANGES: ${{ needs.changes.result }}
           CORE: ${{ needs.pen-core.result }}
           ACME: ${{ needs.pen-acme.result }}
           SIDECAR: ${{ needs.pen-sidecar.result }}
         run: |
-          echo "pen-core=$CORE pen-acme=$ACME pen-sidecar=$SIDECAR"
-          [ "$CORE" = "success" ] && [ "$ACME" = "success" ] && [ "$SIDECAR" = "success" ]
+          if [ "$IS_DRAFT" = "true" ]; then
+            echo "draft: CI not run (mark PR ready for review to run required checks)" >&2
+            exit 1
+          fi
+          echo "changes=$CHANGES pen-core=$CORE pen-acme=$ACME pen-sidecar=$SIDECAR"
+          [ "$CHANGES" = "success" ] && [ "$CORE" = "success" ] && [ "$ACME" = "success" ] && [ "$SIDECAR" = "success" ]

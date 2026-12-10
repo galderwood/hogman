@@ -222,7 +222,7 @@ if [ -n "$HOST_GOARCH" ] && [ -f "$ROOT_DIR/core/prebuilt/test-bins/testdns-linu
 else
   docker run --rm -v "$ROOT_DIR/core/test/testdns:/src:ro" -v "$WORKDIR/cdns:/out" -w /src \
     -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false \
-    golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 \
+    golang:1.27-alpine@sha256:cf2fc05a29c7c40e7e14c6528ed5ca016d2b82daa1104c8004d9679589c7ed4d \
     go build -o /out/challenge-dns . || fail "failed building core/test/testdns"
 fi
 

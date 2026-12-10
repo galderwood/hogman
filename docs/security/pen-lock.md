@@ -170,28 +170,31 @@ Because Layer 2 uses the same Owner Ed25519 keys trusted in `tka.Authority`, **s
 #### 3. Standalone Per-Signer `RevocationLog` (CRDT Union — Zero `tka` Fork, Zero Multi-Owner Fork Deadlock)
 Upstream `tka.AUM` supports only `AddKey`, `RemoveKey`, `UpdateKey`, `NoOp`, and `Checkpoint` — it cannot carry custom revocation hashes without forking `tka`. A single global linear `(seq, prev_hash)` log also deadlocks if two co-owners kick different members concurrently or offline.
 
-Instead, each Owner `tka` signing key maintains its own hash-chained, monotonically sequence-numbered **`RevocationEntry`** stream, and verifiers take the **UNION** of valid revocations across **all keys ever trusted in the pen's `tka.Authority` AUM history** (a grow-only CRDT set):
+Instead, each **currently active** Owner `tka` signing key maintains its own hash-chained, monotonically sequence-numbered **`RevocationEntry`** stream, and verifiers take the **UNION** of valid revocations across all active keys in `tka.Authority` (a grow-only CRDT set):
 
 | CBOR Key | Field | Type | Constraints |
 |---|---|---|---|
 | `1` | `version` | `uint` | Must equal `1` |
 | `2` | `pen_zone` | `string` | Canonical pen zone |
-| `3` | `signer_key_id` | `[]byte` | `tkatype.KeyID` present in `tka.Authority` AUM history at `tka_head` |
+| `3` | `signer_key_id` | `[]byte` | Currently active Owner `tkatype.KeyID` in `tka.Authority` |
 | `4` | `seq` | `uint64` | Strictly monotonic per `signer_key_id` (`1, 2, 3...`) |
 | `5` | `prev_hash` | `[]byte` | SHA-256 of previous entry for this `signer_key_id` (32 zero bytes for `seq == 1`) |
-| `6` | `tka_head` | `[]byte` | 32-byte `tka.AUMHash` at issuance |
+| `6` | `tka_head` | `[]byte` | 32-byte `tka.AUMHash` at issuance (must be at or after the key's latest `AddKey` AUM and an ancestor of or equal to current head) |
 | `7` | `issued_at` | `int64` | Unix seconds |
 | `8` | `revocations` | `[]RevocationTarget` | List of `{target_type: "member"|"member_pubkey"|"node_pubkey", target_id, min_issued_at}` |
 | `23` | `sig` | `[]byte` | 64-byte Ed25519 signature over `hogman-pen-lock/revlog/v1\x00 || canonical_cbor(keys 1..8)` |
 
 **Revocation, key-removal, & demotion rules:**
-- **Granting vs. revoking key validity (CRITICAL — `RemoveKey` never un-revokes kicks):**
-  - *Granting* artifacts (`DeviceAttestation`, `MemberDelegation`, `SiteAttestation`) strictly require a **currently active** signing key in `tka.Authority`.
-  - *Revoking* entries (`RevocationEntry`) only reduce access: verifiers accept entries signed by **any key that was ever trusted in `tka.Authority`'s AUM history**, provided `entry.tka_head` **strictly precedes** (is a strict ancestor of) that key's `RemoveKey` AUM. Thus retiring an old laptop or removing a stolen owner key via `RemoveKey` **never drops prior kicks signed by that key**, while also rejecting any post-removal entries signed by the removed key at or after its `RemoveKey` AUM (preventing a stolen key from issuing new DoS revocations).
+- **Active-key-only verification + mandatory carry-forward on `RemoveKey` (closes backdated-`tka_head` forgery AND prevents `RemoveKey` un-revocation):**
+  - **Why historical removed keys are NOT trusted:** Accepting `RevocationEntry` items from a removed key `K` whenever `entry.tka_head` precedes `RemoveKey(K)` is unsafe against a stolen key, because `tka_head` is chosen by the signer — an attacker holding stolen key `K` after `RemoveKey(K)` could keep stamping an old pre-removal `tka_head` hash onto brand-new forged `RevocationEntry` items indefinitely.
+  - **Rule:** Both granting artifacts (`DeviceAttestation`, `MemberDelegation`, `SiteAttestation`) and `RevocationEntry` items strictly require a **currently active** signing key in `tka.Authority`.
+  - **Mandatory atomic carry-forward during `RemoveKey(K_old)`:** Before emitting `tka.RemoveKey(K_old)`, the surviving Owner's native client reads all active revocations signed by `K_old` from its **locally persisted `RevocationLog`** (and separately lists any server-supplied entries from `K_old` not yet seen locally, clearly marked *"unverified — drop if key was stolen"*), displays them alongside the surviving active member roster in the native confirmation prompt, and **re-emits the confirmed revocations onto the surviving Owner's own `RevocationLog`** *before* submitting `tka.RemoveKey(K_old)`.
+  - **Honest residual bound:** In the narrow race where a benign `K_old` kicked Bob while `K_surv` was offline, a breached server withheld that kick from `K_surv`, and `K_surv` retired `K_old` without noticing Bob in the active-roster confirmation prompt, Bob could remain un-revoked until re-kicked by `K_surv` (mitigated by listing active members in the `RemoveKey` confirmation UI). In return, a stolen-and-removed key has strictly **zero** post-removal power — it cannot forge backdated-`tka_head` revocations and cannot leave poisoned kicks stuck on peers after removal.
+- **Layer 1 / Layer 2 authority separation:** `RevocationLog` targets regular members, admins, delegations, personal devices, and servers — it **cannot** revoke an active `tka.Authority` signing key (Owner key removal happens strictly via Layer 1 `tka.RemoveKey`). Clients must always generate a fresh Ed25519 keypair rather than re-adding a removed `tkatype.KeyID`; if a key is ever re-added via a later `AddKey` AUM, `entry.tka_head` must be at or after that key's latest `AddKey` AUM so pre-removal entries cannot re-activate.
 - **Clients persist `max_seq[signer_key_id]` + `last_hash[signer_key_id]` on disk (`0600`)** for each observed `tka` key, rejecting rollback (`seq < max_seq`) or conflicting forks from the same `signer_key_id`.
 - **Member kick / suspend:** Emits a `RevocationEntry` targeting `member_id` (and `member_pubkey` if delegated). Never a control-DB-only delete.
 - **Role demotion (Owner/Admin → Member):** Emits a `RevocationEntry` targeting `member_id` with `min_issued_at = now` and re-issues a fresh attestation carrying the new role so old admin/owner attestations cannot be replayed.
-- **Owner device kick (CRITICAL distinction):** Kicking a lost/stolen **Owner signing device** MUST issue **both** a `tka.RemoveKey` AUM (removing that device's signing key from `tka.Authority` so it can no longer sign new granting artifacts or post-removal `RevocationEntry` messages) **and** a `RevocationEntry` for its `node_pubkey`.
+- **Owner device kick (CRITICAL distinction):** Kicking a lost/stolen **Owner signing device** MUST run the native `RemoveKey` carry-forward flow, emit `tka.RemoveKey` (immediately stripping that key's ability to sign granting artifacts or `RevocationEntry` items, even with backdated `tka_head`), and emit a `RevocationEntry` under the surviving Owner key for the removed device's `node_pubkey`.
 
 #### 4. `SiteAttestation` (Closing DNS + ACME DNS-01 Phishing — Zero Signing Keys on Headless Servers)
 Binds a shared hostname (`app.<pen>`) to the specific `node_pubkey` authorized to serve it.
@@ -239,7 +242,7 @@ On every request arriving at a share host or machine console on a locked pen:
    - Verify `issued_at - 5m <= now < expires_at`.
    - If direct: verify `signer_key_id` is currently active in `tka.Authority` and verify `sig` with prefix `hogman-pen-lock/attest/v1\x00`.
    - If delegated: **reject immediately if key `7` (`role`) is present**; verify parent `MemberDelegation` (`hogman-pen-lock/delegate/v1\x00`) against an active `tka.Authority` key, verify non-expired, verify `tka_head` ancestry, verify `pen_zone`, `member_id`, and `handle` match identically, verify `kind` ∈ `delegation.allowed_kinds`, then verify `attestation.sig` against `delegation.member_pubkey`; treat effective role strictly as `"member"`.
-   - Check the **UNION** of all valid `RevocationLog` entries across **all keys ever trusted in `tka.Authority`'s AUM history** (honoring entries from removed keys whose `tka_head` strictly precedes their `RemoveKey` AUM, rejecting entries at/after `RemoveKey`): reject if `member_id`, `member_pubkey`, or `node_pubkey` is revoked (with `revocation.min_issued_at == 0 || attestation.issued_at < revocation.min_issued_at`).
+   - Check the **UNION** of all valid `RevocationLog` entries signed by **currently active `tka.Authority` keys** (requiring `entry.tka_head` at or after the signer key's latest `AddKey` AUM and ancestor-or-equal to current head): reject if `member_id`, `member_pubkey`, or `node_pubkey` is revoked (with `revocation.min_issued_at == 0 || attestation.issued_at < revocation.min_issued_at`). `RevocationLog` never revokes active `tka.Authority` signing keys (Layer 1 `tka.RemoveKey` governs Owner key removal).
 4. **Cross-check against `WhoIs`:**
    - If `kind == "personal"`: `who.Node.Tags` must be empty and `WhoIs` handle must match attested `handle` (`PeerResolver` emits the attested identity and fails closed on any discrepancy).
    - If `kind == "server"`: caller is treated strictly as `tag:server` (never receives `X-Hogman-Handle`, never allowed into machine console).
@@ -264,7 +267,7 @@ On every request arriving at a share host or machine console on a locked pen:
 | **`WhoIs` / identity binding** | Signs `NodeKey` only; control plane still asserts `UserProfile` / `Tags` | Adds **Layer 2** domain-separated canonical CBOR `DeviceAttestation` binding `(pen, node_pubkey, member_id, handle, kind[, role])` | Closes `WhoIs` relabeling by a compromised control plane |
 | **Hostname / DNS-01 anti-phishing** | DNS and HTTPS certs are trusted from control plane | Adds signed **`SiteAttestation` (`fqdn → node_pubkey`)** verified by client local HTTP proxy | Stops a breached control plane from redirecting `app.<pen>` DNS + DNS-01 cert to another signed peer |
 | **Regular member self-service** | All `tka.Key` entries have `Votes > 0` (authority voters) | Ties Layer 1 `SigCredential` (`WrappingPubkey`, zero votes) to strictly scoped Layer 2 `MemberDelegation` (`allowed_kinds=[personal,server]`, omits `role`) | Lets Members add their own phones/servers immediately without waiting on an owner or gaining pen-authority votes |
-| **Kick / demotion / revocation** | No per-node revocation; authority key rotation only | Adds standalone per-signer CRDT **`RevocationLog`** + bounded TTLs (`14d` personal / `30d` servers) + guarded multi-owner background auto-refresh; Owner device kick additionally mandates `tka.RemoveKey` | Stops replayed/kicked nodes and demoted admins at Layer 2 with zero `tka` fork and zero multi-owner fork deadlocks |
+| **Kick / demotion / revocation** | No per-node revocation; authority key rotation only | Adds standalone active-signer per-key CRDT **`RevocationLog`** + bounded TTLs (`14d` personal / `30d` servers) + guarded multi-owner background auto-refresh; Owner device kick mandates native revocation carry-forward + `tka.RemoveKey` | Stops replayed/kicked nodes, demoted admins, and post-`RemoveKey` backdated-`tka_head` forgery at Layer 2 with zero `tka` fork and zero multi-owner fork deadlocks |
 | **Genesis tamper guard** | Trusts initial server lock state on join | First-owner join (`#o=`) fails closed if server reports any pre-existing AUM chain | Stops a pre-breached server from pre-initializing lock under an attacker key |
 | **Signing UI boundary** | CLI (`tailscale lock`) | Native local binary (`hogman ui` / CLI / mobile app) with explicit human confirmation — never portal JS | Portal HTML/JS is served by the untrusted control plane |
 | **Engine scope** | Tailscale SaaS control plane | Hogman control engine only (never advertised on Headscale-backed tiers) | Upstream Headscale v0.29.8 lacks `/tka/*` |
@@ -289,12 +292,49 @@ Before Pen Lock ships to any tier, automated `-race` unit and adversarial-contro
    - Delegated attestation carrying `role: "admin"` or `role: "owner"` → rejected.
    - Demoted admin replaying a pre-demotion `role: "admin"` attestation after `RevocationEntry(min_issued_at)` → rejected `403`.
    - Member's `member_pubkey` attempting to sign for a different `member_id`, `handle`, or `pen_zone` → rejected.
-10. **Multi-owner concurrent kicks, key-removal persistence & rollback:**
+10. **Multi-owner concurrent kicks, `RemoveKey` carry-forward & rollback:**
     - Two co-owners concurrently emit `RevocationEntry` items for different members → every host computes the union with zero fork deadlock; server attempting rollback (`seq < max_seq[signer_key_id]`) or conflicting same-signer hash is rejected.
-    - **Key-removal persistence (`RemoveKey` never un-revokes):** Owner key A kicks member M; Owner key A is later removed via `tka.RemoveKey`; M's attestation is **still rejected (`403`)**, while any new `RevocationEntry` signed by key A with `tka_head` at or after its `RemoveKey` AUM is rejected.
+    - **Carry-forward preserves legitimate kicks on `RemoveKey`:** Owner key A kicks member M; surviving Owner key B runs the native `RemoveKey(A)` carry-forward flow (re-emitting M's revocation under B's active key before `tka.RemoveKey(A)`); M's attestation remains **rejected (`403`)** after key A is removed.
+    - **Zero post-removal forgery (including backdated `tka_head`):** After `tka.RemoveKey(A)`, attacker holding stolen key A attempts to mint a brand-new `RevocationEntry` stamping an **old pre-removal `tka_head`** (or re-uses an unconfirmed pre-removal poisoned kick of another member) → rejected because key A is no longer active in `tka.Authority`.
 11. **Auto-re-sign safety & stolen owner key:**
     - Breached server hides a local kick and requests auto-re-sign → owner client checks local `RevocationLog` and refuses to re-sign.
     - Owner Device B (co-owner/phone) refreshes a valid non-revoked attestation originally signed by Owner Device A → succeeds.
-    - Stolen owner device removed via `tka.RemoveKey` attempts to sign a new `RevocationEntry` or attestation → rejected because `signer_key_id` is no longer active in `tka.Authority`.
+    - Stolen owner device removed via `tka.RemoveKey` attempts to sign a new `RevocationEntry` (with current or backdated `tka_head`), `DeviceAttestation`, `MemberDelegation`, or `SiteAttestation` → rejected because `signer_key_id` is no longer active in `tka.Authority`; `RevocationEntry` targeting an active `tka.Authority` key cannot bypass `tka.RemoveKey`.
 12. **Clock unsynced & unknown lock state:** RTC-less Pi with pre-NTP clock fails closed with explicit `"clock unsynced"` error (not generic `403`); host with unsynced lock state on a locked pen refuses to serve (`503`/`403`).
 13. **Untrusted `/tka/*` & `/hogman/pen-lock/state` RPC caps + disablement secret isolation:** Oversize AUM chain or state payload → rejected cleanly (`400`/`413`) with zero truncation; per-node rate limits enforced; automated test asserts control state and server logs contain only the disablement hash, never the raw disablement secret.
+
+---
+
+## 8. Formal Verification Strategy (TLA+ / Quint & Lean 4)
+
+Pen Lock's Layer 2 rules sit at the intersection of cryptographic identity, multi-owner concurrency, and a Byzantine control plane — exactly where manual review misses multi-step interleaving bugs (such as the `RemoveKey` vs. backdated-`tka_head` forgery flaw tightened in Section 4). We use **TLA+ / Quint** and **Lean 4** in complementary, tightly scoped roles — and explicitly avoid applying them where Go tests and fuzzing give higher return.
+
+### 1. Where to use TLA+ / Quint (bounded concurrent counterexample hunting — before Go Phase 4)
+Use **Quint** (or TLA+) to model the distributed protocol with an explicit **Byzantine control-plane adversary** (able to selectively withhold, reorder, or replay AUMs, `RevocationLog` entries, `MemberDelegation`s, and `SiteAttestation`s, plus collude with a stolen key or non-owner member) and automatically exhaustively search bounded traces for unexpected attack interleavings:
+
+| Model Target | Interleavings & Adversary Moves to Check | Safety Invariants |
+|---|---|---|
+| **AUM + `RevocationLog` + `RemoveKey` + `autoResign`** | Two co-owners, a kicked/demoted member, a stolen-then-removed owner key, control plane hiding Owner A's kick from Owner B while Owner B's `autoResign` runs, key re-add across epochs, and skewed peer clocks. | Post-`RemoveKey` stolen key causes zero new revocations or grants (even with backdated `tka_head`); carried-forward kicks are never resurrected by a co-owner's `autoResign`; demoted admin cannot replay old `role:"admin"` after `min_issued_at`; same-signer fork/rollback is rejected. |
+| **`SiteAttestation` transfer & sticky conflict** | Owner revokes Member A and reassigns `fqdn` to Member B while offline/partitioned clients retain cached A bindings and a breached server redirects DNS + DNS-01 to a third signed peer. | DNS + DNS-01 hijack to an unattested peer is always blocked before HTTP bytes; legitimate post-revocation handoff converges cleanly once the client observes the revocation and new attestation. |
+| **Genesis anti-hijack & lock-state sync** | First-owner join (`#o=`) racing against a pre-breached control plane serving synthetic or partial AUM chains; hosts booting with unsynced clocks or empty lock state. | First-owner join fails closed on any non-empty pre-existing AUM chain; unsynced hosts never fall back to unverified `WhoIs`. |
+
+### 2. Where to use Lean 4 (unbounded proofs + executable differential oracle in Go CI)
+Once the Quint/TLA+ state machine is clean, formalize the **pure Layer 2 verification kernel** in a compact, zero-Mathlib **Lean 4** package (`formal/penlock/`, plain Lean 4 + `Std`, ~400–700 LOC) to get both **unbounded proofs** (arbitrary AUM chain lengths, arbitrary signer sets, arbitrary message structures) and a **compiled native oracle binary** (`penlock-oracle`) that eliminates spec-to-Go drift:
+
+- **Proved modules (`formal/penlock/`):**
+  1. **Domain-separated typed schema & canonical re-encoding contract:** Model the 4 Layer 2 message types, NUL-terminated domain prefixes, and the strip-key-23 re-encode equality rule; prove cross-protocol signature non-confusion and domain/version separation across all 4 types.
+  2. **Pure `PeerResolver` + `RevocationLog` + `AUM` ancestry walker:** Prove unbounded compositional invariants:
+     - Active-signer-only validity (post-`RemoveKey` zero-forgery across arbitrary AUM histories, including backdated `tka_head` and key re-add epochs).
+     - `RevocationLog` CRDT union monotonicity, rollback rejection (`seq < max_seq`), and fork rejection.
+     - Revocation dominance (a valid revocation overrides any older or delegated attestation, and `min_issued_at` blocks pre-demotion `role` replay).
+     - `MemberDelegation` privilege ceiling (delegated callers can never obtain `"admin"`/`"owner"` effective role or cross-`member_id`/`pen_zone`/`handle` bindings).
+     - `WhoIs` cross-check soundness (any `handle`, `kind`, or `tag:server` mismatch fails closed).
+  3. **Pure `SiteAttestation` proxy decision & `autoResign` guard:** Prove DNS+DNS-01 peer mismatch rejection, sticky-conflict enforcement unless revoked, and that `autoResign` never refreshes a locally revoked tuple or mints a non-pre-existing tuple.
+- **Executable Differential Oracle (`penlock-oracle`) in Go CI:**
+  - Compile the exact proved Lean 4 verifier into a standalone CLI (`penlock-oracle`) reading JSON/hex test cases on stdin and emitting deterministic allow/deny + resolved identity verdicts on stdout.
+  - Wire Go property and fuzz tests (`go test -fuzz`) in Phase 4 to feed randomized adversarial states into **both** the production Go `PeerResolver` / `SiteAttestation` / `RevocationLog` code and `penlock-oracle`, failing CI on any divergence.
+
+### 3. What we deliberately do NOT formally verify
+- **No bit-level RFC 8949 CBOR parser in Lean:** Writing and proving low-level CBOR integer-minimalism and UTF-8 map-sorting bit parsers in Lean is high-effort boilerplate with low incremental payoff. Model the typed schema + canonical re-encoding bijection contract in Lean, and test Go's `fxamacker/cbor` Core Deterministic Encoding decoder directly with RFC 8949 adversarial byte vectors and Go fuzzing.
+- **No tautological single-branch proofs:** Every Lean theorem must cover a cross-component or adversarial-composition property (avoiding trivial restatements of an `if` branch or raw signature unforgeability).
+- **No Go code extraction or full-stack verification:** Networking, `tsnet`, SQLite persistence, `/tka/*` HTTP/Noise transport, and upstream `tailscale.com/tka` internals stay covered by native Go `-race` tests, Go fuzzing, and the adversarial control-server integration harness in Section 7.

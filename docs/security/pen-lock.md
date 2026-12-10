@@ -11,7 +11,7 @@
 
 In any centrally coordinated WireGuard mesh (Hogman, Tailscale, Headscale), the **data plane** is end-to-end encrypted — the coordination server cannot decrypt traffic between devices — **but the control plane distributes the peer list, DNS/ACME DNS-01 records, and `WhoIs` identity map**.
 
-If a pen's control server is compromised (or a self-hosted pen operator acts maliciously), it can mount three attacks without breaking WireGuard encryption:
+If a pen's control server is compromised (or a control-plane operator acts maliciously), it can mount three attacks without breaking WireGuard encryption:
 1. **Rogue peer injection:** Add an attacker-controlled WireGuard public key to the pen's netmap so the attacker can reach any shared site without its own login (e.g., cameras, media servers, static folders).
 2. **`WhoIs` identity relabeling:** Take an *already legitimate* WireGuard key (a colluding member's laptop, or a compromised `tag:server` node) and edit its netmap `UserProfile` / `Tags` to impersonate the pen owner — bypassing `--identity-headers` and any owner-gated endpoint.
 3. **DNS + ACME DNS-01 phishing across signed servers:** Because the control plane controls DNS and `POST /api/acme/txt` (DNS-01), it can mint a browser-trusted Let's Encrypt certificate for `appA.<pen>` and point `appA.<pen>`'s DNS record to another legitimately signed peer (a colluding member's server or compromised `tag:server` node) to phish user credentials.

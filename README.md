@@ -88,7 +88,7 @@ $ curl -fsS https://<your-pen>.gate.hogman.network/start | sh -s -- i=k7m4-p9x2-
   Make someone else an owner first. `--force` overrides this only after a warning and typing the
   pen's name exactly.
 - **Renewing a sleeping pen:** paid pens enter a 30-day grace period after their paid year ends,
-  then go to sleep (containers stopped, state kept for 1 year). To renew a sleeping pen, open its
+  then go to sleep (mesh & portal paused, state kept for 1 year). To renew a sleeping pen, open its
   sleeping notice (or `https://<signup-host>/#wake=<pen>`) and press **Wake pen for renewal**. Once
   the pen's HTTPS certificate is ready (usually 1–2 minutes), it opens for a 10-minute renew-only
   window (capped at 20 minutes from button press, 3 wakes/day and 10/month per pen, and 2 concurrent
@@ -158,31 +158,37 @@ stays up.
 What happens when Bob opens `https://cooler-1.store-north.pens.hogman.network`:
 
 ```text
-1 DNS     cooler-1.store-north.pens.hogman.network -> 100.80.12.7  (pen registrar, mesh-only :53)
+1 DNS     cooler-1.store-north.pens.hogman.network -> 100.80.12.7  (pen control plane, mesh-only :53)
 2 policy  bob's laptop -> cooler-1 share node                      (allowed: member -> tag:server, :443 only)
-3 tunnel  WireGuard, bob -> share node, end to end                 (direct, else pen relay ciphertext)
+3 tunnel  WireGuard, bob -> share node, end to end                 (direct, else tier DERP relay ciphertext)
 4 TLS     standard CertMagic cert from the share node              (verified by stock OS trust store)
 ✓ page loads with a standard padlock
 
 A stranger looking up the same name publicly: NODATA from ns1. Zero A/AAAA records exist.
 ```
 
-- **Encrypted mesh:** each pen runs its own [Headscale](https://github.com/juanfont/headscale)
-  control plane and WireGuard mesh (`tsnet`), with a dedicated relay port for ciphertext fallback
-  when firewalls block direct paths.
+- **Encrypted mesh & multi-tenant control plane:** hosted pens run on Hogman's multi-tenant Go
+  control plane (`hogman-control`) speaking the Tailscale WireGuard / `ts2021` protocol, with
+  dedicated Free and Paid DERP relays for ciphertext fallback when firewalls block direct UDP.
+  Relays never see plaintext traffic, your devices' WireGuard private keys, or your shared sites'
+  TLS private keys.
 - **Split-horizon DNS & public HTTPS:** `ns1.hogman.network` serves only temporary
   `_acme-challenge.*` TXT records, `SOA`, `NS`, and `CAA` — never `A`/`AAAA` records. Shares and
   pen home pages obtain standard public certificates via ACME DNS-01 ([CertMagic](https://github.com/caddyserver/certmagic),
-  Let's Encrypt primary with Google Trust Services fallback). Private keys stay on the serving host;
-  no custom root CA is installed.
+  Let's Encrypt primary with Google Trust Services fallback) with no custom root CA. Shared
+  app/site TLS private keys stay on your serving host; for TLS and certificates, the hosted
+  control plane holds only `home.<pen>` portal cert keys and ACME account keys, alongside its own
+  internal control-plane identity and signing keys.
 - **HTTPS (`:443`) to servers only:** default-deny ACLs block SSH, raw TCP/UDP, exit nodes, and all
   inbound connections to personal devices. `hogman`'s loopback proxy pins every dialed IP to a
   verified mesh peer via `WhoIs`, never touching `127.0.0.1` or LAN hosts.
-- **Isolated hosted pens:** each pen runs in 2 unprivileged, read-only containers (`uid 65532`,
-  `cap_drop: ALL`, no `NET_ADMIN` or `/dev/net/tun` — `headscale` and `registrar` with embedded
-  `tsnet`, authoritative DNS, and portal) on its own Docker bridge (~30–40 MB idle RAM) behind a
-  shared `*.gate.hogman.network` front door, with nightly encrypted off-host backups and automated
-  health checks.
+- **Tier-isolated hosted control planes:** within a tier, pens share one multi-tenant control-plane
+  process with logical per-pen isolation in SQLite, private mesh DNS, and ACLs. Free pens and Paid
+  pens (Personal & Work) run on completely separate control-plane processes under separate
+  unprivileged service accounts, with separate databases, cryptographic keys, dedicated DERP relays,
+  memory/priority cgroups, mutual filesystem/socket isolation, and kernel-enforced egress rules per
+  tier, behind a shared `*.gate.hogman.network` front door with encrypted off-host backups and
+  automated health checks.
 - **Verifiable releases:** every `hogman` release binary is built by GitHub Actions with SLSA
   provenance, and `hogman update` enforces dual Ed25519 + FIPS 204 ML-DSA-87 manifest signatures
   against pinned release keys:
@@ -206,7 +212,7 @@ Read the step-by-step map in [How Hogman works](docs/how-hogman-works.md) or the
   (names only, never site contents). Your pen's keeper and `hogman.network` (as control-plane host)
   can see membership, devices, and mesh DNS lookups, and a compromised host could in principle add a
   rogue device or request a CT-logged certificate. Payloads stay end-to-end encrypted with
-  WireGuard + TLS 1.3.
+  WireGuard + TLS.
 - **No account recovery:** lose every device in a pen and that account is gone; we don't offer
   account recovery. Hosted pens run on our servers, so whoever operates the server could technically
   act on a pen (for example, create a device key); we don't. **If you own a pen, appoint a second
@@ -236,8 +242,8 @@ Read the step-by-step map in [How Hogman works](docs/how-hogman-works.md) or the
 
 ## Repository layout
 
-Built on [Headscale](https://github.com/juanfont/headscale), [Tailscale `tsnet`](https://tailscale.com),
-[Caddy](https://caddyserver.com), and [CertMagic](https://github.com/caddyserver/certmagic):
+Built on [Tailscale `tsnet`](https://tailscale.com), [Caddy](https://caddyserver.com), and
+[CertMagic](https://github.com/caddyserver/certmagic):
 
 | Path | What it does |
 |---|---|

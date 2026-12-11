@@ -32,6 +32,7 @@ import (
 	"tailscale.com/types/key"
 	"tailscale.com/types/persist"
 
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 )
@@ -1635,6 +1636,110 @@ func TestM3TransientSyncTimeoutAndStaleTeardownNoClobber(t *testing.T) {
 			t.Fatalf("stale teardown clobbered newly re-enrolled pending_join blob: err=%v", err)
 		}
 	})
+}
+
+func TestLeaveAndJoinFailClosedWhenEngineLockHeld(t *testing.T) {
+	dataDir := t.TempDir()
+	zone := "bobo.pens.example.com"
+	stateKey := bytes.Repeat([]byte{0x66}, StateKeyLen)
+	dir := penDirPath(dataDir, zone)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePenMeta(dir, &PenMeta{
+		Zone:        zone,
+		LoginServer: "https://bobo.gate.example.com",
+		Portal:      canonicalPortalURL(zone),
+		DNSServer:   "100.64.0.1",
+		Hostname:    "iphone",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(dir, "penlock.state.enc")
+	if err := os.WriteFile(sentinel, []byte("live-encrypted-state"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold an external .engine.lock simulating a live tunnel in another process.
+	unlock, err := fsutil.AcquireFileLock(dir, engineLockFilename)
+	if err != nil {
+		t.Fatalf("AcquireFileLock: %v", err)
+	}
+	locked := true
+	defer func() {
+		if locked {
+			unlock()
+		}
+	}()
+
+	c := NewController()
+
+	// Low #6: Leave(force=true) MUST fail closed and leave pen files untouched while lock is held!
+	if err := c.Leave(dataDir, stateKey, zone, true); err == nil {
+		t.Fatal("Leave(force=true) must fail closed while another process holds .engine.lock")
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("Leave wiped sentinel file despite held .engine.lock: %v", err)
+	}
+
+	// Low #5: Join against the same zone MUST fail BEFORE calling BootstrapPreMesh or /redeem!
+	var bootstrapCalls, redeemCalls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/hogman/v1/network":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"zone":         zone,
+				"login_server": "https://bobo.gate.example.com",
+				"dns_server":   "100.64.0.1",
+			})
+		case "/hogman/v1/pen-lock/bootstrap":
+			bootstrapCalls.Add(1)
+			http.Error(w, "should not be called", http.StatusInternalServerError)
+		case "/hogman/v1/redeem":
+			redeemCalls.Add(1)
+			http.Error(w, "should not be called", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	prevFactory := newControlHTTPClient
+	newControlHTTPClient = func(string) (*http.Client, error) { return rerouteTLSClient(srv), nil }
+	defer func() { newControlHTTPClient = prevFactory }()
+
+	var genesis [penlock.HashSize]byte
+	for i := range genesis {
+		genesis[i] = byte(0x10 + i)
+	}
+	seed := bytes.Repeat([]byte{0x80}, ed25519.SeedSize)
+	tokStr, err := penlock.FormatJoinToken(penlock.JoinToken{
+		Pen:            "bobo.gate.example.com",
+		Code:           "abcd1234",
+		GenesisAUMHash: genesis,
+		MemberSeed:     seed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.JoinWithOptions(dataDir, stateKey, JoinOptions{
+		RawLink:             tokStr,
+		Handle:              "alice",
+		DeviceName:          "iphone",
+		ConfirmOwnerKeyLoss: true,
+	}); err == nil {
+		t.Fatal("Join must fail closed while another process holds .engine.lock")
+	}
+	if bootstrapCalls.Load() != 0 || redeemCalls.Load() != 0 {
+		t.Fatalf("Join consumed invite despite held .engine.lock: bootstrap=%d redeem=%d", bootstrapCalls.Load(), redeemCalls.Load())
+	}
+
+	// Releasing the external lock allows Leave(force=true) to succeed cleanly.
+	unlock()
+	locked = false
+	if err := c.Leave(dataDir, stateKey, zone, true); err != nil {
+		t.Fatalf("Leave(force=true) after unlock failed: %v", err)
+	}
 }
 
 func rerouteTLSClient(srv *httptest.Server) *http.Client {

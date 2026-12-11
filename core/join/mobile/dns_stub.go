@@ -454,8 +454,9 @@ func clampQueryEDNS0(req *dns.Msg, raw []byte, maxUDP int) []byte {
 }
 
 // fitUDPResponse ensures a DNS response injected into the TUN never exceeds
-// maxBytes (MTU - IPv4/UDP header), truncating cleanly with TC=1 instead of
-// letting the kernel silently drop an oversized UDP datagram.
+// maxBytes (MTU - IPv4/UDP header), returning an empty TC=1 reply (D-56) so
+// resolvers retry over TCP cleanly instead of receiving a partially stripped
+// answer set.
 func fitUDPResponse(req *dns.Msg, wire []byte, maxBytes int) ([]byte, error) {
 	if len(wire) <= maxBytes {
 		return wire, nil
@@ -463,21 +464,6 @@ func fitUDPResponse(req *dns.Msg, wire []byte, maxBytes int) ([]byte, error) {
 	var resp dns.Msg
 	if err := resp.Unpack(wire); err != nil {
 		return packRcode(req, dns.RcodeServerFailure)
-	}
-	resp.Truncated = true
-	resp.Extra = nil
-	if packed, err := resp.Pack(); err == nil && len(packed) <= maxBytes {
-		return packed, nil
-	}
-	resp.Ns = nil
-	if packed, err := resp.Pack(); err == nil && len(packed) <= maxBytes {
-		return packed, nil
-	}
-	for len(resp.Answer) > 0 {
-		resp.Answer = resp.Answer[:len(resp.Answer)-1]
-		if packed, err := resp.Pack(); err == nil && len(packed) <= maxBytes {
-			return packed, nil
-		}
 	}
 	trunc := new(dns.Msg)
 	trunc.SetReply(req)

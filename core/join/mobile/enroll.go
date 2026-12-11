@@ -148,6 +148,20 @@ func (c *Controller) JoinWithOptions(dataDir string, stateKey []byte, opts JoinO
 			return nil, err
 		}
 	}
+	// Pre-check .engine.lock BEFORE consuming a single-use invite or pre-mesh
+	// bootstrap bundle when another process holds the pen's state lock.
+	c.mu.Lock()
+	activeSameZonePre := c.active != nil && c.active.zone == zone
+	c.mu.Unlock()
+	if !activeSameZonePre {
+		if _, serr := os.Stat(dir); serr == nil {
+			probeUnlock, lerr := fsutil.AcquireFileLock(dir, engineLockFilename)
+			if lerr != nil {
+				return nil, fmt.Errorf("pen %s is currently active in another process; stop the tunnel before re-enrolling: %w", zone, lerr)
+			}
+			probeUnlock()
+		}
+	}
 
 	var (
 		pendingJoin *mobilePendingPenLockJoin

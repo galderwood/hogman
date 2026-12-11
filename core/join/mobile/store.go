@@ -48,6 +48,23 @@ func mobileMaxEncryptedPenLockBlobBytes(goos string) int64 {
 	return otherMaxEncryptedPenLockBlobBytes
 }
 
+func mobileMaxPlainPenLockBlobBytesForEncCap(maxEnc int64) int {
+	// Base64 expands (12-byte GCM nonce + plaintext + 16-byte GCM tag) by 4/3.
+	// Subtracting 64 bytes keeps every sealed blob strictly <= maxEnc.
+	plainCap := int((maxEnc*3)/4) - 64
+	if plainCap > penlockrt.MaxPinStateBytes {
+		return penlockrt.MaxPinStateBytes
+	}
+	if plainCap < 0 {
+		return 0
+	}
+	return plainCap
+}
+
+func mobileMaxPlainPenLockBlobBytes(goos string) int {
+	return mobileMaxPlainPenLockBlobBytesForEncCap(mobileMaxEncryptedPenLockBlobBytes(goos))
+}
+
 var allowedPenLockBlobKinds = []string{
 	PenLockBlobState,
 	PenLockBlobPendingJoin,
@@ -74,14 +91,15 @@ type encryptedEnvelope struct {
 // encrypted blobs for Pen Lock state and an exclusive advisory .engine.lock.
 // Calling Close wipes the in-memory key slice and releases the directory lock.
 type EncryptedStateStore struct {
-	mu     sync.Mutex
-	dir    string
-	path   string
-	zone   string
-	key    []byte
-	aead   cipher.AEAD
-	data   map[string][]byte
-	unlock func()
+	mu                    sync.Mutex
+	dir                   string
+	path                  string
+	zone                  string
+	key                   []byte
+	aead                  cipher.AEAD
+	data                  map[string][]byte
+	unlock                func()
+	maxEncryptedBlobBytes int64
 }
 
 var _ ipn.StateStore = (*EncryptedStateStore)(nil)
@@ -119,13 +137,14 @@ func NewEncryptedStateStore(dir, zone string, key []byte) (*EncryptedStateStore,
 		return nil, err
 	}
 	s := &EncryptedStateStore{
-		dir:    dir,
-		path:   filepath.Join(dir, encryptedStoreFilename),
-		zone:   zone,
-		key:    keyCopy,
-		aead:   aead,
-		data:   make(map[string][]byte),
-		unlock: unlock,
+		dir:                   dir,
+		path:                  filepath.Join(dir, encryptedStoreFilename),
+		zone:                  zone,
+		key:                   keyCopy,
+		aead:                  aead,
+		data:                  make(map[string][]byte),
+		unlock:                unlock,
+		maxEncryptedBlobBytes: mobileMaxEncryptedPenLockBlobBytes(runtime.GOOS),
 	}
 	if err := s.loadLocked(); err != nil {
 		s.Close()
@@ -175,6 +194,14 @@ func (s *EncryptedStateStore) penLockBlobAAD(kind string) []byte {
 	return []byte("hogman-penlock:" + s.zone + ":" + kind)
 }
 
+func (s *EncryptedStateStore) maxBlobCapsLocked() (maxPlain int, maxEnc int64) {
+	maxEnc = s.maxEncryptedBlobBytes
+	if maxEnc <= 0 {
+		maxEnc = mobileMaxEncryptedPenLockBlobBytes(runtime.GOOS)
+	}
+	return mobileMaxPlainPenLockBlobBytesForEncCap(maxEnc), maxEnc
+}
+
 // ReadPenLockBlob decrypts and authenticates <dir>/penlock.<kind>.enc with GCM
 // AAD "hogman-penlock:<zone>:<kind>". Returns os.ErrNotExist when absent, and
 // fails closed on unknown kind, closed store, or AAD/ciphertext mismatch.
@@ -197,7 +224,7 @@ func (s *EncryptedStateStore) ReadPenLockBlob(kind string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	maxBlobBytes := mobileMaxEncryptedPenLockBlobBytes(runtime.GOOS)
+	_, maxBlobBytes := s.maxBlobCapsLocked()
 	raw, err := io.ReadAll(io.LimitReader(f, maxBlobBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read pen-lock blob %q: %w", kind, err)
@@ -222,13 +249,14 @@ func (s *EncryptedStateStore) WritePenLockBlob(kind string, plain []byte) error 
 	if s == nil {
 		return errors.New("encrypted state store is nil")
 	}
-	if len(plain) > penlockrt.MaxPinStateBytes {
-		return fmt.Errorf("pen-lock blob %q exceeds maximum size (%d bytes)", kind, penlockrt.MaxPinStateBytes)
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.aead == nil {
 		return errors.New("encrypted state store is closed")
+	}
+	maxPlainBytes, _ := s.maxBlobCapsLocked()
+	if len(plain) > maxPlainBytes {
+		return fmt.Errorf("pen-lock blob %q exceeds maximum size (%d bytes)", kind, maxPlainBytes)
 	}
 	enc, err := sealGCM(s.aead, plain, s.penLockBlobAAD(kind))
 	if err != nil {

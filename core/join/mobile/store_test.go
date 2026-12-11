@@ -388,3 +388,41 @@ func TestEncryptedSecretRoundTripAndAAD(t *testing.T) {
 		t.Fatalf("expected AAD mismatch failure")
 	}
 }
+
+func TestEncryptedStateStoreIOSBlobWriteReadCapAlignment(t *testing.T) {
+	iosMaxEnc := mobileMaxEncryptedPenLockBlobBytes("ios")
+	iosMaxPlain := mobileMaxPlainPenLockBlobBytes("ios")
+	if iosMaxEnc != 4<<20 {
+		t.Fatalf("ios max encrypted blob cap = %d, want 4 MiB", iosMaxEnc)
+	}
+	if iosMaxPlain <= iosPinStateMaxBytes {
+		t.Fatalf("ios max plain blob cap (%d) must exceed iosPinStateMaxBytes (%d)", iosMaxPlain, iosPinStateMaxBytes)
+	}
+
+	dir := t.TempDir()
+	st, err := NewEncryptedStateStore(dir, "bobo.pens.example.com", testKey(99))
+	if err != nil {
+		t.Fatalf("NewEncryptedStateStore: %v", err)
+	}
+	defer st.Close()
+	st.maxEncryptedBlobBytes = iosMaxEnc
+
+	// Exactly iosMaxPlain bytes MUST write and read back cleanly under the 4 MiB encrypted cap.
+	maxPayload := bytes.Repeat([]byte{0x5a}, iosMaxPlain)
+	if err := st.WritePenLockBlob(PenLockBlobState, maxPayload); err != nil {
+		t.Fatalf("WritePenLockBlob(iosMaxPlain=%d): %v", iosMaxPlain, err)
+	}
+	got, err := st.ReadPenLockBlob(PenLockBlobState)
+	if err != nil {
+		t.Fatalf("ReadPenLockBlob(iosMaxPlain=%d): %v", iosMaxPlain, err)
+	}
+	if !bytes.Equal(got, maxPayload) {
+		t.Fatalf("round-trip payload mismatch (got len=%d, want %d)", len(got), len(maxPayload))
+	}
+
+	// iosMaxPlain + 1 bytes MUST be rejected on write.
+	tooBig := make([]byte, iosMaxPlain+1)
+	if err := st.WritePenLockBlob(PenLockBlobState, tooBig); err == nil {
+		t.Fatalf("WritePenLockBlob(iosMaxPlain+1=%d) unexpectedly succeeded", len(tooBig))
+	}
+}

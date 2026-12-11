@@ -603,10 +603,14 @@ func (c *Controller) completeMobilePendingJoin(
 	// revoked delegations or keys withheld by control are observed immediately.
 	syncCtx, syncCancel := context.WithTimeout(at.penLockCtx, 20*time.Second)
 	_, _ = at.penLockMgr.SyncFromControl(syncCtx, hc, at.zone)
+	at.sniFilter.PurgeInvalidVerifiedFlows()
 	if dialWG, derr := at.newPenWGDialer(); derr == nil {
 		if pinBefore, _, revBefore, serr := at.penLockMgr.Snapshots(); serr == nil {
 			if ips := activeVerifiedServerPeerIPs(st, pinBefore, revBefore); len(ips) > 0 {
+				release := at.allowRevLogPeerIPs(st, ips)
 				_, _ = at.penLockMgr.PullRevLogsFromServers(syncCtx, dialWG, ips)
+				release()
+				at.sniFilter.PurgeInvalidVerifiedFlows()
 			}
 		}
 	}
@@ -713,6 +717,7 @@ func (c *Controller) completeMobilePendingJoin(
 	postCtx, postCancel := context.WithTimeout(at.penLockCtx, 15*time.Second)
 	_, _ = at.penLockMgr.SyncFromControl(postCtx, hc, at.zone)
 	postCancel()
+	at.sniFilter.PurgeInvalidVerifiedFlows()
 
 	if err := at.store.DeletePenLockBlob(PenLockBlobPendingJoin); err != nil {
 		return fmt.Errorf("clear pending join blob: %w", err), false
@@ -723,10 +728,14 @@ func (c *Controller) completeMobilePendingJoin(
 	// revocations withheld by control.
 	if dialWG, derr := at.newPenWGDialer(); derr == nil {
 		if pinNow, _, revNow, serr := at.penLockMgr.Snapshots(); serr == nil {
-			if ips := activeVerifiedServerPeerIPs(at.getStatus(), pinNow, revNow); len(ips) > 0 {
+			stNow := at.getStatus()
+			if ips := activeVerifiedServerPeerIPs(stNow, pinNow, revNow); len(ips) > 0 {
 				pullCtx, pullCancel := context.WithTimeout(at.penLockCtx, 15*time.Second)
+				release := at.allowRevLogPeerIPs(stNow, ips)
 				_, _ = at.penLockMgr.PullRevLogsFromServers(pullCtx, dialWG, ips)
+				release()
 				pullCancel()
+				at.sniFilter.PurgeInvalidVerifiedFlows()
 			}
 		}
 	}
@@ -781,12 +790,16 @@ func (c *Controller) runLockedPenLockLoops(
 			if hc, closeIdle, herr := at.newPenHTTPClient(meta); herr == nil {
 				_, _ = at.penLockMgr.SyncFromControl(sctx, hc, at.zone)
 				closeIdle()
+				at.sniFilter.PurgeInvalidVerifiedFlows()
 			}
 			if dialWG, derr := at.newPenWGDialer(); derr == nil {
 				if st := at.getStatus(); st != nil {
 					if pin, _, rev, serr := at.penLockMgr.Snapshots(); serr == nil {
 						if ips := activeVerifiedServerPeerIPs(st, pin, rev); len(ips) > 0 {
+							release := at.allowRevLogPeerIPs(st, ips)
 							_, _ = at.penLockMgr.PullRevLogsFromServers(sctx, dialWG, ips)
+							release()
+							at.sniFilter.PurgeInvalidVerifiedFlows()
 						}
 					}
 				}
@@ -836,7 +849,10 @@ func (c *Controller) runLockedPenLockLoops(
 				if len(ips) == 0 {
 					return nil
 				}
+				release := at.allowRevLogPeerIPs(st, ips)
 				_, perr := at.penLockMgr.PullRevLogsFromServers(pctx, dialWG, ips)
+				release()
+				at.sniFilter.PurgeInvalidVerifiedFlows()
 				return perr
 			}
 			pushFn := func(pctx context.Context, up penlockrt.StateUploadPayload) error {
@@ -1055,6 +1071,27 @@ func verifySigCredentialAgainstAuthority(snap verify.AuthoritySnapshot, sigCred 
 		return penlock.ErrInvalidSignature
 	}
 	return nil
+}
+
+// allowRevLogPeerIPs opens a temporary, ref-counted OutboundSNIFilter TCP
+// :41645 lease scoped strictly to the verified (IPv4 -> NodePubKey) server
+// peers in ips for the duration of one revlog gossip RPC.
+func (at *activeTunnel) allowRevLogPeerIPs(st *ipnstate.Status, ips []netip.Addr) func() {
+	if at == nil || at.sniFilter == nil || st == nil || len(ips) == 0 {
+		return func() {}
+	}
+	verifiedAll, err := peerstatus.VerifiedPeerMap(st)
+	if err != nil || len(verifiedAll) == 0 {
+		return func() {}
+	}
+	targets := make(map[netip.Addr][penlock.PubKeySize]byte, len(ips))
+	for _, rawIP := range ips {
+		ip := rawIP.Unmap()
+		if pub, ok := verifiedAll[ip]; ok && !pub.IsZero() {
+			targets[ip] = penlock.NodePublicBytes(pub)
+		}
+	}
+	return at.sniFilter.AllowRevLogTargets(targets)
 }
 
 // activeVerifiedServerPeerIPs derives server-peer IPv4 addresses for direct WG

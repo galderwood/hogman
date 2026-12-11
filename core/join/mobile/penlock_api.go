@@ -1354,6 +1354,7 @@ func (c *Controller) penLockOpApprove(zone, reqJSON string) (*PenLockApproveResp
 	}
 	_ = at.penLockMgr.MergeLocalDeviceAttestation(attRaw)
 	_, _ = at.penLockMgr.SyncFromControl(ctx, hc, zone)
+	at.sniFilter.PurgeInvalidVerifiedFlows()
 	c.refreshPenLockSummaryAndMeta(at, lc)
 
 	return &PenLockApproveResponse{
@@ -1510,6 +1511,7 @@ func (c *Controller) penLockOpApproveSite(zone, reqJSON string) (*PenLockApprove
 	defer closeIdle()
 
 	_, _ = at.penLockMgr.SyncFromControl(ctx, hc, zone)
+	at.sniFilter.PurgeInvalidVerifiedFlows()
 	pin, snap, rev, err := at.penLockMgr.Snapshots()
 	if err != nil {
 		return nil, err
@@ -1668,6 +1670,7 @@ func (c *Controller) penLockOpApproveSite(zone, reqJSON string) (*PenLockApprove
 	if err := at.penLockMgr.MergeLocalSiteAttestation(saRaw); err != nil {
 		return nil, fmt.Errorf("merge local SiteAttestation: %w", err)
 	}
+	at.sniFilter.PurgeInvalidVerifiedFlows()
 	c.refreshPenLockSummaryAndMeta(at, at.getTKAClient())
 
 	return &PenLockApproveSiteResponse{
@@ -1868,7 +1871,11 @@ func (c *Controller) penLockOpRevive(zone, reqJSON string) (*PenLockReviveRespon
 			if derr != nil {
 				return nil, fmt.Errorf("revlog dialer failed before revive: %w", derr)
 			}
-			if _, perr := at.penLockMgr.PullRevLogsFromServers(ctx, dialWG, ips); perr != nil {
+			release := at.allowRevLogPeerIPs(st, ips)
+			_, perr := at.penLockMgr.PullRevLogsFromServers(ctx, dialWG, ips)
+			release()
+			at.sniFilter.PurgeInvalidVerifiedFlows()
+			if perr != nil {
 				return nil, fmt.Errorf("revlog gossip failed before revive: %w", perr)
 			}
 		}
@@ -2018,6 +2025,7 @@ func (c *Controller) penLockOpRevive(zone, reqJSON string) (*PenLockReviveRespon
 		}
 		_, _ = at.penLockMgr.SyncFromControl(ctx, hc, zone)
 	}
+	at.sniFilter.PurgeInvalidVerifiedFlows()
 	c.refreshPenLockSummaryAndMeta(at, at.getTKAClient())
 
 	return &PenLockReviveResponse{
@@ -2247,13 +2255,16 @@ func (c *Controller) appendAndDistributeMobileRevocation(
 	if _, _, err := at.penLockMgr.IngestRevocationEntries([][]byte{revRaw}); err != nil {
 		return 0, 0, 0, err
 	}
+	at.sniFilter.PurgeInvalidVerifiedFlows()
 
 	activeEntries := at.penLockMgr.ActiveRevocationEntries()
 	if st := at.getStatus(); st != nil && dialWG != nil {
 		serverIPs := activeVerifiedServerPeerIPs(st, pin, rev)
 		attempted = len(serverIPs)
 		if attempted > 0 && len(activeEntries) > 0 {
+			release := at.allowRevLogPeerIPs(st, serverIPs)
 			succeeded, _ = penlockrt.PushRevLogsToServers(ctx, dialWG, serverIPs, activeEntries)
+			release()
 		}
 	}
 	if hc != nil {
@@ -2352,7 +2363,9 @@ func (c *Controller) penLockOpLookupRemoveKey(zone, reqJSON string) (*PenLockRem
 		}
 		if dialWG, derr := at.newPenWGDialer(); derr == nil {
 			if ips := activeVerifiedServerPeerIPs(st, pinBefore, revBefore); len(ips) > 0 {
+				release := at.allowRevLogPeerIPs(st, ips)
 				peekedEntries, _ = at.penLockMgr.PeekRevLogsFromServers(ctx, dialWG, ips)
+				release()
 			}
 		}
 	}
@@ -2465,7 +2478,11 @@ func (c *Controller) penLockOpRemoveKey(zone, reqJSON string) (*PenLockRemoveKey
 				if dialWG == nil {
 					return nil, errors.New("revlog dialer unavailable before routine key removal")
 				}
-				if _, perr := at.penLockMgr.PullRevLogsFromServers(ctx, dialWG, ips); perr != nil {
+				release := at.allowRevLogPeerIPs(statusSt, ips)
+				_, perr := at.penLockMgr.PullRevLogsFromServers(ctx, dialWG, ips)
+				release()
+				at.sniFilter.PurgeInvalidVerifiedFlows()
+				if perr != nil {
 					return nil, fmt.Errorf("pull revlogs from servers before routine key removal: %w", perr)
 				}
 			}
@@ -2513,7 +2530,10 @@ func (c *Controller) penLockOpRemoveKey(zone, reqJSON string) (*PenLockRemoveKey
 	}
 	if reason == "stolen" && len(confirmedHashes) > len(seenCarryHashes) && statusSt != nil && dialWG != nil {
 		if ips := activeVerifiedServerPeerIPs(statusSt, pin, revCur); len(ips) > 0 {
-			if peeked, perr := at.penLockMgr.PeekRevLogsFromServers(ctx, dialWG, ips); perr == nil {
+			release := at.allowRevLogPeerIPs(statusSt, ips)
+			peeked, perr := at.penLockMgr.PeekRevLogsFromServers(ctx, dialWG, ips)
+			release()
+			if perr == nil {
 				for _, raw := range peeked {
 					collectCarry(raw)
 				}
@@ -2733,6 +2753,7 @@ func (c *Controller) penLockOpRemoveKey(zone, reqJSON string) (*PenLockRemoveKey
 		}
 	}
 
+	at.sniFilter.PurgeInvalidVerifiedFlows()
 	c.refreshPenLockSummaryAndMeta(at, lc)
 	return resp, nil
 }

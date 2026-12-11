@@ -177,12 +177,12 @@ func (c *Controller) stopZoneAndRemoveDir(zone, dir string, stateKey []byte, for
 		c.stopTunnelLocked()
 	}
 	if _, err := os.Stat(dir); err == nil {
-		if unlock, lerr := fsutil.AcquireFileLock(dir, engineLockFilename); lerr == nil {
-			_ = WipeAllPenLockFiles(dir)
-			unlock()
-		} else {
-			_ = WipeAllPenLockFiles(dir)
+		unlock, lerr := fsutil.AcquireFileLock(dir, engineLockFilename)
+		if lerr != nil {
+			return fmt.Errorf("cannot remove pen %s while another process holds its state lock: %w", zone, lerr)
 		}
+		_ = WipeAllPenLockFiles(dir)
+		unlock()
 	}
 	return os.RemoveAll(dir)
 }

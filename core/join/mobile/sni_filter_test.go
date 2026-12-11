@@ -563,10 +563,31 @@ func TestOutboundSNIFilterProtocolTransportAndGossipPortInvariants(t *testing.T)
 		t.Fatal("TCP :80 must be dropped when locked")
 	}
 
-	// 8. TCP :41645 (RevLogWGPort) allowed ONLY to verified non-core peer; blocked to core & unknown.
+	// 8. TCP :41645 (RevLogWGPort) is CLOSED when no AllowRevLogTargets lease is
+	// active, and open ONLY to leased (dstIP, dstPub) non-core peers while active.
+	aliceRaw := penlock.NodePublicBytes(aliceNode)
 	gossipAlice := buildTestTCP4Packet(clientIP, 55007, aliceIP, penlockrt.RevLogWGPort, 10, 0, packet.TCPSyn, nil)
+	if f.HandleOutboundPacket(parseTestPacket(gossipAlice), nil, nil) != filter.DropSilently {
+		t.Fatal("TCP :41645 must be dropped when no AllowRevLogTargets lease is active")
+	}
+
+	// Lease with wrong pubkey for aliceIP must NOT admit aliceIP.
+	wrongPub := penlock.NodePublicBytes(key.NewNode().Public())
+	relWrong := f.AllowRevLogTargets(map[netip.Addr][penlock.PubKeySize]byte{aliceIP: wrongPub})
+	if f.HandleOutboundPacket(parseTestPacket(gossipAlice), nil, nil) != filter.DropSilently {
+		t.Fatal("TCP :41645 with mismatched lease pubkey must be dropped")
+	}
+	relWrong()
+
+	// Overlapping leases for Alice compose cleanly; releasing lease 1 keeps lease 2 active.
+	relAlice1 := f.AllowRevLogTargets(map[netip.Addr][penlock.PubKeySize]byte{aliceIP: aliceRaw})
+	relAlice2 := f.AllowRevLogTargets(map[netip.Addr][penlock.PubKeySize]byte{aliceIP: aliceRaw})
 	if f.HandleOutboundPacket(parseTestPacket(gossipAlice), nil, nil) != filter.Accept {
-		t.Fatal("TCP :41645 to verified non-core peer must be accepted")
+		t.Fatal("TCP :41645 to leased verified non-core peer must be accepted")
+	}
+	relAlice1()
+	if f.HandleOutboundPacket(parseTestPacket(gossipAlice), nil, nil) != filter.Accept {
+		t.Fatal("TCP :41645 must remain accepted while overlapping lease 2 is still active")
 	}
 	gossipCore := buildTestTCP4Packet(clientIP, 55008, coreIP, penlockrt.RevLogWGPort, 10, 0, packet.TCPSyn, nil)
 	if f.HandleOutboundPacket(parseTestPacket(gossipCore), nil, nil) != filter.DropSilently {
@@ -577,17 +598,17 @@ func TestOutboundSNIFilterProtocolTransportAndGossipPortInvariants(t *testing.T)
 		t.Fatal("TCP :41645 to unknown peer must be dropped")
 	}
 
-	// M1: Before coreNodePub is pinned (zero corePub), TCP :41645 MUST be blocked.
+	// M1: Before coreNodePub is pinned (zero corePub), TCP :41645 MUST be blocked even with lease.
 	f.SetLockState(fx.mgr, true, true, [penlock.PubKeySize]byte{})
 	if f.HandleOutboundPacket(parseTestPacket(gossipAlice), nil, nil) != filter.DropSilently {
 		t.Fatal("TCP :41645 must be blocked before coreNodePub is verified")
 	}
-	// M1: Once coreNodePub is pinned during gatePending, TCP :41645 to verified
-	// non-revoked non-core peer IS allowed for bootstrap revlog gossip while user
-	// TCP :443 to Alice remains blocked.
+	// M1: Once coreNodePub is pinned during gatePending, TCP :41645 to leased
+	// verified non-revoked non-core peer IS allowed for bootstrap revlog gossip
+	// while user TCP :443 to Alice remains blocked.
 	f.SetLockState(fx.mgr, true, true, fx.corePub)
 	if f.HandleOutboundPacket(parseTestPacket(gossipAlice), nil, nil) != filter.Accept {
-		t.Fatal("TCP :41645 must be accepted during gatePending once coreNodePub is pinned")
+		t.Fatal("TCP :41645 must be accepted during gatePending once coreNodePub is pinned and leased")
 	}
 	userSynAlice := buildTestTCP4Packet(clientIP, 55010, aliceIP, 443, 10, 0, packet.TCPSyn, nil)
 	if f.HandleOutboundPacket(parseTestPacket(userSynAlice), nil, nil) != filter.DropSilently {
@@ -607,8 +628,14 @@ func TestOutboundSNIFilterProtocolTransportAndGossipPortInvariants(t *testing.T)
 	if f.HandleOutboundPacket(parseTestPacket(gossipSynFin), nil, nil) != filter.DropSilently {
 		t.Fatal("TCP :41645 SYN+FIN must be dropped")
 	}
-	// Revoke Alice's server node_pubkey and verify :41645 is immediately blocked.
-	aliceRaw := penlock.NodePublicBytes(aliceNode)
+	// Releasing final lease closes :41645 immediately; re-acquiring opens it until revoked.
+	relAlice2()
+	if f.HandleOutboundPacket(parseTestPacket(gossipAlice), nil, nil) != filter.DropSilently {
+		t.Fatal("TCP :41645 must close immediately after final lease release")
+	}
+	relAlice3 := f.AllowRevLogTargets(map[netip.Addr][penlock.PubKeySize]byte{aliceIP: aliceRaw})
+	defer relAlice3()
+	// Revoke Alice's server node_pubkey and verify :41645 is immediately blocked even while leased.
 	revRaw, err := penlock.SignRevocationEntry(fx.ownerPriv, penlock.RevocationEntry{
 		Version:     penlock.SchemaVersion,
 		PenZone:     zone,
@@ -1001,4 +1028,201 @@ func TestOutboundSNIFilterActiveFlowRevocationAndUnshareEnforcement(t *testing.T
 		}
 		assertValidInboundRSTAck(t, rsts[0], clientIP, 57002, bobIP, 443, 80, 301+uint32(len(hello))+12)
 	})
+}
+
+func TestOutboundSNIFilterRevokeMidDownloadACKOnly(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx := newTestPenLockFixture(t, zone)
+	clientIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	aliceIP := netip.MustParseAddr("100.64.0.9")
+	bobIP := netip.MustParseAddr("100.64.0.10")
+	aliceNode := key.NewNode().Public()
+	bobNode := key.NewNode().Public()
+	fx.addDirectServerSite(t, "photos."+zone, testMemberAlice, "alice", aliceNode, 1, false)
+	fx.addDirectServerSite(t, "notes."+zone, testMemberTomb, "bob", bobNode, 1, false)
+
+	f := NewOutboundSNIFilter(zone)
+	f.nowFn = func() time.Time { return fx.now }
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx.coreNode,
+		aliceIP: aliceNode,
+		bobIP:   bobNode,
+	})
+	f.SetLockState(fx.mgr, true, false, fx.corePub)
+
+	// Establish two active verified flows (photos and notes).
+	var rsts [][]byte
+	injectIn := func(pkt []byte) bool { rsts = append(rsts, bytes.Clone(pkt)); return true }
+
+	helloPhotos := buildSyntheticClientHello("photos."+zone, 0)
+	if f.HandleOutboundPacket(parseTestPacket(buildTestTCP4Packet(clientIP, 58001, aliceIP, 443, 100, 0, packet.TCPSyn, nil)), nil, injectIn) != filter.Accept {
+		t.Fatal("photos SYN rejected")
+	}
+	if f.HandleOutboundPacket(parseTestPacket(buildTestTCP4Packet(clientIP, 58001, aliceIP, 443, 101, 50, packet.TCPAck, helloPhotos)), nil, injectIn) != filter.Accept {
+		t.Fatal("photos ClientHello rejected")
+	}
+	// Bare ACK while still valid MUST pass.
+	ackBefore := buildTestTCP4Packet(clientIP, 58001, aliceIP, 443, 101+uint32(len(helloPhotos)), 1500, packet.TCPAck, nil)
+	if f.HandleOutboundPacket(parseTestPacket(ackBefore), nil, injectIn) != filter.Accept || len(rsts) != 0 {
+		t.Fatalf("bare ACK before unshare failed (rsts=%d)", len(rsts))
+	}
+
+	helloNotes := buildSyntheticClientHello("notes."+zone, 0)
+	if f.HandleOutboundPacket(parseTestPacket(buildTestTCP4Packet(clientIP, 58002, bobIP, 443, 200, 0, packet.TCPSyn, nil)), nil, injectIn) != filter.Accept {
+		t.Fatal("notes SYN rejected")
+	}
+	if f.HandleOutboundPacket(parseTestPacket(buildTestTCP4Packet(clientIP, 58002, bobIP, 443, 201, 70, packet.TCPAck, helloNotes)), nil, injectIn) != filter.Accept {
+		t.Fatal("notes ClientHello rejected")
+	}
+
+	// Unshare photos.<zone> while client is mid-download sending ONLY 0-byte bare ACKs.
+	tombRaw, err := penlock.SignSiteAttestation(fx.ownerPriv, penlock.SiteAttestation{
+		Version:       penlock.SchemaVersion,
+		PenZone:       zone,
+		TKAStateID:    fx.stateID[:],
+		FQDN:          "photos." + zone,
+		NodePubKey:    nil,
+		MemberID:      testMemberAlice,
+		SiteSeq:       2,
+		OwnerOverride: true,
+		TKAHead:       fx.genesis[:],
+		IssuedAt:      fx.now.Unix(),
+		ExpiresAt:     fx.now.Unix() + 86400,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.mgr.MergeLocalSiteAttestation(tombRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bare ACK on photos.<zone> MUST be dropped AND trigger an immediate valid RST|ACK!
+	ackAfter := buildTestTCP4Packet(clientIP, 58001, aliceIP, 443, 101+uint32(len(helloPhotos)), 2900, packet.TCPAck, nil)
+	if res := f.HandleOutboundPacket(parseTestPacket(ackAfter), nil, injectIn); res != filter.DropSilently || len(rsts) != 1 {
+		t.Fatalf("bare ACK after unshare = (%v, rsts=%d), want (DropSilently, 1)", res, len(rsts))
+	}
+	assertValidInboundRSTAck(t, rsts[0], clientIP, 58001, aliceIP, 443, 2900, 101+uint32(len(helloPhotos)))
+
+	// Re-establish a second flow on notes.<zone>, revoke bobNode, and verify
+	// PurgeInvalidVerifiedFlows proactively evicts notes while leaving valid core flow intact.
+	if f.HandleOutboundPacket(parseTestPacket(buildTestTCP4Packet(clientIP, 58003, coreIP, 443, 300, 0, packet.TCPSyn, nil)), nil, injectIn) != filter.Accept {
+		t.Fatal("home SYN rejected")
+	}
+	helloHome := buildSyntheticClientHello("home."+zone, 0)
+	if f.HandleOutboundPacket(parseTestPacket(buildTestTCP4Packet(clientIP, 58003, coreIP, 443, 301, 90, packet.TCPAck, helloHome)), nil, injectIn) != filter.Accept {
+		t.Fatal("home ClientHello rejected")
+	}
+	bobRaw := penlock.NodePublicBytes(bobNode)
+	revRaw, err := penlock.SignRevocationEntry(fx.ownerPriv, penlock.RevocationEntry{
+		Version:     penlock.SchemaVersion,
+		PenZone:     zone,
+		TKAStateID:  fx.stateID[:],
+		Seq:         1,
+		PrevHash:    make([]byte, penlock.HashSize),
+		KeyAddedAUM: fx.genesis[:],
+		IssuedAt:    fx.now.Unix(),
+		Revocations: []penlock.RevocationTarget{{
+			TargetType: penlock.RevTargetNodePubKey,
+			PubKey:     bobRaw[:],
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fx.mgr.IngestRevocationEntries([][]byte{revRaw}); err != nil {
+		t.Fatal(err)
+	}
+
+	f.PurgeInvalidVerifiedFlows()
+	// Notes flow was purged -> first bare ACK drops AND injects a one-shot RST|ACK;
+	// subsequent bare ACK drops silently without spamming extra RSTs; valid home.<zone> flow stays intact!
+	ackNotes := buildTestTCP4Packet(clientIP, 58002, bobIP, 443, 201+uint32(len(helloNotes)), 70, packet.TCPAck, nil)
+	if res := f.HandleOutboundPacket(parseTestPacket(ackNotes), nil, injectIn); res != filter.DropSilently || len(rsts) != 2 {
+		t.Fatalf("purged notes flow first bare ACK = (%v, rsts=%d), want (DropSilently, 2)", res, len(rsts))
+	}
+	assertValidInboundRSTAck(t, rsts[1], clientIP, 58002, bobIP, 443, 70, 201+uint32(len(helloNotes)))
+	if res := f.HandleOutboundPacket(parseTestPacket(ackNotes), nil, injectIn); res != filter.DropSilently || len(rsts) != 2 {
+		t.Fatalf("purged notes flow second bare ACK = (%v, rsts=%d), want (DropSilently, 2)", res, len(rsts))
+	}
+	ackHome := buildTestTCP4Packet(clientIP, 58003, coreIP, 443, 301+uint32(len(helloHome)), 90, packet.TCPAck, nil)
+	if res := f.HandleOutboundPacket(parseTestPacket(ackHome), nil, injectIn); res != filter.Accept {
+		t.Fatalf("valid home.<zone> flow bare ACK after purge = %v, want Accept", res)
+	}
+}
+
+func TestOutboundSNIFilterHalfCloseFinGraceAndRevocation(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx := newTestPenLockFixture(t, zone)
+	clientIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	aliceIP := netip.MustParseAddr("100.64.0.9")
+	aliceNode := key.NewNode().Public()
+	fx.addDirectServerSite(t, "photos."+zone, testMemberAlice, "alice", aliceNode, 1, false)
+
+	curNow := fx.now
+	f := NewOutboundSNIFilter(zone)
+	f.nowFn = func() time.Time { return curNow }
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx.coreNode,
+		aliceIP: aliceNode,
+	})
+	f.SetLockState(fx.mgr, true, false, fx.corePub)
+
+	hello := buildSyntheticClientHello("photos."+zone, 0)
+	openFlow := func(port uint16) uint32 {
+		if f.HandleOutboundPacket(parseTestPacket(buildTestTCP4Packet(clientIP, port, aliceIP, 443, 100, 0, packet.TCPSyn, nil)), nil, nil) != filter.Accept {
+			t.Fatalf("SYN port %d rejected", port)
+		}
+		if f.HandleOutboundPacket(parseTestPacket(buildTestTCP4Packet(clientIP, port, aliceIP, 443, 101, 50, packet.TCPAck, hello)), nil, nil) != filter.Accept {
+			t.Fatalf("ClientHello port %d rejected", port)
+		}
+		return 101 + uint32(len(hello))
+	}
+
+	// 1. Half-close FIN -> final bare ACK within 5s grace succeeds when still valid.
+	seq1 := openFlow(59001)
+	if f.HandleOutboundPacket(parseTestPacket(buildTestTCP4Packet(clientIP, 59001, aliceIP, 443, seq1, 50, packet.TCPAck|packet.TCPFin, nil)), nil, nil) != filter.Accept {
+		t.Fatal("FIN rejected")
+	}
+	curNow = curNow.Add(2 * time.Second)
+	if f.HandleOutboundPacket(parseTestPacket(buildTestTCP4Packet(clientIP, 59001, aliceIP, 443, seq1+1, 51, packet.TCPAck, nil)), nil, nil) != filter.Accept {
+		t.Fatal("final bare ACK within FIN grace window must be accepted")
+	}
+	// After grace window (> 5s), subsequent bare ACK is dropped cleanly.
+	curNow = curNow.Add(4 * time.Second)
+	if f.HandleOutboundPacket(parseTestPacket(buildTestTCP4Packet(clientIP, 59001, aliceIP, 443, seq1+1, 52, packet.TCPAck, nil)), nil, nil) != filter.DropSilently {
+		t.Fatal("bare ACK past FIN grace window must be dropped")
+	}
+
+	// 2. Half-close FIN -> site unshared before final bare ACK -> killed with RST|ACK!
+	seq2 := openFlow(59002)
+	if f.HandleOutboundPacket(parseTestPacket(buildTestTCP4Packet(clientIP, 59002, aliceIP, 443, seq2, 50, packet.TCPAck|packet.TCPFin, nil)), nil, nil) != filter.Accept {
+		t.Fatal("FIN on flow 2 rejected")
+	}
+	tombRaw, err := penlock.SignSiteAttestation(fx.ownerPriv, penlock.SiteAttestation{
+		Version:       penlock.SchemaVersion,
+		PenZone:       zone,
+		TKAStateID:    fx.stateID[:],
+		FQDN:          "photos." + zone,
+		NodePubKey:    nil,
+		MemberID:      testMemberAlice,
+		SiteSeq:       2,
+		OwnerOverride: true,
+		TKAHead:       fx.genesis[:],
+		IssuedAt:      curNow.Unix(),
+		ExpiresAt:     curNow.Unix() + 86400,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.mgr.MergeLocalSiteAttestation(tombRaw); err != nil {
+		t.Fatal(err)
+	}
+	var rsts [][]byte
+	injectIn := func(pkt []byte) bool { rsts = append(rsts, bytes.Clone(pkt)); return true }
+	if res := f.HandleOutboundPacket(parseTestPacket(buildTestTCP4Packet(clientIP, 59002, aliceIP, 443, seq2+1, 51, packet.TCPAck, nil)), nil, injectIn); res != filter.DropSilently || len(rsts) != 1 {
+		t.Fatalf("final bare ACK after revocation during FIN grace = (%v, rsts=%d), want (DropSilently, 1)", res, len(rsts))
+	}
+	assertValidInboundRSTAck(t, rsts[0], clientIP, 59002, aliceIP, 443, 51, seq2+1)
 }

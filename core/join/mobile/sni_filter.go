@@ -30,6 +30,7 @@ const (
 	maxBlockedFlows         = 512
 	blockedFlowTTL          = 30 * time.Second
 	verifiedFlowReverifyTTL = 30 * time.Second
+	verifiedFlowFinGrace    = 5 * time.Second
 	flushBatchQueueCap      = 64
 )
 
@@ -60,6 +61,7 @@ type verifiedSNIFlow struct {
 	verifiedGen uint64
 	verifiedAt  time.Time
 	lastSeen    time.Time
+	finSeen     time.Time
 }
 
 // OutboundSNIFilter enforces Pen Lock's mobile WireGuard outbound invariants
@@ -75,6 +77,11 @@ type verifiedSNIFlow struct {
 //     health on every verified data segment to close mid-connection IP-swap
 //     TOCTOU windows, injecting a valid IPv4 TCP RST|ACK back to the local OS
 //     socket on any rejection.
+type blockedFlowEntry struct {
+	at      time.Time
+	needRST bool
+}
+
 type OutboundSNIFilter struct {
 	mu          sync.Mutex
 	zone        string
@@ -88,7 +95,10 @@ type OutboundSNIFilter struct {
 
 	pending  map[flowKey]*pendingSNIFlow
 	verified map[flowKey]*verifiedSNIFlow
-	blocked  map[flowKey]time.Time
+	blocked  map[flowKey]blockedFlowEntry
+
+	nextRevLogLease uint64
+	revLogLeases    map[uint64]map[netip.Addr][penlock.PubKeySize]byte
 
 	flushGen    atomic.Uint64
 	flushCh     chan sniFlushBatch
@@ -101,12 +111,13 @@ type OutboundSNIFilter struct {
 // unlocked (pass-through) until SetLockState activates Pen Lock or gatePending.
 func NewOutboundSNIFilter(zone string) *OutboundSNIFilter {
 	return &OutboundSNIFilter{
-		zone:     strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zone), ".")),
-		peers:    make(map[netip.Addr]key.NodePublic),
-		nowFn:    time.Now,
-		pending:  make(map[flowKey]*pendingSNIFlow),
-		verified: make(map[flowKey]*verifiedSNIFlow),
-		blocked:  make(map[flowKey]time.Time),
+		zone:         strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zone), ".")),
+		peers:        make(map[netip.Addr]key.NodePublic),
+		nowFn:        time.Now,
+		pending:      make(map[flowKey]*pendingSNIFlow),
+		verified:     make(map[flowKey]*verifiedSNIFlow),
+		blocked:      make(map[flowKey]blockedFlowEntry),
+		revLogLeases: make(map[uint64]map[netip.Addr][penlock.PubKeySize]byte),
 	}
 }
 
@@ -190,13 +201,14 @@ func (f *OutboundSNIFilter) stopFlushWorker() {
 }
 
 // Close resets all tracked flows, invalidates any queued ClientHello flush
-// batches, and stops the background flush worker cleanly.
+// batches, clears revlog leases, and stops the background flush worker cleanly.
 func (f *OutboundSNIFilter) Close() {
 	if f == nil {
 		return
 	}
 	f.mu.Lock()
 	f.resetFlowsLocked()
+	clear(f.revLogLeases)
 	cancel := f.flushCancel
 	f.flushCancel = nil
 	f.flushCtx = nil
@@ -206,6 +218,131 @@ func (f *OutboundSNIFilter) Close() {
 		cancel()
 	}
 	f.flushWG.Wait()
+}
+
+// AllowRevLogTargets registers a ref-counted lease authorizing outbound TCP
+// :41645 (RevLogWGPort) traffic strictly to the listed (IPv4 -> NodePubKey)
+// server targets for the duration of an active revlog gossip RPC. Overlapping
+// leases compose independently; calling the returned release function removes
+// only this lease. When no lease is active, TCP :41645 is completely closed.
+func (f *OutboundSNIFilter) AllowRevLogTargets(targets map[netip.Addr][penlock.PubKeySize]byte) func() {
+	if f == nil || len(targets) == 0 {
+		return func() {}
+	}
+	var zeroPub [penlock.PubKeySize]byte
+	cp := make(map[netip.Addr][penlock.PubKeySize]byte, len(targets))
+	for rawIP, pub := range targets {
+		ip := rawIP.Unmap()
+		if !ip.Is4() || pub == zeroPub {
+			continue
+		}
+		cp[ip] = pub
+	}
+	if len(cp) == 0 {
+		return func() {}
+	}
+
+	f.mu.Lock()
+	if f.revLogLeases == nil {
+		f.revLogLeases = make(map[uint64]map[netip.Addr][penlock.PubKeySize]byte)
+	}
+	f.nextRevLogLease++
+	leaseID := f.nextRevLogLease
+	f.revLogLeases[leaseID] = cp
+	f.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			f.mu.Lock()
+			delete(f.revLogLeases, leaseID)
+			f.mu.Unlock()
+		})
+	}
+}
+
+func (f *OutboundSNIFilter) isRevLogTargetAllowedLocked(dstIP netip.Addr, dstPub [penlock.PubKeySize]byte) bool {
+	var zeroPub [penlock.PubKeySize]byte
+	if dstPub == zeroPub {
+		return false
+	}
+	for _, targets := range f.revLogLeases {
+		if wantPub, ok := targets[dstIP]; ok && wantPub == dstPub {
+			return true
+		}
+	}
+	return false
+}
+
+// PurgeInvalidVerifiedFlows proactively evicts any verified TCP :443 flow whose
+// peer binding, lock-pin health, site authorization, or half-close FIN grace
+// window is no longer valid (for example, immediately after SyncFromControl,
+// PullRevLogsFromServers, approve_site, revive, or remove_key).
+func (f *OutboundSNIFilter) PurgeInvalidVerifiedFlows() {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	locked := f.locked || (f.mgr != nil && f.mgr.IsLocked())
+	gatePending := f.gatePending
+	if !locked && !gatePending {
+		return
+	}
+	now := f.now()
+	var zeroPub [penlock.PubKeySize]byte
+	pinViolated := f.mgr != nil && f.mgr.LockPinViolation() != nil
+	coreMismatch := f.mgr != nil &&
+		f.mgr.CoreNodePubKey() != zeroPub &&
+		f.coreNodePub != zeroPub &&
+		f.mgr.CoreNodePubKey() != f.coreNodePub
+
+	removed := false
+	for fk, vf := range f.verified {
+		if !vf.finSeen.IsZero() && now.Sub(vf.finSeen) > verifiedFlowFinGrace {
+			delete(f.verified, fk)
+			removed = true
+			continue
+		}
+		dstPub, peerOK := f.peers[fk.dstIP]
+		if !peerOK || dstPub.IsZero() {
+			delete(f.verified, fk)
+			f.markBlockedLocked(fk, now, true)
+			removed = true
+			continue
+		}
+		dstPubBytes := penlock.NodePublicBytes(dstPub)
+		valid := dstPubBytes == vf.verifiedPub && !pinViolated && !coreMismatch
+		if valid {
+			if gatePending {
+				valid = f.coreNodePub != zeroPub &&
+					fk.dstIP == f.penDNS &&
+					fk.dstIP == peerstatus.PenCoreIPv4 &&
+					vf.verifiedPub == f.coreNodePub &&
+					vf.sni == "home."+f.zone
+			} else {
+				valid = f.mgr != nil
+			}
+		}
+		if valid && f.mgr != nil {
+			curGen := f.mgr.StateGeneration()
+			if !f.verifySNILocked(vf.sni, fk.dstIP, dstPubBytes, gatePending, now) {
+				valid = false
+			} else {
+				vf.verifiedGen = curGen
+				vf.verifiedAt = now
+			}
+		}
+		if !valid {
+			delete(f.verified, fk)
+			f.markBlockedLocked(fk, now, true)
+			removed = true
+		}
+	}
+	if removed {
+		f.flushGen.Add(1)
+	}
 }
 
 // UpdatePen atomically replaces the active pen zone, pen DNS IP, and verified
@@ -397,10 +534,13 @@ func (f *OutboundSNIFilter) handleOutboundPacket(
 			clearPendingFlow(pf)
 			delete(f.pending, fk)
 		}
+		_, wasVerified := f.verified[fk]
 		delete(f.verified, fk)
-		sendRST := dstPort == httpsPort && len(payload) > 0 && flags&packet.TCPSyn == 0 && flags&packet.TCPRst == 0
+		sendRST := dstPort == httpsPort && (len(payload) > 0 || wasVerified) && flags&packet.TCPSyn == 0 && flags&packet.TCPRst == 0
 		if sendRST {
-			f.markBlockedLocked(fk, now)
+			f.markBlockedLocked(fk, now, false)
+		} else if blocked, needRST := f.consumeBlockedLocked(fk, now); blocked && needRST && flags&packet.TCPSyn == 0 && flags&packet.TCPRst == 0 {
+			sendRST = true
 		}
 		f.mu.Unlock()
 		if sendRST {
@@ -411,9 +551,11 @@ func (f *OutboundSNIFilter) handleOutboundPacket(
 	dstPubBytes := penlock.NodePublicBytes(dstPub)
 
 	// 3. Allow TCP :41645 (RevLogWGPort) strictly to verified, non-revoked
-	// live non-core peers once coreNodePub is pinned (independent of
-	// gatePending so bootstrap revlog gossip completes before user traffic
-	// opens), rejecting TFO SYN-with-payload and malformed SYN flags.
+	// live non-core peers with an active AllowRevLogTargets lease once
+	// coreNodePub is pinned (independent of gatePending so bootstrap revlog
+	// gossip completes before user traffic opens), rejecting TFO
+	// SYN-with-payload and malformed SYN flags. When no revlog gossip RPC is
+	// running, TCP :41645 is completely closed.
 	if dstPort == penlockrt.RevLogWGPort {
 		badSyn := flags&packet.TCPSyn != 0 && (len(payload) > 0 || flags&(packet.TCPRst|packet.TCPFin) != 0)
 		allow := !badSyn &&
@@ -424,7 +566,8 @@ func (f *OutboundSNIFilter) handleOutboundPacket(
 			dstIP != f.penDNS &&
 			dstIP != peerstatus.PenCoreIPv4 &&
 			dstPubBytes != f.coreNodePub &&
-			!f.mgr.IsNodePubKeyRevoked(dstPubBytes)
+			!f.mgr.IsNodePubKeyRevoked(dstPubBytes) &&
+			f.isRevLogTargetAllowedLocked(dstIP, dstPubBytes)
 		f.mu.Unlock()
 		if allow {
 			return filter.Accept
@@ -487,8 +630,11 @@ func (f *OutboundSNIFilter) handleOutboundPacket(
 
 	// Bare ACK / FIN / RST (zero payload).
 	if len(payload) == 0 {
-		if f.isBlockedLocked(fk, now) {
+		if blocked, needRST := f.consumeBlockedLocked(fk, now); blocked {
 			f.mu.Unlock()
+			if needRST && flags&packet.TCPRst == 0 {
+				sendInboundRST(injectInbound, srcIP, srcPort, dstIP, dstPort, seq, ack, flags, 0)
+			}
 			return filter.DropSilently
 		}
 		if pf, ok := f.pending[fk]; ok {
@@ -499,7 +645,7 @@ func (f *OutboundSNIFilter) handleOutboundPacket(
 				(!gatePending && f.mgr == nil) {
 				clearPendingFlow(pf)
 				delete(f.pending, fk)
-				f.markBlockedLocked(fk, now)
+				f.markBlockedLocked(fk, now, false)
 				f.mu.Unlock()
 				return filter.DropSilently
 			}
@@ -513,17 +659,50 @@ func (f *OutboundSNIFilter) handleOutboundPacket(
 			return filter.Accept
 		}
 		if vf, ok := f.verified[fk]; ok {
-			if dstPubBytes != vf.verifiedPub ||
-				pinViolated || coreMismatch ||
-				(gatePending && (f.coreNodePub == zeroPub || dstIP != f.penDNS || dstIP != peerstatus.PenCoreIPv4 || vf.verifiedPub != f.coreNodePub)) ||
-				(!gatePending && f.mgr == nil) {
+			if !vf.finSeen.IsZero() && now.Sub(vf.finSeen) > verifiedFlowFinGrace {
 				delete(f.verified, fk)
-				f.markBlockedLocked(fk, now)
 				f.mu.Unlock()
 				return filter.DropSilently
 			}
-			if flags&(packet.TCPFin|packet.TCPRst) != 0 {
+			valid := dstPubBytes == vf.verifiedPub && !pinViolated && !coreMismatch
+			if valid {
+				if gatePending {
+					valid = f.coreNodePub != zeroPub &&
+						dstIP == f.penDNS &&
+						dstIP == peerstatus.PenCoreIPv4 &&
+						vf.verifiedPub == f.coreNodePub &&
+						vf.sni == "home."+f.zone
+				} else {
+					valid = f.mgr != nil
+				}
+			}
+			if valid && f.mgr != nil {
+				curGen := f.mgr.StateGeneration()
+				if curGen != vf.verifiedGen || now.Sub(vf.verifiedAt) >= verifiedFlowReverifyTTL {
+					if !f.verifySNILocked(vf.sni, dstIP, dstPubBytes, gatePending, now) {
+						valid = false
+					} else {
+						vf.verifiedGen = curGen
+						vf.verifiedAt = now
+					}
+				}
+			}
+			if !valid {
 				delete(f.verified, fk)
+				f.markBlockedLocked(fk, now, false)
+				f.mu.Unlock()
+				if flags&packet.TCPRst == 0 {
+					sendInboundRST(injectInbound, srcIP, srcPort, dstIP, dstPort, seq, ack, flags, 0)
+				}
+				return filter.DropSilently
+			}
+			if flags&packet.TCPRst != 0 {
+				delete(f.verified, fk)
+			} else if flags&packet.TCPFin != 0 {
+				if vf.finSeen.IsZero() {
+					vf.finSeen = now
+				}
+				vf.lastSeen = now
 			} else {
 				vf.lastSeen = now
 			}
@@ -548,7 +727,7 @@ func (f *OutboundSNIFilter) handleOutboundPacket(
 	// Verified flow: mid-connection IP-swap TOCTOU, lock-pin, and live
 	// revocation / unshare / expiry / revlog-gap enforcement on every data segment.
 	if vf, ok := f.verified[fk]; ok {
-		valid := dstPubBytes == vf.verifiedPub && !pinViolated && !coreMismatch
+		valid := vf.finSeen.IsZero() && dstPubBytes == vf.verifiedPub && !pinViolated && !coreMismatch
 		if valid {
 			if gatePending {
 				valid = f.coreNodePub != zeroPub &&
@@ -573,14 +752,14 @@ func (f *OutboundSNIFilter) handleOutboundPacket(
 		}
 		if !valid {
 			delete(f.verified, fk)
-			f.markBlockedLocked(fk, now)
+			f.markBlockedLocked(fk, now, false)
 			f.mu.Unlock()
 			sendInboundRST(injectInbound, srcIP, srcPort, dstIP, dstPort, seq, ack, flags, uint32(len(payload)))
 			return filter.DropSilently
 		}
 		vf.lastSeen = now
-		if flags&packet.TCPFin != 0 {
-			delete(f.verified, fk)
+		if flags&packet.TCPFin != 0 && vf.finSeen.IsZero() {
+			vf.finSeen = now
 		}
 		f.mu.Unlock()
 		return filter.Accept
@@ -591,7 +770,7 @@ func (f *OutboundSNIFilter) handleOutboundPacket(
 		rejectPending := func() filter.Response {
 			clearPendingFlow(pf)
 			delete(f.pending, fk)
-			f.markBlockedLocked(fk, now)
+			f.markBlockedLocked(fk, now, false)
 			f.mu.Unlock()
 			sendInboundRST(injectInbound, srcIP, srcPort, dstIP, dstPort, seq, ack, flags, uint32(len(payload)))
 			return filter.DropSilently
@@ -643,6 +822,13 @@ func (f *OutboundSNIFilter) handleOutboundPacket(
 			return filter.DropSilently
 		}
 
+		// Capture StateGeneration BEFORE verifySNILocked so a concurrent
+		// revocation committing between verification and inserting into
+		// f.verified can never be cached at the newer generation.
+		var curGen uint64
+		if f.mgr != nil {
+			curGen = f.mgr.StateGeneration()
+		}
 		// Complete ClientHello parsed: verify SNI authorization against target peer.
 		if !f.verifySNILocked(sni, dstIP, dstPubBytes, gatePending, now) {
 			return rejectPending()
@@ -654,12 +840,9 @@ func (f *OutboundSNIFilter) handleOutboundPacket(
 		pf.helloBuf = nil
 
 		if flags&packet.TCPFin == 0 {
+			f.sweepExpiredFinVerifiedLocked(now)
 			if _, exists := f.verified[fk]; !exists && len(f.verified) >= maxVerifiedFlows {
 				f.evictOldestVerifiedLocked()
-			}
-			var curGen uint64
-			if f.mgr != nil {
-				curGen = f.mgr.StateGeneration()
 			}
 			f.verified[fk] = &verifiedSNIFlow{
 				verifiedPub: dstPubBytes,
@@ -696,7 +879,7 @@ func (f *OutboundSNIFilter) handleOutboundPacket(
 	}
 
 	// Unknown or already blocked flow with data: drop and RST.
-	f.markBlockedLocked(fk, now)
+	f.markBlockedLocked(fk, now, false)
 	f.mu.Unlock()
 	sendInboundRST(injectInbound, srcIP, srcPort, dstIP, dstPort, seq, ack, flags, uint32(len(payload)))
 	return filter.DropSilently
@@ -782,6 +965,14 @@ func (f *OutboundSNIFilter) evictOldestPendingLocked() {
 	}
 }
 
+func (f *OutboundSNIFilter) sweepExpiredFinVerifiedLocked(now time.Time) {
+	for k, vf := range f.verified {
+		if !vf.finSeen.IsZero() && now.Sub(vf.finSeen) > verifiedFlowFinGrace {
+			delete(f.verified, k)
+		}
+	}
+}
+
 func (f *OutboundSNIFilter) evictOldestVerifiedLocked() {
 	var oldestKey flowKey
 	var oldestTime time.Time
@@ -798,21 +989,26 @@ func (f *OutboundSNIFilter) evictOldestVerifiedLocked() {
 	}
 }
 
-func (f *OutboundSNIFilter) isBlockedLocked(fk flowKey, now time.Time) bool {
-	ts, ok := f.blocked[fk]
+func (f *OutboundSNIFilter) consumeBlockedLocked(fk flowKey, now time.Time) (blocked, needRST bool) {
+	entry, ok := f.blocked[fk]
 	if !ok {
-		return false
+		return false, false
 	}
-	if now.Sub(ts) > blockedFlowTTL {
+	if now.Sub(entry.at) > blockedFlowTTL {
 		delete(f.blocked, fk)
-		return false
+		return false, false
 	}
-	return true
+	if entry.needRST {
+		entry.needRST = false
+		f.blocked[fk] = entry
+		return true, true
+	}
+	return true, false
 }
 
-func (f *OutboundSNIFilter) markBlockedLocked(fk flowKey, now time.Time) {
-	for k, ts := range f.blocked {
-		if now.Sub(ts) > blockedFlowTTL {
+func (f *OutboundSNIFilter) markBlockedLocked(fk flowKey, now time.Time, needRST bool) {
+	for k, entry := range f.blocked {
+		if now.Sub(entry.at) > blockedFlowTTL {
 			delete(f.blocked, k)
 		}
 	}
@@ -820,10 +1016,10 @@ func (f *OutboundSNIFilter) markBlockedLocked(fk flowKey, now time.Time) {
 		var oldestKey flowKey
 		var oldestTime time.Time
 		first := true
-		for k, ts := range f.blocked {
-			if first || ts.Before(oldestTime) {
+		for k, entry := range f.blocked {
+			if first || entry.at.Before(oldestTime) {
 				oldestKey = k
-				oldestTime = ts
+				oldestTime = entry.at
 				first = false
 			}
 		}
@@ -831,7 +1027,7 @@ func (f *OutboundSNIFilter) markBlockedLocked(fk flowKey, now time.Time) {
 			delete(f.blocked, oldestKey)
 		}
 	}
-	f.blocked[fk] = now
+	f.blocked[fk] = blockedFlowEntry{at: now, needRST: needRST}
 }
 
 func sendInboundRST(

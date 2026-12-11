@@ -401,6 +401,9 @@ func TestSplitDNSStubValidationReplyCheckAndMTUCap(t *testing.T) {
 	if !respBig.Truncated {
 		t.Fatal("expected TC=1 on MTU-capped DNS response")
 	}
+	if len(respBig.Answer) != 0 || len(respBig.Ns) != 0 || len(respBig.Extra) != 0 {
+		t.Fatalf("D-56 truncated reply must be empty TC=1, got answer=%d ns=%d extra=%d", len(respBig.Answer), len(respBig.Ns), len(respBig.Extra))
+	}
 
 	// 6. Close() returns cleanly even after repeated calls.
 	stub.Close()

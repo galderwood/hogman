@@ -401,25 +401,87 @@ func (s *desktopLockService) RemoveKey(ctx context.Context, pen, keyID, reason s
 	}, nil
 }
 
-func (s *desktopLockService) Relink(ctx context.Context, pen, handle string) (*LockRelinkResult, error) {
+func (s *desktopLockService) PlanRelink(ctx context.Context, pen, handle string) (*LockRelinkPlan, error) {
 	dir, cfg, err := s.resolvePen(pen)
 	if err != nil {
 		return nil, err
 	}
+	var dto agent.PenLockRelinkPlanDTO
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/plan-relink", agent.PenLockHandleReq{Handle: handle}, &dto); err != nil {
+		return nil, err
+	}
+	plan := &LockRelinkPlan{
+		PenZone:                    dto.PenZone,
+		Handle:                     dto.Handle,
+		MemberID:                   dto.MemberID,
+		LostPersonalDevices:        dto.LostPersonalDevices,
+		OldMemberPubKeys:           dto.OldMemberPubKeys,
+		ResumingPendingRevocations: dto.ResumingPendingRevocations,
+		PendingRevocations:         dto.PendingRevocations,
+		MemberRevoked:              dto.MemberRevoked,
+	}
+	for _, srv := range dto.Servers {
+		plan.Servers = append(plan.Servers, LockRelinkServer{
+			DeviceLabel:   srv.DeviceLabel,
+			NodePubKeyHex: srv.NodePubKeyHex,
+			NodeKeyText:   srv.NodeKeyText,
+			SASNumeric:    srv.SASNumeric,
+			SASWords:      srv.SASWords,
+			SASDisplay:    srv.SASDisplay,
+		})
+	}
+	for _, st := range dto.Sites {
+		plan.Sites = append(plan.Sites, LockRelinkSite{
+			FQDN:                st.FQDN,
+			ServerNodePubKeyHex: st.ServerNodePubKeyHex,
+			CurrentSiteSeq:      st.CurrentSiteSeq,
+			NextSiteSeq:         st.NextSiteSeq,
+			SiteSASDisplay:      st.SiteSASDisplay,
+		})
+	}
+	return plan, nil
+}
+
+func (s *desktopLockService) Relink(ctx context.Context, pen, handle string, opts LockRelinkOpts) (*LockRelinkResult, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	confirmedSites := make([]agent.PenLockRelinkConfirmedSite, len(opts.ConfirmedSites))
+	for i, st := range opts.ConfirmedSites {
+		confirmedSites[i] = agent.PenLockRelinkConfirmedSite{
+			FQDN:                st.FQDN,
+			ServerNodePubKeyHex: st.ServerNodePubKeyHex,
+			NextSiteSeq:         st.NextSiteSeq,
+		}
+	}
 	var resp agent.PenLockRelinkResp
-	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/relink", agent.PenLockHandleReq{Handle: handle}, &resp); err != nil {
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/relink", agent.PenLockRelinkReq{
+		Handle:                 handle,
+		Confirmed:              opts.Confirmed,
+		ConfirmedServerPubKeys: opts.ConfirmedServerPubKeys,
+		ConfirmedSites:         confirmedSites,
+		Resume:                 opts.Resume,
+	}, &resp); err != nil {
 		return nil, err
 	}
 	return &LockRelinkResult{
-		PenZone:           resp.PenZone,
-		Handle:            resp.Handle,
-		MemberID:          resp.MemberID,
-		ResignedServers:   resp.ResignedServers,
-		ResignedSites:     resp.ResignedSites,
-		OwnerOverride:     resp.OwnerOverride,
-		RevokedOldPubKeys: resp.RevokedOldPubKeys,
-		Token:             resp.Token,
-		ExpiresAt:         unixToTime(resp.ExpiresAtUnix),
+		PenZone:               resp.PenZone,
+		Handle:                resp.Handle,
+		MemberID:              resp.MemberID,
+		ResignedServers:       resp.ResignedServers,
+		ResignedSites:         resp.ResignedSites,
+		OwnerOverride:         resp.OwnerOverride,
+		RevokedOldPubKeys:     resp.RevokedOldPubKeys,
+		PendingRevocations:    resp.PendingRevocations,
+		RevocationError:       resp.RevocationError,
+		RevocationSyncWarning: resp.RevocationSyncWarning,
+		JournalSaved:          resp.JournalSaved,
+		Resumed:               resp.Resumed,
+		MemberRevoked:         resp.MemberRevoked,
+		TokenExpired:          resp.TokenExpired,
+		Token:                 resp.Token,
+		ExpiresAt:             unixToTime(resp.ExpiresAtUnix),
 	}, nil
 }
 

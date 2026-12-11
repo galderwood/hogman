@@ -31,6 +31,7 @@ type Agent struct {
 	Cfg         *state.AgentConfig
 	Dir         string
 	ConfigBase  string
+	SharesBase  string
 	StatusToken string
 	BinSHA256   string
 	Node        *tsnet.Server
@@ -71,6 +72,7 @@ type Agent struct {
 
 	rpcNonceMu sync.Mutex
 	rpcNonces  map[string]time.Time
+	relinkMu   sync.Mutex
 
 	mu                 sync.Mutex
 	dialCache          *dialCache

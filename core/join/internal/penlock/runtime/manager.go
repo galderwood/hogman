@@ -530,8 +530,13 @@ func (m *Manager) NextRevocationParams(signerKeyID [penlock.PubKeySize]byte) (se
 	if !foundAUM {
 		return 0, prevHash, keyAddedAUM, verify.ErrKeyAddedAUMMismatch
 	}
-	if sr, ok := rev.Signers[signerKeyID]; ok && sr.MaxSeq > 0 {
-		return sr.MaxSeq + 1, sr.LastHash, keyAddedAUM, nil
+	if sr, ok := rev.Signers[signerKeyID]; ok && sr != nil {
+		if sr.HasGap {
+			return 0, prevHash, keyAddedAUM, verify.ErrRevLogGap
+		}
+		if sr.MaxSeq > 0 {
+			return sr.MaxSeq + 1, sr.LastHash, keyAddedAUM, nil
+		}
 	}
 	return 1, [penlock.HashSize]byte{}, keyAddedAUM, nil
 }
@@ -877,7 +882,7 @@ func (m *Manager) ResolveVerifiedSite(fqdn string, nowUnix int64) (verify.SiteRe
 		return verify.SiteResolution{}, err
 	}
 
-	candidates := collectSiteCandidates(m.state, fqdn)
+	candidates := CollectSiteCandidates(m.state, fqdn)
 
 	devMap := make(map[[penlock.PubKeySize]byte][]byte, len(m.state.DeviceAttestations))
 	// Populate member attestations first, then overwrite with direct so direct always wins.
@@ -925,7 +930,12 @@ func (m *Manager) ResolveVerifiedSite(fqdn string, nowUnix int64) (verify.SiteRe
 	return res, err
 }
 
-func collectSiteCandidates(st *PinState, fqdn string) [][]byte {
+// CollectSiteCandidates gathers all unique raw CBOR SiteAttestation blobs
+// stored for fqdn across direct/member primary and conflict caches in st.
+func CollectSiteCandidates(st *PinState, fqdn string) [][]byte {
+	if st == nil {
+		return nil
+	}
 	var candidates [][]byte
 	seen := make(map[string]bool)
 	addB64 := func(b64 string) {
@@ -1841,7 +1851,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 	// tombstones and revoked-host winners) so superseded site_seq bindings can
 	// never be replayed later.
 	for fqdn := range touchedFQDNs {
-		cands := collectSiteCandidates(nextState, fqdn)
+		cands := CollectSiteCandidates(nextState, fqdn)
 		minSeq := nextState.MinObservedSiteSeq[fqdn]
 		resolved, resolveErr := verify.ResolveSite(snap, nextRev, fqdn, cands, minSeq, nowUnix, nextWatermark)
 		if (resolveErr == nil || errors.Is(resolveErr, verify.ErrSiteUnshared) || errors.Is(resolveErr, verify.ErrRevoked)) && resolved.HighestSeq > minSeq {

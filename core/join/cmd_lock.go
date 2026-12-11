@@ -250,17 +250,77 @@ type LockRemoveKeyResult struct {
 	FailedDirectPushHosts []string
 }
 
+// LockRelinkServer describes one surviving kind=="server" node displayed for
+// Spec §155 SAS fingerprint confirmation before re-signing.
+type LockRelinkServer struct {
+	DeviceLabel   string
+	NodePubKeyHex string
+	NodeKeyText   string
+	SASNumeric    string
+	SASWords      string
+	SASDisplay    string
+}
+
+// LockRelinkSite describes one hosted SiteAttestation displayed before
+// re-signing with owner_override: false and incremented site_seq.
+type LockRelinkSite struct {
+	FQDN                string
+	ServerNodePubKeyHex string
+	CurrentSiteSeq      uint64
+	NextSiteSeq         uint64
+	SiteSASDisplay      string
+}
+
+// LockRelinkPlan holds the Spec §155 pre-relink server/site SAS confirmation
+// checklist (or Step 4 pending revocation resume status).
+type LockRelinkPlan struct {
+	PenZone                    string
+	Handle                     string
+	MemberID                   string
+	Servers                    []LockRelinkServer
+	Sites                      []LockRelinkSite
+	LostPersonalDevices        []string
+	OldMemberPubKeys           int
+	ResumingPendingRevocations bool
+	PendingRevocations         int
+	MemberRevoked              bool
+}
+
+// LockRelinkConfirmedSite binds relink confirmation strictly to the exact
+// (FQDN, ServerNodePubKeyHex, NextSiteSeq) tuple displayed in PlanRelink (M-2).
+type LockRelinkConfirmedSite struct {
+	FQDN                string
+	ServerNodePubKeyHex string
+	NextSiteSeq         uint64
+}
+
+// LockRelinkOpts carries explicit confirmation bound to the exact confirmed
+// server pubkeys and site tuples, or Resume for pending Step 4 revocations.
+type LockRelinkOpts struct {
+	Confirmed              bool
+	ConfirmedServerPubKeys []string
+	ConfirmedSites         []LockRelinkConfirmedSite
+	Resume                 bool
+}
+
 // LockRelinkResult summarizes an I-111 zero-outage member re-link ceremony.
 type LockRelinkResult struct {
-	PenZone           string
-	Handle            string
-	MemberID          string
-	ResignedServers   []string
-	ResignedSites     []string
-	OwnerOverride     bool
-	RevokedOldPubKeys int
-	Token             string
-	ExpiresAt         time.Time
+	PenZone               string
+	Handle                string
+	MemberID              string
+	ResignedServers       []string
+	ResignedSites         []string
+	OwnerOverride         bool
+	RevokedOldPubKeys     int
+	PendingRevocations    int
+	RevocationError       string
+	RevocationSyncWarning string
+	JournalSaved          bool
+	Resumed               bool
+	MemberRevoked         bool
+	TokenExpired          bool
+	Token                 string
+	ExpiresAt             time.Time
 }
 
 // LockReviveMember describes one member included in a post-180d revival roster.
@@ -320,7 +380,8 @@ type lockService interface {
 	Demote(ctx context.Context, pen, handle string) (*LockDemoteResult, error)
 	LookupRemoveKeyPlan(ctx context.Context, pen, keyID, reason string) (*LockRemoveKeyPlan, error)
 	RemoveKey(ctx context.Context, pen, keyID, reason string, opts LockRemoveKeyOpts) (*LockRemoveKeyResult, error)
-	Relink(ctx context.Context, pen, handle string) (*LockRelinkResult, error)
+	PlanRelink(ctx context.Context, pen, handle string) (*LockRelinkPlan, error)
+	Relink(ctx context.Context, pen, handle string, opts LockRelinkOpts) (*LockRelinkResult, error)
 	ResetClockWatermark(ctx context.Context, pen string, confirmed bool) error
 	PlanRevive(ctx context.Context, pen string) (*LockRevivePlan, error)
 	Revive(ctx context.Context, pen string, confirmed bool) (*LockReviveResult, error)
@@ -374,7 +435,10 @@ func (unconfiguredLockService) LookupRemoveKeyPlan(context.Context, string, stri
 func (unconfiguredLockService) RemoveKey(context.Context, string, string, string, LockRemoveKeyOpts) (*LockRemoveKeyResult, error) {
 	return nil, errLockRuntimePending()
 }
-func (unconfiguredLockService) Relink(context.Context, string, string) (*LockRelinkResult, error) {
+func (unconfiguredLockService) PlanRelink(context.Context, string, string) (*LockRelinkPlan, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) Relink(context.Context, string, string, LockRelinkOpts) (*LockRelinkResult, error) {
 	return nil, errLockRuntimePending()
 }
 func (unconfiguredLockService) ResetClockWatermark(context.Context, string, bool) error {
@@ -462,11 +526,11 @@ func normalizeSASDigits(raw string) (string, error) {
 		s = s[:3] + s[4:]
 	}
 	if len(s) != 6 {
-		return "", usageErrorf("invalid --sas %q: expected 6 digits (for example: 123-456 or 123456)", raw)
+		return "", usageErrorf("invalid 6-digit SAS code %q: expected 6 digits (for example: 123-456 or 123456)", raw)
 	}
 	for i := 0; i < 6; i++ {
 		if s[i] < '0' || s[i] > '9' {
-			return "", usageErrorf("invalid --sas %q: expected 6 digits (for example: 123-456 or 123456)", raw)
+			return "", usageErrorf("invalid 6-digit SAS code %q: expected 6 digits (for example: 123-456 or 123456)", raw)
 		}
 	}
 	return s[:3] + "-" + s[3:], nil
@@ -1156,7 +1220,59 @@ func (r *lockRunner) runRemoveKey(ctx context.Context, pen, rawKeyID, rawReason,
 	return nil
 }
 
-func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string) error {
+func matchRelinkServerSAS(servers []LockRelinkServer, providedCanonical []string) error {
+	if len(providedCanonical) != len(servers) {
+		return errorf("expected %d --server-sas value(s) matching every surviving server, got %d", len(servers), len(providedCanonical))
+	}
+	used := make([]bool, len(providedCanonical))
+	for _, srv := range servers {
+		wantNumeric, err := normalizeSASDigits(srv.SASNumeric)
+		if err != nil {
+			return errorf("surviving server %s is missing a valid SAS fingerprint", orDash(srv.NodeKeyText))
+		}
+		matched := false
+		for i, got := range providedCanonical {
+			if used[i] {
+				continue
+			}
+			if sasMatches(wantNumeric, got) {
+				used[i] = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			label := srv.DeviceLabel
+			if label == "" {
+				label = srv.NodeKeyText
+			}
+			return errorf("server SAS fingerprint mismatch for surviving server %s: refusing to re-sign (verify the 6-digit SAS for every surviving server)", orDash(label))
+		}
+	}
+	return nil
+}
+
+func relinkServerDisplayFields(srv LockRelinkServer) (label, nodeKey, sasDisplay string) {
+	label = strings.TrimSpace(srv.DeviceLabel)
+	if label == "" {
+		label = "(unlabeled)"
+	}
+	nodeKey = strings.TrimSpace(srv.NodeKeyText)
+	if nodeKey == "" && srv.NodePubKeyHex != "" {
+		nodeKey = "nodekey:" + srv.NodePubKeyHex
+	}
+	sasDisplay = strings.TrimSpace(srv.SASDisplay)
+	if sasDisplay == "" && srv.SASNumeric != "" {
+		if srv.SASWords != "" {
+			sasDisplay = srv.SASNumeric + " (" + srv.SASWords + ")"
+		} else {
+			sasDisplay = srv.SASNumeric
+		}
+	}
+	return label, nodeKey, sasDisplay
+}
+
+func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serverSASFlags []string, confirmRelink, resumeFlag bool) error {
 	qPen, err := resolveLockPenFlag(pen)
 	if err != nil {
 		return err
@@ -1165,34 +1281,249 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string) error
 	if err != nil {
 		return err
 	}
-
-	res, err := r.svc.Relink(ctx, qPen, handle)
-	if err != nil {
-		return err
+	if resumeFlag && len(serverSASFlags) > 0 {
+		return usageErrorf("--server-sas cannot be combined with --resume")
 	}
+	normalizedServerSAS := make([]string, 0, len(serverSASFlags))
+	for _, rawSAS := range serverSASFlags {
+		norm, serr := normalizeSASDigits(rawSAS)
+		if serr != nil {
+			return serr
+		}
+		normalizedServerSAS = append(normalizedServerSAS, norm)
+	}
+
+	var res *LockRelinkResult
+	if resumeFlag {
+		res, err = r.svc.Relink(ctx, qPen, handle, LockRelinkOpts{Resume: true})
+		if err != nil {
+			return err
+		}
+	} else {
+		plan, perr := r.svc.PlanRelink(ctx, qPen, handle)
+		if perr != nil {
+			return perr
+		}
+		if plan == nil {
+			return errorf("relink plan returned empty result")
+		}
+		if plan.ResumingPendingRevocations {
+			r.ui.Say("Pending Pen Lock re-link revocations for %s (%s):", orDash(plan.Handle), orDash(plan.PenZone))
+			if plan.MemberRevoked {
+				r.ui.Say("  ⚠ %s was permanently kicked since this re-link started; the pending re-link token is invalidated.", orDash(plan.Handle))
+				r.ui.Say("  Resuming Step 4 will finish revoking %d remaining old key(s) and clear the pending journal.", plan.PendingRevocations)
+			} else {
+				r.ui.Say("  Steps 1-3 already completed; %d old key/device revocation(s) remain.", plan.PendingRevocations)
+				r.ui.Say("  Resuming Step 4 will finish revoking old keys without minting a second token.")
+			}
+			if !confirmRelink {
+				if !r.ui.IsTerminal() {
+					return errorf("pending relink revocations exist for %q (%d remaining); run '%s lock relink %s --resume' to complete Step 4",
+						handle, plan.PendingRevocations, cliBinaryName(), handle)
+				}
+				if !r.ui.Confirm(fmt.Sprintf("Resume Step 4 revocations (%d remaining) for %s?", plan.PendingRevocations, handle)) {
+					return errorf("aborted: pending relink revocations remain for %q (run '%s lock relink %s --resume' later)", handle, cliBinaryName(), handle)
+				}
+			}
+			res, err = r.svc.Relink(ctx, qPen, handle, LockRelinkOpts{Resume: true})
+			if err != nil {
+				return err
+			}
+		} else {
+			r.ui.Say("Pen Lock I-111 member re-link plan (%s):", orDash(plan.PenZone))
+			r.ui.Say("  Handle:           %s", orDash(plan.Handle))
+			if plan.MemberID != "" {
+				r.ui.Say("  Member ID:        %s", plan.MemberID)
+			}
+			r.ui.Say("  Old member keys:  %d", plan.OldMemberPubKeys)
+			r.ui.Say("\nLost personal devices to delete & revoke (%d):", len(plan.LostPersonalDevices))
+			if len(plan.LostPersonalDevices) == 0 {
+				r.ui.Say("  (none)")
+			}
+			for _, dev := range plan.LostPersonalDevices {
+				r.ui.Say("  - %s", dev)
+			}
+			r.ui.Say("\nSurviving servers to re-sign (%d):", len(plan.Servers))
+			if len(plan.Servers) == 0 {
+				r.ui.Say("  (none)")
+			}
+			for _, srv := range plan.Servers {
+				label, nodeKey, sasDisplay := relinkServerDisplayFields(srv)
+				r.ui.Say("  - %s", label)
+				r.ui.Say("      Node key: %s", orDash(nodeKey))
+				r.ui.Say("      SAS:      %s", orDash(sasDisplay))
+			}
+			r.ui.Say("\nHosted sites to re-sign (%d):", len(plan.Sites))
+			if len(plan.Sites) == 0 {
+				r.ui.Say("  (none)")
+			}
+			for _, st := range plan.Sites {
+				r.ui.Say("  - %s (site_seq: %d -> %d, owner_override: false)", st.FQDN, st.CurrentSiteSeq, st.NextSiteSeq)
+				if st.ServerNodePubKeyHex != "" {
+					r.ui.Say("      Server:   nodekey:%s", st.ServerNodePubKeyHex)
+				}
+				if st.SiteSASDisplay != "" {
+					r.ui.Say("      Site SAS: %s", st.SiteSASDisplay)
+				}
+			}
+
+			// Spec §155 confirmation gate: global --yes NEVER bypasses server SAS
+			// verification or relink confirmation.
+			if len(plan.Servers) > 0 {
+				if len(normalizedServerSAS) > 0 {
+					if merr := matchRelinkServerSAS(plan.Servers, normalizedServerSAS); merr != nil {
+						return merr
+					}
+					if !confirmRelink {
+						if !r.ui.IsTerminal() {
+							return errorf("relinking %q non-interactively requires --confirm-relink alongside --server-sas (--yes is not accepted)", handle)
+						}
+						prompt := fmt.Sprintf("Proceed with I-111 re-link for %q (re-sign %d server(s) & %d site(s), revoke old keys, mint new token)?",
+							handle, len(plan.Servers), len(plan.Sites))
+						if !r.ui.Confirm(prompt) {
+							return errorf("aborted: re-link cancelled")
+						}
+					}
+				} else {
+					if !r.ui.IsTerminal() {
+						return errorf("relinking %q with %d surviving server(s) requires interactive per-server SAS confirmation on a terminal or --server-sas <6-digit> for every surviving server plus --confirm-relink (--yes cannot bypass SAS verification)",
+							handle, len(plan.Servers))
+					}
+					for _, srv := range plan.Servers {
+						label, nodeKey, sasDisplay := relinkServerDisplayFields(srv)
+						if strings.TrimSpace(srv.SASNumeric) == "" {
+							return errorf("cannot confirm surviving server %s: missing SAS fingerprint", label)
+						}
+						prompt := fmt.Sprintf("Confirm surviving server %s (%s) shows exact SAS %s and re-sign it?", label, nodeKey, sasDisplay)
+						if !r.ui.Confirm(prompt) {
+							return errorf("aborted: server SAS confirmation cancelled; nothing was changed")
+						}
+					}
+					if !confirmRelink {
+						prompt := fmt.Sprintf("Proceed with I-111 re-link for %q (re-sign %d server(s) & %d site(s), revoke old keys, mint new token)?",
+							handle, len(plan.Servers), len(plan.Sites))
+						if !r.ui.Confirm(prompt) {
+							return errorf("aborted: re-link cancelled")
+						}
+					}
+				}
+			} else {
+				if len(normalizedServerSAS) > 0 {
+					return errorf("unexpected --server-sas: %q has no surviving servers to verify", handle)
+				}
+				if !confirmRelink {
+					if !r.ui.IsTerminal() {
+						return errorf("relinking %q requires interactive confirmation on a terminal or explicit --confirm-relink (--yes is not accepted)", handle)
+					}
+					prompt := fmt.Sprintf("Proceed with I-111 re-link for %q (delete/revoke lost personal devices, revoke %d old member key(s), mint new token)?",
+						handle, plan.OldMemberPubKeys)
+					if !r.ui.Confirm(prompt) {
+						return errorf("aborted: re-link cancelled")
+					}
+				}
+			}
+
+			confirmedServers := make([]string, len(plan.Servers))
+			for i, srv := range plan.Servers {
+				confirmedServers[i] = srv.NodePubKeyHex
+			}
+			confirmedSites := make([]LockRelinkConfirmedSite, len(plan.Sites))
+			for i, st := range plan.Sites {
+				confirmedSites[i] = LockRelinkConfirmedSite{
+					FQDN:                st.FQDN,
+					ServerNodePubKeyHex: st.ServerNodePubKeyHex,
+					NextSiteSeq:         st.NextSiteSeq,
+				}
+			}
+			res, err = r.svc.Relink(ctx, qPen, handle, LockRelinkOpts{
+				Confirmed:              true,
+				ConfirmedServerPubKeys: confirmedServers,
+				ConfirmedSites:         confirmedSites,
+			})
+			if err != nil {
+				return err
+			}
+		}
+	}
+
 	if res == nil {
 		return errorf("relink returned empty result")
 	}
 	if res.OwnerOverride {
 		return errorf("refusing re-link output: I-111 zero-outage handoff requires owner_override: false")
 	}
-	if strings.TrimSpace(res.Token) == "" {
-		return errorf("relink returned an empty token")
-	}
-	if hasURLScheme(res.Token) {
-		return errorf("refusing re-link output: locked-pen tokens must never be URLs")
-	}
 
-	r.ui.Say("✓ Re-linked %s (I-111 zero-outage handoff, pen: %s)", orDash(res.Handle), orDash(res.PenZone))
-	r.ui.Say("  Re-signed servers: %s", formatListOrNone(res.ResignedServers))
-	r.ui.Say("  Re-signed sites:   %s", formatListOrNone(res.ResignedSites))
-	r.ui.Say("  Site continuity:   owner_override: false (member retains site namespace continuity)")
-	r.ui.Say("  Revoked lost keys: %d", res.RevokedOldPubKeys)
-	if !res.ExpiresAt.IsZero() {
-		r.ui.Say("  Token expires:     %s", res.ExpiresAt.UTC().Format(time.RFC3339))
+	// M-4: If the member was permanently kicked before Step 4 resumed, never
+	// output a usable re-link token; report old-key revocation completion and
+	// journal cleanup instead.
+	if res.MemberRevoked {
+		if res.PendingRevocations == 0 && res.RevocationError == "" {
+			r.ui.Say("\n✓ Completed pending old-key revocations for kicked member %s (pen: %s); pending relink journal cleared (re-link token invalidated).",
+				orDash(res.Handle), orDash(res.PenZone))
+		} else {
+			r.ui.Say("\nMember %s is permanently revoked (pen: %s); re-link token is invalidated and omitted.",
+				orDash(res.Handle), orDash(res.PenZone))
+		}
+		r.ui.Say("  Revoked lost keys: %d", res.RevokedOldPubKeys)
+	} else {
+		if strings.TrimSpace(res.Token) == "" {
+			return errorf("relink returned an empty token")
+		}
+		if hasURLScheme(res.Token) {
+			return errorf("refusing re-link output: locked-pen tokens must never be URLs")
+		}
+
+		// L2 / L-3: ALWAYS print the minted token FIRST before checking partial
+		// revocation failure so a valid token is NEVER lost even if Step 4 fails.
+		// If the resumed token has already expired (L-3), warn prominently instead
+		// of advising the operator to send it.
+		if res.TokenExpired {
+			r.ui.Say("\n✓ Resumed old-key revocations for %s (pen: %s)", orDash(res.Handle), orDash(res.PenZone))
+			expDesc := "earlier"
+			if !res.ExpiresAt.IsZero() {
+				expDesc = res.ExpiresAt.UTC().Format(time.RFC3339)
+			}
+			r.ui.Say("\n⚠ WARNING: The previously minted re-link token expired at %s.", expDesc)
+			r.ui.Say("  Do NOT send the expired token. If %s has not joined yet, run '%s lock relink %s' to mint a fresh re-link token.",
+				orDash(res.Handle), cliBinaryName(), handle)
+		} else {
+			if res.PendingRevocations > 0 || res.RevocationError != "" {
+				r.ui.Say("\nRe-link token for %s (pen: %s) — SAVE THIS TOKEN NOW:", orDash(res.Handle), orDash(res.PenZone))
+			} else if res.Resumed {
+				r.ui.Say("\n✓ Resumed and completed re-link for %s (I-111 zero-outage handoff, pen: %s)", orDash(res.Handle), orDash(res.PenZone))
+			} else {
+				r.ui.Say("\n✓ Re-linked %s (I-111 zero-outage handoff, pen: %s)", orDash(res.Handle), orDash(res.PenZone))
+			}
+			if !res.ExpiresAt.IsZero() {
+				r.ui.Say("  Token expires:     %s", res.ExpiresAt.UTC().Format(time.RFC3339))
+			}
+			r.ui.Say("\n%s\n", res.Token)
+			r.ui.Say("Send this code privately. Do NOT open it in a browser — run '%s join' and paste at the hidden prompt.", cliBinaryName())
+		}
+		r.ui.Say("  Re-signed servers: %s", formatListOrNone(res.ResignedServers))
+		r.ui.Say("  Re-signed sites:   %s", formatListOrNone(res.ResignedSites))
+		r.ui.Say("  Site continuity:   owner_override: false (member retains site namespace continuity)")
+		r.ui.Say("  Revoked lost keys: %d", res.RevokedOldPubKeys)
 	}
-	r.ui.Say("\n%s\n", res.Token)
-	r.ui.Say("Send this code privately. Do NOT open it in a browser — run '%s join' and paste at the hidden prompt.", cliBinaryName())
+	if strings.TrimSpace(res.RevocationSyncWarning) != "" {
+		r.ui.Say("⚠ NOTE: %s", res.RevocationSyncWarning)
+	}
+	if res.PendingRevocations > 0 || res.RevocationError != "" {
+		errDetail := strings.TrimSpace(res.RevocationError)
+		if errDetail == "" {
+			errDetail = "incomplete Step 4 revocation"
+		}
+		r.ui.Say("\n⚠ WARNING: Step 4 revocation did NOT finish (%d pending target(s)): %s",
+			res.PendingRevocations, errDetail)
+		if res.JournalSaved {
+			r.ui.Say("  Resume safely without minting a second token: %s lock relink %s --resume", cliBinaryName(), handle)
+			return errorf("relink partially completed: %d revocation target(s) still pending (%s); run '%s lock relink %s --resume'",
+				res.PendingRevocations, errDetail, cliBinaryName(), handle)
+		}
+		r.ui.Say("  Pending relink journal could NOT be persisted to disk; fix disk space/permissions and revoke the remaining old keys/devices manually.")
+		return errorf("relink partially completed: %d revocation target(s) still pending and pending relink journal was not saved (%s)",
+			res.PendingRevocations, errDetail)
+	}
 	return nil
 }
 
@@ -1408,14 +1739,22 @@ func newLockCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 	removeKeyC.Flags().BoolVar(&confirmRemoveKey, "confirm-remove-key", false, "confirm permanent key removal non-interactively (scripts/tests only)")
 	removeKeyC.Flags().StringArrayVar(&carryRevocations, "carry-revocation", nil, "64-hex hash of a stolen-key revocation entry to explicitly carry forward (repeatable, --reason stolen only)")
 
+	var (
+		relinkServerSAS []string
+		confirmRelink   bool
+		resumeRelink    bool
+	)
 	relinkC := &cobra.Command{
 		Use:   "relink <handle>",
 		Short: "Run I-111 zero-outage member re-link ceremony (owner_override: false)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runRelink(cmdContext(cmd), lockPen, args[0])
+			return r.runRelink(cmdContext(cmd), lockPen, args[0], relinkServerSAS, confirmRelink, resumeRelink)
 		},
 	}
+	relinkC.Flags().StringArrayVar(&relinkServerSAS, "server-sas", nil, "6-digit SAS fingerprint of each surviving server to verify non-interactively (repeatable; --yes cannot bypass)")
+	relinkC.Flags().BoolVar(&confirmRelink, "confirm-relink", false, "confirm I-111 member re-link non-interactively (scripts/tests only; surviving servers still require --server-sas)")
+	relinkC.Flags().BoolVar(&resumeRelink, "resume", false, "resume interrupted Step 4 old-key revocations from pending_penlock_relink.json without minting a second token")
 
 	var confirmClockReset bool
 	resetClockC := &cobra.Command{

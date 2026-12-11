@@ -26,7 +26,8 @@ type fakeLockService struct {
 	demoteFn              func(ctx context.Context, pen, handle string) (*LockDemoteResult, error)
 	lookupRemoveKeyPlanFn func(ctx context.Context, pen, keyID, reason string) (*LockRemoveKeyPlan, error)
 	removeKeyFn           func(ctx context.Context, pen, keyID, reason string, opts LockRemoveKeyOpts) (*LockRemoveKeyResult, error)
-	relinkFn              func(ctx context.Context, pen, handle string) (*LockRelinkResult, error)
+	planRelinkFn          func(ctx context.Context, pen, handle string) (*LockRelinkPlan, error)
+	relinkFn              func(ctx context.Context, pen, handle string, opts LockRelinkOpts) (*LockRelinkResult, error)
 	resetClockFn          func(ctx context.Context, pen string, confirmed bool) error
 	planReviveFn          func(ctx context.Context, pen string) (*LockRevivePlan, error)
 	reviveFn              func(ctx context.Context, pen string, confirmed bool) (*LockReviveResult, error)
@@ -71,8 +72,11 @@ func (f *fakeLockService) LookupRemoveKeyPlan(ctx context.Context, pen, keyID, r
 func (f *fakeLockService) RemoveKey(ctx context.Context, pen, keyID, reason string, opts LockRemoveKeyOpts) (*LockRemoveKeyResult, error) {
 	return f.removeKeyFn(ctx, pen, keyID, reason, opts)
 }
-func (f *fakeLockService) Relink(ctx context.Context, pen, handle string) (*LockRelinkResult, error) {
-	return f.relinkFn(ctx, pen, handle)
+func (f *fakeLockService) PlanRelink(ctx context.Context, pen, handle string) (*LockRelinkPlan, error) {
+	return f.planRelinkFn(ctx, pen, handle)
+}
+func (f *fakeLockService) Relink(ctx context.Context, pen, handle string, opts LockRelinkOpts) (*LockRelinkResult, error) {
+	return f.relinkFn(ctx, pen, handle, opts)
 }
 func (f *fakeLockService) ResetClockWatermark(ctx context.Context, pen string, confirmed bool) error {
 	return f.resetClockFn(ctx, pen, confirmed)
@@ -882,42 +886,397 @@ func TestLockRelinkResetClockAndRevive(t *testing.T) {
 	t.Parallel()
 	seedToken, _, _ := makeTestPenLockTokens(t)
 
-	t.Run("relink confirms owner_override=false and outputs non-URL token", func(t *testing.T) {
+	t.Run("relink confirms Spec 155 server SAS and site checklist, enforces no --yes bypass, and handles L2 partial failure/resume", func(t *testing.T) {
 		t.Parallel()
-		var out, errOut bytes.Buffer
-		svc := &fakeLockService{
-			relinkFn: func(_ context.Context, _, handle string) (*LockRelinkResult, error) {
-				return &LockRelinkResult{
-					PenZone:           "bobo.pens.example.com",
-					Handle:            handle,
-					MemberID:          "0195a000-0000-7000-8000-000000000004",
-					ResignedServers:   []string{"pi-box"},
-					ResignedSites:     []string{"notes.alice.bobo.pens.example.com"},
-					OwnerOverride:     false,
-					RevokedOldPubKeys: 2,
-					Token:             seedToken,
-				}, nil
-			},
+		stateID, nodePub := makeTestSASMaterial()
+		srv1Hex := hex.EncodeToString(nodePub[:])
+		srv1SAS, err := penlock.ComputeDeviceSAS("bobo.pens.example.com", stateID, nodePub, penlock.KindServer)
+		if err != nil {
+			t.Fatal(err)
 		}
-		u := &ui.UI{Out: &out, Err: &errOut}
-		rc := runCLI([]string{"lock", "relink", "alice"}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
-		if rc != 0 {
-			t.Fatalf("relink rc=%d err=%q", rc, errOut.String())
+		siteFQDN := "notes.alice.bobo.pens.example.com"
+		siteSAS, err := penlock.ComputeSiteSAS("bobo.pens.example.com", stateID, nodePub, siteFQDN)
+		if err != nil {
+			t.Fatal(err)
 		}
-		for _, want := range []string{"owner_override: false", "pi-box", "notes.alice.bobo.pens.example.com", seedToken, "Do NOT open it in a browser"} {
-			if !strings.Contains(out.String(), want) {
-				t.Errorf("relink output missing %q:\n%s", want, out.String())
+		basePlan := &LockRelinkPlan{
+			PenZone:  "bobo.pens.example.com",
+			Handle:   "alice",
+			MemberID: "0195a000-0000-7000-8000-000000000004",
+			Servers: []LockRelinkServer{{
+				DeviceLabel:   "pi-box",
+				NodePubKeyHex: srv1Hex,
+				NodeKeyText:   "nodekey:" + srv1Hex,
+				SASNumeric:    srv1SAS.Numeric,
+				SASWords:      srv1SAS.WordsString(),
+				SASDisplay:    srv1SAS.String(),
+			}},
+			Sites: []LockRelinkSite{{
+				FQDN:                siteFQDN,
+				ServerNodePubKeyHex: srv1Hex,
+				CurrentSiteSeq:      2,
+				NextSiteSeq:         3,
+				SiteSASDisplay:      siteSAS.String(),
+			}},
+			LostPersonalDevices: []string{"alice-phone (nodekey:deadbeef)"},
+			OldMemberPubKeys:    1,
+		}
+
+		// 1. Non-TTY with --yes alone MUST fail closed without calling Relink!
+		{
+			var out, errOut bytes.Buffer
+			svc := &fakeLockService{
+				planRelinkFn: func(context.Context, string, string) (*LockRelinkPlan, error) { return basePlan, nil },
+				relinkFn: func(context.Context, string, string, LockRelinkOpts) (*LockRelinkResult, error) {
+					t.Fatal("--yes alone MUST NOT bypass server SAS confirmation")
+					return nil, nil
+				},
+			}
+			uNoTTY := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+			if rc := runCLI([]string{"lock", "relink", "alice", "--yes"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc}); rc != 1 || !strings.Contains(errOut.String(), "--server-sas") {
+				t.Fatalf("non-TTY --yes alone: rc=%d err=%q", rc, errOut.String())
+			}
+			// Full untruncated nodekey + SAS + site must have been printed before refusing (D-56).
+			for _, want := range []string{"nodekey:" + srv1Hex, srv1SAS.String(), siteFQDN, "2 -> 3", "owner_override: false", siteSAS.String()} {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("relink plan output missing %q:\n%s", want, out.String())
+				}
+			}
+			// --confirm-relink alone (without --server-sas) MUST also fail closed when surviving servers exist!
+			out.Reset()
+			errOut.Reset()
+			if rc := runCLI([]string{"lock", "relink", "alice", "--confirm-relink", "--yes"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc}); rc != 1 || !strings.Contains(errOut.String(), "--server-sas") {
+				t.Fatalf("non-TTY --confirm-relink without --server-sas: rc=%d err=%q", rc, errOut.String())
+			}
+			// Mismatched --server-sas MUST fail closed!
+			wrongSAS := "000-000"
+			if wrongSAS == srv1SAS.Numeric {
+				wrongSAS = "999-999"
+			}
+			out.Reset()
+			errOut.Reset()
+			if rc := runCLI([]string{"lock", "relink", "alice", "--server-sas", wrongSAS, "--confirm-relink"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc}); rc != 1 || !strings.Contains(errOut.String(), "SAS fingerprint mismatch") {
+				t.Fatalf("mismatched --server-sas: rc=%d err=%q", rc, errOut.String())
 			}
 		}
 
-		// Defense-in-depth: refuse if service sets OwnerOverride=true.
-		out.Reset()
-		errOut.Reset()
-		svc.relinkFn = func(_ context.Context, _, handle string) (*LockRelinkResult, error) {
-			return &LockRelinkResult{Handle: handle, OwnerOverride: true, Token: seedToken}, nil
+		// 2. Non-TTY with exact --server-sas + --confirm-relink succeeds and passes confirmed rosters!
+		{
+			var out, errOut bytes.Buffer
+			var gotOpts LockRelinkOpts
+			svc := &fakeLockService{
+				planRelinkFn: func(context.Context, string, string) (*LockRelinkPlan, error) { return basePlan, nil },
+				relinkFn: func(_ context.Context, _, handle string, opts LockRelinkOpts) (*LockRelinkResult, error) {
+					gotOpts = opts
+					return &LockRelinkResult{
+						PenZone:           "bobo.pens.example.com",
+						Handle:            handle,
+						MemberID:          basePlan.MemberID,
+						ResignedServers:   []string{"pi-box"},
+						ResignedSites:     []string{siteFQDN},
+						OwnerOverride:     false,
+						RevokedOldPubKeys: 2,
+						Token:             seedToken,
+					}, nil
+				},
+			}
+			uNoTTY := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+			rc := runCLI([]string{"lock", "relink", "alice", "--server-sas", srv1SAS.Numeric, "--confirm-relink"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc})
+			if rc != 0 || !gotOpts.Confirmed || len(gotOpts.ConfirmedServerPubKeys) != 1 || gotOpts.ConfirmedServerPubKeys[0] != srv1Hex ||
+				len(gotOpts.ConfirmedSites) != 1 || gotOpts.ConfirmedSites[0].FQDN != siteFQDN ||
+				gotOpts.ConfirmedSites[0].ServerNodePubKeyHex != srv1Hex || gotOpts.ConfirmedSites[0].NextSiteSeq != 3 {
+				t.Fatalf("non-TTY confirmed relink: rc=%d opts=%+v err=%q", rc, gotOpts, errOut.String())
+			}
+			for _, want := range []string{"owner_override: false", "pi-box", siteFQDN, seedToken, "Do NOT open it in a browser"} {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("relink output missing %q:\n%s", want, out.String())
+				}
+			}
+
+			// Defense-in-depth: refuse if service sets OwnerOverride=true.
+			out.Reset()
+			errOut.Reset()
+			svc.relinkFn = func(_ context.Context, _, handle string, _ LockRelinkOpts) (*LockRelinkResult, error) {
+				return &LockRelinkResult{Handle: handle, OwnerOverride: true, Token: seedToken}, nil
+			}
+			if rc := runCLI([]string{"lock", "relink", "alice", "--server-sas", srv1SAS.Numeric, "--confirm-relink"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc}); rc != 1 {
+				t.Fatalf("relink owner_override=true rc=%d, want 1", rc)
+			}
 		}
-		if rc := runCLI([]string{"lock", "relink", "alice"}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc}); rc != 1 {
-			t.Fatalf("relink owner_override=true rc=%d, want 1", rc)
+
+		// 3. Interactive TTY prompts per-server SAS confirmation + final confirmation.
+		{
+			var out, errOut bytes.Buffer
+			var prompts []string
+			svc := &fakeLockService{
+				planRelinkFn: func(context.Context, string, string) (*LockRelinkPlan, error) { return basePlan, nil },
+				relinkFn: func(_ context.Context, _, handle string, opts LockRelinkOpts) (*LockRelinkResult, error) {
+					return &LockRelinkResult{
+						PenZone:           "bobo.pens.example.com",
+						Handle:            handle,
+						ResignedServers:   []string{"pi-box"},
+						ResignedSites:     []string{siteFQDN},
+						OwnerOverride:     false,
+						RevokedOldPubKeys: 2,
+						Token:             seedToken,
+					}, nil
+				},
+			}
+			uTTY := &ui.UI{
+				Out:          &out,
+				Err:          &errOut,
+				IsTerminalFn: func() bool { return true },
+				ConfirmFn: func(p string) bool {
+					prompts = append(prompts, p)
+					return true
+				},
+			}
+			if rc := runCLI([]string{"lock", "relink", "alice"}, cliHandlers{ui: uTTY, out: &out, errOut: &errOut, lock: svc}); rc != 0 {
+				t.Fatalf("interactive relink: rc=%d err=%q", rc, errOut.String())
+			}
+			if len(prompts) != 2 || !strings.Contains(prompts[0], srv1SAS.String()) || !strings.Contains(prompts[0], "nodekey:"+srv1Hex) {
+				t.Fatalf("expected per-server SAS prompt + final confirm, got %q", prompts)
+			}
+		}
+
+		// 4. L2 partial revocation failure with JournalSaved=true prints res.Token FIRST,
+		// prints warning + --resume command, AND returns non-zero!
+		{
+			var out, errOut bytes.Buffer
+			svc := &fakeLockService{
+				planRelinkFn: func(context.Context, string, string) (*LockRelinkPlan, error) { return basePlan, nil },
+				relinkFn: func(_ context.Context, _, handle string, _ LockRelinkOpts) (*LockRelinkResult, error) {
+					return &LockRelinkResult{
+						PenZone:            "bobo.pens.example.com",
+						Handle:             handle,
+						ResignedServers:    []string{"pi-box"},
+						ResignedSites:      []string{siteFQDN},
+						OwnerOverride:      false,
+						RevokedOldPubKeys:  0,
+						PendingRevocations: 2,
+						RevocationError:    "revlog append failed",
+						JournalSaved:       true,
+						Token:              seedToken,
+					}, nil
+				},
+			}
+			uNoTTY := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+			rc := runCLI([]string{"lock", "relink", "alice", "--server-sas", srv1SAS.Numeric, "--confirm-relink"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc})
+			if rc != 1 {
+				t.Fatalf("L2 partial failure rc=%d, want 1", rc)
+			}
+			tokIdx := strings.Index(out.String(), seedToken)
+			warnIdx := strings.Index(out.String(), "hogman lock relink alice --resume")
+			if tokIdx < 0 || warnIdx < 0 || tokIdx > warnIdx || !strings.Contains(out.String(), "revlog append failed") {
+				t.Fatalf("L2 partial failure MUST print token BEFORE warning with exact error and --resume:\nout=%s\nerr=%s", out.String(), errOut.String())
+			}
+		}
+
+		// 4b. M-6: Partial revocation failure with JournalSaved=false prints token FIRST
+		// and warns that journal was NOT saved WITHOUT advising --resume!
+		{
+			var out, errOut bytes.Buffer
+			svc := &fakeLockService{
+				planRelinkFn: func(context.Context, string, string) (*LockRelinkPlan, error) { return basePlan, nil },
+				relinkFn: func(_ context.Context, _, handle string, _ LockRelinkOpts) (*LockRelinkResult, error) {
+					return &LockRelinkResult{
+						PenZone:            "bobo.pens.example.com",
+						Handle:             handle,
+						ResignedServers:    []string{"pi-box"},
+						ResignedSites:      []string{siteFQDN},
+						OwnerOverride:      false,
+						RevokedOldPubKeys:  0,
+						PendingRevocations: 2,
+						RevocationError:    "disk full",
+						JournalSaved:       false,
+						Token:              seedToken,
+					}, nil
+				},
+			}
+			uNoTTY := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+			rc := runCLI([]string{"lock", "relink", "alice", "--server-sas", srv1SAS.Numeric, "--confirm-relink"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc})
+			if rc != 1 {
+				t.Fatalf("M-6 unsaved journal rc=%d, want 1", rc)
+			}
+			if !strings.Contains(out.String(), seedToken) || !strings.Contains(out.String(), "could NOT be persisted to disk") {
+				t.Fatalf("M-6 output missing token or unsaved journal warning:\n%s", out.String())
+			}
+			if strings.Contains(out.String(), "--resume") || strings.Contains(errOut.String(), "--resume") {
+				t.Fatalf("M-6 MUST NOT advise --resume when JournalSaved=false:\nout=%s\nerr=%s", out.String(), errOut.String())
+			}
+		}
+
+		// 4c. L-3: Resumed expired token prints prominent expiration warning instead of send instructions!
+		{
+			var out, errOut bytes.Buffer
+			svc := &fakeLockService{
+				relinkFn: func(_ context.Context, _, handle string, opts LockRelinkOpts) (*LockRelinkResult, error) {
+					return &LockRelinkResult{
+						PenZone:               "bobo.pens.example.com",
+						Handle:                handle,
+						OwnerOverride:         false,
+						RevokedOldPubKeys:     2,
+						Resumed:               true,
+						TokenExpired:          true,
+						Token:                 seedToken,
+						ExpiresAt:             time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+						RevocationSyncWarning: "persisted locally; re-sync later",
+					}, nil
+				},
+			}
+			uNoTTY := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+			rc := runCLI([]string{"lock", "relink", "alice", "--resume"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc})
+			if rc != 0 {
+				t.Fatalf("L-3 expired resume rc=%d err=%q", rc, errOut.String())
+			}
+			if !strings.Contains(out.String(), "expired") || !strings.Contains(out.String(), "hogman lock relink alice") || !strings.Contains(out.String(), "persisted locally") {
+				t.Fatalf("L-3/L-4 expired resume missing warning or sync notice:\n%s", out.String())
+			}
+			if strings.Contains(out.String(), "Send this code privately") || strings.Contains(out.String(), seedToken) {
+				t.Fatalf("L-3 expired resume MUST NOT instruct operator to send expired token:\n%s", out.String())
+			}
+		}
+
+		// 4d. M-4: Resumed journal for permanently kicked member omits token and reports journal cleared!
+		{
+			var out, errOut bytes.Buffer
+			svc := &fakeLockService{
+				relinkFn: func(_ context.Context, _, handle string, opts LockRelinkOpts) (*LockRelinkResult, error) {
+					return &LockRelinkResult{
+						PenZone:           "bobo.pens.example.com",
+						Handle:            handle,
+						OwnerOverride:     false,
+						RevokedOldPubKeys: 2,
+						Resumed:           true,
+						MemberRevoked:     true,
+						Token:             "",
+					}, nil
+				},
+			}
+			uNoTTY := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+			rc := runCLI([]string{"lock", "relink", "alice", "--resume"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc})
+			if rc != 0 {
+				t.Fatalf("M-4 kicked member resume rc=%d err=%q", rc, errOut.String())
+			}
+			if !strings.Contains(out.String(), "kicked member alice") || !strings.Contains(out.String(), "journal cleared") {
+				t.Fatalf("M-4 kicked member resume output unexpected:\n%s", out.String())
+			}
+		}
+
+		// 5. Explicit --resume invokes Relink with Resume=true without needing --server-sas!
+		{
+			var out, errOut bytes.Buffer
+			var gotOpts LockRelinkOpts
+			svc := &fakeLockService{
+				planRelinkFn: func(context.Context, string, string) (*LockRelinkPlan, error) {
+					t.Fatal("PlanRelink should not be required for explicit --resume")
+					return nil, nil
+				},
+				relinkFn: func(_ context.Context, _, handle string, opts LockRelinkOpts) (*LockRelinkResult, error) {
+					gotOpts = opts
+					return &LockRelinkResult{
+						PenZone:           "bobo.pens.example.com",
+						Handle:            handle,
+						ResignedServers:   []string{"pi-box"},
+						ResignedSites:     []string{siteFQDN},
+						OwnerOverride:     false,
+						RevokedOldPubKeys: 2,
+						Resumed:           true,
+						Token:             seedToken,
+					}, nil
+				},
+			}
+			uNoTTY := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+			if rc := runCLI([]string{"lock", "relink", "alice", "--resume"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc}); rc != 0 || !gotOpts.Resume || !strings.Contains(out.String(), seedToken) || !strings.Contains(out.String(), "Resumed and completed") {
+				t.Fatalf("--resume failed: rc=%d opts=%+v out=%q err=%q", rc, gotOpts, out.String(), errOut.String())
+			}
+		}
+
+		// 6. Repeatable --server-sas requires every surviving server's exact SAS (partial list rejected, full reversed list accepted).
+		{
+			var nodePub2 [penlock.PubKeySize]byte
+			for i := range nodePub2 {
+				nodePub2[i] = byte(0x80 + i)
+			}
+			srv2Hex := hex.EncodeToString(nodePub2[:])
+			srv2SAS, err := penlock.ComputeDeviceSAS("bobo.pens.example.com", stateID, nodePub2, penlock.KindServer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			twoSrvPlan := *basePlan
+			twoSrvPlan.Servers = append([]LockRelinkServer(nil), basePlan.Servers...)
+			twoSrvPlan.Servers = append(twoSrvPlan.Servers, LockRelinkServer{
+				DeviceLabel:   "nas-box",
+				NodePubKeyHex: srv2Hex,
+				NodeKeyText:   "nodekey:" + srv2Hex,
+				SASNumeric:    srv2SAS.Numeric,
+				SASWords:      srv2SAS.WordsString(),
+				SASDisplay:    srv2SAS.String(),
+			})
+
+			var out, errOut bytes.Buffer
+			svc := &fakeLockService{
+				planRelinkFn: func(context.Context, string, string) (*LockRelinkPlan, error) { return &twoSrvPlan, nil },
+				relinkFn: func(_ context.Context, _, handle string, _ LockRelinkOpts) (*LockRelinkResult, error) {
+					return &LockRelinkResult{
+						PenZone:           "bobo.pens.example.com",
+						Handle:            handle,
+						ResignedServers:   []string{"pi-box", "nas-box"},
+						ResignedSites:     []string{siteFQDN},
+						OwnerOverride:     false,
+						RevokedOldPubKeys: 2,
+						Token:             seedToken,
+					}, nil
+				},
+			}
+			uNoTTY := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+			// Only 1 --server-sas when 2 servers exist MUST fail closed!
+			if rc := runCLI([]string{"lock", "relink", "alice", "--server-sas", srv1SAS.Numeric, "--confirm-relink"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc}); rc != 1 || !strings.Contains(errOut.String(), "expected 2 --server-sas") {
+				t.Fatalf("partial --server-sas: rc=%d err=%q", rc, errOut.String())
+			}
+			// Both --server-sas (even in reverse order) + --confirm-relink succeeds!
+			out.Reset()
+			errOut.Reset()
+			if rc := runCLI([]string{"lock", "relink", "alice", "--server-sas", srv2SAS.Numeric, "--server-sas", srv1SAS.Numeric, "--confirm-relink"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc}); rc != 0 {
+				t.Fatalf("both --server-sas: rc=%d err=%q", rc, errOut.String())
+			}
+		}
+
+		// 7. Interactive TTY resumes cleanly when PlanRelink reports ResumingPendingRevocations=true!
+		{
+			var out, errOut bytes.Buffer
+			var gotOpts LockRelinkOpts
+			svc := &fakeLockService{
+				planRelinkFn: func(context.Context, string, string) (*LockRelinkPlan, error) {
+					return &LockRelinkPlan{
+						PenZone:                    "bobo.pens.example.com",
+						Handle:                     "alice",
+						MemberID:                   basePlan.MemberID,
+						ResumingPendingRevocations: true,
+						PendingRevocations:         2,
+					}, nil
+				},
+				relinkFn: func(_ context.Context, _, handle string, opts LockRelinkOpts) (*LockRelinkResult, error) {
+					gotOpts = opts
+					return &LockRelinkResult{
+						PenZone:           "bobo.pens.example.com",
+						Handle:            handle,
+						OwnerOverride:     false,
+						RevokedOldPubKeys: 2,
+						Resumed:           true,
+						Token:             seedToken,
+					}, nil
+				},
+			}
+			uTTY := &ui.UI{
+				Out:          &out,
+				Err:          &errOut,
+				IsTerminalFn: func() bool { return true },
+				ConfirmFn:    func(string) bool { return true },
+			}
+			if rc := runCLI([]string{"lock", "relink", "alice"}, cliHandlers{ui: uTTY, out: &out, errOut: &errOut, lock: svc}); rc != 0 || !gotOpts.Resume {
+				t.Fatalf("interactive auto-resume: rc=%d opts=%+v err=%q", rc, gotOpts, errOut.String())
+			}
 		}
 	})
 

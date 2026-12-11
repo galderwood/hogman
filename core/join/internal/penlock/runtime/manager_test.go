@@ -1165,6 +1165,31 @@ func TestNextRevocationParamsIgnoresOrphanForksAndSelectsEarliestCanonical(t *te
 			t.Fatalf("NextRevocationParams picked %x instead of earliest canonical genesis %x (M2)", keyAddedAUM, f.genesis)
 		}
 	}
+
+	// H-2: NextRevocationParams MUST fail closed with verify.ErrRevLogGap when
+	// the local signer stream has an unresolved gap (buffered seq 2 without seq 1).
+	seq2Raw, err := penlock.SignRevocationEntry(f.ownerPriv, penlock.RevocationEntry{
+		Version:     penlock.SchemaVersion,
+		PenZone:     "demo.example.net",
+		TKAStateID:  f.stateID[:],
+		Seq:         2,
+		PrevHash:    makeTestHashSlice(0x77),
+		KeyAddedAUM: f.genesis[:],
+		IssuedAt:    f.now,
+		Revocations: []penlock.RevocationTarget{{
+			TargetType: penlock.RevTargetNodePubKey,
+			PubKey:     makeTestHashSlice(0x88),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.mgr.IngestRevocationEntries([][]byte{seq2Raw}); err != nil {
+		t.Fatalf("IngestRevocationEntries(seq 2 gap): %v", err)
+	}
+	if _, _, _, err := f.mgr.NextRevocationParams(ownerKeyID); !errors.Is(err, verify.ErrRevLogGap) {
+		t.Fatalf("NextRevocationParams on local signer gap = %v, want verify.ErrRevLogGap (H-2)", err)
+	}
 }
 
 func TestEffectiveAUMDiffAlertsDetectsOneForOneDisablementReplacement(t *testing.T) {

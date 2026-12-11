@@ -42,15 +42,22 @@ const (
 	// pen or lose key material (B-1). Removed only once init completes cleanly.
 	PendingPenLockInitFilename = "pending_penlock_init.json"
 
+	// PendingPenLockRelinkFilename is the 0600 crash-safe relink Step 4 journal
+	// persisting the minted re-link token and remaining revocation targets
+	// BEFORE revoking old member keys/devices so a partial Step 4 failure never
+	// loses the minted token and can resume idempotently (L2).
+	PendingPenLockRelinkFilename = "pending_penlock_relink.json"
+
 	// MaxPinStateBytes is the default 8 MiB safety bound enforced identically
 	// on both save and load of persisted PinState.
 	MaxPinStateBytes = 8 << 20
 
-	memberPrivPrefix         = "mpriv:"
-	maxMemberPrivBytes       = 4096
-	maxPendingPenLockInitLen = 16 << 10
-	directKeyPrefix          = "direct:"
-	memberKeyPrefix          = "member:"
+	memberPrivPrefix           = "mpriv:"
+	maxMemberPrivBytes         = 4096
+	maxPendingPenLockInitLen   = 16 << 10
+	maxPendingPenLockRelinkLen = 512 << 10
+	directKeyPrefix            = "direct:"
+	memberKeyPrefix            = "member:"
 )
 
 var (
@@ -699,9 +706,12 @@ func SavePendingPenLockInit(dir string, p *PendingPenLockInit) error {
 	if err != nil {
 		return err
 	}
-	defer clear(raw)
-	raw = append(raw, '\n')
-	return fsutil.WriteFileAtomic(filepath.Join(dir, PendingPenLockInitFilename), raw, 0o600)
+	buf := make([]byte, len(raw)+1)
+	copy(buf, raw)
+	buf[len(raw)] = '\n'
+	clear(raw)
+	defer clear(buf)
+	return fsutil.WriteFileAtomic(filepath.Join(dir, PendingPenLockInitFilename), buf, 0o600)
 }
 
 // LoadPendingPenLockInit reads and validates pending_penlock_init.json if present.
@@ -719,10 +729,10 @@ func LoadPendingPenLockInit(dir string) (*PendingPenLockInit, error) {
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, maxPendingPenLockInitLen+1))
+	defer clear(data)
 	if err != nil {
 		return nil, err
 	}
-	defer clear(data)
 	if len(data) > maxPendingPenLockInitLen {
 		return nil, fmt.Errorf("penlock/runtime: %s exceeds max size", PendingPenLockInitFilename)
 	}
@@ -761,6 +771,170 @@ func HasPendingPenLockInit(dir string) (bool, error) {
 func RemovePendingPenLockInit(dir string) {
 	if strings.TrimSpace(dir) != "" {
 		_ = os.Remove(filepath.Join(dir, PendingPenLockInitFilename))
+	}
+}
+
+// PendingPenLockRelink holds the crash-safe Step 4 relink journal written
+// (0600) immediately after Step 3 mints the re-link token and BEFORE Step 4
+// appends revocations for old member pubkeys and lost personal devices (L2).
+type PendingPenLockRelink struct {
+	PenZone           string                     `json:"pen_zone"`
+	Handle            string                     `json:"handle"`
+	MemberID          string                     `json:"member_id"`
+	Token             string                     `json:"token"`
+	ExpiresAtUnix     int64                      `json:"expires_at_unix"`
+	ResignedServers   []string                   `json:"resigned_servers,omitempty"`
+	ResignedSites     []string                   `json:"resigned_sites,omitempty"`
+	RevokedOldPubKeys int                        `json:"revoked_old_pubkeys"`
+	PendingTargets    []penlock.RevocationTarget `json:"pending_targets,omitempty"`
+	CreatedAtUnix     int64                      `json:"created_at_unix"`
+}
+
+// Validate checks all required fields and revocation targets of PendingPenLockRelink.
+func (p *PendingPenLockRelink) Validate() error {
+	if p == nil {
+		return errors.New("penlock/runtime: nil pending pen-lock relink journal")
+	}
+	if err := penlock.ValidatePenZone(p.PenZone); err != nil {
+		return fmt.Errorf("penlock/runtime: pending relink pen_zone: %w", err)
+	}
+	if err := penlock.ValidateHandle(p.Handle); err != nil {
+		return fmt.Errorf("penlock/runtime: pending relink handle: %w", err)
+	}
+	if err := penlock.ValidateUUIDv7(p.MemberID); err != nil {
+		return fmt.Errorf("penlock/runtime: pending relink member_id: %w", err)
+	}
+	if strings.TrimSpace(p.Token) == "" {
+		return errors.New("penlock/runtime: pending relink missing token")
+	}
+	if p.ExpiresAtUnix < 0 {
+		return errors.New("penlock/runtime: pending relink negative expires_at_unix")
+	}
+	if p.RevokedOldPubKeys < 0 {
+		return errors.New("penlock/runtime: pending relink negative revoked_old_pubkeys")
+	}
+	if p.CreatedAtUnix < 0 {
+		return errors.New("penlock/runtime: pending relink negative created_at_unix")
+	}
+	for i, tgt := range p.PendingTargets {
+		if err := tgt.ValidateForZone(p.PenZone); err != nil {
+			return fmt.Errorf("penlock/runtime: pending relink pending_targets[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// SavePendingPenLockRelink atomically writes compact pending_penlock_relink.json (0600).
+func SavePendingPenLockRelink(dir string, p *PendingPenLockRelink) error {
+	if strings.TrimSpace(dir) == "" {
+		return errors.New("penlock/runtime: empty state directory")
+	}
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("penlock/runtime: create state dir: %w", err)
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, len(raw)+1)
+	copy(buf, raw)
+	buf[len(raw)] = '\n'
+	clear(raw)
+	defer clear(buf)
+	if len(buf) > maxPendingPenLockRelinkLen {
+		return fmt.Errorf("penlock/runtime: %s exceeds max size", PendingPenLockRelinkFilename)
+	}
+	return fsutil.WriteFileAtomic(filepath.Join(dir, PendingPenLockRelinkFilename), buf, 0o600)
+}
+
+// LoadPendingPenLockRelink reads and strictly validates pending_penlock_relink.json
+// if present (refusing symlinks and non-regular files). Returns (nil, nil) if absent.
+func LoadPendingPenLockRelink(dir string) (*PendingPenLockRelink, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, nil
+	}
+	path := filepath.Join(dir, PendingPenLockRelinkFilename)
+	lfi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("penlock/runtime: refusing symlink %s", PendingPenLockRelinkFilename)
+	}
+	if !lfi.Mode().IsRegular() {
+		return nil, fmt.Errorf("penlock/runtime: refusing non-regular %s", PendingPenLockRelinkFilename)
+	}
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	ffi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !ffi.Mode().IsRegular() || !os.SameFile(lfi, ffi) {
+		return nil, fmt.Errorf("penlock/runtime: %s changed during open", PendingPenLockRelinkFilename)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxPendingPenLockRelinkLen+1))
+	defer clear(data)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxPendingPenLockRelinkLen {
+		return nil, fmt.Errorf("penlock/runtime: %s exceeds max size", PendingPenLockRelinkFilename)
+	}
+	var p PendingPenLockRelink
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&p); err != nil {
+		return nil, fmt.Errorf("penlock/runtime: decode %s: %w", PendingPenLockRelinkFilename, err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("penlock/runtime: trailing data in %s", PendingPenLockRelinkFilename)
+	}
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// HasPendingPenLockRelink reports whether a regular pending_penlock_relink.json
+// file exists in dir, failing closed on symlinks or non-regular files.
+func HasPendingPenLockRelink(dir string) (bool, error) {
+	if strings.TrimSpace(dir) == "" {
+		return false, nil
+	}
+	lfi, err := os.Lstat(filepath.Join(dir, PendingPenLockRelinkFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("penlock/runtime: refusing symlink %s", PendingPenLockRelinkFilename)
+	}
+	if !lfi.Mode().IsRegular() {
+		return false, fmt.Errorf("penlock/runtime: refusing non-regular %s", PendingPenLockRelinkFilename)
+	}
+	return true, nil
+}
+
+// RemovePendingPenLockRelink deletes pending_penlock_relink.json once Step 4
+// revocations have completed (or during explicit user leave / re-enrollment).
+func RemovePendingPenLockRelink(dir string) {
+	if strings.TrimSpace(dir) != "" {
+		_ = os.Remove(filepath.Join(dir, PendingPenLockRelinkFilename))
 	}
 }
 
@@ -835,8 +1009,9 @@ func LoadMemberPrivateKey(dir string) (ed25519.PrivateKey, error) {
 	return priv, nil
 }
 
-// WipePenLockState removes penlock.json, member_priv.key, and TKA chonk state
-// (<dir>/node/tka-profiles and <dir>/tka-profiles) during explicit re-enroll or leave.
+// WipePenLockState removes penlock.json, member_priv.key, pending_penlock_relink.json,
+// and TKA chonk state (<dir>/node/tka-profiles and <dir>/tka-profiles) during explicit
+// re-enroll or leave.
 func WipePenLockState(dir string) error {
 	if strings.TrimSpace(dir) == "" {
 		return fmt.Errorf("%w: empty state directory", ErrInvalidPinState)
@@ -854,6 +1029,7 @@ func WipePenLockState(dir string) error {
 	}
 	removeFile(filepath.Join(dir, PinStateFilename))
 	removeFile(filepath.Join(dir, MemberPrivKeyFilename))
+	removeFile(filepath.Join(dir, PendingPenLockRelinkFilename))
 	removeDir(filepath.Join(dir, "node", "tka-profiles"))
 	removeDir(filepath.Join(dir, "tka-profiles"))
 	return firstErr

@@ -220,11 +220,11 @@ func TestCLIJoinInteractivePasteAndStdin(t *testing.T) {
 	// Interactive TTY prompt when running `hogman join` with 0 args.
 	uTTY := &ui.UI{
 		IsTerminalFn: func() bool { return true },
-		AskFn: func(prompt string) string {
+		AskSecretFn: func(prompt string) (string, error) {
 			if !strings.Contains(prompt, "Paste your join link") {
 				t.Errorf("unexpected prompt: %q", prompt)
 			}
-			return "https://bobo.gate.example.com/join#t=pasted"
+			return "https://bobo.gate.example.com/join#t=pasted", nil
 		},
 	}
 	var gotRaw string

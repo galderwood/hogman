@@ -2,6 +2,7 @@ package share
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +17,8 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/platform"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
@@ -46,11 +49,11 @@ func Start(name, what, rawLink string, o StartOptions, u *ui.UI, ensureBin Ensur
 	if err != nil {
 		return err
 	}
-	cfg, key, err := resolveStartConfig(cleanName, what, rawLink, target, folder, explicitDir, o, u)
+	cfg, key, pendingPin, err := resolveStartConfig(cleanName, what, rawLink, target, folder, explicitDir, o, u)
 	if err != nil {
 		return err
 	}
-	dir, fresh, err := prepareShareDir(cfg, key, rawLink, explicitDir, o, u)
+	dir, fresh, err := prepareShareDir(cfg, key, rawLink, explicitDir, pendingPin, o, u)
 	if err != nil {
 		return err
 	}
@@ -108,23 +111,24 @@ func validateStartArgs(name, what string, o StartOptions) (cleanName, target str
 	return cleanName, target, folder, explicitDir, nil
 }
 
-func resolveStartConfig(name, what, rawLink, target string, folder bool, explicitDir string, o StartOptions, u *ui.UI) (*state.ShareConfig, string, error) {
+func resolveStartConfig(name, what, rawLink, target string, folder bool, explicitDir string, o StartOptions, u *ui.UI) (*state.ShareConfig, string, *PendingSharePin, error) {
 	var cfg *state.ShareConfig
+	var pendingPin *PendingSharePin
 	key := ""
 	if explicitDir != "" && rawLink == "" {
 		if old, err := state.LoadShare(explicitDir); err == nil {
 			if o.PrivateName {
 				if !old.PrivateName {
-					return nil, "", clierr.Errorf("state directory %s is enrolled for share %q (not --private-name)", explicitDir, old.Name)
+					return nil, "", nil, clierr.Errorf("state directory %s is enrolled for share %q (not --private-name)", explicitDir, old.Name)
 				}
 				if old.Name == "" {
-					return nil, "", clierr.Errorf("state directory %s has no assigned private name yet; re-enroll with a share link", explicitDir)
+					return nil, "", nil, clierr.Errorf("state directory %s has no assigned private name yet; re-enroll with a share link", explicitDir)
 				}
 				cfgCopy := *old
 				cfg = &cfgCopy
 			} else {
 				if old.Name != "" && old.Name != name {
-					return nil, "", clierr.Errorf("state directory %s is enrolled for share %q, not %q", explicitDir, old.Name, name)
+					return nil, "", nil, clierr.Errorf("state directory %s is enrolled for share %q, not %q", explicitDir, old.Name, name)
 				}
 				cfgCopy := *old
 				cfg = &cfgCopy
@@ -136,17 +140,17 @@ func resolveStartConfig(name, what, rawLink, target string, folder bool, explici
 		var err error
 		switch {
 		case rawLink != "":
-			cfg, key, err = fromLink(name, rawLink, o, u)
+			cfg, key, pendingPin, err = fromLink(name, rawLink, o, u)
 		case explicitDir != "":
 			if o.PrivateName {
-				return nil, "", clierr.Errorf("state directory %s is not enrolled yet. Enroll once with a share link:\n  hogman share --private-name %s --state-dir %s --enroll-only --link-stdin", explicitDir, what, explicitDir)
+				return nil, "", nil, clierr.Errorf("state directory %s is not enrolled yet. Enroll once with a share link:\n  hogman share --private-name %s --state-dir %s --enroll-only --link-stdin", explicitDir, what, explicitDir)
 			}
-			return nil, "", clierr.Errorf("state directory %s is not enrolled yet. Enroll once with a share link:\n  hogman share %s %s --state-dir %s --enroll-only --link-stdin", explicitDir, name, what, explicitDir)
+			return nil, "", nil, clierr.Errorf("state directory %s is not enrolled yet. Enroll once with a share link:\n  hogman share %s %s --state-dir %s --enroll-only --link-stdin", explicitDir, name, what, explicitDir)
 		default:
-			cfg, key, err = fromMembership(name, o, u)
+			cfg, key, pendingPin, err = fromMembership(name, o, u)
 		}
 		if err != nil {
-			return nil, "", err
+			return nil, "", nil, err
 		}
 	}
 	if o.PrivateName {
@@ -156,24 +160,24 @@ func resolveStartConfig(name, what, rawLink, target string, folder bool, explici
 	cfg.IdentityHeaders = o.IdentityHeaders
 	if cfg.IdentityHeaders {
 		if err := ValidateIdentityTarget(cfg.Target, cfg.Folder); err != nil {
-			return nil, "", err
+			return nil, "", nil, err
 		}
 	}
 	if uh := strings.TrimSpace(o.UpstreamHost); uh != "" {
 		cfg.UpstreamHost = uh
 	}
-	return cfg, key, nil
+	return cfg, key, pendingPin, nil
 }
 
-func prepareShareDir(cfg *state.ShareConfig, key, rawLink, explicitDir string, o StartOptions, u *ui.UI) (string, bool, error) {
+func prepareShareDir(cfg *state.ShareConfig, key, rawLink, explicitDir string, pendingPin *PendingSharePin, o StartOptions, u *ui.UI) (string, bool, error) {
 	if o.PrivateName && explicitDir == "" && cfg.Name == "" {
-		dir, err := bootstrapPrivateShareDir(cfg, key, o, u)
+		dir, err := bootstrapPrivateShareDir(cfg, key, pendingPin, o, u)
 		return dir, true, err
 	}
-	return prepareNamedShareDir(cfg, key, rawLink, explicitDir, o, u)
+	return prepareNamedShareDir(cfg, key, rawLink, explicitDir, pendingPin, o, u)
 }
 
-func bootstrapPrivateShareDir(cfg *state.ShareConfig, key string, o StartOptions, u *ui.UI) (string, error) {
+func bootstrapPrivateShareDir(cfg *state.ShareConfig, key string, pendingPin *PendingSharePin, o StartOptions, u *ui.UI) (string, error) {
 	if key == "" {
 		return "", clierr.Errorf("no way to add a device for this share")
 	}
@@ -190,6 +194,12 @@ func bootstrapPrivateShareDir(cfg *state.ShareConfig, key string, o StartOptions
 	if err := cfg.Save(stagingDir); err != nil {
 		_ = os.RemoveAll(stagingDir)
 		return "", err
+	}
+	if pendingPin != nil {
+		if err := savePendingSharePin(stagingDir, pendingPin); err != nil {
+			_ = os.RemoveAll(stagingDir)
+			return "", err
+		}
 	}
 	if err := fsutil.WriteFileAtomic(filepath.Join(stagingDir, "authkey"), []byte(key), 0o600); err != nil {
 		_ = os.RemoveAll(stagingDir)
@@ -217,7 +227,7 @@ func bootstrapPrivateShareDir(cfg *state.ShareConfig, key string, o StartOptions
 	return dir, nil
 }
 
-func prepareNamedShareDir(cfg *state.ShareConfig, key, rawLink, explicitDir string, o StartOptions, u *ui.UI) (string, bool, error) {
+func prepareNamedShareDir(cfg *state.ShareConfig, key, rawLink, explicitDir string, pendingPin *PendingSharePin, o StartOptions, u *ui.UI) (string, bool, error) {
 	dir := state.ShareDir(cfg.Zone, cfg.Name)
 	if explicitDir != "" {
 		dir = explicitDir
@@ -239,6 +249,8 @@ func prepareNamedShareDir(cfg *state.ShareConfig, key, rawLink, explicitDir stri
 			_ = os.RemoveAll(filepath.Join(dir, "acme"))
 			_ = os.RemoveAll(filepath.Join(dir, "authkey"))
 			_ = os.Remove(filepath.Join(dir, shareReadyMarker))
+			_ = penlockrt.WipePenLockState(dir)
+			_ = removePendingSharePin(dir)
 			if cfg.Name != "" && cfg.Zone != "" {
 				purgeShareCertWarn(dir, cfg.FQDN())
 			}
@@ -275,6 +287,11 @@ func prepareNamedShareDir(cfg *state.ShareConfig, key, rawLink, explicitDir stri
 	}
 	if err := cfg.Save(dir); err != nil {
 		return "", false, err
+	}
+	if pendingPin != nil {
+		if err := savePendingSharePin(dir, pendingPin); err != nil {
+			return "", false, err
+		}
 	}
 	if key != "" {
 		if err := fsutil.WriteFileAtomic(filepath.Join(dir, "authkey"), []byte(key), 0o600); err != nil {
@@ -373,37 +390,49 @@ func shareStopCommand(goos, name string) string {
 	return fmt.Sprintf("hogman share stop %s", name)
 }
 
-func fromLink(name, raw string, o StartOptions, u *ui.UI) (*state.ShareConfig, string, error) {
-	l, err := link.Parse(raw)
+func fromLink(name, raw string, o StartOptions, u *ui.UI) (*state.ShareConfig, string, *PendingSharePin, error) {
+	var pendingPin *PendingSharePin
+	parseRaw := raw
+	if tok, perr := penlock.ParseJoinToken(raw); perr == nil && tok.GenesisAUMHash != ([32]byte{}) {
+		defer tok.Zeroize()
+		if tok.HasSeed() {
+			return nil, "", nil, clierr.Errorf("that is a personal Pen Lock invite token carrying a member seed; headless servers must never receive member_seed")
+		}
+		pendingPin = &PendingSharePin{
+			GenesisAUMHash: hex.EncodeToString(tok.GenesisAUMHash[:]),
+		}
+		parseRaw = tok.Pen + "/" + tok.Code
+	}
+	l, err := link.Parse(parseRaw)
 	if err != nil {
-		return nil, "", clierr.Errorf("%v", err)
+		return nil, "", nil, clierr.Errorf("%v", err)
 	}
 	if l.CodeHint == "c" {
-		return nil, "", clierr.Errorf("pen codes join a personal device, not a shared host. Use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
+		return nil, "", nil, clierr.Errorf("pen codes join a personal device, not a shared host. Use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
 	}
 	if l.CodeHint == "d" || l.CodeHint == "i" {
-		return nil, "", clierr.Errorf("that is a personal join/invite code. Use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
+		return nil, "", nil, clierr.Errorf("that is a personal join/invite code. Use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
 	}
-	if l.IsPenCode && !o.FromCode {
-		return nil, "", clierr.Errorf("pen codes join a personal device, not a shared host. To share with a one-time setup code (from Shared → Share something → On another computer on your pen's home page), pass --code <pen>/<code>")
+	if l.IsPenCode && !o.FromCode && pendingPin == nil {
+		return nil, "", nil, clierr.Errorf("pen codes join a personal device, not a shared host. To share with a one-time setup code (from Shared → Share something → On another computer on your pen's home page), pass --code <pen>/<code>")
 	}
-	isShortServerCode := l.InviteToken != "" && (l.ForShare || (o.FromCode && l.ShortCode != ""))
+	isShortServerCode := l.InviteToken != "" && (l.ForShare || (o.FromCode && l.ShortCode != "") || (pendingPin != nil && l.ShortCode != ""))
 	if l.DeviceKey == "" && !isShortServerCode {
-		return nil, "", clierr.Errorf("that is an invite. Use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
+		return nil, "", nil, clierr.Errorf("that is an invite. Use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
 	}
 	client, err := penapi.ControlClient(o.ControlCA)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	u.Step("Checking the network at %s", l.Host)
 	checkSpin := u.Spin("Checking %s", l.Host)
 	n, err := penapi.FetchNetwork(client, l.Host)
 	checkSpin.Stop()
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	if n.DNSServer == "" {
-		return nil, "", clierr.Errorf("this pen's server is too old to share from here (it does not publish its DNS address)")
+		return nil, "", nil, clierr.Errorf("this pen's server is too old to share from here (it does not publish its DNS address)")
 	}
 	authKey := l.DeviceKey
 	if authKey == "" {
@@ -412,62 +441,78 @@ func fromLink(name, raw string, o StartOptions, u *ui.UI) (*state.ShareConfig, s
 		redeemSpin.Stop()
 		if rerr != nil {
 			if penapi.IsInvalidToken(rerr) {
-				return nil, "", clierr.Errorf("%s", penapi.FriendlyInvalidTokenMessage(l.CodeHint, l.IsPenCode, true))
+				return nil, "", nil, clierr.Errorf("%s", penapi.FriendlyInvalidTokenMessage(l.CodeHint, l.IsPenCode, true))
 			}
-			return nil, "", clierr.Errorf("the share setup code was not accepted: %v", rerr)
+			return nil, "", nil, clierr.Errorf("the share setup code was not accepted: %v", rerr)
 		}
 		if en.Kind != "server" || en.AuthKey == "" {
-			return nil, "", clierr.Errorf("refusing: this code did not yield a server share key")
+			return nil, "", nil, clierr.Errorf("refusing: this code did not yield a server share key")
 		}
 		authKey = en.AuthKey
+	}
+	if pendingPin != nil {
+		pendingPin.PenZone = n.Zone
 	}
 	cfg := &state.ShareConfig{Name: name, Zone: n.Zone, LoginServer: n.LoginServer, DNSServer: n.DNSServer}
 	if o.ControlCA != "" {
 		b, err := os.ReadFile(o.ControlCA)
 		if err != nil {
-			return nil, "", clierr.Errorf("--control-ca: %v", err)
+			return nil, "", nil, clierr.Errorf("--control-ca: %v", err)
 		}
 		cfg.ControlCA = string(b)
 	}
-	return cfg, authKey, nil
+	return cfg, authKey, pendingPin, nil
 }
 
-func fromMembership(name string, o StartOptions, u *ui.UI) (*state.ShareConfig, string, error) {
+func fromMembership(name string, o StartOptions, u *ui.UI) (*state.ShareConfig, string, *PendingSharePin, error) {
 	joined := MyPens()
 	p, err := ResolvePenConnWithHosted(joined, HostedOnlyPens(joined), o.Pen, u)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
+	}
+	var pendingPin *PendingSharePin
+	localPenMgr, perr := penlockrt.NewManager(state.StateDir(p.Zone), nil)
+	if perr != nil {
+		return nil, "", nil, clierr.Errorf("cannot share on %s: local Pen Lock state is unreadable: %v", p.Zone, perr)
+	}
+	if localPenMgr.IsLocked() {
+		pinSnap := localPenMgr.PinStateSnapshot()
+		pendingPin = &PendingSharePin{
+			PenZone:        p.Zone,
+			GenesisAUMHash: pinSnap.GenesisAUMHash,
+			CoreNodePubKey: pinSnap.CoreNodePubKey,
+		}
 	}
 	c, err := p.MemberClient()
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	var me penapi.MeView
 	meSpin := u.Spin("Checking membership on %s", p.Zone)
 	_, meErr := penapi.HomeAPI(c, p.Zone, "GET", "/me", nil, &me)
 	meSpin.Stop()
 	if meErr != nil {
-		return nil, "", clierr.Errorf("could not reach home.%s as you: %v", p.Zone, meErr)
+		return nil, "", nil, clierr.Errorf("could not reach home.%s as you: %v", p.Zone, meErr)
 	}
 	if me.Network == nil || me.Network.DNSServer == "" {
-		return nil, "", clierr.Errorf("this pen's server is too old for sharing; ask its keeper to upgrade it")
+		return nil, "", nil, clierr.Errorf("this pen's server is too old for sharing; ask its keeper to upgrade it")
 	}
 	loginHost := strings.TrimPrefix(p.LoginServer, "https://")
 	if err := penapi.ValidateNetworkInfo(loginHost, me.Network); err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	if me.Network.Zone != p.Zone || me.Network.LoginServer != p.LoginServer {
-		return nil, "", clierr.Errorf("refusing: %s returned mismatched network identity (%s at %s)", p.Zone, me.Network.Zone, me.Network.LoginServer)
+		return nil, "", nil, clierr.Errorf("refusing: %s returned mismatched network identity (%s at %s)", p.Zone, me.Network.Zone, me.Network.LoginServer)
 	}
 	cfg := &state.ShareConfig{Name: name, Zone: p.Zone, LoginServer: me.Network.LoginServer,
 		DNSServer: me.Network.DNSServer, ControlCA: p.ControlCA}
 	if name != "" {
 		if old, err := state.LoadShare(state.ShareDir(p.Zone, name)); err == nil && old.Zone == p.Zone {
-			return cfg, "", nil // already has its device
+			return cfg, "", pendingPin, nil // already has its device
 		}
 	}
 	if me.ThisDevice.Kind == "server" {
-		return nil, "", clierr.Errorf("this computer is one of your servers, so it can't add devices.\n  Share from a personal device, or with a server link: hogman share NAME WHAT '<server link>'")
+		return nil, "", nil, clierr.Errorf("this computer is one of your servers, so it can't add devices.\n  Share from a personal device, or with a server link: hogman share NAME WHAT '<server link>'")
 	}
 	if name == "" {
 		u.Step("Adding a server for a private-name share on %s to your devices (%s)", p.Zone, me.Member.Handle)
@@ -479,13 +524,13 @@ func fromMembership(name string, o StartOptions, u *ui.UI) (*state.ShareConfig, 
 	_, devErr := penapi.HomeAPI(c, p.Zone, "POST", "/devices", map[string]string{"kind": "server"}, &dk)
 	devSpin.Stop()
 	if devErr != nil {
-		return nil, "", clierr.Errorf("the pen would not add a server: %v", devErr)
+		return nil, "", nil, clierr.Errorf("the pen would not add a server: %v", devErr)
 	}
 	authKey, err := resolveMintedServerAuthKey(dk, p.Zone, loginHost, p.ControlCA, u)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
-	return cfg, authKey, nil
+	return cfg, authKey, pendingPin, nil
 }
 
 type deviceMintResponse struct {

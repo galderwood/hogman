@@ -12,16 +12,30 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/mesh"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
+	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
 	"github.com/galderwood/hogman/core/join/internal/state"
 )
+
+// PenLockSiteResolver is the narrow site-resolution surface implemented by the
+// Pen Lock runtime manager for desktop proxy SiteAttestation verification.
+type PenLockSiteResolver interface {
+	IsLocked() bool
+	ResolveVerifiedSite(fqdn string, nowUnix int64) (verify.SiteResolution, error)
+	CoreNodePubKey() [penlock.PubKeySize]byte
+}
 
 // Agent serves the per-pen loopback HTTPS CONNECT proxy, /proxy.pac, and /status.
 type Agent struct {
 	Cfg         *state.AgentConfig
+	Dir         string
 	ConfigBase  string
 	StatusToken string
 	BinSHA256   string
 	Node        *tsnet.Server
+	PenLockMgr  *penlockrt.Manager
+	StateStore  *penlockrt.InterceptingStateStore
 	resolver    *net.Resolver
 	DialMesh    func(ctx context.Context, network, addr string) (net.Conn, error)
 	LookupDNS   func(ctx context.Context, host string) ([]string, error)
@@ -30,14 +44,18 @@ type Agent struct {
 	// Only those may be dialed: tsnet's Dial quietly uses the computer's own
 	// network for anything else, so a pen whose DNS answered 127.0.0.1, a LAN
 	// address or another tailnet's 100.x address would otherwise reach it.
-	IsPeer           func(ctx context.Context, ip netip.Addr) bool
-	LiveStatus       func(ctx context.Context) (up bool, needsLogin bool, reason string, ok bool)
-	ControlConnected func(ctx context.Context) (connected bool, ok bool)
-	Diag             func(ctx context.Context, probe bool) (*DiagReport, error)
-	WakeStats        func() mesh.WakeStats
-	ProbePenStatus   func(loginServer, caFile, caPEM string) penapi.PenStatus
-	CloseMesh        func()
-	PeerPenDeleted   func(dir string, cfg *state.AgentConfig) bool
+	IsPeer                 func(ctx context.Context, ip netip.Addr) bool
+	PenLock                PenLockSiteResolver
+	PeerIPByNodeKey        func(ctx context.Context, nodePub [penlock.PubKeySize]byte) (netip.Addr, error)
+	VerifyPeerNodeKeyForIP func(ctx context.Context, ip netip.Addr, expectedPub [penlock.PubKeySize]byte) error
+	ReloadMeshNode         func(ctx context.Context) error
+	LiveStatus             func(ctx context.Context) (up bool, needsLogin bool, reason string, ok bool)
+	ControlConnected       func(ctx context.Context) (connected bool, ok bool)
+	Diag                   func(ctx context.Context, probe bool) (*DiagReport, error)
+	WakeStats              func() mesh.WakeStats
+	ProbePenStatus         func(loginServer, caFile, caPEM string) penapi.PenStatus
+	CloseMesh              func()
+	PeerPenDeleted         func(dir string, cfg *state.AgentConfig) bool
 
 	TombstoneBackoff       []time.Duration
 	TombstoneCheckInterval time.Duration
@@ -45,23 +63,30 @@ type Agent struct {
 	DialCacheTTL           time.Duration
 	Now                    func() time.Time
 
-	closeOnce     sync.Once
-	controlFailCh chan struct{}
+	meshMu          sync.Mutex
+	meshClosed      bool
+	penLockLoopOnce sync.Once
+	monCtx          context.Context
+	controlFailCh   chan struct{}
 
-	mu                sync.Mutex
-	dialCache         *dialCache
-	up                bool
-	deleted           bool
-	deletedSince      int64
-	needsLogin        bool
-	startupFailed     bool
-	err               string
-	ips               []string
-	server            bool
-	tombstoneInFail   bool
-	tombstoneFailures int
-	tombstoneNextAt   time.Time
-	tombstoneLastAt   time.Time
+	rpcNonceMu sync.Mutex
+	rpcNonces  map[string]time.Time
+
+	mu                 sync.Mutex
+	dialCache          *dialCache
+	penLockGatePending bool
+	up                 bool
+	deleted            bool
+	deletedSince       int64
+	needsLogin         bool
+	startupFailed      bool
+	err                string
+	ips                []string
+	server             bool
+	tombstoneInFail    bool
+	tombstoneFailures  int
+	tombstoneNextAt    time.Time
+	tombstoneLastAt    time.Time
 }
 
 // New constructs an Agent backed by node (node may be nil in unit tests).
@@ -149,6 +174,31 @@ func New(c *state.AgentConfig, node *tsnet.Server) *Agent {
 			}
 			return PeerIPsForHost(st, host), nil
 		}
+		a.PeerIPByNodeKey = func(ctx context.Context, nodePub [penlock.PubKeySize]byte) (netip.Addr, error) {
+			lc, err := node.LocalClient()
+			if err != nil {
+				return netip.Addr{}, err
+			}
+			st, err := lc.Status(ctx)
+			if err != nil {
+				return netip.Addr{}, err
+			}
+			return UniquePeerIPForNodeKey(st, nodePub)
+		}
+		a.VerifyPeerNodeKeyForIP = func(ctx context.Context, ip netip.Addr, expectedPub [penlock.PubKeySize]byte) error {
+			lc, err := node.LocalClient()
+			if err != nil {
+				return err
+			}
+			who, err := lc.WhoIs(ctx, ip.Unmap().String())
+			if err != nil {
+				return err
+			}
+			if who == nil || who.Node == nil || who.Node.Key.IsZero() || penlock.NodePublicBytes(who.Node.Key) != expectedPub {
+				return errors.New("penlock: post-dial WhoIs node key mismatch")
+			}
+			return nil
+		}
 		a.LiveStatus = func(ctx context.Context) (bool, bool, string, bool) {
 			lc, err := node.LocalClient()
 			if err != nil {
@@ -179,11 +229,109 @@ func New(c *state.AgentConfig, node *tsnet.Server) *Agent {
 }
 
 func (a *Agent) closeMesh() {
-	a.closeOnce.Do(func() {
-		if a.CloseMesh != nil {
-			a.CloseMesh()
-		}
-	})
+	a.meshMu.Lock()
+	if a.meshClosed {
+		a.meshMu.Unlock()
+		return
+	}
+	a.meshClosed = true
+	closeFn := a.CloseMesh
+	a.meshMu.Unlock()
+	if closeFn != nil {
+		closeFn()
+	}
+}
+
+func (a *Agent) isMeshClosed() bool {
+	a.meshMu.Lock()
+	closed := a.meshClosed
+	a.meshMu.Unlock()
+	return closed
+}
+
+// currentNode returns the active *tsnet.Server under meshMu so concurrent
+// rebindNode calls during K_boot -> K_owner swap never data-race (N-1).
+func (a *Agent) currentNode() *tsnet.Server {
+	a.meshMu.Lock()
+	n := a.Node
+	a.meshMu.Unlock()
+	return n
+}
+
+func (a *Agent) dialMeshFn() func(ctx context.Context, network, addr string) (net.Conn, error) {
+	a.meshMu.Lock()
+	fn := a.DialMesh
+	a.meshMu.Unlock()
+	return fn
+}
+
+func (a *Agent) peerIPByNodeKeyFn() func(ctx context.Context, nodePub [penlock.PubKeySize]byte) (netip.Addr, error) {
+	a.meshMu.Lock()
+	fn := a.PeerIPByNodeKey
+	a.meshMu.Unlock()
+	return fn
+}
+
+func (a *Agent) verifyPeerNodeKeyForIPFn() func(ctx context.Context, ip netip.Addr, expectedPub [penlock.PubKeySize]byte) error {
+	a.meshMu.Lock()
+	fn := a.VerifyPeerNodeKeyForIP
+	a.meshMu.Unlock()
+	return fn
+}
+
+func (a *Agent) peerLookupFn() func(ctx context.Context, host string) ([]string, error) {
+	a.meshMu.Lock()
+	fn := a.PeerLookup
+	a.meshMu.Unlock()
+	return fn
+}
+
+// rebindNode replaces the active *tsnet.Server after a K_boot -> K_owner
+// StateStore key swap, closing the prior node cleanly and re-attaching all
+// live LocalClient / Dial closures to newNode under meshMu (N-1).
+func (a *Agent) rebindNode(newNode *tsnet.Server) {
+	a.meshMu.Lock()
+	oldClose := a.CloseMesh
+	a.Node = newNode
+	a.meshClosed = false
+	if newNode != nil {
+		fresh := New(a.Cfg, newNode)
+		a.CloseMesh = fresh.CloseMesh
+		a.resolver = fresh.resolver
+		a.DialMesh = fresh.DialMesh
+		a.LookupDNS = fresh.LookupDNS
+		a.IsPeer = fresh.IsPeer
+		a.PeerLookup = fresh.PeerLookup
+		a.PeerIPByNodeKey = fresh.PeerIPByNodeKey
+		a.VerifyPeerNodeKeyForIP = fresh.VerifyPeerNodeKeyForIP
+		a.LiveStatus = fresh.LiveStatus
+		a.ControlConnected = fresh.ControlConnected
+		a.Diag = a.collectDiag
+	}
+	a.meshMu.Unlock()
+	if oldClose != nil {
+		oldClose()
+	}
+}
+
+// SetPenLockGatePending gates all proxy traffic (CONNECT/forward/Dial) fail-closed
+// with 503 Service Unavailable while a locked or pending-locked pen is still
+// completing initial genesis pin or CheckLockPin verification at startup (H2).
+func (a *Agent) SetPenLockGatePending(pending bool) {
+	a.mu.Lock()
+	a.penLockGatePending = pending
+	a.mu.Unlock()
+}
+
+func (a *Agent) isPenLockGatePending() bool {
+	a.mu.Lock()
+	pending := a.penLockGatePending
+	a.mu.Unlock()
+	return pending
+}
+
+func (a *Agent) isPenLockLocked() bool {
+	return a.PenLock != nil && a.PenLock.IsLocked()
 }
 
 // SetReady sets the agent's latched ready state and IPs (used by tests).

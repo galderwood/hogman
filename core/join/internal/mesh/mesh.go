@@ -14,6 +14,7 @@ import (
 	_ "tailscale.com/feature/derpwebsocket"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
+	ipnstore "tailscale.com/ipn/store"
 	"tailscale.com/net/netns"
 	"tailscale.com/tsnet"
 
@@ -33,10 +34,27 @@ func NewNode(dir string, c *state.AgentConfig, authKey string) *tsnet.Server {
 	return s
 }
 
+// OpenFileStateStore opens the standard tsnet tailscaled.state file store
+// under <dir>/node/tailscaled.state (creating <dir>/node with 0700 if absent).
+func OpenFileStateStore(dir string) (ipn.StateStore, error) {
+	nodeDir := filepath.Join(dir, "node")
+	if err := os.MkdirAll(nodeDir, 0o700); err != nil {
+		return nil, err
+	}
+	return ipnstore.New(func(string, ...any) {}, filepath.Join(nodeDir, "tailscaled.state"))
+}
+
 // NewNodeWithMonitor constructs an embedded userspace tsnet.Server with
 // hardened control-plane TCP keepalives/user-timeout and returns a ConnMonitor
 // that detects sleep/VM pauses and logs relay/control reconnect transitions.
 func NewNodeWithMonitor(dir string, c *state.AgentConfig, authKey string, logger *slog.Logger) (*tsnet.Server, *ConnMonitor) {
+	return NewNodeWithStoreAndMonitor(dir, c, authKey, nil, logger)
+}
+
+// NewNodeWithStoreAndMonitor behaves like NewNodeWithMonitor and attaches an
+// explicit ipn.StateStore (such as penlock/runtime.InterceptingStateStore) when
+// stateStore is non-nil.
+func NewNodeWithStoreAndMonitor(dir string, c *state.AgentConfig, authKey string, stateStore ipn.StateStore, logger *slog.Logger) (*tsnet.Server, *ConnMonitor) {
 	// On Linux 5.7+ inside containers or isolated networks with no default
 	// route (such as Docker --internal bridges), tailscale's netns bindToDevice
 	// falls back to SO_BINDTODEVICE("lo") unprivileged and blackholes outbound
@@ -51,6 +69,7 @@ func NewNodeWithMonitor(dir string, c *state.AgentConfig, authKey string, logger
 		Hostname:   c.Hostname,
 		ControlURL: c.LoginServer,
 		AuthKey:    authKey,
+		Store:      stateStore,
 		Logf:       lifecycleLogFilter(c.Zone, logger),
 		UserLogf:   func(string, ...any) {},
 	}

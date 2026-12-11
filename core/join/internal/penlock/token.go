@@ -2,7 +2,9 @@ package penlock
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
@@ -173,4 +175,25 @@ func ParseJoinToken(raw string) (*JoinToken, error) {
 		return nil, fmt.Errorf("%w: genesis_aum_hash must be non-zero", ErrInvalidJoinToken)
 	}
 	return tok, nil
+}
+
+// HashInviteToken returns the lowercase hex SHA-256 digest of a trimmed invite
+// code/token matching hogman-control's POST /api/pen-lock/invite-bundle wire format.
+func HashInviteToken(rawToken string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(rawToken)))
+	return hex.EncodeToString(sum[:])
+}
+
+// ValidateTokenHash checks that h is a 64-character lowercase hex digest.
+func ValidateTokenHash(h string) error {
+	if len(h) != 64 {
+		return fmt.Errorf("%w: token_hash must be 64 lowercase hex chars", ErrInvalidSchema)
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return fmt.Errorf("%w: token_hash must be 64 lowercase hex chars", ErrInvalidSchema)
+		}
+	}
+	return nil
 }

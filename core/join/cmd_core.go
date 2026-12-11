@@ -14,6 +14,7 @@ func addJoinFlags(cmd *cobra.Command, o *options) {
 	cmd.Flags().BoolVar(&o.noSystemProxy, "no-system-proxy", false, "skip automatic proxy checks and setup instructions")
 	cmd.Flags().BoolVar(&o.dryRun, "dry-run", false, "check the link and the network, then stop without changing anything")
 	cmd.Flags().BoolVar(&o.linkStdin, "link-stdin", false, "read the join link or pen code from standard input instead of an argument")
+	cmd.Flags().StringVar(&o.confirmDestroyOwnerKey, "confirm-destroy-owner-key", "", "non-TTY confirmation: exact pen zone name required before re-enroll overwrites a Pen Lock Owner key")
 	cmd.Flags().StringVar(&o.gateDomain, "gate-domain", "", "override default hosted gate domain for short <pen>/<code> joins")
 	_ = cmd.Flags().MarkHidden("gate-domain")
 }
@@ -21,18 +22,34 @@ func addJoinFlags(cmd *cobra.Command, o *options) {
 func newJoinCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "join ['<pen/code or link>']",
-		Short: "Join a Hogman pen with a pen code or join link",
+		Short: "Join a Hogman pen with a pen code, Pen Lock token, or join link",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 1 {
+				if err := RejectSeedBearingArgv(args[0]); err != nil {
+					return err
+				}
+				if _, tok, err := ClassifyJoinInput(args[0]); err != nil {
+					return usageErrorf("%v", err)
+				} else if tok != nil {
+					tok.Zeroize()
+				}
 				if o.linkStdin {
 					return usageErrorf("cannot pass both a join link argument and --link-stdin")
 				}
 				return h.join(args[0], *o)
 			}
-			raw, err := u.ReadJoinLink(o.linkStdin, nil)
+			raw, err := u.ReadSecretJoinToken(o.linkStdin, nil)
 			if err != nil {
 				return err
+			}
+			if err := RejectDisallowedSeedURL(raw); err != nil {
+				return err
+			}
+			if _, tok, err := ClassifyJoinInput(raw); err != nil {
+				return err
+			} else if tok != nil {
+				tok.Zeroize()
 			}
 			return h.join(raw, *o)
 		},
@@ -67,6 +84,7 @@ func newLeaveCmd(h cliHandlers, o *options) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&o.force, "force", false, "override owner/unreachable check (requires typing the exact pen name)")
+	cmd.Flags().StringVar(&o.confirmDestroyOwnerKey, "confirm-destroy-owner-key", "", "non-TTY confirmation: exact pen zone name required to destroy a local Pen Lock Owner key")
 	return cmd
 }
 
@@ -80,6 +98,7 @@ func newLeaveAllCmd(h cliHandlers, o *options) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&o.force, "force", false, "override owner/unreachable checks (requires typing each pen name)")
+	cmd.Flags().StringVar(&o.confirmDestroyOwnerKey, "confirm-destroy-owner-key", "", "non-TTY confirmation: exact pen zone name required to destroy a local Pen Lock Owner key")
 	return cmd
 }
 
@@ -93,6 +112,7 @@ func newUninstallCmd(h cliHandlers, o *options) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&o.force, "force", false, "override owner/unreachable checks (requires typing each pen name)")
+	cmd.Flags().StringVar(&o.confirmDestroyOwnerKey, "confirm-destroy-owner-key", "", "non-TTY confirmation: exact pen zone name required to destroy a local Pen Lock Owner key")
 	return cmd
 }
 

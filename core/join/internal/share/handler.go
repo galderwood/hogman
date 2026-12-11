@@ -216,11 +216,27 @@ func StripHogmanHeaders(h http.Header) {
 	}
 }
 
+type shareIdentityCtxKey struct{}
+
 func NewHandler(c *state.ShareConfig) (http.Handler, func(), error) {
 	return NewHandlerWithResolver(c, nil)
 }
 
 func NewHandlerWithResolver(c *state.ShareConfig, resolve PeerResolver) (http.Handler, func(), error) {
+	return NewHandlerWithPenLock(c, resolve, nil, nil)
+}
+
+// NewHandlerWithPenLock builds a share handler wrapped unconditionally by the
+// Pen Lock caller verification middleware whenever verifier is non-nil and
+// locked. When verifier is nil or unlocked, behavior is identical to
+// NewHandlerWithResolver.
+func NewHandlerWithPenLock(c *state.ShareConfig, resolve PeerResolver, verifier PenLockVerifier, nowFn func() time.Time) (http.Handler, func(), error) {
+	return newHandlerWithPenLock(c, resolve, verifier, nil, nowFn)
+}
+
+// newHandlerWithPenLock is the internal constructor also accepting an explicit
+// per-request peerLookupFunc (wired from *tsnet.Server in ServeWithPenLock).
+func newHandlerWithPenLock(c *state.ShareConfig, resolve PeerResolver, verifier PenLockVerifier, lookup peerLookupFunc, nowFn func() time.Time) (http.Handler, func(), error) {
 	if c.IdentityHeaders {
 		if err := ValidateIdentityTarget(c.Target, c.Folder); err != nil {
 			return nil, nil, Permanent(err)
@@ -234,7 +250,8 @@ func NewHandlerWithResolver(c *state.ShareConfig, resolve PeerResolver) (http.Ha
 		if err != nil {
 			return nil, nil, clierr.Errorf("cannot open the folder %s: %v", c.Target, err)
 		}
-		return http.FileServerFS(noDotfilesFS{inner: root.FS()}), func() { _ = root.Close() }, nil
+		h := wrapWithPenLockAndLookup(http.FileServerFS(noDotfilesFS{inner: root.FS()}), false, verifier, lookup, nowFn)
+		return h, func() { _ = root.Close() }, nil
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil // always connect directly to the local/LAN or Unix socket share target
@@ -277,8 +294,6 @@ func NewHandlerWithResolver(c *state.ShareConfig, resolve PeerResolver) (http.Ha
 		}
 		targetURL = u
 	}
-
-	type shareIdentityCtxKey struct{}
 
 	rp := &httputil.ReverseProxy{
 		Transport: tr,
@@ -327,25 +342,28 @@ func NewHandlerWithResolver(c *state.ShareConfig, resolve PeerResolver) (http.Ha
 		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError),
 	}
 	subpath := targetURL.Path != "" && targetURL.Path != "/"
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Opaque != "" || (subpath && hasPathTraversal(r.URL)) {
 			http.Error(w, "invalid path", http.StatusBadRequest)
 			return
 		}
 		if c.IdentityHeaders {
-			if resolve == nil {
-				http.Error(w, "could not verify caller identity", http.StatusServiceUnavailable)
-				return
+			if _, ok := r.Context().Value(shareIdentityCtxKey{}).(*PeerIdentity); !ok {
+				if resolve == nil {
+					http.Error(w, "could not verify caller identity", http.StatusServiceUnavailable)
+					return
+				}
+				whoCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+				id, err := resolve(whoCtx, r.RemoteAddr)
+				cancel()
+				if err != nil || id == nil {
+					http.Error(w, "could not verify caller identity", http.StatusServiceUnavailable)
+					return
+				}
+				r = r.WithContext(context.WithValue(r.Context(), shareIdentityCtxKey{}, id))
 			}
-			whoCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-			id, err := resolve(whoCtx, r.RemoteAddr)
-			cancel()
-			if err != nil || id == nil {
-				http.Error(w, "could not verify caller identity", http.StatusServiceUnavailable)
-				return
-			}
-			r = r.WithContext(context.WithValue(r.Context(), shareIdentityCtxKey{}, id))
 		}
 		rp.ServeHTTP(w, r)
-	}), func() {}, nil
+	})
+	return wrapWithPenLockAndLookup(inner, c.IdentityHeaders, verifier, lookup, nowFn), func() {}, nil
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/loopbackdns"
 	"github.com/galderwood/hogman/core/join/internal/nativehost"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/platform"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
@@ -79,10 +80,15 @@ func shouldReenrollAfterStartError(freshJoin, reenroll bool, dir string, l *link
 	return errors.As(err, &aje) && (aje.NeedsLogin || aje.Deleted)
 }
 
-// reenrollExistingPen acquires the new authkey BEFORE touching existing local
-// state (so a failed invite redeem never destroys the saved pen setup), then
-// stops the old agent and swaps in the fresh credentials.
-func reenrollExistingPen(dir string, existing *state.AgentConfig, n *penapi.NetworkInfo, hostname string, o options, acquireKey func() (key, handle string, err error), stopFn func(string, *state.AgentConfig)) (*state.AgentConfig, string, error) {
+// reenrollExistingPen guards any active Pen Lock Owner signing key BEFORE
+// redeeming the new invite or touching local state (preventing a compromised
+// control server from forging NeedsLogin/Deleted to wipe an Owner key, SF-3),
+// acquires the new authkey before deleting existing files, then stops the old
+// agent and swaps in the fresh credentials.
+func reenrollExistingPen(dir string, existing *state.AgentConfig, n *penapi.NetworkInfo, hostname string, o options, u *ui.UI, acquireKey func() (key, handle string, err error), stopFn func(string, *state.AgentConfig)) (*state.AgentConfig, string, error) {
+	if err := confirmPenLockOwnerKeyDestruction(dir, n.Zone, o, u, "re-enroll and overwrite this device's Pen Lock Owner key"); err != nil {
+		return nil, "", err
+	}
 	key, handle, err := acquireKey()
 	if err != nil {
 		return nil, "", err
@@ -92,6 +98,12 @@ func reenrollExistingPen(dir string, existing *state.AgentConfig, n *penapi.Netw
 	}
 	_ = os.RemoveAll(filepath.Join(dir, "node"))
 	_ = os.Remove(filepath.Join(dir, "authkey"))
+	agent.RemovePendingPenLockJoin(dir)
+	agent.RemovePenLockTamperMarker(dir)
+	penlockrt.RemovePendingPenLockInit(dir)
+	_ = penlockrt.WipePenLockState(dir)
+	_ = os.Remove(filepath.Join(dir, agent.PenLockIPCAddrFilename))
+	_ = os.Remove(filepath.Join(dir, agent.PenLockIPCSockFilename))
 	addr := existing.ProxyAddr
 	if addr == "" {
 		addr, err = agent.PickLocalAddr(n.Zone)
@@ -122,6 +134,11 @@ func reenrollExistingPen(dir string, existing *state.AgentConfig, n *penapi.Netw
 	}
 	if err := fsutil.WriteFileAtomic(filepath.Join(dir, "authkey"), []byte(key), 0o600); err != nil {
 		return nil, "", err
+	}
+	if o.stagePenLock != nil {
+		if err := o.stagePenLock(dir); err != nil {
+			return nil, "", err
+		}
 	}
 	return cfg, handle, nil
 }
@@ -216,7 +233,7 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 	if cfg != nil && reenroll {
 		u.Step("Previous %s setup needs a fresh login; re-enrolling with the new link", n.Zone)
 		var err error
-		cfg, handle, err = reenrollExistingPen(dir, existing, n, hostname, o, acquireKey, platform.StopAgent)
+		cfg, handle, err = reenrollExistingPen(dir, existing, n, hostname, o, u, acquireKey, platform.StopAgent)
 		if err != nil {
 			return err
 		}
@@ -266,6 +283,11 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 		if err := fsutil.WriteFileAtomic(filepath.Join(dir, "authkey"), []byte(key), 0o600); err != nil {
 			return err
 		}
+		if o.stagePenLock != nil {
+			if err := o.stagePenLock(dir); err != nil {
+				return err
+			}
+		}
 	}
 
 	ctx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -296,7 +318,7 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 	if err != nil && shouldReenrollAfterStartError(freshJoin, reenroll, dir, l, err) {
 		u.Step("Previous %s setup needs a fresh login; re-enrolling with the new link", n.Zone)
 		var rerr error
-		cfg, handle, rerr = reenrollExistingPen(dir, existing, n, hostname, o, acquireKey, platform.StopAgent)
+		cfg, handle, rerr = reenrollExistingPen(dir, existing, n, hostname, o, u, acquireKey, platform.StopAgent)
 		if rerr != nil {
 			return rerr
 		}
@@ -622,6 +644,10 @@ func leaveAlongside(zone string, deviceGone bool, u *ui.UI) bool {
 			_, _ = platform.Run(self, "__agent-logout", dir)
 		}
 	}
+	agent.RemovePendingPenLockJoin(dir)
+	agent.RemovePenLockTamperMarker(dir)
+	penlockrt.RemovePendingPenLockInit(dir)
+	_ = penlockrt.WipePenLockState(dir)
 	_ = os.RemoveAll(dir)
 	remaining := state.LoadInstalledPenConfigs(state.ConfigBase())
 	if len(remaining) == 0 {

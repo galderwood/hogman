@@ -29,6 +29,7 @@ type UI struct {
 	ErrIsTerminalFn func() bool
 	TermWidthFn     func() int
 	AskFn           func(prompt string) string
+	AskSecretFn     func(prompt string) (string, error)
 	ConfirmFn       func(prompt string) bool
 	TypedConfirmFn  func(expected, warning string) bool
 	NoteFn          func(f string, a ...any)
@@ -222,33 +223,119 @@ func (u *UI) TypedConfirm(expected, warning string) bool {
 	return u.Ask("  Type "+expected+" to leave anyway, or press Enter to cancel: ") == expected
 }
 
-// ReadJoinLink reads a join/share link from stdin (when fromStdin is true) or
-// prompts interactively on a terminal. Oversized stdin input is rejected cleanly
-// instead of truncated.
-func (u *UI) ReadJoinLink(fromStdin bool, stdin io.Reader) (string, error) {
-	if fromStdin {
-		if stdin == nil {
-			stdin = u.in()
-		}
-		b, err := io.ReadAll(io.LimitReader(stdin, MaxStdinLinkBytes+1))
-		if err != nil {
-			return "", clierr.Errorf("could not read join link from stdin: %v", err)
-		}
-		if len(b) > MaxStdinLinkBytes {
-			return "", clierr.Errorf("join link on stdin exceeds %d KiB limit", MaxStdinLinkBytes>>10)
-		}
-		raw := strings.TrimSpace(strings.TrimPrefix(string(b), "\uFEFF"))
-		if raw == "" {
-			return "", clierr.Errorf("no join link received on stdin")
-		}
-		return raw, nil
+// TypedConfirmAction prompts the user to type expected verbatim before proceeding
+// with an explicit destructive action. Tests can intercept via TypedConfirmFn.
+func (u *UI) TypedConfirmAction(expected, warning, action string) bool {
+	if u != nil && u.TypedConfirmFn != nil {
+		return u.TypedConfirmFn(expected, warning)
 	}
 	if !u.IsTerminal() {
-		return "", clierr.UsageErrorf("provide a join link in single quotes (hogman join '<link>') or pass --link-stdin")
+		return false
 	}
-	raw := strings.TrimSpace(u.Ask("  Paste your join link: "))
+	u.Say("\n⚠ %s", warning)
+	if action == "" {
+		action = "continue"
+	}
+	return u.Ask("  Type "+expected+" to "+action+", or press Enter to cancel: ") == expected
+}
+
+func trimSecretInput(s string) string {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "\uFEFF"))
+}
+
+// AskSecret prompts for a secret on an interactive terminal without echoing input.
+// When stdin is not a real terminal (and AskSecretFn is not set), it fails closed
+// with a UsageError instructing the caller to use --link-stdin.
+func (u *UI) AskSecret(prompt string) (string, error) {
+	if u != nil && u.AskSecretFn != nil {
+		s, err := u.AskSecretFn(prompt)
+		if err != nil {
+			return "", err
+		}
+		if len(s) > MaxStdinLinkBytes {
+			return "", clierr.Errorf("secret input exceeds %d KiB limit", MaxStdinLinkBytes>>10)
+		}
+		return trimSecretInput(s), nil
+	}
+	f, ok := u.in().(*os.File)
+	if !ok || !term.IsTerminal(int(f.Fd())) {
+		return "", clierr.UsageErrorf("hidden secret input requires a terminal (use --link-stdin to pipe from stdin)")
+	}
+	if u != nil {
+		u.writeMu.Lock()
+		u.spinnerPaused++
+		u.clearSpinnerLineLocked()
+		fmt.Fprint(u.ErrWriter(), prompt)
+		u.writeMu.Unlock()
+		defer func() {
+			u.writeMu.Lock()
+			u.spinnerPaused--
+			u.writeMu.Unlock()
+		}()
+	} else {
+		fmt.Fprint(u.ErrWriter(), prompt)
+	}
+	raw, err := term.ReadPassword(int(f.Fd()))
+	if u != nil {
+		u.writeMu.Lock()
+		_, _ = fmt.Fprintln(u.ErrWriter())
+		u.writeMu.Unlock()
+	} else {
+		_, _ = fmt.Fprintln(u.ErrWriter())
+	}
+	defer clear(raw)
+	if err != nil {
+		return "", clierr.Errorf("could not read secret input: %v", err)
+	}
+	if len(raw) > MaxStdinLinkBytes {
+		return "", clierr.Errorf("secret input exceeds %d KiB limit", MaxStdinLinkBytes>>10)
+	}
+	return trimSecretInput(string(raw)), nil
+}
+
+func (u *UI) readJoinFromStdin(stdin io.Reader) (string, error) {
+	if stdin == nil {
+		stdin = u.in()
+	}
+	b, err := io.ReadAll(io.LimitReader(stdin, MaxStdinLinkBytes+1))
+	defer clear(b)
+	if err != nil {
+		return "", clierr.Errorf("could not read join input from stdin: %v", err)
+	}
+	if len(b) > MaxStdinLinkBytes {
+		return "", clierr.Errorf("join input on stdin exceeds %d KiB limit", MaxStdinLinkBytes>>10)
+	}
+	raw := trimSecretInput(string(b))
 	if raw == "" {
-		return "", clierr.Errorf("no join link entered")
+		return "", clierr.Errorf("no join link or invite token received on stdin")
 	}
 	return raw, nil
+}
+
+// ReadSecretJoinToken reads a join link or Pen Lock invite token either from
+// stdin (when fromStdin is true) or from a hidden-input terminal prompt so
+// seed-bearing tokens never echo onto terminal scrollback.
+func (u *UI) ReadSecretJoinToken(fromStdin bool, stdin io.Reader) (string, error) {
+	if fromStdin {
+		return u.readJoinFromStdin(stdin)
+	}
+	if !u.IsTerminal() {
+		return "", clierr.UsageErrorf("provide a join link or seed-less token, run 'hogman join' on a terminal, or pass --link-stdin")
+	}
+	const prompt = "  Paste your join link or invite token (input hidden): "
+	raw, err := u.AskSecret(prompt)
+	if err != nil {
+		return "", err
+	}
+	if raw == "" {
+		return "", clierr.Errorf("no join link or invite token entered")
+	}
+	return raw, nil
+}
+
+// ReadJoinLink reads a join/share link from stdin (when fromStdin is true) or
+// prompts interactively on a terminal with hidden input. Oversized stdin input
+// is rejected cleanly instead of truncated.
+func (u *UI) ReadJoinLink(fromStdin bool, stdin io.Reader) (string, error) {
+	return u.ReadSecretJoinToken(fromStdin, stdin)
 }

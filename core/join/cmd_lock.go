@@ -1,0 +1,1277 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/galderwood/hogman/core/internal/clierr"
+	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	"github.com/galderwood/hogman/core/join/internal/ui"
+)
+
+const (
+	// RemoveKeyReasonStolen indicates a lost or compromised authority key.
+	RemoveKeyReasonStolen = "stolen"
+	// RemoveKeyReasonRoutine indicates a planned rotation or device retirement.
+	RemoveKeyReasonRoutine = "routine"
+
+	lockStaleThreshold   = 24 * time.Hour
+	lockRenewalThreshold = 14 * 24 * time.Hour
+)
+
+// LockAuthorityKeyView describes one active TKA authority key for status output.
+type LockAuthorityKeyView struct {
+	KeyID      string `json:"key_id"`
+	Votes      uint   `json:"votes"`
+	Label      string `json:"label,omitempty"`
+	ThisDevice bool   `json:"this_device,omitempty"`
+}
+
+// LockRevLogSummary summarizes per-signer Layer 2 revocation state.
+type LockRevLogSummary struct {
+	TotalEntries   int `json:"total_entries"`
+	RevokedMembers int `json:"revoked_members"`
+	RevokedDevices int `json:"revoked_devices"`
+	RevokedSites   int `json:"revoked_sites"`
+	ActiveSigners  int `json:"active_signers"`
+}
+
+// LockStatusView is returned by lockService.Status and rendered as text or JSON.
+type LockStatusView struct {
+	Enabled            bool                      `json:"enabled"`
+	PenZone            string                    `json:"pen_zone"`
+	GenesisAUMHash     string                    `json:"genesis_aum_hash,omitempty"`
+	TKAHead            string                    `json:"tka_head,omitempty"`
+	TKAStateID         [penlock.StateIDSize]byte `json:"-"`
+	NodePubKey         [penlock.PubKeySize]byte  `json:"-"`
+	DeviceKind         string                    `json:"device_kind,omitempty"`
+	SAS                penlock.SAS               `json:"-"`
+	SASDisplay         string                    `json:"sas,omitempty"`
+	ActiveKeys         []LockAuthorityKeyView    `json:"active_keys,omitempty"`
+	RevLog             LockRevLogSummary         `json:"revlog"`
+	LastSyncedAt       time.Time                 `json:"last_synced_at,omitempty"`
+	EarliestExpiryAt   time.Time                 `json:"earliest_expiry_at,omitempty"`
+	ClockWatermarkUnix int64                     `json:"clock_watermark_unix,omitempty"`
+	Warnings           []string                  `json:"warnings,omitempty"`
+}
+
+// LockInitOpts carries options for Pen Lock genesis initialization.
+type LockInitOpts struct {
+	Confirmed bool
+}
+
+// LockInitResult describes the outcome of the K_boot genesis ceremony.
+type LockInitResult struct {
+	PenZone              string
+	GenesisAUMHash       string
+	TKAHead              string
+	AuthorityKeyID       string
+	TKAStateID           [penlock.StateIDSize]byte
+	NodePubKey           [penlock.PubKeySize]byte
+	SAS                  penlock.SAS
+	DisablementSecretHex string
+	BackupKeyHint        string
+}
+
+// LockInviteResult describes a newly minted non-URL Pen Lock invite token.
+type LockInviteResult struct {
+	PenZone   string
+	Handle    string
+	Role      string
+	Token     string
+	ExpiresAt time.Time
+}
+
+// LockPendingDevice holds candidate device details fetched before SAS confirmation.
+type LockPendingDevice struct {
+	PenZone     string
+	Target      string
+	Handle      string
+	MemberUID   string
+	KnownMember bool
+	DeviceName  string
+	Kind        string
+	NodePubKey  [penlock.PubKeySize]byte
+	NodeKeyText string
+	TKAStateID  [penlock.StateIDSize]byte
+	SiteFQDN    string
+	SAS         penlock.SAS
+}
+
+// LockApproveRequest binds an Owner's out-of-band SAS confirmation to the exact
+// (NodePubKeyHex, MemberUID, Handle, Kind) displayed during lookup (C6).
+type LockApproveRequest struct {
+	Target        string
+	VerifiedSAS   string
+	NodePubKeyHex string
+	MemberUID     string
+	Handle        string
+	Kind          string
+}
+
+// LockApproveResult describes a completed out-of-band device/site approval.
+type LockApproveResult struct {
+	PenZone     string
+	Target      string
+	Handle      string
+	DeviceName  string
+	Kind        string
+	VerifiedSAS string
+	TKAHead     string
+}
+
+// LockKickResult summarizes revlog append, direct WG push, control relay, and registrar kick.
+type LockKickResult struct {
+	PenZone               string
+	Handle                string
+	MemberID              string
+	RevLogSeq             uint64
+	DirectPushAttempted   int
+	DirectPushSucceeded   int
+	ControlRelaySynced    bool
+	RegistrarKicked       bool
+	FailedDirectPushHosts []string
+}
+
+// LockDemoteResult summarizes a role demotion and bumped role_epoch.
+type LockDemoteResult struct {
+	PenZone               string
+	Handle                string
+	MemberID              string
+	PreviousRole          string
+	NewRole               string
+	NewRoleEpoch          uint64
+	RevLogSeq             uint64
+	DirectPushAttempted   int
+	DirectPushSucceeded   int
+	FailedDirectPushHosts []string
+}
+
+// LockRevEntrySummary describes one RevocationEntry signed by a key being removed
+// so an Owner can explicitly inspect and confirm which entries to carry forward (C5).
+type LockRevEntrySummary struct {
+	EntryHashHex string
+	Seq          uint64
+	IssuedAt     time.Time
+	Targets      []string
+	UnseenServer bool
+}
+
+// LockRemoveKeyOpts carries explicit Owner confirmation and opt-in revocation
+// carry-forward hashes for authority key removal (C5).
+type LockRemoveKeyOpts struct {
+	Confirmed               bool
+	CarryForwardEntryHashes []string
+	TargetNodePubKeyHex     string
+}
+
+// LockRemoveKeyPlan describes the pre-removal checklist or re-sign plan for an authority key.
+type LockRemoveKeyPlan struct {
+	PenZone                    string
+	KeyID                      string
+	KeyLabel                   string
+	TKAStateID                 [penlock.StateIDSize]byte
+	NodePubKey                 [penlock.PubKeySize]byte
+	SAS                        penlock.SAS
+	LocalRevocationsToCarry    int
+	UnseenServerRevocations    int
+	RevocationEntries          []LockRevEntrySummary
+	AffectedMemberDelegations  []string
+	AffectedDeviceAttestations []string
+	AffectedSiteAttestations   []string
+	AffectedSigCredentials     []string
+}
+
+// LockRemoveKeyResult summarizes a completed authority-key removal.
+type LockRemoveKeyResult struct {
+	PenZone               string
+	KeyID                 string
+	Reason                string
+	TKAHead               string
+	SAS                   penlock.SAS
+	CarriedForwardCount   int
+	ResignedDelegations   int
+	ResignedDevices       int
+	ResignedSites         int
+	RevokedDelegations    int
+	RevokedDevices        int
+	RevokedSites          int
+	RotatedSigCredentials int
+	DirectPushAttempted   int
+	DirectPushSucceeded   int
+	FailedDirectPushHosts []string
+}
+
+// LockRelinkResult summarizes an I-111 zero-outage member re-link ceremony.
+type LockRelinkResult struct {
+	PenZone           string
+	Handle            string
+	MemberID          string
+	ResignedServers   []string
+	ResignedSites     []string
+	OwnerOverride     bool
+	RevokedOldPubKeys int
+	Token             string
+	ExpiresAt         time.Time
+}
+
+// LockReviveMember describes one member included in a post-180d revival roster.
+type LockReviveMember struct {
+	Handle   string
+	MemberID string
+	Role     string
+}
+
+// LockReviveDevice describes one device included in a post-180d revival roster.
+type LockReviveDevice struct {
+	Handle     string
+	DeviceName string
+	Kind       string
+	NodeKey    string
+	ExpiredAt  time.Time
+}
+
+// LockReviveSite describes one site included in a post-180d revival roster.
+type LockReviveSite struct {
+	FQDN      string
+	Handle    string
+	NodeKey   string
+	ExpiredAt time.Time
+}
+
+// LockRevivePlan holds the full C8 roster displayed before explicit confirmation.
+type LockRevivePlan struct {
+	PenZone string
+	Members []LockReviveMember
+	Devices []LockReviveDevice
+	Sites   []LockReviveSite
+}
+
+// LockReviveResult summarizes a completed C8 revival ceremony.
+type LockReviveResult struct {
+	PenZone         string
+	ResignedMembers int
+	ResignedDevices int
+	ResignedSites   int
+	NewExpiresAt    time.Time
+	TKAHead         string
+}
+
+// lockService abstracts Pen Lock owner operations so CLI flows can be unit-tested
+// cleanly and wired to penlock/runtime.Manager via newDefaultLockService.
+type lockService interface {
+	Status(ctx context.Context, pen string) (*LockStatusView, error)
+	Init(ctx context.Context, pen string, opts LockInitOpts) (*LockInitResult, error)
+	Invite(ctx context.Context, pen, handle, role string) (*LockInviteResult, error)
+	LookupPendingApproval(ctx context.Context, pen, target string) (*LockPendingDevice, error)
+	Approve(ctx context.Context, pen string, req LockApproveRequest) (*LockApproveResult, error)
+	Kick(ctx context.Context, pen, handle string) (*LockKickResult, error)
+	Demote(ctx context.Context, pen, handle string) (*LockDemoteResult, error)
+	LookupRemoveKeyPlan(ctx context.Context, pen, keyID, reason string) (*LockRemoveKeyPlan, error)
+	RemoveKey(ctx context.Context, pen, keyID, reason string, opts LockRemoveKeyOpts) (*LockRemoveKeyResult, error)
+	Relink(ctx context.Context, pen, handle string) (*LockRelinkResult, error)
+	ResetClockWatermark(ctx context.Context, pen string, confirmed bool) error
+	PlanRevive(ctx context.Context, pen string) (*LockRevivePlan, error)
+	Revive(ctx context.Context, pen string, confirmed bool) (*LockReviveResult, error)
+}
+
+// newDefaultLockService is the pluggable runtime factory invoked by
+// defaultCLIHandlers(). Wire penlock/runtime.Manager here when integrating.
+var newDefaultLockService = func() lockService {
+	return unconfiguredLockService{}
+}
+
+type unconfiguredLockService struct{}
+
+func errLockRuntimePending() error {
+	return clierr.Errorf("Pen Lock runtime is not yet wired in this build")
+}
+
+func (unconfiguredLockService) Status(context.Context, string) (*LockStatusView, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) Init(context.Context, string, LockInitOpts) (*LockInitResult, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) Invite(context.Context, string, string, string) (*LockInviteResult, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) LookupPendingApproval(context.Context, string, string) (*LockPendingDevice, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) Approve(context.Context, string, LockApproveRequest) (*LockApproveResult, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) Kick(context.Context, string, string) (*LockKickResult, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) Demote(context.Context, string, string) (*LockDemoteResult, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) LookupRemoveKeyPlan(context.Context, string, string, string) (*LockRemoveKeyPlan, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) RemoveKey(context.Context, string, string, string, LockRemoveKeyOpts) (*LockRemoveKeyResult, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) Relink(context.Context, string, string) (*LockRelinkResult, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) ResetClockWatermark(context.Context, string, bool) error {
+	return errLockRuntimePending()
+}
+func (unconfiguredLockService) PlanRevive(context.Context, string) (*LockRevivePlan, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) Revive(context.Context, string, bool) (*LockReviveResult, error) {
+	return nil, errLockRuntimePending()
+}
+
+type lockRunner struct {
+	ui  *ui.UI
+	svc lockService
+	now func() time.Time
+}
+
+func newLockRunner(u *ui.UI, svc lockService) *lockRunner {
+	if u == nil {
+		u = ui.Default()
+	}
+	if svc == nil {
+		svc = newDefaultLockService()
+	}
+	return &lockRunner{
+		ui:  u,
+		svc: svc,
+		now: time.Now,
+	}
+}
+
+func (r *lockRunner) clock() time.Time {
+	if r.now != nil {
+		return r.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func resolveLockPenFlag(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	q, err := link.ValidatePenQuery(trimmed)
+	if err != nil {
+		return "", usageErrorf("%v", err)
+	}
+	return q, nil
+}
+
+func lockPenLabel(pen string) string {
+	if strings.TrimSpace(pen) == "" {
+		return "this pen"
+	}
+	return pen
+}
+
+// resolveDeviceSAS returns existing if already populated, or computes a device/site
+// SAS via penlock.ComputeDeviceSAS / penlock.ComputeSiteSAS when key material is present.
+func resolveDeviceSAS(existing penlock.SAS, penZone string, stateID [penlock.StateIDSize]byte, nodePub [penlock.PubKeySize]byte, kind, siteFQDN string) (penlock.SAS, error) {
+	if existing.Numeric != "" {
+		return existing, nil
+	}
+	if penZone == "" || stateID == ([penlock.StateIDSize]byte{}) || nodePub == ([penlock.PubKeySize]byte{}) {
+		return penlock.SAS{}, nil
+	}
+	if siteFQDN != "" {
+		return penlock.ComputeSiteSAS(penZone, stateID, nodePub, siteFQDN)
+	}
+	if kind == "" {
+		kind = penlock.KindPersonal
+	}
+	return penlock.ComputeDeviceSAS(penZone, stateID, nodePub, kind)
+}
+
+// normalizeSASDigits parses a user-supplied 6-digit SAS code ("123-456" or "123456")
+// into canonical "123-456" form. Rejects anything other than exact 6 ASCII digits.
+func normalizeSASDigits(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", usageErrorf("SAS code cannot be empty (expected 6 digits like 123-456)")
+	}
+	if len(s) == 7 && s[3] == '-' {
+		s = s[:3] + s[4:]
+	}
+	if len(s) != 6 {
+		return "", usageErrorf("invalid --sas %q: expected 6 digits (for example: 123-456 or 123456)", raw)
+	}
+	for i := 0; i < 6; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return "", usageErrorf("invalid --sas %q: expected 6 digits (for example: 123-456 or 123456)", raw)
+		}
+	}
+	return s[:3] + "-" + s[3:], nil
+}
+
+func sasMatches(expectedCanonical, providedCanonical string) bool {
+	if expectedCanonical == "" || providedCanonical == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(expectedCanonical), []byte(providedCanonical)) == 1
+}
+
+func validateLockHandle(raw string, rejectReserved bool) (string, error) {
+	handle := strings.TrimSpace(raw)
+	if err := penlock.ValidateHandle(handle); err != nil {
+		return "", usageErrorf("invalid handle %q: must be 2-32 lowercase letters, digits, or dashes starting with a letter", handle)
+	}
+	if rejectReserved && penlock.IsReservedSiteLabel(handle) {
+		return "", usageErrorf("handle %q is reserved and cannot be used for a member", handle)
+	}
+	return handle, nil
+}
+
+func appendUniqueWarning(dst []string, msg string) []string {
+	for _, w := range dst {
+		if w == msg {
+			return dst
+		}
+	}
+	return append(dst, msg)
+}
+
+func (r *lockRunner) reportDirectWGPush(attempted, succeeded int, failedHosts []string) {
+	if succeeded == 0 {
+		if attempted == 0 {
+			r.ui.Say("⚠ WARNING: Direct WireGuard (:41645) push reached 0 online servers (no share servers reachable right now; offline hosts will enforce revocation on sync or 180-day attestation expiry).")
+			return
+		}
+		detail := ""
+		if len(failedHosts) > 0 {
+			detail = " (unreachable: " + strings.Join(failedHosts, ", ") + ")"
+		}
+		r.ui.Say("⚠ WARNING: Direct WireGuard (:41645) push reached 0 of %d online server(s)%s; revocation was published to control relay and unreachable hosts will enforce it on sync or 180-day expiry.", attempted, detail)
+		return
+	}
+	r.ui.Say("  Direct WG push:   %d/%d online server(s) confirmed over WireGuard (:41645)", succeeded, attempted)
+	if succeeded < attempted {
+		detail := ""
+		if len(failedHosts) > 0 {
+			detail = " (" + strings.Join(failedHosts, ", ") + ")"
+		}
+		r.ui.Say("⚠ WARNING: %d server(s) did not acknowledge direct WireGuard (:41645) push%s.", attempted-succeeded, detail)
+	}
+}
+
+func (r *lockRunner) runStatus(ctx context.Context, pen string, asJSON bool) error {
+	qPen, err := resolveLockPenFlag(pen)
+	if err != nil {
+		return err
+	}
+	view, err := r.svc.Status(ctx, qPen)
+	if err != nil {
+		return err
+	}
+	if view == nil {
+		return errorf("no Pen Lock status returned")
+	}
+
+	sas, err := resolveDeviceSAS(view.SAS, view.PenZone, view.TKAStateID, view.NodePubKey, view.DeviceKind, "")
+	if err != nil {
+		return errorf("compute SAS fingerprint: %v", err)
+	}
+	view.SAS = sas
+	if view.SASDisplay == "" && sas.Numeric != "" {
+		view.SASDisplay = sas.String()
+	}
+
+	now := r.clock()
+	if view.Enabled {
+		if !view.LastSyncedAt.IsZero() && now.Sub(view.LastSyncedAt) > lockStaleThreshold {
+			view.Warnings = appendUniqueWarning(view.Warnings,
+				fmt.Sprintf("Pen Lock state stale: last synced %s ago (>24h)", formatAge(now.Sub(view.LastSyncedAt))))
+		}
+		if !view.EarliestExpiryAt.IsZero() {
+			if !view.EarliestExpiryAt.After(now) {
+				view.Warnings = appendUniqueWarning(view.Warnings,
+					fmt.Sprintf("Pen Lock attestation expired (%s ago) — run '%s lock revive' from an owner device", formatAge(now.Sub(view.EarliestExpiryAt)), cliBinaryName()))
+			} else if rem := view.EarliestExpiryAt.Sub(now); rem < lockRenewalThreshold {
+				view.Warnings = appendUniqueWarning(view.Warnings,
+					fmt.Sprintf("Pen Lock renewal due: earliest attestation expires in %s (<14d)", formatAge(rem)))
+			}
+		}
+	}
+
+	if asJSON {
+		return r.ui.WriteJSON(view)
+	}
+
+	stateLabel := "disabled"
+	if view.Enabled {
+		stateLabel = "enabled"
+	}
+	r.ui.Say("Pen Lock:         %s", stateLabel)
+	r.ui.Say("Pen zone:         %s", orDash(view.PenZone))
+	if view.GenesisAUMHash != "" {
+		r.ui.Say("Genesis AUM:      %s", view.GenesisAUMHash)
+	}
+	if view.TKAHead != "" {
+		r.ui.Say("TKA head:         %s", view.TKAHead)
+	}
+	if view.SASDisplay != "" {
+		r.ui.Say("SAS fingerprint:  %s", view.SASDisplay)
+	}
+	r.ui.Say("Active keys (%d):", len(view.ActiveKeys))
+	if len(view.ActiveKeys) == 0 {
+		r.ui.Say("  (none)")
+	}
+	for _, k := range view.ActiveKeys {
+		suffix := ""
+		if k.Label != "" {
+			suffix += " " + k.Label
+		}
+		if k.ThisDevice {
+			suffix += " [this device]"
+		}
+		r.ui.Say("  - %s (votes=%d)%s", k.KeyID, k.Votes, suffix)
+	}
+	r.ui.Say("Revocation log:   %d entries (%d members, %d devices, %d sites; %d active signers)",
+		view.RevLog.TotalEntries, view.RevLog.RevokedMembers, view.RevLog.RevokedDevices, view.RevLog.RevokedSites, view.RevLog.ActiveSigners)
+	if !view.LastSyncedAt.IsZero() {
+		r.ui.Say("Last synced:      %s (%s ago)", view.LastSyncedAt.UTC().Format(time.RFC3339), formatAge(now.Sub(view.LastSyncedAt)))
+	}
+	if !view.EarliestExpiryAt.IsZero() {
+		r.ui.Say("Earliest expiry:  %s", view.EarliestExpiryAt.UTC().Format(time.RFC3339))
+	}
+	for _, w := range view.Warnings {
+		r.ui.Say("⚠ WARNING: %s", w)
+	}
+	return nil
+}
+
+func (r *lockRunner) runInit(ctx context.Context, pen string, confirmInit bool) error {
+	qPen, err := resolveLockPenFlag(pen)
+	if err != nil {
+		return err
+	}
+	r.ui.Say("Pen Lock K_boot genesis ceremony (%s)", lockPenLabel(qPen))
+	r.ui.Say("  • Initializes a cryptographic TKA root-of-trust (K_boot) anchored to this owner device's Ed25519 key.")
+	r.ui.Say("  • Commits an owner-held disablement secret hash; the control server never receives the raw secret.")
+	r.ui.Say("  • Once enabled, unsigned peers and unattested identities/sites are rejected fail-closed.")
+	r.ui.Say("  • Add a second owner signing device immediately afterward — Hogman has no server-side key recovery.")
+
+	// Global --yes is intentionally ignored for genesis initialization.
+	if !confirmInit {
+		if !r.ui.IsTerminal() {
+			return errorf("Pen Lock init requires interactive confirmation on a terminal or explicit --confirm-init (--yes is not accepted)")
+		}
+		if !r.ui.Confirm("Initialize Pen Lock genesis authority (K_boot) on " + lockPenLabel(qPen) + "?") {
+			return errorf("aborted: Pen Lock initialization cancelled")
+		}
+	}
+
+	res, err := r.svc.Init(ctx, qPen, LockInitOpts{Confirmed: true})
+	if err != nil {
+		return err
+	}
+	if res == nil {
+		return errorf("Pen Lock init returned empty result")
+	}
+	sas, err := resolveDeviceSAS(res.SAS, res.PenZone, res.TKAStateID, res.NodePubKey, penlock.KindPersonal, "")
+	if err != nil {
+		return errorf("compute SAS fingerprint: %v", err)
+	}
+
+	r.ui.Say("\n✓ Pen Lock initialized for %s", orDash(res.PenZone))
+	r.ui.Say("  Genesis AUM:      %s", orDash(res.GenesisAUMHash))
+	r.ui.Say("  TKA head:         %s", orDash(res.TKAHead))
+	r.ui.Say("  Authority key:    %s", orDash(res.AuthorityKeyID))
+	if sas.Numeric != "" {
+		r.ui.Say("  SAS fingerprint:  %s", sas.String())
+	}
+	if res.DisablementSecretHex != "" {
+		r.ui.Say("\nOwner disablement secret (shown ONCE — save offline now):")
+		r.ui.Say("  %s", res.DisablementSecretHex)
+	}
+	r.ui.Say("\nBackup key guidance:")
+	if res.BackupKeyHint != "" {
+		r.ui.Say("  • %s", res.BackupKeyHint)
+	}
+	r.ui.Say("  • Store your owner disablement secret offline; the control server never stores or recovers it.")
+	r.ui.Say("  • Add a second owner device (phone or second computer) as a backup authority key right away.")
+	return nil
+}
+
+func (r *lockRunner) runInvite(ctx context.Context, pen, rawHandle, rawRole string) error {
+	qPen, err := resolveLockPenFlag(pen)
+	if err != nil {
+		return err
+	}
+	handle, err := validateLockHandle(rawHandle, true)
+	if err != nil {
+		return err
+	}
+	role := strings.ToLower(strings.TrimSpace(rawRole))
+	if role == "" {
+		role = penlock.RoleMember
+	}
+	if role == penlock.RoleOwner {
+		return usageErrorf("role %q is forbidden on invites; add owner signing keys through the native authority ceremony", role)
+	}
+	if role != penlock.RoleMember && role != penlock.RoleAdmin {
+		return usageErrorf("invalid --role %q: must be %q or %q", rawRole, penlock.RoleMember, penlock.RoleAdmin)
+	}
+
+	res, err := r.svc.Invite(ctx, qPen, handle, role)
+	if err != nil {
+		return err
+	}
+	if res == nil || strings.TrimSpace(res.Token) == "" {
+		return errorf("invite returned an empty token")
+	}
+	if hasURLScheme(res.Token) {
+		return errorf("refusing invite output: locked-pen invites must never be URLs")
+	}
+
+	r.ui.Say("Pen Lock invite for %s (role: %s, pen: %s)", res.Handle, res.Role, orDash(res.PenZone))
+	if !res.ExpiresAt.IsZero() {
+		r.ui.Say("Expires: %s", res.ExpiresAt.UTC().Format(time.RFC3339))
+	}
+	r.ui.Say("\n%s\n", res.Token)
+	r.ui.Say("⚠ Treat this code like a password — anyone with it can join as %s until it expires or is revoked.", res.Handle)
+	r.ui.Say("Send this code privately. Do NOT open it in a browser — run '%s join' and paste at the hidden prompt.", cliBinaryName())
+	return nil
+}
+
+func (r *lockRunner) runApprove(ctx context.Context, pen, rawTarget, sasFlag string) error {
+	qPen, err := resolveLockPenFlag(pen)
+	if err != nil {
+		return err
+	}
+	target := strings.TrimSpace(rawTarget)
+	if target == "" {
+		return usageErrorf("usage: %s lock approve <device-or-nodekey> [--sas <6-digit>] [--pen <pen>]", cliBinaryName())
+	}
+	var normalizedSAS string
+	if strings.TrimSpace(sasFlag) != "" {
+		normalizedSAS, err = normalizeSASDigits(sasFlag)
+		if err != nil {
+			return err
+		}
+	}
+
+	cand, err := r.svc.LookupPendingApproval(ctx, qPen, target)
+	if err != nil {
+		return err
+	}
+	if cand == nil {
+		return errorf("no pending approval found for %q", target)
+	}
+	sas, err := resolveDeviceSAS(cand.SAS, cand.PenZone, cand.TKAStateID, cand.NodePubKey, cand.Kind, cand.SiteFQDN)
+	if err != nil {
+		return errorf("compute SAS fingerprint: %v", err)
+	}
+	if sas.Numeric == "" {
+		return errorf("cannot approve %q: unable to compute out-of-band SAS fingerprint", target)
+	}
+
+	r.ui.Say("Pending Pen Lock approval (%s)", orDash(cand.PenZone))
+	r.ui.Say("  Target:           %s", orDash(cand.Target))
+	if cand.Handle != "" {
+		r.ui.Say("  Handle:           %s", cand.Handle)
+	}
+	if cand.MemberUID != "" {
+		r.ui.Say("  Member ID:        %s", cand.MemberUID)
+		if !cand.KnownMember {
+			r.ui.Say("  ⚠ Unseen member identity (not yet in local Pen Lock pin state) — verify handle and member ID out of band.")
+		}
+	}
+	if cand.DeviceName != "" {
+		r.ui.Say("  Device:           %s", cand.DeviceName)
+	}
+	if cand.Kind != "" {
+		r.ui.Say("  Kind:             %s", cand.Kind)
+	}
+	if cand.SiteFQDN != "" {
+		r.ui.Say("  Site:             %s", cand.SiteFQDN)
+	}
+	if cand.NodeKeyText != "" {
+		r.ui.Say("  Node key:         %s", cand.NodeKeyText)
+	}
+	r.ui.Say("  SAS fingerprint:  %s", sas.String())
+
+	// Global --yes NEVER bypasses out-of-band SAS confirmation.
+	if normalizedSAS != "" {
+		if !sasMatches(sas.Numeric, normalizedSAS) {
+			return errorf("SAS fingerprint mismatch for %q: refusing to approve (verify the 6-digit code shown on the joining device)", target)
+		}
+	} else {
+		if !r.ui.IsTerminal() {
+			return errorf("approving %q requires interactive SAS confirmation on a terminal or --sas <6-digit> (--yes cannot bypass SAS verification)", target)
+		}
+		prompt := fmt.Sprintf("Confirm the joining device shows exact SAS %s and approve %q?", sas.String(), target)
+		if !r.ui.Confirm(prompt) {
+			return errorf("aborted: device approval cancelled")
+		}
+	}
+
+	var nodePubHex string
+	if cand.NodePubKey != ([penlock.PubKeySize]byte{}) {
+		nodePubHex = hex.EncodeToString(cand.NodePubKey[:])
+	}
+	res, err := r.svc.Approve(ctx, qPen, LockApproveRequest{
+		Target:        target,
+		VerifiedSAS:   sas.Numeric,
+		NodePubKeyHex: nodePubHex,
+		MemberUID:     cand.MemberUID,
+		Handle:        cand.Handle,
+		Kind:          cand.Kind,
+	})
+	if err != nil {
+		return err
+	}
+	if res == nil {
+		return errorf("approve returned empty result")
+	}
+	r.ui.Say("\n✓ Approved %s (handle: %s, kind: %s)", orDash(res.Target), orDash(res.Handle), orDash(res.Kind))
+	r.ui.Say("  Verified SAS:     %s", sas.String())
+	if res.TKAHead != "" {
+		r.ui.Say("  TKA head:         %s", res.TKAHead)
+	}
+	return nil
+}
+
+func (r *lockRunner) runKick(ctx context.Context, pen, rawHandle string, yes bool) error {
+	qPen, err := resolveLockPenFlag(pen)
+	if err != nil {
+		return err
+	}
+	handle, err := validateLockHandle(rawHandle, false)
+	if err != nil {
+		return err
+	}
+	if !yes {
+		if !r.ui.IsTerminal() {
+			return errorf("kicking %q requires interactive confirmation on a terminal or --yes", handle)
+		}
+		if !r.ui.Confirm(fmt.Sprintf("Permanently kick %q from %s? Their handle and member ID will be permanently retired.", handle, lockPenLabel(qPen))) {
+			return errorf("aborted: kick cancelled")
+		}
+	}
+
+	res, err := r.svc.Kick(ctx, qPen, handle)
+	if err != nil {
+		return err
+	}
+	if res == nil {
+		return errorf("kick returned empty result")
+	}
+
+	r.ui.Say("✓ Kicked %s (member_id: %s, pen: %s)", orDash(res.Handle), orDash(res.MemberID), orDash(res.PenZone))
+	r.ui.Say("  Revocation log:   seq %d", res.RevLogSeq)
+	if res.ControlRelaySynced {
+		r.ui.Say("  Control relay:    synced")
+	} else {
+		r.ui.Say("⚠ WARNING: Control relay push did not complete; direct WireGuard push and local revlog still recorded this kick.")
+	}
+	if res.RegistrarKicked {
+		r.ui.Say("  Registrar:        member removed")
+	} else {
+		r.ui.Say("⚠ WARNING: Registrar removal did not complete; Layer 2 revocation still blocks this member on synced hosts.")
+	}
+	r.reportDirectWGPush(res.DirectPushAttempted, res.DirectPushSucceeded, res.FailedDirectPushHosts)
+	return nil
+}
+
+func (r *lockRunner) runDemote(ctx context.Context, pen, rawHandle string, yes bool) error {
+	qPen, err := resolveLockPenFlag(pen)
+	if err != nil {
+		return err
+	}
+	handle, err := validateLockHandle(rawHandle, false)
+	if err != nil {
+		return err
+	}
+	if !yes {
+		if !r.ui.IsTerminal() {
+			return errorf("demoting %q requires interactive confirmation on a terminal or --yes", handle)
+		}
+		if !r.ui.Confirm(fmt.Sprintf("Demote %q on %s (bumps role_epoch and revokes prior elevated attestations)?", handle, lockPenLabel(qPen))) {
+			return errorf("aborted: demotion cancelled")
+		}
+	}
+
+	res, err := r.svc.Demote(ctx, qPen, handle)
+	if err != nil {
+		return err
+	}
+	if res == nil {
+		return errorf("demote returned empty result")
+	}
+
+	r.ui.Say("✓ Demoted %s (%s -> %s, pen: %s)", orDash(res.Handle), orDash(res.PreviousRole), orDash(res.NewRole), orDash(res.PenZone))
+	r.ui.Say("  Role epoch:       %d", res.NewRoleEpoch)
+	r.ui.Say("  Revocation log:   seq %d", res.RevLogSeq)
+	r.reportDirectWGPush(res.DirectPushAttempted, res.DirectPushSucceeded, res.FailedDirectPushHosts)
+	return nil
+}
+
+func (r *lockRunner) runRemoveKey(ctx context.Context, pen, rawKeyID, rawReason, sasFlag string, confirmRemoveKey bool, carryHashesFlag []string) error {
+	qPen, err := resolveLockPenFlag(pen)
+	if err != nil {
+		return err
+	}
+	keyID := strings.TrimSpace(rawKeyID)
+	if keyID == "" {
+		return usageErrorf("usage: %s lock remove-key <key-id> --reason stolen|routine [--pen <pen>]", cliBinaryName())
+	}
+	reason := strings.ToLower(strings.TrimSpace(rawReason))
+	if reason != RemoveKeyReasonStolen && reason != RemoveKeyReasonRoutine {
+		return usageErrorf("--reason is required and must be %q or %q", RemoveKeyReasonStolen, RemoveKeyReasonRoutine)
+	}
+	if reason != RemoveKeyReasonStolen && len(carryHashesFlag) > 0 {
+		return usageErrorf("--carry-revocation is only valid with --reason stolen")
+	}
+	var normalizedSAS string
+	if strings.TrimSpace(sasFlag) != "" {
+		normalizedSAS, err = normalizeSASDigits(sasFlag)
+		if err != nil {
+			return err
+		}
+	}
+
+	plan, err := r.svc.LookupRemoveKeyPlan(ctx, qPen, keyID, reason)
+	if err != nil {
+		return err
+	}
+	if plan == nil {
+		return errorf("authority key %q not found", keyID)
+	}
+	sas, err := resolveDeviceSAS(plan.SAS, plan.PenZone, plan.TKAStateID, plan.NodePubKey, penlock.KindPersonal, "")
+	if err != nil {
+		return errorf("compute SAS fingerprint: %v", err)
+	}
+
+	r.ui.Say("Remove Pen Lock authority key (%s)", orDash(plan.PenZone))
+	r.ui.Say("  Key ID:           %s", plan.KeyID)
+	if plan.KeyLabel != "" {
+		r.ui.Say("  Label:            %s", plan.KeyLabel)
+	}
+	r.ui.Say("  Reason:           %s", reason)
+	if sas.Numeric != "" {
+		r.ui.Say("  SAS fingerprint:  %s", sas.String())
+	}
+
+	var confirmedCarryHashes []string
+	if reason == RemoveKeyReasonStolen {
+		r.ui.Say("\nMandatory stolen-key carry-forward checklist:")
+		r.ui.Say("  1. Revocation entries signed by stolen key (%d local, %d unseen server-supplied) — ZERO carried forward by default unless explicitly confirmed:",
+			plan.LocalRevocationsToCarry, plan.UnseenServerRevocations)
+		if plan.UnseenServerRevocations > 0 {
+			r.ui.Say("     ⚠ %d unseen server-supplied revocation(s) from this key are EXCLUDED by default (a breached server may feed forged kicks).", plan.UnseenServerRevocations)
+		}
+		validByHash := make(map[string]LockRevEntrySummary, len(plan.RevocationEntries))
+		for _, e := range plan.RevocationEntries {
+			h := strings.ToLower(strings.TrimSpace(e.EntryHashHex))
+			validByHash[h] = e
+			ts := "-"
+			if !e.IssuedAt.IsZero() {
+				ts = e.IssuedAt.UTC().Format(time.RFC3339)
+			}
+			tag := "[local]"
+			if e.UnseenServer {
+				tag = "[UNSEEN SERVER-SUPPLIED]"
+			}
+			r.ui.Say("     - seq=%d hash=%s issued=%s %s targets=%s", e.Seq, h, ts, tag, formatListOrNone(e.Targets))
+		}
+		r.ui.Say("  2. Revoke affected MemberDelegations signed by stolen key (%d): %s",
+			len(plan.AffectedMemberDelegations), formatListOrNone(plan.AffectedMemberDelegations))
+		r.ui.Say("  3. Revoke affected DeviceAttestations signed by stolen key (%d): %s",
+			len(plan.AffectedDeviceAttestations), formatListOrNone(plan.AffectedDeviceAttestations))
+		r.ui.Say("  4. Revoke affected SiteAttestations signed by stolen key (%d): %s",
+			len(plan.AffectedSiteAttestations), formatListOrNone(plan.AffectedSiteAttestations))
+		r.ui.Say("  5. Rotate SigCredentials (%d): %s",
+			len(plan.AffectedSigCredentials), formatListOrNone(plan.AffectedSigCredentials))
+
+		if len(carryHashesFlag) > 0 {
+			seen := make(map[string]bool, len(carryHashesFlag))
+			for _, rawHash := range carryHashesFlag {
+				h := strings.ToLower(strings.TrimSpace(rawHash))
+				b, herr := hex.DecodeString(h)
+				if herr != nil || len(b) != penlock.HashSize {
+					return usageErrorf("invalid --carry-revocation %q: expected 64-char hex entry hash", rawHash)
+				}
+				if _, ok := validByHash[h]; !ok {
+					return errorf("--carry-revocation %s does not match any revocation entry signed by %s", h, plan.KeyID)
+				}
+				if !seen[h] {
+					seen[h] = true
+					confirmedCarryHashes = append(confirmedCarryHashes, h)
+				}
+			}
+		}
+	} else {
+		r.ui.Say("\nPre-removal routine re-sign summary:")
+		r.ui.Say("  • Locally verified revocations to carry forward: %d", plan.LocalRevocationsToCarry)
+		r.ui.Say("  • Active MemberDelegations to re-sign:           %d", len(plan.AffectedMemberDelegations))
+		r.ui.Say("  • Active DeviceAttestations to re-sign:          %d", len(plan.AffectedDeviceAttestations))
+		r.ui.Say("  • Active SiteAttestations to re-sign:            %d", len(plan.AffectedSiteAttestations))
+	}
+
+	sasVerified := false
+	if normalizedSAS != "" {
+		if sas.Numeric == "" || !sasMatches(sas.Numeric, normalizedSAS) {
+			return errorf("SAS fingerprint mismatch for authority key %q: refusing to remove key", keyID)
+		}
+		sasVerified = true
+	}
+
+	// Global --yes NEVER bypasses authority key removal.
+	if !confirmRemoveKey && !sasVerified {
+		if !r.ui.IsTerminal() {
+			return errorf("removing authority key %q requires interactive typed confirmation on a terminal, --confirm-remove-key, or matching --sas <6-digit> (--yes is not accepted)", keyID)
+		}
+		if reason == RemoveKeyReasonStolen && len(carryHashesFlag) == 0 && len(plan.RevocationEntries) > 0 {
+			for _, e := range plan.RevocationEntries {
+				h := strings.ToLower(strings.TrimSpace(e.EntryHashHex))
+				label := fmt.Sprintf("Carry forward stolen-key revocation seq=%d (targets: %s, hash: %s)?", e.Seq, formatListOrNone(e.Targets), h)
+				if e.UnseenServer {
+					label = "⚠ UNSEEN SERVER-SUPPLIED: " + label
+				}
+				if r.ui.Confirm(label) {
+					confirmedCarryHashes = append(confirmedCarryHashes, h)
+				}
+			}
+		}
+		warn := fmt.Sprintf("Permanently remove authority key %s (reason: %s)? This key ID can never be re-activated.", keyID, reason)
+		if sas.Numeric != "" {
+			warn += fmt.Sprintf(" SAS: %s.", sas.String())
+		}
+		if !r.ui.TypedConfirmAction(keyID, warn, "permanently remove this authority key") {
+			return errorf("aborted: key ID did not match, so %q was not removed", keyID)
+		}
+	}
+
+	var targetNodeHex string
+	if plan.NodePubKey != ([penlock.PubKeySize]byte{}) {
+		targetNodeHex = hex.EncodeToString(plan.NodePubKey[:])
+	}
+	res, err := r.svc.RemoveKey(ctx, qPen, keyID, reason, LockRemoveKeyOpts{
+		Confirmed:               true,
+		CarryForwardEntryHashes: confirmedCarryHashes,
+		TargetNodePubKeyHex:     targetNodeHex,
+	})
+	if err != nil {
+		return err
+	}
+	if res == nil {
+		return errorf("remove-key returned empty result")
+	}
+
+	r.ui.Say("\n✓ Permanently removed authority key %s (reason: %s)", orDash(res.KeyID), res.Reason)
+	if res.TKAHead != "" {
+		r.ui.Say("  TKA head:         %s", res.TKAHead)
+	}
+	r.ui.Say("  Carried forward:  %d local revocation(s)", res.CarriedForwardCount)
+	if reason == RemoveKeyReasonStolen {
+		r.ui.Say("  Revoked artifacts: %d MemberDelegation(s), %d DeviceAttestation(s), %d SiteAttestation(s)",
+			res.RevokedDelegations, res.RevokedDevices, res.RevokedSites)
+		r.ui.Say("  Rotated creds:    %d SigCredential(s)", res.RotatedSigCredentials)
+	} else {
+		r.ui.Say("  Re-signed before removal: %d MemberDelegation(s), %d DeviceAttestation(s), %d SiteAttestation(s)",
+			res.ResignedDelegations, res.ResignedDevices, res.ResignedSites)
+	}
+	r.reportDirectWGPush(res.DirectPushAttempted, res.DirectPushSucceeded, res.FailedDirectPushHosts)
+	return nil
+}
+
+func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string) error {
+	qPen, err := resolveLockPenFlag(pen)
+	if err != nil {
+		return err
+	}
+	handle, err := validateLockHandle(rawHandle, true)
+	if err != nil {
+		return err
+	}
+
+	res, err := r.svc.Relink(ctx, qPen, handle)
+	if err != nil {
+		return err
+	}
+	if res == nil {
+		return errorf("relink returned empty result")
+	}
+	if res.OwnerOverride {
+		return errorf("refusing re-link output: I-111 zero-outage handoff requires owner_override: false")
+	}
+	if strings.TrimSpace(res.Token) == "" {
+		return errorf("relink returned an empty token")
+	}
+	if hasURLScheme(res.Token) {
+		return errorf("refusing re-link output: locked-pen tokens must never be URLs")
+	}
+
+	r.ui.Say("✓ Re-linked %s (I-111 zero-outage handoff, pen: %s)", orDash(res.Handle), orDash(res.PenZone))
+	r.ui.Say("  Re-signed servers: %s", formatListOrNone(res.ResignedServers))
+	r.ui.Say("  Re-signed sites:   %s", formatListOrNone(res.ResignedSites))
+	r.ui.Say("  Site continuity:   owner_override: false (member retains site namespace continuity)")
+	r.ui.Say("  Revoked lost keys: %d", res.RevokedOldPubKeys)
+	if !res.ExpiresAt.IsZero() {
+		r.ui.Say("  Token expires:     %s", res.ExpiresAt.UTC().Format(time.RFC3339))
+	}
+	r.ui.Say("\n%s\n", res.Token)
+	r.ui.Say("Send this code privately. Do NOT open it in a browser — run '%s join' and paste at the hidden prompt.", cliBinaryName())
+	return nil
+}
+
+func (r *lockRunner) runResetClockWatermark(ctx context.Context, pen string, confirmClockReset bool) error {
+	qPen, err := resolveLockPenFlag(pen)
+	if err != nil {
+		return err
+	}
+	r.ui.Say("⚠ WARNING: Resetting the Pen Lock clock watermark (last_seen_verified_unix) weakens clock-rollback protection.")
+	r.ui.Say("  Only use this escape hatch if an owner accidentally signed an artifact with a far-future clock.")
+	r.ui.Say("  Verify this computer's NTP time is accurate before proceeding.")
+
+	// Global --yes is intentionally ignored for this security escape hatch.
+	if !confirmClockReset {
+		if !r.ui.IsTerminal() {
+			return errorf("resetting the clock watermark requires interactive confirmation on a terminal or --confirm-clock-reset (--yes is not accepted)")
+		}
+		if !r.ui.Confirm("Reset the local Pen Lock clock watermark for " + lockPenLabel(qPen) + "?") {
+			return errorf("aborted: clock watermark was not reset")
+		}
+	}
+
+	if err := r.svc.ResetClockWatermark(ctx, qPen, true); err != nil {
+		return err
+	}
+	r.ui.Say("✓ Reset local Pen Lock clock watermark for %s", lockPenLabel(qPen))
+	return nil
+}
+
+func (r *lockRunner) runRevive(ctx context.Context, pen string) error {
+	qPen, err := resolveLockPenFlag(pen)
+	if err != nil {
+		return err
+	}
+	plan, err := r.svc.PlanRevive(ctx, qPen)
+	if err != nil {
+		return err
+	}
+	if plan == nil {
+		return errorf("no revival roster returned")
+	}
+
+	if len(plan.Members) == 0 && len(plan.Devices) == 0 && len(plan.Sites) == 0 {
+		r.ui.Say("No expired members, devices, or sites require revival on %s.", lockPenLabel(plan.PenZone))
+		return nil
+	}
+
+	r.ui.Say("Pen Lock post-180d revival roster (%s):", orDash(plan.PenZone))
+	r.ui.Say("\nMembers to re-sign (%d):", len(plan.Members))
+	for _, m := range plan.Members {
+		r.ui.Say("  - %s (role: %s, member_id: %s)", m.Handle, orDash(m.Role), orDash(m.MemberID))
+	}
+	r.ui.Say("\nDevices to re-sign (%d):", len(plan.Devices))
+	for _, d := range plan.Devices {
+		exp := "-"
+		if !d.ExpiredAt.IsZero() {
+			exp = d.ExpiredAt.UTC().Format(time.RFC3339)
+		}
+		r.ui.Say("  - %s / %s (kind: %s, node: %s, expired: %s)", d.Handle, orDash(d.DeviceName), orDash(d.Kind), orDash(d.NodeKey), exp)
+	}
+	r.ui.Say("\nSites to re-sign (%d):", len(plan.Sites))
+	for _, s := range plan.Sites {
+		exp := "-"
+		if !s.ExpiredAt.IsZero() {
+			exp = s.ExpiredAt.UTC().Format(time.RFC3339)
+		}
+		r.ui.Say("  - %s (owner: %s, node: %s, expired: %s)", s.FQDN, orDash(s.Handle), orDash(s.NodeKey), exp)
+	}
+
+	// C8 explicit confirmation: NEVER silent, NEVER bypassed by --yes.
+	if !r.ui.IsTerminal() {
+		return errorf("'%s lock revive' requires explicit interactive confirmation on a terminal (never silent; --yes is not accepted)", cliBinaryName())
+	}
+	prompt := fmt.Sprintf("Explicitly re-sign these %d member(s), %d device(s), and %d site(s) on %s?",
+		len(plan.Members), len(plan.Devices), len(plan.Sites), lockPenLabel(plan.PenZone))
+	if !r.ui.Confirm(prompt) {
+		return errorf("aborted: revive cancelled; nothing was re-signed")
+	}
+
+	res, err := r.svc.Revive(ctx, qPen, true)
+	if err != nil {
+		return err
+	}
+	if res == nil {
+		return errorf("revive returned empty result")
+	}
+	r.ui.Say("\n✓ Revived %s: re-signed %d member(s), %d device(s), %d site(s)",
+		orDash(res.PenZone), res.ResignedMembers, res.ResignedDevices, res.ResignedSites)
+	if !res.NewExpiresAt.IsZero() {
+		r.ui.Say("  New expiry:       %s", res.NewExpiresAt.UTC().Format(time.RFC3339))
+	}
+	if res.TKAHead != "" {
+		r.ui.Say("  TKA head:         %s", res.TKAHead)
+	}
+	return nil
+}
+
+func formatListOrNone(items []string) string {
+	if len(items) == 0 {
+		return "none"
+	}
+	return strings.Join(items, ", ")
+}
+
+func cmdContext(cmd *cobra.Command) context.Context {
+	if cmd != nil && cmd.Context() != nil {
+		return cmd.Context()
+	}
+	return context.Background()
+}
+
+func newLockCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
+	var lockPen string
+	r := newLockRunner(u, h.lock)
+
+	lockC := &cobra.Command{
+		Use:   "lock",
+		Short: "Manage Pen Lock cryptographic peer, identity, and site verification",
+		Long: "Manage Pen Lock (Layer 1 TKA peer admission + Layer 2 DeviceAttestation,\n" +
+			"SiteAttestation, and per-signer RevocationLog) directly from this native CLI.",
+	}
+	lockC.PersistentFlags().StringVar(&lockPen, "pen", "", "which pen to manage (short name or full zone; or set HOGMAN_PEN)")
+
+	var statusJSON bool
+	statusC := &cobra.Command{
+		Use:   "status",
+		Short: "Show Pen Lock state, authority keys, SAS fingerprint, revlog, and warnings",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runStatus(cmdContext(cmd), lockPen, statusJSON)
+		},
+	}
+	statusC.Flags().BoolVar(&statusJSON, "json", false, "output Pen Lock status as JSON")
+
+	var confirmInit bool
+	initC := &cobra.Command{
+		Use:   "init",
+		Short: "Initialize Pen Lock genesis authority (K_boot) on this pen",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runInit(cmdContext(cmd), lockPen, confirmInit)
+		},
+	}
+	initC.Flags().BoolVar(&confirmInit, "confirm-init", false, "confirm K_boot genesis initialization non-interactively (scripts/tests only)")
+
+	var inviteRole string
+	inviteC := &cobra.Command{
+		Use:   "invite <handle>",
+		Short: "Mint a non-URL Pen Lock invite code for a member or admin",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runInvite(cmdContext(cmd), lockPen, args[0], inviteRole)
+		},
+	}
+	inviteC.Flags().StringVar(&inviteRole, "role", penlock.RoleMember, "role for invited member: member or admin (owner is forbidden)")
+
+	var approveSAS string
+	approveC := &cobra.Command{
+		Use:   "approve <device-or-nodekey>",
+		Short: "Approve a pending device after out-of-band SAS verification",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runApprove(cmdContext(cmd), lockPen, args[0], approveSAS)
+		},
+	}
+	approveC.Flags().StringVar(&approveSAS, "sas", "", "6-digit out-of-band SAS fingerprint shown on the joining device (e.g. 123-456)")
+
+	kickC := &cobra.Command{
+		Use:   "kick <handle>",
+		Short: "Revoke a member via RevocationLog, direct WireGuard push, and registrar kick",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runKick(cmdContext(cmd), lockPen, args[0], o.yes)
+		},
+	}
+
+	demoteC := &cobra.Command{
+		Use:   "demote <handle>",
+		Short: "Demote a member's role by bumping role_epoch and pushing revocations",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runDemote(cmdContext(cmd), lockPen, args[0], o.yes)
+		},
+	}
+
+	var (
+		removeReason     string
+		removeSAS        string
+		confirmRemoveKey bool
+		carryRevocations []string
+	)
+	removeKeyC := &cobra.Command{
+		Use:   "remove-key <key-id>",
+		Short: "Permanently remove an owner authority key (--reason stolen|routine)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runRemoveKey(cmdContext(cmd), lockPen, args[0], removeReason, removeSAS, confirmRemoveKey, carryRevocations)
+		},
+	}
+	removeKeyC.Flags().StringVar(&removeReason, "reason", "", "removal reason: stolen or routine (required)")
+	removeKeyC.Flags().StringVar(&removeSAS, "sas", "", "6-digit SAS verification against the key's SAS fingerprint")
+	removeKeyC.Flags().BoolVar(&confirmRemoveKey, "confirm-remove-key", false, "confirm permanent key removal non-interactively (scripts/tests only)")
+	removeKeyC.Flags().StringArrayVar(&carryRevocations, "carry-revocation", nil, "64-hex hash of a stolen-key revocation entry to explicitly carry forward (repeatable, --reason stolen only)")
+
+	relinkC := &cobra.Command{
+		Use:   "relink <handle>",
+		Short: "Run I-111 zero-outage member re-link ceremony (owner_override: false)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runRelink(cmdContext(cmd), lockPen, args[0])
+		},
+	}
+
+	var confirmClockReset bool
+	resetClockC := &cobra.Command{
+		Use:   "reset-clock-watermark",
+		Short: "Escape hatch: reset local Pen Lock clock watermark after future-clock signing error",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runResetClockWatermark(cmdContext(cmd), lockPen, confirmClockReset)
+		},
+	}
+	resetClockC.Flags().BoolVar(&confirmClockReset, "confirm-clock-reset", false, "confirm resetting local clock watermark non-interactively")
+
+	reviveC := &cobra.Command{
+		Use:   "revive",
+		Short: "C8 explicit post-180d roster review and re-sign workflow (interactive only)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runRevive(cmdContext(cmd), lockPen)
+		},
+	}
+
+	lockC.AddCommand(
+		statusC,
+		initC,
+		inviteC,
+		approveC,
+		kickC,
+		demoteC,
+		removeKeyC,
+		relinkC,
+		resetClockC,
+		reviveC,
+	)
+	return lockC
+}

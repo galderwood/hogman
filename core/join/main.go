@@ -31,11 +31,12 @@ type options struct {
 	handle, hostname, controlCA string
 	gateDomain                  string // join: optional override for bare <pen>/<code> gate domain
 	yes, dryRun, noOpen         bool
-	jsonOut                     bool // status/share list/doctor/audit-certs: machine-readable JSON on stdout
-	includeExpired              bool // audit-certs: also include expired certificates in output
-	linkStdin                   bool // join: read join link from stdin
-	force                       bool // leave/uninstall/share stop: override checks or clean up unreachable pen
-	alongside                   bool // accepted for old scripts; it's the only way now
+	jsonOut                     bool   // status/share list/doctor/audit-certs: machine-readable JSON on stdout
+	includeExpired              bool   // audit-certs: also include expired certificates in output
+	linkStdin                   bool   // join: read join link from stdin
+	force                       bool   // leave/uninstall/share stop: override checks or clean up unreachable pen
+	confirmDestroyOwnerKey      string // leave/re-enroll (non-TTY): exact pen zone to confirm destroying a local Pen Lock Owner key (N-4/SF-3)
+	alongside                   bool   // accepted for old scripts; it's the only way now
 	noService, noSystemProxy    bool
 	pen                         string // share/update: which pen
 	background                  bool   // share: explicit --background (now the default; kept for scripts)
@@ -50,6 +51,7 @@ type options struct {
 	identityHeaders             bool   // share: pass verified X-Hogman-* caller identity headers to local upstreams
 	chromeID                    string // browser-setup: optional unpacked Chrome extension ID
 	firefoxID                   string // browser-setup: optional Firefox Gecko extension ID
+	stagePenLock                func(dir string) error
 }
 
 func main() {
@@ -60,6 +62,14 @@ func main() {
 }
 
 func join(raw string, o options, u *ui.UI) error {
+	if err := RejectDisallowedSeedURL(raw); err != nil {
+		return err
+	}
+	if isPenLock, tok, err := ClassifyJoinInput(raw); err != nil {
+		return err
+	} else if isPenLock {
+		return joinPenLock(tok, o, u)
+	}
 	l, err := link.ParseWithGateDomain(raw, o.gateDomain)
 	if err != nil {
 		return errorf("%v", err)

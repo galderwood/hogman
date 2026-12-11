@@ -1,0 +1,607 @@
+package share
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+	"time"
+
+	"tailscale.com/client/tailscale/apitype"
+	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tsnet"
+	"tailscale.com/types/key"
+
+	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
+	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
+)
+
+var (
+	penCoreIPv4        = netip.MustParseAddr("100.64.0.1")
+	tailscaleULAPrefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+)
+
+// PenLockVerifier is the narrow verification surface implemented by the Pen Lock
+// runtime manager for unconditional host-side share authorization.
+type PenLockVerifier interface {
+	IsLocked() bool
+	VerifyShareCaller(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error)
+	CoreNodePubKey() [penlock.PubKeySize]byte
+}
+
+type pinnedPeerNodeKeyCtxKey struct{}
+type pinnedPeerErrCtxKey struct{}
+type pinnedPeerLookupCtxKey struct{}
+type pinnedPeerCloserCtxKey struct{}
+
+// WithPinnedPeerNodeKey returns a child context carrying the pre-TLS pinned
+// WireGuard NodePublic key of the remote peer.
+func WithPinnedPeerNodeKey(ctx context.Context, nodePub [penlock.PubKeySize]byte) context.Context {
+	return context.WithValue(ctx, pinnedPeerNodeKeyCtxKey{}, nodePub)
+}
+
+// PinnedPeerNodeKey retrieves a non-zero pre-TLS pinned WireGuard NodePublic key
+// from ctx. A missing or all-zero key returns false.
+func PinnedPeerNodeKey(ctx context.Context) ([penlock.PubKeySize]byte, bool) {
+	if ctx == nil {
+		return [penlock.PubKeySize]byte{}, false
+	}
+	v, ok := ctx.Value(pinnedPeerNodeKeyCtxKey{}).([penlock.PubKeySize]byte)
+	if !ok || v == ([penlock.PubKeySize]byte{}) {
+		return [penlock.PubKeySize]byte{}, false
+	}
+	return v, true
+}
+
+// WithPinnedPeerError returns a child context recording a pre-TLS peer pinning
+// failure so request handlers fail closed with 403 Forbidden.
+func WithPinnedPeerError(ctx context.Context, err error) context.Context {
+	return context.WithValue(ctx, pinnedPeerErrCtxKey{}, err)
+}
+
+// PinnedPeerError returns any pre-TLS peer pinning error recorded on ctx.
+func PinnedPeerError(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	err, _ := ctx.Value(pinnedPeerErrCtxKey{}).(error)
+	return err
+}
+
+func withPinnedPeerLookup(ctx context.Context, lookup peerLookupFunc) context.Context {
+	if lookup == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, pinnedPeerLookupCtxKey{}, lookup)
+}
+
+func pinnedPeerLookup(ctx context.Context) peerLookupFunc {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(pinnedPeerLookupCtxKey{}).(peerLookupFunc)
+	return fn
+}
+
+func withPinnedPeerCloser(ctx context.Context, closeFn func()) context.Context {
+	if closeFn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, pinnedPeerCloserCtxKey{}, closeFn)
+}
+
+func closePinnedPeerConn(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if fn, ok := ctx.Value(pinnedPeerCloserCtxKey{}).(func()); ok && fn != nil {
+		fn()
+	}
+}
+
+func prefixContainsIPv4(pfx netip.Prefix, ip netip.Addr) bool {
+	if !pfx.IsValid() || !ip.Is4() {
+		return false
+	}
+	if pfx.Addr().Is4() {
+		return pfx.Contains(ip)
+	}
+	if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
+		return netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96).Contains(ip)
+	}
+	return false
+}
+
+func prefixContainsIPv6(pfx netip.Prefix, ip netip.Addr) bool {
+	if !pfx.IsValid() || !ip.Is6() || ip.Is4In6() {
+		return false
+	}
+	if pfx.Addr().Is6() && !pfx.Addr().Is4In6() {
+		return pfx.Contains(ip)
+	}
+	return false
+}
+
+func peerClaimsIPv4(p *ipnstate.PeerStatus, ip netip.Addr) bool {
+	if p == nil || !ip.Is4() {
+		return false
+	}
+	for _, raw := range p.TailscaleIPs {
+		if raw.Unmap() == ip {
+			return true
+		}
+	}
+	if p.AllowedIPs != nil {
+		for _, pfx := range p.AllowedIPs.All() {
+			if prefixContainsIPv4(pfx, ip) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func peerClaimsIPv6(p *ipnstate.PeerStatus, ip netip.Addr) bool {
+	if p == nil || !ip.Is6() || ip.Is4In6() {
+		return false
+	}
+	for _, raw := range p.TailscaleIPs {
+		if raw.Is6() && !raw.Is4In6() && raw == ip {
+			return true
+		}
+	}
+	if p.AllowedIPs != nil {
+		for _, pfx := range p.AllowedIPs.All() {
+			if prefixContainsIPv6(pfx, ip) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validatePeerAllowedIPs(allowed []netip.Prefix, remoteIP netip.Addr, allowedULA map[netip.Addr]bool) (netip.Addr, error) {
+	if len(allowed) == 0 {
+		return netip.Addr{}, errors.New("penlock: peer has empty AllowedIPs")
+	}
+	wantV4 := netip.PrefixFrom(remoteIP, 32)
+	seenV4 := false
+	var seenV6 netip.Addr
+	for _, pfx := range allowed {
+		if !pfx.IsValid() {
+			return netip.Addr{}, errors.New("penlock: peer has invalid AllowedIPs prefix")
+		}
+		if pfx.Addr().Is4() {
+			if pfx != wantV4 {
+				return netip.Addr{}, fmt.Errorf("penlock: peer AllowedIPs prefix %s violates 1:1 /32 invariant for %s", pfx, remoteIP)
+			}
+			if seenV4 {
+				return netip.Addr{}, fmt.Errorf("penlock: duplicate AllowedIPs prefix %s", pfx)
+			}
+			seenV4 = true
+			continue
+		}
+		if pfx.Addr().Is6() && !pfx.Addr().Is4In6() {
+			if pfx.Bits() != 128 || !tailscaleULAPrefix.Contains(pfx.Addr()) || !allowedULA[pfx.Addr()] {
+				return netip.Addr{}, fmt.Errorf("penlock: peer IPv6 AllowedIPs prefix %s violates 1:1 invariant", pfx)
+			}
+			if seenV6.IsValid() {
+				return netip.Addr{}, fmt.Errorf("penlock: peer has multiple IPv6 AllowedIPs prefixes")
+			}
+			seenV6 = pfx.Addr()
+			continue
+		}
+		return netip.Addr{}, fmt.Errorf("penlock: unsupported AllowedIPs prefix %s", pfx)
+	}
+	if !seenV4 {
+		return netip.Addr{}, fmt.Errorf("penlock: peer AllowedIPs missing %s", wantV4)
+	}
+	return seenV6, nil
+}
+
+// UniquePeerNodeKeyForIP resolves remoteIP against st.Peer and enforces the
+// strict 1:1 /32 WireGuard peer-key invariant required for Pen Lock share hosts.
+//
+// It rejects:
+//   - st.Self or any IP matching st.Self
+//   - non-IPv4 / non-mesh addresses, and the shared core IP (100.64.0.1)
+//   - zero or multiple peers matching remoteIP (including overlapping AllowedIPs)
+//   - peers with subnet routes, PrimaryRoutes, extra /32s, or mismatched AllowedIPs
+//   - zero PublicKey, PublicKey matching corePub or st.Self, expired or sharee peers
+//   - tagged peers (including tag:infra and tag:server; only personal devices may call shares)
+func UniquePeerNodeKeyForIP(st *ipnstate.Status, remoteIP netip.Addr, corePub [penlock.PubKeySize]byte) ([penlock.PubKeySize]byte, error) {
+	var zero [penlock.PubKeySize]byte
+	if st == nil {
+		return zero, errors.New("penlock: nil netmap status")
+	}
+	remoteIP = remoteIP.Unmap()
+	if !remoteIP.IsValid() || !remoteIP.Is4() {
+		return zero, fmt.Errorf("penlock: invalid caller IP %v", remoteIP)
+	}
+	if !link.InMeshRanges(remoteIP) {
+		return zero, fmt.Errorf("penlock: caller IP %s outside mesh range", remoteIP)
+	}
+	if remoteIP == penCoreIPv4 {
+		return zero, errors.New("penlock: shared core IP 100.64.0.1 cannot call shares")
+	}
+	if st.Self != nil && peerClaimsIPv4(st.Self, remoteIP) {
+		return zero, errors.New("penlock: self node IP cannot call share")
+	}
+
+	type peerMatch struct {
+		mapKey key.NodePublic
+		peer   *ipnstate.PeerStatus
+	}
+	var matches []peerMatch
+	for mk, p := range st.Peer {
+		if p == nil {
+			continue
+		}
+		if peerClaimsIPv4(p, remoteIP) {
+			matches = append(matches, peerMatch{mapKey: mk, peer: p})
+		}
+	}
+	if len(matches) != 1 {
+		return zero, fmt.Errorf("penlock: expected exactly 1 peer for %s, found %d", remoteIP, len(matches))
+	}
+
+	m := matches[0]
+	p := m.peer
+	if st.Self != nil && p == st.Self {
+		return zero, errors.New("penlock: self peer rejected")
+	}
+	if p.PublicKey.IsZero() {
+		return zero, errors.New("penlock: matched peer has zero PublicKey")
+	}
+	if !m.mapKey.IsZero() && m.mapKey != p.PublicKey {
+		return zero, errors.New("penlock: matched peer map key disagrees with PublicKey")
+	}
+	if st.Self != nil && !st.Self.PublicKey.IsZero() && p.PublicKey == st.Self.PublicKey {
+		return zero, errors.New("penlock: matched peer PublicKey equals self")
+	}
+	if p.ShareeNode {
+		return zero, errors.New("penlock: sharee peer forbidden")
+	}
+	if p.Expired {
+		return zero, errors.New("penlock: expired peer forbidden")
+	}
+	if p.Tags != nil && p.Tags.Len() > 0 {
+		for _, tag := range p.Tags.All() {
+			if tag == "tag:infra" || tag == "tag:server" {
+				return zero, fmt.Errorf("penlock: tagged peer %q cannot call shares", tag)
+			}
+		}
+		return zero, errors.New("penlock: tagged peer cannot call shares")
+	}
+	if p.PrimaryRoutes != nil && p.PrimaryRoutes.Len() > 0 {
+		return zero, errors.New("penlock: subnet router peer forbidden")
+	}
+
+	// Enforce 1:1 IPv4 assignment on TailscaleIPs (and collect any single Tailscale ULA IPv6).
+	hasRemoteIP := false
+	allowedULA := make(map[netip.Addr]bool, 1)
+	for _, raw := range p.TailscaleIPs {
+		addr := raw.Unmap()
+		if !addr.IsValid() {
+			return zero, errors.New("penlock: peer has invalid TailscaleIP")
+		}
+		if addr.Is4() {
+			if addr != remoteIP {
+				return zero, fmt.Errorf("penlock: peer has multiple IPv4 addresses (%s, %s)", remoteIP, addr)
+			}
+			hasRemoteIP = true
+		} else if addr.Is6() && tailscaleULAPrefix.Contains(addr) {
+			allowedULA[addr] = true
+		}
+	}
+	if !hasRemoteIP {
+		return zero, fmt.Errorf("penlock: peer TailscaleIPs does not contain %s", remoteIP)
+	}
+	if p.AllowedIPs == nil || p.AllowedIPs.Len() == 0 {
+		return zero, errors.New("penlock: peer missing AllowedIPs")
+	}
+	v6, err := validatePeerAllowedIPs(p.AllowedIPs.AsSlice(), remoteIP, allowedULA)
+	if err != nil {
+		return zero, err
+	}
+	if v6.IsValid() {
+		if st.Self != nil && peerClaimsIPv6(st.Self, v6) {
+			return zero, errors.New("penlock: peer IPv6 collides with self")
+		}
+		for _, other := range st.Peer {
+			if other == nil || other == p {
+				continue
+			}
+			if peerClaimsIPv6(other, v6) {
+				return zero, errors.New("penlock: peer IPv6 overlaps another peer")
+			}
+		}
+	}
+
+	nodePub := penlock.NodePublicBytes(p.PublicKey)
+	if nodePub == zero {
+		return zero, errors.New("penlock: zero peer PublicKey")
+	}
+	if corePub != zero && nodePub == corePub {
+		return zero, errors.New("penlock: shared core node key cannot call shares")
+	}
+	return nodePub, nil
+}
+
+func parseRemoteIPv4(remoteAddr string) (netip.Addr, error) {
+	raw := strings.TrimSpace(remoteAddr)
+	if raw == "" {
+		return netip.Addr{}, errors.New("penlock: empty remote address")
+	}
+	host := raw
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(host))
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("penlock: parse remote address %q: %w", remoteAddr, err)
+	}
+	addr = addr.Unmap()
+	if !addr.Is4() {
+		return netip.Addr{}, fmt.Errorf("penlock: non-IPv4 remote address %q", addr)
+	}
+	return addr, nil
+}
+
+type peerLookupFunc func(ctx context.Context, remoteAddr string) (*ipnstate.Status, *apitype.WhoIsResponse, error)
+
+func newPeerLookup(node *tsnet.Server) peerLookupFunc {
+	if node == nil {
+		return nil
+	}
+	return func(ctx context.Context, remoteAddr string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+		lc, err := node.LocalClient()
+		if err != nil {
+			return nil, nil, err
+		}
+		st, err := lc.Status(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		who, err := lc.WhoIs(ctx, remoteAddr)
+		if err != nil {
+			return nil, nil, err
+		}
+		return st, who, nil
+	}
+}
+
+func verifyWhoIsForPeer(st *ipnstate.Status, who *apitype.WhoIsResponse, remoteIP netip.Addr, corePub [penlock.PubKeySize]byte) ([penlock.PubKeySize]byte, error) {
+	var zero [penlock.PubKeySize]byte
+	nodePub, err := UniquePeerNodeKeyForIP(st, remoteIP, corePub)
+	if err != nil {
+		return zero, err
+	}
+	if who == nil || who.Node == nil {
+		return zero, errors.New("penlock: whois missing node")
+	}
+	if who.Node.UnsignedPeerAPIOnly {
+		return zero, errors.New("penlock: unsigned peerapi-only caller forbidden")
+	}
+	if who.Node.IsTagged() || len(who.Node.Tags) > 0 {
+		return zero, errors.New("penlock: whois tagged caller forbidden")
+	}
+	if who.Node.Expired {
+		return zero, errors.New("penlock: whois expired caller forbidden")
+	}
+	if who.Node.Key.IsZero() {
+		return zero, errors.New("penlock: whois zero node key")
+	}
+	if penlock.NodePublicBytes(who.Node.Key) != nodePub {
+		return zero, errors.New("penlock: whois node key does not match netmap peer")
+	}
+	if len(who.Node.AllowedIPs) == 0 {
+		return zero, errors.New("penlock: whois missing AllowedIPs")
+	}
+	whoULA := make(map[netip.Addr]bool, 1)
+	for _, addrPfx := range who.Node.Addresses {
+		if addrPfx.IsValid() && addrPfx.Bits() == 128 && addrPfx.Addr().Is6() && !addrPfx.Addr().Is4In6() && tailscaleULAPrefix.Contains(addrPfx.Addr()) {
+			whoULA[addrPfx.Addr()] = true
+		}
+	}
+	if _, err := validatePeerAllowedIPs(who.Node.AllowedIPs, remoteIP, whoULA); err != nil {
+		return zero, err
+	}
+	return nodePub, nil
+}
+
+// PenLockConnContext returns an http.Server.ConnContext hook that runs on TCP
+// accept BEFORE the TLS handshake. When verifier is nil or unlocked, it returns
+// ctx unchanged. When locked, it cross-checks LocalClient.Status and WhoIs to
+// pin the unique verified WireGuard NodePublic key (or a fail-closed error) on
+// the connection context.
+func PenLockConnContext(node *tsnet.Server, verifier PenLockVerifier) func(ctx context.Context, c net.Conn) context.Context {
+	return penLockConnContextWithLookup(verifier, newPeerLookup(node))
+}
+
+func penLockConnContextWithLookup(verifier PenLockVerifier, lookup peerLookupFunc) func(ctx context.Context, c net.Conn) context.Context {
+	return func(ctx context.Context, c net.Conn) context.Context {
+		if verifier == nil || !verifier.IsLocked() {
+			return ctx
+		}
+		if c != nil {
+			ctx = withPinnedPeerCloser(ctx, func() { _ = c.Close() })
+		}
+		if lookup != nil {
+			ctx = withPinnedPeerLookup(ctx, lookup)
+		}
+		if c == nil || c.RemoteAddr() == nil {
+			return WithPinnedPeerError(ctx, errors.New("penlock: missing remote connection address"))
+		}
+		remoteAddr := c.RemoteAddr().String()
+		remoteIP, err := parseRemoteIPv4(remoteAddr)
+		if err != nil {
+			return WithPinnedPeerError(ctx, err)
+		}
+		if lookup == nil {
+			return WithPinnedPeerError(ctx, errors.New("penlock: peer lookup unavailable"))
+		}
+
+		qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		st, who, err := lookup(qctx, remoteAddr)
+		cancel()
+		if err != nil {
+			return WithPinnedPeerError(ctx, err)
+		}
+
+		nodePub, err := verifyWhoIsForPeer(st, who, remoteIP, verifier.CoreNodePubKey())
+		if err != nil {
+			return WithPinnedPeerError(ctx, err)
+		}
+
+		return WithPinnedPeerNodeKey(ctx, nodePub)
+	}
+}
+
+func remoteAddrIPString(remoteAddr string) string {
+	rawIP := remoteAddr
+	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		rawIP = host
+	}
+	if addr, err := netip.ParseAddr(strings.TrimSpace(rawIP)); err == nil {
+		return addr.Unmap().String()
+	}
+	return ""
+}
+
+func verifiedPeerIdentity(remoteAddr string, vd verify.VerifiedDevice) (*PeerIdentity, error) {
+	handle := strings.ToLower(strings.TrimSpace(vd.Attestation.Handle))
+	if !shareHandleRE.MatchString(handle) {
+		return nil, errors.New("penlock: invalid attested caller handle")
+	}
+	// Normative spec §4: emit strictly the attested device_label, or leave Node
+	// empty so X-Hogman-Node is omitted (never fall back to unattested WhoIs).
+	nodeName := cleanHeaderToken(vd.Attestation.DeviceLabel)
+	return &PeerIdentity{
+		Handle: handle,
+		Node:   nodeName,
+		IP:     remoteAddrIPString(remoteAddr),
+		Tags:   nil,
+	}, nil
+}
+
+func rejectPenLock(w http.ResponseWriter, r *http.Request, status int, msg string) {
+	w.Header().Set("Connection", "close")
+	http.Error(w, msg, status)
+	if fl, ok := w.(http.Flusher); ok {
+		fl.Flush()
+	}
+	closePinnedPeerConn(r.Context())
+}
+
+func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier PenLockVerifier, lookup peerLookupFunc, nowFn func() time.Time) http.Handler {
+	if verifier == nil {
+		return inner
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !verifier.IsLocked() {
+			inner.ServeHTTP(w, r)
+			return
+		}
+		if PinnedPeerError(r.Context()) != nil {
+			rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+			return
+		}
+		nodePub, ok := PinnedPeerNodeKey(r.Context())
+		if !ok {
+			rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+			return
+		}
+		corePub := verifier.CoreNodePubKey()
+		if corePub != ([penlock.PubKeySize]byte{}) && nodePub == corePub {
+			rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+			return
+		}
+		if remoteAddrIPString(r.RemoteAddr) == penCoreIPv4.String() {
+			rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+			return
+		}
+
+		// Re-verify live WhoIs + unique /32 AllowedIPs against connPinnedNodeKey
+		// on EVERY HTTP request (spec §4: post-TLS & per-request check).
+		reqLookup := lookup
+		if reqLookup == nil {
+			reqLookup = pinnedPeerLookup(r.Context())
+		}
+		var liveWho *apitype.WhoIsResponse
+		if reqLookup != nil {
+			remoteIP, rerr := parseRemoteIPv4(r.RemoteAddr)
+			if rerr != nil {
+				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+			qctx, qcancel := context.WithTimeout(r.Context(), 2*time.Second)
+			st, who, lerr := reqLookup(qctx, r.RemoteAddr)
+			qcancel()
+			if lerr != nil {
+				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+			livePub, verr := verifyWhoIsForPeer(st, who, remoteIP, corePub)
+			if verr != nil || livePub != nodePub {
+				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+			liveWho = who
+		}
+
+		now := time.Now()
+		if nowFn != nil {
+			now = nowFn()
+		}
+		vd, err := verifier.VerifyShareCaller(nodePub, now.Unix())
+		if err != nil {
+			switch {
+			case errors.Is(err, verify.ErrRevLogGap):
+				rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable: revocation log gap")
+			case errors.Is(err, verify.ErrClockUnsynced):
+				rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable: clock unsynced")
+			case errors.Is(err, penlockrt.ErrLockPinViolation), errors.Is(err, verify.ErrAuthorityNotReady):
+				rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable")
+			default:
+				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+			}
+			return
+		}
+		// Unconditionally enforce kind == "personal" and exact 32-byte node_pubkey match.
+		if vd.Attestation.Kind != penlock.KindPersonal {
+			rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+			return
+		}
+		if len(vd.Attestation.NodePubKey) != penlock.PubKeySize || !bytes.Equal(vd.Attestation.NodePubKey, nodePub[:]) {
+			rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+			return
+		}
+
+		// Cross-check WhoIs handle against attested handle when WhoIs UserProfile is present.
+		if liveWho != nil && liveWho.UserProfile != nil {
+			whoHandle := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(liveWho.UserProfile.LoginName)), "@")
+			attestedHandle := strings.ToLower(strings.TrimSpace(vd.Attestation.Handle))
+			if whoHandle != "" && whoHandle != attestedHandle {
+				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+		}
+
+		if identityHeaders {
+			id, idErr := verifiedPeerIdentity(r.RemoteAddr, vd)
+			if idErr != nil {
+				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), shareIdentityCtxKey{}, id))
+		}
+		inner.ServeHTTP(w, r)
+	})
+}

@@ -1,0 +1,371 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/galderwood/hogman/core/internal/clierr"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	"github.com/galderwood/hogman/core/join/internal/ui"
+)
+
+func makeTestPenLockTokens(t *testing.T) (seedToken, groupToken, seedB64 string) {
+	t.Helper()
+	var genesis [penlock.HashSize]byte
+	for i := range genesis {
+		genesis[i] = byte(0xa1 + i)
+	}
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(0x55 + i)
+	}
+	var err error
+	seedToken, err = penlock.FormatJoinToken(penlock.JoinToken{
+		Pen:            "bobo",
+		Code:           "k7m4-p9x2-q3w8",
+		GenesisAUMHash: genesis,
+		MemberSeed:     seed,
+	})
+	if err != nil {
+		t.Fatalf("FormatJoinToken(seed): %v", err)
+	}
+	groupToken, err = penlock.FormatJoinToken(penlock.JoinToken{
+		Pen:            "bobo",
+		Code:           "k7m4-p9x2-q3w8",
+		GenesisAUMHash: genesis,
+	})
+	if err != nil {
+		t.Fatalf("FormatJoinToken(group): %v", err)
+	}
+	_, payload, _ := strings.Cut(seedToken, ".")
+	return seedToken, groupToken, payload
+}
+
+func TestClassifyJoinInput(t *testing.T) {
+	t.Parallel()
+	seedToken, groupToken, _ := makeTestPenLockTokens(t)
+
+	t.Run("seed-bearing Pen Lock token", func(t *testing.T) {
+		t.Parallel()
+		isPL, tok, err := ClassifyJoinInput(seedToken)
+		if err != nil || !isPL || tok == nil || !tok.HasSeed() {
+			t.Fatalf("ClassifyJoinInput(seed) = (%v, %+v, %v)", isPL, tok, err)
+		}
+		tok.Zeroize()
+
+		// Quoted form is also recognized.
+		isPL, tok, err = ClassifyJoinInput("'" + seedToken + "'")
+		if err != nil || !isPL || tok == nil || !tok.HasSeed() {
+			t.Fatalf("ClassifyJoinInput(quoted seed) = (%v, %+v, %v)", isPL, tok, err)
+		}
+		tok.Zeroize()
+	})
+
+	t.Run("seed-less group Pen Lock token", func(t *testing.T) {
+		t.Parallel()
+		isPL, tok, err := ClassifyJoinInput(groupToken)
+		if err != nil || !isPL || tok == nil || tok.HasSeed() {
+			t.Fatalf("ClassifyJoinInput(group) = (%v, %+v, %v)", isPL, tok, err)
+		}
+	})
+
+	t.Run("legacy unlocked inputs return (false, nil, nil)", func(t *testing.T) {
+		t.Parallel()
+		legacy := []string{
+			"",
+			"https://bobo.gate.example.com/join#t=abc123",
+			"https://bobo.gate.example.com/join#c=k7m4-p9x2-q3w8",
+			"https://bobo.gate.example.com/join#d=k7m4-p9x2-q3w8",
+			"https://bobo.gate.example.com/join#k=xyz&for=share",
+			"bobo/k7m4-p9x2-q3w8",
+			"staging.example.com:8443/k7m4-p9x2-q3w8",
+			"notacommand",
+			"/abs/path/file.txt",
+			"./rel/file.txt",
+			"~/home/file.txt",
+		}
+		for _, in := range legacy {
+			isPL, tok, err := ClassifyJoinInput(in)
+			if isPL || tok != nil || err != nil {
+				t.Errorf("ClassifyJoinInput(%q) = (%v, %+v, %v), want (false, nil, nil)", in, isPL, tok, err)
+			}
+		}
+	})
+
+	t.Run("malformed Pen Lock tokens fail without echoing secret payload", func(t *testing.T) {
+		t.Parallel()
+		sentinel := "SECRET_PAYLOAD_NEVER_ECHO"
+		badLen31 := base64.RawURLEncoding.EncodeToString(make([]byte, 31))
+		malformed := []string{
+			"bobo/k7m4-p9x2-q3w8." + sentinel,
+			"bobo/k7m4-p9x2-q3w8.",
+			"bobo/k7m4-p9x2-q3w8." + badLen31,
+			seedToken + "=",
+			seedToken + "#extra",
+		}
+		for _, in := range malformed {
+			isPL, tok, err := ClassifyJoinInput(in)
+			if !isPL || tok != nil || err == nil {
+				t.Errorf("ClassifyJoinInput(%q) = (%v, %+v, %v), want (true, nil, err)", in, isPL, tok, err)
+				continue
+			}
+			if strings.Contains(err.Error(), sentinel) || strings.Contains(err.Error(), seedToken) {
+				t.Errorf("ClassifyJoinInput error leaked secret: %q", err.Error())
+			}
+		}
+	})
+}
+
+func TestRejectSeedBearingArgvUnit(t *testing.T) {
+	t.Parallel()
+	seedToken, groupToken, seedPayload := makeTestPenLockTokens(t)
+	secretSentinel := "SUPER_SECRET_MEMBER_SEED_999"
+
+	rejectCases := []struct {
+		name  string
+		input string
+	}{
+		{"seed-bearing non-URL token", seedToken},
+		{"quoted seed-bearing token", "'" + seedToken + "'"},
+		{"padded 64B seed token", seedToken + "=="},
+		{"https URL with #m=", "https://bobo.gate.example.com/join#m=" + secretSentinel},
+		{"https URL with #member_seed=", "https://bobo.gate.example.com/join#member_seed=" + secretSentinel},
+		{"https URL with mixed fragment #t=...&m=", "https://bobo.gate.example.com/join#t=abc&m=" + secretSentinel},
+		{"https URL with uppercase #MEMBER_SEED=", "https://bobo.gate.example.com/join#MEMBER_SEED=" + secretSentinel},
+		{"https URL with ?member_seed=", "https://bobo.gate.example.com/join?member_seed=" + secretSentinel},
+		{"https URL with malformed percent escape #m=%ZZ", "https://bobo.gate.example.com/join#m=%ZZ" + secretSentinel},
+		{"https URL with embedded token in fragment", "https://bobo.gate.example.com/join#" + seedToken},
+		{"https URL with embedded token in path", "https://bobo.gate.example.com/join/" + seedToken},
+		{"https URL with embedded group token in path", "https://bobo.gate.example.com/join/" + groupToken},
+		{"leading dot typo with seed", "./" + seedToken},
+		{"leading slash typo with seed", "/" + seedToken},
+		{"leading tilde typo with seed", "~" + seedToken},
+		{"http URL with #m=", "http://bobo.gate.example.com/join#m=" + secretSentinel},
+		{"hogman:// with #m=", "hogman://join#m=" + secretSentinel},
+		{"hogman:// with embedded seed token", "hogman://join/" + seedToken},
+		{"hogman:// with group token", "hogman://join/" + groupToken},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := RejectSeedBearingArgv(tc.input)
+			if err == nil {
+				t.Fatalf("RejectSeedBearingArgv(%s) = nil, want UsageError", tc.name)
+			}
+			var ue *clierr.UsageError
+			if !errors.As(err, &ue) {
+				t.Fatalf("RejectSeedBearingArgv(%s) error type = %T, want *clierr.UsageError", tc.name, err)
+			}
+			msg := err.Error()
+			for _, secret := range []string{seedToken, seedPayload, secretSentinel} {
+				if secret != "" && strings.Contains(msg, secret) {
+					t.Errorf("RejectSeedBearingArgv(%s) leaked secret %q in error: %q", tc.name, secret, msg)
+				}
+			}
+		})
+	}
+
+	allowCases := []string{
+		groupToken,
+		"'" + groupToken + "'",
+		"https://bobo.gate.example.com/join#t=abc123",
+		"https://bobo.gate.example.com/join#c=k7m4-p9x2-q3w8",
+		"https://bobo.gate.example.com/join#d=k7m4-p9x2-q3w8",
+		"https://bobo.gate.example.com/join#i=k7m4-p9x2-q3w8",
+		"https://bobo.gate.example.com/join#k=devkey&for=share",
+		"https://bobo.gate.example.com/join/index.html#t=abc123",
+		"https://bobo.gate.example.com/start/v1.2",
+		"bobo/k7m4-p9x2-q3w8",
+		"staging.example.com:8443/k7m4-p9x2-q3w8",
+	}
+	for _, in := range allowCases {
+		if err := RejectSeedBearingArgv(in); err != nil {
+			t.Errorf("RejectSeedBearingArgv(%q) = %v, want nil", in, err)
+		}
+	}
+}
+
+func TestCLIJoinPenLockArgvGuardAndHiddenPrompt(t *testing.T) {
+	t.Parallel()
+	seedToken, groupToken, seedPayload := makeTestPenLockTokens(t)
+	secretSentinel := "DO_NOT_ECHO_SEED_SENTINEL"
+
+	// 1. Seed-bearing token rejected on BOTH `hogman <tok>` and `hogman join <tok>`
+	// with exit code 2 and ZERO echo on stdout or stderr (including leading-char typos, M5).
+	longCorrupted := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345"
+	rejectedArgvs := [][]string{
+		{seedToken},
+		{"join", seedToken},
+		{"--no-open", seedToken},
+		{"join", "--handle", "alice", seedToken},
+		{seedToken, "extra-arg"},
+		{"./" + seedToken},
+		{"/" + seedToken},
+		{"~" + seedToken},
+		{"-" + seedToken},
+		{"./bobo/k7m4-p9x2-q3w8." + longCorrupted},
+		{"-bobo/k7m4-p9x2-q3w8." + longCorrupted},
+		{"https://bobo.gate.example.com/join#m=" + secretSentinel},
+		{"join", "https://bobo.gate.example.com/join#member_seed=" + secretSentinel},
+		{"join", "hogman://join#m=" + secretSentinel},
+		{"bobo/k7m4-p9x2-q3w8." + secretSentinel},
+		{"join", "bobo/k7m4-p9x2-q3w8." + secretSentinel},
+	}
+	for _, argv := range rejectedArgvs {
+		t.Run("reject "+strings.Join(argv, " "), func(t *testing.T) {
+			t.Parallel()
+			var out, errOut bytes.Buffer
+			rc := runCLI(argv, cliHandlers{
+				out:    &out,
+				errOut: &errOut,
+				join: func(string, options) error {
+					t.Fatal("join handler must NOT be called for rejected argv")
+					return nil
+				},
+			})
+			if rc != 2 {
+				t.Fatalf("argv=%v rc=%d, want 2 (stderr=%q)", argv, rc, errOut.String())
+			}
+			combined := out.String() + errOut.String()
+			for _, secret := range []string{seedToken, seedPayload, secretSentinel, longCorrupted} {
+				if strings.Contains(combined, secret) {
+					t.Fatalf("argv=%v leaked secret %q in output:\nstdout=%q\nstderr=%q", argv, secret, out.String(), errOut.String())
+				}
+			}
+		})
+	}
+
+	// Verify seed-bearing rejection error guides user to interactive `hogman join` or `--link-stdin`.
+	t.Run("seed rejection message gives actionable hidden-prompt and stdin guidance", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		rc := runCLI([]string{"join", seedToken}, cliHandlers{
+			out:    &out,
+			errOut: &errOut,
+			join:   func(string, options) error { t.Fatal("join should not run"); return nil },
+		})
+		if rc != 2 {
+			t.Fatalf("rc=%d, want 2", rc)
+		}
+		if !strings.Contains(errOut.String(), "hogman join") || !strings.Contains(errOut.String(), "--link-stdin") {
+			t.Fatalf("expected hogman join and --link-stdin guidance, got %q", errOut.String())
+		}
+	})
+
+	// 2. Seed-less group token accepted in argv for BOTH `hogman <tok>` and `hogman join <tok>`.
+	for _, argv := range [][]string{
+		{groupToken},
+		{"join", groupToken},
+		{"join", "--handle", "alice", groupToken},
+	} {
+		t.Run("allow group token "+argv[0], func(t *testing.T) {
+			t.Parallel()
+			var gotRaw string
+			var out, errOut bytes.Buffer
+			rc := runCLI(argv, cliHandlers{
+				out:    &out,
+				errOut: &errOut,
+				join: func(raw string, _ options) error {
+					gotRaw = raw
+					return nil
+				},
+			})
+			if rc != 0 || gotRaw != groupToken {
+				t.Fatalf("argv=%v -> rc=%d got=%q err=%q", argv, rc, gotRaw, errOut.String())
+			}
+		})
+	}
+
+	// 3. Seed-bearing token accepted cleanly via interactive hidden prompt (`AskSecretFn`).
+	t.Run("seed-bearing token via interactive masked prompt", func(t *testing.T) {
+		t.Parallel()
+		var gotPrompt, gotRaw string
+		var out, errOut bytes.Buffer
+		u := &ui.UI{
+			Out:          &out,
+			Err:          &errOut,
+			IsTerminalFn: func() bool { return true },
+			AskSecretFn: func(prompt string) (string, error) {
+				gotPrompt = prompt
+				return seedToken, nil
+			},
+			AskFn: func(string) string {
+				t.Fatal("interactive join must use AskSecret, not unmasked Ask")
+				return ""
+			},
+		}
+		rc := runCLI([]string{"join"}, cliHandlers{
+			ui:     u,
+			out:    &out,
+			errOut: &errOut,
+			join: func(raw string, _ options) error {
+				gotRaw = raw
+				return nil
+			},
+		})
+		if rc != 0 || gotRaw != seedToken {
+			t.Fatalf("masked prompt join: rc=%d raw=%q err=%q", rc, gotRaw, errOut.String())
+		}
+		if !strings.Contains(gotPrompt, "input hidden") {
+			t.Fatalf("expected hidden input prompt, got %q", gotPrompt)
+		}
+	})
+
+	// 4. Seed-bearing token accepted cleanly via `--link-stdin` (both `hogman join --link-stdin` and `hogman --link-stdin`).
+	for _, argv := range [][]string{
+		{"join", "--link-stdin"},
+		{"--link-stdin"},
+	} {
+		t.Run("seed-bearing token via "+strings.Join(argv, " "), func(t *testing.T) {
+			t.Parallel()
+			var gotRaw string
+			var out, errOut bytes.Buffer
+			u := &ui.UI{
+				In:           strings.NewReader(seedToken + "\n"),
+				Out:          &out,
+				Err:          &errOut,
+				IsTerminalFn: func() bool { return false },
+			}
+			rc := runCLI(argv, cliHandlers{
+				ui:     u,
+				out:    &out,
+				errOut: &errOut,
+				join: func(raw string, _ options) error {
+					gotRaw = raw
+					return nil
+				},
+			})
+			if rc != 0 || gotRaw != seedToken {
+				t.Fatalf("stdin join %v: rc=%d raw=%q err=%q", argv, rc, gotRaw, errOut.String())
+			}
+		})
+	}
+
+	// 5. Disallowed seed URL is rejected even via --link-stdin or masked prompt (locked-pen invites are NEVER URLs).
+	t.Run("seed URL rejected even over --link-stdin without echo", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		u := &ui.UI{
+			In:           strings.NewReader("https://bobo.gate.example.com/join#m=" + secretSentinel + "\n"),
+			Out:          &out,
+			Err:          &errOut,
+			IsTerminalFn: func() bool { return false },
+		}
+		rc := runCLI([]string{"join", "--link-stdin"}, cliHandlers{
+			ui:     u,
+			out:    &out,
+			errOut: &errOut,
+			join:   func(string, options) error { t.Fatal("join must not run for seed URL"); return nil },
+		})
+		if rc != 2 {
+			t.Fatalf("rc=%d, want 2 (err=%q)", rc, errOut.String())
+		}
+		if strings.Contains(out.String()+errOut.String(), secretSentinel) {
+			t.Fatalf("leaked secret in output: %q", errOut.String())
+		}
+	})
+}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/mesh"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/state"
 )
 
@@ -72,19 +73,59 @@ func Run(dir string) error {
 
 	logger := fsutil.DaemonLogger()
 
+	penLockMgr, err := penlockrt.NewManager(dir, nil)
+	if err != nil {
+		return fmt.Errorf("pen lock state: %w", err)
+	}
+	// Fail closed immediately if a prior Pen Lock tamper/pin mismatch latched
+	// a tamper marker — a restarted service must NEVER boot unlocked (C2).
+	if tamperReason, terr := ReadPenLockTamperMarker(dir); terr == nil && tamperReason != "" {
+		return fmt.Errorf("pen lock tamper marker present (refusing to start unlocked): %s", tamperReason)
+	}
+	hasPendingLock, pendingErr := HasPendingPenLockJoin(dir)
+	if pendingErr != nil {
+		return fmt.Errorf("pen lock pending join state: %w", pendingErr)
+	}
+	hasPendingInit, pendingInitErr := penlockrt.HasPendingPenLockInit(dir)
+	if pendingInitErr != nil {
+		return fmt.Errorf("pen lock pending init state: %w", pendingInitErr)
+	}
+
+	rawStore, err := mesh.OpenFileStateStore(dir)
+	if err != nil {
+		return fmt.Errorf("open node state store: %w", err)
+	}
+	istate := penlockrt.NewInterceptingStateStore(rawStore)
+
 	keyFile := filepath.Join(dir, "authkey")
 	key, _ := os.ReadFile(keyFile)
 	authKey := strings.TrimSpace(string(key))
-	node, connMon := mesh.NewNodeWithMonitor(dir, c, authKey, logger)
+	node, connMon := mesh.NewNodeWithStoreAndMonitor(dir, c, authKey, istate, logger)
 
 	a := New(c, node)
 	defer a.closeMesh()
+	a.Dir = dir
 	a.ConfigBase = filepath.Dir(dir)
 	a.StatusToken = statusTok
+	a.PenLock = penLockMgr
+	a.PenLockMgr = penLockMgr
+	a.StateStore = istate
 	a.WakeStats = connMon.WakeStats
+	// Gate ALL proxy traffic fail-closed until initial Pen Lock join/pin/init verification completes (H2/B-1).
+	if penLockMgr.IsLocked() || hasPendingLock || hasPendingInit {
+		a.SetPenLockGatePending(true)
+	}
 	if exe, err := fsutil.ResolvedExePath(); err == nil {
 		a.BinSHA256, _ = fsutil.FileSHA256(exe)
 	}
+
+	// Start dedicated local-only Pen Lock IPC server completely isolated from
+	// the browser proxy listener (spec §5 / M1).
+	closePenLockIPC, err := a.StartPenLockIPCServer(dir)
+	if err != nil {
+		return fmt.Errorf("pen lock IPC: %w", err)
+	}
+	defer closePenLockIPC()
 
 	// Serve the proxy straight away, so the setup step can watch us come up.
 	srv := &http.Server{Handler: a, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
@@ -98,6 +139,17 @@ func Run(dir string) error {
 
 	monCtx, monCancel := context.WithCancel(context.Background())
 	defer monCancel()
+	a.monCtx = monCtx
+	a.ReloadMeshNode = func(rctx context.Context) error {
+		newNode, newMon := mesh.NewNodeWithStoreAndMonitor(dir, c, "", istate, logger)
+		a.rebindNode(newNode)
+		a.WakeStats = newMon.WakeStats
+		go newMon.Run(monCtx)
+		if _, uerr := mesh.UpNode(rctx, newNode, false); uerr != nil {
+			return uerr
+		}
+		return nil
+	}
 	go a.RunTombstoneMonitor(monCtx, logger)
 	go connMon.Run(monCtx)
 
@@ -111,7 +163,56 @@ func Run(dir string) error {
 			a.NotifyControlFailure()
 			return
 		}
-		_ = os.Remove(keyFile) // single use, and now spent
+
+		// Complete any staged non-first Pen Lock join (verifying pinned genesis_aum_hash
+		// + verifying MemberDelegation & SigCredential + submitting SigRotation NKS &
+		// DeviceAttestation) BEFORE removing authkey or opening proxy traffic (C2/C3/H2).
+		if perr := a.completePendingPenLockJoin(ctx, st, logger); perr != nil {
+			a.SetStartupFailure(perr)
+			logger.Error("pen lock join failed", "zone", c.Zone, "err", perr)
+			a.closeMesh()
+			return
+		}
+		_ = os.Remove(keyFile) // single use, and now safely spent
+
+		// Enforce fail-closed Layer 1 lock-pin immediately if pen is locked.
+		// If an interrupted `hogman lock init` journal (pending_penlock_init.json)
+		// is present, keep the proxy gate latched closed (503) while keeping the
+		// mesh node + Pen Lock IPC alive so `hogman lock init` can resume cleanly (B-1).
+		if hasPendingInit {
+			a.SetPenLockGatePending(true)
+			logger.Warn("pending Pen Lock init journal present; keeping proxy gated until 'hogman lock init' resumes", "zone", c.Zone)
+		} else if penLockMgr.IsLocked() {
+			lc, lerr := node.LocalClient()
+			if lerr != nil {
+				a.SetStartupFailure(lerr)
+				a.closeMesh()
+				return
+			}
+			if perr := penLockMgr.CheckLockPin(ctx, lc, a.closeMesh); perr != nil {
+				a.SetStartupFailure(perr)
+				logger.Error("pen lock pin verification failed", "zone", c.Zone, "err", perr)
+				return
+			}
+			a.SetPenLockGatePending(false)
+			a.startPenLockBackgroundLoops(monCtx, logger)
+		} else {
+			// Fail closed if TKA is unexpectedly enabled OR if TailnetLockStatus
+			// cannot be verified (never silently boot unlocked on error, SF-2).
+			lc, lerr := node.LocalClient()
+			if lerr != nil {
+				a.SetStartupFailure(fmt.Errorf("could not verify Tailnet Lock status (refusing to start unlocked): %w", lerr))
+				a.closeMesh()
+				return
+			}
+			if verr := verifyUnlockedTKAStatus(ctx, lc); verr != nil {
+				a.SetStartupFailure(verr)
+				a.closeMesh()
+				return
+			}
+			a.SetPenLockGatePending(false)
+		}
+
 		a.mu.Lock()
 		if a.deleted {
 			a.mu.Unlock()

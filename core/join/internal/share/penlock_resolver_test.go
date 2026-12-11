@@ -787,8 +787,8 @@ func TestPenLockConnContextAndAttestedIdentityStrictChecks(t *testing.T) {
 	if rec2.Code != http.StatusForbidden {
 		t.Fatalf("WhoIs handle mismatch: status=%d, want 403 (H3)", rec2.Code)
 	}
-	if rec2.Header().Get("Connection") != "close" || !fakeConn2.closed {
-		t.Fatalf("WhoIs handle mismatch must set Connection: close and close conn (header=%q closed=%v)", rec2.Header().Get("Connection"), fakeConn2.closed)
+	if rec2.Header().Get("Connection") != "close" || !fakeConn2.closed.Load() {
+		t.Fatalf("WhoIs handle mismatch must set Connection: close and close conn (header=%q closed=%v)", rec2.Header().Get("Connection"), fakeConn2.closed.Load())
 	}
 
 	// Case 3: Mid-connection IP swap after ConnContext pin -> per-request WhoIs detects key change and closes conn (H3).
@@ -820,8 +820,8 @@ func TestPenLockConnContextAndAttestedIdentityStrictChecks(t *testing.T) {
 	req3.RemoteAddr = "100.64.0.10:54321"
 	rec3 := httptest.NewRecorder()
 	h.ServeHTTP(rec3, req3)
-	if rec3.Code != http.StatusForbidden || !fakeConn3.closed {
-		t.Fatalf("mid-connection key swap: status=%d closed=%v, want 403 + closed (H3)", rec3.Code, fakeConn3.closed)
+	if rec3.Code != http.StatusForbidden || !fakeConn3.closed.Load() {
+		t.Fatalf("mid-connection key swap: status=%d closed=%v, want 403 + closed (H3)", rec3.Code, fakeConn3.closed.Load())
 	}
 
 	// Case 4: WhoIs failure modes (including empty AllowedIPs) must all pin an error and fail closed 403.
@@ -1020,12 +1020,12 @@ func (l *remoteAddrListener) Accept() (net.Conn, error) {
 type stubAddrConn struct {
 	net.Conn
 	remote net.Addr
-	closed bool
+	closed atomic.Bool
 }
 
 func (c *stubAddrConn) RemoteAddr() net.Addr { return c.remote }
 func (c *stubAddrConn) Close() error {
-	c.closed = true
+	c.closed.Store(true)
 	if c.Conn != nil {
 		return c.Conn.Close()
 	}

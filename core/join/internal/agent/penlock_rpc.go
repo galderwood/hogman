@@ -4045,9 +4045,15 @@ func (a *Agent) rpcPenLockRemoveKey(w http.ResponseWriter, r *http.Request) {
 		resp.DirectPushSucceeded = succ
 	}
 
-	// Remove the authority key at Layer 1 TKA and verify the updated lock-pin.
+	// Remove the authority key at Layer 1 TKA, wait for LocalBackend's async
+	// MapResponse to drop targetKeyBytes from TrustedKeys (avoiding WAN RTT
+	// staleness), and verify the updated lock-pin.
 	if err := lc.TailnetLockModify(ctx, nil, []tka.Key{{Kind: tka.Key25519, Public: targetKeyBytes}}); err != nil {
 		writePenLockRPCError(w, http.StatusBadGateway, fmt.Sprintf("TailnetLockModify(remove): %v", err))
+		return
+	}
+	if err := waitForAuthorityKeyRemoved(ctx, lc, targetKeyBytes); err != nil {
+		writePenLockRPCError(w, http.StatusConflict, fmt.Sprintf("post-removal TKA convergence failed: %v", err))
 		return
 	}
 	if err := a.PenLockMgr.CheckLockPin(ctx, lc, a.closeMesh); err != nil {
@@ -4983,4 +4989,44 @@ func (a *Agent) rpcPenLockRevive(w http.ResponseWriter, r *http.Request) {
 		NewExpiresAtUnix: newExp,
 		TKAHead:          pin.HeadAUMHash,
 	})
+}
+
+func waitForAuthorityKeyRemoved(ctx context.Context, lc penlockrt.LocalTKAClient, removedKey []byte) error {
+	if lc == nil {
+		return errors.New("nil LocalTKAClient")
+	}
+	checkOnce := func() (bool, error) {
+		st, err := lc.TailnetLockStatus(ctx)
+		if err != nil {
+			return false, err
+		}
+		if st == nil || !st.Enabled {
+			return false, penlockrt.ErrLockPinViolation
+		}
+		for _, k := range st.TrustedKeys {
+			if bytes.Equal(k.Key.Verifier(), removedKey) {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	if done, err := checkOnce(); err != nil {
+		return err
+	} else if done {
+		return nil
+	}
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timed out waiting for removed authority key to clear from TrustedKeys: %w", ctx.Err())
+		case <-ticker.C:
+			if done, err := checkOnce(); err != nil {
+				return err
+			} else if done {
+				return nil
+			}
+		}
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -141,18 +142,31 @@ func Run(dir string) error {
 	monCtx, monCancel := context.WithCancel(context.Background())
 	defer monCancel()
 	a.monCtx = monCtx
+	var (
+		connMonMu     sync.Mutex
+		connMonCancel context.CancelFunc
+	)
+	startConnMon := func(mon *mesh.ConnMonitor) {
+		connMonMu.Lock()
+		if connMonCancel != nil {
+			connMonCancel()
+		}
+		subCtx, subCancel := context.WithCancel(monCtx)
+		connMonCancel = subCancel
+		connMonMu.Unlock()
+		go mon.Run(subCtx)
+	}
 	a.ReloadMeshNode = func(rctx context.Context) error {
 		newNode, newMon := mesh.NewNodeWithStoreAndMonitor(dir, c, "", istate, logger)
 		a.rebindNode(newNode)
 		a.WakeStats = newMon.WakeStats
-		go newMon.Run(monCtx)
 		if _, uerr := mesh.UpNode(rctx, newNode, false); uerr != nil {
 			return uerr
 		}
+		startConnMon(newMon)
 		return nil
 	}
 	go a.RunTombstoneMonitor(monCtx, logger)
-	go connMon.Run(monCtx)
 
 	go func() {
 		ctx, cancel := context.WithTimeout(monCtx, 2*time.Minute)
@@ -164,6 +178,9 @@ func Run(dir string) error {
 			a.NotifyControlFailure()
 			return
 		}
+		// Start ConnMonitor strictly after mesh.UpNode completes so tsnet.Server.start()
+		// has initialized s.sys before runBusMonitor reads node.Sys() (data-race free).
+		startConnMon(connMon)
 
 		// Complete any staged non-first Pen Lock join (verifying pinned genesis_aum_hash
 		// + verifying MemberDelegation & SigCredential + submitting SigRotation NKS &

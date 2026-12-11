@@ -974,6 +974,11 @@ func (m *Manager) CheckLockPin(ctx context.Context, lc LocalTKAClient, closeFn f
 		return triggerViolation("TKA head rolled back to strict ancestor")
 	}
 
+	// Prune orphaned fork AUMs from the persisted chain map, keeping strictly
+	// the canonical ancestry walk from newHeadHex back to pinned.GenesisAUMHash
+	// (preserving pre-compaction canonical ancestors such as key_added_aum).
+	prunedChain := pruneCanonicalChain(parsed.chain, newHeadHex)
+
 	// Compute updated active keys and permanently removed key IDs.
 	curTrusted := extractTrustedKeys(st.TrustedKeys)
 	removed := make(map[string]bool, len(pinned.PermanentlyRemovedKeyIDs)+len(parsed.removedKeyIDs))
@@ -1036,11 +1041,11 @@ func (m *Manager) CheckLockPin(ctx context.Context, lc LocalTKAClient, closeFn f
 		!maps.Equal(nextState.LastAUMKeys, curTrusted) ||
 		nextState.LastDisablementCount != newDisablementCount ||
 		!slices.Equal(nextState.LastDisablementValues, newDisablementValues) ||
-		len(parsed.chain) != len(nextState.CanonicalChain)
+		!canonicalChainKeysEqual(prunedChain, nextState.CanonicalChain)
 
 	if changed {
 		nextState.HeadAUMHash = newHeadHex
-		nextState.CanonicalChain = parsed.chain
+		nextState.CanonicalChain = prunedChain
 		nextState.ActiveKeys = newActive
 		nextState.PermanentlyRemovedKeyIDs = removed
 		nextState.LastAUMKeys = curTrusted
@@ -1081,6 +1086,39 @@ func (m *Manager) CheckLockPin(ctx context.Context, lc LocalTKAClient, closeFn f
 		}
 	}
 	return nil
+}
+
+func pruneCanonicalChain(chain map[string]PersistedChainEntry, headHex string) map[string]PersistedChainEntry {
+	pruned := make(map[string]PersistedChainEntry, len(chain))
+	cur := headHex
+	for cur != "" {
+		if _, seen := pruned[cur]; seen {
+			break
+		}
+		entry, ok := chain[cur]
+		if !ok {
+			break
+		}
+		pruned[cur] = entry
+		cur = entry.ParentHash
+	}
+	return pruned
+}
+
+func canonicalChainKeysEqual(a, b map[string]PersistedChainEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok ||
+			va.ParentHash != vb.ParentHash ||
+			va.Height != vb.Height ||
+			!slices.Equal(va.AddedKeyIDs, vb.AddedKeyIDs) {
+			return false
+		}
+	}
+	return true
 }
 
 func chainDescendsFrom(chain map[string]PersistedChainEntry, headHex, wantGenesisHex string) bool {

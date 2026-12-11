@@ -131,15 +131,21 @@ jobs:
         run: |
           cmp -s core/portal/tokens.css core/join-page/tokens.css || { echo "core/portal/tokens.css and core/join-page/tokens.css differ" >&2; exit 1; }
           cmp -s core/portal/base.css core/join-page/base.css || { echo "core/portal/base.css and core/join-page/base.css differ" >&2; exit 1; }
-      - name: Verify checked-in ts_omit build-tags.txt parity & invariants
+      - name: Verify checked-in ts_omit build-tags.txt invariants
         run: |
-          cmp -s core/join/build-tags.txt core/registrar/build-tags.txt || { echo "core/join/build-tags.txt and core/registrar/build-tags.txt differ" >&2; exit 1; }
-          grep -qE '(^|,)ts_omit_peerapiserver(,|$)' core/join/build-tags.txt || { echo "build-tags.txt missing ts_omit_peerapiserver" >&2; exit 1; }
-          grep -qE '(^|,)ts_omit_logtail(,|$)' core/join/build-tags.txt || { echo "build-tags.txt missing ts_omit_logtail" >&2; exit 1; }
-          if grep -qE '(^|,)ts_omit_(bakedroots|acme|netstack)(,|$)' core/join/build-tags.txt; then
-            echo "build-tags.txt omits a required feature (bakedroots/acme/netstack)" >&2
+          for f in core/join/build-tags.txt core/registrar/build-tags.txt; do
+            grep -qE '(^|,)ts_omit_peerapiserver(,|$)' "$f" || { echo "$f missing ts_omit_peerapiserver" >&2; exit 1; }
+            grep -qE '(^|,)ts_omit_logtail(,|$)' "$f" || { echo "$f missing ts_omit_logtail" >&2; exit 1; }
+            if grep -qE '(^|,)ts_omit_(bakedroots|acme|netstack)(,|$)' "$f"; then
+              echo "$f omits a required feature (bakedroots/acme/netstack)" >&2
+              exit 1
+            fi
+          done
+          if grep -qE '(^|,)ts_omit_tailnetlock(,|$)' core/join/build-tags.txt; then
+            echo "core/join/build-tags.txt must not omit tailnetlock" >&2
             exit 1
           fi
+          grep -qE '(^|,)ts_omit_tailnetlock(,|$)' core/registrar/build-tags.txt || { echo "core/registrar/build-tags.txt must keep ts_omit_tailnetlock" >&2; exit 1; }
       - name: Test browser extension, join-page, portal JS & packager
         run: |
           node --test browser-ext/test/*_test.mjs core/test/web/*_test.mjs
@@ -182,19 +188,19 @@ jobs:
           key: go-unit-race-v1-${{ runner.os }}-${{ hashFiles('core/go.mod', 'core/go.sum', 'core/join/build-tags.txt', 'core/join/mobile/build-tags.txt', 'core/registrar/build-tags.txt') }}
           restore-keys: |
             go-unit-race-v1-${{ runner.os }}-
-      - name: Cache SHA-pinned Quint toolchain (formal/penlock)
+      - name: Cache npm tarball store for SHA-pinned Quint toolchain (formal/penlock)
         if: needs.changes.outputs.run_quint != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: formal/penlock/node_modules
-          key: quint-v1-${{ runner.os }}-${{ hashFiles('formal/penlock/package-lock.json') }}
-      - name: Verify Pen Lock Quint model & conformance fixture parity (offline)
+          path: ~/.npm
+          key: quint-npm-v1-${{ runner.os }}-${{ hashFiles('formal/penlock/package-lock.json') }}
+      - name: Verify Pen Lock Quint model & conformance fixture parity (offline Quint evaluator)
         if: needs.changes.outputs.run_quint != 'false'
         run: |
           set -euo pipefail
-          if [ ! -x formal/penlock/node_modules/.bin/quint ]; then
-            (cd formal/penlock && npm ci --ignore-scripts --no-audit --no-fund)
-          fi
+          # Always run npm ci so every run verifies package-lock.json SHA-512 integrity
+          # against the cached ~/.npm tarball store without executing package scripts.
+          (cd formal/penlock && npm ci --ignore-scripts --no-audit --no-fund --prefer-offline)
           quint=formal/penlock/node_modules/.bin/quint
           "$quint" typecheck formal/penlock/penlock.qnt
           "$quint" test --backend typescript --seed 1 formal/penlock/penlock.qnt
@@ -205,15 +211,17 @@ jobs:
             --out "$RUNNER_TEMP/conformance.json"
           cmp -s "$RUNNER_TEMP/conformance.json" core/join/internal/penlock/verify/testdata/conformance.json \
             || { echo "conformance.json drift detected — regenerate via formal/penlock/gen_conformance.mjs" >&2; exit 1; }
-      - name: Run core/internal, core/registrar, and core/join unit tests (-race)
+      - name: Run core/internal, core/join, and core/registrar unit tests (-race)
         working-directory: core
         run: |
           set -euo pipefail
-          TS_TAGS="$(tr -d '\r\n' < join/build-tags.txt)"
-          export GOFLAGS="-tags=$TS_TAGS"
           export HOGMAN_VERIFY_BUILD_TAGS=1
-          go vet ./internal/... ./registrar/... ./join/...
-          go test -race -count=1 ./internal/... ./registrar/... ./join/...
+          JOIN_TAGS="$(tr -d '\r\n' < join/build-tags.txt)"
+          GOFLAGS="-tags=$JOIN_TAGS" go vet ./internal/... ./join/...
+          GOFLAGS="-tags=$JOIN_TAGS" go test -race -count=1 ./internal/... ./join/...
+          REGISTRAR_TAGS="$(tr -d '\r\n' < registrar/build-tags.txt)"
+          GOFLAGS="-tags=$REGISTRAR_TAGS" go vet ./registrar/...
+          GOFLAGS="-tags=$REGISTRAR_TAGS" go test -race -count=1 ./registrar/...
       - name: Run core/join/mobile tests with mobile build tags (-race) and short fuzz regressions
         working-directory: core
         run: |
@@ -405,6 +413,7 @@ jobs:
           set -euo pipefail
           (cd core && go run ./join/cmd/gen-build-tags --check)
           TS_TAGS="$(tr -d '\r\n' < core/join/build-tags.txt)"
+          REGISTRAR_TS_TAGS="$(tr -d '\r\n' < core/registrar/build-tags.txt)"
           out="$PWD/prebuilt"
           mkdir -p "$out/join" "$out/registrar" "$out/test-bins"
           full="$(git rev-parse 'HEAD^{commit}')"
@@ -443,7 +452,7 @@ jobs:
           # oversubscribed on cold caches while still overlapping link steps.
           (
             cd core
-            export GOFLAGS="-tags=$TS_TAGS -trimpath"
+            export GOFLAGS="-tags=$REGISTRAR_TS_TAGS -trimpath"
             CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "$out/registrar/registrar-linux-amd64" ./registrar
             export GOFLAGS="-tags=$E2E_JOIN_TAGS -trimpath"
             CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w -X main.version=2025.01.01-aaaaaaa $E2E_SIG_LDFLAGS" -o "$out/test-bins/hogman-old" ./join

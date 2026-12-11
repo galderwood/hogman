@@ -44,7 +44,7 @@ jobs:
               while IFS= read -r f; do
                 [ -n "$f" ] || continue
                 case "$f" in
-                  *.go|*/go.mod|*/go.sum|go.mod|go.sum|core/build-tags-allowlist.txt|core/mobile-build-tags-allowlist.txt|*/build-tags.txt|.github/workflows/vuln.yml)
+                  *.go|*/go.mod|*/go.sum|go.mod|go.sum|core/build-tags-allowlist.txt|core/registrar-build-tags-allowlist.txt|core/mobile-build-tags-allowlist.txt|*/build-tags.txt|.github/workflows/vuln.yml)
                     run_go=true
                     ;;
                 esac

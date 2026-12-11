@@ -33,13 +33,12 @@ func TestRequiredBuildFeaturesEnabled(t *testing.T) {
 		{"HasNATTraversal", buildfeatures.HasNATTraversal},
 		{"HasNetstack", buildfeatures.HasNetstack},
 		{"HasServe", buildfeatures.HasServe},
-		{"HasTailnetLock", buildfeatures.HasTailnetLock},
 		{"HasUDPTransport", buildfeatures.HasUDPTransport},
 		{"HasUnixSocketIdentity", buildfeatures.HasUnixSocketIdentity},
 	}
 	for _, r := range required {
 		if !r.on {
-			t.Errorf("%s must remain true (keep in core/build-tags-allowlist.txt)", r.name)
+			t.Errorf("%s must remain true (keep in core/registrar-build-tags-allowlist.txt)", r.name)
 		}
 	}
 }
@@ -80,6 +79,7 @@ func TestPrunedBuildFeaturesDisabled(t *testing.T) {
 		{"HasSystemPolicy", buildfeatures.HasSystemPolicy},
 		{"HasSysTray", buildfeatures.HasSysTray},
 		{"HasTaildrop", buildfeatures.HasTaildrop},
+		{"HasTailnetLock", buildfeatures.HasTailnetLock},
 		{"HasTPM", buildfeatures.HasTPM},
 		{"HasUseExitNode", buildfeatures.HasUseExitNode},
 		{"HasUseProxy", buildfeatures.HasUseProxy},
@@ -128,6 +128,9 @@ func TestBuildScriptsTagParity(t *testing.T) {
 	if !slices.Contains(tags, "ts_omit_logtail") {
 		t.Fatal("build-tags.txt missing required tag ts_omit_logtail")
 	}
+	if !slices.Contains(tags, "ts_omit_tailnetlock") {
+		t.Fatal("core/registrar/build-tags.txt missing required tag ts_omit_tailnetlock")
+	}
 	for _, forbidden := range []string{"ts_omit_bakedroots", "ts_omit_acme", "ts_omit_netstack"} {
 		if slices.Contains(tags, forbidden) {
 			t.Fatalf("build-tags.txt must not include forbidden tag %s", forbidden)
@@ -142,14 +145,14 @@ func TestBuildScriptsTagParity(t *testing.T) {
 		t.Fatalf("read Dockerfile: %v", err)
 	}
 
-	// Verify core/registrar's tailscale.com featuretags match core/build-tags-allowlist.txt
+	// Verify core/registrar's tailscale.com featuretags match core/registrar-build-tags-allowlist.txt
 	// when running inside a full repo checkout (absent in isolated Docker contexts).
-	allowPath := filepath.Join("..", "build-tags-allowlist.txt")
+	allowPath := filepath.Join("..", "registrar-build-tags-allowlist.txt")
 	if _, err := os.Stat(allowPath); err == nil {
 		keep := parseAllowlistFile(t, allowPath)
 		want := []byte(strings.Join(featuretags.MinTags(keep...), ",") + "\n")
 		if !bytes.Equal(bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n")), want) {
-			t.Fatalf("core/registrar/build-tags.txt drifted from core/build-tags-allowlist.txt against registrar's tailscale.com version (run: cd core/join && go run ./cmd/gen-build-tags)")
+			t.Fatalf("core/registrar/build-tags.txt drifted from core/registrar-build-tags-allowlist.txt against registrar's tailscale.com version (run: cd core && go run ./join/cmd/gen-build-tags)")
 		}
 	}
 

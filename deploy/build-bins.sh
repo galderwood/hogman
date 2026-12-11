@@ -30,14 +30,19 @@ echo "building the join tool (6 platforms, version $version) and the registrar (
 
 # Compile both binaries sequentially in the pinned Go container sharing
 # hogman-gomod and hogman-gocache (no concurrent writers to shared volumes, no
-# CPU/RAM oversubscription). core/join runs first so core/registrar reuses
-# its compiled linux/amd64 and linux/arm64 tailscale/gvisor/certmagic objects
-# under the identical allowlist-generated build-tags.txt.
+# CPU/RAM oversubscription). core/join keeps tailnetlock enabled for Pen Lock
+# clients, while core/registrar continues to omit it via ts_omit_tailnetlock.
 JOIN_TS_TAGS="$(tr -d '\r\n' < "$src/core/join/build-tags.txt")"
 REGISTRAR_TS_TAGS="$(tr -d '\r\n' < "$src/core/registrar/build-tags.txt")"
 [[ "$JOIN_TS_TAGS" =~ ^[a-z0-9_,]+$ ]] || { echo "invalid core/join/build-tags.txt" >&2; exit 1; }
 [[ "$REGISTRAR_TS_TAGS" =~ ^[a-z0-9_,]+$ ]] || { echo "invalid core/registrar/build-tags.txt" >&2; exit 1; }
-[ "$JOIN_TS_TAGS" = "$REGISTRAR_TS_TAGS" ] || { echo "core/join/build-tags.txt and core/registrar/build-tags.txt differ" >&2; exit 1; }
+for tags_name in JOIN_TS_TAGS REGISTRAR_TS_TAGS; do
+  val="${!tags_name}"
+  [[ ",$val," == *",ts_omit_peerapiserver,"* ]] || { echo "$tags_name missing ts_omit_peerapiserver" >&2; exit 1; }
+  [[ ",$val," == *",ts_omit_logtail,"* ]] || { echo "$tags_name missing ts_omit_logtail" >&2; exit 1; }
+done
+[[ ",$JOIN_TS_TAGS," != *",ts_omit_tailnetlock,"* ]] || { echo "core/join/build-tags.txt must not omit tailnetlock" >&2; exit 1; }
+[[ ",$REGISTRAR_TS_TAGS," == *",ts_omit_tailnetlock,"* ]] || { echo "core/registrar/build-tags.txt must omit tailnetlock" >&2; exit 1; }
 
 run_go_build() {
   local label="$1" mod_dir="$2" out_dir="$3" goflags="$4" script="$5"

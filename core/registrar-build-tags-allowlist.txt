@@ -1,0 +1,31 @@
+# Allowlist of tailscale.com/feature/featuretags features kept in Hogman's
+# core/registrar binary.
+#
+# Every other omittable Tailscale feature is automatically omitted via
+# `ts_omit_<feature>` by `core/join/cmd/gen-build-tags`.
+#
+# Security & review rules:
+#   - Treat edits to this file like security-sensitive code review.
+#   - Every transitive dependency of a kept feature must also be listed here
+#     explicitly so features cannot sneak in implicitly.
+#   - Never allow `peerapiserver`, `logtail`, or `tailnetlock` (core/registrar
+#     is a server binary that never runs TKA; keep dormant TKA code compiled out).
+#   - Never remove `bakedroots` (embedded Let's Encrypt CA fallback roots).
+#
+# Regenerate checked-in build-tags.txt files after editing:
+#   (cd core && go run ./join/cmd/gen-build-tags)
+
+acme                # Required by tailscale.com/tsnet (GetCertificate / maybe_acme.go)
+bakedroots          # Embedded Let's Encrypt CA x509 fallback roots (trust guard)
+cachenetmap         # Disk netmap cache for faster reconnects across restarts
+dns                 # MagicDNS / tailscale.com/net/dns used by tsnet
+dnsresolvecache     # Persist resolved control-server IPs for degraded-DNS boots
+gro                 # Generic Receive Offload for WireGuard/netstack throughput (needs netstack)
+health              # Health tracker used by tsnet/ipnlocal status checks
+ipnbus              # Required by tsnet.Server.Up
+listenrawdisco      # Linux raw disco sockets for reliable NAT traversal (needs udptransport)
+nattraversal        # STUN, disco hole punching, and UDP peer relay (needs udptransport)
+netstack            # Userspace gVisor TCP/IP stack required by tsnet
+serve               # Required by tailscale.com/tsnet (SetServeConfig / ServeConfigETag)
+udptransport        # Direct WireGuard UDP peer transport (without it, all traffic uses DERP)
+unixsocketidentity  # Fail-closed LocalAPI unix-socket peer identity differentiation

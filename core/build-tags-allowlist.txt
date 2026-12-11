@@ -1,8 +1,9 @@
 # Allowlist of tailscale.com/feature/featuretags features kept in Hogman's
-# core/join (hogman CLI / sidecar) and core/registrar binaries.
+# core/join (hogman CLI / sidecar) binary.
 #
-# Every other omittable Tailscale feature is automatically omitted via
-# `ts_omit_<feature>` by `core/join/cmd/gen-build-tags`.
+# core/registrar uses its own core/registrar-build-tags-allowlist.txt (which
+# omits `tailnetlock`). Every other omittable Tailscale feature is automatically
+# omitted via `ts_omit_<feature>` by `core/join/cmd/gen-build-tags`.
 #
 # Security & review rules:
 #   - Treat edits to this file like security-sensitive code review.

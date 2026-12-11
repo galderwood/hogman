@@ -116,7 +116,7 @@ func TestBuildTagsFileAndDockerfiles(t *testing.T) {
 	if !slices.Contains(tags, "ts_omit_logtail") {
 		t.Fatal("build-tags.txt missing required ts_omit_logtail")
 	}
-	for _, forbidden := range []string{"ts_omit_bakedroots", "ts_omit_acme", "ts_omit_netstack"} {
+	for _, forbidden := range []string{"ts_omit_bakedroots", "ts_omit_acme", "ts_omit_netstack", "ts_omit_tailnetlock"} {
 		if slices.Contains(tags, forbidden) {
 			t.Fatalf("build-tags.txt must not include %s", forbidden)
 		}
@@ -141,7 +141,8 @@ func TestBuildTagsFileAndDockerfiles(t *testing.T) {
 		}
 	}
 
-	// Verify exact parity with core/registrar/build-tags.txt when in a repo checkout.
+	// Verify core/registrar/build-tags.txt continues to omit tailnetlock (dormant
+	// TKA code is kept compiled out of the server binary) when in a repo checkout.
 	regPath := filepath.Join("..", "registrar", "build-tags.txt")
 	regRaw, err := os.ReadFile(regPath)
 	if os.IsNotExist(err) {
@@ -150,8 +151,9 @@ func TestBuildTagsFileAndDockerfiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v", regPath, err)
 	}
-	if !bytes.Equal(bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n")), bytes.ReplaceAll(regRaw, []byte("\r\n"), []byte("\n"))) {
-		t.Fatalf("core/join/build-tags.txt and core/registrar/build-tags.txt differ (run: cd core/join && go run ./cmd/gen-build-tags)")
+	regTags := parseBuildTagsCSV(string(regRaw))
+	if !slices.Contains(regTags, "ts_omit_tailnetlock") {
+		t.Fatalf("core/registrar/build-tags.txt must keep ts_omit_tailnetlock (run: cd core && go run ./join/cmd/gen-build-tags)")
 	}
 }
 

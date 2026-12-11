@@ -107,13 +107,45 @@ func verifyMemberDelegation(
 	return del, nil
 }
 
-// VerifyDeviceAttestation verifies a direct or member-delegated DeviceAttestation.
-// If expectedNodePubKey is non-zero, att.NodePubKey must equal it (pre-TLS pin).
+// VerifyDeviceAttestation verifies a direct or member-delegated DeviceAttestation
+// and requires expectedNodePubKey to be non-zero and equal to att.NodePubKey
+// (pre-TLS WireGuard peer pin). For non-authorization inspection (such as roster
+// display or offline autoResign checks), use VerifyDeviceAttestationUnpinned.
 func VerifyDeviceAttestation(
 	snap AuthoritySnapshot,
 	rev RevocationState,
 	raw []byte,
 	expectedNodePubKey [penlock.PubKeySize]byte,
+	now int64,
+	ownerWatermark int64,
+) (VerifiedDevice, error) {
+	if expectedNodePubKey == ([penlock.PubKeySize]byte{}) {
+		return VerifiedDevice{}, ErrNodeKeyMismatch
+	}
+	return verifyDeviceAttestation(snap, rev, raw, expectedNodePubKey, true, now, ownerWatermark)
+}
+
+// VerifyDeviceAttestationUnpinned verifies a direct or member-delegated
+// DeviceAttestation without pinning it to a transport peer's WireGuard
+// NodePublic key. It is intended ONLY for non-authorization uses such as roster
+// display or offline autoResign eligibility checks. Caller/host authorization
+// MUST use VerifyShareCaller or VerifyDeviceAttestation with a non-zero pin.
+func VerifyDeviceAttestationUnpinned(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	now int64,
+	ownerWatermark int64,
+) (VerifiedDevice, error) {
+	return verifyDeviceAttestation(snap, rev, raw, [penlock.PubKeySize]byte{}, false, now, ownerWatermark)
+}
+
+func verifyDeviceAttestation(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	expectedNodePubKey [penlock.PubKeySize]byte,
+	requirePin bool,
 	now int64,
 	ownerWatermark int64,
 ) (VerifiedDevice, error) {
@@ -132,7 +164,7 @@ func VerifyDeviceAttestation(
 	if err := checkHeader(snap, canonical, att.PenZone, att.TKAStateID, att.TKAHead); err != nil {
 		return VerifiedDevice{}, err
 	}
-	if expectedNodePubKey != ([penlock.PubKeySize]byte{}) && !bytes.Equal(att.NodePubKey, expectedNodePubKey[:]) {
+	if requirePin && (expectedNodePubKey == ([penlock.PubKeySize]byte{}) || !bytes.Equal(att.NodePubKey, expectedNodePubKey[:])) {
 		return VerifiedDevice{}, ErrNodeKeyMismatch
 	}
 	if snap.CoreNodePubKey != ([penlock.PubKeySize]byte{}) && bytes.Equal(att.NodePubKey, snap.CoreNodePubKey[:]) {
@@ -195,8 +227,9 @@ func VerifyDeviceAttestation(
 }
 
 // VerifyShareCaller verifies an inbound caller DeviceAttestation for a share
-// host, enforcing all Layer 2 checks plus rejecting shared core (100.64.0.1)
-// and kind == "server" callers fail-closed.
+// host, requiring a non-zero pre-TLS WireGuard NodePublic pin and enforcing all
+// Layer 2 checks plus rejecting shared core (100.64.0.1) and kind == "server"
+// callers fail-closed.
 func VerifyShareCaller(
 	snap AuthoritySnapshot,
 	rev RevocationState,
@@ -205,6 +238,9 @@ func VerifyShareCaller(
 	now int64,
 	ownerWatermark int64,
 ) (VerifiedDevice, error) {
+	if expectedNodePubKey == ([penlock.PubKeySize]byte{}) {
+		return VerifiedDevice{}, ErrNodeKeyMismatch
+	}
 	vd, err := VerifyDeviceAttestation(snap, rev, raw, expectedNodePubKey, now, ownerWatermark)
 	if err != nil {
 		return VerifiedDevice{}, err
@@ -511,7 +547,7 @@ func AutoResignDeviceEligible(
 	if _, err := snap.ActiveKey(localSignerKeyID); err != nil {
 		return AutoResignDecision{Eligible: false, Reason: "local signer key is not active"}, err
 	}
-	vd, err := VerifyDeviceAttestation(snap, rev, raw, [penlock.PubKeySize]byte{}, now, ownerWatermark)
+	vd, err := VerifyDeviceAttestationUnpinned(snap, rev, raw, now, ownerWatermark)
 	if err != nil {
 		return AutoResignDecision{Eligible: false, Reason: err.Error()}, err
 	}

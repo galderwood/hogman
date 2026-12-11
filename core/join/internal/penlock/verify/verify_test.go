@@ -878,3 +878,63 @@ func TestAuthoritySnapshotRejectsZeroStateIDAndDeviceLabelRejectsBidi(t *testing
 		t.Fatalf("expected ErrInvalidSchema on Unicode bidi override, got %v", err)
 	}
 }
+
+func TestVerifyDeviceAttestationAndShareCallerRequireNonZeroPin(t *testing.T) {
+	fx := newFixture(t)
+	aliceID := mustUUIDv7(t)
+	aliceNode := makeNodeKey(0x61)
+	otherNode := makeNodeKey(0x62)
+	var zeroNode [penlock.PubKeySize]byte
+
+	rawAtt := fx.signDirectDevice(fx.owner1Prv, aliceNode, aliceID, "alice", penlock.KindPersonal, penlock.RoleMember, 1, fx.head, fx.now-10, fx.now+3600)
+	rev := NewRevocationState()
+
+	// Pinned authorization verifiers MUST reject a zero expectedNodePubKey fail-closed
+	// so a host that forgets to supply its WireGuard ConnContext/WhoIs pin cannot accept
+	// a replayed attestation from another device.
+	if _, err := VerifyDeviceAttestation(fx.snap, rev, rawAtt, zeroNode, fx.now, 0); !errors.Is(err, ErrNodeKeyMismatch) {
+		t.Fatalf("VerifyDeviceAttestation(zero pin): got err=%v, want ErrNodeKeyMismatch", err)
+	}
+	if _, err := VerifyShareCaller(fx.snap, rev, rawAtt, zeroNode, fx.now, 0); !errors.Is(err, ErrNodeKeyMismatch) {
+		t.Fatalf("VerifyShareCaller(zero pin): got err=%v, want ErrNodeKeyMismatch", err)
+	}
+	// Mismatched non-zero pin must also fail closed.
+	if _, err := VerifyDeviceAttestation(fx.snap, rev, rawAtt, otherNode, fx.now, 0); !errors.Is(err, ErrNodeKeyMismatch) {
+		t.Fatalf("VerifyDeviceAttestation(wrong pin): got err=%v, want ErrNodeKeyMismatch", err)
+	}
+	if _, err := VerifyShareCaller(fx.snap, rev, rawAtt, otherNode, fx.now, 0); !errors.Is(err, ErrNodeKeyMismatch) {
+		t.Fatalf("VerifyShareCaller(wrong pin): got err=%v, want ErrNodeKeyMismatch", err)
+	}
+	// Exact non-zero pin succeeds on both.
+	vd, err := VerifyShareCaller(fx.snap, rev, rawAtt, aliceNode, fx.now, 0)
+	if err != nil {
+		t.Fatalf("VerifyShareCaller(exact pin): %v", err)
+	}
+	if vd.Attestation.MemberID != aliceID || vd.EffectiveRole != penlock.RoleMember {
+		t.Fatalf("unexpected verified device: %+v", vd)
+	}
+
+	// Non-authorization unpinned verifier succeeds for roster/offline inspection...
+	unpinned, err := VerifyDeviceAttestationUnpinned(fx.snap, rev, rawAtt, fx.now, 0)
+	if err != nil {
+		t.Fatalf("VerifyDeviceAttestationUnpinned(valid): %v", err)
+	}
+	if unpinned.Attestation.MemberID != aliceID {
+		t.Fatalf("unpinned MemberID=%q, want %q", unpinned.Attestation.MemberID, aliceID)
+	}
+	// ...and still enforces CoreNodePubKey exclusion and revocation fail-closed.
+	coreAtt := fx.signDirectDevice(fx.owner1Prv, fx.coreNode, aliceID, "alice", penlock.KindPersonal, penlock.RoleMember, 1, fx.head, fx.now-10, fx.now+3600)
+	if _, err := VerifyDeviceAttestationUnpinned(fx.snap, rev, coreAtt, fx.now, 0); !errors.Is(err, ErrCoreNodeForbidden) {
+		t.Fatalf("VerifyDeviceAttestationUnpinned(core node): got err=%v, want ErrCoreNodeForbidden", err)
+	}
+	revEntry := fx.signRevEntry(fx.owner1Prv, 1, [penlock.HashSize]byte{}, fx.genesis, fx.now,
+		penlock.RevocationTarget{TargetType: penlock.RevTargetNodePubKey, PubKey: aliceNode[:]},
+	)
+	revAfter, _, err := ApplyRevocationEntry(fx.snap, rev, revEntry, fx.now)
+	if err != nil {
+		t.Fatalf("ApplyRevocationEntry: %v", err)
+	}
+	if _, err := VerifyDeviceAttestationUnpinned(fx.snap, revAfter, rawAtt, fx.now, 0); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("VerifyDeviceAttestationUnpinned(revoked node): got err=%v, want ErrRevoked", err)
+	}
+}

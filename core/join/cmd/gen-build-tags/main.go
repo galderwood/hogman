@@ -1,11 +1,11 @@
 // Command gen-build-tags generates and verifies the checked-in ts_omit_*
-// Go build-tag files from core/build-tags-allowlist.txt using
-// tailscale.com/feature/featuretags.
+// Go build-tag files from core/{build-tags-allowlist,registrar-build-tags-allowlist,mobile-build-tags-allowlist}.txt
+// using tailscale.com/feature/featuretags.
 //
 // Usage (run from core or core/join):
 //
 //	go run ./join/cmd/gen-build-tags           # write core/{join,registrar,join/mobile}/build-tags.txt
-//	go run ./join/cmd/gen-build-tags --check   # verify files match allowlist (CI drift check)
+//	go run ./join/cmd/gen-build-tags --check   # verify files match allowlists (CI drift check)
 //	go run ./join/cmd/gen-build-tags --list    # print kept and omitted Tailscale features
 package main
 
@@ -38,8 +38,8 @@ var forbiddenAllowlist = []featuretags.FeatureTag{
 	"remoteconfig",
 }
 
-// requiredAllowlist features are required for Hogman's security or core tsnet
-// operation and must always remain present.
+// requiredAllowlist features are required for Hogman's desktop client (core/join)
+// security or core tsnet operation and must always remain present.
 var requiredAllowlist = []featuretags.FeatureTag{
 	"acme",
 	"bakedroots",
@@ -49,6 +49,23 @@ var requiredAllowlist = []featuretags.FeatureTag{
 	"serve",
 	"tailnetlock",
 	"udptransport",
+}
+
+// registrarRequiredAllowlist features are required for core/registrar.
+var registrarRequiredAllowlist = []featuretags.FeatureTag{
+	"acme",
+	"bakedroots",
+	"ipnbus",
+	"nattraversal",
+	"netstack",
+	"serve",
+	"udptransport",
+}
+
+// registrarExtraForbidden features must never be enabled in core/registrar
+// (the registrar is a server binary that never runs TKA).
+var registrarExtraForbidden = []featuretags.FeatureTag{
+	"tailnetlock",
 }
 
 // mobileRequiredAllowlist features are required for Hogman Mobile's kernel-TUN
@@ -72,11 +89,10 @@ func main() {
 	coreDir := defaultCoreDir()
 	checkOnly := flag.Bool("check", false, "verify checked-in build-tags.txt files match allowlist without modifying them")
 	listOnly := flag.Bool("list", false, "print kept and omitted features and exit")
-	allowlistPath := flag.String("allowlist", filepath.Join(coreDir, "build-tags-allowlist.txt"), "path to feature allowlist file")
-	targetsCSV := flag.String("targets", strings.Join([]string{
-		filepath.Join(coreDir, "join", "build-tags.txt"),
-		filepath.Join(coreDir, "registrar", "build-tags.txt"),
-	}, ","), "comma-separated build-tags.txt target paths")
+	allowlistPath := flag.String("allowlist", filepath.Join(coreDir, "build-tags-allowlist.txt"), "path to desktop client feature allowlist file")
+	targetsCSV := flag.String("targets", filepath.Join(coreDir, "join", "build-tags.txt"), "comma-separated desktop client build-tags.txt target paths")
+	registrarAllowlistPath := flag.String("registrar-allowlist", filepath.Join(coreDir, "registrar-build-tags-allowlist.txt"), "path to registrar feature allowlist file (empty to skip)")
+	registrarTargetsCSV := flag.String("registrar-targets", filepath.Join(coreDir, "registrar", "build-tags.txt"), "comma-separated registrar build-tags.txt target paths")
 	mobileAllowlistPath := flag.String("mobile-allowlist", filepath.Join(coreDir, "mobile-build-tags-allowlist.txt"), "path to mobile feature allowlist file (empty to skip)")
 	mobileTargetsCSV := flag.String("mobile-targets", filepath.Join(coreDir, "join", "mobile", "build-tags.txt"), "comma-separated mobile build-tags.txt target paths")
 	flag.Parse()
@@ -85,8 +101,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "gen-build-tags: %v\n", err)
 		os.Exit(1)
 	}
+	if strings.TrimSpace(*registrarAllowlistPath) != "" {
+		if err := runWithRules(*registrarAllowlistPath, splitNonEmpty(*registrarTargetsCSV), registrarRequiredAllowlist, registrarExtraForbidden, *checkOnly, *listOnly, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "gen-build-tags (registrar): %v\n", err)
+			os.Exit(1)
+		}
+	}
 	if strings.TrimSpace(*mobileAllowlistPath) != "" {
-		if err := runWithRequired(*mobileAllowlistPath, splitNonEmpty(*mobileTargetsCSV), mobileRequiredAllowlist, *checkOnly, *listOnly, os.Stdout); err != nil {
+		if err := runWithRules(*mobileAllowlistPath, splitNonEmpty(*mobileTargetsCSV), mobileRequiredAllowlist, nil, *checkOnly, *listOnly, os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "gen-build-tags (mobile): %v\n", err)
 			os.Exit(1)
 		}
@@ -138,10 +160,10 @@ func parseAllowlist(r io.Reader) ([]featuretags.FeatureTag, error) {
 }
 
 func validateAndGenerate(keep []featuretags.FeatureTag) ([]string, error) {
-	return validateAndGenerateWithRequired(keep, requiredAllowlist)
+	return validateAndGenerateWithRules(keep, requiredAllowlist, nil)
 }
 
-func validateAndGenerateWithRequired(keep, required []featuretags.FeatureTag) ([]string, error) {
+func validateAndGenerateWithRules(keep, required, extraForbidden []featuretags.FeatureTag) ([]string, error) {
 	keptSet := make(map[featuretags.FeatureTag]bool, len(keep))
 	for _, ft := range keep {
 		if _, ok := featuretags.Features[ft]; !ok {
@@ -167,6 +189,11 @@ func validateAndGenerateWithRequired(keep, required []featuretags.FeatureTag) ([
 			return nil, fmt.Errorf("forbidden feature %q must not be in allowlist", f)
 		}
 	}
+	for _, f := range extraForbidden {
+		if keptSet[f] {
+			return nil, fmt.Errorf("forbidden feature %q must not be in allowlist", f)
+		}
+	}
 	for _, req := range required {
 		if !keptSet[req] {
 			return nil, fmt.Errorf("required feature %q is missing from allowlist", req)
@@ -180,6 +207,12 @@ func validateAndGenerateWithRequired(keep, required []featuretags.FeatureTag) ([
 	if !slices.Contains(tags, "ts_omit_logtail") {
 		return nil, errors.New("generated tag list missing required ts_omit_logtail")
 	}
+	for _, f := range extraForbidden {
+		omitTag := f.OmitTag()
+		if !slices.Contains(tags, omitTag) {
+			return nil, fmt.Errorf("generated tag list missing required %s for forbidden feature %q", omitTag, f)
+		}
+	}
 	for _, req := range required {
 		omitTag := req.OmitTag()
 		if slices.Contains(tags, omitTag) {
@@ -190,10 +223,10 @@ func validateAndGenerateWithRequired(keep, required []featuretags.FeatureTag) ([
 }
 
 func run(allowlistPath string, targets []string, checkOnly, listOnly bool, stdout io.Writer) error {
-	return runWithRequired(allowlistPath, targets, requiredAllowlist, checkOnly, listOnly, stdout)
+	return runWithRules(allowlistPath, targets, requiredAllowlist, nil, checkOnly, listOnly, stdout)
 }
 
-func runWithRequired(allowlistPath string, targets []string, required []featuretags.FeatureTag, checkOnly, listOnly bool, stdout io.Writer) error {
+func runWithRules(allowlistPath string, targets []string, required, extraForbidden []featuretags.FeatureTag, checkOnly, listOnly bool, stdout io.Writer) error {
 	f, err := os.Open(allowlistPath)
 	if err != nil {
 		return fmt.Errorf("open allowlist %s: %w", allowlistPath, err)
@@ -204,7 +237,7 @@ func runWithRequired(allowlistPath string, targets []string, required []featuret
 	if err != nil {
 		return fmt.Errorf("parse %s: %w", allowlistPath, err)
 	}
-	tags, err := validateAndGenerateWithRequired(keep, required)
+	tags, err := validateAndGenerateWithRules(keep, required, extraForbidden)
 	if err != nil {
 		return err
 	}

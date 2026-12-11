@@ -100,93 +100,107 @@ func (s *Service) allocatePrivateLabelLocked() (string, error) {
 	return "", unavailable("could not allocate a unique private name after %d attempts", maxPrivateLabelAttempts)
 }
 
-func (s *Service) Claim(a Actor, handle, rawName string, deviceID int64, note *string) (string, error) {
+// NameClaimOptions configures optional visibility/exposure flags when claiming
+// or updating a name. Nil pointers mean "unspecified" (default false on create,
+// preserve existing value on update).
+type NameClaimOptions struct {
+	Unlisted *bool
+	PenOnly  *bool
+}
+
+func mergeNameClaimOptions(opts []NameClaimOptions) NameClaimOptions {
+	var out NameClaimOptions
+	for _, o := range opts {
+		if o.Unlisted != nil {
+			out.Unlisted = o.Unlisted
+		}
+		if o.PenOnly != nil {
+			out.PenOnly = o.PenOnly
+		}
+	}
+	return out
+}
+
+func nameAuditTarget(fqdn string, unlisted bool, deviceID *int64) string {
+	if !unlisted {
+		return fqdn
+	}
+	if deviceID != nil && *deviceID > 0 {
+		return fmt.Sprintf("unlisted:device#%d", *deviceID)
+	}
+	return "unlisted"
+}
+
+func (s *Service) Claim(a Actor, handle, rawName string, deviceID int64, note *string, opts ...NameClaimOptions) (string, store.NameFlags, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.claimLocked(a, handle, rawName, deviceID, note, nil, false)
+	return s.claimLocked(a, handle, rawName, deviceID, note, nil, false, mergeNameClaimOptions(opts))
 }
 
 // ClaimPrivate allocates a random private label for a server device owned by handle.
-func (s *Service) ClaimPrivate(a Actor, handle string, deviceID int64, note *string) (string, error) {
+func (s *Service) ClaimPrivate(a Actor, handle string, deviceID int64, note *string, opts ...NameClaimOptions) (string, store.NameFlags, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.claimLocked(a, handle, "", deviceID, note, nil, true)
+	return s.claimLocked(a, handle, "", deviceID, note, nil, true, mergeNameClaimOptions(opts))
 }
 
 // ServerClaim is a server naming itself (what `hogman share` does). The
 // checks run under s.mu together with the claim, so two servers can't race.
-func (s *Service) ServerClaim(a Actor, d *store.Device, rawName string, note *string) (string, error) {
+func (s *Service) ServerClaim(a Actor, d *store.Device, rawName string, note *string, opts ...NameClaimOptions) (string, store.NameFlags, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.serverMayUse(d, rawName); err != nil {
-		return "", err
+		return "", store.NameFlags{}, err
 	}
-	return s.claimLocked(a, a.Member.Handle, rawName, d.ID, note, d, false)
+	return s.claimLocked(a, a.Member.Handle, rawName, d.ID, note, d, false, mergeNameClaimOptions(opts))
 }
 
-// ServerClaimPrivate allocates a random private label for the calling server
-// device. If this exact server device already owns a single active private name
-// (e.g. crash right after claiming before writing share.json), returns that
-// existing private name and updates its note if provided. Refuses if the server
-// already owns a non-private name or multiple names.
-func (s *Service) ServerClaimPrivate(a Actor, d *store.Device, note *string) (string, error) {
+// ServerClaimPrivate allocates a fresh unique random private label pointing to
+// the calling server device (respecting the member's active-name cap) without
+// overwriting or rejecting sibling names on a multiplexed server host.
+func (s *Service) ServerClaimPrivate(a Actor, d *store.Device, note *string, opts ...NameClaimOptions) (string, store.NameFlags, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var err error
 	if a, err = s.refreshActorLocked(a); err != nil {
-		return "", err
+		return "", store.NameFlags{}, err
 	}
-	if d == nil || d.Kind != "server" {
-		return "", forbidden("server devices only")
+	if a.Member == nil || d == nil || d.Kind != "server" {
+		return "", store.NameFlags{}, forbidden("server devices only")
 	}
-	devNames, err := s.st.NamesByDevice(d.ID)
-	if err != nil {
-		return "", err
-	}
-	var owned []*store.Name
-	for _, n := range devNames {
-		if n.RetiredAt == nil && n.MemberID == d.MemberID {
-			owned = append(owned, n)
-		}
-	}
-	if len(owned) == 1 && owned[0].Private {
-		return s.claimLocked(a, a.Member.Handle, owned[0].Name, d.ID, note, d, false)
-	}
-	if len(owned) > 0 {
-		return "", conflict("this server already has a claimed name; pass its existing name")
-	}
-	return s.claimLocked(a, a.Member.Handle, "", d.ID, note, d, true)
+	return s.claimLocked(a, a.Member.Handle, "", d.ID, note, d, true, mergeNameClaimOptions(opts))
 }
 
 // claimLocked: s.mu held. server is the calling server device, or nil.
 // When allocatePrivate is true, rawName must be empty and a fresh 12-char
 // random label is allocated under s.mu and stored with private=1.
-func (s *Service) claimLocked(a Actor, handle, rawName string, deviceID int64, rawNote *string, server *store.Device, allocatePrivate bool) (string, error) {
+func (s *Service) claimLocked(a Actor, handle, rawName string, deviceID int64, rawNote *string, server *store.Device, allocatePrivate bool, opt NameClaimOptions) (string, store.NameFlags, error) {
+	var zeroFlags store.NameFlags
 	var err error
 	if a, err = s.refreshActorLocked(a); err != nil {
-		return "", err
+		return "", zeroFlags, err
 	}
 	m, err := s.member(handle)
 	if err != nil {
-		return "", err
+		return "", zeroFlags, err
 	}
 	if err := requireSelfOrManageable(a, m,
 		"you can only claim names for yourself",
 		"only the owner can claim names for an owner or admin",
 	); err != nil {
-		return "", err
+		return "", zeroFlags, err
 	}
 	if m.Status != "active" {
-		return "", conflict("%s is %s", handle, m.Status)
+		return "", zeroFlags, conflict("%s is %s", handle, m.Status)
 	}
 	if allocatePrivate && strings.TrimSpace(rawName) != "" {
-		return "", bad("cannot pass both a name and private: true")
+		return "", zeroFlags, bad("cannot pass both a name and private: true")
 	}
 	var validatedNote string
 	if rawNote != nil {
 		validatedNote, err = validateNameNote(*rawNote)
 		if err != nil {
-			return "", err
+			return "", zeroFlags, err
 		}
 	}
 
@@ -197,56 +211,62 @@ func (s *Service) claimLocked(a Actor, handle, rawName string, deviceID int64, r
 		// Validate device and cap before allocating a random label.
 		d, err = s.st.DeviceByID(deviceID)
 		if err != nil || d.RemovedAt != nil || d.MemberID != m.ID {
-			return "", bad("device %d is not one of %s's devices", deviceID, handle)
+			return "", zeroFlags, bad("device %d is not one of %s's devices", deviceID, handle)
 		}
 		if d.Kind != "server" {
-			return "", bad("device %d is a personal device; names point at servers (personal devices accept no connections)", deviceID)
+			return "", zeroFlags, bad("device %d is a personal device; names point at servers (personal devices accept no connections)", deviceID)
 		}
 		if !a.IsOwner() || server != nil {
 			count, err := s.st.CountMemberNames(m.ID)
 			if err != nil {
-				return "", err
+				return "", zeroFlags, err
 			}
 			if count >= s.cfg.MaxNamesPerMember {
-				return "", conflict("too many names claimed")
+				return "", zeroFlags, conflict("too many names claimed")
 			}
 		}
 		name, err = s.allocatePrivateLabelLocked()
 		if err != nil {
-			return "", err
+			return "", zeroFlags, err
 		}
 	} else {
 		name, err = s.normaliseName(rawName)
 		if err != nil {
-			return "", err
+			return "", zeroFlags, err
 		}
 		existing, err = s.st.NameByName(name)
 		switch {
 		case errors.Is(err, ErrNotFound):
 			existing = nil
 		case err != nil:
-			return "", err
+			return "", zeroFlags, err
 		case existing.RetiredAt != nil:
-			return "", conflict("%s is retired and cannot be reused", name)
+			return "", zeroFlags, conflict("%s is retired and cannot be reused", name)
 		case existing.MemberID != m.ID && !a.IsOwner():
-			return "", conflict("%s belongs to %s", name, existing.Member)
+			if existing.Unlisted {
+				return "", zeroFlags, conflict("%s is already taken", name)
+			}
+			return "", zeroFlags, conflict("%s belongs to %s", name, existing.Member)
 		}
 		// If claiming an unclaimed top-level name, refuse if another member (or a
 		// retired record) already owns a subdomain under it.
 		if existing == nil && topLabel(name) == name {
 			under, err := s.st.NamesUnder(name)
 			if err != nil {
-				return "", err
+				return "", zeroFlags, err
 			}
 			for _, x := range under {
 				if x.Name == name {
 					continue
 				}
 				if x.RetiredAt != nil {
-					return "", conflict("%s has retired subdomains and cannot be reused", name)
+					return "", zeroFlags, conflict("%s has retired subdomains and cannot be reused", name)
 				}
 				if x.MemberID != m.ID && !a.IsOwner() {
-					return "", conflict("%s has subdomains belonging to %s", name, x.Member)
+					if x.Unlisted {
+						return "", zeroFlags, conflict("%s is already taken", name)
+					}
+					return "", zeroFlags, conflict("%s has subdomains belonging to %s", name, x.Member)
 				}
 			}
 		}
@@ -255,29 +275,48 @@ func (s *Service) claimLocked(a Actor, handle, rawName string, deviceID int64, r
 		if (!a.IsOwner() || server != nil) && (existing == nil || existing.MemberID != m.ID) {
 			count, err := s.st.CountMemberNames(m.ID)
 			if err != nil {
-				return "", err
+				return "", zeroFlags, err
 			}
 			if count >= s.cfg.MaxNamesPerMember {
-				return "", conflict("too many names claimed")
+				return "", zeroFlags, conflict("too many names claimed")
 			}
 		}
 		if top := topLabel(name); top != name {
 			parent, err := s.st.NameByName(top)
 			if err == nil && parent.RetiredAt != nil {
-				return "", conflict("%s is retired and cannot be reused", top)
+				return "", zeroFlags, conflict("%s is retired and cannot be reused", top)
 			}
 			if err != nil || parent.MemberID != m.ID {
-				return "", forbidden("claim %s first; names under it belong to whoever owns it", top)
+				return "", zeroFlags, forbidden("claim %s first; names under it belong to whoever owns it", top)
 			}
 		}
 		d, err = s.st.DeviceByID(deviceID)
 		if err != nil || d.RemovedAt != nil || d.MemberID != m.ID {
-			return "", bad("device %d is not one of %s's devices", deviceID, handle)
+			return "", zeroFlags, bad("device %d is not one of %s's devices", deviceID, handle)
 		}
 		if d.Kind != "server" {
-			return "", bad("device %d is a personal device; names point at servers (personal devices accept no connections)", deviceID)
+			return "", zeroFlags, bad("device %d is a personal device; names point at servers (personal devices accept no connections)", deviceID)
 		}
 	}
+	if existing != nil && (existing.PenOnly || existing.Unlisted) && opt.PenOnly != nil && !*opt.PenOnly {
+		return "", zeroFlags, forbidden("pen_only cannot be cleared on %s", name)
+	}
+	unlisted := false
+	if opt.Unlisted != nil {
+		unlisted = *opt.Unlisted
+	} else if existing != nil && existing.RetiredAt == nil && existing.MemberID == m.ID {
+		unlisted = existing.Unlisted
+	}
+	penOnly := false
+	if opt.PenOnly != nil {
+		penOnly = *opt.PenOnly
+	} else if existing != nil && existing.RetiredAt == nil {
+		penOnly = existing.PenOnly || existing.Unlisted
+	}
+	if unlisted {
+		penOnly = true
+	}
+
 	deleteOtherSubdomains := !allocatePrivate && existing != nil && existing.MemberID != m.ID && topLabel(name) == name
 	note := ""
 	if rawNote != nil {
@@ -286,20 +325,35 @@ func (s *Service) claimLocked(a Actor, handle, rawName string, deviceID int64, r
 		note = existing.Note
 	}
 	isPrivate := allocatePrivate || (existing != nil && existing.Private)
-	detail := fmt.Sprintf("member=%s device=%d", handle, d.ID)
+	flags := store.NameFlags{
+		Private:  isPrivate,
+		Unlisted: unlisted,
+		PenOnly:  penOnly,
+	}
+	detail := fmt.Sprintf("member=%s device_id=%d", handle, d.ID)
 	if isPrivate {
 		detail += " private=true"
 	}
-	fqdn := name + "." + s.cfg.Zone
-	if err := s.st.TakeoverAndUpsertNameAudited(name, m.ID, &d.ID, note, isPrivate, deleteOtherSubdomains, &store.AuditRecord{
-		Actor:  a.String(),
-		Action: "name.claim",
-		Target: fqdn,
-		Detail: detail,
-	}); err != nil {
-		return "", err
+	if unlisted {
+		detail += " unlisted=true"
 	}
-	return fqdn, nil
+	if penOnly {
+		detail += " pen_only=true"
+	}
+	fqdn := name + "." + s.cfg.Zone
+	if err := s.st.TakeoverAndUpsertNameAudited(name, m.ID, &d.ID, note, flags, deleteOtherSubdomains, &store.AuditRecord{
+		Actor:    a.String(),
+		ActorUID: a.UID(),
+		Action:   "name.claim",
+		Target:   nameAuditTarget(fqdn, unlisted, &d.ID),
+		Detail:   detail,
+	}); err != nil {
+		if errors.Is(err, store.ErrPenOnlyImmutable) {
+			return "", zeroFlags, forbidden("pen_only cannot be cleared on %s", name)
+		}
+		return "", zeroFlags, err
+	}
+	return fqdn, flags, nil
 }
 
 // serverMayUse (s.mu held): a server naming itself may take a name that is
@@ -337,7 +391,8 @@ func (s *Service) serverMayUse(d *store.Device, rawName string) error {
 }
 
 // serverOwnsName (s.mu held): a server may release a name only if it, and
-// every name under it, points at that server.
+// every name under it, points at that server. Checks the exact name first and
+// never echoes foreign descendant names (which may be unlisted).
 func (s *Service) serverOwnsName(d *store.Device, rawName string) error {
 	name, err := s.normaliseName(rawName)
 	if err != nil {
@@ -347,15 +402,29 @@ func (s *Service) serverOwnsName(d *store.Device, rawName string) error {
 	if err != nil {
 		return err
 	}
-	found := false
-	for _, x := range under {
-		if x.MemberID != d.MemberID || x.RetiredAt != nil || x.DeviceID == nil || *x.DeviceID != d.ID {
-			return forbidden("%s does not point at this server", x.Name)
-		}
-		found = found || x.Name == name
+	pointsHere := func(x *store.Name) bool {
+		return x.MemberID == d.MemberID && x.RetiredAt == nil && x.DeviceID != nil && *x.DeviceID == d.ID
 	}
-	if !found {
+	var exact *store.Name
+	for _, x := range under {
+		if x.Name == name {
+			exact = x
+			break
+		}
+	}
+	if exact == nil {
 		return missing("%s is not claimed", name)
+	}
+	if !pointsHere(exact) {
+		return forbidden("%s does not point at this server", name)
+	}
+	for _, x := range under {
+		if x.Name == name {
+			continue
+		}
+		if !pointsHere(x) {
+			return forbidden("%s has subdomains that do not point at this server", name)
+		}
 	}
 	return nil
 }
@@ -406,9 +475,10 @@ func (s *Service) UpdateNote(a Actor, rawName, rawNote string) (string, error) {
 		return "", err
 	}
 	if err := s.st.UpdateNameNoteAudited(n.Name, note, &store.AuditRecord{
-		Actor:  a.String(),
-		Action: "name.note",
-		Target: n.Name + "." + s.cfg.Zone,
+		Actor:    a.String(),
+		ActorUID: a.UID(),
+		Action:   "name.note",
+		Target:   nameAuditTarget(n.Name+"."+s.cfg.Zone, n.Unlisted, n.DeviceID),
 	}); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return "", missing("%s is not claimed", name)
@@ -466,6 +536,9 @@ func (s *Service) releaseLocked(a Actor, rawName string) error {
 		case a.IsAdmin():
 			return forbidden("only the owner can release names belonging to an owner or admin")
 		default:
+			if row.Name != name && row.Unlisted {
+				return forbidden("%s has subdomains that are not yours", name)
+			}
 			return forbidden("%s is not yours", row.Name)
 		}
 	}
@@ -486,9 +559,27 @@ func (s *Service) releaseLocked(a Actor, rawName string) error {
 		}
 		toRelease = append(toRelease, x)
 	}
+	detailParts := []string{"member=" + n.Member}
+	if n.DeviceID != nil {
+		detailParts = append(detailParts, fmt.Sprintf("device_id=%d", *n.DeviceID))
+	}
+	if n.Private {
+		detailParts = append(detailParts, "private=true")
+	}
+	if n.Unlisted {
+		detailParts = append(detailParts, "unlisted=true")
+	}
+	if n.PenOnly {
+		detailParts = append(detailParts, "pen_only=true")
+	}
+	if len(toRelease) > 1 {
+		detailParts = append(detailParts, fmt.Sprintf("count=%d", len(toRelease)))
+	}
 	return s.st.ReleaseNamesAudited(toRelease, &store.AuditRecord{
-		Actor:  a.String(),
-		Action: "name.release",
-		Target: name + "." + s.cfg.Zone,
+		Actor:    a.String(),
+		ActorUID: a.UID(),
+		Action:   "name.release",
+		Target:   nameAuditTarget(name+"."+s.cfg.Zone, n.Unlisted, n.DeviceID),
+		Detail:   strings.Join(detailParts, " "),
 	})
 }

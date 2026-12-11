@@ -16,6 +16,8 @@ type DirectoryEntry struct {
 	Member         string `json:"member"`
 	Note           string `json:"note"`
 	Private        bool   `json:"private,omitempty"`
+	Unlisted       bool   `json:"unlisted,omitempty"`
+	PenOnly        bool   `json:"pen_only,omitempty"`
 	Online         *bool  `json:"online,omitempty"`
 	LastSeen       string `json:"last_seen,omitempty"`
 	CanManage      bool   `json:"can_manage,omitempty"`

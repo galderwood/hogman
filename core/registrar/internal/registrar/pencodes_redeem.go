@@ -28,7 +28,7 @@ func (s *Service) RevokePenCodeMembers(ctx context.Context, a Actor, penCodeID i
 		return nil, err
 	}
 
-	closed, err := s.st.ClosePenCodeByID(penCodeID, a.memberID(), "bulk_revoke", a.String(), "closed during member revocation")
+	closed, err := s.st.ClosePenCodeByID(penCodeID, a.memberID(), "bulk_revoke", a.String(), a.UID(), "closed during member revocation")
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +61,7 @@ func (s *Service) RevokePenCodeMembers(ctx context.Context, a Actor, penCodeID i
 	}
 	rep.Removed = append(rep.Removed, removed...)
 	if rep.Closed || len(rep.Removed) > 0 {
-		s.st.Audit(a.String(), "pen_code.revoke_members", fmt.Sprintf("pen_code#%d", penCodeID),
+		s.st.AuditWithUID(a.String(), a.UID(), "pen_code.revoke_members", fmt.Sprintf("pen_code#%d", penCodeID),
 			fmt.Sprintf("removed=%d skipped=%d", len(rep.Removed), len(rep.Skipped)))
 	}
 	return rep, nil
@@ -165,9 +165,10 @@ func (s *Service) redeemPenCodeByHash(ctx context.Context, hash, handle string) 
 		ExpiresAt: s.clock().Add(keyTTL).Unix(),
 	}
 	autoClosed, err := s.st.InsertDeviceKeyAndClaimPenCode(dk, pc.ID, s.cfg.MaxDevices, s.cfg.MaxMembers, &store.AuditRecord{
-		Actor:  handle,
-		Action: "pen_code.redeem",
-		Target: fmt.Sprintf("pen_code#%d", pc.ID),
+		Actor:    handle,
+		ActorUID: m.UID,
+		Action:   "pen_code.redeem",
+		Target:   fmt.Sprintf("pen_code#%d", pc.ID),
 	})
 	if err != nil {
 		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)

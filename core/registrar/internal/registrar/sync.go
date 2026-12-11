@@ -440,7 +440,7 @@ func (s *Service) syncOnceWithApproval(ctx context.Context, approved map[int64]s
 		if len(retirements) > 0 {
 			logger.Warn("sync: operator accepted mass retirement override",
 				"actor", actor.String(), "drifted", len(driftReasons), "missing", len(missingReasons), "live", len(live))
-			s.st.Audit(actor.String(), "sync.accept_drift", fmt.Sprintf("%d/%d", len(retirements), len(live)),
+			s.st.AuditWithUID(actor.String(), actor.UID(), "sync.accept_drift", fmt.Sprintf("%d/%d", len(retirements), len(live)),
 				formatRetirementAuditDetail(retirements))
 		}
 	}

@@ -429,7 +429,7 @@ func TestCodeHMACKeyReconcileExpiresDeadCodes(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.OpenPenCode(strings.Repeat("c", 64), "", &owner.ID, now.Add(time.Hour).Unix(), 5, "alice"); err != nil {
+	if _, _, err := st.OpenPenCode(strings.Repeat("c", 64), "", &owner.ID, now.Add(time.Hour).Unix(), 5, "alice", owner.UID); err != nil {
 		t.Fatal(err)
 	}
 	plainDK := &store.DeviceKey{

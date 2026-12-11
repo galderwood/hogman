@@ -61,10 +61,10 @@ func TestAuditSubdomainHijackPrevented(t *testing.T) {
 		e.hs.mu.Unlock()
 	}
 
-	if _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "corp", s1.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "corp", s1.ID, nil); err != nil {
 		t.Fatalf("alice claim corp: %v", err)
 	}
-	if _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "auth.corp", s2.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "auth.corp", s2.ID, nil); err != nil {
 		t.Fatalf("alice claim auth.corp: %v", err)
 	}
 
@@ -81,7 +81,7 @@ func TestAuditSubdomainHijackPrevented(t *testing.T) {
 	}
 
 	// Bob must not be able to claim corp.
-	if _, err := e.svc.Claim(registrar.Actor{Member: bob}, "bob", "corp", b1.ID, nil); err == nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: bob}, "bob", "corp", b1.ID, nil); err == nil {
 		t.Fatal("bob claimed alice's unpointed parent corp")
 	}
 
@@ -89,7 +89,7 @@ func TestAuditSubdomainHijackPrevented(t *testing.T) {
 	if err := e.st.DeleteName("corp"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Claim(registrar.Actor{Member: bob}, "bob", "corp", b1.ID, nil); err == nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: bob}, "bob", "corp", b1.ID, nil); err == nil {
 		t.Fatal("bob claimed orphaned parent corp while alice owns auth.corp")
 	}
 
@@ -209,10 +209,10 @@ func TestAuditACMERateLimitAndAuditActor(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "app1", s1.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "app1", s1.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "app2", s2.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "app2", s2.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 

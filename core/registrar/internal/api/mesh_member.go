@@ -258,6 +258,8 @@ func (a *meshAPI) handleClaimName(w http.ResponseWriter, r *http.Request, c call
 		DeviceID int64   `json:"device_id"`
 		Note     *string `json:"note"`
 		Private  bool    `json:"private"`
+		Unlisted *bool   `json:"unlisted,omitempty"`
+		PenOnly  *bool   `json:"pen_only,omitempty"`
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -266,34 +268,47 @@ func (a *meshAPI) handleClaimName(w http.ResponseWriter, r *http.Request, c call
 		writeError(a.logger, w, httpBad("cannot pass both name and private"))
 		return
 	}
-	var fqdn string
-	var err error
+	opts := registrar.NameClaimOptions{
+		Unlisted: in.Unlisted,
+		PenOnly:  in.PenOnly,
+	}
+	var (
+		fqdn  string
+		flags store.NameFlags
+		err   error
+	)
 	if c.device.Kind == "server" {
 		if in.DeviceID != 0 && in.DeviceID != c.device.ID {
 			writeError(a.logger, w, httpForbidden("a server can only name itself"))
 			return
 		}
 		if in.Private {
-			fqdn, err = s.ServerClaimPrivate(c.actor(), c.device, in.Note)
+			fqdn, flags, err = s.ServerClaimPrivate(c.actor(), c.device, in.Note, opts)
 		} else {
-			fqdn, err = s.ServerClaim(c.actor(), c.device, in.Name, in.Note)
+			fqdn, flags, err = s.ServerClaim(c.actor(), c.device, in.Name, in.Note, opts)
 		}
 	} else {
 		if in.Private {
-			fqdn, err = s.ClaimPrivate(c.actor(), c.member.Handle, in.DeviceID, in.Note)
+			fqdn, flags, err = s.ClaimPrivate(c.actor(), c.member.Handle, in.DeviceID, in.Note, opts)
 		} else {
-			fqdn, err = s.Claim(c.actor(), c.member.Handle, in.Name, in.DeviceID, in.Note)
+			fqdn, flags, err = s.Claim(c.actor(), c.member.Handle, in.Name, in.DeviceID, in.Note, opts)
 		}
 	}
 	if err != nil {
 		writeError(a.logger, w, err)
 		return
 	}
-	if in.Private {
-		writeJSON(w, http.StatusCreated, map[string]any{"name": fqdn, "private": true})
-		return
+	resp := map[string]any{"name": fqdn}
+	if flags.Private {
+		resp["private"] = true
 	}
-	writeJSON(w, http.StatusCreated, map[string]string{"name": fqdn})
+	if flags.Unlisted {
+		resp["unlisted"] = true
+	}
+	if flags.PenOnly {
+		resp["pen_only"] = true
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 func (a *meshAPI) handleUpdateNameNote(w http.ResponseWriter, r *http.Request, c caller) {
@@ -382,11 +397,16 @@ func (a *meshAPI) handleDirectory(w http.ResponseWriter, r *http.Request, c call
 	actor := c.actor()
 	out := make([]DirectoryEntry, 0, len(names))
 	for _, n := range names {
+		if n.Unlisted && n.MemberID != c.member.ID {
+			continue
+		}
 		entry := DirectoryEntry{
-			Name:    n.Name + "." + s.Zone(),
-			Member:  n.Member,
-			Note:    n.Note,
-			Private: n.Private,
+			Name:     n.Name + "." + s.Zone(),
+			Member:   n.Member,
+			Note:     n.Note,
+			Private:  n.Private,
+			Unlisted: n.Unlisted,
+			PenOnly:  n.PenOnly,
 		}
 		if n.DeviceKind == "server" {
 			entry.Online, entry.LastSeen = nodePresence(byID, n.HSNodeID)

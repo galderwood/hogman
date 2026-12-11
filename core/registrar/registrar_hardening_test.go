@@ -164,7 +164,7 @@ func TestServerACMEProxyConcurrentReserveRefundAndLiveAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, srvDev := e.addDevice(t, "alice", "server", "alice-srv", "100.64.0.11", "")
-	if _, err := e.svc.ServerClaim(registrar.Actor{Member: aliceSrvMember(t, e, "alice")}, srvDev, "photos", nil); err != nil {
+	if _, _, err := e.svc.ServerClaim(registrar.Actor{Member: aliceSrvMember(t, e, "alice")}, srvDev, "photos", nil); err != nil {
 		t.Fatal(err)
 	}
 

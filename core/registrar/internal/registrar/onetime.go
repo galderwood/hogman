@@ -333,9 +333,10 @@ func (s *Service) redeemDeviceCode(ctx context.Context, _ int64, codeHash, purpo
 
 	keyExp := s.clock().Add(keyTTL).Unix()
 	if err := s.st.BindDeviceKeyHSKey(dk.ID, hsKey.ID, keyExp, &store.AuditRecord{
-		Actor:  m.Handle,
-		Action: "device_code.redeem",
-		Target: fmt.Sprintf("%s/%s#%d", m.Handle, dk.Kind, dk.ID),
+		Actor:    m.Handle,
+		ActorUID: m.UID,
+		Action:   "device_code.redeem",
+		Target:   fmt.Sprintf("%s/%s#%d", m.Handle, dk.Kind, dk.ID),
 	}); err != nil {
 		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		_ = s.hs.ExpireKey(rbCtx, hsKey.ID)

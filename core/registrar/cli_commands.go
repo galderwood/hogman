@@ -329,7 +329,7 @@ func cliName(s *registrar.Service, a registrar.Actor, sub string, rest []string,
 		if v, ok := flags["note"]; ok {
 			note = &v
 		}
-		fqdn, err := s.Claim(a, rest[0], rest[1], id, note)
+		fqdn, _, err := s.Claim(a, rest[0], rest[1], id, note)
 		if err != nil {
 			return true, err
 		}

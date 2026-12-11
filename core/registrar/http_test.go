@@ -567,11 +567,11 @@ func TestNameDirectoryNoteAndMigration(t *testing.T) {
 	// Notes exceeding 140 runes must be rejected on claim (never silently truncated),
 	// while exactly 140 multi-byte UTF-8 runes are accepted intact.
 	tooLongNote := strings.Repeat("é", 141)
-	if _, err := e.svc.Claim(cli, "bob", "blog", bobSrv.ID, &tooLongNote); err == nil {
+	if _, _, err := e.svc.Claim(cli, "bob", "blog", bobSrv.ID, &tooLongNote); err == nil {
 		t.Fatal("claim with 141-rune note succeeded, want rejection")
 	}
 	exactNote := strings.Repeat("é", 140)
-	if _, err := e.svc.Claim(cli, "bob", "blog", bobSrv.ID, &exactNote); err != nil {
+	if _, _, err := e.svc.Claim(cli, "bob", "blog", bobSrv.ID, &exactNote); err != nil {
 		t.Fatalf("claim 140-rune note: %v", err)
 	}
 
@@ -644,7 +644,7 @@ func TestNameDirectoryNoteAndMigration(t *testing.T) {
 	}
 
 	// Owner takeover with nil note clears the previous owner's note instead of keeping it.
-	if _, err := e.svc.Claim(cli, "root", "blog", rootSrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(cli, "root", "blog", rootSrv.ID, nil); err != nil {
 		t.Fatalf("owner takeover with nil note: %v", err)
 	}
 	if n, err := e.st.NameByName("blog"); err != nil || n.Member != "root" || n.Note != "" {
@@ -722,7 +722,7 @@ func TestRemoveDeviceFreesItsNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, srv := e.addDevice(t, "bob", "server", "share-box", "100.64.0.12", "")
-	if _, err := e.svc.Claim(cli, "bob", "photos", srv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(cli, "bob", "photos", srv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.svc.RemoveDevice(ctx, cli, srv.ID); err != nil {
@@ -1018,13 +1018,13 @@ func TestPortalPresenceDirectoryAndAdminDevices(t *testing.T) {
 	e.hs.nodes = kept
 	e.hs.mu.Unlock()
 
-	if _, err := e.svc.Claim(cli, "alice", "photos", aliceSrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(cli, "alice", "photos", aliceSrv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Claim(cli, "bob", "blog", bobSrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(cli, "bob", "blog", bobSrv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Claim(cli, "bob", "ghost", bobGhost.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(cli, "bob", "ghost", bobGhost.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Defense-in-depth: force a name row pointing at bob's personal laptop directly in SQLite
@@ -1166,16 +1166,16 @@ func TestDirectoryManagementAndUpdateNote(t *testing.T) {
 	e.addDevice(t, "bob", "personal", "bob-laptop", "100.64.0.16", "")
 
 	note := func(s string) *string { return &s }
-	if _, err := e.svc.Claim(cli, "owner1", "ops", ownerSrv.ID, note("Owner site")); err != nil {
+	if _, _, err := e.svc.Claim(cli, "owner1", "ops", ownerSrv.ID, note("Owner site")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Claim(cli, "alice", "photos", aliceSrv.ID, note("Old photos")); err != nil {
+	if _, _, err := e.svc.Claim(cli, "alice", "photos", aliceSrv.ID, note("Old photos")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Claim(cli, "alice", "multi1", aliceMultiSrv.ID, note("First")); err != nil {
+	if _, _, err := e.svc.Claim(cli, "alice", "multi1", aliceMultiSrv.ID, note("First")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Claim(cli, "alice", "multi2", aliceMultiSrv.ID, note("Second")); err != nil {
+	if _, _, err := e.svc.Claim(cli, "alice", "multi2", aliceMultiSrv.ID, note("Second")); err != nil {
 		t.Fatal(err)
 	}
 

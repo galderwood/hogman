@@ -59,24 +59,31 @@ func TestPrivateNameHTTPFlowRetryAndPermanentRetirement(t *testing.T) {
 		t.Fatalf("private label %q does not match ^[a-z][a-z0-9]{11}$", label1)
 	}
 
-	// Crash-safe idempotent retry: exact same server calling private: true again
-	// returns the SAME label (and updates note when provided).
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.11", `{"private":true,"note":"Cooler 1 - Updated"}`, jsonHdr)
+	// Multiplexed server host: calling private: true again on the same server
+	// MUST allocate a fresh distinct random private label (never overwriting or refusing the first).
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.11", `{"private":true,"note":"Cooler 1 - Second Share"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("server1 private retry: status=%d want 201 body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("server1 second private claim: status=%d want 201 body=%s", rec.Code, rec.Body.String())
 	}
-	var resp1Retry struct {
+	var resp1Second struct {
 		Name    string `json:"name"`
 		Private bool   `json:"private"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp1Retry); err != nil {
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp1Second); err != nil {
 		t.Fatal(err)
 	}
-	if resp1Retry.Name != resp1.Name {
-		t.Fatalf("server1 retry minted new name %q, want %q", resp1Retry.Name, resp1.Name)
+	if !resp1Second.Private {
+		t.Fatalf("expected private=true in second response, got %s", rec.Body.String())
+	}
+	if resp1Second.Name == resp1.Name {
+		t.Fatalf("server1 second private claim overwrote first name %q", resp1.Name)
+	}
+	label1Second := strings.TrimSuffix(resp1Second.Name, "."+e.svc.Zone())
+	if !privateLabelFormatRE.MatchString(label1Second) {
+		t.Fatalf("second private label %q does not match ^[a-z][a-z0-9]{11}$", label1Second)
 	}
 
-	// Re-asserting by explicit label on restart preserves private=true.
+	// Re-asserting by explicit label on restart updates its note and preserves private=true.
 	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.11", `{"name":"`+label1+`","note":"Cooler 1 - Final"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("server1 restart claim: status=%d want 201 body=%s", rec.Code, rec.Body.String())
@@ -94,18 +101,28 @@ func TestPrivateNameHTTPFlowRetryAndPermanentRetirement(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp2); err != nil {
 		t.Fatal(err)
 	}
-	if resp2.Name == resp1.Name {
-		t.Fatalf("server2 reused server1's private name %q", resp1.Name)
+	if resp2.Name == resp1.Name || resp2.Name == resp1Second.Name {
+		t.Fatalf("server2 reused server1's private name %q", resp2.Name)
 	}
 
-	// Server 4 claims a normal named site, then tries private: true -> 409 conflict.
+	// Server 4 claims a normal named site, then claims a private name on the same multiplexed host -> 201 Created.
 	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.14", `{"name":"blog","note":"Publicly named"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("named-srv claim: status=%d want 201 body=%s", rec.Code, rec.Body.String())
 	}
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.14", `{"private":true}`, jsonHdr)
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("named-srv private claim: status=%d want 409 body=%s", rec.Code, rec.Body.String())
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.14", `{"private":true,"note":"Named server private app"}`, jsonHdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("named-srv private claim: status=%d want 201 body=%s", rec.Code, rec.Body.String())
+	}
+	var resp4Priv struct {
+		Name    string `json:"name"`
+		Private bool   `json:"private"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp4Priv); err != nil {
+		t.Fatal(err)
+	}
+	if !resp4Priv.Private || resp4Priv.Name == "blog."+e.svc.Zone() {
+		t.Fatalf("unexpected named-srv private claim response: %+v", resp4Priv)
 	}
 
 	// Headless managing server (100.64.0.13) reads GET /api/directory without a browser
@@ -123,10 +140,16 @@ func TestPrivateNameHTTPFlowRetryAndPermanentRetirement(t *testing.T) {
 		byName[d.Name] = d
 	}
 	if d, ok := byName[resp1.Name]; !ok || !d.Private || d.Note != "Cooler 1 - Final" || d.Member != "alice" {
-		t.Fatalf("unexpected directory entry for server1: %+v (ok=%v)", d, ok)
+		t.Fatalf("unexpected directory entry for server1 first name: %+v (ok=%v)", d, ok)
+	}
+	if d, ok := byName[resp1Second.Name]; !ok || !d.Private || d.Note != "Cooler 1 - Second Share" || d.Member != "alice" {
+		t.Fatalf("unexpected directory entry for server1 second name: %+v (ok=%v)", d, ok)
 	}
 	if d, ok := byName["blog."+e.svc.Zone()]; !ok || d.Private {
 		t.Fatalf("unexpected directory entry for named blog: %+v (ok=%v)", d, ok)
+	}
+	if d, ok := byName[resp4Priv.Name]; !ok || !d.Private || d.Note != "Named server private app" {
+		t.Fatalf("unexpected directory entry for named-srv private share: %+v (ok=%v)", d, ok)
 	}
 
 	// Releasing a private name permanently retires it (never recycled),
@@ -150,10 +173,10 @@ func TestPrivateNameHTTPFlowRetryAndPermanentRetirement(t *testing.T) {
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("reclaim retired private label: status=%d want 409 body=%s", rec.Code, rec.Body.String())
 	}
-	// Active quota should count only cooler-2 + blog = 2 (retired label1 freed).
+	// Active quota should count cooler-1 second share + cooler-2 + blog + named-srv private = 4 (retired label1 freed).
 	alice, _ := e.st.MemberByHandle("alice")
-	if cnt, err := e.st.CountMemberNames(alice.ID); err != nil || cnt != 2 {
-		t.Fatalf("CountMemberNames = %d (err=%v), want 2", cnt, err)
+	if cnt, err := e.st.CountMemberNames(alice.ID); err != nil || cnt != 4 {
+		t.Fatalf("CountMemberNames = %d (err=%v), want 4", cnt, err)
 	}
 
 	// Non-private claim ordering: another member trying to claim an active or
@@ -186,7 +209,7 @@ func TestPrivateNameCollisionRetryAndExhaustion(t *testing.T) {
 	actor := registrar.Actor{Member: alice}
 
 	// Pre-populate one active and one retired label.
-	if _, err := e.svc.Claim(actor, "alice", "aaaaaaaaaaaa", srv1.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(actor, "alice", "aaaaaaaaaaaa", srv1.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.st.UpsertNameWithPrivate("bbbbbbbbbbbb", alice.ID, &srv1.ID, "", true); err != nil {
@@ -204,7 +227,7 @@ func TestPrivateNameCollisionRetryAndExhaustion(t *testing.T) {
 		idx++
 		return out, nil
 	})
-	fqdn, err := e.svc.ServerClaimPrivate(actor, srv2, nil)
+	fqdn, _, err := e.svc.ServerClaimPrivate(actor, srv2, nil)
 	if err != nil {
 		t.Fatalf("expected retry to succeed on 4th candidate, got err=%v", err)
 	}
@@ -219,7 +242,7 @@ func TestPrivateNameCollisionRetryAndExhaustion(t *testing.T) {
 		attempts++
 		return "aaaaaaaaaaaa", nil
 	})
-	_, err = e.svc.ServerClaimPrivate(actor, srv3, nil)
+	_, _, err = e.svc.ServerClaimPrivate(actor, srv3, nil)
 	if err == nil {
 		t.Fatalf("expected error when all 8 attempts collide")
 	}

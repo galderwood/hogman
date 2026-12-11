@@ -3,12 +3,14 @@ package hostd
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"tailscale.com/client/tailscale/apitype"
@@ -37,6 +39,150 @@ type ConsoleCaller struct {
 
 type consoleCallerCtxKey struct{}
 type consoleConnCloserCtxKey struct{}
+type connPeerPinCtxKey struct{}
+
+// connPeerPin holds a per-connection lazy WireGuard peer pin resolved once per
+// TCP connection inside the per-connection goroutine (during TLS handshake via
+// WrapTLSConfigWithPeerPin, or lazily on first request in direct httptest runs)
+// so ConsoleConnContext never blocks http.Server's accept loop.
+type connPeerPin struct {
+	remoteAddr      string
+	missingConnAddr bool
+	verifier        share.PenLockVerifier
+	lookup          PeerLookupFunc
+
+	once   sync.Once
+	active bool
+	pub    [penlock.PubKeySize]byte
+	err    error
+}
+
+func withConnPeerPin(ctx context.Context, pin *connPeerPin) context.Context {
+	if pin == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, connPeerPinCtxKey{}, pin)
+}
+
+func connPeerPinFromContext(ctx context.Context) *connPeerPin {
+	if ctx == nil {
+		return nil
+	}
+	p, _ := ctx.Value(connPeerPinCtxKey{}).(*connPeerPin)
+	return p
+}
+
+func (p *connPeerPin) ensurePinned(ctx context.Context, fallbackRemoteAddr string, fallbackVerifier share.PenLockVerifier, fallbackLookup PeerLookupFunc) {
+	if p == nil {
+		return
+	}
+	p.once.Do(func() {
+		v := p.verifier
+		if v == nil {
+			v = fallbackVerifier
+		}
+		if v == nil || !v.IsLocked() {
+			return
+		}
+		p.active = true
+		if err := checkLockPinViolation(v); err != nil {
+			p.err = err
+			return
+		}
+		if p.missingConnAddr {
+			p.err = errors.New("hostd: missing remote connection address")
+			return
+		}
+		remoteAddr := p.remoteAddr
+		if remoteAddr == "" {
+			remoteAddr = fallbackRemoteAddr
+		}
+		if remoteAddr == "" {
+			p.err = errors.New("hostd: missing remote connection address")
+			return
+		}
+		remoteIP, err := parseRemoteIP(remoteAddr)
+		if err != nil {
+			p.err = err
+			return
+		}
+		lookup := p.lookup
+		if lookup == nil {
+			lookup = fallbackLookup
+		}
+		if lookup == nil {
+			p.err = errors.New("hostd: peer lookup unavailable")
+			return
+		}
+
+		qctx, cancel := context.WithTimeout(ctx, consolePeerLookupTimeout)
+		st, who, err := lookup(qctx, remoteAddr)
+		cancel()
+		if err != nil {
+			p.err = err
+			return
+		}
+		nodePub, err := verifyPeerNetmapAndWhoIs(st, who, remoteIP, v.CoreNodePubKey())
+		if err != nil {
+			p.err = err
+			return
+		}
+		p.pub = nodePub
+	})
+}
+
+func (p *connPeerPin) applyToRequestContext(ctx context.Context, fallbackRemoteAddr string) context.Context {
+	if p == nil {
+		return ctx
+	}
+	if share.PinnedPeerError(ctx) != nil {
+		return ctx
+	}
+	if _, ok := share.PinnedPeerNodeKey(ctx); ok {
+		return ctx
+	}
+	p.ensurePinned(ctx, fallbackRemoteAddr, nil, nil)
+	if !p.active {
+		return ctx
+	}
+	if p.err != nil {
+		return share.WithPinnedPeerError(ctx, p.err)
+	}
+	return share.WithPinnedPeerNodeKey(ctx, p.pub)
+}
+
+// WrapTLSConfigWithPeerPin clones tlsCfg and wraps GetCertificate so each
+// accepted connection's one-time Status+WhoIs WireGuard peer pin executes
+// inside that connection's goroutine during the TLS handshake (after SNI
+// lookup and before any HTTP request bytes are processed), keeping
+// http.Server's accept loop completely non-blocking.
+func WrapTLSConfigWithPeerPin(tlsCfg *tls.Config, verifier share.PenLockVerifier, lookup PeerLookupFunc) *tls.Config {
+	if tlsCfg == nil {
+		return nil
+	}
+	cloned := tlsCfg.Clone()
+	baseGetCert := cloned.GetCertificate
+	if baseGetCert == nil {
+		return cloned
+	}
+	cloned.GetCertificate = func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		cert, err := baseGetCert(chi)
+		if err != nil {
+			return nil, err
+		}
+		if chi != nil {
+			if pin := connPeerPinFromContext(chi.Context()); pin != nil {
+				var fallbackAddr string
+				if chi.Conn != nil && chi.Conn.RemoteAddr() != nil {
+					fallbackAddr = chi.Conn.RemoteAddr().String()
+				}
+				pin.ensurePinned(chi.Context(), fallbackAddr, verifier, lookup)
+			}
+		}
+		return cert, nil
+	}
+	return cloned
+}
 
 // ConsoleCallerFromContext extracts the verified ConsoleCaller attached by
 // WrapConsoleAuth. Returns (nil, false) if missing.
@@ -109,12 +255,16 @@ func checkLockPinViolation(v share.PenLockVerifier) error {
 }
 
 // ConsoleAuthConfig configures Option A stateless per-request Pen Lock
-// authentication for the remote machine console.
+// authentication, fail-closed CSRF enforcement, and post-auth console
+// concurrency gating for the remote machine console.
 type ConsoleAuthConfig struct {
-	OwnerMemberUID string
-	Verifier       share.PenLockVerifier
-	Lookup         PeerLookupFunc
-	Now            func() time.Time
+	OwnerMemberUID        string
+	ConsoleFQDN           string
+	Verifier              share.PenLockVerifier
+	Lookup                PeerLookupFunc
+	Now                   func() time.Time
+	ConsoleSem            chan struct{}
+	ConsoleAcquireTimeout time.Duration
 }
 
 func parseRemoteIP(remoteAddr string) (netip.Addr, error) {
@@ -218,51 +368,36 @@ func verifyPeerNetmapAndWhoIs(st *ipnstate.Status, who *apitype.WhoIsResponse, r
 	return nodePub, nil
 }
 
-// ConsoleConnContext returns an http.Server.ConnContext hook that runs on TCP
-// accept BEFORE the TLS handshake.
+// ConsoleConnContext returns a non-blocking http.Server.ConnContext hook that
+// runs on TCP accept BEFORE the TLS handshake without performing any network
+// or LocalClient RPC calls inside http.Server's accept loop.
 //
-// When Pen Lock is locked, it cross-checks the live netmap Status and WhoIs to
-// pin the delivering peer's unique WireGuard NodePublic key (via
-// share.WithPinnedPeerNodeKey) or a fail-closed error (via
-// share.WithPinnedPeerError), making the hook interoperable with both
-// WrapConsoleAuth and Pen Lock-protected share routes on the same multiplexed
-// listener. When Pen Lock is unlocked, it records only a connection closer so
-// unlocked shares remain unaffected while WrapConsoleAuth still fails closed
-// with 403 Forbidden.
+// It records the connection closer (for both WrapConsoleAuth and Pen Lock share
+// routes) and attaches a lazy per-connection peer pin holder resolved once per
+// connection inside that connection's own goroutine during the TLS handshake
+// (via WrapTLSConfigWithPeerPin) or lazily on first request in direct httptest
+// invocations.
 func ConsoleConnContext(verifier share.PenLockVerifier, lookup PeerLookupFunc) func(ctx context.Context, c net.Conn) context.Context {
 	return func(ctx context.Context, c net.Conn) context.Context {
+		var closeFn func()
+		var remoteAddr string
+		missingAddr := true
 		if c != nil {
-			ctx = withConsoleConnCloser(ctx, func() { _ = c.Close() })
+			closeFn = func() { _ = c.Close() }
+			ctx = withConsoleConnCloser(ctx, closeFn)
+			ctx = share.WithPinnedPeerCloser(ctx, closeFn)
+			if c.RemoteAddr() != nil {
+				remoteAddr = c.RemoteAddr().String()
+				missingAddr = false
+			}
 		}
-		if verifier == nil || !verifier.IsLocked() {
-			return ctx
+		pin := &connPeerPin{
+			remoteAddr:      remoteAddr,
+			missingConnAddr: missingAddr,
+			verifier:        verifier,
+			lookup:          lookup,
 		}
-		if err := checkLockPinViolation(verifier); err != nil {
-			return share.WithPinnedPeerError(ctx, err)
-		}
-		if c == nil || c.RemoteAddr() == nil {
-			return share.WithPinnedPeerError(ctx, errors.New("hostd: missing remote connection address"))
-		}
-		remoteAddr := c.RemoteAddr().String()
-		remoteIP, err := parseRemoteIP(remoteAddr)
-		if err != nil {
-			return share.WithPinnedPeerError(ctx, err)
-		}
-		if lookup == nil {
-			return share.WithPinnedPeerError(ctx, errors.New("hostd: peer lookup unavailable"))
-		}
-
-		qctx, cancel := context.WithTimeout(ctx, consolePeerLookupTimeout)
-		st, who, err := lookup(qctx, remoteAddr)
-		cancel()
-		if err != nil {
-			return share.WithPinnedPeerError(ctx, err)
-		}
-		nodePub, err := verifyPeerNetmapAndWhoIs(st, who, remoteIP, verifier.CoreNodePubKey())
-		if err != nil {
-			return share.WithPinnedPeerError(ctx, err)
-		}
-		return share.WithPinnedPeerNodeKey(ctx, nodePub)
+		return withConnPeerPin(ctx, pin)
 	}
 }
 
@@ -283,17 +418,78 @@ func rejectConsoleAuth(w http.ResponseWriter, r *http.Request, status int, msg s
 	closeConsoleConn(r.Context())
 }
 
+// checkConsoleCSRF enforces the fail-closed Fetch Metadata + Origin + custom
+// header CSRF contract for the remote machine console:
+//   - Top-level document navigation ONLY (GET/HEAD / with Sec-Fetch-Mode: navigate
+//     and Sec-Fetch-Dest: document): requires Sec-Fetch-Site in
+//     {same-origin, same-site, none}.
+//   - All other requests (API calls, static assets, WebSockets, non-GET/HEAD):
+//     strictly requires Sec-Fetch-Site == same-origin.
+//   - All non-GET/HEAD requests ALSO require exact Origin == expectedOrigin and
+//     exact X-Console-CSRF: 1.
+func checkConsoleCSRF(r *http.Request, expectedOrigin string) bool {
+	if r == nil {
+		return false
+	}
+	sites := r.Header.Values("Sec-Fetch-Site")
+	if len(sites) != 1 {
+		return false
+	}
+	secFetchSite := strings.TrimSpace(sites[0])
+	if secFetchSite == "" {
+		return false
+	}
+
+	isTopLevelNav := false
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL != nil && r.URL.Path == "/" {
+		modes := r.Header.Values("Sec-Fetch-Mode")
+		dests := r.Header.Values("Sec-Fetch-Dest")
+		if len(modes) == 1 && len(dests) == 1 &&
+			strings.EqualFold(strings.TrimSpace(modes[0]), "navigate") &&
+			strings.EqualFold(strings.TrimSpace(dests[0]), "document") {
+			isTopLevelNav = true
+		}
+	}
+
+	if isTopLevelNav {
+		switch strings.ToLower(secFetchSite) {
+		case "same-origin", "same-site", "none":
+			return true
+		default:
+			return false
+		}
+	}
+
+	if !strings.EqualFold(secFetchSite, "same-origin") {
+		return false
+	}
+
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		origins := r.Header.Values("Origin")
+		if len(origins) != 1 || origins[0] != expectedOrigin {
+			return false
+		}
+		csrfVals := r.Header.Values("X-Console-CSRF")
+		if len(csrfVals) != 1 || csrfVals[0] != "1" {
+			return false
+		}
+	}
+	return true
+}
+
 // WrapConsoleAuth wraps inner with Option A stateless per-request Pen Lock
-// authentication for the remote machine console.
+// authentication, fail-closed CSRF enforcement, and post-auth console
+// concurrency slot acquisition for the remote machine console.
 //
 // Fail-closed requirements enforced on every request:
 //   - Zero session cookies, zero allowlists, zero reading X-Hogman-* headers.
+//   - Strict Fetch Metadata + Origin + X-Console-CSRF: 1 CSRF gate.
 //   - Pen Lock must be locked with no latched LockPinViolation.
-//   - Pre-TLS WireGuard NodePublic pin from ConsoleConnContext must exist, have
-//     no error, and match live Status + WhoIs on the request.
+//   - Pre-TLS WireGuard NodePublic pin from ConsoleConnContext/TLS handshake
+//     must exist, have no error, and match live Status + WhoIs on the request.
 //   - Caller must verify via Pen Lock as KindPersonal with exact immutable
 //     MemberID == cfg.OwnerMemberUID (any other member, even a pen Owner/Admin,
-//     is rejected with 403 Forbidden).
+//     is rejected with 403 Forbidden before acquiring ConsoleSem).
 //   - Active RevocationLog gap returns 503 Service Unavailable; all other auth
 //     failures return 403 Forbidden and close the connection.
 func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, error) {
@@ -303,6 +499,10 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 	if err := penlock.ValidateUUIDv7(cfg.OwnerMemberUID); err != nil {
 		return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
 	}
+	normConsoleFQDN, err := normalizeStrictHostname(cfg.ConsoleFQDN)
+	if err != nil {
+		return nil, fmt.Errorf("hostd: invalid ConsoleFQDN: %w", err)
+	}
 	if cfg.Verifier == nil {
 		return nil, errors.New("hostd: nil PenLockVerifier")
 	}
@@ -310,29 +510,49 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 		return nil, errors.New("hostd: nil PeerLookupFunc")
 	}
 
+	expectedOrigin := "https://" + normConsoleFQDN
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	semTimeout := cfg.ConsoleAcquireTimeout
+	if semTimeout == 0 {
+		semTimeout = DefaultConsoleAcquireTimeout
+	} else if semTimeout < 0 {
+		semTimeout = 0
+	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 1. Strip inbound X-Hogman-* headers/trailers unconditionally.
+		// 1. Strip all inbound X-Hogman-* headers and trailers unconditionally.
 		share.StripHogmanHeaders(r.Header)
 		share.StripHogmanHeaders(r.Trailer)
 
-		// 2. Option A: remote machine console strictly requires Pen Lock.
+		// 2. Fail-closed CSRF gate (runs before peer lookups and before ConsoleSem).
+		if !checkConsoleCSRF(r, expectedOrigin) {
+			writeRouterError(w, http.StatusForbidden, "", "forbidden\n")
+			return
+		}
+
+		// 3. Option A: remote machine console strictly requires Pen Lock.
 		if !cfg.Verifier.IsLocked() {
 			rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
 			return
 		}
 
-		// 3. Fail closed on any latched lock-pin violation.
+		// 4. Fail closed on any latched lock-pin violation.
 		if checkLockPinViolation(cfg.Verifier) != nil {
 			rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
 			return
 		}
 
-		// 4. Parse remote IP and run live Status + WhoIs lookup.
+		// 5. Resolve lazy per-connection peer pin if not already materialized on ctx
+		// (materialized during TLS handshake on live listeners, or lazily in direct
+		// httptest calls) BEFORE running the per-request live lookup.
+		if pin := connPeerPinFromContext(r.Context()); pin != nil {
+			r = r.WithContext(pin.applyToRequestContext(r.Context(), r.RemoteAddr))
+		}
+
+		// 6. Parse remote IP and run live Status + WhoIs lookup.
 		remoteIP, err := parseRemoteIP(r.RemoteAddr)
 		if err != nil {
 			rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
@@ -346,7 +566,7 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 			return
 		}
 
-		// 5 & 7. Enforce unique 1:1 /32 peer key invariant in netmap Status
+		// 7. Enforce unique 1:1 /32 peer key invariant in netmap Status
 		// and cross-check live WhoIs node key, tags, expiry, and AllowedIPs.
 		corePub := cfg.Verifier.CoreNodePubKey()
 		livePub, err := verifyPeerNetmapAndWhoIs(st, who, remoteIP, corePub)
@@ -355,7 +575,7 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 			return
 		}
 
-		// 6. Cross-check against pre-TLS pinned NodePublic from ConsoleConnContext.
+		// 8. Cross-check against pre-TLS pinned NodePublic from ConsoleConnContext.
 		if share.PinnedPeerError(r.Context()) != nil {
 			rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
 			return
@@ -370,7 +590,7 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 			return
 		}
 
-		// 8. Cryptographically verify caller attestation via Pen Lock.
+		// 9. Cryptographically verify caller attestation via Pen Lock.
 		vd, err := cfg.Verifier.VerifyShareCaller(livePub, nowFn().Unix())
 		if err != nil {
 			if errors.Is(err, verify.ErrRevLogGap) {
@@ -381,7 +601,7 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 			return
 		}
 
-		// 9. Option A owner personal-device check (exact UUIDv7 + KindPersonal + pinned pubkey).
+		// 10. Option A owner personal-device check (exact UUIDv7 + KindPersonal + pinned pubkey).
 		if vd.Attestation.Kind != penlock.KindPersonal {
 			rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
 			return
@@ -405,12 +625,23 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 			}
 		}
 
+		// 11. Acquire dedicated console concurrency slot strictly AFTER Owner
+		// Pen Lock authentication succeeds so non-owner pen members can never
+		// saturate the Owner's reserved console pool.
+		if cfg.ConsoleSem != nil {
+			if !acquireSem(r.Context(), cfg.ConsoleSem, semTimeout) {
+				writeRouterError(w, http.StatusServiceUnavailable, "1", "console busy\n")
+				return
+			}
+			defer func() { <-cfg.ConsoleSem }()
+		}
+
 		role := vd.EffectiveRole
 		if role == "" {
 			role = vd.Attestation.Role
 		}
 
-		// 10. Attach verified ConsoleCaller to context and invoke inner handler.
+		// 12. Attach verified ConsoleCaller to context and invoke inner handler.
 		caller := &ConsoleCaller{
 			MemberUID:   vd.Attestation.MemberID,
 			Handle:      vd.Attestation.Handle,

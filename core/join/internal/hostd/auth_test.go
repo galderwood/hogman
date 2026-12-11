@@ -342,19 +342,30 @@ func TestConsoleAuthConfigValidation(t *testing.T) {
 	}
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 
-	if _, err := WrapConsoleAuth(nil, ConsoleAuthConfig{OwnerMemberUID: fx.aliceUID, Verifier: v, Lookup: lookup}); !errors.Is(err, ErrNilHandler) {
+	const consoleHost = "console.demo.pens.example.test"
+
+	if _, err := WrapConsoleAuth(nil, ConsoleAuthConfig{OwnerMemberUID: fx.aliceUID, ConsoleFQDN: consoleHost, Verifier: v, Lookup: lookup}); !errors.Is(err, ErrNilHandler) {
 		t.Fatalf("nil inner err = %v, want ErrNilHandler", err)
 	}
-	if _, err := WrapConsoleAuth(inner, ConsoleAuthConfig{OwnerMemberUID: "", Verifier: v, Lookup: lookup}); err == nil {
+	if _, err := WrapConsoleAuth(inner, ConsoleAuthConfig{OwnerMemberUID: "", ConsoleFQDN: consoleHost, Verifier: v, Lookup: lookup}); err == nil {
 		t.Fatal("expected error for empty OwnerMemberUID")
 	}
-	if _, err := WrapConsoleAuth(inner, ConsoleAuthConfig{OwnerMemberUID: uuid.NewString(), Verifier: v, Lookup: lookup}); err == nil {
+	if _, err := WrapConsoleAuth(inner, ConsoleAuthConfig{OwnerMemberUID: uuid.NewString(), ConsoleFQDN: consoleHost, Verifier: v, Lookup: lookup}); err == nil {
 		t.Fatal("expected error for UUIDv4 OwnerMemberUID")
 	}
-	if _, err := WrapConsoleAuth(inner, ConsoleAuthConfig{OwnerMemberUID: fx.aliceUID, Verifier: nil, Lookup: lookup}); err == nil {
+	if _, err := WrapConsoleAuth(inner, ConsoleAuthConfig{OwnerMemberUID: fx.aliceUID, ConsoleFQDN: "", Verifier: v, Lookup: lookup}); err == nil {
+		t.Fatal("expected error for empty ConsoleFQDN")
+	}
+	if _, err := WrapConsoleAuth(inner, ConsoleAuthConfig{OwnerMemberUID: fx.aliceUID, ConsoleFQDN: "*.demo.pens.example.test", Verifier: v, Lookup: lookup}); err == nil {
+		t.Fatal("expected error for wildcard ConsoleFQDN")
+	}
+	if _, err := WrapConsoleAuth(inner, ConsoleAuthConfig{OwnerMemberUID: fx.aliceUID, ConsoleFQDN: consoleHost + ".", Verifier: v, Lookup: lookup}); err == nil {
+		t.Fatal("expected error for trailing-dot ConsoleFQDN")
+	}
+	if _, err := WrapConsoleAuth(inner, ConsoleAuthConfig{OwnerMemberUID: fx.aliceUID, ConsoleFQDN: consoleHost, Verifier: nil, Lookup: lookup}); err == nil {
 		t.Fatal("expected error for nil Verifier")
 	}
-	if _, err := WrapConsoleAuth(inner, ConsoleAuthConfig{OwnerMemberUID: fx.aliceUID, Verifier: v, Lookup: nil}); err == nil {
+	if _, err := WrapConsoleAuth(inner, ConsoleAuthConfig{OwnerMemberUID: fx.aliceUID, ConsoleFQDN: consoleHost, Verifier: v, Lookup: nil}); err == nil {
 		t.Fatal("expected error for nil Lookup")
 	}
 	var nilCtx context.Context
@@ -387,6 +398,7 @@ func TestConsoleAuthOptionAOwnerDevicesAndAuthorizations(t *testing.T) {
 			_, _ = w.Write([]byte("console-granted"))
 		}), ConsoleAuthConfig{
 			OwnerMemberUID: fx.aliceUID,
+			ConsoleFQDN:    "console." + fx.zone,
 			Verifier:       v,
 			Lookup:         lookup,
 			Now:            nowFn,
@@ -411,6 +423,7 @@ func TestConsoleAuthOptionAOwnerDevicesAndAuthorizations(t *testing.T) {
 		}
 		req := httptest.NewRequest(http.MethodGet, "/api/terminal", nil).WithContext(ctx)
 		req.RemoteAddr = remoteAddr
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
 		req.Header.Set("X-Hogman-Handle", "spoofed-handle")
 		req.Header.Set("X-Hogman-Member", "spoofed-member")
 		req.Header.Set("X-Hogman-Node", "spoofed-node")
@@ -617,6 +630,7 @@ func TestConsoleAuthAdversarialControlSpoofing(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		}), ConsoleAuthConfig{
 			OwnerMemberUID: fx.aliceUID,
+			ConsoleFQDN:    "console." + fx.zone,
 			Verifier:       v,
 			Lookup:         lookup,
 			Now:            nowFn,
@@ -629,6 +643,7 @@ func TestConsoleAuthAdversarialControlSpoofing(t *testing.T) {
 		ctx := ConsoleConnContext(v, lookup)(context.Background(), conn)
 		req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
 		req.RemoteAddr = remoteAddr
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		return rec, conn.closed.Load(), innerHits.Load()
@@ -791,6 +806,7 @@ func TestConsoleAuthRevocationsGapAndLockPinViolation(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		}), ConsoleAuthConfig{
 			OwnerMemberUID: fx.aliceUID,
+			ConsoleFQDN:    "console." + fx.zone,
 			Verifier:       v,
 			Lookup:         lookup,
 			Now:            nowFn,
@@ -802,6 +818,7 @@ func TestConsoleAuthRevocationsGapAndLockPinViolation(t *testing.T) {
 		ctx := ConsoleConnContext(v, lookup)(context.Background(), conn)
 		req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
 		req.RemoteAddr = ip + ":54321"
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		return rec, conn.closed.Load()
@@ -921,6 +938,7 @@ func TestConsoleAuthRevocationsGapAndLockPinViolation(t *testing.T) {
 		})
 		authed, err := WrapConsoleAuth(consoleInner, ConsoleAuthConfig{
 			OwnerMemberUID: fx.aliceUID,
+			ConsoleFQDN:    consoleHost,
 			Verifier:       v,
 			Lookup:         lookup,
 			Now:            nowFn,
@@ -931,7 +949,7 @@ func TestConsoleAuthRevocationsGapAndLockPinViolation(t *testing.T) {
 
 		rt := NewRouter(RouterConfig{})
 		defer rt.Close()
-		if err := rt.SetConsoleRoute(consoleHost, authed); err != nil {
+		if err := rt.SetAuthenticatedConsoleRoute(consoleHost, authed); err != nil {
 			t.Fatal(err)
 		}
 
@@ -941,6 +959,7 @@ func TestConsoleAuthRevocationsGapAndLockPinViolation(t *testing.T) {
 		// Valid SNI == Host -> 200 OK, no Set-Cookie.
 		reqOK := makeTLSRequest(http.MethodGet, "/", consoleHost+":443", consoleHost).WithContext(ctx)
 		reqOK.RemoteAddr = "100.64.0.10:54321"
+		reqOK.Header.Set("Sec-Fetch-Site", "same-origin")
 		recOK := httptest.NewRecorder()
 		rt.ServeHTTP(recOK, reqOK)
 		if recOK.Code != http.StatusOK || recOK.Body.String() != "hello-alice" {
@@ -953,10 +972,314 @@ func TestConsoleAuthRevocationsGapAndLockPinViolation(t *testing.T) {
 		// Cross-host SNI mismatch -> 421 Misdirected Request before auth.
 		reqBadSNI := makeTLSRequest(http.MethodGet, "/", consoleHost, "app1.demo.pens.example.test").WithContext(ctx)
 		reqBadSNI.RemoteAddr = "100.64.0.10:54321"
+		reqBadSNI.Header.Set("Sec-Fetch-Site", "same-origin")
 		recBadSNI := httptest.NewRecorder()
 		rt.ServeHTTP(recBadSNI, reqBadSNI)
 		if recBadSNI.Code != http.StatusMisdirectedRequest {
 			t.Fatalf("e2e cross-host SNI: %d, want 421", recBadSNI.Code)
 		}
 	})
+}
+
+func TestConsoleAuthFailClosedCSRFGate(t *testing.T) {
+	t.Parallel()
+
+	fx := newConsoleAuthFixture(t)
+	nowFn := func() time.Time { return time.Unix(fx.now, 0) }
+	v := fx.verifier(true, fx.rev)
+	st, who := fx.peerStatusAndWhoIs(fx.aliceLaptopKey, "100.64.0.10", "alice@", nil)
+	lookup := func(context.Context, string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+		return st, who, nil
+	}
+
+	const consoleHost = "console.alice.demo.pens.example.test"
+	const wantOrigin = "https://" + consoleHost
+
+	var innerHits atomic.Int32
+	var lastHeaders http.Header
+	h, err := WrapConsoleAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		innerHits.Add(1)
+		lastHeaders = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}), ConsoleAuthConfig{
+		OwnerMemberUID: fx.aliceUID,
+		ConsoleFQDN:    consoleHost,
+		Verifier:       v,
+		Lookup:         lookup,
+		Now:            nowFn,
+	})
+	if err != nil {
+		t.Fatalf("WrapConsoleAuth: %v", err)
+	}
+
+	rt := NewRouter(RouterConfig{})
+	defer rt.Close()
+	if err := rt.SetAuthenticatedConsoleRoute(consoleHost, h); err != nil {
+		t.Fatalf("SetAuthenticatedConsoleRoute: %v", err)
+	}
+
+	send := func(method, path string, hdrs map[string]string) *httptest.ResponseRecorder {
+		conn := &stubRemoteConn{remote: &net.TCPAddr{IP: net.ParseIP("100.64.0.10"), Port: 54321}}
+		ctx := ConsoleConnContext(v, lookup)(context.Background(), conn)
+		req := makeTLSRequest(method, path, consoleHost, consoleHost).WithContext(ctx)
+		req.RemoteAddr = "100.64.0.10:54321"
+		for k, val := range hdrs {
+			req.Header.Set(k, val)
+		}
+		rec := httptest.NewRecorder()
+		rt.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rejectCases := []struct {
+		name   string
+		method string
+		path   string
+		hdrs   map[string]string
+	}{
+		{
+			name:   "post_cross_site",
+			method: http.MethodPost,
+			path:   "/api/shares",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "cross-site",
+				"Origin":         wantOrigin,
+				"X-Console-CSRF": "1",
+			},
+		},
+		{
+			name:   "post_same_site_sibling_share",
+			method: http.MethodPost,
+			path:   "/api/shares",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "same-site",
+				"Origin":         wantOrigin,
+				"X-Console-CSRF": "1",
+			},
+		},
+		{
+			name:   "post_missing_sec_fetch_site",
+			method: http.MethodPost,
+			path:   "/api/shares",
+			hdrs: map[string]string{
+				"Origin":         wantOrigin,
+				"X-Console-CSRF": "1",
+			},
+		},
+		{
+			name:   "post_missing_origin",
+			method: http.MethodPost,
+			path:   "/api/shares",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"X-Console-CSRF": "1",
+			},
+		},
+		{
+			name:   "post_wrong_origin_sibling",
+			method: http.MethodPost,
+			path:   "/api/shares",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         "https://evil." + fx.zone,
+				"X-Console-CSRF": "1",
+			},
+		},
+		{
+			name:   "post_wrong_origin_http_scheme",
+			method: http.MethodPost,
+			path:   "/api/shares",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         "http://" + consoleHost,
+				"X-Console-CSRF": "1",
+			},
+		},
+		{
+			name:   "post_missing_csrf_header",
+			method: http.MethodPost,
+			path:   "/api/shares",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         wantOrigin,
+			},
+		},
+		{
+			name:   "post_wrong_csrf_header_value",
+			method: http.MethodPost,
+			path:   "/api/shares",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         wantOrigin,
+				"X-Console-CSRF": "true",
+			},
+		},
+		{
+			name:   "post_legacy_hogman_csrf_header_stripped_and_rejected",
+			method: http.MethodPost,
+			path:   "/api/shares",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         wantOrigin,
+				"X-Hogman-CSRF":  "1",
+			},
+		},
+		{
+			name:   "delete_missing_csrf",
+			method: http.MethodDelete,
+			path:   "/api/shares/app1",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         wantOrigin,
+			},
+		},
+		{
+			name:   "get_api_same_site_rejected",
+			method: http.MethodGet,
+			path:   "/api/overview",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "same-site",
+			},
+		},
+		{
+			name:   "get_api_none_rejected",
+			method: http.MethodGet,
+			path:   "/api/overview",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "none",
+			},
+		},
+		{
+			name:   "get_api_missing_sec_fetch_site_rejected",
+			method: http.MethodGet,
+			path:   "/api/overview",
+			hdrs:   map[string]string{},
+		},
+		{
+			name:   "get_static_asset_same_site_rejected",
+			method: http.MethodGet,
+			path:   "/app.js",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "same-site",
+			},
+		},
+		{
+			name:   "get_root_cross_site_navigate_rejected",
+			method: http.MethodGet,
+			path:   "/",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "cross-site",
+				"Sec-Fetch-Mode": "navigate",
+				"Sec-Fetch-Dest": "document",
+			},
+		},
+		{
+			name:   "get_root_same_site_non_navigate_rejected",
+			method: http.MethodGet,
+			path:   "/",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "same-site",
+				"Sec-Fetch-Mode": "cors",
+				"Sec-Fetch-Dest": "empty",
+			},
+		},
+		{
+			name:   "get_root_missing_sec_fetch_site_rejected",
+			method: http.MethodGet,
+			path:   "/",
+			hdrs: map[string]string{
+				"Sec-Fetch-Mode": "navigate",
+				"Sec-Fetch-Dest": "document",
+			},
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			before := innerHits.Load()
+			rec := send(tc.method, tc.path, tc.hdrs)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s: status=%d, want 403", tc.name, rec.Code)
+			}
+			if rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+				t.Fatalf("%s: missing hardened headers: %v", tc.name, rec.Header())
+			}
+			if innerHits.Load() != before {
+				t.Fatalf("%s: inner handler was invoked on rejected CSRF request", tc.name)
+			}
+		})
+	}
+
+	allowCases := []struct {
+		name   string
+		method string
+		path   string
+		hdrs   map[string]string
+	}{
+		{
+			name:   "get_root_navigate_same_site_from_home_portal",
+			method: http.MethodGet,
+			path:   "/",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "same-site",
+				"Sec-Fetch-Mode": "navigate",
+				"Sec-Fetch-Dest": "document",
+			},
+		},
+		{
+			name:   "get_root_navigate_none_direct_url",
+			method: http.MethodGet,
+			path:   "/",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "none",
+				"Sec-Fetch-Mode": "navigate",
+				"Sec-Fetch-Dest": "document",
+			},
+		},
+		{
+			name:   "head_root_navigate_same_origin",
+			method: http.MethodHead,
+			path:   "/",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Sec-Fetch-Mode": "navigate",
+				"Sec-Fetch-Dest": "document",
+			},
+		},
+		{
+			name:   "get_api_same_origin",
+			method: http.MethodGet,
+			path:   "/api/overview",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+			},
+		},
+		{
+			name:   "post_api_valid_csrf_and_strips_all_hogman_headers",
+			method: http.MethodPost,
+			path:   "/api/shares",
+			hdrs: map[string]string{
+				"Sec-Fetch-Site":  "same-origin",
+				"Origin":          wantOrigin,
+				"X-Console-CSRF":  "1",
+				"X-Hogman-Handle": "spoofed",
+				"X-Hogman-CSRF":   "1",
+			},
+		},
+	}
+
+	for _, tc := range allowCases {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			lastHeaders = nil
+			rec := send(tc.method, tc.path, tc.hdrs)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: status=%d, want 200", tc.name, rec.Code)
+			}
+			for k := range lastHeaders {
+				if share.IsHogmanHeaderName(k) {
+					t.Fatalf("%s: X-Hogman-* header %q was not unconditionally stripped", tc.name, k)
+				}
+			}
+		})
+	}
 }

@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -131,6 +133,7 @@ func TestAdversarialLiveDaemonSNIHostMismatchAndH2Coalescing(t *testing.T) {
 
 			// Step 1: Legitimate console request establishes the connection.
 			reqOK, _ := http.NewRequest(http.MethodGet, "https://"+consoleFQDN+"/status", nil)
+			reqOK.Header.Set("Sec-Fetch-Site", "same-origin")
 			respOK, err := client.Do(reqOK)
 			if err != nil {
 				t.Fatalf("legit console request failed: %v", err)
@@ -242,7 +245,7 @@ func TestAdversarialLiveDaemonAllowedIPsAndMidConnectionIPSwapSpoofing(t *testin
 
 	sendHTTP11 := func(t *testing.T, conn *tls.Conn, br *bufio.Reader, host, path string) *http.Response {
 		t.Helper()
-		rawReq := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n", path, host)
+		rawReq := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nSec-Fetch-Site: same-origin\r\nConnection: keep-alive\r\n\r\n", path, host)
 		if _, err := conn.Write([]byte(rawReq)); err != nil {
 			t.Fatalf("conn.Write(%s): %v", path, err)
 		}
@@ -990,4 +993,486 @@ func TestAdversarialRedTeamM1ZeroDualConsoleWindowAndRollbackRestore(t *testing.
 		}
 	}
 	_ = sumAlpha
+}
+
+// pipeMeshListener is an in-memory net.Listener that stamps every dialed
+// connection with an exact caller mesh IP without OS port races, enabling
+// deterministic concurrent multi-peer TLS/HTTP tests under -race.
+type pipeMeshListener struct {
+	acceptCh  chan net.Conn
+	closedCh  chan struct{}
+	closeOnce sync.Once
+	nextPort  atomic.Int32
+}
+
+func newPipeMeshListener() *pipeMeshListener {
+	l := &pipeMeshListener{
+		acceptCh: make(chan net.Conn, 128),
+		closedCh: make(chan struct{}),
+	}
+	l.nextPort.Store(40000)
+	return l
+}
+
+func (l *pipeMeshListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.acceptCh:
+		return c, nil
+	case <-l.closedCh:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeMeshListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closedCh) })
+	return nil
+}
+
+func (l *pipeMeshListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.ParseIP("100.64.0.99"), Port: 443}
+}
+
+func (l *pipeMeshListener) dialFromMeshIP(ctx context.Context, meshIP string) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	port := int(l.nextPort.Add(1))
+	wrapped := &meshRemoteConn{
+		Conn:   c2,
+		remote: &net.TCPAddr{IP: net.ParseIP(meshIP), Port: port},
+	}
+	select {
+	case l.acceptCh <- wrapped:
+		return c1, nil
+	case <-l.closedCh:
+		_ = c1.Close()
+		_ = c2.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		_ = c1.Close()
+		_ = c2.Close()
+		return nil, ctx.Err()
+	}
+}
+
+// multiPeerFakePenRuntime wraps fakePenRuntime with a pipeMeshListener so
+// multiple distinct mesh peer IPs can dial concurrently against the live
+// Daemon TLS listener with zero port-mapping races.
+type multiPeerFakePenRuntime struct {
+	*fakePenRuntime
+	pipeLn     *pipeMeshListener
+	maxPerPeer int
+}
+
+func (r *multiPeerFakePenRuntime) ListenTLS(tlsCfg *tls.Config) (net.Listener, error) {
+	r.pipeLn = newPipeMeshListener()
+	return tls.NewListener(NewPeerConnLimitListener(r.pipeLn, r.maxPerPeer), tlsCfg), nil
+}
+
+func (r *multiPeerFakePenRuntime) Close() error {
+	if r.pipeLn != nil {
+		_ = r.pipeLn.Close()
+	}
+	return r.fakePenRuntime.Close()
+}
+
+func TestAdversarialPR32PostAuthConsoleSemNonOwnerFloodCannotStarveOwner(t *testing.T) {
+	t.Parallel()
+
+	const zone = "pr32-sem.pens.example.test"
+	ca := newTestCA(t)
+	fx := newZoneFixture(t, zone)
+	baseRT := newFakePenRuntime(t, zone, fx, true)
+	rt := &multiPeerFakePenRuntime{
+		fakePenRuntime: baseRT,
+		maxPerPeer:     DefaultMaxConnsPerPeerIP,
+	}
+
+	stAlice, whoAlice := fx.peerStatusAndWhoIs(fx.aliceLaptopKey, "100.64.0.10", "alice@", nil)
+	stBob, whoBob := fx.peerStatusAndWhoIs(fx.bobKey, "100.64.0.20", "bob@", nil)
+
+	// Make Bob's lookup noticeably slow (120ms) so 32 concurrent Bob requests
+	// stay in flight inside WrapConsoleAuth simultaneously — far exceeding the
+	// 2-slot consoleSem — while Owner Alice resolves immediately.
+	bobInLookup := make(chan struct{}, 64)
+	rt.setPeerLookup(func(ctx context.Context, remoteAddr string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+		if strings.HasPrefix(remoteAddr, "100.64.0.20:") {
+			select {
+			case bobInLookup <- struct{}{}:
+			default:
+			}
+			t := time.NewTimer(120 * time.Millisecond)
+			defer t.Stop()
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+			return stBob, whoBob, nil
+		}
+		return stAlice, whoAlice, nil
+	})
+
+	var ownerHits, nonOwnerHits atomic.Int32
+	base := state.HostsBaseIn(t.TempDir())
+	d, err := NewDaemon(DaemonConfig{
+		HostsBase: base,
+		ConsoleHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, ok := ConsoleCallerFromContext(r.Context())
+			if !ok || c.MemberUID != fx.aliceUID {
+				nonOwnerHits.Add(1)
+				http.Error(w, "unexpected caller", http.StatusInternalServerError)
+				return
+			}
+			ownerHits.Add(1)
+			_, _ = io.WriteString(w, "owner-console-ok")
+		}),
+		RouterCfg: RouterConfig{
+			MaxConcurrentConsole:  2,
+			ConsoleAcquireTimeout: 150 * time.Millisecond,
+		},
+		Now: func() time.Time { return time.Unix(fx.now, 0) },
+		OpenPenRuntime: func(_ context.Context, _ PenRuntimeOpenParams) (PenRuntime, error) {
+			return rt, nil
+		},
+		NewHostCertManager: ca.certFactory(t, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := d.ConnectPen(context.Background(), ConnectRequest{
+		Zone:           zone,
+		LoginServer:    "https://control.example.test",
+		PenLocked:      true,
+		OwnerMemberUID: fx.aliceUID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clientForPeer := func(meshIP string) *http.Client {
+		tr := &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:    ca.pool,
+				ServerName: sum.ConsoleFQDN,
+				MinVersion: tls.VersionTLS12,
+			},
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return rt.pipeLn.dialFromMeshIP(ctx, meshIP)
+			},
+		}
+		return &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	}
+
+	// Launch 32 concurrent non-owner Bob requests flooding the console (16x the 2-slot consoleSem!).
+	const floodCount = 32
+	var bobWG sync.WaitGroup
+	var bob403, bobOther atomic.Int32
+	for range floodCount {
+		bobWG.Add(1)
+		go func() {
+			defer bobWG.Done()
+			cl := clientForPeer("100.64.0.20")
+			defer cl.CloseIdleConnections()
+			req, _ := http.NewRequest(http.MethodGet, "https://"+sum.ConsoleFQDN+"/api/overview", nil)
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			resp, err := cl.Do(req)
+			if err != nil {
+				bobOther.Add(1)
+				return
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusForbidden {
+				bob403.Add(1)
+			} else {
+				bobOther.Add(1)
+			}
+		}()
+	}
+
+	// Wait until multiple Bob requests are actively in flight inside auth.
+	for range 8 {
+		select {
+		case <-bobInLookup:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for non-owner flood to enter auth")
+		}
+	}
+
+	// While 32 non-owner requests are flooding the console, Owner Alice's 8
+	// concurrent requests MUST all succeed 200 OK with zero 503 starvation!
+	var aliceWG sync.WaitGroup
+	var aliceOK atomic.Int32
+	for range 8 {
+		aliceWG.Add(1)
+		go func() {
+			defer aliceWG.Done()
+			cl := clientForPeer("100.64.0.10")
+			defer cl.CloseIdleConnections()
+			req, _ := http.NewRequest(http.MethodGet, "https://"+sum.ConsoleFQDN+"/api/overview", nil)
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			resp, err := cl.Do(req)
+			if err != nil {
+				t.Errorf("owner request failed under non-owner flood: %v", err)
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(body) != "owner-console-ok" {
+				t.Errorf("owner request = %d %q, want 200 owner-console-ok", resp.StatusCode, string(body))
+				return
+			}
+			aliceOK.Add(1)
+		}()
+	}
+	aliceWG.Wait()
+	bobWG.Wait()
+
+	if aliceOK.Load() != 8 {
+		t.Fatalf("Should-Fix #2 regression: owner OK = %d/8 under non-owner flood", aliceOK.Load())
+	}
+	if bob403.Load() != floodCount || bobOther.Load() != 0 {
+		t.Fatalf("expected all %d non-owner flood requests to get 403, got 403=%d other=%d", floodCount, bob403.Load(), bobOther.Load())
+	}
+	if nonOwnerHits.Load() != 0 || ownerHits.Load() != 8 {
+		t.Fatalf("unexpected hits: owner=%d nonOwner=%d", ownerHits.Load(), nonOwnerHits.Load())
+	}
+}
+
+func TestAdversarialPR32NonBlockingConnContextAndPerPeerConnCap(t *testing.T) {
+	t.Parallel()
+
+	// Part 1: Direct check that ConsoleConnContext itself returns in <10ms even
+	// when PeerLookup blocks for 500ms (never stalls http.Server's accept loop).
+	t.Run("conn_context_never_blocks_accept_loop", func(t *testing.T) {
+		fx := newConsoleAuthFixture(t)
+		v := fx.verifier(true, fx.rev)
+		var lookupCalls atomic.Int32
+		blockingLookup := func(ctx context.Context, _ string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+			lookupCalls.Add(1)
+			time.Sleep(500 * time.Millisecond)
+			return nil, nil, errors.New("slow")
+		}
+		conn := &stubRemoteConn{remote: &net.TCPAddr{IP: net.ParseIP("100.64.0.20"), Port: 55555}}
+		start := time.Now()
+		_ = ConsoleConnContext(v, blockingLookup)(context.Background(), conn)
+		elapsed := time.Since(start)
+		if elapsed > 50*time.Millisecond {
+			t.Fatalf("ConsoleConnContext took %v, want non-blocking (<10ms)", elapsed)
+		}
+		if lookupCalls.Load() != 0 {
+			t.Fatalf("ConsoleConnContext invoked PeerLookup %d times inside accept hook, want 0", lookupCalls.Load())
+		}
+	})
+
+	// Part 2: End-to-end live Daemon proof that Peer A stalling 500ms in Lookup
+	// during Peer A's TLS handshake does NOT block Peer B's concurrent handshake/request!
+	t.Run("slow_peer_a_handshake_does_not_block_peer_b", func(t *testing.T) {
+		const zone = "pr32-nonblock.pens.example.test"
+		ca := newTestCA(t)
+		fx := newZoneFixture(t, zone)
+		baseRT := newFakePenRuntime(t, zone, fx, true)
+		rt := &multiPeerFakePenRuntime{
+			fakePenRuntime: baseRT,
+			maxPerPeer:     DefaultMaxConnsPerPeerIP,
+		}
+
+		stAlice, whoAlice := fx.peerStatusAndWhoIs(fx.aliceLaptopKey, "100.64.0.10", "alice@", nil)
+		stBob, whoBob := fx.peerStatusAndWhoIs(fx.bobKey, "100.64.0.20", "bob@", nil)
+
+		peerAEntered := make(chan struct{}, 1)
+		releasePeerA := make(chan struct{})
+		rt.setPeerLookup(func(ctx context.Context, remoteAddr string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+			if strings.HasPrefix(remoteAddr, "100.64.0.20:") {
+				select {
+				case peerAEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releasePeerA:
+				case <-time.After(500 * time.Millisecond):
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				}
+				return stBob, whoBob, nil
+			}
+			return stAlice, whoAlice, nil
+		})
+
+		base := state.HostsBaseIn(t.TempDir())
+		d, err := NewDaemon(DaemonConfig{
+			HostsBase: base,
+			ConsoleHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, "peer-b-fast-ok")
+			}),
+			Now: func() time.Time { return time.Unix(fx.now, 0) },
+			OpenPenRuntime: func(_ context.Context, _ PenRuntimeOpenParams) (PenRuntime, error) {
+				return rt, nil
+			},
+			NewHostCertManager: ca.certFactory(t, nil),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = d.Close() }()
+		if err := d.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		sum, err := d.ConnectPen(context.Background(), ConnectRequest{
+			Zone:           zone,
+			LoginServer:    "https://control.example.test",
+			PenLocked:      true,
+			OwnerMemberUID: fx.aliceUID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Start Peer A (slow 500ms lookup during TLS handshake).
+		peerADone := make(chan struct{})
+		go func() {
+			defer close(peerADone)
+			clA := &http.Client{
+				Transport: &http.Transport{
+					TLSClientConfig: &tls.Config{RootCAs: ca.pool, ServerName: sum.ConsoleFQDN, MinVersion: tls.VersionTLS12},
+					DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+						return rt.pipeLn.dialFromMeshIP(ctx, "100.64.0.20")
+					},
+				},
+				Timeout: 5 * time.Second,
+			}
+			defer clA.CloseIdleConnections()
+			reqA, _ := http.NewRequest(http.MethodGet, "https://"+sum.ConsoleFQDN+"/api/overview", nil)
+			reqA.Header.Set("Sec-Fetch-Site", "same-origin")
+			if respA, err := clA.Do(reqA); err == nil {
+				_, _ = io.ReadAll(respA.Body)
+				_ = respA.Body.Close()
+			}
+		}()
+
+		select {
+		case <-peerAEntered:
+		case <-time.After(2 * time.Second):
+			close(releasePeerA)
+			t.Fatal("timed out waiting for Peer A to enter TLS-handshake lookup")
+		}
+
+		// While Peer A is STILL blocked in Lookup, Peer B (Owner) MUST handshake
+		// and receive 200 OK immediately!
+		startB := time.Now()
+		clB := &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{RootCAs: ca.pool, ServerName: sum.ConsoleFQDN, MinVersion: tls.VersionTLS12},
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return rt.pipeLn.dialFromMeshIP(ctx, "100.64.0.10")
+				},
+			},
+			Timeout: 3 * time.Second,
+		}
+		defer clB.CloseIdleConnections()
+		reqB, _ := http.NewRequest(http.MethodGet, "https://"+sum.ConsoleFQDN+"/api/overview", nil)
+		reqB.Header.Set("Sec-Fetch-Site", "same-origin")
+		respB, err := clB.Do(reqB)
+		elapsedB := time.Since(startB)
+		close(releasePeerA)
+		<-peerADone
+
+		if err != nil {
+			t.Fatalf("Peer B request failed while Peer A stalled: %v", err)
+		}
+		bodyB, _ := io.ReadAll(respB.Body)
+		_ = respB.Body.Close()
+		if respB.StatusCode != http.StatusOK || string(bodyB) != "peer-b-fast-ok" {
+			t.Fatalf("Peer B response = %d %q, want 200 peer-b-fast-ok", respB.StatusCode, string(bodyB))
+		}
+		if elapsedB > 250*time.Millisecond {
+			t.Fatalf("Peer B took %v while Peer A was stalled in Lookup; accept loop was blocked!", elapsedB)
+		}
+	})
+
+	// Part 3: NewPeerConnLimitListener(ln, 2) caps Peer A at 2 concurrent
+	// connections while Peer B connects cleanly, and closing Peer A frees its slot!
+	t.Run("peer_conn_limit_listener_caps_per_ip_and_releases_on_close", func(t *testing.T) {
+		rawLn := newPipeMeshListener()
+		defer rawLn.Close()
+		limited := NewPeerConnLimitListener(rawLn, 2)
+
+		accepted := make(chan net.Conn, 8)
+		acceptDone := make(chan struct{})
+		go func() {
+			defer close(acceptDone)
+			for {
+				c, err := limited.Accept()
+				if err != nil {
+					return
+				}
+				accepted <- c
+			}
+		}()
+
+		ctx := context.Background()
+		// Peer A opens 2 connections -> both accepted!
+		cA1, err := rawLn.dialFromMeshIP(ctx, "100.64.0.20")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sA1 := <-accepted
+
+		cA2, err := rawLn.dialFromMeshIP(ctx, "100.64.0.20")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sA2 := <-accepted
+
+		// Peer A's 3rd concurrent connection MUST be rejected/closed immediately
+		// (NOT delivered to Accept) without blocking Peer B!
+		cA3, err := rawLn.dialFromMeshIP(ctx, "100.64.0.20")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = cA3.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var buf [1]byte
+		if _, err := cA3.Read(buf[:]); err == nil {
+			t.Fatal("expected Peer A's 3rd concurrent connection to be closed by per-peer limit")
+		}
+		_ = cA3.Close()
+
+		// While Peer A holds both slots, Peer B connects and is accepted immediately!
+		cB1, err := rawLn.dialFromMeshIP(ctx, "100.64.0.10")
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case sB1 := <-accepted:
+			_ = sB1.Close()
+			_ = cB1.Close()
+		case <-time.After(2 * time.Second):
+			t.Fatal("Peer B was blocked while Peer A was at connection cap")
+		}
+
+		// Close one of Peer A's server connections -> frees slot -> Peer A's next connection succeeds!
+		_ = sA1.Close()
+		_ = cA1.Close()
+		cA4, err := rawLn.dialFromMeshIP(ctx, "100.64.0.20")
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case sA4 := <-accepted:
+			_ = sA4.Close()
+			_ = cA4.Close()
+		case <-time.After(2 * time.Second):
+			t.Fatal("Peer A could not reconnect after closing an existing connection")
+		}
+
+		_ = sA2.Close()
+		_ = cA2.Close()
+		_ = limited.Close()
+		<-acceptDone
+	})
 }

@@ -31,7 +31,7 @@ type HostConfig struct {
 }
 
 // PenConfig holds one connected pen's non-secret configuration in <base>/<zone>/pen.json.
-// It intentionally never stores auth keys, setup codes, or private signing keys.
+// It intentionally never stores auth keys, setup codes, or Pen Lock / TKA signing keys.
 type PenConfig struct {
 	Version        int         `json:"version"`
 	Zone           string      `json:"zone"`

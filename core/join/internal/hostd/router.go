@@ -48,6 +48,11 @@ const (
 
 	// DefaultMaxHeaderBytes caps request header size on the multiplexed server.
 	DefaultMaxHeaderBytes = 64 << 10
+
+	// DefaultMaxConnsPerPeerIP caps concurrent active TCP connections per remote
+	// peer IP on the multiplexed :443 listener so one rogue peer cannot flood
+	// goroutines or starve other peers or the Owner.
+	DefaultMaxConnsPerPeerIP = 64
 )
 
 var (
@@ -239,11 +244,12 @@ type Router struct {
 	cfg        RouterConfig
 	consoleSem chan struct{}
 
-	mu             sync.RWMutex
-	closed         bool
-	consoleFQDN    string
-	consoleHandler http.Handler
-	shares         map[string]*shareRoute
+	mu                 sync.RWMutex
+	closed             bool
+	consoleFQDN        string
+	consoleHandler     http.Handler
+	consoleAuthManaged bool
+	shares             map[string]*shareRoute
 }
 
 // NewRouter constructs a multiplexed Router with isolated per-share and console
@@ -257,9 +263,38 @@ func NewRouter(cfg RouterConfig) *Router {
 	}
 }
 
+// ConsoleSemaphore returns the Router's reserved console concurrency channel
+// and acquire timeout for passing into WrapConsoleAuth so console slots are
+// acquired strictly AFTER Owner Pen Lock verification passes.
+func (rt *Router) ConsoleSemaphore() (chan struct{}, time.Duration) {
+	if rt == nil {
+		return nil, 0
+	}
+	timeout := rt.cfg.ConsoleAcquireTimeout
+	if timeout == 0 {
+		// Preserve explicit non-blocking fail-fast semantics when RouterConfig
+		// was configured with negative ConsoleAcquireTimeout (normalized to 0).
+		timeout = -1
+	}
+	return rt.consoleSem, timeout
+}
+
 // SetConsoleRoute registers or replaces the remote machine console route under
-// fqdn, rejecting invalid FQDNs, nil handlers, or collisions with active share routes.
+// fqdn, rejecting invalid FQDNs, nil handlers, or collisions with active share
+// routes. Router.ServeHTTP acquires the reserved console semaphore around h.
 func (rt *Router) SetConsoleRoute(fqdn string, h http.Handler) error {
+	return rt.setConsoleRoute(fqdn, h, false)
+}
+
+// SetAuthenticatedConsoleRoute registers a WrapConsoleAuth-wrapped remote
+// console handler that acquires Router.ConsoleSemaphore() strictly AFTER Owner
+// Pen Lock verification succeeds, preventing unauthenticated or non-owner peers
+// from saturating the Owner's reserved console concurrency pool.
+func (rt *Router) SetAuthenticatedConsoleRoute(fqdn string, h http.Handler) error {
+	return rt.setConsoleRoute(fqdn, h, true)
+}
+
+func (rt *Router) setConsoleRoute(fqdn string, h http.Handler, authManaged bool) error {
 	if h == nil {
 		return ErrNilHandler
 	}
@@ -278,6 +313,7 @@ func (rt *Router) SetConsoleRoute(fqdn string, h http.Handler) error {
 	}
 	rt.consoleFQDN = norm
 	rt.consoleHandler = h
+	rt.consoleAuthManaged = authManaged
 	return nil
 }
 
@@ -286,6 +322,7 @@ func (rt *Router) ClearConsoleRoute() {
 	rt.mu.Lock()
 	rt.consoleFQDN = ""
 	rt.consoleHandler = nil
+	rt.consoleAuthManaged = false
 	rt.mu.Unlock()
 }
 
@@ -375,6 +412,7 @@ func (rt *Router) Close() {
 	rt.closed = true
 	rt.consoleFQDN = ""
 	rt.consoleHandler = nil
+	rt.consoleAuthManaged = false
 	toClean := make([]*shareRoute, 0, len(rt.shares))
 	for fqdn, entry := range rt.shares {
 		toClean = append(toClean, entry)
@@ -420,8 +458,9 @@ func writeRouterError(w http.ResponseWriter, status int, retryAfter string, body
 	_, _ = w.Write([]byte(body))
 }
 
-// ServeHTTP enforces inbound X-Hogman-* header stripping, strict SNI == Host
-// verification, and isolated concurrency dispatch between the console and shares.
+// ServeHTTP enforces unconditional inbound X-Hogman-* header/trailer stripping,
+// strict SNI == Host verification, and isolated concurrency dispatch between
+// the console and shares.
 func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	share.StripHogmanHeaders(r.Header)
 	share.StripHogmanHeaders(r.Trailer)
@@ -434,20 +473,31 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	rt.mu.RLock()
 	var consoleHandler http.Handler
+	var consoleAuthManaged bool
 	var sr *shareRoute
 	if fqdn == rt.consoleFQDN && rt.consoleHandler != nil {
 		consoleHandler = rt.consoleHandler
+		consoleAuthManaged = rt.consoleAuthManaged
 	} else {
 		sr = rt.shares[fqdn]
 	}
 	rt.mu.RUnlock()
 
+	// Materialize any lazy per-connection WireGuard peer pin (resolved during
+	// the TLS handshake) onto r.Context() so both console and Pen Lock share
+	// handlers observe the immutable pre-TLS pin.
+	if pin := connPeerPinFromContext(r.Context()); pin != nil {
+		r = r.WithContext(pin.applyToRequestContext(r.Context(), r.RemoteAddr))
+	}
+
 	if consoleHandler != nil {
-		if !acquireSem(r.Context(), rt.consoleSem, rt.cfg.ConsoleAcquireTimeout) {
-			writeRouterError(w, http.StatusServiceUnavailable, "1", "console busy\n")
-			return
+		if !consoleAuthManaged {
+			if !acquireSem(r.Context(), rt.consoleSem, rt.cfg.ConsoleAcquireTimeout) {
+				writeRouterError(w, http.StatusServiceUnavailable, "1", "console busy\n")
+				return
+			}
+			defer func() { <-rt.consoleSem }()
 		}
-		defer func() { <-rt.consoleSem }()
 
 		nw := &noSetCookieResponseWriter{ResponseWriter: w}
 		defer stripSetCookieHeaders(w.Header())
@@ -558,5 +608,87 @@ func NewMultiplexedHTTPServer(handler http.Handler, tlsCfg *tls.Config, connCont
 		ReadHeaderTimeout: DefaultReadHeaderTimeout,
 		IdleTimeout:       DefaultIdleTimeout,
 		MaxHeaderBytes:    DefaultMaxHeaderBytes,
+	}
+}
+
+type peerConnLimitListener struct {
+	net.Listener
+	maxPerPeer int
+
+	mu     sync.Mutex
+	counts map[netip.Addr]int
+}
+
+type peerLimitedConn struct {
+	net.Conn
+	closeOnce sync.Once
+	onClose   func()
+}
+
+func (c *peerLimitedConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
+	return err
+}
+
+// NewPeerConnLimitListener wraps a raw TCP net.Listener (prior to tls.NewListener)
+// to cap concurrent active connections per remote peer IP address (defaulting
+// to DefaultMaxConnsPerPeerIP when maxPerPeer <= 0). Excess connections from a
+// saturated peer IP are closed immediately without blocking accept for others.
+func NewPeerConnLimitListener(ln net.Listener, maxPerPeer int) net.Listener {
+	if ln == nil {
+		return nil
+	}
+	if maxPerPeer <= 0 {
+		maxPerPeer = DefaultMaxConnsPerPeerIP
+	}
+	return &peerConnLimitListener{
+		Listener:   ln,
+		maxPerPeer: maxPerPeer,
+		counts:     make(map[netip.Addr]int),
+	}
+}
+
+func (l *peerConnLimitListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if c.RemoteAddr() == nil {
+			_ = c.Close()
+			continue
+		}
+		ip, err := parseRemoteIP(c.RemoteAddr().String())
+		if err != nil {
+			_ = c.Close()
+			continue
+		}
+
+		l.mu.Lock()
+		if l.counts[ip] >= l.maxPerPeer {
+			l.mu.Unlock()
+			_ = c.Close()
+			continue
+		}
+		l.counts[ip]++
+		l.mu.Unlock()
+
+		return &peerLimitedConn{
+			Conn: c,
+			onClose: func() {
+				l.mu.Lock()
+				if n := l.counts[ip]; n <= 1 {
+					delete(l.counts, ip)
+				} else {
+					l.counts[ip] = n - 1
+				}
+				l.mu.Unlock()
+			},
+		}, nil
 	}
 }

@@ -337,19 +337,41 @@ func (d *Daemon) SetConsoleHandler(h http.Handler) {
 	if primaryRunner == nil || primaryRunner.router == nil || primaryRunner.runtime == nil {
 		return
 	}
-	wrapped, err := WrapConsoleAuth(d.resolveConsoleInner(h), ConsoleAuthConfig{
-		OwnerMemberUID: ownerUID,
-		Verifier:       primaryRunner.runtime.PenLockVerifier(),
-		Lookup:         primaryRunner.runtime.PeerLookup(),
-		Now:            d.now,
-	})
+	wrapped, err := d.wrapConsoleForRouter(
+		primaryRunner.router,
+		d.resolveConsoleInner(h),
+		consoleFQDN,
+		ownerUID,
+		primaryRunner.runtime.PenLockVerifier(),
+		primaryRunner.runtime.PeerLookup(),
+	)
 	if err != nil {
 		d.logger.Warn("hostd: could not re-wrap live console handler", "zone", primaryZone, "err", err)
 		return
 	}
-	if err := primaryRunner.router.SetConsoleRoute(consoleFQDN, wrapped); err != nil {
+	if err := primaryRunner.router.SetAuthenticatedConsoleRoute(consoleFQDN, wrapped); err != nil {
 		d.logger.Warn("hostd: could not update live console route", "zone", primaryZone, "fqdn", consoleFQDN, "err", err)
 	}
+}
+
+func (d *Daemon) wrapConsoleForRouter(
+	router *Router,
+	inner http.Handler,
+	consoleFQDN string,
+	ownerUID string,
+	verifier share.PenLockVerifier,
+	lookup PeerLookupFunc,
+) (http.Handler, error) {
+	consoleSem, consoleTimeout := router.ConsoleSemaphore()
+	return WrapConsoleAuth(inner, ConsoleAuthConfig{
+		OwnerMemberUID:        ownerUID,
+		ConsoleFQDN:           consoleFQDN,
+		Verifier:              verifier,
+		Lookup:                lookup,
+		Now:                   d.now,
+		ConsoleSem:            consoleSem,
+		ConsoleAcquireTimeout: consoleTimeout,
+	})
 }
 
 func (d *Daemon) resolveConsoleInner(h http.Handler) http.Handler {
@@ -523,17 +545,12 @@ func (d *Daemon) startPersistedPenRunner(
 			cleanupAll()
 			return nil, fmt.Errorf("%w: %s", ErrPenLockRequiredForConsole, cfg.Zone)
 		}
-		wrappedConsole, err := WrapConsoleAuth(consoleInner, ConsoleAuthConfig{
-			OwnerMemberUID: cfg.OwnerMemberUID,
-			Verifier:       verifier,
-			Lookup:         rt.PeerLookup(),
-			Now:            d.now,
-		})
+		wrappedConsole, err := d.wrapConsoleForRouter(router, consoleInner, cfg.ConsoleFQDN, cfg.OwnerMemberUID, verifier, rt.PeerLookup())
 		if err != nil {
 			cleanupAll()
 			return nil, err
 		}
-		if err := router.SetConsoleRoute(cfg.ConsoleFQDN, wrappedConsole); err != nil {
+		if err := router.SetAuthenticatedConsoleRoute(cfg.ConsoleFQDN, wrappedConsole); err != nil {
 			cleanupAll()
 			return nil, err
 		}
@@ -594,18 +611,19 @@ func (d *Daemon) launchPenRunner(
 		}
 	}
 
-	tlsCfg := certs.TLSConfig()
+	var shareVerifier share.PenLockVerifier
+	if verifier != nil {
+		shareVerifier = verifier
+	}
+	lookup := rt.PeerLookup()
+	tlsCfg := WrapTLSConfigWithPeerPin(certs.TLSConfig(), shareVerifier, lookup)
 	ln, err := rt.ListenTLS(tlsCfg.Clone())
 	if err != nil {
 		runCancel()
 		return nil, fmt.Errorf("hostd: listen TLS for %s: %w", zone, err)
 	}
 
-	var shareVerifier share.PenLockVerifier
-	if verifier != nil {
-		shareVerifier = verifier
-	}
-	connCtx := buildMultiplexedConnContext(shareVerifier, rt.PeerLookup())
+	connCtx := ConsoleConnContext(shareVerifier, lookup)
 	srv := NewMultiplexedHTTPServer(router, tlsCfg, connCtx)
 	srv.ErrorLog = slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)
 
@@ -926,16 +944,11 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 
 	router = NewRouter(d.routerCfg)
 	if penCfg.ConsoleEnabled {
-		wrappedConsole, err := WrapConsoleAuth(consoleInner, ConsoleAuthConfig{
-			OwnerMemberUID: penCfg.OwnerMemberUID,
-			Verifier:       verifier,
-			Lookup:         rt.PeerLookup(),
-			Now:            d.now,
-		})
+		wrappedConsole, err := d.wrapConsoleForRouter(router, consoleInner, penCfg.ConsoleFQDN, penCfg.OwnerMemberUID, verifier, rt.PeerLookup())
 		if err != nil {
 			return nil, err
 		}
-		if err := router.SetConsoleRoute(penCfg.ConsoleFQDN, wrappedConsole); err != nil {
+		if err := router.SetAuthenticatedConsoleRoute(penCfg.ConsoleFQDN, wrappedConsole); err != nil {
 			return nil, err
 		}
 		if err := certs.AddHost(opCtx, penCfg.ConsoleFQDN); err != nil {
@@ -1200,13 +1213,15 @@ func (d *Daemon) SetPrimaryPenLocal(ctx context.Context, zone string) (*PenSumma
 			targetRunner.router.ClearConsoleRoute()
 		}
 		if clearedOldRoute && oldPrimaryRunner != nil && oldPrimaryRunner.router != nil && oldConsoleFQDN != "" && oldPrimaryRunner.runtime != nil {
-			if restored, werr := WrapConsoleAuth(consoleInner, ConsoleAuthConfig{
-				OwnerMemberUID: oldOwnerUID,
-				Verifier:       oldPrimaryRunner.runtime.PenLockVerifier(),
-				Lookup:         oldPrimaryRunner.runtime.PeerLookup(),
-				Now:            d.now,
-			}); werr == nil {
-				_ = oldPrimaryRunner.router.SetConsoleRoute(oldConsoleFQDN, restored)
+			if restored, werr := d.wrapConsoleForRouter(
+				oldPrimaryRunner.router,
+				consoleInner,
+				oldConsoleFQDN,
+				oldOwnerUID,
+				oldPrimaryRunner.runtime.PenLockVerifier(),
+				oldPrimaryRunner.runtime.PeerLookup(),
+			); werr == nil {
+				_ = oldPrimaryRunner.router.SetAuthenticatedConsoleRoute(oldConsoleFQDN, restored)
 			}
 		}
 		if addedCert && targetRunner.certs != nil && consoleFQDN != "" {
@@ -1238,12 +1253,7 @@ func (d *Daemon) SetPrimaryPenLocal(ctx context.Context, zone string) (*PenSumma
 		return nil, err
 	}
 
-	wrappedConsole, err := WrapConsoleAuth(consoleInner, ConsoleAuthConfig{
-		OwnerMemberUID: ownerUID,
-		Verifier:       verifier,
-		Lookup:         targetRunner.runtime.PeerLookup(),
-		Now:            d.now,
-	})
+	wrappedConsole, err := d.wrapConsoleForRouter(targetRunner.router, consoleInner, consoleFQDN, ownerUID, verifier, targetRunner.runtime.PeerLookup())
 	if err != nil {
 		return nil, err
 	}
@@ -1268,7 +1278,7 @@ func (d *Daemon) SetPrimaryPenLocal(ctx context.Context, zone string) (*PenSumma
 		clearedOldRoute = true
 	}
 
-	if err := targetRunner.router.SetConsoleRoute(consoleFQDN, wrappedConsole); err != nil {
+	if err := targetRunner.router.SetAuthenticatedConsoleRoute(consoleFQDN, wrappedConsole); err != nil {
 		return nil, err
 	}
 	mountedRoute = true
@@ -1912,17 +1922,6 @@ func (d *Daemon) runNameClaim(ctx context.Context, fn func() (int, error)) error
 	return err
 }
 
-func buildMultiplexedConnContext(verifier share.PenLockVerifier, lookup PeerLookupFunc) func(context.Context, net.Conn) context.Context {
-	base := ConsoleConnContext(verifier, lookup)
-	return func(ctx context.Context, c net.Conn) context.Context {
-		ctx = base(ctx, c)
-		if c != nil {
-			ctx = share.WithPinnedPeerCloser(ctx, func() { _ = c.Close() })
-		}
-		return ctx
-	}
-}
-
 func validateShareTargetSpec(spec ShareSpec) error {
 	if spec.IdentityHeaders {
 		if err := share.ValidateIdentityTarget(spec.Target, spec.Folder); err != nil {
@@ -2127,7 +2126,9 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 	ac.TrustControlCA()
 
 	// penlockrt.Manager reads/writes only penlock.json (public pins & verified
-	// attestations/revlogs); zero member or TKA signing keys are ever created.
+	// attestations/revlogs); zero Pen Lock / TKA signing keys are ever stored on
+	// disk (per-pen tsnet node keys and per-pen ACME account keys remain isolated
+	// in owner-only 0700/0600 per-pen directories).
 	mgr, err := penlockrt.NewManager(params.PenDir, params.Now)
 	if err != nil {
 		return nil, fmt.Errorf("invalid pen lock state: %w", err)
@@ -2418,7 +2419,7 @@ func (r *tsnetPenRuntime) ListenTLS(tlsCfg *tls.Config) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	return tls.NewListener(rawLn, tlsCfg), nil
+	return tls.NewListener(NewPeerConnLimitListener(rawLn, DefaultMaxConnsPerPeerIP), tlsCfg), nil
 }
 
 func (r *tsnetPenRuntime) StartRevLogGossip(ctx context.Context) error {

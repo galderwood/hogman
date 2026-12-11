@@ -540,7 +540,7 @@ func (r *fakePenRuntime) ListenTLS(tlsCfg *tls.Config) (net.Listener, error) {
 	r.meshLn = ln
 	r.tlsAddr = ln.Addr().String()
 	r.mu.Unlock()
-	return tls.NewListener(ln, tlsCfg), nil
+	return tls.NewListener(NewPeerConnLimitListener(ln, DefaultMaxConnsPerPeerIP), tlsCfg), nil
 }
 
 func (r *fakePenRuntime) StartRevLogGossip(_ context.Context) error {
@@ -590,8 +590,13 @@ func doTLSGet(t *testing.T, ca *testCA, addr, sni, host, path string, extraHeade
 		return nil, "", err
 	}
 	req.Host = host
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	for k, v := range extraHeaders {
-		req.Header.Set(k, v)
+		if v == "" {
+			req.Header.Del(k)
+		} else {
+			req.Header.Set(k, v)
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {

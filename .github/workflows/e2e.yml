@@ -82,7 +82,7 @@ jobs:
                   ;;
               esac
               case "$f" in
-                formal/penlock/*|core/join/internal/penlock/*|.github/workflows/e2e.yml)
+                formal/penlock/*|formal/connect/*|core/join/internal/penlock/*|core/join/internal/hostd/*|.github/workflows/e2e.yml)
                   run_quint=true
                   ;;
               esac
@@ -211,6 +211,20 @@ jobs:
             --out "$RUNNER_TEMP/conformance.json"
           cmp -s "$RUNNER_TEMP/conformance.json" core/join/internal/penlock/verify/testdata/conformance.json \
             || { echo "conformance.json drift detected — regenerate via formal/penlock/gen_conformance.mjs" >&2; exit 1; }
+      - name: Verify Connect multi-pen Quint model & conformance fixture parity (offline Quint evaluator)
+        if: needs.changes.outputs.run_quint != 'false'
+        run: |
+          set -euo pipefail
+          quint=formal/penlock/node_modules/.bin/quint
+          "$quint" typecheck formal/connect/connect.qnt
+          "$quint" test --backend typescript --seed 1 formal/connect/connect.qnt
+          "$quint" run --backend typescript --max-samples=500 --max-steps=30 --invariant=allInvariants formal/connect/connect.qnt
+          node formal/connect/gen_conformance.mjs \
+            --quint "$quint" \
+            --spec formal/connect/connect.qnt \
+            --out "$RUNNER_TEMP/connect_conformance.json"
+          cmp -s "$RUNNER_TEMP/connect_conformance.json" core/join/internal/hostd/testdata/connect_conformance.json \
+            || { echo "connect_conformance.json drift detected — regenerate via formal/connect/gen_conformance.mjs" >&2; exit 1; }
       - name: Run core/internal, core/join, and core/registrar unit tests (-race)
         working-directory: core
         run: |

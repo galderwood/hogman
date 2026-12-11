@@ -1,0 +1,1 @@
+- `formal/connect` & `core/join/internal/hostd`: added the Quint formal model of the multi-pen host daemon lifecycle state machine (`connect.qnt`), deterministic offline ITF conformance trace generator (`gen_conformance.mjs`), Go conformance replay suite (`TestQuintConnectConformanceReplay`), and CI parity gate in `e2e.yml`.

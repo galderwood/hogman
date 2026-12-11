@@ -235,7 +235,6 @@ func (s *Service) issueDeviceKeyInternal(ctx context.Context, a Actor, handle, k
 
 	maxOpen := 0
 	maxDevices := 0
-	ownerFloor := 0
 	bypassCap := a.CLI
 	if !a.CLI {
 		maxOpen = s.cfg.MaxOpenDeviceKeys
@@ -246,12 +245,8 @@ func (s *Service) issueDeviceKeyInternal(ctx context.Context, a Actor, handle, k
 			}
 		}
 		maxDevices = s.cfg.MaxDevices
-		if m.Role == "owner" && kind == "personal" {
-			maxDevices = addDeviceReserve(s.cfg.MaxDevices)
-			ownerFloor = OwnerDeviceReserve
-		}
 		// Fast pre-checks before creating a Headscale pre-auth key; atomic
-		// enforcement runs inside InsertDeviceKeyCapped (BEGIN IMMEDIATE).
+		// enforcement runs inside InsertDeviceKeyCappedAudited (BEGIN IMMEDIATE).
 		open, err := s.st.CountOpenDeviceKeys(m.ID)
 		if err != nil {
 			return nil, err
@@ -263,16 +258,12 @@ func (s *Service) issueDeviceKeyInternal(ctx context.Context, a Actor, handle, k
 		if err != nil {
 			return nil, err
 		}
-		if live+totalOpen >= maxDevices {
-			allowedByFloor := false
-			if ownerFloor > 0 {
-				if ownerSlots, oerr := s.st.CountMemberPersonalSlots(m.ID); oerr == nil && ownerSlots < ownerFloor {
-					allowedByFloor = true
-				}
-			}
-			if !allowedByFloor {
-				return nil, conflict("this network has reached its device limit (%d)", s.cfg.MaxDevices)
-			}
+		capLimit := maxDevices
+		if m.Role == "owner" && m.Status == "active" && kind == "personal" {
+			capLimit = addDeviceReserve(maxDevices)
+		}
+		if live+totalOpen >= capLimit {
+			return nil, conflict("this network has reached its device limit (%d)", s.cfg.MaxDevices)
 		}
 	}
 	auditRec := &store.AuditRecord{
@@ -284,12 +275,15 @@ func (s *Service) issueDeviceKeyInternal(ctx context.Context, a Actor, handle, k
 	}
 	var issued *IssuedDeviceKey
 	if shortCode {
-		issued, err = s.issueDeviceCodeCapped(m, kind, ttl, maxDevices, maxOpen, ownerFloor, bypassCap, auditRec)
+		issued, err = s.issueDeviceCodeCapped(m, kind, ttl, maxDevices, maxOpen, bypassCap, auditRec)
 	} else {
-		issued, err = s.issueKeyCapped(ctx, m, kind, ttl, maxDevices, maxOpen, ownerFloor, bypassCap, auditRec)
+		issued, err = s.issueKeyCapped(ctx, m, kind, ttl, maxDevices, maxOpen, bypassCap, auditRec)
 	}
 	if err != nil {
+		var mse *store.MemberStatusError
 		switch {
+		case errors.As(err, &mse):
+			return nil, conflict("%s is %s", handle, mse.Status)
 		case errors.Is(err, store.ErrOpenKeyCapReached):
 			return nil, conflict("too many unused device keys; cancel or wait for existing keys to be used or expire")
 		case errors.Is(err, store.ErrDeviceCapReached):
@@ -301,7 +295,7 @@ func (s *Service) issueDeviceKeyInternal(ctx context.Context, a Actor, handle, k
 	return issued, nil
 }
 
-func (s *Service) issueKeyCapped(ctx context.Context, m *store.Member, kind string, ttl time.Duration, maxDevices, maxOpenForMember, ownerPersonalFloor int, bypassCap bool, audit *store.AuditRecord) (*IssuedDeviceKey, error) {
+func (s *Service) issueKeyCapped(ctx context.Context, m *store.Member, kind string, ttl time.Duration, baseMaxDevices, maxOpenForMember int, bypassCap bool, audit *store.AuditRecord) (*IssuedDeviceKey, error) {
 	var k *headscale.PreAuthKey
 	var err error
 	if kind == "server" {
@@ -319,7 +313,7 @@ func (s *Service) issueKeyCapped(ctx context.Context, m *store.Member, kind stri
 		ExpiresAt: s.clock().Add(ttl).Unix(),
 		BypassCap: bypassCap,
 	}
-	if err := s.st.InsertDeviceKeyCappedAudited(dk, maxDevices, maxOpenForMember, ownerPersonalFloor, audit); err != nil {
+	if err := s.st.InsertDeviceKeyCappedAudited(dk, baseMaxDevices, maxOpenForMember, audit); err != nil {
 		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		_ = s.hs.ExpireKey(rbCtx, k.ID)
 		rbCancel()

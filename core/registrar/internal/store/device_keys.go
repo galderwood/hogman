@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 )
 
 // ------------------------------------------------------------ device keys --
@@ -26,7 +27,7 @@ type DeviceKey struct {
 }
 
 func (s *Store) InsertDeviceKey(k *DeviceKey) error {
-	return s.InsertDeviceKeyCapped(k, 0, 0, 0)
+	return s.InsertDeviceKeyCapped(k, 0, 0)
 }
 
 // CountDeviceSlots returns the current count of live devices and open
@@ -39,28 +40,80 @@ func (s *Store) CountDeviceSlots() (live int, openKeys int, err error) {
 	return live, openKeys, err
 }
 
-// CountMemberPersonalSlots returns a member's live personal devices plus open
-// personal device keys (used for per-owner personal lockout headroom).
-func (s *Store) CountMemberPersonalSlots(memberID int64) (int, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT
-		(SELECT COUNT(*) FROM devices WHERE removed_at IS NULL AND member_id = ? AND kind = 'personal') +
-		(SELECT COUNT(*) FROM device_keys WHERE member_id = ? AND kind = 'personal' AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?)`,
-		memberID, memberID, s.unixNow()).Scan(&n)
-	return n, err
+// checkDeviceSlotAdmissionTx enforces pen-wide device slot admission inside an
+// active BEGIN IMMEDIATE transaction without trusting caller-supplied roles or
+// reserve ceilings:
+//   - Non-owners and server devices: strictly bounded by baseMaxDevices.
+//   - Active owners (verified in SQLite as role='owner' AND status='active')
+//     enrolling a personal device: strictly bounded by baseMaxDevices + OwnerDeviceReserve.
+//   - Zero non-CLI override above baseMaxDevices + OwnerDeviceReserve (host CLI
+//     BypassCap=true is the sole operator override).
+//
+// includeOpen=true counts live devices + open device keys (used at mint time).
+// includeOpen=false with excludeKeyID > 0 (ClaimDeviceKeyCode) counts live
+// devices + other already-claimed short codes or direct Headscale keys so
+// concurrent near-cap short-code redemptions cannot over-claim and burn
+// code_redeemed_at. includeOpen=false with excludeKeyID == 0 (EnrollDeviceCapped)
+// counts live devices only so all admitted in-flight keys can enroll.
+func checkDeviceSlotAdmissionTx(
+	ctx context.Context,
+	c *sql.Conn,
+	memberRole, memberStatus, kind string,
+	baseMaxDevices int,
+	includeOpen bool,
+	excludeKeyID int64,
+	now int64,
+) error {
+	if baseMaxDevices <= 0 {
+		return nil
+	}
+	var usedSlots int
+	if includeOpen {
+		if err := c.QueryRowContext(ctx, `SELECT
+			(SELECT COUNT(*) FROM devices WHERE removed_at IS NULL) +
+			(SELECT COUNT(*) FROM device_keys WHERE used_at IS NULL AND revoked_at IS NULL AND expires_at > ?)`,
+			now).Scan(&usedSlots); err != nil {
+			return err
+		}
+	} else if excludeKeyID > 0 {
+		if err := c.QueryRowContext(ctx, `SELECT
+			(SELECT COUNT(*) FROM devices WHERE removed_at IS NULL) +
+			(SELECT COUNT(*) FROM device_keys
+				WHERE id != ?
+				  AND (code_redeemed_at IS NOT NULL OR hs_key_id NOT LIKE 'pending:%')
+				  AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?)`,
+			excludeKeyID, now).Scan(&usedSlots); err != nil {
+			return err
+		}
+	} else {
+		if err := c.QueryRowContext(ctx, `SELECT COUNT(*) FROM devices WHERE removed_at IS NULL`).Scan(&usedSlots); err != nil {
+			return err
+		}
+	}
+
+	capLimit := baseMaxDevices
+	if memberRole == "owner" && memberStatus == "active" && kind == "personal" {
+		if baseMaxDevices > math.MaxInt-OwnerDeviceReserve {
+			capLimit = math.MaxInt
+		} else {
+			capLimit = baseMaxDevices + OwnerDeviceReserve
+		}
+	}
+	if usedSlots >= capLimit {
+		return ErrDeviceCapReached
+	}
+	return nil
 }
 
 // InsertDeviceKeyCapped inserts a device key inside BEGIN IMMEDIATE, atomically
 // enforcing per-member open-key limits (maxOpenForMember > 0) and pen-wide
-// live_devices + open_device_keys limits (maxDevices > 0). When ownerPersonalFloor
-// > 0, an active owner's personal key is also allowed whenever that owner holds
-// fewer than ownerPersonalFloor live+open personal slots (owner lockout protection
-// on grandfathered over-cap pens).
-func (s *Store) InsertDeviceKeyCapped(k *DeviceKey, maxDevices, maxOpenForMember, ownerPersonalFloor int) error {
-	return s.InsertDeviceKeyCappedAudited(k, maxDevices, maxOpenForMember, ownerPersonalFloor, nil)
+// live_devices + open_device_keys limits (baseMaxDevices > 0), verifying the
+// member's live role/status in SQLite for OwnerDeviceReserve admission.
+func (s *Store) InsertDeviceKeyCapped(k *DeviceKey, baseMaxDevices, maxOpenForMember int) error {
+	return s.InsertDeviceKeyCappedAudited(k, baseMaxDevices, maxOpenForMember, nil)
 }
 
-func (s *Store) InsertDeviceKeyCappedAudited(k *DeviceKey, maxDevices, maxOpenForMember, ownerPersonalFloor int, audit *AuditRecord) error {
+func (s *Store) InsertDeviceKeyCappedAudited(k *DeviceKey, baseMaxDevices, maxOpenForMember int, audit *AuditRecord) error {
 	return withImmediateTx(s.db, func(c *sql.Conn) error {
 		ctx := context.Background()
 		ts := s.unixNow()
@@ -75,29 +128,19 @@ func (s *Store) InsertDeviceKeyCappedAudited(k *DeviceKey, maxDevices, maxOpenFo
 				return ErrOpenKeyCapReached
 			}
 		}
-		if maxDevices > 0 {
-			var usedSlots int
-			if err := c.QueryRowContext(ctx, `SELECT
-				(SELECT COUNT(*) FROM devices WHERE removed_at IS NULL) +
-				(SELECT COUNT(*) FROM device_keys WHERE used_at IS NULL AND revoked_at IS NULL AND expires_at > ?)`,
-				ts).Scan(&usedSlots); err != nil {
+		if baseMaxDevices > 0 {
+			var memberRole, memberStatus string
+			if err := c.QueryRowContext(ctx, `SELECT role, status FROM members WHERE id = ?`, k.MemberID).Scan(&memberRole, &memberStatus); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return ErrNotFound
+				}
 				return err
 			}
-			if usedSlots >= maxDevices {
-				allowedByFloor := false
-				if ownerPersonalFloor > 0 && k.Kind == "personal" {
-					var ownerSlots int
-					if err := c.QueryRowContext(ctx, `SELECT
-						(SELECT COUNT(*) FROM devices WHERE removed_at IS NULL AND member_id = ? AND kind = 'personal') +
-						(SELECT COUNT(*) FROM device_keys WHERE member_id = ? AND kind = 'personal' AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?)`,
-						k.MemberID, k.MemberID, ts).Scan(&ownerSlots); err != nil {
-						return err
-					}
-					allowedByFloor = ownerSlots < ownerPersonalFloor
-				}
-				if !allowedByFloor {
-					return ErrDeviceCapReached
-				}
+			if memberStatus != "active" {
+				return &MemberStatusError{Status: memberStatus}
+			}
+			if err := checkDeviceSlotAdmissionTx(ctx, c, memberRole, memberStatus, k.Kind, baseMaxDevices, true, 0, ts); err != nil {
+				return err
 			}
 		}
 		bypass := 0
@@ -236,14 +279,48 @@ func (s *Store) DeviceKeyByCodeHash(hash string) (*DeviceKey, error) {
 	return &k, nil
 }
 
-// ClaimDeviceKeyCode atomically marks a short one-time device/share code as
-// redeemed in BEGIN IMMEDIATE iff it is still unredeemed, unused, unrevoked,
-// and unexpired. Returns false if another caller won or the code is closed.
-func (s *Store) ClaimDeviceKeyCode(id int64, now int64) (bool, error) {
-	var claimed bool
-	err := withImmediateTx(s.db, func(c *sql.Conn) error {
-		res, err := c.ExecContext(context.Background(), `UPDATE device_keys SET code_redeemed_at = ?
-			WHERE id = ? AND code_redeemed_at IS NULL AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
+// ClaimDeviceKeyCode atomically validates that a short one-time device/share
+// code is still open (unredeemed, unused, unrevoked, unexpired), that its
+// owning member is active, and that live devices + other in-flight/direct keys
+// are below the pen's device cap (respecting bypass_cap and OwnerDeviceReserve)
+// — all inside one BEGIN IMMEDIATE transaction BEFORE setting code_redeemed_at.
+//
+// Returns ErrNotFound if the code is missing, closed, already redeemed, expired,
+// or owned by a non-active member; returns ErrDeviceCapReached if the device
+// cap rejects admission (leaving code_redeemed_at untouched).
+func (s *Store) ClaimDeviceKeyCode(id int64, baseMaxDevices int, now int64) error {
+	return withImmediateTx(s.db, func(c *sql.Conn) error {
+		ctx := context.Background()
+		var dkKind, memberRole, memberStatus string
+		var bypassCap int
+		var codeHash sql.NullString
+		var codeRedeemedAt, usedAt, revokedAt sql.NullInt64
+		var expiresAt int64
+		err := c.QueryRowContext(ctx, `
+			SELECT dk.kind, dk.bypass_cap, dk.code_hash,
+			       dk.code_redeemed_at, dk.used_at, dk.revoked_at, dk.expires_at,
+			       m.role, m.status
+			FROM device_keys dk
+			JOIN members m ON m.id = dk.member_id
+			WHERE dk.id = ?`,
+			id,
+		).Scan(&dkKind, &bypassCap, &codeHash, &codeRedeemedAt, &usedAt, &revokedAt, &expiresAt, &memberRole, &memberStatus)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if !codeHash.Valid || codeRedeemedAt.Valid || usedAt.Valid || revokedAt.Valid || expiresAt <= now || memberStatus != "active" {
+			return ErrNotFound
+		}
+		if bypassCap == 0 {
+			if err := checkDeviceSlotAdmissionTx(ctx, c, memberRole, memberStatus, dkKind, baseMaxDevices, false, id, now); err != nil {
+				return err
+			}
+		}
+		res, err := c.ExecContext(ctx, `UPDATE device_keys SET code_redeemed_at = ?
+			WHERE id = ? AND code_hash IS NOT NULL AND code_redeemed_at IS NULL AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
 			now, id, now)
 		if err != nil {
 			return err
@@ -252,10 +329,11 @@ func (s *Store) ClaimDeviceKeyCode(id int64, now int64) (bool, error) {
 		if err != nil {
 			return err
 		}
-		claimed = n == 1
+		if n != 1 {
+			return ErrNotFound
+		}
 		return nil
 	})
-	return claimed, err
 }
 
 // UnclaimDeviceKeyCode rolls back a pending ClaimDeviceKeyCode when Headscale

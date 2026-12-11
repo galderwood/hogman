@@ -75,20 +75,22 @@ func (s *Store) DeviceByHSNodeID(nodeID string) (*Device, error) {
 }
 
 func (s *Store) InsertDevice(d *Device) error {
-	return s.EnrollDeviceCapped(d, 0, 0, 0)
+	return s.EnrollDeviceCapped(d, 0, 0)
 }
 
 // EnrollDeviceCapped atomically enrolls a newly synced live device and marks
 // its device key used (when keyID > 0) inside BEGIN IMMEDIATE. It checks
 // whether hs_node_id is already live FIRST (returning ErrDeviceAlreadyEnrolled
 // so overlapping serve + CLI syncs never mistake an already-enrolled device
-// for an over-cap stray), then enforces maxDevices (when > 0) with optional
-// per-owner personal-device floor.
-func (s *Store) EnrollDeviceCapped(d *Device, keyID int64, maxDevices, ownerPersonalFloor int) error {
-	return s.EnrollDeviceCappedAudited(d, keyID, maxDevices, ownerPersonalFloor, nil)
+// for an over-cap stray), verifies that the owning member is still active
+// whenever keyID > 0 (returning *MemberStatusError otherwise), and enforces
+// baseMaxDevices (when > 0) using the member's live SQLite role/status for
+// OwnerDeviceReserve admission.
+func (s *Store) EnrollDeviceCapped(d *Device, keyID int64, baseMaxDevices int) error {
+	return s.EnrollDeviceCappedAudited(d, keyID, baseMaxDevices, nil)
 }
 
-func (s *Store) EnrollDeviceCappedAudited(d *Device, keyID int64, maxDevices, ownerPersonalFloor int, auditFn func(id int64) AuditRecord) error {
+func (s *Store) EnrollDeviceCappedAudited(d *Device, keyID int64, baseMaxDevices int, auditFn func(id int64) AuditRecord) error {
 	return withImmediateTx(s.db, func(c *sql.Conn) error {
 		ctx := context.Background()
 		if d.HSNodeID != "" {
@@ -100,26 +102,24 @@ func (s *Store) EnrollDeviceCappedAudited(d *Device, keyID int64, maxDevices, ow
 				return ErrDeviceAlreadyEnrolled
 			}
 		}
-		if maxDevices > 0 {
-			var live int
-			if err := c.QueryRowContext(ctx, `SELECT COUNT(*) FROM devices WHERE removed_at IS NULL`).Scan(&live); err != nil {
+		ts := s.unixNow()
+		if keyID > 0 || baseMaxDevices > 0 {
+			var memberRole, memberStatus string
+			if err := c.QueryRowContext(ctx, `SELECT role, status FROM members WHERE id = ?`, d.MemberID).Scan(&memberRole, &memberStatus); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return ErrNotFound
+				}
 				return err
 			}
-			if live >= maxDevices {
-				allowedByFloor := false
-				if ownerPersonalFloor > 0 && d.Kind == "personal" {
-					var ownerLive int
-					if err := c.QueryRowContext(ctx, `SELECT COUNT(*) FROM devices WHERE removed_at IS NULL AND member_id = ? AND kind = 'personal'`, d.MemberID).Scan(&ownerLive); err != nil {
-						return err
-					}
-					allowedByFloor = ownerLive < ownerPersonalFloor
-				}
-				if !allowedByFloor {
-					return ErrDeviceCapReached
+			if keyID > 0 && memberStatus != "active" {
+				return &MemberStatusError{Status: memberStatus}
+			}
+			if baseMaxDevices > 0 {
+				if err := checkDeviceSlotAdmissionTx(ctx, c, memberRole, memberStatus, d.Kind, baseMaxDevices, false, 0, ts); err != nil {
+					return err
 				}
 			}
 		}
-		ts := s.unixNow()
 		if keyID > 0 {
 			res, err := c.ExecContext(ctx, `UPDATE device_keys SET used_at = ?
 				WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL`, ts, keyID)

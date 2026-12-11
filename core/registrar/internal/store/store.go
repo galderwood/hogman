@@ -16,6 +16,11 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// OwnerDeviceReserve is the pen-wide personal-device reserve above MaxDevices
+// shared by active owners so they can replace or add personal devices when a
+// pen is at MaxDevices without enabling promote -> enroll -> demote bypasses.
+const OwnerDeviceReserve = 2
+
 // Store is the registrar's ledger: the source of truth for who is a member,
 // which devices belong to whom, invites, names and the audit log.
 type Store struct {

@@ -581,3 +581,132 @@ func TestPenCodeNetworkFullCodeAndCtxCancelNoGhost(t *testing.T) {
 		t.Fatal("expected expired pen code redeem to fail")
 	}
 }
+
+func TestPenCodeAutoCloseOnDeviceCapReached(t *testing.T) {
+	e := newTestEnvWithConfig(t, func(cfg *registrar.Config) {
+		cfg.MaxMembers = 5
+		cfg.MaxDevices = 3
+	})
+	ctx := context.Background()
+	cli := registrar.Actor{CLI: true}
+	owner, err := e.svc.AddMember(ctx, cli, "alice", "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aOwner := registrar.Actor{Member: owner}
+	// Seed 1 live personal device for alice (1/3 device slots used).
+	e.addDevice(t, "alice", "personal", "alice-mac", "100.64.0.10", "")
+
+	// Open a pen code with max_uses=5 (neither max_uses nor MaxMembers=5 will trigger first).
+	pc, err := e.svc.OpenPenCode(aOwner, 24*time.Hour, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1st redeem (bob): slots 1 -> 2 (< MaxDevices=3) -> stays open.
+	if _, err := e.svc.Redeem(ctx, "hmp_"+pc.Code, "bob"); err != nil {
+		t.Fatalf("1st redeem (bob): %v", err)
+	}
+	st1, err := e.svc.PenCodeStatus(aOwner)
+	if err != nil || !st1.Open {
+		t.Fatalf("after 1st redeem PenCodeStatus = %+v (err=%v), want Open=true", st1, err)
+	}
+
+	// 2nd redeem (carol): slots 2 -> 3 (== MaxDevices=3) -> MUST auto-close atomically & clear RAM plaintext.
+	if _, err := e.svc.Redeem(ctx, "hmp_"+pc.Code, "carol"); err != nil {
+		t.Fatalf("2nd redeem (carol): %v", err)
+	}
+	st2, err := e.svc.PenCodeStatus(aOwner)
+	if err != nil || st2.Open {
+		t.Fatalf("after device-cap redeem PenCodeStatus = %+v (err=%v), want Open=false", st2, err)
+	}
+	gotPC, err := e.st.PenCodeByID(pc.ID)
+	if err != nil || gotPC.ClosedAt == nil || gotPC.CloseReason != "cap_reached" || gotPC.UseCount != 2 {
+		t.Fatalf("PenCodeByID after device cap = %+v (err=%v), want closed cap_reached use_count=2", gotPC, err)
+	}
+
+	// Audit log must record pen_code.auto_close with device cap detail.
+	audits, err := e.svc.ListAuditLog(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawAutoClose := false
+	for _, a := range audits {
+		if a.Action == "pen_code.auto_close" && strings.Contains(a.Detail, "device cap reached") {
+			sawAutoClose = true
+			break
+		}
+	}
+	if !sawAutoClose {
+		t.Fatalf("expected pen_code.auto_close audit with device cap detail, got %+v", audits)
+	}
+
+	// Even after freeing a device slot, the auto-closed pen code must remain closed (invalid_token).
+	aliceDevs, err := e.st.MemberDevices(owner.ID)
+	if err != nil || len(aliceDevs) != 1 {
+		t.Fatalf("alice devices = %+v (err=%v)", aliceDevs, err)
+	}
+	if err := e.svc.RemoveDevice(ctx, aOwner, aliceDevs[0].ID); err != nil {
+		t.Fatalf("RemoveDevice: %v", err)
+	}
+	_, err = e.svc.Redeem(ctx, "hmp_"+pc.Code, "dave")
+	var de *registrar.Error
+	if err == nil || !isRegistrarErr(err, &de) || de.Kind != registrar.KindForbidden || !de.InvalidToken {
+		t.Fatalf("redeem after device-cap auto-close = %v, want invalid_token", err)
+	}
+}
+
+func TestPenCodeLatestClosedSkipsPromotedAdminOnlyCode(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	cli := registrar.Actor{CLI: true}
+	owner, err := e.svc.AddMember(ctx, cli, "alice", "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aOwner := registrar.Actor{Member: owner}
+
+	// Code #1 brings in bob (stays plain member), then closes.
+	pc1, err := e.svc.OpenPenCode(aOwner, 24*time.Hour, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Redeem(ctx, "hmp_"+pc1.Code, "bob"); err != nil {
+		t.Fatalf("redeem pc1: %v", err)
+	}
+	if err := e.svc.ClosePenCode(aOwner); err != nil {
+		t.Fatal(err)
+	}
+
+	// Code #2 brings in carol, closes, and carol is promoted to admin.
+	pc2, err := e.svc.OpenPenCode(aOwner, 24*time.Hour, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Redeem(ctx, "hmp_"+pc2.Code, "carol"); err != nil {
+		t.Fatalf("redeem pc2: %v", err)
+	}
+	if err := e.svc.ClosePenCode(aOwner); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SetRole(ctx, aOwner, "carol", "admin"); err != nil {
+		t.Fatal(err)
+	}
+
+	// LatestClosedPenCodeWithMembers must skip admin-only pc2 and still surface pc1 (bob).
+	view, err := e.svc.PenCodeStatus(aOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.RecentClosed == nil || view.RecentClosed.ID != pc1.ID {
+		t.Fatalf("RecentClosed = %+v, want pc1#%d (bob)", view.RecentClosed, pc1.ID)
+	}
+}
+
+func isRegistrarErr(err error, target **registrar.Error) bool {
+	if de, ok := err.(*registrar.Error); ok {
+		*target = de
+		return true
+	}
+	return false
+}

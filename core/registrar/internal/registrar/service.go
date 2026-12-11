@@ -32,10 +32,10 @@ const (
 	defaultMaxMemberCertsPerDay    = 25
 	defaultMaxMemberACMETXTPerHour = 60
 	defaultPresenceTTL             = 5 * time.Second
-	// OwnerDeviceReserve is the number of extra personal-device slots above
-	// MaxDevices reserved strictly for active owners so an owner can replace or
-	// add a personal device to manage the pen even when the pen is at MAX_DEVICES.
-	OwnerDeviceReserve = 2
+	// OwnerDeviceReserve is the pen-wide personal-device reserve above MaxDevices
+	// shared by active owners so an owner can replace or add a personal device to
+	// manage the pen even when the pen is at MaxDevices.
+	OwnerDeviceReserve = store.OwnerDeviceReserve
 )
 
 func defaultPositive[T ~int | ~int64](v *T, def T) {

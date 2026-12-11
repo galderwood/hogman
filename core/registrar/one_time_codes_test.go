@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -496,5 +497,300 @@ func TestCodeHMACKeyReconcileExpiresDeadCodes(t *testing.T) {
 	}
 	if n, err := st.CountOpenDeviceKeys(owner.ID); err != nil || n != 1 {
 		t.Fatalf("open device keys after rotation = %d (err=%v), want 1 (plain Headscale key; dk1#%d expired)", n, err, dk1.ID)
+	}
+}
+
+func TestRedeemDeviceCodeLiveCapAtomicityAndOwnerFloor(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	e := newTestEnvWithConfig(t, func(c *registrar.Config) {
+		c.MaxMembers = 6
+		c.MaxDevices = 3
+		c.Now = func() time.Time { return now }
+	})
+	ctx := context.Background()
+	cli := registrar.Actor{CLI: true}
+
+	alice, err := e.svc.AddMember(ctx, cli, "alice", "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := e.svc.AddMember(ctx, cli, "bob", "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	carol, err := e.svc.AddMember(ctx, cli, "carol", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aAlice := registrar.Actor{Member: alice}
+	aBob := registrar.Actor{Member: bob}
+	aCarol := registrar.Actor{Member: carol}
+
+	// Fill MaxDevices=3 with live devices (alice personal + carol personal + carol server).
+	e.addDevice(t, "alice", "personal", "alice-1", "100.64.0.10", "")
+	e.addDevice(t, "carol", "personal", "carol-1", "100.64.0.11", "")
+	e.addDevice(t, "carol", "server", "carol-srv", "100.64.0.12", "")
+
+	// 1. Demoted owner atomicity: bob (currently owner) issues a personal short code
+	//    via OwnerDeviceReserve, then alice demotes bob to member before bob redeems it.
+	bobCode, err := e.svc.IssueDeviceCodeRecord(ctx, aBob, "bob", "personal", registrar.DeviceKeyOptions{})
+	if err != nil {
+		t.Fatalf("IssueDeviceCodeRecord(bob as owner): %v", err)
+	}
+	if err := e.svc.SetRole(ctx, aAlice, "bob", "member"); err != nil {
+		t.Fatalf("SetRole(bob->member): %v", err)
+	}
+
+	e.hs.mu.Lock()
+	keysBefore := len(e.hs.keys)
+	e.hs.mu.Unlock()
+
+	_, err = e.svc.RedeemWithPurpose(ctx, registrar.OneTimeCodeTokenPrefix+bobCode.Code, "", "personal")
+	var de *registrar.Error
+	if !errors.As(err, &de) || de.Kind != registrar.KindConflict || de.Code != "network_full" {
+		t.Fatalf("demoted owner over-cap redeem = %v, want KindConflict code=network_full", err)
+	}
+
+	// Short code must remain completely unburned (code_redeemed_at IS NULL, pending: hs_key_id, no HS CreateKey).
+	e.hs.mu.Lock()
+	keysAfter := len(e.hs.keys)
+	e.hs.mu.Unlock()
+	if keysAfter != keysBefore {
+		t.Fatalf("rejected redeem called Headscale CreateKey (%d -> %d)", keysBefore, keysAfter)
+	}
+	canonBob, _ := registrar.CanonicalizePenCode(bobCode.Code)
+	dkRow, err := e.st.DeviceKeyByCodeHash(e.svc.HashOneTimeCode(canonBob))
+	if err != nil {
+		t.Fatalf("DeviceKeyByCodeHash: %v", err)
+	}
+	if dkRow.CodeRedeemedAt != nil || dkRow.UsedAt != nil || dkRow.RevokedAt != nil || !strings.HasPrefix(dkRow.HSKeyID, "pending:") {
+		t.Fatalf("rejected redeem mutated device_keys row: %+v", dkRow)
+	}
+
+	// Once a live device is removed (live 3 -> 2 < MaxDevices=3), bob's exact same short code redeems cleanly!
+	carolDevs, err := e.st.MemberDevices(carol.ID)
+	if err != nil || len(carolDevs) != 2 {
+		t.Fatalf("carol devices = %+v (err=%v)", carolDevs, err)
+	}
+	if err := e.svc.RemoveDevice(ctx, aCarol, carolDevs[1].ID); err != nil {
+		t.Fatalf("RemoveDevice(carol-srv): %v", err)
+	}
+	enr, err := e.svc.RedeemWithPurpose(ctx, registrar.OneTimeCodeTokenPrefix+bobCode.Code, "", "personal")
+	if err != nil || enr.Handle != "bob" || enr.Kind != "personal" || enr.AuthKey == "" {
+		t.Fatalf("retry bob short code after freeing slot = (%+v, %v), want success", enr, err)
+	}
+	// Enroll bob's node so live devices returns to 3/3.
+	dkBobBound, _ := e.st.DeviceKeyByID(bobCode.ID)
+	e.hs.mu.Lock()
+	e.hs.nodes = append(e.hs.nodes, headscale.Node{
+		ID:          "bob-node-1",
+		GivenName:   "bob-phone",
+		User:        &headscale.User{ID: bob.HSUserID, Name: bob.Handle},
+		IPAddresses: []string{"100.64.0.21"},
+		PreAuthKey:  &headscale.PreAuthKey{ID: dkBobBound.HSKeyID},
+		NodeKey:     testNodeKey("bob-phone"),
+		MachineKey:  testMachineKey("bob-phone"),
+	})
+	e.hs.mu.Unlock()
+	if err := e.svc.Sync(ctx); err != nil {
+		t.Fatalf("Sync(bob-phone): %v", err)
+	}
+
+	// 2. Over-cap non-owner server short code: remove carol's personal device briefly
+	//    so carol can issue a server short code, then fill live devices to 5 (MaxDevices + OwnerDeviceReserve)
+	//    via owner reserve so carol's redeem must fail atomically without burning the code.
+	if err := e.svc.RemoveDevice(ctx, aCarol, carolDevs[0].ID); err != nil {
+		t.Fatalf("RemoveDevice(carol-1): %v", err)
+	}
+	carolSrvCode, err := e.svc.IssueDeviceCodeRecord(ctx, aCarol, "carol", "server", registrar.DeviceKeyOptions{})
+	if err != nil {
+		t.Fatalf("IssueDeviceCodeRecord(carol server): %v", err)
+	}
+	// Fill live devices to 5 == MaxDevices(3) + OwnerDeviceReserve(2) using alice's owner personal reserve.
+	e.addDevice(t, "alice", "personal", "alice-2", "100.64.0.31", "")
+	e.addDevice(t, "alice", "personal", "alice-3", "100.64.0.32", "")
+	e.addDevice(t, "alice", "personal", "alice-4", "100.64.0.33", "")
+
+	_, err = e.svc.RedeemWithPurpose(ctx, registrar.OneTimeCodeTokenPrefix+carolSrvCode.Code, "", "share")
+	if !errors.As(err, &de) || de.Kind != registrar.KindConflict || de.Code != "network_full" {
+		t.Fatalf("over-cap carol server redeem = %v, want KindConflict code=network_full", err)
+	}
+	canonCarol, _ := registrar.CanonicalizePenCode(carolSrvCode.Code)
+	dkCarol, err := e.st.DeviceKeyByCodeHash(e.svc.HashOneTimeCode(canonCarol))
+	if err != nil || dkCarol.CodeRedeemedAt != nil {
+		t.Fatalf("over-cap carol server code burned: %+v (err=%v)", dkCarol, err)
+	}
+
+	// 3. Owner-rotation bypass closure at MaxDevices + OwnerDeviceReserve (live=5):
+	//    Even if dave becomes the sole active owner with 0 personal devices, non-CLI
+	//    issuance is strictly blocked above MaxDevices + OwnerDeviceReserve.
+	dave, err := e.svc.AddMember(ctx, cli, "dave", "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aDave := registrar.Actor{Member: dave}
+	if err := e.svc.SetRole(ctx, aAlice, "alice", "admin"); err != nil {
+		t.Fatalf("SetRole(alice->admin): %v", err)
+	}
+	if _, err := e.svc.IssueDeviceCodeRecord(ctx, aDave, "dave", "personal", registrar.DeviceKeyOptions{}); err == nil {
+		t.Fatal("expected sole active owner dave with 0 personal devices to be blocked above MaxDevices + OwnerDeviceReserve")
+	}
+
+	// 4. MEDIUM #2: Concurrent near-cap short codes cannot over-claim!
+	//    ClaimDeviceKeyCode counts live devices + other already-claimed short codes
+	//    and direct Headscale keys (hs_key_id NOT LIKE 'pending:%') inside BEGIN IMMEDIATE.
+	eConc := newTestEnvWithConfig(t, func(c *registrar.Config) {
+		c.MaxMembers = 4
+		c.MaxDevices = 2
+		c.Now = func() time.Time { return now }
+	})
+	if _, err := eConc.svc.AddMember(ctx, cli, "alice", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	mConc, err := eConc.svc.AddMember(ctx, cli, "bob", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1 live device (alice-1) -> 1 remaining slot below MaxDevices=2.
+	eConc.addDevice(t, "alice", "personal", "alice-1", "100.64.0.10", "")
+	// Seed two open non-bypass short codes for bob (simulating two pre-minted codes near cap).
+	mkBobShortCode := func() string {
+		t.Helper()
+		canon, gerr := registrar.GeneratePenCode()
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		h := eConc.svc.HashOneTimeCode(canon)
+		dk := &store.DeviceKey{
+			MemberID:  mConc.ID,
+			Kind:      "personal",
+			HSKeyID:   "pending:" + h,
+			ExpiresAt: now.Add(time.Hour).Unix(),
+			CodeHash:  h,
+			HMACKeyID: eConc.svc.CodeHMACKeyID(),
+		}
+		if ierr := eConc.st.InsertDeviceKey(dk); ierr != nil {
+			t.Fatal(ierr)
+		}
+		return registrar.FormatPenCode(canon)
+	}
+	codes := []string{mkBobShortCode(), mkBobShortCode()}
+	start := make(chan struct{})
+	errs := make([]error, 2)
+	var concWG sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		concWG.Add(1)
+		go func(idx int) {
+			defer concWG.Done()
+			<-start
+			_, errs[idx] = eConc.svc.RedeemWithPurpose(ctx, registrar.OneTimeCodeTokenPrefix+codes[idx], "", "personal")
+		}(i)
+	}
+	close(start)
+	concWG.Wait()
+
+	wonIdx, lostIdx := -1, -1
+	for i, rerr := range errs {
+		if rerr == nil {
+			if wonIdx != -1 {
+				t.Fatalf("both concurrent near-cap short codes succeeded (over-claim!): errs=%v", errs)
+			}
+			wonIdx = i
+		} else {
+			var rde *registrar.Error
+			if !errors.As(rerr, &rde) || rde.Kind != registrar.KindConflict || rde.Code != "network_full" {
+				t.Fatalf("concurrent near-cap loser[%d] = %v, want KindConflict code=network_full", i, rerr)
+			}
+			lostIdx = i
+		}
+	}
+	if wonIdx == -1 || lostIdx == -1 {
+		t.Fatalf("expected strictly 1 winner and 1 network_full loser, got errs=%v", errs)
+	}
+	canonLoser, _ := registrar.CanonicalizePenCode(codes[lostIdx])
+	dkLoser, err := eConc.st.DeviceKeyByCodeHash(eConc.svc.HashOneTimeCode(canonLoser))
+	if err != nil || dkLoser.CodeRedeemedAt != nil || !strings.HasPrefix(dkLoser.HSKeyID, "pending:") {
+		t.Fatalf("concurrent near-cap loser short code burned: %+v (err=%v)", dkLoser, err)
+	}
+
+	// Direct (non-pending) Headscale key also counts toward ClaimDeviceKeyCode's in-flight slots.
+	eDir := newTestEnvWithConfig(t, func(c *registrar.Config) {
+		c.MaxMembers = 4
+		c.MaxDevices = 2
+		c.Now = func() time.Time { return now }
+	})
+	oDir, err := eDir.svc.AddMember(ctx, cli, "alice", "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mDir, err := eDir.svc.AddMember(ctx, cli, "bob", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eDir.addDevice(t, "alice", "personal", "alice-1", "100.64.0.10", "")
+	// Issue a direct Headscale key for alice (server, hs_key_id NOT LIKE 'pending:%') -> fills slot 2/2.
+	if _, _, err := eDir.svc.IssueDeviceKey(ctx, registrar.Actor{Member: oDir}, "alice", "server"); err != nil {
+		t.Fatalf("IssueDeviceKey direct: %v", err)
+	}
+	canonDir, _ := registrar.GeneratePenCode()
+	hashDir := eDir.svc.HashOneTimeCode(canonDir)
+	if err := eDir.st.InsertDeviceKey(&store.DeviceKey{
+		MemberID:  mDir.ID,
+		Kind:      "personal",
+		HSKeyID:   "pending:" + hashDir,
+		ExpiresAt: now.Add(time.Hour).Unix(),
+		CodeHash:  hashDir,
+		HMACKeyID: eDir.svc.CodeHMACKeyID(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = eDir.svc.RedeemWithPurpose(ctx, registrar.OneTimeCodeTokenPrefix+registrar.FormatPenCode(canonDir), "", "personal")
+	if !errors.As(err, &de) || de.Kind != registrar.KindConflict || de.Code != "network_full" {
+		t.Fatalf("short code redeem blocked by direct HS key = %v, want KindConflict code=network_full", err)
+	}
+	dkDirAfter, err := eDir.st.DeviceKeyByCodeHash(hashDir)
+	if err != nil || dkDirAfter.CodeRedeemedAt != nil {
+		t.Fatalf("short code blocked by direct HS key burned code_redeemed_at: %+v (err=%v)", dkDirAfter, err)
+	}
+
+	// 5. Owner whose pre-minted short code is later redeemed once liveNodes >= MaxDevices + OwnerDeviceReserve
+	//    must be refused atomically inside ClaimDeviceKeyCode with network_full WITHOUT burning code_redeemed_at.
+	eCap := newTestEnvWithConfig(t, func(c *registrar.Config) {
+		c.MaxMembers = 4
+		c.MaxDevices = 2
+		c.Now = func() time.Time { return now }
+	})
+	oCap, err := eCap.svc.AddMember(ctx, cli, "alice", "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aOCap := registrar.Actor{Member: oCap}
+	eCap.addDevice(t, "alice", "personal", "a1", "100.64.0.10", "")
+	eCap.addDevice(t, "alice", "personal", "a2", "100.64.0.11", "")
+	// live=2 < MaxDevices(2)+OwnerDeviceReserve(2)=4 -> alice can issue a personal short code.
+	aliceExtraCode, err := eCap.svc.IssueDeviceCodeRecord(ctx, aOCap, "alice", "personal", registrar.DeviceKeyOptions{})
+	if err != nil {
+		t.Fatalf("IssueDeviceCodeRecord(alice extra): %v", err)
+	}
+	// Another 2 live devices push live to 4 == MaxDevices+OwnerDeviceReserve.
+	eCap.addDevice(t, "alice", "server", "s1", "100.64.0.12", "")
+	eCap.addDevice(t, "alice", "server", "s2", "100.64.0.13", "")
+	_, err = eCap.svc.RedeemWithPurpose(ctx, registrar.OneTimeCodeTokenPrefix+aliceExtraCode.Code, "", "personal")
+	if !errors.As(err, &de) || de.Kind != registrar.KindConflict || de.Code != "network_full" {
+		t.Fatalf("owner at reserve cap redeem = %v, want KindConflict code=network_full", err)
+	}
+	canonAliceExtra, _ := registrar.CanonicalizePenCode(aliceExtraCode.Code)
+	dkAliceExtra, err := eCap.st.DeviceKeyByCodeHash(eCap.svc.HashOneTimeCode(canonAliceExtra))
+	if err != nil || dkAliceExtra.CodeRedeemedAt != nil {
+		t.Fatalf("owner at reserve cap short code burned: %+v (err=%v)", dkAliceExtra, err)
+	}
+
+	// 6. CLI BypassCap=true short code still redeems cleanly even when live >> MaxDevices + OwnerDeviceReserve.
+	cliSrvCode, err := e.svc.IssueDeviceCodeRecord(ctx, cli, "carol", "server", registrar.DeviceKeyOptions{})
+	if err != nil {
+		t.Fatalf("CLI IssueDeviceCodeRecord over cap: %v", err)
+	}
+	if enrCLI, err := e.svc.RedeemWithPurpose(ctx, registrar.OneTimeCodeTokenPrefix+cliSrvCode.Code, "", "share"); err != nil || enrCLI.AuthKey == "" {
+		t.Fatalf("CLI bypass_cap short code redeem over cap = (%+v, %v), want success", enrCLI, err)
 	}
 }

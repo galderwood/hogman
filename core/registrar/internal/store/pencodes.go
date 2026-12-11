@@ -165,14 +165,14 @@ func (s *Store) ActivePenCode() (*PenCode, error) {
 }
 
 // LatestClosedPenCodeWithMembers returns the most recently closed pen code that
-// still has at least one non-removed, non-owner member (for post-close leak containment).
+// still has at least one non-removed plain member (for post-close leak containment).
 func (s *Store) LatestClosedPenCodeWithMembers() (*PenCode, error) {
 	p, err := scanPenCode(s.db.QueryRow(`SELECT ` + penCodeSelectCols + `
 		FROM pen_codes pc LEFT JOIN members m ON m.id = pc.created_by
 		WHERE pc.closed_at IS NOT NULL
 		  AND EXISTS (
 		    SELECT 1 FROM members jm
-		    WHERE jm.pen_code_id = pc.id AND jm.status != 'removed' AND jm.role != 'owner'
+		    WHERE jm.pen_code_id = pc.id AND jm.status != 'removed' AND jm.role = 'member'
 		  )
 		ORDER BY pc.closed_at DESC, pc.id DESC
 		LIMIT 1`))
@@ -391,14 +391,14 @@ func (s *Store) ExpirePenCodes() ([]int64, error) {
 
 // InsertDeviceKeyAndClaimPenCode atomically checks maxDevices, increments
 // pen_codes.use_count (conditional on open + unexpired + below max_uses),
-// auto-closes the pen code if the cap is reached (or pen maxMembers is full),
+// auto-closes the pen code if max_uses, maxMembers, or maxDevices is reached,
 // inserts the device key, and records the redeem audit in one BEGIN IMMEDIATE tx.
 func (s *Store) InsertDeviceKeyAndClaimPenCode(k *DeviceKey, penCodeID int64, maxDevices, maxMembers int, audit *AuditRecord) (autoClosed bool, err error) {
 	err = withImmediateTx(s.db, func(c *sql.Conn) error {
 		ctx := context.Background()
 		ts := s.unixNow()
+		var usedSlots int
 		if maxDevices > 0 {
-			var usedSlots int
 			if err := c.QueryRowContext(ctx, `SELECT
 				(SELECT COUNT(*) FROM devices WHERE removed_at IS NULL) +
 				(SELECT COUNT(*) FROM device_keys WHERE used_at IS NULL AND revoked_at IS NULL AND expires_at > ?)`,
@@ -434,6 +434,10 @@ func (s *Store) InsertDeviceKeyAndClaimPenCode(k *DeviceKey, penCodeID int64, ma
 				shouldClose = true
 				closeDetail = fmt.Sprintf("pen member cap reached (%d/%d)", activeMembers, maxMembers)
 			}
+		}
+		if !shouldClose && maxDevices > 0 && usedSlots+1 >= maxDevices {
+			shouldClose = true
+			closeDetail = fmt.Sprintf("pen device cap reached (%d/%d)", usedSlots+1, maxDevices)
 		}
 		bypass := 0
 		if k.BypassCap {

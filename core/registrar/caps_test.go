@@ -449,7 +449,7 @@ func TestRedTeamRegressionsCapsSyncAndSelfDelete(t *testing.T) {
 	_, d1 := e.addDevice(t, "alice", "personal", "alice-1", "100.64.0.10", "")
 	if err := e.st.EnrollDeviceCapped(&store.Device{
 		MemberID: alice.ID, Kind: "personal", HSNodeID: d1.HSNodeID, Name: "alice-1", IPv4: "100.64.0.10",
-	}, 0, 1, 0); !errors.Is(err, store.ErrDeviceAlreadyEnrolled) {
+	}, 0, 1); !errors.Is(err, store.ErrDeviceAlreadyEnrolled) {
 		t.Fatalf("EnrollDeviceCapped for existing live node at cap = %v, want store.ErrDeviceAlreadyEnrolled", err)
 	}
 
@@ -517,20 +517,19 @@ func TestRedTeamRegressionsCapsSyncAndSelfDelete(t *testing.T) {
 	}
 	e.hs.onDeleteNode = nil
 
-	// 4. Per-owner personal-device floor on a grandfathered pen well above MaxDevices + 2.
+	// 4. Over-cap pen above MaxDevices + OwnerDeviceReserve: non-CLI owner personal
+	//    enrollment is strictly rejected (zero non-CLI override above the reserve
+	//    ceiling), while host CLI BypassCap=true remains the sole operator override.
 	e.addDevice(t, "alice", "server", "alice-s1", "100.64.0.11", "")
 	e.addDevice(t, "alice", "server", "alice-s2", "100.64.0.12", "")
 	e.addDevice(t, "alice", "server", "alice-s3", "100.64.0.13", "")
-	// Now 4 live devices vs MaxDevices=1 (> MaxDevices+2=3), owner1 has 0 personal devices:
-	// owner1 must still be able to add up to registrar.OwnerDeviceReserve (2) personal devices!
-	if _, _, err := e.svc.IssueDeviceKey(ctx, aOwner, "owner1", "personal"); err != nil {
-		t.Fatalf("owner personal key #1 on grandfathered pen must succeed: %v", err)
-	}
-	if _, _, err := e.svc.IssueDeviceKey(ctx, aOwner, "owner1", "personal"); err != nil {
-		t.Fatalf("owner personal key #2 on grandfathered pen must succeed: %v", err)
-	}
+	// Now 4 live devices vs MaxDevices=1 (> MaxDevices+OwnerDeviceReserve=3), owner1 has 0 personal slots:
+	// non-CLI IssueDeviceKey must be refused; CLI BypassCap=true succeeds.
 	if _, _, err := e.svc.IssueDeviceKey(ctx, aOwner, "owner1", "personal"); err == nil {
-		t.Fatal("owner personal key #3 on grandfathered pen should hit floor cap")
+		t.Fatal("non-CLI owner personal key above MaxDevices + OwnerDeviceReserve must be rejected")
+	}
+	if _, _, err := e.svc.IssueDeviceKey(ctx, cli, "owner1", "personal"); err != nil {
+		t.Fatalf("CLI BypassCap=true owner personal key on over-cap pen must succeed: %v", err)
 	}
 
 	// 5. SelfRemoveDevice background cleanup verifies machineKey + hs_delete_pending
@@ -667,5 +666,107 @@ func TestFreePlanCapsSixMembersTwelveDevicesAndOwnerReserve(t *testing.T) {
 	}
 	if _, _, err := e.svc.IssueDeviceKey(ctx, aOwner, "owner1", "personal"); err == nil {
 		t.Fatal("owner 3rd personal device beyond +2 reserve must be refused")
+	}
+}
+
+func TestPromoteDemoteCannotBypassOwnerDeviceReserve(t *testing.T) {
+	e := newTestEnvWithConfig(t, func(c *registrar.Config) {
+		c.MaxMembers = 4
+		c.MaxDevices = 2
+	})
+	ctx := context.Background()
+	cli := registrar.Actor{CLI: true}
+
+	alice, err := e.svc.AddMember(ctx, cli, "alice", "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := e.svc.AddMember(ctx, cli, "bob", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	carol, err := e.svc.AddMember(ctx, cli, "carol", "member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aAlice := registrar.Actor{Member: alice}
+	aBob := registrar.Actor{Member: bob}
+	aCarol := registrar.Actor{Member: carol}
+
+	// Fill MaxDevices=2 with non-owner devices, then fill OwnerDeviceReserve (+2) with alice's 2 personal devices.
+	// Total live devices = 4 == MaxDevices(2) + OwnerDeviceReserve(2).
+	e.addDevice(t, "carol", "personal", "carol-1", "100.64.0.10", "")
+	e.addDevice(t, "carol", "server", "carol-srv", "100.64.0.11", "")
+	e.addDevice(t, "alice", "personal", "alice-1", "100.64.0.12", "")
+	e.addDevice(t, "alice", "personal", "alice-2", "100.64.0.13", "")
+
+	// Promote bob -> owner (bob has 0 personal devices, while active owner alice already holds 2).
+	// Promoting bob MUST NOT allow bob to enroll a personal device past MaxDevices + OwnerDeviceReserve!
+	if err := e.svc.SetRole(ctx, aAlice, "bob", "owner"); err != nil {
+		t.Fatalf("SetRole(bob->owner): %v", err)
+	}
+	if _, _, err := e.svc.IssueDeviceKey(ctx, aBob, "bob", "personal"); err == nil {
+		t.Fatal("promoted co-owner bob bypassed MaxDevices + OwnerDeviceReserve via IssueDeviceKey")
+	}
+	if _, err := e.svc.IssueDeviceCodeRecord(ctx, aBob, "bob", "personal", registrar.DeviceKeyOptions{}); err == nil {
+		t.Fatal("promoted co-owner bob bypassed MaxDevices + OwnerDeviceReserve via IssueDeviceCodeRecord")
+	}
+	if err := e.svc.SetRole(ctx, aAlice, "bob", "member"); err != nil {
+		t.Fatalf("SetRole(bob->member): %v", err)
+	}
+
+	// Same check even for carol promoted -> owner.
+	if err := e.svc.SetRole(ctx, aAlice, "carol", "owner"); err != nil {
+		t.Fatalf("SetRole(carol->owner): %v", err)
+	}
+	if _, _, err := e.svc.IssueDeviceKey(ctx, aCarol, "carol", "personal"); err == nil {
+		t.Fatal("promoted co-owner carol bypassed MaxDevices + OwnerDeviceReserve")
+	}
+	if err := e.svc.SetRole(ctx, aAlice, "carol", "member"); err != nil {
+		t.Fatalf("SetRole(carol->member): %v", err)
+	}
+
+	// Owner-rotation bypass check: alice promotes bob -> owner, then alice self-demotes
+	// to admin leaving bob as the SOLE active owner with 0 personal devices at
+	// live == MaxDevices + OwnerDeviceReserve. Bob MUST still be rejected!
+	if err := e.svc.SetRole(ctx, aAlice, "bob", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.SetRole(ctx, aAlice, "alice", "admin"); err != nil {
+		t.Fatalf("SetRole(alice->admin): %v", err)
+	}
+	if _, _, err := e.svc.IssueDeviceKey(ctx, aBob, "bob", "personal"); err == nil {
+		t.Fatal("sole active owner bob with 0 personal devices bypassed MaxDevices + OwnerDeviceReserve via owner rotation")
+	}
+	if _, err := e.svc.IssueDeviceCodeRecord(ctx, aBob, "bob", "personal", registrar.DeviceKeyOptions{}); err == nil {
+		t.Fatal("sole active owner bob bypassed MaxDevices + OwnerDeviceReserve via IssueDeviceCodeRecord after owner rotation")
+	}
+	if err := e.st.EnrollDeviceCapped(&store.Device{
+		MemberID: bob.ID, Kind: "personal", HSNodeID: "bob-stray", Name: "bob-stray", IPv4: "100.64.0.99",
+	}, 0, 2); !errors.Is(err, store.ErrDeviceCapReached) {
+		t.Fatalf("EnrollDeviceCapped for rotated sole owner at MaxDevices+OwnerDeviceReserve = %v, want ErrDeviceCapReached", err)
+	}
+
+	// LOW #4: EnrollDeviceCappedAudited with keyID > 0 MUST reject a non-active member
+	// inside BEGIN IMMEDIATE even when baseMaxDevices == 0 (CLI BypassCap).
+	if err := e.svc.Suspend(ctx, aBob, "carol", "audit"); err != nil {
+		t.Fatal(err)
+	}
+	carolKey := &store.DeviceKey{
+		MemberID:  carol.ID,
+		Kind:      "personal",
+		HSKeyID:   "hs-carol-bypass",
+		ExpiresAt: time.Now().Add(time.Hour).Unix(),
+		BypassCap: true,
+	}
+	if err := e.st.InsertDeviceKey(carolKey); err != nil {
+		t.Fatal(err)
+	}
+	var mse *store.MemberStatusError
+	err = e.st.EnrollDeviceCapped(&store.Device{
+		MemberID: carol.ID, Kind: "personal", HSNodeID: "carol-suspended-node", Name: "carol-susp", IPv4: "100.64.0.98",
+	}, carolKey.ID, 0)
+	if !errors.As(err, &mse) || mse.Status != "suspended" {
+		t.Fatalf("EnrollDeviceCapped(keyID>0, suspended member, baseMaxDevices=0) = %v, want *MemberStatusError(suspended)", err)
 	}
 }

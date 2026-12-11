@@ -412,6 +412,9 @@ func (s *Service) claimLocked(a Actor, handle, rawName string, deviceID int64, r
 		if errors.Is(err, store.ErrPrivateNameRequired) {
 			return "", zeroFlags, bad("unlisted and pen_only are only supported on private names")
 		}
+		if errors.Is(err, store.ErrNameRetired) {
+			return "", zeroFlags, conflict("%s is retired and cannot be reused", name)
+		}
 		return "", zeroFlags, err
 	}
 	return fqdn, flags, nil

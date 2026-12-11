@@ -28,17 +28,15 @@ const DEFAULT_PINNED_QUINT = path.join(PENLOCK_DIR, "node_modules/.bin/quint");
 
 const RANDOM_WALK_SEEDS = ["201", "202", "203", "204"];
 const RANDOM_WALK_STEPS = "30";
+const MIN_SCENARIO_TRACES = 11;
 
 function cmpStr(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function parseArgs(argv) {
-  const defaultQuint =
-    process.env.QUINT_BIN ||
-    (fs.existsSync(DEFAULT_PINNED_QUINT) ? DEFAULT_PINNED_QUINT : "quint");
   const opts = {
-    quintBin: defaultQuint,
+    quintBin: process.env.QUINT_BIN || DEFAULT_PINNED_QUINT,
     specPath: DEFAULT_SPEC_PATH,
     outPath: "",
   };
@@ -260,8 +258,10 @@ function main() {
       .filter((f) => /^scenario_.+_\d+\.itf\.json$/.test(f))
       .sort(cmpStr);
 
-    if (scenarioFiles.length === 0) {
-      throw new Error("no ITF scenario traces were emitted by quint test");
+    if (scenarioFiles.length < MIN_SCENARIO_TRACES) {
+      throw new Error(
+        `expected at least ${MIN_SCENARIO_TRACES} ITF scenario traces from quint test, got ${scenarioFiles.length}`
+      );
     }
 
     const seenTestNames = new Set();

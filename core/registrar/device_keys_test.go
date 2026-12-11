@@ -534,7 +534,7 @@ func TestCancelVsJoinConcurrencyAndCancelledKeyNeverJoins(t *testing.T) {
 		Name:     "should-not-enroll",
 		IPv4:     "100.64.0.91",
 	}
-	if err := e.st.EnrollDeviceCappedAudited(strayDev, minted.ID, 0, 0, nil); !errors.Is(err, store.ErrDeviceKeyAlreadyRevoked) {
+	if err := e.st.EnrollDeviceCappedAudited(strayDev, minted.ID, 0, nil); !errors.Is(err, store.ErrDeviceKeyAlreadyRevoked) {
 		t.Fatalf("EnrollDeviceCappedAudited on cancelled key = %v, want ErrDeviceKeyAlreadyRevoked", err)
 	}
 	if _, err := e.st.DeviceByHSNodeID("hs-cancelled-direct"); !errors.Is(err, store.ErrNotFound) {

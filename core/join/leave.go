@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,8 +14,11 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/mesh"
 	"github.com/galderwood/hogman/core/join/internal/nativehost"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/platform"
 	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
@@ -26,6 +31,7 @@ type leaveRisk int
 const (
 	leaveRiskNone leaveRisk = iota
 	leaveRiskSoleOwnerLastDevice
+	leaveRiskActiveOwnerKey
 	leaveRiskDeleted
 	leaveRiskRevoked
 	leaveRiskSleeping
@@ -223,12 +229,26 @@ func (r *leaveRunner) leaveCmd(args []string, o options) error {
 
 // removeConfirmedDeletedPen cleans up a pen already verified as permanently
 // deleted (410 {"state":"deleted"}) during `hogman update`.
+// Never silently wipes a pen where this device holds an active Pen Lock Owner
+// signing key (or where Pen Lock state cannot be verified), because a
+// compromised control server could forge 410 to trick `hogman update` into
+// destroying the Owner's signing key (H6).
 func (r *leaveRunner) removeConfirmedDeletedPen(zone string) error {
 	targets := matchLeaveTargets(r.localLeaveTargets(), leaveKey(zone))
 	if len(targets) == 0 {
 		return nil
 	}
 	for _, t := range targets {
+		if t.cfg != nil {
+			switch r.penLockLeaveRisk(filepath.Join(r.cfgBase(), t.zone)) {
+			case leaveRiskSoleOwnerLastDevice:
+				return errorf("refusing automatic removal of %s during update: this computer holds the sole active Pen Lock Owner signing key (or Pen Lock state could not be verified).\n"+
+					"  If %s was genuinely deleted, confirm manually with: %s leave %s", t.zone, t.zone, cliBinaryName(), t.zone)
+			case leaveRiskActiveOwnerKey:
+				return errorf("refusing automatic removal of %s during update: this computer holds an active Pen Lock Owner signing key.\n"+
+					"  Run '%s lock remove-key --reason routine' from another Owner device first, or confirm manually with: %s leave %s", t.zone, cliBinaryName(), cliBinaryName(), t.zone)
+			}
+		}
 		t.deleted = true
 		t.quietDone = true
 		if err := r.leaveOne(t); err != nil {
@@ -388,6 +408,23 @@ func (r *leaveRunner) checkCanLeaveWithRisk(t leaveTarget, o options) (leaveRisk
 			return risk, errorf("the name didn't match, so %s was not left", t.zone)
 		}
 		return risk, nil
+	case leaveRiskActiveOwnerKey:
+		warning = fmt.Sprintf(
+			"This computer holds an active Pen Lock Owner signing key for %s (leaving will permanently destroy this device's local signing key).\n"+
+				"  Recommended: run '%s lock remove-key <key-id> --reason routine' from another Owner device first so active attestations are re-signed cleanly.",
+			t.zone, cliBinaryName())
+		if !r.ui.IsTerminal() {
+			if !o.force {
+				return risk, errorf("this computer holds an active Pen Lock Owner signing key for %s; run '%s lock remove-key --reason routine' from another Owner device first, run interactively to confirm, or pass --force.",
+					t.zone, cliBinaryName())
+			}
+			r.ui.Say("\n⚠ %s", warning)
+			return risk, nil
+		}
+		if !r.ui.TypedConfirm(t.zone, warning) {
+			return risk, errorf("the name didn't match, so %s was not left", t.zone)
+		}
+		return risk, nil
 	case leaveRiskSleeping:
 		warning = fmt.Sprintf(
 			"%s is asleep (an owner can still wake or renew it).\n"+
@@ -424,8 +461,55 @@ func (r *leaveRunner) checkCanLeaveWithRisk(t leaveTarget, o options) (leaveRisk
 	return risk, nil
 }
 
+// penLockLeaveRisk inspects local Pen Lock state (never trusting the control
+// server) to guard active Owner signing keys during leave and update cleanup.
+// Fails closed to leaveRiskSoleOwnerLastDevice whenever penlock.json exists on
+// disk and cannot be loaded or its local NetworkLockKey cannot be verified (H6),
+// and returns leaveRiskActiveOwnerKey when this device holds one of multiple
+// active Owner signing keys (M5 / Spec §3).
+func (r *leaveRunner) penLockLeaveRisk(dir string) leaveRisk {
+	pinPath := filepath.Join(dir, penlockrt.PinStateFilename)
+	if _, err := os.Stat(pinPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return leaveRiskNone
+		}
+		return leaveRiskSoleOwnerLastDevice
+	}
+	mgr, err := penlockrt.NewManager(dir, nil)
+	if err != nil {
+		return leaveRiskSoleOwnerLastDevice
+	}
+	if !mgr.IsLocked() {
+		return leaveRiskNone
+	}
+	st, serr := mesh.OpenFileStateStore(dir)
+	if serr != nil {
+		return leaveRiskSoleOwnerLastDevice
+	}
+	_, edPriv, kerr := penlockrt.ReadNetworkLockKeyFromStateStore(st)
+	if kerr != nil {
+		return leaveRiskSoleOwnerLastDevice
+	}
+	var keyID [penlock.PubKeySize]byte
+	copy(keyID[:], edPriv.Public().(ed25519.PublicKey))
+	clear(edPriv)
+	if errors.Is(mgr.CheckOwnerLogoutGuard(keyID), penlockrt.ErrSoleOwnerSigningKey) {
+		return leaveRiskSoleOwnerLastDevice
+	}
+	if isActive, _ := mgr.IsActiveAuthorityKey(keyID); isActive {
+		return leaveRiskActiveOwnerKey
+	}
+	return leaveRiskNone
+}
+
 func (r *leaveRunner) defaultAssessLeaveRisk(cfg *state.AgentConfig, controlCA string) leaveRisk {
-	if st, d := agent.VerifyEndpointDetail(filepath.Join(r.cfgBase(), cfg.Zone), cfg); d.Verified {
+	dir := filepath.Join(r.cfgBase(), cfg.Zone)
+	// Pen Lock Owner Logout Guard: enforce locally pinned signing-key checks
+	// before consulting the control plane or endpoint status.
+	if plRisk := r.penLockLeaveRisk(dir); plRisk != leaveRiskNone {
+		return plRisk
+	}
+	if st, d := agent.VerifyEndpointDetail(dir, cfg); d.Verified {
 		if st == agent.EndpointDeleted && d.Deleted {
 			return leaveRiskDeleted
 		}

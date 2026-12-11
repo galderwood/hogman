@@ -262,6 +262,22 @@ func VerifySiteAttestation(
 	return verifySiteAttestation(snap, rev, raw, now, ownerWatermark, true)
 }
 
+// VerifySiteAttestationDeferNodeRevocation verifies a SiteAttestation using all
+// signature, delegation, domain, revocation-log-gap, member-revocation, and
+// site-revocation checks while deferring IsNodePubKeyRevoked. Callers syncing
+// candidate SiteAttestations into a local cache use this so a winning binding
+// pointing to a revoked host (or an owner_override lockout on a revoked host)
+// is retained instead of falling back to a superseded lower site_seq.
+func VerifySiteAttestationDeferNodeRevocation(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	now int64,
+	ownerWatermark int64,
+) (VerifiedSite, error) {
+	return verifySiteAttestation(snap, rev, raw, now, ownerWatermark, false)
+}
+
 func verifySiteAttestation(
 	snap AuthoritySnapshot,
 	rev RevocationState,

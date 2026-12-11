@@ -1,0 +1,413 @@
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/galderwood/hogman/core/internal/clierr"
+	"github.com/galderwood/hogman/core/join/internal/agent"
+	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	"github.com/galderwood/hogman/core/join/internal/state"
+)
+
+func init() {
+	newDefaultLockService = func() lockService {
+		return &desktopLockService{configBase: state.ConfigBase}
+	}
+}
+
+type desktopLockService struct {
+	configBase func() string
+}
+
+func (s *desktopLockService) base() string {
+	if s != nil && s.configBase != nil {
+		return s.configBase()
+	}
+	return state.ConfigBase()
+}
+
+func (s *desktopLockService) resolvePen(query string) (dir string, cfg *state.AgentConfig, err error) {
+	base := s.base()
+	pens := state.LoadInstalledPenConfigs(base)
+	if len(pens) == 0 {
+		return "", nil, clierr.Errorf("this computer hasn't joined any pens yet (run 'hogman join' first)")
+	}
+	q := strings.TrimSpace(query)
+	if q == "" {
+		if len(pens) == 1 {
+			return filepath.Join(base, pens[0].Zone), pens[0], nil
+		}
+		names := make([]string, len(pens))
+		for i, p := range pens {
+			names[i] = p.Zone
+		}
+		return "", nil, clierr.Errorf("multiple pens installed (%s); pass --pen <name>", strings.Join(names, ", "))
+	}
+	var matches []*state.AgentConfig
+	for _, p := range pens {
+		if link.PenMatchesQuery(p.Zone, p.LoginServer, q) {
+			matches = append(matches, p)
+		}
+	}
+	if len(matches) == 0 {
+		return "", nil, clierr.Errorf("no installed pen matches %q", q)
+	}
+	if len(matches) > 1 {
+		names := make([]string, len(matches))
+		for i, p := range matches {
+			names[i] = p.Zone
+		}
+		return "", nil, clierr.Errorf("%q matches multiple pens (%s); pass the full zone", q, strings.Join(names, ", "))
+	}
+	return filepath.Join(base, matches[0].Zone), matches[0], nil
+}
+
+func decodeHex16(s string) (out [penlock.StateIDSize]byte) {
+	if b, err := hex.DecodeString(s); err == nil && len(b) == penlock.StateIDSize {
+		copy(out[:], b)
+	}
+	return out
+}
+
+func decodeHex32(s string) (out [penlock.PubKeySize]byte) {
+	if b, err := hex.DecodeString(s); err == nil && len(b) == penlock.PubKeySize {
+		copy(out[:], b)
+	}
+	return out
+}
+
+func unixToTime(u int64) time.Time {
+	if u <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(u, 0).UTC()
+}
+
+func (s *desktopLockService) Status(ctx context.Context, pen string) (*LockStatusView, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var dto agent.PenLockStatusDTO
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodGet, "/pen-lock/status", nil, &dto); err != nil {
+		return nil, err
+	}
+	keys := make([]LockAuthorityKeyView, len(dto.ActiveKeys))
+	for i, k := range dto.ActiveKeys {
+		keys[i] = LockAuthorityKeyView{
+			KeyID:      k.KeyID,
+			Votes:      k.Votes,
+			Label:      k.Label,
+			ThisDevice: k.ThisDevice,
+		}
+	}
+	return &LockStatusView{
+		Enabled:            dto.Enabled,
+		PenZone:            dto.PenZone,
+		GenesisAUMHash:     dto.GenesisAUMHash,
+		TKAHead:            dto.TKAHead,
+		TKAStateID:         decodeHex16(dto.TKAStateIDHex),
+		NodePubKey:         decodeHex32(dto.NodePubKeyHex),
+		DeviceKind:         dto.DeviceKind,
+		SASDisplay:         dto.SASDisplay,
+		ActiveKeys:         keys,
+		RevLog:             LockRevLogSummary(dto.RevLog),
+		LastSyncedAt:       unixToTime(dto.LastSyncedUnix),
+		EarliestExpiryAt:   unixToTime(dto.EarliestExpiryUnix),
+		ClockWatermarkUnix: dto.ClockWatermarkUnix,
+		Warnings:           dto.Warnings,
+	}, nil
+}
+
+func (s *desktopLockService) Init(ctx context.Context, pen string, opts LockInitOpts) (*LockInitResult, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var resp agent.PenLockInitResp
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/init", agent.PenLockInitReq{Confirmed: opts.Confirmed}, &resp); err != nil {
+		return nil, err
+	}
+	return &LockInitResult{
+		PenZone:              resp.PenZone,
+		GenesisAUMHash:       resp.GenesisAUMHash,
+		TKAHead:              resp.TKAHead,
+		AuthorityKeyID:       resp.AuthorityKeyID,
+		TKAStateID:           decodeHex16(resp.TKAStateIDHex),
+		NodePubKey:           decodeHex32(resp.NodePubKeyHex),
+		DisablementSecretHex: resp.DisablementSecretHex,
+		BackupKeyHint:        resp.BackupKeyHint,
+	}, nil
+}
+
+func (s *desktopLockService) Invite(ctx context.Context, pen, handle, role string) (*LockInviteResult, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var resp agent.PenLockInviteResp
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/invite", agent.PenLockInviteReq{
+		Handle: handle,
+		Role:   role,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return &LockInviteResult{
+		PenZone:   resp.PenZone,
+		Handle:    resp.Handle,
+		Role:      resp.Role,
+		Token:     resp.Token,
+		ExpiresAt: unixToTime(resp.ExpiresAtUnix),
+	}, nil
+}
+
+func (s *desktopLockService) LookupPendingApproval(ctx context.Context, pen, target string) (*LockPendingDevice, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var dto agent.PenLockPendingDeviceDTO
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/lookup-approval", agent.PenLockLookupApprovalReq{
+		Target: target,
+	}, &dto); err != nil {
+		return nil, err
+	}
+	return &LockPendingDevice{
+		PenZone:     dto.PenZone,
+		Target:      dto.Target,
+		Handle:      dto.Handle,
+		MemberUID:   dto.MemberUID,
+		KnownMember: dto.KnownMember,
+		DeviceName:  dto.DeviceName,
+		Kind:        dto.Kind,
+		NodePubKey:  decodeHex32(dto.NodePubKeyHex),
+		NodeKeyText: dto.NodeKeyText,
+		TKAStateID:  decodeHex16(dto.TKAStateIDHex),
+		SiteFQDN:    dto.SiteFQDN,
+	}, nil
+}
+
+func (s *desktopLockService) Approve(ctx context.Context, pen string, req LockApproveRequest) (*LockApproveResult, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var resp agent.PenLockApproveResp
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/approve", agent.PenLockApproveReq{
+		Target:        req.Target,
+		VerifiedSAS:   req.VerifiedSAS,
+		NodePubKeyHex: req.NodePubKeyHex,
+		MemberUID:     req.MemberUID,
+		Handle:        req.Handle,
+		Kind:          req.Kind,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return &LockApproveResult{
+		PenZone:     resp.PenZone,
+		Target:      resp.Target,
+		Handle:      resp.Handle,
+		DeviceName:  resp.DeviceName,
+		Kind:        resp.Kind,
+		VerifiedSAS: resp.VerifiedSAS,
+		TKAHead:     resp.TKAHead,
+	}, nil
+}
+
+func (s *desktopLockService) Kick(ctx context.Context, pen, handle string) (*LockKickResult, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var resp agent.PenLockKickResp
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/kick", agent.PenLockHandleReq{Handle: handle}, &resp); err != nil {
+		return nil, err
+	}
+	return &LockKickResult{
+		PenZone:               resp.PenZone,
+		Handle:                resp.Handle,
+		MemberID:              resp.MemberID,
+		RevLogSeq:             resp.RevLogSeq,
+		DirectPushAttempted:   resp.DirectPushAttempted,
+		DirectPushSucceeded:   resp.DirectPushSucceeded,
+		ControlRelaySynced:    resp.ControlRelaySynced,
+		RegistrarKicked:       resp.RegistrarKicked,
+		FailedDirectPushHosts: resp.FailedDirectPushHosts,
+	}, nil
+}
+
+func (s *desktopLockService) Demote(ctx context.Context, pen, handle string) (*LockDemoteResult, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var resp agent.PenLockDemoteResp
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/demote", agent.PenLockHandleReq{Handle: handle}, &resp); err != nil {
+		return nil, err
+	}
+	return &LockDemoteResult{
+		PenZone:               resp.PenZone,
+		Handle:                resp.Handle,
+		MemberID:              resp.MemberID,
+		PreviousRole:          resp.PreviousRole,
+		NewRole:               resp.NewRole,
+		NewRoleEpoch:          resp.NewRoleEpoch,
+		RevLogSeq:             resp.RevLogSeq,
+		DirectPushAttempted:   resp.DirectPushAttempted,
+		DirectPushSucceeded:   resp.DirectPushSucceeded,
+		FailedDirectPushHosts: resp.FailedDirectPushHosts,
+	}, nil
+}
+
+func (s *desktopLockService) LookupRemoveKeyPlan(ctx context.Context, pen, keyID, reason string) (*LockRemoveKeyPlan, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var dto agent.PenLockRemoveKeyPlanDTO
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/lookup-remove-key", agent.PenLockRemoveKeyReq{
+		KeyID:  keyID,
+		Reason: reason,
+	}, &dto); err != nil {
+		return nil, err
+	}
+	entries := make([]LockRevEntrySummary, len(dto.RevocationEntries))
+	for i, e := range dto.RevocationEntries {
+		entries[i] = LockRevEntrySummary{
+			EntryHashHex: e.EntryHashHex,
+			Seq:          e.Seq,
+			IssuedAt:     unixToTime(e.IssuedAtUnix),
+			Targets:      e.Targets,
+			UnseenServer: e.UnseenServer,
+		}
+	}
+	return &LockRemoveKeyPlan{
+		PenZone:                    dto.PenZone,
+		KeyID:                      dto.KeyID,
+		KeyLabel:                   dto.KeyLabel,
+		TKAStateID:                 decodeHex16(dto.TKAStateIDHex),
+		NodePubKey:                 decodeHex32(dto.NodePubKeyHex),
+		LocalRevocationsToCarry:    dto.LocalRevocationsToCarry,
+		UnseenServerRevocations:    dto.UnseenServerRevocations,
+		RevocationEntries:          entries,
+		AffectedMemberDelegations:  dto.AffectedMemberDelegations,
+		AffectedDeviceAttestations: dto.AffectedDeviceAttestations,
+		AffectedSiteAttestations:   dto.AffectedSiteAttestations,
+		AffectedSigCredentials:     dto.AffectedSigCredentials,
+	}, nil
+}
+
+func (s *desktopLockService) RemoveKey(ctx context.Context, pen, keyID, reason string, opts LockRemoveKeyOpts) (*LockRemoveKeyResult, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var resp agent.PenLockRemoveKeyResp
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/remove-key", agent.PenLockRemoveKeyReq{
+		KeyID:                   keyID,
+		Reason:                  reason,
+		Confirmed:               opts.Confirmed,
+		CarryForwardEntryHashes: opts.CarryForwardEntryHashes,
+		TargetNodePubKeyHex:     opts.TargetNodePubKeyHex,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return &LockRemoveKeyResult{
+		PenZone:               resp.PenZone,
+		KeyID:                 resp.KeyID,
+		Reason:                resp.Reason,
+		TKAHead:               resp.TKAHead,
+		CarriedForwardCount:   resp.CarriedForwardCount,
+		ResignedDelegations:   resp.ResignedDelegations,
+		ResignedDevices:       resp.ResignedDevices,
+		ResignedSites:         resp.ResignedSites,
+		RevokedDelegations:    resp.RevokedDelegations,
+		RevokedDevices:        resp.RevokedDevices,
+		RevokedSites:          resp.RevokedSites,
+		RotatedSigCredentials: resp.RotatedSigCredentials,
+		DirectPushAttempted:   resp.DirectPushAttempted,
+		DirectPushSucceeded:   resp.DirectPushSucceeded,
+		FailedDirectPushHosts: resp.FailedDirectPushHosts,
+	}, nil
+}
+
+func (s *desktopLockService) Relink(ctx context.Context, pen, handle string) (*LockRelinkResult, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var resp agent.PenLockRelinkResp
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/relink", agent.PenLockHandleReq{Handle: handle}, &resp); err != nil {
+		return nil, err
+	}
+	return &LockRelinkResult{
+		PenZone:           resp.PenZone,
+		Handle:            resp.Handle,
+		MemberID:          resp.MemberID,
+		ResignedServers:   resp.ResignedServers,
+		ResignedSites:     resp.ResignedSites,
+		OwnerOverride:     resp.OwnerOverride,
+		RevokedOldPubKeys: resp.RevokedOldPubKeys,
+		Token:             resp.Token,
+		ExpiresAt:         unixToTime(resp.ExpiresAtUnix),
+	}, nil
+}
+
+func (s *desktopLockService) ResetClockWatermark(ctx context.Context, pen string, confirmed bool) error {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return err
+	}
+	return agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/reset-clock-watermark", agent.PenLockConfirmReq{Confirmed: confirmed}, nil)
+}
+
+func (s *desktopLockService) PlanRevive(ctx context.Context, pen string) (*LockRevivePlan, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var dto agent.PenLockRevivePlanDTO
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodGet, "/pen-lock/plan-revive", nil, &dto); err != nil {
+		return nil, err
+	}
+	plan := &LockRevivePlan{PenZone: dto.PenZone}
+	for _, m := range dto.Members {
+		plan.Members = append(plan.Members, LockReviveMember{Handle: m.Handle, MemberID: m.MemberID, Role: m.Role})
+	}
+	for _, d := range dto.Devices {
+		plan.Devices = append(plan.Devices, LockReviveDevice{
+			Handle: d.Handle, DeviceName: d.DeviceName, Kind: d.Kind, NodeKey: d.NodeKey, ExpiredAt: unixToTime(d.ExpiredAtUnix),
+		})
+	}
+	for _, st := range dto.Sites {
+		plan.Sites = append(plan.Sites, LockReviveSite{
+			FQDN: st.FQDN, Handle: st.Handle, NodeKey: st.NodeKey, ExpiredAt: unixToTime(st.ExpiredAtUnix),
+		})
+	}
+	return plan, nil
+}
+
+func (s *desktopLockService) Revive(ctx context.Context, pen string, confirmed bool) (*LockReviveResult, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var resp agent.PenLockReviveResp
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/revive", agent.PenLockConfirmReq{Confirmed: confirmed}, &resp); err != nil {
+		return nil, err
+	}
+	return &LockReviveResult{
+		PenZone:         resp.PenZone,
+		ResignedMembers: resp.ResignedMembers,
+		ResignedDevices: resp.ResignedDevices,
+		ResignedSites:   resp.ResignedSites,
+		NewExpiresAt:    unixToTime(resp.NewExpiresAtUnix),
+		TKAHead:         resp.TKAHead,
+	}, nil
+}

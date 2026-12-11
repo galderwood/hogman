@@ -117,6 +117,7 @@ type cliHandlers struct {
 	shareStart    func(name, target, rawLink string, o options) error
 	shareList     func(pen string, asJSON bool) error
 	shareStop     func(name string, o options) error
+	lock          lockService
 	bridge        func(bo bridge.Options) error
 	agent         func(dir string) error
 	agentLogout   func(dir string)
@@ -189,6 +190,7 @@ func defaultCLIHandlers() cliHandlers {
 		},
 		shareList:   func(pen string, asJSON bool) error { return share.List(pen, asJSON, u) },
 		shareStop:   func(name string, o options) error { return share.StopCmd(name, o.pen, o.force, u) },
+		lock:        newDefaultLockService(),
 		bridge:      bridge.RunCommand,
 		agent:       agent.Run,
 		agentLogout: agent.Logout,
@@ -265,24 +267,52 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 			}
 			if len(args) == 0 {
 				if o.linkStdin {
-					raw, err := u.ReadJoinLink(true, nil)
+					raw, err := u.ReadSecretJoinToken(true, nil)
 					if err != nil {
 						return err
+					}
+					if err := RejectDisallowedSeedURL(raw); err != nil {
+						return err
+					}
+					if _, tok, err := ClassifyJoinInput(raw); err != nil {
+						return err
+					} else if tok != nil {
+						tok.Zeroize()
 					}
 					return h.join(raw, o)
 				}
 				_ = cmd.Help()
 				return &clierr.UsageError{}
 			}
+			for _, a := range args {
+				if err := RejectSeedBearingArgv(a); err != nil {
+					return err
+				}
+			}
 			if len(args) == 1 {
+				isPenLock, tok, err := ClassifyJoinInput(args[0])
+				if tok != nil {
+					tok.Zeroize()
+				}
+				if err != nil {
+					return usageErrorf("%v", err)
+				}
 				trimmed := link.TrimMatchingQuotes(args[0])
-				if strings.Contains(trimmed, "://") || link.LooksLikePenCode(trimmed) {
+				if isPenLock || strings.Contains(trimmed, "://") || link.LooksLikePenCode(trimmed) {
 					if o.linkStdin {
 						return usageErrorf("cannot pass both a join link argument and --link-stdin")
 					}
 					return h.join(args[0], o)
 				}
+				if mayContainSecretArg(args[0]) {
+					return usageErrorf("unknown command (run 'hogman --help' for usage)")
+				}
 				return usageErrorf("unknown command %q (run 'hogman --help' for usage)", args[0])
+			}
+			for _, a := range args {
+				if mayContainSecretArg(a) {
+					return usageErrorf("unexpected arguments (run 'hogman --help' for usage)")
+				}
 			}
 			return usageErrorf("unexpected arguments %q (run 'hogman --help' for usage)", strings.Join(args, " "))
 		},
@@ -320,6 +350,7 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 		newRestartCmd(h, &o),
 		newBrowserSetupCmd(h, &o),
 		newShareCmd(h, u, &o),
+		newLockCmd(h, u, &o),
 		newBridgeCmd(h),
 		newVersionCmd(h),
 		newCompletionCmd(root, h),
@@ -378,6 +409,10 @@ func runCLI(args []string, h cliHandlers) int {
 		strings.HasPrefix(msg, "accepts ") ||
 		strings.HasPrefix(msg, "requires ") ||
 		strings.HasPrefix(msg, "unknown command ") {
+		if msgEchoesSecretArg(args, msg) {
+			fmt.Fprintf(h.errOut, "\n✗ invalid command or flag (run 'hogman --help' for usage)\n")
+			return 2
+		}
 		fmt.Fprintf(h.errOut, "\n✗ %s\n", msg)
 		return 2
 	}

@@ -1,14 +1,18 @@
 package share
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -24,6 +28,8 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/mesh"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
@@ -136,10 +142,16 @@ func openNodeWithMonitor(ctx context.Context, dir string, c *state.ShareConfig, 
 		node.Close()
 		return nil, nil, nil, nil, Permanent(err)
 	}
-	hc := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
-		DialContext:     func(ctx context.Context, _, addr string) (net.Conn, error) { return a.Dial(ctx, addr) },
-		TLSClientConfig: &tls.Config{RootCAs: pool},
-	}}
+	hc := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: &http.Transport{
+			DialContext:     func(ctx context.Context, _, addr string) (net.Conn, error) { return a.Dial(ctx, addr) },
+			TLSClientConfig: &tls.Config{RootCAs: pool},
+		},
+	}
 	return node, a, hc, connMon, nil
 }
 
@@ -201,9 +213,20 @@ func ClaimName(ctx context.Context, hc *http.Client, c *state.ShareConfig, dir s
 // so the caller can move the directory to ShareDir(zone, label) without renaming
 // open state files.
 func ClaimPrivateNameBootstrap(ctx context.Context, stagingDir string, c *state.ShareConfig) error {
-	node, _, hc, err := OpenNode(ctx, stagingDir, c)
+	mgr, err := penlockrt.NewManager(stagingDir, nil)
+	if err != nil {
+		return Permanent(fmt.Errorf("invalid pen lock state: %w", err))
+	}
+	node, shareAgent, hc, err := OpenNode(ctx, stagingDir, c)
 	if err != nil {
 		return err
+	}
+	if err := ensureSharePenLock(ctx, stagingDir, c.Zone, node, mgr); err != nil {
+		_ = node.Close()
+		return err
+	}
+	if mgr.IsLocked() {
+		shareAgent.PenLock = mgr
 	}
 	lastCode, err := ClaimName(ctx, hc, c, stagingDir)
 	if err != nil {
@@ -223,7 +246,168 @@ func ClaimPrivateNameBootstrap(ctx context.Context, stagingDir string, c *state.
 	return nil
 }
 
-const shareReadyMarker = ".ready"
+const (
+	shareReadyMarker         = ".ready"
+	pendingSharePinFilename  = "pending_penlock_pin.json"
+	sharePinSyncPollAttempts = 30
+	sharePinSyncPollInterval = time.Second
+)
+
+// PendingSharePin holds the out-of-band genesis_aum_hash (and optional pinned
+// core node key) staged when creating a share on a locked pen, before the
+// share's own tsnet node completes VerifyNonFirstGenesisPin.
+type PendingSharePin struct {
+	PenZone        string `json:"pen_zone"`
+	GenesisAUMHash string `json:"genesis_aum_hash"`
+	CoreNodePubKey string `json:"core_node_pubkey,omitempty"`
+}
+
+func savePendingSharePin(dir string, pin *PendingSharePin) error {
+	if pin == nil {
+		return nil
+	}
+	raw, err := json.MarshalIndent(pin, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	return fsutil.WriteFileAtomic(filepath.Join(dir, pendingSharePinFilename), raw, 0o600)
+}
+
+func loadPendingSharePin(dir string) (*PendingSharePin, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, pendingSharePinFilename))
+	if err != nil {
+		return nil, err
+	}
+	var pin PendingSharePin
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&pin); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", pendingSharePinFilename, err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("trailing data in %s", pendingSharePinFilename)
+	}
+	return &pin, nil
+}
+
+func removePendingSharePin(dir string) error {
+	if err := os.Remove(filepath.Join(dir, pendingSharePinFilename)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// ensureSharePenLock enforces C4 fail-closed Pen Lock initialization on shares:
+//   - If pending_penlock_pin.json exists and mgr is not yet locked, runs
+//     VerifyNonFirstGenesisPin against the staged genesis_aum_hash before any
+//     share traffic, name claim, or ACME request is allowed. On mismatch or
+//     timeout, closes node and wipes <dir>/node + penlock state while leaving
+//     pending_penlock_pin.json in place so restart can never boot unlocked.
+//   - If mgr is still unlocked, checks lc.TailnetLockStatus: if TKA is enabled
+//     on the pen without a local pin, refuses to serve unlocked (fail closed).
+func ensureSharePenLock(ctx context.Context, dir, zone string, node *tsnet.Server, mgr *penlockrt.Manager) error {
+	if mgr == nil || node == nil {
+		return nil
+	}
+	lc, err := node.LocalClient()
+	if err != nil {
+		return Permanent(fmt.Errorf("pen lock local client: %w", err))
+	}
+	return ensureSharePenLockWithClient(ctx, dir, zone, lc, func() { _ = node.Close() }, mgr)
+}
+
+func ensureSharePenLockWithClient(
+	ctx context.Context,
+	dir, zone string,
+	lc penlockrt.LocalTKAClient,
+	closeNode func(),
+	mgr *penlockrt.Manager,
+) error {
+	if mgr == nil || lc == nil {
+		return nil
+	}
+	pending, loadErr := loadPendingSharePin(dir)
+	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+		if closeNode != nil {
+			closeNode()
+		}
+		return Permanent(fmt.Errorf("pen lock pending pin unreadable: %w", loadErr))
+	}
+
+	if pending != nil && !mgr.IsLocked() {
+		if pending.PenZone != "" && pending.PenZone != zone {
+			if closeNode != nil {
+				closeNode()
+			}
+			_ = os.RemoveAll(filepath.Join(dir, "node"))
+			_ = penlockrt.WipePenLockState(dir)
+			return Permanent(fmt.Errorf("pen lock pending pin zone %q does not match share zone %q", pending.PenZone, zone))
+		}
+		genBytes, hexErr := hex.DecodeString(strings.TrimSpace(pending.GenesisAUMHash))
+		if hexErr != nil || len(genBytes) != 32 {
+			if closeNode != nil {
+				closeNode()
+			}
+			_ = os.RemoveAll(filepath.Join(dir, "node"))
+			_ = penlockrt.WipePenLockState(dir)
+			return Permanent(errors.New("pen lock pending pin has invalid genesis_aum_hash"))
+		}
+		var expectedGen [32]byte
+		copy(expectedGen[:], genBytes)
+		var corePub [32]byte
+		if pending.CoreNodePubKey != "" {
+			if cb, cerr := hex.DecodeString(strings.TrimSpace(pending.CoreNodePubKey)); cerr == nil && len(cb) == 32 {
+				copy(corePub[:], cb)
+			}
+		}
+
+		var pinErr error
+		for attempt := range sharePinSyncPollAttempts {
+			pinErr = mgr.VerifyNonFirstGenesisPin(ctx, lc, expectedGen, zone, corePub)
+			if pinErr == nil {
+				break
+			}
+			if !errors.Is(pinErr, penlockrt.ErrTKAStillSyncing) {
+				break
+			}
+			if attempt+1 < sharePinSyncPollAttempts {
+				t := time.NewTimer(sharePinSyncPollInterval)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					pinErr = ctx.Err()
+					goto pinDone
+				case <-t.C:
+				}
+			}
+		}
+	pinDone:
+		if pinErr != nil {
+			if closeNode != nil {
+				closeNode()
+			}
+			_ = os.RemoveAll(filepath.Join(dir, "node"))
+			_ = os.Remove(filepath.Join(dir, "authkey"))
+			_ = penlockrt.WipePenLockState(dir)
+			return Permanent(fmt.Errorf("pen lock genesis pin verification failed: %w", pinErr))
+		}
+		_ = removePendingSharePin(dir)
+	}
+
+	if !mgr.IsLocked() {
+		qctx, qcancel := context.WithTimeout(ctx, 5*time.Second)
+		st, serr := lc.TailnetLockStatus(qctx)
+		qcancel()
+		if serr == nil && st != nil && st.Enabled {
+			if closeNode != nil {
+				closeNode()
+			}
+			return Permanent(clierr.Errorf("this pen has Pen Lock enabled, but this share is missing a verified local Pen Lock pin (%s); re-enroll the share from a locked pen device", penlockrt.PinStateFilename))
+		}
+	}
+	return nil
+}
 
 // acmeDirForShare returns the shared per-computer ACME storage directory for
 // standard shares under state.SharesBase(), and falls back to <dir>/acme for
@@ -262,6 +446,17 @@ func isFreshShare(dir string) bool {
 // Serve runs a share until ctx ends. ready is called once its name and
 // certificate are in place.
 func Serve(ctx context.Context, dir string, u *ui.UI, ready func(*state.ShareConfig)) error {
+	mgr, err := penlockrt.NewManager(dir, nil)
+	if err != nil {
+		state.WriteShareStatus(dir, "error", fmt.Sprintf("invalid pen lock state: %v", err))
+		return Permanent(err)
+	}
+	return ServeWithPenLock(ctx, dir, u, ready, mgr)
+}
+
+// ServeWithPenLock runs a share until ctx ends, wiring pre-TLS ConnContext peer
+// pinning and unconditional Pen Lock caller verification when verifier is non-nil.
+func ServeWithPenLock(ctx context.Context, dir string, u *ui.UI, ready func(*state.ShareConfig), verifier PenLockVerifier) error {
 	c, err := state.LoadShare(dir)
 	if err != nil {
 		state.WriteShareStatus(dir, "error", err.Error())
@@ -302,12 +497,110 @@ func Serve(ctx context.Context, dir string, u *ui.UI, ready func(*state.ShareCon
 
 	legacyACMEDir := filepath.Join(dir, "acme")
 	fresh := isFreshShare(dir) // never got as far as a certificate
-	node, _, hc, connMon, err := openNodeWithMonitor(runCtx, dir, c, fsutil.DaemonLogger())
+	node, shareAgent, hc, connMon, err := openNodeWithMonitor(runCtx, dir, c, fsutil.DaemonLogger())
 	if err != nil {
 		return fail(err)
 	}
 	defer node.Close()
 	go connMon.Run(runCtx)
+
+	var (
+		penLockMgr *penlockrt.Manager
+		revLogSrv  *http.Server
+	)
+	if mgr, ok := verifier.(*penlockrt.Manager); ok && mgr != nil {
+		if perr := ensureSharePenLock(runCtx, dir, c.Zone, node, mgr); perr != nil {
+			return fail(perr)
+		}
+	}
+	if mgr, ok := verifier.(*penlockrt.Manager); ok && mgr != nil && mgr.IsLocked() {
+		penLockMgr = mgr
+		shareAgent.PenLock = mgr
+		lc, lerr := node.LocalClient()
+		if lerr != nil {
+			return fail(Permanent(fmt.Errorf("pen lock local client: %w", lerr)))
+		}
+		if perr := mgr.CheckLockPin(runCtx, lc, func() { _ = node.Close() }); perr != nil {
+			return fail(Permanent(fmt.Errorf("pen lock verification failed: %w", perr)))
+		}
+		go func() {
+			_ = mgr.RunLockPinGuard(runCtx, lc, penlockrt.DefaultLockPinGuardInterval, func() { _ = node.Close() })
+		}()
+		// Best-effort initial and periodic sync of Layer 2 state + revlog from home.<zone>.
+		syncCtx, syncCancel := context.WithTimeout(runCtx, 15*time.Second)
+		if _, serr := mgr.SyncFromControl(syncCtx, hc, c.Zone); serr != nil {
+			fsutil.DaemonLogger().Warn("share initial pen-lock state sync failed; using local cache", "zone", c.Zone, "err", serr)
+		}
+		syncCancel()
+		go func() {
+			ticker := time.NewTicker(5 * time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-ticker.C:
+					sctx, scancel := context.WithTimeout(runCtx, 20*time.Second)
+					if _, serr := mgr.SyncFromControl(sctx, hc, c.Zone); serr != nil {
+						fsutil.DaemonLogger().Warn("share periodic pen-lock sync failed", "zone", c.Zone, "err", serr)
+					}
+					scancel()
+				}
+			}
+		}()
+
+		// Dedicated WireGuard-only RevocationLog push/pull listener on :41645.
+		lnRev, rerr := node.Listen("tcp", fmt.Sprintf(":%d", penlockrt.RevLogWGPort))
+		if rerr != nil {
+			return fail(fmt.Errorf("pen lock revlog listener: %w", rerr))
+		}
+		resolveRevPeer := func(pctx context.Context, remoteAddr string) ([penlock.PubKeySize]byte, bool, error) {
+			var zero [penlock.PubKeySize]byte
+			hostStr := remoteAddr
+			if h, _, serr := net.SplitHostPort(remoteAddr); serr == nil {
+				hostStr = h
+			}
+			ip, perr := netip.ParseAddr(hostStr)
+			if perr != nil {
+				return zero, false, fmt.Errorf("invalid peer addr")
+			}
+			ip = ip.Unmap()
+			if ip == penCoreIPv4 {
+				return zero, true, nil
+			}
+			qctx, qcancel := context.WithTimeout(pctx, 2*time.Second)
+			defer qcancel()
+			st, serr := lc.Status(qctx)
+			if serr != nil {
+				return zero, false, serr
+			}
+			pub, uerr := UniquePeerNodeKeyForIP(st, ip, mgr.CoreNodePubKey())
+			if uerr != nil {
+				return zero, false, uerr
+			}
+			who, werr := lc.WhoIs(qctx, remoteAddr)
+			if werr != nil || who == nil || who.Node == nil || who.Node.UnsignedPeerAPIOnly || who.Node.IsTagged() || who.Node.Expired || who.Node.Key.Raw32() != pub {
+				return zero, false, errors.New("unverified revlog peer")
+			}
+			return pub, false, nil
+		}
+		revLogSrv = &http.Server{
+			Handler:           penlockrt.NewRevLogHandler(mgr, resolveRevPeer),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       30 * time.Second,
+			MaxHeaderBytes:    16 << 10,
+			ErrorLog:          slog.NewLogLogger(slog.DiscardHandler, slog.LevelError),
+		}
+		go func() {
+			if err := revLogSrv.Serve(lnRev); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				fsutil.DaemonLogger().Warn("share pen-lock revlog listener stopped", "zone", c.Zone, "err", err)
+			}
+		}()
+		defer func() {
+			_ = revLogSrv.Close()
+		}()
+	}
+	_ = penLockMgr
 
 	// Name ourselves (allocating a private random label if needed).
 	setPhase("Claiming site name")
@@ -340,7 +633,7 @@ func Serve(ctx context.Context, dir string, u *ui.UI, ready func(*state.ShareCon
 		u.Say("%s", FormatPrivateNameNotice(c.FQDN()))
 	}
 
-	h, closeH, err := NewHandlerWithResolver(c, TsnetPeerResolver(node))
+	h, closeH, err := newHandlerWithPenLock(c, TsnetPeerResolver(node), verifier, newPeerLookup(node), nil)
 	if err != nil {
 		if fresh {
 			UndoFresh(hc, node, dir, c)
@@ -397,6 +690,9 @@ func Serve(ctx context.Context, dir string, u *ui.UI, ready func(*state.ShareCon
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          quiet,
+	}
+	if verifier != nil {
+		tlsSrv.ConnContext = PenLockConnContext(node, verifier)
 	}
 	srvErr := make(chan error, 1)
 	go func() {
@@ -551,6 +847,8 @@ func UndoFresh(hc *http.Client, node io.Closer, dir string, c *state.ShareConfig
 		logger.Warn("could not remove share device", "fqdn", c.FQDN(), "err", err)
 	}
 	_ = node.Close()
+	_ = penlockrt.WipePenLockState(dir)
+	_ = removePendingSharePin(dir)
 	for _, f := range []string{"node", "acme", "share.json", "authkey", shareReadyMarker} {
 		_ = os.RemoveAll(filepath.Join(dir, f))
 	}

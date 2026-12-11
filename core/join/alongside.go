@@ -25,6 +25,7 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/loopbackdns"
 	"github.com/galderwood/hogman/core/join/internal/nativehost"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/platform"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
@@ -92,6 +93,11 @@ func reenrollExistingPen(dir string, existing *state.AgentConfig, n *penapi.Netw
 	}
 	_ = os.RemoveAll(filepath.Join(dir, "node"))
 	_ = os.Remove(filepath.Join(dir, "authkey"))
+	agent.RemovePendingPenLockJoin(dir)
+	agent.RemovePenLockTamperMarker(dir)
+	_ = penlockrt.WipePenLockState(dir)
+	_ = os.Remove(filepath.Join(dir, agent.PenLockIPCAddrFilename))
+	_ = os.Remove(filepath.Join(dir, agent.PenLockIPCSockFilename))
 	addr := existing.ProxyAddr
 	if addr == "" {
 		addr, err = agent.PickLocalAddr(n.Zone)
@@ -122,6 +128,11 @@ func reenrollExistingPen(dir string, existing *state.AgentConfig, n *penapi.Netw
 	}
 	if err := fsutil.WriteFileAtomic(filepath.Join(dir, "authkey"), []byte(key), 0o600); err != nil {
 		return nil, "", err
+	}
+	if o.stagePenLock != nil {
+		if err := o.stagePenLock(dir); err != nil {
+			return nil, "", err
+		}
 	}
 	return cfg, handle, nil
 }
@@ -265,6 +276,11 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 		}
 		if err := fsutil.WriteFileAtomic(filepath.Join(dir, "authkey"), []byte(key), 0o600); err != nil {
 			return err
+		}
+		if o.stagePenLock != nil {
+			if err := o.stagePenLock(dir); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -622,6 +638,9 @@ func leaveAlongside(zone string, deviceGone bool, u *ui.UI) bool {
 			_, _ = platform.Run(self, "__agent-logout", dir)
 		}
 	}
+	agent.RemovePendingPenLockJoin(dir)
+	agent.RemovePenLockTamperMarker(dir)
+	_ = penlockrt.WipePenLockState(dir)
 	_ = os.RemoveAll(dir)
 	remaining := state.LoadInstalledPenConfigs(state.ConfigBase())
 	if len(remaining) == 0 {

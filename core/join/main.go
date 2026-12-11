@@ -50,6 +50,7 @@ type options struct {
 	identityHeaders             bool   // share: pass verified X-Hogman-* caller identity headers to local upstreams
 	chromeID                    string // browser-setup: optional unpacked Chrome extension ID
 	firefoxID                   string // browser-setup: optional Firefox Gecko extension ID
+	stagePenLock                func(dir string) error
 }
 
 func main() {
@@ -60,6 +61,14 @@ func main() {
 }
 
 func join(raw string, o options, u *ui.UI) error {
+	if err := RejectDisallowedSeedURL(raw); err != nil {
+		return err
+	}
+	if isPenLock, tok, err := ClassifyJoinInput(raw); err != nil {
+		return err
+	} else if isPenLock {
+		return joinPenLock(tok, o, u)
+	}
 	l, err := link.ParseWithGateDomain(raw, o.gateDomain)
 	if err != nil {
 		return errorf("%v", err)

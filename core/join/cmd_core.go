@@ -21,18 +21,34 @@ func addJoinFlags(cmd *cobra.Command, o *options) {
 func newJoinCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "join ['<pen/code or link>']",
-		Short: "Join a Hogman pen with a pen code or join link",
+		Short: "Join a Hogman pen with a pen code, Pen Lock token, or join link",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 1 {
+				if err := RejectSeedBearingArgv(args[0]); err != nil {
+					return err
+				}
+				if _, tok, err := ClassifyJoinInput(args[0]); err != nil {
+					return usageErrorf("%v", err)
+				} else if tok != nil {
+					tok.Zeroize()
+				}
 				if o.linkStdin {
 					return usageErrorf("cannot pass both a join link argument and --link-stdin")
 				}
 				return h.join(args[0], *o)
 			}
-			raw, err := u.ReadJoinLink(o.linkStdin, nil)
+			raw, err := u.ReadSecretJoinToken(o.linkStdin, nil)
 			if err != nil {
 				return err
+			}
+			if err := RejectDisallowedSeedURL(raw); err != nil {
+				return err
+			}
+			if _, tok, err := ClassifyJoinInput(raw); err != nil {
+				return err
+			} else if tok != nil {
+				tok.Zeroize()
 			}
 			return h.join(raw, *o)
 		},

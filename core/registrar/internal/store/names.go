@@ -18,10 +18,11 @@ type Name struct {
 	HSNodeID   string `json:"-"`
 	Note       string `json:"note,omitempty"`
 	Private    bool   `json:"private,omitempty"`
-	Unlisted   bool   `json:"unlisted,omitempty"`
-	PenOnly    bool   `json:"pen_only,omitempty"`
-	IPv4       string `json:"ipv4,omitempty"`
-	IPv6       string `json:"ipv6,omitempty"`
+	// Unlisted hides the name from other members in GET /api/directory (UX clutter reduction only — not secret, since per-hostname ACME certs appear in public CT logs, and never access control).
+	Unlisted bool   `json:"unlisted,omitempty"`
+	PenOnly  bool   `json:"pen_only,omitempty"`
+	IPv4     string `json:"ipv4,omitempty"`
+	IPv6     string `json:"ipv6,omitempty"`
 	// RetiredAt is stored in names.held_until for backward compatibility with existing DBs;
 	// any non-NULL value means the name is permanently retired and may never be reused.
 	RetiredAt *int64 `json:"retired_at,omitempty"`
@@ -110,10 +111,14 @@ func (s *Store) UpsertNameWithPrivateAudited(name string, memberID int64, device
 // deleting active non-retired subdomains owned by other members during an owner
 // top-level takeover) and writes the audit record in one BEGIN IMMEDIATE tx.
 // Enforces the invariants:
+//   - unlisted and pen_only are only supported on private names (ErrPrivateNameRequired)
 //   - unlisted == true always implies pen_only = true
 //   - an existing active name with pen_only == true (or unlisted == true) refuses
 //     clearing pen_only to false with ErrPenOnlyImmutable.
 func (s *Store) TakeoverAndUpsertNameAudited(name string, memberID int64, deviceID *int64, note string, flags NameFlags, deleteOtherSubdomains bool, audit *AuditRecord) error {
+	if !flags.Private && (flags.Unlisted || flags.PenOnly) {
+		return fmt.Errorf("%w: %s", ErrPrivateNameRequired, name)
+	}
 	if flags.Unlisted {
 		flags.PenOnly = true
 	}
@@ -142,15 +147,12 @@ func (s *Store) TakeoverAndUpsertNameAudited(name string, memberID int64, device
 		}
 		if deleteOtherSubdomains {
 			escaped := "%." + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(name)
-			// Private, pen_only, and unlisted subdomains are permanently retired rather than deleted.
 			if _, err := c.ExecContext(ctx, `UPDATE names SET device_id = NULL, held_until = ?, note = ''
-				WHERE name LIKE ? ESCAPE '\' AND member_id != ? AND held_until IS NULL
-				AND (private != 0 OR pen_only != 0 OR unlisted != 0)`, ts, escaped, memberID); err != nil {
+				WHERE name LIKE ? ESCAPE '\' AND member_id != ? AND held_until IS NULL AND private != 0`, ts, escaped, memberID); err != nil {
 				return err
 			}
 			if _, err := c.ExecContext(ctx, `DELETE FROM names
-				WHERE name LIKE ? ESCAPE '\' AND member_id != ? AND held_until IS NULL
-				AND private = 0 AND pen_only = 0 AND unlisted = 0`, escaped, memberID); err != nil {
+				WHERE name LIKE ? ESCAPE '\' AND member_id != ? AND held_until IS NULL AND private = 0`, escaped, memberID); err != nil {
 				return err
 			}
 		}
@@ -180,7 +182,7 @@ func (s *Store) TakeoverAndUpsertNameAudited(name string, memberID int64, device
 }
 
 func (s *Store) DeleteName(name string) error {
-	_, err := s.db.Exec(`DELETE FROM names WHERE name = ? AND held_until IS NULL AND private = 0 AND pen_only = 0 AND unlisted = 0`, name)
+	_, err := s.db.Exec(`DELETE FROM names WHERE name = ? AND held_until IS NULL AND private = 0`, name)
 	return err
 }
 
@@ -212,7 +214,7 @@ func (s *Store) RetireName(name string) error {
 }
 
 // ReleaseNames atomically releases a set of active names, permanently retiring
-// private, pen_only, and unlisted names and deleting regular listed names.
+// private random labels and deleting non-private names.
 func (s *Store) ReleaseNames(rows []*Name) error {
 	return s.ReleaseNamesAudited(rows, nil)
 }
@@ -226,7 +228,7 @@ func (s *Store) ReleaseNamesAudited(rows []*Name, audit *AuditRecord) error {
 		ts := s.unixNow()
 		for _, x := range rows {
 			res, err := c.ExecContext(ctx, `UPDATE names SET device_id = NULL, held_until = ?, note = ''
-				WHERE name = ? AND member_id = ? AND (private != 0 OR pen_only != 0 OR unlisted != 0) AND held_until IS NULL`,
+				WHERE name = ? AND member_id = ? AND private != 0 AND held_until IS NULL`,
 				ts, x.Name, x.MemberID)
 			if err != nil {
 				return err
@@ -235,7 +237,7 @@ func (s *Store) ReleaseNamesAudited(rows []*Name, audit *AuditRecord) error {
 				continue
 			}
 			if _, err := c.ExecContext(ctx, `DELETE FROM names
-				WHERE name = ? AND member_id = ? AND private = 0 AND pen_only = 0 AND unlisted = 0 AND held_until IS NULL`,
+				WHERE name = ? AND member_id = ? AND private = 0 AND held_until IS NULL`,
 				x.Name, x.MemberID); err != nil {
 				return err
 			}

@@ -518,6 +518,7 @@ var (
 	ErrNotYourDevice           = errors.New("not your device")
 	ErrNameRetired             = errors.New("name is retired")
 	ErrPenOnlyImmutable        = errors.New("pen_only cannot be cleared")
+	ErrPrivateNameRequired     = errors.New("unlisted and pen_only are only supported on private names")
 	ErrMemberCapReached        = errors.New("member limit reached")
 	ErrDeviceCapReached        = errors.New("device limit reached")
 	ErrOpenKeyCapReached       = errors.New("open device key limit reached")

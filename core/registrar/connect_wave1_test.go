@@ -151,13 +151,31 @@ func TestMultiplexedServerPrivateNamesUnlistedConsoleAndMemberCap(t *testing.T) 
 		t.Fatalf("console claim flags = %+v, want private=true unlisted=true pen_only=true", consoleResp)
 	}
 
+	// 1b. Idempotent retry on sole private unlisted console without new: true returns the SAME label.
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.11", `{"private":true,"unlisted":true,"note":"Lab Console"}`, jsonHdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("console idempotent retry: %d %s", rec.Code, rec.Body.String())
+	}
+	var consoleRetry struct {
+		Name     string `json:"name"`
+		Private  bool   `json:"private"`
+		Unlisted bool   `json:"unlisted"`
+		PenOnly  bool   `json:"pen_only"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &consoleRetry); err != nil {
+		t.Fatal(err)
+	}
+	if consoleRetry.Name != consoleResp.Name || !consoleRetry.Unlisted || !consoleRetry.PenOnly {
+		t.Fatalf("console retry = %+v, want same name %q with unlisted+pen_only", consoleRetry, consoleResp.Name)
+	}
+
 	// 2. Claim a regular named app share on the same multiplexed host.
 	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.11", `{"name":"grafana","note":"Metrics"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("named share claim: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 3. Concurrently claim 6 more private shares on the SAME server (member cap=5, 2 already used -> 3 succeed, 3 hit 409).
+	// 3. Concurrently claim 6 more private shares with new: true on the SAME server (member cap=5, 2 already used -> 3 succeed, 3 hit 409).
 	const attempts = 6
 	var (
 		mu       sync.Mutex
@@ -170,7 +188,7 @@ func TestMultiplexedServerPrivateNamesUnlistedConsoleAndMemberCap(t *testing.T) 
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			body := fmt.Sprintf(`{"private":true,"note":"App %d"}`, idx)
+			body := fmt.Sprintf(`{"private":true,"new":true,"note":"App %d"}`, idx)
 			r := doMeshReq(h, "POST", "/api/names", "100.64.0.11", body, jsonHdr)
 			switch r.Code {
 			case http.StatusCreated:
@@ -532,11 +550,24 @@ func TestUnlistedDirectoryFilteringAndPenOnlyImmutability(t *testing.T) {
 	}
 	consoleShort := strings.TrimSuffix(consoleResp.Name, "."+e.svc.Zone())
 
-	// 2. A listed pen-only site.
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.13", `{"name":"intranet","pen_only":true,"note":"Pen Only Intranet"}`, jsonHdr)
+	// 2. A listed pen-only private site (using new: true alongside the console).
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.13", `{"private":true,"new":true,"pen_only":true,"note":"Pen Only Intranet"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("claim pen_only intranet: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("claim pen_only private intranet: %d %s", rec.Code, rec.Body.String())
 	}
+	var intranetResp struct {
+		Name     string `json:"name"`
+		Private  bool   `json:"private"`
+		Unlisted bool   `json:"unlisted"`
+		PenOnly  bool   `json:"pen_only"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &intranetResp); err != nil {
+		t.Fatal(err)
+	}
+	if !intranetResp.Private || intranetResp.Unlisted || !intranetResp.PenOnly {
+		t.Fatalf("intranet response = %+v, want private=true unlisted=false pen_only=true", intranetResp)
+	}
+	intranetShort := strings.TrimSuffix(intranetResp.Name, "."+e.svc.Zone())
 
 	// 3. A normal listed public site.
 	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.13", `{"name":"photos","note":"Public Photos"}`, jsonHdr)
@@ -573,8 +604,8 @@ func TestUnlistedDirectoryFilteringAndPenOnlyImmutability(t *testing.T) {
 		if !ok || !cEntry.Unlisted || !cEntry.PenOnly || !cEntry.Private {
 			t.Fatalf("owner %s missing or wrong unlisted entry: %+v (ok=%v)", aliceIP, cEntry, ok)
 		}
-		iEntry, ok := dir["intranet."+e.svc.Zone()]
-		if !ok || iEntry.Unlisted || !iEntry.PenOnly {
+		iEntry, ok := dir[intranetResp.Name]
+		if !ok || iEntry.Unlisted || !iEntry.PenOnly || !iEntry.Private {
 			t.Fatalf("owner %s missing or wrong pen_only entry: %+v (ok=%v)", aliceIP, iEntry, ok)
 		}
 		if _, ok := dir["photos."+e.svc.Zone()]; !ok {
@@ -595,7 +626,7 @@ func TestUnlistedDirectoryFilteringAndPenOnlyImmutability(t *testing.T) {
 		if _, leaked := dir[consoleResp.Name]; leaked {
 			t.Fatalf("unlisted name leaked in GET /api/directory to %s: %+v", tc.who, dir)
 		}
-		if _, ok := dir["intranet."+e.svc.Zone()]; !ok {
+		if _, ok := dir[intranetResp.Name]; !ok {
 			t.Fatalf("%s missing listed pen_only intranet in /api/directory", tc.who)
 		}
 		if _, ok := dir["photos."+e.svc.Zone()]; !ok {
@@ -621,8 +652,8 @@ func TestUnlistedDirectoryFilteringAndPenOnlyImmutability(t *testing.T) {
 	if !meNames[consoleShort].Unlisted || !meNames[consoleShort].PenOnly {
 		t.Fatalf("alice /api/me console flags = %+v, want unlisted=true pen_only=true", meNames[consoleShort])
 	}
-	if meNames["intranet"].Unlisted || !meNames["intranet"].PenOnly {
-		t.Fatalf("alice /api/me intranet flags = %+v, want unlisted=false pen_only=true", meNames["intranet"])
+	if meNames[intranetShort].Unlisted || !meNames[intranetShort].PenOnly {
+		t.Fatalf("alice /api/me intranet flags = %+v, want unlisted=false pen_only=true", meNames[intranetShort])
 	}
 
 	// Pen-only immutability: refusing to clear pen_only to false on existing pen_only/unlisted names -> 403 Forbidden.
@@ -633,8 +664,8 @@ func TestUnlistedDirectoryFilteringAndPenOnlyImmutability(t *testing.T) {
 	}{
 		{"server clears pen_only on console", "100.64.0.13", `{"name":"` + consoleShort + `","pen_only":false}`},
 		{"server clears unlisted+pen_only on console", "100.64.0.13", `{"name":"` + consoleShort + `","unlisted":false,"pen_only":false}`},
-		{"server clears pen_only on intranet", "100.64.0.13", `{"name":"intranet","pen_only":false}`},
-		{"member clears pen_only on intranet", "100.64.0.12", fmt.Sprintf(`{"name":"intranet","device_id":%d,"pen_only":false}`, aliceSrv.ID)},
+		{"server clears pen_only on intranet", "100.64.0.13", `{"name":"` + intranetShort + `","pen_only":false}`},
+		{"member clears pen_only on intranet", "100.64.0.12", fmt.Sprintf(`{"name":"%s","device_id":%d,"pen_only":false}`, intranetShort, aliceSrv.ID)},
 	} {
 		rec = doMeshReq(h, "POST", "/api/names", tc.ip, tc.body, jsonHdr)
 		if rec.Code != http.StatusForbidden {
@@ -644,7 +675,7 @@ func TestUnlistedDirectoryFilteringAndPenOnlyImmutability(t *testing.T) {
 
 	// Even pen owner via Service.Claim cannot clear pen_only on a pen_only name.
 	fVal := false
-	if _, _, err := e.svc.Claim(cli, "alice", "intranet", aliceSrv.ID, nil, registrar.NameClaimOptions{PenOnly: &fVal}); err == nil {
+	if _, _, err := e.svc.Claim(cli, "alice", intranetShort, aliceSrv.ID, nil, registrar.NameClaimOptions{PenOnly: &fVal}); err == nil {
 		t.Fatal("expected CLI owner clearing pen_only to fail closed")
 	}
 
@@ -670,14 +701,30 @@ func TestUnlistedDirectoryFilteringAndPenOnlyImmutability(t *testing.T) {
 		t.Fatalf("console after note update = %+v (err=%v)", row, err)
 	}
 
-	// Tightening a previously public name to pen_only=true succeeds, then clearing it back to false fails 403.
+	// Tightening a non-private chosen name ("photos") to pen_only=true is rejected with 400 Bad Request,
+	// whereas tightening an existing private name to pen_only=true succeeds and is then immutable (403 on clear).
 	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.13", `{"name":"photos","pen_only":true}`, jsonHdr)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("tighten photos to pen_only: %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("tighten non-private photos to pen_only: got %d want 400 body=%s", rec.Code, rec.Body.String())
 	}
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.13", `{"name":"photos","pen_only":false}`, jsonHdr)
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.13", `{"private":true,"new":true,"note":"Plain Private"}`, jsonHdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("claim plain private share: %d %s", rec.Code, rec.Body.String())
+	}
+	var plainPriv struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &plainPriv); err != nil {
+		t.Fatal(err)
+	}
+	plainPrivShort := strings.TrimSuffix(plainPriv.Name, "."+e.svc.Zone())
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.13", `{"name":"`+plainPrivShort+`","pen_only":true}`, jsonHdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("tighten existing private name to pen_only: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.13", `{"name":"`+plainPrivShort+`","pen_only":false}`, jsonHdr)
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("revert photos pen_only to false: got %d want 403 body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("revert private pen_only to false: got %d want 403 body=%s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -823,96 +870,163 @@ func TestRedTeamWave1ARegressions(t *testing.T) {
 	h := e.meshHandler(e.svc)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
-	// HIGH #1a: Non-private pen_only name cannot be flipped to public via DELETE + POST {"pen_only": false}.
-	rec := doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"name":"intranet","pen_only":true,"note":"Internal"}`, jsonHdr)
+	// Must-Fix #1a: Chosen (non-private) names MUST reject pen_only: true and unlisted: true with 400 Bad Request
+	// (including reserved names like "www" and normal chosen names like "mail"/"api", from both server and personal devices).
+	for _, tc := range []struct {
+		desc string
+		ip   string
+		body string
+	}{
+		{"server www pen_only", "100.64.0.12", `{"name":"www","pen_only":true}`},
+		{"server www unlisted", "100.64.0.12", `{"name":"www","unlisted":true}`},
+		{"personal www pen_only", "100.64.0.11", fmt.Sprintf(`{"name":"www","device_id":%d,"pen_only":true}`, aliceSrv1.ID)},
+		{"server mail pen_only", "100.64.0.12", `{"name":"mail","pen_only":true}`},
+		{"server api unlisted", "100.64.0.12", `{"name":"api","unlisted":true}`},
+		{"personal mail unlisted", "100.64.0.11", fmt.Sprintf(`{"name":"mail","device_id":%d,"unlisted":true}`, aliceSrv1.ID)},
+	} {
+		rec := doMeshReq(h, "POST", "/api/names", tc.ip, tc.body, jsonHdr)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: got %d want 400 body=%s", tc.desc, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Must-Fix #1b: Member claims a chosen name ("mail"), releases it, and Owner can claim it cleanly afterward
+	// (chosen names are deleted on release and can never be permanently retired by a member).
+	rec := doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"name":"mail","note":"Alice Mail"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("claim intranet pen_only: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("alice claim mail: %d %s", rec.Code, rec.Body.String())
 	}
-	rec = doMeshReq(h, "DELETE", "/api/names/intranet", "100.64.0.12", "", nil)
+	rec = doMeshReq(h, "DELETE", "/api/names/mail", "100.64.0.12", "", nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("delete intranet: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("alice release mail: %d %s", rec.Code, rec.Body.String())
 	}
-	if row, err := e.st.NameByName("intranet"); err != nil || row.RetiredAt == nil {
-		t.Fatalf("non-private pen_only name after DELETE = (%+v, %v), want retired row", row, err)
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.15", `{"name":"mail","note":"Owner Mail"}`, jsonHdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("owner claim mail after alice release: got %d want 201 body=%s", rec.Code, rec.Body.String())
 	}
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"name":"intranet","pen_only":false}`, jsonHdr)
+
+	// HIGH #1a: Private pen_only name cannot be flipped to public via DELETE + POST {"pen_only": false}.
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"private":true,"pen_only":true,"note":"Internal"}`, jsonHdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("claim private pen_only: %d %s", rec.Code, rec.Body.String())
+	}
+	var privPenOnly struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &privPenOnly); err != nil {
+		t.Fatal(err)
+	}
+	privPenOnlyShort := strings.TrimSuffix(privPenOnly.Name, "."+e.svc.Zone())
+	rec = doMeshReq(h, "DELETE", "/api/names/"+privPenOnlyShort, "100.64.0.12", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete private pen_only: %d %s", rec.Code, rec.Body.String())
+	}
+	if row, err := e.st.NameByName(privPenOnlyShort); err != nil || row.RetiredAt == nil {
+		t.Fatalf("private pen_only name after DELETE = (%+v, %v), want retired row", row, err)
+	}
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"name":"`+privPenOnlyShort+`","pen_only":false}`, jsonHdr)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("reclaim retired pen_only name as public: got %d want 409 body=%s", rec.Code, rec.Body.String())
 	}
 
-	// HIGH #1b: Removing a server hosting a non-private pen_only/unlisted name retires it instead of hard-deleting.
+	// HIGH #1b: Removing a server hosting a private unlisted name retires it permanently.
 	_, aliceTmpSrv := e.addDevice(t, "alice", "server", "alice-tmp", "100.64.0.14", "")
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.14", `{"name":"console-tmp","unlisted":true}`, jsonHdr)
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.14", `{"private":true,"unlisted":true}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("claim console-tmp: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("claim private unlisted console-tmp: %d %s", rec.Code, rec.Body.String())
 	}
+	var tmpConsole struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &tmpConsole); err != nil {
+		t.Fatal(err)
+	}
+	tmpConsoleShort := strings.TrimSuffix(tmpConsole.Name, "."+e.svc.Zone())
 	if err := e.svc.RemoveDevice(ctx, registrar.Actor{Member: alice}, aliceTmpSrv.ID); err != nil {
 		t.Fatalf("RemoveDevice(aliceTmpSrv): %v", err)
 	}
-	if row, err := e.st.NameByName("console-tmp"); err != nil || row.RetiredAt == nil {
-		t.Fatalf("unlisted name after RemoveDevice = (%+v, %v), want retired row", row, err)
+	if row, err := e.st.NameByName(tmpConsoleShort); err != nil || row.RetiredAt == nil {
+		t.Fatalf("private unlisted name after RemoveDevice = (%+v, %v), want retired row", row, err)
 	}
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"name":"console-tmp","pen_only":false}`, jsonHdr)
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"name":"`+tmpConsoleShort+`","pen_only":false}`, jsonHdr)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("reclaim retired unlisted name after RemoveDevice: got %d want 409 body=%s", rec.Code, rec.Body.String())
 	}
 
-	// HIGH #1c: Owner takeover of a parent retires (never deletes) foreign pen_only/unlisted subdomains.
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"name":"seizehub"}`, jsonHdr)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("claim seizehub: %d %s", rec.Code, rec.Body.String())
-	}
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"name":"secret.seizehub","pen_only":true}`, jsonHdr)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("claim secret.seizehub: %d %s", rec.Code, rec.Body.String())
-	}
-	if _, _, err := e.svc.Claim(cli, "owner", "seizehub", ownerSrv.ID, nil); err != nil {
-		t.Fatalf("owner takeover seizehub: %v", err)
-	}
-	if row, err := e.st.NameByName("secret.seizehub"); err != nil || row.RetiredAt == nil {
-		t.Fatalf("pen_only subdomain after owner takeover = (%+v, %v), want retired row", row, err)
-	}
-	if _, _, err := e.svc.Claim(cli, "owner", "secret.seizehub", ownerSrv.ID, nil); err == nil {
-		t.Fatal("expected reclaiming retired pen_only subdomain after takeover to fail")
-	}
-
-	// HIGH #3: DELETE /api/devices/{id}?only_name=... omits unlisted sibling hostname.
+	// HIGH #3 + Should-Fix #3 + LOW #6:
+	// Alice's server hosts listed "photos" AND a private unlisted console (allocated with new: true).
 	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"name":"photos","note":"Public"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("claim photos: %d %s", rec.Code, rec.Body.String())
 	}
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"name":"secretconsole","unlisted":true,"note":"Hidden"}`, jsonHdr)
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"private":true,"new":true,"unlisted":true,"note":"Hidden"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("claim secretconsole: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("claim private unlisted sibling: %d %s", rec.Code, rec.Body.String())
 	}
+	var hiddenConsole struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &hiddenConsole); err != nil {
+		t.Fatal(err)
+	}
+	hiddenShort := strings.TrimSuffix(hiddenConsole.Name, "."+e.svc.Zone())
+
+	// HIGH #3: DELETE /api/devices/{id}?only_name=photos omits unlisted sibling hostname.
 	rec = doMeshReq(h, "DELETE", fmt.Sprintf("/api/devices/%d?only_name=photos", aliceSrv1.ID), "100.64.0.10", "", nil)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("DELETE device with unlisted sibling: got %d want 409 body=%s", rec.Code, rec.Body.String())
 	}
-	if strings.Contains(rec.Body.String(), "secretconsole") {
+	if strings.Contains(rec.Body.String(), hiddenShort) {
 		t.Fatalf("DELETE /api/devices?only_name leaked unlisted sibling hostname: %s", rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), "server also hosts another site; release photos instead of removing the server") {
 		t.Fatalf("unexpected 409 message for unlisted sibling: %s", rec.Body.String())
 	}
 
-	// HIGH #4: serverOwnsName checks exact name first & never echoes foreign unlisted subdomains.
+	// Should-Fix #3: Owner attempting to take over another member's unlisted name MUST return 409 Conflict
+	// without retiring or re-listing it (both over mesh API and via CLI).
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.10", fmt.Sprintf(`{"name":"%s","device_id":%d}`, hiddenShort, ownerSrv.ID), jsonHdr)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("owner mesh takeover of alice's unlisted console: got %d want 409 body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "alice") {
+		t.Fatalf("owner unlisted collision leaked owner handle: %s", rec.Body.String())
+	}
+	if _, _, err := e.svc.Claim(cli, "owner", hiddenShort, ownerSrv.ID, nil); err == nil {
+		t.Fatal("expected CLI owner takeover of alice's unlisted console to return 409 conflict")
+	}
+	if row, err := e.st.NameByName(hiddenShort); err != nil || row.MemberID != alice.ID || row.RetiredAt != nil || !row.Unlisted || !row.PenOnly {
+		t.Fatalf("alice's unlisted console altered after refused owner takeover: %+v (err=%v)", row, err)
+	}
+
+	// LOW #6: Regular member colliding with unlisted name gets neutral 409 hiding owner handle.
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.20", fmt.Sprintf(`{"name":"%s","device_id":%d}`, hiddenShort, bobSrv.ID), jsonHdr)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("bob claim alice's unlisted console: got %d want 409 body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "alice") {
+		t.Fatalf("unlisted name collision leaked owner handle: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), hiddenShort+" is already taken") {
+		t.Fatalf("unexpected unlisted collision error: %s", rec.Body.String())
+	}
+
+	// HIGH #4: serverOwnsName checks exact name first & never echoes foreign subdomains.
 	// Note "a1b2.portal" sorts alphabetically BEFORE "portal".
 	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"name":"portal"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("claim portal: %d %s", rec.Code, rec.Body.String())
 	}
-	tVal := true
-	if _, _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "a1b2.portal", aliceSrv2.ID, nil, registrar.NameClaimOptions{Unlisted: &tVal}); err != nil {
-		t.Fatalf("claim unlisted a1b2.portal on aliceSrv2: %v", err)
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "a1b2.portal", aliceSrv2.ID, nil); err != nil {
+		t.Fatalf("claim a1b2.portal on aliceSrv2: %v", err)
 	}
-	// Another member's server calling DELETE /api/names/portal must not leak "a1b2.portal".
+	// Another member's server calling DELETE /api/names/portal must check exact name first and not echo "a1b2.portal".
 	rec = doMeshReq(h, "DELETE", "/api/names/portal", bobSrv.IPv4, "", nil)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("bobSrv DELETE alice's portal: got %d want 403 body=%s", rec.Code, rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), "a1b2.portal") {
-		t.Fatalf("bobSrv DELETE /api/names/portal leaked unlisted subdomain: %s", rec.Body.String())
+		t.Fatalf("bobSrv DELETE /api/names/portal leaked subdomain: %s", rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), "portal does not point at this server") {
 		t.Fatalf("unexpected bobSrv DELETE message: %s", rec.Body.String())
@@ -923,18 +1037,25 @@ func TestRedTeamWave1ARegressions(t *testing.T) {
 		t.Fatalf("aliceSrv1 DELETE portal with child on srv2: got %d want 403 body=%s", rec.Code, rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), "a1b2.portal") {
-		t.Fatalf("aliceSrv1 DELETE /api/names/portal leaked unlisted subdomain: %s", rec.Body.String())
+		t.Fatalf("aliceSrv1 DELETE /api/names/portal leaked subdomain: %s", rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), "portal has subdomains that do not point at this server") {
 		t.Fatalf("unexpected aliceSrv1 DELETE message: %s", rec.Body.String())
 	}
 
-	// MEDIUM #5: Note-only update on non-private pen_only name returns persisted pen_only=true on HTTP 201.
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"name":"locked-app","pen_only":true,"note":"v1"}`, jsonHdr)
+	// MEDIUM #5: Note-only update on private listed pen_only name returns persisted private+pen_only on HTTP 201.
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"private":true,"new":true,"pen_only":true,"note":"v1"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("claim locked-app: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("claim private pen_only locked-app: %d %s", rec.Code, rec.Body.String())
 	}
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"name":"locked-app","note":"v2"}`, jsonHdr)
+	var lockedClaim struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &lockedClaim); err != nil {
+		t.Fatal(err)
+	}
+	lockedShort := strings.TrimSuffix(lockedClaim.Name, "."+e.svc.Zone())
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.12", `{"name":"`+lockedShort+`","note":"v2"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("update locked-app note: %d %s", rec.Code, rec.Body.String())
 	}
@@ -947,31 +1068,55 @@ func TestRedTeamWave1ARegressions(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &lockedResp); err != nil {
 		t.Fatal(err)
 	}
-	if lockedResp.Private || lockedResp.Unlisted || !lockedResp.PenOnly {
-		t.Fatalf("locked-app note update 201 flags = %+v, want pen_only=true only", lockedResp)
+	if !lockedResp.Private || lockedResp.Unlisted || !lockedResp.PenOnly {
+		t.Fatalf("locked-app note update 201 flags = %+v, want private=true unlisted=false pen_only=true", lockedResp)
 	}
 
-	// LOW #6: Human-chosen unlisted name collision returns neutral 409 without revealing owner's handle.
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.20", fmt.Sprintf(`{"name":"secretconsole","device_id":%d}`, bobSrv.ID), jsonHdr)
+	// LOW #4: Idempotent default vs new: true on a fresh server.
+	_, bobSrv2 := e.addDevice(t, "bob", "server", "bob-srv2", "100.64.0.22", "")
+	rec = doMeshReq(h, "POST", "/api/names", bobSrv2.IPv4, `{"private":true,"note":"first"}`, jsonHdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("bobSrv2 first private claim: %d %s", rec.Code, rec.Body.String())
+	}
+	var bFirst struct {
+		Name string `json:"name"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &bFirst)
+	// Repeat without new: true -> SAME label idempotently.
+	rec = doMeshReq(h, "POST", "/api/names", bobSrv2.IPv4, `{"private":true,"note":"retry"}`, jsonHdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("bobSrv2 idempotent retry: %d %s", rec.Code, rec.Body.String())
+	}
+	var bRetry struct {
+		Name string `json:"name"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &bRetry)
+	if bRetry.Name != bFirst.Name {
+		t.Fatalf("bobSrv2 idempotent retry got %q, want %q", bRetry.Name, bFirst.Name)
+	}
+	// Mismatched flags without new: true -> 409 Conflict.
+	rec = doMeshReq(h, "POST", "/api/names", bobSrv2.IPv4, `{"private":true,"unlisted":true}`, jsonHdr)
 	if rec.Code != http.StatusConflict {
-		t.Fatalf("bob claim alice's unlisted secretconsole: got %d want 409 body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("bobSrv2 mismatched flags without new: got %d want 409 body=%s", rec.Code, rec.Body.String())
 	}
-	if strings.Contains(rec.Body.String(), "alice") {
-		t.Fatalf("unlisted name collision leaked owner handle: %s", rec.Body.String())
+	// With new: true -> allocates distinct second private label.
+	rec = doMeshReq(h, "POST", "/api/names", bobSrv2.IPv4, `{"private":true,"new":true,"unlisted":true}`, jsonHdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("bobSrv2 new:true unlisted: %d %s", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "secretconsole is already taken") {
-		t.Fatalf("unexpected unlisted collision error: %s", rec.Body.String())
+	var bSecond struct {
+		Name     string `json:"name"`
+		Unlisted bool   `json:"unlisted"`
+		PenOnly  bool   `json:"pen_only"`
 	}
-	// Same when colliding with an unlisted subdomain under an orphaned parent.
-	if err := e.st.DeleteName("portal"); err != nil {
-		t.Fatalf("DeleteName(portal): %v", err)
+	_ = json.Unmarshal(rec.Body.Bytes(), &bSecond)
+	if bSecond.Name == bFirst.Name || !bSecond.Unlisted || !bSecond.PenOnly {
+		t.Fatalf("bobSrv2 new:true = %+v, want distinct unlisted+pen_only from %q", bSecond, bFirst.Name)
 	}
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.20", fmt.Sprintf(`{"name":"portal","device_id":%d}`, bobSrv.ID), jsonHdr)
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("bob claim parent of alice's unlisted subdomain: got %d want 409 body=%s", rec.Code, rec.Body.String())
-	}
-	if strings.Contains(rec.Body.String(), "alice") {
-		t.Fatalf("unlisted subdomain parent collision leaked owner handle: %s", rec.Body.String())
+	// new: true without private: true -> 400 Bad Request.
+	rec = doMeshReq(h, "POST", "/api/names", bobSrv2.IPv4, `{"name":"other","new":true}`, jsonHdr)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("new:true without private: got %d want 400 body=%s", rec.Code, rec.Body.String())
 	}
 
 	// LOW #7: Kick propagates kicking actor handle & UID into secondary pen_code.auto_close audit entry.

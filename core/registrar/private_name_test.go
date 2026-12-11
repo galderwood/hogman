@@ -33,10 +33,14 @@ func TestPrivateNameHTTPFlowRetryAndPermanentRetirement(t *testing.T) {
 	h := e.meshHandler(e.svc)
 	jsonHdr := map[string]string{"Content-Type": "application/json"}
 
-	// Reject passing both name and private: true.
+	// Reject passing both name and private: true, or new: true without private: true.
 	rec := doMeshReq(h, "POST", "/api/names", "100.64.0.11", `{"name":"cameras","private":true}`, jsonHdr)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("both name and private: status=%d want 400 body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.11", `{"name":"cameras","new":true}`, jsonHdr)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("new without private: status=%d want 400 body=%s", rec.Code, rec.Body.String())
 	}
 
 	// Server 1 claims a private name with a friendly note.
@@ -59,11 +63,28 @@ func TestPrivateNameHTTPFlowRetryAndPermanentRetirement(t *testing.T) {
 		t.Fatalf("private label %q does not match ^[a-z][a-z0-9]{11}$", label1)
 	}
 
-	// Multiplexed server host: calling private: true again on the same server
-	// MUST allocate a fresh distinct random private label (never overwriting or refusing the first).
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.11", `{"private":true,"note":"Cooler 1 - Second Share"}`, jsonHdr)
+	// Crash-safe idempotent retry by default (without new: true): exact same server
+	// calling private: true again returns the SAME label and updates its note.
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.11", `{"private":true,"note":"Cooler 1 - Updated"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("server1 second private claim: status=%d want 201 body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("server1 private idempotent retry: status=%d want 201 body=%s", rec.Code, rec.Body.String())
+	}
+	var resp1Retry struct {
+		Name    string `json:"name"`
+		Private bool   `json:"private"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp1Retry); err != nil {
+		t.Fatal(err)
+	}
+	if !resp1Retry.Private || resp1Retry.Name != resp1.Name {
+		t.Fatalf("server1 retry minted new name %+v, want %q with private=true", resp1Retry, resp1.Name)
+	}
+
+	// Multiplexed server host: passing private: true with new: true MUST allocate
+	// a fresh distinct random private label without overwriting the first.
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.11", `{"private":true,"new":true,"note":"Cooler 1 - Second Share"}`, jsonHdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("server1 second private claim (new=true): status=%d want 201 body=%s", rec.Code, rec.Body.String())
 	}
 	var resp1Second struct {
 		Name    string `json:"name"`
@@ -83,7 +104,13 @@ func TestPrivateNameHTTPFlowRetryAndPermanentRetirement(t *testing.T) {
 		t.Fatalf("second private label %q does not match ^[a-z][a-z0-9]{11}$", label1Second)
 	}
 
-	// Re-asserting by explicit label on restart updates its note and preserves private=true.
+	// Once a server owns 2+ names, calling private: true WITHOUT new: true returns 409 Conflict.
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.11", `{"private":true}`, jsonHdr)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("server1 private without new when 2 names exist: status=%d want 409 body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Re-asserting by explicit label on restart updates its note and returns persisted private=true.
 	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.11", `{"name":"`+label1+`","note":"Cooler 1 - Final"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("server1 restart claim: status=%d want 201 body=%s", rec.Code, rec.Body.String())
@@ -105,14 +132,19 @@ func TestPrivateNameHTTPFlowRetryAndPermanentRetirement(t *testing.T) {
 		t.Fatalf("server2 reused server1's private name %q", resp2.Name)
 	}
 
-	// Server 4 claims a normal named site, then claims a private name on the same multiplexed host -> 201 Created.
+	// Server 4 claims a normal named site: private: true without new: true -> 409 Conflict;
+	// private: true with new: true -> 201 Created alongside the named site.
 	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.14", `{"name":"blog","note":"Publicly named"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("named-srv claim: status=%d want 201 body=%s", rec.Code, rec.Body.String())
 	}
-	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.14", `{"private":true,"note":"Named server private app"}`, jsonHdr)
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.14", `{"private":true}`, jsonHdr)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("named-srv private without new: status=%d want 409 body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doMeshReq(h, "POST", "/api/names", "100.64.0.14", `{"private":true,"new":true,"note":"Named server private app"}`, jsonHdr)
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("named-srv private claim: status=%d want 201 body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("named-srv private claim (new=true): status=%d want 201 body=%s", rec.Code, rec.Body.String())
 	}
 	var resp4Priv struct {
 		Name    string `json:"name"`

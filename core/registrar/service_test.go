@@ -1275,7 +1275,7 @@ func TestReleaseNamesAndMarkDeviceRemoved(t *testing.T) {
 	if _, _, err := e.svc.Claim(cliActor, "alice", "img.blog", srv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	privFQDN, _, err := e.svc.ClaimPrivate(cliActor, "alice", srv.ID, nil)
+	privFQDN, _, err := e.svc.ClaimPrivate(cliActor, "alice", srv.ID, nil, registrar.NameClaimOptions{AllocateNew: true})
 	if err != nil {
 		t.Fatal(err)
 	}

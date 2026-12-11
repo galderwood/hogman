@@ -258,6 +258,7 @@ func (a *meshAPI) handleClaimName(w http.ResponseWriter, r *http.Request, c call
 		DeviceID int64   `json:"device_id"`
 		Note     *string `json:"note"`
 		Private  bool    `json:"private"`
+		New      bool    `json:"new,omitempty"`
 		Unlisted *bool   `json:"unlisted,omitempty"`
 		PenOnly  *bool   `json:"pen_only,omitempty"`
 	}
@@ -268,9 +269,14 @@ func (a *meshAPI) handleClaimName(w http.ResponseWriter, r *http.Request, c call
 		writeError(a.logger, w, httpBad("cannot pass both name and private"))
 		return
 	}
+	if in.New && !in.Private {
+		writeError(a.logger, w, httpBad("new: true requires private: true"))
+		return
+	}
 	opts := registrar.NameClaimOptions{
-		Unlisted: in.Unlisted,
-		PenOnly:  in.PenOnly,
+		Unlisted:    in.Unlisted,
+		PenOnly:     in.PenOnly,
+		AllocateNew: in.New,
 	}
 	var (
 		fqdn  string

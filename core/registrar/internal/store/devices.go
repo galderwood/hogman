@@ -214,12 +214,12 @@ func releaseLeafNamesOfDevice(ctx context.Context, ex sqlExecContexter, deviceID
 		)`, deviceID, deviceID); err != nil {
 		return err
 	}
-	// Private, pen_only, and unlisted names are permanently retired on release, never deleted for reuse.
+	// Private random site names are permanently retired on release, never deleted for reuse.
 	if _, err := ex.ExecContext(ctx, `UPDATE names SET device_id = NULL, held_until = ?, note = ''
-		WHERE device_id = ? AND held_until IS NULL AND (private != 0 OR pen_only != 0 OR unlisted != 0)`, ts, deviceID); err != nil {
+		WHERE device_id = ? AND held_until IS NULL AND private != 0`, ts, deviceID); err != nil {
 		return err
 	}
-	_, err := ex.ExecContext(ctx, `DELETE FROM names WHERE device_id = ? AND held_until IS NULL AND private = 0 AND pen_only = 0 AND unlisted = 0`, deviceID)
+	_, err := ex.ExecContext(ctx, `DELETE FROM names WHERE device_id = ? AND held_until IS NULL AND private = 0`, deviceID)
 	return err
 }
 

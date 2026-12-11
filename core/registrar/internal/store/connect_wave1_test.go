@@ -261,25 +261,33 @@ func TestStoreNameFlagsInvariantAndImmutability(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Invariant: unlisted=true forces pen_only=true even if PenOnly was false.
-	if err := st.TakeoverAndUpsertNameAudited("console", alice.ID, &dev.ID, "host console", NameFlags{Unlisted: true, PenOnly: false}, false, nil); err != nil {
+	// Must-Fix #1: unlisted and pen_only are only supported on private names.
+	if err := st.TakeoverAndUpsertNameAudited("public-only", alice.ID, &dev.ID, "", NameFlags{PenOnly: true}, false, nil); !errors.Is(err, ErrPrivateNameRequired) {
+		t.Fatalf("non-private pen_only err = %v, want ErrPrivateNameRequired", err)
+	}
+	if err := st.TakeoverAndUpsertNameAudited("public-unlisted", alice.ID, &dev.ID, "", NameFlags{Unlisted: true}, false, nil); !errors.Is(err, ErrPrivateNameRequired) {
+		t.Fatalf("non-private unlisted err = %v, want ErrPrivateNameRequired", err)
+	}
+
+	// Invariant: unlisted=true on a private name forces pen_only=true even if PenOnly was false.
+	if err := st.TakeoverAndUpsertNameAudited("console12345", alice.ID, &dev.ID, "host console", NameFlags{Private: true, Unlisted: true, PenOnly: false}, false, nil); err != nil {
 		t.Fatalf("TakeoverAndUpsertNameAudited(unlisted): %v", err)
 	}
-	got, err := st.NameByName("console")
+	got, err := st.NameByName("console12345")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.Unlisted || !got.PenOnly {
-		t.Fatalf("console flags = (unlisted=%v pen_only=%v), want (true, true)", got.Unlisted, got.PenOnly)
+	if !got.Private || !got.Unlisted || !got.PenOnly {
+		t.Fatalf("console flags = (private=%v unlisted=%v pen_only=%v), want (true, true, true)", got.Private, got.Unlisted, got.PenOnly)
 	}
 
 	// Attempting to clear pen_only fails closed with ErrPenOnlyImmutable.
-	err = st.TakeoverAndUpsertNameAudited("console", alice.ID, &dev.ID, "flipped", NameFlags{Unlisted: false, PenOnly: false}, false, nil)
+	err = st.TakeoverAndUpsertNameAudited("console12345", alice.ID, &dev.ID, "flipped", NameFlags{Private: true, Unlisted: false, PenOnly: false}, false, nil)
 	if !errors.Is(err, ErrPenOnlyImmutable) {
 		t.Fatalf("clearing pen_only err = %v, want ErrPenOnlyImmutable", err)
 	}
-	got, err = st.NameByName("console")
-	if err != nil || !got.Unlisted || !got.PenOnly || got.Note != "host console" {
+	got, err = st.NameByName("console12345")
+	if err != nil || !got.Private || !got.Unlisted || !got.PenOnly || got.Note != "host console" {
 		t.Fatalf("console mutated after failed clear: %+v (err=%v)", got, err)
 	}
 }

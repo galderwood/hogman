@@ -19,6 +19,7 @@ func minimalValidAllowlist() []featuretags.FeatureTag {
 		"nattraversal",
 		"netstack",
 		"serve",
+		"tailnetlock",
 		"udptransport",
 	}
 }
@@ -92,10 +93,21 @@ func TestValidateAndGenerateGuards(t *testing.T) {
 		t.Fatal("expected error when bakedroots is missing")
 	}
 	// Implicit transitive dependency rejected (portmapper requires nattraversal;
-	// test gro without netstack via a smaller list? Wait: netstack is required,
-	// so test debugportmapper without portmapper).
+	// test debugportmapper without portmapper).
 	if _, err := validateAndGenerate(append(minimalValidAllowlist(), "debugportmapper")); err == nil {
 		t.Fatal("expected error when transitive dependency (portmapper) is not explicitly listed")
+	}
+	// Registrar must reject tailnetlock and emit ts_omit_tailnetlock.
+	if _, err := validateAndGenerateWithRules(minimalValidAllowlist(), registrarRequiredAllowlist, registrarExtraForbidden); err == nil {
+		t.Fatal("expected error when tailnetlock is present in registrar allowlist")
+	}
+	regValid := slices.DeleteFunc(minimalValidAllowlist(), func(ft featuretags.FeatureTag) bool { return ft == "tailnetlock" })
+	regTags, err := validateAndGenerateWithRules(regValid, registrarRequiredAllowlist, registrarExtraForbidden)
+	if err != nil {
+		t.Fatalf("valid registrar allowlist failed: %v", err)
+	}
+	if !slices.Contains(regTags, "ts_omit_tailnetlock") {
+		t.Fatal("registrar generated tag list missing required ts_omit_tailnetlock")
 	}
 }
 
@@ -103,7 +115,7 @@ func TestRunCheckDetectsDrift(t *testing.T) {
 	tmp := t.TempDir()
 	allow := filepath.Join(tmp, "allowlist.txt")
 	target := filepath.Join(tmp, "build-tags.txt")
-	if err := os.WriteFile(allow, []byte("acme\nbakedroots\nipnbus\nnattraversal\nnetstack\nserve\nudptransport\n"), 0o644); err != nil {
+	if err := os.WriteFile(allow, []byte("acme\nbakedroots\nipnbus\nnattraversal\nnetstack\nserve\ntailnetlock\nudptransport\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
@@ -140,17 +152,23 @@ func TestRepoBuildTagsInSync(t *testing.T) {
 	}
 	targets := []string{
 		filepath.Join("..", "..", "build-tags.txt"),
-		filepath.Join("..", "..", "..", "registrar", "build-tags.txt"),
 	}
 	var buf bytes.Buffer
 	if err := run(allow, targets, true, false, &buf); err != nil {
-		t.Fatalf("repo build-tags.txt drift detected: %v", err)
+		t.Fatalf("repo join/build-tags.txt drift detected: %v", err)
+	}
+
+	regAllow := filepath.Join("..", "..", "..", "registrar-build-tags-allowlist.txt")
+	buf.Reset()
+	regTargets := []string{filepath.Join("..", "..", "..", "registrar", "build-tags.txt")}
+	if err := runWithRules(regAllow, regTargets, registrarRequiredAllowlist, registrarExtraForbidden, true, false, &buf); err != nil {
+		t.Fatalf("repo registrar/build-tags.txt drift or missing allowlist: %v", err)
 	}
 
 	mobileAllow := filepath.Join("..", "..", "..", "mobile-build-tags-allowlist.txt")
 	buf.Reset()
 	mobileTargets := []string{filepath.Join("..", "..", "mobile", "build-tags.txt")}
-	if err := runWithRequired(mobileAllow, mobileTargets, mobileRequiredAllowlist, true, false, &buf); err != nil {
+	if err := runWithRules(mobileAllow, mobileTargets, mobileRequiredAllowlist, nil, true, false, &buf); err != nil {
 		t.Fatalf("repo mobile/build-tags.txt drift or missing allowlist: %v", err)
 	}
 }

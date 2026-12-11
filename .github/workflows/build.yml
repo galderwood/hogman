@@ -12,6 +12,7 @@ on:
       - ".github/workflows/build.yml"
       - "deploy/build-bins.sh"
       - "core/build-tags-allowlist.txt"
+      - "core/registrar-build-tags-allowlist.txt"
       - "core/join/build-tags.txt"
       - "core/registrar/build-tags.txt"
   workflow_dispatch:

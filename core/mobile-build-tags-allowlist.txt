@@ -20,4 +20,5 @@ dnsresolvecache  # Persist resolved control-server IPs for degraded-DNS boots
 health           # Health tracker used by wgengine/ipnlocal
 ipnbus           # IPN event notifications watched by mobile Controller
 nattraversal     # STUN, disco hole punching, and UDP peer relay (needs udptransport)
+tailnetlock      # Pen Lock Layer 1 peer admission (tailscale.com/tka; zero transitive deps)
 udptransport     # Direct WireGuard UDP peer transport (without it, all traffic uses DERP)

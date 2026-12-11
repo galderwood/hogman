@@ -111,4 +111,18 @@ func TestCopyExecutableAtomicSHA256AndShareLock(t *testing.T) {
 		t.Fatalf("AcquireShareLock after unlock: %v", err)
 	}
 	unlock2()
+
+	unlockEng, err := AcquireFileLock(dir, ".engine.lock")
+	if err != nil {
+		t.Fatalf("AcquireFileLock(.engine.lock): %v", err)
+	}
+	if _, err := AcquireFileLock(dir, ".engine.lock"); !errors.Is(err, ErrLocked) {
+		t.Fatalf("concurrent AcquireFileLock = %v, want ErrLocked", err)
+	}
+	unlockEng()
+	for _, bad := range []string{"", ".", "..", "a/b", `a\b`} {
+		if _, err := AcquireFileLock(dir, bad); err == nil {
+			t.Fatalf("AcquireFileLock(%q) succeeded, want error", bad)
+		}
+	}
 }

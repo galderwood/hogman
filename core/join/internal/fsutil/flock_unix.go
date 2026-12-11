@@ -7,20 +7,28 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 )
 
 // ErrLocked reports that a state directory is already held by another process.
 var ErrLocked = errors.New("state directory already locked")
 
-// AcquireShareLock takes a non-blocking advisory flock on <dir>/share.lock so
-// two share processes cannot run against the same state directory, while an
-// unclean container restart (including PID 1) never deadlocks on a stale PID file.
-func AcquireShareLock(dir string) (func(), error) {
+// AcquireFileLock takes a non-blocking advisory flock on <dir>/<filename> so
+// two processes cannot operate concurrently on the same state directory, while
+// an unclean exit releases the lock automatically when the kernel closes the fd.
+func AcquireFileLock(dir, filename string) (func(), error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, errors.New("lock directory is required")
+	}
+	if filename == "" || filename == "." || filename == ".." || strings.ContainsAny(filename, `/\`) {
+		return nil, fmt.Errorf("invalid lock filename %q", filename)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	lockPath := filepath.Join(dir, "share.lock")
+	lockPath := filepath.Join(dir, filename)
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
@@ -29,8 +37,18 @@ func AcquireShareLock(dir string) (func(), error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("%w: %s", ErrLocked, dir)
 	}
+	var once sync.Once
 	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
+		once.Do(func() {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			_ = f.Close()
+		})
 	}, nil
+}
+
+// AcquireShareLock takes a non-blocking advisory flock on <dir>/share.lock so
+// two share processes cannot run against the same state directory, while an
+// unclean container restart (including PID 1) never deadlocks on a stale PID file.
+func AcquireShareLock(dir string) (func(), error) {
+	return AcquireFileLock(dir, "share.lock")
 }

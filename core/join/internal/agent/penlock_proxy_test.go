@@ -71,6 +71,12 @@ func captureRealClientHello(t *testing.T, serverName string, minVer, maxVer uint
 	return hello
 }
 
+const (
+	testTLSContentHandshake     = 0x16
+	testTLSHandshakeClientHello = 0x01
+	testTLSExtServerName        = 0x0000
+)
+
 func buildCustomClientHelloRecord(extensions []byte) []byte {
 	var body []byte
 	body = append(body, 0x03, 0x03) // legacy_version TLS 1.2
@@ -85,12 +91,12 @@ func buildCustomClientHelloRecord(extensions []byte) []byte {
 	}
 
 	var hs []byte
-	hs = append(hs, tlsHandshakeClientHello)
+	hs = append(hs, testTLSHandshakeClientHello)
 	hs = append(hs, byte(len(body)>>16), byte(len(body)>>8), byte(len(body)))
 	hs = append(hs, body...)
 
 	var rec []byte
-	rec = append(rec, tlsContentHandshake, 0x03, 0x01)
+	rec = append(rec, testTLSContentHandshake, 0x03, 0x01)
 	rec = binary.BigEndian.AppendUint16(rec, uint16(len(hs)))
 	rec = append(rec, hs...)
 	return rec
@@ -111,7 +117,7 @@ func buildSNIExt(entries ...struct {
 	extData = append(extData, list...)
 
 	var ext []byte
-	ext = binary.BigEndian.AppendUint16(ext, tlsExtServerName)
+	ext = binary.BigEndian.AppendUint16(ext, testTLSExtServerName)
 	ext = binary.BigEndian.AppendUint16(ext, uint16(len(extData)))
 	ext = append(ext, extData...)
 	return ext
@@ -130,14 +136,14 @@ func fragmentTLSHandshakeRecord(singleRecord []byte, chunkSizes ...int) []byte {
 			end = len(hs)
 		}
 		frag := hs[pos:end]
-		out = append(out, tlsContentHandshake, 0x03, 0x01)
+		out = append(out, testTLSContentHandshake, 0x03, 0x01)
 		out = binary.BigEndian.AppendUint16(out, uint16(len(frag)))
 		out = append(out, frag...)
 		pos = end
 	}
 	if pos < len(hs) {
 		frag := hs[pos:]
-		out = append(out, tlsContentHandshake, 0x03, 0x01)
+		out = append(out, testTLSContentHandshake, 0x03, 0x01)
 		out = binary.BigEndian.AppendUint16(out, uint16(len(frag)))
 		out = append(out, frag...)
 	}
@@ -220,11 +226,11 @@ func TestParseAndPeekClientHelloSNI(t *testing.T) {
 
 	// Oversized (>16 KiB) declared in record header and buffer.
 	oversizedBuf := make([]byte, MaxClientHelloBytes+1)
-	oversizedBuf[0] = tlsContentHandshake
+	oversizedBuf[0] = testTLSContentHandshake
 	oversizedBuf[1] = 0x03
 	oversizedBuf[2] = 0x01
 
-	oversizedRecHdr := []byte{tlsContentHandshake, 0x03, 0x01, 0x40, 0x00, tlsHandshakeClientHello, 0x00, 0x00, 0x30}
+	oversizedRecHdr := []byte{testTLSContentHandshake, 0x03, 0x01, 0x40, 0x00, testTLSHandshakeClientHello, 0x00, 0x00, 0x30}
 
 	// Non-ClientHello handshake message (ServerHello 0x02).
 	serverHello := append([]byte(nil), upperRec...)
@@ -259,7 +265,7 @@ func TestParseAndPeekClientHelloSNI(t *testing.T) {
 		{name: "oversized_buffer", raw: oversizedBuf},
 		{name: "oversized_record_header", raw: oversizedRecHdr},
 		{name: "server_hello_not_client_hello", raw: serverHello},
-		{name: "zero_length_tls_record", raw: []byte{tlsContentHandshake, 0x03, 0x01, 0x00, 0x00}},
+		{name: "zero_length_tls_record", raw: []byte{testTLSContentHandshake, 0x03, 0x01, 0x00, 0x00}},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {

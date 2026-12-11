@@ -5,20 +5,37 @@ import (
 	"slices"
 
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/types/key"
 
 	"github.com/galderwood/hogman/core/join/internal/peerstatus"
 )
 
+// TunnelPlan captures the validated IPv4 mesh self address, verified tag:infra
+// pen DNS peer IP, sorted exact /32 OS VPN routes, and strict 1:1 /32
+// IPv4 -> NodePublic map for active tag:infra and tag:server peers.
+type TunnelPlan struct {
+	SelfIPv4      netip.Addr
+	PenDNS        netip.Addr
+	PeerRoutes    []string
+	VerifiedPeers map[netip.Addr]key.NodePublic
+}
+
 // ComputeTunnelPlan extracts the device's IPv4 mesh address, the verified
-// tag:infra DNS server IPv4, sorted exact /32 routes for active tag:infra and
-// tag:server peers plus SplitDNSStubIP, and the allowed-peer set for DNS filtering.
+// tag:infra DNS server IPv4, sorted exact /32 routes for verified tag:infra and
+// tag:server peers plus SplitDNSStubIP, and the strict 1:1 /32 verified peer
+// map (IPv4 -> NodePublic) for DNS and outbound SNI filtering.
 // Every accepted address is strictly constrained to RFC 6598 (100.64.0.0/10)
-// so a compromised control plane cannot hijack public internet or LAN IPs.
-func ComputeTunnelPlan(st *ipnstate.Status, configuredDNS string) (selfIPv4, penDNS netip.Addr, routes []string, allowed map[netip.Addr]bool) {
-	allowed = make(map[netip.Addr]bool)
-	if st == nil {
-		return netip.Addr{}, netip.Addr{}, nil, allowed
+// and verified by peerstatus.VerifiedPeerMap (exact /32 TailscaleIPs ==
+// AllowedIPs, mk == p.PublicKey, !Expired, !ShareeNode, empty PrimaryRoutes,
+// zero IPv4/IPv6 collisions with Self or other peers).
+func ComputeTunnelPlan(st *ipnstate.Status, configuredDNS string) TunnelPlan {
+	plan := TunnelPlan{
+		VerifiedPeers: make(map[netip.Addr]key.NodePublic),
 	}
+	if st == nil {
+		return plan
+	}
+	var selfIPv4 netip.Addr
 	if st.Self != nil {
 		for _, ip := range st.Self.TailscaleIPs {
 			ip = ip.Unmap()
@@ -29,28 +46,49 @@ func ComputeTunnelPlan(st *ipnstate.Status, configuredDNS string) (selfIPv4, pen
 		}
 	}
 	if !isMeshCGNATIPv4(selfIPv4) {
-		return netip.Addr{}, netip.Addr{}, nil, allowed
+		return plan
 	}
-	if ip, ok := peerstatus.ResolvePenDNSIP(st, configuredDNS); ok && isMeshCGNATIPv4(ip) {
-		penDNS = ip.Unmap()
-		allowed[penDNS] = true
+	plan.SelfIPv4 = selfIPv4
+
+	verifiedAll, err := peerstatus.VerifiedPeerMap(st)
+	if err == nil {
+		for rawIP, pub := range verifiedAll {
+			ip := rawIP.Unmap()
+			if !isMeshCGNATIPv4(ip) || pub.IsZero() {
+				continue
+			}
+			p := st.Peer[pub]
+			if p == nil {
+				continue
+			}
+			isVerifiedCore := ip == peerstatus.PenCoreIPv4 && peerstatus.PeerHasTag(p, "tag:infra")
+			isVerifiedServer := peerstatus.PeerHasTag(p, "tag:server")
+			if !isVerifiedCore && !isVerifiedServer {
+				continue
+			}
+			plan.VerifiedPeers[ip] = pub
+		}
 	}
-	for _, p := range st.Peer {
-		if p == nil {
-			continue
+
+	configuredNonCGNAT := false
+	if configuredDNS != "" {
+		if parsed, perr := netip.ParseAddr(configuredDNS); perr == nil && !isMeshCGNATIPv4(parsed) {
+			configuredNonCGNAT = true
 		}
-		if !peerstatus.PeerHasTag(p, "tag:infra") && !peerstatus.PeerHasTag(p, "tag:server") {
-			continue
-		}
-		for _, raw := range p.TailscaleIPs {
-			ip := raw.Unmap()
+	}
+	if !configuredNonCGNAT {
+		if ip, ok := peerstatus.ResolvePenDNSIP(st, configuredDNS); ok {
+			ip = ip.Unmap()
 			if isMeshCGNATIPv4(ip) {
-				allowed[ip] = true
+				if pub, verified := plan.VerifiedPeers[ip]; verified && peerstatus.PeerHasTag(st.Peer[pub], "tag:infra") {
+					plan.PenDNS = ip
+				}
 			}
 		}
 	}
-	routeSet := make(map[netip.Addr]struct{}, len(allowed)+1)
-	for ip := range allowed {
+
+	routeSet := make(map[netip.Addr]struct{}, len(plan.VerifiedPeers)+1)
+	for ip := range plan.VerifiedPeers {
 		routeSet[ip] = struct{}{}
 	}
 	routeSet[SplitDNSStubIP] = struct{}{}
@@ -60,11 +98,11 @@ func ComputeTunnelPlan(st *ipnstate.Status, configuredDNS string) (selfIPv4, pen
 		addrs = append(addrs, ip)
 	}
 	slices.SortFunc(addrs, func(a, b netip.Addr) int { return a.Compare(b) })
-	routes = make([]string, 0, len(addrs))
+	plan.PeerRoutes = make([]string, 0, len(addrs))
 	for _, ip := range addrs {
-		routes = append(routes, ip.String()+"/32")
+		plan.PeerRoutes = append(plan.PeerRoutes, ip.String()+"/32")
 	}
-	return selfIPv4, penDNS, routes, allowed
+	return plan
 }
 
 func addrString(ip netip.Addr) string {

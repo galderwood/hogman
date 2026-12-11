@@ -1,71 +1,83 @@
 package mobile
 
 import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 )
 
-// ParseLink validates a join link without returning any secret tokens or keys.
-func (c *Controller) ParseLink(rawLink string) (*ParsedLink, error) {
-	if err := checkMaxLen("link", rawLink, MaxLinkBytes); err != nil {
-		return nil, err
-	}
-	l, err := link.Parse(rawLink)
-	if err != nil {
-		return nil, err
-	}
-	if l.ForShare || l.CodeHint == "s" {
-		return nil, errors.New("that is a server link; mobile devices join with a personal, invite, or pen-code link")
-	}
-	kind := "invite"
-	switch {
-	case l.DeviceKey != "" || l.CodeHint == "d":
-		kind = "device"
-	case l.CodeHint == "c":
-		kind = "pen_code"
-	case l.ShortCode != "" && l.CodeHint == "":
-		kind = "code"
-	}
-	return &ParsedLink{
-		Host:     l.Host,
-		Kind:     kind,
-		ForShare: false,
-	}, nil
+// JoinOptions configures mobile pen enrollment, including explicit owner-key
+// loss confirmation when re-enrolling over an active Pen Lock Owner device.
+type JoinOptions struct {
+	RawLink             string
+	Handle              string
+	DeviceName          string
+	ControlCAPEM        string
+	ConfirmOwnerKeyLoss bool
 }
 
-// Join validates rawLink, fetches network metadata, redeems an invite (#t=) if
-// needed, and saves the pen metadata plus AEAD-encrypted one-time authkey.
-// stateKey must be 32 bytes; Join never retains stateKey after returning.
+// Join validates rawLink, fetches network metadata, redeems an invite (#t=) or
+// Pen Lock token if needed, and saves the pen metadata plus AEAD-encrypted
+// enrollment credentials. stateKey must be 32 bytes; Join never retains
+// stateKey after returning.
 func (c *Controller) Join(dataDir string, stateKey []byte, rawLink, handle, deviceName, controlCAPEM string) (*PenMeta, error) {
+	return c.JoinWithOptions(dataDir, stateKey, JoinOptions{
+		RawLink:      rawLink,
+		Handle:       handle,
+		DeviceName:   deviceName,
+		ControlCAPEM: controlCAPEM,
+	})
+}
+
+// JoinWithOptions executes mobile pen enrollment with full Pen Lock support:
+//   - Rejects hogman:// and seed-bearing URLs with zero secret echo.
+//   - Checks local Pen Lock Owner signing-key custody BEFORE redeeming invites
+//     or calling BootstrapPreMesh (unless ConfirmOwnerKeyLoss is true).
+//   - Defers penlockrt.BootstrapPreMesh until after link, handle, device-name,
+//     and owner-key guards pass so validation failures never consume a single-use
+//     invite bundle.
+//   - Wipes stale encrypted state, profile-data, tka-profiles, and all Pen Lock
+//     blobs cleanly on re-enrollment, persisting PenLockBlobPendingJoin and
+//     PenLockBlobMemberPriv strictly encrypted via EncryptedStateStore.
+func (c *Controller) JoinWithOptions(dataDir string, stateKey []byte, opts JoinOptions) (*PenMeta, error) {
 	if err := checkMaxLen("data_dir", dataDir, MaxDataDirBytes); err != nil {
 		return nil, err
 	}
-	if err := checkMaxLen("link", rawLink, MaxLinkBytes); err != nil {
+	if err := checkMaxLen("link", opts.RawLink, MaxLinkBytes); err != nil {
 		return nil, err
 	}
-	if err := checkMaxLen("handle", handle, MaxShortBytes); err != nil {
+	if err := checkMaxLen("handle", opts.Handle, MaxShortBytes); err != nil {
 		return nil, err
 	}
-	if err := checkMaxLen("device_name", deviceName, MaxShortBytes); err != nil {
+	if err := checkMaxLen("device_name", opts.DeviceName, MaxShortBytes); err != nil {
 		return nil, err
 	}
-	if err := checkMaxLen("control_ca_pem", controlCAPEM, MaxCAPEMBytes); err != nil {
+	if err := checkMaxLen("control_ca_pem", opts.ControlCAPEM, MaxCAPEMBytes); err != nil {
 		return nil, err
 	}
 	if err := validateStateKey(stateKey); err != nil {
 		return nil, err
 	}
-	controlCAPEM = strings.TrimSpace(controlCAPEM)
+	controlCAPEM := strings.TrimSpace(opts.ControlCAPEM)
 	if controlCAPEM != "" && !allowCustomControlCA {
 		return nil, errors.New("custom control CA is disabled in release builds")
 	}
@@ -73,12 +85,48 @@ func (c *Controller) Join(dataDir string, stateKey []byte, rawLink, handle, devi
 		return nil, errors.New("data_dir is required")
 	}
 
-	l, err := link.Parse(rawLink)
+	hostname, err := resolveMobileHostname(opts.DeviceName)
 	if err != nil {
 		return nil, err
 	}
-	if l.ForShare || l.CodeHint == "s" {
-		return nil, errors.New("that is a server link; mobile devices join with a personal, invite, or pen-code link")
+
+	h := strings.ToLower(strings.TrimSpace(opts.Handle))
+	if h != "" && !link.HandleRE.MatchString(h) {
+		return nil, newCodedError("handle_required", "choose a handle: 2-32 lowercase letters, digits, or dashes, starting with a letter")
+	}
+
+	kind, tok, err := penlock.ClassifyJoinInput(opts.RawLink)
+	if tok != nil {
+		defer tok.Zeroize()
+	}
+	var (
+		l         *link.Link
+		isPenLock bool
+	)
+	switch kind {
+	case penlock.JoinInputDisallowedURL:
+		return nil, sanitizeSecretError(opts.RawLink, newCodedError("disallowed_seed_url", err.Error()))
+	case penlock.JoinInputInvalidPenLock:
+		return nil, sanitizeSecretError(opts.RawLink, err)
+	case penlock.JoinInputPenLockSeed, penlock.JoinInputPenLockGroup:
+		l, err = link.Parse(tok.Pen + "/" + tok.Code)
+		if err != nil {
+			return nil, sanitizeSecretError(opts.RawLink, fmt.Errorf("invalid Pen Lock join token pen/code: %w", err))
+		}
+		isPenLock = true
+	default:
+		l, err = link.Parse(opts.RawLink)
+		if err != nil {
+			return nil, sanitizeSecretError(opts.RawLink, err)
+		}
+		if l.ForShare || l.CodeHint == "s" {
+			return nil, errors.New("that is a server link; mobile devices join with a personal, invite, or pen-code link")
+		}
+		if l.InviteToken != "" && l.CodeHint != "d" && !(l.ShortCode != "" && l.CodeHint == "" && h == "") {
+			if !link.HandleRE.MatchString(h) {
+				return nil, newCodedError("handle_required", "choose a handle: 2-32 lowercase letters, digits, or dashes, starting with a letter")
+			}
+		}
 	}
 
 	client, err := newControlHTTPClient(controlCAPEM)
@@ -87,25 +135,100 @@ func (c *Controller) Join(dataDir string, stateKey []byte, rawLink, handle, devi
 	}
 	netInfo, err := penapi.FetchNetwork(client, l.Host)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeSecretError(opts.RawLink, err)
 	}
 	zone, err := validateZoneName(netInfo.Zone)
 	if err != nil {
 		return nil, err
 	}
 
+	dir := penDirPath(dataDir, zone)
+	if !opts.ConfirmOwnerKeyLoss {
+		if err := c.checkPenLockOwnerGuard(dir, zone, stateKey); err != nil {
+			return nil, err
+		}
+	}
+	// Pre-check .engine.lock BEFORE consuming a single-use invite or pre-mesh
+	// bootstrap bundle when another process holds the pen's state lock.
+	c.mu.Lock()
+	activeSameZonePre := c.active != nil && c.active.zone == zone
+	c.mu.Unlock()
+	if !activeSameZonePre {
+		if _, serr := os.Stat(dir); serr == nil {
+			probeUnlock, lerr := fsutil.AcquireFileLock(dir, engineLockFilename)
+			if lerr != nil {
+				return nil, fmt.Errorf("pen %s is currently active in another process; stop the tunnel before re-enrolling: %w", zone, lerr)
+			}
+			probeUnlock()
+		}
+	}
+
+	var (
+		pendingJoin *mobilePendingPenLockJoin
+		memberPriv  ed25519.PrivateKey
+	)
+	defer func() {
+		if len(memberPriv) > 0 {
+			clear(memberPriv)
+		}
+	}()
+
+	// Defer BootstrapPreMesh strictly AFTER link, handle, device-name, and
+	// owner-key guards pass so validation failures never consume the single-use
+	// pre-mesh invite bundle.
+	if isPenLock {
+		pendingJoin = &mobilePendingPenLockJoin{
+			PenZone:        zone,
+			GenesisAUMHash: hex.EncodeToString(tok.GenesisAUMHash[:]),
+		}
+		if tok.HasSeed() {
+			l.IsPenCode = false
+			bctx, bcancel := context.WithTimeout(context.Background(), 20*time.Second)
+			bundle, berr := penlockrt.BootstrapPreMesh(bctx, client, l.Host, tok.Code)
+			bcancel()
+			if berr != nil {
+				return nil, sanitizeSecretError(opts.RawLink, fmt.Errorf("pen lock pre-mesh bootstrap failed: %w", berr))
+			}
+			if bundle.PenZone != zone {
+				return nil, fmt.Errorf("pen lock bootstrap zone mismatch (%s != %s)", bundle.PenZone, zone)
+			}
+			delRaw, derr := base64.StdEncoding.DecodeString(bundle.MemberDelegation)
+			if derr != nil {
+				return nil, errors.New("pen lock bootstrap returned malformed delegation")
+			}
+			del, derr := penlock.DecodeMemberDelegation(delRaw)
+			if derr != nil {
+				return nil, fmt.Errorf("pen lock bootstrap delegation schema error: %w", derr)
+			}
+			priv, memberPub, kerr := tok.DeriveMemberKey()
+			if kerr != nil {
+				return nil, sanitizeSecretError(opts.RawLink, kerr)
+			}
+			if del.PenZone != zone || del.MemberID != bundle.MemberUID || !strings.EqualFold(del.Handle, bundle.Handle) || !bytes.Equal(del.MemberPubKey, memberPub) {
+				clear(priv)
+				return nil, errors.New("pen lock bootstrap delegation does not match this invite token")
+			}
+			memberPriv = priv
+			pendingJoin.MemberUID = bundle.MemberUID
+			pendingJoin.Handle = bundle.Handle
+			pendingJoin.SigCredential = bundle.SigCredential
+			pendingJoin.MemberDelegation = bundle.MemberDelegation
+			h = strings.ToLower(strings.TrimSpace(bundle.Handle))
+		}
+	}
+
 	authKey := l.DeviceKey
 	resolvedHandle := ""
 	if l.InviteToken != "" {
-		h := strings.ToLower(strings.TrimSpace(handle))
 		var en *penapi.Enrolment
 		switch {
 		case l.CodeHint == "d":
 			// Personal device one-time codes (#d=) are bound to a member server-side.
 			en, err = penapi.RedeemWithPurpose(client, l.Host, l.InviteToken, "", "personal")
 		case l.ShortCode != "" && l.CodeHint == "" && h == "":
-			// Bare <pen>/<code>: probe with empty handle first so personal device
-			// codes redeem in one step while invites/pen codes return handle_required.
+			// Bare <pen>/<code> (including seed-less Pen Lock group tokens): probe
+			// with empty handle first so personal device codes redeem in one step
+			// while invites/pen codes return handle_required.
 			en, err = penapi.RedeemWithPurpose(client, l.Host, l.InviteToken, "", "personal")
 			var re *penapi.RedeemError
 			if err != nil && errors.As(err, &re) && re.Status == http.StatusBadRequest && re.Code == "handle_required" {
@@ -121,7 +244,7 @@ func (c *Controller) Join(dataDir string, stateKey []byte, rawLink, handle, devi
 			if penapi.IsInvalidToken(err) {
 				return nil, errors.New(penapi.FriendlyInvalidTokenMessage(l.CodeHint, l.IsPenCode, l.ForShare))
 			}
-			return nil, err
+			return nil, sanitizeSecretError(opts.RawLink, err)
 		}
 		if en.Kind != "" && en.Kind != "personal" {
 			return nil, errors.New("that is a server share code; mobile devices join as personal devices only")
@@ -133,15 +256,16 @@ func (c *Controller) Join(dataDir string, stateKey []byte, rawLink, handle, devi
 		return nil, errors.New("no enrollment key available")
 	}
 
-	hostname, err := resolveMobileHostname(deviceName)
-	if err != nil {
-		return nil, err
-	}
-
 	// Hold lifecycleMu across stop-then-replace so a concurrent StartTunnel
-	// cannot reopen state files while we reset encrypted state and netmap cache.
+	// cannot reopen state files while we reset encrypted state and Pen Lock blobs.
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
+
+	if !opts.ConfirmOwnerKeyLoss {
+		if err := c.checkPenLockOwnerGuard(dir, zone, stateKey); err != nil {
+			return nil, err
+		}
+	}
 
 	c.mu.Lock()
 	activeSameZone := c.active != nil && c.active.zone == zone
@@ -150,7 +274,6 @@ func (c *Controller) Join(dataDir string, stateKey []byte, rawLink, handle, devi
 		c.stopTunnelLocked()
 	}
 
-	dir := penDirPath(dataDir, zone)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -161,13 +284,29 @@ func (c *Controller) Join(dataDir string, stateKey []byte, rawLink, handle, devi
 		DNSServer:   netInfo.DNSServer,
 		Hostname:    hostname,
 		Handle:      resolvedHandle,
+		PenLock:     isPenLock,
 	}
 	if allowCustomControlCA && controlCAPEM != "" {
 		meta.ControlCA = controlCAPEM
 	}
-	// Reset stale encrypted node state and plaintext netmap cache when re-enrolling.
+	// Coordinate re-enroll wipe and metadata/authkey writes across processes
+	// under .engine.lock, releasing cleanly before NewEncryptedStateStore opens.
+	unlockDir, lerr := fsutil.AcquireFileLock(dir, engineLockFilename)
+	if lerr != nil {
+		return nil, fmt.Errorf("acquire pen engine lock for re-enroll: %w", lerr)
+	}
+	dirUnlocked := false
+	defer func() {
+		if !dirUnlocked {
+			unlockDir()
+		}
+	}()
+	// Reset stale encrypted node state, plaintext netmap cache, TKA profiles,
+	// and all encrypted/plaintext Pen Lock artifacts when re-enrolling.
 	_ = os.Remove(filepath.Join(dir, encryptedStoreFilename))
 	_ = os.RemoveAll(filepath.Join(dir, "profile-data"))
+	_ = os.RemoveAll(filepath.Join(dir, "tka-profiles"))
+	_ = WipeAllPenLockFiles(dir)
 
 	if err := savePenMeta(dir, meta); err != nil {
 		return nil, err
@@ -178,6 +317,27 @@ func (c *Controller) Join(dataDir string, stateKey []byte, rawLink, handle, devi
 	clear(authBytes)
 	if err != nil {
 		return nil, err
+	}
+	unlockDir()
+	dirUnlocked = true
+
+	if isPenLock && pendingJoin != nil {
+		encStore, serr := NewEncryptedStateStore(dir, zone, stateKey)
+		if serr != nil {
+			return nil, fmt.Errorf("open encrypted store for Pen Lock join: %w", serr)
+		}
+		defer encStore.Close()
+		if err := savePendingPenLockJoinBlob(encStore, pendingJoin); err != nil {
+			return nil, fmt.Errorf("persist encrypted Pen Lock pending join: %w", err)
+		}
+		if len(memberPriv) > 0 {
+			err := saveMemberPrivBlob(encStore, memberPriv)
+			clear(memberPriv)
+			memberPriv = nil
+			if err != nil {
+				return nil, fmt.Errorf("persist encrypted member private key: %w", err)
+			}
+		}
 	}
 	return meta, nil
 }

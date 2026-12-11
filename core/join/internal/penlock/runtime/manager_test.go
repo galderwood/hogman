@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1528,5 +1529,180 @@ func TestSyncFromControlB2AntiEntropyM1(t *testing.T) {
 	}
 	if res2.ReconciledUploads != 4 {
 		t.Fatalf("ReconciledUploads = %d, want 4", res2.ReconciledUploads)
+	}
+}
+
+type memPinStateStorage struct {
+	mu      sync.Mutex
+	raw     []byte
+	maxSize int
+	saves   int
+	loads   int
+}
+
+func (s *memPinStateStorage) LoadPinState() (*PinState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loads++
+	if s.raw == nil {
+		return nil, os.ErrNotExist
+	}
+	return DecodePinStateBytes(s.raw, s.maxSize)
+}
+
+func (s *memPinStateStorage) SavePinState(st *PinState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, err := EncodePinStateBytes(st, s.maxSize)
+	if err != nil {
+		return err
+	}
+	s.raw = data
+	s.saves++
+	return nil
+}
+
+func TestManagerWithInMemoryStorageZeroDiskFiles(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Nil storage fails closed.
+	if _, err := NewManagerWithStorage(nil, nil); !errors.Is(err, ErrInvalidPinState) {
+		t.Fatalf("NewManagerWithStorage(nil) = %v, want ErrInvalidPinState", err)
+	}
+
+	ownerTL := key.NewTLPrivate()
+	ownerPriv, err := penlock.TLPrivateToEd25519(ownerTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerPub := ownerPriv.Public().(ed25519.PublicKey)
+	corePub := makeTestHash(0xab)
+	bootTL := key.NewTLPrivate()
+	lc := newMockTKAClient(bootTL)
+	pin, _, err := ExecuteKBootGenesis(ctx, lc, "demo.example.net", ownerTL, corePub, nil, nil)
+	if err != nil {
+		t.Fatalf("ExecuteKBootGenesis: %v", err)
+	}
+	now := int64(1_750_000_000)
+	pin.LastSyncedUnix = now
+
+	store := &memPinStateStorage{maxSize: 1 << 20}
+	mgr, err := NewManagerWithStorage(store, func() time.Time { return time.Unix(now, 0) })
+	if err != nil {
+		t.Fatalf("NewManagerWithStorage(empty): %v", err)
+	}
+	if mgr.Dir != "" {
+		t.Fatalf("mgr.Dir = %q, want empty string for non-file storage", mgr.Dir)
+	}
+	if mgr.IsLocked() {
+		t.Fatal("empty storage manager should start unlocked")
+	}
+
+	// VerifyNonFirstGenesisPin persists strictly through PinStateStorage (zero disk writes).
+	genArr, _ := decodeHexExact32(pin.GenesisAUMHash)
+	if err := mgr.VerifyNonFirstGenesisPin(ctx, lc, genArr, "demo.example.net", corePub); err != nil {
+		t.Fatalf("VerifyNonFirstGenesisPin: %v", err)
+	}
+	if !mgr.IsLocked() || mgr.CoreNodePubKey() != corePub {
+		t.Fatalf("expected locked manager with pinned core key")
+	}
+
+	// Ingest a revocation entry and persist watermark reset.
+	sidArr, _ := decodeHexExact16(pin.TKAStateID)
+	kickedMember := mustUUIDv7(t)
+	revRaw, err := penlock.SignRevocationEntry(ownerPriv, penlock.RevocationEntry{
+		PenZone:     "demo.example.net",
+		TKAStateID:  sidArr[:],
+		SignerKeyID: ownerPub,
+		Seq:         1,
+		PrevHash:    make([]byte, penlock.HashSize),
+		KeyAddedAUM: genArr[:],
+		IssuedAt:    now,
+		Revocations: []penlock.RevocationTarget{{TargetType: penlock.RevTargetMember, MemberID: kickedMember}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acc, dup, err := mgr.IngestRevocationEntries([][]byte{revRaw}); err != nil || acc != 1 || dup != 0 {
+		t.Fatalf("IngestRevocationEntries = (%d, %d, %v), want (1, 0, nil)", acc, dup, err)
+	}
+	if err := mgr.ResetClockWatermark(now + 10); err != nil {
+		t.Fatalf("ResetClockWatermark: %v", err)
+	}
+	if store.saves < 3 {
+		t.Fatalf("expected >= 3 in-memory saves, got %d", store.saves)
+	}
+
+	// Reload into a fresh Manager backed by the same in-memory storage.
+	reloaded, err := NewManagerWithStorage(store, func() time.Time { return time.Unix(now+20, 0) })
+	if err != nil {
+		t.Fatalf("NewManagerWithStorage(reload): %v", err)
+	}
+	if !reloaded.IsLocked() || reloaded.CoreNodePubKey() != corePub {
+		t.Fatalf("reloaded manager did not preserve lock/core state")
+	}
+	snapPin, _, revState, err := reloaded.Snapshots()
+	if err != nil {
+		t.Fatalf("reloaded.Snapshots: %v", err)
+	}
+	if snapPin.OwnerWatermarkUnix != now+10 {
+		t.Fatalf("reloaded OwnerWatermarkUnix = %d, want %d", snapPin.OwnerWatermarkUnix, now+10)
+	}
+	if !revState.IsMemberPermanentlyRevoked(kickedMember) {
+		t.Fatal("reloaded manager lost persisted revocation entry")
+	}
+}
+
+func TestManagerMaxStateResponseBytesConfigurableCap(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newManagerFixture(t, false)
+
+	// Tight 1 MiB iOS NE cap rejects 1 MiB + 1 bytes and accepts <= 1 MiB.
+	const iosCap = int64(1 << 20)
+	f.mgr.MaxStateResponseBytes = iosCap
+
+	overCapBody := bytes.Repeat([]byte(" "), int(iosCap)+1)
+	overHC := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader(overCapBody)),
+		}, nil
+	})}
+	if _, err := f.mgr.SyncFromControl(ctx, overHC, "demo.example.net"); !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("SyncFromControl(1MiB+1 with 1MiB cap) = %v, want ErrResponseTooLarge", err)
+	}
+
+	// Exact 1 MiB valid JSON payload succeeds.
+	baseJSON := `{"pen_zone":"demo.example.net"}`
+	exactCapBody := make([]byte, iosCap)
+	copy(exactCapBody, baseJSON)
+	for i := len(baseJSON); i < len(exactCapBody); i++ {
+		exactCapBody[i] = ' '
+	}
+	exactHC := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader(exactCapBody)),
+		}, nil
+	})}
+	if _, err := f.mgr.SyncFromControl(ctx, exactHC, "demo.example.net"); err != nil {
+		t.Fatalf("SyncFromControl(exact 1MiB with 1MiB cap) = %v, want nil", err)
+	}
+
+	// Cap configured above MaxPenLockStateResponseBytes (2 MiB) is clamped to 2 MiB.
+	f.mgr.MaxStateResponseBytes = 10 << 20
+	overDefaultHC := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader(bytes.Repeat([]byte(" "), MaxPenLockStateResponseBytes+1))),
+		}, nil
+	})}
+	if _, err := f.mgr.SyncFromControl(ctx, overDefaultHC, "demo.example.net"); !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("SyncFromControl(clamped 2MiB cap) = %v, want ErrResponseTooLarge", err)
 	}
 }

@@ -2,6 +2,7 @@ package mobile
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -9,10 +10,89 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
+	"runtime"
 	"time"
 
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 )
+
+// checkPenLockOwnerGuard inspects local encrypted Pen Lock state (never trusting
+// the control server) and fails closed with coded errors "sole_owner_signing_key"
+// or "active_owner_signing_key" whenever destroying dir would destroy an active
+// Pen Lock Owner signing key or when Pen Lock state cannot be verified.
+func (c *Controller) checkPenLockOwnerGuard(dir, zone string, stateKey []byte) error {
+	c.mu.Lock()
+	at := c.active
+	c.mu.Unlock()
+
+	if at != nil && at.zone == zone && at.penLockMgr != nil {
+		if !at.penLockMgr.IsLocked() {
+			return nil
+		}
+		return evalOwnerLogoutGuard(at.penLockMgr, at.store, zone)
+	}
+
+	if hasInit, err := penlockrt.HasPendingPenLockInit(dir); err != nil || hasInit {
+		return newCodedError("sole_owner_signing_key", fmt.Sprintf("this device holds pending Pen Lock Owner init state for %s; confirm force removal to proceed", zone))
+	}
+	stateBlobPath := filepath.Join(dir, "penlock."+PenLockBlobState+".enc")
+	if _, err := os.Stat(stateBlobPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if _, derr := os.Stat(dir); errors.Is(derr, os.ErrNotExist) {
+				return nil
+			}
+			meta, merr := loadPenMeta(dir)
+			if merr != nil {
+				return newCodedError("sole_owner_signing_key", fmt.Sprintf("cannot verify Pen Lock metadata for %s: %v", zone, merr))
+			}
+			if meta.PenLock && meta.PenLockIsOwner {
+				return newCodedError("sole_owner_signing_key", fmt.Sprintf("Pen Lock state is missing for Owner pen %s; confirm force removal to proceed", zone))
+			}
+			return nil
+		}
+		return newCodedError("sole_owner_signing_key", fmt.Sprintf("cannot verify Pen Lock signing key custody for %s: %v", zone, err))
+	}
+	encStore, err := NewEncryptedStateStore(dir, zone, stateKey)
+	if err != nil {
+		return newCodedError("sole_owner_signing_key", fmt.Sprintf("cannot open encrypted Pen Lock state for %s: %v", zone, err))
+	}
+	defer encStore.Close()
+
+	maxPinBytes, _ := mobilePenLockCaps(runtime.GOOS)
+	mgr, err := penlockrt.NewManagerWithStorage(NewEncryptedPinStateStorage(encStore, maxPinBytes), nil)
+	if err != nil {
+		return newCodedError("sole_owner_signing_key", fmt.Sprintf("cannot verify Pen Lock state for %s: %v", zone, err))
+	}
+	if !mgr.IsLocked() {
+		return nil
+	}
+	return evalOwnerLogoutGuard(mgr, encStore, zone)
+}
+
+func evalOwnerLogoutGuard(mgr *penlockrt.Manager, store *EncryptedStateStore, zone string) error {
+	if mgr == nil || !mgr.IsLocked() {
+		return nil
+	}
+	_, edPriv, err := penlockrt.ReadNetworkLockKeyFromStateStore(store)
+	if err != nil {
+		return newCodedError("sole_owner_signing_key", fmt.Sprintf("cannot verify local Pen Lock Owner signing key for %s: %v", zone, err))
+	}
+	var keyID [penlock.PubKeySize]byte
+	copy(keyID[:], edPriv.Public().(ed25519.PublicKey))
+	clear(edPriv)
+
+	if errors.Is(mgr.CheckOwnerLogoutGuard(keyID), penlockrt.ErrSoleOwnerSigningKey) {
+		return newCodedError("sole_owner_signing_key", fmt.Sprintf("this device holds the sole active Pen Lock Owner signing key for %s; add a second Owner device first or explicitly confirm owner key loss", zone))
+	}
+	if isActive, _ := mgr.IsActiveAuthorityKey(keyID); isActive {
+		return newCodedError("active_owner_signing_key", fmt.Sprintf("this device holds an active Pen Lock Owner signing key for %s; remove this key from another Owner device first or explicitly confirm owner key loss", zone))
+	}
+	return nil
+}
 
 // Leave removes this device from zone. When the tunnel is currently connected
 // to zone, it checks sole-owner lockout protection (unless force is true) and
@@ -31,6 +111,12 @@ func (c *Controller) Leave(dataDir string, stateKey []byte, zone string, force b
 	dir := penDirPath(dataDir, zone)
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
 		return fmt.Errorf("this device is not in pen %s", zone)
+	}
+
+	if !force {
+		if err := c.checkPenLockOwnerGuard(dir, zone, stateKey); err != nil {
+			return err
+		}
 	}
 
 	c.mu.Lock()
@@ -55,7 +141,7 @@ func (c *Controller) Leave(dataDir string, stateKey []byte, zone string, force b
 		if err := selfDeleteOverTunnel(zone, selfIPv4, penDNS, tunName, routesConfirmed, force, checkNeedsLogin); err != nil && !force {
 			return err
 		}
-		return c.stopZoneAndRemoveDir(zone, dir)
+		return c.stopZoneAndRemoveDir(zone, dir, stateKey, force)
 	} else if !force && (at == nil || at.zone != zone || !stat.NeedsLogin) {
 		// Mirror desktop leave: if the pen server authoritatively reports 410
 		// deleted, clean local removal is safe without typed force confirmation.
@@ -63,7 +149,7 @@ func (c *Controller) Leave(dataDir string, stateKey []byte, zone string, force b
 			st := probePenStatusFn(meta.LoginServer, "", meta.ControlCA, 4*time.Second)
 			switch st.Kind {
 			case penapi.PenStatusDeleted:
-				return c.stopZoneAndRemoveDir(zone, dir)
+				return c.stopZoneAndRemoveDir(zone, dir, stateKey, force)
 			case penapi.PenStatusSleeping:
 				return fmt.Errorf("%s is currently asleep; confirm force leave by typing %s to remove it from this device", zone, zone)
 			}
@@ -71,18 +157,32 @@ func (c *Controller) Leave(dataDir string, stateKey []byte, zone string, force b
 		return fmt.Errorf("connect to %s first so this device can be removed cleanly, or confirm force leave by typing %s", zone, zone)
 	}
 
-	return c.stopZoneAndRemoveDir(zone, dir)
+	return c.stopZoneAndRemoveDir(zone, dir, stateKey, force)
 }
 
-func (c *Controller) stopZoneAndRemoveDir(zone, dir string) error {
+func (c *Controller) stopZoneAndRemoveDir(zone, dir string, stateKey []byte, force bool) error {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
+
+	if !force {
+		if err := c.checkPenLockOwnerGuard(dir, zone, stateKey); err != nil {
+			return err
+		}
+	}
 
 	c.mu.Lock()
 	activeSameZone := c.active != nil && c.active.zone == zone
 	c.mu.Unlock()
 	if activeSameZone {
 		c.stopTunnelLocked()
+	}
+	if _, err := os.Stat(dir); err == nil {
+		unlock, lerr := fsutil.AcquireFileLock(dir, engineLockFilename)
+		if lerr != nil {
+			return fmt.Errorf("cannot remove pen %s while another process holds its state lock: %w", zone, lerr)
+		}
+		_ = WipeAllPenLockFiles(dir)
+		unlock()
 	}
 	return os.RemoveAll(dir)
 }
@@ -108,7 +208,13 @@ func selfDeleteOverTunnel(zone string, selfIPv4, homeIP netip.Addr, tunName stri
 		},
 	}
 	defer tr.CloseIdleConnections()
-	hc := &http.Client{Timeout: 8 * time.Second, Transport: tr}
+	hc := &http.Client{
+		Timeout:   8 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

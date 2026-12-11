@@ -63,6 +63,22 @@ func callLeave(dir string, key []byte, zone string, force bool) string {
 	return takeAndFree(hogman_leave(cDir, keyPtr, C.size_t(len(key)), cZone, f))
 }
 
+func callPenLockCall(dir string, key []byte, zone, op, reqJSON string) string {
+	cDir := C.CString(dir)
+	defer C.free(unsafe.Pointer(cDir))
+	cZone := C.CString(zone)
+	defer C.free(unsafe.Pointer(cZone))
+	cOp := C.CString(op)
+	defer C.free(unsafe.Pointer(cOp))
+	cReq := C.CString(reqJSON)
+	defer C.free(unsafe.Pointer(cReq))
+	var keyPtr *C.uint8_t
+	if len(key) > 0 {
+		keyPtr = (*C.uint8_t)(unsafe.Pointer(&key[0]))
+	}
+	return takeAndFree(hogman_pen_lock_call(cDir, keyPtr, C.size_t(len(key)), cZone, cOp, cReq))
+}
+
 func callIsDebugBuild() int {
 	return int(hogman_is_debug_build())
 }

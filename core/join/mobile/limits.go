@@ -14,16 +14,18 @@ const (
 
 	// Hard byte caps for C-ABI / JSON bridge inputs. Inputs exceeding these
 	// limits are rejected with an error rather than truncated.
-	MaxDataDirBytes  = 1024
-	MaxLinkBytes     = 4096
-	MaxShortBytes    = 256
-	MaxDNSJSONBytes  = 16 * 1024
-	MaxCAPEMBytes    = 64 * 1024
-	MaxUpstreamDNS   = 16
-	MaxZoneBytes     = 253
-	DefaultTunnelMTU = 1280
-	MinTunnelMTU     = 576
-	MaxTunnelMTU     = 9000
+	MaxDataDirBytes        = 1024
+	MaxLinkBytes           = 4096
+	MaxShortBytes          = 256
+	MaxDNSJSONBytes        = 16 * 1024
+	MaxCAPEMBytes          = 64 * 1024
+	MaxUpstreamDNS         = 16
+	MaxZoneBytes           = 253
+	MaxPenLockOpBytes      = 64
+	MaxPenLockReqJSONBytes = 64 * 1024
+	DefaultTunnelMTU       = 1280
+	MinTunnelMTU           = 576
+	MaxTunnelMTU           = 9000
 )
 
 func checkMaxLen(field, value string, maxBytes int) error {

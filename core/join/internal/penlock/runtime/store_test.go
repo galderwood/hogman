@@ -434,3 +434,44 @@ func TestPendingPenLockInitJournalRoundTripB1(t *testing.T) {
 		t.Fatalf("removed HasPendingPenLockInit = (%v, %v), want (false, nil)", has, err)
 	}
 }
+
+func TestEncodeDecodePinStateBytesAndCustomCap(t *testing.T) {
+	t.Parallel()
+	ownerPub, _ := mustGenEd25519(t)
+	st := makeValidPinState(t, ownerPub, makeTestHash(0x55), makeTestStateID(7, 8))
+
+	raw, err := EncodePinStateBytes(st, 0)
+	if err != nil {
+		t.Fatalf("EncodePinStateBytes(default): %v", err)
+	}
+	decoded, err := DecodePinStateBytes(raw, 0)
+	if err != nil {
+		t.Fatalf("DecodePinStateBytes(default): %v", err)
+	}
+	if decoded.PenZone != st.PenZone || decoded.GenesisAUMHash != st.GenesisAUMHash {
+		t.Fatalf("decoded mismatch: %+v vs %+v", decoded, st)
+	}
+
+	// Custom tighter cap enforced symmetrically on encode and decode.
+	tightCap := len(raw) - 1
+	if _, err := EncodePinStateBytes(st, tightCap); !errors.Is(err, ErrPinStateTooLarge) {
+		t.Fatalf("EncodePinStateBytes(tightCap) = %v, want ErrPinStateTooLarge", err)
+	}
+	if _, err := DecodePinStateBytes(raw, tightCap); !errors.Is(err, ErrPinStateTooLarge) || !errors.Is(err, ErrInvalidPinState) {
+		t.Fatalf("DecodePinStateBytes(tightCap) = %v, want ErrInvalidPinState + ErrPinStateTooLarge", err)
+	}
+
+	// Unknown fields and trailing JSON tokens fail closed.
+	if _, err := DecodePinStateBytes([]byte(`{"version":1,"enabled":false,"extra":1}`), 4096); !errors.Is(err, ErrInvalidPinState) {
+		t.Fatalf("DecodePinStateBytes(unknown field) = %v, want ErrInvalidPinState", err)
+	}
+	if _, err := DecodePinStateBytes(append(bytes.Clone(raw), []byte("{}")...), MaxPinStateBytes); !errors.Is(err, ErrInvalidPinState) {
+		t.Fatalf("DecodePinStateBytes(trailing) = %v, want ErrInvalidPinState", err)
+	}
+
+	// Cap above MaxPinStateBytes is clamped to MaxPinStateBytes.
+	oversized := bytes.Repeat([]byte(" "), MaxPinStateBytes+1)
+	if _, err := DecodePinStateBytes(oversized, MaxPinStateBytes*2); !errors.Is(err, ErrPinStateTooLarge) {
+		t.Fatalf("DecodePinStateBytes(clamped) = %v, want ErrPinStateTooLarge", err)
+	}
+}

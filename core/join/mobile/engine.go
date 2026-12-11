@@ -3,15 +3,21 @@ package mobile
 import (
 	"context"
 	"encoding/json"
+	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	// Enable WebSocket-DERP fallback when a middlebox blocks Upgrade: DERP
 	// (useproxy remains pruned in core/mobile-build-tags-allowlist.txt).
 	_ "tailscale.com/feature/derpwebsocket"
 	"tailscale.com/ipn/ipnlocal"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netmon"
 	"tailscale.com/util/eventbus"
 	"tailscale.com/wgengine"
@@ -19,6 +25,7 @@ import (
 	_ "github.com/galderwood/hogman/core/internal/tsnetguard"
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 )
 
 const (
@@ -43,20 +50,48 @@ func canonicalPortalURL(zone string) string {
 // PenMeta stores one enrolled mobile pen's non-secret metadata on disk.
 // WireGuard/Tailscale keys and pending authkeys are stored encrypted separately.
 type PenMeta struct {
-	Zone        string `json:"zone"`
-	LoginServer string `json:"login_server"`
-	Portal      string `json:"portal"`
-	DNSServer   string `json:"dns_server"`
-	Hostname    string `json:"hostname"`
-	Handle      string `json:"handle,omitempty"`
-	ControlCA   string `json:"control_ca,omitempty"` // debug/staging builds only
+	Zone                      string `json:"zone"`
+	LoginServer               string `json:"login_server"`
+	Portal                    string `json:"portal"`
+	DNSServer                 string `json:"dns_server"`
+	Hostname                  string `json:"hostname"`
+	Handle                    string `json:"handle,omitempty"`
+	ControlCA                 string `json:"control_ca,omitempty"` // debug/staging builds only
+	PenLock                   bool   `json:"pen_lock,omitempty"`
+	PenLockIsOwner            bool   `json:"pen_lock_is_owner,omitempty"`
+	PenLockEarliestExpiryUnix int64  `json:"pen_lock_earliest_expiry_unix,omitempty"`
 }
 
 // ParsedLink describes a validated join link without exposing secret tokens.
 type ParsedLink struct {
 	Host     string `json:"host"`
-	Kind     string `json:"kind"` // "device" (#k=/#d=), "invite" (#t=/#i=), "pen_code" (#c=), or "code" (<pen>/<code>)
+	Kind     string `json:"kind"` // "device" (#k=/#d=), "invite" (#t=/#i=), "pen_code" (#c=), "code" (<pen>/<code>), "penlock_invite", or "penlock_group"
 	ForShare bool   `json:"for_share"`
+	PenLock  bool   `json:"pen_lock,omitempty"`
+	HasSeed  bool   `json:"has_seed,omitempty"`
+}
+
+// PenLockSummary reports live Pen Lock status on TunnelStatus for the mobile UI.
+type PenLockSummary struct {
+	Locked             bool     `json:"locked"`
+	State              string   `json:"state,omitempty"` // "locked", "pending_approval", "syncing", "reconciling", "error"
+	SASNumeric         string   `json:"sas_numeric,omitempty"`
+	SASWords           string   `json:"sas_words,omitempty"`
+	IsOwnerSigner      bool     `json:"is_owner_signer,omitempty"`
+	Warnings           []string `json:"warnings,omitempty"`
+	ReviveRequired     bool     `json:"revive_required,omitempty"`
+	EarliestExpiryUnix int64    `json:"earliest_expiry_unix,omitempty"`
+}
+
+func clonePenLockSummary(s *PenLockSummary) *PenLockSummary {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if len(s.Warnings) > 0 {
+		cp.Warnings = slices.Clone(s.Warnings)
+	}
+	return &cp
 }
 
 // TunnelReconfig is passed to the platform VPN callback whenever self IP,
@@ -72,14 +107,15 @@ type TunnelReconfig struct {
 
 // TunnelStatus reports the active tunnel's current state to the mobile UI.
 type TunnelStatus struct {
-	State      string   `json:"state"` // "disconnected", "connecting", "connected", "removed", "error"
-	Zone       string   `json:"zone,omitempty"`
-	Portal     string   `json:"portal,omitempty"`
-	SelfIPv4   string   `json:"self_ipv4,omitempty"`
-	DNSIP      string   `json:"dns_ip,omitempty"`
-	PeerRoutes []string `json:"peer_routes,omitempty"`
-	NeedsLogin bool     `json:"needs_login,omitempty"`
-	Error      string   `json:"error,omitempty"`
+	State      string          `json:"state"` // "disconnected", "connecting", "connected", "removed", "error"
+	Zone       string          `json:"zone,omitempty"`
+	Portal     string          `json:"portal,omitempty"`
+	SelfIPv4   string          `json:"self_ipv4,omitempty"`
+	DNSIP      string          `json:"dns_ip,omitempty"`
+	PeerRoutes []string        `json:"peer_routes,omitempty"`
+	NeedsLogin bool            `json:"needs_login,omitempty"`
+	Error      string          `json:"error,omitempty"`
+	PenLock    *PenLockSummary `json:"pen_lock,omitempty"`
 }
 
 // TunnelCallbacks connects libhogman to platform VPN primitives.
@@ -106,6 +142,14 @@ type Controller struct {
 	mu          sync.Mutex
 	active      *activeTunnel
 	lastStat    TunnelStatus
+	nowFn       func() time.Time // optional clock override for deterministic tests
+}
+
+func (c *Controller) now() time.Time {
+	if c != nil && c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
 }
 
 type activeTunnel struct {
@@ -119,11 +163,35 @@ type activeTunnel struct {
 	bus        *eventbus.Bus
 	swappable  *SwappableTUN
 	dnsStub    *SplitDNSStub
+	sniFilter  *OutboundSNIFilter
 	netMon     *netmon.Monitor
 	eng        wgengine.Engine
 	lb         *ipnlocal.LocalBackend
 	store      *EncryptedStateStore
 	reconfigFn func(TunnelReconfig) int
+
+	penLockMgr         *penlockrt.Manager
+	penLockCtx         context.Context
+	penLockCancel      context.CancelFunc
+	penLockDone        chan struct{}
+	readyCh            chan struct{}
+	penLockLocked      atomic.Bool
+	penLockGatePending atomic.Bool
+	lockViolated       atomic.Bool
+	penLockSummaryMu   sync.RWMutex
+	penLockSummary     *PenLockSummary
+
+	// Optional hooks for deterministic unit testing (nil in production).
+	tkaClient            penlockrt.LocalTKAClient
+	statusFn             func() *ipnstate.Status
+	tunnelHTTPClientFn   func() (*http.Client, error)
+	tunnelWGDialerFn     func() (func(ctx context.Context, network, addr string) (net.Conn, error), error)
+	clockFn              func() time.Time
+	lockPinGuardInterval time.Duration
+	syncInterval         time.Duration
+	autoResignInterval   time.Duration
+	genesisRetryInterval time.Duration
+	genesisMaxAttempts   int
 
 	mu              sync.Mutex
 	lastReconfig    TunnelReconfig

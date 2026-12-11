@@ -857,9 +857,13 @@ func (c *advTKAControl) handleRegister(w http.ResponseWriter, r *http.Request) {
 		if req.Hostinfo != nil && req.Hostinfo.Hostname != "" {
 			hostname = req.Hostinfo.Hostname
 		}
-		var hostOctet byte
+		var (
+			hostOctet byte
+			tags      []string
+		)
 		if hostname == "core" {
 			hostOctet = 1
+			tags = []string{"tag:infra"}
 		} else {
 			hostOctet = c.nextIPv4Host
 			c.nextIPv4Host++
@@ -875,6 +879,7 @@ func (c *advTKAControl) handleRegister(w http.ResponseWriter, r *http.Request) {
 			MachineAuthorized: true,
 			Addresses:         []netip.Prefix{v4, v6},
 			AllowedIPs:        []netip.Prefix{v4, v6},
+			Tags:              tags,
 			Hostinfo:          req.Hostinfo.View(),
 			Name:              hostname + "." + c.zone + ".",
 			ComputedName:      hostname,

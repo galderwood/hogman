@@ -42,8 +42,11 @@ const (
 	// pen or lose key material (B-1). Removed only once init completes cleanly.
 	PendingPenLockInitFilename = "pending_penlock_init.json"
 
+	// MaxPinStateBytes is the default 8 MiB safety bound enforced identically
+	// on both save and load of persisted PinState.
+	MaxPinStateBytes = 8 << 20
+
 	memberPrivPrefix         = "mpriv:"
-	maxPinStateBytes         = 8 << 20 // 8 MiB safety bound for local pin state file
 	maxMemberPrivBytes       = 4096
 	maxPendingPenLockInitLen = 16 << 10
 	directKeyPrefix          = "direct:"
@@ -513,27 +516,62 @@ func (st *PinState) RebuildRevocationState(snap verify.AuthoritySnapshot, nowUni
 	return rev, nil
 }
 
-// LoadPinState reads and strictly validates <dir>/penlock.json.
-// Returns os.ErrNotExist when the file does not exist.
-func LoadPinState(dir string) (*PinState, error) {
-	if strings.TrimSpace(dir) == "" {
-		return nil, fmt.Errorf("%w: empty state directory", ErrInvalidPinState)
+// PinStateStorage abstracts durable persistence of PinState so desktop uses
+// atomic 0600 files (<dir>/penlock.json) while mobile can persist PinState
+// inside its AEAD-encrypted state store with zero plaintext files on disk.
+//
+// LoadPinState must return os.ErrNotExist (or an error wrapping it) when no
+// PinState has been persisted yet.
+type PinStateStorage interface {
+	LoadPinState() (*PinState, error)
+	SavePinState(st *PinState) error
+}
+
+type filePinStateStorage struct {
+	dir string
+}
+
+func (s filePinStateStorage) LoadPinState() (*PinState, error) {
+	return LoadPinState(s.dir)
+}
+
+func (s filePinStateStorage) SavePinState(st *PinState) error {
+	return SavePinState(s.dir, st)
+}
+
+func clampPinStateMaxBytes(maxBytes int) int {
+	if maxBytes <= 0 || maxBytes > MaxPinStateBytes {
+		return MaxPinStateBytes
 	}
-	path := filepath.Join(dir, PinStateFilename)
-	f, err := os.Open(path)
-	if err != nil {
+	return maxBytes
+}
+
+// EncodePinStateBytes strictly validates st, marshals it to canonical JSON,
+// and enforces a strict byte cap (clamped to <= MaxPinStateBytes).
+func EncodePinStateBytes(st *PinState, maxBytes int) ([]byte, error) {
+	if err := st.Validate(); err != nil {
 		return nil, err
 	}
-	defer f.Close()
-
-	data, err := io.ReadAll(io.LimitReader(f, maxPinStateBytes+1))
+	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("penlock/runtime: marshal pin state: %w", err)
 	}
-	if len(data) > maxPinStateBytes {
-		return nil, fmt.Errorf("%w: %s exceeds %d bytes", ErrInvalidPinState, PinStateFilename, maxPinStateBytes)
+	data = append(data, '\n')
+	limit := clampPinStateMaxBytes(maxBytes)
+	if len(data) > limit {
+		return nil, fmt.Errorf("%w: %d bytes > %d", ErrPinStateTooLarge, len(data), limit)
 	}
+	return data, nil
+}
 
+// DecodePinStateBytes enforces a strict byte cap (clamped to <= MaxPinStateBytes),
+// strictly decodes JSON with DisallowUnknownFields and zero trailing tokens,
+// validates all cryptographic invariants, and initializes maps.
+func DecodePinStateBytes(data []byte, maxBytes int) (*PinState, error) {
+	limit := clampPinStateMaxBytes(maxBytes)
+	if len(data) > limit {
+		return nil, fmt.Errorf("%w: %w: %s exceeds %d bytes", ErrInvalidPinState, ErrPinStateTooLarge, PinStateFilename, limit)
+	}
 	var st PinState
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -550,25 +588,38 @@ func LoadPinState(dir string) (*PinState, error) {
 	return &st, nil
 }
 
+// LoadPinState reads and strictly validates <dir>/penlock.json.
+// Returns os.ErrNotExist when the file does not exist.
+func LoadPinState(dir string) (*PinState, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, fmt.Errorf("%w: empty state directory", ErrInvalidPinState)
+	}
+	path := filepath.Join(dir, PinStateFilename)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, MaxPinStateBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	return DecodePinStateBytes(data, MaxPinStateBytes)
+}
+
 // SavePinState strictly validates st and writes it atomically (0600) to
 // <dir>/penlock.json via fsutil.WriteFileAtomic.
 func SavePinState(dir string, st *PinState) error {
 	if strings.TrimSpace(dir) == "" {
 		return fmt.Errorf("%w: empty state directory", ErrInvalidPinState)
 	}
-	if err := st.Validate(); err != nil {
+	data, err := EncodePinStateBytes(st, MaxPinStateBytes)
+	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("penlock/runtime: create state dir: %w", err)
-	}
-	data, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return fmt.Errorf("penlock/runtime: marshal pin state: %w", err)
-	}
-	data = append(data, '\n')
-	if len(data) > maxPinStateBytes {
-		return fmt.Errorf("%w: %d bytes > %d", ErrPinStateTooLarge, len(data), maxPinStateBytes)
 	}
 	return fsutil.WriteFileAtomic(filepath.Join(dir, PinStateFilename), data, 0o600)
 }

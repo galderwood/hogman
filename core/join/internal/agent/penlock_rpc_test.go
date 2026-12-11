@@ -708,6 +708,7 @@ func (m *initTestTKAClient) TailnetLockDisable(context.Context, []byte) error { 
 
 func makeCoreStatus(selfNP, coreNP key.NodePublic) *ipnstate.Status {
 	allowedCore := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")})
+	infraTags := views.SliceOf([]string{"tag:infra"})
 	return &ipnstate.Status{
 		Self: &ipnstate.PeerStatus{PublicKey: selfNP},
 		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
@@ -715,6 +716,7 @@ func makeCoreStatus(selfNP, coreNP key.NodePublic) *ipnstate.Status {
 				PublicKey:    coreNP,
 				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")},
 				AllowedIPs:   &allowedCore,
+				Tags:         &infraTags,
 			},
 		},
 	}
@@ -960,14 +962,23 @@ func TestResolveCoreNodePeerSF4AndUnlockedProbeSF2(t *testing.T) {
 	allowedBroad := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("100.64.0.0/24")})
 	infraTags := views.SliceOf([]string{"tag:infra"})
 
-	// 1. Valid unique 100.64.0.1/32 core peer -> succeeds.
+	// 1. Valid unique 100.64.0.1/32 core peer carrying tag:infra -> succeeds.
 	gotNP, gotPub, err := resolveCoreNodePeer(&ipnstate.Status{
 		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
-			coreNP: {PublicKey: coreNP, TailscaleIPs: []netip.Addr{coreIP}, AllowedIPs: &allowedCore},
+			coreNP: {PublicKey: coreNP, TailscaleIPs: []netip.Addr{coreIP}, AllowedIPs: &allowedCore, Tags: &infraTags},
 		},
 	})
 	if err != nil || gotNP != coreNP || gotPub != penlock.NodePublicBytes(coreNP) {
 		t.Fatalf("valid core peer = (%v, %x, %v)", gotNP, gotPub, err)
+	}
+
+	// 1b. 100.64.0.1/32 peer WITHOUT tag:infra -> REJECTED.
+	if _, _, err := resolveCoreNodePeer(&ipnstate.Status{
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			coreNP: {PublicKey: coreNP, TailscaleIPs: []netip.Addr{coreIP}, AllowedIPs: &allowedCore},
+		},
+	}); err == nil {
+		t.Fatal("100.64.0.1 without tag:infra MUST be rejected")
 	}
 
 	// 2. Peer with tag:infra ONLY (no 100.64.0.1) -> REJECTED (SF-4).

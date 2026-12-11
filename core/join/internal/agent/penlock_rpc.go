@@ -34,6 +34,7 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/peerstatus"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
@@ -217,49 +218,9 @@ func (a *Agent) bootstrapCoreHTTPClient() (*http.Client, error) {
 }
 
 // resolveCoreNodePeer selects the pen's shared core node strictly by the
-// 100.64.0.1/32 1:1 AllowedIPs invariant (SF-4):
-//   - NEVER selects a peer by untrusted `tag:infra` alone.
-//   - Fails closed unless EXACTLY ONE peer in st.Peer holds 100.64.0.1 and
-//     satisfies UniquePeerIPForNodeKey(st, nodePub) == 100.64.0.1.
+// 100.64.0.1/32 1:1 AllowedIPs + tag:infra invariant, delegating to peerstatus.
 func resolveCoreNodePeer(st *ipnstate.Status) (key.NodePublic, [penlock.PubKeySize]byte, error) {
-	var zero [penlock.PubKeySize]byte
-	if st == nil {
-		return key.NodePublic{}, zero, errors.New("tailscale status unavailable")
-	}
-	coreIP := penCoreIPv4
-	var (
-		matchedNP  key.NodePublic
-		matchedPub [penlock.PubKeySize]byte
-		claimCount int
-	)
-	for _, p := range st.Peer {
-		if p == nil || p.PublicKey.IsZero() {
-			continue
-		}
-		if !peerClaimsIPv4(p, coreIP) {
-			continue
-		}
-		claimCount++
-		raw32 := penlock.NodePublicBytes(p.PublicKey)
-		if raw32 == zero {
-			return key.NodePublic{}, zero, errors.New("core peer has zero node public key")
-		}
-		if claimCount == 1 {
-			matchedNP = p.PublicKey
-			matchedPub = raw32
-		}
-	}
-	if claimCount != 1 {
-		return key.NodePublic{}, zero, fmt.Errorf("expected exactly one core peer at %s, found %d", coreIP, claimCount)
-	}
-	uniqueIP, err := UniquePeerIPForNodeKey(st, matchedPub)
-	if err != nil {
-		return key.NodePublic{}, zero, fmt.Errorf("core peer failed 1:1 /32 invariant: %w", err)
-	}
-	if uniqueIP.Unmap() != coreIP {
-		return key.NodePublic{}, zero, fmt.Errorf("core peer unique IP %s != %s", uniqueIP, coreIP)
-	}
-	return matchedNP, matchedPub, nil
+	return peerstatus.ResolveCoreNodePeer(st)
 }
 
 // verifyUnlockedTKAStatus checks TailnetLockStatus when a device has no local

@@ -1,3 +1,5 @@
+//go:build !ts_omit_netstack
+
 package runtime
 
 import (

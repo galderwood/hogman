@@ -312,15 +312,17 @@ type AutoResignReport struct {
 	Skipped             []AutoResignSkipped
 }
 
-// Manager holds the live Pen Lock client runtime state for a single pen state
-// directory. All exported methods are safe for concurrent use.
+// Manager holds the live Pen Lock client runtime state for a single pen.
+// All exported methods are safe for concurrent use.
 type Manager struct {
 	mu sync.RWMutex
 
-	Dir             string
-	Clock           func() time.Time
-	OnSecurityAlert func(AUMDiffAlert)
+	Dir                   string
+	Clock                 func() time.Time
+	OnSecurityAlert       func(AUMDiffAlert)
+	MaxStateResponseBytes int64
 
+	storage          PinStateStorage
 	state            *PinState
 	rev              verify.RevocationState
 	revEntryHashes   map[[penlock.HashSize]byte]struct{}
@@ -329,42 +331,80 @@ type Manager struct {
 	pinViolationErr  error
 }
 
-// NewManager initializes a Manager rooted at dir. If <dir>/penlock.json does
-// not exist, the manager starts unlocked. If penlock.json exists and is corrupt
-// or invalid, NewManager fails closed with an error.
+// NewManager initializes a Manager backed by <dir>/penlock.json. If
+// <dir>/penlock.json does not exist, the manager starts unlocked. If
+// penlock.json exists and is corrupt or invalid, NewManager fails closed.
 func NewManager(dir string, clock func() time.Time) (*Manager, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, fmt.Errorf("%w: empty state directory", ErrInvalidPinState)
+	}
+	m, err := NewManagerWithStorage(filePinStateStorage{dir: dir}, clock)
+	if err != nil {
+		return nil, err
+	}
+	m.Dir = dir
+	return m, nil
+}
+
+// NewManagerWithStorage initializes a Manager backed by storage. If storage
+// returns os.ErrNotExist, the manager starts unlocked. Any corrupt, invalid,
+// or unreadable persisted state fails closed with an error.
+func NewManagerWithStorage(storage PinStateStorage, clock func() time.Time) (*Manager, error) {
+	if storage == nil {
+		return nil, fmt.Errorf("%w: nil pin state storage", ErrInvalidPinState)
 	}
 	if clock == nil {
 		clock = time.Now
 	}
 	m := &Manager{
-		Dir:   dir,
-		Clock: clock,
-		rev:   verify.NewRevocationState(),
+		Clock:                 clock,
+		MaxStateResponseBytes: MaxPenLockStateResponseBytes,
+		storage:               storage,
+		rev:                   verify.NewRevocationState(),
 	}
-	st, err := LoadPinState(dir)
+	st, err := storage.LoadPinState()
 	if errors.Is(err, os.ErrNotExist) {
 		return m, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if st.Enabled {
-		snap, err := st.ToAuthoritySnapshot()
+	if st == nil {
+		return nil, fmt.Errorf("%w: storage returned nil pin state", ErrInvalidPinState)
+	}
+	cp := st.Clone()
+	if err := cp.Validate(); err != nil {
+		return nil, err
+	}
+	cp.ensureMaps()
+	if cp.Enabled {
+		snap, err := cp.ToAuthoritySnapshot()
 		if err != nil {
 			return nil, fmt.Errorf("penlock/runtime: invalid authority snapshot in %s: %w", PinStateFilename, err)
 		}
-		rev, err := st.RebuildRevocationState(snap, clock().Unix())
+		rev, err := cp.RebuildRevocationState(snap, clock().Unix())
 		if err != nil {
 			return nil, fmt.Errorf("penlock/runtime: rebuild revocation state: %w", err)
 		}
 		m.rev = rev
 	}
-	m.state = st
+	m.state = cp
 	m.rebuildRevEntryHashesLocked()
 	return m, nil
+}
+
+func (m *Manager) savePinStateLocked(st *PinState) error {
+	if m.storage == nil {
+		return fmt.Errorf("%w: nil pin state storage", ErrInvalidPinState)
+	}
+	return m.storage.SavePinState(st.Clone())
+}
+
+func (m *Manager) maxStateResponseBytes() int64 {
+	if m == nil || m.MaxStateResponseBytes <= 0 || m.MaxStateResponseBytes > MaxPenLockStateResponseBytes {
+		return MaxPenLockStateResponseBytes
+	}
+	return m.MaxStateResponseBytes
 }
 
 func (m *Manager) rebuildRevEntryHashesLocked() {
@@ -546,7 +586,7 @@ func (m *Manager) SetPinState(st *PinState) error {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := SavePinState(m.Dir, cp); err != nil {
+	if err := m.savePinStateLocked(cp); err != nil {
 		return err
 	}
 	m.state = cp
@@ -729,7 +769,7 @@ func (m *Manager) IngestRevocationEntries(rawEntries [][]byte) (accepted int, al
 	if nowUnix > nextState.LastSyncedUnix {
 		nextState.LastSyncedUnix = nowUnix
 	}
-	if err := SavePinState(m.Dir, nextState); err != nil {
+	if err := m.savePinStateLocked(nextState); err != nil {
 		return 0, 0, err
 	}
 	m.state = nextState
@@ -846,7 +886,7 @@ func (m *Manager) ResolveVerifiedSite(fqdn string, nowUnix int64) (verify.SiteRe
 		nextState := m.state.Clone()
 		nextState.ensureMaps()
 		nextState.MinObservedSiteSeq[fqdn] = res.HighestSeq
-		if saveErr := SavePinState(m.Dir, nextState); saveErr != nil {
+		if saveErr := m.savePinStateLocked(nextState); saveErr != nil {
 			return verify.SiteResolution{}, fmt.Errorf("penlock/runtime: persist min_observed_site_seq: %w", saveErr)
 		}
 		m.state = nextState
@@ -1070,7 +1110,7 @@ func (m *Manager) CheckLockPin(ctx context.Context, lc LocalTKAClient, closeFn f
 			m.mu.Unlock()
 			return triggerViolation("revocation log rebuild failed on updated chain: " + revErr.Error())
 		}
-		if err := SavePinState(m.Dir, nextState); err != nil {
+		if err := m.savePinStateLocked(nextState); err != nil {
 			m.mu.Unlock()
 			return fmt.Errorf("penlock/runtime: persist updated lock-pin state: %w", err)
 		}
@@ -1313,7 +1353,7 @@ func (m *Manager) VerifyNonFirstGenesisPin(
 	if _, err := pin.ToAuthoritySnapshot(); err != nil {
 		return fmt.Errorf("%w: %v", ErrGenesisPinMismatch, err)
 	}
-	if err := SavePinState(m.Dir, pin); err != nil {
+	if err := m.savePinStateLocked(pin); err != nil {
 		return fmt.Errorf("penlock/runtime: persist non-first pin state: %w", err)
 	}
 	m.state = pin
@@ -1382,7 +1422,7 @@ func (m *Manager) MergeLocalSiteAttestation(raw []byte) error {
 			nextState.LastSyncedUnix = nowUnix
 		}
 	}
-	if err := SavePinState(m.Dir, nextState); err != nil {
+	if err := m.savePinStateLocked(nextState); err != nil {
 		return fmt.Errorf("penlock/runtime: persist local site attestation: %w", err)
 	}
 	m.state = nextState
@@ -1426,7 +1466,7 @@ func (m *Manager) MergeLocalDeviceAttestation(raw []byte) error {
 			nextState.LastSyncedUnix = nowUnix
 		}
 	}
-	if err := SavePinState(m.Dir, nextState); err != nil {
+	if err := m.savePinStateLocked(nextState); err != nil {
 		return fmt.Errorf("penlock/runtime: persist local device attestation: %w", err)
 	}
 	m.state = nextState
@@ -1483,6 +1523,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		m.mu.RUnlock()
 		return nil, verify.ErrPenMismatch
 	}
+	maxRespBytes := m.maxStateResponseBytes()
 	m.mu.RUnlock()
 
 	client := hardenedHTTPClient(hc)
@@ -1498,12 +1539,12 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 	if err := checkNoRedirectStatus(resp); err != nil {
 		return nil, err
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxPenLockStateResponseBytes+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(body) > MaxPenLockStateResponseBytes {
-		return nil, fmt.Errorf("%w: /api/pen-lock/state exceeded %d bytes", ErrResponseTooLarge, MaxPenLockStateResponseBytes)
+	if int64(len(body)) > maxRespBytes {
+		return nil, fmt.Errorf("%w: /api/pen-lock/state exceeded %d bytes", ErrResponseTooLarge, maxRespBytes)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("penlock/runtime: GET /api/pen-lock/state returned HTTP %d", resp.StatusCode)
@@ -1782,7 +1823,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		}
 	}
 
-	if err := SavePinState(m.Dir, nextState); err != nil {
+	if err := m.savePinStateLocked(nextState); err != nil {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("penlock/runtime: persist synced state: %w", err)
 	}
@@ -2361,7 +2402,7 @@ func (m *Manager) ResetClockWatermark(nowUnix int64) error {
 	}
 	nextState := m.state.Clone()
 	nextState.OwnerWatermarkUnix = nowUnix
-	if err := SavePinState(m.Dir, nextState); err != nil {
+	if err := m.savePinStateLocked(nextState); err != nil {
 		return err
 	}
 	m.state = nextState
@@ -2605,7 +2646,7 @@ func (m *Manager) RunAutoResign(
 	if nowUnix > nextState.LastSyncedUnix {
 		nextState.LastSyncedUnix = nowUnix
 	}
-	if err := SavePinState(m.Dir, nextState); err != nil {
+	if err := m.savePinStateLocked(nextState); err != nil {
 		return report, fmt.Errorf("penlock/runtime: persist auto-resigned state: %w", err)
 	}
 	m.state = nextState

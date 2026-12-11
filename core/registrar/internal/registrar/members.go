@@ -40,10 +40,11 @@ func (s *Service) AddMember(ctx context.Context, a Actor, handle, role string) (
 	}
 	defer unlock()
 	audit := &store.AuditRecord{
-		Actor:  a.String(),
-		Action: "member.add",
-		Target: handle,
-		Detail: "role=" + role,
+		Actor:    a.String(),
+		ActorUID: a.UID(),
+		Action:   "member.add",
+		Target:   handle,
+		Detail:   "role=" + role,
 	}
 	m, err := s.createMember(ctx, handle, role, a.memberID(), maxMembers, audit)
 	if err != nil {
@@ -120,10 +121,11 @@ func (s *Service) SetRole(ctx context.Context, a Actor, handle, role string) err
 	// they left open go too (Redeem also re-checks the maker's role).
 	revokeOpen := roleRank[role] < roleRank[m.Role]
 	audit := store.AuditRecord{
-		Actor:  a.String(),
-		Action: "member.role",
-		Target: handle,
-		Detail: m.Role + " -> " + role,
+		Actor:    a.String(),
+		ActorUID: a.UID(),
+		Action:   "member.role",
+		Target:   handle,
+		Detail:   m.Role + " -> " + role,
 	}
 	if m.Role == "owner" && role != "owner" {
 		ok, err := s.st.DemoteOwnerAudited(m.ID, role, revokeOpen, audit)
@@ -230,10 +232,11 @@ func (s *Service) Suspend(ctx context.Context, a Actor, handle, reason string) e
 		return conflict("%s is %s", handle, m.Status)
 	}
 	if err := s.st.SetMemberStatusAudited(m.ID, "suspended", &store.AuditRecord{
-		Actor:  a.String(),
-		Action: "member.suspend",
-		Target: handle,
-		Detail: cleanReason,
+		Actor:    a.String(),
+		ActorUID: a.UID(),
+		Action:   "member.suspend",
+		Target:   handle,
+		Detail:   cleanReason,
 	}); err != nil {
 		if errors.Is(err, store.ErrMemberAlreadyRemoved) {
 			return conflict("member has already been removed")
@@ -266,9 +269,10 @@ func (s *Service) Resume(ctx context.Context, a Actor, handle string) error {
 		return conflict("%s is %s, not suspended", handle, m.Status)
 	}
 	if err := s.st.SetMemberStatusAudited(m.ID, "active", &store.AuditRecord{
-		Actor:  a.String(),
-		Action: "member.resume",
-		Target: handle,
+		Actor:    a.String(),
+		ActorUID: a.UID(),
+		Action:   "member.resume",
+		Target:   handle,
 	}); err != nil {
 		if errors.Is(err, store.ErrMemberAlreadyRemoved) {
 			return conflict("member has already been removed")
@@ -313,7 +317,7 @@ func (s *Service) Kick(ctx context.Context, a Actor, handle, reason string) (*Ki
 func (s *Service) kickMemberLocked(ctx context.Context, a Actor, m *store.Member, reason string) (*KickReport, error) {
 	logger := s.loggerOrDefault()
 	// 1. From now on the registrar refuses them everything (and auto-closes any open pen code).
-	if err := s.st.SetMemberStatus(m.ID, "removed"); err != nil {
+	if err := s.st.SetMemberStatusByActor(m.ID, "removed", a.String(), a.UID()); err != nil {
 		if errors.Is(err, store.ErrMemberAlreadyRemoved) {
 			return nil, conflict("member has already been removed")
 		}
@@ -340,7 +344,7 @@ func (s *Service) kickMembersBatchLocked(ctx context.Context, a Actor, targets [
 	logger := s.loggerOrDefault()
 	marked := make([]*store.Member, 0, len(targets))
 	for _, m := range targets {
-		if err := s.st.SetMemberStatus(m.ID, "removed"); err != nil {
+		if err := s.st.SetMemberStatusByActor(m.ID, "removed", a.String(), a.UID()); err != nil {
 			if errors.Is(err, store.ErrMemberAlreadyRemoved) {
 				continue
 			}
@@ -425,6 +429,6 @@ func (s *Service) finishKickCleanupLocked(ctx context.Context, a Actor, m *store
 	if reason != "" {
 		detail = append(detail, []byte(" reason: "+reason)...)
 	}
-	s.st.Audit(a.String(), "member.kick", handle, string(detail))
+	s.st.AuditWithUID(a.String(), a.UID(), "member.kick", handle, string(detail))
 	return rep
 }

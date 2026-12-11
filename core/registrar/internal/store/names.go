@@ -18,15 +18,25 @@ type Name struct {
 	HSNodeID   string `json:"-"`
 	Note       string `json:"note,omitempty"`
 	Private    bool   `json:"private,omitempty"`
-	IPv4       string `json:"ipv4,omitempty"`
-	IPv6       string `json:"ipv6,omitempty"`
+	// Unlisted hides the name from other members in GET /api/directory (UX clutter reduction only — not secret, since per-hostname ACME certs appear in public CT logs, and never access control).
+	Unlisted bool   `json:"unlisted,omitempty"`
+	PenOnly  bool   `json:"pen_only,omitempty"`
+	IPv4     string `json:"ipv4,omitempty"`
+	IPv6     string `json:"ipv6,omitempty"`
 	// RetiredAt is stored in names.held_until for backward compatibility with existing DBs;
 	// any non-NULL value means the name is permanently retired and may never be reused.
 	RetiredAt *int64 `json:"retired_at,omitempty"`
 }
 
+// NameFlags carries visibility and exposure flags persisted on a name row.
+type NameFlags struct {
+	Private  bool
+	Unlisted bool
+	PenOnly  bool
+}
+
 func (s *Store) queryNames(where string, args ...any) ([]*Name, error) {
-	rows, err := s.db.Query(`SELECT n.name, n.member_id, m.handle, m.role, n.device_id, COALESCE(d.kind, ''), COALESCE(d.hs_node_id, ''), n.note, n.private, COALESCE(d.ipv4, ''), COALESCE(d.ipv6, ''), n.held_until
+	rows, err := s.db.Query(`SELECT n.name, n.member_id, m.handle, m.role, n.device_id, COALESCE(d.kind, ''), COALESCE(d.hs_node_id, ''), n.note, n.private, n.unlisted, n.pen_only, COALESCE(d.ipv4, ''), COALESCE(d.ipv6, ''), n.held_until
 		FROM names n JOIN members m ON m.id = n.member_id
 		LEFT JOIN devices d ON d.id = n.device_id AND d.removed_at IS NULL `+where+` ORDER BY n.name`, args...)
 	if err != nil {
@@ -36,11 +46,13 @@ func (s *Store) queryNames(where string, args ...any) ([]*Name, error) {
 	var out []*Name
 	for rows.Next() {
 		var n Name
-		var priv int
-		if err := rows.Scan(&n.Name, &n.MemberID, &n.Member, &n.MemberRole, &n.DeviceID, &n.DeviceKind, &n.HSNodeID, &n.Note, &priv, &n.IPv4, &n.IPv6, &n.RetiredAt); err != nil {
+		var priv, unlisted, penOnly int
+		if err := rows.Scan(&n.Name, &n.MemberID, &n.Member, &n.MemberRole, &n.DeviceID, &n.DeviceKind, &n.HSNodeID, &n.Note, &priv, &unlisted, &penOnly, &n.IPv4, &n.IPv6, &n.RetiredAt); err != nil {
 			return nil, err
 		}
 		n.Private = priv != 0
+		n.Unlisted = unlisted != 0
+		n.PenOnly = penOnly != 0
 		out = append(out, &n)
 	}
 	return out, rows.Err()
@@ -92,34 +104,68 @@ func (s *Store) UpsertNameWithPrivate(name string, memberID int64, deviceID *int
 }
 
 func (s *Store) UpsertNameWithPrivateAudited(name string, memberID int64, deviceID *int64, note string, private bool, audit *AuditRecord) error {
-	return s.TakeoverAndUpsertNameAudited(name, memberID, deviceID, note, private, false, audit)
+	return s.TakeoverAndUpsertNameAudited(name, memberID, deviceID, note, NameFlags{Private: private}, false, audit)
 }
 
 // TakeoverAndUpsertNameAudited atomically inserts or updates name (optionally
 // deleting active non-retired subdomains owned by other members during an owner
 // top-level takeover) and writes the audit record in one BEGIN IMMEDIATE tx.
-func (s *Store) TakeoverAndUpsertNameAudited(name string, memberID int64, deviceID *int64, note string, private, deleteOtherSubdomains bool, audit *AuditRecord) error {
-	priv := 0
-	if private {
+// Enforces the invariants:
+//   - unlisted and pen_only are only supported on private names (ErrPrivateNameRequired)
+//   - unlisted == true always implies pen_only = true
+//   - an existing active name with pen_only == true (or unlisted == true) refuses
+//     clearing pen_only to false with ErrPenOnlyImmutable.
+func (s *Store) TakeoverAndUpsertNameAudited(name string, memberID int64, deviceID *int64, note string, flags NameFlags, deleteOtherSubdomains bool, audit *AuditRecord) error {
+	if !flags.Private && (flags.Unlisted || flags.PenOnly) {
+		return fmt.Errorf("%w: %s", ErrPrivateNameRequired, name)
+	}
+	if flags.Unlisted {
+		flags.PenOnly = true
+	}
+	priv, unlisted, penOnly := 0, 0, 0
+	if flags.Private {
 		priv = 1
+	}
+	if flags.Unlisted {
+		unlisted = 1
+	}
+	if flags.PenOnly {
+		penOnly = 1
 	}
 	return withImmediateTx(s.db, func(c *sql.Conn) error {
 		ctx := context.Background()
 		ts := s.unixNow()
-		if deleteOtherSubdomains {
-			escaped := "%." + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(name)
-			if _, err := c.ExecContext(ctx, `DELETE FROM names WHERE name LIKE ? ESCAPE '\' AND member_id != ? AND held_until IS NULL`, escaped, memberID); err != nil {
+		if !flags.PenOnly {
+			var existingPenOnly, existingUnlisted int
+			err := c.QueryRowContext(ctx, `SELECT pen_only, unlisted FROM names WHERE name = ? AND held_until IS NULL`, name).Scan(&existingPenOnly, &existingUnlisted)
+			if err == nil && (existingPenOnly != 0 || existingUnlisted != 0) {
+				return fmt.Errorf("%w: %s", ErrPenOnlyImmutable, name)
+			}
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
 		}
-		res, err := c.ExecContext(ctx, `INSERT INTO names (name, member_id, device_id, note, private, created_at) VALUES (?,?,?,?,?,?)
+		if deleteOtherSubdomains {
+			escaped := "%." + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(name)
+			if _, err := c.ExecContext(ctx, `UPDATE names SET device_id = NULL, held_until = ?, note = ''
+				WHERE name LIKE ? ESCAPE '\' AND member_id != ? AND held_until IS NULL AND private != 0`, ts, escaped, memberID); err != nil {
+				return err
+			}
+			if _, err := c.ExecContext(ctx, `DELETE FROM names
+				WHERE name LIKE ? ESCAPE '\' AND member_id != ? AND held_until IS NULL AND private = 0`, escaped, memberID); err != nil {
+				return err
+			}
+		}
+		res, err := c.ExecContext(ctx, `INSERT INTO names (name, member_id, device_id, note, private, unlisted, pen_only, created_at) VALUES (?,?,?,?,?,?,?,?)
 			ON CONFLICT(name) DO UPDATE SET
 				member_id = excluded.member_id,
 				device_id = excluded.device_id,
 				note = excluded.note,
-				private = CASE WHEN names.private = 1 THEN 1 ELSE excluded.private END
+				private = CASE WHEN names.private = 1 THEN 1 ELSE excluded.private END,
+				unlisted = excluded.unlisted,
+				pen_only = CASE WHEN names.pen_only = 1 OR names.unlisted = 1 THEN 1 ELSE excluded.pen_only END
 			WHERE names.held_until IS NULL`,
-			name, memberID, deviceID, note, priv, ts)
+			name, memberID, deviceID, note, priv, unlisted, penOnly, ts)
 		if err != nil {
 			return err
 		}
@@ -136,7 +182,7 @@ func (s *Store) TakeoverAndUpsertNameAudited(name string, memberID int64, device
 }
 
 func (s *Store) DeleteName(name string) error {
-	_, err := s.db.Exec(`DELETE FROM names WHERE name = ? AND held_until IS NULL`, name)
+	_, err := s.db.Exec(`DELETE FROM names WHERE name = ? AND held_until IS NULL AND private = 0`, name)
 	return err
 }
 
@@ -181,14 +227,19 @@ func (s *Store) ReleaseNamesAudited(rows []*Name, audit *AuditRecord) error {
 		ctx := context.Background()
 		ts := s.unixNow()
 		for _, x := range rows {
-			if x.Private {
-				if _, err := c.ExecContext(ctx, `UPDATE names SET device_id = NULL, held_until = ?, note = '' WHERE name = ? AND member_id = ? AND private != 0 AND held_until IS NULL`, ts, x.Name, x.MemberID); err != nil {
-					return err
-				}
-			} else {
-				if _, err := c.ExecContext(ctx, `DELETE FROM names WHERE name = ? AND member_id = ? AND private = 0 AND held_until IS NULL`, x.Name, x.MemberID); err != nil {
-					return err
-				}
+			res, err := c.ExecContext(ctx, `UPDATE names SET device_id = NULL, held_until = ?, note = ''
+				WHERE name = ? AND member_id = ? AND private != 0 AND held_until IS NULL`,
+				ts, x.Name, x.MemberID)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				continue
+			}
+			if _, err := c.ExecContext(ctx, `DELETE FROM names
+				WHERE name = ? AND member_id = ? AND private = 0 AND held_until IS NULL`,
+				x.Name, x.MemberID); err != nil {
+				return err
 			}
 		}
 		if audit != nil {

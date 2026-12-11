@@ -452,14 +452,14 @@ func TestClaimOwnerSeizeAndConcurrency(t *testing.T) {
 	_, aliceSrv := e.addDevice(t, "alice", "server", "alice-srv", "100.64.0.11", "")
 	_, bobSrv := e.addDevice(t, "bob", "server", "bob-srv", "100.64.0.12", "")
 
-	if _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "alice", aliceSrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "alice", aliceSrv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Claim(registrar.Actor{Member: bob}, "bob", "alice", bobSrv.ID, nil); err == nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: bob}, "bob", "alice", bobSrv.ID, nil); err == nil {
 		t.Fatal("bob should not be able to claim alice's name")
 	}
 
-	if _, err := e.svc.Claim(cli, "root", "alice", ownerSrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(cli, "root", "alice", ownerSrv.ID, nil); err != nil {
 		t.Fatalf("owner should be able to seize active name: %v", err)
 	}
 	n, err := e.st.NameByName("alice")
@@ -473,12 +473,12 @@ func TestClaimOwnerSeizeAndConcurrency(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "contested", aliceSrv.ID, nil)
+		_, _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "contested", aliceSrv.ID, nil)
 		errs <- err
 	}()
 	go func() {
 		defer wg.Done()
-		_, err := e.svc.Claim(registrar.Actor{Member: bob}, "bob", "contested", bobSrv.ID, nil)
+		_, _, err := e.svc.Claim(registrar.Actor{Member: bob}, "bob", "contested", bobSrv.ID, nil)
 		errs <- err
 	}()
 	wg.Wait()
@@ -512,7 +512,7 @@ func TestResolvableNameIPv6AndConcurrency(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, srv := e.addDevice(t, "alice", "server", "alice-srv", "100.64.0.20", "fd7a:115c:a1e0::20")
-	if _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "alice", srv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "alice", srv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -588,13 +588,13 @@ func TestRBACAdminRestrictions(t *testing.T) {
 	_, memberDev := e.addDevice(t, "bob", "personal", "bob-laptop", "100.64.0.13", "")
 	_, memberSrv := e.addDevice(t, "bob", "server", "bob-srv", "100.64.0.14", "")
 
-	if _, err := e.svc.Claim(registrar.Actor{Member: owner}, "root", "root-site", ownerSrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: owner}, "root", "root-site", ownerSrv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Claim(registrar.Actor{Member: admin2}, "carol", "carol-site", admin2Srv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: admin2}, "carol", "carol-site", admin2Srv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Claim(registrar.Actor{Member: member1}, "bob", "bob-site", memberSrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: member1}, "bob", "bob-site", memberSrv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Kick a member to put a held name in place.
@@ -603,7 +603,7 @@ func TestRBACAdminRestrictions(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, garySrv := e.addDevice(t, "gary", "server", "gary-srv", "100.64.0.15", "")
-	if _, err := e.svc.Claim(cli, "gary", "gary-site", garySrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(cli, "gary", "gary-site", garySrv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.svc.Kick(ctx, cli, "gary", "bad pig"); err != nil {
@@ -653,7 +653,7 @@ func TestRBACAdminRestrictions(t *testing.T) {
 			t.Fatalf("admin IssueDeviceKey(%s): got %v, want KindForbidden", target, err)
 		}
 	}
-	if _, err := e.svc.Claim(a1, "carol", "hijack", admin2Srv.ID, nil); err == nil {
+	if _, _, err := e.svc.Claim(a1, "carol", "hijack", admin2Srv.ID, nil); err == nil {
 		t.Fatal("admin should not claim names for another admin")
 	}
 }
@@ -673,13 +673,13 @@ func TestClaimSeizeCleansUpChildSubdomains(t *testing.T) {
 	_, rootSrv := e.addDevice(t, "root", "server", "root-srv", "100.64.0.10", "")
 	_, aliceSrv := e.addDevice(t, "alice", "server", "alice-srv", "100.64.0.11", "")
 
-	if _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "alice", aliceSrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "alice", aliceSrv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "blog.alice", aliceSrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "blog.alice", aliceSrv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Claim(cli, "root", "alice", rootSrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(cli, "root", "alice", rootSrv.ID, nil); err != nil {
 		t.Fatalf("owner seize failed: %v", err)
 	}
 	if _, err := e.st.NameByName("blog.alice"); !errors.Is(err, store.ErrNotFound) {
@@ -776,11 +776,11 @@ func TestQuotasAndSuspendExpiresKeys(t *testing.T) {
 
 	// Name quota.
 	for _, nm := range []string{"n1", "n2"} {
-		if _, err := e.svc.Claim(aAlice, "alice", nm, aliceSrv.ID, nil); err != nil {
+		if _, _, err := e.svc.Claim(aAlice, "alice", nm, aliceSrv.ID, nil); err != nil {
 			t.Fatalf("Claim(%s): %v", nm, err)
 		}
 	}
-	if _, err := e.svc.Claim(aAlice, "alice", "n3", aliceSrv.ID, nil); err == nil {
+	if _, _, err := e.svc.Claim(aAlice, "alice", "n3", aliceSrv.ID, nil); err == nil {
 		t.Fatal("expected 3rd name to hit quota")
 	}
 }
@@ -1159,10 +1159,10 @@ func TestKickedNamesPermanentlyRetired(t *testing.T) {
 	_, bobSrv := e.addDevice(t, "bob", "server", "bob-srv", "100.64.0.12", "")
 	_, aliceSrv := e.addDevice(t, "alice", "server", "alice-srv", "100.64.0.13", "")
 
-	if _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "photos", aliceSrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "photos", aliceSrv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "raw.photos", aliceSrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "raw.photos", aliceSrv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1191,21 +1191,21 @@ func TestKickedNamesPermanentlyRetired(t *testing.T) {
 	}
 
 	// Nobody — member, admin, owner, CLI, or share server — can reclaim a retired name or subdomain under it.
-	_, err = e.svc.Claim(registrar.Actor{Member: bob}, "bob", "photos", bobSrv.ID, nil)
+	_, _, err = e.svc.Claim(registrar.Actor{Member: bob}, "bob", "photos", bobSrv.ID, nil)
 	assertConflict("member Claim retired name", err)
-	_, err = e.svc.Claim(registrar.Actor{Member: admin}, "ada", "photos", adminSrv.ID, nil)
+	_, _, err = e.svc.Claim(registrar.Actor{Member: admin}, "ada", "photos", adminSrv.ID, nil)
 	assertConflict("admin Claim retired name", err)
-	_, err = e.svc.Claim(registrar.Actor{Member: owner}, "root", "photos", ownerSrv.ID, nil)
+	_, _, err = e.svc.Claim(registrar.Actor{Member: owner}, "root", "photos", ownerSrv.ID, nil)
 	assertConflict("owner Claim retired name", err)
-	_, err = e.svc.Claim(cli, "root", "photos", ownerSrv.ID, nil)
+	_, _, err = e.svc.Claim(cli, "root", "photos", ownerSrv.ID, nil)
 	assertConflict("CLI Claim retired name", err)
-	_, err = e.svc.ServerClaim(registrar.Actor{Member: bob}, bobSrv, "photos", nil)
+	_, _, err = e.svc.ServerClaim(registrar.Actor{Member: bob}, bobSrv, "photos", nil)
 	assertConflict("server Claim retired name", err)
-	_, err = e.svc.ServerClaim(registrar.Actor{Member: owner}, ownerSrv, "photos", nil)
+	_, _, err = e.svc.ServerClaim(registrar.Actor{Member: owner}, ownerSrv, "photos", nil)
 	assertConflict("owner server Claim retired name", err)
-	_, err = e.svc.Claim(cli, "root", "new.photos", ownerSrv.ID, nil)
+	_, _, err = e.svc.Claim(cli, "root", "new.photos", ownerSrv.ID, nil)
 	assertConflict("CLI Claim subdomain under retired name", err)
-	_, err = e.svc.ServerClaim(registrar.Actor{Member: bob}, bobSrv, "new.photos", nil)
+	_, _, err = e.svc.ServerClaim(registrar.Actor{Member: bob}, bobSrv, "new.photos", nil)
 	assertConflict("server Claim subdomain under retired name", err)
 
 	// Nobody — member, admin, owner, or CLI — can release a retired name.
@@ -1226,13 +1226,13 @@ func TestKickedNamesPermanentlyRetired(t *testing.T) {
 	}
 
 	// Active members can still voluntarily release their own active names for reuse.
-	if _, err := e.svc.Claim(registrar.Actor{Member: bob}, "bob", "temp", bobSrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: bob}, "bob", "temp", bobSrv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.svc.Release(registrar.Actor{Member: bob}, "temp"); err != nil {
 		t.Fatalf("active member Release(temp): %v", err)
 	}
-	if _, err := e.svc.Claim(registrar.Actor{Member: owner}, "root", "temp", ownerSrv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: owner}, "root", "temp", ownerSrv.ID, nil); err != nil {
 		t.Fatalf("reclaim voluntarily released active name: %v", err)
 	}
 }
@@ -1269,13 +1269,13 @@ func TestReleaseNamesAndMarkDeviceRemoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, srv := e.addDevice(t, "alice", "server", "srv1", "100.64.0.11", "")
-	if _, err := e.svc.Claim(cliActor, "alice", "blog", srv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(cliActor, "alice", "blog", srv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Claim(cliActor, "alice", "img.blog", srv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(cliActor, "alice", "img.blog", srv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
-	privFQDN, err := e.svc.ClaimPrivate(cliActor, "alice", srv.ID, nil)
+	privFQDN, _, err := e.svc.ClaimPrivate(cliActor, "alice", srv.ID, nil, registrar.NameClaimOptions{AllocateNew: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1297,7 +1297,7 @@ func TestReleaseNamesAndMarkDeviceRemoved(t *testing.T) {
 		}
 	}
 	// Re-claim blog to verify MarkDeviceRemoved unpoints names aimed at the removed device.
-	if _, err := e.svc.Claim(cliActor, "alice", "blog", srv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(cliActor, "alice", "blog", srv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 

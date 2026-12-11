@@ -78,7 +78,7 @@ func (s *Service) MintPenDeleteToken(a Actor, confirm string) (string, time.Time
 		s.loggerOrDefault().Error("mint pen delete token failed", "err", err)
 		return "", time.Time{}, err
 	}
-	s.st.Audit(fresh.Member.Handle, "pen.delete.token", meta.Pen, "")
+	s.st.AuditWithUID(fresh.Member.Handle, fresh.Member.UID, "pen.delete.token", meta.Pen, "")
 	return strings.TrimRight(meta.DeleteURL, "/") + "/#delete=" + token, exp, nil
 }
 

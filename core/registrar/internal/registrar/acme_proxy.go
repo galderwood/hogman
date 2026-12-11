@@ -13,35 +13,35 @@ import (
 
 // verifyActiveServerDeviceLocked (s.mu held) confirms d is still a live server
 // device belonging to an active member in SQLite.
-func (s *Service) verifyActiveServerDeviceLocked(d *store.Device) error {
+func (s *Service) verifyActiveServerDeviceLocked(d *store.Device) (*store.Member, error) {
 	if d == nil || d.Kind != "server" {
-		return forbidden("server devices only")
+		return nil, forbidden("server devices only")
 	}
 	cur, err := s.st.DeviceByID(d.ID)
 	if errors.Is(err, ErrNotFound) || (err == nil && (cur.RemovedAt != nil || cur.Kind != "server" || cur.MemberID != d.MemberID)) {
-		return forbidden("device is no longer active")
+		return nil, forbidden("device is no longer active")
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	m, err := s.st.MemberByID(d.MemberID)
 	if errors.Is(err, ErrNotFound) {
-		return forbidden("membership not found")
+		return nil, forbidden("membership not found")
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if m.Status != "active" {
-		return forbidden("membership %s", m.Status)
+		return nil, forbidden("membership %s", m.Status)
 	}
-	return nil
+	return m, nil
 }
 
 // serverOwnsACMEName (s.mu held) enforces strict active ownership for ACME
 // DNS-01 challenges: the device must be a live server of an active member and
 // must currently own the normalized name (never unclaimed, retired, or reserved labels).
 func (s *Service) serverOwnsACMEName(d *store.Device, rawName string) (string, error) {
-	if err := s.verifyActiveServerDeviceLocked(d); err != nil {
+	if _, err := s.verifyActiveServerDeviceLocked(d); err != nil {
 		return "", err
 	}
 	name, err := s.normaliseName(rawName)
@@ -67,20 +67,31 @@ func (s *Service) serverOwnsACMEName(d *store.Device, rawName string) (string, e
 }
 
 // serverHasClaimedName (s.mu held) reports whether d owns at least one active claimed name.
-func (s *Service) serverHasClaimedName(d *store.Device) (bool, error) {
-	if err := s.verifyActiveServerDeviceLocked(d); err != nil {
-		return false, err
+func (s *Service) serverHasClaimedName(d *store.Device) (bool, *store.Member, error) {
+	m, err := s.verifyActiveServerDeviceLocked(d)
+	if err != nil {
+		return false, nil, err
 	}
 	owned, err := s.st.NamesByDevice(d.ID)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	for _, n := range owned {
 		if n.RetiredAt == nil && n.MemberID == d.MemberID {
-			return true, nil
+			return true, m, nil
 		}
 	}
-	return false, nil
+	return false, m, nil
+}
+
+func secondsUntilNextUTCDay(now time.Time) int {
+	u := now.UTC()
+	nextDay := time.Date(u.Year(), u.Month(), u.Day()+1, 0, 0, 0, 0, time.UTC)
+	secs := int(nextDay.Sub(u).Seconds())
+	if secs < 1 {
+		return 1
+	}
+	return secs
 }
 
 // shouldRefundACMEQuota reports whether err is a definite upstream 4xx refusal
@@ -105,10 +116,24 @@ func (s *Service) ServerSetACMETXT(ctx context.Context, d *store.Device, rawName
 		s.mu.Unlock()
 		return "", err
 	}
-	ok, retry, release := s.memberTXTLim.Reserve(d.MemberID, s.cfg.MaxMemberACMETXTPerHour, s.clock())
-	s.mu.Unlock()
+	nowTS := s.clock()
+	ok, retry, release := s.memberTXTLim.Reserve(d.MemberID, s.cfg.MaxMemberACMETXTPerHour, nowTS)
 	if !ok {
+		s.mu.Unlock()
 		return "", rateLimited(retry, "too many ACME challenge writes for this member in the last hour")
+	}
+	certFQDN := strings.ToLower(name + "." + s.cfg.Zone)
+	utcDay := nowTS.UTC().Format("2006-01-02")
+	pruneBefore := nowTS.UTC().AddDate(0, 0, -2).Format("2006-01-02")
+	dailyOK, dailyErr := s.st.ReserveMemberDailyCert(d.MemberID, utcDay, certFQDN, pruneBefore, s.cfg.MaxMemberCertsPerDay)
+	s.mu.Unlock()
+	if dailyErr != nil {
+		release()
+		return "", dailyErr
+	}
+	if !dailyOK {
+		release()
+		return "", rateLimited(secondsUntilNextUTCDay(nowTS), "too many distinct certificate names for this member today")
 	}
 	fqdn := "_acme-challenge." + name + "." + s.cfg.Zone
 	t0 := time.Now()
@@ -116,6 +141,9 @@ func (s *Service) ServerSetACMETXT(ctx context.Context, d *store.Device, rawName
 		s.stats.ACME.Record(false, time.Since(t0))
 		if shouldRefundACMEQuota(err) {
 			release()
+			if rerr := s.st.ReleaseMemberDailyCert(d.MemberID, utcDay, certFQDN); rerr != nil {
+				s.loggerOrDefault().Warn("refund member daily cert slot failed", "member_id", d.MemberID, "fqdn", certFQDN, "err", rerr)
+			}
 		}
 		return "", err
 	}
@@ -154,7 +182,7 @@ func (s *Service) ServerMintACMEEAB(ctx context.Context, d *store.Device) (*acme
 		return nil, unavailable("ACME challenge DNS is not configured")
 	}
 	s.mu.Lock()
-	hasName, err := s.serverHasClaimedName(d)
+	hasName, member, err := s.serverHasClaimedName(d)
 	if err != nil {
 		s.mu.Unlock()
 		return nil, err
@@ -187,6 +215,10 @@ func (s *Service) ServerMintACMEEAB(ctx context.Context, d *store.Device) (*acme
 		}
 		return nil, err
 	}
-	s.st.Audit(d.Member, "acme.eab", fmt.Sprintf("device#%d", d.ID), "")
+	var actorUID string
+	if member != nil {
+		actorUID = member.UID
+	}
+	s.st.AuditWithUID(d.Member, actorUID, "acme.eab", fmt.Sprintf("device#%d", d.ID), "")
 	return pair, nil
 }

@@ -169,14 +169,14 @@ func TestExtendActivePenCodeCommitsExpiredAuditBeforeErrNotFound(t *testing.T) {
 	defer st.Close()
 	st.SetClock(func() time.Time { return time.Unix(now, 0) })
 
-	pc, _, err := st.OpenPenCode("hash-1", "key-1", nil, now+60, 5, "owner")
+	pc, _, err := st.OpenPenCode("hash-1", "key-1", nil, now+60, 5, "owner", "")
 	if err != nil {
 		t.Fatalf("OpenPenCode: %v", err)
 	}
 
 	// Advance past expiry; ExtendActivePenCode must commit the auto-close + audit and return ErrNotFound.
 	now += 120
-	if _, err := st.ExtendActivePenCode(now+3600, "owner"); err != ErrNotFound {
+	if _, err := st.ExtendActivePenCode(now+3600, "owner", ""); err != ErrNotFound {
 		t.Fatalf("ExtendActivePenCode on expired code = %v, want ErrNotFound", err)
 	}
 
@@ -236,7 +236,7 @@ func TestTakeoverAndUpsertNameAuditedAtomic(t *testing.T) {
 	if err := st.RetireName("locked"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.TakeoverAndUpsertNameAudited("locked", owner.ID, nil, "", false, true, &AuditRecord{
+	if err := st.TakeoverAndUpsertNameAudited("locked", owner.ID, nil, "", NameFlags{}, true, &AuditRecord{
 		Actor: "owner", Action: "name.claim", Target: "locked",
 	}); err == nil {
 		t.Fatal("expected ErrNameRetired on retired parent takeover")
@@ -246,7 +246,7 @@ func TestTakeoverAndUpsertNameAuditedAtomic(t *testing.T) {
 	}
 
 	// Valid takeover atomically removes bob's sub.app, reassigns app to owner, and records audit.
-	if err := st.TakeoverAndUpsertNameAudited("app", owner.ID, nil, "taken", false, true, &AuditRecord{
+	if err := st.TakeoverAndUpsertNameAudited("app", owner.ID, nil, "taken", NameFlags{}, true, &AuditRecord{
 		Actor: "owner", Action: "name.claim", Target: "app", Detail: "takeover",
 	}); err != nil {
 		t.Fatalf("TakeoverAndUpsertNameAudited: %v", err)

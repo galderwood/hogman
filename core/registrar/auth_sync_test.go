@@ -745,7 +745,7 @@ func TestSyncOnceMachineKeyChangeRetiresOldDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, srv := e.addDevice(t, "alice", "server", "alice-srv", "100.64.0.20", "")
-	if _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "photos", srv.ID, nil); err != nil {
+	if _, _, err := e.svc.Claim(registrar.Actor{Member: alice}, "alice", "photos", srv.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 

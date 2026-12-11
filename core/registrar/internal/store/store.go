@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
 
@@ -72,6 +73,7 @@ func (s *Store) loggerOrDefault() *slog.Logger {
 const schema = `
 CREATE TABLE IF NOT EXISTS members (
 	id          INTEGER PRIMARY KEY,
+	uid         TEXT NOT NULL DEFAULT '',
 	handle      TEXT NOT NULL UNIQUE,
 	role        TEXT NOT NULL CHECK (role IN ('owner','admin','member')),
 	status      TEXT NOT NULL CHECK (status IN ('active','suspended','removed')),
@@ -163,16 +165,28 @@ CREATE TABLE IF NOT EXISTS names (
 	device_id   INTEGER REFERENCES devices(id),
 	note        TEXT NOT NULL DEFAULT '',
 	private     INTEGER NOT NULL DEFAULT 0,
+	unlisted    INTEGER NOT NULL DEFAULT 0,
+	pen_only    INTEGER NOT NULL DEFAULT 0,
 	held_until  INTEGER,                 -- non-NULL once the owner is removed or private name released; permanently retired (never reused)
 	created_at  INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS member_cert_daily (
+	member_id   INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+	utc_day     TEXT NOT NULL,
+	fqdn        TEXT NOT NULL,
+	hits        INTEGER NOT NULL DEFAULT 1,
+	created_at  INTEGER NOT NULL,
+	PRIMARY KEY (member_id, utc_day, fqdn)
+);
+CREATE INDEX IF NOT EXISTS idx_member_cert_daily_day ON member_cert_daily(utc_day);
 CREATE TABLE IF NOT EXISTS audit (
-	id      INTEGER PRIMARY KEY,
-	at      INTEGER NOT NULL,
-	actor   TEXT NOT NULL,
-	action  TEXT NOT NULL,
-	target  TEXT NOT NULL,
-	detail  TEXT NOT NULL DEFAULT ''
+	id        INTEGER PRIMARY KEY,
+	at        INTEGER NOT NULL,
+	actor     TEXT NOT NULL,
+	actor_uid TEXT NOT NULL DEFAULT '',
+	action    TEXT NOT NULL,
+	target    TEXT NOT NULL,
+	detail    TEXT NOT NULL DEFAULT ''
 );
 `
 
@@ -195,8 +209,12 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("seed sync_state: %w", err)
 	}
 	for _, m := range []struct{ table, col, def string }{
+		{"members", "uid", "TEXT NOT NULL DEFAULT ''"},
 		{"names", "note", "TEXT NOT NULL DEFAULT ''"},
 		{"names", "private", "INTEGER NOT NULL DEFAULT 0"},
+		{"names", "unlisted", "INTEGER NOT NULL DEFAULT 0"},
+		{"names", "pen_only", "INTEGER NOT NULL DEFAULT 0"},
+		{"audit", "actor_uid", "TEXT NOT NULL DEFAULT ''"},
 		{"devices", "node_key", "TEXT NOT NULL DEFAULT ''"},
 		{"devices", "machine_key", "TEXT NOT NULL DEFAULT ''"},
 		{"devices", "hs_delete_pending", "INTEGER NOT NULL DEFAULT 0"},
@@ -212,6 +230,14 @@ func Open(path string) (*Store, error) {
 			_ = db.Close()
 			return nil, fmt.Errorf("migrate %s.%s: %w", m.table, m.col, err)
 		}
+	}
+	if err := backfillMemberUIDs(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("backfill members.uid: %w", err)
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_members_uid ON members(uid) WHERE uid != ''`); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate idx_members_uid: %w", err)
 	}
 	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS device_keys_code_hash ON device_keys(code_hash) WHERE code_hash IS NOT NULL`); err != nil {
 		_ = db.Close()
@@ -252,6 +278,52 @@ func ensureSyncStateRow(db *sql.DB) error {
 	}
 	_, err := db.Exec(`INSERT OR IGNORE INTO sync_state (id, policy_gen, applied_gen) VALUES (1, 0, 0)`)
 	return err
+}
+
+// backfillMemberUIDs assigns an immutable UUIDv7 to any pre-existing member row
+// with an empty uid. Checks read-only first so steady-state opens take zero
+// write locks.
+func backfillMemberUIDs(db *sql.DB) error {
+	var missing int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM members WHERE uid = ''`).Scan(&missing); err != nil {
+		return err
+	}
+	if missing == 0 {
+		return nil
+	}
+	return withImmediateTx(db, func(c *sql.Conn) error {
+		ctx := context.Background()
+		rows, err := c.QueryContext(ctx, `SELECT id FROM members WHERE uid = '' ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			u, err := uuid.NewV7()
+			if err != nil {
+				return fmt.Errorf("generate member uid: %w", err)
+			}
+			if _, err := c.ExecContext(ctx, `UPDATE members SET uid = ? WHERE id = ? AND uid = ''`, u.String(), id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) lockAdvisoryFile(suffix string) (func(), error) {
@@ -445,6 +517,8 @@ var (
 	ErrLastOwner               = errors.New("cannot demote, suspend, or remove the only active owner")
 	ErrNotYourDevice           = errors.New("not your device")
 	ErrNameRetired             = errors.New("name is retired")
+	ErrPenOnlyImmutable        = errors.New("pen_only cannot be cleared")
+	ErrPrivateNameRequired     = errors.New("unlisted and pen_only are only supported on private names")
 	ErrMemberCapReached        = errors.New("member limit reached")
 	ErrDeviceCapReached        = errors.New("device limit reached")
 	ErrOpenKeyCapReached       = errors.New("open device key limit reached")

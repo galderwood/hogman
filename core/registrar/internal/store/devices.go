@@ -287,8 +287,8 @@ func (s *Store) CommitSelfDelete(memberID, deviceID int64, actor string) (*Devic
 	var out *Device
 	err := withImmediateTx(s.db, func(c *sql.Conn) error {
 		ctx := context.Background()
-		var status, handle string
-		if err := c.QueryRowContext(ctx, `SELECT status, handle FROM members WHERE id = ?`, memberID).Scan(&status, &handle); err != nil {
+		var status, handle, uid string
+		if err := c.QueryRowContext(ctx, `SELECT status, handle, uid FROM members WHERE id = ?`, memberID).Scan(&status, &handle, &uid); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrMemberRemoved
 			}
@@ -323,9 +323,10 @@ func (s *Store) CommitSelfDelete(memberID, deviceID int64, actor string) (*Devic
 			return err
 		}
 		if err := insertAuditTx(ctx, c, ts, AuditRecord{
-			Actor:  actor,
-			Action: "device.remove",
-			Target: fmt.Sprintf("%s/%s#%d", handle, d.Name, d.ID),
+			Actor:    actor,
+			ActorUID: uid,
+			Action:   "device.remove",
+			Target:   fmt.Sprintf("%s/%s#%d", handle, d.Name, d.ID),
 		}); err != nil {
 			return err
 		}

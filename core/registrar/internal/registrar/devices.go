@@ -276,10 +276,11 @@ func (s *Service) issueDeviceKeyInternal(ctx context.Context, a Actor, handle, k
 		}
 	}
 	auditRec := &store.AuditRecord{
-		Actor:  a.String(),
-		Action: "device.key",
-		Target: handle,
-		Detail: detail,
+		Actor:    a.String(),
+		ActorUID: a.UID(),
+		Action:   "device.key",
+		Target:   handle,
+		Detail:   detail,
 	}
 	var issued *IssuedDeviceKey
 	if shortCode {
@@ -443,9 +444,10 @@ func (s *Service) CancelDeviceKey(ctx context.Context, a Actor, id int64) error 
 		}
 	}
 	err = s.st.CommitCancelDeviceKey(k.ID, store.AuditRecord{
-		Actor:  a.String(),
-		Action: "device.key_revoke",
-		Target: fmt.Sprintf("%s/%s#%d", owner.Handle, k.Kind, k.ID),
+		Actor:    a.String(),
+		ActorUID: a.UID(),
+		Action:   "device.key_revoke",
+		Target:   fmt.Sprintf("%s/%s#%d", owner.Handle, k.Kind, k.ID),
 	})
 	if errors.Is(err, store.ErrNotFound) ||
 		errors.Is(err, store.ErrDeviceKeyAlreadyUsed) ||
@@ -514,6 +516,7 @@ func (s *Service) removeDevice(ctx context.Context, a Actor, id int64, onlyName 
 		if err != nil {
 			return err
 		}
+		var other *store.Name
 		foundWant := false
 		for _, n := range devNames {
 			if n.RetiredAt != nil {
@@ -521,12 +524,18 @@ func (s *Service) removeDevice(ctx context.Context, a Actor, id int64, onlyName 
 			}
 			if n.Name == onlyName {
 				foundWant = true
-			} else {
-				return conflict("server also hosts another site (%s); release %s instead of removing the server", n.Name, onlyName)
+			} else if other == nil || n.Unlisted {
+				other = n
 			}
 		}
 		if !foundWant {
 			return conflict("%s is no longer hosted by this server; refresh and try again", onlyName)
+		}
+		if other != nil {
+			if other.Unlisted {
+				return conflict("server also hosts another site; release %s instead of removing the server", onlyName)
+			}
+			return conflict("server also hosts another site (%s); release %s instead of removing the server", other.Name, onlyName)
 		}
 	}
 	// Derive the Headscale DeleteNode timeout AFTER acquiring s.mu so waiting
@@ -546,9 +555,10 @@ func (s *Service) removeDevice(ctx context.Context, a Actor, id int64, onlyName 
 	// (preserving parent names that still have subdomains elsewhere), marks the
 	// device removed, and records the audit entry. A kick retires names instead.
 	if err := s.st.CommitDeviceRemoval(d.ID, store.AuditRecord{
-		Actor:  a.String(),
-		Action: "device.remove",
-		Target: fmt.Sprintf("%s/%s#%d", owner.Handle, d.Name, d.ID),
+		Actor:    a.String(),
+		ActorUID: a.UID(),
+		Action:   "device.remove",
+		Target:   fmt.Sprintf("%s/%s#%d", owner.Handle, d.Name, d.ID),
 	}); err != nil {
 		return err
 	}

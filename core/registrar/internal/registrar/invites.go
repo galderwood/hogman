@@ -92,12 +92,14 @@ func (s *Service) MintInvite(a Actor, role, note string, ttl time.Duration) (*Mi
 	ts := s.clock()
 	inv := &store.Invite{MintedBy: a.memberID(), Role: role, Note: note, CreatedAt: ts.Unix(), ExpiresAt: ts.Add(ttl).Unix(), HMACKeyID: s.CodeHMACKeyID()}
 	actorName := a.String()
+	actorUID := a.UID()
 	if err := s.st.InsertInviteAudited(s.HashOneTimeCode(canonical), inv, func(id int64) store.AuditRecord {
 		return store.AuditRecord{
-			Actor:  actorName,
-			Action: "invite.mint",
-			Target: fmt.Sprintf("invite#%d", id),
-			Detail: "role=" + role,
+			Actor:    actorName,
+			ActorUID: actorUID,
+			Action:   "invite.mint",
+			Target:   fmt.Sprintf("invite#%d", id),
+			Detail:   "role=" + role,
 		}
 	}); err != nil {
 		return nil, err
@@ -132,9 +134,10 @@ func (s *Service) RevokeInvite(a Actor, id int64) error {
 		return conflict("invite %d is %s", id, st)
 	}
 	return s.st.RevokeInviteAudited(id, &store.AuditRecord{
-		Actor:  a.String(),
-		Action: "invite.revoke",
-		Target: fmt.Sprintf("invite#%d", id),
+		Actor:    a.String(),
+		ActorUID: a.UID(),
+		Action:   "invite.revoke",
+		Target:   fmt.Sprintf("invite#%d", id),
 	})
 }
 
@@ -256,9 +259,10 @@ func (s *Service) redeemInviteByHash(ctx context.Context, hash, handle, purpose 
 		return nil, invalidToken()
 	}
 	issued, err := s.issueKeyCapped(ctx, m, "personal", s.cfg.DeviceKeyTTL, s.cfg.MaxDevices, 0, 0, false, &store.AuditRecord{
-		Actor:  handle,
-		Action: "invite.redeem",
-		Target: fmt.Sprintf("invite#%d", inv.ID),
+		Actor:    handle,
+		ActorUID: m.UID,
+		Action:   "invite.redeem",
+		Target:   fmt.Sprintf("invite#%d", inv.ID),
 	})
 	if err != nil {
 		// Delete Headscale user BEFORE removing the SQLite member row (while

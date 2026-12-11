@@ -37,6 +37,9 @@ func TestConfigWithDefaults(t *testing.T) {
 	if got.MaxMemberEABPerDay != defaultMaxMemberEABPerDay {
 		t.Errorf("MaxMemberEABPerDay = %d, want %d", got.MaxMemberEABPerDay, defaultMaxMemberEABPerDay)
 	}
+	if got.MaxMemberCertsPerDay != defaultMaxMemberCertsPerDay {
+		t.Errorf("MaxMemberCertsPerDay = %d, want %d", got.MaxMemberCertsPerDay, defaultMaxMemberCertsPerDay)
+	}
 	if got.MaxMemberACMETXTPerHour != defaultMaxMemberACMETXTPerHour {
 		t.Errorf("MaxMemberACMETXTPerHour = %d, want %d", got.MaxMemberACMETXTPerHour, defaultMaxMemberACMETXTPerHour)
 	}

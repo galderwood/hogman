@@ -96,7 +96,7 @@ func TestMeshACMEEndpoints(t *testing.T) {
 	validVal := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
 	// 503 when ACME backend is not configured (even with owned name).
-	if _, err := e.svc.ServerClaim(registrar.Actor{CLI: false, Member: aliceSrvMember(t, e, "alice")}, aliceSrv, "photos", nil); err != nil {
+	if _, _, err := e.svc.ServerClaim(registrar.Actor{CLI: false, Member: aliceSrvMember(t, e, "alice")}, aliceSrv, "photos", nil); err != nil {
 		t.Fatal(err)
 	}
 	rec := doMeshReq(h, "POST", "/api/acme/txt", "100.64.0.11", `{"name":"photos","value":"`+validVal+`"}`, jsonHdr)
@@ -125,7 +125,7 @@ func TestMeshACMEEndpoints(t *testing.T) {
 	}
 
 	// Claimed sub-name under owned top-level name succeeds too.
-	if _, err := e.svc.ServerClaim(registrar.Actor{CLI: false, Member: aliceSrvMember(t, e, "alice")}, aliceSrv, "blog.photos", nil); err != nil {
+	if _, _, err := e.svc.ServerClaim(registrar.Actor{CLI: false, Member: aliceSrvMember(t, e, "alice")}, aliceSrv, "blog.photos", nil); err != nil {
 		t.Fatal(err)
 	}
 	rec = doMeshReq(h, "POST", "/api/acme/txt", "100.64.0.11", `{"name":"blog.photos.bobo.hogman","value":"`+validVal+`"}`, jsonHdr)
@@ -134,7 +134,7 @@ func TestMeshACMEEndpoints(t *testing.T) {
 	}
 
 	// Ordinary names starting with "ns" (e.g., nspire) must work while ^ns[0-9]*$ remain refused.
-	if _, err := e.svc.ServerClaim(registrar.Actor{CLI: false, Member: aliceSrvMember(t, e, "alice")}, aliceSrv, "nspire", nil); err != nil {
+	if _, _, err := e.svc.ServerClaim(registrar.Actor{CLI: false, Member: aliceSrvMember(t, e, "alice")}, aliceSrv, "nspire", nil); err != nil {
 		t.Fatal(err)
 	}
 	rec = doMeshReq(h, "POST", "/api/acme/txt", "100.64.0.11", `{"name":"nspire","value":"`+validVal+`"}`, jsonHdr)
@@ -197,7 +197,7 @@ func TestMeshACMERateLimitPassthrough(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, aliceSrv := e.addDevice(t, "alice", "server", "alice-srv", "100.64.0.11", "")
-	if _, err := e.svc.ServerClaim(registrar.Actor{CLI: false, Member: aliceSrvMember(t, e, "alice")}, aliceSrv, "photos", nil); err != nil {
+	if _, _, err := e.svc.ServerClaim(registrar.Actor{CLI: false, Member: aliceSrvMember(t, e, "alice")}, aliceSrv, "photos", nil); err != nil {
 		t.Fatal(err)
 	}
 

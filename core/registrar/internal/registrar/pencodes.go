@@ -383,7 +383,7 @@ func (s *Service) OpenPenCode(a Actor, ttl time.Duration, maxUses int) (*PenCode
 	}
 	hash := s.HashPenCode(canonical)
 	expiresAt := s.clock().Add(ttl).Unix()
-	pc, _, err := s.st.OpenPenCode(hash, s.CodeHMACKeyID(), a.memberID(), expiresAt, maxUses, a.String())
+	pc, _, err := s.st.OpenPenCode(hash, s.CodeHMACKeyID(), a.memberID(), expiresAt, maxUses, a.String(), a.UID())
 	if err != nil {
 		return nil, err
 	}
@@ -411,7 +411,7 @@ func (s *Service) ExtendPenCode(a Actor, ttl time.Duration) (*PenCodeView, error
 		return nil, forbidden("admins only")
 	}
 	newExp := s.clock().Add(ttl).Unix()
-	pc, err := s.st.ExtendActivePenCode(newExp, a.String())
+	pc, err := s.st.ExtendActivePenCode(newExp, a.String(), a.UID())
 	if errors.Is(err, ErrNotFound) {
 		s.clearActivePenCode()
 		return nil, missing("no open pen code")
@@ -434,7 +434,7 @@ func (s *Service) ClosePenCode(a Actor) error {
 	if !a.IsAdmin() {
 		return forbidden("admins only")
 	}
-	_, err = s.st.CloseActivePenCode(a.memberID(), "manual", a.String(), "manual close")
+	_, err = s.st.CloseActivePenCode(a.memberID(), "manual", a.String(), a.UID(), "manual close")
 	if err != nil {
 		return err
 	}

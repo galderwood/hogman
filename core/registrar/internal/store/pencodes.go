@@ -57,7 +57,7 @@ func isMissingTableErr(err error) bool {
 // BEGIN IMMEDIATE transaction and records a pen_code.auto_close audit entry
 // when a row is closed. If onlyCreatedBy is non-nil, only an open pen code
 // created by that member is closed.
-func closeOpenPenCodesTx(ctx context.Context, c *sql.Conn, ts int64, onlyCreatedBy *int64, reason, actor, detail string) (int64, error) {
+func closeOpenPenCodesTx(ctx context.Context, c *sql.Conn, ts int64, onlyCreatedBy *int64, reason, actor, actorUID, detail string) (int64, error) {
 	var openID int64
 	var err error
 	if onlyCreatedBy != nil {
@@ -86,10 +86,11 @@ func closeOpenPenCodesTx(ctx context.Context, c *sql.Conn, ts int64, onlyCreated
 		auditDetail = reason + ": " + detail
 	}
 	if err := insertAuditTx(ctx, c, ts, AuditRecord{
-		Actor:  actor,
-		Action: "pen_code.auto_close",
-		Target: fmt.Sprintf("pen_code#%d", openID),
-		Detail: auditDetail,
+		Actor:    actor,
+		ActorUID: actorUID,
+		Action:   "pen_code.auto_close",
+		Target:   fmt.Sprintf("pen_code#%d", openID),
+		Detail:   auditDetail,
 	}); err != nil {
 		return 0, err
 	}
@@ -98,7 +99,7 @@ func closeOpenPenCodesTx(ctx context.Context, c *sql.Conn, ts int64, onlyCreated
 
 // OpenPenCode atomically closes any currently open pen code (marking it rotated)
 // and inserts a fresh pen code row with its audit entry.
-func (s *Store) OpenPenCode(codeHash, hmacKeyID string, createdBy *int64, expiresAt int64, maxUses int, actor string) (pc *PenCode, rotated bool, err error) {
+func (s *Store) OpenPenCode(codeHash, hmacKeyID string, createdBy *int64, expiresAt int64, maxUses int, actor, actorUID string) (pc *PenCode, rotated bool, err error) {
 	err = withImmediateTx(s.db, func(c *sql.Conn) error {
 		ctx := context.Background()
 		ts := s.unixNow()
@@ -124,10 +125,11 @@ func (s *Store) OpenPenCode(codeHash, hmacKeyID string, createdBy *int64, expire
 			action = "pen_code.rotate"
 		}
 		if err := insertAuditTx(ctx, c, ts, AuditRecord{
-			Actor:  actor,
-			Action: action,
-			Target: fmt.Sprintf("pen_code#%d", id),
-			Detail: fmt.Sprintf("max_uses=%d expires_at=%d", maxUses, expiresAt),
+			Actor:    actor,
+			ActorUID: actorUID,
+			Action:   action,
+			Target:   fmt.Sprintf("pen_code#%d", id),
+			Detail:   fmt.Sprintf("max_uses=%d expires_at=%d", maxUses, expiresAt),
 		}); err != nil {
 			return err
 		}
@@ -201,7 +203,7 @@ func (s *Store) PenCodeByHash(hash string) (*PenCode, error) {
 }
 
 // ExtendActivePenCode updates expires_at on the currently open, unexpired pen code.
-func (s *Store) ExtendActivePenCode(newExpiresAt int64, actor string) (*PenCode, error) {
+func (s *Store) ExtendActivePenCode(newExpiresAt int64, actor, actorUID string) (*PenCode, error) {
 	var out *PenCode
 	expired := false
 	err := withImmediateTx(s.db, func(c *sql.Conn) error {
@@ -233,10 +235,11 @@ func (s *Store) ExtendActivePenCode(newExpiresAt int64, actor string) (*PenCode,
 			return err
 		}
 		if err := insertAuditTx(ctx, c, ts, AuditRecord{
-			Actor:  actor,
-			Action: "pen_code.extend",
-			Target: fmt.Sprintf("pen_code#%d", p.ID),
-			Detail: fmt.Sprintf("expires_at=%d", newExpiresAt),
+			Actor:    actor,
+			ActorUID: actorUID,
+			Action:   "pen_code.extend",
+			Target:   fmt.Sprintf("pen_code#%d", p.ID),
+			Detail:   fmt.Sprintf("expires_at=%d", newExpiresAt),
 		}); err != nil {
 			return err
 		}
@@ -255,7 +258,7 @@ func (s *Store) ExtendActivePenCode(newExpiresAt int64, actor string) (*PenCode,
 
 // CloseActivePenCode closes the currently open pen code (if any) and returns
 // its ID, or 0 if no pen code is currently open.
-func (s *Store) CloseActivePenCode(closedBy *int64, reason, actor, detail string) (int64, error) {
+func (s *Store) CloseActivePenCode(closedBy *int64, reason, actor, actorUID, detail string) (int64, error) {
 	var closedID int64
 	err := withImmediateTx(s.db, func(c *sql.Conn) error {
 		ctx := context.Background()
@@ -281,10 +284,11 @@ func (s *Store) CloseActivePenCode(closedBy *int64, reason, actor, detail string
 			auditDetail = reason
 		}
 		if err := insertAuditTx(ctx, c, ts, AuditRecord{
-			Actor:  actor,
-			Action: action,
-			Target: fmt.Sprintf("pen_code#%d", id),
-			Detail: auditDetail,
+			Actor:    actor,
+			ActorUID: actorUID,
+			Action:   action,
+			Target:   fmt.Sprintf("pen_code#%d", id),
+			Detail:   auditDetail,
 		}); err != nil {
 			return err
 		}
@@ -296,7 +300,7 @@ func (s *Store) CloseActivePenCode(closedBy *int64, reason, actor, detail string
 
 // ClosePenCodeByID closes a specific pen code if it is still open. Returns true
 // if the row transitioned from open to closed.
-func (s *Store) ClosePenCodeByID(id int64, closedBy *int64, reason, actor, detail string) (bool, error) {
+func (s *Store) ClosePenCodeByID(id int64, closedBy *int64, reason, actor, actorUID, detail string) (bool, error) {
 	var closed bool
 	err := withImmediateTx(s.db, func(c *sql.Conn) error {
 		ctx := context.Background()
@@ -320,10 +324,11 @@ func (s *Store) ClosePenCodeByID(id int64, closedBy *int64, reason, actor, detai
 			auditDetail = reason
 		}
 		return insertAuditTx(ctx, c, ts, AuditRecord{
-			Actor:  actor,
-			Action: action,
-			Target: fmt.Sprintf("pen_code#%d", id),
-			Detail: auditDetail,
+			Actor:    actor,
+			ActorUID: actorUID,
+			Action:   action,
+			Target:   fmt.Sprintf("pen_code#%d", id),
+			Detail:   auditDetail,
 		})
 	})
 	return closed, err

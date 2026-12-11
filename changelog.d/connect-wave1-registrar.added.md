@@ -1,0 +1,1 @@
+- `core/registrar`: added immutable UUIDv7 `members.uid`, multiplexed per-server private-name allocation (`new: true` with idempotent default), SQLite-backed `25/day` per-member distinct-name ACME cert cap, owner-only `unlisted` and immutable `pen_only` flags on private names, and `actor_uid` audit recording.

@@ -29,6 +29,7 @@ const (
 	defaultMaxInviteNoteLen        = 256
 	defaultMaxServerEABPerDay      = 2
 	defaultMaxMemberEABPerDay      = 4
+	defaultMaxMemberCertsPerDay    = 25
 	defaultMaxMemberACMETXTPerHour = 60
 	defaultPresenceTTL             = 5 * time.Second
 	// OwnerDeviceReserve is the number of extra personal-device slots above
@@ -76,6 +77,7 @@ type Config struct {
 	MaxInviteNoteLen        int
 	MaxServerEABPerDay      int
 	MaxMemberEABPerDay      int
+	MaxMemberCertsPerDay    int
 	MaxMemberACMETXTPerHour int
 	PresenceTTL             time.Duration
 	ACMEBackend             acme.Backend
@@ -108,6 +110,13 @@ func (a Actor) String() string {
 		return "owner@cli"
 	}
 	return a.Member.Handle
+}
+
+func (a Actor) UID() string {
+	if a.CLI || a.Member == nil {
+		return ""
+	}
+	return a.Member.UID
 }
 
 func (a Actor) Role() string {
@@ -277,6 +286,7 @@ func (c Config) withDefaults() Config {
 	defaultPositive(&c.MaxInviteNoteLen, defaultMaxInviteNoteLen)
 	defaultPositive(&c.MaxServerEABPerDay, defaultMaxServerEABPerDay)
 	defaultPositive(&c.MaxMemberEABPerDay, defaultMaxMemberEABPerDay)
+	defaultPositive(&c.MaxMemberCertsPerDay, defaultMaxMemberCertsPerDay)
 	defaultPositive(&c.MaxMemberACMETXTPerHour, defaultMaxMemberACMETXTPerHour)
 	defaultPositive(&c.PresenceTTL, defaultPresenceTTL)
 	return c

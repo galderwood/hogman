@@ -11,11 +11,14 @@ import (
 // ------------------------------------------------------------------ views --
 
 type DirectoryEntry struct {
-	Name           string `json:"name"`
-	ShortName      string `json:"short_name,omitempty"`
-	Member         string `json:"member"`
-	Note           string `json:"note"`
-	Private        bool   `json:"private,omitempty"`
+	Name      string `json:"name"`
+	ShortName string `json:"short_name,omitempty"`
+	Member    string `json:"member"`
+	Note      string `json:"note"`
+	Private   bool   `json:"private,omitempty"`
+	// Unlisted hides the name from other members in GET /api/directory (UX clutter reduction only — not secret, since per-hostname ACME certs appear in public CT logs, and never access control).
+	Unlisted       bool   `json:"unlisted,omitempty"`
+	PenOnly        bool   `json:"pen_only,omitempty"`
 	Online         *bool  `json:"online,omitempty"`
 	LastSeen       string `json:"last_seen,omitempty"`
 	CanManage      bool   `json:"can_manage,omitempty"`

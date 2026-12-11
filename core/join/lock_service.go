@@ -301,6 +301,7 @@ func (s *desktopLockService) Kick(ctx context.Context, pen, handle string) (*Loc
 		DirectPushSucceeded:   resp.DirectPushSucceeded,
 		ControlRelaySynced:    resp.ControlRelaySynced,
 		RegistrarKicked:       resp.RegistrarKicked,
+		JournalCleanupWarning: resp.JournalCleanupWarning,
 		FailedDirectPushHosts: resp.FailedDirectPushHosts,
 	}, nil
 }
@@ -416,6 +417,7 @@ func (s *desktopLockService) PlanRelink(ctx context.Context, pen, handle string)
 		MemberID:                   dto.MemberID,
 		LostPersonalDevices:        dto.LostPersonalDevices,
 		OldMemberPubKeys:           dto.OldMemberPubKeys,
+		RevocationTargetsHash:      dto.RevocationTargetsHash,
 		ResumingPendingRevocations: dto.ResumingPendingRevocations,
 		PendingRevocations:         dto.PendingRevocations,
 		MemberRevoked:              dto.MemberRevoked,
@@ -447,6 +449,13 @@ func (s *desktopLockService) Relink(ctx context.Context, pen, handle string, opt
 	if err != nil {
 		return nil, err
 	}
+	confirmedServers := make([]agent.PenLockRelinkConfirmedServer, len(opts.ConfirmedServers))
+	for i, srv := range opts.ConfirmedServers {
+		confirmedServers[i] = agent.PenLockRelinkConfirmedServer{
+			NodePubKeyHex: srv.NodePubKeyHex,
+			VerifiedSAS:   srv.VerifiedSAS,
+		}
+	}
 	confirmedSites := make([]agent.PenLockRelinkConfirmedSite, len(opts.ConfirmedSites))
 	for i, st := range opts.ConfirmedSites {
 		confirmedSites[i] = agent.PenLockRelinkConfirmedSite{
@@ -457,11 +466,12 @@ func (s *desktopLockService) Relink(ctx context.Context, pen, handle string, opt
 	}
 	var resp agent.PenLockRelinkResp
 	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/relink", agent.PenLockRelinkReq{
-		Handle:                 handle,
-		Confirmed:              opts.Confirmed,
-		ConfirmedServerPubKeys: opts.ConfirmedServerPubKeys,
-		ConfirmedSites:         confirmedSites,
-		Resume:                 opts.Resume,
+		Handle:                         handle,
+		Confirmed:                      opts.Confirmed,
+		ConfirmedServers:               confirmedServers,
+		ConfirmedSites:                 confirmedSites,
+		ConfirmedRevocationTargetsHash: opts.ConfirmedRevocationTargetsHash,
+		Resume:                         opts.Resume,
 	}, &resp); err != nil {
 		return nil, err
 	}
@@ -483,6 +493,14 @@ func (s *desktopLockService) Relink(ctx context.Context, pen, handle string, opt
 		Token:                 resp.Token,
 		ExpiresAt:             unixToTime(resp.ExpiresAtUnix),
 	}, nil
+}
+
+func (s *desktopLockService) AckRelinkToken(ctx context.Context, pen, handle string) error {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return err
+	}
+	return agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/ack-relink-token", agent.PenLockHandleReq{Handle: handle}, nil)
 }
 
 func (s *desktopLockService) ResetClockWatermark(ctx context.Context, pen string, confirmed bool) error {

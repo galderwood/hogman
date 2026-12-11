@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
@@ -10,6 +11,7 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -856,6 +858,7 @@ type PenLockKickResp struct {
 	DirectPushSucceeded   int      `json:"direct_push_succeeded"`
 	ControlRelaySynced    bool     `json:"control_relay_synced"`
 	RegistrarKicked       bool     `json:"registrar_kicked"`
+	JournalCleanupWarning string   `json:"journal_cleanup_warning,omitempty"`
 	FailedDirectPushHosts []string `json:"failed_direct_push_hosts,omitempty"`
 }
 
@@ -1002,9 +1005,15 @@ type PenLockRelinkPlanDTO struct {
 	Sites                      []PenLockRelinkSiteDTO   `json:"sites,omitempty"`
 	LostPersonalDevices        []string                 `json:"lost_personal_devices,omitempty"`
 	OldMemberPubKeys           int                      `json:"old_member_pubkeys"`
+	RevocationTargetsHash      string                   `json:"revocation_targets_hash"`
 	ResumingPendingRevocations bool                     `json:"resuming_pending_revocations,omitempty"`
 	PendingRevocations         int                      `json:"pending_revocations,omitempty"`
 	MemberRevoked              bool                     `json:"member_revoked,omitempty"`
+}
+
+type PenLockRelinkConfirmedServer struct {
+	NodePubKeyHex string `json:"node_pubkey_hex"`
+	VerifiedSAS   string `json:"verified_sas"`
 }
 
 type PenLockRelinkConfirmedSite struct {
@@ -1014,11 +1023,12 @@ type PenLockRelinkConfirmedSite struct {
 }
 
 type PenLockRelinkReq struct {
-	Handle                 string                       `json:"handle"`
-	Confirmed              bool                         `json:"confirmed,omitempty"`
-	ConfirmedServerPubKeys []string                     `json:"confirmed_server_pubkeys_hex,omitempty"`
-	ConfirmedSites         []PenLockRelinkConfirmedSite `json:"confirmed_sites,omitempty"`
-	Resume                 bool                         `json:"resume,omitempty"`
+	Handle                         string                         `json:"handle"`
+	Confirmed                      bool                           `json:"confirmed,omitempty"`
+	ConfirmedServers               []PenLockRelinkConfirmedServer `json:"confirmed_servers,omitempty"`
+	ConfirmedSites                 []PenLockRelinkConfirmedSite   `json:"confirmed_sites,omitempty"`
+	ConfirmedRevocationTargetsHash string                         `json:"confirmed_revocation_targets_hash,omitempty"`
+	Resume                         bool                           `json:"resume,omitempty"`
 }
 
 type PenLockRelinkResp struct {
@@ -1497,6 +1507,8 @@ func (a *Agent) handlePenLockRPC(w http.ResponseWriter, r *http.Request) {
 		a.rpcPenLockPlanRelink(w, r)
 	case "/pen-lock/relink":
 		a.rpcPenLockRelink(w, r)
+	case "/pen-lock/ack-relink-token":
+		a.rpcPenLockAckRelinkToken(w, r)
 	case "/pen-lock/reset-clock-watermark":
 		a.rpcPenLockResetClockWatermark(w, r)
 	case "/pen-lock/plan-revive":
@@ -1613,19 +1625,35 @@ func (a *Agent) rpcPenLockStatus(w http.ResponseWriter, r *http.Request) {
 			if pi, piErr := penlockrt.LoadPendingPenLockInit(a.Dir); piErr == nil && pi != nil && pi.Completed {
 				out.Warnings = append(out.Warnings, "Pen Lock disablement secret has not been acknowledged; re-run 'hogman lock init' to confirm backup and clear pending_penlock_init.json")
 			}
-			if pr, prErr := penlockrt.LoadPendingPenLockRelink(a.Dir); prErr != nil {
+			a.relinkMu.Lock()
+			pr, prErr := penlockrt.LoadPendingPenLockRelink(a.Dir)
+			if prErr != nil {
 				out.Warnings = append(out.Warnings, fmt.Sprintf("Pending Pen Lock relink journal (%s) is unreadable: %v", penlockrt.PendingPenLockRelinkFilename, prErr))
 			} else if pr != nil {
 				if pr.PenZone != a.Cfg.Zone {
 					out.Warnings = append(out.Warnings, fmt.Sprintf("Pending Pen Lock relink journal zone %q does not match %q", pr.PenZone, a.Cfg.Zone))
 				} else {
+					if pr.Token != "" {
+						expired := pr.ExpiresAtUnix > 0 && nowUnix >= pr.ExpiresAtUnix
+						revoked := hasRev && revState.IsMemberPermanentlyRevoked(pr.MemberID)
+						if expired || revoked {
+							pr.Token = ""
+							if serr := penlockrt.SavePendingPenLockRelink(a.Dir, pr); serr != nil {
+								out.Warnings = append(out.Warnings, fmt.Sprintf("Failed to scrub expired/invalidated token from %s: %v", penlockrt.PendingPenLockRelinkFilename, serr))
+							}
+						}
+					}
 					remCount := len(pr.PendingTargets)
 					if hasRev {
 						remCount = len(filterUnrevokedTargets(revState, pr.PendingTargets))
 					}
 					out.Warnings = append(out.Warnings, fmt.Sprintf("Pending Pen Lock relink revocations for %q (%d remaining); run 'hogman lock relink %s --resume' to finish revoking old keys", pr.Handle, remCount, pr.Handle))
+					if pr.Token != "" {
+						out.Warnings = append(out.Warnings, fmt.Sprintf("Pending Pen Lock relink journal (%s) still holds a seed-bearing re-link token for %q on disk; acknowledge or run 'hogman lock relink %s --resume' to scrub it", penlockrt.PendingPenLockRelinkFilename, pr.Handle, pr.Handle))
+					}
 				}
 			}
+			a.relinkMu.Unlock()
 		}
 		if out.TKAStateIDHex != "" && out.NodePubKeyHex != "" {
 			sidRaw, err1 := hex.DecodeString(out.TKAStateIDHex)
@@ -3676,110 +3704,201 @@ func (a *Agent) findMemberUIDAndRole(handle string) (uid, role string, err error
 	return uid, role, nil
 }
 
+const revocationEntryChunkSize = 128
+
 func (a *Agent) rpcPenLockKick(w http.ResponseWriter, r *http.Request) {
 	var req PenLockHandleReq
 	if !decodePenLockRPCBody(w, r, &req) {
 		return
 	}
-	handle := strings.ToLower(strings.TrimSpace(req.Handle))
-	if err := penlock.ValidateHandle(handle); err != nil {
-		writePenLockRPCError(w, http.StatusBadRequest, err.Error())
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
+	hc, _ := a.meshHTTPClient()
+	var (
+		statusFn func(context.Context) (*ipnstate.Status, error)
+		dialWG   func(ctx context.Context, network, addr string) (net.Conn, error)
+	)
+	if node := a.currentNode(); node != nil {
+		dialWG = node.Dial
+		if lc, lerr := node.LocalClient(); lerr == nil {
+			statusFn = lc.Status
+		}
+	}
+	resp, status, err := a.executePenLockKickWithDeps(
+		ctx, statusFn, dialWG, hc, req.Handle,
+		a.appendAndDistributeRevocationWithClients,
+		penlockrt.RemovePendingPenLockRelink,
+	)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executePenLockKickWithDeps(
+	ctx context.Context,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	dialWG func(ctx context.Context, network, addr string) (net.Conn, error),
+	hc *http.Client,
+	rawHandle string,
+	revokeChunk relinkRevokeChunkFn,
+	removeJournal func(string) error,
+) (*PenLockKickResp, int, error) {
+	if revokeChunk == nil {
+		revokeChunk = a.appendAndDistributeRevocationWithClients
+	}
+	if removeJournal == nil {
+		removeJournal = penlockrt.RemovePendingPenLockRelink
+	}
+	handle := strings.ToLower(strings.TrimSpace(rawHandle))
+	if err := penlock.ValidateHandle(handle); err != nil {
+		return nil, http.StatusBadRequest, err
+	}
+
 	pin, snap, _, err := a.PenLockMgr.Snapshots()
 	if err != nil {
-		writePenLockRPCError(w, http.StatusConflict, err.Error())
-		return
+		return nil, http.StatusConflict, err
 	}
 	_, edPriv, keyID, err := a.localOwnerKey()
 	if err != nil {
-		writePenLockRPCError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, http.StatusInternalServerError, err
 	}
 	defer clear(edPriv)
 	if _, active := snap.ActiveKeyIDs[keyID]; !active || snap.PermanentlyRemovedKeyIDs[keyID] {
-		writePenLockRPCError(w, http.StatusForbidden, "this device is not an active Owner signing key")
-		return
+		return nil, http.StatusForbidden, errors.New("this device is not an active Owner signing key")
 	}
 	memberUID, _, err := a.findMemberUIDAndRole(handle)
 	if err != nil {
-		writePenLockRPCError(w, http.StatusNotFound, err.Error())
-		return
+		return nil, http.StatusNotFound, err
 	}
 
-	// H5 / Spec §4 line 278: include permanent MemberID revocation PLUS all
-	// known MemberPubKeys and NodePubKeys belonging to the kicked member.
+	var selfRaw32 [penlock.PubKeySize]byte
+	if statusFn != nil {
+		if st, serr := statusFn(ctx); serr == nil && st != nil && st.Self != nil && !st.Self.PublicKey.IsZero() {
+			selfRaw32 = penlock.NodePublicBytes(st.Self.PublicKey)
+		}
+	}
+
+	// H5 / Spec §4 line 278 / Low #5: include permanent MemberID revocation
+	// PLUS all known MemberPubKeys and safe NodePubKeys belonging to the kicked
+	// member (sorted deterministically, never truncated, excluding self/core/
+	// cross-member/direct-poisoned node keys, and chunked cleanly at 128).
 	targets := []penlock.RevocationTarget{{
 		TargetType: penlock.RevTargetMember,
 		MemberID:   memberUID,
 	}}
+	delKeys := make([]string, 0, len(pin.MemberDelegations))
+	for k := range pin.MemberDelegations {
+		delKeys = append(delKeys, k)
+	}
+	slices.Sort(delKeys)
 	seenMemberPubs := map[string]bool{}
-	for _, b64 := range pin.MemberDelegations {
-		if raw, derr := base64.StdEncoding.DecodeString(b64); derr == nil {
-			if del, aerr := penlock.DecodeMemberDelegation(raw); aerr == nil && del.MemberID == memberUID {
-				k := hex.EncodeToString(del.MemberPubKey)
-				if !seenMemberPubs[k] && len(targets) < penlock.MaxRevocationTargets {
-					seenMemberPubs[k] = true
-					targets = append(targets, penlock.RevocationTarget{
-						TargetType: penlock.RevTargetMemberPubKey,
-						PubKey:     del.MemberPubKey,
-					})
-				}
-			}
+	for _, k := range delKeys {
+		raw, derr := base64.StdEncoding.DecodeString(pin.MemberDelegations[k])
+		if derr != nil {
+			continue
+		}
+		del, aerr := penlock.DecodeMemberDelegation(raw)
+		if aerr != nil || del.MemberID != memberUID || len(del.MemberPubKey) != penlock.PubKeySize {
+			continue
+		}
+		mpHex := hex.EncodeToString(del.MemberPubKey)
+		if !seenMemberPubs[mpHex] {
+			seenMemberPubs[mpHex] = true
+			targets = append(targets, penlock.RevocationTarget{
+				TargetType: penlock.RevTargetMemberPubKey,
+				PubKey:     bytes.Clone(del.MemberPubKey),
+			})
 		}
 	}
+
+	devKeys := make([]string, 0, len(pin.DeviceAttestations))
+	for k := range pin.DeviceAttestations {
+		devKeys = append(devKeys, k)
+	}
+	slices.Sort(devKeys)
+	guard := newNodeRevocationGuard(pin, snap, memberUID, selfRaw32, false)
 	seenNodePubs := map[string]bool{}
-	for _, b64 := range pin.DeviceAttestations {
-		if raw, derr := base64.StdEncoding.DecodeString(b64); derr == nil {
-			if att, aerr := penlock.DecodeDeviceAttestation(raw); aerr == nil && att.MemberID == memberUID {
-				k := hex.EncodeToString(att.NodePubKey)
-				if !seenNodePubs[k] && len(targets) < penlock.MaxRevocationTargets {
-					seenNodePubs[k] = true
-					targets = append(targets, penlock.RevocationTarget{
-						TargetType: penlock.RevTargetNodePubKey,
-						PubKey:     att.NodePubKey,
-					})
-				}
-			}
+	for _, k := range devKeys {
+		raw, derr := base64.StdEncoding.DecodeString(pin.DeviceAttestations[k])
+		if derr != nil {
+			continue
+		}
+		att, aerr := penlock.DecodeDeviceAttestation(raw)
+		if aerr != nil || att.MemberID != memberUID || len(att.NodePubKey) != penlock.PubKeySize {
+			continue
+		}
+		var nk [penlock.PubKeySize]byte
+		copy(nk[:], att.NodePubKey)
+		isDelegatedEntry := !strings.HasPrefix(k, "direct:") || len(att.Delegation) > 0
+		if guard.isExcluded(nk, isDelegatedEntry) {
+			continue
+		}
+		nkHex := hex.EncodeToString(nk[:])
+		if !seenNodePubs[nkHex] {
+			seenNodePubs[nkHex] = true
+			targets = append(targets, penlock.RevocationTarget{
+				TargetType: penlock.RevTargetNodePubKey,
+				PubKey:     bytes.Clone(nk[:]),
+			})
 		}
 	}
+
 	a.relinkMu.Lock()
-	seq, attempted, succeeded, relayOK, err := a.appendAndDistributeRevocation(ctx, edPriv, keyID, targets)
-	if err != nil {
-		a.relinkMu.Unlock()
-		writePenLockRPCError(w, http.StatusConflict, err.Error())
-		return
+	var (
+		lastSeq            uint64
+		totalAttempted     int
+		totalSucceeded     int
+		allRelayOK         = true
+		journalCleanupWarn string
+	)
+	for start := 0; start < len(targets); start += revocationEntryChunkSize {
+		end := min(start+revocationEntryChunkSize, len(targets))
+		cSeq, cAtt, cSucc, cRelay, cerr := revokeChunk(ctx, edPriv, keyID, targets[start:end], statusFn, dialWG, hc)
+		if cerr != nil {
+			a.relinkMu.Unlock()
+			return nil, http.StatusConflict, cerr
+		}
+		lastSeq = cSeq
+		totalAttempted += cAtt
+		totalSucceeded += cSucc
+		if !cRelay {
+			allRelayOK = false
+		}
 	}
-	// M-4: Clear any pending relink journal for the kicked member so kicking a
-	// member with an interrupted Step 4 relink cannot deadlock future relinks.
+	// M-4 / Should-Fix #3: Clear any pending relink journal for the kicked
+	// member so kicking a member with an interrupted Step 4 relink cannot
+	// deadlock future relinks, and surface any removal error clearly.
 	if a.Dir != "" {
 		if pr, prErr := penlockrt.LoadPendingPenLockRelink(a.Dir); prErr == nil && pr != nil &&
 			pr.PenZone == a.Cfg.Zone && (pr.MemberID == memberUID || strings.EqualFold(pr.Handle, handle)) {
-			penlockrt.RemovePendingPenLockRelink(a.Dir)
+			if rmErr := removeJournal(a.Dir); rmErr != nil {
+				journalCleanupWarn = fmt.Sprintf("failed to remove %s: %v", penlockrt.PendingPenLockRelinkFilename, rmErr)
+			}
 		}
 	}
 	a.relinkMu.Unlock()
 
 	registrarKicked := false
-	if hc, herr := a.meshHTTPClient(); herr == nil {
+	if hc != nil {
 		if _, kerr := penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodPost, "/admin/members/"+url.PathEscape(handle)+"/kick", map[string]string{}, nil); kerr == nil {
 			registrarKicked = true
 		}
 	}
 
-	writePenLockRPCJSON(w, http.StatusOK, PenLockKickResp{
-		PenZone:             a.Cfg.Zone,
-		Handle:              handle,
-		MemberID:            memberUID,
-		RevLogSeq:           seq,
-		DirectPushAttempted: attempted,
-		DirectPushSucceeded: succeeded,
-		ControlRelaySynced:  relayOK,
-		RegistrarKicked:     registrarKicked,
-	})
+	return &PenLockKickResp{
+		PenZone:               a.Cfg.Zone,
+		Handle:                handle,
+		MemberID:              memberUID,
+		RevLogSeq:             lastSeq,
+		DirectPushAttempted:   totalAttempted,
+		DirectPushSucceeded:   totalSucceeded,
+		ControlRelaySynced:    allRelayOK,
+		RegistrarKicked:       registrarKicked,
+		JournalCleanupWarning: journalCleanupWarn,
+	}, http.StatusOK, nil
 }
 
 func (a *Agent) rpcPenLockDemote(w http.ResponseWriter, r *http.Request) {
@@ -3847,22 +3966,11 @@ func (a *Agent) rpcPenLockDemote(w http.ResponseWriter, r *http.Request) {
 		MemberID:     memberUID,
 		MinRoleEpoch: newEpoch,
 	}}
-	a.relinkMu.Lock()
 	seq, attempted, succeeded, relayOK, err := a.appendAndDistributeRevocation(ctx, edPriv, keyID, targets)
 	if err != nil {
-		a.relinkMu.Unlock()
 		writePenLockRPCError(w, http.StatusConflict, err.Error())
 		return
 	}
-	// M-4: Clear any pending relink journal for the kicked member so kicking a
-	// member with an interrupted Step 4 relink cannot deadlock future relinks.
-	if a.Dir != "" {
-		if pr, prErr := penlockrt.LoadPendingPenLockRelink(a.Dir); prErr == nil && pr != nil &&
-			pr.PenZone == a.Cfg.Zone && (pr.MemberID == memberUID || strings.EqualFold(pr.Handle, handle)) {
-			penlockrt.RemovePendingPenLockRelink(a.Dir)
-		}
-	}
-	a.relinkMu.Unlock()
 
 	// Re-sign active personal devices at newEpoch with role="member" and notify registrar.
 	if hc, herr := a.meshHTTPClient(); herr == nil {
@@ -4506,6 +4614,141 @@ func (p *relinkPlanData) sortedServerPubKeysHex() []string {
 	return out
 }
 
+// nodeRevocationGuard pre-indexes PinState.DeviceAttestations so relink and
+// kick strictly exclude self, shared core, cross-member devices, servers (when
+// excludeServers is true), and any direct: Owner-attested node key referenced
+// by a delegated (member:) attestation (Must-Fix #1a / Low #5).
+type nodeRevocationGuard struct {
+	selfRaw32         [penlock.PubKeySize]byte
+	coreNodePubKey    [penlock.PubKeySize]byte
+	hasDirect         map[[penlock.PubKeySize]byte]bool
+	hasExcludedAttest map[[penlock.PubKeySize]byte]bool
+}
+
+func newNodeRevocationGuard(
+	pin *penlockrt.PinState,
+	snap verify.AuthoritySnapshot,
+	memberUID string,
+	selfRaw32 [penlock.PubKeySize]byte,
+	excludeServers bool,
+) *nodeRevocationGuard {
+	g := &nodeRevocationGuard{
+		selfRaw32:         selfRaw32,
+		coreNodePubKey:    snap.CoreNodePubKey,
+		hasDirect:         make(map[[penlock.PubKeySize]byte]bool),
+		hasExcludedAttest: make(map[[penlock.PubKeySize]byte]bool),
+	}
+	if pin == nil {
+		return g
+	}
+	for k, b64 := range pin.DeviceAttestations {
+		isDirectKey := strings.HasPrefix(k, "direct:")
+		var keyNK [penlock.PubKeySize]byte
+		hasKeyNK := false
+		if isDirectKey {
+			if rawHex, herr := hex.DecodeString(strings.TrimPrefix(k, "direct:")); herr == nil && len(rawHex) == penlock.PubKeySize {
+				copy(keyNK[:], rawHex)
+				g.hasDirect[keyNK] = true
+				hasKeyNK = true
+			}
+		}
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil {
+			if isDirectKey && hasKeyNK {
+				g.hasExcludedAttest[keyNK] = true
+			}
+			continue
+		}
+		att, aerr := penlock.DecodeDeviceAttestation(raw)
+		if aerr != nil || len(att.NodePubKey) != penlock.PubKeySize {
+			if isDirectKey && hasKeyNK {
+				g.hasExcludedAttest[keyNK] = true
+			}
+			continue
+		}
+		var nk [penlock.PubKeySize]byte
+		copy(nk[:], att.NodePubKey)
+		if isDirectKey {
+			g.hasDirect[nk] = true
+		}
+		if att.MemberID != memberUID || (excludeServers && att.Kind == penlock.KindServer) {
+			g.hasExcludedAttest[nk] = true
+		}
+	}
+	return g
+}
+
+func (g *nodeRevocationGuard) isExcluded(nk [penlock.PubKeySize]byte, isDelegatedEntry bool) bool {
+	if nk == ([penlock.PubKeySize]byte{}) {
+		return true
+	}
+	if g.selfRaw32 != ([penlock.PubKeySize]byte{}) && nk == g.selfRaw32 {
+		return true
+	}
+	if g.coreNodePubKey != ([penlock.PubKeySize]byte{}) && nk == g.coreNodePubKey {
+		return true
+	}
+	if g.hasExcludedAttest[nk] {
+		return true
+	}
+	if isDelegatedEntry && g.hasDirect[nk] {
+		return true
+	}
+	return false
+}
+
+func sortRevocationTargets(targets []penlock.RevocationTarget) {
+	slices.SortFunc(targets, func(a, b penlock.RevocationTarget) int {
+		if c := strings.Compare(a.TargetType, b.TargetType); c != 0 {
+			return c
+		}
+		if c := bytes.Compare(a.PubKey, b.PubKey); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.MemberID, b.MemberID); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.FQDN, b.FQDN); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.MinRoleEpoch, b.MinRoleEpoch); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.MinSiteSeq, b.MinSiteSeq)
+	})
+}
+
+// hashRevocationTargets returns a canonical domain-separated 64-hex SHA-256
+// commitment over the canonically sorted revocation targets (deterministic
+// even when len(targets) == 0).
+func hashRevocationTargets(targets []penlock.RevocationTarget) string {
+	sorted := make([]penlock.RevocationTarget, len(targets))
+	copy(sorted, targets)
+	sortRevocationTargets(sorted)
+
+	h := sha256.New()
+	_, _ = h.Write([]byte("hogman-penlock-relink-revtargets-v1\x00"))
+	var u64 [8]byte
+	writeLenBytes := func(b []byte) {
+		binary.BigEndian.PutUint64(u64[:], uint64(len(b)))
+		_, _ = h.Write(u64[:])
+		_, _ = h.Write(b)
+	}
+	binary.BigEndian.PutUint64(u64[:], uint64(len(sorted)))
+	_, _ = h.Write(u64[:])
+	for _, t := range sorted {
+		writeLenBytes([]byte(t.TargetType))
+		writeLenBytes(t.PubKey)
+		writeLenBytes([]byte(t.MemberID))
+		writeLenBytes([]byte(t.FQDN))
+		binary.BigEndian.PutUint64(u64[:], t.MinRoleEpoch)
+		_, _ = h.Write(u64[:])
+		binary.BigEndian.PutUint64(u64[:], t.MinSiteSeq)
+		_, _ = h.Write(u64[:])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func (p *relinkPlanData) sortedConfirmedSites() []PenLockRelinkConfirmedSite {
 	if p == nil || len(p.sites) == 0 {
 		return nil
@@ -4521,19 +4764,27 @@ func (p *relinkPlanData) sortedConfirmedSites() []PenLockRelinkConfirmedSite {
 	return out
 }
 
+func (p *relinkPlanData) revocationTargetsHash() string {
+	if p == nil {
+		return hashRevocationTargets(nil)
+	}
+	return hashRevocationTargets(p.revTargets)
+}
+
 // buildRelinkPlanLocked deterministically computes the cryptographically
 // verified surviving server roster (via VerifyDeviceAttestationUnpinned +
 // ComputeDeviceSAS), verified hosted site roster (via ResolveSite +
-// ComputeSiteSAS and next site_seq), lost personal devices, and Step 4
-// revocation targets for memberUID. Shared identically by POST
+// ComputeSiteSAS and next site_seq), lost personal devices, and canonical
+// Step 4 revocation targets for memberUID. Shared identically by POST
 // /pen-lock/plan-relink and POST /pen-lock/relink so confirmation checklists
-// and execution cannot drift (Spec §155 / H-1 / M-5).
+// and execution cannot drift (Spec §155 / H-1 / M-5 / Must-Fix #1).
 func buildRelinkPlanLocked(
 	zone string,
 	pin *penlockrt.PinState,
 	snap verify.AuthoritySnapshot,
 	rev verify.RevocationState,
 	memberUID string,
+	selfRaw32 [penlock.PubKeySize]byte,
 	nowUnix int64,
 ) (*relinkPlanData, error) {
 	plan := &relinkPlanData{}
@@ -4570,45 +4821,19 @@ func buildRelinkPlanLocked(
 		}
 	}
 
-	// 2. Collect lost personal devices (to revoke) and cryptographically verified
-	// surviving server devices (to re-sign) via VerifyDeviceAttestationUnpinned.
+	// 2a. Collect cryptographically verified surviving server devices first via
+	// VerifyDeviceAttestationUnpinned (H-1).
 	devKeys := make([]string, 0, len(pin.DeviceAttestations))
 	for k := range pin.DeviceAttestations {
 		devKeys = append(devKeys, k)
 	}
 	slices.Sort(devKeys)
-	seenOldNodeKeys := map[string]bool{}
 	bestServerByNode := make(map[[penlock.PubKeySize]byte]verify.VerifiedDevice)
 	for _, k := range devKeys {
 		raw, derr := base64.StdEncoding.DecodeString(pin.DeviceAttestations[k])
 		if derr != nil {
 			continue
 		}
-		if att, aerr := penlock.DecodeDeviceAttestation(raw); aerr == nil &&
-			att.MemberID == memberUID && att.Kind == penlock.KindPersonal && len(att.NodePubKey) == penlock.PubKeySize {
-			var nk [penlock.PubKeySize]byte
-			copy(nk[:], att.NodePubKey)
-			if !rev.IsNodePubKeyRevoked(nk) {
-				nkHex := hex.EncodeToString(nk[:])
-				if !seenOldNodeKeys[nkHex] {
-					seenOldNodeKeys[nkHex] = true
-					plan.revTargets = append(plan.revTargets, penlock.RevocationTarget{
-						TargetType: penlock.RevTargetNodePubKey,
-						PubKey:     bytes.Clone(nk[:]),
-					})
-					lostDesc := "nodekey:" + nkHex
-					if strings.TrimSpace(att.DeviceLabel) != "" {
-						lostDesc = fmt.Sprintf("%s (nodekey:%s)", strings.TrimSpace(att.DeviceLabel), nkHex)
-					}
-					plan.lostPersonalDevices = append(plan.lostPersonalDevices, lostDesc)
-				}
-			}
-			continue
-		}
-
-		// H-1: Validate surviving servers through the full pure verifier so
-		// revoked MemberPubKeys, expired servers/delegations, removed authority
-		// keys, revoked nodes, and bad signatures are rejected fail-closed.
 		vd, verr := verify.VerifyDeviceAttestationUnpinned(snap, rev, raw, nowUnix, pin.OwnerWatermarkUnix)
 		if verr != nil || vd.Attestation.Kind != penlock.KindServer || vd.Attestation.MemberID != memberUID || len(vd.Attestation.NodePubKey) != penlock.PubKeySize {
 			continue
@@ -4621,7 +4846,50 @@ func buildRelinkPlanLocked(
 			bestServerByNode[nk] = vd
 		}
 	}
+
+	// 2b. Collect lost personal devices to revoke, strictly excluding self,
+	// core, cross-member devices, servers (including bestServerByNode), and
+	// any direct: Owner-attested node key referenced by a delegated entry
+	// (Must-Fix #1a).
+	guard := newNodeRevocationGuard(pin, snap, memberUID, selfRaw32, true)
+	seenOldNodeKeys := map[string]bool{}
+	for _, k := range devKeys {
+		raw, derr := base64.StdEncoding.DecodeString(pin.DeviceAttestations[k])
+		if derr != nil {
+			continue
+		}
+		att, aerr := penlock.DecodeDeviceAttestation(raw)
+		if aerr != nil || att.MemberID != memberUID || att.Kind != penlock.KindPersonal || len(att.NodePubKey) != penlock.PubKeySize {
+			continue
+		}
+		var nk [penlock.PubKeySize]byte
+		copy(nk[:], att.NodePubKey)
+		if rev.IsNodePubKeyRevoked(nk) {
+			continue
+		}
+		if _, isSurvivingServer := bestServerByNode[nk]; isSurvivingServer {
+			continue
+		}
+		isDelegatedEntry := !strings.HasPrefix(k, "direct:") || len(att.Delegation) > 0
+		if guard.isExcluded(nk, isDelegatedEntry) {
+			continue
+		}
+		nkHex := hex.EncodeToString(nk[:])
+		if !seenOldNodeKeys[nkHex] {
+			seenOldNodeKeys[nkHex] = true
+			plan.revTargets = append(plan.revTargets, penlock.RevocationTarget{
+				TargetType: penlock.RevTargetNodePubKey,
+				PubKey:     bytes.Clone(nk[:]),
+			})
+			lostDesc := "nodekey:" + nkHex
+			if strings.TrimSpace(att.DeviceLabel) != "" {
+				lostDesc = fmt.Sprintf("%s (nodekey:%s)", strings.TrimSpace(att.DeviceLabel), nkHex)
+			}
+			plan.lostPersonalDevices = append(plan.lostPersonalDevices, lostDesc)
+		}
+	}
 	slices.Sort(plan.lostPersonalDevices)
+	sortRevocationTargets(plan.revTargets)
 
 	for nk, vd := range bestServerByNode {
 		sas, sasErr := penlock.ComputeDeviceSAS(zone, snap.TKAStateID, nk, penlock.KindServer)
@@ -4760,16 +5028,123 @@ func filterUnrevokedTargets(rev verify.RevocationState, targets []penlock.Revoca
 	return out
 }
 
-func normalizeAndSortHexList(items []string) []string {
+func normalizeAndSortConfirmedServers(items []PenLockRelinkConfirmedServer) []PenLockRelinkConfirmedServer {
 	if len(items) == 0 {
 		return nil
 	}
-	out := make([]string, len(items))
+	out := make([]PenLockRelinkConfirmedServer, len(items))
 	for i, s := range items {
-		out[i] = strings.ToLower(strings.TrimSpace(s))
+		out[i] = PenLockRelinkConfirmedServer{
+			NodePubKeyHex: strings.ToLower(strings.TrimSpace(s.NodePubKeyHex)),
+			VerifiedSAS:   strings.TrimSpace(s.VerifiedSAS),
+		}
 	}
-	slices.Sort(out)
+	slices.SortFunc(out, func(a, b PenLockRelinkConfirmedServer) int {
+		if c := strings.Compare(a.NodePubKeyHex, b.NodePubKeyHex); c != 0 {
+			return c
+		}
+		return strings.Compare(a.VerifiedSAS, b.VerifiedSAS)
+	})
 	return out
+}
+
+// validateRelinkResumeTargets re-derives the allowed unrevoked revocation target
+// set for memberUID from current PinState and requires every remaining target in
+// a resumed pending_penlock_relink.json to be a strict subset (Should-Fix #2).
+func validateRelinkResumeTargets(
+	pin *penlockrt.PinState,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	memberUID string,
+	selfRaw32 [penlock.PubKeySize]byte,
+	journalCreatedAtUnix int64,
+	newMemberPubKeyHex string,
+	remaining []penlock.RevocationTarget,
+) error {
+	if len(remaining) == 0 {
+		return nil
+	}
+	var newMemberPub [penlock.PubKeySize]byte
+	newPubBytes, err := hex.DecodeString(newMemberPubKeyHex)
+	if err != nil || len(newPubBytes) != penlock.PubKeySize {
+		return errors.New("pending relink journal missing valid new_member_pubkey_hex")
+	}
+	copy(newMemberPub[:], newPubBytes)
+	allowedMemberPubs := make(map[[penlock.PubKeySize]byte]bool)
+	if pin != nil {
+		for _, b64 := range pin.MemberDelegations {
+			raw, derr := base64.StdEncoding.DecodeString(b64)
+			if derr != nil {
+				continue
+			}
+			del, aerr := penlock.DecodeMemberDelegation(raw)
+			if aerr != nil || del.MemberID != memberUID || len(del.MemberPubKey) != penlock.PubKeySize {
+				continue
+			}
+			var mp [penlock.PubKeySize]byte
+			copy(mp[:], del.MemberPubKey)
+			// Never allow a resumed journal to revoke the fresh Step 3 delegation
+			// or any delegation minted strictly after the relink started.
+			if mp == newMemberPub || (journalCreatedAtUnix > 0 && del.IssuedAt > journalCreatedAtUnix) {
+				continue
+			}
+			if rev.IsMemberPubKeyRevoked(mp) {
+				continue
+			}
+			allowedMemberPubs[mp] = true
+		}
+	}
+
+	guard := newNodeRevocationGuard(pin, snap, memberUID, selfRaw32, true)
+	allowedNodePubs := make(map[[penlock.PubKeySize]byte]bool)
+	if pin != nil {
+		for k, b64 := range pin.DeviceAttestations {
+			raw, derr := base64.StdEncoding.DecodeString(b64)
+			if derr != nil {
+				continue
+			}
+			att, aerr := penlock.DecodeDeviceAttestation(raw)
+			if aerr != nil || att.MemberID != memberUID || att.Kind != penlock.KindPersonal || len(att.NodePubKey) != penlock.PubKeySize {
+				continue
+			}
+			var nk [penlock.PubKeySize]byte
+			copy(nk[:], att.NodePubKey)
+			if rev.IsNodePubKeyRevoked(nk) {
+				continue
+			}
+			isDelegatedEntry := !strings.HasPrefix(k, "direct:") || len(att.Delegation) > 0
+			if guard.isExcluded(nk, isDelegatedEntry) {
+				continue
+			}
+			allowedNodePubs[nk] = true
+		}
+	}
+
+	for _, tgt := range remaining {
+		switch tgt.TargetType {
+		case penlock.RevTargetMemberPubKey:
+			if len(tgt.PubKey) != penlock.PubKeySize {
+				return errors.New("pending relink journal contains unauthorized or foreign revocation target")
+			}
+			var mp [penlock.PubKeySize]byte
+			copy(mp[:], tgt.PubKey)
+			if !allowedMemberPubs[mp] {
+				return errors.New("pending relink journal contains unauthorized or foreign revocation target")
+			}
+		case penlock.RevTargetNodePubKey:
+			if len(tgt.PubKey) != penlock.PubKeySize {
+				return errors.New("pending relink journal contains unauthorized or foreign revocation target")
+			}
+			var nk [penlock.PubKeySize]byte
+			copy(nk[:], tgt.PubKey)
+			if !allowedNodePubs[nk] {
+				return errors.New("pending relink journal contains unauthorized or foreign revocation target")
+			}
+		default:
+			return errors.New("pending relink journal contains unauthorized or foreign revocation target")
+		}
+	}
+	return nil
 }
 
 func hasLocalOrActiveRevLogGap(snap verify.AuthoritySnapshot, rev verify.RevocationState, localKeyID [penlock.PubKeySize]byte) bool {
@@ -4876,12 +5251,23 @@ func (a *Agent) executePlanPenLockRelink(
 		return nil, http.StatusForbidden, errors.New("cannot relink your own active Owner member from this device")
 	}
 
-	// M-4: Check an existing pending_penlock_relink.json BEFORE rejecting
-	// permanently revoked members so an interrupted relink for a remotely
-	// kicked member can still be resumed to clear remaining revocations and
-	// remove the journal without deadlocking future relinks.
+	// M-4 / Should-Fix #3: Check an existing pending_penlock_relink.json BEFORE
+	// rejecting permanently revoked members so an interrupted relink for a
+	// remotely kicked member can still be resumed to clear remaining revocations
+	// and remove the journal without deadlocking future relinks; auto-scrub any
+	// expired or revoked seed-bearing token on disk.
 	if a.Dir != "" {
+		a.relinkMu.Lock()
 		journal, jerr := penlockrt.LoadPendingPenLockRelink(a.Dir)
+		if jerr == nil && journal != nil && journal.PenZone == a.Cfg.Zone &&
+			strings.EqualFold(journal.Handle, handle) && journal.MemberID == memberUID && journal.Token != "" {
+			if rev.IsMemberPermanentlyRevoked(journal.MemberID) ||
+				(journal.ExpiresAtUnix > 0 && a.now().Unix() >= journal.ExpiresAtUnix) {
+				journal.Token = ""
+				_ = penlockrt.SavePendingPenLockRelink(a.Dir, journal)
+			}
+		}
+		a.relinkMu.Unlock()
 		if jerr != nil {
 			return nil, http.StatusConflict, fmt.Errorf("unreadable pending Pen Lock relink journal (inspect %s): %w", penlockrt.PendingPenLockRelinkFilename, jerr)
 		}
@@ -4911,7 +5297,7 @@ func (a *Agent) executePlanPenLockRelink(
 		return nil, http.StatusConflict, errors.New("cannot relink a permanently revoked member")
 	}
 
-	planData, err := buildRelinkPlanLocked(a.Cfg.Zone, pin, snap, rev, memberUID, a.now().Unix())
+	planData, err := buildRelinkPlanLocked(a.Cfg.Zone, pin, snap, rev, memberUID, selfRaw32, a.now().Unix())
 	if err != nil {
 		return nil, http.StatusConflict, err
 	}
@@ -4932,14 +5318,60 @@ func (a *Agent) executePlanPenLockRelink(
 		sites[i] = s.dto
 	}
 	return &PenLockRelinkPlanDTO{
-		PenZone:             a.Cfg.Zone,
-		Handle:              handle,
-		MemberID:            memberUID,
-		Servers:             servers,
-		Sites:               sites,
-		LostPersonalDevices: planData.lostPersonalDevices,
-		OldMemberPubKeys:    planData.oldMemberPubKeys,
+		PenZone:               a.Cfg.Zone,
+		Handle:                handle,
+		MemberID:              memberUID,
+		Servers:               servers,
+		Sites:                 sites,
+		LostPersonalDevices:   planData.lostPersonalDevices,
+		OldMemberPubKeys:      planData.oldMemberPubKeys,
+		RevocationTargetsHash: planData.revocationTargetsHash(),
 	}, http.StatusOK, nil
+}
+
+func (a *Agent) rpcPenLockAckRelinkToken(w http.ResponseWriter, r *http.Request) {
+	var req PenLockHandleReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	status, err := a.executeAckRelinkToken(req.Handle)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *Agent) executeAckRelinkToken(rawHandle string) (int, error) {
+	handle := strings.ToLower(strings.TrimSpace(rawHandle))
+	if err := penlock.ValidateHandle(handle); err != nil {
+		return http.StatusBadRequest, err
+	}
+	a.relinkMu.Lock()
+	defer a.relinkMu.Unlock()
+	if a.Dir == "" {
+		return http.StatusOK, nil
+	}
+	journal, err := penlockrt.LoadPendingPenLockRelink(a.Dir)
+	if err != nil {
+		return http.StatusConflict, fmt.Errorf("unreadable pending Pen Lock relink journal (inspect %s): %w", penlockrt.PendingPenLockRelinkFilename, err)
+	}
+	if journal == nil {
+		return http.StatusOK, nil
+	}
+	if journal.PenZone != a.Cfg.Zone {
+		return http.StatusConflict, fmt.Errorf("pending relink journal zone %q does not match %q", journal.PenZone, a.Cfg.Zone)
+	}
+	if !strings.EqualFold(journal.Handle, handle) {
+		return http.StatusConflict, fmt.Errorf("pending relink journal belongs to %q, not %q", journal.Handle, handle)
+	}
+	if journal.Token != "" {
+		journal.Token = ""
+		if serr := penlockrt.SavePendingPenLockRelink(a.Dir, journal); serr != nil {
+			return http.StatusInternalServerError, fmt.Errorf("scrub token from %s: %w", penlockrt.PendingPenLockRelinkFilename, serr)
+		}
+	}
+	return http.StatusOK, nil
 }
 
 func (a *Agent) rpcPenLockRelink(w http.ResponseWriter, r *http.Request) {
@@ -4993,7 +5425,7 @@ func (a *Agent) executePenLockRelink(
 	hc *http.Client,
 	req PenLockRelinkReq,
 ) (*PenLockRelinkResp, int, error) {
-	return a.executePenLockRelinkWithDeps(ctx, lc, statusFn, dialWG, hc, req, a.appendAndDistributeRevocationWithClients, penlockrt.SavePendingPenLockRelink)
+	return a.executePenLockRelinkWithDeps(ctx, lc, statusFn, dialWG, hc, req, a.appendAndDistributeRevocationWithClients, penlockrt.SavePendingPenLockRelink, penlockrt.RemovePendingPenLockRelink)
 }
 
 func (a *Agent) executePenLockRelinkWithRevoker(
@@ -5005,7 +5437,7 @@ func (a *Agent) executePenLockRelinkWithRevoker(
 	req PenLockRelinkReq,
 	revokeChunk relinkRevokeChunkFn,
 ) (*PenLockRelinkResp, int, error) {
-	return a.executePenLockRelinkWithDeps(ctx, lc, statusFn, dialWG, hc, req, revokeChunk, penlockrt.SavePendingPenLockRelink)
+	return a.executePenLockRelinkWithDeps(ctx, lc, statusFn, dialWG, hc, req, revokeChunk, penlockrt.SavePendingPenLockRelink, penlockrt.RemovePendingPenLockRelink)
 }
 
 func (a *Agent) executePenLockRelinkWithDeps(
@@ -5017,6 +5449,7 @@ func (a *Agent) executePenLockRelinkWithDeps(
 	req PenLockRelinkReq,
 	revokeChunk relinkRevokeChunkFn,
 	saveJournal func(string, *penlockrt.PendingPenLockRelink) error,
+	removeJournal func(string) error,
 ) (*PenLockRelinkResp, int, error) {
 	// L-4: Serialize relink operations so concurrent IPC calls cannot
 	// double-mint tokens or race on pending_penlock_relink.json.
@@ -5028,6 +5461,9 @@ func (a *Agent) executePenLockRelinkWithDeps(
 	}
 	if saveJournal == nil {
 		saveJournal = penlockrt.SavePendingPenLockRelink
+	}
+	if removeJournal == nil {
+		removeJournal = penlockrt.RemovePendingPenLockRelink
 	}
 	handle := strings.ToLower(strings.TrimSpace(req.Handle))
 	if err := penlock.ValidateHandle(handle); err != nil {
@@ -5097,6 +5533,13 @@ func (a *Agent) executePenLockRelinkWithDeps(
 			if !req.Resume && !req.Confirmed {
 				return nil, http.StatusBadRequest, errors.New("explicit confirmation or resume flag required")
 			}
+			// Should-Fix #3: Auto-scrub expired or revoked seed-bearing tokens
+			// from pending_penlock_relink.json on disk immediately.
+			if existing.Token != "" && (rev.IsMemberPermanentlyRevoked(existing.MemberID) ||
+				(existing.ExpiresAtUnix > 0 && a.now().Unix() >= existing.ExpiresAtUnix)) {
+				existing.Token = ""
+				_ = saveJournal(a.Dir, existing)
+			}
 			// H-2: Refuse resuming Step 4 while revlog has an unresolved gap,
 			// preserving pending_penlock_relink.json intact on disk.
 			if hasLocalOrActiveRevLogGap(snap, rev, localKeyID) {
@@ -5118,9 +5561,10 @@ func (a *Agent) executePenLockRelinkWithDeps(
 		if hasLocalOrActiveRevLogGap(snap, rev, localKeyID) {
 			return nil, http.StatusServiceUnavailable, errors.New("revocation log has an unresolved gap; sync with pen peers before relinking")
 		}
-		// Spec §155: Require explicit confirmation bound to the exact sorted
-		// server pubkeys and (fqdn, server_node_pubkey_hex, next_site_seq) tuples
-		// displayed in plan-relink (M-2).
+		// Spec §155 / Must-Fix #1 / M-2 / Low #4: Require explicit confirmation
+		// bound to the exact sorted servers (with agent-side VerifiedSAS check),
+		// (fqdn, server_node_pubkey_hex, next_site_seq) site tuples, and
+		// canonical RevocationTargetsHash displayed in plan-relink.
 		if !req.Confirmed {
 			return nil, http.StatusBadRequest, errors.New("explicit confirmation required")
 		}
@@ -5128,7 +5572,7 @@ func (a *Agent) executePenLockRelinkWithDeps(
 			return nil, http.StatusInternalServerError, errors.New("mesh HTTP client unavailable")
 		}
 		nowUnix := a.now().Unix()
-		planData, perr := buildRelinkPlanLocked(a.Cfg.Zone, pin, snap, rev, memberUID, nowUnix)
+		planData, perr := buildRelinkPlanLocked(a.Cfg.Zone, pin, snap, rev, memberUID, selfRaw32, nowUnix)
 		if perr != nil {
 			return nil, http.StatusConflict, perr
 		}
@@ -5141,10 +5585,31 @@ func (a *Agent) executePenLockRelinkWithDeps(
 		}
 		wantServers := planData.sortedServerPubKeysHex()
 		wantSites := planData.sortedConfirmedSites()
-		gotServers := normalizeAndSortHexList(req.ConfirmedServerPubKeys)
+		gotServers := normalizeAndSortConfirmedServers(req.ConfirmedServers)
+		var gotServerHexes []string
+		if len(gotServers) > 0 {
+			gotServerHexes = make([]string, len(gotServers))
+			for i, s := range gotServers {
+				gotServerHexes[i] = s.NodePubKeyHex
+			}
+		}
 		gotSites := normalizeAndSortConfirmedSites(req.ConfirmedSites)
-		if !slices.Equal(gotServers, wantServers) || !slices.Equal(gotSites, wantSites) {
+		if !slices.Equal(gotServerHexes, wantServers) || !slices.Equal(gotSites, wantSites) {
 			return nil, http.StatusConflict, errors.New("relink server/site roster changed since confirmation; re-plan and verify SAS fingerprints")
+		}
+		// Must-Fix #1b: Verify canonical SHA-256 commitment over revTargets.
+		wantRevHash := planData.revocationTargetsHash()
+		gotRevHash := strings.ToLower(strings.TrimSpace(req.ConfirmedRevocationTargetsHash))
+		if len(gotRevHash) != len(wantRevHash) || subtle.ConstantTimeCompare([]byte(gotRevHash), []byte(wantRevHash)) != 1 {
+			return nil, http.StatusConflict, errors.New("relink revocation target set changed since confirmation; re-plan and verify")
+		}
+		// Low #4: Verify each surviving server's 6-digit SAS inside the agent
+		// in constant time so a local IPC caller cannot bypass SAS checks.
+		for i, srv := range planData.servers {
+			gotSAS, sasOK := normalizeNumericSAS(gotServers[i].VerifiedSAS)
+			if !sasOK || subtle.ConstantTimeCompare([]byte(gotSAS), []byte(srv.dto.SASNumeric)) != 1 {
+				return nil, http.StatusBadRequest, errors.New("verified server SAS does not match surviving server")
+			}
 		}
 
 		// Step 1 (H-3 / Gate 8b / I-111 / M-3): Re-sign surviving verified servers
@@ -5351,16 +5816,17 @@ func (a *Agent) executePenLockRelinkWithDeps(
 		}
 
 		journal = &penlockrt.PendingPenLockRelink{
-			PenZone:           a.Cfg.Zone,
-			Handle:            handle,
-			MemberID:          memberUID,
-			Token:             tokenStr,
-			ExpiresAtUnix:     bundleExp,
-			ResignedServers:   resignedSrvs,
-			ResignedSites:     resignedSites,
-			RevokedOldPubKeys: 0,
-			PendingTargets:    planData.revTargets,
-			CreatedAtUnix:     nowUnix,
+			PenZone:            a.Cfg.Zone,
+			Handle:             handle,
+			MemberID:           memberUID,
+			Token:              tokenStr,
+			NewMemberPubKeyHex: hex.EncodeToString(memberPub),
+			ExpiresAtUnix:      bundleExp,
+			ResignedServers:    resignedSrvs,
+			ResignedSites:      resignedSites,
+			RevokedOldPubKeys:  0,
+			PendingTargets:     planData.revTargets,
+			CreatedAtUnix:      nowUnix,
 		}
 		// L2 / M-6: Persist pending_penlock_relink.json BEFORE chunk 0 of Step 4
 		// so any crash or revocation failure preserves the minted token and
@@ -5376,17 +5842,27 @@ func (a *Agent) executePenLockRelinkWithDeps(
 		}
 	}
 
-	// Step 4 (H-3 / L2 / M-6): ONLY AFTER Steps 1-3 succeed (or on idempotent resume),
-	// append & distribute RevocationEntry chunks revoking old member_pubkey(s)
-	// and lost personal node_pubkey(s). Filter against live RevocationState so
-	// resume is 100% idempotent, and ALWAYS return HTTP 200 with journal.Token
-	// (unless the member has since been permanently kicked, M-4) even if a chunk
-	// fails so the minted token is never lost.
-	_, _, curRev, snapErr := a.PenLockMgr.Snapshots()
+	// Step 4 (H-3 / L2 / M-6 / Should-Fix #2 / Should-Fix #3): ONLY AFTER
+	// Steps 1-3 succeed (or on idempotent resume), append & distribute
+	// RevocationEntry chunks revoking old member_pubkey(s) and lost personal
+	// node_pubkey(s). Filter against live RevocationState so resume is 100%
+	// idempotent, re-validate every remaining target on Resume against PinState
+	// before revoking, and ALWAYS return HTTP 200 with journal.Token (unless
+	// the member has since been permanently kicked or the token expired/was
+	// scrubbed) even if a chunk or journal removal fails so the minted token is
+	// never lost.
+	curPin, curSnap, curRev, snapErr := a.PenLockMgr.Snapshots()
 	if snapErr != nil {
+		curPin = pin
+		curSnap = snap
 		curRev = rev
 	}
 	remaining := filterUnrevokedTargets(curRev, journal.PendingTargets)
+	if resumed {
+		if verr := validateRelinkResumeTargets(curPin, curSnap, curRev, journal.MemberID, selfRaw32, journal.CreatedAtUnix, journal.NewMemberPubKeyHex, remaining); verr != nil {
+			return nil, http.StatusConflict, verr
+		}
+	}
 	if skipped := len(journal.PendingTargets) - len(remaining); skipped > 0 {
 		journal.RevokedOldPubKeys += skipped
 		journal.PendingTargets = remaining
@@ -5402,13 +5878,12 @@ func (a *Agent) executePenLockRelinkWithDeps(
 		}
 	}
 
-	const relinkRevocationChunkSize = 128
 	var (
 		revErrStr   string
 		revSyncWarn string
 	)
 	for len(remaining) > 0 {
-		chunkEnd := min(relinkRevocationChunkSize, len(remaining))
+		chunkEnd := min(revocationEntryChunkSize, len(remaining))
 		chunk := remaining[:chunkEnd]
 		_, _, succ, controlSynced, rerr := revokeChunk(ctx, edPriv, localKeyID, chunk, statusFn, dialWG, hc)
 		if rerr != nil {
@@ -5454,18 +5929,20 @@ func (a *Agent) executePenLockRelinkWithDeps(
 			}
 		}
 	}
-	if len(remaining) == 0 && a.Dir != "" {
-		penlockrt.RemovePendingPenLockRelink(a.Dir)
-		journalSaved = false
+	if len(remaining) == 0 && a.Dir != "" && (resumed || journalSaved) {
+		if rmErr := removeJournal(a.Dir); rmErr != nil {
+			journalSaved = true
+			revErrStr = fmt.Sprintf("completed revocations but failed to remove %s: %v", penlockrt.PendingPenLockRelinkFilename, rmErr)
+		} else {
+			journalSaved = false
+		}
 	}
 
 	memberRevoked := curRev.IsMemberPermanentlyRevoked(journal.MemberID)
+	tokenExpired := !memberRevoked && journal.ExpiresAtUnix > 0 && a.now().Unix() >= journal.ExpiresAtUnix
 	outToken := journal.Token
-	tokenExpired := false
-	if memberRevoked {
+	if memberRevoked || tokenExpired {
 		outToken = ""
-	} else if journal.ExpiresAtUnix > 0 && a.now().Unix() >= journal.ExpiresAtUnix {
-		tokenExpired = true
 	}
 
 	return &PenLockRelinkResp{

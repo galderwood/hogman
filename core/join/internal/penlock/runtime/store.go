@@ -778,16 +778,17 @@ func RemovePendingPenLockInit(dir string) {
 // (0600) immediately after Step 3 mints the re-link token and BEFORE Step 4
 // appends revocations for old member pubkeys and lost personal devices (L2).
 type PendingPenLockRelink struct {
-	PenZone           string                     `json:"pen_zone"`
-	Handle            string                     `json:"handle"`
-	MemberID          string                     `json:"member_id"`
-	Token             string                     `json:"token"`
-	ExpiresAtUnix     int64                      `json:"expires_at_unix"`
-	ResignedServers   []string                   `json:"resigned_servers,omitempty"`
-	ResignedSites     []string                   `json:"resigned_sites,omitempty"`
-	RevokedOldPubKeys int                        `json:"revoked_old_pubkeys"`
-	PendingTargets    []penlock.RevocationTarget `json:"pending_targets,omitempty"`
-	CreatedAtUnix     int64                      `json:"created_at_unix"`
+	PenZone            string                     `json:"pen_zone"`
+	Handle             string                     `json:"handle"`
+	MemberID           string                     `json:"member_id"`
+	Token              string                     `json:"token,omitempty"`
+	NewMemberPubKeyHex string                     `json:"new_member_pubkey_hex"`
+	ExpiresAtUnix      int64                      `json:"expires_at_unix"`
+	ResignedServers    []string                   `json:"resigned_servers,omitempty"`
+	ResignedSites      []string                   `json:"resigned_sites,omitempty"`
+	RevokedOldPubKeys  int                        `json:"revoked_old_pubkeys"`
+	PendingTargets     []penlock.RevocationTarget `json:"pending_targets,omitempty"`
+	CreatedAtUnix      int64                      `json:"created_at_unix"`
 }
 
 // Validate checks all required fields and revocation targets of PendingPenLockRelink.
@@ -804,8 +805,9 @@ func (p *PendingPenLockRelink) Validate() error {
 	if err := penlock.ValidateUUIDv7(p.MemberID); err != nil {
 		return fmt.Errorf("penlock/runtime: pending relink member_id: %w", err)
 	}
-	if strings.TrimSpace(p.Token) == "" {
-		return errors.New("penlock/runtime: pending relink missing token")
+	b, err := hex.DecodeString(p.NewMemberPubKeyHex)
+	if err != nil || len(b) != penlock.PubKeySize || strings.ToLower(p.NewMemberPubKeyHex) != p.NewMemberPubKeyHex {
+		return errors.New("penlock/runtime: pending relink invalid new_member_pubkey_hex")
 	}
 	if p.ExpiresAtUnix < 0 {
 		return errors.New("penlock/runtime: pending relink negative expires_at_unix")
@@ -932,10 +934,17 @@ func HasPendingPenLockRelink(dir string) (bool, error) {
 
 // RemovePendingPenLockRelink deletes pending_penlock_relink.json once Step 4
 // revocations have completed (or during explicit user leave / re-enrollment).
-func RemovePendingPenLockRelink(dir string) {
-	if strings.TrimSpace(dir) != "" {
-		_ = os.Remove(filepath.Join(dir, PendingPenLockRelinkFilename))
+// Returns nil when dir is empty or the file does not exist; surfaces real
+// filesystem removal errors to the caller.
+func RemovePendingPenLockRelink(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return nil
 	}
+	err := os.Remove(filepath.Join(dir, PendingPenLockRelinkFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // SaveMemberPrivateKey validates priv and writes it atomically (0600) to

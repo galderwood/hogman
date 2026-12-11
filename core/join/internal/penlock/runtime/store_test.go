@@ -489,15 +489,17 @@ func TestPendingPenLockRelinkJournalAndWipeL2(t *testing.T) {
 
 	pub1 := makeTestHashSlice(0x71)
 	pub2 := makeTestHashSlice(0x72)
+	newPubHex := hex.EncodeToString(makeTestHashSlice(0x73))
 	j := &PendingPenLockRelink{
-		PenZone:           "demo.example.net",
-		Handle:            "alice",
-		MemberID:          mustUUIDv7(t),
-		Token:             "demo/ABCD-EFGH.payloadtoken",
-		ExpiresAtUnix:     1_760_003_600,
-		ResignedServers:   []string{"app-box (SAS 123-456)"},
-		ResignedSites:     []string{"notes.alice.demo.example.net"},
-		RevokedOldPubKeys: 1,
+		PenZone:            "demo.example.net",
+		Handle:             "alice",
+		MemberID:           mustUUIDv7(t),
+		Token:              "demo/ABCD-EFGH.payloadtoken",
+		NewMemberPubKeyHex: newPubHex,
+		ExpiresAtUnix:      1_760_003_600,
+		ResignedServers:    []string{"app-box (SAS 123-456)"},
+		ResignedSites:      []string{"notes.alice.demo.example.net"},
+		RevokedOldPubKeys:  1,
 		PendingTargets: []penlock.RevocationTarget{
 			{TargetType: penlock.RevTargetMemberPubKey, PubKey: pub1},
 			{TargetType: penlock.RevTargetNodePubKey, PubKey: pub2},
@@ -555,7 +557,34 @@ func TestPendingPenLockRelinkJournalAndWipeL2(t *testing.T) {
 	if _, err := LoadPendingPenLockRelink(dir); err == nil {
 		t.Fatal("oversized pending_penlock_relink.json MUST fail closed")
 	}
-	RemovePendingPenLockRelink(dir)
+	if err := RemovePendingPenLockRelink(dir); err != nil {
+		t.Fatalf("RemovePendingPenLockRelink: %v", err)
+	}
+	// Removing an absent file returns nil.
+	if err := RemovePendingPenLockRelink(dir); err != nil {
+		t.Fatalf("RemovePendingPenLockRelink(absent): %v", err)
+	}
+
+	// Scrubbed journal (Token == "") MUST remain valid and omit token from disk JSON.
+	scrubbed := *j
+	scrubbed.Token = ""
+	if err := SavePendingPenLockRelink(dir, &scrubbed); err != nil {
+		t.Fatalf("SavePendingPenLockRelink(scrubbed): %v", err)
+	}
+	rawDisk, err := os.ReadFile(relinkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(rawDisk, []byte(`"token"`)) || bytes.Contains(rawDisk, []byte(j.Token)) {
+		t.Fatalf("scrubbed pending_penlock_relink.json must not contain token field/value: %s", string(rawDisk))
+	}
+	loadedScrubbed, err := LoadPendingPenLockRelink(dir)
+	if err != nil || loadedScrubbed == nil || loadedScrubbed.Token != "" || len(loadedScrubbed.PendingTargets) != 2 {
+		t.Fatalf("LoadPendingPenLockRelink(scrubbed) = (%+v, %v)", loadedScrubbed, err)
+	}
+	if err := RemovePendingPenLockRelink(dir); err != nil {
+		t.Fatalf("RemovePendingPenLockRelink(scrubbed): %v", err)
+	}
 
 	// L-1: Symlinked pending_penlock_relink.json MUST be refused by both Load and Has.
 	outsideDir := t.TempDir()
@@ -569,6 +598,17 @@ func TestPendingPenLockRelinkJournalAndWipeL2(t *testing.T) {
 		if _, err := HasPendingPenLockRelink(dir); err == nil {
 			t.Fatal("L-1: symlinked pending_penlock_relink.json MUST fail closed in HasPendingPenLockRelink")
 		}
-		RemovePendingPenLockRelink(dir)
+		if err := RemovePendingPenLockRelink(dir); err != nil {
+			t.Fatalf("RemovePendingPenLockRelink(symlink): %v", err)
+		}
 	}
+
+	// Should-Fix #3: RemovePendingPenLockRelink MUST surface real removal errors (e.g., non-empty directory).
+	if err := os.MkdirAll(filepath.Join(relinkPath, "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemovePendingPenLockRelink(dir); err == nil {
+		t.Fatal("RemovePendingPenLockRelink must return an error when removal fails")
+	}
+	_ = os.RemoveAll(relinkPath)
 }

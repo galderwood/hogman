@@ -2802,8 +2802,9 @@ func TestAdversarialPendingPenLockJoinAndNonURLInviteTokens(t *testing.T) {
 		}
 		var relResp agent.PenLockRelinkResp
 		if err := agent.CallPenLockRPC(ctx, ownerDir, ownerCfg, http.MethodPost, "/pen-lock/relink", agent.PenLockRelinkReq{
-			Handle:    "carol",
-			Confirmed: true,
+			Handle:                         "carol",
+			Confirmed:                      true,
+			ConfirmedRevocationTargetsHash: carolPlan.RevocationTargetsHash,
 		}, &relResp); err != nil {
 			t.Fatalf("CallPenLockRPC(/pen-lock/relink): %v", err)
 		}
@@ -5277,14 +5278,18 @@ func TestAdversarialDemoteRelinkAndSASApprovalIPC(t *testing.T) {
 		}
 		var relResp agent.PenLockRelinkResp
 		if err := agent.CallPenLockRPC(ctx, ownerDir, ownerCfg, http.MethodPost, "/pen-lock/relink", agent.PenLockRelinkReq{
-			Handle:                 "bob",
-			Confirmed:              true,
-			ConfirmedServerPubKeys: []string{bobPlan.Servers[0].NodePubKeyHex},
+			Handle:    "bob",
+			Confirmed: true,
+			ConfirmedServers: []agent.PenLockRelinkConfirmedServer{{
+				NodePubKeyHex: bobPlan.Servers[0].NodePubKeyHex,
+				VerifiedSAS:   bobPlan.Servers[0].SASNumeric,
+			}},
 			ConfirmedSites: []agent.PenLockRelinkConfirmedSite{{
 				FQDN:                bobPlan.Sites[0].FQDN,
 				ServerNodePubKeyHex: bobPlan.Sites[0].ServerNodePubKeyHex,
 				NextSiteSeq:         bobPlan.Sites[0].NextSiteSeq,
 			}},
+			ConfirmedRevocationTargetsHash: bobPlan.RevocationTargetsHash,
 		}, &relResp); err != nil {
 			t.Fatalf("POST /pen-lock/relink bob: %v", err)
 		}

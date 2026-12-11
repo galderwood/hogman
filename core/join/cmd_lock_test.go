@@ -28,6 +28,7 @@ type fakeLockService struct {
 	removeKeyFn           func(ctx context.Context, pen, keyID, reason string, opts LockRemoveKeyOpts) (*LockRemoveKeyResult, error)
 	planRelinkFn          func(ctx context.Context, pen, handle string) (*LockRelinkPlan, error)
 	relinkFn              func(ctx context.Context, pen, handle string, opts LockRelinkOpts) (*LockRelinkResult, error)
+	ackRelinkTokenFn      func(ctx context.Context, pen, handle string) error
 	resetClockFn          func(ctx context.Context, pen string, confirmed bool) error
 	planReviveFn          func(ctx context.Context, pen string) (*LockRevivePlan, error)
 	reviveFn              func(ctx context.Context, pen string, confirmed bool) (*LockReviveResult, error)
@@ -77,6 +78,12 @@ func (f *fakeLockService) PlanRelink(ctx context.Context, pen, handle string) (*
 }
 func (f *fakeLockService) Relink(ctx context.Context, pen, handle string, opts LockRelinkOpts) (*LockRelinkResult, error) {
 	return f.relinkFn(ctx, pen, handle, opts)
+}
+func (f *fakeLockService) AckRelinkToken(ctx context.Context, pen, handle string) error {
+	if f.ackRelinkTokenFn != nil {
+		return f.ackRelinkTokenFn(ctx, pen, handle)
+	}
+	return nil
 }
 func (f *fakeLockService) ResetClockWatermark(ctx context.Context, pen string, confirmed bool) error {
 	return f.resetClockFn(ctx, pen, confirmed)
@@ -918,8 +925,9 @@ func TestLockRelinkResetClockAndRevive(t *testing.T) {
 				NextSiteSeq:         3,
 				SiteSASDisplay:      siteSAS.String(),
 			}},
-			LostPersonalDevices: []string{"alice-phone (nodekey:deadbeef)"},
-			OldMemberPubKeys:    1,
+			LostPersonalDevices:   []string{"alice-phone (nodekey:deadbeef)"},
+			OldMemberPubKeys:      1,
+			RevocationTargetsHash: strings.Repeat("a1", 32),
 		}
 
 		// 1. Non-TTY with --yes alone MUST fail closed without calling Relink!
@@ -936,8 +944,8 @@ func TestLockRelinkResetClockAndRevive(t *testing.T) {
 			if rc := runCLI([]string{"lock", "relink", "alice", "--yes"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc}); rc != 1 || !strings.Contains(errOut.String(), "--server-sas") {
 				t.Fatalf("non-TTY --yes alone: rc=%d err=%q", rc, errOut.String())
 			}
-			// Full untruncated nodekey + SAS + site must have been printed before refusing (D-56).
-			for _, want := range []string{"nodekey:" + srv1Hex, srv1SAS.String(), siteFQDN, "2 -> 3", "owner_override: false", siteSAS.String()} {
+			// Full untruncated nodekey + SAS + site + self-reported label note + revocation hash must be printed before refusing (D-56 / Must-Fix #1).
+			for _, want := range []string{"nodekey:" + srv1Hex, srv1SAS.String(), siteFQDN, "2 -> 3", "owner_override: false", siteSAS.String(), "labels are self-reported", basePlan.RevocationTargetsHash} {
 				if !strings.Contains(out.String(), want) {
 					t.Errorf("relink plan output missing %q:\n%s", want, out.String())
 				}
@@ -982,9 +990,11 @@ func TestLockRelinkResetClockAndRevive(t *testing.T) {
 			}
 			uNoTTY := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
 			rc := runCLI([]string{"lock", "relink", "alice", "--server-sas", srv1SAS.Numeric, "--confirm-relink"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc})
-			if rc != 0 || !gotOpts.Confirmed || len(gotOpts.ConfirmedServerPubKeys) != 1 || gotOpts.ConfirmedServerPubKeys[0] != srv1Hex ||
+			if rc != 0 || !gotOpts.Confirmed ||
+				len(gotOpts.ConfirmedServers) != 1 || gotOpts.ConfirmedServers[0].NodePubKeyHex != srv1Hex || gotOpts.ConfirmedServers[0].VerifiedSAS != srv1SAS.Numeric ||
 				len(gotOpts.ConfirmedSites) != 1 || gotOpts.ConfirmedSites[0].FQDN != siteFQDN ||
-				gotOpts.ConfirmedSites[0].ServerNodePubKeyHex != srv1Hex || gotOpts.ConfirmedSites[0].NextSiteSeq != 3 {
+				gotOpts.ConfirmedSites[0].ServerNodePubKeyHex != srv1Hex || gotOpts.ConfirmedSites[0].NextSiteSeq != 3 ||
+				gotOpts.ConfirmedRevocationTargetsHash != basePlan.RevocationTargetsHash {
 				t.Fatalf("non-TTY confirmed relink: rc=%d opts=%+v err=%q", rc, gotOpts, errOut.String())
 			}
 			for _, want := range []string{"owner_override: false", "pi-box", siteFQDN, seedToken, "Do NOT open it in a browser"} {
@@ -1039,10 +1049,11 @@ func TestLockRelinkResetClockAndRevive(t *testing.T) {
 			}
 		}
 
-		// 4. L2 partial revocation failure with JournalSaved=true prints res.Token FIRST,
-		// prints warning + --resume command, AND returns non-zero!
+		// 4. L2 / Should-Fix #3: Partial revocation failure with JournalSaved=true prints res.Token FIRST,
+		// calls AckRelinkToken to scrub the seed from disk, prints warning + --resume command, AND returns non-zero!
 		{
 			var out, errOut bytes.Buffer
+			ackCalled := false
 			svc := &fakeLockService{
 				planRelinkFn: func(context.Context, string, string) (*LockRelinkPlan, error) { return basePlan, nil },
 				relinkFn: func(_ context.Context, _, handle string, _ LockRelinkOpts) (*LockRelinkResult, error) {
@@ -1059,16 +1070,47 @@ func TestLockRelinkResetClockAndRevive(t *testing.T) {
 						Token:              seedToken,
 					}, nil
 				},
+				ackRelinkTokenFn: func(_ context.Context, _, handle string) error {
+					if handle != "alice" {
+						t.Errorf("unexpected ack handle %q", handle)
+					}
+					ackCalled = true
+					return nil
+				},
 			}
 			uNoTTY := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
 			rc := runCLI([]string{"lock", "relink", "alice", "--server-sas", srv1SAS.Numeric, "--confirm-relink"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc})
-			if rc != 1 {
-				t.Fatalf("L2 partial failure rc=%d, want 1", rc)
+			if rc != 1 || !ackCalled {
+				t.Fatalf("L2 partial failure rc=%d ackCalled=%v, want rc=1 ackCalled=true", rc, ackCalled)
 			}
 			tokIdx := strings.Index(out.String(), seedToken)
 			warnIdx := strings.Index(out.String(), "hogman lock relink alice --resume")
 			if tokIdx < 0 || warnIdx < 0 || tokIdx > warnIdx || !strings.Contains(out.String(), "revlog append failed") {
 				t.Fatalf("L2 partial failure MUST print token BEFORE warning with exact error and --resume:\nout=%s\nerr=%s", out.String(), errOut.String())
+			}
+		}
+
+		// 4a. Should-Fix #3: Resuming after token was already displayed & scrubbed (Resumed=true, Token="")
+		// succeeds cleanly and reports Step 4 revocation completion!
+		{
+			var out, errOut bytes.Buffer
+			svc := &fakeLockService{
+				relinkFn: func(_ context.Context, _, handle string, opts LockRelinkOpts) (*LockRelinkResult, error) {
+					return &LockRelinkResult{
+						PenZone:           "bobo.pens.example.com",
+						Handle:            handle,
+						ResignedServers:   []string{"pi-box"},
+						ResignedSites:     []string{siteFQDN},
+						OwnerOverride:     false,
+						RevokedOldPubKeys: 2,
+						Resumed:           true,
+						Token:             "",
+					}, nil
+				},
+			}
+			uNoTTY := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+			if rc := runCLI([]string{"lock", "relink", "alice", "--resume"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc}); rc != 0 || !strings.Contains(out.String(), "already displayed & scrubbed") {
+				t.Fatalf("resumed scrubbed token failed: rc=%d out=%q err=%q", rc, out.String(), errOut.String())
 			}
 		}
 
@@ -1106,7 +1148,7 @@ func TestLockRelinkResetClockAndRevive(t *testing.T) {
 			}
 		}
 
-		// 4c. L-3: Resumed expired token prints prominent expiration warning instead of send instructions!
+		// 4c. L-3 / Should-Fix #3: Resumed expired token (scrubbed Token="") prints prominent expiration warning!
 		{
 			var out, errOut bytes.Buffer
 			svc := &fakeLockService{
@@ -1118,7 +1160,7 @@ func TestLockRelinkResetClockAndRevive(t *testing.T) {
 						RevokedOldPubKeys:     2,
 						Resumed:               true,
 						TokenExpired:          true,
-						Token:                 seedToken,
+						Token:                 "",
 						ExpiresAt:             time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 						RevocationSyncWarning: "persisted locally; re-sync later",
 					}, nil

@@ -177,6 +177,7 @@ type LockKickResult struct {
 	DirectPushSucceeded   int
 	ControlRelaySynced    bool
 	RegistrarKicked       bool
+	JournalCleanupWarning string
 	FailedDirectPushHosts []string
 }
 
@@ -281,9 +282,18 @@ type LockRelinkPlan struct {
 	Sites                      []LockRelinkSite
 	LostPersonalDevices        []string
 	OldMemberPubKeys           int
+	RevocationTargetsHash      string
 	ResumingPendingRevocations bool
 	PendingRevocations         int
 	MemberRevoked              bool
+}
+
+// LockRelinkConfirmedServer pairs a confirmed surviving server node pubkey with
+// its independently verified 6-digit SAS so the agent enforces SAS confirmation
+// directly on POST /pen-lock/relink (Low #4).
+type LockRelinkConfirmedServer struct {
+	NodePubKeyHex string
+	VerifiedSAS   string
 }
 
 // LockRelinkConfirmedSite binds relink confirmation strictly to the exact
@@ -295,12 +305,14 @@ type LockRelinkConfirmedSite struct {
 }
 
 // LockRelinkOpts carries explicit confirmation bound to the exact confirmed
-// server pubkeys and site tuples, or Resume for pending Step 4 revocations.
+// servers (with SAS), site tuples, and revocation targets hash, or Resume for
+// pending Step 4 revocations.
 type LockRelinkOpts struct {
-	Confirmed              bool
-	ConfirmedServerPubKeys []string
-	ConfirmedSites         []LockRelinkConfirmedSite
-	Resume                 bool
+	Confirmed                      bool
+	ConfirmedServers               []LockRelinkConfirmedServer
+	ConfirmedSites                 []LockRelinkConfirmedSite
+	ConfirmedRevocationTargetsHash string
+	Resume                         bool
 }
 
 // LockRelinkResult summarizes an I-111 zero-outage member re-link ceremony.
@@ -382,6 +394,7 @@ type lockService interface {
 	RemoveKey(ctx context.Context, pen, keyID, reason string, opts LockRemoveKeyOpts) (*LockRemoveKeyResult, error)
 	PlanRelink(ctx context.Context, pen, handle string) (*LockRelinkPlan, error)
 	Relink(ctx context.Context, pen, handle string, opts LockRelinkOpts) (*LockRelinkResult, error)
+	AckRelinkToken(ctx context.Context, pen, handle string) error
 	ResetClockWatermark(ctx context.Context, pen string, confirmed bool) error
 	PlanRevive(ctx context.Context, pen string) (*LockRevivePlan, error)
 	Revive(ctx context.Context, pen string, confirmed bool) (*LockReviveResult, error)
@@ -440,6 +453,9 @@ func (unconfiguredLockService) PlanRelink(context.Context, string, string) (*Loc
 }
 func (unconfiguredLockService) Relink(context.Context, string, string, LockRelinkOpts) (*LockRelinkResult, error) {
 	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) AckRelinkToken(context.Context, string, string) error {
+	return errLockRuntimePending()
 }
 func (unconfiguredLockService) ResetClockWatermark(context.Context, string, bool) error {
 	return errLockRuntimePending()
@@ -1009,6 +1025,9 @@ func (r *lockRunner) runKick(ctx context.Context, pen, rawHandle string, yes boo
 	} else {
 		r.ui.Say("⚠ WARNING: Registrar removal did not complete; Layer 2 revocation still blocks this member on synced hosts.")
 	}
+	if strings.TrimSpace(res.JournalCleanupWarning) != "" {
+		r.ui.Say("⚠ WARNING: %s", res.JournalCleanupWarning)
+	}
 	r.reportDirectWGPush(res.DirectPushAttempted, res.DirectPushSucceeded, res.FailedDirectPushHosts)
 	return nil
 }
@@ -1220,15 +1239,16 @@ func (r *lockRunner) runRemoveKey(ctx context.Context, pen, rawKeyID, rawReason,
 	return nil
 }
 
-func matchRelinkServerSAS(servers []LockRelinkServer, providedCanonical []string) error {
+func matchRelinkServerSAS(servers []LockRelinkServer, providedCanonical []string) ([]string, error) {
 	if len(providedCanonical) != len(servers) {
-		return errorf("expected %d --server-sas value(s) matching every surviving server, got %d", len(servers), len(providedCanonical))
+		return nil, errorf("expected %d --server-sas value(s) matching every surviving server, got %d", len(servers), len(providedCanonical))
 	}
 	used := make([]bool, len(providedCanonical))
-	for _, srv := range servers {
+	matchedPerServer := make([]string, len(servers))
+	for si, srv := range servers {
 		wantNumeric, err := normalizeSASDigits(srv.SASNumeric)
 		if err != nil {
-			return errorf("surviving server %s is missing a valid SAS fingerprint", orDash(srv.NodeKeyText))
+			return nil, errorf("surviving server %s is missing a valid SAS fingerprint", orDash(srv.NodeKeyText))
 		}
 		matched := false
 		for i, got := range providedCanonical {
@@ -1237,6 +1257,7 @@ func matchRelinkServerSAS(servers []LockRelinkServer, providedCanonical []string
 			}
 			if sasMatches(wantNumeric, got) {
 				used[i] = true
+				matchedPerServer[si] = got
 				matched = true
 				break
 			}
@@ -1246,10 +1267,10 @@ func matchRelinkServerSAS(servers []LockRelinkServer, providedCanonical []string
 			if label == "" {
 				label = srv.NodeKeyText
 			}
-			return errorf("server SAS fingerprint mismatch for surviving server %s: refusing to re-sign (verify the 6-digit SAS for every surviving server)", orDash(label))
+			return nil, errorf("server SAS fingerprint mismatch for surviving server %s: refusing to re-sign (verify the 6-digit SAS for every surviving server)", orDash(label))
 		}
 	}
-	return nil
+	return matchedPerServer, nil
 }
 
 func relinkServerDisplayFields(srv LockRelinkServer) (label, nodeKey, sasDisplay string) {
@@ -1336,7 +1357,10 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 				r.ui.Say("  Member ID:        %s", plan.MemberID)
 			}
 			r.ui.Say("  Old member keys:  %d", plan.OldMemberPubKeys)
-			r.ui.Say("\nLost personal devices to delete & revoke (%d):", len(plan.LostPersonalDevices))
+			if plan.RevocationTargetsHash != "" {
+				r.ui.Say("  Revocation hash:  %s", plan.RevocationTargetsHash)
+			}
+			r.ui.Say("\nLost personal devices to delete & revoke (%d) (labels are self-reported):", len(plan.LostPersonalDevices))
 			if len(plan.LostPersonalDevices) == 0 {
 				r.ui.Say("  (none)")
 			}
@@ -1367,13 +1391,16 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 				}
 			}
 
-			// Spec §155 confirmation gate: global --yes NEVER bypasses server SAS
-			// verification or relink confirmation.
+			// Spec §155 / Low #4 confirmation gate: global --yes NEVER bypasses
+			// server SAS verification or relink confirmation.
+			var verifiedServerSAS []string
 			if len(plan.Servers) > 0 {
 				if len(normalizedServerSAS) > 0 {
-					if merr := matchRelinkServerSAS(plan.Servers, normalizedServerSAS); merr != nil {
+					matched, merr := matchRelinkServerSAS(plan.Servers, normalizedServerSAS)
+					if merr != nil {
 						return merr
 					}
+					verifiedServerSAS = matched
 					if !confirmRelink {
 						if !r.ui.IsTerminal() {
 							return errorf("relinking %q non-interactively requires --confirm-relink alongside --server-sas (--yes is not accepted)", handle)
@@ -1389,15 +1416,18 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 						return errorf("relinking %q with %d surviving server(s) requires interactive per-server SAS confirmation on a terminal or --server-sas <6-digit> for every surviving server plus --confirm-relink (--yes cannot bypass SAS verification)",
 							handle, len(plan.Servers))
 					}
-					for _, srv := range plan.Servers {
+					verifiedServerSAS = make([]string, len(plan.Servers))
+					for i, srv := range plan.Servers {
 						label, nodeKey, sasDisplay := relinkServerDisplayFields(srv)
-						if strings.TrimSpace(srv.SASNumeric) == "" {
+						normSAS, serr := normalizeSASDigits(srv.SASNumeric)
+						if serr != nil {
 							return errorf("cannot confirm surviving server %s: missing SAS fingerprint", label)
 						}
 						prompt := fmt.Sprintf("Confirm surviving server %s (%s) shows exact SAS %s and re-sign it?", label, nodeKey, sasDisplay)
 						if !r.ui.Confirm(prompt) {
 							return errorf("aborted: server SAS confirmation cancelled; nothing was changed")
 						}
+						verifiedServerSAS[i] = normSAS
 					}
 					if !confirmRelink {
 						prompt := fmt.Sprintf("Proceed with I-111 re-link for %q (re-sign %d server(s) & %d site(s), revoke old keys, mint new token)?",
@@ -1423,9 +1453,12 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 				}
 			}
 
-			confirmedServers := make([]string, len(plan.Servers))
+			confirmedServers := make([]LockRelinkConfirmedServer, len(plan.Servers))
 			for i, srv := range plan.Servers {
-				confirmedServers[i] = srv.NodePubKeyHex
+				confirmedServers[i] = LockRelinkConfirmedServer{
+					NodePubKeyHex: srv.NodePubKeyHex,
+					VerifiedSAS:   verifiedServerSAS[i],
+				}
 			}
 			confirmedSites := make([]LockRelinkConfirmedSite, len(plan.Sites))
 			for i, st := range plan.Sites {
@@ -1436,9 +1469,10 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 				}
 			}
 			res, err = r.svc.Relink(ctx, qPen, handle, LockRelinkOpts{
-				Confirmed:              true,
-				ConfirmedServerPubKeys: confirmedServers,
-				ConfirmedSites:         confirmedSites,
+				Confirmed:                      true,
+				ConfirmedServers:               confirmedServers,
+				ConfirmedSites:                 confirmedSites,
+				ConfirmedRevocationTargetsHash: plan.RevocationTargetsHash,
 			})
 			if err != nil {
 				return err
@@ -1453,10 +1487,14 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 		return errorf("refusing re-link output: I-111 zero-outage handoff requires owner_override: false")
 	}
 
-	// M-4: If the member was permanently kicked before Step 4 resumed, never
-	// output a usable re-link token; report old-key revocation completion and
-	// journal cleanup instead.
-	if res.MemberRevoked {
+	// M-4 / L-3 / Should-Fix #3:
+	//  - Kicked member: omit token and report journal cleared / revocations finished.
+	//  - Expired token: warn prominently (even if token was already auto-scrubbed from disk).
+	//  - Resumed after token was already displayed & scrubbed: report Step 4 completion cleanly.
+	//  - Active minted token: ALWAYS print token FIRST so it is never lost, then scrub
+	//    the seed from pending_penlock_relink.json via AckRelinkToken when the journal remains on disk.
+	switch {
+	case res.MemberRevoked:
 		if res.PendingRevocations == 0 && res.RevocationError == "" {
 			r.ui.Say("\n✓ Completed pending old-key revocations for kicked member %s (pen: %s); pending relink journal cleared (re-link token invalidated).",
 				orDash(res.Handle), orDash(res.PenZone))
@@ -1465,40 +1503,55 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 				orDash(res.Handle), orDash(res.PenZone))
 		}
 		r.ui.Say("  Revoked lost keys: %d", res.RevokedOldPubKeys)
-	} else {
+	case res.TokenExpired:
+		r.ui.Say("\n✓ Resumed old-key revocations for %s (pen: %s)", orDash(res.Handle), orDash(res.PenZone))
+		expDesc := "earlier"
+		if !res.ExpiresAt.IsZero() {
+			expDesc = res.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		r.ui.Say("\n⚠ WARNING: The previously minted re-link token expired at %s.", expDesc)
+		r.ui.Say("  Do NOT send the expired token. If %s has not joined yet, run '%s lock relink %s' to mint a fresh re-link token.",
+			orDash(res.Handle), cliBinaryName(), handle)
+		r.ui.Say("  Re-signed servers: %s", formatListOrNone(res.ResignedServers))
+		r.ui.Say("  Re-signed sites:   %s", formatListOrNone(res.ResignedSites))
+		r.ui.Say("  Site continuity:   owner_override: false (member retains site namespace continuity)")
+		r.ui.Say("  Revoked lost keys: %d", res.RevokedOldPubKeys)
+	case res.Resumed && strings.TrimSpace(res.Token) == "":
+		if res.PendingRevocations == 0 && res.RevocationError == "" {
+			r.ui.Say("\n✓ Resumed and completed Step 4 revocations for %s (pen: %s)", orDash(res.Handle), orDash(res.PenZone))
+		} else {
+			r.ui.Say("\nResumed Step 4 revocations for %s (pen: %s)", orDash(res.Handle), orDash(res.PenZone))
+		}
+		r.ui.Say("  Re-link token:     (already displayed & scrubbed from pending journal earlier)")
+		r.ui.Say("  Re-signed servers: %s", formatListOrNone(res.ResignedServers))
+		r.ui.Say("  Re-signed sites:   %s", formatListOrNone(res.ResignedSites))
+		r.ui.Say("  Site continuity:   owner_override: false (member retains site namespace continuity)")
+		r.ui.Say("  Revoked lost keys: %d", res.RevokedOldPubKeys)
+	default:
 		if strings.TrimSpace(res.Token) == "" {
 			return errorf("relink returned an empty token")
 		}
 		if hasURLScheme(res.Token) {
 			return errorf("refusing re-link output: locked-pen tokens must never be URLs")
 		}
-
-		// L2 / L-3: ALWAYS print the minted token FIRST before checking partial
-		// revocation failure so a valid token is NEVER lost even if Step 4 fails.
-		// If the resumed token has already expired (L-3), warn prominently instead
-		// of advising the operator to send it.
-		if res.TokenExpired {
-			r.ui.Say("\n✓ Resumed old-key revocations for %s (pen: %s)", orDash(res.Handle), orDash(res.PenZone))
-			expDesc := "earlier"
-			if !res.ExpiresAt.IsZero() {
-				expDesc = res.ExpiresAt.UTC().Format(time.RFC3339)
-			}
-			r.ui.Say("\n⚠ WARNING: The previously minted re-link token expired at %s.", expDesc)
-			r.ui.Say("  Do NOT send the expired token. If %s has not joined yet, run '%s lock relink %s' to mint a fresh re-link token.",
-				orDash(res.Handle), cliBinaryName(), handle)
+		if res.PendingRevocations > 0 || res.RevocationError != "" {
+			r.ui.Say("\nRe-link token for %s (pen: %s) — SAVE THIS TOKEN NOW:", orDash(res.Handle), orDash(res.PenZone))
+		} else if res.Resumed {
+			r.ui.Say("\n✓ Resumed and completed re-link for %s (I-111 zero-outage handoff, pen: %s)", orDash(res.Handle), orDash(res.PenZone))
 		} else {
-			if res.PendingRevocations > 0 || res.RevocationError != "" {
-				r.ui.Say("\nRe-link token for %s (pen: %s) — SAVE THIS TOKEN NOW:", orDash(res.Handle), orDash(res.PenZone))
-			} else if res.Resumed {
-				r.ui.Say("\n✓ Resumed and completed re-link for %s (I-111 zero-outage handoff, pen: %s)", orDash(res.Handle), orDash(res.PenZone))
-			} else {
-				r.ui.Say("\n✓ Re-linked %s (I-111 zero-outage handoff, pen: %s)", orDash(res.Handle), orDash(res.PenZone))
+			r.ui.Say("\n✓ Re-linked %s (I-111 zero-outage handoff, pen: %s)", orDash(res.Handle), orDash(res.PenZone))
+		}
+		if !res.ExpiresAt.IsZero() {
+			r.ui.Say("  Token expires:     %s", res.ExpiresAt.UTC().Format(time.RFC3339))
+		}
+		r.ui.Say("\n%s\n", res.Token)
+		r.ui.Say("Send this code privately. Do NOT open it in a browser — run '%s join' and paste at the hidden prompt.", cliBinaryName())
+		// Should-Fix #3: Immediately scrub the seed-bearing token from
+		// pending_penlock_relink.json once it has been printed to the operator.
+		if res.JournalSaved && (res.PendingRevocations > 0 || res.RevocationError != "") {
+			if ackErr := r.svc.AckRelinkToken(ctx, qPen, handle); ackErr != nil {
+				r.ui.Say("⚠ WARNING: Failed to scrub seed-bearing token from pending_penlock_relink.json: %v", ackErr)
 			}
-			if !res.ExpiresAt.IsZero() {
-				r.ui.Say("  Token expires:     %s", res.ExpiresAt.UTC().Format(time.RFC3339))
-			}
-			r.ui.Say("\n%s\n", res.Token)
-			r.ui.Say("Send this code privately. Do NOT open it in a browser — run '%s join' and paste at the hidden prompt.", cliBinaryName())
 		}
 		r.ui.Say("  Re-signed servers: %s", formatListOrNone(res.ResignedServers))
 		r.ui.Say("  Re-signed sites:   %s", formatListOrNone(res.ResignedSites))
@@ -1512,6 +1565,10 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 		errDetail := strings.TrimSpace(res.RevocationError)
 		if errDetail == "" {
 			errDetail = "incomplete Step 4 revocation"
+		}
+		if res.PendingRevocations == 0 {
+			r.ui.Say("\n⚠ WARNING: Step 4 revocations finished, but cleanup failed: %s", errDetail)
+			return errorf("relink revocations completed but journal cleanup failed: %s", errDetail)
 		}
 		r.ui.Say("\n⚠ WARNING: Step 4 revocation did NOT finish (%d pending target(s)): %s",
 			res.PendingRevocations, errDetail)

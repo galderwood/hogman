@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hogman · Machine Console</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-block">
+        <span class="brand-mark" aria-hidden="true">H</span>
+        <div>
+          <div class="brand-title">H&Ouml;GMAN <span class="brand-sub" id="console-mode-label">CONSOLE</span></div>
+          <div class="host-meta" id="host-meta">Connecting&hellip;</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span class="badge badge-gold" id="auth-caller-pill" hidden></span>
+        <span class="stat-pill" id="stat-pens">0 pens</span>
+        <span class="stat-pill" id="stat-shares">0 shares</span>
+        <button type="button" class="btn btn-secondary" id="refresh-btn">Refresh</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div id="auth-banner" class="callout callout-red" hidden></div>
+    <div id="action-banner" class="health-stack" hidden></div>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <!-- 1. ACTIVE SHARES (TOP SECTION) -->
+    <section class="panel" aria-labelledby="shares-heading">
+      <div class="panel-head">
+        <div>
+          <h2 id="shares-heading">Shared from this computer</h2>
+          <p class="panel-sub">Active HTTPS sites and folders hosted onto your pens, with loopback vs. Wi-Fi / LAN exposure badges and Pen Lock approval status.</p>
+        </div>
+        <div class="panel-actions">
+          <button type="button" class="btn btn-secondary" id="share-folder-btn">+ Share a folder</button>
+          <button type="button" class="btn btn-secondary" id="share-custom-btn">+ Custom port / URL</button>
+        </div>
+      </div>
+      <div id="console-route-slot" class="item-list"></div>
+      <div id="shares-list" class="item-list"></div>
+    </section>
+
+    <!-- 2. RUNNING LOCAL SERVERS -->
+    <section class="panel" aria-labelledby="servers-heading">
+      <div class="panel-head">
+        <div>
+          <h2 id="servers-heading">Running on this computer</h2>
+          <p class="panel-sub">Detected local TCP servers. Green means bound strictly to loopback (<code>127.0.0.1</code> / <code>::1</code>); amber means listening on your Wi-Fi / LAN (<code>0.0.0.0</code> / <code>*</code>).</p>
+        </div>
+      </div>
+
+      <div class="filter-row">
+        <label class="toggle-label">
+          <input type="checkbox" id="show-all-ports">
+          <span>Show system &amp; high ephemeral ports</span>
+        </label>
+        <span class="muted" id="server-count"></span>
+      </div>
+
+      <div id="servers-list" class="item-list"></div>
+    </section>
+
+    <!-- 3. CONNECTED PENS -->
+    <section class="panel" aria-labelledby="pens-heading">
+      <div class="panel-head">
+        <div>
+          <h2 id="pens-heading">Connected pens</h2>
+          <p class="panel-sub">Hogman private networks this machine is connected to. Secondary pens are strictly shares-only and never expose a console.</p>
+        </div>
+        <div class="panel-actions">
+          <button type="button" class="btn btn-secondary" id="connect-pen-btn" hidden>+ Connect to another pen</button>
+        </div>
+      </div>
+      <div id="pens-list" class="item-list"></div>
+    </section>
+  </main>
+
+  <!-- SHARE MODAL -->
+  <div class="modal-backdrop" id="share-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
+      <div class="modal-head">
+        <h3 id="share-modal-title">Add to a Hogman pen</h3>
+        <button type="button" class="icon-btn" id="share-modal-close" aria-label="Close">&times;</button>
+      </div>
+
+      <form id="share-form" class="form-stack">
+        <div id="share-lan-warning" class="callout callout-amber" hidden>
+          <strong>Open on your Wi-Fi / LAN</strong>
+          <p id="share-lan-warning-text"></p>
+        </div>
+
+        <div class="field">
+          <label for="share-target">What to share (loopback port, local URL, or folder inside your home directory)</label>
+          <div class="input-row">
+            <input type="text" id="share-target" required placeholder="8123 or http://127.0.0.1:8123 or ~/Photos">
+            <button type="button" class="btn btn-secondary" id="open-folder-picker-btn">Browse&hellip;</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="share-pen">Destination pen</label>
+          <select id="share-pen" required></select>
+          <p class="field-hint" id="dest-pen-empty" hidden>No connected pens yet. Use <strong>+ Connect to another pen</strong> below first.</p>
+        </div>
+
+        <div class="field" id="share-name-field">
+          <label for="share-name">Site name</label>
+          <input type="text" id="share-name" placeholder="cam, dash, movies, photos">
+          <p class="field-hint" id="share-url-preview">Lowercase letters, digits, and dashes.</p>
+        </div>
+
+        <div class="field">
+          <label for="share-note">Note (optional &mdash; shown on the pen's portal)</label>
+          <input type="text" id="share-note" placeholder="Home dashboard, Family photos">
+        </div>
+
+        <div class="checkbox-stack">
+          <label class="toggle-label">
+            <input type="checkbox" id="share-private-name">
+            <span>Use a random private hostname (<code>--private-name</code>)</span>
+          </label>
+          <label class="toggle-label" id="share-unlisted-row" hidden>
+            <input type="checkbox" id="share-unlisted">
+            <span>Hide from other members in the pen directory (<code>unlisted</code>)</span>
+          </label>
+          <p class="field-hint" id="share-unlisted-note" hidden>Unlisted hides this card from other members in the pen directory only &mdash; not secret (ACME certificates appear in public CT logs); access is enforced by Pen Lock.</p>
+          <label class="toggle-label">
+            <input type="checkbox" id="share-identity-headers">
+            <span>Pass <code>X-Hogman-*</code> caller identity headers (loopback-only)</span>
+          </label>
+        </div>
+
+        <div id="share-error" class="callout callout-red" hidden></div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" id="share-cancel-btn">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="share-submit-btn">Share to pen</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- DANGEROUS TARGET TYPED CONFIRMATION MODAL -->
+  <div class="modal-backdrop" id="danger-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="danger-modal-title">
+      <div class="modal-head">
+        <h3 id="danger-modal-title">Confirm sensitive loopback target</h3>
+        <button type="button" class="icon-btn" id="danger-modal-close" aria-label="Close">&times;</button>
+      </div>
+
+      <form id="danger-form" class="form-stack">
+        <div class="callout callout-red">
+          <strong>High-risk loopback service detected</strong>
+          <p id="danger-reason-text"></p>
+        </div>
+
+        <div class="field">
+          <label for="danger-confirm-input">Type <code id="danger-token-label"></code> to confirm sharing this target</label>
+          <input type="text" id="danger-confirm-input" autocomplete="off" spellcheck="false" required>
+        </div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" id="danger-cancel-btn">Cancel</button>
+          <button type="submit" class="btn btn-danger" id="danger-submit-btn" disabled>Confirm and share</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- FOLDER PICKER MODAL -->
+  <div class="modal-backdrop" id="folder-modal" hidden>
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="folder-modal-title">
+      <div class="modal-head">
+        <h3 id="folder-modal-title">Choose a folder to share</h3>
+        <button type="button" class="icon-btn" id="folder-modal-close" aria-label="Close">&times;</button>
+      </div>
+
+      <div class="folder-shortcuts" id="folder-shortcuts"></div>
+
+      <div class="folder-bar">
+        <button type="button" class="btn btn-secondary btn-sm" id="folder-up-btn">&uarr; Up</button>
+        <code class="folder-path" id="folder-current-path">~</code>
+        <span class="muted" id="folder-file-count"></span>
+      </div>
+
+      <p class="field-hint" id="folder-root-hint" hidden>Pick a subfolder inside your home directory &mdash; your entire home directory cannot be shared.</p>
+      <div id="folder-error" class="callout callout-red" hidden></div>
+      <div id="folder-list" class="folder-list"></div>
+
+      <div class="modal-foot">
+        <button type="button" class="btn btn-secondary" id="folder-cancel-btn">Cancel</button>
+        <button type="button" class="btn btn-primary" id="folder-select-btn">Use this folder</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- CONNECT ANOTHER PEN MODAL -->
+  <div class="modal-backdrop" id="connect-pen-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="connect-pen-title">
+      <div class="modal-head">
+        <h3 id="connect-pen-title">Connect to another pen</h3>
+        <button type="button" class="icon-btn" id="connect-pen-close" aria-label="Close">&times;</button>
+      </div>
+
+      <form id="connect-pen-form" class="form-stack">
+        <div class="callout callout-amber">
+          <strong>Shares-only secondary pen</strong>
+          <p>Connecting another pen adds an isolated shares-only tunnel. It never exposes a second console URL or replaces your primary console pen. Your setup code is used once in memory and never saved or logged.</p>
+        </div>
+
+        <div class="field">
+          <label for="connect-pen-code">One-time machine setup code or link</label>
+          <input type="password" id="connect-pen-code" autocomplete="off" spellcheck="false" required placeholder="Paste s=... link or pen/code.<payload>">
+          <p class="field-hint">Copy from the other pen's portal under <strong>Connect a machine</strong>.</p>
+        </div>
+
+        <div id="connect-pen-error" class="callout callout-red" hidden></div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" id="connect-pen-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="connect-pen-submit">Connect pen</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

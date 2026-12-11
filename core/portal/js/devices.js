@@ -183,6 +183,7 @@ export function createDevicesSection({
   onAfterDelete,
   onAfterCancelKey,
   onLoaded,
+  onConnectMachine = null,
 }) {
   const $ = id => doc.getElementById(id);
   let adminDevices = [];
@@ -192,23 +193,40 @@ export function createDevicesSection({
 
   function updateCardHint(me, isWork) {
     const hint = $('device-card-hint');
-    if (!hint || !me) return;
-    const ttl = formatDuration(me.device_key_ttl_seconds);
-    const validClause = ttl ? ` (valid ${ttl})` : '';
-    hint.textContent = isWork
-      ? `Connect another Mac, Linux, or Windows workstation under your account. Works once${validClause} \u2014 cancel it here any time before it's used.`
-      : `Connect another Mac, Linux, or Windows computer as you so you can browse and manage this pen from it. Works once${validClause} \u2014 cancel it here any time before it's used.`;
+    if (hint && me) {
+      const ttl = formatDuration(me.device_key_ttl_seconds);
+      const validClause = ttl ? ` (valid ${ttl})` : '';
+      hint.textContent = isWork
+        ? `Browse and manage this pen from another staff workstation or laptop. Works once${validClause} \u2014 cancel it here any time before it's used.`
+        : `Browse this pen from your phone, tablet, or another laptop. Works once${validClause} \u2014 cancel it here any time before it's used.`;
+    }
+    const personalDesc = $('connect-personal-desc');
+    if (personalDesc) {
+      personalDesc.textContent = isWork
+        ? 'Browse this pen from another staff workstation, laptop, or mobile device.'
+        : 'Browse this pen from your phone, tablet, or another laptop.';
+    }
+    const machineDesc = $('connect-machine-desc');
+    if (machineDesc) {
+      machineDesc.textContent = isWork
+        ? 'Host internal web apps or LAN bridges from an on-site server or always-on computer \u2014 run one initial terminal/SSH command, then manage everything on that box from your browser.'
+        : 'Host apps or folders from a home server or always-on computer \u2014 run one initial terminal/SSH command, then manage and share everything on that box from your browser.';
+    }
   }
 
   function render() {
     const me = getMe();
-    if (!me || !me.devices) return;
+    if (!me || !me.devices) {
+      if ($('connect-actions')) $('connect-actions').hidden = true;
+      return;
+    }
     const isWork = getIsWork();
     const isAdmin = Boolean(me.is_admin);
     const myHandle = me.member && me.member.handle ? me.member.handle : '';
     const myIds = new Set((me.devices || []).map(d => d.id));
 
     updateCardHint(me, isWork);
+    if ($('connect-actions')) $('connect-actions').hidden = false;
     if ($('devices-filter-bar')) $('devices-filter-bar').hidden = !isAdmin;
     if ($('devices-refresh')) $('devices-refresh').hidden = !isAdmin;
     if ($('devices-intro')) {
@@ -387,6 +405,9 @@ export function createDevicesSection({
   }
   if ($('devices-refresh')) {
     $('devices-refresh').onclick = () => load().catch(e => showErrorIn(doc, 'devices-err', e));
+  }
+  if ($('connect-machine') && onConnectMachine) {
+    $('connect-machine').onclick = () => onConnectMachine();
   }
 
   return {

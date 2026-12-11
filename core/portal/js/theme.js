@@ -34,16 +34,25 @@ export function applyWorkTheme(doc) {
     $('sites-empty').textContent = 'No bridged devices or apps yet. Use Share an app or bridge below to put a LAN controller or internal web app into this pen.';
   }
 
-  if ($('add-personal')) $('add-personal').textContent = '+ Add my workstation';
+  if ($('add-personal')) $('add-personal').textContent = 'Add another workstation';
+  if ($('connect-personal-title')) $('connect-personal-title').textContent = 'Add another workstation';
+  if ($('connect-personal-desc')) {
+    $('connect-personal-desc').textContent = 'Browse this pen from another staff workstation, laptop, or mobile device.';
+  }
+  if ($('connect-machine-title')) $('connect-machine-title').textContent = 'Connect an on-site machine';
+  if ($('connect-machine-desc')) {
+    $('connect-machine-desc').textContent = 'Host internal web apps or LAN bridges from an on-site server or always-on computer \u2014 run one initial terminal/SSH command, then manage everything on that box from your browser.';
+  }
+  if ($('connect-machine')) $('connect-machine').textContent = 'Connect an on-site machine';
   if ($('device-card-title')) {
     $('device-card-title').textContent = 'Add another workstation';
   }
   if ($('device-card-host-tip')) {
     $('device-card-host-tip').replaceChildren(
-      doc.createTextNode('Want to bridge equipment from an on-site computer instead? Use '),
+      doc.createTextNode('Want to bridge equipment from an on-site server instead? Use '),
       Object.assign(doc.createElement('a'), {
-        href: '#host',
-        textContent: 'Bridges & apps \u2192 Share an app or bridge',
+        href: '#connect',
+        textContent: 'Connect an on-site machine',
       }),
       doc.createTextNode('.'),
     );
@@ -65,13 +74,23 @@ export function applyWorkTheme(doc) {
     $('herd-recovery').textContent = 'If a member has 0 devices, open Manage \u2192 Send device link to reconnect them (remove any lost device from Devices first). If every owner loses all devices, there is no account recovery \u2014 always maintain at least two owners.';
   }
 
-  if ($('host-title')) $('host-title').textContent = 'Share an app or bridge';
+  if ($('host-title')) $('host-title').textContent = 'Connect a machine or bridge an app';
   if ($('host-guide-link')) {
     $('host-guide-link').textContent = 'Bridging guide \u2192';
     $('host-guide-link').href = 'https://work.hogman.network/docs/share.html';
   }
   if ($('host-intro')) {
-    $('host-intro').textContent = 'Bridge an existing LAN controller (plain HTTP is fine on the LAN) or an internal web app into this pen over standard HTTPS (port 443).';
+    $('host-intro').textContent = 'Connect an on-site server once to manage and bridge its apps from your browser, or bridge a LAN controller (plain HTTP is fine on the LAN) directly from this workstation over standard HTTPS (port 443).';
+  }
+  if ($('host-personal-tip')) {
+    $('host-personal-tip').replaceChildren(
+      doc.createTextNode('Want to browse this pen from another staff workstation instead? Use '),
+      Object.assign(doc.createElement('a'), {
+        href: '#devices',
+        textContent: 'Devices \u2192 Add another workstation',
+      }),
+      doc.createTextNode('.'),
+    );
   }
   if ($('host-hint-ctlog')) {
     $('host-hint-ctlog').replaceChildren(

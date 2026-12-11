@@ -3,6 +3,7 @@ package hostd
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -43,6 +44,10 @@ const (
 	hostdRollbackAPITimeout   = 10 * time.Second
 	hostdMeshUpTimeout        = 2 * time.Minute
 	hostdNameClaimRetryWindow = 90 * time.Second
+	// hostdTrialOwnerPlaceholderUID is used strictly for pre-enrollment
+	// LifecycleState invariant checks when OwnerMemberUID will be resolved from
+	// GET /api/me after connecting to the mesh.
+	hostdTrialOwnerPlaceholderUID = "01950000-0000-7000-8000-000000000001"
 )
 
 // Sentinel errors returned by Daemon lifecycle operations.
@@ -53,11 +58,13 @@ var (
 	ErrInvalidShareSpec     = errors.New("hostd: invalid share specification")
 )
 
-// PenLockVerifier extends share.PenLockVerifier with the read-only TKA state ID
-// and verified site-resolution queries needed by hostd to compute SAS codes and
-// detect shares awaiting out-of-band Pen Lock site approval.
+// PenLockVerifier extends share.PenLockVerifier with the read-only TKA state ID,
+// device attestation verification (for server self-attestation binding), and
+// verified site-resolution queries needed by hostd to compute SAS codes, bind
+// remote console ownership, and detect shares awaiting Pen Lock site approval.
 type PenLockVerifier interface {
 	share.PenLockVerifier
+	VerifyDevice(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error)
 	TKAStateID() ([penlock.StateIDSize]byte, error)
 	ResolveVerifiedSite(fqdn string, nowUnix int64) (verify.SiteResolution, error)
 }
@@ -342,8 +349,7 @@ func (d *Daemon) SetConsoleHandler(h http.Handler) {
 		d.resolveConsoleInner(h),
 		consoleFQDN,
 		ownerUID,
-		primaryRunner.runtime.PenLockVerifier(),
-		primaryRunner.runtime.PeerLookup(),
+		primaryRunner.runtime,
 	)
 	if err != nil {
 		d.logger.Warn("hostd: could not re-wrap live console handler", "zone", primaryZone, "err", err)
@@ -359,15 +365,26 @@ func (d *Daemon) wrapConsoleForRouter(
 	inner http.Handler,
 	consoleFQDN string,
 	ownerUID string,
-	verifier share.PenLockVerifier,
-	lookup PeerLookupFunc,
+	rt PenRuntime,
 ) (http.Handler, error) {
+	if rt == nil {
+		return nil, errors.New("hostd: nil PenRuntime")
+	}
+	selfPub, err := rt.NodePublicKey()
+	if err != nil {
+		return nil, fmt.Errorf("hostd: resolve server node public key: %w", err)
+	}
+	if selfPub == ([penlock.PubKeySize]byte{}) {
+		return nil, errors.New("hostd: server node public key is zero")
+	}
 	consoleSem, consoleTimeout := router.ConsoleSemaphore()
 	return WrapConsoleAuth(inner, ConsoleAuthConfig{
 		OwnerMemberUID:        ownerUID,
 		ConsoleFQDN:           consoleFQDN,
-		Verifier:              verifier,
-		Lookup:                lookup,
+		SelfNodePubKey:        selfPub,
+		Verifier:              rt.PenLockVerifier(),
+		Lookup:                rt.PeerLookup(),
+		OnDemandSync:          rt.SyncPenLock,
 		Now:                   d.now,
 		ConsoleSem:            consoleSem,
 		ConsoleAcquireTimeout: consoleTimeout,
@@ -545,7 +562,7 @@ func (d *Daemon) startPersistedPenRunner(
 			cleanupAll()
 			return nil, fmt.Errorf("%w: %s", ErrPenLockRequiredForConsole, cfg.Zone)
 		}
-		wrappedConsole, err := d.wrapConsoleForRouter(router, consoleInner, cfg.ConsoleFQDN, cfg.OwnerMemberUID, verifier, rt.PeerLookup())
+		wrappedConsole, err := d.wrapConsoleForRouter(router, consoleInner, cfg.ConsoleFQDN, cfg.OwnerMemberUID, rt)
 		if err != nil {
 			cleanupAll()
 			return nil, err
@@ -741,20 +758,28 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 	willHaveConsole := existingPrimary == "" && !req.NoConsole
 
 	// Enforce LifecycleState.ConnectPen fail-closed BEFORE creating directories
-	// or calling into the mesh.
+	// or calling into the mesh. When OwnerMemberUID is empty (resolved live from
+	// GET /api/me after enrollment), supply a placeholder UUIDv7 strictly for
+	// pre-enrollment Option A / duplicate-zone / primary-pen invariant checks.
 	if willHaveConsole {
+		if ownerUID != "" {
+			if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
+				return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
+			}
+		}
+		trialOwnerUID := ownerUID
+		if trialOwnerUID == "" {
+			trialOwnerUID = hostdTrialOwnerPlaceholderUID
+		}
 		probeFQDN := "console-probe." + normZone
 		if _, err := trialState.ConnectPen(ConnectPenInput{
 			Zone:           normZone,
 			PenLocked:      req.PenLocked,
-			OwnerMemberUID: ownerUID,
+			OwnerMemberUID: trialOwnerUID,
 			ConsoleFQDN:    probeFQDN,
 			NoConsole:      false,
 		}); err != nil {
 			return nil, err
-		}
-		if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
-			return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
 		}
 	} else {
 		if _, err := trialState.ConnectPen(ConnectPenInput{
@@ -839,10 +864,17 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 		} else if router != nil {
 			router.Close()
 		}
-		if claimedConsoleName != "" && rt != nil && rt.MeshHTTPClient() != nil {
-			rctx, rcancel := context.WithTimeout(context.Background(), hostdRollbackAPITimeout)
-			_, _ = penapi.HomeAPICtx(rctx, rt.MeshHTTPClient(), normZone, http.MethodDelete, "/names/"+url.PathEscape(claimedConsoleName), nil, nil)
-			rcancel()
+		if rt != nil && rt.MeshHTTPClient() != nil {
+			if claimedConsoleName != "" {
+				rctx, rcancel := context.WithTimeout(context.Background(), hostdRollbackAPITimeout)
+				_, _ = penapi.HomeAPICtx(rctx, rt.MeshHTTPClient(), normZone, http.MethodDelete, "/names/"+url.PathEscape(claimedConsoleName), nil, nil)
+				rcancel()
+			}
+			// Clean up the newly enrolled server device slot on the control server
+			// before closing rt so a failed ConnectPen does not leave an orphan device.
+			dctx, dcancel := context.WithTimeout(context.Background(), hostdRollbackAPITimeout)
+			_ = penapi.DeleteSelfDevice(dctx, rt.MeshHTTPClient(), normZone, 0, nil)
+			dcancel()
 		}
 		if runner != nil {
 			_ = runner.close()
@@ -900,6 +932,27 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 		}
 	}
 
+	if ownerUID == "" && (willHaveConsole || penCfg.PenLocked) && rt.MeshHTTPClient() != nil {
+		resolvedUID, uidErr := d.fetchOwnerMemberUIDFromMe(opCtx, rt.MeshHTTPClient(), normZone)
+		if uidErr != nil {
+			if willHaveConsole {
+				return nil, uidErr
+			}
+			d.logger.Warn("hostd: could not resolve owner member UID from /api/me on shares-only locked pen", "zone", normZone, "err", uidErr)
+		} else {
+			ownerUID = resolvedUID
+			penCfg.OwnerMemberUID = resolvedUID
+		}
+	}
+	if willHaveConsole {
+		if ownerUID == "" {
+			return nil, fmt.Errorf("%w: %s", ErrOwnerMemberUIDRequired, normZone)
+		}
+		if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
+			return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
+		}
+	}
+
 	if willHaveConsole {
 		note := strings.TrimSpace(req.ConsoleNote)
 		if note == "" {
@@ -944,7 +997,7 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 
 	router = NewRouter(d.routerCfg)
 	if penCfg.ConsoleEnabled {
-		wrappedConsole, err := d.wrapConsoleForRouter(router, consoleInner, penCfg.ConsoleFQDN, penCfg.OwnerMemberUID, verifier, rt.PeerLookup())
+		wrappedConsole, err := d.wrapConsoleForRouter(router, consoleInner, penCfg.ConsoleFQDN, penCfg.OwnerMemberUID, rt)
 		if err != nil {
 			return nil, err
 		}
@@ -1159,12 +1212,6 @@ func (d *Daemon) SetPrimaryPenLocal(ctx context.Context, zone string) (*PenSumma
 	if !targetPenLocked {
 		return nil, fmt.Errorf("%w: %s", ErrPenLockRequiredForConsole, normZone)
 	}
-	if ownerUID == "" {
-		return nil, fmt.Errorf("%w: %s", ErrOwnerMemberUIDRequired, normZone)
-	}
-	if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
-		return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
-	}
 	if targetRunner == nil || targetRunner.runtime == nil {
 		return nil, ErrDaemonNotStarted
 	}
@@ -1175,6 +1222,17 @@ func (d *Daemon) SetPrimaryPenLocal(ctx context.Context, zone string) (*PenSumma
 
 	opCtx, cancel := d.operationContext(ctx)
 	defer cancel()
+
+	if ownerUID == "" {
+		resolvedUID, uidErr := d.fetchOwnerMemberUIDFromMe(opCtx, targetRunner.runtime.MeshHTTPClient(), normZone)
+		if uidErr != nil {
+			return nil, fmt.Errorf("%w: %s (%v)", ErrOwnerMemberUIDRequired, normZone, uidErr)
+		}
+		ownerUID = resolvedUID
+	}
+	if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
+		return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
+	}
 
 	prevTargetCfg := clonePenConfig(targetCfg)
 	var prevOldCfg *PenConfig
@@ -1218,8 +1276,7 @@ func (d *Daemon) SetPrimaryPenLocal(ctx context.Context, zone string) (*PenSumma
 				consoleInner,
 				oldConsoleFQDN,
 				oldOwnerUID,
-				oldPrimaryRunner.runtime.PenLockVerifier(),
-				oldPrimaryRunner.runtime.PeerLookup(),
+				oldPrimaryRunner.runtime,
 			); werr == nil {
 				_ = oldPrimaryRunner.router.SetAuthenticatedConsoleRoute(oldConsoleFQDN, restored)
 			}
@@ -1253,7 +1310,7 @@ func (d *Daemon) SetPrimaryPenLocal(ctx context.Context, zone string) (*PenSumma
 		return nil, err
 	}
 
-	wrappedConsole, err := d.wrapConsoleForRouter(targetRunner.router, consoleInner, consoleFQDN, ownerUID, verifier, targetRunner.runtime.PeerLookup())
+	wrappedConsole, err := d.wrapConsoleForRouter(targetRunner.router, consoleInner, consoleFQDN, ownerUID, targetRunner.runtime)
 	if err != nil {
 		return nil, err
 	}
@@ -1908,6 +1965,32 @@ func (d *Daemon) claimNamedShare(
 	})
 }
 
+func (d *Daemon) fetchOwnerMemberUIDFromMe(ctx context.Context, hc *http.Client, zone string) (string, error) {
+	if hc == nil {
+		return "", errors.New("hostd: mesh HTTP client unavailable")
+	}
+	var resp struct {
+		Member struct {
+			UID string `json:"uid"`
+		} `json:"member"`
+	}
+	call := func() (int, error) {
+		resp.Member.UID = ""
+		return penapi.HomeAPICtx(ctx, hc, zone, http.MethodGet, "/me", nil, &resp)
+	}
+	if err := d.runNameClaim(ctx, call); err != nil {
+		return "", fmt.Errorf("hostd: fetch owner member UID on %s: %w", zone, err)
+	}
+	uid := strings.TrimSpace(resp.Member.UID)
+	if uid == "" {
+		return "", fmt.Errorf("%w: %s (/api/me did not return member.uid)", ErrOwnerMemberUIDRequired, zone)
+	}
+	if err := penlock.ValidateUUIDv7(uid); err != nil {
+		return "", fmt.Errorf("hostd: invalid OwnerMemberUID from /api/me on %s: %w", zone, err)
+	}
+	return uid, nil
+}
+
 func (d *Daemon) runNameClaim(ctx context.Context, fn func() (int, error)) error {
 	if d.usingDefaultRT {
 		return share.UntilOK(ctx, hostdNameClaimRetryWindow, func() (bool, error) {
@@ -2048,6 +2131,32 @@ func (a *penLockManagerAdapter) VerifyShareCaller(nodePub [penlock.PubKeySize]by
 		return verify.VerifiedDevice{}, verify.ErrAuthorityNotReady
 	}
 	return a.mgr.VerifyShareCaller(nodePub, nowUnix)
+}
+
+func (a *penLockManagerAdapter) VerifyDevice(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+	if a == nil || a.mgr == nil {
+		return verify.VerifiedDevice{}, verify.ErrAuthorityNotReady
+	}
+	pin, snap, rev, err := a.mgr.Snapshots()
+	if err != nil {
+		return verify.VerifiedDevice{}, err
+	}
+	nodeHex := hex.EncodeToString(nodePub[:])
+	b64, ok := pin.DeviceAttestations["direct:"+nodeHex]
+	if !ok {
+		b64, ok = pin.DeviceAttestations["member:"+nodeHex]
+	}
+	if !ok {
+		return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return verify.VerifiedDevice{}, fmt.Errorf("hostd: decode cached device attestation: %w", err)
+	}
+	if nowUnix <= 0 {
+		nowUnix = time.Now().Unix()
+	}
+	return verify.VerifyDeviceAttestation(snap, rev, raw, nodePub, nowUnix, pin.OwnerWatermarkUnix)
 }
 
 func (a *penLockManagerAdapter) CoreNodePubKey() [penlock.PubKeySize]byte {

@@ -75,4 +75,49 @@ func TestRenderWindowsRunCommand(t *testing.T) {
 			t.Errorf("RenderWindowsRunCommand(%q, %q, %q) unexpectedly succeeded: %q", bad.bin, bad.kind, bad.dir, cmd)
 		}
 	}
+
+	gotHostd, err := RenderWindowsRunCommand(`C:\hogman\hogman.exe`, "hostd", `C:\hogman-hosts`)
+	if err != nil {
+		t.Fatalf("RenderWindowsRunCommand(hostd): %v", err)
+	}
+	wantHostd := `"C:\hogman\hogman.exe" __start-detached hostd "C:\hogman-hosts"`
+	if gotHostd != wantHostd {
+		t.Fatalf("RenderWindowsRunCommand(hostd) = %q, want %q", gotHostd, wantHostd)
+	}
+}
+
+func TestRenderHostdUserSystemdUnitAndLaunchPlist(t *testing.T) {
+	t.Parallel()
+
+	userUnit := RenderHostdUserSystemdUnit("/opt/hogman/hogman", "/home/alice/.config/hogman-hosts")
+	for _, want := range []string{
+		"UMask=0077",
+		"NoNewPrivileges=yes",
+		`ExecStart="/opt/hogman/hogman" __hostd-run "/home/alice/.config/hogman-hosts"`,
+		"WantedBy=default.target",
+	} {
+		if !strings.Contains(userUnit, want) {
+			t.Errorf("RenderHostdUserSystemdUnit missing %q:\n%s", want, userUnit)
+		}
+	}
+	if ParseSystemdUnitAgentDir(userUnit) != "/home/alice/.config/hogman-hosts" {
+		t.Fatalf("ParseSystemdUnitAgentDir(userUnit) = %q", ParseSystemdUnitAgentDir(userUnit))
+	}
+
+	// Directive injection via newlines and systemd specifiers must be neutralized.
+	injected := RenderHostdUserSystemdUnit("/opt/bin/hogman\nExecStart=/bin/evil", "/home/alice/.config/hogman%h/$HOME\nUser=root")
+	if strings.Contains(injected, "\nExecStart=/bin/evil") || strings.Contains(injected, "\nUser=root") {
+		t.Fatalf("directive injection survived RenderHostdUserSystemdUnit:\n%s", injected)
+	}
+	if !strings.Contains(injected, "%%h") || !strings.Contains(injected, "$$HOME") {
+		t.Fatalf("systemd specifiers not escaped in RenderHostdUserSystemdUnit:\n%s", injected)
+	}
+
+	plist, err := RenderHostdLaunchPlist("/opt/hogman/hogman", "/tmp/hogman state/hogman-hosts")
+	if err != nil {
+		t.Fatalf("RenderHostdLaunchPlist: %v", err)
+	}
+	if ParseLaunchPlistAgentDir(plist) != "/tmp/hogman state/hogman-hosts" {
+		t.Fatalf("ParseLaunchPlistAgentDir(hostd) = %q", ParseLaunchPlistAgentDir(plist))
+	}
 }

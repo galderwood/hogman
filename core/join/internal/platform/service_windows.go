@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/windows/registry"
 
@@ -73,6 +74,10 @@ func ConfiguredAgentBinary(zone string) string {
 
 func ShareServiceConfigured(c *state.ShareConfig) bool {
 	return hasWindowsRunValue(WindowsShareRunValueName(c))
+}
+
+func HostdServiceConfigured() bool {
+	return hasWindowsRunValue(HostdWindowsRunValueName)
 }
 
 func RewriteAgentService(bin, dir string, c *state.AgentConfig) error {
@@ -203,6 +208,49 @@ func StopShareService(c *state.ShareConfig) {
 	} else if foreignDir != "" {
 		_, _ = fmt.Fprintf(os.Stderr, "  leaving existing %s share login autostart alone (belongs to %s)\n", c.FQDN(), foreignDir)
 	}
+}
+
+func StartHostdServiceWithBinary(bin, hostsBase string, noService bool, note func(string, ...any)) (bool, int, error) {
+	if err := os.MkdirAll(hostsBase, 0o700); err != nil {
+		return false, 0, err
+	}
+	managed := false
+	existed := HostdServiceConfigured()
+	if !noService {
+		if owned, foreignDir := windowsRunOwnership(HostdWindowsRunValueName, hostsBase); !owned && foreignDir != "" {
+			emitNote(note, "leaving existing host daemon login autostart alone (belongs to %s); running in the background until restart", foreignDir)
+		} else if cmd, err := RenderWindowsRunCommand(bin, "hostd", hostsBase); err != nil {
+			emitNote(note, "could not render Windows host daemon autostart (%v); running in the background until restart", err)
+		} else if err := setWindowsRunValue(HostdWindowsRunValueName, cmd); err != nil {
+			emitNote(note, "could not register Windows host daemon login autostart (%v); running in the background until restart", err)
+		} else {
+			managed = true
+			emitNote(note, "host daemon will start by itself when you log in")
+		}
+	}
+	pid, err := SpawnDetached(filepath.Join(hostsBase, "hostd.log"), bin, "__hostd-run", hostsBase)
+	if err != nil {
+		if managed && !existed {
+			deleteWindowsRunValue(HostdWindowsRunValueName)
+		}
+		return false, 0, err
+	}
+	return managed, pid, nil
+}
+
+func StopHostdService(hostsBase string) {
+	StopPIDFile(filepath.Join(hostsBase, "hostd.pid"), 4*time.Second)
+}
+
+// RemoveHostdService stops the host daemon and removes its HKCU Run login
+// autostart entry when owned by hostsBase.
+func RemoveHostdService(hostsBase string) {
+	if owned, foreignDir := windowsRunOwnership(HostdWindowsRunValueName, hostsBase); owned {
+		deleteWindowsRunValue(HostdWindowsRunValueName)
+	} else if foreignDir != "" {
+		_, _ = fmt.Fprintf(os.Stderr, "  leaving existing host daemon login autostart alone (belongs to %s)\n", foreignDir)
+	}
+	StopPIDFile(filepath.Join(hostsBase, "hostd.pid"), 4*time.Second)
 }
 
 func SetSystemProxy(c *state.AgentConfig, pens []*state.AgentConfig, _ func(string, ...any)) (string, bool, error) {

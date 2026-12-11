@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,4 +44,23 @@ func OpenURL(u string) {
 	if err := cmd.Start(); err == nil {
 		go func() { _ = cmd.Wait() }()
 	}
+}
+
+// OpenLocalHTMLURL opens a strictly validated local owner-only .html file:// URL
+// in the user's default browser without passing secret tokens in argv.
+func OpenLocalHTMLURL(raw string) error {
+	if _, ok := localHTMLPathFromFileURL(raw); !ok {
+		return errors.New("refusing to open invalid local HTML redirect URL")
+	}
+	p := LinuxSystemTool("xdg-open")
+	if p == "" {
+		return errors.New("xdg-open not found")
+	}
+	cmd := exec.Command(p, raw)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }

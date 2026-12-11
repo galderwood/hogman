@@ -121,3 +121,74 @@ func TestLinuxTwoConfigBasesSameZoneIsolation(t *testing.T) {
 		t.Fatalf("expected xdgA unit removed by StopAgent(dirA), err=%v", err)
 	}
 }
+
+func TestLinuxHostdServiceInstallAndStop(t *testing.T) {
+	origRun := systemctlRun
+	t.Cleanup(func() { systemctlRun = origRun })
+
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	hostsBase := filepath.Join(xdg, "hogman-hosts")
+	foreignBase := filepath.Join(t.TempDir(), "other-hosts")
+
+	var enabled, stopped, disabled, reloaded bool
+	systemctlRun = func(_ string, args ...string) (string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "show-environment"):
+			return "", nil
+		case strings.Contains(joined, "enable"):
+			enabled = true
+			return "", nil
+		case strings.Contains(joined, "disable"):
+			disabled = true
+			return "", nil
+		case strings.Contains(joined, "stop"):
+			stopped = true
+			return "", nil
+		case strings.Contains(joined, "daemon-reload"):
+			reloaded = true
+			return "", nil
+		case strings.Contains(joined, "FragmentPath"):
+			return HostdUnitPath() + "\n", nil
+		default:
+			return "", nil
+		}
+	}
+
+	managed, _, err := StartHostdServiceWithBinary("/usr/local/bin/hogman", hostsBase, false, nil)
+	if err != nil || !managed || !enabled {
+		t.Fatalf("StartHostdServiceWithBinary: managed=%v enabled=%v err=%v", managed, enabled, err)
+	}
+	if !HostdServiceConfigured() {
+		t.Fatal("expected HostdServiceConfigured() == true")
+	}
+	unitBytes, err := os.ReadFile(HostdUnitPath())
+	if err != nil {
+		t.Fatalf("read installed hostd unit: %v", err)
+	}
+	unitText := string(unitBytes)
+	if !strings.Contains(unitText, "UMask=0077") || !strings.Contains(unitText, "NoNewPrivileges=yes") {
+		t.Fatalf("installed hostd user unit missing UMask=0077 or NoNewPrivileges=yes:\n%s", unitText)
+	}
+	StopHostdService(hostsBase)
+	if !stopped {
+		t.Fatal("expected StopHostdService to stop hostd user unit")
+	}
+	if !HostdServiceConfigured() {
+		t.Fatal("StopHostdService should preserve unit file until RemoveHostdService")
+	}
+
+	// RemoveHostdService for a foreign hostsBase must NOT disable or delete this unit.
+	RemoveHostdService(foreignBase)
+	if disabled || !HostdServiceConfigured() {
+		t.Fatalf("RemoveHostdService(foreign) touched owned unit: disabled=%v configured=%v", disabled, HostdServiceConfigured())
+	}
+
+	// RemoveHostdService for the owning hostsBase disables, removes unit file, and reloads systemd.
+	reloaded = false
+	RemoveHostdService(hostsBase)
+	if !disabled || !reloaded || HostdServiceConfigured() {
+		t.Fatalf("RemoveHostdService(owned): disabled=%v reloaded=%v configured=%v", disabled, reloaded, HostdServiceConfigured())
+	}
+}

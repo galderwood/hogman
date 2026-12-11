@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,4 +50,14 @@ func OpenURL(u string) {
 		return
 	}
 	_, _ = Run(WinSystem32("rundll32.exe"), "url.dll,FileProtocolHandler", u)
+}
+
+// OpenLocalHTMLURL opens a strictly validated local owner-only .html file:// URL
+// in the user's default browser without passing secret tokens in argv.
+func OpenLocalHTMLURL(raw string) error {
+	if _, ok := localHTMLPathFromFileURL(raw); !ok {
+		return errors.New("refusing to open invalid local HTML redirect URL")
+	}
+	_, err := Run(WinSystem32("rundll32.exe"), "url.dll,FileProtocolHandler", raw)
+	return err
 }

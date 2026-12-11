@@ -30,6 +30,15 @@ func WindowsRunValueName(zone string) string { return "Hogman." + zone }
 
 func WindowsShareRunValueName(c *state.ShareConfig) string { return "Hogman.share." + c.FQDN() }
 
+const (
+	// HostdUnitName is the Linux systemd unit name for the multiplexed host daemon.
+	HostdUnitName = "hogman-hostd.service"
+	// HostdLaunchLabel is the macOS LaunchAgent label for the multiplexed host daemon.
+	HostdLaunchLabel = "network.hogman.hostd"
+	// HostdWindowsRunValueName is the Windows HKCU Run value name for the multiplexed host daemon.
+	HostdWindowsRunValueName = "Hogman.hostd"
+)
+
 func winQuoteArg(s string) (string, error) {
 	if s == "" {
 		return "", errors.New("empty windows command argument")
@@ -53,7 +62,7 @@ func winQuoteArg(s string) (string, error) {
 // pen agent or share cleanly in the background at user login without leaving a
 // console window open.
 func RenderWindowsRunCommand(bin, kind, dir string) (string, error) {
-	if kind != "agent" && kind != "share" {
+	if kind != "agent" && kind != "share" && kind != "hostd" {
 		return "", fmt.Errorf("invalid Windows autostart target kind %q", kind)
 	}
 	qBin, err := winQuoteArg(bin)
@@ -75,6 +84,11 @@ func RenderLaunchPlist(label, bin, dir, logPath string) (string, error) {
 // RenderShareLaunchPlist builds a macOS LaunchAgent plist for a managed share.
 func RenderShareLaunchPlist(c *state.ShareConfig, bin, dir string) (string, error) {
 	return renderLaunchPlistArgs(ShareLaunchLabel(c), bin, []string{"__share-run", dir}, path.Join(dir, "share.log"), true)
+}
+
+// RenderHostdLaunchPlist builds a macOS LaunchAgent plist for the multiplexed host daemon.
+func RenderHostdLaunchPlist(bin, hostsBase string) (string, error) {
+	return renderLaunchPlistArgs(HostdLaunchLabel, bin, []string{"__hostd-run", hostsBase}, path.Join(hostsBase, "hostd.log"), false)
 }
 
 // renderLaunchPlistArgs builds a macOS LaunchAgent plist with XML-escaped strings.
@@ -166,4 +180,24 @@ RestartSec=30
 [Install]
 WantedBy=default.target
 `, systemdSingleLine(c.FQDN()), systemdQuote(bin), systemdQuote(dir))
+}
+
+// RenderHostdUserSystemdUnit builds a systemd user service unit for running the
+// multiplexed host daemon in an unprivileged user session with UMask=0077 and
+// NoNewPrivileges=yes.
+func RenderHostdUserSystemdUnit(binPath, hostsBase string) string {
+	return fmt.Sprintf(`[Unit]
+Description=Hogman multiplexed host daemon
+After=network-online.target
+
+[Service]
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=%s __hostd-run %s
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+`, systemdQuote(binPath), systemdQuote(hostsBase))
 }

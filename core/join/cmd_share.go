@@ -286,11 +286,19 @@ func newInternalServiceCmds(h cliHandlers) []*cobra.Command {
 			},
 		},
 		{
-			Use:    "__start-detached <agent|share> <dir>",
+			Use:    "__hostd-run <dir>",
+			Hidden: true,
+			Args:   cobra.ExactArgs(1),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return h.hostdRun(cmdContext(cmd), args[0])
+			},
+		},
+		{
+			Use:    "__start-detached <agent|share|hostd> <dir>",
 			Hidden: true,
 			Args:   cobra.ExactArgs(2),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				if args[0] != "agent" && args[0] != "share" {
+				if args[0] != "agent" && args[0] != "share" && args[0] != "hostd" {
 					return usageErrorf("unknown detached target %q", args[0])
 				}
 				return h.startDetached(args[0], args[1])

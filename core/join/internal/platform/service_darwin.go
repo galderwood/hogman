@@ -24,6 +24,11 @@ func SharePlistPath(c *state.ShareConfig) string {
 	return filepath.Join(home, "Library", "LaunchAgents", ShareLaunchLabel(c)+".plist")
 }
 
+func HostdPlistPath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, "Library", "LaunchAgents", HostdLaunchLabel+".plist")
+}
+
 func ServiceConfigured(zone string) bool {
 	_, err := os.Stat(LaunchPlistPath(zone))
 	return err == nil
@@ -31,6 +36,11 @@ func ServiceConfigured(zone string) bool {
 
 func ShareServiceConfigured(c *state.ShareConfig) bool {
 	_, err := os.Stat(SharePlistPath(c))
+	return err == nil
+}
+
+func HostdServiceConfigured() bool {
+	_, err := os.Stat(HostdPlistPath())
 	return err == nil
 }
 
@@ -341,6 +351,63 @@ func StopShareService(c *state.ShareConfig) {
 	} else if foreignDir != "" {
 		_, _ = fmt.Fprintf(os.Stderr, "  leaving existing %s share login item alone (belongs to %s)\n", c.FQDN(), foreignDir)
 	}
+}
+
+func StartHostdServiceWithBinary(bin, hostsBase string, noService bool, note func(string, ...any)) (bool, int, error) {
+	if err := os.MkdirAll(hostsBase, 0o700); err != nil {
+		return false, 0, err
+	}
+	logPath := filepath.Join(hostsBase, "hostd.log")
+	if noService {
+		pid, err := SpawnDetached(logPath, bin, "__hostd-run", hostsBase)
+		return false, pid, err
+	}
+	domain := "gui/" + strconv.Itoa(os.Getuid())
+	if owned, foreignDir := launchAgentOwnership(domain, HostdLaunchLabel, HostdPlistPath(), hostsBase); !owned && foreignDir != "" {
+		emitNote(note, "leaving existing host daemon login item alone (belongs to %s); running in the background until restart", foreignDir)
+		pid, serr := SpawnDetached(logPath, bin, "__hostd-run", hostsBase)
+		return false, pid, serr
+	}
+	existed := HostdServiceConfigured()
+	plist, err := RenderHostdLaunchPlist(bin, hostsBase)
+	if err != nil {
+		return false, 0, err
+	}
+	if out, err := installLaunchAgent(HostdLaunchLabel, HostdPlistPath(), plist, !existed); err != nil {
+		if out == "" {
+			return false, 0, err
+		}
+		emitNote(note, "could not register host daemon login item (%s); running in the background until restart", link.SingleLine(out))
+		pid, serr := SpawnDetached(logPath, bin, "__hostd-run", hostsBase)
+		return false, pid, serr
+	}
+	emitNote(note, "host daemon will start by itself when you log in")
+	return true, 0, nil
+}
+
+func StopHostdService(hostsBase string) {
+	domain := "gui/" + strconv.Itoa(os.Getuid())
+	plistPath := HostdPlistPath()
+	if owned, foreignDir := launchAgentOwnership(domain, HostdLaunchLabel, plistPath, hostsBase); owned {
+		bootoutLaunchAgent(domain, HostdLaunchLabel)
+	} else if foreignDir != "" {
+		_, _ = fmt.Fprintf(os.Stderr, "  leaving existing host daemon login item alone (belongs to %s)\n", foreignDir)
+	}
+	StopPIDFile(filepath.Join(hostsBase, "hostd.pid"), 4*time.Second)
+}
+
+// RemoveHostdService unloads the host daemon LaunchAgent, removes its plist
+// when owned by hostsBase, and stops any detached hostd process.
+func RemoveHostdService(hostsBase string) {
+	domain := "gui/" + strconv.Itoa(os.Getuid())
+	plistPath := HostdPlistPath()
+	if owned, foreignDir := launchAgentOwnership(domain, HostdLaunchLabel, plistPath, hostsBase); owned {
+		bootoutLaunchAgent(domain, HostdLaunchLabel)
+		_ = os.Remove(plistPath)
+	} else if foreignDir != "" {
+		_, _ = fmt.Fprintf(os.Stderr, "  leaving existing host daemon login item alone (belongs to %s)\n", foreignDir)
+	}
+	StopPIDFile(filepath.Join(hostsBase, "hostd.pid"), 4*time.Second)
 }
 
 // networkServices lists the Mac's enabled network services (Wi-Fi, Ethernet...).

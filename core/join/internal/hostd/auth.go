@@ -19,11 +19,16 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/peerstatus"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
 	"github.com/galderwood/hogman/core/join/internal/share"
 )
 
-const consolePeerLookupTimeout = 2 * time.Second
+const (
+	consolePeerLookupTimeout    = 2 * time.Second
+	consoleOnDemandSyncInterval = 10 * time.Second
+	consoleOnDemandSyncTimeout  = 5 * time.Second
+)
 
 var tailscaleULAPrefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 
@@ -247,6 +252,19 @@ type lockPinViolationChecker interface {
 	LockPinViolation() error
 }
 
+// isRetryablePenLockAuthErr reports whether a Pen Lock verification error may
+// be resolved by fetching fresh Pen Lock state via OnDemandSync. Terminal
+// security denials (revocation, server/core caller forbidden, pin violation)
+// MUST NOT trigger on-demand syncs.
+func isRetryablePenLockAuthErr(err error) bool {
+	return errors.Is(err, penlockrt.ErrAttestationNotFound) ||
+		errors.Is(err, verify.ErrRevLogGap) ||
+		errors.Is(err, verify.ErrExpired) ||
+		errors.Is(err, verify.ErrUnknownAuthorityKey) ||
+		errors.Is(err, verify.ErrAuthorityNotReady) ||
+		errors.Is(err, penlockrt.ErrTKAStillSyncing)
+}
+
 func checkLockPinViolation(v share.PenLockVerifier) error {
 	if c, ok := v.(lockPinViolationChecker); ok {
 		return c.LockPinViolation()
@@ -254,14 +272,25 @@ func checkLockPinViolation(v share.PenLockVerifier) error {
 	return nil
 }
 
+// deviceAttestationVerifier is implemented by hostd.PenLockVerifier so
+// WrapConsoleAuth can cryptographically verify THIS server node's own
+// KindServer DeviceAttestation (VerifyShareCaller strictly rejects KindServer
+// inbound callers).
+type deviceAttestationVerifier interface {
+	VerifyDevice(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error)
+}
+
 // ConsoleAuthConfig configures Option A stateless per-request Pen Lock
-// authentication, fail-closed CSRF enforcement, and post-auth console
-// concurrency gating for the remote machine console.
+// authentication, cryptographic self-attestation binding, fail-closed CSRF
+// enforcement, and post-auth console concurrency gating for the remote machine
+// console.
 type ConsoleAuthConfig struct {
 	OwnerMemberUID        string
 	ConsoleFQDN           string
+	SelfNodePubKey        [penlock.PubKeySize]byte
 	Verifier              share.PenLockVerifier
 	Lookup                PeerLookupFunc
+	OnDemandSync          func(context.Context) error
 	Now                   func() time.Time
 	ConsoleSem            chan struct{}
 	ConsoleAcquireTimeout time.Duration
@@ -522,6 +551,70 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 		semTimeout = 0
 	}
 
+	var (
+		syncMu     sync.Mutex
+		lastSyncAt time.Time
+		inFlight   chan struct{}
+	)
+	tryOnDemandSync := func(reqCtx context.Context) bool {
+		if cfg.OnDemandSync == nil {
+			return false
+		}
+		if reqCtx == nil {
+			reqCtx = context.Background()
+		}
+		syncMu.Lock()
+		if waitCh := inFlight; waitCh != nil {
+			// Coalesce concurrent callers onto the in-flight sync so simultaneous
+			// Owner requests wait for fresh state instead of getting a spurious 403.
+			syncMu.Unlock()
+			select {
+			case <-waitCh:
+				return true
+			case <-reqCtx.Done():
+				return false
+			}
+		}
+		now := nowFn()
+		if !lastSyncAt.IsZero() && now.Sub(lastSyncAt) < consoleOnDemandSyncInterval {
+			syncMu.Unlock()
+			return false
+		}
+		lastSyncAt = now
+		done := make(chan struct{})
+		inFlight = done
+		syncMu.Unlock()
+
+		// Isolate the sync from the triggering caller's cancellation so a rogue
+		// peer dropping TCP after 1ms cannot abort a real sync while consuming
+		// the 10-second cooldown.
+		syncCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), consoleOnDemandSyncTimeout)
+		go func() {
+			defer func() {
+				cancel()
+				syncMu.Lock()
+				inFlight = nil
+				syncMu.Unlock()
+				close(done)
+			}()
+			_ = cfg.OnDemandSync(syncCtx)
+		}()
+
+		select {
+		case <-done:
+			return true
+		case <-reqCtx.Done():
+			return false
+		}
+	}
+
+	verifySelfDevice := func(nowUnix int64) (verify.VerifiedDevice, error) {
+		if dv, ok := cfg.Verifier.(deviceAttestationVerifier); ok {
+			return dv.VerifyDevice(cfg.SelfNodePubKey, nowUnix)
+		}
+		return cfg.Verifier.VerifyShareCaller(cfg.SelfNodePubKey, nowUnix)
+	}
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 1. Strip all inbound X-Hogman-* headers and trailers unconditionally.
 		share.StripHogmanHeaders(r.Header)
@@ -590,8 +683,16 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 			return
 		}
 
-		// 9. Cryptographically verify caller attestation via Pen Lock.
+		// 9. Cryptographically verify caller attestation via Pen Lock (retrying once
+		// after a rate-limited on-demand sync on retryable freshness errors only).
 		vd, err := cfg.Verifier.VerifyShareCaller(livePub, nowFn().Unix())
+		if err != nil && isRetryablePenLockAuthErr(err) && tryOnDemandSync(r.Context()) {
+			if !cfg.Verifier.IsLocked() || checkLockPinViolation(cfg.Verifier) != nil {
+				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+			vd, err = cfg.Verifier.VerifyShareCaller(livePub, nowFn().Unix())
+		}
 		if err != nil {
 			if errors.Is(err, verify.ErrRevLogGap) {
 				rejectConsoleAuth(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable: revocation log gap")
@@ -613,6 +714,35 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 		if vd.Attestation.MemberID != cfg.OwnerMemberUID {
 			rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
 			return
+		}
+
+		// 10b. Cryptographic self-attestation binding: verify THIS server node holds
+		// a valid, non-revoked KindServer DeviceAttestation bound to cfg.OwnerMemberUID
+		// so a compromised control server cannot poison OwnerMemberUID via GET /api/me.
+		if cfg.SelfNodePubKey != ([penlock.PubKeySize]byte{}) {
+			selfDev, selfErr := verifySelfDevice(nowFn().Unix())
+			if selfErr != nil && isRetryablePenLockAuthErr(selfErr) && tryOnDemandSync(r.Context()) {
+				if !cfg.Verifier.IsLocked() || checkLockPinViolation(cfg.Verifier) != nil {
+					rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
+					return
+				}
+				selfDev, selfErr = verifySelfDevice(nowFn().Unix())
+			}
+			if selfErr != nil {
+				if errors.Is(selfErr, verify.ErrRevLogGap) {
+					rejectConsoleAuth(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable: revocation log gap")
+					return
+				}
+				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+			if selfDev.Attestation.Kind != penlock.KindServer ||
+				len(selfDev.Attestation.NodePubKey) != penlock.PubKeySize ||
+				!bytes.Equal(selfDev.Attestation.NodePubKey, cfg.SelfNodePubKey[:]) ||
+				selfDev.Attestation.MemberID != cfg.OwnerMemberUID {
+				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
 		}
 
 		// Cross-check WhoIs UserProfile handle against attested handle if present.

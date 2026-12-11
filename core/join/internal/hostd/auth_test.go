@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -44,6 +45,7 @@ type consoleStubVerifier struct {
 	corePub         [penlock.PubKeySize]byte
 	pinViolationErr error
 	fn              func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error)
+	deviceFn        func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error)
 }
 
 func (s *consoleStubVerifier) IsLocked() bool { return s.locked }
@@ -56,6 +58,12 @@ func (s *consoleStubVerifier) VerifyShareCaller(nodePub [penlock.PubKeySize]byte
 		return verify.VerifiedDevice{}, verify.ErrAuthorityNotReady
 	}
 	return s.fn(nodePub, nowUnix)
+}
+func (s *consoleStubVerifier) VerifyDevice(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+	if s.deviceFn != nil {
+		return s.deviceFn(nodePub, nowUnix)
+	}
+	return s.VerifyShareCaller(nodePub, nowUnix)
 }
 
 // minimalStubVerifier intentionally implements ONLY share.PenLockVerifier
@@ -1282,4 +1290,408 @@ func TestConsoleAuthFailClosedCSRFGate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWrapConsoleAuthSelfAttestationAndOnDemandSync(t *testing.T) {
+	t.Parallel()
+	const consoleHost = "c1.demo.pens.example.test"
+
+	t.Run("poisoned OwnerMemberUID rejected when server DeviceAttestation belongs to Alice", func(t *testing.T) {
+		t.Parallel()
+		fx := newConsoleAuthFixture(t)
+		v := &consoleStubVerifier{
+			locked:  true,
+			corePub: fx.corePub,
+			fn: func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+				raw, ok := fx.byNode[nodePub]
+				if !ok {
+					return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
+				}
+				return verify.VerifyShareCaller(fx.snap, fx.rev, raw, nodePub, nowUnix, fx.now-120)
+			},
+			deviceFn: func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+				raw, ok := fx.byNode[nodePub]
+				if !ok {
+					return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
+				}
+				return verify.VerifyDeviceAttestation(fx.snap, fx.rev, raw, nodePub, nowUnix, fx.now-120)
+			},
+		}
+		// Control plane poisoned OwnerMemberUID to Bob/Mallory (fx.bobUID), while
+		// this server's signed KindServer DeviceAttestation belongs to Alice (fx.aliceUID).
+		bobSt, bobWho := fx.peerStatusAndWhoIs(fx.bobKey, "100.64.0.20", "bob@", nil)
+		lookup := func(context.Context, string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+			return bobSt, bobWho, nil
+		}
+		innerCalled := false
+		h, err := WrapConsoleAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			innerCalled = true
+			w.WriteHeader(http.StatusOK)
+		}), ConsoleAuthConfig{
+			OwnerMemberUID: fx.bobUID, // poisoned!
+			ConsoleFQDN:    consoleHost,
+			SelfNodePubKey: fx.aliceServerPub, // signed for fx.aliceUID
+			Verifier:       v,
+			Lookup:         lookup,
+			Now:            func() time.Time { return time.Unix(fx.now, 0) },
+		})
+		if err != nil {
+			t.Fatalf("WrapConsoleAuth: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "https://"+consoleHost+"/api/overview", nil)
+		req.RemoteAddr = "100.64.0.20:44444"
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		conn := &stubRemoteConn{remote: &net.TCPAddr{IP: net.ParseIP("100.64.0.20"), Port: 44444}}
+		ctx := ConsoleConnContext(v, lookup)(context.Background(), conn)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req.WithContext(ctx))
+		if rec.Code != http.StatusForbidden || innerCalled || !conn.closed.Load() {
+			t.Fatalf("poisoned OwnerMemberUID: status=%d inner=%v closed=%v, want 403/false/true", rec.Code, innerCalled, conn.closed.Load())
+		}
+	})
+
+	t.Run("self attestation wrong kind or unattested fails closed 403", func(t *testing.T) {
+		t.Parallel()
+		fx := newConsoleAuthFixture(t)
+		v := &consoleStubVerifier{
+			locked:  true,
+			corePub: fx.corePub,
+			fn: func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+				raw, ok := fx.byNode[nodePub]
+				if !ok {
+					return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
+				}
+				return verify.VerifyShareCaller(fx.snap, fx.rev, raw, nodePub, nowUnix, fx.now-120)
+			},
+			deviceFn: func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+				raw, ok := fx.byNode[nodePub]
+				if !ok {
+					return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
+				}
+				return verify.VerifyDeviceAttestation(fx.snap, fx.rev, raw, nodePub, nowUnix, fx.now-120)
+			},
+		}
+		aliceSt, aliceWho := fx.peerStatusAndWhoIs(fx.aliceLaptopKey, "100.64.0.10", "alice@", nil)
+		lookup := func(context.Context, string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+			return aliceSt, aliceWho, nil
+		}
+		for _, tc := range []struct {
+			name    string
+			selfPub [penlock.PubKeySize]byte
+		}{
+			{name: "wrong_kind_personal", selfPub: fx.aliceLaptopPub},
+			{name: "unattested_server", selfPub: penlock.NodePublicBytes(fx.unattestedKey)},
+		} {
+			h, err := WrapConsoleAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}), ConsoleAuthConfig{
+				OwnerMemberUID: fx.aliceUID,
+				ConsoleFQDN:    consoleHost,
+				SelfNodePubKey: tc.selfPub,
+				Verifier:       v,
+				Lookup:         lookup,
+				Now:            func() time.Time { return time.Unix(fx.now, 0) },
+			})
+			if err != nil {
+				t.Fatalf("WrapConsoleAuth(%s): %v", tc.name, err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "https://"+consoleHost+"/api/overview", nil)
+			req.RemoteAddr = "100.64.0.10:44445"
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			conn := &stubRemoteConn{remote: &net.TCPAddr{IP: net.ParseIP("100.64.0.10"), Port: 44445}}
+			ctx := ConsoleConnContext(v, lookup)(context.Background(), conn)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req.WithContext(ctx))
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s: status=%d, want 403", tc.name, rec.Code)
+			}
+		}
+	})
+
+	t.Run("rate-limited OnDemandSync admits newly approved laptop/server immediately and enforces 10s cooldown", func(t *testing.T) {
+		t.Parallel()
+		fx := newConsoleAuthFixture(t)
+		curUnix := fx.now
+		var (
+			laptopApproved atomic.Bool
+			serverApproved atomic.Bool
+			syncCalls      atomic.Int32
+		)
+		v := &consoleStubVerifier{
+			locked:  true,
+			corePub: fx.corePub,
+			fn: func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+				if nodePub == fx.aliceLaptopPub && !laptopApproved.Load() {
+					return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
+				}
+				raw, ok := fx.byNode[nodePub]
+				if !ok {
+					return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
+				}
+				return verify.VerifyShareCaller(fx.snap, fx.rev, raw, nodePub, nowUnix, fx.now-120)
+			},
+			deviceFn: func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+				if nodePub == fx.aliceServerPub && !serverApproved.Load() {
+					return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
+				}
+				raw, ok := fx.byNode[nodePub]
+				if !ok {
+					return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
+				}
+				return verify.VerifyDeviceAttestation(fx.snap, fx.rev, raw, nodePub, nowUnix, fx.now-120)
+			},
+		}
+		aliceSt, aliceWho := fx.peerStatusAndWhoIs(fx.aliceLaptopKey, "100.64.0.10", "alice@", nil)
+		lookup := func(context.Context, string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+			return aliceSt, aliceWho, nil
+		}
+
+		var approveOnSync atomic.Bool
+		h, err := WrapConsoleAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}), ConsoleAuthConfig{
+			OwnerMemberUID: fx.aliceUID,
+			ConsoleFQDN:    consoleHost,
+			SelfNodePubKey: fx.aliceServerPub,
+			Verifier:       v,
+			Lookup:         lookup,
+			Now:            func() time.Time { return time.Unix(curUnix, 0) },
+			OnDemandSync: func(ctx context.Context) error {
+				if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+					t.Error("OnDemandSync context missing bounded deadline")
+				}
+				syncCalls.Add(1)
+				if approveOnSync.Load() {
+					laptopApproved.Store(true)
+					serverApproved.Store(true)
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("WrapConsoleAuth: %v", err)
+		}
+
+		doReq := func() int {
+			req := httptest.NewRequest(http.MethodGet, "https://"+consoleHost+"/api/overview", nil)
+			req.RemoteAddr = "100.64.0.10:55555"
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			conn := &stubRemoteConn{remote: &net.TCPAddr{IP: net.ParseIP("100.64.0.10"), Port: 55555}}
+			ctx := ConsoleConnContext(v, lookup)(context.Background(), conn)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req.WithContext(ctx))
+			return rec.Code
+		}
+
+		// t=0: miss triggers sync #1 (still unapproved -> 403).
+		if code := doReq(); code != http.StatusForbidden || syncCalls.Load() != 1 {
+			t.Fatalf("t=0 miss: code=%d syncs=%d, want 403/1", code, syncCalls.Load())
+		}
+		// t+5s and t+9s: repeated misses inside 10s window MUST NOT trigger another sync!
+		curUnix += 5
+		if code := doReq(); code != http.StatusForbidden || syncCalls.Load() != 1 {
+			t.Fatalf("t+5s miss: code=%d syncs=%d, want 403/1", code, syncCalls.Load())
+		}
+		curUnix += 4
+		if code := doReq(); code != http.StatusForbidden || syncCalls.Load() != 1 {
+			t.Fatalf("t+9s miss: code=%d syncs=%d, want 403/1", code, syncCalls.Load())
+		}
+
+		// t+10s: cooldown elapsed, owner just approved both laptop & server -> sync #2 runs and request immediately succeeds 200!
+		approveOnSync.Store(true)
+		curUnix += 1
+		if code := doReq(); code != http.StatusOK || syncCalls.Load() != 2 {
+			t.Fatalf("t+10s approved: code=%d syncs=%d, want 200/2", code, syncCalls.Load())
+		}
+	})
+
+	t.Run("terminal errors never trigger OnDemandSync (M-1)", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "revoked", err: verify.ErrRevoked},
+			{name: "server_caller_forbidden", err: verify.ErrServerCallerForbidden},
+			{name: "core_node_forbidden", err: verify.ErrCoreNodeForbidden},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				fx := newConsoleAuthFixture(t)
+				var syncCalls atomic.Int32
+				v := &consoleStubVerifier{
+					locked:  true,
+					corePub: fx.corePub,
+					fn: func([penlock.PubKeySize]byte, int64) (verify.VerifiedDevice, error) {
+						return verify.VerifiedDevice{}, tc.err
+					},
+					deviceFn: func([penlock.PubKeySize]byte, int64) (verify.VerifiedDevice, error) {
+						return verify.VerifiedDevice{}, tc.err
+					},
+				}
+				aliceSt, aliceWho := fx.peerStatusAndWhoIs(fx.aliceLaptopKey, "100.64.0.10", "alice@", nil)
+				lookup := func(context.Context, string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+					return aliceSt, aliceWho, nil
+				}
+				h, err := WrapConsoleAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusOK)
+				}), ConsoleAuthConfig{
+					OwnerMemberUID: fx.aliceUID,
+					ConsoleFQDN:    consoleHost,
+					SelfNodePubKey: fx.aliceServerPub,
+					Verifier:       v,
+					Lookup:         lookup,
+					Now:            func() time.Time { return time.Unix(fx.now, 0) },
+					OnDemandSync: func(context.Context) error {
+						syncCalls.Add(1)
+						return nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := httptest.NewRequest(http.MethodGet, "https://"+consoleHost+"/api/overview", nil)
+				req.RemoteAddr = "100.64.0.10:55556"
+				req.Header.Set("Sec-Fetch-Site", "same-origin")
+				conn := &stubRemoteConn{remote: &net.TCPAddr{IP: net.ParseIP("100.64.0.10"), Port: 55556}}
+				ctx := ConsoleConnContext(v, lookup)(context.Background(), conn)
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req.WithContext(ctx))
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("terminal err %s: status=%d, want 403", tc.name, rec.Code)
+				}
+				if syncCalls.Load() != 0 {
+					t.Fatalf("terminal err %s MUST NOT trigger OnDemandSync, got %d calls", tc.name, syncCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("client cancel does not abort in-flight OnDemandSync and concurrent Owner coalesces (M-1)", func(t *testing.T) {
+		t.Parallel()
+		fx := newConsoleAuthFixture(t)
+		var (
+			approved      atomic.Bool
+			syncCalls     atomic.Int32
+			syncCtxFailed atomic.Bool
+		)
+		syncStarted := make(chan struct{})
+		allowSyncFinish := make(chan struct{})
+		syncCompleted := make(chan struct{})
+
+		v := &consoleStubVerifier{
+			locked:  true,
+			corePub: fx.corePub,
+			fn: func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+				if !approved.Load() {
+					return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
+				}
+				raw, ok := fx.byNode[nodePub]
+				if !ok {
+					return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
+				}
+				return verify.VerifyShareCaller(fx.snap, fx.rev, raw, nodePub, nowUnix, fx.now-120)
+			},
+			deviceFn: func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+				raw, ok := fx.byNode[nodePub]
+				if !ok {
+					return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
+				}
+				return verify.VerifyDeviceAttestation(fx.snap, fx.rev, raw, nodePub, nowUnix, fx.now-120)
+			},
+		}
+		aliceSt, aliceWho := fx.peerStatusAndWhoIs(fx.aliceLaptopKey, "100.64.0.10", "alice@", nil)
+		lookup := func(context.Context, string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+			return aliceSt, aliceWho, nil
+		}
+
+		h, err := WrapConsoleAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}), ConsoleAuthConfig{
+			OwnerMemberUID: fx.aliceUID,
+			ConsoleFQDN:    consoleHost,
+			SelfNodePubKey: fx.aliceServerPub,
+			Verifier:       v,
+			Lookup:         lookup,
+			Now:            func() time.Time { return time.Unix(fx.now, 0) },
+			OnDemandSync: func(ctx context.Context) error {
+				syncCalls.Add(1)
+				close(syncStarted)
+				select {
+				case <-allowSyncFinish:
+				case <-ctx.Done():
+					syncCtxFailed.Store(true)
+					close(syncCompleted)
+					return ctx.Err()
+				}
+				if ctx.Err() != nil {
+					syncCtxFailed.Store(true)
+				}
+				approved.Store(true)
+				close(syncCompleted)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Request #1 starts sync, then cancels its request context immediately (simulating TCP drop).
+		req1Ctx, cancel1 := context.WithCancel(context.Background())
+		req1Done := make(chan int, 1)
+		go func() {
+			req := httptest.NewRequest(http.MethodGet, "https://"+consoleHost+"/api/overview", nil)
+			req.RemoteAddr = "100.64.0.10:55561"
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			conn := &stubRemoteConn{remote: &net.TCPAddr{IP: net.ParseIP("100.64.0.10"), Port: 55561}}
+			ctx := ConsoleConnContext(v, lookup)(req1Ctx, conn)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req.WithContext(ctx))
+			req1Done <- rec.Code
+		}()
+
+		<-syncStarted
+		cancel1()
+		// Request #1 returns promptly upon client cancel (403) without aborting the sync.
+		if code1 := <-req1Done; code1 != http.StatusForbidden {
+			t.Fatalf("cancelled req1 status=%d, want 403", code1)
+		}
+
+		// Two simultaneous Owner requests arrive while the sync is still in flight;
+		// both MUST coalesce onto the running sync and BOTH succeed 200 OK!
+		var wg sync.WaitGroup
+		codes := make([]int, 2)
+		for i := range 2 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				req := httptest.NewRequest(http.MethodGet, "https://"+consoleHost+"/api/overview", nil)
+				req.RemoteAddr = "100.64.0.10:55562"
+				req.Header.Set("Sec-Fetch-Site", "same-origin")
+				conn := &stubRemoteConn{remote: &net.TCPAddr{IP: net.ParseIP("100.64.0.10"), Port: 55562}}
+				ctx := ConsoleConnContext(v, lookup)(context.Background(), conn)
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req.WithContext(ctx))
+				codes[idx] = rec.Code
+			}(i)
+		}
+		// Give both Owner goroutines a moment to queue onto inFlight before releasing sync.
+		time.Sleep(25 * time.Millisecond)
+		close(allowSyncFinish)
+		<-syncCompleted
+		wg.Wait()
+
+		if syncCtxFailed.Load() {
+			t.Fatal("OnDemandSync context was erroneously cancelled by req1's client cancel")
+		}
+		if syncCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 coalesced OnDemandSync call, got %d", syncCalls.Load())
+		}
+		for i, c := range codes {
+			if c != http.StatusOK {
+				t.Fatalf("coalesced Owner req[%d] status=%d, want 200", i, c)
+			}
+		}
+	})
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -117,11 +118,14 @@ type cliHandlers struct {
 	shareStart    func(name, target, rawLink string, o options) error
 	shareList     func(pen string, asJSON bool) error
 	shareStop     func(name string, o options) error
+	connect       func(ctx context.Context, o options) error
+	uiConsole     func(ctx context.Context, o options) error
 	lock          lockService
 	bridge        func(bo bridge.Options) error
 	agent         func(dir string) error
 	agentLogout   func(dir string)
 	shareRun      func(dir string) error
+	hostdRun      func(ctx context.Context, dir string) error
 	startDetached func(kind, dir string) error
 }
 
@@ -190,11 +194,16 @@ func defaultCLIHandlers() cliHandlers {
 		},
 		shareList:   func(pen string, asJSON bool) error { return share.List(pen, asJSON, u) },
 		shareStop:   func(name string, o options) error { return share.StopCmd(name, o.pen, o.force, u) },
+		connect:     func(ctx context.Context, o options) error { return defaultConnectRunner(u).run(ctx, o) },
+		uiConsole:   func(ctx context.Context, o options) error { return defaultUIRunner(u).run(ctx, o) },
 		lock:        newDefaultLockService(),
 		bridge:      bridge.RunCommand,
 		agent:       agent.Run,
 		agentLogout: agent.Logout,
 		shareRun:    func(dir string) error { return share.RunProcess(dir, u) },
+		hostdRun: func(ctx context.Context, dir string) error {
+			return defaultConnectRunner(u).runDaemonForeground(ctx, dir, options{})
+		},
 		startDetached: func(kind, dir string) error {
 			exe, err := fsutil.ResolvedExePath()
 			if err != nil {
@@ -205,6 +214,9 @@ func defaultCLIHandlers() cliHandlers {
 				return platform.StartDetached(exe, dir)
 			case "share":
 				_, err := platform.SpawnDetached(filepath.Join(dir, "share.log"), exe, "__share-run", dir)
+				return err
+			case "hostd":
+				_, err := platform.SpawnDetached(filepath.Join(dir, "hostd.log"), exe, "__hostd-run", dir)
 				return err
 			default:
 				return usageErrorf("unknown detached target %q", kind)
@@ -350,6 +362,8 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 		newRestartCmd(h, &o),
 		newBrowserSetupCmd(h, &o),
 		newShareCmd(h, u, &o),
+		newConnectCmd(h, u, &o),
+		newUICmd(h, &o),
 		newLockCmd(h, u, &o),
 		newBridgeCmd(h),
 		newVersionCmd(h),

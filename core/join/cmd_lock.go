@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -89,6 +90,14 @@ type LockInviteResult struct {
 	ExpiresAt time.Time
 }
 
+// LockConnectCodeResult describes a newly minted genesis-pinned one-time setup
+// token for connecting a headless machine to a Pen Lock-enabled pen.
+type LockConnectCodeResult struct {
+	PenZone   string
+	Token     string
+	ExpiresAt time.Time
+}
+
 // LockPendingDevice holds candidate device details fetched before SAS confirmation.
 type LockPendingDevice struct {
 	PenZone     string
@@ -165,6 +174,17 @@ type LockApproveSiteResult struct {
 	Delegated     bool
 	VerifiedSAS   string
 	TKAHead       string
+}
+
+// LockSiteUnshareResult describes a completed signed SiteAttestation unshare
+// tombstone (node_pubkey = ∅) preventing replay of older site attestations.
+type LockSiteUnshareResult struct {
+	PenZone   string
+	FQDN      string
+	MemberID  string
+	SiteSeq   uint64
+	Delegated bool
+	TKAHead   string
 }
 
 // LockKickResult summarizes revlog append, direct WG push, control relay, and registrar kick.
@@ -384,10 +404,12 @@ type lockService interface {
 	Init(ctx context.Context, pen string, opts LockInitOpts) (*LockInitResult, error)
 	AckInit(ctx context.Context, pen string) error
 	Invite(ctx context.Context, pen, handle, role string) (*LockInviteResult, error)
+	ConnectCode(ctx context.Context, pen string) (*LockConnectCodeResult, error)
 	LookupPendingApproval(ctx context.Context, pen, target string) (*LockPendingDevice, error)
 	Approve(ctx context.Context, pen string, req LockApproveRequest) (*LockApproveResult, error)
 	LookupPendingSiteApproval(ctx context.Context, pen, fqdn, target string) (*LockPendingSite, error)
 	ApproveSite(ctx context.Context, pen string, req LockApproveSiteRequest) (*LockApproveSiteResult, error)
+	UnshareSite(ctx context.Context, pen, fqdn string) (*LockSiteUnshareResult, error)
 	Kick(ctx context.Context, pen, handle string) (*LockKickResult, error)
 	Demote(ctx context.Context, pen, handle string) (*LockDemoteResult, error)
 	LookupRemoveKeyPlan(ctx context.Context, pen, keyID, reason string) (*LockRemoveKeyPlan, error)
@@ -424,6 +446,9 @@ func (unconfiguredLockService) AckInit(context.Context, string) error {
 func (unconfiguredLockService) Invite(context.Context, string, string, string) (*LockInviteResult, error) {
 	return nil, errLockRuntimePending()
 }
+func (unconfiguredLockService) ConnectCode(context.Context, string) (*LockConnectCodeResult, error) {
+	return nil, errLockRuntimePending()
+}
 func (unconfiguredLockService) LookupPendingApproval(context.Context, string, string) (*LockPendingDevice, error) {
 	return nil, errLockRuntimePending()
 }
@@ -434,6 +459,9 @@ func (unconfiguredLockService) LookupPendingSiteApproval(context.Context, string
 	return nil, errLockRuntimePending()
 }
 func (unconfiguredLockService) ApproveSite(context.Context, string, LockApproveSiteRequest) (*LockApproveSiteResult, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) UnshareSite(context.Context, string, string) (*LockSiteUnshareResult, error) {
 	return nil, errLockRuntimePending()
 }
 func (unconfiguredLockService) Kick(context.Context, string, string) (*LockKickResult, error) {
@@ -787,14 +815,51 @@ func (r *lockRunner) runInvite(ctx context.Context, pen, rawHandle, rawRole stri
 	return nil
 }
 
-func (r *lockRunner) runApprove(ctx context.Context, pen, rawTarget, sasFlag string) error {
+func (r *lockRunner) runConnectCode(ctx context.Context, pen string) error {
+	qPen, err := resolveLockPenFlag(pen)
+	if err != nil {
+		return err
+	}
+	res, err := r.svc.ConnectCode(ctx, qPen)
+	if err != nil {
+		return err
+	}
+	if res == nil || strings.TrimSpace(res.Token) == "" {
+		return errorf("connect-code returned an empty token")
+	}
+	if hasURLScheme(res.Token) {
+		return errorf("refusing connect-code output: locked-pen machine setup codes must never be URLs")
+	}
+	kind, tok, classErr := penlock.ClassifyJoinInput(res.Token)
+	if tok != nil {
+		tok.Zeroize()
+	}
+	if kind != penlock.JoinInputPenLockGroup {
+		if classErr != nil {
+			return errorf("refusing connect-code output: invalid genesis-pinned server token (%v)", classErr)
+		}
+		return errorf("refusing connect-code output: expected a seed-less genesis-pinned server token")
+	}
+
+	r.ui.Say("Pen Lock machine setup code (pen: %s)", orDash(res.PenZone))
+	if !res.ExpiresAt.IsZero() {
+		r.ui.Say("Expires: %s", res.ExpiresAt.UTC().Format(time.RFC3339))
+	}
+	r.ui.Say("\n%s\n", res.Token)
+	r.ui.Say("⚠ Treat this one-time code like a password — anyone with it can enroll a machine onto %s until it expires.", lockPenLabel(res.PenZone))
+	r.ui.Say("On the machine you want to connect, run '%s connect' and paste this code at the hidden prompt (or pipe via '%s connect --link-stdin').", cliBinaryName(), cliBinaryName())
+	r.ui.Say("Never pass setup codes as command-line arguments.")
+	return nil
+}
+
+func (r *lockRunner) runApprove(ctx context.Context, pen, rawTarget, sasFlag, memberFlag string) error {
 	qPen, err := resolveLockPenFlag(pen)
 	if err != nil {
 		return err
 	}
 	target := strings.TrimSpace(rawTarget)
 	if target == "" {
-		return usageErrorf("usage: %s lock approve <device-or-nodekey> [--sas <6-digit>] [--pen <pen>]", cliBinaryName())
+		return usageErrorf("usage: %s lock approve <device-or-nodekey> [--sas <6-digit>] [--member <handle>] [--pen <pen>]", cliBinaryName())
 	}
 	var normalizedSAS string
 	if strings.TrimSpace(sasFlag) != "" {
@@ -803,6 +868,7 @@ func (r *lockRunner) runApprove(ctx context.Context, pen, rawTarget, sasFlag str
 			return err
 		}
 	}
+	expectedMember := strings.TrimSpace(memberFlag)
 
 	cand, err := r.svc.LookupPendingApproval(ctx, qPen, target)
 	if err != nil {
@@ -844,16 +910,33 @@ func (r *lockRunner) runApprove(ctx context.Context, pen, rawTarget, sasFlag str
 	}
 	r.ui.Say("  SAS fingerprint:  %s", sas.String())
 
-	// Global --yes NEVER bypasses out-of-band SAS confirmation.
+	if expectedMember != "" {
+		if cand.Handle == "" || !strings.EqualFold(expectedMember, cand.Handle) {
+			return errorf("member handle mismatch for %q: expected %q, candidate reports %q (refusing to approve)", target, expectedMember, orDash(cand.Handle))
+		}
+	}
+
+	// Global --yes NEVER bypasses out-of-band SAS or owning-member confirmation.
 	if normalizedSAS != "" {
 		if !sasMatches(sas.Numeric, normalizedSAS) {
 			return errorf("SAS fingerprint mismatch for %q: refusing to approve (verify the 6-digit code shown on the joining device)", target)
 		}
+		if expectedMember == "" {
+			if !r.ui.IsTerminal() {
+				return errorf("non-interactive approval with --sas requires --member <handle> to confirm the owning member identity (refusing to approve %q)", target)
+			}
+			prompt := fmt.Sprintf("Confirm owner handle %s (member ID: %s) and verified SAS %s, and approve %q?",
+				orDash(cand.Handle), orDash(cand.MemberUID), sas.String(), target)
+			if !r.ui.Confirm(prompt) {
+				return errorf("aborted: device approval cancelled")
+			}
+		}
 	} else {
 		if !r.ui.IsTerminal() {
-			return errorf("approving %q requires interactive SAS confirmation on a terminal or --sas <6-digit> (--yes cannot bypass SAS verification)", target)
+			return errorf("approving %q requires interactive SAS confirmation on a terminal or --sas <6-digit> --member <handle> (--yes cannot bypass SAS verification)", target)
 		}
-		prompt := fmt.Sprintf("Confirm the joining device shows exact SAS %s and approve %q?", sas.String(), target)
+		prompt := fmt.Sprintf("Confirm the joining device for handle %s (member ID: %s) shows exact SAS %s and approve %q?",
+			orDash(cand.Handle), orDash(cand.MemberUID), sas.String(), target)
 		if !r.ui.Confirm(prompt) {
 			return errorf("aborted: device approval cancelled")
 		}
@@ -983,6 +1066,53 @@ func (r *lockRunner) runApproveSite(ctx context.Context, pen, rawFQDN, rawTarget
 	r.ui.Say("  Verified Site SAS: %s", sas.String())
 	if res.TKAHead != "" {
 		r.ui.Say("  TKA head:          %s", res.TKAHead)
+	}
+	return nil
+}
+
+func (r *lockRunner) runUnshareSite(ctx context.Context, pen, rawFQDN string, yes bool) error {
+	qPen, err := resolveLockPenFlag(pen)
+	if err != nil {
+		return err
+	}
+	fqdn := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawFQDN), "."))
+	if fqdn == "" || strings.Contains(fqdn, "*") || strings.Contains(fqdn, "://") ||
+		net.ParseIP(fqdn) != nil || !link.ValidPublicDNSName(fqdn) {
+		return usageErrorf("invalid site FQDN %q: expected a full site hostname (for example: blog.<pen>)", rawFQDN)
+	}
+	if !yes {
+		if !r.ui.IsTerminal() {
+			return errorf("unsharing site %q requires interactive confirmation on a terminal or --yes", fqdn)
+		}
+		if !r.ui.Confirm(fmt.Sprintf("Publish a signed Pen Lock unshare tombstone (node_pubkey = ∅) for %s on %s?", fqdn, lockPenLabel(qPen))) {
+			return errorf("aborted: site unshare cancelled")
+		}
+	}
+
+	res, err := r.svc.UnshareSite(ctx, qPen, fqdn)
+	if err != nil {
+		return err
+	}
+	if res == nil {
+		return errorf("unshare-site returned empty result")
+	}
+	outFQDN := res.FQDN
+	if outFQDN == "" {
+		outFQDN = fqdn
+	}
+	r.ui.Say("✓ Unshared site %s (pen: %s)", outFQDN, orDash(res.PenZone))
+	r.ui.Say("  Tombstone:        node_pubkey = ∅")
+	r.ui.Say("  Site seq:         %d", res.SiteSeq)
+	if res.MemberID != "" {
+		r.ui.Say("  Member ID:        %s", res.MemberID)
+	}
+	if res.Delegated {
+		r.ui.Say("  Signing authority: delegated member")
+	} else {
+		r.ui.Say("  Signing authority: owner")
+	}
+	if res.TKAHead != "" {
+		r.ui.Say("  TKA head:         %s", res.TKAHead)
 	}
 	return nil
 }
@@ -1362,7 +1492,7 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 			}
 			r.ui.Say("\nLost personal devices to delete & revoke (%d) (labels are self-reported):", len(plan.LostPersonalDevices))
 			if len(plan.LostPersonalDevices) == 0 {
-				r.ui.Say("  (none)")
+				r.ui.Say("  (none — no local attestation; control/lost-key devices still revoked)")
 			}
 			for _, dev := range plan.LostPersonalDevices {
 				r.ui.Say("  - %s", dev)
@@ -1737,16 +1867,29 @@ func newLockCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 	}
 	inviteC.Flags().StringVar(&inviteRole, "role", penlock.RoleMember, "role for invited member: member or admin (owner is forbidden)")
 
-	var approveSAS string
+	connectCodeC := &cobra.Command{
+		Use:   "connect-code",
+		Short: "Mint a genesis-pinned one-time setup code for connecting a machine to this locked pen",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runConnectCode(cmdContext(cmd), lockPen)
+		},
+	}
+
+	var (
+		approveSAS    string
+		approveMember string
+	)
 	approveC := &cobra.Command{
 		Use:   "approve <device-or-nodekey>",
 		Short: "Approve a pending device after out-of-band SAS verification",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runApprove(cmdContext(cmd), lockPen, args[0], approveSAS)
+			return r.runApprove(cmdContext(cmd), lockPen, args[0], approveSAS, approveMember)
 		},
 	}
 	approveC.Flags().StringVar(&approveSAS, "sas", "", "6-digit out-of-band SAS fingerprint shown on the joining device (e.g. 123-456)")
+	approveC.Flags().StringVar(&approveMember, "member", "", "expected owning member handle to verify alongside --sas (required non-interactively)")
 
 	var approveSiteSAS string
 	approveSiteC := &cobra.Command{
@@ -1758,6 +1901,15 @@ func newLockCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 		},
 	}
 	approveSiteC.Flags().StringVar(&approveSiteSAS, "sas", "", "6-digit out-of-band Site SAS fingerprint shown on the headless server (e.g. 123-456)")
+
+	unshareSiteC := &cobra.Command{
+		Use:   "unshare-site <fqdn>",
+		Short: "Publish a signed SiteAttestation unshare tombstone (node_pubkey = ∅) for a site",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runUnshareSite(cmdContext(cmd), lockPen, args[0], o.yes)
+		},
+	}
 
 	kickC := &cobra.Command{
 		Use:   "kick <handle>",
@@ -1837,8 +1989,10 @@ func newLockCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 		statusC,
 		initC,
 		inviteC,
+		connectCodeC,
 		approveC,
 		approveSiteC,
+		unshareSiteC,
 		kickC,
 		demoteC,
 		removeKeyC,

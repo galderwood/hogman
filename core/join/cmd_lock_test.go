@@ -18,10 +18,12 @@ type fakeLockService struct {
 	initFn                func(ctx context.Context, pen string, opts LockInitOpts) (*LockInitResult, error)
 	ackInitFn             func(ctx context.Context, pen string) error
 	inviteFn              func(ctx context.Context, pen, handle, role string) (*LockInviteResult, error)
+	connectCodeFn         func(ctx context.Context, pen string) (*LockConnectCodeResult, error)
 	lookupApproveFn       func(ctx context.Context, pen, target string) (*LockPendingDevice, error)
 	approveFn             func(ctx context.Context, pen string, req LockApproveRequest) (*LockApproveResult, error)
 	lookupSiteApproveFn   func(ctx context.Context, pen, fqdn, target string) (*LockPendingSite, error)
 	approveSiteFn         func(ctx context.Context, pen string, req LockApproveSiteRequest) (*LockApproveSiteResult, error)
+	unshareSiteFn         func(ctx context.Context, pen, fqdn string) (*LockSiteUnshareResult, error)
 	kickFn                func(ctx context.Context, pen, handle string) (*LockKickResult, error)
 	demoteFn              func(ctx context.Context, pen, handle string) (*LockDemoteResult, error)
 	lookupRemoveKeyPlanFn func(ctx context.Context, pen, keyID, reason string) (*LockRemoveKeyPlan, error)
@@ -49,6 +51,9 @@ func (f *fakeLockService) AckInit(ctx context.Context, pen string) error {
 func (f *fakeLockService) Invite(ctx context.Context, pen, handle, role string) (*LockInviteResult, error) {
 	return f.inviteFn(ctx, pen, handle, role)
 }
+func (f *fakeLockService) ConnectCode(ctx context.Context, pen string) (*LockConnectCodeResult, error) {
+	return f.connectCodeFn(ctx, pen)
+}
 func (f *fakeLockService) LookupPendingApproval(ctx context.Context, pen, target string) (*LockPendingDevice, error) {
 	return f.lookupApproveFn(ctx, pen, target)
 }
@@ -60,6 +65,9 @@ func (f *fakeLockService) LookupPendingSiteApproval(ctx context.Context, pen, fq
 }
 func (f *fakeLockService) ApproveSite(ctx context.Context, pen string, req LockApproveSiteRequest) (*LockApproveSiteResult, error) {
 	return f.approveSiteFn(ctx, pen, req)
+}
+func (f *fakeLockService) UnshareSite(ctx context.Context, pen, fqdn string) (*LockSiteUnshareResult, error) {
+	return f.unshareSiteFn(ctx, pen, fqdn)
 }
 func (f *fakeLockService) Kick(ctx context.Context, pen, handle string) (*LockKickResult, error) {
 	return f.kickFn(ctx, pen, handle)
@@ -115,7 +123,7 @@ func TestLockHelpAndUnconfiguredDefault(t *testing.T) {
 		t.Fatalf("lock --help rc=%d err=%q", rc, errOut.String())
 	}
 	for _, sub := range []string{
-		"status", "init", "invite", "approve", "approve-site", "kick",
+		"status", "init", "invite", "connect-code", "approve", "approve-site", "unshare-site", "kick",
 		"demote", "remove-key", "relink", "reset-clock-watermark", "revive",
 	} {
 		if !strings.Contains(out.String(), sub) {
@@ -458,7 +466,7 @@ func TestLockApproveSASVerificationAndNoYesBypass(t *testing.T) {
 				},
 			}
 			u := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
-			rc := runCLI([]string{"lock", "approve", "alice-laptop", "--sas", sasArg}, cliHandlers{
+			rc := runCLI([]string{"lock", "approve", "alice-laptop", "--sas", sasArg, "--member", "alice"}, cliHandlers{
 				ui: u, out: &out, errOut: &errOut, lock: svc,
 			})
 			if rc != 0 || gotReq.VerifiedSAS != wantSAS.Numeric || gotReq.NodePubKeyHex != hex.EncodeToString(nodePub[:]) || gotReq.MemberUID != baseCandidate.MemberUID || gotReq.Handle != "alice" || gotReq.Kind != penlock.KindPersonal {
@@ -469,6 +477,101 @@ func TestLockApproveSASVerificationAndNoYesBypass(t *testing.T) {
 					t.Fatalf("approve output missing %q:\n%s", want, out.String())
 				}
 			}
+		}
+	})
+
+	t.Run("H-1: non-terminal --sas without --member fails closed", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		svc := &fakeLockService{
+			lookupApproveFn: func(context.Context, string, string) (*LockPendingDevice, error) {
+				return baseCandidate, nil
+			},
+			approveFn: func(context.Context, string, LockApproveRequest) (*LockApproveResult, error) {
+				t.Fatal("Approve must NEVER be called non-interactively without --member")
+				return nil, nil
+			},
+		}
+		u := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+		rc := runCLI([]string{"lock", "approve", "alice-laptop", "--sas", wantSAS.Numeric}, cliHandlers{
+			ui: u, out: &out, errOut: &errOut, lock: svc,
+		})
+		if rc != 1 || !strings.Contains(errOut.String(), "--member") {
+			t.Fatalf("missing --member: rc=%d err=%q", rc, errOut.String())
+		}
+	})
+
+	t.Run("H-1: mismatched --member handle fails closed even with valid --sas", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		svc := &fakeLockService{
+			lookupApproveFn: func(context.Context, string, string) (*LockPendingDevice, error) {
+				return baseCandidate, nil
+			},
+			approveFn: func(context.Context, string, LockApproveRequest) (*LockApproveResult, error) {
+				t.Fatal("Approve must NEVER be called when --member does not match candidate handle")
+				return nil, nil
+			},
+		}
+		u := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+		rc := runCLI([]string{"lock", "approve", "alice-laptop", "--sas", wantSAS.Numeric, "--member", "mallory"}, cliHandlers{
+			ui: u, out: &out, errOut: &errOut, lock: svc,
+		})
+		if rc != 1 || !strings.Contains(errOut.String(), "member handle mismatch") {
+			t.Fatalf("wrong --member: rc=%d err=%q", rc, errOut.String())
+		}
+	})
+
+	t.Run("H-1: interactive TTY with --sas and omitted --member still requires Confirm showing Handle, Member ID, and SAS", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		var gotPrompt string
+		approved := false
+		svc := &fakeLockService{
+			lookupApproveFn: func(context.Context, string, string) (*LockPendingDevice, error) {
+				return baseCandidate, nil
+			},
+			approveFn: func(_ context.Context, _ string, req LockApproveRequest) (*LockApproveResult, error) {
+				approved = true
+				return &LockApproveResult{Target: req.Target, Handle: req.Handle, Kind: req.Kind, VerifiedSAS: req.VerifiedSAS}, nil
+			},
+		}
+		// Declined confirmation aborts even when --sas matched!
+		uDecline := &ui.UI{
+			Out:          &out,
+			Err:          &errOut,
+			IsTerminalFn: func() bool { return true },
+			ConfirmFn: func(prompt string) bool {
+				gotPrompt = prompt
+				return false
+			},
+		}
+		rc := runCLI([]string{"lock", "approve", "alice-laptop", "--sas", wantSAS.Numeric}, cliHandlers{
+			ui: uDecline, out: &out, errOut: &errOut, lock: svc,
+		})
+		if rc != 1 || approved {
+			t.Fatalf("declined TTY --sas without --member: rc=%d approved=%v err=%q", rc, approved, errOut.String())
+		}
+		for _, want := range []string{"alice", baseCandidate.MemberUID, wantSAS.String()} {
+			if !strings.Contains(gotPrompt, want) {
+				t.Fatalf("TTY --sas confirmation prompt missing %q: %q", want, gotPrompt)
+			}
+		}
+
+		// Accepted confirmation approves cleanly.
+		out.Reset()
+		errOut.Reset()
+		uAccept := &ui.UI{
+			Out:          &out,
+			Err:          &errOut,
+			IsTerminalFn: func() bool { return true },
+			ConfirmFn:    func(string) bool { return true },
+		}
+		rc = runCLI([]string{"lock", "approve", "alice-laptop", "--sas", wantSAS.Numeric}, cliHandlers{
+			ui: uAccept, out: &out, errOut: &errOut, lock: svc,
+		})
+		if rc != 0 || !approved {
+			t.Fatalf("accepted TTY --sas without --member: rc=%d approved=%v err=%q", rc, approved, errOut.String())
 		}
 	})
 
@@ -1528,6 +1631,249 @@ func TestLockApproveSiteSASAndDemoteControlRelayWarning_H4Low5(t *testing.T) {
 			}
 			if !synced && !strings.Contains(out.String(), "Control relay push did not complete") {
 				t.Fatalf("synced=false missing warning:\n%s", out.String())
+			}
+		}
+	})
+}
+
+func TestLockUnshareSiteAndRelinkEmptyLostLabel(t *testing.T) {
+	t.Parallel()
+	zone := "bobo.pens.example.com"
+	fqdn := "blog." + zone
+
+	t.Run("unshare-site rejects invalid FQDNs with exit 2", func(t *testing.T) {
+		t.Parallel()
+		for _, bad := range []string{
+			"blog",
+			"*.bobo.pens.example.com",
+			"https://blog.bobo.pens.example.com",
+			"100.64.0.10",
+			"../evil.pens.example.com",
+			"bad_name.bobo.pens.example.com",
+		} {
+			var out, errOut bytes.Buffer
+			svc := &fakeLockService{
+				unshareSiteFn: func(context.Context, string, string) (*LockSiteUnshareResult, error) {
+					t.Fatalf("UnshareSite must not be called for invalid FQDN %q", bad)
+					return nil, nil
+				},
+			}
+			rc := runCLI([]string{"lock", "unshare-site", bad, "--yes"}, cliHandlers{
+				ui:     &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }},
+				out:    &out,
+				errOut: &errOut,
+				lock:   svc,
+			})
+			if rc != 2 {
+				t.Errorf("unshare-site %q: rc=%d, want 2 (err=%q)", bad, rc, errOut.String())
+			}
+		}
+	})
+
+	t.Run("unshare-site requires confirmation on non-TTY without --yes", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		svc := &fakeLockService{
+			unshareSiteFn: func(context.Context, string, string) (*LockSiteUnshareResult, error) {
+				t.Fatal("UnshareSite must not run without confirmation")
+				return nil, nil
+			},
+		}
+		u := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+		rc := runCLI([]string{"lock", "unshare-site", fqdn}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
+		if rc != 1 || !strings.Contains(errOut.String(), "requires interactive confirmation") {
+			t.Fatalf("rc=%d err=%q", rc, errOut.String())
+		}
+	})
+
+	t.Run("unshare-site interactive decline aborts", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		svc := &fakeLockService{
+			unshareSiteFn: func(context.Context, string, string) (*LockSiteUnshareResult, error) {
+				t.Fatal("UnshareSite must not run when declined")
+				return nil, nil
+			},
+		}
+		u := &ui.UI{
+			Out:          &out,
+			Err:          &errOut,
+			IsTerminalFn: func() bool { return true },
+			ConfirmFn:    func(string) bool { return false },
+		}
+		rc := runCLI([]string{"lock", "unshare-site", fqdn}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
+		if rc != 1 || !strings.Contains(errOut.String(), "cancelled") {
+			t.Fatalf("rc=%d err=%q", rc, errOut.String())
+		}
+	})
+
+	t.Run("unshare-site succeeds with --yes and prints signed tombstone FQDN + SiteSeq + empty node_pubkey", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		var gotPen, gotFQDN string
+		svc := &fakeLockService{
+			unshareSiteFn: func(_ context.Context, pen, target string) (*LockSiteUnshareResult, error) {
+				gotPen, gotFQDN = pen, target
+				return &LockSiteUnshareResult{
+					PenZone:   zone,
+					FQDN:      target,
+					MemberID:  "0195a000-0000-7000-8000-000000000001",
+					SiteSeq:   7,
+					Delegated: false,
+					TKAHead:   "head-tombstone-7",
+				}, nil
+			},
+		}
+		u := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+		rc := runCLI([]string{"lock", "unshare-site", "BLOG." + zone + ".", "--pen", "bobo", "--yes"}, cliHandlers{
+			ui:     u,
+			out:    &out,
+			errOut: &errOut,
+			lock:   svc,
+		})
+		if rc != 0 || gotPen != "bobo" || gotFQDN != fqdn {
+			t.Fatalf("rc=%d pen=%q fqdn=%q err=%q", rc, gotPen, gotFQDN, errOut.String())
+		}
+		for _, want := range []string{
+			"Unshared site " + fqdn,
+			"node_pubkey = ∅",
+			"Site seq:         7",
+			"head-tombstone-7",
+		} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("unshare-site output missing %q:\n%s", want, out.String())
+			}
+		}
+	})
+
+	t.Run("unshare-site succeeds interactively on TTY confirm", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		called := false
+		svc := &fakeLockService{
+			unshareSiteFn: func(_ context.Context, _, target string) (*LockSiteUnshareResult, error) {
+				called = true
+				return &LockSiteUnshareResult{
+					PenZone:   zone,
+					FQDN:      target,
+					SiteSeq:   3,
+					Delegated: true,
+				}, nil
+			},
+		}
+		u := &ui.UI{
+			Out:          &out,
+			Err:          &errOut,
+			IsTerminalFn: func() bool { return true },
+			ConfirmFn:    func(prompt string) bool { return strings.Contains(prompt, fqdn) },
+		}
+		rc := runCLI([]string{"lock", "unshare-site", fqdn}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
+		if rc != 0 || !called {
+			t.Fatalf("rc=%d called=%v err=%q", rc, called, errOut.String())
+		}
+		if !strings.Contains(out.String(), "delegated member") || !strings.Contains(out.String(), "Site seq:         3") {
+			t.Fatalf("unexpected interactive output:\n%s", out.String())
+		}
+	})
+
+	t.Run("relink plan empty LostPersonalDevices prints attestation clarification and self-reported label note", func(t *testing.T) {
+		t.Parallel()
+		seedToken, _, _ := makeTestPenLockTokens(t)
+		var out, errOut bytes.Buffer
+		svc := &fakeLockService{
+			planRelinkFn: func(context.Context, string, string) (*LockRelinkPlan, error) {
+				return &LockRelinkPlan{
+					PenZone:               zone,
+					Handle:                "alice",
+					MemberID:              "0195a000-0000-7000-8000-000000000010",
+					LostPersonalDevices:   nil,
+					OldMemberPubKeys:      1,
+					RevocationTargetsHash: "hash-empty-lost",
+				}, nil
+			},
+			relinkFn: func(_ context.Context, _, handle string, _ LockRelinkOpts) (*LockRelinkResult, error) {
+				return &LockRelinkResult{
+					PenZone:           zone,
+					Handle:            handle,
+					OwnerOverride:     false,
+					RevokedOldPubKeys: 1,
+					Token:             seedToken,
+				}, nil
+			},
+		}
+		u := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+		rc := runCLI([]string{"lock", "relink", "alice", "--confirm-relink"}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
+		if rc != 0 {
+			t.Fatalf("relink rc=%d err=%q", rc, errOut.String())
+		}
+		for _, want := range []string{
+			"(labels are self-reported)",
+			"  (none — no local attestation; control/lost-key devices still revoked)",
+		} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("relink output missing %q:\n%s", want, out.String())
+			}
+		}
+	})
+}
+
+func TestLockConnectCode(t *testing.T) {
+	t.Parallel()
+	seedToken, groupToken, _ := makeTestPenLockTokens(t)
+
+	t.Run("prints genesis-pinned setup token and hidden-prompt connect instructions", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		var gotPen string
+		exp := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
+		svc := &fakeLockService{
+			connectCodeFn: func(_ context.Context, pen string) (*LockConnectCodeResult, error) {
+				gotPen = pen
+				return &LockConnectCodeResult{
+					PenZone:   "bobo.pens.example.com",
+					Token:     groupToken,
+					ExpiresAt: exp,
+				}, nil
+			},
+		}
+		u := &ui.UI{Out: &out, Err: &errOut}
+		rc := runCLI([]string{"lock", "connect-code", "--pen", "bobo"}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
+		if rc != 0 || gotPen != "bobo" {
+			t.Fatalf("lock connect-code: rc=%d pen=%q err=%q", rc, gotPen, errOut.String())
+		}
+		got := out.String()
+		for _, want := range []string{
+			"bobo.pens.example.com",
+			exp.Format(time.RFC3339),
+			groupToken,
+			"hogman connect",
+			"hidden prompt",
+			"--link-stdin",
+			"Never pass setup codes as command-line arguments",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("connect-code output missing %q:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("refuses URL or member_seed token fail-closed", func(t *testing.T) {
+		t.Parallel()
+		for _, bad := range []string{
+			"https://bobo.gate.example.com/join#s=k7m4-p9x2-q3w8",
+			seedToken,
+			"bobo/k7m4-p9x2-q3w8",
+		} {
+			var out, errOut bytes.Buffer
+			svc := &fakeLockService{
+				connectCodeFn: func(context.Context, string) (*LockConnectCodeResult, error) {
+					return &LockConnectCodeResult{PenZone: "bobo.pens.example.com", Token: bad}, nil
+				},
+			}
+			u := &ui.UI{Out: &out, Err: &errOut}
+			rc := runCLI([]string{"lock", "connect-code"}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
+			if rc != 1 || strings.Contains(out.String(), bad) {
+				t.Errorf("bad connect-code %q: rc=%d out=%q err=%q", bad, rc, out.String(), errOut.String())
 			}
 		}
 	})

@@ -84,6 +84,27 @@
   margin-top: 0.6rem;
 }
 
+.host-penlock-note {
+  margin: 0.1rem 0 0.2rem;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-left: 3.5px solid var(--accent);
+  color: var(--ink);
+  font-size: 0.86rem;
+  line-height: 1.48;
+}
+
+.host-install-note {
+  margin: 0.75rem 0 0;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--border-soft);
+  line-height: 1.48;
+}
+
+#host-personal-tip {
+  margin: 0.35rem 0 0;
+}
+
 .card-foot-tip {
   margin: 0.85rem 0 0;
   padding-top: 0.75rem;

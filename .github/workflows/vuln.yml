@@ -44,7 +44,7 @@ jobs:
               while IFS= read -r f; do
                 [ -n "$f" ] || continue
                 case "$f" in
-                  *.go|*/go.mod|*/go.sum|go.mod|go.sum|core/build-tags-allowlist.txt|core/mobile-build-tags-allowlist.txt|*/build-tags.txt|.github/workflows/vuln.yml)
+                  *.go|*/go.mod|*/go.sum|go.mod|go.sum|core/build-tags-allowlist.txt|core/registrar-build-tags-allowlist.txt|core/mobile-build-tags-allowlist.txt|*/build-tags.txt|.github/workflows/vuln.yml)
                     run_go=true
                     ;;
                 esac
@@ -56,17 +56,22 @@ jobs:
           echo "run_go=$run_go" >> "$GITHUB_OUTPUT"
           echo "Vuln path gate: run_go=$run_go"
 
-  govulncheck:
-    name: govulncheck
+  # Unrolled into explicit job names (not a matrix) so docs-only PRs skipping
+  # govulncheck still report the exact required check names to branch protection.
+  govulncheck-join:
+    name: govulncheck (core/join)
     needs: changes
-    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_go != 'false' }}
+    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.changes.result != 'success' || needs.changes.outputs.run_go != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        module: [core/join, core/registrar]
     steps:
+      - name: Fail closed if changes classifier failed
+        if: needs.changes.result != 'success'
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "changes job ended with $CHANGES_RESULT; failing closed" >&2
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -78,21 +83,53 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/bin/govulncheck
-          key: tool-govulncheck-v1.10.0-${{ runner.os }}-${{ matrix.module }}-${{ hashFiles('core/go.mod') }}
-      - name: govulncheck ${{ matrix.module }}
-        working-directory: ${{ matrix.module }}
-        env:
-          MODULE: ${{ matrix.module }}
+          key: tool-govulncheck-v1.10.0-${{ runner.os }}-core/join-${{ hashFiles('core/go.mod') }}
+      - name: govulncheck core/join
+        working-directory: core/join
         run: |
           set -euo pipefail
           gvc="$(go env GOPATH)/bin/govulncheck"
           if [ ! -x "$gvc" ]; then
             go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
           fi
-          case "$MODULE" in
-            core/join|core/registrar)
-              ts_tags="$(tr -d '\r\n' < build-tags.txt)"
-              export GOFLAGS="-tags=$ts_tags"
-              ;;
-          esac
+          ts_tags="$(tr -d '\r\n' < build-tags.txt)"
+          export GOFLAGS="-tags=$ts_tags"
+          "$gvc" ./... ../internal/...
+
+  govulncheck-registrar:
+    name: govulncheck (core/registrar)
+    needs: changes
+    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.changes.result != 'success' || needs.changes.outputs.run_go != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Fail closed if changes classifier failed
+        if: needs.changes.result != 'success'
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "changes job ended with $CHANGES_RESULT; failing closed" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: core/go.mod
+          cache: true
+          cache-dependency-path: core/go.*
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/bin/govulncheck
+          key: tool-govulncheck-v1.10.0-${{ runner.os }}-core/registrar-${{ hashFiles('core/go.mod') }}
+      - name: govulncheck core/registrar
+        working-directory: core/registrar
+        run: |
+          set -euo pipefail
+          gvc="$(go env GOPATH)/bin/govulncheck"
+          if [ ! -x "$gvc" ]; then
+            go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          fi
+          ts_tags="$(tr -d '\r\n' < build-tags.txt)"
+          export GOFLAGS="-tags=$ts_tags"
           "$gvc" ./... ../internal/...

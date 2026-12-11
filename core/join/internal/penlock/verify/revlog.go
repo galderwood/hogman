@@ -1,0 +1,234 @@
+package verify
+
+import (
+	"slices"
+
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+)
+
+// RevocationVerdict reports the outcome of applying one RevocationEntry.
+type RevocationVerdict struct {
+	Entry                penlock.RevocationEntry
+	EntryHash            [penlock.HashSize]byte
+	Duplicate            bool
+	HasGap               bool
+	EquivocationDetected bool
+	PrevHashMismatch     bool
+	WatermarkEligible    bool // true iff entry.IssuedAt <= now + MaxClockSkewSeconds
+}
+
+// ApplyRevocationEntry validates a raw canonical CBOR RevocationEntry against
+// snap and merges it into a cloned RevocationState using CRDT union, gap
+// buffering, and equivocation-fork rules.
+//
+// Valid entries from active non-removed authority keys with issued_at > now + 5m
+// STILL apply their revocations (with WatermarkEligible == false so the caller
+// does not advance ownerWatermark). Entries from removed or inactive keys are
+// rejected unconditionally without deleting previously persisted revocations.
+func ApplyRevocationEntry(
+	snap AuthoritySnapshot,
+	state RevocationState,
+	rawBytes []byte,
+	now int64,
+) (RevocationState, RevocationVerdict, error) {
+	canonical, err := snap.prepare()
+	if err != nil {
+		return state, RevocationVerdict{}, err
+	}
+	entry, err := penlock.DecodeRevocationEntry(rawBytes)
+	if err != nil {
+		return state, RevocationVerdict{}, err
+	}
+	if err := checkHeader(snap, canonical, entry.PenZone, entry.TKAStateID, entry.KeyAddedAUM); err != nil {
+		return state, RevocationVerdict{}, err
+	}
+	signerID := toArray32(entry.SignerKeyID)
+	pub, err := snap.ActiveKey(signerID)
+	if err != nil {
+		return state, RevocationVerdict{}, err
+	}
+	if !slices.Contains(snap.CanonicalChain[toArray32(entry.KeyAddedAUM)].AddedKeyIDs, signerID) {
+		return state, RevocationVerdict{}, ErrKeyAddedAUMMismatch
+	}
+	if err := entry.VerifySignature(pub); err != nil {
+		return state, RevocationVerdict{}, err
+	}
+
+	entryHash := penlock.HashCanonicalEntry(rawBytes)
+	prevHash := toArray32(entry.PrevHash)
+	watermarkEligible := now > 0 && entry.IssuedAt-now <= penlock.MaxClockSkewSeconds
+
+	next := state.Clone()
+	st := next.Signers[signerID]
+	if st == nil {
+		st = &SignerRevLogState{
+			AcceptedBySeq: make(map[uint64][][penlock.HashSize]byte),
+			Buffered:      make(map[uint64][]BufferedRevEntry),
+		}
+		next.Signers[signerID] = st
+	}
+
+	// Idempotent duplicate check (exact same canonical entry hash at same seq).
+	if slices.Contains(st.AcceptedBySeq[entry.Seq], entryHash) {
+		return next, RevocationVerdict{
+			Entry:                entry,
+			EntryHash:            entryHash,
+			Duplicate:            true,
+			HasGap:               st.HasGap,
+			EquivocationDetected: st.EquivocationDetected,
+			WatermarkEligible:    watermarkEligible,
+		}, nil
+	}
+
+	// Same-seq equivocation check: another distinct valid entry already exists at entry.Seq.
+	if len(st.AcceptedBySeq[entry.Seq]) > 0 {
+		st.EquivocationDetected = true
+	}
+	st.AcceptedBySeq[entry.Seq] = append(st.AcceptedBySeq[entry.Seq], entryHash)
+
+	// Immediately apply & persist all revocations into the monotonic local union
+	// regardless of seq gaps or equivocation forks.
+	applyTargets(&next, entry.Revocations)
+
+	prevHashMismatch := false
+	switch {
+	case entry.Seq == st.MaxSeq+1:
+		if linksToPredecessor(st, entry.Seq, prevHash) {
+			st.MaxSeq = entry.Seq
+			st.LastHash = entryHash
+		} else {
+			// Valid active signer produced seq == MaxSeq+1 linking to an unseen
+			// predecessor hash (withheld equivocation branch or broken chain).
+			prevHashMismatch = true
+			st.EquivocationDetected = true
+			addBuffered(st, BufferedRevEntry{Seq: entry.Seq, Hash: entryHash, PrevHash: prevHash})
+		}
+
+	case entry.Seq > st.MaxSeq+1:
+		addBuffered(st, BufferedRevEntry{Seq: entry.Seq, Hash: entryHash, PrevHash: prevHash})
+
+	default:
+		// entry.Seq <= st.MaxSeq: distinct valid hash at an already-covered seq
+		// (equivocation branch). If its predecessor was missing, keep it buffered
+		// only if needed; otherwise its union is already recorded in AcceptedBySeq.
+		if !linksToPredecessor(st, entry.Seq, prevHash) {
+			prevHashMismatch = true
+			addBuffered(st, BufferedRevEntry{Seq: entry.Seq, Hash: entryHash, PrevHash: prevHash})
+		}
+	}
+
+	healBuffered(st)
+	st.HasGap = len(st.Buffered) > 0
+
+	return next, RevocationVerdict{
+		Entry:                entry,
+		EntryHash:            entryHash,
+		Duplicate:            false,
+		HasGap:               st.HasGap,
+		EquivocationDetected: st.EquivocationDetected,
+		PrevHashMismatch:     prevHashMismatch,
+		WatermarkEligible:    watermarkEligible,
+	}, nil
+}
+
+func linksToPredecessor(st *SignerRevLogState, seq uint64, prevHash [penlock.HashSize]byte) bool {
+	if seq == 1 {
+		return prevHash == ([penlock.HashSize]byte{})
+	}
+	if !slices.Contains(st.AcceptedBySeq[seq-1], prevHash) {
+		return false
+	}
+	// Never treat an unlinked buffered entry at seq-1 as a contiguous predecessor,
+	// so MaxSeq/LastHash cannot advance onto an orphan equivocation branch.
+	for _, b := range st.Buffered[seq-1] {
+		if b.Hash == prevHash {
+			return false
+		}
+	}
+	return true
+}
+
+func addBuffered(st *SignerRevLogState, item BufferedRevEntry) {
+	for _, existing := range st.Buffered[item.Seq] {
+		if existing.Hash == item.Hash {
+			return
+		}
+	}
+	st.Buffered[item.Seq] = append(st.Buffered[item.Seq], item)
+}
+
+// healBuffered advances MaxSeq across any buffered entries whose PrevHash now
+// links to an accepted entry at seq-1, repeating to a fixpoint.
+func healBuffered(st *SignerRevLogState) {
+	for {
+		progressed := false
+		// Check buffered entries at seq <= MaxSeq+1 in ascending order.
+		seqs := make([]uint64, 0, len(st.Buffered))
+		for seq := range st.Buffered {
+			if seq <= st.MaxSeq+1 {
+				seqs = append(seqs, seq)
+			}
+		}
+		slices.Sort(seqs)
+
+		for _, seq := range seqs {
+			entries := st.Buffered[seq]
+			remaining := entries[:0]
+			var linkedHash [penlock.HashSize]byte
+			linked := false
+			for _, b := range entries {
+				if linksToPredecessor(st, b.Seq, b.PrevHash) {
+					if !linked {
+						linkedHash = b.Hash
+						linked = true
+					}
+					progressed = true
+					continue
+				}
+				remaining = append(remaining, b)
+			}
+			if len(remaining) == 0 {
+				delete(st.Buffered, seq)
+			} else {
+				st.Buffered[seq] = remaining
+			}
+			if linked && seq == st.MaxSeq+1 {
+				st.MaxSeq = seq
+				st.LastHash = linkedHash
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+}
+
+func applyTargets(state *RevocationState, targets []penlock.RevocationTarget) {
+	for _, tgt := range targets {
+		switch tgt.TargetType {
+		case penlock.RevTargetMember:
+			cur := state.RevokedMembers[tgt.MemberID]
+			if tgt.MinRoleEpoch == 0 {
+				cur.Permanent = true
+			} else if tgt.MinRoleEpoch > cur.MinRoleEpoch {
+				cur.MinRoleEpoch = tgt.MinRoleEpoch
+			}
+			state.RevokedMembers[tgt.MemberID] = cur
+
+		case penlock.RevTargetMemberPubKey:
+			state.RevokedMemberPubKeys[toArray32(tgt.PubKey)] = true
+
+		case penlock.RevTargetNodePubKey:
+			state.RevokedNodePubKeys[toArray32(tgt.PubKey)] = true
+
+		case penlock.RevTargetSite:
+			cur := state.RevokedSites[tgt.FQDN]
+			if tgt.MinSiteSeq == 0 {
+				cur.RevokeAll = true
+			} else if tgt.MinSiteSeq > cur.MinSiteSeq {
+				cur.MinSiteSeq = tgt.MinSiteSeq
+			}
+			state.RevokedSites[tgt.FQDN] = cur
+		}
+	}
+}

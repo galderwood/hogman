@@ -55,7 +55,7 @@ jobs:
               while IFS= read -r f; do
                 [ -n "$f" ] || continue
                 case "$f" in
-                  *.go|*/go.mod|*/go.sum|go.mod|go.sum|core/build-tags-allowlist.txt|core/mobile-build-tags-allowlist.txt|*/build-tags.txt|.github/workflows/security.yml)
+                  *.go|*/go.mod|*/go.sum|go.mod|go.sum|core/build-tags-allowlist.txt|core/registrar-build-tags-allowlist.txt|core/mobile-build-tags-allowlist.txt|*/build-tags.txt|.github/workflows/security.yml)
                     run_go=true
                     ;;
                 esac
@@ -74,17 +74,22 @@ jobs:
           echo "run_zizmor=$run_zizmor" >> "$GITHUB_OUTPUT"
           echo "Security path gates: run_go=$run_go run_zizmor=$run_zizmor"
 
-  staticcheck:
-    name: staticcheck (${{ matrix.module }})
+  # Unrolled into explicit job names (not a matrix) so docs-only PRs skipping
+  # staticcheck still report the exact required check names to branch protection.
+  staticcheck-join:
+    name: staticcheck (core/join)
     needs: changes
-    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_go != 'false' }}
+    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.changes.result != 'success' || needs.changes.outputs.run_go != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        module: [core/join, core/registrar]
     steps:
+      - name: Fail closed if changes classifier failed
+        if: needs.changes.result != 'success'
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "changes job ended with $CHANGES_RESULT; failing closed" >&2
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -96,9 +101,9 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/bin/staticcheck
-          key: tool-staticcheck-v0.8.2-${{ runner.os }}-${{ matrix.module }}-${{ hashFiles('core/go.mod') }}
+          key: tool-staticcheck-v0.8.2-${{ runner.os }}-core/join-${{ hashFiles('core/go.mod') }}
       - name: gofmt
-        working-directory: ${{ matrix.module }}
+        working-directory: core/join
         run: |
           unformatted="$(gofmt -l . ../internal)"
           if [ -n "$unformatted" ]; then
@@ -107,51 +112,94 @@ jobs:
             exit 1
           fi
       - name: staticcheck
-        working-directory: ${{ matrix.module }}
-        env:
-          MODULE: ${{ matrix.module }}
+        working-directory: core/join
         run: |
           set -euo pipefail
           sc="$(go env GOPATH)/bin/staticcheck"
           if [ ! -x "$sc" ]; then
             go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
           fi
-          case "$MODULE" in
-            core/join|core/registrar)
-              ts_tags="$(tr -d '\r\n' < build-tags.txt)"
-              export GOFLAGS="-tags=$ts_tags"
-              ;;
-          esac
-          # Check the same platforms the code is built for (in parallel for core/join).
-          if [ "$MODULE" = "core/join" ]; then
-            mkdir -p "$RUNNER_TEMP/sc-logs"
-            pids=()
-            for goos in linux darwin windows; do
-              GOOS="$goos" "$sc" ./... ../internal/... >"$RUNNER_TEMP/sc-logs/$goos.log" 2>&1 &
-              pids+=("$goos:$!")
-            done
-            rc=0
-            for item in "${pids[@]}"; do
-              goos="${item%%:*}"; pid="${item#*:}"
-              echo "== GOOS=$goos"
-              if ! wait "$pid"; then
-                rc=1
-              fi
-              cat "$RUNNER_TEMP/sc-logs/$goos.log"
-            done
-            exit "$rc"
-          else
-            echo "== GOOS=linux"
-            GOOS=linux "$sc" ./... ../internal/...
+          ts_tags="$(tr -d '\r\n' < build-tags.txt)"
+          export GOFLAGS="-tags=$ts_tags"
+          mkdir -p "$RUNNER_TEMP/sc-logs"
+          pids=()
+          for goos in linux darwin windows; do
+            GOOS="$goos" "$sc" ./... ../internal/... >"$RUNNER_TEMP/sc-logs/$goos.log" 2>&1 &
+            pids+=("$goos:$!")
+          done
+          rc=0
+          for item in "${pids[@]}"; do
+            goos="${item%%:*}"; pid="${item#*:}"
+            echo "== GOOS=$goos"
+            if ! wait "$pid"; then
+              rc=1
+            fi
+            cat "$RUNNER_TEMP/sc-logs/$goos.log"
+          done
+          exit "$rc"
+
+  staticcheck-registrar:
+    name: staticcheck (core/registrar)
+    needs: changes
+    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.changes.result != 'success' || needs.changes.outputs.run_go != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Fail closed if changes classifier failed
+        if: needs.changes.result != 'success'
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "changes job ended with $CHANGES_RESULT; failing closed" >&2
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: core/go.mod
+          cache: true
+          cache-dependency-path: core/go.*
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/bin/staticcheck
+          key: tool-staticcheck-v0.8.2-${{ runner.os }}-core/registrar-${{ hashFiles('core/go.mod') }}
+      - name: gofmt
+        working-directory: core/registrar
+        run: |
+          unformatted="$(gofmt -l . ../internal)"
+          if [ -n "$unformatted" ]; then
+            echo "not gofmt-formatted (run gofmt -w):" >&2
+            echo "$unformatted" >&2
+            exit 1
           fi
+      - name: staticcheck
+        working-directory: core/registrar
+        run: |
+          set -euo pipefail
+          sc="$(go env GOPATH)/bin/staticcheck"
+          if [ ! -x "$sc" ]; then
+            go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          fi
+          ts_tags="$(tr -d '\r\n' < build-tags.txt)"
+          export GOFLAGS="-tags=$ts_tags"
+          echo "== GOOS=linux"
+          GOOS=linux "$sc" ./... ../internal/...
 
   zizmor:
     name: zizmor (workflows)
     needs: changes
-    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_zizmor != 'false' }}
+    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.changes.result != 'success' || needs.changes.outputs.run_zizmor != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - name: Fail closed if changes classifier failed
+        if: needs.changes.result != 'success'
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "changes job ended with $CHANGES_RESULT; failing closed" >&2
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

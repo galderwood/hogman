@@ -1,0 +1,657 @@
+package verify
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"fmt"
+	"math"
+	"slices"
+
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+)
+
+// VerifiedDevice is the deterministic verdict for a verified DeviceAttestation.
+type VerifiedDevice struct {
+	Attestation   penlock.DeviceAttestation
+	Delegation    *penlock.MemberDelegation
+	EffectiveRole string
+	IsDelegated   bool
+}
+
+// VerifiedSite is the deterministic verdict for a verified SiteAttestation.
+type VerifiedSite struct {
+	Attestation penlock.SiteAttestation
+	Delegation  *penlock.MemberDelegation
+	IsDelegated bool
+	IsTombstone bool
+}
+
+// SiteResolution is the winning resolution for an FQDN from ResolveSite or ResolveSiteWithDevice.
+type SiteResolution struct {
+	FQDN        string
+	Site        VerifiedSite
+	Server      *VerifiedDevice
+	NodePubKey  [penlock.PubKeySize]byte
+	HighestSeq  uint64
+	IsTombstone bool
+}
+
+// ArtifactKind selects the schema type for AutoResignEligible.
+type ArtifactKind uint8
+
+const (
+	ArtifactDeviceAttestation ArtifactKind = iota + 1
+	ArtifactMemberDelegation
+	ArtifactSiteAttestation
+)
+
+// AutoResignDecision reports whether a background owner autoResign is permitted.
+type AutoResignDecision struct {
+	Eligible        bool
+	Reason          string
+	CopiedRoleEpoch uint64 // set for DeviceAttestation; must be copied verbatim (never bumped)
+}
+
+// VerifyMemberDelegation verifies a canonical CBOR MemberDelegation against
+// snap, rev, now, and ownerWatermark.
+func VerifyMemberDelegation(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	now int64,
+	ownerWatermark int64,
+) (penlock.MemberDelegation, error) {
+	return verifyMemberDelegation(snap, rev, raw, now, ownerWatermark, true)
+}
+
+func verifyMemberDelegation(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	now int64,
+	ownerWatermark int64,
+	checkGap bool,
+) (penlock.MemberDelegation, error) {
+	canonical, err := snap.prepare()
+	if err != nil {
+		return penlock.MemberDelegation{}, err
+	}
+	if err := CheckClock(now, ownerWatermark); err != nil {
+		return penlock.MemberDelegation{}, err
+	}
+
+	del, err := penlock.DecodeMemberDelegation(raw)
+	if err != nil {
+		return penlock.MemberDelegation{}, err
+	}
+	if err := checkHeader(snap, canonical, del.PenZone, del.TKAStateID, del.TKAHead); err != nil {
+		return penlock.MemberDelegation{}, err
+	}
+	pub, err := snap.ActiveKey(toArray32(del.SignerKeyID))
+	if err != nil {
+		return penlock.MemberDelegation{}, err
+	}
+	if err := del.VerifySignature(pub); err != nil {
+		return penlock.MemberDelegation{}, err
+	}
+
+	if rev.IsMemberPermanentlyRevoked(del.MemberID) || rev.IsMemberPubKeyRevoked(toArray32(del.MemberPubKey)) {
+		return penlock.MemberDelegation{}, ErrRevoked
+	}
+	if checkGap && rev.HasActiveGap(snap) {
+		return penlock.MemberDelegation{}, ErrRevLogGap
+	}
+	if err := checkValidityWindow(del.IssuedAt, del.ExpiresAt, now); err != nil {
+		return penlock.MemberDelegation{}, err
+	}
+	return del, nil
+}
+
+// VerifyDeviceAttestation verifies a direct or member-delegated DeviceAttestation
+// and requires expectedNodePubKey to be non-zero and equal to att.NodePubKey
+// (pre-TLS WireGuard peer pin). For non-authorization inspection (such as roster
+// display or offline autoResign checks), use VerifyDeviceAttestationUnpinned.
+func VerifyDeviceAttestation(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	expectedNodePubKey [penlock.PubKeySize]byte,
+	now int64,
+	ownerWatermark int64,
+) (VerifiedDevice, error) {
+	if expectedNodePubKey == ([penlock.PubKeySize]byte{}) {
+		return VerifiedDevice{}, ErrNodeKeyMismatch
+	}
+	return verifyDeviceAttestation(snap, rev, raw, expectedNodePubKey, true, now, ownerWatermark)
+}
+
+// VerifyDeviceAttestationUnpinned verifies a direct or member-delegated
+// DeviceAttestation without pinning it to a transport peer's WireGuard
+// NodePublic key. It is intended ONLY for non-authorization uses such as roster
+// display or offline autoResign eligibility checks. Caller/host authorization
+// MUST use VerifyShareCaller or VerifyDeviceAttestation with a non-zero pin.
+func VerifyDeviceAttestationUnpinned(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	now int64,
+	ownerWatermark int64,
+) (VerifiedDevice, error) {
+	return verifyDeviceAttestation(snap, rev, raw, [penlock.PubKeySize]byte{}, false, now, ownerWatermark)
+}
+
+func verifyDeviceAttestation(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	expectedNodePubKey [penlock.PubKeySize]byte,
+	requirePin bool,
+	now int64,
+	ownerWatermark int64,
+) (VerifiedDevice, error) {
+	canonical, err := snap.prepare()
+	if err != nil {
+		return VerifiedDevice{}, err
+	}
+	if err := CheckClock(now, ownerWatermark); err != nil {
+		return VerifiedDevice{}, err
+	}
+
+	att, err := penlock.DecodeDeviceAttestation(raw)
+	if err != nil {
+		return VerifiedDevice{}, err
+	}
+	if err := checkHeader(snap, canonical, att.PenZone, att.TKAStateID, att.TKAHead); err != nil {
+		return VerifiedDevice{}, err
+	}
+	if requirePin && (expectedNodePubKey == ([penlock.PubKeySize]byte{}) || !bytes.Equal(att.NodePubKey, expectedNodePubKey[:])) {
+		return VerifiedDevice{}, ErrNodeKeyMismatch
+	}
+	if snap.CoreNodePubKey != ([penlock.PubKeySize]byte{}) && bytes.Equal(att.NodePubKey, snap.CoreNodePubKey[:]) {
+		return VerifiedDevice{}, ErrCoreNodeForbidden
+	}
+
+	var out VerifiedDevice
+	out.Attestation = att
+
+	if len(att.Delegation) == 0 {
+		pub, err := snap.ActiveKey(toArray32(att.SignerKeyID))
+		if err != nil {
+			return VerifiedDevice{}, err
+		}
+		if err := att.VerifySignature(pub); err != nil {
+			return VerifiedDevice{}, err
+		}
+		out.EffectiveRole = att.Role
+	} else {
+		if att.Role != "" {
+			return VerifiedDevice{}, fmt.Errorf("%w: role forbidden on delegated attestation", ErrDelegationMismatch)
+		}
+		del, err := verifyMemberDelegation(snap, rev, att.Delegation, now, ownerWatermark, false)
+		if err != nil {
+			return VerifiedDevice{}, err
+		}
+		if att.MemberID != del.MemberID || att.Handle != del.Handle {
+			return VerifiedDevice{}, fmt.Errorf("%w: member_id/handle mismatch", ErrDelegationMismatch)
+		}
+		if !slices.Contains(del.AllowedKinds, att.Kind) {
+			return VerifiedDevice{}, fmt.Errorf("%w: kind %q not in allowed_kinds", ErrDelegationMismatch, att.Kind)
+		}
+		if att.ExpiresAt > del.ExpiresAt {
+			return VerifiedDevice{}, fmt.Errorf("%w: expires_at exceeds delegation expires_at", ErrDelegationMismatch)
+		}
+		if !bytes.Equal(att.SignerKeyID, del.MemberPubKey) {
+			return VerifiedDevice{}, fmt.Errorf("%w: signer_key_id does not match delegation member_pubkey", ErrDelegationMismatch)
+		}
+		if err := att.VerifySignature(ed25519.PublicKey(del.MemberPubKey)); err != nil {
+			return VerifiedDevice{}, err
+		}
+		delCopy := del
+		out.Delegation = &delCopy
+		out.IsDelegated = true
+		if att.Kind == penlock.KindPersonal {
+			out.EffectiveRole = penlock.RoleMember
+		}
+	}
+
+	if rev.IsMemberRevoked(att.MemberID, att.RoleEpoch) || rev.IsNodePubKeyRevoked(toArray32(att.NodePubKey)) {
+		return VerifiedDevice{}, ErrRevoked
+	}
+	if rev.HasActiveGap(snap) {
+		return VerifiedDevice{}, ErrRevLogGap
+	}
+	if err := checkValidityWindow(att.IssuedAt, att.ExpiresAt, now); err != nil {
+		return VerifiedDevice{}, err
+	}
+	return out, nil
+}
+
+// VerifyShareCaller verifies an inbound caller DeviceAttestation for a share
+// host, requiring a non-zero pre-TLS WireGuard NodePublic pin and enforcing all
+// Layer 2 checks plus rejecting shared core (100.64.0.1) and kind == "server"
+// callers fail-closed.
+func VerifyShareCaller(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	expectedNodePubKey [penlock.PubKeySize]byte,
+	now int64,
+	ownerWatermark int64,
+) (VerifiedDevice, error) {
+	if expectedNodePubKey == ([penlock.PubKeySize]byte{}) {
+		return VerifiedDevice{}, ErrNodeKeyMismatch
+	}
+	vd, err := VerifyDeviceAttestation(snap, rev, raw, expectedNodePubKey, now, ownerWatermark)
+	if err != nil {
+		return VerifiedDevice{}, err
+	}
+	if vd.Attestation.Kind != penlock.KindPersonal {
+		return VerifiedDevice{}, ErrServerCallerForbidden
+	}
+	return vd, nil
+}
+
+// VerifySiteAttestation verifies a direct Owner-signed or member-delegated SiteAttestation.
+func VerifySiteAttestation(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	now int64,
+	ownerWatermark int64,
+) (VerifiedSite, error) {
+	return verifySiteAttestation(snap, rev, raw, now, ownerWatermark, true)
+}
+
+func verifySiteAttestation(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	now int64,
+	ownerWatermark int64,
+	checkNodeRevoked bool,
+) (VerifiedSite, error) {
+	canonical, err := snap.prepare()
+	if err != nil {
+		return VerifiedSite{}, err
+	}
+	if err := CheckClock(now, ownerWatermark); err != nil {
+		return VerifiedSite{}, err
+	}
+
+	sa, err := penlock.DecodeSiteAttestation(raw)
+	if err != nil {
+		return VerifiedSite{}, err
+	}
+	if err := checkHeader(snap, canonical, sa.PenZone, sa.TKAStateID, sa.TKAHead); err != nil {
+		return VerifiedSite{}, err
+	}
+	if !sa.IsTombstone() && snap.CoreNodePubKey != ([penlock.PubKeySize]byte{}) && bytes.Equal(sa.NodePubKey, snap.CoreNodePubKey[:]) {
+		return VerifiedSite{}, ErrCoreNodeForbidden
+	}
+
+	var out VerifiedSite
+	out.Attestation = sa
+	out.IsTombstone = sa.IsTombstone()
+
+	if len(sa.Delegation) == 0 {
+		if err := penlock.ValidateSiteFQDNForOwner(sa.FQDN, snap.PenZone); err != nil {
+			return VerifiedSite{}, err
+		}
+		pub, err := snap.ActiveKey(toArray32(sa.SignerKeyID))
+		if err != nil {
+			return VerifiedSite{}, err
+		}
+		if err := sa.VerifySignature(pub); err != nil {
+			return VerifiedSite{}, err
+		}
+	} else {
+		if sa.OwnerOverride {
+			return VerifiedSite{}, ErrOwnerOverrideForbidden
+		}
+		del, err := verifyMemberDelegation(snap, rev, sa.Delegation, now, ownerWatermark, false)
+		if err != nil {
+			return VerifiedSite{}, err
+		}
+		if sa.MemberID != del.MemberID {
+			return VerifiedSite{}, fmt.Errorf("%w: site member_id mismatch", ErrDelegationMismatch)
+		}
+		if !slices.Contains(del.AllowedKinds, penlock.KindServer) {
+			return VerifiedSite{}, fmt.Errorf("%w: delegation does not permit server kind", ErrDelegationMismatch)
+		}
+		if err := penlock.ValidateSiteFQDNForDelegation(sa.FQDN, snap.PenZone, del.Handle); err != nil {
+			return VerifiedSite{}, fmt.Errorf("%w: %v", ErrDelegationMismatch, err)
+		}
+		if sa.ExpiresAt > del.ExpiresAt {
+			return VerifiedSite{}, fmt.Errorf("%w: site expires_at exceeds delegation expires_at", ErrDelegationMismatch)
+		}
+		if !bytes.Equal(sa.SignerKeyID, del.MemberPubKey) {
+			return VerifiedSite{}, fmt.Errorf("%w: signer_key_id does not match delegation member_pubkey", ErrDelegationMismatch)
+		}
+		if err := sa.VerifySignature(ed25519.PublicKey(del.MemberPubKey)); err != nil {
+			return VerifiedSite{}, err
+		}
+		delCopy := del
+		out.Delegation = &delCopy
+		out.IsDelegated = true
+	}
+
+	if rev.IsMemberPermanentlyRevoked(sa.MemberID) || rev.IsSiteRevoked(sa.FQDN, sa.SiteSeq) {
+		return VerifiedSite{}, ErrRevoked
+	}
+	if checkNodeRevoked && !sa.IsTombstone() && rev.IsNodePubKeyRevoked(toArray32(sa.NodePubKey)) {
+		return VerifiedSite{}, ErrRevoked
+	}
+	if rev.HasActiveGap(snap) {
+		return VerifiedSite{}, ErrRevLogGap
+	}
+	if err := checkValidityWindow(sa.IssuedAt, sa.ExpiresAt, now); err != nil {
+		return VerifiedSite{}, err
+	}
+	return out, nil
+}
+
+// ResolveSite selects the authoritative SiteAttestation for fqdn from candidates.
+// It fails closed on reserved FQDNs (including home.<pen>), active revlog gaps,
+// clock errors, lower site_seq replays (< minObservedSeq), conflicting ties at
+// the winning site_seq, unshare tombstones (returning SiteResolution with
+// HighestSeq & IsTombstone=true alongside ErrSiteUnshared), and owner_override
+// precedence (an active direct Owner owner_override=true binding blocks
+// delegated member bindings regardless of site_seq, whereas owner_override=false
+// allows a higher-site_seq member binding to supersede it after I-111 re-link).
+func ResolveSite(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	fqdn string,
+	candidates [][]byte,
+	minObservedSeq uint64,
+	now int64,
+	ownerWatermark int64,
+) (SiteResolution, error) {
+	if err := snap.Validate(); err != nil {
+		return SiteResolution{}, err
+	}
+	if err := CheckClock(now, ownerWatermark); err != nil {
+		return SiteResolution{}, err
+	}
+	if err := penlock.ValidateSiteFQDNForOwner(fqdn, snap.PenZone); err != nil {
+		return SiteResolution{}, fmt.Errorf("%w: %v", ErrReservedFQDN, err)
+	}
+	if rev.HasActiveGap(snap) {
+		return SiteResolution{}, ErrRevLogGap
+	}
+
+	var direct, delegated []VerifiedSite
+	for _, raw := range candidates {
+		// Defer IsNodePubKeyRevoked until after selecting the winning candidate so a
+		// revoked winning host fails closed (ErrRevoked) rather than falling back to
+		// a superseded site_seq or dropping an active owner_override=true lockout.
+		vs, err := verifySiteAttestation(snap, rev, raw, now, ownerWatermark, false)
+		if err != nil || vs.Attestation.FQDN != fqdn {
+			continue
+		}
+		if vs.IsDelegated {
+			delegated = append(delegated, vs)
+		} else {
+			direct = append(direct, vs)
+		}
+	}
+
+	bestDirect, hasDirect, err := pickHighestSite(direct)
+	if err != nil {
+		return SiteResolution{}, err
+	}
+
+	var winner VerifiedSite
+	var hasWinner bool
+
+	if hasDirect && bestDirect.Attestation.OwnerOverride {
+		// Owner override locks out delegated member bindings at any site_seq.
+		winner = bestDirect
+		hasWinner = true
+	} else {
+		bestDelegated, hasDelegated, err := pickHighestSite(delegated)
+		if err != nil {
+			return SiteResolution{}, err
+		}
+		switch {
+		case hasDirect && hasDelegated:
+			if bestDelegated.Attestation.SiteSeq > bestDirect.Attestation.SiteSeq {
+				winner = bestDelegated
+			} else {
+				winner = bestDirect
+			}
+			hasWinner = true
+		case hasDirect:
+			winner = bestDirect
+			hasWinner = true
+		case hasDelegated:
+			winner = bestDelegated
+			hasWinner = true
+		}
+	}
+
+	if !hasWinner {
+		return SiteResolution{}, ErrSiteNotFound
+	}
+	if winner.Attestation.SiteSeq < minObservedSeq {
+		return SiteResolution{}, ErrSiteSeqRollback
+	}
+
+	res := SiteResolution{
+		FQDN:        fqdn,
+		Site:        winner,
+		HighestSeq:  winner.Attestation.SiteSeq,
+		IsTombstone: winner.IsTombstone,
+	}
+	if winner.IsTombstone {
+		return res, ErrSiteUnshared
+	}
+	res.NodePubKey = toArray32(winner.Attestation.NodePubKey)
+	if rev.IsNodePubKeyRevoked(res.NodePubKey) {
+		return res, ErrRevoked
+	}
+	return res, nil
+}
+
+// ResolveSiteWithDevice resolves fqdn and additionally verifies that the hosting
+// node holds a valid DeviceAttestation with kind == "server" and matching member_id.
+func ResolveSiteWithDevice(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	fqdn string,
+	siteCandidates [][]byte,
+	deviceAttestationsByNode map[[penlock.PubKeySize]byte][]byte,
+	minObservedSeq uint64,
+	now int64,
+	ownerWatermark int64,
+) (SiteResolution, error) {
+	res, err := ResolveSite(snap, rev, fqdn, siteCandidates, minObservedSeq, now, ownerWatermark)
+	if err != nil {
+		return res, err
+	}
+	rawDev, ok := deviceAttestationsByNode[res.NodePubKey]
+	if !ok {
+		return SiteResolution{}, fmt.Errorf("%w: missing server DeviceAttestation", ErrServerDeviceMismatch)
+	}
+	dev, err := VerifyDeviceAttestation(snap, rev, rawDev, res.NodePubKey, now, ownerWatermark)
+	if err != nil {
+		return SiteResolution{}, fmt.Errorf("%w: %v", ErrServerDeviceMismatch, err)
+	}
+	if dev.Attestation.Kind != penlock.KindServer {
+		return SiteResolution{}, fmt.Errorf("%w: hosting device kind is %q, want %q", ErrServerDeviceMismatch, dev.Attestation.Kind, penlock.KindServer)
+	}
+	if dev.Attestation.MemberID != res.Site.Attestation.MemberID {
+		return SiteResolution{}, fmt.Errorf("%w: hosting server member_id does not match SiteAttestation", ErrServerDeviceMismatch)
+	}
+	res.Server = &dev
+	return res, nil
+}
+
+func pickHighestSite(list []VerifiedSite) (VerifiedSite, bool, error) {
+	if len(list) == 0 {
+		return VerifiedSite{}, false, nil
+	}
+	best := list[0]
+	for _, item := range list[1:] {
+		if item.Attestation.SiteSeq > best.Attestation.SiteSeq {
+			best = item
+		}
+	}
+	for _, item := range list {
+		if item.Attestation.SiteSeq != best.Attestation.SiteSeq {
+			continue
+		}
+		if !bytes.Equal(item.Attestation.NodePubKey, best.Attestation.NodePubKey) ||
+			item.Attestation.MemberID != best.Attestation.MemberID ||
+			item.Attestation.OwnerOverride != best.Attestation.OwnerOverride {
+			return VerifiedSite{}, false, ErrSiteSeqConflict
+		}
+	}
+	return best, true, nil
+}
+
+// AutoResignEligible checks whether localSignerKeyID may silently auto-resign
+// the given Layer 2 artifact in the background.
+func AutoResignEligible(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	kind ArtifactKind,
+	raw []byte,
+	localSignerKeyID [penlock.PubKeySize]byte,
+	now int64,
+	ownerWatermark int64,
+) (AutoResignDecision, error) {
+	switch kind {
+	case ArtifactDeviceAttestation:
+		return AutoResignDeviceEligible(snap, rev, raw, localSignerKeyID, now, ownerWatermark)
+	case ArtifactMemberDelegation:
+		return AutoResignDelegationEligible(snap, rev, raw, localSignerKeyID, now, ownerWatermark)
+	case ArtifactSiteAttestation:
+		return AutoResignSiteEligible(snap, rev, raw, localSignerKeyID, now, ownerWatermark)
+	default:
+		return AutoResignDecision{Eligible: false, Reason: "unknown artifact kind"}, penlock.ErrInvalidSchema
+	}
+}
+
+// AutoResignDeviceEligible enforces guarded background renewal rules for a
+// DeviceAttestation: non-expired, non-revoked, non-delegated, remaining TTL <= 50%,
+// no cross-signer silent renewal of admin/owner, and verbatim role_epoch copy.
+func AutoResignDeviceEligible(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	localSignerKeyID [penlock.PubKeySize]byte,
+	now int64,
+	ownerWatermark int64,
+) (AutoResignDecision, error) {
+	if _, err := snap.ActiveKey(localSignerKeyID); err != nil {
+		return AutoResignDecision{Eligible: false, Reason: "local signer key is not active"}, err
+	}
+	vd, err := VerifyDeviceAttestationUnpinned(snap, rev, raw, now, ownerWatermark)
+	if err != nil {
+		return AutoResignDecision{Eligible: false, Reason: err.Error()}, err
+	}
+	if vd.IsDelegated {
+		return AutoResignDecision{Eligible: false, Reason: "delegated device attestation must be refreshed via MemberDelegation"}, nil
+	}
+	if (vd.EffectiveRole == penlock.RoleAdmin || vd.EffectiveRole == penlock.RoleOwner) &&
+		!bytes.Equal(vd.Attestation.SignerKeyID, localSignerKeyID[:]) {
+		return AutoResignDecision{Eligible: false, Reason: "cross-signer silent renewal of admin/owner requires explicit confirmation"}, nil
+	}
+	if !withinRenewalWindow(vd.Attestation.IssuedAt, vd.Attestation.ExpiresAt, now) {
+		return AutoResignDecision{Eligible: false, Reason: "remaining TTL above 50% renewal threshold"}, nil
+	}
+	return AutoResignDecision{
+		Eligible:        true,
+		CopiedRoleEpoch: vd.Attestation.RoleEpoch,
+	}, nil
+}
+
+// AutoResignDelegationEligible checks background renewal eligibility for a MemberDelegation.
+func AutoResignDelegationEligible(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	localSignerKeyID [penlock.PubKeySize]byte,
+	now int64,
+	ownerWatermark int64,
+) (AutoResignDecision, error) {
+	if _, err := snap.ActiveKey(localSignerKeyID); err != nil {
+		return AutoResignDecision{Eligible: false, Reason: "local signer key is not active"}, err
+	}
+	del, err := VerifyMemberDelegation(snap, rev, raw, now, ownerWatermark)
+	if err != nil {
+		return AutoResignDecision{Eligible: false, Reason: err.Error()}, err
+	}
+	if !withinRenewalWindow(del.IssuedAt, del.ExpiresAt, now) {
+		return AutoResignDecision{Eligible: false, Reason: "remaining TTL above 50% renewal threshold"}, nil
+	}
+	return AutoResignDecision{Eligible: true}, nil
+}
+
+// AutoResignSiteEligible checks background renewal eligibility for an owner-signed SiteAttestation.
+func AutoResignSiteEligible(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	localSignerKeyID [penlock.PubKeySize]byte,
+	now int64,
+	ownerWatermark int64,
+) (AutoResignDecision, error) {
+	if _, err := snap.ActiveKey(localSignerKeyID); err != nil {
+		return AutoResignDecision{Eligible: false, Reason: "local signer key is not active"}, err
+	}
+	vs, err := VerifySiteAttestation(snap, rev, raw, now, ownerWatermark)
+	if err != nil {
+		return AutoResignDecision{Eligible: false, Reason: err.Error()}, err
+	}
+	if vs.IsDelegated {
+		return AutoResignDecision{Eligible: false, Reason: "delegated SiteAttestation must be refreshed by member"}, nil
+	}
+	if !withinRenewalWindow(vs.Attestation.IssuedAt, vs.Attestation.ExpiresAt, now) {
+		return AutoResignDecision{Eligible: false, Reason: "remaining TTL above 50% renewal threshold"}, nil
+	}
+	return AutoResignDecision{Eligible: true}, nil
+}
+
+// BuildAutoResignedDevice constructs the refreshed unsigned DeviceAttestation
+// from a verified prior direct attestation, copying RoleEpoch verbatim and
+// stamping the new TKAHead, SignerKeyID, IssuedAt, and ExpiresAt.
+func BuildAutoResignedDevice(
+	prior penlock.DeviceAttestation,
+	newHead [penlock.HashSize]byte,
+	newSignerKeyID [penlock.PubKeySize]byte,
+	now int64,
+	ttlSeconds int64,
+) (penlock.DeviceAttestation, error) {
+	if len(prior.Delegation) > 0 {
+		return penlock.DeviceAttestation{}, ErrDelegationMismatch
+	}
+	if now <= 0 || ttlSeconds <= 0 || ttlSeconds > penlock.MaxTTLSeconds || now > math.MaxInt64-ttlSeconds {
+		return penlock.DeviceAttestation{}, penlock.ErrInvalidSchema
+	}
+	refreshed := prior
+	refreshed.RoleEpoch = prior.RoleEpoch // explicit verbatim copy; never bumped by autoResign
+	refreshed.TKAHead = bytes.Clone(newHead[:])
+	refreshed.SignerKeyID = bytes.Clone(newSignerKeyID[:])
+	refreshed.IssuedAt = now
+	refreshed.ExpiresAt = now + ttlSeconds
+	refreshed.Sig = nil
+	return refreshed, nil
+}
+
+func checkValidityWindow(issuedAt, expiresAt, now int64) error {
+	if now <= 0 || issuedAt-now > penlock.MaxClockSkewSeconds {
+		return ErrClockUnsynced
+	}
+	if now >= expiresAt {
+		return ErrExpired
+	}
+	return nil
+}
+
+func withinRenewalWindow(issuedAt, expiresAt, now int64) bool {
+	ttl := expiresAt - issuedAt
+	remaining := expiresAt - now
+	return remaining > 0 && ttl > 0 && remaining <= ttl/2
+}

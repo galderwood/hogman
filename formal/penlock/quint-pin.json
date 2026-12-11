@@ -1,0 +1,10 @@
+{
+  "package": "@informalsystems/quint",
+  "version": "0.35.0",
+  "tarball": "https://registry.npmjs.org/@informalsystems/quint/-/quint-0.35.0.tgz",
+  "sha256": "138ca6a9447bf485675e986c44388d1ba0bf06d9b7791023214faf4d63ceed7e",
+  "integrity": "sha512-IMCoGVKZCmbTLvvaZnAdpYj8xIIde+8TEOhpVV/lsljWPl9+OdsRoZv8PpvV7KYXyvDlUGfVEf9TPQ8GDzjmeA==",
+  "shasum": "9771bf9f99ad3186b71623acd8b25d7b399c9690",
+  "backend": "typescript",
+  "node_min": "18"
+}

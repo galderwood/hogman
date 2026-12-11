@@ -106,6 +106,13 @@ func withPinnedPeerCloser(ctx context.Context, closeFn func()) context.Context {
 	return context.WithValue(ctx, pinnedPeerCloserCtxKey{}, closeFn)
 }
 
+// WithPinnedPeerCloser records a connection close hook on ctx so Pen Lock
+// request rejection middleware can immediately close rejected connections on
+// multiplexed listeners.
+func WithPinnedPeerCloser(ctx context.Context, closeFn func()) context.Context {
+	return withPinnedPeerCloser(ctx, closeFn)
+}
+
 func closePinnedPeerConn(ctx context.Context) {
 	if ctx == nil {
 		return
@@ -364,7 +371,12 @@ func parseRemoteIPv4(remoteAddr string) (netip.Addr, error) {
 	return addr, nil
 }
 
-type peerLookupFunc func(ctx context.Context, remoteAddr string) (*ipnstate.Status, *apitype.WhoIsResponse, error)
+// PeerLookupFunc queries the live mesh netmap status and WhoIs peer record for
+// remoteAddr so Pen Lock share middleware can cross-check live peer state on
+// every HTTP request.
+type PeerLookupFunc = func(ctx context.Context, remoteAddr string) (*ipnstate.Status, *apitype.WhoIsResponse, error)
+
+type peerLookupFunc = PeerLookupFunc
 
 func newPeerLookup(node *tsnet.Server) peerLookupFunc {
 	if node == nil {

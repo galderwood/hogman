@@ -19,6 +19,7 @@ func minimalValidAllowlist() []featuretags.FeatureTag {
 		"nattraversal",
 		"netstack",
 		"serve",
+		"tailnetlock",
 		"udptransport",
 	}
 }
@@ -103,7 +104,7 @@ func TestRunCheckDetectsDrift(t *testing.T) {
 	tmp := t.TempDir()
 	allow := filepath.Join(tmp, "allowlist.txt")
 	target := filepath.Join(tmp, "build-tags.txt")
-	if err := os.WriteFile(allow, []byte("acme\nbakedroots\nipnbus\nnattraversal\nnetstack\nserve\nudptransport\n"), 0o644); err != nil {
+	if err := os.WriteFile(allow, []byte("acme\nbakedroots\nipnbus\nnattraversal\nnetstack\nserve\ntailnetlock\nudptransport\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer

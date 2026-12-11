@@ -33,6 +33,7 @@ jobs:
       run_win: ${{ steps.f.outputs.run_win }}
       run_zsh: ${{ steps.f.outputs.run_zsh }}
       run_awk: ${{ steps.f.outputs.run_awk }}
+      run_quint: ${{ steps.f.outputs.run_quint }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,6 +52,7 @@ jobs:
           run_win=true
           run_zsh=true
           run_awk=true
+          run_quint=true
           # Three dots: what changed on the branch since it left BASE.
           # docs/sealed-server.md embeds the compose YAML verified by pen-sidecar.
           # Fail closed: on non-PR events or if the diff is empty/unavailable, run everything.
@@ -61,6 +63,7 @@ jobs:
             run_win=false
             run_zsh=false
             run_awk=false
+            run_quint=false
             while IFS= read -r f; do
               [ -n "$f" ] || continue
               case "$f" in
@@ -78,13 +81,19 @@ jobs:
                   run_awk=true
                   ;;
               esac
+              case "$f" in
+                formal/penlock/*|core/join/internal/penlock/*|.github/workflows/e2e.yml)
+                  run_quint=true
+                  ;;
+              esac
             done <<<"$files"
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "run_win=$run_win" >> "$GITHUB_OUTPUT"
           echo "run_zsh=$run_zsh" >> "$GITHUB_OUTPUT"
           echo "run_awk=$run_awk" >> "$GITHUB_OUTPUT"
-          echo "code changed: $code (run_win=$run_win run_zsh=$run_zsh run_awk=$run_awk)"
+          echo "run_quint=$run_quint" >> "$GITHUB_OUTPUT"
+          echo "code changed: $code (run_win=$run_win run_zsh=$run_zsh run_awk=$run_awk run_quint=$run_quint)"
 
   # Lightweight checks skipped on docs-only PRs (D-78). Skips apt-get installs
   # for zsh / portable awk unless README.md, join-page, or those test scripts
@@ -173,6 +182,29 @@ jobs:
           key: go-unit-race-v1-${{ runner.os }}-${{ hashFiles('core/go.mod', 'core/go.sum', 'core/join/build-tags.txt', 'core/join/mobile/build-tags.txt', 'core/registrar/build-tags.txt') }}
           restore-keys: |
             go-unit-race-v1-${{ runner.os }}-
+      - name: Cache SHA-pinned Quint toolchain (formal/penlock)
+        if: needs.changes.outputs.run_quint != 'false'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: formal/penlock/node_modules
+          key: quint-v1-${{ runner.os }}-${{ hashFiles('formal/penlock/package-lock.json') }}
+      - name: Verify Pen Lock Quint model & conformance fixture parity (offline)
+        if: needs.changes.outputs.run_quint != 'false'
+        run: |
+          set -euo pipefail
+          if [ ! -x formal/penlock/node_modules/.bin/quint ]; then
+            (cd formal/penlock && npm ci --ignore-scripts --no-audit --no-fund)
+          fi
+          quint=formal/penlock/node_modules/.bin/quint
+          "$quint" typecheck formal/penlock/penlock.qnt
+          "$quint" test --backend typescript --seed 1 formal/penlock/penlock.qnt
+          "$quint" run --backend typescript --max-samples=500 --max-steps=30 --invariant=allInvariants formal/penlock/penlock.qnt
+          node formal/penlock/gen_conformance.mjs \
+            --quint "$quint" \
+            --spec formal/penlock/penlock.qnt \
+            --out "$RUNNER_TEMP/conformance.json"
+          cmp -s "$RUNNER_TEMP/conformance.json" core/join/internal/penlock/verify/testdata/conformance.json \
+            || { echo "conformance.json drift detected — regenerate via formal/penlock/gen_conformance.mjs" >&2; exit 1; }
       - name: Run core/internal, core/registrar, and core/join unit tests (-race)
         working-directory: core
         run: |

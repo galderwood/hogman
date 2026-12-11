@@ -33,6 +33,7 @@ func TestRequiredBuildFeaturesEnabled(t *testing.T) {
 		{"HasNATTraversal", buildfeatures.HasNATTraversal},
 		{"HasNetstack", buildfeatures.HasNetstack},
 		{"HasServe", buildfeatures.HasServe},
+		{"HasTailnetLock", buildfeatures.HasTailnetLock},
 		{"HasUDPTransport", buildfeatures.HasUDPTransport},
 		{"HasUnixSocketIdentity", buildfeatures.HasUnixSocketIdentity},
 	}
@@ -79,7 +80,6 @@ func TestPrunedBuildFeaturesDisabled(t *testing.T) {
 		{"HasSystemPolicy", buildfeatures.HasSystemPolicy},
 		{"HasSysTray", buildfeatures.HasSysTray},
 		{"HasTaildrop", buildfeatures.HasTaildrop},
-		{"HasTailnetLock", buildfeatures.HasTailnetLock},
 		{"HasTPM", buildfeatures.HasTPM},
 		{"HasUseExitNode", buildfeatures.HasUseExitNode},
 		{"HasUseProxy", buildfeatures.HasUseProxy},

@@ -26,5 +26,6 @@ listenrawdisco      # Linux raw disco sockets for reliable NAT traversal (needs 
 nattraversal        # STUN, disco hole punching, and UDP peer relay (needs udptransport)
 netstack            # Userspace gVisor TCP/IP stack required by tsnet
 serve               # Required by tailscale.com/tsnet (SetServeConfig / ServeConfigETag)
+tailnetlock         # Pen Lock Layer 1 peer admission (tailscale.com/tka; zero transitive deps)
 udptransport        # Direct WireGuard UDP peer transport (without it, all traffic uses DERP)
 unixsocketidentity  # Fail-closed LocalAPI unix-socket peer identity differentiation

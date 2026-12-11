@@ -47,6 +47,7 @@ var requiredAllowlist = []featuretags.FeatureTag{
 	"nattraversal",
 	"netstack",
 	"serve",
+	"tailnetlock",
 	"udptransport",
 }
 
@@ -56,6 +57,7 @@ var mobileRequiredAllowlist = []featuretags.FeatureTag{
 	"bakedroots",
 	"ipnbus",
 	"nattraversal",
+	"tailnetlock",
 	"udptransport",
 }
 

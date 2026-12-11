@@ -1,0 +1,869 @@
+package penlock
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"fmt"
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+)
+
+const (
+	// Device kinds.
+	KindPersonal = "personal"
+	KindServer   = "server"
+
+	// Member roles (only valid on direct owner-signed personal DeviceAttestations).
+	RoleMember = "member"
+	RoleAdmin  = "admin"
+	RoleOwner  = "owner"
+
+	// RevocationTarget types.
+	RevTargetMember       = "member"
+	RevTargetMemberPubKey = "member_pubkey"
+	RevTargetNodePubKey   = "node_pubkey"
+	RevTargetSite         = "site"
+
+	// StateIDSize is the exact byte length of StateID1 || StateID2.
+	StateIDSize = 16
+
+	// HashSize is the exact byte length of TKA AUM hashes and SHA-256 digests.
+	HashSize = 32
+
+	// PubKeySize is the exact byte length of Ed25519 / WireGuard public keys.
+	PubKeySize = 32
+
+	// MaxDeviceLabelRunes caps optional DeviceLabel length.
+	MaxDeviceLabelRunes = 128
+
+	// MaxDeviceLabelBytes caps optional DeviceLabel UTF-8 byte length.
+	MaxDeviceLabelBytes = 256
+)
+
+var (
+	handleRE          = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}[a-z0-9]$`)
+	dnsLabelRE        = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	reservedNSLabelRE = regexp.MustCompile(`^ns[0-9]*$`)
+	reservedLabels    = map[string]bool{
+		"home":            true,
+		"ns":              true,
+		"control":         true,
+		"derp":            true,
+		"api":             true,
+		"gate":            true,
+		"www":             true,
+		"nodes":           true,
+		"registrar":       true,
+		"search":          true,
+		"join":            true,
+		"admin":           true,
+		"_acme-challenge": true,
+	}
+)
+
+// DeviceAttestation binds a WireGuard node key to a pen member identity, kind,
+// and (for direct owner-signed personal devices) role and role_epoch.
+type DeviceAttestation struct {
+	Version     uint   `cbor:"1,keyasint"`
+	PenZone     string `cbor:"2,keyasint"`
+	TKAStateID  []byte `cbor:"3,keyasint"`
+	NodePubKey  []byte `cbor:"4,keyasint"`
+	MemberID    string `cbor:"5,keyasint"`
+	Handle      string `cbor:"6,keyasint"`
+	Kind        string `cbor:"7,keyasint"`
+	Role        string `cbor:"8,keyasint,omitempty"`
+	RoleEpoch   uint64 `cbor:"9,keyasint"`
+	DeviceLabel string `cbor:"10,keyasint,omitempty"`
+	TKAHead     []byte `cbor:"11,keyasint"`
+	IssuedAt    int64  `cbor:"12,keyasint"`
+	ExpiresAt   int64  `cbor:"13,keyasint"`
+	SignerKeyID []byte `cbor:"14,keyasint"`
+	Delegation  []byte `cbor:"15,keyasint,omitempty"`
+	Sig         []byte `cbor:"23,keyasint,omitempty"`
+}
+
+// MemberDelegation grants a regular member's delegated Ed25519 key permission
+// to sign DeviceAttestations (restricted to AllowedKinds, never admin/owner)
+// and namespace-scoped SiteAttestations (<app>.<handle>.<pen>).
+type MemberDelegation struct {
+	Version      uint     `cbor:"1,keyasint"`
+	PenZone      string   `cbor:"2,keyasint"`
+	TKAStateID   []byte   `cbor:"3,keyasint"`
+	MemberID     string   `cbor:"4,keyasint"`
+	Handle       string   `cbor:"5,keyasint"`
+	MemberPubKey []byte   `cbor:"6,keyasint"`
+	AllowedKinds []string `cbor:"7,keyasint"`
+	TKAHead      []byte   `cbor:"8,keyasint"`
+	IssuedAt     int64    `cbor:"9,keyasint"`
+	ExpiresAt    int64    `cbor:"10,keyasint"`
+	SignerKeyID  []byte   `cbor:"11,keyasint"`
+	Sig          []byte   `cbor:"23,keyasint,omitempty"`
+}
+
+// RevocationEntry is one hash-chained, sequence-numbered entry in an Owner
+// signing key's standalone per-signer RevocationLog.
+type RevocationEntry struct {
+	Version     uint               `cbor:"1,keyasint"`
+	PenZone     string             `cbor:"2,keyasint"`
+	TKAStateID  []byte             `cbor:"3,keyasint"`
+	SignerKeyID []byte             `cbor:"4,keyasint"`
+	Seq         uint64             `cbor:"5,keyasint"`
+	PrevHash    []byte             `cbor:"6,keyasint"`
+	KeyAddedAUM []byte             `cbor:"7,keyasint"`
+	IssuedAt    int64              `cbor:"8,keyasint"`
+	Revocations []RevocationTarget `cbor:"9,keyasint"`
+	Sig         []byte             `cbor:"23,keyasint,omitempty"`
+}
+
+// RevocationTarget describes a single revocation or clock-free epoch/sequence
+// barrier inside a RevocationEntry. Optional fields are strictly mutually
+// exclusive according to TargetType.
+type RevocationTarget struct {
+	TargetType   string `cbor:"1,keyasint"`
+	MemberID     string `cbor:"2,keyasint,omitempty"`
+	PubKey       []byte `cbor:"3,keyasint,omitempty"`
+	FQDN         string `cbor:"4,keyasint,omitempty"`
+	MinRoleEpoch uint64 `cbor:"5,keyasint,omitempty"`
+	MinSiteSeq   uint64 `cbor:"6,keyasint,omitempty"`
+}
+
+// SiteAttestation binds a shared hostname to the hosting tag:server WireGuard
+// NodePubKey (or an empty 0-byte slice for a signed unshare tombstone).
+type SiteAttestation struct {
+	Version       uint   `cbor:"1,keyasint"`
+	PenZone       string `cbor:"2,keyasint"`
+	TKAStateID    []byte `cbor:"3,keyasint"`
+	FQDN          string `cbor:"4,keyasint"`
+	NodePubKey    []byte `cbor:"5,keyasint"`
+	MemberID      string `cbor:"6,keyasint"`
+	SiteSeq       uint64 `cbor:"7,keyasint"`
+	OwnerOverride bool   `cbor:"8,keyasint"`
+	TKAHead       []byte `cbor:"9,keyasint"`
+	IssuedAt      int64  `cbor:"10,keyasint"`
+	ExpiresAt     int64  `cbor:"11,keyasint"`
+	SignerKeyID   []byte `cbor:"12,keyasint"`
+	Delegation    []byte `cbor:"13,keyasint,omitempty"`
+	Sig           []byte `cbor:"23,keyasint,omitempty"`
+}
+
+// ValidateUUIDv7 enforces a strict canonical lowercase RFC 9562 UUIDv7 string.
+func ValidateUUIDv7(s string) error {
+	if len(s) != 36 {
+		return fmt.Errorf("%w: member_id must be 36-char lowercase UUIDv7", ErrInvalidSchema)
+	}
+	u, err := uuid.Parse(s)
+	if err != nil {
+		return fmt.Errorf("%w: invalid UUID: %v", ErrInvalidSchema, err)
+	}
+	if u.String() != s {
+		return fmt.Errorf("%w: member_id must be canonical lowercase UUIDv7", ErrInvalidSchema)
+	}
+	if u.Version() != 7 || u.Variant() != uuid.RFC4122 {
+		return fmt.Errorf("%w: member_id must be RFC 9562 UUIDv7 (got v%d)", ErrInvalidSchema, u.Version())
+	}
+	return nil
+}
+
+// ValidatePenZone checks that zone is a canonical lowercase ASCII domain name
+// without a trailing dot and with at least two valid DNS labels.
+func ValidatePenZone(zone string) error {
+	if len(zone) == 0 || len(zone) > 253 {
+		return fmt.Errorf("%w: invalid pen_zone length", ErrInvalidSchema)
+	}
+	if strings.HasPrefix(zone, ".") || strings.HasSuffix(zone, ".") {
+		return fmt.Errorf("%w: pen_zone must not have leading or trailing dot", ErrInvalidSchema)
+	}
+	labels := strings.Split(zone, ".")
+	if len(labels) < 2 {
+		return fmt.Errorf("%w: pen_zone must contain at least two DNS labels", ErrInvalidSchema)
+	}
+	for _, l := range labels {
+		if !dnsLabelRE.MatchString(l) {
+			return fmt.Errorf("%w: invalid pen_zone label %q", ErrInvalidSchema, l)
+		}
+	}
+	return nil
+}
+
+// ValidateHandle checks that handle matches Hogman's normalized handle format
+// (2-32 lowercase ASCII letters, digits, or hyphens, starting with a letter
+// and ending with a letter or digit).
+func ValidateHandle(handle string) error {
+	if !handleRE.MatchString(handle) {
+		return fmt.Errorf("%w: invalid handle %q", ErrInvalidSchema, handle)
+	}
+	return nil
+}
+
+// ValidateDeviceLabel enforces control-character-free, bounded display names.
+func ValidateDeviceLabel(label string) error {
+	if label == "" {
+		return nil
+	}
+	if len(label) > MaxDeviceLabelBytes || utf8.RuneCountInString(label) > MaxDeviceLabelRunes {
+		return fmt.Errorf("%w: device_label exceeds max length", ErrInvalidSchema)
+	}
+	if strings.TrimSpace(label) != label {
+		return fmt.Errorf("%w: device_label must not have leading or trailing whitespace", ErrInvalidSchema)
+	}
+	for _, r := range label {
+		if r <= 0x1f || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.Is(unicode.Cf, r) {
+			return fmt.Errorf("%w: device_label contains disallowed control or format character", ErrInvalidSchema)
+		}
+	}
+	return nil
+}
+
+// IsReservedSiteLabel reports whether label is reserved by the network and
+// forbidden in SiteAttestation hostnames.
+func IsReservedSiteLabel(label string) bool {
+	if reservedLabels[label] {
+		return true
+	}
+	return reservedNSLabelRE.MatchString(label)
+}
+
+func splitSiteRelativeLabels(fqdn, penZone string) ([]string, error) {
+	if err := ValidatePenZone(penZone); err != nil {
+		return nil, err
+	}
+	if len(fqdn) == 0 || len(fqdn) > 253 {
+		return nil, fmt.Errorf("%w: invalid fqdn length", ErrInvalidSchema)
+	}
+	if strings.HasPrefix(fqdn, ".") || strings.HasSuffix(fqdn, ".") {
+		return nil, fmt.Errorf("%w: fqdn must not have leading or trailing dot", ErrInvalidSchema)
+	}
+	suffix := "." + penZone
+	if !strings.HasSuffix(fqdn, suffix) {
+		return nil, fmt.Errorf("%w: fqdn %q is not inside pen_zone %q", ErrInvalidSchema, fqdn, penZone)
+	}
+	rel := strings.TrimSuffix(fqdn, suffix)
+	if rel == "" {
+		return nil, fmt.Errorf("%w: fqdn must include a subdomain label under pen_zone", ErrInvalidSchema)
+	}
+	labels := strings.Split(rel, ".")
+	for _, l := range labels {
+		if IsReservedSiteLabel(l) {
+			return nil, fmt.Errorf("%w: fqdn label %q is reserved", ErrInvalidSchema, l)
+		}
+		if !dnsLabelRE.MatchString(l) {
+			return nil, fmt.Errorf("%w: invalid fqdn label %q", ErrInvalidSchema, l)
+		}
+	}
+	return labels, nil
+}
+
+// ValidateSiteFQDNForOwner validates a direct Owner-signed site FQDN:
+// either top-level <app>.<pen> or member-scoped <app>.<handle>.<pen> (e.g.
+// for I-111 re-link with owner_override: false), with no reserved labels.
+func ValidateSiteFQDNForOwner(fqdn, penZone string) error {
+	labels, err := splitSiteRelativeLabels(fqdn, penZone)
+	if err != nil {
+		return err
+	}
+	switch len(labels) {
+	case 1:
+		return nil
+	case 2:
+		if err := ValidateHandle(labels[1]); err != nil {
+			return fmt.Errorf("%w: invalid handle label %q in fqdn", ErrInvalidSchema, labels[1])
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: site fqdn must be <app>.<pen> or <app>.<handle>.<pen>", ErrInvalidSchema)
+	}
+}
+
+// ValidateSiteFQDNForDelegation validates a member-delegated site FQDN:
+// strictly <app>.<delegation.handle>.<pen> with a single non-reserved <app> label.
+func ValidateSiteFQDNForDelegation(fqdn, penZone, delegationHandle string) error {
+	if err := ValidateHandle(delegationHandle); err != nil {
+		return err
+	}
+	if IsReservedSiteLabel(delegationHandle) {
+		return fmt.Errorf("%w: delegation handle %q is reserved", ErrInvalidSchema, delegationHandle)
+	}
+	labels, err := splitSiteRelativeLabels(fqdn, penZone)
+	if err != nil {
+		return err
+	}
+	if len(labels) != 2 {
+		return fmt.Errorf("%w: delegated site fqdn must strictly match <app>.<handle>.<pen>", ErrInvalidSchema)
+	}
+	if labels[1] != delegationHandle {
+		return fmt.Errorf("%w: delegated site fqdn handle %q does not match delegation handle %q", ErrInvalidSchema, labels[1], delegationHandle)
+	}
+	return nil
+}
+
+func validateTTLBounds(issuedAt, expiresAt int64) error {
+	if issuedAt <= 0 {
+		return fmt.Errorf("%w: issued_at must be > 0", ErrInvalidSchema)
+	}
+	if expiresAt <= issuedAt {
+		return fmt.Errorf("%w: expires_at must be > issued_at", ErrInvalidSchema)
+	}
+	if expiresAt-issuedAt > MaxTTLSeconds {
+		return fmt.Errorf("%w: TTL %ds exceeds max %ds", ErrInvalidSchema, expiresAt-issuedAt, MaxTTLSeconds)
+	}
+	return nil
+}
+
+func isValidKind(kind string) bool {
+	return kind == KindPersonal || kind == KindServer
+}
+
+func isValidRole(role string) bool {
+	return role == RoleMember || role == RoleAdmin || role == RoleOwner
+}
+
+func isAllZero32(b []byte) bool {
+	if len(b) != HashSize {
+		return false
+	}
+	var acc byte
+	for _, x := range b {
+		acc |= x
+	}
+	return acc == 0
+}
+
+// Validate checks static schema invariants on a signed DeviceAttestation.
+func (a DeviceAttestation) Validate() error {
+	if err := a.validateUnsigned(); err != nil {
+		return err
+	}
+	if len(a.Sig) != ed25519.SignatureSize {
+		return fmt.Errorf("%w: sig must be %d bytes", ErrInvalidSchema, ed25519.SignatureSize)
+	}
+	return nil
+}
+
+func (a DeviceAttestation) validateUnsigned() error {
+	if a.Version != SchemaVersion {
+		return fmt.Errorf("%w: version must be %d", ErrInvalidSchema, SchemaVersion)
+	}
+	if err := ValidatePenZone(a.PenZone); err != nil {
+		return err
+	}
+	if len(a.TKAStateID) != StateIDSize {
+		return fmt.Errorf("%w: tka_state_id must be %d bytes", ErrInvalidSchema, StateIDSize)
+	}
+	if len(a.NodePubKey) != PubKeySize {
+		return fmt.Errorf("%w: node_pubkey must be %d bytes", ErrInvalidSchema, PubKeySize)
+	}
+	if err := ValidateUUIDv7(a.MemberID); err != nil {
+		return err
+	}
+	if err := ValidateHandle(a.Handle); err != nil {
+		return err
+	}
+	if !isValidKind(a.Kind) {
+		return fmt.Errorf("%w: kind must be %q or %q", ErrInvalidSchema, KindPersonal, KindServer)
+	}
+	if len(a.Delegation) > 0 {
+		if a.Role != "" {
+			return fmt.Errorf("%w: role is forbidden on delegated DeviceAttestation", ErrInvalidSchema)
+		}
+	} else {
+		switch a.Kind {
+		case KindPersonal:
+			if !isValidRole(a.Role) {
+				return fmt.Errorf("%w: direct personal DeviceAttestation requires role in {member,admin,owner}", ErrInvalidSchema)
+			}
+		case KindServer:
+			if a.Role != "" {
+				return fmt.Errorf("%w: role is forbidden on server DeviceAttestation", ErrInvalidSchema)
+			}
+		}
+	}
+	if a.RoleEpoch < 1 {
+		return fmt.Errorf("%w: role_epoch must be >= 1", ErrInvalidSchema)
+	}
+	if err := ValidateDeviceLabel(a.DeviceLabel); err != nil {
+		return err
+	}
+	if len(a.TKAHead) != HashSize {
+		return fmt.Errorf("%w: tka_head must be %d bytes", ErrInvalidSchema, HashSize)
+	}
+	if err := validateTTLBounds(a.IssuedAt, a.ExpiresAt); err != nil {
+		return err
+	}
+	if len(a.SignerKeyID) != PubKeySize {
+		return fmt.Errorf("%w: signer_key_id must be %d bytes", ErrInvalidSchema, PubKeySize)
+	}
+	return nil
+}
+
+// Validate checks static schema invariants on a signed MemberDelegation.
+func (d MemberDelegation) Validate() error {
+	if err := d.validateUnsigned(); err != nil {
+		return err
+	}
+	if len(d.Sig) != ed25519.SignatureSize {
+		return fmt.Errorf("%w: sig must be %d bytes", ErrInvalidSchema, ed25519.SignatureSize)
+	}
+	return nil
+}
+
+func (d MemberDelegation) validateUnsigned() error {
+	if d.Version != SchemaVersion {
+		return fmt.Errorf("%w: version must be %d", ErrInvalidSchema, SchemaVersion)
+	}
+	if err := ValidatePenZone(d.PenZone); err != nil {
+		return err
+	}
+	if len(d.TKAStateID) != StateIDSize {
+		return fmt.Errorf("%w: tka_state_id must be %d bytes", ErrInvalidSchema, StateIDSize)
+	}
+	if err := ValidateUUIDv7(d.MemberID); err != nil {
+		return err
+	}
+	if err := ValidateHandle(d.Handle); err != nil {
+		return err
+	}
+	if len(d.MemberPubKey) != PubKeySize {
+		return fmt.Errorf("%w: member_pubkey must be %d bytes", ErrInvalidSchema, PubKeySize)
+	}
+	if len(d.AllowedKinds) == 0 || len(d.AllowedKinds) > 2 {
+		return fmt.Errorf("%w: allowed_kinds must be a non-empty unique subset of [personal,server]", ErrInvalidSchema)
+	}
+	seenKinds := make(map[string]bool, len(d.AllowedKinds))
+	for _, k := range d.AllowedKinds {
+		if !isValidKind(k) {
+			return fmt.Errorf("%w: allowed_kinds contains invalid kind %q", ErrInvalidSchema, k)
+		}
+		if seenKinds[k] {
+			return fmt.Errorf("%w: allowed_kinds contains duplicate kind %q", ErrInvalidSchema, k)
+		}
+		seenKinds[k] = true
+	}
+	if len(d.TKAHead) != HashSize {
+		return fmt.Errorf("%w: tka_head must be %d bytes", ErrInvalidSchema, HashSize)
+	}
+	if err := validateTTLBounds(d.IssuedAt, d.ExpiresAt); err != nil {
+		return err
+	}
+	if len(d.SignerKeyID) != PubKeySize {
+		return fmt.Errorf("%w: signer_key_id must be %d bytes", ErrInvalidSchema, PubKeySize)
+	}
+	return nil
+}
+
+// ValidateForZone checks strict target_type / optional-field mutual exclusion.
+func (t RevocationTarget) ValidateForZone(penZone string) error {
+	switch t.TargetType {
+	case RevTargetMember:
+		if err := ValidateUUIDv7(t.MemberID); err != nil {
+			return err
+		}
+		if len(t.PubKey) != 0 || t.FQDN != "" || t.MinSiteSeq != 0 {
+			return fmt.Errorf("%w: member revocation target must not set pubkey, fqdn, or min_site_seq", ErrInvalidSchema)
+		}
+		return nil
+
+	case RevTargetMemberPubKey, RevTargetNodePubKey:
+		if len(t.PubKey) != PubKeySize {
+			return fmt.Errorf("%w: %s revocation target requires 32-byte pubkey", ErrInvalidSchema, t.TargetType)
+		}
+		if t.MemberID != "" || t.FQDN != "" || t.MinRoleEpoch != 0 || t.MinSiteSeq != 0 {
+			return fmt.Errorf("%w: %s revocation target must not set member_id, fqdn, min_role_epoch, or min_site_seq", ErrInvalidSchema, t.TargetType)
+		}
+		return nil
+
+	case RevTargetSite:
+		if err := ValidateSiteFQDNForOwner(t.FQDN, penZone); err != nil {
+			return err
+		}
+		if t.MemberID != "" || len(t.PubKey) != 0 || t.MinRoleEpoch != 0 {
+			return fmt.Errorf("%w: site revocation target must not set member_id, pubkey, or min_role_epoch", ErrInvalidSchema)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("%w: unknown revocation target_type %q", ErrInvalidSchema, t.TargetType)
+	}
+}
+
+// Validate checks static schema invariants on a signed RevocationEntry.
+func (r RevocationEntry) Validate() error {
+	if err := r.validateUnsigned(); err != nil {
+		return err
+	}
+	if len(r.Sig) != ed25519.SignatureSize {
+		return fmt.Errorf("%w: sig must be %d bytes", ErrInvalidSchema, ed25519.SignatureSize)
+	}
+	return nil
+}
+
+func (r RevocationEntry) validateUnsigned() error {
+	if r.Version != SchemaVersion {
+		return fmt.Errorf("%w: version must be %d", ErrInvalidSchema, SchemaVersion)
+	}
+	if err := ValidatePenZone(r.PenZone); err != nil {
+		return err
+	}
+	if len(r.TKAStateID) != StateIDSize {
+		return fmt.Errorf("%w: tka_state_id must be %d bytes", ErrInvalidSchema, StateIDSize)
+	}
+	if len(r.SignerKeyID) != PubKeySize {
+		return fmt.Errorf("%w: signer_key_id must be %d bytes", ErrInvalidSchema, PubKeySize)
+	}
+	if r.Seq < 1 {
+		return fmt.Errorf("%w: seq must be >= 1", ErrInvalidSchema)
+	}
+	if len(r.PrevHash) != HashSize {
+		return fmt.Errorf("%w: prev_hash must be %d bytes", ErrInvalidSchema, HashSize)
+	}
+	if r.Seq == 1 && !isAllZero32(r.PrevHash) {
+		return fmt.Errorf("%w: seq == 1 requires 32 zero-byte prev_hash", ErrInvalidSchema)
+	}
+	if r.Seq > 1 && isAllZero32(r.PrevHash) {
+		return fmt.Errorf("%w: seq > 1 requires non-zero prev_hash", ErrInvalidSchema)
+	}
+	if len(r.KeyAddedAUM) != HashSize {
+		return fmt.Errorf("%w: key_added_aum must be %d bytes", ErrInvalidSchema, HashSize)
+	}
+	if r.IssuedAt <= 0 {
+		return fmt.Errorf("%w: issued_at must be > 0", ErrInvalidSchema)
+	}
+	if len(r.Revocations) == 0 || len(r.Revocations) > MaxRevocationTargets {
+		return fmt.Errorf("%w: revocations must contain 1..%d targets", ErrInvalidSchema, MaxRevocationTargets)
+	}
+	for i, tgt := range r.Revocations {
+		if err := tgt.ValidateForZone(r.PenZone); err != nil {
+			return fmt.Errorf("revocations[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// Validate checks static schema invariants on a signed SiteAttestation.
+func (s SiteAttestation) Validate() error {
+	if err := s.validateUnsigned(); err != nil {
+		return err
+	}
+	if len(s.Sig) != ed25519.SignatureSize {
+		return fmt.Errorf("%w: sig must be %d bytes", ErrInvalidSchema, ed25519.SignatureSize)
+	}
+	return nil
+}
+
+func (s SiteAttestation) validateUnsigned() error {
+	if s.Version != SchemaVersion {
+		return fmt.Errorf("%w: version must be %d", ErrInvalidSchema, SchemaVersion)
+	}
+	if err := ValidatePenZone(s.PenZone); err != nil {
+		return err
+	}
+	if len(s.TKAStateID) != StateIDSize {
+		return fmt.Errorf("%w: tka_state_id must be %d bytes", ErrInvalidSchema, StateIDSize)
+	}
+	if len(s.Delegation) > 0 {
+		if s.OwnerOverride {
+			return fmt.Errorf("%w: owner_override is forbidden on delegated SiteAttestation", ErrInvalidSchema)
+		}
+		labels, err := splitSiteRelativeLabels(s.FQDN, s.PenZone)
+		if err != nil {
+			return err
+		}
+		if len(labels) != 2 {
+			return fmt.Errorf("%w: delegated SiteAttestation requires <app>.<handle>.<pen>", ErrInvalidSchema)
+		}
+		if err := ValidateHandle(labels[1]); err != nil {
+			return err
+		}
+	} else {
+		if err := ValidateSiteFQDNForOwner(s.FQDN, s.PenZone); err != nil {
+			return err
+		}
+	}
+	if s.NodePubKey == nil || (len(s.NodePubKey) != 0 && len(s.NodePubKey) != PubKeySize) {
+		return fmt.Errorf("%w: node_pubkey must be 32 bytes or empty byte string tombstone", ErrInvalidSchema)
+	}
+	if err := ValidateUUIDv7(s.MemberID); err != nil {
+		return err
+	}
+	if s.SiteSeq < 1 {
+		return fmt.Errorf("%w: site_seq must be >= 1", ErrInvalidSchema)
+	}
+	if len(s.TKAHead) != HashSize {
+		return fmt.Errorf("%w: tka_head must be %d bytes", ErrInvalidSchema, HashSize)
+	}
+	if err := validateTTLBounds(s.IssuedAt, s.ExpiresAt); err != nil {
+		return err
+	}
+	if len(s.SignerKeyID) != PubKeySize {
+		return fmt.Errorf("%w: signer_key_id must be %d bytes", ErrInvalidSchema, PubKeySize)
+	}
+	return nil
+}
+
+// IsTombstone reports whether this SiteAttestation is a signed unshare tombstone.
+func (s SiteAttestation) IsTombstone() bool {
+	return len(s.NodePubKey) == 0
+}
+
+func resolveSignerKeyID(priv ed25519.PrivateKey, existing []byte) ([]byte, error) {
+	if len(priv) != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("%w: invalid ed25519 private key length %d", ErrInvalidSignature, len(priv))
+	}
+	pub := priv.Public().(ed25519.PublicKey)
+	if len(existing) == 0 {
+		return bytes.Clone(pub), nil
+	}
+	if !bytes.Equal(existing, pub) {
+		return nil, fmt.Errorf("%w: signer_key_id does not match signing private key", ErrInvalidSignature)
+	}
+	return existing, nil
+}
+
+// SignDeviceAttestation validates, signs, and canonically encodes a DeviceAttestation.
+func SignDeviceAttestation(priv ed25519.PrivateKey, msg DeviceAttestation) ([]byte, error) {
+	if msg.Version == 0 {
+		msg.Version = SchemaVersion
+	}
+	var err error
+	if msg.SignerKeyID, err = resolveSignerKeyID(priv, msg.SignerKeyID); err != nil {
+		return nil, err
+	}
+	msg.Sig = nil
+	if err := msg.validateUnsigned(); err != nil {
+		return nil, err
+	}
+	sig, err := signUnsigned(priv, DomainDeviceAttestation, msg)
+	if err != nil {
+		return nil, err
+	}
+	msg.Sig = sig
+	return cborEncMode.Marshal(msg)
+}
+
+// DecodeDeviceAttestation strictly decodes raw canonical CBOR bytes, enforces
+// full-message canonical byte equality (including key 23), and validates schema constraints.
+func DecodeDeviceAttestation(raw []byte) (DeviceAttestation, error) {
+	var msg DeviceAttestation
+	if err := decodeCanonicalStrict(raw, &msg, nil); err != nil {
+		return DeviceAttestation{}, err
+	}
+	if err := msg.Validate(); err != nil {
+		return DeviceAttestation{}, err
+	}
+	return msg, nil
+}
+
+// VerifySignature checks that msg.SignerKeyID equals pub and verifies the
+// Ed25519 signature over DomainDeviceAttestation || canonical unsigned CBOR.
+// Callers must only invoke this on a struct produced by DecodeDeviceAttestation.
+func (a DeviceAttestation) VerifySignature(pub ed25519.PublicKey) error {
+	if !bytes.Equal(a.SignerKeyID, pub) {
+		return fmt.Errorf("%w: signer_key_id does not match verification key", ErrInvalidSignature)
+	}
+	unsigned := a
+	unsigned.Sig = nil
+	return verifyUnsigned(pub, DomainDeviceAttestation, unsigned, a.Sig)
+}
+
+// VerifyDeviceAttestationSignature decodes, canonical-checks, validates, and
+// verifies the Ed25519 signature of a DeviceAttestation under pub.
+func VerifyDeviceAttestationSignature(raw []byte, pub ed25519.PublicKey) (DeviceAttestation, error) {
+	msg, err := DecodeDeviceAttestation(raw)
+	if err != nil {
+		return DeviceAttestation{}, err
+	}
+	if err := msg.VerifySignature(pub); err != nil {
+		return DeviceAttestation{}, err
+	}
+	return msg, nil
+}
+
+// SignMemberDelegation validates, signs, and canonically encodes a MemberDelegation.
+func SignMemberDelegation(priv ed25519.PrivateKey, msg MemberDelegation) ([]byte, error) {
+	if msg.Version == 0 {
+		msg.Version = SchemaVersion
+	}
+	var err error
+	if msg.SignerKeyID, err = resolveSignerKeyID(priv, msg.SignerKeyID); err != nil {
+		return nil, err
+	}
+	msg.Sig = nil
+	if err := msg.validateUnsigned(); err != nil {
+		return nil, err
+	}
+	sig, err := signUnsigned(priv, DomainMemberDelegation, msg)
+	if err != nil {
+		return nil, err
+	}
+	msg.Sig = sig
+	return cborEncMode.Marshal(msg)
+}
+
+// DecodeMemberDelegation strictly decodes, canonical-checks, and validates a MemberDelegation.
+func DecodeMemberDelegation(raw []byte) (MemberDelegation, error) {
+	var msg MemberDelegation
+	if err := decodeCanonicalStrict(raw, &msg, nil); err != nil {
+		return MemberDelegation{}, err
+	}
+	if err := msg.Validate(); err != nil {
+		return MemberDelegation{}, err
+	}
+	return msg, nil
+}
+
+// VerifySignature checks that d.SignerKeyID equals pub and verifies the
+// Ed25519 signature over DomainMemberDelegation || canonical unsigned CBOR.
+// Callers must only invoke this on a struct produced by DecodeMemberDelegation.
+func (d MemberDelegation) VerifySignature(pub ed25519.PublicKey) error {
+	if !bytes.Equal(d.SignerKeyID, pub) {
+		return fmt.Errorf("%w: signer_key_id does not match verification key", ErrInvalidSignature)
+	}
+	unsigned := d
+	unsigned.Sig = nil
+	return verifyUnsigned(pub, DomainMemberDelegation, unsigned, d.Sig)
+}
+
+// VerifyMemberDelegationSignature decodes, canonical-checks, validates, and
+// verifies the Ed25519 signature of a MemberDelegation under pub.
+func VerifyMemberDelegationSignature(raw []byte, pub ed25519.PublicKey) (MemberDelegation, error) {
+	msg, err := DecodeMemberDelegation(raw)
+	if err != nil {
+		return MemberDelegation{}, err
+	}
+	if err := msg.VerifySignature(pub); err != nil {
+		return MemberDelegation{}, err
+	}
+	return msg, nil
+}
+
+// SignRevocationEntry validates, signs, and canonically encodes a RevocationEntry.
+func SignRevocationEntry(priv ed25519.PrivateKey, msg RevocationEntry) ([]byte, error) {
+	if msg.Version == 0 {
+		msg.Version = SchemaVersion
+	}
+	var err error
+	if msg.SignerKeyID, err = resolveSignerKeyID(priv, msg.SignerKeyID); err != nil {
+		return nil, err
+	}
+	msg.Sig = nil
+	if err := msg.validateUnsigned(); err != nil {
+		return nil, err
+	}
+	sig, err := signUnsigned(priv, DomainRevocationEntry, msg)
+	if err != nil {
+		return nil, err
+	}
+	msg.Sig = sig
+	return cborEncMode.Marshal(msg)
+}
+
+// DecodeRevocationEntry strictly decodes, canonical-checks, and validates a RevocationEntry.
+func DecodeRevocationEntry(raw []byte) (RevocationEntry, error) {
+	var msg RevocationEntry
+	if err := decodeCanonicalStrict(raw, &msg, nil); err != nil {
+		return RevocationEntry{}, err
+	}
+	if err := msg.Validate(); err != nil {
+		return RevocationEntry{}, err
+	}
+	return msg, nil
+}
+
+// VerifySignature checks that r.SignerKeyID equals pub and verifies the
+// Ed25519 signature over DomainRevocationEntry || canonical unsigned CBOR.
+// Callers must only invoke this on a struct produced by DecodeRevocationEntry.
+func (r RevocationEntry) VerifySignature(pub ed25519.PublicKey) error {
+	if !bytes.Equal(r.SignerKeyID, pub) {
+		return fmt.Errorf("%w: signer_key_id does not match verification key", ErrInvalidSignature)
+	}
+	unsigned := r
+	unsigned.Sig = nil
+	return verifyUnsigned(pub, DomainRevocationEntry, unsigned, r.Sig)
+}
+
+// VerifyRevocationEntrySignature decodes, canonical-checks, validates, and
+// verifies the Ed25519 signature of a RevocationEntry under pub.
+func VerifyRevocationEntrySignature(raw []byte, pub ed25519.PublicKey) (RevocationEntry, error) {
+	msg, err := DecodeRevocationEntry(raw)
+	if err != nil {
+		return RevocationEntry{}, err
+	}
+	if err := msg.VerifySignature(pub); err != nil {
+		return RevocationEntry{}, err
+	}
+	return msg, nil
+}
+
+// SignSiteAttestation validates, signs, and canonically encodes a SiteAttestation.
+// A nil NodePubKey is normalized to a non-nil empty byte slice (CBOR h”) for tombstones.
+func SignSiteAttestation(priv ed25519.PrivateKey, msg SiteAttestation) ([]byte, error) {
+	if msg.Version == 0 {
+		msg.Version = SchemaVersion
+	}
+	if msg.NodePubKey == nil {
+		msg.NodePubKey = []byte{}
+	}
+	var err error
+	if msg.SignerKeyID, err = resolveSignerKeyID(priv, msg.SignerKeyID); err != nil {
+		return nil, err
+	}
+	msg.Sig = nil
+	if err := msg.validateUnsigned(); err != nil {
+		return nil, err
+	}
+	sig, err := signUnsigned(priv, DomainSiteAttestation, msg)
+	if err != nil {
+		return nil, err
+	}
+	msg.Sig = sig
+	return cborEncMode.Marshal(msg)
+}
+
+// DecodeSiteAttestation strictly decodes, canonical-checks, and validates a SiteAttestation.
+// Rejects CBOR null or missing key 5 while accepting CBOR empty byte string (h”) tombstones.
+func DecodeSiteAttestation(raw []byte) (SiteAttestation, error) {
+	var msg SiteAttestation
+	err := decodeCanonicalStrict(raw, &msg, func() {
+		// Normalize nil -> non-nil empty slice before canonical re-encode:
+		// CBOR h'' (0x40) round-trips identically, while CBOR null (0xf6) or
+		// omitted key 5 re-encodes as 0x40 and fails strict byte equality.
+		if msg.NodePubKey == nil {
+			msg.NodePubKey = []byte{}
+		}
+	})
+	if err != nil {
+		return SiteAttestation{}, err
+	}
+	if err := msg.Validate(); err != nil {
+		return SiteAttestation{}, err
+	}
+	return msg, nil
+}
+
+// VerifySignature checks that s.SignerKeyID equals pub and verifies the
+// Ed25519 signature over DomainSiteAttestation || canonical unsigned CBOR.
+// Callers must only invoke this on a struct produced by DecodeSiteAttestation.
+func (s SiteAttestation) VerifySignature(pub ed25519.PublicKey) error {
+	if !bytes.Equal(s.SignerKeyID, pub) {
+		return fmt.Errorf("%w: signer_key_id does not match verification key", ErrInvalidSignature)
+	}
+	unsigned := s
+	unsigned.Sig = nil
+	return verifyUnsigned(pub, DomainSiteAttestation, unsigned, s.Sig)
+}
+
+// VerifySiteAttestationSignature decodes, canonical-checks, validates, and
+// verifies the Ed25519 signature of a SiteAttestation under pub.
+func VerifySiteAttestationSignature(raw []byte, pub ed25519.PublicKey) (SiteAttestation, error) {
+	msg, err := DecodeSiteAttestation(raw)
+	if err != nil {
+		return SiteAttestation{}, err
+	}
+	if err := msg.VerifySignature(pub); err != nil {
+		return SiteAttestation{}, err
+	}
+	return msg, nil
+}

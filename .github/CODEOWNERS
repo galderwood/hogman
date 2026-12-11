@@ -15,3 +15,4 @@
 /core/join/Dockerfile.sidecar.prebuilt @celtiberi
 /core/join-page/start.sh               @celtiberi
 /core/join-page/start.ps1              @celtiberi
+/formal/penlock/                       @celtiberi

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +15,8 @@ import (
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/types/key"
 	"tailscale.com/types/views"
+
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
 )
 
 func TestResolvePenDNSIPAndEvaluateLiveNodeStatus(t *testing.T) {
@@ -177,4 +181,30 @@ func TestWatchNodeRemoval(t *testing.T) {
 			t.Fatalf("got err=%v, want nil on cancel", err)
 		}
 	})
+}
+
+func TestOpenFileStateStoreOwnerOnlyACLM7(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	nodeDir := filepath.Join(dir, "node")
+	if err := os.MkdirAll(nodeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(nodeDir, "tailscaled.state")
+	if err := os.WriteFile(statePath, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := OpenFileStateStore(dir)
+	if err != nil {
+		t.Fatalf("OpenFileStateStore: %v", err)
+	}
+	if st == nil {
+		t.Fatal("expected non-nil FileStore")
+	}
+	if err := fsutil.VerifyOwnerOnlyACL(nodeDir); err != nil {
+		t.Fatalf("nodeDir failed owner-only ACL check (M-7): %v", err)
+	}
+	if err := fsutil.VerifyOwnerOnlyACL(statePath); err != nil {
+		t.Fatalf("tailscaled.state failed owner-only ACL check (M-7): %v", err)
+	}
 }

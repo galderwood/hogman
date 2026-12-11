@@ -412,3 +412,67 @@ func TestPeerRateLimiterEvictsOldestWithoutClearingThrottledAttacker(t *testing.
 		t.Fatalf("attacker received %d tokens (bucket was reset instead of preserved)", allowedAfter)
 	}
 }
+
+func TestRevLogPostEntryCapAndRateLimitM6(t *testing.T) {
+	f := newManagerFixture(t, true)
+	callerPeer := makeTestHash(0xb5)
+
+	handler := NewRevLogHandler(f.mgr, func(_ context.Context, _ string) ([32]byte, bool, error) {
+		return callerPeer, false, nil
+	})
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	// 1. Entry count > MaxRevLogEntriesPerPost (128) MUST be rejected with 400.
+	tooMany := make([]string, MaxRevLogEntriesPerPost+1)
+	for i := range tooMany {
+		tooMany[i] = base64.StdEncoding.EncodeToString([]byte{byte(i)})
+	}
+	rawBody, _ := json.Marshal(revLogPayload{RevocationEntries: tooMany})
+	resp, err := http.Post(srv.URL+RevLogPath, "application/json", bytes.NewReader(rawBody))
+	if err != nil {
+		t.Fatalf("POST >128 entries: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST %d entries: status=%d, want 400 (M-6)", len(tooMany), resp.StatusCode)
+	}
+
+	// 2. buildRevLogPostBatches splits 260 entries into batches <= 128 each.
+	items := make([][]byte, 260)
+	for i := range items {
+		items[i] = []byte{0x01, byte(i >> 8), byte(i)}
+	}
+	batches, err := buildRevLogPostBatches(items)
+	if err != nil {
+		t.Fatalf("buildRevLogPostBatches: %v", err)
+	}
+	if len(batches) != 3 {
+		t.Fatalf("batches = %d, want 3 (128 + 128 + 4)", len(batches))
+	}
+	for idx, b := range batches {
+		var p revLogPayload
+		if err := json.Unmarshal(b, &p); err != nil {
+			t.Fatalf("unmarshal batch %d: %v", idx, err)
+		}
+		if len(p.RevocationEntries) > MaxRevLogEntriesPerPost {
+			t.Fatalf("batch %d has %d entries > %d", idx, len(p.RevocationEntries), MaxRevLogEntriesPerPost)
+		}
+	}
+
+	// 3. Tightened rate limiter (burst=15, rate=5/s) rejects immediate 16th request with 429.
+	if revLogRateBurst != 15.0 || revLogRatePerSec != 5.0 {
+		t.Fatalf("rate limiter constants = (burst=%v, rate=%v), want (15, 5)", revLogRateBurst, revLogRatePerSec)
+	}
+	now := int64(1_750_000_000)
+	lim := newPeerRateLimiter(func() time.Time { return time.Unix(now, 0) })
+	p := makeTestHash(0xc7)
+	for i := range 15 {
+		if !lim.allow(p) {
+			t.Fatalf("burst request %d unexpectedly rejected", i+1)
+		}
+	}
+	if lim.allow(p) {
+		t.Fatal("16th burst request must be throttled under burst=15 (M-6)")
+	}
+}

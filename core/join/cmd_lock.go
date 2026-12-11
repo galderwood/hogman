@@ -127,6 +127,46 @@ type LockApproveResult struct {
 	TKAHead     string
 }
 
+// LockPendingSite holds candidate site + headless server details fetched before
+// out-of-band Site SAS confirmation (H-4).
+type LockPendingSite struct {
+	PenZone       string
+	FQDN          string
+	Target        string
+	DeviceName    string
+	Handle        string
+	MemberUID     string
+	NodePubKey    [penlock.PubKeySize]byte
+	NodeKeyText   string
+	TKAStateID    [penlock.StateIDSize]byte
+	NextSiteSeq   uint64
+	IsOwnerSigner bool
+	SAS           penlock.SAS
+}
+
+// LockApproveSiteRequest binds out-of-band Site SAS confirmation to exact
+// (FQDN, NodePubKeyHex, MemberUID) before signing SiteAttestation (H-4).
+type LockApproveSiteRequest struct {
+	FQDN          string
+	NodePubKeyHex string
+	MemberUID     string
+	DeviceLabel   string
+	ExpectedSAS   string
+}
+
+// LockApproveSiteResult describes a completed headless SiteAttestation approval.
+type LockApproveSiteResult struct {
+	PenZone       string
+	FQDN          string
+	NodePubKeyHex string
+	MemberID      string
+	SiteSeq       uint64
+	OwnerOverride bool
+	Delegated     bool
+	VerifiedSAS   string
+	TKAHead       string
+}
+
 // LockKickResult summarizes revlog append, direct WG push, control relay, and registrar kick.
 type LockKickResult struct {
 	PenZone               string
@@ -151,6 +191,7 @@ type LockDemoteResult struct {
 	RevLogSeq             uint64
 	DirectPushAttempted   int
 	DirectPushSucceeded   int
+	ControlRelaySynced    bool
 	FailedDirectPushHosts []string
 }
 
@@ -269,9 +310,12 @@ type LockReviveResult struct {
 type lockService interface {
 	Status(ctx context.Context, pen string) (*LockStatusView, error)
 	Init(ctx context.Context, pen string, opts LockInitOpts) (*LockInitResult, error)
+	AckInit(ctx context.Context, pen string) error
 	Invite(ctx context.Context, pen, handle, role string) (*LockInviteResult, error)
 	LookupPendingApproval(ctx context.Context, pen, target string) (*LockPendingDevice, error)
 	Approve(ctx context.Context, pen string, req LockApproveRequest) (*LockApproveResult, error)
+	LookupPendingSiteApproval(ctx context.Context, pen, fqdn, target string) (*LockPendingSite, error)
+	ApproveSite(ctx context.Context, pen string, req LockApproveSiteRequest) (*LockApproveSiteResult, error)
 	Kick(ctx context.Context, pen, handle string) (*LockKickResult, error)
 	Demote(ctx context.Context, pen, handle string) (*LockDemoteResult, error)
 	LookupRemoveKeyPlan(ctx context.Context, pen, keyID, reason string) (*LockRemoveKeyPlan, error)
@@ -300,6 +344,9 @@ func (unconfiguredLockService) Status(context.Context, string) (*LockStatusView,
 func (unconfiguredLockService) Init(context.Context, string, LockInitOpts) (*LockInitResult, error) {
 	return nil, errLockRuntimePending()
 }
+func (unconfiguredLockService) AckInit(context.Context, string) error {
+	return errLockRuntimePending()
+}
 func (unconfiguredLockService) Invite(context.Context, string, string, string) (*LockInviteResult, error) {
 	return nil, errLockRuntimePending()
 }
@@ -307,6 +354,12 @@ func (unconfiguredLockService) LookupPendingApproval(context.Context, string, st
 	return nil, errLockRuntimePending()
 }
 func (unconfiguredLockService) Approve(context.Context, string, LockApproveRequest) (*LockApproveResult, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) LookupPendingSiteApproval(context.Context, string, string, string) (*LockPendingSite, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) ApproveSite(context.Context, string, LockApproveSiteRequest) (*LockApproveSiteResult, error) {
 	return nil, errLockRuntimePending()
 }
 func (unconfiguredLockService) Kick(context.Context, string, string) (*LockKickResult, error) {
@@ -605,6 +658,11 @@ func (r *lockRunner) runInit(ctx context.Context, pen string, confirmInit bool) 
 	}
 	r.ui.Say("  • Store your owner disablement secret offline; the control server never stores or recovers it.")
 	r.ui.Say("  • Add a second owner device (phone or second computer) as a backup authority key right away.")
+	// M-3 two-phase ack: clear pending_penlock_init.json strictly AFTER the
+	// disablement secret has been displayed to the operator.
+	if ackErr := r.svc.AckInit(ctx, qPen); ackErr != nil {
+		r.ui.Say("\n⚠ WARNING: Could not clear local Pen Lock init journal (%v). Re-running '%s lock init' will safely display your disablement secret again until cleared.", ackErr, cliBinaryName())
+	}
 	return nil
 }
 
@@ -747,6 +805,108 @@ func (r *lockRunner) runApprove(ctx context.Context, pen, rawTarget, sasFlag str
 	return nil
 }
 
+func (r *lockRunner) runApproveSite(ctx context.Context, pen, rawFQDN, rawTarget, sasFlag string) error {
+	qPen, err := resolveLockPenFlag(pen)
+	if err != nil {
+		return err
+	}
+	fqdn := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawFQDN), "."))
+	target := strings.TrimSpace(rawTarget)
+	if fqdn == "" || target == "" {
+		return usageErrorf("usage: %s lock approve-site <fqdn> <device-or-nodekey> [--sas <6-digit>] [--pen <pen>]", cliBinaryName())
+	}
+	var normalizedSAS string
+	if strings.TrimSpace(sasFlag) != "" {
+		normalizedSAS, err = normalizeSASDigits(sasFlag)
+		if err != nil {
+			return err
+		}
+	}
+
+	cand, err := r.svc.LookupPendingSiteApproval(ctx, qPen, fqdn, target)
+	if err != nil {
+		return err
+	}
+	if cand == nil {
+		return errorf("no pending site approval found for %q on %q", fqdn, target)
+	}
+	effectiveFQDN := cand.FQDN
+	if effectiveFQDN == "" {
+		effectiveFQDN = fqdn
+	}
+	sas, err := resolveDeviceSAS(cand.SAS, cand.PenZone, cand.TKAStateID, cand.NodePubKey, penlock.KindServer, effectiveFQDN)
+	if err != nil {
+		return errorf("compute Site SAS fingerprint: %v", err)
+	}
+	if sas.Numeric == "" {
+		return errorf("cannot approve site %q: unable to compute out-of-band Site SAS fingerprint", effectiveFQDN)
+	}
+
+	signerMode := "delegated member"
+	if cand.IsOwnerSigner {
+		signerMode = "owner"
+	}
+	r.ui.Say("Pending Pen Lock site approval (%s)", orDash(cand.PenZone))
+	r.ui.Say("  Site FQDN:        %s", effectiveFQDN)
+	r.ui.Say("  Server target:    %s", orDash(cand.Target))
+	if cand.DeviceName != "" {
+		r.ui.Say("  Server device:    %s", cand.DeviceName)
+	}
+	if cand.Handle != "" {
+		r.ui.Say("  Owner handle:     %s", cand.Handle)
+	}
+	if cand.MemberUID != "" {
+		r.ui.Say("  Member ID:        %s", cand.MemberUID)
+	}
+	if cand.NodeKeyText != "" {
+		r.ui.Say("  Server node key:  %s", cand.NodeKeyText)
+	}
+	if cand.NextSiteSeq > 0 {
+		r.ui.Say("  Next site_seq:    %d", cand.NextSiteSeq)
+	}
+	r.ui.Say("  Signing authority: %s", signerMode)
+	r.ui.Say("  Site SAS:         %s", sas.String())
+
+	// Global --yes NEVER bypasses out-of-band Site SAS confirmation (H-4 / Gate 8c).
+	if normalizedSAS != "" {
+		if !sasMatches(sas.Numeric, normalizedSAS) {
+			return errorf("Site SAS fingerprint mismatch for %s on %q: refusing to sign SiteAttestation (verify the 6-digit code shown on the headless server)", effectiveFQDN, target)
+		}
+	} else {
+		if !r.ui.IsTerminal() {
+			return errorf("approving site %s requires interactive Site SAS confirmation on a terminal or --sas <6-digit> (--yes cannot bypass Site SAS verification)", effectiveFQDN)
+		}
+		prompt := fmt.Sprintf("Confirm the headless server shows exact Site SAS %s and bind %s to %q?", sas.String(), effectiveFQDN, target)
+		if !r.ui.Confirm(prompt) {
+			return errorf("aborted: site approval cancelled")
+		}
+	}
+
+	var nodePubHex string
+	if cand.NodePubKey != ([penlock.PubKeySize]byte{}) {
+		nodePubHex = hex.EncodeToString(cand.NodePubKey[:])
+	}
+	res, err := r.svc.ApproveSite(ctx, qPen, LockApproveSiteRequest{
+		FQDN:          effectiveFQDN,
+		NodePubKeyHex: nodePubHex,
+		MemberUID:     cand.MemberUID,
+		DeviceLabel:   cand.DeviceName,
+		ExpectedSAS:   sas.Numeric,
+	})
+	if err != nil {
+		return err
+	}
+	if res == nil {
+		return errorf("approve-site returned empty result")
+	}
+	r.ui.Say("\n✓ Approved site %s (site_seq: %d, server: %s)", orDash(res.FQDN), res.SiteSeq, orDash(target))
+	r.ui.Say("  Verified Site SAS: %s", sas.String())
+	if res.TKAHead != "" {
+		r.ui.Say("  TKA head:          %s", res.TKAHead)
+	}
+	return nil
+}
+
 func (r *lockRunner) runKick(ctx context.Context, pen, rawHandle string, yes bool) error {
 	qPen, err := resolveLockPenFlag(pen)
 	if err != nil {
@@ -818,6 +978,11 @@ func (r *lockRunner) runDemote(ctx context.Context, pen, rawHandle string, yes b
 	r.ui.Say("✓ Demoted %s (%s -> %s, pen: %s)", orDash(res.Handle), orDash(res.PreviousRole), orDash(res.NewRole), orDash(res.PenZone))
 	r.ui.Say("  Role epoch:       %d", res.NewRoleEpoch)
 	r.ui.Say("  Revocation log:   seq %d", res.RevLogSeq)
+	if res.ControlRelaySynced {
+		r.ui.Say("  Control relay:    synced")
+	} else {
+		r.ui.Say("⚠ WARNING: Control relay push did not complete; direct WireGuard push and local revlog still recorded this demotion.")
+	}
 	r.reportDirectWGPush(res.DirectPushAttempted, res.DirectPushSucceeded, res.FailedDirectPushHosts)
 	return nil
 }
@@ -1195,6 +1360,17 @@ func newLockCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 	}
 	approveC.Flags().StringVar(&approveSAS, "sas", "", "6-digit out-of-band SAS fingerprint shown on the joining device (e.g. 123-456)")
 
+	var approveSiteSAS string
+	approveSiteC := &cobra.Command{
+		Use:   "approve-site <fqdn> <device-or-nodekey>",
+		Short: "Sign a SiteAttestation for a headless share server after out-of-band Site SAS verification",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runApproveSite(cmdContext(cmd), lockPen, args[0], args[1], approveSiteSAS)
+		},
+	}
+	approveSiteC.Flags().StringVar(&approveSiteSAS, "sas", "", "6-digit out-of-band Site SAS fingerprint shown on the headless server (e.g. 123-456)")
+
 	kickC := &cobra.Command{
 		Use:   "kick <handle>",
 		Short: "Revoke a member via RevocationLog, direct WireGuard push, and registrar kick",
@@ -1266,6 +1442,7 @@ func newLockCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 		initC,
 		inviteC,
 		approveC,
+		approveSiteC,
 		kickC,
 		demoteC,
 		removeKeyC,

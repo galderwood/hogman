@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"tailscale.com/tka"
 	"tailscale.com/types/key"
 
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 )
 
@@ -93,6 +95,17 @@ func (s *InterceptingStateStore) WriteState(id ipn.StateKey, bs []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.inner.WriteState(id, bs)
+}
+
+// Path returns the backing file path when the wrapped store is file-backed.
+func (s *InterceptingStateStore) Path() string {
+	if s == nil || s.inner == nil {
+		return ""
+	}
+	if ps, ok := s.inner.(interface{ Path() string }); ok {
+		return ps.Path()
+	}
+	return ""
 }
 
 // NetworkLockKey extracts the active profile's Persist.NetworkLockKey and its
@@ -273,6 +286,17 @@ func WriteNetworkLockKeyToStateStore(st ipn.StateStore, newKey key.TLPrivate) er
 		clear(updatedPrefs)
 		return fmt.Errorf("penlock/runtime: write updated profile %q: %w", stateKey, err)
 	}
+	clear(updatedPrefs)
+	if ps, ok := st.(interface{ Path() string }); ok {
+		if statePath := strings.TrimSpace(ps.Path()); statePath != "" {
+			if err := fsutil.RestrictOwnerOnly(filepath.Dir(statePath)); err != nil {
+				return fmt.Errorf("penlock/runtime: restrict node state dir permissions: %w", err)
+			}
+			if err := fsutil.RestrictOwnerOnly(statePath); err != nil {
+				return fmt.Errorf("penlock/runtime: restrict state file permissions: %w", err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -309,6 +333,13 @@ type KBootGenesisOptions struct {
 	// matches [ResumeBootKeyHex, ownerKey] + disablementValues and resumes
 	// burning K_boot (if still present) rather than returning ErrGenesisPreInitialized.
 	ResumeBootKeyHex string
+
+	// ResumeGenesisAUMHash, when non-empty, pins the exact root genesis AUM hash
+	// recorded in pending_penlock_init.json after provisional pinning. On resume
+	// after K_boot has already been burned (when NodeKeySigned is transiently
+	// false until K_owner signs self/core), the canonical log must still root at
+	// this exact genesis AUM hash.
+	ResumeGenesisAUMHash string
 
 	// OnProvisionalPin is invoked immediately after genesis is verified and
 	// BEFORE TailnetLockModify(remove=[K_boot]) runs so the caller persists a
@@ -363,8 +394,10 @@ func ExecuteKBootGenesisWithOptions(
 	ownerKeyHex := hex.EncodeToString(ownerKeyIDArr[:])
 
 	var resumeBootHex string
+	var resumeGenesisHex string
 	if opts != nil {
 		resumeBootHex = strings.ToLower(strings.TrimSpace(opts.ResumeBootKeyHex))
+		resumeGenesisHex = strings.ToLower(strings.TrimSpace(opts.ResumeGenesisAUMHash))
 	}
 
 	// Step 1: Pre-initialization tamper check (or resume check when resuming an
@@ -475,13 +508,13 @@ func ExecuteKBootGenesisWithOptions(
 			clear(generatedSecret)
 			return nil, nil, fmt.Errorf("penlock/runtime: TailnetLockInit: %w", err)
 		}
-		st, err = waitForGenesisReady(ctx, lc, initStatus)
+		st, err = waitForGenesisReady(ctx, lc, initStatus, false, bootHex, ownerKeyHex)
 		if err != nil {
 			clear(generatedSecret)
 			return nil, nil, err
 		}
 	} else {
-		st, err = waitForGenesisReady(ctx, lc, preStatus)
+		st, err = waitForGenesisReady(ctx, lc, preStatus, true, bootHex, ownerKeyHex)
 		if err != nil {
 			clear(generatedSecret)
 			return nil, nil, err
@@ -514,6 +547,10 @@ func ExecuteKBootGenesisWithOptions(
 	if err := verifyGenesisAUMExact(parsed.rootAUM, initKeys, disValues, expectedGenesisSignerPub); err != nil {
 		clear(generatedSecret)
 		return nil, nil, err
+	}
+	if resumeGenesisHex != "" && hex.EncodeToString(parsed.rootHash[:]) != resumeGenesisHex {
+		clear(generatedSecret)
+		return nil, nil, fmt.Errorf("%w: genesis AUM hash does not match pending init journal", ErrGenesisTamper)
 	}
 	if st.StateID != 0 && st.StateID != parsed.rootAUM.State.StateID1 {
 		clear(generatedSecret)
@@ -693,8 +730,33 @@ func waitForBootKeyRemoved(ctx context.Context, lc LocalTKAClient, bootHex strin
 	}
 }
 
-func waitForGenesisReady(ctx context.Context, lc LocalTKAClient, initial *ipnstate.TailnetLockStatus) (*ipnstate.TailnetLockStatus, error) {
-	if initial != nil && initial.Enabled && initial.Head != nil && initial.NodeKeySigned {
+func isBootBurnedOwnerActive(trusted []ipnstate.TKAKey, bootHex, ownerKeyHex string) bool {
+	if bootHex == "" || ownerKeyHex == "" {
+		return false
+	}
+	keys := extractTrustedKeys(trusted)
+	_, bootPresent := keys[bootHex]
+	_, ownerPresent := keys[ownerKeyHex]
+	return !bootPresent && ownerPresent
+}
+
+func waitForGenesisReady(
+	ctx context.Context,
+	lc LocalTKAClient,
+	initial *ipnstate.TailnetLockStatus,
+	allowPostBurn bool,
+	bootHex, ownerKeyHex string,
+) (*ipnstate.TailnetLockStatus, error) {
+	isReady := func(st *ipnstate.TailnetLockStatus) bool {
+		if st == nil || !st.Enabled || st.Head == nil {
+			return false
+		}
+		if st.NodeKeySigned {
+			return true
+		}
+		return allowPostBurn && isBootBurnedOwnerActive(st.TrustedKeys, bootHex, ownerKeyHex)
+	}
+	if isReady(initial) {
 		return initial, nil
 	}
 	deadline := time.Now().Add(genesisReadyTimeout)
@@ -706,7 +768,7 @@ func waitForGenesisReady(ctx context.Context, lc LocalTKAClient, initial *ipnsta
 		if err != nil {
 			return nil, fmt.Errorf("penlock/runtime: wait for genesis readiness: %w", err)
 		}
-		if st != nil && st.Enabled && st.Head != nil && st.NodeKeySigned {
+		if isReady(st) {
 			return st, nil
 		}
 		if time.Now().After(deadline) {

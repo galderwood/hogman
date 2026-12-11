@@ -318,10 +318,15 @@ func ensureSharePenLock(ctx context.Context, dir, zone string, node *tsnet.Serve
 	return ensureSharePenLockWithClient(ctx, dir, zone, lc, func() { _ = node.Close() }, mgr)
 }
 
+type sharePenLockClient interface {
+	penlockrt.LocalTKAClient
+	Status(ctx context.Context) (*ipnstate.Status, error)
+}
+
 func ensureSharePenLockWithClient(
 	ctx context.Context,
 	dir, zone string,
-	lc penlockrt.LocalTKAClient,
+	lc sharePenLockClient,
 	closeNode func(),
 	mgr *penlockrt.Manager,
 ) error {
@@ -357,20 +362,47 @@ func ensureSharePenLockWithClient(
 		var expectedGen [32]byte
 		copy(expectedGen[:], genBytes)
 		var corePub [32]byte
-		if pending.CoreNodePubKey != "" {
-			if cb, cerr := hex.DecodeString(strings.TrimSpace(pending.CoreNodePubKey)); cerr == nil && len(cb) == 32 {
-				copy(corePub[:], cb)
+		if trimmedCore := strings.TrimSpace(pending.CoreNodePubKey); trimmedCore != "" {
+			cb, cerr := hex.DecodeString(trimmedCore)
+			if cerr != nil || len(cb) != 32 {
+				if closeNode != nil {
+					closeNode()
+				}
+				_ = os.RemoveAll(filepath.Join(dir, "node"))
+				_ = penlockrt.WipePenLockState(dir)
+				return Permanent(errors.New("pen lock pending pin has invalid core_node_pubkey"))
 			}
+			copy(corePub[:], cb)
 		}
 
 		var pinErr error
 		for attempt := range sharePinSyncPollAttempts {
-			pinErr = mgr.VerifyNonFirstGenesisPin(ctx, lc, expectedGen, zone, corePub)
-			if pinErr == nil {
-				break
+			if corePub == ([32]byte{}) {
+				qctx, qcancel := context.WithTimeout(ctx, 5*time.Second)
+				netSt, serr := lc.Status(qctx)
+				qcancel()
+				if serr != nil {
+					pinErr = fmt.Errorf("resolve core peer status: %w", serr)
+				} else {
+					resolvedCore, rerr := ResolveShareCoreNodePubKey(netSt)
+					if rerr != nil {
+						pinErr = rerr
+						if !errors.Is(rerr, ErrCorePeerNotSynced) {
+							break
+						}
+					} else {
+						corePub = resolvedCore
+					}
+				}
 			}
-			if !errors.Is(pinErr, penlockrt.ErrTKAStillSyncing) {
-				break
+			if corePub != ([32]byte{}) {
+				pinErr = mgr.VerifyNonFirstGenesisPin(ctx, lc, expectedGen, zone, corePub)
+				if pinErr == nil {
+					break
+				}
+				if !errors.Is(pinErr, penlockrt.ErrTKAStillSyncing) {
+					break
+				}
 			}
 			if attempt+1 < sharePinSyncPollAttempts {
 				t := time.NewTimer(sharePinSyncPollInterval)
@@ -438,6 +470,126 @@ func ensureSharePenLockWithClient(
 		}
 	}
 	return nil
+}
+
+// publishLocalSiteAttest calls a co-located personal membership agent's local
+// Pen Lock IPC endpoint (POST /pen-lock/site-attest) when present on this host.
+// It returns (false, nil) when no local personal membership agent IPC is
+// running for the pen (i.e. headless server).
+func publishLocalSiteAttest(ctx context.Context, penDir, fqdn string, serverNodePub [penlock.PubKeySize]byte, deviceLabel string) (bool, error) {
+	if penDir == "" || fqdn == "" || serverNodePub == ([penlock.PubKeySize]byte{}) {
+		return false, nil
+	}
+	if _, err := os.Stat(filepath.Join(penDir, agent.PenLockIPCAddrFilename)); err != nil {
+		return false, nil
+	}
+	penCfg, err := state.LoadAgentConfig(penDir)
+	if err != nil || penCfg == nil {
+		return false, nil
+	}
+	attestCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req := agent.PenLockSiteAttestReq{
+		FQDN:               fqdn,
+		NodePubKeyHex:      hex.EncodeToString(serverNodePub[:]),
+		DeviceLabel:        strings.TrimSpace(deviceLabel),
+		EnsureServerDevice: true,
+	}
+	var resp agent.PenLockSiteAttestResp
+	if err := agent.CallPenLockRPC(attestCtx, penDir, penCfg, http.MethodPost, "/pen-lock/site-attest", req, &resp); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// publishLocalSiteUnshare calls a co-located personal membership agent's local
+// Pen Lock IPC endpoint (POST /pen-lock/site-unshare) to publish a signed
+// SiteAttestation unshare tombstone when tearing down a share on a locked pen.
+// It returns (false, nil) when no local personal membership agent IPC exists.
+func publishLocalSiteUnshare(ctx context.Context, penDir, fqdn string) (bool, error) {
+	if penDir == "" || fqdn == "" {
+		return false, nil
+	}
+	if _, err := os.Stat(filepath.Join(penDir, agent.PenLockIPCAddrFilename)); err != nil {
+		return false, nil
+	}
+	penCfg, err := state.LoadAgentConfig(penDir)
+	if err != nil || penCfg == nil {
+		return false, nil
+	}
+	unshareCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var resp agent.PenLockSiteUnshareResp
+	if err := agent.CallPenLockRPC(unshareCtx, penDir, penCfg, http.MethodPost, "/pen-lock/site-unshare", agent.PenLockSiteUnshareReq{FQDN: fqdn}, &resp); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func ensureShareSiteAttestation(
+	ctx context.Context,
+	penDir string,
+	c *state.ShareConfig,
+	node *tsnet.Server,
+	hc *http.Client,
+	mgr *penlockrt.Manager,
+	u *ui.UI,
+) {
+	if c == nil || c.Name == "" || c.Zone == "" || node == nil || mgr == nil || !mgr.IsLocked() {
+		return
+	}
+	lc, err := node.LocalClient()
+	if err != nil {
+		return
+	}
+	qctx, qcancel := context.WithTimeout(ctx, 5*time.Second)
+	st, err := lc.StatusWithoutPeers(qctx)
+	qcancel()
+	if err != nil || st == nil || st.Self == nil || st.Self.PublicKey.IsZero() {
+		return
+	}
+	selfPub := penlock.NodePublicBytes(st.Self.PublicKey)
+	fqdn := c.FQDN()
+	if res, rerr := mgr.ResolveVerifiedSite(fqdn, time.Now().Unix()); rerr == nil && res.NodePubKey == selfPub {
+		return
+	}
+	hasLocal, aerr := publishLocalSiteAttest(ctx, penDir, fqdn, selfPub, c.Name)
+	if hasLocal && aerr == nil {
+		if hc != nil {
+			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+			_, _ = mgr.SyncFromControl(sctx, hc, c.Zone)
+			scancel()
+		}
+		fsutil.DaemonLogger().Info("published Pen Lock site attestation", "fqdn", fqdn, "zone", c.Zone)
+		return
+	}
+
+	var sasDisplay string
+	if _, snap, _, serr := mgr.Snapshots(); serr == nil {
+		if sas, sasErr := penlock.ComputeSiteSAS(c.Zone, snap.TKAStateID, selfPub, fqdn); sasErr == nil {
+			sasDisplay = sas.String()
+		}
+	}
+	nodeKeyRef := st.Self.PublicKey.String()
+	if hasLocal && aerr != nil {
+		fsutil.DaemonLogger().Warn("automatic Pen Lock site attestation failed; manual approval required", "fqdn", fqdn, "zone", c.Zone, "site_sas", sasDisplay, "err", aerr)
+		if u != nil {
+			u.Note("Pen Lock could not automatically sign %s (%v).", fqdn, aerr)
+			if sasDisplay != "" {
+				u.Note("  Site SAS: %s", sasDisplay)
+			}
+			u.Note("  Approve from an owner or owning member device: hogman lock approve-site %s %s", fqdn, nodeKeyRef)
+		}
+		return
+	}
+	fsutil.DaemonLogger().Info("headless share awaiting Pen Lock site approval", "fqdn", fqdn, "zone", c.Zone, "site_sas", sasDisplay, "node_key", nodeKeyRef)
+	if u != nil {
+		u.Say("Pen Lock: %s requires site approval before pen members can open it.", fqdn)
+		if sasDisplay != "" {
+			u.Say("  Site SAS: %s", sasDisplay)
+		}
+		u.Say("  Approve from an owner or owning member device: hogman lock approve-site %s %s", fqdn, nodeKeyRef)
+	}
 }
 
 // acmeDirForShare returns the shared per-computer ACME storage directory for
@@ -647,6 +799,8 @@ func ServeWithPenLock(ctx context.Context, dir string, u *ui.UI, ready func(*sta
 			}
 			cleanCancel()
 			node.Close()
+			_ = penlockrt.WipePenLockState(dir)
+			_ = removePendingSharePin(dir)
 			_ = os.RemoveAll(filepath.Join(dir, "node"))
 			_ = os.Remove(filepath.Join(dir, "share.json"))
 		}
@@ -662,6 +816,9 @@ func ServeWithPenLock(ctx context.Context, dir string, u *ui.UI, ready func(*sta
 	}
 	if !hadName && c.PrivateName {
 		u.Say("%s", FormatPrivateNameNotice(c.FQDN()))
+	}
+	if penLockMgr != nil && penLockMgr.IsLocked() {
+		ensureShareSiteAttestation(runCtx, state.StateDir(c.Zone), c, node, hc, penLockMgr, u)
 	}
 
 	h, closeH, err := newHandlerWithPenLock(c, TsnetPeerResolver(node), verifier, newPeerLookup(node), nil)

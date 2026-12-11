@@ -86,10 +86,11 @@ func Run(dir string) error {
 	if pendingErr != nil {
 		return fmt.Errorf("pen lock pending join state: %w", pendingErr)
 	}
-	hasPendingInit, pendingInitErr := penlockrt.HasPendingPenLockInit(dir)
+	pendingInit, pendingInitErr := penlockrt.LoadPendingPenLockInit(dir)
 	if pendingInitErr != nil {
 		return fmt.Errorf("pen lock pending init state: %w", pendingInitErr)
 	}
+	hasIncompleteInit := pendingInit != nil && !pendingInit.Completed
 
 	rawStore, err := mesh.OpenFileStateStore(dir)
 	if err != nil {
@@ -112,7 +113,7 @@ func Run(dir string) error {
 	a.StateStore = istate
 	a.WakeStats = connMon.WakeStats
 	// Gate ALL proxy traffic fail-closed until initial Pen Lock join/pin/init verification completes (H2/B-1).
-	if penLockMgr.IsLocked() || hasPendingLock || hasPendingInit {
+	if penLockMgr.IsLocked() || hasPendingLock || hasIncompleteInit {
 		a.SetPenLockGatePending(true)
 	}
 	if exe, err := fsutil.ResolvedExePath(); err == nil {
@@ -179,7 +180,7 @@ func Run(dir string) error {
 		// If an interrupted `hogman lock init` journal (pending_penlock_init.json)
 		// is present, keep the proxy gate latched closed (503) while keeping the
 		// mesh node + Pen Lock IPC alive so `hogman lock init` can resume cleanly (B-1).
-		if hasPendingInit {
+		if hasIncompleteInit {
 			a.SetPenLockGatePending(true)
 			logger.Warn("pending Pen Lock init journal present; keeping proxy gated until 'hogman lock init' resumes", "zone", c.Zone)
 		} else if penLockMgr.IsLocked() {

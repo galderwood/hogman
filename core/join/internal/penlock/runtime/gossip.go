@@ -33,10 +33,14 @@ const (
 	// MaxRevLogPostBodyBytes strictly caps POST /_hogman/pen-lock/revlog at 512 KiB.
 	MaxRevLogPostBodyBytes = 512 << 10
 
+	// MaxRevLogEntriesPerPost strictly caps the number of RevocationEntry items
+	// accepted in a single POST /_hogman/pen-lock/revlog request (M-6).
+	MaxRevLogEntriesPerPost = 128
+
 	revLogPeerTimeout       = 5 * time.Second
 	revLogMaxFanOut         = 8
-	revLogRateBurst         = 60.0
-	revLogRatePerSec        = 20.0
+	revLogRateBurst         = 15.0
+	revLogRatePerSec        = 5.0
 	revLogRateMaxTrackedKey = 4096
 )
 
@@ -225,6 +229,10 @@ func handleRevLogPost(w http.ResponseWriter, r *http.Request, mgr *Manager) {
 		http.Error(w, "revocation_entries must be non-empty", http.StatusBadRequest)
 		return
 	}
+	if len(req.RevocationEntries) > MaxRevLogEntriesPerPost {
+		http.Error(w, "revocation_entries exceeds per-request cap", http.StatusBadRequest)
+		return
+	}
 
 	rawEntries := make([][]byte, 0, len(req.RevocationEntries))
 	for _, b64 := range req.RevocationEntries {
@@ -335,7 +343,7 @@ func buildRevLogPostBatches(entries [][]byte) ([][]byte, error) {
 	for _, item := range b64Entries {
 		// Each JSON string adds quotes + comma = len(item) + 3 bytes.
 		itemCost := len(item) + 3
-		if len(cur) > 0 && curBytes+itemCost > MaxRevLogPostBodyBytes {
+		if len(cur) > 0 && (len(cur) >= MaxRevLogEntriesPerPost || curBytes+itemCost > MaxRevLogPostBodyBytes) {
 			if err := flush(); err != nil {
 				return nil, err
 			}

@@ -358,6 +358,9 @@ func PenClient(cfg *state.AgentConfig) (*http.Client, error) {
 	}
 	return &http.Client{
 		Timeout: 8 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 		Transport: &http.Transport{
 			Proxy:           http.ProxyURL(pu),
 			DialContext:     loopbackdns.NewDialContext(&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}),

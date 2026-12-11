@@ -26,10 +26,12 @@ import (
 	"tailscale.com/types/key"
 	"tailscale.com/types/views"
 
+	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
 	"github.com/galderwood/hogman/core/join/internal/state"
+	"github.com/galderwood/hogman/core/join/internal/ui"
 	"tailscale.com/tka"
 )
 
@@ -1031,9 +1033,34 @@ func (c *stubAddrConn) Close() error {
 }
 
 type stubShareTKAClient struct {
-	status    *ipnstate.TailnetLockStatus
-	statusErr error
-	log       []ipnstate.TailnetLockUpdate
+	status       *ipnstate.TailnetLockStatus
+	statusErr    error
+	log          []ipnstate.TailnetLockUpdate
+	netStatus    *ipnstate.Status
+	netStatusErr error
+}
+
+func makeDefaultCoreNetStatus(coreNP key.NodePublic) *ipnstate.Status {
+	allowedCore := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")})
+	infraTags := views.SliceOf([]string{"tag:infra"})
+	return &ipnstate.Status{
+		Self: &ipnstate.PeerStatus{PublicKey: key.NewNode().Public()},
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			coreNP: {
+				PublicKey:    coreNP,
+				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")},
+				AllowedIPs:   &allowedCore,
+				Tags:         &infraTags,
+			},
+		},
+	}
+}
+
+func (s *stubShareTKAClient) Status(context.Context) (*ipnstate.Status, error) {
+	if s.netStatusErr != nil {
+		return nil, s.netStatusErr
+	}
+	return s.netStatus, nil
 }
 
 func (s *stubShareTKAClient) TailnetLockStatus(context.Context) (*ipnstate.TailnetLockStatus, error) {
@@ -1099,7 +1126,11 @@ func TestEnsureSharePenLockFailClosedAndGenesisPin(t *testing.T) {
 			t.Fatal(err)
 		}
 		closed := false
-		lc := &stubShareTKAClient{status: tkaStatus, log: tkaLog}
+		lc := &stubShareTKAClient{
+			status:    tkaStatus,
+			log:       tkaLog,
+			netStatus: makeDefaultCoreNetStatus(key.NewNode().Public()),
+		}
 		err = ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, func() { closed = true }, mgr)
 		if err == nil || !IsPermanent(err) || !closed {
 			t.Fatalf("missing pin on locked pen: err=%v perm=%v closed=%v, want Permanent err + closed (C4)", err, IsPermanent(err), closed)
@@ -1118,15 +1149,77 @@ func TestEnsureSharePenLockFailClosedAndGenesisPin(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lc := &stubShareTKAClient{status: tkaStatus, log: tkaLog}
+		coreNP := key.NewNode().Public()
+		wantCore := penlock.NodePublicBytes(coreNP)
+		lc := &stubShareTKAClient{
+			status:    tkaStatus,
+			log:       tkaLog,
+			netStatus: makeDefaultCoreNetStatus(coreNP),
+		}
 		if err := ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, nil, mgr); err != nil {
 			t.Fatalf("valid pending pin failed: %v", err)
 		}
 		if !mgr.IsLocked() {
 			t.Fatal("manager must be locked after verifying pending pin")
 		}
+		// H-4: headless share with empty pending.CoreNodePubKey must resolve & pin CoreNodePubKey from 100.64.0.1/32!
+		if gotCore := mgr.CoreNodePubKey(); gotCore != wantCore {
+			t.Fatalf("CoreNodePubKey = %x, want resolved %x (H-4)", gotCore, wantCore)
+		}
 		if _, err := os.Stat(filepath.Join(dir, pendingSharePinFilename)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("pending pin file should be removed after lock succeeds, stat err=%v", err)
+		}
+	})
+
+	t.Run("headless_share_fails_closed_on_ambiguous_or_missing_core_peer_H4", func(t *testing.T) {
+		// Case A: duplicate peers claiming 100.64.0.1 -> immediate Permanent fail-closed.
+		dir := t.TempDir()
+		if err := savePendingSharePin(dir, &PendingSharePin{
+			PenZone:        "bobo.pens.example.test",
+			GenesisAUMHash: hex.EncodeToString(genHash[:]),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := penlockrt.NewManager(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c1, c2 := key.NewNode().Public(), key.NewNode().Public()
+		allowedCore := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")})
+		ambig := &ipnstate.Status{
+			Self: &ipnstate.PeerStatus{PublicKey: key.NewNode().Public()},
+			Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+				c1: {PublicKey: c1, TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}, AllowedIPs: &allowedCore},
+				c2: {PublicKey: c2, TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")}, AllowedIPs: &allowedCore},
+			},
+		}
+		closed := false
+		lc := &stubShareTKAClient{status: tkaStatus, log: tkaLog, netStatus: ambig}
+		if err := ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, func() { closed = true }, mgr); err == nil || !IsPermanent(err) || !closed {
+			t.Fatalf("ambiguous 100.64.0.1 core peer: err=%v perm=%v closed=%v, want Permanent + closed", err, IsPermanent(err), closed)
+		}
+
+		// Case B: missing 100.64.0.1 until ctx deadline -> fails closed, does NOT lock with zero CoreNodePubKey.
+		dir2 := t.TempDir()
+		if err := savePendingSharePin(dir2, &PendingSharePin{
+			PenZone:        "bobo.pens.example.test",
+			GenesisAUMHash: hex.EncodeToString(genHash[:]),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mgr2, err := penlockrt.NewManager(dir2, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shortCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		lcMissing := &stubShareTKAClient{
+			status:    tkaStatus,
+			log:       tkaLog,
+			netStatus: &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: key.NewNode().Public()}},
+		}
+		if err := ensureSharePenLockWithClient(shortCtx, dir2, "bobo.pens.example.test", lcMissing, nil, mgr2); err == nil || mgr2.IsLocked() {
+			t.Fatalf("missing core peer must fail closed: err=%v locked=%v", err, mgr2.IsLocked())
 		}
 	})
 
@@ -1151,7 +1244,11 @@ func TestEnsureSharePenLockFailClosedAndGenesisPin(t *testing.T) {
 			t.Fatal(err)
 		}
 		closed := false
-		lc := &stubShareTKAClient{status: tkaStatus, log: tkaLog}
+		lc := &stubShareTKAClient{
+			status:    tkaStatus,
+			log:       tkaLog,
+			netStatus: makeDefaultCoreNetStatus(key.NewNode().Public()),
+		}
 		err = ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, func() { closed = true }, mgr)
 		if err == nil || !IsPermanent(err) || !closed {
 			t.Fatalf("wrong genesis pin: err=%v perm=%v closed=%v, want Permanent err + closed", err, IsPermanent(err), closed)
@@ -1177,4 +1274,99 @@ func TestEnsureSharePenLockFailClosedAndGenesisPin(t *testing.T) {
 			t.Fatalf("TailnetLockStatus error must fail closed and close node: err=%v closed=%v (SF-2)", err, closed)
 		}
 	})
+}
+
+func TestShareStopPinsPenLockAndLocalSiteIPC_H4M8(t *testing.T) {
+	t.Parallel()
+	zone := "bobo.pens.example.test"
+
+	// 1. Headless host (no local personal membership agent IPC): publishLocalSiteAttest/Unshare return (false, nil).
+	emptyPenDir := t.TempDir()
+	srvPub := penlock.NodePublicBytes(key.NewNode().Public())
+	if hasLocal, err := publishLocalSiteAttest(context.Background(), emptyPenDir, "blog."+zone, srvPub, "blog"); hasLocal || err != nil {
+		t.Fatalf("headless publishLocalSiteAttest = (%v, %v), want (false, nil)", hasLocal, err)
+	}
+	if hasLocal, err := publishLocalSiteUnshare(context.Background(), emptyPenDir, "blog."+zone); hasLocal || err != nil {
+		t.Fatalf("headless publishLocalSiteUnshare = (%v, %v), want (false, nil)", hasLocal, err)
+	}
+
+	// 2. M-8: removeWithDeps attaches locked penlockrt.Manager onto shareAgent.PenLock BEFORE GiveBackWith runs,
+	// and fails closed on corrupt penlock.json without opening node!
+	shareDir := filepath.Join(t.TempDir(), "blog")
+	if err := os.MkdirAll(shareDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ownerPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerHex := hex.EncodeToString(ownerPub)
+	genHex := strings.Repeat("22", penlock.HashSize)
+	corePub := penlock.NodePublicBytes(key.NewNode().Public())
+	sid := penlockrt.EncodeTKAStateID(11, 22)
+	pin := &penlockrt.PinState{
+		Version:        penlockrt.PinStateVersion,
+		Enabled:        true,
+		PenZone:        zone,
+		GenesisAUMHash: genHex,
+		TKAStateID:     hex.EncodeToString(sid[:]),
+		HeadAUMHash:    genHex,
+		CoreNodePubKey: hex.EncodeToString(corePub[:]),
+		ActiveKeys:     map[string]string{ownerHex: ownerHex},
+		CanonicalChain: map[string]penlockrt.PersistedChainEntry{
+			genHex: {Height: 0, AddedKeyIDs: []string{ownerHex}},
+		},
+	}
+	mgr, err := penlockrt.NewManager(shareDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.SetPinState(pin); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &state.ShareConfig{Name: "blog", Zone: zone, LoginServer: "https://control.example.test", DNSServer: "100.64.0.2"}
+	if err := cfg.Save(shareDir); err != nil {
+		t.Fatal(err)
+	}
+
+	var attachedPenLock agent.PenLockSiteResolver
+	shareAg := agent.New(cfg.AgentConfig(), nil)
+	u := &ui.UI{Out: io.Discard, Err: io.Discard}
+	err = removeWithDeps(
+		shareDir, cfg, 5*time.Second, false, u, emptyPenDir,
+		func(context.Context, string, *state.ShareConfig) (io.Closer, *agent.Agent, *http.Client, func(context.Context) bool, error) {
+			return io.NopCloser(strings.NewReader("")), shareAg, &http.Client{}, nil, nil
+		},
+		func(context.Context, *http.Client, *state.ShareConfig, func(context.Context) bool, *ui.UI) error {
+			attachedPenLock = shareAg.PenLock
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("removeWithDeps(locked share): %v", err)
+	}
+	if attachedPenLock == nil || !attachedPenLock.IsLocked() || attachedPenLock.CoreNodePubKey() != corePub {
+		t.Fatalf("M-8 violation: shareAgent.PenLock was not attached before GiveBackWith (got %+v)", attachedPenLock)
+	}
+
+	// Corrupt penlock.json with cleanupOnUnreachable=false MUST fail closed without calling openFn.
+	corruptDir := filepath.Join(t.TempDir(), "corrupt")
+	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, penlockrt.PinStateFilename), []byte("{bad json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opened := false
+	err = removeWithDeps(
+		corruptDir, cfg, 5*time.Second, false, u, emptyPenDir,
+		func(context.Context, string, *state.ShareConfig) (io.Closer, *agent.Agent, *http.Client, func(context.Context) bool, error) {
+			opened = true
+			return nil, nil, nil, nil, nil
+		},
+		nil,
+	)
+	if err == nil || opened {
+		t.Fatalf("corrupt penlock.json on share stop must fail closed without dialing: err=%v opened=%v", err, opened)
+	}
 }

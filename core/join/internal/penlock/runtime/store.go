@@ -585,6 +585,9 @@ type PendingPenLockInit struct {
 	CoreNodePubKeyHex    string `json:"core_node_pubkey_hex"`
 	GenesisAUMHash       string `json:"genesis_aum_hash,omitempty"`
 	TKAStateIDHex        string `json:"tka_state_id_hex,omitempty"`
+	AuthorityKeyID       string `json:"authority_key_id,omitempty"`
+	NodePubKeyHex        string `json:"node_pubkey_hex,omitempty"`
+	Completed            bool   `json:"completed,omitempty"`
 }
 
 // Validate checks all required fields of PendingPenLockInit.
@@ -615,6 +618,16 @@ func (p *PendingPenLockInit) Validate() error {
 	if p.TKAStateIDHex != "" {
 		if _, err := decodeHexExact16(p.TKAStateIDHex); err != nil {
 			return fmt.Errorf("penlock/runtime: pending init tka_state_id_hex: %w", err)
+		}
+	}
+	if p.AuthorityKeyID != "" {
+		if _, err := decodeHexExact32(p.AuthorityKeyID); err != nil {
+			return fmt.Errorf("penlock/runtime: pending init authority_key_id: %w", err)
+		}
+	}
+	if p.NodePubKeyHex != "" {
+		if _, err := decodeHexExact32(p.NodePubKeyHex); err != nil {
+			return fmt.Errorf("penlock/runtime: pending init node_pubkey_hex: %w", err)
 		}
 	}
 	return nil

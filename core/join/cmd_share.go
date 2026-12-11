@@ -9,9 +9,30 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/bridge"
 	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
 	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
+
+// isShareLinkOrCodeArg reports whether raw looks like a server share link,
+// short pen code (<pen>/<code>), or headless Pen Lock token (<pen>/<code>.<b64>).
+func isShareLinkOrCodeArg(raw string) bool {
+	trimmed := link.TrimMatchingQuotes(raw)
+	if trimmed == "" {
+		return false
+	}
+	if strings.Contains(trimmed, "://") || link.LooksLikePenCode(trimmed) {
+		return true
+	}
+	if tok, err := penlock.ParseJoinToken(trimmed); err == nil {
+		tok.Zeroize()
+		return true
+	}
+	if prefix, _, ok := strings.Cut(trimmed, "."); ok && link.LooksLikePenCode(prefix) {
+		return true
+	}
+	return false
+}
 
 func newShareCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 	shareC := &cobra.Command{
@@ -21,6 +42,18 @@ func newShareCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 		Args:  cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			o.noteSet = cmd.Flags().Changed("note")
+			// M-5: reject seed-bearing Pen Lock tokens or disallowed seed URLs in CLI argv
+			// before any usage error can interpolate args.
+			if o.shareCode != "" {
+				if err := RejectSeedBearingArgv(o.shareCode); err != nil {
+					return err
+				}
+			}
+			for _, arg := range args {
+				if err := RejectSeedBearingArgv(arg); err != nil {
+					return err
+				}
+			}
 			if len(args) == 0 && !o.linkStdin && o.shareCode == "" && o.stateDir == "" && !o.enrollOnly && u.IsTerminal() {
 				res, err := share.RunWizard(share.StartOptions{
 					Pen:             o.pen,
@@ -48,6 +81,9 @@ func newShareCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 			}
 			if o.privateName {
 				if len(args) == 3 {
+					if mayContainSecretArg(args[0]) || mayContainSecretArg(args[1]) || mayContainSecretArg(args[2]) {
+						return usageErrorf("cannot pass both a share name and --private-name; use: hogman share --private-name <target> '<server link>' [--note \"Label\"]")
+					}
 					return usageErrorf("cannot pass both a share name (%q) and --private-name; use: hogman share --private-name %s '<server link>' [--note %q]", args[0], args[1], args[0])
 				}
 				if len(args) != 1 && len(args) != 2 {
@@ -55,7 +91,10 @@ func newShareCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 				}
 				if len(args) == 2 {
 					arg1 := link.TrimMatchingQuotes(args[1])
-					if !strings.Contains(arg1, "://") && !link.LooksLikePenCode(arg1) {
+					if !isShareLinkOrCodeArg(arg1) {
+						if mayContainSecretArg(args[0]) || mayContainSecretArg(args[1]) {
+							return usageErrorf("cannot pass both a share name and --private-name; use: hogman share --private-name <target> [--note \"Label\"]")
+						}
 						return usageErrorf("cannot pass both a share name (%q) and --private-name; use: hogman share --private-name %s [--note %q]", args[0], args[1], args[0])
 					}
 				}
@@ -76,6 +115,9 @@ func newShareCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 				} else if o.linkStdin {
 					raw, err := u.ReadJoinLink(true, nil)
 					if err != nil {
+						return err
+					}
+					if err := RejectDisallowedSeedURL(raw); err != nil {
 						return err
 					}
 					if link.LooksLikePenCode(raw) {
@@ -105,6 +147,9 @@ func newShareCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 			} else if o.linkStdin {
 				raw, err := u.ReadJoinLink(true, nil)
 				if err != nil {
+					return err
+				}
+				if err := RejectDisallowedSeedURL(raw); err != nil {
 					return err
 				}
 				if link.LooksLikePenCode(raw) {

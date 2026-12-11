@@ -7,16 +7,20 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/ipn/store"
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/tka"
 	"tailscale.com/types/key"
 	"tailscale.com/types/persist"
 
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 )
 
@@ -514,4 +518,84 @@ func TestExecuteKBootGenesisAdversarialRejections(t *testing.T) {
 			t.Fatal("zero ownerKey must fail")
 		}
 	})
+
+	// H-6: Crash-resume after K_boot burn (K_boot removed, K_owner active, NodeKeySigned == false)
+	// must succeed when ResumeGenesisAUMHash matches and fail closed on mismatch.
+	t.Run("post_burn_resume_skips_node_key_signed_and_checks_genesis_hash_H6", func(t *testing.T) {
+		bootTL := key.NewTLPrivate()
+		bootHex := hex.EncodeToString(bootTL.Public().Verifier())
+		lc := newMockTKAClient(bootTL)
+		res1, disSecret, err := ExecuteKBootGenesis(ctx, lc, "demo.example.net", ownerTL, [32]byte{}, nil, nil)
+		if err != nil {
+			t.Fatalf("initial ExecuteKBootGenesis: %v", err)
+		}
+		disVals := [][]byte{tka.DisablementKDF(disSecret)}
+		// Simulate post-burn state where NodeKeySigned is false (node not yet signed by K_owner).
+		lc.mu.Lock()
+		lc.nodeKeySigned = false
+		lc.mu.Unlock()
+
+		res2, _, err := ExecuteKBootGenesisWithOptions(ctx, lc, "demo.example.net", ownerTL, [32]byte{}, nil, disVals, &KBootGenesisOptions{
+			ResumeBootKeyHex:     bootHex,
+			ResumeGenesisAUMHash: res1.GenesisAUMHash,
+		})
+		if err != nil {
+			t.Fatalf("post-burn resume failed: %v", err)
+		}
+		if res2.GenesisAUMHash != res1.GenesisAUMHash {
+			t.Fatalf("resumed genesis hash %s != %s", res2.GenesisAUMHash, res1.GenesisAUMHash)
+		}
+
+		wrongGenBytes, _ := hex.DecodeString(res1.GenesisAUMHash)
+		wrongGenBytes[0] ^= 0xff
+		if _, _, err := ExecuteKBootGenesisWithOptions(ctx, lc, "demo.example.net", ownerTL, [32]byte{}, nil, disVals, &KBootGenesisOptions{
+			ResumeBootKeyHex:     bootHex,
+			ResumeGenesisAUMHash: hex.EncodeToString(wrongGenBytes),
+		}); !errors.Is(err, ErrGenesisTamper) {
+			t.Fatalf("mismatched ResumeGenesisAUMHash: got %v, want ErrGenesisTamper", err)
+		}
+	})
+}
+
+func TestWriteNetworkLockKeyToStateStoreOwnerOnlyACLM7(t *testing.T) {
+	nodeDir := filepath.Join(t.TempDir(), "node")
+	if err := os.MkdirAll(nodeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(nodeDir, "tailscaled.state")
+	fs, err := store.NewFileStore(func(string, ...any) {}, statePath)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	prefs := ipn.NewPrefs()
+	prefs.ControlURL = "https://control.example.net"
+	prefs.Persist = &persist.Persist{
+		PrivateNodeKey: key.NewNode(),
+		NetworkLockKey: key.NewTLPrivate(),
+	}
+	rawPrefs := prefs.ToBytes()
+	wrapped := NewInterceptingStateStore(fs)
+	if err := wrapped.WriteState(ipn.CurrentProfileStateKey, []byte("profile-acl1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := wrapped.WriteState("profile-acl1", rawPrefs); err != nil {
+		t.Fatal(err)
+	}
+	// Loosen permissions to simulate pre-Pen-Lock upgraded state dir/file.
+	if err := os.Chmod(nodeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(statePath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ownerTL := key.NewTLPrivate()
+	if err := WriteNetworkLockKeyToStateStore(wrapped, ownerTL); err != nil {
+		t.Fatalf("WriteNetworkLockKeyToStateStore: %v", err)
+	}
+	if err := fsutil.VerifyOwnerOnlyACL(nodeDir); err != nil {
+		t.Fatalf("node dir failed owner-only ACL check (M-7): %v", err)
+	}
+	if err := fsutil.VerifyOwnerOnlyACL(statePath); err != nil {
+		t.Fatalf("tailscaled.state failed owner-only ACL check (M-7): %v", err)
+	}
 }

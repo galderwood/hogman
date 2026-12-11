@@ -211,6 +211,11 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 	}
 
 	acquireKey := func() (string, string, error) {
+		if o.preparePenLockBootstrap != nil {
+			if err := o.preparePenLockBootstrap(&o); err != nil {
+				return "", "", err
+			}
+		}
 		if l.InviteToken != "" {
 			if l.IsPenCode {
 				u.Step("Redeeming the pen code")

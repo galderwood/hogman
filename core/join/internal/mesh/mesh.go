@@ -35,13 +35,32 @@ func NewNode(dir string, c *state.AgentConfig, authKey string) *tsnet.Server {
 }
 
 // OpenFileStateStore opens the standard tsnet tailscaled.state file store
-// under <dir>/node/tailscaled.state (creating <dir>/node with 0700 if absent).
+// under <dir>/node/tailscaled.state (creating <dir>/node with 0700 and applying
+// owner-only filesystem ACLs to both the node directory and state file).
 func OpenFileStateStore(dir string) (ipn.StateStore, error) {
 	nodeDir := filepath.Join(dir, "node")
 	if err := os.MkdirAll(nodeDir, 0o700); err != nil {
 		return nil, err
 	}
-	return ipnstore.New(func(string, ...any) {}, filepath.Join(nodeDir, "tailscaled.state"))
+	if err := fsutil.RestrictOwnerOnly(nodeDir); err != nil {
+		return nil, fmt.Errorf("restrict node state dir permissions: %w", err)
+	}
+	statePath := filepath.Join(nodeDir, "tailscaled.state")
+	if _, err := os.Stat(statePath); err == nil {
+		if err := fsutil.RestrictOwnerOnly(statePath); err != nil {
+			return nil, fmt.Errorf("restrict tailscaled.state permissions: %w", err)
+		}
+	}
+	st, err := ipnstore.New(func(string, ...any) {}, statePath)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(statePath); err == nil {
+		if err := fsutil.RestrictOwnerOnly(statePath); err != nil {
+			return nil, fmt.Errorf("restrict tailscaled.state permissions: %w", err)
+		}
+	}
+	return st, nil
 }
 
 // NewNodeWithMonitor constructs an embedded userspace tsnet.Server with

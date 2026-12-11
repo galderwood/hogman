@@ -600,6 +600,18 @@ func withinRootForGOOS(goos, root, cand string) bool {
 	if isCaseInsensitiveOS(goos) {
 		r = strings.ToLower(r)
 		c = strings.ToLower(c)
+	} else {
+		// Go's filepath.Rel compares path components case-insensitively on Windows;
+		// enforce exact-case prefix match when emulating a case-sensitive OS.
+		if c != r {
+			prefix := r
+			if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+				prefix += string(filepath.Separator)
+			}
+			if !strings.HasPrefix(c, prefix) {
+				return false
+			}
+		}
 	}
 	rel, err := filepath.Rel(r, c)
 	if err != nil {

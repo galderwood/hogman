@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/galderwood/hogman/core/join/internal/console"
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
@@ -208,6 +209,9 @@ func TestUIRunnerLifecycleStartupAndShutdown(t *testing.T) {
 		if err := os.Mkdir(xdgDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		if err := fsutil.RestrictOwnerOnly(xdgDir); err != nil {
+			t.Fatal(err)
+		}
 		cfgBase := t.TempDir()
 		daemon := &fakeConnectDaemon{}
 		srv := &fakeConsoleServer{
@@ -369,6 +373,9 @@ func TestUIRunnerLifecycleStartupAndShutdown(t *testing.T) {
 func TestUIRunnerHonorsEnvXDGRuntimeDir(t *testing.T) {
 	xdgDir := filepath.Join(t.TempDir(), "env-xdg")
 	if err := os.Mkdir(xdgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsutil.RestrictOwnerOnly(xdgDir); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("XDG_RUNTIME_DIR", xdgDir)

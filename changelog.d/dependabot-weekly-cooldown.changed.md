@@ -1,0 +1,1 @@
+- CI: Dependabot version updates for Go modules, container images, Gradle, and GitHub Actions now run together on Monday at 07:00 UTC and wait 7 days after a release before opening a pull request.

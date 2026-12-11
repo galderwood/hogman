@@ -421,7 +421,7 @@ func mustAgentNodePub32(t *testing.T, k key.NodePublic) [penlock.PubKeySize]byte
 	if k.IsZero() {
 		t.Fatal("zero NodePublic")
 	}
-	return k.Raw32()
+	return penlock.NodePublicBytes(k)
 }
 
 func generateSelfSignedTLSConfig(t *testing.T, dnsNames ...string) (*tls.Config, *x509.CertPool) {
@@ -1034,4 +1034,91 @@ func TestLockedPenProxyH2StartupGateSNIBeforeDialAndPostDialSwap(t *testing.T) {
 	if upstreamRx.Load() != 0 {
 		t.Fatalf("post-DialMesh IP swap leaked %d ClientHello bytes to upstream, want 0 (H2)", upstreamRx.Load())
 	}
+}
+
+func TestBootstrapCoreDialWhileGatePendingAndRebindRaceSF1N1(t *testing.T) {
+	t.Parallel()
+	zone := "demo.pens.example.com"
+	corePub := mustAgentNodePub32(t, key.NewNode().Public())
+	otherPub := mustAgentNodePub32(t, key.NewNode().Public())
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	cfg := &state.AgentConfig{Zone: zone, DNSServer: "100.64.0.1"}
+	a := New(cfg, nil)
+	a.PenLock = &stubSiteResolver{locked: true, corePub: corePub}
+	a.SetPenLockGatePending(true)
+	a.PeerIPByNodeKey = func(_ context.Context, pub [penlock.PubKeySize]byte) (netip.Addr, error) {
+		if pub == corePub {
+			return netip.MustParseAddr("100.64.0.1"), nil
+		}
+		return netip.Addr{}, errors.New("unknown peer")
+	}
+	a.VerifyPeerNodeKeyForIP = func(_ context.Context, ip netip.Addr, expected [penlock.PubKeySize]byte) error {
+		if ip == netip.MustParseAddr("100.64.0.1") && expected == corePub {
+			return nil
+		}
+		return errors.New("wrong peer key")
+	}
+	a.DialMesh = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, ln.Addr().String())
+	}
+
+	ctx := context.Background()
+	// 1. User proxy Dial MUST remain blocked while penLockGatePending=true!
+	if _, derr := a.Dial(ctx, "home."+zone+":443"); !errors.Is(derr, errLockedNotReady) {
+		t.Fatalf("Dial while gate pending = %v, want errLockedNotReady", derr)
+	}
+	// 2. Bootstrap dialer MUST refuse non-home.<zone> and non-443 ports!
+	if _, derr := a.dialVerifiedCoreForBootstrap(ctx, "site."+zone+":443"); !errors.Is(derr, errLockedPolicyDenied) {
+		t.Fatalf("bootstrap dial to site = %v, want errLockedPolicyDenied", derr)
+	}
+	if _, derr := a.dialVerifiedCoreForBootstrap(ctx, "home."+zone+":80"); !errors.Is(derr, errLockedPolicyDenied) {
+		t.Fatalf("bootstrap dial to :80 = %v, want errLockedPolicyDenied", derr)
+	}
+	// 3. Bootstrap dialer MUST succeed to pinned home.<zone>:443 while gate is pending (SF-1)!
+	conn, derr := a.dialVerifiedCoreForBootstrap(ctx, "home."+zone+":443")
+	if derr != nil {
+		t.Fatalf("dialVerifiedCoreForBootstrap(home:443) failed: %v (SF-1)", derr)
+	}
+	_ = conn.Close()
+
+	// 4. Bootstrap dialer MUST reject post-dial WhoIs key mismatch!
+	a.VerifyPeerNodeKeyForIP = func(context.Context, netip.Addr, [penlock.PubKeySize]byte) error {
+		return errors.New("swapped peer key")
+	}
+	if _, derr := a.dialVerifiedCoreForBootstrap(ctx, "home."+zone+":443"); derr == nil {
+		t.Fatal("expected bootstrap dial failure on post-dial WhoIs mismatch")
+	}
+	_ = otherPub
+
+	// 5. Concurrent rebindNode + Dial under -race must not race (N-1).
+	var wg sync.WaitGroup
+	a.SetPenLockGatePending(false)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				_, _ = a.Dial(ctx, "home."+zone+":443")
+			}
+		}()
+	}
+	for range 20 {
+		a.rebindNode(nil)
+	}
+	wg.Wait()
 }

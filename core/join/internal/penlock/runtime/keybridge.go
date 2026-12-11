@@ -199,18 +199,11 @@ func resolveActiveProfileStateKey(st ipn.StateStore) (ipn.StateKey, []byte, erro
 		return "", nil, fmt.Errorf("penlock/runtime: read known profiles: %w", err)
 	}
 
-	// 3. Legacy fallback: _daemon.
-	if rawDaemon, err := st.ReadState(ipn.LegacyGlobalDaemonStateKey); err == nil {
-		return ipn.LegacyGlobalDaemonStateKey, rawDaemon, nil
-	} else if !errors.Is(err, ipn.ErrStateNotExist) {
-		return "", nil, fmt.Errorf("penlock/runtime: read legacy prefs: %w", err)
-	}
-
 	return "", nil, ErrNetworkLockKeyNotFound
 }
 
 // ReadNetworkLockKeyFromStateStore resolves the active Tailscale profile in st
-// (checking _current-profile, server-mode-start-key, _profiles, and _daemon),
+// (checking _current-profile, server-mode-start-key, and _profiles),
 // unmarshals ipn.Prefs.Persist.NetworkLockKey, and converts it losslessly to
 // ed25519.PrivateKey via penlock.TLPrivateToEd25519.
 func ReadNetworkLockKeyFromStateStore(st ipn.StateStore) (key.TLPrivate, ed25519.PrivateKey, error) {
@@ -305,6 +298,25 @@ func WriteNetworkLockKeyToStateStore(st ipn.StateStore, newKey key.TLPrivate) er
 //     The caller MUST then persist K_owner into StateStore via
 //     WriteNetworkLockKeyToStateStore, reload the node, and explicitly
 //     TailnetLockSign ONLY selfNodeKey and verified core (100.64.0.1).
+//
+// KBootGenesisOptions configures crash-safe provisional pinning and resume
+// behavior for ExecuteKBootGenesisWithOptions (B-1).
+type KBootGenesisOptions struct {
+	// ResumeBootKeyHex, when non-empty, specifies the exact K_boot public key
+	// (64 lowercase hex) recorded in pending_penlock_init.json BEFORE
+	// TailnetLockInit was first called. If TailnetLockStatus().Enabled is
+	// already true on retry, genesis verification validates that the root AUM
+	// matches [ResumeBootKeyHex, ownerKey] + disablementValues and resumes
+	// burning K_boot (if still present) rather than returning ErrGenesisPreInitialized.
+	ResumeBootKeyHex string
+
+	// OnProvisionalPin is invoked immediately after genesis is verified and
+	// BEFORE TailnetLockModify(remove=[K_boot]) runs so the caller persists a
+	// provisional penlock.json right away (preventing the device from ever
+	// running unlocked if control rejects the K_boot burn).
+	OnProvisionalPin func(provisional *PinState) error
+}
+
 func ExecuteKBootGenesis(
 	ctx context.Context,
 	lc LocalTKAClient,
@@ -313,6 +325,21 @@ func ExecuteKBootGenesis(
 	coreNodePub [32]byte,
 	extraKeys []tka.Key,
 	disablementValues [][]byte,
+) (*PinState, []byte, error) {
+	return ExecuteKBootGenesisWithOptions(ctx, lc, penZone, ownerKey, coreNodePub, extraKeys, disablementValues, nil)
+}
+
+// ExecuteKBootGenesisWithOptions executes the Pattern B K_boot genesis ceremony
+// with crash-safe provisional pinning and idempotent resume support (B-1).
+func ExecuteKBootGenesisWithOptions(
+	ctx context.Context,
+	lc LocalTKAClient,
+	penZone string,
+	ownerKey key.TLPrivate,
+	coreNodePub [32]byte,
+	extraKeys []tka.Key,
+	disablementValues [][]byte,
+	opts *KBootGenesisOptions,
 ) (*PinState, []byte, error) {
 	if lc == nil {
 		return nil, nil, errors.New("penlock/runtime: nil LocalTKAClient")
@@ -335,25 +362,54 @@ func ExecuteKBootGenesis(
 	}
 	ownerKeyHex := hex.EncodeToString(ownerKeyIDArr[:])
 
-	// Step 1: Pre-initialization tamper check.
+	var resumeBootHex string
+	if opts != nil {
+		resumeBootHex = strings.ToLower(strings.TrimSpace(opts.ResumeBootKeyHex))
+	}
+
+	// Step 1: Pre-initialization tamper check (or resume check when resuming an
+	// interrupted init whose K_boot was persisted before TailnetLockInit).
 	preStatus, err := lc.TailnetLockStatus(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("penlock/runtime: pre-init TailnetLockStatus: %w", err)
 	}
-	if preStatus != nil && preStatus.Enabled {
-		return nil, nil, ErrGenesisPreInitialized
+	if preStatus == nil {
+		return nil, nil, fmt.Errorf("%w: nil TailnetLockStatus", ErrGenesisTamper)
 	}
-	if preStatus == nil || preStatus.PublicKey.IsZero() {
-		return nil, nil, fmt.Errorf("%w: live node has no disposable bootstrap NetworkLockKey", ErrGenesisTamper)
+
+	resumingEnabled := false
+	var bootPub []byte
+	var bootHex string
+	if preStatus.Enabled {
+		if resumeBootHex == "" {
+			return nil, nil, ErrGenesisPreInitialized
+		}
+		b, derr := hex.DecodeString(resumeBootHex)
+		if derr != nil || len(b) != ed25519.PublicKeySize {
+			return nil, nil, fmt.Errorf("%w: invalid resume bootstrap public key", ErrGenesisTamper)
+		}
+		if resumeBootHex == ownerKeyHex {
+			return nil, nil, fmt.Errorf("%w: disposable bootstrap NetworkLockKey must be distinct from persistent ownerKey", ErrGenesisTamper)
+		}
+		bootPub = b
+		bootHex = resumeBootHex
+		resumingEnabled = true
+	} else {
+		if preStatus.PublicKey.IsZero() {
+			return nil, nil, fmt.Errorf("%w: live node has no disposable bootstrap NetworkLockKey", ErrGenesisTamper)
+		}
+		if preStatus.PublicKey == ownerKey.Public() {
+			return nil, nil, fmt.Errorf("%w: disposable bootstrap NetworkLockKey must be distinct from persistent ownerKey", ErrGenesisTamper)
+		}
+		bootPub = bytes.Clone(preStatus.PublicKey.Verifier())
+		if len(bootPub) != ed25519.PublicKeySize {
+			return nil, nil, fmt.Errorf("%w: invalid disposable bootstrap public key", ErrGenesisTamper)
+		}
+		bootHex = hex.EncodeToString(bootPub)
+		if resumeBootHex != "" && bootHex != resumeBootHex {
+			return nil, nil, fmt.Errorf("%w: live bootstrap key %s does not match pending init journal %s", ErrGenesisTamper, bootHex, resumeBootHex)
+		}
 	}
-	if preStatus.PublicKey == ownerKey.Public() {
-		return nil, nil, fmt.Errorf("%w: disposable bootstrap NetworkLockKey must be distinct from persistent ownerKey", ErrGenesisTamper)
-	}
-	bootPub := bytes.Clone(preStatus.PublicKey.Verifier())
-	if len(bootPub) != ed25519.PublicKeySize {
-		return nil, nil, fmt.Errorf("%w: invalid disposable bootstrap public key", ErrGenesisTamper)
-	}
-	bootHex := hex.EncodeToString(bootPub)
 
 	// Build persistent trusted keys: ONLY ownerKey + validated extraKeys.
 	seenKeyIDs := map[string]bool{ownerKeyHex: true, bootHex: true}
@@ -410,18 +466,26 @@ func ExecuteKBootGenesis(
 	expectedGenesisSignerPub := ed25519.PublicKey(bootPub)
 	initKeys := append([]tka.Key{bootKey}, persistentKeys...)
 
-	// Step 2: Initialize TKA strictly under disposable K_boot with supportDisablement=nil.
-	initStatus, err := lc.TailnetLockInit(ctx, initKeys, disValues, nil)
-	if err != nil {
-		clear(generatedSecret)
-		return nil, nil, fmt.Errorf("penlock/runtime: TailnetLockInit: %w", err)
-	}
-
-	// Step 3: Wait for bootstrap readiness invariant: Enabled && Head != nil && NodeKeySigned.
-	st, err := waitForGenesisReady(ctx, lc, initStatus)
-	if err != nil {
-		clear(generatedSecret)
-		return nil, nil, err
+	// Step 2 & 3: Initialize TKA strictly under disposable K_boot (unless
+	// resuming an already-enabled genesis) and wait for readiness.
+	var st *ipnstate.TailnetLockStatus
+	if !resumingEnabled {
+		initStatus, err := lc.TailnetLockInit(ctx, initKeys, disValues, nil)
+		if err != nil {
+			clear(generatedSecret)
+			return nil, nil, fmt.Errorf("penlock/runtime: TailnetLockInit: %w", err)
+		}
+		st, err = waitForGenesisReady(ctx, lc, initStatus)
+		if err != nil {
+			clear(generatedSecret)
+			return nil, nil, err
+		}
+	} else {
+		st, err = waitForGenesisReady(ctx, lc, preStatus)
+		if err != nil {
+			clear(generatedSecret)
+			return nil, nil, err
+		}
 	}
 
 	// Step 4: Fetch TailnetLockLog and cryptographically verify the genesis AUM.
@@ -430,9 +494,13 @@ func ExecuteKBootGenesis(
 		clear(generatedSecret)
 		return nil, nil, fmt.Errorf("penlock/runtime: TailnetLockLog: %w", err)
 	}
-	if len(updates) != 1 {
+	if !resumingEnabled && len(updates) != 1 {
 		clear(generatedSecret)
 		return nil, nil, fmt.Errorf("%w: expected exactly 1 genesis AUM in log, got %d", ErrGenesisTamper, len(updates))
+	}
+	if len(updates) == 0 {
+		clear(generatedSecret)
+		return nil, nil, fmt.Errorf("%w: empty TailnetLockLog after genesis", ErrGenesisTamper)
 	}
 	parsed, err := parseVerifiedLogUpdates(updates, *st.Head, nil, nil)
 	if err != nil {
@@ -453,31 +521,87 @@ func ExecuteKBootGenesis(
 	}
 
 	genesisHash := parsed.rootHash
+	stateIDBytes := EncodeTKAStateID(parsed.rootAUM.State.StateID1, parsed.rootAUM.State.StateID2)
+	if stateIDBytes == ([penlock.StateIDSize]byte{}) {
+		clear(generatedSecret)
+		return nil, nil, fmt.Errorf("%w: genesis AUM has zero TKA StateID", ErrGenesisTamper)
+	}
+	var coreHex string
+	if coreNodePub != ([32]byte{}) {
+		coreHex = hex.EncodeToString(coreNodePub[:])
+	}
 
-	// Step 5: Burn disposable K_boot immediately to invalidate all blind
-	// NeedSignatures signed during upstream TailnetLockInit.
-	if err := lc.TailnetLockModify(ctx, nil, []tka.Key{bootKey}); err != nil {
-		clear(generatedSecret)
-		return nil, nil, fmt.Errorf("penlock/runtime: remove bootstrap key: %w", err)
+	// Step 4b (B-1): Emit provisional PinState BEFORE burning K_boot so the
+	// caller persists penlock.json right away. If control rejects the K_boot
+	// burn or the process dies mid-ceremony, the device can never silently
+	// continue running unlocked with K_boot's blind signatures.
+	if opts != nil && opts.OnProvisionalPin != nil {
+		provTrusted := extractTrustedKeys(st.TrustedKeys)
+		provActive := make(map[string]string, len(provTrusted))
+		for kidHex := range provTrusted {
+			if parsed.removedKeyIDs[kidHex] {
+				continue
+			}
+			provActive[kidHex] = kidHex
+		}
+		provPin := &PinState{
+			Version:                  PinStateVersion,
+			Enabled:                  true,
+			PenZone:                  penZone,
+			GenesisAUMHash:           hex.EncodeToString(genesisHash[:]),
+			TKAStateID:               hex.EncodeToString(stateIDBytes[:]),
+			HeadAUMHash:              hex.EncodeToString(st.Head[:]),
+			CoreNodePubKey:           coreHex,
+			ActiveKeys:               provActive,
+			CanonicalChain:           parsed.chain,
+			PermanentlyRemovedKeyIDs: maps.Clone(parsed.removedKeyIDs),
+			MinObservedSiteSeq:       make(map[string]uint64),
+			DeviceAttestations:       make(map[string]string),
+			MemberDelegations:        make(map[string]string),
+			SiteAttestations:         make(map[string]string),
+			SiteAttestationConflicts: make(map[string][]string),
+			LastSyncedUnix:           time.Now().Unix(),
+			LastAUMKeys:              provTrusted,
+			LastDisablementCount:     len(parsed.disablementValues),
+			LastDisablementValues:    slices.Clone(parsed.disablementValues),
+		}
+		if err := provPin.Validate(); err != nil {
+			clear(generatedSecret)
+			return nil, nil, fmt.Errorf("penlock/runtime: constructed invalid provisional PinState: %w", err)
+		}
+		if err := opts.OnProvisionalPin(provPin); err != nil {
+			clear(generatedSecret)
+			return nil, nil, fmt.Errorf("penlock/runtime: persist provisional pin: %w", err)
+		}
 	}
-	st, err = waitForBootKeyRemoved(ctx, lc, bootHex)
-	if err != nil {
-		clear(generatedSecret)
-		return nil, nil, err
-	}
-	updates, err = lc.TailnetLockLog(ctx, DefaultLockLogLimit)
-	if err != nil {
-		clear(generatedSecret)
-		return nil, nil, fmt.Errorf("penlock/runtime: post-burn TailnetLockLog: %w", err)
-	}
-	parsed, err = parseVerifiedLogUpdates(updates, *st.Head, nil, nil)
-	if err != nil {
-		clear(generatedSecret)
-		return nil, nil, fmt.Errorf("%w: post-burn log: %v", ErrGenesisTamper, err)
-	}
-	if !parsed.hasRoot || parsed.rootHash != genesisHash {
-		clear(generatedSecret)
-		return nil, nil, fmt.Errorf("%w: post-burn chain root does not match genesis", ErrGenesisTamper)
+
+	// Step 5: Burn disposable K_boot immediately (if still present in TrustedKeys)
+	// to invalidate all blind NeedSignatures signed during upstream TailnetLockInit.
+	preBurnTrusted := extractTrustedKeys(st.TrustedKeys)
+	if _, bootStillTrusted := preBurnTrusted[bootHex]; bootStillTrusted {
+		if err := lc.TailnetLockModify(ctx, nil, []tka.Key{bootKey}); err != nil {
+			clear(generatedSecret)
+			return nil, nil, fmt.Errorf("penlock/runtime: remove bootstrap key: %w", err)
+		}
+		st, err = waitForBootKeyRemoved(ctx, lc, bootHex)
+		if err != nil {
+			clear(generatedSecret)
+			return nil, nil, err
+		}
+		updates, err = lc.TailnetLockLog(ctx, DefaultLockLogLimit)
+		if err != nil {
+			clear(generatedSecret)
+			return nil, nil, fmt.Errorf("penlock/runtime: post-burn TailnetLockLog: %w", err)
+		}
+		parsed, err = parseVerifiedLogUpdates(updates, *st.Head, nil, nil)
+		if err != nil {
+			clear(generatedSecret)
+			return nil, nil, fmt.Errorf("%w: post-burn log: %v", ErrGenesisTamper, err)
+		}
+		if !parsed.hasRoot || parsed.rootHash != genesisHash {
+			clear(generatedSecret)
+			return nil, nil, fmt.Errorf("%w: post-burn chain root does not match genesis", ErrGenesisTamper)
+		}
 	}
 
 	// Step 6: Verify ownerKey is active and burned K_boot is completely removed.
@@ -503,23 +627,12 @@ func ExecuteKBootGenesis(
 		return nil, nil, fmt.Errorf("%w: final TrustedKeys do not match expected persistent keys", ErrGenesisTamper)
 	}
 
-	stateIDBytes := EncodeTKAStateID(parsed.rootAUM.State.StateID1, parsed.rootAUM.State.StateID2)
-	if stateIDBytes == ([penlock.StateIDSize]byte{}) {
-		clear(generatedSecret)
-		return nil, nil, fmt.Errorf("%w: genesis AUM has zero TKA StateID", ErrGenesisTamper)
-	}
-
 	activeMap := make(map[string]string, len(trustedKeys))
 	for kidHex := range trustedKeys {
 		if parsed.removedKeyIDs[kidHex] {
 			continue
 		}
 		activeMap[kidHex] = kidHex
-	}
-
-	var coreHex string
-	if coreNodePub != ([32]byte{}) {
-		coreHex = hex.EncodeToString(coreNodePub[:])
 	}
 
 	pin := &PinState{

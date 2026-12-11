@@ -324,7 +324,7 @@ func UniquePeerNodeKeyForIP(st *ipnstate.Status, remoteIP netip.Addr, corePub [p
 		}
 	}
 
-	nodePub := p.PublicKey.Raw32()
+	nodePub := penlock.NodePublicBytes(p.PublicKey)
 	if nodePub == zero {
 		return zero, errors.New("penlock: zero peer PublicKey")
 	}
@@ -398,7 +398,7 @@ func verifyWhoIsForPeer(st *ipnstate.Status, who *apitype.WhoIsResponse, remoteI
 	if who.Node.Key.IsZero() {
 		return zero, errors.New("penlock: whois zero node key")
 	}
-	if who.Node.Key.Raw32() != nodePub {
+	if penlock.NodePublicBytes(who.Node.Key) != nodePub {
 		return zero, errors.New("penlock: whois node key does not match netmap peer")
 	}
 	if len(who.Node.AllowedIPs) == 0 {
@@ -498,10 +498,6 @@ func rejectPenLock(w http.ResponseWriter, r *http.Request, status int, msg strin
 		fl.Flush()
 	}
 	closePinnedPeerConn(r.Context())
-}
-
-func wrapWithPenLock(inner http.Handler, identityHeaders bool, verifier PenLockVerifier, nowFn func() time.Time) http.Handler {
-	return wrapWithPenLockAndLookup(inner, identityHeaders, verifier, nil, nowFn)
 }
 
 func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier PenLockVerifier, lookup peerLookupFunc, nowFn func() time.Time) http.Handler {

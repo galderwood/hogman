@@ -194,7 +194,7 @@ func New(c *state.AgentConfig, node *tsnet.Server) *Agent {
 			if err != nil {
 				return err
 			}
-			if who == nil || who.Node == nil || who.Node.Key.IsZero() || who.Node.Key.Raw32() != expectedPub {
+			if who == nil || who.Node == nil || who.Node.Key.IsZero() || penlock.NodePublicBytes(who.Node.Key) != expectedPub {
 				return errors.New("penlock: post-dial WhoIs node key mismatch")
 			}
 			return nil
@@ -242,9 +242,53 @@ func (a *Agent) closeMesh() {
 	}
 }
 
+func (a *Agent) isMeshClosed() bool {
+	a.meshMu.Lock()
+	closed := a.meshClosed
+	a.meshMu.Unlock()
+	return closed
+}
+
+// currentNode returns the active *tsnet.Server under meshMu so concurrent
+// rebindNode calls during K_boot -> K_owner swap never data-race (N-1).
+func (a *Agent) currentNode() *tsnet.Server {
+	a.meshMu.Lock()
+	n := a.Node
+	a.meshMu.Unlock()
+	return n
+}
+
+func (a *Agent) dialMeshFn() func(ctx context.Context, network, addr string) (net.Conn, error) {
+	a.meshMu.Lock()
+	fn := a.DialMesh
+	a.meshMu.Unlock()
+	return fn
+}
+
+func (a *Agent) peerIPByNodeKeyFn() func(ctx context.Context, nodePub [penlock.PubKeySize]byte) (netip.Addr, error) {
+	a.meshMu.Lock()
+	fn := a.PeerIPByNodeKey
+	a.meshMu.Unlock()
+	return fn
+}
+
+func (a *Agent) verifyPeerNodeKeyForIPFn() func(ctx context.Context, ip netip.Addr, expectedPub [penlock.PubKeySize]byte) error {
+	a.meshMu.Lock()
+	fn := a.VerifyPeerNodeKeyForIP
+	a.meshMu.Unlock()
+	return fn
+}
+
+func (a *Agent) peerLookupFn() func(ctx context.Context, host string) ([]string, error) {
+	a.meshMu.Lock()
+	fn := a.PeerLookup
+	a.meshMu.Unlock()
+	return fn
+}
+
 // rebindNode replaces the active *tsnet.Server after a K_boot -> K_owner
 // StateStore key swap, closing the prior node cleanly and re-attaching all
-// live LocalClient / Dial closures to newNode.
+// live LocalClient / Dial closures to newNode under meshMu (N-1).
 func (a *Agent) rebindNode(newNode *tsnet.Server) {
 	a.meshMu.Lock()
 	oldClose := a.CloseMesh

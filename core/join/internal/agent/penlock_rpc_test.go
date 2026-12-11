@@ -7,21 +7,23 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"tailscale.com/ipn/ipnstate"
-	"tailscale.com/tsnet"
+	"tailscale.com/tka"
 	"tailscale.com/types/key"
 	"tailscale.com/types/views"
 
 	"github.com/google/uuid"
-	"net/netip"
 
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
@@ -122,7 +124,6 @@ func TestPenLockLocalRPCAuthAndClockReset(t *testing.T) {
 	a.StatusToken = tok
 	a.PenLock = mgr
 	a.PenLockMgr = mgr
-	a.Node = &tsnet.Server{} // non-nil placeholder; handlers tolerate local client errors gracefully
 	a.Now = func() time.Time { return nowTime }
 
 	srv := httptest.NewServer(a)
@@ -163,9 +164,10 @@ func TestPenLockLocalRPCAuthAndClockReset(t *testing.T) {
 		t.Fatalf("cross-origin IPC /pen-lock/status = %d, want 403", recCORS.Code)
 	}
 
-	// 3. Replaying an already-used HMAC nonce -> 401 (M1).
+	// 3. Replaying an already-used HMAC nonce -> 401 (M1), and tampering with
+	//    method, path, or body under a valid nonce -> 401 (N-2).
 	replayNonce, _ := state.GenerateHexToken(16)
-	proof := state.ComputeStatusClientProof(tok, replayNonce, zone)
+	proof := computePenLockIPCClientProof(tok, replayNonce, zone, http.MethodGet, "/pen-lock/status", nil)
 	r1 := httptest.NewRequest(http.MethodGet, "/pen-lock/status", nil)
 	r1.Header.Set("X-Hogman-Challenge", replayNonce)
 	r1.Header.Set("X-Hogman-Client-Proof", proof)
@@ -181,6 +183,25 @@ func TestPenLockLocalRPCAuthAndClockReset(t *testing.T) {
 	ipcHandler.ServeHTTP(rec2, r2)
 	if rec2.Code != http.StatusUnauthorized {
 		t.Fatalf("replayed nonce IPC request = %d, want 401 (M1)", rec2.Code)
+	}
+	// N-2: valid proof for GET /pen-lock/status rejected on different path or tampered POST body.
+	nPath, _ := state.GenerateHexToken(16)
+	rWrongPath := httptest.NewRequest(http.MethodPost, "/pen-lock/reset-clock-watermark", bytes.NewReader([]byte(`{"confirmed":true}`)))
+	rWrongPath.Header.Set("X-Hogman-Challenge", nPath)
+	rWrongPath.Header.Set("X-Hogman-Client-Proof", computePenLockIPCClientProof(tok, nPath, zone, http.MethodGet, "/pen-lock/status", nil))
+	recWrongPath := httptest.NewRecorder()
+	ipcHandler.ServeHTTP(recWrongPath, rWrongPath)
+	if recWrongPath.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong method/path proof = %d, want 401 (N-2)", recWrongPath.Code)
+	}
+	nBody, _ := state.GenerateHexToken(16)
+	rWrongBody := httptest.NewRequest(http.MethodPost, "/pen-lock/reset-clock-watermark", bytes.NewReader([]byte(`{"confirmed":true}`)))
+	rWrongBody.Header.Set("X-Hogman-Challenge", nBody)
+	rWrongBody.Header.Set("X-Hogman-Client-Proof", computePenLockIPCClientProof(tok, nBody, zone, http.MethodPost, "/pen-lock/reset-clock-watermark", []byte(`{"confirmed":false}`)))
+	recWrongBody := httptest.NewRecorder()
+	ipcHandler.ServeHTTP(recWrongBody, rWrongBody)
+	if recWrongBody.Code != http.StatusUnauthorized {
+		t.Fatalf("tampered body proof = %d, want 401 (N-2)", recWrongBody.Code)
 	}
 
 	// 4. Authenticated CallPenLockRPC GET /pen-lock/status succeeds via dedicated penlock.addr IPC.
@@ -223,7 +244,7 @@ func TestPenLockLocalRPCAuthAndClockReset(t *testing.T) {
 		badReq := httptest.NewRequest(http.MethodPost, "/pen-lock/reset-clock-watermark", bytes.NewReader([]byte(tc.body)))
 		badReq.Header.Set("Content-Type", "application/json")
 		badReq.Header.Set("X-Hogman-Challenge", nonce)
-		badReq.Header.Set("X-Hogman-Client-Proof", state.ComputeStatusClientProof(tok, nonce, zone))
+		badReq.Header.Set("X-Hogman-Client-Proof", computePenLockIPCClientProof(tok, nonce, zone, http.MethodPost, "/pen-lock/reset-clock-watermark", []byte(tc.body)))
 		badRec := httptest.NewRecorder()
 		ipcHandler.ServeHTTP(badRec, badReq)
 		if badRec.Code != http.StatusBadRequest {
@@ -334,10 +355,10 @@ func TestPenLockSecurityHelperRegressions(t *testing.T) {
 	aliceID := uuid.Must(uuid.NewV7()).String()
 	bobID := uuid.Must(uuid.NewV7()).String()
 	srvNodeKey := key.NewNode().Public()
-	srvNodePub := srvNodeKey.Raw32()
-	aliceNodePub := key.NewNode().Public().Raw32()
-	stolenOwnerNodePub := key.NewNode().Public().Raw32()
-	selfOwnerNodePub := key.NewNode().Public().Raw32()
+	srvNodePub := penlock.NodePublicBytes(srvNodeKey)
+	aliceNodePub := penlock.NodePublicBytes(key.NewNode().Public())
+	stolenOwnerNodePub := penlock.NodePublicBytes(key.NewNode().Public())
+	selfOwnerNodePub := penlock.NodePublicBytes(key.NewNode().Public())
 
 	signAtt := func(priv ed25519.PrivateKey, np [32]byte, mid, handle, kind, role string, epoch uint64) string {
 		raw, serr := penlock.SignDeviceAttestation(priv, penlock.DeviceAttestation{
@@ -480,4 +501,453 @@ func bytesToB64(raw []byte) string {
 func jsonB64Encode(raw []byte) string {
 	b, _ := json.Marshal(raw)
 	return strings.Trim(string(b), `"`)
+}
+
+// initTestTKAClient simulates LocalTKAClient for B-1 crash-safe genesis init
+// tests (timeout, Ctrl-C, burn rejection, persist failure + clean resume).
+type initTestTKAClient struct {
+	mu            sync.Mutex
+	signer        key.TLPrivate
+	mem           *tka.Mem
+	auth          *tka.Authority
+	updates       []ipnstate.TailnetLockUpdate
+	enabled       bool
+	stateID       uint64
+	nodeKeySigned bool
+
+	failStatusErr  error
+	blockReadyOnce bool
+	onReadyPoll    func()
+	failModifyOnce bool
+	signedNodes    []key.NodePublic
+}
+
+func newInitTestTKAClient(bootTL key.TLPrivate) *initTestTKAClient {
+	return &initTestTKAClient{signer: bootTL, mem: &tka.Mem{}}
+}
+
+func (m *initTestTKAClient) TailnetLockStatus(ctx context.Context) (*ipnstate.TailnetLockStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	failErr := m.failStatusErr
+	onPoll := m.onReadyPoll
+	waitingReady := m.enabled && !m.nodeKeySigned
+	st := &ipnstate.TailnetLockStatus{
+		Enabled:       m.enabled,
+		PublicKey:     m.signer.Public(),
+		NodeKeySigned: m.nodeKeySigned,
+		StateID:       m.stateID,
+	}
+	if m.enabled && m.auth != nil {
+		h := m.auth.Head()
+		var headArr [32]byte
+		copy(headArr[:], h[:])
+		st.Head = &headArr
+		for _, k := range m.auth.Keys() {
+			st.TrustedKeys = append(st.TrustedKeys, ipnstate.TKAKey{
+				Kind:  k.Kind.String(),
+				Key:   key.TLPublicFromEd25519Unsafe(k.Public),
+				Votes: k.Votes,
+			})
+		}
+	}
+	m.mu.Unlock()
+	if failErr != nil {
+		return nil, failErr
+	}
+	if waitingReady && onPoll != nil {
+		onPoll()
+	}
+	return st, nil
+}
+
+func (m *initTestTKAClient) TailnetLockInit(ctx context.Context, keys []tka.Key, disablementValues [][]byte, _ []byte) (*ipnstate.TailnetLockStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	auth, gen, err := tka.Create(m.mem, tka.State{
+		Keys:              keys,
+		DisablementValues: disablementValues,
+		StateID1:          0x11223344,
+		StateID2:          0x55667788,
+	}, m.signer)
+	if err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
+	m.auth = auth
+	m.enabled = true
+	m.stateID = 0x11223344
+	m.nodeKeySigned = !m.blockReadyOnce
+	m.blockReadyOnce = false
+	m.updates = []ipnstate.TailnetLockUpdate{{
+		Hash:   gen.Hash(),
+		Change: gen.MessageKind.String(),
+		Raw:    gen.Serialize(),
+	}}
+	m.mu.Unlock()
+	return m.TailnetLockStatus(ctx)
+}
+
+func (m *initTestTKAClient) TailnetLockLog(ctx context.Context, _ int) ([]ipnstate.TailnetLockUpdate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]ipnstate.TailnetLockUpdate(nil), m.updates...), nil
+}
+
+func (m *initTestTKAClient) TailnetLockSign(ctx context.Context, nk key.NodePublic, _ []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.signedNodes = append(m.signedNodes, nk)
+	return nil
+}
+
+func (m *initTestTKAClient) TailnetLockModify(ctx context.Context, addKeys, removeKeys []tka.Key) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failModifyOnce {
+		m.failModifyOnce = false
+		return errors.New("control rejected K_boot burn")
+	}
+	u := m.auth.NewUpdater(m.signer)
+	for _, k := range addKeys {
+		if err := u.AddKey(k); err != nil {
+			return err
+		}
+	}
+	for _, k := range removeKeys {
+		kid, err := k.ID()
+		if err != nil {
+			return err
+		}
+		if err := u.RemoveKey(kid); err != nil {
+			return err
+		}
+	}
+	aums, err := u.Finalize(m.mem)
+	if err != nil {
+		return err
+	}
+	if err := m.auth.Inform(m.mem, aums); err != nil {
+		return err
+	}
+	// TailnetLockLog returns newest-first (head at index 0, genesis last).
+	for _, aum := range aums {
+		m.updates = append([]ipnstate.TailnetLockUpdate{{
+			Hash:   aum.Hash(),
+			Change: aum.MessageKind.String(),
+			Raw:    aum.Serialize(),
+		}}, m.updates...)
+	}
+	return nil
+}
+
+func (m *initTestTKAClient) TailnetLockDisable(context.Context, []byte) error { return nil }
+
+func makeCoreStatus(selfNP, coreNP key.NodePublic) *ipnstate.Status {
+	allowedCore := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")})
+	return &ipnstate.Status{
+		Self: &ipnstate.PeerStatus{PublicKey: selfNP},
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			coreNP: {
+				PublicKey:    coreNP,
+				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")},
+				AllowedIPs:   &allowedCore,
+			},
+		},
+	}
+}
+
+func TestExecutePenLockInitCrashSafeRecoveryB1(t *testing.T) {
+	t.Parallel()
+	zone := "init.pens.example.com"
+
+	newEnv := func(t *testing.T) (string, *Agent, *initTestTKAClient, *ipnstate.Status, func() bool) {
+		t.Helper()
+		dir := t.TempDir()
+		// Seed <dir>/node sentinel to prove B-1 NEVER deletes <dir>/node on init error.
+		nodeFile := filepath.Join(dir, "node", "tailscaled.state")
+		if err := os.MkdirAll(filepath.Dir(nodeFile), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(nodeFile, []byte("precious-node-state"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := penlockrt.NewManager(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := &state.AgentConfig{Zone: zone, Hostname: "owner-box"}
+		a := New(cfg, nil)
+		a.Dir = dir
+		a.PenLock = mgr
+		a.PenLockMgr = mgr
+		meshClosed := false
+		a.CloseMesh = func() { meshClosed = true }
+
+		bootTL := key.NewTLPrivate()
+		lc := newInitTestTKAClient(bootTL)
+		st := makeCoreStatus(key.NewNode().Public(), key.NewNode().Public())
+		return dir, a, lc, st, func() bool { return meshClosed }
+	}
+
+	// Case 1: Ready timeout after TailnetLockInit -> journal & node/ preserved, retry resumes with SAME K_owner + secret.
+	t.Run("ready_timeout_preserves_keys_and_resumes", func(t *testing.T) {
+		t.Parallel()
+		dir, a, lc, st, meshClosed := newEnv(t)
+		lc.blockReadyOnce = true
+
+		timeoutCtx, cancelCause := context.WithCancelCause(context.Background())
+		defer cancelCause(nil)
+		lc.onReadyPoll = func() { cancelCause(context.DeadlineExceeded) }
+
+		var writtenOwner key.TLPrivate
+		writeOwner := func(k key.TLPrivate) error { writtenOwner = k; return nil }
+		reload := func(context.Context) (penlockrt.LocalTKAClient, error) {
+			lc.mu.Lock()
+			lc.signer = writtenOwner
+			lc.mu.Unlock()
+			return lc, nil
+		}
+
+		_, _, err := a.executePenLockInit(timeoutCtx, dir, lc, st, writeOwner, reload)
+		if err == nil {
+			t.Fatal("expected ready timeout error")
+		}
+		if !lc.enabled {
+			t.Fatal("expected TailnetLockInit to have completed before ready timeout")
+		}
+		if !a.isPenLockGatePending() || !meshClosed() {
+			t.Fatalf("expected fail-closed latch (gate=%v closed=%v)", a.isPenLockGatePending(), meshClosed())
+		}
+		if _, serr := os.Stat(filepath.Join(dir, "node", "tailscaled.state")); serr != nil {
+			t.Fatalf("<dir>/node must NOT be deleted on init timeout: %v", serr)
+		}
+		j1, jerr := penlockrt.LoadPendingPenLockInit(dir)
+		if jerr != nil || j1 == nil {
+			t.Fatalf("pending_penlock_init.json must survive timeout: j=%+v err=%v", j1, jerr)
+		}
+
+		// Now nodeKeySigned arrives; retry resumes with exact persisted K_owner + secret.
+		lc.onReadyPoll = nil
+		lc.nodeKeySigned = true
+		resp, status, err := a.executePenLockInit(context.Background(), dir, lc, st, writeOwner, reload)
+		if err != nil || status != http.StatusOK || resp == nil {
+			t.Fatalf("resume after timeout failed: status=%d err=%v", status, err)
+		}
+		if resp.DisablementSecretHex != j1.DisablementSecretHex {
+			t.Fatalf("resumed disablement secret mismatch: got %s want %s", resp.DisablementSecretHex, j1.DisablementSecretHex)
+		}
+		if a.isPenLockGatePending() {
+			t.Fatal("gate should open once resumed init completes")
+		}
+		if has, _ := penlockrt.HasPendingPenLockInit(dir); has {
+			t.Fatal("pending_penlock_init.json should be cleared after clean completion")
+		}
+	})
+
+	// Case 2: Ctrl-C (context.Canceled) -> journal & node/ preserved, retry completes cleanly.
+	t.Run("ctrl_c_preserves_keys_and_resumes", func(t *testing.T) {
+		t.Parallel()
+		dir, a, lc, st, meshClosed := newEnv(t)
+		lc.blockReadyOnce = true
+
+		cctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		lc.onReadyPoll = cancel
+
+		var writtenOwner key.TLPrivate
+		writeOwner := func(k key.TLPrivate) error { writtenOwner = k; return nil }
+		reload := func(context.Context) (penlockrt.LocalTKAClient, error) {
+			lc.mu.Lock()
+			lc.signer = writtenOwner
+			lc.mu.Unlock()
+			return lc, nil
+		}
+
+		_, _, err := a.executePenLockInit(cctx, dir, lc, st, writeOwner, reload)
+		if err == nil || !meshClosed() || !a.isPenLockGatePending() {
+			t.Fatalf("Ctrl-C must fail closed: err=%v closed=%v gate=%v", err, meshClosed(), a.isPenLockGatePending())
+		}
+		if !lc.enabled {
+			t.Fatal("expected TailnetLockInit to have completed before Ctrl-C cancel")
+		}
+		if _, serr := os.Stat(filepath.Join(dir, "node", "tailscaled.state")); serr != nil {
+			t.Fatalf("<dir>/node must NOT be deleted on Ctrl-C: %v", serr)
+		}
+		j, jerr := penlockrt.LoadPendingPenLockInit(dir)
+		if jerr != nil || j == nil {
+			t.Fatalf("pending_penlock_init.json missing after Ctrl-C: %v", jerr)
+		}
+
+		lc.onReadyPoll = nil
+		lc.nodeKeySigned = true
+		resp, status, err := a.executePenLockInit(context.Background(), dir, lc, st, writeOwner, reload)
+		if err != nil || status != http.StatusOK || resp.DisablementSecretHex != j.DisablementSecretHex {
+			t.Fatalf("resume after Ctrl-C failed: status=%d err=%v", status, err)
+		}
+	})
+
+	// Case 3: Rejected K_boot burn -> provisional penlock.json ALREADY persisted,
+	// gate latched closed + mesh closed (NEVER runs unlocked!), retry burns K_boot & completes.
+	t.Run("rejected_kboot_burn_writes_provisional_pin_latches_and_resumes", func(t *testing.T) {
+		t.Parallel()
+		dir, a, lc, st, meshClosed := newEnv(t)
+		lc.failModifyOnce = true
+
+		var writtenOwner key.TLPrivate
+		writeOwner := func(k key.TLPrivate) error { writtenOwner = k; return nil }
+		reload := func(context.Context) (penlockrt.LocalTKAClient, error) {
+			lc.signer = writtenOwner
+			return lc, nil
+		}
+
+		_, _, err := a.executePenLockInit(context.Background(), dir, lc, st, writeOwner, reload)
+		if err == nil {
+			t.Fatal("expected K_boot burn rejection error")
+		}
+		if !a.isPenLockGatePending() || !meshClosed() {
+			t.Fatalf("rejected burn MUST latch fail-closed: gate=%v closed=%v", a.isPenLockGatePending(), meshClosed())
+		}
+		if !a.PenLockMgr.IsLocked() {
+			t.Fatal("provisional penlock.json MUST already be written before K_boot burn so device can never run unlocked")
+		}
+		if _, serr := os.Stat(filepath.Join(dir, penlockrt.PinStateFilename)); serr != nil {
+			t.Fatalf("provisional penlock.json missing on disk: %v", serr)
+		}
+		if _, serr := os.Stat(filepath.Join(dir, "node", "tailscaled.state")); serr != nil {
+			t.Fatalf("<dir>/node must NOT be deleted on burn rejection: %v", serr)
+		}
+		j, jerr := penlockrt.LoadPendingPenLockInit(dir)
+		if jerr != nil || j == nil || j.GenesisAUMHash == "" {
+			t.Fatalf("journal must retain keys and provisional GenesisAUMHash: %+v err=%v", j, jerr)
+		}
+
+		// Retry burns K_boot cleanly, swaps K_owner, signs self+core, and completes!
+		resp, status, err := a.executePenLockInit(context.Background(), dir, lc, st, writeOwner, reload)
+		if err != nil || status != http.StatusOK || resp.GenesisAUMHash != j.GenesisAUMHash {
+			t.Fatalf("resume after burn rejection failed: status=%d err=%v resp=%+v", status, err, resp)
+		}
+		if len(lc.signedNodes) != 2 {
+			t.Fatalf("expected exactly 2 TailnetLockSign calls (self + core), got %d", len(lc.signedNodes))
+		}
+	})
+
+	// Case 4: StateStore persist failure after K_boot burn -> keys preserved, retry skips already-burned K_boot & completes.
+	t.Run("persist_failure_after_burn_preserves_keys_and_resumes", func(t *testing.T) {
+		t.Parallel()
+		dir, a, lc, st, meshClosed := newEnv(t)
+		failPersist := true
+		var writtenOwner key.TLPrivate
+		writeOwner := func(k key.TLPrivate) error {
+			if failPersist {
+				failPersist = false
+				return errors.New("disk full")
+			}
+			writtenOwner = k
+			return nil
+		}
+		reload := func(context.Context) (penlockrt.LocalTKAClient, error) {
+			lc.signer = writtenOwner
+			return lc, nil
+		}
+
+		_, _, err := a.executePenLockInit(context.Background(), dir, lc, st, writeOwner, reload)
+		if err == nil || !meshClosed() || !a.isPenLockGatePending() {
+			t.Fatalf("persist failure must fail closed: err=%v closed=%v gate=%v", err, meshClosed(), a.isPenLockGatePending())
+		}
+		if _, serr := os.Stat(filepath.Join(dir, "node", "tailscaled.state")); serr != nil {
+			t.Fatalf("<dir>/node must NOT be deleted on persist failure: %v", serr)
+		}
+		j, jerr := penlockrt.LoadPendingPenLockInit(dir)
+		if jerr != nil || j == nil {
+			t.Fatalf("journal must survive persist failure: %v", jerr)
+		}
+
+		resp, status, err := a.executePenLockInit(context.Background(), dir, lc, st, writeOwner, reload)
+		if err != nil || status != http.StatusOK || resp.DisablementSecretHex != j.DisablementSecretHex {
+			t.Fatalf("resume after persist failure failed: status=%d err=%v", status, err)
+		}
+	})
+}
+
+func TestResolveCoreNodePeerSF4AndUnlockedProbeSF2(t *testing.T) {
+	t.Parallel()
+	coreNP := key.NewNode().Public()
+	otherNP := key.NewNode().Public()
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	allowedCore := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")})
+	allowedBroad := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("100.64.0.0/24")})
+	infraTags := views.SliceOf([]string{"tag:infra"})
+
+	// 1. Valid unique 100.64.0.1/32 core peer -> succeeds.
+	gotNP, gotPub, err := resolveCoreNodePeer(&ipnstate.Status{
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			coreNP: {PublicKey: coreNP, TailscaleIPs: []netip.Addr{coreIP}, AllowedIPs: &allowedCore},
+		},
+	})
+	if err != nil || gotNP != coreNP || gotPub != penlock.NodePublicBytes(coreNP) {
+		t.Fatalf("valid core peer = (%v, %x, %v)", gotNP, gotPub, err)
+	}
+
+	// 2. Peer with tag:infra ONLY (no 100.64.0.1) -> REJECTED (SF-4).
+	allowedOther := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("100.64.0.99/32")})
+	if _, _, err := resolveCoreNodePeer(&ipnstate.Status{
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			otherNP: {PublicKey: otherNP, TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.99")}, AllowedIPs: &allowedOther, Tags: &infraTags},
+		},
+	}); err == nil {
+		t.Fatal("tag:infra alone without 100.64.0.1 MUST be rejected (SF-4)")
+	}
+
+	// 3. Duplicate peers claiming 100.64.0.1 -> REJECTED (SF-4).
+	if _, _, err := resolveCoreNodePeer(&ipnstate.Status{
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			coreNP:  {PublicKey: coreNP, TailscaleIPs: []netip.Addr{coreIP}, AllowedIPs: &allowedCore},
+			otherNP: {PublicKey: otherNP, TailscaleIPs: []netip.Addr{coreIP}, AllowedIPs: &allowedCore},
+		},
+	}); err == nil {
+		t.Fatal("multiple peers claiming 100.64.0.1 MUST be rejected (SF-4)")
+	}
+
+	// 4. Core peer with broadened /24 AllowedIPs -> REJECTED (SF-4).
+	if _, _, err := resolveCoreNodePeer(&ipnstate.Status{
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			coreNP: {PublicKey: coreNP, TailscaleIPs: []netip.Addr{coreIP}, AllowedIPs: &allowedBroad},
+		},
+	}); err == nil {
+		t.Fatal("core peer with /24 AllowedIPs MUST be rejected (SF-4)")
+	}
+
+	// 5. SF-2: verifyUnlockedTKAStatus fails closed on error or Enabled=true, passes on Enabled=false.
+	lcErr := newInitTestTKAClient(key.NewTLPrivate())
+	lcErr.failStatusErr = errors.New("status unavailable")
+	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := verifyUnlockedTKAStatus(shortCtx, lcErr); err == nil {
+		t.Fatal("verifyUnlockedTKAStatus MUST fail closed on status error (SF-2)")
+	}
+
+	lcEnabled := newInitTestTKAClient(key.NewTLPrivate())
+	lcEnabled.enabled = true
+	if err := verifyUnlockedTKAStatus(context.Background(), lcEnabled); err == nil {
+		t.Fatal("verifyUnlockedTKAStatus MUST fail closed when TKA is enabled without local pin")
+	}
+
+	lcDisabled := newInitTestTKAClient(key.NewTLPrivate())
+	if err := verifyUnlockedTKAStatus(context.Background(), lcDisabled); err != nil {
+		t.Fatalf("verifyUnlockedTKAStatus(disabled) = %v, want nil", err)
+	}
 }

@@ -31,6 +31,7 @@ type leaveRisk int
 const (
 	leaveRiskNone leaveRisk = iota
 	leaveRiskSoleOwnerLastDevice
+	leaveRiskPenLockSoleOwner
 	leaveRiskActiveOwnerKey
 	leaveRiskDeleted
 	leaveRiskRevoked
@@ -241,7 +242,7 @@ func (r *leaveRunner) removeConfirmedDeletedPen(zone string) error {
 	for _, t := range targets {
 		if t.cfg != nil {
 			switch r.penLockLeaveRisk(filepath.Join(r.cfgBase(), t.zone)) {
-			case leaveRiskSoleOwnerLastDevice:
+			case leaveRiskPenLockSoleOwner:
 				return errorf("refusing automatic removal of %s during update: this computer holds the sole active Pen Lock Owner signing key (or Pen Lock state could not be verified).\n"+
 					"  If %s was genuinely deleted, confirm manually with: %s leave %s", t.zone, t.zone, cliBinaryName(), t.zone)
 			case leaveRiskActiveOwnerKey:
@@ -408,15 +409,34 @@ func (r *leaveRunner) checkCanLeaveWithRisk(t leaveTarget, o options) (leaveRisk
 			return risk, errorf("the name didn't match, so %s was not left", t.zone)
 		}
 		return risk, nil
+	case leaveRiskPenLockSoleOwner:
+		warning = fmt.Sprintf(
+			"This computer holds the sole remaining Pen Lock Owner signing key for %s (or Pen Lock state could not be verified); destroying it permanently removes owner control of %s.\n"+
+				"  To hand off first, add a second Owner signing device before leaving.",
+			t.zone, t.zone)
+		if !r.ui.IsTerminal() {
+			// Destructive-CLI rule (N-4): non-TTY --force alone NEVER destroys a Pen Lock Owner key;
+			// require explicit typed-name confirmation via --confirm-destroy-owner-key=<exact-zone>.
+			if strings.TrimSpace(o.confirmDestroyOwnerKey) != t.zone {
+				return risk, errorf("this computer holds the sole active Pen Lock Owner signing key for %s; destroying it permanently removes owner control.\n"+
+					"  Run interactively to type %s to confirm, or pass --confirm-destroy-owner-key=%s (--force alone is not accepted).", t.zone, t.zone, t.zone)
+			}
+			r.ui.Say("\n⚠ %s", warning)
+			return risk, nil
+		}
+		if !r.ui.TypedConfirm(t.zone, warning) {
+			return risk, errorf("the name didn't match, so %s was not left", t.zone)
+		}
+		return risk, nil
 	case leaveRiskActiveOwnerKey:
 		warning = fmt.Sprintf(
 			"This computer holds an active Pen Lock Owner signing key for %s (leaving will permanently destroy this device's local signing key).\n"+
 				"  Recommended: run '%s lock remove-key <key-id> --reason routine' from another Owner device first so active attestations are re-signed cleanly.",
 			t.zone, cliBinaryName())
 		if !r.ui.IsTerminal() {
-			if !o.force {
-				return risk, errorf("this computer holds an active Pen Lock Owner signing key for %s; run '%s lock remove-key --reason routine' from another Owner device first, run interactively to confirm, or pass --force.",
-					t.zone, cliBinaryName())
+			if strings.TrimSpace(o.confirmDestroyOwnerKey) != t.zone {
+				return risk, errorf("this computer holds an active Pen Lock Owner signing key for %s; run '%s lock remove-key --reason routine' from another Owner device first, run interactively to type %s, or pass --confirm-destroy-owner-key=%s (--force alone is not accepted).",
+					t.zone, cliBinaryName(), t.zone, t.zone)
 			}
 			r.ui.Say("\n⚠ %s", warning)
 			return risk, nil
@@ -461,45 +481,90 @@ func (r *leaveRunner) checkCanLeaveWithRisk(t leaveTarget, o options) (leaveRisk
 	return risk, nil
 }
 
-// penLockLeaveRisk inspects local Pen Lock state (never trusting the control
-// server) to guard active Owner signing keys during leave and update cleanup.
-// Fails closed to leaveRiskSoleOwnerLastDevice whenever penlock.json exists on
-// disk and cannot be loaded or its local NetworkLockKey cannot be verified (H6),
-// and returns leaveRiskActiveOwnerKey when this device holds one of multiple
-// active Owner signing keys (M5 / Spec §3).
-func (r *leaveRunner) penLockLeaveRisk(dir string) leaveRisk {
+// assessPenLockDirRisk inspects local Pen Lock state (never trusting the
+// control server) to guard active Owner signing keys during leave, update
+// cleanup, and re-enrollment. Fails closed to leaveRiskPenLockSoleOwner
+// whenever penlock.json or pending_penlock_init.json exists on disk and cannot
+// be loaded or its local NetworkLockKey cannot be verified (H6/SF-3), and
+// returns leaveRiskActiveOwnerKey when this device holds one of multiple active
+// Owner signing keys (M5 / Spec §3).
+func assessPenLockDirRisk(dir string) leaveRisk {
+	if hasInit, err := penlockrt.HasPendingPenLockInit(dir); err != nil || hasInit {
+		return leaveRiskPenLockSoleOwner
+	}
 	pinPath := filepath.Join(dir, penlockrt.PinStateFilename)
 	if _, err := os.Stat(pinPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return leaveRiskNone
 		}
-		return leaveRiskSoleOwnerLastDevice
+		return leaveRiskPenLockSoleOwner
 	}
 	mgr, err := penlockrt.NewManager(dir, nil)
 	if err != nil {
-		return leaveRiskSoleOwnerLastDevice
+		return leaveRiskPenLockSoleOwner
 	}
 	if !mgr.IsLocked() {
 		return leaveRiskNone
 	}
 	st, serr := mesh.OpenFileStateStore(dir)
 	if serr != nil {
-		return leaveRiskSoleOwnerLastDevice
+		return leaveRiskPenLockSoleOwner
 	}
 	_, edPriv, kerr := penlockrt.ReadNetworkLockKeyFromStateStore(st)
 	if kerr != nil {
-		return leaveRiskSoleOwnerLastDevice
+		return leaveRiskPenLockSoleOwner
 	}
 	var keyID [penlock.PubKeySize]byte
 	copy(keyID[:], edPriv.Public().(ed25519.PublicKey))
 	clear(edPriv)
 	if errors.Is(mgr.CheckOwnerLogoutGuard(keyID), penlockrt.ErrSoleOwnerSigningKey) {
-		return leaveRiskSoleOwnerLastDevice
+		return leaveRiskPenLockSoleOwner
 	}
 	if isActive, _ := mgr.IsActiveAuthorityKey(keyID); isActive {
 		return leaveRiskActiveOwnerKey
 	}
 	return leaveRiskNone
+}
+
+// confirmPenLockOwnerKeyDestruction gates any destructive wipe of a local Pen
+// Lock directory (such as re-enrollment triggered by a control-forgeable
+// NeedsLogin or Deleted signal) behind the destructive-CLI warning + exact
+// typed zone name rule (SF-3 / N-4).
+func confirmPenLockOwnerKeyDestruction(dir, zone string, o options, u *ui.UI, action string) error {
+	risk := assessPenLockDirRisk(dir)
+	if risk != leaveRiskPenLockSoleOwner && risk != leaveRiskActiveOwnerKey {
+		return nil
+	}
+	if u == nil {
+		u = ui.Default()
+	}
+	var warning string
+	if risk == leaveRiskPenLockSoleOwner {
+		warning = fmt.Sprintf(
+			"This computer holds the sole active Pen Lock Owner signing key for %s (or Pen Lock state could not be verified).\n"+
+				"  A compromised control server can forge NeedsLogin/Deleted to trick you into wiping your signing key.",
+			zone)
+	} else {
+		warning = fmt.Sprintf(
+			"This computer holds an active Pen Lock Owner signing key for %s; re-enrolling will permanently destroy this device's local signing key.\n"+
+				"  Recommended: run '%s lock remove-key <key-id> --reason routine' from another Owner device first.",
+			zone, cliBinaryName())
+	}
+	if !u.IsTerminal() {
+		if strings.TrimSpace(o.confirmDestroyOwnerKey) != zone {
+			return errorf("%s\n  Run interactively and type %s to confirm, or pass --confirm-destroy-owner-key=%s.", warning, zone, zone)
+		}
+		u.Say("\n⚠ %s", warning)
+		return nil
+	}
+	if !u.TypedConfirmAction(zone, warning, action) {
+		return errorf("the name didn't match, so %s was not modified", zone)
+	}
+	return nil
+}
+
+func (r *leaveRunner) penLockLeaveRisk(dir string) leaveRisk {
+	return assessPenLockDirRisk(dir)
 }
 
 func (r *leaveRunner) defaultAssessLeaveRisk(cfg *state.AgentConfig, controlCA string) leaveRisk {

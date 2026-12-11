@@ -54,7 +54,7 @@ func mustNodePub32(t *testing.T, k key.NodePublic) [penlock.PubKeySize]byte {
 	if k.IsZero() {
 		t.Fatal("zero NodePublic")
 	}
-	return k.Raw32()
+	return penlock.NodePublicBytes(k)
 }
 
 func mustUUIDv7(t *testing.T) string {
@@ -1018,11 +1018,15 @@ func (c *stubAddrConn) Close() error {
 }
 
 type stubShareTKAClient struct {
-	status *ipnstate.TailnetLockStatus
-	log    []ipnstate.TailnetLockUpdate
+	status    *ipnstate.TailnetLockStatus
+	statusErr error
+	log       []ipnstate.TailnetLockUpdate
 }
 
 func (s *stubShareTKAClient) TailnetLockStatus(context.Context) (*ipnstate.TailnetLockStatus, error) {
+	if s.statusErr != nil {
+		return nil, s.statusErr
+	}
 	return s.status, nil
 }
 func (s *stubShareTKAClient) TailnetLockInit(context.Context, []tka.Key, [][]byte, []byte) (*ipnstate.TailnetLockStatus, error) {
@@ -1144,6 +1148,20 @@ func TestEnsureSharePenLockFailClosedAndGenesisPin(t *testing.T) {
 		}
 		if _, statErr := os.Stat(filepath.Join(dir, pendingSharePinFilename)); statErr != nil {
 			t.Fatal("pending_penlock_pin.json must remain in place so restart never boots unlocked")
+		}
+	})
+
+	t.Run("fails_closed_when_tailnet_lock_status_errors_SF2", func(t *testing.T) {
+		dir := t.TempDir()
+		mgr, err := penlockrt.NewManager(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closed := false
+		lc := &stubShareTKAClient{statusErr: errors.New("localapi unreachable")}
+		err = ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, func() { closed = true }, mgr)
+		if err == nil || !closed {
+			t.Fatalf("TailnetLockStatus error must fail closed and close node: err=%v closed=%v (SF-2)", err, closed)
 		}
 	})
 }

@@ -14,6 +14,16 @@ import (
 
 const nlPrivTextPrefix = "nlpriv:"
 
+// NodePublicBytes returns the raw 32-byte Curve25519 public key for k without
+// calling the deprecated key.NodePublic.Raw32 method (SA1019).
+func NodePublicBytes(k key.NodePublic) (out [PubKeySize]byte) {
+	if k.IsZero() {
+		return out
+	}
+	copy(out[:], k.AppendTo(nil))
+	return out
+}
+
 // TLPrivateToEd25519 losslessly extracts the raw 64-byte ed25519.PrivateKey
 // from a Tailscale key.TLPrivate using only its public TextMarshaler ("nlpriv:<hex>").
 func TLPrivateToEd25519(k key.TLPrivate) (ed25519.PrivateKey, error) {

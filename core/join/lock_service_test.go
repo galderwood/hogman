@@ -122,8 +122,8 @@ func TestDesktopLockServiceRoundTripAndPenResolution(t *testing.T) {
 	}
 
 	lr := &leaveRunner{configBase: func() string { return base }}
-	if risk := lr.defaultAssessLeaveRisk(cfg, ""); risk != leaveRiskSoleOwnerLastDevice {
-		t.Fatalf("defaultAssessLeaveRisk for sole active Pen Lock Owner key = %v, want leaveRiskSoleOwnerLastDevice", risk)
+	if risk := lr.defaultAssessLeaveRisk(cfg, ""); risk != leaveRiskPenLockSoleOwner {
+		t.Fatalf("defaultAssessLeaveRisk for sole active Pen Lock Owner key = %v, want leaveRiskPenLockSoleOwner", risk)
 	}
 }
 
@@ -216,8 +216,8 @@ func TestPenLockLeaveGuardsAndReenrollWipeH6M5(t *testing.T) {
 			t.Fatal(err)
 		}
 		lr := &leaveRunner{configBase: func() string { return base }}
-		if risk := lr.defaultAssessLeaveRisk(cfg, ""); risk != leaveRiskSoleOwnerLastDevice {
-			t.Fatalf("corrupt penlock.json risk=%v, want leaveRiskSoleOwnerLastDevice", risk)
+		if risk := lr.defaultAssessLeaveRisk(cfg, ""); risk != leaveRiskPenLockSoleOwner {
+			t.Fatalf("corrupt penlock.json risk=%v, want leaveRiskPenLockSoleOwner", risk)
 		}
 
 		// Valid locked penlock.json but missing/corrupt state store NetworkLockKey -> also fail closed!
@@ -247,8 +247,16 @@ func TestPenLockLeaveGuardsAndReenrollWipeH6M5(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if risk := lr.defaultAssessLeaveRisk(cfg, ""); risk != leaveRiskSoleOwnerLastDevice {
-			t.Fatalf("missing NetworkLockKey on locked pen risk=%v, want leaveRiskSoleOwnerLastDevice", risk)
+		if risk := lr.defaultAssessLeaveRisk(cfg, ""); risk != leaveRiskPenLockSoleOwner {
+			t.Fatalf("missing NetworkLockKey on locked pen risk=%v, want leaveRiskPenLockSoleOwner", risk)
+		}
+		// N-4: non-TTY bare --force MUST NOT bypass Pen Lock sole-owner guard; exact --confirm-destroy-owner-key=<zone> is required!
+		lr.ui = &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}, IsTerminalFn: func() bool { return false }}
+		if _, err := lr.checkCanLeaveWithRisk(leaveTarget{zone: zone, cfg: cfg}, options{force: true}); err == nil || !strings.Contains(err.Error(), "--confirm-destroy-owner-key") {
+			t.Fatalf("non-TTY --force alone on Pen Lock sole owner: err=%v, want --confirm-destroy-owner-key refusal (N-4)", err)
+		}
+		if _, err := lr.checkCanLeaveWithRisk(leaveTarget{zone: zone, cfg: cfg}, options{confirmDestroyOwnerKey: zone}); err != nil {
+			t.Fatalf("non-TTY --confirm-destroy-owner-key=%s failed: %v", zone, err)
 		}
 	})
 
@@ -355,7 +363,7 @@ func TestPenLockLeaveGuardsAndReenrollWipeH6M5(t *testing.T) {
 		}
 	})
 
-	t.Run("reenrollExistingPen wipes stale Pen Lock state before staging new credentials (H6)", func(t *testing.T) {
+	t.Run("reenrollExistingPen refuses to wipe Pen Lock Owner key without explicit typed zone confirmation (SF-3) and wipes once confirmed (H6)", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		existing := &state.AgentConfig{
@@ -368,10 +376,30 @@ func TestPenLockLeaveGuardsAndReenrollWipeH6M5(t *testing.T) {
 		if err := existing.Save(dir); err != nil {
 			t.Fatal(err)
 		}
-		// Seed stale Pen Lock files that must ALL be wiped on re-enrollment.
-		if err := os.WriteFile(filepath.Join(dir, penlockrt.PinStateFilename), []byte(`{"version":1}`), 0o600); err != nil {
+		tlPriv := key.NewTLPrivate()
+		edPriv, err := penlock.TLPrivateToEd25519(tlPriv)
+		if err != nil {
 			t.Fatal(err)
 		}
+		keyHex := hex.EncodeToString(edPriv.Public().(ed25519.PublicKey))
+		mgr, err := penlockrt.NewManager(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.SetPinState(&penlockrt.PinState{
+			Version:        penlockrt.PinStateVersion,
+			Enabled:        true,
+			PenZone:        zone,
+			GenesisAUMHash: genHex,
+			TKAStateID:     hex.EncodeToString(sid[:]),
+			HeadAUMHash:    genHex,
+			CoreNodePubKey: strings.Repeat("bb", penlock.PubKeySize),
+			ActiveKeys:     map[string]string{keyHex: keyHex},
+			CanonicalChain: map[string]penlockrt.PersistedChainEntry{genHex: {Height: 0, AddedKeyIDs: []string{keyHex}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		writeTestNetworkLockKey(t, dir, tlPriv)
 		if err := penlockrt.SaveMemberPrivateKey(dir, ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))); err != nil {
 			t.Fatal(err)
 		}
@@ -390,11 +418,24 @@ func TestPenLockLeaveGuardsAndReenrollWipeH6M5(t *testing.T) {
 			LoginServer: "https://guard.gate.example.com",
 			DNSServer:   "100.64.0.1",
 		}
-		_, _, err := reenrollExistingPen(dir, existing, n, "laptop", options{}, func() (string, string, error) {
+		// SF-3: Unconfirmed re-enroll (even with --force) MUST refuse BEFORE calling acquireKey or wiping anything!
+		uNoTTY := &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}, IsTerminalFn: func() bool { return false }}
+		if _, _, err := reenrollExistingPen(dir, existing, n, "laptop", options{force: true}, uNoTTY, func() (string, string, error) {
+			t.Fatal("acquireKey must NOT be called when Pen Lock Owner guard refuses re-enroll (SF-3)")
+			return "", "", nil
+		}, nil); err == nil {
+			t.Fatal("expected reenrollExistingPen refusal without exact zone confirmation (SF-3)")
+		}
+		if _, serr := os.Stat(filepath.Join(dir, penlockrt.PinStateFilename)); serr != nil {
+			t.Fatalf("penlock.json must survive refused re-enroll: %v", serr)
+		}
+
+		// With explicit typed zone confirmation (--confirm-destroy-owner-key=<zone>), re-enroll wipes all stale Pen Lock state cleanly (H6).
+		_, _, err = reenrollExistingPen(dir, existing, n, "laptop", options{confirmDestroyOwnerKey: zone}, uNoTTY, func() (string, string, error) {
 			return "tskey-auth-fresh", "alice", nil
 		}, nil)
 		if err != nil {
-			t.Fatalf("reenrollExistingPen: %v", err)
+			t.Fatalf("confirmed reenrollExistingPen: %v", err)
 		}
 		for _, stale := range []string{
 			penlockrt.PinStateFilename,

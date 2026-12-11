@@ -36,16 +36,27 @@ const (
 	// MemberPrivKeyFilename is the 0600 local delegated member Ed25519 key file.
 	MemberPrivKeyFilename = "member_priv.key"
 
-	memberPrivPrefix   = "mpriv:"
-	maxPinStateBytes   = 8 << 20 // 8 MiB safety bound for local pin state file
-	maxMemberPrivBytes = 4096
-	directKeyPrefix    = "direct:"
-	memberKeyPrefix    = "member:"
+	// PendingPenLockInitFilename is the 0600 crash-safe genesis init journal
+	// persisting K_owner and the disablement secret BEFORE TailnetLockInit is
+	// called so a timeout, Ctrl-C, or rejected K_boot burn can never brick a
+	// pen or lose key material (B-1). Removed only once init completes cleanly.
+	PendingPenLockInitFilename = "pending_penlock_init.json"
+
+	memberPrivPrefix         = "mpriv:"
+	maxPinStateBytes         = 8 << 20 // 8 MiB safety bound for local pin state file
+	maxMemberPrivBytes       = 4096
+	maxPendingPenLockInitLen = 16 << 10
+	directKeyPrefix          = "direct:"
+	memberKeyPrefix          = "member:"
 )
 
 var (
 	// ErrInvalidPinState indicates a malformed or inconsistent penlock.json file.
 	ErrInvalidPinState = errors.New("penlock/runtime: invalid pin state")
+
+	// ErrPinStateTooLarge indicates the serialized penlock.json exceeds the
+	// 8 MiB persistence cap enforced identically on both save and load (SF-5).
+	ErrPinStateTooLarge = errors.New("penlock/runtime: pin state exceeds 8 MiB persistence cap")
 
 	// ErrInvalidMemberKey indicates a malformed or inconsistent member private key file.
 	ErrInvalidMemberKey = errors.New("penlock/runtime: invalid member private key")
@@ -556,7 +567,137 @@ func SavePinState(dir string, st *PinState) error {
 		return fmt.Errorf("penlock/runtime: marshal pin state: %w", err)
 	}
 	data = append(data, '\n')
+	if len(data) > maxPinStateBytes {
+		return fmt.Errorf("%w: %d bytes > %d", ErrPinStateTooLarge, len(data), maxPinStateBytes)
+	}
 	return fsutil.WriteFileAtomic(filepath.Join(dir, PinStateFilename), data, 0o600)
+}
+
+// PendingPenLockInit holds the crash-safe genesis init journal written (0600)
+// BEFORE TailnetLockInit runs so that a ready timeout, Ctrl-C, rejected K_boot
+// burn, or StateStore write failure preserves K_owner and the disablement
+// secret and allows an exact, idempotent resume on retry (B-1).
+type PendingPenLockInit struct {
+	PenZone              string `json:"pen_zone"`
+	OwnerTLPrivate       string `json:"owner_tl_private"`
+	DisablementSecretHex string `json:"disablement_secret_hex"`
+	BootKeyHex           string `json:"boot_key_hex"`
+	CoreNodePubKeyHex    string `json:"core_node_pubkey_hex"`
+	GenesisAUMHash       string `json:"genesis_aum_hash,omitempty"`
+	TKAStateIDHex        string `json:"tka_state_id_hex,omitempty"`
+}
+
+// Validate checks all required fields of PendingPenLockInit.
+func (p *PendingPenLockInit) Validate() error {
+	if p == nil {
+		return errors.New("penlock/runtime: nil pending pen-lock init journal")
+	}
+	if err := penlock.ValidatePenZone(p.PenZone); err != nil {
+		return fmt.Errorf("penlock/runtime: pending init pen_zone: %w", err)
+	}
+	if strings.TrimSpace(p.OwnerTLPrivate) == "" {
+		return errors.New("penlock/runtime: pending init missing owner_tl_private")
+	}
+	if _, err := decodeHexExact32(p.DisablementSecretHex); err != nil {
+		return fmt.Errorf("penlock/runtime: pending init disablement_secret_hex: %w", err)
+	}
+	if _, err := decodeHexExact32(p.BootKeyHex); err != nil {
+		return fmt.Errorf("penlock/runtime: pending init boot_key_hex: %w", err)
+	}
+	if _, err := decodeHexExact32(p.CoreNodePubKeyHex); err != nil {
+		return fmt.Errorf("penlock/runtime: pending init core_node_pubkey_hex: %w", err)
+	}
+	if p.GenesisAUMHash != "" {
+		if _, err := decodeHexExact32(p.GenesisAUMHash); err != nil {
+			return fmt.Errorf("penlock/runtime: pending init genesis_aum_hash: %w", err)
+		}
+	}
+	if p.TKAStateIDHex != "" {
+		if _, err := decodeHexExact16(p.TKAStateIDHex); err != nil {
+			return fmt.Errorf("penlock/runtime: pending init tka_state_id_hex: %w", err)
+		}
+	}
+	return nil
+}
+
+// SavePendingPenLockInit atomically writes pending_penlock_init.json (0600).
+func SavePendingPenLockInit(dir string, p *PendingPenLockInit) error {
+	if strings.TrimSpace(dir) == "" {
+		return errors.New("penlock/runtime: empty state directory")
+	}
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("penlock/runtime: create state dir: %w", err)
+	}
+	raw, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	defer clear(raw)
+	raw = append(raw, '\n')
+	return fsutil.WriteFileAtomic(filepath.Join(dir, PendingPenLockInitFilename), raw, 0o600)
+}
+
+// LoadPendingPenLockInit reads and validates pending_penlock_init.json if present.
+// Returns (nil, nil) if the file does not exist.
+func LoadPendingPenLockInit(dir string) (*PendingPenLockInit, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, nil
+	}
+	f, err := os.Open(filepath.Join(dir, PendingPenLockInitFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxPendingPenLockInitLen+1))
+	if err != nil {
+		return nil, err
+	}
+	defer clear(data)
+	if len(data) > maxPendingPenLockInitLen {
+		return nil, fmt.Errorf("penlock/runtime: %s exceeds max size", PendingPenLockInitFilename)
+	}
+	var p PendingPenLockInit
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&p); err != nil {
+		return nil, fmt.Errorf("penlock/runtime: decode %s: %w", PendingPenLockInitFilename, err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("penlock/runtime: trailing data in %s", PendingPenLockInitFilename)
+	}
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// HasPendingPenLockInit reports whether pending_penlock_init.json exists in dir.
+func HasPendingPenLockInit(dir string) (bool, error) {
+	if strings.TrimSpace(dir) == "" {
+		return false, nil
+	}
+	_, err := os.Stat(filepath.Join(dir, PendingPenLockInitFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// RemovePendingPenLockInit deletes pending_penlock_init.json once genesis init
+// has finalized (or during explicit user leave / re-enrollment).
+func RemovePendingPenLockInit(dir string) {
+	if strings.TrimSpace(dir) != "" {
+		_ = os.Remove(filepath.Join(dir, PendingPenLockInitFilename))
+	}
 }
 
 // SaveMemberPrivateKey validates priv and writes it atomically (0600) to

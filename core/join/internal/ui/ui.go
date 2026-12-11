@@ -323,21 +323,7 @@ func (u *UI) ReadSecretJoinToken(fromStdin bool, stdin io.Reader) (string, error
 		return "", clierr.UsageErrorf("provide a join link or seed-less token, run 'hogman join' on a terminal, or pass --link-stdin")
 	}
 	const prompt = "  Paste your join link or invite token (input hidden): "
-	var (
-		raw string
-		err error
-	)
-	switch {
-	case u != nil && u.AskSecretFn != nil:
-		raw, err = u.AskSecret(prompt)
-	case u.inIsRealTTY():
-		raw, err = u.AskSecret(prompt)
-	case u != nil && u.AskFn != nil:
-		// Legacy unit-test seam for tests that simulate a TTY with AskFn only.
-		raw = trimSecretInput(u.Ask(prompt))
-	default:
-		raw, err = u.AskSecret(prompt)
-	}
+	raw, err := u.AskSecret(prompt)
 	if err != nil {
 		return "", err
 	}
@@ -345,11 +331,6 @@ func (u *UI) ReadSecretJoinToken(fromStdin bool, stdin io.Reader) (string, error
 		return "", clierr.Errorf("no join link or invite token entered")
 	}
 	return raw, nil
-}
-
-func (u *UI) inIsRealTTY() bool {
-	f, ok := u.in().(*os.File)
-	return ok && term.IsTerminal(int(f.Fd()))
 }
 
 // ReadJoinLink reads a join/share link from stdin (when fromStdin is true) or

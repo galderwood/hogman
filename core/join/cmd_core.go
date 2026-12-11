@@ -14,6 +14,7 @@ func addJoinFlags(cmd *cobra.Command, o *options) {
 	cmd.Flags().BoolVar(&o.noSystemProxy, "no-system-proxy", false, "skip automatic proxy checks and setup instructions")
 	cmd.Flags().BoolVar(&o.dryRun, "dry-run", false, "check the link and the network, then stop without changing anything")
 	cmd.Flags().BoolVar(&o.linkStdin, "link-stdin", false, "read the join link or pen code from standard input instead of an argument")
+	cmd.Flags().StringVar(&o.confirmDestroyOwnerKey, "confirm-destroy-owner-key", "", "non-TTY confirmation: exact pen zone name required before re-enroll overwrites a Pen Lock Owner key")
 	cmd.Flags().StringVar(&o.gateDomain, "gate-domain", "", "override default hosted gate domain for short <pen>/<code> joins")
 	_ = cmd.Flags().MarkHidden("gate-domain")
 }
@@ -83,6 +84,7 @@ func newLeaveCmd(h cliHandlers, o *options) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&o.force, "force", false, "override owner/unreachable check (requires typing the exact pen name)")
+	cmd.Flags().StringVar(&o.confirmDestroyOwnerKey, "confirm-destroy-owner-key", "", "non-TTY confirmation: exact pen zone name required to destroy a local Pen Lock Owner key")
 	return cmd
 }
 
@@ -96,6 +98,7 @@ func newLeaveAllCmd(h cliHandlers, o *options) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&o.force, "force", false, "override owner/unreachable checks (requires typing each pen name)")
+	cmd.Flags().StringVar(&o.confirmDestroyOwnerKey, "confirm-destroy-owner-key", "", "non-TTY confirmation: exact pen zone name required to destroy a local Pen Lock Owner key")
 	return cmd
 }
 
@@ -109,6 +112,7 @@ func newUninstallCmd(h cliHandlers, o *options) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&o.force, "force", false, "override owner/unreachable checks (requires typing each pen name)")
+	cmd.Flags().StringVar(&o.confirmDestroyOwnerKey, "confirm-destroy-owner-key", "", "non-TTY confirmation: exact pen zone name required to destroy a local Pen Lock Owner key")
 	return cmd
 }
 

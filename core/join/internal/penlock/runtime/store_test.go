@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -341,5 +342,80 @@ func TestRebuildRevocationStateRetainsRemovedSignerEntriesAcrossRestart(t *testi
 	st.RevocationEntries = append(st.RevocationEntries, base64.StdEncoding.EncodeToString(rogueRaw))
 	if _, err := st.RebuildRevocationState(snap, now); !errors.Is(err, verify.ErrUnknownAuthorityKey) {
 		t.Fatalf("expected ErrUnknownAuthorityKey for never-added key, got %v", err)
+	}
+}
+
+func TestSavePinStateRejectsOver8MiBCapSF5(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	pub, _ := mustGenEd25519(t)
+	ownerHex := hex.EncodeToString(pub)
+	genHex := strings.Repeat("aa", penlock.HashSize)
+	sid := EncodeTKAStateID(1, 2)
+
+	base := &PinState{
+		Version:        PinStateVersion,
+		Enabled:        true,
+		PenZone:        "cap.example.net",
+		GenesisAUMHash: genHex,
+		TKAStateID:     hex.EncodeToString(sid[:]),
+		HeadAUMHash:    genHex,
+		ActiveKeys:     map[string]string{ownerHex: ownerHex},
+		CanonicalChain: map[string]PersistedChainEntry{genHex: {Height: 0, AddedKeyIDs: []string{ownerHex}}},
+	}
+	if err := SavePinState(dir, base); err != nil {
+		t.Fatalf("SavePinState(base): %v", err)
+	}
+
+	// Oversized state (>8 MiB serialized JSON) must fail closed with ErrPinStateTooLarge
+	// without truncating or corrupting the previously saved valid penlock.json (SF-5).
+	bloated := base.Clone()
+	// Each valid base64 blob <= MaxArtifactBytes (16 KiB); 600 distinct entries > 12 MiB serialized.
+	chunk := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 15*1024))
+	bloated.DeviceAttestations = make(map[string]string, 600)
+	for i := range 600 {
+		var k [penlock.PubKeySize]byte
+		k[0] = byte(i >> 8)
+		k[1] = byte(i)
+		bloated.DeviceAttestations["direct:"+hex.EncodeToString(k[:])] = chunk
+	}
+	if err := SavePinState(dir, bloated); !errors.Is(err, ErrPinStateTooLarge) {
+		t.Fatalf("SavePinState(bloated) = %v, want ErrPinStateTooLarge (SF-5)", err)
+	}
+	reloaded, err := LoadPinState(dir)
+	if err != nil || reloaded.PenZone != base.PenZone || len(reloaded.DeviceAttestations) != 0 {
+		t.Fatalf("existing penlock.json corrupted after refused oversized save: state=%+v err=%v", reloaded, err)
+	}
+}
+
+func TestPendingPenLockInitJournalRoundTripB1(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if has, err := HasPendingPenLockInit(dir); err != nil || has {
+		t.Fatalf("empty HasPendingPenLockInit = (%v, %v), want (false, nil)", has, err)
+	}
+	j := &PendingPenLockInit{
+		PenZone:              "init.example.net",
+		OwnerTLPrivate:       "nlpriv:" + strings.Repeat("11", 64),
+		DisablementSecretHex: strings.Repeat("22", 32),
+		BootKeyHex:           strings.Repeat("33", 32),
+		CoreNodePubKeyHex:    strings.Repeat("44", 32),
+	}
+	if err := SavePendingPenLockInit(dir, j); err != nil {
+		t.Fatalf("SavePendingPenLockInit: %v", err)
+	}
+	if goruntime.GOOS != "windows" {
+		fi, err := os.Stat(filepath.Join(dir, PendingPenLockInitFilename))
+		if err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("pending init file mode=%v err=%v, want 0600", fi.Mode().Perm(), err)
+		}
+	}
+	loaded, err := LoadPendingPenLockInit(dir)
+	if err != nil || loaded == nil || loaded.OwnerTLPrivate != j.OwnerTLPrivate || loaded.DisablementSecretHex != j.DisablementSecretHex {
+		t.Fatalf("LoadPendingPenLockInit = (%+v, %v)", loaded, err)
+	}
+	RemovePendingPenLockInit(dir)
+	if has, err := HasPendingPenLockInit(dir); err != nil || has {
+		t.Fatalf("removed HasPendingPenLockInit = (%v, %v), want (false, nil)", has, err)
 	}
 }

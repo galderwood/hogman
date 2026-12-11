@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
 
 	"github.com/galderwood/hogman/core/internal/clierr"
@@ -396,10 +397,40 @@ func ensureSharePenLockWithClient(
 	}
 
 	if !mgr.IsLocked() {
-		qctx, qcancel := context.WithTimeout(ctx, 5*time.Second)
-		st, serr := lc.TailnetLockStatus(qctx)
-		qcancel()
-		if serr == nil && st != nil && st.Enabled {
+		var (
+			st   *ipnstate.TailnetLockStatus
+			serr error
+		)
+		for attempt := range 3 {
+			qctx, qcancel := context.WithTimeout(ctx, 5*time.Second)
+			st, serr = lc.TailnetLockStatus(qctx)
+			qcancel()
+			if serr == nil && st != nil {
+				break
+			}
+			if attempt+1 < 3 {
+				t := time.NewTimer(500 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					if closeNode != nil {
+						closeNode()
+					}
+					return fmt.Errorf("could not verify Tailnet Lock status (refusing to serve unlocked): %w", ctx.Err())
+				case <-t.C:
+				}
+			}
+		}
+		if serr != nil || st == nil {
+			if closeNode != nil {
+				closeNode()
+			}
+			if serr == nil {
+				serr = errors.New("nil TailnetLockStatus")
+			}
+			return fmt.Errorf("could not verify Tailnet Lock status (refusing to serve unlocked): %w", serr)
+		}
+		if st.Enabled {
 			if closeNode != nil {
 				closeNode()
 			}
@@ -579,7 +610,7 @@ func ServeWithPenLock(ctx context.Context, dir string, u *ui.UI, ready func(*sta
 				return zero, false, uerr
 			}
 			who, werr := lc.WhoIs(qctx, remoteAddr)
-			if werr != nil || who == nil || who.Node == nil || who.Node.UnsignedPeerAPIOnly || who.Node.IsTagged() || who.Node.Expired || who.Node.Key.Raw32() != pub {
+			if werr != nil || who == nil || who.Node == nil || who.Node.UnsignedPeerAPIOnly || who.Node.IsTagged() || who.Node.Expired || penlock.NodePublicBytes(who.Node.Key) != pub {
 				return zero, false, errors.New("unverified revlog peer")
 			}
 			return pub, false, nil

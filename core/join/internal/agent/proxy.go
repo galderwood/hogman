@@ -30,7 +30,7 @@ var (
 )
 
 func nodeKeyMatches(k key.NodePublic, target [penlock.PubKeySize]byte) bool {
-	return !k.IsZero() && k.Raw32() == target
+	return !k.IsZero() && penlock.NodePublicBytes(k) == target
 }
 
 func prefixContainsIPv4(pfx netip.Prefix, ip netip.Addr) bool {
@@ -288,9 +288,13 @@ func (a *Agent) Dial(ctx context.Context, hostport string) (net.Conn, error) {
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
 		if a.allowed(ctx, ip) {
+			dialFn := a.dialMeshFn()
+			if dialFn == nil {
+				return nil, errors.New("mesh dialer unavailable")
+			}
 			// Dial the unmapped form: tsnet looks peers up by the exact
 			// address, so ::ffff:<peer> would miss and fall back to the host.
-			conn, derr := a.DialMesh(ctx, "tcp", net.JoinHostPort(ip.Unmap().String(), port))
+			conn, derr := dialFn(ctx, "tcp", net.JoinHostPort(ip.Unmap().String(), port))
 			if derr != nil {
 				a.evictPeer(ip)
 				return nil, derr
@@ -305,8 +309,8 @@ func (a *Agent) Dial(ctx context.Context, hostport string) (net.Conn, error) {
 	norm := strings.ToLower(strings.TrimSuffix(host, "."))
 	resolveAllowed := func(bypassCache bool) ([]string, bool) {
 		ips, fromCache, _ := a.lookupDNSCached(ctx, host, bypassCache)
-		if len(ips) == 0 && strings.HasSuffix(norm, ".nodes."+a.Cfg.Zone) && a.PeerLookup != nil {
-			if pips, perr := a.PeerLookup(ctx, host); perr == nil {
+		if peerLookup := a.peerLookupFn(); len(ips) == 0 && strings.HasSuffix(norm, ".nodes."+a.Cfg.Zone) && peerLookup != nil {
+			if pips, perr := peerLookup(ctx, host); perr == nil {
 				ips = pips
 				fromCache = false
 			}
@@ -335,11 +339,15 @@ func (a *Agent) Dial(ctx context.Context, hostport string) (net.Conn, error) {
 	if len(ordered) == 0 {
 		return nil, fmt.Errorf("no such name in the pen: %s", host)
 	}
+	dialFn := a.dialMeshFn()
+	if dialFn == nil {
+		return nil, errors.New("mesh dialer unavailable")
+	}
 	var lastErr error
 	tried := make(map[string]bool, len(ordered))
 	for _, ipStr := range ordered {
 		tried[ipStr] = true
-		conn, derr := a.DialMesh(ctx, "tcp", net.JoinHostPort(ipStr, port))
+		conn, derr := dialFn(ctx, "tcp", net.JoinHostPort(ipStr, port))
 		if derr == nil {
 			return conn, nil
 		}
@@ -358,7 +366,7 @@ func (a *Agent) Dial(ctx context.Context, hostport string) (net.Conn, error) {
 			if tried[ipStr] {
 				continue
 			}
-			conn, derr := a.DialMesh(ctx, "tcp", net.JoinHostPort(ipStr, port))
+			conn, derr := dialFn(ctx, "tcp", net.JoinHostPort(ipStr, port))
 			if derr == nil {
 				return conn, nil
 			}
@@ -398,10 +406,11 @@ func (a *Agent) resolveLockedTarget(ctx context.Context, host string) (expectedP
 	if norm == zone {
 		return zero, netip.Addr{}, fmt.Errorf("%w: %w", errLockedPolicyDenied, verify.ErrReservedFQDN)
 	}
-	if a.PeerIPByNodeKey == nil {
+	peerIPFn := a.peerIPByNodeKeyFn()
+	if peerIPFn == nil {
 		return zero, netip.Addr{}, fmt.Errorf("%w: peer node-key lookup unavailable", errLockedPolicyDenied)
 	}
-	if a.DialMesh == nil {
+	if a.dialMeshFn() == nil {
 		return zero, netip.Addr{}, errors.New("pen lock: mesh dialer unavailable")
 	}
 
@@ -412,7 +421,7 @@ func (a *Agent) resolveLockedTarget(ctx context.Context, host string) (expectedP
 		if corePub == zero {
 			return zero, netip.Addr{}, fmt.Errorf("%w: missing core node public key", errLockedPolicyDenied)
 		}
-		ip, perr := a.PeerIPByNodeKey(ctx, corePub)
+		ip, perr := peerIPFn(ctx, corePub)
 		if perr != nil {
 			return zero, netip.Addr{}, fmt.Errorf("%w: %w", errLockedPolicyDenied, perr)
 		}
@@ -442,7 +451,7 @@ func (a *Agent) resolveLockedTarget(ctx context.Context, host string) (expectedP
 	if corePub != zero && res.NodePubKey == corePub {
 		return zero, netip.Addr{}, fmt.Errorf("%w: %w", errLockedPolicyDenied, verify.ErrCoreNodeForbidden)
 	}
-	ip, perr := a.PeerIPByNodeKey(ctx, res.NodePubKey)
+	ip, perr := peerIPFn(ctx, res.NodePubKey)
 	if perr != nil {
 		return zero, netip.Addr{}, fmt.Errorf("%w: %w", errLockedPolicyDenied, perr)
 	}
@@ -456,25 +465,62 @@ func (a *Agent) resolveLockedTarget(ctx context.Context, host string) (expectedP
 	return res.NodePubKey, ip, nil
 }
 
+// dialVerifiedCoreForBootstrap dials ONLY the pinned core node (home.<zone>:443)
+// during completePendingPenLockJoin AFTER VerifyNonFirstGenesisPin has pinned
+// CoreNodePubKey, while keeping penLockGatePending=true for all user/browser
+// proxy traffic (SF-1).
+func (a *Agent) dialVerifiedCoreForBootstrap(ctx context.Context, hostport string) (net.Conn, error) {
+	if a.IsDeleted() {
+		return nil, errDeleted
+	}
+	if !a.isPenLockLocked() {
+		return nil, errLockedNotReady
+	}
+	if a.PenLockMgr != nil {
+		if vErr := a.PenLockMgr.LockPinViolation(); vErr != nil {
+			return nil, fmt.Errorf("%w: %v", errLockedNotReady, vErr)
+		}
+	}
+	host, port, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return nil, err
+	}
+	zone := strings.ToLower(strings.TrimSuffix(a.Cfg.Zone, "."))
+	norm := strings.ToLower(strings.TrimSuffix(host, "."))
+	if norm != "home."+zone || port != "443" {
+		return nil, fmt.Errorf("%w: bootstrap dial restricted to home.%s:443", errLockedPolicyDenied, zone)
+	}
+	return a.dialLocked(ctx, norm, port)
+}
+
 func (a *Agent) dialLocked(ctx context.Context, host, port string) (net.Conn, error) {
 	expectedPub, targetIP, err := a.resolveLockedTarget(ctx, host)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := a.DialMesh(ctx, "tcp", net.JoinHostPort(targetIP.String(), port))
+	dialFn := a.dialMeshFn()
+	if dialFn == nil {
+		return nil, errors.New("pen lock: mesh dialer unavailable")
+	}
+	conn, err := dialFn(ctx, "tcp", net.JoinHostPort(targetIP.String(), port))
 	if err != nil {
 		return nil, err
 	}
 	// Post-DialMesh IP-swap TOCTOU guard (spec §4 / H2): re-verify targetIP still
 	// uniquely maps to expectedPub before returning the connection so zero TLS
 	// or application bytes can reach a swapped peer.
-	postIP, postErr := a.PeerIPByNodeKey(ctx, expectedPub)
+	peerIPFn := a.peerIPByNodeKeyFn()
+	if peerIPFn == nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("%w: peer node-key lookup unavailable", errLockedPolicyDenied)
+	}
+	postIP, postErr := peerIPFn(ctx, expectedPub)
 	if postErr != nil || postIP.Unmap() != targetIP {
 		_ = conn.Close()
 		return nil, fmt.Errorf("%w: target peer IP changed during dial", errLockedPolicyDenied)
 	}
-	if a.VerifyPeerNodeKeyForIP != nil {
-		if werr := a.VerifyPeerNodeKeyForIP(ctx, targetIP, expectedPub); werr != nil {
+	if verifyFn := a.verifyPeerNodeKeyForIPFn(); verifyFn != nil {
+		if werr := verifyFn(ctx, targetIP, expectedPub); werr != nil {
 			_ = conn.Close()
 			return nil, fmt.Errorf("%w: %w", errLockedPolicyDenied, werr)
 		}

@@ -86,6 +86,10 @@ func Run(dir string) error {
 	if pendingErr != nil {
 		return fmt.Errorf("pen lock pending join state: %w", pendingErr)
 	}
+	hasPendingInit, pendingInitErr := penlockrt.HasPendingPenLockInit(dir)
+	if pendingInitErr != nil {
+		return fmt.Errorf("pen lock pending init state: %w", pendingInitErr)
+	}
 
 	rawStore, err := mesh.OpenFileStateStore(dir)
 	if err != nil {
@@ -107,8 +111,8 @@ func Run(dir string) error {
 	a.PenLockMgr = penLockMgr
 	a.StateStore = istate
 	a.WakeStats = connMon.WakeStats
-	// Gate ALL proxy traffic fail-closed until initial Pen Lock join/pin verification completes (H2).
-	if penLockMgr.IsLocked() || hasPendingLock {
+	// Gate ALL proxy traffic fail-closed until initial Pen Lock join/pin/init verification completes (H2/B-1).
+	if penLockMgr.IsLocked() || hasPendingLock || hasPendingInit {
 		a.SetPenLockGatePending(true)
 	}
 	if exe, err := fsutil.ResolvedExePath(); err == nil {
@@ -172,7 +176,13 @@ func Run(dir string) error {
 		_ = os.Remove(keyFile) // single use, and now safely spent
 
 		// Enforce fail-closed Layer 1 lock-pin immediately if pen is locked.
-		if penLockMgr.IsLocked() {
+		// If an interrupted `hogman lock init` journal (pending_penlock_init.json)
+		// is present, keep the proxy gate latched closed (503) while keeping the
+		// mesh node + Pen Lock IPC alive so `hogman lock init` can resume cleanly (B-1).
+		if hasPendingInit {
+			a.SetPenLockGatePending(true)
+			logger.Warn("pending Pen Lock init journal present; keeping proxy gated until 'hogman lock init' resumes", "zone", c.Zone)
+		} else if penLockMgr.IsLocked() {
 			lc, lerr := node.LocalClient()
 			if lerr != nil {
 				a.SetStartupFailure(lerr)
@@ -187,13 +197,18 @@ func Run(dir string) error {
 			a.SetPenLockGatePending(false)
 			a.startPenLockBackgroundLoops(monCtx, logger)
 		} else {
-			// Fail closed if TKA is unexpectedly enabled without a local lock-pin.
-			if lc, lerr := node.LocalClient(); lerr == nil {
-				if tkaSt, terr := lc.TailnetLockStatus(ctx); terr == nil && tkaSt != nil && tkaSt.Enabled {
-					a.SetStartupFailure(errors.New("pen has Pen Lock enabled, but this device has no verified local Pen Lock pin (penlock.json)"))
-					a.closeMesh()
-					return
-				}
+			// Fail closed if TKA is unexpectedly enabled OR if TailnetLockStatus
+			// cannot be verified (never silently boot unlocked on error, SF-2).
+			lc, lerr := node.LocalClient()
+			if lerr != nil {
+				a.SetStartupFailure(fmt.Errorf("could not verify Tailnet Lock status (refusing to start unlocked): %w", lerr))
+				a.closeMesh()
+				return
+			}
+			if verr := verifyUnlockedTKAStatus(ctx, lc); verr != nil {
+				a.SetStartupFailure(verr)
+				a.closeMesh()
+				return
 			}
 			a.SetPenLockGatePending(false)
 		}

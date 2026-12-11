@@ -307,7 +307,7 @@ func TestRedTeamJoinRollbackAndReenrollPreserveInvite(t *testing.T) {
 	_ = os.WriteFile(nodeMarker, []byte("keep"), 0o600)
 	stopped := false
 	n := &penapi.NetworkInfo{Zone: cfg.Zone, LoginServer: cfg.LoginServer, DNSServer: "100.64.0.1"}
-	_, _, err := reenrollExistingPen(dir, cfg, n, "laptop", options{},
+	_, _, err := reenrollExistingPen(dir, cfg, n, "laptop", options{}, nil,
 		func() (string, string, error) { return "", "", errorf("invite claimed") },
 		func(string, *state.AgentConfig) { stopped = true },
 	)
@@ -322,7 +322,7 @@ func TestRedTeamJoinRollbackAndReenrollPreserveInvite(t *testing.T) {
 	}
 
 	// 3. When redeem succeeds, reenrollExistingPen stops old agent, clears node/, writes new authkey.
-	newCfg, handle, err := reenrollExistingPen(dir, cfg, n, "laptop", options{},
+	newCfg, handle, err := reenrollExistingPen(dir, cfg, n, "laptop", options{}, nil,
 		func() (string, string, error) { return "fresh-key", "alice", nil },
 		func(string, *state.AgentConfig) { stopped = true },
 	)

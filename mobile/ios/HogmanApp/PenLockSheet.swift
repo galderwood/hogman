@@ -195,22 +195,21 @@ struct PenLockSheet: View {
                             Section("Active Authority Keys (\(st.activeKeys.count))") {
                                 ForEach(st.activeKeys) { key in
                                     VStack(alignment: .leading, spacing: 6) {
-                                        HStack {
-                                            Text(PenLockFormatting.shortKey(key.keyID))
-                                                .font(.caption.monospaced().bold())
-                                                .foregroundColor(HogmanPalette.ink)
-                                                .textSelection(.enabled)
-                                            Spacer()
-                                            if key.thisDevice {
-                                                Text("This device")
-                                                    .font(.caption2.bold())
-                                                    .foregroundColor(HogmanPalette.ok)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(HogmanPalette.ok.opacity(0.15))
-                                                    .cornerRadius(4)
-                                            }
+                                        if key.thisDevice {
+                                            Text("This device")
+                                                .font(.caption2.bold())
+                                                .foregroundColor(HogmanPalette.ok)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(HogmanPalette.ok.opacity(0.15))
+                                                .cornerRadius(4)
                                         }
+                                        Text(PenLockFormatting.groupedFullKey(key.keyID))
+                                            .font(.caption.monospaced().bold())
+                                            .foregroundColor(HogmanPalette.ink)
+                                            .multilineTextAlignment(.leading)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .textSelection(.enabled)
                                         HStack {
                                             let subtitle = [
                                                 key.label.isEmpty ? nil : key.label,
@@ -244,25 +243,16 @@ struct PenLockSheet: View {
 
                         Section("Pin State") {
                             if !st.genesisAUMHash.isEmpty {
-                                LabeledContent("Genesis AUM") {
-                                    Text(PenLockFormatting.shortKey(st.genesisAUMHash))
-                                        .font(.caption.monospaced())
-                                        .foregroundColor(HogmanPalette.muted)
-                                }
+                                FullKeyBlock(title: "Genesis AUM", value: st.genesisAUMHash)
                             }
                             if !st.tkaHead.isEmpty {
-                                LabeledContent("TKA head") {
-                                    Text(PenLockFormatting.shortKey(st.tkaHead))
-                                        .font(.caption.monospaced())
-                                        .foregroundColor(HogmanPalette.muted)
-                                }
+                                FullKeyBlock(title: "TKA head", value: st.tkaHead)
+                            }
+                            if !st.tkaStateIDHex.isEmpty {
+                                FullKeyBlock(title: "TKA state ID", value: st.tkaStateIDHex)
                             }
                             if !st.nodePubKeyHex.isEmpty {
-                                LabeledContent("Node key") {
-                                    Text(PenLockFormatting.shortKey(st.nodePubKeyHex))
-                                        .font(.caption.monospaced())
-                                        .foregroundColor(HogmanPalette.muted)
-                                }
+                                FullKeyBlock(title: "Node key", value: st.nodePubKeyHex)
                             }
                             LabeledContent("Last synced", value: PenLockFormatting.formatUnix(st.lastSyncedUnix))
                             LabeledContent("Earliest expiry", value: PenLockFormatting.formatUnix(st.earliestExpiryUnix))

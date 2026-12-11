@@ -162,11 +162,20 @@ internal fun PenLockReviveDialog(
                         Text("None", color = HogmanColors.InkMuted, style = MaterialTheme.typography.bodySmall)
                     } else {
                         for (m in p.members) {
-                            Text(
-                                text = "• @${m.handle} (${m.role}) · ${shortHex(m.memberId)}",
-                                color = HogmanColors.Ink,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "• @${m.handle} (${m.role})",
+                                    color = HogmanColors.Ink,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                Text(
+                                    text = reviveKeyDisplay(m.memberId),
+                                    color = HogmanColors.InkMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    softWrap = true,
+                                )
+                            }
                         }
                     }
 
@@ -183,14 +192,21 @@ internal fun PenLockReviveDialog(
                     } else {
                         for (d in p.devices) {
                             val expColor = if (d.expiredAtUnix in 1..nowUnix) HogmanColors.Danger else HogmanColors.InkMuted
-                            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     text = "• ${d.deviceName} (@${d.handle}, ${d.kind})",
                                     color = HogmanColors.Ink,
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                                 Text(
-                                    text = "  ${shortNodeKey(d.nodeKey)} · exp ${formatUnixDate(d.expiredAtUnix)}",
+                                    text = reviveKeyDisplay(d.nodeKey),
+                                    color = HogmanColors.InkMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    softWrap = true,
+                                )
+                                Text(
+                                    text = "exp ${formatUnixDate(d.expiredAtUnix)}",
                                     color = expColor,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = FontFamily.Monospace,
@@ -212,14 +228,21 @@ internal fun PenLockReviveDialog(
                     } else {
                         for (s in p.sites) {
                             val expColor = if (s.expiredAtUnix in 1..nowUnix) HogmanColors.Danger else HogmanColors.InkMuted
-                            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     text = "• ${s.fqdn} (@${s.handle})",
                                     color = HogmanColors.Ink,
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                                 Text(
-                                    text = "  ${shortNodeKey(s.nodeKey)} · exp ${formatUnixDate(s.expiredAtUnix)}",
+                                    text = reviveKeyDisplay(s.nodeKey),
+                                    color = HogmanColors.InkMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    softWrap = true,
+                                )
+                                Text(
+                                    text = "exp ${formatUnixDate(s.expiredAtUnix)}",
                                     color = expColor,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = FontFamily.Monospace,
@@ -275,6 +298,15 @@ internal fun PenLockReviveDialog(
                                     text = "New expiry: ${formatUnixDate(res.newExpiresAtUnix)}",
                                     color = HogmanColors.InkMuted,
                                     style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            if (res.tkaHead.isNotBlank()) {
+                                Text(
+                                    text = "TKA Head: ${formatFullKey(res.tkaHead)}",
+                                    color = HogmanColors.InkMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    softWrap = true,
                                 )
                             }
                         }

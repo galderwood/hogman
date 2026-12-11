@@ -695,6 +695,50 @@ final class HogmanModelsTests: XCTestCase {
         XCTAssertNil(PenLockFormatting.expiryBadge(unix: 1_750_000_000 + 60 * 86_400, now: now))
     }
 
+    func testFullKeyFormattingNeverTruncatesSecurityIdentifiers() {
+        let fullHex = "0123456789abcdef112233445566778899aabbccddeeff00fedcba9876543210"
+        XCTAssertEqual(fullHex.count, 64)
+
+        let groupedHex = PenLockFormatting.groupedFullKey(fullHex)
+        XCTAssertFalse(groupedHex.contains("…"))
+        XCTAssertFalse(groupedHex.contains("..."))
+        XCTAssertEqual(groupedHex.replacingOccurrences(of: " ", with: ""), fullHex)
+        XCTAssertEqual(groupedHex.split(separator: " ").count, 16)
+        XCTAssertTrue(groupedHex.split(separator: " ").allSatisfy { $0.count == 4 })
+
+        let fullNodeKey = "nodekey:\(fullHex)"
+        let groupedNodeKey = PenLockFormatting.groupedFullKey(fullNodeKey)
+        XCTAssertFalse(groupedNodeKey.contains("…"))
+        XCTAssertFalse(groupedNodeKey.contains("..."))
+        XCTAssertTrue(groupedNodeKey.hasPrefix("nodekey: "))
+        XCTAssertEqual(groupedNodeKey.replacingOccurrences(of: " ", with: ""), fullNodeKey)
+
+        let memberUUID = "01900000-0000-7000-8000-000000000001"
+        let displayUUID = PenLockFormatting.groupedFullKey(memberUUID)
+        XCTAssertFalse(displayUUID.contains("…"))
+        XCTAssertEqual(displayUUID, memberUUID)
+
+        let stolenConfirm = PenLockFormatting.removeKeyConfirmationText(keyID: fullHex, reason: "stolen")
+        XCTAssertFalse(stolenConfirm.contains("…"))
+        XCTAssertFalse(stolenConfirm.contains("..."))
+        XCTAssertTrue(stolenConfirm.contains(groupedHex))
+        XCTAssertTrue(stolenConfirm.replacingOccurrences(of: " ", with: "").contains(fullHex))
+        XCTAssertTrue(stolenConfirm.contains("(stolen mode)"))
+
+        let routineConfirm = PenLockFormatting.removeKeyConfirmationText(keyID: fullHex, reason: "routine")
+        XCTAssertFalse(routineConfirm.contains("…"))
+        XCTAssertTrue(routineConfirm.contains(groupedHex))
+        XCTAssertTrue(routineConfirm.contains("(routine mode)"))
+
+        let reviveNodeDisplay = PenLockFormatting.reviveTargetDisplayKey(fullNodeKey)
+        XCTAssertFalse(reviveNodeDisplay.contains("…"))
+        XCTAssertEqual(reviveNodeDisplay.replacingOccurrences(of: " ", with: ""), fullNodeKey)
+
+        let reviveMemberDisplay = PenLockFormatting.reviveTargetDisplayKey(memberUUID)
+        XCTAssertFalse(reviveMemberDisplay.contains("…"))
+        XCTAssertEqual(reviveMemberDisplay, memberUUID)
+    }
+
     // MARK: - Live HogmanCoreBridge Tests (C-ABI Round-Trips)
 
     func testCoreBridgeParseLinkLegacyPenLockAndDisallowedZeroEchoLive() throws {
@@ -875,8 +919,8 @@ final class HogmanModelsTests: XCTestCase {
         }
 
         // 6. Invalid state key length rejected at C-ABI boundary.
-        let shortKey = [UInt8](repeating: 0x01, count: 16)
-        let shortRaw = shortKey.withUnsafeBufferPointer { buf in
+        let invalidLenKey = [UInt8](repeating: 0x01, count: 16)
+        let shortRaw = invalidLenKey.withUnsafeBufferPointer { buf in
             HogmanCoreBridge.penLockCallRawJSON(
                 dataDir: tmpDir.path,
                 stateKey: buf.baseAddress!,

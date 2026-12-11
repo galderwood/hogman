@@ -119,9 +119,6 @@ data class PenLockPendingDevice(
     val nodePubKeyHex: String = "",
     val nodeKeyText: String = "",
     val tkaStateIdHex: String = "",
-    val sasDisplay: String = "",
-    val sasNumeric: String = "",
-    val sasWords: String = "",
 )
 
 data class PenLockApproveResponse(
@@ -146,9 +143,6 @@ data class PenLockPendingSite(
     val tkaStateIdHex: String = "",
     val nextSiteSeq: Long = 0L,
     val isOwnerSigner: Boolean = false,
-    val sasDisplay: String = "",
-    val sasNumeric: String = "",
-    val sasWords: String = "",
 )
 
 data class PenLockApproveSiteResponse(
@@ -380,9 +374,6 @@ object HogmanModels {
                 nodePubKeyHex = obj.str("node_pubkey_hex"),
                 nodeKeyText = obj.str("node_key_text"),
                 tkaStateIdHex = obj.str("tka_state_id_hex"),
-                sasDisplay = obj.str("sas"),
-                sasNumeric = obj.str("sas_numeric"),
-                sasWords = obj.str("sas_words"),
             )
         }
 
@@ -413,9 +404,6 @@ object HogmanModels {
                 tkaStateIdHex = obj.str("tka_state_id_hex"),
                 nextSiteSeq = obj.optLong("next_site_seq", 0L),
                 isOwnerSigner = obj.optBoolean("is_owner_signer", false),
-                sasDisplay = obj.str("sas"),
-                sasNumeric = obj.str("sas_numeric"),
-                sasWords = obj.str("sas_words"),
             )
         }
 

@@ -1,5 +1,8 @@
 package network.hogman.mobile.core
 
+import network.hogman.mobile.ui.formatFullKey
+import network.hogman.mobile.ui.removeKeyConfirmationText
+import network.hogman.mobile.ui.reviveKeyDisplay
 import network.hogman.mobile.vpn.TunnelStateStore
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -278,7 +281,10 @@ class HogmanModelsTest {
                 "kind": "personal",
                 "node_pubkey_hex": "${"aa".repeat(32)}",
                 "node_key_text": "nodekey:${"aa".repeat(32)}",
-                "tka_state_id_hex": "${"bb".repeat(8)}"
+                "tka_state_id_hex": "${"bb".repeat(8)}",
+                "sas": "999-888 (never expose)",
+                "sas_numeric": "999-888",
+                "sas_words": "never expose"
               }
             }
         """.trimIndent()
@@ -287,7 +293,9 @@ class HogmanModelsTest {
         assertEquals("alice", dev.handle)
         assertTrue(dev.knownMember)
         assertEquals("personal", dev.kind)
-        assertEquals("", dev.sasNumeric)
+        // Hardening: PenLockPendingDevice must never expose SAS fields that could pre-fill expected_sas.
+        val devFieldNames = PenLockPendingDevice::class.java.declaredFields.map { it.name.lowercase() }
+        assertTrue(devFieldNames.none { it.contains("sas") })
 
         val approveRespJson = """
             {
@@ -321,7 +329,10 @@ class HogmanModelsTest {
                 "node_key_text": "nodekey:${"cc".repeat(32)}",
                 "tka_state_id_hex": "${"dd".repeat(8)}",
                 "next_site_seq": 4,
-                "is_owner_signer": true
+                "is_owner_signer": true,
+                "sas": "777-666 (never expose)",
+                "sas_numeric": "777-666",
+                "sas_words": "never expose"
               }
             }
         """.trimIndent()
@@ -329,6 +340,8 @@ class HogmanModelsTest {
         assertEquals("notes.bobo.pens.example.com", site.fqdn)
         assertEquals(4L, site.nextSiteSeq)
         assertTrue(site.isOwnerSigner)
+        val siteFieldNames = PenLockPendingSite::class.java.declaredFields.map { it.name.lowercase() }
+        assertTrue(siteFieldNames.none { it.contains("sas") })
 
         val approveSiteJson = """
             {
@@ -651,6 +664,46 @@ class HogmanModelsTest {
         // Cleanup shared singleton state.
         TunnelStateStore.setError(null)
         TunnelStateStore.updateStatus(TunnelStatus.Disconnected)
+    }
+
+    @Test
+    fun fullKeyDisplayHelpersPreserve100PercentOfCharactersWithZeroTruncation() {
+        val hex64 = "0123456789abcdef1032547698badcfe00112233445566778899aabbccddeeff"
+        val nodeKey = "nodekey:$hex64"
+        val memberUid = "01960000-0000-7000-8000-000000000001"
+
+        val formattedHex = formatFullKey(hex64)
+        assertFalse(formattedHex.contains("…"))
+        assertFalse(formattedHex.contains("..."))
+        assertEquals(hex64, formattedHex.replace(" ", ""))
+        assertEquals(16, formattedHex.split(" ").size)
+        assertTrue(formattedHex.split(" ").all { it.length == 4 })
+
+        val formattedNodeKey = formatFullKey(nodeKey)
+        assertFalse(formattedNodeKey.contains("…"))
+        assertFalse(formattedNodeKey.contains("..."))
+        assertTrue(formattedNodeKey.startsWith("nodekey:"))
+        assertEquals(nodeKey, formattedNodeKey.replace(" ", ""))
+
+        val formattedUid = formatFullKey(memberUid)
+        assertFalse(formattedUid.contains("…"))
+        assertEquals(memberUid, formattedUid)
+
+        val confirmStolen = removeKeyConfirmationText(hex64, "stolen")
+        assertFalse(confirmStolen.contains("…"))
+        assertFalse(confirmStolen.contains("..."))
+        assertTrue(confirmStolen.contains(formattedHex))
+        assertTrue(confirmStolen.contains("(stolen mode)"))
+        assertTrue(confirmStolen.replace(" ", "").contains(hex64))
+
+        val revivedNode = reviveKeyDisplay(nodeKey)
+        assertFalse(revivedNode.contains("…"))
+        assertFalse(revivedNode.contains("..."))
+        assertEquals(nodeKey, revivedNode.replace(" ", ""))
+
+        val revivedHex = reviveKeyDisplay(hex64)
+        assertFalse(revivedHex.contains("…"))
+        assertEquals(hex64, revivedHex.replace(" ", ""))
     }
 
     @Test

@@ -259,16 +259,34 @@ internal fun PenLockApprovalDialog(
                                     )
                                 }
                                 Text(
-                                    text = "Key: ${shortNodeKey(dev.nodeKeyText.ifBlank { dev.nodePubKeyHex })}",
+                                    text = "Node key: ${formatFullKey(dev.nodeKeyText.ifBlank { dev.nodePubKeyHex })}",
                                     color = HogmanColors.InkMuted,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontFamily = FontFamily.Monospace,
+                                    softWrap = true,
                                 )
-                                if (dev.memberUid.isBlank()) {
+                                if (dev.memberUid.isNotBlank()) {
+                                    Text(
+                                        text = "Member UID: ${formatFullKey(dev.memberUid)}",
+                                        color = HogmanColors.InkMuted,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        softWrap = true,
+                                    )
+                                } else {
                                     Text(
                                         text = "Member UID was not returned by server lookup. Ensure the device finished registering before approving.",
                                         color = HogmanColors.Accent,
                                         style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                                if (dev.tkaStateIdHex.isNotBlank()) {
+                                    Text(
+                                        text = "TKA State ID: ${formatFullKey(dev.tkaStateIdHex)}",
+                                        color = HogmanColors.InkMuted,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        softWrap = true,
                                     )
                                 }
                             }
@@ -400,11 +418,30 @@ internal fun PenLockApprovalDialog(
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                                 Text(
-                                    text = "Key: ${shortNodeKey(site.nodeKeyText.ifBlank { site.nodePubKeyHex })}",
+                                    text = "Node key: ${formatFullKey(site.nodeKeyText.ifBlank { site.nodePubKeyHex })}",
                                     color = HogmanColors.InkMuted,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontFamily = FontFamily.Monospace,
+                                    softWrap = true,
                                 )
+                                if (site.memberUid.isNotBlank()) {
+                                    Text(
+                                        text = "Member UID: ${formatFullKey(site.memberUid)}",
+                                        color = HogmanColors.InkMuted,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        softWrap = true,
+                                    )
+                                }
+                                if (site.tkaStateIdHex.isNotBlank()) {
+                                    Text(
+                                        text = "TKA State ID: ${formatFullKey(site.tkaStateIdHex)}",
+                                        color = HogmanColors.InkMuted,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        softWrap = true,
+                                    )
+                                }
                                 PenLockBadge(
                                     text = if (site.isOwnerSigner) "Owner authority" else "Delegated member",
                                     tint = if (site.isOwnerSigner) HogmanColors.Accent else HogmanColors.Ok,
@@ -459,6 +496,8 @@ internal fun PenLockApprovalDialog(
                             text = msg,
                             color = HogmanColors.Ok,
                             style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            softWrap = true,
                             modifier = Modifier.padding(10.dp),
                         )
                     }
@@ -519,7 +558,12 @@ internal fun PenLockApprovalDialog(
                                 is ApiResult.Ok -> {
                                     deviceExpectedSas = ""
                                     pendingDevice = null
-                                    successMsg = "Approved ${res.data.deviceName.ifBlank { res.data.target }} (@${res.data.handle}, ${res.data.kind})."
+                                    val headSuffix = if (res.data.tkaHead.isNotBlank()) {
+                                        "\nTKA Head: ${formatFullKey(res.data.tkaHead)}"
+                                    } else {
+                                        ""
+                                    }
+                                    successMsg = "Approved ${res.data.deviceName.ifBlank { res.data.target }} (@${res.data.handle}, ${res.data.kind}).$headSuffix"
                                     onApproved()
                                 }
 
@@ -577,7 +621,12 @@ internal fun PenLockApprovalDialog(
                                 is ApiResult.Ok -> {
                                     siteExpectedSas = ""
                                     pendingSite = null
-                                    successMsg = "Approved site ${res.data.fqdn} (seq #${res.data.siteSeq})."
+                                    val headSuffix = if (res.data.tkaHead.isNotBlank()) {
+                                        "\nTKA Head: ${formatFullKey(res.data.tkaHead)}"
+                                    } else {
+                                        ""
+                                    }
+                                    successMsg = "Approved site ${res.data.fqdn} (seq #${res.data.siteSeq}).$headSuffix"
                                     onApproved()
                                 }
 

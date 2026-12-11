@@ -59,10 +59,52 @@ enum PenLockFormatting {
         return nil
     }
 
-    static func shortKey(_ raw: String) -> String {
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard s.count > 24 else { return s }
-        return "\(s.prefix(14))…\(s.suffix(8))"
+    /// Formats a security identifier (hex key/hash, `nodekey:<hex>`, `tlpub:<hex>`,
+    /// or UUID) without any truncation or ellipsis, grouping contiguous hex payloads
+    /// into space-separated 4-character blocks so every bit wraps cleanly across lines.
+    static func groupedFullKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        if let colonIdx = trimmed.firstIndex(of: ":") {
+            let prefix = String(trimmed[...colonIdx])
+            let body = String(trimmed[trimmed.index(after: colonIdx)...])
+            if !body.isEmpty, body.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+                return "\(prefix) \(groupFour(body))"
+            }
+            return trimmed
+        }
+
+        if trimmed.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+            return groupFour(trimmed)
+        }
+
+        return trimmed
+    }
+
+    static func removeKeyConfirmationText(keyID: String, reason: String) -> String {
+        let mode = reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let displayKey = groupedFullKey(keyID)
+        return "I confirm permanent removal of key \(displayKey) (\(mode) mode)"
+    }
+
+    static func reviveTargetDisplayKey(_ raw: String) -> String {
+        groupedFullKey(raw)
+    }
+
+    private static func groupFour(_ s: String) -> String {
+        guard s.count > 4 else { return s }
+        var out = ""
+        out.reserveCapacity(s.count + s.count / 4)
+        var i = 0
+        for ch in s {
+            if i > 0 && i % 4 == 0 {
+                out.append(" ")
+            }
+            out.append(ch)
+            i += 1
+        }
+        return out
     }
 
     static func formatUnix(_ unix: Int64) -> String {
@@ -72,6 +114,27 @@ enum PenLockFormatting {
         fmt.dateStyle = .medium
         fmt.timeStyle = .short
         return fmt.string(from: date)
+    }
+}
+
+struct FullKeyBlock: View {
+    let title: String
+    let value: String
+    var color: Color = HogmanPalette.muted
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption)
+                .foregroundColor(HogmanPalette.muted)
+            Text(PenLockFormatting.groupedFullKey(value))
+                .font(.caption.monospaced())
+                .foregroundColor(color)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        .padding(.vertical, 2)
     }
 }
 

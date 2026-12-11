@@ -101,19 +101,3 @@ internal fun formatUnixDate(unixSeconds: Long): String {
         unixSeconds.toString()
     }
 }
-
-internal fun shortHex(value: String, head: Int = 8, tail: Int = 6): String {
-    val clean = value.trim()
-    if (clean.length <= head + tail + 3) return clean
-    return "${clean.take(head)}…${clean.takeLast(tail)}"
-}
-
-internal fun shortNodeKey(nodeKeyText: String): String {
-    val clean = nodeKeyText.trim()
-    if (clean.isEmpty()) return "—"
-    return if (clean.startsWith("nodekey:")) {
-        "nodekey:${shortHex(clean.removePrefix("nodekey:"), head = 8, tail = 6)}"
-    } else {
-        shortHex(clean, head = 8, tail = 6)
-    }
-}

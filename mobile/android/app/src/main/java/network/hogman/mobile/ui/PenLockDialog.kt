@@ -269,12 +269,15 @@ internal fun PenLockDialog(
                             st.earliestExpiryUnix - nowUnix <= PEN_LOCK_EXPIRY_WARN_SECONDS -> HogmanColors.Accent
                             else -> HogmanColors.InkMuted
                         }
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             if (st.genesisAumHash.isNotBlank()) {
-                                MetadataLine("Genesis AUM", shortHex(st.genesisAumHash))
+                                FullKeyMetadataBlock("Genesis AUM", st.genesisAumHash)
                             }
                             if (st.tkaHead.isNotBlank()) {
-                                MetadataLine("TKA Head", shortHex(st.tkaHead))
+                                FullKeyMetadataBlock("TKA Head", st.tkaHead)
+                            }
+                            if (st.nodePubKeyHex.isNotBlank()) {
+                                FullKeyMetadataBlock("Node pubkey", st.nodePubKeyHex)
                             }
                             if (st.lastSyncedUnix > 0L) {
                                 MetadataLine("Last synced", formatUnixDate(st.lastSyncedUnix))
@@ -347,23 +350,17 @@ internal fun PenLockDialog(
                                     border = BorderStroke(1.dp, HogmanColors.Border),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Row(
+                                    Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .padding(horizontal = 10.dp, vertical = 8.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically,
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
                                     ) {
-                                        Column(
-                                            modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            Text(
-                                                text = shortHex(keyInfo.keyId, head = 10, tail = 8),
-                                                color = HogmanColors.Ink,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                fontFamily = FontFamily.Monospace,
-                                            )
                                             val detail = buildList {
                                                 if (keyInfo.label.isNotBlank()) add(keyInfo.label)
                                                 add("votes: ${keyInfo.votes}")
@@ -373,16 +370,23 @@ internal fun PenLockDialog(
                                                 color = HogmanColors.InkMuted,
                                                 style = MaterialTheme.typography.labelSmall,
                                             )
-                                        }
-                                        if (keyInfo.thisDevice) {
-                                            PenLockBadge(text = "This device", tint = HogmanColors.Accent)
-                                        } else if (st.isOwnerSigner && isConnectedToZone && !st.tampered) {
-                                            TextButton(
-                                                onClick = { onOpenRemoveKey(keyInfo.keyId) },
-                                            ) {
-                                                Text("Remove key", color = HogmanColors.Danger)
+                                            if (keyInfo.thisDevice) {
+                                                PenLockBadge(text = "This device", tint = HogmanColors.Accent)
+                                            } else if (st.isOwnerSigner && isConnectedToZone && !st.tampered) {
+                                                TextButton(
+                                                    onClick = { onOpenRemoveKey(keyInfo.keyId) },
+                                                ) {
+                                                    Text("Remove key", color = HogmanColors.Danger)
+                                                }
                                             }
                                         }
+                                        Text(
+                                            text = formatFullKey(keyInfo.keyId),
+                                            color = HogmanColors.Ink,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            softWrap = true,
+                                        )
                                     }
                                 }
                             }
@@ -542,6 +546,30 @@ internal fun PenLockDialog(
             }
         },
     )
+}
+
+@Composable
+private fun FullKeyMetadataBlock(
+    label: String,
+    value: String,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = label,
+            color = HogmanColors.InkMuted,
+            style = MaterialTheme.typography.labelSmall,
+        )
+        Text(
+            text = formatFullKey(value),
+            color = HogmanColors.Ink,
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = FontFamily.Monospace,
+            softWrap = true,
+        )
+    }
 }
 
 @Composable

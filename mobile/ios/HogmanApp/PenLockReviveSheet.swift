@@ -61,11 +61,7 @@ struct PenLockReviveSheet: View {
                             LabeledContent("Re-signed sites", value: "\(res.resignedSites)")
                             LabeledContent("New expiry", value: PenLockFormatting.formatUnix(res.newExpiresAtUnix))
                             if !res.tkaHead.isEmpty {
-                                LabeledContent("TKA head") {
-                                    Text(PenLockFormatting.shortKey(res.tkaHead))
-                                        .font(.caption.monospaced())
-                                        .foregroundColor(HogmanPalette.muted)
-                                }
+                                FullKeyBlock(title: "TKA head", value: res.tkaHead)
                             }
                         }
                     }
@@ -78,20 +74,24 @@ struct PenLockReviveSheet: View {
                                     .foregroundColor(HogmanPalette.muted)
                             } else {
                                 ForEach(plan.members) { member in
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 2) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
                                             Text("@\(member.handle)")
                                                 .font(.subheadline.bold())
                                                 .foregroundColor(HogmanPalette.ink)
-                                            Text(PenLockFormatting.shortKey(member.memberID))
-                                                .font(.caption2.monospaced())
-                                                .foregroundColor(HogmanPalette.muted)
+                                            Spacer()
+                                            Text(member.role)
+                                                .font(.caption.bold())
+                                                .foregroundColor(HogmanPalette.accent)
                                         }
-                                        Spacer()
-                                        Text(member.role)
-                                            .font(.caption.bold())
-                                            .foregroundColor(HogmanPalette.accent)
+                                        Text(PenLockFormatting.reviveTargetDisplayKey(member.memberID))
+                                            .font(.caption.monospaced())
+                                            .foregroundColor(HogmanPalette.muted)
+                                            .multilineTextAlignment(.leading)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .textSelection(.enabled)
                                     }
+                                    .padding(.vertical, 2)
                                 }
                             }
                         }
@@ -113,9 +113,15 @@ struct PenLockReviveSheet: View {
                                                 .font(.caption)
                                                 .foregroundColor(HogmanPalette.muted)
                                         }
-                                        Text("@\(device.handle) · \(PenLockFormatting.shortKey(device.nodeKey))")
-                                            .font(.caption2.monospaced())
+                                        Text("@\(device.handle)")
+                                            .font(.caption)
                                             .foregroundColor(HogmanPalette.muted)
+                                        Text(PenLockFormatting.reviveTargetDisplayKey(device.nodeKey))
+                                            .font(.caption.monospaced())
+                                            .foregroundColor(HogmanPalette.muted)
+                                            .multilineTextAlignment(.leading)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .textSelection(.enabled)
                                         Text("Previous expiry: \(PenLockFormatting.formatUnix(device.expiredAtUnix))")
                                             .font(.caption2)
                                             .foregroundColor(HogmanPalette.accent)
@@ -136,9 +142,15 @@ struct PenLockReviveSheet: View {
                                         Text(site.fqdn)
                                             .font(.subheadline.monospaced().bold())
                                             .foregroundColor(HogmanPalette.ink)
-                                        Text("@\(site.handle) · \(PenLockFormatting.shortKey(site.nodeKey))")
-                                            .font(.caption2.monospaced())
+                                        Text("@\(site.handle)")
+                                            .font(.caption)
                                             .foregroundColor(HogmanPalette.muted)
+                                        Text(PenLockFormatting.reviveTargetDisplayKey(site.nodeKey))
+                                            .font(.caption.monospaced())
+                                            .foregroundColor(HogmanPalette.muted)
+                                            .multilineTextAlignment(.leading)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .textSelection(.enabled)
                                         Text("Previous expiry: \(PenLockFormatting.formatUnix(site.expiredAtUnix))")
                                             .font(.caption2)
                                             .foregroundColor(HogmanPalette.accent)

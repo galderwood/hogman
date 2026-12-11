@@ -122,17 +122,9 @@ struct PenLockApprovalSheet: View {
                         .font(.caption.bold())
                         .foregroundColor(pending.knownMember ? HogmanPalette.ok : HogmanPalette.accent)
                 }
-                LabeledContent("Node key") {
-                    Text(PenLockFormatting.shortKey(pending.nodeKeyText))
-                        .font(.caption.monospaced())
-                        .foregroundColor(HogmanPalette.muted)
-                }
+                FullKeyBlock(title: "Node key", value: pending.nodeKeyText)
                 if !pending.memberUID.isEmpty {
-                    LabeledContent("Member UID") {
-                        Text(PenLockFormatting.shortKey(pending.memberUID))
-                            .font(.caption.monospaced())
-                            .foregroundColor(HogmanPalette.muted)
-                    }
+                    FullKeyBlock(title: "Member UID", value: pending.memberUID)
                 } else {
                     TextField("Confirmed member UUIDv7", text: $manualMemberUID)
                         .textInputAutocapitalization(.never)
@@ -182,11 +174,7 @@ struct PenLockApprovalSheet: View {
                         .foregroundColor(HogmanPalette.ok)
                 }
                 if !res.tkaHead.isEmpty {
-                    LabeledContent("TKA head") {
-                        Text(PenLockFormatting.shortKey(res.tkaHead))
-                            .font(.caption.monospaced())
-                            .foregroundColor(HogmanPalette.muted)
-                    }
+                    FullKeyBlock(title: "TKA head", value: res.tkaHead)
                 }
             }
         }
@@ -230,11 +218,7 @@ struct PenLockApprovalSheet: View {
                 }
                 LabeledContent("Server device", value: pending.deviceName.isEmpty ? "—" : pending.deviceName)
                 LabeledContent("Member handle", value: pending.handle.isEmpty ? "—" : "@\(pending.handle)")
-                LabeledContent("Node key") {
-                    Text(PenLockFormatting.shortKey(pending.nodeKeyText))
-                        .font(.caption.monospaced())
-                        .foregroundColor(HogmanPalette.muted)
-                }
+                FullKeyBlock(title: "Node key", value: pending.nodeKeyText)
                 LabeledContent("Next site seq", value: "#\(pending.nextSiteSeq)")
                 LabeledContent("Signer mode", value: pending.isOwnerSigner ? "Owner signer" : "Delegated member signer")
                 if pending.isOwnerSigner {
@@ -283,11 +267,7 @@ struct PenLockApprovalSheet: View {
                         .foregroundColor(HogmanPalette.ok)
                 }
                 if !res.tkaHead.isEmpty {
-                    LabeledContent("TKA head") {
-                        Text(PenLockFormatting.shortKey(res.tkaHead))
-                            .font(.caption.monospaced())
-                            .foregroundColor(HogmanPalette.muted)
-                    }
+                    FullKeyBlock(title: "TKA head", value: res.tkaHead)
                 }
             }
         }

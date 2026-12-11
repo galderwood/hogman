@@ -58,11 +58,7 @@ struct PenLockRemoveKeySheet: View {
 
                     if let res = result {
                         Section("Authority Key Removed") {
-                            LabeledContent("Key ID") {
-                                Text(PenLockFormatting.shortKey(res.keyID))
-                                    .font(.caption.monospaced())
-                                    .foregroundColor(HogmanPalette.ink)
-                            }
+                            FullKeyBlock(title: "Key ID", value: res.keyID, color: HogmanPalette.ink)
                             LabeledContent("Mode", value: res.reason)
                             LabeledContent("Carried revocations", value: "\(res.carriedForwardCount)")
                             if res.reason == "routine" {
@@ -76,11 +72,7 @@ struct PenLockRemoveKeySheet: View {
                             }
                             LabeledContent("Direct server push", value: "\(res.directPushSucceeded)/\(res.directPushAttempted)")
                             if !res.tkaHead.isEmpty {
-                                LabeledContent("TKA head") {
-                                    Text(PenLockFormatting.shortKey(res.tkaHead))
-                                        .font(.caption.monospaced())
-                                        .foregroundColor(HogmanPalette.muted)
-                                }
+                                FullKeyBlock(title: "TKA head", value: res.tkaHead)
                             }
                         }
                     }
@@ -88,18 +80,9 @@ struct PenLockRemoveKeySheet: View {
                     if let plan, result == nil {
                         Section("Target Authority Key") {
                             LabeledContent("Pen", value: plan.penZone)
-                            LabeledContent("Key ID") {
-                                Text(PenLockFormatting.shortKey(plan.keyID))
-                                    .font(.caption.monospaced())
-                                    .foregroundColor(HogmanPalette.ink)
-                                    .textSelection(.enabled)
-                            }
+                            FullKeyBlock(title: "Key ID", value: plan.keyID, color: HogmanPalette.ink)
                             if !plan.nodePubKeyHex.isEmpty {
-                                LabeledContent("Detected node key") {
-                                    Text(PenLockFormatting.shortKey(plan.nodePubKeyHex))
-                                        .font(.caption.monospaced())
-                                        .foregroundColor(HogmanPalette.muted)
-                                }
+                                FullKeyBlock(title: "Detected node key", value: plan.nodePubKeyHex)
                             }
                         }
 
@@ -191,10 +174,17 @@ struct PenLockRemoveKeySheet: View {
                         }
 
                         Section {
-                            Toggle(
-                                "I confirm permanently removing authority key \(PenLockFormatting.shortKey(plan.keyID)) in \(reason == .stolen ? "stolen" : "routine") mode.",
-                                isOn: $confirmed
-                            )
+                            Toggle(isOn: $confirmed) {
+                                Text(
+                                    PenLockFormatting.removeKeyConfirmationText(
+                                        keyID: plan.keyID,
+                                        reason: reason.rawValue
+                                    )
+                                )
+                                .font(.caption.monospaced())
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                            }
                             .disabled(submitting)
 
                             Button(role: .destructive) {
@@ -282,6 +272,15 @@ struct PenLockRemoveKeySheet: View {
                 Text(PenLockFormatting.formatUnix(entry.issuedAtUnix))
                     .font(.caption2)
                     .foregroundColor(HogmanPalette.muted)
+            }
+
+            if !entry.entryHashHex.isEmpty {
+                Text(PenLockFormatting.groupedFullKey(entry.entryHashHex))
+                    .font(.caption.monospaced())
+                    .foregroundColor(HogmanPalette.muted)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
 
             ForEach(Array(entry.targets.enumerated()), id: \.offset) { _, target in

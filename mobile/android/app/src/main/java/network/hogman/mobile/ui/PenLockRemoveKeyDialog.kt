@@ -95,13 +95,21 @@ internal fun PenLockRemoveKeyDialog(
         containerColor = HogmanColors.Surface,
         title = {
             SecureDialogWindow()
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Remove authority key", color = HogmanColors.Danger)
                 Text(
-                    text = "$zone · ${shortHex(keyId, head = 10, tail = 8)}",
+                    text = zone,
                     color = HogmanColors.InkMuted,
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
+                    softWrap = true,
+                )
+                Text(
+                    text = formatFullKey(keyId),
+                    color = HogmanColors.Ink,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    softWrap = true,
                 )
             }
         },
@@ -280,7 +288,7 @@ internal fun PenLockRemoveKeyDialog(
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Text(
-                                                text = "Seq #${entry.seq} · ${shortHex(entry.entryHashHex, head = 6, tail = 4)}",
+                                                text = "Seq #${entry.seq}",
                                                 color = HogmanColors.Ink,
                                                 style = MaterialTheme.typography.labelMedium,
                                                 fontFamily = FontFamily.Monospace,
@@ -292,6 +300,13 @@ internal fun PenLockRemoveKeyDialog(
                                                 )
                                             }
                                         }
+                                        Text(
+                                            text = formatFullKey(entry.entryHashHex),
+                                            color = HogmanColors.Ink,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            softWrap = true,
+                                        )
                                         Text(
                                             text = formatUnixDate(entry.issuedAtUnix),
                                             color = HogmanColors.InkMuted,
@@ -313,12 +328,20 @@ internal fun PenLockRemoveKeyDialog(
                     if (reason == "stolen" && result == null) {
                         HorizontalDivider(color = HogmanColors.Border)
                         if (p.nodePubKeyHex.isNotBlank()) {
-                            Text(
-                                text = "Auto-detected device key: ${shortHex(p.nodePubKeyHex, head = 10, tail = 8)}",
-                                color = HogmanColors.InkMuted,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Auto-detected device key:",
+                                    color = HogmanColors.InkMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                                Text(
+                                    text = formatFullKey(p.nodePubKeyHex),
+                                    color = HogmanColors.Ink,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    softWrap = true,
+                                )
+                            }
                         }
                         OutlinedTextField(
                             value = targetNodePubKeyHex,
@@ -346,9 +369,11 @@ internal fun PenLockRemoveKeyDialog(
                                 enabled = !submitting,
                             )
                             Text(
-                                text = "I confirm permanent removal of key ${shortHex(keyId)} ($reason mode).",
+                                text = removeKeyConfirmationText(keyId, reason),
                                 color = HogmanColors.Ink,
                                 style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                softWrap = true,
                             )
                         }
                     }
@@ -394,6 +419,15 @@ internal fun PenLockRemoveKeyDialog(
                                     text = "Server revlog push: ${res.directPushSucceeded}/${res.directPushAttempted} succeeded",
                                     color = HogmanColors.InkMuted,
                                     style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            if (res.tkaHead.isNotBlank()) {
+                                Text(
+                                    text = "TKA Head: ${formatFullKey(res.tkaHead)}",
+                                    color = HogmanColors.InkMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    softWrap = true,
                                 )
                             }
                         }

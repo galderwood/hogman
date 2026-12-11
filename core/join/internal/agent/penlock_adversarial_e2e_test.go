@@ -2793,10 +2793,18 @@ func TestAdversarialPendingPenLockJoinAndNonURLInviteTokens(t *testing.T) {
 		}
 		assertStrictNonURLToken(t, "invite", invResp.Token, genHash, true)
 
-		// 2. Real POST /pen-lock/relink IPC -> strictly non-URL token!
-		var relResp agent.PenLockRelinkResp
-		if err := agent.CallPenLockRPC(ctx, ownerDir, ownerCfg, http.MethodPost, "/pen-lock/relink", agent.PenLockHandleReq{
+		// 2. Real POST /pen-lock/plan-relink + POST /pen-lock/relink IPC -> strictly non-URL token!
+		var carolPlan agent.PenLockRelinkPlanDTO
+		if err := agent.CallPenLockRPC(ctx, ownerDir, ownerCfg, http.MethodPost, "/pen-lock/plan-relink", agent.PenLockHandleReq{
 			Handle: "carol",
+		}, &carolPlan); err != nil {
+			t.Fatalf("CallPenLockRPC(/pen-lock/plan-relink): %v", err)
+		}
+		var relResp agent.PenLockRelinkResp
+		if err := agent.CallPenLockRPC(ctx, ownerDir, ownerCfg, http.MethodPost, "/pen-lock/relink", agent.PenLockRelinkReq{
+			Handle:                         "carol",
+			Confirmed:                      true,
+			ConfirmedRevocationTargetsHash: carolPlan.RevocationTargetsHash,
 		}, &relResp); err != nil {
 			t.Fatalf("CallPenLockRPC(/pen-lock/relink): %v", err)
 		}
@@ -5259,9 +5267,29 @@ func TestAdversarialDemoteRelinkAndSASApprovalIPC(t *testing.T) {
 		}
 		httpsCtrl.mu.Unlock()
 
-		var relResp agent.PenLockRelinkResp
-		if err := agent.CallPenLockRPC(ctx, ownerDir, ownerCfg, http.MethodPost, "/pen-lock/relink", agent.PenLockHandleReq{
+		var bobPlan agent.PenLockRelinkPlanDTO
+		if err := agent.CallPenLockRPC(ctx, ownerDir, ownerCfg, http.MethodPost, "/pen-lock/plan-relink", agent.PenLockHandleReq{
 			Handle: "bob",
+		}, &bobPlan); err != nil {
+			t.Fatalf("POST /pen-lock/plan-relink bob: %v", err)
+		}
+		if len(bobPlan.Servers) != 1 || bobPlan.Servers[0].NodePubKeyHex != hex.EncodeToString(bobSrvPub[:]) || bobPlan.Servers[0].SASNumeric == "" || len(bobPlan.Sites) != 1 || bobPlan.Sites[0].FQDN != "app.bob."+zone {
+			t.Fatalf("unexpected plan-relink for bob: %+v", bobPlan)
+		}
+		var relResp agent.PenLockRelinkResp
+		if err := agent.CallPenLockRPC(ctx, ownerDir, ownerCfg, http.MethodPost, "/pen-lock/relink", agent.PenLockRelinkReq{
+			Handle:    "bob",
+			Confirmed: true,
+			ConfirmedServers: []agent.PenLockRelinkConfirmedServer{{
+				NodePubKeyHex: bobPlan.Servers[0].NodePubKeyHex,
+				VerifiedSAS:   bobPlan.Servers[0].SASNumeric,
+			}},
+			ConfirmedSites: []agent.PenLockRelinkConfirmedSite{{
+				FQDN:                bobPlan.Sites[0].FQDN,
+				ServerNodePubKeyHex: bobPlan.Sites[0].ServerNodePubKeyHex,
+				NextSiteSeq:         bobPlan.Sites[0].NextSiteSeq,
+			}},
+			ConfirmedRevocationTargetsHash: bobPlan.RevocationTargetsHash,
 		}, &relResp); err != nil {
 			t.Fatalf("POST /pen-lock/relink bob: %v", err)
 		}
@@ -5529,7 +5557,7 @@ func TestAdversarialDemoteRelinkAndSASApprovalIPC(t *testing.T) {
 			ExpectedSAS:        legitSiteSAS.Numeric,
 			MemberUID:          ownerUID,
 			DeviceLabel:        "headless-media",
-			EnsureServerDevice: true,
+			EnsureServerDevice: false,
 		}, nil); err == nil {
 			t.Fatal("site-attest with swapped server node_pubkey unexpectedly succeeded")
 		}
@@ -5589,7 +5617,7 @@ func TestAdversarialDemoteRelinkAndSASApprovalIPC(t *testing.T) {
 			ExpectedSAS:        legitSiteSAS.Numeric,
 			MemberUID:          ownerUID,
 			DeviceLabel:        "headless-media",
-			EnsureServerDevice: true,
+			EnsureServerDevice: false,
 		}, &saResp); err != nil {
 			t.Fatalf("valid POST /pen-lock/site-attest with matching Site SAS: %v", err)
 		}

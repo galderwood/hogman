@@ -108,6 +108,7 @@ func Run(dir string) error {
 	defer a.closeMesh()
 	a.Dir = dir
 	a.ConfigBase = filepath.Dir(dir)
+	a.SharesBase = state.SharesBase()
 	a.StatusToken = statusTok
 	a.PenLock = penLockMgr
 	a.PenLockMgr = penLockMgr

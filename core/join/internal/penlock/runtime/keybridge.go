@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -30,14 +32,19 @@ const (
 	// DefaultLockLogLimit matches upstream tka's maxScanIterations ceiling.
 	DefaultLockLogLimit = 2000
 
-	genesisReadyTimeout      = 10 * time.Second
-	genesisReadyPollInterval = 25 * time.Millisecond
+	genesisReadyTimeout         = 10 * time.Second
+	genesisReadyPollInterval    = 25 * time.Millisecond
+	maxTailscaledStateReadBytes = 2 << 20
 )
 
 var (
 	// ErrNetworkLockKeyNotFound indicates no non-zero Persist.NetworkLockKey was
 	// found in the active profile of an ipn.StateStore.
 	ErrNetworkLockKeyNotFound = errors.New("penlock/runtime: network lock key not found in state store")
+
+	// ErrNodePublicKeyNotFound indicates no non-zero Persist.PrivateNodeKey was
+	// found in the active profile of a tailscaled.state file.
+	ErrNodePublicKeyNotFound = errors.New("penlock/runtime: node public key not found in state store")
 
 	// ErrGenesisPreInitialized indicates the control server reported Tailnet Lock
 	// as already enabled prior to first-owner genesis initialization.
@@ -137,6 +144,118 @@ type prefsNetworkLockEnvelope struct {
 	Config *struct {
 		NetworkLockKey key.TLPrivate `json:"NetworkLockKey"`
 	} `json:"Config"`
+}
+
+type prefsNodeKeyEnvelope struct {
+	Config *struct {
+		PrivateNodeKey key.NodePrivate `json:"PrivateNodeKey"`
+	} `json:"Config"`
+}
+
+type readOnlyMapStateStore map[ipn.StateKey][]byte
+
+func (m readOnlyMapStateStore) ReadState(id ipn.StateKey) ([]byte, error) {
+	bs, ok := m[id]
+	if !ok {
+		return nil, ipn.ErrStateNotExist
+	}
+	return bs, nil
+}
+
+func (m readOnlyMapStateStore) WriteState(ipn.StateKey, []byte) error {
+	return errors.New("penlock/runtime: read-only state store")
+}
+
+// ReadNodePublicKeyFromTailscaledStateReader strictly reads tailscaled.state
+// JSON from r (capped at 2 MiB), resolves the active Tailscale profile in
+// memory without opening a live store handle, extracts Config.PrivateNodeKey,
+// computes its NodePublic key, and zeroizes all raw state/profile/private-key
+// buffers before returning.
+func ReadNodePublicKeyFromTailscaledStateReader(r io.Reader) (key.NodePublic, [penlock.PubKeySize]byte, error) {
+	var zero [penlock.PubKeySize]byte
+	if r == nil {
+		return key.NodePublic{}, zero, errors.New("penlock/runtime: nil tailscaled state reader")
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, maxTailscaledStateReadBytes+1))
+	defer clear(raw)
+	if err != nil {
+		return key.NodePublic{}, zero, err
+	}
+	if len(raw) > maxTailscaledStateReadBytes {
+		return key.NodePublic{}, zero, fmt.Errorf("penlock/runtime: tailscaled state file exceeds %d bytes", maxTailscaledStateReadBytes)
+	}
+
+	var entries map[ipn.StateKey][]byte
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return key.NodePublic{}, zero, fmt.Errorf("penlock/runtime: unmarshal tailscaled state JSON: %w", err)
+	}
+	defer func() {
+		for k, v := range entries {
+			clear(v)
+			delete(entries, k)
+		}
+	}()
+
+	_, prefsBytes, err := resolveActiveProfileStateKey(readOnlyMapStateStore(entries))
+	if err != nil {
+		if errors.Is(err, ErrNetworkLockKeyNotFound) {
+			return key.NodePublic{}, zero, ErrNodePublicKeyNotFound
+		}
+		return key.NodePublic{}, zero, err
+	}
+	if len(bytes.TrimSpace(prefsBytes)) == 0 {
+		return key.NodePublic{}, zero, ErrNodePublicKeyNotFound
+	}
+	var env prefsNodeKeyEnvelope
+	if err := json.Unmarshal(prefsBytes, &env); err != nil {
+		return key.NodePublic{}, zero, fmt.Errorf("penlock/runtime: unmarshal prefs JSON: %w", err)
+	}
+	defer func() {
+		if env.Config != nil {
+			env.Config.PrivateNodeKey = key.NodePrivate{}
+		}
+	}()
+	if env.Config == nil || env.Config.PrivateNodeKey.IsZero() {
+		return key.NodePublic{}, zero, ErrNodePublicKeyNotFound
+	}
+	pub := env.Config.PrivateNodeKey.Public()
+	if pub.IsZero() {
+		return key.NodePublic{}, zero, ErrNodePublicKeyNotFound
+	}
+	return pub, penlock.NodePublicBytes(pub), nil
+}
+
+// ReadNodePublicKeyFromTailscaledStateFile strictly reads statePath in
+// read-only mode (refusing symlinks and non-regular files, capped at 2 MiB),
+// delegating to ReadNodePublicKeyFromTailscaledStateReader.
+func ReadNodePublicKeyFromTailscaledStateFile(statePath string) (key.NodePublic, [penlock.PubKeySize]byte, error) {
+	var zero [penlock.PubKeySize]byte
+	if strings.TrimSpace(statePath) == "" {
+		return key.NodePublic{}, zero, errors.New("penlock/runtime: empty tailscaled state path")
+	}
+	lfi, err := os.Lstat(statePath)
+	if err != nil {
+		return key.NodePublic{}, zero, err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		return key.NodePublic{}, zero, errors.New("penlock/runtime: refusing symlink tailscaled state file")
+	}
+	if !lfi.Mode().IsRegular() {
+		return key.NodePublic{}, zero, errors.New("penlock/runtime: refusing non-regular tailscaled state file")
+	}
+	f, err := os.Open(statePath)
+	if err != nil {
+		return key.NodePublic{}, zero, err
+	}
+	defer f.Close()
+	ffi, err := f.Stat()
+	if err != nil {
+		return key.NodePublic{}, zero, err
+	}
+	if !ffi.Mode().IsRegular() || !os.SameFile(lfi, ffi) {
+		return key.NodePublic{}, zero, errors.New("penlock/runtime: tailscaled state file changed during open")
+	}
+	return ReadNodePublicKeyFromTailscaledStateReader(f)
 }
 
 func extractNetworkLockKeyFromPrefsBytes(raw []byte) (key.TLPrivate, error) {

@@ -599,3 +599,95 @@ func TestWriteNetworkLockKeyToStateStoreOwnerOnlyACLM7(t *testing.T) {
 		t.Fatalf("tailscaled.state failed owner-only ACL check (M-7): %v", err)
 	}
 }
+
+func TestReadNodePublicKeyFromTailscaledStateFileL1(t *testing.T) {
+	t.Parallel()
+	nodePriv := key.NewNode()
+	wantPub := nodePriv.Public()
+	wantRaw := penlock.NodePublicBytes(wantPub)
+
+	prefs := ipn.NewPrefs()
+	prefs.ControlURL = "https://control.example.net"
+	prefs.Persist = &persist.Persist{
+		PrivateNodeKey: nodePriv,
+		NetworkLockKey: key.NewTLPrivate(),
+	}
+
+	t.Run("reads_active_profile_and_computes_node_public", func(t *testing.T) {
+		t.Parallel()
+		statePath := filepath.Join(t.TempDir(), "tailscaled.state")
+		fs, err := store.NewFileStore(func(string, ...any) {}, statePath)
+		if err != nil {
+			t.Fatalf("NewFileStore: %v", err)
+		}
+		if err := fs.WriteState(ipn.CurrentProfileStateKey, []byte("profile-share1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.WriteState("profile-share1", prefs.ToBytes()); err != nil {
+			t.Fatal(err)
+		}
+		gotNP, gotRaw, err := ReadNodePublicKeyFromTailscaledStateFile(statePath)
+		if err != nil {
+			t.Fatalf("ReadNodePublicKeyFromTailscaledStateFile: %v", err)
+		}
+		if gotNP != wantPub || gotRaw != wantRaw {
+			t.Fatalf("got (%v, %x), want (%v, %x)", gotNP, gotRaw, wantPub, wantRaw)
+		}
+	})
+
+	t.Run("refuses_symlink_nonregular_oversize_and_zero_key", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		realPath := filepath.Join(dir, "real.state")
+		fs, err := store.NewFileStore(func(string, ...any) {}, realPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.WriteState(ipn.ServerModeStartKey, []byte("profile-s2")); err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.WriteState("profile-s2", prefs.ToBytes()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Symlink must be refused.
+		linkPath := filepath.Join(dir, "link.state")
+		if err := os.Symlink(realPath, linkPath); err == nil {
+			if _, _, err := ReadNodePublicKeyFromTailscaledStateFile(linkPath); err == nil {
+				t.Fatal("symlink tailscaled.state MUST be refused")
+			}
+		}
+
+		// Directory must be refused.
+		if _, _, err := ReadNodePublicKeyFromTailscaledStateFile(dir); err == nil {
+			t.Fatal("directory path MUST be refused")
+		}
+
+		// Oversized (>2 MiB) state file must be refused.
+		bigPath := filepath.Join(dir, "big.state")
+		if err := os.WriteFile(bigPath, bytes.Repeat([]byte(" "), maxTailscaledStateReadBytes+16), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ReadNodePublicKeyFromTailscaledStateFile(bigPath); err == nil {
+			t.Fatal("oversized tailscaled.state MUST be refused")
+		}
+
+		// Zero PrivateNodeKey returns ErrNodePublicKeyNotFound.
+		zeroPath := filepath.Join(dir, "zero.state")
+		zfs, err := store.NewFileStore(func(string, ...any) {}, zeroPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zeroPrefs := ipn.NewPrefs()
+		zeroPrefs.Persist = &persist.Persist{NetworkLockKey: key.NewTLPrivate()}
+		if err := zfs.WriteState(ipn.CurrentProfileStateKey, []byte("profile-z")); err != nil {
+			t.Fatal(err)
+		}
+		if err := zfs.WriteState("profile-z", zeroPrefs.ToBytes()); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ReadNodePublicKeyFromTailscaledStateFile(zeroPath); !errors.Is(err, ErrNodePublicKeyNotFound) {
+			t.Fatalf("zero PrivateNodeKey: got %v, want ErrNodePublicKeyNotFound", err)
+		}
+	})
+}

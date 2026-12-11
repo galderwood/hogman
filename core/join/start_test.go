@@ -3,8 +3,12 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,6 +18,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/galderwood/hogman/core/join/internal/releasesig"
 )
 
 func TestStartShAutoUpdateAndJoinBehavior(t *testing.T) {
@@ -38,16 +44,56 @@ func TestStartShAutoUpdateAndJoinBehavior(t *testing.T) {
 	}
 	binFile := fmt.Sprintf("hogman-%s-%s", strings.TrimSpace(string(osOut)), strings.TrimSpace(string(archOut)))
 
+	// Verify core/join-page/start.sh pins the exact same production Ed25519 keyring as releasesig.
+	rawOrigStart, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("read start.sh: %v", err)
+	}
+	wantPinnedPEM := strings.TrimSpace(releasesig.PinnedReleaseEd25519PubKeysPEM)
+	pinnedDecl := "HOGMAN_RELEASE_ED25519_PUBKEYS_PEM='" + wantPinnedPEM + "'"
+	if !strings.Contains(string(rawOrigStart), pinnedDecl) {
+		t.Fatalf("core/join-page/start.sh pinned Ed25519 keyring does not match releasesig.PinnedReleaseEd25519PubKeysPEM")
+	}
+
+	// Generate an ephemeral Ed25519 test keypair and substitute ONLY the pinned
+	// keyring constant into a temp test copy of start.sh (zero runtime bypass env vars).
+	testPub, testPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testPubDER, err := x509.MarshalPKIXPublicKey(testPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testPubPEM := strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: testPubDER})))
+
 	tmp := t.TempDir()
+	testScriptPath := filepath.Join(tmp, "start-test.sh")
+	testStartSrc := strings.Replace(string(rawOrigStart), pinnedDecl, "HOGMAN_RELEASE_ED25519_PUBKEYS_PEM='"+testPubPEM+"'", 1)
+	if err := os.WriteFile(testScriptPath, []byte(testStartSrc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scriptPath = testScriptPath
+
 	fakeBinBody := "#!/bin/sh\necho \"FAKE_HOGMAN_ARGS:$*\"\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--link-stdin\" ]; then\n    IFS= read -r line || true\n    echo \"FAKE_HOGMAN_STDIN:$line\"\n  fi\ndone\n"
 	sumBytes := sha256.Sum256([]byte(fakeBinBody))
 	sumHex := hex.EncodeToString(sumBytes[:])
 	sumsBody := fmt.Sprintf("%s  %s\n", sumHex, binFile)
 
-	// Fake curl serves SHA256SUMS and binary from $FAKE_DL_DIR, logging URLs fetched.
+	// Fake curl serves SHA256SUMS, SHA256SUMS.sig, and binary from $FAKE_DL_DIR, logging URLs fetched.
 	dlDir := filepath.Join(tmp, "dl")
 	_ = os.MkdirAll(dlDir, 0o700)
-	_ = os.WriteFile(filepath.Join(dlDir, "SHA256SUMS"), []byte(sumsBody), 0o600)
+	writeSignedSums := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dlDir, "SHA256SUMS"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sig := ed25519.Sign(testPriv, []byte(body))
+		if err := os.WriteFile(filepath.Join(dlDir, "SHA256SUMS.sig"), sig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSignedSums(sumsBody)
 	_ = os.WriteFile(filepath.Join(dlDir, binFile), []byte(fakeBinBody), 0o600)
 
 	binDir := filepath.Join(tmp, "bin")
@@ -64,6 +110,11 @@ while [ $# -gt 0 ]; do
 done
 printf '%s\n' "$url" >> "$FAKE_CURL_LOG"
 case "$url" in
+  */SHA256SUMS.sig|*/hogman-SHA256SUMS.sig)
+    [ -f "$FAKE_DL_DIR/fail_pen" ] && case "$url" in *pen1.gate.example.com*) exit 22 ;; esac
+    [ -f "$FAKE_DL_DIR/missing_sig" ] && exit 22
+    cp "$FAKE_DL_DIR/SHA256SUMS.sig" "$out"
+    ;;
   */SHA256SUMS|*/hogman-SHA256SUMS)
     [ -f "$FAKE_DL_DIR/fail_pen" ] && case "$url" in *pen1.gate.example.com*) exit 22 ;; esac
     cp "$FAKE_DL_DIR/SHA256SUMS" "$out"
@@ -225,9 +276,9 @@ esac
 	}
 
 	// 8. CRLF SHA256SUMS is accepted cleanly.
-	_ = os.WriteFile(filepath.Join(dlDir, "SHA256SUMS"), []byte(strings.ReplaceAll(sumsBody, "\n", "\r\n")), 0o600)
+	writeSignedSums(strings.ReplaceAll(sumsBody, "\n", "\r\n"))
 	out, _, err = runStart(homeFresh, []string{"HOGMAN_EXPECTED_HOST=pen2.gate.example.com"}, "https://pen2.gate.example.com/join#t=crlfok")
-	_ = os.WriteFile(filepath.Join(dlDir, "SHA256SUMS"), []byte(sumsBody), 0o600)
+	writeSignedSums(sumsBody)
 	if err != nil || !strings.Contains(out, "FAKE_HOGMAN_ARGS:https://pen2.gate.example.com/join#t=crlfok") {
 		t.Fatalf("case 7 (CRLF SHA256SUMS) failed: err=%v out=%s", err, out)
 	}
@@ -461,7 +512,7 @@ sys.exit(proc.wait())
 
 		// 12a. Binary-mode asterisk + uppercase hex + CRLF + near-match noise succeeds.
 		origSums := sumsBody
-		defer func() { _ = os.WriteFile(filepath.Join(dlDir, "SHA256SUMS"), []byte(origSums), 0o600) }()
+		defer writeSignedSums(origSums)
 
 		mixedSums := fmt.Sprintf(
 			"%s  %s.bak\n%s  %s\n%s %s\n%s *%s\r\n",
@@ -470,7 +521,7 @@ sys.exit(proc.wait())
 			sumHex, binFile, // single space: ignored
 			strings.ToUpper(sumHex), binFile, // valid binary-mode uppercase CRLF
 		)
-		_ = os.WriteFile(filepath.Join(dlDir, "SHA256SUMS"), []byte(mixedSums), 0o600)
+		writeSignedSums(mixedSums)
 		out, _, err := runStart(homeFresh, []string{"HOGMAN_EXPECTED_HOST=pen2.gate.example.com"}, "t=abc123")
 		if err != nil || !strings.Contains(out, "checked: SHA-256 matches") {
 			t.Fatalf("case 12a (binary-mode uppercase CRLF SHA256SUMS) failed: err=%v out=%s", err, out)
@@ -478,10 +529,121 @@ sys.exit(proc.wait())
 
 		// 12b. Duplicate SHA256SUMS entries for the same binary fail closed.
 		dupSums := fmt.Sprintf("%s  %s\n%s  %s\n", sumHex, binFile, strings.Repeat("b", 64), binFile)
-		_ = os.WriteFile(filepath.Join(dlDir, "SHA256SUMS"), []byte(dupSums), 0o600)
+		writeSignedSums(dupSums)
 		out, _, err = runStart(homeFresh, []string{"HOGMAN_EXPECTED_HOST=pen2.gate.example.com"}, "t=abc123")
 		if err == nil || !strings.Contains(out, "more than once") {
 			t.Fatalf("case 12b (duplicate SHA256SUMS) must fail closed, err=%v out=%s", err, out)
+		}
+		writeSignedSums(origSums)
+	}
+
+	// 13. Pinned Ed25519 release signature verification fails closed on missing,
+	// tampered, wrong-key, or corrupted signatures, supports multi-key rotation,
+	// and works via the stock macOS LibreSSL/JXA fallback as well as OpenSSL 3+.
+	{
+		sigHome := filepath.Join(tmp, "home-sig")
+		_ = os.MkdirAll(sigHome, 0o700)
+
+		// 13a. Missing SHA256SUMS.sig fails closed BEFORE installing binary.
+		_ = os.WriteFile(filepath.Join(dlDir, "missing_sig"), []byte("1"), 0o600)
+		out, _, err := runStart(sigHome, []string{"HOGMAN_EXPECTED_HOST=pen2.gate.example.com"}, "t=sigmissing")
+		_ = os.Remove(filepath.Join(dlDir, "missing_sig"))
+		if err == nil || !strings.Contains(out, "missing release signature") {
+			t.Fatalf("case 13a (missing .sig) must fail closed, err=%v out=%s", err, out)
+		}
+		if _, serr := os.Stat(filepath.Join(sigHome, "hogman")); !os.IsNotExist(serr) {
+			t.Fatalf("case 13a must not install ~/hogman on missing .sig")
+		}
+
+		// 13b. Zeroed / wrong-length / flipped-bit signature fails closed.
+		validSig := ed25519.Sign(testPriv, []byte(sumsBody))
+		flippedSig := append([]byte(nil), validSig...)
+		flippedSig[10] ^= 0x01
+		_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+		wrongKeySig := ed25519.Sign(otherPriv, []byte(sumsBody))
+		for _, tc := range []struct {
+			name string
+			sig  []byte
+		}{
+			{"short_sig", validSig[:63]},
+			{"zero_sig", make([]byte, 64)},
+			{"flipped_sig", flippedSig},
+			{"wrong_key_sig", wrongKeySig},
+		} {
+			_ = os.WriteFile(filepath.Join(dlDir, "SHA256SUMS.sig"), tc.sig, 0o600)
+			out, _, err := runStart(sigHome, []string{"HOGMAN_EXPECTED_HOST=pen2.gate.example.com"}, "t=sigbad")
+			if err == nil || !strings.Contains(out, "release signature verification failed") {
+				t.Fatalf("case 13b (%s) must fail closed, err=%v out=%s", tc.name, err, out)
+			}
+			if _, serr := os.Stat(filepath.Join(sigHome, "hogman")); !os.IsNotExist(serr) {
+				t.Fatalf("case 13b (%s) must not install ~/hogman", tc.name)
+			}
+		}
+		writeSignedSums(sumsBody)
+
+		// 13c. Multi-key append-rotate-retire keyring accepts signature from 2nd pinned key.
+		rotPub, rotPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rotDER, _ := x509.MarshalPKIXPublicKey(rotPub)
+		rotPEM := strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: rotDER})))
+		multiScript := filepath.Join(tmp, "start-multi.sh")
+		multiSrc := strings.Replace(string(rawOrigStart), pinnedDecl, "HOGMAN_RELEASE_ED25519_PUBKEYS_PEM='"+testPubPEM+"\n"+rotPEM+"'", 1)
+		_ = os.WriteFile(multiScript, []byte(multiSrc), 0o755)
+		_ = os.WriteFile(filepath.Join(dlDir, "SHA256SUMS.sig"), ed25519.Sign(rotPriv, []byte(sumsBody)), 0o600)
+		cmdMulti := exec.Command("/bin/sh", multiScript, "t=rotok")
+		cmdMulti.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		cmdMulti.Env = append(os.Environ(),
+			"HOME="+sigHome,
+			"XDG_CONFIG_HOME="+filepath.Join(sigHome, ".config"),
+			"PATH="+binDir+":"+os.Getenv("PATH"),
+			"FAKE_DL_DIR="+dlDir,
+			"FAKE_CURL_LOG="+filepath.Join(sigHome, "curl-multi.log"),
+			"HOGMAN_EXPECTED_HOST=pen2.gate.example.com",
+		)
+		if multiOut, merr := cmdMulti.CombinedOutput(); merr != nil || !strings.Contains(string(multiOut), "release signature matches pinned key") {
+			t.Fatalf("case 13c (multi-key rotation) failed: err=%v out=%s", merr, string(multiOut))
+		}
+		writeSignedSums(sumsBody)
+
+		// 13d. Stock macOS LibreSSL fallback (no openssl -rawin) verifies via /usr/bin/osascript + /usr/bin/shasum.
+		if runtime.GOOS == "darwin" {
+			libreBinDir := filepath.Join(tmp, "bin-libressl")
+			_ = os.MkdirAll(libreBinDir, 0o700)
+			_ = os.WriteFile(filepath.Join(libreBinDir, "curl"), []byte(curlStub), 0o755)
+			// Shim openssl to /usr/bin/openssl (stock LibreSSL without -rawin) so JXA path executes.
+			_ = os.WriteFile(filepath.Join(libreBinDir, "openssl"), []byte("#!/bin/sh\nexec /usr/bin/openssl \"$@\"\n"), 0o755)
+			jxaHome := filepath.Join(tmp, "home-jxa")
+			_ = os.MkdirAll(jxaHome, 0o700)
+			runJXA := func(args ...string) (string, error) {
+				c := exec.Command("/bin/sh", append([]string{scriptPath}, args...)...)
+				c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+				c.Env = append(os.Environ(),
+					"HOME="+jxaHome,
+					"XDG_CONFIG_HOME="+filepath.Join(jxaHome, ".config"),
+					"PATH="+libreBinDir+":/usr/bin:/bin",
+					"FAKE_DL_DIR="+dlDir,
+					"FAKE_CURL_LOG="+filepath.Join(jxaHome, "curl.log"),
+					"HOGMAN_EXPECTED_HOST=pen2.gate.example.com",
+				)
+				b, e := c.CombinedOutput()
+				return string(b), e
+			}
+			if jxaOut, jerr := runJXA("t=jxaok"); jerr != nil || !strings.Contains(jxaOut, "release signature matches pinned key") {
+				t.Fatalf("case 13d (macOS LibreSSL/JXA valid sig) failed: err=%v out=%s", jerr, jxaOut)
+			}
+			_ = os.WriteFile(filepath.Join(dlDir, "SHA256SUMS.sig"), flippedSig, 0o600)
+			if jxaOut, jerr := runJXA("t=jxabad"); jerr == nil || !strings.Contains(jxaOut, "release signature verification failed") {
+				t.Fatalf("case 13d (macOS LibreSSL/JXA flipped sig) must fail closed: err=%v out=%s", jerr, jxaOut)
+			}
+			writeSignedSums(sumsBody)
+		}
+
+		// 13e. Bare <pen>/<code> passed with 'share' expands to #s= (not #c=).
+		out, _, err = runStart(sigHome, []string{"HOGMAN_EXPECTED_HOST=bobo.gate.hogman.network"}, "bobo/k7m4-p9x2-q3w8", "share", "photos", "8080")
+		if err != nil || !strings.Contains(out, "FAKE_HOGMAN_ARGS:share photos 8080 https://bobo.gate.hogman.network/join#s=k7m4-p9x2-q3w8") {
+			t.Fatalf("case 13e (bare pen/code with share) failed: err=%v out=%s", err, out)
 		}
 	}
 }

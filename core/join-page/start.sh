@@ -26,6 +26,12 @@ valid_host() {
 
 # Pen gate host baked in by registrar at serve time (empty in static source).
 HOGMAN_BAKED_HOST=""
+# Pinned Ed25519 release signing public keyring (must match
+# core/join/internal/releasesig/keys.go PinnedReleaseEd25519PubKeysPEM).
+# Multiple PEM blocks are supported for append-rotate-retire key rotation.
+HOGMAN_RELEASE_ED25519_PUBKEYS_PEM='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAr8KUkcvnezl/nkTO/zIih1byfLYN62hNhtI0lQzUN3g=
+-----END PUBLIC KEY-----'
 if [ -n "$HOGMAN_BAKED_HOST" ]; then
   if ! valid_host "$HOGMAN_BAKED_HOST"; then
     printf '\n✗ unexpected baked host: %s\n' "$HOGMAN_BAKED_HOST" >&2; exit 1
@@ -119,6 +125,109 @@ _curl_fetch() {
   fi
 }
 
+verify_sums_ed25519() {
+  _v_sums="$1"
+  _v_sig="$2"
+  _v_dir="$3"
+  _sig_len="$(wc -c < "$_v_sig" | tr -d ' \t\r\n')"
+  [ "$_sig_len" = "64" ] || return 1
+
+  # Split pinned PEM blocks into individual files without non-portable {n} awk regexes.
+  _key_count="$(printf '%s\n' "$HOGMAN_RELEASE_ED25519_PUBKEYS_PEM" | awk -v d="$_v_dir" '
+    /^-----BEGIN PUBLIC KEY-----$/ { in_blk=1; n++; f=d "/relkey-" n ".pem"; print > f; next }
+    in_blk { print >> f }
+    /^-----END PUBLIC KEY-----$/ { in_blk=0; close(f) }
+    END { print n+0 }
+  ')" || return 1
+  [ "${_key_count:-0}" -gt 0 ] || return 1
+
+  # Primary path: OpenSSL 3+ native Ed25519 verification (Linux and Homebrew macOS).
+  if command -v openssl >/dev/null 2>&1 && openssl pkeyutl -help 2>&1 | grep -q -- '-rawin'; then
+    for _kf in "$_v_dir"/relkey-*.pem; do
+      [ -f "$_kf" ] || continue
+      if openssl pkeyutl -verify -pubin -inkey "$_kf" -rawin -in "$_v_sums" -sigfile "$_v_sig" >/dev/null 2>&1; then
+        return 0
+      fi
+    done
+    return 1
+  fi
+
+  # Fallback for stock macOS (LibreSSL lacks pkeyutl -rawin): verify RFC 8032 §5.1.7
+  # Ed25519 using native /usr/bin/shasum -a 512 and JavaScriptCore BigInt via osascript.
+  if [ "$os" = "Darwin" ] && command -v /usr/bin/osascript >/dev/null 2>&1 && command -v /usr/bin/shasum >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
+    _sig_hex="$(od -An -tx1 "$_v_sig" | tr -d ' \t\r\n')"
+    [ "${#_sig_hex}" = "128" ] || return 1
+    dd if="$_v_sig" of="$_v_dir/sig_r" bs=1 count=32 2>/dev/null || return 1
+    for _kf in "$_v_dir"/relkey-*.pem; do
+      [ -f "$_kf" ] || continue
+      sed -e '/^-----BEGIN /d' -e '/^-----END /d' "$_kf" | openssl base64 -d > "$_v_dir/pub.der" 2>/dev/null || continue
+      _der_hex="$(od -An -tx1 "$_v_dir/pub.der" | tr -d ' \t\r\n')"
+      case "$_der_hex" in
+        302a300506032b6570032100*) ;;
+        *) continue ;;
+      esac
+      [ "${#_der_hex}" = "88" ] || continue
+      _pub_hex="${_der_hex#302a300506032b6570032100}"
+      dd if="$_v_dir/pub.der" of="$_v_dir/pub_raw" bs=1 skip=12 count=32 2>/dev/null || continue
+      _h_out="$(cat "$_v_dir/sig_r" "$_v_dir/pub_raw" "$_v_sums" | /usr/bin/shasum -a 512)" || continue
+      _h_hex="$(printf '%s' "${_h_out%% *}" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')"
+      _jxa_res="$(/usr/bin/osascript -l JavaScript - "$_pub_hex" "$_sig_hex" "$_h_hex" <<'JXAEOF' 2>/dev/null
+function run(argv) {
+  const pubHex = argv[0], sigHex = argv[1], hHex = argv[2];
+  const p = (1n << 255n) - 19n;
+  const L = (1n << 252n) + 27742317777372353535851937790883648493n;
+  const mod = x => ((x % p) + p) % p;
+  const pow = (b, e) => { let r = 1n; b = mod(b); while (e > 0n) { if (e & 1n) r = mod(r * b); b = mod(b * b); e >>= 1n; } return r; };
+  const inv = x => pow(x, p - 2n);
+  const d = mod(-121665n * inv(121666n));
+  const sqrtM1 = pow(2n, (p - 1n) >> 2n);
+  const hexBytes = s => { const a = []; for (let i = 0; i < s.length; i += 2) a.push(parseInt(s.slice(i, i + 2), 16)); return a; };
+  const leInt = b => { let r = 0n; for (let i = b.length - 1; i >= 0; i--) r = (r << 8n) | BigInt(b[i]); return r; };
+  const dec = b => {
+    if (b.length !== 32) return null;
+    const sign = (b[31] >> 7) & 1;
+    const c = b.slice(); c[31] &= 0x7f;
+    const y = leInt(c);
+    if (y >= p) return null;
+    const y2 = mod(y * y), u = mod(y2 - 1n), v = mod(d * y2 + 1n);
+    const v3 = mod(v * v * v), v7 = mod(v3 * v3 * v);
+    let x = mod(u * v3 * pow(mod(u * v7), (p - 5n) >> 3n));
+    const vx2 = mod(v * x * x);
+    if (vx2 === mod(-u)) x = mod(x * sqrtM1);
+    else if (vx2 !== u) return null;
+    if (x === 0n && sign === 1) return null;
+    if (Number(x & 1n) !== sign) x = mod(-x);
+    return [x, y, 1n, mod(x * y)];
+  };
+  const add = (P, Q) => {
+    const A = mod((P[1] - P[0]) * (Q[1] - Q[0])), B = mod((P[1] + P[0]) * (Q[1] + Q[0]));
+    const C = mod(2n * P[3] * Q[3] * d), D = mod(2n * P[2] * Q[2]);
+    const E = mod(B - A), F = mod(D - C), G = mod(D + C), H = mod(B + A);
+    return [mod(E * F), mod(G * H), mod(F * G), mod(E * H)];
+  };
+  const mul = (P, k) => { let R = [0n, 1n, 1n, 0n], Q = P; while (k > 0n) { if (k & 1n) R = add(R, Q); Q = add(Q, Q); k >>= 1n; } return R; };
+  const eq = (P, Q) => mod(P[0] * Q[2]) === mod(Q[0] * P[2]) && mod(P[1] * Q[2]) === mod(Q[1] * P[2]);
+  const By = mod(4n * inv(5n)), Bx = 15112221349535400772501151409588531511454012693041857206046113283949847762202n;
+  const B = [Bx, By, 1n, mod(Bx * By)];
+  const pub = hexBytes(pubHex), sig = hexBytes(sigHex), h = hexBytes(hHex);
+  if (pub.length !== 32 || sig.length !== 64 || h.length !== 64) return "BAD";
+  const A = dec(pub), R = dec(sig.slice(0, 32)), S = leInt(sig.slice(32, 64));
+  if (!A || !R || S >= L) return "BAD";
+  const k = leInt(h) % L;
+  return eq(mul(B, S), add(R, mul(A, k))) ? "OK" : "BAD";
+}
+JXAEOF
+)" || continue
+      if [ "$_jxa_res" = "OK" ]; then
+        return 0
+      fi
+    done
+    return 1
+  fi
+
+  return 2
+}
+
 download_and_install() {
   _src_label="$1"
   _sums_url="$2"
@@ -135,6 +244,19 @@ download_and_install() {
   _curl_fetch "$_allow_redir" 0 "$_sums_url" "$_tmp/SHA256SUMS" || {
     _cleanup_dl; return 1
   }
+  _curl_fetch "$_allow_redir" 0 "${_sums_url}.sig" "$_tmp/SHA256SUMS.sig" || {
+    _cleanup_dl; return 5
+  }
+  _vrc=0
+  verify_sums_ed25519 "$_tmp/SHA256SUMS" "$_tmp/SHA256SUMS.sig" "$_tmp" || _vrc=$?
+  if [ "$_vrc" -eq 2 ]; then
+    _cleanup_dl
+    die "cannot verify release signature on this computer (requires OpenSSL 3+ or macOS osascript); refusing to install"
+  elif [ "$_vrc" -ne 0 ]; then
+    _cleanup_dl
+    die "release signature verification failed for SHA256SUMS; refusing to install"
+  fi
+  say "  checked: release signature matches pinned key"
   # Avoid {n} regex intervals (unsupported by Debian 12 / Ubuntu 22.04 mawk 1.3.4).
   _want="$(awk -v f="$file" '
     {
@@ -334,7 +456,9 @@ case "$link" in
               if [ "$_left_lc" != "$_exp_lc" ]; then
                 die "refusing link for $_left (expected $HOGMAN_EXPECTED_HOST)"
               fi
-              link="https://$HOGMAN_EXPECTED_HOST/join#c=$_pen_code_fmt"
+              _short_prefix="c"
+              [ "${1:-}" = "share" ] && _short_prefix="s"
+              link="https://$HOGMAN_EXPECTED_HOST/join#${_short_prefix}=$_pen_code_fmt"
               ;;
             *)
               _pen="$(printf '%s' "$_left" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')"
@@ -345,7 +469,9 @@ case "$link" in
               if [ "${#_pen}" -gt 63 ]; then
                 die "that doesn't look like a Hogman pen code (pen name too long)"
               fi
-              link="https://${_pen}.gate.hogman.network/join#c=$_pen_code_fmt"
+              _short_prefix="c"
+              [ "${1:-}" = "share" ] && _short_prefix="s"
+              link="https://${_pen}.gate.hogman.network/join#${_short_prefix}=$_pen_code_fmt"
               ;;
           esac
         fi
@@ -418,6 +544,7 @@ case "$rc" in
   1) die "couldn't reach https://$host" ;;
   2) die "there's no hogman for $os $arch yet" ;;
   4) die "could not write $HOME/hogman (check permissions on $HOME)" ;;
+  5) die "missing release signature (https://$host/join/dl/SHA256SUMS.sig); refusing to install unverified binary" ;;
   *) die "the download failed; try again" ;;
 esac
 

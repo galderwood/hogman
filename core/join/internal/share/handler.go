@@ -23,6 +23,7 @@ import (
 
 	"github.com/galderwood/hogman/core/internal/clierr"
 	"github.com/galderwood/hogman/core/join/internal/bridge"
+	"github.com/galderwood/hogman/core/join/internal/loopbackdns"
 	"github.com/galderwood/hogman/core/join/internal/state"
 )
 
@@ -226,6 +227,17 @@ func NewHandlerWithResolver(c *state.ShareConfig, resolve PeerResolver) (http.Ha
 	return NewHandlerWithPenLock(c, resolve, nil, nil)
 }
 
+// HandlerOptions configures optional Pen Lock verification, per-request peer
+// lookup, clock injection, and isolated upstream transport for
+// NewHandlerWithOptions.
+type HandlerOptions struct {
+	Resolve   PeerResolver
+	Verifier  PenLockVerifier
+	Lookup    PeerLookupFunc
+	Now       func() time.Time
+	Transport *http.Transport
+}
+
 // NewHandlerWithPenLock builds a share handler wrapped unconditionally by the
 // Pen Lock caller verification middleware whenever verifier is non-nil and
 // locked. When verifier is nil or unlocked, behavior is identical to
@@ -237,6 +249,22 @@ func NewHandlerWithPenLock(c *state.ShareConfig, resolve PeerResolver, verifier 
 // newHandlerWithPenLock is the internal constructor also accepting an explicit
 // per-request peerLookupFunc (wired from *tsnet.Server in ServeWithPenLock).
 func newHandlerWithPenLock(c *state.ShareConfig, resolve PeerResolver, verifier PenLockVerifier, lookup peerLookupFunc, nowFn func() time.Time) (http.Handler, func(), error) {
+	return NewHandlerWithOptions(c, HandlerOptions{
+		Resolve:  resolve,
+		Verifier: verifier,
+		Lookup:   lookup,
+		Now:      nowFn,
+	})
+}
+
+// NewHandlerWithOptions builds a share handler with explicit Pen Lock, peer
+// lookup, clock, and per-share transport options.
+func NewHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions) (http.Handler, func(), error) {
+	resolve := opts.Resolve
+	verifier := opts.Verifier
+	lookup := opts.Lookup
+	nowFn := opts.Now
+
 	if c.IdentityHeaders {
 		if err := ValidateIdentityTarget(c.Target, c.Folder); err != nil {
 			return nil, nil, Permanent(err)
@@ -253,12 +281,38 @@ func newHandlerWithPenLock(c *state.ShareConfig, resolve PeerResolver, verifier 
 		h := wrapWithPenLockAndLookup(http.FileServerFS(noDotfilesFS{inner: root.FS()}), false, verifier, lookup, nowFn)
 		return h, func() { _ = root.Close() }, nil
 	}
+
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil // always connect directly to the local/LAN or Unix socket share target
 	tr.MaxResponseHeaderBytes = 64 << 10
 	tr.MaxConnsPerHost = 128
 	tr.MaxIdleConnsPerHost = 32
 	tr.ResponseHeaderTimeout = 60 * time.Second
+	if opts.Transport != nil {
+		// Copy only safe pool and timeout bounds from opts.Transport; never
+		// mutate opts.Transport in place and never inherit its Proxy or DialContext.
+		if opts.Transport.MaxConnsPerHost > 0 {
+			tr.MaxConnsPerHost = opts.Transport.MaxConnsPerHost
+		}
+		if opts.Transport.MaxIdleConnsPerHost > 0 {
+			tr.MaxIdleConnsPerHost = opts.Transport.MaxIdleConnsPerHost
+		}
+		if opts.Transport.MaxIdleConns > 0 {
+			tr.MaxIdleConns = opts.Transport.MaxIdleConns
+		}
+		if opts.Transport.IdleConnTimeout > 0 {
+			tr.IdleConnTimeout = opts.Transport.IdleConnTimeout
+		}
+		if opts.Transport.ResponseHeaderTimeout > 0 {
+			tr.ResponseHeaderTimeout = opts.Transport.ResponseHeaderTimeout
+		}
+		if opts.Transport.MaxResponseHeaderBytes > 0 {
+			tr.MaxResponseHeaderBytes = opts.Transport.MaxResponseHeaderBytes
+		}
+		if opts.Transport.TLSHandshakeTimeout > 0 {
+			tr.TLSHandshakeTimeout = opts.Transport.TLSHandshakeTimeout
+		}
+	}
 
 	var targetURL *url.URL
 	var rewriteHost string
@@ -284,10 +338,14 @@ func newHandlerWithPenLock(c *state.ShareConfig, resolve PeerResolver, verifier 
 		if IsBlockedMetadataHost(u.Hostname()) {
 			return nil, nil, Permanent(clierr.Errorf("share target %q is a cloud metadata address and cannot be shared", c.Target))
 		}
-		if ip, err := netip.ParseAddr(u.Hostname()); err == nil && !IsAllowedIP(ip) {
-			return nil, nil, Permanent(clierr.Errorf("share target %q is not a local or private LAN address", c.Target))
+		isLoopbackHost := loopbackdns.IsLocalhostName(strings.ToLower(strings.TrimSpace(u.Hostname())))
+		if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
+			if !IsAllowedIP(ip) {
+				return nil, nil, Permanent(clierr.Errorf("share target %q is not a local or private LAN address", c.Target))
+			}
+			isLoopbackHost = IsLoopbackIP(ip)
 		}
-		if c.IdentityHeaders {
+		if c.IdentityHeaders || isLoopbackHost {
 			tr.DialContext = LoopbackOnlyDialContext(nil, nil)
 		} else {
 			tr.DialContext = LocalOrLANDialContext(nil, nil)
@@ -365,5 +423,5 @@ func newHandlerWithPenLock(c *state.ShareConfig, resolve PeerResolver, verifier 
 		}
 		rp.ServeHTTP(w, r)
 	})
-	return wrapWithPenLockAndLookup(inner, c.IdentityHeaders, verifier, lookup, nowFn), func() {}, nil
+	return wrapWithPenLockAndLookup(inner, c.IdentityHeaders, verifier, lookup, nowFn), func() { tr.CloseIdleConnections() }, nil
 }

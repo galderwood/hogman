@@ -3,8 +3,15 @@ package share
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/galderwood/hogman/core/join/internal/state"
 )
 
 func TestValidateIdentityTargetLocalhost(t *testing.T) {
@@ -124,5 +131,109 @@ func TestLoopbackOnlyDialContextDefaultNonForwarding(t *testing.T) {
 	}
 	if len(dialed) != 2 {
 		t.Fatalf("unexpected dial on rejected hosts: dialed = %v", dialed)
+	}
+}
+
+func TestNewHandlerWithOptionsNeverMutatesCallerTransportAndEnforcesSafeDialer(t *testing.T) {
+	t.Parallel()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "loopback-safe-ok")
+	}))
+	defer upstream.Close()
+
+	var callerDialCalls atomic.Int32
+	callerTr := http.DefaultTransport.(*http.Transport).Clone()
+	callerTr.Proxy = http.ProxyFromEnvironment
+	callerTr.MaxConnsPerHost = 17
+	callerTr.MaxIdleConnsPerHost = 9
+	callerTr.ResponseHeaderTimeout = 7 * time.Second
+	callerTr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		callerDialCalls.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+
+	// 1. Valid loopback share: succeeds using safe internal dialer (NOT callerTr.DialContext)
+	// and does NOT mutate callerTr.Proxy or callerTr.DialContext.
+	cfg := &state.ShareConfig{
+		Name:   "app",
+		Zone:   "demo.pens.example.test",
+		Target: upstream.URL,
+	}
+	h, cleanup, err := NewHandlerWithOptions(cfg, HandlerOptions{Transport: callerTr})
+	if err != nil {
+		t.Fatalf("NewHandlerWithOptions(loopback): %v", err)
+	}
+	defer cleanup()
+
+	if callerTr.Proxy == nil {
+		t.Fatal("NewHandlerWithOptions mutated callerTr.Proxy to nil")
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "loopback-safe-ok" {
+		t.Fatalf("loopback handler response = %d %q, want 200 loopback-safe-ok", rec.Code, rec.Body.String())
+	}
+	if callerDialCalls.Load() != 0 {
+		t.Fatalf("callerTr.DialContext was invoked %d times; safe dialer was bypassed!", callerDialCalls.Load())
+	}
+
+	// 2. Cloud metadata & non-loopback targets MUST be refused even with callerTr supplied.
+	for _, tc := range []struct {
+		name   string
+		target string
+		idHdr  bool
+	}{
+		{name: "cloud_metadata_ip", target: "http://169.254.169.254:80"},
+		{name: "cloud_metadata_host", target: "http://metadata.google.internal:80"},
+		{name: "public_ip", target: "http://93.184.216.34:80"},
+		{name: "identity_headers_lan_ip", target: "http://192.168.1.50:8080", idHdr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badCfg := &state.ShareConfig{
+				Name:            "bad",
+				Zone:            "demo.pens.example.test",
+				Target:          tc.target,
+				IdentityHeaders: tc.idHdr,
+			}
+			if _, _, err := NewHandlerWithOptions(badCfg, HandlerOptions{Transport: callerTr}); err == nil {
+				t.Fatalf("NewHandlerWithOptions(%s) succeeded, want error", tc.target)
+			}
+		})
+	}
+
+	// 3. A hostname target that fails safe dialer (e.g. non-existent or non-loopback)
+	// MUST NOT fall back to callerTr.DialContext!
+	var dnsBypassCalls atomic.Int32
+	callerTr2 := http.DefaultTransport.(*http.Transport).Clone()
+	callerTr2.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dnsBypassCalls.Add(1)
+		return nil, errors.New("should never be called")
+	}
+	// With IdentityHeaders on localhost: safe LoopbackOnlyDialContext runs, never callerTr2.DialContext.
+	idCfg := &state.ShareConfig{
+		Name:            "idapp",
+		Zone:            "demo.pens.example.test",
+		Target:          upstream.URL,
+		IdentityHeaders: true,
+	}
+	idHandler, idCleanup, err := NewHandlerWithOptions(idCfg, HandlerOptions{
+		Transport: callerTr2,
+		Resolve: func(context.Context, string) (*PeerIdentity, error) {
+			return &PeerIdentity{Handle: "alice", IP: "100.64.0.10"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHandlerWithOptions(identity): %v", err)
+	}
+	defer idCleanup()
+
+	rec2 := httptest.NewRecorder()
+	idHandler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("identity handler status = %d, want 200", rec2.Code)
+	}
+	if dnsBypassCalls.Load() != 0 {
+		t.Fatalf("callerTr2.DialContext called %d times on identity handler", dnsBypassCalls.Load())
 	}
 }

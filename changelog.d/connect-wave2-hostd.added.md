@@ -1,0 +1,1 @@
+- `core/join/internal/hostd`: added the multiplexed `tag:server` multi-pen host daemon with isolated per-pen multi-hostname ACME certificate management, strict `SNI == Host` multiplexing with isolated per-share and reserved console concurrency pools, Option A stateless Pen Lock remote console authentication, and the pure multi-pen lifecycle state machine.

@@ -1,0 +1,562 @@
+package hostd
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/galderwood/hogman/core/join/internal/share"
+)
+
+const (
+	// DefaultMaxConcurrentPerShare bounds in-flight requests per share route so
+	// a slow or hung local app cannot exhaust goroutines or starve other routes.
+	DefaultMaxConcurrentPerShare = 32
+
+	// DefaultMaxConcurrentConsole reserves a dedicated concurrency pool for the
+	// remote machine console, completely isolated from all share semaphores.
+	DefaultMaxConcurrentConsole = 16
+
+	// DefaultMaxIdleConnsPerShare bounds idle keep-alive connections per share transport.
+	DefaultMaxIdleConnsPerShare = 32
+
+	// DefaultMaxConnsPerShareHost bounds active connections per share upstream host.
+	DefaultMaxConnsPerShareHost = 32
+
+	// DefaultShareAcquireTimeout bounds how long a request waits for a saturated
+	// share semaphore before failing fast with 503 Service Unavailable.
+	DefaultShareAcquireTimeout = 250 * time.Millisecond
+
+	// DefaultConsoleAcquireTimeout bounds how long a remote console request waits
+	// for the reserved console semaphore before returning 503 Service Unavailable.
+	DefaultConsoleAcquireTimeout = 2 * time.Second
+
+	// DefaultReadHeaderTimeout bounds HTTP request header reads on the multiplexed server.
+	DefaultReadHeaderTimeout = 10 * time.Second
+
+	// DefaultIdleTimeout bounds keep-alive idle connections on the multiplexed server.
+	DefaultIdleTimeout = 60 * time.Second
+
+	// DefaultMaxHeaderBytes caps request header size on the multiplexed server.
+	DefaultMaxHeaderBytes = 64 << 10
+)
+
+var (
+	// ErrMissingSNI indicates the request did not arrive over TLS or had an empty SNI.
+	ErrMissingSNI = errors.New("hostd: missing TLS SNI")
+
+	// ErrInvalidSNI indicates the TLS SNI hostname failed strict validation.
+	ErrInvalidSNI = errors.New("hostd: invalid TLS SNI hostname")
+
+	// ErrInvalidHost indicates the HTTP Host header failed strict validation.
+	ErrInvalidHost = errors.New("hostd: invalid HTTP Host header")
+
+	// ErrSNIHostMismatch indicates the normalized TLS SNI does not match the normalized HTTP Host.
+	ErrSNIHostMismatch = errors.New("hostd: TLS SNI does not match HTTP Host")
+
+	// ErrInvalidRouteFQDN indicates a route registration used an invalid FQDN.
+	ErrInvalidRouteFQDN = errors.New("hostd: invalid route FQDN")
+
+	// ErrRouteCollision indicates a console route collides with a share route or vice versa.
+	ErrRouteCollision = errors.New("hostd: route FQDN collides with an existing route")
+
+	// ErrRouterCannotRemoveConsole indicates RemoveShareRoute was called with the active console FQDN.
+	ErrRouterCannotRemoveConsole = errors.New("hostd: cannot remove active console route via RemoveShareRoute")
+
+	// ErrRouterClosed indicates route mutation was attempted after Close.
+	ErrRouterClosed = errors.New("hostd: router is closed")
+
+	// ErrNilHandler indicates a nil http.Handler was supplied to route registration.
+	ErrNilHandler = errors.New("hostd: nil route handler")
+)
+
+// normalizeStrictHostname validates and lowercases an ASCII DNS hostname without
+// ports, whitespace, wildcards, trailing/leading dots, empty labels, IP literals,
+// or all-numeric final labels.
+func normalizeStrictHostname(raw string) (string, error) {
+	if len(raw) == 0 || len(raw) > 253 {
+		return "", ErrInvalidHost
+	}
+	if raw[0] == '.' || raw[len(raw)-1] == '.' {
+		return "", ErrInvalidHost
+	}
+	buf := make([]byte, len(raw))
+	labelLen := 0
+	lastLabelAllDigits := true
+	var prev byte
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b == '.' {
+			if labelLen == 0 || prev == '-' {
+				return "", ErrInvalidHost
+			}
+			labelLen = 0
+			lastLabelAllDigits = true
+		} else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' {
+			if labelLen == 0 && b == '-' {
+				return "", ErrInvalidHost
+			}
+			if b < '0' || b > '9' {
+				lastLabelAllDigits = false
+			}
+			labelLen++
+			if labelLen > 63 {
+				return "", ErrInvalidHost
+			}
+		} else {
+			return "", ErrInvalidHost
+		}
+		buf[i] = b
+		prev = b
+	}
+	if labelLen == 0 || prev == '-' || lastLabelAllDigits {
+		return "", ErrInvalidHost
+	}
+	s := string(buf)
+	if _, err := netip.ParseAddr(s); err == nil {
+		return "", ErrInvalidHost
+	}
+	return s, nil
+}
+
+// NormalizeAndVerifySNIHost enforces strict TLS SNI == HTTP Host equivalence
+// (preventing HTTP/2 connection coalescing across hosts).
+//
+// It requires r.TLS != nil with a non-empty valid hostname in r.TLS.ServerName,
+// validates r.Host while stripping ONLY an explicit ":443" suffix (rejecting
+// every other port, IPv4/IPv6 literals, whitespace, userinfo, paths, wildcards,
+// and trailing-dot tricks), and fails closed with ErrSNIHostMismatch whenever
+// the normalized hostnames differ.
+func NormalizeAndVerifySNIHost(r *http.Request) (string, error) {
+	if r == nil || r.TLS == nil || r.TLS.ServerName == "" {
+		return "", ErrMissingSNI
+	}
+	normSNI, err := normalizeStrictHostname(r.TLS.ServerName)
+	if err != nil {
+		return "", ErrInvalidSNI
+	}
+
+	rawHost := r.Host
+	if rawHost == "" {
+		return "", ErrInvalidHost
+	}
+	hostOnly := rawHost
+	if idx := strings.IndexByte(rawHost, ':'); idx >= 0 {
+		if rawHost[idx:] != ":443" {
+			return "", ErrInvalidHost
+		}
+		hostOnly = rawHost[:idx]
+	}
+	normHost, err := normalizeStrictHostname(hostOnly)
+	if err != nil {
+		return "", ErrInvalidHost
+	}
+	if normHost != normSNI {
+		return "", ErrSNIHostMismatch
+	}
+	return normHost, nil
+}
+
+// RouterConfig configures concurrency isolation and transport limits for Router.
+// Zero values select safe defaults; negative acquire timeouts request immediate
+// non-blocking semaphore acquisition (fail-fast 503 when saturated).
+type RouterConfig struct {
+	MaxConcurrentPerShare int
+	MaxConcurrentConsole  int
+	MaxIdleConnsPerShare  int
+	MaxConnsPerShareHost  int
+	ShareAcquireTimeout   time.Duration
+	ConsoleAcquireTimeout time.Duration
+}
+
+func normalizeRouterConfig(cfg RouterConfig) RouterConfig {
+	if cfg.MaxConcurrentPerShare <= 0 {
+		cfg.MaxConcurrentPerShare = DefaultMaxConcurrentPerShare
+	}
+	if cfg.MaxConcurrentConsole <= 0 {
+		cfg.MaxConcurrentConsole = DefaultMaxConcurrentConsole
+	}
+	if cfg.MaxConnsPerShareHost <= 0 {
+		cfg.MaxConnsPerShareHost = DefaultMaxConnsPerShareHost
+	}
+	if cfg.MaxIdleConnsPerShare <= 0 {
+		cfg.MaxIdleConnsPerShare = DefaultMaxIdleConnsPerShare
+	}
+	if cfg.ShareAcquireTimeout == 0 {
+		cfg.ShareAcquireTimeout = DefaultShareAcquireTimeout
+	} else if cfg.ShareAcquireTimeout < 0 {
+		cfg.ShareAcquireTimeout = 0
+	}
+	if cfg.ConsoleAcquireTimeout == 0 {
+		cfg.ConsoleAcquireTimeout = DefaultConsoleAcquireTimeout
+	} else if cfg.ConsoleAcquireTimeout < 0 {
+		cfg.ConsoleAcquireTimeout = 0
+	}
+	return cfg
+}
+
+type shareRoute struct {
+	handler     http.Handler
+	sem         chan struct{}
+	cleanupOnce sync.Once
+	cleanup     func()
+}
+
+func (s *shareRoute) runCleanup() {
+	if s == nil {
+		return
+	}
+	s.cleanupOnce.Do(func() {
+		if s.cleanup != nil {
+			s.cleanup()
+		}
+	})
+}
+
+// Router multiplexes HTTPS requests on a single hostd listener between one
+// optional remote machine console FQDN and zero or more share FQDNs.
+//
+// Security and isolation invariants:
+//   - Inbound X-Hogman-* headers/trailers are stripped unconditionally before routing.
+//   - Every request must pass strict SNI == Host verification (421 Misdirected Request).
+//   - The remote console uses a dedicated reserved semaphore completely isolated
+//     from all per-share semaphores so saturated shares cannot starve console access.
+//   - Remote console responses strip any Set-Cookie / Set-Cookie2 headers as
+//     defense in depth (Option A is completely stateless).
+type Router struct {
+	cfg        RouterConfig
+	consoleSem chan struct{}
+
+	mu             sync.RWMutex
+	closed         bool
+	consoleFQDN    string
+	consoleHandler http.Handler
+	shares         map[string]*shareRoute
+}
+
+// NewRouter constructs a multiplexed Router with isolated per-share and console
+// concurrency pools.
+func NewRouter(cfg RouterConfig) *Router {
+	norm := normalizeRouterConfig(cfg)
+	return &Router{
+		cfg:        norm,
+		consoleSem: make(chan struct{}, norm.MaxConcurrentConsole),
+		shares:     make(map[string]*shareRoute),
+	}
+}
+
+// SetConsoleRoute registers or replaces the remote machine console route under
+// fqdn, rejecting invalid FQDNs, nil handlers, or collisions with active share routes.
+func (rt *Router) SetConsoleRoute(fqdn string, h http.Handler) error {
+	if h == nil {
+		return ErrNilHandler
+	}
+	norm, err := normalizeStrictHostname(fqdn)
+	if err != nil {
+		return fmt.Errorf("%w: %q", ErrInvalidRouteFQDN, fqdn)
+	}
+
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.closed {
+		return ErrRouterClosed
+	}
+	if _, exists := rt.shares[norm]; exists {
+		return fmt.Errorf("%w: %q is registered as a share route", ErrRouteCollision, norm)
+	}
+	rt.consoleFQDN = norm
+	rt.consoleHandler = h
+	return nil
+}
+
+// ClearConsoleRoute removes the active remote console route if present.
+func (rt *Router) ClearConsoleRoute() {
+	rt.mu.Lock()
+	rt.consoleFQDN = ""
+	rt.consoleHandler = nil
+	rt.mu.Unlock()
+}
+
+// SetShareRoute registers or replaces a share route under fqdn with a fresh
+// per-share concurrency semaphore. It rejects collisions with the active console
+// FQDN and invokes any replaced route's cleanup outside the router lock.
+func (rt *Router) SetShareRoute(fqdn string, h http.Handler, cleanup func()) error {
+	if h == nil {
+		return ErrNilHandler
+	}
+	norm, err := normalizeStrictHostname(fqdn)
+	if err != nil {
+		return fmt.Errorf("%w: %q", ErrInvalidRouteFQDN, fqdn)
+	}
+
+	var prev *shareRoute
+	rt.mu.Lock()
+	if rt.closed {
+		rt.mu.Unlock()
+		return ErrRouterClosed
+	}
+	if rt.consoleFQDN != "" && norm == rt.consoleFQDN {
+		rt.mu.Unlock()
+		return fmt.Errorf("%w: %q is reserved for the remote console", ErrRouteCollision, norm)
+	}
+	prev = rt.shares[norm]
+	rt.shares[norm] = &shareRoute{
+		handler: h,
+		sem:     make(chan struct{}, rt.cfg.MaxConcurrentPerShare),
+		cleanup: cleanup,
+	}
+	rt.mu.Unlock()
+
+	if prev != nil {
+		prev.runCleanup()
+	}
+	return nil
+}
+
+// RemoveShareRoute removes the share route for fqdn and invokes its cleanup
+// outside the router lock. Attempting to remove the active console FQDN fails
+// closed with ErrRouterCannotRemoveConsole.
+func (rt *Router) RemoveShareRoute(fqdn string) error {
+	norm, err := normalizeStrictHostname(fqdn)
+	if err != nil {
+		return fmt.Errorf("%w: %q", ErrInvalidRouteFQDN, fqdn)
+	}
+
+	var prev *shareRoute
+	rt.mu.Lock()
+	if rt.consoleFQDN != "" && norm == rt.consoleFQDN {
+		rt.mu.Unlock()
+		return ErrRouterCannotRemoveConsole
+	}
+	prev = rt.shares[norm]
+	delete(rt.shares, norm)
+	rt.mu.Unlock()
+
+	if prev != nil {
+		prev.runCleanup()
+	}
+	return nil
+}
+
+// ConsoleFQDN returns the active normalized console FQDN, or "" if unset.
+func (rt *Router) ConsoleFQDN() string {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	return rt.consoleFQDN
+}
+
+// ShareFQDNs returns a sorted snapshot of active share FQDNs.
+func (rt *Router) ShareFQDNs() []string {
+	rt.mu.RLock()
+	out := make([]string, 0, len(rt.shares))
+	for fqdn := range rt.shares {
+		out = append(out, fqdn)
+	}
+	rt.mu.RUnlock()
+	sort.Strings(out)
+	return out
+}
+
+// Close clears all routes and invokes every registered share cleanup at most once.
+func (rt *Router) Close() {
+	rt.mu.Lock()
+	rt.closed = true
+	rt.consoleFQDN = ""
+	rt.consoleHandler = nil
+	toClean := make([]*shareRoute, 0, len(rt.shares))
+	for fqdn, entry := range rt.shares {
+		toClean = append(toClean, entry)
+		delete(rt.shares, fqdn)
+	}
+	rt.mu.Unlock()
+
+	for _, entry := range toClean {
+		entry.runCleanup()
+	}
+}
+
+func acquireSem(ctx context.Context, sem chan struct{}, timeout time.Duration) bool {
+	select {
+	case sem <- struct{}{}:
+		return true
+	default:
+	}
+	if timeout <= 0 {
+		return false
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
+func writeRouterError(w http.ResponseWriter, status int, retryAfter string, body string) {
+	h := w.Header()
+	h.Set("Content-Type", "text/plain; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	if retryAfter != "" {
+		h.Set("Retry-After", retryAfter)
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body))
+}
+
+// ServeHTTP enforces inbound X-Hogman-* header stripping, strict SNI == Host
+// verification, and isolated concurrency dispatch between the console and shares.
+func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	share.StripHogmanHeaders(r.Header)
+	share.StripHogmanHeaders(r.Trailer)
+
+	fqdn, err := NormalizeAndVerifySNIHost(r)
+	if err != nil {
+		writeRouterError(w, http.StatusMisdirectedRequest, "", "misdirected request\n")
+		return
+	}
+
+	rt.mu.RLock()
+	var consoleHandler http.Handler
+	var sr *shareRoute
+	if fqdn == rt.consoleFQDN && rt.consoleHandler != nil {
+		consoleHandler = rt.consoleHandler
+	} else {
+		sr = rt.shares[fqdn]
+	}
+	rt.mu.RUnlock()
+
+	if consoleHandler != nil {
+		if !acquireSem(r.Context(), rt.consoleSem, rt.cfg.ConsoleAcquireTimeout) {
+			writeRouterError(w, http.StatusServiceUnavailable, "1", "console busy\n")
+			return
+		}
+		defer func() { <-rt.consoleSem }()
+
+		nw := &noSetCookieResponseWriter{ResponseWriter: w}
+		defer stripSetCookieHeaders(w.Header())
+		consoleHandler.ServeHTTP(nw, r)
+		return
+	}
+
+	if sr != nil {
+		if !acquireSem(r.Context(), sr.sem, rt.cfg.ShareAcquireTimeout) {
+			writeRouterError(w, http.StatusServiceUnavailable, "1", "service busy\n")
+			return
+		}
+		defer func() { <-sr.sem }()
+
+		sr.handler.ServeHTTP(w, r)
+		return
+	}
+
+	writeRouterError(w, http.StatusNotFound, "", "not found\n")
+}
+
+func stripSetCookieHeaders(h http.Header) {
+	for k := range h {
+		if strings.EqualFold(k, "set-cookie") || strings.EqualFold(k, "set-cookie2") {
+			delete(h, k)
+		}
+	}
+}
+
+// noSetCookieResponseWriter strips Set-Cookie / Set-Cookie2 headers before
+// response headers are committed on remote console responses (Option A defense
+// in depth against accidental cookie issuance).
+type noSetCookieResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *noSetCookieResponseWriter) WriteHeader(statusCode int) {
+	stripSetCookieHeaders(w.Header())
+	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(statusCode)
+		return
+	}
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *noSetCookieResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *noSetCookieResponseWriter) Flush() {
+	stripSetCookieHeaders(w.Header())
+	if !w.wroteHeader {
+		w.wroteHeader = true
+	}
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+func (w *noSetCookieResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	stripSetCookieHeaders(w.Header())
+	if hj, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return hj.Hijack()
+	}
+	return nil, nil, fmt.Errorf("hostd: %w", http.ErrNotSupported)
+}
+
+func (w *noSetCookieResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+// NewLoopbackShareTransport creates an isolated per-share *http.Transport that
+// dials strictly loopback targets (never sharing a global connection pool across
+// shares and never honoring ambient HTTP proxy environment variables).
+func NewLoopbackShareTransport(maxConnsPerHost int) *http.Transport {
+	if maxConnsPerHost <= 0 {
+		maxConnsPerHost = DefaultMaxConnsPerShareHost
+	}
+	return &http.Transport{
+		Proxy:                  nil,
+		DialContext:            share.LoopbackOnlyDialContext(nil, nil),
+		MaxConnsPerHost:        maxConnsPerHost,
+		MaxIdleConnsPerHost:    maxConnsPerHost,
+		MaxIdleConns:           maxConnsPerHost,
+		IdleConnTimeout:        30 * time.Second,
+		ResponseHeaderTimeout:  30 * time.Second,
+		TLSHandshakeTimeout:    10 * time.Second,
+		ExpectContinueTimeout:  1 * time.Second,
+		MaxResponseHeaderBytes: 64 << 10,
+	}
+}
+
+// NewMultiplexedHTTPServer constructs an *http.Server with hardened timeouts
+// and header bounds for the multiplexed hostd HTTPS listener.
+func NewMultiplexedHTTPServer(handler http.Handler, tlsCfg *tls.Config, connContext func(context.Context, net.Conn) context.Context) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		TLSConfig:         tlsCfg,
+		ConnContext:       connContext,
+		ReadHeaderTimeout: DefaultReadHeaderTimeout,
+		IdleTimeout:       DefaultIdleTimeout,
+		MaxHeaderBytes:    DefaultMaxHeaderBytes,
+	}
+}

@@ -308,8 +308,8 @@ func (s *Service) redeemDeviceCode(ctx context.Context, _ int64, codeHash, purpo
 		return nil, forbiddenCode("wrong_code_kind", "this is a personal device code, not a server share code")
 	}
 
-	// Atomically verify active member/role and live-device cap (respecting
-	// bypass_cap, OwnerDeviceReserve, and grandfathered emergency recovery)
+	// Atomically verify active member status and device cap (respecting
+	// bypass_cap and counting live devices plus other claimed or direct keys)
 	// inside SQLite BEGIN IMMEDIATE BEFORE burning code_redeemed_at.
 	if err := s.st.ClaimDeviceKeyCode(dk.ID, s.cfg.MaxDevices, now); err != nil {
 		if errors.Is(err, store.ErrDeviceCapReached) {

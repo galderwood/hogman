@@ -2,11 +2,10 @@
   "schema_version": 1,
   "quint_version": "0.35.0",
   "model_file": "formal/registrar/registrar.qnt",
-  "model_sha256": "5e9b1ea09bea60175cefef477a22114a2b053ce9855ddfb03fbcfd6469410419",
+  "model_sha256": "eb1d999bb89f8d5d138ed6128dbe307ba54c116926d319717f0e2f0236f8495c",
   "constants": {
     "max_members": 4,
     "max_devices": 6,
-    "owner_device_reserve": 2,
     "max_names_per_member": 2,
     "pen_code_max_uses": 3
   },
@@ -23751,7 +23750,7 @@
       ]
     },
     {
-      "name": "testMemberCapDeviceCapAndOwnerReserveTest",
+      "name": "testMemberAndDeviceCapsUniformAcrossRolesTest",
       "kind": "scenario",
       "seed": "1",
       "steps": [
@@ -24798,220 +24797,6 @@
             "pen_only": false
           },
           "expected": {
-            "action": "mint_device_ok",
-            "result": "ok",
-            "err": "",
-            "state": {
-              "members": {
-                "alice": {
-                  "role": "owner",
-                  "status": "active",
-                  "pen_code_id": 0
-                },
-                "bob": {
-                  "role": "member",
-                  "status": "active",
-                  "pen_code_id": 0
-                },
-                "carol": {
-                  "role": "member",
-                  "status": "active",
-                  "pen_code_id": 0
-                },
-                "dave": {
-                  "role": "member",
-                  "status": "active",
-                  "pen_code_id": 0
-                }
-              },
-              "invites": {
-                "1": {
-                  "minter": "alice",
-                  "role": "member",
-                  "reserved_handle": "",
-                  "used": true,
-                  "revoked": false
-                },
-                "2": {
-                  "minter": "alice",
-                  "role": "member",
-                  "reserved_handle": "",
-                  "used": true,
-                  "revoked": false
-                },
-                "3": {
-                  "minter": "alice",
-                  "role": "member",
-                  "reserved_handle": "",
-                  "used": true,
-                  "revoked": false
-                }
-              },
-              "pen_codes": {},
-              "devices": {
-                "1": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "2": {
-                  "owner_handle": "bob",
-                  "kind": "personal"
-                },
-                "3": {
-                  "owner_handle": "carol",
-                  "kind": "personal"
-                },
-                "4": {
-                  "owner_handle": "dave",
-                  "kind": "personal"
-                },
-                "5": {
-                  "owner_handle": "bob",
-                  "kind": "server"
-                },
-                "6": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                },
-                "7": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                }
-              },
-              "relink_codes": {},
-              "names": {},
-              "retired_private": []
-            }
-          }
-        },
-        {
-          "index": 14,
-          "input": {
-            "op": "mint_device",
-            "actor": "alice",
-            "target": "alice",
-            "role": "",
-            "reserved_handle": "",
-            "id": 0,
-            "revoke_members": false,
-            "device_kind": "personal",
-            "name": "",
-            "allocate_new": false,
-            "set_unlisted": false,
-            "unlisted": false,
-            "set_pen_only": false,
-            "pen_only": false
-          },
-          "expected": {
-            "action": "mint_device_ok",
-            "result": "ok",
-            "err": "",
-            "state": {
-              "members": {
-                "alice": {
-                  "role": "owner",
-                  "status": "active",
-                  "pen_code_id": 0
-                },
-                "bob": {
-                  "role": "member",
-                  "status": "active",
-                  "pen_code_id": 0
-                },
-                "carol": {
-                  "role": "member",
-                  "status": "active",
-                  "pen_code_id": 0
-                },
-                "dave": {
-                  "role": "member",
-                  "status": "active",
-                  "pen_code_id": 0
-                }
-              },
-              "invites": {
-                "1": {
-                  "minter": "alice",
-                  "role": "member",
-                  "reserved_handle": "",
-                  "used": true,
-                  "revoked": false
-                },
-                "2": {
-                  "minter": "alice",
-                  "role": "member",
-                  "reserved_handle": "",
-                  "used": true,
-                  "revoked": false
-                },
-                "3": {
-                  "minter": "alice",
-                  "role": "member",
-                  "reserved_handle": "",
-                  "used": true,
-                  "revoked": false
-                }
-              },
-              "pen_codes": {},
-              "devices": {
-                "1": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "2": {
-                  "owner_handle": "bob",
-                  "kind": "personal"
-                },
-                "3": {
-                  "owner_handle": "carol",
-                  "kind": "personal"
-                },
-                "4": {
-                  "owner_handle": "dave",
-                  "kind": "personal"
-                },
-                "5": {
-                  "owner_handle": "bob",
-                  "kind": "server"
-                },
-                "6": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                },
-                "7": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "8": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                }
-              },
-              "relink_codes": {},
-              "names": {},
-              "retired_private": []
-            }
-          }
-        },
-        {
-          "index": 15,
-          "input": {
-            "op": "mint_device",
-            "actor": "alice",
-            "target": "alice",
-            "role": "",
-            "reserved_handle": "",
-            "id": 0,
-            "revoke_members": false,
-            "device_kind": "personal",
-            "name": "",
-            "allocate_new": false,
-            "set_unlisted": false,
-            "unlisted": false,
-            "set_pen_only": false,
-            "pen_only": false
-          },
-          "expected": {
             "action": "mint_device_cap",
             "result": "err",
             "err": "device_cap",
@@ -25086,14 +24871,6 @@
                 "6": {
                   "owner_handle": "carol",
                   "kind": "server"
-                },
-                "7": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "8": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
                 }
               },
               "relink_codes": {},
@@ -25103,7 +24880,7 @@
           }
         },
         {
-          "index": 16,
+          "index": 14,
           "input": {
             "op": "kick_member",
             "actor": "alice",
@@ -25191,12 +24968,105 @@
                 "6": {
                   "owner_handle": "carol",
                   "kind": "server"
+                }
+              },
+              "relink_codes": {},
+              "names": {},
+              "retired_private": []
+            }
+          }
+        },
+        {
+          "index": 15,
+          "input": {
+            "op": "mint_device",
+            "actor": "alice",
+            "target": "alice",
+            "role": "",
+            "reserved_handle": "",
+            "id": 0,
+            "revoke_members": false,
+            "device_kind": "personal",
+            "name": "",
+            "allocate_new": false,
+            "set_unlisted": false,
+            "unlisted": false,
+            "set_pen_only": false,
+            "pen_only": false
+          },
+          "expected": {
+            "action": "mint_device_ok",
+            "result": "ok",
+            "err": "",
+            "state": {
+              "members": {
+                "alice": {
+                  "role": "owner",
+                  "status": "active",
+                  "pen_code_id": 0
                 },
-                "7": {
+                "bob": {
+                  "role": "member",
+                  "status": "active",
+                  "pen_code_id": 0
+                },
+                "carol": {
+                  "role": "member",
+                  "status": "active",
+                  "pen_code_id": 0
+                },
+                "dave": {
+                  "role": "member",
+                  "status": "removed",
+                  "pen_code_id": 0
+                }
+              },
+              "invites": {
+                "1": {
+                  "minter": "alice",
+                  "role": "member",
+                  "reserved_handle": "",
+                  "used": true,
+                  "revoked": false
+                },
+                "2": {
+                  "minter": "alice",
+                  "role": "member",
+                  "reserved_handle": "",
+                  "used": true,
+                  "revoked": false
+                },
+                "3": {
+                  "minter": "alice",
+                  "role": "member",
+                  "reserved_handle": "",
+                  "used": true,
+                  "revoked": false
+                }
+              },
+              "pen_codes": {},
+              "devices": {
+                "1": {
                   "owner_handle": "alice",
                   "kind": "personal"
                 },
-                "8": {
+                "2": {
+                  "owner_handle": "bob",
+                  "kind": "personal"
+                },
+                "3": {
+                  "owner_handle": "carol",
+                  "kind": "personal"
+                },
+                "5": {
+                  "owner_handle": "bob",
+                  "kind": "server"
+                },
+                "6": {
+                  "owner_handle": "carol",
+                  "kind": "server"
+                },
+                "7": {
                   "owner_handle": "alice",
                   "kind": "personal"
                 }
@@ -25208,7 +25078,7 @@
           }
         },
         {
-          "index": 17,
+          "index": 16,
           "input": {
             "op": "create_invite",
             "actor": "alice",
@@ -25307,10 +25177,6 @@
                 "7": {
                   "owner_handle": "alice",
                   "kind": "personal"
-                },
-                "8": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
                 }
               },
               "relink_codes": {},
@@ -25320,7 +25186,7 @@
           }
         },
         {
-          "index": 18,
+          "index": 17,
           "input": {
             "op": "redeem_invite",
             "actor": "",
@@ -25419,9 +25285,222 @@
                 "7": {
                   "owner_handle": "alice",
                   "kind": "personal"
+                }
+              },
+              "relink_codes": {},
+              "names": {},
+              "retired_private": []
+            }
+          }
+        },
+        {
+          "index": 18,
+          "input": {
+            "op": "delete_device",
+            "actor": "alice",
+            "target": "",
+            "role": "",
+            "reserved_handle": "",
+            "id": 7,
+            "revoke_members": false,
+            "device_kind": "",
+            "name": "",
+            "allocate_new": false,
+            "set_unlisted": false,
+            "unlisted": false,
+            "set_pen_only": false,
+            "pen_only": false
+          },
+          "expected": {
+            "action": "delete_device_ok",
+            "result": "ok",
+            "err": "",
+            "state": {
+              "members": {
+                "alice": {
+                  "role": "owner",
+                  "status": "active",
+                  "pen_code_id": 0
+                },
+                "bob": {
+                  "role": "member",
+                  "status": "active",
+                  "pen_code_id": 0
+                },
+                "carol": {
+                  "role": "member",
+                  "status": "active",
+                  "pen_code_id": 0
+                },
+                "dave": {
+                  "role": "member",
+                  "status": "removed",
+                  "pen_code_id": 0
+                }
+              },
+              "invites": {
+                "1": {
+                  "minter": "alice",
+                  "role": "member",
+                  "reserved_handle": "",
+                  "used": true,
+                  "revoked": false
+                },
+                "2": {
+                  "minter": "alice",
+                  "role": "member",
+                  "reserved_handle": "",
+                  "used": true,
+                  "revoked": false
+                },
+                "3": {
+                  "minter": "alice",
+                  "role": "member",
+                  "reserved_handle": "",
+                  "used": true,
+                  "revoked": false
+                },
+                "4": {
+                  "minter": "alice",
+                  "role": "member",
+                  "reserved_handle": "",
+                  "used": false,
+                  "revoked": false
+                }
+              },
+              "pen_codes": {},
+              "devices": {
+                "1": {
+                  "owner_handle": "alice",
+                  "kind": "personal"
+                },
+                "2": {
+                  "owner_handle": "bob",
+                  "kind": "personal"
+                },
+                "3": {
+                  "owner_handle": "carol",
+                  "kind": "personal"
+                },
+                "5": {
+                  "owner_handle": "bob",
+                  "kind": "server"
+                },
+                "6": {
+                  "owner_handle": "carol",
+                  "kind": "server"
+                }
+              },
+              "relink_codes": {},
+              "names": {},
+              "retired_private": []
+            }
+          }
+        },
+        {
+          "index": 19,
+          "input": {
+            "op": "redeem_invite",
+            "actor": "",
+            "target": "erin",
+            "role": "",
+            "reserved_handle": "",
+            "id": 4,
+            "revoke_members": false,
+            "device_kind": "",
+            "name": "",
+            "allocate_new": false,
+            "set_unlisted": false,
+            "unlisted": false,
+            "set_pen_only": false,
+            "pen_only": false
+          },
+          "expected": {
+            "action": "redeem_invite_ok",
+            "result": "ok",
+            "err": "",
+            "state": {
+              "members": {
+                "alice": {
+                  "role": "owner",
+                  "status": "active",
+                  "pen_code_id": 0
+                },
+                "bob": {
+                  "role": "member",
+                  "status": "active",
+                  "pen_code_id": 0
+                },
+                "carol": {
+                  "role": "member",
+                  "status": "active",
+                  "pen_code_id": 0
+                },
+                "dave": {
+                  "role": "member",
+                  "status": "removed",
+                  "pen_code_id": 0
+                },
+                "erin": {
+                  "role": "member",
+                  "status": "active",
+                  "pen_code_id": 0
+                }
+              },
+              "invites": {
+                "1": {
+                  "minter": "alice",
+                  "role": "member",
+                  "reserved_handle": "",
+                  "used": true,
+                  "revoked": false
+                },
+                "2": {
+                  "minter": "alice",
+                  "role": "member",
+                  "reserved_handle": "",
+                  "used": true,
+                  "revoked": false
+                },
+                "3": {
+                  "minter": "alice",
+                  "role": "member",
+                  "reserved_handle": "",
+                  "used": true,
+                  "revoked": false
+                },
+                "4": {
+                  "minter": "alice",
+                  "role": "member",
+                  "reserved_handle": "",
+                  "used": true,
+                  "revoked": false
+                }
+              },
+              "pen_codes": {},
+              "devices": {
+                "1": {
+                  "owner_handle": "alice",
+                  "kind": "personal"
+                },
+                "2": {
+                  "owner_handle": "bob",
+                  "kind": "personal"
+                },
+                "3": {
+                  "owner_handle": "carol",
+                  "kind": "personal"
+                },
+                "5": {
+                  "owner_handle": "bob",
+                  "kind": "server"
+                },
+                "6": {
+                  "owner_handle": "carol",
+                  "kind": "server"
                 },
                 "8": {
-                  "owner_handle": "alice",
+                  "owner_handle": "erin",
                   "kind": "personal"
                 }
               },
@@ -34243,7 +34322,7 @@
       ]
     },
     {
-      "name": "testPromoteDemoteCannotBypassOwnerReserveTest",
+      "name": "testPromoteDemoteAndOwnerRotationCannotBypassDeviceCapTest",
       "kind": "scenario",
       "seed": "1",
       "steps": [
@@ -35218,9 +35297,9 @@
             "pen_only": false
           },
           "expected": {
-            "action": "mint_device_ok",
-            "result": "ok",
-            "err": "",
+            "action": "mint_device_cap",
+            "result": "err",
+            "err": "device_cap",
             "state": {
               "members": {
                 "alice": {
@@ -35292,10 +35371,6 @@
                 "7": {
                   "owner_handle": "dave",
                   "kind": "server"
-                },
-                "8": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
                 }
               },
               "relink_codes": {},
@@ -35306,115 +35381,6 @@
         },
         {
           "index": 13,
-          "input": {
-            "op": "mint_device",
-            "actor": "alice",
-            "target": "alice",
-            "role": "",
-            "reserved_handle": "",
-            "id": 0,
-            "revoke_members": false,
-            "device_kind": "personal",
-            "name": "",
-            "allocate_new": false,
-            "set_unlisted": false,
-            "unlisted": false,
-            "set_pen_only": false,
-            "pen_only": false
-          },
-          "expected": {
-            "action": "mint_device_ok",
-            "result": "ok",
-            "err": "",
-            "state": {
-              "members": {
-                "alice": {
-                  "role": "owner",
-                  "status": "active",
-                  "pen_code_id": 0
-                },
-                "bob": {
-                  "role": "owner",
-                  "status": "active",
-                  "pen_code_id": 0
-                },
-                "carol": {
-                  "role": "member",
-                  "status": "active",
-                  "pen_code_id": 0
-                },
-                "dave": {
-                  "role": "member",
-                  "status": "active",
-                  "pen_code_id": 0
-                }
-              },
-              "invites": {
-                "1": {
-                  "minter": "alice",
-                  "role": "admin",
-                  "reserved_handle": "",
-                  "used": true,
-                  "revoked": false
-                },
-                "2": {
-                  "minter": "alice",
-                  "role": "member",
-                  "reserved_handle": "",
-                  "used": true,
-                  "revoked": false
-                },
-                "3": {
-                  "minter": "alice",
-                  "role": "member",
-                  "reserved_handle": "",
-                  "used": true,
-                  "revoked": false
-                }
-              },
-              "pen_codes": {},
-              "devices": {
-                "1": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "3": {
-                  "owner_handle": "carol",
-                  "kind": "personal"
-                },
-                "4": {
-                  "owner_handle": "dave",
-                  "kind": "personal"
-                },
-                "5": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                },
-                "6": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                },
-                "7": {
-                  "owner_handle": "dave",
-                  "kind": "server"
-                },
-                "8": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "9": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                }
-              },
-              "relink_codes": {},
-              "names": {},
-              "retired_private": []
-            }
-          }
-        },
-        {
-          "index": 14,
           "input": {
             "op": "issue_relink",
             "actor": "alice",
@@ -35506,14 +35472,6 @@
                 "7": {
                   "owner_handle": "dave",
                   "kind": "server"
-                },
-                "8": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "9": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
                 }
               },
               "relink_codes": {},
@@ -35523,7 +35481,7 @@
           }
         },
         {
-          "index": 15,
+          "index": 14,
           "input": {
             "op": "set_role",
             "actor": "alice",
@@ -35615,14 +35573,6 @@
                 "7": {
                   "owner_handle": "dave",
                   "kind": "server"
-                },
-                "8": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "9": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
                 }
               },
               "relink_codes": {},
@@ -35632,7 +35582,7 @@
           }
         },
         {
-          "index": 16,
+          "index": 15,
           "input": {
             "op": "mint_device",
             "actor": "carol",
@@ -35724,14 +35674,6 @@
                 "7": {
                   "owner_handle": "dave",
                   "kind": "server"
-                },
-                "8": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "9": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
                 }
               },
               "relink_codes": {},
@@ -35741,7 +35683,7 @@
           }
         },
         {
-          "index": 17,
+          "index": 16,
           "input": {
             "op": "set_role",
             "actor": "alice",
@@ -35833,14 +35775,6 @@
                 "7": {
                   "owner_handle": "dave",
                   "kind": "server"
-                },
-                "8": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "9": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
                 }
               },
               "relink_codes": {},
@@ -35850,7 +35784,7 @@
           }
         },
         {
-          "index": 18,
+          "index": 17,
           "input": {
             "op": "set_role",
             "actor": "alice",
@@ -35942,14 +35876,6 @@
                 "7": {
                   "owner_handle": "dave",
                   "kind": "server"
-                },
-                "8": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "9": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
                 }
               },
               "relink_codes": {},
@@ -35959,7 +35885,7 @@
           }
         },
         {
-          "index": 19,
+          "index": 18,
           "input": {
             "op": "mint_device",
             "actor": "bob",
@@ -36051,14 +35977,6 @@
                 "7": {
                   "owner_handle": "dave",
                   "kind": "server"
-                },
-                "8": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "9": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
                 }
               },
               "relink_codes": {},
@@ -36068,7 +35986,7 @@
           }
         },
         {
-          "index": 20,
+          "index": 19,
           "input": {
             "op": "set_role",
             "actor": "bob",
@@ -36160,14 +36078,6 @@
                 "7": {
                   "owner_handle": "dave",
                   "kind": "server"
-                },
-                "8": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "9": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
                 }
               },
               "relink_codes": {},
@@ -36177,14 +36087,14 @@
           }
         },
         {
-          "index": 21,
+          "index": 20,
           "input": {
             "op": "delete_device",
-            "actor": "alice",
+            "actor": "carol",
             "target": "",
             "role": "",
             "reserved_handle": "",
-            "id": 8,
+            "id": 5,
             "revoke_members": false,
             "device_kind": "",
             "name": "",
@@ -36258,10 +36168,6 @@
                   "owner_handle": "dave",
                   "kind": "personal"
                 },
-                "5": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                },
                 "6": {
                   "owner_handle": "carol",
                   "kind": "server"
@@ -36269,10 +36175,6 @@
                 "7": {
                   "owner_handle": "dave",
                   "kind": "server"
-                },
-                "9": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
                 }
               },
               "relink_codes": {},
@@ -36282,7 +36184,7 @@
           }
         },
         {
-          "index": 22,
+          "index": 21,
           "input": {
             "op": "issue_relink",
             "actor": "alice",
@@ -36363,10 +36265,6 @@
                   "owner_handle": "dave",
                   "kind": "personal"
                 },
-                "5": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                },
                 "6": {
                   "owner_handle": "carol",
                   "kind": "server"
@@ -36374,10 +36272,6 @@
                 "7": {
                   "owner_handle": "dave",
                   "kind": "server"
-                },
-                "9": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
                 }
               },
               "relink_codes": {
@@ -36393,7 +36287,7 @@
           }
         },
         {
-          "index": 23,
+          "index": 22,
           "input": {
             "op": "redeem_relink",
             "actor": "",
@@ -36474,10 +36368,6 @@
                   "owner_handle": "dave",
                   "kind": "personal"
                 },
-                "5": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                },
                 "6": {
                   "owner_handle": "carol",
                   "kind": "server"
@@ -36486,11 +36376,7 @@
                   "owner_handle": "dave",
                   "kind": "server"
                 },
-                "9": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "10": {
+                "8": {
                   "owner_handle": "bob",
                   "kind": "personal"
                 }
@@ -36508,7 +36394,7 @@
           }
         },
         {
-          "index": 24,
+          "index": 23,
           "input": {
             "op": "mint_device",
             "actor": "bob",
@@ -36589,10 +36475,6 @@
                   "owner_handle": "dave",
                   "kind": "personal"
                 },
-                "5": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                },
                 "6": {
                   "owner_handle": "carol",
                   "kind": "server"
@@ -36601,11 +36483,7 @@
                   "owner_handle": "dave",
                   "kind": "server"
                 },
-                "9": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "10": {
+                "8": {
                   "owner_handle": "bob",
                   "kind": "personal"
                 }
@@ -36625,7 +36503,7 @@
       ]
     },
     {
-      "name": "testRelinkGuardsSupersedeAndDemotedOwnerAtomicityTest",
+      "name": "testRelinkGuardsSupersedeAndCapEnforcementTest",
       "kind": "scenario",
       "seed": "1",
       "steps": [
@@ -38644,6 +38522,212 @@
             "pen_only": false
           },
           "expected": {
+            "action": "issue_relink_device_cap",
+            "result": "err",
+            "err": "device_cap",
+            "state": {
+              "members": {
+                "alice": {
+                  "role": "owner",
+                  "status": "active",
+                  "pen_code_id": 0
+                },
+                "bob": {
+                  "role": "owner",
+                  "status": "active",
+                  "pen_code_id": 0
+                },
+                "carol": {
+                  "role": "member",
+                  "status": "active",
+                  "pen_code_id": 0
+                }
+              },
+              "invites": {
+                "1": {
+                  "minter": "alice",
+                  "role": "admin",
+                  "reserved_handle": "",
+                  "used": true,
+                  "revoked": false
+                },
+                "2": {
+                  "minter": "alice",
+                  "role": "member",
+                  "reserved_handle": "",
+                  "used": true,
+                  "revoked": false
+                }
+              },
+              "pen_codes": {},
+              "devices": {
+                "1": {
+                  "owner_handle": "alice",
+                  "kind": "personal"
+                },
+                "4": {
+                  "owner_handle": "carol",
+                  "kind": "server"
+                },
+                "5": {
+                  "owner_handle": "carol",
+                  "kind": "personal"
+                },
+                "6": {
+                  "owner_handle": "carol",
+                  "kind": "server"
+                },
+                "7": {
+                  "owner_handle": "carol",
+                  "kind": "server"
+                },
+                "8": {
+                  "owner_handle": "carol",
+                  "kind": "server"
+                }
+              },
+              "relink_codes": {
+                "1": {
+                  "target_handle": "carol",
+                  "used": false,
+                  "revoked": true
+                },
+                "2": {
+                  "target_handle": "carol",
+                  "used": false,
+                  "revoked": true
+                },
+                "3": {
+                  "target_handle": "carol",
+                  "used": true,
+                  "revoked": false
+                }
+              },
+              "names": {},
+              "retired_private": []
+            }
+          }
+        },
+        {
+          "index": 25,
+          "input": {
+            "op": "delete_device",
+            "actor": "carol",
+            "target": "",
+            "role": "",
+            "reserved_handle": "",
+            "id": 8,
+            "revoke_members": false,
+            "device_kind": "",
+            "name": "",
+            "allocate_new": false,
+            "set_unlisted": false,
+            "unlisted": false,
+            "set_pen_only": false,
+            "pen_only": false
+          },
+          "expected": {
+            "action": "delete_device_ok",
+            "result": "ok",
+            "err": "",
+            "state": {
+              "members": {
+                "alice": {
+                  "role": "owner",
+                  "status": "active",
+                  "pen_code_id": 0
+                },
+                "bob": {
+                  "role": "owner",
+                  "status": "active",
+                  "pen_code_id": 0
+                },
+                "carol": {
+                  "role": "member",
+                  "status": "active",
+                  "pen_code_id": 0
+                }
+              },
+              "invites": {
+                "1": {
+                  "minter": "alice",
+                  "role": "admin",
+                  "reserved_handle": "",
+                  "used": true,
+                  "revoked": false
+                },
+                "2": {
+                  "minter": "alice",
+                  "role": "member",
+                  "reserved_handle": "",
+                  "used": true,
+                  "revoked": false
+                }
+              },
+              "pen_codes": {},
+              "devices": {
+                "1": {
+                  "owner_handle": "alice",
+                  "kind": "personal"
+                },
+                "4": {
+                  "owner_handle": "carol",
+                  "kind": "server"
+                },
+                "5": {
+                  "owner_handle": "carol",
+                  "kind": "personal"
+                },
+                "6": {
+                  "owner_handle": "carol",
+                  "kind": "server"
+                },
+                "7": {
+                  "owner_handle": "carol",
+                  "kind": "server"
+                }
+              },
+              "relink_codes": {
+                "1": {
+                  "target_handle": "carol",
+                  "used": false,
+                  "revoked": true
+                },
+                "2": {
+                  "target_handle": "carol",
+                  "used": false,
+                  "revoked": true
+                },
+                "3": {
+                  "target_handle": "carol",
+                  "used": true,
+                  "revoked": false
+                }
+              },
+              "names": {},
+              "retired_private": []
+            }
+          }
+        },
+        {
+          "index": 26,
+          "input": {
+            "op": "issue_relink",
+            "actor": "alice",
+            "target": "bob",
+            "role": "",
+            "reserved_handle": "",
+            "id": 0,
+            "revoke_members": false,
+            "device_kind": "",
+            "name": "",
+            "allocate_new": false,
+            "set_unlisted": false,
+            "unlisted": false,
+            "set_pen_only": false,
+            "pen_only": false
+          },
+          "expected": {
             "action": "issue_relink_ok",
             "result": "ok",
             "err": "",
@@ -38702,230 +38786,6 @@
                 "7": {
                   "owner_handle": "carol",
                   "kind": "server"
-                },
-                "8": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                }
-              },
-              "relink_codes": {
-                "1": {
-                  "target_handle": "carol",
-                  "used": false,
-                  "revoked": true
-                },
-                "2": {
-                  "target_handle": "carol",
-                  "used": false,
-                  "revoked": true
-                },
-                "3": {
-                  "target_handle": "carol",
-                  "used": true,
-                  "revoked": false
-                },
-                "4": {
-                  "target_handle": "bob",
-                  "used": false,
-                  "revoked": false
-                }
-              },
-              "names": {},
-              "retired_private": []
-            }
-          }
-        },
-        {
-          "index": 25,
-          "input": {
-            "op": "set_role",
-            "actor": "alice",
-            "target": "bob",
-            "role": "member",
-            "reserved_handle": "",
-            "id": 0,
-            "revoke_members": false,
-            "device_kind": "",
-            "name": "",
-            "allocate_new": false,
-            "set_unlisted": false,
-            "unlisted": false,
-            "set_pen_only": false,
-            "pen_only": false
-          },
-          "expected": {
-            "action": "set_role_ok",
-            "result": "ok",
-            "err": "",
-            "state": {
-              "members": {
-                "alice": {
-                  "role": "owner",
-                  "status": "active",
-                  "pen_code_id": 0
-                },
-                "bob": {
-                  "role": "member",
-                  "status": "active",
-                  "pen_code_id": 0
-                },
-                "carol": {
-                  "role": "member",
-                  "status": "active",
-                  "pen_code_id": 0
-                }
-              },
-              "invites": {
-                "1": {
-                  "minter": "alice",
-                  "role": "admin",
-                  "reserved_handle": "",
-                  "used": true,
-                  "revoked": false
-                },
-                "2": {
-                  "minter": "alice",
-                  "role": "member",
-                  "reserved_handle": "",
-                  "used": true,
-                  "revoked": false
-                }
-              },
-              "pen_codes": {},
-              "devices": {
-                "1": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "4": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                },
-                "5": {
-                  "owner_handle": "carol",
-                  "kind": "personal"
-                },
-                "6": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                },
-                "7": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                },
-                "8": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                }
-              },
-              "relink_codes": {
-                "1": {
-                  "target_handle": "carol",
-                  "used": false,
-                  "revoked": true
-                },
-                "2": {
-                  "target_handle": "carol",
-                  "used": false,
-                  "revoked": true
-                },
-                "3": {
-                  "target_handle": "carol",
-                  "used": true,
-                  "revoked": false
-                },
-                "4": {
-                  "target_handle": "bob",
-                  "used": false,
-                  "revoked": false
-                }
-              },
-              "names": {},
-              "retired_private": []
-            }
-          }
-        },
-        {
-          "index": 26,
-          "input": {
-            "op": "redeem_relink",
-            "actor": "",
-            "target": "",
-            "role": "",
-            "reserved_handle": "",
-            "id": 4,
-            "revoke_members": false,
-            "device_kind": "",
-            "name": "",
-            "allocate_new": false,
-            "set_unlisted": false,
-            "unlisted": false,
-            "set_pen_only": false,
-            "pen_only": false
-          },
-          "expected": {
-            "action": "redeem_relink_device_cap",
-            "result": "err",
-            "err": "network_full",
-            "state": {
-              "members": {
-                "alice": {
-                  "role": "owner",
-                  "status": "active",
-                  "pen_code_id": 0
-                },
-                "bob": {
-                  "role": "member",
-                  "status": "active",
-                  "pen_code_id": 0
-                },
-                "carol": {
-                  "role": "member",
-                  "status": "active",
-                  "pen_code_id": 0
-                }
-              },
-              "invites": {
-                "1": {
-                  "minter": "alice",
-                  "role": "admin",
-                  "reserved_handle": "",
-                  "used": true,
-                  "revoked": false
-                },
-                "2": {
-                  "minter": "alice",
-                  "role": "member",
-                  "reserved_handle": "",
-                  "used": true,
-                  "revoked": false
-                }
-              },
-              "pen_codes": {},
-              "devices": {
-                "1": {
-                  "owner_handle": "alice",
-                  "kind": "personal"
-                },
-                "4": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                },
-                "5": {
-                  "owner_handle": "carol",
-                  "kind": "personal"
-                },
-                "6": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                },
-                "7": {
-                  "owner_handle": "carol",
-                  "kind": "server"
-                },
-                "8": {
-                  "owner_handle": "carol",
-                  "kind": "server"
                 }
               },
               "relink_codes": {
@@ -38958,14 +38818,14 @@
         {
           "index": 27,
           "input": {
-            "op": "delete_device",
-            "actor": "carol",
-            "target": "",
+            "op": "mint_device",
+            "actor": "alice",
+            "target": "alice",
             "role": "",
             "reserved_handle": "",
-            "id": 8,
+            "id": 0,
             "revoke_members": false,
-            "device_kind": "",
+            "device_kind": "personal",
             "name": "",
             "allocate_new": false,
             "set_unlisted": false,
@@ -38974,9 +38834,9 @@
             "pen_only": false
           },
           "expected": {
-            "action": "delete_device_ok",
-            "result": "ok",
-            "err": "",
+            "action": "mint_device_cap",
+            "result": "err",
+            "err": "device_cap",
             "state": {
               "members": {
                 "alice": {
@@ -38985,7 +38845,7 @@
                   "pen_code_id": 0
                 },
                 "bob": {
-                  "role": "member",
+                  "role": "owner",
                   "status": "active",
                   "pen_code_id": 0
                 },
@@ -39091,7 +38951,7 @@
                   "pen_code_id": 0
                 },
                 "bob": {
-                  "role": "member",
+                  "role": "owner",
                   "status": "active",
                   "pen_code_id": 0
                 },

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"regexp"
 	"strings"
 	"sync"
@@ -32,26 +31,12 @@ const (
 	defaultMaxMemberCertsPerDay    = 25
 	defaultMaxMemberACMETXTPerHour = 60
 	defaultPresenceTTL             = 5 * time.Second
-	// OwnerDeviceReserve is the pen-wide personal-device reserve above MaxDevices
-	// shared by active owners so an owner can replace or add a personal device to
-	// manage the pen even when the pen is at MaxDevices.
-	OwnerDeviceReserve = store.OwnerDeviceReserve
 )
 
 func defaultPositive[T ~int | ~int64](v *T, def T) {
 	if *v <= 0 {
 		*v = def
 	}
-}
-
-func addDeviceReserve(maxDevices int) int {
-	if maxDevices <= 0 {
-		return 0
-	}
-	if maxDevices > math.MaxInt-OwnerDeviceReserve {
-		return math.MaxInt
-	}
-	return maxDevices + OwnerDeviceReserve
 }
 
 type Config struct {

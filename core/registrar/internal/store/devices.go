@@ -84,8 +84,7 @@ func (s *Store) InsertDevice(d *Device) error {
 // so overlapping serve + CLI syncs never mistake an already-enrolled device
 // for an over-cap stray), verifies that the owning member is still active
 // whenever keyID > 0 (returning *MemberStatusError otherwise), and enforces
-// baseMaxDevices (when > 0) using the member's live SQLite role/status for
-// OwnerDeviceReserve admission.
+// baseMaxDevices (when > 0) across all non-CLI devices uniformly.
 func (s *Store) EnrollDeviceCapped(d *Device, keyID int64, baseMaxDevices int) error {
 	return s.EnrollDeviceCappedAudited(d, keyID, baseMaxDevices, nil)
 }
@@ -104,8 +103,8 @@ func (s *Store) EnrollDeviceCappedAudited(d *Device, keyID int64, baseMaxDevices
 		}
 		ts := s.unixNow()
 		if keyID > 0 || baseMaxDevices > 0 {
-			var memberRole, memberStatus string
-			if err := c.QueryRowContext(ctx, `SELECT role, status FROM members WHERE id = ?`, d.MemberID).Scan(&memberRole, &memberStatus); err != nil {
+			var memberStatus string
+			if err := c.QueryRowContext(ctx, `SELECT status FROM members WHERE id = ?`, d.MemberID).Scan(&memberStatus); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
 					return ErrNotFound
 				}
@@ -115,7 +114,7 @@ func (s *Store) EnrollDeviceCappedAudited(d *Device, keyID int64, baseMaxDevices
 				return &MemberStatusError{Status: memberStatus}
 			}
 			if baseMaxDevices > 0 {
-				if err := checkDeviceSlotAdmissionTx(ctx, c, memberRole, memberStatus, d.Kind, baseMaxDevices, false, 0, ts); err != nil {
+				if err := checkDeviceSlotAdmissionTx(ctx, c, memberStatus, baseMaxDevices, false, 0, ts); err != nil {
 					return err
 				}
 			}

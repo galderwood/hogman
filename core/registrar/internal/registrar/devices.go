@@ -258,11 +258,7 @@ func (s *Service) issueDeviceKeyInternal(ctx context.Context, a Actor, handle, k
 		if err != nil {
 			return nil, err
 		}
-		capLimit := maxDevices
-		if m.Role == "owner" && m.Status == "active" && kind == "personal" {
-			capLimit = addDeviceReserve(maxDevices)
-		}
-		if live+totalOpen >= capLimit {
+		if live+totalOpen >= maxDevices {
 			return nil, conflict("this network has reached its device limit (%d)", s.cfg.MaxDevices)
 		}
 	}

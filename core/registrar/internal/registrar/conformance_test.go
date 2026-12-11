@@ -32,7 +32,7 @@ import (
 
 // expectedRegistrarConformanceSHA256 pins the LF-normalized SHA-256 of the
 // cross-repo Quint conformance fixture generated from formal/registrar/registrar.qnt.
-const expectedRegistrarConformanceSHA256 = "402a1075eec10bdad86a3b939708f73c4e43ac6fe03c0573b4cc59010f41272d"
+const expectedRegistrarConformanceSHA256 = "10686296530c716fea2853a8002ba8b1faf646c0a6c6ffb0aaf875bfe96876b5"
 
 // Conformance JSON schema emitted by formal/registrar/gen_conformance.mjs.
 type registrarConformanceFile struct {
@@ -45,11 +45,10 @@ type registrarConformanceFile struct {
 }
 
 type registrarConformanceConst struct {
-	MaxMembers         int `json:"max_members"`
-	MaxDevices         int `json:"max_devices"`
-	OwnerDeviceReserve int `json:"owner_device_reserve"`
-	MaxNamesPerMember  int `json:"max_names_per_member"`
-	PenCodeMaxUses     int `json:"pen_code_max_uses"`
+	MaxMembers        int `json:"max_members"`
+	MaxDevices        int `json:"max_devices"`
+	MaxNamesPerMember int `json:"max_names_per_member"`
+	PenCodeMaxUses    int `json:"pen_code_max_uses"`
 }
 
 type registrarConformanceCase struct {
@@ -995,10 +994,6 @@ func TestQuintRegistrarConformanceReplay(t *testing.T) {
 	if len(cf.ModelSHA256) != 64 {
 		t.Fatalf("unexpected model_sha256=%q", cf.ModelSHA256)
 	}
-	if cf.Constants.OwnerDeviceReserve != registrar.OwnerDeviceReserve {
-		t.Fatalf("fixture owner_device_reserve=%d, want registrar.OwnerDeviceReserve=%d",
-			cf.Constants.OwnerDeviceReserve, registrar.OwnerDeviceReserve)
-	}
 	if len(cf.Traces) != 19 {
 		t.Fatalf("expected exactly 19 conformance traces, got %d", len(cf.Traces))
 	}
@@ -1202,11 +1197,10 @@ func TestQuintRegistrarConformanceReplay(t *testing.T) {
 func TestCoreMinterSuspendResumeDemotionAndKickCascade(t *testing.T) {
 	t.Parallel()
 	consts := registrarConformanceConst{
-		MaxMembers:         4,
-		MaxDevices:         6,
-		OwnerDeviceReserve: registrar.OwnerDeviceReserve,
-		MaxNamesPerMember:  2,
-		PenCodeMaxUses:     3,
+		MaxMembers:        4,
+		MaxDevices:        6,
+		MaxNamesPerMember: 2,
+		PenCodeMaxUses:    3,
 	}
 	h := newCoreReplayHarness(t, consts)
 	mustOK := func(label string, inp registrarConformanceInput) {

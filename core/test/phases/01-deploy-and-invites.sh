@@ -51,6 +51,24 @@ cat "$ACME/certs/ca.crt" "$ACME/issued-root.crt" > "$ACME/bundle.crt"
 chmod 644 "$ACME/issued-root.crt" "$ACME/bundle.crt"
 
 rsync -a --exclude data --exclude .env "$SRC/" "$WORK/"
+# Pin the ephemeral E2E Ed25519 public key into the throwaway $WORK copy of start.sh
+# so the test front door's /start accepts E2E-signed SHA256SUMS.sig without any
+# runtime override in start.sh or mutation of the git-tracked core/join-page/start.sh.
+if [ -f "$WORK/prebuilt/test-bins/e2e-ed25519.pub.pem" ]; then
+  python3 - "$WORK/join-page/start.sh" "$WORK/prebuilt/test-bins/e2e-ed25519.pub.pem" <<'PYEOF' || exit 1
+import re, sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+pub = open(sys.argv[2], "r", encoding="utf-8").read().strip()
+updated, count = re.subn(
+    r"HOGMAN_RELEASE_ED25519_PUBKEYS_PEM='[^']+'",
+    f"HOGMAN_RELEASE_ED25519_PUBKEYS_PEM='{pub}'",
+    src,
+    count=1,
+)
+assert count == 1, "start.sh missing HOGMAN_RELEASE_ED25519_PUBKEYS_PEM"
+open(sys.argv[1], "w", encoding="utf-8").write(updated)
+PYEOF
+fi
 cd "$WORK"
 cat > .env <<EOF
 NETWORK=bobo

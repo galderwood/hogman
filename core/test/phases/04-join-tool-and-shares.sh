@@ -65,6 +65,16 @@ step "The join page's own command, pasted into a terminal (zsh and bash)"
 # additions are the flags a terminal without a keyboard needs.
 dc up -d zsh-laptop bash-laptop
 for c in zsh-laptop bash-laptop; do retry 20 run "$c" test -s /etc/ssl/certs/ca-certificates.crt; done
+
+# Negative E2E check: the untouched production core/join-page/start.sh (pinned to
+# production releasesig keys) MUST refuse the E2E-signed SHA256SUMS fail-closed.
+if [ -f "$WORK/prebuilt/test-bins/e2e-ed25519.pub.pem" ]; then
+  neg_link="$($H invite create --note "prod-pin negative check" | awk '/^link:/ {print $2}')"
+  neg_out="$(dc exec -T zsh-laptop sh -s -- "$neg_link" --no-open --handle negcheck --hostname zsh-laptop < "$SRC/join-page/start.sh" 2>&1)"; neg_rc=$?
+  check "production-pinned start.sh refuses E2E-signed SHA256SUMS fail-closed (exit $neg_rc)" bash -c 'test "$1" != 0 && grep -q "release signature verification failed" <<<"$2"' _ "$neg_rc" "$neg_out"
+  check "... and did not install ~/hogman" bash -c '! run zsh-laptop test -e "$HOME/hogman"'
+fi
+
 paste_join() {  # paste_join <container> <shell> <handle>
   local c="$1" shell="$2" handle="$3" link cmd
   link="$($H invite create --note "$handle (pasted join command)" | awk '/^link:/ {print $2}')"

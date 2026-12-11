@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"os"
 	"slices"
@@ -34,6 +36,12 @@ const (
 
 	// MaxControlErrorBodyBytes caps error responses read from control endpoints.
 	MaxControlErrorBodyBytes = 16 << 10
+
+	// Per-request batch limits enforced by control's POST /api/pen-lock/state (M-2).
+	MaxStateUploadDevices     = 64
+	MaxStateUploadDelegations = 64
+	MaxStateUploadSites       = 64
+	MaxStateUploadRevocations = 128
 
 	// StaleSyncThresholdSeconds is the 24h freeze-detection warning window.
 	StaleSyncThresholdSeconds int64 = 24 * 60 * 60
@@ -220,6 +228,7 @@ type StateWarnings struct {
 	ExpiringSoonWarnings []ExpiringArtifactWarning
 	RevLogGap            bool
 	EquivocationDetected bool
+	Reconciling          bool
 }
 
 // SyncResult reports the outcome and warnings of SyncFromControl.
@@ -229,6 +238,8 @@ type SyncResult struct {
 	UpdatedDeviceAttestations int
 	UpdatedSiteAttestations   int
 	RejectedArtifacts         int
+	ReconciledUploads         int
+	Reconciling               bool
 	StaleWarning              bool
 	ExpiringSoonWarnings      []ExpiringArtifactWarning
 	RevLogGap                 bool
@@ -310,9 +321,12 @@ type Manager struct {
 	Clock           func() time.Time
 	OnSecurityAlert func(AUMDiffAlert)
 
-	state           *PinState
-	rev             verify.RevocationState
-	pinViolationErr error
+	state            *PinState
+	rev              verify.RevocationState
+	revEntryHashes   map[[penlock.HashSize]byte]struct{}
+	revHashSourceLen int
+	reconciling      bool
+	pinViolationErr  error
 }
 
 // NewManager initializes a Manager rooted at dir. If <dir>/penlock.json does
@@ -349,7 +363,36 @@ func NewManager(dir string, clock func() time.Time) (*Manager, error) {
 		m.rev = rev
 	}
 	m.state = st
+	m.rebuildRevEntryHashesLocked()
 	return m, nil
+}
+
+func (m *Manager) rebuildRevEntryHashesLocked() {
+	if m.state == nil || len(m.state.RevocationEntries) == 0 {
+		m.revEntryHashes = make(map[[penlock.HashSize]byte]struct{})
+		m.revHashSourceLen = 0
+		return
+	}
+	hashes := make(map[[penlock.HashSize]byte]struct{}, len(m.state.RevocationEntries))
+	for _, b64 := range m.state.RevocationEntries {
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		hashes[sha256.Sum256(raw)] = struct{}{}
+	}
+	m.revEntryHashes = hashes
+	m.revHashSourceLen = len(m.state.RevocationEntries)
+}
+
+func (m *Manager) persistedRevHashesLocked() map[[penlock.HashSize]byte]struct{} {
+	if m.state == nil {
+		return nil
+	}
+	if m.revEntryHashes == nil || m.revHashSourceLen != len(m.state.RevocationEntries) {
+		m.rebuildRevEntryHashesLocked()
+	}
+	return m.revEntryHashes
 }
 
 func (m *Manager) nowUnix() int64 {
@@ -508,8 +551,66 @@ func (m *Manager) SetPinState(st *PinState) error {
 	}
 	m.state = cp
 	m.rev = rev
+	m.rebuildRevEntryHashesLocked()
 	m.pinViolationErr = nil
 	return nil
+}
+
+// ActiveRevocationEntries returns cloned raw canonical CBOR bytes of persisted
+// RevocationEntry items signed by currently active, non-removed authority keys
+// (filtering out historical entries from removed keys so routine pushes and
+// B2 anti-entropy never re-push removed-key entries, H-1).
+func (m *Manager) ActiveRevocationEntries() [][]byte {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.state == nil || !m.state.Enabled || len(m.state.RevocationEntries) == 0 {
+		return nil
+	}
+	snap, err := m.state.ToAuthoritySnapshot()
+	if err != nil {
+		return nil
+	}
+	out := make([][]byte, 0, len(m.state.RevocationEntries))
+	for _, b64 := range m.state.RevocationEntries {
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		if !isActiveSignerRevocation(snap, raw) {
+			continue
+		}
+		out = append(out, raw)
+	}
+	return out
+}
+
+// ActiveRevocationEntriesBase64 returns cloned standard base64 strings of
+// persisted RevocationEntry items signed by currently active, non-removed
+// authority keys (never nil when empty, suitable for JSON encoding, H-1).
+func (m *Manager) ActiveRevocationEntriesBase64() []string {
+	entries := m.ActiveRevocationEntries()
+	if len(entries) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(entries))
+	for i, raw := range entries {
+		out[i] = base64.StdEncoding.EncodeToString(raw)
+	}
+	return out
+}
+
+func isActiveSignerRevocation(snap verify.AuthoritySnapshot, raw []byte) bool {
+	rv, err := penlock.DecodeRevocationEntry(raw)
+	if err != nil || len(rv.SignerKeyID) != penlock.PubKeySize {
+		return false
+	}
+	var kid [penlock.PubKeySize]byte
+	copy(kid[:], rv.SignerKeyID)
+	_, err = snap.ActiveKey(kid)
+	return err == nil
 }
 
 // RevocationEntries returns cloned raw canonical CBOR bytes of all persisted
@@ -575,20 +676,42 @@ func (m *Manager) IngestRevocationEntries(rawEntries [][]byte) (accepted int, al
 	nowUnix := m.nowUnix()
 	nextRev := m.rev.Clone()
 	nextWatermark := m.state.OwnerWatermarkUnix
-	var newB64 []string
+	persistedHashes := m.persistedRevHashesLocked()
+	batchSeen := make(map[[penlock.HashSize]byte]struct{}, len(rawEntries))
+	var (
+		newB64    []string
+		newHashes [][penlock.HashSize]byte
+	)
 
 	for _, raw := range rawEntries {
+		// H-1 / M-6: Fast SHA-256 pre-verify deduplication BEFORE CBOR decode,
+		// active-key lookup, or Ed25519 verification. Already-persisted entries
+		// (including historical K_old entries retained locally) are skipped
+		// immediately without CPU amplification or aborting the batch.
+		sum := sha256.Sum256(raw)
+		if _, exists := persistedHashes[sum]; exists {
+			alreadyPresent++
+			continue
+		}
+		if _, dupInBatch := batchSeen[sum]; dupInBatch {
+			alreadyPresent++
+			continue
+		}
+
 		appliedRev, verdict, err := verify.ApplyRevocationEntry(snap, nextRev, raw, nowUnix)
 		if err != nil {
 			return 0, 0, err
 		}
 		nextRev = appliedRev
 		if verdict.Duplicate {
+			batchSeen[sum] = struct{}{}
 			alreadyPresent++
 			continue
 		}
+		batchSeen[sum] = struct{}{}
 		accepted++
 		newB64 = append(newB64, base64.StdEncoding.EncodeToString(raw))
+		newHashes = append(newHashes, sum)
 		if verdict.WatermarkEligible {
 			nextWatermark = verify.AdvanceOwnerWatermark(nextWatermark, verdict.Entry.IssuedAt, nowUnix, true)
 		}
@@ -611,6 +734,10 @@ func (m *Manager) IngestRevocationEntries(rawEntries [][]byte) (accepted int, al
 	}
 	m.state = nextState
 	m.rev = nextRev
+	for _, h := range newHashes {
+		m.revEntryHashes[h] = struct{}{}
+	}
+	m.revHashSourceLen = len(nextState.RevocationEntries)
 	return accepted, alreadyPresent, nil
 }
 
@@ -847,6 +974,11 @@ func (m *Manager) CheckLockPin(ctx context.Context, lc LocalTKAClient, closeFn f
 		return triggerViolation("TKA head rolled back to strict ancestor")
 	}
 
+	// Prune orphaned fork AUMs from the persisted chain map, keeping strictly
+	// the canonical ancestry walk from newHeadHex back to pinned.GenesisAUMHash
+	// (preserving pre-compaction canonical ancestors such as key_added_aum).
+	prunedChain := pruneCanonicalChain(parsed.chain, newHeadHex)
+
 	// Compute updated active keys and permanently removed key IDs.
 	curTrusted := extractTrustedKeys(st.TrustedKeys)
 	removed := make(map[string]bool, len(pinned.PermanentlyRemovedKeyIDs)+len(parsed.removedKeyIDs))
@@ -909,11 +1041,11 @@ func (m *Manager) CheckLockPin(ctx context.Context, lc LocalTKAClient, closeFn f
 		!maps.Equal(nextState.LastAUMKeys, curTrusted) ||
 		nextState.LastDisablementCount != newDisablementCount ||
 		!slices.Equal(nextState.LastDisablementValues, newDisablementValues) ||
-		len(parsed.chain) != len(nextState.CanonicalChain)
+		!canonicalChainKeysEqual(prunedChain, nextState.CanonicalChain)
 
 	if changed {
 		nextState.HeadAUMHash = newHeadHex
-		nextState.CanonicalChain = parsed.chain
+		nextState.CanonicalChain = prunedChain
 		nextState.ActiveKeys = newActive
 		nextState.PermanentlyRemovedKeyIDs = removed
 		nextState.LastAUMKeys = curTrusted
@@ -944,6 +1076,7 @@ func (m *Manager) CheckLockPin(ctx context.Context, lc LocalTKAClient, closeFn f
 		}
 		m.rev = nextRev
 		m.state = nextState
+		m.rebuildRevEntryHashesLocked()
 	}
 	m.mu.Unlock()
 
@@ -953,6 +1086,39 @@ func (m *Manager) CheckLockPin(ctx context.Context, lc LocalTKAClient, closeFn f
 		}
 	}
 	return nil
+}
+
+func pruneCanonicalChain(chain map[string]PersistedChainEntry, headHex string) map[string]PersistedChainEntry {
+	pruned := make(map[string]PersistedChainEntry, len(chain))
+	cur := headHex
+	for cur != "" {
+		if _, seen := pruned[cur]; seen {
+			break
+		}
+		entry, ok := chain[cur]
+		if !ok {
+			break
+		}
+		pruned[cur] = entry
+		cur = entry.ParentHash
+	}
+	return pruned
+}
+
+func canonicalChainKeysEqual(a, b map[string]PersistedChainEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok ||
+			va.ParentHash != vb.ParentHash ||
+			va.Height != vb.Height ||
+			!slices.Equal(va.AddedKeyIDs, vb.AddedKeyIDs) {
+			return false
+		}
+	}
+	return true
 }
 
 func chainDescendsFrom(chain map[string]PersistedChainEntry, headHex, wantGenesisHex string) bool {
@@ -1152,7 +1318,118 @@ func (m *Manager) VerifyNonFirstGenesisPin(
 	}
 	m.state = pin
 	m.rev = verify.NewRevocationState()
+	m.rebuildRevEntryHashesLocked()
+	m.reconciling = false
 	m.pinViolationErr = nil
+	return nil
+}
+
+// MergeLocalSiteAttestation verifies and atomically merges a locally signed
+// direct or member-delegated SiteAttestation (including signed unshare
+// tombstones) into PinState so local proxy resolution immediately observes it.
+func (m *Manager) MergeLocalSiteAttestation(raw []byte) error {
+	if m == nil {
+		return verify.ErrAuthorityNotReady
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pinViolationErr != nil {
+		return m.pinViolationErr
+	}
+	if m.state == nil || !m.state.Enabled {
+		return verify.ErrAuthorityNotReady
+	}
+	snap, err := m.state.ToAuthoritySnapshot()
+	if err != nil {
+		return err
+	}
+	nowUnix := m.nowUnix()
+	vs, err := verify.VerifySiteAttestationDeferNodeRevocation(snap, m.rev, raw, nowUnix, m.state.OwnerWatermarkUnix)
+	if err != nil {
+		return err
+	}
+	if minSeq := m.state.MinObservedSiteSeq[vs.Attestation.FQDN]; vs.Attestation.SiteSeq < minSeq {
+		return verify.ErrSiteSeqRollback
+	}
+
+	nextState := m.state.Clone()
+	nextState.ensureMaps()
+	prefix := directKeyPrefix
+	if vs.IsDelegated {
+		prefix = memberKeyPrefix
+	}
+	storeKey := prefix + vs.Attestation.FQDN
+	canonB64 := base64.StdEncoding.EncodeToString(raw)
+	if existingB64, exists := nextState.SiteAttestations[storeKey]; exists && existingB64 != canonB64 {
+		if existingRaw, decErr := base64.StdEncoding.DecodeString(existingB64); decErr == nil {
+			if existingSite, cborErr := penlock.DecodeSiteAttestation(existingRaw); cborErr == nil {
+				if vs.Attestation.SiteSeq < existingSite.SiteSeq {
+					return verify.ErrSiteSeqRollback
+				}
+				if vs.Attestation.SiteSeq > existingSite.SiteSeq {
+					delete(nextState.SiteAttestationConflicts, storeKey)
+				}
+			}
+		}
+	}
+	nextState.SiteAttestations[storeKey] = canonB64
+	if vs.Attestation.SiteSeq > nextState.MinObservedSiteSeq[vs.Attestation.FQDN] {
+		nextState.MinObservedSiteSeq[vs.Attestation.FQDN] = vs.Attestation.SiteSeq
+	}
+	if !vs.IsDelegated {
+		nextState.OwnerWatermarkUnix = verify.AdvanceOwnerWatermark(nextState.OwnerWatermarkUnix, vs.Attestation.IssuedAt, nowUnix, true)
+		if nowUnix > nextState.LastSyncedUnix {
+			nextState.LastSyncedUnix = nowUnix
+		}
+	}
+	if err := SavePinState(m.Dir, nextState); err != nil {
+		return fmt.Errorf("penlock/runtime: persist local site attestation: %w", err)
+	}
+	m.state = nextState
+	return nil
+}
+
+// MergeLocalDeviceAttestation verifies and atomically merges a locally signed
+// DeviceAttestation into PinState.
+func (m *Manager) MergeLocalDeviceAttestation(raw []byte) error {
+	if m == nil {
+		return verify.ErrAuthorityNotReady
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pinViolationErr != nil {
+		return m.pinViolationErr
+	}
+	if m.state == nil || !m.state.Enabled {
+		return verify.ErrAuthorityNotReady
+	}
+	snap, err := m.state.ToAuthoritySnapshot()
+	if err != nil {
+		return err
+	}
+	nowUnix := m.nowUnix()
+	vd, err := verify.VerifyDeviceAttestationUnpinned(snap, m.rev, raw, nowUnix, m.state.OwnerWatermarkUnix)
+	if err != nil {
+		return err
+	}
+	nextState := m.state.Clone()
+	nextState.ensureMaps()
+	prefix := directKeyPrefix
+	if vd.IsDelegated {
+		prefix = memberKeyPrefix
+	}
+	storeKey := prefix + hex.EncodeToString(vd.Attestation.NodePubKey)
+	nextState.DeviceAttestations[storeKey] = base64.StdEncoding.EncodeToString(raw)
+	if !vd.IsDelegated {
+		nextState.OwnerWatermarkUnix = verify.AdvanceOwnerWatermark(nextState.OwnerWatermarkUnix, vd.Attestation.IssuedAt, nowUnix, true)
+		if nowUnix > nextState.LastSyncedUnix {
+			nextState.LastSyncedUnix = nowUnix
+		}
+	}
+	if err := SavePinState(m.Dir, nextState); err != nil {
+		return fmt.Errorf("penlock/runtime: persist local device attestation: %w", err)
+	}
+	m.state = nextState
 	return nil
 }
 
@@ -1246,20 +1523,24 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	if m.pinViolationErr != nil {
-		return nil, m.pinViolationErr
+		err := m.pinViolationErr
+		m.mu.Unlock()
+		return nil, err
 	}
 	if m.state == nil || !m.state.Enabled {
+		m.mu.Unlock()
 		return nil, verify.ErrAuthorityNotReady
 	}
 	if m.state.PenZone != zone {
+		m.mu.Unlock()
 		return nil, verify.ErrPenMismatch
 	}
 
 	snap, err := m.state.ToAuthoritySnapshot()
 	if err != nil {
+		m.mu.Unlock()
 		return nil, err
 	}
 
@@ -1268,14 +1549,35 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 	nextState.ensureMaps()
 	nextRev := m.rev.Clone()
 	nextWatermark := nextState.OwnerWatermarkUnix
+	persistedHashes := m.persistedRevHashesLocked()
+	var addedRevHashes [][penlock.HashSize]byte
 	res := &SyncResult{}
 	sawFreshVerified := false
+
+	// Track server-present canonical items to compute the B2 DR anti-entropy diff (M-1).
+	type devVersion struct {
+		roleEpoch uint64
+		issuedAt  int64
+	}
+	serverRevHashes := make(map[[penlock.HashSize]byte]bool, len(payload.RevocationEntries))
+	serverDelRaw := make(map[string]bool, len(payload.MemberDelegations))
+	serverDelMaxIssued := make(map[string]int64, len(payload.MemberDelegations))
+	serverDevRaw := make(map[string]bool, len(payload.DeviceAttestations))
+	serverDevMax := make(map[string]devVersion, len(payload.DeviceAttestations))
+	serverSiteRaw := make(map[string]bool, len(payload.SiteAttestations))
+	serverSiteMaxSeq := make(map[string]uint64, len(payload.SiteAttestations))
 
 	// 1. Merge RevocationEntries FIRST (append-only, active keys only for newly seen entries).
 	for _, b64 := range payload.RevocationEntries {
 		raw, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
+		if err != nil || len(raw) == 0 {
 			res.RejectedArtifacts++
+			continue
+		}
+		sum := sha256.Sum256(raw)
+		serverRevHashes[sum] = true
+		// H-1 / M-6: Skip exact already-persisted entries before Ed25519/active-key checks.
+		if _, exists := persistedHashes[sum]; exists {
 			continue
 		}
 		appliedRev, verdict, err := verify.ApplyRevocationEntry(snap, nextRev, raw, nowUnix)
@@ -1286,6 +1588,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		nextRev = appliedRev
 		if !verdict.Duplicate {
 			nextState.RevocationEntries = append(nextState.RevocationEntries, base64.StdEncoding.EncodeToString(raw))
+			addedRevHashes = append(addedRevHashes, sum)
 			res.AddedRevocations++
 			sawFreshVerified = true
 		}
@@ -1307,8 +1610,13 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 			continue
 		}
 		keyHex := hex.EncodeToString(del.MemberPubKey)
+		canonB64 := base64.StdEncoding.EncodeToString(raw)
+		serverDelRaw[canonB64] = true
+		if cur, ok := serverDelMaxIssued[keyHex]; !ok || del.IssuedAt > cur {
+			serverDelMaxIssued[keyHex] = del.IssuedAt
+		}
 		if existingB64, exists := nextState.MemberDelegations[keyHex]; exists {
-			if existingB64 == base64.StdEncoding.EncodeToString(raw) {
+			if existingB64 == canonB64 {
 				nextWatermark = verify.AdvanceOwnerWatermark(nextWatermark, del.IssuedAt, nowUnix, true)
 				continue
 			}
@@ -1321,7 +1629,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 				}
 			}
 		}
-		nextState.MemberDelegations[keyHex] = base64.StdEncoding.EncodeToString(raw)
+		nextState.MemberDelegations[keyHex] = canonB64
 		nextWatermark = verify.AdvanceOwnerWatermark(nextWatermark, del.IssuedAt, nowUnix, true)
 		res.UpdatedDelegations++
 		sawFreshVerified = true
@@ -1346,6 +1654,12 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		}
 		storeKey := prefix + hex.EncodeToString(vd.Attestation.NodePubKey)
 		canonB64 := base64.StdEncoding.EncodeToString(raw)
+		serverDevRaw[canonB64] = true
+		if cur, ok := serverDevMax[storeKey]; !ok ||
+			vd.Attestation.RoleEpoch > cur.roleEpoch ||
+			(vd.Attestation.RoleEpoch == cur.roleEpoch && vd.Attestation.IssuedAt > cur.issuedAt) {
+			serverDevMax[storeKey] = devVersion{roleEpoch: vd.Attestation.RoleEpoch, issuedAt: vd.Attestation.IssuedAt}
+		}
 		if existingB64, exists := nextState.DeviceAttestations[storeKey]; exists {
 			if existingB64 == canonB64 {
 				nextWatermark = verify.AdvanceOwnerWatermark(nextWatermark, vd.Attestation.IssuedAt, nowUnix, !vd.IsDelegated)
@@ -1385,16 +1699,20 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 			res.RejectedArtifacts++
 			continue
 		}
-		if minSeq := nextState.MinObservedSiteSeq[vs.Attestation.FQDN]; vs.Attestation.SiteSeq < minSeq {
-			res.RejectedArtifacts++
-			continue
-		}
 		prefix := directKeyPrefix
 		if vs.IsDelegated {
 			prefix = memberKeyPrefix
 		}
 		storeKey := prefix + vs.Attestation.FQDN
 		canonB64 := base64.StdEncoding.EncodeToString(raw)
+		serverSiteRaw[canonB64] = true
+		if cur, ok := serverSiteMaxSeq[storeKey]; !ok || vs.Attestation.SiteSeq > cur {
+			serverSiteMaxSeq[storeKey] = vs.Attestation.SiteSeq
+		}
+		if minSeq := nextState.MinObservedSiteSeq[vs.Attestation.FQDN]; vs.Attestation.SiteSeq < minSeq {
+			res.RejectedArtifacts++
+			continue
+		}
 		isConflict := false
 		if existingB64, exists := nextState.SiteAttestations[storeKey]; exists {
 			if existingB64 == canonB64 {
@@ -1465,17 +1783,188 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 	}
 
 	if err := SavePinState(m.Dir, nextState); err != nil {
+		m.mu.Unlock()
 		return nil, fmt.Errorf("penlock/runtime: persist synced state: %w", err)
 	}
 	m.state = nextState
 	m.rev = nextRev
+	for _, h := range addedRevHashes {
+		m.revEntryHashes[h] = struct{}{}
+	}
+	m.revHashSourceLen = len(nextState.RevocationEntries)
 
-	warnings := computeWarningsLocked(nextState, snap, nextRev, nowUnix)
+	// 5. M-1 B2 DR restore anti-entropy diff: identify locally verified,
+	//    non-expired, active-signer items absent from or strictly newer than
+	//    the control server's response.
+	var diff StateUploadPayload
+	for _, b64 := range nextState.RevocationEntries {
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil || len(raw) == 0 {
+			continue
+		}
+		if serverRevHashes[sha256.Sum256(raw)] {
+			continue
+		}
+		if !isActiveSignerRevocation(snap, raw) {
+			continue
+		}
+		diff.RevocationEntries = append(diff.RevocationEntries, base64.StdEncoding.EncodeToString(raw))
+	}
+	for _, k := range sortedMapKeys(nextState.MemberDelegations) {
+		b64 := nextState.MemberDelegations[k]
+		if serverDelRaw[b64] {
+			continue
+		}
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil || len(raw) == 0 {
+			continue
+		}
+		del, verr := verify.VerifyMemberDelegation(snap, nextRev, raw, nowUnix, nextState.OwnerWatermarkUnix)
+		if verr != nil {
+			continue
+		}
+		if srvIssued, ok := serverDelMaxIssued[k]; ok && srvIssued >= del.IssuedAt {
+			continue
+		}
+		diff.MemberDelegations = append(diff.MemberDelegations, base64.StdEncoding.EncodeToString(raw))
+	}
+	for _, k := range sortedMapKeys(nextState.DeviceAttestations) {
+		b64 := nextState.DeviceAttestations[k]
+		if serverDevRaw[b64] {
+			continue
+		}
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil || len(raw) == 0 {
+			continue
+		}
+		vd, verr := verify.VerifyDeviceAttestationUnpinned(snap, nextRev, raw, nowUnix, nextState.OwnerWatermarkUnix)
+		if verr != nil {
+			continue
+		}
+		// Control deletes superseded member:<hex> rows once a direct:<hex> Owner
+		// attestation exists; avoid endlessly re-uploading superseded delegated rows.
+		if strings.HasPrefix(k, memberKeyPrefix) {
+			if _, hasDirect := serverDevMax[directKeyPrefix+strings.TrimPrefix(k, memberKeyPrefix)]; hasDirect {
+				continue
+			}
+		}
+		if srvVer, ok := serverDevMax[k]; ok {
+			if srvVer.roleEpoch > vd.Attestation.RoleEpoch ||
+				(srvVer.roleEpoch == vd.Attestation.RoleEpoch && srvVer.issuedAt >= vd.Attestation.IssuedAt) {
+				continue
+			}
+		}
+		diff.DeviceAttestations = append(diff.DeviceAttestations, base64.StdEncoding.EncodeToString(raw))
+	}
+	for _, k := range sortedMapKeys(nextState.SiteAttestations) {
+		b64 := nextState.SiteAttestations[k]
+		if serverSiteRaw[b64] {
+			continue
+		}
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil || len(raw) == 0 {
+			continue
+		}
+		vs, verr := verify.VerifySiteAttestationDeferNodeRevocation(snap, nextRev, raw, nowUnix, nextState.OwnerWatermarkUnix)
+		if verr != nil {
+			continue
+		}
+		if strings.HasPrefix(k, memberKeyPrefix) {
+			if directSeq, hasDirect := serverSiteMaxSeq[directKeyPrefix+strings.TrimPrefix(k, memberKeyPrefix)]; hasDirect && directSeq >= vs.Attestation.SiteSeq {
+				continue
+			}
+		}
+		if srvSeq, ok := serverSiteMaxSeq[k]; ok && srvSeq >= vs.Attestation.SiteSeq {
+			continue
+		}
+		diff.SiteAttestations = append(diff.SiteAttestations, base64.StdEncoding.EncodeToString(raw))
+	}
+
+	diffCount := len(diff.RevocationEntries) + len(diff.MemberDelegations) + len(diff.DeviceAttestations) + len(diff.SiteAttestations)
+	if diffCount == 0 {
+		m.reconciling = false
+		warnings := computeWarningsLocked(nextState, snap, nextRev, nowUnix, m.reconciling)
+		m.mu.Unlock()
+		res.StaleWarning = warnings.StaleWarning
+		res.ExpiringSoonWarnings = warnings.ExpiringSoonWarnings
+		res.RevLogGap = warnings.RevLogGap
+		res.EquivocationDetected = warnings.EquivocationDetected
+		res.Reconciling = warnings.Reconciling
+		return res, nil
+	}
+
+	m.reconciling = true
+	m.mu.Unlock()
+
+	uploaded, pushErr := pushAntiEntropyDiff(ctx, client, zone, diff)
+
+	m.mu.Lock()
+	if pushErr == nil {
+		m.reconciling = false
+	} else {
+		m.reconciling = true
+	}
+	reconcilingNow := m.reconciling
+	curState := m.state
+	curRev := m.rev
+	curSnap, snapErr := curState.ToAuthoritySnapshot()
+	var warnings StateWarnings
+	if snapErr == nil {
+		warnings = computeWarningsLocked(curState, curSnap, curRev, nowUnix, reconcilingNow)
+	} else {
+		warnings.Reconciling = reconcilingNow
+	}
+	m.mu.Unlock()
+
+	res.ReconciledUploads = uploaded
+	res.Reconciling = warnings.Reconciling
 	res.StaleWarning = warnings.StaleWarning
 	res.ExpiringSoonWarnings = warnings.ExpiringSoonWarnings
 	res.RevLogGap = warnings.RevLogGap
 	res.EquivocationDetected = warnings.EquivocationDetected
 	return res, nil
+}
+
+func pushAntiEntropyDiff(ctx context.Context, hc *http.Client, zone string, diff StateUploadPayload) (int, error) {
+	total := len(diff.RevocationEntries) + len(diff.MemberDelegations) + len(diff.DeviceAttestations) + len(diff.SiteAttestations)
+	if total == 0 {
+		return 0, nil
+	}
+	err := PushStateToControl(ctx, hc, zone, diff)
+	if err == nil {
+		return total, nil
+	}
+	if !isControlConflict(err) {
+		return 0, err
+	}
+	// A 409 Conflict indicates at least one individual item was superseded on
+	// control (e.g., concurrent write with higher site_seq / issued_at).
+	// Push items individually so obsolete items are skipped cleanly without
+	// wedging reconciliation of remaining missing artifacts.
+	var (
+		uploaded int
+		firstErr error
+	)
+	pushOne := func(p StateUploadPayload) {
+		if perr := PushStateToControl(ctx, hc, zone, p); perr == nil {
+			uploaded++
+		} else if !isControlConflict(perr) && firstErr == nil {
+			firstErr = perr
+		}
+	}
+	for _, r := range diff.RevocationEntries {
+		pushOne(StateUploadPayload{RevocationEntries: []string{r}})
+	}
+	for _, d := range diff.MemberDelegations {
+		pushOne(StateUploadPayload{MemberDelegations: []string{d}})
+	}
+	for _, dev := range diff.DeviceAttestations {
+		pushOne(StateUploadPayload{DeviceAttestations: []string{dev}})
+	}
+	for _, s := range diff.SiteAttestations {
+		pushOne(StateUploadPayload{SiteAttestations: []string{s}})
+	}
+	return uploaded, firstErr
 }
 
 // Warnings evaluates stale-sync (>24h), expiring-soon (<=14d), active revlog
@@ -1496,14 +1985,15 @@ func (m *Manager) Warnings(nowUnix int64) StateWarnings {
 	if err != nil {
 		return StateWarnings{}
 	}
-	return computeWarningsLocked(m.state, snap, m.rev, nowUnix)
+	return computeWarningsLocked(m.state, snap, m.rev, nowUnix, m.reconciling)
 }
 
-func computeWarningsLocked(st *PinState, snap verify.AuthoritySnapshot, rev verify.RevocationState, nowUnix int64) StateWarnings {
+func computeWarningsLocked(st *PinState, snap verify.AuthoritySnapshot, rev verify.RevocationState, nowUnix int64, reconciling bool) StateWarnings {
 	w := StateWarnings{
 		StaleWarning:         st.LastSyncedUnix > 0 && nowUnix-st.LastSyncedUnix > StaleSyncThresholdSeconds,
 		RevLogGap:            rev.HasActiveGap(snap),
 		EquivocationDetected: rev.HasEquivocation(),
+		Reconciling:          reconciling,
 	}
 
 	addWarning := func(kind, subject string, expiresAt int64) {
@@ -1559,12 +2049,60 @@ func sortedMapKeys[V any](m map[string]V) []string {
 }
 
 // PushStateToControl uploads signed Layer 2 artifacts to
-// POST https://home.<zone>/api/pen-lock/state with redirects disabled.
+// POST https://home.<zone>/api/pen-lock/state with redirects disabled,
+// automatically chunking large payloads to stay strictly within control's
+// per-request limits (<=128 revocations, <=64 delegations/devices/sites, M-2).
 func PushStateToControl(ctx context.Context, hc *http.Client, zone string, payload StateUploadPayload) error {
 	if err := penlock.ValidatePenZone(zone); err != nil {
 		return fmt.Errorf("penlock/runtime: invalid zone: %w", err)
 	}
-	return postJSONToHome(ctx, hc, zone, "/api/pen-lock/state", payload, nil)
+	for _, chunk := range chunkStateUploadPayload(payload) {
+		if err := postJSONToHome(ctx, hc, zone, "/api/pen-lock/state", chunk, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func chunkStateUploadPayload(payload StateUploadPayload) []StateUploadPayload {
+	if len(payload.RevocationEntries) <= MaxStateUploadRevocations &&
+		len(payload.MemberDelegations) <= MaxStateUploadDelegations &&
+		len(payload.DeviceAttestations) <= MaxStateUploadDevices &&
+		len(payload.SiteAttestations) <= MaxStateUploadSites {
+		return []StateUploadPayload{payload}
+	}
+	header := StateUploadPayload{
+		PenZone:    payload.PenZone,
+		TKAEnabled: payload.TKAEnabled,
+		TKAStateID: payload.TKAStateID,
+		TKAHead:    payload.TKAHead,
+	}
+	var chunks []StateUploadPayload
+	for i := 0; i < len(payload.RevocationEntries); i += MaxStateUploadRevocations {
+		end := min(i+MaxStateUploadRevocations, len(payload.RevocationEntries))
+		c := header
+		c.RevocationEntries = payload.RevocationEntries[i:end]
+		chunks = append(chunks, c)
+	}
+	for i := 0; i < len(payload.MemberDelegations); i += MaxStateUploadDelegations {
+		end := min(i+MaxStateUploadDelegations, len(payload.MemberDelegations))
+		c := header
+		c.MemberDelegations = payload.MemberDelegations[i:end]
+		chunks = append(chunks, c)
+	}
+	for i := 0; i < len(payload.DeviceAttestations); i += MaxStateUploadDevices {
+		end := min(i+MaxStateUploadDevices, len(payload.DeviceAttestations))
+		c := header
+		c.DeviceAttestations = payload.DeviceAttestations[i:end]
+		chunks = append(chunks, c)
+	}
+	for i := 0; i < len(payload.SiteAttestations); i += MaxStateUploadSites {
+		end := min(i+MaxStateUploadSites, len(payload.SiteAttestations))
+		c := header
+		c.SiteAttestations = payload.SiteAttestations[i:end]
+		chunks = append(chunks, c)
+	}
+	return chunks
 }
 
 // SubmitNKS uploads a signed Layer 1 NodeKeySignature to
@@ -1644,6 +2182,20 @@ func SubmitInviteBundle(ctx context.Context, hc *http.Client, zone string, bundl
 	return postJSONToHome(ctx, hc, zone, "/api/pen-lock/invite-bundle", bundle, nil)
 }
 
+type controlHTTPError struct {
+	Path       string
+	StatusCode int
+}
+
+func (e *controlHTTPError) Error() string {
+	return fmt.Sprintf("penlock/runtime: POST %s returned HTTP %d", e.Path, e.StatusCode)
+}
+
+func isControlConflict(err error) bool {
+	var ce *controlHTTPError
+	return errors.As(err, &ce) && ce.StatusCode == http.StatusConflict
+}
+
 func postJSONToHome(ctx context.Context, hc *http.Client, zone, path string, in, out any) error {
 	raw, err := json.Marshal(in)
 	if err != nil {
@@ -1675,7 +2227,7 @@ func postJSONToHome(ctx context.Context, hc *http.Client, zone, path string, in,
 		return fmt.Errorf("%w: POST %s exceeded %d bytes", ErrResponseTooLarge, path, capBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("penlock/runtime: POST %s returned HTTP %d", path, resp.StatusCode)
+		return &controlHTTPError{Path: path, StatusCode: resp.StatusCode}
 	}
 	if out != nil && len(bytes.TrimSpace(respBody)) > 0 {
 		if err := json.Unmarshal(respBody, out); err != nil {
@@ -1986,7 +2538,12 @@ func (m *Manager) RunAutoResign(
 			report.Skipped = append(report.Skipped, AutoResignSkipped{Kind: "site_attestation", Subject: k, Reason: err.Error()})
 			continue
 		}
+		if prior.SiteSeq >= math.MaxInt64 {
+			report.Skipped = append(report.Skipped, AutoResignSkipped{Kind: "site_attestation", Subject: k, Reason: "site_seq reached maximum int64 ceiling"})
+			continue
+		}
 		refreshed := prior
+		refreshed.SiteSeq = prior.SiteSeq + 1
 		refreshed.TKAHead = bytes.Clone(snap.Head[:])
 		refreshed.SignerKeyID = bytes.Clone(localSignerKeyID[:])
 		refreshed.IssuedAt = nowUnix
@@ -2035,6 +2592,13 @@ func (m *Manager) RunAutoResign(
 	for k, v := range updatedSites {
 		if nextState.SiteAttestations[k] == stSnap.SiteAttestations[k] {
 			nextState.SiteAttestations[k] = v
+			if raw, derr := base64.StdEncoding.DecodeString(v); derr == nil {
+				if sa, serr := penlock.DecodeSiteAttestation(raw); serr == nil {
+					if sa.SiteSeq > nextState.MinObservedSiteSeq[sa.FQDN] {
+						nextState.MinObservedSiteSeq[sa.FQDN] = sa.SiteSeq
+					}
+				}
+			}
 		}
 	}
 	nextState.OwnerWatermarkUnix = verify.AdvanceOwnerWatermark(nextState.OwnerWatermarkUnix, nowUnix, nowUnix, true)

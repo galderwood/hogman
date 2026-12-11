@@ -16,9 +16,12 @@ import (
 type fakeLockService struct {
 	statusFn              func(ctx context.Context, pen string) (*LockStatusView, error)
 	initFn                func(ctx context.Context, pen string, opts LockInitOpts) (*LockInitResult, error)
+	ackInitFn             func(ctx context.Context, pen string) error
 	inviteFn              func(ctx context.Context, pen, handle, role string) (*LockInviteResult, error)
 	lookupApproveFn       func(ctx context.Context, pen, target string) (*LockPendingDevice, error)
 	approveFn             func(ctx context.Context, pen string, req LockApproveRequest) (*LockApproveResult, error)
+	lookupSiteApproveFn   func(ctx context.Context, pen, fqdn, target string) (*LockPendingSite, error)
+	approveSiteFn         func(ctx context.Context, pen string, req LockApproveSiteRequest) (*LockApproveSiteResult, error)
 	kickFn                func(ctx context.Context, pen, handle string) (*LockKickResult, error)
 	demoteFn              func(ctx context.Context, pen, handle string) (*LockDemoteResult, error)
 	lookupRemoveKeyPlanFn func(ctx context.Context, pen, keyID, reason string) (*LockRemoveKeyPlan, error)
@@ -35,6 +38,12 @@ func (f *fakeLockService) Status(ctx context.Context, pen string) (*LockStatusVi
 func (f *fakeLockService) Init(ctx context.Context, pen string, opts LockInitOpts) (*LockInitResult, error) {
 	return f.initFn(ctx, pen, opts)
 }
+func (f *fakeLockService) AckInit(ctx context.Context, pen string) error {
+	if f.ackInitFn != nil {
+		return f.ackInitFn(ctx, pen)
+	}
+	return nil
+}
 func (f *fakeLockService) Invite(ctx context.Context, pen, handle, role string) (*LockInviteResult, error) {
 	return f.inviteFn(ctx, pen, handle, role)
 }
@@ -43,6 +52,12 @@ func (f *fakeLockService) LookupPendingApproval(ctx context.Context, pen, target
 }
 func (f *fakeLockService) Approve(ctx context.Context, pen string, req LockApproveRequest) (*LockApproveResult, error) {
 	return f.approveFn(ctx, pen, req)
+}
+func (f *fakeLockService) LookupPendingSiteApproval(ctx context.Context, pen, fqdn, target string) (*LockPendingSite, error) {
+	return f.lookupSiteApproveFn(ctx, pen, fqdn, target)
+}
+func (f *fakeLockService) ApproveSite(ctx context.Context, pen string, req LockApproveSiteRequest) (*LockApproveSiteResult, error) {
+	return f.approveSiteFn(ctx, pen, req)
 }
 func (f *fakeLockService) Kick(ctx context.Context, pen, handle string) (*LockKickResult, error) {
 	return f.kickFn(ctx, pen, handle)
@@ -89,7 +104,7 @@ func TestLockHelpAndUnconfiguredDefault(t *testing.T) {
 		t.Fatalf("lock --help rc=%d err=%q", rc, errOut.String())
 	}
 	for _, sub := range []string{
-		"status", "init", "invite", "approve", "kick",
+		"status", "init", "invite", "approve", "approve-site", "kick",
 		"demote", "remove-key", "relink", "reset-clock-watermark", "revive",
 	} {
 		if !strings.Contains(out.String(), sub) {
@@ -224,10 +239,11 @@ func TestLockInitCeremonyAndConfirmationGates(t *testing.T) {
 		}
 	})
 
-	t.Run("interactive confirm succeeds and prints SAS + backup guidance", func(t *testing.T) {
+	t.Run("interactive confirm succeeds and prints SAS + backup guidance then acks M-3", func(t *testing.T) {
 		t.Parallel()
 		var out, errOut bytes.Buffer
-		var initCalled bool
+		var initCalled, ackCalled bool
+		secretHex := strings.Repeat("5a", 32)
 		svc := &fakeLockService{
 			initFn: func(_ context.Context, pen string, opts LockInitOpts) (*LockInitResult, error) {
 				initCalled = true
@@ -241,8 +257,16 @@ func TestLockInitCeremonyAndConfirmationGates(t *testing.T) {
 					AuthorityKeyID:       "tlpub-boot-1",
 					TKAStateID:           stateID,
 					NodePubKey:           nodePub,
-					DisablementSecretHex: strings.Repeat("5a", 32),
+					DisablementSecretHex: secretHex,
 				}, nil
+			},
+			ackInitFn: func(_ context.Context, pen string) error {
+				ackCalled = true
+				// M-3 invariant: secret MUST already be printed to stdout BEFORE AckInit is invoked!
+				if !strings.Contains(out.String(), secretHex) {
+					t.Errorf("AckInit called BEFORE DisablementSecretHex was printed to stdout!")
+				}
+				return nil
 			},
 		}
 		u := &ui.UI{
@@ -252,10 +276,10 @@ func TestLockInitCeremonyAndConfirmationGates(t *testing.T) {
 			ConfirmFn:    func(string) bool { return true },
 		}
 		rc := runCLI([]string{"lock", "init", "--pen", "bobo"}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
-		if rc != 0 || !initCalled {
-			t.Fatalf("rc=%d called=%v err=%q", rc, initCalled, errOut.String())
+		if rc != 0 || !initCalled || !ackCalled {
+			t.Fatalf("rc=%d init=%v ack=%v err=%q", rc, initCalled, ackCalled, errOut.String())
 		}
-		for _, want := range []string{"K_boot", wantSAS.String(), "shown ONCE", strings.Repeat("5a", 32), "Backup key guidance", "second owner device"} {
+		for _, want := range []string{"K_boot", wantSAS.String(), "shown ONCE", secretHex, "Backup key guidance", "second owner device"} {
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("init output missing %q:\n%s", want, out.String())
 			}
@@ -979,6 +1003,131 @@ func TestLockRelinkResetClockAndRevive(t *testing.T) {
 		rc = runCLI([]string{"lock", "revive"}, cliHandlers{ui: uConfirm, out: &out, errOut: &errOut, lock: svc})
 		if rc != 0 || !revived || !strings.Contains(out.String(), "Revived bobo.pens.example.com") {
 			t.Fatalf("confirmed revive: rc=%d revived=%v out=%q err=%q", rc, revived, out.String(), errOut.String())
+		}
+	})
+}
+
+func TestLockApproveSiteSASAndDemoteControlRelayWarning_H4Low5(t *testing.T) {
+	t.Parallel()
+	stateID, nodePub := makeTestSASMaterial()
+	zone := "bobo.pens.example.com"
+	fqdn := "blog." + zone
+	wantSAS, err := penlock.ComputeSiteSAS(zone, stateID, nodePub, fqdn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cand := &LockPendingSite{
+		PenZone:       zone,
+		FQDN:          fqdn,
+		Target:        "blog-box",
+		DeviceName:    "blog-box",
+		Handle:        "owner",
+		MemberUID:     "0195a000-0000-7000-8000-000000000001",
+		NodePubKey:    nodePub,
+		NodeKeyText:   "nodekey:deadbeef",
+		TKAStateID:    stateID,
+		NextSiteSeq:   1,
+		IsOwnerSigner: true,
+	}
+
+	t.Run("approve-site refuses non-TTY even with --yes", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		svc := &fakeLockService{
+			lookupSiteApproveFn: func(context.Context, string, string, string) (*LockPendingSite, error) { return cand, nil },
+			approveSiteFn: func(context.Context, string, LockApproveSiteRequest) (*LockApproveSiteResult, error) {
+				t.Fatal("ApproveSite must NOT run without SAS confirmation")
+				return nil, nil
+			},
+		}
+		u := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+		rc := runCLI([]string{"lock", "approve-site", fqdn, "blog-box", "--yes"}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
+		if rc != 1 || !strings.Contains(errOut.String(), "--yes cannot bypass Site SAS") {
+			t.Fatalf("rc=%d err=%q", rc, errOut.String())
+		}
+	})
+
+	t.Run("approve-site rejects mismatched --sas", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		wrongSAS := "000-000"
+		if wantSAS.Numeric == wrongSAS {
+			wrongSAS = "111-111"
+		}
+		svc := &fakeLockService{
+			lookupSiteApproveFn: func(context.Context, string, string, string) (*LockPendingSite, error) { return cand, nil },
+			approveSiteFn: func(context.Context, string, LockApproveSiteRequest) (*LockApproveSiteResult, error) {
+				t.Fatal("ApproveSite must NOT run on mismatched SAS")
+				return nil, nil
+			},
+		}
+		u := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+		rc := runCLI([]string{"lock", "approve-site", fqdn, "blog-box", "--sas", wrongSAS}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
+		if rc != 1 || !strings.Contains(errOut.String(), "Site SAS fingerprint mismatch") {
+			t.Fatalf("rc=%d err=%q", rc, errOut.String())
+		}
+	})
+
+	t.Run("approve-site succeeds with matching --sas and forwards ExpectedSAS", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		var gotReq LockApproveSiteRequest
+		svc := &fakeLockService{
+			lookupSiteApproveFn: func(context.Context, string, string, string) (*LockPendingSite, error) { return cand, nil },
+			approveSiteFn: func(_ context.Context, _ string, req LockApproveSiteRequest) (*LockApproveSiteResult, error) {
+				gotReq = req
+				return &LockApproveSiteResult{
+					PenZone:       zone,
+					FQDN:          fqdn,
+					NodePubKeyHex: req.NodePubKeyHex,
+					MemberID:      cand.MemberUID,
+					SiteSeq:       1,
+					OwnerOverride: true,
+					VerifiedSAS:   wantSAS.String(),
+					TKAHead:       "head-1",
+				}, nil
+			},
+		}
+		u := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+		rc := runCLI([]string{"lock", "approve-site", fqdn, "blog-box", "--sas", wantSAS.Numeric}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
+		if rc != 0 || gotReq.ExpectedSAS != wantSAS.Numeric || gotReq.NodePubKeyHex != hex.EncodeToString(nodePub[:]) {
+			t.Fatalf("rc=%d gotReq=%+v err=%q", rc, gotReq, errOut.String())
+		}
+		if !strings.Contains(out.String(), "Approved site "+fqdn) || !strings.Contains(out.String(), wantSAS.String()) {
+			t.Fatalf("unexpected output:\n%s", out.String())
+		}
+	})
+
+	t.Run("demote prints control relay synced or warning (Low #5)", func(t *testing.T) {
+		t.Parallel()
+		for _, synced := range []bool{true, false} {
+			var out, errOut bytes.Buffer
+			svc := &fakeLockService{
+				demoteFn: func(context.Context, string, string) (*LockDemoteResult, error) {
+					return &LockDemoteResult{
+						PenZone:             zone,
+						Handle:              "alice",
+						PreviousRole:        "admin",
+						NewRole:             "member",
+						NewRoleEpoch:        2,
+						RevLogSeq:           4,
+						DirectPushAttempted: 1,
+						DirectPushSucceeded: 1,
+						ControlRelaySynced:  synced,
+					}, nil
+				},
+			}
+			u := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+			rc := runCLI([]string{"lock", "demote", "alice", "--yes"}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
+			if rc != 0 {
+				t.Fatalf("demote synced=%v rc=%d err=%q", synced, rc, errOut.String())
+			}
+			if synced && !strings.Contains(out.String(), "Control relay:    synced") {
+				t.Fatalf("synced=true missing synced line:\n%s", out.String())
+			}
+			if !synced && !strings.Contains(out.String(), "Control relay push did not complete") {
+				t.Fatalf("synced=false missing warning:\n%s", out.String())
+			}
 		}
 	})
 }

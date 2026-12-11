@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -933,13 +935,13 @@ func TestRunAutoResignGossipFirstGuardsAndVerbatimRoleEpoch(t *testing.T) {
 		t.Fatalf("unexpected member refreshed: %s", refreshedAtt.MemberID)
 	}
 
-	// Verify refreshed site preserved SiteSeq == 4 and OwnerOverride == true.
+	// Verify refreshed site incremented SiteSeq (4 -> 5, H-2) and preserved OwnerOverride == true.
 	rawSite, _ := base64.StdEncoding.DecodeString(pushed.SiteAttestations[0])
 	refreshedSite, err := penlock.VerifySiteAttestationSignature(rawSite, f.ownerPub)
 	if err != nil {
 		t.Fatalf("VerifySiteAttestationSignature(refreshed): %v", err)
 	}
-	if refreshedSite.SiteSeq != 4 || !refreshedSite.OwnerOverride {
+	if refreshedSite.SiteSeq != 5 || !refreshedSite.OwnerOverride {
 		t.Fatalf("unexpected refreshed site: %+v", refreshedSite)
 	}
 }
@@ -1176,5 +1178,355 @@ func TestEffectiveAUMDiffAlertsDetectsOneForOneDisablementReplacement(t *testing
 	}
 	if same := EffectiveAUMDiffAlertsWithValues(prevKeys, prevKeys, prevDis, prevDis, 1, 1); len(same) != 0 {
 		t.Fatalf("identical disablement values: got %+v, want 0 alerts", same)
+	}
+}
+
+func TestRunAutoResignSiteSeqMaxInt64GuardH2(t *testing.T) {
+	ctx := context.Background()
+	f := newManagerFixture(t, true)
+	memberID := mustUUIDv7(t)
+	srvNode := makeTestHash(0x91)
+	head, _ := decodeHexExact32(f.mgr.PinStateSnapshot().HeadAUMHash)
+
+	siteAtMax, err := penlock.SignSiteAttestation(f.ownerPriv, penlock.SiteAttestation{
+		PenZone:       "demo.example.net",
+		TKAStateID:    f.stateID[:],
+		TKAHead:       head[:],
+		FQDN:          "maxseq.demo.example.net",
+		NodePubKey:    srvNode[:],
+		MemberID:      memberID,
+		SiteSeq:       math.MaxInt64,
+		OwnerOverride: true,
+		IssuedAt:      f.now - penlock.MaxTTLSeconds + 1000,
+		ExpiresAt:     f.now + 1000, // eligible (< 60d remaining)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := f.mgr.PinStateSnapshot()
+	st.SiteAttestations["direct:maxseq.demo.example.net"] = base64.StdEncoding.EncodeToString(siteAtMax)
+	if err := f.mgr.SetPinState(&st); err != nil {
+		t.Fatal(err)
+	}
+	var pushed StateUploadPayload
+	report, err := f.mgr.RunAutoResign(ctx, f.ownerPriv,
+		func(context.Context) error { return nil },
+		func(_ context.Context, p StateUploadPayload) error { pushed = p; return nil },
+	)
+	if err != nil {
+		t.Fatalf("RunAutoResign: %v", err)
+	}
+	if report.ResignedSites != 0 || len(pushed.SiteAttestations) != 0 {
+		t.Fatalf("SiteSeq == math.MaxInt64 must be skipped without overflow: report=%+v pushed=%+v", report, pushed)
+	}
+}
+
+func TestActiveRevocationEntriesAndPreVerifyDedupH1M6(t *testing.T) {
+	f := newManagerFixture(t, true)
+	k2Pub, k2Priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var k1ID, k2ID [32]byte
+	copy(k1ID[:], f.ownerPub)
+	copy(k2ID[:], k2Pub)
+	k1Hex := hex.EncodeToString(k1ID[:])
+	k2Hex := hex.EncodeToString(k2ID[:])
+
+	// Add k2 alongside k1, persist a k1 revocation, then permanently remove k1.
+	addK2Hash := makeTestHash(0x31)
+	rmK1Hash := makeTestHash(0x32)
+	addK2Hex := hex.EncodeToString(addK2Hash[:])
+	rmK1Hex := hex.EncodeToString(rmK1Hash[:])
+
+	st := f.mgr.PinStateSnapshot()
+	st.ActiveKeys[k2Hex] = hex.EncodeToString(k2Pub)
+	st.CanonicalChain[addK2Hex] = PersistedChainEntry{
+		ParentHash:  st.HeadAUMHash,
+		Height:      1,
+		AddedKeyIDs: []string{k2Hex},
+	}
+	st.HeadAUMHash = addK2Hex
+	if err := f.mgr.SetPinState(&st); err != nil {
+		t.Fatal(err)
+	}
+
+	zeroHash := make([]byte, penlock.HashSize)
+	k1Entry1, err := penlock.SignRevocationEntry(f.ownerPriv, penlock.RevocationEntry{
+		PenZone:     "demo.example.net",
+		TKAStateID:  f.stateID[:],
+		Seq:         1,
+		PrevHash:    zeroHash,
+		KeyAddedAUM: f.genesis[:],
+		IssuedAt:    f.now - 10,
+		Revocations: []penlock.RevocationTarget{{
+			TargetType: penlock.RevTargetNodePubKey,
+			PubKey:     makeTestHashSlice(0x71),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acc, dup, err := f.mgr.IngestRevocationEntries([][]byte{k1Entry1}); err != nil || acc != 1 || dup != 0 {
+		t.Fatalf("ingest k1Entry1: acc=%d dup=%d err=%v", acc, dup, err)
+	}
+
+	// Permanently remove k1 from authority set.
+	st = f.mgr.PinStateSnapshot()
+	st.ActiveKeys = map[string]string{k2Hex: hex.EncodeToString(k2Pub)}
+	st.PermanentlyRemovedKeyIDs = map[string]bool{k1Hex: true}
+	st.CanonicalChain[rmK1Hex] = PersistedChainEntry{
+		ParentHash: addK2Hex,
+		Height:     2,
+	}
+	st.HeadAUMHash = rmK1Hex
+	if err := f.mgr.SetPinState(&st); err != nil {
+		t.Fatal(err)
+	}
+
+	// H-1: ActiveRevocationEntries excludes removed-key k1Entry1 while retaining k2 entries.
+	if got := f.mgr.ActiveRevocationEntries(); len(got) != 0 {
+		t.Fatalf("ActiveRevocationEntries after removing k1 = %d, want 0", len(got))
+	}
+	k2Entry1, err := penlock.SignRevocationEntry(k2Priv, penlock.RevocationEntry{
+		PenZone:     "demo.example.net",
+		TKAStateID:  f.stateID[:],
+		Seq:         1,
+		PrevHash:    zeroHash,
+		KeyAddedAUM: addK2Hash[:],
+		IssuedAt:    f.now,
+		Revocations: []penlock.RevocationTarget{{
+			TargetType: penlock.RevTargetNodePubKey,
+			PubKey:     makeTestHashSlice(0x72),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// H-1 + M-6: mixed batch containing already-persisted historical k1Entry1 + new k2Entry1
+	// MUST skip exact persisted k1Entry1 via pre-verify SHA-256 dedup and accept k2Entry1!
+	acc, dup, err := f.mgr.IngestRevocationEntries([][]byte{k1Entry1, k2Entry1})
+	if err != nil || acc != 1 || dup != 1 {
+		t.Fatalf("mixed batch [persisted k1, new k2]: got acc=%d dup=%d err=%v, want (1, 1, nil)", acc, dup, err)
+	}
+	active := f.mgr.ActiveRevocationEntries()
+	if len(active) != 1 || !bytes.Equal(active[0], k2Entry1) {
+		t.Fatalf("ActiveRevocationEntries = %d entries, want solely k2Entry1", len(active))
+	}
+	if b64 := f.mgr.ActiveRevocationEntriesBase64(); len(b64) != 1 || b64[0] != base64.StdEncoding.EncodeToString(k2Entry1) {
+		t.Fatalf("ActiveRevocationEntriesBase64 mismatch: %v", b64)
+	}
+
+	// Unseen entry signed by removed k1 MUST still fail closed (never bypassed by dedup).
+	k1Entry1Hash := sha256.Sum256(k1Entry1)
+	k1Entry2, err := penlock.SignRevocationEntry(f.ownerPriv, penlock.RevocationEntry{
+		PenZone:     "demo.example.net",
+		TKAStateID:  f.stateID[:],
+		Seq:         2,
+		PrevHash:    k1Entry1Hash[:],
+		KeyAddedAUM: f.genesis[:],
+		IssuedAt:    f.now,
+		Revocations: []penlock.RevocationTarget{{
+			TargetType: penlock.RevTargetNodePubKey,
+			PubKey:     makeTestHashSlice(0x73),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.mgr.IngestRevocationEntries([][]byte{k1Entry2}); err == nil {
+		t.Fatal("unseen entry from removed k1 must be rejected")
+	}
+}
+
+func TestPushStateToControlChunkingM2(t *testing.T) {
+	ctx := context.Background()
+	makeItems := func(prefix string, n int) []string {
+		out := make([]string, n)
+		for i := range n {
+			out[i] = prefix + "-" + hex.EncodeToString([]byte{byte(i >> 8), byte(i)})
+		}
+		return out
+	}
+	payload := StateUploadPayload{
+		DeviceAttestations: makeItems("dev", 130),
+		MemberDelegations:  makeItems("del", 70),
+		SiteAttestations:   makeItems("site", 70),
+		RevocationEntries:  makeItems("rev", 260),
+	}
+
+	var (
+		posts int
+		got   StateUploadPayload
+	)
+	hc := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		posts++
+		var p StateUploadPayload
+		if err := json.NewDecoder(req.Body).Decode(&p); err != nil {
+			t.Fatalf("decode chunk %d: %v", posts, err)
+		}
+		if len(p.DeviceAttestations) > MaxStateUploadDevices ||
+			len(p.MemberDelegations) > MaxStateUploadDelegations ||
+			len(p.SiteAttestations) > MaxStateUploadSites ||
+			len(p.RevocationEntries) > MaxStateUploadRevocations {
+			t.Fatalf("chunk %d exceeded batch caps: dev=%d del=%d site=%d rev=%d",
+				posts, len(p.DeviceAttestations), len(p.MemberDelegations), len(p.SiteAttestations), len(p.RevocationEntries))
+		}
+		got.DeviceAttestations = append(got.DeviceAttestations, p.DeviceAttestations...)
+		got.MemberDelegations = append(got.MemberDelegations, p.MemberDelegations...)
+		got.SiteAttestations = append(got.SiteAttestations, p.SiteAttestations...)
+		got.RevocationEntries = append(got.RevocationEntries, p.RevocationEntries...)
+		return jsonHTTPResponse(http.StatusOK, `{"ok":true}`), nil
+	})}
+
+	if err := PushStateToControl(ctx, hc, "demo.example.net", payload); err != nil {
+		t.Fatalf("PushStateToControl: %v", err)
+	}
+	if posts != 10 { // ceil(130/64)=3 + ceil(70/64)=2 + ceil(70/64)=2 + ceil(260/128)=3
+		t.Fatalf("posts = %d, want 10", posts)
+	}
+	if strings.Join(got.DeviceAttestations, ",") != strings.Join(payload.DeviceAttestations, ",") ||
+		strings.Join(got.MemberDelegations, ",") != strings.Join(payload.MemberDelegations, ",") ||
+		strings.Join(got.SiteAttestations, ",") != strings.Join(payload.SiteAttestations, ",") ||
+		strings.Join(got.RevocationEntries, ",") != strings.Join(payload.RevocationEntries, ",") {
+		t.Fatal("reassembled chunked upload did not preserve exact items and order")
+	}
+}
+
+func TestSyncFromControlB2AntiEntropyM1(t *testing.T) {
+	ctx := context.Background()
+	f := newManagerFixture(t, true)
+	memberID := mustUUIDv7(t)
+	_, memberPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberPub := memberPriv.Public().(ed25519.PublicKey)
+	head, _ := decodeHexExact32(f.mgr.PinStateSnapshot().HeadAUMHash)
+
+	activeDevNode := makeTestHash(0x51)
+	revokedDevNode := makeTestHash(0x52)
+	expiredDevNode := makeTestHash(0x53)
+	srvNode := makeTestHash(0x54)
+
+	activeDevRaw := f.signDirectDevice(t, f.ownerPriv, activeDevNode, memberID, "alice", penlock.KindPersonal, penlock.RoleMember, 1, f.now-100, f.now+penlock.MaxTTLSeconds-100)
+	revokedDevRaw := f.signDirectDevice(t, f.ownerPriv, revokedDevNode, memberID, "alice", penlock.KindPersonal, penlock.RoleMember, 1, f.now-100, f.now+penlock.MaxTTLSeconds-100)
+	expiredDevRaw := f.signDirectDevice(t, f.ownerPriv, expiredDevNode, memberID, "alice", penlock.KindPersonal, penlock.RoleMember, 1, f.now-penlock.MaxTTLSeconds-10, f.now-10)
+	delRaw, err := penlock.SignMemberDelegation(f.ownerPriv, penlock.MemberDelegation{
+		PenZone:      "demo.example.net",
+		TKAStateID:   f.stateID[:],
+		MemberID:     memberID,
+		Handle:       "alice",
+		MemberPubKey: memberPub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      head[:],
+		IssuedAt:     f.now - 100,
+		ExpiresAt:    f.now + penlock.MaxTTLSeconds - 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	siteRaw, err := penlock.SignSiteAttestation(f.ownerPriv, penlock.SiteAttestation{
+		PenZone:       "demo.example.net",
+		TKAStateID:    f.stateID[:],
+		FQDN:          "blog.demo.example.net",
+		NodePubKey:    srvNode[:],
+		MemberID:      memberID,
+		SiteSeq:       2,
+		OwnerOverride: true,
+		TKAHead:       head[:],
+		IssuedAt:      f.now - 100,
+		ExpiresAt:     f.now + penlock.MaxTTLSeconds - 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroHash := make([]byte, penlock.HashSize)
+	revRaw, err := penlock.SignRevocationEntry(f.ownerPriv, penlock.RevocationEntry{
+		PenZone:     "demo.example.net",
+		TKAStateID:  f.stateID[:],
+		Seq:         1,
+		PrevHash:    zeroHash,
+		KeyAddedAUM: f.genesis[:],
+		IssuedAt:    f.now - 50,
+		Revocations: []penlock.RevocationTarget{{
+			TargetType: penlock.RevTargetNodePubKey,
+			PubKey:     revokedDevNode[:],
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.mgr.IngestRevocationEntries([][]byte{revRaw}); err != nil {
+		t.Fatal(err)
+	}
+	st := f.mgr.PinStateSnapshot()
+	st.DeviceAttestations["direct:"+hex.EncodeToString(activeDevNode[:])] = base64.StdEncoding.EncodeToString(activeDevRaw)
+	st.DeviceAttestations["direct:"+hex.EncodeToString(revokedDevNode[:])] = base64.StdEncoding.EncodeToString(revokedDevRaw)
+	st.DeviceAttestations["direct:"+hex.EncodeToString(expiredDevNode[:])] = base64.StdEncoding.EncodeToString(expiredDevRaw)
+	st.MemberDelegations[hex.EncodeToString(memberPub)] = base64.StdEncoding.EncodeToString(delRaw)
+	st.SiteAttestations["direct:blog.demo.example.net"] = base64.StdEncoding.EncodeToString(siteRaw)
+	if err := f.mgr.SetPinState(&st); err != nil {
+		t.Fatal(err)
+	}
+
+	// Phase 1: B2 DR restore returns empty state AND POST fails transiently -> Reconciling warning stays surfaced!
+	failHC := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			return jsonHTTPResponse(http.StatusOK, `{"device_attestations":[],"member_delegations":[],"site_attestations":[],"revocation_entries":[]}`), nil
+		}
+		return jsonHTTPResponse(http.StatusBadGateway, `{"error":"dr restore booting"}`), nil
+	})}
+	res1, err := f.mgr.SyncFromControl(ctx, failHC, "demo.example.net")
+	if err != nil {
+		t.Fatalf("SyncFromControl(transient POST failure) should not fail pull: %v", err)
+	}
+	if !res1.Reconciling || !f.mgr.Warnings(f.now).Reconciling {
+		t.Fatalf("expected Reconciling warning surfaced on transient anti-entropy failure: res=%+v warn=%+v", res1, f.mgr.Warnings(f.now))
+	}
+
+	// Phase 2: POST succeeds (with 409 on combined batch, succeeding per-item except one obsolete 409) -> reconciles cleanly!
+	var uploaded StateUploadPayload
+	var sawBatch409 bool
+	okHC := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			return jsonHTTPResponse(http.StatusOK, `{"device_attestations":[],"member_delegations":[],"site_attestations":[],"revocation_entries":[]}`), nil
+		}
+		var p StateUploadPayload
+		if err := json.NewDecoder(req.Body).Decode(&p); err != nil {
+			t.Fatal(err)
+		}
+		total := len(p.DeviceAttestations) + len(p.MemberDelegations) + len(p.SiteAttestations) + len(p.RevocationEntries)
+		if total > 1 && !sawBatch409 {
+			sawBatch409 = true
+			return jsonHTTPResponse(http.StatusConflict, `{"error":"one item obsolete"}`), nil
+		}
+		uploaded.DeviceAttestations = append(uploaded.DeviceAttestations, p.DeviceAttestations...)
+		uploaded.MemberDelegations = append(uploaded.MemberDelegations, p.MemberDelegations...)
+		uploaded.SiteAttestations = append(uploaded.SiteAttestations, p.SiteAttestations...)
+		uploaded.RevocationEntries = append(uploaded.RevocationEntries, p.RevocationEntries...)
+		return jsonHTTPResponse(http.StatusOK, `{"ok":true}`), nil
+	})}
+	res2, err := f.mgr.SyncFromControl(ctx, okHC, "demo.example.net")
+	if err != nil {
+		t.Fatalf("SyncFromControl(reconcile): %v", err)
+	}
+	if !sawBatch409 {
+		t.Fatal("expected initial batch 409 fallback path to be exercised")
+	}
+	if res2.Reconciling || f.mgr.Warnings(f.now).Reconciling {
+		t.Fatalf("expected Reconciling cleared after successful upload: res=%+v warn=%+v", res2, f.mgr.Warnings(f.now))
+	}
+	// Must upload ONLY activeDevRaw (not revokedDevRaw or expiredDevRaw), delRaw, siteRaw, revRaw.
+	if len(uploaded.DeviceAttestations) != 1 || uploaded.DeviceAttestations[0] != base64.StdEncoding.EncodeToString(activeDevRaw) {
+		t.Fatalf("uploaded devices = %d, want solely activeDevRaw", len(uploaded.DeviceAttestations))
+	}
+	if len(uploaded.MemberDelegations) != 1 || len(uploaded.SiteAttestations) != 1 || len(uploaded.RevocationEntries) != 1 {
+		t.Fatalf("unexpected anti-entropy uploads: del=%d site=%d rev=%d",
+			len(uploaded.MemberDelegations), len(uploaded.SiteAttestations), len(uploaded.RevocationEntries))
+	}
+	if res2.ReconciledUploads != 4 {
+		t.Fatalf("ReconciledUploads = %d, want 4", res2.ReconciledUploads)
 	}
 }

@@ -51,6 +51,7 @@ type options struct {
 	identityHeaders             bool   // share: pass verified X-Hogman-* caller identity headers to local upstreams
 	chromeID                    string // browser-setup: optional unpacked Chrome extension ID
 	firefoxID                   string // browser-setup: optional Firefox Gecko extension ID
+	preparePenLockBootstrap     func(o *options) error
 	stagePenLock                func(dir string) error
 }
 

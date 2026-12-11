@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 	"unicode"
+
+	"github.com/galderwood/hogman/core/join/internal/state"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -241,5 +243,23 @@ func TestFetchNetworkValidation(t *testing.T) {
 			t.Errorf("%s: expected FetchNetwork to reject payload", tc.name)
 		}
 		payload = baseValid
+	}
+}
+
+func TestPenClientRefusesRedirectsLow1(t *testing.T) {
+	t.Parallel()
+	hc, err := PenClient(&state.AgentConfig{
+		Zone:      "bobo.pens.example.com",
+		ProxyAddr: "127.0.0.1:41555",
+	})
+	if err != nil {
+		t.Fatalf("PenClient: %v", err)
+	}
+	if hc.CheckRedirect == nil {
+		t.Fatal("PenClient must set CheckRedirect to refuse redirects (Low #1)")
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://home.bobo.pens.example.com/api/me", nil)
+	if err := hc.CheckRedirect(req, []*http.Request{req}); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("PenClient.CheckRedirect = %v, want http.ErrUseLastResponse", err)
 	}
 }

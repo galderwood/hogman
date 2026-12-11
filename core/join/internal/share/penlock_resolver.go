@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,9 +24,132 @@ import (
 )
 
 var (
-	penCoreIPv4        = netip.MustParseAddr("100.64.0.1")
-	tailscaleULAPrefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+	penCoreIPv4          = netip.MustParseAddr("100.64.0.1")
+	tailscaleULAPrefix   = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+	ErrCorePeerNotSynced = errors.New("penlock: core peer 100.64.0.1 not yet present in netmap")
 )
+
+// ResolveShareCoreNodePubKey resolves the pen's shared core node (100.64.0.1)
+// from st.Peer while enforcing the strict 1:1 /32 AllowedIPs invariant.
+//
+// Unlike UniquePeerNodeKeyForIP (which authorizes personal share callers and
+// rejects tagged peers), the shared core node carries tag:infra. All other
+// fail-closed invariants apply: exactly one peer claiming 100.64.0.1, non-zero
+// and non-self PublicKey matching the peer map key, non-expired, non-sharee,
+// no PrimaryRoutes, strict 100.64.0.1/32 AllowedIPs (plus optional non-colliding
+// Tailscale ULA /128), and no duplicate PublicKey across st.Peer.
+func ResolveShareCoreNodePubKey(st *ipnstate.Status) ([penlock.PubKeySize]byte, error) {
+	var zero [penlock.PubKeySize]byte
+	if st == nil {
+		return zero, errors.New("penlock: nil netmap status")
+	}
+	if st.Self != nil && peerClaimsIPv4(st.Self, penCoreIPv4) {
+		return zero, errors.New("penlock: self node cannot claim core IP 100.64.0.1")
+	}
+
+	type peerMatch struct {
+		mapKey key.NodePublic
+		peer   *ipnstate.PeerStatus
+	}
+	var matches []peerMatch
+	for mk, p := range st.Peer {
+		if p == nil {
+			continue
+		}
+		if peerClaimsIPv4(p, penCoreIPv4) {
+			matches = append(matches, peerMatch{mapKey: mk, peer: p})
+		}
+	}
+	if len(matches) == 0 {
+		return zero, ErrCorePeerNotSynced
+	}
+	if len(matches) != 1 {
+		return zero, fmt.Errorf("penlock: expected exactly 1 core peer for %s, found %d", penCoreIPv4, len(matches))
+	}
+
+	m := matches[0]
+	p := m.peer
+	if st.Self != nil && p == st.Self {
+		return zero, errors.New("penlock: core peer matches self")
+	}
+	if p.PublicKey.IsZero() {
+		return zero, errors.New("penlock: core peer has zero PublicKey")
+	}
+	if !m.mapKey.IsZero() && m.mapKey != p.PublicKey {
+		return zero, errors.New("penlock: core peer map key disagrees with PublicKey")
+	}
+	if st.Self != nil && !st.Self.PublicKey.IsZero() && p.PublicKey == st.Self.PublicKey {
+		return zero, errors.New("penlock: core peer PublicKey equals self")
+	}
+	if p.ShareeNode {
+		return zero, errors.New("penlock: core peer cannot be sharee")
+	}
+	if p.Expired {
+		return zero, errors.New("penlock: core peer is expired")
+	}
+	if p.PrimaryRoutes != nil && p.PrimaryRoutes.Len() > 0 {
+		return zero, errors.New("penlock: core peer cannot advertise PrimaryRoutes")
+	}
+	if p.Tags == nil || !slices.Contains(p.Tags.AsSlice(), "tag:infra") {
+		return zero, errors.New("penlock: core peer must carry tag:infra")
+	}
+
+	// Ensure no duplicate peer entry claims the same PublicKey.
+	for mk, other := range st.Peer {
+		if other == nil || other == p {
+			continue
+		}
+		if other.PublicKey == p.PublicKey || (!mk.IsZero() && mk == p.PublicKey) {
+			return zero, errors.New("penlock: duplicate peers share core PublicKey")
+		}
+	}
+
+	hasCoreIP := false
+	allowedULA := make(map[netip.Addr]bool, 1)
+	for _, raw := range p.TailscaleIPs {
+		addr := raw.Unmap()
+		if !addr.IsValid() {
+			return zero, errors.New("penlock: core peer has invalid TailscaleIP")
+		}
+		if addr.Is4() {
+			if addr != penCoreIPv4 {
+				return zero, fmt.Errorf("penlock: core peer has multiple IPv4 addresses (%s, %s)", penCoreIPv4, addr)
+			}
+			hasCoreIP = true
+		} else if addr.Is6() && tailscaleULAPrefix.Contains(addr) {
+			allowedULA[addr] = true
+		}
+	}
+	if !hasCoreIP {
+		return zero, fmt.Errorf("penlock: core peer TailscaleIPs does not contain %s", penCoreIPv4)
+	}
+	if p.AllowedIPs == nil || p.AllowedIPs.Len() == 0 {
+		return zero, errors.New("penlock: core peer missing AllowedIPs")
+	}
+	v6, err := validatePeerAllowedIPs(p.AllowedIPs.AsSlice(), penCoreIPv4, allowedULA)
+	if err != nil {
+		return zero, err
+	}
+	if v6.IsValid() {
+		if st.Self != nil && peerClaimsIPv6(st.Self, v6) {
+			return zero, errors.New("penlock: core peer IPv6 collides with self")
+		}
+		for _, other := range st.Peer {
+			if other == nil || other == p {
+				continue
+			}
+			if peerClaimsIPv6(other, v6) {
+				return zero, errors.New("penlock: core peer IPv6 overlaps another peer")
+			}
+		}
+	}
+
+	nodePub := penlock.NodePublicBytes(p.PublicKey)
+	if nodePub == zero {
+		return zero, errors.New("penlock: zero core peer PublicKey")
+	}
+	return nodePub, nil
+}
 
 // PenLockVerifier is the narrow verification surface implemented by the Pen Lock
 // runtime manager for unconditional host-side share authorization.

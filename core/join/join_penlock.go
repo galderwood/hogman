@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -310,6 +311,17 @@ func msgEchoesSecretArg(args []string, msg string) bool {
 //   - For seed-less group tokens (<pen>/<code>.<32B>), stages pending_penlock_join.json
 //     with genesis_aum_hash so agent.Run enforces non-first genesis pinning.
 func joinPenLock(tok *penlock.JoinToken, o options, u *ui.UI) error {
+	client, err := penapi.ControlClient(o.controlCA)
+	if err != nil {
+		if tok != nil {
+			tok.Zeroize()
+		}
+		return err
+	}
+	return joinPenLockWithClient(tok, client, o, u)
+}
+
+func joinPenLockWithClient(tok *penlock.JoinToken, client *http.Client, o options, u *ui.UI) error {
 	if tok == nil {
 		return errorf("invalid Pen Lock join token")
 	}
@@ -318,10 +330,6 @@ func joinPenLock(tok *penlock.JoinToken, o options, u *ui.UI) error {
 	l, err := link.ParseWithGateDomain(tok.Pen+"/"+tok.Code, o.gateDomain)
 	if err != nil {
 		return errorf("invalid Pen Lock join token pen/code: %v", err)
-	}
-	client, err := penapi.ControlClient(o.controlCA)
-	if err != nil {
-		return err
 	}
 	u.Step("Checking the network at %s", l.Host)
 	checkSpin := u.Spin("Checking %s", l.Host)
@@ -343,36 +351,54 @@ func joinPenLock(tok *penlock.JoinToken, o options, u *ui.UI) error {
 		}
 	}()
 
+	// M-4: defer BootstrapPreMesh into acquireKey (after --dry-run, already-enrolled
+	// check, and confirmPenLockOwnerKeyDestruction) so cancelling or dry-running
+	// never consumes the single-use invite_penlock_bundles row.
 	if tok.HasSeed() {
-		u.Step("Fetching Pen Lock pre-mesh bootstrap bundle")
-		bctx, bcancel := context.WithTimeout(context.Background(), 20*time.Second)
-		bundle, berr := penlockrt.BootstrapPreMesh(bctx, client, l.Host, tok.Code)
-		bcancel()
-		if berr != nil {
-			return errorf("Pen Lock pre-mesh bootstrap failed: %v", berr)
-		}
-		if bundle.PenZone != n.Zone {
-			return errorf("Pen Lock bootstrap zone mismatch (%s != %s)", bundle.PenZone, n.Zone)
-		}
-		delRaw, err := base64.StdEncoding.DecodeString(bundle.MemberDelegation)
-		if err != nil {
-			return errorf("Pen Lock bootstrap returned malformed delegation")
-		}
-		del, err := penlock.DecodeMemberDelegation(delRaw)
-		if err != nil {
-			return errorf("Pen Lock bootstrap delegation schema error: %v", err)
-		}
-		memberPriv = ed25519.NewKeyFromSeed(tok.MemberSeed[:])
-		memberPub := memberPriv.Public().(ed25519.PublicKey)
-		if del.PenZone != n.Zone || del.MemberID != bundle.MemberUID || del.Handle != bundle.Handle || !bytes.Equal(del.MemberPubKey, memberPub) {
-			return errorf("Pen Lock bootstrap delegation does not match this invite token")
-		}
-		pending.MemberUID = bundle.MemberUID
-		pending.Handle = bundle.Handle
-		pending.SigCredential = bundle.SigCredential
-		pending.MemberDelegation = bundle.MemberDelegation
-		o.handle = bundle.Handle
 		l.IsPenCode = false
+		memberSeed := tok.MemberSeed
+		defer clear(memberSeed[:])
+		tokCode := tok.Code
+		bootstrapped := false
+		o.preparePenLockBootstrap = func(opts *options) error {
+			if bootstrapped {
+				return nil
+			}
+			u.Step("Fetching Pen Lock pre-mesh bootstrap bundle")
+			bctx, bcancel := context.WithTimeout(context.Background(), 20*time.Second)
+			bundle, berr := penlockrt.BootstrapPreMesh(bctx, client, l.Host, tokCode)
+			bcancel()
+			if berr != nil {
+				return errorf("Pen Lock pre-mesh bootstrap failed: %v", berr)
+			}
+			if bundle.PenZone != n.Zone {
+				return errorf("Pen Lock bootstrap zone mismatch (%s != %s)", bundle.PenZone, n.Zone)
+			}
+			delRaw, err := base64.StdEncoding.DecodeString(bundle.MemberDelegation)
+			if err != nil {
+				return errorf("Pen Lock bootstrap returned malformed delegation")
+			}
+			del, err := penlock.DecodeMemberDelegation(delRaw)
+			if err != nil {
+				return errorf("Pen Lock bootstrap delegation schema error: %v", err)
+			}
+			priv := ed25519.NewKeyFromSeed(memberSeed[:])
+			memberPub := priv.Public().(ed25519.PublicKey)
+			if del.PenZone != n.Zone || del.MemberID != bundle.MemberUID || del.Handle != bundle.Handle || !bytes.Equal(del.MemberPubKey, memberPub) {
+				clear(priv)
+				return errorf("Pen Lock bootstrap delegation does not match this invite token")
+			}
+			memberPriv = priv
+			pending.MemberUID = bundle.MemberUID
+			pending.Handle = bundle.Handle
+			pending.SigCredential = bundle.SigCredential
+			pending.MemberDelegation = bundle.MemberDelegation
+			if opts != nil {
+				opts.handle = bundle.Handle
+			}
+			bootstrapped = true
+			return nil
+		}
 	}
 
 	o.stagePenLock = func(dir string) error {

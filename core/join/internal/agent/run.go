@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -86,10 +87,11 @@ func Run(dir string) error {
 	if pendingErr != nil {
 		return fmt.Errorf("pen lock pending join state: %w", pendingErr)
 	}
-	hasPendingInit, pendingInitErr := penlockrt.HasPendingPenLockInit(dir)
+	pendingInit, pendingInitErr := penlockrt.LoadPendingPenLockInit(dir)
 	if pendingInitErr != nil {
 		return fmt.Errorf("pen lock pending init state: %w", pendingInitErr)
 	}
+	hasIncompleteInit := pendingInit != nil && !pendingInit.Completed
 
 	rawStore, err := mesh.OpenFileStateStore(dir)
 	if err != nil {
@@ -112,7 +114,7 @@ func Run(dir string) error {
 	a.StateStore = istate
 	a.WakeStats = connMon.WakeStats
 	// Gate ALL proxy traffic fail-closed until initial Pen Lock join/pin/init verification completes (H2/B-1).
-	if penLockMgr.IsLocked() || hasPendingLock || hasPendingInit {
+	if penLockMgr.IsLocked() || hasPendingLock || hasIncompleteInit {
 		a.SetPenLockGatePending(true)
 	}
 	if exe, err := fsutil.ResolvedExePath(); err == nil {
@@ -140,18 +142,31 @@ func Run(dir string) error {
 	monCtx, monCancel := context.WithCancel(context.Background())
 	defer monCancel()
 	a.monCtx = monCtx
+	var (
+		connMonMu     sync.Mutex
+		connMonCancel context.CancelFunc
+	)
+	startConnMon := func(mon *mesh.ConnMonitor) {
+		connMonMu.Lock()
+		if connMonCancel != nil {
+			connMonCancel()
+		}
+		subCtx, subCancel := context.WithCancel(monCtx)
+		connMonCancel = subCancel
+		connMonMu.Unlock()
+		go mon.Run(subCtx)
+	}
 	a.ReloadMeshNode = func(rctx context.Context) error {
 		newNode, newMon := mesh.NewNodeWithStoreAndMonitor(dir, c, "", istate, logger)
 		a.rebindNode(newNode)
 		a.WakeStats = newMon.WakeStats
-		go newMon.Run(monCtx)
 		if _, uerr := mesh.UpNode(rctx, newNode, false); uerr != nil {
 			return uerr
 		}
+		startConnMon(newMon)
 		return nil
 	}
 	go a.RunTombstoneMonitor(monCtx, logger)
-	go connMon.Run(monCtx)
 
 	go func() {
 		ctx, cancel := context.WithTimeout(monCtx, 2*time.Minute)
@@ -163,6 +178,9 @@ func Run(dir string) error {
 			a.NotifyControlFailure()
 			return
 		}
+		// Start ConnMonitor strictly after mesh.UpNode completes so tsnet.Server.start()
+		// has initialized s.sys before runBusMonitor reads node.Sys() (data-race free).
+		startConnMon(connMon)
 
 		// Complete any staged non-first Pen Lock join (verifying pinned genesis_aum_hash
 		// + verifying MemberDelegation & SigCredential + submitting SigRotation NKS &
@@ -179,7 +197,7 @@ func Run(dir string) error {
 		// If an interrupted `hogman lock init` journal (pending_penlock_init.json)
 		// is present, keep the proxy gate latched closed (503) while keeping the
 		// mesh node + Pen Lock IPC alive so `hogman lock init` can resume cleanly (B-1).
-		if hasPendingInit {
+		if hasIncompleteInit {
 			a.SetPenLockGatePending(true)
 			logger.Warn("pending Pen Lock init journal present; keeping proxy gated until 'hogman lock init' resumes", "zone", c.Zone)
 		} else if penLockMgr.IsLocked() {

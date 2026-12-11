@@ -5,7 +5,10 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
+	"io"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/galderwood/hogman/core/internal/clierr"
@@ -366,6 +369,108 @@ func TestCLIJoinPenLockArgvGuardAndHiddenPrompt(t *testing.T) {
 		}
 		if strings.Contains(out.String()+errOut.String(), secretSentinel) {
 			t.Fatalf("leaked secret in output: %q", errOut.String())
+		}
+	})
+}
+
+type joinRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f joinRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestJoinPenLockDefersBootstrapPreMeshOnDryRunM4(t *testing.T) {
+	seedToken, _, _ := makeTestPenLockTokens(t)
+	_, tok, err := ClassifyJoinInput(seedToken)
+	if err != nil || tok == nil {
+		t.Fatalf("ClassifyJoinInput: %v", err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	var bootstrapCalls atomic.Int32
+	hc := &http.Client{Transport: joinRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/network"):
+			body := `{"zone":"bobo.pens.example.com","login_server":"https://bobo.gate.example.com","portal":"https://home.bobo.pens.example.com","dns_server":"100.64.0.2"}`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		case strings.Contains(r.URL.Path, "pen-lock/bootstrap"):
+			bootstrapCalls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Body:       io.NopCloser(strings.NewReader(`{"error":"must not be called on dry-run"}`)),
+			}, nil
+		default:
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Body:       io.NopCloser(strings.NewReader(`{}`)),
+			}, nil
+		}
+	})}
+
+	var out, errOut bytes.Buffer
+	u := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+	if err := joinPenLockWithClient(tok, hc, options{dryRun: true, gateDomain: "gate.example.com"}, u); err != nil {
+		t.Fatalf("joinPenLockWithClient(--dry-run): %v", err)
+	}
+	if n := bootstrapCalls.Load(); n != 0 {
+		t.Fatalf("M-4 violation: BootstrapPreMesh was called %d time(s) during --dry-run (want 0)", n)
+	}
+}
+
+func TestShareCLIRejectsSeedBearingArgvAndAcceptsHeadlessTokenM5(t *testing.T) {
+	t.Parallel()
+	seedToken, groupToken, seedPayload := makeTestPenLockTokens(t)
+	secretSentinel := "SHARE_CLI_SECRET_NEVER_ECHO"
+
+	rejectArgvs := [][]string{
+		{"share", "blog", "3000", seedToken},
+		{"share", "--private-name", "3000", seedToken},
+		{"share", "--private-name", "blog", "3000", seedToken},
+		{"share", "--code", seedToken, "blog", "3000"},
+		{"share", "--private-name", "3000", "https://bobo.gate.example.com/join#m=" + secretSentinel},
+		{"share", "blog", "3000", "hogman://join#m=" + secretSentinel},
+	}
+	for _, argv := range rejectArgvs {
+		t.Run("reject "+strings.Join(argv, " "), func(t *testing.T) {
+			t.Parallel()
+			var out, errOut bytes.Buffer
+			rc := runCLI(argv, cliHandlers{
+				out:    &out,
+				errOut: &errOut,
+				shareStart: func(string, string, string, options) error {
+					t.Fatal("shareStart must NOT be called for seed-bearing argv")
+					return nil
+				},
+			})
+			if rc != 2 {
+				t.Fatalf("argv=%v rc=%d, want 2 (stderr=%q)", argv, rc, errOut.String())
+			}
+			combined := out.String() + errOut.String()
+			for _, secret := range []string{seedToken, seedPayload, secretSentinel} {
+				if strings.Contains(combined, secret) {
+					t.Fatalf("M-5 violation: leaked secret %q in output:\nstdout=%q\nstderr=%q", secret, out.String(), errOut.String())
+				}
+			}
+		})
+	}
+
+	// Valid headless Pen Lock token (<pen>/<code>.<32B-b64>) MUST be recognized cleanly with --private-name!
+	t.Run("accepts headless 32B Pen Lock token with --private-name", func(t *testing.T) {
+		t.Parallel()
+		var gotName, gotTarget, gotLink string
+		var out, errOut bytes.Buffer
+		rc := runCLI([]string{"share", "--private-name", "3000", groupToken}, cliHandlers{
+			out:    &out,
+			errOut: &errOut,
+			shareStart: func(name, target, rawLink string, _ options) error {
+				gotName, gotTarget, gotLink = name, target, rawLink
+				return nil
+			},
+		})
+		if rc != 0 || gotName != "" || gotTarget != "3000" || gotLink != groupToken {
+			t.Fatalf("headless token --private-name: rc=%d name=%q target=%q link=%q err=%q", rc, gotName, gotTarget, gotLink, errOut.String())
 		}
 	})
 }

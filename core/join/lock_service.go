@@ -146,6 +146,14 @@ func (s *desktopLockService) Init(ctx context.Context, pen string, opts LockInit
 	}, nil
 }
 
+func (s *desktopLockService) AckInit(ctx context.Context, pen string) error {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return err
+	}
+	return agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/init/ack", nil, nil)
+}
+
 func (s *desktopLockService) Invite(ctx context.Context, pen, handle, role string) (*LockInviteResult, error) {
 	dir, cfg, err := s.resolvePen(pen)
 	if err != nil {
@@ -220,6 +228,61 @@ func (s *desktopLockService) Approve(ctx context.Context, pen string, req LockAp
 	}, nil
 }
 
+func (s *desktopLockService) LookupPendingSiteApproval(ctx context.Context, pen, fqdn, target string) (*LockPendingSite, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var dto agent.PenLockPendingSiteDTO
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/lookup-site-approval", agent.PenLockLookupSiteApprovalReq{
+		FQDN:   fqdn,
+		Target: target,
+	}, &dto); err != nil {
+		return nil, err
+	}
+	return &LockPendingSite{
+		PenZone:       dto.PenZone,
+		FQDN:          dto.FQDN,
+		Target:        dto.Target,
+		DeviceName:    dto.DeviceName,
+		Handle:        dto.Handle,
+		MemberUID:     dto.MemberUID,
+		NodePubKey:    decodeHex32(dto.NodePubKeyHex),
+		NodeKeyText:   dto.NodeKeyText,
+		TKAStateID:    decodeHex16(dto.TKAStateIDHex),
+		NextSiteSeq:   dto.NextSiteSeq,
+		IsOwnerSigner: dto.IsOwnerSigner,
+	}, nil
+}
+
+func (s *desktopLockService) ApproveSite(ctx context.Context, pen string, req LockApproveSiteRequest) (*LockApproveSiteResult, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var resp agent.PenLockSiteAttestResp
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/site-attest", agent.PenLockSiteAttestReq{
+		FQDN:          req.FQDN,
+		NodePubKeyHex: req.NodePubKeyHex,
+		MemberUID:     req.MemberUID,
+		DeviceLabel:   req.DeviceLabel,
+		ExpectedSAS:   req.ExpectedSAS,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return &LockApproveSiteResult{
+		PenZone:       resp.PenZone,
+		FQDN:          resp.FQDN,
+		NodePubKeyHex: resp.NodePubKeyHex,
+		MemberID:      resp.MemberID,
+		SiteSeq:       resp.SiteSeq,
+		OwnerOverride: resp.OwnerOverride,
+		Delegated:     resp.Delegated,
+		VerifiedSAS:   resp.VerifiedSAS,
+		TKAHead:       resp.TKAHead,
+	}, nil
+}
+
 func (s *desktopLockService) Kick(ctx context.Context, pen, handle string) (*LockKickResult, error) {
 	dir, cfg, err := s.resolvePen(pen)
 	if err != nil {
@@ -261,6 +324,7 @@ func (s *desktopLockService) Demote(ctx context.Context, pen, handle string) (*L
 		RevLogSeq:             resp.RevLogSeq,
 		DirectPushAttempted:   resp.DirectPushAttempted,
 		DirectPushSucceeded:   resp.DirectPushSucceeded,
+		ControlRelaySynced:    resp.ControlRelaySynced,
 		FailedDirectPushHosts: resp.FailedDirectPushHosts,
 	}, nil
 }

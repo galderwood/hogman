@@ -15,6 +15,10 @@
 		AA0000010000000000000006 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000010000000000000006 /* ContentView.swift */; };
 		AA0000010000000000000010 /* JoinPenSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000010000000000000015 /* JoinPenSheet.swift */; };
 		AA0000010000000000000011 /* LeavePenSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000010000000000000016 /* LeavePenSheet.swift */; };
+		AA0000010000000000000012 /* PenLockSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000010000000000000017 /* PenLockSheet.swift */; };
+		AA0000010000000000000013 /* PenLockApprovalSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000010000000000000018 /* PenLockApprovalSheet.swift */; };
+		AA0000010000000000000014 /* PenLockReviveSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000010000000000000019 /* PenLockReviveSheet.swift */; };
+		AA0000010000000000000015 /* PenLockRemoveKeySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB000001000000000000001A /* PenLockRemoveKeySheet.swift */; };
 		AA0000010000000000000007 /* HogmanApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000010000000000000007 /* HogmanApp.swift */; };
 		AA0000010000000000000008 /* HogmanCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = BB0000010000000000000012 /* HogmanCore.xcframework */; };
 		AA0000010000000000000009 /* HogmanTunnel.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = BB0000010000000000000021 /* HogmanTunnel.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -76,6 +80,10 @@
 		BB0000010000000000000014 /* HogmanTunnel.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = HogmanTunnel.entitlements; sourceTree = "<group>"; };
 		BB0000010000000000000015 /* JoinPenSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JoinPenSheet.swift; sourceTree = "<group>"; };
 		BB0000010000000000000016 /* LeavePenSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LeavePenSheet.swift; sourceTree = "<group>"; };
+		BB0000010000000000000017 /* PenLockSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PenLockSheet.swift; sourceTree = "<group>"; };
+		BB0000010000000000000018 /* PenLockApprovalSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PenLockApprovalSheet.swift; sourceTree = "<group>"; };
+		BB0000010000000000000019 /* PenLockReviveSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PenLockReviveSheet.swift; sourceTree = "<group>"; };
+		BB000001000000000000001A /* PenLockRemoveKeySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PenLockRemoveKeySheet.swift; sourceTree = "<group>"; };
 		BB0000010000000000000020 /* Hogman.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Hogman.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		BB0000010000000000000021 /* HogmanTunnel.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = HogmanTunnel.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		BB0000010000000000000022 /* HogmanTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = HogmanTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -138,6 +146,10 @@
 				BB0000010000000000000006 /* ContentView.swift */,
 				BB0000010000000000000015 /* JoinPenSheet.swift */,
 				BB0000010000000000000016 /* LeavePenSheet.swift */,
+				BB0000010000000000000017 /* PenLockSheet.swift */,
+				BB0000010000000000000018 /* PenLockApprovalSheet.swift */,
+				BB0000010000000000000019 /* PenLockReviveSheet.swift */,
+				BB000001000000000000001A /* PenLockRemoveKeySheet.swift */,
 				BB0000010000000000000007 /* HogmanApp.swift */,
 				BB0000010000000000000010 /* Info.plist */,
 				BB0000010000000000000013 /* Hogman.entitlements */,
@@ -333,6 +345,10 @@
 				AA0000010000000000000006 /* ContentView.swift in Sources */,
 				AA0000010000000000000010 /* JoinPenSheet.swift in Sources */,
 				AA0000010000000000000011 /* LeavePenSheet.swift in Sources */,
+				AA0000010000000000000012 /* PenLockSheet.swift in Sources */,
+				AA0000010000000000000013 /* PenLockApprovalSheet.swift in Sources */,
+				AA0000010000000000000014 /* PenLockReviveSheet.swift in Sources */,
+				AA0000010000000000000015 /* PenLockRemoveKeySheet.swift in Sources */,
 				AA0000010000000000000007 /* HogmanApp.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

@@ -5,6 +5,7 @@ struct QrScannerSheet: View {
     let onScanned: (String) -> Void
     let onCancel: () -> Void
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var cameraError: String?
 
     var body: some View {
@@ -41,6 +42,11 @@ struct QrScannerSheet: View {
                 }
                 .padding(20)
                 .background(Color(hex: 0x0E080C).opacity(0.88))
+            }
+
+            if scenePhase != .active {
+                HogmanPalette.bg
+                    .ignoresSafeArea()
             }
         }
     }

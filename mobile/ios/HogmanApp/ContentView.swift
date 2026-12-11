@@ -24,116 +24,188 @@ enum HogmanPalette {
     static let dangerBg = Color(hex: 0x311319)
 }
 
+enum PenLockFormatting {
+    static func stateBadge(_ state: String, locked: Bool) -> (label: String, color: Color) {
+        switch state {
+        case "locked":
+            return ("Locked", HogmanPalette.ok)
+        case "pending_approval":
+            return ("Pending approval", HogmanPalette.accent)
+        case "syncing":
+            return ("Syncing", HogmanPalette.accent)
+        case "reconciling":
+            return ("Reconciling", HogmanPalette.accent)
+        case "error":
+            return ("Error", HogmanPalette.danger)
+        case "unlocked":
+            return ("Unlocked", HogmanPalette.muted)
+        default:
+            return locked ? ("Locked", HogmanPalette.ok) : ("Unlocked", HogmanPalette.muted)
+        }
+    }
+
+    static func expiryBadge(unix: Int64, now: Date = Date()) -> (label: String, color: Color)? {
+        guard unix > 0 else { return nil }
+        let nowUnix = Int64(now.timeIntervalSince1970)
+        let remaining = unix - nowUnix
+        if remaining <= 0 {
+            return ("Expired", HogmanPalette.danger)
+        }
+        let thirtyDays: Int64 = 30 * 86_400
+        if remaining <= thirtyDays {
+            let days = max(1, Int((remaining + 86_399) / 86_400))
+            return ("Expires in \(days)d", HogmanPalette.accent)
+        }
+        return nil
+    }
+
+    static func shortKey(_ raw: String) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.count > 24 else { return s }
+        return "\(s.prefix(14))…\(s.suffix(8))"
+    }
+
+    static func formatUnix(_ unix: Int64) -> String {
+        guard unix > 0 else { return "—" }
+        let date = Date(timeIntervalSince1970: TimeInterval(unix))
+        let fmt = DateFormatter()
+        fmt.dateStyle = .medium
+        fmt.timeStyle = .short
+        return fmt.string(from: date)
+    }
+}
+
+private struct ZoneSheetTarget: Identifiable {
+    let id: String
+    var zone: String { id }
+}
+
 struct ContentView: View {
     @StateObject private var manager = TunnelManager()
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var showJoinSheet = false
     @State private var leaveTarget: PenMeta?
+    @State private var penLockTarget: ZoneSheetTarget?
+    @State private var approvalTarget: ZoneSheetTarget?
+    @State private var reviveTarget: ZoneSheetTarget?
+
+    private var showsPendingApprovalSAS: Bool {
+        guard let pl = manager.status.penLock else { return false }
+        return pl.state == "pending_approval" && (!pl.sasNumeric.isEmpty || !pl.sasWords.isEmpty)
+    }
 
     var body: some View {
-        NavigationStack {
-            ZStack {
-                HogmanPalette.bg.ignoresSafeArea()
+        ZStack {
+            NavigationStack {
+                ZStack {
+                    HogmanPalette.bg.ignoresSafeArea()
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(spacing: 8) {
-                            Text("HOGMAN")
-                                .font(.title2.weight(.black))
-                                .foregroundColor(HogmanPalette.ink)
-                            Text("MOBILE")
-                                .font(.caption2.bold())
-                                .foregroundColor(HogmanPalette.accent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(HogmanPalette.surface)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(spacing: 8) {
+                                Text("HOGMAN")
+                                    .font(.title2.weight(.black))
+                                    .foregroundColor(HogmanPalette.ink)
+                                Text("MOBILE")
+                                    .font(.caption2.bold())
+                                    .foregroundColor(HogmanPalette.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(HogmanPalette.surface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 4)
+                                            .stroke(HogmanPalette.border, lineWidth: 1)
+                                    )
+                                Spacer()
+                            }
+
+                            activeCard
+
+                            if let err = manager.errorMessage, !err.isEmpty {
+                                HStack(alignment: .top, spacing: 10) {
+                                    Text(err)
+                                        .font(.footnote)
+                                        .foregroundColor(HogmanPalette.ink)
+                                    Spacer()
+                                    Button("Dismiss") {
+                                        manager.errorMessage = nil
+                                    }
+                                    .font(.footnote.bold())
+                                    .foregroundColor(HogmanPalette.danger)
+                                }
+                                .padding(14)
+                                .background(HogmanPalette.dangerBg)
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 4)
-                                        .stroke(HogmanPalette.border, lineWidth: 1)
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .stroke(HogmanPalette.danger, lineWidth: 1)
                                 )
-                            Spacer()
-                        }
+                                .cornerRadius(10)
+                            }
 
-                        activeCard
-
-                        if let err = manager.errorMessage, !err.isEmpty {
-                            HStack(alignment: .top, spacing: 10) {
-                                Text(err)
-                                    .font(.footnote)
+                            HStack {
+                                Text("Enrolled pens")
+                                    .font(.headline)
                                     .foregroundColor(HogmanPalette.ink)
                                 Spacer()
-                                Button("Dismiss") {
-                                    manager.errorMessage = nil
+                                Button {
+                                    showJoinSheet = true
+                                } label: {
+                                    Text("Join a pen")
+                                        .font(.subheadline.bold())
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                        .background(HogmanPalette.accentHot)
+                                        .foregroundColor(Color(hex: 0x1A0A04))
+                                        .cornerRadius(18)
                                 }
-                                .font(.footnote.bold())
-                                .foregroundColor(HogmanPalette.danger)
                             }
-                            .padding(14)
-                            .background(HogmanPalette.dangerBg)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10)
-                                    .stroke(HogmanPalette.danger, lineWidth: 1)
-                            )
-                            .cornerRadius(10)
-                        }
+                            .padding(.top, 6)
 
-                        HStack {
-                            Text("Enrolled pens")
-                                .font(.headline)
-                                .foregroundColor(HogmanPalette.ink)
-                            Spacer()
-                            Button {
-                                showJoinSheet = true
-                            } label: {
-                                Text("Join a pen")
-                                    .font(.subheadline.bold())
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(HogmanPalette.accentHot)
-                                    .foregroundColor(Color(hex: 0x1A0A04))
-                                    .cornerRadius(18)
+                            if manager.pens.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("No pens enrolled on this device yet.")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(HogmanPalette.ink)
+                                    Text("Scan a QR code from home.<pen> or paste a join link, pen/code, or Pen Lock token to join.")
+                                        .font(.footnote)
+                                        .foregroundColor(HogmanPalette.muted)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(16)
+                                .background(HogmanPalette.surface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .stroke(HogmanPalette.border, lineWidth: 1)
+                                )
+                                .cornerRadius(12)
+                            } else {
+                                ForEach(manager.pens) { pen in
+                                    penRow(pen)
+                                }
                             }
                         }
-                        .padding(.top, 6)
+                        .padding(16)
+                    }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("Join pen") {
+                            showJoinSheet = true
+                        }
+                        .foregroundColor(HogmanPalette.accent)
+                    }
+                }
+                .toolbarBackground(HogmanPalette.bg, for: .navigationBar)
+                .toolbarBackground(.visible, for: .navigationBar)
+                .preferredColorScheme(.dark)
+            }
 
-                        if manager.pens.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("No pens enrolled on this device yet.")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundColor(HogmanPalette.ink)
-                                Text("Scan a QR code from home.<pen> or paste a join link or pen/code to join.")
-                                    .font(.footnote)
-                                    .foregroundColor(HogmanPalette.muted)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(16)
-                            .background(HogmanPalette.surface)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .stroke(HogmanPalette.border, lineWidth: 1)
-                            )
-                            .cornerRadius(12)
-                        } else {
-                            ForEach(manager.pens) { pen in
-                                penRow(pen)
-                            }
-                        }
-                    }
-                    .padding(16)
-                }
+            if scenePhase != .active && showsPendingApprovalSAS {
+                HogmanPalette.bg
+                    .ignoresSafeArea()
             }
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Join pen") {
-                        showJoinSheet = true
-                    }
-                    .foregroundColor(HogmanPalette.accent)
-                }
-            }
-            .toolbarBackground(HogmanPalette.bg, for: .navigationBar)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .preferredColorScheme(.dark)
         }
         .task {
             await manager.bootstrap()
@@ -154,6 +226,38 @@ struct ContentView: View {
                 onDone: { leaveTarget = nil }
             )
         }
+        .sheet(item: $penLockTarget) { target in
+            PenLockSheet(
+                zone: target.zone,
+                manager: manager
+            )
+        }
+        .sheet(item: $approvalTarget) { target in
+            PenLockApprovalSheet(
+                zone: target.zone,
+                manager: manager
+            )
+        }
+        .sheet(item: $reviveTarget) { target in
+            PenLockReviveSheet(
+                zone: target.zone,
+                manager: manager
+            )
+        }
+    }
+
+    private func badgePill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption2.bold())
+            .foregroundColor(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .stroke(color.opacity(0.55), lineWidth: 1)
+            )
+            .cornerRadius(5)
     }
 
     private var activeCard: some View {
@@ -174,6 +278,7 @@ struct ContentView: View {
             default: return "Disconnected"
             }
         }()
+        let penLock = manager.status.penLock
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -183,6 +288,14 @@ struct ContentView: View {
                 Text(label)
                     .font(.subheadline.bold())
                     .foregroundColor(dotColor)
+                Spacer()
+                if let pl = penLock, pl.locked || !pl.state.isEmpty {
+                    let badge = PenLockFormatting.stateBadge(pl.state, locked: pl.locked)
+                    badgePill("Pen Lock: \(badge.label)", color: badge.color)
+                }
+                if penLock?.isOwnerSigner == true {
+                    badgePill("Owner", color: HogmanPalette.accent)
+                }
             }
 
             if let zone = manager.status.zone, !zone.isEmpty {
@@ -200,6 +313,95 @@ struct ContentView: View {
                 Text("Device \(selfIP) · \(routeCount) split /32 route(s) · Regular internet untouched")
                     .font(.caption)
                     .foregroundColor(HogmanPalette.muted)
+            }
+
+            if let pl = penLock, pl.state == "pending_approval" {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "lock.shield")
+                            .foregroundColor(HogmanPalette.accent)
+                        Text("Waiting for Owner Approval")
+                            .font(.subheadline.bold())
+                            .foregroundColor(HogmanPalette.accent)
+                    }
+                    Text("Read this verification code to an active Owner device so they can approve this device:")
+                        .font(.caption)
+                        .foregroundColor(HogmanPalette.muted)
+                    if !pl.sasNumeric.isEmpty {
+                        Text(pl.sasNumeric)
+                            .font(.system(.title2, design: .monospaced).bold())
+                            .foregroundColor(HogmanPalette.ink)
+                            .textSelection(.enabled)
+                    }
+                    if !pl.sasWords.isEmpty {
+                        Text(pl.sasWords)
+                            .font(.caption.monospaced())
+                            .foregroundColor(HogmanPalette.accent)
+                            .textSelection(.enabled)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(HogmanPalette.well)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(HogmanPalette.accent.opacity(0.75), lineWidth: 1)
+                )
+                .cornerRadius(10)
+            }
+
+            if let pl = penLock, pl.reviveRequired, let zone = manager.status.zone, !zone.isEmpty {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pen Lock Revive Required")
+                            .font(.caption.bold())
+                            .foregroundColor(HogmanPalette.danger)
+                        Text("Attestations have expired. Review and re-sign the roster from an Owner device.")
+                            .font(.caption2)
+                            .foregroundColor(HogmanPalette.ink)
+                    }
+                    Spacer()
+                    Button("Revive") {
+                        reviveTarget = ZoneSheetTarget(id: zone)
+                    }
+                    .font(.caption.bold())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(HogmanPalette.danger)
+                    .foregroundColor(Color(hex: 0x1A0A04))
+                    .cornerRadius(12)
+                }
+                .padding(10)
+                .background(HogmanPalette.dangerBg)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(HogmanPalette.danger, lineWidth: 1)
+                )
+                .cornerRadius(8)
+            }
+
+            if let pl = penLock, !pl.warnings.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(pl.warnings.enumerated()), id: \.offset) { _, warning in
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                                .foregroundColor(HogmanPalette.accent)
+                                .padding(.top, 2)
+                            Text(warning)
+                                .font(.caption)
+                                .foregroundColor(HogmanPalette.ink)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(HogmanPalette.well)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(HogmanPalette.accent.opacity(0.5), lineWidth: 1)
+                )
+                .cornerRadius(8)
             }
 
             HStack(spacing: 10) {
@@ -245,6 +447,48 @@ struct ContentView: View {
                     }
                 }
             }
+
+            if manager.status.isActive,
+               let zone = manager.status.zone,
+               !zone.isEmpty {
+                let activePenLocked = penLock?.locked == true
+                    || manager.pens.first(where: { $0.zone == zone })?.penLock == true
+                if activePenLocked || penLock != nil {
+                    HStack(spacing: 10) {
+                        Button {
+                            penLockTarget = ZoneSheetTarget(id: zone)
+                        } label: {
+                            Label("Pen Lock", systemImage: "lock.shield")
+                                .font(.footnote.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14)
+                                        .stroke(HogmanPalette.border, lineWidth: 1)
+                                )
+                                .foregroundColor(HogmanPalette.ink)
+                        }
+
+                        if manager.status.state == "connected"
+                            && penLock?.locked == true
+                            && penLock?.state != "pending_approval" {
+                            Button {
+                                approvalTarget = ZoneSheetTarget(id: zone)
+                            } label: {
+                                Label("Approve", systemImage: "checkmark.shield")
+                                    .font(.footnote.bold())
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14)
+                                            .stroke(HogmanPalette.ok.opacity(0.75), lineWidth: 1)
+                                    )
+                                    .foregroundColor(HogmanPalette.ok)
+                            }
+                        }
+                    }
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
@@ -259,10 +503,11 @@ struct ContentView: View {
     private func penRow(_ pen: PenMeta) -> some View {
         let isActive = manager.status.isActive && manager.status.zone == pen.zone
         let isConnected = manager.status.state == "connected" && manager.status.zone == pen.zone
+        let expiryBadge = PenLockFormatting.expiryBadge(unix: pen.penLockEarliestExpiryUnix)
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(pen.zone)
                         .font(.system(.subheadline, design: .monospaced).bold())
                         .foregroundColor(HogmanPalette.ink)
@@ -274,6 +519,20 @@ struct ContentView: View {
                         Text(details)
                             .font(.caption)
                             .foregroundColor(HogmanPalette.muted)
+                    }
+                    if pen.penLock || pen.penLockIsOwner || expiryBadge != nil {
+                        HStack(spacing: 6) {
+                            if pen.penLock {
+                                badgePill("Pen Lock", color: HogmanPalette.ok)
+                            }
+                            if pen.penLockIsOwner {
+                                badgePill("Owner", color: HogmanPalette.accent)
+                            }
+                            if let expiryBadge {
+                                badgePill(expiryBadge.label, color: expiryBadge.color)
+                            }
+                        }
+                        .padding(.top, 2)
                     }
                 }
                 Spacer()
@@ -310,6 +569,12 @@ struct ContentView: View {
                     .foregroundColor(HogmanPalette.accent)
                     .buttonStyle(.bordered)
                 }
+                Button("Pen Lock") {
+                    penLockTarget = ZoneSheetTarget(id: pen.zone)
+                }
+                .font(.footnote.bold())
+                .foregroundColor(HogmanPalette.ink)
+                .buttonStyle(.bordered)
             }
         }
         .padding(14)

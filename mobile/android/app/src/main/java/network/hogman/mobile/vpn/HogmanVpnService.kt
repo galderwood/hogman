@@ -198,13 +198,13 @@ class HogmanVpnService : VpnService(), TunnelCallbackTarget {
             }
 
             is ApiResult.Err -> {
-                TunnelStateStore.setError(result.message)
+                TunnelStateStore.setError(result.message, result.errorCode)
                 disconnectInternal(clearError = false)
             }
         }
     }
 
-    private fun disconnectInternal(clearError: Boolean) {
+    private fun disconnectInternal(clearError: Boolean, onAfterStop: (() -> Unit)? = null) {
         activeZone = null
         stopStatusPoller()
         unregisterNetworkMonitor()
@@ -217,9 +217,21 @@ class HogmanVpnService : VpnService(), TunnelCallbackTarget {
         if (clearError) {
             TunnelStateStore.setError(null)
         }
+        onAfterStop?.invoke()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
+
+    private fun isPenLockTamperedOnDisk(zone: String): Boolean =
+        try {
+            val dataDir = DeviceKeyStore.dataDir(applicationContext)
+            val res = DeviceKeyStore.withStateKey(applicationContext) { dek ->
+                HogmanNative.penLockStatus(dataDir, dek, zone)
+            }
+            res is ApiResult.Ok && res.data.tampered
+        } catch (_: Throwable) {
+            false
+        }
 
     private fun startStatusPoller() {
         stopStatusPoller()
@@ -233,7 +245,11 @@ class HogmanVpnService : VpnService(), TunnelCallbackTarget {
 
                 when (st.state) {
                     "connected" -> {
-                        val label = "Connected to ${st.zone}"
+                        val label = if (st.penLock?.state == "pending_approval") {
+                            "Pending Pen Lock approval (${st.zone})"
+                        } else {
+                            "Connected to ${st.zone}"
+                        }
                         if (label != lastNotifText) {
                             startForegroundWithText(label)
                         }
@@ -247,6 +263,9 @@ class HogmanVpnService : VpnService(), TunnelCallbackTarget {
                     }
 
                     "removed", "error" -> {
+                        val errorZone = st.zone.ifBlank { activeZone.orEmpty() }
+                        val hadPenLockError = st.state == "error" && st.penLock?.state == "error"
+                        stopStatusPoller()
                         // Fail-safe teardown: never leave Android pointed at a dead VPN DNS stub.
                         postWorker {
                             val errMsg = st.error.ifBlank {
@@ -256,8 +275,22 @@ class HogmanVpnService : VpnService(), TunnelCallbackTarget {
                                     "Tunnel stopped unexpectedly."
                                 }
                             }
-                            TunnelStateStore.setError(errMsg)
-                            disconnectInternal(clearError = false)
+                            val initialCode = if (hadPenLockError) "pen_lock_error" else ""
+                            TunnelStateStore.setError(errMsg, initialCode)
+                            disconnectInternal(
+                                clearError = false,
+                                onAfterStop = if (hadPenLockError && HogmanModels.isValidZone(errorZone)) {
+                                    {
+                                        val confirmedTampered = isPenLockTamperedOnDisk(errorZone)
+                                        TunnelStateStore.setError(
+                                            errMsg,
+                                            if (confirmedTampered) "pen_lock_tampered" else "pen_lock_error",
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                            )
                         }
                     }
 

@@ -11,6 +11,7 @@ data class TunnelUiSnapshot(
     val privateDnsHostname: String? = null,
     val lockdownActive: Boolean = false,
     val lastError: String? = null,
+    val lastErrorCode: String = "",
 )
 
 object TunnelStateStore {
@@ -24,7 +25,12 @@ object TunnelStateStore {
                 "connected" -> null
                 else -> cur.lastError
             }
-            cur.copy(status = status, lastError = err)
+            val errCode = when (status.state) {
+                "connected" -> ""
+                "error", "removed" -> cur.lastErrorCode
+                else -> cur.lastErrorCode
+            }
+            cur.copy(status = status, lastError = err, lastErrorCode = errCode)
         }
     }
 
@@ -32,7 +38,12 @@ object TunnelStateStore {
         _state.update { it.copy(privateDnsHostname = privateDnsHostname, lockdownActive = lockdownActive) }
     }
 
-    fun setError(message: String?) {
-        _state.update { it.copy(lastError = message) }
+    fun setError(message: String?, errorCode: String = "") {
+        _state.update {
+            it.copy(
+                lastError = message,
+                lastErrorCode = if (message == null) "" else errorCode,
+            )
+        }
     }
 }

@@ -556,6 +556,55 @@ Java_network_hogman_mobile_core_HogmanNative_nativeLeave(
     return take_go_json_bytes(env, res);
 }
 
+JNIEXPORT jbyteArray JNICALL
+Java_network_hogman_mobile_core_HogmanNative_nativePenLockCall(
+    JNIEnv *env,
+    jclass clazz,
+    jbyteArray dataDirUtf8,
+    jbyteArray stateKey,
+    jbyteArray zoneUtf8,
+    jbyteArray opUtf8,
+    jbyteArray reqJsonUtf8) {
+    (void)clazz;
+    uint8_t key_buf[HOGMAN_STATE_KEY_LEN];
+    if (!copy_state_key(env, stateKey, key_buf)) {
+        secure_zero(key_buf, sizeof(key_buf));
+        return make_utf8_bytes(
+            env, "{\"ok\":false,\"error\":\"state_key must be exactly 32 bytes\"}");
+    }
+
+    char *c_dir = NULL, *c_zone = NULL, *c_op = NULL, *c_req = NULL;
+    size_t len_dir = 0, len_zone = 0, len_op = 0, len_req = 0;
+    if (!copy_utf8_cstr(env, dataDirUtf8, &c_dir, &len_dir) ||
+        !copy_utf8_cstr(env, zoneUtf8, &c_zone, &len_zone) ||
+        !copy_utf8_cstr(env, opUtf8, &c_op, &len_op) ||
+        !copy_utf8_cstr(env, reqJsonUtf8, &c_req, &len_req)) {
+        secure_zero(key_buf, sizeof(key_buf));
+        free_utf8_cstr(c_dir, len_dir, 0);
+        free_utf8_cstr(c_zone, len_zone, 0);
+        free_utf8_cstr(c_op, len_op, 0);
+        free_utf8_cstr(c_req, len_req, 1);
+        return make_utf8_bytes(
+            env, "{\"ok\":false,\"error\":\"failed to decode pen lock arguments\"}");
+    }
+
+    char *res = hogman_pen_lock_call(
+        c_dir,
+        key_buf,
+        HOGMAN_STATE_KEY_LEN,
+        c_zone,
+        c_op,
+        c_req);
+
+    secure_zero(key_buf, sizeof(key_buf));
+    free_utf8_cstr(c_dir, len_dir, 0);
+    free_utf8_cstr(c_zone, len_zone, 0);
+    free_utf8_cstr(c_op, len_op, 0);
+    free_utf8_cstr(c_req, len_req, 1);
+
+    return take_go_json_bytes(env, res);
+}
+
 JNIEXPORT jboolean JNICALL
 Java_network_hogman_mobile_core_HogmanNative_nativeIsDebugBuild(JNIEnv *env, jclass clazz) {
     (void)env;

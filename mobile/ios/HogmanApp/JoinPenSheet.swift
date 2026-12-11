@@ -20,12 +20,18 @@ struct JoinPenSheet: View {
 
     private var showsHandleField: Bool {
         guard let kind = parsed?.kind else { return false }
-        return kind == "invite" || kind == "pen_code" || (kind == "code" && handleRequiredByServer)
+        return kind == "invite"
+            || kind == "pen_code"
+            || ((kind == "code" || kind == "penlock_group") && handleRequiredByServer)
     }
 
     private var parsedSummary: String? {
         guard let parsed else { return nil }
         switch parsed.kind {
+        case "penlock_invite":
+            return "Pen Lock invite token for \(parsed.host) (handle provided by invite)"
+        case "penlock_group":
+            return "Pen Lock join token for \(parsed.host)"
         case "invite":
             return "Invite link for \(parsed.host)"
         case "pen_code":
@@ -49,7 +55,7 @@ struct JoinPenSheet: View {
                             .buttonStyle(.bordered)
                             .disabled(submitting)
 
-                            Button("Paste link") {
+                            Button("Paste token / link") {
                                 let count = UIPasteboard.general.changeCount
                                 if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
                                    !clip.isEmpty {
@@ -64,7 +70,7 @@ struct JoinPenSheet: View {
                             .disabled(submitting)
                         }
 
-                        TextField("Join link or pen/code", text: $rawLink)
+                        TextField("Join link, pen/code, or Pen Lock token", text: $rawLink)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .disabled(submitting)
@@ -73,14 +79,25 @@ struct JoinPenSheet: View {
                             }
 
                         if let summary = parsedSummary {
-                            Text(summary)
-                                .font(.caption)
-                                .foregroundColor(HogmanPalette.ok)
+                            HStack(spacing: 6) {
+                                if parsed?.penLock == true {
+                                    Image(systemName: "lock.shield.fill")
+                                        .font(.caption)
+                                        .foregroundColor(HogmanPalette.ok)
+                                }
+                                Text(summary)
+                                    .font(.caption)
+                                    .foregroundColor(HogmanPalette.ok)
+                            }
                         } else if let parseErr {
                             Text(parseErr)
                                 .font(.caption)
                                 .foregroundColor(HogmanPalette.danger)
                         }
+                    } footer: {
+                        Text("Pen Lock pens use non-URL join tokens (scan the QR code or paste the token). Seed-bearing URLs and custom URL schemes are rejected.")
+                            .font(.caption2)
+                            .foregroundColor(HogmanPalette.muted)
                     }
 
                     if showsHandleField {
@@ -169,9 +186,16 @@ struct JoinPenSheet: View {
         case .success(let p):
             parsed = p
             parseErr = nil
+            if p.kind == "penlock_invite" {
+                handle = ""
+            }
         case .failure(let err):
             parsed = nil
-            parseErr = err.localizedDescription
+            if let herr = err as? HogmanError, herr.errorCode == "disallowed_seed_url" {
+                parseErr = "Seed-bearing URLs are blocked for security. Ask the pen owner for a non-URL Pen Lock join token or scan its QR code."
+            } else {
+                parseErr = err.localizedDescription
+            }
         }
     }
 
@@ -187,7 +211,9 @@ struct JoinPenSheet: View {
         submitting = true
         submitErr = nil
         let linkCopy = rawLink.trimmingCharacters(in: .whitespacesAndNewlines)
-        let handleCopy = handle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let handleCopy = showsHandleField
+            ? handle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            : ""
         let devCopy = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
 
         Task {
@@ -198,11 +224,20 @@ struct JoinPenSheet: View {
                 submitting = false
                 onJoined(meta)
             } catch let err as HogmanError {
-                if case .handleRequired(let msg) = err {
+                switch err.errorCode {
+                case "handle_required":
                     handleRequiredByServer = true
                     submitting = false
-                    submitErr = msg
-                } else {
+                    submitErr = err.localizedDescription
+                case "disallowed_seed_url":
+                    clearClipboardIfUnchanged()
+                    submitting = false
+                    submitErr = "Seed-bearing URLs are blocked for security. Ask the pen owner for a non-URL Pen Lock join token or scan its QR code."
+                case "sole_owner_signing_key", "active_owner_signing_key":
+                    clearClipboardIfUnchanged()
+                    submitting = false
+                    submitErr = "\(err.localizedDescription) Leave this pen from the main screen first (after adding another Owner device or confirming owner key loss) before re-enrolling."
+                default:
                     clearClipboardIfUnchanged()
                     submitting = false
                     submitErr = err.localizedDescription

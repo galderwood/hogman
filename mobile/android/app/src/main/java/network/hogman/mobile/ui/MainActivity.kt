@@ -93,6 +93,11 @@ private fun HogmanAppScreen() {
     var joinLinkText by remember { mutableStateOf("") }
     var leaveTarget by remember { mutableStateOf<PenMeta?>(null) }
 
+    var penLockStatusZone by remember { mutableStateOf<String?>(null) }
+    var penLockApproveZone by remember { mutableStateOf<String?>(null) }
+    var penLockReviveZone by remember { mutableStateOf<String?>(null) }
+    var penLockRemoveKeyTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+
     fun refreshPens() {
         scope.launch {
             val dataDir = DeviceKeyStore.dataDir(context)
@@ -100,6 +105,12 @@ private fun HogmanAppScreen() {
                 is ApiResult.Ok -> pens = res.data
                 is ApiResult.Err -> uiError = res.message
             }
+        }
+    }
+
+    fun refreshTunnelStatus() {
+        scope.launch {
+            TunnelStateStore.updateStatus(withContext(Dispatchers.IO) { HogmanNative.status() })
         }
     }
 
@@ -145,8 +156,32 @@ private fun HogmanAppScreen() {
         refreshPens()
     }
 
-    // Protect secret join/invite links from Android screenshots and recents thumbnails.
-    val protectSecrets = showJoinDialog || showQrScanner
+    // Keep PenMeta badges (Pen Lock, Owner, earliest expiry) synced as the active tunnel updates.
+    LaunchedEffect(
+        tunnelSnap.status.state,
+        tunnelSnap.status.penLock?.locked,
+        tunnelSnap.status.penLock?.isOwnerSigner,
+        tunnelSnap.status.penLock?.earliestExpiryUnix,
+    ) {
+        refreshPens()
+    }
+
+    // Protect secret join/invite tokens, Pen Lock dialogs, and live SAS codes
+    // from Android screenshots and recents thumbnails.
+    val activePenLock = tunnelSnap.status.penLock
+    val showingTunnelSas = activePenLock != null && (
+        activePenLock.state == "pending_approval" ||
+            activePenLock.sasNumeric.isNotEmpty()
+        )
+    val protectSecrets = showJoinDialog ||
+        showQrScanner ||
+        leaveTarget != null ||
+        penLockStatusZone != null ||
+        penLockApproveZone != null ||
+        penLockReviveZone != null ||
+        penLockRemoveKeyTarget != null ||
+        showingTunnelSas
+
     DisposableEffect(protectSecrets) {
         val win = (context as? Activity)?.window
         if (protectSecrets) {
@@ -227,9 +262,13 @@ private fun HogmanAppScreen() {
                 ActiveTunnelCard(
                     status = tunnelSnap.status,
                     pens = pens,
+                    lastErrorCode = tunnelSnap.lastErrorCode,
                     onConnect = { requestConnect(it) },
                     onDisconnect = { HogmanVpnService.disconnect(context) },
                     onOpenHome = { openHomeForZone(context, it) },
+                    onOpenPenLock = { penLockStatusZone = it },
+                    onOpenApprove = { penLockApproveZone = it },
+                    onOpenRevive = { penLockReviveZone = it },
                 )
             }
 
@@ -313,7 +352,7 @@ private fun HogmanAppScreen() {
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                text = "Scan a QR code from home.<pen> or paste a join link or pen/code to join.",
+                                text = "Scan a QR code from home.<pen> or paste a join link, pen/code, or Pen Lock token to join.",
                                 color = HogmanColors.InkMuted,
                                 style = MaterialTheme.typography.bodyMedium,
                             )
@@ -331,6 +370,7 @@ private fun HogmanAppScreen() {
                         onConnect = { requestConnect(pen.zone) },
                         onDisconnect = { HogmanVpnService.disconnect(context) },
                         onOpenHome = { openHomeForZone(context, pen.zone) },
+                        onOpenPenLock = { penLockStatusZone = pen.zone },
                         onLeave = { leaveTarget = pen },
                     )
                 }
@@ -343,6 +383,7 @@ private fun HogmanAppScreen() {
     if (showJoinDialog) {
         JoinPenDialog(
             initialLink = joinLinkText,
+            enrolledPens = pens,
             onOpenScanner = {
                 showJoinDialog = false
                 showQrScanner = true
@@ -371,6 +412,73 @@ private fun HogmanAppScreen() {
                     HogmanVpnService.disconnect(context)
                 }
                 refreshPens()
+            },
+        )
+    }
+
+    penLockStatusZone?.let { zone ->
+        val isConnectedToZone = tunnelSnap.status.state == "connected" && tunnelSnap.status.zone == zone
+        PenLockDialog(
+            zone = zone,
+            isConnectedToZone = isConnectedToZone,
+            onDismiss = { penLockStatusZone = null },
+            onOpenApprove = {
+                penLockStatusZone = null
+                penLockApproveZone = zone
+            },
+            onOpenRevive = {
+                penLockStatusZone = null
+                penLockReviveZone = zone
+            },
+            onOpenRemoveKey = { keyId ->
+                penLockStatusZone = null
+                penLockRemoveKeyTarget = zone to keyId
+            },
+            onStatusChanged = {
+                refreshPens()
+                refreshTunnelStatus()
+            },
+        )
+    }
+
+    penLockApproveZone?.let { zone ->
+        PenLockApprovalDialog(
+            zone = zone,
+            onDismiss = { penLockApproveZone = null },
+            onApproved = {
+                refreshPens()
+                refreshTunnelStatus()
+            },
+        )
+    }
+
+    penLockReviveZone?.let { zone ->
+        val isConnectedToZone = tunnelSnap.status.state == "connected" && tunnelSnap.status.zone == zone
+        val initialOwner = if (tunnelSnap.status.zone == zone && tunnelSnap.status.penLock != null) {
+            tunnelSnap.status.penLock!!.isOwnerSigner
+        } else {
+            pens.firstOrNull { it.zone == zone }?.penLockIsOwner == true
+        }
+        PenLockReviveDialog(
+            zone = zone,
+            isConnectedToZone = isConnectedToZone,
+            initialIsOwnerSigner = initialOwner,
+            onDismiss = { penLockReviveZone = null },
+            onRevived = {
+                refreshPens()
+                refreshTunnelStatus()
+            },
+        )
+    }
+
+    penLockRemoveKeyTarget?.let { (zone, keyId) ->
+        PenLockRemoveKeyDialog(
+            zone = zone,
+            keyId = keyId,
+            onDismiss = { penLockRemoveKeyTarget = null },
+            onKeyRemoved = {
+                refreshPens()
+                refreshTunnelStatus()
             },
         )
     }

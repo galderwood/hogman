@@ -100,7 +100,7 @@ func ParseLaunchPlistProgram(plistXML string) string {
 
 func serviceDirFromArgs(args []string) string {
 	for i := 1; i+1 < len(args); i++ {
-		if args[i] == "agent" || args[i] == "__share-run" {
+		if args[i] == "agent" || args[i] == "__share-run" || args[i] == "__hostd-run" {
 			d := strings.TrimSpace(args[i+1])
 			if d != "" {
 				return path.Clean(d)
@@ -247,7 +247,7 @@ func ParseSystemctlShowAgentDir(out string) string {
 		rest = rest[:end]
 	}
 	rest = strings.TrimSpace(rest)
-	for _, verb := range []string{" agent ", " __share-run "} {
+	for _, verb := range []string{" agent ", " __share-run ", " __hostd-run "} {
 		if vi := strings.Index(rest, verb); vi >= 0 {
 			d := strings.TrimSpace(rest[vi+len(verb):])
 			if d != "" {
@@ -338,7 +338,7 @@ func ParseWindowsRunArgs(cmdLine string) []string {
 func ParseWindowsRunAgentDir(cmdLine string) string {
 	args := ParseWindowsRunArgs(cmdLine)
 	for i := 1; i+1 < len(args); i++ {
-		if args[i] == "agent" || args[i] == "share" || args[i] == "__share-run" {
+		if args[i] == "agent" || args[i] == "share" || args[i] == "__share-run" || args[i] == "hostd" || args[i] == "__hostd-run" {
 			return strings.TrimSpace(args[i+1])
 		}
 	}

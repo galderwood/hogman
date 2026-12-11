@@ -3,10 +3,22 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"net"
+	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,6 +81,7 @@ func TestDesktopLockServiceRoundTripAndPenResolution(t *testing.T) {
 		LoginServer: "https://demo.gate.example.com",
 		DNSServer:   "100.64.0.1",
 		Hostname:    "laptop",
+		ProxyAddr:   "127.0.0.1:18080",
 	}
 	a := agent.New(cfg, nil)
 	a.Dir = dir
@@ -448,4 +461,151 @@ func TestPenLockLeaveGuardsAndReenrollWipeH6M5(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestDesktopLockServiceConnectCodeIPC(t *testing.T) {
+	base := t.TempDir()
+	zone := "demo.pens.example.com"
+	dir := filepath.Join(base, zone)
+
+	tok, err := state.WriteStatusToken(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowTime := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
+	mgr, err := penlockrt.NewManager(dir, func() time.Time { return nowTime })
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlPriv := key.NewTLPrivate()
+	edPriv, err := penlock.TLPrivateToEd25519(tlPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyHex := hex.EncodeToString(edPriv.Public().(ed25519.PublicKey))
+	genHex := strings.Repeat("5a", penlock.HashSize)
+	coreHex := strings.Repeat("bb", penlock.PubKeySize)
+	var corePub [penlock.PubKeySize]byte
+	cb, _ := hex.DecodeString(coreHex)
+	copy(corePub[:], cb)
+	sid := penlockrt.EncodeTKAStateID(42, 99)
+	if err := mgr.SetPinState(&penlockrt.PinState{
+		Version:            penlockrt.PinStateVersion,
+		Enabled:            true,
+		PenZone:            zone,
+		GenesisAUMHash:     genHex,
+		TKAStateID:         hex.EncodeToString(sid[:]),
+		HeadAUMHash:        genHex,
+		CoreNodePubKey:     coreHex,
+		ActiveKeys:         map[string]string{keyHex: keyHex},
+		CanonicalChain:     map[string]penlockrt.PersistedChainEntry{genHex: {Height: 0, AddedKeyIDs: []string{keyHex}}},
+		OwnerWatermarkUnix: nowTime.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Spin up local TLS home.<zone> mock serving POST /api/devices.
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "home." + zone},
+		DNSNames:              []string{"home." + zone},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	caFile := filepath.Join(t.TempDir(), "home-ca.pem")
+	if err := os.WriteFile(caFile, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOGMAN_ACME_CA_ROOT", caFile)
+
+	var gotKind string
+	homeSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/devices" {
+			http.NotFound(w, r)
+			return
+		}
+		var reqBody struct {
+			Kind string `json:"kind"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		gotKind = reqBody.Kind
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":         17,
+			"code":       "w9q2-m4n7-p3k8",
+			"expires_at": int64(1797100000),
+		})
+	}))
+	homeSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}},
+	}
+	homeSrv.StartTLS()
+	defer homeSrv.Close()
+
+	cfg := &state.AgentConfig{
+		Zone:        zone,
+		LoginServer: "https://demo.gate.example.com",
+		DNSServer:   "100.64.0.1",
+		Hostname:    "laptop",
+		ProxyAddr:   "127.0.0.1:18080",
+	}
+	a := agent.New(cfg, nil)
+	a.Dir = dir
+	a.StatusToken = tok
+	a.PenLock = mgr
+	a.PenLockMgr = mgr
+	a.Node = &tsnet.Server{}
+	a.Now = func() time.Time { return nowTime }
+	a.PeerIPByNodeKey = func(_ context.Context, np [penlock.PubKeySize]byte) (netip.Addr, error) {
+		if np == corePub {
+			return netip.MustParseAddr("100.64.0.1"), nil
+		}
+		return netip.Addr{}, errors.New("unknown")
+	}
+	a.VerifyPeerNodeKeyForIP = func(context.Context, netip.Addr, [penlock.PubKeySize]byte) error { return nil }
+	a.DialMesh = func(dctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(dctx, network, homeSrv.Listener.Addr().String())
+	}
+	stopIPC, err := a.StartPenLockIPCServer(dir)
+	if err != nil {
+		t.Fatalf("StartPenLockIPCServer: %v", err)
+	}
+	defer stopIPC()
+	if err := cfg.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &desktopLockService{configBase: func() string { return base }}
+	res, err := svc.ConnectCode(context.Background(), "demo")
+	if err != nil {
+		t.Fatalf("desktopLockService.ConnectCode: %v", err)
+	}
+	if gotKind != penlock.KindServer {
+		t.Fatalf("POST /api/devices kind = %q, want %q", gotKind, penlock.KindServer)
+	}
+	if res.PenZone != zone || res.ExpiresAt.Unix() != 1797100000 {
+		t.Fatalf("unexpected LockConnectCodeResult: %+v", res)
+	}
+	kind, parsed, perr := penlock.ClassifyJoinInput(res.Token)
+	if perr != nil || kind != penlock.JoinInputPenLockGroup || parsed == nil {
+		t.Fatalf("ClassifyJoinInput(%q) = (%v, %+v, %v)", res.Token, kind, parsed, perr)
+	}
+	defer parsed.Zeroize()
+	if parsed.Pen != "demo" || parsed.Code != "w9q2-m4n7-p3k8" || len(parsed.MemberSeed) != 0 || hex.EncodeToString(parsed.GenesisAUMHash[:]) != genHex {
+		t.Fatalf("unexpected parsed connect-code token: %+v", parsed)
+	}
 }

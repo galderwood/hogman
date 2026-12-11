@@ -808,6 +808,12 @@ type PenLockInviteResp struct {
 	ExpiresAtUnix int64  `json:"expires_at_unix"`
 }
 
+type PenLockConnectCodeResp struct {
+	Token     string `json:"token"`
+	PenZone   string `json:"pen_zone"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
+}
+
 type PenLockLookupApprovalReq struct {
 	Target string `json:"target"`
 }
@@ -1485,6 +1491,8 @@ func (a *Agent) handlePenLockRPC(w http.ResponseWriter, r *http.Request) {
 		a.rpcPenLockInitAck(w, r)
 	case "/pen-lock/invite":
 		a.rpcPenLockInvite(w, r)
+	case "/pen-lock/connect-code":
+		a.rpcPenLockConnectCode(w, r)
 	case "/pen-lock/lookup-approval":
 		a.rpcPenLockLookupApproval(w, r)
 	case "/pen-lock/approve":
@@ -2245,6 +2253,82 @@ func (a *Agent) rpcPenLockInvite(w http.ResponseWriter, r *http.Request) {
 		Token:         tokenStr,
 		ExpiresAtUnix: bundleExp,
 	})
+}
+
+func (a *Agent) rpcPenLockConnectCode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writePenLockRPCError(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	hc, err := a.meshHTTPClient()
+	if err != nil {
+		writePenLockRPCError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp, status, err := a.executePenLockConnectCode(ctx, hc)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, status, resp)
+}
+
+func (a *Agent) executePenLockConnectCode(ctx context.Context, hc *http.Client) (*PenLockConnectCodeResp, int, error) {
+	if a.PenLockMgr == nil {
+		return nil, http.StatusServiceUnavailable, errors.New("pen lock runtime unavailable in this agent")
+	}
+	pin, _, _, err := a.PenLockMgr.Snapshots()
+	if err != nil {
+		return nil, http.StatusConflict, fmt.Errorf("pen lock not active: %w", err)
+	}
+	if pin == nil || !pin.Enabled {
+		return nil, http.StatusConflict, errors.New("pen lock is not enabled on this pen")
+	}
+	gb, err := hex.DecodeString(strings.TrimSpace(pin.GenesisAUMHash))
+	if err != nil || len(gb) != penlock.HashSize {
+		return nil, http.StatusConflict, errors.New("pen lock pin is missing a valid genesis_aum_hash")
+	}
+	var genesis32 [penlock.HashSize]byte
+	copy(genesis32[:], gb)
+	if genesis32 == ([penlock.HashSize]byte{}) {
+		return nil, http.StatusConflict, errors.New("pen lock pin has zero genesis_aum_hash")
+	}
+	if hc == nil {
+		return nil, http.StatusInternalServerError, errors.New("mesh HTTP client unavailable")
+	}
+
+	var devResp struct {
+		Code      string `json:"code"`
+		ExpiresAt int64  `json:"expires_at"`
+	}
+	if _, err := penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodPost, "/devices", map[string]any{
+		"kind": penlock.KindServer,
+	}, &devResp); err != nil {
+		return nil, http.StatusBadGateway, fmt.Errorf("mint server setup code: %w", err)
+	}
+	rawCode := strings.TrimSpace(devResp.Code)
+	if rawCode == "" {
+		return nil, http.StatusBadGateway, errors.New("control returned incomplete server setup code")
+	}
+
+	// Pin strictly to our locally verified pin.GenesisAUMHash (never trusting
+	// the control server for genesis_aum_hash) and emit a seed-less server token.
+	tokenStr, err := penlock.FormatJoinToken(penlock.JoinToken{
+		Pen:            link.ShortPenLabel(a.Cfg.Zone),
+		Code:           rawCode,
+		GenesisAUMHash: genesis32,
+	})
+	if err != nil {
+		return nil, http.StatusInternalServerError, fmt.Errorf("format connect code token: %w", err)
+	}
+	return &PenLockConnectCodeResp{
+		Token:     tokenStr,
+		PenZone:   a.Cfg.Zone,
+		ExpiresAt: devResp.ExpiresAt,
+	}, http.StatusCreated, nil
 }
 
 // crossCheckMemberIdentityAgainstLocalPin checks (memberUID, handle) against

@@ -20,6 +20,7 @@ const HASH_VIEW_ALIASES = Object.freeze({
   sites: { view: 'sites', focusHost: false, focusSection: null },
   host: { view: 'sites', focusHost: true, focusSection: null },
   share: { view: 'sites', focusHost: true, focusSection: null },
+  connect: { view: 'sites', focusHost: true, focusSection: null, hostMode: 'remote' },
   devices: { view: 'devices', focusHost: false, focusSection: null },
   mine: { view: 'devices', focusHost: false, focusSection: null },
   'all-devices': { view: 'devices', focusHost: false, focusSection: null },
@@ -53,11 +54,13 @@ export function resolvePortalView(rawHash, me) {
   if (!canAccessView(entry.view, me)) {
     return { view: 'sites', focusHost: false, focusSection: null };
   }
-  return {
+  const out = {
     view: entry.view,
     focusHost: Boolean(entry.focusHost),
     focusSection: entry.focusSection || null,
   };
+  if (entry.hostMode) out.hostMode = entry.hostMode;
+  return out;
 }
 
 export function initPortal({
@@ -131,11 +134,21 @@ export function initPortal({
     }
   };
 
-  const focusHostSection = () => {
+  const focusHostSection = ({ hostMode = null } = {}) => {
     const hostEl = $('host');
+    if (hostMode === 'remote') {
+      hostBuilderSection.setMode('remote');
+    }
     if (hostEl) {
       hostEl.hidden = false;
       focusElement(hostEl);
+    }
+    if (hostMode === 'remote') {
+      const btn = $('host-get-cmd');
+      if (btn && !btn.hidden && !btn.disabled && typeof btn.focus === 'function') {
+        btn.focus();
+      }
+      return;
     }
     const privateChecked = Boolean($('host-private') && $('host-private').checked);
     const input = privateChecked ? $('host-target') : $('host-name');
@@ -144,7 +157,7 @@ export function initPortal({
     }
   };
 
-  const applyView = (view, { focusHost = false, focusSection = null } = {}) => {
+  const applyView = (view, { focusHost = false, focusSection = null, hostMode = null } = {}) => {
     const target = canAccessView(view, me) ? view : 'sites';
     activeView = target;
     for (const v of PORTAL_VIEWS) {
@@ -158,7 +171,7 @@ export function initPortal({
         else if (navLink.removeAttribute) navLink.removeAttribute('aria-current');
       }
     }
-    if (target === 'sites' && focusHost) focusHostSection();
+    if (target === 'sites' && focusHost) focusHostSection({ hostMode });
     if (target === 'members' && focusSection) focusElement($(focusSection));
     refreshOverview();
     setDrawerOpen(false);
@@ -167,7 +180,11 @@ export function initPortal({
   const syncViewFromHash = () => {
     if (me && me.billing && me.billing.state === 'renew_only') return;
     const resolved = resolvePortalView(loc && loc.hash ? loc.hash : '', me);
-    applyView(resolved.view, { focusHost: resolved.focusHost, focusSection: resolved.focusSection });
+    applyView(resolved.view, {
+      focusHost: resolved.focusHost,
+      focusSection: resolved.focusSection,
+      hostMode: resolved.hostMode || null,
+    });
   };
 
   const updateNavVisibility = () => {
@@ -366,6 +383,10 @@ export function initPortal({
     getMe: () => me,
     getIsWork: () => isWork,
     onLoaded: () => refreshOverview(),
+    onConnectMachine: () => {
+      if (loc) loc.hash = '#connect';
+      applyView('sites', { focusHost: true, hostMode: 'remote' });
+    },
     onAfterCancelKey: id => handleKeyCancelled(id),
     onAfterDelete: async () => {
       const tasks = [refreshMeAndDelete(), loadDirectory()];

@@ -5,8 +5,14 @@ import test from 'node:test';
 import { createApiClient } from '../../portal/js/api.js';
 import { createAuditSection, formatAuditDetail } from '../../portal/js/audit.js';
 import { renderBillingBanner, renderPenDelete, renderSettingsPlan } from '../../portal/js/billing.js';
+import {
+  buildConnectCommands,
+  CONNECT_INSTALL_NOTE,
+  CONNECT_PENLOCK_NOTE,
+  CONNECT_PENLOCK_NOTE_WIN,
+} from '../../portal/js/connect_commands.js';
 import { createDeviceLinkAdder, createDevicesSection, renderPendingDeviceKeys } from '../../portal/js/devices.js';
-import { renderDirectory, renderOverview } from '../../portal/js/directory.js';
+import { renderDirectory, renderOverview, UNLISTED_DEFAULT_LABEL, UNLISTED_HONESTY_COPY } from '../../portal/js/directory.js';
 import {
   copyToClipboard,
   createPressTwice,
@@ -56,12 +62,15 @@ class FakeNode {
     this.placeholder = '';
     this.textContent = '';
     this.dataset = {};
+    this.attrs = {};
     this.children = [];
     this.onclick = null;
     this.oninput = null;
     this.onsubmit = null;
   }
-  setAttribute() {}
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
   addEventListener() {}
   removeEventListener() {}
   remove() { this.isConnected = false; }
@@ -664,16 +673,17 @@ test('createDevicesSection unifies member/admin device lists, filters Mine|All|P
   assert.equal(byId.newlink.hidden, true);
 });
 
-test('createHostBuilderSection allows optional Name/Port in remote mode, keeps secrets out of argv (--link-stdin), and manages key lifecycle', async () => {
+test('createHostBuilderSection renders hogman connect with hidden-prompt code (no secret in argv, no --allow-node), Pen Lock note, collapsible CLI hogman share, and manages key lifecycle', async () => {
   const ids = [
-    'host-mode-hint', 'host-name', 'host-name-row', 'host-private', 'host-target-label',
-    'host-target', 'host-note', 'host-note-label', 'host-preview', 'host-name-err',
+    'host-mode-hint', 'host-step-fields', 'host-step2-title', 'host-name', 'host-name-row', 'host-private',
+    'host-target-label', 'host-target', 'host-note', 'host-note-label', 'host-preview', 'host-name-err',
     'host-target-err', 'host-note-err', 'host-step3-title', 'host-remote-cta',
     'host-get-cmd', 'host-remote-cta-hint', 'host-cmd-box', 'host-cmd-lead',
     'host-cmd', 'host-copy', 'host-fresh-cmd', 'host-copied', 'host-link-expires',
     'host-existing-box', 'host-existing-lead', 'host-existing-cmd', 'host-copy-existing',
     'host-stdin-link-wrap', 'host-stdin-link-lead',
-    'host-stdin-link', 'host-copy-stdin-link', 'host-key-warn', 'host-wizard-tip',
+    'host-stdin-link', 'host-copy-stdin-link', 'host-penlock-note', 'host-install-note', 'host-key-warn', 'host-wizard-tip',
+    'host-cli-share-details', 'host-cli-share-cmd', 'host-copy-cli-share', 'host-cli-customize',
     'host-browser-details', 'host-share-link', 'host-copy-link', 'host-remote-err',
   ];
   const { byId, doc } = makeFakeDoc(ids);
@@ -752,10 +762,13 @@ test('createHostBuilderSection allows optional Name/Port in remote mode, keeps s
     now: () => nowMs,
   });
 
-  // Starts in local mode with Copy disabled until fields are filled; 0 API calls.
+  // Starts in local mode with step 2 fields visible and Copy disabled until fields are filled; 0 API calls.
+  assert.equal(byId['host-step-fields'].hidden, false);
   assert.equal(byId['host-remote-cta'].hidden, true);
   assert.equal(byId['host-cmd-box'].hidden, false);
   assert.equal(byId['host-copy'].disabled, true);
+  assert.equal(byId['host-penlock-note'].hidden, true);
+  assert.equal(byId['host-cli-share-details'].hidden, true);
   assert.ok(byId['host-mode-hint'].textContent.includes('my-mac'));
   assert.equal(apiCalls.length, 0);
 
@@ -788,15 +801,30 @@ test('createHostBuilderSection allows optional Name/Port in remote mode, keeps s
   await byId['host-copy'].onclick();
   assert.equal(copied, byId['host-cmd'].textContent);
 
-  // Switch to Mac/Linux + remote mode: CTA visible, command box hidden, ZERO API calls before explicit click.
+  // Switch to Mac/Linux + Connect a machine (remote) mode:
+  // Step 2 share fields are hidden (uncluttered), Pen Lock + `hogman lock connect-code` guidance is shown immediately,
+  // CTA enabled immediately, ZERO API calls before click.
   osBtns[0].onclick();
   modeBtns[1].onclick();
+  assert.equal(byId['host-step-fields'].hidden, true);
+  assert.equal(byId['host-penlock-note'].hidden, false);
+  assert.equal(byId['host-penlock-note'].textContent, CONNECT_PENLOCK_NOTE);
+  assert.match(byId['host-penlock-note'].textContent, /~\/hogman lock connect-code/);
+  assert.match(byId['host-penlock-note'].textContent, /genesis_aum_hash/);
+  assert.match(byId['host-penlock-note'].textContent, /~\/hogman lock approve/);
+  assert.match(byId['host-penlock-note'].textContent, /~\/hogman lock approve-site/);
+  assert.match(byId['host-penlock-note'].textContent, /--no-console/);
   assert.equal(byId['host-remote-cta'].hidden, false);
   assert.equal(byId['host-cmd-box'].hidden, true);
+  assert.equal(byId['host-install-note'].hidden, true);
   assert.equal(byId['host-get-cmd'].disabled, false);
   assert.equal(apiCalls.length, 0);
+  assert.match(byId['host-mode-hint'].textContent, /one initial terminal\/SSH command.*browser/i);
 
-  // Explicit click on "Generate setup code" mints key #101, keeps secret out of argv, and shows bare code separately.
+  // Explicit click on "Generate setup code" mints key #101:
+  // displays `~/hogman connect` (NO secret in argv, NO --allow-node, NO start.sh --link-stdin connect),
+  // hidden-prompt code, `--no-console` command for unlocked pens, separate binary install note,
+  // and collapsible one-off CLI `hogman share` option.
   await byId['host-get-cmd'].onclick();
   assert.deepEqual(apiCalls[0], { method: 'POST', path: '/devices', body: { kind: 'server' } });
   assert.equal(keysChangedCalls, 1);
@@ -805,29 +833,60 @@ test('createHostBuilderSection allows optional Name/Port in remote mode, keeps s
   assert.equal(byId['host-copy'].disabled, false);
   assert.equal(byId['host-key-warn'].hidden, false);
   assert.ok(byId['host-link-expires'].textContent.includes('7 days'));
-  assert.equal(byId['host-cmd'].textContent, `~/hogman share photos ~/Photos --note='Bob\u2019s trips' --link-stdin`);
-  assert.ok(!byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w1'), 'primary command must not embed secret code in argv');
+  assert.equal(byId['host-cmd'].textContent, '~/hogman connect');
+  assert.ok(!byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w1'), 'connect command must not embed secret in argv');
+  assert.ok(!byId['host-cmd'].textContent.includes('--allow-node'), 'connect command must not emit --allow-node');
+  assert.equal(byId['host-penlock-note'].hidden, false);
+  assert.equal(byId['host-penlock-note'].textContent, CONNECT_PENLOCK_NOTE);
   assert.equal(byId['host-existing-box'].hidden, false);
-  assert.equal(
-    byId['host-existing-cmd'].textContent,
-    `curl -fsS https://demo.gate.hogman.network/start | sh -s -- --link-stdin share photos ~/Photos --note='Bob\u2019s trips'`,
-  );
-  assert.ok(!byId['host-existing-cmd'].textContent.includes('k7m4-p9x2-q3w1'), 'install command must not embed secret code in argv');
+  assert.equal(byId['host-existing-cmd'].textContent, '~/hogman connect --no-console');
+  assert.ok(!byId['host-existing-cmd'].textContent.includes('k7m4-p9x2-q3w1'), '--no-console command must not embed secret in argv');
+  assert.doesNotMatch(byId['host-existing-cmd'].textContent, /--link-stdin\s+connect|start\.sh|start\.ps1/i);
+  assert.equal(byId['host-install-note'].hidden, false);
+  assert.equal(byId['host-install-note'].textContent, CONNECT_INSTALL_NOTE);
+  assert.doesNotMatch(byId['host-install-note'].textContent, /--link-stdin\s+connect|start\.sh|start\.ps1/i);
   assert.equal(byId['host-stdin-link-wrap'].hidden, false);
   assert.equal(byId['host-stdin-link'].textContent, 'demo/k7m4-p9x2-q3w1');
   await byId['host-copy-stdin-link'].onclick();
   assert.equal(copied, 'demo/k7m4-p9x2-q3w1');
 
-  // Windows emits --link-stdin and -LinkStdin without embedding secret code in argv.
+  // Collapsible one-off CLI/container share option renders placeholder `hogman share --link-stdin` cleanly (no secret in argv).
+  assert.equal(byId['host-cli-share-details'].hidden, false);
+  assert.equal(byId['host-cli-share-cmd'].textContent, '~/hogman share <name> <port> --link-stdin');
+  assert.ok(!byId['host-cli-share-cmd'].textContent.includes('k7m4-p9x2-q3w1'));
+
+  // Clicking "Pre-fill name & target" reveals optional fields and live-fills CLI share command without minting a second key.
+  const callsBeforeCustomize = apiCalls.length;
+  byId['host-cli-customize'].onclick();
+  assert.equal(byId['host-step-fields'].hidden, false);
+  assert.equal(apiCalls.length, callsBeforeCustomize);
+  assert.equal(byId['host-cli-share-cmd'].textContent, `~/hogman share photos ~/Photos --note='Bob\u2019s trips' --link-stdin`);
+  assert.equal(byId['host-cmd'].textContent, '~/hogman connect', 'primary Connect a machine command stays hogman connect');
+
+  // Windows tab emits PowerShell connect, --no-console, and CLI share commands with zero secret in argv, zero --allow-node, and zero start.ps1 -LinkStdin connect.
   osBtns[1].onclick();
+  assert.equal(byId['host-cmd'].textContent, '& "$env:USERPROFILE\\hogman.exe" connect');
+  assert.equal(byId['host-existing-cmd'].textContent, '& "$env:USERPROFILE\\hogman.exe" connect --no-console');
+  assert.equal(byId['host-penlock-note'].textContent, CONNECT_PENLOCK_NOTE_WIN);
+  assert.doesNotMatch(byId['host-existing-cmd'].textContent, /-LinkStdin\s+['"]?connect|start\.ps1/i);
+  assert.ok(!byId['host-existing-cmd'].textContent.includes('k7m4-p9x2-q3w1'));
   assert.equal(
-    byId['host-cmd'].textContent,
+    byId['host-cli-share-cmd'].textContent,
     `& "$env:USERPROFILE\\hogman.exe" 'share' 'photos' ($HOME + '\\Photos') '--note=Bob\u2019\u2019s trips' '--link-stdin'`,
   );
-  assert.ok(!byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w1'));
-  assert.ok(byId['host-existing-cmd'].textContent.includes('-LinkStdin'));
-  assert.ok(!byId['host-existing-cmd'].textContent.includes('k7m4-p9x2-q3w1'));
+  assert.ok(!byId['host-cli-share-cmd'].textContent.includes('k7m4-p9x2-q3w1'));
   osBtns[0].onclick();
+
+  // Invalid or taken name while CLI customize is open only disables CLI share copy; primary `hogman connect` remains copyable.
+  byId['host-name'].value = 'taken';
+  byId['host-name'].oninput();
+  assert.equal(byId['host-copy-cli-share'].disabled, true);
+  assert.equal(byId['host-copy'].disabled, false);
+  byId['host-name'].value = 'photos';
+  byId['host-name'].oninput();
+  assert.equal(byId['host-copy-cli-share'].disabled, false);
+  await byId['host-copy-cli-share'].onclick();
+  assert.equal(copied, byId['host-cli-share-cmd'].textContent);
 
   // "Generate a fresh setup code" revokes ONLY key #101 before minting key #102.
   await byId['host-fresh-cmd'].onclick();
@@ -852,19 +911,11 @@ test('createHostBuilderSection allows optional Name/Port in remote mode, keeps s
   assert.equal(byId['host-stdin-link'].textContent, 'demo/k7m4-p9x2-q3w3');
   failDeleteStatus = 0;
 
-  // Private random name hides name row and works even if name box held a taken name.
-  byId['host-name'].value = 'taken';
-  byId['host-private'].checked = true;
-  byId['host-private'].onchange();
-  assert.equal(byId['host-name-row'].hidden, true);
-  assert.equal(byId['host-copy'].disabled, false);
-  assert.ok(byId['host-cmd'].textContent.includes('share --private-name ~/Photos'));
-  assert.ok(byId['host-cmd'].textContent.includes('--link-stdin'));
-
   // External cancellation of key #103 clears the box and returns to CTA cleanly.
   section.notifyKeyCancelled(103);
   assert.equal(byId['host-remote-cta'].hidden, false);
   assert.equal(byId['host-cmd-box'].hidden, true);
+  assert.equal(byId['host-cli-share-cmd'].textContent, '');
 
   // Mint #104, verify stale pre-mint pending_device_keys fetch is ignored, then redeemed key clears box immediately.
   await byId['host-get-cmd'].onclick();
@@ -883,67 +934,12 @@ test('createHostBuilderSection allows optional Name/Port in remote mode, keeps s
   assert.equal(byId['host-cmd'].textContent, '');
   assert.equal(byId['host-share-link'].textContent, '');
   assert.equal(byId['host-stdin-link'].textContent, '');
+  assert.equal(byId['host-cli-share-cmd'].textContent, '');
   assert.match(byId['host-remote-cta-hint'].textContent, /used or cancelled/i);
 
-  // Optional Name & Port in remote mode: clearing both still allows minting immediately with template placeholders,
-  // rejects invalid non-empty values, and live-fills without minting an extra key.
-  byId['host-private'].checked = false;
-  byId['host-private'].onchange();
-  byId['host-name'].value = '';
-  byId['host-name'].oninput();
-  byId['host-target'].value = '';
-  byId['host-target'].oninput();
-  byId['host-note'].value = '';
-  byId['host-note'].oninput();
-  assert.equal(byId['host-name-err'].hidden, true);
-  assert.equal(byId['host-target-err'].hidden, true);
-  assert.equal(byId['host-get-cmd'].disabled, false, 'blank Name/Port must allow minting in remote mode');
-
-  // Invalid non-empty Name or taken Name still disables minting.
-  byId['host-name'].value = 'taken';
-  byId['host-name'].oninput();
-  assert.equal(byId['host-get-cmd'].disabled, true);
-  byId['host-name'].value = 'BAD NAME!';
-  byId['host-name'].oninput();
-  assert.equal(byId['host-get-cmd'].disabled, true);
-  byId['host-name'].value = '';
-  byId['host-name'].oninput();
-  assert.equal(byId['host-get-cmd'].disabled, false);
-
-  // Invalid non-empty Target still disables minting.
-  byId['host-target'].value = '99999';
-  byId['host-target'].oninput();
-  assert.equal(byId['host-get-cmd'].disabled, true);
-  byId['host-target'].value = '';
-  byId['host-target'].oninput();
-  assert.equal(byId['host-get-cmd'].disabled, false);
-
-  // Mint #105 with blank Name & Port -> renders template placeholders + bare copyable code, zero secret in argv.
-  const callsBeforeBlankMint = apiCalls.length;
+  // Mint #105 and verify Copy click rejects an expired code even if setInterval has not ticked yet.
   await byId['host-get-cmd'].onclick();
-  assert.equal(apiCalls.length, callsBeforeBlankMint + 1);
   assert.equal(byId['host-cmd-box'].hidden, false);
-  assert.equal(byId['host-copy'].disabled, false);
-  assert.equal(byId['host-cmd'].textContent, '~/hogman share <name> <port> --link-stdin');
-  assert.equal(
-    byId['host-existing-cmd'].textContent,
-    'curl -fsS https://demo.gate.hogman.network/start | sh -s -- --link-stdin share <name> <port>',
-  );
-  assert.equal(byId['host-stdin-link'].textContent, 'demo/k7m4-p9x2-q3w1');
-
-  // Typing Name and Port after minting live-fills the command with zero extra API calls.
-  byId['host-name'].value = 'media';
-  byId['host-name'].oninput();
-  byId['host-target'].value = '8096';
-  byId['host-target'].oninput();
-  assert.equal(apiCalls.length, callsBeforeBlankMint + 1, 'live-fill must not mint another key');
-  assert.equal(byId['host-cmd'].textContent, '~/hogman share media 8096 --link-stdin');
-  assert.equal(
-    byId['host-existing-cmd'].textContent,
-    'curl -fsS https://demo.gate.hogman.network/start | sh -s -- --link-stdin share media 8096',
-  );
-
-  // Verify Copy click rejects an expired code even if setInterval has not ticked yet.
   copied = '';
   nowMs += 7 * 86400 * 1000 + 1000;
   await byId['host-copy'].onclick();
@@ -959,8 +955,10 @@ test('createHostBuilderSection allows optional Name/Port in remote mode, keeps s
   byId['host-target'].value = '';
   byId['host-target'].oninput();
   modeBtns[0].onclick();
+  assert.equal(byId['host-step-fields'].hidden, false);
   assert.equal(byId['host-copy'].disabled, true);
-  modeBtns[1].onclick();
+  section.setMode('remote');
+  assert.equal(section.getMode(), 'remote');
 
   // Mint #106 and verify interval tick expiry also clears command and returns to CTA cleanly.
   await byId['host-get-cmd'].onclick();
@@ -2268,4 +2266,284 @@ test('I-111 createHerdSection shows Needs link + Send device link only for activ
   doc.documentElement = { dataset: {} };
   applyWorkTheme(doc);
   assert.match(byId['herd-recovery'].textContent, /open Manage → Send device link to reconnect them/);
+});
+
+test('Connect a Machine portal IA renders Add another device and Connect a machine for Members, Admins, and Owners', async () => {
+  const roles = [
+    { label: 'regular Member', role: 'member', is_admin: false, is_owner: false },
+    { label: 'Admin', role: 'admin', is_admin: true, is_owner: false },
+    { label: 'Owner', role: 'owner', is_admin: true, is_owner: true },
+  ];
+
+  for (const r of roles) {
+    const meObj = {
+      zone: 'demo.pens.example.com',
+      member: { id: 1, handle: 'alice', role: r.role },
+      this_device: { id: 1, name: 'laptop', kind: 'personal' },
+      devices: [{ id: 1, name: 'laptop', kind: 'personal' }],
+      pending_device_keys: [],
+      device_key_ttl_seconds: 7 * 86400,
+      is_admin: r.is_admin,
+      is_owner: r.is_owner,
+      can_invite: r.is_admin,
+    };
+
+    // #connect hash resolves cleanly for every personal member role.
+    assert.deepEqual(
+      resolvePortalView('#connect', meObj),
+      { view: 'sites', focusHost: true, focusSection: null, hostMode: 'remote' },
+      `${r.label} must resolve #connect`,
+    );
+
+    const ids = [
+      'devices-panel', 'devices', 'devices-count', 'devices-empty', 'devices-err',
+      'devices-intro', 'devices-filter-bar', 'devices-q', 'devices-filter', 'devices-refresh',
+      'connect-actions', 'connect-personal-desc', 'connect-machine-desc', 'connect-machine',
+      'device-card-hint', 'add-device-card', 'add-device-close', 'adderr',
+      'pending-keys-wrap', 'pending-keys-title', 'pending-keys', 'pending-keys-err',
+      'add-personal', 'newlink', 'qr', 'computer-line', 'linktext', 'copy', 'expires',
+    ];
+    const { byId, doc } = makeFakeDoc(ids);
+    byId['connect-actions'].hidden = true;
+    let connectedClicks = 0;
+    const section = createDevicesSection({
+      doc,
+      api: async () => [],
+      pressTwice: createPressTwice({ setTimer: () => 1, clearTimer() {} }),
+      getMe: () => meObj,
+      getIsWork: () => false,
+      onConnectMachine: () => { connectedClicks += 1; },
+    });
+    section.render();
+    assert.equal(byId['connect-actions'].hidden, false, `${r.label} must see both connection actions`);
+    assert.match(byId['connect-personal-desc'].textContent, /phone, tablet, or another laptop/);
+    assert.match(byId['connect-machine-desc'].textContent, /one initial terminal\/SSH command.*browser/i);
+    byId['connect-machine'].onclick();
+    assert.equal(connectedClicks, 1, `${r.label} Connect a machine button must trigger callback`);
+  }
+
+  // Server device (no me.devices) hides #connect-actions.
+  {
+    const { byId, doc } = makeFakeDoc(['connect-actions']);
+    const section = createDevicesSection({
+      doc,
+      api: async () => [],
+      pressTwice: createPressTwice({ setTimer: () => 1, clearTimer() {} }),
+      getMe: () => ({ member: { id: 1, handle: 'srv' }, this_device: { id: 9, kind: 'server' } }),
+    });
+    section.render();
+    assert.equal(byId['connect-actions'].hidden, true);
+  }
+
+  // Portal end-to-end: clicking #connect-machine as a regular Member navigates to #view-sites
+  // and switches #host into Connect a machine mode without making any admin API calls.
+  {
+    const ids = [
+      'whoami', 'hello', 'sidebar', 'nav-backdrop', 'nav-toggle', 'nav-links',
+      'nav-sites', 'nav-devices', 'nav-members', 'nav-activity', 'nav-settings',
+      'view-sites', 'view-devices', 'view-members', 'view-activity', 'view-settings',
+      'sites', 'directory', 'sites-empty', 'sites-err', 'sites-info',
+      'host', 'host-step-fields', 'host-name', 'host-target', 'host-cmd', 'host-private',
+      'host-remote-cta', 'host-cmd-box', 'host-get-cmd', 'host-mode-hint',
+      'devices-panel', 'devices', 'connect-actions', 'connect-personal-desc', 'connect-machine-desc', 'connect-machine',
+      'billing-banner', 'overview-pen-code-badge', 'settings-kv', 'settings-renew-row', 'settings-plan-err',
+      'pen-delete', 'herd', 'herd-body', 'herd-form', 'herd-q', 'herd-more', 'herd-err', 'herd-count', 'members', 'solo-owner',
+      'invite-card', 'invite-form', 'invite-note', 'invite-make', 'invite-err', 'invites', 'invites-title',
+      'audit-list', 'audit-count', 'audit-empty', 'audit-more', 'audit-refresh', 'audit-err',
+    ];
+    const { byId, doc } = makeFakeDoc(ids);
+    doc.visibilityState = 'visible';
+    doc.querySelector = () => null;
+    doc.querySelectorAll = () => [];
+    const loc = { hash: '#devices' };
+    const fetched = [];
+    const portal = initPortal({
+      doc,
+      win: { addEventListener() {}, removeEventListener() {} },
+      loc,
+      setIntervalFn: () => 1,
+      clearIntervalFn() {},
+      fetchFn: async url => {
+        fetched.push(url);
+        if (url === '/api/directory') return { ok: true, status: 200, json: async () => [] };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            zone: 'demo.pens.example.com',
+            member: { id: 2, handle: 'bob', role: 'member' },
+            this_device: { id: 2, name: 'bob-laptop', kind: 'personal' },
+            devices: [{ id: 2, name: 'bob-laptop', kind: 'personal' }],
+            pending_device_keys: [],
+            is_admin: false,
+            is_owner: false,
+            can_invite: false,
+          }),
+        };
+      },
+    });
+    await portal.load();
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(portal.getActiveView(), 'devices');
+    assert.equal(byId['connect-actions'].hidden, false);
+    byId['connect-machine'].onclick();
+    assert.equal(loc.hash, '#connect');
+    assert.equal(portal.getActiveView(), 'sites');
+    assert.equal(byId['host-remote-cta'].hidden, false);
+    assert.equal(byId['host-step-fields'].hidden, true);
+    assert.ok(fetched.every(u => !u.startsWith('/api/admin/')));
+    portal.destroy();
+  }
+
+  // buildConnectCommands unit checks + strict Option A, zero start.sh/start.ps1 --link-stdin connect,
+  // and no-secret-in-argv static guards across all core/portal/ files.
+  const cmds = buildConnectCommands({ host: 'demo.gate.hogman.network' });
+  assert.equal(cmds.unixCmd, '~/hogman connect');
+  assert.equal(cmds.winCmd, '& "$env:USERPROFILE\\hogman.exe" connect');
+  assert.equal(cmds.unixNoConsoleCmd, '~/hogman connect --no-console');
+  assert.equal(cmds.winNoConsoleCmd, '& "$env:USERPROFILE\\hogman.exe" connect --no-console');
+  assert.equal(cmds.unixInstallCmd, undefined, 'must not emit start.sh --link-stdin connect');
+  assert.equal(cmds.winInstallCmd, undefined, 'must not emit start.ps1 -LinkStdin connect');
+  assert.equal(cmds.installNote, CONNECT_INSTALL_NOTE);
+  for (const val of Object.values(cmds)) {
+    if (typeof val === 'string') {
+      assert.doesNotMatch(val, /--allow-node/i);
+      assert.doesNotMatch(val, /node-key/i);
+      assert.doesNotMatch(val, /\bs=/);
+      assert.doesNotMatch(val, /--link-stdin\s+connect|-LinkStdin\s+['"]?connect|start\.sh|start\.ps1/i);
+    }
+  }
+  assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock connect-code/);
+  assert.match(CONNECT_PENLOCK_NOTE, /genesis_aum_hash/);
+  assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock approve/);
+  assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock approve-site/);
+  assert.doesNotMatch(CONNECT_PENLOCK_NOTE, /--sas\s+\S/i);
+  assert.throws(() => buildConnectCommands({ host: 'evil.example;id' }), /invalid host/);
+
+  const portalRoot = new URL('../../portal/', import.meta.url);
+  const walkPortal = dirURL => {
+    const out = [];
+    for (const ent of fs.readdirSync(dirURL, { withFileTypes: true })) {
+      const child = new URL(ent.name + (ent.isDirectory() ? '/' : ''), dirURL);
+      if (ent.isDirectory()) out.push(...walkPortal(child));
+      else if (/\.(html|js|mjs)$/i.test(ent.name)) out.push(child);
+    }
+    return out;
+  };
+  for (const f of walkPortal(portalRoot)) {
+    const src = fs.readFileSync(f, 'utf8');
+    assert.doesNotMatch(src, /--allow-node/i, `${f.pathname} must not contain --allow-node (Option A Pen Lock only)`);
+    assert.doesNotMatch(src, /status\s+--node-key/i, `${f.pathname} must not instruct hogman status --node-key`);
+    assert.doesNotMatch(src, /hogman\s+connect\s+['"]?s=/i, `${f.pathname} must never put setup code in hogman connect argv`);
+    assert.doesNotMatch(src, /--link-stdin\s+connect|-LinkStdin\s+['"]?connect/i, `${f.pathname} must never emit --link-stdin connect / -LinkStdin connect`);
+    if (f.pathname.endsWith('.js')) {
+      assert.doesNotMatch(src, /\b(innerHTML|outerHTML|insertAdjacentHTML)\b/, `${f.pathname} must not use innerHTML`);
+    }
+  }
+
+  const html = fs.readFileSync(new URL('../../portal/index.html', import.meta.url), 'utf8');
+  assert.match(html, /Add another device/);
+  assert.match(html, /Browse this pen from your phone, tablet, or another laptop\./);
+  assert.match(html, /Connect a machine/);
+  assert.match(html, /one initial terminal\/SSH command, then manage and share everything on that box from your browser\./);
+});
+
+test('renderDirectory renders unlisted entries for owner with Only you badge, CT-log honesty copy, and zero innerHTML', async () => {
+  const { byId, doc } = makeFakeDoc(['sites', 'sites-err', 'sites-info', 'sites-empty', 'directory', 'copy-toast']);
+  byId['copy-toast'].hidden = true;
+  const apiCalls = [];
+  const api = async (method, path, body) => {
+    apiCalls.push({ method, path, body });
+    return { ok: true };
+  };
+  const pressTwice = createPressTwice({ setTimer: () => 1, clearTimer() {} });
+
+  const sites = [
+    {
+      name: 'k7x9m2p4q8r1.demo.pens.example.com',
+      short_name: 'k7x9m2p4q8r1',
+      member: 'alice',
+      note: '',
+      private: true,
+      unlisted: true,
+      pen_only: true,
+      online: true,
+      can_manage: true,
+      remove_device_id: 99,
+    },
+    {
+      name: 'm3p8q2w5r7t1.demo.pens.example.com',
+      short_name: 'm3p8q2w5r7t1',
+      member: 'alice',
+      note: 'Workshop <img src=x onerror=alert(1)>',
+      private: true,
+      unlisted: true,
+      pen_only: true,
+      online: false,
+      can_manage: true,
+    },
+    {
+      name: 'photos.demo.pens.example.com',
+      short_name: 'photos',
+      member: 'alice',
+      note: 'Family photos',
+      private: false,
+      unlisted: false,
+      can_manage: true,
+    },
+  ];
+
+  renderDirectory(doc, sites, { api, pressTwice, clipboard: { writeText: async () => {} } });
+
+  const items = byId.directory.children;
+  assert.equal(items.length, 3);
+
+  // 1. Unlisted entry with empty note defaults to "Home server", shows raw FQDN, "Only you" badge + honesty copy.
+  const unlistedDefault = items[0];
+  assert.equal(unlistedDefault.className, 'site-unlisted');
+  const link0 = findByTag(unlistedDefault, 'a');
+  assert.ok(link0);
+  assert.equal(link0.href, 'https://k7x9m2p4q8r1.demo.pens.example.com');
+  assert.equal(link0.textContent, UNLISTED_DEFAULT_LABEL);
+  assert.equal(link0.textContent, 'Home server');
+  const host0 = unlistedDefault.querySelector('.site-host');
+  assert.ok(host0);
+  assert.equal(host0.textContent, 'k7x9m2p4q8r1.demo.pens.example.com');
+  const badge0 = unlistedDefault.querySelector('.site-unlisted-badge');
+  assert.ok(badge0);
+  assert.equal(badge0.textContent, 'Only you');
+  assert.equal(badge0.getAttribute('title'), UNLISTED_HONESTY_COPY);
+  const note0 = unlistedDefault.querySelector('.site-unlisted-note');
+  assert.ok(note0);
+  assert.equal(note0.textContent, UNLISTED_HONESTY_COPY);
+  assert.match(note0.textContent, /Hidden from other members/i);
+  assert.match(note0.textContent, /not secret/i);
+  assert.match(note0.textContent, /CT logs/i);
+  assert.match(note0.textContent, /Pen Lock controls access/i);
+
+  // Press-twice Remove uses the friendly "Home server" label (not raw random label).
+  const rm0 = findButton(unlistedDefault, 'Remove');
+  assert.ok(rm0);
+  await rm0.onclick();
+  assert.equal(rm0.textContent, 'Remove Home server and disconnect its server?');
+  await rm0.onclick();
+  assert.deepEqual(apiCalls[0], { method: 'DELETE', path: '/devices/99?only_name=k7x9m2p4q8r1', body: undefined });
+
+  // 2. Unlisted entry with custom note keeps custom text strictly in textContent (zero HTML injection).
+  const unlistedNamed = items[1];
+  assert.equal(unlistedNamed.className, 'site-unlisted');
+  const link1 = findByTag(unlistedNamed, 'a');
+  assert.equal(link1.textContent, 'Workshop <img src=x onerror=alert(1)>');
+  assert.equal(unlistedNamed.querySelector('.site-unlisted-badge').textContent, 'Only you');
+  assert.equal(unlistedNamed.querySelector('.site-unlisted-note').textContent, UNLISTED_HONESTY_COPY);
+
+  // 3. Normal listed site has neither "Only you" badge nor unlisted honesty subtitle.
+  const listed = items[2];
+  assert.equal(listed.className, '');
+  assert.equal(listed.querySelector('.site-unlisted-badge'), null);
+  assert.equal(listed.querySelector('.site-unlisted-note'), null);
+
+  // Static check: directory.js never touches innerHTML.
+  const dirSrc = fs.readFileSync(new URL('../../portal/js/directory.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(dirSrc, /\b(innerHTML|outerHTML|insertAdjacentHTML)\b/);
 });

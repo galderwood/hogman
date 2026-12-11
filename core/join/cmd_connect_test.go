@@ -1,0 +1,956 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/galderwood/hogman/core/join/internal/console"
+	"github.com/galderwood/hogman/core/join/internal/hostd"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	"github.com/galderwood/hogman/core/join/internal/ui"
+)
+
+type fakeConnectDaemon struct {
+	status          hostd.DaemonStatus
+	started         bool
+	closed          bool
+	consoleHandler  http.Handler
+	connectReqs     []hostd.ConnectRequest
+	connectFn       func(ctx context.Context, req hostd.ConnectRequest) (*hostd.PenSummary, error)
+	disconnectCalls []struct {
+		zone         string
+		deleteDevice bool
+	}
+	disconnectFn    func(ctx context.Context, zone string, deleteDevice bool) error
+	setPrimaryCalls []string
+	setPrimaryFn    func(ctx context.Context, zone string) (*hostd.PenSummary, error)
+	startErr        error
+	closeErr        error
+}
+
+func (f *fakeConnectDaemon) Start(context.Context) error {
+	if f.startErr != nil {
+		return f.startErr
+	}
+	f.started = true
+	return nil
+}
+
+func (f *fakeConnectDaemon) Status() hostd.DaemonStatus {
+	return f.status
+}
+
+func (f *fakeConnectDaemon) ConnectPen(ctx context.Context, req hostd.ConnectRequest) (*hostd.PenSummary, error) {
+	f.connectReqs = append(f.connectReqs, req)
+	if f.connectFn != nil {
+		return f.connectFn(ctx, req)
+	}
+	return &hostd.PenSummary{Zone: req.Zone}, nil
+}
+
+func (f *fakeConnectDaemon) AddShare(context.Context, string, hostd.ShareSpec) (*hostd.ShareAddResult, error) {
+	return nil, nil
+}
+
+func (f *fakeConnectDaemon) StopShare(context.Context, string, string) error {
+	return nil
+}
+
+func (f *fakeConnectDaemon) DisconnectPen(ctx context.Context, zone string, deleteDevice bool) error {
+	f.disconnectCalls = append(f.disconnectCalls, struct {
+		zone         string
+		deleteDevice bool
+	}{zone: zone, deleteDevice: deleteDevice})
+	if f.disconnectFn != nil {
+		return f.disconnectFn(ctx, zone, deleteDevice)
+	}
+	filtered := make([]hostd.PenSummary, 0, len(f.status.Pens))
+	for _, p := range f.status.Pens {
+		if p.Zone != zone {
+			filtered = append(filtered, p)
+		}
+	}
+	f.status.Pens = filtered
+	if f.status.PrimaryPen == zone {
+		f.status.PrimaryPen = ""
+	}
+	return nil
+}
+
+func (f *fakeConnectDaemon) SetPrimaryPenLocal(ctx context.Context, zone string) (*hostd.PenSummary, error) {
+	f.setPrimaryCalls = append(f.setPrimaryCalls, zone)
+	if f.setPrimaryFn != nil {
+		return f.setPrimaryFn(ctx, zone)
+	}
+	return &hostd.PenSummary{Zone: zone, Primary: true, PenLocked: true, ConsoleEnabled: true}, nil
+}
+
+func (f *fakeConnectDaemon) SetConsoleHandler(h http.Handler) {
+	f.consoleHandler = h
+}
+
+func (f *fakeConnectDaemon) Close() error {
+	f.closed = true
+	return f.closeErr
+}
+
+type fakeConsoleServer struct {
+	started   bool
+	closed    bool
+	addr      string
+	launchURL string
+	handler   http.Handler
+	startErr  error
+	closeErr  error
+}
+
+func (f *fakeConsoleServer) Start(context.Context) error {
+	if f.startErr != nil {
+		return f.startErr
+	}
+	f.started = true
+	return nil
+}
+
+func (f *fakeConsoleServer) LaunchURL() string { return f.launchURL }
+func (f *fakeConsoleServer) Addr() string      { return f.addr }
+func (f *fakeConsoleServer) Handler() http.Handler {
+	if f.handler != nil {
+		return f.handler
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+}
+func (f *fakeConsoleServer) Close() error {
+	f.closed = true
+	return f.closeErr
+}
+
+func TestConnectRejectsArgvSecretsAndRemovedFlags(t *testing.T) {
+	t.Parallel()
+	seedToken, groupToken, _ := makeTestPenLockTokens(t)
+
+	// Zero secrets in argv: any positional argument fails closed with exit 2 and never echoes the secret.
+	secretArgs := []string{
+		"https://bobo.gate.example.com/join#s=k7m4-p9x2-q3w8",
+		groupToken,
+		seedToken,
+		"bobo/k7m4-p9x2-q3w8",
+	}
+	for _, secret := range secretArgs {
+		t.Run("reject argv "+secret[:12], func(t *testing.T) {
+			t.Parallel()
+			var out, errOut bytes.Buffer
+			rc := runCLI([]string{"connect", secret}, cliHandlers{
+				out:    &out,
+				errOut: &errOut,
+				connect: func(context.Context, options) error {
+					t.Fatal("connect handler must NOT be invoked with positional arguments")
+					return nil
+				},
+			})
+			if rc != 2 {
+				t.Fatalf("rc=%d, want 2 (err=%q)", rc, errOut.String())
+			}
+			if strings.Contains(errOut.String(), secret) || strings.Contains(errOut.String(), "k7m4-p9x2-q3w8") {
+				t.Fatalf("error echoed secret argv:\n%s", errOut.String())
+			}
+			if !strings.Contains(errOut.String(), "--link-stdin") {
+				t.Fatalf("error missing --link-stdin guidance:\n%s", errOut.String())
+			}
+		})
+	}
+
+	// Option A: --allow-node, --unix, --allow-handle, and --port MUST NOT exist.
+	for _, forbidden := range [][]string{
+		{"connect", "--allow-node", "nodekey:deadbeef"},
+		{"connect", "--unix", "/tmp/console.sock"},
+		{"connect", "--allow-handle", "alice"},
+		{"connect", "--port", "9090"},
+	} {
+		t.Run("reject flag "+forbidden[1], func(t *testing.T) {
+			t.Parallel()
+			var out, errOut bytes.Buffer
+			rc := runCLI(forbidden, cliHandlers{
+				out:    &out,
+				errOut: &errOut,
+				connect: func(context.Context, options) error {
+					t.Fatal("connect handler must NOT run with forbidden flag")
+					return nil
+				},
+			})
+			if rc != 2 || !strings.Contains(errOut.String(), "unknown flag") {
+				t.Fatalf("argv=%v: rc=%d err=%q, want exit 2 unknown flag", forbidden, rc, errOut.String())
+			}
+		})
+	}
+
+	// Mutually exclusive flags rejected with exit 2.
+	var out, errOut bytes.Buffer
+	rc := runCLI([]string{"connect", "--set-primary-pen", "alpha", "--disconnect", "beta"}, cliHandlers{
+		out:    &out,
+		errOut: &errOut,
+		connect: func(ctx context.Context, o options) error {
+			return (&connectRunner{ui: &ui.UI{Out: &out, Err: &errOut}}).run(ctx, o)
+		},
+	})
+	if rc != 2 || !strings.Contains(errOut.String(), "cannot combine") {
+		t.Fatalf("mutually exclusive flags: rc=%d err=%q", rc, errOut.String())
+	}
+}
+
+func TestParseConnectTokenValidationAndRedeem(t *testing.T) {
+	t.Parallel()
+	seedToken, _, _ := makeTestPenLockTokens(t)
+	ownerUID := "0195a000-0000-7000-8000-000000000042"
+
+	t.Run("rejects member_seed Pen Lock token before any network call", func(t *testing.T) {
+		t.Parallel()
+		_, err := parseConnectTokenWithDeps(context.Background(), seedToken, parseConnectTokenDeps{
+			httpClient: &http.Client{Transport: roundTripErrorFunc(func(*http.Request) (*http.Response, error) {
+				t.Fatal("network must not be contacted for seed-bearing personal token")
+				return nil, nil
+			})},
+		})
+		if err == nil || !strings.Contains(err.Error(), "member_seed") {
+			t.Fatalf("seed token err = %v, want member_seed refusal", err)
+		}
+	})
+
+	t.Run("rejects disallowed URLs and personal codes", func(t *testing.T) {
+		t.Parallel()
+		for _, bad := range []string{
+			"hogman://join/bobo/k7m4-p9x2-q3w8",
+			"https://bobo.gate.example.com/join#m=secretseed",
+			"https://bobo.gate.example.com/join#d=k7m4-p9x2-q3w8",
+			"https://bobo.gate.example.com/join#i=k7m4-p9x2-q3w8",
+			"https://bobo.gate.example.com/join#c=k7m4-p9x2-q3w8",
+			"https://bobo.gate.example.com/join#t=hmi_12345",
+		} {
+			if _, err := parseConnectTokenWithDeps(context.Background(), bad, parseConnectTokenDeps{}); err == nil {
+				t.Errorf("parseConnectToken(%q) succeeded, want error", bad)
+			}
+		}
+	})
+
+	// Spin up local TLS test server simulating a gate host for locked and unlocked setup codes.
+	gateZone := "alpha.pens.example.com"
+	gateHost := "alpha.gate.example.com"
+	var lastPurpose string
+	redeemMemberUID := ownerUID
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/hogman/v1/network":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"zone":         gateZone,
+				"login_server": "https://" + gateHost,
+				"cert_mode":    "public",
+				"portal":       "https://home." + gateZone,
+				"dns_server":   "100.64.0.1",
+			})
+		case "/hogman/v1/redeem":
+			var body struct {
+				Token   string `json:"token"`
+				Purpose string `json:"purpose"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			lastPurpose = body.Purpose
+			w.WriteHeader(http.StatusCreated)
+			resp := map[string]any{
+				"handle":   "alice",
+				"kind":     "server",
+				"auth_key": "tskey-auth-server-123",
+			}
+			if redeemMemberUID != "" {
+				resp["member_uid"] = redeemMemberUID
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := srv.Client()
+	baseTransport := client.Transport.(*http.Transport).Clone()
+	baseTransport.TLSClientConfig.InsecureSkipVerify = true
+	client.Transport = roundTripErrorFunc(func(r *http.Request) (*http.Response, error) {
+		clone := r.Clone(r.Context())
+		clone.URL.Scheme = "https"
+		clone.URL.Host = strings.TrimPrefix(srv.URL, "https://")
+		return baseTransport.RoundTrip(clone)
+	})
+
+	t.Run("parses locked-pen server token (pen/code.<32B>) into PenLocked ConnectRequest", func(t *testing.T) {
+		var genHash [penlock.HashSize]byte
+		for i := range genHash {
+			genHash[i] = byte(0x20 + i)
+		}
+		lockedTok, err := penlock.FormatJoinToken(penlock.JoinToken{
+			Pen:            "alpha",
+			Code:           "k7m4-p9x2-q3w8",
+			GenesisAUMHash: genHash,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := parseConnectTokenWithDeps(context.Background(), lockedTok, parseConnectTokenDeps{
+			gateDomain: "gate.example.com",
+			httpClient: client,
+			hostnameFn: func() (string, error) { return "home-box", nil },
+		})
+		if err != nil {
+			t.Fatalf("parseConnectToken(locked): %v", err)
+		}
+		if lastPurpose != "share" {
+			t.Fatalf("redeem purpose = %q, want share", lastPurpose)
+		}
+		if !req.PenLocked || req.Zone != gateZone || req.AuthKey != "tskey-auth-server-123" ||
+			req.OwnerMemberUID != ownerUID || req.Hostname != "home-box" {
+			t.Fatalf("unexpected locked ConnectRequest: %+v", req)
+		}
+		if req.PendingPin == nil || req.PendingPin.PenZone != gateZone || req.PendingPin.GenesisAUMHash != hex.EncodeToString(genHash[:]) {
+			t.Fatalf("unexpected PendingPin: %+v", req.PendingPin)
+		}
+	})
+
+	t.Run("parses unlocked s= link into PenLocked=false ConnectRequest", func(t *testing.T) {
+		redeemMemberUID = ""
+		req, err := parseConnectTokenWithDeps(context.Background(), "https://"+gateHost+"/join#s=k7m4-p9x2-q3w8", parseConnectTokenDeps{
+			httpClient: client,
+			hostnameFn: func() (string, error) { return "home-box", nil },
+		})
+		if err != nil {
+			t.Fatalf("parseConnectToken(unlocked s=): %v", err)
+		}
+		if req.PenLocked || req.PendingPin != nil || req.Zone != gateZone || req.AuthKey != "tskey-auth-server-123" || req.OwnerMemberUID != "" {
+			t.Fatalf("unexpected unlocked ConnectRequest: %+v", req)
+		}
+	})
+
+	t.Run("parses locked-pen server token cleanly when /redeem omits member_uid (resolved via hostd GET /api/me)", func(t *testing.T) {
+		redeemMemberUID = ""
+		var genHash [penlock.HashSize]byte
+		for i := range genHash {
+			genHash[i] = byte(0x30 + i)
+		}
+		lockedTok, err := penlock.FormatJoinToken(penlock.JoinToken{
+			Pen:            "alpha",
+			Code:           "k7m4-p9x2-q3w8",
+			GenesisAUMHash: genHash,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := parseConnectTokenWithDeps(context.Background(), lockedTok, parseConnectTokenDeps{
+			gateDomain: "gate.example.com",
+			httpClient: client,
+			hostnameFn: func() (string, error) { return "home-box", nil },
+		})
+		if err != nil {
+			t.Fatalf("parseConnectToken(locked without member_uid): %v", err)
+		}
+		if !req.PenLocked || req.OwnerMemberUID != "" || req.AuthKey != "tskey-auth-server-123" {
+			t.Fatalf("unexpected locked ConnectRequest without redeem member_uid: %+v", req)
+		}
+	})
+}
+
+type roundTripErrorFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripErrorFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestConnectOptionAAndGate8cSummary(t *testing.T) {
+	t.Parallel()
+	ownerUID := "0195a000-0000-7000-8000-000000000099"
+	nodePubHex := strings.Repeat("ab", penlock.PubKeySize) // exact 64 hex chars
+	zone := "alpha.pens.example.com"
+	consoleFQDN := "c123456789ab." + zone
+
+	t.Run("unlocked first pen without --no-console fails closed (Option A)", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		daemon := &fakeConnectDaemon{}
+		r := &connectRunner{
+			ui: &ui.UI{
+				In:           strings.NewReader("https://alpha.gate.example.com/join#s=k7m4-p9x2-q3w8\n"),
+				Out:          &out,
+				Err:          &errOut,
+				IsTerminalFn: func() bool { return false },
+			},
+			hostsBase:  func() string { return t.TempDir() },
+			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+			parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
+				return func(context.Context, string) (hostd.ConnectRequest, error) {
+					return hostd.ConnectRequest{
+						Zone:      zone,
+						PenLocked: false,
+						AuthKey:   "tskey-unlocked",
+					}, nil
+				}
+			},
+			customTokenParser: true,
+		}
+		err := r.run(context.Background(), options{linkStdin: true})
+		if err == nil || !strings.Contains(err.Error(), "remote machine console requires Pen Lock") ||
+			!strings.Contains(err.Error(), "hogman connect --no-console") {
+			t.Fatalf("unlocked first pen err = %v, want Option A Pen Lock refusal", err)
+		}
+		if len(daemon.connectReqs) != 0 {
+			t.Fatalf("ConnectPen must NOT be called when Option A refuses unlocked console")
+		}
+	})
+
+	t.Run("unlocked first pen WITH --no-console succeeds shares-only", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		daemon := &fakeConnectDaemon{
+			connectFn: func(_ context.Context, req hostd.ConnectRequest) (*hostd.PenSummary, error) {
+				if !req.NoConsole {
+					t.Errorf("expected req.NoConsole=true")
+				}
+				return &hostd.PenSummary{
+					Zone:          req.Zone,
+					Primary:       false,
+					PenLocked:     false,
+					NodePubKeyHex: nodePubHex,
+				}, nil
+			},
+		}
+		svcStarted := false
+		r := &connectRunner{
+			ui: &ui.UI{
+				In:           strings.NewReader("https://alpha.gate.example.com/join#s=k7m4-p9x2-q3w8\n"),
+				Out:          &out,
+				Err:          &errOut,
+				IsTerminalFn: func() bool { return false },
+			},
+			hostsBase:  func() string { return t.TempDir() },
+			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+			parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
+				return func(context.Context, string) (hostd.ConnectRequest, error) {
+					return hostd.ConnectRequest{
+						Zone:      zone,
+						PenLocked: false,
+						AuthKey:   "tskey-unlocked",
+					}, nil
+				}
+			},
+			startService: func(string, bool) (bool, int, error) {
+				svcStarted = true
+				return true, 0, nil
+			},
+			customTokenParser: true,
+		}
+		if err := r.run(context.Background(), options{linkStdin: true, noConsole: true}); err != nil {
+			t.Fatalf("connect --no-console: %v", err)
+		}
+		if !svcStarted || len(daemon.connectReqs) != 1 || !daemon.connectReqs[0].NoConsole {
+			t.Fatalf("unexpected state: svcStarted=%v reqs=%+v", svcStarted, daemon.connectReqs)
+		}
+		if !strings.Contains(out.String(), "shares-only") {
+			t.Fatalf("expected shares-only output:\n%s", out.String())
+		}
+	})
+
+	t.Run("locked first pen resolves OwnerMemberUID via hostd when redeem omits it and prints Owner member ID, full untruncated nodekey, Gate 8c SAS commands, honesty note, and mounts remote console in foreground", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		daemon := &fakeConnectDaemon{
+			connectFn: func(_ context.Context, req hostd.ConnectRequest) (*hostd.PenSummary, error) {
+				if req.NoConsole || !req.PenLocked || req.ConsoleNote != "Lab box" || req.OwnerMemberUID != "" {
+					t.Errorf("unexpected locked primary ConnectRequest: %+v", req)
+				}
+				return &hostd.PenSummary{
+					Zone:           req.Zone,
+					Primary:        true,
+					PenLocked:      true,
+					OwnerMemberUID: ownerUID, // resolved live by hostd via GET /api/me
+					ConsoleFQDN:    consoleFQDN,
+					ConsoleEnabled: true,
+					NodePubKeyHex:  nodePubHex,
+					DeviceSAS:      "123-456 (alpha bravo charlie delta)",
+					ConsoleSiteSAS: "789-012 (echo foxtrot golf hotel)",
+				}, nil
+			},
+		}
+		remoteSrv := &fakeConsoleServer{}
+		var gotConsoleFQDN string
+		waited := false
+		r := &connectRunner{
+			ui: &ui.UI{
+				Out:          &out,
+				Err:          &errOut,
+				IsTerminalFn: func() bool { return true },
+				AskSecretFn: func(string) (string, error) {
+					return "alpha/k7m4-p9x2-q3w8.locked", nil
+				},
+			},
+			hostsBase:  func() string { return t.TempDir() },
+			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+			parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
+				return func(context.Context, string) (hostd.ConnectRequest, error) {
+					return hostd.ConnectRequest{
+						Zone:           zone,
+						PenLocked:      true,
+						OwnerMemberUID: "", // omitted by /hogman/v1/redeem
+						AuthKey:        "tskey-locked",
+					}, nil
+				}
+			},
+			newRemoteConsole: func(_ connectDaemon, _ console.ParseConnectTokenFunc, fqdn string) (consoleServer, error) {
+				gotConsoleFQDN = fqdn
+				return remoteSrv, nil
+			},
+			waitSignal: func(context.Context) error {
+				waited = true
+				return nil
+			},
+			customTokenParser: true,
+		}
+
+		if err := r.run(context.Background(), options{foreground: true, note: "Lab box"}); err != nil {
+			t.Fatalf("connect locked --foreground: %v", err)
+		}
+		if !waited || gotConsoleFQDN != consoleFQDN || daemon.consoleHandler == nil || !remoteSrv.closed || !daemon.closed {
+			t.Fatalf("foreground lifecycle mismatch: waited=%v fqdn=%q handler=%v srvClosed=%v daemonClosed=%v",
+				waited, gotConsoleFQDN, daemon.consoleHandler != nil, remoteSrv.closed, daemon.closed)
+		}
+		got := out.String()
+		fullNodeKey := "nodekey:" + nodePubHex
+		for _, want := range []string{
+			fullNodeKey,
+			"Owner member ID:  " + ownerUID,
+			"123-456 (alpha bravo charlie delta)",
+			"hogman lock approve " + fullNodeKey,
+			"https://" + consoleFQDN + "/",
+			"789-012 (echo foxtrot golf hotel)",
+			"hogman lock approve-site " + consoleFQDN + " " + fullNodeKey,
+			consoleUnlistedHonestyNote,
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("Gate 8c summary missing %q:\n%s", want, got)
+			}
+		}
+		// H-1: NEVER emit pre-filled --sas in printed approve / approve-site commands.
+		if strings.Contains(got, "--sas") {
+			t.Errorf("H-1 violation: printed Gate 8c summary MUST NOT pre-fill --sas:\n%s", got)
+		}
+	})
+
+	t.Run("H-2: bare unlocked pen/code and unlocked URL fail closed BEFORE any /hogman/v1/redeem HTTP call", func(t *testing.T) {
+		t.Parallel()
+		for _, rawInput := range []string{
+			"alpha/k7m4-p9x2-q3w8\n",
+			"https://alpha.gate.example.com/join#s=k7m4-p9x2-q3w8\n",
+		} {
+			var out, errOut bytes.Buffer
+			daemon := &fakeConnectDaemon{}
+			r := &connectRunner{
+				ui: &ui.UI{
+					In:           strings.NewReader(rawInput),
+					Out:          &out,
+					Err:          &errOut,
+					IsTerminalFn: func() bool { return false },
+				},
+				hostsBase:  func() string { return t.TempDir() },
+				openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+				parseConnectToken: func(controlCA, gateDomain string) console.ParseConnectTokenFunc {
+					return func(ctx context.Context, raw string) (hostd.ConnectRequest, error) {
+						return parseConnectTokenWithDeps(ctx, raw, parseConnectTokenDeps{
+							controlCA:  controlCA,
+							gateDomain: gateDomain,
+							httpClient: &http.Client{Transport: roundTripErrorFunc(func(req *http.Request) (*http.Response, error) {
+								t.Fatalf("H-2 violation: HTTP request %s %s sent before Option A pre-check refused %q", req.Method, req.URL.String(), strings.TrimSpace(rawInput))
+								return nil, nil
+							})},
+						})
+					}
+				},
+				customTokenParser: false,
+			}
+			err := r.run(context.Background(), options{linkStdin: true})
+			if err == nil || !strings.Contains(err.Error(), "remote machine console requires Pen Lock") {
+				t.Fatalf("input %q: err = %v, want Option A Pen Lock refusal before redeem", strings.TrimSpace(rawInput), err)
+			}
+			if len(daemon.connectReqs) != 0 {
+				t.Fatalf("ConnectPen must NOT be called for %q", strings.TrimSpace(rawInput))
+			}
+		}
+	})
+
+	t.Run("secondary pen defaults to shares-only without overwriting primary pen", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		daemon := &fakeConnectDaemon{
+			status: hostd.DaemonStatus{
+				PrimaryPen: zone,
+				Pens: []hostd.PenSummary{{
+					Zone:           zone,
+					Primary:        true,
+					PenLocked:      true,
+					ConsoleEnabled: true,
+					ConsoleFQDN:    consoleFQDN,
+				}},
+			},
+			connectFn: func(_ context.Context, req hostd.ConnectRequest) (*hostd.PenSummary, error) {
+				if !req.NoConsole {
+					t.Fatalf("secondary pen MUST default to NoConsole=true, got %+v", req)
+				}
+				return &hostd.PenSummary{
+					Zone:          req.Zone,
+					Primary:       false,
+					PenLocked:     true,
+					NodePubKeyHex: nodePubHex,
+					DeviceSAS:     "333-444 (india juliet kilo lima)",
+				}, nil
+			},
+		}
+		r := &connectRunner{
+			ui: &ui.UI{
+				In:           strings.NewReader("beta/k7m4-p9x2-q3w8.locked\n"),
+				Out:          &out,
+				Err:          &errOut,
+				IsTerminalFn: func() bool { return false },
+			},
+			hostsBase:  func() string { return t.TempDir() },
+			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+			parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
+				return func(context.Context, string) (hostd.ConnectRequest, error) {
+					return hostd.ConnectRequest{
+						Zone:           "beta.pens.example.com",
+						PenLocked:      true,
+						OwnerMemberUID: ownerUID,
+						AuthKey:        "tskey-beta",
+					}, nil
+				}
+			},
+			startService:      func(string, bool) (bool, int, error) { return false, 0, nil },
+			customTokenParser: true,
+		}
+		if err := r.run(context.Background(), options{linkStdin: true}); err != nil {
+			t.Fatalf("secondary connect: %v", err)
+		}
+		if len(daemon.connectReqs) != 1 || !daemon.connectReqs[0].NoConsole {
+			t.Fatalf("expected secondary NoConsole=true, got %+v", daemon.connectReqs)
+		}
+		if !strings.Contains(out.String(), "shares-only") {
+			t.Fatalf("expected shares-only output:\n%s", out.String())
+		}
+	})
+}
+
+func TestConnectSetPrimaryPenAndDisconnect(t *testing.T) {
+	t.Parallel()
+	nodePubHex := strings.Repeat("cd", penlock.PubKeySize)
+	alpha := "alpha.pens.example.com"
+	beta := "beta.pens.example.com"
+	unlocked := "gamma.pens.example.com"
+	betaConsole := "p000002." + beta
+
+	t.Run("--set-primary-pen refuses unlocked pen", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		daemon := &fakeConnectDaemon{
+			status: hostd.DaemonStatus{
+				Pens: []hostd.PenSummary{{Zone: unlocked, PenLocked: false}},
+			},
+		}
+		r := &connectRunner{
+			ui:         &ui.UI{Out: &out, Err: &errOut},
+			hostsBase:  func() string { return t.TempDir() },
+			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+		}
+		err := r.run(context.Background(), options{setPrimaryPen: "gamma"})
+		if err == nil || !strings.Contains(err.Error(), "requires Pen Lock") {
+			t.Fatalf("set-primary unlocked err = %v", err)
+		}
+		if len(daemon.setPrimaryCalls) != 0 {
+			t.Fatalf("SetPrimaryPenLocal must not be called for unlocked pen")
+		}
+	})
+
+	t.Run("--set-primary-pen promotes locked pen and prints Site SAS approval", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		daemon := &fakeConnectDaemon{
+			status: hostd.DaemonStatus{
+				PrimaryPen: alpha,
+				Pens: []hostd.PenSummary{
+					{Zone: alpha, Primary: true, PenLocked: true, ConsoleEnabled: true, ConsoleFQDN: "p000001." + alpha},
+					{Zone: beta, Primary: false, PenLocked: true},
+				},
+			},
+			setPrimaryFn: func(_ context.Context, zone string) (*hostd.PenSummary, error) {
+				return &hostd.PenSummary{
+					Zone:           zone,
+					Primary:        true,
+					PenLocked:      true,
+					ConsoleEnabled: true,
+					ConsoleFQDN:    betaConsole,
+					NodePubKeyHex:  nodePubHex,
+					ConsoleSiteSAS: "555-666 (mike november oscar papa)",
+				}, nil
+			},
+		}
+		r := &connectRunner{
+			ui:         &ui.UI{Out: &out, Err: &errOut},
+			hostsBase:  func() string { return t.TempDir() },
+			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+		}
+		if err := r.run(context.Background(), options{setPrimaryPen: "beta"}); err != nil {
+			t.Fatalf("set-primary beta: %v", err)
+		}
+		if len(daemon.setPrimaryCalls) != 1 || daemon.setPrimaryCalls[0] != beta {
+			t.Fatalf("setPrimaryCalls = %v, want [%s]", daemon.setPrimaryCalls, beta)
+		}
+		for _, want := range []string{
+			"Primary console pen set to " + beta,
+			"https://" + betaConsole + "/",
+			"555-666 (mike november oscar papa)",
+			"hogman lock approve-site " + betaConsole + " nodekey:" + nodePubHex,
+		} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("set-primary output missing %q:\n%s", want, out.String())
+			}
+		}
+		if strings.Contains(out.String(), "--sas") {
+			t.Errorf("H-1 violation: set-primary output MUST NOT pre-fill --sas:\n%s", out.String())
+		}
+	})
+
+	t.Run("--disconnect primary pen requires confirmation and never auto-promotes secondary", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		daemon := &fakeConnectDaemon{
+			status: hostd.DaemonStatus{
+				PrimaryPen: alpha,
+				Pens: []hostd.PenSummary{
+					{Zone: alpha, Primary: true, PenLocked: true, ConsoleEnabled: true, ConsoleFQDN: "p000001." + alpha},
+					{Zone: beta, Primary: false, PenLocked: true},
+				},
+			},
+		}
+		r := &connectRunner{
+			ui:         &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }},
+			hostsBase:  func() string { return t.TempDir() },
+			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+		}
+		// Non-TTY without --yes refuses!
+		if err := r.run(context.Background(), options{disconnectPen: "alpha"}); err == nil || !strings.Contains(err.Error(), "requires interactive confirmation") {
+			t.Fatalf("unconfirmed primary disconnect err = %v", err)
+		}
+		if len(daemon.disconnectCalls) != 0 {
+			t.Fatal("DisconnectPen must not be called without confirmation")
+		}
+
+		// With --yes succeeds and prints non-auto-promotion note.
+		out.Reset()
+		if err := r.run(context.Background(), options{disconnectPen: "alpha", yes: true}); err != nil {
+			t.Fatalf("confirmed primary disconnect: %v", err)
+		}
+		if len(daemon.disconnectCalls) != 1 || daemon.disconnectCalls[0].zone != alpha || !daemon.disconnectCalls[0].deleteDevice {
+			t.Fatalf("disconnectCalls = %+v", daemon.disconnectCalls)
+		}
+		if !strings.Contains(out.String(), "never auto-promoted") {
+			t.Fatalf("expected non-auto-promotion note:\n%s", out.String())
+		}
+	})
+
+	t.Run("--disconnect secondary pen succeeds directly without primary prompt", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		daemon := &fakeConnectDaemon{
+			status: hostd.DaemonStatus{
+				PrimaryPen: alpha,
+				Pens: []hostd.PenSummary{
+					{Zone: alpha, Primary: true, PenLocked: true, ConsoleEnabled: true, ConsoleFQDN: "p000001." + alpha},
+					{Zone: beta, Primary: false, PenLocked: true},
+				},
+			},
+		}
+		r := &connectRunner{
+			ui:         &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }},
+			hostsBase:  func() string { return t.TempDir() },
+			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+		}
+		if err := r.run(context.Background(), options{disconnectPen: "beta"}); err != nil {
+			t.Fatalf("secondary disconnect: %v", err)
+		}
+		if len(daemon.disconnectCalls) != 1 || daemon.disconnectCalls[0].zone != beta || !daemon.disconnectCalls[0].deleteDevice {
+			t.Fatalf("disconnectCalls = %+v", daemon.disconnectCalls)
+		}
+	})
+
+	t.Run("--foreground with already-persisted pens boots directly without prompting", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		daemon := &fakeConnectDaemon{
+			status: hostd.DaemonStatus{
+				PrimaryPen: alpha,
+				Pens: []hostd.PenSummary{
+					{Zone: alpha, Primary: true, PenLocked: true, ConsoleEnabled: true, ConsoleFQDN: "p000001." + alpha},
+				},
+			},
+		}
+		remoteSrv := &fakeConsoleServer{}
+		waited := false
+		r := &connectRunner{
+			ui:         &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }},
+			hostsBase:  func() string { return t.TempDir() },
+			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+			parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
+				return func(context.Context, string) (hostd.ConnectRequest, error) {
+					t.Fatal("parseConnectToken must not be called when booting existing persisted pens")
+					return hostd.ConnectRequest{}, nil
+				}
+			},
+			newRemoteConsole: func(connectDaemon, console.ParseConnectTokenFunc, string) (consoleServer, error) {
+				return remoteSrv, nil
+			},
+			waitSignal: func(context.Context) error {
+				waited = true
+				return nil
+			},
+		}
+		if err := r.run(context.Background(), options{foreground: true}); err != nil {
+			t.Fatalf("foreground boot: %v", err)
+		}
+		if !daemon.started || daemon.consoleHandler == nil || !waited || !remoteSrv.closed || !daemon.closed {
+			t.Fatalf("unexpected foreground boot state: started=%v handler=%v waited=%v srvClosed=%v daemonClosed=%v",
+				daemon.started, daemon.consoleHandler != nil, waited, remoteSrv.closed, daemon.closed)
+		}
+	})
+
+	t.Run("L-4: --disconnect last pen removes autostart service; non-last pen keeps it", func(t *testing.T) {
+		t.Parallel()
+		// Last pen disconnected -> removeService MUST be called and startService MUST NOT be called.
+		hostsBase := t.TempDir()
+		var removedBase string
+		startedSvc := false
+		daemonLast := &fakeConnectDaemon{
+			status: hostd.DaemonStatus{
+				PrimaryPen: alpha,
+				Pens: []hostd.PenSummary{
+					{Zone: alpha, Primary: true, PenLocked: true, ConsoleEnabled: true, ConsoleFQDN: "p000001." + alpha},
+				},
+			},
+		}
+		rLast := &connectRunner{
+			ui:            &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}, IsTerminalFn: func() bool { return false }},
+			hostsBase:     func() string { return hostsBase },
+			openDaemon:    func(string) (connectDaemon, error) { return daemonLast, nil },
+			stopService:   func(string) bool { return true },
+			startService:  func(string, bool) (bool, int, error) { startedSvc = true; return true, 0, nil },
+			removeService: func(base string) { removedBase = base },
+		}
+		if err := rLast.run(context.Background(), options{disconnectPen: "alpha", yes: true}); err != nil {
+			t.Fatalf("disconnect last pen: %v", err)
+		}
+		if removedBase != hostsBase || startedSvc {
+			t.Fatalf("last pen disconnect: removedBase=%q (want %q), startedSvc=%v (want false)", removedBase, hostsBase, startedSvc)
+		}
+
+		// Non-last pen disconnected -> removeService MUST NOT be called, and running service restarts.
+		removedBase = ""
+		startedSvc = false
+		daemonTwo := &fakeConnectDaemon{
+			status: hostd.DaemonStatus{
+				PrimaryPen: alpha,
+				Pens: []hostd.PenSummary{
+					{Zone: alpha, Primary: true, PenLocked: true, ConsoleEnabled: true, ConsoleFQDN: "p000001." + alpha},
+					{Zone: beta, Primary: false, PenLocked: true},
+				},
+			},
+		}
+		rTwo := &connectRunner{
+			ui:            &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}, IsTerminalFn: func() bool { return false }},
+			hostsBase:     func() string { return hostsBase },
+			openDaemon:    func(string) (connectDaemon, error) { return daemonTwo, nil },
+			stopService:   func(string) bool { return true },
+			startService:  func(string, bool) (bool, int, error) { startedSvc = true; return true, 0, nil },
+			removeService: func(base string) { removedBase = base },
+		}
+		if err := rTwo.run(context.Background(), options{disconnectPen: "beta"}); err != nil {
+			t.Fatalf("disconnect non-last pen: %v", err)
+		}
+		if removedBase != "" || !startedSvc {
+			t.Fatalf("non-last pen disconnect: removedBase=%q (want empty), startedSvc=%v (want true)", removedBase, startedSvc)
+		}
+	})
+
+	t.Run("M-5: foreground connect and __hostd-run fail closed when another live hostd owns hostsBase, and exit preserves foreign hostd.pid", func(t *testing.T) {
+		t.Parallel()
+		hostsBase := t.TempDir()
+		otherPID := os.Getpid() + 100000
+
+		// 1. connect --foreground fails closed before opening daemon or prompting.
+		rFG := &connectRunner{
+			ui:           &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}, IsTerminalFn: func() bool { return false }},
+			hostsBase:    func() string { return hostsBase },
+			liveHostdPID: func(string) int { return otherPID },
+			openDaemon: func(string) (connectDaemon, error) {
+				t.Fatal("openDaemon must not run when another live hostd owns hostsBase")
+				return nil, nil
+			},
+		}
+		if err := rFG.run(context.Background(), options{foreground: true}); err == nil || !strings.Contains(err.Error(), "already running") {
+			t.Fatalf("connect --foreground with live PID: err=%v, want already running refusal", err)
+		}
+
+		// 2. __hostd-run (runDaemonForeground / serveDaemonForeground) fails closed before d.Start().
+		daemon := &fakeConnectDaemon{}
+		rRun := &connectRunner{
+			ui:           &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}, IsTerminalFn: func() bool { return false }},
+			hostsBase:    func() string { return hostsBase },
+			liveHostdPID: func(string) int { return otherPID },
+			openDaemon:   func(string) (connectDaemon, error) { return daemon, nil },
+		}
+		if err := rRun.runDaemonForeground(context.Background(), hostsBase, options{}); err == nil || !strings.Contains(err.Error(), "already running") {
+			t.Fatalf("runDaemonForeground with live PID: err=%v, want already running refusal", err)
+		}
+		if daemon.started || !daemon.closed {
+			t.Fatalf("expected daemon not started and closed on live-PID collision: started=%v closed=%v", daemon.started, daemon.closed)
+		}
+
+		// 3. waitForegroundDaemon removes hostd.pid when it holds our PID, and leaves it untouched if overwritten.
+		pidPath := filepath.Join(hostsBase, "hostd.pid")
+		dOwn := &fakeConnectDaemon{}
+		rOwn := &connectRunner{
+			ui:         &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+			waitSignal: func(context.Context) error { return nil },
+		}
+		if err := rOwn.waitForegroundDaemon(context.Background(), hostsBase, dOwn, nil); err != nil {
+			t.Fatalf("waitForegroundDaemon(own): %v", err)
+		}
+		if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
+			t.Fatalf("expected own hostd.pid to be removed on exit, stat err=%v", err)
+		}
+
+		dForeign := &fakeConnectDaemon{}
+		rForeign := &connectRunner{
+			ui: &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+			waitSignal: func(context.Context) error {
+				return os.WriteFile(pidPath, []byte(strconv.Itoa(otherPID)+"\n"), 0o600)
+			},
+		}
+		if err := rForeign.waitForegroundDaemon(context.Background(), hostsBase, dForeign, nil); err != nil {
+			t.Fatalf("waitForegroundDaemon(foreign overwrite): %v", err)
+		}
+		raw, err := os.ReadFile(pidPath)
+		if err != nil || strings.TrimSpace(string(raw)) != strconv.Itoa(otherPID) {
+			t.Fatalf("waitForegroundDaemon clobbered foreign hostd.pid: raw=%q err=%v", string(raw), err)
+		}
+	})
+}

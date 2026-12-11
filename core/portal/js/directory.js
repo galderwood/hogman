@@ -55,6 +55,10 @@ export function renderOverview(doc, { me, herd, cachedSites, cachedAdminDevices,
   }
 }
 
+export const UNLISTED_DEFAULT_LABEL = 'Home server';
+export const UNLISTED_HONESTY_COPY =
+  'Hidden from other members in this directory (not secret \u2014 TLS certs appear in public CT logs; Pen Lock controls access).';
+
 export function renderDirectory(doc, sites, optsOrNowMs = {}) {
   const opts = typeof optsOrNowMs === 'number' ? { nowMs: optsOrNowMs } : (optsOrNowMs || {});
   const {
@@ -80,10 +84,15 @@ export function renderDirectory(doc, sites, optsOrNowMs = {}) {
 
   for (const s of list) {
     const li = doc.createElement('li');
+    const isUnlisted = Boolean(s.unlisted);
+    if (isUnlisted) li.className = 'site-unlisted';
     const main = doc.createElement('div');
     main.className = 'site-main';
     const head = el(doc, 'div', 'site-head');
-    const hasPrivateLabel = Boolean(s.private && s.note);
+    const displayLabel = s.note
+      ? (s.private || isUnlisted ? s.note : '')
+      : (isUnlisted ? UNLISTED_DEFAULT_LABEL : '');
+    const hasFriendlyLabel = Boolean(displayLabel);
     const validHost = isValidHostname(s.name);
     const siteURL = validHost ? 'https://' + s.name.trim().toLowerCase() : '';
     const linkEl = validHost ? doc.createElement('a') : doc.createElement('span');
@@ -91,13 +100,18 @@ export function renderDirectory(doc, sites, optsOrNowMs = {}) {
       linkEl.href = siteURL;
       linkEl.rel = 'noopener noreferrer';
     }
-    linkEl.className = hasPrivateLabel ? 'site-link site-link-label' : 'site-link';
-    linkEl.textContent = hasPrivateLabel ? s.note : s.name;
+    linkEl.className = hasFriendlyLabel ? 'site-link site-link-label' : 'site-link';
+    linkEl.textContent = hasFriendlyLabel ? displayLabel : s.name;
     head.append(linkEl);
+    if (isUnlisted) {
+      const unlistedBadge = el(doc, 'span', 'tag site-unlisted-badge', 'Only you');
+      unlistedBadge.setAttribute('title', UNLISTED_HONESTY_COPY);
+      head.append(unlistedBadge);
+    }
     const badge = presenceBadge(doc, s.online, s.last_seen, nowMs);
     if (badge) head.append(badge);
     main.append(head);
-    if (hasPrivateLabel) {
+    if (hasFriendlyLabel) {
       const host = doc.createElement('div');
       host.className = 'muted small site-host';
       host.textContent = s.name;
@@ -107,6 +121,10 @@ export function renderDirectory(doc, sites, optsOrNowMs = {}) {
       note.className = 'muted small';
       note.textContent = s.note;
       main.append(note);
+    }
+    if (isUnlisted) {
+      const honestyNote = el(doc, 'div', 'muted small site-unlisted-note', UNLISTED_HONESTY_COPY);
+      main.append(honestyNote);
     }
 
     const foot = el(doc, 'div', 'site-foot');
@@ -131,7 +149,9 @@ export function renderDirectory(doc, sites, optsOrNowMs = {}) {
         const input = el(doc, 'input', 'site-note-input');
         input.type = 'text';
         input.value = s.note || '';
-        input.placeholder = s.private ? 'Label shown in directory' : 'Short description (optional)';
+        input.placeholder = isUnlisted
+          ? `Machine label (default: ${UNLISTED_DEFAULT_LABEL})`
+          : (s.private ? 'Label shown in directory' : 'Short description (optional)');
         const saveBtn = el(doc, 'button', 'small primary', 'Save');
         saveBtn.type = 'submit';
         const cancelBtn = el(doc, 'button', 'link small', 'Cancel');
@@ -165,7 +185,7 @@ export function renderDirectory(doc, sites, optsOrNowMs = {}) {
       if (pressTwice) {
         const rmBtn = el(doc, 'button', 'link danger small', 'Remove');
         rmBtn.type = 'button';
-        const label = hasPrivateLabel ? s.note : s.short_name;
+        const label = hasFriendlyLabel ? displayLabel : s.short_name;
         const confirmLabel = s.remove_device_id
           ? `Remove ${label} and disconnect its server?`
           : `Remove ${label}?`;
@@ -177,7 +197,11 @@ export function renderDirectory(doc, sites, optsOrNowMs = {}) {
           try {
             if (s.remove_device_id) {
               await api('DELETE', '/devices/' + s.remove_device_id + '?only_name=' + encodeURIComponent(s.short_name));
-              setSitesInfo(`Removed ${s.name} and disconnected its server (run "hogman share stop ${s.short_name}" on its host computer to clean up local files).`);
+              setSitesInfo(
+                isUnlisted
+                  ? `Removed ${s.name} and disconnected its server.`
+                  : `Removed ${s.name} and disconnected its server (run "hogman share stop ${s.short_name}" on its host computer to clean up local files).`,
+              );
             } else {
               await api('DELETE', '/names/' + encodeURIComponent(s.short_name));
               setSitesInfo(`Released ${s.name}.`);

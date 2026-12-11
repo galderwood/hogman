@@ -4332,3 +4332,102 @@ func jsonResp(status int, body string) *http.Response {
 		Body:       io.NopCloser(strings.NewReader(body)),
 	}
 }
+
+func TestPenLockConnectCodeRPC(t *testing.T) {
+	t.Parallel()
+
+	const zone = "bobo.pens.example.com"
+	nowTime := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
+
+	t.Run("mints genesis-pinned seed-less token from local PinState ignoring control genesis spoof", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		mgr, err := penlockrt.NewManager(dir, func() time.Time { return nowTime })
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin, _ := makeLockedPinState(t, zone, nowTime.Unix())
+		if err := mgr.SetPinState(pin); err != nil {
+			t.Fatal(err)
+		}
+
+		a := New(&state.AgentConfig{Zone: zone}, nil)
+		a.Dir = dir
+		a.PenLockMgr = mgr
+		a.Now = func() time.Time { return nowTime }
+
+		var gotKind string
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodPost || r.URL.Path != "/api/devices" {
+				t.Errorf("unexpected mesh call: %s %s", r.Method, r.URL.Path)
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+			var body struct {
+				Kind string `json:"kind"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotKind = body.Kind
+			// Even if a compromised control server injects a spoofed genesis_aum_hash,
+			// executePenLockConnectCode MUST pin strictly to local pin.GenesisAUMHash.
+			return jsonResp(http.StatusCreated, `{
+				"id": 9,
+				"code": "k7m4-p9x2-q3w8",
+				"expires_at": 1797000000,
+				"genesis_aum_hash": "`+strings.Repeat("ff", penlock.HashSize)+`"
+			}`), nil
+		})}
+
+		resp, status, err := a.executePenLockConnectCode(context.Background(), hc)
+		if err != nil || status != http.StatusCreated || resp == nil {
+			t.Fatalf("executePenLockConnectCode: status=%d resp=%+v err=%v", status, resp, err)
+		}
+		if gotKind != penlock.KindServer {
+			t.Fatalf("POST /api/devices kind = %q, want %q", gotKind, penlock.KindServer)
+		}
+		if resp.PenZone != zone || resp.ExpiresAt != 1797000000 {
+			t.Fatalf("unexpected resp metadata: %+v", resp)
+		}
+		kind, tok, cerr := penlock.ClassifyJoinInput(resp.Token)
+		if cerr != nil || kind != penlock.JoinInputPenLockGroup || tok == nil {
+			t.Fatalf("ClassifyJoinInput(%q) = (%v, %+v, %v), want JoinInputPenLockGroup", resp.Token, kind, tok, cerr)
+		}
+		defer tok.Zeroize()
+		if tok.Pen != "bobo" || tok.Code != "k7m4-p9x2-q3w8" || len(tok.MemberSeed) != 0 {
+			t.Fatalf("unexpected decoded JoinToken: %+v", tok)
+		}
+		if hex.EncodeToString(tok.GenesisAUMHash[:]) != pin.GenesisAUMHash {
+			t.Fatalf("token genesis = %x, want local pin %s", tok.GenesisAUMHash, pin.GenesisAUMHash)
+		}
+	})
+
+	t.Run("fails closed when unlocked or missing non-zero genesis pin", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		mgr, err := penlockrt.NewManager(dir, func() time.Time { return nowTime })
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := New(&state.AgentConfig{Zone: zone}, nil)
+		a.Dir = dir
+		a.PenLockMgr = mgr
+		a.Now = func() time.Time { return nowTime }
+
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			t.Fatal("control server must NOT be called when Pen Lock is inactive")
+			return nil, nil
+		})}
+		if _, status, err := a.executePenLockConnectCode(context.Background(), hc); err == nil || status != http.StatusConflict {
+			t.Fatalf("unlocked executePenLockConnectCode = (status=%d, err=%v), want 409 conflict", status, err)
+		}
+
+		// PinState itself rejects zero genesis_aum_hash fail-closed, keeping manager inactive.
+		pin, _ := makeLockedPinState(t, zone, nowTime.Unix())
+		pin.GenesisAUMHash = strings.Repeat("00", penlock.HashSize)
+		if err := mgr.SetPinState(pin); err == nil {
+			t.Fatal("expected SetPinState to reject zero genesis_aum_hash")
+		}
+		if _, status, err := a.executePenLockConnectCode(context.Background(), hc); err == nil || status != http.StatusConflict {
+			t.Fatalf("after rejected zero genesis, executePenLockConnectCode = (status=%d, err=%v), want 409 conflict", status, err)
+		}
+	})
+}

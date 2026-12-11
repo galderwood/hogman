@@ -437,3 +437,66 @@ func TestDarwinTwoConfigBasesSameZoneIsolation(t *testing.T) {
 		t.Fatalf("expected homeA plist removed by StopAgent(dirA), err=%v", err)
 	}
 }
+
+func TestDarwinHostdServiceInstallStopAndRemove(t *testing.T) {
+	origRun := launchctlRun
+	origSleep := launchctlSleep
+	t.Cleanup(func() {
+		launchctlRun = origRun
+		launchctlSleep = origSleep
+	})
+	launchctlSleep = func(time.Duration) {}
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	hostsBase := filepath.Join(home, "Library", "Application Support", "hogman-hosts")
+	foreignBase := filepath.Join(t.TempDir(), "other-hosts")
+
+	var loaded bool
+	var bootoutCalls int
+	launchctlRun = func(_ string, args ...string) (string, error) {
+		if len(args) == 0 {
+			return "", nil
+		}
+		switch args[0] {
+		case "print":
+			if !loaded {
+				return "", errors.New("not found")
+			}
+			return "path = " + HostdPlistPath() + "\n", nil
+		case "bootstrap":
+			loaded = true
+			return "", nil
+		case "bootout":
+			if loaded {
+				bootoutCalls++
+			}
+			loaded = false
+			return "", nil
+		default:
+			return "", nil
+		}
+	}
+
+	managed, _, err := StartHostdServiceWithBinary("/opt/hogman/hogman", hostsBase, false, nil)
+	if err != nil || !managed || !HostdServiceConfigured() {
+		t.Fatalf("StartHostdServiceWithBinary: managed=%v configured=%v err=%v", managed, HostdServiceConfigured(), err)
+	}
+	StopHostdService(hostsBase)
+	if bootoutCalls != 1 || !HostdServiceConfigured() {
+		t.Fatalf("StopHostdService: bootout=%d configured=%v", bootoutCalls, HostdServiceConfigured())
+	}
+
+	// Foreign hostsBase must NOT remove this LaunchAgent plist.
+	RemoveHostdService(foreignBase)
+	if !HostdServiceConfigured() {
+		t.Fatal("RemoveHostdService(foreign) unexpectedly removed owned plist")
+	}
+
+	// Owning hostsBase removes the LaunchAgent plist.
+	loaded = true
+	RemoveHostdService(hostsBase)
+	if bootoutCalls != 2 || HostdServiceConfigured() {
+		t.Fatalf("RemoveHostdService(owned): bootout=%d configured=%v", bootoutCalls, HostdServiceConfigured())
+	}
+}

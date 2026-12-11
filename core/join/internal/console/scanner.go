@@ -1,0 +1,700 @@
+package console
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/loopbackdns"
+	"github.com/galderwood/hogman/core/join/internal/share"
+)
+
+// Exposure describes how widely a listening TCP socket is reachable on the local network.
+type Exposure string
+
+const (
+	ExposureLoopback Exposure = "loopback"
+	ExposureLAN      Exposure = "lan"
+	ExposureUnknown  Exposure = "unknown"
+)
+
+// ShareRef links a discovered local server to an active Hogman share.
+type ShareRef struct {
+	Name string `json:"name"`
+	Pen  string `json:"pen"`
+	Zone string `json:"zone"`
+	FQDN string `json:"fqdn"`
+	URL  string `json:"url"`
+}
+
+// LocalServer represents a listening TCP server found on this computer.
+type LocalServer struct {
+	Port            int        `json:"port"`
+	Target          string     `json:"target"`
+	BindAddrs       []string   `json:"bind_addrs"`
+	Exposure        Exposure   `json:"exposure"`
+	PID             int        `json:"pid,omitempty"`
+	Process         string     `json:"process,omitempty"`
+	Label           string     `json:"label"`
+	SuggestedName   string     `json:"suggested_name"`
+	LockdownTip     string     `json:"lockdown_tip,omitempty"`
+	SystemNoise     bool       `json:"system_noise,omitempty"`
+	Blocked         bool       `json:"blocked,omitempty"`
+	BlockedReason   string     `json:"blocked_reason,omitempty"`
+	DangerousToken  string     `json:"dangerous_token,omitempty"`
+	DangerousReason string     `json:"dangerous_reason,omitempty"`
+	SharedAs        []ShareRef `json:"shared_as,omitempty"`
+}
+
+// RawListener is a single parsed OS listening socket entry before grouping by port.
+type RawListener struct {
+	PID         int
+	Process     string
+	Command     string
+	Addr        string // raw host:port or [ipv6]:port or *:port (empty for connect-probe fallback)
+	Port        int    // listening port when UnknownBind is true (probe-only discovery)
+	IPv6Only    bool   // true when UnknownBind is true and only [::1] responded to probe
+	UnknownBind bool   // true when the bind interface could not be inspected (never classified as verified loopback)
+}
+
+type appSignature struct {
+	label         string
+	suggestedName string
+	lockdownTip   string
+}
+
+// dockerAPIPorts are unconditionally refused by the web console.
+var dockerAPIPorts = map[int]bool{
+	2375: true,
+	2376: true,
+}
+
+// DockerAPIPortBlockedMessage is the canonical refusal message for Docker TCP API ports.
+const DockerAPIPortBlockedMessage = "Docker TCP API ports 2375/2376 cannot be shared from the web console"
+
+type dangerousPortInfo struct {
+	token  string
+	label  string
+	reason string
+}
+
+// dangerousLoopbackPorts require explicit typed confirmation before sharing from the web console.
+var dangerousLoopbackPorts = map[int]dangerousPortInfo{
+	631: {
+		token:  "631",
+		label:  "CUPS printer administration",
+		reason: "CUPS (port 631) exposes local printer administration and job controls.",
+	},
+	6060: {
+		token:  "6060",
+		label:  "Go debug/pprof",
+		reason: "Go debug/pprof (port 6060) exposes live memory dumps, goroutines, and runtime profiles.",
+	},
+	6379: {
+		token:  "6379",
+		label:  "Redis",
+		reason: "Redis (port 6379) often runs unauthenticated on loopback and can expose data or allow command execution.",
+	},
+	9200: {
+		token:  "9200",
+		label:  "Elasticsearch",
+		reason: "Elasticsearch (port 9200) exposes cluster data and management APIs, often without authentication on loopback.",
+	},
+	27017: {
+		token:  "27017",
+		label:  "MongoDB",
+		reason: "MongoDB (port 27017) often runs unauthenticated on loopback and exposes direct database access.",
+	},
+}
+
+const dangerousPprofToken = "/debug/pprof"
+const dangerousPprofReason = "Go /debug/pprof endpoints expose live memory dumps, goroutines, and runtime internals."
+
+func isDockerAPIPort(port int) bool {
+	return dockerAPIPorts[port]
+}
+
+func dangerousTargetInfo(port int, u *url.URL) (token, reason string, dangerous bool) {
+	if u != nil && hasDebugPprofPath(u) {
+		return dangerousPprofToken, dangerousPprofReason, true
+	}
+	if info, ok := dangerousLoopbackPorts[port]; ok {
+		return info.token, info.reason, true
+	}
+	return "", "", false
+}
+
+func hasDebugPprofPath(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	for _, candidate := range []string{u.Path, u.EscapedPath()} {
+		if candidate == "" {
+			continue
+		}
+		unescaped := candidate
+		if dec, err := url.PathUnescape(candidate); err == nil {
+			unescaped = dec
+		}
+		cleaned := path.Clean("/" + strings.ReplaceAll(strings.ToLower(unescaped), "\\", "/"))
+		if cleaned == "/debug/pprof" || strings.HasPrefix(cleaned, "/debug/pprof/") || strings.Contains(cleaned, "/debug/pprof/") || strings.HasSuffix(cleaned, "/debug/pprof") {
+			return true
+		}
+	}
+	return false
+}
+
+var knownPortMeta = map[int]appSignature{
+	631:   {label: "CUPS", suggestedName: "cups", lockdownTip: `Configure cupsd.conf to Listen localhost:631 instead of Port 631.`},
+	2283:  {label: "Immich", suggestedName: "immich", lockdownTip: `In docker-compose.yml, change "2283:2283" to "127.0.0.1:2283:2283" and recreate the container.`},
+	2368:  {label: "Ghost", suggestedName: "blog", lockdownTip: `Set server.host to "127.0.0.1" in config.production.json (or bind "127.0.0.1:2368:2368" in Docker).`},
+	2375:  {label: "Docker TCP API (blocked)", suggestedName: "docker", lockdownTip: `Disable Docker's unencrypted TCP listener on port 2375.`},
+	2376:  {label: "Docker TCP API TLS (blocked)", suggestedName: "docker", lockdownTip: `Do not expose Docker's daemon TCP listener on port 2376.`},
+	3000:  {label: "Local web app", suggestedName: "app", lockdownTip: `Pass --host 127.0.0.1 (or HOST=127.0.0.1) when starting the app.`},
+	3001:  {label: "Local web app", suggestedName: "app", lockdownTip: `Pass --host 127.0.0.1 (or bind "127.0.0.1:3001:3001" in Docker).`},
+	4000:  {label: "Local web app", suggestedName: "app", lockdownTip: `Configure the app to bind 127.0.0.1 instead of 0.0.0.0.`},
+	4173:  {label: "Vite preview", suggestedName: "preview", lockdownTip: `Run "vite preview --host 127.0.0.1" (omit --host 0.0.0.0).`},
+	4321:  {label: "Astro dev server", suggestedName: "astro", lockdownTip: `Run "astro dev --host 127.0.0.1".`},
+	5000:  {label: "Local web app", suggestedName: "app", lockdownTip: `Configure the server to listen on 127.0.0.1 instead of 0.0.0.0.`},
+	5173:  {label: "Vite dev server", suggestedName: "dev", lockdownTip: `Run "vite --host 127.0.0.1" (the default without --host).`},
+	6060:  {label: "Go debug/pprof", suggestedName: "pprof", lockdownTip: `Bind net/http/pprof strictly to 127.0.0.1:6060.`},
+	6379:  {label: "Redis", suggestedName: "redis", lockdownTip: `Set "bind 127.0.0.1 ::1" and "protected-mode yes" in redis.conf.`},
+	8000:  {label: "Local web server", suggestedName: "web", lockdownTip: `Bind to 127.0.0.1 (for example: python3 -m http.server --bind 127.0.0.1 8000).`},
+	8080:  {label: "Local web server", suggestedName: "app", lockdownTip: `Configure the server to listen on 127.0.0.1 (or "127.0.0.1:8080:8080" in Docker).`},
+	8081:  {label: "Local web server", suggestedName: "app", lockdownTip: `Configure the server to listen on 127.0.0.1 instead of 0.0.0.0.`},
+	8088:  {label: "Local web server", suggestedName: "app", lockdownTip: `Configure the server to listen on 127.0.0.1 instead of 0.0.0.0.`},
+	8096:  {label: "Jellyfin", suggestedName: "movies", lockdownTip: `In Jellyfin Dashboard -> Networking, set Local IP address to 127.0.0.1 (leave LAN open only if TVs/phones at home stream directly).`},
+	8123:  {label: "Home Assistant", suggestedName: "homeassistant", lockdownTip: `Settings -> System -> Network -> HTTP server: set Server host to 127.0.0.1 and ::1 (for bridged Docker, bind "127.0.0.1:8123:8123" instead), then click Confirm within 5 minutes.`},
+	8443:  {label: "Local HTTPS service", suggestedName: "app", lockdownTip: `Configure the service to bind to 127.0.0.1 instead of 0.0.0.0.`},
+	8888:  {label: "Media / web server", suggestedName: "app", lockdownTip: `Bind the listener to 127.0.0.1:8888 (for MediaMTX: hlsAddress: 127.0.0.1:8888).`},
+	9200:  {label: "Elasticsearch", suggestedName: "elastic", lockdownTip: `Set network.host: 127.0.0.1 in elasticsearch.yml.`},
+	11434: {label: "Ollama", suggestedName: "ollama", lockdownTip: `Set OLLAMA_HOST=127.0.0.1:11434 so Ollama is not reachable on your local Wi-Fi.`},
+	27017: {label: "MongoDB", suggestedName: "mongo", lockdownTip: `Set net.bindIp: 127.0.0.1 in mongod.conf.`},
+	32400: {label: "Plex Media Server", suggestedName: "plex", lockdownTip: `Plex expects local network discovery for TV clients; restrict LAN access with your host firewall if you only use Hogman.`},
+}
+
+var systemNoiseProcesses = map[string]bool{
+	"controlce":     true,
+	"controlcenter": true,
+	"adb":           true,
+	"rapportd":      true,
+	"airplayxp":     true,
+	"mdnsrespo":     true,
+	"sharingd":      true,
+	"identitys":     true,
+	"remoted":       true,
+	"launchd":       true,
+	"cupsd":         true,
+	"avahi-dae":     true,
+	"systemd-r":     true,
+	"sshd":          true,
+	"screensha":     true,
+	"ardagent":      true,
+}
+
+var slugBadRE = regexp.MustCompile(`[^a-z0-9-]+`)
+
+// ClassifyBindAddr classifies a raw listen host:port string into (host, port, exposure).
+func ClassifyBindAddr(raw string) (host string, port int, exp Exposure, ok bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", 0, ExposureUnknown, false
+	}
+	// lsof may format as "*:8123", "127.0.0.1:8123", "[::1]:8123", "[fe80::1%en0]:8123",
+	// or "localhost:8123". ss may format as "0.0.0.0:8123", "[::]:8123", "127.0.0.1%lo:8123".
+	idx := strings.LastIndexByte(s, ':')
+	if idx < 0 || idx == len(s)-1 {
+		return "", 0, ExposureUnknown, false
+	}
+	h := s[:idx]
+	pStr := s[idx+1:]
+	p, err := strconv.Atoi(pStr)
+	if err != nil || p <= 0 || p > 65535 {
+		return "", 0, ExposureUnknown, false
+	}
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	// Strip IPv6 zone / interface suffix (%en0, %lo).
+	if pct := strings.IndexByte(h, '%'); pct >= 0 {
+		h = h[:pct]
+	}
+	switch strings.ToLower(h) {
+	case "", "*", "0.0.0.0", "::":
+		return h, p, ExposureLAN, true
+	case "localhost", "127.0.0.1", "::1":
+		return h, p, ExposureLoopback, true
+	}
+	if loopbackdns.IsLocalhostName(h) {
+		return h, p, ExposureLoopback, true
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return h, p, ExposureUnknown, true
+	}
+	if ip.IsLoopback() {
+		return h, p, ExposureLoopback, true
+	}
+	return h, p, ExposureLAN, true
+}
+
+func inferAppMeta(port int, proc, cmdline string) appSignature {
+	if isDockerAPIPort(port) {
+		return knownPortMeta[port]
+	}
+	lowProc := strings.ToLower(proc)
+	lowCmd := strings.ToLower(cmdline)
+
+	switch {
+	case strings.Contains(lowCmd, "cam_proxy"):
+		return appSignature{
+			label:         "Live camera viewer",
+			suggestedName: "cam",
+			lockdownTip:   "Bind cam_proxy.py to 127.0.0.1 so only Hogman can reach it.",
+		}
+	case strings.Contains(lowProc, "go2rtc") || strings.Contains(lowCmd, "go2rtc"):
+		return appSignature{
+			label:         "go2rtc (media gateway)",
+			suggestedName: "go2rtc",
+			lockdownTip:   `Bind api.listen to "127.0.0.1:1984" with username, password, and local_auth: true. Do not share raw go2rtc directly to a pen.`,
+		}
+	case strings.Contains(lowCmd, "/hass") || strings.Contains(lowCmd, "homeassistant/__main__"):
+		return knownPortMeta[8123]
+	case strings.Contains(lowProc, "mediamtx") || strings.Contains(lowCmd, "mediamtx"):
+		return appSignature{
+			label:         "MediaMTX",
+			suggestedName: "cam",
+			lockdownTip:   `Set api: no and hlsAddress: 127.0.0.1:8888 in mediamtx.yml.`,
+		}
+	case strings.Contains(lowProc, "jellyfin") || strings.Contains(lowCmd, "jellyfin"):
+		return knownPortMeta[8096]
+	case strings.Contains(lowProc, "ollama") || strings.Contains(lowCmd, "ollama"):
+		return knownPortMeta[11434]
+	case strings.Contains(lowCmd, "vite"):
+		return knownPortMeta[5173]
+	case strings.Contains(lowCmd, "next-server") || strings.Contains(lowCmd, "next dev") || strings.Contains(lowCmd, "next start"):
+		return appSignature{
+			label:         "Next.js",
+			suggestedName: "app",
+			lockdownTip:   `Pass "-H 127.0.0.1" (next dev -H 127.0.0.1).`,
+		}
+	case strings.Contains(lowProc, "caddy"):
+		return appSignature{
+			label:         "Caddy web server",
+			suggestedName: "web",
+			lockdownTip:   `Bind Caddy sites to 127.0.0.1:<port> when serving behind Hogman.`,
+		}
+	case strings.Contains(lowProc, "nginx"):
+		return appSignature{
+			label:         "nginx",
+			suggestedName: "web",
+			lockdownTip:   `Use "listen 127.0.0.1:<port>;" in your nginx server block.`,
+		}
+	}
+
+	if sig, ok := knownPortMeta[port]; ok {
+		return sig
+	}
+
+	label := cleanProcessLabel(proc, cmdline)
+	if label == "" {
+		label = fmt.Sprintf("Local server (:%d)", port)
+	}
+	return appSignature{
+		label:         label,
+		suggestedName: sanitizeSuggestedName(label, port),
+		lockdownTip:   fmt.Sprintf(`Configure this app to listen on 127.0.0.1:%d instead of 0.0.0.0:%d (for Docker, map "127.0.0.1:%d:%d").`, port, port, port, port),
+	}
+}
+
+func sanitizeProcessName(proc string) string {
+	p := strings.TrimSpace(proc)
+	if p == "" {
+		return ""
+	}
+	// Strip any control characters or path components; never include '=' or whitespace.
+	p = filepath.Base(p)
+	if p == "." || p == "/" || strings.ContainsAny(p, "= \t\r\n") {
+		return ""
+	}
+	return p
+}
+
+var recognizedScriptExts = map[string]bool{
+	".js":  true,
+	".mjs": true,
+	".cjs": true,
+	".ts":  true,
+	".mts": true,
+	".cts": true,
+	".py":  true,
+	".rb":  true,
+	".jar": true,
+	".war": true,
+	".php": true,
+	".pl":  true,
+	".sh":  true,
+}
+
+// cleanProcessLabel derives a safe display label from proc and cmdline without
+// ever leaking inline code, environment assignments, or secret argv tokens.
+// When encountering inline-code flags (-c, -e, -m, -p, --eval, --command,
+// --print, including bundled short flags like -uc/-we), scanning stops
+// immediately and falls back to the process basename only. Space-separated
+// values of known value-taking flags are skipped, and positional labels are
+// extracted ONLY from recognized script/jar extensions.
+func cleanProcessLabel(proc, cmdline string) string {
+	p := sanitizeProcessName(proc)
+	if p == "" {
+		return ""
+	}
+	low := strings.ToLower(p)
+	isInterpreter := strings.HasPrefix(low, "python") ||
+		low == "node" ||
+		low == "ruby" ||
+		low == "java" ||
+		low == "php" ||
+		low == "perl" ||
+		low == "deno" ||
+		low == "bun" ||
+		low == "sh" ||
+		low == "bash" ||
+		low == "zsh"
+	if !isInterpreter || strings.TrimSpace(cmdline) == "" {
+		return p
+	}
+
+	fields := strings.Fields(cmdline)
+	for i := 1; i < len(fields); i++ {
+		arg := fields[i]
+		lowArg := strings.ToLower(arg)
+
+		// Stop immediately on inline-code / print / module flags so following
+		// code or secrets are never inspected or returned as a display label.
+		if isInlineCodeFlag(low, lowArg) || arg == "--" {
+			return p
+		}
+		if takesSeparateFlagValue(arg, lowArg) {
+			i++ // skip the flag's following space-separated value
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		// Reject any positional arg containing '=', whitespace, or shell/code metacharacters.
+		if strings.ContainsAny(arg, "= \t\r\n\"'`;$|&<>()") {
+			return p
+		}
+		ext := strings.ToLower(filepath.Ext(arg))
+		if !recognizedScriptExts[ext] {
+			return p
+		}
+		base := filepath.Base(arg)
+		base = strings.TrimSuffix(base, filepath.Ext(base))
+		if base == "" || base == "." || base == ".." || strings.ContainsAny(base, "= \t\r\n") {
+			return p
+		}
+		return base
+	}
+	return p
+}
+
+func takesSeparateFlagValue(arg, lowArg string) bool {
+	switch arg {
+	case "-W", "-X", "-I", "-f":
+		return true
+	}
+	switch lowArg {
+	case "--env-file", "-r", "--require", "--import", "--loader", "--config", "-cp", "-classpath":
+		return true
+	}
+	return false
+}
+
+func isInlineCodeFlag(lowProc, lowArg string) bool {
+	switch lowArg {
+	case "-c", "-e", "-m", "-p", "--eval", "--command", "--print":
+		return true
+	}
+	if strings.HasPrefix(lowArg, "--eval=") ||
+		strings.HasPrefix(lowArg, "--command=") ||
+		strings.HasPrefix(lowArg, "--print=") {
+		return true
+	}
+	// Java single-dash multi-letter flags (-cp, -classpath, -D..., -X..., -jar)
+	// are not POSIX bundled short flags.
+	if lowProc == "java" || lowArg == "-cp" || lowArg == "-classpath" {
+		return false
+	}
+	// Scan every character in single-dash short/combined flags (e.g. -uc, -we, -pe,
+	// -c"API_KEY=...") for inline-code / module / print flag letters (c, e, m, p).
+	if strings.HasPrefix(lowArg, "-") && !strings.HasPrefix(lowArg, "--") && len(lowArg) > 1 {
+		for i := 1; i < len(lowArg); i++ {
+			switch lowArg[i] {
+			case 'c', 'e', 'm', 'p':
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sanitizeSuggestedName(label string, port int) string {
+	s := strings.ToLower(strings.TrimSpace(label))
+	s = strings.ReplaceAll(s, "_", "-")
+	s = strings.ReplaceAll(s, " ", "-")
+	s = slugBadRE.ReplaceAllString(s, "")
+	s = strings.Trim(s, "-")
+	if len(s) > 24 {
+		s = strings.TrimRight(s[:24], "-")
+	}
+	if s == "" || !share.NameRE.MatchString(s) || share.IsReservedName(s) || s == "list" || s == "stop" {
+		return fmt.Sprintf("app-%d", port)
+	}
+	return s
+}
+
+func isSystemNoise(port int, proc string, hasShare bool) bool {
+	if hasShare || isDockerAPIPort(port) {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(proc))
+	if systemNoiseProcesses[low] {
+		return true
+	}
+	if _, known := knownPortMeta[port]; known {
+		return false
+	}
+	if port < 1024 || port >= 49152 {
+		return true
+	}
+	return false
+}
+
+// targetPort extracts the real local TCP port when target points at any
+// loopback address (127.0.0.0/8, ::1, IPv4-mapped ::ffff:127.0.0.0/8) or
+// localhost / *.localhost name. Returns 0 for folders, unix://, or non-loopback targets.
+func targetPort(target string) int {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(strings.ToLower(trimmed), "unix://") {
+		return 0
+	}
+	if n, err := strconv.Atoi(trimmed); err == nil && n > 0 && n <= 65535 {
+		return n
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" {
+		return 0
+	}
+	if !isLoopbackHostname(u.Hostname()) {
+		return 0
+	}
+	if pStr := u.Port(); pStr != "" {
+		n, err := strconv.Atoi(pStr)
+		if err != nil || n < 1 || n > 65535 {
+			return 0
+		}
+		return n
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return 443
+	case "http":
+		return 80
+	default:
+		return 0
+	}
+}
+
+func isLoopbackHostname(rawHost string) bool {
+	host := strings.ToLower(strings.TrimSpace(rawHost))
+	if host == "" {
+		return false
+	}
+	if loopbackdns.IsLocalhostName(host) {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && share.IsLoopbackIP(ip)
+}
+
+// ActiveShareRef describes an active share from hostd for cross-referencing with discovered local ports.
+type ActiveShareRef struct {
+	Name   string
+	Zone   string
+	FQDN   string
+	Target string
+	Folder bool
+}
+
+// AggregateListeners groups raw OS listening sockets by port, filters out
+// Hogman's own processes/ports, attaches exposure badges, Docker blocks,
+// dangerous-port metadata, and active share links.
+func AggregateListeners(raw []RawListener, excludePorts map[int]bool, shares []ActiveShareRef, includeAll bool) []LocalServer {
+	shareByPort := make(map[int][]ShareRef)
+	for _, sh := range shares {
+		if sh.Folder {
+			continue
+		}
+		if p := targetPort(sh.Target); p > 0 {
+			fqdn := sh.FQDN
+			if fqdn == "" && sh.Name != "" && sh.Zone != "" {
+				fqdn = sh.Name + "." + sh.Zone
+			}
+			shareByPort[p] = append(shareByPort[p], ShareRef{
+				Name: sh.Name,
+				Pen:  link.ShortPenLabel(sh.Zone),
+				Zone: sh.Zone,
+				FQDN: fqdn,
+				URL:  "https://" + fqdn,
+			})
+		}
+	}
+
+	type acc struct {
+		port        int
+		pid         int
+		proc        string
+		cmd         string
+		addrs       map[string]bool
+		hasIPv4     bool
+		hasIPv6     bool
+		hasLAN      bool
+		hasLoop     bool
+		unknownBind bool
+	}
+	byPort := make(map[int]*acc)
+
+	for _, r := range raw {
+		cleanProc := sanitizeProcessName(r.Process)
+		lowProc := strings.ToLower(cleanProc)
+		if lowProc == "hogman" || strings.HasPrefix(lowProc, "hogman-") {
+			continue
+		}
+		var (
+			host string
+			port int
+			exp  Exposure
+			ok   bool
+		)
+		if r.UnknownBind {
+			port = r.Port
+			if port <= 0 && r.Addr != "" {
+				_, p, _, pok := ClassifyBindAddr(r.Addr)
+				if pok {
+					port = p
+				}
+			}
+			ok = port > 0 && port <= 65535
+			exp = ExposureUnknown
+		} else {
+			host, port, exp, ok = ClassifyBindAddr(r.Addr)
+		}
+		if !ok || excludePorts[port] {
+			continue
+		}
+		a, exists := byPort[port]
+		if !exists {
+			a = &acc{port: port, pid: r.PID, proc: cleanProc, cmd: r.Command, addrs: make(map[string]bool)}
+			byPort[port] = a
+		}
+		if a.cmd == "" && r.Command != "" {
+			a.cmd = r.Command
+		}
+		if a.proc == "" && cleanProc != "" {
+			a.proc = cleanProc
+		}
+		if r.UnknownBind {
+			a.unknownBind = true
+			if r.IPv6Only {
+				a.hasIPv6 = true
+			} else {
+				a.hasIPv4 = true
+			}
+			continue
+		}
+		a.addrs[r.Addr] = true
+		if exp == ExposureLAN {
+			a.hasLAN = true
+		} else if exp == ExposureLoopback {
+			a.hasLoop = true
+		}
+		if host == "::1" || host == "::" || strings.Contains(host, ":") {
+			a.hasIPv6 = true
+		} else {
+			a.hasIPv4 = true
+		}
+	}
+
+	out := make([]LocalServer, 0, len(byPort))
+	for _, a := range byPort {
+		refs := shareByPort[a.port]
+		noise := isSystemNoise(a.port, a.proc, len(refs) > 0)
+		if noise && !includeAll {
+			continue
+		}
+		addrs := make([]string, 0, len(a.addrs))
+		for addr := range a.addrs {
+			addrs = append(addrs, addr)
+		}
+		sort.Strings(addrs)
+
+		exp := ExposureUnknown
+		if a.hasLAN {
+			exp = ExposureLAN
+		} else if a.hasLoop && !a.unknownBind {
+			exp = ExposureLoopback
+		}
+
+		target := strconv.Itoa(a.port)
+		if a.hasIPv6 && !a.hasIPv4 && (exp == ExposureLoopback || exp == ExposureUnknown) {
+			target = fmt.Sprintf("http://[::1]:%d", a.port)
+		}
+
+		sig := inferAppMeta(a.port, a.proc, a.cmd)
+		tip := ""
+		if exp == ExposureLAN || exp == ExposureUnknown {
+			tip = sig.lockdownTip
+		}
+
+		blocked := isDockerAPIPort(a.port)
+		blockedReason := ""
+		if blocked {
+			blockedReason = DockerAPIPortBlockedMessage
+		}
+		dangerToken, dangerReason, _ := dangerousTargetInfo(a.port, nil)
+
+		out = append(out, LocalServer{
+			Port:            a.port,
+			Target:          target,
+			BindAddrs:       addrs,
+			Exposure:        exp,
+			PID:             a.pid,
+			Process:         a.proc,
+			Label:           sig.label,
+			SuggestedName:   sig.suggestedName,
+			LockdownTip:     tip,
+			SystemNoise:     noise,
+			Blocked:         blocked,
+			BlockedReason:   blockedReason,
+			DangerousToken:  dangerToken,
+			DangerousReason: dangerReason,
+			SharedAs:        refs,
+		})
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SystemNoise != out[j].SystemNoise {
+			return !out[i].SystemNoise
+		}
+		return out[i].Port < out[j].Port
+	})
+	return out
+}

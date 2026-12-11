@@ -28,6 +28,11 @@ func ShareUnitPath(c *state.ShareConfig) string {
 	return filepath.Join(base, "systemd", "user", ShareUnitName(c))
 }
 
+func HostdUnitPath() string {
+	base, _ := os.UserConfigDir()
+	return filepath.Join(base, "systemd", "user", HostdUnitName)
+}
+
 func ServiceConfigured(zone string) bool {
 	_, err := os.Stat(UnitPath(zone))
 	return err == nil
@@ -43,6 +48,11 @@ func ConfiguredAgentBinary(zone string) string {
 
 func ShareServiceConfigured(c *state.ShareConfig) bool {
 	_, err := os.Stat(ShareUnitPath(c))
+	return err == nil
+}
+
+func HostdServiceConfigured() bool {
+	_, err := os.Stat(HostdUnitPath())
 	return err == nil
 }
 
@@ -371,6 +381,81 @@ func StopShareService(c *state.ShareConfig) {
 	} else if foreignDir != "" {
 		_, _ = fmt.Fprintf(os.Stderr, "  leaving existing %s share user service alone (belongs to %s)\n", c.FQDN(), foreignDir)
 	}
+}
+
+// StartHostdServiceWithBinary starts the multiplexed host daemon as a systemd
+// user service where available (unless noService is true), falling back to a
+// detached background process logging to <hostsBase>/hostd.log.
+// Note: RenderHostdSystemdUnit in service_templates.go renders the hardened
+// system-level systemd unit for dedicated non-root server deployments.
+func StartHostdServiceWithBinary(bin, hostsBase string, noService bool, note func(string, ...any)) (bool, int, error) {
+	if err := os.MkdirAll(hostsBase, 0o700); err != nil {
+		return false, 0, err
+	}
+	logPath := filepath.Join(hostsBase, "hostd.log")
+	if noService || !haveUserSystemd() {
+		if !noService {
+			emitNote(note, "no user service manager here; running host daemon in the background until restart")
+		}
+		pid, err := SpawnDetached(logPath, bin, "__hostd-run", hostsBase)
+		return false, pid, err
+	}
+	if owned, foreignDir := systemdUnitOwnership(HostdUnitName, HostdUnitPath(), hostsBase); !owned && foreignDir != "" {
+		emitNote(note, "leaving existing host daemon user service alone (belongs to %s); running in the background until restart", foreignDir)
+		pid, serr := SpawnDetached(logPath, bin, "__hostd-run", hostsBase)
+		return false, pid, serr
+	}
+	existed := HostdServiceConfigured()
+	unit := RenderHostdUserSystemdUnit(bin, hostsBase)
+	if out, err := installSystemdUnit(HostdUnitName, HostdUnitPath(), unit, !existed); err != nil {
+		if out == "" {
+			return false, 0, err
+		}
+		return false, 0, clierr.Errorf("could not start the background host daemon service: %v\n%s", err, out)
+	}
+	emitNote(note, "host daemon will start by itself when you log in")
+	if !linuxLingerEnabled() {
+		if name := currentUsername(); name != "" {
+			emitNote(note, "to keep running after you log out (e.g. on a server): sudo loginctl enable-linger %s", name)
+		} else {
+			emitNote(note, "to keep running after you log out (e.g. on a server): sudo loginctl enable-linger $USER")
+		}
+	}
+	return true, 0, nil
+}
+
+// StopHostdService stops a running host daemon managed by systemd --user or a
+// detached hostd.pid process for hostsBase.
+func StopHostdService(hostsBase string) {
+	unitPath := HostdUnitPath()
+	if owned, foreignDir := systemdUnitOwnership(HostdUnitName, unitPath, hostsBase); owned {
+		if haveUserSystemd() {
+			sc := systemctlBin()
+			_, _ = systemctlRun(sc, "--user", "stop", HostdUnitName)
+		}
+	} else if foreignDir != "" {
+		_, _ = fmt.Fprintf(os.Stderr, "  leaving existing host daemon user service alone (belongs to %s)\n", foreignDir)
+	}
+	StopPIDFile(filepath.Join(hostsBase, "hostd.pid"), 4*time.Second)
+}
+
+// RemoveHostdService stops the host daemon and disables/removes its systemd
+// user unit file when owned by hostsBase (used when the last pen is disconnected).
+func RemoveHostdService(hostsBase string) {
+	unitPath := HostdUnitPath()
+	if owned, foreignDir := systemdUnitOwnership(HostdUnitName, unitPath, hostsBase); owned {
+		if haveUserSystemd() {
+			sc := systemctlBin()
+			_, _ = systemctlRun(sc, "--user", "disable", "--now", HostdUnitName)
+			_ = os.Remove(unitPath)
+			_, _ = systemctlRun(sc, "--user", "daemon-reload")
+		} else {
+			_ = os.Remove(unitPath)
+		}
+	} else if foreignDir != "" {
+		_, _ = fmt.Fprintf(os.Stderr, "  leaving existing host daemon user service alone (belongs to %s)\n", foreignDir)
+	}
+	StopPIDFile(filepath.Join(hostsBase, "hostd.pid"), 4*time.Second)
 }
 
 func SetSystemProxy(c *state.AgentConfig, pens []*state.AgentConfig, _ func(string, ...any)) (string, bool, error) {

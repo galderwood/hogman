@@ -18,6 +18,12 @@ import {
   validateShareTarget,
 } from '../../join-page/commands.js';
 import { initJoinPage } from '../../join-page/join.js';
+import {
+  buildConnectCommands,
+  CONNECT_INSTALL_NOTE,
+  CONNECT_PENLOCK_NOTE,
+  CONNECT_PENLOCK_NOTE_WIN,
+} from '../../portal/js/connect_commands.js';
 
 const HOST = 'example.gate.hogman.network';
 
@@ -843,4 +849,31 @@ test('initJoinPage validates hash before writing sessionStorage, clears stale se
     assert.equal(bad.elems.get('err').hidden, false);
     assert.equal(bad.elems.get('mobile-pen-code').hidden, true);
   }
+});
+
+test('portal connect_commands emits zero --link-stdin connect, zero --allow-node, zero argv secrets, and clear hogman lock connect-code guidance', () => {
+  const cmds = buildConnectCommands({ host: HOST });
+  assert.equal(cmds.unixCmd, '~/hogman connect');
+  assert.equal(cmds.winCmd, '& "$env:USERPROFILE\\hogman.exe" connect');
+  assert.equal(cmds.unixNoConsoleCmd, '~/hogman connect --no-console');
+  assert.equal(cmds.winNoConsoleCmd, '& "$env:USERPROFILE\\hogman.exe" connect --no-console');
+  assert.equal(cmds.unixInstallCmd, undefined);
+  assert.equal(cmds.winInstallCmd, undefined);
+  assert.equal(cmds.installNote, CONNECT_INSTALL_NOTE);
+  for (const val of [...Object.values(cmds), CONNECT_PENLOCK_NOTE, CONNECT_PENLOCK_NOTE_WIN]) {
+    if (typeof val === 'string') {
+      assert.doesNotMatch(val, /--link-stdin\s+connect|-LinkStdin\s+['"]?connect/i);
+      assert.doesNotMatch(val, /start\.sh|start\.ps1/i);
+      assert.doesNotMatch(val, /--allow-node/i);
+      assert.doesNotMatch(val, /\bs=/);
+      assert.doesNotMatch(val, /--node-key/i);
+      assert.doesNotMatch(val, /--sas\s+\S/i);
+    }
+  }
+  assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock connect-code/);
+  assert.match(CONNECT_PENLOCK_NOTE, /genesis_aum_hash/);
+  assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock approve/);
+  assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock approve-site/);
+  assert.match(CONNECT_PENLOCK_NOTE_WIN, /hogman\.exe lock connect-code/);
+  assert.match(CONNECT_PENLOCK_NOTE_WIN, /genesis_aum_hash/);
 });

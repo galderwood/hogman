@@ -175,6 +175,22 @@ func (s *desktopLockService) Invite(ctx context.Context, pen, handle, role strin
 	}, nil
 }
 
+func (s *desktopLockService) ConnectCode(ctx context.Context, pen string) (*LockConnectCodeResult, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var resp agent.PenLockConnectCodeResp
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/connect-code", nil, &resp); err != nil {
+		return nil, err
+	}
+	return &LockConnectCodeResult{
+		PenZone:   resp.PenZone,
+		Token:     resp.Token,
+		ExpiresAt: unixToTime(resp.ExpiresAt),
+	}, nil
+}
+
 func (s *desktopLockService) LookupPendingApproval(ctx context.Context, pen, target string) (*LockPendingDevice, error) {
 	dir, cfg, err := s.resolvePen(pen)
 	if err != nil {
@@ -280,6 +296,27 @@ func (s *desktopLockService) ApproveSite(ctx context.Context, pen string, req Lo
 		Delegated:     resp.Delegated,
 		VerifiedSAS:   resp.VerifiedSAS,
 		TKAHead:       resp.TKAHead,
+	}, nil
+}
+
+func (s *desktopLockService) UnshareSite(ctx context.Context, pen, fqdn string) (*LockSiteUnshareResult, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var resp agent.PenLockSiteUnshareResp
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/site-unshare", agent.PenLockSiteUnshareReq{
+		FQDN: fqdn,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	return &LockSiteUnshareResult{
+		PenZone:   resp.PenZone,
+		FQDN:      resp.FQDN,
+		MemberID:  resp.MemberID,
+		SiteSeq:   resp.SiteSeq,
+		Delegated: resp.Delegated,
+		TKAHead:   resp.TKAHead,
 	}, nil
 }
 

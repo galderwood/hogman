@@ -892,41 +892,41 @@ func TestAdversarialRedTeamM1ZeroDualConsoleWindowAndRollbackRestore(t *testing.
 
 	// Part 1: Tight observer goroutine verifies ZERO dual-console window across
 	// repeated back-and-forth SetPrimaryPenLocal promotions!
-	var dualObserved atomic.Int32
-	stopObserver := make(chan struct{})
-	obsDone := make(chan struct{})
-	go func() {
-		defer close(obsDone)
-		for {
-			select {
-			case <-stopObserver:
-				return
-			default:
-				a := alphaRunner.router.ConsoleFQDN()
-				b := betaRunner.router.ConsoleFQDN()
-				if a != "" && b != "" {
-					dualObserved.Add(1)
+	// Reading newRouter before oldRouter within each single-direction transition
+	// avoids torn-read false positives while still catching any dual-active window
+	// where new is mounted before old is cleared.
+	assertNoDualDuringTransition := func(oldRouter, newRouter *Router, targetZone string) {
+		t.Helper()
+		var dualObserved atomic.Int32
+		stopObserver := make(chan struct{})
+		obsDone := make(chan struct{})
+		go func() {
+			defer close(obsDone)
+			for {
+				select {
+				case <-stopObserver:
+					return
+				default:
+					if newRouter.ConsoleFQDN() != "" && oldRouter.ConsoleFQDN() != "" {
+						dualObserved.Add(1)
+					}
 				}
 			}
+		}()
+		_, err := d.SetPrimaryPenLocal(context.Background(), targetZone)
+		close(stopObserver)
+		<-obsDone
+		if err != nil {
+			t.Fatalf("SetPrimaryPenLocal(%s): %v", targetZone, err)
 		}
-	}()
-
-	for range 6 {
-		if _, err := d.SetPrimaryPenLocal(context.Background(), betaZone); err != nil {
-			close(stopObserver)
-			<-obsDone
-			t.Fatalf("SetPrimaryPenLocal(beta): %v", err)
-		}
-		if _, err := d.SetPrimaryPenLocal(context.Background(), alphaZone); err != nil {
-			close(stopObserver)
-			<-obsDone
-			t.Fatalf("SetPrimaryPenLocal(alpha): %v", err)
+		if dualObserved.Load() != 0 {
+			t.Fatalf("M1 regression: observed dual active console routes %d times during SetPrimaryPenLocal(%s)", dualObserved.Load(), targetZone)
 		}
 	}
-	close(stopObserver)
-	<-obsDone
-	if dualObserved.Load() != 0 {
-		t.Fatalf("M1 regression: observed dual active console routes %d times during SetPrimaryPenLocal", dualObserved.Load())
+
+	for range 6 {
+		assertNoDualDuringTransition(alphaRunner.router, betaRunner.router, betaZone)
+		assertNoDualDuringTransition(betaRunner.router, alphaRunner.router, alphaZone)
 	}
 
 	// Part 2: Simulated disk write failure during SetPrimaryPenLocal MUST roll back
@@ -1475,4 +1475,121 @@ func TestAdversarialPR32NonBlockingConnContextAndPerPeerConnCap(t *testing.T) {
 		_ = limited.Close()
 		<-acceptDone
 	})
+}
+
+func TestAdversarialPoisonedMeOwnerMemberUIDBlockedBySelfAttestation(t *testing.T) {
+	t.Parallel()
+
+	const zone = "poison.pens.example.test"
+	ca := newTestCA(t)
+	fx := newZoneFixture(t, zone)
+	rt := newFakePenRuntime(t, zone, fx, true)
+
+	// Compromised control plane poisons GET /api/me to return Bob/Mallory's UUIDv7
+	// while the server's real signed KindServer DeviceAttestation belongs to Alice.
+	rt.api.setMemberUID(fx.bobUID)
+
+	// Mallory connects from her own valid KindPersonal device (fx.bobKey).
+	bobSt, bobWho := fx.peerStatusAndWhoIs(fx.bobKey, "100.64.0.20", "bob@", nil)
+	rt.setPeerLookup(func(context.Context, string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+		return bobSt, bobWho, nil
+	})
+
+	var consoleHits atomic.Int32
+	base := state.HostsBaseIn(t.TempDir())
+	d, err := NewDaemon(DaemonConfig{
+		HostsBase: base,
+		ConsoleHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			consoleHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}),
+		Now: func() time.Time { return time.Unix(fx.now, 0) },
+		OpenPenRuntime: func(_ context.Context, _ PenRuntimeOpenParams) (PenRuntime, error) {
+			return rt, nil
+		},
+		NewHostCertManager: ca.certFactory(t, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := d.ConnectPen(context.Background(), ConnectRequest{
+		Zone:        zone,
+		LoginServer: "https://control.example.test",
+		PenLocked:   true,
+	})
+	if err != nil {
+		t.Fatalf("ConnectPen: %v", err)
+	}
+	if sum.OwnerMemberUID != fx.bobUID {
+		t.Fatalf("expected poisoned OwnerMemberUID=%q to be persisted from /api/me, got %q", fx.bobUID, sum.OwnerMemberUID)
+	}
+
+	// Live TLS request from Mallory's validly attested personal device MUST fail 403
+	// because this server's signed KindServer attestation belongs to Alice, not Mallory!
+	resp, _, err := doTLSGet(t, ca, rt.addr(), sum.ConsoleFQDN, sum.ConsoleFQDN, "/api/overview", nil)
+	if err != nil {
+		t.Fatalf("TLS request error: %v", err)
+	}
+	if resp.StatusCode != http.StatusForbidden || consoleHits.Load() != 0 {
+		t.Fatalf("Mallory bypassed poisoned OwnerMemberUID! status=%d hits=%d, want 403/0", resp.StatusCode, consoleHits.Load())
+	}
+
+	// Verify live daemon OnDemandSync admits Alice immediately when her server
+	// attestation is delivered on sync.
+	const syncZone = "sync-live.pens.example.test"
+	fxSync := newZoneFixture(t, syncZone)
+	savedServerAtt := fxSync.byNode[fxSync.aliceServerPub]
+	delete(fxSync.byNode, fxSync.aliceServerPub) // unapproved at startup!
+	rtSync := newFakePenRuntime(t, syncZone, fxSync, true)
+	rtSync.syncFn = func(context.Context) error {
+		rtSync.verifier.mu.Lock()
+		fxSync.byNode[fxSync.aliceServerPub] = savedServerAtt
+		rtSync.verifier.mu.Unlock()
+		return nil
+	}
+	var aliceHits atomic.Int32
+	d2, err := NewDaemon(DaemonConfig{
+		HostsBase: state.HostsBaseIn(t.TempDir()),
+		ConsoleHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			aliceHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}),
+		Now: func() time.Time { return time.Unix(fxSync.now, 0) },
+		OpenPenRuntime: func(_ context.Context, _ PenRuntimeOpenParams) (PenRuntime, error) {
+			return rtSync, nil
+		},
+		NewHostCertManager: ca.certFactory(t, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d2.Close() }()
+	if err := d2.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Remove again after ConnectPen's initial SyncPenLock so the live request
+	// exercises WrapConsoleAuth's OnDemandSync directly.
+	sum2, err := d2.ConnectPen(context.Background(), ConnectRequest{
+		Zone:        syncZone,
+		LoginServer: "https://control.example.test",
+		PenLocked:   true,
+	})
+	if err != nil {
+		t.Fatalf("ConnectPen(syncZone): %v", err)
+	}
+	rtSync.verifier.mu.Lock()
+	delete(fxSync.byNode, fxSync.aliceServerPub)
+	rtSync.verifier.mu.Unlock()
+	syncsBefore := rtSync.syncCalls.Load()
+
+	resp2, _, err := doTLSGet(t, ca, rtSync.addr(), sum2.ConsoleFQDN, sum2.ConsoleFQDN, "/api/overview", nil)
+	if err != nil || resp2.StatusCode != http.StatusOK || aliceHits.Load() != 1 || rtSync.syncCalls.Load() != syncsBefore+1 {
+		t.Fatalf("live OnDemandSync failed: resp=%v hits=%d syncs=%d (before=%d) err=%v",
+			resp2, aliceHits.Load(), rtSync.syncCalls.Load(), syncsBefore, err)
+	}
 }

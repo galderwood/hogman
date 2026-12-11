@@ -102,12 +102,12 @@
 
       <section id="host" class="panel">
         <div class="section-head">
-          <h2 id="host-title">Share something</h2>
+          <h2 id="host-title">Connect a machine or share something</h2>
           <div class="head-actions">
             <a class="section-link" id="host-guide-link" href="https://hogman.network/docs/share.html" target="_blank" rel="noopener noreferrer">Sharing guide &rarr;</a>
           </div>
         </div>
-        <p class="host-intro" id="host-intro">Share a web app (like Home Assistant, a camera, media hub, or dashboard) or a folder of files into this pen under its own private HTTPS address.</p>
+        <p class="host-intro" id="host-intro">Connect an always-on computer once to manage and share its apps and folders from your browser, or share a web app or folder directly from this computer under its own private HTTPS address.</p>
 
         <div class="host-builder">
           <div class="host-step">
@@ -115,7 +115,7 @@
             <div class="host-bar">
               <div class="seg-group" id="host-mode" role="group" aria-label="Where the app or folder is running">
                 <button type="button" class="seg active" data-mode="local" aria-pressed="true">On this computer</button>
-                <button type="button" class="seg" data-mode="remote" aria-pressed="false">On another computer</button>
+                <button type="button" class="seg" data-mode="remote" aria-pressed="false">Connect a machine</button>
               </div>
               <div class="seg-group" id="host-os" role="group" aria-label="Operating system">
                 <button type="button" class="seg active" data-os="unix" aria-pressed="true">Mac / Linux</button>
@@ -125,7 +125,7 @@
             <p class="field-hint" id="host-mode-hint"></p>
           </div>
 
-          <div class="host-step">
+          <div class="host-step" id="host-step-fields">
             <p class="step-title" id="host-step2-title">2. What do you want to share?</p>
             <div class="host-fields">
               <div class="field-group" id="host-name-row">
@@ -160,11 +160,13 @@
           <div class="host-step">
             <p class="step-title" id="host-step3-title">3. Run this command on this computer</p>
 
+            <p class="callout host-penlock-note" id="host-penlock-note" hidden></p>
+
             <div id="host-remote-cta" class="host-remote-cta" hidden>
               <div class="btn-row">
                 <button type="button" class="primary" id="host-get-cmd">Generate setup code</button>
               </div>
-              <p class="field-hint" id="host-remote-cta-hint">Name and target are optional — generate a one-time setup code now, or fill them in to pre-fill the command.</p>
+              <p class="field-hint" id="host-remote-cta-hint">For unlocked pens (shares-only) or one-off CLI shares, generate a single-use server setup code here. You will paste it at a hidden prompt on the machine &mdash; never in command arguments.</p>
             </div>
 
             <div class="host-cmd-box" id="host-cmd-box">
@@ -177,23 +179,37 @@
                 <span class="muted small" id="host-link-expires" hidden></span>
               </p>
 
-              <div id="host-existing-box" class="host-existing-box" hidden>
-                <p class="field-hint" id="host-existing-lead">Already have Hogman installed on that computer?</p>
-                <pre id="host-existing-cmd"></pre>
-                <p class="copy-row"><button type="button" id="host-copy-existing">Copy short command</button></p>
-              </div>
-
               <div id="host-stdin-link-wrap" class="host-stdin-link-wrap" hidden>
-                <p class="field-hint" id="host-stdin-link-lead">When prompted, paste this one-time setup code:</p>
+                <p class="field-hint" id="host-stdin-link-lead">When prompted, paste this one-time setup code (input stays hidden):</p>
                 <div class="linkbox" id="host-stdin-link"></div>
                 <p class="copy-row"><button type="button" id="host-copy-stdin-link">Copy setup code</button></p>
               </div>
 
+              <div id="host-existing-box" class="host-existing-box" hidden>
+                <p class="field-hint" id="host-existing-lead">Unlocked pen (shares-only, without the remote browser console)?</p>
+                <pre id="host-existing-cmd"></pre>
+                <p class="copy-row"><button type="button" id="host-copy-existing">Copy --no-console command</button></p>
+              </div>
+
+              <p class="field-hint host-install-note" id="host-install-note" hidden></p>
+
               <p class="callout warn" id="host-key-warn" hidden></p>
               <p class="muted small" id="host-wizard-tip"></p>
 
+              <details id="host-cli-share-details" class="host-browser-details" hidden>
+                <summary id="host-cli-share-summary">Using a container or one-off CLI share (hogman share)?</summary>
+                <div class="host-browser-body">
+                  <p class="field-hint" id="host-cli-share-lead">For single-app shares, scripts, or containers without the browser console, run this command and paste the same one-time code at the hidden prompt:</p>
+                  <pre id="host-cli-share-cmd"></pre>
+                  <p class="copy-row">
+                    <button type="button" id="host-copy-cli-share">Copy CLI share command</button>
+                    <button type="button" class="link" id="host-cli-customize">Pre-fill name &amp; target</button>
+                  </p>
+                </div>
+              </details>
+
               <details id="host-browser-details" class="host-browser-details" hidden>
-                <summary>Prefer to open a setup page in a browser on that computer instead?</summary>
+                <summary>Prefer to open a setup page in a browser on that machine instead?</summary>
                 <div class="host-browser-body">
                   <div class="linkbox" id="host-share-link"></div>
                   <p class="copy-row"><button type="button" id="host-copy-link">Copy setup link</button></p>
@@ -206,6 +222,7 @@
         </div>
 
         <p class="muted hint" id="host-hint-ctlog">Shared names appear in public certificate logs (contents stay private) — check "Use a private random name" above if you want a random hostname.</p>
+        <p class="muted small" id="host-personal-tip">Want to browse this pen from your phone, tablet, or another laptop instead? Use <a href="#devices">Devices &rarr; Add another device</a>.</p>
       </section>
     </div>
 
@@ -217,17 +234,39 @@
           <div class="head-actions">
             <span class="muted small herd-count" id="devices-count"></span>
             <button id="devices-refresh" class="link" type="button" hidden>Refresh</button>
-            <button class="primary" id="add-personal" type="button">+ Add my device</button>
           </div>
         </div>
         <p class="muted hint" id="devices-intro">Your enrolled computers on this pen. Remove a lost computer at any time.</p>
+
+        <div id="connect-actions" class="connect-actions" hidden>
+          <div id="connect-personal-card" class="connect-action-card">
+            <div class="connect-action-head">
+              <strong id="connect-personal-title">Add another device</strong>
+              <span class="tag">Personal</span>
+            </div>
+            <p class="muted small" id="connect-personal-desc">Browse this pen from your phone, tablet, or another laptop.</p>
+            <div class="btn-row">
+              <button class="primary" id="add-personal" type="button">Add another device</button>
+            </div>
+          </div>
+          <div id="connect-machine-card" class="connect-action-card">
+            <div class="connect-action-head">
+              <strong id="connect-machine-title">Connect a machine</strong>
+              <span class="tag">Server</span>
+            </div>
+            <p class="muted small" id="connect-machine-desc">Host apps or folders from a home server or always-on computer &mdash; run one initial terminal/SSH command, then manage and share everything on that box from your browser.</p>
+            <div class="btn-row">
+              <button class="primary" id="connect-machine" type="button">Connect a machine</button>
+            </div>
+          </div>
+        </div>
 
         <div id="add-device-card" class="card" hidden>
           <div class="card-head pen-code-head">
             <strong id="device-card-title">Add another device</strong>
             <button id="add-device-close" class="link" type="button">Close</button>
           </div>
-          <p class="muted hint" id="device-card-hint">Connect another Mac, Linux, or Windows computer as you so you can browse and manage this pen from it. Works once — cancel it here any time before it's used.</p>
+          <p class="muted hint" id="device-card-hint">Browse this pen from your phone, tablet, or another laptop. Works once &mdash; cancel it here any time before it's used.</p>
           <div id="newlink" class="link-reveal" hidden>
             <div class="qr">
               <img id="qr" alt="QR code for the one-time device link">
@@ -242,7 +281,7 @@
             </div>
           </div>
           <p class="error" id="adderr" role="alert" hidden></p>
-          <p class="muted small card-foot-tip" id="device-card-host-tip">Want to share an app, camera, or folder from another computer instead? Use <a href="#host">Shared &rarr; Share something</a>.</p>
+          <p class="muted small card-foot-tip" id="device-card-host-tip">Want to host apps or folders from a home server or always-on computer instead? Use <a href="#connect">Connect a machine</a>.</p>
         </div>
 
         <div id="devices-filter-bar" class="filter-bar" hidden>

@@ -851,8 +851,10 @@ test('initJoinPage validates hash before writing sessionStorage, clears stale se
   }
 });
 
-test('portal connect_commands emits zero --link-stdin connect, zero --allow-node, zero argv secrets, and clear hogman lock connect-code guidance', () => {
+test('portal connect_commands leads portal codes with --no-console, emits zero --link-stdin connect/argv secrets/--allow-node, and documents hogman lock connect-code -> hogman connect', () => {
   const cmds = buildConnectCommands({ host: HOST });
+  assert.equal(cmds.unixPortalCmd, '~/hogman connect --no-console');
+  assert.equal(cmds.winPortalCmd, '& "$env:USERPROFILE\\hogman.exe" connect --no-console');
   assert.equal(cmds.unixCmd, '~/hogman connect');
   assert.equal(cmds.winCmd, '& "$env:USERPROFILE\\hogman.exe" connect');
   assert.equal(cmds.unixNoConsoleCmd, '~/hogman connect --no-console');
@@ -871,9 +873,11 @@ test('portal connect_commands emits zero --link-stdin connect, zero --allow-node
     }
   }
   assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock connect-code/);
+  assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman connect/);
   assert.match(CONNECT_PENLOCK_NOTE, /genesis_aum_hash/);
   assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock approve/);
   assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock approve-site/);
   assert.match(CONNECT_PENLOCK_NOTE_WIN, /hogman\.exe lock connect-code/);
+  assert.match(CONNECT_PENLOCK_NOTE_WIN, /& "\$env:USERPROFILE\\hogman\.exe" connect/);
   assert.match(CONNECT_PENLOCK_NOTE_WIN, /genesis_aum_hash/);
 });

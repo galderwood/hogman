@@ -25,6 +25,11 @@ const (
 // directory, or Hogman state/config directory).
 var ErrFolderForbidden = errors.New("folder access forbidden by console policy")
 
+// ErrTooManyEntries indicates a directory exceeds the web folder picker's entry
+// or subdirectory limit; ListFolders refuses with an explicit error rather than
+// returning a silently truncated or partial listing.
+var ErrTooManyEntries = errors.New("this folder has too many entries to browse in the web picker — share a subfolder or use 'hogman share' on the CLI")
+
 // FolderEntry describes one child directory inside the folder picker.
 type FolderEntry struct {
 	Name string `json:"name"`
@@ -39,7 +44,6 @@ type FolderListing struct {
 	Shortcuts []FolderEntry `json:"shortcuts"`
 	Dirs      []FolderEntry `json:"dirs"`
 	FileCount int           `json:"file_count"`
-	Truncated bool          `json:"truncated,omitempty"`
 }
 
 type resolvedProtectedDir struct {
@@ -468,10 +472,8 @@ func ListFolders(rootDir, reqPath string, protectedDirs ...string) (FolderListin
 	if err != nil && !errors.Is(err, io.EOF) {
 		return FolderListing{}, err
 	}
-	truncated := false
 	if len(entries) > maxDirEntriesToRead {
-		truncated = true
-		entries = entries[:maxDirEntriesToRead]
+		return FolderListing{}, ErrTooManyEntries
 	}
 
 	dirs := make([]FolderEntry, 0, min(len(entries), maxFoldersReturned))
@@ -491,6 +493,9 @@ func ListFolders(rootDir, reqPath string, protectedDirs ...string) (FolderListin
 			info, _ := e.Info()
 			if checkBlockedUnderHomeResolved(realRoot, childFull, info, resolvedProtected, false) != nil {
 				continue
+			}
+			if len(dirs) >= maxFoldersReturned {
+				return FolderListing{}, ErrTooManyEntries
 			}
 			dirs = append(dirs, FolderEntry{Name: name, Path: childFull})
 			continue
@@ -514,6 +519,9 @@ func ListFolders(rootDir, reqPath string, protectedDirs ...string) (FolderListin
 				continue
 			}
 			if cst.IsDir() {
+				if len(dirs) >= maxFoldersReturned {
+					return FolderListing{}, ErrTooManyEntries
+				}
 				dirs = append(dirs, FolderEntry{Name: name, Path: resolved})
 				continue
 			}
@@ -525,10 +533,6 @@ func ListFolders(rootDir, reqPath string, protectedDirs ...string) (FolderListin
 	sort.Slice(dirs, func(i, j int) bool {
 		return strings.ToLower(dirs[i].Name) < strings.ToLower(dirs[j].Name)
 	})
-	if len(dirs) > maxFoldersReturned {
-		truncated = true
-		dirs = dirs[:maxFoldersReturned]
-	}
 
 	parent := ""
 	if !samePath(realRoot, target) {
@@ -566,7 +570,6 @@ func ListFolders(rootDir, reqPath string, protectedDirs ...string) (FolderListin
 		Shortcuts: shortcuts,
 		Dirs:      dirs,
 		FileCount: fileCount,
-		Truncated: truncated,
 	}, nil
 }
 

@@ -864,10 +864,17 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 		} else if router != nil {
 			router.Close()
 		}
-		if claimedConsoleName != "" && rt != nil && rt.MeshHTTPClient() != nil {
-			rctx, rcancel := context.WithTimeout(context.Background(), hostdRollbackAPITimeout)
-			_, _ = penapi.HomeAPICtx(rctx, rt.MeshHTTPClient(), normZone, http.MethodDelete, "/names/"+url.PathEscape(claimedConsoleName), nil, nil)
-			rcancel()
+		if rt != nil && rt.MeshHTTPClient() != nil {
+			if claimedConsoleName != "" {
+				rctx, rcancel := context.WithTimeout(context.Background(), hostdRollbackAPITimeout)
+				_, _ = penapi.HomeAPICtx(rctx, rt.MeshHTTPClient(), normZone, http.MethodDelete, "/names/"+url.PathEscape(claimedConsoleName), nil, nil)
+				rcancel()
+			}
+			// Clean up the newly enrolled server device slot on the control server
+			// before closing rt so a failed ConnectPen does not leave an orphan device.
+			dctx, dcancel := context.WithTimeout(context.Background(), hostdRollbackAPITimeout)
+			_ = penapi.DeleteSelfDevice(dctx, rt.MeshHTTPClient(), normZone, 0, nil)
+			dcancel()
 		}
 		if runner != nil {
 			_ = runner.close()

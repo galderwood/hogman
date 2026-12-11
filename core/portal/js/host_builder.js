@@ -389,11 +389,13 @@ export function createHostBuilderSection({
           freshCmdBtn.disabled = minting;
         }
 
-        // Primary Connect a Machine flow: `hogman connect` with hidden-prompt code input
-        // (never putting s=... or a locked-pen token in argv, and never piping through start.sh/start.ps1).
+        // Portal-minted server setup codes are unlocked `s=` codes (no genesis_aum_hash),
+        // so lead with `hogman connect --no-console` (shares-only) so the first command
+        // copied with a portal setup code succeeds immediately. Keep `hogman connect`
+        // clearly paired with `hogman lock connect-code` for Pen Lock remote console.
         const connectBuilt = buildConnectCommands({ host: remoteLink.host });
-        currentCmd = os === 'win' ? connectBuilt.winCmd : connectBuilt.unixCmd;
-        currentExistingCmd = os === 'win' ? connectBuilt.winNoConsoleCmd : connectBuilt.unixNoConsoleCmd;
+        currentCmd = os === 'win' ? connectBuilt.winPortalCmd : connectBuilt.unixPortalCmd;
+        currentExistingCmd = os === 'win' ? connectBuilt.winCmd : connectBuilt.unixCmd;
         commandReady = true;
         cmdEl.textContent = currentCmd;
 
@@ -401,12 +403,12 @@ export function createHostBuilderSection({
           cmdLeadEl.hidden = false;
           if (os === 'win') {
             cmdLeadEl.textContent = isWork
-              ? 'Open PowerShell on your on-site machine and run once (it will ask for the setup code with hidden input):'
-              : 'Open PowerShell on that machine and run once (it will ask for the setup code with hidden input):';
+              ? 'Shares-only (portal setup code): open PowerShell on your on-site machine and run once (it will ask for the setup code below with hidden input):'
+              : 'Shares-only (portal setup code): open PowerShell on that machine and run once (it will ask for the setup code below with hidden input):';
           } else {
             cmdLeadEl.textContent = isWork
-              ? 'Open Terminal (or SSH) on your on-site machine and run once (it will ask for the setup code with hidden input):'
-              : 'Open Terminal (or SSH) on that machine and run once (it will ask for the setup code with hidden input):';
+              ? 'Shares-only (portal setup code): open Terminal (or SSH) on your on-site machine and run once (it will ask for the setup code below with hidden input):'
+              : 'Shares-only (portal setup code): open Terminal (or SSH) on that machine and run once (it will ask for the setup code below with hidden input):';
           }
         }
 
@@ -414,18 +416,20 @@ export function createHostBuilderSection({
         if (stdinLinkEl) stdinLinkEl.textContent = setupCodeValue;
         if (stdinLinkLeadEl) {
           stdinLinkLeadEl.textContent = remoteLink.shortJoin
-            ? 'One-time setup code for unlocked pens or one-off CLI shares (paste at the hidden prompt; Pen Lock pens use hogman lock connect-code instead):'
-            : 'One-time setup link for unlocked pens or one-off CLI shares (paste at the hidden prompt; Pen Lock pens use hogman lock connect-code instead):';
+            ? 'When prompted, paste this one-time portal setup code for shares-only or one-off CLI shares (input stays hidden):'
+            : 'When prompted, paste this one-time portal setup link for shares-only or one-off CLI shares (input stays hidden):';
         }
         if (stdinLinkWrapEl) stdinLinkWrapEl.hidden = false;
 
         if (existingBoxEl) {
           existingBoxEl.hidden = !currentExistingCmd;
           if (existingLeadEl) {
-            existingLeadEl.textContent = 'Unlocked pen (shares-only, without the remote browser console)?';
+            existingLeadEl.textContent = os === 'win'
+              ? 'Using a Pen Lock genesis-pinned code from hogman.exe lock connect-code (enables remote browser console)?'
+              : 'Using a Pen Lock genesis-pinned code from ~/hogman lock connect-code (enables remote browser console)?';
           }
           if (existingCmdEl) existingCmdEl.textContent = currentExistingCmd;
-          if (copyExistingBtn) copyExistingBtn.textContent = 'Copy --no-console command';
+          if (copyExistingBtn) copyExistingBtn.textContent = 'Copy Pen Lock connect command';
         }
 
         if (installNoteEl) {

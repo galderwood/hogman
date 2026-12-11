@@ -182,93 +182,9 @@ WantedBy=default.target
 `, systemdSingleLine(c.FQDN()), systemdQuote(bin), systemdQuote(dir))
 }
 
-// validSystemdUser reports whether s is a safe non-root Linux username.
-func validSystemdUser(s string) bool {
-	if s == "" || len(s) > 32 || s == "root" || s == "0" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if i == 0 {
-			if !((c >= 'a' && c <= 'z') || c == '_') {
-				return false
-			}
-			continue
-		}
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
-			return false
-		}
-	}
-	return true
-}
-
-func validateSystemdAbsPath(label, raw string, rejectRoot bool) (string, error) {
-	p := strings.TrimSpace(raw)
-	if p == "" {
-		return "", fmt.Errorf("%s must not be empty", label)
-	}
-	if strings.ContainsAny(p, "\r\n\x00") {
-		return "", fmt.Errorf("%s contains disallowed control characters", label)
-	}
-	if !strings.HasPrefix(p, "/") {
-		return "", fmt.Errorf("%s must be an absolute path", label)
-	}
-	cleaned := path.Clean(p)
-	if rejectRoot && cleaned == "/" {
-		return "", fmt.Errorf("%s must not be /", label)
-	}
-	return cleaned, nil
-}
-
-// RenderHostdSystemdUnit builds a hardened Linux systemd service unit for the
-// multiplexed host daemon running under a dedicated non-root user. Empty,
-// invalid, or privileged ("root" / "0") usernames default to "hogman".
-// binPath and hostsBase must be non-empty absolute paths free of control chars;
-// ExecStart invokes `__hostd-run <hostsBase>` so ProtectSystem=strict and
-// ReadWritePaths=<hostsBase> match the exact runtime state directory.
-func RenderHostdSystemdUnit(user, binPath, hostsBase string) (string, error) {
-	cleanBin, err := validateSystemdAbsPath("binary path", binPath, true)
-	if err != nil {
-		return "", err
-	}
-	cleanHosts, err := validateSystemdAbsPath("hostsBase", hostsBase, true)
-	if err != nil {
-		return "", err
-	}
-	u := strings.TrimSpace(user)
-	if !validSystemdUser(u) {
-		u = "hogman"
-	}
-	qHosts := systemdQuote(cleanHosts)
-	return fmt.Sprintf(`[Unit]
-Description=Hogman multiplexed host daemon
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=%s
-UMask=0077
-NoNewPrivileges=yes
-ProtectSystem=strict
-ReadWritePaths=%s
-PrivateTmp=yes
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-RestrictSUIDSGID=yes
-LockPersonality=yes
-ExecStart=%s __hostd-run %s
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-`, u, qHosts, systemdQuote(cleanBin), qHosts), nil
-}
-
 // RenderHostdUserSystemdUnit builds a systemd user service unit for running the
-// multiplexed host daemon in an unprivileged user session.
+// multiplexed host daemon in an unprivileged user session with UMask=0077 and
+// NoNewPrivileges=yes.
 func RenderHostdUserSystemdUnit(binPath, hostsBase string) string {
 	return fmt.Sprintf(`[Unit]
 Description=Hogman multiplexed host daemon
@@ -276,6 +192,7 @@ After=network-online.target
 
 [Service]
 UMask=0077
+NoNewPrivileges=yes
 ExecStart=%s __hostd-run %s
 Restart=always
 RestartSec=5

@@ -120,6 +120,26 @@ func TestCleanProcessLabelScrubsInlineSecrets(t *testing.T) {
 	}
 }
 
+func TestSanitizeSuggestedNameNoTruncation(t *testing.T) {
+	exact24 := "abcdefghijklmnopqrstuvwx" // len == 24
+	if got := sanitizeSuggestedName(exact24, 8080); got != exact24 {
+		t.Errorf("sanitizeSuggestedName(len=24) = %q, want %q", got, exact24)
+	}
+	over24 := "abcdefghijklmnopqrstuvwxy" // len == 25
+	if got := sanitizeSuggestedName(over24, 8080); got != "app-8080" {
+		t.Errorf("sanitizeSuggestedName(len=25) = %q, want app-8080 (must never truncate)", got)
+	}
+	veryLong := "my_super_descriptive_long_service_name"
+	if got := sanitizeSuggestedName(veryLong, 3000); got != "app-3000" {
+		t.Errorf("sanitizeSuggestedName(%q) = %q, want app-3000", veryLong, got)
+	}
+	for _, reserved := range []string{"home", "admin", "list", "stop", ""} {
+		if got := sanitizeSuggestedName(reserved, 4000); got != "app-4000" {
+			t.Errorf("sanitizeSuggestedName(%q) = %q, want app-4000", reserved, got)
+		}
+	}
+}
+
 func TestAggregateListenersDockerBlockedAndDangerousMetadata(t *testing.T) {
 	raw := []RawListener{
 		{PID: 100, Process: "hogman", Addr: "127.0.0.1:54321"},
@@ -128,6 +148,10 @@ func TestAggregateListenersDockerBlockedAndDangerousMetadata(t *testing.T) {
 		{PID: 103, Process: "redis-server", Addr: "127.0.0.1:6379"},
 		{PID: 104, Process: "python3", Command: `python3 -c "API_KEY=secret"`, Addr: "*:8081"},
 		{PID: 105, Process: "myapp", Addr: "127.0.0.1:9000"},
+		{PID: 106, Process: "chrome", Addr: "127.0.0.1:9222"},
+		{PID: 107, Process: "node", Addr: "127.0.0.1:9229"},
+		{PID: 108, Process: "java", Addr: "127.0.0.1:5005"},
+		{PID: 109, Process: "etcd", Addr: "127.0.0.1:2379"},
 	}
 	servers := AggregateListeners(raw, map[int]bool{9000: true}, nil, false)
 	byPort := make(map[int]LocalServer, len(servers))
@@ -152,13 +176,34 @@ func TestAggregateListenersDockerBlockedAndDangerousMetadata(t *testing.T) {
 		}
 	}
 
-	redis, ok := byPort[6379]
-	if !ok {
-		t.Fatal("expected Redis port 6379")
+	for _, dbgPort := range []int{9222, 9229} {
+		srv, ok := byPort[dbgPort]
+		if !ok {
+			t.Fatalf("expected debugger port %d to appear as blocked entry", dbgPort)
+		}
+		if !srv.Blocked || srv.BlockedReason != DebuggerPortBlockedMessage {
+			t.Errorf("port %d expected Blocked=true with debugger reason, got %+v", dbgPort, srv)
+		}
 	}
-	if redis.DangerousToken != "6379" || redis.DangerousReason == "" {
-		t.Errorf("expected Redis dangerous metadata, got %+v", redis)
+
+	for _, tc := range []struct {
+		port  int
+		token string
+	}{
+		{6379, "6379"},
+		{5005, "5005"},
+		{2379, "2379"},
+	} {
+		srv, ok := byPort[tc.port]
+		if !ok {
+			t.Fatalf("expected dangerous port %d", tc.port)
+		}
+		if srv.DangerousToken != tc.token || srv.DangerousReason == "" {
+			t.Errorf("port %d expected dangerous token %q, got %+v", tc.port, tc.token, srv)
+		}
 	}
+
+	redis := byPort[6379]
 	if redis.Exposure != ExposureLoopback {
 		t.Errorf("Redis exposure = %q, want loopback", redis.Exposure)
 	}
@@ -237,6 +282,29 @@ func TestValidateConsoleShareTargetSecurityMatrix(t *testing.T) {
 		}
 	}
 
+	// 1b. Hard-blocked Chrome DevTools (9222) and Node inspector (9229) across EVERY loopback alias.
+	debuggerTargets := []string{
+		"9222",
+		"9229",
+		"http://127.0.0.1:9222",
+		"https://127.0.0.1:9229",
+		"http://127.0.0.2:9222",
+		"http://[::1]:9229",
+		"http://[::ffff:127.0.0.1]:9222",
+		"http://localhost:9229",
+		"http://x.localhost:9222",
+		"HTTP://x.localhost.:9229",
+	}
+	for _, target := range debuggerTargets {
+		opts := baseOpts
+		opts.ConfirmDangerousTarget = "9222" // hard-blocked even with confirmation
+		_, err := ValidateConsoleShareTarget(target, opts)
+		var pe *TargetPolicyError
+		if !errors.As(err, &pe) || pe.HTTPStatus != http.StatusForbidden || pe.Message != DebuggerPortBlockedMessage {
+			t.Errorf("ValidateConsoleShareTarget(%q) = %v, want 403 %q", target, err, DebuggerPortBlockedMessage)
+		}
+	}
+
 	// 2. Own internal console & proxy ports blocked across ALL loopback aliases (regression for 127.0.0.2 / x.localhost bypass).
 	internalTargets := []string{
 		"54321",
@@ -265,6 +333,11 @@ func TestValidateConsoleShareTargetSecurityMatrix(t *testing.T) {
 		{"http://x.localhost:9200", "9200"},
 		{"http://127.0.0.1:631", "631"},
 		{"http://127.0.0.1:6060", "6060"},
+		{"5005", "5005"},
+		{"http://127.0.0.2:5005", "5005"},
+		{"2379", "2379"},
+		{"http://[::1]:2379", "2379"},
+		{"http://x.localhost:2379", "2379"},
 		{"http://127.0.0.1:8080/debug/pprof", "/debug/pprof"},
 		{"http://127.0.0.1:8080/debug/pprof/heap", "/debug/pprof"},
 		{"http://127.0.0.1:8080/DEBUG/PPROF", "/debug/pprof"},
@@ -346,11 +419,20 @@ func FuzzValidateConsoleShareTarget(f *testing.F) {
 		"8080",
 		"2375",
 		"2376",
+		"2379",
+		"5005",
 		"6379",
+		"9222",
+		"9229",
 		"54321",
 		"http://127.0.0.1:8080",
 		"http://127.0.0.2:2375",
 		"http://[::1]:2375",
+		"http://127.0.0.2:9222",
+		"http://[::1]:9229",
+		"http://x.localhost:9222",
+		"http://127.0.0.2:5005",
+		"http://[::1]:2379",
 		"http://x.localhost:54321",
 		"http://127.0.0.1:8080/debug/pprof",
 		"http://192.168.1.1:8080",
@@ -382,9 +464,9 @@ func FuzzValidateConsoleShareTarget(f *testing.F) {
 			}
 			return
 		}
-		// URL invariants: must never allow Docker TCP API, internal ports, or non-loopback targets.
-		if res.Port == 2375 || res.Port == 2376 {
-			t.Fatalf("Docker TCP API port %d slipped through for %q -> %q", res.Port, raw, res.Target)
+		// URL invariants: must never allow Docker TCP API, debugger ports, internal ports, or non-loopback targets.
+		if res.Port == 2375 || res.Port == 2376 || res.Port == 9222 || res.Port == 9229 {
+			t.Fatalf("hard-blocked port %d slipped through for %q -> %q", res.Port, raw, res.Target)
 		}
 		if opts.InternalPorts[res.Port] {
 			t.Fatalf("internal port %d slipped through for %q -> %q", res.Port, raw, res.Target)

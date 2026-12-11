@@ -802,7 +802,7 @@ test('createHostBuilderSection renders hogman connect with hidden-prompt code (n
   assert.equal(copied, byId['host-cmd'].textContent);
 
   // Switch to Mac/Linux + Connect a machine (remote) mode:
-  // Step 2 share fields are hidden (uncluttered), Pen Lock + `hogman lock connect-code` guidance is shown immediately,
+  // Step 2 share fields are hidden (uncluttered), Pen Lock + `hogman lock connect-code` -> `hogman connect` guidance is shown immediately,
   // CTA enabled immediately, ZERO API calls before click.
   osBtns[0].onclick();
   modeBtns[1].onclick();
@@ -810,10 +810,10 @@ test('createHostBuilderSection renders hogman connect with hidden-prompt code (n
   assert.equal(byId['host-penlock-note'].hidden, false);
   assert.equal(byId['host-penlock-note'].textContent, CONNECT_PENLOCK_NOTE);
   assert.match(byId['host-penlock-note'].textContent, /~\/hogman lock connect-code/);
+  assert.match(byId['host-penlock-note'].textContent, /~\/hogman connect/);
   assert.match(byId['host-penlock-note'].textContent, /genesis_aum_hash/);
   assert.match(byId['host-penlock-note'].textContent, /~\/hogman lock approve/);
   assert.match(byId['host-penlock-note'].textContent, /~\/hogman lock approve-site/);
-  assert.match(byId['host-penlock-note'].textContent, /--no-console/);
   assert.equal(byId['host-remote-cta'].hidden, false);
   assert.equal(byId['host-cmd-box'].hidden, true);
   assert.equal(byId['host-install-note'].hidden, true);
@@ -821,9 +821,10 @@ test('createHostBuilderSection renders hogman connect with hidden-prompt code (n
   assert.equal(apiCalls.length, 0);
   assert.match(byId['host-mode-hint'].textContent, /one initial terminal\/SSH command.*browser/i);
 
-  // Explicit click on "Generate setup code" mints key #101:
-  // displays `~/hogman connect` (NO secret in argv, NO --allow-node, NO start.sh --link-stdin connect),
-  // hidden-prompt code, `--no-console` command for unlocked pens, separate binary install note,
+  // Explicit click on "Generate setup code" mints key #101 (an unlocked portal `s=` code):
+  // primary command leads with `~/hogman connect --no-console` (shares-only, succeeds on first try with portal code;
+  // NO secret in argv, NO --allow-node, NO start.sh --link-stdin connect),
+  // hidden-prompt code, Pen Lock `~/hogman connect` secondary command, separate binary install note,
   // and collapsible one-off CLI `hogman share` option.
   await byId['host-get-cmd'].onclick();
   assert.deepEqual(apiCalls[0], { method: 'POST', path: '/devices', body: { kind: 'server' } });
@@ -833,14 +834,16 @@ test('createHostBuilderSection renders hogman connect with hidden-prompt code (n
   assert.equal(byId['host-copy'].disabled, false);
   assert.equal(byId['host-key-warn'].hidden, false);
   assert.ok(byId['host-link-expires'].textContent.includes('7 days'));
-  assert.equal(byId['host-cmd'].textContent, '~/hogman connect');
+  assert.equal(byId['host-cmd'].textContent, '~/hogman connect --no-console');
+  assert.match(byId['host-cmd-lead'].textContent, /Shares-only \(portal setup code\)/i);
   assert.ok(!byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w1'), 'connect command must not embed secret in argv');
   assert.ok(!byId['host-cmd'].textContent.includes('--allow-node'), 'connect command must not emit --allow-node');
   assert.equal(byId['host-penlock-note'].hidden, false);
   assert.equal(byId['host-penlock-note'].textContent, CONNECT_PENLOCK_NOTE);
   assert.equal(byId['host-existing-box'].hidden, false);
-  assert.equal(byId['host-existing-cmd'].textContent, '~/hogman connect --no-console');
-  assert.ok(!byId['host-existing-cmd'].textContent.includes('k7m4-p9x2-q3w1'), '--no-console command must not embed secret in argv');
+  assert.equal(byId['host-existing-cmd'].textContent, '~/hogman connect');
+  assert.match(byId['host-existing-lead'].textContent, /hogman lock connect-code/);
+  assert.ok(!byId['host-existing-cmd'].textContent.includes('k7m4-p9x2-q3w1'), 'Pen Lock connect command must not embed secret in argv');
   assert.doesNotMatch(byId['host-existing-cmd'].textContent, /--link-stdin\s+connect|start\.sh|start\.ps1/i);
   assert.equal(byId['host-install-note'].hidden, false);
   assert.equal(byId['host-install-note'].textContent, CONNECT_INSTALL_NOTE);
@@ -861,13 +864,15 @@ test('createHostBuilderSection renders hogman connect with hidden-prompt code (n
   assert.equal(byId['host-step-fields'].hidden, false);
   assert.equal(apiCalls.length, callsBeforeCustomize);
   assert.equal(byId['host-cli-share-cmd'].textContent, `~/hogman share photos ~/Photos --note='Bob\u2019s trips' --link-stdin`);
-  assert.equal(byId['host-cmd'].textContent, '~/hogman connect', 'primary Connect a machine command stays hogman connect');
+  assert.equal(byId['host-cmd'].textContent, '~/hogman connect --no-console', 'primary portal Connect a machine command stays hogman connect --no-console');
 
-  // Windows tab emits PowerShell connect, --no-console, and CLI share commands with zero secret in argv, zero --allow-node, and zero start.ps1 -LinkStdin connect.
+  // Windows tab emits PowerShell portal `--no-console`, Pen Lock `connect`, and CLI share commands with zero secret in argv, zero --allow-node, and zero start.ps1 -LinkStdin connect.
   osBtns[1].onclick();
-  assert.equal(byId['host-cmd'].textContent, '& "$env:USERPROFILE\\hogman.exe" connect');
-  assert.equal(byId['host-existing-cmd'].textContent, '& "$env:USERPROFILE\\hogman.exe" connect --no-console');
+  assert.equal(byId['host-cmd'].textContent, '& "$env:USERPROFILE\\hogman.exe" connect --no-console');
+  assert.equal(byId['host-existing-cmd'].textContent, '& "$env:USERPROFILE\\hogman.exe" connect');
   assert.equal(byId['host-penlock-note'].textContent, CONNECT_PENLOCK_NOTE_WIN);
+  assert.match(byId['host-penlock-note'].textContent, /hogman\.exe lock connect-code/);
+  assert.match(byId['host-penlock-note'].textContent, /& "\$env:USERPROFILE\\hogman\.exe" connect/);
   assert.doesNotMatch(byId['host-existing-cmd'].textContent, /-LinkStdin\s+['"]?connect|start\.ps1/i);
   assert.ok(!byId['host-existing-cmd'].textContent.includes('k7m4-p9x2-q3w1'));
   assert.equal(
@@ -2398,6 +2403,8 @@ test('Connect a Machine portal IA renders Add another device and Connect a machi
   // buildConnectCommands unit checks + strict Option A, zero start.sh/start.ps1 --link-stdin connect,
   // and no-secret-in-argv static guards across all core/portal/ files.
   const cmds = buildConnectCommands({ host: 'demo.gate.hogman.network' });
+  assert.equal(cmds.unixPortalCmd, '~/hogman connect --no-console');
+  assert.equal(cmds.winPortalCmd, '& "$env:USERPROFILE\\hogman.exe" connect --no-console');
   assert.equal(cmds.unixCmd, '~/hogman connect');
   assert.equal(cmds.winCmd, '& "$env:USERPROFILE\\hogman.exe" connect');
   assert.equal(cmds.unixNoConsoleCmd, '~/hogman connect --no-console');

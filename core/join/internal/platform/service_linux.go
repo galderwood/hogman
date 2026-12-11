@@ -384,10 +384,9 @@ func StopShareService(c *state.ShareConfig) {
 }
 
 // StartHostdServiceWithBinary starts the multiplexed host daemon as a systemd
-// user service where available (unless noService is true), falling back to a
-// detached background process logging to <hostsBase>/hostd.log.
-// Note: RenderHostdSystemdUnit in service_templates.go renders the hardened
-// system-level systemd unit for dedicated non-root server deployments.
+// user service (with UMask=0077 and NoNewPrivileges=yes) where available
+// (unless noService is true), falling back to a detached background process
+// logging to <hostsBase>/hostd.log.
 func StartHostdServiceWithBinary(bin, hostsBase string, noService bool, note func(string, ...any)) (bool, int, error) {
 	if err := os.MkdirAll(hostsBase, 0o700); err != nil {
 		return false, 0, err

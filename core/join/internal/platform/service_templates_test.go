@@ -86,78 +86,33 @@ func TestRenderWindowsRunCommand(t *testing.T) {
 	}
 }
 
-func TestRenderHostdSystemdUnit(t *testing.T) {
+func TestRenderHostdUserSystemdUnitAndLaunchPlist(t *testing.T) {
 	t.Parallel()
 
-	unit, err := RenderHostdSystemdUnit("hogman-svc", "/usr/local/bin/hogman", "/var/lib/hogman-hosts")
-	if err != nil {
-		t.Fatalf("RenderHostdSystemdUnit: %v", err)
-	}
+	userUnit := RenderHostdUserSystemdUnit("/opt/hogman/hogman", "/home/alice/.config/hogman-hosts")
 	for _, want := range []string{
-		"User=hogman-svc",
 		"UMask=0077",
 		"NoNewPrivileges=yes",
-		"ProtectSystem=strict",
-		`ReadWritePaths="/var/lib/hogman-hosts"`,
-		"PrivateTmp=yes",
-		`ExecStart="/usr/local/bin/hogman" __hostd-run "/var/lib/hogman-hosts"`,
-		"WantedBy=multi-user.target",
+		`ExecStart="/opt/hogman/hogman" __hostd-run "/home/alice/.config/hogman-hosts"`,
+		"WantedBy=default.target",
 	} {
-		if !strings.Contains(unit, want) {
-			t.Errorf("RenderHostdSystemdUnit missing %q:\n%s", want, unit)
+		if !strings.Contains(userUnit, want) {
+			t.Errorf("RenderHostdUserSystemdUnit missing %q:\n%s", want, userUnit)
 		}
 	}
-	if got := ParseSystemdUnitAgentDir(unit); got != "/var/lib/hogman-hosts" {
-		t.Errorf("ParseSystemdUnitAgentDir(system unit) = %q, want /var/lib/hogman-hosts", got)
+	if ParseSystemdUnitAgentDir(userUnit) != "/home/alice/.config/hogman-hosts" {
+		t.Fatalf("ParseSystemdUnitAgentDir(userUnit) = %q", ParseSystemdUnitAgentDir(userUnit))
 	}
 
-	// Empty, root, "0", or invalid/newline usernames fall back to dedicated non-root "hogman".
-	for _, badUser := range []string{"", "  ", "root", "0", "alice\nUser=root", "bob smith", "BAD"} {
-		u, uerr := RenderHostdSystemdUnit(badUser, "/usr/bin/hogman", "/var/lib/hogman-hosts")
-		if uerr != nil {
-			t.Fatalf("RenderHostdSystemdUnit(%q): %v", badUser, uerr)
-		}
-		if !strings.Contains(u, "User=hogman\n") {
-			t.Errorf("RenderHostdSystemdUnit(%q) did not fall back to User=hogman:\n%s", badUser, u)
-		}
-		if strings.Contains(u, "User=root") {
-			t.Errorf("RenderHostdSystemdUnit(%q) allowed User=root:\n%s", badUser, u)
-		}
+	// Directive injection via newlines and systemd specifiers must be neutralized.
+	injected := RenderHostdUserSystemdUnit("/opt/bin/hogman\nExecStart=/bin/evil", "/home/alice/.config/hogman%h/$HOME\nUser=root")
+	if strings.Contains(injected, "\nExecStart=/bin/evil") || strings.Contains(injected, "\nUser=root") {
+		t.Fatalf("directive injection survived RenderHostdUserSystemdUnit:\n%s", injected)
+	}
+	if !strings.Contains(injected, "%%h") || !strings.Contains(injected, "$$HOME") {
+		t.Fatalf("systemd specifiers not escaped in RenderHostdUserSystemdUnit:\n%s", injected)
 	}
 
-	// Empty, relative, root "/", or control-char/directive-injection paths fail closed.
-	for _, bad := range []struct {
-		bin, hosts string
-	}{
-		{"", "/var/lib/hogman-hosts"},
-		{"bin/hogman", "/var/lib/hogman-hosts"},
-		{"/", "/var/lib/hogman-hosts"},
-		{"/usr/bin/hogman", ""},
-		{"/usr/bin/hogman", "relative/hogman-hosts"},
-		{"/usr/bin/hogman", "/"},
-		{"/opt/bin/hogman\nExecStart=/bin/evil", "/var/lib/hogman-hosts"},
-		{"/opt/bin/hogman", "/var/lib/hogman\nReadWritePaths=/etc"},
-		{"/opt/bin/hogman", "/var/lib/hogman\x00evil"},
-	} {
-		if u, uerr := RenderHostdSystemdUnit("hogman", bad.bin, bad.hosts); uerr == nil {
-			t.Errorf("RenderHostdSystemdUnit(%q, %q) unexpectedly succeeded:\n%s", bad.bin, bad.hosts, u)
-		}
-	}
-
-	// Systemd specifiers (% and $) in absolute paths must be escaped in both ReadWritePaths and ExecStart.
-	specUnit, err := RenderHostdSystemdUnit("hogman", "/opt/bin/hogman", "/var/lib/hogman%h/$HOME")
-	if err != nil {
-		t.Fatalf("RenderHostdSystemdUnit(specifiers): %v", err)
-	}
-	if !strings.Contains(specUnit, "%%h") || !strings.Contains(specUnit, "$$HOME") {
-		t.Fatalf("systemd specifiers not escaped in RenderHostdSystemdUnit:\n%s", specUnit)
-	}
-
-	// User-session systemd unit and LaunchAgent plist point at __hostd-run cleanly.
-	userUnit := RenderHostdUserSystemdUnit("/opt/hogman/hogman", "/home/alice/.config/hogman-hosts")
-	if !strings.Contains(userUnit, "UMask=0077") || ParseSystemdUnitAgentDir(userUnit) != "/home/alice/.config/hogman-hosts" {
-		t.Fatalf("unexpected RenderHostdUserSystemdUnit:\n%s", userUnit)
-	}
 	plist, err := RenderHostdLaunchPlist("/opt/hogman/hogman", "/tmp/hogman state/hogman-hosts")
 	if err != nil {
 		t.Fatalf("RenderHostdLaunchPlist: %v", err)

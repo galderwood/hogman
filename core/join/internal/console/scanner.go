@@ -71,14 +71,22 @@ type appSignature struct {
 	lockdownTip   string
 }
 
-// dockerAPIPorts are unconditionally refused by the web console.
+// dockerAPIPorts and debuggerBlockedPorts are unconditionally refused by the web console.
 var dockerAPIPorts = map[int]bool{
 	2375: true,
 	2376: true,
 }
 
+var debuggerBlockedPorts = map[int]bool{
+	9222: true, // Chrome DevTools remote debugging protocol
+	9229: true, // Node.js V8 inspector
+}
+
 // DockerAPIPortBlockedMessage is the canonical refusal message for Docker TCP API ports.
 const DockerAPIPortBlockedMessage = "Docker TCP API ports 2375/2376 cannot be shared from the web console"
+
+// DebuggerPortBlockedMessage is the canonical refusal message for browser/runtime debugger ports.
+const DebuggerPortBlockedMessage = "Chrome DevTools / Node inspector debugger ports 9222/9229 cannot be shared from the web console"
 
 type dangerousPortInfo struct {
 	token  string
@@ -92,6 +100,16 @@ var dangerousLoopbackPorts = map[int]dangerousPortInfo{
 		token:  "631",
 		label:  "CUPS printer administration",
 		reason: "CUPS (port 631) exposes local printer administration and job controls.",
+	},
+	2379: {
+		token:  "2379",
+		label:  "etcd",
+		reason: "etcd (port 2379) exposes cluster key-value state and secrets, often without authentication on loopback.",
+	},
+	5005: {
+		token:  "5005",
+		label:  "Java JDWP debugger",
+		reason: "Java JDWP (port 5005) allows unauthenticated remote code execution in the attached JVM.",
 	},
 	6060: {
 		token:  "6060",
@@ -118,8 +136,19 @@ var dangerousLoopbackPorts = map[int]dangerousPortInfo{
 const dangerousPprofToken = "/debug/pprof"
 const dangerousPprofReason = "Go /debug/pprof endpoints expose live memory dumps, goroutines, and runtime internals."
 
-func isDockerAPIPort(port int) bool {
-	return dockerAPIPorts[port]
+func hardBlockedPortInfo(port int) (code, msg string, blocked bool) {
+	if dockerAPIPorts[port] {
+		return "docker_api_blocked", DockerAPIPortBlockedMessage, true
+	}
+	if debuggerBlockedPorts[port] {
+		return "debugger_port_blocked", DebuggerPortBlockedMessage, true
+	}
+	return "", "", false
+}
+
+func isHardBlockedPort(port int) bool {
+	_, _, blocked := hardBlockedPortInfo(port)
+	return blocked
 }
 
 func dangerousTargetInfo(port int, u *url.URL) (token, reason string, dangerous bool) {
@@ -158,12 +187,14 @@ var knownPortMeta = map[int]appSignature{
 	2368:  {label: "Ghost", suggestedName: "blog", lockdownTip: `Set server.host to "127.0.0.1" in config.production.json (or bind "127.0.0.1:2368:2368" in Docker).`},
 	2375:  {label: "Docker TCP API (blocked)", suggestedName: "docker", lockdownTip: `Disable Docker's unencrypted TCP listener on port 2375.`},
 	2376:  {label: "Docker TCP API TLS (blocked)", suggestedName: "docker", lockdownTip: `Do not expose Docker's daemon TCP listener on port 2376.`},
+	2379:  {label: "etcd", suggestedName: "etcd", lockdownTip: `Bind etcd --listen-client-urls strictly to http://127.0.0.1:2379.`},
 	3000:  {label: "Local web app", suggestedName: "app", lockdownTip: `Pass --host 127.0.0.1 (or HOST=127.0.0.1) when starting the app.`},
 	3001:  {label: "Local web app", suggestedName: "app", lockdownTip: `Pass --host 127.0.0.1 (or bind "127.0.0.1:3001:3001" in Docker).`},
 	4000:  {label: "Local web app", suggestedName: "app", lockdownTip: `Configure the app to bind 127.0.0.1 instead of 0.0.0.0.`},
 	4173:  {label: "Vite preview", suggestedName: "preview", lockdownTip: `Run "vite preview --host 127.0.0.1" (omit --host 0.0.0.0).`},
 	4321:  {label: "Astro dev server", suggestedName: "astro", lockdownTip: `Run "astro dev --host 127.0.0.1".`},
 	5000:  {label: "Local web app", suggestedName: "app", lockdownTip: `Configure the server to listen on 127.0.0.1 instead of 0.0.0.0.`},
+	5005:  {label: "Java JDWP debugger", suggestedName: "jdwp", lockdownTip: `Bind JDWP strictly to 127.0.0.1:5005 and disable it in production.`},
 	5173:  {label: "Vite dev server", suggestedName: "dev", lockdownTip: `Run "vite --host 127.0.0.1" (the default without --host).`},
 	6060:  {label: "Go debug/pprof", suggestedName: "pprof", lockdownTip: `Bind net/http/pprof strictly to 127.0.0.1:6060.`},
 	6379:  {label: "Redis", suggestedName: "redis", lockdownTip: `Set "bind 127.0.0.1 ::1" and "protected-mode yes" in redis.conf.`},
@@ -176,6 +207,8 @@ var knownPortMeta = map[int]appSignature{
 	8443:  {label: "Local HTTPS service", suggestedName: "app", lockdownTip: `Configure the service to bind to 127.0.0.1 instead of 0.0.0.0.`},
 	8888:  {label: "Media / web server", suggestedName: "app", lockdownTip: `Bind the listener to 127.0.0.1:8888 (for MediaMTX: hlsAddress: 127.0.0.1:8888).`},
 	9200:  {label: "Elasticsearch", suggestedName: "elastic", lockdownTip: `Set network.host: 127.0.0.1 in elasticsearch.yml.`},
+	9222:  {label: "Chrome DevTools debugger (blocked)", suggestedName: "devtools", lockdownTip: `Keep Chrome remote debugging disabled or bound strictly to 127.0.0.1:9222.`},
+	9229:  {label: "Node.js inspector (blocked)", suggestedName: "inspector", lockdownTip: `Keep Node.js --inspect bound strictly to 127.0.0.1:9229 and never expose it.`},
 	11434: {label: "Ollama", suggestedName: "ollama", lockdownTip: `Set OLLAMA_HOST=127.0.0.1:11434 so Ollama is not reachable on your local Wi-Fi.`},
 	27017: {label: "MongoDB", suggestedName: "mongo", lockdownTip: `Set net.bindIp: 127.0.0.1 in mongod.conf.`},
 	32400: {label: "Plex Media Server", suggestedName: "plex", lockdownTip: `Plex expects local network discovery for TV clients; restrict LAN access with your host firewall if you only use Hogman.`},
@@ -246,7 +279,7 @@ func ClassifyBindAddr(raw string) (host string, port int, exp Exposure, ok bool)
 }
 
 func inferAppMeta(port int, proc, cmdline string) appSignature {
-	if isDockerAPIPort(port) {
+	if isHardBlockedPort(port) {
 		return knownPortMeta[port]
 	}
 	lowProc := strings.ToLower(proc)
@@ -452,17 +485,15 @@ func sanitizeSuggestedName(label string, port int) string {
 	s = strings.ReplaceAll(s, " ", "-")
 	s = slugBadRE.ReplaceAllString(s, "")
 	s = strings.Trim(s, "-")
-	if len(s) > 24 {
-		s = strings.TrimRight(s[:24], "-")
-	}
-	if s == "" || !share.NameRE.MatchString(s) || share.IsReservedName(s) || s == "list" || s == "stop" {
+	// D-56: never silently truncate long labels; fall back cleanly to app-<port>.
+	if len(s) > 24 || s == "" || !share.NameRE.MatchString(s) || share.IsReservedName(s) || s == "list" || s == "stop" {
 		return fmt.Sprintf("app-%d", port)
 	}
 	return s
 }
 
 func isSystemNoise(port int, proc string, hasShare bool) bool {
-	if hasShare || isDockerAPIPort(port) {
+	if hasShare || isHardBlockedPort(port) {
 		return false
 	}
 	low := strings.ToLower(strings.TrimSpace(proc))
@@ -664,11 +695,7 @@ func AggregateListeners(raw []RawListener, excludePorts map[int]bool, shares []A
 			tip = sig.lockdownTip
 		}
 
-		blocked := isDockerAPIPort(a.port)
-		blockedReason := ""
-		if blocked {
-			blockedReason = DockerAPIPortBlockedMessage
-		}
+		_, blockedReason, blocked := hardBlockedPortInfo(a.port)
 		dangerToken, dangerReason, _ := dangerousTargetInfo(a.port, nil)
 
 		out = append(out, LocalServer{

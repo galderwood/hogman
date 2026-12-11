@@ -73,6 +73,7 @@ const (
 	localCSRFHeaderName  = "X-Hogman-CSRF"
 	remoteCSRFHeaderName = "X-Console-CSRF"
 	maxJSONBodyBytes     = 64 * 1024
+	maxIPCAddrFileBytes  = 256
 	launchTokenTTL       = 5 * time.Minute
 	maxAuthFailures      = 16
 
@@ -807,7 +808,7 @@ func (s *Server) protectedDirs() []string {
 	return []string{s.opts.ConfigBase, s.opts.SharesBase, s.opts.HostsBase}
 }
 
-func (s *Server) ownInternalPorts() map[int]bool {
+func (s *Server) ownInternalPorts() (map[int]bool, error) {
 	blocked := make(map[int]bool)
 	s.mu.Lock()
 	p := s.port
@@ -816,61 +817,122 @@ func (s *Server) ownInternalPorts() map[int]bool {
 		blocked[p] = true
 	}
 	cfgBase := strings.TrimSpace(s.opts.ConfigBase)
-	if cfgBase != "" {
-		scanned := state.ScanInstalledPens(cfgBase)
-		for _, pen := range scanned.Pens {
-			if pen.Config != nil && pen.Config.ProxyAddr != "" {
-				if portNum := parseLoopbackEndpointPort(pen.Config.ProxyAddr); portNum > 0 {
-					blocked[portNum] = true
-				}
-			}
-			if portNum := readPenLockAddrPort(filepath.Join(pen.Dir, "penlock.addr")); portNum > 0 {
-				blocked[portNum] = true
-			}
-		}
-		// Defense in depth: also inspect any <ConfigBase>/penlock.addr or
-		// <ConfigBase>/<dir>/penlock.addr even if config.json is absent.
-		if portNum := readPenLockAddrPort(filepath.Join(cfgBase, "penlock.addr")); portNum > 0 {
-			blocked[portNum] = true
-		}
-		if entries, err := os.ReadDir(cfgBase); err == nil {
-			for _, ent := range entries {
-				if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
-					continue
-				}
-				if portNum := readPenLockAddrPort(filepath.Join(cfgBase, ent.Name(), "penlock.addr")); portNum > 0 {
-					blocked[portNum] = true
-				}
-			}
+	if cfgBase == "" {
+		return blocked, nil
+	}
+
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	return blocked
+
+	checkedDirs := make(map[string]bool)
+	inspectAddrFiles := func(dir string) {
+		cleanDir := filepath.Clean(dir)
+		if checkedDirs[cleanDir] {
+			return
+		}
+		checkedDirs[cleanDir] = true
+		if portNum, err := readLoopbackAddrFile(filepath.Join(cleanDir, "penlock.addr"), true); err != nil {
+			recordErr(err)
+		} else if portNum > 0 {
+			blocked[portNum] = true
+		}
+		if portNum, err := readLoopbackAddrFile(filepath.Join(cleanDir, "proxy.addr"), false); err != nil {
+			recordErr(err)
+		} else if portNum > 0 {
+			blocked[portNum] = true
+		}
+	}
+
+	scanned := state.ScanInstalledPens(cfgBase)
+	for _, pen := range scanned.Pens {
+		if pen.Config != nil && strings.TrimSpace(pen.Config.ProxyAddr) != "" {
+			if portNum := parseLoopbackEndpointPort(pen.Config.ProxyAddr); portNum > 0 {
+				blocked[portNum] = true
+			} else {
+				recordErr(fmt.Errorf("invalid proxy_addr in %s config", pen.Zone))
+			}
+		}
+		inspectAddrFiles(pen.Dir)
+	}
+
+	// Defense in depth: also inspect <ConfigBase> and all subdirectories even if
+	// config.json is absent or unreadable.
+	inspectAddrFiles(cfgBase)
+	entries, err := os.ReadDir(cfgBase)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			recordErr(fmt.Errorf("read config base: %w", err))
+		}
+		return blocked, firstErr
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+			continue
+		}
+		inspectAddrFiles(filepath.Join(cfgBase, ent.Name()))
+	}
+	return blocked, firstErr
 }
 
-func readPenLockAddrPort(path string) int {
+// readLoopbackAddrFile reads a Hogman internal endpoint file (penlock.addr or
+// proxy.addr) without silent truncation: returns (0, nil) if the file does not
+// exist, or a non-nil error if the file is a symlink/non-regular, unreadable,
+// exceeds maxIPCAddrFileBytes, or contains an unparseable/non-loopback endpoint.
+func readLoopbackAddrFile(path string, allowUnix bool) (int, error) {
 	fi, err := os.Lstat(path)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return 0
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("stat %s: %w", filepath.Base(path), err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return 0, fmt.Errorf("refusing symlink or non-regular %s", filepath.Base(path))
+	}
+	if fi.Size() > maxIPCAddrFileBytes {
+		return 0, fmt.Errorf("%s exceeds %d-byte limit", filepath.Base(path), maxIPCAddrFileBytes)
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("open %s: %w", filepath.Base(path), err)
 	}
 	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, 256))
+	raw, err := io.ReadAll(io.LimitReader(f, maxIPCAddrFileBytes+1))
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("read %s: %w", filepath.Base(path), err)
+	}
+	if len(raw) > maxIPCAddrFileBytes {
+		return 0, fmt.Errorf("%s exceeds %d-byte limit", filepath.Base(path), maxIPCAddrFileBytes)
 	}
 	endpoint := strings.TrimSpace(string(raw))
-	if endpoint == "" || strings.HasPrefix(strings.ToLower(endpoint), "unix:") {
-		return 0
+	if endpoint == "" {
+		return 0, fmt.Errorf("%s is empty", filepath.Base(path))
 	}
-	if strings.HasPrefix(strings.ToLower(endpoint), "tcp://") {
+	low := strings.ToLower(endpoint)
+	if strings.HasPrefix(low, "unix:") {
+		if !allowUnix {
+			return 0, fmt.Errorf("unexpected unix endpoint in %s", filepath.Base(path))
+		}
+		sock := strings.TrimSpace(endpoint[len("unix:"):])
+		if sock == "" {
+			return 0, fmt.Errorf("empty unix socket path in %s", filepath.Base(path))
+		}
+		return 0, nil
+	}
+	if strings.HasPrefix(low, "tcp://") {
 		endpoint = endpoint[len("tcp://"):]
-	} else if strings.HasPrefix(strings.ToLower(endpoint), "tcp:") {
+	} else if strings.HasPrefix(low, "tcp:") {
 		endpoint = endpoint[len("tcp:"):]
 	}
-	return parseLoopbackEndpointPort(endpoint)
+	port := parseLoopbackEndpointPort(endpoint)
+	if port <= 0 {
+		return 0, fmt.Errorf("unparseable or non-loopback endpoint in %s", filepath.Base(path))
+	}
+	return port, nil
 }
 
 func parseLoopbackEndpointPort(raw string) int {
@@ -932,7 +994,10 @@ func (s *Server) collectOverview(ctx context.Context, includeAll bool) OverviewR
 		}
 	}
 
-	excludePorts := s.ownInternalPorts()
+	excludePorts, portErr := s.ownInternalPorts()
+	if portErr != nil {
+		s.opts.Logger.Warn("failed to read one or more internal Hogman port files", "err", portErr)
+	}
 	serversAll := s.discoverFn(ctx, excludePorts, activeRefs, true)
 	srvByPort := make(map[int]LocalServer, len(serversAll))
 	for _, srv := range serversAll {
@@ -1068,10 +1133,16 @@ func (s *Server) handleFolders(w http.ResponseWriter, r *http.Request) {
 	listing, err := ListFolders(s.opts.HomeDir, reqPath, s.protectedDirs()...)
 	if err != nil {
 		status := http.StatusBadRequest
-		if errors.Is(err, ErrFolderForbidden) {
+		code := ""
+		switch {
+		case errors.Is(err, ErrTooManyEntries):
+			status = http.StatusRequestEntityTooLarge
+			code = "too_many_entries"
+		case errors.Is(err, ErrFolderForbidden):
 			status = http.StatusForbidden
+			code = "folder_forbidden"
 		}
-		writeJSON(w, status, errorResponse{OK: false, Error: err.Error()})
+		writeJSON(w, status, errorResponse{OK: false, Error: err.Error(), Code: code})
 		return
 	}
 	writeJSON(w, http.StatusOK, listing)
@@ -1117,10 +1188,21 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 		normFQDN = normName + "." + normZone
 	}
 
+	internalPorts, portErr := s.ownInternalPorts()
+	if portErr != nil {
+		s.opts.Logger.Error("refusing share creation because internal Hogman port files could not be verified", "err", portErr)
+		writeJSON(w, http.StatusServiceUnavailable, errorResponse{
+			OK:    false,
+			Error: "cannot verify Hogman internal ports; refusing share creation until local pen state files are repaired",
+			Code:  "internal_ports_unavailable",
+		})
+		return
+	}
+
 	validated, err := ValidateConsoleShareTarget(req.Target, TargetValidationOptions{
 		HomeDir:                s.opts.HomeDir,
 		ProtectedDirs:          s.protectedDirs(),
-		InternalPorts:          s.ownInternalPorts(),
+		InternalPorts:          internalPorts,
 		ConfirmDangerousTarget: req.ConfirmDangerousTarget,
 	})
 	if err != nil {
@@ -1156,7 +1238,7 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		serversAll := s.discoverFn(r.Context(), s.ownInternalPorts(), nil, true)
+		serversAll := s.discoverFn(r.Context(), internalPorts, nil, true)
 		var observed *LocalServer
 		for i := range serversAll {
 			if serversAll[i].Port == validated.Port {

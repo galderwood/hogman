@@ -21,7 +21,10 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
 
-const defaultUIRedirectCleanupDelay = 30 * time.Second
+// defaultUIRedirectCleanupDelay matches the 5-minute TTL of the single-use
+// launch token so a slow/cold browser launch never races temp-file cleanup,
+// while `hogman ui` still deletes the redirect directory immediately on exit.
+const defaultUIRedirectCleanupDelay = 5 * time.Minute
 
 type uiRunner struct {
 	ui                   *ui.UI
@@ -29,6 +32,7 @@ type uiRunner struct {
 	configBase           func() string
 	sharesBase           func() string
 	homeDir              func() string
+	runtimeDir           func() string
 	liveHostdPID         func(hostsBase string) int
 	openDaemon           func(hostsBase string) (connectDaemon, error)
 	newLocalConsole      func(d connectDaemon, parseToken console.ParseConnectTokenFunc) (consoleServer, error)
@@ -50,6 +54,9 @@ func defaultUIRunner(u *ui.UI) *uiRunner {
 		homeDir: func() string {
 			h, _ := os.UserHomeDir()
 			return h
+		},
+		runtimeDir: func() string {
+			return os.Getenv("XDG_RUNTIME_DIR")
 		},
 		liveHostdPID: func(hostsBase string) int {
 			pid, _ := platform.ReadLiveHogmanPID(filepath.Join(hostsBase, "hostd.pid"))
@@ -107,11 +114,50 @@ func fileURLFromLocalPath(localPath string) string {
 	return (&url.URL{Scheme: "file", Path: slash}).String()
 }
 
+// resolveUIRedirectParentDir picks the parent directory for the ephemeral
+// browser-launch redirect folder: $XDG_RUNTIME_DIR when it is an existing,
+// non-symlink, owner-only absolute directory (Linux tmpfs, zero disk residue),
+// otherwise <configBase>/ui-launch (created 0700 + owner-only ACL so sandboxed
+// browsers like Snap/Flatpak can reach it outside private /tmp).
+func resolveUIRedirectParentDir(xdgRuntimeDir, configBase string) (string, error) {
+	if xdg := strings.TrimSpace(xdgRuntimeDir); xdg != "" && filepath.IsAbs(xdg) {
+		if fi, err := os.Lstat(xdg); err == nil && fi.Mode().IsDir() && fsutil.VerifyOwnerOnlyACL(xdg) == nil {
+			return xdg, nil
+		}
+	}
+	cfg := strings.TrimSpace(configBase)
+	if cfg == "" {
+		return "", errors.New("config directory unavailable")
+	}
+	parent := filepath.Join(cfg, "ui-launch")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(parent, 0o700); err != nil {
+		return "", err
+	}
+	if err := fsutil.RestrictOwnerOnly(parent); err != nil {
+		return "", err
+	}
+	fi, err := os.Lstat(parent)
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsDir() {
+		return "", errors.New("ui-launch path is not a regular directory")
+	}
+	return parent, nil
+}
+
 // writeLaunchRedirectFile writes a 0600 temporary HTML redirect page inside a
-// 0700 temp directory so the single-use #t= launch token never appears in
-// browser-launcher command-line arguments (ps / /proc).
-func writeLaunchRedirectFile(launchURL string) (dirPath, fileURL string, err error) {
-	dir, err := os.MkdirTemp("", "hogman-ui-*")
+// 0700 directory under $XDG_RUNTIME_DIR (or <configBase>/ui-launch) so the
+// single-use #t= launch token never appears in browser-launcher argv (ps / /proc).
+func writeLaunchRedirectFile(launchURL, xdgRuntimeDir, configBase string) (dirPath, fileURL string, err error) {
+	parent, err := resolveUIRedirectParentDir(xdgRuntimeDir, configBase)
+	if err != nil {
+		return "", "", err
+	}
+	dir, err := os.MkdirTemp(parent, "hogman-ui-*")
 	if err != nil {
 		return "", "", err
 	}
@@ -203,7 +249,11 @@ func (r *uiRunner) run(ctx context.Context, o options) error {
 		r.ui.Note("Open this one-time link in your browser (press Ctrl-C to stop):")
 		r.ui.Say("  %s", launchURL)
 	} else {
-		redirectDir, redirectURL, werr := writeLaunchRedirectFile(launchURL)
+		xdgRuntime := os.Getenv("XDG_RUNTIME_DIR")
+		if r.runtimeDir != nil {
+			xdgRuntime = r.runtimeDir()
+		}
+		redirectDir, redirectURL, werr := writeLaunchRedirectFile(launchURL, xdgRuntime, r.configBase())
 		if werr != nil {
 			r.ui.Note("Could not prepare browser redirect (%v); open this one-time link manually (press Ctrl-C to stop):", werr)
 			r.ui.Say("  %s", launchURL)
@@ -224,6 +274,7 @@ func (r *uiRunner) run(ctx context.Context, o options) error {
 				r.ui.Say("  %s", launchURL)
 			} else {
 				r.ui.Note("Opening in your browser… (press Ctrl-C to stop)")
+				r.ui.Say("  If your browser did not open automatically, re-run with '%s ui --no-open'.", cliBinaryName())
 			}
 		}
 	}

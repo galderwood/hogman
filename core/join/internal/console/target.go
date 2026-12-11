@@ -51,12 +51,13 @@ func (e *TargetPolicyError) Error() string {
 //   - refuses URL credentials (user:pass@) and URL fragments
 //   - refuses all non-loopback IPs/hosts (0.0.0.0, ::, RFC1918, link-local
 //     169.254.0.0/16 & fe80::/10, CGNAT/Tailnet 100.64.0.0/10, public IPs, DNS)
-//   - hard-blocks Docker TCP API ports 2375 and 2376 on EVERY loopback host
-//     (127.0.0.1, 127.0.0.2, [::1], localhost, *.localhost) with 403 Forbidden
+//   - hard-blocks Docker TCP API ports 2375/2376 and debugger ports 9222/9229
+//     on EVERY loopback host (127.0.0.0/8, ::1, ::ffff:127.0.0.0/8, localhost,
+//     *.localhost) with 403 Forbidden
 //   - refuses Hogman's own console and local pen proxy ports on EVERY loopback host
 //   - requires exact typed confirmation (ConfirmDangerousTarget) for dangerous
-//     unauthenticated loopback targets (6379, 27017, 9200, 631, 6060, /debug/pprof)
-//     returning 409 Conflict with structured confirmation metadata when unconfirmed
+//     unauthenticated loopback targets (6379, 27017, 9200, 631, 6060, 5005, 2379,
+//     /debug/pprof) returning 409 Conflict with structured confirmation metadata
 //   - confines folder targets strictly through os.OpenRoot(realHome), excluding
 //     /, $HOME, system roots, hidden dot-dirs, ~/Library, ~/AppData, ConfigBase,
 //     SharesBase, HostsBase, and any escaping symlinks.
@@ -217,12 +218,13 @@ func validateLoopbackURL(rawURL string, opts TargetValidationOptions) (Validated
 		}
 	}
 
-	// Hard-block Docker TCP API unconditionally on ALL loopback hosts.
-	if isDockerAPIPort(port) {
+	// Hard-block Docker TCP API (2375/2376) and debugger APIs (9222/9229)
+	// unconditionally on ALL loopback hosts.
+	if code, msg, blocked := hardBlockedPortInfo(port); blocked {
 		return ValidatedTarget{}, &TargetPolicyError{
 			HTTPStatus: http.StatusForbidden,
-			Code:       "docker_api_blocked",
-			Message:    DockerAPIPortBlockedMessage,
+			Code:       code,
+			Message:    msg,
 		}
 	}
 

@@ -539,6 +539,54 @@ func TestSharesDockerBlockDangerousConfirmAndPendingApproval(t *testing.T) {
 		}
 	}
 
+	// 1b. Chrome DevTools 9222 and Node inspector 9229 hard-blocked across loopback aliases (403).
+	for _, target := range []string{"9222", "9229", "http://127.0.0.2:9222", "http://[::1]:9229", "http://x.localhost:9222"} {
+		rec := postShare(map[string]any{
+			"zone":                     "alpha.pen.example.test",
+			"name":                     "dbg",
+			"target":                   target,
+			"confirm_dangerous_target": "9222",
+		})
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("debugger target %q = %d (%s), want 403", target, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), DebuggerPortBlockedMessage) {
+			t.Errorf("debugger target %q missing canonical message: %s", target, rec.Body.String())
+		}
+	}
+
+	// 1c. JDWP 5005 and etcd 2379 require typed confirmation (409 -> 201).
+	for _, tc := range []struct {
+		name   string
+		target string
+		token  string
+	}{
+		{"jdwp", "http://127.0.0.2:5005", "5005"},
+		{"etcd", "http://[::1]:2379", "2379"},
+	} {
+		rec409 := postShare(map[string]any{
+			"zone":   "alpha.pen.example.test",
+			"name":   tc.name,
+			"target": tc.target,
+		})
+		if rec409.Code != http.StatusConflict {
+			t.Fatalf("unconfirmed %s = %d (%s), want 409", tc.name, rec409.Code, rec409.Body.String())
+		}
+		var eb errorResponse
+		if err := json.Unmarshal(rec409.Body.Bytes(), &eb); err != nil || eb.ConfirmToken != tc.token {
+			t.Fatalf("unconfirmed %s confirm_token = %+v, want %q", tc.name, eb, tc.token)
+		}
+		rec201 := postShare(map[string]any{
+			"zone":                     "alpha.pen.example.test",
+			"name":                     tc.name,
+			"target":                   tc.target,
+			"confirm_dangerous_target": tc.token,
+		})
+		if rec201.Code != http.StatusCreated {
+			t.Fatalf("confirmed %s = %d (%s), want 201", tc.name, rec201.Code, rec201.Body.String())
+		}
+	}
+
 	// 2. Own console port, installed pen proxy port, AND penlock.addr IPC ports blocked even via 127.0.0.2 / x.localhost (403).
 	_, consolePort, _ := net.SplitHostPort(srv.Addr())
 	for _, target := range []string{
@@ -640,6 +688,32 @@ func TestSharesDockerBlockDangerousConfirmAndPendingApproval(t *testing.T) {
 		t.Errorf("GET /api/folders for HostsBase = %d, want 403", badFolderRec.Code)
 	}
 
+	// 6b. GET /api/folders returns 413 Request Entity Too Large when a folder exceeds maxFoldersReturned (D-56 zero truncation).
+	tooManyDir := filepath.Join(homeDir, "TooManyDirs")
+	if err := os.MkdirAll(tooManyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxFoldersReturned+1; i++ {
+		d := filepath.Join(tooManyDir, fmt.Sprintf("d-%04d", i))
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tooManyReq := httptest.NewRequest(http.MethodGet, "/api/folders?path=TooManyDirs", nil)
+	tooManyReq.Host = srv.Addr()
+	tooManyReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	tooManyReq.Header.Set("Authorization", "Bearer "+bearer)
+	tooManyReq.Header.Set("X-Hogman-CSRF", csrf)
+	tooManyRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(tooManyRec, tooManyReq)
+	assertStrictSecurityHeaders(t, tooManyRec.Header())
+	if tooManyRec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("GET /api/folders for TooManyDirs = %d (%s), want 413", tooManyRec.Code, tooManyRec.Body.String())
+	}
+	if !strings.Contains(tooManyRec.Body.String(), "too many entries") {
+		t.Errorf("413 body missing clear message: %s", tooManyRec.Body.String())
+	}
+
 	// 7. POST /api/shares/stop refuses stopping active ConsoleFQDN (403) and returns unshare-site command on locked pen.
 	postStop := func(payload map[string]any) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(payload)
@@ -698,7 +772,16 @@ func TestSharesDockerBlockDangerousConfirmAndPendingApproval(t *testing.T) {
 	if err := json.Unmarshal(ovRec.Body.Bytes(), &ov); err != nil {
 		t.Fatal(err)
 	}
-	if len(ov.Shares) != 1 || ov.Shares[0].PendingSiteApproval == nil || ov.Shares[0].PendingSiteApproval.SiteSAS == "" {
+	if len(ov.Shares) != 3 {
+		t.Fatalf("expected 3 shares (jdwp, etcd, cache) in overview, got %d (%+v)", len(ov.Shares), ov.Shares)
+	}
+	foundCachePending := false
+	for _, sh := range ov.Shares {
+		if sh.Name == "cache" && sh.PendingSiteApproval != nil && sh.PendingSiteApproval.SiteSAS != "" {
+			foundCachePending = true
+		}
+	}
+	if !foundCachePending {
 		t.Fatalf("expected pending_site_approval in overview for cache share, got %+v", ov.Shares)
 	}
 
@@ -1199,11 +1282,69 @@ func TestWebAppJSNoUnsafeDOMOrCookieSinks(t *testing.T) {
 		t.Errorf("expected exactly 1 gated .href assignment inside makeSafeHttpsLink, found %d", hrefAssignments)
 	}
 
-	// M-2 & M-3 UI checks.
+	// M-2 & D-56 UI checks.
 	if !strings.Contains(src, "Bind address unknown") {
 		t.Error("web/app.js must display 'Bind address unknown' for ExposureUnknown listeners")
 	}
-	if !strings.Contains(src, "data.truncated") {
-		t.Error("web/app.js must handle truncated folder listings")
+	if strings.Contains(src, "data.truncated") {
+		t.Error("web/app.js must not silently truncate folder listings (D-56)")
+	}
+}
+
+func TestOversizeOrCorruptPenLockAddrFailsClosed(t *testing.T) {
+	cases := []struct {
+		name     string
+		filename string
+		content  string
+	}{
+		{"oversize penlock.addr", "penlock.addr", "tcp:127.0.0.1:17999" + strings.Repeat(" ", maxIPCAddrFileBytes)},
+		{"corrupt penlock.addr", "penlock.addr", "not-a-valid-endpoint\n"},
+		{"empty penlock.addr", "penlock.addr", "   \n"},
+		{"non-loopback penlock.addr", "penlock.addr", "tcp:192.168.1.5:17999\n"},
+		{"oversize proxy.addr", "proxy.addr", "127.0.0.1:17420" + strings.Repeat(" ", maxIPCAddrFileBytes)},
+		{"corrupt proxy.addr", "proxy.addr", "unix:/tmp/not-allowed-for-proxy.sock\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &fakeBackend{
+				status: hostd.DaemonStatus{
+					PrimaryPen: "alpha.pen.example.test",
+					Pens: []hostd.PenSummary{{
+						Zone:      "alpha.pen.example.test",
+						Primary:   true,
+						PenLocked: true,
+					}},
+				},
+			}
+			srv, _, _ := newLocalTestServer(t, backend, nil, nil)
+			bearer, csrf := exchangeLocalSession(t, srv)
+
+			badPath := filepath.Join(srv.opts.ConfigBase, "alpha.pen.example.test", tc.filename)
+			if err := os.WriteFile(badPath, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := srv.ownInternalPorts(); err == nil {
+				t.Fatalf("ownInternalPorts() succeeded for %s; expected fail-closed error", tc.name)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "/api/shares", strings.NewReader(`{"zone":"alpha.pen.example.test","name":"app","target":"8123"}`))
+			req.Host = srv.Addr()
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			req.Header.Set("Origin", "http://"+srv.Addr())
+			req.Header.Set("Authorization", "Bearer "+bearer)
+			req.Header.Set("X-Hogman-CSRF", csrf)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			assertStrictSecurityHeaders(t, rec.Header())
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("POST /api/shares with %s = %d (%s), want 503", tc.name, rec.Code, rec.Body.String())
+			}
+			if len(backend.addedShares) != 0 {
+				t.Errorf("AddShare must not be invoked when internal ports cannot be verified; got %+v", backend.addedShares)
+			}
+		})
 	}
 }

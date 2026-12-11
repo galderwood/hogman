@@ -194,9 +194,6 @@ func TestOpenRootRefusesEscapingAndBlockedSymlinks(t *testing.T) {
 	if subListing.FileCount != 1 {
 		t.Errorf("ListFolders(Photos).FileCount = %d, want 1", subListing.FileCount)
 	}
-	if subListing.Truncated {
-		t.Error("ListFolders(Photos).Truncated = true, want false")
-	}
 	for _, d := range subListing.Dirs {
 		if d.Name == ".git" {
 			t.Error("ListFolders(Photos) leaked .git")
@@ -204,29 +201,47 @@ func TestOpenRootRefusesEscapingAndBlockedSymlinks(t *testing.T) {
 	}
 }
 
-func TestListFoldersBoundedAndTruncated(t *testing.T) {
+func TestListFoldersTooManyEntriesRefused(t *testing.T) {
 	homeDir, _, configBase, sharesBase, hostsBase := setupTestHome(t)
-	bigDir := filepath.Join(homeDir, "ManyFolders")
-	if err := os.MkdirAll(bigDir, 0o755); err != nil {
+
+	// 1. More than maxFoldersReturned subdirectories returns ErrTooManyEntries (never partial).
+	manyDirs := filepath.Join(homeDir, "ManyFolders")
+	if err := os.MkdirAll(manyDirs, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	total := maxFoldersReturned + 25
-	for i := 0; i < total; i++ {
-		name := filepath.Join(bigDir, "dir-"+string(rune('a'+(i/676)%26))+string(rune('a'+(i/26)%26))+string(rune('a'+i%26)))
+	for i := 0; i < maxFoldersReturned+1; i++ {
+		name := filepath.Join(manyDirs, "dir-"+string(rune('a'+(i/676)%26))+string(rune('a'+(i/26)%26))+string(rune('a'+i%26)))
 		if err := os.Mkdir(name, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-
 	listing, err := ListFolders(homeDir, "ManyFolders", configBase, sharesBase, hostsBase)
-	if err != nil {
-		t.Fatalf("ListFolders(ManyFolders) error: %v", err)
+	if !errors.Is(err, ErrTooManyEntries) {
+		t.Fatalf("ListFolders(ManyFolders) error = %v, want ErrTooManyEntries", err)
 	}
-	if len(listing.Dirs) != maxFoldersReturned {
-		t.Errorf("len(listing.Dirs) = %d, want %d", len(listing.Dirs), maxFoldersReturned)
+	if len(listing.Dirs) != 0 {
+		t.Errorf("ListFolders(ManyFolders) must not return partial dirs, got %d", len(listing.Dirs))
 	}
-	if !listing.Truncated {
-		t.Error("expected listing.Truncated == true when directory exceeds maxFoldersReturned")
+
+	// 2. More than maxDirEntriesToRead total entries returns ErrTooManyEntries.
+	manyFiles := filepath.Join(homeDir, "ManyFiles")
+	if err := os.MkdirAll(manyFiles, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxDirEntriesToRead+1; i++ {
+		name := filepath.Join(manyFiles, "f-"+string(rune('a'+(i/676)%26))+string(rune('a'+(i/26)%26))+string(rune('a'+i%26))+".txt")
+		f, cerr := os.Create(name)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		_ = f.Close()
+	}
+	listing, err = ListFolders(homeDir, "ManyFiles", configBase, sharesBase, hostsBase)
+	if !errors.Is(err, ErrTooManyEntries) {
+		t.Fatalf("ListFolders(ManyFiles) error = %v, want ErrTooManyEntries", err)
+	}
+	if len(listing.Dirs) != 0 || listing.FileCount != 0 {
+		t.Errorf("ListFolders(ManyFiles) must return zero FolderListing on refusal, got %+v", listing)
 	}
 }
 

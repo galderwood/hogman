@@ -1416,6 +1416,9 @@ func TestDaemonConnectPenRollbackOnCertFailure(t *testing.T) {
 	if deleted := rt.api.snapshotDeletedNames(); len(deleted) != 1 {
 		t.Fatalf("failed ConnectPen did not release claimed console name: %v", deleted)
 	}
+	if ids := rt.api.snapshotDeletedDevIDs(); len(ids) != 1 || ids[0] != "42" {
+		t.Fatalf("failed ConnectPen did not delete enrolled server device: %v", ids)
+	}
 	if _, err := os.Stat(filepath.Join(base, zone)); !os.IsNotExist(err) {
 		t.Fatalf("failed ConnectPen left pen directory on disk")
 	}
@@ -1954,6 +1957,9 @@ func TestDaemonOwnerMemberUIDFromMeAndRollback(t *testing.T) {
 				}
 				if st := d.Status(); st.PrimaryPen != "" || len(st.Pens) != 0 {
 					t.Fatalf("rollback left dirty daemon status: %+v", st)
+				}
+				if ids := rt.api.snapshotDeletedDevIDs(); len(ids) != 1 || ids[0] != "42" {
+					t.Fatalf("ConnectPen rollback must DELETE enrolled server device slot, got deletedDevIDs=%v", ids)
 				}
 			})
 		}

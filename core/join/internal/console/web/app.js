@@ -79,7 +79,6 @@
     folderCurrentPath: document.getElementById("folder-current-path"),
     folderFileCount: document.getElementById("folder-file-count"),
     folderRootHint: document.getElementById("folder-root-hint"),
-    folderTruncatedHint: document.getElementById("folder-truncated-hint"),
     folderError: document.getElementById("folder-error"),
     folderList: document.getElementById("folder-list"),
     folderCancelBtn: document.getElementById("folder-cancel-btn"),
@@ -512,7 +511,10 @@
       titleLine.appendChild(el("code", "", ":" + srv.port));
 
       if (srv.blocked) {
-        titleLine.appendChild(makeBadge("red", "Blocked · Docker TCP API", true));
+        const blockBadge = (srv.port === 2375 || srv.port === 2376)
+          ? "Blocked · Docker TCP API"
+          : "Blocked · Debugger API";
+        titleLine.appendChild(makeBadge("red", blockBadge, true));
       } else if (srv.exposure === "loopback") {
         titleLine.appendChild(makeBadge("green", "Loopback only (127.0.0.1)", true));
       } else if (srv.exposure === "lan") {
@@ -784,12 +786,6 @@
       const isHomeRoot = data.path === data.root;
       els.folderSelectBtn.disabled = isHomeRoot;
       els.folderRootHint.hidden = !isHomeRoot;
-      if (data.truncated) {
-        els.folderTruncatedHint.textContent = "Showing first " + ((data.dirs && data.dirs.length) || 0) + " subfolders (directory listing truncated).";
-        els.folderTruncatedHint.hidden = false;
-      } else {
-        els.folderTruncatedHint.hidden = true;
-      }
       els.folderFileCount.textContent =
         data.file_count + (data.file_count === 1 ? " file here" : " files here");
 

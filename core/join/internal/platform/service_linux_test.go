@@ -163,6 +163,14 @@ func TestLinuxHostdServiceInstallAndStop(t *testing.T) {
 	if !HostdServiceConfigured() {
 		t.Fatal("expected HostdServiceConfigured() == true")
 	}
+	unitBytes, err := os.ReadFile(HostdUnitPath())
+	if err != nil {
+		t.Fatalf("read installed hostd unit: %v", err)
+	}
+	unitText := string(unitBytes)
+	if !strings.Contains(unitText, "UMask=0077") || !strings.Contains(unitText, "NoNewPrivileges=yes") {
+		t.Fatalf("installed hostd user unit missing UMask=0077 or NoNewPrivileges=yes:\n%s", unitText)
+	}
 	StopHostdService(hostsBase)
 	if !stopped {
 		t.Fatal("expected StopHostdService to stop hostd user unit")

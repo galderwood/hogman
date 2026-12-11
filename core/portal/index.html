@@ -162,9 +162,9 @@
 
             <div id="host-remote-cta" class="host-remote-cta" hidden>
               <div class="btn-row">
-                <button type="button" class="primary" id="host-get-cmd" disabled>Generate setup code</button>
+                <button type="button" class="primary" id="host-get-cmd">Generate setup code</button>
               </div>
-              <p class="field-hint" id="host-remote-cta-hint">Enter a name and target above, then generate a one-time setup code for that computer.</p>
+              <p class="field-hint" id="host-remote-cta-hint">Name and target are optional — generate a one-time setup code now, or fill them in to pre-fill the command.</p>
             </div>
 
             <div class="host-cmd-box" id="host-cmd-box">
@@ -183,15 +183,10 @@
                 <p class="copy-row"><button type="button" id="host-copy-existing">Copy short command</button></p>
               </div>
 
-              <label class="check-row host-stdin-row" id="host-stdin-row" for="host-stdin" hidden>
-                <input id="host-stdin" type="checkbox">
-                <span>Keep the one-time setup code out of shell history</span>
-              </label>
-
               <div id="host-stdin-link-wrap" class="host-stdin-link-wrap" hidden>
-                <p class="field-hint" id="host-stdin-link-lead">When prompted, paste this one-time setup link:</p>
+                <p class="field-hint" id="host-stdin-link-lead">When prompted, paste this one-time setup code:</p>
                 <div class="linkbox" id="host-stdin-link"></div>
-                <p class="copy-row"><button type="button" id="host-copy-stdin-link">Copy setup link</button></p>
+                <p class="copy-row"><button type="button" id="host-copy-stdin-link">Copy setup code</button></p>
               </div>
 
               <p class="callout warn" id="host-key-warn" hidden></p>

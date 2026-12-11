@@ -78,6 +78,9 @@ func newShareCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 					if err != nil {
 						return err
 					}
+					if link.LooksLikePenCode(raw) {
+						o.shareCode = raw
+					}
 					rawLink = raw
 				}
 				return h.shareStart("", args[0], rawLink, *o)
@@ -104,6 +107,9 @@ func newShareCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				if link.LooksLikePenCode(raw) {
+					o.shareCode = raw
+				}
 				rawLink = raw
 			}
 			return h.shareStart(args[0], args[1], rawLink, *o)
@@ -118,7 +124,7 @@ func newShareCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 	shareC.Flags().StringVar(&o.shareCode, "code", "", "one-time server share code (<pen>/<code> or https://<host>/join#s=<code>) for sharing from a computer not joined to the pen")
 	shareC.Flags().StringVar(&o.stateDir, "state-dir", "", "store share state in this directory instead of the default config folder (for containers)")
 	shareC.Flags().BoolVar(&o.enrollOnly, "enroll-only", false, "enroll the share, claim its name and certificate, then exit 0 (for one-shot container setup)")
-	shareC.Flags().BoolVar(&o.linkStdin, "link-stdin", false, "read the server share link from standard input instead of an argument")
+	shareC.Flags().BoolVar(&o.linkStdin, "link-stdin", false, "read the one-time server share code or link from standard input (or masked terminal prompt) instead of an argument")
 	shareC.Flags().StringVar(&o.upstreamHost, "upstream-host", "", "optional Host header to send to a unix:// upstream (default: <name>.<zone>)")
 	shareC.Flags().BoolVar(&o.identityHeaders, "identity-headers", false, "pass verified X-Hogman-* caller identity headers to a local upstream target (off by default; use sealed unix:// mode for automatic sign-in)")
 

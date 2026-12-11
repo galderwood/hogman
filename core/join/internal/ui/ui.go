@@ -317,6 +317,16 @@ func (u *UI) readJoinFromStdin(stdin io.Reader) (string, error) {
 // seed-bearing tokens never echo onto terminal scrollback.
 func (u *UI) ReadSecretJoinToken(fromStdin bool, stdin io.Reader) (string, error) {
 	if fromStdin {
+		if stdin == nil && (u == nil || u.In == nil) && u.IsTerminal() {
+			raw, err := u.AskSecret("  Paste your one-time setup code or link (input hidden): ")
+			if err != nil {
+				return "", err
+			}
+			if raw == "" {
+				return "", clierr.Errorf("no join link or invite token entered")
+			}
+			return raw, nil
+		}
 		return u.readJoinFromStdin(stdin)
 	}
 	if !u.IsTerminal() {

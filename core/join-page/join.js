@@ -257,8 +257,8 @@ export function initJoinPage({
       if (isShareMobile && $('mobile-pen-code-hint')) {
         $('mobile-pen-code-hint').replaceChildren(
           doc.createTextNode('Already have Hogman on that computer? Run '),
-          Object.assign(doc.createElement('code'), { textContent: `~/hogman share <name> <target> --code ${mobileCode}` }),
-          doc.createTextNode('.'),
+          Object.assign(doc.createElement('code'), { textContent: '~/hogman share <name> <target> --link-stdin' }),
+          doc.createTextNode(' and paste the code above when prompted.'),
         );
       }
       if (!isPen && $('mobile-pen-code-lead')) {

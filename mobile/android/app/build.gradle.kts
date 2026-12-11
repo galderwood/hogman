@@ -114,7 +114,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
 
     // On-device QR scanning with zero Play Services or telemetry dependencies.
-    val cameraX = "1.4.2"
+    val cameraX = "1.7.0"
     implementation("androidx.camera:camera-core:$cameraX")
     implementation("androidx.camera:camera-camera2:$cameraX")
     implementation("androidx.camera:camera-lifecycle:$cameraX")

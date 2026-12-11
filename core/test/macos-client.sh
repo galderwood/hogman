@@ -77,6 +77,31 @@ chmod 0755 "$BUILD_DIR/$BIN_NAME"
   cd "$BUILD_DIR"
   shasum -a 256 "$BIN_NAME" > SHA256SUMS
 )
+# Sign the test SHA256SUMS with an ephemeral release-sig keypair and pin that
+# public key into a temporary copy of start.sh for end-to-end verification.
+TEST_SIG_KEYS="$TMP/sigkeys"
+(
+  cd core
+  go run ./join/cmd/release-sig keygen --out-dir "$TEST_SIG_KEYS" >/dev/null
+  go run ./join/cmd/release-sig sign \
+    --ed25519-key "$TEST_SIG_KEYS/ed25519.key.pem" \
+    --mldsa87-key "$TEST_SIG_KEYS/mldsa87.seed.pem" \
+    --in "$BUILD_DIR/SHA256SUMS"
+)
+python3 - "$REPO/core/join-page/start.sh" "$TEST_SIG_KEYS/ed25519.pub.pem" "$TMP/start-test.sh" <<'PYEOF'
+import re, sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+pub = open(sys.argv[2], "r", encoding="utf-8").read().strip()
+updated, count = re.subn(
+    r"HOGMAN_RELEASE_ED25519_PUBKEYS_PEM='[^']+'",
+    f"HOGMAN_RELEASE_ED25519_PUBKEYS_PEM='{pub}'",
+    src,
+    count=1,
+)
+assert count == 1, "start.sh missing HOGMAN_RELEASE_ED25519_PUBKEYS_PEM"
+open(sys.argv[3], "w", encoding="utf-8").write(updated)
+PYEOF
+chmod 0755 "$TMP/start-test.sh"
 "$BUILD_DIR/$BIN_NAME" --version | grep -q "2026.12.01-mactest" \
   || { echo "unexpected --version output" >&2; exit 1; }
 "$BUILD_DIR/$BIN_NAME" --help >/dev/null
@@ -148,7 +173,7 @@ with open(PORT_FILE, "w") as f:
 srv.serve_forever()
 PYEOF
 
-python3 "$TMP/mock_https.py" "$REPO/core/join-page/start.sh" "$BUILD_DIR" "$TMP/cert.pem" "$TMP/key.pem" "$TMP/https.port" &
+python3 "$TMP/mock_https.py" "$TMP/start-test.sh" "$BUILD_DIR" "$TMP/cert.pem" "$TMP/key.pem" "$TMP/https.port" &
 SRV_PID=$!
 for _ in $(seq 50); do [ -s "$TMP/https.port" ] && break; sleep 0.1; done
 HTTPS_PORT="$(cat "$TMP/https.port")"
@@ -161,9 +186,23 @@ START_OUT="$(HOME="$SANDBOX_HOME" CURL_CA_BUNDLE="$TMP/cert.pem" \
 printf '%s\n' "$START_OUT"
 [ "$START_RC" -eq 0 ] || { echo "start.sh + hogman --version failed with exit $START_RC" >&2; exit 1; }
 [ -x "$SANDBOX_HOME/hogman" ] || { echo "start.sh did not install \$HOME/hogman" >&2; exit 1; }
+grep -q "release signature matches pinned key" <<<"$START_OUT" || { echo "start.sh did not verify pinned Ed25519 release signature" >&2; exit 1; }
 grep -q "SHA-256 matches" <<<"$START_OUT" || { echo "start.sh did not verify SHA-256" >&2; exit 1; }
 grep -q "2026.12.01-mactest" <<<"$START_OUT" || { echo "start.sh did not exec installed ~/hogman" >&2; exit 1; }
-echo "  PASS  start.sh installed ~/hogman with SHA-256 verification and exec'd it in real macOS /bin/zsh"
+echo "  PASS  start.sh installed ~/hogman with pinned Ed25519 + SHA-256 verification and exec'd it in real macOS /bin/zsh"
+
+# Tampered SHA256SUMS.sig MUST fail closed before installing ~/hogman.
+BAD_HOME="$TMP/home-badsig"
+mkdir -p "$BAD_HOME"
+cp "$BUILD_DIR/SHA256SUMS.sig" "$TMP/SHA256SUMS.sig.good"
+dd if=/dev/zero of="$BUILD_DIR/SHA256SUMS.sig" bs=64 count=1 2>/dev/null
+BAD_RC=0
+BAD_OUT="$(HOME="$BAD_HOME" CURL_CA_BUNDLE="$TMP/cert.pem" \
+  /bin/zsh -fc "setopt pipefail; curl -fsSL --proto '=https' --proto-redir '=https' 'https://127.0.0.1:${HTTPS_PORT}/start' | sh -s -- 'https://127.0.0.1:${HTTPS_PORT}/join#k=hskey-auth-mactest' --version" 2>&1)" || BAD_RC=$?
+mv "$TMP/SHA256SUMS.sig.good" "$BUILD_DIR/SHA256SUMS.sig"
+[ "$BAD_RC" -ne 0 ] && grep -q "release signature verification failed" <<<"$BAD_OUT" && [ ! -e "$BAD_HOME/hogman" ] \
+  || { echo "start.sh failed to reject tampered SHA256SUMS.sig: rc=$BAD_RC out=$BAD_OUT" >&2; exit 1; }
+echo "  PASS  start.sh rejected tampered SHA256SUMS.sig fail-closed before installing"
 
 echo "==> 5. Live Darwin agent listener audit, /status HMAC auth, and doctor no-sudo"
 PROXY_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"

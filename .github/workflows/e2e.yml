@@ -82,7 +82,9 @@ jobs:
                   ;;
               esac
               case "$f" in
-                formal/penlock/*|formal/connect/*|core/join/internal/penlock/*|core/join/internal/hostd/*|.github/workflows/e2e.yml)
+                *.md)
+                  ;;
+                formal/penlock/*|formal/connect/*|formal/mobile-sni/*|core/join/internal/penlock/*|core/join/internal/hostd/*|core/join/mobile/*|.github/workflows/e2e.yml)
                   run_quint=true
                   ;;
               esac
@@ -225,6 +227,20 @@ jobs:
             --out "$RUNNER_TEMP/connect_conformance.json"
           cmp -s "$RUNNER_TEMP/connect_conformance.json" core/join/internal/hostd/testdata/connect_conformance.json \
             || { echo "connect_conformance.json drift detected — regenerate via formal/connect/gen_conformance.mjs" >&2; exit 1; }
+      - name: Verify Mobile SNI filter Quint model & conformance fixture parity (offline Quint evaluator)
+        if: needs.changes.outputs.run_quint != 'false'
+        run: |
+          set -euo pipefail
+          quint=formal/penlock/node_modules/.bin/quint
+          "$quint" typecheck formal/mobile-sni/sni_filter.qnt
+          "$quint" test --backend typescript --seed 1 formal/mobile-sni/sni_filter.qnt
+          "$quint" run --backend typescript --max-samples=500 --max-steps=30 --invariant=allInvariants formal/mobile-sni/sni_filter.qnt
+          node formal/mobile-sni/gen_conformance.mjs \
+            --quint "$quint" \
+            --spec formal/mobile-sni/sni_filter.qnt \
+            --out "$RUNNER_TEMP/sni_conformance.json"
+          cmp -s "$RUNNER_TEMP/sni_conformance.json" core/join/mobile/testdata/sni_conformance.json \
+            || { echo "sni_conformance.json drift detected — regenerate via formal/mobile-sni/gen_conformance.mjs" >&2; exit 1; }
       - name: Run core/internal, core/join, and core/registrar unit tests (-race)
         working-directory: core
         run: |

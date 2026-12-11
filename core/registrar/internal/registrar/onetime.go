@@ -193,7 +193,7 @@ func (s *Service) InviteCodeLink(formattedCode string) string {
 	return fmt.Sprintf("https://%s/join#i=%s", s.cfg.PublicHost, formattedCode)
 }
 
-func (s *Service) issueDeviceCodeCapped(m *store.Member, kind string, ttl time.Duration, maxDevices, maxOpenForMember, ownerPersonalFloor int, bypassCap bool, audit *store.AuditRecord) (*IssuedDeviceKey, error) {
+func (s *Service) issueDeviceCodeCapped(m *store.Member, kind string, ttl time.Duration, baseMaxDevices, maxOpenForMember int, bypassCap bool, audit *store.AuditRecord) (*IssuedDeviceKey, error) {
 	canonical, err := GeneratePenCode()
 	if err != nil {
 		return nil, err
@@ -209,7 +209,7 @@ func (s *Service) issueDeviceCodeCapped(m *store.Member, kind string, ttl time.D
 		CodeHash:  codeHash,
 		HMACKeyID: s.CodeHMACKeyID(),
 	}
-	if err := s.st.InsertDeviceKeyCappedAudited(dk, maxDevices, maxOpenForMember, ownerPersonalFloor, audit); err != nil {
+	if err := s.st.InsertDeviceKeyCappedAudited(dk, baseMaxDevices, maxOpenForMember, audit); err != nil {
 		return nil, err
 	}
 	return &IssuedDeviceKey{
@@ -308,12 +308,17 @@ func (s *Service) redeemDeviceCode(ctx context.Context, _ int64, codeHash, purpo
 		return nil, forbiddenCode("wrong_code_kind", "this is a personal device code, not a server share code")
 	}
 
-	claimed, err := s.st.ClaimDeviceKeyCode(dk.ID, now)
-	if err != nil {
+	// Atomically verify active member status and device cap (respecting
+	// bypass_cap and counting live devices plus other claimed or direct keys)
+	// inside SQLite BEGIN IMMEDIATE BEFORE burning code_redeemed_at.
+	if err := s.st.ClaimDeviceKeyCode(dk.ID, s.cfg.MaxDevices, now); err != nil {
+		if errors.Is(err, store.ErrDeviceCapReached) {
+			return nil, conflictCode("network_full", "this network cannot accept new devices right now")
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, invalidToken()
+		}
 		return nil, err
-	}
-	if !claimed {
-		return nil, invalidToken()
 	}
 
 	keyTTL := OneTimeCodeDeviceKeyTTL

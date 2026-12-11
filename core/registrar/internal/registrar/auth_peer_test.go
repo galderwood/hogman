@@ -3,7 +3,6 @@ package registrar
 import (
 	"context"
 	"errors"
-	"math"
 	"runtime"
 	"strings"
 	"sync"
@@ -165,7 +164,7 @@ func TestKeyRotatorCoalescingCooldownAndConcurrencyCap(t *testing.T) {
 	}
 }
 
-func TestCanonicalKeysAndAddDeviceReserveOverflow(t *testing.T) {
+func TestCanonicalKeys(t *testing.T) {
 	wantNK := "nodekey:1ee6564c897e325f8631ee28e929237ee135e0cbbad1e5038e4c40791ee4ec73"
 	bareUpperNK := strings.ToUpper(strings.TrimPrefix(wantNK, "nodekey:"))
 	if got, ok := canonicalNodeKey(bareUpperNK); !ok || got != wantNK {
@@ -181,8 +180,5 @@ func TestCanonicalKeysAndAddDeviceReserveOverflow(t *testing.T) {
 	}
 	if _, ok := canonicalMachineKey("mkey:not-valid-hex"); ok {
 		t.Fatal("canonicalMachineKey accepted invalid hex")
-	}
-	if addDeviceReserve(math.MaxInt) != math.MaxInt {
-		t.Fatalf("addDeviceReserve(MaxInt) overflowed: %d", addDeviceReserve(math.MaxInt))
 	}
 }

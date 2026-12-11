@@ -180,15 +180,11 @@ func (s *Service) enrollNewNode(
 		_ = s.st.RevokeDeviceKey(k.ID)
 		return nil
 	}
-	maxDevices := s.cfg.MaxDevices
-	ownerFloor := 0
+	baseMaxDevices := s.cfg.MaxDevices
 	if k.BypassCap {
-		maxDevices = 0
-	} else if m.Role == "owner" && k.Kind == "personal" {
-		maxDevices = addDeviceReserve(s.cfg.MaxDevices)
-		ownerFloor = OwnerDeviceReserve
+		baseMaxDevices = 0
 	}
-	err := s.st.EnrollDeviceCappedAudited(d, k.ID, maxDevices, ownerFloor, func(id int64) store.AuditRecord {
+	err := s.st.EnrollDeviceCappedAudited(d, k.ID, baseMaxDevices, func(id int64) store.AuditRecord {
 		return store.AuditRecord{
 			Actor:  "registrar",
 			Action: "device.join",
@@ -203,6 +199,12 @@ func (s *Service) enrollNewNode(
 		}
 		if errors.Is(err, store.ErrDeviceKeyAlreadyRevoked) || errors.Is(err, store.ErrDeviceKeyAlreadyUsed) {
 			s.deleteStray(ctx, n, nil, "key revoked or already used")
+			return nil
+		}
+		var mse *store.MemberStatusError
+		if errors.As(err, &mse) {
+			s.deleteStray(ctx, n, nil, "member not active")
+			_ = s.st.RevokeDeviceKey(k.ID)
 			return nil
 		}
 		if errors.Is(err, store.ErrDeviceCapReached) {

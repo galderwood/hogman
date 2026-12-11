@@ -258,7 +258,7 @@ func (s *Service) redeemInviteByHash(ctx context.Context, hash, handle, purpose 
 		}
 		return nil, invalidToken()
 	}
-	issued, err := s.issueKeyCapped(ctx, m, "personal", s.cfg.DeviceKeyTTL, s.cfg.MaxDevices, 0, 0, false, &store.AuditRecord{
+	issued, err := s.issueKeyCapped(ctx, m, "personal", s.cfg.DeviceKeyTTL, s.cfg.MaxDevices, 0, false, &store.AuditRecord{
 		Actor:    handle,
 		ActorUID: m.UID,
 		Action:   "invite.redeem",

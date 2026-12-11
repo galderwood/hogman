@@ -97,6 +97,25 @@ func (s *InterceptingStateStore) WriteState(id ipn.StateKey, bs []byte) error {
 	return s.inner.WriteState(id, bs)
 }
 
+// ZeroizableStateStore is optionally implemented by ipn.StateStore backends
+// (such as mobile's EncryptedStateStore) whose ReadState always returns a
+// freshly allocated caller-owned byte slice that callers may zeroize via
+// clear() without mutating internal store caches.
+type ZeroizableStateStore interface {
+	ipn.StateStore
+	ReadStateReturnsOwnedCopy() bool
+}
+
+// ReadStateReturnsOwnedCopy delegates to the wrapped store when it implements
+// ZeroizableStateStore.
+func (s *InterceptingStateStore) ReadStateReturnsOwnedCopy() bool {
+	if s == nil || s.inner == nil {
+		return false
+	}
+	zs, ok := s.inner.(ZeroizableStateStore)
+	return ok && zs.ReadStateReturnsOwnedCopy()
+}
+
 // Path returns the backing file path when the wrapped store is file-backed.
 func (s *InterceptingStateStore) Path() string {
 	if s == nil || s.inner == nil {
@@ -224,6 +243,9 @@ func ReadNetworkLockKeyFromStateStore(st ipn.StateStore) (key.TLPrivate, ed25519
 	if err != nil {
 		return key.TLPrivate{}, nil, err
 	}
+	if zs, ok := st.(ZeroizableStateStore); ok && zs.ReadStateReturnsOwnedCopy() {
+		defer clear(prefsBytes)
+	}
 	tlPriv, err := extractNetworkLockKeyFromPrefsBytes(prefsBytes)
 	if err != nil {
 		return key.TLPrivate{}, nil, err
@@ -250,6 +272,9 @@ func WriteNetworkLockKeyToStateStore(st ipn.StateStore, newKey key.TLPrivate) er
 	stateKey, prefsBytes, err := resolveActiveProfileStateKey(st)
 	if err != nil {
 		return err
+	}
+	if zs, ok := st.(ZeroizableStateStore); ok && zs.ReadStateReturnsOwnedCopy() {
+		defer clear(prefsBytes)
 	}
 
 	var top map[string]json.RawMessage

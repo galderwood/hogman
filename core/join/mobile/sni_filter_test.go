@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tailscale/wireguard-go/tun"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/tstun"
 	"tailscale.com/types/ipproto"
@@ -17,6 +18,7 @@ import (
 	"tailscale.com/util/usermetric"
 	"tailscale.com/wgengine/filter"
 
+	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 )
 
@@ -575,10 +577,59 @@ func TestOutboundSNIFilterProtocolTransportAndGossipPortInvariants(t *testing.T)
 		t.Fatal("TCP :41645 to unknown peer must be dropped")
 	}
 
-	// During gatePending, TCP :41645 is also blocked.
-	f.SetLockState(fx.mgr, true, true, fx.corePub)
+	// M1: Before coreNodePub is pinned (zero corePub), TCP :41645 MUST be blocked.
+	f.SetLockState(fx.mgr, true, true, [penlock.PubKeySize]byte{})
 	if f.HandleOutboundPacket(parseTestPacket(gossipAlice), nil, nil) != filter.DropSilently {
-		t.Fatal("TCP :41645 must be blocked during gatePending")
+		t.Fatal("TCP :41645 must be blocked before coreNodePub is verified")
+	}
+	// M1: Once coreNodePub is pinned during gatePending, TCP :41645 to verified
+	// non-revoked non-core peer IS allowed for bootstrap revlog gossip while user
+	// TCP :443 to Alice remains blocked.
+	f.SetLockState(fx.mgr, true, true, fx.corePub)
+	if f.HandleOutboundPacket(parseTestPacket(gossipAlice), nil, nil) != filter.Accept {
+		t.Fatal("TCP :41645 must be accepted during gatePending once coreNodePub is pinned")
+	}
+	userSynAlice := buildTestTCP4Packet(clientIP, 55010, aliceIP, 443, 10, 0, packet.TCPSyn, nil)
+	if f.HandleOutboundPacket(parseTestPacket(userSynAlice), nil, nil) != filter.DropSilently {
+		t.Fatal("user TCP :443 to non-core peer must remain blocked during gatePending")
+	}
+	// M2: TCP :41645 rejects TFO SYN-with-payload, SYN+RST, SYN+FIN, and revoked server peer.
+	f.SetLockState(fx.mgr, true, false, fx.corePub)
+	gossipTFO := buildTestTCP4Packet(clientIP, 55011, aliceIP, penlockrt.RevLogWGPort, 10, 0, packet.TCPSyn, []byte("tfo"))
+	if f.HandleOutboundPacket(parseTestPacket(gossipTFO), nil, nil) != filter.DropSilently {
+		t.Fatal("TCP :41645 TFO SYN-with-payload must be dropped")
+	}
+	gossipSynRst := buildTestTCP4Packet(clientIP, 55012, aliceIP, penlockrt.RevLogWGPort, 10, 0, packet.TCPSyn|packet.TCPRst, nil)
+	if f.HandleOutboundPacket(parseTestPacket(gossipSynRst), nil, nil) != filter.DropSilently {
+		t.Fatal("TCP :41645 SYN+RST must be dropped")
+	}
+	gossipSynFin := buildTestTCP4Packet(clientIP, 55013, aliceIP, penlockrt.RevLogWGPort, 10, 0, packet.TCPSyn|packet.TCPFin, nil)
+	if f.HandleOutboundPacket(parseTestPacket(gossipSynFin), nil, nil) != filter.DropSilently {
+		t.Fatal("TCP :41645 SYN+FIN must be dropped")
+	}
+	// Revoke Alice's server node_pubkey and verify :41645 is immediately blocked.
+	aliceRaw := penlock.NodePublicBytes(aliceNode)
+	revRaw, err := penlock.SignRevocationEntry(fx.ownerPriv, penlock.RevocationEntry{
+		Version:     penlock.SchemaVersion,
+		PenZone:     zone,
+		TKAStateID:  fx.stateID[:],
+		Seq:         1,
+		PrevHash:    make([]byte, penlock.HashSize),
+		KeyAddedAUM: fx.genesis[:],
+		IssuedAt:    fx.now.Unix(),
+		Revocations: []penlock.RevocationTarget{{
+			TargetType: penlock.RevTargetNodePubKey,
+			PubKey:     aliceRaw[:],
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fx.mgr.IngestRevocationEntries([][]byte{revRaw}); err != nil {
+		t.Fatal(err)
+	}
+	if f.HandleOutboundPacket(parseTestPacket(gossipAlice), nil, nil) != filter.DropSilently {
+		t.Fatal("TCP :41645 to revoked server peer must be dropped")
 	}
 }
 
@@ -613,6 +664,7 @@ func TestOutboundSNIFilterAttachTunnelChainsAfterDNSStub(t *testing.T) {
 	defer w.Close()
 	stub.AttachTunnel(w)
 	sniFilter.AttachTunnel(w)
+	defer sniFilter.Close()
 
 	// UDP query to SplitDNSStubIP:53 must still reach SplitDNSStub even while sniFilter is locked!
 	dnsPkt := packet.Generate(packet.UDP4Header{
@@ -674,4 +726,279 @@ func TestOutboundSNIFilterConcurrentRaceSafety(t *testing.T) {
 	}()
 	wg.Wait()
 	f.ResetFlows()
+}
+
+func TestOutboundSNIFilterRealTSTUNMultiSegmentPQFlush(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx := newTestPenLockFixture(t, zone)
+	clientIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	aliceIP := netip.MustParseAddr("100.64.0.9")
+	aliceNode := key.NewNode().Public()
+	fx.addDirectServerSite(t, "photos."+zone, testMemberAlice, "alice", aliceNode, 1, false)
+
+	f := NewOutboundSNIFilter(zone)
+	f.nowFn = func() time.Time { return fx.now }
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx.coreNode,
+		aliceIP: aliceNode,
+	})
+	f.SetLockState(fx.mgr, true, false, fx.corePub)
+
+	bus := eventbus.New()
+	defer bus.Close()
+	mtun := newMockTUN()
+	w := tstun.Wrap(noopLogf, mtun, new(usermetric.Registry), bus)
+	defer w.Close()
+	f.AttachTunnel(w)
+	defer f.Close()
+	w.Start()
+
+	// Build a ~3.6 KiB PQ hybrid TLS 1.3 ClientHello split into 4 segments so
+	// flushing exercises tstun's real capacity-1 injectionQueue under backpressure.
+	hello := buildSyntheticClientHello("photos."+zone, 3400)
+	const numSegs = 4
+	segSize := len(hello) / numSegs
+	var segPayloads [][]byte
+	for i := 0; i < numSegs; i++ {
+		start := i * segSize
+		end := start + segSize
+		if i == numSegs-1 {
+			end = len(hello)
+		}
+		segPayloads = append(segPayloads, hello[start:end])
+	}
+
+	received := make(chan []byte, numSegs+2)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		iq := w.InjectionQueue()
+		slab := make([]byte, 64*1024)
+		pkts := make([]tun.ReadPacket, 1)
+		for i := 0; i < numSegs; i++ {
+			n, err := iq.Read(slab, pkts)
+			if err != nil || n == 0 {
+				return
+			}
+			cp := bytes.Clone(slab[pkts[0].Offset : pkts[0].Offset+pkts[0].Size])
+			received <- cp
+			// Introduce slight backpressure so a non-blocking TryInjectOutbound
+			// into depth-1 injectionQueue would drop segments 2..4.
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	const srcPort = uint16(54300)
+	syn := buildTestTCP4Packet(clientIP, srcPort, aliceIP, 443, 100, 0, packet.TCPSyn, nil)
+	if res := w.PreFilterPacketOutboundToWireGuardEngineIntercept(parseTestPacket(syn), w); res != filter.Accept {
+		t.Fatalf("SYN = %v, want Accept", res)
+	}
+	seq := uint32(101)
+	for i, seg := range segPayloads {
+		pkt := buildTestTCP4Packet(clientIP, srcPort, aliceIP, 443, seq, 50, packet.TCPAck, seg)
+		if res := w.PreFilterPacketOutboundToWireGuardEngineIntercept(parseTestPacket(pkt), w); res != filter.DropSilently {
+			t.Fatalf("seg %d = %v, want DropSilently (queued/flushed asynchronously)", i, res)
+		}
+		seq += uint32(len(seg))
+	}
+
+	var reassembled []byte
+	wantSeq := uint32(101)
+	for i := 0; i < numSegs; i++ {
+		select {
+		case got := <-received:
+			ihl := int(got[0]&0x0f) * 4
+			tcpHdr := got[ihl:]
+			gotSeq := binary.BigEndian.Uint32(tcpHdr[4:8])
+			tcpLen := int(tcpHdr[12]>>4) * 4
+			gotPayload := tcpHdr[tcpLen:]
+			if gotSeq != wantSeq {
+				t.Fatalf("segment %d seq = %d, want %d (FIFO broken)", i, gotSeq, wantSeq)
+			}
+			wantSeq += uint32(len(gotPayload))
+			reassembled = append(reassembled, gotPayload...)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for flushed PQ ClientHello segment %d/%d", i+1, numSegs)
+		}
+	}
+	if !bytes.Equal(reassembled, hello) {
+		t.Fatalf("reassembled PQ ClientHello len=%d mismatch want len=%d", len(reassembled), len(hello))
+	}
+	<-readDone
+}
+
+func TestOutboundSNIFilterDuplicateSegment1Retransmission(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx := newTestPenLockFixture(t, zone)
+	clientIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	aliceIP := netip.MustParseAddr("100.64.0.9")
+	aliceNode := key.NewNode().Public()
+	fx.addDirectServerSite(t, "photos."+zone, testMemberAlice, "alice", aliceNode, 1, false)
+
+	f := NewOutboundSNIFilter(zone)
+	f.nowFn = func() time.Time { return fx.now }
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx.coreNode,
+		aliceIP: aliceNode,
+	})
+	f.SetLockState(fx.mgr, true, false, fx.corePub)
+
+	hello := buildSyntheticClientHello("photos."+zone, 1800)
+	mid := len(hello) / 2
+	seg1, seg2 := hello[:mid], hello[mid:]
+
+	var flushed [][]byte
+	var rsts [][]byte
+	injectOut := func(pkt []byte) bool { flushed = append(flushed, bytes.Clone(pkt)); return true }
+	injectIn := func(pkt []byte) bool { rsts = append(rsts, bytes.Clone(pkt)); return true }
+
+	// 1. Exact retransmission of seg1 is dropped silently and seg2 still completes handshake.
+	syn := buildTestTCP4Packet(clientIP, 56001, aliceIP, 443, 100, 0, packet.TCPSyn, nil)
+	if f.HandleOutboundPacket(parseTestPacket(syn), injectOut, injectIn) != filter.Accept {
+		t.Fatal("SYN must be accepted")
+	}
+	p1 := buildTestTCP4Packet(clientIP, 56001, aliceIP, 443, 101, 50, packet.TCPAck, seg1)
+	if f.HandleOutboundPacket(parseTestPacket(p1), injectOut, injectIn) != filter.DropSilently {
+		t.Fatal("seg1 must be buffered")
+	}
+	// Exact duplicate retransmission of seg1.
+	if f.HandleOutboundPacket(parseTestPacket(p1), injectOut, injectIn) != filter.DropSilently {
+		t.Fatal("duplicate seg1 must be dropped silently")
+	}
+	if len(rsts) != 0 {
+		t.Fatalf("duplicate seg1 retransmission must NOT emit RST|ACK (got %d)", len(rsts))
+	}
+	p2 := buildTestTCP4Packet(clientIP, 56001, aliceIP, 443, 101+uint32(len(seg1)), 50, packet.TCPAck, seg2)
+	if f.HandleOutboundPacket(parseTestPacket(p2), injectOut, injectIn) != filter.DropSilently {
+		t.Fatal("seg2 completion must flush queued segments")
+	}
+	if len(rsts) != 0 || len(flushed) != 2 {
+		t.Fatalf("after duplicate seg1 + seg2: flushed=%d rsts=%d, want (2, 0)", len(flushed), len(rsts))
+	}
+
+	// 2. Conflicting bytes retransmitted at seg1 seq (evasion attempt) MUST emit RST|ACK!
+	syn2 := buildTestTCP4Packet(clientIP, 56002, aliceIP, 443, 200, 0, packet.TCPSyn, nil)
+	_ = f.HandleOutboundPacket(parseTestPacket(syn2), injectOut, injectIn)
+	p1b := buildTestTCP4Packet(clientIP, 56002, aliceIP, 443, 201, 50, packet.TCPAck, seg1)
+	_ = f.HandleOutboundPacket(parseTestPacket(p1b), injectOut, injectIn)
+	tamperedSeg1 := bytes.Clone(seg1)
+	tamperedSeg1[0] ^= 0xff
+	p1Tampered := buildTestTCP4Packet(clientIP, 56002, aliceIP, 443, 201, 50, packet.TCPAck, tamperedSeg1)
+	if f.HandleOutboundPacket(parseTestPacket(p1Tampered), injectOut, injectIn) != filter.DropSilently || len(rsts) != 1 {
+		t.Fatalf("conflicting bytes retransmission must be rejected + RST (rsts=%d)", len(rsts))
+	}
+}
+
+func TestOutboundSNIFilterActiveFlowRevocationAndUnshareEnforcement(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx := newTestPenLockFixture(t, zone)
+	clientIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	aliceIP := netip.MustParseAddr("100.64.0.9")
+	bobIP := netip.MustParseAddr("100.64.0.10")
+	aliceNode := key.NewNode().Public()
+	bobNode := key.NewNode().Public()
+	fx.addDirectServerSite(t, "photos."+zone, testMemberAlice, "alice", aliceNode, 1, false)
+	fx.addDirectServerSite(t, "notes."+zone, testMemberTomb, "bob", bobNode, 1, false)
+
+	f := NewOutboundSNIFilter(zone)
+	f.nowFn = func() time.Time { return fx.now }
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx.coreNode,
+		aliceIP: aliceNode,
+		bobIP:   bobNode,
+	})
+	f.SetLockState(fx.mgr, true, false, fx.corePub)
+
+	// Subtest A: Established verified flow gets immediate RST|ACK after site unshare tombstone.
+	t.Run("unshare_tombstone_resets_active_flow", func(t *testing.T) {
+		var rsts [][]byte
+		injectIn := func(pkt []byte) bool { rsts = append(rsts, bytes.Clone(pkt)); return true }
+		hello := buildSyntheticClientHello("photos."+zone, 0)
+		syn := buildTestTCP4Packet(clientIP, 57001, aliceIP, 443, 100, 0, packet.TCPSyn, nil)
+		ch := buildTestTCP4Packet(clientIP, 57001, aliceIP, 443, 101, 50, packet.TCPAck, hello)
+		if f.HandleOutboundPacket(parseTestPacket(syn), nil, injectIn) != filter.Accept {
+			t.Fatal("SYN rejected")
+		}
+		if f.HandleOutboundPacket(parseTestPacket(ch), nil, injectIn) != filter.Accept {
+			t.Fatal("ClientHello rejected")
+		}
+		// Data segment before unshare passes.
+		d1 := buildTestTCP4Packet(clientIP, 57001, aliceIP, 443, 101+uint32(len(hello)), 50, packet.TCPAck, []byte("before-unshare"))
+		if f.HandleOutboundPacket(parseTestPacket(d1), nil, injectIn) != filter.Accept || len(rsts) != 0 {
+			t.Fatalf("data before unshare failed: rsts=%d", len(rsts))
+		}
+
+		// Merge signed unshare tombstone (SiteSeq=2, NodePubKey=nil) -> bumps StateGeneration().
+		tombRaw, err := penlock.SignSiteAttestation(fx.ownerPriv, penlock.SiteAttestation{
+			Version:       penlock.SchemaVersion,
+			PenZone:       zone,
+			TKAStateID:    fx.stateID[:],
+			FQDN:          "photos." + zone,
+			NodePubKey:    nil,
+			MemberID:      testMemberAlice,
+			SiteSeq:       2,
+			OwnerOverride: true,
+			TKAHead:       fx.genesis[:],
+			IssuedAt:      fx.now.Unix(),
+			ExpiresAt:     fx.now.Unix() + 86400,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fx.mgr.MergeLocalSiteAttestation(tombRaw); err != nil {
+			t.Fatalf("MergeLocalSiteAttestation(tombstone): %v", err)
+		}
+
+		// Next data segment on the ALREADY-verified flow MUST receive immediate RST|ACK!
+		d2 := buildTestTCP4Packet(clientIP, 57001, aliceIP, 443, 101+uint32(len(hello))+14, 50, packet.TCPAck, []byte("after-unshare"))
+		if res := f.HandleOutboundPacket(parseTestPacket(d2), nil, injectIn); res != filter.DropSilently || len(rsts) != 1 {
+			t.Fatalf("data after unshare = (%v, rsts=%d), want (DropSilently, 1)", res, len(rsts))
+		}
+		assertValidInboundRSTAck(t, rsts[0], clientIP, 57001, aliceIP, 443, 50, 101+uint32(len(hello))+14+13)
+	})
+
+	// Subtest B: Established verified flow gets immediate RST|ACK after server NodePubKey revocation.
+	t.Run("node_revocation_resets_active_flow", func(t *testing.T) {
+		var rsts [][]byte
+		injectIn := func(pkt []byte) bool { rsts = append(rsts, bytes.Clone(pkt)); return true }
+		hello := buildSyntheticClientHello("notes."+zone, 0)
+		syn := buildTestTCP4Packet(clientIP, 57002, bobIP, 443, 300, 0, packet.TCPSyn, nil)
+		ch := buildTestTCP4Packet(clientIP, 57002, bobIP, 443, 301, 80, packet.TCPAck, hello)
+		if f.HandleOutboundPacket(parseTestPacket(syn), nil, injectIn) != filter.Accept {
+			t.Fatal("SYN rejected")
+		}
+		if f.HandleOutboundPacket(parseTestPacket(ch), nil, injectIn) != filter.Accept {
+			t.Fatal("ClientHello rejected")
+		}
+
+		bobRaw := penlock.NodePublicBytes(bobNode)
+		revRaw, err := penlock.SignRevocationEntry(fx.ownerPriv, penlock.RevocationEntry{
+			Version:     penlock.SchemaVersion,
+			PenZone:     zone,
+			TKAStateID:  fx.stateID[:],
+			Seq:         1,
+			PrevHash:    make([]byte, penlock.HashSize),
+			KeyAddedAUM: fx.genesis[:],
+			IssuedAt:    fx.now.Unix(),
+			Revocations: []penlock.RevocationTarget{{
+				TargetType: penlock.RevTargetNodePubKey,
+				PubKey:     bobRaw[:],
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := fx.mgr.IngestRevocationEntries([][]byte{revRaw}); err != nil {
+			t.Fatalf("IngestRevocationEntries: %v", err)
+		}
+
+		d2 := buildTestTCP4Packet(clientIP, 57002, bobIP, 443, 301+uint32(len(hello)), 80, packet.TCPAck, []byte("after-revoke"))
+		if res := f.HandleOutboundPacket(parseTestPacket(d2), nil, injectIn); res != filter.DropSilently || len(rsts) != 1 {
+			t.Fatalf("data after node revocation = (%v, rsts=%d), want (DropSilently, 1)", res, len(rsts))
+		}
+		assertValidInboundRSTAck(t, rsts[0], clientIP, 57002, bobIP, 443, 80, 301+uint32(len(hello))+12)
+	})
 }

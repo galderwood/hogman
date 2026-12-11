@@ -25,6 +25,9 @@ func FuzzParseLinkJSON(f *testing.F) {
 	f.Add("https://bobo.gate.example.com/join#k=xyz123456&for=share")
 	f.Add("https://bobo.gate.example.com/\x7fjoin#t=secret99999")
 	f.Add("hogman://join#t=abc123456")
+	f.Add("https://bobo.gate.example.com/join#m=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+	f.Add("bobo/k7m4-p9x2-q3w8.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+	f.Add("bobo/k7m4-p9x2-q3w8.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
 	f.Add("")
 	const secretSentinel = "S3CR3T_FRAG_TOKEN_99999"
 	c := NewController()
@@ -34,13 +37,19 @@ func FuzzParseLinkJSON(f *testing.F) {
 		if err := json.Unmarshal([]byte(out), &env); err != nil {
 			t.Fatalf("ParseLinkJSON returned invalid JSON %q: %v", out, err)
 		}
-		// Attach a unique secret sentinel in the URL fragment of the fuzzed prefix
-		// so arbitrary short substrings (e.g. "ttps:/" matching static error text)
-		// do not cause false positives while real fragment leaks are always caught.
+		if !env.OK && penlock.MsgEchoesSecretInput([]string{raw}, env.Error) {
+			t.Fatalf("ParseLinkJSON echoed secret input into error %q for input %q", env.Error, raw)
+		}
+		// Attach a unique secret sentinel in URL fragments and seed parameters so
+		// real secret leaks are always caught without false positives.
 		prefix, _, _ := strings.Cut(raw, "#")
 		for _, candidate := range []string{
 			prefix + "#k=" + secretSentinel,
 			prefix + "#t=" + secretSentinel,
+			prefix + "#m=" + secretSentinel,
+			"hogman://" + prefix + "#m=" + secretSentinel,
+			"https://bobo.gate.example.com/join?member_seed=" + secretSentinel,
+			"bobo/k7m4-p9x2-q3w8." + secretSentinel + secretSentinel,
 		} {
 			out2 := c.ParseLinkJSON(candidate)
 			var env2 jsonEnvelope
@@ -48,7 +57,7 @@ func FuzzParseLinkJSON(f *testing.F) {
 				t.Fatalf("ParseLinkJSON(%q) returned invalid JSON %q: %v", candidate, out2, err)
 			}
 			if strings.Contains(env2.Error, secretSentinel) {
-				t.Fatalf("ParseLinkJSON leaked fragment sentinel into error %q for input %q", env2.Error, candidate)
+				t.Fatalf("ParseLinkJSON leaked secret sentinel into error %q for input %q", env2.Error, candidate)
 			}
 		}
 	})

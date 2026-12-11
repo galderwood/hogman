@@ -30,6 +30,8 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/peerstatus"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 )
 
 // StartTunnel activates the split-tunnel engine for zone. If another pen tunnel
@@ -96,20 +98,24 @@ func (c *Controller) StartTunnel(dataDir string, stateKey []byte, zone string, m
 	}
 
 	var (
-		committed bool
-		encStore  *EncryptedStateStore
-		bus       *eventbus.Bus
-		netMon    *netmon.Monitor
-		swappable *SwappableTUN
-		eng       wgengine.Engine
-		dnsStub   *SplitDNSStub
-		sniFilter *OutboundSNIFilter
-		lb        *ipnlocal.LocalBackend
-		cancel    context.CancelFunc
+		committed     bool
+		encStore      *EncryptedStateStore
+		bus           *eventbus.Bus
+		netMon        *netmon.Monitor
+		swappable     *SwappableTUN
+		eng           wgengine.Engine
+		dnsStub       *SplitDNSStub
+		sniFilter     *OutboundSNIFilter
+		lb            *ipnlocal.LocalBackend
+		cancel        context.CancelFunc
+		penLockCancel context.CancelFunc
 	)
 	defer func() {
 		if committed {
 			return
+		}
+		if penLockCancel != nil {
+			penLockCancel()
 		}
 		if cancel != nil {
 			cancel()
@@ -118,7 +124,7 @@ func (c *Controller) StartTunnel(dataDir string, stateKey []byte, zone string, m
 			dnsStub.Close()
 		}
 		if sniFilter != nil {
-			sniFilter.ResetFlows()
+			sniFilter.Close()
 		}
 		if lb != nil {
 			lb.Shutdown()
@@ -144,6 +150,39 @@ func (c *Controller) StartTunnel(dataDir string, stateKey []byte, zone string, m
 	encStore, err = NewEncryptedStateStore(dir, zone, stateKey)
 	if err != nil {
 		return err
+	}
+
+	// Fail closed immediately if a prior Pen Lock tamper/pin mismatch latched
+	// an encrypted tamper blob — never boot an impacted pen unlocked.
+	if tamperRaw, terr := encStore.ReadPenLockBlob(PenLockBlobTamper); terr == nil {
+		reason := strings.TrimSpace(string(tamperRaw))
+		clear(tamperRaw)
+		if reason == "" {
+			reason = "Pen Lock verification failed; re-enroll to recover"
+		}
+		return newCodedError("pen_lock_tampered", fmt.Sprintf("pen lock tampered: %s", reason))
+	} else if !errors.Is(terr, os.ErrNotExist) {
+		return newCodedError("pen_lock_tampered", fmt.Sprintf("pen lock tamper state unreadable: %v", terr))
+	}
+
+	maxPinBytes, maxRespBytes := mobilePenLockCaps(runtime.GOOS)
+	penLockMgr, err := penlockrt.NewManagerWithStorage(NewEncryptedPinStateStorage(encStore, maxPinBytes), c.now)
+	if err != nil {
+		return fmt.Errorf("pen lock state: %w", err)
+	}
+	penLockMgr.MaxStateResponseBytes = maxRespBytes
+
+	hasPendingJoin := false
+	if pendingRaw, perr := encStore.ReadPenLockBlob(PenLockBlobPendingJoin); perr == nil {
+		clear(pendingRaw)
+		hasPendingJoin = true
+	} else if !errors.Is(perr, os.ErrNotExist) {
+		return fmt.Errorf("pen lock pending join state: %w", perr)
+	}
+	// H1: Never degrade an enrolled Pen Lock pen to unlocked if penlock.state.enc
+	// was deleted or lost out-of-band without a pending join staged.
+	if meta.PenLock && !penLockMgr.IsLocked() && !hasPendingJoin {
+		return newCodedError("pen_lock_tampered", "pen lock pin state missing for locked pen; re-enroll to recover")
 	}
 
 	authPath := filepath.Join(dir, encryptedAuthKeyFile)
@@ -204,10 +243,44 @@ func (c *Controller) StartTunnel(dataDir string, stateKey []byte, zone string, m
 	}
 	dnsStub.UpdateUpstream(upstreamDNS)
 
+	at := &activeTunnel{
+		zone:       zone,
+		portal:     meta.Portal,
+		penDir:     dir,
+		mtu:        mtu,
+		bus:        bus,
+		swappable:  swappable,
+		dnsStub:    dnsStub,
+		netMon:     netMon,
+		eng:        eng,
+		store:      encStore,
+		reconfigFn: cb.ReconfigVPN,
+		penLockMgr: penLockMgr,
+		readyCh:    make(chan struct{}, 1),
+	}
+
 	tundev := sys.Tun.Get()
 	dnsStub.AttachTunnel(tundev)
 	sniFilter = NewOutboundSNIFilter(zone)
 	sniFilter.AttachTunnel(tundev)
+	at.sniFilter = sniFilter
+
+	// Arm Pen Lock fail-closed DNS & SNI gates BEFORE tundev.Start() so zero
+	// outbound traffic can leak before CheckLockPin / VerifyNonFirstGenesisPin.
+	dnsStub.SetPenLock(penLockMgr, func() (bool, bool) {
+		return at.penLockLocked.Load(), at.penLockGatePending.Load()
+	})
+	if penLockMgr.IsLocked() || hasPendingJoin {
+		at.penLockLocked.Store(penLockMgr.IsLocked())
+		at.penLockGatePending.Store(true)
+		// M1: Pass zero coreNodePub pre-gate so zero packets (not even 100.64.0.1:443
+		// or :41645) can escape before CheckLockPin / VerifyNonFirstGenesisPin succeeds.
+		sniFilter.SetLockState(penLockMgr, penLockMgr.IsLocked(), true, [penlock.PubKeySize]byte{})
+		at.penLockSummary = &PenLockSummary{
+			Locked: penLockMgr.IsLocked(),
+			State:  "syncing",
+		}
+	}
 	tundev.Start()
 
 	privLogID, err := logid.NewPrivateID()
@@ -236,43 +309,39 @@ func (c *Controller) StartTunnel(dataDir string, stateKey []byte, zone string, m
 
 	ctx, tunCancel := context.WithCancel(context.Background())
 	cancel = tunCancel
+	plCtx, plCancel := context.WithCancel(context.Background())
+	penLockCancel = plCancel
 	if authKey != "" && lb.State() == ipn.NeedsLogin {
 		if err := lb.StartLoginInteractive(ctx); err != nil {
+			plCancel()
+			penLockCancel = nil
 			tunCancel()
 			cancel = nil
 			return fmt.Errorf("start login: %w", err)
 		}
 	}
-	at := &activeTunnel{
-		zone:       zone,
-		portal:     meta.Portal,
-		penDir:     dir,
-		mtu:        mtu,
-		ctx:        ctx,
-		cancel:     tunCancel,
-		done:       make(chan struct{}),
-		bus:        bus,
-		swappable:  swappable,
-		dnsStub:    dnsStub,
-		sniFilter:  sniFilter,
-		netMon:     netMon,
-		eng:        eng,
-		lb:         lb,
-		store:      encStore,
-		reconfigFn: cb.ReconfigVPN,
-	}
+	at.ctx = ctx
+	at.cancel = tunCancel
+	at.done = make(chan struct{})
+	at.penLockCtx = plCtx
+	at.penLockCancel = plCancel
+	at.penLockDone = make(chan struct{})
+	at.lb = lb
+	at.tkaClient = &localBackendTKAClient{lb: lb}
 	committed = true
 
 	c.mu.Lock()
 	c.active = at
 	c.lastStat = TunnelStatus{
-		State:  "connecting",
-		Zone:   zone,
-		Portal: meta.Portal,
+		State:   "connecting",
+		Zone:    zone,
+		Portal:  meta.Portal,
+		PenLock: clonePenLockSummary(at.penLockSummary),
 	}
 	c.mu.Unlock()
 
 	go c.watchTunnel(at, meta, authKey != "")
+	go c.runPenLockWorker(at, meta)
 	return nil
 }
 
@@ -462,6 +531,12 @@ func (c *Controller) watchTunnel(at *activeTunnel, meta *PenMeta, hadAuthKey boo
 		at.mu.Unlock()
 
 		at.dnsStub.UpdatePen(plan.SelfIPv4, plan.PenDNS, plan.VerifiedPeers, confirmed)
+		if confirmed && at.readyCh != nil {
+			select {
+			case at.readyCh <- struct{}{}:
+			default:
+			}
+		}
 
 		c.setStatusIfActive(at, TunnelStatus{
 			State:      "connected",
@@ -476,8 +551,14 @@ func (c *Controller) watchTunnel(at *activeTunnel, meta *PenMeta, hadAuthKey boo
 }
 
 func (c *Controller) setStatusIfActive(at *activeTunnel, st TunnelStatus) {
+	if at == nil || at.lockViolated.Load() {
+		return
+	}
+	if st.PenLock == nil {
+		st.PenLock = at.getPenLockSummary()
+	}
 	c.mu.Lock()
-	if c.active == at {
+	if c.active == at && !at.lockViolated.Load() {
 		c.lastStat = st
 	}
 	c.mu.Unlock()
@@ -499,15 +580,12 @@ func (c *Controller) purgeRejectedPen(at *activeTunnel, errMsg string) {
 	stillActive := c.active == at
 	c.mu.Unlock()
 	if stillActive {
-		c.stopTunnelLocked()
-		c.mu.Lock()
-		c.lastStat = TunnelStatus{
+		c.stopTunnelLockedWithStatus(TunnelStatus{
 			State:  "error",
 			Zone:   at.zone,
 			Portal: at.portal,
 			Error:  errMsg,
-		}
-		c.mu.Unlock()
+		})
 	}
 
 	c.mu.Lock()
@@ -546,6 +624,7 @@ func (c *Controller) Status() TunnelStatus {
 		copy(cp, st.PeerRoutes)
 		st.PeerRoutes = cp
 	}
+	st.PenLock = clonePenLockSummary(st.PenLock)
 	return st
 }
 
@@ -557,25 +636,44 @@ func (c *Controller) StopTunnel() {
 }
 
 func (c *Controller) stopTunnelLocked() {
+	c.stopTunnelLockedWithStatus(TunnelStatus{State: "disconnected"})
+}
+
+func (c *Controller) stopTunnelLockedWithStatus(finalStat TunnelStatus) {
 	c.mu.Lock()
 	at := c.active
 	c.active = nil
-	c.lastStat = TunnelStatus{State: "disconnected"}
+	c.lastStat = finalStat
 	c.mu.Unlock()
 
 	if at == nil {
 		return
 	}
-	at.cancel()
+	if at.penLockCancel != nil {
+		at.penLockCancel()
+	}
+	if at.cancel != nil {
+		at.cancel()
+	}
 	if at.dnsStub != nil {
 		at.dnsStub.Close()
 	}
 	if at.sniFilter != nil {
-		at.sniFilter.ResetFlows()
+		at.sniFilter.Close()
 	}
-	select {
-	case <-at.done:
-	case <-time.After(6 * time.Second):
+	deadline := time.NewTimer(6 * time.Second)
+	defer deadline.Stop()
+	if at.penLockDone != nil {
+		select {
+		case <-at.penLockDone:
+		case <-deadline.C:
+		}
+	}
+	if at.done != nil {
+		select {
+		case <-at.done:
+		case <-deadline.C:
+		}
 	}
 	if at.lb != nil {
 		at.lb.Shutdown()

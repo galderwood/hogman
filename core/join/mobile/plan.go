@@ -61,7 +61,9 @@ func ComputeTunnelPlan(st *ipnstate.Status, configuredDNS string) TunnelPlan {
 			if p == nil {
 				continue
 			}
-			if !peerstatus.PeerHasTag(p, "tag:infra") && !peerstatus.PeerHasTag(p, "tag:server") {
+			isVerifiedCore := ip == peerstatus.PenCoreIPv4 && peerstatus.PeerHasTag(p, "tag:infra")
+			isVerifiedServer := peerstatus.PeerHasTag(p, "tag:server")
+			if !isVerifiedCore && !isVerifiedServer {
 				continue
 			}
 			plan.VerifiedPeers[ip] = pub

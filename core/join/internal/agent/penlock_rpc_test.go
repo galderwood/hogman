@@ -2070,6 +2070,89 @@ func TestSwinherdDraft26SecurityRegressions_M1_M2_M3_L1_L3(t *testing.T) {
 			t.Fatalf("L3: expected unacked disablement secret warning in rpcPenLockStatus, got warnings=%v", dto.Warnings)
 		}
 	})
+
+	t.Run("H2_desktop_lookup_remove_key_read_only_no_poison", func(t *testing.T) {
+		a, _, _, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+		otherTL := key.NewTLPrivate()
+		otherEd, err := penlock.TLPrivateToEd25519(otherTL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var otherKeyID [penlock.PubKeySize]byte
+		copy(otherKeyID[:], otherEd.Public().(ed25519.PublicKey))
+		otherHex := hex.EncodeToString(otherKeyID[:])
+
+		addHash := genHash
+		addHash[0] ^= 0xff
+		addHex := hex.EncodeToString(addHash[:])
+		pin := a.PenLockMgr.PinStateSnapshot()
+		pin.HeadAUMHash = addHex
+		pin.ActiveKeys[otherHex] = otherHex
+		pin.CanonicalChain[addHex] = penlockrt.PersistedChainEntry{
+			ParentHash:  pin.GenesisAUMHash,
+			Height:      1,
+			AddedKeyIDs: []string{otherHex},
+		}
+		if err := a.PenLockMgr.SetPinState(&pin); err != nil {
+			t.Fatal(err)
+		}
+
+		// Server peer holds a forged mass-kick signed by stolen K_old.
+		srvMgr, err := penlockrt.NewManager(t.TempDir(), a.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srvMgr.SetPinState(pin.Clone()); err != nil {
+			t.Fatal(err)
+		}
+		innocentMember := uuid.Must(uuid.NewV7()).String()
+		forgedKick, err := penlock.SignRevocationEntry(otherEd, penlock.RevocationEntry{
+			Version:     penlock.SchemaVersion,
+			PenZone:     zone,
+			TKAStateID:  sid[:],
+			Seq:         1,
+			PrevHash:    make([]byte, penlock.HashSize),
+			KeyAddedAUM: addHash[:],
+			IssuedAt:    now - 5,
+			Revocations: []penlock.RevocationTarget{{
+				TargetType: penlock.RevTargetMember,
+				MemberID:   innocentMember,
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := srvMgr.IngestRevocationEntries([][]byte{forgedKick}); err != nil {
+			t.Fatal(err)
+		}
+		srvPeerKey := penlock.NodePublicBytes(key.NewNode().Public())
+		gossipSrv := httptest.NewServer(penlockrt.NewRevLogHandler(srvMgr, func(_ context.Context, _ string) ([32]byte, bool, error) {
+			return srvPeerKey, false, nil
+		}))
+		defer gossipSrv.Close()
+
+		srvIP := netip.MustParseAddr("100.64.0.42")
+		dialWG := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, gossipSrv.Listener.Addr().String())
+		}
+		peeked, err := a.PenLockMgr.PeekRevLogsFromServers(context.Background(), dialWG, []netip.Addr{srvIP})
+		if err != nil {
+			t.Fatalf("PeekRevLogsFromServers: %v", err)
+		}
+
+		pinBefore, _, revBefore, err := a.PenLockMgr.Snapshots()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, entries, localRevs, unseenRevs := a.inspectKeyRemovalImpact(pinBefore, otherHex, map[string]bool{}, peeked)
+		if localRevs != 0 || unseenRevs != 1 || len(entries) != 1 || !entries[0].UnseenServer {
+			t.Fatalf("H2 desktop inspectKeyRemovalImpact = (local=%d unseen=%d entries=%+v), want (0, 1, unseen=true)", localRevs, unseenRevs, entries)
+		}
+		if len(pinBefore.RevocationEntries) != 0 || revBefore.IsMemberPermanentlyRevoked(innocentMember) {
+			t.Fatal("H2 VIOLATION: desktop peek mutated PinState or revoked innocentMember!")
+		}
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

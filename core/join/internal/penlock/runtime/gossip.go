@@ -507,6 +507,80 @@ func (m *Manager) PullRevLogsFromServers(
 	return pulled, nil
 }
 
+// PeekRevLogsFromServers fetches RevocationLog entries over WireGuard (port
+// 41645, /_hogman/pen-lock/revlog) from reachable server peers and validates
+// each entry's schema, chain header, active authority key, and Ed25519
+// signature against a read-only copy of m's AuthoritySnapshot WITHOUT calling
+// IngestRevocationEntries or mutating PinState.
+//
+// Used by lookup-remove-key and stolen-mode remove-key so unreviewed entries
+// signed by a compromised authority key can be inspected (and selectively
+// carried forward only when explicitly confirmed) without poisoning local
+// PinState before the compromised key is removed.
+func (m *Manager) PeekRevLogsFromServers(
+	ctx context.Context,
+	dialWG func(ctx context.Context, network, addr string) (net.Conn, error),
+	serverIPs []netip.Addr,
+) ([][]byte, error) {
+	if m == nil {
+		return nil, verify.ErrAuthorityNotReady
+	}
+	_, snap, _, err := m.Snapshots()
+	if err != nil {
+		return nil, err
+	}
+	if len(serverIPs) == 0 {
+		return nil, nil
+	}
+	if dialWG == nil {
+		return nil, errors.New("penlock/runtime: nil dialWG function")
+	}
+
+	client := newWGRevLogHTTPClient(dialWG)
+	nowUnix := m.nowUnix()
+	seen := make(map[[penlock.HashSize]byte]struct{})
+	var (
+		validEntries   [][]byte
+		succeededPeers int
+		lastErr        error
+	)
+
+	for _, ip := range serverIPs {
+		if !ip.IsValid() {
+			lastErr = errors.New("penlock/runtime: invalid server IP")
+			continue
+		}
+		rawEntries, fetchErr := pullEntriesFromPeer(ctx, client, ip)
+		if fetchErr != nil {
+			lastErr = fetchErr
+			continue
+		}
+		succeededPeers++
+		for _, raw := range rawEntries {
+			if len(raw) == 0 {
+				continue
+			}
+			h := penlock.HashCanonicalEntry(raw)
+			if _, dup := seen[h]; dup {
+				continue
+			}
+			if _, _, verr := verify.ApplyRevocationEntry(snap, verify.NewRevocationState(), raw, nowUnix); verr != nil {
+				continue
+			}
+			seen[h] = struct{}{}
+			validEntries = append(validEntries, bytes.Clone(raw))
+		}
+	}
+
+	if succeededPeers == 0 {
+		if lastErr != nil {
+			return nil, fmt.Errorf("penlock/runtime: failed to peek revlogs from all %d server(s): %w", len(serverIPs), lastErr)
+		}
+		return nil, fmt.Errorf("penlock/runtime: failed to peek revlogs from all %d server(s)", len(serverIPs))
+	}
+	return validEntries, nil
+}
+
 func pullEntriesFromPeer(ctx context.Context, client *http.Client, ip netip.Addr) ([][]byte, error) {
 	peerCtx, cancel := context.WithTimeout(ctx, revLogPeerTimeout)
 	defer cancel()

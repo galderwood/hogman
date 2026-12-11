@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -36,8 +37,16 @@ const (
 	// to stay safely below iOS's 50 MiB NetworkExtension Jetsam ceiling.
 	DefaultMobilePinStateMaxBytes = penlockrt.MaxPenLockStateResponseBytes
 
-	maxEncryptedPenLockBlobBytes = 16 << 20
+	iosMaxEncryptedPenLockBlobBytes   int64 = 4 << 20
+	otherMaxEncryptedPenLockBlobBytes int64 = 16 << 20
 )
+
+func mobileMaxEncryptedPenLockBlobBytes(goos string) int64 {
+	if goos == "ios" {
+		return iosMaxEncryptedPenLockBlobBytes
+	}
+	return otherMaxEncryptedPenLockBlobBytes
+}
 
 var allowedPenLockBlobKinds = []string{
 	PenLockBlobState,
@@ -188,11 +197,12 @@ func (s *EncryptedStateStore) ReadPenLockBlob(kind string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, maxEncryptedPenLockBlobBytes+1))
+	maxBlobBytes := mobileMaxEncryptedPenLockBlobBytes(runtime.GOOS)
+	raw, err := io.ReadAll(io.LimitReader(f, maxBlobBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read pen-lock blob %q: %w", kind, err)
 	}
-	if len(raw) > maxEncryptedPenLockBlobBytes {
+	if int64(len(raw)) > maxBlobBytes {
 		return nil, fmt.Errorf("pen-lock blob %q exceeds maximum size", kind)
 	}
 	plain, err := openGCM(s.aead, string(raw), s.penLockBlobAAD(kind))
@@ -265,6 +275,13 @@ func WipeAllPenLockFiles(dir string) error {
 	}
 	if err := os.RemoveAll(filepath.Join(dir, "tka-profiles")); err != nil && firstErr == nil {
 		firstErr = err
+	}
+	if matches, gerr := filepath.Glob(filepath.Join(dir, ".hogman-tmp-*")); gerr == nil {
+		for _, m := range matches {
+			if err := os.Remove(m); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+				firstErr = err
+			}
+		}
 	}
 	if err := penlockrt.WipePenLockState(dir); err != nil && firstErr == nil {
 		firstErr = err
@@ -365,6 +382,10 @@ func (s *EncryptedStateStore) persistLocked() error {
 	}
 	return fsutil.WriteFileAtomic(s.path, b, 0o600)
 }
+
+// ReadStateReturnsOwnedCopy signals to penlock/runtime helpers that ReadState
+// always returns a freshly allocated caller-owned copy safe to clear().
+func (s *EncryptedStateStore) ReadStateReturnsOwnedCopy() bool { return true }
 
 func (s *EncryptedStateStore) ReadState(id ipn.StateKey) ([]byte, error) {
 	s.mu.Lock()

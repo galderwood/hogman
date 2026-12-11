@@ -148,3 +148,12 @@ func (c *Controller) LeaveJSON(dataDir string, stateKey []byte, zone string, for
 	}
 	return encodeOK(nil)
 }
+
+// PenLockCallJSON is the JSON boundary wrapper for hogman_pen_lock_call.
+func (c *Controller) PenLockCallJSON(dataDir string, stateKey []byte, zone, op, reqJSON string) string {
+	raw, err := c.PenLockCall(dataDir, stateKey, zone, op, reqJSON)
+	if err != nil {
+		return encodeErr(err)
+	}
+	return encodeOK(json.RawMessage(raw))
+}

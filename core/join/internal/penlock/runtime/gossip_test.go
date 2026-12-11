@@ -476,3 +476,93 @@ func TestRevLogPostEntryCapAndRateLimitM6(t *testing.T) {
 		t.Fatal("16th burst request must be throttled under burst=15 (M-6)")
 	}
 }
+
+func TestPeekRevLogsFromServersReadOnlyAndStateGeneration(t *testing.T) {
+	ctx := context.Background()
+	ownerFix := newManagerFixture(t, true)
+	targetNode := makeTestHash(0xe2)
+
+	basePin := ownerFix.mgr.PinStateSnapshot()
+	srvMgr, err := NewManager(t.TempDir(), ownerFix.mgr.Clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvMgr.SetPinState(basePin.Clone()); err != nil {
+		t.Fatal(err)
+	}
+	callerMgr, err := NewManager(t.TempDir(), ownerFix.mgr.Clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := callerMgr.SetPinState(basePin.Clone()); err != nil {
+		t.Fatal(err)
+	}
+
+	revRaw, err := penlock.SignRevocationEntry(ownerFix.ownerPriv, penlock.RevocationEntry{
+		PenZone:     "demo.example.net",
+		TKAStateID:  ownerFix.stateID[:],
+		SignerKeyID: ownerFix.ownerPub,
+		Seq:         1,
+		PrevHash:    make([]byte, 32),
+		KeyAddedAUM: ownerFix.genesis[:],
+		IssuedAt:    ownerFix.now,
+		Revocations: []penlock.RevocationTarget{{
+			TargetType: penlock.RevTargetNodePubKey,
+			PubKey:     targetNode[:],
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := srvMgr.IngestRevocationEntries([][]byte{revRaw}); err != nil {
+		t.Fatal(err)
+	}
+
+	peerKey := makeTestHash(0xd9)
+	ts := httptest.NewServer(NewRevLogHandler(srvMgr, func(_ context.Context, _ string) ([32]byte, bool, error) {
+		return peerKey, false, nil
+	}))
+	t.Cleanup(ts.Close)
+
+	srvIP := netip.MustParseAddr("100.64.0.21")
+	dialWG := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != net.JoinHostPort(srvIP.String(), strconv.Itoa(RevLogWGPort)) {
+			return nil, errors.New("unexpected peer")
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, network, ts.Listener.Addr().String())
+	}
+
+	genBefore := callerMgr.StateGeneration()
+	if genBefore == 0 {
+		t.Fatal("expected non-zero StateGeneration after SetPinState")
+	}
+	peeked, err := callerMgr.PeekRevLogsFromServers(ctx, dialWG, []netip.Addr{srvIP, srvIP})
+	if err != nil {
+		t.Fatalf("PeekRevLogsFromServers: %v", err)
+	}
+	if len(peeked) != 1 || !bytes.Equal(peeked[0], revRaw) {
+		t.Fatalf("expected 1 deduplicated verified entry from PeekRevLogsFromServers, got %d", len(peeked))
+	}
+	// Verify zero local mutation: PinState, RevocationState, and StateGeneration unchanged!
+	if callerMgr.StateGeneration() != genBefore {
+		t.Fatalf("PeekRevLogsFromServers bumped StateGeneration (%d -> %d)", genBefore, callerMgr.StateGeneration())
+	}
+	if len(callerMgr.PinStateSnapshot().RevocationEntries) != 0 {
+		t.Fatal("PeekRevLogsFromServers must NOT persist entries into PinState")
+	}
+	if callerMgr.IsNodePubKeyRevoked(targetNode) {
+		t.Fatal("PeekRevLogsFromServers must NOT apply revocations to RevocationState")
+	}
+
+	// Now ingest directly and verify StateGeneration increments and IsNodePubKeyRevoked becomes true.
+	if _, _, err := callerMgr.IngestRevocationEntries(peeked); err != nil {
+		t.Fatalf("IngestRevocationEntries: %v", err)
+	}
+	if callerMgr.StateGeneration() <= genBefore {
+		t.Fatal("IngestRevocationEntries must increment StateGeneration")
+	}
+	if !callerMgr.IsNodePubKeyRevoked(targetNode) {
+		t.Fatal("IsNodePubKeyRevoked must return true after ingesting revocation")
+	}
+}

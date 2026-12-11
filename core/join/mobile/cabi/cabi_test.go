@@ -3,9 +3,24 @@
 package main
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"tailscale.com/types/key"
+
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
+	"github.com/galderwood/hogman/core/join/mobile"
 )
 
 func TestCABIRoundTripsAndValidation(t *testing.T) {
@@ -110,5 +125,175 @@ func TestCopyStateKeyRejectsInvalid(t *testing.T) {
 func TestCABIBuildModeRelease(t *testing.T) {
 	if got := callIsDebugBuild(); got != 0 {
 		t.Fatalf("hogman_is_debug_build() = %d in release build, want 0", got)
+	}
+}
+
+func TestCABIPenLockParseLinkAndCallRoundTrips(t *testing.T) {
+	// 1. ParseLink C-ABI round-trip for Pen Lock tokens and disallowed seed URLs.
+	genesis := sha256.Sum256([]byte("cabi-penlock-genesis"))
+	seed := bytes.Repeat([]byte{0x91}, ed25519.SeedSize)
+	inviteTok, err := penlock.FormatJoinToken(penlock.JoinToken{
+		Pen:            "bobo.gate.example.com",
+		Code:           "k7m4-p9x2-q3w8",
+		GenesisAUMHash: genesis,
+		MemberSeed:     seed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupTok, err := penlock.FormatJoinToken(penlock.JoinToken{
+		Pen:            "bobo.gate.example.com",
+		Code:           "k7m4-p9x2-q3w8",
+		GenesisAUMHash: genesis,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		raw      string
+		wantOK   bool
+		wantKind string
+		wantSeed bool
+	}{
+		{inviteTok, true, "penlock_invite", true},
+		{groupTok, true, "penlock_group", false},
+		{"hogman://join#m=SECRET_CABI_SEED_123456", false, "", false},
+		{"https://bobo.gate.example.com/join#m=SECRET_CABI_SEED_123456", false, "", false},
+	} {
+		out := callParseLink(tc.raw)
+		if !tc.wantOK && strings.Contains(out, "SECRET_CABI_SEED_123456") {
+			t.Fatalf("hogman_parse_link leaked secret into error: %q", out)
+		}
+		var env struct {
+			OK   bool `json:"ok"`
+			Data struct {
+				Kind    string `json:"kind"`
+				PenLock bool   `json:"pen_lock"`
+				HasSeed bool   `json:"has_seed"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(out), &env); err != nil {
+			t.Fatalf("parseLink(%q) invalid JSON %q: %v", tc.raw, out, err)
+		}
+		if env.OK != tc.wantOK {
+			t.Fatalf("parseLink(%q) ok=%v, want %v (raw=%s)", tc.raw, env.OK, tc.wantOK, out)
+		}
+		if tc.wantOK && (env.Data.Kind != tc.wantKind || !env.Data.PenLock || env.Data.HasSeed != tc.wantSeed) {
+			t.Fatalf("parseLink(%q) data=%+v", tc.raw, env.Data)
+		}
+	}
+
+	// 2. Seed an offline locked pen directory with an expired (>180d) attestation.
+	dataDir := t.TempDir()
+	zone := "bobo.pens.example.com"
+	penDir := filepath.Join(dataDir, "pens", zone)
+	if err := os.MkdirAll(penDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	metaBytes, _ := json.Marshal(mobile.PenMeta{
+		Zone:        zone,
+		LoginServer: "https://bobo.gate.example.com",
+		Portal:      "https://home." + zone,
+		DNSServer:   "100.64.0.1",
+		Hostname:    "phone",
+		PenLock:     true,
+	})
+	if err := os.WriteFile(filepath.Join(penDir, "pen.json"), metaBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stateKey := make([]byte, mobile.StateKeyLen)
+	stateKey[0] = 99
+	store, err := mobile.NewEncryptedStateStore(penDir, zone, stateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerPub, ownerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(ownerPriv)
+	ownerHex := hex.EncodeToString(ownerPub)
+	genHex := hex.EncodeToString(genesis[:])
+	sidHash := sha256.Sum256([]byte("cabi-state-id"))
+	var sid [penlock.StateIDSize]byte
+	copy(sid[:], sidHash[:penlock.StateIDSize])
+	corePub := penlock.NodePublicBytes(key.NewNode().Public())
+	devNodePub := penlock.NodePublicBytes(key.NewNode().Public())
+	expiredAt := time.Now().Unix() - 86400
+
+	attRaw, err := penlock.SignDeviceAttestation(ownerPriv, penlock.DeviceAttestation{
+		Version:     penlock.SchemaVersion,
+		PenZone:     zone,
+		TKAStateID:  sid[:],
+		NodePubKey:  devNodePub[:],
+		MemberID:    "01960000-0000-7000-8000-000000000001",
+		Handle:      "alice",
+		Kind:        penlock.KindPersonal,
+		Role:        penlock.RoleOwner,
+		DeviceLabel: "phone",
+		RoleEpoch:   1,
+		TKAHead:     genesis[:],
+		IssuedAt:    expiredAt - 180*86400,
+		ExpiresAt:   expiredAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := penlockrt.NewManagerWithStorage(mobile.NewEncryptedPinStateStorage(store, mobile.DefaultMobilePinStateMaxBytes), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.SetPinState(&penlockrt.PinState{
+		Version:        penlockrt.PinStateVersion,
+		Enabled:        true,
+		PenZone:        zone,
+		GenesisAUMHash: genHex,
+		TKAStateID:     hex.EncodeToString(sid[:]),
+		HeadAUMHash:    genHex,
+		CoreNodePubKey: hex.EncodeToString(corePub[:]),
+		ActiveKeys:     map[string]string{ownerHex: ownerHex},
+		CanonicalChain: map[string]penlockrt.PersistedChainEntry{genHex: {Height: 0, AddedKeyIDs: []string{ownerHex}}},
+		DeviceAttestations: map[string]string{
+			"direct:" + hex.EncodeToString(devNodePub[:]): base64.StdEncoding.EncodeToString(attRaw),
+		},
+		OwnerWatermarkUnix: expiredAt,
+		LastSyncedUnix:     expiredAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+
+	// 3. hogman_pen_lock_call("status") succeeds offline and surfaces revive_required=true.
+	statusOut := callPenLockCall(dataDir, stateKey, zone, "status", "{}")
+	var statusEnv struct {
+		OK   bool                         `json:"ok"`
+		Data mobile.PenLockStatusResponse `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(statusOut), &statusEnv); err != nil || !statusEnv.OK {
+		t.Fatalf("hogman_pen_lock_call(status) = %s (err=%v)", statusOut, err)
+	}
+	if !statusEnv.Data.Locked || !statusEnv.Data.ReviveRequired || statusEnv.Data.EarliestExpiryUnix != expiredAt {
+		t.Fatalf("unexpected C-ABI status data: %+v", statusEnv.Data)
+	}
+
+	// 4. hogman_pen_lock_call("reset_clock_watermark") rejects confirmed:false and accepts confirmed:true.
+	badWM := callPenLockCall(dataDir, stateKey, zone, "reset_clock_watermark", `{"confirmed":false}`)
+	if !strings.Contains(badWM, `"error_code":"confirmation_required"`) {
+		t.Fatalf("reset_clock_watermark(false) = %s, want confirmation_required", badWM)
+	}
+	goodWM := callPenLockCall(dataDir, stateKey, zone, "reset_clock_watermark", `{"confirmed":true}`)
+	if !strings.HasPrefix(goodWM, `{"ok":true`) {
+		t.Fatalf("reset_clock_watermark(true) = %s, want ok:true", goodWM)
+	}
+
+	// 5. Invalid key length and unknown op fail closed cleanly.
+	if out := callPenLockCall(dataDir, []byte{1, 2, 3}, zone, "status", "{}"); !strings.HasPrefix(out, `{"ok":false`) {
+		t.Fatalf("bad key pen_lock_call = %s", out)
+	}
+	if out := callPenLockCall(dataDir, stateKey, zone, "nonexistent_op", "{}"); !strings.Contains(out, `"error_code":"unknown_op"`) {
+		t.Fatalf("unknown op pen_lock_call = %s", out)
 	}
 }

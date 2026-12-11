@@ -514,7 +514,7 @@ func (s *SplitDNSStub) resolvePenQuery(
 	// type (AAAA, HTTPS, SVCB, CNAME, DNAME, TXT, SRV, ANY, ...) returns an
 	// empty NOERROR locally so a compromised registrar cannot redirect pen names
 	// off-mesh via CNAME/DNAME/HTTPS ipv4hint.
-	if q.Qtype != dns.TypeA {
+	if q.Qtype != dns.TypeA || q.Qclass != dns.ClassINET {
 		return packRcode(req, dns.RcodeSuccess)
 	}
 	if !routesConfirmed || !penDNS.IsValid() || !penDNS.Is4() {
@@ -631,7 +631,7 @@ func filterPenAOnly(
 		if !ok {
 			continue
 		}
-		if strings.ToLower(dns.Fqdn(a.Hdr.Name)) != wantName {
+		if a.Hdr.Class != dns.ClassINET || strings.ToLower(dns.Fqdn(a.Hdr.Name)) != wantName {
 			continue
 		}
 		addr, ok := netip.AddrFromSlice(a.A)

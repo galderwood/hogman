@@ -1,10 +1,13 @@
 package mobile
 
 import (
+	"bytes"
+	"context"
 	"encoding/binary"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/net/packet"
@@ -26,7 +29,14 @@ const (
 	maxVerifiedFlows        = 2048
 	maxBlockedFlows         = 512
 	blockedFlowTTL          = 30 * time.Second
+	verifiedFlowReverifyTTL = 30 * time.Second
+	flushBatchQueueCap      = 64
 )
+
+type sniFlushBatch struct {
+	gen  uint64
+	pkts [][]byte
+}
 
 type flowKey struct {
 	srcIP   netip.Addr
@@ -36,6 +46,7 @@ type flowKey struct {
 }
 
 type pendingSNIFlow struct {
+	baseSeq   uint32
 	nextSeq   uint32
 	targetPub [penlock.PubKeySize]byte
 	lastSeen  time.Time
@@ -45,6 +56,9 @@ type pendingSNIFlow struct {
 
 type verifiedSNIFlow struct {
 	verifiedPub [penlock.PubKeySize]byte
+	sni         string
+	verifiedGen uint64
+	verifiedAt  time.Time
 	lastSeen    time.Time
 }
 
@@ -75,6 +89,12 @@ type OutboundSNIFilter struct {
 	pending  map[flowKey]*pendingSNIFlow
 	verified map[flowKey]*verifiedSNIFlow
 	blocked  map[flowKey]time.Time
+
+	flushGen    atomic.Uint64
+	flushCh     chan sniFlushBatch
+	flushCtx    context.Context
+	flushCancel context.CancelFunc
+	flushWG     sync.WaitGroup
 }
 
 // NewOutboundSNIFilter creates a mobile outbound SNI filter for zone. It starts
@@ -99,12 +119,44 @@ func (f *OutboundSNIFilter) AttachTunnel(t *tstun.Wrapper) {
 	if f == nil || t == nil {
 		return
 	}
-	// Use non-blocking TryInjectOutbound inside PreFilterPacketOutboundToWireGuardEngineIntercept
-	// (mandated by tstun/wrap.go) so multi-segment ClientHello flushes can never deadlock
-	// tstun's outbound packet reader.
-	injectOut := func(pkt []byte) bool {
-		return t.TryInjectOutbound(pkt) == nil
-	}
+	// Stop any previously attached flush worker before starting a new one.
+	f.stopFlushWorker()
+
+	flushCtx, flushCancel := context.WithCancel(context.Background())
+	flushCh := make(chan sniFlushBatch, flushBatchQueueCap)
+
+	f.mu.Lock()
+	f.flushGen.Add(1)
+	f.flushCtx = flushCtx
+	f.flushCancel = flushCancel
+	f.flushCh = flushCh
+	f.flushWG.Add(1)
+	f.mu.Unlock()
+
+	// Dedicated bounded FIFO flush worker drains multi-segment ClientHello
+	// batches into tstun's capacity-1 injectionQueue via InjectOutboundContext
+	// without ever blocking tstun's outbound packet reader. Stale batches whose
+	// generation no longer matches flushGen are discarded immediately.
+	go func(ctx context.Context, ch <-chan sniFlushBatch, tun *tstun.Wrapper) {
+		defer f.flushWG.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case batch, ok := <-ch:
+				if !ok {
+					return
+				}
+				for _, pkt := range batch.pkts {
+					if f.flushGen.Load() != batch.gen || ctx.Err() != nil {
+						break
+					}
+					_ = tun.InjectOutboundContext(ctx, pkt)
+				}
+			}
+		}
+	}(flushCtx, flushCh, t)
+
 	injectIn := func(pkt []byte) bool {
 		return t.InjectInboundCopy(pkt) == nil
 	}
@@ -116,8 +168,44 @@ func (f *OutboundSNIFilter) AttachTunnel(t *tstun.Wrapper) {
 				return res
 			}
 		}
-		return f.HandleOutboundPacket(p, injectOut, injectIn)
+		return f.handleOutboundPacket(p, nil, injectIn, true)
 	}
+}
+
+func (f *OutboundSNIFilter) stopFlushWorker() {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.flushGen.Add(1)
+	cancel := f.flushCancel
+	f.flushCancel = nil
+	f.flushCtx = nil
+	f.flushCh = nil
+	f.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	f.flushWG.Wait()
+}
+
+// Close resets all tracked flows, invalidates any queued ClientHello flush
+// batches, and stops the background flush worker cleanly.
+func (f *OutboundSNIFilter) Close() {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.resetFlowsLocked()
+	cancel := f.flushCancel
+	f.flushCancel = nil
+	f.flushCtx = nil
+	f.flushCh = nil
+	f.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	f.flushWG.Wait()
 }
 
 // UpdatePen atomically replaces the active pen zone, pen DNS IP, and verified
@@ -179,6 +267,7 @@ func (f *OutboundSNIFilter) ResetFlows() {
 }
 
 func (f *OutboundSNIFilter) resetFlowsLocked() {
+	f.flushGen.Add(1)
 	for k, pf := range f.pending {
 		clearPendingFlow(pf)
 		delete(f.pending, k)
@@ -215,6 +304,15 @@ func (f *OutboundSNIFilter) HandleOutboundPacket(
 	p *packet.Parsed,
 	injectOutbound func([]byte) bool,
 	injectInbound func([]byte) bool,
+) filter.Response {
+	return f.handleOutboundPacket(p, injectOutbound, injectInbound, false)
+}
+
+func (f *OutboundSNIFilter) handleOutboundPacket(
+	p *packet.Parsed,
+	injectOutbound func([]byte) bool,
+	injectInbound func([]byte) bool,
+	useAsyncFlush bool,
 ) filter.Response {
 	if f == nil || p == nil {
 		return filter.DropSilently
@@ -312,16 +410,21 @@ func (f *OutboundSNIFilter) HandleOutboundPacket(
 	}
 	dstPubBytes := penlock.NodePublicBytes(dstPub)
 
-	// 3. Allow TCP :41645 (RevLogWGPort) strictly to verified live non-core peers.
+	// 3. Allow TCP :41645 (RevLogWGPort) strictly to verified, non-revoked
+	// live non-core peers once coreNodePub is pinned (independent of
+	// gatePending so bootstrap revlog gossip completes before user traffic
+	// opens), rejecting TFO SYN-with-payload and malformed SYN flags.
 	if dstPort == penlockrt.RevLogWGPort {
-		allow := !gatePending &&
+		badSyn := flags&packet.TCPSyn != 0 && (len(payload) > 0 || flags&(packet.TCPRst|packet.TCPFin) != 0)
+		allow := !badSyn &&
 			f.mgr != nil &&
 			!pinViolated &&
 			!coreMismatch &&
 			f.coreNodePub != zeroPub &&
 			dstIP != f.penDNS &&
 			dstIP != peerstatus.PenCoreIPv4 &&
-			dstPubBytes != f.coreNodePub
+			dstPubBytes != f.coreNodePub &&
+			!f.mgr.IsNodePubKeyRevoked(dstPubBytes)
 		f.mu.Unlock()
 		if allow {
 			return filter.Accept
@@ -367,6 +470,7 @@ func (f *OutboundSNIFilter) HandleOutboundPacket(
 			f.evictOldestPendingLocked()
 		}
 		f.pending[fk] = &pendingSNIFlow{
+			baseSeq:   seq + 1,
 			nextSeq:   seq + 1,
 			targetPub: dstPubBytes,
 			lastSeen:  now,
@@ -441,7 +545,8 @@ func (f *OutboundSNIFilter) HandleOutboundPacket(
 		return filter.DropSilently
 	}
 
-	// Verified flow: mid-connection IP-swap TOCTOU + lock-pin check on every data segment.
+	// Verified flow: mid-connection IP-swap TOCTOU, lock-pin, and live
+	// revocation / unshare / expiry / revlog-gap enforcement on every data segment.
 	if vf, ok := f.verified[fk]; ok {
 		valid := dstPubBytes == vf.verifiedPub && !pinViolated && !coreMismatch
 		if valid {
@@ -449,9 +554,21 @@ func (f *OutboundSNIFilter) HandleOutboundPacket(
 				valid = f.coreNodePub != zeroPub &&
 					dstIP == f.penDNS &&
 					dstIP == peerstatus.PenCoreIPv4 &&
-					vf.verifiedPub == f.coreNodePub
+					vf.verifiedPub == f.coreNodePub &&
+					vf.sni == "home."+f.zone
 			} else {
 				valid = f.mgr != nil
+			}
+		}
+		if valid && f.mgr != nil {
+			curGen := f.mgr.StateGeneration()
+			if curGen != vf.verifiedGen || now.Sub(vf.verifiedAt) >= verifiedFlowReverifyTTL {
+				if !f.verifySNILocked(vf.sni, dstIP, dstPubBytes, gatePending, now) {
+					valid = false
+				} else {
+					vf.verifiedGen = curGen
+					vf.verifiedAt = now
+				}
 			}
 		}
 		if !valid {
@@ -484,9 +601,25 @@ func (f *OutboundSNIFilter) HandleOutboundPacket(
 			dstPubBytes != pf.targetPub ||
 			pinViolated || coreMismatch ||
 			(gatePending && (f.coreNodePub == zeroPub || dstIP != f.penDNS || dstIP != peerstatus.PenCoreIPv4 || dstPubBytes != f.coreNodePub)) ||
-			(!gatePending && f.mgr == nil) ||
-			seq != pf.nextSeq ||
-			len(pf.helloBuf)+len(payload) > penlock.MaxClientHelloBytes ||
+			(!gatePending && f.mgr == nil) {
+			return rejectPending()
+		}
+
+		if seq != pf.nextSeq {
+			// Silently drop exact TCP retransmissions of already-buffered ClientHello
+			// bytes (e.g. cellular/Wi-Fi RTO on segment 1 while awaiting segment 2),
+			// while rejecting any mismatched bytes, partial overlap, or forward gap.
+			offset := int32(seq - pf.baseSeq)
+			if offset >= 0 && int(offset)+len(payload) <= len(pf.helloBuf) &&
+				bytes.Equal(pf.helloBuf[int(offset):int(offset)+len(payload)], payload) {
+				pf.lastSeen = now
+				f.mu.Unlock()
+				return filter.DropSilently
+			}
+			return rejectPending()
+		}
+
+		if len(pf.helloBuf)+len(payload) > penlock.MaxClientHelloBytes ||
 			len(pf.queued) >= maxPendingQueuedPackets {
 			return rejectPending()
 		}
@@ -524,8 +657,15 @@ func (f *OutboundSNIFilter) HandleOutboundPacket(
 			if _, exists := f.verified[fk]; !exists && len(f.verified) >= maxVerifiedFlows {
 				f.evictOldestVerifiedLocked()
 			}
+			var curGen uint64
+			if f.mgr != nil {
+				curGen = f.mgr.StateGeneration()
+			}
 			f.verified[fk] = &verifiedSNIFlow{
 				verifiedPub: dstPubBytes,
+				sni:         sni,
+				verifiedGen: curGen,
+				verifiedAt:  now,
 				lastSeen:    now,
 			}
 		}
@@ -535,8 +675,15 @@ func (f *OutboundSNIFilter) HandleOutboundPacket(
 			copy(curCopy, buf[:totalLen])
 			queued := append(pf.queued, curCopy)
 			pf.queued = nil
+			flushCh := f.flushCh
+			flushGen := f.flushGen.Load()
 			f.mu.Unlock()
-			if injectOutbound != nil {
+			if useAsyncFlush && flushCh != nil {
+				select {
+				case flushCh <- sniFlushBatch{gen: flushGen, pkts: queued}:
+				default:
+				}
+			} else if injectOutbound != nil {
 				for _, pkt := range queued {
 					_ = injectOutbound(pkt)
 				}

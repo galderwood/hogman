@@ -149,6 +149,23 @@ func TestComputeTunnelPlanStrictVerifiedPeerInvariants(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects_secondary_rogue_tag_infra_peer", func(t *testing.T) {
+		st := baseStatus()
+		rogueInfraKey := key.NewNode().Public()
+		st.Peer[rogueInfraKey] = makeVerifiedPeerStatus(rogueInfraKey, "100.64.0.99", "", "tag:infra")
+
+		plan := ComputeTunnelPlan(st, "100.64.0.1")
+		if _, ok := plan.VerifiedPeers[netip.MustParseAddr("100.64.0.99")]; ok {
+			t.Fatalf("secondary rogue tag:infra peer at 100.64.0.99 must NOT be in VerifiedPeers: %v", plan.VerifiedPeers)
+		}
+		if slices.Contains(plan.PeerRoutes, "100.64.0.99/32") {
+			t.Fatalf("secondary rogue tag:infra peer at 100.64.0.99 must NOT be in PeerRoutes: %v", plan.PeerRoutes)
+		}
+		if plan.VerifiedPeers[netip.MustParseAddr("100.64.0.1")] != infraKey {
+			t.Fatalf("canonical 100.64.0.1 tag:infra peer must remain in VerifiedPeers: %v", plan.VerifiedPeers)
+		}
+	})
+
 	t.Run("nil_status_returns_empty_plan", func(t *testing.T) {
 		plan := ComputeTunnelPlan(nil, "100.64.0.1")
 		if plan.SelfIPv4.IsValid() || plan.PenDNS.IsValid() || len(plan.PeerRoutes) != 0 || len(plan.VerifiedPeers) != 0 {

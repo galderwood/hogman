@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/tka"
@@ -329,6 +330,7 @@ type Manager struct {
 	revHashSourceLen int
 	reconciling      bool
 	pinViolationErr  error
+	stateGen         atomic.Uint64
 }
 
 // NewManager initializes a Manager backed by <dir>/penlock.json. If
@@ -390,6 +392,7 @@ func NewManagerWithStorage(storage PinStateStorage, clock func() time.Time) (*Ma
 	}
 	m.state = cp
 	m.rebuildRevEntryHashesLocked()
+	m.stateGen.Add(1)
 	return m, nil
 }
 
@@ -556,6 +559,31 @@ func (m *Manager) LockPinViolation() error {
 	return m.pinViolationErr
 }
 
+// StateGeneration returns a monotonically increasing generation counter bumped
+// on every mutation of Manager's pinned state, revocation state, or lock-pin
+// violation status. Hot-path packet filters cache this counter to skip full
+// site/revocation re-verification when state has not changed.
+func (m *Manager) StateGeneration() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.stateGen.Load()
+}
+
+// IsNodePubKeyRevoked reports whether nodePub has been revoked in the locally
+// verified RevocationState. Returns false when unlocked or nil.
+func (m *Manager) IsNodePubKeyRevoked(pub [penlock.PubKeySize]byte) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.state == nil || !m.state.Enabled {
+		return false
+	}
+	return m.rev.IsNodePubKeyRevoked(pub)
+}
+
 // SetPinState validates, installs, and atomically persists st as the active
 // Pen Lock state for this manager.
 func (m *Manager) SetPinState(st *PinState) error {
@@ -593,6 +621,7 @@ func (m *Manager) SetPinState(st *PinState) error {
 	m.rev = rev
 	m.rebuildRevEntryHashesLocked()
 	m.pinViolationErr = nil
+	m.stateGen.Add(1)
 	return nil
 }
 
@@ -778,6 +807,7 @@ func (m *Manager) IngestRevocationEntries(rawEntries [][]byte) (accepted int, al
 		m.revEntryHashes[h] = struct{}{}
 	}
 	m.revHashSourceLen = len(nextState.RevocationEntries)
+	m.stateGen.Add(1)
 	return accepted, alreadyPresent, nil
 }
 
@@ -890,6 +920,7 @@ func (m *Manager) ResolveVerifiedSite(fqdn string, nowUnix int64) (verify.SiteRe
 			return verify.SiteResolution{}, fmt.Errorf("penlock/runtime: persist min_observed_site_seq: %w", saveErr)
 		}
 		m.state = nextState
+		m.stateGen.Add(1)
 	}
 	return res, err
 }
@@ -948,6 +979,7 @@ func (m *Manager) CheckLockPin(ctx context.Context, lc LocalTKAClient, closeFn f
 		vErr := fmt.Errorf("%w: %s", ErrLockPinViolation, reason)
 		m.mu.Lock()
 		m.pinViolationErr = vErr
+		m.stateGen.Add(1)
 		m.mu.Unlock()
 		if closeFn != nil {
 			closeFn()
@@ -1117,6 +1149,7 @@ func (m *Manager) CheckLockPin(ctx context.Context, lc LocalTKAClient, closeFn f
 		m.rev = nextRev
 		m.state = nextState
 		m.rebuildRevEntryHashesLocked()
+		m.stateGen.Add(1)
 	}
 	m.mu.Unlock()
 
@@ -1361,6 +1394,7 @@ func (m *Manager) VerifyNonFirstGenesisPin(
 	m.rebuildRevEntryHashesLocked()
 	m.reconciling = false
 	m.pinViolationErr = nil
+	m.stateGen.Add(1)
 	return nil
 }
 
@@ -1426,6 +1460,7 @@ func (m *Manager) MergeLocalSiteAttestation(raw []byte) error {
 		return fmt.Errorf("penlock/runtime: persist local site attestation: %w", err)
 	}
 	m.state = nextState
+	m.stateGen.Add(1)
 	return nil
 }
 
@@ -1470,6 +1505,7 @@ func (m *Manager) MergeLocalDeviceAttestation(raw []byte) error {
 		return fmt.Errorf("penlock/runtime: persist local device attestation: %w", err)
 	}
 	m.state = nextState
+	m.stateGen.Add(1)
 	return nil
 }
 
@@ -1833,6 +1869,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		m.revEntryHashes[h] = struct{}{}
 	}
 	m.revHashSourceLen = len(nextState.RevocationEntries)
+	m.stateGen.Add(1)
 
 	// 5. M-1 B2 DR restore anti-entropy diff: identify locally verified,
 	//    non-expired, active-signer items absent from or strictly newer than
@@ -2406,6 +2443,7 @@ func (m *Manager) ResetClockWatermark(nowUnix int64) error {
 		return err
 	}
 	m.state = nextState
+	m.stateGen.Add(1)
 	return nil
 }
 
@@ -2650,5 +2688,6 @@ func (m *Manager) RunAutoResign(
 		return report, fmt.Errorf("penlock/runtime: persist auto-resigned state: %w", err)
 	}
 	m.state = nextState
+	m.stateGen.Add(1)
 	return report, nil
 }

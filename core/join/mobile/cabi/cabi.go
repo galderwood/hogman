@@ -182,6 +182,29 @@ func hogman_leave(
 	return C.CString(defaultCtrl.LeaveJSON(cStr(dataDir), key, cStr(zone), force != 0))
 }
 
+//export hogman_pen_lock_call
+func hogman_pen_lock_call(
+	dataDir *C.char,
+	stateKey *C.uint8_t,
+	stateKeyLen C.size_t,
+	zone *C.char,
+	op *C.char,
+	reqJSON *C.char,
+) *C.char {
+	key, err := copyStateKey(stateKey, stateKeyLen)
+	if err != nil {
+		return errCString(err)
+	}
+	defer clear(key)
+	return C.CString(defaultCtrl.PenLockCallJSON(
+		cStr(dataDir),
+		key,
+		cStr(zone),
+		cStr(op),
+		cStr(reqJSON),
+	))
+}
+
 //export hogman_is_debug_build
 func hogman_is_debug_build() C.int {
 	if mobile.IsDebugBuild() {

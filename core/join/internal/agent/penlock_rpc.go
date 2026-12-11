@@ -3800,7 +3800,7 @@ func resolveRemovedOwnerNodePubKey(pin *penlockrt.PinState, targetKey32, selfRaw
 	return zero, false
 }
 
-func (a *Agent) inspectKeyRemovalImpact(pin *penlockrt.PinState, targetKeyHex string, prePullHashes map[string]bool) (dels, devs, sites []string, entries []PenLockRevEntrySummaryDTO, localRevs, unseenRevs int) {
+func (a *Agent) inspectKeyRemovalImpact(pin *penlockrt.PinState, targetKeyHex string, prePullHashes map[string]bool, peekedEntries [][]byte) (dels, devs, sites []string, entries []PenLockRevEntrySummaryDTO, localRevs, unseenRevs int) {
 	targetKeyHex = strings.ToLower(strings.TrimSpace(targetKeyHex))
 	for _, b64 := range pin.MemberDelegations {
 		if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
@@ -3823,18 +3823,18 @@ func (a *Agent) inspectKeyRemovalImpact(pin *penlockrt.PinState, targetKeyHex st
 			}
 		}
 	}
-	for _, b64 := range pin.RevocationEntries {
-		raw, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			continue
-		}
+	seenHashes := make(map[string]bool)
+	appendRev := func(raw []byte, isUnseen bool) {
 		rv, err := penlock.DecodeRevocationEntry(raw)
 		if err != nil || hex.EncodeToString(rv.SignerKeyID) != targetKeyHex {
-			continue
+			return
 		}
 		h := penlock.HashCanonicalEntry(raw)
 		hHex := hex.EncodeToString(h[:])
-		isUnseen := prePullHashes != nil && !prePullHashes[hHex]
+		if seenHashes[hHex] {
+			return
+		}
+		seenHashes[hHex] = true
 		targets := make([]string, 0, len(rv.Revocations))
 		for _, t := range rv.Revocations {
 			targets = append(targets, formatRevocationTargetSummary(t))
@@ -3851,6 +3851,18 @@ func (a *Agent) inspectKeyRemovalImpact(pin *penlockrt.PinState, targetKeyHex st
 		} else {
 			localRevs += len(rv.Revocations)
 		}
+	}
+	for _, b64 := range pin.RevocationEntries {
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			continue
+		}
+		h := penlock.HashCanonicalEntry(raw)
+		hHex := hex.EncodeToString(h[:])
+		appendRev(raw, prePullHashes != nil && !prePullHashes[hHex])
+	}
+	for _, raw := range peekedEntries {
+		appendRev(raw, true)
 	}
 	slices.Sort(dels)
 	slices.Sort(devs)
@@ -3904,36 +3916,34 @@ func (a *Agent) rpcPenLockLookupRemoveKey(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	// Pull server-peer revlogs only for inspection display (in stolen mode,
-	// rpcPenLockRemoveKey will NEVER carry them forward unless explicitly confirmed).
-	var selfRaw32 [penlock.PubKeySize]byte
+	// Peek server-peer revlogs read-only (NEVER ingesting/persisting unreviewed
+	// entries signed by a potentially stolen key into local PinState).
+	var (
+		selfRaw32     [penlock.PubKeySize]byte
+		peekedEntries [][]byte
+	)
 	if lc, lerr := a.Node.LocalClient(); lerr == nil {
 		if st, serr := lc.Status(ctx); serr == nil {
 			if st != nil && st.Self != nil {
 				selfRaw32 = penlock.NodePublicBytes(st.Self.PublicKey)
 			}
 			if ips := activeVerifiedServerPeerIPs(st, pinBefore); len(ips) > 0 {
-				_, _ = a.PenLockMgr.PullRevLogsFromServers(ctx, a.Node.Dial, ips)
+				peekedEntries, _ = a.PenLockMgr.PeekRevLogsFromServers(ctx, a.Node.Dial, ips)
 			}
 		}
 	}
 
-	pin, snap, _, err := a.PenLockMgr.Snapshots()
-	if err != nil {
-		writePenLockRPCError(w, http.StatusConflict, err.Error())
-		return
-	}
-	dels, devs, sites, entries, localRevs, unseenRevs := a.inspectKeyRemovalImpact(pin, keyHex, prePullHashes)
+	dels, devs, sites, entries, localRevs, unseenRevs := a.inspectKeyRemovalImpact(pinBefore, keyHex, prePullHashes, peekedEntries)
 
 	// C5: Resolve the REMOVED device's node_pubkey (never selfRaw32!).
 	var targetNodeHex string
-	if targetNodePub, ok := resolveRemovedOwnerNodePubKey(pin, targetKey32, selfRaw32); ok {
+	if targetNodePub, ok := resolveRemovedOwnerNodePubKey(pinBefore, targetKey32, selfRaw32); ok {
 		targetNodeHex = hex.EncodeToString(targetNodePub[:])
 	}
 	writePenLockRPCJSON(w, http.StatusOK, PenLockRemoveKeyPlanDTO{
 		PenZone:                    a.Cfg.Zone,
 		KeyID:                      keyHex,
-		TKAStateIDHex:              hex.EncodeToString(snap.TKAStateID[:]),
+		TKAStateIDHex:              hex.EncodeToString(snapBefore.TKAStateID[:]),
 		NodePubKeyHex:              targetNodeHex,
 		LocalRevocationsToCarry:    localRevs,
 		UnseenServerRevocations:    unseenRevs,
@@ -3999,8 +4009,12 @@ func (a *Agent) rpcPenLockRemoveKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var selfRaw32 [penlock.PubKeySize]byte
+	var (
+		selfRaw32 [penlock.PubKeySize]byte
+		statusSt  *ipnstate.Status
+	)
 	if st, serr := lc.Status(ctx); serr == nil && st != nil {
+		statusSt = st
 		if st.Self != nil {
 			selfRaw32 = penlock.NodePublicBytes(st.Self.PublicKey)
 		}
@@ -4016,7 +4030,7 @@ func (a *Agent) rpcPenLockRemoveKey(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	pin, snap, rev, err := a.PenLockMgr.Snapshots()
+	pin, snap, _, err := a.PenLockMgr.Snapshots()
 	if err != nil {
 		writePenLockRPCError(w, http.StatusConflict, err.Error())
 		return
@@ -4026,25 +4040,43 @@ func (a *Agent) rpcPenLockRemoveKey(w http.ResponseWriter, r *http.Request) {
 	// Rule 3 (C5): In stolen mode, carry forward ONLY explicitly confirmed entry hashes (default NONE!).
 	confirmedHashes := make(map[string]bool, len(req.CarryForwardEntryHashes))
 	for _, h := range req.CarryForwardEntryHashes {
-		confirmedHashes[strings.ToLower(strings.TrimSpace(h))] = true
+		if norm := strings.ToLower(strings.TrimSpace(h)); norm != "" {
+			confirmedHashes[norm] = true
+		}
 	}
+	seenCarryHashes := make(map[string]bool)
 	var carryTargets []penlock.RevocationTarget
+	collectCarry := func(raw []byte) {
+		rv, aerr := penlock.DecodeRevocationEntry(raw)
+		if aerr != nil || !bytes.Equal(rv.SignerKeyID, targetKey32[:]) {
+			return
+		}
+		h := penlock.HashCanonicalEntry(raw)
+		hHex := hex.EncodeToString(h[:])
+		if seenCarryHashes[hHex] {
+			return
+		}
+		if req.Reason == "stolen" && !confirmedHashes[hHex] {
+			return
+		}
+		seenCarryHashes[hHex] = true
+		carryTargets = append(carryTargets, rv.Revocations...)
+	}
 	for _, b64 := range pin.RevocationEntries {
 		raw, derr := base64.StdEncoding.DecodeString(b64)
 		if derr != nil {
 			continue
 		}
-		rv, aerr := penlock.DecodeRevocationEntry(raw)
-		if aerr != nil || !bytes.Equal(rv.SignerKeyID, targetKey32[:]) {
-			continue
-		}
-		if req.Reason == "stolen" {
-			h := penlock.HashCanonicalEntry(raw)
-			if !confirmedHashes[hex.EncodeToString(h[:])] {
-				continue
+		collectCarry(raw)
+	}
+	if req.Reason == "stolen" && len(confirmedHashes) > len(seenCarryHashes) && statusSt != nil {
+		if ips := activeVerifiedServerPeerIPs(statusSt, pin); len(ips) > 0 {
+			if peeked, perr := a.PenLockMgr.PeekRevLogsFromServers(ctx, a.Node.Dial, ips); perr == nil {
+				for _, raw := range peeked {
+					collectCarry(raw)
+				}
 			}
 		}
-		carryTargets = append(carryTargets, rv.Revocations...)
 	}
 
 	resp := PenLockRemoveKeyResp{
@@ -4263,8 +4295,6 @@ func (a *Agent) rpcPenLockRemoveKey(w http.ResponseWriter, r *http.Request) {
 			_, _ = a.PenLockMgr.SyncFromControl(ctx, hc, a.Cfg.Zone)
 		}
 	}
-	_ = rev
-
 	writePenLockRPCJSON(w, http.StatusOK, resp)
 }
 

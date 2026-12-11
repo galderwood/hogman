@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1554,10 +1556,19 @@ func TestSiteAttestAndUnshareH4(t *testing.T) {
 			t.Fatalf("ResolveVerifiedSite after site-attest = (%+v, %v)", resolved, err)
 		}
 
-		// Second site-attest increments site_seq monotonically (1 -> 2).
+		// L1: Missing ExpectedSAS on headless site-attest (!EnsureServerDevice) MUST fail closed 400!
+		if _, status, err := a.executePenLockSiteAttest(context.Background(), nil, nil, hc, PenLockSiteAttestReq{
+			FQDN:          fqdn,
+			NodePubKeyHex: hex.EncodeToString(srvRaw[:]),
+		}); err == nil || status != http.StatusBadRequest {
+			t.Fatalf("missing Site SAS on headless site-attest: status=%d err=%v, want 400", status, err)
+		}
+
+		// Second site-attest with matching ExpectedSAS increments site_seq monotonically (1 -> 2).
 		resp2, status, err := a.executePenLockSiteAttest(context.Background(), nil, nil, hc, PenLockSiteAttestReq{
 			FQDN:          fqdn,
 			NodePubKeyHex: hex.EncodeToString(srvRaw[:]),
+			ExpectedSAS:   wantSAS.Numeric,
 		})
 		if err != nil || status != http.StatusOK || resp2.SiteSeq != 2 {
 			t.Fatalf("second site-attest: status=%d err=%v resp=%+v, want site_seq=2", status, err, resp2)
@@ -1802,6 +1813,252 @@ func TestAppendAndDistributeRevocationFiltersRemovedKeyH1AndControlSyncedLow5(t 
 	if err != nil || seq2 != 2 || synced2 {
 		t.Fatalf("control 502 must succeed locally with controlSynced=false: seq=%d synced=%v err=%v", seq2, synced2, err)
 	}
+}
+
+// TestSwinherdDraft26SecurityRegressions_M1_M2_M3_L1_L3 covers @swinherd's draft
+// review findings on #26:
+//   - M1: executePenLockRelink refuses self-relink (own handle / selfRaw32) with
+//     403 before issuing any DELETE /devices/{id} or revocation.
+//   - M2: executePenLockRelink NEVER revokes unattested node keys injected by
+//     untrusted control in GET /api/admin/devices.
+//   - M3: executePenLockSiteAttest rejects unverified control-supplied member_uid
+//     not backed by any locally verified attestation or delegation.
+//   - L1: executePenLockSiteAttest requires ExpectedSAS server-side when
+//     !EnsureServerDevice.
+//   - L3: rpcPenLockStatus warns when an unacked completed pending_penlock_init.json
+//     remains on disk.
+func TestSwinherdDraft26SecurityRegressions_M1_M2_M3_L1_L3(t *testing.T) {
+	t.Parallel()
+	zone := "swinherd26.pens.example.test"
+	now := int64(1_760_000_000)
+
+	t.Run("M1_refuses_self_relink_and_self_device_deletion", func(t *testing.T) {
+		a, _, ownerEdPriv, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+		ownerUID := uuid.Must(uuid.NewV7()).String()
+		carolUID := uuid.Must(uuid.NewV7()).String()
+		selfNP := key.NewNode().Public()
+		selfRaw := penlock.NodePublicBytes(selfNP)
+
+		ownerDevAtt, err := penlock.SignDeviceAttestation(ownerEdPriv, penlock.DeviceAttestation{
+			Version:    penlock.SchemaVersion,
+			PenZone:    zone,
+			TKAStateID: sid[:],
+			NodePubKey: selfRaw[:],
+			MemberID:   ownerUID,
+			Handle:     "alice",
+			Kind:       penlock.KindPersonal,
+			Role:       penlock.RoleOwner,
+			RoleEpoch:  1,
+			TKAHead:    genHash[:],
+			IssuedAt:   now - 50,
+			ExpiresAt:  now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin := a.PenLockMgr.PinStateSnapshot()
+		pin.DeviceAttestations["direct:"+hex.EncodeToString(selfRaw[:])] = base64.StdEncoding.EncodeToString(ownerDevAtt)
+		if err := a.PenLockMgr.SetPinState(&pin); err != nil {
+			t.Fatal(err)
+		}
+
+		// Also seed a carol member in pin so we can test control spoofing selfRaw under carol.
+		_, carolPub, _ := ed25519.GenerateKey(rand.Reader)
+		carolDel, err := penlock.SignMemberDelegation(ownerEdPriv, penlock.MemberDelegation{
+			Version:      penlock.SchemaVersion,
+			PenZone:      zone,
+			TKAStateID:   sid[:],
+			MemberID:     carolUID,
+			Handle:       "carol",
+			MemberPubKey: carolPub.Public().(ed25519.PublicKey),
+			AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+			TKAHead:      genHash[:],
+			IssuedAt:     now - 50,
+			ExpiresAt:    now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin = a.PenLockMgr.PinStateSnapshot()
+		pin.MemberDelegations[hex.EncodeToString(carolPub.Public().(ed25519.PublicKey))] = base64.StdEncoding.EncodeToString(carolDel)
+		if err := a.PenLockMgr.SetPinState(&pin); err != nil {
+			t.Fatal(err)
+		}
+
+		statusFn := func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+		}
+
+		var deletes atomic.Int32
+		var uploads atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/devices/"):
+				deletes.Add(1)
+				return jsonResp(http.StatusOK, `{"ok":true}`), nil
+			case r.Method == http.MethodGet && r.URL.Path == "/api/admin/devices":
+				// Malicious control lists selfNP under carol!
+				return jsonResp(http.StatusOK, fmt.Sprintf(`[{"id":77,"member":"carol","member_uid":%q,"kind":"personal","node_key":%q,"name":"owner-laptop"}]`, carolUID, selfNP.String())), nil
+			case r.Method == http.MethodPost && r.URL.Path == "/api/pen-lock/state":
+				uploads.Add(1)
+				return jsonResp(http.StatusOK, `{"ok":true}`), nil
+			default:
+				return jsonResp(http.StatusOK, `{"ok":true}`), nil
+			}
+		})}
+
+		// 1) Self-relink on own Owner handle ("alice") MUST fail 403 with zero deletes/revocations.
+		if _, status, err := a.executePenLockRelink(context.Background(), nil, statusFn, nil, hc, "alice"); err == nil || status != http.StatusForbidden {
+			t.Fatalf("M1 self-relink(alice): status=%d err=%v, want 403", status, err)
+		}
+		if deletes.Load() != 0 || uploads.Load() != 0 || len(a.PenLockMgr.PinStateSnapshot().RevocationEntries) != 0 {
+			t.Fatalf("M1 self-relink mutated state: deletes=%d uploads=%d revlogs=%d", deletes.Load(), uploads.Load(), len(a.PenLockMgr.PinStateSnapshot().RevocationEntries))
+		}
+
+		// 2) Relink on "carol" when malicious control names selfNP in /api/admin/devices MUST fail 403 before any DELETE!
+		if _, status, err := a.executePenLockRelink(context.Background(), nil, statusFn, nil, hc, "carol"); err == nil || status != http.StatusForbidden {
+			t.Fatalf("M1 spoofed self device in /admin/devices: status=%d err=%v, want 403", status, err)
+		}
+		if deletes.Load() != 0 || uploads.Load() != 0 || len(a.PenLockMgr.PinStateSnapshot().RevocationEntries) != 0 {
+			t.Fatalf("M1 spoofed self device mutated state: deletes=%d uploads=%d revlogs=%d", deletes.Load(), uploads.Load(), len(a.PenLockMgr.PinStateSnapshot().RevocationEntries))
+		}
+	})
+
+	t.Run("M2_never_revokes_unattested_control_named_node_keys", func(t *testing.T) {
+		a, _, ownerEdPriv, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+		ownerUID := uuid.Must(uuid.NewV7()).String()
+		carolUID := uuid.Must(uuid.NewV7()).String()
+		selfNP := key.NewNode().Public()
+		selfRaw := penlock.NodePublicBytes(selfNP)
+		carolPhoneNP := key.NewNode().Public()
+		carolPhoneRaw := penlock.NodePublicBytes(carolPhoneNP)
+		// Unattested co-owner device key (no DeviceAttestation in pin).
+		unattestedCoOwnerNP := key.NewNode().Public()
+		unattestedCoOwnerRaw := penlock.NodePublicBytes(unattestedCoOwnerNP)
+
+		ownerDevAtt, _ := penlock.SignDeviceAttestation(ownerEdPriv, penlock.DeviceAttestation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			NodePubKey: selfRaw[:], MemberID: ownerUID, Handle: "alice",
+			Kind: penlock.KindPersonal, Role: penlock.RoleOwner, RoleEpoch: 1,
+			TKAHead: genHash[:], IssuedAt: now - 50, ExpiresAt: now + 3600,
+		})
+		carolPhoneAtt, _ := penlock.SignDeviceAttestation(ownerEdPriv, penlock.DeviceAttestation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			NodePubKey: carolPhoneRaw[:], MemberID: carolUID, Handle: "carol",
+			Kind: penlock.KindPersonal, Role: penlock.RoleMember, RoleEpoch: 1,
+			TKAHead: genHash[:], IssuedAt: now - 50, ExpiresAt: now + 3600,
+		})
+		_, carolPub, _ := ed25519.GenerateKey(rand.Reader)
+		carolDel, _ := penlock.SignMemberDelegation(ownerEdPriv, penlock.MemberDelegation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			MemberID: carolUID, Handle: "carol", MemberPubKey: carolPub.Public().(ed25519.PublicKey),
+			AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+			TKAHead:      genHash[:], IssuedAt: now - 50, ExpiresAt: now + 3600,
+		})
+		pin := a.PenLockMgr.PinStateSnapshot()
+		pin.DeviceAttestations["direct:"+hex.EncodeToString(selfRaw[:])] = base64.StdEncoding.EncodeToString(ownerDevAtt)
+		pin.DeviceAttestations["direct:"+hex.EncodeToString(carolPhoneRaw[:])] = base64.StdEncoding.EncodeToString(carolPhoneAtt)
+		pin.MemberDelegations[hex.EncodeToString(carolPub.Public().(ed25519.PublicKey))] = base64.StdEncoding.EncodeToString(carolDel)
+		if err := a.PenLockMgr.SetPinState(&pin); err != nil {
+			t.Fatal(err)
+		}
+
+		statusFn := func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+		}
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/admin/devices":
+				// Malicious control injects unattestedCoOwnerNP under carol alongside carolPhoneNP!
+				return jsonResp(http.StatusOK, fmt.Sprintf(`[
+					{"id":10,"member":"carol","member_uid":%q,"kind":"personal","node_key":%q,"name":"carol-phone"},
+					{"id":11,"member":"carol","member_uid":%q,"kind":"personal","node_key":%q,"name":"spoofed-coowner"}
+				]`, carolUID, carolPhoneNP.String(), carolUID, unattestedCoOwnerNP.String())), nil
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/devices/"):
+				return jsonResp(http.StatusOK, `{"ok":true}`), nil
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/device-link"):
+				return jsonResp(http.StatusCreated, fmt.Sprintf(`{"code":"aaaa-bbbb-cccc","expires_at":%d}`, now+3600)), nil
+			default:
+				return jsonResp(http.StatusOK, `{"ok":true}`), nil
+			}
+		})}
+
+		resp, status, err := a.executePenLockRelink(context.Background(), nil, statusFn, nil, hc, "carol")
+		if err != nil || status != http.StatusOK {
+			t.Fatalf("relink(carol): status=%d err=%v resp=%+v", status, err, resp)
+		}
+		_, _, revAfter, err := a.PenLockMgr.Snapshots()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !revAfter.IsNodePubKeyRevoked(carolPhoneRaw) {
+			t.Fatal("carol's locally attested phone MUST be revoked")
+		}
+		if revAfter.IsNodePubKeyRevoked(unattestedCoOwnerRaw) {
+			t.Fatal("M2 violation: unattested control-named node_key was permanently revoked!")
+		}
+	})
+
+	t.Run("M3_L1_site_attest_rejects_unverified_member_uid_and_missing_sas", func(t *testing.T) {
+		a, _, _, _, sid, _, _ := newLockedOwnerAgentFixture(t, zone, now)
+		srvNP := key.NewNode().Public()
+		srvRaw := penlock.NodePublicBytes(srvNP)
+		fqdn := "app." + zone
+		wantSAS, err := penlock.ComputeSiteSAS(zone, sid, srvRaw, fqdn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return jsonResp(http.StatusOK, `{}`), nil
+		})}
+
+		// M3: Unverified control-fabricated member_uid (not in pin) MUST fail 409!
+		forgedUID := uuid.Must(uuid.NewV7()).String()
+		if _, status, err := a.executePenLockSiteAttest(context.Background(), nil, nil, hc, PenLockSiteAttestReq{
+			FQDN:          fqdn,
+			NodePubKeyHex: hex.EncodeToString(srvRaw[:]),
+			ExpectedSAS:   wantSAS.Numeric,
+			MemberUID:     forgedUID,
+		}); err == nil || status != http.StatusConflict {
+			t.Fatalf("M3 unverified member_uid: status=%d err=%v, want 409", status, err)
+		}
+	})
+
+	t.Run("L3_status_warns_when_completed_init_journal_unacked", func(t *testing.T) {
+		a, kOwnerTL, _, _, sid, genHash, corePub := newLockedOwnerAgentFixture(t, zone, now)
+		ownerText, _ := kOwnerTL.MarshalText()
+		if err := penlockrt.SavePendingPenLockInit(a.Dir, &penlockrt.PendingPenLockInit{
+			PenZone:              zone,
+			OwnerTLPrivate:       string(ownerText),
+			DisablementSecretHex: strings.Repeat("ab", 32),
+			BootKeyHex:           strings.Repeat("cd", 32),
+			CoreNodePubKeyHex:    hex.EncodeToString(corePub[:]),
+			GenesisAUMHash:       hex.EncodeToString(genHash[:]),
+			TKAStateIDHex:        hex.EncodeToString(sid[:]),
+			Completed:            true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/pen-lock/status", nil)
+		rec := httptest.NewRecorder()
+		a.rpcPenLockStatus(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("rpcPenLockStatus = %d %s", rec.Code, rec.Body.String())
+		}
+		var dto PenLockStatusDTO
+		if err := json.Unmarshal(rec.Body.Bytes(), &dto); err != nil {
+			t.Fatal(err)
+		}
+		foundWarn := false
+		for _, w := range dto.Warnings {
+			if strings.Contains(w, "disablement secret has not been acknowledged") {
+				foundWarn = true
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("L3: expected unacked disablement secret warning in rpcPenLockStatus, got warnings=%v", dto.Warnings)
+		}
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

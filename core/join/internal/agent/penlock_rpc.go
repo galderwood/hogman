@@ -1589,6 +1589,11 @@ func (a *Agent) rpcPenLockStatus(w http.ResponseWriter, r *http.Request) {
 		if v := a.PenLockMgr.LockPinViolation(); v != nil {
 			out.Warnings = append(out.Warnings, v.Error())
 		}
+		if a.Dir != "" {
+			if pi, piErr := penlockrt.LoadPendingPenLockInit(a.Dir); piErr == nil && pi != nil && pi.Completed {
+				out.Warnings = append(out.Warnings, "Pen Lock disablement secret has not been acknowledged; re-run 'hogman lock init' to confirm backup and clear pending_penlock_init.json")
+			}
+		}
 		if out.TKAStateIDHex != "" && out.NodePubKeyHex != "" {
 			sidRaw, err1 := hex.DecodeString(out.TKAStateIDHex)
 			npRaw, err2 := hex.DecodeString(out.NodePubKeyHex)
@@ -2005,7 +2010,9 @@ func (a *Agent) executePenLockInit(
 		journal.TKAStateIDHex = latestPin.TKAStateID
 		journal.AuthorityKeyID = authKeyHex
 		journal.NodePubKeyHex = nodePubHex
-		_ = penlockrt.SavePendingPenLockInit(dir, journal)
+		if serr := penlockrt.SavePendingPenLockInit(dir, journal); serr != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("persist completed Pen Lock init journal: %w", serr)
+		}
 		RemovePenLockTamperMarker(dir)
 	}
 
@@ -2815,11 +2822,12 @@ func (a *Agent) resolveLocalSiteSigner(
 	return false, memberPriv, &verifiedDel, raw, nil
 }
 
-func (a *Agent) resolveSelfMemberIdentity(
+// resolveLocalSelfMemberIdentity extracts the local node's (memberUID, handle)
+// strictly from locally verified DeviceAttestations in pin (zero control calls).
+func (a *Agent) resolveLocalSelfMemberIdentity(
 	ctx context.Context,
 	pin *penlockrt.PinState,
 	statusFn func(context.Context) (*ipnstate.Status, error),
-	hc *http.Client,
 ) (memberUID, handle string) {
 	if statusFn != nil && pin != nil {
 		if st, err := statusFn(ctx); err == nil && st != nil && st.Self != nil && !st.Self.PublicKey.IsZero() {
@@ -2836,6 +2844,47 @@ func (a *Agent) resolveSelfMemberIdentity(
 			}
 		}
 	}
+	return "", ""
+}
+
+// lookupLocalVerifiedMemberHandle returns the locally verified handle for
+// memberUID from pin.DeviceAttestations or pin.MemberDelegations.
+func lookupLocalVerifiedMemberHandle(pin *penlockrt.PinState, memberUID string) (handle string, known bool) {
+	if pin == nil || penlock.ValidateUUIDv7(memberUID) != nil {
+		return "", false
+	}
+	for _, b64 := range pin.DeviceAttestations {
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil {
+			continue
+		}
+		att, aerr := penlock.DecodeDeviceAttestation(raw)
+		if aerr == nil && att.MemberID == memberUID {
+			return strings.ToLower(strings.TrimSpace(att.Handle)), true
+		}
+	}
+	for _, b64 := range pin.MemberDelegations {
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil {
+			continue
+		}
+		del, aerr := penlock.DecodeMemberDelegation(raw)
+		if aerr == nil && del.MemberID == memberUID {
+			return strings.ToLower(strings.TrimSpace(del.Handle)), true
+		}
+	}
+	return "", false
+}
+
+func (a *Agent) resolveSelfMemberIdentity(
+	ctx context.Context,
+	pin *penlockrt.PinState,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+) (memberUID, handle string) {
+	if uid, h := a.resolveLocalSelfMemberIdentity(ctx, pin, statusFn); uid != "" {
+		return uid, h
+	}
 	if hc != nil {
 		var me penapi.MeView
 		if _, err := penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodGet, "/me", nil, &me); err == nil && me.Member.Handle != "" {
@@ -2844,6 +2893,9 @@ func (a *Agent) resolveSelfMemberIdentity(
 			if _, merr := penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodGet, "/admin/members", nil, &members); merr == nil {
 				for _, m := range members {
 					if strings.EqualFold(m.Handle, handle) && penlock.ValidateUUIDv7(m.UID) == nil {
+						if _, cerr := crossCheckMemberIdentityAgainstLocalPin(pin, m.UID, handle); cerr != nil {
+							return "", ""
+						}
 						return m.UID, handle
 					}
 				}
@@ -3054,8 +3106,12 @@ func (a *Agent) executePenLockSiteAttest(
 		ownerOverride = false
 	}
 
-	// Headless server confirmation: verify out-of-band ComputeSiteSAS BEFORE signing (H-4).
+	// Headless server confirmation (L1 / H-4): require and verify out-of-band
+	// ComputeSiteSAS server-side whenever !req.EnsureServerDevice (matching /approve).
 	var verifiedSASDisplay string
+	if !req.EnsureServerDevice && strings.TrimSpace(req.ExpectedSAS) == "" {
+		return nil, http.StatusBadRequest, errors.New("verified Site SAS (expected_sas) is required")
+	}
 	if strings.TrimSpace(req.ExpectedSAS) != "" {
 		wantSAS, sasErr := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, nodePub, fqdn)
 		if sasErr != nil {
@@ -3101,10 +3157,14 @@ func (a *Agent) executePenLockSiteAttest(
 			if err := penlock.ValidateUUIDv7(reqUID); err != nil {
 				return nil, http.StatusBadRequest, fmt.Errorf("invalid member_uid: %v", err)
 			}
-			memberID = reqUID
-			if _, cerr := crossCheckMemberIdentityAgainstLocalPin(pin, memberID, ""); cerr != nil {
-				return nil, http.StatusConflict, cerr
+			// M3: never accept an unverified control-supplied member_uid; require
+			// that reqUID is backed by a locally verified attestation or delegation.
+			localHandle, known := lookupLocalVerifiedMemberHandle(pin, reqUID)
+			if !known {
+				return nil, http.StatusConflict, errors.New("member_uid is not backed by any locally verified attestation or delegation")
 			}
+			memberID = reqUID
+			handle = localHandle
 		} else {
 			memberID, handle = a.resolveSelfMemberIdentity(ctx, pin, statusFn, hc)
 		}
@@ -4335,6 +4395,15 @@ func (a *Agent) executePenLockRelink(
 		}
 	}
 
+	// M1: Never allow an Owner device to relink its own member (would delete and
+	// revoke the caller's own active Owner device and cut off pen administration).
+	// Check local PinState strictly (never trusting untrusted /api/me); Step 1 &
+	// Step 2 also enforce selfRaw32 guards even if self lacks a local attestation.
+	selfUID, selfHandle := a.resolveLocalSelfMemberIdentity(ctx, pin, statusFn)
+	if (selfUID != "" && memberUID == selfUID) || (selfHandle != "" && strings.EqualFold(handle, selfHandle)) {
+		return nil, http.StatusForbidden, errors.New("cannot relink your own active Owner member from this device")
+	}
+
 	// Step 1 (H-3 / Gate 8b / I-111): Re-sign surviving non-revoked servers
 	// (Layer 1 SigDirect + Layer 2 DeviceAttestation) & sites (OwnerOverride: false,
 	// site_seq+1) directly under Owner key and upload to control FIRST (zero outage).
@@ -4380,6 +4449,9 @@ func (a *Agent) executePenLockRelink(
 			continue
 		}
 		if att.Kind == penlock.KindPersonal {
+			if selfRaw32 != ([penlock.PubKeySize]byte{}) && nk == selfRaw32 {
+				return nil, http.StatusForbidden, errors.New("refusing to revoke this Owner device during relink")
+			}
 			k := hex.EncodeToString(nk[:])
 			if !seenOldNodeKeys[k] {
 				seenOldNodeKeys[k] = true
@@ -4483,14 +4555,22 @@ func (a *Agent) executePenLockRelink(
 		}
 	}
 
-	// Step 2 (H-3): Look up the member's lost personal device(s) from
+	// Step 2 (H-3 / M1 / M2): Look up the member's lost personal device(s) from
 	// GET /api/admin/devices and delete them (DELETE /api/devices/{id}) BEFORE
 	// calling POST /api/admin/members/{handle}/device-link so control does not
 	// reject with 409 ErrMemberHasPersonalDevice.
+	//
+	// Security invariants (M1 / M2):
+	//  - Refuse immediately (403) before deleting anything if any targeted device
+	//    matches selfRaw32 (this Owner device) or CoreNodePubKey.
+	//  - Never let untrusted control's /api/admin/devices list add node keys to
+	//    revTargets; ONLY node keys with a local L2 DeviceAttestation for
+	//    memberUID (collected in Step 1) may be permanently revoked.
 	var adminDevs []adminDeviceRecord
 	if _, err := penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodGet, "/admin/devices", nil, &adminDevs); err != nil {
 		return nil, http.StatusBadGateway, fmt.Errorf("list devices before relink: %v", err)
 	}
+	var deleteDeviceIDs []int64
 	for _, d := range adminDevs {
 		if d.Kind != penlock.KindPersonal {
 			continue
@@ -4500,37 +4580,37 @@ func (a *Agent) executePenLockRelink(
 		if !matchesMember {
 			continue
 		}
-		if d.ID > 0 {
-			code, derr := penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodDelete, fmt.Sprintf("/devices/%d", d.ID), nil, nil)
-			if derr != nil && code != http.StatusNotFound {
-				return nil, http.StatusBadGateway, fmt.Errorf("delete lost personal device %d before relink: %v", d.ID, derr)
+		if _, nk, ok := parseNodeKeyCandidate(d.NodeKey); ok {
+			if selfRaw32 != ([penlock.PubKeySize]byte{}) && nk == selfRaw32 {
+				return nil, http.StatusForbidden, errors.New("refusing to delete this Owner device during relink")
 			}
-		}
-		if _, nk, ok := parseNodeKeyCandidate(d.NodeKey); ok &&
-			nk != selfRaw32 &&
-			(snap.CoreNodePubKey == ([penlock.PubKeySize]byte{}) || nk != snap.CoreNodePubKey) &&
-			!rev.IsNodePubKeyRevoked(nk) {
+			if snap.CoreNodePubKey != ([penlock.PubKeySize]byte{}) && nk == snap.CoreNodePubKey {
+				return nil, http.StatusForbidden, errors.New("refusing to delete shared core node during relink")
+			}
+			// Never let untrusted control trick relink into deleting another member's verified device.
 			k := hex.EncodeToString(nk[:])
-			if !seenOldNodeKeys[k] {
-				// Never let untrusted control trick relink into revoking another member's verified device.
-				belongsToOther := false
-				for _, prefix := range []string{"direct:", "member:"} {
-					if b64, exists := pin.DeviceAttestations[prefix+k]; exists {
-						if raw, berr := base64.StdEncoding.DecodeString(b64); berr == nil {
-							if att, aerr := penlock.DecodeDeviceAttestation(raw); aerr == nil && att.MemberID != memberUID {
-								belongsToOther = true
-							}
+			belongsToOther := false
+			for _, prefix := range []string{"direct:", "member:"} {
+				if b64, exists := pin.DeviceAttestations[prefix+k]; exists {
+					if raw, berr := base64.StdEncoding.DecodeString(b64); berr == nil {
+						if att, aerr := penlock.DecodeDeviceAttestation(raw); aerr == nil && att.MemberID != memberUID {
+							belongsToOther = true
 						}
 					}
 				}
-				if !belongsToOther {
-					seenOldNodeKeys[k] = true
-					revTargets = append(revTargets, penlock.RevocationTarget{
-						TargetType: penlock.RevTargetNodePubKey,
-						PubKey:     bytes.Clone(nk[:]),
-					})
-				}
 			}
+			if belongsToOther {
+				continue
+			}
+		}
+		if d.ID > 0 {
+			deleteDeviceIDs = append(deleteDeviceIDs, d.ID)
+		}
+	}
+	for _, devID := range deleteDeviceIDs {
+		code, derr := penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodDelete, fmt.Sprintf("/devices/%d", devID), nil, nil)
+		if derr != nil && code != http.StatusNotFound {
+			return nil, http.StatusBadGateway, fmt.Errorf("delete lost personal device %d before relink: %v", devID, derr)
 		}
 	}
 

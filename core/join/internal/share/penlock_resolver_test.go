@@ -1221,6 +1221,22 @@ func TestEnsureSharePenLockFailClosedAndGenesisPin(t *testing.T) {
 		if err := ensureSharePenLockWithClient(shortCtx, dir2, "bobo.pens.example.test", lcMissing, nil, mgr2); err == nil || mgr2.IsLocked() {
 			t.Fatalf("missing core peer must fail closed: err=%v locked=%v", err, mgr2.IsLocked())
 		}
+
+		// Case C (L4): 100.64.0.1/32 peer WITHOUT tag:infra MUST fail closed!
+		untaggedCore := key.NewNode().Public()
+		untaggedSt := &ipnstate.Status{
+			Self: &ipnstate.PeerStatus{PublicKey: key.NewNode().Public()},
+			Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+				untaggedCore: {
+					PublicKey:    untaggedCore,
+					TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")},
+					AllowedIPs:   &allowedCore,
+				},
+			},
+		}
+		if _, err := ResolveShareCoreNodePubKey(untaggedSt); err == nil || !strings.Contains(err.Error(), "tag:infra") {
+			t.Fatalf("L4: 100.64.0.1 peer without tag:infra = %v, want tag:infra rejection", err)
+		}
 	})
 
 	t.Run("wipes_node_and_keeps_pending_pin_on_genesis_mismatch", func(t *testing.T) {

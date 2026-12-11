@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -88,6 +89,9 @@ func ResolveShareCoreNodePubKey(st *ipnstate.Status) ([penlock.PubKeySize]byte, 
 	}
 	if p.PrimaryRoutes != nil && p.PrimaryRoutes.Len() > 0 {
 		return zero, errors.New("penlock: core peer cannot advertise PrimaryRoutes")
+	}
+	if p.Tags == nil || !slices.Contains(p.Tags.AsSlice(), "tag:infra") {
+		return zero, errors.New("penlock: core peer must carry tag:infra")
 	}
 
 	// Ensure no duplicate peer entry claims the same PublicKey.

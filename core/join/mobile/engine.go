@@ -119,6 +119,7 @@ type activeTunnel struct {
 	bus        *eventbus.Bus
 	swappable  *SwappableTUN
 	dnsStub    *SplitDNSStub
+	sniFilter  *OutboundSNIFilter
 	netMon     *netmon.Monitor
 	eng        wgengine.Engine
 	lb         *ipnlocal.LocalBackend

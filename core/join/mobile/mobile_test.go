@@ -102,49 +102,29 @@ func TestComputeTunnelPlanRoutesOnlyInfraAndServerPeersAs32(t *testing.T) {
 	serverKey := key.NewNode().Public()
 	memberKey := key.NewNode().Public()
 
-	infraTags := views.SliceOf([]string{"tag:infra"})
-	serverTags := views.SliceOf([]string{"tag:server"})
 	st := &ipnstate.Status{
 		BackendState: "Running",
 		Self: &ipnstate.PeerStatus{
+			PublicKey: key.NewNode().Public(),
 			TailscaleIPs: []netip.Addr{
 				netip.MustParseAddr("fd7a:115c:a1e0::12"),
 				netip.MustParseAddr("100.64.0.12"),
 			},
 		},
 		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
-			infraKey: {
-				Online: true,
-				Tags:   &infraTags,
-				TailscaleIPs: []netip.Addr{
-					netip.MustParseAddr("100.64.0.1"),
-					netip.MustParseAddr("fd7a:115c:a1e0::1"),
-				},
-			},
-			serverKey: {
-				Online: true,
-				Tags:   &serverTags,
-				TailscaleIPs: []netip.Addr{
-					netip.MustParseAddr("100.64.0.9"),
-					netip.MustParseAddr("fd7a:115c:a1e0::9"),
-				},
-			},
-			memberKey: {
-				Online: true,
-				// Personal member peer (no infra/server tag): must NOT be routed or allowed!
-				TailscaleIPs: []netip.Addr{
-					netip.MustParseAddr("100.64.0.77"),
-				},
-			},
+			infraKey:  makeVerifiedPeerStatus(infraKey, "100.64.0.1", "fd7a:115c:a1e0::1", "tag:infra"),
+			serverKey: makeVerifiedPeerStatus(serverKey, "100.64.0.9", "fd7a:115c:a1e0::9", "tag:server"),
+			// Personal member peer (no infra/server tag): must NOT be routed or allowed!
+			memberKey: makeVerifiedPeerStatus(memberKey, "100.64.0.77", ""),
 		},
 	}
 
-	selfIP, penDNS, routes, allowed := ComputeTunnelPlan(st, "100.64.0.1")
-	if selfIP != netip.MustParseAddr("100.64.0.12") {
-		t.Fatalf("selfIP = %v, want 100.64.0.12", selfIP)
+	plan := ComputeTunnelPlan(st, "100.64.0.1")
+	if plan.SelfIPv4 != netip.MustParseAddr("100.64.0.12") {
+		t.Fatalf("selfIP = %v, want 100.64.0.12", plan.SelfIPv4)
 	}
-	if penDNS != netip.MustParseAddr("100.64.0.1") {
-		t.Fatalf("penDNS = %v, want 100.64.0.1", penDNS)
+	if plan.PenDNS != netip.MustParseAddr("100.64.0.1") {
+		t.Fatalf("penDNS = %v, want 100.64.0.1", plan.PenDNS)
 	}
 
 	wantRoutes := []string{
@@ -152,14 +132,14 @@ func TestComputeTunnelPlanRoutesOnlyInfraAndServerPeersAs32(t *testing.T) {
 		"100.64.0.9/32",
 		"100.100.100.100/32",
 	}
-	if !slices.Equal(routes, wantRoutes) {
-		t.Fatalf("routes = %v, want %v", routes, wantRoutes)
+	if !slices.Equal(plan.PeerRoutes, wantRoutes) {
+		t.Fatalf("routes = %v, want %v", plan.PeerRoutes, wantRoutes)
 	}
-	if allowed[netip.MustParseAddr("100.64.0.77")] {
-		t.Fatalf("member peer IP must not be in allowed DNS set")
+	if _, ok := plan.VerifiedPeers[netip.MustParseAddr("100.64.0.77")]; ok {
+		t.Fatalf("member peer IP must not be in verified peer set")
 	}
-	if !allowed[netip.MustParseAddr("100.64.0.1")] || !allowed[netip.MustParseAddr("100.64.0.9")] {
-		t.Fatalf("expected infra and server peers in allowed set: %v", allowed)
+	if plan.VerifiedPeers[netip.MustParseAddr("100.64.0.1")] != infraKey || plan.VerifiedPeers[netip.MustParseAddr("100.64.0.9")] != serverKey {
+		t.Fatalf("expected infra and server peers in verified set: %v", plan.VerifiedPeers)
 	}
 }
 
@@ -313,56 +293,43 @@ func TestSelfDeleteOverTunnelFailsClosedWithoutConfirmedRoutesOrTUN(t *testing.T
 
 func TestComputeTunnelPlanEnforces10064CGNATRange(t *testing.T) {
 	infraKey := key.NewNode().Public()
-	serverKey := key.NewNode().Public()
-	infraTags := views.SliceOf([]string{"tag:infra"})
-	serverTags := views.SliceOf([]string{"tag:server"})
+	serverGoodKey := key.NewNode().Public()
+	serverBadPublicKey := key.NewNode().Public()
+	serverBadOutsideKey := key.NewNode().Public()
 
-	// 1. Public/LAN peer IPs and non-CGNAT configured DNS must never enter routes or allowed set.
+	// 1. Public/LAN peer IPs and non-CGNAT configured DNS must never enter routes or verified set.
 	st := &ipnstate.Status{
 		BackendState: "Running",
 		Self: &ipnstate.PeerStatus{
+			PublicKey:    key.NewNode().Public(),
 			TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.12")},
 		},
 		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
-			infraKey: {
-				Online: true,
-				Tags:   &infraTags,
-				TailscaleIPs: []netip.Addr{
-					netip.MustParseAddr("8.8.8.8"),
-					netip.MustParseAddr("100.64.0.1"),
-				},
-			},
-			serverKey: {
-				Online: true,
-				Tags:   &serverTags,
-				TailscaleIPs: []netip.Addr{
-					netip.MustParseAddr("1.1.1.1"),
-					netip.MustParseAddr("192.168.1.50"),
-					netip.MustParseAddr("100.127.255.254"),
-					netip.MustParseAddr("100.128.0.1"), // just outside 100.64.0.0/10
-				},
-			},
+			infraKey:            makeVerifiedPeerStatus(infraKey, "100.64.0.1", "", "tag:infra"),
+			serverGoodKey:       makeVerifiedPeerStatus(serverGoodKey, "100.127.255.254", "", "tag:server"),
+			serverBadPublicKey:  makeVerifiedPeerStatus(serverBadPublicKey, "1.1.1.1", "", "tag:server"),
+			serverBadOutsideKey: makeVerifiedPeerStatus(serverBadOutsideKey, "100.128.0.1", "", "tag:server"),
 		},
 	}
 
-	selfIP, penDNS, routes, allowed := ComputeTunnelPlan(st, "8.8.8.8")
-	if selfIP != netip.MustParseAddr("100.64.0.12") {
-		t.Fatalf("selfIP = %v, want 100.64.0.12", selfIP)
+	plan := ComputeTunnelPlan(st, "8.8.8.8")
+	if plan.SelfIPv4 != netip.MustParseAddr("100.64.0.12") {
+		t.Fatalf("selfIP = %v, want 100.64.0.12", plan.SelfIPv4)
 	}
-	if penDNS.IsValid() {
-		t.Fatalf("non-CGNAT configuredDNS 8.8.8.8 must be rejected, got %v", penDNS)
+	if plan.PenDNS.IsValid() {
+		t.Fatalf("non-CGNAT configuredDNS 8.8.8.8 must be rejected, got %v", plan.PenDNS)
 	}
 	wantRoutes := []string{
 		"100.64.0.1/32",
 		"100.100.100.100/32",
 		"100.127.255.254/32",
 	}
-	if !slices.Equal(routes, wantRoutes) {
-		t.Fatalf("routes = %v, want %v", routes, wantRoutes)
+	if !slices.Equal(plan.PeerRoutes, wantRoutes) {
+		t.Fatalf("routes = %v, want %v", plan.PeerRoutes, wantRoutes)
 	}
 	for _, bad := range []string{"8.8.8.8", "1.1.1.1", "192.168.1.50", "100.128.0.1"} {
-		if allowed[netip.MustParseAddr(bad)] {
-			t.Fatalf("non-CGNAT IP %s must not enter allowed DNS set", bad)
+		if _, ok := plan.VerifiedPeers[netip.MustParseAddr(bad)]; ok {
+			t.Fatalf("non-CGNAT IP %s must not enter verified peer set", bad)
 		}
 	}
 
@@ -370,14 +337,14 @@ func TestComputeTunnelPlanEnforces10064CGNATRange(t *testing.T) {
 	stBadSelf := &ipnstate.Status{
 		BackendState: "Running",
 		Self: &ipnstate.PeerStatus{
+			PublicKey:    key.NewNode().Public(),
 			TailscaleIPs: []netip.Addr{netip.MustParseAddr("8.8.4.4")},
 		},
 		Peer: st.Peer,
 	}
-	badSelf, badDNS, badRoutes, badAllowed := ComputeTunnelPlan(stBadSelf, "100.64.0.1")
-	if badSelf.IsValid() || badDNS.IsValid() || len(badRoutes) != 0 || len(badAllowed) != 0 {
-		t.Fatalf("expected empty plan for non-CGNAT self IP, got self=%v dns=%v routes=%v allowed=%v",
-			badSelf, badDNS, badRoutes, badAllowed)
+	badPlan := ComputeTunnelPlan(stBadSelf, "100.64.0.1")
+	if badPlan.SelfIPv4.IsValid() || badPlan.PenDNS.IsValid() || len(badPlan.PeerRoutes) != 0 || len(badPlan.VerifiedPeers) != 0 {
+		t.Fatalf("expected empty plan for non-CGNAT self IP, got %+v", badPlan)
 	}
 }
 

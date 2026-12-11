@@ -1,0 +1,677 @@
+package mobile
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+
+	"tailscale.com/net/packet"
+	"tailscale.com/net/tstun"
+	"tailscale.com/types/ipproto"
+	"tailscale.com/types/key"
+	"tailscale.com/util/eventbus"
+	"tailscale.com/util/usermetric"
+	"tailscale.com/wgengine/filter"
+
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
+)
+
+func assertValidInboundRSTAck(t *testing.T, raw []byte, wantClientIP netip.Addr, wantClientPort uint16, wantServerIP netip.Addr, wantServerPort uint16, wantSeq, wantAck uint32) {
+	t.Helper()
+	if len(raw) != 40 {
+		t.Fatalf("RST|ACK len = %d, want 40", len(raw))
+	}
+	if raw[0] != 0x45 || raw[9] != byte(ipproto.TCP) {
+		t.Fatalf("invalid IPv4 header ver/ihl=%#x proto=%d", raw[0], raw[9])
+	}
+	if binary.BigEndian.Uint16(raw[2:4]) != 40 {
+		t.Fatalf("IPv4 total len = %d, want 40", binary.BigEndian.Uint16(raw[2:4]))
+	}
+	// Verifying ones-complement checksum over complete IPv4 header must yield 0.
+	if csum := ipChecksum(raw[:20]); csum != 0 {
+		t.Fatalf("IPv4 header checksum invalid (residual %#04x != 0)", csum)
+	}
+	var src4, dst4 [4]byte
+	copy(src4[:], raw[12:16])
+	copy(dst4[:], raw[16:20])
+	if netip.AddrFrom4(src4) != wantServerIP || netip.AddrFrom4(dst4) != wantClientIP {
+		t.Fatalf("RST IPs = %v -> %v, want %v -> %v", netip.AddrFrom4(src4), netip.AddrFrom4(dst4), wantServerIP, wantClientIP)
+	}
+	// Verifying TCP pseudo-header + TCP header checksum must yield 0.
+	if tcsum := tcp4Checksum(src4, dst4, raw[20:40]); tcsum != 0 {
+		t.Fatalf("TCP checksum invalid (residual %#04x != 0)", tcsum)
+	}
+	gotSrcPort := binary.BigEndian.Uint16(raw[20:22])
+	gotDstPort := binary.BigEndian.Uint16(raw[22:24])
+	if gotSrcPort != wantServerPort || gotDstPort != wantClientPort {
+		t.Fatalf("RST ports = %d -> %d, want %d -> %d", gotSrcPort, gotDstPort, wantServerPort, wantClientPort)
+	}
+	gotSeq := binary.BigEndian.Uint32(raw[24:28])
+	gotAck := binary.BigEndian.Uint32(raw[28:32])
+	if gotSeq != wantSeq || gotAck != wantAck {
+		t.Fatalf("RST seq/ack = (%d, %d), want (%d, %d)", gotSeq, gotAck, wantSeq, wantAck)
+	}
+	gotFlags := packet.TCPFlag(raw[33])
+	if gotFlags != (packet.TCPRst | packet.TCPAck) {
+		t.Fatalf("RST flags = %#x, want RST|ACK (%#x)", gotFlags, packet.TCPRst|packet.TCPAck)
+	}
+}
+
+func TestOutboundSNIFilterUnlockedPassThrough(t *testing.T) {
+	t.Parallel()
+	f := NewOutboundSNIFilter("bobo.pens.example.com")
+	srcIP := netip.MustParseAddr("100.64.0.12")
+	dstIP := netip.MustParseAddr("100.64.0.9")
+
+	// TCP plaintext on :443, UDP :443, and arbitrary port :8080 all pass when unlocked.
+	for _, pkt := range [][]byte{
+		buildTestTCP4Packet(srcIP, 40001, dstIP, 443, 100, 1, packet.TCPAck, []byte("GET / HTTP/1.1\r\n\r\n")),
+		buildTestTCP4Packet(srcIP, 40002, dstIP, 8080, 100, 1, packet.TCPSyn, nil),
+		packet.Generate(packet.UDP4Header{
+			IP4Header: packet.IP4Header{IPProto: ipproto.UDP, Src: srcIP, Dst: dstIP},
+			SrcPort:   50000,
+			DstPort:   443,
+		}, []byte("quic-initial")),
+	} {
+		if resp := f.HandleOutboundPacket(parseTestPacket(pkt), nil, nil); resp != filter.Accept {
+			t.Fatalf("unlocked HandleOutboundPacket = %v, want Accept", resp)
+		}
+	}
+}
+
+func TestOutboundSNIFilterSingleAndMultiSegmentPQFIFOFlush(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx := newTestPenLockFixture(t, zone)
+
+	clientIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	aliceIP := netip.MustParseAddr("100.64.0.9")
+	aliceNode := key.NewNode().Public()
+	fx.addDirectServerSite(t, "photos."+zone, testMemberAlice, "alice", aliceNode, 1, false)
+
+	f := NewOutboundSNIFilter(zone)
+	f.nowFn = func() time.Time { return fx.now }
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx.coreNode,
+		aliceIP: aliceNode,
+	})
+	f.SetLockState(fx.mgr, true, false, fx.corePub)
+
+	// 1. Single-segment ClientHello -> direct filter.Accept (zero injectOutbound).
+	var outPkts, inPkts [][]byte
+	injectOut := func(b []byte) bool { outPkts = append(outPkts, append([]byte(nil), b...)); return true }
+	injectIn := func(b []byte) bool { inPkts = append(inPkts, append([]byte(nil), b...)); return true }
+
+	syn := buildTestTCP4Packet(clientIP, 51001, aliceIP, 443, 1000, 0, packet.TCPSyn, nil)
+	if resp := f.HandleOutboundPacket(parseTestPacket(syn), injectOut, injectIn); resp != filter.Accept {
+		t.Fatalf("single-seg SYN = %v, want Accept", resp)
+	}
+	ack := buildTestTCP4Packet(clientIP, 51001, aliceIP, 443, 1001, 5000, packet.TCPAck, nil)
+	if resp := f.HandleOutboundPacket(parseTestPacket(ack), injectOut, injectIn); resp != filter.Accept {
+		t.Fatalf("single-seg bare ACK = %v, want Accept", resp)
+	}
+	hello1 := buildSyntheticClientHello("photos."+zone, 0)
+	chPkt := buildTestTCP4Packet(clientIP, 51001, aliceIP, 443, 1001, 5000, packet.TCPAck|packet.TCPPsh, hello1)
+	if resp := f.HandleOutboundPacket(parseTestPacket(chPkt), injectOut, injectIn); resp != filter.Accept {
+		t.Fatalf("single-seg ClientHello = %v, want Accept", resp)
+	}
+	if len(outPkts) != 0 || len(inPkts) != 0 {
+		t.Fatalf("single-seg unexpected injections: out=%d in=%d", len(outPkts), len(inPkts))
+	}
+	// Follow-up application data passes directly.
+	appData := buildTestTCP4Packet(clientIP, 51001, aliceIP, 443, 1001+uint32(len(hello1)), 5000, packet.TCPAck|packet.TCPPsh, []byte("tls-app-data"))
+	if resp := f.HandleOutboundPacket(parseTestPacket(appData), injectOut, injectIn); resp != filter.Accept {
+		t.Fatalf("post-verify app data = %v, want Accept", resp)
+	}
+
+	// 2. 2-segment & 3-segment PQ-sized (~1800-byte) ClientHello -> strict FIFO flush via injectOutbound.
+	for _, tc := range []struct {
+		name     string
+		port     uint16
+		segments int
+	}{
+		{name: "pq_2_segments", port: 51002, segments: 2},
+		{name: "pq_3_segments", port: 51003, segments: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outPkts = nil
+			inPkts = nil
+
+			pqHello := buildSyntheticClientHello("photos."+zone, 1740)
+			if len(pqHello) < 1800 {
+				t.Fatalf("pqHello len = %d, want >= 1800", len(pqHello))
+			}
+
+			synPkt := buildTestTCP4Packet(clientIP, tc.port, aliceIP, 443, 2000, 0, packet.TCPSyn, nil)
+			if resp := f.HandleOutboundPacket(parseTestPacket(synPkt), injectOut, injectIn); resp != filter.Accept {
+				t.Fatalf("SYN = %v, want Accept", resp)
+			}
+
+			chunkSize := len(pqHello) / tc.segments
+			var sentPkts [][]byte
+			seq := uint32(2001)
+			for i := 0; i < tc.segments; i++ {
+				start := i * chunkSize
+				end := start + chunkSize
+				if i == tc.segments-1 {
+					end = len(pqHello)
+				}
+				seg := buildTestTCP4Packet(clientIP, tc.port, aliceIP, 443, seq, 7000, packet.TCPAck|packet.TCPPsh, pqHello[start:end])
+				sentPkts = append(sentPkts, seg)
+				resp := f.HandleOutboundPacket(parseTestPacket(seg), injectOut, injectIn)
+				if resp != filter.DropSilently {
+					t.Fatalf("segment %d/%d returned %v, want DropSilently", i+1, tc.segments, resp)
+				}
+				if i < tc.segments-1 && len(outPkts) != 0 {
+					t.Fatalf("segment %d/%d leaked %d packets before ClientHello completed", i+1, tc.segments, len(outPkts))
+				}
+				seq += uint32(end - start)
+			}
+
+			if len(inPkts) != 0 {
+				t.Fatalf("unexpected inbound RSTs on valid PQ handshake: %d", len(inPkts))
+			}
+			if len(outPkts) != tc.segments {
+				t.Fatalf("flushed packet count = %d, want %d", len(outPkts), tc.segments)
+			}
+			for i := range sentPkts {
+				if !bytes.Equal(outPkts[i], sentPkts[i]) {
+					t.Fatalf("FIFO flush mismatch at index %d", i)
+				}
+			}
+
+			// Next verified segment flows normally via Accept.
+			nextData := buildTestTCP4Packet(clientIP, tc.port, aliceIP, 443, seq, 7000, packet.TCPAck|packet.TCPPsh, []byte("post-pq-data"))
+			if resp := f.HandleOutboundPacket(parseTestPacket(nextData), injectOut, injectIn); resp != filter.Accept {
+				t.Fatalf("post-PQ verified data = %v, want Accept", resp)
+			}
+		})
+	}
+}
+
+func TestOutboundSNIFilterCoreIsolationMalloryAndRejectionsWithValidRST(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx := newTestPenLockFixture(t, zone)
+
+	clientIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	aliceIP := netip.MustParseAddr("100.64.0.9")
+	malloryIP := netip.MustParseAddr("100.64.0.10")
+	tombIP := netip.MustParseAddr("100.64.0.11")
+	revokedIP := netip.MustParseAddr("100.64.0.13")
+
+	aliceNode := key.NewNode().Public()
+	malloryNode := key.NewNode().Public()
+	tombNode := key.NewNode().Public()
+	revokedNode := key.NewNode().Public()
+
+	fx.addDirectServerSite(t, "photos."+zone, testMemberAlice, "alice", aliceNode, 1, false)
+	fx.addDelegatedMemberSite(t, "app.mallory."+zone, testMemberMallory, "mallory", malloryNode, 1)
+	fx.addDirectServerSite(t, "gone."+zone, testMemberTomb, "tomb", tombNode, 2, true)
+	fx.addDirectServerSite(t, "revoked."+zone, testMemberRevoked, "rev", revokedNode, 1, false)
+	fx.addSiteRevocation(t, 1, nil, "revoked."+zone)
+
+	f := NewOutboundSNIFilter(zone)
+	f.nowFn = func() time.Time { return fx.now }
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:    fx.coreNode,
+		aliceIP:   aliceNode,
+		malloryIP: malloryNode,
+		tombIP:    tombNode,
+		revokedIP: revokedNode,
+	})
+	f.SetLockState(fx.mgr, true, false, fx.corePub)
+
+	runHandshake := func(port uint16, dstIP netip.Addr, payload []byte) (filter.Response, [][]byte) {
+		var inPkts [][]byte
+		injectIn := func(b []byte) bool { inPkts = append(inPkts, append([]byte(nil), b...)); return true }
+		syn := buildTestTCP4Packet(clientIP, port, dstIP, 443, 500, 0, packet.TCPSyn, nil)
+		if resp := f.HandleOutboundPacket(parseTestPacket(syn), nil, injectIn); resp != filter.Accept {
+			t.Fatalf("port %d dst %v SYN = %v, want Accept", port, dstIP, resp)
+		}
+		data := buildTestTCP4Packet(clientIP, port, dstIP, 443, 501, 9001, packet.TCPAck|packet.TCPPsh, payload)
+		resp := f.HandleOutboundPacket(parseTestPacket(data), nil, injectIn)
+		return resp, inPkts
+	}
+
+	// 1. home.<zone> allowed ONLY to 100.64.0.1 + coreNodePub.
+	if resp, rsts := runHandshake(52001, coreIP, buildSyntheticClientHello("home."+zone, 0)); resp != filter.Accept || len(rsts) != 0 {
+		t.Fatalf("home.<zone> -> core = (%v, rsts=%d), want Accept + 0 RST", resp, len(rsts))
+	}
+
+	// 2. Valid delegated member site app.mallory.<zone> allowed to Mallory's attested peer.
+	if resp, rsts := runHandshake(52002, malloryIP, buildSyntheticClientHello("app.mallory."+zone, 0)); resp != filter.Accept || len(rsts) != 0 {
+		t.Fatalf("app.mallory.<zone> -> mallory = (%v, rsts=%d), want Accept + 0 RST", resp, len(rsts))
+	}
+
+	// 3. Every invalid SNI / destination combination must drop AND inject a valid IPv4/TCP RST|ACK.
+	rejectCases := []struct {
+		name    string
+		port    uint16
+		dst     netip.Addr
+		payload []byte
+	}{
+		{name: "home_to_non_core", port: 52010, dst: malloryIP, payload: buildSyntheticClientHello("home."+zone, 0)},
+		{name: "site_to_core", port: 52011, dst: coreIP, payload: buildSyntheticClientHello("photos."+zone, 0)},
+		{name: "alice_site_to_mallory", port: 52012, dst: malloryIP, payload: buildSyntheticClientHello("photos."+zone, 0)},
+		{name: "mallory_site_to_alice", port: 52013, dst: aliceIP, payload: buildSyntheticClientHello("app.mallory."+zone, 0)},
+		{name: "plaintext_http_on_443", port: 52014, dst: aliceIP, payload: []byte("GET / HTTP/1.1\r\nHost: photos." + zone + "\r\n\r\n")},
+		{name: "raw_ip_sni", port: 52015, dst: aliceIP, payload: buildSyntheticClientHello("100.64.0.9", 0)},
+		{name: "missing_sni", port: 52016, dst: aliceIP, payload: buildSyntheticClientHello("", 0)},
+		{name: "nodes_subdomain", port: 52017, dst: aliceIP, payload: buildSyntheticClientHello("alice.nodes."+zone, 0)},
+		{name: "bare_zone", port: 52018, dst: coreIP, payload: buildSyntheticClientHello(zone, 0)},
+		{name: "external_sni", port: 52019, dst: aliceIP, payload: buildSyntheticClientHello("example.com", 0)},
+		{name: "tombstone_unshared", port: 52020, dst: tombIP, payload: buildSyntheticClientHello("gone."+zone, 0)},
+		{name: "revoked_site", port: 52021, dst: revokedIP, payload: buildSyntheticClientHello("revoked."+zone, 0)},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, rsts := runHandshake(tc.port, tc.dst, tc.payload)
+			if resp != filter.DropSilently {
+				t.Fatalf("%s: resp = %v, want DropSilently", tc.name, resp)
+			}
+			if len(rsts) != 1 {
+				t.Fatalf("%s: inbound RST count = %d, want 1", tc.name, len(rsts))
+			}
+			assertValidInboundRSTAck(t, rsts[0], clientIP, tc.port, tc.dst, 443, 9001, 501+uint32(len(tc.payload)))
+		})
+	}
+
+	// 4. Non-contiguous TCP sequence in pending flow triggers drop + RST|ACK.
+	t.Run("non_contiguous_seq_rejected", func(t *testing.T) {
+		var rsts [][]byte
+		injectIn := func(b []byte) bool { rsts = append(rsts, append([]byte(nil), b...)); return true }
+		syn := buildTestTCP4Packet(clientIP, 52030, aliceIP, 443, 100, 0, packet.TCPSyn, nil)
+		if f.HandleOutboundPacket(parseTestPacket(syn), nil, injectIn) != filter.Accept {
+			t.Fatal("SYN failed")
+		}
+		badSeq := buildTestTCP4Packet(clientIP, 52030, aliceIP, 443, 150, 888, packet.TCPAck, buildSyntheticClientHello("photos."+zone, 0))
+		if f.HandleOutboundPacket(parseTestPacket(badSeq), nil, injectIn) != filter.DropSilently || len(rsts) != 1 {
+			t.Fatalf("non-contiguous seq should drop + RST (rsts=%d)", len(rsts))
+		}
+		assertValidInboundRSTAck(t, rsts[0], clientIP, 52030, aliceIP, 443, 888, 150+uint32(len(buildSyntheticClientHello("photos."+zone, 0))))
+	})
+
+	// 5. > 16 queued packets in pending flow triggers drop + RST|ACK.
+	t.Run("too_many_queued_segments_rejected", func(t *testing.T) {
+		var rsts [][]byte
+		injectIn := func(b []byte) bool { rsts = append(rsts, append([]byte(nil), b...)); return true }
+		syn := buildTestTCP4Packet(clientIP, 52031, aliceIP, 443, 100, 0, packet.TCPSyn, nil)
+		if f.HandleOutboundPacket(parseTestPacket(syn), nil, injectIn) != filter.Accept {
+			t.Fatal("SYN failed")
+		}
+		hello := buildSyntheticClientHello("photos."+zone, 0)
+		seq := uint32(101)
+		for i := 0; i < maxPendingQueuedPackets; i++ {
+			seg := buildTestTCP4Packet(clientIP, 52031, aliceIP, 443, seq, 777, packet.TCPAck, hello[i:i+1])
+			if f.HandleOutboundPacket(parseTestPacket(seg), nil, injectIn) != filter.DropSilently {
+				t.Fatalf("1-byte seg %d should buffer", i)
+			}
+			seq++
+		}
+		if len(rsts) != 0 {
+			t.Fatalf("unexpected early RST after %d buffered segments", maxPendingQueuedPackets)
+		}
+		seg17 := buildTestTCP4Packet(clientIP, 52031, aliceIP, 443, seq, 777, packet.TCPAck, hello[maxPendingQueuedPackets:])
+		if f.HandleOutboundPacket(parseTestPacket(seg17), nil, injectIn) != filter.DropSilently || len(rsts) != 1 {
+			t.Fatalf("17th segment must reject + RST (rsts=%d)", len(rsts))
+		}
+	})
+
+	// 6. Pending flow idle timeout (> 5s) drops + injects RST|ACK.
+	t.Run("pending_idle_timeout_rejected", func(t *testing.T) {
+		var rsts [][]byte
+		injectIn := func(b []byte) bool { rsts = append(rsts, append([]byte(nil), b...)); return true }
+		curTime := fx.now
+		f.nowFn = func() time.Time { return curTime }
+		defer func() { f.nowFn = func() time.Time { return fx.now } }()
+
+		syn := buildTestTCP4Packet(clientIP, 52035, aliceIP, 443, 100, 0, packet.TCPSyn, nil)
+		if f.HandleOutboundPacket(parseTestPacket(syn), nil, injectIn) != filter.Accept {
+			t.Fatal("SYN failed")
+		}
+		curTime = curTime.Add(pendingFlowIdleTimeout + time.Second)
+		ch := buildTestTCP4Packet(clientIP, 52035, aliceIP, 443, 101, 777, packet.TCPAck, buildSyntheticClientHello("photos."+zone, 0))
+		if f.HandleOutboundPacket(parseTestPacket(ch), nil, injectIn) != filter.DropSilently || len(rsts) != 1 {
+			t.Fatalf("expired pending flow must reject + RST (rsts=%d)", len(rsts))
+		}
+	})
+
+	// 7. Oversized ClientHello (> 16 KiB) drops + injects RST|ACK.
+	t.Run("oversized_client_hello_rejected", func(t *testing.T) {
+		var rsts [][]byte
+		injectIn := func(b []byte) bool { rsts = append(rsts, append([]byte(nil), b...)); return true }
+		syn := buildTestTCP4Packet(clientIP, 52036, aliceIP, 443, 100, 0, packet.TCPSyn, nil)
+		if f.HandleOutboundPacket(parseTestPacket(syn), nil, injectIn) != filter.Accept {
+			t.Fatal("SYN failed")
+		}
+		// Craft a TLS handshake record header claiming > 16 KiB.
+		oversized := make([]byte, 1200)
+		oversized[0] = 0x16
+		oversized[1] = 0x03
+		oversized[2] = 0x01
+		binary.BigEndian.PutUint16(oversized[3:5], 16384)
+		oversized[5] = 0x01
+		oversized[6] = 0x00
+		oversized[7] = 0x40 // 16384 handshake body -> 4+16384 > MaxClientHelloBytes-5
+		oversized[8] = 0x00
+		ch := buildTestTCP4Packet(clientIP, 52036, aliceIP, 443, 101, 777, packet.TCPAck, oversized)
+		if f.HandleOutboundPacket(parseTestPacket(ch), nil, injectIn) != filter.DropSilently || len(rsts) != 1 {
+			t.Fatalf("oversized ClientHello must reject + RST (rsts=%d)", len(rsts))
+		}
+	})
+
+	// 8. Bare FIN removes a verified flow so subsequent data segments without a new SYN are rejected + RST.
+	t.Run("fin_closes_verified_flow", func(t *testing.T) {
+		var rsts [][]byte
+		injectIn := func(b []byte) bool { rsts = append(rsts, append([]byte(nil), b...)); return true }
+		hello := buildSyntheticClientHello("photos."+zone, 0)
+		syn := buildTestTCP4Packet(clientIP, 52037, aliceIP, 443, 100, 0, packet.TCPSyn, nil)
+		ch := buildTestTCP4Packet(clientIP, 52037, aliceIP, 443, 101, 500, packet.TCPAck, hello)
+		fin := buildTestTCP4Packet(clientIP, 52037, aliceIP, 443, 101+uint32(len(hello)), 500, packet.TCPFin|packet.TCPAck, nil)
+		afterFin := buildTestTCP4Packet(clientIP, 52037, aliceIP, 443, 102+uint32(len(hello)), 500, packet.TCPAck, []byte("late-data"))
+		if f.HandleOutboundPacket(parseTestPacket(syn), nil, injectIn) != filter.Accept ||
+			f.HandleOutboundPacket(parseTestPacket(ch), nil, injectIn) != filter.Accept ||
+			f.HandleOutboundPacket(parseTestPacket(fin), nil, injectIn) != filter.Accept {
+			t.Fatal("SYN/ClientHello/FIN sequence should be accepted")
+		}
+		if f.HandleOutboundPacket(parseTestPacket(afterFin), nil, injectIn) != filter.DropSilently || len(rsts) != 1 {
+			t.Fatalf("data after FIN must be rejected + RST (rsts=%d)", len(rsts))
+		}
+	})
+
+	// 9. gatePending allows ONLY home.<zone> to core and rejects all other peers/SNIs.
+	t.Run("gate_pending_core_home_only", func(t *testing.T) {
+		f.SetLockState(fx.mgr, true, true, fx.corePub)
+		defer f.SetLockState(fx.mgr, true, false, fx.corePub)
+
+		// SYN to Alice during gatePending is dropped immediately.
+		synAlice := buildTestTCP4Packet(clientIP, 52040, aliceIP, 443, 100, 0, packet.TCPSyn, nil)
+		if f.HandleOutboundPacket(parseTestPacket(synAlice), nil, nil) != filter.DropSilently {
+			t.Fatal("gatePending must block SYN to non-core peer")
+		}
+		// home.<zone> to core is allowed during gatePending.
+		if resp, rsts := runHandshake(52041, coreIP, buildSyntheticClientHello("home."+zone, 0)); resp != filter.Accept || len(rsts) != 0 {
+			t.Fatalf("gatePending home.<zone> -> core = (%v, rsts=%d), want Accept", resp, len(rsts))
+		}
+		// Non-home SNI to core during gatePending is rejected + RST.
+		if resp, rsts := runHandshake(52042, coreIP, buildSyntheticClientHello("photos."+zone, 0)); resp != filter.DropSilently || len(rsts) != 1 {
+			t.Fatalf("gatePending non-home -> core = (%v, rsts=%d), want Drop+RST", resp, len(rsts))
+		}
+	})
+}
+
+func TestOutboundSNIFilterMidConnectionIPSwapTOCTOUAndPinViolation(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx := newTestPenLockFixture(t, zone)
+
+	clientIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	aliceIP := netip.MustParseAddr("100.64.0.9")
+	aliceNode := key.NewNode().Public()
+	attackerNode := key.NewNode().Public()
+
+	fx.addDirectServerSite(t, "photos."+zone, testMemberAlice, "alice", aliceNode, 1, false)
+
+	f := NewOutboundSNIFilter(zone)
+	f.nowFn = func() time.Time { return fx.now }
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx.coreNode,
+		aliceIP: aliceNode,
+	})
+	f.SetLockState(fx.mgr, true, false, fx.corePub)
+
+	var rsts [][]byte
+	injectIn := func(b []byte) bool { rsts = append(rsts, append([]byte(nil), b...)); return true }
+
+	// Establish verified TLS flow to Alice.
+	syn := buildTestTCP4Packet(clientIP, 53001, aliceIP, 443, 1000, 0, packet.TCPSyn, nil)
+	hello := buildSyntheticClientHello("photos."+zone, 0)
+	ch := buildTestTCP4Packet(clientIP, 53001, aliceIP, 443, 1001, 4000, packet.TCPAck|packet.TCPPsh, hello)
+	if f.HandleOutboundPacket(parseTestPacket(syn), nil, injectIn) != filter.Accept {
+		t.Fatal("SYN rejected")
+	}
+	if f.HandleOutboundPacket(parseTestPacket(ch), nil, injectIn) != filter.Accept {
+		t.Fatal("ClientHello rejected")
+	}
+
+	// Compromised control swaps 100.64.0.9 to attackerNode mid-connection!
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx.coreNode,
+		aliceIP: attackerNode,
+	})
+	postSwap := buildTestTCP4Packet(clientIP, 53001, aliceIP, 443, 1001+uint32(len(hello)), 4000, packet.TCPAck|packet.TCPPsh, []byte("secret-cookie"))
+	if resp := f.HandleOutboundPacket(parseTestPacket(postSwap), nil, injectIn); resp != filter.DropSilently {
+		t.Fatalf("post-swap data = %v, want DropSilently", resp)
+	}
+	if len(rsts) != 1 {
+		t.Fatalf("post-swap inbound RST count = %d, want 1", len(rsts))
+	}
+	assertValidInboundRSTAck(t, rsts[0], clientIP, 53001, aliceIP, 443, 4000, 1001+uint32(len(hello))+uint32(len("secret-cookie")))
+
+	// Restore Alice, establish a second verified flow, then latch LockPinViolation -> must drop + RST.
+	rsts = nil
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx.coreNode,
+		aliceIP: aliceNode,
+	})
+	syn2 := buildTestTCP4Packet(clientIP, 53002, aliceIP, 443, 2000, 0, packet.TCPSyn, nil)
+	ch2 := buildTestTCP4Packet(clientIP, 53002, aliceIP, 443, 2001, 5000, packet.TCPAck|packet.TCPPsh, hello)
+	if f.HandleOutboundPacket(parseTestPacket(syn2), nil, injectIn) != filter.Accept ||
+		f.HandleOutboundPacket(parseTestPacket(ch2), nil, injectIn) != filter.Accept {
+		t.Fatal("second flow setup failed")
+	}
+	_ = fx.mgr.CheckLockPin(context.Background(), nil, nil)
+	postPin := buildTestTCP4Packet(clientIP, 53002, aliceIP, 443, 2001+uint32(len(hello)), 5000, packet.TCPAck|packet.TCPPsh, []byte("after-pin-violation"))
+	if resp := f.HandleOutboundPacket(parseTestPacket(postPin), nil, injectIn); resp != filter.DropSilently || len(rsts) != 1 {
+		t.Fatalf("post-pin-violation data = (%v, rsts=%d), want Drop+RST", resp, len(rsts))
+	}
+}
+
+func TestOutboundSNIFilterProtocolTransportAndGossipPortInvariants(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx := newTestPenLockFixture(t, zone)
+
+	clientIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	aliceIP := netip.MustParseAddr("100.64.0.9")
+	unknownIP := netip.MustParseAddr("100.64.0.99")
+	aliceNode := key.NewNode().Public()
+
+	f := NewOutboundSNIFilter(zone)
+	f.nowFn = func() time.Time { return fx.now }
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx.coreNode,
+		aliceIP: aliceNode,
+	})
+	f.SetLockState(fx.mgr, true, false, fx.corePub)
+
+	// 1. UDP :443 (QUIC/HTTP3) dropped.
+	quic := packet.Generate(packet.UDP4Header{
+		IP4Header: packet.IP4Header{IPProto: ipproto.UDP, Src: clientIP, Dst: aliceIP},
+		SrcPort:   55000,
+		DstPort:   443,
+	}, []byte("quic-client-initial"))
+	if f.HandleOutboundPacket(parseTestPacket(quic), nil, nil) != filter.DropSilently {
+		t.Fatal("UDP :443 (QUIC) must be dropped")
+	}
+
+	// 2. Direct UDP :53 to core dropped (apps must use SplitDNSStub).
+	rawDNS := packet.Generate(packet.UDP4Header{
+		IP4Header: packet.IP4Header{IPProto: ipproto.UDP, Src: clientIP, Dst: coreIP},
+		SrcPort:   55001,
+		DstPort:   53,
+	}, make([]byte, 32))
+	if f.HandleOutboundPacket(parseTestPacket(rawDNS), nil, nil) != filter.DropSilently {
+		t.Fatal("direct UDP :53 to core must be dropped")
+	}
+
+	// 3. ICMPv4 dropped.
+	icmp := packet.Generate(packet.ICMP4Header{
+		IP4Header: packet.IP4Header{IPProto: ipproto.ICMPv4, Src: clientIP, Dst: aliceIP},
+		Type:      packet.ICMP4EchoRequest,
+	}, []byte("ping"))
+	if f.HandleOutboundPacket(parseTestPacket(icmp), nil, nil) != filter.DropSilently {
+		t.Fatal("ICMPv4 must be dropped when locked")
+	}
+
+	// 4. IPv6 TCP :443 dropped.
+	v6 := make([]byte, 60)
+	v6[0] = 0x60
+	binary.BigEndian.PutUint16(v6[4:6], 20)
+	v6[6] = byte(ipproto.TCP)
+	v6[7] = 64
+	s6 := netip.MustParseAddr("fd7a:115c:a1e0::12").As16()
+	d6 := netip.MustParseAddr("fd7a:115c:a1e0::9").As16()
+	copy(v6[8:24], s6[:])
+	copy(v6[24:40], d6[:])
+	binary.BigEndian.PutUint16(v6[40:42], 55002)
+	binary.BigEndian.PutUint16(v6[42:44], 443)
+	v6[52] = 0x50
+	v6[53] = byte(packet.TCPSyn)
+	if f.HandleOutboundPacket(parseTestPacket(v6), nil, nil) != filter.DropSilently {
+		t.Fatal("IPv6 packet must be dropped when locked")
+	}
+
+	// 5. IPv4 fragments (both MF=1 first fragment and offset>0 subsequent fragment) dropped.
+	fragMF := buildTestTCP4Packet(clientIP, 55003, aliceIP, 443, 1, 0, packet.TCPSyn, nil)
+	binary.BigEndian.PutUint16(fragMF[6:8], 0x2000) // MF=1
+	if f.HandleOutboundPacket(parseTestPacket(fragMF), nil, nil) != filter.DropSilently {
+		t.Fatal("IPv4 MF=1 fragment must be dropped")
+	}
+	fragOff := buildTestTCP4Packet(clientIP, 55004, aliceIP, 443, 1, 0, packet.TCPSyn, nil)
+	binary.BigEndian.PutUint16(fragOff[6:8], 0x0010) // offset > 0
+	if f.HandleOutboundPacket(parseTestPacket(fragOff), nil, nil) != filter.DropSilently {
+		t.Fatal("IPv4 non-zero-offset fragment must be dropped")
+	}
+
+	// 6. TFO SYN-with-payload dropped.
+	tfoSyn := buildTestTCP4Packet(clientIP, 55005, aliceIP, 443, 10, 0, packet.TCPSyn, []byte("tfo-unverified"))
+	if f.HandleOutboundPacket(parseTestPacket(tfoSyn), nil, nil) != filter.DropSilently {
+		t.Fatal("TFO SYN-with-payload must be dropped")
+	}
+
+	// 7. Non-443/non-41645 TCP port (:80) dropped.
+	httpSyn := buildTestTCP4Packet(clientIP, 55006, aliceIP, 80, 10, 0, packet.TCPSyn, nil)
+	if f.HandleOutboundPacket(parseTestPacket(httpSyn), nil, nil) != filter.DropSilently {
+		t.Fatal("TCP :80 must be dropped when locked")
+	}
+
+	// 8. TCP :41645 (RevLogWGPort) allowed ONLY to verified non-core peer; blocked to core & unknown.
+	gossipAlice := buildTestTCP4Packet(clientIP, 55007, aliceIP, penlockrt.RevLogWGPort, 10, 0, packet.TCPSyn, nil)
+	if f.HandleOutboundPacket(parseTestPacket(gossipAlice), nil, nil) != filter.Accept {
+		t.Fatal("TCP :41645 to verified non-core peer must be accepted")
+	}
+	gossipCore := buildTestTCP4Packet(clientIP, 55008, coreIP, penlockrt.RevLogWGPort, 10, 0, packet.TCPSyn, nil)
+	if f.HandleOutboundPacket(parseTestPacket(gossipCore), nil, nil) != filter.DropSilently {
+		t.Fatal("TCP :41645 to core (100.64.0.1) must be dropped")
+	}
+	gossipUnknown := buildTestTCP4Packet(clientIP, 55009, unknownIP, penlockrt.RevLogWGPort, 10, 0, packet.TCPSyn, nil)
+	if f.HandleOutboundPacket(parseTestPacket(gossipUnknown), nil, nil) != filter.DropSilently {
+		t.Fatal("TCP :41645 to unknown peer must be dropped")
+	}
+
+	// During gatePending, TCP :41645 is also blocked.
+	f.SetLockState(fx.mgr, true, true, fx.corePub)
+	if f.HandleOutboundPacket(parseTestPacket(gossipAlice), nil, nil) != filter.DropSilently {
+		t.Fatal("TCP :41645 must be blocked during gatePending")
+	}
+}
+
+func TestOutboundSNIFilterAttachTunnelChainsAfterDNSStub(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx := newTestPenLockFixture(t, zone)
+
+	clientIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+
+	stub := NewSplitDNSStub(zone, nil)
+	defer stub.Close()
+	stub.UpdatePen(clientIP, coreIP, map[netip.Addr]key.NodePublic{coreIP: fx.coreNode}, true)
+
+	dnsHandled := make(chan struct{}, 1)
+	stub.forwardPen = func(_ context.Context, _ []byte, _ netip.Addr) ([]byte, error) {
+		select {
+		case dnsHandled <- struct{}{}:
+		default:
+		}
+		return nil, context.DeadlineExceeded
+	}
+
+	sniFilter := NewOutboundSNIFilter(zone)
+	sniFilter.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{coreIP: fx.coreNode})
+	sniFilter.SetLockState(fx.mgr, true, false, fx.corePub)
+
+	bus := eventbus.New()
+	defer bus.Close()
+	mtun := newMockTUN()
+	w := tstun.Wrap(noopLogf, mtun, new(usermetric.Registry), bus)
+	defer w.Close()
+	stub.AttachTunnel(w)
+	sniFilter.AttachTunnel(w)
+
+	// UDP query to SplitDNSStubIP:53 must still reach SplitDNSStub even while sniFilter is locked!
+	dnsPkt := packet.Generate(packet.UDP4Header{
+		IP4Header: packet.IP4Header{IPProto: ipproto.UDP, Src: clientIP, Dst: SplitDNSStubIP},
+		SrcPort:   54321,
+		DstPort:   53,
+	}, packQuery(t, "home."+zone, 1))
+	res := w.PreFilterPacketOutboundToWireGuardEngineIntercept(parseTestPacket(dnsPkt), w)
+	if res != filter.DropSilently {
+		t.Fatalf("chained DNS stub returned %v, want DropSilently", res)
+	}
+	select {
+	case <-dnsHandled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SplitDNSStub never received 100.100.100.100:53 query after sniFilter.AttachTunnel")
+	}
+}
+
+func TestOutboundSNIFilterConcurrentRaceSafety(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx := newTestPenLockFixture(t, zone)
+	clientIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	aliceIP := netip.MustParseAddr("100.64.0.9")
+	aliceNode := key.NewNode().Public()
+	fx.addDirectServerSite(t, "photos."+zone, testMemberAlice, "alice", aliceNode, 1, false)
+
+	f := NewOutboundSNIFilter(zone)
+	f.nowFn = func() time.Time { return fx.now }
+	peers := map[netip.Addr]key.NodePublic{
+		coreIP:  fx.coreNode,
+		aliceIP: aliceNode,
+	}
+	f.UpdatePen(zone, coreIP, peers)
+	f.SetLockState(fx.mgr, true, false, fx.corePub)
+
+	hello := buildSyntheticClientHello("photos."+zone, 0)
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 64; i++ {
+				port := uint16(40000 + id*200 + i)
+				syn := buildTestTCP4Packet(clientIP, port, aliceIP, 443, 100, 0, packet.TCPSyn, nil)
+				ch := buildTestTCP4Packet(clientIP, port, aliceIP, 443, 101, 50, packet.TCPAck, hello)
+				_ = f.HandleOutboundPacket(parseTestPacket(syn), func([]byte) bool { return true }, func([]byte) bool { return true })
+				_ = f.HandleOutboundPacket(parseTestPacket(ch), func([]byte) bool { return true }, func([]byte) bool { return true })
+			}
+		}(g)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 32; i++ {
+			f.UpdatePen(zone, coreIP, peers)
+			f.SetLockState(fx.mgr, true, false, fx.corePub)
+		}
+	}()
+	wg.Wait()
+	f.ResetFlows()
+}

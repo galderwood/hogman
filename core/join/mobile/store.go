@@ -11,18 +11,49 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"tailscale.com/ipn"
 
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 )
 
 const (
 	encryptedStoreFilename = "tailscaled.state.enc"
 	encryptedAuthKeyFile   = "authkey.enc"
+	engineLockFilename     = ".engine.lock"
 	stateEnvelopeVersion   = 1
+
+	// Allowed sibling Pen Lock encrypted blob kinds stored at <dir>/penlock.<kind>.enc.
+	PenLockBlobState       = "state"
+	PenLockBlobPendingJoin = "pending_join"
+	PenLockBlobMemberPriv  = "member_priv"
+	PenLockBlobTamper      = "tamper"
+
+	// DefaultMobilePinStateMaxBytes bounds serialized mobile PinState to 2 MiB
+	// to stay safely below iOS's 50 MiB NetworkExtension Jetsam ceiling.
+	DefaultMobilePinStateMaxBytes = penlockrt.MaxPenLockStateResponseBytes
+
+	maxEncryptedPenLockBlobBytes = 16 << 20
 )
+
+var allowedPenLockBlobKinds = []string{
+	PenLockBlobState,
+	PenLockBlobPendingJoin,
+	PenLockBlobMemberPriv,
+	PenLockBlobTamper,
+}
+
+func validatePenLockBlobKind(kind string) error {
+	switch kind {
+	case PenLockBlobState, PenLockBlobPendingJoin, PenLockBlobMemberPriv, PenLockBlobTamper:
+		return nil
+	default:
+		return fmt.Errorf("invalid pen-lock blob kind %q", kind)
+	}
+}
 
 type encryptedEnvelope struct {
 	Version int               `json:"v"`
@@ -30,47 +61,62 @@ type encryptedEnvelope struct {
 }
 
 // EncryptedStateStore implements ipn.StateStore backed by an AES-256-GCM
-// encrypted file keyed by a 32-byte device-bound DEK. Calling Close wipes the
-// in-memory key slice.
+// encrypted file keyed by a 32-byte device-bound DEK, plus AAD-bound sibling
+// encrypted blobs for Pen Lock state and an exclusive advisory .engine.lock.
+// Calling Close wipes the in-memory key slice and releases the directory lock.
 type EncryptedStateStore struct {
-	mu   sync.Mutex
-	path string
-	zone string
-	key  []byte
-	aead cipher.AEAD
-	data map[string][]byte
+	mu     sync.Mutex
+	dir    string
+	path   string
+	zone   string
+	key    []byte
+	aead   cipher.AEAD
+	data   map[string][]byte
+	unlock func()
 }
 
 var _ ipn.StateStore = (*EncryptedStateStore)(nil)
 
 // NewEncryptedStateStore opens (or initializes) an encrypted ipn.StateStore at
-// <dir>/tailscaled.state.enc using a private copy of key (32 bytes), binding
-// every entry's GCM AAD to both zone and its ipn.StateKey.
+// <dir>/tailscaled.state.enc using a private copy of key (32 bytes), acquiring
+// an exclusive per-pen advisory lock at <dir>/.engine.lock and binding every
+// entry's GCM AAD to both zone and its ipn.StateKey.
 func NewEncryptedStateStore(dir, zone string, key []byte) (*EncryptedStateStore, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, errors.New("state store directory is required")
+	}
 	if err := validateStateKey(key); err != nil {
 		return nil, err
 	}
 	if zone == "" {
 		return nil, errors.New("state store zone is required")
 	}
+	unlock, err := fsutil.AcquireFileLock(dir, engineLockFilename)
+	if err != nil {
+		return nil, fmt.Errorf("acquire pen engine lock: %w", err)
+	}
 	keyCopy := make([]byte, StateKeyLen)
 	copy(keyCopy, key)
 	block, err := aes.NewCipher(keyCopy)
 	if err != nil {
 		clear(keyCopy)
+		unlock()
 		return nil, err
 	}
 	aead, err := cipher.NewGCM(block)
 	if err != nil {
 		clear(keyCopy)
+		unlock()
 		return nil, err
 	}
 	s := &EncryptedStateStore{
-		path: filepath.Join(dir, encryptedStoreFilename),
-		zone: zone,
-		key:  keyCopy,
-		aead: aead,
-		data: make(map[string][]byte),
+		dir:    dir,
+		path:   filepath.Join(dir, encryptedStoreFilename),
+		zone:   zone,
+		key:    keyCopy,
+		aead:   aead,
+		data:   make(map[string][]byte),
+		unlock: unlock,
 	}
 	if err := s.loadLocked(); err != nil {
 		s.Close()
@@ -79,7 +125,24 @@ func NewEncryptedStateStore(dir, zone string, key []byte) (*EncryptedStateStore,
 	return s, nil
 }
 
-// Close wipes the in-memory key and decrypted cache entries.
+// Dir returns the pen state directory owned by this store.
+func (s *EncryptedStateStore) Dir() string {
+	if s == nil {
+		return ""
+	}
+	return s.dir
+}
+
+// Zone returns the pen zone bound to this store's AEAD AAD.
+func (s *EncryptedStateStore) Zone() string {
+	if s == nil {
+		return ""
+	}
+	return s.zone
+}
+
+// Close wipes the in-memory key and decrypted cache entries and releases the
+// per-pen advisory .engine.lock.
 func (s *EncryptedStateStore) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -89,6 +152,164 @@ func (s *EncryptedStateStore) Close() {
 		delete(s.data, k)
 	}
 	s.aead = nil
+	if s.unlock != nil {
+		s.unlock()
+		s.unlock = nil
+	}
+}
+
+func (s *EncryptedStateStore) penLockBlobPath(kind string) string {
+	return filepath.Join(s.dir, "penlock."+kind+".enc")
+}
+
+func (s *EncryptedStateStore) penLockBlobAAD(kind string) []byte {
+	return []byte("hogman-penlock:" + s.zone + ":" + kind)
+}
+
+// ReadPenLockBlob decrypts and authenticates <dir>/penlock.<kind>.enc with GCM
+// AAD "hogman-penlock:<zone>:<kind>". Returns os.ErrNotExist when absent, and
+// fails closed on unknown kind, closed store, or AAD/ciphertext mismatch.
+// Blobs are intentionally kept out of s.data to avoid doubling Jetsam RAM and
+// write-amplifying ipnlocal.WriteState.
+func (s *EncryptedStateStore) ReadPenLockBlob(kind string) ([]byte, error) {
+	if err := validatePenLockBlobKind(kind); err != nil {
+		return nil, err
+	}
+	if s == nil {
+		return nil, errors.New("encrypted state store is nil")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.aead == nil {
+		return nil, errors.New("encrypted state store is closed")
+	}
+	f, err := os.Open(s.penLockBlobPath(kind))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxEncryptedPenLockBlobBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read pen-lock blob %q: %w", kind, err)
+	}
+	if len(raw) > maxEncryptedPenLockBlobBytes {
+		return nil, fmt.Errorf("pen-lock blob %q exceeds maximum size", kind)
+	}
+	plain, err := openGCM(s.aead, string(raw), s.penLockBlobAAD(kind))
+	if err != nil {
+		return nil, fmt.Errorf("decrypt pen-lock blob %q: %w", kind, err)
+	}
+	return plain, nil
+}
+
+// WritePenLockBlob encrypts plain with a fresh random 12-byte GCM nonce and
+// AAD "hogman-penlock:<zone>:<kind>", and writes it atomically (0600) to
+// <dir>/penlock.<kind>.enc.
+func (s *EncryptedStateStore) WritePenLockBlob(kind string, plain []byte) error {
+	if err := validatePenLockBlobKind(kind); err != nil {
+		return err
+	}
+	if s == nil {
+		return errors.New("encrypted state store is nil")
+	}
+	if len(plain) > penlockrt.MaxPinStateBytes {
+		return fmt.Errorf("pen-lock blob %q exceeds maximum size (%d bytes)", kind, penlockrt.MaxPinStateBytes)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.aead == nil {
+		return errors.New("encrypted state store is closed")
+	}
+	enc, err := sealGCM(s.aead, plain, s.penLockBlobAAD(kind))
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return err
+	}
+	return fsutil.WriteFileAtomic(s.penLockBlobPath(kind), []byte(enc), 0o600)
+}
+
+// DeletePenLockBlob removes <dir>/penlock.<kind>.enc if present.
+func (s *EncryptedStateStore) DeletePenLockBlob(kind string) error {
+	if err := validatePenLockBlobKind(kind); err != nil {
+		return err
+	}
+	if s == nil {
+		return errors.New("encrypted state store is nil")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.aead == nil {
+		return errors.New("encrypted state store is closed")
+	}
+	if err := os.Remove(s.penLockBlobPath(kind)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// WipeAllPenLockFiles removes all encrypted Pen Lock sibling blobs
+// (penlock.<kind>.enc), <dir>/tka-profiles, and any plaintext Pen Lock runtime
+// artifacts via penlockrt.WipePenLockState(dir).
+func WipeAllPenLockFiles(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return errors.New("state store directory is required")
+	}
+	var firstErr error
+	for _, kind := range allowedPenLockBlobKinds {
+		p := filepath.Join(dir, "penlock."+kind+".enc")
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(dir, "tka-profiles")); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if err := penlockrt.WipePenLockState(dir); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	penlockrt.RemovePendingPenLockInit(dir)
+	return firstErr
+}
+
+type encryptedPinStateStorage struct {
+	store    *EncryptedStateStore
+	maxBytes int
+}
+
+// NewEncryptedPinStateStorage returns a penlockrt.PinStateStorage backed by
+// store's AAD-bound "state" blob (<dir>/penlock.state.enc) with strict size
+// enforcement on both encode and decode and zero plaintext penlock.json writes.
+func NewEncryptedPinStateStorage(store *EncryptedStateStore, maxBytes int) penlockrt.PinStateStorage {
+	return &encryptedPinStateStorage{
+		store:    store,
+		maxBytes: maxBytes,
+	}
+}
+
+func (s *encryptedPinStateStorage) LoadPinState() (*penlockrt.PinState, error) {
+	if s == nil || s.store == nil {
+		return nil, errors.New("encrypted pin state storage has nil store")
+	}
+	plain, err := s.store.ReadPenLockBlob(PenLockBlobState)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(plain)
+	return penlockrt.DecodePinStateBytes(plain, s.maxBytes)
+}
+
+func (s *encryptedPinStateStorage) SavePinState(st *penlockrt.PinState) error {
+	if s == nil || s.store == nil {
+		return errors.New("encrypted pin state storage has nil store")
+	}
+	plain, err := penlockrt.EncodePinStateBytes(st, s.maxBytes)
+	if err != nil {
+		return err
+	}
+	defer clear(plain)
+	return s.store.WritePenLockBlob(PenLockBlobState, plain)
 }
 
 func (s *EncryptedStateStore) loadLocked() error {

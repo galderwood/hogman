@@ -1,17 +1,22 @@
 package mobile
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
 	"tailscale.com/net/packet"
 	"tailscale.com/types/ipproto"
+	"tailscale.com/types/key"
+
+	"github.com/galderwood/hogman/core/join/internal/penlock"
 )
 
 func packQuery(t *testing.T, name string, qtype uint16) []byte {
@@ -30,9 +35,9 @@ func TestSplitDNSStubStrictAllowlistBlocksBypassRecords(t *testing.T) {
 	selfIP := netip.MustParseAddr("100.64.0.12")
 	penDNS := netip.MustParseAddr("100.64.0.1")
 	peerIP := netip.MustParseAddr("100.64.0.9")
-	stub.UpdatePen(selfIP, penDNS, map[netip.Addr]bool{
-		penDNS: true,
-		peerIP: true,
+	stub.UpdatePen(selfIP, penDNS, map[netip.Addr]key.NodePublic{
+		penDNS: key.NewNode().Public(),
+		peerIP: key.NewNode().Public(),
 	}, true)
 	stub.UpdateUpstream([]netip.Addr{netip.MustParseAddr("1.1.1.1"), SplitDNSStubIP})
 
@@ -125,6 +130,9 @@ func TestSplitDNSStubStrictAllowlistBlocksBypassRecords(t *testing.T) {
 	if !ok || aRec.A.String() != "100.64.0.9" {
 		t.Fatalf("unexpected surviving record: %v", resp.Answer[0])
 	}
+	if aRec.Hdr.Ttl != maxPenDNSTTL {
+		t.Fatalf("surviving pen A record TTL = %d, want clamped %d", aRec.Hdr.Ttl, maxPenDNSTTL)
+	}
 	if len(resp.Ns) != 0 || len(resp.Extra) != 0 {
 		t.Fatalf("expected empty Ns/Extra, got Ns=%d Extra=%d", len(resp.Ns), len(resp.Extra))
 	}
@@ -196,7 +204,7 @@ func TestSplitDNSStubFailsClosedUntilRoutesConfirmed(t *testing.T) {
 	stub := NewSplitDNSStub("bobo.pens.example.com", nil)
 	selfIP := netip.MustParseAddr("100.64.0.12")
 	penDNS := netip.MustParseAddr("100.64.0.1")
-	stub.UpdatePen(selfIP, penDNS, map[netip.Addr]bool{penDNS: true}, false)
+	stub.UpdatePen(selfIP, penDNS, map[netip.Addr]key.NodePublic{penDNS: key.NewNode().Public()}, false)
 
 	called := false
 	stub.forwardPen = func(_ context.Context, _ []byte, _ netip.Addr) ([]byte, error) {
@@ -224,7 +232,7 @@ func TestSplitDNSStubHandleInboundPacketMatchesTXIDAndPeer(t *testing.T) {
 	stub := NewSplitDNSStub("bobo.pens.example.com", nil)
 	selfIP := netip.MustParseAddr("100.64.0.12")
 	penDNS := netip.MustParseAddr("100.64.0.1")
-	stub.UpdatePen(selfIP, penDNS, map[netip.Addr]bool{penDNS: true}, true)
+	stub.UpdatePen(selfIP, penDNS, map[netip.Addr]key.NodePublic{penDNS: key.NewNode().Public()}, true)
 
 	req := packQuery(t, "home.bobo.pens.example.com", dns.TypeA)
 	txid := binary.BigEndian.Uint16(req[:2])
@@ -296,8 +304,8 @@ func TestSplitDNSStubValidationReplyCheckAndMTUCap(t *testing.T) {
 	stub := NewSplitDNSStub("bobo.pens.example.com", nil)
 	defer stub.Close()
 	stub.SetMTU(1280)
-	stub.UpdatePen(netip.MustParseAddr("100.64.0.12"), netip.MustParseAddr("100.64.0.1"), map[netip.Addr]bool{
-		netip.MustParseAddr("100.64.0.1"): true,
+	stub.UpdatePen(netip.MustParseAddr("100.64.0.12"), netip.MustParseAddr("100.64.0.1"), map[netip.Addr]key.NodePublic{
+		netip.MustParseAddr("100.64.0.1"): key.NewNode().Public(),
 	}, true)
 	stub.UpdateUpstream([]netip.Addr{netip.MustParseAddr("1.1.1.1")})
 
@@ -482,5 +490,236 @@ func TestExchangeUDPIgnoresSpoofedReplyAndRespectsContextCancel(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("exchangeUDP ignored context cancellation (took %v)", elapsed)
+	}
+}
+
+func TestSplitDNSStubClampsTTLAndClonesRR(t *testing.T) {
+	t.Parallel()
+	penDNS := netip.MustParseAddr("100.64.0.1")
+	peerIP := netip.MustParseAddr("100.64.0.9")
+	peers := map[netip.Addr]key.NodePublic{
+		penDNS: key.NewNode().Public(),
+		peerIP: key.NewNode().Public(),
+	}
+
+	for _, tc := range []struct {
+		inTTL   uint32
+		wantTTL uint32
+	}{
+		{0, 1},
+		{1, 1},
+		{3, 3},
+		{5, 5},
+		{300, 5},
+	} {
+		orig := &dns.A{
+			Hdr: dns.RR_Header{Name: "photos.bobo.pens.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: tc.inTTL},
+			A:   net.ParseIP("100.64.0.9"),
+		}
+		got := filterPenAOnly([]dns.RR{orig}, "photos.bobo.pens.example.com.", penDNS, peers, false, false, [penlock.PubKeySize]byte{}, [penlock.PubKeySize]byte{})
+		if len(got) != 1 {
+			t.Fatalf("inTTL=%d: got %d answers, want 1", tc.inTTL, len(got))
+		}
+		aRec := got[0].(*dns.A)
+		if aRec.Hdr.Ttl != tc.wantTTL {
+			t.Fatalf("inTTL=%d: clamped TTL = %d, want %d", tc.inTTL, aRec.Hdr.Ttl, tc.wantTTL)
+		}
+		if orig.Hdr.Ttl != tc.inTTL {
+			t.Fatalf("filterPenAOnly mutated caller RR TTL from %d to %d", tc.inTTL, orig.Hdr.Ttl)
+		}
+	}
+}
+
+func TestSplitDNSStubPenLockEnforcementAndFailClosed(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx := newTestPenLockFixture(t, zone)
+
+	selfIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	aliceIP := netip.MustParseAddr("100.64.0.9")
+	malloryIP := netip.MustParseAddr("100.64.0.10")
+	tombIP := netip.MustParseAddr("100.64.0.11")
+
+	aliceNode := key.NewNode().Public()
+	malloryNode := key.NewNode().Public()
+	tombNode := key.NewNode().Public()
+
+	fx.addDirectServerSite(t, "photos."+zone, testMemberAlice, "alice", aliceNode, 1, false)
+	fx.addDelegatedMemberSite(t, "blog.mallory."+zone, testMemberMallory, "mallory", malloryNode, 1)
+	fx.addDirectServerSite(t, "gone."+zone, testMemberTomb, "tomb", tombNode, 2, true)
+
+	stub := NewSplitDNSStub(zone, nil)
+	defer stub.Close()
+	curNow := fx.now
+	stub.nowFn = func() time.Time { return curNow }
+
+	var gateMu sync.RWMutex
+	locked := true
+	gatePending := false
+	stub.SetPenLock(fx.mgr, func() (bool, bool) {
+		gateMu.RLock()
+		defer gateMu.RUnlock()
+		return locked, gatePending
+	})
+
+	peers := map[netip.Addr]key.NodePublic{
+		coreIP:    fx.coreNode,
+		aliceIP:   aliceNode,
+		malloryIP: malloryNode,
+		tombIP:    tombNode,
+	}
+	stub.UpdatePen(selfIP, coreIP, peers, true)
+
+	var answerIPs []string
+	var answerTTL uint32
+	penForwards := 0
+	stub.forwardPen = func(_ context.Context, raw []byte, _ netip.Addr) ([]byte, error) {
+		penForwards++
+		var req dns.Msg
+		_ = req.Unpack(raw)
+		resp := new(dns.Msg)
+		resp.SetReply(&req)
+		for _, ipStr := range answerIPs {
+			resp.Answer = append(resp.Answer, &dns.A{
+				Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: answerTTL},
+				A:   net.ParseIP(ipStr),
+			})
+		}
+		return resp.Pack()
+	}
+
+	query := func(name string) *dns.Msg {
+		t.Helper()
+		out, err := stub.ResolveWire(context.Background(), packQuery(t, name, dns.TypeA))
+		if err != nil {
+			t.Fatalf("ResolveWire(%s): %v", name, err)
+		}
+		var m dns.Msg
+		if err := m.Unpack(out); err != nil {
+			t.Fatalf("Unpack(%s): %v", name, err)
+		}
+		return &m
+	}
+
+	// 1. Exact home.<zone> pinned strictly to 100.64.0.1 + CoreNodePubKey; hijacked IPs dropped, TTL clamped 300 -> 5.
+	answerIPs = []string{"100.64.0.1", "100.64.0.9"}
+	answerTTL = 300
+	respHome := query("home." + zone)
+	if respHome.Rcode != dns.RcodeSuccess || len(respHome.Answer) != 1 {
+		t.Fatalf("home.<zone> = rcode %d ans %v, want 1 answer", respHome.Rcode, respHome.Answer)
+	}
+	if a := respHome.Answer[0].(*dns.A); a.A.String() != "100.64.0.1" || a.Hdr.Ttl != 5 {
+		t.Fatalf("home.<zone> answer = %v, want 100.64.0.1 TTL 5", a)
+	}
+
+	// Swapping coreIP's NodePublic to an attacker key must drop home.<zone>.
+	wrongCorePeers := map[netip.Addr]key.NodePublic{
+		coreIP:  key.NewNode().Public(),
+		aliceIP: aliceNode,
+	}
+	stub.UpdatePen(selfIP, coreIP, wrongCorePeers, true)
+	respBadCore := query("home." + zone)
+	if len(respBadCore.Answer) != 0 {
+		t.Fatalf("home.<zone> with swapped core key must drop all A records, got %v", respBadCore.Answer)
+	}
+	stub.UpdatePen(selfIP, coreIP, peers, true)
+
+	// 2. Bare <zone>, nodes.<zone>, and *.nodes.<zone> rejected locally with NXDOMAIN (no forwarding).
+	beforeFwd := penForwards
+	for _, blocked := range []string{zone, "nodes." + zone, "srv.nodes." + zone} {
+		r := query(blocked)
+		if r.Rcode != dns.RcodeNameError || len(r.Answer) != 0 {
+			t.Fatalf("%s returned rcode=%d ans=%d, want NXDOMAIN empty", blocked, r.Rcode, len(r.Answer))
+		}
+	}
+	if penForwards != beforeFwd {
+		t.Fatalf("blocked bare/nodes names must not forward to penDNS (forwards=%d -> %d)", beforeFwd, penForwards)
+	}
+
+	// 3. Valid direct & delegated SiteAttestations allow ONLY the exact attested NodePublic (TTL 0 -> 1, 3 -> 3).
+	answerIPs = []string{"100.64.0.9", "100.64.0.10", "100.64.0.1"}
+	answerTTL = 0
+	respAlice := query("photos." + zone)
+	if respAlice.Rcode != dns.RcodeSuccess || len(respAlice.Answer) != 1 {
+		t.Fatalf("photos.<zone> = rcode %d ans %v, want 1 answer", respAlice.Rcode, respAlice.Answer)
+	}
+	if a := respAlice.Answer[0].(*dns.A); a.A.String() != "100.64.0.9" || a.Hdr.Ttl != 1 {
+		t.Fatalf("photos.<zone> answer = %v, want 100.64.0.9 TTL 1", a)
+	}
+
+	answerIPs = []string{"100.64.0.10", "100.64.0.9", "100.64.0.1"}
+	answerTTL = 3
+	respMallory := query("blog.mallory." + zone)
+	if respMallory.Rcode != dns.RcodeSuccess || len(respMallory.Answer) != 1 {
+		t.Fatalf("blog.mallory.<zone> = rcode %d ans %v, want 1 answer", respMallory.Rcode, respMallory.Answer)
+	}
+	if a := respMallory.Answer[0].(*dns.A); a.A.String() != "100.64.0.10" || a.Hdr.Ttl != 3 {
+		t.Fatalf("blog.mallory.<zone> answer = %v, want 100.64.0.10 TTL 3", a)
+	}
+
+	// 4. DNS hijack of photos.<zone> to another signed peer (Mallory) or to core (100.64.0.1) is dropped.
+	answerIPs = []string{"100.64.0.10", "100.64.0.1"}
+	answerTTL = 5
+	respHijack := query("photos." + zone)
+	if len(respHijack.Answer) != 0 {
+		t.Fatalf("hijacked photos.<zone> must drop all answers, got %v", respHijack.Answer)
+	}
+
+	// 5. Unknown site and unshared tombstone return NXDOMAIN without forwarding.
+	beforeFwd = penForwards
+	for _, missing := range []string{"unknown." + zone, "gone." + zone} {
+		r := query(missing)
+		if r.Rcode != dns.RcodeNameError || len(r.Answer) != 0 {
+			t.Fatalf("%s returned rcode=%d ans=%d, want NXDOMAIN", missing, r.Rcode, len(r.Answer))
+		}
+	}
+	if penForwards != beforeFwd {
+		t.Fatalf("unattested/unshared names must not forward to penDNS")
+	}
+
+	// 6. gatePending fails closed with SERVFAIL (even if locked=false) without forwarding.
+	gateMu.Lock()
+	locked = false
+	gatePending = true
+	gateMu.Unlock()
+	beforeFwd = penForwards
+	if r := query("home." + zone); r.Rcode != dns.RcodeServerFailure || penForwards != beforeFwd {
+		t.Fatalf("gatePending home.<zone> = rcode %d forwards=%d, want SERVFAIL without forwarding", r.Rcode, penForwards-beforeFwd)
+	}
+	gateMu.Lock()
+	locked = true
+	gatePending = false
+	gateMu.Unlock()
+
+	// 7. Clock behind OwnerWatermarkUnix by >5m fails closed with SERVFAIL (ErrClockUnsynced).
+	curNow = fx.now.Add(-10 * time.Minute)
+	if r := query("photos." + zone); r.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("ErrClockUnsynced returned rcode=%d, want SERVFAIL", r.Rcode)
+	}
+	curNow = fx.now
+
+	// 8. Revocation log gap (seq=2 without seq=1) fails closed with SERVFAIL (ErrRevLogGap).
+	fx.addSiteRevocation(t, 2, bytes.Repeat([]byte{0x42}, penlock.HashSize), "other."+zone)
+	if r := query("photos." + zone); r.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("ErrRevLogGap returned rcode=%d, want SERVFAIL", r.Rcode)
+	}
+
+	// 9. Revoked site returns NXDOMAIN once revlog is contiguous.
+	fx2 := newTestPenLockFixture(t, zone)
+	fx2.addDirectServerSite(t, "photos."+zone, testMemberAlice, "alice", aliceNode, 1, false)
+	fx2.addSiteRevocation(t, 1, nil, "photos."+zone)
+	stub.SetPenLock(fx2.mgr, func() (bool, bool) { return true, false })
+	stub.UpdatePen(selfIP, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx2.coreNode,
+		aliceIP: aliceNode,
+	}, true)
+	if r := query("photos." + zone); r.Rcode != dns.RcodeNameError {
+		t.Fatalf("revoked site returned rcode=%d, want NXDOMAIN", r.Rcode)
+	}
+
+	// 10. Latched LockPinViolation fails closed with SERVFAIL (even for home.<zone>).
+	_ = fx2.mgr.CheckLockPin(context.Background(), nil, nil)
+	if r := query("home." + zone); r.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("LockPinViolation home.<zone> returned rcode=%d, want SERVFAIL", r.Rcode)
 	}
 }

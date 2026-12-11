@@ -103,6 +103,7 @@ func (c *Controller) StartTunnel(dataDir string, stateKey []byte, zone string, m
 		swappable *SwappableTUN
 		eng       wgengine.Engine
 		dnsStub   *SplitDNSStub
+		sniFilter *OutboundSNIFilter
 		lb        *ipnlocal.LocalBackend
 		cancel    context.CancelFunc
 	)
@@ -115,6 +116,9 @@ func (c *Controller) StartTunnel(dataDir string, stateKey []byte, zone string, m
 		}
 		if dnsStub != nil {
 			dnsStub.Close()
+		}
+		if sniFilter != nil {
+			sniFilter.ResetFlows()
 		}
 		if lb != nil {
 			lb.Shutdown()
@@ -202,6 +206,8 @@ func (c *Controller) StartTunnel(dataDir string, stateKey []byte, zone string, m
 
 	tundev := sys.Tun.Get()
 	dnsStub.AttachTunnel(tundev)
+	sniFilter = NewOutboundSNIFilter(zone)
+	sniFilter.AttachTunnel(tundev)
 	tundev.Start()
 
 	privLogID, err := logid.NewPrivateID()
@@ -248,6 +254,7 @@ func (c *Controller) StartTunnel(dataDir string, stateKey []byte, zone string, m
 		bus:        bus,
 		swappable:  swappable,
 		dnsStub:    dnsStub,
+		sniFilter:  sniFilter,
 		netMon:     netMon,
 		eng:        eng,
 		lb:         lb,
@@ -382,18 +389,18 @@ func (c *Controller) watchTunnel(at *activeTunnel, meta *PenMeta, hadAuthKey boo
 			return false
 		}
 
-		selfIPv4, penDNS, peerRoutes, allowedPeers := ComputeTunnelPlan(st, meta.DNSServer)
-		if !selfIPv4.IsValid() {
+		plan := ComputeTunnelPlan(st, meta.DNSServer)
+		if !plan.SelfIPv4.IsValid() {
 			return true
 		}
 
 		reconfig := TunnelReconfig{
 			Zone:       at.zone,
-			SelfIPv4:   selfIPv4.String(),
-			DNSIP:      addrString(penDNS),
+			SelfIPv4:   plan.SelfIPv4.String(),
+			DNSIP:      addrString(plan.PenDNS),
 			DNSStubIP:  SplitDNSStubIP.String(),
 			MTU:        at.mtu,
-			PeerRoutes: peerRoutes,
+			PeerRoutes: plan.PeerRoutes,
 		}
 
 		at.mu.Lock()
@@ -401,10 +408,14 @@ func (c *Controller) watchTunnel(at *activeTunnel, meta *PenMeta, hadAuthKey boo
 		confirmed := at.routesConfirmed
 		at.mu.Unlock()
 
+		if at.sniFilter != nil {
+			at.sniFilter.UpdatePen(at.zone, plan.PenDNS, plan.VerifiedPeers)
+		}
+
 		if changed {
 			// Fail closed while OS VPN routes are being applied or updated.
 			confirmed = false
-			at.dnsStub.UpdatePen(selfIPv4, penDNS, allowedPeers, false)
+			at.dnsStub.UpdatePen(plan.SelfIPv4, plan.PenDNS, plan.VerifiedPeers, false)
 			if at.reconfigFn != nil {
 				fd := at.reconfigFn(reconfig)
 				switch {
@@ -445,12 +456,12 @@ func (c *Controller) watchTunnel(at *activeTunnel, meta *PenMeta, hadAuthKey boo
 		if changed {
 			at.lastReconfig = reconfig
 		}
-		at.penDNS = penDNS
-		at.selfIPv4 = selfIPv4
+		at.penDNS = plan.PenDNS
+		at.selfIPv4 = plan.SelfIPv4
 		at.routesConfirmed = confirmed
 		at.mu.Unlock()
 
-		at.dnsStub.UpdatePen(selfIPv4, penDNS, allowedPeers, confirmed)
+		at.dnsStub.UpdatePen(plan.SelfIPv4, plan.PenDNS, plan.VerifiedPeers, confirmed)
 
 		c.setStatusIfActive(at, TunnelStatus{
 			State:      "connected",
@@ -458,7 +469,7 @@ func (c *Controller) watchTunnel(at *activeTunnel, meta *PenMeta, hadAuthKey boo
 			Portal:     at.portal,
 			SelfIPv4:   reconfig.SelfIPv4,
 			DNSIP:      reconfig.DNSIP,
-			PeerRoutes: peerRoutes,
+			PeerRoutes: plan.PeerRoutes,
 		})
 		return true
 	})
@@ -558,6 +569,9 @@ func (c *Controller) stopTunnelLocked() {
 	at.cancel()
 	if at.dnsStub != nil {
 		at.dnsStub.Close()
+	}
+	if at.sniFilter != nil {
+		at.sniFilter.ResetFlows()
 	}
 	select {
 	case <-at.done:

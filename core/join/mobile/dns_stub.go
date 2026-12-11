@@ -16,7 +16,13 @@ import (
 	"tailscale.com/net/packet"
 	"tailscale.com/net/tstun"
 	"tailscale.com/types/ipproto"
+	"tailscale.com/types/key"
 	"tailscale.com/wgengine/filter"
+
+	"github.com/galderwood/hogman/core/join/internal/peerstatus"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
+	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
 )
 
 // SplitDNSStubIP is the single /32 link-local-style resolver address inside
@@ -32,6 +38,11 @@ const (
 	maxConcurrentDNSOps   = 64
 	ephemeralPortMin      = 50000
 	ephemeralPortSpan     = 10000
+
+	// Pen DNS A-record TTLs are clamped to [1, 5] seconds so stale OS DNS
+	// cache entries cannot outlive a Pen Lock site revocation or peer rotation.
+	minPenDNSTTL uint32 = 1
+	maxPenDNSTTL uint32 = 5
 )
 
 type penPendingQuery struct {
@@ -42,11 +53,14 @@ type penPendingQuery struct {
 
 // SplitDNSStub intercepts IPv4 UDP DNS queries sent to SplitDNSStubIP:53:
 //   - Queries in the active pen's zone (excluding the public LoginServer host)
-//     allow ONLY A records for the exact query name pointing at live Headscale
-//     netmap peers ("dial only pen devices"), answer all other Qtypes with an
-//     empty NOERROR, and clear Ns/Extra. Pen queries are injected directly into
-//     the WireGuard tstun engine so zero 100.64/10 packets ever touch OS sockets
-//     or physical/carrier interfaces.
+//     allow ONLY A records for the exact query name pointing at verified live
+//     Headscale netmap peers ("dial only pen devices"), clamp TTLs to 1..5s,
+//     answer all other Qtypes with an empty NOERROR, and clear Ns/Extra. When
+//     Pen Lock is active, responses are additionally bound to the pinned
+//     CoreNodePubKey (exact home.<zone> at 100.64.0.1 only) or the verified
+//     SiteAttestation NodePubKey. Pen queries are injected directly into the
+//     WireGuard tstun engine so zero 100.64/10 packets ever touch OS sockets or
+//     physical/carrier interfaces.
 //   - All other queries (Android catch-all mode) forward directly to the active
 //     network's upstream DNS servers via protected sockets with zero logging,
 //     zero counting, and zero post-TTL caching.
@@ -56,12 +70,15 @@ type SplitDNSStub struct {
 	loginHost       string // lowercase control/login host exempted from pen-internal DNS
 	selfIP          netip.Addr
 	penDNS          netip.Addr
-	peers           map[netip.Addr]bool
+	peers           map[netip.Addr]key.NodePublic
 	routesConfirmed bool
 	upstream        []netip.Addr
 	mtu             int
 	tun             *tstun.Wrapper
 	protect         func(fd int) error
+	penLockMgr      *penlockrt.Manager
+	penLockGate     func() (locked, gatePending bool)
+	nowFn           func() time.Time
 	sem             chan struct{}
 	ctx             context.Context
 	cancel          context.CancelFunc
@@ -80,9 +97,10 @@ func NewSplitDNSStub(zone string, protect func(fd int) error) *SplitDNSStub {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &SplitDNSStub{
 		zone:    strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zone), ".")),
-		peers:   make(map[netip.Addr]bool),
+		peers:   make(map[netip.Addr]key.NodePublic),
 		mtu:     DefaultTunnelMTU,
 		protect: protect,
+		nowFn:   time.Now,
 		sem:     make(chan struct{}, maxConcurrentDNSOps),
 		ctx:     ctx,
 		cancel:  cancel,
@@ -91,6 +109,15 @@ func NewSplitDNSStub(zone string, protect func(fd int) error) *SplitDNSStub {
 	s.forwardPen = s.defaultForwardPen
 	s.forwardUpstream = s.defaultForwardUpstream
 	return s
+}
+
+// SetPenLock configures the Pen Lock runtime manager and lock/gate predicate
+// consulted on every pen-zone DNS lookup.
+func (s *SplitDNSStub) SetPenLock(mgr *penlockrt.Manager, gateFn func() (locked, gatePending bool)) {
+	s.mu.Lock()
+	s.penLockMgr = mgr
+	s.penLockGate = gateFn
+	s.mu.Unlock()
 }
 
 // SetMTU configures the TUN MTU used to cap injected IPv4 UDP DNS responses
@@ -161,10 +188,14 @@ func (s *SplitDNSStub) AttachTunnel(t *tstun.Wrapper) {
 	}
 }
 
-func (s *SplitDNSStub) UpdatePen(selfIP, penDNS netip.Addr, allowedPeers map[netip.Addr]bool, routesConfirmed bool) {
-	cp := make(map[netip.Addr]bool, len(allowedPeers))
-	for ip := range allowedPeers {
-		cp[ip.Unmap()] = true
+func (s *SplitDNSStub) UpdatePen(selfIP, penDNS netip.Addr, verifiedPeers map[netip.Addr]key.NodePublic, routesConfirmed bool) {
+	cp := make(map[netip.Addr]key.NodePublic, len(verifiedPeers))
+	for rawIP, pub := range verifiedPeers {
+		ip := rawIP.Unmap()
+		if !ip.Is4() || pub.IsZero() {
+			continue
+		}
+		cp[ip] = pub
 	}
 	s.mu.Lock()
 	s.selfIP = selfIP.Unmap()
@@ -350,12 +381,15 @@ func (s *SplitDNSStub) ResolveWire(ctx context.Context, raw []byte) ([]byte, err
 	routesConfirmed := s.routesConfirmed
 	upstream := s.upstream
 	maxUDP := s.maxUDPPayloadLocked()
+	penLockMgr := s.penLockMgr
+	penLockGate := s.penLockGate
+	nowFn := s.nowFn
 	s.mu.RUnlock()
 
 	maxRespBytes := clientMaxUDPSize(&req, maxUDP)
 
 	if hostInPenDNS(q.Name, zone, loginHost) {
-		out, err := s.resolvePenQuery(ctx, &req, raw, penDNS, peers, routesConfirmed)
+		out, err := s.resolvePenQuery(ctx, &req, raw, zone, penDNS, peers, routesConfirmed, penLockMgr, penLockGate, nowFn)
 		if err != nil {
 			return nil, err
 		}
@@ -453,7 +487,28 @@ func fitUDPResponse(req *dns.Msg, wire []byte, maxBytes int) ([]byte, error) {
 	return trunc.Pack()
 }
 
-func (s *SplitDNSStub) resolvePenQuery(ctx context.Context, req *dns.Msg, raw []byte, penDNS netip.Addr, peers map[netip.Addr]bool, routesConfirmed bool) ([]byte, error) {
+func clampPenDNSTTL(ttl uint32) uint32 {
+	if ttl < minPenDNSTTL {
+		return minPenDNSTTL
+	}
+	if ttl > maxPenDNSTTL {
+		return maxPenDNSTTL
+	}
+	return ttl
+}
+
+func (s *SplitDNSStub) resolvePenQuery(
+	ctx context.Context,
+	req *dns.Msg,
+	raw []byte,
+	zone string,
+	penDNS netip.Addr,
+	peers map[netip.Addr]key.NodePublic,
+	routesConfirmed bool,
+	mgr *penlockrt.Manager,
+	gateFn func() (locked, gatePending bool),
+	nowFn func() time.Time,
+) ([]byte, error) {
 	q := req.Question[0]
 	// Strict allowlist: pen services are IPv4 A records only. Every other query
 	// type (AAAA, HTTPS, SVCB, CNAME, DNAME, TXT, SRV, ANY, ...) returns an
@@ -465,6 +520,77 @@ func (s *SplitDNSStub) resolvePenQuery(ctx context.Context, req *dns.Msg, raw []
 	if !routesConfirmed || !penDNS.IsValid() || !penDNS.Is4() {
 		return packRcode(req, dns.RcodeServerFailure)
 	}
+
+	var locked, gatePending bool
+	if gateFn != nil {
+		locked, gatePending = gateFn()
+	}
+	if mgr != nil && mgr.IsLocked() {
+		locked = true
+	}
+
+	if gatePending {
+		return packRcode(req, dns.RcodeServerFailure)
+	}
+
+	var (
+		penLockActive bool
+		expectHome    bool
+		expectedPub   [penlock.PubKeySize]byte
+		corePub       [penlock.PubKeySize]byte
+	)
+	if locked {
+		if mgr == nil || mgr.LockPinViolation() != nil {
+			return packRcode(req, dns.RcodeServerFailure)
+		}
+		penLockActive = true
+		normQName := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(q.Name), "."))
+		if normQName == zone || normQName == "nodes."+zone || strings.HasSuffix(normQName, ".nodes."+zone) {
+			return packRcode(req, dns.RcodeNameError)
+		}
+		corePub = mgr.CoreNodePubKey()
+		if normQName == "home."+zone {
+			if corePub == ([penlock.PubKeySize]byte{}) || penDNS != peerstatus.PenCoreIPv4 {
+				return packRcode(req, dns.RcodeServerFailure)
+			}
+			expectHome = true
+			expectedPub = corePub
+		} else {
+			now := time.Now()
+			if nowFn != nil {
+				now = nowFn()
+			}
+			res, rerr := mgr.ResolveVerifiedSite(normQName, now.Unix())
+			if rerr != nil {
+				switch {
+				case errors.Is(rerr, verify.ErrClockUnsynced),
+					errors.Is(rerr, verify.ErrRevLogGap),
+					errors.Is(rerr, verify.ErrAuthorityNotReady),
+					errors.Is(rerr, penlockrt.ErrLockPinViolation):
+					return packRcode(req, dns.RcodeServerFailure)
+				case errors.Is(rerr, verify.ErrSiteNotFound),
+					errors.Is(rerr, verify.ErrSiteUnshared),
+					errors.Is(rerr, verify.ErrRevoked),
+					errors.Is(rerr, verify.ErrReservedFQDN),
+					errors.Is(rerr, verify.ErrExpired):
+					return packRcode(req, dns.RcodeNameError)
+				default:
+					return packRcode(req, dns.RcodeServerFailure)
+				}
+			}
+			if res.IsTombstone {
+				return packRcode(req, dns.RcodeNameError)
+			}
+			if res.NodePubKey == ([penlock.PubKeySize]byte{}) || (corePub != ([penlock.PubKeySize]byte{}) && res.NodePubKey == corePub) {
+				return packRcode(req, dns.RcodeServerFailure)
+			}
+			if res.FQDN != "" && !strings.EqualFold(res.FQDN, normQName) {
+				return packRcode(req, dns.RcodeServerFailure)
+			}
+			expectedPub = res.NodePubKey
+		}
+	}
+
 	replyWire, err := s.forwardPen(ctx, raw, penDNS)
 	if err != nil {
 		return packRcode(req, dns.RcodeServerFailure)
@@ -473,17 +599,28 @@ func (s *SplitDNSStub) resolvePenQuery(ctx context.Context, req *dns.Msg, raw []
 	if err := resp.Unpack(replyWire); err != nil || !validDNSReply(req, &resp) {
 		return packRcode(req, dns.RcodeServerFailure)
 	}
-	resp.Answer = filterPenAOnly(resp.Answer, q.Name, peers)
+	resp.Answer = filterPenAOnly(resp.Answer, q.Name, penDNS, peers, penLockActive, expectHome, expectedPub, corePub)
 	resp.Ns = nil
 	resp.Extra = nil
 	return resp.Pack()
 }
 
 // filterPenAOnly enforces a strict allowlist on pen DNS responses: keep ONLY
-// IPv4 A records whose owner name matches qname and whose address is a live
-// peer in the pen's Headscale netmap. CNAME, DNAME, HTTPS/SVCB, AAAA, mismatched
-// owner names, and off-mesh A records are all dropped.
-func filterPenAOnly(rrs []dns.RR, qname string, peers map[netip.Addr]bool) []dns.RR {
+// IPv4 A records whose owner name matches qname and whose address is a verified
+// live peer in the pen's Headscale netmap, clamping surviving TTLs to 1..5s on
+// cloned RRs. When penLockActive is true, records are additionally bound to
+// either exact home.<zone> at penDNS (100.64.0.1) + corePub, or a non-core peer
+// matching the verified SiteAttestation's expectedPub.
+func filterPenAOnly(
+	rrs []dns.RR,
+	qname string,
+	penDNS netip.Addr,
+	peers map[netip.Addr]key.NodePublic,
+	penLockActive bool,
+	expectHome bool,
+	expectedPub [penlock.PubKeySize]byte,
+	corePub [penlock.PubKeySize]byte,
+) []dns.RR {
 	if len(rrs) == 0 {
 		return nil
 	}
@@ -501,10 +638,38 @@ func filterPenAOnly(rrs []dns.RR, qname string, peers map[netip.Addr]bool) []dns
 		if !ok {
 			continue
 		}
-		if !peers[addr.Unmap()] {
+		addr = addr.Unmap()
+		if !addr.Is4() {
 			continue
 		}
-		out = append(out, a)
+		peerPub, ok := peers[addr]
+		if !ok || peerPub.IsZero() {
+			continue
+		}
+		if penLockActive {
+			peerPubBytes := penlock.NodePublicBytes(peerPub)
+			if expectHome {
+				if addr != penDNS || addr != peerstatus.PenCoreIPv4 || corePub == ([penlock.PubKeySize]byte{}) || peerPubBytes != corePub {
+					continue
+				}
+			} else {
+				if addr == penDNS || addr == peerstatus.PenCoreIPv4 {
+					continue
+				}
+				if expectedPub == ([penlock.PubKeySize]byte{}) || peerPubBytes != expectedPub {
+					continue
+				}
+				if corePub != ([penlock.PubKeySize]byte{}) && peerPubBytes == corePub {
+					continue
+				}
+			}
+		}
+		cp := *a
+		if len(a.A) > 0 {
+			cp.A = append(net.IP(nil), a.A...)
+		}
+		cp.Hdr.Ttl = clampPenDNSTTL(cp.Hdr.Ttl)
+		out = append(out, &cp)
 	}
 	return out
 }

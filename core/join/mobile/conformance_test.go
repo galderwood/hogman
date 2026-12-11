@@ -455,15 +455,22 @@ func TestQuintMobileSNIFilterConformanceReplay(t *testing.T) {
 	if len(cf.ModelSHA256) != 64 {
 		t.Fatalf("unexpected model_sha256=%q", cf.ModelSHA256)
 	}
-	modelPath := filepath.Join("..", "..", "..", "formal", "mobile-sni", "sni_filter.qnt")
-	modelBytes, err := os.ReadFile(modelPath)
-	if err != nil {
-		t.Fatalf("read Quint model %s: %v", modelPath, err)
-	}
-	modelSum := sha256.Sum256(modelBytes)
-	if gotSHA := hex.EncodeToString(modelSum[:]); gotSHA != cf.ModelSHA256 {
-		t.Fatalf("sni_conformance.json model_sha256=%s does not match %s (%s); regenerate via formal/mobile-sni/gen_conformance.mjs",
-			cf.ModelSHA256, modelPath, gotSHA)
+	// Verify on-disk sni_filter.qnt SHA-256 whenever the repo's top-level
+	// formal/ directory is present (normal git checkouts on Linux/macOS/Windows;
+	// omitted only inside isolated `core/` Docker build contexts). Normalize CRLF
+	// -> LF so Windows core.autocrlf checkouts hash identically to LF commits.
+	if _, dirErr := os.Stat(filepath.Join("..", "..", "..", "formal")); dirErr == nil {
+		modelPath := filepath.Join("..", "..", "..", "formal", "mobile-sni", "sni_filter.qnt")
+		modelBytes, err := os.ReadFile(modelPath)
+		if err != nil {
+			t.Fatalf("read Quint model %s: %v", modelPath, err)
+		}
+		modelBytes = bytes.ReplaceAll(modelBytes, []byte("\r\n"), []byte("\n"))
+		modelSum := sha256.Sum256(modelBytes)
+		if gotSHA := hex.EncodeToString(modelSum[:]); gotSHA != cf.ModelSHA256 {
+			t.Fatalf("sni_conformance.json model_sha256=%s does not match %s (%s); regenerate via formal/mobile-sni/gen_conformance.mjs",
+				cf.ModelSHA256, modelPath, gotSHA)
+		}
 	}
 	if len(cf.Traces) < 15 {
 		t.Fatalf("expected at least 15 conformance traces, got %d", len(cf.Traces))

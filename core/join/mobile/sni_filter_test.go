@@ -1226,3 +1226,321 @@ func TestOutboundSNIFilterHalfCloseFinGraceAndRevocation(t *testing.T) {
 	}
 	assertValidInboundRSTAck(t, rsts[0], clientIP, 59002, aliceIP, 443, 51, seq2+1)
 }
+
+func TestOutboundSNIFilterAsyncFlushUpdatePenIPSwapTOCTOU(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx := newTestPenLockFixture(t, zone)
+
+	clientIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	aliceIP := netip.MustParseAddr("100.64.0.9")
+	bobIP := netip.MustParseAddr("100.64.0.10")
+
+	aliceNode := key.NewNode().Public()
+	bobNode := key.NewNode().Public()
+	attackerNode := key.NewNode().Public()
+
+	fx.addDirectServerSite(t, "photos."+zone, testMemberAlice, "alice", aliceNode, 1, false)
+	fx.addDirectServerSite(t, "notes."+zone, testMemberTomb, "bob", bobNode, 1, false)
+
+	f := NewOutboundSNIFilter(zone)
+	f.nowFn = func() time.Time { return fx.now }
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx.coreNode,
+		aliceIP: aliceNode,
+		bobIP:   bobNode,
+	})
+	f.SetLockState(fx.mgr, true, false, fx.corePub)
+
+	bus := eventbus.New()
+	defer bus.Close()
+	mtun := newMockTUN()
+	w := tstun.Wrap(noopLogf, mtun, new(usermetric.Registry), bus)
+	defer w.Close()
+	f.AttachTunnel(w)
+	defer f.Close()
+	w.Start()
+
+	f.mu.Lock()
+	flushCh := f.flushCh
+	f.mu.Unlock()
+
+	// 1. Fill tstun's outbound injectionQueue so the async flush worker parks inside
+	// InjectOutboundContext on a benign flow to bobIP, deterministically queuing
+	// Alice's multi-segment ClientHello batch on flushCh before UpdatePen swaps aliceIP.
+	blockerPkt := buildTestTCP4Packet(clientIP, 60000, coreIP, 443, 1, 0, packet.TCPAck, []byte("blocker"))
+	blockerCount := 0
+	for w.TryInjectOutbound(bytes.Clone(blockerPkt)) == nil {
+		blockerCount++
+		if blockerCount > 64 {
+			t.Fatalf("unexpectedly large tstun injectionQueue (>64)")
+		}
+	}
+
+	sendTwoSegClientHello := func(srcPort uint16, dstIP netip.Addr, sni string) {
+		hello := buildSyntheticClientHello(sni, 1800)
+		mid := len(hello) / 2
+		syn := buildTestTCP4Packet(clientIP, srcPort, dstIP, 443, 100, 0, packet.TCPSyn, nil)
+		if res := w.PreFilterPacketOutboundToWireGuardEngineIntercept(parseTestPacket(syn), w); res != filter.Accept {
+			t.Fatalf("port %d SYN = %v, want Accept", srcPort, res)
+		}
+		seg1 := buildTestTCP4Packet(clientIP, srcPort, dstIP, 443, 101, 50, packet.TCPAck, hello[:mid])
+		seg2 := buildTestTCP4Packet(clientIP, srcPort, dstIP, 443, 101+uint32(mid), 50, packet.TCPAck, hello[mid:])
+		if res := w.PreFilterPacketOutboundToWireGuardEngineIntercept(parseTestPacket(seg1), w); res != filter.DropSilently {
+			t.Fatalf("port %d seg1 = %v, want DropSilently", srcPort, res)
+		}
+		if res := w.PreFilterPacketOutboundToWireGuardEngineIntercept(parseTestPacket(seg2), w); res != filter.DropSilently {
+			t.Fatalf("port %d seg2 = %v, want DropSilently", srcPort, res)
+		}
+	}
+
+	// Flow 0 to bobIP: worker dequeues it from flushCh and blocks on InjectOutboundContext.
+	sendTwoSegClientHello(60001, bobIP, "notes."+zone)
+	deadline := time.Now().Add(2 * time.Second)
+	for len(flushCh) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for flush worker to dequeue Flow 0")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Flow 1 to aliceIP (PubA): verified against PubA and queued on flushCh behind blocked worker.
+	sendTwoSegClientHello(60002, aliceIP, "photos."+zone)
+	if len(flushCh) != 1 {
+		t.Fatalf("expected Flow 1 batch queued on flushCh, got len=%d", len(flushCh))
+	}
+	genBefore := f.flushGen.Load()
+
+	// Interleaved UpdatePen swaps aliceIP from aliceNode (PubA) to attackerNode (PubB)!
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx.coreNode,
+		aliceIP: attackerNode,
+		bobIP:   bobNode,
+	})
+	if f.flushGen.Load() == genBefore {
+		t.Fatal("UpdatePen peer IP swap did not increment flushGen")
+	}
+
+	// Zero stale verified flows targeting aliceIP may remain immediately after UpdatePen.
+	f.mu.Lock()
+	for fk := range f.verified {
+		if fk.dstIP == aliceIP {
+			f.mu.Unlock()
+			t.Fatalf("stale verified flow %+v survived UpdatePen IP swap", fk)
+		}
+	}
+	f.mu.Unlock()
+
+	// Flow 2 to bobIP (still bobNode): acts as a strict FIFO barrier on flushCh after UpdatePen.
+	sendTwoSegClientHello(60003, bobIP, "notes."+zone)
+
+	// Drain tstun's InjectionQueue until both segments of barrier Flow 2 arrive.
+	// Because flushCh is FIFO, Flow 1 is guaranteed processed before Flow 2.
+	iq := w.InjectionQueue()
+	readErr := make(chan error, 1)
+	aliceInjected := 0
+	barrierSeen := 0
+	go func() {
+		slab := make([]byte, 64*1024)
+		pkts := make([]tun.ReadPacket, 1)
+		for barrierSeen < 2 {
+			n, err := iq.Read(slab, pkts)
+			if err != nil {
+				readErr <- err
+				return
+			}
+			if n == 0 {
+				continue
+			}
+			raw := slab[pkts[0].Offset : pkts[0].Offset+pkts[0].Size]
+			if len(raw) < 40 {
+				continue
+			}
+			var dst4 [4]byte
+			copy(dst4[:], raw[16:20])
+			dst := netip.AddrFrom4(dst4)
+			srcPort := binary.BigEndian.Uint16(raw[20:22])
+			if dst == aliceIP {
+				aliceInjected++
+			}
+			if dst == bobIP && srcPort == 60003 {
+				barrierSeen++
+			}
+		}
+		readErr <- nil
+	}()
+
+	select {
+	case err := <-readErr:
+		if err != nil {
+			t.Fatalf("InjectionQueue read failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for FIFO barrier Flow 2 (barrierSeen=%d)", barrierSeen)
+	}
+	if aliceInjected != 0 {
+		t.Fatalf("TOCTOU leak: %d buffered ClientHello packets flushed to swapped peer %v", aliceInjected, aliceIP)
+	}
+
+	// Follow-up data on Flow 1 triggers exactly one RST|ACK, then silent drop on retry.
+	var rsts [][]byte
+	injectIn := func(pkt []byte) bool { rsts = append(rsts, bytes.Clone(pkt)); return true }
+	app1 := buildTestTCP4Packet(clientIP, 60002, aliceIP, 443, 3000, 50, packet.TCPAck, []byte("after-swap-1"))
+	app2 := buildTestTCP4Packet(clientIP, 60002, aliceIP, 443, 3012, 50, packet.TCPAck, []byte("after-swap-2"))
+	if res := f.HandleOutboundPacket(parseTestPacket(app1), nil, injectIn); res != filter.DropSilently || len(rsts) != 1 {
+		t.Fatalf("first data after swap = (%v, rsts=%d), want (DropSilently, 1)", res, len(rsts))
+	}
+	if res := f.HandleOutboundPacket(parseTestPacket(app2), nil, injectIn); res != filter.DropSilently || len(rsts) != 1 {
+		t.Fatalf("second data after swap = (%v, rsts=%d), want (DropSilently, 1)", res, len(rsts))
+	}
+}
+
+func TestOutboundSNIFilterSetLockStateManagerSwapResetsFlows(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx1 := newTestPenLockFixture(t, zone)
+	fx2 := newTestPenLockFixture(t, zone)
+
+	clientIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	aliceIP := netip.MustParseAddr("100.64.0.9")
+	aliceNode := key.NewNode().Public()
+	// Site is attested ONLY in fx1, NOT in fx2.
+	fx1.addDirectServerSite(t, "photos."+zone, testMemberAlice, "alice", aliceNode, 1, false)
+
+	f := NewOutboundSNIFilter(zone)
+	f.nowFn = func() time.Time { return fx1.now }
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx1.coreNode,
+		aliceIP: aliceNode,
+	})
+	f.SetLockState(fx1.mgr, true, false, fx1.corePub)
+
+	// Verify flow under fx1.mgr.
+	hello := buildSyntheticClientHello("photos."+zone, 0)
+	syn := buildTestTCP4Packet(clientIP, 61001, aliceIP, 443, 100, 0, packet.TCPSyn, nil)
+	ch := buildTestTCP4Packet(clientIP, 61001, aliceIP, 443, 101, 50, packet.TCPAck, hello)
+	if f.HandleOutboundPacket(parseTestPacket(syn), nil, nil) != filter.Accept ||
+		f.HandleOutboundPacket(parseTestPacket(ch), nil, nil) != filter.Accept {
+		t.Fatal("initial handshake under mgr1 failed")
+	}
+
+	// Swap manager (keeping locked=true, gatePending=false, same corePub) -> must bump flushGen & reset flows!
+	genBefore := f.flushGen.Load()
+	f.SetLockState(fx2.mgr, true, false, fx1.corePub)
+	if f.flushGen.Load() == genBefore {
+		t.Fatal("SetLockState manager swap did not increment flushGen")
+	}
+	f.mu.Lock()
+	vLen := len(f.verified)
+	f.mu.Unlock()
+	if vLen != 0 {
+		t.Fatalf("verified flow survived manager swap (len=%d)", vLen)
+	}
+
+	var rsts [][]byte
+	injectIn := func(pkt []byte) bool { rsts = append(rsts, bytes.Clone(pkt)); return true }
+	data := buildTestTCP4Packet(clientIP, 61001, aliceIP, 443, 101+uint32(len(hello)), 50, packet.TCPAck, []byte("stale-flow"))
+	if res := f.HandleOutboundPacket(parseTestPacket(data), nil, injectIn); res != filter.DropSilently || len(rsts) != 1 {
+		t.Fatalf("data after manager swap = (%v, rsts=%d), want (DropSilently, 1)", res, len(rsts))
+	}
+}
+
+func TestOutboundSNIFilterFlushOverflowPartialFinAndQueuedExpiry(t *testing.T) {
+	zone := "bobo.pens.example.com"
+	fx := newTestPenLockFixture(t, zone)
+
+	clientIP := netip.MustParseAddr("100.64.0.12")
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	aliceIP := netip.MustParseAddr("100.64.0.9")
+	bobIP := netip.MustParseAddr("100.64.0.10")
+	aliceNode := key.NewNode().Public()
+	bobNode := key.NewNode().Public()
+
+	fx.addDirectServerSite(t, "photos."+zone, testMemberAlice, "alice", aliceNode, 1, false)
+	fx.addDirectServerSite(t, "notes."+zone, testMemberTomb, "bob", bobNode, 1, false)
+
+	curNow := fx.now
+	f := NewOutboundSNIFilter(zone)
+	f.nowFn = func() time.Time { return curNow }
+	f.flushCh = make(chan sniFlushBatch, 1)
+	f.UpdatePen(zone, coreIP, map[netip.Addr]key.NodePublic{
+		coreIP:  fx.coreNode,
+		aliceIP: aliceNode,
+		bobIP:   bobNode,
+	})
+	f.SetLockState(fx.mgr, true, false, fx.corePub)
+
+	var rsts [][]byte
+	injectIn := func(pkt []byte) bool { rsts = append(rsts, bytes.Clone(pkt)); return true }
+
+	// 1. Partial ClientHello (needMore == true) carrying TCP FIN must reject + RST immediately.
+	helloA := buildSyntheticClientHello("photos."+zone, 1800)
+	midA := len(helloA) / 2
+	synFin := buildTestTCP4Packet(clientIP, 62001, aliceIP, 443, 100, 0, packet.TCPSyn, nil)
+	if res := f.handleOutboundPacket(parseTestPacket(synFin), nil, injectIn, true); res != filter.Accept {
+		t.Fatalf("partial-FIN SYN = %v, want Accept", res)
+	}
+	part1Fin := buildTestTCP4Packet(clientIP, 62001, aliceIP, 443, 101, 50, packet.TCPAck|packet.TCPFin, helloA[:midA])
+	if res := f.handleOutboundPacket(parseTestPacket(part1Fin), nil, injectIn, true); res != filter.DropSilently || len(rsts) != 1 {
+		t.Fatalf("partial ClientHello+FIN = (%v, rsts=%d), want (DropSilently, 1)", res, len(rsts))
+	}
+	assertValidInboundRSTAck(t, rsts[0], clientIP, 62001, aliceIP, 443, 50, 101+uint32(midA)+1)
+
+	// 2. Async flushCh overflow must fail closed: do NOT promote flow to verified, emit 1 RST|ACK.
+	rsts = nil
+	syn1 := buildTestTCP4Packet(clientIP, 62002, aliceIP, 443, 100, 0, packet.TCPSyn, nil)
+	seg1a := buildTestTCP4Packet(clientIP, 62002, aliceIP, 443, 101, 50, packet.TCPAck, helloA[:midA])
+	seg1b := buildTestTCP4Packet(clientIP, 62002, aliceIP, 443, 101+uint32(midA), 50, packet.TCPAck, helloA[midA:])
+	if f.handleOutboundPacket(parseTestPacket(syn1), nil, injectIn, true) != filter.Accept ||
+		f.handleOutboundPacket(parseTestPacket(seg1a), nil, injectIn, true) != filter.DropSilently ||
+		f.handleOutboundPacket(parseTestPacket(seg1b), nil, injectIn, true) != filter.DropSilently {
+		t.Fatal("flow 1 queueing failed")
+	}
+	if len(f.flushCh) != 1 {
+		t.Fatalf("flushCh len = %d, want 1", len(f.flushCh))
+	}
+
+	helloB := buildSyntheticClientHello("notes."+zone, 1800)
+	midB := len(helloB) / 2
+	syn2 := buildTestTCP4Packet(clientIP, 62003, bobIP, 443, 200, 0, packet.TCPSyn, nil)
+	seg2a := buildTestTCP4Packet(clientIP, 62003, bobIP, 443, 201, 60, packet.TCPAck, helloB[:midB])
+	seg2b := buildTestTCP4Packet(clientIP, 62003, bobIP, 443, 201+uint32(midB), 60, packet.TCPAck, helloB[midB:])
+	if f.handleOutboundPacket(parseTestPacket(syn2), nil, injectIn, true) != filter.Accept ||
+		f.handleOutboundPacket(parseTestPacket(seg2a), nil, injectIn, true) != filter.DropSilently {
+		t.Fatal("flow 2 SYN/seg1 failed")
+	}
+	if res := f.handleOutboundPacket(parseTestPacket(seg2b), nil, injectIn, true); res != filter.DropSilently || len(rsts) != 1 {
+		t.Fatalf("overflow flow 2 seg2 = (%v, rsts=%d), want (DropSilently, 1)", res, len(rsts))
+	}
+	assertValidInboundRSTAck(t, rsts[0], clientIP, 62003, bobIP, 443, 60, 201+uint32(len(helloB)))
+
+	fk2 := flowKey{srcIP: clientIP, srcPort: 62003, dstIP: bobIP, dstPort: 443}
+	f.mu.Lock()
+	_, verified2 := f.verified[fk2]
+	bf2, blocked2 := f.blocked[fk2]
+	f.mu.Unlock()
+	if verified2 {
+		t.Fatal("overflowed flow must NOT be inserted into verified table")
+	}
+	if !blocked2 || bf2.needRST {
+		t.Fatalf("overflowed flow blocked state = (ok=%v, needRST=%v), want (true, false)", blocked2, bf2.needRST)
+	}
+
+	// 3. Queued ClientHello batch whose site attestation expires before drainFlushBatch
+	//    (with unchanged stateGen and flushGen) must be dropped with 0 packets injected.
+	genBefore := f.flushGen.Load()
+	stateBefore := fx.mgr.StateGeneration()
+	curNow = curNow.Add(3700 * time.Second) // past addDirectServerSite +3600s ExpiresAt
+	if f.flushGen.Load() != genBefore || fx.mgr.StateGeneration() != stateBefore {
+		t.Fatal("unexpected flushGen/stateGen change during pure clock advance")
+	}
+	batch := <-f.flushCh
+	var outPkts [][]byte
+	injected := f.drainFlushBatch(context.Background(), batch, func(pkt []byte) bool {
+		outPkts = append(outPkts, bytes.Clone(pkt))
+		return true
+	})
+	if injected != 0 || len(outPkts) != 0 {
+		t.Fatalf("expired queued ClientHello batch leaked %d packets", injected)
+	}
+}

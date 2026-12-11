@@ -1,0 +1,1 @@
+- `core/join/mobile`: fixed an async multi-segment ClientHello flush TOCTOU on `UpdatePen` peer IP swaps, reset flows on `SetLockState` manager swaps, enforced one-shot `RST|ACK` on blocked data segments, and added a Quint formal model with deterministic Go conformance replay (`formal/mobile-sni/`).

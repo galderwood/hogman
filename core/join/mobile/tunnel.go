@@ -479,6 +479,7 @@ func (c *Controller) watchTunnel(at *activeTunnel, meta *PenMeta, hadAuthKey boo
 
 		if at.sniFilter != nil {
 			at.sniFilter.UpdatePen(at.zone, plan.PenDNS, plan.VerifiedPeers)
+			at.sniFilter.PurgeInvalidVerifiedFlows()
 		}
 
 		if changed {

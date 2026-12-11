@@ -414,7 +414,7 @@ func fromLink(name, raw string, o StartOptions, u *ui.UI) (*state.ShareConfig, s
 		return nil, "", nil, clierr.Errorf("that is a personal join/invite code. Use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
 	}
 	if l.IsPenCode && !o.FromCode && pendingPin == nil {
-		return nil, "", nil, clierr.Errorf("pen codes join a personal device, not a shared host. To share with a one-time setup code (from Shared → Share something → On another computer on your pen's home page), pass --code <pen>/<code>")
+		return nil, "", nil, clierr.Errorf("pen codes join a personal device, not a shared host. To share with a one-time setup code (from Shared → Share something → On another computer on your pen's home page), pass --link-stdin and paste <pen>/<code> when prompted")
 	}
 	isShortServerCode := l.InviteToken != "" && (l.ForShare || (o.FromCode && l.ShortCode != "") || (pendingPin != nil && l.ShortCode != ""))
 	if l.DeviceKey == "" && !isShortServerCode {

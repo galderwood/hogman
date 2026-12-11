@@ -1,0 +1,4 @@
+- `core/portal`, `core/join`, `core/join-page`: made Name and Port optional when generating a one-time server setup code in **Shared → Share something → On another computer**, and removed server setup codes from rendered command arguments:
+  - Allowed minting a one-time server setup code with blank Name and Port (still rejecting invalid or taken non-empty values), rendering placeholder commands (`~/hogman share <name> <port> --link-stdin`) that live-fill as Name/Port are entered without minting an extra key.
+  - Kept one-time setup codes out of CLI `argv` and shell history by rendering `--link-stdin` commands alongside a dedicated copyable setup code box (`<pen>/xxxx-xxxx-xxxx`).
+  - Updated `hogman share ... --link-stdin` to accept bare `<pen>/xxxx-xxxx-xxxx` server setup codes and prompt with masked terminal input when invoked interactively.

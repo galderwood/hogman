@@ -306,6 +306,28 @@ func TestShareCodeFlagAndOneStepDeviceCodeRedeem(t *testing.T) {
 			t.Fatalf("private-name got (%q, %q, %q)", gotName, gotTarget, gotRawLink)
 		}
 
+		// --link-stdin with bare <pen>/<code> wires both rawLink and shareCode (FromCode=true) without putting code in argv.
+		for _, tc := range []struct {
+			args     []string
+			wantName string
+		}{
+			{args: []string{"share", "photos", "8080", "--link-stdin"}, wantName: "photos"},
+			{args: []string{"share", "--private-name", "8080", "--link-stdin"}, wantName: ""},
+		} {
+			gotName, gotTarget, gotRawLink, gotCode = "", "", "", ""
+			uStdin := &ui.UI{In: strings.NewReader("bobo/k7m4-p9x2-q3w8\n"), Out: &out, Err: &out}
+			hStdin := h
+			hStdin.ui = uStdin
+			c := newRootCmd(hStdin)
+			c.SetArgs(tc.args)
+			if err := c.Execute(); err != nil {
+				t.Fatalf("share %v: %v", tc.args, err)
+			}
+			if gotName != tc.wantName || gotTarget != "8080" || gotRawLink != "bobo/k7m4-p9x2-q3w8" || gotCode != "bobo/k7m4-p9x2-q3w8" {
+				t.Fatalf("share %v got (%q, %q, %q, %q)", tc.args, gotName, gotTarget, gotRawLink, gotCode)
+			}
+		}
+
 		// Mutual exclusivity with --link-stdin and positional link.
 		for _, badArgs := range [][]string{
 			{"share", "photos", "8080", "--code", "bobo/k7m4-p9x2-q3w8", "--link-stdin"},

@@ -398,16 +398,35 @@ export function parseJoinHash(rawHash, host) {
   return out;
 }
 
-export function buildShareArgs({ name = '', target = '', privateName = false, note = '', pen = '' } = {}) {
+export function buildShareArgs({
+  name = '',
+  target = '',
+  privateName = false,
+  note = '',
+  pen = '',
+  allowPlaceholders = false,
+} = {}) {
   const errors = {};
   let cleanName = '';
+  let placeholderName = false;
   if (!privateName) {
-    const nameRes = validateShareName(name);
-    if (!nameRes.ok) errors.name = nameRes.error;
-    else cleanName = nameRes.value;
+    if (allowPlaceholders && String(name ?? '').trim() === '') {
+      placeholderName = true;
+    } else {
+      const nameRes = validateShareName(name);
+      if (!nameRes.ok) errors.name = nameRes.error;
+      else cleanName = nameRes.value;
+    }
   }
-  const targetRes = validateShareTarget(target);
-  if (!targetRes.ok) errors.target = targetRes.error;
+  let targetRes;
+  let placeholderTarget = false;
+  if (allowPlaceholders && String(target ?? '').trim() === '') {
+    placeholderTarget = true;
+    targetRes = { ok: true, value: '', kind: 'placeholder' };
+  } else {
+    targetRes = validateShareTarget(target);
+    if (!targetRes.ok) errors.target = targetRes.error;
+  }
 
   const noteRes = validateShareNote(note);
   if (!noteRes.ok) errors.note = noteRes.error;
@@ -432,12 +451,20 @@ export function buildShareArgs({ name = '', target = '', privateName = false, no
   if (privateName) {
     unixParts.push('--private-name');
     winArgs.push(quotePowerShellArg('--private-name'));
+  } else if (placeholderName) {
+    unixParts.push('<name>');
+    winArgs.push(quotePowerShellArg('<name>'));
   } else {
     unixParts.push(quotePosixArg(cleanName));
     winArgs.push(quotePowerShellArg(cleanName));
   }
-  unixParts.push(quotePosixArg(targetRes.value, { expandTilde: expandFolder }));
-  winArgs.push(quotePowerShellArg(targetRes.value, { expandTilde: expandFolder }));
+  if (placeholderTarget) {
+    unixParts.push('<port>');
+    winArgs.push(quotePowerShellArg('<port>'));
+  } else {
+    unixParts.push(quotePosixArg(targetRes.value, { expandTilde: expandFolder }));
+    winArgs.push(quotePowerShellArg(targetRes.value, { expandTilde: expandFolder }));
+  }
 
   if (noteRes.value) {
     unixParts.push(`--note=${quotePosixLiteral(noteRes.value)}`);
@@ -454,6 +481,7 @@ export function buildShareArgs({ name = '', target = '', privateName = false, no
       privateName: Boolean(privateName),
       note: noteRes.value,
       pen: cleanPen,
+      hasPlaceholders: placeholderName || placeholderTarget,
     },
     unixArgs: unixParts.join(' '),
     winArgs,
@@ -522,7 +550,14 @@ export function buildLocalShareCommands({ name = '', target = '', privateName = 
   };
 }
 
-export function buildJoinCommands({ host, cleanLink, forShare = false, isWork = false, share = null }) {
+export function buildJoinCommands({
+  host,
+  cleanLink,
+  forShare = false,
+  isWork = false,
+  share = null,
+  allowPlaceholders = false,
+}) {
   const hashIdx = String(cleanLink || '').indexOf('#');
   const parsedShort = hashIdx >= 0 ? parseJoinHash(cleanLink.slice(hashIdx), host) : null;
   const shortJoin = parsedShort && parsedShort.ok && parsedShort.shortJoin ? parsedShort.shortJoin : '';
@@ -548,7 +583,7 @@ export function buildJoinCommands({ host, cleanLink, forShare = false, isWork = 
   const shareInput = share ?? (isWork
     ? { name: 'cooler-1', target: 'http://192.168.1.40', privateName: false, note: '' }
     : { name: 'blog', target: '8080', privateName: false, note: '' });
-  const built = buildShareArgs(shareInput);
+  const built = buildShareArgs({ ...shareInput, allowPlaceholders });
   if (!built.ok) {
     return {
       ok: false,
@@ -573,11 +608,13 @@ export function buildJoinCommands({ host, cleanLink, forShare = false, isWork = 
     winStartCmd: buildWindowsStartCommand(host, cleanLink, psArgs),
     winStartStdinCmd: buildWindowsStartStdinCommand(host, psArgs),
     winManualCmd: buildWindowsManualCommand(host, cleanLink, winVerb),
+    // Never embed the one-time server setup code in CLI argv; read via --link-stdin
+    // (masked TTY prompt or piped stdin) instead of --code <secret>.
+    existingCmd: `~/hogman ${built.unixArgs} --link-stdin`,
+    winExistingCmd: `& "$env:USERPROFILE\\hogman.exe" ${built.winArgs.join(' ')} '--link-stdin'`,
   };
   if (shortJoin) {
     out.shortJoin = shortJoin;
-    out.existingCmd = `~/hogman ${built.unixArgs} --code ${quotePosixArg(shortJoin)}`;
-    out.winExistingCmd = `& "$env:USERPROFILE\\hogman.exe" ${built.winArgs.join(' ')} '--code' ${quotePowerShellArg(shortJoin)}`;
   }
   return out;
 }

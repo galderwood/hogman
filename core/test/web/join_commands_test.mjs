@@ -572,11 +572,38 @@ test('parseJoinHash and buildJoinCommands handle short one-time #d=, #i=, #s= co
   });
   assert.equal(srvCmds.ok, true);
   assert.equal(srvCmds.startCmd, `curl -fsS https://${HOST}/start | sh -s -- s=k7m4-p9x2-q3w8 share photos ~/Photos`);
-  assert.equal(srvCmds.existingCmd, '~/hogman share photos ~/Photos --code example/k7m4-p9x2-q3w8');
+  assert.equal(srvCmds.existingCmd, '~/hogman share photos ~/Photos --link-stdin');
   assert.equal(
     srvCmds.winExistingCmd,
-    `& "$env:USERPROFILE\\hogman.exe" 'share' 'photos' ($HOME + '\\Photos') '--code' 'example/k7m4-p9x2-q3w8'`,
+    `& "$env:USERPROFILE\\hogman.exe" 'share' 'photos' ($HOME + '\\Photos') '--link-stdin'`,
   );
+
+  // Placeholder mode allows blank Name/Port while still rejecting malformed non-empty fields.
+  const blankCmds = buildJoinCommands({
+    host: HOST,
+    cleanLink: srv.cleanLink,
+    forShare: true,
+    share: { name: '', target: '', privateName: false, note: '' },
+    allowPlaceholders: true,
+  });
+  assert.equal(blankCmds.ok, true);
+  assert.equal(blankCmds.existingCmd, '~/hogman share <name> <port> --link-stdin');
+  assert.equal(blankCmds.startStdinCmd, `curl -fsS https://${HOST}/start | sh -s -- --link-stdin share <name> <port>`);
+  assert.equal(
+    blankCmds.winExistingCmd,
+    `& "$env:USERPROFILE\\hogman.exe" 'share' '<name>' '<port>' '--link-stdin'`,
+  );
+  assert.ok(!blankCmds.existingCmd.includes('k7m4-p9x2-q3w8'));
+  assert.ok(!blankCmds.startStdinCmd.includes('k7m4-p9x2-q3w8'));
+  const badBlank = buildJoinCommands({
+    host: HOST,
+    cleanLink: srv.cleanLink,
+    forShare: true,
+    share: { name: 'BAD!', target: '', privateName: false, note: '' },
+    allowPlaceholders: true,
+  });
+  assert.equal(badBlank.ok, false);
+  assert.ok(badBlank.errors.name);
 });
 
 test('initJoinPage shows #fresh-banner for &fresh=1 owner redirects and exposes --code existing commands for #s=', async () => {
@@ -620,7 +647,7 @@ test('initJoinPage shows #fresh-banner for &fresh=1 owner redirects and exposes 
   assert.equal(elems.get('cmd-existing').textContent, '~/hogman join example/k7m4-p9x2-q3w8');
   assert.ok(!elems.get('cmd').textContent.includes('fresh=1'));
 
-  // Now verify #s= share builder also reveals unix-existing-box with --code once valid.
+  // Now verify #s= share builder also reveals unix-existing-box with --link-stdin (no secret in argv) once valid.
   const dom2 = makeJoinDOM();
   for (const id of ['fresh-banner', 'unix-existing-box', 'cmd-existing', 'win-existing-box', 'win-cmd-existing']) {
     dom2.elems.set(id, { id, textContent: '', hidden: true, onclick: null, setAttribute() {}, replaceChildren() {} });
@@ -643,7 +670,7 @@ test('initJoinPage shows #fresh-banner for &fresh=1 owner redirects and exposes 
   dom2.elems.get('share-name').oninput();
   dom2.presets[1].onclick();
   assert.equal(dom2.elems.get('unix-existing-box').hidden, false);
-  assert.equal(dom2.elems.get('cmd-existing').textContent, '~/hogman share photos ~/Photos --code example/k7m4-p9x2-q3w8');
+  assert.equal(dom2.elems.get('cmd-existing').textContent, '~/hogman share photos ~/Photos --link-stdin');
   assert.equal(dom2.elems.get('cmd').textContent, `curl -fsS https://${HOST}/start | sh -s -- s=k7m4-p9x2-q3w8 share photos ~/Photos`);
 });
 

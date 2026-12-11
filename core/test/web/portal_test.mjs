@@ -664,15 +664,15 @@ test('createDevicesSection unifies member/admin device lists, filters Mine|All|P
   assert.equal(byId.newlink.hidden, true);
 });
 
-test('createHostBuilderSection enforces explicit click minting, --link-stdin toggle, single-key fresh revoke, and expiry', async () => {
+test('createHostBuilderSection allows optional Name/Port in remote mode, keeps secrets out of argv (--link-stdin), and manages key lifecycle', async () => {
   const ids = [
     'host-mode-hint', 'host-name', 'host-name-row', 'host-private', 'host-target-label',
     'host-target', 'host-note', 'host-note-label', 'host-preview', 'host-name-err',
     'host-target-err', 'host-note-err', 'host-step3-title', 'host-remote-cta',
     'host-get-cmd', 'host-remote-cta-hint', 'host-cmd-box', 'host-cmd-lead',
     'host-cmd', 'host-copy', 'host-fresh-cmd', 'host-copied', 'host-link-expires',
-    'host-existing-box', 'host-existing-cmd', 'host-copy-existing',
-    'host-stdin-row', 'host-stdin', 'host-stdin-link-wrap', 'host-stdin-link-lead',
+    'host-existing-box', 'host-existing-lead', 'host-existing-cmd', 'host-copy-existing',
+    'host-stdin-link-wrap', 'host-stdin-link-lead',
     'host-stdin-link', 'host-copy-stdin-link', 'host-key-warn', 'host-wizard-tip',
     'host-browser-details', 'host-share-link', 'host-copy-link', 'host-remote-err',
   ];
@@ -796,7 +796,7 @@ test('createHostBuilderSection enforces explicit click minting, --link-stdin tog
   assert.equal(byId['host-get-cmd'].disabled, false);
   assert.equal(apiCalls.length, 0);
 
-  // Explicit click on "Get command for that computer" mints key #101 and reveals single command box + --code shortcut.
+  // Explicit click on "Generate setup code" mints key #101, keeps secret out of argv, and shows bare code separately.
   await byId['host-get-cmd'].onclick();
   assert.deepEqual(apiCalls[0], { method: 'POST', path: '/devices', body: { kind: 'server' } });
   assert.equal(keysChangedCalls, 1);
@@ -805,33 +805,36 @@ test('createHostBuilderSection enforces explicit click minting, --link-stdin tog
   assert.equal(byId['host-copy'].disabled, false);
   assert.equal(byId['host-key-warn'].hidden, false);
   assert.ok(byId['host-link-expires'].textContent.includes('7 days'));
-  assert.ok(byId['host-cmd'].textContent.includes(`s=k7m4-p9x2-q3w1 share photos ~/Photos --note='Bob\u2019s trips'`));
+  assert.equal(byId['host-cmd'].textContent, `~/hogman share photos ~/Photos --note='Bob\u2019s trips' --link-stdin`);
+  assert.ok(!byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w1'), 'primary command must not embed secret code in argv');
   assert.equal(byId['host-existing-box'].hidden, false);
-  assert.equal(byId['host-existing-cmd'].textContent, `~/hogman share photos ~/Photos --note='Bob\u2019s trips' --code demo/k7m4-p9x2-q3w1`);
-  assert.equal(byId['host-stdin-link-wrap'].hidden, true);
-
-  // Checking "Keep the one-time key out of shell history" removes secret from command and reveals setup link.
-  byId['host-stdin'].checked = true;
-  byId['host-stdin'].onchange();
-  assert.ok(byId['host-cmd'].textContent.includes('--link-stdin share photos ~/Photos'));
-  assert.ok(!byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w1'), 'stdin command must not embed secret code');
-  assert.equal(byId['host-existing-box'].hidden, true);
+  assert.equal(
+    byId['host-existing-cmd'].textContent,
+    `curl -fsS https://demo.gate.hogman.network/start | sh -s -- --link-stdin share photos ~/Photos --note='Bob\u2019s trips'`,
+  );
+  assert.ok(!byId['host-existing-cmd'].textContent.includes('k7m4-p9x2-q3w1'), 'install command must not embed secret code in argv');
   assert.equal(byId['host-stdin-link-wrap'].hidden, false);
-  assert.equal(byId['host-stdin-link'].textContent, 'https://demo.gate.hogman.network/join#s=k7m4-p9x2-q3w1');
+  assert.equal(byId['host-stdin-link'].textContent, 'demo/k7m4-p9x2-q3w1');
+  await byId['host-copy-stdin-link'].onclick();
+  assert.equal(copied, 'demo/k7m4-p9x2-q3w1');
 
-  // Windows + stdin emits -LinkStdin without embedding code.
+  // Windows emits --link-stdin and -LinkStdin without embedding secret code in argv.
   osBtns[1].onclick();
-  assert.ok(byId['host-cmd'].textContent.includes('-LinkStdin'));
+  assert.equal(
+    byId['host-cmd'].textContent,
+    `& "$env:USERPROFILE\\hogman.exe" 'share' 'photos' ($HOME + '\\Photos') '--note=Bob\u2019\u2019s trips' '--link-stdin'`,
+  );
   assert.ok(!byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w1'));
+  assert.ok(byId['host-existing-cmd'].textContent.includes('-LinkStdin'));
+  assert.ok(!byId['host-existing-cmd'].textContent.includes('k7m4-p9x2-q3w1'));
   osBtns[0].onclick();
 
-  // "Generate a fresh command" revokes ONLY key #101 before minting key #102.
-  byId['host-stdin'].checked = false;
-  byId['host-stdin'].onchange();
+  // "Generate a fresh setup code" revokes ONLY key #101 before minting key #102.
   await byId['host-fresh-cmd'].onclick();
   assert.deepEqual(apiCalls[1], { method: 'DELETE', path: '/device-keys/101', body: undefined });
   assert.deepEqual(apiCalls[2], { method: 'POST', path: '/devices', body: { kind: 'server' } });
-  assert.ok(byId['host-cmd'].textContent.includes('s=k7m4-p9x2-q3w2'));
+  assert.equal(byId['host-stdin-link'].textContent, 'demo/k7m4-p9x2-q3w2');
+  assert.ok(!byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w2'));
   assert.equal(keysChangedCalls, 2);
 
   // If DELETE fails with non-404 (500), fresh generate aborts without minting a second key.
@@ -839,14 +842,14 @@ test('createHostBuilderSection enforces explicit click minting, --link-stdin tog
   await byId['host-fresh-cmd'].onclick();
   assert.equal(apiCalls.length, 4); // only the failed DELETE, no POST
   assert.equal(byId['host-remote-err'].hidden, false);
-  assert.ok(byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w2'));
+  assert.equal(byId['host-stdin-link'].textContent, 'demo/k7m4-p9x2-q3w2');
 
   // If prior key returned 404 (already used/expired), fresh generate proceeds cleanly to mint #103.
   failDeleteStatus = 404;
   await byId['host-fresh-cmd'].onclick();
   assert.deepEqual(apiCalls[4], { method: 'DELETE', path: '/device-keys/102', body: undefined });
   assert.deepEqual(apiCalls[5], { method: 'POST', path: '/devices', body: { kind: 'server' } });
-  assert.ok(byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w3'));
+  assert.equal(byId['host-stdin-link'].textContent, 'demo/k7m4-p9x2-q3w3');
   failDeleteStatus = 0;
 
   // Private random name hides name row and works even if name box held a taken name.
@@ -856,6 +859,7 @@ test('createHostBuilderSection enforces explicit click minting, --link-stdin tog
   assert.equal(byId['host-name-row'].hidden, true);
   assert.equal(byId['host-copy'].disabled, false);
   assert.ok(byId['host-cmd'].textContent.includes('share --private-name ~/Photos'));
+  assert.ok(byId['host-cmd'].textContent.includes('--link-stdin'));
 
   // External cancellation of key #103 clears the box and returns to CTA cleanly.
   section.notifyKeyCancelled(103);
@@ -865,7 +869,7 @@ test('createHostBuilderSection enforces explicit click minting, --link-stdin tog
   // Mint #104, verify stale pre-mint pending_device_keys fetch is ignored, then redeemed key clears box immediately.
   await byId['host-get-cmd'].onclick();
   assert.equal(byId['host-cmd-box'].hidden, false);
-  assert.ok(byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w4'));
+  assert.equal(byId['host-stdin-link'].textContent, 'demo/k7m4-p9x2-q3w4');
   // A fetch started BEFORE minting (fetchedAt < mintedAt) must NOT wipe the freshly minted key.
   section.syncPendingKeys([], { fetchedAt: nowMs - 100 });
   assert.equal(byId['host-cmd-box'].hidden, false);
@@ -881,9 +885,65 @@ test('createHostBuilderSection enforces explicit click minting, --link-stdin tog
   assert.equal(byId['host-stdin-link'].textContent, '');
   assert.match(byId['host-remote-cta-hint'].textContent, /used or cancelled/i);
 
-  // Mint #105 and verify Copy click rejects an expired code even if setInterval has not ticked yet.
+  // Optional Name & Port in remote mode: clearing both still allows minting immediately with template placeholders,
+  // rejects invalid non-empty values, and live-fills without minting an extra key.
+  byId['host-private'].checked = false;
+  byId['host-private'].onchange();
+  byId['host-name'].value = '';
+  byId['host-name'].oninput();
+  byId['host-target'].value = '';
+  byId['host-target'].oninput();
+  byId['host-note'].value = '';
+  byId['host-note'].oninput();
+  assert.equal(byId['host-name-err'].hidden, true);
+  assert.equal(byId['host-target-err'].hidden, true);
+  assert.equal(byId['host-get-cmd'].disabled, false, 'blank Name/Port must allow minting in remote mode');
+
+  // Invalid non-empty Name or taken Name still disables minting.
+  byId['host-name'].value = 'taken';
+  byId['host-name'].oninput();
+  assert.equal(byId['host-get-cmd'].disabled, true);
+  byId['host-name'].value = 'BAD NAME!';
+  byId['host-name'].oninput();
+  assert.equal(byId['host-get-cmd'].disabled, true);
+  byId['host-name'].value = '';
+  byId['host-name'].oninput();
+  assert.equal(byId['host-get-cmd'].disabled, false);
+
+  // Invalid non-empty Target still disables minting.
+  byId['host-target'].value = '99999';
+  byId['host-target'].oninput();
+  assert.equal(byId['host-get-cmd'].disabled, true);
+  byId['host-target'].value = '';
+  byId['host-target'].oninput();
+  assert.equal(byId['host-get-cmd'].disabled, false);
+
+  // Mint #105 with blank Name & Port -> renders template placeholders + bare copyable code, zero secret in argv.
+  const callsBeforeBlankMint = apiCalls.length;
   await byId['host-get-cmd'].onclick();
+  assert.equal(apiCalls.length, callsBeforeBlankMint + 1);
   assert.equal(byId['host-cmd-box'].hidden, false);
+  assert.equal(byId['host-copy'].disabled, false);
+  assert.equal(byId['host-cmd'].textContent, '~/hogman share <name> <port> --link-stdin');
+  assert.equal(
+    byId['host-existing-cmd'].textContent,
+    'curl -fsS https://demo.gate.hogman.network/start | sh -s -- --link-stdin share <name> <port>',
+  );
+  assert.equal(byId['host-stdin-link'].textContent, 'demo/k7m4-p9x2-q3w1');
+
+  // Typing Name and Port after minting live-fills the command with zero extra API calls.
+  byId['host-name'].value = 'media';
+  byId['host-name'].oninput();
+  byId['host-target'].value = '8096';
+  byId['host-target'].oninput();
+  assert.equal(apiCalls.length, callsBeforeBlankMint + 1, 'live-fill must not mint another key');
+  assert.equal(byId['host-cmd'].textContent, '~/hogman share media 8096 --link-stdin');
+  assert.equal(
+    byId['host-existing-cmd'].textContent,
+    'curl -fsS https://demo.gate.hogman.network/start | sh -s -- --link-stdin share media 8096',
+  );
+
+  // Verify Copy click rejects an expired code even if setInterval has not ticked yet.
   copied = '';
   nowMs += 7 * 86400 * 1000 + 1000;
   await byId['host-copy'].onclick();
@@ -892,6 +952,15 @@ test('createHostBuilderSection enforces explicit click minting, --link-stdin tog
   assert.equal(byId['host-cmd-box'].hidden, true);
   assert.equal(byId['host-key-warn'].hidden, true);
   assert.match(byId['host-remote-cta-hint'].textContent, /expired/i);
+
+  // Local mode remains unchanged (still requires Name and Target).
+  byId['host-name'].value = '';
+  byId['host-name'].oninput();
+  byId['host-target'].value = '';
+  byId['host-target'].oninput();
+  modeBtns[0].onclick();
+  assert.equal(byId['host-copy'].disabled, true);
+  modeBtns[1].onclick();
 
   // Mint #106 and verify interval tick expiry also clears command and returns to CTA cleanly.
   await byId['host-get-cmd'].onclick();

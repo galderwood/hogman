@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -469,25 +470,28 @@ func TestPenLockUnconditionalAcrossAllShareTypes(t *testing.T) {
 	}))
 	defer httpBackend.Close()
 
-	// 3. Unix socket backend fixture.
+	// 3. Unix socket backend fixture (Unix only).
 	var unixHits atomic.Int32
-	sockDir, err := os.MkdirTemp("", "hlk")
-	if err != nil {
-		t.Fatal(err)
+	var sockPath string
+	if runtime.GOOS != "windows" {
+		sockDir, err := os.MkdirTemp("", "hlk")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath = filepath.Join(sockDir, "app.sock")
+		unixLn, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unixSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			unixHits.Add(1)
+			w.Header().Set("X-Seen-Handle", r.Header.Get("X-Hogman-Handle"))
+			_, _ = io.WriteString(w, "unix-ok")
+		})}
+		go func() { _ = unixSrv.Serve(unixLn) }()
+		t.Cleanup(func() { _ = unixSrv.Close() })
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sockPath := filepath.Join(sockDir, "app.sock")
-	unixLn, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	unixSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		unixHits.Add(1)
-		w.Header().Set("X-Seen-Handle", r.Header.Get("X-Hogman-Handle"))
-		_, _ = io.WriteString(w, "unix-ok")
-	})}
-	go func() { _ = unixSrv.Serve(unixLn) }()
-	t.Cleanup(func() { _ = unixSrv.Close() })
 
 	// Lying legacy resolver that claims "owner" if ever invoked on a locked pen.
 	var legacyResolverCalls atomic.Int32
@@ -525,13 +529,22 @@ func TestPenLockUnconditionalAcrossAllShareTypes(t *testing.T) {
 			hitCount: &httpHits,
 			checkID:  true,
 		},
-		{
+	}
+	if runtime.GOOS != "windows" {
+		shares = append(shares, struct {
+			name     string
+			cfg      *state.ShareConfig
+			path     string
+			wantBody string
+			hitCount *atomic.Int32
+			checkID  bool
+		}{
 			name:     "unix_socket_share",
 			cfg:      &state.ShareConfig{Name: "sock", Zone: fx.zone, Target: "unix://" + sockPath, IdentityHeaders: false},
 			path:     "/",
 			wantBody: "unix-ok",
 			hitCount: &unixHits,
-		},
+		})
 	}
 
 	for _, sc := range shares {

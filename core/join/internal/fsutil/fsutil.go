@@ -16,8 +16,29 @@ import (
 // WriteFileAtomic writes data to a temporary file in path's parent directory,
 // applies mode, fsyncs, and atomically renames it into place so concurrent
 // readers never observe partial or truncated state/config/service files.
+// When mode restricts group/other access (mode&0o077 == 0), both the parent
+// directory (prior to temp-file creation) and final file are additionally
+// locked with RestrictOwnerOnly (enforcing a protected owner+SYSTEM DACL on
+// Windows in addition to POSIX 0700/0600 permissions).
 func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
-	return atomicfile.WriteFile(path, data, mode)
+	if mode&0o077 == 0 {
+		dir := filepath.Dir(path)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		if err := RestrictOwnerOnly(dir); err != nil {
+			return err
+		}
+	}
+	if err := atomicfile.WriteFile(path, data, mode); err != nil {
+		return err
+	}
+	if mode&0o077 == 0 {
+		if err := RestrictOwnerOnly(path); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CopyExecutableAtomic copies src to a temporary sibling file beside dst,

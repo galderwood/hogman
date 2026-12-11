@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
 )
@@ -109,14 +110,21 @@ func TestSaveLoadPinStateAndPermissions(t *testing.T) {
 		t.Fatalf("SavePinState: %v", err)
 	}
 
+	pinPath := filepath.Join(dir, PinStateFilename)
 	if goruntime.GOOS != "windows" {
-		info, err := os.Stat(filepath.Join(dir, PinStateFilename))
+		info, err := os.Stat(pinPath)
 		if err != nil {
 			t.Fatalf("Stat penlock.json: %v", err)
 		}
 		if perm := info.Mode().Perm(); perm != 0o600 {
 			t.Fatalf("penlock.json mode = %#o, want 0600", perm)
 		}
+	}
+	if err := fsutil.VerifyOwnerOnlyACL(pinPath); err != nil {
+		t.Fatalf("VerifyOwnerOnlyACL(penlock.json): %v", err)
+	}
+	if err := fsutil.VerifyOwnerOnlyACL(dir); err != nil {
+		t.Fatalf("VerifyOwnerOnlyACL(dir): %v", err)
 	}
 
 	loaded, err := LoadPinState(dir)
@@ -404,11 +412,18 @@ func TestPendingPenLockInitJournalRoundTripB1(t *testing.T) {
 	if err := SavePendingPenLockInit(dir, j); err != nil {
 		t.Fatalf("SavePendingPenLockInit: %v", err)
 	}
+	initPath := filepath.Join(dir, PendingPenLockInitFilename)
 	if goruntime.GOOS != "windows" {
-		fi, err := os.Stat(filepath.Join(dir, PendingPenLockInitFilename))
+		fi, err := os.Stat(initPath)
 		if err != nil || fi.Mode().Perm() != 0o600 {
 			t.Fatalf("pending init file mode=%v err=%v, want 0600", fi.Mode().Perm(), err)
 		}
+	}
+	if err := fsutil.VerifyOwnerOnlyACL(initPath); err != nil {
+		t.Fatalf("VerifyOwnerOnlyACL(%s): %v", PendingPenLockInitFilename, err)
+	}
+	if err := fsutil.VerifyOwnerOnlyACL(dir); err != nil {
+		t.Fatalf("VerifyOwnerOnlyACL(dir): %v", err)
 	}
 	loaded, err := LoadPendingPenLockInit(dir)
 	if err != nil || loaded == nil || loaded.OwnerTLPrivate != j.OwnerTLPrivate || loaded.DisablementSecretHex != j.DisablementSecretHex {

@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
@@ -50,12 +52,19 @@ func TestPendingPenLockJoinPersistence(t *testing.T) {
 	if err := SavePendingPenLockJoin(dir, want); err != nil {
 		t.Fatalf("SavePendingPenLockJoin: %v", err)
 	}
-	info, err := os.Stat(filepath.Join(dir, PendingPenLockJoinFilename))
+	pendingPath := filepath.Join(dir, PendingPenLockJoinFilename)
+	info, err := os.Stat(pendingPath)
 	if err != nil {
 		t.Fatalf("stat pending join file: %v", err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("pending join file perm = %o, want 0600", info.Mode().Perm())
+	}
+	if err := fsutil.VerifyOwnerOnlyACL(pendingPath); err != nil {
+		t.Fatalf("VerifyOwnerOnlyACL(pending join): %v", err)
+	}
+	if err := fsutil.VerifyOwnerOnlyACL(dir); err != nil {
+		t.Fatalf("VerifyOwnerOnlyACL(state dir): %v", err)
 	}
 	loaded, err := LoadPendingPenLockJoin(dir)
 	if err != nil || loaded == nil || loaded.GenesisAUMHash != genHex || loaded.PenZone != want.PenZone {
@@ -253,6 +262,39 @@ func TestPenLockLocalRPCAuthAndClockReset(t *testing.T) {
 		var errResp map[string]string
 		if err := json.Unmarshal(badRec.Body.Bytes(), &errResp); err != nil || errResp["error"] == "" {
 			t.Fatalf("%s: expected JSON error body, got %q", tc.name, badRec.Body.String())
+		}
+	}
+
+	// 7. Long pen directory path (>100 bytes, e.g. macOS Application Support) still binds a private
+	//    0600 Unix domain socket (never falling back to an extra TCP listener) and cleans up cleanly.
+	if runtime.GOOS != "windows" {
+		longDir := filepath.Join(t.TempDir(), "Library", "Application Support", "hogman", "very-long-pen-name-exceeding-sun-path-limit.pens.example.com")
+		if len(filepath.Join(longDir, PenLockIPCSockFilename)) <= 100 {
+			t.Fatalf("expected test dir path > 100 bytes, got %d", len(filepath.Join(longDir, PenLockIPCSockFilename)))
+		}
+		stopLong, lerr := a.StartPenLockIPCServer(longDir)
+		if lerr != nil {
+			t.Fatalf("StartPenLockIPCServer(longDir): %v", lerr)
+		}
+		rawAddr, rerr := os.ReadFile(filepath.Join(longDir, PenLockIPCAddrFilename))
+		if rerr != nil {
+			stopLong()
+			t.Fatalf("read penlock.addr: %v", rerr)
+		}
+		addrStr := strings.TrimSpace(string(rawAddr))
+		if !strings.HasPrefix(addrStr, "unix:") {
+			stopLong()
+			t.Fatalf("longDir IPC bound %q, want unix: socket (no extra TCP listener on Unix)", addrStr)
+		}
+		sockFile := strings.TrimPrefix(addrStr, "unix:")
+		sockDir := filepath.Dir(sockFile)
+		if fi, serr := os.Stat(sockFile); serr != nil || fi.Mode().Perm() != 0o600 {
+			stopLong()
+			t.Fatalf("longDir socket mode=%v err=%v, want 0600", fi, serr)
+		}
+		stopLong()
+		if _, serr := os.Stat(sockDir); !os.IsNotExist(serr) {
+			t.Fatalf("expected temp socket dir %s cleaned up on stop, err=%v", sockDir, serr)
 		}
 	}
 }

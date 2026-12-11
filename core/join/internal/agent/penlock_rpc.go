@@ -1014,10 +1014,10 @@ type PenLockReviveResp struct {
 
 // StartPenLockIPCServer binds a dedicated local-only listener for Pen Lock
 // signing RPCs completely isolated from the browser proxy port (spec §5 / M1).
-// On Unix, prefers a 0600 Unix domain socket <dir>/penlock.sock (falling back
-// to a separate ephemeral 127.0.0.1:0 listener when the socket path exceeds the
-// OS sun_path limit or on Windows) and atomically writes the endpoint address
-// into 0600 <dir>/penlock.addr.
+// On Unix, ALWAYS binds a 0600 Unix domain socket (either <dir>/penlock.sock
+// when within the OS sun_path limit, or a private 0700 temp-dir socket) and
+// NEVER falls back to TCP. Only on Windows does it bind an ephemeral
+// 127.0.0.1:0 listener. Atomically writes the endpoint into 0600 <dir>/penlock.addr.
 func (a *Agent) StartPenLockIPCServer(dir string) (func(), error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, errors.New("agent: empty dir for pen lock IPC")
@@ -1026,27 +1026,46 @@ func (a *Agent) StartPenLockIPCServer(dir string) (func(), error) {
 		return nil, err
 	}
 	var (
-		ln       net.Listener
-		addrLine string
-		sockPath string
-		err      error
+		ln          net.Listener
+		addrLine    string
+		sockPath    string
+		sockTempDir string
+		err         error
 	)
-	if runtime.GOOS != "windows" {
-		cand := filepath.Join(dir, PenLockIPCSockFilename)
-		if len(cand) <= 100 {
-			ln, err = listenUnixPrivate(cand)
-			if err == nil {
-				sockPath = cand
-				addrLine = "unix:" + cand
-			}
-		}
-	}
-	if ln == nil {
+	if runtime.GOOS == "windows" {
 		ln, err = net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return nil, err
 		}
 		addrLine = "tcp:" + ln.Addr().String()
+	} else {
+		cand := filepath.Join(dir, PenLockIPCSockFilename)
+		if len(cand) <= 100 {
+			ln, err = listenUnixPrivate(cand)
+			if err != nil {
+				return nil, fmt.Errorf("bind Unix pen lock IPC socket %s: %w", cand, err)
+			}
+			sockPath = cand
+			addrLine = "unix:" + cand
+		} else {
+			tmpDir, terr := os.MkdirTemp("", "hpl-")
+			if terr != nil {
+				return nil, fmt.Errorf("create private Unix pen lock IPC dir: %w", terr)
+			}
+			shortCand := filepath.Join(tmpDir, "s.sock")
+			if len(shortCand) > 100 {
+				_ = os.RemoveAll(tmpDir)
+				return nil, fmt.Errorf("unix pen lock IPC socket path %q exceeds OS limit", shortCand)
+			}
+			ln, err = listenUnixPrivate(shortCand)
+			if err != nil {
+				_ = os.RemoveAll(tmpDir)
+				return nil, fmt.Errorf("bind Unix pen lock IPC socket %s: %w", shortCand, err)
+			}
+			sockTempDir = tmpDir
+			sockPath = shortCand
+			addrLine = "unix:" + shortCand
+		}
 	}
 
 	addrFile := filepath.Join(dir, PenLockIPCAddrFilename)
@@ -1054,6 +1073,9 @@ func (a *Agent) StartPenLockIPCServer(dir string) (func(), error) {
 		_ = ln.Close()
 		if sockPath != "" {
 			_ = os.Remove(sockPath)
+		}
+		if sockTempDir != "" {
+			_ = os.RemoveAll(sockTempDir)
 		}
 		return nil, err
 	}
@@ -1075,6 +1097,9 @@ func (a *Agent) StartPenLockIPCServer(dir string) (func(), error) {
 		_ = os.Remove(addrFile)
 		if sockPath != "" {
 			_ = os.Remove(sockPath)
+		}
+		if sockTempDir != "" {
+			_ = os.RemoveAll(sockTempDir)
 		}
 	}
 	return cleanup, nil
@@ -1188,6 +1213,9 @@ func CallPenLockRPC(ctx context.Context, dir string, cfg *state.AgentConfig, met
 		}
 		reqURL = "http://penlock.local" + path
 	case strings.HasPrefix(endpoint, "tcp:"):
+		if runtime.GOOS != "windows" {
+			return fmt.Errorf("refusing TCP pen lock IPC address on %s (Unix socket required)", runtime.GOOS)
+		}
 		tcpAddr := strings.TrimPrefix(endpoint, "tcp:")
 		host, _, serr := net.SplitHostPort(tcpAddr)
 		if serr != nil || (host != "127.0.0.1" && host != "::1") {

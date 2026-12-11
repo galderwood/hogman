@@ -3,23 +3,22 @@
 package agent
 
 import (
+	"fmt"
 	"net"
 	"os"
-	"sync"
-	"syscall"
+	"path/filepath"
 )
 
-var unixSocketUmaskMu sync.Mutex
-
-// listenUnixPrivate creates a Unix domain socket under a restrictive 0177 umask
-// so there is no creation-time permission window before chmod 0600 (N-3).
+// listenUnixPrivate creates a 0600 Unix domain socket inside an owner-only
+// (0700) parent directory so there is no creation-time access window before
+// chmod 0600 without mutating the process-wide umask (N-3).
 func listenUnixPrivate(path string) (net.Listener, error) {
-	unixSocketUmaskMu.Lock()
-	oldMask := syscall.Umask(0o177)
+	parent := filepath.Dir(path)
+	if err := os.Chmod(parent, 0o700); err != nil {
+		return nil, fmt.Errorf("lock Unix socket parent dir 0700: %w", err)
+	}
 	_ = os.Remove(path)
 	ln, err := net.Listen("unix", path)
-	syscall.Umask(oldMask)
-	unixSocketUmaskMu.Unlock()
 	if err != nil {
 		return nil, err
 	}

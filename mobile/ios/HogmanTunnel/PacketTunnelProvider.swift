@@ -18,6 +18,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var attachedFD = false
     private var expectedZone: String?
     private var tearingDown = false
+    private var leavingInProgress = false
     private let stateLock = NSLock()
 
     private func completeStartIfPending(_ error: Error?) {
@@ -59,6 +60,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         attachedFD = false
         expectedZone = zone
         tearingDown = false
+        leavingInProgress = false
         pendingStartCompletion = completionHandler
         stateLock.unlock()
 
@@ -99,14 +101,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
-        stopStatusWatchdog()
-        stopPathMonitor()
-        HogmanCoreBridge.stopTunnel()
         stateLock.lock()
         attachedFD = false
         expectedZone = nil
         tearingDown = true
+        leavingInProgress = false
         stateLock.unlock()
+        stopStatusWatchdog()
+        stopPathMonitor()
+        HogmanCoreBridge.stopTunnel()
         completeStartIfPending(HogmanError.core("Tunnel stopped before connecting."))
         completionHandler()
     }
@@ -116,31 +119,141 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler: ((Data?) -> Void)?
     ) {
         if let req = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any],
-           let action = req["action"] as? String,
-           action == "leave",
-           let zone = req["zone"] as? String {
-            let force = (req["force"] as? Bool) ?? false
-            do {
-                let dataDir = try DeviceKeyStore.dataDir()
-                try HogmanCoreBridge.leave(dataDir: dataDir, zone: zone, force: force)
-                let ok = #"{"ok":true}"#.data(using: .utf8)
-                completionHandler?(ok)
-                // Apple does not invoke stopTunnel(with:) after cancelTunnelWithError(_:);
-                // tear down monitors, Go engine, and DEK explicitly before cancelling.
-                stopStatusWatchdog()
-                stopPathMonitor()
-                HogmanCoreBridge.stopTunnel()
-                completeStartIfPending(nil)
-                cancelTunnelWithError(nil)
-            } catch {
-                let errObj: [String: Any] = ["ok": false, "error": error.localizedDescription]
-                let data = try? JSONSerialization.data(withJSONObject: errObj)
-                completionHandler?(data)
+           let action = req["action"] as? String {
+            switch action {
+            case "leave":
+                guard let rawZone = req["zone"] as? String else {
+                    completionHandler?(encodeIPCError(code: "invalid_request", message: "Missing pen zone."))
+                    return
+                }
+                let zone = rawZone.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard HogmanValidation.isValidZone(zone) else {
+                    completionHandler?(encodeIPCError(code: "invalid_request", message: "Invalid pen zone."))
+                    return
+                }
+                let force = (req["force"] as? Bool) ?? false
+                stateLock.lock()
+                leavingInProgress = true
+                stateLock.unlock()
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self else {
+                        completionHandler?(Self.encodeIPCErrorStatic(code: nil, message: "Tunnel provider stopped."))
+                        return
+                    }
+                    do {
+                        let dataDir = try DeviceKeyStore.dataDir()
+                        let rawJSON = try HogmanCoreBridge.leaveRawJSON(
+                            dataDir: dataDir,
+                            zone: zone,
+                            force: force
+                        )
+                        let rawData = rawJSON.data(using: .utf8)
+                        let succeeded = rawData.flatMap {
+                            try? JSONDecoder().decode(ApiEnvelope<EmptyData>.self, from: $0)
+                        }?.ok == true
+
+                        if !succeeded {
+                            self.stateLock.lock()
+                            self.leavingInProgress = false
+                            self.stateLock.unlock()
+                            completionHandler?(rawData)
+                            return
+                        }
+
+                        completionHandler?(rawData)
+
+                        self.stateLock.lock()
+                        let shouldCancel = (self.expectedZone == nil || self.expectedZone == zone) && !self.tearingDown
+                        if shouldCancel {
+                            self.tearingDown = true
+                        }
+                        self.leavingInProgress = false
+                        self.stateLock.unlock()
+
+                        if shouldCancel {
+                            self.monitorQueue.async { [weak self] in
+                                guard let self else { return }
+                                // Apple does not invoke stopTunnel(with:) after cancelTunnelWithError(_:);
+                                // tear down monitors, Go engine, and DEK explicitly before cancelling.
+                                self.stopStatusWatchdog()
+                                self.stopPathMonitor()
+                                HogmanCoreBridge.stopTunnel()
+                                self.completeStartIfPending(nil)
+                                self.cancelTunnelWithError(nil)
+                            }
+                        }
+                    } catch {
+                        self.stateLock.lock()
+                        self.leavingInProgress = false
+                        self.stateLock.unlock()
+                        completionHandler?(self.encodeIPCError(error))
+                    }
+                }
+                return
+
+            case "pen_lock":
+                guard let rawZone = req["zone"] as? String else {
+                    completionHandler?(encodeIPCError(code: "invalid_request", message: "Missing pen zone."))
+                    return
+                }
+                let zone = rawZone.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard HogmanValidation.isValidZone(zone) else {
+                    completionHandler?(encodeIPCError(code: "invalid_request", message: "Invalid pen zone."))
+                    return
+                }
+                guard let rawOp = req["op"] as? String else {
+                    completionHandler?(encodeIPCError(code: "invalid_request", message: "Missing pen_lock operation."))
+                    return
+                }
+                let op = rawOp.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !op.isEmpty else {
+                    completionHandler?(encodeIPCError(code: "invalid_request", message: "Missing pen_lock operation."))
+                    return
+                }
+                let reqJSON = (req["req_json"] as? String) ?? "{}"
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    do {
+                        let dataDir = try DeviceKeyStore.dataDir()
+                        let rawJSON = try HogmanCoreBridge.penLockCallRawJSON(
+                            dataDir: dataDir,
+                            zone: zone,
+                            op: op,
+                            reqJSON: reqJSON
+                        )
+                        completionHandler?(rawJSON.data(using: .utf8))
+                    } catch {
+                        completionHandler?(self?.encodeIPCError(error) ?? Self.encodeIPCErrorStatic(error))
+                    }
+                }
+                return
+
+            default:
+                break
             }
-            return
         }
         let json = HogmanCoreBridge.statusJSON()
         completionHandler?(json.data(using: .utf8))
+    }
+
+    private func encodeIPCError(_ error: Error) -> Data? {
+        Self.encodeIPCErrorStatic(error)
+    }
+
+    private func encodeIPCError(code: String?, message: String) -> Data? {
+        Self.encodeIPCErrorStatic(code: code, message: message)
+    }
+
+    private static func encodeIPCErrorStatic(_ error: Error) -> Data? {
+        let code = (error as? HogmanError)?.errorCode
+        return encodeIPCErrorStatic(code: code, message: error.localizedDescription)
+    }
+
+    private static func encodeIPCErrorStatic(code: String?, message: String) -> Data? {
+        var obj: [String: Any] = ["ok": false, "error": message]
+        if let code, !code.isEmpty {
+            obj["error_code"] = code
+        }
+        return try? JSONSerialization.data(withJSONObject: obj)
     }
 
     private func applyNetworkSettings(_ cfg: TunnelReconfig) -> Int32 {
@@ -282,17 +395,34 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let st = HogmanCoreBridge.status()
+            self.stateLock.lock()
+            let leaving = self.leavingInProgress
+            self.stateLock.unlock()
+            if leaving && st.state == "removed" {
+                return
+            }
             if st.state == "removed" || st.state == "error" {
                 self.failAndCancelTunnel(st.error ?? "Tunnel stopped (\(st.state)).")
             }
         }
-        timer.resume()
+        stateLock.lock()
+        if tearingDown {
+            stateLock.unlock()
+            timer.cancel()
+            timer.resume()
+            return
+        }
         statusTimer = timer
+        stateLock.unlock()
+        timer.resume()
     }
 
     private func stopStatusWatchdog() {
-        statusTimer?.cancel()
+        stateLock.lock()
+        let timer = statusTimer
         statusTimer = nil
+        stateLock.unlock()
+        timer?.cancel()
     }
 
     private func startPathMonitor() {
@@ -301,12 +431,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         monitor.pathUpdateHandler = { _ in
             try? HogmanCoreBridge.updateNetwork(upstreamDNSJSON: "[]", linkChanged: true)
         }
-        monitor.start(queue: monitorQueue)
+        stateLock.lock()
+        if tearingDown {
+            stateLock.unlock()
+            monitor.cancel()
+            return
+        }
         pathMonitor = monitor
+        stateLock.unlock()
+        monitor.start(queue: monitorQueue)
     }
 
     private func stopPathMonitor() {
-        pathMonitor?.cancel()
+        stateLock.lock()
+        let monitor = pathMonitor
         pathMonitor = nil
+        stateLock.unlock()
+        monitor?.cancel()
     }
 }

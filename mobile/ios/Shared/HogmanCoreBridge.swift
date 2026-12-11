@@ -26,7 +26,7 @@ private func cReconfigTrampoline(
     return box.handler(cfg)
 }
 
-/// Safe Swift boundary over libhogman's 9-function C-ABI.
+/// Safe Swift boundary over libhogman's C-ABI.
 public enum HogmanCoreBridge {
     private static let lock = NSLock()
     private static var activeGeneration: UInt = 0
@@ -160,7 +160,7 @@ public enum HogmanCoreBridge {
         let json = upstreamDNSJSON.withCString { cDNS in
             takeCString(hogman_update_network(UnsafeMutablePointer(mutating: cDNS), linkChanged ? 1 : 0))
         }
-        _ = try decodeUnitEnvelope(json)
+        try decodeUnitEnvelope(json)
     }
 
     public static func statusJSON() -> String {
@@ -184,8 +184,8 @@ public enum HogmanCoreBridge {
         return (try? decodeEnvelope(json, as: TunnelStatus.self)) ?? .disconnected
     }
 
-    public static func leave(dataDir: String, zone: String, force: Bool) throws {
-        let json: String = try DeviceKeyStore.withStateKey { keyPtr, keyLen in
+    public static func leaveRawJSON(dataDir: String, zone: String, force: Bool) throws -> String {
+        try DeviceKeyStore.withStateKey { keyPtr, keyLen in
             dataDir.withCString { cDir in
                 zone.withCString { cZone in
                     takeCString(
@@ -200,7 +200,95 @@ public enum HogmanCoreBridge {
                 }
             }
         }
-        _ = try decodeUnitEnvelope(json)
+    }
+
+    public static func leave(dataDir: String, zone: String, force: Bool) throws {
+        let json = try leaveRawJSON(dataDir: dataDir, zone: zone, force: force)
+        try decodeUnitEnvelope(json)
+    }
+
+    public static func penLockCallRawJSON(
+        dataDir: String,
+        zone: String,
+        op: String,
+        reqJSON: String = "{}"
+    ) throws -> String {
+        assertReleaseCoreBuild()
+        return try DeviceKeyStore.withStateKey { keyPtr, keyLen in
+            penLockCallRawJSON(
+                dataDir: dataDir,
+                stateKey: keyPtr,
+                stateKeyLen: keyLen,
+                zone: zone,
+                op: op,
+                reqJSON: reqJSON
+            )
+        }
+    }
+
+    internal static func penLockCallRawJSON(
+        dataDir: String,
+        stateKey: UnsafePointer<UInt8>,
+        stateKeyLen: Int,
+        zone: String,
+        op: String,
+        reqJSON: String = "{}"
+    ) -> String {
+        assertReleaseCoreBuild()
+        return dataDir.withCString { cDir in
+            zone.withCString { cZone in
+                op.withCString { cOp in
+                    reqJSON.withCString { cReq in
+                        takeCString(
+                            hogman_pen_lock_call(
+                                UnsafeMutablePointer(mutating: cDir),
+                                UnsafeMutablePointer(mutating: stateKey),
+                                stateKeyLen,
+                                UnsafeMutablePointer(mutating: cZone),
+                                UnsafeMutablePointer(mutating: cOp),
+                                UnsafeMutablePointer(mutating: cReq)
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    public static func penLockCall<Res: Decodable>(
+        dataDir: String,
+        zone: String,
+        op: String,
+        reqJSON: String = "{}",
+        as type: Res.Type
+    ) throws -> Res {
+        let json = try penLockCallRawJSON(
+            dataDir: dataDir,
+            zone: zone,
+            op: op,
+            reqJSON: reqJSON
+        )
+        return try decodeEnvelope(json, as: type)
+    }
+
+    public static func penLockCall<Req: Encodable, Res: Decodable>(
+        dataDir: String,
+        zone: String,
+        op: String,
+        request: Req,
+        as type: Res.Type
+    ) throws -> Res {
+        let data = try JSONEncoder().encode(request)
+        guard let reqJSON = String(data: data, encoding: .utf8) else {
+            throw HogmanError.invalidResponse
+        }
+        return try penLockCall(
+            dataDir: dataDir,
+            zone: zone,
+            op: op,
+            reqJSON: reqJSON,
+            as: type
+        )
     }
 
     private static func takeCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
@@ -211,17 +299,14 @@ public enum HogmanCoreBridge {
         return String(cString: ptr)
     }
 
-    private static func decodeEnvelope<T: Decodable>(_ raw: String, as type: T.Type) throws -> T {
+    public static func decodeEnvelope<T: Decodable>(_ raw: String, as type: T.Type) throws -> T {
         guard let data = raw.data(using: .utf8),
               let env = try? JSONDecoder().decode(ApiEnvelope<T>.self, from: data) else {
             throw HogmanError.invalidResponse
         }
         if !env.ok {
             let msg = env.error ?? "Unknown Hogman error"
-            if env.errorCode == "handle_required" {
-                throw HogmanError.handleRequired(msg)
-            }
-            throw HogmanError.core(msg)
+            throw HogmanError.fromEnvelope(code: env.errorCode, message: msg)
         }
         guard let payload = env.data else {
             throw HogmanError.invalidResponse
@@ -229,17 +314,14 @@ public enum HogmanCoreBridge {
         return payload
     }
 
-    private static func decodeUnitEnvelope(_ raw: String) throws {
+    public static func decodeUnitEnvelope(_ raw: String) throws {
         guard let data = raw.data(using: .utf8),
               let env = try? JSONDecoder().decode(ApiEnvelope<EmptyData>.self, from: data) else {
             throw HogmanError.invalidResponse
         }
         if !env.ok {
             let msg = env.error ?? "Unknown Hogman error"
-            if env.errorCode == "handle_required" {
-                throw HogmanError.handleRequired(msg)
-            }
-            throw HogmanError.core(msg)
+            throw HogmanError.fromEnvelope(code: env.errorCode, message: msg)
         }
     }
 }

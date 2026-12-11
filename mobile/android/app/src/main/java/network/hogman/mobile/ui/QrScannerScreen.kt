@@ -100,7 +100,11 @@ fun QrScannerScreen(
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
-                    val previewView = PreviewView(ctx)
+                    val previewView = PreviewView(ctx).apply {
+                        // Render camera preview in a TextureView bound to the Activity's
+                        // FLAG_SECURE window rather than a separate SurfaceView layer.
+                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                    }
                     val providerFuture = ProcessCameraProvider.getInstance(ctx)
                     providerFuture.addListener(
                         {

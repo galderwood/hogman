@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -284,20 +285,57 @@ func redeemConnectServerCode(ctx context.Context, c *http.Client, host, token st
 }
 
 type connectRunner struct {
-	ui                *ui.UI
-	hostsBase         func() string
-	configBase        func() string
-	sharesBase        func() string
-	homeDir           func() string
-	openDaemon        func(hostsBase string) (connectDaemon, error)
-	newRemoteConsole  func(d connectDaemon, parseToken console.ParseConnectTokenFunc, consoleFQDN string) (consoleServer, error)
-	parseConnectToken func(controlCA, gateDomain string) console.ParseConnectTokenFunc
-	liveHostdPID      func(hostsBase string) int
-	startService      func(hostsBase string, noService bool) (bool, int, error)
-	stopService       func(hostsBase string) bool
-	removeService     func(hostsBase string)
-	waitSignal        func(ctx context.Context) error
-	customTokenParser bool
+	ui                   *ui.UI
+	hostsBase            func() string
+	configBase           func() string
+	sharesBase           func() string
+	homeDir              func() string
+	verboseFn            func() bool
+	openDaemon           func(hostsBase string) (connectDaemon, error)
+	openDaemonWithLogger func(hostsBase string, logger *slog.Logger) (connectDaemon, error)
+	newRemoteConsole     func(d connectDaemon, parseToken console.ParseConnectTokenFunc, consoleFQDN string) (consoleServer, error)
+	parseConnectToken    func(controlCA, gateDomain string) console.ParseConnectTokenFunc
+	liveHostdPID         func(hostsBase string) int
+	startService         func(hostsBase string, noService bool) (bool, int, error)
+	stopService          func(hostsBase string) bool
+	removeService        func(hostsBase string)
+	waitSignal           func(ctx context.Context) error
+	customTokenParser    bool
+}
+
+func quietDaemonLogger(w io.Writer) *slog.Logger {
+	if w == nil {
+		w = os.Stderr
+	}
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelWarn}))
+}
+
+func (r *connectRunner) resolveDaemonLogger(daemonMode bool) *slog.Logger {
+	verbose := platform.Verbose()
+	if r.verboseFn != nil {
+		verbose = r.verboseFn()
+	}
+	if verbose || daemonMode {
+		return fsutil.DaemonLogger()
+	}
+	var errOut io.Writer
+	if r.ui != nil {
+		errOut = r.ui.Err
+	}
+	return quietDaemonLogger(errOut)
+}
+
+func (r *connectRunner) openHostDaemon(hostsBase string, daemonMode bool) (connectDaemon, error) {
+	if r.openDaemon != nil {
+		return r.openDaemon(hostsBase)
+	}
+	if r.openDaemonWithLogger != nil {
+		return r.openDaemonWithLogger(hostsBase, r.resolveDaemonLogger(daemonMode))
+	}
+	return hostd.NewDaemon(hostd.DaemonConfig{
+		HostsBase: hostsBase,
+		Logger:    r.resolveDaemonLogger(daemonMode),
+	})
 }
 
 func defaultConnectRunner(u *ui.UI) *connectRunner {
@@ -313,10 +351,10 @@ func defaultConnectRunner(u *ui.UI) *connectRunner {
 			h, _ := os.UserHomeDir()
 			return h
 		},
-		openDaemon: func(hostsBase string) (connectDaemon, error) {
+		openDaemonWithLogger: func(hostsBase string, logger *slog.Logger) (connectDaemon, error) {
 			return hostd.NewDaemon(hostd.DaemonConfig{
 				HostsBase: hostsBase,
-				Logger:    fsutil.DaemonLogger(),
+				Logger:    logger,
 			})
 		},
 		parseConnectToken: newParseConnectToken,
@@ -355,7 +393,7 @@ func defaultConnectRunner(u *ui.UI) *connectRunner {
 			HomeDir:           r.homeDir(),
 			Mode:              console.ModeRemoteInProcess,
 			ConsoleFQDN:       consoleFQDN,
-			Logger:            fsutil.DaemonLogger(),
+			Logger:            r.resolveDaemonLogger(r.ui == nil || !r.ui.IsTerminal()),
 		})
 	}
 	return r
@@ -482,7 +520,7 @@ func (r *connectRunner) runSetPrimaryPen(ctx context.Context, hostsBase, penQuer
 		wasRunning = r.stopService(hostsBase)
 	}
 
-	d, err := r.openDaemon(hostsBase)
+	d, err := r.openHostDaemon(hostsBase, false)
 	if err != nil {
 		return errorf("could not load host daemon state: %v", err)
 	}
@@ -527,7 +565,7 @@ func (r *connectRunner) runDisconnectPen(ctx context.Context, hostsBase, penQuer
 
 	// Load read-only first to validate target and confirm primary-pen disconnect
 	// before stopping any running background service.
-	probe, err := r.openDaemon(hostsBase)
+	probe, err := r.openHostDaemon(hostsBase, false)
 	if err != nil {
 		return errorf("could not load host daemon state: %v", err)
 	}
@@ -552,7 +590,7 @@ func (r *connectRunner) runDisconnectPen(ctx context.Context, hostsBase, penQuer
 		wasRunning = r.stopService(hostsBase)
 	}
 
-	d, err := r.openDaemon(hostsBase)
+	d, err := r.openHostDaemon(hostsBase, false)
 	if err != nil {
 		return errorf("could not open host daemon state: %v", err)
 	}
@@ -624,9 +662,11 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 		}
 	}
 
+	daemonMode := o.foreground && (r.ui == nil || !r.ui.IsTerminal())
+
 	// Probe persisted state first so systemd `hogman connect --foreground` boots
 	// existing pens immediately without prompting for a setup code.
-	probe, err := r.openDaemon(hostsBase)
+	probe, err := r.openHostDaemon(hostsBase, daemonMode)
 	if err != nil {
 		return errorf("could not load host daemon state: %v", err)
 	}
@@ -685,7 +725,7 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 		r.stopService(hostsBase)
 	}
 
-	d, err := r.openDaemon(hostsBase)
+	d, err := r.openHostDaemon(hostsBase, daemonMode)
 	if err != nil {
 		return errorf("could not open host daemon state: %v", err)
 	}
@@ -774,7 +814,7 @@ func (r *connectRunner) runDaemonForeground(ctx context.Context, hostsBase strin
 	if strings.TrimSpace(hostsBase) == "" {
 		hostsBase = r.hostsBase()
 	}
-	d, err := r.openDaemon(hostsBase)
+	d, err := r.openHostDaemon(hostsBase, true)
 	if err != nil {
 		return errorf("could not open host daemon state: %v", err)
 	}
@@ -883,33 +923,52 @@ func printPrimaryConsoleApproval(u *ui.UI, sum *hostd.PenSummary, includeDeviceA
 	nodeKey := ""
 	if sum.NodePubKeyHex != "" {
 		nodeKey = "nodekey:" + sum.NodePubKeyHex
-		u.Say("  Node key:         %s", nodeKey)
-	}
-	if sum.OwnerMemberUID != "" {
-		u.Say("  Owner member ID:  %s", sum.OwnerMemberUID)
 	}
 	if sum.DeviceSAS != "" {
-		u.Say("  Server SAS:       %s", sum.DeviceSAS)
+		u.Say("  Verification code: %s", sum.DeviceSAS)
 	}
 	if sum.ConsoleEnabled && sum.ConsoleFQDN != "" {
-		u.Say("  Console URL:      https://%s/", sum.ConsoleFQDN)
 		if sum.ConsoleSiteSAS != "" {
-			u.Say("  Console Site SAS: %s", sum.ConsoleSiteSAS)
+			u.Say("  Site check code:   %s", sum.ConsoleSiteSAS)
 		}
+		u.Say("  Control panel:     https://%s/", sum.ConsoleFQDN)
+	}
+	if nodeKey != "" {
+		u.Say("  Machine key:       %s", nodeKey)
+	}
+	if sum.OwnerMemberUID != "" {
+		u.Say("  Owner member ID:   %s", sum.OwnerMemberUID)
 	}
 
 	bin := cliBinaryName()
-	if includeDeviceApprove && nodeKey != "" {
-		u.Say("\nApprove this server on an owner device (Pen Lock Gate 8c — verify SAS and owner handle interactively):")
-		u.Say("  %s lock approve %s", bin, nodeKey)
+	penFlag := ""
+	if pen := link.ShortPenLabel(sum.Zone); pen != "" {
+		penFlag = " --pen " + pen
+	}
+
+	needDevice := includeDeviceApprove && nodeKey != ""
+	needSite := sum.ConsoleEnabled && sum.ConsoleFQDN != "" && nodeKey != ""
+	if needDevice || needSite {
+		if needDevice {
+			u.Say("\nNext — approve this machine on your main computer (verify the 6-digit code above matches):")
+		} else {
+			u.Say("\nNext — approve this machine's control panel on your main computer (verify the 6-digit code above matches):")
+		}
+		u.Say("\n  Option 1 (recommended): Approve in your Hogman dashboard:")
+		u.Say("    %s ui%s", bin, penFlag)
+		if needDevice && needSite {
+			u.Say("\n  Option 2 (CLI): Run these commands on your main computer:")
+		} else {
+			u.Say("\n  Option 2 (CLI): Run this command on your main computer:")
+		}
+		if needDevice {
+			u.Say("    %s approve%s %s", bin, penFlag, nodeKey)
+		}
+		if needSite {
+			u.Say("    %s approve-site%s %s %s", bin, penFlag, sum.ConsoleFQDN, nodeKey)
+		}
 	}
 	if sum.ConsoleEnabled && sum.ConsoleFQDN != "" {
-		if nodeKey != "" {
-			if !includeDeviceApprove {
-				u.Say("\nApprove the remote console site on an owner/member device (Pen Lock Gate 8c — verify Site SAS interactively):")
-			}
-			u.Say("  %s lock approve-site %s %s", bin, sum.ConsoleFQDN, nodeKey)
-		}
 		u.Say("\n  %s", consoleUnlistedHonestyNote)
 	}
 }

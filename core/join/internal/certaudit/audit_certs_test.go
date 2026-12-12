@@ -658,3 +658,145 @@ func TestAuditCertsHardening(t *testing.T) {
 		t.Fatalf("ctCheckRedirect rejected same-host redirect: %v", err)
 	}
 }
+
+func TestAuditCertsLocalDashboardCerts(t *testing.T) {
+	base := t.TempDir()
+	sharesDir := t.TempDir()
+	zone := "meadow.pens.hogman.network"
+	penDir := filepath.Join(base, zone)
+	if err := os.MkdirAll(penDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &state.AgentConfig{
+		Zone:            zone,
+		LoginServer:     "https://meadow.pens.hogman.network",
+		ProxyAddr:       "127.0.0.1:21234",
+		DashboardHandle: "alice",
+	}
+	if err := cfg.Save(penDir); err != nil {
+		t.Fatal(err)
+	}
+
+	dashFQDN := "my.alice." + zone
+	dashDir := filepath.Join(penDir, "dashboard-certs")
+	certDir := filepath.Join(dashDir, "certificates", "acme-v02.api.letsencrypt.org-directory", dashFQDN)
+	if err := os.MkdirAll(certDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curSerial := new(big.Int)
+	curSerial.SetString("0aa1b2c3d4e5f60718293a4b5c6d7e8f", 16)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: curSerial,
+		Subject:      pkix.Name{CommonName: dashFQDN},
+		DNSNames:     []string{dashFQDN},
+		NotBefore:    time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:     time.Date(2027, 1, 30, 0, 0, 0, 0, time.UTC),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, leafTmpl, leafTmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(filepath.Join(certDir, dashFQDN+".crt"), leafPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	histSerial := "cafebabe00112233"
+	if err := os.WriteFile(
+		filepath.Join(dashDir, share.IssuedSerialsFilename),
+		[]byte(dashFQDN+" "+histSerial+"\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	var ctBody string
+	ctSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(ctBody))
+	}))
+	defer ctSrv.Close()
+
+	runAudit := func(jsonOut bool) (string, error) {
+		var out, errBuf bytes.Buffer
+		r := NewRunner(&ui.UI{Out: &out, Err: &errBuf}, "test", "hogman")
+		r.configBase = func() string { return base }
+		r.sharesBase = func() string { return sharesDir }
+		r.now = func() time.Time { return time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC) }
+		r.ctBaseURL = ctSrv.URL + "/"
+		r.ctClient = ctSrv.Client()
+		r.verifyEndpoint = func(string, *state.AgentConfig) (agent.EndpointState, agent.EndpointDetail) {
+			return agent.EndpointUp, agent.EndpointDetail{Verified: true}
+		}
+		// Simulate /api/directory + /api/admin/members returning another active member's my.bob.<zone>.
+		r.fetchDirectory = func(context.Context, *state.AgentConfig) ([]string, error) {
+			return []string{"my.bob." + zone}, nil
+		}
+		err := r.Run([]string{zone}, Options{JSONOut: jsonOut})
+		return out.String(), err
+	}
+
+	// 1. Local dashboard cert + historical serial + active second personal device
+	//    for the same member + active peer member my.bob.<zone> MUST NOT be flagged Unexpected.
+	ctBody = `[
+		{"id":101,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + dashFQDN + `","serial_number":"000AA1B2C3D4E5F60718293A4B5C6D7E8F","not_before":"2026-11-01T00:00:00","not_after":"2027-01-30T00:00:00"},
+		{"id":100,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + dashFQDN + `","serial_number":"` + histSerial + `","not_before":"2026-09-15T00:00:00","not_after":"2026-12-15T00:00:00"},
+		{"id":103,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + dashFQDN + `","serial_number":"9988776655443322","not_before":"2026-12-01T00:00:00","not_after":"2027-03-01T00:00:00"},
+		{"id":102,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"my.bob.` + zone + `","serial_number":"1122334455667788","not_before":"2026-11-10T00:00:00","not_after":"2027-02-08T00:00:00"}
+	]`
+	jsonOK, err := runAudit(true)
+	if err != nil {
+		t.Fatalf("expected clean audit for multi-device dashboard certs + peer member cert, got err=%v\n%s", err, jsonOK)
+	}
+	var repOK Report
+	if err := json.Unmarshal([]byte(jsonOK), &repOK); err != nil {
+		t.Fatalf("decode json: %v", err)
+	}
+	if !repOK.OK || repOK.UnexpectedCount != 0 {
+		t.Fatalf("repOK = %+v, want OK=true UnexpectedCount=0", repOK)
+	}
+	for _, f := range repOK.Findings {
+		if f.Unexpected {
+			t.Fatalf("finding %+v unexpectedly flagged Unexpected=true", f)
+		}
+	}
+
+	// 2. Unknown evil.<zone> CT entry alongside known my.alice.<zone> MUST still be flagged Unexpected!
+	ctBody = `[
+		{"id":101,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + dashFQDN + `","serial_number":"0aa1b2c3d4e5f60718293a4b5c6d7e8f","not_before":"2026-11-01T00:00:00","not_after":"2027-01-30T00:00:00"},
+		{"id":200,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"evil.` + zone + `","serial_number":"deadbeefcafebabe","not_before":"2026-11-20T00:00:00","not_after":"2027-02-18T00:00:00"}
+	]`
+	jsonEvil, err := runAudit(true)
+	if err != nil {
+		t.Fatalf("json mode err: %v", err)
+	}
+	var repEvil Report
+	if err := json.Unmarshal([]byte(jsonEvil), &repEvil); err != nil {
+		t.Fatalf("decode json: %v", err)
+	}
+	if repEvil.OK || repEvil.UnexpectedCount != 1 {
+		t.Fatalf("repEvil = %+v, want OK=false UnexpectedCount=1", repEvil)
+	}
+	if len(repEvil.Findings) != 2 || !repEvil.Findings[0].Unexpected || repEvil.Findings[0].Name != "evil."+zone {
+		t.Fatalf("expected evil.%s flagged Unexpected, got %+v", zone, repEvil.Findings)
+	}
+	if repEvil.Findings[1].Unexpected || repEvil.Findings[1].Name != dashFQDN {
+		t.Fatalf("expected %s to remain verified, got %+v", dashFQDN, repEvil.Findings[1])
+	}
+
+	// 3. Untrusted CA issuer for my.alice.<zone> MUST still fail closed!
+	ctBody = `[
+		{"id":101,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + dashFQDN + `","serial_number":"0aa1b2c3d4e5f60718293a4b5c6d7e8f","not_before":"2026-11-01T00:00:00","not_after":"2027-01-30T00:00:00"},
+		{"id":201,"issuer_name":"C=US, O=Rogue CA, CN=Evil","name_value":"` + dashFQDN + `","serial_number":"9988776655443322","not_before":"2026-12-01T00:00:00","not_after":"2027-03-01T00:00:00"}
+	]`
+	outRogue, err := runAudit(false)
+	if err == nil || !strings.Contains(err.Error(), "1 unexpected active certificate") {
+		t.Fatalf("untrusted issuer dashboard cert err = %v, want 1 unexpected active certificate\n%s", err, outRogue)
+	}
+}

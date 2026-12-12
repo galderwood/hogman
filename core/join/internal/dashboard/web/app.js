@@ -1,0 +1,2828 @@
+(function () {
+  "use strict";
+
+  const SESSION_STORAGE_KEY = "hogman_dashboard_session_v1";
+  const HOME_POLL_MS = 4000;
+  const CONNECT_POLL_MS = 2500;
+  const RESERVED_SITE_NAMES = new Set([
+    "home",
+    "www",
+    "mail",
+    "ns",
+    "ns1",
+    "ns2",
+    "api",
+    "gate",
+    "portal",
+    "join",
+    "login",
+    "auth",
+    "my",
+    "nodes",
+    "admin",
+    "registrar",
+    "search",
+  ]);
+
+  const SAFE_ORIGIN_HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
+  const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  const SAFE_URL_PATH_RE = /^[a-z0-9/_-]*$/i;
+
+  const state = {
+    bearerToken: "",
+    csrfToken: "",
+    pens: [],
+    activeZone: "",
+    activeTab: "home",
+    overview: null,
+    // Computer detail view state
+    activeMachine: null, // { consoleFQDN, shortName, displayName, hostname, removeDeviceID, canManage, online }
+    machineOverview: null,
+    // Connect a computer modal state
+    connectOS: "unix",
+    connectCode: "",
+    connectApprovedResult: null, // { displayName, consoleApproved, targetMachine, warnings }
+    // Folder share modal state
+    folderPath: "",
+    folderRoot: "",
+    folderParent: "",
+    folderNameDirty: false,
+    // Port share modal state
+    portNameDirty: false,
+    // Dangerous-target 409 confirmation state
+    pendingDangerShare: null, // { payload, kind, confirmToken, onSuccess, onReset }
+    // Monotonic request guards (SF-4)
+    penReqSeq: 0,
+    machineReqSeq: 0,
+    folderReqSeq: 0,
+    // UI interaction guards (prevent auto-poll from clobbering edits)
+    editingInlineKey: "",
+    pendingNameDrafts: Object.create(null),
+    armedButtons: new Map(),
+    pollTimer: null,
+    pollInFlight: false,
+    reauthPromise: null,
+    toastTimer: null,
+  };
+
+  const els = {
+    penSwitcher: document.getElementById("pen-switcher"),
+    penlockPill: document.getElementById("penlock-pill"),
+    penlockPillText: document.getElementById("penlock-pill-text"),
+    refreshBtn: document.getElementById("refresh-btn"),
+    authBanner: document.getElementById("auth-banner"),
+    successBanner: document.getElementById("success-banner"),
+    toast: document.getElementById("toast"),
+
+    penLoading: document.getElementById("pen-loading"),
+    penLoadingText: document.getElementById("pen-loading-text"),
+    penUnavailable: document.getElementById("pen-unavailable"),
+    penUnavailableTitle: document.getElementById("pen-unavailable-title"),
+    penUnavailableBody: document.getElementById("pen-unavailable-body"),
+    penUnavailableActions: document.getElementById("pen-unavailable-actions"),
+
+    penWorkspace: document.getElementById("pen-workspace"),
+    nonSignerBanner: document.getElementById("non-signer-banner"),
+    mainTabs: document.getElementById("main-tabs"),
+    tabMembers: document.getElementById("tab-members"),
+    viewHome: document.getElementById("view-home"),
+    viewMembers: document.getElementById("view-members"),
+    viewDevices: document.getElementById("view-devices"),
+    viewSettings: document.getElementById("view-settings"),
+
+    pendingSection: document.getElementById("pending-section"),
+    pendingCountPill: document.getElementById("pending-count-pill"),
+    pendingList: document.getElementById("pending-list"),
+    connectComputerBtn: document.getElementById("connect-computer-btn"),
+    machinesList: document.getElementById("machines-list"),
+    sitesList: document.getElementById("sites-list"),
+    invitePersonBtn: document.getElementById("invite-person-btn"),
+    membersList: document.getElementById("members-list"),
+    devicesList: document.getElementById("devices-list"),
+    settingsAccountSlot: document.getElementById("settings-account-slot"),
+    settingsBody: document.getElementById("settings-body"),
+
+    // Computer detail view
+    machineDetailView: document.getElementById("machine-detail-view"),
+    machineBackBtn: document.getElementById("machine-back-btn"),
+    machineDetailName: document.getElementById("machine-detail-name"),
+    machineDetailStatus: document.getElementById("machine-detail-status"),
+    machineDetailMeta: document.getElementById("machine-detail-meta"),
+    machineRenameBtn: document.getElementById("machine-rename-btn"),
+    machineRefreshBtn: document.getElementById("machine-refresh-btn"),
+    machineRenameForm: document.getElementById("machine-rename-form"),
+    machineRenameInput: document.getElementById("machine-rename-input"),
+    machineRenameSave: document.getElementById("machine-rename-save"),
+    machineRenameCancel: document.getElementById("machine-rename-cancel"),
+    machineDetailError: document.getElementById("machine-detail-error"),
+    machineShareFolderBtn: document.getElementById("machine-share-folder-btn"),
+    machineSharePortBtn: document.getElementById("machine-share-port-btn"),
+    machineSharesList: document.getElementById("machine-shares-list"),
+    machineBgToggleWrap: document.getElementById("machine-bg-toggle-wrap"),
+    machineShowBg: document.getElementById("machine-show-bg"),
+    machineAppsList: document.getElementById("machine-apps-list"),
+
+    // Folder share modal
+    folderModal: document.getElementById("folder-modal"),
+    folderModalClose: document.getElementById("folder-modal-close"),
+    folderShareForm: document.getElementById("folder-share-form"),
+    folderShortcuts: document.getElementById("folder-shortcuts"),
+    folderUpBtn: document.getElementById("folder-up-btn"),
+    folderPathInput: document.getElementById("folder-path-input"),
+    folderGoBtn: document.getElementById("folder-go-btn"),
+    folderStatusText: document.getElementById("folder-status-text"),
+    folderFileCount: document.getElementById("folder-file-count"),
+    folderBrowseError: document.getElementById("folder-browse-error"),
+    folderList: document.getElementById("folder-list"),
+    folderSiteName: document.getElementById("folder-site-name"),
+    folderUrlPreview: document.getElementById("folder-url-preview"),
+    folderSiteNote: document.getElementById("folder-site-note"),
+    folderShareError: document.getElementById("folder-share-error"),
+    folderCancelBtn: document.getElementById("folder-cancel-btn"),
+    folderSubmitBtn: document.getElementById("folder-submit-btn"),
+
+    // Port share modal
+    portModal: document.getElementById("port-modal"),
+    portModalClose: document.getElementById("port-modal-close"),
+    portShareForm: document.getElementById("port-share-form"),
+    portTargetInput: document.getElementById("port-target-input"),
+    portSiteName: document.getElementById("port-site-name"),
+    portUrlPreview: document.getElementById("port-url-preview"),
+    portSiteNote: document.getElementById("port-site-note"),
+    portShareError: document.getElementById("port-share-error"),
+    portCancelBtn: document.getElementById("port-cancel-btn"),
+    portSubmitBtn: document.getElementById("port-submit-btn"),
+
+    // Connect computer modal
+    connectModal: document.getElementById("connect-modal"),
+    connectModalClose: document.getElementById("connect-modal-close"),
+    connectOsUnix: document.getElementById("connect-os-unix"),
+    connectOsWin: document.getElementById("connect-os-win"),
+    connectInstallHint: document.getElementById("connect-install-hint"),
+    connectDlGrid: document.getElementById("connect-dl-grid"),
+    connectInstallCmdBox: document.getElementById("connect-install-cmd-box"),
+    connectInstallCmd: document.getElementById("connect-install-cmd"),
+    connectInstallCopy: document.getElementById("connect-install-copy"),
+    connectRunHint: document.getElementById("connect-run-hint"),
+    connectRunCmd: document.getElementById("connect-run-cmd"),
+    connectRunCopy: document.getElementById("connect-run-copy"),
+    connectNonSignerNote: document.getElementById("connect-nonsigner-note"),
+    connectCodeControls: document.getElementById("connect-code-controls"),
+    connectGenCodeBtn: document.getElementById("connect-gen-code-btn"),
+    connectCodeExpiry: document.getElementById("connect-code-expiry"),
+    connectCodeError: document.getElementById("connect-code-error"),
+    connectCodeBox: document.getElementById("connect-code-box"),
+    connectCodeValue: document.getElementById("connect-code-value"),
+    connectCodeCopy: document.getElementById("connect-code-copy"),
+    connectStep3Body: document.getElementById("connect-step3-body"),
+    connectDoneBtn: document.getElementById("connect-done-btn"),
+
+    // Invite modal
+    inviteModal: document.getElementById("invite-modal"),
+    inviteModalClose: document.getElementById("invite-modal-close"),
+    inviteForm: document.getElementById("invite-form"),
+    inviteHandle: document.getElementById("invite-handle"),
+    inviteRole: document.getElementById("invite-role"),
+    inviteError: document.getElementById("invite-error"),
+    inviteResultBox: document.getElementById("invite-result-box"),
+    inviteResultLabel: document.getElementById("invite-result-label"),
+    inviteTokenValue: document.getElementById("invite-token-value"),
+    inviteTokenCopy: document.getElementById("invite-token-copy"),
+    inviteCancelBtn: document.getElementById("invite-cancel-btn"),
+    inviteSubmitBtn: document.getElementById("invite-submit-btn"),
+
+    // Dangerous target confirmation modal (HTTP 409)
+    dangerConfirmModal: document.getElementById("danger-confirm-modal"),
+    dangerConfirmClose: document.getElementById("danger-confirm-close"),
+    dangerConfirmReason: document.getElementById("danger-confirm-reason"),
+    dangerConfirmError: document.getElementById("danger-confirm-error"),
+    dangerConfirmCancel: document.getElementById("danger-confirm-cancel"),
+    dangerConfirmSubmit: document.getElementById("danger-confirm-submit"),
+  };
+
+  // --- Safe DOM & Formatting Helpers ---
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function safeHttpsURL(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol !== "https:") return null;
+      if (parsed.username || parsed.password) return null;
+      return parsed.href;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function safePenSiteURL(rawFQDN, activeZone) {
+    const zone = String(activeZone || "").trim().toLowerCase().replace(/\.$/, "");
+    const fqdn = String(rawFQDN || "").trim().toLowerCase().replace(/\.$/, "");
+    if (!zone || !fqdn || !SAFE_ORIGIN_HOST_RE.test(zone)) return null;
+    if (!fqdn.endsWith("." + zone)) return null;
+    const prefix = fqdn.slice(0, fqdn.length - zone.length - 1);
+    if (!prefix) return null;
+    const labels = prefix.split(".");
+    if (!labels.every((lbl) => DNS_LABEL_RE.test(lbl))) return null;
+    return safeHttpsURL("https://" + fqdn);
+  }
+
+  function makeSafeHttpsLink(className, text, rawURL, downloadAs) {
+    const safe = safeHttpsURL(rawURL);
+    if (!safe) return null;
+    const a = el("a", className, text);
+    a.href = safe;
+    a.rel = "noopener noreferrer";
+    if (downloadAs) {
+      a.setAttribute("download", downloadAs);
+    } else {
+      a.target = "_blank";
+    }
+    return a;
+  }
+
+  function makeBadge(kind, text, withDot) {
+    const b = el("span", "badge badge-" + kind);
+    if (withDot) b.appendChild(el("span", "dot"));
+    b.appendChild(document.createTextNode(text));
+    return b;
+  }
+
+  function shortPenLabel(zone) {
+    const z = String(zone || "").trim().toLowerCase();
+    const dot = z.indexOf(".");
+    return dot > 0 ? z.slice(0, dot) : z;
+  }
+
+  function shortNameFromFQDN(fqdn, zone) {
+    const f = String(fqdn || "").trim().toLowerCase().replace(/\.$/, "");
+    const z = String(zone || "").trim().toLowerCase().replace(/\.$/, "");
+    if (!f) return "";
+    if (z && f.endsWith("." + z)) {
+      return f.slice(0, f.length - z.length - 1);
+    }
+    const dot = f.indexOf(".");
+    return dot > 0 ? f.slice(0, dot) : f;
+  }
+
+  function suggestSiteNameFromPath(rawPath) {
+    const trimmed = String(rawPath || "").trim().replace(/[\\/]+$/, "");
+    if (!trimmed) return "";
+    const parts = trimmed.split(/[\\/]+/).filter(Boolean);
+    if (!parts.length) return "";
+    const last = parts[parts.length - 1];
+    if (/^[A-Za-z]:$/.test(last)) return "";
+    const clean = last
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 63)
+      .replace(/-+$/, "");
+    if (!clean || RESERVED_SITE_NAMES.has(clean)) return "files";
+    return clean;
+  }
+
+  function formatPlatform(raw) {
+    const p = String(raw || "").trim().toLowerCase();
+    switch (p) {
+      case "windows/amd64":
+        return "Windows (x64)";
+      case "windows/arm64":
+        return "Windows (ARM64)";
+      case "darwin/arm64":
+        return "Mac (Apple Silicon)";
+      case "darwin/amd64":
+        return "Mac (Intel)";
+      case "linux/amd64":
+        return "Linux (x64)";
+      case "linux/arm64":
+        return "Linux (ARM64)";
+      default:
+        return raw || "";
+    }
+  }
+
+  function formatRelativeTime(value) {
+    if (!value) return "";
+    let unixSec = 0;
+    if (typeof value === "number" && Number.isFinite(value)) {
+      unixSec = value > 1e12 ? Math.floor(value / 1000) : Math.floor(value);
+    } else if (typeof value === "string") {
+      const ms = Date.parse(value);
+      if (Number.isNaN(ms)) return value;
+      unixSec = Math.floor(ms / 1000);
+    } else {
+      return "";
+    }
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
+    if (diff < 60) return "Just now";
+    if (diff < 3600) {
+      const m = Math.floor(diff / 60);
+      return m + (m === 1 ? " minute ago" : " minutes ago");
+    }
+    if (diff < 86400) {
+      const h = Math.floor(diff / 3600);
+      return h + (h === 1 ? " hour ago" : " hours ago");
+    }
+    const d = Math.floor(diff / 86400);
+    return d + (d === 1 ? " day ago" : " days ago");
+  }
+
+  function formatExpiresIn(unixSec) {
+    if (!unixSec || typeof unixSec !== "number") return "";
+    const left = unixSec - Math.floor(Date.now() / 1000);
+    if (left <= 0) return "Expired — generate a fresh code";
+    if (left < 120) return "Expires in about 1 minute";
+    if (left < 3600) return "Expires in " + Math.ceil(left / 60) + " minutes";
+    return "Expires in " + Math.ceil(left / 3600) + " hours";
+  }
+
+  function showToast(msg, opts) {
+    const o = opts || {};
+    els.toast.replaceChildren();
+    els.toast.appendChild(document.createTextNode(msg));
+    if (o.linkText && o.linkUrl) {
+      const a = makeSafeHttpsLink("", o.linkText, o.linkUrl);
+      if (a) els.toast.appendChild(a);
+    }
+    els.toast.classList.toggle("toast-error", !!o.isError);
+    els.toast.hidden = false;
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      els.toast.hidden = true;
+    }, o.durationMs || 6500);
+  }
+
+  function showSuccessBanner(text, actionLabel, onAction) {
+    els.successBanner.replaceChildren();
+    els.successBanner.appendChild(el("span", "", text));
+    const actions = el("div", "panel-actions");
+    if (actionLabel && typeof onAction === "function") {
+      const actBtn = el("button", "btn btn-primary btn-sm", actionLabel);
+      actBtn.type = "button";
+      actBtn.addEventListener("click", () => {
+        els.successBanner.hidden = true;
+        onAction();
+      });
+      actions.appendChild(actBtn);
+    }
+    const dismiss = el("button", "btn btn-secondary btn-sm", "Dismiss");
+    dismiss.type = "button";
+    dismiss.addEventListener("click", () => {
+      els.successBanner.hidden = true;
+    });
+    actions.appendChild(dismiss);
+    els.successBanner.appendChild(actions);
+    els.successBanner.hidden = false;
+  }
+
+  async function copyText(text, btn, idleLabel) {
+    if (!text) return;
+    const orig = idleLabel || btn.textContent;
+    try {
+      await navigator.clipboard.writeText(text);
+      if (btn) {
+        btn.textContent = "Copied";
+        setTimeout(() => {
+          btn.textContent = orig;
+        }, 1800);
+      }
+    } catch (_err) {
+      showToast("Could not copy automatically. Please select and copy the text.", { isError: true });
+    }
+  }
+
+  function clearArmedButtons() {
+    state.armedButtons.forEach((entry) => {
+      clearTimeout(entry.timer);
+    });
+    state.armedButtons.clear();
+  }
+
+  function pressTwice(key, btn, armedLabel) {
+    const existing = state.armedButtons.get(key);
+    if (existing) {
+      clearTimeout(existing.timer);
+      state.armedButtons.delete(key);
+      btn.classList.remove("btn-danger-armed");
+      return true;
+    }
+    const origLabel = btn.textContent;
+    btn.textContent = armedLabel;
+    btn.classList.add("btn-danger-armed");
+    const timer = setTimeout(() => {
+      state.armedButtons.delete(key);
+      btn.textContent = origLabel;
+      btn.classList.remove("btn-danger-armed");
+    }, 5000);
+    state.armedButtons.set(key, { timer, btn, origLabel });
+    return false;
+  }
+
+  // --- Auth & API Transport ---
+
+  function extractHashLaunchToken() {
+    const raw = window.location.hash || "";
+    if (!raw.startsWith("#")) return "";
+    const params = new URLSearchParams(raw.slice(1));
+    const tok = (params.get("t") || "").trim();
+    if (tok) {
+      try {
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      } catch (_err) {
+        window.location.hash = "";
+      }
+    }
+    return tok;
+  }
+
+  function loadStoredSession() {
+    try {
+      const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.bearer_token && parsed.csrf_token) return parsed;
+    } catch (_err) {
+      return null;
+    }
+    return null;
+  }
+
+  function saveStoredSession(bearerToken, csrfToken) {
+    try {
+      window.sessionStorage.setItem(
+        SESSION_STORAGE_KEY,
+        JSON.stringify({ bearer_token: bearerToken, csrf_token: csrfToken })
+      );
+    } catch (_err) {
+      // Keep tokens strictly in memory if sessionStorage is unavailable.
+    }
+  }
+
+  function clearStoredSession() {
+    state.bearerToken = "";
+    state.csrfToken = "";
+    try {
+      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    } catch (_err) {
+      // Ignore cleanup error.
+    }
+  }
+
+  function isEmbeddedHTTPS() {
+    return window.location.protocol === "https:";
+  }
+
+  async function exchangeLaunchToken(launchToken) {
+    const res = await fetch("/api/auth", {
+      method: "POST",
+      credentials: "omit",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token: launchToken }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || "Could not sign in (" + res.status + ")");
+    }
+    state.bearerToken = data.bearer_token || "";
+    state.csrfToken = data.csrf_token || "";
+    if (!state.bearerToken || !state.csrfToken) {
+      throw new Error("Dashboard sign-in returned an incomplete session.");
+    }
+    saveStoredSession(state.bearerToken, state.csrfToken);
+  }
+
+  async function establishEmbeddedSession() {
+    if (state.reauthPromise) {
+      return state.reauthPromise;
+    }
+    state.reauthPromise = (async () => {
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        credentials: "omit",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Could not sign in (" + res.status + ")");
+      }
+      const bearer = data.bearer_token || "";
+      const csrf = data.csrf_token || "";
+      if (!bearer || !csrf) {
+        throw new Error("Dashboard sign-in returned an incomplete session.");
+      }
+      state.bearerToken = bearer;
+      state.csrfToken = csrf;
+      saveStoredSession(bearer, csrf);
+    })().finally(() => {
+      state.reauthPromise = null;
+    });
+    return state.reauthPromise;
+  }
+
+  function authHeaders(isPost) {
+    const headers = {};
+    if (isPost) headers["Content-Type"] = "application/json";
+    if (state.bearerToken) headers["Authorization"] = "Bearer " + state.bearerToken;
+    if (state.csrfToken) headers["X-Hogman-CSRF"] = state.csrfToken;
+    return headers;
+  }
+
+  async function apiRequest(method, path, body, hasRetriedAuth) {
+    const usedBearer = state.bearerToken;
+    const opts = {
+      method: method,
+      credentials: "omit",
+      headers: authHeaders(method !== "GET"),
+    };
+    if (method !== "GET" && body !== undefined) {
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (res.status === 401) {
+        if (isEmbeddedHTTPS() && !hasRetriedAuth) {
+          if (!state.bearerToken || state.bearerToken === usedBearer) {
+            clearStoredSession();
+            try {
+              await establishEmbeddedSession();
+            } catch (reauthErr) {
+              showAuthError("Your dashboard session expired and could not be renewed. Reload this page to reconnect.");
+              const err = new Error(reauthErr.message || "Could not renew session");
+              err.status = 401;
+              err.data = {};
+              throw err;
+            }
+          }
+          return apiRequest(method, path, body, true);
+        }
+        clearStoredSession();
+        if (isEmbeddedHTTPS()) {
+          showAuthError("Your dashboard session has expired. Reload this page to reconnect.");
+        } else {
+          showAuthError("Your dashboard session has expired. Run 'hogman ui' again to open a fresh link.");
+        }
+      }
+      const err = new Error(data.error || "Request failed (" + res.status + ")");
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  function apiGet(path) {
+    return apiRequest("GET", path);
+  }
+
+  function apiPost(path, body) {
+    return apiRequest("POST", path, body);
+  }
+
+  function penAPI(suffix) {
+    return "/api/pens/" + encodeURIComponent(state.activeZone) + suffix;
+  }
+
+  function showAuthError(msg) {
+    els.penLoading.hidden = true;
+    els.authBanner.textContent = msg;
+    els.authBanner.hidden = false;
+    stopPolling();
+  }
+
+  // --- Data Normalizers ---
+
+  function getActivePenSummary() {
+    return state.pens.find((p) => p.zone === state.activeZone) || null;
+  }
+
+  function getPenInfo() {
+    const ov = state.overview || {};
+    const penObj = ov.pen || {};
+    const plObj = ov.pen_lock || ov.pen_lock_status || {};
+    const sum = getActivePenSummary();
+    const zone = penObj.zone || state.activeZone || (sum && sum.zone) || "";
+    const penLockEnabled =
+      penObj.pen_lock_enabled !== undefined
+        ? Boolean(penObj.pen_lock_enabled)
+        : plObj.enabled !== undefined
+          ? Boolean(plObj.enabled)
+          : Boolean(penObj.pen_locked !== false);
+    const activeKeysCount =
+      typeof penObj.active_keys_count === "number"
+        ? penObj.active_keys_count
+        : Array.isArray(plObj.active_keys)
+          ? plObj.active_keys.length
+          : Number(plObj.active_key_count || 0);
+    const lastSynced = penObj.last_synced_at || plObj.last_synced_unix || "";
+    const warnings = Array.isArray(penObj.warnings) ? penObj.warnings : [];
+    return {
+      zone: zone,
+      shortName: penObj.short_name || (sum && sum.short_name) || shortPenLabel(zone),
+      downloadBaseURL: penObj.download_base_url || ov.download_base_url || "",
+      loginServer: penObj.login_server || "",
+      penLockEnabled,
+      activeKeysCount,
+      lastSynced,
+      warnings,
+    };
+  }
+
+  function getMeInfo() {
+    const ov = state.overview || {};
+    const me = ov.me || {};
+    const handle = me.handle || (me.member && me.member.handle) || "";
+    const role = (me.role || "").toLowerCase();
+    const isOwner = Boolean(me.is_owner || role === "owner");
+    const isAdmin = Boolean(me.is_admin || isOwner || role === "admin");
+    const canSignPenLock = Boolean(me.can_sign_penlock);
+    return { handle, role, isOwner, isAdmin, canSignPenLock };
+  }
+
+  function canPerformPenLockSigning() {
+    const pen = getPenInfo();
+    const me = getMeInfo();
+    return Boolean(pen.penLockEnabled && me.canSignPenLock);
+  }
+
+  function normalizePendingItem(raw) {
+    const nodePubKeyHex = raw.node_pubkey_hex || "";
+    const deviceName = raw.device_name || raw.hostname || raw.target || "New computer";
+    const handle = raw.handle || raw.owner || "";
+    const kind = String(raw.kind || "personal").toLowerCase();
+    const sasCode = raw.sas_code || raw.verified_sas || raw.device_sas || raw.sas || "";
+    const sasWords = Array.isArray(raw.sas_words)
+      ? raw.sas_words.join(" · ")
+      : String(raw.sas_words || "");
+    const consoleFQDN = raw.console_fqdn || "";
+    const consoleShortName = raw.console_short_name || "";
+    const consoleSiteSASCode = raw.console_site_sas_code || "";
+    const consoleSiteSASWords = Array.isArray(raw.console_site_sas_words)
+      ? raw.console_site_sas_words.join(" · ")
+      : String(raw.console_site_sas_words || "");
+    return {
+      raw,
+      key: nodePubKeyHex || (deviceName + ":" + handle),
+      nodePubKeyHex,
+      memberUID: raw.member_uid || "",
+      deviceName,
+      handle,
+      kind,
+      isComputer: kind === "server" || Boolean(consoleShortName || consoleFQDN),
+      sasCode,
+      sasWords,
+      consoleFQDN,
+      consoleShortName,
+      consoleSiteSASCode,
+      consoleSiteSASWords,
+    };
+  }
+
+  function normalizeMachine(raw, zone) {
+    const consoleFQDN = raw.console_fqdn || "";
+    const shortName = raw.console_short_name || raw.short_name || shortNameFromFQDN(consoleFQDN, zone);
+    const hostname = raw.device_name || raw.hostname || "";
+    const displayName = raw.display_name || raw.note || hostname || shortName || "Computer";
+    const siteSASCode = raw.site_sas_code || raw.site_sas || raw.console_site_sas || "";
+    const siteSASWords = Array.isArray(raw.site_sas_words)
+      ? raw.site_sas_words.join(" · ")
+      : String(raw.site_sas_words || "");
+    const rawRmID = raw.remove_device_id !== undefined ? raw.remove_device_id : (raw.device_id || raw.id);
+    const removeDeviceID = rawRmID && Number(rawRmID) > 0 ? Number(rawRmID) : null;
+    return {
+      raw,
+      displayName,
+      hostname,
+      consoleFQDN,
+      shortName,
+      removeDeviceID,
+      canManage: raw.can_manage !== false,
+      owner: raw.owner || raw.handle || raw.member || "",
+      online: Boolean(raw.online),
+      lastSeen: raw.last_seen || "",
+      needsSiteApproval: Boolean(raw.needs_site_approval),
+      siteSASCode,
+      siteSASWords,
+      serverTarget: raw.server_target || raw.node_pubkey_hex || raw.node_key || hostname,
+      platform: raw.platform || "",
+    };
+  }
+
+  function normalizeSite(raw, zone) {
+    const fqdn = raw.fqdn || raw.name || "";
+    const shortName = raw.short_name || shortNameFromFQDN(fqdn, zone);
+    const rawRmID = raw.remove_device_id !== undefined ? raw.remove_device_id : raw.device_id;
+    const removeDeviceID = rawRmID && Number(rawRmID) > 0 ? Number(rawRmID) : null;
+    const url = safePenSiteURL(fqdn, zone) || "";
+    return {
+      raw,
+      fqdn,
+      shortName,
+      url,
+      note: raw.note || "",
+      member: raw.member || raw.owner || raw.handle || "",
+      online: Boolean(raw.online),
+      lastSeen: raw.last_seen || "",
+      isPrivate: Boolean(raw.private),
+      canManage: raw.can_manage !== false,
+      penLockVerified: raw.pen_lock_verified !== undefined ? Boolean(raw.pen_lock_verified) : true,
+      needsSiteApproval: Boolean(raw.needs_site_approval),
+      siteSASCode: raw.site_sas_code || raw.site_sas || "",
+      serverTarget: raw.server_target || raw.server_node_key || raw.node_pubkey_hex || raw.device_name || "",
+      removeDeviceID,
+    };
+  }
+
+  // --- Header & Pen Switcher ---
+
+  function renderPenSwitcher() {
+    els.penSwitcher.replaceChildren();
+    if (!state.pens.length) return;
+
+    if (state.pens.length <= 5) {
+      state.pens.forEach((p) => {
+        const cls = "pen-pill" +
+          (p.zone === state.activeZone ? " active" : "") +
+          (!p.running || !p.supports_dashboard ? " pen-pill-offline" : "");
+        const btn = el("button", cls);
+        btn.type = "button";
+        btn.appendChild(document.createTextNode(p.short_name || p.zone));
+        if (p.pending_count > 0) {
+          btn.appendChild(el("span", "count-pill", String(p.pending_count)));
+        }
+        btn.addEventListener("click", () => selectPen(p.zone));
+        els.penSwitcher.appendChild(btn);
+      });
+    } else {
+      const sel = el("select", "pen-select");
+      sel.setAttribute("aria-label", "Select pen");
+      state.pens.forEach((p) => {
+        const opt = document.createElement("option");
+        opt.value = p.zone;
+        let label = p.short_name || p.zone;
+        if (p.pending_count > 0) label += " (" + p.pending_count + " waiting)";
+        if (!p.running) label += " — offline";
+        opt.textContent = label;
+        opt.selected = p.zone === state.activeZone;
+        sel.appendChild(opt);
+      });
+      sel.addEventListener("change", () => selectPen(sel.value));
+      els.penSwitcher.appendChild(sel);
+    }
+  }
+
+  function renderPenLockHeaderPill() {
+    if (!state.overview) {
+      els.penlockPill.hidden = true;
+      return;
+    }
+    const pen = getPenInfo();
+    els.penlockPill.className = pen.penLockEnabled ? "badge badge-green" : "badge badge-amber";
+    els.penlockPillText.textContent = pen.penLockEnabled ? "Protected" : "Unprotected";
+    els.penlockPill.hidden = false;
+  }
+
+  // --- Tabs & Views ---
+
+  function setActiveTab(tab) {
+    const me = getMeInfo();
+    if (tab === "members" && !me.isAdmin) tab = "home";
+    state.activeTab = tab;
+    state.editingInlineKey = "";
+    clearArmedButtons();
+
+    els.mainTabs.querySelectorAll(".tab-btn").forEach((b) => {
+      const active = b.dataset.tab === tab;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    });
+
+    els.viewHome.hidden = tab !== "home";
+    els.viewMembers.hidden = tab !== "members";
+    els.viewDevices.hidden = tab !== "devices";
+    els.viewSettings.hidden = tab !== "settings";
+    schedulePoll();
+  }
+
+  function showPenLoading(label) {
+    els.penUnavailable.hidden = true;
+    els.penWorkspace.hidden = true;
+    els.machineDetailView.hidden = true;
+    els.penLoadingText.textContent = label ? "Loading " + label + "…" : "Loading…";
+    els.penLoading.hidden = false;
+  }
+
+  function showPenUnavailable(title, body, showRetry) {
+    els.penLoading.hidden = true;
+    els.penWorkspace.hidden = true;
+    els.machineDetailView.hidden = true;
+    els.penUnavailableTitle.textContent = title;
+    els.penUnavailableBody.textContent = body;
+    els.penUnavailableActions.replaceChildren();
+    if (showRetry) {
+      const retryBtn = el("button", "btn btn-primary", "Try again");
+      retryBtn.type = "button";
+      retryBtn.addEventListener("click", () => loadPensAndOverview(false));
+      els.penUnavailableActions.appendChild(retryBtn);
+    }
+    els.penUnavailable.hidden = false;
+  }
+
+  // --- Pending Approvals (shared by Home Banner and Connect Modal Step 3) ---
+
+  function buildPendingApprovalCard(item, opts) {
+    const inModal = Boolean(opts && opts.inModal);
+    const canSign = canPerformPenLockSigning();
+    const card = el("div", "row-card row-card-amber");
+
+    const top = el("div", "row-main");
+    const left = el("div", "row-left");
+    const titleLine = el("div", "row-title-line");
+    titleLine.appendChild(el("span", "row-title", item.deviceName));
+    titleLine.appendChild(makeBadge("amber", item.isComputer ? "Computer" : "Personal device", false));
+    if (item.handle) {
+      titleLine.appendChild(makeBadge("muted", "Owner: " + item.handle, false));
+    }
+    left.appendChild(titleLine);
+    top.appendChild(left);
+    card.appendChild(top);
+
+    const hasConsoleSiteSAS = Boolean(item.consoleFQDN && item.consoleSiteSASCode);
+    if (item.sasCode || hasConsoleSiteSAS) {
+      const sasBlock = el("div", "sas-block");
+      if (item.sasCode) {
+        const sasLine = el("div", "sas-line");
+        sasLine.appendChild(
+          el("span", "", item.isComputer ? "Verify code matches that computer:" : "Verify code matches that device:")
+        );
+        sasLine.appendChild(el("span", "sas-code", item.sasCode));
+        sasBlock.appendChild(sasLine);
+        if (item.sasWords) {
+          sasBlock.appendChild(el("div", "sas-words", item.sasWords));
+        }
+      }
+      if (hasConsoleSiteSAS) {
+        const siteWrap = item.sasCode ? el("div", "sas-divider") : sasBlock;
+        const consoleLine = el("div", "sas-line");
+        consoleLine.appendChild(el("span", "muted", "Console address:"));
+        consoleLine.appendChild(el("code", "", item.consoleFQDN));
+        siteWrap.appendChild(consoleLine);
+
+        const siteSASLine = el("div", "sas-line");
+        siteSASLine.appendChild(el("span", "", "Site check code:"));
+        siteSASLine.appendChild(el("span", "sas-code", item.consoleSiteSASCode));
+        siteWrap.appendChild(siteSASLine);
+        if (item.consoleSiteSASWords) {
+          siteWrap.appendChild(el("div", "sas-words", item.consoleSiteSASWords));
+        }
+        if (siteWrap !== sasBlock) sasBlock.appendChild(siteWrap);
+      }
+      card.appendChild(sasBlock);
+    }
+
+    const controls = el("div", "approve-controls");
+    let nameInput = null;
+    if (canSign && (item.consoleShortName || item.isComputer)) {
+      const nameWrap = el("div", "approve-name-field");
+      const inputId = (inModal ? "modal-approve-name-" : "approve-name-") + item.key.replace(/[^a-z0-9]/gi, "").slice(0, 12);
+      const lbl = el("label", "", "Name this computer");
+      lbl.setAttribute("for", inputId);
+      nameInput = el("input", "input-inline");
+      nameInput.type = "text";
+      nameInput.id = inputId;
+      nameInput.placeholder = "e.g. Office Mac, Living Room PC";
+      nameInput.value =
+        state.pendingNameDrafts[item.key] !== undefined
+          ? state.pendingNameDrafts[item.key]
+          : item.deviceName;
+      nameInput.addEventListener("input", () => {
+        state.pendingNameDrafts[item.key] = nameInput.value;
+      });
+      nameWrap.appendChild(lbl);
+      nameWrap.appendChild(nameInput);
+      controls.appendChild(nameWrap);
+    }
+
+    if (!canSign) {
+      controls.appendChild(
+        el("span", "muted", "Use your main device with Pen Lock signing enabled to approve.")
+      );
+      card.appendChild(controls);
+      return card;
+    }
+
+    const approveBtn = el("button", "btn btn-primary", "Approve");
+    approveBtn.type = "button";
+    approveBtn.addEventListener("click", async () => {
+      const chosenName = nameInput ? nameInput.value.trim() : "";
+      approveBtn.disabled = true;
+      approveBtn.textContent = "Approving…";
+      try {
+        const reqPayload = {
+          node_pubkey_hex: item.nodePubKeyHex,
+          member_uid: item.memberUID,
+          handle: item.handle,
+          kind: item.kind,
+          verified_sas: item.sasCode,
+          console_fqdn: item.consoleFQDN,
+          console_short_name: item.consoleShortName,
+          display_name: chosenName || item.deviceName,
+        };
+        if (item.consoleFQDN && item.consoleSiteSASCode) {
+          reqPayload.verified_console_site_sas = item.consoleSiteSASCode;
+        }
+        const res = await apiPost(penAPI("/approve-machine"), reqPayload);
+        delete state.pendingNameDrafts[item.key];
+        const approvedFQDN = (res && res.console_fqdn) || item.consoleFQDN;
+        const approvedName = chosenName || (res && res.display_name) || item.deviceName;
+        const approvedShort =
+          (res && res.console_short_name) ||
+          item.consoleShortName ||
+          shortNameFromFQDN(approvedFQDN, state.activeZone);
+        const consoleApproved = Boolean(res && res.console_approved && approvedFQDN);
+        const warnings = Array.isArray(res && res.warnings) ? res.warnings.filter(Boolean) : [];
+
+        await refreshCurrentPen(true);
+
+        if (consoleApproved) {
+          const targetMachine = {
+            consoleFQDN: approvedFQDN,
+            shortName: approvedShort,
+            displayName: approvedName,
+            hostname: item.deviceName,
+            canManage: true,
+            online: true,
+          };
+          if (inModal) {
+            state.connectApprovedResult = {
+              displayName: approvedName,
+              consoleApproved: true,
+              targetMachine: targetMachine,
+              warnings: warnings,
+            };
+            renderConnectStep3();
+          } else {
+            const msg = warnings.length
+              ? approvedName + " is approved and connected. Note: " + warnings.join(" ")
+              : approvedName + " is now approved and connected.";
+            showSuccessBanner(msg, "Open & share files →", () => openMachineDetail(targetMachine));
+          }
+        } else if (approvedFQDN) {
+          const warnText = warnings.length
+            ? " " + warnings.join(" ")
+            : " Approve its console site under Connected computers to start sharing files.";
+          if (inModal) {
+            state.connectApprovedResult = {
+              displayName: approvedName,
+              consoleApproved: false,
+              targetMachine: null,
+              warnings: warnings,
+            };
+            renderConnectStep3();
+          } else {
+            showToast("Approved " + approvedName + "." + warnText, {
+              isError: warnings.length > 0,
+              durationMs: 9000,
+            });
+          }
+        } else {
+          const msg = warnings.length
+            ? "Approved " + approvedName + ". Note: " + warnings.join(" ")
+            : "Approved " + approvedName + ".";
+          showToast(msg, { durationMs: warnings.length ? 8500 : 6000 });
+        }
+      } catch (err) {
+        showToast("Could not approve: " + err.message, { isError: true });
+        approveBtn.disabled = false;
+        approveBtn.textContent = "Approve";
+      }
+    });
+    controls.appendChild(approveBtn);
+    card.appendChild(controls);
+
+    return card;
+  }
+
+  // --- Home View Renderers ---
+
+  function renderHome() {
+    const ov = state.overview || {};
+    const pen = getPenInfo();
+    const pendingRaw = Array.isArray(ov.pending_approvals) ? ov.pending_approvals : [];
+    const pending = pendingRaw.map(normalizePendingItem);
+
+    // 1. Pending approvals banner
+    els.pendingList.replaceChildren();
+    if (pending.length > 0) {
+      els.pendingCountPill.textContent = pending.length + " pending";
+      pending.forEach((item) => {
+        els.pendingList.appendChild(buildPendingApprovalCard(item, { inModal: false }));
+      });
+      els.pendingSection.hidden = false;
+    } else {
+      els.pendingSection.hidden = true;
+    }
+
+    // 2. Connected computers
+    const machinesRaw = Array.isArray(ov.machines) ? ov.machines : [];
+    const machines = machinesRaw.map((m) => normalizeMachine(m, pen.zone));
+    renderMachinesList(machines);
+
+    // 3. Shared in this pen
+    const sitesRaw = Array.isArray(ov.sites) ? ov.sites : [];
+    const sites = sitesRaw.map((s) => normalizeSite(s, pen.zone));
+    renderSitesList(sites);
+  }
+
+  function renderMachinesList(machines) {
+    els.machinesList.replaceChildren();
+    if (!machines.length) {
+      const empty = el("div", "empty-state");
+      empty.appendChild(
+        el(
+          "span",
+          "",
+          "Connect an always-on computer (Mac, Linux, or Windows) to share its folders and apps with your pen."
+        )
+      );
+      const btn = el("button", "btn btn-primary", "+ Connect a computer");
+      btn.type = "button";
+      btn.addEventListener("click", openConnectModal);
+      empty.appendChild(btn);
+      els.machinesList.appendChild(empty);
+      return;
+    }
+
+    const canSign = canPerformPenLockSigning();
+    machines.forEach((m) => {
+      const card = el("div", m.needsSiteApproval ? "row-card row-card-amber" : "row-card");
+      const main = el("div", "row-main");
+      const left = el("div", "row-left");
+      const titleLine = el("div", "row-title-line");
+
+      titleLine.appendChild(el("span", "row-title", m.displayName));
+      titleLine.appendChild(makeBadge(m.online ? "green" : "muted", m.online ? "Online" : "Offline", true));
+      if (m.needsSiteApproval) {
+        titleLine.appendChild(makeBadge("amber", "Needs approval", false));
+      }
+      left.appendChild(titleLine);
+
+      const meta = el("div", "row-meta");
+      const metaParts = [];
+      if (m.hostname && m.hostname !== m.displayName) metaParts.push(m.hostname);
+      if (m.platform) metaParts.push(formatPlatform(m.platform));
+      if (m.owner) metaParts.push("Added by " + m.owner);
+      if (!m.online && m.lastSeen) metaParts.push("Last seen " + formatRelativeTime(m.lastSeen));
+      if (m.canManage && !m.removeDeviceID) {
+        metaParts.push("Stop this computer's shares first to disconnect it");
+      }
+      if (metaParts.length) {
+        meta.appendChild(el("span", "", metaParts.join(" · ")));
+        left.appendChild(meta);
+      }
+
+      if (m.needsSiteApproval && m.siteSASCode) {
+        const sasLine = el("div", "sas-line");
+        sasLine.appendChild(el("span", "muted", "Verification code:"));
+        sasLine.appendChild(el("span", "sas-code", m.siteSASCode));
+        left.appendChild(sasLine);
+      }
+
+      const right = el("div", "row-right");
+      const inlineKey = "machine:" + (m.shortName || m.consoleFQDN || m.displayName);
+
+      if (m.needsSiteApproval) {
+        const approveBtn = el("button", "btn btn-primary btn-sm", "Approve");
+        approveBtn.type = "button";
+        if (!canSign) {
+          approveBtn.disabled = true;
+          approveBtn.title = "Use your main device with Pen Lock signing enabled to approve.";
+        } else {
+          approveBtn.addEventListener("click", async () => {
+            approveBtn.disabled = true;
+            approveBtn.textContent = "Approving…";
+            try {
+              await apiPost(penAPI("/approve-site"), {
+                fqdn: m.consoleFQDN,
+                server_target: m.serverTarget,
+                verified_site_sas: m.siteSASCode,
+              });
+              showToast("Approved " + m.displayName + ".");
+              await refreshCurrentPen(true);
+            } catch (err) {
+              showToast("Could not approve: " + err.message, { isError: true });
+              approveBtn.disabled = false;
+              approveBtn.textContent = "Approve";
+            }
+          });
+        }
+        right.appendChild(approveBtn);
+      } else if (m.consoleFQDN) {
+        const manageBtn = el("button", "btn btn-primary btn-sm", "Manage shares →");
+        manageBtn.type = "button";
+        manageBtn.addEventListener("click", () => openMachineDetail(m));
+        right.appendChild(manageBtn);
+      }
+
+      let renameForm = null;
+      if (m.shortName && m.canManage) {
+        const renameBtn = el("button", "btn btn-secondary btn-sm", "Rename");
+        renameBtn.type = "button";
+        renameForm = el("form", "inline-form");
+        renameForm.hidden = true;
+        const inp = el("input", "input-inline");
+        inp.type = "text";
+        inp.value = m.displayName;
+        inp.placeholder = "Friendly computer name";
+        inp.required = true;
+        const saveBtn = el("button", "btn btn-primary btn-sm", "Save");
+        saveBtn.type = "submit";
+        const cancelBtn = el("button", "btn btn-secondary btn-sm", "Cancel");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", () => {
+          renameForm.hidden = true;
+          state.editingInlineKey = "";
+        });
+        renameForm.appendChild(inp);
+        renameForm.appendChild(saveBtn);
+        renameForm.appendChild(cancelBtn);
+        renameForm.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const newName = inp.value.trim();
+          if (!newName) return;
+          saveBtn.disabled = true;
+          saveBtn.textContent = "Saving…";
+          try {
+            await apiPost(penAPI("/rename-site"), {
+              short_name: m.shortName,
+              note: newName,
+            });
+            state.editingInlineKey = "";
+            showToast("Renamed to " + newName + ".");
+            await refreshCurrentPen(true);
+          } catch (err) {
+            showToast("Could not rename: " + err.message, { isError: true });
+            saveBtn.disabled = false;
+            saveBtn.textContent = "Save";
+          }
+        });
+        renameBtn.addEventListener("click", () => {
+          const opening = renameForm.hidden;
+          renameForm.hidden = !opening;
+          state.editingInlineKey = opening ? inlineKey : "";
+          if (opening) {
+            inp.value = m.displayName;
+            inp.focus();
+            inp.select();
+          }
+        });
+        right.appendChild(renameBtn);
+      }
+
+      if (m.canManage) {
+        const removeBtn = el("button", "btn btn-danger btn-sm", "Remove");
+        removeBtn.type = "button";
+        if (!m.removeDeviceID) {
+          removeBtn.disabled = true;
+          removeBtn.title = "Stop this computer's shares first to disconnect it";
+        } else {
+          removeBtn.addEventListener("click", async () => {
+            if (!pressTwice("rm-machine:" + (m.consoleFQDN || m.shortName), removeBtn, "Click again to remove")) {
+              return;
+            }
+            removeBtn.disabled = true;
+            removeBtn.textContent = "Removing…";
+            try {
+              await apiPost(penAPI("/remove-site"), {
+                short_name: m.shortName,
+                fqdn: m.consoleFQDN,
+                remove_device_id: m.removeDeviceID,
+              });
+              showToast("Removed " + m.displayName + ".");
+              await refreshCurrentPen(true);
+            } catch (err) {
+              showToast("Could not remove computer: " + err.message, { isError: true });
+              removeBtn.disabled = false;
+              removeBtn.textContent = "Remove";
+            }
+          });
+        }
+        right.appendChild(removeBtn);
+      }
+
+      main.appendChild(left);
+      main.appendChild(right);
+      card.appendChild(main);
+      if (renameForm) card.appendChild(renameForm);
+      els.machinesList.appendChild(card);
+    });
+  }
+
+  function renderSitesList(sites) {
+    els.sitesList.replaceChildren();
+    if (!sites.length) {
+      els.sitesList.appendChild(
+        el(
+          "div",
+          "empty-state",
+          "Nothing shared in this pen yet. Open a connected computer above to share a folder or app."
+        )
+      );
+      return;
+    }
+
+    const pen = getPenInfo();
+    const canSign = canPerformPenLockSigning();
+    sites.forEach((s) => {
+      const card = el("div", s.needsSiteApproval ? "row-card row-card-amber" : "row-card");
+      const main = el("div", "row-main");
+      const left = el("div", "row-left");
+      const titleLine = el("div", "row-title-line");
+
+      const displayLabel = s.note && s.isPrivate ? s.note : (s.shortName || s.fqdn);
+      const linkNode = makeSafeHttpsLink("row-title-link", displayLabel, s.url);
+      if (linkNode) {
+        titleLine.appendChild(linkNode);
+      } else {
+        titleLine.appendChild(el("span", "row-title", displayLabel));
+      }
+
+      titleLine.appendChild(makeBadge(s.online ? "green" : "muted", s.online ? "Online" : "Offline", true));
+      if (s.needsSiteApproval) {
+        titleLine.appendChild(makeBadge("amber", "Needs approval", false));
+      } else if (pen.penLockEnabled && !s.penLockVerified) {
+        const unv = makeBadge("muted", "Unverified", false);
+        unv.title = "Not verified by Pen Lock yet";
+        titleLine.appendChild(unv);
+      }
+      left.appendChild(titleLine);
+
+      const meta = el("div", "row-meta");
+      if (s.url) meta.appendChild(el("span", "", s.url));
+      if (s.note && !s.isPrivate) meta.appendChild(el("span", "", "· " + s.note));
+      if (s.member) meta.appendChild(el("span", "", "· run by " + s.member));
+      left.appendChild(meta);
+
+      if (s.needsSiteApproval && s.siteSASCode) {
+        const sasLine = el("div", "sas-line");
+        sasLine.appendChild(el("span", "muted", "Verification code:"));
+        sasLine.appendChild(el("span", "sas-code", s.siteSASCode));
+        left.appendChild(sasLine);
+      }
+
+      const right = el("div", "row-right");
+      if (s.needsSiteApproval) {
+        const approveBtn = el("button", "btn btn-primary btn-sm", "Approve site");
+        approveBtn.type = "button";
+        if (!canSign) {
+          approveBtn.disabled = true;
+          approveBtn.title = "Use your main device with Pen Lock signing enabled to approve.";
+        } else {
+          approveBtn.addEventListener("click", async () => {
+            approveBtn.disabled = true;
+            approveBtn.textContent = "Approving…";
+            try {
+              await apiPost(penAPI("/approve-site"), {
+                fqdn: s.fqdn,
+                server_target: s.serverTarget,
+                verified_site_sas: s.siteSASCode,
+              });
+              showToast("Approved " + (s.shortName || s.fqdn) + ".");
+              await refreshCurrentPen(true);
+            } catch (err) {
+              showToast("Could not approve site: " + err.message, { isError: true });
+              approveBtn.disabled = false;
+              approveBtn.textContent = "Approve site";
+            }
+          });
+        }
+        right.appendChild(approveBtn);
+      } else {
+        const openA = makeSafeHttpsLink("btn btn-secondary btn-sm", "Open ↗", s.url);
+        if (openA) right.appendChild(openA);
+      }
+
+      if (s.url) {
+        const copyBtn = el("button", "btn btn-secondary btn-sm", "Copy URL");
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", () => copyText(s.url, copyBtn, "Copy URL"));
+        right.appendChild(copyBtn);
+      }
+
+      let noteForm = null;
+      if (s.shortName && s.canManage) {
+        const editBtn = el("button", "btn btn-secondary btn-sm", "Edit note");
+        editBtn.type = "button";
+        noteForm = el("form", "inline-form");
+        noteForm.hidden = true;
+        const inp = el("input", "input-inline");
+        inp.type = "text";
+        inp.value = s.note;
+        inp.placeholder = "Add a short friendly note";
+        const saveBtn = el("button", "btn btn-primary btn-sm", "Save");
+        saveBtn.type = "submit";
+        const cancelBtn = el("button", "btn btn-secondary btn-sm", "Cancel");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", () => {
+          noteForm.hidden = true;
+          state.editingInlineKey = "";
+        });
+        noteForm.appendChild(inp);
+        noteForm.appendChild(saveBtn);
+        noteForm.appendChild(cancelBtn);
+        noteForm.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          saveBtn.disabled = true;
+          saveBtn.textContent = "Saving…";
+          try {
+            await apiPost(penAPI("/rename-site"), {
+              short_name: s.shortName,
+              note: inp.value.trim(),
+            });
+            state.editingInlineKey = "";
+            showToast("Updated note.");
+            await refreshCurrentPen(true);
+          } catch (err) {
+            showToast("Could not update note: " + err.message, { isError: true });
+            saveBtn.disabled = false;
+            saveBtn.textContent = "Save";
+          }
+        });
+        editBtn.addEventListener("click", () => {
+          const opening = noteForm.hidden;
+          noteForm.hidden = !opening;
+          state.editingInlineKey = opening ? "site:" + s.shortName : "";
+          if (opening) {
+            inp.value = s.note;
+            inp.focus();
+          }
+        });
+        right.appendChild(editBtn);
+      }
+
+      if (s.canManage) {
+        const removeBtn = el("button", "btn btn-danger btn-sm", "Remove");
+        removeBtn.type = "button";
+        removeBtn.addEventListener("click", async () => {
+          if (!pressTwice("rm-site:" + (s.fqdn || s.shortName), removeBtn, "Click again to remove")) {
+            return;
+          }
+          removeBtn.disabled = true;
+          removeBtn.textContent = "Removing…";
+          try {
+            const payload = {
+              short_name: s.shortName,
+              fqdn: s.fqdn,
+            };
+            if (s.removeDeviceID) payload.remove_device_id = s.removeDeviceID;
+            await apiPost(penAPI("/remove-site"), payload);
+            showToast("Removed " + (s.shortName || s.fqdn) + ".");
+            await refreshCurrentPen(true);
+          } catch (err) {
+            showToast("Could not remove site: " + err.message, { isError: true });
+            removeBtn.disabled = false;
+            removeBtn.textContent = "Remove";
+          }
+        });
+        right.appendChild(removeBtn);
+      }
+
+      main.appendChild(left);
+      main.appendChild(right);
+      card.appendChild(main);
+      if (noteForm) card.appendChild(noteForm);
+      els.sitesList.appendChild(card);
+    });
+  }
+
+  // --- Members Tab ---
+
+  function renderMembers() {
+    const ov = state.overview || {};
+    const me = getMeInfo();
+    const canSign = canPerformPenLockSigning();
+    els.tabMembers.hidden = !me.isAdmin;
+    els.invitePersonBtn.disabled = !canSign;
+    els.invitePersonBtn.title = canSign
+      ? ""
+      : "Use your main device with Pen Lock signing enabled to invite members.";
+    els.membersList.replaceChildren();
+    if (!me.isAdmin) return;
+
+    const members = Array.isArray(ov.members) ? ov.members : [];
+    if (!members.length) {
+      els.membersList.appendChild(
+        el("div", "empty-state", "No other members yet. Click '+ Invite person' to invite someone to your pen.")
+      );
+      return;
+    }
+
+    members.forEach((m) => {
+      const handle = m.handle || "";
+      const role = String(m.role || "member").toLowerCase();
+      const isSelf = Boolean(m.is_self || (me.handle && handle.toLowerCase() === me.handle.toLowerCase()));
+      const devCount = typeof m.devices === "number" ? m.devices : Number(m.device_count || 0);
+
+      const card = el("div", "row-card");
+      const main = el("div", "row-main");
+      const left = el("div", "row-left");
+      const titleLine = el("div", "row-title-line");
+
+      titleLine.appendChild(el("span", "row-title", handle || "Member"));
+      if (role === "owner") {
+        titleLine.appendChild(makeBadge("gold", "Owner", false));
+      } else if (role === "admin") {
+        titleLine.appendChild(makeBadge("amber", "Admin", false));
+      } else {
+        titleLine.appendChild(makeBadge("muted", "Member", false));
+      }
+      if (isSelf) {
+        titleLine.appendChild(makeBadge("green", "You", false));
+      }
+      if (m.status && m.status !== "active") {
+        titleLine.appendChild(makeBadge("amber", m.status, false));
+      }
+      left.appendChild(titleLine);
+
+      const meta = el("div", "row-meta");
+      meta.appendChild(el("span", "", devCount + (devCount === 1 ? " device" : " devices")));
+      left.appendChild(meta);
+
+      const right = el("div", "row-right");
+      const canKick = canSign && !isSelf && (me.isOwner || role === "member") && role !== "owner";
+      if (canKick && handle) {
+        const kickBtn = el("button", "btn btn-danger btn-sm", "Kick");
+        kickBtn.type = "button";
+        kickBtn.addEventListener("click", async () => {
+          if (!pressTwice("kick:" + handle, kickBtn, "Click again to kick")) {
+            return;
+          }
+          kickBtn.disabled = true;
+          kickBtn.textContent = "Removing…";
+          try {
+            await apiPost(penAPI("/kick"), { handle: handle, reason: "removed from dashboard" });
+            showToast("Removed " + handle + " from this pen.");
+            await refreshCurrentPen(true);
+          } catch (err) {
+            showToast("Could not kick " + handle + ": " + err.message, { isError: true });
+            kickBtn.disabled = false;
+            kickBtn.textContent = "Kick";
+          }
+        });
+        right.appendChild(kickBtn);
+      }
+
+      main.appendChild(left);
+      main.appendChild(right);
+      card.appendChild(main);
+      els.membersList.appendChild(card);
+    });
+  }
+
+  // --- Devices Tab ---
+
+  function renderDevices() {
+    const ov = state.overview || {};
+    els.devicesList.replaceChildren();
+    const rawDevices = Array.isArray(ov.devices) ? ov.devices : [];
+    const personal = rawDevices.filter((d) => String(d.kind || "personal").toLowerCase() !== "server");
+
+    if (!personal.length) {
+      els.devicesList.appendChild(
+        el("div", "empty-state", "No personal browsing devices listed for this pen yet.")
+      );
+      return;
+    }
+
+    personal.forEach((d) => {
+      const id = Number(d.id || d.device_id || 0);
+      const name = d.name || d.device_name || d.hostname || "Personal device";
+      const online = Boolean(d.online);
+      const isCurrent = Boolean(d.is_this_device || d.this_device || d.is_current);
+      const owner = d.owner || d.handle || d.member || "";
+
+      const card = el("div", "row-card");
+      const main = el("div", "row-main");
+      const left = el("div", "row-left");
+      const titleLine = el("div", "row-title-line");
+
+      titleLine.appendChild(el("span", "row-title", name));
+      titleLine.appendChild(makeBadge(online ? "green" : "muted", online ? "Online" : "Offline", true));
+      if (isCurrent) {
+        titleLine.appendChild(makeBadge("gold", "This computer", false));
+      }
+      left.appendChild(titleLine);
+
+      const metaParts = [];
+      if (owner) metaParts.push("Owner: " + owner);
+      if (d.platform || d.os) metaParts.push(formatPlatform(d.platform || d.os));
+      if (!online && d.last_seen) metaParts.push("Last seen " + formatRelativeTime(d.last_seen));
+      if (metaParts.length) {
+        const meta = el("div", "row-meta");
+        meta.appendChild(el("span", "", metaParts.join(" · ")));
+        left.appendChild(meta);
+      }
+
+      const right = el("div", "row-right");
+      if (!isCurrent && id > 0) {
+        const rmBtn = el("button", "btn btn-danger btn-sm", "Remove");
+        rmBtn.type = "button";
+        rmBtn.addEventListener("click", async () => {
+          if (!pressTwice("rm-dev:" + id, rmBtn, "Click again to remove")) {
+            return;
+          }
+          rmBtn.disabled = true;
+          rmBtn.textContent = "Removing…";
+          try {
+            await apiPost(penAPI("/remove-device"), { device_id: id });
+            showToast("Removed " + name + ".");
+            await refreshCurrentPen(true);
+          } catch (err) {
+            showToast("Could not remove device: " + err.message, { isError: true });
+            rmBtn.disabled = false;
+            rmBtn.textContent = "Remove";
+          }
+        });
+        right.appendChild(rmBtn);
+      }
+
+      main.appendChild(left);
+      main.appendChild(right);
+      card.appendChild(main);
+      els.devicesList.appendChild(card);
+    });
+  }
+
+  // --- Settings Tab ---
+
+  function renderSettings() {
+    const pen = getPenInfo();
+    const enabled = pen.penLockEnabled;
+
+    els.settingsAccountSlot.replaceChildren();
+    if (pen.zone && SAFE_ORIGIN_HOST_RE.test(pen.zone)) {
+      const acctLink = makeSafeHttpsLink(
+        "btn btn-secondary btn-sm",
+        "Open account & billing ↗",
+        "https://home." + pen.zone + "/#settings"
+      );
+      if (acctLink) els.settingsAccountSlot.appendChild(acctLink);
+    }
+
+    els.settingsBody.replaceChildren();
+
+    const statusCard = el("div", "setting-card");
+    statusCard.appendChild(el("div", "setting-label", "Pen Lock protection"));
+    statusCard.appendChild(el("div", "setting-value", enabled ? "Protected" : "Not enabled"));
+    statusCard.appendChild(
+      el(
+        "div",
+        "muted",
+        enabled
+          ? "Every new computer, shared site, and member must be approved by a trusted owner device."
+          : "Pen Lock is not active on this pen yet."
+      )
+    );
+    els.settingsBody.appendChild(statusCard);
+
+    const keysCount = pen.activeKeysCount;
+    const keysCard = el("div", "setting-card");
+    keysCard.appendChild(el("div", "setting-label", "Trusted owner devices"));
+    keysCard.appendChild(
+      el(
+        "div",
+        "setting-value",
+        keysCount > 0
+          ? keysCount + (keysCount === 1 ? " trusted key" : " trusted keys")
+          : "Active on this computer"
+      )
+    );
+    keysCard.appendChild(
+      el("div", "muted", "Your signing key stays privately on your device and is never stored on Hogman servers.")
+    );
+    els.settingsBody.appendChild(keysCard);
+
+    const syncCard = el("div", "setting-card");
+    syncCard.appendChild(el("div", "setting-label", "Connection health"));
+    const syncedAt = pen.lastSynced ? formatRelativeTime(pen.lastSynced) : "Connected";
+    syncCard.appendChild(el("div", "setting-value", syncedAt));
+    syncCard.appendChild(el("div", "muted", "Pen address: " + (pen.zone || "—")));
+    els.settingsBody.appendChild(syncCard);
+
+    if (pen.warnings.length) {
+      const warnCard = el("div", "setting-card");
+      warnCard.appendChild(el("div", "setting-label", "Notices"));
+      pen.warnings.forEach((w) => {
+        warnCard.appendChild(el("div", "muted", w));
+      });
+      els.settingsBody.appendChild(warnCard);
+    }
+  }
+
+  // --- Computer Detail View ---
+
+  async function openMachineDetail(machine) {
+    state.activeMachine = Object.assign({}, machine);
+    state.machineOverview = null;
+    state.editingInlineKey = "";
+    clearArmedButtons();
+    stopPolling();
+
+    const pen = getPenInfo();
+    els.machineBackBtn.textContent = "← Back to " + (pen.shortName || "pen");
+    els.machineDetailName.textContent = machine.displayName || machine.hostname || "Computer";
+    els.machineDetailStatus.replaceChildren(
+      makeBadge(machine.online ? "green" : "muted", machine.online ? "Online" : "Offline", true)
+    );
+    els.machineDetailMeta.textContent = machine.hostname || "";
+    els.machineRenameForm.hidden = true;
+    els.machineRenameBtn.hidden = !machine.shortName || !machine.canManage;
+    els.machineDetailError.hidden = true;
+    els.machineSharesList.replaceChildren(el("div", "empty-state", "Loading shared folders and apps…"));
+    els.machineAppsList.replaceChildren(el("div", "empty-state", "Checking running apps…"));
+
+    els.penLoading.hidden = true;
+    els.penWorkspace.hidden = true;
+    els.penUnavailable.hidden = true;
+    els.machineDetailView.hidden = false;
+
+    await loadMachineOverview();
+  }
+
+  function closeMachineDetail() {
+    state.activeMachine = null;
+    state.machineOverview = null;
+    state.editingInlineKey = "";
+    clearArmedButtons();
+    els.machineDetailView.hidden = true;
+    els.penWorkspace.hidden = false;
+    refreshCurrentPen(true);
+    schedulePoll();
+  }
+
+  async function loadMachineOverview() {
+    const m = state.activeMachine;
+    if (!m || !m.consoleFQDN) return;
+    const reqZone = state.activeZone;
+    const reqFQDN = m.consoleFQDN;
+    const reqSeq = ++state.machineReqSeq;
+    els.machineRefreshBtn.disabled = true;
+    els.machineDetailError.hidden = true;
+    try {
+      const ov = await apiPost(penAPI("/machine/overview"), {
+        console_fqdn: reqFQDN,
+        all: Boolean(els.machineShowBg.checked),
+      });
+      if (
+        reqZone !== state.activeZone ||
+        !state.activeMachine ||
+        state.activeMachine.consoleFQDN !== reqFQDN ||
+        reqSeq !== state.machineReqSeq
+      ) {
+        return;
+      }
+      state.machineOverview = ov;
+      renderMachineDetail(ov);
+    } catch (err) {
+      if (
+        reqZone !== state.activeZone ||
+        !state.activeMachine ||
+        state.activeMachine.consoleFQDN !== reqFQDN ||
+        reqSeq !== state.machineReqSeq
+      ) {
+        return;
+      }
+      els.machineDetailError.textContent = "Could not reach this computer: " + err.message;
+      els.machineDetailError.hidden = false;
+      els.machineSharesList.replaceChildren(
+        el("div", "empty-state", "Make sure this computer is turned on and connected, then click Refresh.")
+      );
+      els.machineAppsList.replaceChildren();
+    } finally {
+      if (reqSeq === state.machineReqSeq) {
+        els.machineRefreshBtn.disabled = false;
+      }
+    }
+  }
+
+  function renderMachineDetail(ov) {
+    const m = state.activeMachine;
+    if (!m) return;
+
+    els.machineDetailName.textContent = m.displayName || ov.hostname || "Computer";
+    els.machineDetailStatus.replaceChildren(makeBadge("green", "Online", true));
+    const metaBits = [];
+    if (ov.hostname && ov.hostname !== m.displayName) metaBits.push(ov.hostname);
+    if (ov.platform) metaBits.push(formatPlatform(ov.platform));
+    els.machineDetailMeta.textContent = metaBits.join(" · ");
+
+    // Filter out the machine's own console route AND any shares belonging to other pens.
+    const activeZoneLower = String(state.activeZone || "").trim().toLowerCase();
+    const consoleFQDNLower = String(ov.console_fqdn || m.consoleFQDN || "").toLowerCase();
+    const rawShares = Array.isArray(ov.shares) ? ov.shares : [];
+    const shares = rawShares.filter((sh) => {
+      const fqdn = String(sh.fqdn || "").toLowerCase();
+      const shZone = String(sh.zone || "").trim().toLowerCase();
+      if (!fqdn || fqdn === consoleFQDNLower) return false;
+      if (shZone && shZone !== activeZoneLower) return false;
+      return Boolean(safePenSiteURL(fqdn, state.activeZone));
+    });
+
+    els.machineSharesList.replaceChildren();
+    if (!shares.length) {
+      const empty = el("div", "empty-state");
+      empty.appendChild(
+        el("span", "", "Nothing is shared from this computer yet. Pick a folder or a running app below.")
+      );
+      els.machineSharesList.appendChild(empty);
+    } else {
+      shares.forEach((sh) => {
+        const card = el("div", "row-card");
+        const main = el("div", "row-main");
+        const left = el("div", "row-left");
+        const titleLine = el("div", "row-title-line");
+
+        const shareURL = safePenSiteURL(sh.fqdn, state.activeZone) || "";
+        const title = sh.note && sh.private ? sh.note : (sh.name || sh.fqdn);
+        const titleLink = makeSafeHttpsLink("row-title-link", title, shareURL);
+        if (titleLink) titleLine.appendChild(titleLink);
+        else titleLine.appendChild(el("span", "row-title", title));
+
+        if (sh.folder) {
+          titleLine.appendChild(makeBadge("gold", "Folder", false));
+        } else {
+          titleLine.appendChild(makeBadge("muted", "App", false));
+        }
+        left.appendChild(titleLine);
+
+        const meta = el("div", "row-meta");
+        if (sh.target) meta.appendChild(el("code", "", sh.target));
+        if (shareURL) meta.appendChild(el("span", "", "→ " + shareURL));
+        if (sh.note && !sh.private) meta.appendChild(el("span", "", "· " + sh.note));
+        left.appendChild(meta);
+
+        const right = el("div", "row-right");
+        const openA = makeSafeHttpsLink("btn btn-secondary btn-sm", "Open ↗", shareURL);
+        if (openA) right.appendChild(openA);
+        if (shareURL) {
+          const copyBtn = el("button", "btn btn-secondary btn-sm", "Copy URL");
+          copyBtn.type = "button";
+          copyBtn.addEventListener("click", () => copyText(shareURL, copyBtn, "Copy URL"));
+          right.appendChild(copyBtn);
+        }
+
+        const stopBtn = el("button", "btn btn-danger btn-sm", "Stop sharing");
+        stopBtn.type = "button";
+        stopBtn.addEventListener("click", async () => {
+          if (!pressTwice("stop-share:" + sh.fqdn, stopBtn, "Click again to stop")) {
+            return;
+          }
+          stopBtn.disabled = true;
+          stopBtn.textContent = "Stopping…";
+          try {
+            await apiPost(penAPI("/machine/stop-share"), {
+              console_fqdn: m.consoleFQDN,
+              pen: state.activeZone,
+              fqdn: sh.fqdn,
+            });
+            showToast("Stopped sharing " + (sh.name || sh.fqdn) + ".");
+            await loadMachineOverview();
+          } catch (err) {
+            showToast("Could not stop share: " + err.message, { isError: true });
+            stopBtn.disabled = false;
+            stopBtn.textContent = "Stop sharing";
+          }
+        });
+        right.appendChild(stopBtn);
+
+        main.appendChild(left);
+        main.appendChild(right);
+        card.appendChild(main);
+        els.machineSharesList.appendChild(card);
+      });
+    }
+
+    // Running apps on this computer
+    const allServers = Array.isArray(ov.servers) ? ov.servers : [];
+    const visibleServers = els.machineShowBg.checked
+      ? allServers
+      : allServers.filter((s) => !s.system_noise);
+
+    els.machineAppsList.replaceChildren();
+    if (!visibleServers.length) {
+      els.machineAppsList.appendChild(
+        el(
+          "div",
+          "empty-state",
+          "No running apps detected right now. Start an app on this computer and click Refresh, or share a folder above."
+        )
+      );
+      return;
+    }
+
+    visibleServers.forEach((srv) => {
+      const card = el("div", "row-card");
+      const main = el("div", "row-main");
+      const left = el("div", "row-left");
+      const titleLine = el("div", "row-title-line");
+
+      titleLine.appendChild(el("span", "row-title", srv.label || "App on port " + srv.port));
+      titleLine.appendChild(el("code", "", "Port " + srv.port));
+
+      // Plain-English badges — zero IP/bind-address jargon.
+      if (srv.blocked) {
+        titleLine.appendChild(makeBadge("red", "Cannot be shared", false));
+      } else if (srv.exposure === "loopback") {
+        titleLine.appendChild(makeBadge("green", "Local only", true));
+      } else if (srv.exposure === "lan") {
+        titleLine.appendChild(makeBadge("amber", "Wi-Fi / LAN", true));
+      } else {
+        titleLine.appendChild(makeBadge("muted", "Local app", true));
+      }
+      left.appendChild(titleLine);
+
+      if (srv.process || (srv.blocked && srv.blocked_reason)) {
+        const meta = el("div", "row-meta");
+        if (srv.process) meta.appendChild(el("span", "", srv.process));
+        if (srv.blocked && srv.blocked_reason) meta.appendChild(el("span", "", "· " + srv.blocked_reason));
+        left.appendChild(meta);
+      }
+
+      const right = el("div", "row-right");
+      if (Array.isArray(srv.shared_as) && srv.shared_as.length) {
+        srv.shared_as.forEach((ref) => {
+          const refZone = String(ref.zone || "").trim().toLowerCase();
+          if (refZone && refZone !== activeZoneLower) return;
+          const refFQDN = ref.fqdn || (ref.name && state.activeZone ? ref.name + "." + state.activeZone : "");
+          const safeRefURL = safePenSiteURL(refFQDN, state.activeZone);
+          if (!safeRefURL) return;
+          const a = makeSafeHttpsLink("btn btn-secondary btn-sm", (ref.name || "Open") + " ↗", safeRefURL);
+          if (a) right.appendChild(a);
+        });
+      }
+
+      if (!srv.blocked) {
+        const shareBtn = el("button", "btn btn-primary btn-sm", "Share");
+        shareBtn.type = "button";
+        shareBtn.addEventListener("click", () => {
+          openPortModal({
+            target: srv.target || String(srv.port),
+            name: srv.suggested_name || "",
+            note: srv.label || "",
+          });
+        });
+        right.appendChild(shareBtn);
+      }
+
+      main.appendChild(left);
+      main.appendChild(right);
+      card.appendChild(main);
+      els.machineAppsList.appendChild(card);
+    });
+  }
+
+  // --- Modal: Share a Folder ---
+
+  function updateFolderPreview() {
+    const pen = getPenInfo();
+    const clean = els.folderSiteName.value.trim().toLowerCase();
+    els.folderUrlPreview.textContent = pen.zone
+      ? "Will be available at https://" + (clean || "<name>") + "." + pen.zone
+      : "Letters, numbers, and dashes.";
+  }
+
+  function isBareHomeRootPath(pathVal) {
+    if (!state.folderRoot) return false;
+    const norm = (v) => String(v || "").replace(/[\\/]+$/, "");
+    return norm(pathVal) === norm(state.folderRoot);
+  }
+
+  function updateFolderSubmitEnabled() {
+    const cur = els.folderPathInput.value;
+    els.folderSubmitBtn.disabled = !cur || isBareHomeRootPath(cur);
+  }
+
+  async function openFolderModal() {
+    if (!state.activeMachine) return;
+    state.folderPath = "";
+    state.folderRoot = "";
+    state.folderParent = "";
+    state.folderNameDirty = false;
+    els.folderPathInput.value = "";
+    els.folderSiteName.value = "";
+    els.folderSiteNote.value = "";
+    els.folderBrowseError.hidden = true;
+    els.folderShareError.hidden = true;
+    els.folderSubmitBtn.disabled = true;
+    els.folderSubmitBtn.textContent = "Share";
+    els.folderModal.hidden = false;
+    updateFolderPreview();
+    await browseMachineFolder("");
+  }
+
+  function closeFolderModal() {
+    els.folderModal.hidden = true;
+  }
+
+  async function browseMachineFolder(reqPath) {
+    if (!state.activeMachine) return;
+    const reqFQDN = state.activeMachine.consoleFQDN;
+    const reqSeq = ++state.folderReqSeq;
+    els.folderBrowseError.hidden = true;
+    els.folderStatusText.textContent = "Loading folders…";
+    try {
+      const data = await apiPost(penAPI("/machine/folders"), {
+        console_fqdn: reqFQDN,
+        path: reqPath || "",
+      });
+      if (
+        !state.activeMachine ||
+        state.activeMachine.consoleFQDN !== reqFQDN ||
+        reqSeq !== state.folderReqSeq
+      ) {
+        return;
+      }
+      state.folderRoot = data.root || "";
+      state.folderPath = data.path || "";
+      state.folderParent = data.parent || "";
+
+      els.folderPathInput.value = state.folderPath;
+      els.folderUpBtn.disabled = !state.folderParent;
+      const isRoot = isBareHomeRootPath(state.folderPath);
+      els.folderSubmitBtn.disabled = isRoot || !state.folderPath;
+      els.folderStatusText.textContent = isRoot
+        ? "Pick a subfolder to share (your entire home folder cannot be shared)."
+        : "Selected folder ready to share:";
+      const fc = Number(data.file_count || 0);
+      els.folderFileCount.textContent = fc + (fc === 1 ? " file here" : " files here");
+
+      if (!state.folderNameDirty && !isRoot) {
+        els.folderSiteName.value = suggestSiteNameFromPath(state.folderPath);
+        updateFolderPreview();
+      } else if (!state.folderNameDirty && isRoot) {
+        els.folderSiteName.value = "";
+        updateFolderPreview();
+      }
+
+      els.folderShortcuts.replaceChildren();
+      (data.shortcuts || []).forEach((sc) => {
+        const b = el("button", "btn btn-secondary btn-sm", sc.name);
+        b.type = "button";
+        b.addEventListener("click", () => browseMachineFolder(sc.path));
+        els.folderShortcuts.appendChild(b);
+      });
+
+      els.folderList.replaceChildren();
+      const dirs = Array.isArray(data.dirs) ? data.dirs : [];
+      if (!dirs.length) {
+        els.folderList.appendChild(el("div", "empty-state", "No subfolders inside this folder."));
+      } else {
+        dirs.forEach((d) => {
+          const btn = el("button", "folder-item", "📁  " + d.name);
+          btn.type = "button";
+          btn.addEventListener("click", () => browseMachineFolder(d.path));
+          els.folderList.appendChild(btn);
+        });
+      }
+    } catch (err) {
+      if (reqSeq !== state.folderReqSeq) return;
+      els.folderBrowseError.textContent = err.message;
+      els.folderBrowseError.hidden = false;
+      els.folderStatusText.textContent = "Could not browse that folder.";
+    }
+  }
+
+  // --- Modal: Share a Port / App ---
+
+  function updatePortPreview() {
+    const pen = getPenInfo();
+    const clean = els.portSiteName.value.trim().toLowerCase();
+    els.portUrlPreview.textContent = pen.zone
+      ? "Will be available at https://" + (clean || "<name>") + "." + pen.zone
+      : "Letters, numbers, and dashes.";
+  }
+
+  function openPortModal(prefill) {
+    if (!state.activeMachine) return;
+    const p = prefill || {};
+    state.portNameDirty = Boolean(p.name);
+    els.portTargetInput.value = p.target || "";
+    els.portSiteName.value = p.name || "";
+    els.portSiteNote.value = p.note || "";
+    els.portShareError.hidden = true;
+    els.portSubmitBtn.disabled = false;
+    els.portSubmitBtn.textContent = "Share";
+    updatePortPreview();
+    els.portModal.hidden = false;
+    (els.portTargetInput.value ? els.portSiteName : els.portTargetInput).focus();
+  }
+
+  function closePortModal() {
+    els.portModal.hidden = true;
+  }
+
+  // --- Modal: Connect a Computer ---
+
+  function resolveDownloadBases() {
+    const pen = getPenInfo();
+    const raw = pen.downloadBaseURL || pen.loginServer || "";
+    const safe = safeHttpsURL(raw);
+    if (!safe) return null;
+    try {
+      const u = new URL(safe);
+      if (u.protocol !== "https:" || u.username || u.password) return null;
+      const host = String(u.hostname || "").toLowerCase();
+      if (!SAFE_ORIGIN_HOST_RE.test(host)) return null;
+      const port = String(u.port || "");
+      if (port && !/^[0-9]{1,5}$/.test(port)) return null;
+      const gateOrigin = "https://" + host + (port ? ":" + port : "");
+      const cleanPath = String(u.pathname || "").replace(/\/+$/, "");
+      if (cleanPath && !SAFE_URL_PATH_RE.test(cleanPath)) return null;
+      const dlBase = cleanPath && cleanPath !== "/" ? gateOrigin + cleanPath : gateOrigin + "/join/dl";
+      return {
+        gateOrigin: gateOrigin,
+        dlBase: dlBase,
+      };
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function renderConnectOSContent() {
+    const isWin = state.connectOS === "win";
+    els.connectOsUnix.classList.toggle("active", !isWin);
+    els.connectOsUnix.setAttribute("aria-pressed", String(!isWin));
+    els.connectOsWin.classList.toggle("active", isWin);
+    els.connectOsWin.setAttribute("aria-pressed", String(isWin));
+
+    els.connectInstallHint.textContent = isWin
+      ? "Download Hogman for Windows, or run this one-line installer in PowerShell on that computer:"
+      : "Download Hogman directly, or run this one-line installer in Terminal on that computer:";
+
+    els.connectRunHint.textContent = isWin
+      ? "Open PowerShell on that computer, run this command, and paste your setup code when asked:"
+      : "Open Terminal on that computer, run this command, and paste your setup code when asked:";
+
+    els.connectRunCmd.textContent = isWin
+      ? '& "$env:USERPROFILE\\hogman.exe" connect'
+      : "hogman connect";
+
+    els.connectDlGrid.replaceChildren();
+    const bases = resolveDownloadBases();
+    if (bases) {
+      const specs = isWin
+        ? [
+            { label: "Windows (x64)", file: "hogman-windows-amd64.exe", dl: "hogman.exe" },
+            { label: "Windows (ARM64)", file: "hogman-windows-arm64.exe", dl: "hogman.exe" },
+          ]
+        : [
+            { label: "Mac (Apple Silicon)", file: "hogman-Darwin-arm64", dl: "hogman" },
+            { label: "Mac (Intel)", file: "hogman-Darwin-x86_64", dl: "hogman" },
+            { label: "Linux (x64)", file: "hogman-Linux-x86_64", dl: "hogman" },
+            { label: "Linux (ARM64)", file: "hogman-Linux-aarch64", dl: "hogman" },
+          ];
+      specs.forEach((sp) => {
+        const a = makeSafeHttpsLink("dl-chip", sp.label, bases.dlBase + "/" + sp.file, sp.dl);
+        if (a) els.connectDlGrid.appendChild(a);
+      });
+      const sums = makeSafeHttpsLink("dl-chip dl-chip-muted", "SHA256SUMS", bases.dlBase + "/SHA256SUMS");
+      if (sums) els.connectDlGrid.appendChild(sums);
+
+      const installCmd = isWin
+        ? "$s = curl.exe -fsS '" + bases.gateOrigin + "/start.ps1' | Out-String; if ($LASTEXITCODE -eq 0) { & ([scriptblock]::Create($s)) -InstallOnly }"
+        : "curl -fsS " + bases.gateOrigin + "/start | sh -s -- --install-only";
+      els.connectInstallCmd.textContent = installCmd;
+      els.connectInstallCmdBox.hidden = false;
+    } else {
+      els.connectInstallCmdBox.hidden = true;
+    }
+  }
+
+  function renderConnectStep3() {
+    els.connectStep3Body.replaceChildren();
+    if (state.connectApprovedResult) {
+      const res = state.connectApprovedResult;
+      if (res.consoleApproved && res.targetMachine) {
+        const okBox = el("div", "callout callout-green");
+        const msg = res.warnings && res.warnings.length
+          ? res.displayName + " is approved and ready! Note: " + res.warnings.join(" ")
+          : res.displayName + " is approved and ready to share files!";
+        okBox.appendChild(el("span", "", msg));
+        const openBtn = el("button", "btn btn-primary btn-sm", "Open & share files →");
+        openBtn.type = "button";
+        openBtn.addEventListener("click", () => {
+          closeConnectModal();
+          openMachineDetail(res.targetMachine);
+        });
+        okBox.appendChild(openBtn);
+        els.connectStep3Body.appendChild(okBox);
+      } else {
+        const warnBox = el("div", "callout callout-amber");
+        const detail = res.warnings && res.warnings.length
+          ? " " + res.warnings.join(" ")
+          : " Approve its console site under Connected computers before sharing files.";
+        warnBox.appendChild(el("span", "", res.displayName + " was approved as a computer." + detail));
+        els.connectStep3Body.appendChild(warnBox);
+      }
+      return;
+    }
+
+    const ov = state.overview || {};
+    const pendingRaw = Array.isArray(ov.pending_approvals) ? ov.pending_approvals : [];
+    const pending = pendingRaw.map(normalizePendingItem);
+    if (!pending.length) {
+      const waitRow = el("div", "waiting-row");
+      const dotWrap = el("span", "badge badge-amber");
+      dotWrap.appendChild(el("span", "dot dot-pulse"));
+      dotWrap.appendChild(document.createTextNode("Listening"));
+      waitRow.appendChild(dotWrap);
+      waitRow.appendChild(el("span", "", "Waiting for your computer to connect…"));
+      els.connectStep3Body.appendChild(waitRow);
+      return;
+    }
+
+    const list = el("div", "item-list");
+    pending.forEach((item) => {
+      list.appendChild(buildPendingApprovalCard(item, { inModal: true }));
+    });
+    els.connectStep3Body.appendChild(list);
+  }
+
+  function openConnectModal() {
+    state.connectCode = "";
+    state.connectApprovedResult = null;
+    const canSign = canPerformPenLockSigning();
+    els.connectNonSignerNote.hidden = canSign;
+    els.connectCodeControls.hidden = !canSign;
+    els.connectCodeError.hidden = true;
+    els.connectCodeBox.hidden = true;
+    els.connectCodeValue.textContent = "";
+    els.connectCodeExpiry.textContent = "";
+    els.connectGenCodeBtn.disabled = !canSign;
+    els.connectGenCodeBtn.textContent = "Generate one-time setup code";
+    renderConnectOSContent();
+    renderConnectStep3();
+    els.connectModal.hidden = false;
+    schedulePoll();
+  }
+
+  function closeConnectModal() {
+    state.connectCode = "";
+    els.connectCodeValue.textContent = "";
+    els.connectModal.hidden = true;
+    schedulePoll();
+  }
+
+  // --- Modal: Invite Person ---
+
+  function openInviteModal() {
+    els.inviteHandle.value = "";
+    els.inviteRole.value = "member";
+    els.inviteError.hidden = true;
+    els.inviteResultBox.hidden = true;
+    els.inviteTokenValue.textContent = "";
+    els.inviteSubmitBtn.disabled = false;
+    els.inviteSubmitBtn.textContent = "Create invite code";
+    els.inviteModal.hidden = false;
+    els.inviteHandle.focus();
+  }
+
+  function closeInviteModal() {
+    els.inviteTokenValue.textContent = "";
+    els.inviteModal.hidden = true;
+  }
+
+  // --- Loading & Auto-Polling ---
+
+  function shouldPausePoll() {
+    if (document.hidden) return true;
+    if (!state.bearerToken || !state.activeZone) return true;
+    if (state.pollInFlight) return true;
+    if (state.armedButtons.size > 0) return true;
+    if (state.editingInlineKey !== "") return true;
+    if (
+      !els.folderModal.hidden ||
+      !els.portModal.hidden ||
+      !els.inviteModal.hidden ||
+      !els.dangerConfirmModal.hidden
+    ) {
+      return true;
+    }
+    const active = document.activeElement;
+    if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT")) {
+      return true;
+    }
+    return false;
+  }
+
+  function stopPolling() {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  function schedulePoll() {
+    stopPolling();
+    if (!state.bearerToken || !state.activeZone) return;
+    const connectOpen = !els.connectModal.hidden;
+    const onHome = !els.penWorkspace.hidden && els.machineDetailView.hidden && state.activeTab === "home";
+    if (!connectOpen && !onHome) return;
+
+    const interval = connectOpen ? CONNECT_POLL_MS : HOME_POLL_MS;
+    state.pollTimer = setInterval(async () => {
+      if (shouldPausePoll()) return;
+      state.pollInFlight = true;
+      try {
+        await refreshCurrentPen(true);
+      } catch (_err) {
+        // Soft background poll stays quiet on transient network blips.
+      } finally {
+        state.pollInFlight = false;
+      }
+    }, interval);
+  }
+
+  async function selectPen(zone) {
+    if (!zone || (zone === state.activeZone && els.machineDetailView.hidden && state.overview)) {
+      return;
+    }
+    stopPolling();
+    state.activeZone = zone;
+    state.overview = null;
+    state.activeMachine = null;
+    state.machineOverview = null;
+    state.editingInlineKey = "";
+    state.pendingNameDrafts = Object.create(null);
+    clearArmedButtons();
+    els.machineDetailView.hidden = true;
+    els.successBanner.hidden = true;
+    els.penUnavailable.hidden = true;
+    els.penWorkspace.hidden = true;
+    renderPenSwitcher();
+    renderPenLockHeaderPill();
+    const summary = getActivePenSummary();
+    if (summary && summary.running && summary.supports_dashboard) {
+      showPenLoading(summary.short_name || shortPenLabel(zone));
+    }
+    await refreshCurrentPen(false);
+    schedulePoll();
+  }
+
+  async function refreshCurrentPen(soft) {
+    const reqZone = state.activeZone;
+    const reqSeq = ++state.penReqSeq;
+    const summary = getActivePenSummary();
+    if (!summary) {
+      showPenUnavailable(
+        "No pens connected yet",
+        "Join a Hogman pen first with 'hogman join', then reopen this dashboard.",
+        true
+      );
+      return;
+    }
+    if (!summary.running || !summary.supports_dashboard) {
+      state.overview = null;
+      renderPenLockHeaderPill();
+      const label = summary.short_name || summary.zone;
+      const heading = !summary.running
+        ? label + " is offline"
+        : summary.error && /timed out/i.test(summary.error)
+          ? label + " timed out"
+          : label + " needs an update";
+      showPenUnavailable(
+        heading,
+        summary.error || "Start this pen and click Try again.",
+        true
+      );
+      return;
+    }
+
+    if (!soft) {
+      els.refreshBtn.disabled = true;
+      els.refreshBtn.textContent = "Refreshing…";
+      if (!state.overview) {
+        showPenLoading(summary.short_name || shortPenLabel(reqZone));
+      }
+    }
+    try {
+      const ov = await apiGet("/api/pens/" + encodeURIComponent(reqZone) + "/overview");
+      if (reqZone !== state.activeZone || reqSeq !== state.penReqSeq) {
+        return;
+      }
+      state.overview = ov;
+      els.authBanner.hidden = true;
+
+      // Update pending badge on the active pen pill from live overview.
+      const pendingCount = Array.isArray(ov.pending_approvals) ? ov.pending_approvals.length : 0;
+      const sitePending =
+        (Array.isArray(ov.machines) ? ov.machines.filter((m) => m.needs_site_approval).length : 0) +
+        (Array.isArray(ov.sites) ? ov.sites.filter((s) => s.needs_site_approval).length : 0);
+      summary.pending_count = pendingCount + sitePending;
+      renderPenSwitcher();
+      renderPenLockHeaderPill();
+
+      els.penLoading.hidden = true;
+      els.penUnavailable.hidden = true;
+      if (!state.activeMachine) {
+        els.penWorkspace.hidden = false;
+      }
+
+      const me = getMeInfo();
+      const canSign = canPerformPenLockSigning();
+      els.nonSignerBanner.hidden = !(me.isAdmin && !canSign);
+      els.tabMembers.hidden = !me.isAdmin;
+      if (state.activeTab === "members" && !me.isAdmin) {
+        setActiveTab("home");
+      }
+
+      renderHome();
+      renderMembers();
+      renderDevices();
+      renderSettings();
+      if (!els.connectModal.hidden) {
+        renderConnectStep3();
+      }
+    } catch (err) {
+      if (reqZone !== state.activeZone || reqSeq !== state.penReqSeq) {
+        return;
+      }
+      els.penLoading.hidden = true;
+      if (err.status === 401) {
+        return;
+      }
+      if (!soft) {
+        showToast("Could not load pen details: " + err.message, { isError: true });
+      }
+      if (!state.overview) {
+        const label = (summary && summary.short_name) || shortPenLabel(reqZone);
+        showPenUnavailable(
+          "Could not load " + label,
+          err.message || "Could not reach this pen right now. Click Try again.",
+          true
+        );
+      }
+    } finally {
+      if (!soft && reqSeq === state.penReqSeq) {
+        els.refreshBtn.disabled = false;
+        els.refreshBtn.textContent = "Refresh";
+      }
+    }
+  }
+
+  async function loadPensAndOverview(soft) {
+    if (!soft) {
+      els.refreshBtn.disabled = true;
+      els.refreshBtn.textContent = "Refreshing…";
+      if (!state.overview) {
+        showPenLoading("pens");
+      }
+    }
+    try {
+      const data = await apiGet("/api/pens");
+      state.pens = Array.isArray(data.pens) ? data.pens : [];
+      if (!state.pens.length) {
+        state.activeZone = "";
+        state.overview = null;
+        renderPenSwitcher();
+        renderPenLockHeaderPill();
+        showPenUnavailable(
+          "No pens connected yet",
+          "Join a Hogman pen first with 'hogman join', then refresh this page.",
+          true
+        );
+        return;
+      }
+      const stillPresent = state.pens.some((p) => p.zone === state.activeZone);
+      if (!stillPresent) {
+        state.activeZone = data.default_pen || state.pens[0].zone;
+        state.overview = null;
+        state.activeMachine = null;
+        state.machineOverview = null;
+        els.machineDetailView.hidden = true;
+        els.penWorkspace.hidden = true;
+        els.penUnavailable.hidden = true;
+        renderPenLockHeaderPill();
+      }
+      renderPenSwitcher();
+      await refreshCurrentPen(soft);
+      schedulePoll();
+    } catch (err) {
+      els.penLoading.hidden = true;
+      if (err.status !== 401) {
+        showToast("Could not load joined pens: " + err.message, { isError: true });
+        if (!state.overview) {
+          showPenUnavailable(
+            "Could not load dashboard",
+            err.message || "Could not reach your local Hogman agent. Click Try again.",
+            true
+          );
+        }
+      }
+    } finally {
+      if (!soft) {
+        els.refreshBtn.disabled = false;
+        els.refreshBtn.textContent = "Refresh";
+      }
+    }
+  }
+
+  // --- Event Wiring ---
+
+  els.refreshBtn.addEventListener("click", () => {
+    if (state.activeMachine) {
+      loadMachineOverview();
+    } else {
+      loadPensAndOverview(false);
+    }
+  });
+
+  els.mainTabs.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setActiveTab(btn.dataset.tab));
+  });
+
+  els.connectComputerBtn.addEventListener("click", openConnectModal);
+  els.invitePersonBtn.addEventListener("click", openInviteModal);
+
+  // Computer detail view events
+  els.machineBackBtn.addEventListener("click", closeMachineDetail);
+  els.machineRefreshBtn.addEventListener("click", loadMachineOverview);
+  els.machineShowBg.addEventListener("change", () => {
+    loadMachineOverview();
+  });
+  els.machineShareFolderBtn.addEventListener("click", openFolderModal);
+  els.machineSharePortBtn.addEventListener("click", () => openPortModal({}));
+
+  els.machineRenameBtn.addEventListener("click", () => {
+    if (!state.activeMachine) return;
+    const opening = els.machineRenameForm.hidden;
+    els.machineRenameForm.hidden = !opening;
+    if (opening) {
+      els.machineRenameInput.value = state.activeMachine.displayName || "";
+      els.machineRenameInput.focus();
+      els.machineRenameInput.select();
+    }
+  });
+  els.machineRenameCancel.addEventListener("click", () => {
+    els.machineRenameForm.hidden = true;
+  });
+  els.machineRenameForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.activeMachine || !state.activeMachine.shortName) return;
+    const newName = els.machineRenameInput.value.trim();
+    if (!newName) return;
+    els.machineRenameSave.disabled = true;
+    els.machineRenameSave.textContent = "Saving…";
+    try {
+      await apiPost(penAPI("/rename-site"), {
+        short_name: state.activeMachine.shortName,
+        note: newName,
+      });
+      state.activeMachine.displayName = newName;
+      els.machineDetailName.textContent = newName;
+      els.machineRenameForm.hidden = true;
+      showToast("Renamed computer to " + newName + ".");
+    } catch (err) {
+      showToast("Could not rename computer: " + err.message, { isError: true });
+    } finally {
+      els.machineRenameSave.disabled = false;
+      els.machineRenameSave.textContent = "Save name";
+    }
+  });
+
+  // --- Shared Machine Share Submission + HTTP 409 Dangerous Target Confirmation ---
+
+  function openDangerConfirmModal(pending) {
+    state.pendingDangerShare = pending;
+    els.dangerConfirmReason.textContent =
+      pending.reason || "This local service exposes sensitive controls on that computer.";
+    els.dangerConfirmError.hidden = true;
+    els.dangerConfirmSubmit.disabled = false;
+    els.dangerConfirmSubmit.textContent = "Share anyway";
+    els.dangerConfirmModal.hidden = false;
+  }
+
+  function closeDangerConfirmModal() {
+    els.dangerConfirmModal.hidden = true;
+    state.pendingDangerShare = null;
+  }
+
+  async function executeMachineShare(payload, kind, nameForFallback, onSuccess, onError) {
+    try {
+      const res = await apiPost(penAPI("/machine/share"), payload);
+      closeDangerConfirmModal();
+      if (onSuccess) onSuccess();
+      const pen = getPenInfo();
+      const candidateFQDN = (res && res.fqdn) || (nameForFallback ? nameForFallback + "." + pen.zone : "");
+      const safeURL = safePenSiteURL(candidateFQDN, state.activeZone);
+      const label = kind === "folder" ? "Folder" : "App";
+      if (res && res.attest_warning) {
+        showToast(label + " shared, but needs site approval: " + res.attest_warning, {
+          isError: true,
+          durationMs: 9000,
+        });
+      } else if (safeURL) {
+        showToast(label + " is now shared! ", {
+          linkText: "Open " + safeURL + " ↗",
+          linkUrl: safeURL,
+          durationMs: 9000,
+        });
+      } else {
+        showToast(label + " is now shared!");
+      }
+      await loadMachineOverview();
+    } catch (err) {
+      if (
+        err.status === 409 &&
+        err.data &&
+        err.data.code === "dangerous_target_confirmation_required" &&
+        err.data.confirm_token
+      ) {
+        if (onError) onError(null);
+        openDangerConfirmModal({
+          payload: payload,
+          kind: kind,
+          nameForFallback: nameForFallback,
+          confirmToken: err.data.confirm_token,
+          reason: err.data.reason || err.message,
+          onSuccess: onSuccess,
+          onError: onError,
+        });
+        return;
+      }
+      if (onError) onError(err.message);
+    }
+  }
+
+  els.dangerConfirmClose.addEventListener("click", closeDangerConfirmModal);
+  els.dangerConfirmCancel.addEventListener("click", closeDangerConfirmModal);
+  els.dangerConfirmSubmit.addEventListener("click", async () => {
+    const p = state.pendingDangerShare;
+    if (!p) return;
+    els.dangerConfirmError.hidden = true;
+    els.dangerConfirmSubmit.disabled = true;
+    els.dangerConfirmSubmit.textContent = "Sharing…";
+    const confirmedPayload = Object.assign({}, p.payload, {
+      confirm_dangerous_target: p.confirmToken,
+    });
+    await executeMachineShare(
+      confirmedPayload,
+      p.kind,
+      p.nameForFallback,
+      p.onSuccess,
+      (errMsg) => {
+        if (errMsg) {
+          els.dangerConfirmError.textContent = errMsg;
+          els.dangerConfirmError.hidden = false;
+        }
+        els.dangerConfirmSubmit.disabled = false;
+        els.dangerConfirmSubmit.textContent = "Share anyway";
+      }
+    );
+  });
+
+  // Folder share modal events
+  els.folderModalClose.addEventListener("click", closeFolderModal);
+  els.folderCancelBtn.addEventListener("click", closeFolderModal);
+  els.folderUpBtn.addEventListener("click", () => {
+    if (state.folderParent) browseMachineFolder(state.folderParent);
+  });
+  els.folderGoBtn.addEventListener("click", () => {
+    browseMachineFolder(els.folderPathInput.value);
+  });
+  els.folderPathInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      browseMachineFolder(els.folderPathInput.value);
+    }
+  });
+  els.folderPathInput.addEventListener("input", () => {
+    updateFolderSubmitEnabled();
+    if (!state.folderNameDirty) {
+      els.folderSiteName.value = isBareHomeRootPath(els.folderPathInput.value)
+        ? ""
+        : suggestSiteNameFromPath(els.folderPathInput.value);
+      updateFolderPreview();
+    }
+  });
+  els.folderSiteName.addEventListener("input", () => {
+    state.folderNameDirty = els.folderSiteName.value.trim() !== "";
+    updateFolderPreview();
+  });
+  els.folderShareForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.activeMachine) return;
+    const target = els.folderPathInput.value;
+    const name = els.folderSiteName.value.trim().toLowerCase();
+    const note = els.folderSiteNote.value.trim();
+    if (!target || !target.trim() || isBareHomeRootPath(target)) {
+      els.folderShareError.textContent = "Please choose a subfolder inside your home folder to share.";
+      els.folderShareError.hidden = false;
+      return;
+    }
+    if (!name) {
+      els.folderShareError.textContent = "Please enter a site name.";
+      els.folderShareError.hidden = false;
+      return;
+    }
+    els.folderShareError.hidden = true;
+    els.folderSubmitBtn.disabled = true;
+    els.folderSubmitBtn.textContent = "Sharing…";
+    await executeMachineShare(
+      {
+        console_fqdn: state.activeMachine.consoleFQDN,
+        name: name,
+        target_type: "folder",
+        target: target,
+        note: note,
+        private: false,
+        pen_only: false,
+      },
+      "folder",
+      name,
+      closeFolderModal,
+      (errMsg) => {
+        if (errMsg) {
+          els.folderShareError.textContent = errMsg;
+          els.folderShareError.hidden = false;
+        }
+        els.folderSubmitBtn.textContent = "Share";
+        updateFolderSubmitEnabled();
+      }
+    );
+  });
+
+  // Port share modal events
+  els.portModalClose.addEventListener("click", closePortModal);
+  els.portCancelBtn.addEventListener("click", closePortModal);
+  els.portSiteName.addEventListener("input", () => {
+    state.portNameDirty = els.portSiteName.value.trim() !== "";
+    updatePortPreview();
+  });
+  els.portShareForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.activeMachine) return;
+    const target = els.portTargetInput.value.trim();
+    const name = els.portSiteName.value.trim().toLowerCase();
+    const note = els.portSiteNote.value.trim();
+    if (!target || !name) {
+      els.portShareError.textContent = "Enter both a port/address and a site name.";
+      els.portShareError.hidden = false;
+      return;
+    }
+    els.portShareError.hidden = true;
+    els.portSubmitBtn.disabled = true;
+    els.portSubmitBtn.textContent = "Sharing…";
+    await executeMachineShare(
+      {
+        console_fqdn: state.activeMachine.consoleFQDN,
+        name: name,
+        target_type: "port",
+        target: target,
+        note: note,
+        private: false,
+        pen_only: false,
+      },
+      "port",
+      name,
+      closePortModal,
+      (errMsg) => {
+        if (errMsg) {
+          els.portShareError.textContent = errMsg;
+          els.portShareError.hidden = false;
+        }
+        els.portSubmitBtn.disabled = false;
+        els.portSubmitBtn.textContent = "Share";
+      }
+    );
+  });
+
+  // Connect computer modal events
+  els.connectModalClose.addEventListener("click", closeConnectModal);
+  els.connectDoneBtn.addEventListener("click", closeConnectModal);
+  els.connectOsUnix.addEventListener("click", () => {
+    state.connectOS = "unix";
+    renderConnectOSContent();
+  });
+  els.connectOsWin.addEventListener("click", () => {
+    state.connectOS = "win";
+    renderConnectOSContent();
+  });
+  els.connectInstallCopy.addEventListener("click", () =>
+    copyText(els.connectInstallCmd.textContent, els.connectInstallCopy, "Copy")
+  );
+  els.connectRunCopy.addEventListener("click", () =>
+    copyText(els.connectRunCmd.textContent, els.connectRunCopy, "Copy")
+  );
+  els.connectCodeCopy.addEventListener("click", () =>
+    copyText(state.connectCode, els.connectCodeCopy, "Copy code")
+  );
+  els.connectGenCodeBtn.addEventListener("click", async () => {
+    els.connectCodeError.hidden = true;
+    els.connectGenCodeBtn.disabled = true;
+    els.connectGenCodeBtn.textContent = "Generating…";
+    try {
+      const res = await apiPost(penAPI("/connect-code"), {});
+      state.connectCode = res.token || "";
+      els.connectCodeValue.textContent = state.connectCode;
+      els.connectCodeExpiry.textContent = formatExpiresIn(res.expires_at);
+      els.connectCodeBox.hidden = !state.connectCode;
+      els.connectGenCodeBtn.textContent = "Generate a new code";
+    } catch (err) {
+      els.connectCodeError.textContent = err.message;
+      els.connectCodeError.hidden = false;
+      els.connectGenCodeBtn.textContent = "Generate one-time setup code";
+    } finally {
+      els.connectGenCodeBtn.disabled = false;
+    }
+  });
+
+  // Invite modal events
+  els.inviteModalClose.addEventListener("click", closeInviteModal);
+  els.inviteCancelBtn.addEventListener("click", closeInviteModal);
+  els.inviteTokenCopy.addEventListener("click", () =>
+    copyText(els.inviteTokenValue.textContent, els.inviteTokenCopy, "Copy code")
+  );
+  els.inviteForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const handle = els.inviteHandle.value.trim().toLowerCase();
+    const role = els.inviteRole.value || "member";
+    if (!handle) return;
+    els.inviteError.hidden = true;
+    els.inviteSubmitBtn.disabled = true;
+    els.inviteSubmitBtn.textContent = "Creating…";
+    try {
+      const res = await apiPost(penAPI("/invite"), { handle: handle, role: role });
+      els.inviteResultLabel.textContent = "One-time invite code for " + (res.handle || handle) + " (copy entire line)";
+      els.inviteTokenValue.textContent = res.token || "";
+      els.inviteResultBox.hidden = !res.token;
+      els.inviteSubmitBtn.textContent = "Create another invite";
+      showToast("Created invite code for " + (res.handle || handle) + ".");
+    } catch (err) {
+      els.inviteError.textContent = err.message;
+      els.inviteError.hidden = false;
+      els.inviteSubmitBtn.textContent = "Create invite code";
+    } finally {
+      els.inviteSubmitBtn.disabled = false;
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!els.dangerConfirmModal.hidden) closeDangerConfirmModal();
+    else if (!els.folderModal.hidden) closeFolderModal();
+    else if (!els.portModal.hidden) closePortModal();
+    else if (!els.inviteModal.hidden) closeInviteModal();
+    else if (!els.connectModal.hidden) closeConnectModal();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !shouldPausePoll()) {
+      refreshCurrentPen(true);
+    }
+  });
+
+  // --- Bootstrap ---
+
+  async function init() {
+    try {
+      if (isEmbeddedHTTPS()) {
+        const stored = loadStoredSession();
+        if (stored) {
+          state.bearerToken = stored.bearer_token;
+          state.csrfToken = stored.csrf_token;
+        } else {
+          await establishEmbeddedSession();
+        }
+      } else {
+        const launchTok = extractHashLaunchToken();
+        if (launchTok) {
+          await exchangeLaunchToken(launchTok);
+        } else {
+          const stored = loadStoredSession();
+          if (stored) {
+            state.bearerToken = stored.bearer_token;
+            state.csrfToken = stored.csrf_token;
+          } else {
+            showAuthError("Open this dashboard from 'hogman ui' to start a secure session.");
+            return;
+          }
+        }
+      }
+      await loadPensAndOverview(false);
+    } catch (err) {
+      showAuthError(err.message);
+    }
+  }
+
+  init();
+})();

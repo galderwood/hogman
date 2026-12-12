@@ -340,14 +340,48 @@ for cfg in "$config_base"/*/config.json; do
   fi
 done
 
+install_only=0
 link_stdin=0
-if [ "${1:-}" = "--link-stdin" ]; then
+if [ "${1:-}" = "--install-only" ]; then
+  install_only=1
+  shift
+  [ $# -eq 0 ] || die "--install-only does not accept extra arguments"
+  link=""
+elif [ "${1:-}" = "--link-stdin" ]; then
   link_stdin=1
   shift
   link=""
 else
   link="${1:-}"
   [ $# -gt 0 ] && shift   # anything after the link goes to hogman (e.g. --handle NAME)
+fi
+
+if [ "$install_only" = 1 ]; then
+  installed=0
+  rc=0
+  if [ -n "${HOGMAN_EXPECTED_HOST:-}" ]; then
+    valid_host "$HOGMAN_EXPECTED_HOST" || die "unexpected host: $HOGMAN_EXPECTED_HOST"
+    download_and_install "$HOGMAN_EXPECTED_HOST" \
+      "https://$HOGMAN_EXPECTED_HOST/join/dl/SHA256SUMS" \
+      "https://$HOGMAN_EXPECTED_HOST/join/dl/$file" 0 && installed=1 || rc=$?
+  else
+    gh_base="https://github.com/galderwood/hogman/releases/latest/download"
+    download_and_install "GitHub Releases" \
+      "$gh_base/hogman-SHA256SUMS" \
+      "$gh_base/$file" 1 && installed=1 || rc=$?
+  fi
+  if [ "$installed" != 1 ]; then
+    case "$rc" in
+      1) die "couldn't reach download server" ;;
+      2) die "there's no hogman for $os $arch yet" ;;
+      4) die "could not write $HOME/hogman (check permissions on $HOME)" ;;
+      5) die "missing release signature; refusing to install unverified binary" ;;
+      *) die "the download failed; try again" ;;
+    esac
+  fi
+  say "✓ Installed $HOME/hogman"
+  say "  Next: run ~/hogman connect (or ~/hogman join)"
+  exit 0
 fi
 
 # If run with no link or arguments on a machine that already has pens (and not

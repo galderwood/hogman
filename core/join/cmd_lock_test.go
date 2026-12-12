@@ -1847,13 +1847,21 @@ func TestLockConnectCode(t *testing.T) {
 			exp.Format(time.RFC3339),
 			groupToken,
 			"hogman connect",
-			"hidden prompt",
-			"--link-stdin",
+			"input stays hidden",
 			"Never pass setup codes as command-line arguments",
 		} {
 			if !strings.Contains(got, want) {
 				t.Errorf("connect-code output missing %q:\n%s", want, got)
 			}
+		}
+
+		// Top-level shortcut `hogman connect-code --pen bobo` routes cleanly to the same flow.
+		out.Reset()
+		errOut.Reset()
+		gotPen = ""
+		rc = runCLI([]string{"connect-code", "--pen", "bobo"}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
+		if rc != 0 || gotPen != "bobo" || !strings.Contains(out.String(), groupToken) {
+			t.Fatalf("top-level connect-code: rc=%d pen=%q err=%q out=%q", rc, gotPen, errOut.String(), out.String())
 		}
 	})
 

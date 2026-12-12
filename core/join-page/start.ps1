@@ -17,6 +17,7 @@
 param(
     [string]$ExpectedHost = "",
     [switch]$LinkStdin,
+    [switch]$InstallOnly,
     [Parameter(Position = 0)]
     [string]$Link = "",
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -202,7 +203,7 @@ function Download-AndInstall([string]$CurlExe, [string]$Arch, [string]$FileName,
     }
 }
 
-function Invoke-HogmanStart([hashtable]$State, [string]$ExpectedHostArg, [bool]$LinkStdinArg, [string]$LinkArg, [string[]]$ExtraArgs) {
+function Invoke-HogmanStart([hashtable]$State, [string]$ExpectedHostArg, [bool]$LinkStdinArg, [bool]$InstallOnlyArg, [string]$LinkArg, [string[]]$ExtraArgs) {
     $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
     if (-not $curlCmd) {
         Die "curl.exe is required (included in Windows 10 1803+ and Windows 11)"
@@ -276,6 +277,39 @@ function Invoke-HogmanStart([hashtable]$State, [string]$ExpectedHostArg, [bool]$
             $ExtraArgs = @($LinkArg) + @($ExtraArgs)
         }
         $link = ""
+    }
+
+    if ($InstallOnlyArg) {
+        if (-not [string]::IsNullOrWhiteSpace($LinkArg) -or $ExtraArgs.Count -gt 0) {
+            Die "-InstallOnly does not accept extra arguments"
+        }
+        $rc = 1
+        if (-not [string]::IsNullOrWhiteSpace($expected)) {
+            if (-not (Test-SafeHost $expected)) {
+                Die "unexpected host: $expected"
+            }
+            $rc = Download-AndInstall -CurlExe $curlExe -Arch $arch -FileName $file -DestPath $destPath `
+                -SrcLabel $expected `
+                -SumsUrl "https://$expected/join/dl/SHA256SUMS" `
+                -BinUrl "https://$expected/join/dl/$file"
+        } else {
+            $ghBase = "https://github.com/galderwood/hogman/releases/latest/download"
+            $rc = Download-AndInstall -CurlExe $curlExe -Arch $arch -FileName $file -DestPath $destPath `
+                -SrcLabel "GitHub Releases" `
+                -SumsUrl "$ghBase/hogman-SHA256SUMS" `
+                -BinUrl "$ghBase/$file" `
+                -AllowRedirects
+        }
+        switch ($rc) {
+            0 { }
+            1 { Die "couldn't reach download server" }
+            2 { Die "there's no hogman for Windows $arch yet" }
+            4 { Die "could not write $destPath (check permissions on $homeDir)" }
+            default { Die "the download failed; try again" }
+        }
+        Say "Installed $destPath"
+        Say "  Next: run & `"$destPath`" connect"
+        return
     }
 
     # If run with no link or extra args on a machine that already has pens (and not
@@ -474,7 +508,7 @@ function Invoke-HogmanStart([hashtable]$State, [string]$ExpectedHostArg, [bool]$
 
 $runState = @{ ExitCode = 0 }
 try {
-    Invoke-HogmanStart -State $runState -ExpectedHostArg $ExpectedHost -LinkStdinArg ([bool]$LinkStdin) -LinkArg $Link -ExtraArgs $HogmanArgs
+    Invoke-HogmanStart -State $runState -ExpectedHostArg $ExpectedHost -LinkStdinArg ([bool]$LinkStdin) -InstallOnlyArg ([bool]$InstallOnly) -LinkArg $Link -ExtraArgs $HogmanArgs
 } catch [System.OperationCanceledException] {
     [Console]::Error.WriteLine("")
     [Console]::Error.WriteLine("ERROR: $($_.Exception.Message)")

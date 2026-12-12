@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
@@ -37,18 +38,55 @@ import (
 )
 
 const (
-	hostdDefaultConsoleNote   = "Machine console"
-	hostdPinSyncPollAttempts  = 30
-	hostdPinSyncPollInterval  = time.Second
-	hostdPenLockSyncInterval  = 5 * time.Minute
-	hostdRollbackAPITimeout   = 10 * time.Second
-	hostdMeshUpTimeout        = 2 * time.Minute
-	hostdNameClaimRetryWindow = 90 * time.Second
+	hostdDefaultConsoleNoteFallback = "Connected computer"
+	hostdDefaultConsoleNoteMaxRunes = 64
+	hostdPinSyncPollAttempts        = 30
+	hostdPinSyncPollInterval        = time.Second
+	hostdPenLockSyncInterval        = 5 * time.Minute
+	hostdRollbackAPITimeout         = 10 * time.Second
+	hostdMeshUpTimeout              = 2 * time.Minute
+	hostdNameClaimRetryWindow       = 90 * time.Second
 	// hostdTrialOwnerPlaceholderUID is used strictly for pre-enrollment
 	// LifecycleState invariant checks when OwnerMemberUID will be resolved from
 	// GET /api/me after connecting to the mesh.
 	hostdTrialOwnerPlaceholderUID = "01950000-0000-7000-8000-000000000001"
 )
+
+// defaultConsoleNote returns this computer's short hostname (stripped of any
+// .local or domain suffix, trimmed, and bounded to 64 printable runes) as the
+// default unlisted console display name, falling back to "Connected computer".
+func defaultConsoleNote() string {
+	host, err := os.Hostname()
+	if err != nil {
+		return hostdDefaultConsoleNoteFallback
+	}
+	return formatDefaultConsoleNote(host)
+}
+
+func formatDefaultConsoleNote(raw string) string {
+	host := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(host, '.'); idx >= 0 {
+		host = host[:idx]
+	}
+	host = strings.TrimSpace(host)
+	var b strings.Builder
+	count := 0
+	for _, r := range host {
+		if !unicode.IsPrint(r) {
+			continue
+		}
+		if count >= hostdDefaultConsoleNoteMaxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if cleaned == "" {
+		return hostdDefaultConsoleNoteFallback
+	}
+	return cleaned
+}
 
 // Sentinel errors returned by Daemon lifecycle operations.
 var (
@@ -956,7 +994,7 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 	if willHaveConsole {
 		note := strings.TrimSpace(req.ConsoleNote)
 		if note == "" {
-			note = hostdDefaultConsoleNote
+			note = defaultConsoleNote()
 		}
 		label, fqdn, err := d.claimPrivateName(opCtx, rt.MeshHTTPClient(), normZone, true, true, note)
 		if err != nil {
@@ -1291,7 +1329,7 @@ func (d *Daemon) SetPrimaryPenLocal(ctx context.Context, zone string) (*PenSumma
 		}
 	}()
 
-	label, fqdn, err := d.claimPrivateName(opCtx, targetRunner.runtime.MeshHTTPClient(), normZone, true, true, hostdDefaultConsoleNote)
+	label, fqdn, err := d.claimPrivateName(opCtx, targetRunner.runtime.MeshHTTPClient(), normZone, true, true, defaultConsoleNote())
 	if err != nil {
 		return nil, fmt.Errorf("hostd: claim console name on %s: %w", normZone, err)
 	}
@@ -2119,7 +2157,15 @@ func clonePenState(ps *PenState) *PenState {
 // ---------------------------------------------------------------------------
 
 type penLockManagerAdapter struct {
-	mgr *penlockrt.Manager
+	mgr    *penlockrt.Manager
+	syncFn func(context.Context) error
+}
+
+func (a *penLockManagerAdapter) SyncPenLock(ctx context.Context) error {
+	if a == nil || a.syncFn == nil {
+		return nil
+	}
+	return a.syncFn(ctx)
 }
 
 func (a *penLockManagerAdapter) IsLocked() bool {
@@ -2496,7 +2542,7 @@ func (r *tsnetPenRuntime) PenLockVerifier() PenLockVerifier {
 	if r.mgr == nil {
 		return nil
 	}
-	return &penLockManagerAdapter{mgr: r.mgr}
+	return &penLockManagerAdapter{mgr: r.mgr, syncFn: r.SyncPenLock}
 }
 
 func (r *tsnetPenRuntime) NodePublicKey() ([penlock.PubKeySize]byte, error) {

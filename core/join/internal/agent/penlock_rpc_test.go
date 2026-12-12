@@ -4430,4 +4430,47 @@ func TestPenLockConnectCodeRPC(t *testing.T) {
 			t.Fatalf("after rejected zero genesis, executePenLockConnectCode = (status=%d, err=%v), want 409 conflict", status, err)
 		}
 	})
+
+	t.Run("non-prod gate emits full gate hostname in connect-code token", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			zone        string
+			loginServer string
+			wantPen     string
+		}{
+			{
+				name:        "prod_default_gate_stays_short",
+				zone:        "acme.pens.hogman.network",
+				loginServer: "https://acme.gate.hogman.network",
+				wantPen:     "acme",
+			},
+			{
+				name:        "local_dev_gate_keeps_full_host",
+				zone:        "playground.pens.hogman.test",
+				loginServer: "https://playground.gate.hogman.test",
+				wantPen:     "playground.gate.hogman.test",
+			},
+			{
+				name:        "staging_gate_keeps_full_host",
+				zone:        "smoke1.pens.example.net",
+				loginServer: "https://smoke1.gate.example.net",
+				wantPen:     "smoke1.gate.example.net",
+			},
+			{
+				name:        "loopback_ip_falls_back_to_short",
+				zone:        "acme.pens.example.com",
+				loginServer: "https://127.0.0.1:4433",
+				wantPen:     "acme",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				a := New(&state.AgentConfig{Zone: tc.zone, LoginServer: tc.loginServer}, nil)
+				if got := a.tokenPenIdentifier(); got != tc.wantPen {
+					t.Fatalf("tokenPenIdentifier() = %q, want %q", got, tc.wantPen)
+				}
+			})
+		}
+	})
 }

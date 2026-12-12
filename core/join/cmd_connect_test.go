@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -531,17 +532,23 @@ func TestConnectOptionAAndGate8cSummary(t *testing.T) {
 		fullNodeKey := "nodekey:" + nodePubHex
 		for _, want := range []string{
 			fullNodeKey,
-			"Owner member ID:  " + ownerUID,
-			"123-456 (alpha bravo charlie delta)",
-			"hogman lock approve " + fullNodeKey,
+			"Owner member ID:   " + ownerUID,
+			"Verification code: 123-456 (alpha bravo charlie delta)",
+			"Option 1 (recommended): Approve in your Hogman dashboard:",
+			"hogman ui --pen alpha",
+			"Option 2 (CLI):",
+			"hogman approve --pen alpha " + fullNodeKey,
 			"https://" + consoleFQDN + "/",
-			"789-012 (echo foxtrot golf hotel)",
-			"hogman lock approve-site " + consoleFQDN + " " + fullNodeKey,
+			"Site check code:   789-012 (echo foxtrot golf hotel)",
+			"hogman approve-site --pen alpha " + consoleFQDN + " " + fullNodeKey,
 			consoleUnlistedHonestyNote,
 		} {
 			if !strings.Contains(got, want) {
 				t.Errorf("Gate 8c summary missing %q:\n%s", want, got)
 			}
+		}
+		if idxCode, idxKey := strings.Index(got, "Verification code:"), strings.Index(got, "Machine key:"); idxCode < 0 || idxKey < 0 || idxCode > idxKey {
+			t.Errorf("Verification code should appear before Machine key:\n%s", got)
 		}
 		// H-1: NEVER emit pre-filled --sas in printed approve / approve-site commands.
 		if strings.Contains(got, "--sas") {
@@ -718,8 +725,11 @@ func TestConnectSetPrimaryPenAndDisconnect(t *testing.T) {
 		for _, want := range []string{
 			"Primary console pen set to " + beta,
 			"https://" + betaConsole + "/",
-			"555-666 (mike november oscar papa)",
-			"hogman lock approve-site " + betaConsole + " nodekey:" + nodePubHex,
+			"Site check code:   555-666 (mike november oscar papa)",
+			"Option 1 (recommended): Approve in your Hogman dashboard:",
+			"hogman ui --pen beta",
+			"Option 2 (CLI):",
+			"hogman approve-site --pen beta " + betaConsole + " nodekey:" + nodePubHex,
 		} {
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("set-primary output missing %q:\n%s", want, out.String())
@@ -953,4 +963,39 @@ func TestConnectSetPrimaryPenAndDisconnect(t *testing.T) {
 			t.Fatalf("waitForegroundDaemon clobbered foreign hostd.pid: raw=%q err=%v", string(raw), err)
 		}
 	})
+}
+
+func TestConnectInteractiveSuppressesInfoMeshLogs(t *testing.T) {
+	t.Parallel()
+	var errOut bytes.Buffer
+	r := &connectRunner{
+		ui:        &ui.UI{Out: &bytes.Buffer{}, Err: &errOut, IsTerminalFn: func() bool { return true }},
+		verboseFn: func() bool { return false },
+	}
+
+	// Interactive connect uses WARN-only logger: INFO mesh/magicsock lines are suppressed.
+	quiet := r.resolveDaemonLogger(false)
+	quiet.Info("mesh event", "zone", "alpha.pens.example.com", "msg", "magicsock: derp-901 connected")
+	if errOut.Len() != 0 {
+		t.Fatalf("expected interactive connect logger to suppress INFO mesh event, got %q", errOut.String())
+	}
+	quiet.Warn("genuine warning", "zone", "alpha.pens.example.com")
+	if !strings.Contains(errOut.String(), "genuine warning") {
+		t.Fatalf("expected WARN message to pass through quiet logger, got %q", errOut.String())
+	}
+
+	// Background daemon mode (__hostd-run) keeps INFO logging enabled.
+	daemonLog := r.resolveDaemonLogger(true)
+	if !daemonLog.Enabled(context.Background(), slog.LevelInfo) {
+		t.Fatal("expected daemonMode logger to keep INFO level enabled")
+	}
+
+	// Explicit --verbose also enables INFO logging interactively.
+	rVerbose := &connectRunner{
+		ui:        &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}, IsTerminalFn: func() bool { return true }},
+		verboseFn: func() bool { return true },
+	}
+	if !rVerbose.resolveDaemonLogger(false).Enabled(context.Background(), slog.LevelInfo) {
+		t.Fatal("expected --verbose logger to enable INFO level")
+	}
 }

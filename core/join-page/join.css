@@ -279,6 +279,34 @@ button.chip:hover:not(:disabled) {
 
 .manual-body pre { margin-bottom: 0; }
 
+.dl-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin: 0.35rem 0 0.55rem;
+}
+
+a.dl-chip {
+  display: inline-flex;
+  align-items: center;
+  font: 600 0.8rem var(--text);
+  padding: 0.32rem 0.72rem;
+  border-radius: 999px;
+  color: var(--ink);
+  background: var(--surface-code);
+  border: 1px solid var(--border);
+  text-decoration: none;
+}
+
+a.dl-chip:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+a.dl-chip-muted {
+  color: var(--ink-muted);
+}
+
 /* ---------- Mac & VPN expectations ---------- */
 .expect-box {
   background: var(--surface-card);

@@ -139,7 +139,7 @@ export function renderDirectory(doc, sites, optsOrNowMs = {}) {
     }
 
     if (s.can_manage && api && s.short_name) {
-      const editBtn = el(doc, 'button', 'link small', s.note ? 'Edit note' : 'Add note');
+      const editBtn = el(doc, 'button', 'link small', isUnlisted ? 'Rename' : (s.note ? 'Edit note' : 'Add note'));
       editBtn.type = 'button';
       editBtn.onclick = () => {
         if (main.dataset && main.dataset.editing === '1') return;
@@ -150,7 +150,7 @@ export function renderDirectory(doc, sites, optsOrNowMs = {}) {
         input.type = 'text';
         input.value = s.note || '';
         input.placeholder = isUnlisted
-          ? `Machine label (default: ${UNLISTED_DEFAULT_LABEL})`
+          ? 'Computer name'
           : (s.private ? 'Label shown in directory' : 'Short description (optional)');
         const saveBtn = el(doc, 'button', 'small primary', 'Save');
         saveBtn.type = 'submit';

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"tailscale.com/client/tailscale/apitype"
@@ -43,6 +44,46 @@ type PenLockVerifier interface {
 	IsLocked() bool
 	VerifyShareCaller(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error)
 	CoreNodePubKey() [penlock.PubKeySize]byte
+}
+
+// PenLockSyncer is an optional interface implemented by PenLockVerifier adapters
+// that support rate-limited on-demand Layer 2 state sync on retryable caller misses.
+type PenLockSyncer interface {
+	SyncPenLock(ctx context.Context) error
+}
+
+type penLockSyncVerifier struct {
+	PenLockVerifier
+	syncFn func(context.Context) error
+}
+
+func (v *penLockSyncVerifier) SyncPenLock(ctx context.Context) error {
+	if v == nil || v.syncFn == nil {
+		return nil
+	}
+	return v.syncFn(ctx)
+}
+
+// WrapPenLockSyncer attaches an on-demand Pen Lock sync function to v.
+func WrapPenLockSyncer(v PenLockVerifier, syncFn func(context.Context) error) PenLockVerifier {
+	if v == nil || syncFn == nil {
+		return v
+	}
+	return &penLockSyncVerifier{PenLockVerifier: v, syncFn: syncFn}
+}
+
+const (
+	shareOnDemandSyncInterval = 10 * time.Second
+	shareOnDemandSyncTimeout  = 10 * time.Second
+)
+
+func isRetryableSharePenLockErr(err error) bool {
+	return errors.Is(err, penlockrt.ErrAttestationNotFound) ||
+		errors.Is(err, verify.ErrRevLogGap) ||
+		errors.Is(err, verify.ErrExpired) ||
+		errors.Is(err, verify.ErrUnknownAuthorityKey) ||
+		errors.Is(err, verify.ErrAuthorityNotReady) ||
+		errors.Is(err, penlockrt.ErrTKAStillSyncing)
 }
 
 type pinnedPeerNodeKeyCtxKey struct{}
@@ -526,6 +567,61 @@ func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier
 	if verifier == nil {
 		return inner
 	}
+	var (
+		syncer, _  = verifier.(PenLockSyncer)
+		syncMu     sync.Mutex
+		lastSyncAt time.Time
+		inFlight   chan struct{}
+	)
+	tryOnDemandSync := func(reqCtx context.Context) bool {
+		if syncer == nil {
+			return false
+		}
+		if reqCtx == nil {
+			reqCtx = context.Background()
+		}
+		syncMu.Lock()
+		if waitCh := inFlight; waitCh != nil {
+			syncMu.Unlock()
+			select {
+			case <-waitCh:
+				return true
+			case <-reqCtx.Done():
+				return false
+			}
+		}
+		now := time.Now()
+		if nowFn != nil {
+			now = nowFn()
+		}
+		if !lastSyncAt.IsZero() && now.Sub(lastSyncAt) < shareOnDemandSyncInterval {
+			syncMu.Unlock()
+			return false
+		}
+		lastSyncAt = now
+		done := make(chan struct{})
+		inFlight = done
+		syncMu.Unlock()
+
+		syncCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), shareOnDemandSyncTimeout)
+		go func() {
+			defer func() {
+				cancel()
+				syncMu.Lock()
+				inFlight = nil
+				syncMu.Unlock()
+				close(done)
+			}()
+			_ = syncer.SyncPenLock(syncCtx)
+		}()
+
+		select {
+		case <-done:
+			return true
+		case <-reqCtx.Done():
+			return false
+		}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !verifier.IsLocked() {
 			inner.ServeHTTP(w, r)
@@ -583,6 +679,13 @@ func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier
 			now = nowFn()
 		}
 		vd, err := verifier.VerifyShareCaller(nodePub, now.Unix())
+		if err != nil && isRetryableSharePenLockErr(err) && tryOnDemandSync(r.Context()) {
+			now = time.Now()
+			if nowFn != nil {
+				now = nowFn()
+			}
+			vd, err = verifier.VerifyShareCaller(nodePub, now.Unix())
+		}
 		if err != nil {
 			switch {
 			case errors.Is(err, verify.ErrRevLogGap):

@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hogman Dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <div class="brand-badge" aria-label="Hogman">
+          <span class="brand-mark" aria-hidden="true">H</span>
+          <span class="brand-word">H&Ouml;GMAN</span>
+        </div>
+        <nav class="pen-switcher" id="pen-switcher" aria-label="Joined pens"></nav>
+      </div>
+      <div class="topbar-actions">
+        <span class="badge badge-green" id="penlock-pill" hidden>
+          <span class="dot" aria-hidden="true"></span>
+          <span id="penlock-pill-text">Protected</span>
+        </span>
+        <button type="button" class="btn btn-secondary btn-sm" id="refresh-btn">Refresh</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div id="auth-banner" class="callout callout-red" role="alert" hidden></div>
+    <div id="success-banner" class="callout callout-green" role="status" aria-live="polite" hidden></div>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <!-- PEN LOADING STATE -->
+    <section id="pen-loading" class="panel empty-panel pen-loading-panel" role="status" aria-live="polite" hidden>
+      <div class="loading-row">
+        <span class="dot dot-pulse loading-dot" aria-hidden="true"></span>
+        <span id="pen-loading-text" class="panel-sub">Loading&hellip;</span>
+      </div>
+    </section>
+
+    <!-- PEN UNAVAILABLE / EMPTY STATE -->
+    <section id="pen-unavailable" class="panel empty-panel" hidden>
+      <h1 id="pen-unavailable-title">No pens connected yet</h1>
+      <p id="pen-unavailable-body" class="panel-sub"></p>
+      <div class="panel-actions" id="pen-unavailable-actions"></div>
+    </section>
+
+    <!-- MAIN PEN VIEW -->
+    <div id="pen-workspace" hidden>
+      <div id="non-signer-banner" class="callout callout-amber non-signer-gap" role="note" hidden>
+        Use your main device with Pen Lock signing enabled to approve computers or invite/kick members.
+      </div>
+      <nav class="main-tabs" id="main-tabs" role="tablist" aria-label="Dashboard sections">
+        <button type="button" class="tab-btn active" role="tab" data-tab="home" aria-selected="true">Home</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="members" id="tab-members" aria-selected="false" hidden>Members</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="devices" aria-selected="false">Devices</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="settings" aria-selected="false">Settings</button>
+      </nav>
+
+      <!-- TAB: HOME -->
+      <div id="view-home" class="view-stack">
+        <!-- 1. PENDING APPROVALS BANNER -->
+        <section id="pending-section" class="panel panel-amber" aria-labelledby="pending-heading" hidden>
+          <div class="panel-head">
+            <div>
+              <h2 id="pending-heading">Waiting for your approval</h2>
+              <p class="panel-sub">Check that the 6-digit code matches what is shown on the new computer or device before approving.</p>
+            </div>
+            <span class="badge badge-amber" id="pending-count-pill"></span>
+          </div>
+          <div id="pending-list" class="item-list"></div>
+        </section>
+
+        <!-- 2. CONNECTED COMPUTERS -->
+        <section class="panel" aria-labelledby="machines-heading">
+          <div class="panel-head">
+            <div>
+              <h2 id="machines-heading">Connected computers</h2>
+              <p class="panel-sub">Always-on computers sharing folders and apps with your pen.</p>
+            </div>
+            <div class="panel-actions">
+              <button type="button" class="btn btn-primary" id="connect-computer-btn">+ Connect a computer</button>
+            </div>
+          </div>
+          <div id="machines-list" class="item-list"></div>
+        </section>
+
+        <!-- 3. SHARED IN THIS PEN -->
+        <section class="panel" aria-labelledby="sites-heading">
+          <div class="panel-head">
+            <div>
+              <h2 id="sites-heading">Shared in this pen</h2>
+              <p class="panel-sub">Private websites, folders, and apps everyone in this pen can open.</p>
+            </div>
+          </div>
+          <div id="sites-list" class="item-list"></div>
+        </section>
+      </div>
+
+      <!-- TAB: MEMBERS -->
+      <div id="view-members" class="view-stack" hidden>
+        <section class="panel" aria-labelledby="members-heading">
+          <div class="panel-head">
+            <div>
+              <h2 id="members-heading">Members</h2>
+              <p class="panel-sub">People who belong to this pen.</p>
+            </div>
+            <div class="panel-actions">
+              <button type="button" class="btn btn-primary" id="invite-person-btn">+ Invite person</button>
+            </div>
+          </div>
+          <div id="members-list" class="item-list"></div>
+        </section>
+      </div>
+
+      <!-- TAB: DEVICES -->
+      <div id="view-devices" class="view-stack" hidden>
+        <section class="panel" aria-labelledby="devices-heading">
+          <div class="panel-head">
+            <div>
+              <h2 id="devices-heading">Personal devices</h2>
+              <p class="panel-sub">Laptops, phones, and tablets browsing this pen.</p>
+            </div>
+          </div>
+          <div id="devices-list" class="item-list"></div>
+        </section>
+      </div>
+
+      <!-- TAB: SETTINGS -->
+      <div id="view-settings" class="view-stack" hidden>
+        <section class="panel" aria-labelledby="settings-heading">
+          <div class="panel-head">
+            <div>
+              <h2 id="settings-heading">Pen protection &amp; settings</h2>
+              <p class="panel-sub">Security status for this pen and link to account settings.</p>
+            </div>
+            <div class="panel-actions" id="settings-account-slot"></div>
+          </div>
+          <div id="settings-body" class="settings-grid"></div>
+        </section>
+      </div>
+    </div>
+
+    <!-- COMPUTER DETAIL VIEW -->
+    <div id="machine-detail-view" class="view-stack" hidden>
+      <div class="detail-header panel">
+        <div class="detail-header-row">
+          <div class="detail-title-group">
+            <button type="button" class="btn btn-secondary btn-sm" id="machine-back-btn">&larr; Back</button>
+            <div>
+              <div class="row-title-line">
+                <h1 id="machine-detail-name" class="detail-title">Computer</h1>
+                <span id="machine-detail-status"></span>
+              </div>
+              <div id="machine-detail-meta" class="muted"></div>
+            </div>
+          </div>
+          <div class="panel-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="machine-rename-btn">Rename</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="machine-refresh-btn">Refresh</button>
+          </div>
+        </div>
+        <form id="machine-rename-form" class="inline-form" hidden>
+          <input type="text" id="machine-rename-input" class="input-inline" placeholder="Friendly computer name" required>
+          <button type="submit" class="btn btn-primary btn-sm" id="machine-rename-save">Save name</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="machine-rename-cancel">Cancel</button>
+        </form>
+      </div>
+
+      <div id="machine-detail-error" class="callout callout-red" hidden></div>
+
+      <section class="panel" aria-labelledby="machine-shares-heading">
+        <div class="panel-head">
+          <div>
+            <h2 id="machine-shares-heading">Shared from this computer</h2>
+            <p class="panel-sub">Folders and apps currently shared with your pen from this computer.</p>
+          </div>
+          <div class="panel-actions">
+            <button type="button" class="btn btn-primary" id="machine-share-folder-btn">+ Share a folder</button>
+            <button type="button" class="btn btn-secondary" id="machine-share-port-btn">+ Share a port / app</button>
+          </div>
+        </div>
+        <div id="machine-shares-list" class="item-list"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="machine-apps-heading">
+        <div class="panel-head">
+          <div>
+            <h2 id="machine-apps-heading">Running on this computer</h2>
+            <p class="panel-sub">Apps listening on this computer right now. Click Share to make one available in your pen.</p>
+          </div>
+          <div class="panel-actions">
+            <label class="toggle-label" id="machine-bg-toggle-wrap">
+              <input type="checkbox" id="machine-show-bg">
+              <span>Show background services</span>
+            </label>
+          </div>
+        </div>
+        <div id="machine-apps-list" class="item-list"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- MODAL: SHARE A FOLDER -->
+  <div class="modal-backdrop" id="folder-modal" hidden>
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="folder-modal-title">
+      <div class="modal-head">
+        <h3 id="folder-modal-title">Share a folder</h3>
+        <button type="button" class="icon-btn" id="folder-modal-close" aria-label="Close">&times;</button>
+      </div>
+
+      <form id="folder-share-form" class="form-stack">
+        <div class="folder-shortcuts" id="folder-shortcuts"></div>
+
+        <div class="folder-nav">
+          <button type="button" class="btn btn-secondary btn-sm" id="folder-up-btn">&uarr; Up</button>
+          <input type="text" id="folder-path-input" class="input-mono" placeholder="Choose a folder or type a path" autocomplete="off" spellcheck="false">
+          <button type="button" class="btn btn-secondary btn-sm" id="folder-go-btn">Go</button>
+        </div>
+        <div class="folder-meta-row">
+          <span class="muted" id="folder-status-text">Loading folders&hellip;</span>
+          <span class="muted" id="folder-file-count"></span>
+        </div>
+
+        <div id="folder-browse-error" class="callout callout-red" hidden></div>
+        <div id="folder-list" class="folder-list"></div>
+
+        <div class="field">
+          <label for="folder-site-name">Site name</label>
+          <input type="text" id="folder-site-name" required placeholder="photos, documents, music" autocomplete="off" spellcheck="false">
+          <p class="field-hint" id="folder-url-preview">Letters, numbers, and dashes.</p>
+        </div>
+
+        <div class="field">
+          <label for="folder-site-note">Short note (optional)</label>
+          <input type="text" id="folder-site-note" placeholder="Family photos, Shared projects">
+        </div>
+
+        <div id="folder-share-error" class="callout callout-red" hidden></div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" id="folder-cancel-btn">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="folder-submit-btn">Share</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: SHARE A PORT / APP -->
+  <div class="modal-backdrop" id="port-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="port-modal-title">
+      <div class="modal-head">
+        <h3 id="port-modal-title">Share a port or app</h3>
+        <button type="button" class="icon-btn" id="port-modal-close" aria-label="Close">&times;</button>
+      </div>
+
+      <form id="port-share-form" class="form-stack">
+        <div class="field">
+          <label for="port-target-input">Port or local address</label>
+          <input type="text" id="port-target-input" required placeholder="8080 or http://localhost:8080" autocomplete="off" spellcheck="false">
+          <p class="field-hint">Enter the port number or local address of the app running on this computer.</p>
+        </div>
+
+        <div class="field">
+          <label for="port-site-name">Site name</label>
+          <input type="text" id="port-site-name" required placeholder="media, dashboard, wiki" autocomplete="off" spellcheck="false">
+          <p class="field-hint" id="port-url-preview">Letters, numbers, and dashes.</p>
+        </div>
+
+        <div class="field">
+          <label for="port-site-note">Short note (optional)</label>
+          <input type="text" id="port-site-note" placeholder="Media server, Home dashboard">
+        </div>
+
+        <div id="port-share-error" class="callout callout-red" hidden></div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" id="port-cancel-btn">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="port-submit-btn">Share</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: CONNECT A COMPUTER -->
+  <div class="modal-backdrop" id="connect-modal" hidden>
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="connect-modal-title">
+      <div class="modal-head">
+        <div>
+          <h3 id="connect-modal-title">Connect a computer</h3>
+          <p class="panel-sub">Set up a Mac, Linux, or Windows computer so you can share its folders and apps here.</p>
+        </div>
+        <button type="button" class="icon-btn" id="connect-modal-close" aria-label="Close">&times;</button>
+      </div>
+
+      <div class="form-stack">
+        <div class="seg-control" role="group" aria-label="Operating system of the computer you are connecting">
+          <button type="button" class="seg-btn active" id="connect-os-unix" data-os="unix" aria-pressed="true">Mac / Linux</button>
+          <button type="button" class="seg-btn" id="connect-os-win" data-os="win" aria-pressed="false">Windows</button>
+        </div>
+
+        <!-- Step 1 -->
+        <div class="step-card">
+          <div class="step-head">
+            <span class="step-num">1</span>
+            <h4>Install Hogman on that computer</h4>
+          </div>
+          <p class="field-hint" id="connect-install-hint">Download Hogman directly or run this one-line installer on that computer:</p>
+          <div class="dl-grid" id="connect-dl-grid"></div>
+          <div class="cmd-box" id="connect-install-cmd-box" hidden>
+            <code id="connect-install-cmd"></code>
+            <button type="button" class="btn btn-secondary btn-sm" id="connect-install-copy">Copy</button>
+          </div>
+        </div>
+
+        <!-- Step 2 -->
+        <div class="step-card">
+          <div class="step-head">
+            <span class="step-num">2</span>
+            <h4>Connect &amp; paste your setup code</h4>
+          </div>
+          <p class="field-hint" id="connect-run-hint">Run this command on that computer, then paste the one-time setup code when asked:</p>
+          <div class="cmd-box">
+            <code id="connect-run-cmd">hogman connect</code>
+            <button type="button" class="btn btn-secondary btn-sm" id="connect-run-copy">Copy</button>
+          </div>
+          <div id="connect-nonsigner-note" class="callout callout-amber" hidden>
+            Use your main device with Pen Lock signing enabled to generate setup codes and approve computers.
+          </div>
+          <div class="connect-code-controls" id="connect-code-controls">
+            <button type="button" class="btn btn-primary btn-sm" id="connect-gen-code-btn">Generate one-time setup code</button>
+            <span class="muted" id="connect-code-expiry"></span>
+          </div>
+          <div id="connect-code-error" class="callout callout-red" hidden></div>
+          <div class="secret-box" id="connect-code-box" hidden>
+            <div class="secret-label">Setup code (copy entire line)</div>
+            <div class="cmd-box">
+              <code id="connect-code-value" class="code-wrap"></code>
+              <button type="button" class="btn btn-primary btn-sm" id="connect-code-copy">Copy code</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 3 -->
+        <div class="step-card">
+          <div class="step-head">
+            <span class="step-num">3</span>
+            <h4>Approve right here</h4>
+          </div>
+          <div id="connect-step3-body"></div>
+        </div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" id="connect-done-btn">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: INVITE PERSON -->
+  <div class="modal-backdrop" id="invite-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="invite-modal-title">
+      <div class="modal-head">
+        <h3 id="invite-modal-title">Invite a person</h3>
+        <button type="button" class="icon-btn" id="invite-modal-close" aria-label="Close">&times;</button>
+      </div>
+
+      <form id="invite-form" class="form-stack">
+        <div class="field">
+          <label for="invite-handle">Name (handle)</label>
+          <input type="text" id="invite-handle" required placeholder="alex, sam, jordan" autocomplete="off" spellcheck="false">
+          <p class="field-hint">Lowercase letters, numbers, and dashes.</p>
+        </div>
+
+        <div class="field">
+          <label for="invite-role">Role</label>
+          <select id="invite-role">
+            <option value="member" selected>Member &mdash; can use and share in this pen</option>
+            <option value="admin">Admin &mdash; can also invite and manage members</option>
+          </select>
+        </div>
+
+        <div id="invite-error" class="callout callout-red" hidden></div>
+
+        <div class="secret-box" id="invite-result-box" hidden>
+          <div class="secret-label" id="invite-result-label">One-time invite code (copy entire line)</div>
+          <div class="cmd-box">
+            <code id="invite-token-value" class="code-wrap"></code>
+            <button type="button" class="btn btn-primary btn-sm" id="invite-token-copy">Copy code</button>
+          </div>
+          <p class="field-hint">Send this code privately. They install Hogman, run <code>hogman join</code>, and paste this code.</p>
+        </div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" id="invite-cancel-btn">Close</button>
+          <button type="submit" class="btn btn-primary" id="invite-submit-btn">Create invite code</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: DANGEROUS TARGET CONFIRMATION (HTTP 409) -->
+  <div class="modal-backdrop" id="danger-confirm-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="danger-confirm-title">
+      <div class="modal-head">
+        <h3 id="danger-confirm-title">Confirm sharing this app</h3>
+        <button type="button" class="icon-btn" id="danger-confirm-close" aria-label="Close">&times;</button>
+      </div>
+
+      <div class="form-stack">
+        <div class="callout callout-amber">
+          <span id="danger-confirm-reason">This local service exposes sensitive controls on that computer.</span>
+        </div>
+        <p class="field-hint">Only continue if you trust everyone in this pen with access to this service.</p>
+        <div id="danger-confirm-error" class="callout callout-red" hidden></div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" id="danger-confirm-cancel">Cancel</button>
+          <button type="button" class="btn btn-danger btn-danger-armed" id="danger-confirm-submit">Share anyway</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

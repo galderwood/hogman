@@ -1,0 +1,1617 @@
+package dashboard
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/galderwood/hogman/core/join/internal/agent"
+	"github.com/galderwood/hogman/core/join/internal/state"
+)
+
+const wantStrictCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
+var testHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		DisableKeepAlives: true,
+	},
+}
+
+type recordedRPCCall struct {
+	Dir    string
+	Zone   string
+	Method string
+	Path   string
+	Body   map[string]any
+}
+
+func writeTestPenConfig(t *testing.T, configBase, zone, proxyAddr string) string {
+	t.Helper()
+	dir := filepath.Join(configBase, zone)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir pen dir: %v", err)
+	}
+	cfg := &state.AgentConfig{
+		Zone:        zone,
+		LoginServer: "https://" + strings.Split(zone, ".")[0] + ".gate.example.test",
+		DNSServer:   "100.64.0.1",
+		Hostname:    "laptop-01",
+		ProxyAddr:   proxyAddr,
+	}
+	if err := cfg.Save(dir); err != nil {
+		t.Fatalf("save agent config: %v", err)
+	}
+	return dir
+}
+
+func assertStrictSecurityHeadersForMode(t *testing.T, resp *http.Response, mode ServerMode, label string) {
+	t.Helper()
+	if got := resp.Header.Get("Content-Security-Policy"); got != wantStrictCSP {
+		t.Errorf("%s: CSP = %q, want %q", label, got, wantStrictCSP)
+	}
+	if got := resp.Header.Get("X-Frame-Options"); got != "DENY" {
+		t.Errorf("%s: X-Frame-Options = %q, want DENY", label, got)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("%s: X-Content-Type-Options = %q, want nosniff", label, got)
+	}
+	if got := resp.Header.Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+		t.Errorf("%s: CORP = %q, want same-origin", label, got)
+	}
+	if got := resp.Header.Get("Cross-Origin-Opener-Policy"); got != "same-origin" {
+		t.Errorf("%s: COOP = %q, want same-origin", label, got)
+	}
+	if got := resp.Header.Get("Origin-Agent-Cluster"); got != "?1" {
+		t.Errorf("%s: Origin-Agent-Cluster = %q, want ?1", label, got)
+	}
+	if got := resp.Header.Get("Referrer-Policy"); got != "no-referrer" {
+		t.Errorf("%s: Referrer-Policy = %q, want no-referrer", label, got)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("%s: Cache-Control = %q, want no-store", label, got)
+	}
+	if mode == ModeEmbeddedHTTPS {
+		if got := resp.Header.Get("Strict-Transport-Security"); got != "max-age=31536000" {
+			t.Errorf("%s: Strict-Transport-Security = %q, want max-age=31536000", label, got)
+		}
+	} else {
+		if vals := resp.Header.Values("Strict-Transport-Security"); len(vals) != 0 {
+			t.Errorf("%s: unexpected Strict-Transport-Security in loopback mode: %v", label, vals)
+		}
+	}
+	if cookies := resp.Header.Values("Set-Cookie"); len(cookies) != 0 {
+		t.Errorf("%s: unexpected Set-Cookie headers: %v", label, cookies)
+	}
+	if cookies := resp.Header.Values("Set-Cookie2"); len(cookies) != 0 {
+		t.Errorf("%s: unexpected Set-Cookie2 headers: %v", label, cookies)
+	}
+}
+
+func assertStrictSecurityHeaders(t *testing.T, resp *http.Response, label string) {
+	t.Helper()
+	assertStrictSecurityHeadersForMode(t, resp, ModeLocalLoopback, label)
+}
+
+func assertEmbeddedSecurityHeaders(t *testing.T, resp *http.Response, label string) {
+	t.Helper()
+	assertStrictSecurityHeadersForMode(t, resp, ModeEmbeddedHTTPS, label)
+}
+
+func extractLaunchToken(t *testing.T, launchURL string) string {
+	t.Helper()
+	const marker = "/#t="
+	idx := strings.Index(launchURL, marker)
+	if idx < 0 {
+		t.Fatalf("launch URL %q missing %q", launchURL, marker)
+	}
+	tok := launchURL[idx+len(marker):]
+	if len(tok) != 64 {
+		t.Fatalf("launch token len = %d, want 64", len(tok))
+	}
+	return tok
+}
+
+func authenticateTestServer(t *testing.T, srv *Server) (bearer, csrf string) {
+	t.Helper()
+	tok := extractLaunchToken(t, srv.LaunchURL())
+	addr := srv.Addr()
+	body, _ := json.Marshal(map[string]string{"token": tok})
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/api/auth", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("new auth request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Origin", "http://"+addr)
+
+	resp, err := testHTTPClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/auth: %v", err)
+	}
+	defer resp.Body.Close()
+	assertStrictSecurityHeaders(t, resp, "POST /api/auth")
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("POST /api/auth status = %d, body = %s", resp.StatusCode, string(raw))
+	}
+	var out authExchangeResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode /api/auth response: %v", err)
+	}
+	if len(out.BearerToken) != 64 || len(out.CSRFToken) != 64 {
+		t.Fatalf("unexpected token lengths: bearer=%d csrf=%d", len(out.BearerToken), len(out.CSRFToken))
+	}
+	return out.BearerToken, out.CSRFToken
+}
+
+func doAuthedReq(t *testing.T, addr, bearer, csrf, method, path string, payload any) *http.Response {
+	t.Helper()
+	var body io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, "http://"+addr+path, body)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	req.Header.Set("X-Hogman-CSRF", csrf)
+	if method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set("Origin", "http://"+addr)
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+	}
+	resp, err := testHTTPClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s failed: %v", method, path, err)
+	}
+	return resp
+}
+
+func TestLaunchTokenExchangeSingleUseAndExpiry(t *testing.T) {
+	cfgBase := t.TempDir()
+	srv, err := NewServer(ServerOptions{ConfigBase: cfgBase})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if srv.Addr() != "" || srv.LaunchURL() != "" {
+		t.Fatalf("expected empty Addr and LaunchURL before Start")
+	}
+
+	ctx := context.Background()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	addr := srv.Addr()
+	if !strings.HasPrefix(addr, "127.0.0.1:") {
+		t.Fatalf("Addr = %q, want 127.0.0.1:<port>", addr)
+	}
+	launchURL := srv.LaunchURL()
+	if !strings.HasPrefix(launchURL, "http://"+addr+"/#t=") {
+		t.Fatalf("LaunchURL = %q, want http://%s/#t=...", launchURL, addr)
+	}
+	tok := extractLaunchToken(t, launchURL)
+
+	// Missing Sec-Fetch-Site must be blocked with 403.
+	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/api/auth", strings.NewReader(`{"token":"`+tok+`"}`))
+	req.Header.Set("Origin", "http://"+addr)
+	resp, err := testHTTPClient.Do(req)
+	if err != nil {
+		t.Fatalf("auth request: %v", err)
+	}
+	assertStrictSecurityHeaders(t, resp, "auth missing Sec-Fetch-Site")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing Sec-Fetch-Site status = %d, want 403", resp.StatusCode)
+	}
+
+	// Wrong Origin must be blocked with 403.
+	req, _ = http.NewRequest(http.MethodPost, "http://"+addr+"/api/auth", strings.NewReader(`{"token":"`+tok+`"}`))
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Origin", "http://localhost:12345")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("auth request: %v", err)
+	}
+	assertStrictSecurityHeaders(t, resp, "auth wrong origin")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("wrong Origin status = %d, want 403", resp.StatusCode)
+	}
+
+	// First valid exchange succeeds and burns the single-use launch token.
+	bearer, csrf := authenticateTestServer(t, srv)
+	if bearer == csrf {
+		t.Fatalf("bearer and csrf tokens must be distinct")
+	}
+	if got := srv.LaunchURL(); got != "" {
+		t.Fatalf("LaunchURL after exchange = %q, want empty", got)
+	}
+
+	// Replaying the same launch token must fail with 401.
+	req, _ = http.NewRequest(http.MethodPost, "http://"+addr+"/api/auth", strings.NewReader(`{"token":"`+tok+`"}`))
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Origin", "http://"+addr)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("replay auth request: %v", err)
+	}
+	assertStrictSecurityHeaders(t, resp, "auth replay")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("replayed launch token status = %d, want 401", resp.StatusCode)
+	}
+
+	// Expired launch token test on a second server with controllable clock.
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	srv2, err := NewServer(ServerOptions{ConfigBase: cfgBase})
+	if err != nil {
+		t.Fatalf("NewServer 2: %v", err)
+	}
+	srv2.nowFn = func() time.Time { return now }
+	if err := srv2.Start(ctx); err != nil {
+		t.Fatalf("Start 2: %v", err)
+	}
+	defer srv2.Close()
+
+	tok2 := extractLaunchToken(t, srv2.LaunchURL())
+	now = now.Add(launchTokenTTL + time.Second)
+	req, _ = http.NewRequest(http.MethodPost, "http://"+srv2.Addr()+"/api/auth", strings.NewReader(`{"token":"`+tok2+`"}`))
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Origin", "http://"+srv2.Addr())
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("expired auth request: %v", err)
+	}
+	assertStrictSecurityHeaders(t, resp, "auth expired")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired launch token status = %d, want 401", resp.StatusCode)
+	}
+	if srv2.LaunchURL() != "" {
+		t.Fatalf("expired launch token should be cleared")
+	}
+
+	// Repeated invalid attempts lock out and burn the launch token.
+	srv3, err := NewServer(ServerOptions{ConfigBase: cfgBase})
+	if err != nil {
+		t.Fatalf("NewServer 3: %v", err)
+	}
+	if err := srv3.Start(ctx); err != nil {
+		t.Fatalf("Start 3: %v", err)
+	}
+	defer srv3.Close()
+	tok3 := extractLaunchToken(t, srv3.LaunchURL())
+	for i := 0; i < maxAuthFailures; i++ {
+		req, _ = http.NewRequest(http.MethodPost, "http://"+srv3.Addr()+"/api/auth", strings.NewReader(`{"token":"bad-token"}`))
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "http://"+srv3.Addr())
+		resp, err = testHTTPClient.Do(req)
+		if err != nil {
+			t.Fatalf("bad auth attempt %d: %v", i, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("bad auth attempt %d status = %d, want 401", i, resp.StatusCode)
+		}
+	}
+	if srv3.LaunchURL() != "" {
+		t.Fatalf("launch token should be burned after %d failures", maxAuthFailures)
+	}
+	req, _ = http.NewRequest(http.MethodPost, "http://"+srv3.Addr()+"/api/auth", strings.NewReader(`{"token":"`+tok3+`"}`))
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Origin", "http://"+srv3.Addr())
+	resp, err = testHTTPClient.Do(req)
+	if err != nil {
+		t.Fatalf("post-lockout auth: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("valid token after lockout status = %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestSecurityHeadersHostAndAPIEnforcement(t *testing.T) {
+	cfgBase := t.TempDir()
+	zone := "alpha.pens.example.test"
+	writeTestPenConfig(t, cfgBase, zone, "127.0.0.1:17101")
+
+	srv, err := NewServer(ServerOptions{
+		ConfigBase: cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			return json.Unmarshal([]byte(`{"token":"alpha/test.tok","pen_zone":"`+zone+`","expires_at":1893456000}`), out)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	addr := srv.Addr()
+	_, port, _ := strings.Cut(addr, ":")
+
+	// 1. Host pinning blocks DNS rebinding and localhost:<port> on static and API routes.
+	for _, badHost := range []string{"localhost:" + port, "evil.example:" + port, "[::1]:" + port, "127.0.0.1:9999"} {
+		for _, targetPath := range []string{"/", "/api/pens"} {
+			req, _ := http.NewRequest(http.MethodGet, "http://"+addr+targetPath, nil)
+			req.Host = badHost
+			resp, err := testHTTPClient.Do(req)
+			if err != nil {
+				t.Fatalf("bad host %s %s: %v", badHost, targetPath, err)
+			}
+			assertStrictSecurityHeaders(t, resp, fmt.Sprintf("badHost=%s path=%s", badHost, targetPath))
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("bad host %s %s status = %d, want 403", badHost, targetPath, resp.StatusCode)
+			}
+		}
+	}
+
+	// 2. Static routes including 404 carry full strict CSP, no-store, and zero Set-Cookie.
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/", http.StatusOK},
+		{"/style.css", http.StatusOK},
+		{"/app.js", http.StatusOK},
+		{"/does-not-exist", http.StatusNotFound},
+		{"/api/nonexistent", http.StatusNotFound},
+	} {
+		resp, err := testHTTPClient.Get("http://" + addr + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		assertStrictSecurityHeaders(t, resp, "GET "+tc.path)
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("GET %s status = %d, want %d", tc.path, resp.StatusCode, tc.want)
+		}
+	}
+
+	bearer, csrf := authenticateTestServer(t, srv)
+
+	// 3. GET /api/pens auth + CSRF + Sec-Fetch-Site matrix.
+	checkStatus := func(name, method, path string, headers map[string]string, want int) {
+		t.Helper()
+		req, _ := http.NewRequest(method, "http://"+addr+path, strings.NewReader("{}"))
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := testHTTPClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		assertStrictSecurityHeaders(t, resp, name)
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("%s: status = %d, want %d", name, resp.StatusCode, want)
+		}
+	}
+
+	checkStatus("GET missing Sec-Fetch-Site", http.MethodGet, "/api/pens", map[string]string{
+		"Authorization": "Bearer " + bearer,
+		"X-Hogman-CSRF": csrf,
+	}, http.StatusForbidden)
+	checkStatus("GET cross-site Sec-Fetch-Site", http.MethodGet, "/api/pens", map[string]string{
+		"Sec-Fetch-Site": "cross-site",
+		"Authorization":  "Bearer " + bearer,
+		"X-Hogman-CSRF":  csrf,
+	}, http.StatusForbidden)
+	checkStatus("GET missing Bearer", http.MethodGet, "/api/pens", map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"X-Hogman-CSRF":  csrf,
+	}, http.StatusUnauthorized)
+	checkStatus("GET wrong Bearer", http.MethodGet, "/api/pens", map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Authorization":  "Bearer deadbeef",
+		"X-Hogman-CSRF":  csrf,
+	}, http.StatusUnauthorized)
+	checkStatus("GET missing CSRF", http.MethodGet, "/api/pens", map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Authorization":  "Bearer " + bearer,
+	}, http.StatusForbidden)
+	checkStatus("GET wrong CSRF", http.MethodGet, "/api/pens", map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Authorization":  "Bearer " + bearer,
+		"X-Hogman-CSRF":  "wrong",
+	}, http.StatusForbidden)
+
+	// 4. POST mutation requires exact Origin in addition to Sec-Fetch-Site, Bearer, and CSRF.
+	mutPath := "/api/pens/" + zone + "/connect-code"
+	checkStatus("POST missing Origin", http.MethodPost, mutPath, map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Authorization":  "Bearer " + bearer,
+		"X-Hogman-CSRF":  csrf,
+	}, http.StatusForbidden)
+	checkStatus("POST wrong Origin", http.MethodPost, mutPath, map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Origin":         "http://localhost:" + port,
+		"Authorization":  "Bearer " + bearer,
+		"X-Hogman-CSRF":  csrf,
+	}, http.StatusForbidden)
+	checkStatus("POST valid headers", http.MethodPost, mutPath, map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Origin":         "http://" + addr,
+		"Authorization":  "Bearer " + bearer,
+		"X-Hogman-CSRF":  csrf,
+	}, http.StatusOK)
+}
+
+func TestListPensDiscoveryAndGracefulDegradation(t *testing.T) {
+	cfgBase := t.TempDir()
+	alpha := "alpha.pens.example.test"
+	beta := "beta.pens.example.test"
+	gamma := "gamma.pens.example.test"
+	omega := "omega.pens.example.test"
+
+	writeTestPenConfig(t, cfgBase, alpha, "127.0.0.1:17101")
+	writeTestPenConfig(t, cfgBase, beta, "127.0.0.1:17102")
+	writeTestPenConfig(t, cfgBase, gamma, "127.0.0.1:17103")
+	writeTestPenConfig(t, cfgBase, omega, "127.0.0.1:17105")
+
+	srv, err := NewServer(ServerOptions{
+		ConfigBase: cfgBase,
+		DefaultPen: "alpha",
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			if method != http.MethodGet || path != "/pen-lock/dashboard/overview" {
+				return fmt.Errorf("unexpected probe %s %s", method, path)
+			}
+			switch cfg.Zone {
+			case alpha:
+				return json.Unmarshal([]byte(`{
+					"pending_approvals": [{"node_pubkey_hex":"aa"},{"node_pubkey_hex":"bb"}],
+					"machines": [{"console_fqdn":"c1.alpha.pens.example.test","needs_site_approval":true}],
+					"sites": [{"fqdn":"c1.alpha.pens.example.test","needs_site_approval":true},{"fqdn":"photos.alpha.pens.example.test","needs_site_approval":false}]
+				}`), out)
+			case beta:
+				return fmt.Errorf("pen lock IPC not ready for %s: %w", beta, os.ErrNotExist)
+			case gamma:
+				return &agent.PenLockRPCError{Status: http.StatusNotFound, Msg: "404 page not found"}
+			case omega:
+				return context.DeadlineExceeded
+			default:
+				return json.Unmarshal([]byte(`{"pending_approvals":[]}`), out)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	bearer, csrf := authenticateTestServer(t, srv)
+
+	resp := doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodGet, "/api/pens", nil)
+	defer resp.Body.Close()
+	assertStrictSecurityHeaders(t, resp, "GET /api/pens")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/pens status = %d, want 200", resp.StatusCode)
+	}
+	var list PensResponse
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatalf("decode /api/pens: %v", err)
+	}
+	if list.DefaultPen != alpha {
+		t.Fatalf("default_pen = %q, want %q", list.DefaultPen, alpha)
+	}
+	if len(list.Pens) != 4 {
+		t.Fatalf("len(pens) = %d, want 4", len(list.Pens))
+	}
+
+	// Alpha: healthy, 2 pending approvals + 1 deduplicated site approval = 3.
+	if !list.Pens[0].Running || !list.Pens[0].SupportsDashboard || list.Pens[0].PendingCount != 3 || list.Pens[0].Error != "" {
+		t.Fatalf("alpha summary mismatch: %+v", list.Pens[0])
+	}
+	if list.Pens[0].ShortName != "alpha" || list.Pens[0].ProxyAddr != "127.0.0.1:17101" {
+		t.Fatalf("alpha metadata mismatch: %+v", list.Pens[0])
+	}
+
+	// Beta: offline agent -> running=false, supports_dashboard=false, clear error.
+	if list.Pens[1].Running || list.Pens[1].SupportsDashboard || list.Pens[1].Error == "" {
+		t.Fatalf("beta offline summary mismatch: %+v", list.Pens[1])
+	}
+
+	// Gamma: older binary returning typed *agent.PenLockRPCError 404 -> running=true, supports_dashboard=false, clear upgrade prompt.
+	if !list.Pens[2].Running || list.Pens[2].SupportsDashboard || !strings.Contains(list.Pens[2].Error, "older") {
+		t.Fatalf("gamma older-binary summary mismatch: %+v", list.Pens[2])
+	}
+
+	// Omega: probe timeout -> running=true (not falsely offline), clear timeout message.
+	if !list.Pens[3].Running || list.Pens[3].SupportsDashboard || !strings.Contains(list.Pens[3].Error, "Timed out") {
+		t.Fatalf("omega timeout summary mismatch: %+v", list.Pens[3])
+	}
+
+	// Dynamically joining a new pen appears immediately on next GET /api/pens.
+	delta := "delta.pens.example.test"
+	writeTestPenConfig(t, cfgBase, delta, "127.0.0.1:17104")
+	resp2 := doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodGet, "/api/pens", nil)
+	defer resp2.Body.Close()
+	var list2 PensResponse
+	if err := json.NewDecoder(resp2.Body).Decode(&list2); err != nil {
+		t.Fatalf("decode /api/pens 2: %v", err)
+	}
+	if len(list2.Pens) != 5 || list2.Pens[2].Zone != delta || !list2.Pens[2].Running {
+		t.Fatalf("dynamic pen discovery failed: %+v", list2.Pens)
+	}
+}
+
+func TestRouteForwarding(t *testing.T) {
+	cfgBase := t.TempDir()
+	zone := "family.pens.example.test"
+	penDir := writeTestPenConfig(t, cfgBase, zone, "127.0.0.1:17200")
+
+	var (
+		mu    sync.Mutex
+		calls []recordedRPCCall
+	)
+	srv, err := NewServer(ServerOptions{
+		ConfigBase: cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			var bodyMap map[string]any
+			if in != nil {
+				raw, err := json.Marshal(in)
+				if err != nil {
+					return err
+				}
+				if err := json.Unmarshal(raw, &bodyMap); err != nil {
+					return err
+				}
+			}
+			mu.Lock()
+			calls = append(calls, recordedRPCCall{
+				Dir:    dir,
+				Zone:   cfg.Zone,
+				Method: method,
+				Path:   path,
+				Body:   bodyMap,
+			})
+			mu.Unlock()
+			return json.Unmarshal([]byte(`{"ok":true,"echo_path":"`+path+`"}`), out)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	bearer, csrf := authenticateTestServer(t, srv)
+	lastCall := func() recordedRPCCall {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(calls) == 0 {
+			t.Fatalf("no RPC calls recorded")
+		}
+		return calls[len(calls)-1]
+	}
+
+	cases := []struct {
+		name       string
+		httpMethod string
+		httpPath   string
+		payload    any
+		wantMethod string
+		wantPath   string
+		checkBody  func(t *testing.T, body map[string]any)
+	}{
+		{
+			name:       "overview",
+			httpMethod: http.MethodGet,
+			httpPath:   "/api/pens/" + zone + "/overview",
+			wantMethod: http.MethodGet,
+			wantPath:   "/pen-lock/dashboard/overview",
+		},
+		{
+			name:       "connect-code",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/connect-code",
+			payload:    map[string]any{},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/connect-code",
+		},
+		{
+			name:       "approve-machine",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/approve-machine",
+			payload: map[string]any{
+				"node_pubkey_hex":           "0123456789abcdef",
+				"member_uid":                "m_123",
+				"handle":                    "alice",
+				"kind":                      "server",
+				"verified_sas":              "471-828",
+				"console_fqdn":              "c-1." + zone,
+				"console_short_name":        "c-1",
+				"verified_console_site_sas": "889-214",
+				"display_name":              "Studio PC",
+			},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/dashboard/approve-machine",
+			checkBody: func(t *testing.T, body map[string]any) {
+				if body["display_name"] != "Studio PC" || body["verified_sas"] != "471-828" || body["verified_console_site_sas"] != "889-214" {
+					t.Fatalf("unexpected approve-machine body: %+v", body)
+				}
+			},
+		},
+		{
+			name:       "approve-site",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/approve-site",
+			payload: map[string]any{
+				"fqdn":              "photos." + zone,
+				"server_target":     "nodekey:abcd",
+				"verified_site_sas": "123-456",
+			},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/dashboard/approve-site",
+			checkBody: func(t *testing.T, body map[string]any) {
+				if body["fqdn"] != "photos."+zone || body["verified_site_sas"] != "123-456" {
+					t.Fatalf("unexpected approve-site body: %+v", body)
+				}
+			},
+		},
+		{
+			name:       "rename-site",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/rename-site",
+			payload:    map[string]any{"short_name": "c-1", "note": "Living Room Mac"},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/dashboard/rename-site",
+			checkBody: func(t *testing.T, body map[string]any) {
+				if body["short_name"] != "c-1" || body["note"] != "Living Room Mac" {
+					t.Fatalf("unexpected rename-site body: %+v", body)
+				}
+			},
+		},
+		{
+			name:       "remove-site",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/remove-site",
+			payload:    map[string]any{"short_name": "c-1", "fqdn": "c-1." + zone, "remove_device_id": 42},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/dashboard/remove-site",
+			checkBody: func(t *testing.T, body map[string]any) {
+				if body["remove_device_id"] != float64(42) {
+					t.Fatalf("unexpected remove-site body: %+v", body)
+				}
+			},
+		},
+		{
+			name:       "remove-device",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/remove-device",
+			payload:    map[string]any{"device_id": 99},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/dashboard/remove-device",
+			checkBody: func(t *testing.T, body map[string]any) {
+				if body["device_id"] != float64(99) {
+					t.Fatalf("unexpected remove-device body: %+v", body)
+				}
+			},
+		},
+		{
+			name:       "invite-default-role",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/invite",
+			payload:    map[string]any{"handle": "Bob"},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/invite",
+			checkBody: func(t *testing.T, body map[string]any) {
+				if body["handle"] != "bob" || body["role"] != "member" {
+					t.Fatalf("unexpected invite body: %+v", body)
+				}
+			},
+		},
+		{
+			name:       "kick-omits-unknown-reason-field",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/kick",
+			payload:    map[string]any{"handle": "Bob", "reason": "left group"},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/kick",
+			checkBody: func(t *testing.T, body map[string]any) {
+				if body["handle"] != "bob" {
+					t.Fatalf("kick handle = %v, want bob", body["handle"])
+				}
+				if _, hasReason := body["reason"]; hasReason {
+					t.Fatalf("kick must not forward unknown field 'reason' to PenLockHandleReq: %+v", body)
+				}
+			},
+		},
+		{
+			name:       "machine-overview",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/machine/overview",
+			payload:    map[string]any{"console_fqdn": "c-1." + zone},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/dashboard/machine/overview",
+		},
+		{
+			name:       "machine-folders-preserves-path-spaces",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/machine/folders",
+			payload:    map[string]any{"console_fqdn": "c-1." + zone, "path": "/home/alice/ Photos "},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/dashboard/machine/folders",
+			checkBody: func(t *testing.T, body map[string]any) {
+				if body["path"] != "/home/alice/ Photos " {
+					t.Fatalf("expected verbatim path with spaces, got: %+v", body)
+				}
+			},
+		},
+		{
+			name:       "machine-share",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/machine/share",
+			payload: map[string]any{
+				"console_fqdn":             "c-1." + zone,
+				"name":                     "photos",
+				"target_type":              "folder",
+				"target":                   "/home/alice/Photos",
+				"note":                     "Family photos",
+				"private":                  false,
+				"pen_only":                 false,
+				"confirm_dangerous_target": "6379",
+			},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/dashboard/machine/share",
+			checkBody: func(t *testing.T, body map[string]any) {
+				if body["name"] != "photos" || body["target_type"] != "folder" || body["target"] != "/home/alice/Photos" || body["confirm_dangerous_target"] != "6379" {
+					t.Fatalf("unexpected machine/share body: %+v", body)
+				}
+			},
+		},
+		{
+			name:       "machine-stop-share-defaults-pen",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/machine/stop-share",
+			payload: map[string]any{
+				"console_fqdn": "c-1." + zone,
+				"fqdn":         "photos." + zone,
+			},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/dashboard/machine/stop-share",
+			checkBody: func(t *testing.T, body map[string]any) {
+				if body["pen"] != zone || body["fqdn"] != "photos."+zone {
+					t.Fatalf("unexpected machine/stop-share body: %+v", body)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doAuthedReq(t, srv.Addr(), bearer, csrf, tc.httpMethod, tc.httpPath, tc.payload)
+			defer resp.Body.Close()
+			assertStrictSecurityHeaders(t, resp, tc.name)
+			if resp.StatusCode != http.StatusOK {
+				raw, _ := io.ReadAll(resp.Body)
+				t.Fatalf("%s status = %d, body = %s", tc.name, resp.StatusCode, string(raw))
+			}
+			got := lastCall()
+			if got.Dir != penDir || got.Zone != zone {
+				t.Fatalf("RPC target = (%q, %q), want (%q, %q)", got.Dir, got.Zone, penDir, zone)
+			}
+			if got.Method != tc.wantMethod || got.Path != tc.wantPath {
+				t.Fatalf("RPC = %s %s, want %s %s", got.Method, got.Path, tc.wantMethod, tc.wantPath)
+			}
+			if tc.checkBody != nil {
+				tc.checkBody(t, got.Body)
+			}
+		})
+	}
+}
+
+func TestMachineShare409DangerousTargetConfirmation(t *testing.T) {
+	cfgBase := t.TempDir()
+	zone := "family.pens.example.test"
+	writeTestPenConfig(t, cfgBase, zone, "127.0.0.1:17210")
+
+	var seenConfirm string
+	srv, err := NewServer(ServerOptions{
+		ConfigBase: cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			if method != http.MethodPost || path != "/pen-lock/dashboard/machine/share" {
+				return fmt.Errorf("unexpected RPC %s %s", method, path)
+			}
+			raw, _ := json.Marshal(in)
+			var req machineShareRequest
+			_ = json.Unmarshal(raw, &req)
+			seenConfirm = req.ConfirmDangerousTarget
+			if req.ConfirmDangerousTarget == "" {
+				return &agent.PenLockRPCError{
+					Status:       http.StatusConflict,
+					Msg:          "confirmation required for sensitive loopback port",
+					Code:         "dangerous_target_confirmation_required",
+					ConfirmToken: "6379",
+					Reason:       "Redis (port 6379) often runs without authentication on loopback.",
+				}
+			}
+			if req.ConfirmDangerousTarget != "6379" {
+				return &agent.PenLockRPCError{
+					Status: http.StatusBadRequest,
+					Msg:    "invalid confirmation token",
+				}
+			}
+			return json.Unmarshal([]byte(`{"ok":true,"fqdn":"redis.`+zone+`","url":"https://redis.`+zone+`/","attested":true}`), out)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	bearer, csrf := authenticateTestServer(t, srv)
+	sharePath := "/api/pens/" + zone + "/machine/share"
+
+	// 1. First attempt without confirm_dangerous_target returns exact 409 + structured fields.
+	resp1 := doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, sharePath, map[string]any{
+		"console_fqdn": "c-1." + zone,
+		"name":         "redis",
+		"target_type":  "port",
+		"target":       "6379",
+	})
+	defer resp1.Body.Close()
+	assertStrictSecurityHeaders(t, resp1, "machine/share 409")
+	if resp1.StatusCode != http.StatusConflict {
+		t.Fatalf("first machine/share status = %d, want 409", resp1.StatusCode)
+	}
+	var errResp errorResponse
+	if err := json.NewDecoder(resp1.Body).Decode(&errResp); err != nil {
+		t.Fatalf("decode 409 errorResponse: %v", err)
+	}
+	if errResp.Code != "dangerous_target_confirmation_required" || errResp.ConfirmToken != "6379" || !strings.Contains(errResp.Reason, "Redis") {
+		t.Fatalf("structured 409 payload mismatch: %+v", errResp)
+	}
+
+	// 2. Retry with confirm_dangerous_target forwards token and succeeds.
+	resp2 := doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, sharePath, map[string]any{
+		"console_fqdn":             "c-1." + zone,
+		"name":                     "redis",
+		"target_type":              "port",
+		"target":                   "6379",
+		"confirm_dangerous_target": errResp.ConfirmToken,
+	})
+	defer resp2.Body.Close()
+	assertStrictSecurityHeaders(t, resp2, "machine/share confirmed")
+	if resp2.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp2.Body)
+		t.Fatalf("confirmed machine/share status = %d, body = %s", resp2.StatusCode, string(raw))
+	}
+	if seenConfirm != "6379" {
+		t.Fatalf("forwarded confirm_dangerous_target = %q, want 6379", seenConfirm)
+	}
+}
+
+func TestZoneValidationRejectsUnknownAndTraversal(t *testing.T) {
+	cfgBase := t.TempDir()
+	writeTestPenConfig(t, cfgBase, "alpha.pens.example.test", "127.0.0.1:17301")
+
+	rpcCalled := false
+	srv, err := NewServer(ServerOptions{
+		ConfigBase: cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			rpcCalled = true
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	bearer, csrf := authenticateTestServer(t, srv)
+
+	badPaths := []struct {
+		path       string
+		wantStatus int
+	}{
+		{"/api/pens/unknown.pens.example.test/overview", http.StatusNotFound},
+		{"/api/pens/..%2Falpha.pens.example.test/overview", http.StatusBadRequest},
+		{"/api/pens/../etc/overview", http.StatusBadRequest},
+		{"/api/pens/alpha%2Fbeta/overview", http.StatusBadRequest},
+		{"/api/pens/alpha%5Cbeta/overview", http.StatusBadRequest},
+		{"/api/pens/..secret/overview", http.StatusBadRequest},
+		{"/api/pens/not_a_valid_zone!/overview", http.StatusBadRequest},
+	}
+
+	for _, tc := range badPaths {
+		resp := doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodGet, tc.path, nil)
+		assertStrictSecurityHeaders(t, resp, "bad zone "+tc.path)
+		resp.Body.Close()
+		if resp.StatusCode != tc.wantStatus {
+			t.Errorf("GET %s status = %d, want %d", tc.path, resp.StatusCode, tc.wantStatus)
+		}
+	}
+	if rpcCalled {
+		t.Fatalf("CallAgentRPC must never be called for unknown or traversal zones")
+	}
+}
+
+func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
+	sub, err := fs.Sub(webFS, "web")
+	if err != nil {
+		t.Fatalf("fs.Sub web: %v", err)
+	}
+
+	htmlBytes, err := fs.ReadFile(sub, "index.html")
+	if err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	htmlText := string(htmlBytes)
+	if !strings.Contains(htmlText, `href="/style.css"`) || !strings.Contains(htmlText, `src="/app.js"`) {
+		t.Fatalf("index.html must reference /style.css and /app.js")
+	}
+	inlineScriptRE := regexp.MustCompile(`(?is)<script(?:\s+[^>]*)?>\s*[^<]+</script>`)
+	if inlineScriptRE.MatchString(htmlText) {
+		t.Fatalf("index.html must not contain inline scripts")
+	}
+	inlineStyleAttrRE := regexp.MustCompile(`(?i)\sstyle\s*=`)
+	if inlineStyleAttrRE.MatchString(htmlText) {
+		t.Fatalf("index.html must not contain inline style attributes")
+	}
+
+	jsBytes, err := fs.ReadFile(sub, "app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	jsText := string(jsBytes)
+	for _, forbidden := range []string{
+		"innerHTML",
+		"outerHTML",
+		"insertAdjacentHTML",
+		"document.write",
+		"javascript:",
+		"eval(",
+	} {
+		if strings.Contains(jsText, forbidden) {
+			t.Errorf("app.js must never contain %q", forbidden)
+		}
+	}
+}
+
+func TestContextCancelAndIdempotentClose(t *testing.T) {
+	srv, err := NewServer(ServerOptions{ConfigBase: t.TempDir()})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	cancel()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for srv.LaunchURL() != "" && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srv.LaunchURL() != "" {
+		t.Fatalf("expected LaunchURL to clear after context cancellation")
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func doEmbeddedReq(srv *Server, method, host, path string, headers map[string]string, body string) *http.Response {
+	var bodyReader io.Reader
+	if body != "" {
+		bodyReader = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, "https://placeholder"+path, bodyReader)
+	req.Host = host
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec.Result()
+}
+
+func authEmbeddedTab(t *testing.T, srv *Server, host string) (bearer, csrf string) {
+	t.Helper()
+	normHost := strings.ToLower(strings.TrimSuffix(host, ":443"))
+	resp := doEmbeddedReq(srv, http.MethodPost, host, "/api/auth", map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Origin":         "https://" + normHost,
+		"Content-Type":   "application/json",
+	}, "{}")
+	defer resp.Body.Close()
+	assertEmbeddedSecurityHeaders(t, resp, "embedded POST /api/auth")
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("embedded POST /api/auth status = %d, body = %s", resp.StatusCode, string(raw))
+	}
+	var out authExchangeResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode embedded /api/auth response: %v", err)
+	}
+	if out.Mode != string(ModeEmbeddedHTTPS) {
+		t.Fatalf("embedded /api/auth mode = %q, want %q", out.Mode, ModeEmbeddedHTTPS)
+	}
+	if len(out.BearerToken) != 64 || len(out.CSRFToken) != 64 {
+		t.Fatalf("unexpected token lengths: bearer=%d csrf=%d", len(out.BearerToken), len(out.CSRFToken))
+	}
+	if out.BearerToken == out.CSRFToken {
+		t.Fatalf("bearer and csrf tokens must be distinct")
+	}
+	return out.BearerToken, out.CSRFToken
+}
+
+func TestEmbeddedHTTPSHostEnforcementAndFailClosed(t *testing.T) {
+	if _, err := NewServer(ServerOptions{Mode: ServerMode("bogus"), ConfigBase: t.TempDir()}); err == nil {
+		t.Fatal("expected error for unsupported ServerMode")
+	}
+
+	// Nil AllowedHostFn fails closed with 403 and strict security headers.
+	nilHostSrv, err := NewServer(ServerOptions{
+		Mode:       ModeEmbeddedHTTPS,
+		ConfigBase: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer(nil AllowedHostFn): %v", err)
+	}
+	if err := nilHostSrv.Start(context.Background()); err == nil {
+		t.Fatal("Start in ModeEmbeddedHTTPS must fail")
+	}
+	if nilHostSrv.LaunchURL() != "" || nilHostSrv.Addr() != "" {
+		t.Fatalf("expected empty LaunchURL and Addr in ModeEmbeddedHTTPS")
+	}
+	for _, path := range []string{"/", "/api/pens"} {
+		resp := doEmbeddedReq(nilHostSrv, http.MethodGet, "my.alice.demo.pens.example.test", path, nil, "")
+		assertEmbeddedSecurityHeaders(t, resp, "nil AllowedHostFn "+path)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("nil AllowedHostFn %s status = %d, want 403", path, resp.StatusCode)
+		}
+	}
+
+	// Dynamic AllowedHostFn: empty or malformed fails closed; once populated, valid Host passes without Start().
+	var (
+		mu          sync.Mutex
+		allowedHost string
+	)
+	setHost := func(h string) {
+		mu.Lock()
+		allowedHost = h
+		mu.Unlock()
+	}
+	srv, err := NewServer(ServerOptions{
+		Mode:       ModeEmbeddedHTTPS,
+		ConfigBase: t.TempDir(),
+		AllowedHostFn: func() string {
+			mu.Lock()
+			defer mu.Unlock()
+			return allowedHost
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer(ModeEmbeddedHTTPS): %v", err)
+	}
+	defer srv.Close()
+
+	for _, badAllowed := range []string{
+		"",
+		"   ",
+		"localhost",
+		"127.0.0.1",
+		"https://my.alice.demo.pens.example.test",
+		"my.alice.demo.pens.example.test:443",
+		"my..alice.demo.pens.example.test",
+		"bad host.example.test",
+	} {
+		setHost(badAllowed)
+		resp := doEmbeddedReq(srv, http.MethodGet, "my.alice.demo.pens.example.test", "/", nil, "")
+		assertEmbeddedSecurityHeaders(t, resp, "bad allowedHost "+badAllowed)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("allowedHost=%q status = %d, want 403", badAllowed, resp.StatusCode)
+		}
+	}
+
+	wantHost := "my.alice.demo.pens.example.test"
+	setHost("My.Alice.Demo.Pens.Example.Test")
+
+	for _, goodHost := range []string{
+		wantHost,
+		"MY.ALICE.DEMO.PENS.EXAMPLE.TEST",
+		wantHost + ":443",
+		"My.Alice.Demo.Pens.Example.Test:443",
+	} {
+		resp := doEmbeddedReq(srv, http.MethodGet, goodHost, "/", nil, "")
+		assertEmbeddedSecurityHeaders(t, resp, "good host "+goodHost)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("good host %q status = %d, want 200", goodHost, resp.StatusCode)
+		}
+	}
+
+	for _, badReqHost := range []string{
+		"",
+		"other.alice.demo.pens.example.test",
+		"127.0.0.1:443",
+		"localhost:443",
+		wantHost + ":8443",
+		wantHost + ":80",
+		wantHost + ":",
+		wantHost + ":0443",
+		wantHost + ":443:443",
+		wantHost + ".",
+		" " + wantHost,
+	} {
+		for _, path := range []string{"/", "/api/pens"} {
+			resp := doEmbeddedReq(srv, http.MethodGet, badReqHost, path, nil, "")
+			assertEmbeddedSecurityHeaders(t, resp, fmt.Sprintf("badReqHost=%q path=%s", badReqHost, path))
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("badReqHost=%q path=%s status = %d, want 403", badReqHost, path, resp.StatusCode)
+			}
+		}
+	}
+}
+
+func TestEmbeddedHTTPSAuthSessionsMultiTabAndEviction(t *testing.T) {
+	cfgBase := t.TempDir()
+	zone := "alpha.pens.example.test"
+	writeTestPenConfig(t, cfgBase, zone, "127.0.0.1:17401")
+	host := "my.alice." + zone
+	origin := "https://" + host
+
+	srv, err := NewServer(ServerOptions{
+		Mode:          ModeEmbeddedHTTPS,
+		AllowedHostFn: func() string { return host },
+		ConfigBase:    cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			return json.Unmarshal([]byte(`{"ok":true,"pending_approvals":[]}`), out)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	// POST /api/auth header & payload enforcement matrix.
+	authCases := []struct {
+		name       string
+		headers    map[string]string
+		body       string
+		wantStatus int
+	}{
+		{
+			name: "missing Sec-Fetch-Site",
+			headers: map[string]string{
+				"Origin":       origin,
+				"Content-Type": "application/json",
+			},
+			body:       "{}",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "cross-site Sec-Fetch-Site",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "cross-site",
+				"Origin":         origin,
+				"Content-Type":   "application/json",
+			},
+			body:       "{}",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "missing Origin",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Content-Type":   "application/json",
+			},
+			body:       "{}",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "http Origin rejected",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         "http://" + host,
+				"Content-Type":   "application/json",
+			},
+			body:       "{}",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "wrong Origin host rejected",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         "https://evil.example.test",
+				"Content-Type":   "application/json",
+			},
+			body:       "{}",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "Origin with :443 rejected",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         origin + ":443",
+				"Content-Type":   "application/json",
+			},
+			body:       "{}",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "missing Content-Type rejected",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         origin,
+			},
+			body:       "{}",
+			wantStatus: http.StatusUnsupportedMediaType,
+		},
+		{
+			name: "text/plain Content-Type rejected",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         origin,
+				"Content-Type":   "text/plain",
+			},
+			body:       "{}",
+			wantStatus: http.StatusUnsupportedMediaType,
+		},
+		{
+			name: "form Content-Type rejected",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         origin,
+				"Content-Type":   "application/x-www-form-urlencoded",
+			},
+			body:       "{}",
+			wantStatus: http.StatusUnsupportedMediaType,
+		},
+		{
+			name: "unknown JSON field rejected",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         origin,
+				"Content-Type":   "application/json",
+			},
+			body:       `{"token":"should-not-be-accepted"}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name: "application/json with charset succeeds",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         origin,
+				"Content-Type":   "application/json; charset=utf-8",
+			},
+			body:       "{}",
+			wantStatus: http.StatusOK,
+		},
+	}
+	for _, tc := range authCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doEmbeddedReq(srv, http.MethodPost, host, "/api/auth", tc.headers, tc.body)
+			assertEmbeddedSecurityHeaders(t, resp, tc.name)
+			resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("%s: status = %d, want %d", tc.name, resp.StatusCode, tc.wantStatus)
+			}
+		})
+	}
+
+	// Mint two distinct tab sessions and verify pair binding.
+	bearerA, csrfA := authEmbeddedTab(t, srv, host)
+	bearerB, csrfB := authEmbeddedTab(t, srv, host+":443")
+	if bearerA == bearerB || csrfA == csrfB {
+		t.Fatal("distinct tabs must receive distinct bearer and csrf tokens")
+	}
+
+	checkPens := func(label, bearer, csrf string, want int) {
+		t.Helper()
+		hdrs := map[string]string{"Sec-Fetch-Site": "same-origin"}
+		if bearer != "" {
+			hdrs["Authorization"] = "Bearer " + bearer
+		}
+		if csrf != "" {
+			hdrs[csrfHeaderName] = csrf
+		}
+		resp := doEmbeddedReq(srv, http.MethodGet, host, "/api/pens", hdrs, "")
+		assertEmbeddedSecurityHeaders(t, resp, label)
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("%s: status = %d, want %d", label, resp.StatusCode, want)
+		}
+	}
+
+	checkPens("tabA valid", bearerA, csrfA, http.StatusOK)
+	checkPens("tabB valid", bearerB, csrfB, http.StatusOK)
+	checkPens("tabA bearer + tabB csrf blocked", bearerA, csrfB, http.StatusForbidden)
+	checkPens("tabB bearer + tabA csrf blocked", bearerB, csrfA, http.StatusForbidden)
+	checkPens("tabA bearer missing csrf blocked", bearerA, "", http.StatusForbidden)
+	checkPens("bogus bearer + tabA csrf unauthorized", strings.Repeat("a", 64), csrfA, http.StatusUnauthorized)
+	checkPens("missing bearer unauthorized", "", csrfA, http.StatusUnauthorized)
+
+	// Bounded session ring eviction at maxEmbeddedSessions (32).
+	evictSrv, err := NewServer(ServerOptions{
+		Mode:          ModeEmbeddedHTTPS,
+		AllowedHostFn: func() string { return host },
+		ConfigBase:    cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			return json.Unmarshal([]byte(`{"ok":true,"pending_approvals":[]}`), out)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer(evict): %v", err)
+	}
+	sessions := make([]sessionPair, 0, maxEmbeddedSessions+1)
+	for i := 0; i < maxEmbeddedSessions; i++ {
+		b, c := authEmbeddedTab(t, evictSrv, host)
+		sessions = append(sessions, sessionPair{bearer: b, csrf: c})
+	}
+	// Session 0 and Session 31 are both active at capacity.
+	for _, idx := range []int{0, maxEmbeddedSessions - 1} {
+		resp := doEmbeddedReq(evictSrv, http.MethodGet, host, "/api/pens", map[string]string{
+			"Sec-Fetch-Site": "same-origin",
+			"Authorization":  "Bearer " + sessions[idx].bearer,
+			csrfHeaderName:   sessions[idx].csrf,
+		}, "")
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("at capacity session[%d] status = %d, want 200", idx, resp.StatusCode)
+		}
+	}
+	// Minting session 33 evicts session 0 while retaining session 1..32.
+	bNew, cNew := authEmbeddedTab(t, evictSrv, host)
+	sessions = append(sessions, sessionPair{bearer: bNew, csrf: cNew})
+
+	respEvicted := doEmbeddedReq(evictSrv, http.MethodGet, host, "/api/pens", map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Authorization":  "Bearer " + sessions[0].bearer,
+		csrfHeaderName:   sessions[0].csrf,
+	}, "")
+	assertEmbeddedSecurityHeaders(t, respEvicted, "evicted session")
+	respEvicted.Body.Close()
+	if respEvicted.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("evicted session[0] status = %d, want 401", respEvicted.StatusCode)
+	}
+	for _, idx := range []int{1, maxEmbeddedSessions} {
+		resp := doEmbeddedReq(evictSrv, http.MethodGet, host, "/api/pens", map[string]string{
+			"Sec-Fetch-Site": "same-origin",
+			"Authorization":  "Bearer " + sessions[idx].bearer,
+			csrfHeaderName:   sessions[idx].csrf,
+		}, "")
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("retained session[%d] status = %d, want 200", idx, resp.StatusCode)
+		}
+	}
+
+	// Close() clears all embedded sessions and blocks new auth minting idempotently.
+	if err := evictSrv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := evictSrv.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	respAfterClose := doEmbeddedReq(evictSrv, http.MethodGet, host, "/api/pens", map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Authorization":  "Bearer " + bNew,
+		csrfHeaderName:   cNew,
+	}, "")
+	respAfterClose.Body.Close()
+	if respAfterClose.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("session after Close status = %d, want 401", respAfterClose.StatusCode)
+	}
+	respAuthAfterClose := doEmbeddedReq(evictSrv, http.MethodPost, host, "/api/auth", map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Origin":         origin,
+		"Content-Type":   "application/json",
+	}, "{}")
+	respAuthAfterClose.Body.Close()
+	if respAuthAfterClose.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("POST /api/auth after Close status = %d, want 503", respAuthAfterClose.StatusCode)
+	}
+}
+
+func TestEmbeddedHTTPSRequireAPIMethodsAndOrigins(t *testing.T) {
+	cfgBase := t.TempDir()
+	zone := "alpha.pens.example.test"
+	writeTestPenConfig(t, cfgBase, zone, "127.0.0.1:17402")
+	host := "my.alice." + zone
+	origin := "https://" + host
+
+	srv, err := NewServer(ServerOptions{
+		Mode:          ModeEmbeddedHTTPS,
+		AllowedHostFn: func() string { return host },
+		ConfigBase:    cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			return json.Unmarshal([]byte(`{"token":"alpha/test.tok","pen_zone":"`+zone+`","expires_at":1893456000}`), out)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	bearer, csrf := authEmbeddedTab(t, srv, host)
+
+	// POST mutation on /api/pens/{zone}/connect-code requires Sec-Fetch-Site + exact https:// Origin + Bearer + CSRF.
+	mutPath := "/api/pens/" + zone + "/connect-code"
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		want    int
+	}{
+		{
+			name: "POST missing Sec-Fetch-Site",
+			headers: map[string]string{
+				"Origin":        origin,
+				"Authorization": "Bearer " + bearer,
+				csrfHeaderName:  csrf,
+			},
+			want: http.StatusForbidden,
+		},
+		{
+			name: "POST missing Origin",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Authorization":  "Bearer " + bearer,
+				csrfHeaderName:   csrf,
+			},
+			want: http.StatusForbidden,
+		},
+		{
+			name: "POST wrong Origin scheme",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         "http://" + host,
+				"Authorization":  "Bearer " + bearer,
+				csrfHeaderName:   csrf,
+			},
+			want: http.StatusForbidden,
+		},
+		{
+			name: "POST valid",
+			headers: map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         origin,
+				"Content-Type":   "application/json",
+				"Authorization":  "Bearer " + bearer,
+				csrfHeaderName:   csrf,
+			},
+			want: http.StatusOK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doEmbeddedReq(srv, http.MethodPost, host, mutPath, tc.headers, "{}")
+			assertEmbeddedSecurityHeaders(t, resp, tc.name)
+			resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Fatalf("%s: status = %d, want %d", tc.name, resp.StatusCode, tc.want)
+			}
+		})
+	}
+
+	// Verify requireAPI directly enforces Sec-Fetch-Site + exact Origin on PATCH and DELETE too.
+	wrapped := srv.wrapSecurity(srv.requireAPI(false, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+	for _, method := range []string{http.MethodPatch, http.MethodDelete} {
+		// Missing Origin rejected.
+		req := httptest.NewRequest(method, "https://placeholder/api/test", nil)
+		req.Host = host
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set(csrfHeaderName, csrf)
+		rec := httptest.NewRecorder()
+		wrapped.ServeHTTP(rec, req)
+		assertEmbeddedSecurityHeaders(t, rec.Result(), method+" missing Origin")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s missing Origin status = %d, want 403", method, rec.Code)
+		}
+
+		// Valid Origin + Sec-Fetch-Site + Bearer + CSRF succeeds.
+		req2 := httptest.NewRequest(method, "https://placeholder/api/test", nil)
+		req2.Host = host
+		req2.Header.Set("Sec-Fetch-Site", "same-origin")
+		req2.Header.Set("Origin", origin)
+		req2.Header.Set("Authorization", "Bearer "+bearer)
+		req2.Header.Set(csrfHeaderName, csrf)
+		rec2 := httptest.NewRecorder()
+		wrapped.ServeHTTP(rec2, req2)
+		assertEmbeddedSecurityHeaders(t, rec2.Result(), method+" valid")
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("%s valid status = %d, want 200", method, rec2.Code)
+		}
+	}
+}
+
+func TestEmbeddedHTTPSSessionTTL(t *testing.T) {
+	cfgBase := t.TempDir()
+	zone := "ttl.pens.example.test"
+	writeTestPenConfig(t, cfgBase, zone, "127.0.0.1:17403")
+	host := "my.alice." + zone
+
+	curNow := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	srv, err := NewServer(ServerOptions{
+		Mode:          ModeEmbeddedHTTPS,
+		AllowedHostFn: func() string { return host },
+		ConfigBase:    cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			return fmt.Errorf("offline")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+	srv.nowFn = func() time.Time { return curNow }
+
+	bearer, csrf := authEmbeddedTab(t, srv, host)
+
+	// Valid just before embeddedSessionTTL expires.
+	curNow = curNow.Add(embeddedSessionTTL - time.Second)
+	respOK := doEmbeddedReq(srv, http.MethodGet, host, "/api/pens", map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Authorization":  "Bearer " + bearer,
+		csrfHeaderName:   csrf,
+	}, "")
+	respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("session before TTL status = %d, want 200", respOK.StatusCode)
+	}
+
+	// Expired past embeddedSessionTTL MUST return 401 and allow fresh re-auth.
+	curNow = curNow.Add(2 * time.Second)
+	respExpired := doEmbeddedReq(srv, http.MethodGet, host, "/api/pens", map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Authorization":  "Bearer " + bearer,
+		csrfHeaderName:   csrf,
+	}, "")
+	respExpired.Body.Close()
+	if respExpired.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired embedded session status = %d, want 401", respExpired.StatusCode)
+	}
+
+	bearer2, csrf2 := authEmbeddedTab(t, srv, host)
+	respRenewed := doEmbeddedReq(srv, http.MethodGet, host, "/api/pens", map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Authorization":  "Bearer " + bearer2,
+		csrfHeaderName:   csrf2,
+	}, "")
+	respRenewed.Body.Close()
+	if respRenewed.StatusCode != http.StatusOK {
+		t.Fatalf("renewed embedded session status = %d, want 200", respRenewed.StatusCode)
+	}
+}

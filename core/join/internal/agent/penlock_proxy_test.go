@@ -1128,3 +1128,91 @@ func TestBootstrapCoreDialWhileGatePendingAndRebindRaceSF1N1(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestResolveLockedTargetOnDemandSyncAdmitsNewSiteAndSkipsRevoked(t *testing.T) {
+	t.Parallel()
+	const zone = "bobo.hogman"
+	corePub := mustAgentNodePub32(t, key.NewNode().Public())
+	appPub := mustAgentNodePub32(t, key.NewNode().Public())
+
+	var (
+		mu        sync.Mutex
+		siteReady bool
+		syncCalls atomic.Int32
+	)
+	now := time.Unix(1_760_000_000, 0)
+	cfg := &state.AgentConfig{Zone: zone, DNSServer: "100.64.0.1"}
+	a := New(cfg, nil)
+	a.Now = func() time.Time { return now }
+	a.DialMesh = func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("unused") }
+	a.PeerIPByNodeKey = func(_ context.Context, pub [penlock.PubKeySize]byte) (netip.Addr, error) {
+		if pub == appPub {
+			return netip.MustParseAddr("100.64.0.22"), nil
+		}
+		return netip.Addr{}, errors.New("unknown")
+	}
+	a.PenLock = &stubSiteResolver{
+		locked:  true,
+		corePub: corePub,
+		fn: func(fqdn string, _ int64) (verify.SiteResolution, error) {
+			if fqdn == "revoked."+zone {
+				return verify.SiteResolution{}, verify.ErrRevoked
+			}
+			mu.Lock()
+			ready := siteReady
+			mu.Unlock()
+			if fqdn == "fresh."+zone && ready {
+				return verify.SiteResolution{FQDN: fqdn, NodePubKey: appPub}, nil
+			}
+			return verify.SiteResolution{}, verify.ErrSiteNotFound
+		},
+	}
+	a.SyncPenLock = func(context.Context) error {
+		syncCalls.Add(1)
+		mu.Lock()
+		siteReady = true
+		mu.Unlock()
+		return nil
+	}
+
+	// 1. Revoked site MUST NOT trigger on-demand sync.
+	if _, _, err := a.resolveLockedTarget(context.Background(), "revoked."+zone); !errors.Is(err, verify.ErrRevoked) {
+		t.Fatalf("revoked site err=%v, want ErrRevoked", err)
+	}
+	if syncCalls.Load() != 0 {
+		t.Fatalf("revoked site triggered %d syncs, want 0", syncCalls.Load())
+	}
+
+	// 2. Newly shared site (ErrSiteNotFound) triggers 1 on-demand sync and resolves immediately.
+	pub, ip, err := a.resolveLockedTarget(context.Background(), "fresh."+zone)
+	if err != nil || pub != appPub || ip != netip.MustParseAddr("100.64.0.22") {
+		t.Fatalf("fresh site after on-demand sync = (%x, %v, %v), want (%x, 100.64.0.22, nil)", pub, ip, err, appPub)
+	}
+	if syncCalls.Load() != 1 {
+		t.Fatalf("syncCalls = %d, want 1", syncCalls.Load())
+	}
+
+	// 3. Another missing site within cooldown MUST NOT trigger another sync.
+	if _, _, err := a.resolveLockedTarget(context.Background(), "missing."+zone); !errors.Is(err, verify.ErrSiteNotFound) {
+		t.Fatalf("missing site err=%v, want ErrSiteNotFound", err)
+	}
+	if syncCalls.Load() != 1 {
+		t.Fatalf("cooldown violated: syncCalls = %d, want 1", syncCalls.Load())
+	}
+
+	// 4. controlSyncHTTPClient MUST strictly refuse any host other than home.<zone>:443.
+	ctrlHC, err := a.controlSyncHTTPClient()
+	if err != nil {
+		t.Fatalf("controlSyncHTTPClient: %v", err)
+	}
+	tr, ok := ctrlHC.Transport.(*http.Transport)
+	if !ok || tr.DialContext == nil {
+		t.Fatalf("controlSyncHTTPClient missing Transport.DialContext")
+	}
+	if _, derr := tr.DialContext(context.Background(), "tcp", "other."+zone+":443"); !errors.Is(derr, errLockedPolicyDenied) {
+		t.Fatalf("controlSyncHTTPClient dial non-home err=%v, want errLockedPolicyDenied", derr)
+	}
+	if _, derr := tr.DialContext(context.Background(), "tcp", "home."+zone+":80"); !errors.Is(derr, errLockedPolicyDenied) {
+		t.Fatalf("controlSyncHTTPClient dial port 80 err=%v, want errLockedPolicyDenied", derr)
+	}
+}

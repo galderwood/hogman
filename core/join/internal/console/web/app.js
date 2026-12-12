@@ -652,6 +652,30 @@
       : "Lowercase letters, digits, and dashes.";
   }
 
+  const RESERVED_SHARE_NAMES = new Set([
+    "home", "www", "mail", "api", "admin", "auth", "login", "gate", "pen", "pens", "hogman", "ns1", "ns2", "dns", "derp", "relay", "console", "status",
+  ]);
+
+  function defaultFolderShareName(folderPath) {
+    const trimmed = String(folderPath || "").trim().replace(/[\\/]+$/, "");
+    if (!trimmed || /^[a-zA-Z]:$/.test(trimmed)) {
+      return "files";
+    }
+    const parts = trimmed.split(/[\\/]+/);
+    const last = parts[parts.length - 1] || "";
+    if (!last || /^[a-zA-Z]:$/.test(last)) {
+      return "files";
+    }
+    let slug = last.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+    if (slug.length > 63) {
+      slug = slug.slice(0, 63).replace(/-+$/g, "");
+    }
+    if (!slug || RESERVED_SHARE_NAMES.has(slug)) {
+      return "files";
+    }
+    return slug;
+  }
+
   function openShareModal(opts) {
     const srv = (opts && opts.server) || null;
     const folder = (opts && opts.folder) || "";
@@ -679,8 +703,7 @@
     } else if (folder) {
       els.shareModalTitle.textContent = "Share a folder to a pen";
       els.shareTarget.value = folder;
-      const base = folder.replace(/\/+$/, "").split("/").pop() || "files";
-      els.shareName.value = base.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "files";
+      els.shareName.value = defaultFolderShareName(folder);
       els.shareLanWarning.hidden = true;
     } else {
       els.shareModalTitle.textContent = "Share a custom port or local URL";
@@ -914,8 +937,7 @@
     if (state.folderOpenFromShare) {
       els.shareTarget.value = picked;
       if (!els.shareName.value) {
-        const base = picked.replace(/\/+$/, "").split("/").pop() || "files";
-        els.shareName.value = base.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "files";
+        els.shareName.value = defaultFolderShareName(picked);
       }
       updateShareModalPreview();
     } else {

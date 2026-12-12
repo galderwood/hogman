@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,6 +20,7 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/bridge"
 	"github.com/galderwood/hogman/core/join/internal/certaudit"
+	"github.com/galderwood/hogman/core/join/internal/dashboard"
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/platform"
@@ -192,13 +195,29 @@ func defaultCLIHandlers() cliHandlers {
 				FromCode:        o.shareCode != "",
 			}, u, ensureBin)
 		},
-		shareList:   func(pen string, asJSON bool) error { return share.List(pen, asJSON, u) },
-		shareStop:   func(name string, o options) error { return share.StopCmd(name, o.pen, o.force, u) },
-		connect:     func(ctx context.Context, o options) error { return defaultConnectRunner(u).run(ctx, o) },
-		uiConsole:   func(ctx context.Context, o options) error { return defaultUIRunner(u).run(ctx, o) },
-		lock:        newDefaultLockService(),
-		bridge:      bridge.RunCommand,
-		agent:       agent.Run,
+		shareList: func(pen string, asJSON bool) error { return share.List(pen, asJSON, u) },
+		shareStop: func(name string, o options) error { return share.StopCmd(name, o.pen, o.force, u) },
+		connect:   func(ctx context.Context, o options) error { return defaultConnectRunner(u).run(ctx, o) },
+		uiConsole: func(ctx context.Context, o options) error { return defaultUIRunner(u).run(ctx, o) },
+		lock:      newDefaultLockService(),
+		bridge:    bridge.RunCommand,
+		agent: func(dir string) error {
+			return agent.RunWithOptions(dir, agent.RunOptions{
+				NewLocalDashboard: func(zone string, dashboardFQDN func() string, logger *slog.Logger) (http.Handler, func() error, error) {
+					srv, err := dashboard.NewServer(dashboard.ServerOptions{
+						Mode:          dashboard.ModeEmbeddedHTTPS,
+						ConfigBase:    filepath.Dir(dir),
+						DefaultPen:    zone,
+						AllowedHostFn: dashboardFQDN,
+						Logger:        logger,
+					})
+					if err != nil {
+						return nil, nil, err
+					}
+					return srv.Handler(), srv.Close, nil
+				},
+			})
+		},
 		agentLogout: agent.Logout,
 		shareRun:    func(dir string) error { return share.RunProcess(dir, u) },
 		hostdRun: func(ctx context.Context, dir string) error {
@@ -369,6 +388,7 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 		newVersionCmd(h),
 		newCompletionCmd(root, h),
 	)
+	root.AddCommand(newTopLevelPenShortcutCmds(h, u)...)
 	root.AddCommand(newInternalServiceCmds(h)...)
 	return root
 }

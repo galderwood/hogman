@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1384,5 +1385,82 @@ func TestShareStopPinsPenLockAndLocalSiteIPC_H4M8(t *testing.T) {
 	)
 	if err == nil || opened {
 		t.Fatalf("corrupt penlock.json on share stop must fail closed without dialing: err=%v opened=%v", err, opened)
+	}
+}
+
+func TestWrapWithPenLockOnDemandSyncAdmitsNewMemberAndSkipsRevoked(t *testing.T) {
+	t.Parallel()
+	fx := newRealVerifierFixture(t)
+	now := time.Unix(fx.now, 0)
+	nowFn := func() time.Time { return now }
+
+	// Remove alice's attestation initially to simulate a newly joined member
+	// connecting before the 5-minute periodic sync fires.
+	var mu sync.Mutex
+	savedAlice := fx.byNode[fx.alicePub]
+	delete(fx.byNode, fx.alicePub)
+
+	var syncCalls atomic.Int32
+	baseVerifier := &stubPenLockVerifier{
+		locked:  true,
+		corePub: fx.corePub,
+		fn: func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+			mu.Lock()
+			raw, ok := fx.byNode[nodePub]
+			mu.Unlock()
+			if !ok {
+				return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
+			}
+			return verify.VerifyShareCaller(fx.snap, fx.rev, raw, nodePub, nowUnix, fx.now-120)
+		},
+	}
+	syncVerifier := WrapPenLockSyncer(baseVerifier, func(context.Context) error {
+		syncCalls.Add(1)
+		mu.Lock()
+		fx.byNode[fx.alicePub] = savedAlice
+		mu.Unlock()
+		return nil
+	})
+
+	h := wrapWithPenLockAndLookup(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "admitted")
+	}), false, syncVerifier, nil, nowFn)
+
+	// 1. Revoked caller MUST NOT trigger OnDemandSync (terminal denial).
+	reqRev := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(WithPinnedPeerNodeKey(context.Background(), fx.revokedPub))
+	reqRev.RemoteAddr = "100.64.0.12:50000"
+	recRev := httptest.NewRecorder()
+	h.ServeHTTP(recRev, reqRev)
+	if recRev.Code != http.StatusForbidden {
+		t.Fatalf("revoked caller status=%d, want 403", recRev.Code)
+	}
+	if syncCalls.Load() != 0 {
+		t.Fatalf("revoked caller triggered %d on-demand syncs, want 0", syncCalls.Load())
+	}
+
+	// 2. Newly joined alice (ErrAttestationNotFound) triggers 1 on-demand sync and is admitted immediately.
+	reqAlice := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(WithPinnedPeerNodeKey(context.Background(), fx.alicePub))
+	reqAlice.RemoteAddr = "100.64.0.10:50000"
+	recAlice := httptest.NewRecorder()
+	h.ServeHTTP(recAlice, reqAlice)
+	if recAlice.Code != http.StatusOK || recAlice.Body.String() != "admitted" {
+		t.Fatalf("new member after on-demand sync: status=%d body=%q, want 200 admitted", recAlice.Code, recAlice.Body.String())
+	}
+	if syncCalls.Load() != 1 {
+		t.Fatalf("syncCalls = %d, want 1", syncCalls.Load())
+	}
+
+	// 3. Unknown caller within 10s cooldown MUST NOT trigger another sync.
+	unknownPub := mustNodePub32(t, key.NewNode().Public())
+	reqUnk := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(WithPinnedPeerNodeKey(context.Background(), unknownPub))
+	reqUnk.RemoteAddr = "100.64.0.99:50000"
+	recUnk := httptest.NewRecorder()
+	h.ServeHTTP(recUnk, reqUnk)
+	if recUnk.Code != http.StatusForbidden {
+		t.Fatalf("unknown caller status=%d, want 403", recUnk.Code)
+	}
+	if syncCalls.Load() != 1 {
+		t.Fatalf("cooldown violated: syncCalls = %d, want 1", syncCalls.Load())
 	}
 }

@@ -125,9 +125,18 @@
       </div>
 
       <details id="manual" class="manual-box">
-        <summary>Rather not pipe a script into <code>sh</code>?</summary>
+        <summary>Download the binary directly or run by hand</summary>
         <div class="manual-body">
-          <p><a href="/start" target="_blank" rel="noopener noreferrer">Read the script</a> first (it's short), or run the same steps by hand:</p>
+          <p>Download <code>hogman</code> directly (handy for VMs or if you'd rather not pipe a script into <code>sh</code>):</p>
+          <div class="dl-row" aria-label="Direct downloads for macOS and Linux">
+            <a class="dl-chip" href="/join/dl/hogman-Darwin-arm64" download="hogman">macOS (Apple Silicon)</a>
+            <a class="dl-chip" href="/join/dl/hogman-Darwin-x86_64" download="hogman">macOS (Intel)</a>
+            <a class="dl-chip" href="/join/dl/hogman-Linux-x86_64" download="hogman">Linux (x64)</a>
+            <a class="dl-chip" href="/join/dl/hogman-Linux-aarch64" download="hogman">Linux (ARM64)</a>
+            <a class="dl-chip dl-chip-muted" href="/join/dl/SHA256SUMS" target="_blank" rel="noopener noreferrer">SHA256SUMS</a>
+          </div>
+          <p class="field-hint">After downloading, run <code>chmod +x hogman</code> and run the <strong>Already have Hogman installed?</strong> command above.</p>
+          <p>Or <a href="/start" target="_blank" rel="noopener noreferrer">read the script</a> first and run the same steps by hand:</p>
           <pre id="cmd-manual"></pre>
         </div>
       </details>
@@ -195,9 +204,16 @@
       </div>
 
       <details id="win-manual" class="manual-box">
-        <summary>Rather not run a fetched PowerShell script?</summary>
+        <summary>Download <code>hogman.exe</code> directly or run by hand</summary>
         <div class="manual-body">
-          <p><a href="/start.ps1" target="_blank" rel="noopener noreferrer">Read the script</a> first (it's short), or run the same steps by hand:</p>
+          <p>Download <code>hogman.exe</code> directly (handy for VMs or if you'd rather not run a fetched script):</p>
+          <div class="dl-row" aria-label="Direct downloads for Windows">
+            <a class="dl-chip" href="/join/dl/hogman-windows-amd64.exe" download="hogman.exe">Windows (x64)</a>
+            <a class="dl-chip" href="/join/dl/hogman-windows-arm64.exe" download="hogman.exe">Windows (ARM64)</a>
+            <a class="dl-chip dl-chip-muted" href="/join/dl/SHA256SUMS" target="_blank" rel="noopener noreferrer">SHA256SUMS</a>
+          </div>
+          <p class="field-hint">Save <code>hogman.exe</code> to your user folder (or copy it into a VM), then run the <strong>Already have Hogman installed?</strong> command above in PowerShell.</p>
+          <p>Or <a href="/start.ps1" target="_blank" rel="noopener noreferrer">read the script</a> first and run the same steps by hand:</p>
           <pre id="win-cmd-manual"></pre>
         </div>
       </details>
@@ -238,8 +254,7 @@
 
     <div class="meta-foot">
       <p class="muted" id="pen-code-device-note" hidden>Already a member adding a second computer for yourself? Use <strong>Add a device</strong> on your pen's home page instead.</p>
-      <p class="muted" id="join-details">The <code>hogman</code> tool <span id="redeem"></span>
-        the pen using your computer's built-in HTTPS trust store and connects you.</p>
+      <p class="muted" id="join-details">When you start a new pen, your first computer automatically creates your owner key and turns on Pen Lock &mdash; everything inside is end-to-end encrypted, and only computers or people you approve can join. The <code>hogman</code> tool <span id="redeem"></span> the pen using your computer's built-in HTTPS trust store and connects you.</p>
       <p class="muted" id="share-details" hidden>The <code>hogman</code> tool verifies the network
         using your computer's built-in HTTPS trust store and publishes only that port or folder on
         <strong class="zone"></strong> over HTTPS. No password is asked, and nothing else on the computer is exposed.</p>

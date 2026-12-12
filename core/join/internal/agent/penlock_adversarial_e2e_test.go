@@ -3314,6 +3314,8 @@ func TestAdversarialSiteNamespaceDNSPoisoningAndTombstoneProxy(t *testing.T) {
 
 	var dnsCalls atomic.Int32
 	var dialCount atomic.Int32
+	var targetDialCount atomic.Int32
+	var controlDialCount atomic.Int32
 	cfg := &state.AgentConfig{Zone: zone, DNSServer: "100.64.0.1"}
 	a := agent.New(cfg, nil)
 	a.Now = nowFn
@@ -3332,6 +3334,11 @@ func TestAdversarialSiteNamespaceDNSPoisoningAndTombstoneProxy(t *testing.T) {
 	}
 	a.DialMesh = func(dctx context.Context, network, addr string) (net.Conn, error) {
 		dialCount.Add(1)
+		if addr == "100.64.0.1:443" {
+			controlDialCount.Add(1)
+		} else {
+			targetDialCount.Add(1)
+		}
 		switch addr {
 		case "100.64.0.1:443":
 			return (&net.Dialer{}).DialContext(dctx, network, homeLn.Addr().String())
@@ -3352,12 +3359,10 @@ func TestAdversarialSiteNamespaceDNSPoisoningAndTombstoneProxy(t *testing.T) {
 	defer proxySrv.Close()
 	proxyURL, _ := url.Parse(proxySrv.URL)
 
-	// 1. Mallory's unauthorized sites (homeassistant.<pen>, app.alice.<pen>), raw IPs,
-	//    and *.nodes.<pen> MUST all be blocked 403 BEFORE dial!
+	// 1a. Raw IPs and *.nodes.<pen> MUST be blocked 403 with ZERO dials of any kind
+	//     (not even an on-demand control sync).
 	beforeDials := dialCount.Load()
 	for _, target := range []string{
-		"homeassistant." + zone + ":443",
-		"app.alice." + zone + ":443",
 		"100.64.0.10:443",
 		"100.64.0.1:443",
 		"ha-box.nodes." + zone + ":443",
@@ -3371,7 +3376,31 @@ func TestAdversarialSiteNamespaceDNSPoisoningAndTombstoneProxy(t *testing.T) {
 		}
 	}
 	if dialCount.Load() != beforeDials {
-		t.Fatalf("refused targets triggered %d upstream dials, want 0", dialCount.Load()-beforeDials)
+		t.Fatalf("raw IP / *.nodes refused targets triggered %d dials, want 0", dialCount.Load()-beforeDials)
+	}
+
+	// 1b. Mallory's unauthorized in-zone sites (homeassistant.<pen>, app.alice.<pen>)
+	//     MUST be blocked 403 with ZERO target dials and at most 1 rate-limited
+	//     control-only Pen Lock sync dial to pinned CoreNodePubKey (100.64.0.1:443).
+	beforeTargetDials := targetDialCount.Load()
+	beforeControlDials := controlDialCount.Load()
+	for _, target := range []string{
+		"homeassistant." + zone + ":443",
+		"app.alice." + zone + ":443",
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodConnect, target, nil)
+		req.Host = target
+		a.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("CONNECT %s: got %d, want 403", target, rec.Code)
+		}
+	}
+	if targetDialCount.Load() != beforeTargetDials {
+		t.Fatalf("refused targets triggered %d upstream target dials, want 0", targetDialCount.Load()-beforeTargetDials)
+	}
+	if gotCtrl := controlDialCount.Load() - beforeControlDials; gotCtrl > 1 {
+		t.Fatalf("unattested in-zone targets triggered %d control sync dials within cooldown, want <= 1", gotCtrl)
 	}
 
 	// 2. Mallory's OWN app.mallory.<pen> succeeds over BOTH HTTP/1.1 and HTTP/2 (h2 inside TLS CONNECT)!

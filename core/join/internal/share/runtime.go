@@ -821,7 +821,15 @@ func ServeWithPenLock(ctx context.Context, dir string, u *ui.UI, ready func(*sta
 		ensureShareSiteAttestation(runCtx, state.StateDir(c.Zone), c, node, hc, penLockMgr, u)
 	}
 
-	h, closeH, err := newHandlerWithPenLock(c, TsnetPeerResolver(node), verifier, newPeerLookup(node), nil)
+	handlerVerifier := verifier
+	if penLockMgr != nil && penLockMgr.IsLocked() {
+		mgrRef := penLockMgr
+		handlerVerifier = WrapPenLockSyncer(verifier, func(sctx context.Context) error {
+			_, serr := mgrRef.SyncFromControl(sctx, hc, c.Zone)
+			return serr
+		})
+	}
+	h, closeH, err := newHandlerWithPenLock(c, TsnetPeerResolver(node), handlerVerifier, newPeerLookup(node), nil)
 	if err != nil {
 		if fresh {
 			UndoFresh(hc, node, dir, c)

@@ -841,13 +841,14 @@ func (r *lockRunner) runConnectCode(ctx context.Context, pen string) error {
 		return errorf("refusing connect-code output: expected a seed-less genesis-pinned server token")
 	}
 
-	r.ui.Say("Pen Lock machine setup code (pen: %s)", orDash(res.PenZone))
+	r.ui.Say("One-time machine setup code for %s", orDash(res.PenZone))
 	if !res.ExpiresAt.IsZero() {
 		r.ui.Say("Expires: %s", res.ExpiresAt.UTC().Format(time.RFC3339))
 	}
-	r.ui.Say("\n%s\n", res.Token)
+	r.ui.Say("\nSetup code (copy this entire line):")
+	r.ui.Say("%s\n", res.Token)
 	r.ui.Say("⚠ Treat this one-time code like a password — anyone with it can enroll a machine onto %s until it expires.", lockPenLabel(res.PenZone))
-	r.ui.Say("On the machine you want to connect, run '%s connect' and paste this code at the hidden prompt (or pipe via '%s connect --link-stdin').", cliBinaryName(), cliBinaryName())
+	r.ui.Say("Next — on the machine you want to connect, run '%s connect' and paste this code when asked (input stays hidden).", cliBinaryName())
 	r.ui.Say("Never pass setup codes as command-line arguments.")
 	return nil
 }
@@ -2001,4 +2002,71 @@ func newLockCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 		reviveC,
 	)
 	return lockC
+}
+
+// newTopLevelPenShortcutCmds exposes plain-English top-level shortcuts for the
+// everyday owner actions (`connect-code`, `approve`, `approve-site`, `invite`)
+// so normal users don't have to remember the `lock` subcommand prefix.
+func newTopLevelPenShortcutCmds(h cliHandlers, u *ui.UI) []*cobra.Command {
+	r := newLockRunner(u, h.lock)
+
+	var ccPen string
+	connectCodeC := &cobra.Command{
+		Use:   "connect-code",
+		Short: "Create a one-time setup code to connect another computer or server",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runConnectCode(cmdContext(cmd), ccPen)
+		},
+	}
+	connectCodeC.Flags().StringVar(&ccPen, "pen", "", "which pen to use (short name or full zone; or set HOGMAN_PEN)")
+
+	var (
+		appPen    string
+		appSAS    string
+		appMember string
+	)
+	approveC := &cobra.Command{
+		Use:   "approve <device-or-nodekey>",
+		Short: "Approve a computer or server joining your pen",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runApprove(cmdContext(cmd), appPen, args[0], appSAS, appMember)
+		},
+	}
+	approveC.Flags().StringVar(&appPen, "pen", "", "which pen to use (short name or full zone; or set HOGMAN_PEN)")
+	approveC.Flags().StringVar(&appSAS, "sas", "", "6-digit verification code shown on the joining machine (e.g. 123-456)")
+	approveC.Flags().StringVar(&appMember, "member", "", "expected owning member handle when approving non-interactively")
+
+	var (
+		appSitePen string
+		appSiteSAS string
+	)
+	approveSiteC := &cobra.Command{
+		Use:   "approve-site <fqdn> <device-or-nodekey>",
+		Short: "Approve a site or control panel hosted by a connected machine",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runApproveSite(cmdContext(cmd), appSitePen, args[0], args[1], appSiteSAS)
+		},
+	}
+	approveSiteC.Flags().StringVar(&appSitePen, "pen", "", "which pen to use (short name or full zone; or set HOGMAN_PEN)")
+	approveSiteC.Flags().StringVar(&appSiteSAS, "sas", "", "6-digit site verification code shown on the connected machine (e.g. 123-456)")
+
+	var (
+		invPen  string
+		invRole string
+	)
+	inviteC := &cobra.Command{
+		Use:   "invite <handle>",
+		Short: "Create a private invite code for someone to join your pen",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runInvite(cmdContext(cmd), invPen, args[0], invRole)
+		},
+	}
+	inviteC.Flags().StringVar(&invPen, "pen", "", "which pen to use (short name or full zone; or set HOGMAN_PEN)")
+	inviteC.Flags().StringVar(&invRole, "role", penlock.RoleMember, "role for invited member: member or admin")
+
+	return []*cobra.Command{connectCodeC, approveC, approveSiteC, inviteC}
 }

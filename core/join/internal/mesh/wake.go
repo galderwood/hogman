@@ -6,9 +6,12 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"tailscale.com/health"
 	"tailscale.com/net/netns"
@@ -470,7 +473,7 @@ func formatLifecycleLogMessage(msg string) (string, bool) {
 	case strings.Contains(msg, "map response long-poll timed out"):
 		return msg, true
 	case strings.Contains(msg, "TKA sync error:"):
-		return msg, true
+		return sanitizeTKASyncError(msg), true
 	case strings.Contains(msg, "LinkChange: all links down"):
 		// Omit raw interfaces.State so local host IPs are not written to logs.
 		return "all network links down", true
@@ -482,6 +485,42 @@ func formatLifecycleLogMessage(msg string) (string, bool) {
 	}
 }
 
+var (
+	tkaStatusBodyRE = regexp.MustCompile(`(request returned \(\d{3}\)):.*$`)
+	tkaRawURLRE     = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	tkaSecretTokRE  = regexp.MustCompile(`(?i)\b(?:hskey-|hmp_|hmo_|tskey-|bearer\s+)\S+`)
+)
+
+// sanitizeTKASyncError preserves the upstream TKA sync stage, HTTP status code,
+// and transport error class while stripping untrusted HTTP response bodies,
+// URL credentials/query/fragment components, and token-like substrings.
+func sanitizeTKASyncError(msg string) string {
+	idx := strings.Index(msg, "TKA sync error:")
+	if idx >= 0 {
+		msg = msg[idx:]
+	}
+	msg = tkaStatusBodyRE.ReplaceAllString(msg, "$1")
+	msg = tkaRawURLRE.ReplaceAllStringFunc(msg, func(raw string) string {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return "<redacted-url>"
+		}
+		u.User = nil
+		u.RawQuery = ""
+		u.ForceQuery = false
+		u.Fragment = ""
+		u.RawFragment = ""
+		return u.String()
+	})
+	msg = tkaSecretTokRE.ReplaceAllString(msg, "<redacted>")
+	msg = sanitizeLogLine(msg)
+	const maxRunes = 160
+	if runes := []rune(msg); len(runes) > maxRunes {
+		msg = string(runes[:maxRunes]) + "..."
+	}
+	return msg
+}
+
 func sanitizeLogLine(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -490,7 +529,7 @@ func sanitizeLogLine(s string) string {
 			b.WriteByte(' ')
 			continue
 		}
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			continue
 		}
 		b.WriteRune(r)

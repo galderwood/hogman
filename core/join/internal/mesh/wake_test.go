@@ -208,7 +208,8 @@ func TestLifecycleLogFilterCuratesAndDedupes(t *testing.T) {
 	logf("magicsock: closing connection to derp-%d (%s), age %s", 900, "rebind-ping-fail", "2m5s") // duplicate within 5s suppressed
 	logf("magicsock: derp-%d connected; connGen=%d", 900, 2)
 	logf("map response long-poll timed out!\x1b[31m")
-	logf("[v1] TKA sync error: fetching bootstrap: request returned (503): busy\n")
+	logf("[v1] TKA sync error: fetching bootstrap: request returned (503): service busy hskey-secret123\n")
+	logf("[v1] TKA sync error: fetching bootstrap: resp: Get \"https://user:pass@pen.gate.example.test/machine/tka/bootstrap?tok=secret#k=abc\": i/o timeout\u202e")
 	logf("LinkChange: major, rebinding. New state: interfaces.State{defaultRoute=en0 ifs={en0:[192.168.1.42/24]}}")
 	logf("LinkChange: all links down; interfaces.State{ifs={en0:[192.168.1.42/24]}}")
 
@@ -228,8 +229,16 @@ func TestLifecycleLogFilterCuratesAndDedupes(t *testing.T) {
 	if !strings.Contains(out, "map response long-poll timed out!") || strings.Contains(out, "\x1b") {
 		t.Fatalf("missing or unsanitized map timeout log:\n%s", out)
 	}
-	if !strings.Contains(out, "TKA sync error: fetching bootstrap: request returned (503): busy") {
-		t.Fatalf("missing TKA sync error lifecycle log:\n%s", out)
+	if !strings.Contains(out, "TKA sync error: fetching bootstrap: request returned (503)") {
+		t.Fatalf("missing sanitized TKA sync status error log:\n%s", out)
+	}
+	if !strings.Contains(out, `TKA sync error: fetching bootstrap: resp: Get \"https://pen.gate.example.test/machine/tka/bootstrap\": i/o timeout`) {
+		t.Fatalf("missing URL-sanitized TKA sync transport error log:\n%s", out)
+	}
+	for _, leaked := range []string{"hskey-secret123", "service busy", "user:pass", "tok=secret", "#k=abc", "\u202e"} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("TKA sync error log leaked sensitive/control data %q:\n%s", leaked, out)
+		}
 	}
 	if !strings.Contains(out, "major network link change detected (rebinding)") || !strings.Contains(out, "all network links down") {
 		t.Fatalf("missing sanitized LinkChange events:\n%s", out)

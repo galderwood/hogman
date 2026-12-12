@@ -67,7 +67,7 @@ func TestRedeemWithHandleFriendlyInvalidTokenCopy(t *testing.T) {
 			name:      "device_setup_d_hint",
 			link:      &link.Link{Host: host, InviteToken: "hmo_aaaabbbbcccc", CodeHint: "d", ShortCode: "aaaa-bbbb-cccc"},
 			body:      `{"code":"invalid_token","error":"This link or code isn't valid. It may have expired, already been used, or been closed. Ask whoever sent it for a fresh one."}`,
-			wantExact: "This device setup code isn't valid. It may have expired, already been used, or been cancelled. Open your pen's home page under Devices to create a fresh one.",
+			wantExact: "This device setup code isn't valid. It may have expired, already been used, or been cancelled. Open your dashboard under Devices to create a fresh one.",
 		},
 		{
 			name:      "bare_short_code_immediate_fail",

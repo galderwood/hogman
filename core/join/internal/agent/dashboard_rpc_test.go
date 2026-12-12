@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/uuid"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tsnet"
 	"tailscale.com/types/key"
 
 	"github.com/galderwood/hogman/core/join/internal/penlock"
@@ -149,7 +150,15 @@ func TestDashboardIPCAuthAndRouting(t *testing.T) {
 	ipcHandler := a.PenLockIPCHandler()
 
 	// 1. Browser proxy listener MUST NOT expose /pen-lock/dashboard/* (returns 404).
-	for _, p := range []string{"/pen-lock/dashboard/overview", "/pen-lock/dashboard/approve-machine", "/pen-lock/dashboard/machine/share"} {
+	for _, p := range []string{
+		"/pen-lock/dashboard/overview",
+		"/pen-lock/dashboard/approve-machine",
+		"/pen-lock/dashboard/machine/share",
+		"/pen-lock/dashboard/add-device",
+		"/pen-lock/dashboard/billing/renew",
+		"/pen-lock/dashboard/pen/delete",
+		"/pen-lock/dashboard/audit",
+	} {
 		req := httptest.NewRequest(http.MethodGet, p, nil)
 		req.Host = cfg.ProxyAddr
 		rec := httptest.NewRecorder()
@@ -256,6 +265,42 @@ func TestDashboardIPCAuthAndRouting(t *testing.T) {
 			cErr.ConfirmToken != "confirm:6379" ||
 			cErr.Reason != "redis" {
 			t.Fatalf("CallPenLockRPC 409 error = (%T) %+v, want *PenLockRPCError{409, dangerous_target, confirm:6379, redis}", err, err)
+		}
+	}
+
+	// 8. Authenticated IPC dispatch reaches all 4 new /pen-lock/dashboard/* routes in penlock_rpc.go
+	//    (method enforcement & strict JSON decoding prove they do not hit 404).
+	a.Node = &tsnet.Server{}
+	sendSignedIPC := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		n, _ := state.GenerateHexToken(16)
+		raw := []byte(body)
+		p := computePenLockIPCClientProof(tok, n, zone, method, path, raw)
+		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		req.Header.Set("X-Hogman-Challenge", n)
+		req.Header.Set("X-Hogman-Client-Proof", p)
+		rec := httptest.NewRecorder()
+		ipcHandler.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+		want   int
+	}{
+		{http.MethodPost, "/pen-lock/dashboard/audit", `{}`, http.StatusMethodNotAllowed},
+		{http.MethodGet, "/pen-lock/dashboard/add-device", ``, http.StatusMethodNotAllowed},
+		{http.MethodGet, "/pen-lock/dashboard/billing/renew", ``, http.StatusMethodNotAllowed},
+		{http.MethodGet, "/pen-lock/dashboard/pen/delete", ``, http.StatusMethodNotAllowed},
+		{http.MethodPost, "/pen-lock/dashboard/add-device", `{"handle":"bob"}`, http.StatusBadRequest},
+		{http.MethodPost, "/pen-lock/dashboard/billing/renew", `{"extra":true}`, http.StatusBadRequest},
+		{http.MethodPost, "/pen-lock/dashboard/pen/delete", `{"confirm":"demo","extra":1}`, http.StatusBadRequest},
+		{http.MethodGet, "/pen-lock/dashboard/nonexistent", ``, http.StatusNotFound},
+	} {
+		rec := sendSignedIPC(tc.method, tc.path, tc.body)
+		if rec.Code != tc.want {
+			t.Fatalf("IPC %s %s body=%s: status=%d (%s), want %d", tc.method, tc.path, tc.body, rec.Code, rec.Body.String(), tc.want)
 		}
 	}
 }
@@ -2090,5 +2135,489 @@ func TestDashboardNoSilentRebindAndFailClosedBinding(t *testing.T) {
 		FQDN:        freshFQDN,
 	}); rerr == nil || (status != http.StatusConflict && status != http.StatusForbidden) {
 		t.Fatalf("stop-share with revlog gap: status=%d err=%+v, want 403/409", status, rerr)
+	}
+}
+
+func TestDashboardOverview_BillingOwnersAndPenDelete(t *testing.T) {
+	t.Parallel()
+	zone := "billing.pens.example.test"
+	now := int64(1_760_000_000)
+
+	t.Run("owner_grace_with_owners_and_pen_delete", func(t *testing.T) {
+		a, tlPriv, _, _, _, _, _ := newLockedOwnerAgentFixture(t, zone, now)
+		lc := newInitTestTKAClient(tlPriv)
+		lc.enabled = true
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/api/me":
+				return jsonResp(http.StatusOK, `{
+					"member":{"id":1,"handle":"alice","role":"owner","status":"active"},
+					"this_device":{"id":1,"kind":"personal","name":"alice-laptop"},
+					"is_admin":true,"is_owner":true,"owners":1,
+					"billing":{
+						"plan":"personal",
+						"state":"grace",
+						"paid_until":"2026-11-10T00:00:00Z",
+						"grace_until":"2026-12-10T00:00:00Z",
+						"can_renew":true
+					},
+					"pen_delete":{
+						"can_delete":true,
+						"pen":"bobo",
+						"has_subscription":true,
+						"member_count":3,
+						"device_count":5,
+						"other_owners":["carol"]
+					}
+				}`), nil
+			case "/api/directory", "/api/admin/devices", "/api/admin/members":
+				return jsonResp(http.StatusOK, `[]`), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+
+		out, status, err := a.executeDashboardOverview(context.Background(), lc, nil, hc)
+		if err != nil || status != http.StatusOK {
+			t.Fatalf("overview: status=%d err=%v", status, err)
+		}
+		if out.Me.BillingState != "grace" || out.Me.Owners != 1 {
+			t.Fatalf("unexpected billing_state/owners: %+v", out.Me)
+		}
+		if out.Me.Billing == nil ||
+			out.Me.Billing.Plan != "personal" ||
+			out.Me.Billing.State != "grace" ||
+			out.Me.Billing.PaidUntil != "2026-11-10T00:00:00Z" ||
+			out.Me.Billing.GraceUntil != "2026-12-10T00:00:00Z" ||
+			!out.Me.Billing.CanRenew {
+			t.Fatalf("unexpected billing DTO: %+v", out.Me.Billing)
+		}
+		if out.Me.PenDelete == nil ||
+			!out.Me.PenDelete.CanDelete ||
+			out.Me.PenDelete.Pen != "bobo" ||
+			!out.Me.PenDelete.HasSubscription ||
+			out.Me.PenDelete.MemberCount != 3 ||
+			out.Me.PenDelete.DeviceCount != 5 ||
+			len(out.Me.PenDelete.OtherOwners) != 1 || out.Me.PenDelete.OtherOwners[0] != "carol" {
+			t.Fatalf("unexpected pen_delete DTO: %+v", out.Me.PenDelete)
+		}
+	})
+
+	t.Run("non_admin_hides_owners_can_renew_and_pen_delete", func(t *testing.T) {
+		dir := t.TempDir()
+		mgr, err := penlockrt.NewManager(dir, func() time.Time { return time.Unix(now, 0) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := New(&state.AgentConfig{Zone: zone}, nil)
+		a.Dir = dir
+		a.PenLockMgr = mgr
+		a.Now = func() time.Time { return time.Unix(now, 0) }
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/api/me":
+				return jsonResp(http.StatusOK, `{
+					"member":{"id":2,"handle":"bob","role":"member","status":"active"},
+					"is_admin":false,"is_owner":false,"owners":2,
+					"billing":{"plan":"work","state":"grace","grace_until":"2026-12-10T00:00:00Z","can_renew":true},
+					"pen_delete":{"can_delete":true,"pen":"bobo","member_count":2,"device_count":2}
+				}`), nil
+			case "/api/directory":
+				return jsonResp(http.StatusOK, `[]`), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+		out, status, err := a.executeDashboardOverview(context.Background(), nil, nil, hc)
+		if err != nil || status != http.StatusOK {
+			t.Fatalf("overview: status=%d err=%v", status, err)
+		}
+		if out.Me.Owners != 0 || out.Me.PenDelete != nil {
+			t.Fatalf("non-admin must not expose owners or pen_delete: %+v", out.Me)
+		}
+		if out.Me.Billing == nil || out.Me.Billing.CanRenew || out.Me.Billing.State != "grace" || out.Me.Billing.Plan != "work" {
+			t.Fatalf("non-admin billing DTO mismatch: %+v", out.Me.Billing)
+		}
+	})
+
+	t.Run("renew_only_gracefully_surfaces_billing_and_skips_403_fanout", func(t *testing.T) {
+		dir := t.TempDir()
+		mgr, err := penlockrt.NewManager(dir, func() time.Time { return time.Unix(now, 0) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := New(&state.AgentConfig{Zone: zone}, nil)
+		a.Dir = dir
+		a.PenLockMgr = mgr
+		a.Now = func() time.Time { return time.Unix(now, 0) }
+		var nonMeCalls atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/api/me":
+				return jsonResp(http.StatusOK, `{
+					"member":{"id":1,"handle":"alice","role":"owner","status":"active"},
+					"is_admin":true,"is_owner":true,"owners":1,
+					"billing":{"state":"renew_only","wake_until":"2026-12-12T16:15:00Z","can_renew":true},
+					"pen_delete":{"can_delete":true,"pen":"invalid pen with space"}
+				}`), nil
+			default:
+				nonMeCalls.Add(1)
+				return jsonResp(http.StatusForbidden, `{"error":"pen is temporarily awake for renewal only"}`), nil
+			}
+		})}
+		out, status, err := a.executeDashboardOverview(context.Background(), nil, nil, hc)
+		if err != nil || status != http.StatusOK {
+			t.Fatalf("renew_only overview: status=%d err=%v", status, err)
+		}
+		if nonMeCalls.Load() != 0 {
+			t.Fatalf("renew_only overview made %d unexpected non-/api/me calls, want 0", nonMeCalls.Load())
+		}
+		if len(out.Pen.Warnings) != 0 {
+			t.Fatalf("renew_only overview produced noisy warnings: %+v", out.Pen.Warnings)
+		}
+		if out.Me.Billing == nil || out.Me.Billing.State != "renew_only" || out.Me.Billing.WakeUntil != "2026-12-12T16:15:00Z" || !out.Me.Billing.CanRenew {
+			t.Fatalf("unexpected renew_only billing DTO: %+v", out.Me.Billing)
+		}
+		if out.Me.PenDelete != nil {
+			t.Fatalf("malformed pen_delete.pen must be omitted fail-closed, got %+v", out.Me.PenDelete)
+		}
+	})
+}
+
+func TestDashboardAddDevice(t *testing.T) {
+	t.Parallel()
+	zone := "adddev.pens.example.test"
+	a := New(&state.AgentConfig{Zone: zone, LoginServer: "https://demo.gate.example.test"}, nil)
+
+	// 1. Happy path: sends POST /api/devices with strictly {"kind":"personal"} (no handle override).
+	var gotMethod, gotPath string
+	var gotBody map[string]any
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		return jsonResp(http.StatusCreated, `{
+			"id":7,
+			"code":"k7m4-p9x2-q3w8",
+			"short_join":"demo/k7m4-p9x2-q3w8",
+			"join_link":"https://demo.gate.example.test/join#d=k7m4-p9x2-q3w8",
+			"expires_at":1760003600
+		}`), nil
+	})}
+	resp, status, err := a.executeDashboardAddDevice(context.Background(), hc)
+	if err != nil || status != http.StatusOK || resp == nil {
+		t.Fatalf("add-device happy path: status=%d err=%v", status, err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/api/devices" {
+		t.Fatalf("upstream request = %s %s, want POST /api/devices", gotMethod, gotPath)
+	}
+	if len(gotBody) != 1 || gotBody["kind"] != "personal" {
+		t.Fatalf("upstream body = %+v, want strictly {kind: personal}", gotBody)
+	}
+	if !resp.OK || resp.JoinLink != "https://demo.gate.example.test/join#d=k7m4-p9x2-q3w8" ||
+		resp.ShortJoin != "demo/k7m4-p9x2-q3w8" || resp.Code != "k7m4-p9x2-q3w8" ||
+		resp.ExpiresAt != 1760003600 || resp.ValidUntil != "2025-10-09T09:53:20Z" {
+		t.Fatalf("unexpected add-device response: %+v", resp)
+	}
+
+	// 2. Security: invalid, non-HTTPS, javascript:, userinfo, whitespace/control, IP, or empty join_link MUST fail closed 502!
+	badLinks := []string{
+		"",
+		"http://demo.gate.example.test/join#d=abc",
+		"javascript:alert(1)",
+		"data:text/html,<script>alert(1)</script>",
+		"https://user:pass@demo.gate.example.test/join#d=abc",
+		"https://user@demo.gate.example.test/join#d=abc",
+		"https://demo.gate.example.test/join#d=abc def",
+		"https://demo.gate.example.test/join#d=abc\n",
+		"https://0x7f.0.0.1/join#d=abc",
+		"https://0177.0.0.1/join#d=abc",
+		"https://127.1/join#d=abc",
+		"https:demo.gate.example.test/join#d=abc",
+		"https:\\\\demo.gate.example.test/join#d=abc",
+		"https://@demo.gate.example.test/join#d=abc",
+		"https://evil.example.test/join#d=abc",
+		"https://demo.gate.example.test/phish#d=abc",
+		"https://demo.gate.example.test/join\x00",
+		"https://127.0.0.1/join#d=abc",
+		"https://localhost/join#d=abc",
+		"https:demo.gate.example.test/join",
+		" https://demo.gate.example.test/join#d=abc",
+	}
+	for _, bad := range badLinks {
+		raw, _ := json.Marshal(map[string]any{"join_link": bad, "code": "abc"})
+		badHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return jsonResp(http.StatusCreated, string(raw)), nil
+		})}
+		if out, st, err := a.executeDashboardAddDevice(context.Background(), badHC); err == nil || st != http.StatusBadGateway || out != nil {
+			t.Fatalf("bad join_link %q: out=%+v st=%d err=%v, want nil & 502", bad, out, st, err)
+		}
+	}
+
+	// 3. Upstream errors propagate cleanly without leaking raw HTML internals.
+	for _, tc := range []struct {
+		name       string
+		resp       *http.Response
+		wantStatus int
+		forbidSub  string
+	}{
+		{"upstream_403", jsonResp(http.StatusForbidden, `{"error":"forbidden"}`), http.StatusForbidden, ""},
+		{"upstream_400", jsonResp(http.StatusBadRequest, `{"error":"device cap reached"}`), http.StatusBadRequest, ""},
+		{
+			"upstream_500_html_no_leak",
+			&http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Header:     http.Header{"Content-Type": []string{"text/html"}},
+				Body:       io.NopCloser(strings.NewReader("<html>secret stack trace internal.db</html>")),
+			},
+			http.StatusInternalServerError,
+			"internal.db",
+		},
+	} {
+		errHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return tc.resp, nil
+		})}
+		_, st, err := a.executeDashboardAddDevice(context.Background(), errHC)
+		if err == nil || st != tc.wantStatus {
+			t.Fatalf("%s: st=%d err=%v, want %d", tc.name, st, err, tc.wantStatus)
+		}
+		if tc.forbidSub != "" && strings.Contains(err.Error(), tc.forbidSub) {
+			t.Fatalf("%s leaked internal body: %q", tc.name, err.Error())
+		}
+	}
+}
+
+func TestDashboardBillingRenew(t *testing.T) {
+	t.Parallel()
+	zone := "renew.pens.example.test"
+	a := New(&state.AgentConfig{Zone: zone}, nil)
+
+	// 1. Happy path.
+	var gotMethod, gotPath, gotBody string
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = strings.TrimSpace(string(b))
+		return jsonResp(http.StatusOK, `{"url":"https://get.example.com/#renew=abc.def","expires_at":"2026-12-12T16:00:00Z"}`), nil
+	})}
+	resp, status, err := a.executeDashboardBillingRenew(context.Background(), hc)
+	if err != nil || status != http.StatusOK || resp == nil {
+		t.Fatalf("billing/renew happy path: status=%d err=%v", status, err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/api/billing/renew-token" || gotBody != "{}" {
+		t.Fatalf("upstream = %s %s body=%q, want POST /api/billing/renew-token {}", gotMethod, gotPath, gotBody)
+	}
+	if !resp.OK || resp.URL != "https://get.example.com/#renew=abc.def" || resp.ExpiresAt != "2026-12-12T16:00:00Z" {
+		t.Fatalf("unexpected billing/renew resp: %+v", resp)
+	}
+
+	// 2. Security: invalid / non-HTTPS / javascript: / userinfo / whitespace / control / IP / missing URLs MUST fail closed 502!
+	for _, bad := range []string{
+		"",
+		"http://get.example.com/#renew=abc",
+		"javascript:alert(1)",
+		"https://admin:pw@get.example.com/#renew=abc",
+		"https://get.example.com/#renew=abc def",
+		"https://get.example.com/#renew=abc\r\n",
+		"https://get.example.com/\x1b[31m",
+		"https://127.0.0.1/#renew=abc",
+		"https://localhost/#renew=abc",
+		"https:///#renew=abc",
+		"https://0x7f.0.0.1/#renew=abc",
+		"https://0177.0.0.1/#renew=abc",
+		"https://127.1/#renew=abc",
+		"https:get.example.com/#renew=abc",
+		"https://@get.example.com/#renew=abc",
+		"https://get.example.com/phish",
+		"https://get.example.com/#renew=",
+		"https://get.example.com/#delete=abc",
+	} {
+		raw, _ := json.Marshal(map[string]string{"url": bad})
+		badHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return jsonResp(http.StatusOK, string(raw)), nil
+		})}
+		if out, st, err := a.executeDashboardBillingRenew(context.Background(), badHC); err == nil || st != http.StatusBadGateway || out != nil {
+			t.Fatalf("bad renew url %q: out=%+v st=%d err=%v, want nil & 502", bad, out, st, err)
+		}
+	}
+
+	// 3. Upstream 403 / 409 / 500 propagate cleanly without leaking raw body.
+	for _, tc := range []struct {
+		code   int
+		ct     string
+		body   string
+		forbid string
+	}{
+		{http.StatusForbidden, "application/json", `{"error":"only active owners or admins can renew"}`, ""},
+		{http.StatusConflict, "application/json", `{"error":"not in grace window"}`, ""},
+		{http.StatusInternalServerError, "text/plain", "panic: secret renew.key path", "renew.key"},
+	} {
+		errHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: tc.code,
+				Header:     http.Header{"Content-Type": []string{tc.ct}},
+				Body:       io.NopCloser(strings.NewReader(tc.body)),
+			}, nil
+		})}
+		_, st, err := a.executeDashboardBillingRenew(context.Background(), errHC)
+		if err == nil || st != tc.code {
+			t.Fatalf("code=%d: got st=%d err=%v", tc.code, st, err)
+		}
+		if tc.forbid != "" && strings.Contains(err.Error(), tc.forbid) {
+			t.Fatalf("leaked internal body: %q", err.Error())
+		}
+	}
+}
+
+func TestDashboardPenDelete(t *testing.T) {
+	t.Parallel()
+	zone := "delete.pens.example.test"
+	a := New(&state.AgentConfig{Zone: zone}, nil)
+
+	// 1. Rejects empty, whitespace-only, and >63-rune confirm with 400 and ZERO upstream HTTP calls!
+	var called atomic.Int32
+	failIfCalledHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		called.Add(1)
+		return jsonResp(http.StatusOK, `{"url":"https://get.example.com/#delete=x"}`), nil
+	})}
+	for _, badConfirm := range []string{
+		"",
+		"   \t  ",
+		strings.Repeat("a", 64),
+		strings.Repeat("ö", 64), // 64 UTF-8 runes
+	} {
+		if out, st, err := a.executeDashboardPenDelete(context.Background(), failIfCalledHC, DashboardPenDeleteReq{Confirm: badConfirm}); err == nil || st != http.StatusBadRequest || out != nil {
+			t.Fatalf("bad confirm len=%d: out=%+v st=%d err=%v, want nil & 400", len(badConfirm), out, st, err)
+		}
+	}
+	if called.Load() != 0 {
+		t.Fatalf("made %d upstream HTTP calls for invalid confirm, want 0", called.Load())
+	}
+
+	// 2. Happy path (including exact 63-rune boundary).
+	var gotPath string
+	var gotBody map[string]string
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotPath = r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		return jsonResp(http.StatusOK, `{"url":"https://get.example.com/#delete=tok.sig","expires_at":"2026-12-12T16:15:00Z"}`), nil
+	})}
+	resp, st, err := a.executeDashboardPenDelete(context.Background(), hc, DashboardPenDeleteReq{Confirm: "  bobo  "})
+	if err != nil || st != http.StatusOK || resp == nil || !resp.OK || resp.URL != "https://get.example.com/#delete=tok.sig" {
+		t.Fatalf("pen/delete happy path: st=%d err=%v resp=%+v", st, err, resp)
+	}
+	if gotPath != "/api/pen/delete-token" || gotBody["confirm"] != "bobo" {
+		t.Fatalf("upstream = %s body=%+v, want /api/pen/delete-token confirm=bobo", gotPath, gotBody)
+	}
+	if _, st63, err63 := a.executeDashboardPenDelete(context.Background(), hc, DashboardPenDeleteReq{Confirm: strings.Repeat("a", 63)}); err63 != nil || st63 != http.StatusOK {
+		t.Fatalf("63-rune confirm should pass validation: st=%d err=%v", st63, err63)
+	}
+
+	// 3. Security: invalid URLs from upstream MUST fail closed 502!
+	for _, bad := range []string{
+		"",
+		"http://get.example.com/#delete=tok",
+		"javascript:alert(1)",
+		"https://evil:pw@get.example.com/#delete=tok",
+		"https://get.example.com/#delete=tok\tbad",
+		"https://get.example.com/\u202ebad",
+		"https://127.0.0.1/#delete=tok",
+	} {
+		raw, _ := json.Marshal(map[string]string{"url": bad})
+		badHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return jsonResp(http.StatusOK, string(raw)), nil
+		})}
+		if out, st, err := a.executeDashboardPenDelete(context.Background(), badHC, DashboardPenDeleteReq{Confirm: "bobo"}); err == nil || st != http.StatusBadGateway || out != nil {
+			t.Fatalf("bad delete url %q: out=%+v st=%d err=%v, want nil & 502", bad, out, st, err)
+		}
+	}
+
+	// 4. Upstream 400 / 403 / 409 / 500 propagate cleanly.
+	for _, tc := range []struct {
+		code int
+		body string
+	}{
+		{http.StatusBadRequest, `{"error":"type the exact pen name (bobo) to confirm"}`},
+		{http.StatusForbidden, `{"error":"only active owners can delete this pen"}`},
+		{http.StatusConflict, `{"error":"self-service pen deletion is not configured"}`},
+		{http.StatusInternalServerError, `{"error":"internal error"}`},
+	} {
+		errHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return jsonResp(tc.code, tc.body), nil
+		})}
+		if _, st, err := a.executeDashboardPenDelete(context.Background(), errHC, DashboardPenDeleteReq{Confirm: "bobo"}); err == nil || st != tc.code {
+			t.Fatalf("upstream %d: got st=%d err=%v", tc.code, st, err)
+		}
+	}
+}
+
+func TestDashboardAudit(t *testing.T) {
+	t.Parallel()
+	zone := "audit.pens.example.test"
+	a := New(&state.AgentConfig{Zone: zone}, nil)
+
+	// 1. Happy path: calls GET /api/admin/audit?limit=250 and returns sanitized entries.
+	var gotMethod, gotURI string
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotMethod = r.Method
+		gotURI = r.URL.RequestURI()
+		return jsonResp(http.StatusOK, `[
+			{"at":1760000100,"actor":"alice","actor_uid":"uid-1","action":"member.add","target":"bob","detail":"role=member"},
+			{"at":1760000050,"actor":"alice","action":"device.key","target":"alice","detail":"kind=personal\u001b[31m"}
+		]`), nil
+	})}
+	resp, st, err := a.executeDashboardAudit(context.Background(), hc)
+	if err != nil || st != http.StatusOK || resp == nil || !resp.OK || len(resp.Entries) != 2 {
+		t.Fatalf("audit happy path: st=%d err=%v resp=%+v", st, err, resp)
+	}
+	if gotMethod != http.MethodGet || gotURI != "/api/admin/audit?limit=250" {
+		t.Fatalf("upstream = %s %s, want GET /api/admin/audit?limit=250", gotMethod, gotURI)
+	}
+	if resp.Entries[0].Actor != "alice" || resp.Entries[0].Action != "member.add" || resp.Entries[0].Target != "bob" {
+		t.Fatalf("unexpected entry[0]: %+v", resp.Entries[0])
+	}
+	if strings.Contains(resp.Entries[1].Detail, "\x1b") {
+		t.Fatalf("audit detail was not sanitized: %q", resp.Entries[1].Detail)
+	}
+
+	// 2. Null / empty audit list from upstream serializes as [] (never null).
+	nullHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(http.StatusOK, `null`), nil
+	})}
+	emptyResp, st, err := a.executeDashboardAudit(context.Background(), nullHC)
+	if err != nil || st != http.StatusOK || emptyResp == nil || emptyResp.Entries == nil || len(emptyResp.Entries) != 0 {
+		t.Fatalf("empty audit: st=%d err=%v resp=%+v", st, err, emptyResp)
+	}
+
+	// 3. Oversized (>MaxHomeAPIRespBytes) response fails closed with 502!
+	hugeHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		payload := append([]byte(`[{"actor":"a","detail":"`), append(bytes.Repeat([]byte("x"), 1<<20+64), []byte(`"}]`)...)...)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader(payload)),
+		}, nil
+	})}
+	if _, st, err := a.executeDashboardAudit(context.Background(), hugeHC); err == nil || st != http.StatusBadGateway {
+		t.Fatalf("oversized audit: st=%d err=%v, want 502", st, err)
+	}
+
+	// 4. Non-admin 403 and 500 propagate cleanly without leaking internals.
+	forbHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(http.StatusForbidden, `{"error":"admin required"}`), nil
+	})}
+	if _, st, err := a.executeDashboardAudit(context.Background(), forbHC); err == nil || st != http.StatusForbidden {
+		t.Fatalf("audit 403: st=%d err=%v, want 403", st, err)
+	}
+	err500HC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusInternalServerError,
+			Header:     http.Header{"Content-Type": []string{"text/plain"}},
+			Body:       io.NopCloser(strings.NewReader("sqlite3: secret_table broken")),
+		}, nil
+	})}
+	if _, st, err := a.executeDashboardAudit(context.Background(), err500HC); err == nil || st != http.StatusInternalServerError || strings.Contains(err.Error(), "secret_table") {
+		t.Fatalf("audit 500: st=%d err=%v, want 500 without leak", st, err)
 	}
 }

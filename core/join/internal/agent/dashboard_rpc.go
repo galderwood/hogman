@@ -15,9 +15,12 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/types/key"
@@ -52,14 +55,35 @@ type DashboardPenDTO struct {
 	Warnings         []string `json:"warnings"`
 }
 
+type DashboardBillingDTO struct {
+	Plan       string `json:"plan,omitempty"`
+	State      string `json:"state"`
+	PaidUntil  string `json:"paid_until,omitempty"`
+	GraceUntil string `json:"grace_until,omitempty"`
+	WakeUntil  string `json:"wake_until,omitempty"`
+	CanRenew   bool   `json:"can_renew,omitempty"`
+}
+
+type DashboardPenDeleteDTO struct {
+	CanDelete       bool     `json:"can_delete"`
+	Pen             string   `json:"pen"`
+	HasSubscription bool     `json:"has_subscription,omitempty"`
+	MemberCount     int      `json:"member_count"`
+	DeviceCount     int      `json:"device_count"`
+	OtherOwners     []string `json:"other_owners,omitempty"`
+}
+
 type DashboardMeDTO struct {
-	Handle         string `json:"handle"`
-	MemberUID      string `json:"member_uid"`
-	Role           string `json:"role"`
-	IsAdmin        bool   `json:"is_admin"`
-	IsOwner        bool   `json:"is_owner"`
-	CanSignPenLock bool   `json:"can_sign_penlock"`
-	BillingState   string `json:"billing_state"`
+	Handle         string                 `json:"handle"`
+	MemberUID      string                 `json:"member_uid"`
+	Role           string                 `json:"role"`
+	IsAdmin        bool                   `json:"is_admin"`
+	IsOwner        bool                   `json:"is_owner"`
+	CanSignPenLock bool                   `json:"can_sign_penlock"`
+	BillingState   string                 `json:"billing_state"`
+	Owners         int                    `json:"owners,omitempty"`
+	Billing        *DashboardBillingDTO   `json:"billing,omitempty"`
+	PenDelete      *DashboardPenDeleteDTO `json:"pen_delete,omitempty"`
 }
 
 type DashboardPendingApprovalDTO struct {
@@ -213,6 +237,39 @@ type DashboardRemoveDeviceResp struct {
 	DeviceID int64 `json:"device_id"`
 }
 
+type DashboardAddDeviceResp struct {
+	OK         bool   `json:"ok"`
+	JoinLink   string `json:"join_link"`
+	ShortJoin  string `json:"short_join,omitempty"`
+	Code       string `json:"code,omitempty"`
+	ValidUntil string `json:"valid_until,omitempty"`
+	ExpiresAt  int64  `json:"expires_at,omitempty"`
+}
+
+type DashboardRedirectURLResp struct {
+	OK        bool   `json:"ok"`
+	URL       string `json:"url"`
+	ExpiresAt string `json:"expires_at,omitempty"`
+}
+
+type DashboardPenDeleteReq struct {
+	Confirm string `json:"confirm"`
+}
+
+type DashboardAuditEntryDTO struct {
+	At       int64  `json:"at"`
+	Actor    string `json:"actor"`
+	ActorUID string `json:"actor_uid,omitempty"`
+	Action   string `json:"action"`
+	Target   string `json:"target"`
+	Detail   string `json:"detail,omitempty"`
+}
+
+type DashboardAuditResp struct {
+	OK      bool                     `json:"ok"`
+	Entries []DashboardAuditEntryDTO `json:"entries"`
+}
+
 type DashboardMachineOverviewReq struct {
 	ConsoleFQDN string `json:"console_fqdn"`
 	All         bool   `json:"all,omitempty"`
@@ -304,14 +361,14 @@ type dashboardMeAPIResp struct {
 		Name    string `json:"name"`
 		NodeKey string `json:"node_key"`
 	} `json:"this_device"`
-	Devices []dashboardDeviceAPIResp `json:"devices"`
-	Zone    string                   `json:"zone"`
-	IsAdmin bool                     `json:"is_admin"`
-	IsOwner bool                     `json:"is_owner"`
-	Network *penapi.NetworkInfo      `json:"network"`
-	Billing *struct {
-		State string `json:"state"`
-	} `json:"billing"`
+	Devices   []dashboardDeviceAPIResp `json:"devices"`
+	Zone      string                   `json:"zone"`
+	IsAdmin   bool                     `json:"is_admin"`
+	IsOwner   bool                     `json:"is_owner"`
+	Owners    int                      `json:"owners"`
+	Network   *penapi.NetworkInfo      `json:"network"`
+	Billing   *DashboardBillingDTO     `json:"billing"`
+	PenDelete *DashboardPenDeleteDTO   `json:"pen_delete"`
 }
 
 type dashboardDirectoryEntry struct {
@@ -371,7 +428,8 @@ func validateDashboardShortName(raw string) (string, error) {
 }
 
 // validateHTTPSPublicURL enforces a strict https:// URL with no userinfo, no
-// opaque component, no raw IP literal, and a valid public DNS hostname.
+// opaque component, no raw IP literal (including shorthand/octal/hex IPv4),
+// and a valid public DNS hostname whose TLD begins with an ASCII letter.
 func validateHTTPSPublicURL(raw string) (*url.URL, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -385,6 +443,14 @@ func validateHTTPSPublicURL(raw string) (*url.URL, bool) {
 	if host == "" || net.ParseIP(host) != nil || !link.ValidPublicDNSName(host) {
 		return nil, false
 	}
+	lastDot := strings.LastIndexByte(host, '.')
+	if lastDot < 0 {
+		return nil, false
+	}
+	tld := host[lastDot+1:]
+	if len(tld) < 2 || tld[0] < 'a' || tld[0] > 'z' {
+		return nil, false
+	}
 	u.Scheme = "https"
 	if p := u.Port(); p != "" {
 		u.Host = net.JoinHostPort(host, p)
@@ -392,6 +458,48 @@ func validateHTTPSPublicURL(raw string) (*url.URL, bool) {
 		u.Host = host
 	}
 	return u, true
+}
+
+func hasWhitespaceOrControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateStrictHTTPSURLParsed enforces a strict https:// URL with a valid
+// public DNS hostname (non-numeric ASCII TLD), valid optional port, explicit
+// https:// scheme prefix, no '@' or '\' in authority, no userinfo, no opaque
+// component, no raw IP literal, and no whitespace or control/format chars.
+func validateStrictHTTPSURLParsed(raw string) (*url.URL, string, bool) {
+	if raw == "" || hasWhitespaceOrControl(raw) {
+		return nil, "", false
+	}
+	if len(raw) < len("https://") || !strings.EqualFold(raw[:len("https://")], "https://") {
+		return nil, "", false
+	}
+	rest := raw[len("https://"):]
+	authEnd := strings.IndexAny(rest, "/?#")
+	authority := rest
+	if authEnd >= 0 {
+		authority = rest[:authEnd]
+	}
+	if authority == "" || strings.ContainsAny(authority, "@\\") {
+		return nil, "", false
+	}
+	u, ok := validateHTTPSPublicURL(raw)
+	if !ok {
+		return nil, "", false
+	}
+	if p := u.Port(); p != "" {
+		portNum, err := strconv.Atoi(p)
+		if err != nil || portNum < 1 || portNum > 65535 {
+			return nil, "", false
+		}
+	}
+	return u, u.String(), true
 }
 
 func deriveDownloadBaseURL(loginServer string) string {
@@ -716,6 +824,10 @@ func (a *Agent) executeDashboardOverview(
 	isAdmin := meResp.IsAdmin || isOwner || meRole == penlock.RoleAdmin || meRole == penlock.RoleOwner
 
 	// Parallelize independent control API reads after /api/me completes (SF-5).
+	// During a temporary billing renew_only wake, control returns 403 for
+	// /directory, /admin/devices, and /admin/members; skip them cleanly to avoid
+	// guaranteed 403 fanout and spurious warnings on every poll.
+	renewOnly := meResp.Billing != nil && strings.EqualFold(strings.TrimSpace(meResp.Billing.State), "renew_only")
 	var (
 		rawDirEntries []dashboardDirectoryEntry
 		dirErr        error
@@ -724,25 +836,27 @@ func (a *Agent) executeDashboardOverview(
 		adminMembers  []dashboardMemberAPIResp
 		wg            sync.WaitGroup
 	)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_, dirErr = homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/directory", &rawDirEntries)
-	}()
-	if isAdmin {
-		wg.Add(2)
+	if !renewOnly {
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/admin/devices", &adminDevs); err == nil {
-				hasAdminDevs = true
-			}
+			_, dirErr = homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/directory", &rawDirEntries)
 		}()
-		go func() {
-			defer wg.Done()
-			_, _ = homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/admin/members", &adminMembers)
-		}()
+		if isAdmin {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				if _, err := homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/admin/devices", &adminDevs); err == nil {
+					hasAdminDevs = true
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				_, _ = homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/admin/members", &adminMembers)
+			}()
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
 	warnings := make([]string, 0)
 	if dirErr != nil {
@@ -864,8 +978,42 @@ func (a *Agent) executeDashboardOverview(
 		}
 	}
 	billingState := ""
+	var billingDTO *DashboardBillingDTO
 	if meResp.Billing != nil {
-		billingState = meResp.Billing.State
+		b := &DashboardBillingDTO{
+			Plan:       strings.ToLower(penapi.SanitizeAPIErrorMsg(meResp.Billing.Plan)),
+			State:      penapi.SanitizeAPIErrorMsg(meResp.Billing.State),
+			PaidUntil:  penapi.SanitizeAPIErrorMsg(meResp.Billing.PaidUntil),
+			GraceUntil: penapi.SanitizeAPIErrorMsg(meResp.Billing.GraceUntil),
+			WakeUntil:  penapi.SanitizeAPIErrorMsg(meResp.Billing.WakeUntil),
+			CanRenew:   meResp.Billing.CanRenew && isAdmin,
+		}
+		billingState = b.State
+		billingDTO = b
+	}
+	ownersCount := 0
+	if isAdmin && meResp.Owners > 0 {
+		ownersCount = meResp.Owners
+	}
+	var penDeleteDTO *DashboardPenDeleteDTO
+	if isOwner && meResp.PenDelete != nil && meResp.PenDelete.CanDelete {
+		penName := strings.TrimSpace(meResp.PenDelete.Pen)
+		if penName != "" && utf8.RuneCountInString(penName) <= 63 && !hasWhitespaceOrControl(penName) {
+			var others []string
+			for _, o := range meResp.PenDelete.OtherOwners {
+				if clean := penapi.SanitizeAPIErrorMsg(o); clean != "" {
+					others = append(others, clean)
+				}
+			}
+			penDeleteDTO = &DashboardPenDeleteDTO{
+				CanDelete:       true,
+				Pen:             penName,
+				HasSubscription: meResp.PenDelete.HasSubscription,
+				MemberCount:     meResp.PenDelete.MemberCount,
+				DeviceCount:     meResp.PenDelete.DeviceCount,
+				OtherOwners:     others,
+			}
+		}
 	}
 	meDTO := DashboardMeDTO{
 		Handle:         meHandle,
@@ -875,6 +1023,9 @@ func (a *Agent) executeDashboardOverview(
 		IsOwner:        isOwner,
 		CanSignPenLock: localIsOwner,
 		BillingState:   billingState,
+		Owners:         ownersCount,
+		Billing:        billingDTO,
+		PenDelete:      penDeleteDTO,
 	}
 
 	// Build verified local maps from PinState + AuthoritySnapshot + RevocationState.
@@ -2021,6 +2172,258 @@ func (a *Agent) executeDashboardRemoveDevice(
 	return &DashboardRemoveDeviceResp{
 		OK:       true,
 		DeviceID: req.DeviceID,
+	}, http.StatusOK, nil
+}
+
+// ---------------------------------------- 6b. POST /pen-lock/dashboard/add-device
+
+func (a *Agent) rpcDashboardAddDevice(w http.ResponseWriter, r *http.Request) {
+	var empty struct{}
+	if !decodePenLockRPCBody(w, r, &empty) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	_, _, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, err := a.executeDashboardAddDevice(ctx, hc)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardAddDevice(
+	ctx context.Context,
+	hc *http.Client,
+) (*DashboardAddDeviceResp, int, error) {
+	if a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
+		return nil, http.StatusInternalServerError, errors.New("agent config missing zone")
+	}
+	if hc == nil {
+		return nil, http.StatusInternalServerError, errors.New("mesh HTTP client unavailable")
+	}
+
+	var apiResp struct {
+		JoinLink  string `json:"join_link"`
+		ShortJoin string `json:"short_join"`
+		Code      string `json:"code"`
+		ExpiresAt int64  `json:"expires_at"`
+	}
+	// Strictly mint a personal device join link for the authenticated caller
+	// themselves (never sending a handle override).
+	code, err := penapi.HomeAPICtx(
+		ctx, hc, a.Cfg.Zone, http.MethodPost,
+		"/devices",
+		map[string]string{"kind": "personal"},
+		&apiResp,
+	)
+	if err != nil {
+		st, msg := homeAPIErrorStatus(code, err)
+		return nil, st, errors.New(msg)
+	}
+	parsedLink, safeLink, ok := validateStrictHTTPSURLParsed(apiResp.JoinLink)
+	if !ok || parsedLink.Path != "/join" {
+		return nil, http.StatusBadGateway, errors.New("control server returned an invalid device join link")
+	}
+	if strings.TrimSpace(a.Cfg.LoginServer) != "" {
+		loginU, loginOK := validateHTTPSPublicURL(a.Cfg.LoginServer)
+		if !loginOK || !strings.EqualFold(parsedLink.Scheme, loginU.Scheme) || !strings.EqualFold(parsedLink.Host, loginU.Host) {
+			return nil, http.StatusBadGateway, errors.New("control server returned an unexpected device join link origin")
+		}
+	}
+	validUntil := ""
+	if apiResp.ExpiresAt > 0 {
+		validUntil = time.Unix(apiResp.ExpiresAt, 0).UTC().Format(time.RFC3339)
+	}
+	return &DashboardAddDeviceResp{
+		OK:         true,
+		JoinLink:   safeLink,
+		ShortJoin:  penapi.SanitizeAPIErrorMsg(apiResp.ShortJoin),
+		Code:       penapi.SanitizeAPIErrorMsg(apiResp.Code),
+		ValidUntil: validUntil,
+		ExpiresAt:  apiResp.ExpiresAt,
+	}, http.StatusOK, nil
+}
+
+// ------------------------------------ 6c. POST /pen-lock/dashboard/billing/renew
+
+func (a *Agent) rpcDashboardBillingRenew(w http.ResponseWriter, r *http.Request) {
+	var empty struct{}
+	if !decodePenLockRPCBody(w, r, &empty) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	_, _, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, err := a.executeDashboardBillingRenew(ctx, hc)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardBillingRenew(
+	ctx context.Context,
+	hc *http.Client,
+) (*DashboardRedirectURLResp, int, error) {
+	if a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
+		return nil, http.StatusInternalServerError, errors.New("agent config missing zone")
+	}
+	if hc == nil {
+		return nil, http.StatusInternalServerError, errors.New("mesh HTTP client unavailable")
+	}
+
+	var apiResp struct {
+		URL       string `json:"url"`
+		ExpiresAt string `json:"expires_at"`
+	}
+	code, err := penapi.HomeAPICtx(
+		ctx, hc, a.Cfg.Zone, http.MethodPost,
+		"/billing/renew-token",
+		struct{}{},
+		&apiResp,
+	)
+	if err != nil {
+		st, msg := homeAPIErrorStatus(code, err)
+		return nil, st, errors.New(msg)
+	}
+	parsedURL, safeURL, ok := validateStrictHTTPSURLParsed(apiResp.URL)
+	if !ok || !strings.HasPrefix(parsedURL.Fragment, "renew=") || len(parsedURL.Fragment) <= len("renew=") {
+		return nil, http.StatusBadGateway, errors.New("control server returned an invalid renewal URL")
+	}
+	return &DashboardRedirectURLResp{
+		OK:        true,
+		URL:       safeURL,
+		ExpiresAt: penapi.SanitizeAPIErrorMsg(apiResp.ExpiresAt),
+	}, http.StatusOK, nil
+}
+
+// --------------------------------------- 6d. POST /pen-lock/dashboard/pen/delete
+
+func (a *Agent) rpcDashboardPenDelete(w http.ResponseWriter, r *http.Request) {
+	var req DashboardPenDeleteReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	_, _, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, err := a.executeDashboardPenDelete(ctx, hc, req)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardPenDelete(
+	ctx context.Context,
+	hc *http.Client,
+	req DashboardPenDeleteReq,
+) (*DashboardRedirectURLResp, int, error) {
+	confirm := strings.TrimSpace(req.Confirm)
+	if confirm == "" || utf8.RuneCountInString(confirm) > 63 {
+		return nil, http.StatusBadRequest, errors.New("confirm pen name is required (max 63 characters)")
+	}
+	if a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
+		return nil, http.StatusInternalServerError, errors.New("agent config missing zone")
+	}
+	if hc == nil {
+		return nil, http.StatusInternalServerError, errors.New("mesh HTTP client unavailable")
+	}
+
+	var apiResp struct {
+		URL       string `json:"url"`
+		ExpiresAt string `json:"expires_at"`
+	}
+	code, err := penapi.HomeAPICtx(
+		ctx, hc, a.Cfg.Zone, http.MethodPost,
+		"/pen/delete-token",
+		map[string]string{"confirm": confirm},
+		&apiResp,
+	)
+	if err != nil {
+		st, msg := homeAPIErrorStatus(code, err)
+		return nil, st, errors.New(msg)
+	}
+	parsedURL, safeURL, ok := validateStrictHTTPSURLParsed(apiResp.URL)
+	if !ok || !strings.HasPrefix(parsedURL.Fragment, "delete=") || len(parsedURL.Fragment) <= len("delete=") {
+		return nil, http.StatusBadGateway, errors.New("control server returned an invalid pen delete URL")
+	}
+	return &DashboardRedirectURLResp{
+		OK:        true,
+		URL:       safeURL,
+		ExpiresAt: penapi.SanitizeAPIErrorMsg(apiResp.ExpiresAt),
+	}, http.StatusOK, nil
+}
+
+// -------------------------------------------- 6e. GET /pen-lock/dashboard/audit
+
+func (a *Agent) rpcDashboardAudit(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	_, _, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, err := a.executeDashboardAudit(ctx, hc)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardAudit(
+	ctx context.Context,
+	hc *http.Client,
+) (*DashboardAuditResp, int, error) {
+	if a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
+		return nil, http.StatusInternalServerError, errors.New("agent config missing zone")
+	}
+	if hc == nil {
+		return nil, http.StatusInternalServerError, errors.New("mesh HTTP client unavailable")
+	}
+
+	var rawEntries []DashboardAuditEntryDTO
+	code, err := homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/admin/audit?limit=250", &rawEntries)
+	if err != nil {
+		st, msg := homeAPIErrorStatus(code, err)
+		return nil, st, errors.New(msg)
+	}
+	entries := make([]DashboardAuditEntryDTO, 0, len(rawEntries))
+	for _, e := range rawEntries {
+		entries = append(entries, DashboardAuditEntryDTO{
+			At:       e.At,
+			Actor:    penapi.SanitizeAPIErrorMsg(e.Actor),
+			ActorUID: penapi.SanitizeAPIErrorMsg(e.ActorUID),
+			Action:   penapi.SanitizeAPIErrorMsg(e.Action),
+			Target:   penapi.SanitizeAPIErrorMsg(e.Target),
+			Detail:   penapi.SanitizeAPIErrorMsg(e.Detail),
+		})
+	}
+	return &DashboardAuditResp{
+		OK:      true,
+		Entries: entries,
 	}, http.StatusOK, nil
 }
 

@@ -182,7 +182,7 @@ func ResolvePenConnWithHosted(pens []PenConn, hostedOnly []HostedOnlyPen, want s
 			if len(hostedMatches) == 1 {
 				z := hostedMatches[0].Zone
 				return nil, clierr.Errorf("this computer only shares items for %s (not joined as a personal device).\n"+
-					"  Each shared item needs its own one-time command: open https://home.%s → Shared → Share something → On another computer, and paste the command it gives you.",
+					"  To connect or share from this computer, open your dashboard (https://my.<handle>.%s or run 'hogman ui' on a joined device) → Connected computers → + Connect a computer.",
 					z, z)
 			}
 			if len(hostedMatches) > 1 {
@@ -191,19 +191,19 @@ func ResolvePenConnWithHosted(pens []PenConn, hostedOnly []HostedOnlyPen, want s
 					zs[i] = h.Zone
 				}
 				return nil, clierr.Errorf("this computer only shares items for %s (not joined as a personal device).\n"+
-					"  Each shared item needs its own one-time command: open that pen's home page → Shared → Share something → On another computer, and paste the command it gives you.",
+					"  To connect or share from this computer, open your dashboard (https://my.<handle>.<pen> or run 'hogman ui' on a joined device) → Connected computers → + Connect a computer.",
 					strings.Join(zs, ", "))
 			}
 			if len(sorted) == 0 {
 				return nil, clierr.Errorf("this computer isn't joined to %s (no joined pens).\n"+
-					"  To share on another pen without joining this computer, open that pen's home page → Shared → Share something → On another computer.", query)
+					"  To share on another pen without joining this computer, open your dashboard (https://my.<handle>.<pen> or run 'hogman ui' on a joined device) → Connected computers → + Connect a computer.", query)
 			}
 			zs := make([]string, len(sorted))
 			for i, p := range sorted {
 				zs[i] = p.Zone
 			}
 			return nil, clierr.Errorf("this computer isn't joined to %s (joined pens: %s).\n"+
-				"  To share on another pen without joining this computer, open that pen's home page → Shared → Share something → On another computer.", query, strings.Join(zs, ", "))
+				"  To share on another pen without joining this computer, open your dashboard (https://my.<handle>.<pen> or run 'hogman ui' on a joined device) → Connected computers → + Connect a computer.", query, strings.Join(zs, ", "))
 		default:
 			zs := make([]string, len(matches))
 			for i, p := range matches {
@@ -216,13 +216,13 @@ func ResolvePenConnWithHosted(pens []PenConn, hostedOnly []HostedOnlyPen, want s
 	switch len(sorted) {
 	case 0:
 		msg := "this computer isn't joined to a pen as a personal device yet.\n" +
-			"  To share on a pen, open that pen's home page → Shared → Share something → On another computer, and paste the command it gives you."
+			"  To connect or share on a pen, open your dashboard (https://my.<handle>.<pen> or run 'hogman ui' on a joined device) → Connected computers → + Connect a computer."
 		if len(sortedHosted) > 0 {
 			parts := make([]string, 0, len(sortedHosted))
 			for _, h := range sortedHosted {
 				parts = append(parts, formatHostedOnlySummary(h))
 			}
-			msg += "\n  Hosted-only pens here: " + strings.Join(parts, "; ") + " — each new site needs its own command from that pen's home page."
+			msg += "\n  Hosted-only pens here: " + strings.Join(parts, "; ") + " — manage shares from your dashboard (https://my.<handle>.<pen> or 'hogman ui')."
 		}
 		return nil, clierr.Errorf("%s", msg)
 	case 1:
@@ -242,7 +242,7 @@ func ResolvePenConnWithHosted(pens []PenConn, hostedOnly []HostedOnlyPen, want s
 			}
 		}
 		u.Say("")
-		u.Say("Want to share on another pen? Open that pen's home page → Shared → Share something → On another computer, and paste the command it gives you.")
+		u.Say("Want to share on another pen? Open your dashboard (https://my.<handle>.<pen> or run 'hogman ui' on a joined device) → Connected computers → + Connect a computer.")
 		ans := strings.TrimSpace(u.Ask(fmt.Sprintf("  Choose a pen [1-%d] (Enter to cancel): ", len(sorted))))
 		if ans == "" {
 			return nil, clierr.Errorf("cancelled")

@@ -66,9 +66,9 @@ check "the device link comes with a QR code drawn inside the pen" grep -q '^<svg
 portal_has_ui() {
   local body
   body="$(run alice-laptop-tools curl -sf -m5 --cacert $ROOT "https://home.$ZONE/")" || return 1
-  grep -q 'id="add-personal"' <<<"$body"
+  grep -q 'id="directory"' <<<"$body" && grep -q 'id="open-dashboard-link"' <<<"$body"
 }
-check "the portal offers 'Add a device'" portal_has_ui
+check "the portal serves the shared directory and dashboard link" portal_has_ui
 portal_hdrs="$(run alice-laptop-tools curl -sI -m5 --cacert $ROOT "https://home.$ZONE/" | tr -d '\r')"
 check "the portal sets anti-framing headers" bash -c "grep -iq '^x-frame-options: DENY' <<<\"\$1\" && grep -iq \"^content-security-policy:.*frame-ancestors 'none'\" <<<\"\$1\"" _ "$portal_hdrs"
 portal_assets_ok() {

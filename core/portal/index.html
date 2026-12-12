@@ -11,472 +11,58 @@
 <link rel="stylesheet" href="/tokens.css">
 <link rel="stylesheet" href="/base.css">
 <link rel="stylesheet" href="/portal.css">
-<link rel="stylesheet" href="/css/host-builder.css">
-<link rel="stylesheet" href="/css/sections.css">
 </head>
 <body>
 
 <div class="studs" aria-hidden="true"></div>
 
-<header class="mobile-bar">
-  <div class="mobile-bar-inner">
-    <button id="nav-toggle" class="nav-toggle" type="button" aria-label="Toggle navigation" aria-controls="sidebar" aria-expanded="false">
-      <span class="nav-toggle-bars" aria-hidden="true"></span>
-    </button>
-    <a class="brand" id="mobile-brand-link" href="#shared" aria-label="Pen home">
-      <img class="brand-icon" src="/hogman-icon.webp" width="24" height="24" alt="">
-      <span id="mobile-brand-name">H&Ouml;GMAN</span>
-      <span class="brand-tag" id="mobile-brand-tag" hidden>Work</span>
-    </a>
-    <span class="pen-pill zone" aria-label="Pen domain">your pen</span>
-  </div>
-</header>
-
-<div id="nav-backdrop" class="nav-backdrop" hidden></div>
-
-<div class="app-shell">
-  <aside id="sidebar" class="sidebar" aria-label="Pen sidebar">
-    <div class="sidebar-head">
-      <a class="brand" id="brand-link" href="#shared" aria-label="Pen home">
+<header class="top">
+  <div class="top-inner">
+    <div class="top-brand">
+      <a class="brand" id="brand-link" href="/" aria-label="Pen home">
         <img class="brand-icon" id="brand-icon" src="/hogman-icon.webp" width="28" height="28" alt="">
         <span id="brand-name">H&Ouml;GMAN</span>
         <span class="brand-tag" id="brand-tag" hidden>Work</span>
       </a>
       <span class="pen-pill zone" aria-label="Pen domain">your pen</span>
-      <p class="status-pill"><span class="status-dot" aria-hidden="true"></span><span id="status-pill-text">Inside your pen &middot; Private HTTPS</span></p>
-      <p class="sidebar-whoami" id="whoami">Loading your pen&hellip;</p>
+      <span class="status-pill"><span class="status-dot" aria-hidden="true"></span><span id="status-pill-text">Inside your pen &middot; Private HTTPS</span></span>
     </div>
+    <div class="top-actions">
+      <span class="whoami" id="whoami">Loading your pen&hellip;</span>
+      <a class="btn primary" id="open-dashboard-link" rel="noopener noreferrer" hidden>Open dashboard &rarr;</a>
+    </div>
+  </div>
+</header>
 
-    <nav id="nav-links" class="side-nav" aria-label="Pen sections">
-      <a class="side-link active" id="nav-sites" href="#shared" data-view="sites" aria-current="page">
-        <span class="side-link-label" id="nav-sites-label">Shared</span>
-        <span class="side-badge" id="nav-sites-count" hidden></span>
-      </a>
-      <a class="side-link" id="nav-devices" href="#devices" data-view="devices" hidden>
-        <span class="side-link-label" id="nav-devices-label">Devices</span>
-        <span class="side-badge" id="nav-devices-count" hidden></span>
-      </a>
-      <a class="side-link" id="nav-members" href="#people" data-view="members" hidden>
-        <span class="side-link-label" id="nav-members-label">People</span>
-        <span class="side-badge" id="nav-members-count" hidden></span>
-        <span class="side-pill live" id="nav-invite-live" hidden>Active</span>
-      </a>
-      <a class="side-link" id="nav-activity" href="#activity" data-view="activity" hidden>
-        <span class="side-link-label">Activity</span>
-      </a>
-      <a class="side-link" id="nav-settings" href="#settings" data-view="settings" hidden>
-        <span class="side-link-label">Settings</span>
-        <span class="side-pill warn" id="nav-settings-renew" hidden>Renew</span>
-      </a>
-    </nav>
+<main id="top" class="shell">
+  <header class="page-head">
+    <h1 id="hello">You're in.</h1>
+  </header>
 
-    <div class="sidebar-foot">
-      <p class="sidebar-links" id="foot-links">
-        <a href="https://hogman.network/docs/" id="nav-docs" target="_blank" rel="noopener noreferrer">Docs</a> &middot;
-        <a href="https://hogman.network/docs/share.html" id="nav-guide" target="_blank" rel="noopener noreferrer">Sharing</a> &middot;
-        <a href="https://hogman.network/docs/faq.html" id="nav-faq" target="_blank" rel="noopener noreferrer">FAQ</a>
+  <section id="billing-banner" class="panel" role="status" aria-live="polite" hidden></section>
+
+  <section id="sites" class="panel" aria-labelledby="sites-title">
+    <div class="section-head">
+      <h2 id="sites-title">Shared in this pen</h2>
+    </div>
+    <div class="empty-state" id="sites-empty" hidden>
+      <p class="empty-title" id="sites-empty-title">Nothing shared yet.</p>
+      <p class="muted empty-hint" id="sites-empty-hint" hidden>
+        <a id="sites-empty-dashboard" rel="noopener noreferrer" hidden>Open your dashboard</a><span id="sites-empty-suffix"> to connect a computer or share an app or folder.</span>
       </p>
-      <p class="sidebar-tagline" id="foot-tagline">Keep a clean pen.</p>
     </div>
-  </aside>
+    <ul class="devices site-grid" id="directory"></ul>
+    <p class="error" id="sites-err" role="alert" hidden></p>
+  </section>
+</main>
 
-  <main id="top" class="workspace">
-    <header class="workspace-head">
-      <h1 id="hello">You're in.</h1>
-    </header>
-
-    <section id="billing-banner" class="panel" role="status" aria-live="polite" hidden></section>
-    <a id="overview-pen-code-badge" class="pen-code-door-banner" href="#pen-code" hidden></a>
-
-    <!-- View 1: Shared (active shared items + always-visible Share something builder) -->
-    <div id="view-sites" class="view-pane">
-      <section id="sites" class="panel">
-        <div class="section-head">
-          <h2 id="sites-title">Shared in this pen</h2>
-        </div>
-        <p class="muted hint" id="sites-empty" hidden>Nothing shared yet. Share an app or folder from this computer below, or connect another always-on computer to manage it from your browser.</p>
-        <ul class="devices site-grid" id="directory"></ul>
-        <p class="error" id="sites-err" role="alert" hidden></p>
-        <p class="muted hint" id="sites-info" role="status" aria-live="polite" hidden></p>
-      </section>
-
-      <section id="host" class="panel">
-        <div class="section-head">
-          <h2 id="host-title">Connect a machine or share something</h2>
-          <div class="head-actions">
-            <a class="section-link" id="host-guide-link" href="https://hogman.network/docs/share.html" target="_blank" rel="noopener noreferrer">Sharing guide &rarr;</a>
-          </div>
-        </div>
-        <p class="host-intro" id="host-intro">Connect an always-on computer once to manage and share its apps and folders from your browser, or share a web app or folder directly from this computer under its own private HTTPS address.</p>
-
-        <div class="host-builder">
-          <div class="host-step">
-            <p class="step-title">1. Where is it running?</p>
-            <div class="host-bar">
-              <div class="seg-group" id="host-mode" role="group" aria-label="Where the app or folder is running">
-                <button type="button" class="seg active" data-mode="local" aria-pressed="true">On this computer</button>
-                <button type="button" class="seg" data-mode="remote" aria-pressed="false">On another computer</button>
-              </div>
-              <div class="seg-group" id="host-os" role="group" aria-label="Operating system">
-                <button type="button" class="seg active" data-os="unix" aria-pressed="true">Mac / Linux</button>
-                <button type="button" class="seg" data-os="win" aria-pressed="false">Windows</button>
-              </div>
-            </div>
-            <p class="field-hint" id="host-mode-hint"></p>
-          </div>
-
-          <div class="host-step" id="host-step-fields">
-            <p class="step-title" id="host-step2-title">2. What do you want to share?</p>
-            <div class="host-fields">
-              <div class="field-group" id="host-name-row">
-                <label for="host-name">Name</label>
-                <input id="host-name" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="media">
-                <p class="field-hint" id="host-preview">Becomes https://&lt;name&gt;.your-pen</p>
-                <p class="field-err" id="host-name-err" role="alert" hidden></p>
-              </div>
-              <label class="check-row" for="host-private">
-                <input id="host-private" type="checkbox">
-                <span>Use a private random name (keeps your label out of public certificate logs)</span>
-              </label>
-              <div class="field-group">
-                <label for="host-target" id="host-target-label">Port, local address, or folder on this computer</label>
-                <input id="host-target" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="8096, http://192.168.1.40, or ~/Photos">
-                <div class="preset-row" id="host-presets" aria-label="Quick examples">
-                  <button type="button" class="chip" data-preset="media">Port 8096 (media)</button>
-                  <button type="button" class="chip" data-preset="port">Port 8080</button>
-                  <button type="button" class="chip" data-preset="folder">Folder</button>
-                  <button type="button" class="chip" data-preset="lan">LAN address</button>
-                </div>
-                <p class="field-err" id="host-target-err" role="alert" hidden></p>
-              </div>
-              <div class="field-group">
-                <label for="host-note" id="host-note-label">Description (optional)</label>
-                <input id="host-note" type="text" autocomplete="off" placeholder="Shown on your pen's home page">
-                <p class="field-err" id="host-note-err" role="alert" hidden></p>
-              </div>
-            </div>
-          </div>
-
-          <div class="host-step">
-            <p class="step-title" id="host-step3-title">3. Run this command on this computer</p>
-
-            <div id="host-connect-flow" class="host-connect-flow" hidden>
-              <p class="callout host-penlock-note" id="host-penlock-note"></p>
-
-              <div class="host-connect-card">
-                <p class="host-connect-card-title">1. Get a one-time setup code (on this computer)</p>
-                <pre id="host-step1-cmd"></pre>
-                <p class="btn-row">
-                  <button type="button" class="primary" id="host-step1-copy">Copy command</button>
-                  <span class="ok-msg" id="host-step1-copied" aria-live="polite"></span>
-                </p>
-                <p class="field-hint" id="host-step1-hint"></p>
-              </div>
-
-              <div class="host-connect-card">
-                <p class="host-connect-card-title" id="host-step2-card-title">2. Install Hogman and connect (on the other machine)</p>
-                <div id="host-dl-box" class="host-dl-box" hidden>
-                  <p class="field-hint" id="host-install-lead">Need Hogman on that machine? Install from Terminal / SSH:</p>
-                  <pre id="host-install-cmd"></pre>
-                  <p class="btn-row">
-                    <button type="button" id="host-install-copy">Copy install command</button>
-                    <span class="ok-msg" id="host-install-copied" aria-live="polite"></span>
-                  </p>
-                  <p class="field-hint" id="host-dl-lead">Or download the binary directly:</p>
-                  <div id="host-dl-links" class="dl-row"></div>
-                  <p class="field-hint" id="host-dl-hint"></p>
-                </div>
-                <p class="field-hint" id="host-step2-connect-lead">Then connect that machine:</p>
-                <pre id="host-step2-cmd"></pre>
-                <p class="btn-row">
-                  <button type="button" id="host-step2-copy">Copy command</button>
-                  <span class="ok-msg" id="host-step2-copied" aria-live="polite"></span>
-                </p>
-                <p class="field-hint" id="host-step2-hint"></p>
-              </div>
-
-              <div class="host-connect-card">
-                <p class="host-connect-card-title">3. Approve the machine (back on this computer)</p>
-                <p class="field-hint host-step3-note" id="host-step3-note"></p>
-              </div>
-            </div>
-
-            <div class="host-cmd-box" id="host-cmd-box">
-              <pre id="host-cmd">Enter a name and what to share above to build your command.</pre>
-              <p class="btn-row">
-                <button type="button" class="primary" id="host-copy" disabled>Copy command</button>
-                <span class="ok-msg" id="host-copied" aria-live="polite"></span>
-              </p>
-              <p class="muted small" id="host-wizard-tip"></p>
-            </div>
-          </div>
-        </div>
-
-        <p class="muted hint" id="host-hint-ctlog">Shared names appear in public certificate logs (contents stay private) — check "Use a private random name" above if you want a random hostname.</p>
-        <p class="muted small" id="host-personal-tip">Want to browse this pen from your phone, tablet, or another laptop instead? Use <a href="#devices">Devices &rarr; Add another device</a>.</p>
-      </section>
-    </div>
-
-    <!-- View 2: Devices (unified Mine / All / Personal / Servers + single Pending setup links list) -->
-    <div id="view-devices" class="view-pane" hidden>
-      <section id="devices-panel" class="panel">
-        <div class="section-head">
-          <h2 id="devices-title">Devices</h2>
-          <div class="head-actions">
-            <span class="muted small herd-count" id="devices-count"></span>
-            <button id="devices-refresh" class="link" type="button" hidden>Refresh</button>
-          </div>
-        </div>
-        <p class="muted hint" id="devices-intro">Your enrolled computers on this pen. Remove a lost computer at any time.</p>
-
-        <div id="connect-actions" class="connect-actions" hidden>
-          <div id="connect-personal-card" class="connect-action-card">
-            <div class="connect-action-head">
-              <strong id="connect-personal-title">Add another device</strong>
-              <span class="tag">Personal</span>
-            </div>
-            <p class="muted small" id="connect-personal-desc">Browse this pen from your phone, tablet, or another laptop.</p>
-            <div class="btn-row">
-              <button class="primary" id="add-personal" type="button">Add another device</button>
-            </div>
-          </div>
-          <div id="connect-machine-card" class="connect-action-card">
-            <div class="connect-action-head">
-              <strong id="connect-machine-title">Connect a machine</strong>
-              <span class="tag">Server</span>
-            </div>
-            <p class="muted small" id="connect-machine-desc">Host apps or folders from a home server or always-on computer &mdash; run one initial terminal/SSH command, then manage and share everything on that box from your browser.</p>
-            <div class="btn-row">
-              <button class="primary" id="connect-machine" type="button">Connect a machine</button>
-            </div>
-          </div>
-        </div>
-
-        <div id="add-device-card" class="card" hidden>
-          <div class="card-head pen-code-head">
-            <strong id="device-card-title">Add another device</strong>
-            <button id="add-device-close" class="link" type="button">Close</button>
-          </div>
-          <p class="muted hint" id="device-card-hint">Browse this pen from your phone, tablet, or another laptop. Works once &mdash; cancel it here any time before it's used.</p>
-          <div id="newlink" class="link-reveal" hidden>
-            <div class="qr">
-              <img id="qr" alt="QR code for the one-time device link">
-              <div class="info">
-                <p id="computer-line">Open this link on your other computer and follow the steps:</p>
-                <div class="linkbox" id="linktext"></div>
-                <p class="copy-row">
-                  <button id="copy" type="button">Copy link</button>
-                  <span class="muted small" id="expires"></span>
-                </p>
-              </div>
-            </div>
-          </div>
-          <p class="error" id="adderr" role="alert" hidden></p>
-          <p class="muted small card-foot-tip" id="device-card-host-tip">Want to host apps or folders from a home server or always-on computer instead? Use <a href="#connect">Connect a machine</a>.</p>
-        </div>
-
-        <div id="devices-filter-bar" class="filter-bar" hidden>
-          <input id="devices-q" type="search" aria-label="Filter devices by name, member, or mesh IP" placeholder="Filter by device, member, or mesh IP" autocomplete="off">
-          <div class="seg-group" id="devices-filter" role="group" aria-label="Device filter">
-            <button type="button" class="seg" data-scope="mine" aria-pressed="false">Mine</button>
-            <button type="button" class="seg active" data-scope="all" aria-pressed="true">All</button>
-            <button type="button" class="seg" data-scope="personal" aria-pressed="false">Personal</button>
-            <button type="button" class="seg" data-scope="server" aria-pressed="false">Servers</button>
-          </div>
-        </div>
-
-        <p class="muted hint" id="devices-empty" hidden>No matching devices.</p>
-        <ul class="devices" id="devices"></ul>
-        <p class="error" id="devices-err" role="alert" hidden></p>
-
-        <div id="pending-keys-wrap" class="pending-keys-wrap" hidden>
-          <h3 id="pending-keys-title">Pending setup links</h3>
-          <ul class="devices" id="pending-keys"></ul>
-          <p class="error" id="pending-keys-err" role="alert" hidden></p>
-        </div>
-      </section>
-    </div>
-
-    <!-- View 3: People (members + Invite someone + Group pen code folded together) -->
-    <div id="view-members" class="view-pane" hidden>
-      <section id="herd" class="panel" hidden>
-        <div class="section-head">
-          <h2 id="herd-title">People in this pen</h2>
-          <div class="head-actions">
-            <span class="muted small herd-count" id="herd-count"></span>
-          </div>
-        </div>
-
-        <div id="herd-body" hidden>
-          <p class="callout warn" id="solo-owner" hidden><strong>You're the only owner.</strong> Add a backup owner in case you lose your devices &mdash; there is no account recovery.</p>
-          <form class="row search-row" id="herd-form" role="search" hidden>
-            <input id="herd-q" type="search" aria-label="Find someone by name" placeholder="Find someone by name" autocomplete="off">
-          </form>
-          <ul class="devices" id="members"></ul>
-          <p class="more-row"><button id="herd-more" type="button" hidden>Show more</button></p>
-          <p class="error" id="herd-err" role="alert" hidden></p>
-          <details class="herd-help" id="herd-recovery-details">
-            <summary id="herd-recovery-summary">Lost every device?</summary>
-            <p class="muted small" id="herd-recovery">If a member has 0 devices, click Manage &rarr; Send device link to reconnect their account (remove any lost device from Devices first). If every owner loses all devices, there is no account recovery &mdash; always appoint a backup owner.</p>
-          </details>
-        </div>
-      </section>
-
-      <section id="invite-card" class="panel" hidden>
-        <div class="section-head">
-          <h3 id="single-invite-title">Invite someone</h3>
-          <span class="tag">Single-use link</span>
-        </div>
-        <p class="muted hint" id="single-invite-intro">To invite a friend or family member on a Pen-Locked pen, run <code>~/hogman invite &lt;name&gt;</code> on your computer (keeps their invite key completely off our servers). You can also review or revoke open invites below.</p>
-        <form id="invite-form" class="row">
-          <input id="invite-note" aria-label="Who is this invite for?" placeholder="Who is it for? (optional note for admins)" autocomplete="off">
-          <button class="primary" id="invite-make" type="submit">Create invite link</button>
-        </form>
-        <div id="invite-new" class="link-reveal" hidden>
-          <div class="qr">
-            <img id="invite-qr" alt="QR code for the invite link">
-            <div class="info">
-              <p>Send this link to them, any way you like:</p>
-              <div class="linkbox" id="invite-link"></div>
-              <p class="copy-row">
-                <button id="invite-copy" type="button">Copy link</button>
-                <span class="muted small" id="invite-exp"></span>
-              </p>
-            </div>
-          </div>
-        </div>
-        <p class="error" id="invite-err" role="alert" hidden></p>
-        <h3 id="invites-title" hidden>Open invites</h3>
-        <ul class="devices" id="invites"></ul>
-      </section>
-
-      <section id="pen-code-card" class="panel pen-code-card" hidden>
-        <div class="section-head">
-          <h3 id="pen-code-title">Invite a group (pen code)</h3>
-          <span id="pen-code-badge" class="tag">Off</span>
-        </div>
-        <p class="muted hint" id="pen-code-intro">Turn this on when several people are joining at once (family, club, or team rollout). Anyone with the link can join as a regular member until it expires or hits the limit — then turn it off.</p>
-
-        <div id="pen-code-closed">
-          <form id="pen-code-open-form" class="pen-code-form" novalidate>
-            <label class="pen-code-field">
-              <span>Stays active for</span>
-              <select id="pen-code-ttl">
-                <option value="1h">1 hour</option>
-                <option value="24h" selected>24 hours</option>
-                <option value="7d">7 days</option>
-              </select>
-            </label>
-            <label class="pen-code-field">
-              <span>Max joins</span>
-              <input id="pen-code-max-uses" type="number" min="1" max="100" value="10">
-            </label>
-            <button class="primary" id="pen-code-open-btn" type="submit">Turn on group code</button>
-          </form>
-          <p class="muted small pen-code-cap" id="pen-code-closed-cap" hidden></p>
-        </div>
-
-        <div id="pen-code-open" hidden>
-          <p class="pen-code-meta" id="pen-code-meta"></p>
-          <p class="muted small pen-code-cap" id="pen-code-cap-note" hidden></p>
-
-          <p class="callout warn" id="pen-code-restart-note" hidden></p>
-
-          <div id="pen-code-active-wrap" class="link-reveal" hidden>
-            <div class="qr">
-              <img id="pen-code-qr" alt="QR code for the group pen code">
-              <div class="info">
-                <p id="pen-code-url-label">Share this link or QR code:</p>
-                <div class="linkbox" id="pen-code-url"></div>
-                <p class="copy-row">
-                  <button id="pen-code-copy-url" type="button">Copy link</button>
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <div class="pen-code-actions">
-            <div class="pen-code-extend-group">
-              <select id="pen-code-extend-ttl" aria-label="Extend duration">
-                <option value="1h">1 hour</option>
-                <option value="24h" selected>24 hours</option>
-                <option value="7d">7 days</option>
-              </select>
-              <button id="pen-code-extend-btn" type="button">Extend time</button>
-            </div>
-            <button id="pen-code-rotate-btn" class="link" type="button">Replace code</button>
-            <button id="pen-code-close-btn" class="link danger" type="button">Turn off code</button>
-          </div>
-          <p class="muted small pen-code-helper">Replace code invalidates the old link and generates a new one. Turn off code stops new joins immediately (people already in stay connected).</p>
-        </div>
-
-        <div id="pen-code-leak" class="pen-code-leak" hidden>
-          <p class="small" id="pen-code-leak-summary"></p>
-          <p class="muted small" id="pen-code-leak-skipped" hidden></p>
-          <p class="btn-row">
-            <button id="pen-code-revoke-btn" class="link danger" type="button">Remove members</button>
-          </p>
-        </div>
-
-        <p class="muted small" id="pen-code-info" role="status" aria-live="polite" hidden></p>
-        <p class="error" id="pen-code-err" role="alert" hidden></p>
-      </section>
-    </div>
-
-    <!-- View 4: Activity (admin audit log) -->
-    <div id="view-activity" class="view-pane" hidden>
-      <section id="audit" class="panel">
-        <div class="section-head">
-          <h2 id="audit-title">Recent activity</h2>
-          <div class="head-actions">
-            <span class="muted small herd-count" id="audit-count"></span>
-            <button id="audit-refresh" class="link" type="button">Refresh</button>
-          </div>
-        </div>
-        <p class="muted hint" id="audit-intro">Audit log of membership changes, invites, device enrollments, and site names in this pen.</p>
-        <p class="muted hint" id="audit-empty" hidden>No activity recorded yet.</p>
-        <ul class="devices audit-list" id="audit-list"></ul>
-        <p class="more-row"><button id="audit-more" type="button" hidden>Show more</button></p>
-        <p class="error" id="audit-err" role="alert" hidden></p>
-      </section>
-    </div>
-
-    <!-- View 5: Settings (Plan & billing summary + Delete this pen danger zone) -->
-    <div id="view-settings" class="view-pane" hidden>
-      <section id="settings-plan" class="panel">
-        <div class="section-head">
-          <h2 id="settings-plan-title">Pen &amp; plan</h2>
-        </div>
-        <dl class="settings-kv" id="settings-kv"></dl>
-        <p class="btn-row" id="settings-renew-row" hidden></p>
-        <p class="error" id="settings-plan-err" role="alert" hidden></p>
-      </section>
-
-      <section id="pen-delete" class="panel danger-panel" hidden>
-        <div class="section-head">
-          <h2>Delete this pen</h2>
-        </div>
-        <p class="muted hint" id="pen-delete-intro">Permanently shut down <strong id="pen-delete-name"></strong> and cancel any active subscription.</p>
-        <div id="pen-delete-open-row" class="btn-row">
-          <button id="pen-delete-open" class="btn-danger-outline" type="button">Delete this pen&hellip;</button>
-        </div>
-        <div id="pen-delete-confirm-box" class="delete-confirm-box" hidden>
-          <p class="delete-lead">Deleting <strong id="pen-delete-lead-name"></strong> takes effect immediately:</p>
-          <ul class="delete-bullets" id="pen-delete-bullets"></ul>
-          <form id="pen-delete-form" class="delete-form" novalidate>
-            <label for="pen-delete-input" id="pen-delete-label">Type the pen name to confirm</label>
-            <div class="row">
-              <input id="pen-delete-input" autocomplete="off" autocapitalize="none" spellcheck="false" required>
-              <button id="pen-delete-go" class="btn-danger" type="submit" disabled>Delete this pen permanently</button>
-              <button id="pen-delete-cancel" class="link" type="button">Cancel</button>
-            </div>
-          </form>
-          <p class="error" id="pen-delete-err" role="alert" hidden></p>
-        </div>
-      </section>
-    </div>
-  </main>
-</div>
+<footer class="foot">
+  <p class="foot-links" id="foot-links">
+    <a href="https://hogman.network/docs/" target="_blank" rel="noopener noreferrer">Docs</a> &middot;
+    <a href="https://hogman.network/docs/faq.html" target="_blank" rel="noopener noreferrer">FAQ</a>
+  </p>
+  <p class="foot-tagline" id="foot-tagline">Keep a clean pen.</p>
+</footer>
 
 <div id="copy-toast" class="copy-toast" role="status" aria-live="polite" hidden></div>
 <script type="module" src="/portal.js"></script>

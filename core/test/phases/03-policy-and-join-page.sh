@@ -71,7 +71,7 @@ offers_none()  { api "$1" GET /api/me | jq -e '(.can_invite or .is_admin) | not'
 check "the ledger lists it as open"   invite_open
 check "the home page offers alice the keeper controls" offers_keeper alice-laptop-tools
 check "and offers bob neither"        offers_none bob-tools
-check "the home page has people"      fetch "home.$ZONE" 'People in this pen'
+check "the home page links to the local dashboard" fetch "home.$ZONE" 'id="open-dashboard-link"'
 check "the home page has the pen directory" fetch "home.$ZONE" 'Shared in this pen'
 herd_finds_bob() {  # searched on the registrar, with his devices counted
   api alice-laptop-tools GET '/api/admin/herd?q=bo' | jq -e '.total >= 1 and any(.members[]; .handle == "bob" and .devices >= 1)'

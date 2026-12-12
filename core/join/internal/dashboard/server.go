@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/link"
@@ -171,6 +172,10 @@ type removeSiteRequest struct {
 
 type removeDeviceRequest struct {
 	DeviceID int64 `json:"device_id"`
+}
+
+type penDeleteRequest struct {
+	Confirm string `json:"confirm"`
 }
 
 type inviteRequest struct {
@@ -452,6 +457,10 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/pens/{zone}/rename-site", s.requireAPI(true, s.handleRenameSite))
 	mux.HandleFunc("POST /api/pens/{zone}/remove-site", s.requireAPI(true, s.handleRemoveSite))
 	mux.HandleFunc("POST /api/pens/{zone}/remove-device", s.requireAPI(true, s.handleRemoveDevice))
+	mux.HandleFunc("POST /api/pens/{zone}/add-device", s.requireAPI(true, s.handleAddDevice))
+	mux.HandleFunc("POST /api/pens/{zone}/billing/renew", s.requireAPI(true, s.handleBillingRenew))
+	mux.HandleFunc("POST /api/pens/{zone}/pen/delete", s.requireAPI(true, s.handlePenDelete))
+	mux.HandleFunc("GET /api/pens/{zone}/audit", s.requireAPI(false, s.handleAudit))
 	mux.HandleFunc("POST /api/pens/{zone}/invite", s.requireAPI(true, s.handleInvite))
 	mux.HandleFunc("POST /api/pens/{zone}/kick", s.requireAPI(true, s.handleKick))
 	mux.HandleFunc("POST /api/pens/{zone}/machine/overview", s.requireAPI(true, s.handleMachineOverview))
@@ -1342,6 +1351,58 @@ func (s *Server) handleRemoveDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.proxyAgentJSON(w, r, pen, 30*time.Second, http.MethodPost, "/pen-lock/dashboard/remove-device", req)
+}
+
+func (s *Server) handleAddDevice(w http.ResponseWriter, r *http.Request) {
+	pen, ok := s.resolvePen(w, r)
+	if !ok {
+		return
+	}
+	var empty struct{}
+	if err := decodeOptionalJSONBody(w, r, &empty); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	s.proxyAgentJSON(w, r, pen, 20*time.Second, http.MethodPost, "/pen-lock/dashboard/add-device", nil)
+}
+
+func (s *Server) handleBillingRenew(w http.ResponseWriter, r *http.Request) {
+	pen, ok := s.resolvePen(w, r)
+	if !ok {
+		return
+	}
+	var empty struct{}
+	if err := decodeOptionalJSONBody(w, r, &empty); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	s.proxyAgentJSON(w, r, pen, 20*time.Second, http.MethodPost, "/pen-lock/dashboard/billing/renew", nil)
+}
+
+func (s *Server) handlePenDelete(w http.ResponseWriter, r *http.Request) {
+	pen, ok := s.resolvePen(w, r)
+	if !ok {
+		return
+	}
+	var req penDeleteRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	req.Confirm = strings.TrimSpace(req.Confirm)
+	if req.Confirm == "" || utf8.RuneCountInString(req.Confirm) > 63 {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "confirm pen name is required (max 63 characters)"})
+		return
+	}
+	s.proxyAgentJSON(w, r, pen, 20*time.Second, http.MethodPost, "/pen-lock/dashboard/pen/delete", req)
+}
+
+func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
+	pen, ok := s.resolvePen(w, r)
+	if !ok {
+		return
+	}
+	s.proxyAgentJSON(w, r, pen, 20*time.Second, http.MethodGet, "/pen-lock/dashboard/audit", nil)
 }
 
 func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {

@@ -79,7 +79,7 @@ func TestResolvePenConnWithHostedCopyAndBehavior(t *testing.T) {
 		"  2) beta.pens.example.test",
 		"Other pens this computer only hosts sites for (each site needs its own command):",
 		"  - gamma.pens.example.test (hosting: media)",
-		"Want to share on another pen? Open that pen's home page → Shared → Share something → On another computer, and paste the command it gives you.",
+		"Want to share on another pen? Open your dashboard (https://my.<handle>.<pen> or run 'hogman ui' on a joined device) → Connected computers → + Connect a computer.",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("picker output missing %q\n--- output ---\n%s", want, out)
@@ -107,19 +107,19 @@ func TestResolvePenConnWithHostedCopyAndBehavior(t *testing.T) {
 		t.Fatalf("missing other-pen hint when no hosted-only pens exist:\n%s", outBuf.String())
 	}
 
-	// 3. Explicit --pen matching a hosted-only pen explains why and points to Add a site.
+	// 3. Explicit --pen matching a hosted-only pen explains why and points to the dashboard.
 	_, err = ResolvePenConnWithHosted(joined, hosted, "gamma", uNoHosted)
 	if err == nil ||
 		!strings.Contains(err.Error(), "this computer only shares items for gamma.pens.example.test (not joined as a personal device).") ||
-		!strings.Contains(err.Error(), "open https://home.gamma.pens.example.test → Shared → Share something → On another computer") {
+		!strings.Contains(err.Error(), "open your dashboard (https://my.<handle>.gamma.pens.example.test or run 'hogman ui' on a joined device) → Connected computers → + Connect a computer") {
 		t.Fatalf("--pen gamma err = %v", err)
 	}
 
-	// 4. Explicit --pen matching nothing points to joined pens + Share something.
+	// 4. Explicit --pen matching nothing points to joined pens + dashboard.
 	_, err = ResolvePenConnWithHosted(joined, hosted, "missing", uNoHosted)
 	if err == nil ||
 		!strings.Contains(err.Error(), "this computer isn't joined to missing (joined pens: alpha.pens.example.test, beta.pens.example.test).") ||
-		!strings.Contains(err.Error(), "open that pen's home page → Shared → Share something → On another computer") {
+		!strings.Contains(err.Error(), "open your dashboard (https://my.<handle>.<pen> or run 'hogman ui' on a joined device) → Connected computers → + Connect a computer") {
 		t.Fatalf("--pen missing err = %v", err)
 	}
 

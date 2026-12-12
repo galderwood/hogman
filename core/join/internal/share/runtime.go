@@ -135,7 +135,7 @@ func openNodeWithMonitor(ctx context.Context, dir string, c *state.ShareConfig, 
 	}
 	if !server {
 		node.Close()
-		return nil, nil, nil, nil, Permanent(clierr.Errorf("that link adds a personal device, which can't be visited. Use a one-time setup link (from Shared → Share something → On another computer on your pen's home page)"))
+		return nil, nil, nil, nil, Permanent(clierr.Errorf("that link adds a personal device, which can't be visited. Use a one-time setup link (from your dashboard → Connected computers → + Connect a computer)"))
 	}
 	a := agent.New(ac, node)
 	pool, err := penapi.TestACMECAPool()
@@ -990,7 +990,7 @@ func FormatFreshCertError(fqdn, name, zone string, err error, cleanRollback bool
 	var me *penapi.HomeAPIError
 	rollbackNote := fmt.Sprintf("Nothing was left behind: the name %s is free again.", name)
 	if !cleanRollback {
-		rollbackNote = fmt.Sprintf("Cleanup could not be fully confirmed; check Sites and Devices on home.%s before sharing again.", zone)
+		rollbackNote = fmt.Sprintf("Cleanup could not be fully confirmed; check your dashboard for %s before sharing again.", zone)
 	}
 	if errors.As(err, &me) && me.Status == http.StatusTooManyRequests {
 		if hint := retryAfterHint(me.RetryAfter); hint != "" {
@@ -1068,7 +1068,7 @@ func GiveBackDeviceWith(ctx context.Context, hc *http.Client, c *state.ShareConf
 	case penapi.SelfDeleteMissingID:
 		return clierr.Errorf("home.%s did not report this share's device ID", c.Zone)
 	case penapi.SelfDeleteUnconfirmed:
-		return clierr.Errorf("could not confirm removal of the share's server on %s; check Devices on home.%s", c.Zone, c.Zone)
+		return clierr.Errorf("could not confirm removal of the share's server on %s; check Devices in your dashboard", c.Zone)
 	default:
 		return clierr.Errorf("the pen would not remove the share's server: %v", res.Err)
 	}

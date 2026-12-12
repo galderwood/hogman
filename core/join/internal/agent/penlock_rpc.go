@@ -1595,6 +1595,18 @@ func (a *Agent) handlePenLockRPC(w http.ResponseWriter, r *http.Request) {
 		a.rpcDashboardRemoveSite(w, r)
 	case "/pen-lock/dashboard/remove-device":
 		a.rpcDashboardRemoveDevice(w, r)
+	case "/pen-lock/dashboard/add-device":
+		a.rpcDashboardAddDevice(w, r)
+	case "/pen-lock/dashboard/billing/renew":
+		a.rpcDashboardBillingRenew(w, r)
+	case "/pen-lock/dashboard/pen/delete":
+		a.rpcDashboardPenDelete(w, r)
+	case "/pen-lock/dashboard/audit":
+		if r.Method != http.MethodGet {
+			writePenLockRPCError(w, http.StatusMethodNotAllowed, "GET required")
+			return
+		}
+		a.rpcDashboardAudit(w, r)
 	case "/pen-lock/dashboard/machine/overview":
 		a.rpcDashboardMachineOverview(w, r)
 	case "/pen-lock/dashboard/machine/folders":

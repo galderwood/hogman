@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Keep shared web JS, CSS, and icon assets in sync across core/join-page/,
+# Keep shared web CSS and icon assets in sync across core/join-page/,
 # core/portal/, and browser-ext/src/shared/icons/.
 #
 # Usage:
@@ -17,7 +17,6 @@ esac
 
 # Pairs: "<canonical>:<replica>"
 pairs=(
-  "core/join-page/commands.js:core/portal/js/share_commands.js"
   "core/join-page/tokens.css:core/portal/tokens.css"
   "core/join-page/base.css:core/portal/base.css"
   "core/join-page/hogman-32.png:core/portal/hogman-32.png"

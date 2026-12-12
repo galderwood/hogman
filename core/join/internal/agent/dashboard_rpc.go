@@ -510,28 +510,63 @@ func (a *Agent) dashboardLocalDeps() (penlockrt.LocalTKAClient, func(context.Con
 	return lc, lc.Status, hc, http.StatusOK, nil
 }
 
-// resolveActiveSiteBinding inspects local PinState (read-only) for an active,
+// resolveActiveSiteBinding inspects PinState (read-only) for an active,
 // non-tombstoned, non-revoked SiteAttestation for fqdn.
+//
+// It returns (zero, false, nil) ONLY when verify.ResolveSite definitively
+// reports no active binding (ErrSiteNotFound or ErrSiteUnshared). Any other
+// verification error (such as ErrRevLogGap, ErrClockUnsynced, or ErrRevoked)
+// is returned so callers fail closed instead of treating an unverifiable state
+// as "unbound".
 func resolveActiveSiteBinding(
 	pin *penlockrt.PinState,
 	snap verify.AuthoritySnapshot,
 	rev verify.RevocationState,
 	fqdn string,
 	nowUnix int64,
-) (verify.SiteResolution, bool) {
+) (verify.SiteResolution, bool, error) {
 	if pin == nil || fqdn == "" {
-		return verify.SiteResolution{}, false
+		return verify.SiteResolution{}, false, verify.ErrAuthorityNotReady
 	}
 	candidates := penlockrt.CollectSiteCandidates(pin, fqdn)
-	if len(candidates) == 0 {
-		return verify.SiteResolution{}, false
-	}
 	res, err := verify.ResolveSite(snap, rev, fqdn, candidates, pin.MinObservedSiteSeq[fqdn], nowUnix, pin.OwnerWatermarkUnix)
-	var zero [penlock.PubKeySize]byte
-	if err != nil || res.IsTombstone || res.NodePubKey == zero {
-		return verify.SiteResolution{}, false
+	if err != nil {
+		if errors.Is(err, verify.ErrSiteNotFound) || errors.Is(err, verify.ErrSiteUnshared) {
+			return verify.SiteResolution{}, false, nil
+		}
+		return verify.SiteResolution{}, false, err
 	}
-	return res, true
+	var zero [penlock.PubKeySize]byte
+	if res.IsTombstone || res.NodePubKey == zero {
+		return verify.SiteResolution{}, false, nil
+	}
+	return res, true, nil
+}
+
+// isValidPrivateShareFQDN verifies fqdn has the exact single top-level random
+// private-name format allocated by registrar (^[a-z][a-z0-9]{11}$ under zone),
+// preventing a compromised remote machine from returning a dotted
+// <app>.<member>.<zone> name and squatting another member's namespace.
+func isValidPrivateShareFQDN(fqdn, zone string) bool {
+	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(zone)), ".")
+	normFQDN := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), ".")
+	if normZone == "" || !strings.HasSuffix(normFQDN, "."+normZone) {
+		return false
+	}
+	label := strings.TrimSuffix(normFQDN, "."+normZone)
+	if len(label) != 12 || strings.Contains(label, ".") {
+		return false
+	}
+	if label[0] < 'a' || label[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(label); i++ {
+		c := label[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
 }
 
 // buildVerifiedLocalMaps extracts cryptographically verified, non-expired,
@@ -590,7 +625,7 @@ func buildVerifiedLocalMaps(
 		}
 	}
 	for fqdn := range fqdnSet {
-		if res, ok := resolveActiveSiteBinding(pin, snap, rev, fqdn, nowUnix); ok {
+		if res, ok, err := resolveActiveSiteBinding(pin, snap, rev, fqdn, nowUnix); err == nil && ok {
 			verifiedSites[fqdn] = res.NodePubKey
 		}
 	}
@@ -1587,12 +1622,22 @@ func (a *Agent) executeDashboardApproveMachine(
 			return nil, http.StatusBadRequest, errors.New("verified_console_site_sas is required when console_fqdn is specified")
 		}
 		// Fail closed BEFORE signing L1/L2 if console_fqdn is already bound to a
-		// different server or if the caller's out-of-band Site SAS does not match.
+		// different server, if local state cannot be verified (e.g. revlog gap or
+		// unsynced clock), or if the caller's out-of-band Site SAS does not match.
+		if hc != nil {
+			if _, syncErr := a.PenLockMgr.SyncFromControl(ctx, hc, a.Cfg.Zone); syncErr != nil {
+				return nil, http.StatusConflict, fmt.Errorf("cannot verify existing console_fqdn binding for %s: control sync failed: %v", consoleFQDN, syncErr)
+			}
+		}
 		pin, snap, rev, serr := a.PenLockMgr.Snapshots()
 		if serr != nil {
 			return nil, http.StatusConflict, serr
 		}
-		if existing, ok := resolveActiveSiteBinding(pin, snap, rev, consoleFQDN, a.now().Unix()); ok && existing.NodePubKey != pub32 {
+		existing, hasExisting, berr := resolveActiveSiteBinding(pin, snap, rev, consoleFQDN, a.now().Unix())
+		if berr != nil {
+			return nil, http.StatusConflict, fmt.Errorf("cannot verify existing console_fqdn binding for %s: %v", consoleFQDN, berr)
+		}
+		if hasExisting && existing.NodePubKey != pub32 {
 			return nil, http.StatusConflict, fmt.Errorf("console_fqdn %s is already attested to a different server", consoleFQDN)
 		}
 		wantSiteSAS, sasErr := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, pub32, consoleFQDN)
@@ -1641,11 +1686,14 @@ func (a *Agent) executeDashboardApproveMachine(
 	// out-of-band VerifiedConsoleSiteSAS directly to executePenLockSiteAttest
 	// (never fabricating ExpectedSAS inside the agent).
 	if consoleFQDN != "" && kind == penlock.KindServer {
+		noOverride := false
 		_, _, aerr := a.executePenLockSiteAttest(ctx, lc, statusFn, hc, PenLockSiteAttestReq{
 			FQDN:          consoleFQDN,
 			NodePubKeyHex: nodePubHex,
+			OwnerOverride: &noOverride,
 			ExpectedSAS:   verifiedConsoleSiteSAS,
 			MemberUID:     req.MemberUID,
+			RefuseRebind:  true,
 		})
 		if aerr != nil {
 			warnings = append(warnings, fmt.Sprintf("console site attestation failed: %v", aerr))
@@ -1734,10 +1782,13 @@ func (a *Agent) executeDashboardApproveSite(
 		nodePubHex = cand.NodePubKeyHex
 	}
 
+	noOverride := false
 	attestResp, status, err := a.executePenLockSiteAttest(ctx, lc, statusFn, hc, PenLockSiteAttestReq{
 		FQDN:          fqdn,
 		NodePubKeyHex: nodePubHex,
+		OwnerOverride: &noOverride,
 		ExpectedSAS:   verifiedSAS,
+		RefuseRebind:  true,
 	})
 	if err != nil {
 		return nil, status, err
@@ -2298,13 +2349,17 @@ func (a *Agent) completeMachineShare(
 	}
 
 	// Prevent a compromised remote machine from hijacking a different site name
-	// by returning an unexpected share.fqdn when a named share was requested.
+	// or squatting another member's <app>.<member>.<zone> namespace.
 	if !isPrivate {
 		expectedFQDN := shortNameToFQDN(reqName, a.Cfg.Zone)
 		if !strings.EqualFold(shareFQDN, expectedFQDN) {
 			return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
 				Error: fmt.Sprintf("remote machine returned unexpected share fqdn %q (expected %q)", shareFQDN, expectedFQDN),
 			}
+		}
+	} else if !isValidPrivateShareFQDN(shareFQDN, a.Cfg.Zone) {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("remote machine returned invalid private share fqdn %q (must be a single 12-character random top-level label)", shareFQDN),
 		}
 	}
 
@@ -2313,41 +2368,34 @@ func (a *Agent) completeMachineShare(
 		shareRaw = json.RawMessage(rawResp)
 	}
 
-	// Refuse automatic SiteAttestation (and never overwrite via OwnerOverride) if:
-	//  - shareFQDN is already attested to a different server, OR
-	//  - isPrivate is true and shareFQDN already resolves to ANY active site in PinState.
-	pin, snap, rev, serr := a.PenLockMgr.Snapshots()
-	if serr == nil {
-		if existing, ok := resolveActiveSiteBinding(pin, snap, rev, shareFQDN, a.now().Unix()); ok {
-			if isPrivate {
-				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
-					Error: fmt.Sprintf("refusing automatic attestation: private share %s collides with an existing active site", shareFQDN),
-					Code:  "site_attestation_conflict",
-				}
-			}
-			if existing.NodePubKey != serverPub32 {
-				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
-					Error: fmt.Sprintf("refusing automatic attestation: site %s is already attested to a different server", shareFQDN),
-					Code:  "site_attestation_conflict",
-				}
-			}
-		}
-	}
-
-	// Automatically sign Pen Lock SiteAttestation binding (shareFQDN, serverPub32).
+	// Automatically sign Pen Lock SiteAttestation binding (shareFQDN, serverPub32)
+	// with OwnerOverride=false and post-sync fail-closed binding checks inside
+	// executePenLockSiteAttest so stale local state can never silently rebind
+	// another member's or server's site (D-80).
 	attested := false
 	attestWarning := ""
+	_, snap, _, serr := a.PenLockMgr.Snapshots()
 	if serr != nil {
 		attestWarning = fmt.Sprintf("Pen Lock authority unavailable for automatic site attestation: %v", serr)
 	} else if siteSAS, sasErr := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, serverPub32, shareFQDN); sasErr != nil {
 		attestWarning = fmt.Sprintf("could not compute Site SAS for %s: %v", shareFQDN, sasErr)
 	} else {
+		noOverride := false
 		_, _, aerr := a.executePenLockSiteAttest(ctx, lc, statusFn, hc, PenLockSiteAttestReq{
-			FQDN:          shareFQDN,
-			NodePubKeyHex: hex.EncodeToString(serverPub32[:]),
-			ExpectedSAS:   siteSAS.Numeric,
+			FQDN:              shareFQDN,
+			NodePubKeyHex:     hex.EncodeToString(serverPub32[:]),
+			OwnerOverride:     &noOverride,
+			ExpectedSAS:       siteSAS.Numeric,
+			RefuseRebind:      !isPrivate,
+			RefuseAnyExisting: isPrivate,
 		})
 		if aerr != nil {
+			if errors.Is(aerr, errSiteBindingConflict) {
+				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+					Error: fmt.Sprintf("refusing automatic attestation: %v", aerr),
+					Code:  "site_attestation_conflict",
+				}
+			}
 			attestWarning = fmt.Sprintf("automatic site attestation failed for %s: %v", shareFQDN, aerr)
 		} else {
 			attested = true
@@ -2407,8 +2455,9 @@ func (a *Agent) executeDashboardMachineStopShare(
 	}
 
 	rawShareFQDN := strings.TrimSpace(req.FQDN)
-	if rawShareFQDN == "" && strings.TrimSpace(req.Name) != "" {
-		rawShareFQDN = shortNameToFQDN(req.Name, a.Cfg.Zone)
+	rawName := strings.TrimSpace(req.Name)
+	if rawShareFQDN == "" && rawName != "" {
+		rawShareFQDN = shortNameToFQDN(rawName, a.Cfg.Zone)
 	}
 	shareFQDN := normalizeSiteFQDN(rawShareFQDN, a.Cfg.Zone)
 	if err := penlock.ValidateSiteFQDNForOwner(shareFQDN, a.Cfg.Zone); err != nil {
@@ -2416,19 +2465,42 @@ func (a *Agent) executeDashboardMachineStopShare(
 			Error: fmt.Sprintf("invalid share fqdn: %v", err),
 		}
 	}
+	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Cfg.Zone)), ".")
+	canonicalShortName := strings.TrimSuffix(shareFQDN, "."+normZone)
+	forwardName := ""
+	if rawName != "" {
+		nameFQDN := normalizeSiteFQDN(shortNameToFQDN(strings.TrimSuffix(strings.ToLower(rawName), "."+normZone), a.Cfg.Zone), a.Cfg.Zone)
+		if !strings.EqualFold(nameFQDN, shareFQDN) {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+				Error: "share name does not match fqdn",
+			}
+		}
+		forwardName = canonicalShortName
+	}
 	if strings.EqualFold(shareFQDN, normFQDN) {
 		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
 			Error: "cannot stop active machine console route",
 		}
 	}
 
-	// Refuse cross-server stop/tombstone: if shareFQDN is currently attested to a
-	// different server than serverPub32, fail closed 403 before calling remote or unsharing.
-	if pin, snap, rev, serr := a.PenLockMgr.Snapshots(); serr == nil {
-		if existing, ok := resolveActiveSiteBinding(pin, snap, rev, shareFQDN, a.now().Unix()); ok && existing.NodePubKey != serverPub32 {
-			return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
-				Error: fmt.Sprintf("forbidden: site %s is attested to a different server", shareFQDN),
-			}
+	// Refuse cross-server stop/tombstone (fail closed if Pen Lock state cannot
+	// be verified, e.g. revlog gap or unsynced clock, or if shareFQDN is attested
+	// to a different server than serverPub32).
+	pin, snap, rev, serr := a.PenLockMgr.Snapshots()
+	if serr != nil {
+		return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("cannot verify site ownership for %s: %v", shareFQDN, serr),
+		}
+	}
+	existing, hasExisting, berr := resolveActiveSiteBinding(pin, snap, rev, shareFQDN, a.now().Unix())
+	if berr != nil {
+		return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("cannot verify site ownership for %s: %v", shareFQDN, berr),
+		}
+	}
+	if hasExisting && existing.NodePubKey != serverPub32 {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("forbidden: site %s is attested to a different server", shareFQDN),
 		}
 	}
 
@@ -2436,7 +2508,7 @@ func (a *Agent) executeDashboardMachineStopShare(
 	remotePayload := remoteConsoleShareStopReq{
 		Zone: a.Cfg.Zone,
 		FQDN: shareFQDN,
-		Name: strings.TrimSpace(req.Name),
+		Name: forwardName,
 	}
 	_, remoteStatus, remoteErr := a.doRemoteMachineRequest(ctx, hc, normFQDN, http.MethodPost, "/api/shares/stop", remotePayload)
 	if remoteErr != nil {

@@ -1164,6 +1164,24 @@ func TestDashboardApproveSite(t *testing.T) {
 	if err != nil || resolved.NodePubKey != srvRaw {
 		t.Fatalf("ResolveVerifiedSite(%s) = (%+v, %v)", fqdn, resolved, err)
 	}
+	if resolved.Site.Attestation.OwnerOverride {
+		t.Fatalf("approve-site signed with OwnerOverride=true, want false")
+	}
+
+	// Nit #5: approve-site MUST refuse rebinding an already-attested site to a different server!
+	otherSrvNP := key.NewNode().Public()
+	otherSrvRaw := penlock.NodePublicBytes(otherSrvNP)
+	otherSAS, _ := penlock.ComputeSiteSAS(zone, sid, otherSrvRaw, fqdn)
+	if _, status, err := a.executeDashboardApproveSite(context.Background(), nil, nil, hc, DashboardApproveSiteReq{
+		FQDN:            fqdn,
+		ServerTarget:    otherSrvNP.String(),
+		VerifiedSiteSAS: otherSAS.Numeric,
+	}); err == nil || status != http.StatusConflict {
+		t.Fatalf("approve-site rebinding to other server: status=%d err=%v, want 409", status, err)
+	}
+	if resolvedAfter, rerr := a.PenLockMgr.ResolveVerifiedSite(fqdn, now); rerr != nil || resolvedAfter.NodePubKey != srvRaw {
+		t.Fatalf("approve-site rebind disturbed binding: res=%+v err=%v", resolvedAfter, rerr)
+	}
 }
 
 func TestDashboardRenameRemoveSiteAndDevice(t *testing.T) {
@@ -1417,6 +1435,14 @@ func TestDashboardMachineRelays_SSRFAndEndToEnd(t *testing.T) {
 	}); rerr == nil || status != http.StatusForbidden {
 		t.Fatalf("cross-server stop-share: status=%d err=%+v, want 403", status, rerr)
 	}
+	// Nit #6: stop-share with mismatched req.Name vs req.FQDN MUST fail 400 with ZERO HTTP requests!
+	if _, status, rerr := a.executeDashboardMachineStopShare(context.Background(), nil, failIfCalledHC, DashboardMachineStopShareReq{
+		ConsoleFQDN: approvedConsole,
+		FQDN:        "photos." + zone,
+		Name:        "billing",
+	}); rerr == nil || status != http.StatusBadRequest {
+		t.Fatalf("mismatched stop-share name vs fqdn: status=%d err=%+v, want 400", status, rerr)
+	}
 	if res, rerr := a.PenLockMgr.ResolveVerifiedSite(serverBSiteFQDN, now); rerr != nil || res.NodePubKey != srvBRaw {
 		t.Fatalf("Server B site was disturbed by cross-server stop-share: res=%+v err=%v", res, rerr)
 	}
@@ -1426,6 +1452,12 @@ func TestDashboardMachineRelays_SSRFAndEndToEnd(t *testing.T) {
 
 	// 2. End-to-end verified relays + hijack defense tests!
 	createdShareFQDN := "photos." + zone
+	existingPrivateFQDN := "abcd1234ef56." + zone
+	if err := a.PenLockMgr.MergeLocalSiteAttestation(
+		signTestSiteAtt(t, edPriv, zone, sid, genHash, existingPrivateFQDN, srvBRaw[:], ownerUID, 1, now-50, now+3600),
+	); err != nil {
+		t.Fatal(err)
+	}
 	var (
 		gotCreateReq remoteConsoleShareCreateReq
 		gotStopReq   remoteConsoleShareStopReq
@@ -1482,6 +1514,12 @@ func TestDashboardMachineRelays_SSRFAndEndToEnd(t *testing.T) {
 			}
 			if cr.Private && cr.Note == "collide-server-b" {
 				return jsonResp(http.StatusCreated, `{"ok":true,"share":{"fqdn":"`+serverBSiteFQDN+`"}}`), nil
+			}
+			if cr.Private && cr.Note == "squat-member" {
+				return jsonResp(http.StatusCreated, `{"ok":true,"share":{"fqdn":"app.bob.`+zone+`"}}`), nil
+			}
+			if cr.Private && cr.Note == "collide-private-12" {
+				return jsonResp(http.StatusCreated, `{"ok":true,"share":{"fqdn":"`+existingPrivateFQDN+`"}}`), nil
 			}
 			fqdn := cr.Name + "." + cr.Zone
 			if cr.Private {
@@ -1542,6 +1580,9 @@ func TestDashboardMachineRelays_SSRFAndEndToEnd(t *testing.T) {
 	if err != nil || resolved.NodePubKey != srvRaw {
 		t.Fatalf("expected auto-attested share %s to resolve to srvRaw, got (%+v, %v)", createdShareFQDN, resolved, err)
 	}
+	if resolved.Site.Attestation.OwnerOverride {
+		t.Fatalf("machine/share signed %s with OwnerOverride=true, want false", createdShareFQDN)
+	}
 
 	// 2c. MUST-FIX #1: Compromised remote returning mismatched share.fqdn (victim.<zone> instead of hijacktest.<zone>) MUST fail 502 & NOT attest!
 	if _, status, rerr := a.executeDashboardMachineShare(context.Background(), nil, nil, relayHC, DashboardMachineShareReq{
@@ -1567,16 +1608,41 @@ func TestDashboardMachineRelays_SSRFAndEndToEnd(t *testing.T) {
 		t.Fatalf("Server B's %s binding was hijacked: res=%+v err=%v", serverBSiteFQDN, res, rerr)
 	}
 
-	// 2e. MUST-FIX #1: Private share colliding with ANY existing active site (same server OR different server) MUST fail 409!
-	for _, note := range []string{"collide-existing", "collide-server-b"} {
+	// 2e. Should-Fix #4: Private share MUST enforce exact 12-char random top-level label format
+	//     (rejecting dotted <app>.<member>.<zone> squatting and non-private names with 502)
+	//     AND reject any collision with an existing active 12-char site with 409!
+	for _, note := range []string{"collide-existing", "collide-server-b", "squat-member"} {
 		if _, status, rerr := a.executeDashboardMachineShare(context.Background(), nil, nil, relayHC, DashboardMachineShareReq{
 			ConsoleFQDN: approvedConsole,
 			Private:     true,
 			Target:      "8080",
 			Note:        note,
-		}); rerr == nil || status != http.StatusConflict {
-			t.Fatalf("private share collision (%s): status=%d err=%+v, want 409", note, status, rerr)
+		}); rerr == nil || status != http.StatusBadGateway {
+			t.Fatalf("private share invalid format/squat (%s): status=%d err=%+v, want 502", note, status, rerr)
 		}
+	}
+	if _, rerr := a.PenLockMgr.ResolveVerifiedSite("app.bob."+zone, now); !errors.Is(rerr, verify.ErrSiteNotFound) {
+		t.Fatalf("squatted private share app.bob.%s MUST NOT be attested, got %v", zone, rerr)
+	}
+	if _, status, rerr := a.executeDashboardMachineShare(context.Background(), nil, nil, relayHC, DashboardMachineShareReq{
+		ConsoleFQDN: approvedConsole,
+		Private:     true,
+		Target:      "8080",
+		Note:        "collide-private-12",
+	}); rerr == nil || status != http.StatusConflict || rerr.Code != "site_attestation_conflict" {
+		t.Fatalf("private share collision with existing 12-char site: status=%d err=%+v, want 409 site_attestation_conflict", status, rerr)
+	}
+	privResp, status, rerr := a.executeDashboardMachineShare(context.Background(), nil, nil, relayHC, DashboardMachineShareReq{
+		ConsoleFQDN: approvedConsole,
+		Private:     true,
+		Target:      "8080",
+		Note:        "fresh-private",
+	})
+	if rerr != nil || status != http.StatusOK || !privResp.OK || !privResp.Attested || privResp.FQDN != "randpriv1234."+zone {
+		t.Fatalf("fresh valid private share failed: status=%d err=%+v resp=%+v", status, rerr, privResp)
+	}
+	if privRes, perr := a.PenLockMgr.ResolveVerifiedSite("randpriv1234."+zone, now); perr != nil || privRes.NodePubKey != srvRaw || privRes.Site.Attestation.OwnerOverride {
+		t.Fatalf("fresh private share resolution = (%+v, %v), want srvRaw with OwnerOverride=false", privRes, perr)
 	}
 
 	// 2f. Dangerous target 409 propagation preserves confirm_token & code.
@@ -1782,4 +1848,247 @@ func containsString(list []string, target string) bool {
 		}
 	}
 	return false
+}
+
+// TestDashboardNoSilentRebindAndFailClosedBinding verifies:
+//   - Blocker #2 (D-80): When Bob has attested app.bob.<zone> to Server B on
+//     control and the owner's local PinState is stale, clicking Share on Server M
+//     syncs Bob's attestation BEFORE signing, refuses with 409 site_attestation_conflict,
+//     never uses OwnerOverride=true, and leaves Bob's binding intact.
+//   - Should-Fix #3: resolveActiveSiteBinding fails closed on ErrRevLogGap and
+//     ErrClockUnsynced across machine/share, approve-machine, approve-site, and
+//     stop-share (never treating an unverifiable state as "unbound").
+func TestDashboardNoSilentRebindAndFailClosedBinding(t *testing.T) {
+	t.Parallel()
+	zone := "rebind.pens.example.test"
+	now := int64(1_760_000_000)
+	a, tlPriv, ownerEd, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+
+	ownerUID := uuid.Must(uuid.NewV7()).String()
+	bobUID := uuid.Must(uuid.NewV7()).String()
+	_, bobPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobPub := bobPriv.Public().(ed25519.PublicKey)
+
+	// Owner's approved machine M (console already attested in local PinState and control).
+	srvMNP := key.NewNode().Public()
+	srvMRaw := penlock.NodePublicBytes(srvMNP)
+	consoleM := "boxm12345678." + zone
+	srvMDevRaw := signTestDeviceAtt(t, ownerEd, zone, sid, genHash, srvMRaw, ownerUID, "alice", penlock.KindServer, "box-m", now-50, now+3600)
+	if err := a.PenLockMgr.MergeLocalDeviceAttestation(srvMDevRaw); err != nil {
+		t.Fatal(err)
+	}
+	consoleMSiteRaw := signTestSiteAtt(t, ownerEd, zone, sid, genHash, consoleM, srvMRaw[:], ownerUID, 1, now-50, now+3600)
+	if err := a.PenLockMgr.MergeLocalSiteAttestation(consoleMSiteRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bob's delegated Server B + SiteAttestation for app.bob.<zone> exist ONLY on control
+	// (NOT yet synced into the owner's local PinState!).
+	bobDelRaw, err := penlock.SignMemberDelegation(ownerEd, penlock.MemberDelegation{
+		Version:      penlock.SchemaVersion,
+		PenZone:      zone,
+		TKAStateID:   sid[:],
+		MemberID:     bobUID,
+		Handle:       "bob",
+		MemberPubKey: bobPub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      genHash[:],
+		IssuedAt:     now - 50,
+		ExpiresAt:    now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvBNP := key.NewNode().Public()
+	srvBRaw := penlock.NodePublicBytes(srvBNP)
+	bobSrvDevRaw, err := penlock.SignDeviceAttestation(bobPriv, penlock.DeviceAttestation{
+		Version:     penlock.SchemaVersion,
+		PenZone:     zone,
+		TKAStateID:  sid[:],
+		NodePubKey:  srvBRaw[:],
+		MemberID:    bobUID,
+		Handle:      "bob",
+		Kind:        penlock.KindServer,
+		RoleEpoch:   1,
+		DeviceLabel: "bob-box",
+		TKAHead:     genHash[:],
+		IssuedAt:    now - 40,
+		ExpiresAt:   now + 3600,
+		Delegation:  bobDelRaw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobSiteFQDN := "app.bob." + zone
+	bobSiteRaw, err := penlock.SignSiteAttestation(bobPriv, penlock.SiteAttestation{
+		Version:       penlock.SchemaVersion,
+		PenZone:       zone,
+		TKAStateID:    sid[:],
+		FQDN:          bobSiteFQDN,
+		NodePubKey:    srvBRaw[:],
+		MemberID:      bobUID,
+		SiteSeq:       1,
+		OwnerOverride: false,
+		TKAHead:       genHash[:],
+		IssuedAt:      now - 30,
+		ExpiresAt:     now + 3600,
+		Delegation:    bobDelRaw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify owner's local PinState is genuinely stale before the call.
+	if _, rerr := a.PenLockMgr.ResolveVerifiedSite(bobSiteFQDN, now); !errors.Is(rerr, verify.ErrSiteNotFound) {
+		t.Fatalf("expected stale owner PinState before sync, got %v", rerr)
+	}
+
+	ctrlStatePayload, err := json.Marshal(map[string]any{
+		"member_delegations": []string{base64.StdEncoding.EncodeToString(bobDelRaw)},
+		"device_attestations": []string{
+			base64.StdEncoding.EncodeToString(srvMDevRaw),
+			base64.StdEncoding.EncodeToString(bobSrvDevRaw),
+		},
+		"site_attestations": []string{
+			base64.StdEncoding.EncodeToString(consoleMSiteRaw),
+			base64.StdEncoding.EncodeToString(bobSiteRaw),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var postPenLockCalls atomic.Int32
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == "home."+zone && r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state":
+			return jsonResp(http.StatusOK, string(ctrlStatePayload)), nil
+		case r.URL.Host == "home."+zone && r.Method == http.MethodPost && r.URL.Path == "/api/pen-lock/state":
+			postPenLockCalls.Add(1)
+			return jsonResp(http.StatusOK, `{"ok":true}`), nil
+		case r.URL.Host == consoleM && r.Method == http.MethodPost && r.URL.Path == "/api/shares":
+			var cr remoteConsoleShareCreateReq
+			_ = json.NewDecoder(r.Body).Decode(&cr)
+			fqdn := cr.Name + "." + cr.Zone
+			return jsonResp(http.StatusCreated, `{"ok":true,"share":{"fqdn":"`+fqdn+`","name":"`+cr.Name+`","zone":"`+cr.Zone+`"}}`), nil
+		default:
+			return jsonResp(http.StatusNotFound, `{}`), nil
+		}
+	})}
+
+	// 1. Owner clicks 1-click Share for app.bob on Machine M while local PinState is stale ->
+	//    MUST sync Bob's attestation, return 409 site_attestation_conflict, and NOT upload any attestation!
+	_, status, rerr := a.executeDashboardMachineShare(context.Background(), nil, nil, hc, DashboardMachineShareReq{
+		ConsoleFQDN: consoleM,
+		Name:        "app.bob",
+		TargetType:  "port",
+		Target:      "8080",
+	})
+	if rerr == nil || status != http.StatusConflict || rerr.Code != "site_attestation_conflict" {
+		t.Fatalf("stale-pin owner share on Bob's site: status=%d err=%+v, want 409 site_attestation_conflict", status, rerr)
+	}
+	if postPenLockCalls.Load() != 0 {
+		t.Fatalf("owner uploaded %d Pen Lock state mutations despite Bob's existing binding, want 0", postPenLockCalls.Load())
+	}
+	res, err := a.PenLockMgr.ResolveVerifiedSite(bobSiteFQDN, now)
+	if err != nil || res.NodePubKey != srvBRaw || res.Site.Attestation.OwnerOverride {
+		t.Fatalf("Bob's binding was overwritten or lost: res=%+v err=%v", res, err)
+	}
+
+	// 2. Should-Fix #3: ErrRevLogGap and ErrClockUnsynced MUST fail closed in resolveActiveSiteBinding
+	//    and across approve-machine, approve-site, machine/share, and stop-share!
+	revGapEntry, err := penlock.SignRevocationEntry(ownerEd, penlock.RevocationEntry{
+		Version:     penlock.SchemaVersion,
+		PenZone:     zone,
+		TKAStateID:  sid[:],
+		Seq:         2, // gap: Seq 1 is missing!
+		PrevHash:    bytes.Repeat([]byte{0xab}, penlock.HashSize),
+		KeyAddedAUM: genHash[:],
+		IssuedAt:    now - 10,
+		Revocations: []penlock.RevocationTarget{{
+			TargetType: penlock.RevTargetSite,
+			FQDN:       "unrelated." + zone,
+			MinSiteSeq: 1,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gapPin := a.PenLockMgr.PinStateSnapshot()
+	gapPin.RevocationEntries = append(gapPin.RevocationEntries, base64.StdEncoding.EncodeToString(revGapEntry))
+	if err := a.PenLockMgr.SetPinState(&gapPin); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct unit check on resolveActiveSiteBinding with 0 local candidates for fresh.<zone>:
+	pinSnap, authSnap, revSnap, err := a.PenLockMgr.Snapshots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, berr := resolveActiveSiteBinding(pinSnap, authSnap, revSnap, "fresh."+zone, now); !errors.Is(berr, verify.ErrRevLogGap) || ok {
+		t.Fatalf("resolveActiveSiteBinding with revlog gap = (ok=%v, err=%v), want ErrRevLogGap", ok, berr)
+	}
+	// Clock unsynced (now before OwnerWatermarkUnix - drift):
+	if _, ok, berr := resolveActiveSiteBinding(pinSnap, authSnap, verify.RevocationState{}, "fresh."+zone, pinSnap.OwnerWatermarkUnix-86400); !errors.Is(berr, verify.ErrClockUnsynced) || ok {
+		t.Fatalf("resolveActiveSiteBinding with unsynced clock = (ok=%v, err=%v), want ErrClockUnsynced", ok, berr)
+	}
+
+	// approve-site MUST fail closed 409 on ErrRevLogGap!
+	freshFQDN := "freshgap." + zone
+	freshSAS, _ := penlock.ComputeSiteSAS(zone, sid, srvMRaw, freshFQDN)
+	emptyCtrlHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "home."+zone && r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state" {
+			return jsonResp(http.StatusOK, `{}`), nil
+		}
+		if r.URL.Host == consoleM && r.Method == http.MethodPost && r.URL.Path == "/api/shares" {
+			return jsonResp(http.StatusCreated, `{"ok":true,"share":{"fqdn":"`+freshFQDN+`"}}`), nil
+		}
+		return jsonResp(http.StatusOK, `{"ok":true}`), nil
+	})}
+	if _, status, err := a.executeDashboardApproveSite(context.Background(), nil, nil, emptyCtrlHC, DashboardApproveSiteReq{
+		FQDN:            freshFQDN,
+		ServerTarget:    srvMNP.String(),
+		VerifiedSiteSAS: freshSAS.Numeric,
+	}); err == nil || status != http.StatusConflict {
+		t.Fatalf("approve-site with revlog gap: status=%d err=%v, want 409", status, err)
+	}
+
+	// approve-machine MUST fail closed 409 on ErrRevLogGap BEFORE signing L1!
+	lc := &dashboardTestTKAClient{initTestTKAClient: newInitTestTKAClient(tlPriv)}
+	newSrvNP := key.NewNode().Public()
+	newSrvRaw := penlock.NodePublicBytes(newSrvNP)
+	newDevSAS, _ := penlock.ComputeDeviceSAS(zone, sid, newSrvRaw, penlock.KindServer)
+	newConFQDN := "gapbox123456." + zone
+	newConSAS, _ := penlock.ComputeSiteSAS(zone, sid, newSrvRaw, newConFQDN)
+	if _, status, err := a.executeDashboardApproveMachine(context.Background(), lc, nil, emptyCtrlHC, DashboardApproveMachineReq{
+		NodePubKeyHex:          hex.EncodeToString(newSrvRaw[:]),
+		MemberUID:              ownerUID,
+		Handle:                 "alice",
+		Kind:                   penlock.KindServer,
+		VerifiedSAS:            newDevSAS.Numeric,
+		ConsoleFQDN:            newConFQDN,
+		VerifiedConsoleSiteSAS: newConSAS.Numeric,
+	}); err == nil || status != http.StatusConflict || len(lc.signedNodes) != 0 {
+		t.Fatalf("approve-machine with revlog gap: status=%d err=%v signed=%d, want 409 & 0 signed", status, err, len(lc.signedNodes))
+	}
+
+	// completeMachineShare MUST fail closed 409 site_attestation_conflict on ErrRevLogGap!
+	if _, status, rerr := a.completeMachineShare(
+		context.Background(), nil, nil, emptyCtrlHC,
+		consoleM, srvMRaw, "freshgap", false,
+		[]byte(`{"ok":true,"share":{"fqdn":"`+freshFQDN+`"}}`),
+	); rerr == nil || status != http.StatusConflict || rerr.Code != "site_attestation_conflict" {
+		t.Fatalf("completeMachineShare with revlog gap: status=%d err=%+v, want 409 site_attestation_conflict", status, rerr)
+	}
+
+	// stop-share MUST fail closed on ErrRevLogGap (before verifyApprovedConsoleFQDN / resolveActiveSiteBinding)!
+	if _, status, rerr := a.executeDashboardMachineStopShare(context.Background(), nil, emptyCtrlHC, DashboardMachineStopShareReq{
+		ConsoleFQDN: consoleM,
+		FQDN:        freshFQDN,
+	}); rerr == nil || (status != http.StatusConflict && status != http.StatusForbidden) {
+		t.Fatalf("stop-share with revlog gap: status=%d err=%+v, want 403/409", status, rerr)
+	}
 }

@@ -222,6 +222,8 @@ func (a *Agent) serveLocalDashboardCONNECT(w http.ResponseWriter, r *http.Reques
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    localDashboardMaxHeaderBytes,
 		BaseContext: func(net.Listener) context.Context {
@@ -432,8 +434,9 @@ func (a *Agent) discoverLocalDashboardHandle(ctx context.Context, dir string, lo
 }
 
 // runLocalDashboardCertLoop discovers the member's handle if unknown, then
-// obtains and renews a public ACME TLS certificate for my.<handle>.<zone>
-// strictly in memory for local proxy termination (never binding WireGuard).
+// obtains and renews a public ACME TLS certificate for my.<handle>.<zone>,
+// persisting certmagic state under 0700 dashboard-certs/ and serving it
+// strictly inside the local loopback proxy (never binding WireGuard).
 func (a *Agent) runLocalDashboardCertLoop(ctx context.Context, dir string, logger *slog.Logger) {
 	if logger == nil {
 		logger = slog.Default()

@@ -223,7 +223,7 @@ func (a *Agent) tryOnDemandPenLockSync(reqCtx context.Context) bool {
 	syncFn := a.SyncPenLock
 	if syncFn == nil && a.PenLockMgr != nil {
 		syncFn = func(sctx context.Context) error {
-			hc, err := a.meshHTTPClient()
+			hc, err := a.controlSyncHTTPClient()
 			if err != nil {
 				return err
 			}

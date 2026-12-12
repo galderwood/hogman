@@ -36,6 +36,7 @@ const (
 	launchTokenTTL      = 5 * time.Minute
 	maxAuthFailures     = 16
 	maxEmbeddedSessions = 32
+	embeddedSessionTTL  = 12 * time.Hour
 	defaultProbeWindow  = 6 * time.Second
 	maxProbeWorkers     = 8
 
@@ -55,8 +56,9 @@ const (
 )
 
 type sessionPair struct {
-	bearer string
-	csrf   string
+	bearer    string
+	csrf      string
+	expiresAt time.Time
 }
 
 // ServerOptions configures the local unified Hogman dashboard server.
@@ -313,6 +315,8 @@ func (s *Server) Start(ctx context.Context) error {
 	httpSrv := &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    64 << 10,
 	}
@@ -642,11 +646,24 @@ func (s *Server) expectedOrigin() string {
 }
 
 func (s *Server) verifyEmbeddedSession(gotBearer, gotCSRF []byte, hasCSRF bool) (bearerOK, pairOK bool) {
+	now := s.nowFn()
 	s.mu.Lock()
 	var sessions []sessionPair
 	if !s.closed && len(s.embeddedSessions) > 0 {
-		sessions = make([]sessionPair, len(s.embeddedSessions))
-		copy(sessions, s.embeddedSessions)
+		// Prune expired sessions opportunistically so only live sessions are
+		// eligible for authentication.
+		live := s.embeddedSessions[:0]
+		for _, sess := range s.embeddedSessions {
+			if sess.expiresAt.IsZero() || !now.After(sess.expiresAt) {
+				live = append(live, sess)
+			}
+		}
+		clear(s.embeddedSessions[len(live):])
+		s.embeddedSessions = live
+		if len(live) > 0 {
+			sessions = make([]sessionPair, len(live))
+			copy(sessions, live)
+		}
 	}
 	s.mu.Unlock()
 
@@ -863,23 +880,34 @@ func (s *Server) handleEmbeddedAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := s.nowFn()
+	expiresAt := now.Add(embeddedSessionTTL)
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		writeJSON(w, http.StatusServiceUnavailable, errorResponse{OK: false, Error: "dashboard server is closed"})
 		return
 	}
+	// Prune expired sessions before applying the maxEmbeddedSessions cap.
+	live := s.embeddedSessions[:0]
+	for _, sess := range s.embeddedSessions {
+		if sess.expiresAt.IsZero() || !now.After(sess.expiresAt) {
+			live = append(live, sess)
+		}
+	}
+	clear(s.embeddedSessions[len(live):])
+	s.embeddedSessions = live
+
+	newSess := sessionPair{
+		bearer:    bearerTok,
+		csrf:      csrfTok,
+		expiresAt: expiresAt,
+	}
 	if len(s.embeddedSessions) >= maxEmbeddedSessions {
 		copy(s.embeddedSessions, s.embeddedSessions[1:])
-		s.embeddedSessions[len(s.embeddedSessions)-1] = sessionPair{
-			bearer: bearerTok,
-			csrf:   csrfTok,
-		}
+		s.embeddedSessions[len(s.embeddedSessions)-1] = newSess
 	} else {
-		s.embeddedSessions = append(s.embeddedSessions, sessionPair{
-			bearer: bearerTok,
-			csrf:   csrfTok,
-		})
+		s.embeddedSessions = append(s.embeddedSessions, newSess)
 	}
 	s.mu.Unlock()
 

@@ -1199,4 +1199,20 @@ func TestResolveLockedTargetOnDemandSyncAdmitsNewSiteAndSkipsRevoked(t *testing.
 	if syncCalls.Load() != 1 {
 		t.Fatalf("cooldown violated: syncCalls = %d, want 1", syncCalls.Load())
 	}
+
+	// 4. controlSyncHTTPClient MUST strictly refuse any host other than home.<zone>:443.
+	ctrlHC, err := a.controlSyncHTTPClient()
+	if err != nil {
+		t.Fatalf("controlSyncHTTPClient: %v", err)
+	}
+	tr, ok := ctrlHC.Transport.(*http.Transport)
+	if !ok || tr.DialContext == nil {
+		t.Fatalf("controlSyncHTTPClient missing Transport.DialContext")
+	}
+	if _, derr := tr.DialContext(context.Background(), "tcp", "other."+zone+":443"); !errors.Is(derr, errLockedPolicyDenied) {
+		t.Fatalf("controlSyncHTTPClient dial non-home err=%v, want errLockedPolicyDenied", derr)
+	}
+	if _, derr := tr.DialContext(context.Background(), "tcp", "home."+zone+":80"); !errors.Is(derr, errLockedPolicyDenied) {
+		t.Fatalf("controlSyncHTTPClient dial port 80 err=%v, want errLockedPolicyDenied", derr)
+	}
 }

@@ -200,6 +200,33 @@ func (a *Agent) meshHTTPClient() (*http.Client, error) {
 	}, nil
 }
 
+func (a *Agent) controlSyncHTTPClient() (*http.Client, error) {
+	pool, err := penapi.TestACMECAPool()
+	if err != nil {
+		return nil, err
+	}
+	wantHost := "home." + strings.ToLower(strings.TrimSuffix(a.Cfg.Zone, "."))
+	return &http.Client{
+		Timeout: agentOnDemandSyncTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				if !strings.EqualFold(strings.TrimSuffix(host, "."), wantHost) || port != "443" {
+					return nil, fmt.Errorf("%w: control sync restricted to %s:443", errLockedPolicyDenied, wantHost)
+				}
+				return a.dialLocked(ctx, wantHost, "443")
+			},
+			TLSClientConfig: &tls.Config{RootCAs: pool},
+		},
+	}, nil
+}
+
 func (a *Agent) bootstrapCoreHTTPClient() (*http.Client, error) {
 	pool, err := penapi.TestACMECAPool()
 	if err != nil {
@@ -901,6 +928,8 @@ type PenLockPendingSiteDTO struct {
 	IsOwnerSigner bool   `json:"is_owner_signer"`
 }
 
+var errSiteBindingConflict = errors.New("site attestation binding conflict")
+
 type PenLockSiteAttestReq struct {
 	FQDN               string `json:"fqdn"`
 	NodePubKeyHex      string `json:"node_pubkey_hex"`
@@ -909,6 +938,8 @@ type PenLockSiteAttestReq struct {
 	MemberUID          string `json:"member_uid,omitempty"`
 	DeviceLabel        string `json:"device_label,omitempty"`
 	EnsureServerDevice bool   `json:"ensure_server_device,omitempty"`
+	RefuseRebind       bool   `json:"refuse_rebind,omitempty"`
+	RefuseAnyExisting  bool   `json:"refuse_any_existing,omitempty"`
 }
 
 type PenLockSiteAttestResp struct {
@@ -3340,7 +3371,9 @@ func (a *Agent) executePenLockSiteAttest(
 	req PenLockSiteAttestReq,
 ) (*PenLockSiteAttestResp, int, error) {
 	if hc != nil {
-		_, _ = a.PenLockMgr.SyncFromControl(ctx, hc, a.Cfg.Zone)
+		if _, syncErr := a.PenLockMgr.SyncFromControl(ctx, hc, a.Cfg.Zone); syncErr != nil && (req.RefuseRebind || req.RefuseAnyExisting) {
+			return nil, http.StatusConflict, fmt.Errorf("%w: failed to sync Pen Lock state before attesting %s: %v", errSiteBindingConflict, normalizeSiteFQDN(req.FQDN, a.Cfg.Zone), syncErr)
+		}
 	}
 	pin, snap, rev, err := a.PenLockMgr.Snapshots()
 	if err != nil {
@@ -3368,6 +3401,20 @@ func (a *Agent) executePenLockSiteAttest(
 	}
 
 	nowUnix := a.now().Unix()
+	if req.RefuseRebind || req.RefuseAnyExisting {
+		existing, hasExisting, berr := resolveActiveSiteBinding(pin, snap, rev, fqdn, nowUnix)
+		if berr != nil {
+			return nil, http.StatusConflict, fmt.Errorf("%w: cannot verify existing binding for %s: %v", errSiteBindingConflict, fqdn, berr)
+		}
+		if hasExisting {
+			if req.RefuseAnyExisting {
+				return nil, http.StatusConflict, fmt.Errorf("%w: site %s collides with an existing active site", errSiteBindingConflict, fqdn)
+			}
+			if existing.NodePubKey != nodePub {
+				return nil, http.StatusConflict, fmt.Errorf("%w: site %s is already attested to a different server", errSiteBindingConflict, fqdn)
+			}
+		}
+	}
 	isOwner, signerPriv, del, delRaw, serr := a.resolveLocalSiteSigner(pin, snap, rev, nowUnix)
 	if serr != nil {
 		return nil, http.StatusForbidden, serr

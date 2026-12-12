@@ -1556,3 +1556,62 @@ func TestEmbeddedHTTPSRequireAPIMethodsAndOrigins(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedHTTPSSessionTTL(t *testing.T) {
+	cfgBase := t.TempDir()
+	zone := "ttl.pens.example.test"
+	writeTestPenConfig(t, cfgBase, zone, "127.0.0.1:17403")
+	host := "my.alice." + zone
+
+	curNow := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	srv, err := NewServer(ServerOptions{
+		Mode:          ModeEmbeddedHTTPS,
+		AllowedHostFn: func() string { return host },
+		ConfigBase:    cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			return fmt.Errorf("offline")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+	srv.nowFn = func() time.Time { return curNow }
+
+	bearer, csrf := authEmbeddedTab(t, srv, host)
+
+	// Valid just before embeddedSessionTTL expires.
+	curNow = curNow.Add(embeddedSessionTTL - time.Second)
+	respOK := doEmbeddedReq(srv, http.MethodGet, host, "/api/pens", map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Authorization":  "Bearer " + bearer,
+		csrfHeaderName:   csrf,
+	}, "")
+	respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("session before TTL status = %d, want 200", respOK.StatusCode)
+	}
+
+	// Expired past embeddedSessionTTL MUST return 401 and allow fresh re-auth.
+	curNow = curNow.Add(2 * time.Second)
+	respExpired := doEmbeddedReq(srv, http.MethodGet, host, "/api/pens", map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Authorization":  "Bearer " + bearer,
+		csrfHeaderName:   csrf,
+	}, "")
+	respExpired.Body.Close()
+	if respExpired.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired embedded session status = %d, want 401", respExpired.StatusCode)
+	}
+
+	bearer2, csrf2 := authEmbeddedTab(t, srv, host)
+	respRenewed := doEmbeddedReq(srv, http.MethodGet, host, "/api/pens", map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Authorization":  "Bearer " + bearer2,
+		csrfHeaderName:   csrf2,
+	}, "")
+	respRenewed.Body.Close()
+	if respRenewed.StatusCode != http.StatusOK {
+		t.Fatalf("renewed embedded session status = %d, want 200", respRenewed.StatusCode)
+	}
+}

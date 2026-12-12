@@ -2157,7 +2157,15 @@ func clonePenState(ps *PenState) *PenState {
 // ---------------------------------------------------------------------------
 
 type penLockManagerAdapter struct {
-	mgr *penlockrt.Manager
+	mgr    *penlockrt.Manager
+	syncFn func(context.Context) error
+}
+
+func (a *penLockManagerAdapter) SyncPenLock(ctx context.Context) error {
+	if a == nil || a.syncFn == nil {
+		return nil
+	}
+	return a.syncFn(ctx)
 }
 
 func (a *penLockManagerAdapter) IsLocked() bool {
@@ -2534,7 +2542,7 @@ func (r *tsnetPenRuntime) PenLockVerifier() PenLockVerifier {
 	if r.mgr == nil {
 		return nil
 	}
-	return &penLockManagerAdapter{mgr: r.mgr}
+	return &penLockManagerAdapter{mgr: r.mgr, syncFn: r.SyncPenLock}
 }
 
 func (r *tsnetPenRuntime) NodePublicKey() ([penlock.PubKeySize]byte, error) {

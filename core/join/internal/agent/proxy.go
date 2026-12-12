@@ -20,6 +20,7 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/peerstatus"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
 	"github.com/galderwood/hogman/core/join/internal/state"
 )
@@ -203,6 +204,79 @@ var (
 	errLockedNotReady     = errors.New("pen lock: authority verification not ready")
 )
 
+const (
+	agentOnDemandSyncInterval = 10 * time.Second
+	agentOnDemandSyncTimeout  = 10 * time.Second
+)
+
+func isRetryablePenLockSiteErr(err error) bool {
+	return errors.Is(err, verify.ErrSiteNotFound) ||
+		errors.Is(err, penlockrt.ErrAttestationNotFound) ||
+		errors.Is(err, verify.ErrRevLogGap) ||
+		errors.Is(err, verify.ErrExpired) ||
+		errors.Is(err, verify.ErrUnknownAuthorityKey) ||
+		errors.Is(err, verify.ErrAuthorityNotReady) ||
+		errors.Is(err, penlockrt.ErrTKAStillSyncing)
+}
+
+func (a *Agent) tryOnDemandPenLockSync(reqCtx context.Context) bool {
+	syncFn := a.SyncPenLock
+	if syncFn == nil && a.PenLockMgr != nil {
+		syncFn = func(sctx context.Context) error {
+			hc, err := a.meshHTTPClient()
+			if err != nil {
+				return err
+			}
+			_, err = a.PenLockMgr.SyncFromControl(sctx, hc, a.Cfg.Zone)
+			return err
+		}
+	}
+	if syncFn == nil {
+		return false
+	}
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	a.penLockSyncMu.Lock()
+	if waitCh := a.penLockSyncInFlight; waitCh != nil {
+		a.penLockSyncMu.Unlock()
+		select {
+		case <-waitCh:
+			return true
+		case <-reqCtx.Done():
+			return false
+		}
+	}
+	now := a.now()
+	if !a.penLockLastSyncAt.IsZero() && now.Sub(a.penLockLastSyncAt) < agentOnDemandSyncInterval {
+		a.penLockSyncMu.Unlock()
+		return false
+	}
+	a.penLockLastSyncAt = now
+	done := make(chan struct{})
+	a.penLockSyncInFlight = done
+	a.penLockSyncMu.Unlock()
+
+	syncCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), agentOnDemandSyncTimeout)
+	go func() {
+		defer func() {
+			cancel()
+			a.penLockSyncMu.Lock()
+			a.penLockSyncInFlight = nil
+			a.penLockSyncMu.Unlock()
+			close(done)
+		}()
+		_ = syncFn(syncCtx)
+	}()
+
+	select {
+	case <-done:
+		return true
+	case <-reqCtx.Done():
+		return false
+	}
+}
+
 func (a *Agent) resolveLockedTarget(ctx context.Context, host string) (expectedPub [penlock.PubKeySize]byte, targetIP netip.Addr, err error) {
 	var zero [penlock.PubKeySize]byte
 	if _, perr := netip.ParseAddr(host); perr == nil {
@@ -246,6 +320,9 @@ func (a *Agent) resolveLockedTarget(ctx context.Context, host string) (expectedP
 	}
 
 	res, rerr := a.PenLock.ResolveVerifiedSite(norm, a.now().Unix())
+	if rerr != nil && isRetryablePenLockSiteErr(rerr) && a.tryOnDemandPenLockSync(ctx) {
+		res, rerr = a.PenLock.ResolveVerifiedSite(norm, a.now().Unix())
+	}
 	if rerr != nil {
 		if errors.Is(rerr, verify.ErrRevLogGap) || errors.Is(rerr, verify.ErrClockUnsynced) || errors.Is(rerr, verify.ErrAuthorityNotReady) {
 			return zero, netip.Addr{}, rerr

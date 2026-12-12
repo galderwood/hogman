@@ -50,8 +50,9 @@ type Agent struct {
 	// network for anything else, so a pen whose DNS answered 127.0.0.1, a LAN
 	// address or another tailnet's 100.x address would otherwise reach it.
 	IsPeer                 func(ctx context.Context, ip netip.Addr) bool
-	PenLock                PenLockSiteResolver
-	PeerIPByNodeKey        func(ctx context.Context, nodePub [penlock.PubKeySize]byte) (netip.Addr, error)
+	PenLock                  PenLockSiteResolver
+	SyncPenLock              func(ctx context.Context) error
+	PeerIPByNodeKey          func(ctx context.Context, nodePub [penlock.PubKeySize]byte) (netip.Addr, error)
 	VerifyPeerNodeKeyForIP func(ctx context.Context, ip netip.Addr, expectedPub [penlock.PubKeySize]byte) error
 	ReloadMeshNode         func(ctx context.Context) error
 	LiveStatus             func(ctx context.Context) (up bool, needsLogin bool, reason string, ok bool)
@@ -81,6 +82,10 @@ type Agent struct {
 	rpcNonceMu sync.Mutex
 	rpcNonces  map[string]time.Time
 	relinkMu   sync.Mutex
+
+	penLockSyncMu       sync.Mutex
+	penLockLastSyncAt   time.Time
+	penLockSyncInFlight chan struct{}
 
 	localDashMu               sync.RWMutex
 	dashboardHandle           string

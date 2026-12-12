@@ -63,8 +63,9 @@ func parseProcNetTCPPeerUID(r io.Reader, isV6 bool, peerIP netip.Addr, peerPort 
 	sc := bufio.NewScanner(r)
 	first := true
 	var (
-		matchedUID int
-		matches    int
+		matchedUID   int
+		matchedInode string
+		matched      bool
 	)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -78,7 +79,7 @@ func parseProcNetTCPPeerUID(r io.Reader, isV6 bool, peerIP netip.Addr, peerPort 
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 8 {
+		if len(fields) < 10 {
 			continue
 		}
 		if fields[3] != "01" { // TCP_ESTABLISHED
@@ -96,13 +97,21 @@ func parseProcNetTCPPeerUID(r io.Reader, isV6 bool, peerIP netip.Addr, peerPort 
 		if err != nil || uid < 0 {
 			return 0, false
 		}
-		matches++
-		if matches > 1 {
+		inode := fields[9]
+		if matched {
+			// Linux /proc/net/tcp seq_file can emit the identical established
+			// socket (same non-zero inode + same UID) twice during concurrent
+			// hash-table churn; reject any different UID or inode fail-closed.
+			if uid == matchedUID && inode != "" && inode != "0" && inode == matchedInode {
+				continue
+			}
 			return 0, false
 		}
+		matched = true
 		matchedUID = uid
+		matchedInode = inode
 	}
-	if matches != 1 {
+	if !matched {
 		return 0, false
 	}
 	return matchedUID, true
@@ -179,4 +188,133 @@ func matchLsofEstablishedPeer(out []byte, wantUID int, peerHP, serverHP string) 
 		}
 	}
 	return matchedPID != ""
+}
+
+const (
+	linuxAFInet             = 2
+	linuxAFInet6            = 10
+	linuxIPProtoTCP         = 6
+	linuxTCPEstablished     = 1
+	linuxNetlinkSockDiag    = 4
+	linuxSockDiagByFamily   = 20
+	linuxNLMsgError         = 2
+	linuxNLMsgFlagRequest   = 1
+	linuxNLMsgHdrLen        = 16
+	linuxInetDiagReqV2Len   = 56
+	linuxInetDiagMsgLen     = 72
+	linuxInetDiagNoCookie32 = 0xffffffff
+)
+
+// buildInetDiagReqV2 encodes a Linux NETLINK_SOCK_DIAG SOCK_DIAG_BY_FAMILY
+// exact-socket lookup request (nlmsghdr + inet_diag_req_v2, 72 bytes) for an
+// ESTABLISHED TCP socket matching (peerIP:peerPort -> serverIP:serverPort).
+func buildInetDiagReqV2(family uint8, seq uint32, peerIP netip.Addr, peerPort uint16, serverIP netip.Addr, serverPort uint16) ([]byte, error) {
+	if family != linuxAFInet && family != linuxAFInet6 {
+		return nil, fmt.Errorf("unsupported inet_diag family %d", family)
+	}
+	buf := make([]byte, linuxNLMsgHdrLen+linuxInetDiagReqV2Len)
+	// struct nlmsghdr (16 bytes, native endian)
+	binary.NativeEndian.PutUint32(buf[0:4], uint32(len(buf)))
+	binary.NativeEndian.PutUint16(buf[4:6], linuxSockDiagByFamily)
+	binary.NativeEndian.PutUint16(buf[6:8], linuxNLMsgFlagRequest)
+	binary.NativeEndian.PutUint32(buf[8:12], seq)
+	binary.NativeEndian.PutUint32(buf[12:16], 0)
+
+	// struct inet_diag_req_v2 (56 bytes at offset 16)
+	req := buf[linuxNLMsgHdrLen:]
+	req[0] = family
+	req[1] = linuxIPProtoTCP
+	req[2] = 0 // idiag_ext
+	req[3] = 0 // pad
+	binary.NativeEndian.PutUint32(req[4:8], 1<<linuxTCPEstablished)
+
+	// struct inet_diag_sockid (48 bytes at req[8:56])
+	binary.BigEndian.PutUint16(req[8:10], peerPort)
+	binary.BigEndian.PutUint16(req[10:12], serverPort)
+	if family == linuxAFInet {
+		src4 := peerIP.Unmap().As4()
+		dst4 := serverIP.Unmap().As4()
+		copy(req[12:16], src4[:])
+		copy(req[28:32], dst4[:])
+	} else {
+		src16 := peerIP.As16()
+		dst16 := serverIP.As16()
+		copy(req[12:28], src16[:])
+		copy(req[28:44], dst16[:])
+	}
+	binary.NativeEndian.PutUint32(req[44:48], 0) // idiag_if
+	binary.NativeEndian.PutUint32(req[48:52], linuxInetDiagNoCookie32)
+	binary.NativeEndian.PutUint32(req[52:56], linuxInetDiagNoCookie32)
+	return buf, nil
+}
+
+// parseInetDiagReply parses a single NETLINK_SOCK_DIAG reply for buildInetDiagReqV2,
+// strictly validating sequence number, family, TCP_ESTABLISHED state, and the
+// exact 4-tuple before returning idiag_uid.
+// Returns (uid, found, nlErrno, err):
+//   - found=true, err=nil: exact ESTABLISHED socket matched and uid verified
+//   - found=false, nlErrno!=0, err=nil: kernel returned NLMSG_ERROR with errno (e.g. ENOENT=2)
+//   - err!=nil: malformed/unexpected netlink reply
+func parseInetDiagReply(buf []byte, family uint8, wantSeq uint32, peerIP netip.Addr, peerPort uint16, serverIP netip.Addr, serverPort uint16) (uid int, found bool, nlErrno int, err error) {
+	if len(buf) < linuxNLMsgHdrLen {
+		return 0, false, 0, errors.New("short netlink reply")
+	}
+	msgLen := int(binary.NativeEndian.Uint32(buf[0:4]))
+	msgType := binary.NativeEndian.Uint16(buf[4:6])
+	msgSeq := binary.NativeEndian.Uint32(buf[8:12])
+	if msgLen < linuxNLMsgHdrLen || msgLen > len(buf) {
+		return 0, false, 0, fmt.Errorf("invalid netlink message length %d (buf=%d)", msgLen, len(buf))
+	}
+	if msgSeq != wantSeq {
+		return 0, false, 0, fmt.Errorf("unexpected netlink sequence %d (want %d)", msgSeq, wantSeq)
+	}
+	payload := buf[linuxNLMsgHdrLen:msgLen]
+	if msgType == linuxNLMsgError {
+		if len(payload) < 4 {
+			return 0, false, 0, errors.New("short NLMSG_ERROR payload")
+		}
+		code := int(int32(binary.NativeEndian.Uint32(payload[0:4])))
+		if code < 0 {
+			code = -code
+		}
+		return 0, false, code, nil
+	}
+	if msgType != linuxSockDiagByFamily {
+		return 0, false, 0, fmt.Errorf("unexpected netlink message type %d", msgType)
+	}
+	if len(payload) < linuxInetDiagMsgLen {
+		return 0, false, 0, fmt.Errorf("short inet_diag_msg payload %d", len(payload))
+	}
+	if payload[0] != family || payload[1] != linuxTCPEstablished {
+		return 0, false, 0, nil
+	}
+	gotSport := binary.BigEndian.Uint16(payload[4:6])
+	gotDport := binary.BigEndian.Uint16(payload[6:8])
+	if gotSport != peerPort || gotDport != serverPort {
+		return 0, false, 0, nil
+	}
+	if family == linuxAFInet {
+		wantSrc := peerIP.Unmap().As4()
+		wantDst := serverIP.Unmap().As4()
+		var gotSrc, gotDst [4]byte
+		copy(gotSrc[:], payload[8:12])
+		copy(gotDst[:], payload[24:28])
+		if gotSrc != wantSrc || gotDst != wantDst {
+			return 0, false, 0, nil
+		}
+	} else {
+		wantSrc := peerIP.As16()
+		wantDst := serverIP.As16()
+		var gotSrc, gotDst [16]byte
+		copy(gotSrc[:], payload[8:24])
+		copy(gotDst[:], payload[24:40])
+		if gotSrc != wantSrc || gotDst != wantDst {
+			return 0, false, 0, nil
+		}
+	}
+	rawUID := binary.NativeEndian.Uint32(payload[64:68])
+	if rawUID > 0x7fffffff {
+		return 0, false, 0, errors.New("invalid inet_diag uid")
+	}
+	return int(rawUID), true, 0, nil
 }

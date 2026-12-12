@@ -213,4 +213,90 @@ func TestPeerUIDParsers(t *testing.T) {
 			t.Fatal("matchLsofEstablishedPeer carried over UID across process boundaries")
 		}
 	})
+
+	t.Run("linux-proc-net-tcp-same-inode-dup-vs-conflict", func(t *testing.T) {
+		loopHex := formatProcNetIPv4([4]byte{127, 0, 0, 1})
+		peerIP := netip.MustParseAddr("127.0.0.1")
+		// seq_file duplicate of identical socket (same inode + same UID) succeeds.
+		dupSame := strings.Join([]string{
+			"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+			fmt.Sprintf("   0: %s:C350 %s:4268 01 00000000:00000000 00:00000000 00000000  1000        0 999", loopHex, loopHex),
+			fmt.Sprintf("   1: %s:C350 %s:4268 01 00000000:00000000 00:00000000 00000000  1000        0 999", loopHex, loopHex),
+		}, "\n")
+		if uid, ok := parseProcNetTCPPeerUID(strings.NewReader(dupSame), false, peerIP, 50000, peerIP, 17000); !ok || uid != 1000 {
+			t.Fatalf("same-inode dup = (%d, %v), want (1000, true)", uid, ok)
+		}
+		// Conflicting UID or distinct inode MUST fail closed.
+		conflictUID := strings.Join([]string{
+			"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+			fmt.Sprintf("   0: %s:C350 %s:4268 01 00000000:00000000 00:00000000 00000000  1000        0 999", loopHex, loopHex),
+			fmt.Sprintf("   1: %s:C350 %s:4268 01 00000000:00000000 00:00000000 00000000  2000        0 999", loopHex, loopHex),
+		}, "\n")
+		if _, ok := parseProcNetTCPPeerUID(strings.NewReader(conflictUID), false, peerIP, 50000, peerIP, 17000); ok {
+			t.Fatal("conflicting UIDs must fail closed")
+		}
+		conflictInode := strings.Join([]string{
+			"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+			fmt.Sprintf("   0: %s:C350 %s:4268 01 00000000:00000000 00:00000000 00000000  1000        0 999", loopHex, loopHex),
+			fmt.Sprintf("   1: %s:C350 %s:4268 01 00000000:00000000 00:00000000 00000000  1000        0 1000", loopHex, loopHex),
+		}, "\n")
+		if _, ok := parseProcNetTCPPeerUID(strings.NewReader(conflictInode), false, peerIP, 50000, peerIP, 17000); ok {
+			t.Fatal("distinct inodes must fail closed")
+		}
+	})
+
+	t.Run("linux-netlink-inet-diag-encode-decode", func(t *testing.T) {
+		p4 := netip.MustParseAddr("127.0.0.1")
+		req, err := buildInetDiagReqV2(linuxAFInet, 7, p4, 50000, p4, 17000)
+		if err != nil || len(req) != linuxNLMsgHdrLen+linuxInetDiagReqV2Len {
+			t.Fatalf("buildInetDiagReqV2 = len %d err %v", len(req), err)
+		}
+		if gotPort := binary.BigEndian.Uint16(req[linuxNLMsgHdrLen+8 : linuxNLMsgHdrLen+10]); gotPort != 50000 {
+			t.Fatalf("sport = %d, want 50000", gotPort)
+		}
+		if gotDport := binary.BigEndian.Uint16(req[linuxNLMsgHdrLen+10 : linuxNLMsgHdrLen+12]); gotDport != 17000 {
+			t.Fatalf("dport = %d, want 17000", gotDport)
+		}
+
+		// Craft valid SOCK_DIAG_BY_FAMILY reply matching (127.0.0.1:50000 -> 127.0.0.1:17000), UID 1001.
+		reply := make([]byte, linuxNLMsgHdrLen+linuxInetDiagMsgLen)
+		binary.NativeEndian.PutUint32(reply[0:4], uint32(len(reply)))
+		binary.NativeEndian.PutUint16(reply[4:6], linuxSockDiagByFamily)
+		binary.NativeEndian.PutUint32(reply[8:12], 7)
+		msg := reply[linuxNLMsgHdrLen:]
+		msg[0] = linuxAFInet
+		msg[1] = linuxTCPEstablished
+		binary.BigEndian.PutUint16(msg[4:6], 50000)
+		binary.BigEndian.PutUint16(msg[6:8], 17000)
+		copy(msg[8:12], []byte{127, 0, 0, 1})
+		copy(msg[24:28], []byte{127, 0, 0, 1})
+		binary.NativeEndian.PutUint32(msg[64:68], 1001)
+
+		uid, found, nlErr, err := parseInetDiagReply(reply, linuxAFInet, 7, p4, 50000, p4, 17000)
+		if err != nil || !found || nlErr != 0 || uid != 1001 {
+			t.Fatalf("parseInetDiagReply(valid) = (%d, %v, %d, %v), want (1001, true, 0, nil)", uid, found, nlErr, err)
+		}
+
+		// Reversed 4-tuple MUST NOT match!
+		if _, foundRev, _, errRev := parseInetDiagReply(reply, linuxAFInet, 7, p4, 17000, p4, 50000); errRev != nil || foundRev {
+			t.Fatalf("reversed tuple should not match: found=%v err=%v", foundRev, errRev)
+		}
+
+		// Wrong sequence number MUST error.
+		if _, _, _, errSeq := parseInetDiagReply(reply, linuxAFInet, 99, p4, 50000, p4, 17000); errSeq == nil {
+			t.Fatal("wrong sequence number should error")
+		}
+
+		// NLMSG_ERROR with -ENOENT (-2) returns found=false, nlErrno=2, err=nil.
+		errReply := make([]byte, linuxNLMsgHdrLen+4)
+		binary.NativeEndian.PutUint32(errReply[0:4], uint32(len(errReply)))
+		binary.NativeEndian.PutUint16(errReply[4:6], linuxNLMsgError)
+		binary.NativeEndian.PutUint32(errReply[8:12], 7)
+		negTwo := int32(-2)
+		binary.NativeEndian.PutUint32(errReply[16:20], uint32(negTwo))
+		_, foundErr, code, perr := parseInetDiagReply(errReply, linuxAFInet, 7, p4, 50000, p4, 17000)
+		if perr != nil || foundErr || code != 2 {
+			t.Fatalf("NLMSG_ERROR(-2) = (found=%v, code=%d, err=%v), want (false, 2, nil)", foundErr, code, perr)
+		}
+	})
 }

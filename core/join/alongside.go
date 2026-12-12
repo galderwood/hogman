@@ -523,17 +523,6 @@ func joinSummaryCLILines(goos, proxyURL, zone string) []string {
 
 const maxPortalMeResponseBytes = 1 << 20
 
-func checkPortalViaCtx(ctx context.Context, portal, proxy string, timeout time.Duration) (string, error) {
-	me, err := checkPortalMeViaCtx(ctx, portal, proxy, timeout)
-	if err != nil {
-		return "", err
-	}
-	if me == nil {
-		return "", nil
-	}
-	return me.Member.Handle, nil
-}
-
 func checkPortalMeViaCtx(ctx context.Context, portal, proxy string, timeout time.Duration) (*penapi.MeView, error) {
 	pool, err := penapi.TestACMECAPool()
 	if err != nil {

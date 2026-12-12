@@ -34,9 +34,9 @@ var (
 		5 * time.Second,
 		15 * time.Second,
 	}
-	localDashboardGatePollInterval     = 500 * time.Millisecond
-	localDashboardNonRetryableBackoff  = 15 * time.Minute
-	localDashboardRetryLoopPause       = 5 * time.Second
+	localDashboardGatePollInterval    = 500 * time.Millisecond
+	localDashboardNonRetryableBackoff = 15 * time.Minute
+	localDashboardRetryLoopPause      = 5 * time.Second
 )
 
 func (a *Agent) isLocalDashboardHost(host string) bool {

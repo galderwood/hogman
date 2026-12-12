@@ -274,7 +274,3 @@ func copyTreeIfAbsent(srcDir, dstDir string) error {
 	}
 	return nil
 }
-
-func (m *CertManager) clearRetryState() {
-	_ = os.Remove(m.retryStatePath())
-}

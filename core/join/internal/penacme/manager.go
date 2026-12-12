@@ -264,14 +264,14 @@ func (m *CertManager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certifica
 }
 
 // Accessors for internal wrapper packages (such as share) and tests.
-func (m *CertManager) Config() ACMEConfig                 { return m.cfg }
-func (m *CertManager) Host() string                       { return m.host }
-func (m *CertManager) Storage() certmagic.Storage         { return m.storage }
-func (m *CertManager) PrimaryConfig() *certmagic.Config   { return m.primaryCfg }
-func (m *CertManager) PrimaryIssuer() *certmagic.ACMEIssuer { return m.primaryIss }
-func (m *CertManager) FallbackConfig() *certmagic.Config  { return m.fallbackCfg }
+func (m *CertManager) Config() ACMEConfig                    { return m.cfg }
+func (m *CertManager) Host() string                          { return m.host }
+func (m *CertManager) Storage() certmagic.Storage            { return m.storage }
+func (m *CertManager) PrimaryConfig() *certmagic.Config      { return m.primaryCfg }
+func (m *CertManager) PrimaryIssuer() *certmagic.ACMEIssuer  { return m.primaryIss }
+func (m *CertManager) FallbackConfig() *certmagic.Config     { return m.fallbackCfg }
 func (m *CertManager) FallbackIssuer() *certmagic.ACMEIssuer { return m.fallbackIss }
-func (m *CertManager) FailoverChan() chan struct{}        { return m.failoverCh }
+func (m *CertManager) FailoverChan() chan struct{}           { return m.failoverCh }
 
 // SetHooks configures test/wrapper clock, wait, and retry parameters.
 func (m *CertManager) SetHooks(

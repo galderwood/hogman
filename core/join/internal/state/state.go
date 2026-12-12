@@ -61,10 +61,7 @@ func ValidDashboardHandle(handle string) bool {
 	case "my", "home", "nodes", "api", "www", "gate", "control", "derp":
 		return false
 	}
-	if reservedNSLabelRE.MatchString(handle) {
-		return false
-	}
-	return true
+	return !reservedNSLabelRE.MatchString(handle)
 }
 
 var (

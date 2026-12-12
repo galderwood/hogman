@@ -49,19 +49,19 @@ type Agent struct {
 	// Only those may be dialed: tsnet's Dial quietly uses the computer's own
 	// network for anything else, so a pen whose DNS answered 127.0.0.1, a LAN
 	// address or another tailnet's 100.x address would otherwise reach it.
-	IsPeer                 func(ctx context.Context, ip netip.Addr) bool
+	IsPeer                   func(ctx context.Context, ip netip.Addr) bool
 	PenLock                  PenLockSiteResolver
 	SyncPenLock              func(ctx context.Context) error
 	PeerIPByNodeKey          func(ctx context.Context, nodePub [penlock.PubKeySize]byte) (netip.Addr, error)
-	VerifyPeerNodeKeyForIP func(ctx context.Context, ip netip.Addr, expectedPub [penlock.PubKeySize]byte) error
-	ReloadMeshNode         func(ctx context.Context) error
-	LiveStatus             func(ctx context.Context) (up bool, needsLogin bool, reason string, ok bool)
-	ControlConnected       func(ctx context.Context) (connected bool, ok bool)
-	Diag                   func(ctx context.Context, probe bool) (*DiagReport, error)
-	WakeStats              func() mesh.WakeStats
-	ProbePenStatus         func(loginServer, caFile, caPEM string) penapi.PenStatus
-	CloseMesh              func()
-	PeerPenDeleted         func(dir string, cfg *state.AgentConfig) bool
+	VerifyPeerNodeKeyForIP   func(ctx context.Context, ip netip.Addr, expectedPub [penlock.PubKeySize]byte) error
+	ReloadMeshNode           func(ctx context.Context) error
+	LiveStatus               func(ctx context.Context) (up bool, needsLogin bool, reason string, ok bool)
+	ControlConnected         func(ctx context.Context) (connected bool, ok bool)
+	Diag                     func(ctx context.Context, probe bool) (*DiagReport, error)
+	WakeStats                func() mesh.WakeStats
+	ProbePenStatus           func(loginServer, caFile, caPEM string) penapi.PenStatus
+	CloseMesh                func()
+	PeerPenDeleted           func(dir string, cfg *state.AgentConfig) bool
 	LocalDashboardHandler    http.Handler
 	LocalDashboardGetCert    func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	VerifyLocalDashboardPeer func(remoteAddr, localAddr net.Addr) error

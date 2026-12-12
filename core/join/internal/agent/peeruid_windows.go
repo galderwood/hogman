@@ -20,13 +20,13 @@ var (
 )
 
 const (
-	winAFInet                 = 2
-	winAFInet6                = 23
-	tcpTableOwnerPidConns     = 4 // TCP_TABLE_OWNER_PID_CONNECTIONS
-	mibTCPStateEstab          = 5 // MIB_TCP_STATE_ESTAB
-	winErrInsufficientBuffer  = uintptr(windows.ERROR_INSUFFICIENT_BUFFER)
-	winTCP4RowSize            = 24
-	winTCP6RowSize            = 56
+	winAFInet                = 2
+	winAFInet6               = 23
+	tcpTableOwnerPidConns    = 4 // TCP_TABLE_OWNER_PID_CONNECTIONS
+	mibTCPStateEstab         = 5 // MIB_TCP_STATE_ESTAB
+	winErrInsufficientBuffer = uintptr(windows.ERROR_INSUFFICIENT_BUFFER)
+	winTCP4RowSize           = 24
+	winTCP6RowSize           = 56
 )
 
 func ntohs16(v uint32) uint16 {

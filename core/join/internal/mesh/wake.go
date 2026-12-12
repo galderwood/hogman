@@ -201,6 +201,20 @@ func (m *ConnMonitor) WakeStats() WakeStats {
 	return ws
 }
 
+// RefreshControl closes active tracked host-network control sockets so
+// controlclient immediately reconnects /machine/map and receives a fresh full
+// netmap (for example, to retry a transiently failed initial TKA bootstrap).
+func (m *ConnMonitor) RefreshControl() int {
+	if m == nil || m.tracker == nil {
+		return 0
+	}
+	closed := m.tracker.CloseActive()
+	if closed > 0 {
+		m.logger.Info("refreshing control connection", "zone", m.zone, "closed", closed)
+	}
+	return closed
+}
+
 // Run blocks until ctx is canceled, running both the wake/pause detector and
 // the eventbus lifecycle logger.
 func (m *ConnMonitor) Run(ctx context.Context) {
@@ -454,6 +468,8 @@ func formatLifecycleLogMessage(msg string) (string, bool) {
 	case strings.Contains(msg, "post-rebind ping of DERP"):
 		return msg, true
 	case strings.Contains(msg, "map response long-poll timed out"):
+		return msg, true
+	case strings.Contains(msg, "TKA sync error:"):
 		return msg, true
 	case strings.Contains(msg, "LinkChange: all links down"):
 		// Omit raw interfaces.State so local host IPs are not written to logs.

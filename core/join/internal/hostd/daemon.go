@@ -2317,7 +2317,11 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 	var closeNodeOnce sync.Once
 	closeNode := func() { closeNodeOnce.Do(func() { _ = node.Close() }) }
 
-	if err := verifyHostPenLock(ctx, params.PenDir, params.Config.Zone, params.Config.PenLocked, params.PendingPin, node, closeNode, mgr); err != nil {
+	var refreshControl func()
+	if connMon != nil {
+		refreshControl = func() { connMon.RefreshControl() }
+	}
+	if err := verifyHostPenLock(ctx, params.PenDir, params.Config.Zone, params.Config.PenLocked, params.PendingPin, node, closeNode, refreshControl, mgr); err != nil {
 		closeNode()
 		return nil, err
 	}
@@ -2413,6 +2417,7 @@ func verifyHostPenLock(
 	pending *share.PendingSharePin,
 	node *tsnet.Server,
 	closeNode func(),
+	refreshControl func(),
 	mgr *penlockrt.Manager,
 ) error {
 	wipeNodeAndPin := func() {
@@ -2475,6 +2480,10 @@ func verifyHostPenLock(
 				pinErr = mgr.VerifyNonFirstGenesisPin(ctx, lc, expectedGen, zone, corePub)
 				if pinErr == nil || !errors.Is(pinErr, penlockrt.ErrTKAStillSyncing) {
 					break
+				}
+				if refreshControl != nil && (attempt == 5 || attempt == 13 || attempt == 21) {
+					fsutil.DaemonLogger().Warn("retrying stalled hostd Pen Lock TKA bootstrap via control reconnect", "zone", zone, "attempt", attempt+1)
+					refreshControl()
 				}
 			}
 			if attempt+1 < hostdPinSyncPollAttempts {

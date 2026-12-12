@@ -1,0 +1,1 @@
+- Automatically retry stalled initial Pen Lock TKA bootstrap via a bounded control-connection reconnect (`ConnMonitor.RefreshControl`) across personal joins, `hogman share`, and `hogman connect` (`hostd`) when upstream `ipnlocal` hits a transient bootstrap error, and log sanitized `TKA sync error:` lifecycle events in daemon logs.

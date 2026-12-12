@@ -176,9 +176,19 @@ func TestSystemConnTrackerCloseActiveUnblocksBlockedRead(t *testing.T) {
 		t.Fatal("c1.Read did not unblock after CloseActive")
 	}
 
-	// Idempotent second CloseActive closes 0.
-	if closed := tracker.CloseActive(); closed != 0 {
-		t.Fatalf("second CloseActive() = %d, want 0", closed)
+	// ConnMonitor.RefreshControl closes active tracked control conns so stalled
+	// initial TKA bootstrap can reconnect and receive a fresh full netmap.
+	c3, err := tracker.DialContext(context.Background(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("DialContext c3: %v", err)
+	}
+	defer c3.Close()
+	mon := NewConnMonitor(nil, "meadow.pens.example.com", nil, tracker)
+	if closed := mon.RefreshControl(); closed != 1 {
+		t.Fatalf("RefreshControl() = %d, want 1", closed)
+	}
+	if closed := mon.RefreshControl(); closed != 0 {
+		t.Fatalf("second RefreshControl() = %d, want 0", closed)
 	}
 }
 
@@ -198,6 +208,7 @@ func TestLifecycleLogFilterCuratesAndDedupes(t *testing.T) {
 	logf("magicsock: closing connection to derp-%d (%s), age %s", 900, "rebind-ping-fail", "2m5s") // duplicate within 5s suppressed
 	logf("magicsock: derp-%d connected; connGen=%d", 900, 2)
 	logf("map response long-poll timed out!\x1b[31m")
+	logf("[v1] TKA sync error: fetching bootstrap: request returned (503): busy\n")
 	logf("LinkChange: major, rebinding. New state: interfaces.State{defaultRoute=en0 ifs={en0:[192.168.1.42/24]}}")
 	logf("LinkChange: all links down; interfaces.State{ifs={en0:[192.168.1.42/24]}}")
 
@@ -216,6 +227,9 @@ func TestLifecycleLogFilterCuratesAndDedupes(t *testing.T) {
 	}
 	if !strings.Contains(out, "map response long-poll timed out!") || strings.Contains(out, "\x1b") {
 		t.Fatalf("missing or unsanitized map timeout log:\n%s", out)
+	}
+	if !strings.Contains(out, "TKA sync error: fetching bootstrap: request returned (503): busy") {
+		t.Fatalf("missing TKA sync error lifecycle log:\n%s", out)
 	}
 	if !strings.Contains(out, "major network link change detected (rebinding)") || !strings.Contains(out, "all network links down") {
 		t.Fatalf("missing sanitized LinkChange events:\n%s", out)

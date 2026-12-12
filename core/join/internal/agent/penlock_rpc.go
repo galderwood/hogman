@@ -425,6 +425,12 @@ func (a *Agent) completePendingPenLockJoin(ctx context.Context, st *ipnstate.Sta
 		if !errors.Is(pinErr, penlockrt.ErrTKAStillSyncing) {
 			break
 		}
+		if a.RefreshControl != nil && (attempt == 6 || attempt == 14 || attempt == 22) {
+			if logger != nil {
+				logger.Warn("retrying stalled Pen Lock TKA bootstrap via control reconnect", "zone", a.Cfg.Zone, "attempt", attempt+1)
+			}
+			a.RefreshControl()
+		}
 		select {
 		case <-ctx.Done():
 			a.failClosedPendingJoin(ctx.Err().Error())

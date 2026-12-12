@@ -218,7 +218,7 @@ func TestHeadlessServerStoresZeroSigningKeysAndCannotSelfMint(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 	closed := false
-	if err := ensureSharePenLockWithClient(ctx, shareDir, zone, lc, func() { closed = true }, mgr); err != nil {
+	if err := ensureSharePenLockWithClient(ctx, shareDir, zone, lc, func() { closed = true }, nil, mgr); err != nil {
 		t.Fatalf("ensureSharePenLockWithClient: %v", err)
 	}
 	if closed || !mgr.IsLocked() {

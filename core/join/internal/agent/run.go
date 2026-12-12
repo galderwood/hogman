@@ -126,6 +126,7 @@ func RunWithOptions(dir string, opts RunOptions) error {
 	a.PenLockMgr = penLockMgr
 	a.StateStore = istate
 	a.WakeStats = connMon.WakeStats
+	a.RefreshControl = connMon.RefreshControl
 	// Gate ALL proxy traffic fail-closed until initial Pen Lock join/pin/init verification completes (H2/B-1).
 	if penLockMgr.IsLocked() || hasPendingLock || hasIncompleteInit {
 		a.SetPenLockGatePending(true)
@@ -186,6 +187,7 @@ func RunWithOptions(dir string, opts RunOptions) error {
 		newNode, newMon := mesh.NewNodeWithStoreAndMonitor(dir, c, "", istate, logger)
 		a.rebindNode(newNode)
 		a.WakeStats = newMon.WakeStats
+		a.RefreshControl = newMon.RefreshControl
 		if _, uerr := mesh.UpNode(rctx, newNode, false); uerr != nil {
 			return uerr
 		}

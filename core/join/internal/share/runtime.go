@@ -149,8 +149,10 @@ func openNodeWithMonitor(ctx context.Context, dir string, c *state.ShareConfig, 
 			return http.ErrUseLastResponse
 		},
 		Transport: &http.Transport{
-			DialContext:     func(ctx context.Context, _, addr string) (net.Conn, error) { return a.Dial(ctx, addr) },
-			TLSClientConfig: &tls.Config{RootCAs: pool},
+			DialContext:         func(ctx context.Context, _, addr string) (net.Conn, error) { return a.Dial(ctx, addr) },
+			TLSClientConfig:     &tls.Config{RootCAs: pool},
+			MaxIdleConnsPerHost: 2,
+			IdleConnTimeout:     15 * time.Second,
 		},
 	}
 	return node, a, hc, connMon, nil

@@ -27,6 +27,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/google/uuid"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/types/key"
@@ -1215,4 +1216,30 @@ func TestResolveLockedTargetOnDemandSyncAdmitsNewSiteAndSkipsRevoked(t *testing.
 	if _, derr := tr.DialContext(context.Background(), "tcp", "home."+zone+":80"); !errors.Is(derr, errLockedPolicyDenied) {
 		t.Fatalf("controlSyncHTTPClient dial port 80 err=%v, want errLockedPolicyDenied", derr)
 	}
+}
+
+func TestAgentPerCallHTTPClientsDisableKeepAlives(t *testing.T) {
+	t.Parallel()
+	a := &Agent{Cfg: &state.AgentConfig{Zone: "bobo.pens.example.test", ProxyAddr: "127.0.0.1:19001"}}
+	check := func(name string, hc *http.Client, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		tr, ok := hc.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("%s transport = %T, want *http.Transport", name, hc.Transport)
+		}
+		if !tr.DisableKeepAlives {
+			t.Fatalf("%s must set DisableKeepAlives=true to avoid leaking idle sockets against hogman-control's per-device HTTPS cap (I-119)", name)
+		}
+	}
+	hc1, err1 := a.meshHTTPClient()
+	check("meshHTTPClient", hc1, err1)
+	hc2, err2 := a.controlSyncHTTPClient()
+	check("controlSyncHTTPClient", hc2, err2)
+	hc3, err3 := a.bootstrapCoreHTTPClient()
+	check("bootstrapCoreHTTPClient", hc3, err3)
+	hc4, err4 := penapi.PenClient(a.Cfg)
+	check("penapi.PenClient", hc4, err4)
 }

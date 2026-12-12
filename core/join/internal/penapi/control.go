@@ -362,9 +362,10 @@ func PenClient(cfg *state.AgentConfig) (*http.Client, error) {
 			return http.ErrUseLastResponse
 		},
 		Transport: &http.Transport{
-			Proxy:           http.ProxyURL(pu),
-			DialContext:     loopbackdns.NewDialContext(&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}),
-			TLSClientConfig: &tls.Config{RootCAs: pool},
+			DisableKeepAlives: true,
+			Proxy:             http.ProxyURL(pu),
+			DialContext:       loopbackdns.NewDialContext(&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}),
+			TLSClientConfig:   &tls.Config{RootCAs: pool},
 		},
 	}, nil
 }

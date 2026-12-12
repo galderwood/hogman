@@ -545,9 +545,10 @@ func checkPortalMeViaCtx(ctx context.Context, portal, proxy string, timeout time
 		return nil, errorf("invalid local proxy URL %q", proxy)
 	}
 	c := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{
-		Proxy:           http.ProxyURL(pu),
-		DialContext:     loopbackdns.NewDialContext(&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}),
-		TLSClientConfig: &tls.Config{RootCAs: pool},
+		DisableKeepAlives: true,
+		Proxy:             http.ProxyURL(pu),
+		DialContext:       loopbackdns.NewDialContext(&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}),
+		TLSClientConfig:   &tls.Config{RootCAs: pool},
 	}}
 	return pollPortalMeCtx(ctx, c, portal, timeout)
 }

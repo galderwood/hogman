@@ -62,6 +62,7 @@ func (r *Runner) queryCTLog(ctx context.Context, zone string) ([]ctLogEntry, err
 		} else {
 			tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
 		}
+		tr.DisableKeepAlives = true
 		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 		hc = &http.Client{
 			Timeout:       ctQueryTimeout,

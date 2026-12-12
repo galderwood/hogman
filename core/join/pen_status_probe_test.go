@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -616,5 +617,117 @@ func TestDoctorDownPenProbeCopy(t *testing.T) {
 	if c := byName["pen:unk.pens.example.test"]; c.Status != "fail" ||
 		c.Detail != "unreachable — if gone, run 'hogman leave --force unk.pens.example.test'" {
 		t.Fatalf("doctor unk check = %+v", c)
+	}
+}
+
+func TestLeaveBoundedRetryAndFailClosed(t *testing.T) {
+	home := t.TempDir()
+	cfgBase := filepath.Join(home, "hogman")
+	sharesDir := filepath.Join(home, "hogman-shares")
+	_ = os.MkdirAll(sharesDir, 0o700)
+
+	zone := "retry.pens.example.test"
+	dir := filepath.Join(cfgBase, zone)
+	_ = os.MkdirAll(dir, 0o700)
+	if err := (&state.AgentConfig{
+		Zone:        zone,
+		LoginServer: "https://retry.gate.example.test",
+		ProxyAddr:   fmt.Sprintf("127.0.0.1:%d", state.PortMin+41),
+	}).Save(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	isOwner := false
+	okMe := penapi.MeView{IsOwner: &isOwner}
+	okMe.Member.Handle = "alice"
+
+	mkRunner := func(probe penapi.PenStatus, fetch func(*state.AgentConfig) (penapi.MeView, error)) (*leaveRunner, *[]leaveTarget) {
+		var left []leaveTarget
+		var out, errOut bytes.Buffer
+		u := &ui.UI{
+			Out:          &out,
+			Err:          &errOut,
+			IsTerminalFn: func() bool { return false },
+		}
+		r := &leaveRunner{
+			ui:                  u,
+			configBase:          func() string { return cfgBase },
+			sharesBase:          func() string { return sharesDir },
+			probePenStatus:      func(string, string, string) penapi.PenStatus { return probe },
+			fetchHomeMe:         fetch,
+			homeMeRetryBackoffs: []time.Duration{time.Millisecond, time.Millisecond},
+			homeMeMaxBudget:     5 * time.Second,
+			leaveOne:            func(lt leaveTarget) error { left = append(left, lt); return nil },
+			sweepStaleProxy:     func() {},
+			onTailscaleApp:      func(string) bool { return false },
+		}
+		return r, &left
+	}
+
+	t.Run("recovers within bounded retries when gate reports active (I-116)", func(t *testing.T) {
+		calls := 0
+		r, left := mkRunner(penapi.PenStatus{Kind: penapi.PenStatusActive, StatusCode: 200}, func(*state.AgentConfig) (penapi.MeView, error) {
+			calls++
+			if calls < 3 {
+				return penapi.MeView{}, errors.New("i/o timeout during DERP reconnect backoff")
+			}
+			return okMe, nil
+		})
+		if err := r.leaveCmd([]string{zone}, options{}); err != nil {
+			t.Fatalf("leaveCmd failed after transient recovery: %v", err)
+		}
+		if calls != 3 {
+			t.Fatalf("fetchHomeMe calls = %d, want 3", calls)
+		}
+		if len(*left) != 1 || (*left)[0].zone != zone {
+			t.Fatalf("left = %+v, want 1 target for %s", *left, zone)
+		}
+	})
+
+	t.Run("fails closed after bounded retries when home remains unreachable", func(t *testing.T) {
+		calls := 0
+		r, left := mkRunner(penapi.PenStatus{Kind: penapi.PenStatusActive, StatusCode: 200}, func(*state.AgentConfig) (penapi.MeView, error) {
+			calls++
+			return penapi.MeView{}, errors.New("still offline")
+		})
+		err := r.leaveCmd([]string{zone}, options{})
+		if err == nil || !strings.Contains(err.Error(), "leave --force "+zone) {
+			t.Fatalf("persistent unreachable leave err = %v, want --force refusal", err)
+		}
+		if calls != 3 {
+			t.Fatalf("fetchHomeMe calls = %d, want exact bounded 3", calls)
+		}
+		if len(*left) != 0 {
+			t.Fatalf("unreachable pen unexpectedly left: %+v", *left)
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		probe    penapi.PenStatus
+		wantLeft int
+		wantSub  string
+	}{
+		{"deleted", penapi.PenStatus{Kind: penapi.PenStatusDeleted, StatusCode: 410}, 1, ""},
+		{"sleeping", penapi.PenStatus{Kind: penapi.PenStatusSleeping, StatusCode: 503}, 0, "is asleep"},
+		{"http404", penapi.PenStatus{Kind: penapi.PenStatusUnreachable, StatusCode: 404}, 0, "leave --force"},
+	} {
+		t.Run("does not retry on "+tc.name, func(t *testing.T) {
+			calls := 0
+			r, left := mkRunner(tc.probe, func(*state.AgentConfig) (penapi.MeView, error) {
+				calls++
+				return penapi.MeView{}, errors.New("mesh down")
+			})
+			err := r.leaveCmd([]string{zone}, options{})
+			if calls != 1 {
+				t.Fatalf("%s: fetchHomeMe calls = %d, want 1 (no wasted retries)", tc.name, calls)
+			}
+			if len(*left) != tc.wantLeft {
+				t.Fatalf("%s: left = %d, want %d (err=%v)", tc.name, len(*left), tc.wantLeft, err)
+			}
+			if tc.wantSub != "" && (err == nil || !strings.Contains(err.Error(), tc.wantSub)) {
+				t.Fatalf("%s: err = %v, want substring %q", tc.name, err, tc.wantSub)
+			}
+		})
 	}
 }

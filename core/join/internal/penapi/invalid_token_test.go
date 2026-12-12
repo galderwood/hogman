@@ -58,19 +58,19 @@ func TestIsInvalidTokenAndFriendlyCopy(t *testing.T) {
 		{
 			name:     "device_setup_d_hint",
 			codeHint: "d",
-			want:     "This device setup code isn't valid. It may have expired, already been used, or been cancelled. Open your pen's home page under Devices to create a fresh one.",
+			want:     "This device setup code isn't valid. It may have expired, already been used, or been cancelled. Open your dashboard under Devices to create a fresh one.",
 		},
 		{
 			name:     "server_setup_s_hint",
 			codeHint: "s",
 			forShare: true,
-			want:     "This share setup code isn't valid. It may have expired, already been used, or been cancelled. Open your pen's home page under Shared → Share something to generate a fresh one.",
+			want:     "This share setup code isn't valid. It may have expired, already been used, or been cancelled. Open your dashboard → Connected computers → + Connect a computer to generate a fresh one.",
 		},
 		{
 			name:      "server_setup_share_command_bare_code",
 			isPenCode: true,
 			forShare:  true,
-			want:      "This share setup code isn't valid. It may have expired, already been used, or been cancelled. Open your pen's home page under Shared → Share something to generate a fresh one.",
+			want:      "This share setup code isn't valid. It may have expired, already been used, or been cancelled. Open your dashboard → Connected computers → + Connect a computer to generate a fresh one.",
 		},
 		{
 			name:      "bare_short_code",

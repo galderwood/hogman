@@ -403,7 +403,7 @@ func (c *Controller) watchTunnel(at *activeTunnel, meta *PenMeta, hadAuthKey boo
 		if n.BrowseToURL != nil && *n.BrowseToURL != "" {
 			errMsg := peerstatus.ErrDeviceRemoved.Error()
 			if hadAuthKey && !sawStarting {
-				errMsg = "enrollment key was rejected or expired; create a new link on home." + at.zone
+				errMsg = "enrollment key was rejected or expired; create a new device link in your dashboard for " + at.zone
 			}
 			c.setStatusIfActive(at, TunnelStatus{
 				State:      "removed",

@@ -66,7 +66,7 @@ func IsInvalidToken(err error) bool {
 // uniform-error behavior across every failure reason).
 func FriendlyInvalidTokenMessage(codeHint string, isPenCode, forShare bool) string {
 	if forShare || codeHint == "s" {
-		return "This share setup code isn't valid. It may have expired, already been used, or been cancelled. Open your pen's home page under Shared → Share something to generate a fresh one."
+		return "This share setup code isn't valid. It may have expired, already been used, or been cancelled. Open your dashboard → Connected computers → + Connect a computer to generate a fresh one."
 	}
 	switch codeHint {
 	case "i":
@@ -74,7 +74,7 @@ func FriendlyInvalidTokenMessage(codeHint string, isPenCode, forShare bool) stri
 	case "c":
 		return "This pen code isn't valid. It may have expired, reached its join limit, or been closed. Ask an admin for the current pen code."
 	case "d":
-		return "This device setup code isn't valid. It may have expired, already been used, or been cancelled. Open your pen's home page under Devices to create a fresh one."
+		return "This device setup code isn't valid. It may have expired, already been used, or been cancelled. Open your dashboard under Devices to create a fresh one."
 	default:
 		if isPenCode {
 			// Bare <pen>/<code> has CodeHint=="" and IsPenCode==true.

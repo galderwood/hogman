@@ -446,7 +446,9 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 		}
 	}
 	u.Say("\n✓ You're in. You are %s on %s.", handle, n.Zone)
-	u.Say("  Start at %s", n.Portal)
+	for _, line := range joinSummaryURLLines(n.Portal, cfg.DashboardURL()) {
+		u.Say("%s", line)
+	}
 	u.Say("")
 	u.Say("  Browsers: %s", browsers)
 	if !o.noSystemProxy && !nativehost.ExtensionRecentlySeen(state.ConfigBase(), 7*24*time.Hour) {
@@ -499,6 +501,16 @@ func findStaleOtherPens(pens []*state.AgentConfig, currentZone, canonicalBin str
 		}
 	}
 	return stale
+}
+
+func joinSummaryURLLines(portal, dashboardURL string) []string {
+	lines := []string{
+		fmt.Sprintf("  Home: %s", portal),
+	}
+	if dashboardURL != "" {
+		lines = append(lines, fmt.Sprintf("  Dashboard: %s", dashboardURL))
+	}
+	return lines
 }
 
 func joinSummaryCLILines(goos, proxyURL, zone string) []string {
@@ -696,10 +708,10 @@ func removeOwnDeviceWith(ctx context.Context, c *http.Client, zone string, check
 		u.Note("removed this computer from your devices")
 		return true
 	case penapi.SelfDeleteLookupFailed, penapi.SelfDeleteMissingID:
-		u.Note("could not remove this computer from your devices (the keeper can, on the home page)")
+		u.Note("could not remove this computer from your devices (an owner or admin can remove it from their dashboard)")
 		return false
 	case penapi.SelfDeleteUnconfirmed:
-		u.Note("could not confirm removal from your devices; check Devices on home.%s", zone)
+		u.Note("could not confirm removal from your devices; check Devices in your dashboard for %s", zone)
 		return false
 	default:
 		if res.Err != nil {

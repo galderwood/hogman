@@ -79,13 +79,13 @@ func RunWizard(o StartOptions, u *ui.UI, deps *WizardDeps) (*WizardResult, error
 	hostedOnly := deps.listHostedOnly(pens)
 	var penLabel string
 	if len(pens) == 0 {
-		u.Say("This computer isn't joined to a pen as a personal device yet. Open your pen's home page → Shared → Share something → On another computer, or paste a one-time setup link below.")
+		u.Say("This computer isn't joined to a pen as a personal device yet. Open your dashboard (https://my.<handle>.<pen> or run 'hogman ui' on a joined device) → Connected computers → + Connect a computer, or paste a one-time setup link below.")
 		if len(hostedOnly) > 0 {
 			parts := make([]string, 0, len(hostedOnly))
 			for _, h := range hostedOnly {
 				parts = append(parts, formatHostedOnlySummary(h))
 			}
-			u.Say("  Hosted-only pens here: %s — each new site needs its own command from that pen's home page.", strings.Join(parts, "; "))
+			u.Say("  Hosted-only pens here: %s — manage shares from your dashboard (https://my.<handle>.<pen> or 'hogman ui').", strings.Join(parts, "; "))
 		}
 		rawLink, err := promptShareLink(u)
 		if err != nil {
@@ -149,7 +149,7 @@ func promptShareLink(u *ui.UI) (string, error) {
 		}
 		isShareCred := (parsed.DeviceKey != "" && parsed.ForShare) || (parsed.InviteToken != "" && (parsed.ForShare || (parsed.CodeHint == "" && parsed.ShortCode != "")))
 		if !isShareCred {
-			u.Note("that looks like a personal join/invite link — use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
+			u.Note("that looks like a personal join/invite link — use a one-time setup code from your dashboard (https://my.<handle>.<pen> or 'hogman ui' → Connected computers → + Connect a computer)")
 			continue
 		}
 		return raw, nil

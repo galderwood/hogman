@@ -718,6 +718,42 @@ func TestRouteForwarding(t *testing.T) {
 			},
 		},
 		{
+			name:       "add-device",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/add-device",
+			payload:    map[string]any{},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/dashboard/add-device",
+		},
+		{
+			name:       "billing-renew",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/billing/renew",
+			payload:    map[string]any{},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/dashboard/billing/renew",
+		},
+		{
+			name:       "pen-delete",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/pen/delete",
+			payload:    map[string]any{"confirm": "family"},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/dashboard/pen/delete",
+			checkBody: func(t *testing.T, body map[string]any) {
+				if body["confirm"] != "family" {
+					t.Fatalf("unexpected pen/delete body: %+v", body)
+				}
+			},
+		},
+		{
+			name:       "audit",
+			httpMethod: http.MethodGet,
+			httpPath:   "/api/pens/" + zone + "/audit",
+			wantMethod: http.MethodGet,
+			wantPath:   "/pen-lock/dashboard/audit",
+		},
+		{
 			name:       "invite-default-role",
 			httpMethod: http.MethodPost,
 			httpPath:   "/api/pens/" + zone + "/invite",
@@ -984,6 +1020,22 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 	if inlineStyleAttrRE.MatchString(htmlText) {
 		t.Fatalf("index.html must not contain inline style attributes")
 	}
+	inlineEventAttrRE := regexp.MustCompile(`(?i)\son[a-z]+\s*=`)
+	if inlineEventAttrRE.MatchString(htmlText) {
+		t.Fatalf("index.html must not contain inline on* event handler attributes")
+	}
+	for _, wantID := range []string{
+		`id="billing-banner"`,
+		`id="add-device-btn"`,
+		`id="add-device-modal"`,
+		`id="tab-activity"`,
+		`id="view-activity"`,
+		`id="pen-delete-section"`,
+	} {
+		if !strings.Contains(htmlText, wantID) {
+			t.Errorf("index.html missing expected element %s", wantID)
+		}
+	}
 
 	jsBytes, err := fs.ReadFile(sub, "app.js")
 	if err != nil {
@@ -997,9 +1049,23 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		"document.write",
 		"javascript:",
 		"eval(",
+		"Open account & billing",
+		"/#settings",
 	} {
 		if strings.Contains(jsText, forbidden) {
 			t.Errorf("app.js must never contain %q", forbidden)
+		}
+	}
+	for _, required := range []string{
+		"Open shared directory",
+		"isSafeHttpsURL",
+		"/add-device",
+		"/billing/renew",
+		"/pen/delete",
+		"/audit",
+	} {
+		if !strings.Contains(jsText, required) {
+			t.Errorf("app.js missing expected token %q", required)
 		}
 	}
 }
@@ -1613,5 +1679,223 @@ func TestEmbeddedHTTPSSessionTTL(t *testing.T) {
 	respRenewed.Body.Close()
 	if respRenewed.StatusCode != http.StatusOK {
 		t.Fatalf("renewed embedded session status = %d, want 200", respRenewed.StatusCode)
+	}
+}
+
+func TestAccountBillingDeleteAuditGuardsAndValidation(t *testing.T) {
+	cfgBase := t.TempDir()
+	zone := "demo.pens.example.test"
+	writeTestPenConfig(t, cfgBase, zone, "127.0.0.1:17450")
+	host := "my.alice." + zone
+	origin := "https://" + host
+
+	var (
+		mu       sync.Mutex
+		rpcCalls int
+		rpcErr   error
+	)
+	srv, err := NewServer(ServerOptions{
+		Mode:          ModeEmbeddedHTTPS,
+		AllowedHostFn: func() string { return host },
+		ConfigBase:    cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			mu.Lock()
+			rpcCalls++
+			errOut := rpcErr
+			mu.Unlock()
+			if errOut != nil {
+				return errOut
+			}
+			switch path {
+			case "/pen-lock/dashboard/add-device":
+				return json.Unmarshal([]byte(`{"ok":true,"join_link":"https://demo.gate.example.test/join#d=abcd-efgh-ijkl","short_join":"demo/abcd-efgh-ijkl","code":"abcd-efgh-ijkl","valid_until":"2026-12-12T17:00:00Z","expires_at":1797094800}`), out)
+			case "/pen-lock/dashboard/billing/renew":
+				return json.Unmarshal([]byte(`{"ok":true,"url":"https://get.example.com/#renew=tok.sig"}`), out)
+			case "/pen-lock/dashboard/pen/delete":
+				return json.Unmarshal([]byte(`{"ok":true,"url":"https://get.example.com/#delete=tok.sig"}`), out)
+			case "/pen-lock/dashboard/audit":
+				return json.Unmarshal([]byte(`{"ok":true,"entries":[{"at":1760000100,"actor":"alice","action":"member.add","target":"bob"}]}`), out)
+			default:
+				return fmt.Errorf("unexpected RPC path %s", path)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	bearer, csrf := authEmbeddedTab(t, srv, host)
+
+	// 1. CSRF / Same-Origin / Origin / Bearer enforcement on all 4 new endpoints.
+	endpoints := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/api/pens/" + zone + "/add-device", `{}`},
+		{http.MethodPost, "/api/pens/" + zone + "/billing/renew", `{}`},
+		{http.MethodPost, "/api/pens/" + zone + "/pen/delete", `{"confirm":"demo"}`},
+		{http.MethodGet, "/api/pens/" + zone + "/audit", ``},
+	}
+
+	for _, ep := range endpoints {
+		t.Run("guards_"+ep.method+"_"+ep.path, func(t *testing.T) {
+			check := func(label string, hdrs map[string]string, want int) {
+				t.Helper()
+				resp := doEmbeddedReq(srv, ep.method, host, ep.path, hdrs, ep.body)
+				assertEmbeddedSecurityHeaders(t, resp, label)
+				resp.Body.Close()
+				if resp.StatusCode != want {
+					t.Fatalf("%s: status = %d, want %d", label, resp.StatusCode, want)
+				}
+			}
+
+			// Missing Sec-Fetch-Site -> 403
+			check("missing Sec-Fetch-Site", map[string]string{
+				"Origin":        origin,
+				"Authorization": "Bearer " + bearer,
+				csrfHeaderName:  csrf,
+				"Content-Type":  "application/json",
+			}, http.StatusForbidden)
+
+			// Cross-site Sec-Fetch-Site -> 403
+			check("cross-site Sec-Fetch-Site", map[string]string{
+				"Sec-Fetch-Site": "cross-site",
+				"Origin":         origin,
+				"Authorization":  "Bearer " + bearer,
+				csrfHeaderName:   csrf,
+				"Content-Type":   "application/json",
+			}, http.StatusForbidden)
+
+			// Missing Bearer -> 401
+			check("missing Bearer", map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         origin,
+				csrfHeaderName:   csrf,
+				"Content-Type":   "application/json",
+			}, http.StatusUnauthorized)
+
+			// Wrong CSRF -> 403
+			check("wrong CSRF", map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Origin":         origin,
+				"Authorization":  "Bearer " + bearer,
+				csrfHeaderName:   "wrong-csrf",
+				"Content-Type":   "application/json",
+			}, http.StatusForbidden)
+
+			if ep.method == http.MethodPost {
+				// Missing Origin -> 403
+				check("POST missing Origin", map[string]string{
+					"Sec-Fetch-Site": "same-origin",
+					"Authorization":  "Bearer " + bearer,
+					csrfHeaderName:   csrf,
+					"Content-Type":   "application/json",
+				}, http.StatusForbidden)
+
+				// Wrong Origin -> 403
+				check("POST wrong Origin", map[string]string{
+					"Sec-Fetch-Site": "same-origin",
+					"Origin":         "https://evil.example.test",
+					"Authorization":  "Bearer " + bearer,
+					csrfHeaderName:   csrf,
+					"Content-Type":   "application/json",
+				}, http.StatusForbidden)
+			}
+
+			// Valid headers -> 200
+			hdrs := map[string]string{
+				"Sec-Fetch-Site": "same-origin",
+				"Authorization":  "Bearer " + bearer,
+				csrfHeaderName:   csrf,
+			}
+			if ep.method == http.MethodPost {
+				hdrs["Origin"] = origin
+				hdrs["Content-Type"] = "application/json"
+			}
+			check("valid", hdrs, http.StatusOK)
+		})
+	}
+
+	// 2. Request validation rejects bad bodies BEFORE invoking CallAgentRPC.
+	mu.Lock()
+	callsBefore := rpcCalls
+	mu.Unlock()
+
+	validPostHeaders := map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Origin":         origin,
+		"Authorization":  "Bearer " + bearer,
+		csrfHeaderName:   csrf,
+		"Content-Type":   "application/json",
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{"pen_delete_empty_confirm", "/api/pens/" + zone + "/pen/delete", `{"confirm":""}`},
+		{"pen_delete_whitespace_confirm", "/api/pens/" + zone + "/pen/delete", `{"confirm":"   "}`},
+		{"pen_delete_over_63_ascii", "/api/pens/" + zone + "/pen/delete", `{"confirm":"` + strings.Repeat("a", 64) + `"}`},
+		{"pen_delete_over_63_utf8_runes", "/api/pens/" + zone + "/pen/delete", `{"confirm":"` + strings.Repeat("é", 64) + `"}`},
+		{"pen_delete_unknown_field", "/api/pens/" + zone + "/pen/delete", `{"confirm":"demo","extra":true}`},
+		{"add_device_rejects_handle_override", "/api/pens/" + zone + "/add-device", `{"handle":"bob"}`},
+		{"billing_renew_rejects_unknown_field", "/api/pens/" + zone + "/billing/renew", `{"force":true}`},
+	} {
+		resp := doEmbeddedReq(srv, http.MethodPost, host, tc.path, validPostHeaders, tc.body)
+		assertEmbeddedSecurityHeaders(t, resp, tc.name)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d, want 400", tc.name, resp.StatusCode)
+		}
+	}
+	mu.Lock()
+	callsAfterInvalid := rpcCalls
+	mu.Unlock()
+	if callsAfterInvalid != callsBefore {
+		t.Fatalf("invalid payloads must not invoke CallAgentRPC (before=%d after=%d)", callsBefore, callsAfterInvalid)
+	}
+
+	// 63-rune confirm is accepted and forwarded.
+	resp63 := doEmbeddedReq(srv, http.MethodPost, host, "/api/pens/"+zone+"/pen/delete", validPostHeaders, `{"confirm":"`+strings.Repeat("a", 63)+`"}`)
+	resp63.Body.Close()
+	if resp63.StatusCode != http.StatusOK {
+		t.Fatalf("63-rune confirm status = %d, want 200", resp63.StatusCode)
+	}
+
+	// 3. Upstream RPC error propagation (403, 502, 500) preserves exact status cleanly.
+	for _, tc := range []struct {
+		status int
+		msg    string
+		path   string
+		method string
+		body   string
+	}{
+		{http.StatusForbidden, "admin required", "/api/pens/" + zone + "/audit", http.MethodGet, ""},
+		{http.StatusBadGateway, "control server returned an invalid renewal URL", "/api/pens/" + zone + "/billing/renew", http.MethodPost, `{}`},
+		{http.StatusInternalServerError, "internal error", "/api/pens/" + zone + "/add-device", http.MethodPost, `{}`},
+	} {
+		mu.Lock()
+		rpcErr = &agent.PenLockRPCError{Status: tc.status, Msg: tc.msg}
+		mu.Unlock()
+		hdrs := map[string]string{
+			"Sec-Fetch-Site": "same-origin",
+			"Authorization":  "Bearer " + bearer,
+			csrfHeaderName:   csrf,
+		}
+		if tc.method == http.MethodPost {
+			hdrs["Origin"] = origin
+			hdrs["Content-Type"] = "application/json"
+		}
+		resp := doEmbeddedReq(srv, tc.method, host, tc.path, hdrs, tc.body)
+		assertEmbeddedSecurityHeaders(t, resp, "err propagation "+tc.path)
+		var er errorResponse
+		_ = json.NewDecoder(resp.Body).Decode(&er)
+		resp.Body.Close()
+		if resp.StatusCode != tc.status || er.OK || er.Error != tc.msg {
+			t.Fatalf("err propagation %s: status=%d body=%+v, want %d %q", tc.path, resp.StatusCode, er, tc.status, tc.msg)
+		}
 	}
 }

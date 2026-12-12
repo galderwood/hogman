@@ -24,9 +24,43 @@
     "search",
   ]);
 
-  const SAFE_ORIGIN_HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
+  const SAFE_ORIGIN_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+  const SAFE_TLD_RE = /^[a-z][a-z0-9-]{1,62}$/;
+  const UNSAFE_URL_CHARS_RE = /[\s\u0000-\u001f\u007f-\u009f\p{Cf}]/u;
   const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
   const SAFE_URL_PATH_RE = /^[a-z0-9/_-]*$/i;
+
+  const AUDIT_ACTION_LABELS = Object.assign(Object.create(null), {
+    "member.add": "member added",
+    "member.role": "role changed",
+    "member.suspend": "suspended",
+    "member.resume": "resumed",
+    "member.kick": "removed",
+    "invite.mint": "invite created",
+    "invite.revoke": "invite revoked",
+    "invite.redeem": "invite redeemed",
+    "pen_code.open": "pen code opened",
+    "pen_code.rotate": "pen code rotated",
+    "pen_code.extend": "pen code extended",
+    "pen_code.close": "pen code closed",
+    "pen_code.auto_close": "pen code auto-closed",
+    "pen_code.redeem": "pen code redeemed",
+    "pen_code.revoke_members": "pen code members removed",
+    "pen_code.brute_force_alert": "failed pen-code burst",
+    "device.key": "device link created",
+    "device.key_revoke": "device link cancelled",
+    "device_code.redeem": "device link redeemed",
+    "device.join": "device joined",
+    "device.remove": "device removed",
+    "device.gone": "device left",
+    "device.reject": "device rejected",
+    "name.claim": "site added",
+    "name.note": "site note updated",
+    "name.release": "site removed",
+    "acme.eab": "cert fallback issued",
+    "pen.delete.token": "delete link created",
+    "code_hmac.reconcile": "codes expired after key rotation",
+  });
 
   const state = {
     bearerToken: "",
@@ -42,6 +76,17 @@
     connectOS: "unix",
     connectCode: "",
     connectApprovedResult: null, // { displayName, consoleApproved, targetMachine, warnings }
+    // Add personal device modal state
+    addDeviceLink: "",
+    addDeviceShort: "",
+    addDeviceReqSeq: 0,
+    // Activity tab state (admin-only, lazily loaded)
+    auditEntries: [],
+    auditLoadedZone: "",
+    auditShown: 25,
+    auditReqSeq: 0,
+    // Pen delete confirmation state
+    penDeleteTarget: "",
     // Folder share modal state
     folderPath: "",
     folderRoot: "",
@@ -82,12 +127,15 @@
     penUnavailableActions: document.getElementById("pen-unavailable-actions"),
 
     penWorkspace: document.getElementById("pen-workspace"),
+    billingBanner: document.getElementById("billing-banner"),
     nonSignerBanner: document.getElementById("non-signer-banner"),
     mainTabs: document.getElementById("main-tabs"),
     tabMembers: document.getElementById("tab-members"),
+    tabActivity: document.getElementById("tab-activity"),
     viewHome: document.getElementById("view-home"),
     viewMembers: document.getElementById("view-members"),
     viewDevices: document.getElementById("view-devices"),
+    viewActivity: document.getElementById("view-activity"),
     viewSettings: document.getElementById("view-settings"),
 
     pendingSection: document.getElementById("pending-section"),
@@ -98,9 +146,27 @@
     sitesList: document.getElementById("sites-list"),
     invitePersonBtn: document.getElementById("invite-person-btn"),
     membersList: document.getElementById("members-list"),
+    addDeviceBtn: document.getElementById("add-device-btn"),
     devicesList: document.getElementById("devices-list"),
+    activityCount: document.getElementById("activity-count"),
+    activityRefreshBtn: document.getElementById("activity-refresh-btn"),
+    activityError: document.getElementById("activity-error"),
+    activityList: document.getElementById("activity-list"),
+    activityMoreRow: document.getElementById("activity-more-row"),
+    activityMoreBtn: document.getElementById("activity-more-btn"),
     settingsAccountSlot: document.getElementById("settings-account-slot"),
     settingsBody: document.getElementById("settings-body"),
+    penDeleteSection: document.getElementById("pen-delete-section"),
+    penDeleteLead: document.getElementById("pen-delete-lead"),
+    penDeleteBullets: document.getElementById("pen-delete-bullets"),
+    penDeleteOpenRow: document.getElementById("pen-delete-open-row"),
+    penDeleteOpenBtn: document.getElementById("pen-delete-open-btn"),
+    penDeleteForm: document.getElementById("pen-delete-form"),
+    penDeleteLabel: document.getElementById("pen-delete-label"),
+    penDeleteInput: document.getElementById("pen-delete-input"),
+    penDeleteError: document.getElementById("pen-delete-error"),
+    penDeleteSubmitBtn: document.getElementById("pen-delete-submit-btn"),
+    penDeleteCancelBtn: document.getElementById("pen-delete-cancel-btn"),
 
     // Computer detail view
     machineDetailView: document.getElementById("machine-detail-view"),
@@ -191,6 +257,22 @@
     inviteCancelBtn: document.getElementById("invite-cancel-btn"),
     inviteSubmitBtn: document.getElementById("invite-submit-btn"),
 
+    // Add personal device modal
+    addDeviceModal: document.getElementById("add-device-modal"),
+    addDeviceModalClose: document.getElementById("add-device-modal-close"),
+    addDeviceLoading: document.getElementById("add-device-loading"),
+    addDeviceError: document.getElementById("add-device-error"),
+    addDeviceResult: document.getElementById("add-device-result"),
+    addDeviceLinkValue: document.getElementById("add-device-link-value"),
+    addDeviceLinkCopy: document.getElementById("add-device-link-copy"),
+    addDeviceExpiry: document.getElementById("add-device-expiry"),
+    addDeviceShortBox: document.getElementById("add-device-short-box"),
+    addDeviceShortValue: document.getElementById("add-device-short-value"),
+    addDeviceShortCopy: document.getElementById("add-device-short-copy"),
+    addDevicePenLockNote: document.getElementById("add-device-penlock-note"),
+    addDeviceNewBtn: document.getElementById("add-device-new-btn"),
+    addDeviceDoneBtn: document.getElementById("add-device-done-btn"),
+
     // Dangerous target confirmation modal (HTTP 409)
     dangerConfirmModal: document.getElementById("danger-confirm-modal"),
     dangerConfirmClose: document.getElementById("danger-confirm-close"),
@@ -209,16 +291,36 @@
     return node;
   }
 
+  function isSafePublicHost(rawHost) {
+    const host = String(rawHost || "").trim().toLowerCase();
+    if (!host || host.length > 253) return false;
+    const labels = host.split(".");
+    if (labels.length < 2) return false;
+    if (!labels.every((lbl) => DNS_LABEL_RE.test(lbl))) return false;
+    return SAFE_TLD_RE.test(labels[labels.length - 1]);
+  }
+
   function safeHttpsURL(raw) {
-    if (typeof raw !== "string" || !raw.trim()) return null;
+    if (typeof raw !== "string" || !raw) return null;
+    if (UNSAFE_URL_CHARS_RE.test(raw)) return null;
+    if (!/^https:\/\//i.test(raw)) return null;
+    const rest = raw.slice("https://".length);
+    const authEnd = rest.search(/[/?#]/);
+    const authority = authEnd === -1 ? rest : rest.slice(0, authEnd);
+    if (!authority || authority.includes("@") || authority.includes("\\")) return null;
     try {
-      const parsed = new URL(raw.trim());
+      const parsed = new URL(raw);
       if (parsed.protocol !== "https:") return null;
       if (parsed.username || parsed.password) return null;
+      if (!isSafePublicHost(parsed.hostname)) return null;
       return parsed.href;
     } catch (_err) {
       return null;
     }
+  }
+
+  function isSafeHttpsURL(raw) {
+    return Boolean(safeHttpsURL(raw));
   }
 
   function safePenSiteURL(rawFQDN, activeZone) {
@@ -342,6 +444,50 @@
     if (left < 120) return "Expires in about 1 minute";
     if (left < 3600) return "Expires in " + Math.ceil(left / 60) + " minutes";
     return "Expires in " + Math.ceil(left / 3600) + " hours";
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function formatUTCDate(value) {
+    if (!value) return "";
+    const d = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.getUTCFullYear() + "-" + pad2(d.getUTCMonth() + 1) + "-" + pad2(d.getUTCDate());
+  }
+
+  function formatUTCTime(value) {
+    if (!value) return "";
+    const d = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(d.getTime())) return "";
+    return pad2(d.getUTCHours()) + ":" + pad2(d.getUTCMinutes());
+  }
+
+  function formatTimestamp(unixSec) {
+    const n = Number(unixSec);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    const d = new Date(n * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short",
+    });
+  }
+
+  function formatAuditDetail(detail) {
+    return String(detail || "").replace(
+      /\b(expires_at|closed_at|paid_until|grace_until)=(\d{9,12})\b/g,
+      (match, key, secs) => {
+        const formatted = formatTimestamp(Number(secs));
+        if (!formatted) return match;
+        const label = key === "expires_at" ? "expires" : key.replace(/_/g, " ");
+        return label + " " + formatted;
+      }
+    );
   }
 
   function showToast(msg, opts) {
@@ -645,7 +791,10 @@
     const isOwner = Boolean(me.is_owner || role === "owner");
     const isAdmin = Boolean(me.is_admin || isOwner || role === "admin");
     const canSignPenLock = Boolean(me.can_sign_penlock);
-    return { handle, role, isOwner, isAdmin, canSignPenLock };
+    const owners = typeof me.owners === "number" ? me.owners : 0;
+    const billing = me.billing && typeof me.billing === "object" ? me.billing : null;
+    const penDelete = me.pen_delete && typeof me.pen_delete === "object" ? me.pen_delete : null;
+    return { handle, role, isOwner, isAdmin, canSignPenLock, owners, billing, penDelete };
   }
 
   function canPerformPenLockSigning() {
@@ -795,7 +944,7 @@
 
   function setActiveTab(tab) {
     const me = getMeInfo();
-    if (tab === "members" && !me.isAdmin) tab = "home";
+    if ((tab === "members" || tab === "activity") && !me.isAdmin) tab = "home";
     state.activeTab = tab;
     state.editingInlineKey = "";
     clearArmedButtons();
@@ -809,7 +958,11 @@
     els.viewHome.hidden = tab !== "home";
     els.viewMembers.hidden = tab !== "members";
     els.viewDevices.hidden = tab !== "devices";
+    els.viewActivity.hidden = tab !== "activity";
     els.viewSettings.hidden = tab !== "settings";
+    if (tab === "activity" && me.isAdmin && state.auditLoadedZone !== state.activeZone) {
+      loadActivity(false);
+    }
     schedulePoll();
   }
 
@@ -1562,24 +1715,360 @@
     });
   }
 
+  // --- Billing Banner & Renewal ---
+
+  function createRenewButton(errEl, btnClass) {
+    const btn = el("button", btnClass || "btn btn-primary btn-sm", "Renew now");
+    btn.type = "button";
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      btn.textContent = "Opening…";
+      if (errEl) errEl.hidden = true;
+      try {
+        const r = await apiPost(penAPI("/billing/renew"), {});
+        const safeUrl = safeHttpsURL(r && r.url);
+        if (safeUrl) {
+          window.location.assign(safeUrl);
+          return;
+        }
+        throw new Error("Renewal link was not returned.");
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err.message;
+          errEl.hidden = false;
+        } else {
+          showToast("Could not start renewal: " + err.message, { isError: true });
+        }
+        btn.disabled = false;
+        btn.textContent = "Renew now";
+      }
+    });
+    return btn;
+  }
+
+  function renderBillingBanner() {
+    const me = getMeInfo();
+    const st = me.billing;
+    els.billingBanner.replaceChildren();
+    if (!st || (st.state !== "grace" && st.state !== "renew_only")) {
+      els.billingBanner.hidden = true;
+      return;
+    }
+
+    const body = el("div", "billing-banner-body");
+    const p = document.createElement("p");
+    const strong = document.createElement("strong");
+    const errEl = el("div", "callout-inline-err");
+    errEl.setAttribute("role", "alert");
+    errEl.hidden = true;
+
+    if (st.state === "renew_only") {
+      strong.textContent = "Woken for renewal: ";
+      p.appendChild(strong);
+      let until = "shortly";
+      if (st.wake_until) {
+        const d = new Date(st.wake_until);
+        if (!Number.isNaN(d.getTime())) {
+          const mins = Math.max(0, Math.ceil((d.getTime() - Date.now()) / 60000));
+          until = formatUTCTime(d) + " UTC (" + mins + " min left)";
+        }
+      }
+      p.appendChild(
+        document.createTextNode(
+          "this pen is temporarily awake for billing renewal until " +
+            until +
+            ". Shares, invites, devices, and access for other members are unavailable until the pen is renewed. Once payment completes, normal access restores automatically."
+        )
+      );
+    } else {
+      strong.textContent = "Renewal needed: ";
+      p.appendChild(strong);
+      let until = "soon";
+      if (st.grace_until) {
+        const d = new Date(st.grace_until);
+        if (!Number.isNaN(d.getTime())) {
+          const days = Math.max(0, Math.ceil((d.getTime() - Date.now()) / 86400000));
+          until = formatUTCDate(d) + " (" + days + " day" + (days === 1 ? "" : "s") + " left)";
+        }
+      }
+      if (me.isAdmin) {
+        p.appendChild(
+          document.createTextNode(
+            "this pen is in its 30-day grace period and will go to sleep on " +
+              until +
+              ". Any owner or admin can renew from here for a fresh year (an admin who pays becomes an owner)."
+          )
+        );
+      } else {
+        p.appendChild(
+          document.createTextNode(
+            "this pen is in its 30-day grace period and will go to sleep on " +
+              until +
+              ". Ask an owner or admin to renew it."
+          )
+        );
+      }
+    }
+
+    body.appendChild(p);
+    body.appendChild(errEl);
+    els.billingBanner.appendChild(body);
+
+    if (st.can_renew) {
+      const actions = el("div", "panel-actions");
+      actions.appendChild(createRenewButton(errEl, "btn btn-primary btn-sm"));
+      els.billingBanner.appendChild(actions);
+    }
+
+    els.billingBanner.hidden = false;
+  }
+
+  // --- Activity Tab (Admin-only, Lazy) ---
+
+  async function loadActivity(force) {
+    const me = getMeInfo();
+    if (!me.isAdmin || !state.activeZone) return;
+    const reqZone = state.activeZone;
+    const reqSeq = ++state.auditReqSeq;
+    els.activityError.hidden = true;
+    els.activityRefreshBtn.disabled = true;
+    if (state.auditLoadedZone !== reqZone) {
+      els.activityList.replaceChildren(el("div", "empty-state", "Loading activity…"));
+      els.activityMoreRow.hidden = true;
+      els.activityCount.textContent = "";
+    }
+    try {
+      const res = await apiGet("/api/pens/" + encodeURIComponent(reqZone) + "/audit");
+      if (reqZone !== state.activeZone || reqSeq !== state.auditReqSeq) {
+        return;
+      }
+      state.auditEntries = Array.isArray(res && res.entries) ? res.entries : [];
+      state.auditLoadedZone = reqZone;
+      if (!force) {
+        state.auditShown = 25;
+      }
+      renderActivity();
+    } catch (err) {
+      if (reqZone !== state.activeZone || reqSeq !== state.auditReqSeq) {
+        return;
+      }
+      els.activityError.textContent = err.message;
+      els.activityError.hidden = false;
+      if (state.auditLoadedZone !== reqZone) {
+        els.activityList.replaceChildren();
+      }
+    } finally {
+      if (reqSeq === state.auditReqSeq) {
+        els.activityRefreshBtn.disabled = false;
+      }
+    }
+  }
+
+  function renderActivity() {
+    els.activityList.replaceChildren();
+    const all = Array.isArray(state.auditEntries) ? state.auditEntries : [];
+    const slice = all.slice(0, state.auditShown);
+    els.activityCount.textContent = all.length
+      ? slice.length + (slice.length < all.length ? " of " + all.length : "") + (all.length === 1 ? " event" : " events")
+      : "";
+    els.activityMoreRow.hidden = slice.length >= all.length;
+
+    if (!all.length) {
+      els.activityList.appendChild(el("div", "empty-state", "No activity recorded for this pen yet."));
+      return;
+    }
+
+    slice.forEach((a) => {
+      const card = el("div", "row-card");
+      const main = el("div", "row-main");
+      const left = el("div", "row-left");
+      const titleLine = el("div", "row-title-line");
+
+      const rawAct = a.action || "event";
+      const label = AUDIT_ACTION_LABELS[rawAct] || rawAct;
+      const isWarn =
+        rawAct.includes("kick") ||
+        rawAct.includes("suspend") ||
+        rawAct.includes("revoke") ||
+        rawAct.includes("reject") ||
+        rawAct.includes("delete") ||
+        rawAct.includes("auto_close") ||
+        rawAct.includes("brute_force");
+      titleLine.appendChild(makeBadge(isWarn ? "amber" : "muted", label, false));
+      const actorText = a.actor || "system";
+      const summary = a.target ? actorText + " → " + a.target : actorText;
+      titleLine.appendChild(el("span", "row-title", summary));
+      left.appendChild(titleLine);
+
+      if (a.detail) {
+        const meta = el("div", "row-meta");
+        meta.appendChild(el("span", "", formatAuditDetail(a.detail)));
+        left.appendChild(meta);
+      }
+
+      const right = el("div", "row-right");
+      if (a.at) {
+        right.appendChild(el("span", "audit-time", formatTimestamp(a.at)));
+      }
+
+      main.appendChild(left);
+      main.appendChild(right);
+      card.appendChild(main);
+      els.activityList.appendChild(card);
+    });
+  }
+
   // --- Settings Tab ---
+
+  function syncPenDeleteMatch() {
+    const target = state.penDeleteTarget;
+    if (!target) {
+      els.penDeleteSubmitBtn.disabled = true;
+      return;
+    }
+    const val = els.penDeleteInput.value.trim();
+    const len = [...val].length;
+    els.penDeleteSubmitBtn.disabled = len > 63 || val.toLowerCase() !== target.toLowerCase();
+  }
+
+  function resetPenDeleteForm() {
+    els.penDeleteForm.hidden = true;
+    els.penDeleteOpenRow.hidden = false;
+    els.penDeleteError.hidden = true;
+    els.penDeleteInput.value = "";
+    els.penDeleteSubmitBtn.textContent = "Continue to delete";
+    els.penDeleteSubmitBtn.disabled = true;
+  }
+
+  function renderPenDelete(me) {
+    const pd = me.penDelete;
+    if (!me.isOwner || !pd || !pd.can_delete || !pd.pen) {
+      state.penDeleteTarget = "";
+      els.penDeleteSection.hidden = true;
+      resetPenDeleteForm();
+      return;
+    }
+
+    const penName = String(pd.pen);
+    const penChanged = state.penDeleteTarget !== penName;
+    state.penDeleteTarget = penName;
+
+    els.penDeleteLead.textContent = "Permanently delete " + penName + " and remove all access immediately.";
+    els.penDeleteLabel.textContent = "Type " + penName + " to confirm";
+    els.penDeleteInput.placeholder = penName;
+
+    els.penDeleteBullets.replaceChildren();
+    const addBullet = (text) => {
+      els.penDeleteBullets.appendChild(el("li", "", text));
+    };
+    const mCount = typeof pd.member_count === "number" ? pd.member_count : 0;
+    const dCount = typeof pd.device_count === "number" ? pd.device_count : 0;
+    addBullet(
+      "Everyone in this pen (" +
+        mCount +
+        " member" +
+        (mCount === 1 ? "" : "s") +
+        ", " +
+        dCount +
+        " device" +
+        (dCount === 1 ? "" : "s") +
+        ") loses access right away."
+    );
+    if (Array.isArray(pd.other_owners) && pd.other_owners.length > 0) {
+      const n = pd.other_owners.length;
+      addBullet(
+        "This also removes it for " +
+          n +
+          " other owner" +
+          (n === 1 ? "" : "s") +
+          " (" +
+          pd.other_owners.join(", ") +
+          ")."
+      );
+    }
+    addBullet(
+      "Any active yearly subscription is cancelled immediately (remaining paid time is forfeited — no refund)."
+    );
+    addBullet("The name " + penName + " is permanently retired and cannot be reused.");
+    addBullet("Encrypted backups are kept for 30 days and then deleted.");
+
+    if (penChanged) {
+      resetPenDeleteForm();
+    } else {
+      syncPenDeleteMatch();
+    }
+    els.penDeleteSection.hidden = false;
+  }
 
   function renderSettings() {
     const pen = getPenInfo();
+    const me = getMeInfo();
     const enabled = pen.penLockEnabled;
 
     els.settingsAccountSlot.replaceChildren();
     if (pen.zone && SAFE_ORIGIN_HOST_RE.test(pen.zone)) {
-      const acctLink = makeSafeHttpsLink(
+      const dirLink = makeSafeHttpsLink(
         "btn btn-secondary btn-sm",
-        "Open account & billing ↗",
-        "https://home." + pen.zone + "/#settings"
+        "Open shared directory ↗",
+        "https://home." + pen.zone + "/"
       );
-      if (acctLink) els.settingsAccountSlot.appendChild(acctLink);
+      if (dirLink) els.settingsAccountSlot.appendChild(dirLink);
     }
 
     els.settingsBody.replaceChildren();
 
+    // 1. Plan & billing card
+    const b = me.billing;
+    const planRaw = b && b.plan ? String(b.plan).toLowerCase() : "";
+    const planLabel =
+      planRaw === "work"
+        ? "Work"
+        : planRaw === "personal"
+          ? "Personal"
+          : planRaw === "free"
+            ? "Free"
+            : b && b.plan
+              ? String(b.plan)
+              : "";
+    let statusText = planLabel || "Active";
+    let statusWarn = false;
+    if (b && b.state === "grace") {
+      const graceDate = formatUTCDate(b.grace_until);
+      statusText =
+        (planLabel ? planLabel + " · " : "") +
+        "Grace period" +
+        (graceDate ? " (sleeps " + graceDate + ")" : "");
+      statusWarn = true;
+    } else if (b && b.state === "renew_only") {
+      statusText = (planLabel ? planLabel + " · " : "") + "Temporary wake for renewal";
+      statusWarn = true;
+    } else if (b && b.state === "active") {
+      const paidDate = formatUTCDate(b.paid_until);
+      statusText = paidDate ? (planLabel || "Active") + " · Paid until " + paidDate : planLabel || "Active";
+    }
+
+    const planCard = el("div", "setting-card");
+    planCard.appendChild(el("div", "setting-label", "Plan & billing"));
+    planCard.appendChild(el("div", statusWarn ? "setting-value warn-text" : "setting-value", statusText));
+    if (me.isAdmin && me.owners > 0) {
+      if (me.owners === 1) {
+        planCard.appendChild(el("div", "muted warn-text", "1 owner — consider appointing a backup owner"));
+      } else {
+        planCard.appendChild(el("div", "muted", me.owners + " owners"));
+      }
+    }
+    if (b && b.can_renew && (b.state === "grace" || b.state === "renew_only")) {
+      const renewActions = el("div", "setting-actions");
+      const renewErr = el("div", "callout-inline-err");
+      renewErr.setAttribute("role", "alert");
+      renewErr.hidden = true;
+      renewActions.appendChild(createRenewButton(renewErr, "btn btn-primary btn-sm"));
+      renewActions.appendChild(renewErr);
+      planCard.appendChild(renewActions);
+    }
+    els.settingsBody.appendChild(planCard);
+
+    // 2. Pen Lock protection card
     const statusCard = el("div", "setting-card");
     statusCard.appendChild(el("div", "setting-label", "Pen Lock protection"));
     statusCard.appendChild(el("div", "setting-value", enabled ? "Protected" : "Not enabled"));
@@ -1594,6 +2083,7 @@
     );
     els.settingsBody.appendChild(statusCard);
 
+    // 3. Trusted owner devices card
     const keysCount = pen.activeKeysCount;
     const keysCard = el("div", "setting-card");
     keysCard.appendChild(el("div", "setting-label", "Trusted owner devices"));
@@ -1611,6 +2101,7 @@
     );
     els.settingsBody.appendChild(keysCard);
 
+    // 4. Connection health card
     const syncCard = el("div", "setting-card");
     syncCard.appendChild(el("div", "setting-label", "Connection health"));
     const syncedAt = pen.lastSynced ? formatRelativeTime(pen.lastSynced) : "Connected";
@@ -1618,6 +2109,7 @@
     syncCard.appendChild(el("div", "muted", "Pen address: " + (pen.zone || "—")));
     els.settingsBody.appendChild(syncCard);
 
+    // 5. Notices card
     if (pen.warnings.length) {
       const warnCard = el("div", "setting-card");
       warnCard.appendChild(el("div", "setting-label", "Notices"));
@@ -1626,6 +2118,9 @@
       });
       els.settingsBody.appendChild(warnCard);
     }
+
+    // 6. Delete pen danger panel (owner-only when hosted deletion is enabled)
+    renderPenDelete(me);
   }
 
   // --- Computer Detail View ---
@@ -2182,6 +2677,87 @@
     schedulePoll();
   }
 
+  // --- Modal: Add a Personal Device ---
+
+  async function requestAddDeviceLink() {
+    if (!state.activeZone) return;
+    const reqZone = state.activeZone;
+    const reqSeq = ++state.addDeviceReqSeq;
+    state.addDeviceLink = "";
+    state.addDeviceShort = "";
+    els.addDeviceLoading.hidden = false;
+    els.addDeviceError.hidden = true;
+    els.addDeviceResult.hidden = true;
+    els.addDeviceLinkValue.textContent = "";
+    els.addDeviceShortValue.textContent = "";
+    els.addDeviceShortBox.hidden = true;
+    els.addDeviceExpiry.textContent = "";
+    els.addDeviceNewBtn.disabled = true;
+
+    try {
+      const res = await apiPost("/api/pens/" + encodeURIComponent(reqZone) + "/add-device", {});
+      if (reqZone !== state.activeZone || reqSeq !== state.addDeviceReqSeq || els.addDeviceModal.hidden) {
+        return;
+      }
+      const safeLink = safeHttpsURL(res && res.join_link);
+      if (!safeLink) {
+        throw new Error("A valid join link was not returned.");
+      }
+      state.addDeviceLink = safeLink;
+      state.addDeviceShort = (res && res.short_join) || "";
+
+      els.addDeviceLinkValue.textContent = state.addDeviceLink;
+      if (state.addDeviceShort) {
+        els.addDeviceShortValue.textContent = state.addDeviceShort;
+        els.addDeviceShortBox.hidden = false;
+      } else {
+        els.addDeviceShortBox.hidden = true;
+      }
+
+      let expSec = Number(res && res.expires_at);
+      if ((!Number.isFinite(expSec) || expSec <= 0) && res && res.valid_until) {
+        const parsedMs = Date.parse(res.valid_until);
+        if (!Number.isNaN(parsedMs)) expSec = Math.floor(parsedMs / 1000);
+      }
+      if (Number.isFinite(expSec) && expSec > 0) {
+        const rel = formatExpiresIn(expSec);
+        const ts = formatTimestamp(expSec);
+        els.addDeviceExpiry.textContent = ts ? "Works once · " + rel + " (" + ts + ")." : "Works once · " + rel + ".";
+      } else {
+        els.addDeviceExpiry.textContent = "Works once.";
+      }
+
+      const pen = getPenInfo();
+      els.addDevicePenLockNote.hidden = !pen.penLockEnabled;
+      els.addDeviceResult.hidden = false;
+    } catch (err) {
+      if (reqZone !== state.activeZone || reqSeq !== state.addDeviceReqSeq || els.addDeviceModal.hidden) {
+        return;
+      }
+      els.addDeviceError.textContent = err.message;
+      els.addDeviceError.hidden = false;
+    } finally {
+      if (reqSeq === state.addDeviceReqSeq) {
+        els.addDeviceLoading.hidden = true;
+        els.addDeviceNewBtn.disabled = false;
+      }
+    }
+  }
+
+  function openAddDeviceModal() {
+    els.addDeviceModal.hidden = false;
+    requestAddDeviceLink();
+  }
+
+  function closeAddDeviceModal() {
+    state.addDeviceReqSeq++;
+    state.addDeviceLink = "";
+    state.addDeviceShort = "";
+    els.addDeviceLinkValue.textContent = "";
+    els.addDeviceShortValue.textContent = "";
+    els.addDeviceModal.hidden = true;
+  }
+
   // --- Modal: Invite Person ---
 
   function openInviteModal() {
@@ -2213,6 +2789,7 @@
       !els.folderModal.hidden ||
       !els.portModal.hidden ||
       !els.inviteModal.hidden ||
+      !els.addDeviceModal.hidden ||
       !els.dangerConfirmModal.hidden
     ) {
       return true;
@@ -2261,6 +2838,12 @@
     state.overview = null;
     state.activeMachine = null;
     state.machineOverview = null;
+    state.auditEntries = [];
+    state.auditLoadedZone = "";
+    state.auditShown = 25;
+    state.penDeleteTarget = "";
+    resetPenDeleteForm();
+    els.billingBanner.hidden = true;
     state.editingInlineKey = "";
     state.pendingNameDrafts = Object.create(null);
     clearArmedButtons();
@@ -2341,14 +2924,19 @@
       const canSign = canPerformPenLockSigning();
       els.nonSignerBanner.hidden = !(me.isAdmin && !canSign);
       els.tabMembers.hidden = !me.isAdmin;
-      if (state.activeTab === "members" && !me.isAdmin) {
+      els.tabActivity.hidden = !me.isAdmin;
+      if ((state.activeTab === "members" || state.activeTab === "activity") && !me.isAdmin) {
         setActiveTab("home");
       }
 
+      renderBillingBanner();
       renderHome();
       renderMembers();
       renderDevices();
       renderSettings();
+      if (!soft && state.activeTab === "activity" && me.isAdmin) {
+        loadActivity(true);
+      }
       if (!els.connectModal.hidden) {
         renderConnectStep3();
       }
@@ -2408,6 +2996,12 @@
         state.overview = null;
         state.activeMachine = null;
         state.machineOverview = null;
+        state.auditEntries = [];
+        state.auditLoadedZone = "";
+        state.auditShown = 25;
+        state.penDeleteTarget = "";
+        resetPenDeleteForm();
+        els.billingBanner.hidden = true;
         els.machineDetailView.hidden = true;
         els.penWorkspace.hidden = true;
         els.penUnavailable.hidden = true;
@@ -2452,6 +3046,81 @@
 
   els.connectComputerBtn.addEventListener("click", openConnectModal);
   els.invitePersonBtn.addEventListener("click", openInviteModal);
+  els.addDeviceBtn.addEventListener("click", openAddDeviceModal);
+
+  // Activity tab events
+  els.activityRefreshBtn.addEventListener("click", () => loadActivity(true));
+  els.activityMoreBtn.addEventListener("click", () => {
+    state.auditShown += 25;
+    renderActivity();
+  });
+
+  // Delete pen danger panel events
+  els.penDeleteOpenBtn.addEventListener("click", () => {
+    els.penDeleteOpenRow.hidden = true;
+    els.penDeleteForm.hidden = false;
+    els.penDeleteError.hidden = true;
+    els.penDeleteInput.value = "";
+    syncPenDeleteMatch();
+    els.penDeleteInput.focus();
+  });
+  els.penDeleteCancelBtn.addEventListener("click", resetPenDeleteForm);
+  els.penDeleteInput.addEventListener("input", () => {
+    const val = els.penDeleteInput.value.trim();
+    if ([...val].length > 63) {
+      els.penDeleteError.textContent =
+        "Pen name confirmation is too long (max 63 characters). Type " +
+        (state.penDeleteTarget || "the pen name") +
+        " to confirm.";
+      els.penDeleteError.hidden = false;
+    } else {
+      els.penDeleteError.hidden = true;
+    }
+    syncPenDeleteMatch();
+  });
+  els.penDeleteForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const target = state.penDeleteTarget;
+    if (!target) return;
+    els.penDeleteError.hidden = true;
+    const val = els.penDeleteInput.value.trim();
+    if ([...val].length > 63 || val.toLowerCase() !== target.toLowerCase()) {
+      els.penDeleteError.textContent = "Type " + target + " to confirm.";
+      els.penDeleteError.hidden = false;
+      syncPenDeleteMatch();
+      return;
+    }
+    els.penDeleteSubmitBtn.disabled = true;
+    els.penDeleteSubmitBtn.textContent = "Preparing…";
+    try {
+      const res = await apiPost(penAPI("/pen/delete"), { confirm: val });
+      const safeUrl = safeHttpsURL(res && res.url);
+      if (safeUrl) {
+        window.location.assign(safeUrl);
+        return;
+      }
+      throw new Error("Delete confirmation link was not returned.");
+    } catch (err) {
+      els.penDeleteError.textContent = err.message;
+      els.penDeleteError.hidden = false;
+      els.penDeleteSubmitBtn.textContent = "Continue to delete";
+      syncPenDeleteMatch();
+    }
+  });
+
+  // Add personal device modal events
+  els.addDeviceModalClose.addEventListener("click", closeAddDeviceModal);
+  els.addDeviceDoneBtn.addEventListener("click", closeAddDeviceModal);
+  els.addDeviceNewBtn.addEventListener("click", requestAddDeviceLink);
+  els.addDeviceLinkCopy.addEventListener("click", () =>
+    copyText(state.addDeviceLink, els.addDeviceLinkCopy, "Copy link")
+  );
+  els.addDeviceShortCopy.addEventListener("click", () =>
+    copyText(state.addDeviceShort, els.addDeviceShortCopy, "Copy")
+  );
+  els.addDeviceModal.addEventListener("click", (e) => {
+    if (e.target === els.addDeviceModal) closeAddDeviceModal();
+  });
 
   // Computer detail view events
   els.machineBackBtn.addEventListener("click", closeMachineDetail);
@@ -2782,6 +3451,7 @@
     else if (!els.folderModal.hidden) closeFolderModal();
     else if (!els.portModal.hidden) closePortModal();
     else if (!els.inviteModal.hidden) closeInviteModal();
+    else if (!els.addDeviceModal.hidden) closeAddDeviceModal();
     else if (!els.connectModal.hidden) closeConnectModal();
   });
 

@@ -408,17 +408,17 @@ func fromLink(name, raw string, o StartOptions, u *ui.UI) (*state.ShareConfig, s
 		return nil, "", nil, clierr.Errorf("%v", err)
 	}
 	if l.CodeHint == "c" {
-		return nil, "", nil, clierr.Errorf("pen codes join a personal device, not a shared host. Use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
+		return nil, "", nil, clierr.Errorf("pen codes join a personal device, not a shared host. Use a one-time setup code (from your dashboard → Connected computers → + Connect a computer)")
 	}
 	if l.CodeHint == "d" || l.CodeHint == "i" {
-		return nil, "", nil, clierr.Errorf("that is a personal join/invite code. Use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
+		return nil, "", nil, clierr.Errorf("that is a personal join/invite code. Use a one-time setup code (from your dashboard → Connected computers → + Connect a computer)")
 	}
 	if l.IsPenCode && !o.FromCode && pendingPin == nil {
-		return nil, "", nil, clierr.Errorf("pen codes join a personal device, not a shared host. To share with a one-time setup code (from Shared → Share something → On another computer on your pen's home page), pass --link-stdin and paste <pen>/<code> when prompted")
+		return nil, "", nil, clierr.Errorf("pen codes join a personal device, not a shared host. To share with a one-time setup code (from your dashboard → Connected computers → + Connect a computer), pass --link-stdin and paste <pen>/<code> when prompted")
 	}
 	isShortServerCode := l.InviteToken != "" && (l.ForShare || (o.FromCode && l.ShortCode != "") || (pendingPin != nil && l.ShortCode != ""))
 	if l.DeviceKey == "" && !isShortServerCode {
-		return nil, "", nil, clierr.Errorf("that is an invite. Use a one-time setup code (from Shared → Share something → On another computer on your pen's home page)")
+		return nil, "", nil, clierr.Errorf("that is an invite. Use a one-time setup code (from your dashboard → Connected computers → + Connect a computer)")
 	}
 	client, err := penapi.ControlClient(o.ControlCA)
 	if err != nil {

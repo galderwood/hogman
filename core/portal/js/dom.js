@@ -1,4 +1,4 @@
-// Shared DOM, formatting, clipboard, QR, and two-press confirmation helpers.
+// Shared DOM, formatting, clipboard, and URL validation helpers.
 
 export function el(doc, tag, cls, text) {
   const node = doc.createElement(tag);
@@ -19,55 +19,6 @@ export function replaceLinks(doc, container, items, sep) {
     a.textContent = label;
     container.append(a);
   });
-}
-
-export function formatTimestamp(unixSec) {
-  return new Date(unixSec * 1000).toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-    timeZoneName: 'short',
-  });
-}
-
-export function formatDuration(seconds) {
-  const s = Number(seconds);
-  if (!Number.isFinite(s) || s <= 0) return '';
-  if (s % 86400 === 0) {
-    const d = s / 86400;
-    return d === 1 ? '1 day' : `${d} days`;
-  }
-  if (s % 3600 === 0) {
-    const h = s / 3600;
-    return h === 1 ? '1 hour' : `${h} hours`;
-  }
-  if (s >= 86400) {
-    const d = Math.round(s / 86400);
-    return d === 1 ? '1 day' : `${d} days`;
-  }
-  if (s >= 3600) {
-    const h = Math.round(s / 3600);
-    return h === 1 ? '1 hour' : `${h} hours`;
-  }
-  const m = Math.max(1, Math.round(s / 60));
-  return m === 1 ? '1 minute' : `${m} minutes`;
-}
-
-export function formatTimeLeft(expiresAtUnix, nowMs = Date.now()) {
-  const left = Number(expiresAtUnix) - nowMs / 1000;
-  if (!Number.isFinite(left) || left <= 0) return '';
-  if (left >= 48 * 3600) {
-    return `${Math.ceil(left / 86400)} days`;
-  }
-  if (left >= 90 * 60) {
-    const h = Math.ceil(left / 3600);
-    return h === 1 ? '1 hour' : `${h} hours`;
-  }
-  if (left >= 60) {
-    return `${Math.ceil(left / 60)} min`;
-  }
-  return 'under 1 min';
 }
 
 function pad2(n) {
@@ -118,17 +69,6 @@ export function presenceBadge(doc, online, lastSeen, nowMs = Date.now()) {
     span.append(doc.createTextNode(ago ? `offline · ${ago}` : 'offline'));
   }
   return span;
-}
-
-export function setQR(img, svg, show) {
-  if (show && svg) {
-    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
-    img.hidden = false;
-  } else {
-    if (typeof img.removeAttribute === 'function') img.removeAttribute('src');
-    else img.src = '';
-    img.hidden = true;
-  }
 }
 
 const copyToastTimers = new WeakMap();
@@ -193,20 +133,59 @@ export async function copyToClipboard(text, btn, clipboard = globalThis.navigato
 }
 
 const SAFE_BARE_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const SAFE_TLD_RE = /^[a-z][a-z0-9-]{1,62}$/;
+const UNSAFE_URL_CHARS_RE = /[\s\u0000-\u001f\u007f-\u009f\p{Cf}]/u;
+const DASHBOARD_HANDLE_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+// Matches Go state.ValidDashboardHandle / certaudit.isPersonalDashboardFQDN.
+const RESERVED_DASHBOARD_HANDLES = new Set([
+  'my', 'home', 'nodes', 'api', 'www', 'gate', 'control', 'derp',
+]);
+const RESERVED_NS_RE = /^ns[0-9]*$/;
 
 export function isValidHostname(raw) {
   const s = String(raw || '').trim().toLowerCase();
-  return s.length > 0 && s.length <= 253 && SAFE_BARE_HOSTNAME_RE.test(s);
+  if (s.length === 0 || s.length > 253 || !SAFE_BARE_HOSTNAME_RE.test(s)) return false;
+  const lastDot = s.lastIndexOf('.');
+  if (lastDot < 0) return false;
+  return SAFE_TLD_RE.test(s.slice(lastDot + 1));
+}
+
+export function safeHttpsURL(raw) {
+  if (typeof raw !== 'string' || !raw) return '';
+  if (UNSAFE_URL_CHARS_RE.test(raw)) return '';
+  if (!/^https:\/\//i.test(raw)) return '';
+  const rest = raw.slice('https://'.length);
+  const authEnd = rest.search(/[/?#]/);
+  const authority = authEnd === -1 ? rest : rest.slice(0, authEnd);
+  if (!authority || authority.includes('@') || authority.includes('\\')) return '';
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:' || u.username || u.password) return '';
+    if (!isValidHostname(u.hostname)) return '';
+    return u.href;
+  } catch (_) {
+    return '';
+  }
 }
 
 export function isValidHttpsURL(raw) {
-  if (typeof raw !== 'string' || !raw) return false;
-  try {
-    const u = new URL(raw);
-    return u.protocol === 'https:' && Boolean(u.hostname) && !u.username && !u.password;
-  } catch (_) {
-    return false;
-  }
+  return Boolean(safeHttpsURL(raw));
+}
+
+export function isValidDashboardHandle(raw) {
+  if (typeof raw !== 'string') return false;
+  if (!DASHBOARD_HANDLE_RE.test(raw)) return false;
+  if (RESERVED_DASHBOARD_HANDLES.has(raw) || RESERVED_NS_RE.test(raw)) return false;
+  return true;
+}
+
+export function buildDashboardURL(handle, zone) {
+  if (!isValidDashboardHandle(handle)) return '';
+  if (typeof zone !== 'string' || zone !== zone.trim() || !isValidHostname(zone)) return '';
+  const cleanZone = zone.toLowerCase();
+  const host = `my.${handle}.${cleanZone}`;
+  if (!isValidHostname(host)) return '';
+  return `https://${host}/`;
 }
 
 export function showErrorIn(doc, id, err) {
@@ -214,56 +193,4 @@ export function showErrorIn(doc, id, err) {
   if (!p) return;
   p.textContent = err && err.message ? err.message : String(err);
   p.hidden = false;
-}
-
-// Two presses instead of a browser dialog, scoped to the exact connected button
-// element so a list re-render never causes a brand-new button to fire on 1st click.
-export function createPressTwice({
-  setTimer = (fn, ms) => setTimeout(fn, ms),
-  clearTimer = id => clearTimeout(id),
-  timeoutMs = 5000,
-} = {}) {
-  const armed = new Map();
-
-  function pressTwice(key, btn, warn) {
-    const existing = armed.get(key);
-    if (existing) {
-      clearTimer(existing.tid);
-      armed.delete(key);
-      if (existing.btn === btn && btn.isConnected) {
-        btn.textContent = existing.was;
-        btn.classList.remove('armed');
-        return true;
-      }
-      if (existing.btn && existing.btn.isConnected) {
-        existing.btn.textContent = existing.was;
-        existing.btn.classList.remove('armed');
-      }
-    }
-    const was = btn.textContent;
-    btn.textContent = warn;
-    btn.classList.add('armed');
-    const tid = setTimer(() => {
-      armed.delete(key);
-      if (btn.isConnected) {
-        btn.textContent = was;
-        btn.classList.remove('armed');
-      }
-    }, timeoutMs);
-    armed.set(key, { tid, btn, was });
-    return false;
-  }
-
-  pressTwice.clearAll = () => {
-    for (const entry of armed.values()) {
-      clearTimer(entry.tid);
-      if (entry.btn && entry.btn.isConnected) {
-        entry.btn.textContent = entry.was;
-        entry.btn.classList.remove('armed');
-      }
-    }
-    armed.clear();
-  };
-
-  return pressTwice;
 }

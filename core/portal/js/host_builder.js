@@ -1,24 +1,14 @@
 // Interactive #host builder on home.<pen>.
 // Supports:
 // - "On this computer" (short `~/hogman share` command, zero server key)
-// - "Connect a machine" (minting a one-time server code ONLY on explicit CTA
-//   click, displaying `hogman connect` / `--no-console` with hidden-prompt
-//   input and zero secrets in argv, never piping codes through start.sh /
-//   start.ps1, Option A Pen Lock + `hogman lock connect-code` guidance,
-//   collapsible one-off CLI/container `hogman share` option, revoking ONLY the
-//   prior box-minted key on fresh generate, and collapsed browser fallback).
+// - "Connect a machine" (plain-English 3-step Pen Lock flow:
+//   Step 1: `hogman connect-code --pen <pen>` on THIS computer (browser OS),
+//   Step 2: direct binary downloads + `hogman connect` on the TARGET machine (OS toggle),
+//   Step 3: interactive 6-digit verification via `hogman approve` + `hogman approve-site`).
 
-import {
-  buildConnectCommands,
-  formatConnectPenLockNote,
-} from './connect_commands.js';
-import { copyToClipboard, formatTimeLeft, formatTimestamp, showErrorIn } from './dom.js';
-import {
-  buildJoinCommands,
-  buildLocalShareCommands,
-  buildShareArgs,
-  parseJoinHash,
-} from './share_commands.js';
+import { buildConnectFlow } from './connect_commands.js';
+import { copyToClipboard } from './dom.js';
+import { buildLocalShareCommands } from './share_commands.js';
 
 function shortPenLabel(zone) {
   const z = String(zone || '').trim().toLowerCase();
@@ -29,16 +19,11 @@ function shortPenLabel(zone) {
 
 export function createHostBuilderSection({
   doc,
-  api,
   clipboard = globalThis.navigator?.clipboard,
   userAgent = globalThis.navigator?.userAgent || '',
   getMe = () => null,
   getIsWork = () => false,
   getCachedSites = () => [],
-  onKeysChanged = null,
-  setIntervalFn = (fn, ms) => setInterval(fn, ms),
-  clearIntervalFn = id => clearInterval(id),
-  now = () => Date.now(),
 }) {
   const $ = id => doc.getElementById(id);
   const modeHintEl = $('host-mode-hint');
@@ -56,36 +41,30 @@ export function createHostBuilderSection({
   const targetErrEl = $('host-target-err');
   const noteErrEl = $('host-note-err');
   const step3TitleEl = $('host-step3-title');
-  const remoteCtaEl = $('host-remote-cta');
-  const getCmdBtn = $('host-get-cmd');
-  const remoteCtaHintEl = $('host-remote-cta-hint');
+  const connectFlowEl = $('host-connect-flow');
+  const penlockNoteEl = $('host-penlock-note');
+  const step1CmdEl = $('host-step1-cmd');
+  const step1CopyBtn = $('host-step1-copy');
+  const step1CopiedEl = $('host-step1-copied');
+  const step1HintEl = $('host-step1-hint');
+  const step2CardTitleEl = $('host-step2-card-title');
+  const dlBoxEl = $('host-dl-box');
+  const installLeadEl = $('host-install-lead');
+  const installCmdEl = $('host-install-cmd');
+  const installCopyBtn = $('host-install-copy');
+  const installCopiedEl = $('host-install-copied');
+  const dlLinksEl = $('host-dl-links');
+  const dlHintEl = $('host-dl-hint');
+  const step2CmdEl = $('host-step2-cmd');
+  const step2CopyBtn = $('host-step2-copy');
+  const step2CopiedEl = $('host-step2-copied');
+  const step2HintEl = $('host-step2-hint');
+  const step3NoteEl = $('host-step3-note');
   const cmdBoxEl = $('host-cmd-box');
-  const cmdLeadEl = $('host-cmd-lead');
   const cmdEl = $('host-cmd');
   const copyBtn = $('host-copy');
-  const freshCmdBtn = $('host-fresh-cmd');
   const copiedEl = $('host-copied');
-  const linkExpiresEl = $('host-link-expires');
-  const existingBoxEl = $('host-existing-box');
-  const existingLeadEl = $('host-existing-lead');
-  const existingCmdEl = $('host-existing-cmd');
-  const copyExistingBtn = $('host-copy-existing');
-  const stdinLinkWrapEl = $('host-stdin-link-wrap');
-  const stdinLinkLeadEl = $('host-stdin-link-lead');
-  const stdinLinkEl = $('host-stdin-link');
-  const copyStdinLinkBtn = $('host-copy-stdin-link');
-  const penlockNoteEl = $('host-penlock-note');
-  const installNoteEl = $('host-install-note');
-  const keyWarnEl = $('host-key-warn');
   const wizardTipEl = $('host-wizard-tip');
-  const cliShareDetailsEl = $('host-cli-share-details');
-  const cliShareCmdEl = $('host-cli-share-cmd');
-  const copyCliShareBtn = $('host-copy-cli-share');
-  const cliCustomizeBtn = $('host-cli-customize');
-  const browserDetailsEl = $('host-browser-details');
-  const shareLinkTextEl = $('host-share-link');
-  const copyLinkBtn = $('host-copy-link');
-  const remoteErrEl = $('host-remote-err');
 
   if (!nameEl || !targetEl || !cmdEl) {
     return {
@@ -98,18 +77,14 @@ export function createHostBuilderSection({
     };
   }
 
+  const localOS = /Windows/.test(userAgent) ? 'win' : 'unix';
   let mode = 'local'; // 'local' | 'remote' (remote = Connect a machine)
-  let os = /Windows/.test(userAgent) ? 'win' : 'unix';
-  let cliCustomize = false;
-  let remoteLink = null; // { id, url, host, cleanLink, shortJoin, createdAt, expiresAt, mintedAt }
-  let linkTimer = null;
-  let minting = false;
+  let os = localOS; // Target machine OS when mode === 'remote'; local OS when mode === 'local'
   let currentCmd = '';
-  let currentExistingCmd = '';
-  let currentCliShareCmd = '';
+  let currentStep1Cmd = '';
+  let currentInstallCmd = '';
+  let currentStep2Cmd = '';
   let commandReady = false;
-  let cliShareReady = false;
-  let clearReason = ''; // '' | 'expired' | 'used'
   const touched = { name: false, target: false, note: false };
 
   const setFieldErr = (el, msg) => {
@@ -134,8 +109,8 @@ export function createHostBuilderSection({
     }
     if (remoteBtn) {
       remoteBtn.textContent = isWork
-        ? 'Connect an on-site machine'
-        : 'Connect a machine';
+        ? 'On another machine'
+        : 'On another computer';
     }
 
     if (modeHintEl) {
@@ -146,21 +121,15 @@ export function createHostBuilderSection({
           : `Runs directly from this computer${devName} \u2014 already connected to this pen.`;
       } else {
         modeHintEl.textContent = isWork
-          ? 'Host internal web apps or LAN bridges from an on-site server or always-on computer \u2014 run one initial terminal/SSH command, then manage everything on that box from your browser.'
-          : 'Host apps or folders from a home server or always-on computer \u2014 run one initial terminal/SSH command, then manage and share everything on that box from your browser.';
+          ? 'Connect an always-on computer once so you can manage its internal web apps and LAN bridges from your browser. Choose the OS of the machine you are connecting above.'
+          : 'Connect an always-on computer once so you can manage and share its apps and folders from your browser. Choose the OS of the machine you are connecting above.';
       }
     }
 
     if (targetLabelEl) {
-      if (mode === 'local') {
-        targetLabelEl.textContent = isWork
-          ? 'Port, LAN address, or folder on this workstation'
-          : 'Port, local address, or folder on this computer';
-      } else {
-        targetLabelEl.textContent = isWork
-          ? 'Port, LAN address, or folder on that machine'
-          : 'Port, local address, or folder on that machine';
-      }
+      targetLabelEl.textContent = isWork
+        ? 'Port, LAN address, or folder on this workstation'
+        : 'Port, local address, or folder on this computer';
     }
 
     nameEl.placeholder = isWork ? 'cooler-1' : 'media';
@@ -182,53 +151,49 @@ export function createHostBuilderSection({
     return null;
   };
 
-  const updateExpiryLabel = () => {
-    if (!linkExpiresEl) return;
-    if (!remoteLink || mode !== 'remote') {
-      linkExpiresEl.hidden = true;
-      linkExpiresEl.textContent = '';
+  const renderDownloads = (downloads, installCmd) => {
+    if (!dlBoxEl || !dlLinksEl) return;
+    if (!downloads || !downloads.ok) {
+      dlBoxEl.hidden = true;
+      currentInstallCmd = '';
       return;
     }
-    const leftText = formatTimeLeft(remoteLink.expiresAt, now());
-    if (!leftText) {
-      linkExpiresEl.hidden = true;
-      linkExpiresEl.textContent = '';
-      return;
+    currentInstallCmd = installCmd || '';
+    if (installLeadEl) {
+      installLeadEl.textContent = os === 'win'
+        ? 'Need Hogman on that machine? Install from PowerShell:'
+        : 'Need Hogman on that machine? Install from Terminal / SSH:';
     }
-    linkExpiresEl.hidden = false;
-    linkExpiresEl.textContent = `Works once \u00b7 expires in ${leftText}`;
-  };
-
-  const stopTimer = () => {
-    clearIntervalFn(linkTimer);
-    linkTimer = null;
-  };
-
-  const clearRemoteLink = ({ reason = '' } = {}) => {
-    remoteLink = null;
-    clearReason = reason;
-    cliCustomize = false;
-    currentCmd = '';
-    currentExistingCmd = '';
-    currentCliShareCmd = '';
-    commandReady = false;
-    cliShareReady = false;
-    stopTimer();
-    if (cmdEl && mode === 'remote') cmdEl.textContent = '';
-    if (existingCmdEl) existingCmdEl.textContent = '';
-    if (cliShareCmdEl) cliShareCmdEl.textContent = '';
-    if (shareLinkTextEl) shareLinkTextEl.textContent = '';
-    if (stdinLinkEl) stdinLinkEl.textContent = '';
-  };
-
-  const ensureRemoteStillValid = () => {
-    if (remoteLink && remoteLink.expiresAt <= now() / 1000) {
-      clearRemoteLink({ reason: 'expired' });
-      render();
-      if (onKeysChanged) Promise.resolve(onKeysChanged()).catch(() => {});
-      return false;
+    if (installCmdEl) {
+      installCmdEl.textContent = currentInstallCmd;
+      installCmdEl.hidden = !currentInstallCmd;
     }
-    return true;
+    if (installCopyBtn) {
+      installCopyBtn.hidden = !currentInstallCmd;
+      installCopyBtn.disabled = !currentInstallCmd;
+    }
+    const nodes = downloads.items.map(item => {
+      const a = doc.createElement('a');
+      a.className = 'dl-chip';
+      a.setAttribute('href', item.url);
+      a.setAttribute('download', item.downloadAs);
+      a.textContent = item.label;
+      return a;
+    });
+    const sums = doc.createElement('a');
+    sums.className = 'dl-chip dl-chip-muted';
+    sums.setAttribute('href', downloads.sumsUrl);
+    sums.setAttribute('target', '_blank');
+    sums.setAttribute('rel', 'noopener noreferrer');
+    sums.textContent = 'SHA256SUMS';
+    nodes.push(sums);
+    dlLinksEl.replaceChildren(...nodes);
+    if (dlHintEl) {
+      dlHintEl.textContent = os === 'win'
+        ? 'Save hogman.exe in your user folder on that Windows machine (or copy it into a VM).'
+        : 'Save hogman on that machine (or copy it into a VM) and run chmod +x hogman.';
+    }
+    dlBoxEl.hidden = false;
   };
 
   const render = () => {
@@ -236,13 +201,12 @@ export function createHostBuilderSection({
     const isWork = getIsWork();
     const zone = (me && me.zone) ? me.zone : '';
     const penShort = shortPenLabel(zone);
-    const canGenerateLinks = !me || Boolean(me.devices);
+    const canConnectMachine = !me || Boolean(me.devices);
 
     const remoteModeBtn = doc.querySelector('#host-mode button[data-mode="remote"]');
-    if (remoteModeBtn) remoteModeBtn.hidden = !canGenerateLinks;
-    if (!canGenerateLinks && mode === 'remote') {
+    if (remoteModeBtn) remoteModeBtn.hidden = !canConnectMachine;
+    if (!canConnectMachine && mode === 'remote') {
       mode = 'local';
-      cliCustomize = false;
     }
 
     updateSegs('#host-mode button', 'mode', mode);
@@ -263,12 +227,8 @@ export function createHostBuilderSection({
 
     const shareInput = { name: rawName, target: rawTarget, privateName, note: rawNote };
     const localBuilt = buildLocalShareCommands({ ...shareInput, pen: penShort });
-    const remoteValidation = buildShareArgs({ ...shareInput, allowPlaceholders: true });
-    const errors = mode === 'remote' ? { ...remoteValidation.errors } : { ...localBuilt.errors };
-
-    const normalizedName = mode === 'remote'
-      ? (remoteValidation.normalized && remoteValidation.normalized.name)
-      : (localBuilt.normalized && localBuilt.normalized.name);
+    const errors = { ...localBuilt.errors };
+    const normalizedName = localBuilt.normalized && localBuilt.normalized.name;
     if (!privateName && !errors.name && normalizedName) {
       const taken = findTakenSite(normalizedName, zone);
       if (taken) {
@@ -287,13 +247,9 @@ export function createHostBuilderSection({
       }
     }
 
-    const fieldsVisible = mode === 'local' || cliCustomize;
+    const fieldsVisible = mode === 'local';
     if (stepFieldsEl) stepFieldsEl.hidden = !fieldsVisible;
-    if (step2TitleEl) {
-      step2TitleEl.textContent = mode === 'local'
-        ? '2. What do you want to share?'
-        : 'Optional: pre-fill one-off CLI share fields';
-    }
+    if (step2TitleEl) step2TitleEl.textContent = '2. What do you want to share?';
 
     const showNameErr = fieldsVisible && !privateName && (touched.name || rawName.trim().length > 0) ? errors.name : '';
     const showTargetErr = fieldsVisible && (touched.target || rawTarget.trim().length > 0) ? errors.target : '';
@@ -304,32 +260,14 @@ export function createHostBuilderSection({
 
     const fieldsValid = Object.keys(errors).length === 0;
 
-    if (remoteLink && remoteLink.expiresAt <= now() / 1000) {
-      clearRemoteLink({ reason: 'expired' });
-    }
-    const remoteActive = Boolean(remoteLink);
-
     if (mode === 'local') {
       if (step3TitleEl) {
         step3TitleEl.textContent = isWork
           ? '3. Run this command on this workstation'
           : '3. Run this command on this computer';
       }
-      if (remoteCtaEl) remoteCtaEl.hidden = true;
+      if (connectFlowEl) connectFlowEl.hidden = true;
       if (cmdBoxEl) cmdBoxEl.hidden = false;
-      if (cmdLeadEl) cmdLeadEl.hidden = true;
-      if (freshCmdBtn) freshCmdBtn.hidden = true;
-      if (linkExpiresEl) linkExpiresEl.hidden = true;
-      if (existingBoxEl) existingBoxEl.hidden = true;
-      currentExistingCmd = '';
-      currentCliShareCmd = '';
-      cliShareReady = false;
-      if (stdinLinkWrapEl) stdinLinkWrapEl.hidden = true;
-      if (penlockNoteEl) penlockNoteEl.hidden = true;
-      if (installNoteEl) installNoteEl.hidden = true;
-      if (cliShareDetailsEl) cliShareDetailsEl.hidden = true;
-      if (browserDetailsEl) browserDetailsEl.hidden = true;
-      if (keyWarnEl) keyWarnEl.hidden = true;
       if (wizardTipEl) {
         wizardTipEl.hidden = false;
         wizardTipEl.textContent = os === 'win'
@@ -348,245 +286,45 @@ export function createHostBuilderSection({
           : 'Enter a name and what to share above to build your command.';
       }
     } else {
+      if (step3TitleEl) step3TitleEl.textContent = '2. Connect that machine';
+      if (connectFlowEl) connectFlowEl.hidden = false;
+      if (cmdBoxEl) cmdBoxEl.hidden = true;
       if (wizardTipEl) wizardTipEl.hidden = true;
-      if (penlockNoteEl) {
-        penlockNoteEl.textContent = formatConnectPenLockNote(os);
-        penlockNoteEl.hidden = false;
+
+      const flow = buildConnectFlow({
+        pen: penShort,
+        localOS,
+        targetOS: os,
+        loginServer: (me && me.network && me.network.login_server) || (me && me.login_server) || '',
+      });
+      currentStep1Cmd = flow.step1Cmd;
+      currentStep2Cmd = flow.step2Cmd;
+      currentCmd = '';
+      commandReady = false;
+
+      if (penlockNoteEl) penlockNoteEl.textContent = flow.explainer;
+      if (step1CmdEl) step1CmdEl.textContent = flow.step1Cmd;
+      if (step1HintEl) step1HintEl.textContent = flow.step1Hint;
+      if (step2CardTitleEl) {
+        step2CardTitleEl.textContent = os === 'win'
+          ? '2. Install Hogman and connect (on the Windows machine)'
+          : '2. Install Hogman and connect (on the Mac or Linux machine)';
       }
-      if (!remoteActive) {
-        if (step3TitleEl) step3TitleEl.textContent = '2. Connect that machine';
-        if (remoteCtaEl) remoteCtaEl.hidden = false;
-        if (cmdBoxEl) cmdBoxEl.hidden = true;
-        if (getCmdBtn) getCmdBtn.disabled = minting;
-        if (remoteCtaHintEl) {
-          if (clearReason === 'used') {
-            remoteCtaHintEl.textContent = 'That one-time setup code was used or cancelled. Click Generate setup code for a fresh one.';
-          } else if (clearReason === 'expired') {
-            remoteCtaHintEl.textContent = 'The previous setup code expired. Click Generate setup code for a fresh one.';
-          } else {
-            remoteCtaHintEl.textContent = isWork
-              ? 'For unlocked pens (shares-only) or one-off CLI shares, generate a single-use server setup code here. You will paste it at a hidden prompt \u2014 never in command arguments.'
-              : 'For unlocked pens (shares-only) or one-off CLI shares, generate a single-use server setup code here. You will paste it at a hidden prompt on the machine \u2014 never in command arguments.';
-          }
-        }
-        if (installNoteEl) installNoteEl.hidden = true;
-        if (keyWarnEl) keyWarnEl.hidden = true;
-        if (existingBoxEl) existingBoxEl.hidden = true;
-        if (stdinLinkWrapEl) stdinLinkWrapEl.hidden = true;
-        if (cliShareDetailsEl) cliShareDetailsEl.hidden = true;
-        if (browserDetailsEl) browserDetailsEl.hidden = true;
-        currentCmd = '';
-        currentExistingCmd = '';
-        currentCliShareCmd = '';
-        commandReady = false;
-        cliShareReady = false;
-      } else {
-        if (step3TitleEl) step3TitleEl.textContent = '2. Run this command on that machine';
-        if (remoteCtaEl) remoteCtaEl.hidden = true;
-        if (cmdBoxEl) cmdBoxEl.hidden = false;
-        if (freshCmdBtn) {
-          freshCmdBtn.hidden = false;
-          freshCmdBtn.disabled = minting;
-        }
-
-        // Portal-minted server setup codes are unlocked `s=` codes (no genesis_aum_hash),
-        // so lead with `hogman connect --no-console` (shares-only) so the first command
-        // copied with a portal setup code succeeds immediately. Keep `hogman connect`
-        // clearly paired with `hogman lock connect-code` for Pen Lock remote console.
-        const connectBuilt = buildConnectCommands({ host: remoteLink.host });
-        currentCmd = os === 'win' ? connectBuilt.winPortalCmd : connectBuilt.unixPortalCmd;
-        currentExistingCmd = os === 'win' ? connectBuilt.winCmd : connectBuilt.unixCmd;
-        commandReady = true;
-        cmdEl.textContent = currentCmd;
-
-        if (cmdLeadEl) {
-          cmdLeadEl.hidden = false;
-          if (os === 'win') {
-            cmdLeadEl.textContent = isWork
-              ? 'Shares-only (portal setup code): open PowerShell on your on-site machine and run once (it will ask for the setup code below with hidden input):'
-              : 'Shares-only (portal setup code): open PowerShell on that machine and run once (it will ask for the setup code below with hidden input):';
-          } else {
-            cmdLeadEl.textContent = isWork
-              ? 'Shares-only (portal setup code): open Terminal (or SSH) on your on-site machine and run once (it will ask for the setup code below with hidden input):'
-              : 'Shares-only (portal setup code): open Terminal (or SSH) on that machine and run once (it will ask for the setup code below with hidden input):';
-          }
-        }
-
-        const setupCodeValue = remoteLink.shortJoin || remoteLink.cleanLink;
-        if (stdinLinkEl) stdinLinkEl.textContent = setupCodeValue;
-        if (stdinLinkLeadEl) {
-          stdinLinkLeadEl.textContent = remoteLink.shortJoin
-            ? 'When prompted, paste this one-time portal setup code for shares-only or one-off CLI shares (input stays hidden):'
-            : 'When prompted, paste this one-time portal setup link for shares-only or one-off CLI shares (input stays hidden):';
-        }
-        if (stdinLinkWrapEl) stdinLinkWrapEl.hidden = false;
-
-        if (existingBoxEl) {
-          existingBoxEl.hidden = !currentExistingCmd;
-          if (existingLeadEl) {
-            existingLeadEl.textContent = os === 'win'
-              ? 'Using a Pen Lock genesis-pinned code from hogman.exe lock connect-code (enables remote browser console)?'
-              : 'Using a Pen Lock genesis-pinned code from ~/hogman lock connect-code (enables remote browser console)?';
-          }
-          if (existingCmdEl) existingCmdEl.textContent = currentExistingCmd;
-          if (copyExistingBtn) copyExistingBtn.textContent = 'Copy Pen Lock connect command';
-        }
-
-        if (installNoteEl) {
-          installNoteEl.textContent = connectBuilt.installNote;
-          installNoteEl.hidden = false;
-        }
-
-        // Keep existing CLI `hogman share` option cleanly accessible inside a collapsible
-        // section for one-off shares / containers without cluttering Connect a Machine.
-        if (cliShareDetailsEl) {
-          cliShareDetailsEl.hidden = false;
-          if (cliCustomizeBtn) {
-            cliCustomizeBtn.textContent = cliCustomize ? 'Hide name & target fields' : 'Pre-fill name & target';
-          }
-          const cliShareInput = cliCustomize
-            ? shareInput
-            : { name: '', target: '', privateName: false, note: '' };
-          const cliShareErrors = cliCustomize ? errors : {};
-          if (Object.keys(cliShareErrors).length > 0) {
-            currentCliShareCmd = '';
-            cliShareReady = false;
-            if (cliShareCmdEl) {
-              cliShareCmdEl.textContent = 'Fix the highlighted fields above (or leave them blank) to build the CLI share command.';
-            }
-          } else {
-            const remoteShareBuilt = buildJoinCommands({
-              host: remoteLink.host,
-              cleanLink: remoteLink.cleanLink,
-              forShare: true,
-              isWork,
-              share: cliShareInput,
-              allowPlaceholders: true,
-            });
-            if (remoteShareBuilt.ok) {
-              currentCliShareCmd = os === 'win' ? remoteShareBuilt.winExistingCmd : remoteShareBuilt.existingCmd;
-              cliShareReady = true;
-              if (cliShareCmdEl) cliShareCmdEl.textContent = currentCliShareCmd;
-            } else {
-              currentCliShareCmd = '';
-              cliShareReady = false;
-              if (cliShareCmdEl) cliShareCmdEl.textContent = 'Fix the highlighted fields above to build the CLI share command.';
-            }
-          }
-          if (copyCliShareBtn) copyCliShareBtn.disabled = minting || !cliShareReady;
-        }
-
-        if (browserDetailsEl) browserDetailsEl.hidden = false;
-        if (shareLinkTextEl) shareLinkTextEl.textContent = remoteLink.cleanLink;
-
-        if (keyWarnEl) {
-          const expDate = formatTimestamp(remoteLink.expiresAt);
-          const kindLabel = isWork ? 'machine setup' : 'setup';
-          keyWarnEl.textContent = `One-time ${kindLabel} code \u2014 treat the code above like a password and don't share it. Works once (expires ${expDate}).`;
-          keyWarnEl.hidden = false;
-        }
-
-        updateExpiryLabel();
-      }
+      renderDownloads(flow.downloads, flow.installCmd);
+      if (step2CmdEl) step2CmdEl.textContent = flow.step2Cmd;
+      if (step2HintEl) step2HintEl.textContent = flow.step2Hint;
+      if (step3NoteEl) step3NoteEl.textContent = flow.step3Note;
     }
 
-    if (copyBtn) copyBtn.disabled = minting || !commandReady;
+    if (copyBtn) copyBtn.disabled = !commandReady;
     if (copiedEl) copiedEl.textContent = '';
+    if (step1CopiedEl) step1CopiedEl.textContent = '';
+    if (installCopiedEl) installCopiedEl.textContent = '';
+    if (step2CopiedEl) step2CopiedEl.textContent = '';
   };
-
-  async function mintRemoteKey({ revokePrevious = false } = {}) {
-    if (minting) return;
-    if (remoteErrEl) remoteErrEl.hidden = true;
-    minting = true;
-    clearReason = '';
-    if (getCmdBtn) getCmdBtn.disabled = true;
-    if (freshCmdBtn) freshCmdBtn.disabled = true;
-    if (copyBtn) copyBtn.disabled = true;
-
-    const prevId = revokePrevious && remoteLink && remoteLink.id ? remoteLink.id : null;
-    let keysMutated = false;
-
-    try {
-      if (prevId != null) {
-        try {
-          await api('DELETE', '/device-keys/' + prevId);
-          keysMutated = true;
-        } catch (e) {
-          if (!e || e.status !== 404) {
-            throw e;
-          }
-          keysMutated = true;
-        }
-        clearRemoteLink();
-      }
-
-      const r = await api('POST', '/devices', { kind: 'server' });
-      keysMutated = true;
-      const parsedURL = new URL(r.join_link);
-      const parsed = parseJoinHash(parsedURL.hash, parsedURL.host);
-      if (
-        parsedURL.protocol !== 'https:' ||
-        parsedURL.pathname !== '/join' ||
-        parsedURL.username ||
-        parsedURL.password ||
-        !parsed.ok ||
-        !parsed.forShare
-      ) {
-        throw new Error('Server returned an unexpected server setup link.');
-      }
-      remoteLink = {
-        id: r.id ?? null,
-        url: parsed.cleanLink,
-        host: parsedURL.host,
-        cleanLink: parsed.cleanLink,
-        shortJoin: parsed.shortJoin || r.short_join || '',
-        createdAt: r.created_at ?? null,
-        expiresAt: r.expires_at,
-        mintedAt: now(),
-      };
-      if (copyLinkBtn) {
-        copyLinkBtn.textContent = 'Copy setup link';
-        copyLinkBtn.onclick = () => {
-          if (!ensureRemoteStillValid() || !remoteLink) return;
-          return copyToClipboard(remoteLink.cleanLink, copyLinkBtn, clipboard);
-        };
-      }
-      if (copyStdinLinkBtn) {
-        copyStdinLinkBtn.textContent = remoteLink.shortJoin ? 'Copy setup code' : 'Copy setup link';
-        copyStdinLinkBtn.onclick = () => {
-          if (!ensureRemoteStillValid() || !remoteLink) return;
-          return copyToClipboard(remoteLink.shortJoin || remoteLink.cleanLink, copyStdinLinkBtn, clipboard);
-        };
-      }
-      stopTimer();
-      const tick = () => {
-        if (!remoteLink) {
-          stopTimer();
-          return;
-        }
-        if (remoteLink.expiresAt <= now() / 1000) {
-          clearRemoteLink({ reason: 'expired' });
-          render();
-          if (onKeysChanged) Promise.resolve(onKeysChanged()).catch(() => {});
-          return;
-        }
-        updateExpiryLabel();
-      };
-      linkTimer = setIntervalFn(tick, 15000);
-    } catch (e) {
-      if (remoteErrEl) showErrorIn(doc, 'host-remote-err', e);
-    } finally {
-      minting = false;
-      render();
-      if (keysMutated && onKeysChanged) {
-        await Promise.resolve(onKeysChanged()).catch(() => {});
-      }
-    }
-  }
 
   function setMode(nextMode) {
     mode = nextMode === 'remote' ? 'remote' : 'local';
-    if (mode !== 'remote') cliCustomize = false;
     render();
   }
 
@@ -627,66 +365,44 @@ export function createHostBuilderSection({
 
   if (copyBtn) {
     copyBtn.onclick = async () => {
-      if (mode === 'remote' && !ensureRemoteStillValid()) return;
       if (!commandReady || !currentCmd) return;
       const ok = await copyToClipboard(currentCmd, copyBtn, clipboard, { doc });
       if (copiedEl) copiedEl.textContent = ok ? 'Copied.' : 'Copy failed \u2014 select the command above.';
     };
   }
 
-  if (copyExistingBtn) {
-    copyExistingBtn.onclick = () => {
-      if (mode === 'remote' && !ensureRemoteStillValid()) return;
-      if (!currentExistingCmd) return;
-      return copyToClipboard(currentExistingCmd, copyExistingBtn, clipboard);
+  if (step1CopyBtn) {
+    step1CopyBtn.onclick = async () => {
+      if (!currentStep1Cmd) return;
+      const ok = await copyToClipboard(currentStep1Cmd, step1CopyBtn, clipboard, { doc });
+      if (step1CopiedEl) step1CopiedEl.textContent = ok ? 'Copied.' : 'Copy failed \u2014 select the command above.';
     };
   }
 
-  if (copyCliShareBtn) {
-    copyCliShareBtn.onclick = () => {
-      if (mode === 'remote' && !ensureRemoteStillValid()) return;
-      if (!cliShareReady || !currentCliShareCmd) return;
-      return copyToClipboard(currentCliShareCmd, copyCliShareBtn, clipboard);
+  if (installCopyBtn) {
+    installCopyBtn.onclick = async () => {
+      if (!currentInstallCmd) return;
+      const ok = await copyToClipboard(currentInstallCmd, installCopyBtn, clipboard, { doc });
+      if (installCopiedEl) installCopiedEl.textContent = ok ? 'Copied.' : 'Copy failed \u2014 select the command above.';
     };
   }
 
-  if (cliCustomizeBtn) {
-    cliCustomizeBtn.onclick = () => {
-      cliCustomize = !cliCustomize;
-      render();
+  if (step2CopyBtn) {
+    step2CopyBtn.onclick = async () => {
+      if (!currentStep2Cmd) return;
+      const ok = await copyToClipboard(currentStep2Cmd, step2CopyBtn, clipboard, { doc });
+      if (step2CopiedEl) step2CopiedEl.textContent = ok ? 'Copied.' : 'Copy failed \u2014 select the command above.';
     };
-  }
-
-  if (getCmdBtn) {
-    getCmdBtn.onclick = () => mintRemoteKey({ revokePrevious: false });
-  }
-
-  if (freshCmdBtn) {
-    freshCmdBtn.onclick = () => mintRemoteKey({ revokePrevious: true });
   }
 
   render();
+
   return {
     refresh: render,
     setMode,
     getMode: () => mode,
-    destroy: stopTimer,
-    notifyKeyCancelled(id) {
-      if (remoteLink && remoteLink.id != null && remoteLink.id === id) {
-        clearRemoteLink({ reason: 'used' });
-        render();
-      }
-    },
-    syncPendingKeys(pendingKeys, { fetchedAt = null } = {}) {
-      if (minting || !remoteLink || remoteLink.id == null || !Array.isArray(pendingKeys)) return;
-      if (fetchedAt != null && remoteLink.mintedAt != null && fetchedAt < remoteLink.mintedAt) {
-        return;
-      }
-      const stillOpen = pendingKeys.some(k => k && k.id === remoteLink.id);
-      if (!stillOpen) {
-        clearRemoteLink({ reason: 'used' });
-        render();
-      }
-    },
+    notifyKeyCancelled() {},
+    syncPendingKeys() {},
+    destroy() {},
   };
 }

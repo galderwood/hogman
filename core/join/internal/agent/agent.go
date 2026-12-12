@@ -2,12 +2,16 @@ package agent
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
+	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
 
 	"github.com/galderwood/hogman/core/join/internal/mesh"
@@ -57,6 +61,10 @@ type Agent struct {
 	ProbePenStatus         func(loginServer, caFile, caPEM string) penapi.PenStatus
 	CloseMesh              func()
 	PeerPenDeleted         func(dir string, cfg *state.AgentConfig) bool
+	LocalDashboardHandler    http.Handler
+	LocalDashboardGetCert    func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	VerifyLocalDashboardPeer func(remoteAddr, localAddr net.Addr) error
+	LocalNodeStatus          func(ctx context.Context) (*ipnstate.Status, error)
 
 	TombstoneBackoff       []time.Duration
 	TombstoneCheckInterval time.Duration
@@ -73,6 +81,12 @@ type Agent struct {
 	rpcNonceMu sync.Mutex
 	rpcNonces  map[string]time.Time
 	relinkMu   sync.Mutex
+
+	localDashMu               sync.RWMutex
+	dashboardHandle           string
+	dashboardHandleOverridden bool
+	localDashGetCert          func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	localDashCertErr          string
 
 	mu                 sync.Mutex
 	dialCache          *dialCache
@@ -109,6 +123,9 @@ func New(c *state.AgentConfig, node *tsnet.Server) *Agent {
 		PeerPenDeleted: func(dir string, cfg *state.AgentConfig) bool {
 			return ProbeStatus(dir, cfg, 150*time.Millisecond).State == EndpointDeleted
 		},
+	}
+	if c != nil && state.ValidDashboardHandle(c.DashboardHandle) {
+		a.dashboardHandle = c.DashboardHandle
 	}
 	if node != nil {
 		a.CloseMesh = func() {
@@ -361,4 +378,115 @@ func (a *Agent) SetStartupFailure(err error) {
 		a.needsLogin = errors.Is(err, mesh.ErrDeviceRemoved)
 	}
 	a.startupFailed = true
+}
+
+// SetDashboardHandle records the member's validated lowercase handle used for
+// the local in-process HTTPS dashboard host (my.<handle>.<zone>). Invalid
+// handles are ignored. Safe for concurrent use.
+func (a *Agent) SetDashboardHandle(handle string) {
+	h := strings.ToLower(strings.TrimSpace(handle))
+	if !state.ValidDashboardHandle(h) {
+		return
+	}
+	a.localDashMu.Lock()
+	a.dashboardHandle = h
+	a.dashboardHandleOverridden = true
+	a.localDashMu.Unlock()
+}
+
+func (a *Agent) clearDashboardHandle() {
+	a.localDashMu.Lock()
+	a.dashboardHandle = ""
+	a.dashboardHandleOverridden = true
+	a.localDashMu.Unlock()
+}
+
+// DashboardHandle returns the member's validated lowercase dashboard handle,
+// or "" if not yet discovered. Safe for concurrent use.
+func (a *Agent) DashboardHandle() string {
+	if a == nil {
+		return ""
+	}
+	a.localDashMu.RLock()
+	h := a.dashboardHandle
+	overridden := a.dashboardHandleOverridden
+	a.localDashMu.RUnlock()
+	if h != "" || overridden {
+		return h
+	}
+	if a.Cfg != nil && state.ValidDashboardHandle(a.Cfg.DashboardHandle) {
+		return a.Cfg.DashboardHandle
+	}
+	return ""
+}
+
+// DashboardFQDN returns "my.<handle>.<zone>" when the member's handle and zone
+// are known, or "" otherwise. Safe for concurrent use.
+func (a *Agent) DashboardFQDN() string {
+	if a == nil || a.Cfg == nil {
+		return ""
+	}
+	zone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(a.Cfg.Zone), "."))
+	if zone == "" {
+		return ""
+	}
+	h := a.DashboardHandle()
+	if h == "" {
+		return ""
+	}
+	return "my." + h + "." + zone
+}
+
+func (a *Agent) setLocalDashboardGetCert(fn func(*tls.ClientHelloInfo) (*tls.Certificate, error)) {
+	a.localDashMu.Lock()
+	a.localDashGetCert = fn
+	a.localDashMu.Unlock()
+}
+
+func (a *Agent) localDashboardGetCertFn() func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if a.LocalDashboardGetCert != nil {
+		return a.LocalDashboardGetCert
+	}
+	a.localDashMu.RLock()
+	fn := a.localDashGetCert
+	a.localDashMu.RUnlock()
+	return fn
+}
+
+func (a *Agent) localDashboardBaseContext() context.Context {
+	a.mu.Lock()
+	ctx := a.monCtx
+	a.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (a *Agent) setLocalDashboardCertError(msg string) {
+	a.localDashMu.Lock()
+	a.localDashCertErr = msg
+	a.localDashMu.Unlock()
+}
+
+func (a *Agent) localDashboardCertError() string {
+	a.localDashMu.RLock()
+	msg := a.localDashCertErr
+	a.localDashMu.RUnlock()
+	return msg
+}
+
+func (a *Agent) localNodeStatusFn() func(context.Context) (*ipnstate.Status, error) {
+	if a.LocalNodeStatus != nil {
+		return a.LocalNodeStatus
+	}
+	node := a.currentNode()
+	if node == nil {
+		return nil
+	}
+	lc, err := node.LocalClient()
+	if err != nil {
+		return nil
+	}
+	return lc.Status
 }

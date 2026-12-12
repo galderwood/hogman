@@ -94,7 +94,7 @@
         <div class="section-head">
           <h2 id="sites-title">Shared in this pen</h2>
         </div>
-        <p class="muted hint" id="sites-empty" hidden>Nothing shared yet. Use <strong>Share something</strong> below to share an app, camera, or folder from this computer or another computer.</p>
+        <p class="muted hint" id="sites-empty" hidden>Nothing shared yet. Share an app or folder from this computer below, or connect another always-on computer to manage it from your browser.</p>
         <ul class="devices site-grid" id="directory"></ul>
         <p class="error" id="sites-err" role="alert" hidden></p>
         <p class="muted hint" id="sites-info" role="status" aria-live="polite" hidden></p>
@@ -115,7 +115,7 @@
             <div class="host-bar">
               <div class="seg-group" id="host-mode" role="group" aria-label="Where the app or folder is running">
                 <button type="button" class="seg active" data-mode="local" aria-pressed="true">On this computer</button>
-                <button type="button" class="seg" data-mode="remote" aria-pressed="false">Connect a machine</button>
+                <button type="button" class="seg" data-mode="remote" aria-pressed="false">On another computer</button>
               </div>
               <div class="seg-group" id="host-os" role="group" aria-label="Operating system">
                 <button type="button" class="seg active" data-os="unix" aria-pressed="true">Mac / Linux</button>
@@ -160,64 +160,55 @@
           <div class="host-step">
             <p class="step-title" id="host-step3-title">3. Run this command on this computer</p>
 
-            <p class="callout host-penlock-note" id="host-penlock-note" hidden></p>
+            <div id="host-connect-flow" class="host-connect-flow" hidden>
+              <p class="callout host-penlock-note" id="host-penlock-note"></p>
 
-            <div id="host-remote-cta" class="host-remote-cta" hidden>
-              <div class="btn-row">
-                <button type="button" class="primary" id="host-get-cmd">Generate setup code</button>
+              <div class="host-connect-card">
+                <p class="host-connect-card-title">1. Get a one-time setup code (on this computer)</p>
+                <pre id="host-step1-cmd"></pre>
+                <p class="btn-row">
+                  <button type="button" class="primary" id="host-step1-copy">Copy command</button>
+                  <span class="ok-msg" id="host-step1-copied" aria-live="polite"></span>
+                </p>
+                <p class="field-hint" id="host-step1-hint"></p>
               </div>
-              <p class="field-hint" id="host-remote-cta-hint">For unlocked pens (shares-only) or one-off CLI shares, generate a single-use server setup code here. You will paste it at a hidden prompt on the machine &mdash; never in command arguments.</p>
+
+              <div class="host-connect-card">
+                <p class="host-connect-card-title" id="host-step2-card-title">2. Install Hogman and connect (on the other machine)</p>
+                <div id="host-dl-box" class="host-dl-box" hidden>
+                  <p class="field-hint" id="host-install-lead">Need Hogman on that machine? Install from Terminal / SSH:</p>
+                  <pre id="host-install-cmd"></pre>
+                  <p class="btn-row">
+                    <button type="button" id="host-install-copy">Copy install command</button>
+                    <span class="ok-msg" id="host-install-copied" aria-live="polite"></span>
+                  </p>
+                  <p class="field-hint" id="host-dl-lead">Or download the binary directly:</p>
+                  <div id="host-dl-links" class="dl-row"></div>
+                  <p class="field-hint" id="host-dl-hint"></p>
+                </div>
+                <p class="field-hint" id="host-step2-connect-lead">Then connect that machine:</p>
+                <pre id="host-step2-cmd"></pre>
+                <p class="btn-row">
+                  <button type="button" id="host-step2-copy">Copy command</button>
+                  <span class="ok-msg" id="host-step2-copied" aria-live="polite"></span>
+                </p>
+                <p class="field-hint" id="host-step2-hint"></p>
+              </div>
+
+              <div class="host-connect-card">
+                <p class="host-connect-card-title">3. Approve the machine (back on this computer)</p>
+                <p class="field-hint host-step3-note" id="host-step3-note"></p>
+              </div>
             </div>
 
             <div class="host-cmd-box" id="host-cmd-box">
-              <p class="host-cmd-lead" id="host-cmd-lead" hidden></p>
               <pre id="host-cmd">Enter a name and what to share above to build your command.</pre>
               <p class="btn-row">
                 <button type="button" class="primary" id="host-copy" disabled>Copy command</button>
-                <button type="button" id="host-fresh-cmd" hidden>Generate a fresh setup code</button>
                 <span class="ok-msg" id="host-copied" aria-live="polite"></span>
-                <span class="muted small" id="host-link-expires" hidden></span>
               </p>
-
-              <div id="host-stdin-link-wrap" class="host-stdin-link-wrap" hidden>
-                <p class="field-hint" id="host-stdin-link-lead">When prompted, paste this one-time setup code (input stays hidden):</p>
-                <div class="linkbox" id="host-stdin-link"></div>
-                <p class="copy-row"><button type="button" id="host-copy-stdin-link">Copy setup code</button></p>
-              </div>
-
-              <div id="host-existing-box" class="host-existing-box" hidden>
-                <p class="field-hint" id="host-existing-lead">Using a Pen Lock genesis-pinned code from ~/hogman lock connect-code (enables remote browser console)?</p>
-                <pre id="host-existing-cmd"></pre>
-                <p class="copy-row"><button type="button" id="host-copy-existing">Copy Pen Lock connect command</button></p>
-              </div>
-
-              <p class="field-hint host-install-note" id="host-install-note" hidden></p>
-
-              <p class="callout warn" id="host-key-warn" hidden></p>
               <p class="muted small" id="host-wizard-tip"></p>
-
-              <details id="host-cli-share-details" class="host-browser-details" hidden>
-                <summary id="host-cli-share-summary">Using a container or one-off CLI share (hogman share)?</summary>
-                <div class="host-browser-body">
-                  <p class="field-hint" id="host-cli-share-lead">For single-app shares, scripts, or containers without the browser console, run this command and paste the same one-time code at the hidden prompt:</p>
-                  <pre id="host-cli-share-cmd"></pre>
-                  <p class="copy-row">
-                    <button type="button" id="host-copy-cli-share">Copy CLI share command</button>
-                    <button type="button" class="link" id="host-cli-customize">Pre-fill name &amp; target</button>
-                  </p>
-                </div>
-              </details>
-
-              <details id="host-browser-details" class="host-browser-details" hidden>
-                <summary>Prefer to open a setup page in a browser on that machine instead?</summary>
-                <div class="host-browser-body">
-                  <div class="linkbox" id="host-share-link"></div>
-                  <p class="copy-row"><button type="button" id="host-copy-link">Copy setup link</button></p>
-                </div>
-              </details>
             </div>
-
-            <p class="error" id="host-remote-err" role="alert" hidden></p>
           </div>
         </div>
 
@@ -336,7 +327,7 @@
           <h3 id="single-invite-title">Invite someone</h3>
           <span class="tag">Single-use link</span>
         </div>
-        <p class="muted hint" id="single-invite-intro">Creates a private link that works once for one person and expires in 7 days. Best for inviting a specific friend, family member, or contractor you want to label and track.</p>
+        <p class="muted hint" id="single-invite-intro">To invite a friend or family member on a Pen-Locked pen, run <code>~/hogman invite &lt;name&gt;</code> on your computer (keeps their invite key completely off our servers). You can also review or revoke open invites below.</p>
         <form id="invite-form" class="row">
           <input id="invite-note" aria-label="Who is this invite for?" placeholder="Who is it for? (optional note for admins)" autocomplete="off">
           <button class="primary" id="invite-make" type="submit">Create invite link</button>

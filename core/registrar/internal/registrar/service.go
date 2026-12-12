@@ -397,7 +397,7 @@ var (
 	labelRE           = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	reservedNSLabelRE = regexp.MustCompile(`^ns[0-9]*$`)
 	reserved          = map[string]bool{"home": true, "ns": true, "registrar": true,
-		"search": true, "nodes": true, "www": true, "join": true, "admin": true}
+		"search": true, "nodes": true, "www": true, "join": true, "admin": true, "my": true}
 	validRoles = map[string]bool{"owner": true, "admin": true, "member": true}
 )
 
@@ -416,7 +416,7 @@ func (s *Service) normaliseName(raw string) (string, error) {
 		return "", bad("name %q has too many levels", raw)
 	}
 	for _, l := range labels {
-		if l == "_acme-challenge" || reservedNSLabelRE.MatchString(l) {
+		if l == "_acme-challenge" || l == "my" || reservedNSLabelRE.MatchString(l) {
 			return "", forbidden("%q is reserved by the network", l)
 		}
 		if !labelRE.MatchString(l) {

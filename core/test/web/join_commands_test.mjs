@@ -19,10 +19,8 @@ import {
 } from '../../join-page/commands.js';
 import { initJoinPage } from '../../join-page/join.js';
 import {
-  buildConnectCommands,
-  CONNECT_INSTALL_NOTE,
-  CONNECT_PENLOCK_NOTE,
-  CONNECT_PENLOCK_NOTE_WIN,
+  buildConnectFlow,
+  CONNECT_EXPLAINER,
 } from '../../portal/js/connect_commands.js';
 
 const HOST = 'example.gate.hogman.network';
@@ -851,33 +849,30 @@ test('initJoinPage validates hash before writing sessionStorage, clears stale se
   }
 });
 
-test('portal connect_commands leads portal codes with --no-console, emits zero --link-stdin connect/argv secrets/--allow-node, and documents hogman lock connect-code -> hogman connect', () => {
-  const cmds = buildConnectCommands({ host: HOST });
-  assert.equal(cmds.unixPortalCmd, '~/hogman connect --no-console');
-  assert.equal(cmds.winPortalCmd, '& "$env:USERPROFILE\\hogman.exe" connect --no-console');
-  assert.equal(cmds.unixCmd, '~/hogman connect');
-  assert.equal(cmds.winCmd, '& "$env:USERPROFILE\\hogman.exe" connect');
-  assert.equal(cmds.unixNoConsoleCmd, '~/hogman connect --no-console');
-  assert.equal(cmds.winNoConsoleCmd, '& "$env:USERPROFILE\\hogman.exe" connect --no-console');
-  assert.equal(cmds.unixInstallCmd, undefined);
-  assert.equal(cmds.winInstallCmd, undefined);
-  assert.equal(cmds.installNote, CONNECT_INSTALL_NOTE);
-  for (const val of [...Object.values(cmds), CONNECT_PENLOCK_NOTE, CONNECT_PENLOCK_NOTE_WIN]) {
-    if (typeof val === 'string') {
-      assert.doesNotMatch(val, /--link-stdin\s+connect|-LinkStdin\s+['"]?connect/i);
-      assert.doesNotMatch(val, /start\.sh|start\.ps1/i);
-      assert.doesNotMatch(val, /--allow-node/i);
-      assert.doesNotMatch(val, /\bs=/);
-      assert.doesNotMatch(val, /--node-key/i);
-      assert.doesNotMatch(val, /--sas\s+\S/i);
+test('portal buildConnectFlow separates local browser OS from target machine OS, emits zero argv secrets/--allow-node/crypto jargon, and provides CLI install + direct downloads', () => {
+  const macToWin = buildConnectFlow({ pen: 'demo', localOS: 'unix', targetOS: 'win', host: HOST });
+  assert.equal(macToWin.explainer, CONNECT_EXPLAINER);
+  assert.equal(macToWin.step1Cmd, '~/hogman connect-code --pen demo');
+  assert.match(macToWin.installCmd, /start\.ps1.*-InstallOnly/);
+  assert.equal(macToWin.step2Cmd, '& "$env:USERPROFILE\\hogman.exe" connect');
+  assert.equal(macToWin.downloads.ok, true);
+  assert.deepEqual(macToWin.downloads.items.map(i => i.filename), ['hogman-windows-amd64.exe', 'hogman-windows-arm64.exe']);
+
+  const winToUnix = buildConnectFlow({ pen: 'demo', localOS: 'win', targetOS: 'unix', host: HOST });
+  assert.equal(winToUnix.step1Cmd, '& "$env:USERPROFILE\\hogman.exe" connect-code --pen demo');
+  assert.equal(winToUnix.installCmd, `curl -fsS https://${HOST}/start | sh -s -- --install-only`);
+  assert.equal(winToUnix.step2Cmd, '~/hogman connect');
+  assert.deepEqual(winToUnix.downloads.items.map(i => i.filename), ['hogman-Darwin-arm64', 'hogman-Darwin-x86_64', 'hogman-Linux-x86_64', 'hogman-Linux-aarch64']);
+
+  for (const flow of [macToWin, winToUnix]) {
+    for (const val of Object.values(flow)) {
+      if (typeof val === 'string') {
+        assert.doesNotMatch(val, /--link-stdin\s+connect|-LinkStdin\s+['"]?connect/i);
+        assert.doesNotMatch(val, /--allow-node/i);
+        assert.doesNotMatch(val, /\bs=/);
+        assert.doesNotMatch(val, /--node-key/i);
+        assert.doesNotMatch(val, /genesis_aum_hash|--sas\s+\S/i);
+      }
     }
   }
-  assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock connect-code/);
-  assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman connect/);
-  assert.match(CONNECT_PENLOCK_NOTE, /genesis_aum_hash/);
-  assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock approve/);
-  assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock approve-site/);
-  assert.match(CONNECT_PENLOCK_NOTE_WIN, /hogman\.exe lock connect-code/);
-  assert.match(CONNECT_PENLOCK_NOTE_WIN, /& "\$env:USERPROFILE\\hogman\.exe" connect/);
-  assert.match(CONNECT_PENLOCK_NOTE_WIN, /genesis_aum_hash/);
 });

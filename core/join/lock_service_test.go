@@ -605,7 +605,7 @@ func TestDesktopLockServiceConnectCodeIPC(t *testing.T) {
 		t.Fatalf("ClassifyJoinInput(%q) = (%v, %+v, %v)", res.Token, kind, parsed, perr)
 	}
 	defer parsed.Zeroize()
-	if parsed.Pen != "demo" || parsed.Code != "w9q2-m4n7-p3k8" || len(parsed.MemberSeed) != 0 || hex.EncodeToString(parsed.GenesisAUMHash[:]) != genHex {
+	if parsed.Pen != "demo.gate.example.com" || parsed.Code != "w9q2-m4n7-p3k8" || len(parsed.MemberSeed) != 0 || hex.EncodeToString(parsed.GenesisAUMHash[:]) != genHex {
 		t.Fatalf("unexpected parsed connect-code token: %+v", parsed)
 	}
 }

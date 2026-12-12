@@ -1965,3 +1965,31 @@ func TestDaemonOwnerMemberUIDFromMeAndRollback(t *testing.T) {
 		}
 	})
 }
+
+func TestDefaultConsoleNote(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "DESKTOP-A1B2C3", want: "DESKTOP-A1B2C3"},
+		{raw: "MacBook-Pro.local", want: "MacBook-Pro"},
+		{raw: "srv01.internal.example.com", want: "srv01"},
+		{raw: "  my-nas.home.arpa  ", want: "my-nas"},
+		{raw: "", want: "Connected computer"},
+		{raw: "   ", want: "Connected computer"},
+		{raw: ".local", want: "Connected computer"},
+		{raw: "\x00\n\r\t", want: "Connected computer"},
+		{raw: "host\nwith\tctrl", want: "hostwithctrl"},
+		{raw: strings.Repeat("a", 80), want: strings.Repeat("a", 64)},
+		{raw: strings.Repeat("é", 70) + ".local", want: strings.Repeat("é", 64)},
+	}
+	for _, tc := range cases {
+		if got := formatDefaultConsoleNote(tc.raw); got != tc.want {
+			t.Errorf("formatDefaultConsoleNote(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+	if got := defaultConsoleNote(); strings.TrimSpace(got) == "" || len([]rune(got)) > hostdDefaultConsoleNoteMaxRunes {
+		t.Fatalf("defaultConsoleNote() = %q, want non-empty <= %d runes", got, hostdDefaultConsoleNoteMaxRunes)
+	}
+}

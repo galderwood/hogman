@@ -1,0 +1,187 @@
+package penacme
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/caddyserver/certmagic"
+
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
+)
+
+const RetryStateFile = "retry.json"
+
+// RetryState persists persistent ACME retry backoff state on disk.
+type RetryState struct {
+	Failures           int       `json:"failures"`
+	NextAttempt        time.Time `json:"next_attempt"`
+	ExplicitRetryAfter bool      `json:"explicit_retry_after,omitempty"`
+}
+
+// IssuedSerialsFilename stores an append-only history of leaf certificate
+// serials obtained using this ACME storage directory (0600), so
+// `hogman audit-certs` recognizes previous renewals in CT logs.
+const IssuedSerialsFilename = "issued-serials"
+
+func (m *CertManager) recordIssuedSerial(ctx context.Context, ident, storageCertPath string) {
+	if m.cfg.StorageDir == "" || m.storage == nil {
+		return
+	}
+	raw, err := m.storage.Load(ctx, storageCertPath)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var leaf *x509.Certificate
+	for len(raw) > 0 {
+		var blk *pem.Block
+		blk, raw = pem.Decode(raw)
+		if blk == nil {
+			break
+		}
+		if blk.Type != "CERTIFICATE" {
+			continue
+		}
+		c, err := x509.ParseCertificate(blk.Bytes)
+		if err != nil || c.IsCA || c.SerialNumber == nil {
+			return
+		}
+		leaf = c
+		break
+	}
+	if leaf == nil {
+		return
+	}
+	fqdn := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(ident), "."))
+	serial := strings.TrimLeft(strings.ToLower(leaf.SerialNumber.Text(16)), "0")
+	if serial == "" {
+		serial = "0"
+	}
+	if fqdn == "" {
+		return
+	}
+	histPath := filepath.Join(m.cfg.StorageDir, IssuedSerialsFilename)
+	line := fqdn + " " + serial
+	lockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	const serialsLockKey = "hogman_issued_serials"
+	if err := m.storage.Lock(lockCtx, serialsLockKey); err != nil {
+		m.Log().Warn("acme: failed to acquire issued-serials lock; serial not recorded",
+			"host", fqdn, "serial", serial, "err", err)
+		return
+	}
+	defer func() { _ = m.storage.Unlock(context.Background(), serialsLockKey) }()
+	// Best-effort dedup before appending; never block or fail certificate issuance.
+	if existing, err := os.ReadFile(histPath); err == nil {
+		for _, l := range strings.Split(string(existing), "\n") {
+			if strings.TrimSpace(l) == line {
+				return
+			}
+		}
+	}
+	f, err := os.OpenFile(histPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(line + "\n")
+	_ = f.Sync()
+	_ = f.Close()
+}
+
+func (m *CertManager) retryStatePath() string {
+	dir := m.cfg.RetryStateDir
+	if dir == "" {
+		dir = m.cfg.StorageDir
+	}
+	return filepath.Join(dir, RetryStateFile)
+}
+
+func (m *CertManager) loadRetryState() RetryState {
+	raw, err := os.ReadFile(m.retryStatePath())
+	if err != nil {
+		return RetryState{}
+	}
+	var st RetryState
+	if err := json.Unmarshal(raw, &st); err != nil || st.Failures < 0 {
+		return RetryState{}
+	}
+	return st
+}
+
+func (m *CertManager) saveRetryState(st RetryState) {
+	data, err := json.Marshal(st)
+	if err != nil {
+		m.Log().Warn("acme: could not encode retry state", "host", m.host, "err", err)
+		return
+	}
+	p := m.retryStatePath()
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		m.Log().Warn("acme: could not create retry state dir", "host", m.host, "err", err)
+		return
+	}
+	if err := fsutil.WriteFileAtomic(p, data, 0o600); err != nil {
+		m.Log().Warn("acme: could not save retry state", "host", m.host, "err", err)
+	}
+}
+
+func (m *CertManager) clearRetryState() {
+	_ = os.Remove(m.retryStatePath())
+}
+
+// PurgeCachedCert deletes any cached certificate and private key for fqdn
+// from every issuer directory under sharedDir/certificates while leaving the
+// shared ACME account under sharedDir/acme and all other FQDNs' certificates
+// untouched.
+func PurgeCachedCert(sharedDir, fqdn string) error {
+	if sharedDir == "" {
+		return nil
+	}
+	fqdn = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), ".")
+	if fqdn == "" {
+		return nil
+	}
+	safeHost := certmagic.StorageKeys.Safe(fqdn)
+	if safeHost == "" || safeHost == "." || safeHost == ".." || strings.ContainsAny(safeHost, `/\`) {
+		return nil
+	}
+	certsRoot := filepath.Join(sharedDir, "certificates")
+	fi, err := os.Lstat(certsRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	issuers, err := os.ReadDir(certsRoot)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, iss := range issuers {
+		issName := iss.Name()
+		if issName == "" || issName == "." || issName == ".." {
+			continue
+		}
+		issPath := filepath.Join(certsRoot, issName)
+		issInfo, err := os.Lstat(issPath)
+		if err != nil || !issInfo.IsDir() || issInfo.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		sitePath := filepath.Join(issPath, safeHost)
+		if _, err := os.Lstat(sitePath); err != nil {
+			continue
+		}
+		if err := os.RemoveAll(sitePath); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}

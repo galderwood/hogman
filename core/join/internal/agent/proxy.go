@@ -602,6 +602,11 @@ func (a *Agent) connect(w http.ResponseWriter, r *http.Request) {
 	}
 	connectHost := strings.ToLower(strings.TrimSuffix(rawHost, "."))
 
+	if port == "443" && a.isLocalDashboardHost(connectHost) {
+		a.serveLocalDashboardCONNECT(w, r, connectHost)
+		return
+	}
+
 	if a.isPenLockLocked() {
 		// On locked pens: validate target policy BEFORE hijacking, then peek
 		// TLS ClientHello SNI BEFORE dialing upstream so non-TLS / mismatched-SNI
@@ -705,6 +710,19 @@ func (a *Agent) forward(w http.ResponseWriter, r *http.Request) {
 	if a.isPenLockGatePending() {
 		http.Error(w, errLockedNotReady.Error(), http.StatusServiceUnavailable)
 		return
+	}
+	if a.PenLockMgr != nil {
+		if vErr := a.PenLockMgr.LockPinViolation(); vErr != nil {
+			http.Error(w, vErr.Error(), http.StatusServiceUnavailable)
+			return
+		}
+	}
+	if strings.EqualFold(r.URL.Scheme, "http") {
+		host := r.URL.Hostname()
+		if port := r.URL.Port(); (port == "" || port == "80") && a.isLocalDashboardHost(host) {
+			a.redirectLocalDashboardHTTPS(w, r)
+			return
+		}
 	}
 	if a.isPenLockLocked() {
 		http.Error(w, errLockedPlainHTTP.Error(), http.StatusForbidden)

@@ -129,3 +129,29 @@ func TestPACPortTokensAndMarkers(t *testing.T) {
 		t.Fatalf("AllSharesIn returned %v, want [%s]", gotShares, realShare)
 	}
 }
+
+func TestValidDashboardHandleAndURL(t *testing.T) {
+	for _, valid := range []string{"a", "alice", "alice-1", "bob99", "ns-user"} {
+		if !ValidDashboardHandle(valid) {
+			t.Errorf("ValidDashboardHandle(%q) = false, want true", valid)
+		}
+		cfg := &AgentConfig{Zone: "demo.pens.example", DashboardHandle: valid}
+		want := "https://my." + valid + ".demo.pens.example/"
+		if got := cfg.DashboardURL(); got != want {
+			t.Errorf("DashboardURL(%q) = %q, want %q", valid, got, want)
+		}
+	}
+	for _, invalid := range []string{
+		"", "Alice", "-alice", "alice-", "alice.bob", "alice/bob",
+		"my", "home", "nodes", "api", "www", "gate", "control", "derp",
+		"ns", "ns0", "ns1", "ns99", "ns123",
+	} {
+		if ValidDashboardHandle(invalid) {
+			t.Errorf("ValidDashboardHandle(%q) = true, want false", invalid)
+		}
+		cfg := &AgentConfig{Zone: "demo.pens.example", DashboardHandle: invalid}
+		if got := cfg.DashboardURL(); got != "" {
+			t.Errorf("DashboardURL(%q) = %q, want empty", invalid, got)
+		}
+	}
+}

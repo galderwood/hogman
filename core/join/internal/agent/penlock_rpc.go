@@ -1270,6 +1270,19 @@ func computePenLockIPCServerProof(tok, nonce, zone, method, path string, body []
 	return computePenLockIPCProof("penlock-ipc-resp-v1", tok, nonce, zone, method, path, body)
 }
 
+// PenLockRPCError captures a non-2xx HTTP error returned by a local Pen Lock
+// or Dashboard IPC endpoint, preserving structured fields (such as 409
+// dangerous-target confirmation metadata) alongside the error message.
+type PenLockRPCError struct {
+	Status       int
+	Msg          string
+	Code         string
+	ConfirmToken string
+	Reason       string
+}
+
+func (e *PenLockRPCError) Error() string { return e.Msg }
+
 // CallPenLockRPC invokes an authenticated `/pen-lock/*` endpoint strictly over
 // the running pen agent's dedicated local Pen Lock IPC endpoint (<dir>/penlock.addr),
 // never over the browser proxy port (spec §5 / M1).
@@ -1374,16 +1387,28 @@ func CallPenLockRPC(ctx context.Context, dir string, cfg *state.AgentConfig, met
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errBody struct {
-			Error string `json:"error"`
+			Error        string `json:"error"`
+			Code         string `json:"code"`
+			ConfirmToken string `json:"confirm_token"`
+			Reason       string `json:"reason"`
 		}
 		if json.Unmarshal(rawResp, &errBody) == nil && errBody.Error != "" {
-			return errors.New(errBody.Error)
+			return &PenLockRPCError{
+				Status:       resp.StatusCode,
+				Msg:          errBody.Error,
+				Code:         errBody.Code,
+				ConfirmToken: errBody.ConfirmToken,
+				Reason:       errBody.Reason,
+			}
 		}
 		msg := strings.TrimSpace(string(rawResp))
 		if msg == "" {
 			msg = http.StatusText(resp.StatusCode)
 		}
-		return fmt.Errorf("%s", msg)
+		return &PenLockRPCError{
+			Status: resp.StatusCode,
+			Msg:    msg,
+		}
 	}
 	if out != nil && len(bytes.TrimSpace(rawResp)) > 0 {
 		if err := json.Unmarshal(rawResp, out); err != nil {
@@ -1523,6 +1548,30 @@ func (a *Agent) handlePenLockRPC(w http.ResponseWriter, r *http.Request) {
 		a.rpcPenLockPlanRevive(w, r)
 	case "/pen-lock/revive":
 		a.rpcPenLockRevive(w, r)
+	case "/pen-lock/dashboard/overview":
+		if r.Method != http.MethodGet {
+			writePenLockRPCError(w, http.StatusMethodNotAllowed, "GET required")
+			return
+		}
+		a.rpcDashboardOverview(w, r)
+	case "/pen-lock/dashboard/approve-machine":
+		a.rpcDashboardApproveMachine(w, r)
+	case "/pen-lock/dashboard/approve-site":
+		a.rpcDashboardApproveSite(w, r)
+	case "/pen-lock/dashboard/rename-site":
+		a.rpcDashboardRenameSite(w, r)
+	case "/pen-lock/dashboard/remove-site":
+		a.rpcDashboardRemoveSite(w, r)
+	case "/pen-lock/dashboard/remove-device":
+		a.rpcDashboardRemoveDevice(w, r)
+	case "/pen-lock/dashboard/machine/overview":
+		a.rpcDashboardMachineOverview(w, r)
+	case "/pen-lock/dashboard/machine/folders":
+		a.rpcDashboardMachineFolders(w, r)
+	case "/pen-lock/dashboard/machine/share":
+		a.rpcDashboardMachineShare(w, r)
+	case "/pen-lock/dashboard/machine/stop-share":
+		a.rpcDashboardMachineStopShare(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -2236,7 +2285,7 @@ func (a *Agent) rpcPenLockInvite(w http.ResponseWriter, r *http.Request) {
 	gb, _ := hex.DecodeString(pin.GenesisAUMHash)
 	copy(genesis32[:], gb)
 	tokenStr, err := penlock.FormatJoinToken(penlock.JoinToken{
-		Pen:            link.ShortPenLabel(a.Cfg.Zone),
+		Pen:            a.tokenPenIdentifier(),
 		Code:           rawCode,
 		GenesisAUMHash: genesis32,
 		MemberSeed:     memberSeed[:],
@@ -2253,6 +2302,22 @@ func (a *Agent) rpcPenLockInvite(w http.ResponseWriter, r *http.Request) {
 		Token:         tokenStr,
 		ExpiresAtUnix: bundleExp,
 	})
+}
+
+// tokenPenIdentifier returns the pen prefix for non-URL Pen Lock join/connect/relink
+// tokens (<pen>/<code>.<payload>). Production pens on the default gate domain keep
+// the compact single-label form (<pen>), while non-production gate domains (such as
+// staging or local dev) emit the full gate host (<pen>.gate.<domain>) so `hogman join`
+// and `hogman connect` reach the right control server without requiring HOGMAN_GATE_DOMAIN.
+func (a *Agent) tokenPenIdentifier() string {
+	short := link.ShortPenLabel(a.Cfg.Zone)
+	if host := link.HostOf(a.Cfg.LoginServer); host != "" &&
+		net.ParseIP(host) == nil &&
+		link.ValidPublicDNSName(host) &&
+		host != short+"."+link.DefaultGateDomain {
+		return host
+	}
+	return short
 }
 
 func (a *Agent) rpcPenLockConnectCode(w http.ResponseWriter, r *http.Request) {
@@ -2317,7 +2382,7 @@ func (a *Agent) executePenLockConnectCode(ctx context.Context, hc *http.Client) 
 	// Pin strictly to our locally verified pin.GenesisAUMHash (never trusting
 	// the control server for genesis_aum_hash) and emit a seed-less server token.
 	tokenStr, err := penlock.FormatJoinToken(penlock.JoinToken{
-		Pen:            link.ShortPenLabel(a.Cfg.Zone),
+		Pen:            a.tokenPenIdentifier(),
 		Code:           rawCode,
 		GenesisAUMHash: genesis32,
 	})
@@ -5890,7 +5955,7 @@ func (a *Agent) executePenLockRelinkWithDeps(
 		gb, _ := hex.DecodeString(pin.GenesisAUMHash)
 		copy(genesis32[:], gb)
 		tokenStr, err := penlock.FormatJoinToken(penlock.JoinToken{
-			Pen:            link.ShortPenLabel(a.Cfg.Zone),
+			Pen:            a.tokenPenIdentifier(),
 			Code:           relinkResp.Code,
 			GenesisAUMHash: genesis32,
 			MemberSeed:     memberSeed[:],

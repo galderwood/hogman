@@ -12,9 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/galderwood/hogman/core/join/internal/console"
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
-	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
 
@@ -25,8 +23,12 @@ func TestUICommandFlagsStrictlyLoopbackOnly(t *testing.T) {
 	if err != nil || uiCmd == nil {
 		t.Fatalf("root.Find(ui) = (%v, %v)", uiCmd, err)
 	}
+	dashCmd, _, err := root.Find([]string{"dashboard"})
+	if err != nil || dashCmd != uiCmd {
+		t.Fatalf("root.Find(dashboard) = (%v, %v), want alias of ui", dashCmd, err)
+	}
 
-	// Option A / loopback-only: --port, --unix, --allow-handle, --allow-node MUST NOT exist.
+	// Loopback-only: --port, --unix, --allow-handle, --allow-node MUST NOT exist.
 	for _, absent := range []string{"port", "unix", "allow-handle", "allow-node"} {
 		if f := uiCmd.Flags().Lookup(absent); f != nil {
 			t.Errorf("hogman ui unexpectedly defines flag --%s", absent)
@@ -36,20 +38,27 @@ func TestUICommandFlagsStrictlyLoopbackOnly(t *testing.T) {
 		}
 	}
 
-	// --no-open MUST be accepted (inherited persistent flag on root).
-	for _, argv := range [][]string{
-		{"ui", "--no-open"},
-		{"--no-open", "ui"},
+	// --no-open and --pen MUST be accepted on both `ui` and its `dashboard` alias.
+	for _, tc := range []struct {
+		argv       []string
+		wantNoOpen bool
+		wantPen    string
+	}{
+		{argv: []string{"ui", "--no-open"}, wantNoOpen: true, wantPen: ""},
+		{argv: []string{"--no-open", "ui"}, wantNoOpen: true, wantPen: ""},
+		{argv: []string{"ui", "--pen", "bobo"}, wantNoOpen: false, wantPen: "bobo"},
+		{argv: []string{"dashboard", "--pen", "bobo", "--no-open"}, wantNoOpen: true, wantPen: "bobo"},
 	} {
-		var gotNoOpen bool
-		rc := runCLI(argv, cliHandlers{
+		var got options
+		rc := runCLI(tc.argv, cliHandlers{
 			uiConsole: func(_ context.Context, o options) error {
-				gotNoOpen = o.noOpen
+				got = o
 				return nil
 			},
 		})
-		if rc != 0 || !gotNoOpen {
-			t.Fatalf("argv=%v: rc=%d noOpen=%v, want (0, true)", argv, rc, gotNoOpen)
+		if rc != 0 || got.noOpen != tc.wantNoOpen || got.pen != tc.wantPen {
+			t.Fatalf("argv=%v: rc=%d noOpen=%v pen=%q, want (0, %v, %q)",
+				tc.argv, rc, got.noOpen, got.pen, tc.wantNoOpen, tc.wantPen)
 		}
 	}
 
@@ -60,6 +69,7 @@ func TestUICommandFlagsStrictlyLoopbackOnly(t *testing.T) {
 		{"ui", "--allow-handle", "alice"},
 		{"ui", "--allow-node", "nodekey:abcd"},
 		{"ui", "extra-arg"},
+		{"dashboard", "extra-arg"},
 	} {
 		var out, errOut bytes.Buffer
 		rc := runCLI(bad, cliHandlers{
@@ -99,16 +109,16 @@ func TestUIRunnerLifecycleStartupAndShutdown(t *testing.T) {
 		t.Fatalf("defaultUIRunner().redirectCleanupDelay = %v, want 5m", dr.redirectCleanupDelay)
 	}
 
-	t.Run("opens browser via 0700/0600 file:// HTML redirect under configBase/ui-launch when XDG_RUNTIME_DIR is unset, prints fallback hint, suppresses token, cleans up on exit", func(t *testing.T) {
+	t.Run("opens browser via 0700/0600 file:// HTML redirect under configBase/ui-launch when XDG_RUNTIME_DIR is unset, forwards --pen, prints fallback hint, suppresses token, cleans up on exit", func(t *testing.T) {
 		t.Parallel()
 		var out, errOut bytes.Buffer
 		cfgBase := t.TempDir()
-		daemon := &fakeConnectDaemon{}
 		srv := &fakeConsoleServer{
 			addr:      "127.0.0.1:54321",
 			launchURL: "http://127.0.0.1:54321/#t=launch-token-once",
 		}
 		var (
+			gotPen      string
 			openedURL   string
 			redirectDir string
 			htmlContent string
@@ -119,16 +129,10 @@ func TestUIRunnerLifecycleStartupAndShutdown(t *testing.T) {
 
 		r := &uiRunner{
 			ui:         &ui.UI{Out: &out, Err: &errOut},
-			hostsBase:  func() string { return t.TempDir() },
 			configBase: func() string { return cfgBase },
-			sharesBase: func() string { return t.TempDir() },
-			homeDir:    func() string { return t.TempDir() },
 			runtimeDir: func() string { return "" },
-			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
-			parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
-				return func(context.Context, string) (hostd.ConnectRequest, error) { return hostd.ConnectRequest{}, nil }
-			},
-			newLocalConsole: func(connectDaemon, console.ParseConnectTokenFunc) (consoleServer, error) {
+			newDashboard: func(defaultPen string) (consoleServer, error) {
+				gotPen = defaultPen
 				return srv, nil
 			},
 			openURL: func(raw string) error {
@@ -158,12 +162,15 @@ func TestUIRunnerLifecycleStartupAndShutdown(t *testing.T) {
 			},
 		}
 
-		if err := r.run(context.Background(), options{}); err != nil {
+		if err := r.run(context.Background(), options{pen: "Bobo"}); err != nil {
 			t.Fatalf("uiRunner.run: %v", err)
 		}
-		if !daemon.started || !srv.started || !waited || !srv.closed || !daemon.closed {
-			t.Fatalf("lifecycle mismatch: daemon.started=%v srv.started=%v waited=%v srv.closed=%v daemon.closed=%v",
-				daemon.started, srv.started, waited, srv.closed, daemon.closed)
+		if gotPen != "bobo" {
+			t.Fatalf("newDashboard defaultPen = %q, want %q", gotPen, "bobo")
+		}
+		if !srv.started || !waited || !srv.closed {
+			t.Fatalf("lifecycle mismatch: srv.started=%v waited=%v srv.closed=%v",
+				srv.started, waited, srv.closed)
 		}
 		if !strings.HasPrefix(openedURL, "file://") || strings.Contains(openedURL, "#t=") || strings.Contains(openedURL, "launch-token-once") {
 			t.Fatalf("openURL MUST receive a file:// redirect URL without #t= token, got %q", openedURL)
@@ -203,6 +210,21 @@ func TestUIRunnerLifecycleStartupAndShutdown(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects invalid --pen query before creating dashboard", func(t *testing.T) {
+		t.Parallel()
+		r := &uiRunner{
+			ui:         &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+			configBase: func() string { return t.TempDir() },
+			newDashboard: func(string) (consoleServer, error) {
+				t.Fatal("newDashboard must not be called for invalid --pen")
+				return nil, nil
+			},
+		}
+		if err := r.run(context.Background(), options{pen: "../etc"}); err == nil {
+			t.Fatal("expected error for invalid --pen")
+		}
+	})
+
 	t.Run("prefers owner-only XDG_RUNTIME_DIR over configBase/ui-launch and ignores unsafe XDG_RUNTIME_DIR", func(t *testing.T) {
 		t.Parallel()
 		xdgDir := filepath.Join(t.TempDir(), "xdg-run")
@@ -213,26 +235,16 @@ func TestUIRunnerLifecycleStartupAndShutdown(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfgBase := t.TempDir()
-		daemon := &fakeConnectDaemon{}
 		srv := &fakeConsoleServer{
 			addr:      "127.0.0.1:54324",
 			launchURL: "http://127.0.0.1:54324/#t=xdg-token",
 		}
 		var redirectDir string
 		r := &uiRunner{
-			ui:         &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
-			hostsBase:  func() string { return t.TempDir() },
-			configBase: func() string { return cfgBase },
-			sharesBase: func() string { return t.TempDir() },
-			homeDir:    func() string { return t.TempDir() },
-			runtimeDir: func() string { return xdgDir },
-			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
-			parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
-				return func(context.Context, string) (hostd.ConnectRequest, error) { return hostd.ConnectRequest{}, nil }
-			},
-			newLocalConsole: func(connectDaemon, console.ParseConnectTokenFunc) (consoleServer, error) {
-				return srv, nil
-			},
+			ui:           &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+			configBase:   func() string { return cfgBase },
+			runtimeDir:   func() string { return xdgDir },
+			newDashboard: func(string) (consoleServer, error) { return srv, nil },
 			openURL: func(raw string) error {
 				redirectDir = filepath.Dir(localPathFromTestFileURL(t, raw))
 				return nil
@@ -268,26 +280,16 @@ func TestUIRunnerLifecycleStartupAndShutdown(t *testing.T) {
 	t.Run("falls back to printing LaunchURL when openURL fails and still cleans up temp dir", func(t *testing.T) {
 		t.Parallel()
 		var out, errOut bytes.Buffer
-		daemon := &fakeConnectDaemon{}
 		srv := &fakeConsoleServer{
 			addr:      "127.0.0.1:54323",
 			launchURL: "http://127.0.0.1:54323/#t=launch-token-fallback",
 		}
 		var redirectDir string
 		r := &uiRunner{
-			ui:         &ui.UI{Out: &out, Err: &errOut},
-			hostsBase:  func() string { return t.TempDir() },
-			configBase: func() string { return t.TempDir() },
-			sharesBase: func() string { return t.TempDir() },
-			homeDir:    func() string { return t.TempDir() },
-			runtimeDir: func() string { return "" },
-			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
-			parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
-				return func(context.Context, string) (hostd.ConnectRequest, error) { return hostd.ConnectRequest{}, nil }
-			},
-			newLocalConsole: func(connectDaemon, console.ParseConnectTokenFunc) (consoleServer, error) {
-				return srv, nil
-			},
+			ui:           &ui.UI{Out: &out, Err: &errOut},
+			configBase:   func() string { return t.TempDir() },
+			runtimeDir:   func() string { return "" },
+			newDashboard: func(string) (consoleServer, error) { return srv, nil },
 			openURL: func(raw string) error {
 				redirectDir = filepath.Dir(localPathFromTestFileURL(t, raw))
 				return errors.New("xdg-open not found")
@@ -310,62 +312,42 @@ func TestUIRunnerLifecycleStartupAndShutdown(t *testing.T) {
 	t.Run("--no-open prints launch URL without invoking browser opener", func(t *testing.T) {
 		t.Parallel()
 		var out, errOut bytes.Buffer
-		daemon := &fakeConnectDaemon{}
 		srv := &fakeConsoleServer{
 			addr:      "127.0.0.1:54322",
 			launchURL: "http://127.0.0.1:54322/#t=launch-token-noopen",
 		}
 		r := &uiRunner{
-			ui:         &ui.UI{Out: &out, Err: &errOut},
-			hostsBase:  func() string { return t.TempDir() },
-			configBase: func() string { return t.TempDir() },
-			sharesBase: func() string { return t.TempDir() },
-			homeDir:    func() string { return t.TempDir() },
-			runtimeDir: func() string { return "" },
-			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
-			parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
-				return func(context.Context, string) (hostd.ConnectRequest, error) { return hostd.ConnectRequest{}, nil }
-			},
-			newLocalConsole: func(connectDaemon, console.ParseConnectTokenFunc) (consoleServer, error) {
-				return srv, nil
-			},
-			openURL:    func(string) error { t.Fatal("openURL must NOT be called with --no-open"); return nil },
-			waitSignal: func(context.Context) error { return nil },
+			ui:           &ui.UI{Out: &out, Err: &errOut},
+			configBase:   func() string { return t.TempDir() },
+			runtimeDir:   func() string { return "" },
+			newDashboard: func(string) (consoleServer, error) { return srv, nil },
+			openURL:      func(string) error { t.Fatal("openURL must NOT be called with --no-open"); return nil },
+			waitSignal:   func(context.Context) error { return nil },
 		}
 
 		if err := r.run(context.Background(), options{noOpen: true}); err != nil {
 			t.Fatalf("uiRunner.run(--no-open): %v", err)
 		}
-		if !strings.Contains(out.String(), srv.launchURL) || !srv.closed || !daemon.closed {
-			t.Fatalf("unexpected --no-open result: out=%q srvClosed=%v daemonClosed=%v", out.String(), srv.closed, daemon.closed)
+		if !strings.Contains(out.String(), srv.launchURL) || !srv.closed {
+			t.Fatalf("unexpected --no-open result: out=%q srvClosed=%v", out.String(), srv.closed)
 		}
 	})
 
-	t.Run("server Start failure closes daemon and server cleanly", func(t *testing.T) {
+	t.Run("server Start failure closes server cleanly", func(t *testing.T) {
 		t.Parallel()
 		var out, errOut bytes.Buffer
-		daemon := &fakeConnectDaemon{}
 		srv := &fakeConsoleServer{startErr: errors.New("bind failed")}
 		r := &uiRunner{
-			ui:         &ui.UI{Out: &out, Err: &errOut},
-			hostsBase:  func() string { return t.TempDir() },
-			configBase: func() string { return t.TempDir() },
-			sharesBase: func() string { return t.TempDir() },
-			homeDir:    func() string { return t.TempDir() },
-			runtimeDir: func() string { return "" },
-			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
-			parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
-				return func(context.Context, string) (hostd.ConnectRequest, error) { return hostd.ConnectRequest{}, nil }
-			},
-			newLocalConsole: func(connectDaemon, console.ParseConnectTokenFunc) (consoleServer, error) {
-				return srv, nil
-			},
+			ui:           &ui.UI{Out: &out, Err: &errOut},
+			configBase:   func() string { return t.TempDir() },
+			runtimeDir:   func() string { return "" },
+			newDashboard: func(string) (consoleServer, error) { return srv, nil },
 		}
 		if err := r.run(context.Background(), options{noOpen: true}); err == nil || !strings.Contains(err.Error(), "bind failed") {
 			t.Fatalf("expected bind failed error, got %v", err)
 		}
-		if !srv.closed || !daemon.closed {
-			t.Fatalf("expected cleanup on Start failure: srvClosed=%v daemonClosed=%v", srv.closed, daemon.closed)
+		if !srv.closed {
+			t.Fatalf("expected cleanup on Start failure: srvClosed=%v", srv.closed)
 		}
 	})
 }
@@ -380,25 +362,15 @@ func TestUIRunnerHonorsEnvXDGRuntimeDir(t *testing.T) {
 	}
 	t.Setenv("XDG_RUNTIME_DIR", xdgDir)
 
-	daemon := &fakeConnectDaemon{}
 	srv := &fakeConsoleServer{
 		addr:      "127.0.0.1:54325",
 		launchURL: "http://127.0.0.1:54325/#t=env-xdg-tok",
 	}
 	var redirectDir string
 	r := &uiRunner{
-		ui:         &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
-		hostsBase:  func() string { return t.TempDir() },
-		configBase: func() string { return t.TempDir() },
-		sharesBase: func() string { return t.TempDir() },
-		homeDir:    func() string { return t.TempDir() },
-		openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
-		parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
-			return func(context.Context, string) (hostd.ConnectRequest, error) { return hostd.ConnectRequest{}, nil }
-		},
-		newLocalConsole: func(connectDaemon, console.ParseConnectTokenFunc) (consoleServer, error) {
-			return srv, nil
-		},
+		ui:           &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+		configBase:   func() string { return t.TempDir() },
+		newDashboard: func(string) (consoleServer, error) { return srv, nil },
 		openURL: func(raw string) error {
 			redirectDir = filepath.Dir(localPathFromTestFileURL(t, raw))
 			return nil

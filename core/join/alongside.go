@@ -97,6 +97,7 @@ func reenrollExistingPen(dir string, existing *state.AgentConfig, n *penapi.Netw
 		stopFn(dir, existing)
 	}
 	_ = os.RemoveAll(filepath.Join(dir, "node"))
+	_ = os.RemoveAll(filepath.Join(dir, "dashboard-certs"))
 	_ = os.Remove(filepath.Join(dir, "authkey"))
 	agent.RemovePendingPenLockJoin(dir)
 	agent.RemovePenLockTamperMarker(dir)
@@ -111,13 +112,18 @@ func reenrollExistingPen(dir string, existing *state.AgentConfig, n *penapi.Netw
 			return nil, "", err
 		}
 	}
+	dashHandle := strings.ToLower(strings.TrimSpace(handle))
+	if !state.ValidDashboardHandle(dashHandle) {
+		dashHandle = ""
+	}
 	cfg := &state.AgentConfig{
-		Zone:        n.Zone,
-		LoginServer: n.LoginServer,
-		DNSServer:   n.DNSServer,
-		Hostname:    hostname,
-		ProxyAddr:   addr,
-		ControlCA:   existing.ControlCA,
+		Zone:            n.Zone,
+		LoginServer:     n.LoginServer,
+		DNSServer:       n.DNSServer,
+		Hostname:        hostname,
+		ProxyAddr:       addr,
+		ControlCA:       existing.ControlCA,
+		DashboardHandle: dashHandle,
 	}
 	if o.controlCA != "" {
 		pemBytes, rerr := os.ReadFile(o.controlCA)
@@ -271,7 +277,18 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
-		cfg = &state.AgentConfig{Zone: n.Zone, LoginServer: n.LoginServer, DNSServer: n.DNSServer, Hostname: hostname, ProxyAddr: addr}
+		dashHandle := strings.ToLower(strings.TrimSpace(handle))
+		if !state.ValidDashboardHandle(dashHandle) {
+			dashHandle = ""
+		}
+		cfg = &state.AgentConfig{
+			Zone:            n.Zone,
+			LoginServer:     n.LoginServer,
+			DNSServer:       n.DNSServer,
+			Hostname:        hostname,
+			ProxyAddr:       addr,
+			DashboardHandle: dashHandle,
+		}
 		if o.controlCA != "" {
 			pemBytes, err := os.ReadFile(o.controlCA)
 			if err != nil {
@@ -361,7 +378,7 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 		portalWait = 5 * time.Second
 	}
 	portalSpin := u.Spin("Waiting for %s", n.Portal)
-	who, err := checkPortalViaCtx(ctx, n.Portal, cfg.ProxyURL(), portalWait)
+	me, err := checkPortalMeViaCtx(ctx, n.Portal, cfg.ProxyURL(), portalWait)
 	if err != nil {
 		portalSpin.Stop()
 		if ctx.Err() == nil && shouldRollbackFreshJoin(freshJoin, dir, err) {
@@ -381,8 +398,17 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 		return err
 	}
 	portalSpin.Stop()
-	if handle == "" {
-		handle = who
+	if handle == "" && me != nil {
+		handle = me.Member.Handle
+	}
+	if dh := strings.ToLower(strings.TrimSpace(handle)); cfg.DashboardHandle == "" && state.ValidDashboardHandle(dh) {
+		cfg.DashboardHandle = dh
+		_ = cfg.Save(dir)
+	}
+	if freshJoin && o.stagePenLock == nil && shouldAutoInitPenLock(me) {
+		if err := autoInitPenLock(ctx, dir, cfg, u); err != nil {
+			return err
+		}
 	}
 	updater.RetireLegacySameServerPens(oldSameServer, updater.DefaultLegacyRetireOps(), u)
 
@@ -498,20 +524,70 @@ func joinSummaryCLILines(goos, proxyURL, zone string) []string {
 const maxPortalMeResponseBytes = 1 << 20
 
 func checkPortalViaCtx(ctx context.Context, portal, proxy string, timeout time.Duration) (string, error) {
-	pool, err := penapi.TestACMECAPool()
+	me, err := checkPortalMeViaCtx(ctx, portal, proxy, timeout)
 	if err != nil {
 		return "", err
 	}
+	if me == nil {
+		return "", nil
+	}
+	return me.Member.Handle, nil
+}
+
+func checkPortalMeViaCtx(ctx context.Context, portal, proxy string, timeout time.Duration) (*penapi.MeView, error) {
+	pool, err := penapi.TestACMECAPool()
+	if err != nil {
+		return nil, err
+	}
 	pu, err := url.Parse(proxy)
 	if err != nil || pu == nil || pu.Host == "" {
-		return "", errorf("invalid local proxy URL %q", proxy)
+		return nil, errorf("invalid local proxy URL %q", proxy)
 	}
 	c := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{
 		Proxy:           http.ProxyURL(pu),
 		DialContext:     loopbackdns.NewDialContext(&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}),
 		TLSClientConfig: &tls.Config{RootCAs: pool},
 	}}
-	return pollPortalCtx(ctx, c, portal, timeout)
+	return pollPortalMeCtx(ctx, c, portal, timeout)
+}
+
+func shouldAutoInitPenLock(me *penapi.MeView) bool {
+	if me == nil || me.IsOwner == nil || !*me.IsOwner {
+		return false
+	}
+	return len(me.Devices) <= 1
+}
+
+// autoInitPenLock enables Pen Lock automatically when the pen owner joins
+// their very first device onto a brand-new pen, so every new pen starts locked
+// by default with zero extra CLI ceremony. Fails closed if initialization fails.
+func autoInitPenLock(ctx context.Context, dir string, cfg *state.AgentConfig, u *ui.UI) error {
+	var st agent.PenLockStatusDTO
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodGet, "/pen-lock/status", nil, &st); err != nil {
+		return errorf("could not check Pen Lock status for %s: %v", cfg.Zone, err)
+	}
+	if st.Enabled {
+		return nil
+	}
+	u.Step("Locking %s to this computer's owner key", cfg.Zone)
+	spin := u.Spin("Enabling Pen Lock")
+	var resp agent.PenLockInitResp
+	err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/init", agent.PenLockInitReq{Confirmed: true}, &resp)
+	spin.Stop()
+	if err != nil {
+		return errorf("could not enable Pen Lock on %s: %v", cfg.Zone, err)
+	}
+	u.Note("Pen Lock is on — only devices you approve can join %s", cfg.Zone)
+	if resp.DisablementSecretHex != "" {
+		u.Say("")
+		u.Say("  Recovery code (shown once — save this in your password manager):")
+		u.Say("    %s", resp.DisablementSecretHex)
+		u.Say("  Add a second phone or computer later as a backup owner device.")
+	}
+	if ackErr := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/init/ack", nil, nil); ackErr != nil {
+		u.Note("could not clear local recovery-code journal (%v)", ackErr)
+	}
+	return nil
 }
 
 func formatCertRetryWait(retryAfterSec int) string {
@@ -546,20 +622,29 @@ func formatHomeCertWaitError(zone, portal string, hc *penapi.HomeCertStatus) err
 }
 
 func pollPortalCtx(ctx context.Context, c *http.Client, portal string, d time.Duration) (string, error) {
+	me, err := pollPortalMeCtx(ctx, c, portal, d)
+	if err != nil {
+		return "", err
+	}
+	if me == nil {
+		return "", nil
+	}
+	return me.Member.Handle, nil
+}
+
+func pollPortalMeCtx(ctx context.Context, c *http.Client, portal string, d time.Duration) (*penapi.MeView, error) {
 	deadline := time.Now().Add(d)
 	var last error
 	for time.Now().Before(deadline) {
 		if err := ctx.Err(); err != nil {
-			return "", errorf("cancelled while checking the portal")
+			return nil, errorf("cancelled while checking the portal")
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, portal+"/api/me", nil)
 		if err == nil {
 			var resp *http.Response
 			resp, err = c.Do(req)
 			if err == nil {
-				var me struct {
-					Member struct{ Handle string }
-				}
+				var me penapi.MeView
 				data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPortalMeResponseBytes+1))
 				resp.Body.Close()
 				switch {
@@ -568,27 +653,27 @@ func pollPortalCtx(ctx context.Context, c *http.Client, portal string, d time.Du
 				case len(data) > maxPortalMeResponseBytes:
 					err = fmt.Errorf("HTTP %d: portal response exceeded %d bytes", resp.StatusCode, maxPortalMeResponseBytes)
 				case resp.StatusCode == 200 && json.Unmarshal(data, &me) == nil:
-					return me.Member.Handle, nil
+					return &me, nil
 				default:
 					err = errors.New(penapi.FormatHTTPResponseError(resp.StatusCode, resp.Header.Get("Content-Type"), data))
 				}
 			}
 		}
 		if ctx.Err() != nil {
-			return "", errorf("cancelled while checking the portal")
+			return nil, errorf("cancelled while checking the portal")
 		}
 		last = err
 		select {
 		case <-ctx.Done():
-			return "", errorf("cancelled while checking the portal")
+			return nil, errorf("cancelled while checking the portal")
 		case <-time.After(2 * time.Second):
 		}
 	}
 	var ue x509.UnknownAuthorityError
 	if errors.As(last, &ue) {
-		return "", errorf("the portal's certificate is not trusted on this computer: %v", last)
+		return nil, errorf("the portal's certificate is not trusted on this computer: %v", last)
 	}
-	return "", errorf("joined, but the portal did not load: %v", last)
+	return nil, errorf("joined, but the portal did not load: %v", last)
 }
 
 // removeOwnDevice asks the pen, as this computer, to remove this computer's

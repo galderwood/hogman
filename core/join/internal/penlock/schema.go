@@ -56,6 +56,7 @@ var (
 		"api":             true,
 		"gate":            true,
 		"www":             true,
+		"my":              true,
 		"nodes":           true,
 		"registrar":       true,
 		"search":          true,

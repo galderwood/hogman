@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -44,9 +45,20 @@ type JoinError struct {
 
 func (e *JoinError) Error() string { return e.Msg }
 
+// RunOptions configures optional in-process extensions for the pen agent.
+type RunOptions struct {
+	NewLocalDashboard func(zone string, dashboardFQDN func() string, logger *slog.Logger) (http.Handler, func() error, error)
+}
+
 // Run is the long-running pen agent process: connect to the pen, serve the
 // local HTTPS proxy, /proxy.pac, and authenticated /status endpoint.
 func Run(dir string) error {
+	return RunWithOptions(dir, RunOptions{})
+}
+
+// RunWithOptions runs the pen agent with optional in-process local HTTPS
+// dashboard wiring.
+func RunWithOptions(dir string, opts RunOptions) error {
 	c, err := state.LoadAgentConfig(dir)
 	if err != nil {
 		return fmt.Errorf("agent config: %w", err)
@@ -122,6 +134,10 @@ func Run(dir string) error {
 		a.BinSHA256, _ = fsutil.FileSHA256(exe)
 	}
 
+	monCtx, monCancel := context.WithCancel(context.Background())
+	defer monCancel()
+	a.monCtx = monCtx
+
 	// Start dedicated local-only Pen Lock IPC server completely isolated from
 	// the browser proxy listener (spec §5 / M1).
 	closePenLockIPC, err := a.StartPenLockIPCServer(dir)
@@ -129,6 +145,18 @@ func Run(dir string) error {
 		return fmt.Errorf("pen lock IPC: %w", err)
 	}
 	defer closePenLockIPC()
+
+	if opts.NewLocalDashboard != nil {
+		dashHandler, closeDash, derr := opts.NewLocalDashboard(c.Zone, a.DashboardFQDN, logger)
+		if derr != nil {
+			logger.Warn("local dashboard initialization failed; continuing without local HTTPS dashboard", "zone", c.Zone, "err", derr)
+		} else {
+			a.LocalDashboardHandler = dashHandler
+			if closeDash != nil {
+				defer func() { _ = closeDash() }()
+			}
+		}
+	}
 
 	// Serve the proxy straight away, so the setup step can watch us come up.
 	srv := &http.Server{Handler: a, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
@@ -140,9 +168,6 @@ func Run(dir string) error {
 		close(srvErr)
 	}()
 
-	monCtx, monCancel := context.WithCancel(context.Background())
-	defer monCancel()
-	a.monCtx = monCtx
 	var (
 		connMonMu     sync.Mutex
 		connMonCancel context.CancelFunc
@@ -213,6 +238,7 @@ func Run(dir string) error {
 				logger.Error("pen lock pin verification failed", "zone", c.Zone, "err", perr)
 				return
 			}
+			a.reconcileLockedDashboardHandle(ctx, dir, logger)
 			a.SetPenLockGatePending(false)
 			a.startPenLockBackgroundLoops(monCtx, logger)
 		} else {
@@ -253,7 +279,12 @@ func Run(dir string) error {
 				}
 			}
 		}
+		isServer := a.server
 		a.mu.Unlock()
+
+		if a.LocalDashboardHandler != nil && !isServer {
+			go a.runLocalDashboardCertLoop(monCtx, dir, logger)
+		}
 	}()
 
 	sig := make(chan os.Signal, 1)

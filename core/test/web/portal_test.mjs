@@ -6,10 +6,9 @@ import { createApiClient } from '../../portal/js/api.js';
 import { createAuditSection, formatAuditDetail } from '../../portal/js/audit.js';
 import { renderBillingBanner, renderPenDelete, renderSettingsPlan } from '../../portal/js/billing.js';
 import {
-  buildConnectCommands,
-  CONNECT_INSTALL_NOTE,
-  CONNECT_PENLOCK_NOTE,
-  CONNECT_PENLOCK_NOTE_WIN,
+  buildConnectFlow,
+  buildDirectDownloads,
+  CONNECT_EXPLAINER,
 } from '../../portal/js/connect_commands.js';
 import { createDeviceLinkAdder, createDevicesSection, renderPendingDeviceKeys } from '../../portal/js/devices.js';
 import { renderDirectory, renderOverview, UNLISTED_DEFAULT_LABEL, UNLISTED_HONESTY_COPY } from '../../portal/js/directory.js';
@@ -673,18 +672,16 @@ test('createDevicesSection unifies member/admin device lists, filters Mine|All|P
   assert.equal(byId.newlink.hidden, true);
 });
 
-test('createHostBuilderSection renders hogman connect with hidden-prompt code (no secret in argv, no --allow-node), Pen Lock note, collapsible CLI hogman share, and manages key lifecycle', async () => {
+test('createHostBuilderSection renders local share builder and clean 3-step Connect a machine flow (separating local browser OS from target machine OS, with direct downloads and zero secrets)', async () => {
   const ids = [
     'host-mode-hint', 'host-step-fields', 'host-step2-title', 'host-name', 'host-name-row', 'host-private',
     'host-target-label', 'host-target', 'host-note', 'host-note-label', 'host-preview', 'host-name-err',
-    'host-target-err', 'host-note-err', 'host-step3-title', 'host-remote-cta',
-    'host-get-cmd', 'host-remote-cta-hint', 'host-cmd-box', 'host-cmd-lead',
-    'host-cmd', 'host-copy', 'host-fresh-cmd', 'host-copied', 'host-link-expires',
-    'host-existing-box', 'host-existing-lead', 'host-existing-cmd', 'host-copy-existing',
-    'host-stdin-link-wrap', 'host-stdin-link-lead',
-    'host-stdin-link', 'host-copy-stdin-link', 'host-penlock-note', 'host-install-note', 'host-key-warn', 'host-wizard-tip',
-    'host-cli-share-details', 'host-cli-share-cmd', 'host-copy-cli-share', 'host-cli-customize',
-    'host-browser-details', 'host-share-link', 'host-copy-link', 'host-remote-err',
+    'host-target-err', 'host-note-err', 'host-step3-title', 'host-connect-flow', 'host-penlock-note',
+    'host-step1-cmd', 'host-step1-copy', 'host-step1-copied', 'host-step1-hint',
+    'host-step2-card-title', 'host-dl-box', 'host-install-lead', 'host-install-cmd',
+    'host-install-copy', 'host-install-copied', 'host-dl-links', 'host-dl-hint',
+    'host-step2-cmd', 'host-step2-copy', 'host-step2-copied', 'host-step2-hint',
+    'host-step3-note', 'host-cmd-box', 'host-cmd', 'host-copy', 'host-copied', 'host-wizard-tip',
   ];
   const { byId, doc } = makeFakeDoc(ids);
   const modeBtns = [
@@ -713,64 +710,28 @@ test('createHostBuilderSection renders hogman connect with hidden-prompt code (n
     return [];
   };
 
-  let nowMs = 1_700_000_000_000;
-  let intervalFn = null;
   let copied = '';
-  let nextKeyId = 101;
-  let keysChangedCalls = 0;
-  let failDeleteStatus = 0;
-  const apiCalls = [];
-  const api = async (method, path, body) => {
-    apiCalls.push({ method, path, body });
-    if (method === 'DELETE') {
-      if (failDeleteStatus) {
-        const err = new Error('delete error');
-        err.status = failDeleteStatus;
-        throw err;
-      }
-      return { ok: true };
-    }
-    const id = nextKeyId++;
-    const codes = ['k7m4-p9x2-q3w1', 'k7m4-p9x2-q3w2', 'k7m4-p9x2-q3w3', 'k7m4-p9x2-q3w4'];
-    const code = codes[(id - 101) % codes.length];
-    return {
-      id,
-      code,
-      short_join: `demo/${code}`,
-      join_link: `https://demo.gate.hogman.network/join#s=${code}`,
-      created_at: Math.floor(nowMs / 1000),
-      expires_at: Math.floor(nowMs / 1000) + 7 * 86400,
-    };
-  };
-
   const sites = [{ name: 'taken.demo.pens.hogman.network', member: 'alice', note: 'Existing' }];
   const section = createHostBuilderSection({
     doc,
-    api,
     clipboard: { writeText: async t => { copied = t; } },
     userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X)',
     getMe: () => ({
       zone: 'demo.pens.hogman.network',
+      network: { login_server: 'https://demo.gate.hogman.network' },
       this_device: { id: 1, name: 'my-mac' },
       devices: [{ id: 1 }],
     }),
     getIsWork: () => false,
     getCachedSites: () => sites,
-    onKeysChanged: async () => { keysChangedCalls += 1; },
-    setIntervalFn: fn => { intervalFn = fn; return 1; },
-    clearIntervalFn: () => { intervalFn = null; },
-    now: () => nowMs,
   });
 
-  // Starts in local mode with step 2 fields visible and Copy disabled until fields are filled; 0 API calls.
+  // Starts in local mode with step 2 fields visible and Copy disabled until fields are filled.
   assert.equal(byId['host-step-fields'].hidden, false);
-  assert.equal(byId['host-remote-cta'].hidden, true);
+  assert.equal(byId['host-connect-flow'].hidden, true);
   assert.equal(byId['host-cmd-box'].hidden, false);
   assert.equal(byId['host-copy'].disabled, true);
-  assert.equal(byId['host-penlock-note'].hidden, true);
-  assert.equal(byId['host-cli-share-details'].hidden, true);
   assert.ok(byId['host-mode-hint'].textContent.includes('my-mac'));
-  assert.equal(apiCalls.length, 0);
 
   // Port 8096 (media) chip populates 8096; collision check rejects taken site name.
   byId['host-name'].value = 'taken';
@@ -781,7 +742,7 @@ test('createHostBuilderSection renders hogman connect with hidden-prompt code (n
   assert.ok(byId['host-name-err'].textContent.includes('already in use'));
   assert.equal(byId['host-copy'].disabled, true);
 
-  // Unused name + folder preset produces short ~/hogman share command (0 API calls).
+  // Unused name + folder preset produces short ~/hogman share command.
   byId['host-name'].value = 'photos';
   byId['host-name'].oninput();
   presetBtns[2].onclick(); // ~/Photos
@@ -790,7 +751,6 @@ test('createHostBuilderSection renders hogman connect with hidden-prompt code (n
   assert.equal(byId['host-name-err'].hidden, true);
   assert.equal(byId['host-copy'].disabled, false);
   assert.equal(byId['host-cmd'].textContent, `~/hogman share --pen demo photos ~/Photos --note='Bob\u2019s trips'`);
-  assert.equal(byId['host-key-warn'].hidden, true);
 
   // Windows tab doubles curly quote U+2019 cleanly in local PowerShell command.
   osBtns[1].onclick();
@@ -801,158 +761,36 @@ test('createHostBuilderSection renders hogman connect with hidden-prompt code (n
   await byId['host-copy'].onclick();
   assert.equal(copied, byId['host-cmd'].textContent);
 
-  // Switch to Mac/Linux + Connect a machine (remote) mode:
-  // Step 2 share fields are hidden (uncluttered), Pen Lock + `hogman lock connect-code` -> `hogman connect` guidance is shown immediately,
-  // CTA enabled immediately, ZERO API calls before click.
-  osBtns[0].onclick();
+  // Switch to Connect a machine (remote) mode while targeting Windows from a Mac browser:
+  // Step 1 ("on this computer") stays Mac (`~/hogman connect-code --pen demo`),
+  // while Step 2 ("on the Windows machine") switches to Windows downloads + PowerShell `hogman.exe connect`.
   modeBtns[1].onclick();
   assert.equal(byId['host-step-fields'].hidden, true);
-  assert.equal(byId['host-penlock-note'].hidden, false);
-  assert.equal(byId['host-penlock-note'].textContent, CONNECT_PENLOCK_NOTE);
-  assert.match(byId['host-penlock-note'].textContent, /~\/hogman lock connect-code/);
-  assert.match(byId['host-penlock-note'].textContent, /~\/hogman connect/);
-  assert.match(byId['host-penlock-note'].textContent, /genesis_aum_hash/);
-  assert.match(byId['host-penlock-note'].textContent, /~\/hogman lock approve/);
-  assert.match(byId['host-penlock-note'].textContent, /~\/hogman lock approve-site/);
-  assert.equal(byId['host-remote-cta'].hidden, false);
+  assert.equal(byId['host-connect-flow'].hidden, false);
   assert.equal(byId['host-cmd-box'].hidden, true);
-  assert.equal(byId['host-install-note'].hidden, true);
-  assert.equal(byId['host-get-cmd'].disabled, false);
-  assert.equal(apiCalls.length, 0);
-  assert.match(byId['host-mode-hint'].textContent, /one initial terminal\/SSH command.*browser/i);
+  assert.equal(byId['host-penlock-note'].textContent, CONNECT_EXPLAINER);
+  assert.equal(byId['host-step1-cmd'].textContent, '~/hogman connect-code --pen demo');
+  assert.equal(byId['host-step2-cmd'].textContent, '& "$env:USERPROFILE\\hogman.exe" connect');
+  assert.equal(byId['host-dl-box'].hidden, false);
+  assert.match(byId['host-install-cmd'].textContent, /start\.ps1.*-InstallOnly/);
+  assert.equal(byId['host-dl-links'].children.length, 3); // Windows x64 + ARM64 + SHA256SUMS
+  assert.match(byId['host-step3-note'].textContent, /6-digit verification code/);
+  assert.match(byId['host-step3-note'].textContent, /hogman approve/);
+  assert.doesNotMatch(byId['host-step3-note'].textContent, /genesis_aum_hash|--sas/i);
 
-  // Explicit click on "Generate setup code" mints key #101 (an unlocked portal `s=` code):
-  // primary command leads with `~/hogman connect --no-console` (shares-only, succeeds on first try with portal code;
-  // NO secret in argv, NO --allow-node, NO start.sh --link-stdin connect),
-  // hidden-prompt code, Pen Lock `~/hogman connect` secondary command, separate binary install note,
-  // and collapsible one-off CLI `hogman share` option.
-  await byId['host-get-cmd'].onclick();
-  assert.deepEqual(apiCalls[0], { method: 'POST', path: '/devices', body: { kind: 'server' } });
-  assert.equal(keysChangedCalls, 1);
-  assert.equal(byId['host-remote-cta'].hidden, true);
-  assert.equal(byId['host-cmd-box'].hidden, false);
-  assert.equal(byId['host-copy'].disabled, false);
-  assert.equal(byId['host-key-warn'].hidden, false);
-  assert.ok(byId['host-link-expires'].textContent.includes('7 days'));
-  assert.equal(byId['host-cmd'].textContent, '~/hogman connect --no-console');
-  assert.match(byId['host-cmd-lead'].textContent, /Shares-only \(portal setup code\)/i);
-  assert.ok(!byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w1'), 'connect command must not embed secret in argv');
-  assert.ok(!byId['host-cmd'].textContent.includes('--allow-node'), 'connect command must not emit --allow-node');
-  assert.equal(byId['host-penlock-note'].hidden, false);
-  assert.equal(byId['host-penlock-note'].textContent, CONNECT_PENLOCK_NOTE);
-  assert.equal(byId['host-existing-box'].hidden, false);
-  assert.equal(byId['host-existing-cmd'].textContent, '~/hogman connect');
-  assert.match(byId['host-existing-lead'].textContent, /hogman lock connect-code/);
-  assert.ok(!byId['host-existing-cmd'].textContent.includes('k7m4-p9x2-q3w1'), 'Pen Lock connect command must not embed secret in argv');
-  assert.doesNotMatch(byId['host-existing-cmd'].textContent, /--link-stdin\s+connect|start\.sh|start\.ps1/i);
-  assert.equal(byId['host-install-note'].hidden, false);
-  assert.equal(byId['host-install-note'].textContent, CONNECT_INSTALL_NOTE);
-  assert.doesNotMatch(byId['host-install-note'].textContent, /--link-stdin\s+connect|start\.sh|start\.ps1/i);
-  assert.equal(byId['host-stdin-link-wrap'].hidden, false);
-  assert.equal(byId['host-stdin-link'].textContent, 'demo/k7m4-p9x2-q3w1');
-  await byId['host-copy-stdin-link'].onclick();
-  assert.equal(copied, 'demo/k7m4-p9x2-q3w1');
+  await byId['host-step1-copy'].onclick();
+  assert.equal(copied, '~/hogman connect-code --pen demo');
+  await byId['host-install-copy'].onclick();
+  assert.equal(copied, byId['host-install-cmd'].textContent);
+  await byId['host-step2-copy'].onclick();
+  assert.equal(copied, '& "$env:USERPROFILE\\hogman.exe" connect');
 
-  // Collapsible one-off CLI/container share option renders placeholder `hogman share --link-stdin` cleanly (no secret in argv).
-  assert.equal(byId['host-cli-share-details'].hidden, false);
-  assert.equal(byId['host-cli-share-cmd'].textContent, '~/hogman share <name> <port> --link-stdin');
-  assert.ok(!byId['host-cli-share-cmd'].textContent.includes('k7m4-p9x2-q3w1'));
-
-  // Clicking "Pre-fill name & target" reveals optional fields and live-fills CLI share command without minting a second key.
-  const callsBeforeCustomize = apiCalls.length;
-  byId['host-cli-customize'].onclick();
-  assert.equal(byId['host-step-fields'].hidden, false);
-  assert.equal(apiCalls.length, callsBeforeCustomize);
-  assert.equal(byId['host-cli-share-cmd'].textContent, `~/hogman share photos ~/Photos --note='Bob\u2019s trips' --link-stdin`);
-  assert.equal(byId['host-cmd'].textContent, '~/hogman connect --no-console', 'primary portal Connect a machine command stays hogman connect --no-console');
-
-  // Windows tab emits PowerShell portal `--no-console`, Pen Lock `connect`, and CLI share commands with zero secret in argv, zero --allow-node, and zero start.ps1 -LinkStdin connect.
-  osBtns[1].onclick();
-  assert.equal(byId['host-cmd'].textContent, '& "$env:USERPROFILE\\hogman.exe" connect --no-console');
-  assert.equal(byId['host-existing-cmd'].textContent, '& "$env:USERPROFILE\\hogman.exe" connect');
-  assert.equal(byId['host-penlock-note'].textContent, CONNECT_PENLOCK_NOTE_WIN);
-  assert.match(byId['host-penlock-note'].textContent, /hogman\.exe lock connect-code/);
-  assert.match(byId['host-penlock-note'].textContent, /& "\$env:USERPROFILE\\hogman\.exe" connect/);
-  assert.doesNotMatch(byId['host-existing-cmd'].textContent, /-LinkStdin\s+['"]?connect|start\.ps1/i);
-  assert.ok(!byId['host-existing-cmd'].textContent.includes('k7m4-p9x2-q3w1'));
-  assert.equal(
-    byId['host-cli-share-cmd'].textContent,
-    `& "$env:USERPROFILE\\hogman.exe" 'share' 'photos' ($HOME + '\\Photos') '--note=Bob\u2019\u2019s trips' '--link-stdin'`,
-  );
-  assert.ok(!byId['host-cli-share-cmd'].textContent.includes('k7m4-p9x2-q3w1'));
+  // Switching target machine OS to Mac / Linux updates Step 2 install command, downloads, and connect command cleanly.
   osBtns[0].onclick();
-
-  // Invalid or taken name while CLI customize is open only disables CLI share copy; primary `hogman connect` remains copyable.
-  byId['host-name'].value = 'taken';
-  byId['host-name'].oninput();
-  assert.equal(byId['host-copy-cli-share'].disabled, true);
-  assert.equal(byId['host-copy'].disabled, false);
-  byId['host-name'].value = 'photos';
-  byId['host-name'].oninput();
-  assert.equal(byId['host-copy-cli-share'].disabled, false);
-  await byId['host-copy-cli-share'].onclick();
-  assert.equal(copied, byId['host-cli-share-cmd'].textContent);
-
-  // "Generate a fresh setup code" revokes ONLY key #101 before minting key #102.
-  await byId['host-fresh-cmd'].onclick();
-  assert.deepEqual(apiCalls[1], { method: 'DELETE', path: '/device-keys/101', body: undefined });
-  assert.deepEqual(apiCalls[2], { method: 'POST', path: '/devices', body: { kind: 'server' } });
-  assert.equal(byId['host-stdin-link'].textContent, 'demo/k7m4-p9x2-q3w2');
-  assert.ok(!byId['host-cmd'].textContent.includes('k7m4-p9x2-q3w2'));
-  assert.equal(keysChangedCalls, 2);
-
-  // If DELETE fails with non-404 (500), fresh generate aborts without minting a second key.
-  failDeleteStatus = 500;
-  await byId['host-fresh-cmd'].onclick();
-  assert.equal(apiCalls.length, 4); // only the failed DELETE, no POST
-  assert.equal(byId['host-remote-err'].hidden, false);
-  assert.equal(byId['host-stdin-link'].textContent, 'demo/k7m4-p9x2-q3w2');
-
-  // If prior key returned 404 (already used/expired), fresh generate proceeds cleanly to mint #103.
-  failDeleteStatus = 404;
-  await byId['host-fresh-cmd'].onclick();
-  assert.deepEqual(apiCalls[4], { method: 'DELETE', path: '/device-keys/102', body: undefined });
-  assert.deepEqual(apiCalls[5], { method: 'POST', path: '/devices', body: { kind: 'server' } });
-  assert.equal(byId['host-stdin-link'].textContent, 'demo/k7m4-p9x2-q3w3');
-  failDeleteStatus = 0;
-
-  // External cancellation of key #103 clears the box and returns to CTA cleanly.
-  section.notifyKeyCancelled(103);
-  assert.equal(byId['host-remote-cta'].hidden, false);
-  assert.equal(byId['host-cmd-box'].hidden, true);
-  assert.equal(byId['host-cli-share-cmd'].textContent, '');
-
-  // Mint #104, verify stale pre-mint pending_device_keys fetch is ignored, then redeemed key clears box immediately.
-  await byId['host-get-cmd'].onclick();
-  assert.equal(byId['host-cmd-box'].hidden, false);
-  assert.equal(byId['host-stdin-link'].textContent, 'demo/k7m4-p9x2-q3w4');
-  // A fetch started BEFORE minting (fetchedAt < mintedAt) must NOT wipe the freshly minted key.
-  section.syncPendingKeys([], { fetchedAt: nowMs - 100 });
-  assert.equal(byId['host-cmd-box'].hidden, false);
-  // A fetch started AFTER minting that still contains key #104 keeps it visible.
-  section.syncPendingKeys([{ id: 104, kind: 'server' }], { fetchedAt: nowMs + 100 });
-  assert.equal(byId['host-cmd-box'].hidden, false);
-  // Once key #104 is redeemed (disappears from pending_device_keys), command & code are wiped immediately.
-  section.syncPendingKeys([], { fetchedAt: nowMs + 200 });
-  assert.equal(byId['host-remote-cta'].hidden, false);
-  assert.equal(byId['host-cmd-box'].hidden, true);
-  assert.equal(byId['host-cmd'].textContent, '');
-  assert.equal(byId['host-share-link'].textContent, '');
-  assert.equal(byId['host-stdin-link'].textContent, '');
-  assert.equal(byId['host-cli-share-cmd'].textContent, '');
-  assert.match(byId['host-remote-cta-hint'].textContent, /used or cancelled/i);
-
-  // Mint #105 and verify Copy click rejects an expired code even if setInterval has not ticked yet.
-  await byId['host-get-cmd'].onclick();
-  assert.equal(byId['host-cmd-box'].hidden, false);
-  copied = '';
-  nowMs += 7 * 86400 * 1000 + 1000;
-  await byId['host-copy'].onclick();
-  assert.equal(copied, '', 'copying an expired setup code must be blocked even before interval ticks');
-  assert.equal(byId['host-remote-cta'].hidden, false);
-  assert.equal(byId['host-cmd-box'].hidden, true);
-  assert.equal(byId['host-key-warn'].hidden, true);
-  assert.match(byId['host-remote-cta-hint'].textContent, /expired/i);
+  assert.equal(byId['host-step1-cmd'].textContent, '~/hogman connect-code --pen demo');
+  assert.equal(byId['host-install-cmd'].textContent, 'curl -fsS https://demo.gate.hogman.network/start | sh -s -- --install-only');
+  assert.equal(byId['host-step2-cmd'].textContent, '~/hogman connect');
+  assert.equal(byId['host-dl-links'].children.length, 5); // 4 unix targets + SHA256SUMS
 
   // Local mode remains unchanged (still requires Name and Target).
   byId['host-name'].value = '';
@@ -964,16 +802,6 @@ test('createHostBuilderSection renders hogman connect with hidden-prompt code (n
   assert.equal(byId['host-copy'].disabled, true);
   section.setMode('remote');
   assert.equal(section.getMode(), 'remote');
-
-  // Mint #106 and verify interval tick expiry also clears command and returns to CTA cleanly.
-  await byId['host-get-cmd'].onclick();
-  assert.equal(byId['host-cmd-box'].hidden, false);
-  nowMs += 7 * 86400 * 1000 + 1000;
-  assert.ok(intervalFn);
-  intervalFn();
-  assert.equal(byId['host-remote-cta'].hidden, false);
-  assert.equal(byId['host-cmd-box'].hidden, true);
-  assert.equal(byId['host-key-warn'].hidden, true);
   section.refresh();
 });
 
@@ -2349,7 +2177,7 @@ test('Connect a Machine portal IA renders Add another device and Connect a machi
       'view-sites', 'view-devices', 'view-members', 'view-activity', 'view-settings',
       'sites', 'directory', 'sites-empty', 'sites-err', 'sites-info',
       'host', 'host-step-fields', 'host-name', 'host-target', 'host-cmd', 'host-private',
-      'host-remote-cta', 'host-cmd-box', 'host-get-cmd', 'host-mode-hint',
+      'host-connect-flow', 'host-cmd-box', 'host-mode-hint',
       'devices-panel', 'devices', 'connect-actions', 'connect-personal-desc', 'connect-machine-desc', 'connect-machine',
       'billing-banner', 'overview-pen-code-badge', 'settings-kv', 'settings-renew-row', 'settings-plan-err',
       'pen-delete', 'herd', 'herd-body', 'herd-form', 'herd-q', 'herd-more', 'herd-err', 'herd-count', 'members', 'solo-owner',
@@ -2394,38 +2222,35 @@ test('Connect a Machine portal IA renders Add another device and Connect a machi
     byId['connect-machine'].onclick();
     assert.equal(loc.hash, '#connect');
     assert.equal(portal.getActiveView(), 'sites');
-    assert.equal(byId['host-remote-cta'].hidden, false);
+    assert.equal(byId['host-connect-flow'].hidden, false);
     assert.equal(byId['host-step-fields'].hidden, true);
     assert.ok(fetched.every(u => !u.startsWith('/api/admin/')));
     portal.destroy();
   }
 
-  // buildConnectCommands unit checks + strict Option A, zero start.sh/start.ps1 --link-stdin connect,
-  // and no-secret-in-argv static guards across all core/portal/ files.
-  const cmds = buildConnectCommands({ host: 'demo.gate.hogman.network' });
-  assert.equal(cmds.unixPortalCmd, '~/hogman connect --no-console');
-  assert.equal(cmds.winPortalCmd, '& "$env:USERPROFILE\\hogman.exe" connect --no-console');
-  assert.equal(cmds.unixCmd, '~/hogman connect');
-  assert.equal(cmds.winCmd, '& "$env:USERPROFILE\\hogman.exe" connect');
-  assert.equal(cmds.unixNoConsoleCmd, '~/hogman connect --no-console');
-  assert.equal(cmds.winNoConsoleCmd, '& "$env:USERPROFILE\\hogman.exe" connect --no-console');
-  assert.equal(cmds.unixInstallCmd, undefined, 'must not emit start.sh --link-stdin connect');
-  assert.equal(cmds.winInstallCmd, undefined, 'must not emit start.ps1 -LinkStdin connect');
-  assert.equal(cmds.installNote, CONNECT_INSTALL_NOTE);
-  for (const val of Object.values(cmds)) {
+  // buildConnectFlow unit checks + strict Option A, zero start.sh/start.ps1 --link-stdin connect,
+  // zero crypto jargon, and no-secret-in-argv static guards across all core/portal/ files.
+  const unixFlow = buildConnectFlow({
+    pen: 'demo',
+    localOS: 'unix',
+    targetOS: 'win',
+    host: 'demo.gate.hogman.network',
+  });
+  assert.equal(unixFlow.step1Cmd, '~/hogman connect-code --pen demo');
+  assert.match(unixFlow.installCmd, /start\.ps1.*-InstallOnly/);
+  assert.equal(unixFlow.step2Cmd, '& "$env:USERPROFILE\\hogman.exe" connect');
+  assert.equal(unixFlow.downloads.ok, true);
+  assert.deepEqual(unixFlow.downloads.items.map(i => i.filename), ['hogman-windows-amd64.exe', 'hogman-windows-arm64.exe']);
+  for (const val of Object.values(unixFlow)) {
     if (typeof val === 'string') {
       assert.doesNotMatch(val, /--allow-node/i);
       assert.doesNotMatch(val, /node-key/i);
       assert.doesNotMatch(val, /\bs=/);
-      assert.doesNotMatch(val, /--link-stdin\s+connect|-LinkStdin\s+['"]?connect|start\.sh|start\.ps1/i);
+      assert.doesNotMatch(val, /genesis_aum_hash|--sas\s+\S/i);
+      assert.doesNotMatch(val, /--link-stdin\s+connect|-LinkStdin\s+['"]?connect/i);
     }
   }
-  assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock connect-code/);
-  assert.match(CONNECT_PENLOCK_NOTE, /genesis_aum_hash/);
-  assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock approve/);
-  assert.match(CONNECT_PENLOCK_NOTE, /~\/hogman lock approve-site/);
-  assert.doesNotMatch(CONNECT_PENLOCK_NOTE, /--sas\s+\S/i);
-  assert.throws(() => buildConnectCommands({ host: 'evil.example;id' }), /invalid host/);
+  assert.throws(() => buildConnectFlow({ host: 'evil.example;id' }), /invalid host/);
 
   const portalRoot = new URL('../../portal/', import.meta.url);
   const walkPortal = dirURL => {
@@ -2528,29 +2353,77 @@ test('renderDirectory renders unlisted entries for owner with Only you badge, CT
   assert.match(note0.textContent, /CT logs/i);
   assert.match(note0.textContent, /Pen Lock controls access/i);
 
+  // Unlisted entry uses "Rename" button (not "Add note"/"Edit note") with "Computer name" placeholder.
+  const rename0 = findButton(unlistedDefault, 'Rename');
+  assert.ok(rename0);
+  assert.equal(findButton(unlistedDefault, 'Add note'), null);
+  assert.equal(findButton(unlistedDefault, 'Edit note'), null);
+  rename0.onclick();
+  const renameForm0 = findByTag(unlistedDefault, 'form');
+  const renameInput0 = findByTag(renameForm0, 'input');
+  assert.equal(renameInput0.placeholder, 'Computer name');
+  renameInput0.value = 'Living room PC';
+  await renameForm0.onsubmit({ preventDefault() {} });
+  assert.deepEqual(apiCalls[0], {
+    method: 'PATCH',
+    path: '/names/k7x9m2p4q8r1',
+    body: { note: 'Living room PC' },
+  });
+
   // Press-twice Remove uses the friendly "Home server" label (not raw random label).
   const rm0 = findButton(unlistedDefault, 'Remove');
   assert.ok(rm0);
   await rm0.onclick();
   assert.equal(rm0.textContent, 'Remove Home server and disconnect its server?');
   await rm0.onclick();
-  assert.deepEqual(apiCalls[0], { method: 'DELETE', path: '/devices/99?only_name=k7x9m2p4q8r1', body: undefined });
+  assert.deepEqual(apiCalls[1], { method: 'DELETE', path: '/devices/99?only_name=k7x9m2p4q8r1', body: undefined });
 
-  // 2. Unlisted entry with custom note keeps custom text strictly in textContent (zero HTML injection).
+  // 2. Unlisted entry with custom note keeps custom text strictly in textContent (zero HTML injection)
+  //    and still labels its edit action "Rename" with "Computer name" placeholder.
   const unlistedNamed = items[1];
   assert.equal(unlistedNamed.className, 'site-unlisted');
   const link1 = findByTag(unlistedNamed, 'a');
   assert.equal(link1.textContent, 'Workshop <img src=x onerror=alert(1)>');
   assert.equal(unlistedNamed.querySelector('.site-unlisted-badge').textContent, 'Only you');
   assert.equal(unlistedNamed.querySelector('.site-unlisted-note').textContent, UNLISTED_HONESTY_COPY);
+  const rename1 = findButton(unlistedNamed, 'Rename');
+  assert.ok(rename1);
+  assert.equal(findButton(unlistedNamed, 'Edit note'), null);
+  rename1.onclick();
+  const renameForm1 = findByTag(unlistedNamed, 'form');
+  assert.equal(findByTag(renameForm1, 'input').placeholder, 'Computer name');
 
-  // 3. Normal listed site has neither "Only you" badge nor unlisted honesty subtitle.
+  // 3. Normal listed site has neither "Only you" badge nor unlisted honesty subtitle,
+  //    and keeps "Edit note" (not "Rename").
   const listed = items[2];
   assert.equal(listed.className, '');
   assert.equal(listed.querySelector('.site-unlisted-badge'), null);
   assert.equal(listed.querySelector('.site-unlisted-note'), null);
+  assert.ok(findButton(listed, 'Edit note'));
+  assert.equal(findButton(listed, 'Rename'), null);
 
   // Static check: directory.js never touches innerHTML.
   const dirSrc = fs.readFileSync(new URL('../../portal/js/directory.js', import.meta.url), 'utf8');
   assert.doesNotMatch(dirSrc, /\b(innerHTML|outerHTML|insertAdjacentHTML)\b/);
+});
+
+test('buildDirectDownloads produces canonical OS/arch binary links and rejects unsafe hosts', () => {
+  const win = buildDirectDownloads({ loginServer: 'https://demo.gate.example.com', os: 'win' });
+  assert.equal(win.ok, true);
+  assert.equal(win.sumsUrl, 'https://demo.gate.example.com/join/dl/SHA256SUMS');
+  assert.deepEqual(
+    win.items.map(i => i.filename),
+    ['hogman-windows-amd64.exe', 'hogman-windows-arm64.exe'],
+  );
+
+  const unix = buildDirectDownloads({ host: 'demo.gate.example.com', os: 'unix' });
+  assert.equal(unix.ok, true);
+  assert.deepEqual(
+    unix.items.map(i => i.filename),
+    ['hogman-Darwin-arm64', 'hogman-Darwin-x86_64', 'hogman-Linux-x86_64', 'hogman-Linux-aarch64'],
+  );
+
+  assert.equal(buildDirectDownloads({ loginServer: 'http://demo.gate.example.com', os: 'win' }).ok, false);
+  assert.equal(buildDirectDownloads({ loginServer: 'javascript:alert(1)', os: 'win' }).ok, false);
+  assert.equal(buildDirectDownloads({ host: 'bad host/evil', os: 'unix' }).ok, false);
 });

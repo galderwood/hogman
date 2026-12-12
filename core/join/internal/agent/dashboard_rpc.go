@@ -1,0 +1,2452 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/types/key"
+
+	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/penapi"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
+	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
+)
+
+const (
+	maxRemoteMachineRespBytes = 1 << 20 // 1 MiB cap for remote machine console relays
+)
+
+var dashboardShortNameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?){0,3}$`)
+
+// --------------------------------------------------------------- DTO types --
+
+type DashboardPenDTO struct {
+	Zone             string   `json:"zone"`
+	ShortName        string   `json:"short_name"`
+	ProxyAddr        string   `json:"proxy_addr"`
+	LoginServer      string   `json:"login_server"`
+	DownloadBaseURL  string   `json:"download_base_url"`
+	PenLockEnabled   bool     `json:"pen_lock_enabled"`
+	TKAHead          string   `json:"tka_head"`
+	GenesisAUMHash   string   `json:"genesis_aum_hash"`
+	ActiveKeysCount  int      `json:"active_keys_count"`
+	RevocationsCount int      `json:"revocations_count"`
+	LastSyncedAt     string   `json:"last_synced_at"`
+	Warnings         []string `json:"warnings"`
+}
+
+type DashboardMeDTO struct {
+	Handle         string `json:"handle"`
+	MemberUID      string `json:"member_uid"`
+	Role           string `json:"role"`
+	IsAdmin        bool   `json:"is_admin"`
+	IsOwner        bool   `json:"is_owner"`
+	CanSignPenLock bool   `json:"can_sign_penlock"`
+	BillingState   string `json:"billing_state"`
+}
+
+type DashboardPendingApprovalDTO struct {
+	NodeKey             string `json:"node_key"`
+	NodePubKeyHex       string `json:"node_pubkey_hex"`
+	DeviceName          string `json:"device_name"`
+	Kind                string `json:"kind"`
+	Handle              string `json:"handle"`
+	MemberUID           string `json:"member_uid"`
+	KnownMember         bool   `json:"known_member"`
+	SASCode             string `json:"sas_code"`
+	SASWords            string `json:"sas_words"`
+	ConsoleFQDN         string `json:"console_fqdn"`
+	ConsoleShortName    string `json:"console_short_name"`
+	ConsoleSiteSASCode  string `json:"console_site_sas_code"`
+	ConsoleSiteSASWords string `json:"console_site_sas_words"`
+}
+
+type DashboardMachineDTO struct {
+	ConsoleFQDN       string `json:"console_fqdn"`
+	ShortName         string `json:"short_name"`
+	DisplayName       string `json:"display_name"`
+	RawNote           string `json:"raw_note"`
+	DeviceName        string `json:"device_name"`
+	NodeKey           string `json:"node_key"`
+	NodePubKeyHex     string `json:"node_pubkey_hex"`
+	Member            string `json:"member"`
+	Approved          bool   `json:"approved"`
+	NeedsSiteApproval bool   `json:"needs_site_approval"`
+	SiteSASCode       string `json:"site_sas_code"`
+	SiteSASWords      string `json:"site_sas_words"`
+	Online            bool   `json:"online"`
+	LastSeen          string `json:"last_seen"`
+	CanManage         bool   `json:"can_manage"`
+	RemoveDeviceID    *int64 `json:"remove_device_id"`
+}
+
+type DashboardSiteDTO struct {
+	FQDN              string `json:"fqdn"`
+	ShortName         string `json:"short_name"`
+	Member            string `json:"member"`
+	Note              string `json:"note"`
+	Private           bool   `json:"private"`
+	PenOnly           bool   `json:"pen_only"`
+	Online            bool   `json:"online"`
+	LastSeen          string `json:"last_seen"`
+	CanManage         bool   `json:"can_manage"`
+	RemoveDeviceID    *int64 `json:"remove_device_id"`
+	PenLockVerified   bool   `json:"pen_lock_verified"`
+	NeedsSiteApproval bool   `json:"needs_site_approval"`
+	ServerNodeKey     string `json:"server_node_key"`
+	SiteSASCode       string `json:"site_sas_code"`
+	SiteSASWords      string `json:"site_sas_words"`
+}
+
+type DashboardDeviceDTO struct {
+	ID           int64  `json:"id"`
+	Name         string `json:"name"`
+	Kind         string `json:"kind"`
+	Member       string `json:"member"`
+	MemberUID    string `json:"member_uid"`
+	NodeKey      string `json:"node_key"`
+	Approved     bool   `json:"approved"`
+	Online       bool   `json:"online"`
+	LastSeen     string `json:"last_seen"`
+	IsThisDevice bool   `json:"is_this_device"`
+}
+
+type DashboardMemberDTO struct {
+	Handle      string `json:"handle"`
+	UID         string `json:"uid"`
+	Role        string `json:"role"`
+	Status      string `json:"status"`
+	DeviceCount int    `json:"device_count"`
+	IsSelf      bool   `json:"is_self"`
+}
+
+type DashboardOverviewDTO struct {
+	Pen              DashboardPenDTO               `json:"pen"`
+	Me               DashboardMeDTO                `json:"me"`
+	PendingApprovals []DashboardPendingApprovalDTO `json:"pending_approvals"`
+	Machines         []DashboardMachineDTO         `json:"machines"`
+	Sites            []DashboardSiteDTO            `json:"sites"`
+	Devices          []DashboardDeviceDTO          `json:"devices"`
+	Members          []DashboardMemberDTO          `json:"members"`
+}
+
+type DashboardApproveMachineReq struct {
+	NodePubKeyHex          string `json:"node_pubkey_hex"`
+	MemberUID              string `json:"member_uid"`
+	Handle                 string `json:"handle"`
+	Kind                   string `json:"kind"`
+	VerifiedSAS            string `json:"verified_sas"`
+	ConsoleFQDN            string `json:"console_fqdn,omitempty"`
+	ConsoleShortName       string `json:"console_short_name,omitempty"`
+	VerifiedConsoleSiteSAS string `json:"verified_console_site_sas,omitempty"`
+	DisplayName            string `json:"display_name,omitempty"`
+}
+
+type DashboardApproveMachineResp struct {
+	OK              bool     `json:"ok"`
+	DeviceApproved  bool     `json:"device_approved"`
+	ConsoleApproved bool     `json:"console_approved"`
+	Renamed         bool     `json:"renamed"`
+	ConsoleFQDN     string   `json:"console_fqdn"`
+	Warnings        []string `json:"warnings"`
+}
+
+type DashboardApproveSiteReq struct {
+	FQDN            string `json:"fqdn"`
+	ServerTarget    string `json:"server_target"`
+	VerifiedSiteSAS string `json:"verified_site_sas"`
+}
+
+type DashboardApproveSiteResp struct {
+	OK bool `json:"ok"`
+	*PenLockSiteAttestResp
+}
+
+type DashboardRenameSiteReq struct {
+	ShortName string `json:"short_name"`
+	Note      string `json:"note"`
+}
+
+type DashboardRenameSiteResp struct {
+	OK        bool   `json:"ok"`
+	ShortName string `json:"short_name"`
+	Note      string `json:"note"`
+}
+
+type DashboardRemoveSiteReq struct {
+	ShortName      string `json:"short_name"`
+	FQDN           string `json:"fqdn,omitempty"`
+	RemoveDeviceID *int64 `json:"remove_device_id,omitempty"`
+}
+
+type DashboardRemoveSiteResp struct {
+	OK              bool     `json:"ok"`
+	ShortName       string   `json:"short_name"`
+	FQDN            string   `json:"fqdn,omitempty"`
+	UnsharedPenLock bool     `json:"unshared_penlock"`
+	Warnings        []string `json:"warnings"`
+}
+
+type DashboardRemoveDeviceReq struct {
+	DeviceID int64 `json:"device_id"`
+}
+
+type DashboardRemoveDeviceResp struct {
+	OK       bool  `json:"ok"`
+	DeviceID int64 `json:"device_id"`
+}
+
+type DashboardMachineOverviewReq struct {
+	ConsoleFQDN string `json:"console_fqdn"`
+	All         bool   `json:"all,omitempty"`
+}
+
+type DashboardMachineFoldersReq struct {
+	ConsoleFQDN string `json:"console_fqdn"`
+	Path        string `json:"path,omitempty"`
+}
+
+type DashboardMachineShareReq struct {
+	ConsoleFQDN            string `json:"console_fqdn"`
+	Name                   string `json:"name,omitempty"`
+	TargetType             string `json:"target_type,omitempty"`
+	Target                 string `json:"target"`
+	Note                   string `json:"note,omitempty"`
+	Private                bool   `json:"private,omitempty"`
+	Unlisted               bool   `json:"unlisted,omitempty"`
+	PenOnly                bool   `json:"pen_only,omitempty"`
+	IdentityHeaders        bool   `json:"identity_headers,omitempty"`
+	ConfirmDangerousTarget string `json:"confirm_dangerous_target,omitempty"`
+}
+
+type DashboardMachineShareResp struct {
+	OK            bool            `json:"ok"`
+	Share         json.RawMessage `json:"share"`
+	FQDN          string          `json:"fqdn"`
+	URL           string          `json:"url"`
+	Attested      bool            `json:"attested"`
+	AttestWarning string          `json:"attest_warning,omitempty"`
+}
+
+type DashboardMachineStopShareReq struct {
+	ConsoleFQDN string `json:"console_fqdn"`
+	Pen         string `json:"pen,omitempty"`
+	Zone        string `json:"zone,omitempty"`
+	FQDN        string `json:"fqdn"`
+	Name        string `json:"name,omitempty"`
+}
+
+type DashboardMachineStopShareResp struct {
+	OK              bool   `json:"ok"`
+	UnsharedPenLock bool   `json:"unshared_penlock"`
+	Warning         string `json:"warning,omitempty"`
+}
+
+type DashboardRemoteErrorResp struct {
+	Error        string `json:"error"`
+	Code         string `json:"code,omitempty"`
+	ConfirmToken string `json:"confirm_token,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+// -------------------------------------------------- home API wire structs --
+
+type dashboardDeviceAPIResp struct {
+	ID        int64  `json:"id"`
+	MemberID  int64  `json:"member_id"`
+	MemberUID string `json:"member_uid"`
+	Member    string `json:"member"`
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+	NodeKey   string `json:"node_key"`
+	IPv4      string `json:"ipv4"`
+	Online    *bool  `json:"online"`
+	LastSeen  string `json:"last_seen"`
+	RemovedAt *int64 `json:"removed_at"`
+}
+
+type dashboardMemberAPIResp struct {
+	ID     int64  `json:"id"`
+	UID    string `json:"uid"`
+	Handle string `json:"handle"`
+	Role   string `json:"role"`
+	Status string `json:"status"`
+}
+
+type dashboardMeAPIResp struct {
+	Member struct {
+		ID     int64  `json:"id"`
+		UID    string `json:"uid"`
+		Handle string `json:"handle"`
+		Role   string `json:"role"`
+		Status string `json:"status"`
+	} `json:"member"`
+	ThisDevice struct {
+		ID      int64  `json:"id"`
+		Kind    string `json:"kind"`
+		Name    string `json:"name"`
+		NodeKey string `json:"node_key"`
+	} `json:"this_device"`
+	Devices []dashboardDeviceAPIResp `json:"devices"`
+	Zone    string                   `json:"zone"`
+	IsAdmin bool                     `json:"is_admin"`
+	IsOwner bool                     `json:"is_owner"`
+	Network *penapi.NetworkInfo      `json:"network"`
+	Billing *struct {
+		State string `json:"state"`
+	} `json:"billing"`
+}
+
+type dashboardDirectoryEntry struct {
+	Name           string `json:"name"`
+	ShortName      string `json:"short_name"`
+	Member         string `json:"member"`
+	Note           string `json:"note"`
+	Private        bool   `json:"private"`
+	Unlisted       bool   `json:"unlisted"`
+	PenOnly        bool   `json:"pen_only"`
+	Online         *bool  `json:"online"`
+	LastSeen       string `json:"last_seen"`
+	CanManage      bool   `json:"can_manage"`
+	RemoveDeviceID *int64 `json:"remove_device_id"`
+}
+
+// Exact payload shapes expected by core/join/internal/console/server.go
+// (which enforces json.Decoder.DisallowUnknownFields).
+type remoteConsoleShareCreateReq struct {
+	Zone                   string `json:"zone"`
+	Name                   string `json:"name"`
+	Target                 string `json:"target"`
+	Note                   string `json:"note"`
+	Private                bool   `json:"private"`
+	Unlisted               bool   `json:"unlisted"`
+	PenOnly                bool   `json:"pen_only"`
+	IdentityHeaders        bool   `json:"identity_headers"`
+	ConfirmDangerousTarget string `json:"confirm_dangerous_target"`
+}
+
+type remoteConsoleShareStopReq struct {
+	Zone string `json:"zone"`
+	FQDN string `json:"fqdn"`
+	Name string `json:"name,omitempty"`
+}
+
+// --------------------------------------------------------- shared helpers --
+
+func hasPunycodeLabel(name string) bool {
+	for _, lbl := range strings.Split(strings.ToLower(strings.TrimSpace(name)), ".") {
+		if strings.HasPrefix(lbl, "xn--") {
+			return true
+		}
+	}
+	return false
+}
+
+func validateDashboardShortName(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || !dashboardShortNameRE.MatchString(s) {
+		return "", errors.New("valid short_name is required")
+	}
+	if hasPunycodeLabel(s) {
+		return "", errors.New("punycode (xn--) share names are not allowed")
+	}
+	return s, nil
+}
+
+// validateHTTPSPublicURL enforces a strict https:// URL with no userinfo, no
+// opaque component, no raw IP literal, and a valid public DNS hostname.
+func validateHTTPSPublicURL(raw string) (*url.URL, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, false
+	}
+	u, err := url.Parse(s)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.Opaque != "" {
+		return nil, false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || net.ParseIP(host) != nil || !link.ValidPublicDNSName(host) {
+		return nil, false
+	}
+	u.Scheme = "https"
+	if p := u.Port(); p != "" {
+		u.Host = net.JoinHostPort(host, p)
+	} else {
+		u.Host = host
+	}
+	return u, true
+}
+
+func deriveDownloadBaseURL(loginServer string) string {
+	u, ok := validateHTTPSPublicURL(loginServer)
+	if !ok {
+		return ""
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.Path = strings.TrimRight(u.Path, "/") + "/join/dl/"
+	return u.String()
+}
+
+func isMachineConsoleEntry(e dashboardDirectoryEntry) bool {
+	return e.Unlisted && e.PenOnly
+}
+
+func shortNameToFQDN(shortName, zone string) string {
+	s := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(shortName), "."))
+	lz := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zone), "."))
+	if s == "" || lz == "" {
+		return s
+	}
+	if strings.HasSuffix(s, "."+lz) {
+		return s
+	}
+	return s + "." + lz
+}
+
+func directoryEntryShortName(entry dashboardDirectoryEntry, zone string) string {
+	if s := strings.ToLower(strings.TrimSpace(entry.ShortName)); s != "" {
+		return s
+	}
+	normFQDN := normalizeSiteFQDN(entry.Name, zone)
+	lz := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zone), "."))
+	if lz != "" && strings.HasSuffix(normFQDN, "."+lz) {
+		return strings.TrimSuffix(normFQDN, "."+lz)
+	}
+	return normFQDN
+}
+
+func nodeKeyStringFromRaw32(raw32 [penlock.PubKeySize]byte) string {
+	hexStr := hex.EncodeToString(raw32[:])
+	if np, _, ok := parseNodeKeyCandidate(hexStr); ok {
+		return np.String()
+	}
+	return "nodekey:" + hexStr
+}
+
+func isTransientTransportEOF(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *penapi.HomeAPIError
+	if errors.As(err, &apiErr) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "EOF") || strings.Contains(strings.ToLower(msg), "connection reset")
+}
+
+// homeAPIGetWithRetry performs an idempotent GET against the pen home API and
+// retries once after clearing idle pooled connections when a transient
+// transport EOF or connection reset occurs.
+func homeAPIGetWithRetry(ctx context.Context, hc *http.Client, zone, path string, out any) (int, error) {
+	code, err := penapi.HomeAPICtx(ctx, hc, zone, http.MethodGet, path, nil, out)
+	if err == nil || code != 0 || !isTransientTransportEOF(err) || ctx.Err() != nil {
+		return code, err
+	}
+	if hc != nil {
+		hc.CloseIdleConnections()
+	}
+	t := time.NewTimer(150 * time.Millisecond)
+	select {
+	case <-ctx.Done():
+		t.Stop()
+		return code, err
+	case <-t.C:
+	}
+	return penapi.HomeAPICtx(ctx, hc, zone, http.MethodGet, path, nil, out)
+}
+
+func homeAPIErrorStatus(code int, err error) (int, string) {
+	if err == nil {
+		return http.StatusOK, ""
+	}
+	var apiErr *penapi.HomeAPIError
+	if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status <= 599 {
+		return apiErr.Status, apiErr.Error()
+	}
+	if code >= 400 && code <= 599 {
+		return code, err.Error()
+	}
+	return http.StatusBadGateway, err.Error()
+}
+
+func (a *Agent) dashboardLocalDeps() (penlockrt.LocalTKAClient, func(context.Context) (*ipnstate.Status, error), *http.Client, int, error) {
+	node := a.currentNode()
+	if node == nil {
+		return nil, nil, nil, http.StatusServiceUnavailable, errors.New("agent mesh node unavailable")
+	}
+	lc, err := node.LocalClient()
+	if err != nil {
+		return nil, nil, nil, http.StatusServiceUnavailable, fmt.Errorf("agent local client unavailable: %v", err)
+	}
+	hc, err := a.meshHTTPClient()
+	if err != nil {
+		return nil, nil, nil, http.StatusInternalServerError, fmt.Errorf("mesh HTTP client unavailable: %v", err)
+	}
+	return lc, lc.Status, hc, http.StatusOK, nil
+}
+
+// resolveActiveSiteBinding inspects local PinState (read-only) for an active,
+// non-tombstoned, non-revoked SiteAttestation for fqdn.
+func resolveActiveSiteBinding(
+	pin *penlockrt.PinState,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	fqdn string,
+	nowUnix int64,
+) (verify.SiteResolution, bool) {
+	if pin == nil || fqdn == "" {
+		return verify.SiteResolution{}, false
+	}
+	candidates := penlockrt.CollectSiteCandidates(pin, fqdn)
+	if len(candidates) == 0 {
+		return verify.SiteResolution{}, false
+	}
+	res, err := verify.ResolveSite(snap, rev, fqdn, candidates, pin.MinObservedSiteSeq[fqdn], nowUnix, pin.OwnerWatermarkUnix)
+	var zero [penlock.PubKeySize]byte
+	if err != nil || res.IsTombstone || res.NodePubKey == zero {
+		return verify.SiteResolution{}, false
+	}
+	return res, true
+}
+
+// buildVerifiedLocalMaps extracts cryptographically verified, non-expired,
+// non-revoked DeviceAttestations and SiteAttestations from local PinState.
+func buildVerifiedLocalMaps(
+	pin *penlockrt.PinState,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	extraFQDNs []string,
+	nowUnix int64,
+) (map[string]verify.VerifiedDevice, map[string][penlock.PubKeySize]byte) {
+	verifiedDevices := make(map[string]verify.VerifiedDevice)
+	verifiedSites := make(map[string][penlock.PubKeySize]byte)
+	if pin == nil {
+		return verifiedDevices, verifiedSites
+	}
+
+	// Verify member-delegated device attestations first, then direct Owner
+	// attestations so direct always takes precedence.
+	for _, prefix := range []string{"member:", "direct:"} {
+		for k, b64 := range pin.DeviceAttestations {
+			if !strings.HasPrefix(k, prefix) {
+				continue
+			}
+			hexStr := strings.ToLower(strings.TrimPrefix(k, prefix))
+			rawKey, err := hex.DecodeString(hexStr)
+			if err != nil || len(rawKey) != penlock.PubKeySize {
+				continue
+			}
+			var pub32 [penlock.PubKeySize]byte
+			copy(pub32[:], rawKey)
+			rawAtt, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil {
+				continue
+			}
+			vd, err := verify.VerifyDeviceAttestation(snap, rev, rawAtt, pub32, nowUnix, pin.OwnerWatermarkUnix)
+			if err != nil {
+				continue
+			}
+			verifiedDevices[hexStr] = vd
+		}
+	}
+
+	fqdnSet := make(map[string]struct{}, len(pin.SiteAttestations)+len(extraFQDNs))
+	for k := range pin.SiteAttestations {
+		switch {
+		case strings.HasPrefix(k, "direct:"):
+			fqdnSet[strings.TrimPrefix(k, "direct:")] = struct{}{}
+		case strings.HasPrefix(k, "member:"):
+			fqdnSet[strings.TrimPrefix(k, "member:")] = struct{}{}
+		}
+	}
+	for _, rawFQDN := range extraFQDNs {
+		if f := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawFQDN), ".")); f != "" {
+			fqdnSet[f] = struct{}{}
+		}
+	}
+	for fqdn := range fqdnSet {
+		if res, ok := resolveActiveSiteBinding(pin, snap, rev, fqdn, nowUnix); ok {
+			verifiedSites[fqdn] = res.NodePubKey
+		}
+	}
+	return verifiedDevices, verifiedSites
+}
+
+// ----------------------------------------- 1. GET /pen-lock/dashboard/overview
+
+func (a *Agent) rpcDashboardOverview(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	lc, statusFn, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, err := a.executeDashboardOverview(ctx, lc, statusFn, hc)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardOverview(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+) (*DashboardOverviewDTO, int, error) {
+	if a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
+		return nil, http.StatusInternalServerError, errors.New("agent config missing zone")
+	}
+	if hc == nil {
+		return nil, http.StatusInternalServerError, errors.New("mesh HTTP client unavailable")
+	}
+
+	var meResp dashboardMeAPIResp
+	if code, err := homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/me", &meResp); err != nil {
+		st, msg := homeAPIErrorStatus(code, err)
+		return nil, st, fmt.Errorf("fetch /api/me: %s", msg)
+	}
+
+	nowUnix := a.now().Unix()
+	var (
+		tkaSt *ipnstate.TailnetLockStatus
+		st    *ipnstate.Status
+	)
+	if lc != nil {
+		tkaSt, _ = lc.TailnetLockStatus(ctx)
+	}
+	if statusFn != nil {
+		st, _ = statusFn(ctx)
+	}
+
+	var (
+		pin     *penlockrt.PinState
+		snap    verify.AuthoritySnapshot
+		rev     verify.RevocationState
+		hasSnap bool
+	)
+	if a.PenLockMgr != nil && a.PenLockMgr.IsLocked() {
+		if p, s, r, serr := a.PenLockMgr.Snapshots(); serr == nil {
+			pin = p
+			snap = s
+			rev = r
+			hasSnap = true
+		}
+	}
+
+	// Determine local Owner signing authority strictly from local TKA active key.
+	localIsOwner := false
+	if _, edPriv, keyID, kerr := a.localOwnerKey(); kerr == nil {
+		clear(edPriv)
+		if hasSnap {
+			if _, active := snap.ActiveKeyIDs[keyID]; active && !snap.PermanentlyRemovedKeyIDs[keyID] {
+				localIsOwner = true
+			}
+		}
+	}
+
+	meRole := strings.ToLower(strings.TrimSpace(meResp.Member.Role))
+	isOwner := localIsOwner || meResp.IsOwner || meRole == penlock.RoleOwner
+	if meRole == "" && isOwner {
+		meRole = penlock.RoleOwner
+	}
+	isAdmin := meResp.IsAdmin || isOwner || meRole == penlock.RoleAdmin || meRole == penlock.RoleOwner
+
+	// Parallelize independent control API reads after /api/me completes (SF-5).
+	var (
+		rawDirEntries []dashboardDirectoryEntry
+		dirErr        error
+		adminDevs     []dashboardDeviceAPIResp
+		hasAdminDevs  bool
+		adminMembers  []dashboardMemberAPIResp
+		wg            sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, dirErr = homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/directory", &rawDirEntries)
+	}()
+	if isAdmin {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, err := homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/admin/devices", &adminDevs); err == nil {
+				hasAdminDevs = true
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/admin/members", &adminMembers)
+		}()
+	}
+	wg.Wait()
+
+	warnings := make([]string, 0)
+	if dirErr != nil {
+		warnings = append(warnings, fmt.Sprintf("Could not load directory: %v", dirErr))
+	}
+
+	// Filter directory entries strictly to valid FQDNs inside a.Cfg.Zone
+	// (blocks home.<zone>, cross-zone FQDNs, external URLs, paths, reserved labels).
+	dirEntries := make([]dashboardDirectoryEntry, 0, len(rawDirEntries))
+	for _, e := range rawDirEntries {
+		rawName := strings.TrimSpace(e.Name)
+		if rawName == "" || strings.ContainsAny(rawName, " \t\r\n/:@?#*\\") {
+			continue
+		}
+		fqdn := normalizeSiteFQDN(rawName, a.Cfg.Zone)
+		if err := penlock.ValidateSiteFQDNForOwner(fqdn, a.Cfg.Zone); err != nil {
+			continue
+		}
+		dirEntries = append(dirEntries, e)
+	}
+
+	// Never overwrite a locally pinned a.Cfg.LoginServer with untrusted control output.
+	// Only fall back to meResp.Network.LoginServer when a.Cfg.LoginServer is empty
+	// AND it passes strict https:// public-DNS validation.
+	loginServer := strings.TrimSpace(a.Cfg.LoginServer)
+	if loginServer == "" && meResp.Network != nil {
+		if u, ok := validateHTTPSPublicURL(meResp.Network.LoginServer); ok {
+			loginServer = u.String()
+		}
+	}
+
+	penDTO := DashboardPenDTO{
+		Zone:            a.Cfg.Zone,
+		ShortName:       link.ShortPenLabel(a.Cfg.Zone),
+		ProxyAddr:       a.Cfg.ProxyAddr,
+		LoginServer:     loginServer,
+		DownloadBaseURL: deriveDownloadBaseURL(loginServer),
+		PenLockEnabled:  hasSnap || (tkaSt != nil && tkaSt.Enabled),
+		Warnings:        warnings,
+	}
+	if tkaSt != nil {
+		if tkaSt.Head != nil {
+			h := *tkaSt.Head
+			penDTO.TKAHead = hex.EncodeToString(h[:])
+		}
+		penDTO.ActiveKeysCount = len(tkaSt.TrustedKeys)
+	}
+	if a.PenLockMgr != nil && a.PenLockMgr.IsLocked() {
+		pinSnap := a.PenLockMgr.PinStateSnapshot()
+		penDTO.PenLockEnabled = true
+		penDTO.GenesisAUMHash = pinSnap.GenesisAUMHash
+		if pinSnap.HeadAUMHash != "" {
+			penDTO.TKAHead = pinSnap.HeadAUMHash
+		}
+		if hasSnap {
+			penDTO.ActiveKeysCount = len(snap.ActiveKeyIDs)
+		}
+		penDTO.RevocationsCount = len(pinSnap.RevocationEntries)
+		if pinSnap.LastSyncedUnix > 0 {
+			penDTO.LastSyncedAt = time.Unix(pinSnap.LastSyncedUnix, 0).UTC().Format(time.RFC3339)
+		}
+		warns := a.PenLockMgr.Warnings(nowUnix)
+		if warns.StaleWarning {
+			penDTO.Warnings = append(penDTO.Warnings, "Pen Lock state has not synced in over 24 hours")
+		}
+		if warns.RevLogGap {
+			penDTO.Warnings = append(penDTO.Warnings, "Revocation log gap detected; peers may be blocked until synced")
+		}
+		if warns.EquivocationDetected {
+			penDTO.Warnings = append(penDTO.Warnings, "Signer equivocation detected in RevocationLog")
+		}
+		if warns.Reconciling {
+			penDTO.Warnings = append(penDTO.Warnings, "Pen Lock state reconciling")
+		}
+		for _, exp := range warns.ExpiringSoonWarnings {
+			if exp.Expired {
+				penDTO.Warnings = append(penDTO.Warnings, fmt.Sprintf("%s %s expired", exp.Kind, exp.Subject))
+			} else {
+				penDTO.Warnings = append(penDTO.Warnings, fmt.Sprintf("%s %s expires soon", exp.Kind, exp.Subject))
+			}
+		}
+		if v := a.PenLockMgr.LockPinViolation(); v != nil {
+			penDTO.Warnings = append(penDTO.Warnings, v.Error())
+		}
+	}
+
+	// Resolve self identity and node key.
+	var (
+		selfNP    key.NodePublic
+		selfRaw32 [penlock.PubKeySize]byte
+		selfHex   string
+		zero32    [penlock.PubKeySize]byte
+	)
+	if st != nil && st.Self != nil && !st.Self.PublicKey.IsZero() {
+		selfNP = st.Self.PublicKey
+		selfRaw32 = penlock.NodePublicBytes(selfNP)
+		selfHex = hex.EncodeToString(selfRaw32[:])
+	}
+
+	meHandle := strings.ToLower(strings.TrimSpace(meResp.Member.Handle))
+	meUID := strings.TrimSpace(meResp.Member.UID)
+	if meUID == "" || meHandle == "" {
+		localUID, localH := a.resolveLocalSelfMemberIdentity(ctx, pin, statusFn)
+		if meUID == "" {
+			meUID = localUID
+		}
+		if meHandle == "" {
+			meHandle = strings.ToLower(strings.TrimSpace(localH))
+		}
+	}
+	if meUID == "" && meHandle != "" {
+		for _, m := range adminMembers {
+			if strings.EqualFold(m.Handle, meHandle) && strings.TrimSpace(m.UID) != "" {
+				if _, cerr := crossCheckMemberIdentityAgainstLocalPin(pin, m.UID, meHandle); cerr == nil {
+					meUID = strings.TrimSpace(m.UID)
+				}
+				break
+			}
+		}
+	}
+	billingState := ""
+	if meResp.Billing != nil {
+		billingState = meResp.Billing.State
+	}
+	meDTO := DashboardMeDTO{
+		Handle:         meHandle,
+		MemberUID:      meUID,
+		Role:           meRole,
+		IsAdmin:        isAdmin,
+		IsOwner:        isOwner,
+		CanSignPenLock: localIsOwner,
+		BillingState:   billingState,
+	}
+
+	// Build verified local maps from PinState + AuthoritySnapshot + RevocationState.
+	dirFQDNs := make([]string, 0, len(dirEntries))
+	for _, e := range dirEntries {
+		dirFQDNs = append(dirFQDNs, normalizeSiteFQDN(e.Name, a.Cfg.Zone))
+	}
+	verifiedDevicesByPubHex, verifiedSiteServerPubHex := buildVerifiedLocalMaps(pin, snap, rev, dirFQDNs, nowUnix)
+
+	// Index live peers and admin records for fast, deterministic enrichment.
+	livePeerByHex := make(map[string]*ipnstate.PeerStatus)
+	livePeerByShortName := make(map[string]*ipnstate.PeerStatus)
+	if st != nil {
+		for _, p := range st.Peer {
+			if p == nil || p.PublicKey.IsZero() {
+				continue
+			}
+			r32 := penlock.NodePublicBytes(p.PublicKey)
+			pHex := hex.EncodeToString(r32[:])
+			livePeerByHex[pHex] = p
+			if sn := stripNodesSuffix(p.HostName, a.Cfg.Zone); sn != "" {
+				livePeerByShortName[sn] = p
+			}
+		}
+	}
+
+	adminDevByID := make(map[int64]*dashboardDeviceAPIResp, len(adminDevs))
+	adminDevByHex := make(map[string]*dashboardDeviceAPIResp, len(adminDevs))
+	adminDevByShortName := make(map[string]*dashboardDeviceAPIResp, len(adminDevs))
+	for i := range adminDevs {
+		d := &adminDevs[i]
+		if d.RemovedAt != nil {
+			continue
+		}
+		if d.ID > 0 {
+			adminDevByID[d.ID] = d
+		}
+		if _, r32, ok := parseNodeKeyCandidate(d.NodeKey); ok {
+			adminDevByHex[hex.EncodeToString(r32[:])] = d
+		}
+		if sn := stripNodesSuffix(d.Name, a.Cfg.Zone); sn != "" {
+			if _, exists := adminDevByShortName[sn]; !exists {
+				adminDevByShortName[sn] = d
+			}
+		}
+	}
+
+	memberUIDByHandle := make(map[string]string, len(adminMembers))
+	memberHandleByUID := make(map[string]string, len(adminMembers))
+	for _, m := range adminMembers {
+		h := strings.ToLower(strings.TrimSpace(m.Handle))
+		uid := strings.TrimSpace(m.UID)
+		if h != "" && uid != "" {
+			memberUIDByHandle[h] = uid
+			memberHandleByUID[uid] = h
+		}
+	}
+
+	// Resolve a dashboardDeviceAPIResp's node public key when possible (direct
+	// node_key first, then fallback to live peer or verified attestation label).
+	resolveDevicePubKey := func(d *dashboardDeviceAPIResp) (key.NodePublic, [penlock.PubKeySize]byte, string, bool) {
+		if d == nil {
+			return key.NodePublic{}, zero32, "", false
+		}
+		if np, r32, ok := parseNodeKeyCandidate(d.NodeKey); ok {
+			return np, r32, hex.EncodeToString(r32[:]), true
+		}
+		sn := stripNodesSuffix(d.Name, a.Cfg.Zone)
+		if sn != "" {
+			if p, ok := livePeerByShortName[sn]; ok && !p.PublicKey.IsZero() {
+				r32 := penlock.NodePublicBytes(p.PublicKey)
+				return p.PublicKey, r32, hex.EncodeToString(r32[:]), true
+			}
+			for pubHex, vd := range verifiedDevicesByPubHex {
+				if stripNodesSuffix(vd.Attestation.DeviceLabel, a.Cfg.Zone) == sn &&
+					(d.Member == "" || strings.EqualFold(vd.Attestation.Handle, d.Member)) {
+					if np, r32, ok := parseNodeKeyCandidate(pubHex); ok {
+						return np, r32, pubHex, true
+					}
+				}
+			}
+		}
+		return key.NodePublic{}, zero32, "", false
+	}
+
+	// ---------------------------------------------------- pending_approvals --
+	pendingApprovals := make([]DashboardPendingApprovalDTO, 0)
+	inFilteredPeers := make(map[string]bool)
+	pendingPubHexSet := make(map[string]bool)
+	pendingConsoleFQDNs := make(map[string]bool)
+
+	if hasSnap {
+		type pendingCand struct {
+			np         key.NodePublic
+			raw32      [penlock.PubKeySize]byte
+			pubHex     string
+			deviceName string
+			kind       string
+			handle     string
+			memberUID  string
+			adminDevID int64
+		}
+		candByHex := make(map[string]*pendingCand)
+		addPending := func(np key.NodePublic, raw32 [penlock.PubKeySize]byte, name string, fromFiltered bool) *pendingCand {
+			if raw32 == zero32 || raw32 == selfRaw32 {
+				return nil
+			}
+			if snap.CoreNodePubKey != zero32 && raw32 == snap.CoreNodePubKey {
+				return nil
+			}
+			if rev.IsNodePubKeyRevoked(raw32) {
+				return nil
+			}
+			pubHex := hex.EncodeToString(raw32[:])
+			if fromFiltered {
+				inFilteredPeers[pubHex] = true
+			}
+			_, verified := verifiedDevicesByPubHex[pubHex]
+			if !fromFiltered && verified {
+				return nil
+			}
+			c, exists := candByHex[pubHex]
+			if !exists {
+				c = &pendingCand{
+					np:         np,
+					raw32:      raw32,
+					pubHex:     pubHex,
+					deviceName: stripNodesSuffix(name, a.Cfg.Zone),
+					kind:       penlock.KindPersonal,
+				}
+				candByHex[pubHex] = c
+			} else if c.deviceName == "" && name != "" {
+				c.deviceName = stripNodesSuffix(name, a.Cfg.Zone)
+			}
+			return c
+		}
+
+		if tkaSt != nil {
+			for _, fp := range tkaSt.FilteredPeers {
+				if fp.NodeKey.IsZero() {
+					continue
+				}
+				r32 := penlock.NodePublicBytes(fp.NodeKey)
+				addPending(fp.NodeKey, r32, fp.Name, true)
+			}
+		}
+
+		for i := range adminDevs {
+			d := &adminDevs[i]
+			if d.RemovedAt != nil {
+				continue
+			}
+			np, r32, _, ok := resolveDevicePubKey(d)
+			if !ok {
+				continue
+			}
+			if c := addPending(np, r32, d.Name, false); c != nil {
+				c.adminDevID = d.ID
+				if h := strings.ToLower(strings.TrimSpace(d.Member)); h != "" {
+					c.handle = h
+				}
+				if uid := strings.TrimSpace(d.MemberUID); uid != "" {
+					c.memberUID = uid
+				}
+				if d.Kind == penlock.KindServer || d.Kind == penlock.KindPersonal {
+					c.kind = d.Kind
+				}
+				if dn := stripNodesSuffix(d.Name, a.Cfg.Zone); dn != "" {
+					c.deviceName = dn
+				}
+			}
+		}
+
+		// Enrich every pending candidate from adminDevs, live peers, and adminMembers.
+		cands := make([]*pendingCand, 0, len(candByHex))
+		for _, c := range candByHex {
+			ad := adminDevByHex[c.pubHex]
+			if ad == nil && c.deviceName != "" {
+				ad = adminDevByShortName[c.deviceName]
+			}
+			if ad != nil {
+				if c.adminDevID == 0 {
+					c.adminDevID = ad.ID
+				}
+				if h := strings.ToLower(strings.TrimSpace(ad.Member)); h != "" {
+					c.handle = h
+				}
+				if uid := strings.TrimSpace(ad.MemberUID); uid != "" {
+					c.memberUID = uid
+				}
+				if ad.Kind == penlock.KindServer || ad.Kind == penlock.KindPersonal {
+					c.kind = ad.Kind
+				}
+				if dn := stripNodesSuffix(ad.Name, a.Cfg.Zone); dn != "" {
+					c.deviceName = dn
+				}
+			}
+			if p, ok := livePeerByHex[c.pubHex]; ok && p.Tags != nil {
+				for _, tag := range p.Tags.All() {
+					if tag == "tag:server" {
+						c.kind = penlock.KindServer
+						break
+					}
+				}
+			}
+			if c.memberUID == "" && c.handle != "" {
+				if uid, ok := memberUIDByHandle[c.handle]; ok {
+					c.memberUID = uid
+				} else if c.handle == meHandle && meUID != "" {
+					c.memberUID = meUID
+				}
+			}
+			if c.handle == "" && c.memberUID != "" {
+				if h, ok := memberHandleByUID[c.memberUID]; ok {
+					c.handle = h
+				} else if c.memberUID == meUID && meHandle != "" {
+					c.handle = meHandle
+				}
+			}
+			cands = append(cands, c)
+		}
+
+		// Deterministic order: servers first, then device_name, then pubkey hex.
+		slices.SortFunc(cands, func(x, y *pendingCand) int {
+			if (x.kind == penlock.KindServer) != (y.kind == penlock.KindServer) {
+				if x.kind == penlock.KindServer {
+					return -1
+				}
+				return 1
+			}
+			if x.deviceName != y.deviceName {
+				return strings.Compare(x.deviceName, y.deviceName)
+			}
+			return strings.Compare(x.pubHex, y.pubHex)
+		})
+
+		// Collect unapproved machine-console entries (Unlisted && PenOnly) for pairing.
+		type unlistedRef struct {
+			fqdn      string
+			shortName string
+			entry     dashboardDirectoryEntry
+			paired    bool
+		}
+		var unapprovedConsoles []*unlistedRef
+		for _, e := range dirEntries {
+			if !isMachineConsoleEntry(e) {
+				continue
+			}
+			fqdn := normalizeSiteFQDN(e.Name, a.Cfg.Zone)
+			if _, ok := verifiedSiteServerPubHex[fqdn]; ok {
+				continue
+			}
+			unapprovedConsoles = append(unapprovedConsoles, &unlistedRef{
+				fqdn:      fqdn,
+				shortName: directoryEntryShortName(e, a.Cfg.Zone),
+				entry:     e,
+			})
+		}
+
+		type pendingBuilt struct {
+			cand *pendingCand
+			dto  DashboardPendingApprovalDTO
+		}
+		built := make([]pendingBuilt, 0, len(cands))
+		for _, c := range cands {
+			knownMember, cerr := crossCheckMemberIdentityAgainstLocalPin(pin, c.memberUID, c.handle)
+			if cerr != nil {
+				penDTO.Warnings = append(penDTO.Warnings, fmt.Sprintf("Blocked pending device %s due to identity conflict: %v", c.pubHex[:12], cerr))
+				continue
+			}
+			devSAS, sasErr := penlock.ComputeDeviceSAS(a.Cfg.Zone, snap.TKAStateID, c.raw32, c.kind)
+			if sasErr != nil {
+				continue
+			}
+			dto := DashboardPendingApprovalDTO{
+				NodeKey:       nodeKeyStringFromRaw32(c.raw32),
+				NodePubKeyHex: c.pubHex,
+				DeviceName:    c.deviceName,
+				Kind:          c.kind,
+				Handle:        c.handle,
+				MemberUID:     c.memberUID,
+				KnownMember:   knownMember,
+				SASCode:       devSAS.Numeric,
+				SASWords:      devSAS.WordsString(),
+			}
+			// Pass 1: exact RemoveDeviceID -> adminDev.ID pairing for servers.
+			if c.kind == penlock.KindServer && c.adminDevID > 0 {
+				for _, u := range unapprovedConsoles {
+					if u.paired || u.entry.RemoveDeviceID == nil || *u.entry.RemoveDeviceID != c.adminDevID {
+						continue
+					}
+					if siteSAS, err := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, c.raw32, u.fqdn); err == nil {
+						dto.ConsoleFQDN = u.fqdn
+						dto.ConsoleShortName = u.shortName
+						dto.ConsoleSiteSASCode = siteSAS.Numeric
+						dto.ConsoleSiteSASWords = siteSAS.WordsString()
+						u.paired = true
+						pendingConsoleFQDNs[u.fqdn] = true
+						break
+					}
+				}
+			}
+			pendingPubHexSet[c.pubHex] = true
+			built = append(built, pendingBuilt{cand: c, dto: dto})
+		}
+
+		// Pass 2: if a member has exactly 1 unmatched pending server AND exactly 1
+		// unmatched unapproved console entry (excluding consoles already owned by
+		// an approved server), pair them unambiguously.
+		unmatchedPendingByMember := make(map[string][]int)
+		for i := range built {
+			if built[i].dto.Kind == penlock.KindServer && built[i].dto.ConsoleFQDN == "" && built[i].dto.Handle != "" {
+				unmatchedPendingByMember[built[i].dto.Handle] = append(unmatchedPendingByMember[built[i].dto.Handle], i)
+			}
+		}
+		unmatchedConsolesByMember := make(map[string][]*unlistedRef)
+		for _, u := range unapprovedConsoles {
+			if u.paired {
+				continue
+			}
+			if u.entry.RemoveDeviceID != nil {
+				if ad, exists := adminDevByID[*u.entry.RemoveDeviceID]; exists {
+					if _, _, h, hasKey := resolveDevicePubKey(ad); hasKey {
+						if _, isVer := verifiedDevicesByPubHex[h]; isVer && !inFilteredPeers[h] {
+							continue
+						}
+					}
+				}
+			}
+			m := strings.ToLower(strings.TrimSpace(u.entry.Member))
+			if m != "" {
+				unmatchedConsolesByMember[m] = append(unmatchedConsolesByMember[m], u)
+			}
+		}
+		for member, idxs := range unmatchedPendingByMember {
+			if len(idxs) != 1 {
+				continue
+			}
+			uList := unmatchedConsolesByMember[member]
+			if len(uList) != 1 {
+				continue
+			}
+			idx := idxs[0]
+			u := uList[0]
+			if siteSAS, err := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, built[idx].cand.raw32, u.fqdn); err == nil {
+				built[idx].dto.ConsoleFQDN = u.fqdn
+				built[idx].dto.ConsoleShortName = u.shortName
+				built[idx].dto.ConsoleSiteSASCode = siteSAS.Numeric
+				built[idx].dto.ConsoleSiteSASWords = siteSAS.WordsString()
+				u.paired = true
+				pendingConsoleFQDNs[u.fqdn] = true
+			}
+		}
+
+		for _, b := range built {
+			pendingApprovals = append(pendingApprovals, b.dto)
+		}
+	}
+
+	// Helper: find an approved server (in verifiedDevicesByPubHex with kind == "server"
+	// and not in FilteredPeers) for a directory entry.
+	findApprovedServerForEntry := func(entry dashboardDirectoryEntry, allowSoleMemberFallback bool) (pub32 [penlock.PubKeySize]byte, pubHex string, devName string, ok bool) {
+		if entry.RemoveDeviceID != nil {
+			if ad, exists := adminDevByID[*entry.RemoveDeviceID]; exists {
+				if _, r32, h, hasKey := resolveDevicePubKey(ad); hasKey {
+					if vd, isVer := verifiedDevicesByPubHex[h]; isVer && vd.Attestation.Kind == penlock.KindServer && !inFilteredPeers[h] {
+						name := stripNodesSuffix(ad.Name, a.Cfg.Zone)
+						if name == "" {
+							name = vd.Attestation.DeviceLabel
+						}
+						return r32, h, name, true
+					}
+					return zero32, "", "", false
+				}
+			}
+		}
+		if !allowSoleMemberFallback {
+			return zero32, "", "", false
+		}
+		entryMember := strings.ToLower(strings.TrimSpace(entry.Member))
+		wantUID := ""
+		if entryMember != "" && entryMember == meHandle && meUID != "" {
+			wantUID = meUID
+		} else if uid, exists := memberUIDByHandle[entryMember]; exists {
+			wantUID = uid
+		}
+		var (
+			matchHex string
+			matchVD  verify.VerifiedDevice
+			count    int
+		)
+		for h, vd := range verifiedDevicesByPubHex {
+			if vd.Attestation.Kind != penlock.KindServer || inFilteredPeers[h] {
+				continue
+			}
+			matched := false
+			if wantUID != "" {
+				matched = vd.Attestation.MemberID == wantUID
+			} else if entryMember != "" {
+				matched = strings.EqualFold(vd.Attestation.Handle, entryMember)
+			}
+			if matched {
+				count++
+				matchHex = h
+				matchVD = vd
+			}
+		}
+		if count == 1 {
+			if _, r32, parsed := parseNodeKeyCandidate(matchHex); parsed {
+				name := matchVD.Attestation.DeviceLabel
+				if ad, exists := adminDevByHex[matchHex]; exists {
+					if dn := stripNodesSuffix(ad.Name, a.Cfg.Zone); dn != "" {
+						name = dn
+					}
+				}
+				return r32, matchHex, name, true
+			}
+		}
+		return zero32, "", "", false
+	}
+
+	// -------------------------------------------------- machines & sites --
+	machines := make([]DashboardMachineDTO, 0)
+	sites := make([]DashboardSiteDTO, 0)
+
+	for _, entry := range dirEntries {
+		fqdn := normalizeSiteFQDN(entry.Name, a.Cfg.Zone)
+		shortName := directoryEntryShortName(entry, a.Cfg.Zone)
+		online := false
+		if entry.Online != nil {
+			online = *entry.Online
+		}
+
+		if isMachineConsoleEntry(entry) {
+			// Machine console card (Unlisted && PenOnly).
+			var (
+				approved          bool
+				needsSiteApproval bool
+				nodeKey           string
+				nodePubHex        string
+				deviceName        string
+				siteSASCode       string
+				siteSASWords      string
+			)
+			if !hasSnap {
+				approved = true
+				if entry.RemoveDeviceID != nil {
+					if ad, exists := adminDevByID[*entry.RemoveDeviceID]; exists {
+						deviceName = stripNodesSuffix(ad.Name, a.Cfg.Zone)
+						if np, _, h, hasKey := resolveDevicePubKey(ad); hasKey {
+							nodeKey = np.String()
+							nodePubHex = h
+							if entry.Online == nil {
+								if p, ok := livePeerByHex[h]; ok {
+									online = p.Online
+								}
+							}
+						}
+					}
+				}
+			} else if serverPub, attested := verifiedSiteServerPubHex[fqdn]; attested {
+				approved = true
+				nodePubHex = hex.EncodeToString(serverPub[:])
+				nodeKey = nodeKeyStringFromRaw32(serverPub)
+				if ad, exists := adminDevByHex[nodePubHex]; exists {
+					deviceName = stripNodesSuffix(ad.Name, a.Cfg.Zone)
+				}
+				if deviceName == "" && entry.RemoveDeviceID != nil {
+					if ad, exists := adminDevByID[*entry.RemoveDeviceID]; exists {
+						deviceName = stripNodesSuffix(ad.Name, a.Cfg.Zone)
+					}
+				}
+				if deviceName == "" {
+					if vd, ok := verifiedDevicesByPubHex[nodePubHex]; ok {
+						deviceName = vd.Attestation.DeviceLabel
+					}
+				}
+				if deviceName == "" {
+					if p, ok := livePeerByHex[nodePubHex]; ok {
+						deviceName = stripNodesSuffix(p.HostName, a.Cfg.Zone)
+					}
+				}
+				if entry.Online == nil {
+					if p, ok := livePeerByHex[nodePubHex]; ok {
+						online = p.Online
+					}
+				}
+			} else {
+				// Not attested in PinState: omit while its server is still pending approval;
+				// include with needs_site_approval=true once its server device IS approved.
+				if pendingConsoleFQDNs[fqdn] {
+					continue
+				}
+				srvPub, srvHex, srvName, found := findApprovedServerForEntry(entry, entry.CanManage && (entry.RemoveDeviceID == nil || !hasAdminDevs))
+				if !found || pendingPubHexSet[srvHex] {
+					continue
+				}
+				approved = false
+				needsSiteApproval = true
+				nodePubHex = srvHex
+				nodeKey = nodeKeyStringFromRaw32(srvPub)
+				deviceName = srvName
+				if siteSAS, err := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, srvPub, fqdn); err == nil {
+					siteSASCode = siteSAS.Numeric
+					siteSASWords = siteSAS.WordsString()
+				}
+				if entry.Online == nil {
+					if p, ok := livePeerByHex[srvHex]; ok {
+						online = p.Online
+					}
+				}
+			}
+
+			displayName := strings.TrimSpace(entry.Note)
+			if displayName == "" || displayName == "Machine console" {
+				if deviceName != "" {
+					displayName = deviceName
+				} else {
+					displayName = "Connected computer"
+				}
+			}
+
+			machines = append(machines, DashboardMachineDTO{
+				ConsoleFQDN:       fqdn,
+				ShortName:         shortName,
+				DisplayName:       displayName,
+				RawNote:           entry.Note,
+				DeviceName:        deviceName,
+				NodeKey:           nodeKey,
+				NodePubKeyHex:     nodePubHex,
+				Member:            entry.Member,
+				Approved:          approved,
+				NeedsSiteApproval: needsSiteApproval,
+				SiteSASCode:       siteSASCode,
+				SiteSASWords:      siteSASWords,
+				Online:            online,
+				LastSeen:          entry.LastSeen,
+				CanManage:         entry.CanManage,
+				RemoveDeviceID:    entry.RemoveDeviceID,
+			})
+			continue
+		}
+
+		// Listed or ordinary unlisted private site card.
+		siteDTO := DashboardSiteDTO{
+			FQDN:           fqdn,
+			ShortName:      shortName,
+			Member:         entry.Member,
+			Note:           entry.Note,
+			Private:        entry.Private,
+			PenOnly:        entry.PenOnly,
+			Online:         online,
+			LastSeen:       entry.LastSeen,
+			CanManage:      entry.CanManage,
+			RemoveDeviceID: entry.RemoveDeviceID,
+		}
+		if hasSnap {
+			if serverPub, verified := verifiedSiteServerPubHex[fqdn]; verified {
+				siteDTO.PenLockVerified = true
+				siteDTO.ServerNodeKey = nodeKeyStringFromRaw32(serverPub)
+			} else if entry.CanManage {
+				if srvPub, _, _, found := findApprovedServerForEntry(entry, true); found {
+					siteDTO.NeedsSiteApproval = true
+					siteDTO.ServerNodeKey = nodeKeyStringFromRaw32(srvPub)
+					if siteSAS, err := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, srvPub, fqdn); err == nil {
+						siteDTO.SiteSASCode = siteSAS.Numeric
+						siteDTO.SiteSASWords = siteSAS.WordsString()
+					}
+				}
+			}
+		}
+		sites = append(sites, siteDTO)
+	}
+
+	// ------------------------------------------------------------ devices --
+	devices := make([]DashboardDeviceDTO, 0)
+	devSource := meResp.Devices
+	if isAdmin && hasAdminDevs {
+		devSource = adminDevs
+	}
+	for i := range devSource {
+		d := &devSource[i]
+		if d.RemovedAt != nil || !strings.EqualFold(strings.TrimSpace(d.Kind), penlock.KindPersonal) {
+			continue
+		}
+		np, r32, pubHex, hasKey := resolveDevicePubKey(d)
+		isThis := (meResp.ThisDevice.ID > 0 && d.ID == meResp.ThisDevice.ID) ||
+			(hasKey && selfRaw32 != zero32 && r32 == selfRaw32)
+		if !hasKey && isThis && !selfNP.IsZero() {
+			np = selfNP
+			r32 = selfRaw32
+			pubHex = selfHex
+			hasKey = true
+		}
+		nodeKey := strings.TrimSpace(d.NodeKey)
+		if hasKey {
+			nodeKey = np.String()
+		}
+		member := strings.ToLower(strings.TrimSpace(d.Member))
+		if member == "" {
+			member = meHandle
+		}
+		memberUID := strings.TrimSpace(d.MemberUID)
+		if memberUID == "" && member != "" {
+			if uid, ok := memberUIDByHandle[member]; ok {
+				memberUID = uid
+			} else if member == meHandle {
+				memberUID = meUID
+			}
+		}
+		approved := true
+		if hasSnap {
+			if hasKey {
+				_, isVer := verifiedDevicesByPubHex[pubHex]
+				approved = isVer && !inFilteredPeers[pubHex]
+				if isThis && localIsOwner && !rev.IsNodePubKeyRevoked(r32) {
+					approved = true
+				}
+			} else {
+				approved = isThis
+			}
+		}
+		online := false
+		if d.Online != nil {
+			online = *d.Online
+		} else if isThis && st != nil && st.Self != nil {
+			online = st.Self.Online
+		} else if hasKey {
+			if p, ok := livePeerByHex[pubHex]; ok {
+				online = p.Online
+			}
+		}
+		devices = append(devices, DashboardDeviceDTO{
+			ID:           d.ID,
+			Name:         stripNodesSuffix(d.Name, a.Cfg.Zone),
+			Kind:         penlock.KindPersonal,
+			Member:       member,
+			MemberUID:    memberUID,
+			NodeKey:      nodeKey,
+			Approved:     approved,
+			Online:       online,
+			LastSeen:     d.LastSeen,
+			IsThisDevice: isThis,
+		})
+	}
+
+	// ------------------------------------------------------------ members --
+	members := make([]DashboardMemberDTO, 0)
+	if isAdmin && len(adminMembers) > 0 {
+		devCountByHandle := make(map[string]int)
+		for i := range adminDevs {
+			if adminDevs[i].RemovedAt != nil {
+				continue
+			}
+			if h := strings.ToLower(strings.TrimSpace(adminDevs[i].Member)); h != "" {
+				devCountByHandle[h]++
+			}
+		}
+		for _, m := range adminMembers {
+			if strings.EqualFold(strings.TrimSpace(m.Status), "removed") {
+				continue
+			}
+			h := strings.ToLower(strings.TrimSpace(m.Handle))
+			uid := strings.TrimSpace(m.UID)
+			members = append(members, DashboardMemberDTO{
+				Handle:      h,
+				UID:         uid,
+				Role:        strings.ToLower(strings.TrimSpace(m.Role)),
+				Status:      strings.ToLower(strings.TrimSpace(m.Status)),
+				DeviceCount: devCountByHandle[h],
+				IsSelf:      (h != "" && h == meHandle) || (uid != "" && uid == meUID),
+			})
+		}
+	}
+
+	return &DashboardOverviewDTO{
+		Pen:              penDTO,
+		Me:               meDTO,
+		PendingApprovals: pendingApprovals,
+		Machines:         machines,
+		Sites:            sites,
+		Devices:          devices,
+		Members:          members,
+	}, http.StatusOK, nil
+}
+
+// ----------------------------------- 2. POST /pen-lock/dashboard/approve-machine
+
+func (a *Agent) rpcDashboardApproveMachine(w http.ResponseWriter, r *http.Request) {
+	var req DashboardApproveMachineReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	lc, statusFn, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, err := a.executeDashboardApproveMachine(ctx, lc, statusFn, hc, req)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardApproveMachine(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	req DashboardApproveMachineReq,
+) (*DashboardApproveMachineResp, int, error) {
+	nodePubHex := strings.ToLower(strings.TrimSpace(req.NodePubKeyHex))
+	nodePubBytes, hexErr := hex.DecodeString(nodePubHex)
+	if hexErr != nil || len(nodePubBytes) != penlock.PubKeySize {
+		return nil, http.StatusBadRequest, errors.New("confirmed node_pubkey_hex (64 hex) is required")
+	}
+	var pub32 [penlock.PubKeySize]byte
+	copy(pub32[:], nodePubBytes)
+
+	if strings.TrimSpace(req.VerifiedSAS) == "" {
+		return nil, http.StatusBadRequest, errors.New("verified_sas is required")
+	}
+
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	if kind != penlock.KindPersonal && kind != penlock.KindServer {
+		return nil, http.StatusBadRequest, errors.New("confirmed kind must be personal or server")
+	}
+
+	var consoleFQDN string
+	verifiedConsoleSiteSAS := strings.TrimSpace(req.VerifiedConsoleSiteSAS)
+	if strings.TrimSpace(req.ConsoleFQDN) != "" {
+		if kind != penlock.KindServer {
+			return nil, http.StatusBadRequest, errors.New("console_fqdn is only valid when kind is server")
+		}
+		consoleFQDN = normalizeSiteFQDN(req.ConsoleFQDN, a.Cfg.Zone)
+		if err := penlock.ValidateSiteFQDNForOwner(consoleFQDN, a.Cfg.Zone); err != nil {
+			return nil, http.StatusBadRequest, fmt.Errorf("invalid console_fqdn: %v", err)
+		}
+		if verifiedConsoleSiteSAS == "" {
+			return nil, http.StatusBadRequest, errors.New("verified_console_site_sas is required when console_fqdn is specified")
+		}
+		// Fail closed BEFORE signing L1/L2 if console_fqdn is already bound to a
+		// different server or if the caller's out-of-band Site SAS does not match.
+		pin, snap, rev, serr := a.PenLockMgr.Snapshots()
+		if serr != nil {
+			return nil, http.StatusConflict, serr
+		}
+		if existing, ok := resolveActiveSiteBinding(pin, snap, rev, consoleFQDN, a.now().Unix()); ok && existing.NodePubKey != pub32 {
+			return nil, http.StatusConflict, fmt.Errorf("console_fqdn %s is already attested to a different server", consoleFQDN)
+		}
+		wantSiteSAS, sasErr := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, pub32, consoleFQDN)
+		if sasErr != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("compute console site SAS: %v", sasErr)
+		}
+		gotSiteSAS, sasOK := normalizeNumericSAS(verifiedConsoleSiteSAS)
+		if !sasOK || subtle.ConstantTimeCompare([]byte(gotSiteSAS), []byte(wantSiteSAS.Numeric)) != 1 {
+			return nil, http.StatusBadRequest, errors.New("verified_console_site_sas does not match console_fqdn and server")
+		}
+	}
+
+	var consoleShortName string
+	if strings.TrimSpace(req.ConsoleShortName) != "" {
+		if consoleFQDN == "" {
+			return nil, http.StatusBadRequest, errors.New("console_short_name requires console_fqdn")
+		}
+		var err error
+		consoleShortName, err = validateDashboardShortName(req.ConsoleShortName)
+		if err != nil {
+			return nil, http.StatusBadRequest, fmt.Errorf("invalid console_short_name: %v", err)
+		}
+		if shortNameToFQDN(consoleShortName, a.Cfg.Zone) != consoleFQDN {
+			return nil, http.StatusBadRequest, errors.New("console_short_name does not match console_fqdn")
+		}
+	}
+
+	// Step 1: C6-verified Layer 1 + Layer 2 device approval (NEVER skips SAS validation).
+	_, status, err := a.executePenLockApprove(ctx, lc, statusFn, hc, PenLockApproveReq{
+		Target:        nodePubHex,
+		VerifiedSAS:   req.VerifiedSAS,
+		NodePubKeyHex: nodePubHex,
+		MemberUID:     req.MemberUID,
+		Handle:        req.Handle,
+		Kind:          kind,
+	})
+	if err != nil {
+		return nil, status, err
+	}
+
+	warnings := make([]string, 0)
+	consoleApproved := false
+	renamed := false
+
+	// Step 2: For a server machine with a console FQDN, pass the caller-supplied
+	// out-of-band VerifiedConsoleSiteSAS directly to executePenLockSiteAttest
+	// (never fabricating ExpectedSAS inside the agent).
+	if consoleFQDN != "" && kind == penlock.KindServer {
+		_, _, aerr := a.executePenLockSiteAttest(ctx, lc, statusFn, hc, PenLockSiteAttestReq{
+			FQDN:          consoleFQDN,
+			NodePubKeyHex: nodePubHex,
+			ExpectedSAS:   verifiedConsoleSiteSAS,
+			MemberUID:     req.MemberUID,
+		})
+		if aerr != nil {
+			warnings = append(warnings, fmt.Sprintf("console site attestation failed: %v", aerr))
+		} else {
+			consoleApproved = true
+		}
+	}
+
+	// Step 3: Best-effort friendly display name rename strictly gated on
+	// kind == server && consoleApproved && consoleShortName != "".
+	displayName := strings.TrimSpace(req.DisplayName)
+	if kind == penlock.KindServer && consoleApproved && consoleShortName != "" && displayName != "" && hc != nil {
+		if _, rerr := penapi.HomeAPICtx(
+			ctx, hc, a.Cfg.Zone, http.MethodPatch,
+			"/names/"+url.PathEscape(consoleShortName),
+			map[string]string{"note": displayName},
+			nil,
+		); rerr != nil {
+			warnings = append(warnings, fmt.Sprintf("could not rename console %s: %v", consoleShortName, rerr))
+		} else {
+			renamed = true
+		}
+	}
+
+	return &DashboardApproveMachineResp{
+		OK:              true,
+		DeviceApproved:  true,
+		ConsoleApproved: consoleApproved,
+		Renamed:         renamed,
+		ConsoleFQDN:     consoleFQDN,
+		Warnings:        warnings,
+	}, http.StatusOK, nil
+}
+
+// -------------------------------------- 3. POST /pen-lock/dashboard/approve-site
+
+func (a *Agent) rpcDashboardApproveSite(w http.ResponseWriter, r *http.Request) {
+	var req DashboardApproveSiteReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	lc, statusFn, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, err := a.executeDashboardApproveSite(ctx, lc, statusFn, hc, req)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardApproveSite(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	req DashboardApproveSiteReq,
+) (*DashboardApproveSiteResp, int, error) {
+	fqdn := normalizeSiteFQDN(req.FQDN, a.Cfg.Zone)
+	if fqdn == "" {
+		return nil, http.StatusBadRequest, errors.New("fqdn is required")
+	}
+	serverTarget := strings.TrimSpace(req.ServerTarget)
+	if serverTarget == "" {
+		return nil, http.StatusBadRequest, errors.New("server_target is required")
+	}
+	verifiedSAS := strings.TrimSpace(req.VerifiedSiteSAS)
+	if verifiedSAS == "" {
+		return nil, http.StatusBadRequest, errors.New("verified_site_sas is required")
+	}
+
+	var nodePubHex string
+	if _, raw32, ok := parseNodeKeyCandidate(serverTarget); ok {
+		nodePubHex = hex.EncodeToString(raw32[:])
+	} else {
+		cand, _, _, _, err := a.executeFindApprovalCandidate(ctx, lc, statusFn, hc, serverTarget)
+		if err != nil {
+			return nil, http.StatusNotFound, err
+		}
+		nodePubHex = cand.NodePubKeyHex
+	}
+
+	attestResp, status, err := a.executePenLockSiteAttest(ctx, lc, statusFn, hc, PenLockSiteAttestReq{
+		FQDN:          fqdn,
+		NodePubKeyHex: nodePubHex,
+		ExpectedSAS:   verifiedSAS,
+	})
+	if err != nil {
+		return nil, status, err
+	}
+	return &DashboardApproveSiteResp{
+		OK:                    true,
+		PenLockSiteAttestResp: attestResp,
+	}, http.StatusOK, nil
+}
+
+// --------------------------------------- 4. POST /pen-lock/dashboard/rename-site
+
+func (a *Agent) rpcDashboardRenameSite(w http.ResponseWriter, r *http.Request) {
+	var req DashboardRenameSiteReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	_, _, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, err := a.executeDashboardRenameSite(ctx, hc, req)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardRenameSite(
+	ctx context.Context,
+	hc *http.Client,
+	req DashboardRenameSiteReq,
+) (*DashboardRenameSiteResp, int, error) {
+	shortName, err := validateDashboardShortName(req.ShortName)
+	if err != nil {
+		return nil, http.StatusBadRequest, err
+	}
+	if hc == nil {
+		return nil, http.StatusInternalServerError, errors.New("mesh HTTP client unavailable")
+	}
+
+	var apiResp struct {
+		OK   bool   `json:"ok"`
+		Note string `json:"note"`
+	}
+	code, err := penapi.HomeAPICtx(
+		ctx, hc, a.Cfg.Zone, http.MethodPatch,
+		"/names/"+url.PathEscape(shortName),
+		map[string]string{"note": req.Note},
+		&apiResp,
+	)
+	if err != nil {
+		st, msg := homeAPIErrorStatus(code, err)
+		return nil, st, errors.New(msg)
+	}
+	note := apiResp.Note
+	if note == "" && req.Note != "" && !apiResp.OK {
+		note = req.Note
+	}
+	return &DashboardRenameSiteResp{
+		OK:        true,
+		ShortName: shortName,
+		Note:      note,
+	}, http.StatusOK, nil
+}
+
+// --------------------------------------- 5. POST /pen-lock/dashboard/remove-site
+
+func (a *Agent) rpcDashboardRemoveSite(w http.ResponseWriter, r *http.Request) {
+	var req DashboardRemoveSiteReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	_, statusFn, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, err := a.executeDashboardRemoveSite(ctx, statusFn, hc, req)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardRemoveSite(
+	ctx context.Context,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	req DashboardRemoveSiteReq,
+) (*DashboardRemoveSiteResp, int, error) {
+	shortName, err := validateDashboardShortName(req.ShortName)
+	if err != nil {
+		return nil, http.StatusBadRequest, err
+	}
+	if req.RemoveDeviceID != nil && *req.RemoveDeviceID < 0 {
+		return nil, http.StatusBadRequest, errors.New("remove_device_id must be positive")
+	}
+	if hc == nil {
+		return nil, http.StatusInternalServerError, errors.New("mesh HTTP client unavailable")
+	}
+
+	var fqdn string
+	if strings.TrimSpace(req.FQDN) != "" {
+		fqdn = normalizeSiteFQDN(req.FQDN, a.Cfg.Zone)
+		if err := penlock.ValidateSiteFQDNForOwner(fqdn, a.Cfg.Zone); err != nil {
+			return nil, http.StatusBadRequest, fmt.Errorf("invalid fqdn: %v", err)
+		}
+		if shortNameToFQDN(shortName, a.Cfg.Zone) != fqdn {
+			return nil, http.StatusBadRequest, errors.New("fqdn does not match short_name")
+		}
+	}
+
+	// Execute the control-server DELETE first so a 409 (e.g. only_name conflict
+	// when other shares still exist on the device) never prematurely tombstones
+	// an active console/site attestation in Pen Lock (SF-6).
+	apiPath := "/names/" + url.PathEscape(shortName)
+	if req.RemoveDeviceID != nil && *req.RemoveDeviceID > 0 {
+		apiPath = fmt.Sprintf("/devices/%d?only_name=%s", *req.RemoveDeviceID, url.QueryEscape(shortName))
+	}
+	code, err := penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodDelete, apiPath, nil, nil)
+	if err != nil {
+		st, msg := homeAPIErrorStatus(code, err)
+		return nil, st, errors.New(msg)
+	}
+
+	warnings := make([]string, 0)
+	unsharedPenLock := false
+	if fqdn != "" && a.PenLockMgr != nil && a.PenLockMgr.IsLocked() {
+		unshared, warn := a.bestEffortUnshareVerifiedSite(ctx, statusFn, hc, fqdn)
+		unsharedPenLock = unshared
+		if warn != "" {
+			warnings = append(warnings, warn)
+		}
+	}
+
+	return &DashboardRemoveSiteResp{
+		OK:              true,
+		ShortName:       shortName,
+		FQDN:            fqdn,
+		UnsharedPenLock: unsharedPenLock,
+		Warnings:        warnings,
+	}, http.StatusOK, nil
+}
+
+// bestEffortUnshareVerifiedSite tombstones fqdn in Pen Lock if it currently
+// resolves to an active verified SiteAttestation in local PinState.
+func (a *Agent) bestEffortUnshareVerifiedSite(
+	ctx context.Context,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	fqdn string,
+) (unshared bool, warning string) {
+	if a.PenLockMgr == nil || !a.PenLockMgr.IsLocked() || fqdn == "" {
+		return false, ""
+	}
+	pin, snap, rev, err := a.PenLockMgr.Snapshots()
+	if err != nil {
+		return false, fmt.Sprintf("could not inspect Pen Lock state for %s: %v", fqdn, err)
+	}
+	candidates := penlockrt.CollectSiteCandidates(pin, fqdn)
+	if len(candidates) == 0 {
+		return false, ""
+	}
+	_, rerr := verify.ResolveSite(snap, rev, fqdn, candidates, pin.MinObservedSiteSeq[fqdn], a.now().Unix(), pin.OwnerWatermarkUnix)
+	if errors.Is(rerr, verify.ErrSiteUnshared) {
+		return false, fmt.Sprintf("site %s was already unshared in Pen Lock", fqdn)
+	}
+	if rerr != nil {
+		return false, ""
+	}
+	if _, _, uerr := a.executePenLockSiteUnshare(ctx, statusFn, hc, PenLockSiteUnshareReq{FQDN: fqdn}); uerr != nil {
+		return false, fmt.Sprintf("Pen Lock site unshare failed for %s: %v", fqdn, uerr)
+	}
+	return true, ""
+}
+
+// ------------------------------------- 6. POST /pen-lock/dashboard/remove-device
+
+func (a *Agent) rpcDashboardRemoveDevice(w http.ResponseWriter, r *http.Request) {
+	var req DashboardRemoveDeviceReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	_, _, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, err := a.executeDashboardRemoveDevice(ctx, hc, req)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardRemoveDevice(
+	ctx context.Context,
+	hc *http.Client,
+	req DashboardRemoveDeviceReq,
+) (*DashboardRemoveDeviceResp, int, error) {
+	if req.DeviceID <= 0 {
+		return nil, http.StatusBadRequest, errors.New("valid device_id (> 0) is required")
+	}
+	if hc == nil {
+		return nil, http.StatusInternalServerError, errors.New("mesh HTTP client unavailable")
+	}
+	code, err := penapi.HomeAPICtx(
+		ctx, hc, a.Cfg.Zone, http.MethodDelete,
+		fmt.Sprintf("/devices/%d", req.DeviceID),
+		nil, nil,
+	)
+	if err != nil {
+		st, msg := homeAPIErrorStatus(code, err)
+		return nil, st, errors.New(msg)
+	}
+	return &DashboardRemoveDeviceResp{
+		OK:       true,
+		DeviceID: req.DeviceID,
+	}, http.StatusOK, nil
+}
+
+// --------------------------------------- 7. Remote Machine Console API Relays
+
+// verifyApprovedConsoleFQDN enforces strict fail-closed SSRF protection for all
+// `/pen-lock/dashboard/machine/*` relays: the target host MUST normalize to a
+// valid site FQDN inside a.Cfg.Zone AND resolve via PenLockMgr.ResolveVerifiedSite
+// (enforcing LockPinViolation, ResolveSiteWithDevice, revocation, expiry, and
+// monotonic MinObservedSiteSeq) to an active, non-tombstoned, non-core server node.
+func (a *Agent) verifyApprovedConsoleFQDN(rawFQDN string) (normFQDN string, serverPub32 [penlock.PubKeySize]byte, err error) {
+	var zero [penlock.PubKeySize]byte
+	if a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
+		return "", zero, errors.New("forbidden: agent zone unavailable")
+	}
+	if a.PenLockMgr == nil || !a.PenLockMgr.IsLocked() {
+		return "", zero, errors.New("forbidden: Pen Lock is required for remote machine console access")
+	}
+	trimmed := strings.TrimSpace(rawFQDN)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n/:@?#*\\") {
+		return "", zero, errors.New("forbidden: invalid console_fqdn")
+	}
+	normFQDN = strings.ToLower(strings.TrimSuffix(trimmed, "."))
+	if err := penlock.ValidateSiteFQDNForOwner(normFQDN, a.Cfg.Zone); err != nil {
+		return "", zero, fmt.Errorf("forbidden: console_fqdn rejected: %w", err)
+	}
+
+	res, err := a.PenLockMgr.ResolveVerifiedSite(normFQDN, a.now().Unix())
+	if err != nil {
+		return "", zero, fmt.Errorf("forbidden: %s is not verified in Pen Lock: %w", normFQDN, err)
+	}
+	if res.IsTombstone || res.NodePubKey == zero || !strings.EqualFold(res.FQDN, normFQDN) {
+		return "", zero, fmt.Errorf("forbidden: %s does not resolve to an active server node", normFQDN)
+	}
+	corePub := a.PenLockMgr.CoreNodePubKey()
+	if corePub != zero && res.NodePubKey == corePub {
+		return "", zero, errors.New("forbidden: refusing remote console relay to shared core node")
+	}
+	return normFQDN, res.NodePubKey, nil
+}
+
+func (a *Agent) doRemoteMachineRequest(
+	ctx context.Context,
+	hc *http.Client,
+	normFQDN, method, apiPath string,
+	payload any,
+) ([]byte, int, *DashboardRemoteErrorResp) {
+	if hc == nil {
+		return nil, http.StatusInternalServerError, &DashboardRemoteErrorResp{Error: "mesh HTTP client unavailable"}
+	}
+	var bodyReader io.Reader
+	if payload != nil {
+		rawIn, err := json.Marshal(payload)
+		if err != nil {
+			return nil, http.StatusInternalServerError, &DashboardRemoteErrorResp{Error: "failed to encode remote request"}
+		}
+		bodyReader = bytes.NewReader(rawIn)
+	}
+	reqURL := "https://" + normFQDN + apiPath
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
+	if err != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: "failed to build remote machine request"}
+	}
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	if method == http.MethodPost {
+		req.Header.Set("Origin", "https://"+normFQDN)
+		req.Header.Set("X-Console-CSRF", "1")
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("could not reach machine %s: %s", normFQDN, penapi.SanitizeAPIErrorMsg(err.Error())),
+		}
+	}
+	defer resp.Body.Close()
+
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteMachineRespBytes+1))
+	if err != nil {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{Error: "failed to read remote machine response"}
+	}
+	if len(rawResp) > maxRemoteMachineRespBytes {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{Error: "remote machine response exceeded 1 MiB limit"}
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{Error: "unexpected redirect from remote machine console"}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		status := resp.StatusCode
+		if status < 400 || status > 599 {
+			status = http.StatusBadGateway
+		}
+		var remoteErr struct {
+			Error        string `json:"error"`
+			Code         string `json:"code"`
+			ConfirmToken string `json:"confirm_token"`
+			Reason       string `json:"reason"`
+		}
+		if json.Unmarshal(rawResp, &remoteErr) == nil && strings.TrimSpace(remoteErr.Error) != "" {
+			return nil, status, &DashboardRemoteErrorResp{
+				Error:        penapi.SanitizeAPIErrorMsg(remoteErr.Error),
+				Code:         penapi.SanitizeAPIErrorMsg(remoteErr.Code),
+				ConfirmToken: penapi.SanitizeAPIErrorMsg(remoteErr.ConfirmToken),
+				Reason:       penapi.SanitizeAPIErrorMsg(remoteErr.Reason),
+			}
+		}
+		return nil, status, &DashboardRemoteErrorResp{
+			Error: penapi.FormatHTTPResponseError(resp.StatusCode, resp.Header.Get("Content-Type"), rawResp),
+		}
+	}
+
+	trimmed := bytes.TrimSpace(rawResp)
+	var obj map[string]json.RawMessage
+	if len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(trimmed, &obj) != nil {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{Error: "remote machine returned invalid JSON object"}
+	}
+	return trimmed, resp.StatusCode, nil
+}
+
+func (a *Agent) rpcDashboardMachineOverview(w http.ResponseWriter, r *http.Request) {
+	var req DashboardMachineOverviewReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	_, _, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	raw, status, remoteErr := a.executeDashboardMachineOverview(ctx, hc, req)
+	if remoteErr != nil {
+		writePenLockRPCJSON(w, status, remoteErr)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func (a *Agent) executeDashboardMachineOverview(
+	ctx context.Context,
+	hc *http.Client,
+	req DashboardMachineOverviewReq,
+) ([]byte, int, *DashboardRemoteErrorResp) {
+	normFQDN, _, err := a.verifyApprovedConsoleFQDN(req.ConsoleFQDN)
+	if err != nil {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: err.Error()}
+	}
+	apiPath := "/api/overview"
+	if req.All {
+		apiPath += "?all=1"
+	}
+	return a.doRemoteMachineRequest(ctx, hc, normFQDN, http.MethodGet, apiPath, nil)
+}
+
+func (a *Agent) rpcDashboardMachineFolders(w http.ResponseWriter, r *http.Request) {
+	var req DashboardMachineFoldersReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	_, _, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	raw, status, remoteErr := a.executeDashboardMachineFolders(ctx, hc, req)
+	if remoteErr != nil {
+		writePenLockRPCJSON(w, status, remoteErr)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func (a *Agent) executeDashboardMachineFolders(
+	ctx context.Context,
+	hc *http.Client,
+	req DashboardMachineFoldersReq,
+) ([]byte, int, *DashboardRemoteErrorResp) {
+	normFQDN, _, err := a.verifyApprovedConsoleFQDN(req.ConsoleFQDN)
+	if err != nil {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: err.Error()}
+	}
+	apiPath := "/api/folders"
+	if req.Path != "" {
+		apiPath += "?path=" + url.QueryEscape(req.Path)
+	}
+	return a.doRemoteMachineRequest(ctx, hc, normFQDN, http.MethodGet, apiPath, nil)
+}
+
+func (a *Agent) rpcDashboardMachineShare(w http.ResponseWriter, r *http.Request) {
+	var req DashboardMachineShareReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	lc, statusFn, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, remoteErr := a.executeDashboardMachineShare(ctx, lc, statusFn, hc, req)
+	if remoteErr != nil {
+		writePenLockRPCJSON(w, status, remoteErr)
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardMachineShare(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	req DashboardMachineShareReq,
+) (*DashboardMachineShareResp, int, *DashboardRemoteErrorResp) {
+	normFQDN, serverPub32, err := a.verifyApprovedConsoleFQDN(req.ConsoleFQDN)
+	if err != nil {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: err.Error()}
+	}
+
+	targetType := strings.ToLower(strings.TrimSpace(req.TargetType))
+	if targetType != "" && targetType != "folder" && targetType != "port" && targetType != "url" {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: "target_type must be folder, port, or url"}
+	}
+	target := strings.TrimSpace(req.Target)
+	if target == "" {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: "target is required"}
+	}
+
+	// Fail-early name validation before calling remote console when !req.Private.
+	var normName string
+	if !req.Private {
+		rawName := strings.ToLower(strings.TrimSpace(req.Name))
+		rawName = strings.TrimSuffix(rawName, "."+strings.ToLower(a.Cfg.Zone))
+		validName, verr := validateDashboardShortName(rawName)
+		if verr != nil {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: "valid share name is required when private is false"}
+		}
+		expectedFQDN := shortNameToFQDN(validName, a.Cfg.Zone)
+		if err := penlock.ValidateSiteFQDNForOwner(expectedFQDN, a.Cfg.Zone); err != nil {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: fmt.Sprintf("invalid share name: %v", err)}
+		}
+		if strings.EqualFold(expectedFQDN, normFQDN) {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: "share name cannot match machine console fqdn"}
+		}
+		normName = validName
+	}
+
+	// Build exact payload expected by core/join/internal/console/server.go
+	// handleShareCreate (which rejects unknown fields).
+	remotePayload := remoteConsoleShareCreateReq{
+		Zone:                   a.Cfg.Zone,
+		Name:                   normName,
+		Target:                 target,
+		Note:                   strings.TrimSpace(req.Note),
+		Private:                req.Private,
+		Unlisted:               req.Unlisted,
+		PenOnly:                req.PenOnly,
+		IdentityHeaders:        req.IdentityHeaders,
+		ConfirmDangerousTarget: strings.TrimSpace(req.ConfirmDangerousTarget),
+	}
+
+	rawResp, remoteStatus, remoteErr := a.doRemoteMachineRequest(ctx, hc, normFQDN, http.MethodPost, "/api/shares", remotePayload)
+	if remoteErr != nil {
+		return nil, remoteStatus, remoteErr
+	}
+	return a.completeMachineShare(ctx, lc, statusFn, hc, normFQDN, serverPub32, normName, req.Private, rawResp)
+}
+
+func (a *Agent) completeMachineShare(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	normFQDN string,
+	serverPub32 [penlock.PubKeySize]byte,
+	reqName string,
+	isPrivate bool,
+	rawResp []byte,
+) (*DashboardMachineShareResp, int, *DashboardRemoteErrorResp) {
+	var parsed struct {
+		OK    bool            `json:"ok"`
+		Share json.RawMessage `json:"share"`
+		FQDN  string          `json:"fqdn"`
+	}
+	if err := json.Unmarshal(rawResp, &parsed); err != nil {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{Error: "invalid share creation response from remote machine"}
+	}
+
+	var shareMeta struct {
+		FQDN string `json:"fqdn"`
+	}
+	if len(bytes.TrimSpace(parsed.Share)) > 0 {
+		_ = json.Unmarshal(parsed.Share, &shareMeta)
+	}
+	rawShareFQDN := strings.TrimSpace(shareMeta.FQDN)
+	if rawShareFQDN == "" {
+		rawShareFQDN = strings.TrimSpace(parsed.FQDN)
+	}
+	shareFQDN := normalizeSiteFQDN(rawShareFQDN, a.Cfg.Zone)
+	if err := penlock.ValidateSiteFQDNForOwner(shareFQDN, a.Cfg.Zone); err != nil {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("remote machine returned invalid share fqdn: %v", err),
+		}
+	}
+	if hasPunycodeLabel(shareFQDN) {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+			Error: "remote machine returned disallowed punycode (xn--) share fqdn",
+		}
+	}
+	if strings.EqualFold(shareFQDN, normFQDN) {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+			Error: "remote machine returned console fqdn as share fqdn",
+		}
+	}
+
+	// Prevent a compromised remote machine from hijacking a different site name
+	// by returning an unexpected share.fqdn when a named share was requested.
+	if !isPrivate {
+		expectedFQDN := shortNameToFQDN(reqName, a.Cfg.Zone)
+		if !strings.EqualFold(shareFQDN, expectedFQDN) {
+			return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("remote machine returned unexpected share fqdn %q (expected %q)", shareFQDN, expectedFQDN),
+			}
+		}
+	}
+
+	shareRaw := parsed.Share
+	if len(bytes.TrimSpace(shareRaw)) == 0 {
+		shareRaw = json.RawMessage(rawResp)
+	}
+
+	// Refuse automatic SiteAttestation (and never overwrite via OwnerOverride) if:
+	//  - shareFQDN is already attested to a different server, OR
+	//  - isPrivate is true and shareFQDN already resolves to ANY active site in PinState.
+	pin, snap, rev, serr := a.PenLockMgr.Snapshots()
+	if serr == nil {
+		if existing, ok := resolveActiveSiteBinding(pin, snap, rev, shareFQDN, a.now().Unix()); ok {
+			if isPrivate {
+				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+					Error: fmt.Sprintf("refusing automatic attestation: private share %s collides with an existing active site", shareFQDN),
+					Code:  "site_attestation_conflict",
+				}
+			}
+			if existing.NodePubKey != serverPub32 {
+				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+					Error: fmt.Sprintf("refusing automatic attestation: site %s is already attested to a different server", shareFQDN),
+					Code:  "site_attestation_conflict",
+				}
+			}
+		}
+	}
+
+	// Automatically sign Pen Lock SiteAttestation binding (shareFQDN, serverPub32).
+	attested := false
+	attestWarning := ""
+	if serr != nil {
+		attestWarning = fmt.Sprintf("Pen Lock authority unavailable for automatic site attestation: %v", serr)
+	} else if siteSAS, sasErr := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, serverPub32, shareFQDN); sasErr != nil {
+		attestWarning = fmt.Sprintf("could not compute Site SAS for %s: %v", shareFQDN, sasErr)
+	} else {
+		_, _, aerr := a.executePenLockSiteAttest(ctx, lc, statusFn, hc, PenLockSiteAttestReq{
+			FQDN:          shareFQDN,
+			NodePubKeyHex: hex.EncodeToString(serverPub32[:]),
+			ExpectedSAS:   siteSAS.Numeric,
+		})
+		if aerr != nil {
+			attestWarning = fmt.Sprintf("automatic site attestation failed for %s: %v", shareFQDN, aerr)
+		} else {
+			attested = true
+		}
+	}
+
+	return &DashboardMachineShareResp{
+		OK:            true,
+		Share:         shareRaw,
+		FQDN:          shareFQDN,
+		URL:           "https://" + shareFQDN + "/",
+		Attested:      attested,
+		AttestWarning: attestWarning,
+	}, http.StatusOK, nil
+}
+
+func (a *Agent) rpcDashboardMachineStopShare(w http.ResponseWriter, r *http.Request) {
+	var req DashboardMachineStopShareReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	_, statusFn, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, remoteErr := a.executeDashboardMachineStopShare(ctx, statusFn, hc, req)
+	if remoteErr != nil {
+		writePenLockRPCJSON(w, status, remoteErr)
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardMachineStopShare(
+	ctx context.Context,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	req DashboardMachineStopShareReq,
+) (*DashboardMachineStopShareResp, int, *DashboardRemoteErrorResp) {
+	normFQDN, serverPub32, err := a.verifyApprovedConsoleFQDN(req.ConsoleFQDN)
+	if err != nil {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: err.Error()}
+	}
+
+	reqZone := strings.TrimSpace(req.Zone)
+	if reqZone == "" {
+		reqZone = strings.TrimSpace(req.Pen)
+	}
+	if reqZone != "" && !strings.EqualFold(reqZone, a.Cfg.Zone) {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+			Error: "pen zone does not match this agent's pen",
+		}
+	}
+
+	rawShareFQDN := strings.TrimSpace(req.FQDN)
+	if rawShareFQDN == "" && strings.TrimSpace(req.Name) != "" {
+		rawShareFQDN = shortNameToFQDN(req.Name, a.Cfg.Zone)
+	}
+	shareFQDN := normalizeSiteFQDN(rawShareFQDN, a.Cfg.Zone)
+	if err := penlock.ValidateSiteFQDNForOwner(shareFQDN, a.Cfg.Zone); err != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("invalid share fqdn: %v", err),
+		}
+	}
+	if strings.EqualFold(shareFQDN, normFQDN) {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "cannot stop active machine console route",
+		}
+	}
+
+	// Refuse cross-server stop/tombstone: if shareFQDN is currently attested to a
+	// different server than serverPub32, fail closed 403 before calling remote or unsharing.
+	if pin, snap, rev, serr := a.PenLockMgr.Snapshots(); serr == nil {
+		if existing, ok := resolveActiveSiteBinding(pin, snap, rev, shareFQDN, a.now().Unix()); ok && existing.NodePubKey != serverPub32 {
+			return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("forbidden: site %s is attested to a different server", shareFQDN),
+			}
+		}
+	}
+
+	// Exact payload expected by core/join/internal/console/server.go handleShareStop.
+	remotePayload := remoteConsoleShareStopReq{
+		Zone: a.Cfg.Zone,
+		FQDN: shareFQDN,
+		Name: strings.TrimSpace(req.Name),
+	}
+	_, remoteStatus, remoteErr := a.doRemoteMachineRequest(ctx, hc, normFQDN, http.MethodPost, "/api/shares/stop", remotePayload)
+	if remoteErr != nil {
+		return nil, remoteStatus, remoteErr
+	}
+
+	unsharedPenLock, warn := a.bestEffortUnshareVerifiedSite(ctx, statusFn, hc, shareFQDN)
+	return &DashboardMachineStopShareResp{
+		OK:              true,
+		UnsharedPenLock: unsharedPenLock,
+		Warning:         warn,
+	}, http.StatusOK, nil
+}

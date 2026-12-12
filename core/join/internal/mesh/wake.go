@@ -514,9 +514,9 @@ func sanitizeTKASyncError(msg string) string {
 	})
 	msg = tkaSecretTokRE.ReplaceAllString(msg, "<redacted>")
 	msg = sanitizeLogLine(msg)
-	const maxRunes = 160
-	if runes := []rune(msg); len(runes) > maxRunes {
-		msg = string(runes[:maxRunes]) + "..."
+	const maxSanitizedBytes = 512
+	if len(msg) > maxSanitizedBytes {
+		return fmt.Sprintf("TKA sync error: <message omitted: %d bytes after sanitizing>", len(msg))
 	}
 	return msg
 }

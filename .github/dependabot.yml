@@ -1,22 +1,57 @@
-# Weekly update PRs for Go modules, base images and the Actions we use.
-# Security updates are also on in the repo settings and arrive sooner.
+# Weekly update PRs for Go modules, base images, Gradle, and the Actions we use.
+# Every ecosystem shares one slot: Monday 07:00 UTC, plus a 7-day cooldown so a
+# release is not opened as a version update until it has been public for a week.
+# Security updates are also on in the repo settings and are not delayed by cooldown.
+#
+# formal/penlock is intentionally absent. Its npm manifest only installs the
+# SHA-pinned Quint toolchain (quint-pin.json). Do not add an npm ecosystem for it.
 version: 2
 updates:
   - package-ecosystem: gomod
     directories: ["/core", "/core/test/testdns"]
-    schedule: { interval: weekly }
+    schedule:
+      interval: weekly
+      day: "monday"
+      time: "07:00"
+      timezone: "UTC"
+    cooldown:
+      default-days: 7
     groups:
       go: { patterns: ["*"] }
   - package-ecosystem: docker
     directories: ["/core/join", "/core/registrar"]
-    schedule: { interval: weekly }
+    schedule:
+      interval: weekly
+      day: "monday"
+      time: "07:00"
+      timezone: "UTC"
+    cooldown:
+      default-days: 7
   # The pens' runtime images (Headscale, Caddy) in compose.
   - package-ecosystem: docker-compose
     directory: "/core"
-    schedule: { interval: weekly }
+    schedule:
+      interval: weekly
+      day: "monday"
+      time: "07:00"
+      timezone: "UTC"
+    cooldown:
+      default-days: 7
   - package-ecosystem: gradle
     directory: "/mobile/android"
-    schedule: { interval: weekly }
+    schedule:
+      interval: weekly
+      day: "monday"
+      time: "07:00"
+      timezone: "UTC"
+    cooldown:
+      default-days: 7
   - package-ecosystem: github-actions
     directory: "/"
-    schedule: { interval: weekly }
+    schedule:
+      interval: weekly
+      day: "monday"
+      time: "07:00"
+      timezone: "UTC"
+    cooldown:
+      default-days: 7

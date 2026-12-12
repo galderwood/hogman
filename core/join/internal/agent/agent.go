@@ -59,6 +59,7 @@ type Agent struct {
 	ControlConnected         func(ctx context.Context) (connected bool, ok bool)
 	Diag                     func(ctx context.Context, probe bool) (*DiagReport, error)
 	WakeStats                func() mesh.WakeStats
+	RefreshControl           func() int
 	ProbePenStatus           func(loginServer, caFile, caPEM string) penapi.PenStatus
 	CloseMesh                func()
 	PeerPenDeleted           func(dir string, cfg *state.AgentConfig) bool

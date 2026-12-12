@@ -218,11 +218,11 @@ func ClaimPrivateNameBootstrap(ctx context.Context, stagingDir string, c *state.
 	if err != nil {
 		return Permanent(fmt.Errorf("invalid pen lock state: %w", err))
 	}
-	node, shareAgent, hc, err := OpenNode(ctx, stagingDir, c)
+	node, shareAgent, hc, connMon, err := openNodeWithMonitor(ctx, stagingDir, c, fsutil.DaemonLogger())
 	if err != nil {
 		return err
 	}
-	if err := ensureSharePenLock(ctx, stagingDir, c.Zone, node, mgr); err != nil {
+	if err := ensureSharePenLock(ctx, stagingDir, c.Zone, node, connMon, mgr); err != nil {
 		_ = node.Close()
 		return err
 	}
@@ -307,7 +307,7 @@ func removePendingSharePin(dir string) error {
 //     pending_penlock_pin.json in place so restart can never boot unlocked.
 //   - If mgr is still unlocked, checks lc.TailnetLockStatus: if TKA is enabled
 //     on the pen without a local pin, refuses to serve unlocked (fail closed).
-func ensureSharePenLock(ctx context.Context, dir, zone string, node *tsnet.Server, mgr *penlockrt.Manager) error {
+func ensureSharePenLock(ctx context.Context, dir, zone string, node *tsnet.Server, connMon *mesh.ConnMonitor, mgr *penlockrt.Manager) error {
 	if mgr == nil || node == nil {
 		return nil
 	}
@@ -315,7 +315,11 @@ func ensureSharePenLock(ctx context.Context, dir, zone string, node *tsnet.Serve
 	if err != nil {
 		return Permanent(fmt.Errorf("pen lock local client: %w", err))
 	}
-	return ensureSharePenLockWithClient(ctx, dir, zone, lc, func() { _ = node.Close() }, mgr)
+	var refreshControl func()
+	if connMon != nil {
+		refreshControl = func() { connMon.RefreshControl() }
+	}
+	return ensureSharePenLockWithClient(ctx, dir, zone, lc, func() { _ = node.Close() }, refreshControl, mgr)
 }
 
 type sharePenLockClient interface {
@@ -328,8 +332,24 @@ func ensureSharePenLockWithClient(
 	dir, zone string,
 	lc sharePenLockClient,
 	closeNode func(),
+	refreshControl func(),
 	mgr *penlockrt.Manager,
 ) error {
+	return ensureSharePenLockWithInterval(ctx, dir, zone, lc, closeNode, refreshControl, mgr, sharePinSyncPollInterval)
+}
+
+func ensureSharePenLockWithInterval(
+	ctx context.Context,
+	dir, zone string,
+	lc sharePenLockClient,
+	closeNode func(),
+	refreshControl func(),
+	mgr *penlockrt.Manager,
+	pollInterval time.Duration,
+) error {
+	if pollInterval <= 0 {
+		pollInterval = sharePinSyncPollInterval
+	}
 	if mgr == nil || lc == nil {
 		return nil
 	}
@@ -403,9 +423,17 @@ func ensureSharePenLockWithClient(
 				if !errors.Is(pinErr, penlockrt.ErrTKAStillSyncing) {
 					break
 				}
+				// Upstream ipnlocal swallows transient errors on initial
+				// /machine/tka/bootstrap and only retries on the next full
+				// netmap. On stalled sync, bounce the control TCP socket on a
+				// bounded schedule to force a fresh full MapResponse.
+				if refreshControl != nil && (attempt == 5 || attempt == 13 || attempt == 21) {
+					fsutil.DaemonLogger().Warn("retrying stalled share Pen Lock TKA bootstrap via control reconnect", "zone", zone, "attempt", attempt+1)
+					refreshControl()
+				}
 			}
 			if attempt+1 < sharePinSyncPollAttempts {
-				t := time.NewTimer(sharePinSyncPollInterval)
+				t := time.NewTimer(pollInterval)
 				select {
 				case <-ctx.Done():
 					t.Stop()
@@ -692,7 +720,7 @@ func ServeWithPenLock(ctx context.Context, dir string, u *ui.UI, ready func(*sta
 		revLogSrv  *http.Server
 	)
 	if mgr, ok := verifier.(*penlockrt.Manager); ok && mgr != nil {
-		if perr := ensureSharePenLock(runCtx, dir, c.Zone, node, mgr); perr != nil {
+		if perr := ensureSharePenLock(runCtx, dir, c.Zone, node, connMon, mgr); perr != nil {
 			return fail(perr)
 		}
 	}

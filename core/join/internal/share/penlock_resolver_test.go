@@ -1132,7 +1132,7 @@ func TestEnsureSharePenLockFailClosedAndGenesisPin(t *testing.T) {
 			log:       tkaLog,
 			netStatus: makeDefaultCoreNetStatus(key.NewNode().Public()),
 		}
-		err = ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, func() { closed = true }, mgr)
+		err = ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, func() { closed = true }, nil, mgr)
 		if err == nil || !IsPermanent(err) || !closed {
 			t.Fatalf("missing pin on locked pen: err=%v perm=%v closed=%v, want Permanent err + closed (C4)", err, IsPermanent(err), closed)
 		}
@@ -1157,7 +1157,7 @@ func TestEnsureSharePenLockFailClosedAndGenesisPin(t *testing.T) {
 			log:       tkaLog,
 			netStatus: makeDefaultCoreNetStatus(coreNP),
 		}
-		if err := ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, nil, mgr); err != nil {
+		if err := ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, nil, nil, mgr); err != nil {
 			t.Fatalf("valid pending pin failed: %v", err)
 		}
 		if !mgr.IsLocked() {
@@ -1196,7 +1196,7 @@ func TestEnsureSharePenLockFailClosedAndGenesisPin(t *testing.T) {
 		}
 		closed := false
 		lc := &stubShareTKAClient{status: tkaStatus, log: tkaLog, netStatus: ambig}
-		if err := ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, func() { closed = true }, mgr); err == nil || !IsPermanent(err) || !closed {
+		if err := ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, func() { closed = true }, nil, mgr); err == nil || !IsPermanent(err) || !closed {
 			t.Fatalf("ambiguous 100.64.0.1 core peer: err=%v perm=%v closed=%v, want Permanent + closed", err, IsPermanent(err), closed)
 		}
 
@@ -1219,7 +1219,7 @@ func TestEnsureSharePenLockFailClosedAndGenesisPin(t *testing.T) {
 			log:       tkaLog,
 			netStatus: &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: key.NewNode().Public()}},
 		}
-		if err := ensureSharePenLockWithClient(shortCtx, dir2, "bobo.pens.example.test", lcMissing, nil, mgr2); err == nil || mgr2.IsLocked() {
+		if err := ensureSharePenLockWithClient(shortCtx, dir2, "bobo.pens.example.test", lcMissing, nil, nil, mgr2); err == nil || mgr2.IsLocked() {
 			t.Fatalf("missing core peer must fail closed: err=%v locked=%v", err, mgr2.IsLocked())
 		}
 
@@ -1266,9 +1266,10 @@ func TestEnsureSharePenLockFailClosedAndGenesisPin(t *testing.T) {
 			log:       tkaLog,
 			netStatus: makeDefaultCoreNetStatus(key.NewNode().Public()),
 		}
-		err = ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, func() { closed = true }, mgr)
-		if err == nil || !IsPermanent(err) || !closed {
-			t.Fatalf("wrong genesis pin: err=%v perm=%v closed=%v, want Permanent err + closed", err, IsPermanent(err), closed)
+		refreshed := 0
+		err = ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, func() { closed = true }, func() { refreshed++ }, mgr)
+		if err == nil || !IsPermanent(err) || !closed || refreshed != 0 {
+			t.Fatalf("wrong genesis pin: err=%v perm=%v closed=%v refreshed=%d, want Permanent err + closed + 0 refreshes", err, IsPermanent(err), closed, refreshed)
 		}
 		if _, statErr := os.Stat(filepath.Join(dir, "node")); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatal("node dir must be wiped on genesis mismatch")
@@ -1286,9 +1287,45 @@ func TestEnsureSharePenLockFailClosedAndGenesisPin(t *testing.T) {
 		}
 		closed := false
 		lc := &stubShareTKAClient{statusErr: errors.New("localapi unreachable")}
-		err = ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, func() { closed = true }, mgr)
+		err = ensureSharePenLockWithClient(ctx, dir, "bobo.pens.example.test", lc, func() { closed = true }, nil, mgr)
 		if err == nil || !closed {
 			t.Fatalf("TailnetLockStatus error must fail closed and close node: err=%v closed=%v (SF-2)", err, closed)
+		}
+	})
+
+	t.Run("retries_stalled_tka_bootstrap_via_control_refresh", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := savePendingSharePin(dir, &PendingSharePin{
+			PenZone:        "bobo.pens.example.test",
+			GenesisAUMHash: hex.EncodeToString(genHash[:]),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := penlockrt.NewManager(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		coreNP := key.NewNode().Public()
+		// Simulate upstream ipnlocal after a transient 503 on initial
+		// /machine/tka/bootstrap: TailnetLockStatus reports Enabled=false until
+		// refreshControl bounces the control socket and triggers a fresh netmap.
+		lc := &stubShareTKAClient{
+			status:    &ipnstate.TailnetLockStatus{Enabled: false},
+			log:       tkaLog,
+			netStatus: makeDefaultCoreNetStatus(coreNP),
+		}
+		refreshes := 0
+		closed := false
+		refreshFn := func() {
+			refreshes++
+			lc.status = tkaStatus
+		}
+		err = ensureSharePenLockWithInterval(ctx, dir, "bobo.pens.example.test", lc, func() { closed = true }, refreshFn, mgr, time.Millisecond)
+		if err != nil {
+			t.Fatalf("expected stalled TKA bootstrap to recover after control refresh, got: %v", err)
+		}
+		if closed || refreshes != 1 || !mgr.IsLocked() {
+			t.Fatalf("post-recovery state: closed=%v refreshes=%d locked=%v, want false, 1, true", closed, refreshes, mgr.IsLocked())
 		}
 	})
 }

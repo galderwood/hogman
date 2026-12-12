@@ -2390,16 +2390,16 @@ func TestDashboardAddDevice(t *testing.T) {
 func TestDashboardBillingRenew(t *testing.T) {
 	t.Parallel()
 	zone := "renew.pens.example.test"
-	a := New(&state.AgentConfig{Zone: zone}, nil)
+	a := New(&state.AgentConfig{Zone: zone, LoginServer: "https://renew.gate.example.test"}, nil)
 
-	// 1. Happy path.
+	// 1. Happy paths: personal signup origin (get.<root>) and Work signup origin (get.work.<root>).
 	var gotMethod, gotPath, gotBody string
 	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		gotMethod = r.Method
 		gotPath = r.URL.Path
 		b, _ := io.ReadAll(r.Body)
 		gotBody = strings.TrimSpace(string(b))
-		return jsonResp(http.StatusOK, `{"url":"https://get.example.com/#renew=abc.def","expires_at":"2026-12-12T16:00:00Z"}`), nil
+		return jsonResp(http.StatusOK, `{"url":"https://get.example.test/#renew=abc.def","expires_at":"2026-12-12T16:00:00Z"}`), nil
 	})}
 	resp, status, err := a.executeDashboardBillingRenew(context.Background(), hc)
 	if err != nil || status != http.StatusOK || resp == nil {
@@ -2408,30 +2408,43 @@ func TestDashboardBillingRenew(t *testing.T) {
 	if gotMethod != http.MethodPost || gotPath != "/api/billing/renew-token" || gotBody != "{}" {
 		t.Fatalf("upstream = %s %s body=%q, want POST /api/billing/renew-token {}", gotMethod, gotPath, gotBody)
 	}
-	if !resp.OK || resp.URL != "https://get.example.com/#renew=abc.def" || resp.ExpiresAt != "2026-12-12T16:00:00Z" {
+	if !resp.OK || resp.URL != "https://get.example.test/#renew=abc.def" || resp.ExpiresAt != "2026-12-12T16:00:00Z" {
 		t.Fatalf("unexpected billing/renew resp: %+v", resp)
 	}
+	workHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(http.StatusOK, `{"url":"https://get.work.example.test/#renew=wrk.sig","expires_at":"2026-12-12T16:00:00Z"}`), nil
+	})}
+	if wResp, wSt, wErr := a.executeDashboardBillingRenew(context.Background(), workHC); wErr != nil || wSt != http.StatusOK || wResp == nil || wResp.URL != "https://get.work.example.test/#renew=wrk.sig" {
+		t.Fatalf("work billing/renew happy path: st=%d err=%v resp=%+v", wSt, wErr, wResp)
+	}
 
-	// 2. Security: invalid / non-HTTPS / javascript: / userinfo / whitespace / control / IP / missing URLs MUST fail closed 502!
+	// 2. Security: lookalike/untrusted origins, non-HTTPS, javascript:, userinfo, whitespace/control, IPs, ports, paths, queries, wrong fragments MUST fail closed 502!
 	for _, bad := range []string{
 		"",
-		"http://get.example.com/#renew=abc",
+		"http://get.example.test/#renew=abc",
 		"javascript:alert(1)",
-		"https://admin:pw@get.example.com/#renew=abc",
-		"https://get.example.com/#renew=abc def",
-		"https://get.example.com/#renew=abc\r\n",
-		"https://get.example.com/\x1b[31m",
+		"https://admin:pw@get.example.test/#renew=abc",
+		"https://get.example.test/#renew=abc def",
+		"https://get.example.test/#renew=abc\r\n",
+		"https://get.example.test/\x1b[31m",
 		"https://127.0.0.1/#renew=abc",
 		"https://localhost/#renew=abc",
 		"https:///#renew=abc",
 		"https://0x7f.0.0.1/#renew=abc",
 		"https://0177.0.0.1/#renew=abc",
 		"https://127.1/#renew=abc",
-		"https:get.example.com/#renew=abc",
-		"https://@get.example.com/#renew=abc",
-		"https://get.example.com/phish",
-		"https://get.example.com/#renew=",
-		"https://get.example.com/#delete=abc",
+		"https:get.example.test/#renew=abc",
+		"https://@get.example.test/#renew=abc",
+		"https://get.example.test/phish",
+		"https://get.example.test/#renew=",
+		"https://get.example.test/#delete=abc",
+		"https://get-example.test/#renew=abc",
+		"https://get.example.test.evil.com/#renew=abc",
+		"https://get.example.com/#renew=abc",
+		"https://phish.example.test/#renew=abc",
+		"https://get.example.test:8443/#renew=abc",
+		"https://get.example.test/redirect#renew=abc",
+		"https://get.example.test/?next=https://evil.com#renew=abc",
 	} {
 		raw, _ := json.Marshal(map[string]string{"url": bad})
 		badHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -2473,13 +2486,13 @@ func TestDashboardBillingRenew(t *testing.T) {
 func TestDashboardPenDelete(t *testing.T) {
 	t.Parallel()
 	zone := "delete.pens.example.test"
-	a := New(&state.AgentConfig{Zone: zone}, nil)
+	a := New(&state.AgentConfig{Zone: zone, LoginServer: "https://delete.gate.example.test"}, nil)
 
 	// 1. Rejects empty, whitespace-only, and >63-rune confirm with 400 and ZERO upstream HTTP calls!
 	var called atomic.Int32
 	failIfCalledHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		called.Add(1)
-		return jsonResp(http.StatusOK, `{"url":"https://get.example.com/#delete=x"}`), nil
+		return jsonResp(http.StatusOK, `{"url":"https://get.example.test/#delete=x"}`), nil
 	})}
 	for _, badConfirm := range []string{
 		"",
@@ -2501,10 +2514,10 @@ func TestDashboardPenDelete(t *testing.T) {
 	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		gotPath = r.URL.Path
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)
-		return jsonResp(http.StatusOK, `{"url":"https://get.example.com/#delete=tok.sig","expires_at":"2026-12-12T16:15:00Z"}`), nil
+		return jsonResp(http.StatusOK, `{"url":"https://get.example.test/#delete=tok.sig","expires_at":"2026-12-12T16:15:00Z"}`), nil
 	})}
 	resp, st, err := a.executeDashboardPenDelete(context.Background(), hc, DashboardPenDeleteReq{Confirm: "  bobo  "})
-	if err != nil || st != http.StatusOK || resp == nil || !resp.OK || resp.URL != "https://get.example.com/#delete=tok.sig" {
+	if err != nil || st != http.StatusOK || resp == nil || !resp.OK || resp.URL != "https://get.example.test/#delete=tok.sig" {
 		t.Fatalf("pen/delete happy path: st=%d err=%v resp=%+v", st, err, resp)
 	}
 	if gotPath != "/api/pen/delete-token" || gotBody["confirm"] != "bobo" {
@@ -2514,15 +2527,25 @@ func TestDashboardPenDelete(t *testing.T) {
 		t.Fatalf("63-rune confirm should pass validation: st=%d err=%v", st63, err63)
 	}
 
-	// 3. Security: invalid URLs from upstream MUST fail closed 502!
+	// 3. Security: lookalike/untrusted origins & invalid URLs from upstream MUST fail closed 502!
 	for _, bad := range []string{
 		"",
-		"http://get.example.com/#delete=tok",
+		"http://get.example.test/#delete=tok",
 		"javascript:alert(1)",
-		"https://evil:pw@get.example.com/#delete=tok",
-		"https://get.example.com/#delete=tok\tbad",
-		"https://get.example.com/\u202ebad",
+		"https://evil:pw@get.example.test/#delete=tok",
+		"https://get.example.test/#delete=tok\tbad",
+		"https://get.example.test/\u202ebad",
 		"https://127.0.0.1/#delete=tok",
+		"https://0x7f.0.0.1/#delete=tok",
+		"https://get-example.test/#delete=tok",
+		"https://get.example.test.evil.com/#delete=tok",
+		"https://get.example.com/#delete=tok",
+		"https://phish.example.test/#delete=tok",
+		"https://get.example.test:8443/#delete=tok",
+		"https://get.example.test/redirect#delete=tok",
+		"https://get.example.test/?next=evil#delete=tok",
+		"https://get.example.test/#renew=tok",
+		"https://get.example.test/#delete=",
 	} {
 		raw, _ := json.Marshal(map[string]string{"url": bad})
 		badHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {

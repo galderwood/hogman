@@ -502,6 +502,67 @@ func validateStrictHTTPSURLParsed(raw string) (*url.URL, string, bool) {
 	return u, u.String(), true
 }
 
+// allowedBillingHosts derives the exact set of trusted signup/billing/delete
+// HTTPS hostnames from the agent's locally pinned LoginServer (preferred) and
+// Zone. A compromised control server cannot redirect the trusted local
+// dashboard to arbitrary or lookalike domains.
+func (a *Agent) allowedBillingHosts() map[string]struct{} {
+	allowed := make(map[string]struct{})
+	addRoot := func(root string) {
+		root = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(root), "."))
+		if root == "" || !link.ValidPublicDNSName(root) {
+			return
+		}
+		lastDot := strings.LastIndexByte(root, '.')
+		if lastDot < 0 {
+			return
+		}
+		tld := root[lastDot+1:]
+		if len(tld) < 2 || tld[0] < 'a' || tld[0] > 'z' {
+			return
+		}
+		allowed["get."+root] = struct{}{}
+		allowed["get.work."+root] = struct{}{}
+	}
+	if a != nil && a.Cfg != nil {
+		if ls := strings.TrimSpace(a.Cfg.LoginServer); ls != "" {
+			if lu, ok := validateHTTPSPublicURL(ls); ok {
+				loginHost := strings.ToLower(lu.Hostname())
+				allowed[loginHost] = struct{}{}
+				if idx := strings.Index(loginHost, ".gate."); idx > 0 && idx == strings.IndexByte(loginHost, '.') {
+					addRoot(loginHost[idx+len(".gate."):])
+				}
+			}
+		} else if z := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(a.Cfg.Zone), ".")); z != "" {
+			if idx := strings.Index(z, ".pens."); idx > 0 && idx == strings.IndexByte(z, '.') {
+				addRoot(z[idx+len(".pens."):])
+			}
+		}
+	}
+	return allowed
+}
+
+func (a *Agent) validatePinnedBillingActionURL(raw, fragPrefix string) (string, bool) {
+	u, norm, ok := validateStrictHTTPSURLParsed(raw)
+	if !ok {
+		return "", false
+	}
+	if u.Port() != "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+		return "", false
+	}
+	if !strings.HasPrefix(u.Fragment, fragPrefix) || len(u.Fragment) <= len(fragPrefix) {
+		return "", false
+	}
+	allowed := a.allowedBillingHosts()
+	if len(allowed) == 0 {
+		return "", false
+	}
+	if _, ok := allowed[strings.ToLower(u.Hostname())]; !ok {
+		return "", false
+	}
+	return norm, true
+}
+
 func deriveDownloadBaseURL(loginServer string) string {
 	u, ok := validateHTTPSPublicURL(loginServer)
 	if !ok {
@@ -2299,8 +2360,8 @@ func (a *Agent) executeDashboardBillingRenew(
 		st, msg := homeAPIErrorStatus(code, err)
 		return nil, st, errors.New(msg)
 	}
-	parsedURL, safeURL, ok := validateStrictHTTPSURLParsed(apiResp.URL)
-	if !ok || !strings.HasPrefix(parsedURL.Fragment, "renew=") || len(parsedURL.Fragment) <= len("renew=") {
+	safeURL, ok := a.validatePinnedBillingActionURL(apiResp.URL, "renew=")
+	if !ok {
 		return nil, http.StatusBadGateway, errors.New("control server returned an invalid renewal URL")
 	}
 	return &DashboardRedirectURLResp{
@@ -2363,8 +2424,8 @@ func (a *Agent) executeDashboardPenDelete(
 		st, msg := homeAPIErrorStatus(code, err)
 		return nil, st, errors.New(msg)
 	}
-	parsedURL, safeURL, ok := validateStrictHTTPSURLParsed(apiResp.URL)
-	if !ok || !strings.HasPrefix(parsedURL.Fragment, "delete=") || len(parsedURL.Fragment) <= len("delete=") {
+	safeURL, ok := a.validatePinnedBillingActionURL(apiResp.URL, "delete=")
+	if !ok {
 		return nil, http.StatusBadGateway, errors.New("control server returned an invalid pen delete URL")
 	}
 	return &DashboardRedirectURLResp{

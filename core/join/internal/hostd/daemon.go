@@ -2347,8 +2347,10 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 			return http.ErrUseLastResponse
 		},
 		Transport: &http.Transport{
-			DialContext:     func(dctx context.Context, _, addr string) (net.Conn, error) { return meshAgent.Dial(dctx, addr) },
-			TLSClientConfig: &tls.Config{RootCAs: pool},
+			DialContext:         func(dctx context.Context, _, addr string) (net.Conn, error) { return meshAgent.Dial(dctx, addr) },
+			TLSClientConfig:     &tls.Config{RootCAs: pool},
+			MaxIdleConnsPerHost: 2,
+			IdleConnTimeout:     15 * time.Second,
 		},
 	}
 

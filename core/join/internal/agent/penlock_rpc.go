@@ -192,6 +192,7 @@ func (a *Agent) meshHTTPClient() (*http.Client, error) {
 			return http.ErrUseLastResponse
 		},
 		Transport: &http.Transport{
+			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 				return a.Dial(ctx, addr)
 			},
@@ -212,6 +213,7 @@ func (a *Agent) controlSyncHTTPClient() (*http.Client, error) {
 			return http.ErrUseLastResponse
 		},
 		Transport: &http.Transport{
+			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 				host, port, err := net.SplitHostPort(addr)
 				if err != nil {
@@ -238,6 +240,7 @@ func (a *Agent) bootstrapCoreHTTPClient() (*http.Client, error) {
 			return http.ErrUseLastResponse
 		},
 		Transport: &http.Transport{
+			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 				return a.dialVerifiedCoreForBootstrap(ctx, addr)
 			},

@@ -303,9 +303,10 @@ func fetchPenDirectoryNames(ctx context.Context, cfg *state.AgentConfig) ([]stri
 	hc := &http.Client{
 		Timeout: dirFetchTimeout,
 		Transport: &http.Transport{
-			Proxy:           http.ProxyURL(pu),
-			DialContext:     loopbackdns.NewDialContext(&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}),
-			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+			DisableKeepAlives: true,
+			Proxy:             http.ProxyURL(pu),
+			DialContext:       loopbackdns.NewDialContext(&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}),
+			TLSClientConfig:   &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
 		},
 	}
 	zone := normalizeDNSName(cfg.Zone)

@@ -3272,30 +3272,41 @@ func TestAdversarialSiteNamespaceDNSPoisoningAndTombstoneProxy(t *testing.T) {
 		"revsite."+zone,
 	)
 
-	startTLSUpstream := func(body string) (net.Listener, *atomic.Int64) {
+	startTLSUpstream := func(body string) (net.Listener, *atomic.Int64, *atomic.Int32) {
 		var rx atomic.Int64
+		var active atomic.Int32
 		ln, lerr := net.Listen("tcp", "127.0.0.1:0")
 		if lerr != nil {
 			t.Fatal(lerr)
 		}
 		cln := &advCountingListener{Listener: ln, rxBytes: &rx}
-		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("X-Proto", r.Proto)
-			_, _ = io.WriteString(w, body)
-		})}
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Proto", r.Proto)
+				_, _ = io.WriteString(w, body)
+			}),
+			ConnState: func(_ net.Conn, st http.ConnState) {
+				switch st {
+				case http.StateNew:
+					active.Add(1)
+				case http.StateClosed, http.StateHijacked:
+					active.Add(-1)
+				}
+			},
+		}
 		go func() { _ = srv.Serve(tls.NewListener(cln, siteCerts.tlsCfg.Clone())) }()
 		t.Cleanup(func() {
 			_ = srv.Close()
 			_ = ln.Close()
 		})
-		return ln, &rx
+		return ln, &rx, &active
 	}
 
-	homeLn, homeRx := startTLSUpstream("verified-core-home")
-	malloryLn, malloryRx := startTLSUpstream("verified-mallory-app")
-	ownerHALn, ownerHARx := startTLSUpstream("verified-owner-ha")
-	revSiteLn, revSiteRx := startTLSUpstream("verified-revsite")
-	trapLn, trapRx := startTLSUpstream("poisoned-trap-peer")
+	homeLn, homeRx, _ := startTLSUpstream("verified-core-home")
+	malloryLn, malloryRx, malloryActive := startTLSUpstream("verified-mallory-app")
+	ownerHALn, ownerHARx, _ := startTLSUpstream("verified-owner-ha")
+	revSiteLn, revSiteRx, _ := startTLSUpstream("verified-revsite")
+	trapLn, trapRx, _ := startTLSUpstream("poisoned-trap-peer")
 
 	pfx := func(s string) *views.Slice[netip.Prefix] {
 		v := views.SliceOf([]netip.Prefix{netip.MustParsePrefix(s)})
@@ -3424,6 +3435,14 @@ func TestAdversarialSiteNamespaceDNSPoisoningAndTombstoneProxy(t *testing.T) {
 		}
 		if forceH2 && resp.ProtoMajor != 2 {
 			t.Fatalf("expected HTTP/2 inside CONNECT tunnel, got %s", resp.Proto)
+		}
+		// Close idle keep-alive/H2 transport connections and wait for the upstream
+		// server to observe close before Step 3 snapshots malloryRx, so asynchronous
+		// H2 SETTINGS ACK / TLS close_notify records never race Step 3's byte assertion.
+		tr.CloseIdleConnections()
+		closeDeadline := time.Now().Add(2 * time.Second)
+		for malloryActive.Load() > 0 && time.Now().Before(closeDeadline) {
+			time.Sleep(5 * time.Millisecond)
 		}
 	}
 

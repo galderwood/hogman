@@ -43,14 +43,17 @@ const (
 // unit tests can inject fakes locally and run in parallel without mutating
 // package-level globals.
 type leaveRunner struct {
-	ui              *ui.UI
-	configBase      func() string
-	sharesBase      func() string
-	leaveRisk       func(*state.AgentConfig) leaveRisk
-	probePenStatus  func(loginServer, caFile, caPEM string) penapi.PenStatus
-	leaveOne        func(leaveTarget) error
-	sweepStaleProxy func()
-	onTailscaleApp  func(string) bool
+	ui                  *ui.UI
+	configBase          func() string
+	sharesBase          func() string
+	leaveRisk           func(*state.AgentConfig) leaveRisk
+	probePenStatus      func(loginServer, caFile, caPEM string) penapi.PenStatus
+	fetchHomeMe         func(*state.AgentConfig) (penapi.MeView, error)
+	homeMeRetryBackoffs []time.Duration
+	homeMeMaxBudget     time.Duration
+	leaveOne            func(leaveTarget) error
+	sweepStaleProxy     func()
+	onTailscaleApp      func(string) bool
 }
 
 func defaultLeaveRunner(u *ui.UI) *leaveRunner {
@@ -567,6 +570,21 @@ func (r *leaveRunner) penLockLeaveRisk(dir string) leaveRisk {
 	return assessPenLockDirRisk(dir)
 }
 
+func defaultFetchHomeMe(cfg *state.AgentConfig) (penapi.MeView, error) {
+	c, err := penapi.PenClient(cfg)
+	if err != nil {
+		return penapi.MeView{}, err
+	}
+	var me penapi.MeView
+	if _, err := penapi.HomeAPI(c, cfg.Zone, "GET", "/me", nil, &me); err != nil {
+		return penapi.MeView{}, err
+	}
+	if me.Member.Handle == "" {
+		return penapi.MeView{}, errors.New("empty member handle in /api/me response")
+	}
+	return me, nil
+}
+
 func (r *leaveRunner) defaultAssessLeaveRisk(cfg *state.AgentConfig, controlCA string) leaveRisk {
 	dir := filepath.Join(r.cfgBase(), cfg.Zone)
 	// Pen Lock Owner Logout Guard: enforce locally pinned signing-key checks
@@ -574,28 +592,77 @@ func (r *leaveRunner) defaultAssessLeaveRisk(cfg *state.AgentConfig, controlCA s
 	if plRisk := r.penLockLeaveRisk(dir); plRisk != leaveRiskNone {
 		return plRisk
 	}
-	if st, d := agent.VerifyEndpointDetail(dir, cfg); d.Verified {
-		if st == agent.EndpointDeleted && d.Deleted {
-			return leaveRiskDeleted
+	checkVerifiedEndpoint := func() (leaveRisk, bool) {
+		if st, d := agent.VerifyEndpointDetail(dir, cfg); d.Verified {
+			if st == agent.EndpointDeleted && d.Deleted {
+				return leaveRiskDeleted, true
+			}
+			if st == agent.EndpointDown && d.NeedsLogin {
+				return leaveRiskRevoked, true
+			}
 		}
-		if st == agent.EndpointDown && d.NeedsLogin {
-			return leaveRiskRevoked
-		}
+		return leaveRiskUnknown, false
 	}
-	if c, err := penapi.PenClient(cfg); err == nil {
-		var me penapi.MeView
-		if _, err := penapi.HomeAPI(c, cfg.Zone, "GET", "/me", nil, &me); err == nil && me.Member.Handle != "" {
-			return leaveRiskFromMe(me)
-		}
+	if risk, ok := checkVerifiedEndpoint(); ok {
+		return risk
 	}
+	fetchMe := r.fetchHomeMe
+	if fetchMe == nil {
+		fetchMe = defaultFetchHomeMe
+	}
+	if me, err := fetchMe(cfg); err == nil && me.Member.Handle != "" {
+		return leaveRiskFromMe(me)
+	}
+
+	// Probe public gate status before retrying: return immediately on verified
+	// deleted (410 JSON) or sleeping (503 JSON), and fail closed immediately on
+	// explicit non-200 HTTP errors (such as 404 or bare non-JSON 410).
+	shouldRetry := false
 	if cfg.LoginServer != "" && r.probePenStatus != nil {
-		switch r.probePenStatus(cfg.LoginServer, controlCA, cfg.ControlCA).Kind {
+		pst := r.probePenStatus(cfg.LoginServer, controlCA, cfg.ControlCA)
+		switch pst.Kind {
 		case penapi.PenStatusDeleted:
 			return leaveRiskDeleted
 		case penapi.PenStatusSleeping:
 			return leaveRiskSleeping
+		case penapi.PenStatusActive:
+			// Gate says the pen is active; local DERP/mesh may still be
+			// recovering from sleep/wake backoff or a brief network blip (I-116).
+			shouldRetry = true
+		case penapi.PenStatusUnreachable:
+			// Retry boundedly only on transport-level blips (StatusCode == 0),
+			// never on explicit HTTP error codes (404, non-JSON 410, etc.).
+			shouldRetry = pst.StatusCode == 0
 		}
 	}
+	if !shouldRetry {
+		return leaveRiskUnknown
+	}
+
+	backoffs := r.homeMeRetryBackoffs
+	if backoffs == nil {
+		backoffs = []time.Duration{1 * time.Second, 2 * time.Second}
+	}
+	maxBudget := r.homeMeMaxBudget
+	if maxBudget <= 0 {
+		maxBudget = 25 * time.Second
+	}
+	deadline := time.Now().Add(maxBudget)
+	for _, wait := range backoffs {
+		if time.Now().After(deadline) {
+			break
+		}
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		if risk, ok := checkVerifiedEndpoint(); ok {
+			return risk
+		}
+		if me, err := fetchMe(cfg); err == nil && me.Member.Handle != "" {
+			return leaveRiskFromMe(me)
+		}
+	}
+	// Fail closed: never allow unforced leave when ownership cannot be confirmed.
 	return leaveRiskUnknown
 }
 

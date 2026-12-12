@@ -54,6 +54,26 @@ func TestStartShAutoUpdateAndJoinBehavior(t *testing.T) {
 	if !strings.Contains(string(rawOrigStart), pinnedDecl) {
 		t.Fatalf("core/join-page/start.sh pinned Ed25519 keyring does not match releasesig.PinnedReleaseEd25519PubKeysPEM")
 	}
+	if !strings.Contains(string(rawOrigStart), `HOGMAN_BAKED_HOST=""`) {
+		t.Fatal(`start.sh missing HOGMAN_BAKED_HOST="" placeholder`)
+	}
+	// Guard against {n} interval quantifiers in start.sh awk regexes
+	// (broken on Debian 12 / Ubuntu 22.04 mawk 1.3.4-20200120).
+	if regexp.MustCompile(`/[^/\n]*\{[0-9]+(,[0-9]*)?\}[^/\n]*/`).Match(rawOrigStart) {
+		t.Fatal("start.sh contains a non-portable {n} regex interval")
+	}
+
+	// Runtime start.sh execution requires OpenSSL 3+ (-rawin) or macOS osascript
+	// to verify Ed25519 release signatures. Minimal Go build containers such as
+	// deploy/build-bins.sh's golang:1.27-alpine omit openssl; fail closed on
+	// GitHub Actions host runners (e2e.yml / macos-client) so full runtime
+	// coverage can never silently skip there.
+	if !startShEd25519VerifierAvailable() {
+		if os.Getenv("GITHUB_ACTIONS") == "true" {
+			t.Fatal("start.sh Ed25519 verifier (OpenSSL 3+ or macOS osascript) missing on GitHub Actions runner")
+		}
+		t.Skip("skipping start.sh runtime Ed25519 checks: neither OpenSSL 3+ nor macOS osascript is installed in this container")
+	}
 
 	// Generate an ephemeral Ed25519 test keypair and substitute ONLY the pinned
 	// keyring constant into a temp test copy of start.sh (zero runtime bypass env vars).
@@ -646,4 +666,21 @@ sys.exit(proc.wait())
 			t.Fatalf("case 13e (bare pen/code with share) failed: err=%v out=%s", err, out)
 		}
 	}
+}
+
+func startShEd25519VerifierAvailable() bool {
+	if _, err := exec.LookPath("openssl"); err == nil {
+		out, _ := exec.Command("openssl", "pkeyutl", "-help").CombinedOutput()
+		if strings.Contains(string(out), "-rawin") {
+			return true
+		}
+		if runtime.GOOS == "darwin" {
+			if _, err := os.Stat("/usr/bin/osascript"); err == nil {
+				if _, err := os.Stat("/usr/bin/shasum"); err == nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

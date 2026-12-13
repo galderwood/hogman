@@ -144,8 +144,9 @@ async function flushMicrotasks(rounds = 32) {
   }
 }
 
-async function bootDashboardApp(pendingApprovals) {
+async function bootDashboardApp(pendingApprovals, opts = {}) {
   const zone = 'alpha.pens.example.test';
+  const machines = Array.isArray(opts.machines) ? opts.machines : [];
   const byId = new Map();
   const getById = (id) => {
     if (!byId.has(id)) byId.set(id, new FakeNode('div', id));
@@ -180,8 +181,12 @@ async function bootDashboardApp(pendingApprovals) {
   };
 
   const approveRequests = [];
-  const fetchMock = async (reqPath, opts = {}) => {
-    const method = (opts.method || 'GET').toUpperCase();
+  const removeDeviceRequests = [];
+  const removeSiteRequests = [];
+  const machineOverviewRequests = [];
+  const machineShareRequests = [];
+  const fetchMock = async (reqPath, fetchOpts = {}) => {
+    const method = (fetchOpts.method || 'GET').toUpperCase();
     if (method === 'POST' && reqPath === '/api/auth') {
       return {
         ok: true,
@@ -231,7 +236,7 @@ async function bootDashboardApp(pendingApprovals) {
               owners: 1,
             },
             pending_approvals: pendingApprovals,
-            machines: [],
+            machines,
             sites: [],
             devices: [],
             members: [],
@@ -240,7 +245,7 @@ async function bootDashboardApp(pendingApprovals) {
       };
     }
     if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zone)}/approve-machine`) {
-      const payload = JSON.parse(opts.body);
+      const payload = JSON.parse(fetchOpts.body);
       approveRequests.push(payload);
       return {
         ok: true,
@@ -254,6 +259,80 @@ async function bootDashboardApp(pendingApprovals) {
             display_name: payload.display_name || '',
             warnings: [],
           };
+        },
+      };
+    }
+    if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zone)}/remove-device`) {
+      const payload = JSON.parse(fetchOpts.body);
+      removeDeviceRequests.push(payload);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, device_id: payload.device_id };
+        },
+      };
+    }
+    if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zone)}/remove-site`) {
+      const payload = JSON.parse(fetchOpts.body);
+      removeSiteRequests.push(payload);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true };
+        },
+      };
+    }
+    if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zone)}/machine/overview`) {
+      const payload = JSON.parse(fetchOpts.body);
+      machineOverviewRequests.push(payload);
+      if (opts.machineOverviewHandler) {
+        return opts.machineOverviewHandler(payload);
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            console_fqdn: payload.console_fqdn,
+            shares: [],
+            services: [],
+          };
+        },
+      };
+    }
+    if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zone)}/machine/folders`) {
+      const payload = JSON.parse(fetchOpts.body);
+      if (opts.machineFoldersHandler) {
+        return opts.machineFoldersHandler(payload);
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            root: '/home/alice',
+            path: '/home/alice/Photos',
+            parent: '/home/alice',
+            file_count: 3,
+            shortcuts: [{ name: 'Photos', path: '/home/alice/Photos' }],
+            dirs: [{ name: '2026', path: '/home/alice/Photos/2026' }],
+          };
+        },
+      };
+    }
+    if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zone)}/machine/share`) {
+      const payload = JSON.parse(fetchOpts.body);
+      machineShareRequests.push(payload);
+      if (opts.machineShareHandler) {
+        return opts.machineShareHandler(payload);
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, fqdn: `${payload.name}.${zone}` };
         },
       };
     }
@@ -281,7 +360,14 @@ async function bootDashboardApp(pendingApprovals) {
   assert.equal(byId.get('pen-unavailable-body')?.textContent || '', '', 'unexpected pen unavailable error during dashboard boot');
   assert.equal(collectText(byId.get('toast')), '', 'unexpected toast error during dashboard boot');
 
-  return { byId, approveRequests };
+  return {
+    byId,
+    approveRequests,
+    removeDeviceRequests,
+    removeSiteRequests,
+    machineOverviewRequests,
+    machineShareRequests,
+  };
 }
 
 test('dashboard pending approval card renders and submits single combined console-site SAS for server with console', async () => {
@@ -444,4 +530,277 @@ test('dashboard pending approval card never submits verified_console_site_sas wh
   assert.equal(approveRequests.length, 1);
   assert.equal(approveRequests[0].verified_sas, '456-789');
   assert.equal(Object.prototype.hasOwnProperty.call(approveRequests[0], 'verified_console_site_sas'), false);
+});
+
+test('shares-only servers render cleanly in Servers and Home views, are non-clickable, and remove via /remove-device', async () => {
+  const { byId, removeDeviceRequests, removeSiteRequests, machineOverviewRequests } = await bootDashboardApp([], {
+    machines: [
+      {
+        console_fqdn: 'c123456789ab.alpha.pens.example.test',
+        short_name: 'c123456789ab',
+        display_name: 'Primary Box',
+        device_name: 'primary-box',
+        member: 'alice',
+        approved: true,
+        needs_site_approval: false,
+        online: true,
+        can_manage: true,
+        remove_device_id: 11,
+      },
+      {
+        console_fqdn: '',
+        short_name: '',
+        display_name: 'backup-nas',
+        device_name: 'backup-nas',
+        node_pubkey_hex: 'aa'.repeat(32),
+        member: 'alice',
+        approved: true,
+        needs_site_approval: false,
+        shares_only: true,
+        online: true,
+        can_manage: true,
+        remove_device_id: 42,
+      },
+      {
+        console_fqdn: '',
+        short_name: '',
+        display_name: 'bob-nas',
+        device_name: 'bob-nas',
+        node_pubkey_hex: 'bb'.repeat(32),
+        member: 'bob',
+        approved: true,
+        needs_site_approval: false,
+        shares_only: true,
+        online: false,
+        can_manage: false,
+        remove_device_id: null,
+      },
+    ],
+  });
+
+  // Servers view
+  const serversList = byId.get('servers-list');
+  assert.equal(serversList.children.length, 3, 'expected 3 server cards in #servers-list');
+
+  const consoleCard = serversList.children[0];
+  assert.equal(consoleCard.classList.contains('row-card-clickable'), true);
+  assert.ok(findButton(consoleCard, 'Manage shares →'));
+  assert.doesNotMatch(collectText(consoleCard), /Shares only/);
+
+  const sharesOnlyCard = serversList.children[1];
+  assert.equal(sharesOnlyCard.classList.contains('row-card-clickable'), false, 'shares-only card must not be clickable');
+  const sharesOnlyText = collectText(sharesOnlyCard);
+  assert.match(sharesOnlyText, /backup-nas/);
+  assert.match(sharesOnlyText, /Online/);
+  assert.match(sharesOnlyText, /Shares only/);
+  assert.match(sharesOnlyText, /Added by alice/);
+  assert.match(sharesOnlyText, /Share folders or apps from Terminal on this computer using/);
+  assert.match(sharesOnlyText, /hogman share/);
+  assert.equal(findButton(sharesOnlyCard, 'Manage shares →'), null);
+  assert.equal(findButton(sharesOnlyCard, 'Approve'), null);
+  assert.equal(findButton(sharesOnlyCard, 'Rename'), null);
+  const removeBtn = findButton(sharesOnlyCard, 'Remove');
+  assert.ok(removeBtn, 'manageable shares-only card must keep Remove button');
+
+  // Clicking card body must NOT open machine detail view.
+  await sharesOnlyCard.dispatch('click', { target: { closest: () => null }, preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(machineOverviewRequests.length, 0, 'clicking shares-only card must not load machine detail');
+
+  // Press-twice Remove calls /remove-device (NOT /remove-site).
+  await removeBtn.dispatch('click');
+  assert.equal(removeBtn.textContent, 'Click again to remove');
+  assert.equal(removeDeviceRequests.length, 0);
+  await removeBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(removeDeviceRequests.length, 1);
+  assert.deepEqual(removeDeviceRequests[0], { device_id: 42 });
+  assert.equal(removeSiteRequests.length, 0);
+
+  // Unmanageable shares-only card shows Offline + Shares only and no Remove button or misleading hint.
+  const otherCard = serversList.children[2];
+  assert.equal(otherCard.classList.contains('row-card-clickable'), false);
+  const otherText = collectText(otherCard);
+  assert.match(otherText, /bob-nas/);
+  assert.match(otherText, /Offline/);
+  assert.match(otherText, /Shares only/);
+  assert.doesNotMatch(otherText, /Stop this server's shares first/);
+  assert.equal(findButton(otherCard, 'Remove'), null);
+
+  // Home view summary also renders shares-only servers cleanly without manage actions.
+  const homeList = byId.get('home-servers-list');
+  assert.equal(homeList.children.length, 3);
+  const homeSharesOnly = homeList.children[1];
+  assert.equal(homeSharesOnly.classList.contains('row-card-clickable'), false);
+  assert.match(collectText(homeSharesOnly), /Shares only/);
+  assert.match(collectText(homeSharesOnly), /hogman share/);
+  assert.equal(findButton(homeSharesOnly, 'Remove'), null);
+  assert.equal(findButton(homeSharesOnly, 'Manage shares →'), null);
+});
+
+test('share port and folder modals show spinner, polite status line, and disabled inputs during submit, and clear on error and success', async () => {
+  let pendingResolve = null;
+  const shareResponses = [];
+  const nextDeferredResponse = () =>
+    new Promise((resolve) => {
+      pendingResolve = resolve;
+    });
+
+  const { byId, machineShareRequests } = await bootDashboardApp([], {
+    machines: [
+      {
+        console_fqdn: 'c123456789ab.alpha.pens.example.test',
+        short_name: 'c123456789ab',
+        display_name: 'Primary Box',
+        device_name: 'primary-box',
+        member: 'alice',
+        approved: true,
+        needs_site_approval: false,
+        online: true,
+        can_manage: true,
+        remove_device_id: 11,
+      },
+    ],
+    machineShareHandler: () => {
+      shareResponses.push('called');
+      return nextDeferredResponse();
+    },
+  });
+
+  // Open machine detail via the console-backed server card's Manage shares button.
+  const manageBtn = findButton(byId.get('servers-list').children[0], 'Manage shares →');
+  assert.ok(manageBtn);
+  await manageBtn.dispatch('click');
+  await flushMicrotasks();
+
+  const expectedStatus = 'Issuing HTTPS certificate and publishing… (usually 10–20 seconds)';
+
+  // --- 1. Port share modal: error clears busy state, success closes & clears busy state ---
+  await byId.get('machine-share-port-btn').dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('port-modal').hidden, false);
+  assert.equal(byId.get('port-share-status').hidden, true);
+
+  byId.get('port-target-input').value = '8080';
+  byId.get('port-site-name').value = 'media';
+  byId.get('port-site-note').value = 'Media server';
+
+  const portSubmitPromise1 = byId.get('port-share-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks(8);
+
+  // In-flight assertions: spinner in button, polite status visible, inputs disabled.
+  assert.equal(byId.get('port-share-status').hidden, false, 'port share status must be visible while submitting');
+  assert.equal(byId.get('port-share-status-text').textContent, expectedStatus);
+  assert.equal(byId.get('port-submit-btn').disabled, true);
+  assert.equal(byId.get('port-submit-btn').getAttribute('aria-busy'), 'true');
+  assert.equal(byId.get('port-submit-btn').querySelectorAll('.spinner').length, 1);
+  assert.match(collectText(byId.get('port-submit-btn')), /Sharing…/);
+  assert.equal(byId.get('port-target-input').disabled, true);
+  assert.equal(byId.get('port-site-name').disabled, true);
+  assert.equal(byId.get('port-site-note').disabled, true);
+  assert.equal(byId.get('port-cancel-btn').disabled, true);
+  assert.equal(byId.get('port-modal-close').disabled, true);
+
+  // Resolve with server error -> spinner & status must clear, inputs re-enabled.
+  pendingResolve({
+    ok: false,
+    status: 502,
+    async json() {
+      return { error: 'ACME DNS challenge timed out' };
+    },
+  });
+  await portSubmitPromise1;
+  await flushMicrotasks();
+
+  assert.equal(byId.get('port-share-error').hidden, false);
+  assert.match(byId.get('port-share-error').textContent, /ACME DNS challenge timed out/);
+  assert.equal(byId.get('port-share-status').hidden, true);
+  assert.equal(byId.get('port-share-status-text').textContent, '');
+  assert.equal(byId.get('port-submit-btn').disabled, false);
+  assert.equal(byId.get('port-submit-btn').getAttribute('aria-busy'), null);
+  assert.equal(byId.get('port-submit-btn').querySelectorAll('.spinner').length, 0);
+  assert.equal(byId.get('port-submit-btn').textContent, 'Share');
+  assert.equal(byId.get('port-target-input').disabled, false);
+  assert.equal(byId.get('port-site-name').disabled, false);
+  assert.equal(byId.get('port-site-note').disabled, false);
+  assert.equal(byId.get('port-cancel-btn').disabled, false);
+
+  // Retry and succeed -> modal closes and status/spinner clear cleanly.
+  const portSubmitPromise2 = byId.get('port-share-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks(8);
+  assert.equal(byId.get('port-share-status').hidden, false);
+  pendingResolve({
+    ok: true,
+    status: 200,
+    async json() {
+      return { ok: true, fqdn: 'media.alpha.pens.example.test' };
+    },
+  });
+  await portSubmitPromise2;
+  await flushMicrotasks();
+  assert.equal(byId.get('port-modal').hidden, true);
+  assert.equal(byId.get('port-share-status').hidden, true);
+  assert.equal(byId.get('port-submit-btn').querySelectorAll('.spinner').length, 0);
+  assert.equal(byId.get('port-target-input').disabled, false);
+
+  // --- 2. Folder share modal: busy state while submitting, clears on error and success ---
+  await byId.get('machine-share-folder-btn').dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('folder-modal').hidden, false);
+  assert.equal(byId.get('folder-share-status').hidden, true);
+  byId.get('folder-site-name').value = 'photos';
+
+  const folderSubmitPromise1 = byId.get('folder-share-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks(8);
+
+  assert.equal(byId.get('folder-share-status').hidden, false, 'folder share status must be visible while submitting');
+  assert.equal(byId.get('folder-share-status-text').textContent, expectedStatus);
+  assert.equal(byId.get('folder-submit-btn').disabled, true);
+  assert.equal(byId.get('folder-submit-btn').getAttribute('aria-busy'), 'true');
+  assert.equal(byId.get('folder-submit-btn').querySelectorAll('.spinner').length, 1);
+  assert.equal(byId.get('folder-path-input').disabled, true);
+  assert.equal(byId.get('folder-site-name').disabled, true);
+  assert.equal(byId.get('folder-site-note').disabled, true);
+  assert.equal(byId.get('folder-go-btn').disabled, true);
+  assert.equal(byId.get('folder-up-btn').disabled, true);
+  assert.equal(byId.get('folder-cancel-btn').disabled, true);
+  assert.equal(byId.get('folder-modal-close').disabled, true);
+
+  pendingResolve({
+    ok: false,
+    status: 500,
+    async json() {
+      return { error: 'certificate issuance failed' };
+    },
+  });
+  await folderSubmitPromise1;
+  await flushMicrotasks();
+
+  assert.equal(byId.get('folder-share-error').hidden, false);
+  assert.equal(byId.get('folder-share-status').hidden, true);
+  assert.equal(byId.get('folder-submit-btn').disabled, false);
+  assert.equal(byId.get('folder-submit-btn').querySelectorAll('.spinner').length, 0);
+  assert.equal(byId.get('folder-path-input').disabled, false);
+  assert.equal(byId.get('folder-go-btn').disabled, false);
+  assert.equal(byId.get('folder-up-btn').disabled, false);
+
+  const folderSubmitPromise2 = byId.get('folder-share-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks(8);
+  assert.equal(byId.get('folder-share-status').hidden, false);
+  pendingResolve({
+    ok: true,
+    status: 200,
+    async json() {
+      return { ok: true, fqdn: 'photos.alpha.pens.example.test' };
+    },
+  });
+  await folderSubmitPromise2;
+  await flushMicrotasks();
+
+  assert.equal(byId.get('folder-modal').hidden, true);
+  assert.equal(byId.get('folder-share-status').hidden, true);
+  assert.equal(byId.get('folder-submit-btn').querySelectorAll('.spinner').length, 0);
+  assert.equal(byId.get('folder-path-input').disabled, false);
+  assert.equal(machineShareRequests.length, 4);
+  assert.equal(shareResponses.length, 4);
 });

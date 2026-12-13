@@ -4,6 +4,7 @@
   const SESSION_STORAGE_KEY = "hogman_dashboard_session_v1";
   const HOME_POLL_MS = 4000;
   const CONNECT_POLL_MS = 2500;
+  const SHARE_PROGRESS_MSG = "Issuing HTTPS certificate and publishing… (usually 10–20 seconds)";
   const RESERVED_SITE_NAMES = new Set([
     "home",
     "www",
@@ -104,10 +105,13 @@
     folderRoot: "",
     folderParent: "",
     folderNameDirty: false,
+    folderShareInFlight: false,
     // Port share modal state
     portNameDirty: false,
+    portShareInFlight: false,
     // Dangerous-target 409 confirmation state
     pendingDangerShare: null, // { payload, kind, confirmToken, onSuccess, onReset }
+    dangerShareInFlight: false,
     // Monotonic request guards
     penReqSeq: 0,
     machineReqSeq: 0,
@@ -281,6 +285,8 @@
     folderUrlPreview: document.getElementById("folder-url-preview"),
     folderSiteNote: document.getElementById("folder-site-note"),
     folderShareError: document.getElementById("folder-share-error"),
+    folderShareStatus: document.getElementById("folder-share-status"),
+    folderShareStatusText: document.getElementById("folder-share-status-text"),
     folderCancelBtn: document.getElementById("folder-cancel-btn"),
     folderSubmitBtn: document.getElementById("folder-submit-btn"),
 
@@ -293,6 +299,8 @@
     portUrlPreview: document.getElementById("port-url-preview"),
     portSiteNote: document.getElementById("port-site-note"),
     portShareError: document.getElementById("port-share-error"),
+    portShareStatus: document.getElementById("port-share-status"),
+    portShareStatusText: document.getElementById("port-share-status-text"),
     portCancelBtn: document.getElementById("port-cancel-btn"),
     portSubmitBtn: document.getElementById("port-submit-btn"),
 
@@ -301,6 +309,8 @@
     dangerConfirmClose: document.getElementById("danger-confirm-close"),
     dangerConfirmReason: document.getElementById("danger-confirm-reason"),
     dangerConfirmError: document.getElementById("danger-confirm-error"),
+    dangerConfirmStatus: document.getElementById("danger-confirm-status"),
+    dangerConfirmStatusText: document.getElementById("danger-confirm-status-text"),
     dangerConfirmCancel: document.getElementById("danger-confirm-cancel"),
     dangerConfirmSubmit: document.getElementById("danger-confirm-submit"),
   };
@@ -881,8 +891,11 @@
   }
 
   function normalizeMachine(raw, zone) {
-    const consoleFQDN = raw.console_fqdn || "";
-    const shortName = raw.console_short_name || raw.short_name || shortNameFromFQDN(consoleFQDN, zone);
+    const consoleFQDN = String(raw.console_fqdn || "").trim();
+    const sharesOnly = Boolean(raw.shares_only || !consoleFQDN);
+    const shortName = sharesOnly
+      ? ""
+      : (raw.console_short_name || raw.short_name || shortNameFromFQDN(consoleFQDN, zone));
     const hostname = raw.device_name || raw.hostname || "";
     const displayName = raw.display_name || raw.note || hostname || shortName || "Server";
     const siteSASCode = raw.site_sas_code || raw.site_sas || raw.console_site_sas || "";
@@ -895,14 +908,15 @@
       raw,
       displayName,
       hostname,
-      consoleFQDN,
+      consoleFQDN: sharesOnly ? "" : consoleFQDN,
       shortName,
+      sharesOnly,
       removeDeviceID,
       canManage: raw.can_manage !== false,
       owner: raw.owner || raw.handle || raw.member || "",
       online: Boolean(raw.online),
       lastSeen: raw.last_seen || "",
-      needsSiteApproval: Boolean(raw.needs_site_approval),
+      needsSiteApproval: sharesOnly ? false : Boolean(raw.needs_site_approval),
       siteSASCode,
       siteSASWords,
       serverTarget: raw.server_target || raw.node_pubkey_hex || raw.node_key || hostname,
@@ -1358,11 +1372,11 @@
   function buildServerCard(m, opts) {
     const showManageActions = Boolean(opts && opts.showManageActions);
     const canSign = canPerformPenLockSigning();
-    const canOpenDetail = !m.needsSiteApproval && Boolean(m.consoleFQDN);
+    const canOpenDetail = !m.sharesOnly && !m.needsSiteApproval && Boolean(m.consoleFQDN);
 
     const card = el(
       "div",
-      (m.needsSiteApproval ? "row-card row-card-amber" : "row-card") +
+      (!m.sharesOnly && m.needsSiteApproval ? "row-card row-card-amber" : "row-card") +
         (canOpenDetail ? " row-card-clickable" : "")
     );
 
@@ -1379,7 +1393,9 @@
 
     titleLine.appendChild(el("span", "row-title", m.displayName));
     titleLine.appendChild(makeBadge(m.online ? "green" : "muted", m.online ? "Online" : "Offline", true));
-    if (m.needsSiteApproval) {
+    if (m.sharesOnly) {
+      titleLine.appendChild(makeBadge("muted", "Shares only", false));
+    } else if (m.needsSiteApproval) {
       titleLine.appendChild(makeBadge("amber", "Needs approval", false));
     }
     left.appendChild(titleLine);
@@ -1390,7 +1406,7 @@
     if (m.platform) metaParts.push(formatPlatform(m.platform));
     if (m.owner) metaParts.push("Added by " + m.owner);
     if (!m.online && m.lastSeen) metaParts.push("Last seen " + formatRelativeTime(m.lastSeen));
-    if (showManageActions && m.canManage && !m.removeDeviceID) {
+    if (!m.sharesOnly && showManageActions && m.canManage && !m.removeDeviceID) {
       metaParts.push("Stop this server's shares first to disconnect it");
     }
     if (metaParts.length) {
@@ -1398,7 +1414,13 @@
       left.appendChild(meta);
     }
 
-    if (m.needsSiteApproval && m.siteSASCode) {
+    if (m.sharesOnly) {
+      const hint = el("div", "row-hint");
+      hint.appendChild(document.createTextNode("Share folders or apps from Terminal on this computer using "));
+      hint.appendChild(el("code", "", "hogman share"));
+      hint.appendChild(document.createTextNode("."));
+      left.appendChild(hint);
+    } else if (m.needsSiteApproval && m.siteSASCode) {
       const sasLine = el("div", "sas-line");
       sasLine.appendChild(el("span", "muted", "Verification code:"));
       sasLine.appendChild(el("span", "sas-code", m.siteSASCode));
@@ -1408,7 +1430,7 @@
     const right = el("div", "row-right");
     const inlineKey = "machine:" + (m.shortName || m.consoleFQDN || m.displayName);
 
-    if (m.needsSiteApproval) {
+    if (!m.sharesOnly && m.needsSiteApproval) {
       const approveBtn = el("button", "btn btn-primary btn-sm", "Approve");
       approveBtn.type = "button";
       if (!canSign) {
@@ -1434,7 +1456,7 @@
         });
       }
       right.appendChild(approveBtn);
-    } else if (m.consoleFQDN) {
+    } else if (!m.sharesOnly && m.consoleFQDN) {
       const manageBtn = el("button", "btn btn-primary btn-sm", "Manage shares →");
       manageBtn.type = "button";
       manageBtn.addEventListener("click", () => openMachineDetail(m));
@@ -1442,7 +1464,7 @@
     }
 
     let renameForm = null;
-    if (showManageActions && m.shortName && m.canManage) {
+    if (!m.sharesOnly && showManageActions && m.shortName && m.canManage) {
       const renameBtn = el("button", "btn btn-secondary btn-sm", "Rename");
       renameBtn.type = "button";
       renameForm = el("form", "inline-form");
@@ -1496,25 +1518,33 @@
       right.appendChild(renameBtn);
     }
 
-    if (showManageActions && m.canManage) {
+    if (showManageActions && m.canManage && (!m.sharesOnly || m.removeDeviceID)) {
       const removeBtn = el("button", "btn btn-danger btn-sm", "Remove");
       removeBtn.type = "button";
       if (!m.removeDeviceID) {
         removeBtn.disabled = true;
         removeBtn.title = "Stop this server's shares first to disconnect it";
       } else {
+        const removeKey =
+          "rm-machine:" + (m.consoleFQDN || m.shortName || m.removeDeviceID || m.serverTarget || m.displayName);
         removeBtn.addEventListener("click", async () => {
-          if (!pressTwice("rm-machine:" + (m.consoleFQDN || m.shortName), removeBtn, "Click again to remove")) {
+          if (!pressTwice(removeKey, removeBtn, "Click again to remove")) {
             return;
           }
           removeBtn.disabled = true;
           removeBtn.textContent = "Removing…";
           try {
-            await apiPost(penAPI("/remove-site"), {
-              short_name: m.shortName,
-              fqdn: m.consoleFQDN,
-              remove_device_id: m.removeDeviceID,
-            });
+            if (m.sharesOnly || !m.shortName) {
+              await apiPost(penAPI("/remove-device"), {
+                device_id: m.removeDeviceID,
+              });
+            } else {
+              await apiPost(penAPI("/remove-site"), {
+                short_name: m.shortName,
+                fqdn: m.consoleFQDN,
+                remove_device_id: m.removeDeviceID,
+              });
+            }
             showToast("Removed " + m.displayName + ".");
             await refreshCurrentPen(true);
           } catch (err) {
@@ -2559,6 +2589,7 @@
   // --- Server Detail View ---
 
   async function openMachineDetail(machine) {
+    if (!machine || machine.sharesOnly || !machine.consoleFQDN) return;
     state.machineReturnView = state.activeView || "home";
     state.activeMachine = Object.assign({}, machine);
     state.machineOverview = null;
@@ -2822,6 +2853,51 @@
 
   // --- Modal: Share a Folder ---
 
+  function setSubmitButtonBusy(btn, busy, idleLabel, busyLabel) {
+    if (!btn) return;
+    btn.replaceChildren();
+    if (busy) {
+      btn.textContent = "";
+      const sp = el("span", "spinner");
+      sp.setAttribute("aria-hidden", "true");
+      btn.appendChild(sp);
+      btn.appendChild(document.createTextNode(busyLabel || "Sharing…"));
+      btn.setAttribute("aria-busy", "true");
+    } else {
+      btn.textContent = idleLabel || "Share";
+      btn.removeAttribute("aria-busy");
+    }
+  }
+
+  function setShareStatusBusy(statusEl, textEl, busy) {
+    if (textEl) textEl.textContent = busy ? SHARE_PROGRESS_MSG : "";
+    if (statusEl) statusEl.hidden = !busy;
+  }
+
+  function setFolderModalBusy(busy) {
+    state.folderShareInFlight = busy;
+    setShareStatusBusy(els.folderShareStatus, els.folderShareStatusText, busy);
+    els.folderPathInput.disabled = busy;
+    els.folderSiteName.disabled = busy;
+    els.folderSiteNote.disabled = busy;
+    els.folderGoBtn.disabled = busy;
+    els.folderUpBtn.disabled = busy || !state.folderParent;
+    els.folderCancelBtn.disabled = busy;
+    els.folderModalClose.disabled = busy;
+    els.folderShortcuts.querySelectorAll("button").forEach((b) => {
+      b.disabled = busy;
+    });
+    els.folderList.querySelectorAll("button").forEach((b) => {
+      b.disabled = busy;
+    });
+    setSubmitButtonBusy(els.folderSubmitBtn, busy, "Share", "Sharing…");
+    if (busy) {
+      els.folderSubmitBtn.disabled = true;
+    } else {
+      updateFolderSubmitEnabled();
+    }
+  }
+
   function updateFolderPreview() {
     const pen = getPenInfo();
     const clean = els.folderSiteName.value.trim().toLowerCase();
@@ -2837,6 +2913,10 @@
   }
 
   function updateFolderSubmitEnabled() {
+    if (state.folderShareInFlight) {
+      els.folderSubmitBtn.disabled = true;
+      return;
+    }
     const cur = els.folderPathInput.value;
     els.folderSubmitBtn.disabled = !cur || isBareHomeRootPath(cur);
   }
@@ -2852,14 +2932,15 @@
     els.folderSiteNote.value = "";
     els.folderBrowseError.hidden = true;
     els.folderShareError.hidden = true;
+    setFolderModalBusy(false);
     els.folderSubmitBtn.disabled = true;
-    els.folderSubmitBtn.textContent = "Share";
     els.folderModal.hidden = false;
     updateFolderPreview();
     await browseMachineFolder("");
   }
 
   function closeFolderModal() {
+    setFolderModalBusy(false);
     els.folderModal.hidden = true;
   }
 
@@ -2886,9 +2967,9 @@
       state.folderParent = data.parent || "";
 
       els.folderPathInput.value = state.folderPath;
-      els.folderUpBtn.disabled = !state.folderParent;
+      els.folderUpBtn.disabled = state.folderShareInFlight || !state.folderParent;
       const isRoot = isBareHomeRootPath(state.folderPath);
-      els.folderSubmitBtn.disabled = isRoot || !state.folderPath;
+      updateFolderSubmitEnabled();
       els.folderStatusText.textContent = isRoot
         ? "Pick a subfolder to share (your entire home folder cannot be shared)."
         : "Selected folder ready to share:";
@@ -2933,6 +3014,18 @@
 
   // --- Modal: Share a Port / App ---
 
+  function setPortModalBusy(busy) {
+    state.portShareInFlight = busy;
+    setShareStatusBusy(els.portShareStatus, els.portShareStatusText, busy);
+    els.portTargetInput.disabled = busy;
+    els.portSiteName.disabled = busy;
+    els.portSiteNote.disabled = busy;
+    els.portCancelBtn.disabled = busy;
+    els.portModalClose.disabled = busy;
+    setSubmitButtonBusy(els.portSubmitBtn, busy, "Share", "Sharing…");
+    els.portSubmitBtn.disabled = busy;
+  }
+
   function updatePortPreview() {
     const pen = getPenInfo();
     const clean = els.portSiteName.value.trim().toLowerCase();
@@ -2949,14 +3042,14 @@
     els.portSiteName.value = p.name || "";
     els.portSiteNote.value = p.note || "";
     els.portShareError.hidden = true;
-    els.portSubmitBtn.disabled = false;
-    els.portSubmitBtn.textContent = "Share";
+    setPortModalBusy(false);
     updatePortPreview();
     els.portModal.hidden = false;
     (els.portTargetInput.value ? els.portSiteName : els.portTargetInput).focus();
   }
 
   function closePortModal() {
+    setPortModalBusy(false);
     els.portModal.hidden = true;
   }
 
@@ -3480,17 +3573,26 @@
 
   // --- Shared Machine Share Submission + HTTP 409 Dangerous Target Confirmation ---
 
+  function setDangerConfirmBusy(busy) {
+    state.dangerShareInFlight = busy;
+    setShareStatusBusy(els.dangerConfirmStatus, els.dangerConfirmStatusText, busy);
+    els.dangerConfirmCancel.disabled = busy;
+    els.dangerConfirmClose.disabled = busy;
+    setSubmitButtonBusy(els.dangerConfirmSubmit, busy, "Share anyway", "Sharing…");
+    els.dangerConfirmSubmit.disabled = busy;
+  }
+
   function openDangerConfirmModal(pending) {
     state.pendingDangerShare = pending;
     els.dangerConfirmReason.textContent =
       pending.reason || "This local service exposes sensitive controls on that server.";
     els.dangerConfirmError.hidden = true;
-    els.dangerConfirmSubmit.disabled = false;
-    els.dangerConfirmSubmit.textContent = "Share anyway";
+    setDangerConfirmBusy(false);
     els.dangerConfirmModal.hidden = false;
   }
 
   function closeDangerConfirmModal() {
+    setDangerConfirmBusy(false);
     els.dangerConfirmModal.hidden = true;
     state.pendingDangerShare = null;
   }
@@ -3546,10 +3648,9 @@
   els.dangerConfirmCancel.addEventListener("click", closeDangerConfirmModal);
   els.dangerConfirmSubmit.addEventListener("click", async () => {
     const p = state.pendingDangerShare;
-    if (!p) return;
+    if (!p || state.dangerShareInFlight) return;
     els.dangerConfirmError.hidden = true;
-    els.dangerConfirmSubmit.disabled = true;
-    els.dangerConfirmSubmit.textContent = "Sharing…";
+    setDangerConfirmBusy(true);
     const confirmedPayload = Object.assign({}, p.payload, {
       confirm_dangerous_target: p.confirmToken,
     });
@@ -3563,8 +3664,7 @@
           els.dangerConfirmError.textContent = errMsg;
           els.dangerConfirmError.hidden = false;
         }
-        els.dangerConfirmSubmit.disabled = false;
-        els.dangerConfirmSubmit.textContent = "Share anyway";
+        setDangerConfirmBusy(false);
       }
     );
   });
@@ -3573,15 +3673,15 @@
   els.folderModalClose.addEventListener("click", closeFolderModal);
   els.folderCancelBtn.addEventListener("click", closeFolderModal);
   els.folderUpBtn.addEventListener("click", () => {
-    if (state.folderParent) browseMachineFolder(state.folderParent);
+    if (!state.folderShareInFlight && state.folderParent) browseMachineFolder(state.folderParent);
   });
   els.folderGoBtn.addEventListener("click", () => {
-    browseMachineFolder(els.folderPathInput.value);
+    if (!state.folderShareInFlight) browseMachineFolder(els.folderPathInput.value);
   });
   els.folderPathInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      browseMachineFolder(els.folderPathInput.value);
+      if (!state.folderShareInFlight) browseMachineFolder(els.folderPathInput.value);
     }
   });
   els.folderPathInput.addEventListener("input", () => {
@@ -3599,7 +3699,7 @@
   });
   els.folderShareForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!state.activeMachine) return;
+    if (!state.activeMachine || state.folderShareInFlight) return;
     const target = els.folderPathInput.value;
     const name = els.folderSiteName.value.trim().toLowerCase();
     const note = els.folderSiteNote.value.trim();
@@ -3614,8 +3714,7 @@
       return;
     }
     els.folderShareError.hidden = true;
-    els.folderSubmitBtn.disabled = true;
-    els.folderSubmitBtn.textContent = "Sharing…";
+    setFolderModalBusy(true);
     await executeMachineShare(
       {
         console_fqdn: state.activeMachine.consoleFQDN,
@@ -3634,8 +3733,7 @@
           els.folderShareError.textContent = errMsg;
           els.folderShareError.hidden = false;
         }
-        els.folderSubmitBtn.textContent = "Share";
-        updateFolderSubmitEnabled();
+        setFolderModalBusy(false);
       }
     );
   });
@@ -3649,7 +3747,7 @@
   });
   els.portShareForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!state.activeMachine) return;
+    if (!state.activeMachine || state.portShareInFlight) return;
     const target = els.portTargetInput.value.trim();
     const name = els.portSiteName.value.trim().toLowerCase();
     const note = els.portSiteNote.value.trim();
@@ -3659,8 +3757,7 @@
       return;
     }
     els.portShareError.hidden = true;
-    els.portSubmitBtn.disabled = true;
-    els.portSubmitBtn.textContent = "Sharing…";
+    setPortModalBusy(true);
     await executeMachineShare(
       {
         console_fqdn: state.activeMachine.consoleFQDN,
@@ -3679,17 +3776,20 @@
           els.portShareError.textContent = errMsg;
           els.portShareError.hidden = false;
         }
-        els.portSubmitBtn.disabled = false;
-        els.portSubmitBtn.textContent = "Share";
+        setPortModalBusy(false);
       }
     );
   });
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (!els.dangerConfirmModal.hidden) closeDangerConfirmModal();
-    else if (!els.folderModal.hidden) closeFolderModal();
-    else if (!els.portModal.hidden) closePortModal();
+    if (!els.dangerConfirmModal.hidden) {
+      if (!state.dangerShareInFlight) closeDangerConfirmModal();
+    } else if (!els.folderModal.hidden) {
+      if (!state.folderShareInFlight) closeFolderModal();
+    } else if (!els.portModal.hidden) {
+      if (!state.portShareInFlight) closePortModal();
+    }
   });
 
   document.addEventListener("visibilitychange", () => {

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -3301,6 +3302,347 @@ func TestDashboardRejectNode(t *testing.T) {
 		}
 		if deleteCalls.Load() != 0 {
 			t.Fatalf("fail-closed reject-node made %d DELETE calls, want 0", deleteCalls.Load())
+		}
+	})
+}
+
+func TestDashboardOverview_SharesOnlyServers(t *testing.T) {
+	t.Parallel()
+	zone := "sharesonly.pens.example.test"
+	now := int64(1_760_000_000)
+
+	t.Run("pen_lock_enabled_shares_only_servers_and_security_guards", func(t *testing.T) {
+		a, tlPriv, edPriv, keyID, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+		ownerUID := uuid.Must(uuid.NewV7()).String()
+		selfNP := key.NewNode().Public()
+		selfRaw := penlock.NodePublicBytes(selfNP)
+
+		consoleSrvNP := key.NewNode().Public()
+		consoleSrvRaw := penlock.NodePublicBytes(consoleSrvNP)
+		sharesOnlyNP := key.NewNode().Public()
+		sharesOnlyRaw := penlock.NodePublicBytes(sharesOnlyNP)
+		sharesOnlyHex := hex.EncodeToString(sharesOnlyRaw[:])
+		prodNoKeyNP := key.NewNode().Public()
+		prodNoKeyRaw := penlock.NodePublicBytes(prodNoKeyNP)
+		prodNoKeyHex := hex.EncodeToString(prodNoKeyRaw[:])
+		pendSrvNP := key.NewNode().Public()
+		l2FilteredNP := key.NewNode().Public()
+		l2FilteredRaw := penlock.NodePublicBytes(l2FilteredNP)
+		injectedSrvNP := key.NewNode().Public()
+		removedGhostNP := key.NewNode().Public()
+		removedGhostRaw := penlock.NodePublicBytes(removedGhostNP)
+		revokedSrvNP := key.NewNode().Public()
+		revokedSrvRaw := penlock.NodePublicBytes(revokedSrvNP)
+
+		for _, raw := range [][]byte{
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, selfRaw, ownerUID, "alice", penlock.KindPersonal, "alice-laptop", now-100, now+3600),
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, consoleSrvRaw, ownerUID, "alice", penlock.KindServer, "desktop-console", now-100, now+3600),
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, sharesOnlyRaw, ownerUID, "alice", penlock.KindServer, "backup-nas", now-100, now+3600),
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, prodNoKeyRaw, ownerUID, "alice", penlock.KindServer, "mac-mini", now-100, now+3600),
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, l2FilteredRaw, ownerUID, "alice", penlock.KindServer, "filtered-nas", now-100, now+3600),
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, removedGhostRaw, ownerUID, "alice", penlock.KindServer, "removed-ghost", now-100, now+3600),
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, revokedSrvRaw, ownerUID, "alice", penlock.KindServer, "revoked-nas", now-100, now+3600),
+		} {
+			if err := a.PenLockMgr.MergeLocalDeviceAttestation(raw); err != nil {
+				t.Fatalf("MergeLocalDeviceAttestation: %v", err)
+			}
+		}
+
+		con1FQDN := "con1." + zone
+		if err := a.PenLockMgr.MergeLocalSiteAttestation(
+			signTestSiteAtt(t, edPriv, zone, sid, genHash, con1FQDN, consoleSrvRaw[:], ownerUID, 1, now-50, now+3600),
+		); err != nil {
+			t.Fatalf("MergeLocalSiteAttestation: %v", err)
+		}
+
+		// Revoke revokedSrvRaw via signed RevocationEntry.
+		seq, prevHash, keyAddedAUM, err := a.PenLockMgr.NextRevocationParams(keyID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revRaw, err := penlock.SignRevocationEntry(edPriv, penlock.RevocationEntry{
+			Version:     penlock.SchemaVersion,
+			PenZone:     zone,
+			TKAStateID:  sid[:],
+			Seq:         seq,
+			PrevHash:    prevHash[:],
+			KeyAddedAUM: keyAddedAUM[:],
+			IssuedAt:    now - 20,
+			Revocations: []penlock.RevocationTarget{{
+				TargetType: penlock.RevTargetNodePubKey,
+				PubKey:     revokedSrvRaw[:],
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := a.PenLockMgr.IngestRevocationEntries([][]byte{revRaw}); err != nil {
+			t.Fatal(err)
+		}
+
+		lc := &dashboardTestTKAClient{
+			initTestTKAClient: newInitTestTKAClient(tlPriv),
+			filteredPeers: []*ipnstate.TKAPeer{
+				{Name: "pend-nas.nodes." + zone, NodeKey: pendSrvNP},
+				{Name: "filtered-nas.nodes." + zone, NodeKey: l2FilteredNP},
+			},
+		}
+		lc.enabled = true
+
+		st := &ipnstate.Status{
+			Self: &ipnstate.PeerStatus{PublicKey: selfNP, Online: true, HostName: "alice-laptop"},
+			Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+				consoleSrvNP: {PublicKey: consoleSrvNP, Online: true, HostName: "desktop-console"},
+				sharesOnlyNP: {PublicKey: sharesOnlyNP, Online: true, HostName: "backup-nas"},
+				prodNoKeyNP: {
+					PublicKey:    prodNoKeyNP,
+					Online:       true,
+					HostName:     "mac-mini",
+					TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.13")},
+				},
+			},
+		}
+
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/api/me":
+				return jsonResp(http.StatusOK, `{
+					"member":{"id":1,"uid":"`+ownerUID+`","handle":"alice","role":"owner","status":"active"},
+					"this_device":{"id":1,"kind":"personal","name":"alice-laptop"},
+					"is_admin":true,"is_owner":true
+				}`), nil
+			case "/api/directory":
+				body, _ := json.Marshal([]dashboardDirectoryEntry{
+					{Name: con1FQDN, ShortName: "con1", Member: "alice", Note: "Machine console", Private: true, Unlisted: true, PenOnly: true, Online: boolPtr(true), CanManage: true, RemoveDeviceID: int64Ptr(11)},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			case "/api/admin/devices":
+				body, _ := json.Marshal([]dashboardDeviceAPIResp{
+					{ID: 1, Member: "alice", MemberUID: ownerUID, Kind: penlock.KindPersonal, Name: "alice-laptop", NodeKey: selfNP.String(), Online: boolPtr(true)},
+					{ID: 11, Member: "alice", MemberUID: ownerUID, Kind: penlock.KindServer, Name: "desktop-console", NodeKey: consoleSrvNP.String(), Online: boolPtr(true)},
+					{ID: 12, Member: "alice", MemberUID: ownerUID, Kind: penlock.KindServer, Name: "backup-nas", NodeKey: sharesOnlyNP.String(), Online: boolPtr(true), LastSeen: "2026-12-10T11:00:00Z"},
+					// Production registrar omits node_key (json:"-"); resolves via IPv4 / short name.
+					{ID: 13, Member: "alice", MemberUID: ownerUID, Kind: penlock.KindServer, Name: "mac-mini", IPv4: "100.64.0.13"},
+					{ID: 14, Member: "alice", MemberUID: ownerUID, Kind: penlock.KindServer, Name: "pend-nas", NodeKey: pendSrvNP.String(), Online: boolPtr(true)},
+					{ID: 15, Member: "alice", MemberUID: ownerUID, Kind: penlock.KindServer, Name: "filtered-nas", NodeKey: l2FilteredNP.String(), Online: boolPtr(true)},
+					// Control-injected unverified server (NOT in PinState) — MUST NOT appear in machines!
+					{ID: 16, Member: "alice", MemberUID: ownerUID, Kind: penlock.KindServer, Name: "evil-injected", NodeKey: injectedSrvNP.String(), Online: boolPtr(true)},
+					// Revoked server still returned by control — MUST NOT appear in machines!
+					{ID: 17, Member: "alice", MemberUID: ownerUID, Kind: penlock.KindServer, Name: "revoked-nas", NodeKey: revokedSrvNP.String(), Online: boolPtr(true)},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			case "/api/admin/members":
+				body, _ := json.Marshal([]dashboardMemberAPIResp{
+					{ID: 1, UID: ownerUID, Handle: "alice", Role: "owner", Status: "active"},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+
+		out, status, err := a.executeDashboardOverview(
+			context.Background(),
+			lc,
+			func(context.Context) (*ipnstate.Status, error) { return st, nil },
+			hc,
+		)
+		if err != nil || status != http.StatusOK || out == nil {
+			t.Fatalf("executeDashboardOverview: status=%d err=%v", status, err)
+		}
+
+		// Expect exactly 3 machines in deterministic order:
+		// [0] console-backed desktop-console (SharesOnly=false, not duplicated)
+		// [1] shares-only backup-nas (SharesOnly=true)
+		// [2] shares-only mac-mini (SharesOnly=true, resolved without node_key)
+		if len(out.Machines) != 3 {
+			t.Fatalf("len(machines) = %d (%+v), want 3", len(out.Machines), out.Machines)
+		}
+		m0 := out.Machines[0]
+		if m0.SharesOnly || m0.ConsoleFQDN != con1FQDN || m0.DisplayName != "desktop-console" || !m0.Approved {
+			t.Fatalf("machines[0] = %+v, want console-backed desktop-console", m0)
+		}
+		m1 := out.Machines[1]
+		if !m1.SharesOnly || m1.ConsoleFQDN != "" || m1.ShortName != "" || !m1.Approved || m1.NeedsSiteApproval ||
+			m1.DisplayName != "backup-nas" || m1.DeviceName != "backup-nas" || m1.Member != "alice" ||
+			m1.NodePubKeyHex != sharesOnlyHex || !m1.Online || m1.LastSeen != "2026-12-10T11:00:00Z" ||
+			!m1.CanManage || m1.RemoveDeviceID == nil || *m1.RemoveDeviceID != 12 {
+			t.Fatalf("machines[1] = %+v, want shares-only backup-nas (id=12)", m1)
+		}
+		m2 := out.Machines[2]
+		if !m2.SharesOnly || m2.ConsoleFQDN != "" || !m2.Approved || m2.NeedsSiteApproval ||
+			m2.DisplayName != "mac-mini" || m2.NodePubKeyHex != prodNoKeyHex || !m2.Online ||
+			!m2.CanManage || m2.RemoveDeviceID == nil || *m2.RemoveDeviceID != 13 {
+			t.Fatalf("machines[2] = %+v, want shares-only mac-mini (id=13, resolved without node_key)", m2)
+		}
+	})
+
+	t.Run("pen_lock_enabled_member_and_admin_can_manage_rules", func(t *testing.T) {
+		a, tlPriv, edPriv, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+		a.StateStore = makeStateStoreWithOwnerKey(t, key.NewTLPrivate()) // non-owner local key
+		aliceUID := uuid.Must(uuid.NewV7()).String()
+		bobUID := uuid.Must(uuid.NewV7()).String()
+		carolUID := uuid.Must(uuid.NewV7()).String()
+
+		aliceSrvNP := key.NewNode().Public()
+		aliceSrvRaw := penlock.NodePublicBytes(aliceSrvNP)
+		bobSrvNP := key.NewNode().Public()
+		bobSrvRaw := penlock.NodePublicBytes(bobSrvNP)
+		carolSrvNP := key.NewNode().Public()
+		carolSrvRaw := penlock.NodePublicBytes(carolSrvNP)
+
+		for _, raw := range [][]byte{
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, aliceSrvRaw, aliceUID, "alice", penlock.KindServer, "alice-nas", now-100, now+3600),
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, bobSrvRaw, bobUID, "bob", penlock.KindServer, "bob-nas", now-100, now+3600),
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, carolSrvRaw, carolUID, "carol", penlock.KindServer, "carol-nas", now-100, now+3600),
+		} {
+			if err := a.PenLockMgr.MergeLocalDeviceAttestation(raw); err != nil {
+				t.Fatalf("MergeLocalDeviceAttestation: %v", err)
+			}
+		}
+
+		lc := newInitTestTKAClient(tlPriv)
+		lc.enabled = true
+		st := &ipnstate.Status{
+			Self: &ipnstate.PeerStatus{PublicKey: key.NewNode().Public(), Online: true},
+			Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+				aliceSrvNP: {PublicKey: aliceSrvNP, Online: true, HostName: "alice-nas"},
+				bobSrvNP:   {PublicKey: bobSrvNP, Online: true, HostName: "bob-nas"},
+			},
+		}
+
+		// 1. Regular member Bob manages bob-nas (from /api/me, no node_key), cannot manage alice-nas (from st.Peer).
+		bobHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/api/me":
+				return jsonResp(http.StatusOK, `{
+					"member":{"id":2,"uid":"`+bobUID+`","handle":"bob","role":"member","status":"active"},
+					"this_device":{"id":5,"kind":"personal","name":"bob-laptop"},
+					"devices":[
+						{"id":5,"member":"bob","kind":"personal","name":"bob-laptop"},
+						{"id":21,"member":"bob","kind":"server","name":"bob-nas","online":true}
+					],
+					"is_admin":false,"is_owner":false
+				}`), nil
+			case "/api/directory":
+				return jsonResp(http.StatusOK, `[]`), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+		bobOut, status, err := a.executeDashboardOverview(context.Background(), lc, func(context.Context) (*ipnstate.Status, error) { return st, nil }, bobHC)
+		if err != nil || status != http.StatusOK {
+			t.Fatalf("bob overview: status=%d err=%v", status, err)
+		}
+		if len(bobOut.Machines) != 2 {
+			t.Fatalf("bob len(machines) = %d (%+v), want 2", len(bobOut.Machines), bobOut.Machines)
+		}
+		if bobOut.Machines[0].DisplayName != "alice-nas" || bobOut.Machines[0].CanManage || bobOut.Machines[0].RemoveDeviceID != nil || !bobOut.Machines[0].SharesOnly {
+			t.Fatalf("bob view of alice-nas = %+v, want shares_only can_manage=false remove_device_id=nil", bobOut.Machines[0])
+		}
+		if bobOut.Machines[1].DisplayName != "bob-nas" || !bobOut.Machines[1].CanManage || bobOut.Machines[1].RemoveDeviceID == nil || *bobOut.Machines[1].RemoveDeviceID != 21 || !bobOut.Machines[1].SharesOnly {
+			t.Fatalf("bob view of bob-nas = %+v, want shares_only can_manage=true remove_device_id=21", bobOut.Machines[1])
+		}
+
+		// 2. Admin Carol manages bob-nas (member) and carol-nas (self), but NOT alice-nas (owner).
+		carolHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/api/me":
+				return jsonResp(http.StatusOK, `{
+					"member":{"id":3,"uid":"`+carolUID+`","handle":"carol","role":"admin","status":"active"},
+					"this_device":{"id":6,"kind":"personal","name":"carol-laptop"},
+					"is_admin":true,"is_owner":false
+				}`), nil
+			case "/api/directory":
+				return jsonResp(http.StatusOK, `[]`), nil
+			case "/api/admin/devices":
+				body, _ := json.Marshal([]dashboardDeviceAPIResp{
+					{ID: 20, Member: "alice", MemberUID: aliceUID, Kind: penlock.KindServer, Name: "alice-nas", NodeKey: aliceSrvNP.String(), Online: boolPtr(true)},
+					{ID: 21, Member: "bob", MemberUID: bobUID, Kind: penlock.KindServer, Name: "bob-nas", NodeKey: bobSrvNP.String(), Online: boolPtr(true)},
+					{ID: 22, Member: "carol", MemberUID: carolUID, Kind: penlock.KindServer, Name: "carol-nas", NodeKey: carolSrvNP.String(), Online: boolPtr(false)},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			case "/api/admin/members":
+				body, _ := json.Marshal([]dashboardMemberAPIResp{
+					{ID: 1, UID: aliceUID, Handle: "alice", Role: "owner", Status: "active"},
+					{ID: 2, UID: bobUID, Handle: "bob", Role: "member", Status: "active"},
+					{ID: 3, UID: carolUID, Handle: "carol", Role: "admin", Status: "active"},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+		carolOut, status, err := a.executeDashboardOverview(context.Background(), lc, func(context.Context) (*ipnstate.Status, error) { return st, nil }, carolHC)
+		if err != nil || status != http.StatusOK {
+			t.Fatalf("carol overview: status=%d err=%v", status, err)
+		}
+		if len(carolOut.Machines) != 3 {
+			t.Fatalf("carol len(machines) = %d (%+v), want 3", len(carolOut.Machines), carolOut.Machines)
+		}
+		if carolOut.Machines[0].DisplayName != "alice-nas" || carolOut.Machines[0].CanManage || carolOut.Machines[0].RemoveDeviceID != nil {
+			t.Fatalf("admin view of owner server = %+v, want can_manage=false", carolOut.Machines[0])
+		}
+		if carolOut.Machines[1].DisplayName != "bob-nas" || !carolOut.Machines[1].CanManage || carolOut.Machines[1].RemoveDeviceID == nil || *carolOut.Machines[1].RemoveDeviceID != 21 {
+			t.Fatalf("admin view of member server = %+v, want can_manage=true id=21", carolOut.Machines[1])
+		}
+		if carolOut.Machines[2].DisplayName != "carol-nas" || !carolOut.Machines[2].CanManage || carolOut.Machines[2].RemoveDeviceID == nil || *carolOut.Machines[2].RemoveDeviceID != 22 {
+			t.Fatalf("admin view of own server = %+v, want can_manage=true id=22", carolOut.Machines[2])
+		}
+	})
+
+	t.Run("unlocked_pen_shares_only_and_console_dedup", func(t *testing.T) {
+		dir := t.TempDir()
+		mgr, err := penlockrt.NewManager(dir, func() time.Time { return time.Unix(now, 0) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := New(&state.AgentConfig{Zone: zone, LoginServer: "https://demo.gate.example.test"}, nil)
+		a.Dir = dir
+		a.PenLockMgr = mgr
+		a.Now = func() time.Time { return time.Unix(now, 0) }
+		removedAt := now - 50
+
+		con1FQDN := "con1." + zone
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/api/me":
+				return jsonResp(http.StatusOK, `{"member":{"id":1,"handle":"alice","role":"owner"},"this_device":{"id":1,"kind":"personal","name":"alice-laptop"},"is_admin":true,"is_owner":true}`), nil
+			case "/api/directory":
+				body, _ := json.Marshal([]dashboardDirectoryEntry{
+					{Name: con1FQDN, ShortName: "con1", Member: "alice", Note: "Primary Box", Unlisted: true, PenOnly: true, Online: boolPtr(true), CanManage: true, RemoveDeviceID: int64Ptr(31)},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			case "/api/admin/devices":
+				body, _ := json.Marshal([]dashboardDeviceAPIResp{
+					{ID: 31, Member: "alice", Kind: penlock.KindServer, Name: "primary-box", Online: boolPtr(true)},
+					{ID: 32, Member: "alice", Kind: penlock.KindServer, Name: "secondary-nas", Online: boolPtr(false), LastSeen: "2026-12-10T10:00:00Z"},
+					{ID: 33, Member: "alice", Kind: penlock.KindServer, Name: "removed-nas", RemovedAt: &removedAt},
+					{ID: 34, Member: "alice", Kind: penlock.KindPersonal, Name: "alice-laptop", Online: boolPtr(true)},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			case "/api/admin/members":
+				return jsonResp(http.StatusOK, `[]`), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+
+		out, status, err := a.executeDashboardOverview(context.Background(), nil, nil, hc)
+		if err != nil || status != http.StatusOK || out == nil {
+			t.Fatalf("unlocked overview: status=%d err=%v", status, err)
+		}
+		if len(out.Machines) != 2 {
+			t.Fatalf("len(machines) = %d (%+v), want 2", len(out.Machines), out.Machines)
+		}
+		if out.Machines[0].SharesOnly || out.Machines[0].ConsoleFQDN != con1FQDN || out.Machines[0].DisplayName != "Primary Box" {
+			t.Fatalf("machines[0] = %+v, want console-backed Primary Box", out.Machines[0])
+		}
+		m1 := out.Machines[1]
+		if !m1.SharesOnly || m1.ConsoleFQDN != "" || m1.ShortName != "" || !m1.Approved || m1.NeedsSiteApproval ||
+			m1.DisplayName != "secondary-nas" || m1.Online || m1.LastSeen != "2026-12-10T10:00:00Z" ||
+			!m1.CanManage || m1.RemoveDeviceID == nil || *m1.RemoveDeviceID != 32 {
+			t.Fatalf("machines[1] = %+v, want shares-only secondary-nas (id=32)", m1)
 		}
 	})
 }

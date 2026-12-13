@@ -252,8 +252,9 @@ export function initJoinPage({
       const mobileCode = parsed.shortJoin || parsed.code || '';
       const isPen = parsed.kind === 'pen_code';
       const isShareMobile = parsed.kind === 'share';
+      const mobileRoleFlag = parsed.kind === 'device' ? '--device' : '--member';
       if ($('mobile-pen-code-val')) $('mobile-pen-code-val').textContent = mobileCode;
-      if ($('mobile-pen-code-cmd-arg')) $('mobile-pen-code-cmd-arg').textContent = mobileCode;
+      if ($('mobile-pen-code-cmd-arg')) $('mobile-pen-code-cmd-arg').textContent = `${mobileRoleFlag} ${mobileCode}`;
       if (isShareMobile && $('mobile-pen-code-hint')) {
         $('mobile-pen-code-hint').replaceChildren(
           doc.createTextNode('Already have Hogman on that computer? Run '),

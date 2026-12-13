@@ -17,8 +17,6 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/spf13/cobra"
-
 	"github.com/galderwood/hogman/core/join/internal/console"
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/hostd"
@@ -33,7 +31,7 @@ import (
 )
 
 const (
-	errOptionAPenLockRequiredMsg = "remote machine console requires Pen Lock on this pen — run 'hogman lock init' on an owner device first, or re-run 'hogman connect --no-console' for shares-only"
+	errOptionAPenLockRequiredMsg = "remote machine console requires Pen Lock on this pen — run 'hogman lock init' on an owner device first, or re-run 'hogman join --server --no-console' for shares-only"
 	consoleUnlistedHonestyNote   = "Console is unlisted in the pen directory for other members (UX only — ACME certificates appear in public CT logs; access is enforced by Pen Lock)."
 )
 
@@ -128,14 +126,17 @@ func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnec
 		return hostd.ConnectRequest{}, errorf("%v", err)
 	}
 	if l.CodeHint == "c" {
-		return hostd.ConnectRequest{}, errorf("pen codes join a personal device, not a connected machine. Use a one-time 'Connect a machine' setup code from your pen's home page")
+		return hostd.ConnectRequest{}, errorf("that is a pen code for joining as a member — use 'hogman join --member'")
 	}
-	if l.CodeHint == "d" || l.CodeHint == "i" {
-		return hostd.ConnectRequest{}, errorf("that is a personal join/invite code, not a machine setup code. Use a one-time 'Connect a machine' setup code from your pen's home page")
+	if l.CodeHint == "d" {
+		return hostd.ConnectRequest{}, errorf("that is a personal device code — use 'hogman join --device'")
+	}
+	if l.CodeHint == "i" {
+		return hostd.ConnectRequest{}, errorf("that is a member invite code — use 'hogman join --member'")
 	}
 	isShortServerCode := l.InviteToken != "" && (l.ForShare || l.ShortCode != "")
 	if l.DeviceKey == "" && !isShortServerCode {
-		return hostd.ConnectRequest{}, errorf("that is an invite, not a machine setup code. Use a one-time 'Connect a machine' setup code from your pen's home page")
+		return hostd.ConnectRequest{}, errorf("that is an invite, not a server setup code — use 'hogman join --member' (or get a server setup code from your dashboard)")
 	}
 
 	client := deps.httpClient
@@ -160,9 +161,9 @@ func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnec
 		en, rerr := redeemConnectServerCode(ctx, client, l.Host, l.InviteToken)
 		if rerr != nil {
 			if penapi.IsInvalidToken(rerr) {
-				return hostd.ConnectRequest{}, errorf("%s", penapi.FriendlyInvalidTokenMessage(l.CodeHint, l.IsPenCode, true))
+				return hostd.ConnectRequest{}, errorf("%s\n  ⚠ %s", penapi.FriendlyInvalidTokenMessage(l.CodeHint, l.IsPenCode, true), alreadyUsedSecurityWarning)
 			}
-			return hostd.ConnectRequest{}, errorf("the machine setup code was not accepted: %v", rerr)
+			return hostd.ConnectRequest{}, errorf("the server setup code was not accepted: %v", rerr)
 		}
 		if en.Kind != "server" || strings.TrimSpace(en.AuthKey) == "" {
 			return hostd.ConnectRequest{}, errorf("refusing: this code did not yield a server key")
@@ -409,50 +410,6 @@ func waitForShutdownSignal(ctx context.Context) error {
 	return nil
 }
 
-func newConnectCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "connect [setup-code]",
-		Short: "Connect this machine to a Hogman pen as a multiplexed host daemon",
-		Long: "Enroll this computer onto a Hogman pen as a single multiplexed tag:server host\n" +
-			"daemon hosting apps, folders, and (on Pen Lock-enabled primary pens) an in-process\n" +
-			"remote management console.\n\n" +
-			"Pass a one-time machine setup code as an argument ('hogman connect <setup-code>'),\n" +
-			"run 'hogman connect' interactively (hidden terminal prompt), or pipe the code via\n" +
-			"'--link-stdin'. Seed-bearing personal invite tokens are always refused.\n\n" +
-			"Connecting a second pen defaults to shares-only without overwriting the primary\n" +
-			"console pen. Promote another Pen Lock-enabled pen locally with --set-primary-pen.",
-		Args: cobra.ArbitraryArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			for _, a := range args {
-				if err := RejectSeedBearingArgv(a); err != nil {
-					return err
-				}
-			}
-			if len(args) > 1 {
-				return usageErrorf("too many arguments on 'hogman connect' (expected at most one setup code)")
-			}
-			if len(args) == 1 {
-				if o.linkStdin {
-					return usageErrorf("cannot combine a positional setup code with --link-stdin")
-				}
-				if strings.TrimSpace(o.setPrimaryPen) != "" || strings.TrimSpace(o.disconnectPen) != "" {
-					return usageErrorf("cannot pass a setup code with --set-primary-pen or --disconnect")
-				}
-				o.connectCode = args[0]
-			}
-			return h.connect(cmdContext(cmd), *o)
-		},
-	}
-	cmd.Flags().BoolVar(&o.noConsole, "no-console", false, "connect shares-only without exposing a remote machine console")
-	cmd.Flags().StringVar(&o.setPrimaryPen, "set-primary-pen", "", "promote a connected Pen Lock-enabled pen to be the primary console pen (local CLI only)")
-	cmd.Flags().StringVar(&o.disconnectPen, "disconnect", "", "disconnect this machine from a connected pen and remove its local host state")
-	cmd.Flags().BoolVar(&o.foreground, "foreground", false, "run the multiplexed host daemon in the foreground until interrupted (Ctrl-C / SIGTERM)")
-	cmd.Flags().BoolVar(&o.noService, "no-service", false, "run the background host daemon without registering a login/system service")
-	cmd.Flags().BoolVar(&o.linkStdin, "link-stdin", false, "read the one-time setup code or locked-pen token from standard input instead of prompting")
-	cmd.Flags().StringVar(&o.note, "note", "", "optional label shown for this machine's unlisted console in your portal directory")
-	return cmd
-}
-
 func (r *connectRunner) run(ctx context.Context, o options) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -487,14 +444,14 @@ func (r *connectRunner) readSetupCode(fromStdin bool) (string, error) {
 		return r.ui.ReadSecretJoinToken(true, nil)
 	}
 	if !r.ui.IsTerminal() {
-		return "", usageErrorf("machine setup code required: pass 'hogman connect <setup-code>', run 'hogman connect' on a terminal (input hidden), or pipe the code via 'hogman connect --link-stdin'")
+		return "", usageErrorf("server setup code required: pass 'hogman join --server <setup-code>', run 'hogman join --server' on a terminal (input hidden), or pipe the code via 'hogman join --server --link-stdin'")
 	}
-	raw, err := r.ui.AskSecret("  Paste your machine setup code or link (input hidden): ")
+	raw, err := r.ui.AskSecret("  Paste your server setup code or link (input hidden): ")
 	if err != nil {
 		return "", err
 	}
 	if strings.TrimSpace(raw) == "" {
-		return "", errorf("no machine setup code entered")
+		return "", errorf("no server setup code entered")
 	}
 	return raw, nil
 }
@@ -505,7 +462,7 @@ func (r *connectRunner) resolveConnectedPen(pens []hostd.PenSummary, rawQuery st
 		return nil, usageErrorf("%v", err)
 	}
 	if len(pens) == 0 {
-		return nil, errorf("this machine is not connected to any pens yet (run 'hogman connect' first)")
+		return nil, errorf("this machine is not connected to any pens as a server yet (run 'hogman join --server' first)")
 	}
 	var matches []hostd.PenSummary
 	for _, p := range pens {
@@ -625,7 +582,7 @@ func (r *connectRunner) runDisconnectPen(ctx context.Context, hostsBase, penQuer
 	r.ui.Say("✓ Disconnected %s", target.Zone)
 	if target.Primary && remaining > 0 {
 		r.ui.Say("  Primary console pen cleared; remaining %d pen(s) stay shares-only and are never auto-promoted.", remaining)
-		r.ui.Say("  Run '%s connect --set-primary-pen <pen>' locally to enable remote console on another Pen Lock-enabled pen.", cliBinaryName())
+		r.ui.Say("  Run '%s join --server --set-primary-pen <pen>' locally to enable remote console on another Pen Lock-enabled pen.", cliBinaryName())
 	}
 
 	if remaining == 0 {

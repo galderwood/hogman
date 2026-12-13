@@ -17,6 +17,7 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/console"
 	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
+	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
 
@@ -152,7 +153,7 @@ func TestConnectRejectsArgvSecretsAndRemovedFlags(t *testing.T) {
 		t.Run("reject secret argv "+secret[:12], func(t *testing.T) {
 			t.Parallel()
 			var out, errOut bytes.Buffer
-			rc := runCLI([]string{"connect", secret}, cliHandlers{
+			rc := runCLI([]string{"join", "--server", secret}, cliHandlers{
 				out:    &out,
 				errOut: &errOut,
 				connect: func(context.Context, options) error {
@@ -169,12 +170,12 @@ func TestConnectRejectsArgvSecretsAndRemovedFlags(t *testing.T) {
 		})
 	}
 
-	// Seed-less single-use machine setup code IS accepted as a single positional arg.
+	// Seed-less single-use server setup code IS accepted as a single positional arg.
 	t.Run("accepts seed-less Pen Lock group token positional arg", func(t *testing.T) {
 		t.Parallel()
 		var out, errOut bytes.Buffer
 		var gotCode string
-		rc := runCLI([]string{"connect", groupToken}, cliHandlers{
+		rc := runCLI([]string{"join", "--server", groupToken}, cliHandlers{
 			out:    &out,
 			errOut: &errOut,
 			connect: func(_ context.Context, o options) error {
@@ -190,10 +191,11 @@ func TestConnectRejectsArgvSecretsAndRemovedFlags(t *testing.T) {
 	// Too many positional args, or combining positional setup code with conflicting flags,
 	// fails closed with exit 2 without echoing the token.
 	for _, bad := range [][]string{
-		{"connect", groupToken, "extra"},
-		{"connect", "--link-stdin", groupToken},
-		{"connect", "--set-primary-pen", "alpha", groupToken},
-		{"connect", "--disconnect", "alpha", groupToken},
+		{"join", "--server", groupToken, "extra"},
+		{"join", "--server", "--link-stdin", groupToken},
+		{"join", "--server", "--set-primary-pen", "alpha", groupToken},
+		{"join", "--server", "--member", groupToken},
+		{"join", "--server", "--handle", "alice", groupToken},
 	} {
 		t.Run("reject conflicting argv "+strings.Join(bad[1:], "_"), func(t *testing.T) {
 			t.Parallel()
@@ -274,12 +276,12 @@ func TestConnectRejectsArgvSecretsAndRemovedFlags(t *testing.T) {
 
 	// Option A: --allow-node, --unix, --allow-handle, and --port MUST NOT exist.
 	for _, forbidden := range [][]string{
-		{"connect", "--allow-node", "nodekey:deadbeef"},
-		{"connect", "--unix", "/tmp/console.sock"},
-		{"connect", "--allow-handle", "alice"},
-		{"connect", "--port", "9090"},
+		{"join", "--server", "--allow-node", "nodekey:deadbeef"},
+		{"join", "--server", "--unix", "/tmp/console.sock"},
+		{"join", "--server", "--allow-handle", "alice"},
+		{"join", "--server", "--port", "9090"},
 	} {
-		t.Run("reject flag "+forbidden[1], func(t *testing.T) {
+		t.Run("reject flag "+forbidden[2], func(t *testing.T) {
 			t.Parallel()
 			var out, errOut bytes.Buffer
 			rc := runCLI(forbidden, cliHandlers{
@@ -298,14 +300,14 @@ func TestConnectRejectsArgvSecretsAndRemovedFlags(t *testing.T) {
 
 	// Mutually exclusive flags rejected with exit 2.
 	var out, errOut bytes.Buffer
-	rc := runCLI([]string{"connect", "--set-primary-pen", "alpha", "--disconnect", "beta"}, cliHandlers{
+	rc := runCLI([]string{"join", "--server", "--member"}, cliHandlers{
 		out:    &out,
 		errOut: &errOut,
 		connect: func(ctx context.Context, o options) error {
 			return (&connectRunner{ui: &ui.UI{Out: &out, Err: &errOut}}).run(ctx, o)
 		},
 	})
-	if rc != 2 || !strings.Contains(errOut.String(), "cannot combine") {
+	if rc != 2 || !strings.Contains(errOut.String(), "only one join role") {
 		t.Fatalf("mutually exclusive flags: rc=%d err=%q", rc, errOut.String())
 	}
 }
@@ -505,7 +507,7 @@ func TestConnectOptionAAndGate8cSummary(t *testing.T) {
 		}
 		err := r.run(context.Background(), options{linkStdin: true})
 		if err == nil || !strings.Contains(err.Error(), "remote machine console requires Pen Lock") ||
-			!strings.Contains(err.Error(), "hogman connect --no-console") {
+			!strings.Contains(err.Error(), "hogman join --server --no-console") {
 			t.Fatalf("unlocked first pen err = %v, want Option A Pen Lock refusal", err)
 		}
 		if len(daemon.connectReqs) != 0 {
@@ -1098,4 +1100,137 @@ func TestConnectInteractiveSuppressesInfoMeshLogs(t *testing.T) {
 	if !rVerbose.resolveDaemonLogger(false).Enabled(context.Background(), slog.LevelInfo) {
 		t.Fatal("expected --verbose logger to enable INFO level")
 	}
+}
+
+func TestUnifiedJoinRoleCrossChecksLeaveAndStatus(t *testing.T) {
+	t.Parallel()
+	seedToken, _, _ := makeTestPenLockTokens(t)
+
+	// 1. Cross-role client-side refusals fire BEFORE any network call.
+	u := &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
+	for _, tc := range []struct {
+		name    string
+		raw     string
+		opts    options
+		wantSub string
+	}{
+		{"member refuses device #d=", "https://bobo.gate.example.com/join#d=k7m4-p9x2-q3w8", options{joinMember: true}, "join --device"},
+		{"member refuses device #k=", "https://bobo.gate.example.com/join#k=hskey-test", options{joinMember: true}, "join --device"},
+		{"member refuses server #s=", "https://bobo.gate.example.com/join#s=k7m4-p9x2-q3w8", options{joinMember: true}, "join --server"},
+		{"device refuses invite #i=", "https://bobo.gate.example.com/join#i=k7m4-p9x2-q3w8", options{joinDevice: true}, "join --member"},
+		{"device refuses pen code #c=", "https://bobo.gate.example.com/join#c=k7m4-p9x2-q3w8", options{joinDevice: true}, "join --member"},
+		{"device refuses server #s=", "https://bobo.gate.example.com/join#s=k7m4-p9x2-q3w8", options{joinDevice: true}, "join --server"},
+		{"device refuses member_seed token", seedToken, options{joinDevice: true}, "join --member"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := join(tc.raw, tc.opts, u)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("join(%s) err = %v, want %q", tc.name, err, tc.wantSub)
+			}
+		})
+	}
+
+	// 2. Server already-used invalid_token prints the D-84 security warning.
+	t.Run("server already-used code prints loud security warning", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/hogman/v1/network":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"zone":         "alpha.pens.example.com",
+					"login_server": "https://alpha.gate.example.com",
+					"cert_mode":    "public",
+					"portal":       "https://home.alpha.pens.example.com",
+					"dns_server":   "100.64.0.2",
+				})
+			case "/hogman/v1/redeem":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":"invalid_token","error":"already used"}`))
+			}
+		}))
+		defer srv.Close()
+		gateHost := "alpha.gate.example.com"
+		client := &http.Client{
+			Transport: roundTripErrorFunc(func(r *http.Request) (*http.Response, error) {
+				req := r.Clone(r.Context())
+				req.URL.Scheme = "https"
+				req.URL.Host = strings.TrimPrefix(srv.URL, "https://")
+				return srv.Client().Transport.RoundTrip(req)
+			}),
+		}
+		_, err := parseConnectTokenWithDeps(context.Background(), "https://"+gateHost+"/join#s=k7m4-p9x2-q3w8", parseConnectTokenDeps{
+			httpClient: client,
+		})
+		if err == nil || !strings.Contains(err.Error(), "do NOT approve any unexpected pending computer") {
+			t.Fatalf("already-used err = %v, want loud security warning", err)
+		}
+	})
+
+	// 3. `hogman leave` and `hogman status` cover --server host pens cleanly.
+	t.Run("leave and status handle --server pens and disambiguate mixed boxes", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		cfgBase := filepath.Join(root, "pens")
+		sharesBase := filepath.Join(root, "shares")
+		hostsBase := filepath.Join(root, "hosts")
+		_ = os.MkdirAll(cfgBase, 0o700)
+		_ = os.MkdirAll(sharesBase, 0o700)
+		_ = os.MkdirAll(hostsBase, 0o700)
+
+		zone := "alpha.pens.example.com"
+		if err := hostd.SaveHostConfig(hostsBase, &hostd.HostConfig{Version: hostd.HostConfigVersion, PrimaryPen: zone}); err != nil {
+			t.Fatalf("SaveHostConfig: %v", err)
+		}
+		if err := hostd.SavePenConfig(hostsBase, &hostd.PenConfig{
+			Version:        hostd.PenConfigVersion,
+			Zone:           zone,
+			LoginServer:    "https://alpha.gate.example.com",
+			PenLocked:      true,
+			OwnerMemberUID: "0195a000-0000-7000-8000-000000000042",
+			ConsoleEnabled: true,
+			ConsoleFQDN:    "p000001." + zone,
+		}); err != nil {
+			t.Fatalf("SavePenConfig: %v", err)
+		}
+
+		st := buildStatusOutputWithHosts(cfgBase, sharesBase, hostsBase)
+		if len(st.Servers) != 1 || st.Servers[0].Zone != zone || !st.Servers[0].Primary || !st.Servers[0].ConsoleEnabled {
+			t.Fatalf("status Servers = %+v", st.Servers)
+		}
+
+		// Server-only pen: `hogman leave alpha` routes directly to disconnectHostPen.
+		var gotDiscZone string
+		lr := &leaveRunner{
+			ui:         &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
+			configBase: func() string { return cfgBase },
+			sharesBase: func() string { return sharesBase },
+			hostsBase:  func() string { return hostsBase },
+			disconnectHostPen: func(_ context.Context, _ string, penQuery string, _ options) error {
+				gotDiscZone = penQuery
+				return nil
+			},
+		}
+		if err := lr.leaveCmd([]string{"alpha"}, options{}); err != nil {
+			t.Fatalf("leave server-only pen: %v", err)
+		}
+		if gotDiscZone != zone {
+			t.Fatalf("disconnectHostPen called with %q, want %q", gotDiscZone, zone)
+		}
+
+		// Both personal + server on same pen: bare `leave alpha` asks for --device or --server;
+		// `leave --server alpha` disconnects only the server role.
+		penDir := filepath.Join(cfgBase, zone)
+		_ = os.MkdirAll(penDir, 0o700)
+		_ = (&state.AgentConfig{Zone: zone, LoginServer: "https://alpha.gate.example.com"}).Save(penDir)
+
+		if err := lr.leaveCmd([]string{"alpha"}, options{}); err == nil || !strings.Contains(err.Error(), "pass --device or --server") {
+			t.Fatalf("ambiguous personal+server leave err = %v", err)
+		}
+		gotDiscZone = ""
+		if err := lr.leaveCmd([]string{"alpha"}, options{leaveServer: true}); err != nil || gotDiscZone != zone {
+			t.Fatalf("leave --server alpha: err=%v got=%q", err, gotDiscZone)
+		}
+	})
 }

@@ -39,33 +39,32 @@ func cliBinaryName() string { return "hogman" }
 
 var singleDashLongFlagRE = regexp.MustCompile(`^-([a-z][a-z0-9-]+)(=.*)?$`)
 
-// collectRegisteredLongFlags returns all registered long flag names across the
-// command tree, mapping each flag name to whether it expects a separate value
-// argument (true for non-bool flags).
-func collectRegisteredLongFlags(cmd *cobra.Command, out map[string]bool) {
+// flagsForCommand collects registered long flags visible on cmd (its local
+// flags plus persistent flags inherited from ancestors).
+func flagsForCommand(cmd *cobra.Command) map[string]bool {
+	known := map[string]bool{"help": false, "version": false}
 	record := func(f *pflag.Flag) {
 		if len(f.Name) <= 1 {
 			return
 		}
-		needsVal := f.Value.Type() != "bool"
-		if prev, ok := out[f.Name]; !ok || needsVal {
-			out[f.Name] = prev || needsVal
-		}
+		known[f.Name] = f.Value.Type() != "bool"
+	}
+	for c := cmd; c != nil; c = c.Parent() {
+		c.PersistentFlags().VisitAll(record)
 	}
 	cmd.Flags().VisitAll(record)
-	cmd.PersistentFlags().VisitAll(record)
-	for _, sub := range cmd.Commands() {
-		collectRegisteredLongFlags(sub, out)
-	}
+	return known
 }
 
 // normalizeSingleDashFlags rewrites legacy Go-flag style single-dash long flags
 // (e.g. -no-open, -force, -handle=alice, -version, -help) to --flag before "--"
-// when the name is a registered long flag on the CLI. Unknown single-dash flags
-// and arguments after "--" are left untouched so they still fail closed.
+// using the active subcommand's own flag definitions so identically named flags
+// on unrelated subcommands (e.g. bool --member on join vs string --member on
+// lock approve) never collide. Unknown single-dash flags and arguments after
+// "--" are left untouched so they still fail closed.
 func normalizeSingleDashFlags(root *cobra.Command, args []string) []string {
-	known := map[string]bool{"help": false, "version": false}
-	collectRegisteredLongFlags(root, known)
+	cur := root
+	known := flagsForCommand(cur)
 
 	out := make([]string, len(args))
 	copy(out, args)
@@ -91,6 +90,16 @@ func normalizeSingleDashFlags(root *cobra.Command, args []string) []string {
 				out[i] = "--" + name + eqVal
 				if eqVal == "" && needsVal {
 					skipNext = true
+				}
+			}
+			continue
+		}
+		if !strings.HasPrefix(a, "-") {
+			for _, sub := range cur.Commands() {
+				if sub.Name() == a || sub.HasAlias(a) {
+					cur = sub
+					known = flagsForCommand(cur)
+					break
 				}
 			}
 		}
@@ -279,11 +288,13 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 
 	binName := cliBinaryName()
 	root := &cobra.Command{
-		Use:   binName + " [options] '<pen/code or link>'",
-		Short: "Join this device to a Hogman private network",
-		Long: binName + ": join this device to a Hogman private network\n\n" +
-			"Pass a pen code (for example: " + binName + " join bobo/k7m4-p9x2-q3w8) or a quoted join link.\n" +
-			"Or run '" + binName + " join' with no arguments to enter it interactively.",
+		Use:   binName,
+		Short: "Join this computer to a Hogman private network",
+		Long: binName + ": join this computer to a Hogman private network\n\n" +
+			"Join a pen in one explicit role:\n" +
+			"  " + binName + " join --member [code]   join a pen as a new member\n" +
+			"  " + binName + " join --device [code]   add another personal computer or device\n" +
+			"  " + binName + " join --server [code]   add an always-on computer to share folders and apps",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.ArbitraryArgs,
@@ -297,26 +308,11 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 				return nil
 			}
 			if len(args) == 0 {
-				if o.linkStdin {
-					raw, err := u.ReadSecretJoinToken(true, nil)
-					if err != nil {
-						return err
-					}
-					if err := RejectDisallowedSeedURL(raw); err != nil {
-						return err
-					}
-					if _, tok, err := ClassifyJoinInput(raw); err != nil {
-						return err
-					} else if tok != nil {
-						tok.Zeroize()
-					}
-					return h.join(raw, o)
-				}
 				_ = cmd.Help()
 				return &clierr.UsageError{}
 			}
 			for _, a := range args {
-				if err := RejectSeedBearingArgv(a); err != nil {
+				if err := RejectDisallowedSeedURL(a); err != nil {
 					return err
 				}
 			}
@@ -330,22 +326,19 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 				}
 				trimmed := link.TrimMatchingQuotes(args[0])
 				if isPenLock || strings.Contains(trimmed, "://") || link.LooksLikePenCode(trimmed) {
-					if o.linkStdin {
-						return usageErrorf("cannot pass both a join link argument and --link-stdin")
-					}
-					return h.join(args[0], o)
+					return joinRoleUsageError()
 				}
 				if mayContainSecretArg(args[0]) {
-					return usageErrorf("unknown command (run 'hogman --help' for usage)")
+					return usageErrorf("unknown command (run '%s --help' for usage)", binName)
 				}
-				return usageErrorf("unknown command %q (run 'hogman --help' for usage)", args[0])
+				return usageErrorf("unknown command %q (run '%s --help' for usage)", args[0], binName)
 			}
 			for _, a := range args {
 				if mayContainSecretArg(a) {
-					return usageErrorf("unexpected arguments (run 'hogman --help' for usage)")
+					return usageErrorf("unexpected arguments (run '%s --help' for usage)", binName)
 				}
 			}
-			return usageErrorf("unexpected arguments %q (run 'hogman --help' for usage)", strings.Join(args, " "))
+			return usageErrorf("unexpected arguments %q (run '%s --help' for usage)", strings.Join(args, " "), binName)
 		},
 	}
 	root.SetOut(h.out)
@@ -363,7 +356,6 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 	pf.BoolVar(&goneTailscale, "tailscale", false, "")
 	_ = pf.MarkHidden("tailscale")
 
-	addJoinFlags(root, &o)
 	root.Flags().BoolVar(&showVersion, "version", false, "print version and platform")
 
 	root.AddCommand(
@@ -381,7 +373,6 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 		newRestartCmd(h, &o),
 		newBrowserSetupCmd(h, &o),
 		newShareCmd(h, u, &o),
-		newConnectCmd(h, u, &o),
 		newUICmd(h, &o),
 		newLockCmd(h, u, &o),
 		newBridgeCmd(h),

@@ -100,7 +100,9 @@ func TestRedTeamCLIParseSubcommandFlagValidationAndDoubleDash(t *testing.T) {
 		{"browser-setup dry-run", []string{"browser-setup", "--dry-run"}, "--dry-run"},
 		{"status pen", []string{"status", "--pen", "bobo.pens.example.com"}, "--pen"},
 		{"update background", []string{"update", "--background"}, "--background"},
-		{"unknown cmd dry-run", []string{"bogus", "--dry-run"}, "unknown command"},
+		{"unknown cmd", []string{"bogus"}, "unknown command"},
+		{"removed connect cmd", []string{"connect"}, "unknown command"},
+		{"unknown cmd dry-run", []string{"bogus", "--dry-run"}, "--dry-run"},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {

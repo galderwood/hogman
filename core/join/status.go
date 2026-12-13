@@ -3,11 +3,14 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/galderwood/hogman/core/join/internal/agent"
+	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/nativehost"
 	"github.com/galderwood/hogman/core/join/internal/platform"
 	"github.com/galderwood/hogman/core/join/internal/share"
@@ -42,10 +45,20 @@ type statusSystemProxyJSON struct {
 	MissingProxyServices []string `json:"missing_proxy_services,omitempty"`
 }
 
+type statusServerPenJSON struct {
+	Zone           string `json:"zone"`
+	Up             bool   `json:"up"`
+	Primary        bool   `json:"primary"`
+	ConsoleEnabled bool   `json:"console_enabled"`
+	ConsoleFQDN    string `json:"console_fqdn,omitempty"`
+	Shares         int    `json:"shares"`
+}
+
 type statusOutputJSON struct {
 	Version           string                `json:"version"`
 	Platform          string                `json:"platform"`
 	Pens              []statusPenJSON       `json:"pens"`
+	Servers           []statusServerPenJSON `json:"servers,omitempty"`
 	Shares            []share.ListItem      `json:"shares"`
 	NativeHost        statusNativeHostJSON  `json:"native_host"`
 	SystemProxy       statusSystemProxyJSON `json:"system_proxy"`
@@ -94,7 +107,44 @@ func penDashboardURL(p nativehost.PenEntry, cfgByZone map[string]*state.AgentCon
 	return cfg.DashboardURL()
 }
 
+func collectServerPens(hostsDir string) []statusServerPenJSON {
+	if strings.TrimSpace(hostsDir) == "" {
+		return nil
+	}
+	ls, pens, err := hostd.LoadAllLifecycle(hostsDir)
+	if err != nil || len(pens) == 0 {
+		return nil
+	}
+	primaryZone := ""
+	if ls != nil {
+		primaryZone = strings.ToLower(strings.TrimSpace(ls.PrimaryPen))
+	}
+	pid, _ := platform.ReadLiveHogmanPID(filepath.Join(hostsDir, "hostd.pid"))
+	hostdUp := pid > 0
+	out := make([]statusServerPenJSON, 0, len(pens))
+	for _, p := range pens {
+		if p == nil || strings.TrimSpace(p.Zone) == "" {
+			continue
+		}
+		z := strings.ToLower(strings.TrimSpace(p.Zone))
+		out = append(out, statusServerPenJSON{
+			Zone:           z,
+			Up:             hostdUp,
+			Primary:        primaryZone != "" && z == primaryZone,
+			ConsoleEnabled: p.ConsoleEnabled,
+			ConsoleFQDN:    p.ConsoleFQDN,
+			Shares:         len(p.Shares),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Zone < out[j].Zone })
+	return out
+}
+
 func buildStatusOutput(base, sharesDir string) statusOutputJSON {
+	return buildStatusOutputWithHosts(base, sharesDir, state.HostsBase())
+}
+
+func buildStatusOutputWithHosts(base, sharesDir, hostsDir string) statusOutputJSON {
 	pens, configs := nativehost.CollectPens(base)
 	cfgByZone := configByZone(configs)
 	outPens := make([]statusPenJSON, 0, len(pens))
@@ -121,6 +171,7 @@ func buildStatusOutput(base, sharesDir string) statusOutputJSON {
 		Version:  version,
 		Platform: runtime.GOOS + "/" + runtime.GOARCH,
 		Pens:     outPens,
+		Servers:  collectServerPens(hostsDir),
 		Shares:   share.CollectListItems(state.AllSharesIn(sharesDir, "")),
 		NativeHost: statusNativeHostJSON{
 			Installed: hostErr == nil,
@@ -141,29 +192,53 @@ func buildStatusOutput(base, sharesDir string) statusOutputJSON {
 
 func statusCmd(o options, u *ui.UI) error {
 	base := state.ConfigBase()
+	hostsDir := state.HostsBase()
 	if o.jsonOut {
-		return u.WriteJSON(buildStatusOutput(base, state.SharesBase()))
+		return u.WriteJSON(buildStatusOutputWithHosts(base, state.SharesBase(), hostsDir))
 	}
 	sp := u.Spin("Checking pen status")
 	pens, configs := nativehost.CollectPens(base)
+	servers := collectServerPens(hostsDir)
 	sys := platform.DetectSystemProxyState(configs)
 	sp.Stop()
-	if len(pens) == 0 {
+	if len(pens) == 0 && len(servers) == 0 {
 		u.Say("No pens installed on this computer.")
 		if shares := state.AllShares(""); len(shares) > 0 {
 			u.Say("  (%d local share(s) configured; run 'hogman share list' to see them)", len(shares))
 		}
 	} else {
-		cfgByZone := configByZone(configs)
-		u.Say("Pens:")
-		for _, p := range pens {
-			addr := "-"
-			if p.Port > 0 {
-				addr = fmt.Sprintf("127.0.0.1:%d", p.Port)
+		if len(pens) > 0 {
+			cfgByZone := configByZone(configs)
+			u.Say("Pens:")
+			for _, p := range pens {
+				addr := "-"
+				if p.Port > 0 {
+					addr = fmt.Sprintf("127.0.0.1:%d", p.Port)
+				}
+				u.Say("  %-42s  %-16s  %s", p.Zone, addr, penStateLabel(p))
+				if dashURL := penDashboardURL(p, cfgByZone); dashURL != "" {
+					u.Say("    dashboard: %s", dashURL)
+				}
 			}
-			u.Say("  %-42s  %-16s  %s", p.Zone, addr, penStateLabel(p))
-			if dashURL := penDashboardURL(p, cfgByZone); dashURL != "" {
-				u.Say("    dashboard: %s", dashURL)
+		}
+		if len(servers) > 0 {
+			if len(pens) > 0 {
+				u.Say("")
+			}
+			u.Say("Server pens (joined with --server):")
+			for _, s := range servers {
+				st := "down"
+				if s.Up {
+					st = "up"
+				}
+				role := "shares-only"
+				if s.Primary && s.ConsoleEnabled {
+					role = "primary"
+				}
+				u.Say("  %-42s  %-16s  %s (%d share(s))", s.Zone, role, st, s.Shares)
+				if s.ConsoleEnabled && s.ConsoleFQDN != "" {
+					u.Say("    console: https://%s/", s.ConsoleFQDN)
+				}
 			}
 		}
 	}

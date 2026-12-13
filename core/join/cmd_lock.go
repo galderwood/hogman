@@ -811,7 +811,9 @@ func (r *lockRunner) runInvite(ctx context.Context, pen, rawHandle, rawRole stri
 	}
 	r.ui.Say("\n%s\n", res.Token)
 	r.ui.Say("⚠ Treat this code like a password — anyone with it can join as %s until it expires or is revoked.", res.Handle)
-	r.ui.Say("Send this code privately. Do NOT open it in a browser — run '%s join' and paste at the hidden prompt.", cliBinaryName())
+	r.ui.Say("Send this code privately. Do NOT open it in a browser — run:")
+	r.ui.Say("  %s join --member %s", cliBinaryName(), res.Token)
+	r.ui.Say("Or run '%s join --member' with no arguments and paste it at the hidden prompt.", cliBinaryName())
 	return nil
 }
 
@@ -849,8 +851,8 @@ func (r *lockRunner) runConnectCode(ctx context.Context, pen string) error {
 	r.ui.Say("%s\n", res.Token)
 	r.ui.Say("⚠ Treat this one-time code like a password — anyone with it can enroll a machine onto %s until it expires.", lockPenLabel(res.PenZone))
 	r.ui.Say("Next — on the machine you want to connect, run:")
-	r.ui.Say("  %s connect %s", cliBinaryName(), res.Token)
-	r.ui.Say("Or run '%s connect' with no arguments and paste this code when asked (input stays hidden).", cliBinaryName())
+	r.ui.Say("  %s join --server %s", cliBinaryName(), res.Token)
+	r.ui.Say("Or run '%s join --server' with no arguments and paste this code when asked (input stays hidden).", cliBinaryName())
 	return nil
 }
 

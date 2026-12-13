@@ -380,7 +380,7 @@ if [ "$install_only" = 1 ]; then
     esac
   fi
   say "✓ Installed $HOME/hogman"
-  say "  Next: run ~/hogman connect (or ~/hogman join)"
+  say "  Next: run ~/hogman join --server <code> (or --member / --device)"
   exit 0
 fi
 
@@ -410,7 +410,7 @@ if [ "$link_stdin" != 1 ] && [ -z "$link" ] && [ $# -eq 0 ] && [ "$has_pens" = 1
   fi
   [ "$installed" = 1 ] || die "could not download $file; try: curl -fsSL --proto '=https' --proto-redir '=https' -o ~/hogman https://hogman.network/dl/$file && chmod +x ~/hogman && ~/hogman update"
   [ -e "$HOME/hogman-join" ] && say "  note: once updated, you can delete $HOME/hogman-join"
-  say "  (to join another pen later, run: ~/hogman '<invite link>')"
+  say "  (to join another pen later, run: ~/hogman join --member|--device|--server '<code>')"
   if have_tty; then
     exec "$HOME/hogman" update </dev/tty
   fi
@@ -580,6 +580,25 @@ case "$rc" in
   4) die "could not write $HOME/hogman (check permissions on $HOME)" ;;
   5) die "missing release signature (https://$host/join/dl/SHA256SUMS.sig); refusing to install unverified binary" ;;
   *) die "the download failed; try again" ;;
+esac
+
+# Unless the caller passed an explicit subcommand (e.g. share, join) or --version,
+# route through `hogman join --member|--device|--server` based on the link kind.
+case "${1:-}" in
+  ""|--*|-*)
+    if [ "${1:-}" != "--version" ]; then
+      case "$link" in
+        *"/join#d="*|*"/join#k="*)
+          case "$link" in
+            *"for=share"*) set -- join --server "$@" ;;
+            *) set -- join --device "$@" ;;
+          esac
+          ;;
+        *"/join#s="*) set -- join --server "$@" ;;
+        *) set -- join --member "$@" ;;
+      esac
+    fi
+    ;;
 esac
 
 # When --link-stdin was requested, pass the link to hogman via stdin so it never

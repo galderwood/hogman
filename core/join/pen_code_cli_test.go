@@ -51,8 +51,9 @@ func TestPenCodeCLIRejectsShare(t *testing.T) {
 }
 
 func TestPenCodeTopLevelDispatchAndFlags(t *testing.T) {
-	// Verify both `hogman <pen/code>` and `hogman join <pen/code>` dispatch into
-	// the join handler with `--yes` and `--gate-domain` preserved.
+	// Verify `hogman join --member <pen/code>` and `hogman join --device <pen/code>`
+	// dispatch cleanly with `--yes` and `--gate-domain` preserved, while bare root
+	// `hogman <pen/code>` guides users to pick an explicit role flag.
 	for _, tc := range []struct {
 		name     string
 		args     []string
@@ -61,20 +62,20 @@ func TestPenCodeTopLevelDispatchAndFlags(t *testing.T) {
 		wantGate string
 	}{
 		{
-			name:     "top-level bare pen code",
-			args:     []string{"--yes", "--gate-domain", "gate.staging.example", "bobo/k7m4-p9x2-q3w8"},
+			name:     "join --member with bare pen code and gate-domain",
+			args:     []string{"join", "--member", "--yes", "--gate-domain", "gate.staging.example", "bobo/k7m4-p9x2-q3w8"},
 			wantRaw:  "bobo/k7m4-p9x2-q3w8",
 			wantYes:  true,
 			wantGate: "gate.staging.example",
 		},
 		{
-			name:    "top-level explicit host pen code",
-			args:    []string{"staging.example.com:8443/k7m4-p9x2-q3w8"},
+			name:    "join --member with explicit host pen code",
+			args:    []string{"join", "--member", "staging.example.com:8443/k7m4-p9x2-q3w8"},
 			wantRaw: "staging.example.com:8443/k7m4-p9x2-q3w8",
 		},
 		{
-			name:    "explicit join subcommand with pen code",
-			args:    []string{"join", "bobo/k7m4-p9x2-q3w8", "--yes"},
+			name:    "join --device with bare device code",
+			args:    []string{"join", "--device", "bobo/k7m4-p9x2-q3w8", "--yes"},
 			wantRaw: "bobo/k7m4-p9x2-q3w8",
 			wantYes: true,
 		},
@@ -105,6 +106,17 @@ func TestPenCodeTopLevelDispatchAndFlags(t *testing.T) {
 					called, gotRaw, gotOpts.yes, gotOpts.gateDomain, tc.wantRaw, tc.wantYes, tc.wantGate)
 			}
 		})
+	}
+
+	// Bare top-level pen code without `join --member|--device|--server` refuses cleanly with role guidance.
+	{
+		var out bytes.Buffer
+		cmd := newRootCmd(cliHandlers{ui: &ui.UI{In: strings.NewReader(""), Out: &out, Err: &out}, out: &out, errOut: &out})
+		cmd.SetArgs([]string{"bobo/k7m4-p9x2-q3w8"})
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), "join --member") || !strings.Contains(err.Error(), "join --device") || !strings.Contains(err.Error(), "join --server") {
+			t.Fatalf("bare top-level pen code err = %v, want explicit join role guidance", err)
+		}
 	}
 
 	// Non-pen-code unknown single arg must still error as unknown command.

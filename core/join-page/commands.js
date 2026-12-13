@@ -563,20 +563,24 @@ export function buildJoinCommands({
   const shortJoin = parsedShort && parsedShort.ok && parsedShort.shortJoin ? parsedShort.shortJoin : '';
 
   if (!forShare) {
+    const joinRoleFlag =
+      parsedShort && parsedShort.ok && (parsedShort.kind === 'device' || parsedShort.kind === 'device_key')
+        ? '--device'
+        : (/\/join#[dk]=/i.test(String(cleanLink || '')) ? '--device' : '--member');
     const out = {
       ok: true,
       errors: {},
       startCmd: buildStartCommand(host, cleanLink, ''),
       startStdinCmd: buildStartStdinCommand(host, ''),
-      manualCmd: buildManualCommand(host, cleanLink, ''),
+      manualCmd: buildManualCommand(host, cleanLink, `join ${joinRoleFlag} `),
       winStartCmd: buildWindowsStartCommand(host, cleanLink, []),
       winStartStdinCmd: buildWindowsStartStdinCommand(host, []),
-      winManualCmd: buildWindowsManualCommand(host, cleanLink, ''),
+      winManualCmd: buildWindowsManualCommand(host, cleanLink, `join ${joinRoleFlag} `),
     };
     if (shortJoin) {
       out.shortJoin = shortJoin;
-      out.existingCmd = `~/hogman join ${quotePosixArg(shortJoin)}`;
-      out.winExistingCmd = `& "$env:USERPROFILE\\hogman.exe" join ${quotePowerShellArg(shortJoin)}`;
+      out.existingCmd = `~/hogman join ${joinRoleFlag} ${quotePosixArg(shortJoin)}`;
+      out.winExistingCmd = `& "$env:USERPROFILE\\hogman.exe" join ${joinRoleFlag} ${quotePowerShellArg(shortJoin)}`;
     }
     return out;
   }

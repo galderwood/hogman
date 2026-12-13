@@ -2557,9 +2557,9 @@
     const clean = String(code || "").trim();
     if (!clean || !SAFE_CONNECT_TOKEN_RE.test(clean)) return "";
     if (state.connectOS === "win") {
-      return '& "$env:USERPROFILE\\hogman.exe" connect ' + clean;
+      return '& "$env:USERPROFILE\\hogman.exe" join --server ' + clean;
     }
-    return "hogman connect " + clean;
+    return "hogman join --server " + clean;
   }
 
   function renderConnectCommand() {
@@ -2922,7 +2922,7 @@
     if (!summary) {
       showPenUnavailable(
         "No pens connected yet",
-        "Join a Hogman pen first with 'hogman join', then reopen this dashboard.",
+        "Join a Hogman pen first with 'hogman join --member' or 'hogman join --device', then reopen this dashboard.",
         true
       );
       return;
@@ -3039,7 +3039,7 @@
         renderPenLockHeaderPill();
         showPenUnavailable(
           "No pens connected yet",
-          "Join a Hogman pen first with 'hogman join', then refresh this page.",
+          "Join a Hogman pen first with 'hogman join --member' or 'hogman join --device', then refresh this page.",
           true
         );
         return;

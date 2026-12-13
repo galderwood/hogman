@@ -1060,8 +1060,8 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		"formatConnectCommand(",
 		"connectBaselinePendingKeys",
 		"snapshotPendingKeys()",
-		`"hogman connect " + clean`,
-		`& "$env:USERPROFILE\\hogman.exe" connect `,
+		`"hogman join --server " + clean`,
+		`& "$env:USERPROFILE\\hogman.exe" join --server `,
 		"item.isComputer && (!baseline || !baseline.has(item.key))",
 	} {
 		if !strings.Contains(jsText, want) {

@@ -388,7 +388,7 @@ func TestLockInviteValidationAndNonURLOutput(t *testing.T) {
 			if rc != 0 || gotHandle != "alice" || gotRole != role {
 				t.Fatalf("rc=%d handle=%q role=%q err=%q", rc, gotHandle, gotRole, errOut.String())
 			}
-			for _, want := range []string{seedToken, "Do NOT open it in a browser", "hogman join", "hidden prompt"} {
+			for _, want := range []string{seedToken, "Do NOT open it in a browser", "hogman join --member " + seedToken, "hidden prompt"} {
 				if !strings.Contains(out.String(), want) {
 					t.Errorf("invite output missing %q:\n%s", want, out.String())
 				}
@@ -1846,7 +1846,7 @@ func TestLockConnectCode(t *testing.T) {
 			"bobo.pens.example.com",
 			exp.Format(time.RFC3339),
 			"\n" + groupToken + "\n",
-			"hogman connect " + groupToken,
+			"hogman join --server " + groupToken,
 			"input stays hidden",
 		} {
 			if !strings.Contains(got, want) {

@@ -171,10 +171,10 @@ func TestCLIInterspersedFlagsGolden(t *testing.T) {
 	t.Run("link before --no-open", func(t *testing.T) {
 		var gotRaw string
 		var gotO options
-		rc := runCLI([]string{link, "--no-open", "--handle", "alice", "--dry-run"}, cliHandlers{
+		rc := runCLI([]string{"join", "--member", link, "--no-open", "--handle", "alice", "--dry-run"}, cliHandlers{
 			join: func(raw string, o options) error { gotRaw, gotO = raw, o; return nil },
 		})
-		if rc != 0 || gotRaw != link || !gotO.noOpen || gotO.handle != "alice" || !gotO.dryRun {
+		if rc != 0 || gotRaw != link || !gotO.joinMember || !gotO.noOpen || gotO.handle != "alice" || !gotO.dryRun {
 			t.Fatalf("rc=%d raw=%q o=%+v", rc, gotRaw, gotO)
 		}
 	})
@@ -217,35 +217,56 @@ func TestCLIInterspersedFlagsGolden(t *testing.T) {
 
 func TestCLIJoinInteractivePasteAndStdin(t *testing.T) {
 	t.Parallel()
-	// Interactive TTY prompt when running `hogman join` with 0 args.
+	// Interactive TTY prompt when running `hogman join --member|--device|--server` with 0 args.
 	uTTY := &ui.UI{
 		IsTerminalFn: func() bool { return true },
 		AskSecretFn: func(prompt string) (string, error) {
-			if !strings.Contains(prompt, "Paste your join link") {
+			if !strings.Contains(prompt, "input hidden") {
 				t.Errorf("unexpected prompt: %q", prompt)
 			}
 			return "https://bobo.gate.example.com/join#t=pasted", nil
 		},
 	}
 	var gotRaw string
-	rc := runCLI([]string{"join", "--dry-run"}, cliHandlers{
+	var gotO options
+	rc := runCLI([]string{"join", "--member", "--dry-run"}, cliHandlers{
 		ui:   uTTY,
-		join: func(raw string, o options) error { gotRaw = raw; return nil },
+		join: func(raw string, o options) error { gotRaw, gotO = raw, o; return nil },
 	})
-	if rc != 0 || gotRaw != "https://bobo.gate.example.com/join#t=pasted" {
-		t.Fatalf("interactive join: rc=%d raw=%q", rc, gotRaw)
+	if rc != 0 || gotRaw != "https://bobo.gate.example.com/join#t=pasted" || !gotO.joinMember {
+		t.Fatalf("interactive join --member: rc=%d raw=%q o=%+v", rc, gotRaw, gotO)
+	}
+
+	gotRaw = ""
+	rc = runCLI([]string{"join", "--device", "--dry-run"}, cliHandlers{
+		ui:   uTTY,
+		join: func(raw string, o options) error { gotRaw, gotO = raw, o; return nil },
+	})
+	if rc != 0 || gotRaw != "https://bobo.gate.example.com/join#t=pasted" || !gotO.joinDevice {
+		t.Fatalf("interactive join --device: rc=%d raw=%q o=%+v", rc, gotRaw, gotO)
 	}
 
 	// Non-TTY with 0 args refuses with usage exit 2 and --link-stdin hint.
 	uNoTTY := &ui.UI{IsTerminalFn: func() bool { return false }}
 	var errOut bytes.Buffer
-	rc = runCLI([]string{"join"}, cliHandlers{
+	rc = runCLI([]string{"join", "--member"}, cliHandlers{
 		ui:     uNoTTY,
 		errOut: &errOut,
 		join:   func(string, options) error { t.Fatal("join should not run"); return nil },
 	})
 	if rc != 2 || !strings.Contains(errOut.String(), "--link-stdin") {
-		t.Fatalf("non-tty join: rc=%d err=%q", rc, errOut.String())
+		t.Fatalf("non-tty join --member: rc=%d err=%q", rc, errOut.String())
+	}
+
+	// Bare `hogman join` without a role flag refuses with exit 2 and lists all 3 roles.
+	errOut.Reset()
+	rc = runCLI([]string{"join"}, cliHandlers{
+		ui:     uTTY,
+		errOut: &errOut,
+		join:   func(string, options) error { t.Fatal("bare join should not run"); return nil },
+	})
+	if rc != 2 || !strings.Contains(errOut.String(), "--member") || !strings.Contains(errOut.String(), "--device") || !strings.Contains(errOut.String(), "--server") {
+		t.Fatalf("bare join: rc=%d err=%q", rc, errOut.String())
 	}
 
 	// --link-stdin reads from io.Reader cleanly.
@@ -346,8 +367,8 @@ func TestSingleDashLongFlagsGolden(t *testing.T) {
 			errOut: &errBuf,
 			join:   func(raw string, o options) error { gotLink, gotO = raw, o; return nil },
 		}
-		rc := runCLI([]string{"-no-open", "-yes", "-dry-run", "-handle", "alice", "https://h.example/join#t=abc"}, h)
-		if rc != 0 || gotLink != "https://h.example/join#t=abc" || !gotO.noOpen || !gotO.yes || !gotO.dryRun || gotO.handle != "alice" {
+		rc := runCLI([]string{"join", "-member", "-no-open", "-yes", "-dry-run", "-handle", "alice", "https://h.example/join#t=abc"}, h)
+		if rc != 0 || gotLink != "https://h.example/join#t=abc" || !gotO.joinMember || !gotO.noOpen || !gotO.yes || !gotO.dryRun || gotO.handle != "alice" {
 			t.Fatalf("rc=%d link=%q o=%+v err=%s", rc, gotLink, gotO, errBuf.String())
 		}
 	})
@@ -470,8 +491,8 @@ func TestLinkStdinWithArgErrorsAndDefaults(t *testing.T) {
 		join:   func(string, options) error { t.Fatal("join should not run"); return nil },
 	}
 	for _, argv := range [][]string{
-		{"join", "--link-stdin", "https://h.example/join#t=abc"},
-		{"--link-stdin", "https://h.example/join#t=abc"},
+		{"join", "--member", "--link-stdin", "https://h.example/join#t=abc"},
+		{"join", "--device", "--link-stdin", "https://h.example/join#d=abcd-efgh-ijkl"},
 	} {
 		errBuf.Reset()
 		if rc := runCLI(argv, h); rc != 2 || !strings.Contains(errBuf.String(), "--link-stdin") {

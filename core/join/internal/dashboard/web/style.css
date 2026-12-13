@@ -453,6 +453,11 @@ code {
   color: var(--muted);
 }
 
+.approve-name-field .input-inline {
+  flex: none;
+  width: 100%;
+}
+
 /* Inline forms */
 .inline-form {
   margin-top: 12px;

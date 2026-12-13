@@ -1012,6 +1012,13 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 	if !strings.Contains(htmlText, `href="/style.css"`) || !strings.Contains(htmlText, `src="/app.js"`) {
 		t.Fatalf("index.html must reference /style.css and /app.js")
 	}
+	cssBytes, err := fs.ReadFile(sub, "style.css")
+	if err != nil {
+		t.Fatalf("read style.css: %v", err)
+	}
+	if !strings.Contains(string(cssBytes), ".approve-name-field .input-inline") {
+		t.Fatalf("style.css missing .approve-name-field .input-inline flex override (prevents 220px tall name input)")
+	}
 	inlineScriptRE := regexp.MustCompile(`(?is)<script(?:\s+[^>]*)?>\s*[^<]+</script>`)
 	if inlineScriptRE.MatchString(htmlText) {
 		t.Fatalf("index.html must not contain inline scripts")

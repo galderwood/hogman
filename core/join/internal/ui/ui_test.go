@@ -236,6 +236,7 @@ func TestTypedConfirmAction(t *testing.T) {
 func TestHighlightCodeAndSAS(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("WT_SESSION", "1")
 
 	uTTY := &UI{
 		Out:             &bytes.Buffer{},

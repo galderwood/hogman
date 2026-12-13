@@ -126,7 +126,7 @@ run dave-laptop sh -c '
 '
 retry 20 run dave-laptop sh -c 'test -s "/root/.config/hogman/'"$ZONE"'/agent.pid" && kill -0 "$(cat "/root/.config/hogman/'"$ZONE"'/agent.pid")" 2>/dev/null'
 LEGACY_AGENT_PID="$(run dave-laptop cat "/root/.config/hogman/$ZONE/agent.pid" 2>/dev/null | tr -d '\r')"
-out="$(join_tool dave-laptop --no-system-proxy "$DAVE_LINK" 2>&1)"; rc=$?
+out="$(join_tool dave-laptop join --no-system-proxy "$DAVE_LINK" 2>&1)"; rc=$?
 [ $rc = 0 ] || echo "$out" | sed 's/^/        | /'
 check "re-running hogman replaces a running legacy hogman-join agent on the same port (exit $rc)" bash -c 'test "$1" = 0 && grep -q "You'\''re in." <<<"$2"' _ "$rc" "$out"
 NEW_AGENT_PID="$(run dave-laptop cat "/root/.config/hogman/$ZONE/agent.pid" 2>/dev/null | tr -d '\r')"
@@ -263,11 +263,11 @@ check "... follow-up update with healthy current agent reports already up to dat
 run dave-laptop sh -c 'rm -f /usr/local/share/ca-certificates/rel-ca.crt && update-ca-certificates --fresh >/dev/null 2>&1'
 
 run dave-laptop sh -c 'cp /tmp/hogman-old /root/.config/hogman/bin/hogman.tmp && mv -f /root/.config/hogman/bin/hogman.tmp /root/.config/hogman/bin/hogman'
-out="$(run dave-laptop /tmp/hogman-new --no-open "$DAVE_LINK" 2>&1)"; rc=$?
+out="$(run dave-laptop /tmp/hogman-new --no-open join "$DAVE_LINK" 2>&1)"; rc=$?
 check "newer-dated client upgrades older shared binary (exit $rc)" test "$rc" = 0
 check "... shared binary now reports 2099.01.01-bbbbbbb" match '2099\.01\.01-bbbbbbb' run dave-laptop /root/.config/hogman/bin/hogman --version
 NEW_BIN_SUM="$(run dave-laptop sha256sum /root/.config/hogman/bin/hogman | awk '{print $1}')"
-out="$(run dave-laptop /tmp/hogman-old --no-open "$DAVE_LINK" 2>&1)"; rc=$?
+out="$(run dave-laptop /tmp/hogman-old --no-open join "$DAVE_LINK" 2>&1)"; rc=$?
 check "older-dated client does not downgrade newer shared binary (exit $rc)" bash -c 'test "$1" = 0 && grep -q "keeping newer shared binary" <<<"$2"' _ "$rc" "$out"
 check "... shared binary version stays 2099.01.01-bbbbbbb" match '2099\.01\.01-bbbbbbb' run dave-laptop /root/.config/hogman/bin/hogman --version
 check "... shared binary hash is unchanged" test "$(run dave-laptop sha256sum /root/.config/hogman/bin/hogman | awk '{print $1}')" = "$NEW_BIN_SUM"

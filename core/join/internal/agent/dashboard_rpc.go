@@ -2162,7 +2162,7 @@ func (a *Agent) executeDashboardRejectNode(
 	}
 
 	if a.PenLockMgr == nil || !a.PenLockMgr.IsLocked() {
-		return nil, http.StatusConflict, errors.New("Pen Lock is not enabled; there are no pending approvals to reject")
+		return nil, http.StatusConflict, errors.New("pen lock is not enabled; there are no pending approvals to reject")
 	}
 	pin, snap, rev, serr := a.PenLockMgr.Snapshots()
 	if serr != nil {

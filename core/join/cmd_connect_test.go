@@ -1268,6 +1268,7 @@ func TestConnectInteractiveSuppressesInfoMeshLogs(t *testing.T) {
 func TestConnectSummaryTTYColorHighlighting(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("WT_SESSION", "1")
 
 	// 1. Console-enabled server: highlights single ConsoleSiteSAS and omits DeviceSAS / Site check code.
 	var outConsole bytes.Buffer

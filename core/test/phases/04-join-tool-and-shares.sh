@@ -10,10 +10,10 @@ join_tool() {  # join_tool <container> <args...>
 CAROL_LINK="$($H invite create --note carol | awk '/^link:/ {print $2}')"
 check "the invite link carries no fingerprint" bash -c '! grep -q "fp=" <<<"$1"' _ "$CAROL_LINK"
 BAD_LINK="${CAROL_LINK}&fp=$(printf '%064d' 0)"
-out="$(join_tool carol-laptop --handle carol "$BAD_LINK" 2>&1)"
+out="$(join_tool carol-laptop join --handle carol "$BAD_LINK" 2>&1)"
 check "a legacy link with fp= is refused" grep -q 'older release' <<<"$out"
 check "... before the invite is used" match 'open.*carol' $H invite list
-out="$(join_tool carol-laptop --handle carol --hostname carol-laptop "$CAROL_LINK" 2>&1)"; rc=$?
+out="$(join_tool carol-laptop join --handle carol --hostname carol-laptop "$CAROL_LINK" 2>&1)"; rc=$?
 echo "$out" | sed 's/^/        | /'
 check "the join tool succeeds (exit $rc)" test $rc = 0
 check "it reports carol is in" grep -q "You're in. You are carol on $ZONE" <<<"$out"
@@ -26,10 +26,10 @@ check "the registrar recorded carol's laptop" retry 10 match 'carol.*carol-lapto
 check "no account recovery: the server won't make a device link for carol, who has joined" not $H device key carol personal
 check "a new member can still be given a first device link from the server" $H member add erin
 DEVICE_LINK="$($H device key erin personal | awk '/^link:/ {print $2}')"
-out="$(join_tool carol-desktop --tailscale --hostname carol-desktop "$DEVICE_LINK" 2>&1)"; rc=$?
+out="$(join_tool carol-desktop join --tailscale --hostname carol-desktop "$DEVICE_LINK" 2>&1)"; rc=$?
 check "joining through the Tailscale app is no longer offered (--tailscale refused)" test $rc != 0
 check "... and the device link is still unused" no_match 'erin.*carol-desktop' $H device list
-out="$(join_tool carol-desktop --hostname carol-desktop "$DEVICE_LINK" 2>&1)"; rc=$?
+out="$(join_tool carol-desktop join --hostname carol-desktop "$DEVICE_LINK" 2>&1)"; rc=$?
 check "a device link joins that member (exit $rc)" grep -q "You're in. You are erin" <<<"$out"
 check "the registrar recorded it as erin's" retry 10 match 'erin.*carol-desktop' $H device list
 out="$(join_tool carol-desktop leave "$DEVICE_LINK" 2>&1)"; rc=$?
@@ -43,7 +43,7 @@ check "leave removed the pen's connection and its settings" conn_gone
 pc_cli_json="$(api alice-laptop-tools POST /api/admin/pen-code '{"ttl":"1h","max_uses":2}')"
 PC_CLI_ID="$(jq -r '.id' <<<"$pc_cli_json")"
 PC_CLI_SHORT="$(jq -r '.short_join' <<<"$pc_cli_json")"
-out="$(join_tool carol-desktop --yes --handle penny --hostname carol-desktop "$PC_CLI_SHORT" 2>&1)"; rc=$?
+out="$(join_tool carol-desktop join --yes --handle penny --hostname carol-desktop "$PC_CLI_SHORT" 2>&1)"; rc=$?
 [ $rc = 0 ] || echo "$out" | sed 's/^/        | /'
 check "hogman CLI joins via short pen code <host>/<code> with --yes (exit $rc)" bash -c 'test "$1" = 0 && grep -q "You'\''re in. You are penny on $2" <<<"$3"' _ "$rc" "$ZONE" "$out"
 pc_penny_in_herd() {
@@ -101,7 +101,7 @@ step "Side by side: a computer with no Tailscale at all"
 dc up -d dave-laptop
 retry 20 run dave-laptop test -s /etc/ssl/certs/ca-certificates.crt
 DAVE_LINK="$($H invite create --note dave | awk '/^link:/ {print $2}')"
-out="$(join_tool dave-laptop --handle dave --hostname dave-laptop "$DAVE_LINK" 2>&1)"; rc=$?
+out="$(join_tool dave-laptop join --handle dave --hostname dave-laptop "$DAVE_LINK" 2>&1)"; rc=$?
 echo "$out" | sed 's/^/        | /'
 check "the join tool succeeds without Tailscale installed (exit $rc)" test $rc = 0
 check "it joined the usual way (side by side)" grep -q "joining side by side" <<<"$out"
@@ -189,7 +189,7 @@ DAVE_DEV_LINK="$(run dave-laptop curl -sf -m10 --cacert "$ROOT" --proxy "http://
   -H "Origin: https://home.$ZONE" -H 'Content-Type: application/json' \
   -d '{"kind":"personal"}' "https://home.$ZONE/api/devices" | jq -r '.join_link')"
 check "dave mints a second-device link from his portal" bash -c '[[ "$1" == https://*/join#d=* ]]' _ "$DAVE_DEV_LINK"
-out="$(join_tool dave-server --hostname dave-second "$DAVE_DEV_LINK" 2>&1)"; rc=$?
+out="$(join_tool dave-server join --hostname dave-second "$DAVE_DEV_LINK" 2>&1)"; rc=$?
 [ $rc = 0 ] || echo "$out" | sed 's/^/        | /'
 check "second device joins via portal device link (exit $rc)" grep -q "You're in. You are dave on $ZONE" <<<"$out"
 DAVE2_PROXY="$(run dave-server sh -c 'cat "${XDG_CONFIG_HOME:-$HOME/.config}/hogman/'"$ZONE"'/config.json"' | jq -r '.proxy_addr' | tr -d '\r')"
@@ -211,9 +211,9 @@ join_tool dave-server leave --force "$ZONE" >/dev/null 2>&1 || true
 SHARE_LINK="$($H device key dave server | awk '/^link:/ {print $2}')"
 check "a server link is marked for share" bash -c '[[ "$1" == https://*/join#s=* ]]' _ "$SHARE_LINK"
 check "the server link carries no fingerprint" bash -c '! grep -q "fp=" <<<"$1"' _ "$SHARE_LINK"
-out="$(join_tool dave-server --hostname dave-server "$SHARE_LINK" 2>&1)"; rc=$?
+out="$(join_tool dave-server join --hostname dave-server "$SHARE_LINK" 2>&1)"; rc=$?
 check "joining a whole computer with a server link is refused (exit $rc)" test $rc != 0
-check "... and says to use it with share" grep -q "hogman share" <<<"$out"
+check "... and says to use hogman join --server" grep -q "hogman join --server" <<<"$out"
 no_dave_server() { local out; out="$($H device list)" || return 1; [ -z "$(awk '$2 == "dave" && $4 == "dave-server"' <<<"$out")" ]; }
 check "... and adds no device" no_dave_server
 

@@ -1,1 +1,0 @@
-- `core/join-page`: replaced the `{64}` regex interval in `start.sh`'s `SHA256SUMS` `awk` parser with portable `length()`/`substr()` checks so Linux joins work on Debian 12 and Ubuntu 22.04 (`mawk 1.3.4 20200120`), preserving exact filename matching and fail-closed duplicate detection.

@@ -1,1 +1,0 @@
-- Tests & comments: renamed 8 ticket-numbered Go test files and 30 `Test*` functions descriptively across `core/join` and `core/registrar`, and stripped internal ticket/decision/board IDs from comments, test titles, and workflow names.

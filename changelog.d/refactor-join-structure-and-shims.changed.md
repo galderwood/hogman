@@ -1,1 +1,0 @@
-- Extract `hogman audit-certs` logic into `core/join/internal/certaudit`, split oversized client/agent/share/mobile source files, move unit tests next to their internal packages, and prune obsolete forwarding shims.

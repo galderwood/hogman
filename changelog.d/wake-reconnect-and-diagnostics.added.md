@@ -1,1 +1,0 @@
-- `core/join`: added `hogman netcheck [pen] [--json]` and `hogman peers [pen] [--json]` diagnostic commands backed by an authenticated loopback `/diag` endpoint on the pen agent.

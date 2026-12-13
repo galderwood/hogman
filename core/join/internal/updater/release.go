@@ -21,6 +21,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/galderwood/hogman/core/internal/clierr"
@@ -37,6 +39,11 @@ const (
 	maxLatestTagBytes  = 16 << 10  // 16 KiB
 	maxSHA256SUMSBytes = 64 << 10  // 64 KiB
 	maxBinaryBytes     = 256 << 20 // 256 MiB
+
+	defaultDownloadMaxAttempts      = 3
+	defaultLowSpeedWindow           = 6 * time.Second
+	defaultLowSpeedLimitBytesPerSec = 64 << 10 // 64 KiB/s
+	defaultFinalAttemptStallTimeout = 30 * time.Second
 )
 
 var (
@@ -298,45 +305,325 @@ func DownloadVerifiedBinaryURL(client *http.Client, urlStr, binName, wantHex, tm
 	return DownloadVerifiedBinaryURLWithProgress(client, urlStr, binName, wantHex, tmpDir, nil)
 }
 
-type progressReader struct {
-	r        io.Reader
-	total    int64
-	read     int64
-	lastEmit time.Time
-	cb       func(done, total int64)
+type downloadOptions struct {
+	MaxAttempts              int
+	LowSpeedWindow           time.Duration
+	LowSpeedLimitBytesPerSec int64
+	FinalAttemptStallTimeout time.Duration
+	MaxBytes                 int64
+	WatchdogTick             time.Duration
+	OnProgress               func(done, total int64)
+	OnRetry                  func(nextAttempt, maxAttempts int, reason string)
 }
 
-func (p *progressReader) Read(buf []byte) (int, error) {
+func (o downloadOptions) withDefaults() downloadOptions {
+	if o.MaxAttempts <= 0 {
+		o.MaxAttempts = defaultDownloadMaxAttempts
+	}
+	if o.LowSpeedWindow <= 0 {
+		o.LowSpeedWindow = defaultLowSpeedWindow
+	}
+	if o.LowSpeedLimitBytesPerSec <= 0 {
+		o.LowSpeedLimitBytesPerSec = defaultLowSpeedLimitBytesPerSec
+	}
+	if o.FinalAttemptStallTimeout <= 0 {
+		o.FinalAttemptStallTimeout = defaultFinalAttemptStallTimeout
+	}
+	if o.MaxBytes <= 0 {
+		o.MaxBytes = maxBinaryBytes
+	}
+	if o.WatchdogTick <= 0 {
+		minWindow := o.LowSpeedWindow
+		if o.FinalAttemptStallTimeout < minWindow {
+			minWindow = o.FinalAttemptStallTimeout
+		}
+		tick := minWindow / 10
+		if tick > 250*time.Millisecond {
+			tick = 250 * time.Millisecond
+		}
+		if tick < 5*time.Millisecond {
+			tick = 5 * time.Millisecond
+		}
+		o.WatchdogTick = tick
+	}
+	return o
+}
+
+type downloadAbortKind int32
+
+const (
+	abortNone downloadAbortKind = iota
+	abortSlow
+	abortStalled
+)
+
+type downloadAttemptError struct {
+	err       error
+	retryable bool
+	reason    string
+}
+
+type downloadTrackingReader struct {
+	r                io.Reader
+	total            int64
+	read             int64
+	lastEmit         time.Time
+	attemptStart     time.Time
+	bytesRead        *atomic.Int64
+	lastProgressNano *atomic.Int64
+	onProgress       func(done, total int64)
+}
+
+func (p *downloadTrackingReader) Read(buf []byte) (int, error) {
 	n, err := p.r.Read(buf)
 	if n > 0 {
 		p.read += int64(n)
+		p.bytesRead.Add(int64(n))
+		p.lastProgressNano.Store(int64(time.Since(p.attemptStart)))
 	}
-	if p.cb != nil && p.read > 0 {
+	if p.onProgress != nil && p.read > 0 {
 		now := time.Now()
 		if err == io.EOF || (n > 0 && (p.lastEmit.IsZero() || now.Sub(p.lastEmit) >= 100*time.Millisecond)) {
 			p.lastEmit = now
-			p.cb(p.read, p.total)
+			p.onProgress(p.read, p.total)
 		}
 	}
 	return n, err
 }
 
+type diskWriteTracker struct {
+	w        io.Writer
+	writeErr error
+}
+
+func (d *diskWriteTracker) Write(p []byte) (int, error) {
+	n, err := d.w.Write(p)
+	if err != nil && d.writeErr == nil {
+		d.writeErr = err
+	}
+	return n, err
+}
+
 func DownloadVerifiedBinaryURLWithProgress(client *http.Client, urlStr, binName, wantHex, tmpDir string, onProgress func(done, total int64)) (string, error) {
-	resp, err := client.Get(urlStr)
+	return downloadVerifiedBinary(client, urlStr, binName, wantHex, tmpDir, downloadOptions{
+		OnProgress: onProgress,
+	})
+}
+
+func downloadVerifiedBinary(client *http.Client, urlStr, binName, wantHex, tmpDir string, opts downloadOptions) (string, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	cfg := opts.withDefaults()
+	for attempt := 1; attempt <= cfg.MaxAttempts; attempt++ {
+		isFinal := attempt == cfg.MaxAttempts
+		path, attemptErr := downloadSingleAttempt(client, urlStr, binName, wantHex, tmpDir, attempt, isFinal, cfg)
+		if attemptErr.err == nil {
+			return path, nil
+		}
+		if !attemptErr.retryable || isFinal {
+			return "", attemptErr.err
+		}
+		if cfg.OnRetry != nil {
+			cfg.OnRetry(attempt+1, cfg.MaxAttempts, attemptErr.reason)
+		}
+	}
+	return "", clierr.Errorf("failed downloading %s", binName)
+}
+
+func downloadSingleAttempt(client *http.Client, urlStr, binName, wantHex, tmpDir string, attempt int, isFinal bool, cfg downloadOptions) (string, downloadAttemptError) {
+	attemptClient := *client
+	if attempt > 1 {
+		baseTr, ok := client.Transport.(*http.Transport)
+		if !ok && client.Transport == nil {
+			baseTr, ok = http.DefaultTransport.(*http.Transport)
+		}
+		if ok && baseTr != nil {
+			// Clone into a fresh transport with keep-alives disabled so the retry
+			// dials a new TCP 4-tuple instead of reusing a degraded HTTP/1.1 or
+			// HTTP/2 connection while preserving TLSClientConfig (custom CAs).
+			clonedTr := baseTr.Clone()
+			clonedTr.DisableKeepAlives = true
+			attemptClient.Transport = clonedTr
+			defer clonedTr.CloseIdleConnections()
+		}
+	}
+
+	var redirectRejected atomic.Bool
+	origCheckRedirect := attemptClient.CheckRedirect
+	attemptClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		var err error
+		if origCheckRedirect != nil {
+			err = origCheckRedirect(req, via)
+		} else if len(via) >= 10 {
+			err = errors.New("stopped after 10 redirects")
+		}
+		if err != nil && !errors.Is(err, http.ErrUseLastResponse) {
+			redirectRejected.Store(true)
+		}
+		return err
+	}
+
+	closeIdleOnRetry := false
+	defer func() {
+		if closeIdleOnRetry {
+			attemptClient.CloseIdleConnections()
+		}
+	}()
+
+	attemptCtx, attemptCancel := context.WithCancel(context.Background())
+	defer attemptCancel()
+
+	var (
+		bytesRead        atomic.Int64
+		bodyStartNano    atomic.Int64 // 0 until response headers arrive; offset+1 ns after attemptStart
+		lastProgressNano atomic.Int64 // ns offset after attemptStart
+		abortKind        atomic.Int32
+	)
+	attemptStart := time.Now()
+	stallTimeout := cfg.LowSpeedWindow
+	if isFinal {
+		stallTimeout = cfg.FinalAttemptStallTimeout
+	}
+	checkLowSpeed := !isFinal && cfg.LowSpeedWindow > 0 && cfg.LowSpeedLimitBytesPerSec > 0
+
+	stopWatchdogCh := make(chan struct{})
+	watchdogDone := make(chan struct{})
+	var stopWatchdogOnce sync.Once
+	stopWatchdog := func() {
+		stopWatchdogOnce.Do(func() {
+			close(stopWatchdogCh)
+		})
+		<-watchdogDone
+	}
+
+	go func() {
+		defer close(watchdogDone)
+		type byteSample struct {
+			at    time.Duration
+			bytes int64
+		}
+		var samples []byteSample
+		ticker := time.NewTicker(cfg.WatchdogTick)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopWatchdogCh:
+				return
+			case <-attemptCtx.Done():
+				return
+			case <-ticker.C:
+				elapsedNow := time.Since(attemptStart)
+				bs := bodyStartNano.Load()
+				if bs == 0 {
+					if stallTimeout > 0 && elapsedNow >= stallTimeout {
+						abortKind.Store(int32(abortStalled))
+						attemptCancel()
+						return
+					}
+					continue
+				}
+				bodyStartOffset := time.Duration(bs - 1)
+				if elapsedNow < bodyStartOffset {
+					elapsedNow = bodyStartOffset
+				}
+				lastProgOffset := time.Duration(lastProgressNano.Load())
+				if stallTimeout > 0 && elapsedNow-lastProgOffset >= stallTimeout {
+					abortKind.Store(int32(abortStalled))
+					attemptCancel()
+					return
+				}
+				if checkLowSpeed {
+					curBytes := bytesRead.Load()
+					if len(samples) == 0 {
+						samples = append(samples, byteSample{at: bodyStartOffset, bytes: 0})
+					}
+					if elapsedNow > samples[len(samples)-1].at {
+						samples = append(samples, byteSample{at: elapsedNow, bytes: curBytes})
+					}
+					if elapsedNow-bodyStartOffset >= cfg.LowSpeedWindow {
+						cutoff := elapsedNow - cfg.LowSpeedWindow
+						drop := 0
+						for drop+1 < len(samples) && samples[drop+1].at <= cutoff {
+							drop++
+						}
+						if drop > 0 {
+							copy(samples, samples[drop:])
+							samples = samples[:len(samples)-drop]
+						}
+						windowElapsed := elapsedNow - samples[0].at
+						if windowElapsed > 0 {
+							delta := curBytes - samples[0].bytes
+							rate := float64(delta) / windowElapsed.Seconds()
+							if rate < float64(cfg.LowSpeedLimitBytesPerSec) {
+								abortKind.Store(int32(abortSlow))
+								attemptCancel()
+								return
+							}
+						}
+					}
+				}
+			}
+		}
+	}()
+	defer stopWatchdog()
+
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, urlStr, nil)
 	if err != nil {
-		return "", clierr.Errorf("failed downloading %s: %v", urlStr, err)
+		return "", downloadAttemptError{
+			err:       clierr.Errorf("failed downloading %s: %v", urlStr, err),
+			retryable: false,
+		}
+	}
+	resp, err := attemptClient.Do(req)
+	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if kind := downloadAbortKind(abortKind.Load()); kind != abortNone {
+			closeIdleOnRetry = true
+			return "", abortedDownloadError(binName, kind, stallTimeout)
+		}
+		if redirectRejected.Load() || isPermanentRequestError(err) {
+			return "", downloadAttemptError{
+				err:       clierr.Errorf("failed downloading %s: %v", urlStr, err),
+				retryable: false,
+			}
+		}
+		closeIdleOnRetry = true
+		return "", downloadAttemptError{
+			err:       clierr.Errorf("failed downloading %s: %v", urlStr, err),
+			retryable: true,
+			reason:    "Connection interrupted",
+		}
 	}
 	defer resp.Body.Close()
+
 	if resp.StatusCode != http.StatusOK {
-		return "", clierr.Errorf("server returned HTTP %d for %s", resp.StatusCode, urlStr)
+		retryable := resp.StatusCode >= 500 && resp.StatusCode <= 599
+		if retryable {
+			closeIdleOnRetry = true
+		}
+		return "", downloadAttemptError{
+			err:       clierr.Errorf("server returned HTTP %d for %s", resp.StatusCode, urlStr),
+			retryable: retryable,
+			reason:    fmt.Sprintf("Server returned HTTP %d", resp.StatusCode),
+		}
 	}
+	if resp.ContentLength > cfg.MaxBytes {
+		return "", downloadAttemptError{
+			err:       sizeLimitError(binName, cfg.MaxBytes),
+			retryable: false,
+		}
+	}
+
 	pattern := "download-*"
 	if runtime.GOOS == "windows" || strings.HasSuffix(strings.ToLower(binName), ".exe") {
 		pattern = "download-*.exe"
 	}
 	f, err := os.CreateTemp(tmpDir, pattern)
 	if err != nil {
-		return "", err
+		return "", downloadAttemptError{err: err, retryable: false}
 	}
 	tmpPath := f.Name()
 	keep := false
@@ -347,36 +634,110 @@ func DownloadVerifiedBinaryURLWithProgress(client *http.Client, urlStr, binName,
 		}
 	}()
 
+	startOff := int64(time.Since(attemptStart))
+	lastProgressNano.Store(startOff)
+	bodyStartNano.Store(startOff + 1)
+
 	h := sha256.New()
-	var body io.Reader = io.LimitReader(resp.Body, maxBinaryBytes+1)
-	if onProgress != nil {
-		body = &progressReader{r: body, total: resp.ContentLength, cb: onProgress}
+	var body io.Reader = io.LimitReader(resp.Body, cfg.MaxBytes+1)
+	body = &downloadTrackingReader{
+		r:                body,
+		total:            resp.ContentLength,
+		attemptStart:     attemptStart,
+		bytesRead:        &bytesRead,
+		lastProgressNano: &lastProgressNano,
+		onProgress:       cfg.OnProgress,
 	}
-	n, err := io.Copy(io.MultiWriter(f, h), body)
+	dw := &diskWriteTracker{w: f}
+	n, err := io.Copy(io.MultiWriter(dw, h), body)
+	stopWatchdog()
 	if err != nil {
-		return "", clierr.Errorf("failed downloading %s: %v", binName, err)
+		if dw.writeErr != nil {
+			return "", downloadAttemptError{
+				err:       clierr.Errorf("failed writing %s: %v", binName, dw.writeErr),
+				retryable: false,
+			}
+		}
+		if kind := downloadAbortKind(abortKind.Load()); kind != abortNone {
+			closeIdleOnRetry = true
+			return "", abortedDownloadError(binName, kind, stallTimeout)
+		}
+		closeIdleOnRetry = true
+		return "", downloadAttemptError{
+			err:       clierr.Errorf("failed downloading %s: %v", binName, err),
+			retryable: true,
+			reason:    "Connection interrupted",
+		}
 	}
 	if n == 0 {
-		return "", clierr.Errorf("downloaded %s was empty", binName)
+		return "", downloadAttemptError{
+			err:       clierr.Errorf("downloaded %s was empty", binName),
+			retryable: false,
+		}
 	}
-	if n > maxBinaryBytes {
-		return "", clierr.Errorf("downloaded %s exceeds %d MiB size limit", binName, maxBinaryBytes>>20)
+	if n > cfg.MaxBytes {
+		return "", downloadAttemptError{
+			err:       sizeLimitError(binName, cfg.MaxBytes),
+			retryable: false,
+		}
 	}
 	gotHex := strings.ToLower(hex.EncodeToString(h.Sum(nil)))
 	if !DigestEqualHex(gotHex, wantHex) {
-		return "", clierr.Errorf("downloaded %s failed SHA-256 verification: expected %s, got %s", binName, wantHex, gotHex)
+		return "", downloadAttemptError{
+			err:       clierr.Errorf("downloaded %s failed SHA-256 verification: expected %s, got %s", binName, wantHex, gotHex),
+			retryable: false,
+		}
 	}
 	if err := f.Chmod(0o700); err != nil {
-		return "", err
+		return "", downloadAttemptError{err: err, retryable: false}
 	}
 	if err := f.Sync(); err != nil {
-		return "", err
+		return "", downloadAttemptError{err: err, retryable: false}
 	}
 	if err := f.Close(); err != nil {
-		return "", err
+		return "", downloadAttemptError{err: err, retryable: false}
 	}
 	keep = true
-	return tmpPath, nil
+	return tmpPath, downloadAttemptError{}
+}
+
+func abortedDownloadError(binName string, kind downloadAbortKind, stallTimeout time.Duration) downloadAttemptError {
+	if kind == abortSlow {
+		return downloadAttemptError{
+			err:       clierr.Errorf("download of %s was too slow", binName),
+			retryable: true,
+			reason:    "Slow connection",
+		}
+	}
+	displayWait := stallTimeout
+	if displayWait >= time.Second {
+		displayWait = displayWait.Round(time.Second)
+	}
+	return downloadAttemptError{
+		err:       clierr.Errorf("download of %s stalled (no data received for %s)", binName, displayWait),
+		retryable: true,
+		reason:    "Connection stalled",
+	}
+}
+
+func sizeLimitError(binName string, maxBytes int64) error {
+	if maxBytes >= 1<<20 {
+		return clierr.Errorf("downloaded %s exceeds %d MiB size limit", binName, maxBytes>>20)
+	}
+	return clierr.Errorf("downloaded %s exceeds %d-byte size limit", binName, maxBytes)
+}
+
+func isPermanentRequestError(err error) bool {
+	var unknownAuth x509.UnknownAuthorityError
+	var certInvalid x509.CertificateInvalidError
+	var hostErr x509.HostnameError
+	var sysRootsErr x509.SystemRootsError
+	var tlsRecordErr tls.RecordHeaderError
+	return errors.As(err, &unknownAuth) ||
+		errors.As(err, &certInvalid) ||
+		errors.As(err, &hostErr) ||
+		errors.As(err, &sysRootsErr) ||
+		errors.As(err, &tlsRecordErr)
 }
 
 func StageAndVerify(srcPath, dstPath, wantHex string) error {

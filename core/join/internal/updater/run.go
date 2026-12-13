@@ -2,6 +2,7 @@ package updater
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -456,6 +457,7 @@ func stageUpdatedBinaries(plan *Plan, st *updateAssessment, configBase, selfPath
 		if st.canonicalNeedsUpdate {
 			stagingParent = filepath.Dir(st.canonicalBin)
 		}
+		pruneStaleUpdateDirs(stagingParent, staleUpdateDirMaxAge)
 		tmpDir, err := os.MkdirTemp(stagingParent, ".hogman-update-*")
 		if err != nil {
 			return clierr.WrapErrorf(err, "cannot create update staging directory in %s: %v", stagingParent, err)
@@ -467,18 +469,16 @@ func stageUpdatedBinaries(plan *Plan, st *updateAssessment, configBase, selfPath
 		}
 		u.Step("Downloading and verifying %s", binName)
 		dlSpin := u.Spin("Downloading %s", binName)
-		verifiedSrc, err = DownloadVerifiedBinaryURLWithProgress(dlClient, binURL, binName, wantHex, tmpDir, func(done, total int64) {
-			doneMB := float64(done) / (1024 * 1024)
-			if total > 0 {
-				totalMB := float64(total) / (1024 * 1024)
-				pct := int(done * 100 / total)
-				if pct > 100 {
-					pct = 100
-				}
-				dlSpin.Update("Downloading %s (%.1f / %.1f MB, %d%%)", binName, doneMB, totalMB, pct)
-			} else {
-				dlSpin.Update("Downloading %s (%.1f MB)", binName, doneMB)
-			}
+		speed := newTransferSpeedTracker(2 * time.Second)
+		verifiedSrc, err = downloadVerifiedBinary(dlClient, binURL, binName, wantHex, tmpDir, downloadOptions{
+			OnProgress: func(done, total int64) {
+				rateStr := formatTransferSpeed(speed.Update(time.Now(), done))
+				dlSpin.Update("%s", formatDownloadProgress(binName, done, total, rateStr))
+			},
+			OnRetry: func(nextAttempt, maxAttempts int, reason string) {
+				speed.Reset()
+				dlSpin.Update("%s — retrying %s (attempt %d/%d)...", reason, binName, nextAttempt, maxAttempts)
+			},
 		})
 		dlSpin.Stop()
 		if err != nil {
@@ -613,6 +613,132 @@ func FormatDigest(h string) string {
 		return "missing"
 	}
 	return h
+}
+
+const (
+	staleUpdateDirPrefix = ".hogman-update-"
+	staleUpdateDirMaxAge = time.Hour
+)
+
+// pruneStaleUpdateDirs best-effort removes abandoned .hogman-update-* staging
+// directories older than maxAge in parentDir without touching active updates,
+// regular files, or symlinks.
+func pruneStaleUpdateDirs(parentDir string, maxAge time.Duration) {
+	if parentDir == "" || maxAge <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, staleUpdateDirPrefix) || !entry.IsDir() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.RemoveAll(filepath.Join(parentDir, name))
+		}
+	}
+}
+
+func formatTransferSpeed(bytesPerSec float64) string {
+	if bytesPerSec <= 0 || math.IsNaN(bytesPerSec) || math.IsInf(bytesPerSec, 0) {
+		return ""
+	}
+	const (
+		kib = 1024.0
+		mib = 1024.0 * 1024.0
+	)
+	if bytesPerSec >= mib {
+		return fmt.Sprintf("%.1f MB/s", bytesPerSec/mib)
+	}
+	return fmt.Sprintf("%.1f KB/s", bytesPerSec/kib)
+}
+
+func formatDownloadProgress(binName string, done, total int64, rateStr string) string {
+	doneMB := float64(done) / (1024 * 1024)
+	if total > 0 {
+		totalMB := float64(total) / (1024 * 1024)
+		pct := int(done * 100 / total)
+		if pct > 100 {
+			pct = 100
+		}
+		if rateStr != "" {
+			return fmt.Sprintf("Downloading %s (%.1f / %.1f MB, %d%%, %s)", binName, doneMB, totalMB, pct, rateStr)
+		}
+		return fmt.Sprintf("Downloading %s (%.1f / %.1f MB, %d%%)", binName, doneMB, totalMB, pct)
+	}
+	if rateStr != "" {
+		return fmt.Sprintf("Downloading %s (%.1f MB, %s)", binName, doneMB, rateStr)
+	}
+	return fmt.Sprintf("Downloading %s (%.1f MB)", binName, doneMB)
+}
+
+type speedSample struct {
+	at    time.Time
+	bytes int64
+}
+
+type transferSpeedTracker struct {
+	window   time.Duration
+	minSpan  time.Duration
+	samples  []speedSample
+	lastDone int64
+}
+
+func newTransferSpeedTracker(window time.Duration) *transferSpeedTracker {
+	if window <= 0 {
+		window = 2 * time.Second
+	}
+	return &transferSpeedTracker{
+		window:  window,
+		minSpan: 100 * time.Millisecond,
+	}
+}
+
+func (t *transferSpeedTracker) Reset() {
+	t.samples = t.samples[:0]
+	t.lastDone = 0
+}
+
+func (t *transferSpeedTracker) Update(now time.Time, done int64) float64 {
+	if done < t.lastDone {
+		t.Reset()
+	}
+	t.lastDone = done
+	if len(t.samples) == 0 {
+		t.samples = append(t.samples, speedSample{at: now, bytes: done})
+		return 0
+	}
+	if !now.After(t.samples[len(t.samples)-1].at) {
+		t.samples[len(t.samples)-1].bytes = done
+	} else {
+		t.samples = append(t.samples, speedSample{at: now, bytes: done})
+	}
+	cutoff := now.Add(-t.window)
+	drop := 0
+	for drop+1 < len(t.samples) && !t.samples[drop+1].at.After(cutoff) {
+		drop++
+	}
+	if drop > 0 {
+		copy(t.samples, t.samples[drop:])
+		t.samples = t.samples[:len(t.samples)-drop]
+	}
+	span := now.Sub(t.samples[0].at)
+	if span < t.minSpan {
+		return 0
+	}
+	delta := done - t.samples[0].bytes
+	if delta <= 0 {
+		return 0
+	}
+	return float64(delta) / span.Seconds()
 }
 
 // MigrateNonCanonicalPens scans other installed pens under configBase (skipping

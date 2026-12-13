@@ -942,10 +942,10 @@ func printPrimaryConsoleApproval(u *ui.UI, sum *hostd.PenSummary, includeDeviceA
 	needSite := sum.ConsoleEnabled && sum.ConsoleFQDN != "" && nodeKey != ""
 
 	if !verbose {
-		if includeDeviceApprove && sum.DeviceSAS != "" {
-			u.Say("\n  Verification code:  %s", u.HighlightSAS(sum.DeviceSAS))
-		} else if !includeDeviceApprove && sum.ConsoleEnabled && sum.ConsoleSiteSAS != "" {
+		if sum.ConsoleEnabled && sum.ConsoleFQDN != "" && sum.ConsoleSiteSAS != "" {
 			u.Say("\n  Verification code:  %s", u.HighlightSAS(sum.ConsoleSiteSAS))
+		} else if includeDeviceApprove && sum.DeviceSAS != "" {
+			u.Say("\n  Verification code:  %s", u.HighlightSAS(sum.DeviceSAS))
 		}
 		if needDevice || needSite {
 			target := "this computer"

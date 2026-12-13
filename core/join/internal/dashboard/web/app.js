@@ -849,13 +849,13 @@
     const deviceName = raw.device_name || raw.hostname || raw.target || "New computer";
     const handle = raw.handle || raw.owner || "";
     const kind = String(raw.kind || "personal").toLowerCase();
-    const sasCode = raw.sas_code || raw.verified_sas || raw.device_sas || raw.sas || "";
+    const sasCode = String(raw.sas_code || raw.verified_sas || raw.device_sas || raw.sas || "").trim();
     const sasWords = Array.isArray(raw.sas_words)
       ? raw.sas_words.join(" · ")
       : String(raw.sas_words || "");
-    const consoleFQDN = raw.console_fqdn || "";
-    const consoleShortName = raw.console_short_name || "";
-    const consoleSiteSASCode = raw.console_site_sas_code || "";
+    const consoleFQDN = String(raw.console_fqdn || "").trim();
+    const consoleShortName = String(raw.console_short_name || "").trim();
+    const consoleSiteSASCode = String(raw.console_site_sas_code || "").trim();
     const consoleSiteSASWords = Array.isArray(raw.console_site_sas_words)
       ? raw.console_site_sas_words.join(" · ")
       : String(raw.console_site_sas_words || "");
@@ -1152,9 +1152,22 @@
     card.appendChild(top);
 
     const hasConsoleSiteSAS = Boolean(item.consoleFQDN && item.consoleSiteSASCode);
-    if (item.sasCode || hasConsoleSiteSAS) {
+    const renderedConsoleSiteSAS = hasConsoleSiteSAS ? item.consoleSiteSASCode : "";
+    if (hasConsoleSiteSAS || item.sasCode) {
       const sasBlock = el("div", "sas-block");
-      if (item.sasCode) {
+      if (hasConsoleSiteSAS) {
+        const sasLine = el("div", "sas-line");
+        sasLine.appendChild(el("span", "", "Verify code matches that server:"));
+        sasLine.appendChild(el("span", "sas-code", renderedConsoleSiteSAS));
+        sasBlock.appendChild(sasLine);
+        if (item.consoleSiteSASWords) {
+          sasBlock.appendChild(el("div", "sas-words", item.consoleSiteSASWords));
+        }
+        const addrLine = el("div", "sas-line sas-addr-line");
+        addrLine.appendChild(el("span", "muted", "Console address:"));
+        addrLine.appendChild(el("code", "", item.consoleFQDN));
+        sasBlock.appendChild(addrLine);
+      } else {
         const sasLine = el("div", "sas-line");
         sasLine.appendChild(
           el("span", "", item.isServer ? "Verify code matches that server:" : "Verify code matches that device:")
@@ -1163,14 +1176,6 @@
         sasBlock.appendChild(sasLine);
         if (item.sasWords) {
           sasBlock.appendChild(el("div", "sas-words", item.sasWords));
-        }
-      } else if (hasConsoleSiteSAS) {
-        const siteSASLine = el("div", "sas-line");
-        siteSASLine.appendChild(el("span", "", "Verify code matches that server:"));
-        siteSASLine.appendChild(el("span", "sas-code", item.consoleSiteSASCode));
-        sasBlock.appendChild(siteSASLine);
-        if (item.consoleSiteSASWords) {
-          sasBlock.appendChild(el("div", "sas-words", item.consoleSiteSASWords));
         }
       }
       card.appendChild(sasBlock);
@@ -1253,8 +1258,8 @@
               console_short_name: item.consoleShortName,
               display_name: item.deviceName,
             };
-            if (item.consoleFQDN && item.consoleSiteSASCode) {
-              reqPayload.verified_console_site_sas = item.consoleSiteSASCode;
+            if (renderedConsoleSiteSAS) {
+              reqPayload.verified_console_site_sas = renderedConsoleSiteSAS;
             }
             const res = await apiPost(penAPI("/approve-machine"), reqPayload);
             state.confirmingRejectKeys.delete(item.key);

@@ -268,6 +268,12 @@ func TestConnectRejectsArgvSecretsAndRemovedFlags(t *testing.T) {
 		if parsedRaw != groupToken {
 			t.Fatalf("parsedRaw = %q, want %q", parsedRaw, groupToken)
 		}
+		if !strings.Contains(out.String(), "Verification code:  333-444 (echo foxtrot golf hotel)") {
+			t.Fatalf("expected console site SAS verification code in output:\n%s", out.String())
+		}
+		if strings.Contains(out.String(), "111-222") {
+			t.Fatalf("default output with console must not also print separate device SAS:\n%s", out.String())
+		}
 		if !strings.Contains(out.String(), "https://my.<your-name>.alpha.pens.example.com/") {
 			t.Fatalf("expected embedded dashboard URL in output:\n%s", out.String())
 		}
@@ -647,7 +653,8 @@ func TestConnectOptionAAndGate8cSummary(t *testing.T) {
 			return r, daemon, remoteSrv, &gotConsoleFQDN, &waited
 		}
 
-		// 1. Default (!verbose) output: concise single verification code, no technical boilerplate or ANSI on bytes.Buffer.
+		// 1. Default (!verbose) output: concise single verification code (ConsoleSiteSAS covers key + console FQDN),
+		// no separate DeviceSAS, no technical boilerplate, and no ANSI on bytes.Buffer.
 		var outDefault, errDefault bytes.Buffer
 		rDefault, daemonDefault, remoteSrvDefault, gotFQDNDefault, waitedDefault := makeRunner(false, &outDefault, &errDefault)
 		if err := rDefault.run(context.Background(), options{foreground: true, note: "Lab box"}); err != nil {
@@ -660,7 +667,7 @@ func TestConnectOptionAAndGate8cSummary(t *testing.T) {
 		gotDefault := outDefault.String()
 		for _, want := range []string{
 			"✓ Connected this computer to " + zone,
-			"Verification code:  123-456 (alpha bravo charlie delta)",
+			"Verification code:  789-012 (echo foxtrot golf hotel)",
 			"Next: Approve this computer in your Hogman dashboard (verify the code matches):",
 			"https://my.<your-name>." + zone + "/",
 		} {
@@ -669,8 +676,9 @@ func TestConnectOptionAAndGate8cSummary(t *testing.T) {
 			}
 		}
 		for _, forbid := range []string{
+			"123-456",
+			"alpha bravo charlie delta",
 			"Site check code:",
-			"789-012",
 			"Control panel:",
 			"Machine key:",
 			"Owner member ID:",
@@ -760,6 +768,64 @@ func TestConnectOptionAAndGate8cSummary(t *testing.T) {
 		}
 	})
 
+	t.Run("locked pen without console prints single DeviceSAS verification code by default", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		daemon := &fakeConnectDaemon{
+			connectFn: func(_ context.Context, req hostd.ConnectRequest) (*hostd.PenSummary, error) {
+				if !req.NoConsole || !req.PenLocked {
+					t.Errorf("expected locked shares-only ConnectRequest, got %+v", req)
+				}
+				return &hostd.PenSummary{
+					Zone:           req.Zone,
+					Primary:        false,
+					PenLocked:      true,
+					ConsoleEnabled: false,
+					NodePubKeyHex:  nodePubHex,
+					DeviceSAS:      "123-456 (alpha bravo charlie delta)",
+				}, nil
+			},
+		}
+		r := &connectRunner{
+			ui: &ui.UI{
+				In:           strings.NewReader("alpha/k7m4-p9x2-q3w8.locked\n"),
+				Out:          &out,
+				Err:          &errOut,
+				IsTerminalFn: func() bool { return false },
+			},
+			verboseFn:  func() bool { return false },
+			hostsBase:  func() string { return t.TempDir() },
+			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+			parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
+				return func(context.Context, string) (hostd.ConnectRequest, error) {
+					return hostd.ConnectRequest{
+						Zone:      zone,
+						PenLocked: true,
+						AuthKey:   "tskey-locked-noconsole",
+					}, nil
+				}
+			},
+			startService:      func(string, bool) (bool, int, error) { return false, 0, nil },
+			customTokenParser: true,
+		}
+		if err := r.run(context.Background(), options{linkStdin: true, noConsole: true}); err != nil {
+			t.Fatalf("connect locked --no-console: %v", err)
+		}
+		got := out.String()
+		for _, want := range []string{
+			"✓ Connected this computer to " + zone + " (shares-only)",
+			"Verification code:  123-456 (alpha bravo charlie delta)",
+			"https://my.<your-name>." + zone + "/",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("consoleless locked connect output missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "Site check code:") {
+			t.Errorf("consoleless locked connect output must NOT contain Site check code:\n%s", got)
+		}
+	})
+
 	t.Run("secondary pen defaults to shares-only without overwriting primary pen", func(t *testing.T) {
 		t.Parallel()
 		var out, errOut bytes.Buffer
@@ -817,6 +883,9 @@ func TestConnectOptionAAndGate8cSummary(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), "shares-only") {
 			t.Fatalf("expected shares-only output:\n%s", out.String())
+		}
+		if !strings.Contains(out.String(), "Verification code:  333-444 (india juliet kilo lima)") {
+			t.Fatalf("expected DeviceSAS verification code for consoleless secondary pen:\n%s", out.String())
 		}
 	})
 }
@@ -1200,12 +1269,13 @@ func TestConnectSummaryTTYColorHighlighting(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("TERM", "xterm-256color")
 
-	var out bytes.Buffer
-	u := &ui.UI{
-		Out:             &out,
+	// 1. Console-enabled server: highlights single ConsoleSiteSAS and omits DeviceSAS / Site check code.
+	var outConsole bytes.Buffer
+	uConsole := &ui.UI{
+		Out:             &outConsole,
 		OutIsTerminalFn: func() bool { return true },
 	}
-	printConnectSummary(u, &hostd.PenSummary{
+	printConnectSummary(uConsole, &hostd.PenSummary{
 		Zone:           "alpha.pens.example.com",
 		Primary:        true,
 		PenLocked:      true,
@@ -1216,13 +1286,42 @@ func TestConnectSummaryTTYColorHighlighting(t *testing.T) {
 		ConsoleSiteSAS: "789-012 (echo-foxtrot-golf-hotel)",
 	}, false)
 
-	got := out.String()
-	wantCode := "Verification code:  \x1b[1;33m269-100\x1b[0m (acorn-agate-alder-amber)"
-	if !strings.Contains(got, wantCode) {
-		t.Fatalf("expected highlighted verification code %q in TTY output:\n%q", wantCode, got)
+	gotConsole := outConsole.String()
+	wantConsoleCode := "Verification code:  \x1b[1;33m789-012\x1b[0m (echo-foxtrot-golf-hotel)"
+	if !strings.Contains(gotConsole, wantConsoleCode) {
+		t.Fatalf("expected highlighted console verification code %q in TTY output:\n%q", wantConsoleCode, gotConsole)
 	}
-	if strings.Contains(got, "Site check code:") || strings.Contains(got, "789-012") {
-		t.Fatalf("default TTY summary must NOT print Site check code:\n%s", got)
+	for _, forbid := range []string{"Site check code:", "269-100", "acorn-agate-alder-amber"} {
+		if strings.Contains(gotConsole, forbid) {
+			t.Fatalf("default console TTY summary must NOT print %q:\n%s", forbid, gotConsole)
+		}
+	}
+
+	// 2. Consoleless (shares-only) server: highlights single DeviceSAS.
+	var outConsoleless bytes.Buffer
+	uConsoleless := &ui.UI{
+		Out:             &outConsoleless,
+		OutIsTerminalFn: func() bool { return true },
+	}
+	printConnectSummary(uConsoleless, &hostd.PenSummary{
+		Zone:           "alpha.pens.example.com",
+		Primary:        false,
+		PenLocked:      true,
+		ConsoleEnabled: false,
+		NodePubKeyHex:  strings.Repeat("ab", penlock.PubKeySize),
+		DeviceSAS:      "269-100 (acorn-agate-alder-amber)",
+		ConsoleSiteSAS: "789-012 (echo-foxtrot-golf-hotel)",
+	}, false)
+
+	gotConsoleless := outConsoleless.String()
+	wantDeviceCode := "Verification code:  \x1b[1;33m269-100\x1b[0m (acorn-agate-alder-amber)"
+	if !strings.Contains(gotConsoleless, wantDeviceCode) {
+		t.Fatalf("expected highlighted device verification code %q in consoleless TTY output:\n%q", wantDeviceCode, gotConsoleless)
+	}
+	for _, forbid := range []string{"Site check code:", "789-012", "echo-foxtrot-golf-hotel"} {
+		if strings.Contains(gotConsoleless, forbid) {
+			t.Fatalf("default consoleless TTY summary must NOT print %q:\n%s", forbid, gotConsoleless)
+		}
 	}
 }
 

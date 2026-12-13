@@ -535,6 +535,19 @@ code {
   letter-spacing: 0.02em;
 }
 
+.sas-addr-line {
+  margin-top: 4px;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.sas-addr-line code {
+  font-size: 12.5px;
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.04);
+}
+
 .non-signer-gap {
   margin-bottom: 2px;
 }

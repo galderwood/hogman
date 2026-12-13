@@ -1037,6 +1037,7 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		".workspace-layout",
 		".sidebar-nav",
 		".nav-badge",
+		".sas-addr-line",
 		"border-radius: 999px",
 		"@media (max-width: 759px)",
 	} {
@@ -1146,7 +1147,9 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		`"hogman join " + clean`,
 		`penAPI("/reject-node")`,
 		"Confirm reject",
-		"reqPayload.verified_console_site_sas = item.consoleSiteSASCode",
+		"const renderedConsoleSiteSAS = hasConsoleSiteSAS ? item.consoleSiteSASCode : \"\";",
+		"reqPayload.verified_console_site_sas = renderedConsoleSiteSAS;",
+		"Console address:",
 		"resetPenTransientState()",
 		"Open shared directory",
 		"isSafeHttpsURL",
@@ -1170,7 +1173,6 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		"Open account & billing",
 		"/#settings",
 		"Site check code:",
-		"Console address:",
 		"Name this computer",
 		"Name this server",
 		"pendingNameDrafts",
@@ -1180,6 +1182,96 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		if strings.Contains(jsText, forbidden) {
 			t.Errorf("app.js must never contain %q", forbidden)
 		}
+	}
+}
+
+func TestPendingApprovalCardVerificationCodeContract(t *testing.T) {
+	sub, err := fs.Sub(webFS, "web")
+	if err != nil {
+		t.Fatalf("fs.Sub web: %v", err)
+	}
+	jsBytes, err := fs.ReadFile(sub, "app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	jsText := string(jsBytes)
+
+	startIdx := strings.Index(jsText, "function buildPendingApprovalCard(item)")
+	if startIdx < 0 {
+		t.Fatalf("app.js missing buildPendingApprovalCard")
+	}
+	rest := jsText[startIdx:]
+	endIdx := strings.Index(rest, "\n  // --- ")
+	if endIdx < 0 {
+		t.Fatalf("could not locate end of buildPendingApprovalCard section")
+	}
+	fnBody := rest[:endIdx]
+
+	// Extract the if (hasConsoleSiteSAS) { ... } else { ... } rendering block.
+	ifMarker := "if (hasConsoleSiteSAS) {"
+	elseMarker := "} else {"
+	endBlockMarker := "card.appendChild(sasBlock);"
+	ifIdx := strings.Index(fnBody, ifMarker)
+	if ifIdx < 0 {
+		t.Fatalf("buildPendingApprovalCard must check %q first (not else-if after item.sasCode)", ifMarker)
+	}
+	afterIf := fnBody[ifIdx+len(ifMarker):]
+	elseIdx := strings.Index(afterIf, elseMarker)
+	if elseIdx < 0 {
+		t.Fatalf("buildPendingApprovalCard missing %q branch for personal devices / consoleless servers", elseMarker)
+	}
+	consoleBranch := afterIf[:elseIdx]
+	afterElse := afterIf[elseIdx+len(elseMarker):]
+	blockEndIdx := strings.Index(afterElse, endBlockMarker)
+	if blockEndIdx < 0 {
+		t.Fatalf("buildPendingApprovalCard missing %q", endBlockMarker)
+	}
+	deviceBranch := afterElse[:blockEndIdx]
+
+	// 1. Server with console (hasConsoleSiteSAS): renders ONE .sas-code (renderedConsoleSiteSAS) + Console address, never item.sasCode.
+	for _, want := range []string{
+		`el("span", "sas-code", renderedConsoleSiteSAS)`,
+		`el("span", "muted", "Console address:")`,
+		`el("code", "", item.consoleFQDN)`,
+	} {
+		if !strings.Contains(consoleBranch, want) {
+			t.Errorf("hasConsoleSiteSAS branch missing %q:\n%s", want, consoleBranch)
+		}
+	}
+	if strings.Count(consoleBranch, `"sas-code"`) != 1 {
+		t.Errorf("hasConsoleSiteSAS branch must render exactly 1 .sas-code element, got %d:\n%s", strings.Count(consoleBranch, `"sas-code"`), consoleBranch)
+	}
+	if strings.Contains(consoleBranch, "item.sasCode") {
+		t.Errorf("hasConsoleSiteSAS branch must NOT render separate device item.sasCode:\n%s", consoleBranch)
+	}
+
+	// 2. Personal device or consoleless server (!hasConsoleSiteSAS): renders ONE .sas-code (item.sasCode) and NO Console address.
+	if !strings.Contains(deviceBranch, `el("span", "sas-code", item.sasCode)`) {
+		t.Errorf("!hasConsoleSiteSAS branch missing item.sasCode render:\n%s", deviceBranch)
+	}
+	if strings.Count(deviceBranch, `"sas-code"`) != 1 {
+		t.Errorf("!hasConsoleSiteSAS branch must render exactly 1 .sas-code element, got %d:\n%s", strings.Count(deviceBranch, `"sas-code"`), deviceBranch)
+	}
+	for _, forbid := range []string{"Console address:", "consoleFQDN", "consoleSiteSASCode", "renderedConsoleSiteSAS"} {
+		if strings.Contains(deviceBranch, forbid) {
+			t.Errorf("!hasConsoleSiteSAS branch must NOT contain %q:\n%s", forbid, deviceBranch)
+		}
+	}
+
+	// 3. Approve click handler binds verified_console_site_sas directly to the rendered code variable
+	// and preserves verified_sas: item.sasCode for executePenLockApprove.
+	approveSection := afterElse[blockEndIdx:]
+	for _, want := range []string{
+		"verified_sas: item.sasCode,",
+		"if (renderedConsoleSiteSAS) {",
+		"reqPayload.verified_console_site_sas = renderedConsoleSiteSAS;",
+	} {
+		if !strings.Contains(approveSection, want) {
+			t.Errorf("approve handler missing %q", want)
+		}
+	}
+	if strings.Contains(approveSection, "reqPayload.verified_console_site_sas = item.consoleSiteSASCode") {
+		t.Errorf("approve handler must bind verified_console_site_sas to renderedConsoleSiteSAS, not unrendered item.consoleSiteSASCode")
 	}
 }
 

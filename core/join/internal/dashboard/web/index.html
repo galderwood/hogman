@@ -559,6 +559,11 @@
 
         <div id="folder-share-error" class="callout callout-red" hidden></div>
 
+        <div id="folder-share-status" class="share-progress" role="status" aria-live="polite" hidden>
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="folder-share-status-text">Issuing HTTPS certificate and publishing&hellip; (usually 10&ndash;20 seconds)</span>
+        </div>
+
         <div class="modal-foot">
           <button type="button" class="btn btn-secondary" id="folder-cancel-btn">Cancel</button>
           <button type="submit" class="btn btn-primary" id="folder-submit-btn">Share</button>
@@ -595,6 +600,11 @@
 
         <div id="port-share-error" class="callout callout-red" hidden></div>
 
+        <div id="port-share-status" class="share-progress" role="status" aria-live="polite" hidden>
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="port-share-status-text">Issuing HTTPS certificate and publishing&hellip; (usually 10&ndash;20 seconds)</span>
+        </div>
+
         <div class="modal-foot">
           <button type="button" class="btn btn-secondary" id="port-cancel-btn">Cancel</button>
           <button type="submit" class="btn btn-primary" id="port-submit-btn">Share</button>
@@ -617,6 +627,10 @@
         </div>
         <p class="field-hint">Only continue if you trust everyone in this pen with access to this service.</p>
         <div id="danger-confirm-error" class="callout callout-red" hidden></div>
+        <div id="danger-confirm-status" class="share-progress" role="status" aria-live="polite" hidden>
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="danger-confirm-status-text">Issuing HTTPS certificate and publishing&hellip; (usually 10&ndash;20 seconds)</span>
+        </div>
         <div class="modal-foot">
           <button type="button" class="btn btn-secondary" id="danger-confirm-cancel">Cancel</button>
           <button type="button" class="btn btn-danger btn-danger-armed" id="danger-confirm-submit">Share anyway</button>

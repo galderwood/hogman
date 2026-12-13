@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
@@ -115,6 +116,7 @@ type DashboardMachineDTO struct {
 	Member            string `json:"member"`
 	Approved          bool   `json:"approved"`
 	NeedsSiteApproval bool   `json:"needs_site_approval"`
+	SharesOnly        bool   `json:"shares_only,omitempty"`
 	SiteSASCode       string `json:"site_sas_code"`
 	SiteSASWords      string `json:"site_sas_words"`
 	Online            bool   `json:"online"`
@@ -1246,6 +1248,8 @@ func (a *Agent) executeDashboardOverview(
 	adminDevByHex := make(map[string]*dashboardDeviceAPIResp, len(portalDevs))
 	adminDevByShortName := make(map[string]*dashboardDeviceAPIResp, len(portalDevs))
 	portalDevShortNameCount := make(map[string]int, len(portalDevs))
+	adminDevByIPv4 := make(map[string]*dashboardDeviceAPIResp, len(portalDevs))
+	portalDevIPv4Count := make(map[string]int, len(portalDevs))
 	for i := range portalDevs {
 		d := &portalDevs[i]
 		if d.ID > 0 {
@@ -1258,6 +1262,12 @@ func (a *Agent) executeDashboardOverview(
 			portalDevShortNameCount[sn]++
 			if _, exists := adminDevByShortName[sn]; !exists {
 				adminDevByShortName[sn] = d
+			}
+		}
+		if ip := strings.TrimSpace(d.IPv4); ip != "" {
+			portalDevIPv4Count[ip]++
+			if _, exists := adminDevByIPv4[ip]; !exists {
+				adminDevByIPv4[ip] = d
 			}
 		}
 	}
@@ -1681,6 +1691,102 @@ func (a *Agent) executeDashboardOverview(
 	// -------------------------------------------------- machines & sites --
 	machines := make([]DashboardMachineDTO, 0)
 	sites := make([]DashboardSiteDTO, 0)
+	seenMachinePubHex := make(map[string]bool)
+	seenMachineDevID := make(map[int64]bool)
+
+	canManageServerDevice := func(devID int64, member, memberUID string) bool {
+		if renewOnly {
+			return false
+		}
+		member = strings.ToLower(strings.TrimSpace(member))
+		memberUID = strings.TrimSpace(memberUID)
+		if pendingDeviceBelongsToCaller(devID, member, memberUID, myDevIDs, meHandle, meUID) {
+			return true
+		}
+		if isOwner {
+			return true
+		}
+		if isAdmin {
+			targetRole := ""
+			if memberUID != "" {
+				targetRole = memberRoleByUID[memberUID]
+			}
+			if targetRole == "" && member != "" {
+				targetRole = memberRoleByHandle[member]
+			}
+			if targetRole != penlock.RoleOwner && targetRole != penlock.RoleAdmin {
+				return true
+			}
+		}
+		return false
+	}
+
+	findPortalDevForVerifiedServer := func(pubHex string, raw32 [penlock.PubKeySize]byte, vd verify.VerifiedDevice, livePeer *ipnstate.PeerStatus) *dashboardDeviceAPIResp {
+		if ad, ok := adminDevByHex[pubHex]; ok {
+			if meResp.ThisDevice.ID <= 0 || ad.ID != meResp.ThisDevice.ID {
+				return ad
+			}
+		}
+		if livePeer != nil {
+			for _, ip := range livePeer.TailscaleIPs {
+				if !ip.Is4() {
+					continue
+				}
+				ipStr := ip.String()
+				if portalDevIPv4Count[ipStr] != 1 {
+					continue
+				}
+				cand := adminDevByIPv4[ipStr]
+				if cand == nil || !strings.EqualFold(strings.TrimSpace(cand.Kind), penlock.KindServer) {
+					continue
+				}
+				if meResp.ThisDevice.ID > 0 && cand.ID == meResp.ThisDevice.ID {
+					continue
+				}
+				if _, dRaw32, hasKey := parseNodeKeyCandidate(cand.NodeKey); hasKey && dRaw32 != raw32 {
+					continue
+				}
+				return cand
+			}
+		}
+		var candNames []string
+		if labelSN := stripNodesSuffix(vd.Attestation.DeviceLabel, a.Cfg.Zone); labelSN != "" {
+			candNames = append(candNames, labelSN)
+		}
+		if livePeer != nil {
+			if hostSN := stripNodesSuffix(livePeer.HostName, a.Cfg.Zone); hostSN != "" && (len(candNames) == 0 || candNames[0] != hostSN) {
+				candNames = append(candNames, hostSN)
+			}
+		}
+		for _, sn := range candNames {
+			var matched *dashboardDeviceAPIResp
+			matches := 0
+			for i := range portalDevs {
+				cand := &portalDevs[i]
+				if !strings.EqualFold(strings.TrimSpace(cand.Kind), penlock.KindServer) {
+					continue
+				}
+				if meResp.ThisDevice.ID > 0 && cand.ID == meResp.ThisDevice.ID {
+					continue
+				}
+				if stripNodesSuffix(cand.Name, a.Cfg.Zone) != sn {
+					continue
+				}
+				if _, dRaw32, hasKey := parseNodeKeyCandidate(cand.NodeKey); hasKey && dRaw32 != raw32 {
+					continue
+				}
+				if cand.Member != "" && vd.Attestation.Handle != "" && !strings.EqualFold(strings.TrimSpace(cand.Member), strings.TrimSpace(vd.Attestation.Handle)) {
+					continue
+				}
+				matches++
+				matched = cand
+			}
+			if matches == 1 && matched != nil && !shortNameBelongsToOtherPeer(sn, pubHex, raw32, a.Cfg.Zone, tkaSt, st, verifiedDevicesByPubHex) {
+				return matched
+			}
+		}
+		return nil
+	}
 
 	for _, entry := range dirEntries {
 		fqdn := normalizeSiteFQDN(entry.Name, a.Cfg.Zone)
@@ -1779,6 +1885,16 @@ func (a *Agent) executeDashboardOverview(
 				}
 			}
 
+			if nodePubHex != "" {
+				seenMachinePubHex[nodePubHex] = true
+				if ad, exists := adminDevByHex[nodePubHex]; exists && ad.ID > 0 {
+					seenMachineDevID[ad.ID] = true
+				}
+			}
+			if entry.RemoveDeviceID != nil && *entry.RemoveDeviceID > 0 {
+				seenMachineDevID[*entry.RemoveDeviceID] = true
+			}
+
 			machines = append(machines, DashboardMachineDTO{
 				ConsoleFQDN:       fqdn,
 				ShortName:         shortName,
@@ -1830,6 +1946,252 @@ func (a *Agent) executeDashboardOverview(
 		}
 		sites = append(sites, siteDTO)
 	}
+
+	// Append approved shares-only servers (servers enrolled without a remote
+	// machine-console directory entry, e.g. on a secondary pen or with --no-console).
+	// Skip during renew_only billing wake because /directory was not fetched.
+	if !renewOnly {
+		if hasSnap {
+			// Under Pen Lock, iterate ONLY cryptographically verified, non-revoked
+			// KindServer devices from verifiedDevicesByPubHex — never trust
+			// unverified control devices.
+			for pubHex, vd := range verifiedDevicesByPubHex {
+				if vd.Attestation.Kind != penlock.KindServer {
+					continue
+				}
+				if seenMachinePubHex[pubHex] || inFilteredPeers[pubHex] || pendingPubHexSet[pubHex] {
+					continue
+				}
+				if selfHex != "" && pubHex == selfHex {
+					continue
+				}
+				_, raw32, ok := parseNodeKeyCandidate(pubHex)
+				if !ok || raw32 == zero32 {
+					continue
+				}
+				if snap.CoreNodePubKey != zero32 && raw32 == snap.CoreNodePubKey {
+					continue
+				}
+				livePeer := livePeerByHex[pubHex]
+				ad := findPortalDevForVerifiedServer(pubHex, raw32, vd, livePeer)
+				if ad != nil && ad.ID > 0 && seenMachineDevID[ad.ID] {
+					continue
+				}
+				// Require corroboration from active control devices or live mesh
+				// peers so servers removed via DELETE /api/devices/{id} do not
+				// linger as un-removable ghost cards until attestation expiry.
+				if ad == nil && (hasAdminDevs || livePeer == nil) {
+					continue
+				}
+
+				member := strings.ToLower(strings.TrimSpace(vd.Attestation.Handle))
+				memberUID := strings.TrimSpace(vd.Attestation.MemberID)
+				if member == "" && memberUID != "" {
+					if h, exists := memberHandleByUID[memberUID]; exists {
+						member = h
+					} else if memberUID == meUID && meHandle != "" {
+						member = meHandle
+					}
+				}
+				if member == "" && ad != nil {
+					member = strings.ToLower(strings.TrimSpace(ad.Member))
+				}
+				if memberUID == "" && member != "" {
+					if uid, exists := memberUIDByHandle[member]; exists {
+						memberUID = uid
+					} else if member == meHandle && meUID != "" {
+						memberUID = meUID
+					}
+				}
+
+				deviceName := ""
+				if ad != nil {
+					deviceName = stripNodesSuffix(ad.Name, a.Cfg.Zone)
+				}
+				if deviceName == "" {
+					deviceName = stripNodesSuffix(vd.Attestation.DeviceLabel, a.Cfg.Zone)
+				}
+				if deviceName == "" && livePeer != nil {
+					deviceName = stripNodesSuffix(livePeer.HostName, a.Cfg.Zone)
+				}
+				displayName := deviceName
+				if displayName == "" {
+					displayName = "Connected computer"
+				}
+
+				online := false
+				lastSeen := ""
+				if ad != nil {
+					lastSeen = ad.LastSeen
+					if ad.Online != nil {
+						online = *ad.Online
+					}
+				}
+				if (ad == nil || ad.Online == nil) && livePeer != nil {
+					online = livePeer.Online
+				}
+				if lastSeen == "" && livePeer != nil && !livePeer.LastSeen.IsZero() {
+					lastSeen = livePeer.LastSeen.UTC().Format(time.RFC3339)
+				}
+
+				var devID int64
+				if ad != nil {
+					devID = ad.ID
+				}
+				canManage := canManageServerDevice(devID, member, memberUID)
+				var removeDevID *int64
+				if canManage && devID > 0 {
+					id := devID
+					removeDevID = &id
+				}
+
+				seenMachinePubHex[pubHex] = true
+				if devID > 0 {
+					seenMachineDevID[devID] = true
+				}
+				machines = append(machines, DashboardMachineDTO{
+					ConsoleFQDN:       "",
+					ShortName:         "",
+					DisplayName:       displayName,
+					DeviceName:        deviceName,
+					NodeKey:           nodeKeyStringFromRaw32(raw32),
+					NodePubKeyHex:     pubHex,
+					Member:            member,
+					Approved:          true,
+					NeedsSiteApproval: false,
+					SharesOnly:        true,
+					Online:            online,
+					LastSeen:          lastSeen,
+					CanManage:         canManage,
+					RemoveDeviceID:    removeDevID,
+				})
+			}
+		} else {
+			// Unlocked pen: iterate active server devices from portalDevs
+			// (adminDevs + caller's own devices from /api/me).
+			for i := range portalDevs {
+				d := &portalDevs[i]
+				if d.RemovedAt != nil || !strings.EqualFold(strings.TrimSpace(d.Kind), penlock.KindServer) {
+					continue
+				}
+				if meResp.ThisDevice.ID > 0 && d.ID == meResp.ThisDevice.ID {
+					continue
+				}
+				if d.ID > 0 && seenMachineDevID[d.ID] {
+					continue
+				}
+				np, _, pubHex, hasKey := resolveDevicePubKey(d)
+				if hasKey && seenMachinePubHex[pubHex] {
+					continue
+				}
+				nodeKey := strings.TrimSpace(d.NodeKey)
+				if hasKey {
+					nodeKey = np.String()
+				}
+				deviceName := stripNodesSuffix(d.Name, a.Cfg.Zone)
+				displayName := deviceName
+				if displayName == "" {
+					displayName = "Connected computer"
+				}
+				member := strings.ToLower(strings.TrimSpace(d.Member))
+				memberUID := strings.TrimSpace(d.MemberUID)
+				if member == "" && memberUID != "" {
+					if h, exists := memberHandleByUID[memberUID]; exists {
+						member = h
+					} else if memberUID == meUID && meHandle != "" {
+						member = meHandle
+					}
+				}
+				if memberUID == "" && member != "" {
+					if uid, exists := memberUIDByHandle[member]; exists {
+						memberUID = uid
+					} else if member == meHandle && meUID != "" {
+						memberUID = meUID
+					}
+				}
+
+				var livePeer *ipnstate.PeerStatus
+				if hasKey {
+					livePeer = livePeerByHex[pubHex]
+				} else if deviceName != "" && portalDevShortNameCount[deviceName] == 1 {
+					livePeer = livePeerByShortName[deviceName]
+				}
+				online := false
+				lastSeen := d.LastSeen
+				if d.Online != nil {
+					online = *d.Online
+				} else if livePeer != nil {
+					online = livePeer.Online
+				}
+				if lastSeen == "" && livePeer != nil && !livePeer.LastSeen.IsZero() {
+					lastSeen = livePeer.LastSeen.UTC().Format(time.RFC3339)
+				}
+
+				canManage := canManageServerDevice(d.ID, member, memberUID)
+				var removeDevID *int64
+				if canManage && d.ID > 0 {
+					id := d.ID
+					removeDevID = &id
+				}
+
+				if d.ID > 0 {
+					seenMachineDevID[d.ID] = true
+				}
+				if hasKey {
+					seenMachinePubHex[pubHex] = true
+				}
+				machines = append(machines, DashboardMachineDTO{
+					ConsoleFQDN:       "",
+					ShortName:         "",
+					DisplayName:       displayName,
+					DeviceName:        deviceName,
+					NodeKey:           nodeKey,
+					NodePubKeyHex:     pubHex,
+					Member:            member,
+					Approved:          true,
+					NeedsSiteApproval: false,
+					SharesOnly:        true,
+					Online:            online,
+					LastSeen:          lastSeen,
+					CanManage:         canManage,
+					RemoveDeviceID:    removeDevID,
+				})
+			}
+		}
+	}
+
+	// Deterministic order: console-backed servers first, then DisplayName,
+	// ConsoleFQDN, NodePubKeyHex, and RemoveDeviceID so card order never jitters.
+	slices.SortFunc(machines, func(x, y DashboardMachineDTO) int {
+		if x.SharesOnly != y.SharesOnly {
+			if !x.SharesOnly {
+				return -1
+			}
+			return 1
+		}
+		lx := strings.ToLower(x.DisplayName)
+		ly := strings.ToLower(y.DisplayName)
+		if lx != ly {
+			return strings.Compare(lx, ly)
+		}
+		if x.DisplayName != y.DisplayName {
+			return strings.Compare(x.DisplayName, y.DisplayName)
+		}
+		if x.ConsoleFQDN != y.ConsoleFQDN {
+			return strings.Compare(x.ConsoleFQDN, y.ConsoleFQDN)
+		}
+		if x.NodePubKeyHex != y.NodePubKeyHex {
+			return strings.Compare(x.NodePubKeyHex, y.NodePubKeyHex)
+		}
+		var xID, yID int64
+		if x.RemoveDeviceID != nil {
+			xID = *x.RemoveDeviceID
+		}
+		if y.RemoveDeviceID != nil {
+			yID = *y.RemoveDeviceID
+		}
+		return cmp.Compare(xID, yID)
+	})
 
 	// ------------------------------------------------------------ devices --
 	devices := make([]DashboardDeviceDTO, 0)

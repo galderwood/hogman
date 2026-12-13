@@ -490,6 +490,18 @@ code {
   color: var(--muted);
 }
 
+.row-hint {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.row-hint code {
+  font-size: 12px;
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.04);
+}
+
 .row-right {
   display: flex;
   align-items: center;
@@ -653,6 +665,58 @@ code {
 @keyframes pulse-dot {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.4; transform: scale(0.85); }
+}
+
+.share-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 13px;
+  border-radius: 9px;
+  background: var(--gold-soft);
+  border: 1px solid var(--gold-border);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.spinner {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid rgba(251, 191, 36, 0.28);
+  border-top-color: var(--gold);
+  display: inline-block;
+  flex: none;
+  animation: hogman-spin 0.75s linear infinite;
+}
+
+.btn .spinner {
+  width: 13px;
+  height: 13px;
+  border-color: rgba(22, 12, 5, 0.28);
+  border-top-color: currentColor;
+}
+
+.btn-danger .spinner {
+  border-color: rgba(255, 255, 255, 0.32);
+  border-top-color: currentColor;
+}
+
+@keyframes hogman-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation: none;
+    border-color: currentColor;
+    opacity: 0.7;
+  }
+
+  .dot-pulse {
+    animation: none;
+  }
 }
 
 /* Buttons */

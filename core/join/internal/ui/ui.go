@@ -397,7 +397,7 @@ func (u *UI) ReadSecretJoinToken(fromStdin bool, stdin io.Reader) (string, error
 		return u.readJoinFromStdin(stdin)
 	}
 	if !u.IsTerminal() {
-		return "", clierr.UsageErrorf("provide a code or link as an argument, run 'hogman join --member|--device|--server' on a terminal, or pass --link-stdin")
+		return "", clierr.UsageErrorf("provide a code or link as an argument, run 'hogman join' (or 'hogman join --server') on a terminal, or pass --link-stdin")
 	}
 	const prompt = "  Paste your join link or invite token (input hidden): "
 	raw, err := u.AskSecret(prompt)

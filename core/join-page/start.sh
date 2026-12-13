@@ -380,7 +380,7 @@ if [ "$install_only" = 1 ]; then
     esac
   fi
   say "✓ Installed $HOME/hogman"
-  say "  Next: run ~/hogman join --server <code> (or --member / --device)"
+  say "  Next: run ~/hogman join <code> (or ~/hogman join --server <code> for an always-on server)"
   exit 0
 fi
 
@@ -410,7 +410,7 @@ if [ "$link_stdin" != 1 ] && [ -z "$link" ] && [ $# -eq 0 ] && [ "$has_pens" = 1
   fi
   [ "$installed" = 1 ] || die "could not download $file; try: curl -fsSL --proto '=https' --proto-redir '=https' -o ~/hogman https://hogman.network/dl/$file && chmod +x ~/hogman && ~/hogman update"
   [ -e "$HOME/hogman-join" ] && say "  note: once updated, you can delete $HOME/hogman-join"
-  say "  (to join another pen later, run: ~/hogman join --member|--device|--server '<code>')"
+  say "  (to join another pen later, run: ~/hogman join '<code>' or ~/hogman join --server '<code>')"
   if have_tty; then
     exec "$HOME/hogman" update </dev/tty
   fi
@@ -583,19 +583,13 @@ case "$rc" in
 esac
 
 # Unless the caller passed an explicit subcommand (e.g. share, join) or --version,
-# route through `hogman join --member|--device|--server` based on the link kind.
+# route through `hogman join` (or `hogman join --server` for server setup codes).
 case "${1:-}" in
   ""|--*|-*)
     if [ "${1:-}" != "--version" ]; then
       case "$link" in
-        *"/join#d="*|*"/join#k="*)
-          case "$link" in
-            *"for=share"*) set -- join --server "$@" ;;
-            *) set -- join --device "$@" ;;
-          esac
-          ;;
-        *"/join#s="*) set -- join --server "$@" ;;
-        *) set -- join --member "$@" ;;
+        *"/join#s="*|*"/join#k="*"for=share"*) set -- join --server "$@" ;;
+        *) set -- join "$@" ;;
       esac
     fi
     ;;

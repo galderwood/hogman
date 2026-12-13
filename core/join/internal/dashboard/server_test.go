@@ -1032,15 +1032,22 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read style.css: %v", err)
 	}
-	if !strings.Contains(string(cssBytes), ".approve-name-field .input-inline") {
-		t.Fatalf("style.css missing .approve-name-field .input-inline flex override (prevents 220px tall name input)")
+	cssText := string(cssBytes)
+	for _, wantCSS := range []string{
+		".workspace-layout",
+		".sidebar-nav",
+		".nav-badge",
+		"border-radius: 999px",
+		"@media (max-width: 759px)",
+	} {
+		if !strings.Contains(cssText, wantCSS) {
+			t.Errorf("style.css missing expected sidebar/badge rule %q", wantCSS)
+		}
 	}
-	if strings.Contains(htmlText, `id="connect-run-cmd"`) {
-		t.Fatalf("index.html must not render duplicate bare connect-run-cmd box alongside the generated setup command")
+	if strings.Contains(cssText, ".approve-name-field") {
+		t.Errorf("style.css must not retain dead .approve-name-field rules after removing approval card name input")
 	}
-	if !strings.Contains(htmlText, `id="connect-code-box"`) || !strings.Contains(htmlText, `id="connect-code-value"`) {
-		t.Fatalf("index.html missing connect-code-box / connect-code-value elements")
-	}
+
 	inlineScriptRE := regexp.MustCompile(`(?is)<script(?:\s+[^>]*)?>\s*[^<]+</script>`)
 	if inlineScriptRE.MatchString(htmlText) {
 		t.Fatalf("index.html must not contain inline scripts")
@@ -1053,16 +1060,67 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 	if inlineEventAttrRE.MatchString(htmlText) {
 		t.Fatalf("index.html must not contain inline on* event handler attributes")
 	}
-	for _, wantID := range []string{
-		`id="billing-banner"`,
-		`id="add-device-btn"`,
-		`id="add-device-modal"`,
-		`id="tab-activity"`,
+
+	// Required sidebar navigation, notification badges, views, inline enrollment panels,
+	// plain-English explainers, and preserved server-detail modals.
+	for _, wantHTML := range []string{
+		`id="sidebar-nav"`,
+		`data-view="home"`,
+		`data-view="servers"`,
+		`data-view="devices"`,
+		`data-view="members"`,
+		`data-view="activity"`,
+		`data-view="settings"`,
+		`id="badge-servers"`,
+		`id="badge-devices"`,
+		`id="nav-members"`,
+		`id="nav-activity"`,
+		`id="view-home"`,
+		`id="view-servers"`,
+		`id="view-devices"`,
+		`id="view-members"`,
 		`id="view-activity"`,
+		`id="view-settings"`,
+		`id="billing-banner"`,
+		`id="servers-pending-section"`,
+		`id="servers-approved-banner"`,
+		`id="connect-code-box"`,
+		`id="connect-code-value"`,
+		`id="connect-listening-row"`,
+		`id="devices-pending-section"`,
+		`id="add-device-btn"`,
+		`id="add-device-cli-value"`,
+		`id="invite-form"`,
+		`id="invite-cmd-value"`,
 		`id="pen-delete-section"`,
+		`id="machine-rename-btn"`,
+		`id="folder-modal"`,
+		`id="port-modal"`,
+		`id="danger-confirm-modal"`,
+		"Servers are always-on computers",
+		"Devices are personal laptops, phones, and tablets",
+		"Members are the people who belong to this pen",
+		"Audit log of membership, device, server, and site changes",
+		"Pen Lock security status, plan &amp; billing, and pen management.",
 	} {
-		if !strings.Contains(htmlText, wantID) {
-			t.Errorf("index.html missing expected element %s", wantID)
+		if !strings.Contains(htmlText, wantHTML) {
+			t.Errorf("index.html missing expected element/copy %q", wantHTML)
+		}
+	}
+
+	// Removed modals, old horizontal tabs, legacy role flags, and duplicate boxes must stay gone.
+	for _, forbiddenHTML := range []string{
+		`id="main-tabs"`,
+		`id="pending-section"`,
+		`id="connect-modal"`,
+		`id="invite-modal"`,
+		`id="add-device-modal"`,
+		`id="connect-run-cmd"`,
+		"--member",
+		"--device",
+	} {
+		if strings.Contains(htmlText, forbiddenHTML) {
+			t.Errorf("index.html must not contain removed/forbidden token %q", forbiddenHTML)
 		}
 	}
 
@@ -1073,16 +1131,32 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 	jsText := string(jsBytes)
 	for _, want := range []string{
 		"SAFE_CONNECT_TOKEN_RE",
+		"SAFE_JOIN_ARG_RE",
 		"formatConnectCommand(",
+		"formatDeviceJoinCommand(",
+		"formatInviteCommand(",
+		"normalizePendingApproval(",
+		"canReject: Boolean(raw.can_reject)",
+		"deviceID",
 		"connectBaselinePendingKeys",
 		"snapshotPendingKeys()",
 		`"hogman join --server " + clean`,
 		`& "$env:USERPROFILE\\hogman.exe" join --server `,
-		"item.isComputer && (!baseline || !baseline.has(item.key))",
+		`"hogman join " + cleanShort`,
+		`"hogman join " + clean`,
+		`penAPI("/reject-node")`,
+		"Confirm reject",
 		"reqPayload.verified_console_site_sas = item.consoleSiteSASCode",
+		"resetPenTransientState()",
+		"Open shared directory",
+		"isSafeHttpsURL",
+		"/add-device",
+		"/billing/renew",
+		"/pen/delete",
+		"/audit",
 	} {
 		if !strings.Contains(jsText, want) {
-			t.Fatalf("app.js missing expected connect modal behavior %q", want)
+			t.Errorf("app.js missing expected behavior/token %q", want)
 		}
 	}
 	for _, forbidden := range []string{
@@ -1092,25 +1166,19 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		"document.write",
 		"javascript:",
 		"eval(",
+		"window.confirm",
 		"Open account & billing",
 		"/#settings",
 		"Site check code:",
 		"Console address:",
+		"Name this computer",
+		"Name this server",
+		"pendingNameDrafts",
+		"--member",
+		"--device",
 	} {
 		if strings.Contains(jsText, forbidden) {
 			t.Errorf("app.js must never contain %q", forbidden)
-		}
-	}
-	for _, required := range []string{
-		"Open shared directory",
-		"isSafeHttpsURL",
-		"/add-device",
-		"/billing/renew",
-		"/pen/delete",
-		"/audit",
-	} {
-		if !strings.Contains(jsText, required) {
-			t.Errorf("app.js missing expected token %q", required)
 		}
 	}
 }

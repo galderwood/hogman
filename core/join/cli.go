@@ -57,11 +57,11 @@ func flagsForCommand(cmd *cobra.Command) map[string]bool {
 }
 
 // normalizeSingleDashFlags rewrites legacy Go-flag style single-dash long flags
-// (e.g. -no-open, -force, -handle=alice, -version, -help) to --flag before "--"
-// using the active subcommand's own flag definitions so identically named flags
-// on unrelated subcommands (e.g. bool --member on join vs string --member on
-// lock approve) never collide. Unknown single-dash flags and arguments after
-// "--" are left untouched so they still fail closed.
+// (e.g. -no-open, -force, -server, -handle=alice, -version, -help) to --flag
+// before "--" using the active subcommand's own flag definitions so flags on
+// unrelated subcommands (e.g. string --member on lock approve) never leak onto
+// other subcommands. Unknown single-dash flags and arguments after "--" are
+// left untouched so they still fail closed.
 func normalizeSingleDashFlags(root *cobra.Command, args []string) []string {
 	cur := root
 	known := flagsForCommand(cur)
@@ -291,10 +291,9 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 		Use:   binName,
 		Short: "Join this computer to a Hogman private network",
 		Long: binName + ": join this computer to a Hogman private network\n\n" +
-			"Join a pen in one explicit role:\n" +
-			"  " + binName + " join --member [code]   join a pen as a new member\n" +
-			"  " + binName + " join --device [code]   add another personal computer or device\n" +
-			"  " + binName + " join --server [code]   add an always-on computer to share folders and apps",
+			"Join a pen:\n" +
+			"  " + binName + " join [code]            join as a personal browsing device\n" +
+			"  " + binName + " join --server [code]   connect an always-on server to share folders and apps",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.ArbitraryArgs,
@@ -326,7 +325,7 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 				}
 				trimmed := link.TrimMatchingQuotes(args[0])
 				if isPenLock || strings.Contains(trimmed, "://") || link.LooksLikePenCode(trimmed) {
-					return joinRoleUsageError()
+					return joinCommandUsageError()
 				}
 				if mayContainSecretArg(args[0]) {
 					return usageErrorf("unknown command (run '%s --help' for usage)", binName)

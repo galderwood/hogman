@@ -79,6 +79,27 @@ func newParseConnectToken(controlCA, gateDomain string) console.ParseConnectToke
 	}
 }
 
+func rejectNonServerLink(l *link.Link) error {
+	bin := cliBinaryName()
+	if l.CodeHint == "c" {
+		return errorf("That is a pen code for joining as a member. Run: %s join <code>", bin)
+	}
+	if l.CodeHint == "d" {
+		return errorf("That is a personal device code. Run: %s join <code>", bin)
+	}
+	if l.CodeHint == "i" {
+		return errorf("That is a member invite code. Run: %s join <code>", bin)
+	}
+	if l.DeviceKey != "" && !l.ForShare {
+		return errorf("That is a personal device link, not a server setup code. Run: %s join <code>", bin)
+	}
+	isShortServerCode := l.InviteToken != "" && (l.ForShare || l.ShortCode != "")
+	if l.DeviceKey == "" && !isShortServerCode {
+		return errorf("That is a member invite, not a server setup code. Run: %s join <code>", bin)
+	}
+	return nil
+}
+
 func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnectTokenDeps) (hostd.ConnectRequest, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -103,7 +124,7 @@ func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnec
 	}
 	switch kind {
 	case penlock.JoinInputPenLockSeed:
-		return hostd.ConnectRequest{}, errorf("that is a personal Pen Lock invite token carrying a member seed; headless servers must never receive member_seed")
+		return hostd.ConnectRequest{}, errorf("That is a member invite code carrying a personal member seed (headless servers must never receive member_seed). Run: %s join <code>", cliBinaryName())
 	case penlock.JoinInputDisallowedURL:
 		return hostd.ConnectRequest{}, wrapDesktopPenLockInputErr(classErr)
 	case penlock.JoinInputInvalidPenLock:
@@ -125,18 +146,8 @@ func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnec
 	if err != nil {
 		return hostd.ConnectRequest{}, errorf("%v", err)
 	}
-	if l.CodeHint == "c" {
-		return hostd.ConnectRequest{}, errorf("that is a pen code for joining as a member — use 'hogman join --member'")
-	}
-	if l.CodeHint == "d" {
-		return hostd.ConnectRequest{}, errorf("that is a personal device code — use 'hogman join --device'")
-	}
-	if l.CodeHint == "i" {
-		return hostd.ConnectRequest{}, errorf("that is a member invite code — use 'hogman join --member'")
-	}
-	isShortServerCode := l.InviteToken != "" && (l.ForShare || l.ShortCode != "")
-	if l.DeviceKey == "" && !isShortServerCode {
-		return hostd.ConnectRequest{}, errorf("that is an invite, not a server setup code — use 'hogman join --member' (or get a server setup code from your dashboard)")
+	if err := rejectNonServerLink(l); err != nil {
+		return hostd.ConnectRequest{}, err
 	}
 
 	client := deps.httpClient
@@ -160,6 +171,10 @@ func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnec
 	if authKey == "" {
 		en, rerr := redeemConnectServerCode(ctx, client, l.Host, l.InviteToken)
 		if rerr != nil {
+			var re *penapi.RedeemError
+			if errors.As(rerr, &re) && re.Code == "wrong_code_kind" {
+				return hostd.ConnectRequest{}, errorf("That is not a server setup code (%s). Run: %s join <code>", re.Msg, cliBinaryName())
+			}
 			if penapi.IsInvalidToken(rerr) {
 				return hostd.ConnectRequest{}, errorf("%s\n  ⚠ %s", penapi.FriendlyInvalidTokenMessage(l.CodeHint, l.IsPenCode, true), alreadyUsedSecurityWarning)
 			}
@@ -682,6 +697,11 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 			tok.Zeroize()
 		}
 		if kind == penlock.JoinInputLegacy {
+			if l, perr := link.ParseWithGateDomain(link.TrimMatchingQuotes(raw), o.gateDomain); perr == nil {
+				if rerr := rejectNonServerLink(l); rerr != nil {
+					return rerr
+				}
+			}
 			// Unlocked links and bare <pen>/<code> strings never carry a Pen Lock
 			// genesis pin; fail closed BEFORE redeeming so the user's one-time code
 			// stays unspent when they re-run with --no-console.

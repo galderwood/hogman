@@ -102,6 +102,8 @@ func TestRedTeamCLIParseSubcommandFlagValidationAndDoubleDash(t *testing.T) {
 		{"update background", []string{"update", "--background"}, "--background"},
 		{"unknown cmd", []string{"bogus"}, "unknown command"},
 		{"removed connect cmd", []string{"connect"}, "unknown command"},
+		{"removed join --member", []string{"join", "--member"}, "--member"},
+		{"removed join --device", []string{"join", "--device"}, "--device"},
 		{"unknown cmd dry-run", []string{"bogus", "--dry-run"}, "--dry-run"},
 	}
 	for _, tc := range badCases {

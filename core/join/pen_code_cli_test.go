@@ -51,9 +51,9 @@ func TestPenCodeCLIRejectsShare(t *testing.T) {
 }
 
 func TestPenCodeTopLevelDispatchAndFlags(t *testing.T) {
-	// Verify `hogman join --member <pen/code>` and `hogman join --device <pen/code>`
-	// dispatch cleanly with `--yes` and `--gate-domain` preserved, while bare root
-	// `hogman <pen/code>` guides users to pick an explicit role flag.
+	// Verify `hogman join <pen/code>` dispatches cleanly with `--yes` and
+	// `--gate-domain` preserved, while bare root `hogman <pen/code>` refuses
+	// and guides users to `hogman join` / `hogman join --server`.
 	for _, tc := range []struct {
 		name     string
 		args     []string
@@ -62,20 +62,20 @@ func TestPenCodeTopLevelDispatchAndFlags(t *testing.T) {
 		wantGate string
 	}{
 		{
-			name:     "join --member with bare pen code and gate-domain",
-			args:     []string{"join", "--member", "--yes", "--gate-domain", "gate.staging.example", "bobo/k7m4-p9x2-q3w8"},
+			name:     "join with bare pen code and gate-domain",
+			args:     []string{"join", "--yes", "--gate-domain", "gate.staging.example", "bobo/k7m4-p9x2-q3w8"},
 			wantRaw:  "bobo/k7m4-p9x2-q3w8",
 			wantYes:  true,
 			wantGate: "gate.staging.example",
 		},
 		{
-			name:    "join --member with explicit host pen code",
-			args:    []string{"join", "--member", "staging.example.com:8443/k7m4-p9x2-q3w8"},
+			name:    "join with explicit host pen code",
+			args:    []string{"join", "staging.example.com:8443/k7m4-p9x2-q3w8"},
 			wantRaw: "staging.example.com:8443/k7m4-p9x2-q3w8",
 		},
 		{
-			name:    "join --device with bare device code",
-			args:    []string{"join", "--device", "bobo/k7m4-p9x2-q3w8", "--yes"},
+			name:    "join with bare device code and trailing --yes",
+			args:    []string{"join", "bobo/k7m4-p9x2-q3w8", "--yes"},
 			wantRaw: "bobo/k7m4-p9x2-q3w8",
 			wantYes: true,
 		},
@@ -108,14 +108,17 @@ func TestPenCodeTopLevelDispatchAndFlags(t *testing.T) {
 		})
 	}
 
-	// Bare top-level pen code without `join --member|--device|--server` refuses cleanly with role guidance.
+	// Bare top-level pen code without `join` refuses cleanly with `hogman join` / `hogman join --server` guidance.
 	{
 		var out bytes.Buffer
 		cmd := newRootCmd(cliHandlers{ui: &ui.UI{In: strings.NewReader(""), Out: &out, Err: &out}, out: &out, errOut: &out})
 		cmd.SetArgs([]string{"bobo/k7m4-p9x2-q3w8"})
 		err := cmd.Execute()
-		if err == nil || !strings.Contains(err.Error(), "join --member") || !strings.Contains(err.Error(), "join --device") || !strings.Contains(err.Error(), "join --server") {
-			t.Fatalf("bare top-level pen code err = %v, want explicit join role guidance", err)
+		if err == nil || !strings.Contains(err.Error(), "hogman join [code]") || !strings.Contains(err.Error(), "hogman join --server [code]") {
+			t.Fatalf("bare top-level pen code err = %v, want hogman join / join --server guidance", err)
+		}
+		if strings.Contains(err.Error(), "--member") || strings.Contains(err.Error(), "--device") {
+			t.Fatalf("bare top-level pen code err must not mention removed --member/--device flags: %v", err)
 		}
 	}
 

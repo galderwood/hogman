@@ -812,8 +812,8 @@ func (r *lockRunner) runInvite(ctx context.Context, pen, rawHandle, rawRole stri
 	r.ui.Say("\n%s\n", res.Token)
 	r.ui.Say("⚠ Treat this code like a password — anyone with it can join as %s until it expires or is revoked.", res.Handle)
 	r.ui.Say("Send this code privately. Do NOT open it in a browser — run:")
-	r.ui.Say("  %s join --member %s", cliBinaryName(), res.Token)
-	r.ui.Say("Or run '%s join --member' with no arguments and paste it at the hidden prompt.", cliBinaryName())
+	r.ui.Say("  %s join %s", cliBinaryName(), res.Token)
+	r.ui.Say("Or run '%s join' with no arguments and paste it at the hidden prompt.", cliBinaryName())
 	return nil
 }
 

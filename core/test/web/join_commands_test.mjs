@@ -113,7 +113,7 @@ test('buildJoinCommands generates compact zsh-safe and PowerShell-safe start and
   );
   assert.equal(
     personalJoin.manualCmd,
-    `curl -fsS -o hogman "https://${HOST}/join/dl/hogman-$(uname -s)-$(uname -m)" && chmod +x hogman && ./hogman join --device '${link}'`,
+    `curl -fsS -o hogman "https://${HOST}/join/dl/hogman-$(uname -s)-$(uname -m)" && chmod +x hogman && ./hogman join '${link}'`,
   );
 
   const shareLink = `https://${HOST}/join#k=hskey-TEST&for=share`;
@@ -192,10 +192,10 @@ test('buildJoinCommands generates compact zsh-safe and PowerShell-safe start and
   // Direct helpers match buildJoinCommands output.
   assert.equal(buildStartCommand(HOST, link), personalJoin.startCmd);
   assert.equal(buildStartStdinCommand(HOST), personalJoin.startStdinCmd);
-  assert.equal(buildManualCommand(HOST, link, 'join --device '), personalJoin.manualCmd);
+  assert.equal(buildManualCommand(HOST, link, 'join '), personalJoin.manualCmd);
   assert.equal(buildWindowsStartCommand(HOST, link), personalJoin.winStartCmd);
   assert.equal(buildWindowsStartStdinCommand(HOST), personalJoin.winStartStdinCmd);
-  assert.equal(buildWindowsManualCommand(HOST, link, 'join --device '), personalJoin.winManualCmd);
+  assert.equal(buildWindowsManualCommand(HOST, link, 'join '), personalJoin.winManualCmd);
 
   // --link-stdin / -LinkStdin forms keep the secret key completely out of the command line.
   assert.equal(
@@ -518,8 +518,8 @@ test('parseJoinHash and buildJoinCommands handle #c= pen codes with strict no-re
   assert.ok(!cmds.startCmd.includes('HOGMAN_EXPECTED_HOST'), 'startCmd relies on baked host pin');
   assert.ok(cmds.winStartCmd.includes(`curl.exe -fsS 'https://${HOST}/start.ps1'`));
   assert.ok(cmds.winStartCmd.includes(`'c=k7m4-0912-13w8'`));
-  assert.equal(cmds.existingCmd, '~/hogman join --member example/k7m4-0912-13w8');
-  assert.equal(cmds.winExistingCmd, `& "$env:USERPROFILE\\hogman.exe" join --member 'example/k7m4-0912-13w8'`);
+  assert.equal(cmds.existingCmd, '~/hogman join example/k7m4-0912-13w8');
+  assert.equal(cmds.winExistingCmd, `& "$env:USERPROFILE\\hogman.exe" join 'example/k7m4-0912-13w8'`);
 });
 
 test('parseJoinHash and buildJoinCommands handle short one-time #d=, #i=, #s= codes and &fresh=1', () => {
@@ -561,8 +561,8 @@ test('parseJoinHash and buildJoinCommands handle short one-time #d=, #i=, #s= co
 
   const devCmds = buildJoinCommands({ host: HOST, cleanLink: dev.cleanLink, forShare: false });
   assert.equal(devCmds.startCmd, `curl -fsS https://${HOST}/start | sh -s -- d=k7m4-0912-13w8`);
-  assert.equal(devCmds.existingCmd, '~/hogman join --device example/k7m4-0912-13w8');
-  assert.equal(devCmds.winExistingCmd, `& "$env:USERPROFILE\\hogman.exe" join --device 'example/k7m4-0912-13w8'`);
+  assert.equal(devCmds.existingCmd, '~/hogman join example/k7m4-0912-13w8');
+  assert.equal(devCmds.winExistingCmd, `& "$env:USERPROFILE\\hogman.exe" join 'example/k7m4-0912-13w8'`);
 
   const srvCmds = buildJoinCommands({
     host: HOST,
@@ -644,7 +644,7 @@ test('initJoinPage shows #fresh-banner for &fresh=1 owner redirects and exposes 
   assert.match(elems.get('fresh-banner').textContent, /Your pen example\.pens\.hogman\.network is ready/);
   assert.match(elems.get('fresh-banner').textContent, /backup copy.*email/i);
   assert.equal(elems.get('unix-existing-box').hidden, false);
-  assert.equal(elems.get('cmd-existing').textContent, '~/hogman join --device example/k7m4-p9x2-q3w8');
+  assert.equal(elems.get('cmd-existing').textContent, '~/hogman join example/k7m4-p9x2-q3w8');
   assert.ok(!elems.get('cmd').textContent.includes('fresh=1'));
 
   // Now verify #s= share builder also reveals unix-existing-box with --link-stdin (no secret in argv) once valid.
@@ -706,6 +706,7 @@ test('initJoinPage renders mobile QR pen-code card on phones and desktop pen-cod
     assert.equal(elems.get('main').hidden, true);
     assert.equal(elems.get('mobile-pen-code').hidden, false);
     assert.equal(elems.get('mobile-pen-code-val').textContent, 'example/k7m4-p9x2-q3w8');
+    assert.equal(elems.get('mobile-pen-code-cmd-arg').textContent, 'example/k7m4-p9x2-q3w8');
     await elems.get('mobile-copy-code').onclick();
     await elems.get('mobile-copy-link').onclick();
     assert.deepEqual(copied, ['example/k7m4-p9x2-q3w8', `https://${HOST}/join#c=k7m4-p9x2-q3w8`]);
@@ -740,12 +741,12 @@ test('initJoinPage renders mobile QR pen-code card on phones and desktop pen-cod
     });
     assert.equal(elems.get('main').hidden, false);
     assert.equal(elems.get('unix-existing-box').hidden, false);
-    assert.equal(elems.get('cmd-existing').textContent, '~/hogman join --member example/k7m4-p9x2-q3w8');
+    assert.equal(elems.get('cmd-existing').textContent, '~/hogman join example/k7m4-p9x2-q3w8');
     assert.equal(elems.get('pen-code-device-note').hidden, false);
     assert.match(elems.get('what').textContent, /join code.*pick a handle/i);
     assert.match(elems.get('key-warn').textContent, /reusable join code/i);
     await elems.get('copy-existing').onclick();
-    assert.equal(copied, '~/hogman join --member example/k7m4-p9x2-q3w8');
+    assert.equal(copied, '~/hogman join example/k7m4-p9x2-q3w8');
   }
 });
 

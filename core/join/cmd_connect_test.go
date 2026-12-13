@@ -16,6 +16,7 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/console"
 	"github.com/galderwood/hogman/core/join/internal/hostd"
+	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
@@ -188,13 +189,14 @@ func TestConnectRejectsArgvSecretsAndRemovedFlags(t *testing.T) {
 		}
 	})
 
-	// Too many positional args, or combining positional setup code with conflicting flags,
+	// Too many positional args, removed flags, or combining positional setup code with conflicting flags,
 	// fails closed with exit 2 without echoing the token.
 	for _, bad := range [][]string{
 		{"join", "--server", groupToken, "extra"},
 		{"join", "--server", "--link-stdin", groupToken},
 		{"join", "--server", "--set-primary-pen", "alpha", groupToken},
 		{"join", "--server", "--member", groupToken},
+		{"join", "--server", "--device", groupToken},
 		{"join", "--server", "--handle", "alice", groupToken},
 	} {
 		t.Run("reject conflicting argv "+strings.Join(bad[1:], "_"), func(t *testing.T) {
@@ -298,17 +300,31 @@ func TestConnectRejectsArgvSecretsAndRemovedFlags(t *testing.T) {
 		})
 	}
 
-	// Mutually exclusive flags rejected with exit 2.
-	var out, errOut bytes.Buffer
-	rc := runCLI([]string{"join", "--server", "--member"}, cliHandlers{
-		out:    &out,
-		errOut: &errOut,
-		connect: func(ctx context.Context, o options) error {
-			return (&connectRunner{ui: &ui.UI{Out: &out, Err: &errOut}}).run(ctx, o)
-		},
-	})
-	if rc != 2 || !strings.Contains(errOut.String(), "only one join role") {
-		t.Fatalf("mutually exclusive flags: rc=%d err=%q", rc, errOut.String())
+	// Removed --member / --device flags and invalid flag combinations rejected with exit 2.
+	for _, tc := range []struct {
+		argv    []string
+		wantSub string
+	}{
+		{[]string{"join", "--server", "--member"}, "unknown flag"},
+		{[]string{"join", "--server", "--device"}, "unknown flag"},
+		{[]string{"join", "--no-console"}, "only valid with --server"},
+		{[]string{"join", "--server", "--handle", "alice"}, "cannot be used with --server"},
+	} {
+		var out, errOut bytes.Buffer
+		rc := runCLI(tc.argv, cliHandlers{
+			out:    &out,
+			errOut: &errOut,
+			connect: func(ctx context.Context, o options) error {
+				return (&connectRunner{ui: &ui.UI{Out: &out, Err: &errOut}}).run(ctx, o)
+			},
+			join: func(string, options) error {
+				t.Fatalf("join must not run for %v", tc.argv)
+				return nil
+			},
+		})
+		if rc != 2 || !strings.Contains(errOut.String(), tc.wantSub) {
+			t.Fatalf("argv=%v: rc=%d err=%q, want exit 2 containing %q", tc.argv, rc, errOut.String(), tc.wantSub)
+		}
 	}
 }
 
@@ -325,23 +341,28 @@ func TestParseConnectTokenValidationAndRedeem(t *testing.T) {
 				return nil, nil
 			})},
 		})
-		if err == nil || !strings.Contains(err.Error(), "member_seed") {
-			t.Fatalf("seed token err = %v, want member_seed refusal", err)
+		if err == nil || !strings.Contains(err.Error(), "member_seed") || !strings.Contains(err.Error(), "Run: hogman join <code>") {
+			t.Fatalf("seed token err = %v, want member_seed + Run: hogman join <code> guidance", err)
 		}
 	})
 
 	t.Run("rejects disallowed URLs and personal codes", func(t *testing.T) {
 		t.Parallel()
-		for _, bad := range []string{
-			"hogman://join/bobo/k7m4-p9x2-q3w8",
-			"https://bobo.gate.example.com/join#m=secretseed",
-			"https://bobo.gate.example.com/join#d=k7m4-p9x2-q3w8",
-			"https://bobo.gate.example.com/join#i=k7m4-p9x2-q3w8",
-			"https://bobo.gate.example.com/join#c=k7m4-p9x2-q3w8",
-			"https://bobo.gate.example.com/join#t=hmi_12345",
+		for _, tc := range []struct {
+			input   string
+			wantSub string
+		}{
+			{"hogman://join/bobo/k7m4-p9x2-q3w8", "hogman join"},
+			{"https://bobo.gate.example.com/join#m=secretseed", "hogman join"},
+			{"https://bobo.gate.example.com/join#d=k7m4-p9x2-q3w8", "Run: hogman join <code>"},
+			{"https://bobo.gate.example.com/join#i=k7m4-p9x2-q3w8", "Run: hogman join <code>"},
+			{"https://bobo.gate.example.com/join#c=k7m4-p9x2-q3w8", "Run: hogman join <code>"},
+			{"https://bobo.gate.example.com/join#t=hmi_12345", "Run: hogman join <code>"},
+			{"https://bobo.gate.example.com/join#k=hskey-personal-only", "Run: hogman join <code>"},
 		} {
-			if _, err := parseConnectTokenWithDeps(context.Background(), bad, parseConnectTokenDeps{}); err == nil {
-				t.Errorf("parseConnectToken(%q) succeeded, want error", bad)
+			_, err := parseConnectTokenWithDeps(context.Background(), tc.input, parseConnectTokenDeps{})
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("parseConnectToken(%q) err = %v, want containing %q", tc.input, err, tc.wantSub)
 			}
 		}
 	})
@@ -1207,32 +1228,113 @@ func TestConnectSummaryTTYColorHighlighting(t *testing.T) {
 
 func TestUnifiedJoinRoleCrossChecksLeaveAndStatus(t *testing.T) {
 	t.Parallel()
-	seedToken, _, _ := makeTestPenLockTokens(t)
 
-	// 1. Cross-role client-side refusals fire BEFORE any network call.
+	// 1. Cross-mode client-side and registrar wrong_code_kind refusals fire without burning codes.
 	u := &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
 	for _, tc := range []struct {
 		name    string
 		raw     string
-		opts    options
 		wantSub string
 	}{
-		{"member refuses device #d=", "https://bobo.gate.example.com/join#d=k7m4-p9x2-q3w8", options{joinMember: true}, "join --device"},
-		{"member refuses device #k=", "https://bobo.gate.example.com/join#k=hskey-test", options{joinMember: true}, "join --device"},
-		{"member refuses server #s=", "https://bobo.gate.example.com/join#s=k7m4-p9x2-q3w8", options{joinMember: true}, "join --server"},
-		{"device refuses invite #i=", "https://bobo.gate.example.com/join#i=k7m4-p9x2-q3w8", options{joinDevice: true}, "join --member"},
-		{"device refuses pen code #c=", "https://bobo.gate.example.com/join#c=k7m4-p9x2-q3w8", options{joinDevice: true}, "join --member"},
-		{"device refuses server #s=", "https://bobo.gate.example.com/join#s=k7m4-p9x2-q3w8", options{joinDevice: true}, "join --server"},
-		{"device refuses member_seed token", seedToken, options{joinDevice: true}, "join --member"},
+		{"personal join refuses server #s=", "https://bobo.gate.example.com/join#s=k7m4-p9x2-q3w8", "That is a server setup code. Run: hogman join --server <code>"},
+		{"personal join refuses server #k=&for=share", "https://bobo.gate.example.com/join#k=hskey-test&for=share", "That is a server setup code. Run: hogman join --server <code>"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := join(tc.raw, tc.opts, u)
+			err := join(tc.raw, options{}, u)
 			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
 				t.Fatalf("join(%s) err = %v, want %q", tc.name, err, tc.wantSub)
 			}
 		})
 	}
+
+	// 1b. Server join runner refuses personal/member/pen legacy links locally before Pen Lock check or network I/O.
+	t.Run("server runner refuses personal legacy links with hogman join guidance", func(t *testing.T) {
+		t.Parallel()
+		for _, raw := range []string{
+			"https://bobo.gate.example.com/join#d=k7m4-p9x2-q3w8",
+			"https://bobo.gate.example.com/join#c=k7m4-p9x2-q3w8",
+			"https://bobo.gate.example.com/join#i=k7m4-p9x2-q3w8",
+			"https://bobo.gate.example.com/join#t=hmi_12345",
+			"https://bobo.gate.example.com/join#k=hskey-personal",
+		} {
+			daemon := &fakeConnectDaemon{}
+			r := &connectRunner{
+				ui:         &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}, IsTerminalFn: func() bool { return false }},
+				hostsBase:  func() string { return t.TempDir() },
+				openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+				parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
+					t.Fatal("parseConnectToken must not be called for locally rejected personal link")
+					return nil
+				},
+			}
+			err := r.run(context.Background(), options{connectCode: raw})
+			if err == nil || !strings.Contains(err.Error(), "Run: hogman join <code>") {
+				t.Fatalf("server run(%q) err = %v, want Run: hogman join <code>", raw, err)
+			}
+		}
+	})
+
+	// 1c. Registrar wrong_code_kind fails closed with actionable guidance in both directions.
+	t.Run("registrar wrong_code_kind guides to correct join command", func(t *testing.T) {
+		t.Parallel()
+		var gotPurposes []string
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/hogman/v1/network":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"zone":         "alpha.pens.example.com",
+					"login_server": "https://alpha.gate.example.com",
+					"cert_mode":    "public",
+					"portal":       "https://home.alpha.pens.example.com",
+					"dns_server":   "100.64.0.2",
+				})
+			case "/hogman/v1/redeem":
+				var body struct {
+					Purpose string `json:"purpose"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				gotPurposes = append(gotPurposes, body.Purpose)
+				w.WriteHeader(http.StatusForbidden)
+				if body.Purpose == "personal" {
+					_, _ = w.Write([]byte(`{"code":"wrong_code_kind","error":"this is a server share code"}`))
+				} else {
+					_, _ = w.Write([]byte(`{"code":"wrong_code_kind","error":"this is a personal device code, not a server share code"}`))
+				}
+			}
+		}))
+		defer srv.Close()
+
+		host := strings.TrimPrefix(srv.URL, "https://")
+		bareLink := &link.Link{Host: host, InviteToken: "hmo_k7m4p9x2q3w8", ShortCode: "k7m4-p9x2-q3w8", IsPenCode: true}
+		// Personal empty-handle probe against server code.
+		if _, err := redeemWithHandle(srv.Client(), bareLink, "", options{}, u); err == nil || err.Error() != "That is a server setup code. Run: hogman join --server <code>" {
+			t.Fatalf("personal probe wrong_code_kind err = %v", err)
+		}
+		// Personal with explicit --handle against server code.
+		if _, err := redeemWithHandle(srv.Client(), bareLink, "", options{handle: "alice"}, u); err == nil || err.Error() != "That is a server setup code. Run: hogman join --server <code>" {
+			t.Fatalf("personal --handle wrong_code_kind err = %v", err)
+		}
+		// Server redeem against personal/invite/pen code.
+		client := &http.Client{
+			Transport: roundTripErrorFunc(func(r *http.Request) (*http.Response, error) {
+				req := r.Clone(r.Context())
+				req.URL.Scheme = "https"
+				req.URL.Host = host
+				return srv.Client().Transport.RoundTrip(req)
+			}),
+		}
+		if _, err := parseConnectTokenWithDeps(context.Background(), "alpha/k7m4-p9x2-q3w8", parseConnectTokenDeps{
+			gateDomain: "gate.example.com",
+			httpClient: client,
+		}); err == nil || !strings.Contains(err.Error(), "Run: hogman join <code>") {
+			t.Fatalf("server wrong_code_kind err = %v, want Run: hogman join <code>", err)
+		}
+		if len(gotPurposes) != 3 || gotPurposes[0] != "personal" || gotPurposes[1] != "personal" || gotPurposes[2] != "share" {
+			t.Fatalf("gotPurposes = %v, want [personal personal share]", gotPurposes)
+		}
+	})
 
 	// 2. Server already-used invalid_token prints the D-84 security warning.
 	t.Run("server already-used code prints loud security warning", func(t *testing.T) {

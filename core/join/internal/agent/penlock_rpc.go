@@ -1596,6 +1596,8 @@ func (a *Agent) handlePenLockRPC(w http.ResponseWriter, r *http.Request) {
 		a.rpcDashboardOverview(w, r)
 	case "/pen-lock/dashboard/approve-machine":
 		a.rpcDashboardApproveMachine(w, r)
+	case "/pen-lock/dashboard/reject-node":
+		a.rpcDashboardRejectNode(w, r)
 	case "/pen-lock/dashboard/approve-site":
 		a.rpcDashboardApproveSite(w, r)
 	case "/pen-lock/dashboard/rename-site":

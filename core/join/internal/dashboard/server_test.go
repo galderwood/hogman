@@ -662,6 +662,22 @@ func TestRouteForwarding(t *testing.T) {
 			},
 		},
 		{
+			name:       "reject-node",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/reject-node",
+			payload: map[string]any{
+				"node_pubkey_hex": " " + strings.Repeat("AB", 32) + " ",
+				"device_id":       14,
+			},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/dashboard/reject-node",
+			checkBody: func(t *testing.T, body map[string]any) {
+				if body["node_pubkey_hex"] != strings.Repeat("ab", 32) || body["device_id"] != float64(14) {
+					t.Fatalf("unexpected reject-node body: %+v", body)
+				}
+			},
+		},
+		{
 			name:       "approve-site",
 			httpMethod: http.MethodPost,
 			httpPath:   "/api/pens/" + zone + "/approve-site",
@@ -1925,6 +1941,161 @@ func TestAccountBillingDeleteAuditGuardsAndValidation(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != tc.status || er.OK || er.Error != tc.msg {
 			t.Fatalf("err propagation %s: status=%d body=%+v, want %d %q", tc.path, resp.StatusCode, er, tc.status, tc.msg)
+		}
+	}
+}
+
+func TestRejectNodeRouteGuardsAndValidation(t *testing.T) {
+	cfgBase := t.TempDir()
+	zone := "demo.pens.example.test"
+	writeTestPenConfig(t, cfgBase, zone, "127.0.0.1:17455")
+	host := "my.alice." + zone
+	origin := "https://" + host
+	validHex := strings.Repeat("cd", 32)
+	rejectPath := "/api/pens/" + zone + "/reject-node"
+
+	var (
+		mu       sync.Mutex
+		rpcCalls int
+		rpcErr   error
+	)
+	srv, err := NewServer(ServerOptions{
+		Mode:          ModeEmbeddedHTTPS,
+		AllowedHostFn: func() string { return host },
+		ConfigBase:    cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			mu.Lock()
+			rpcCalls++
+			errOut := rpcErr
+			mu.Unlock()
+			if method != http.MethodPost || path != "/pen-lock/dashboard/reject-node" {
+				return fmt.Errorf("unexpected RPC %s %s", method, path)
+			}
+			if errOut != nil {
+				return errOut
+			}
+			return json.Unmarshal([]byte(`{"ok":true,"device_id":14,"removed":true}`), out)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	bearer, csrf := authEmbeddedTab(t, srv, host)
+	validBody := `{"node_pubkey_hex":"` + validHex + `","device_id":14}`
+
+	// 1. Auth / CSRF / Sec-Fetch-Site / Origin guards.
+	for _, tc := range []struct {
+		name string
+		hdrs map[string]string
+		want int
+	}{
+		{
+			name: "missing Sec-Fetch-Site",
+			hdrs: map[string]string{"Origin": origin, "Authorization": "Bearer " + bearer, csrfHeaderName: csrf, "Content-Type": "application/json"},
+			want: http.StatusForbidden,
+		},
+		{
+			name: "missing Origin",
+			hdrs: map[string]string{"Sec-Fetch-Site": "same-origin", "Authorization": "Bearer " + bearer, csrfHeaderName: csrf, "Content-Type": "application/json"},
+			want: http.StatusForbidden,
+		},
+		{
+			name: "wrong Origin",
+			hdrs: map[string]string{"Sec-Fetch-Site": "same-origin", "Origin": "https://evil.example.test", "Authorization": "Bearer " + bearer, csrfHeaderName: csrf, "Content-Type": "application/json"},
+			want: http.StatusForbidden,
+		},
+		{
+			name: "missing Bearer",
+			hdrs: map[string]string{"Sec-Fetch-Site": "same-origin", "Origin": origin, csrfHeaderName: csrf, "Content-Type": "application/json"},
+			want: http.StatusUnauthorized,
+		},
+		{
+			name: "wrong CSRF",
+			hdrs: map[string]string{"Sec-Fetch-Site": "same-origin", "Origin": origin, "Authorization": "Bearer " + bearer, csrfHeaderName: "bad", "Content-Type": "application/json"},
+			want: http.StatusForbidden,
+		},
+	} {
+		resp := doEmbeddedReq(srv, http.MethodPost, host, rejectPath, tc.hdrs, validBody)
+		assertEmbeddedSecurityHeaders(t, resp, tc.name)
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("%s: status = %d, want %d", tc.name, resp.StatusCode, tc.want)
+		}
+	}
+
+	validHdrs := map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Origin":         origin,
+		"Authorization":  "Bearer " + bearer,
+		csrfHeaderName:   csrf,
+		"Content-Type":   "application/json",
+	}
+
+	// 2. Bad JSON / missing or invalid node_pubkey_hex / unknown field -> 400 with ZERO RPC calls.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"bad_json", `{not json`},
+		{"empty_body", ``},
+		{"missing_node_pubkey_hex", `{}`},
+		{"blank_node_pubkey_hex", `{"node_pubkey_hex":"   "}`},
+		{"short_node_pubkey_hex", `{"node_pubkey_hex":"abcd"}`},
+		{"non_hex_node_pubkey_hex", `{"node_pubkey_hex":"` + strings.Repeat("zz", 32) + `"}`},
+		{"negative_device_id", `{"node_pubkey_hex":"` + validHex + `","device_id":-5}`},
+		{"unknown_field", `{"node_pubkey_hex":"` + validHex + `","extra":true}`},
+		{"trailing_json", `{"node_pubkey_hex":"` + validHex + `"}{}`},
+	} {
+		resp := doEmbeddedReq(srv, http.MethodPost, host, rejectPath, validHdrs, tc.body)
+		assertEmbeddedSecurityHeaders(t, resp, tc.name)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d, want 400", tc.name, resp.StatusCode)
+		}
+	}
+	mu.Lock()
+	callsAfterBad := rpcCalls
+	mu.Unlock()
+	if callsAfterBad != 0 {
+		t.Fatalf("invalid reject-node requests invoked CallAgentRPC %d times, want 0", callsAfterBad)
+	}
+
+	// 3. Happy path returns 200 JSON from agent IPC.
+	respOK := doEmbeddedReq(srv, http.MethodPost, host, rejectPath, validHdrs, validBody)
+	assertEmbeddedSecurityHeaders(t, respOK, "reject-node happy path")
+	var okBody struct {
+		OK       bool  `json:"ok"`
+		DeviceID int64 `json:"device_id"`
+		Removed  bool  `json:"removed"`
+	}
+	_ = json.NewDecoder(respOK.Body).Decode(&okBody)
+	respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK || !okBody.OK || !okBody.Removed || okBody.DeviceID != 14 {
+		t.Fatalf("reject-node happy path: status=%d body=%+v", respOK.StatusCode, okBody)
+	}
+
+	// 4. Error propagation preserves 409/403 and descriptive 404 (does NOT overwrite descriptive 404 with older-agent prompt).
+	for _, tc := range []struct {
+		status  int
+		msg     string
+		wantMsg string
+	}{
+		{http.StatusConflict, "refusing to reject an already-approved device; use remove-device instead", "refusing to reject an already-approved device; use remove-device instead"},
+		{http.StatusForbidden, "forbidden: you can only reject your own pending devices", "forbidden: you can only reject your own pending devices"},
+		{http.StatusNotFound, "pending peer is not registered in the pen portal", "pending peer is not registered in the pen portal"},
+	} {
+		mu.Lock()
+		rpcErr = &agent.PenLockRPCError{Status: tc.status, Msg: tc.msg}
+		mu.Unlock()
+		resp := doEmbeddedReq(srv, http.MethodPost, host, rejectPath, validHdrs, validBody)
+		assertEmbeddedSecurityHeaders(t, resp, fmt.Sprintf("reject-node %d", tc.status))
+		var er errorResponse
+		_ = json.NewDecoder(resp.Body).Decode(&er)
+		resp.Body.Close()
+		if resp.StatusCode != tc.status || er.OK || er.Error != tc.wantMsg {
+			t.Fatalf("reject-node error %d: got status=%d body=%+v, want %q", tc.status, resp.StatusCode, er, tc.wantMsg)
 		}
 	}
 }

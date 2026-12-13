@@ -89,11 +89,13 @@ type DashboardMeDTO struct {
 type DashboardPendingApprovalDTO struct {
 	NodeKey             string `json:"node_key"`
 	NodePubKeyHex       string `json:"node_pubkey_hex"`
+	DeviceID            int64  `json:"device_id,omitempty"`
 	DeviceName          string `json:"device_name"`
 	Kind                string `json:"kind"`
 	Handle              string `json:"handle"`
 	MemberUID           string `json:"member_uid"`
 	KnownMember         bool   `json:"known_member"`
+	CanReject           bool   `json:"can_reject"`
 	SASCode             string `json:"sas_code"`
 	SASWords            string `json:"sas_words"`
 	ConsoleFQDN         string `json:"console_fqdn"`
@@ -190,6 +192,17 @@ type DashboardApproveMachineResp struct {
 	Renamed         bool     `json:"renamed"`
 	ConsoleFQDN     string   `json:"console_fqdn"`
 	Warnings        []string `json:"warnings"`
+}
+
+type DashboardRejectNodeReq struct {
+	NodePubKeyHex string `json:"node_pubkey_hex"`
+	DeviceID      int64  `json:"device_id,omitempty"`
+}
+
+type DashboardRejectNodeResp struct {
+	OK       bool  `json:"ok"`
+	DeviceID int64 `json:"device_id,omitempty"`
+	Removed  bool  `json:"removed"`
 }
 
 type DashboardApproveSiteReq struct {
@@ -801,6 +814,78 @@ func buildVerifiedLocalMaps(
 	return verifiedDevices, verifiedSites
 }
 
+// shortNameBelongsToOtherPeer reports whether shortName matches self, another
+// live or filtered peer with a different public key, or an already-verified
+// device with a different public key. Used to keep node_key-less short-name
+// fallback fail-closed against name collisions.
+func shortNameBelongsToOtherPeer(
+	shortName, targetPubHex string,
+	targetRaw32 [penlock.PubKeySize]byte,
+	zone string,
+	tkaSt *ipnstate.TailnetLockStatus,
+	st *ipnstate.Status,
+	verifiedDevicesByPubHex map[string]verify.VerifiedDevice,
+) bool {
+	if shortName == "" {
+		return false
+	}
+	if st != nil {
+		if st.Self != nil && stripNodesSuffix(st.Self.HostName, zone) == shortName {
+			return true
+		}
+		for _, p := range st.Peer {
+			if p == nil || p.PublicKey.IsZero() {
+				continue
+			}
+			if stripNodesSuffix(p.HostName, zone) == shortName && penlock.NodePublicBytes(p.PublicKey) != targetRaw32 {
+				return true
+			}
+		}
+	}
+	if tkaSt != nil {
+		for _, fp := range tkaSt.FilteredPeers {
+			if fp.NodeKey.IsZero() {
+				continue
+			}
+			if stripNodesSuffix(fp.Name, zone) == shortName && penlock.NodePublicBytes(fp.NodeKey) != targetRaw32 {
+				return true
+			}
+		}
+	}
+	for pubHex, vd := range verifiedDevicesByPubHex {
+		if pubHex != targetPubHex && stripNodesSuffix(vd.Attestation.DeviceLabel, zone) == shortName {
+			return true
+		}
+	}
+	return false
+}
+
+func pendingDeviceBelongsToCaller(
+	devID int64,
+	devHandle, devUID string,
+	myDevIDs map[int64]bool,
+	meHandle, meUID string,
+) bool {
+	devHandle = strings.ToLower(strings.TrimSpace(devHandle))
+	devUID = strings.TrimSpace(devUID)
+	if devHandle != "" && meHandle != "" && devHandle != meHandle {
+		return false
+	}
+	if devUID != "" && meUID != "" && devUID != meUID {
+		return false
+	}
+	if devID > 0 && myDevIDs[devID] {
+		return true
+	}
+	if devUID != "" && meUID != "" && devUID == meUID {
+		return true
+	}
+	if devHandle != "" && meHandle != "" && devHandle == meHandle {
+		return true
+	}
+	return false
+}
+
 // ----------------------------------------- 1. GET /pen-lock/dashboard/overview
 
 func (a *Agent) rpcDashboardOverview(w http.ResponseWriter, r *http.Request) {
@@ -1113,14 +1198,56 @@ func (a *Agent) executeDashboardOverview(
 		}
 	}
 
-	adminDevByID := make(map[int64]*dashboardDeviceAPIResp, len(adminDevs))
-	adminDevByHex := make(map[string]*dashboardDeviceAPIResp, len(adminDevs))
-	adminDevByShortName := make(map[string]*dashboardDeviceAPIResp, len(adminDevs))
-	for i := range adminDevs {
-		d := &adminDevs[i]
+	myDevIDs := make(map[int64]bool, len(meResp.Devices))
+	for i := range meResp.Devices {
+		if meResp.Devices[i].RemovedAt == nil && meResp.Devices[i].ID > 0 {
+			myDevIDs[meResp.Devices[i].ID] = true
+		}
+	}
+
+	// Combine adminDevs (when caller is admin/owner) with caller's own live
+	// devices from /api/me so non-admin members also resolve device_id and
+	// ownership metadata for their own pending devices.
+	portalDevs := make([]dashboardDeviceAPIResp, 0, len(adminDevs)+len(meResp.Devices))
+	seenPortalDevIDs := make(map[int64]bool, len(adminDevs)+len(meResp.Devices))
+	if isAdmin && hasAdminDevs {
+		for i := range adminDevs {
+			d := adminDevs[i]
+			if d.RemovedAt != nil {
+				continue
+			}
+			portalDevs = append(portalDevs, d)
+			if d.ID > 0 {
+				seenPortalDevIDs[d.ID] = true
+			}
+		}
+	}
+	for i := range meResp.Devices {
+		d := meResp.Devices[i]
 		if d.RemovedAt != nil {
 			continue
 		}
+		if d.ID > 0 && seenPortalDevIDs[d.ID] {
+			continue
+		}
+		if strings.TrimSpace(d.Member) == "" && meHandle != "" {
+			d.Member = meHandle
+		}
+		if strings.TrimSpace(d.MemberUID) == "" && meUID != "" && strings.EqualFold(strings.TrimSpace(d.Member), meHandle) {
+			d.MemberUID = meUID
+		}
+		portalDevs = append(portalDevs, d)
+		if d.ID > 0 {
+			seenPortalDevIDs[d.ID] = true
+		}
+	}
+
+	adminDevByID := make(map[int64]*dashboardDeviceAPIResp, len(portalDevs))
+	adminDevByHex := make(map[string]*dashboardDeviceAPIResp, len(portalDevs))
+	adminDevByShortName := make(map[string]*dashboardDeviceAPIResp, len(portalDevs))
+	portalDevShortNameCount := make(map[string]int, len(portalDevs))
+	for i := range portalDevs {
+		d := &portalDevs[i]
 		if d.ID > 0 {
 			adminDevByID[d.ID] = d
 		}
@@ -1128,6 +1255,7 @@ func (a *Agent) executeDashboardOverview(
 			adminDevByHex[hex.EncodeToString(r32[:])] = d
 		}
 		if sn := stripNodesSuffix(d.Name, a.Cfg.Zone); sn != "" {
+			portalDevShortNameCount[sn]++
 			if _, exists := adminDevByShortName[sn]; !exists {
 				adminDevByShortName[sn] = d
 			}
@@ -1136,12 +1264,21 @@ func (a *Agent) executeDashboardOverview(
 
 	memberUIDByHandle := make(map[string]string, len(adminMembers))
 	memberHandleByUID := make(map[string]string, len(adminMembers))
+	memberRoleByHandle := make(map[string]string, len(adminMembers))
+	memberRoleByUID := make(map[string]string, len(adminMembers))
 	for _, m := range adminMembers {
 		h := strings.ToLower(strings.TrimSpace(m.Handle))
 		uid := strings.TrimSpace(m.UID)
+		role := strings.ToLower(strings.TrimSpace(m.Role))
 		if h != "" && uid != "" {
 			memberUIDByHandle[h] = uid
 			memberHandleByUID[uid] = h
+		}
+		if h != "" && role != "" {
+			memberRoleByHandle[h] = role
+		}
+		if uid != "" && role != "" {
+			memberRoleByUID[uid] = role
 		}
 	}
 
@@ -1234,9 +1371,12 @@ func (a *Agent) executeDashboardOverview(
 			}
 		}
 
-		for i := range adminDevs {
-			d := &adminDevs[i]
+		for i := range portalDevs {
+			d := &portalDevs[i]
 			if d.RemovedAt != nil {
+				continue
+			}
+			if meResp.ThisDevice.ID > 0 && d.ID == meResp.ThisDevice.ID {
 				continue
 			}
 			np, r32, _, ok := resolveDevicePubKey(d)
@@ -1260,12 +1400,20 @@ func (a *Agent) executeDashboardOverview(
 			}
 		}
 
-		// Enrich every pending candidate from adminDevs, live peers, and adminMembers.
+		// Enrich every pending candidate from portalDevs (adminDevs + caller's
+		// own devices from /api/me), live peers, and adminMembers.
 		cands := make([]*pendingCand, 0, len(candByHex))
 		for _, c := range candByHex {
 			ad := adminDevByHex[c.pubHex]
-			if ad == nil && c.deviceName != "" {
-				ad = adminDevByShortName[c.deviceName]
+			if ad == nil && c.deviceName != "" && portalDevShortNameCount[c.deviceName] == 1 {
+				if byName := adminDevByShortName[c.deviceName]; byName != nil &&
+					(meResp.ThisDevice.ID <= 0 || byName.ID != meResp.ThisDevice.ID) {
+					if _, dRaw32, hasKey := parseNodeKeyCandidate(byName.NodeKey); !hasKey || dRaw32 == c.raw32 {
+						if !shortNameBelongsToOtherPeer(c.deviceName, c.pubHex, c.raw32, a.Cfg.Zone, tkaSt, st, verifiedDevicesByPubHex) {
+							ad = byName
+						}
+					}
+				}
 			}
 			if ad != nil {
 				if c.adminDevID == 0 {
@@ -1361,14 +1509,36 @@ func (a *Agent) executeDashboardOverview(
 			if sasErr != nil {
 				continue
 			}
+			_, alreadyApprovedL2 := verifiedDevicesByPubHex[c.pubHex]
+			canReject := false
+			if c.adminDevID > 0 && !alreadyApprovedL2 && !renewOnly && (meResp.ThisDevice.ID <= 0 || c.adminDevID != meResp.ThisDevice.ID) {
+				if pendingDeviceBelongsToCaller(c.adminDevID, c.handle, c.memberUID, myDevIDs, meHandle, meUID) {
+					canReject = true
+				} else if isOwner {
+					canReject = true
+				} else if isAdmin {
+					targetRole := ""
+					if c.memberUID != "" {
+						targetRole = memberRoleByUID[c.memberUID]
+					}
+					if targetRole == "" && c.handle != "" {
+						targetRole = memberRoleByHandle[c.handle]
+					}
+					if targetRole != penlock.RoleOwner && targetRole != penlock.RoleAdmin {
+						canReject = true
+					}
+				}
+			}
 			dto := DashboardPendingApprovalDTO{
 				NodeKey:       nodeKeyStringFromRaw32(c.raw32),
 				NodePubKeyHex: c.pubHex,
+				DeviceID:      c.adminDevID,
 				DeviceName:    c.deviceName,
 				Kind:          c.kind,
 				Handle:        c.handle,
 				MemberUID:     c.memberUID,
 				KnownMember:   knownMember,
+				CanReject:     canReject,
 				SASCode:       devSAS.Numeric,
 				SASWords:      devSAS.WordsString(),
 			}
@@ -1937,6 +2107,305 @@ func (a *Agent) executeDashboardApproveMachine(
 		Renamed:         renamed,
 		ConsoleFQDN:     consoleFQDN,
 		Warnings:        warnings,
+	}, http.StatusOK, nil
+}
+
+// -------------------------------------- 2b. POST /pen-lock/dashboard/reject-node
+
+func (a *Agent) rpcDashboardRejectNode(w http.ResponseWriter, r *http.Request) {
+	var req DashboardRejectNodeReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	lc, statusFn, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, err := a.executeDashboardRejectNode(ctx, lc, statusFn, hc, req)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardRejectNode(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	req DashboardRejectNodeReq,
+) (*DashboardRejectNodeResp, int, error) {
+	if a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
+		return nil, http.StatusInternalServerError, errors.New("agent config missing zone")
+	}
+	if hc == nil {
+		return nil, http.StatusInternalServerError, errors.New("mesh HTTP client unavailable")
+	}
+
+	nodePubHex := strings.ToLower(strings.TrimSpace(req.NodePubKeyHex))
+	nodePubBytes, hexErr := hex.DecodeString(nodePubHex)
+	if hexErr != nil || len(nodePubBytes) != penlock.PubKeySize {
+		return nil, http.StatusBadRequest, errors.New("node_pubkey_hex (64 hex) is required")
+	}
+	var raw32, zero32 [penlock.PubKeySize]byte
+	copy(raw32[:], nodePubBytes)
+	if raw32 == zero32 {
+		return nil, http.StatusBadRequest, errors.New("node_pubkey_hex must not be zero")
+	}
+	if req.DeviceID < 0 {
+		return nil, http.StatusBadRequest, errors.New("device_id must be non-negative")
+	}
+
+	if a.PenLockMgr == nil || !a.PenLockMgr.IsLocked() {
+		return nil, http.StatusConflict, errors.New("Pen Lock is not enabled; there are no pending approvals to reject")
+	}
+	pin, snap, rev, serr := a.PenLockMgr.Snapshots()
+	if serr != nil {
+		return nil, http.StatusConflict, fmt.Errorf("cannot verify Pen Lock state: %v", serr)
+	}
+	if snap.CoreNodePubKey != zero32 && raw32 == snap.CoreNodePubKey {
+		return nil, http.StatusForbidden, errors.New("refusing to reject shared core node key")
+	}
+
+	var (
+		tkaSt     *ipnstate.TailnetLockStatus
+		st        *ipnstate.Status
+		selfRaw32 [penlock.PubKeySize]byte
+	)
+	if statusFn != nil {
+		var err error
+		st, err = statusFn(ctx)
+		if err != nil {
+			return nil, http.StatusServiceUnavailable, fmt.Errorf("Status: %v", err)
+		}
+		if st != nil && st.Self != nil && !st.Self.PublicKey.IsZero() {
+			selfRaw32 = penlock.NodePublicBytes(st.Self.PublicKey)
+			if raw32 == selfRaw32 {
+				return nil, http.StatusForbidden, errors.New("refusing to reject this device")
+			}
+		}
+		if corePub, cerr := resolveCoreNodePubKey(st); cerr == nil && corePub != zero32 && raw32 == corePub {
+			return nil, http.StatusForbidden, errors.New("refusing to reject shared core node key")
+		}
+	}
+	if lc != nil {
+		var err error
+		tkaSt, err = lc.TailnetLockStatus(ctx)
+		if err != nil {
+			return nil, http.StatusServiceUnavailable, fmt.Errorf("TailnetLockStatus: %v", err)
+		}
+	}
+
+	nowUnix := a.now().Unix()
+	checkPendingState := func(p *penlockrt.PinState, s verify.AuthoritySnapshot, r verify.RevocationState) (map[string]verify.VerifiedDevice, int, error) {
+		if err := verify.CheckClock(nowUnix, p.OwnerWatermarkUnix); err != nil {
+			return nil, http.StatusConflict, fmt.Errorf("cannot verify approval state: %v", err)
+		}
+		if r.HasActiveGap(s) {
+			return nil, http.StatusConflict, fmt.Errorf("cannot verify approval state: %v", verify.ErrRevLogGap)
+		}
+		if r.IsNodePubKeyRevoked(raw32) {
+			return nil, http.StatusConflict, errors.New("target node key is already revoked")
+		}
+		verifiedDevs, _ := buildVerifiedLocalMaps(p, s, r, nil, nowUnix)
+		if _, approved := verifiedDevs[nodePubHex]; approved {
+			return nil, http.StatusConflict, errors.New("refusing to reject an already-approved device; use remove-device instead")
+		}
+		return verifiedDevs, http.StatusOK, nil
+	}
+
+	verifiedDevicesByPubHex, statusCode, err := checkPendingState(pin, snap, rev)
+	if err != nil {
+		return nil, statusCode, err
+	}
+
+	// Best-effort control sync before deleting from the portal so a concurrent
+	// co-owner approval is observed fail-closed.
+	if _, syncErr := a.PenLockMgr.SyncFromControl(ctx, hc, a.Cfg.Zone); syncErr == nil {
+		pin2, snap2, rev2, serr2 := a.PenLockMgr.Snapshots()
+		if serr2 != nil {
+			return nil, http.StatusConflict, fmt.Errorf("cannot verify Pen Lock state after sync: %v", serr2)
+		}
+		pin, snap, rev = pin2, snap2, rev2
+		if snap.CoreNodePubKey != zero32 && raw32 == snap.CoreNodePubKey {
+			return nil, http.StatusForbidden, errors.New("refusing to reject shared core node key")
+		}
+		verifiedDevicesByPubHex, statusCode, err = checkPendingState(pin, snap, rev)
+		if err != nil {
+			return nil, statusCode, err
+		}
+	}
+
+	var meResp dashboardMeAPIResp
+	if code, err := homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/me", &meResp); err != nil {
+		stCode, msg := homeAPIErrorStatus(code, err)
+		return nil, stCode, fmt.Errorf("fetch /api/me: %s", msg)
+	}
+	if _, thisRaw32, ok := parseNodeKeyCandidate(meResp.ThisDevice.NodeKey); ok && thisRaw32 == raw32 {
+		return nil, http.StatusForbidden, errors.New("refusing to reject this device")
+	}
+	if meResp.Billing != nil && strings.EqualFold(strings.TrimSpace(meResp.Billing.State), "renew_only") {
+		return nil, http.StatusForbidden, errors.New("pen is temporarily awake for renewal only")
+	}
+
+	localIsOwner := false
+	if _, edPriv, keyID, kerr := a.localOwnerKey(); kerr == nil {
+		clear(edPriv)
+		if _, active := snap.ActiveKeyIDs[keyID]; active && !snap.PermanentlyRemovedKeyIDs[keyID] {
+			localIsOwner = true
+		}
+	}
+	meRole := strings.ToLower(strings.TrimSpace(meResp.Member.Role))
+	isOwner := localIsOwner || meResp.IsOwner || meRole == penlock.RoleOwner
+	isAdmin := meResp.IsAdmin || isOwner || meRole == penlock.RoleAdmin || meRole == penlock.RoleOwner
+
+	meHandle := strings.ToLower(strings.TrimSpace(meResp.Member.Handle))
+	meUID := strings.TrimSpace(meResp.Member.UID)
+	if meUID == "" || meHandle == "" {
+		localUID, localH := a.resolveLocalSelfMemberIdentity(ctx, pin, statusFn)
+		if meUID == "" {
+			meUID = localUID
+		}
+		if meHandle == "" {
+			meHandle = strings.ToLower(strings.TrimSpace(localH))
+		}
+	}
+
+	var portalDevs []dashboardDeviceAPIResp
+	if isAdmin {
+		if code, err := homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/admin/devices", &portalDevs); err != nil {
+			stCode, msg := homeAPIErrorStatus(code, err)
+			return nil, stCode, fmt.Errorf("fetch /api/admin/devices: %s", msg)
+		}
+	} else {
+		portalDevs = meResp.Devices
+	}
+
+	// Determine whether raw32 appears in TKA FilteredPeers (or as an unapproved
+	// live peer) to recover its short hostname when real registrar omits node_key.
+	inFiltered := false
+	peerShortName := ""
+	if tkaSt != nil {
+		for _, fp := range tkaSt.FilteredPeers {
+			if fp.NodeKey.IsZero() {
+				continue
+			}
+			if penlock.NodePublicBytes(fp.NodeKey) == raw32 {
+				inFiltered = true
+				peerShortName = stripNodesSuffix(fp.Name, a.Cfg.Zone)
+				break
+			}
+		}
+	}
+	if peerShortName == "" && st != nil {
+		for _, p := range st.Peer {
+			if p == nil || p.PublicKey.IsZero() {
+				continue
+			}
+			if penlock.NodePublicBytes(p.PublicKey) == raw32 {
+				peerShortName = stripNodesSuffix(p.HostName, a.Cfg.Zone)
+				break
+			}
+		}
+	}
+
+	// Authoritatively resolve the portal device matching node_pubkey_hex:
+	// Pass 1: exact cryptographic node_key match.
+	var exactMatches []*dashboardDeviceAPIResp
+	for i := range portalDevs {
+		d := &portalDevs[i]
+		if d.RemovedAt != nil || d.ID <= 0 {
+			continue
+		}
+		if _, dRaw32, ok := parseNodeKeyCandidate(d.NodeKey); ok && dRaw32 == raw32 {
+			exactMatches = append(exactMatches, d)
+		}
+	}
+	if len(exactMatches) > 1 {
+		return nil, http.StatusConflict, errors.New("ambiguous portal device match for node_pubkey_hex")
+	}
+
+	var matchedDev *dashboardDeviceAPIResp
+	if len(exactMatches) == 1 {
+		matchedDev = exactMatches[0]
+	} else if peerShortName != "" {
+		// Pass 2: real registrar omits node_key (json:"-") on device rows; match
+		// ONLY a unique, node_key-less portal row whose stripped hostname does
+		// not collide with self, any other peer, or any approved device.
+		if shortNameBelongsToOtherPeer(peerShortName, nodePubHex, raw32, a.Cfg.Zone, tkaSt, st, verifiedDevicesByPubHex) {
+			return nil, http.StatusConflict, errors.New("pending peer name collides with another peer or approved device; cannot safely resolve device_id")
+		}
+		var nameMatches []*dashboardDeviceAPIResp
+		for i := range portalDevs {
+			d := &portalDevs[i]
+			if d.RemovedAt != nil || d.ID <= 0 || strings.TrimSpace(d.NodeKey) != "" {
+				continue
+			}
+			if stripNodesSuffix(d.Name, a.Cfg.Zone) == peerShortName {
+				nameMatches = append(nameMatches, d)
+			}
+		}
+		if len(nameMatches) > 1 {
+			return nil, http.StatusConflict, errors.New("ambiguous pending device name in pen portal")
+		}
+		if len(nameMatches) == 1 {
+			matchedDev = nameMatches[0]
+		}
+	}
+
+	if matchedDev == nil {
+		if inFiltered {
+			if !isAdmin {
+				return nil, http.StatusNotFound, errors.New("pending device not found among your devices")
+			}
+			return nil, http.StatusNotFound, errors.New("pending peer is not registered in the pen portal")
+		}
+		return nil, http.StatusNotFound, errors.New("pending device not found in pen portal")
+	}
+
+	// Never allow rejecting the caller's own current device.
+	if meResp.ThisDevice.ID > 0 && matchedDev.ID == meResp.ThisDevice.ID {
+		return nil, http.StatusForbidden, errors.New("refusing to reject this device")
+	}
+
+	// Never blindly trust caller-supplied device_id: if provided, it MUST match
+	// the authoritatively resolved device_id for node_pubkey_hex.
+	if req.DeviceID > 0 && req.DeviceID != matchedDev.ID {
+		return nil, http.StatusConflict, fmt.Errorf("device_id %d does not match resolved pending device %d", req.DeviceID, matchedDev.ID)
+	}
+
+	// Non-admin/non-owner callers may ONLY reject their own pending devices.
+	if !isAdmin {
+		if meHandle == "" && meUID == "" && meResp.Member.ID == 0 {
+			return nil, http.StatusForbidden, errors.New("forbidden: unable to verify caller identity")
+		}
+		devMember := strings.ToLower(strings.TrimSpace(matchedDev.Member))
+		devUID := strings.TrimSpace(matchedDev.MemberUID)
+		if (devMember != "" && (meHandle == "" || devMember != meHandle)) ||
+			(devUID != "" && meUID != "" && devUID != meUID) ||
+			(matchedDev.MemberID > 0 && meResp.Member.ID > 0 && matchedDev.MemberID != meResp.Member.ID) {
+			return nil, http.StatusForbidden, errors.New("forbidden: you can only reject your own pending devices")
+		}
+	}
+
+	code, err := penapi.HomeAPICtx(
+		ctx, hc, a.Cfg.Zone, http.MethodDelete,
+		fmt.Sprintf("/devices/%d", matchedDev.ID),
+		nil, nil,
+	)
+	if err != nil {
+		stCode, msg := homeAPIErrorStatus(code, err)
+		return nil, stCode, errors.New(msg)
+	}
+	return &DashboardRejectNodeResp{
+		OK:       true,
+		DeviceID: matchedDev.ID,
+		Removed:  true,
 	}, http.StatusOK, nil
 }
 

@@ -129,6 +129,10 @@ jobs:
         run: |
           deploy/changelog-fold.sh --check
           deploy/test-changelog-fold.sh
+      - name: Test release CI gate (core-ci-green.sh)
+        run: |
+          bash -n deploy/core-ci-green.sh deploy/test-core-ci-green.sh deploy/release.sh
+          deploy/test-core-ci-green.sh
       - name: Verify shared portal and join-page CSS stay in sync
         run: |
           cmp -s core/portal/tokens.css core/join-page/tokens.css || { echo "core/portal/tokens.css and core/join-page/tokens.css differ" >&2; exit 1; }

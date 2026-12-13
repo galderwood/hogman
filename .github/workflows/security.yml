@@ -52,11 +52,19 @@ jobs:
               run_go=true
               run_zizmor=true
             else
+              # Run zizmor on every non-docs PR (including Go-only PRs; ~12s in
+              # parallel with staticcheck) so code PRs have all required
+              # security.yml jobs green for D-89 PR-CI reuse while docs-only PRs
+              # still skip all scanners.
+              if grep -qvE '^docs/|\.md$|^changelog\.d/' <<<"$changed" || grep -qx 'docs/sealed-server.md' <<<"$changed"; then
+                run_zizmor=true
+              fi
               while IFS= read -r f; do
                 [ -n "$f" ] || continue
                 case "$f" in
                   *.go|*/go.mod|*/go.sum|go.mod|go.sum|core/build-tags-allowlist.txt|core/registrar-build-tags-allowlist.txt|core/mobile-build-tags-allowlist.txt|*/build-tags.txt|.github/workflows/security.yml)
                     run_go=true
+                    run_zizmor=true
                     ;;
                 esac
                 case "$f" in

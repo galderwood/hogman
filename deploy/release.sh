@@ -282,6 +282,22 @@ if [ "${NO_DEPLOY:-}" != 1 ]; then
       printf -- '- Verify provenance: `gh attestation verify oci://%s@%s --repo %s --signer-workflow %s/.github/workflows/release.yml`\n' \
         "$sidecar_img" "$sidecar_dig" "$repo" "$repo"
     fi
+    if [ -n "${CI_PROVENANCE_FILE:-}" ]; then
+      [ -f "$CI_PROVENANCE_FILE" ] && [ ! -L "$CI_PROVENANCE_FILE" ] && [ -s "$CI_PROVENANCE_FILE" ] \
+        || { echo "invalid CI_PROVENANCE_FILE: $CI_PROVENANCE_FILE" >&2; exit 1; }
+      while IFS= read -r prov_line || [ -n "$prov_line" ]; do
+        [ -n "$prov_line" ] || continue
+        case "$prov_line" in
+          "- \`"*) ;;
+          *)
+            echo "unexpected line in CI_PROVENANCE_FILE: $prov_line" >&2
+            exit 1
+            ;;
+        esac
+      done < "$CI_PROVENANCE_FILE"
+      printf '\n### Verified CI runs\n'
+      cat "$CI_PROVENANCE_FILE"
+    fi
     if [ -x "$REPO/deploy/changelog-fold.sh" ]; then
       notes="$(CHANGELOG_REPO="$REPO" "$REPO/deploy/changelog-fold.sh" --notes "$REF")"
       if [ -n "$notes" ]; then

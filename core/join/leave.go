@@ -56,6 +56,7 @@ type leaveRunner struct {
 	homeMeMaxBudget     time.Duration
 	leaveOne            func(leaveTarget) error
 	disconnectHostPen   func(ctx context.Context, hostsBase, penQuery string, o options) error
+	removeHostdService  func(hostsBase string)
 	sweepStaleProxy     func()
 	onTailscaleApp      func(string) bool
 }
@@ -65,10 +66,11 @@ func defaultLeaveRunner(u *ui.UI) *leaveRunner {
 		u = ui.Default()
 	}
 	r := &leaveRunner{
-		ui:         u,
-		configBase: state.ConfigBase,
-		sharesBase: state.SharesBase,
-		hostsBase:  state.HostsBase,
+		ui:                 u,
+		configBase:         state.ConfigBase,
+		sharesBase:         state.SharesBase,
+		hostsBase:          state.HostsBase,
+		removeHostdService: platform.RemoveHostdService,
 		disconnectHostPen: func(ctx context.Context, hostsBase, penQuery string, o options) error {
 			return defaultConnectRunner(u).runDisconnectPen(ctx, hostsBase, penQuery, o)
 		},
@@ -134,7 +136,44 @@ func (r *leaveRunner) hstBase() string {
 	if r.hostsBase != nil {
 		return r.hostsBase()
 	}
+	if r.configBase != nil {
+		return ""
+	}
 	return state.HostsBase()
+}
+
+func (r *leaveRunner) removeHostd(hostsBase string) {
+	if strings.TrimSpace(hostsBase) == "" {
+		return
+	}
+	if r.removeHostdService != nil {
+		r.removeHostdService(hostsBase)
+		return
+	}
+	if r.configBase == nil {
+		platform.RemoveHostdService(hostsBase)
+	}
+}
+
+func (r *leaveRunner) disconnectAllServerPens(serverZones []string, o options) error {
+	if len(serverZones) == 0 {
+		return nil
+	}
+	if r.disconnectHostPen == nil {
+		return errorf("server disconnect handler unavailable")
+	}
+	hostsBase := r.hstBase()
+	disconnectOpts := o
+	disconnectOpts.yes = true
+	for _, zone := range serverZones {
+		if err := r.disconnectHostPen(context.Background(), hostsBase, zone, disconnectOpts); err != nil {
+			return err
+		}
+	}
+	if len(r.localServerZones()) == 0 {
+		r.removeHostd(hostsBase)
+	}
+	return nil
 }
 
 func (r *leaveRunner) localServerZones() []string {
@@ -393,19 +432,41 @@ func (r *leaveRunner) leaveAll(args []string, o options, question string) (kept 
 		return 0, errorf("leave-all takes no pen name; to leave one pen: hogman leave '<pen>'")
 	}
 	local := r.localLeaveTargets()
-	if len(local) == 0 {
+	serverZones := r.localServerZones()
+	if len(local) == 0 && len(serverZones) == 0 {
 		r.ui.Say("This computer isn't in any pen.")
 		return 0, nil
 	}
-	go_, stay := r.planLeave(local, o)
-	if len(go_) == 0 {
+	var (
+		go_  []leaveTarget
+		stay []keptPen
+	)
+	if len(local) > 0 {
+		go_, stay = r.planLeave(local, o)
+	}
+	if len(serverZones) > 0 {
+		if len(local) == 0 {
+			r.ui.Step("This computer is connected as a server to %d pen(s)", len(serverZones))
+		}
+		for _, sz := range serverZones {
+			r.ui.Note("will disconnect server  %s", sz)
+		}
+	}
+	if len(go_) == 0 && len(serverZones) == 0 {
 		return len(stay), errorf("nothing to leave")
 	}
 	if !o.yes && !r.ui.Confirm("\n"+question+"?") {
 		return len(stay), errorf("nothing changed")
 	}
-	if err := r.leaveTargets(go_); err != nil {
-		return len(stay), err
+	if len(go_) > 0 {
+		if err := r.leaveTargets(go_); err != nil {
+			return len(stay), err
+		}
+	}
+	if len(serverZones) > 0 {
+		if err := r.disconnectAllServerPens(serverZones, o); err != nil {
+			return len(stay), err
+		}
 	}
 	r.cleanupOrphanCanonicalBinary()
 	return len(stay), nil
@@ -857,7 +918,14 @@ func (r *leaveRunner) uninstallCmd(args []string, o options) error {
 		return errorf("usage: hogman uninstall")
 	}
 	local := r.localLeaveTargets()
-	go_, stay := r.planLeave(local, o)
+	serverZones := r.localServerZones()
+	var (
+		go_  []leaveTarget
+		stay []keptPen
+	)
+	if len(local) > 0 {
+		go_, stay = r.planLeave(local, o)
+	}
 	if len(stay) > 0 {
 		names := make([]string, len(stay))
 		for i, k := range stay {
@@ -867,8 +935,16 @@ func (r *leaveRunner) uninstallCmd(args []string, o options) error {
 			"  Make someone else an owner under Members on the pen's home page, or re-run and type each pen's name to confirm.",
 			strings.Join(names, ", "))
 	}
+	if len(serverZones) > 0 {
+		if len(local) == 0 {
+			r.ui.Step("This computer is connected as a server to %d pen(s)", len(serverZones))
+		}
+		for _, sz := range serverZones {
+			r.ui.Note("will disconnect server  %s", sz)
+		}
+	}
 	question := "Leave these pens and remove Hogman from this computer?"
-	if len(local) == 0 {
+	if len(local) == 0 && len(serverZones) == 0 {
 		question = "Remove Hogman's settings from this computer?"
 	}
 	if !o.yes && !r.ui.Confirm("\n"+question) {
@@ -877,11 +953,24 @@ func (r *leaveRunner) uninstallCmd(args []string, o options) error {
 	if err := r.leaveTargets(go_); err != nil {
 		return err
 	}
+	hostsBase := r.hstBase()
+	if len(serverZones) > 0 {
+		if err := r.disconnectAllServerPens(serverZones, o); err != nil {
+			return err
+		}
+	}
 	r.ui.Step("Removing Hogman's settings from this computer")
 	cfgBase := r.cfgBase()
 	shBase := r.shBase()
 	nativehost.Remove(cfgBase)
-	for _, dir := range []string{cfgBase, shBase} {
+	if hostsBase != "" {
+		r.removeHostd(hostsBase)
+	}
+	dirs := []string{cfgBase, shBase}
+	if hostsBase != "" {
+		dirs = append(dirs, hostsBase)
+	}
+	for _, dir := range dirs {
 		if err := os.RemoveAll(dir); err != nil {
 			if runtime.GOOS == "windows" {
 				r.ui.Note("could not remove %s (close any open browser or Explorer windows using it, then delete it): %v", dir, err)

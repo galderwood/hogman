@@ -121,6 +121,7 @@ func RunWithOptions(dir string, opts RunOptions) error {
 	a.Dir = dir
 	a.ConfigBase = filepath.Dir(dir)
 	a.SharesBase = state.SharesBase()
+	a.HostsBase = state.HostsBase()
 	a.StatusToken = statusTok
 	a.PenLock = penLockMgr
 	a.PenLockMgr = penLockMgr

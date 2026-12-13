@@ -53,7 +53,7 @@ func Run(args []string, o Options, u *ui.UI) error {
 	}
 
 	configBase := state.ConfigBase()
-	plan, err := ResolvePlan(args, o.Pen, configBase, state.SharesBase())
+	plan, err := ResolvePlanWithHosts(args, o.Pen, configBase, state.SharesBase(), state.HostsBase())
 	if err != nil {
 		return err
 	}
@@ -106,7 +106,7 @@ func Run(args []string, o Options, u *ui.UI) error {
 
 func probePlanWithSpinner(plan *Plan, o Options, u *ui.UI) map[string]penapi.PenStatus {
 	var probeSpin *ui.Spinner
-	if len(plan.Pens) > 0 || len(plan.Shares) > 0 {
+	if len(plan.Pens) > 0 || len(plan.Shares) > 0 || len(plan.HostPens) > 0 {
 		probeSpin = u.Spin("Checking installed pens")
 	}
 	statuses := ProbePlanStatuses(plan, o, o.ProbeStatus)
@@ -126,6 +126,18 @@ func reportUpToDate(plan *Plan, statuses map[string]penapi.PenStatus, configBase
 			continue
 		}
 		u.Note("%s: stopped — run '%s start %s' to start it", p.Zone, o.binaryName(), p.Zone)
+	}
+	if len(plan.HostPens) > 0 && plan.HostsBase != "" && !HostdRunning(plan.HostsBase) {
+		hasActiveHostPen := false
+		for i := range plan.HostPens {
+			if stVal, ok := statuses[plan.HostPens[i].Zone]; !ok || stVal.Kind == penapi.PenStatusActive {
+				hasActiveHostPen = true
+				break
+			}
+		}
+		if hasActiveHostPen {
+			u.Note("host daemon: stopped — run '%s start' to start it", o.binaryName())
+		}
 	}
 	if !o.DryRun {
 		WarnMissingSystemProxyServices(state.LoadInstalledPenConfigs(configBase), u)
@@ -222,7 +234,7 @@ func assessUpdateState(plan *Plan, configBase, selfPath, wantHex string) updateA
 	canonicalBin := state.CanonicalBinaryPath(configBase)
 	nhBin := nativehost.BinaryPath(configBase)
 
-	canonicalNeeded := len(plan.Pens) > 0 || len(plan.Shares) > 0
+	canonicalNeeded := len(plan.Pens) > 0 || len(plan.Shares) > 0 || len(plan.HostPens) > 0
 	if _, err := os.Stat(canonicalBin); err == nil {
 		canonicalNeeded = true
 	}
@@ -296,6 +308,11 @@ func assessUpdateState(plan *Plan, configBase, selfPath, wantHex string) updateA
 			st.anyInterrupted = true
 		}
 	}
+	if len(plan.HostPens) > 0 && plan.HostsBase != "" {
+		if interrupted, _ := state.ReadUpdatingMarker(plan.HostsBase); interrupted {
+			st.anyInterrupted = true
+		}
+	}
 	return st
 }
 
@@ -357,6 +374,32 @@ func printDryRun(plan *Plan, st *updateAssessment, statuses map[string]penapi.Pe
 			u.Note("consolidate %s -> %s", legacy, st.canonicalBin)
 		}
 	}
+	activeHostPen := false
+	for i := range plan.HostPens {
+		h := &plan.HostPens[i]
+		if penSt, ok := statuses[h.Zone]; ok {
+			switch penSt.Kind {
+			case penapi.PenStatusDeleted:
+				if !reportedZones[h.Zone] {
+					reportedZones[h.Zone] = true
+					u.Note("%s", formatDeletedStatusLine(h.Zone, penSt))
+					u.Note("To remove it from this computer, run: %s leave %s", o.binaryName(), h.Zone)
+				}
+				continue
+			case penapi.PenStatusSleeping:
+				if !reportedZones[h.Zone] {
+					reportedZones[h.Zone] = true
+					u.Note("%s", formatSleepingStatusLine(h.Zone))
+				}
+				continue
+			}
+		}
+		activeHostPen = true
+	}
+	if activeHostPen && plan.HostsBase != "" && (st.selfNeedsUpdate || st.canonicalNeedsUpdate || st.anyInterrupted) &&
+		(HostdRunning(plan.HostsBase) || platform.HostdServiceConfigured()) {
+		u.Note("restart host daemon onto %s", st.canonicalBin)
+	}
 	if st.hasOldBinCanonical {
 		u.Note("consolidate %s -> %s", st.oldBinCanonical, st.canonicalBin)
 	}
@@ -375,7 +418,7 @@ func checkSharedBinaryDowngrade(plan *Plan, st *updateAssessment, configBase, se
 	}
 
 	if !plan.FromRelease {
-		if otherPens := PensOutsidePlan(configBase, plan.Pens); len(otherPens) > 0 {
+		if otherPens := PensAndHostsOutsidePlan(configBase, plan.HostsBase, plan.Pens, plan.HostPens); len(otherPens) > 0 {
 			curVer := QueryBinaryVersion(st.canonicalBin)
 			if curVer == "" {
 				return clierr.Errorf("refusing to replace shared binary %s from %s while other pens (%s) share it: could not verify the existing binary version.\n"+
@@ -538,6 +581,14 @@ func migrateTargets(plan *Plan, st *updateAssessment, statuses map[string]penapi
 			}
 		}
 	}
+	for i := range plan.HostPens {
+		h := &plan.HostPens[i]
+		if h.Cfg != nil && h.Cfg.LoginServer != "" {
+			if stVal, ok := statuses[h.Zone]; ok {
+				byLogin[h.Cfg.LoginServer] = stVal
+			}
+		}
+	}
 	fallbackProbe := o.probeStatusFn()
 	ops.ProbeStatus = func(loginServer, controlCA string, opts Options) penapi.PenStatus {
 		if cached, ok := byLogin[loginServer]; ok {
@@ -548,24 +599,33 @@ func migrateTargets(plan *Plan, st *updateAssessment, statuses map[string]penapi
 	shareOps := DefaultShareOps(u)
 	forceAll := st.selfNeedsUpdate || st.canonicalNeedsUpdate || st.hasOldBinCanonical
 	failedZones, failedShares := MigrateAll(plan, serviceBin, selfPath, st.legacyCopyIn, forceAll, o, ops, shareOps, u)
-	if st.hasOldBinCanonical && len(failedZones) == 0 && len(failedShares) == 0 {
+	hostdOps := DefaultHostdOps(u)
+	hostdOps.ProbeStatus = ops.ProbeStatus
+	hostdErr := MigrateHostd(plan, serviceBin, forceAll, statuses, o, hostdOps, u)
+	if hostdErr != nil {
+		u.Note("✗ %v", hostdErr)
+	}
+	if st.hasOldBinCanonical && len(failedZones) == 0 && len(failedShares) == 0 && hostdErr == nil {
 		if err := os.Remove(st.oldBinCanonical); err == nil {
 			u.Note("consolidated %s -> %s", st.oldBinCanonical, st.canonicalBin)
 		}
 	}
 
-	if skipped := PensOutsidePlan(configBase, plan.Pens); len(skipped) > 0 {
+	if skipped := PensAndHostsOutsidePlan(configBase, plan.HostsBase, plan.Pens, plan.HostPens); len(skipped) > 0 {
 		u.Note("shared binary %s updated from %s; other pens (%s) will use it on next restart (run 'hogman update' to update and restart all pens from GitHub Releases)",
 			st.canonicalBin, plan.Host, strings.Join(skipped, ", "))
 	}
 
-	if len(failedZones) > 0 || len(failedShares) > 0 {
+	if len(failedZones) > 0 || len(failedShares) > 0 || hostdErr != nil {
 		var parts []string
 		if len(failedZones) > 0 {
 			parts = append(parts, fmt.Sprintf("pen(s): %s (if gone, run '%s leave --force <pen>')", strings.Join(failedZones, ", "), o.binaryName()))
 		}
 		if len(failedShares) > 0 {
 			parts = append(parts, fmt.Sprintf("share(s): %s", strings.Join(failedShares, ", ")))
+		}
+		if hostdErr != nil {
+			parts = append(parts, "host daemon")
 		}
 		return clierr.Errorf("updated binary (%s), but %s did not come back online", wantHex, strings.Join(parts, "; "))
 	}

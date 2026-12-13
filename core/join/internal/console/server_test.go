@@ -1348,3 +1348,136 @@ func TestOversizeOrCorruptPenLockAddrFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestOwnInternalPortsIncludesHostdIPCAddr(t *testing.T) {
+	t.Parallel()
+
+	t.Run("blocks hostd loopback TCP port and refuses sharing it", func(t *testing.T) {
+		t.Parallel()
+		backend := &fakeBackend{
+			status: hostd.DaemonStatus{
+				PrimaryPen: "alpha.pen.example.test",
+				Pens: []hostd.PenSummary{{
+					Zone:      "alpha.pen.example.test",
+					Primary:   true,
+					PenLocked: true,
+				}},
+			},
+		}
+		srv, _, hostsBase := newLocalTestServer(t, backend, nil, nil)
+		bearer, csrf := exchangeLocalSession(t, srv)
+
+		if err := os.WriteFile(filepath.Join(hostsBase, hostd.IPCAddrFilename), []byte("tcp:127.0.0.1:18234\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		ports, err := srv.ownInternalPorts()
+		if err != nil {
+			t.Fatalf("ownInternalPorts() err = %v, want nil", err)
+		}
+		if !ports[18234] {
+			t.Fatalf("ownInternalPorts() missing hostd loopback port 18234; got %v", ports)
+		}
+
+		// Attempting to share hostd's own loopback IPC port must be refused (403)
+		// across bare port, 127.0.0.1, 127.0.0.2, and *.localhost aliases.
+		for _, target := range []string{"18234", "http://127.0.0.1:18234", "http://127.0.0.2:18234", "http://x.localhost:18234"} {
+			req := httptest.NewRequest(http.MethodPost, "/api/shares", strings.NewReader(fmt.Sprintf(`{"zone":"alpha.pen.example.test","name":"ipc","target":%q}`, target)))
+			req.Host = srv.Addr()
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			req.Header.Set("Origin", "http://"+srv.Addr())
+			req.Header.Set("Authorization", "Bearer "+bearer)
+			req.Header.Set("X-Hogman-CSRF", csrf)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			assertStrictSecurityHeaders(t, rec.Header())
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("POST /api/shares targeting hostd IPC port (%s) = %d (%s), want 403", target, rec.Code, rec.Body.String())
+			}
+		}
+		if len(backend.addedShares) != 0 {
+			t.Fatalf("AddShare must not be invoked for hostd IPC port; got %+v", backend.addedShares)
+		}
+	})
+
+	t.Run("accepts unix socket hostd.addr and works when ConfigBase is empty", func(t *testing.T) {
+		t.Parallel()
+		hostsBase := t.TempDir()
+		if err := os.WriteFile(filepath.Join(hostsBase, hostd.IPCAddrFilename), []byte("unix:/tmp/hostd.sock\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		srv, err := NewServer(ServerOptions{
+			Backend:   &fakeBackend{},
+			HostsBase: hostsBase,
+			Mode:      ModeLocalLoopback,
+			Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		if _, err := srv.ownInternalPorts(); err != nil {
+			t.Fatalf("ownInternalPorts(unix hostd.addr) err = %v, want nil", err)
+		}
+
+		// Overwrite with TCP loopback endpoint while ConfigBase is still empty.
+		if err := os.WriteFile(filepath.Join(hostsBase, hostd.IPCAddrFilename), []byte("tcp:127.0.0.1:18999\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ports, err := srv.ownInternalPorts()
+		if err != nil {
+			t.Fatalf("ownInternalPorts(tcp hostd.addr, empty ConfigBase) err = %v, want nil", err)
+		}
+		if !ports[18999] {
+			t.Fatalf("ownInternalPorts() missing port 18999 when ConfigBase empty; got %v", ports)
+		}
+	})
+
+	t.Run("corrupt or non-loopback hostd.addr fails closed", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			content string
+		}{
+			{"corrupt", "not-an-endpoint\n"},
+			{"empty", "   \n"},
+			{"non-loopback", "tcp:192.0.2.10:18234\n"},
+			{"oversize", "tcp:127.0.0.1:18234" + strings.Repeat(" ", maxIPCAddrFileBytes)},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				backend := &fakeBackend{
+					status: hostd.DaemonStatus{
+						PrimaryPen: "alpha.pen.example.test",
+						Pens: []hostd.PenSummary{{
+							Zone:      "alpha.pen.example.test",
+							Primary:   true,
+							PenLocked: true,
+						}},
+					},
+				}
+				srv, _, hostsBase := newLocalTestServer(t, backend, nil, nil)
+				bearer, csrf := exchangeLocalSession(t, srv)
+				if err := os.WriteFile(filepath.Join(hostsBase, hostd.IPCAddrFilename), []byte(tc.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := srv.ownInternalPorts(); err == nil {
+					t.Fatalf("ownInternalPorts() succeeded for %s hostd.addr, want fail-closed error", tc.name)
+				}
+
+				req := httptest.NewRequest(http.MethodPost, "/api/shares", strings.NewReader(`{"zone":"alpha.pen.example.test","name":"app","target":"8123"}`))
+				req.Host = srv.Addr()
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Sec-Fetch-Site", "same-origin")
+				req.Header.Set("Origin", "http://"+srv.Addr())
+				req.Header.Set("Authorization", "Bearer "+bearer)
+				req.Header.Set("X-Hogman-CSRF", csrf)
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, req)
+				if rec.Code != http.StatusServiceUnavailable {
+					t.Fatalf("POST /api/shares with %s hostd.addr = %d, want 503", tc.name, rec.Code)
+				}
+			})
+		}
+	})
+}

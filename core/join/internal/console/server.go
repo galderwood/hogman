@@ -816,16 +816,24 @@ func (s *Server) ownInternalPorts() (map[int]bool, error) {
 	if p > 0 {
 		blocked[p] = true
 	}
-	cfgBase := strings.TrimSpace(s.opts.ConfigBase)
-	if cfgBase == "" {
-		return blocked, nil
-	}
-
 	var firstErr error
 	recordErr := func(err error) {
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+
+	if hostsBase := strings.TrimSpace(s.opts.HostsBase); hostsBase != "" {
+		if portNum, err := readLoopbackAddrFile(filepath.Join(filepath.Clean(hostsBase), hostd.IPCAddrFilename), true); err != nil {
+			recordErr(err)
+		} else if portNum > 0 {
+			blocked[portNum] = true
+		}
+	}
+
+	cfgBase := strings.TrimSpace(s.opts.ConfigBase)
+	if cfgBase == "" {
+		return blocked, firstErr
 	}
 
 	checkedDirs := make(map[string]bool)
@@ -878,10 +886,11 @@ func (s *Server) ownInternalPorts() (map[int]bool, error) {
 	return blocked, firstErr
 }
 
-// readLoopbackAddrFile reads a Hogman internal endpoint file (penlock.addr or
-// proxy.addr) without silent truncation: returns (0, nil) if the file does not
-// exist, or a non-nil error if the file is a symlink/non-regular, unreadable,
-// exceeds maxIPCAddrFileBytes, or contains an unparseable/non-loopback endpoint.
+// readLoopbackAddrFile reads a Hogman internal endpoint file (penlock.addr,
+// proxy.addr, or hostd.addr) without silent truncation: returns (0, nil) if the
+// file does not exist, or a non-nil error if the file is a symlink/non-regular,
+// unreadable, exceeds maxIPCAddrFileBytes, or contains an unparseable/non-loopback
+// endpoint.
 func readLoopbackAddrFile(path string, allowUnix bool) (int, error) {
 	fi, err := os.Lstat(path)
 	if err != nil {

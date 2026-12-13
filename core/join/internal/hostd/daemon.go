@@ -178,37 +178,40 @@ type ConnectRequest struct {
 // PenSummary describes a connected pen's current status, console state, SAS
 // fingerprints, and active shares.
 type PenSummary struct {
-	Zone           string
-	Primary        bool
-	PenLocked      bool
-	OwnerMemberUID string
-	ConsoleFQDN    string
-	ConsoleEnabled bool
-	NodePubKeyHex  string
-	DeviceSAS      string
-	ConsoleSiteSAS string
-	Shares         []ShareSpec
+	Zone                 string                `json:"zone"`
+	Running              bool                  `json:"running"`
+	Primary              bool                  `json:"primary"`
+	PenLocked            bool                  `json:"pen_locked"`
+	OwnerMemberUID       string                `json:"owner_member_uid,omitempty"`
+	ConsoleFQDN          string                `json:"console_fqdn,omitempty"`
+	ConsoleEnabled       bool                  `json:"console_enabled"`
+	NodePubKeyHex        string                `json:"node_pubkey_hex,omitempty"`
+	DeviceSAS            string                `json:"device_sas,omitempty"`
+	ConsoleSiteSAS       string                `json:"console_site_sas,omitempty"`
+	Shares               []ShareSpec           `json:"shares,omitempty"`
+	PendingSiteApprovals []PendingSiteApproval `json:"pending_site_approvals,omitempty"`
 }
 
 // PendingSiteApproval describes the out-of-band Pen Lock approval required for
 // a newly added share on a locked pen.
 type PendingSiteApproval struct {
-	FQDN          string
-	NodePubKeyHex string
-	SiteSAS       string
-	ApproveCmd    string
+	FQDN          string `json:"fqdn"`
+	NodePubKeyHex string `json:"node_pubkey_hex"`
+	SiteSAS       string `json:"site_sas,omitempty"`
+	ApproveCmd    string `json:"approve_cmd"`
 }
 
 // ShareAddResult is returned by Daemon.AddShare.
 type ShareAddResult struct {
-	Share               ShareSpec
-	PendingSiteApproval *PendingSiteApproval
+	Share               ShareSpec            `json:"share"`
+	PendingSiteApproval *PendingSiteApproval `json:"pending_site_approval,omitempty"`
 }
 
 // DaemonStatus is the point-in-time summary of all pens managed by Daemon.
 type DaemonStatus struct {
-	PrimaryPen string
-	Pens       []PenSummary
+	Running    bool         `json:"running"`
+	PrimaryPen string       `json:"primary_pen,omitempty"`
+	Pens       []PenSummary `json:"pens"`
 }
 
 type penRunner struct {
@@ -297,6 +300,7 @@ type Daemon struct {
 	state          *LifecycleState
 	configs        map[string]*PenConfig
 	runners        map[string]*penRunner
+	ipc            *ipcServer
 }
 
 // NewDaemon loads persisted hostd.json and per-pen pen.json files under
@@ -1671,15 +1675,23 @@ func (d *Daemon) StopShare(ctx context.Context, zone, fqdn string) error {
 	runner := d.runners[normZone]
 	d.mu.RUnlock()
 
+	// Accept either a full FQDN or a bare single-label share name under normZone.
+	// Resolving bare labels before LifecycleState.StopShare preserves the console
+	// route self-lockout guard even when the console's short label is passed.
+	targetFQDN := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), ".")
+	if targetFQDN != "" && !strings.Contains(targetFQDN, ".") {
+		targetFQDN = targetFQDN + "." + normZone
+	}
+
 	// Enforce LifecycleState.StopShare FIRST (self-lockout guard on ConsoleFQDN).
-	if err := nextState.StopShare(normZone, fqdn); err != nil {
+	if err := nextState.StopShare(normZone, targetFQDN); err != nil {
 		return err
 	}
 	if err := nextState.CheckInvariants(); err != nil {
 		return err
 	}
 
-	normFQDN := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), ".")
+	normFQDN := targetFQDN
 	shareName := strings.TrimSuffix(normFQDN, "."+normZone)
 	if penState != nil {
 		if existing, ok := penState.Shares[normFQDN]; ok && strings.TrimSpace(existing.Name) != "" {
@@ -1740,6 +1752,7 @@ func (d *Daemon) Status() DaemonStatus {
 		return DaemonStatus{}
 	}
 	d.mu.RLock()
+	running := d.started && !d.closed
 	primaryPen := d.state.PrimaryPen
 	zones := make([]string, 0, len(d.state.Pens))
 	snaps := make(map[string]*PenState, len(d.state.Pens))
@@ -1759,13 +1772,14 @@ func (d *Daemon) Status() DaemonStatus {
 		}
 	}
 	return DaemonStatus{
+		Running:    running,
 		PrimaryPen: primaryPen,
 		Pens:       pens,
 	}
 }
 
-// Close shuts down all active penRunners, HTTPS listeners, cert managers,
-// share transports, and mesh runtimes idempotently.
+// Close shuts down the local control IPC server, all active penRunners, HTTPS
+// listeners, cert managers, share transports, and mesh runtimes idempotently.
 func (d *Daemon) Close() error {
 	if d == nil {
 		return nil
@@ -1777,16 +1791,32 @@ func (d *Daemon) Close() error {
 	}
 	d.closed = true
 	cancel := d.lifeCancel
+	ipc := d.ipc
+	d.ipc = nil
 	d.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
 
+	var errs []error
+	// Shut down the local IPC listener and remove hostd.addr/hostd.token/hostd.sock
+	// BEFORE acquiring opMu so in-flight IPC requests drain without deadlocking,
+	// while retaining hostd.lock until all penRunners have closed.
+	if ipc != nil {
+		if err := ipc.closeServer(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	d.opMu.Lock()
 	defer d.opMu.Unlock()
 
 	d.mu.Lock()
+	if d.ipc != nil && ipc == nil {
+		ipc = d.ipc
+		d.ipc = nil
+	}
 	runners := make([]*penRunner, 0, len(d.runners))
 	for z, r := range d.runners {
 		runners = append(runners, r)
@@ -1794,11 +1824,19 @@ func (d *Daemon) Close() error {
 	}
 	d.mu.Unlock()
 
-	var errs []error
+	if ipc != nil {
+		if err := ipc.closeServer(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	for _, r := range runners {
 		if err := r.close(); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if ipc != nil {
+		ipc.releaseLock()
 	}
 	return errors.Join(errs...)
 }
@@ -1815,6 +1853,7 @@ func (d *Daemon) buildPenSummary(ps *PenState, runner *penRunner) *PenSummary {
 
 	sum := &PenSummary{
 		Zone:           ps.Zone,
+		Running:        runner != nil,
 		Primary:        ps.Primary,
 		PenLocked:      ps.PenLocked,
 		OwnerMemberUID: ps.OwnerMemberUID,
@@ -1835,6 +1874,11 @@ func (d *Daemon) buildPenSummary(ps *PenState, runner *penRunner) *PenSummary {
 	verifier := runner.runtime.PenLockVerifier()
 	if verifier == nil || !verifier.IsLocked() {
 		return sum
+	}
+	for _, sh := range shares {
+		if pending := d.checkPendingSiteApproval(ps.Zone, sh.FQDN, runner.runtime); pending != nil {
+			sum.PendingSiteApprovals = append(sum.PendingSiteApprovals, *pending)
+		}
 	}
 	stateID, err := verifier.TKAStateID()
 	if err != nil || stateID == ([penlock.StateIDSize]byte{}) {

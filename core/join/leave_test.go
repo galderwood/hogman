@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/platform"
 	"github.com/galderwood/hogman/core/join/internal/state"
@@ -625,5 +627,128 @@ func TestLeftoverHogmanBinariesListsHomeCopies(t *testing.T) {
 	gotSame := leftoverHogmanBinaries(homeCopy, home)
 	if len(gotSame) != 2 {
 		t.Fatalf("leftoverHogmanBinaries(same) = %v, want 2 distinct binaries", gotSame)
+	}
+}
+
+func seedLeaveServerPen(t *testing.T, hostsDir, zone string) {
+	t.Helper()
+	if err := hostd.SavePenConfig(hostsDir, &hostd.PenConfig{
+		Version:     hostd.PenConfigVersion,
+		Zone:        zone,
+		LoginServer: "https://" + zone,
+	}); err != nil {
+		t.Fatalf("SavePenConfig(%s): %v", zone, err)
+	}
+}
+
+func TestLeaveAllDisconnectsServerPensAndRemovesHostd(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, "hogman")
+	shDir := filepath.Join(home, "hogman-shares")
+	hostsDir := filepath.Join(home, "hogman-hosts")
+	seedLeaveServerPen(t, hostsDir, "alpha.pens.example.test")
+	seedLeaveServerPen(t, hostsDir, "beta.pens.example.test")
+
+	var (
+		disconnected []string
+		removedBase  string
+		asked        int
+		answer       bool
+	)
+	r := &leaveRunner{
+		ui: &ui.UI{
+			IsTerminalFn: func() bool { return true },
+			ConfirmFn:    func(string) bool { asked++; return answer },
+		},
+		configBase: func() string { return cfgDir },
+		sharesBase: func() string { return shDir },
+		hostsBase:  func() string { return hostsDir },
+		disconnectHostPen: func(_ context.Context, base, zone string, o options) error {
+			if base != hostsDir {
+				t.Errorf("disconnectHostPen base = %q, want %q", base, hostsDir)
+			}
+			if !o.yes {
+				t.Errorf("disconnectHostPen(%s) expected yes=true after leave-all confirmation", zone)
+			}
+			disconnected = append(disconnected, zone)
+			return os.RemoveAll(filepath.Join(base, zone))
+		},
+		removeHostdService: func(base string) { removedBase = base },
+		onTailscaleApp:     func(string) bool { return false },
+	}
+
+	// Declining prompt must leave server pens and hostd service untouched.
+	answer = false
+	if err := r.leaveAllCmd(nil, options{}); err == nil {
+		t.Fatal("declined leave-all should report nothing changed")
+	}
+	if asked != 1 || len(disconnected) != 0 || removedBase != "" {
+		t.Fatalf("declined: asked=%d disconnected=%v removedBase=%q", asked, disconnected, removedBase)
+	}
+
+	// Accepting prompt disconnects all server pens and removes hostd service.
+	answer = true
+	if err := r.leaveAllCmd(nil, options{}); err != nil {
+		t.Fatalf("leaveAllCmd: %v", err)
+	}
+	if strings.Join(disconnected, ",") != "alpha.pens.example.test,beta.pens.example.test" {
+		t.Fatalf("disconnected = %v, want [alpha.pens.example.test beta.pens.example.test]", disconnected)
+	}
+	if removedBase != hostsDir {
+		t.Fatalf("removeHostdService called with %q, want %q", removedBase, hostsDir)
+	}
+}
+
+func TestUninstallDisconnectsServerPensAndRemovesHostsBase(t *testing.T) {
+	t.Parallel()
+
+	f := newLeaveFixture(t)
+	hostsDir := filepath.Join(f.home, "hogman-hosts")
+	seedLeaveServerPen(t, hostsDir, "srv.pens.example.test")
+
+	var (
+		disconnected []string
+		removedCalls []string
+	)
+	f.r.hostsBase = func() string { return hostsDir }
+	f.r.disconnectHostPen = func(_ context.Context, base, zone string, o options) error {
+		if !o.yes {
+			t.Errorf("uninstall disconnectHostPen(%s) expected yes=true", zone)
+		}
+		disconnected = append(disconnected, zone)
+		return os.RemoveAll(filepath.Join(base, zone))
+	}
+	f.r.removeHostdService = func(base string) { removedCalls = append(removedCalls, base) }
+
+	// When an owned personal pen blocks uninstall, server pens and hogman-hosts must remain untouched.
+	f.answer = true
+	if err := f.r.uninstallCmd(nil, options{}); err == nil {
+		t.Fatal("uninstall should refuse while sole-owner personal pen stays")
+	}
+	if len(disconnected) != 0 || len(removedCalls) != 0 {
+		t.Fatalf("blocked uninstall touched hostd: disconnected=%v removed=%v", disconnected, removedCalls)
+	}
+	if _, err := os.Stat(hostsDir); err != nil {
+		t.Fatalf("blocked uninstall removed hostsDir: %v", err)
+	}
+
+	// Once personal pens can be left, uninstall disconnects server pens, removes hostd service, and deletes hogman-hosts.
+	delete(f.owners, "own.pens.example.network")
+	if err := f.r.uninstallCmd(nil, options{}); err != nil {
+		t.Fatalf("uninstallCmd: %v", err)
+	}
+	if strings.Join(disconnected, ",") != "srv.pens.example.test" {
+		t.Fatalf("disconnected = %v, want [srv.pens.example.test]", disconnected)
+	}
+	if len(removedCalls) == 0 || removedCalls[0] != hostsDir {
+		t.Fatalf("removeHostdService calls = %v, want %q", removedCalls, hostsDir)
+	}
+	if _, err := os.Stat(hostsDir); !os.IsNotExist(err) {
+		t.Fatalf("expected hostsDir %s to be removed, stat err=%v", hostsDir, err)
+	}
+	if f.settingsExist() {
+		t.Fatal("expected cfgDir to be removed")
 	}
 }

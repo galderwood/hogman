@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
+	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/nativehost"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
@@ -53,6 +55,10 @@ func runDoctor(configBase, sharesDir, exePath string) doctorReport {
 }
 
 func runDoctorWithProbe(configBase, sharesDir, exePath string, probe func(*state.AgentConfig) penapi.PenStatus) doctorReport {
+	return runDoctorWithHosts(configBase, sharesDir, "", exePath, probe)
+}
+
+func runDoctorWithHosts(configBase, sharesDir, hostsDir, exePath string, probe func(*state.AgentConfig) penapi.PenStatus) doctorReport {
 	rep := doctorReport{
 		Version:  version,
 		Platform: runtime.GOOS + "/" + runtime.GOARCH,
@@ -81,6 +87,7 @@ func runDoctorWithProbe(configBase, sharesDir, exePath string, probe func(*state
 	}
 	rep.addAll(doctorCheckPens(configBase, pens, cfgByZone, probe)...)
 	rep.addAll(doctorCheckShares(sharesDir)...)
+	rep.addAll(doctorCheckHostd(hostsDir)...)
 
 	sys := platform.DetectSystemProxyState(configs)
 	rep.add(doctorCheckSystemProxy(sys, configs))
@@ -315,6 +322,101 @@ func doctorCheckShares(sharesDir string) []doctorCheck {
 	return checks
 }
 
+func hostdLivePID(hostsDir string) int {
+	if strings.TrimSpace(hostsDir) == "" {
+		return 0
+	}
+	pid, _ := platform.ReadLiveHogmanPID(filepath.Join(hostsDir, "hostd.pid"))
+	return pid
+}
+
+func doctorCheckHostd(hostsDir string) []doctorCheck {
+	return doctorCheckHostdWith(hostsDir, hostdLivePID, platform.HostdServiceConfigured)
+}
+
+func doctorCheckHostdWith(hostsDir string, livePID func(string) int, svcConfigured func() bool) []doctorCheck {
+	if strings.TrimSpace(hostsDir) == "" {
+		return nil
+	}
+	if _, err := os.Lstat(hostsDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return []doctorCheck{{
+			Name:   "hostd",
+			Status: "fail",
+			Detail: fmt.Sprintf("cannot inspect %s: %v", hostsDir, err),
+		}}
+	}
+
+	_, pens, err := hostd.LoadAllLifecycle(hostsDir)
+	if err != nil {
+		return []doctorCheck{{
+			Name:   "hostd",
+			Status: "fail",
+			Detail: fmt.Sprintf("unreadable or invalid server state in %s: %v", hostsDir, err),
+			Fix:    "inspect or repair server state under " + hostsDir,
+		}}
+	}
+
+	pid := 0
+	if livePID != nil {
+		pid = livePID(hostsDir)
+	}
+	running := pid > 0
+	configured := svcConfigured != nil && svcConfigured()
+
+	if len(pens) == 0 {
+		if !running && !configured {
+			return nil
+		}
+		if running {
+			return []doctorCheck{{
+				Name:   "hostd",
+				Status: "warn",
+				Detail: fmt.Sprintf("running (pid %d) with no connected server pens", pid),
+			}}
+		}
+		return []doctorCheck{{
+			Name:   "hostd",
+			Status: "warn",
+			Detail: "login service configured with no connected server pens",
+		}}
+	}
+
+	shareCount := 0
+	for _, p := range pens {
+		if p != nil {
+			shareCount += len(p.Shares)
+		}
+	}
+
+	if running {
+		svcState := "no login service"
+		if configured {
+			svcState = "service configured"
+		}
+		return []doctorCheck{{
+			Name:   "hostd",
+			Status: "ok",
+			Detail: fmt.Sprintf("running (pid %d; %s; %d server pen(s), %d share(s))", pid, svcState, len(pens), shareCount),
+		}}
+	}
+
+	reason := "stopped (not running and no login service registered)"
+	if interrupted, _ := state.ReadUpdatingMarker(hostsDir); interrupted {
+		reason = "stopped (interrupted update left host daemon stopped)"
+	} else if configured {
+		reason = "stopped (login service configured, process not running)"
+	}
+	return []doctorCheck{{
+		Name:   "hostd",
+		Status: "fail",
+		Detail: fmt.Sprintf("%s; %d server pen(s), %d share(s) configured", reason, len(pens), shareCount),
+		Fix:    cliBinaryName() + " start",
+	}}
+}
+
 func doctorCheckSystemProxy(sys platform.SystemProxyState, configs []*state.AgentConfig) doctorCheck {
 	switch {
 	case sys.StalePAC != "":
@@ -394,7 +496,7 @@ func doctorCmd(o options, u *ui.UI) error {
 	if !o.jsonOut {
 		sp = u.Spin("Running diagnostics")
 	}
-	rep := runDoctorWithProbe(state.ConfigBase(), state.SharesBase(), exePath, func(cfg *state.AgentConfig) penapi.PenStatus {
+	rep := runDoctorWithHosts(state.ConfigBase(), state.SharesBase(), state.HostsBase(), exePath, func(cfg *state.AgentConfig) penapi.PenStatus {
 		return penapi.ProbePenStatus(cfg.LoginServer, o.controlCA, cfg.ControlCA, 3*time.Second)
 	})
 	sp.Stop()

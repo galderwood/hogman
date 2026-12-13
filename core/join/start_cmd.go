@@ -17,15 +17,20 @@ import (
 // `hogman restart [pen]` so unit tests can inject fakes locally and run in
 // parallel without touching OS service managers or the network.
 type startRunner struct {
-	ui           *ui.UI
-	configBase   func() string
-	canonicalBin func(configBase string) (string, error)
-	probeStatus  func(loginServer, caFile, caPEM string) penapi.PenStatus
-	isRunning    func(dir string, c *state.AgentConfig) bool
-	hasService   func(zone string) bool
-	stopPreserve func(dir string, c *state.AgentConfig)
-	startAndWait func(p *updater.PenTarget, binPath string, hadService bool, o updater.Options) error
-	startNoWait  func(p *updater.PenTarget, binPath string, hadService bool, o updater.Options) error
+	ui                *ui.UI
+	configBase        func() string
+	hostsBase         func() string
+	canonicalBin      func(configBase string) (string, error)
+	probeStatus       func(loginServer, caFile, caPEM string) penapi.PenStatus
+	isRunning         func(dir string, c *state.AgentConfig) bool
+	hasService        func(zone string) bool
+	stopPreserve      func(dir string, c *state.AgentConfig)
+	startAndWait      func(p *updater.PenTarget, binPath string, hadService bool, o updater.Options) error
+	startNoWait       func(p *updater.PenTarget, binPath string, hadService bool, o updater.Options) error
+	isHostdRunning    func(hostsBase string) bool
+	hasHostdService   func() bool
+	stopHostdService  func(hostsBase string)
+	startHostdService func(binPath, hostsBase string, noService bool, note func(string, ...any)) (bool, int, error)
 }
 
 func defaultStartRunner(u *ui.UI) *startRunner {
@@ -35,6 +40,7 @@ func defaultStartRunner(u *ui.UI) *startRunner {
 	return &startRunner{
 		ui:         u,
 		configBase: state.ConfigBase,
+		hostsBase:  state.HostsBase,
 		canonicalBin: func(configBase string) (string, error) {
 			if b, err := updater.EnsureCanonicalBinary(configBase, version, u.Note); err == nil && b != "" {
 				return b, nil
@@ -53,6 +59,10 @@ func defaultStartRunner(u *ui.UI) *startRunner {
 		startNoWait: func(p *updater.PenTarget, binPath string, hadService bool, o updater.Options) error {
 			return platform.StartExistingBinary(binPath, p.Dir, p.Cfg, o.NoService || !hadService, u.Note)
 		},
+		isHostdRunning:    updater.HostdRunning,
+		hasHostdService:   platform.HostdServiceConfigured,
+		stopHostdService:  platform.StopHostdService,
+		startHostdService: platform.StartHostdServiceWithBinary,
 	}
 }
 
@@ -61,6 +71,16 @@ func (r *startRunner) cfgBase() string {
 		return r.configBase()
 	}
 	return state.ConfigBase()
+}
+
+func (r *startRunner) hstBase() string {
+	if r.hostsBase != nil {
+		return r.hostsBase()
+	}
+	if r.configBase != nil {
+		return ""
+	}
+	return state.HostsBase()
 }
 
 func (r *startRunner) run(args []string, o options, restart bool) error {
@@ -72,24 +92,40 @@ func (r *startRunner) run(args []string, o options, restart bool) error {
 		return usageErrorf("usage: %s %s [pen]", cliBinaryName(), verb)
 	}
 	cfgBase := r.cfgBase()
+	hostsDir := r.hstBase()
 	allPens := updater.LoadPenTargets(cfgBase)
-	if len(allPens) == 0 {
+	allHostPens := updater.LoadHostTargets(hostsDir)
+	if len(allPens) == 0 && len(allHostPens) == 0 {
 		r.ui.Say("No pens installed on this computer.")
 		return nil
 	}
 
 	targets := allPens
+	hostTargets := allHostPens
 	explicit := len(args) == 1 && strings.TrimSpace(args[0]) != ""
 	if explicit {
 		key := updater.NormalizePenKey(args[0])
 		matched := updater.MatchPenTargets(allPens, key)
-		if len(matched) == 0 {
-			return errorf("this computer isn't in a pen called %s (pens here: %s)", key, updater.ZoneList(allPens))
+		matchedHosts := updater.MatchHostTargets(allHostPens, key)
+		if len(matched) == 0 && len(matchedHosts) == 0 {
+			allLabels := updater.ZoneList(allPens)
+			if len(allHostPens) > 0 {
+				if allLabels == "none" {
+					allLabels = updater.HostZoneList(allHostPens) + " (server)"
+				} else {
+					allLabels += "; servers: " + updater.HostZoneList(allHostPens)
+				}
+			}
+			return errorf("this computer isn't in a pen called %s (pens here: %s)", key, allLabels)
 		}
 		if len(matched) > 1 {
 			return errorf("%s matches more than one pen here (%s); give the full name", key, updater.ZoneList(matched))
 		}
+		if len(matchedHosts) > 1 {
+			return errorf("%s matches more than one server pen here (%s); give the full name", key, updater.HostZoneList(matchedHosts))
+		}
 		targets = matched
+		hostTargets = matchedHosts
 	}
 
 	binPath, err := r.canonicalBin(cfgBase)
@@ -171,8 +207,79 @@ func (r *startRunner) run(args []string, o options, restart bool) error {
 		}
 	}
 
+	if len(hostTargets) > 0 && hostsDir != "" {
+		if errMsg := r.startOrRestartHostd(hostsDir, hostTargets, binPath, o, explicit, restart); errMsg != "" {
+			failed = append(failed, errMsg)
+		}
+	}
+
 	if len(failed) > 0 {
 		return errorf("could not %s %s", verb, strings.Join(failed, ", "))
 	}
 	return nil
+}
+
+func (r *startRunner) startOrRestartHostd(hostsDir string, hostTargets []updater.HostTarget, binPath string, o options, explicit, restart bool) string {
+	running := r.isHostdRunning != nil && r.isHostdRunning(hostsDir)
+	if !restart && running {
+		if explicit && len(hostTargets) == 1 {
+			r.ui.Say("✓ %s server (host daemon) is already running.", hostTargets[0].Zone)
+		} else {
+			r.ui.Say("✓ Host daemon is already running (%d server pen(s)).", len(hostTargets))
+		}
+		return ""
+	}
+
+	activeOrUnknown := 0
+	var explicitSkipReason string
+	for i := range hostTargets {
+		ht := &hostTargets[i]
+		var st penapi.PenStatus
+		probed := false
+		if r.probeStatus != nil && ht.Cfg != nil && strings.TrimSpace(ht.Cfg.LoginServer) != "" {
+			st = r.probeStatus(ht.Cfg.LoginServer, o.controlCA, ht.Cfg.ControlCA)
+			probed = true
+		}
+		if probed && st.Kind == penapi.PenStatusDeleted {
+			r.ui.Note("%s (server): skipped — this pen was deleted (run '%s leave --server %s' to remove it from this computer)", ht.Zone, cliBinaryName(), ht.Zone)
+			if explicit {
+				explicitSkipReason = fmt.Sprintf("%s (deleted — run '%s leave --server %s')", ht.Zone, cliBinaryName(), ht.Zone)
+			}
+			continue
+		}
+		if probed && st.Kind == penapi.PenStatusSleeping {
+			r.ui.Note("%s (server): skipped — this pen is asleep (an owner can wake or renew it)", ht.Zone)
+			if explicit {
+				explicitSkipReason = fmt.Sprintf("%s (asleep)", ht.Zone)
+			}
+			continue
+		}
+		activeOrUnknown++
+	}
+	if activeOrUnknown == 0 {
+		return explicitSkipReason
+	}
+
+	hadService := !o.noService && r.hasHostdService != nil && r.hasHostdService()
+	if restart && r.stopHostdService != nil && (running || (r.hasHostdService != nil && r.hasHostdService())) {
+		r.stopHostdService(hostsDir)
+	}
+	if restart {
+		r.ui.Step("Restarting host daemon")
+	} else {
+		r.ui.Step("Starting host daemon")
+	}
+	if r.startHostdService != nil {
+		if _, _, err := r.startHostdService(binPath, hostsDir, o.noService || !hadService, r.ui.Note); err != nil {
+			r.ui.Note("✗ host daemon: %v", err)
+			return "host daemon"
+		}
+	}
+	state.ClearUpdatingMarker(hostsDir)
+	if restart {
+		r.ui.Say("✓ Restarted host daemon.")
+	} else {
+		r.ui.Say("✓ Started host daemon.")
+	}
+	return ""
 }

@@ -36,6 +36,7 @@ type Agent struct {
 	Dir         string
 	ConfigBase  string
 	SharesBase  string
+	HostsBase   string
 	StatusToken string
 	BinSHA256   string
 	Node        *tsnet.Server

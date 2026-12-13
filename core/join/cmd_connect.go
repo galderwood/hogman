@@ -870,7 +870,24 @@ func (r *connectRunner) serveDaemonForeground(ctx context.Context, d connectDaem
 	return r.waitForegroundDaemon(ctx, hostsBase, d, consoleSrv)
 }
 
+type connectDaemonIPC interface {
+	StartIPC() error
+}
+
 func (r *connectRunner) waitForegroundDaemon(ctx context.Context, hostsBase string, d connectDaemon, consoleSrv consoleServer) error {
+	defer func() {
+		if consoleSrv != nil {
+			_ = consoleSrv.Close()
+		}
+		_ = d.Close()
+	}()
+
+	if ipc, ok := d.(connectDaemonIPC); ok {
+		if err := ipc.StartIPC(); err != nil {
+			return errorf("could not start host daemon local IPC: %v", err)
+		}
+	}
+
 	pidPath := ""
 	if strings.TrimSpace(hostsBase) != "" {
 		if err := os.MkdirAll(hostsBase, 0o700); err == nil {
@@ -879,12 +896,6 @@ func (r *connectRunner) waitForegroundDaemon(ctx context.Context, hostsBase stri
 			defer removeOwnPIDFile(pidPath)
 		}
 	}
-	defer func() {
-		if consoleSrv != nil {
-			_ = consoleSrv.Close()
-		}
-		_ = d.Close()
-	}()
 
 	waitFn := r.waitSignal
 	if waitFn == nil {

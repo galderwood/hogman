@@ -3309,20 +3309,34 @@ func (a *Agent) rpcPenLockSiteAttest(w http.ResponseWriter, r *http.Request) {
 	writePenLockRPCJSON(w, http.StatusOK, resp)
 }
 
-// isLocallyManagedShareNode verifies that (fqdn, nodePub) belongs to a locally
-// managed share under a.SharesBase for a.Cfg.Zone using os.OpenRoot for full
-// kernel-enforced symlink containment across every path component (<zone>,
-// <shareDir>, node/, share.json, tailscaled.state) and strictly requiring a
-// non-empty sc.Name matching fqdn (L1-remaining / M-1 / L-1).
+// isLocallyManagedShareNode verifies that (fqdn, nodePub) belongs either to a
+// legacy locally managed share under a.SharesBase or to a co-located hostd
+// server node under a.HostsBase (defaulting to state.HostsBase()) for
+// a.Cfg.Zone, using os.OpenRoot + Lstat checks for full kernel-enforced symlink
+// containment across every path component (L1-remaining / M-1 / L-1).
 func (a *Agent) isLocallyManagedShareNode(fqdn string, nodePub [penlock.PubKeySize]byte) bool {
-	if strings.TrimSpace(a.SharesBase) == "" || a.Cfg == nil || a.Cfg.Zone == "" || nodePub == ([penlock.PubKeySize]byte{}) {
+	if a.Cfg == nil || a.Cfg.Zone == "" || nodePub == ([penlock.PubKeySize]byte{}) {
 		return false
 	}
 	cleanZone, err := link.ValidatePenQuery(a.Cfg.Zone)
 	if err != nil {
 		return false
 	}
-	root, err := os.OpenRoot(a.SharesBase)
+	if strings.TrimSpace(a.SharesBase) != "" && isLocallyManagedLegacyShareNode(a.SharesBase, a.Cfg.Zone, cleanZone, fqdn, nodePub) {
+		return true
+	}
+	hostsBase := strings.TrimSpace(a.HostsBase)
+	if hostsBase == "" {
+		hostsBase = state.HostsBase()
+	}
+	if hostsBase != "" && isLocallyManagedHostNode(hostsBase, cleanZone, fqdn, nodePub) {
+		return true
+	}
+	return false
+}
+
+func isLocallyManagedLegacyShareNode(sharesBase, cfgZone, cleanZone, fqdn string, nodePub [penlock.PubKeySize]byte) bool {
+	root, err := os.OpenRoot(sharesBase)
 	if err != nil {
 		return false
 	}
@@ -3362,7 +3376,7 @@ func (a *Agent) isLocallyManagedShareNode(fqdn string, nodePub [penlock.PubKeySi
 		if err := json.Unmarshal(cfgRaw, &sc); err != nil {
 			continue
 		}
-		if sc.Zone != a.Cfg.Zone {
+		if sc.Zone != cfgZone {
 			continue
 		}
 		if strings.TrimSpace(sc.Name) == "" || !strings.EqualFold(sc.FQDN(), fqdn) {
@@ -3384,6 +3398,89 @@ func (a *Agent) isLocallyManagedShareNode(fqdn string, nodePub [penlock.PubKeySi
 		}
 	}
 	return false
+}
+
+// isLocallyManagedHostNode verifies that (fqdn, nodePub) matches a co-located
+// hostd server node at <hostsBase>/<cleanZone>/pen.json + node/tailscaled.state
+// while refusing bare/wildcard/wrong-zone FQDNs and any symlink component.
+func isLocallyManagedHostNode(hostsBase, cleanZone, fqdn string, nodePub [penlock.PubKeySize]byte) bool {
+	normFQDN, err := link.ValidatePenQuery(fqdn)
+	if err != nil || strings.Contains(normFQDN, "*") {
+		return false
+	}
+	suffix := "." + cleanZone
+	if !strings.HasSuffix(normFQDN, suffix) || len(normFQDN) <= len(suffix) {
+		return false
+	}
+
+	lfi, err := os.Lstat(hostsBase)
+	if err != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+		return false
+	}
+	root, err := os.OpenRoot(hostsBase)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+
+	checkNoSymlink := func(rel string, wantDir bool) bool {
+		fi, err := root.Lstat(rel)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+		if wantDir {
+			return fi.IsDir()
+		}
+		return fi.Mode().IsRegular()
+	}
+
+	penConfigRel := cleanZone + "/" + state.HostPenConfigFilename
+	nodeDirRel := cleanZone + "/node"
+	stateRel := nodeDirRel + "/tailscaled.state"
+	if !checkNoSymlink(cleanZone, true) ||
+		!checkNoSymlink(penConfigRel, false) ||
+		!checkNoSymlink(nodeDirRel, true) ||
+		!checkNoSymlink(stateRel, false) {
+		return false
+	}
+
+	const maxHostPenConfigReadBytes = 256 << 10
+	cf, err := root.Open(penConfigRel)
+	if err != nil {
+		return false
+	}
+	cfi, serr := cf.Stat()
+	if serr != nil || !cfi.Mode().IsRegular() {
+		_ = cf.Close()
+		return false
+	}
+	cfgRaw, rerr := io.ReadAll(io.LimitReader(cf, maxHostPenConfigReadBytes+1))
+	_ = cf.Close()
+	if rerr != nil || len(cfgRaw) > maxHostPenConfigReadBytes {
+		return false
+	}
+	var pc struct {
+		Zone string `json:"zone"`
+	}
+	if err := json.Unmarshal(cfgRaw, &pc); err != nil {
+		return false
+	}
+	if pc.Zone != cleanZone {
+		return false
+	}
+
+	sf, err := root.Open(stateRel)
+	if err != nil {
+		return false
+	}
+	sfi, serr := sf.Stat()
+	if serr != nil || !sfi.Mode().IsRegular() {
+		_ = sf.Close()
+		return false
+	}
+	_, hostPub, perr := penlockrt.ReadNodePublicKeyFromTailscaledStateReader(sf)
+	_ = sf.Close()
+	return perr == nil && hostPub == nodePub
 }
 
 func (a *Agent) executePenLockSiteAttest(
@@ -3465,7 +3562,8 @@ func (a *Agent) executePenLockSiteAttest(
 
 	// L1-remaining: only bypass out-of-band Site SAS and allow auto Layer 1
 	// TailnetLockSign + KindServer DeviceAttestation when nodePub is verified to
-	// belong to a locally managed share's tailscaled.state under a.SharesBase.
+	// belong to a locally managed share (a.SharesBase) or co-located hostd server
+	// node (a.HostsBase / state.HostsBase()).
 	localShareVerified := req.EnsureServerDevice && a.isLocallyManagedShareNode(fqdn, nodePub)
 
 	// Headless/remote server confirmation (L1 / H-4): require and verify

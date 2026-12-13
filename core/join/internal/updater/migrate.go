@@ -208,6 +208,14 @@ func ProbePlanStatuses(plan *Plan, o Options, probeFn func(loginServer, controlC
 		seen[s.Zone] = true
 		targets = append(targets, probeTarget{zone: s.Zone, loginServer: s.Cfg.LoginServer, controlCA: s.Cfg.ControlCA})
 	}
+	for i := range plan.HostPens {
+		h := &plan.HostPens[i]
+		if h.Zone == "" || h.Cfg == nil || strings.TrimSpace(h.Cfg.LoginServer) == "" || seen[h.Zone] {
+			continue
+		}
+		seen[h.Zone] = true
+		targets = append(targets, probeTarget{zone: h.Zone, loginServer: h.Cfg.LoginServer, controlCA: h.Cfg.ControlCA})
+	}
 	if len(targets) == 0 {
 		return statuses
 	}
@@ -272,6 +280,9 @@ func ReportNonActivePenStatuses(plan *Plan, statuses map[string]penapi.PenStatus
 	}
 	for i := range plan.Shares {
 		reportZone(plan.Shares[i].Zone)
+	}
+	for i := range plan.HostPens {
+		reportZone(plan.HostPens[i].Zone)
 	}
 }
 
@@ -768,6 +779,141 @@ func MigrateAndRestartShare(s *ShareTargetDir, canonicalBin, legacyBin, selfPath
 				u.Note("consolidated %s -> %s", legacyBin, canonicalBin)
 			}
 		}
+	}
+	return nil
+}
+
+// HostdRunning reports whether a live hogman host daemon process is running
+// for hostsBase according to its verified hostd.pid file.
+func HostdRunning(hostsBase string) bool {
+	if strings.TrimSpace(hostsBase) == "" {
+		return false
+	}
+	pid, _ := platform.ReadLiveHogmanPID(filepath.Join(hostsBase, "hostd.pid"))
+	return pid > 0
+}
+
+// HostdOps injects host daemon lifecycle operations for MigrateHostd.
+type HostdOps struct {
+	IsRunning   func(hostsBase string) bool
+	HasService  func() bool
+	Stop        func(hostsBase string)
+	Start       func(binPath, hostsBase string, noService bool, note func(string, ...any)) (bool, int, error)
+	ProbeStatus func(loginServer, controlCA string, o Options) penapi.PenStatus
+}
+
+// DefaultHostdOps wires MigrateHostd to the real OS hostd service helpers.
+func DefaultHostdOps(u *ui.UI) HostdOps {
+	return HostdOps{
+		IsRunning:   HostdRunning,
+		HasService:  platform.HostdServiceConfigured,
+		Stop:        platform.StopHostdService,
+		Start:       platform.StartHostdServiceWithBinary,
+		ProbeStatus: ProbePenServerStatus,
+	}
+}
+
+// MigrateHostd updates and restarts the multiplexed host daemon (hostd) onto
+// serviceBin whenever connected --server pens exist under plan.HostsBase.
+func MigrateHostd(plan *Plan, serviceBin string, forceAll bool, statuses map[string]penapi.PenStatus, o Options, ops HostdOps, u *ui.UI) error {
+	if plan == nil || len(plan.HostPens) == 0 || strings.TrimSpace(plan.HostsBase) == "" {
+		return nil
+	}
+
+	alreadyReported := make(map[string]bool, len(plan.Pens)+len(plan.Shares))
+	for i := range plan.Pens {
+		alreadyReported[plan.Pens[i].Zone] = true
+	}
+	for i := range plan.Shares {
+		alreadyReported[plan.Shares[i].Zone] = true
+	}
+
+	activeCount := 0
+	liveOrUnreachable := 0
+	for i := range plan.HostPens {
+		h := &plan.HostPens[i]
+		var st penapi.PenStatus
+		probed := false
+		if statuses != nil {
+			if cached, ok := statuses[h.Zone]; ok {
+				st = cached
+				probed = true
+			}
+		}
+		if !probed && ops.ProbeStatus != nil && h.Cfg != nil && strings.TrimSpace(h.Cfg.LoginServer) != "" {
+			st = ops.ProbeStatus(h.Cfg.LoginServer, h.Cfg.ControlCA, o)
+			probed = true
+		}
+		if probed && st.Kind == penapi.PenStatusDeleted {
+			if !alreadyReported[h.Zone] {
+				alreadyReported[h.Zone] = true
+				u.Note("%s", formatDeletedStatusLine(h.Zone, st))
+				u.Note("To remove it from this computer, run: %s leave %s", o.binaryName(), h.Zone)
+			}
+			continue
+		}
+		if probed && st.Kind == penapi.PenStatusSleeping {
+			if !alreadyReported[h.Zone] {
+				alreadyReported[h.Zone] = true
+				u.Note("%s", formatSleepingStatusLine(h.Zone))
+			}
+			continue
+		}
+		liveOrUnreachable++
+		if !probed || st.Kind == penapi.PenStatusActive {
+			activeCount++
+		}
+	}
+
+	running := ops.IsRunning != nil && ops.IsRunning(plan.HostsBase)
+	hadService := ops.HasService != nil && ops.HasService()
+	interrupted, prevService := state.ReadUpdatingMarker(plan.HostsBase)
+	if interrupted {
+		running = true
+		if prevService {
+			hadService = true
+		}
+	}
+
+	if liveOrUnreachable == 0 {
+		if plan.FromRelease {
+			if running && ops.Stop != nil {
+				ops.Stop(plan.HostsBase)
+			}
+			state.ClearUpdatingMarker(plan.HostsBase)
+		}
+		return nil
+	}
+
+	if !forceAll && !interrupted {
+		if running || !hadService || activeCount == 0 || o.NoService {
+			return nil
+		}
+	}
+
+	if running || (hadService && activeCount > 0 && !o.NoService) {
+		noService := o.NoService || !hadService
+		if running {
+			u.Step("Restarting host daemon")
+		} else {
+			u.Step("Starting host daemon")
+		}
+		state.WriteUpdatingMarker(plan.HostsBase, hadService)
+		if ops.Stop != nil {
+			ops.Stop(plan.HostsBase)
+		}
+		if ops.Start != nil {
+			if _, _, err := ops.Start(serviceBin, plan.HostsBase, noService, u.Note); err != nil {
+				return clierr.Errorf("updated binary, but host daemon could not start: %v.\n"+
+					"  Log: %s\n"+
+					"  To bring it back up: run '%s start'",
+					err, filepath.Join(plan.HostsBase, "hostd.log"), o.binaryName())
+			}
+		}
+		state.ClearUpdatingMarker(plan.HostsBase)
+		u.Note("✓ host daemon migrated to %s", serviceBin)
+	} else {
+		u.Note("host daemon: stopped — run '%s start' to start it", o.binaryName())
 	}
 	return nil
 }

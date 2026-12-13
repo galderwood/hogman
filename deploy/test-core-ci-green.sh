@@ -262,6 +262,10 @@ if path_part.startswith(f"repos/{REPO}/actions/workflows/") and path_part.endswi
             emit({"total_count": 1, "workflow_runs": [
                 make_run(wf_base_id + 1, wf, MAIN_SHA, event="workflow_dispatch", branch="main")
             ]})
+        if case == "main-unlisted-skipped-job":
+            emit({"total_count": 1, "workflow_runs": [
+                make_run(wf_base_id + 4, wf, MAIN_SHA, event="workflow_dispatch", branch="main")
+            ]})
         if case == "main-push-pass":
             emit({"total_count": 1, "workflow_runs": [
                 make_run(wf_base_id + 2, wf, MAIN_SHA, event="push", branch="main")
@@ -283,7 +287,17 @@ if path_part.startswith(f"repos/{REPO}/actions/workflows/") and path_part.endswi
         emit({"total_count": 0, "workflow_runs": []})
 
     if head_sha == PR_HEAD_SHA:
-        if case in ("pr-pass", "pr-pass-paginated", "pr-pass-advisory-skipped", "main-wrong-branch-ignored"):
+        if case in (
+            "pr-pass",
+            "pr-pass-paginated",
+            "pr-pass-advisory-skipped",
+            "pr-pass-advisory-failed",
+            "pr-unlisted-skipped-job",
+            "pr-unlisted-neutral-job",
+            "pr-unlisted-failed-job",
+            "pr-non-allowlisted-advisory",
+            "main-wrong-branch-ignored",
+        ):
             emit({"total_count": 1, "workflow_runs": [
                 make_run(wf_base_id + 10, wf, PR_HEAD_SHA, pr_numbers=[46])
             ]})
@@ -384,6 +398,8 @@ if path_part.startswith(f"repos/{REPO}/actions/runs/") and "/attempts/" not in p
         emit(make_run(run_id, wf, MAIN_SHA, event="push", branch="main"))
     if rem == 3 and case == "main-schedule-pass":
         emit(make_run(run_id, wf, MAIN_SHA, event="schedule", branch="main"))
+    if rem == 4 and case == "main-unlisted-skipped-job":
+        emit(make_run(run_id, wf, MAIN_SHA, event="workflow_dispatch", branch="main"))
     if rem == 2 and case == "main-failed-no-pr-fallback":
         emit(make_run(run_id, wf, MAIN_SHA, event="workflow_dispatch", branch="main", created_age=1800, conclusion="failure"))
     if rem == 10:
@@ -437,6 +453,32 @@ if "/attempts/" in path_part and path_part.endswith("/jobs"):
             {"id": 9992, "run_id": run_id, "run_attempt": attempt, "name": "gosec (advisory, core/registrar)", "status": "completed", "conclusion": "skipped"},
         ]
         emit({"total_count": len(REQ_JOBS[wf]) + 2, "jobs": make_jobs(wf, run_id, attempt=attempt, extra=extra)})
+    if case == "pr-pass-advisory-failed":
+        extra = [
+            {"id": 9991, "run_id": run_id, "run_attempt": attempt, "name": "gosec (advisory, core/join)", "status": "completed", "conclusion": "failure"},
+            {"id": 9992, "run_id": run_id, "run_attempt": attempt, "name": "gosec (advisory, core/registrar)", "status": "completed", "conclusion": "skipped"},
+        ]
+        emit({"total_count": len(REQ_JOBS[wf]) + 2, "jobs": make_jobs(wf, run_id, attempt=attempt, extra=extra)})
+    if case in ("pr-unlisted-skipped-job", "main-unlisted-skipped-job"):
+        extra = [
+            {"id": 9993, "run_id": run_id, "run_attempt": attempt, "name": "new-future-check (smoke)", "status": "completed", "conclusion": "skipped"},
+        ]
+        emit({"total_count": len(REQ_JOBS[wf]) + 1, "jobs": make_jobs(wf, run_id, attempt=attempt, extra=extra)})
+    if case == "pr-unlisted-neutral-job":
+        extra = [
+            {"id": 9994, "run_id": run_id, "run_attempt": attempt, "name": "new-future-check (smoke)", "status": "completed", "conclusion": "neutral"},
+        ]
+        emit({"total_count": len(REQ_JOBS[wf]) + 1, "jobs": make_jobs(wf, run_id, attempt=attempt, extra=extra)})
+    if case == "pr-unlisted-failed-job":
+        extra = [
+            {"id": 9995, "run_id": run_id, "run_attempt": attempt, "name": "new-future-check (smoke)", "status": "completed", "conclusion": "failure"},
+        ]
+        emit({"total_count": len(REQ_JOBS[wf]) + 1, "jobs": make_jobs(wf, run_id, attempt=attempt, extra=extra)})
+    if case == "pr-non-allowlisted-advisory":
+        extra = [
+            {"id": 9996, "run_id": run_id, "run_attempt": attempt, "name": "gosec (advisory, core/other)", "status": "completed", "conclusion": "skipped"},
+        ]
+        emit({"total_count": len(REQ_JOBS[wf]) + 1, "jobs": make_jobs(wf, run_id, attempt=attempt, extra=extra)})
     if case == "pr-skipped-job":
         skip_target = {
             "e2e.yml": "windows client (go test)",
@@ -570,12 +612,22 @@ run_case "e2e.yml stale 73h rejected" "pr-72h-stale-73h" "e2e.yml" 1 "none" "fal
 run_case "security.yml fresh 71h passes" "pr-72h-fresh-71h" "security.yml" 0 "pr-reuse" "true"
 run_case "security.yml stale 73h rejected" "pr-72h-stale-73h" "security.yml" 1 "none" "false"
 
-# 6. Skipped / neutral required jobs -> REJECTS; advisory gosec skipped -> PASSES.
+# 6. Skipped / neutral / unlisted jobs -> REJECTS; explicit advisory allowlist (gosec in security.yml) -> PASSES.
 run_case "Skipped required job rejected (e2e.yml windows client)" "pr-skipped-job" "e2e.yml" 1 "none" "false"
 run_case "Skipped required job rejected (vuln.yml govulncheck)" "pr-skipped-job" "vuln.yml" 1 "none" "false"
 run_case "Skipped required job rejected (security.yml zizmor)" "pr-skipped-job" "security.yml" 1 "none" "false"
 run_case "Neutral required job rejected (security.yml staticcheck)" "pr-neutral-job" "security.yml" 1 "none" "false"
 run_case "Advisory gosec skipped still passes (security.yml)" "pr-pass-advisory-skipped" "security.yml" 0 "pr-reuse" "true"
+run_case "Advisory gosec failure still passes (security.yml)" "pr-pass-advisory-failed" "security.yml" 0 "pr-reuse" "true"
+run_case "Advisory-named skipped job rejected on e2e.yml (empty allowlist)" "pr-pass-advisory-skipped" "e2e.yml" 1 "none" "false"
+run_case "Advisory-named skipped job rejected on vuln.yml (empty allowlist)" "pr-pass-advisory-skipped" "vuln.yml" 1 "none" "false"
+run_case "Non-allowlisted gosec module skipped rejected on security.yml" "pr-non-allowlisted-advisory" "security.yml" 1 "none" "false"
+run_case "Unlisted future skipped job rejected on e2e.yml (PR reuse)" "pr-unlisted-skipped-job" "e2e.yml" 1 "none" "false"
+run_case "Unlisted future skipped job rejected on vuln.yml (PR reuse)" "pr-unlisted-skipped-job" "vuln.yml" 1 "none" "false"
+run_case "Unlisted future skipped job rejected on security.yml (PR reuse)" "pr-unlisted-skipped-job" "security.yml" 1 "none" "false"
+run_case "Unlisted future neutral job rejected on e2e.yml (PR reuse)" "pr-unlisted-neutral-job" "e2e.yml" 1 "none" "false"
+run_case "Unlisted future failed job rejected on security.yml (PR reuse)" "pr-unlisted-failed-job" "security.yml" 1 "none" "false"
+run_case "Unlisted future skipped job rejected on direct main run (e2e.yml)" "main-unlisted-skipped-job" "e2e.yml" 1 "none" "false"
 
 # 7. Missing required jobs -> REJECTS.
 run_case "Missing required job rejected (e2e.yml pen sidecar)" "pr-missing-job" "e2e.yml" 1 "none" "false"
@@ -629,7 +681,7 @@ fi
 # 13. Multi-page paginated jobs response passes.
 run_case "Multi-page paginated jobs response passes (e2e.yml)" "pr-pass-paginated" "e2e.yml" 0 "pr-reuse" "true"
 
-# 14. Live workflow job-name parity: core-ci-green.sh required jobs == all non-advisory jobs in YAML.
+# 14. Live workflow job-name parity: required + advisory allowlists match YAML 1-to-1.
 if python3 -IB - "$REPO_DIR" "$SCRIPT" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
@@ -651,21 +703,31 @@ def load_yaml(path: Path) -> dict:
 for wf in ("e2e.yml", "vuln.yml", "security.yml"):
     data = load_yaml(repo_dir / ".github/workflows" / wf)
     yaml_required = []
+    yaml_advisory = []
     for jid, job in data["jobs"].items():
         name = job.get("name", jid)
         if wf == "security.yml" and jid == "gosec":
-            continue  # explicitly advisory
+            modules = job.get("strategy", {}).get("matrix", {}).get("module", [])
+            if not modules:
+                sys.stderr.write("security.yml gosec job missing strategy.matrix.module\n")
+                sys.exit(1)
+            for mod in modules:
+                yaml_advisory.append(name.replace("${{ matrix.module }}", mod))
+            continue
         yaml_required.append(name)
-    got_raw = subprocess.check_output([script, "--list-required-jobs", wf], text=True)
-    got = [line for line in got_raw.splitlines() if line]
-    if set(got) != set(yaml_required) or len(got) != len(yaml_required):
-        sys.stderr.write(f"parity mismatch for {wf}: script={got!r}, yaml={yaml_required!r}\n")
+    got_req = [line for line in subprocess.check_output([script, "--list-required-jobs", wf], text=True).splitlines() if line]
+    if set(got_req) != set(yaml_required) or len(got_req) != len(yaml_required):
+        sys.stderr.write(f"required-job parity mismatch for {wf}: script={got_req!r}, yaml={yaml_required!r}\n")
+        sys.exit(1)
+    got_adv = [line for line in subprocess.check_output([script, "--list-advisory-jobs", wf], text=True).splitlines() if line]
+    if set(got_adv) != set(yaml_advisory) or len(got_adv) != len(yaml_advisory):
+        sys.stderr.write(f"advisory-job parity mismatch for {wf}: script={got_adv!r}, yaml={yaml_advisory!r}\n")
         sys.exit(1)
 PY
 then
-  pass "Live workflow required-job parity (e2e.yml, vuln.yml, security.yml)"
+  pass "Live workflow required + advisory job parity (e2e.yml, vuln.yml, security.yml)"
 else
-  fail "Live workflow required-job parity mismatch"
+  fail "Live workflow required + advisory job parity mismatch"
 fi
 
 # 15. security.yml changes classifier: runs zizmor on Go-only PRs, skips all on docs-only PRs.

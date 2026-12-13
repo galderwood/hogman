@@ -34,10 +34,14 @@
 #       * Selects ONLY the latest run, verifies live latest run_attempt via
 #         /actions/runs/{id}, status == completed, conclusion == success, and
 #         freshness within max age.
-#       * Paginates /actions/runs/{id}/attempts/{attempt}/jobs and verifies
-#         EVERY required job for the workflow is present with status == completed
-#         and conclusion == success (zero skipped/cancelled/neutral/missing
-#         required jobs).
+#       * Paginates /actions/runs/{id}/attempts/{attempt}/jobs and verifies:
+#           1. EVERY known required job for the workflow is present, and
+#           2. EVERY job in the attempt has status == completed, conclusion ==
+#              success, matching run_id/attempt, and fresh timestamps, EXCEPT
+#              an explicit narrow advisory allowlist (gosec in security.yml;
+#              empty for e2e.yml and vuln.yml). Any other skipped/neutral/
+#              cancelled/failed job — including newly added future jobs — fails
+#              closed on BOTH main and PR-reuse checks.
 #
 # Structured output (stdout):
 #   reused:      true when an existing verified run satisfies the gate (exit 0,
@@ -61,6 +65,7 @@
 #     --workflow <e2e.yml|vuln.yml|security.yml> [--now <epoch>] \
 #     [--format <json|github-output|kv>]
 #   deploy/core-ci-green.sh --list-required-jobs <e2e.yml|vuln.yml|security.yml>
+#   deploy/core-ci-green.sh --list-advisory-jobs <e2e.yml|vuln.yml|security.yml>
 set -euo pipefail
 
 REPO="galderwood/hogman"
@@ -69,11 +74,13 @@ WORKFLOW=""
 NOW_EPOCH=""
 FORMAT="json"
 LIST_JOBS_WF=""
+LIST_ADVISORY_WF=""
 
 usage() {
   cat >&2 <<'EOF'
 usage: deploy/core-ci-green.sh [--repo owner/repo] --sha <40hex> --workflow <e2e.yml|vuln.yml|security.yml> [--now <epoch>] [--format <json|github-output|kv>]
        deploy/core-ci-green.sh --list-required-jobs <e2e.yml|vuln.yml|security.yml>
+       deploy/core-ci-green.sh --list-advisory-jobs <e2e.yml|vuln.yml|security.yml>
 EOF
 }
 
@@ -112,6 +119,26 @@ changes
 staticcheck (core/join)
 staticcheck (core/registrar)
 zizmor (workflows)
+EOF
+      ;;
+    build.yml)
+      die_err "build.yml is strictly dispatch-only on main and cannot be checked/reused via core-ci-green.sh"
+      ;;
+    *)
+      die_err "unsupported workflow '$1' (allowed: e2e.yml, vuln.yml, security.yml)"
+      ;;
+  esac
+}
+
+advisory_jobs_for() {
+  case "$1" in
+    e2e.yml|vuln.yml)
+      # Empty: zero non-success jobs are allowed in e2e.yml or vuln.yml.
+      ;;
+    security.yml)
+      cat <<'EOF'
+gosec (advisory, core/join)
+gosec (advisory, core/registrar)
 EOF
       ;;
     build.yml)
@@ -169,6 +196,11 @@ while [ $# -gt 0 ]; do
       LIST_JOBS_WF="$2"
       shift 2
       ;;
+    --list-advisory-jobs)
+      [ $# -ge 2 ] || die_err "--list-advisory-jobs requires a workflow name"
+      LIST_ADVISORY_WF="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -181,6 +213,11 @@ done
 
 if [ -n "$LIST_JOBS_WF" ]; then
   required_jobs_for "$LIST_JOBS_WF"
+  exit 0
+fi
+
+if [ -n "$LIST_ADVISORY_WF" ]; then
+  advisory_jobs_for "$LIST_ADVISORY_WF"
   exit 0
 fi
 
@@ -202,6 +239,7 @@ fi
 
 # Validate workflow allowlist immediately (refuses build.yml / unknown workflows with exit 2).
 REQUIRED_JOBS_TEXT="$(required_jobs_for "$WORKFLOW")"
+ADVISORY_JOBS_TEXT="$(advisory_jobs_for "$WORKFLOW")"
 MAX_AGE="$(max_age_for "$WORKFLOW")"
 WF_PATH=".github/workflows/${WORKFLOW}"
 
@@ -209,7 +247,12 @@ GH="${GH_BIN:-gh}"
 command -v "$GH" >/dev/null 2>&1 || die_err "missing required tool: $GH"
 command -v jq >/dev/null 2>&1 || die_err "missing required tool: jq"
 
-REQUIRED_JOBS_JSON="$(jq -R . <<<"$REQUIRED_JOBS_TEXT" | jq -s .)"
+REQUIRED_JOBS_JSON="$(jq -R 'select(length > 0)' <<<"$REQUIRED_JOBS_TEXT" | jq -s .)"
+if [ -n "$ADVISORY_JOBS_TEXT" ]; then
+  ADVISORY_JOBS_JSON="$(jq -R 'select(length > 0)' <<<"$ADVISORY_JOBS_TEXT" | jq -s .)"
+else
+  ADVISORY_JOBS_JSON="[]"
+fi
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
@@ -412,8 +455,11 @@ verify_candidate_run() {
     return 1
   fi
 
-  # Paginated attempt jobs check: EVERY required job must be present, completed,
-  # conclusion == success, and fresh (zero skipped/cancelled/neutral/missing).
+  # Paginated attempt jobs check (applies to BOTH direct main and PR-reuse):
+  #   1. Every known required job must be present.
+  #   2. EVERY job in the attempt must be completed, conclusion == success,
+  #      matching run_id/attempt, and fresh — except jobs explicitly listed on
+  #      the workflow's narrow advisory allowlist (gosec in security.yml only).
   local jobs_raw="$WORK_DIR/jobs-${run_id}-${run_attempt}.raw"
   local jobs_file="$WORK_DIR/jobs-${run_id}-${run_attempt}.json"
   gh_api_get "repos/${REPO}/actions/runs/${run_id}/attempts/${run_attempt}/jobs?per_page=100" 1 "$jobs_raw"
@@ -425,6 +471,7 @@ verify_candidate_run() {
   local jobs_verdict
   if ! jobs_verdict="$(jq -r \
     --argjson req_jobs "$REQUIRED_JOBS_JSON" \
+    --argjson advisory_jobs "$ADVISORY_JOBS_JSON" \
     --argjson run_id "$run_id" \
     --argjson run_attempt "$run_attempt" \
     --argjson now "$NOW_EPOCH" \
@@ -454,22 +501,33 @@ verify_candidate_run() {
         end;
     . as $all_jobs
     | [
-        $req_jobs[] as $want
-        | ([$all_jobs[] | select(type == "object" and .name == $want)]) as $matches
-        | if ($matches | length) == 0 then
-            "missing required job: \($want)"
-          else
-            $matches[]
-            | if (.run_id != null and .run_id != $run_id) then
-                "required job \($want) run_id mismatch (\(.run_id) != \($run_id))"
-              elif (.run_attempt != null and ((.run_attempt | type) != "number" or .run_attempt > $run_attempt)) then
-                "required job \($want) run_attempt mismatch (\(.run_attempt) > \($run_attempt))"
-              elif (.status != "completed" or .conclusion != "success") then
-                "required job \($want) not green (status=\(.status // "<none>"), conclusion=\(.conclusion // "<none>"))"
-              else
-                (check_job_ts(.) // empty)
-              end
-          end
+        (
+          $req_jobs[] as $want
+          | ([$all_jobs[] | select(type == "object" and .name == $want)]) as $matches
+          | if ($matches | length) == 0 then
+              "missing required job: \($want)"
+            else
+              empty
+            end
+        ),
+        (
+          $all_jobs[] as $job
+          | if ($job | type) != "object" then
+              "malformed job entry in attempt jobs list"
+            elif (($job.name | type) != "string" or ($job.name | length) == 0) then
+              "job entry missing name"
+            elif ($job.run_id != null and $job.run_id != $run_id) then
+              "job \($job.name) run_id mismatch (\($job.run_id) != \($run_id))"
+            elif ($job.run_attempt != null and (($job.run_attempt | type) != "number" or $job.run_attempt > $run_attempt)) then
+              "job \($job.name) run_attempt mismatch (\($job.run_attempt) > \($run_attempt))"
+            elif ($advisory_jobs | index($job.name)) != null then
+              empty
+            elif ($job.status != "completed" or $job.conclusion != "success") then
+              "job \($job.name) not green (status=\($job.status // "<none>"), conclusion=\($job.conclusion // "<none>"))"
+            else
+              (check_job_ts($job) // empty)
+            end
+        )
       ] as $problems
     | if ($problems | length) > 0 then
         "FAIL\t" + ($problems | join("; "))

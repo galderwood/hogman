@@ -567,94 +567,134 @@ func TestConnectOptionAAndGate8cSummary(t *testing.T) {
 		}
 	})
 
-	t.Run("locked first pen resolves OwnerMemberUID via hostd when redeem omits it and prints Owner member ID, full untruncated nodekey, Gate 8c SAS commands, honesty note, and mounts remote console in foreground", func(t *testing.T) {
+	t.Run("locked first pen prints concise single verification code by default and full Gate 8c technical details with --verbose", func(t *testing.T) {
 		t.Parallel()
-		var out, errOut bytes.Buffer
-		daemon := &fakeConnectDaemon{
-			connectFn: func(_ context.Context, req hostd.ConnectRequest) (*hostd.PenSummary, error) {
-				if req.NoConsole || !req.PenLocked || req.ConsoleNote != "Lab box" || req.OwnerMemberUID != "" {
-					t.Errorf("unexpected locked primary ConnectRequest: %+v", req)
-				}
-				return &hostd.PenSummary{
-					Zone:           req.Zone,
-					Primary:        true,
-					PenLocked:      true,
-					OwnerMemberUID: ownerUID, // resolved live by hostd via GET /api/me
-					ConsoleFQDN:    consoleFQDN,
-					ConsoleEnabled: true,
-					NodePubKeyHex:  nodePubHex,
-					DeviceSAS:      "123-456 (alpha bravo charlie delta)",
-					ConsoleSiteSAS: "789-012 (echo foxtrot golf hotel)",
-				}, nil
-			},
-		}
-		remoteSrv := &fakeConsoleServer{}
-		var gotConsoleFQDN string
-		waited := false
-		r := &connectRunner{
-			ui: &ui.UI{
-				Out:          &out,
-				Err:          &errOut,
-				IsTerminalFn: func() bool { return true },
-				AskSecretFn: func(string) (string, error) {
-					return "alpha/k7m4-p9x2-q3w8.locked", nil
-				},
-			},
-			hostsBase:  func() string { return t.TempDir() },
-			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
-			parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
-				return func(context.Context, string) (hostd.ConnectRequest, error) {
-					return hostd.ConnectRequest{
-						Zone:           zone,
+		makeRunner := func(verbose bool, out, errOut *bytes.Buffer) (*connectRunner, *fakeConnectDaemon, *fakeConsoleServer, *string, *bool) {
+			daemon := &fakeConnectDaemon{
+				connectFn: func(_ context.Context, req hostd.ConnectRequest) (*hostd.PenSummary, error) {
+					if req.NoConsole || !req.PenLocked || req.ConsoleNote != "Lab box" || req.OwnerMemberUID != "" {
+						t.Errorf("unexpected locked primary ConnectRequest: %+v", req)
+					}
+					return &hostd.PenSummary{
+						Zone:           req.Zone,
+						Primary:        true,
 						PenLocked:      true,
-						OwnerMemberUID: "", // omitted by /hogman/v1/redeem
-						AuthKey:        "tskey-locked",
+						OwnerMemberUID: ownerUID, // resolved live by hostd via GET /api/me
+						ConsoleFQDN:    consoleFQDN,
+						ConsoleEnabled: true,
+						NodePubKeyHex:  nodePubHex,
+						DeviceSAS:      "123-456 (alpha bravo charlie delta)",
+						ConsoleSiteSAS: "789-012 (echo foxtrot golf hotel)",
 					}, nil
-				}
-			},
-			newRemoteConsole: func(_ connectDaemon, _ console.ParseConnectTokenFunc, fqdn string) (consoleServer, error) {
-				gotConsoleFQDN = fqdn
-				return remoteSrv, nil
-			},
-			waitSignal: func(context.Context) error {
-				waited = true
-				return nil
-			},
-			customTokenParser: true,
+				},
+			}
+			remoteSrv := &fakeConsoleServer{}
+			var gotConsoleFQDN string
+			waited := false
+			r := &connectRunner{
+				ui: &ui.UI{
+					Out:          out,
+					Err:          errOut,
+					IsTerminalFn: func() bool { return true },
+					AskSecretFn: func(string) (string, error) {
+						return "alpha/k7m4-p9x2-q3w8.locked", nil
+					},
+				},
+				verboseFn:  func() bool { return verbose },
+				hostsBase:  func() string { return t.TempDir() },
+				openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+				parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
+					return func(context.Context, string) (hostd.ConnectRequest, error) {
+						return hostd.ConnectRequest{
+							Zone:           zone,
+							PenLocked:      true,
+							OwnerMemberUID: "", // omitted by /hogman/v1/redeem
+							AuthKey:        "tskey-locked",
+						}, nil
+					}
+				},
+				newRemoteConsole: func(_ connectDaemon, _ console.ParseConnectTokenFunc, fqdn string) (consoleServer, error) {
+					gotConsoleFQDN = fqdn
+					return remoteSrv, nil
+				},
+				waitSignal: func(context.Context) error {
+					waited = true
+					return nil
+				},
+				customTokenParser: true,
+			}
+			return r, daemon, remoteSrv, &gotConsoleFQDN, &waited
 		}
 
-		if err := r.run(context.Background(), options{foreground: true, note: "Lab box"}); err != nil {
-			t.Fatalf("connect locked --foreground: %v", err)
+		// 1. Default (!verbose) output: concise single verification code, no technical boilerplate or ANSI on bytes.Buffer.
+		var outDefault, errDefault bytes.Buffer
+		rDefault, daemonDefault, remoteSrvDefault, gotFQDNDefault, waitedDefault := makeRunner(false, &outDefault, &errDefault)
+		if err := rDefault.run(context.Background(), options{foreground: true, note: "Lab box"}); err != nil {
+			t.Fatalf("connect locked --foreground (default): %v", err)
 		}
-		if !waited || gotConsoleFQDN != consoleFQDN || daemon.consoleHandler == nil || !remoteSrv.closed || !daemon.closed {
+		if !*waitedDefault || *gotFQDNDefault != consoleFQDN || daemonDefault.consoleHandler == nil || !remoteSrvDefault.closed || !daemonDefault.closed {
 			t.Fatalf("foreground lifecycle mismatch: waited=%v fqdn=%q handler=%v srvClosed=%v daemonClosed=%v",
-				waited, gotConsoleFQDN, daemon.consoleHandler != nil, remoteSrv.closed, daemon.closed)
+				*waitedDefault, *gotFQDNDefault, daemonDefault.consoleHandler != nil, remoteSrvDefault.closed, daemonDefault.closed)
 		}
-		got := out.String()
+		gotDefault := outDefault.String()
+		for _, want := range []string{
+			"✓ Connected this computer to " + zone,
+			"Verification code:  123-456 (alpha bravo charlie delta)",
+			"Next: Approve this computer in your Hogman dashboard (verify the code matches):",
+			"https://my.<your-name>." + zone + "/",
+		} {
+			if !strings.Contains(gotDefault, want) {
+				t.Errorf("default connect summary missing %q:\n%s", want, gotDefault)
+			}
+		}
+		for _, forbid := range []string{
+			"Site check code:",
+			"789-012",
+			"Control panel:",
+			"Machine key:",
+			"Owner member ID:",
+			"Option 2 (CLI)",
+			"approve-site",
+			consoleUnlistedHonestyNote,
+			"--sas",
+			"\x1b[",
+		} {
+			if strings.Contains(gotDefault, forbid) {
+				t.Errorf("default connect summary must NOT contain %q:\n%s", forbid, gotDefault)
+			}
+		}
+
+		// 2. --verbose output: includes full Gate 8c technical details and CLI commands (still never pre-filling --sas).
+		var outVerbose, errVerbose bytes.Buffer
+		rVerbose, _, _, _, _ := makeRunner(true, &outVerbose, &errVerbose)
+		if err := rVerbose.run(context.Background(), options{foreground: true, note: "Lab box"}); err != nil {
+			t.Fatalf("connect locked --foreground (--verbose): %v", err)
+		}
+		gotVerbose := outVerbose.String()
 		fullNodeKey := "nodekey:" + nodePubHex
 		for _, want := range []string{
 			fullNodeKey,
-			"Owner member ID:   " + ownerUID,
-			"Verification code: 123-456 (alpha bravo charlie delta)",
+			"Owner member ID:    " + ownerUID,
+			"Verification code:  123-456 (alpha bravo charlie delta)",
 			"Option 1 (recommended): Approve in your Hogman dashboard on your main computer:",
 			"https://my.<your-name>." + zone + "/  (or open https://home." + zone + "/)",
 			"Option 2 (CLI):",
 			"hogman approve --pen alpha " + fullNodeKey,
-			"https://" + consoleFQDN + "/",
-			"Site check code:   789-012 (echo foxtrot golf hotel)",
+			"Control panel:      https://" + consoleFQDN + "/",
+			"Site check code:    789-012 (echo foxtrot golf hotel)",
 			"hogman approve-site --pen alpha " + consoleFQDN + " " + fullNodeKey,
 			consoleUnlistedHonestyNote,
 		} {
-			if !strings.Contains(got, want) {
-				t.Errorf("Gate 8c summary missing %q:\n%s", want, got)
+			if !strings.Contains(gotVerbose, want) {
+				t.Errorf("verbose Gate 8c summary missing %q:\n%s", want, gotVerbose)
 			}
 		}
-		if idxCode, idxKey := strings.Index(got, "Verification code:"), strings.Index(got, "Machine key:"); idxCode < 0 || idxKey < 0 || idxCode > idxKey {
-			t.Errorf("Verification code should appear before Machine key:\n%s", got)
+		if idxCode, idxKey := strings.Index(gotVerbose, "Verification code:"), strings.Index(gotVerbose, "Machine key:"); idxCode < 0 || idxKey < 0 || idxCode > idxKey {
+			t.Errorf("Verification code should appear before Machine key:\n%s", gotVerbose)
 		}
 		// H-1: NEVER emit pre-filled --sas in printed approve / approve-site commands.
-		if strings.Contains(got, "--sas") {
-			t.Errorf("H-1 violation: printed Gate 8c summary MUST NOT pre-fill --sas:\n%s", got)
+		if strings.Contains(gotVerbose, "--sas") {
+			t.Errorf("H-1 violation: printed Gate 8c summary MUST NOT pre-fill --sas:\n%s", gotVerbose)
 		}
 	})
 
@@ -790,55 +830,88 @@ func TestConnectSetPrimaryPenAndDisconnect(t *testing.T) {
 		}
 	})
 
-	t.Run("--set-primary-pen promotes locked pen and prints Site SAS approval", func(t *testing.T) {
+	t.Run("--set-primary-pen promotes locked pen and prints concise verification code by default and full details with --verbose", func(t *testing.T) {
 		t.Parallel()
-		var out, errOut bytes.Buffer
-		daemon := &fakeConnectDaemon{
-			status: hostd.DaemonStatus{
-				PrimaryPen: alpha,
-				Pens: []hostd.PenSummary{
-					{Zone: alpha, Primary: true, PenLocked: true, ConsoleEnabled: true, ConsoleFQDN: "p000001." + alpha},
-					{Zone: beta, Primary: false, PenLocked: true},
+		makeDaemon := func() *fakeConnectDaemon {
+			return &fakeConnectDaemon{
+				status: hostd.DaemonStatus{
+					PrimaryPen: alpha,
+					Pens: []hostd.PenSummary{
+						{Zone: alpha, Primary: true, PenLocked: true, ConsoleEnabled: true, ConsoleFQDN: "p000001." + alpha},
+						{Zone: beta, Primary: false, PenLocked: true},
+					},
 				},
-			},
-			setPrimaryFn: func(_ context.Context, zone string) (*hostd.PenSummary, error) {
-				return &hostd.PenSummary{
-					Zone:           zone,
-					Primary:        true,
-					PenLocked:      true,
-					ConsoleEnabled: true,
-					ConsoleFQDN:    betaConsole,
-					NodePubKeyHex:  nodePubHex,
-					ConsoleSiteSAS: "555-666 (mike november oscar papa)",
-				}, nil
-			},
+				setPrimaryFn: func(_ context.Context, zone string) (*hostd.PenSummary, error) {
+					return &hostd.PenSummary{
+						Zone:           zone,
+						Primary:        true,
+						PenLocked:      true,
+						ConsoleEnabled: true,
+						ConsoleFQDN:    betaConsole,
+						NodePubKeyHex:  nodePubHex,
+						ConsoleSiteSAS: "555-666 (mike november oscar papa)",
+					}, nil
+				},
+			}
 		}
-		r := &connectRunner{
-			ui:         &ui.UI{Out: &out, Err: &errOut},
+
+		// Default (!verbose): single Verification code + dashboard URL, no technical boilerplate.
+		var outDefault, errDefault bytes.Buffer
+		daemonDefault := makeDaemon()
+		rDefault := &connectRunner{
+			ui:         &ui.UI{Out: &outDefault, Err: &errDefault},
+			verboseFn:  func() bool { return false },
 			hostsBase:  func() string { return t.TempDir() },
-			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+			openDaemon: func(string) (connectDaemon, error) { return daemonDefault, nil },
 		}
-		if err := r.run(context.Background(), options{setPrimaryPen: "beta"}); err != nil {
-			t.Fatalf("set-primary beta: %v", err)
+		if err := rDefault.run(context.Background(), options{setPrimaryPen: "beta"}); err != nil {
+			t.Fatalf("set-primary beta (default): %v", err)
 		}
-		if len(daemon.setPrimaryCalls) != 1 || daemon.setPrimaryCalls[0] != beta {
-			t.Fatalf("setPrimaryCalls = %v, want [%s]", daemon.setPrimaryCalls, beta)
+		if len(daemonDefault.setPrimaryCalls) != 1 || daemonDefault.setPrimaryCalls[0] != beta {
+			t.Fatalf("setPrimaryCalls = %v, want [%s]", daemonDefault.setPrimaryCalls, beta)
 		}
 		for _, want := range []string{
 			"Primary console pen set to " + beta,
-			"https://" + betaConsole + "/",
-			"Site check code:   555-666 (mike november oscar papa)",
+			"Verification code:  555-666 (mike november oscar papa)",
+			"https://my.<your-name>." + beta + "/",
+		} {
+			if !strings.Contains(outDefault.String(), want) {
+				t.Errorf("default set-primary output missing %q:\n%s", want, outDefault.String())
+			}
+		}
+		for _, forbid := range []string{"Site check code:", "Machine key:", "Option 2 (CLI)", "approve-site", "--sas"} {
+			if strings.Contains(outDefault.String(), forbid) {
+				t.Errorf("default set-primary output must NOT contain %q:\n%s", forbid, outDefault.String())
+			}
+		}
+
+		// --verbose: full technical details and CLI approve-site command without pre-filled --sas.
+		var outVerbose, errVerbose bytes.Buffer
+		daemonVerbose := makeDaemon()
+		rVerbose := &connectRunner{
+			ui:         &ui.UI{Out: &outVerbose, Err: &errVerbose},
+			verboseFn:  func() bool { return true },
+			hostsBase:  func() string { return t.TempDir() },
+			openDaemon: func(string) (connectDaemon, error) { return daemonVerbose, nil },
+		}
+		if err := rVerbose.run(context.Background(), options{setPrimaryPen: "beta"}); err != nil {
+			t.Fatalf("set-primary beta (--verbose): %v", err)
+		}
+		for _, want := range []string{
+			"Primary console pen set to " + beta,
+			"Control panel:      https://" + betaConsole + "/",
+			"Site check code:    555-666 (mike november oscar papa)",
 			"Option 1 (recommended): Approve in your Hogman dashboard on your main computer:",
 			"https://my.<your-name>." + beta + "/  (or open https://home." + beta + "/)",
 			"Option 2 (CLI):",
 			"hogman approve-site --pen beta " + betaConsole + " nodekey:" + nodePubHex,
 		} {
-			if !strings.Contains(out.String(), want) {
-				t.Errorf("set-primary output missing %q:\n%s", want, out.String())
+			if !strings.Contains(outVerbose.String(), want) {
+				t.Errorf("verbose set-primary output missing %q:\n%s", want, outVerbose.String())
 			}
 		}
-		if strings.Contains(out.String(), "--sas") {
-			t.Errorf("H-1 violation: set-primary output MUST NOT pre-fill --sas:\n%s", out.String())
+		if strings.Contains(outVerbose.String(), "--sas") {
+			t.Errorf("H-1 violation: set-primary output MUST NOT pre-fill --sas:\n%s", outVerbose.String())
 		}
 	})
 
@@ -1099,6 +1172,36 @@ func TestConnectInteractiveSuppressesInfoMeshLogs(t *testing.T) {
 	}
 	if !rVerbose.resolveDaemonLogger(false).Enabled(context.Background(), slog.LevelInfo) {
 		t.Fatal("expected --verbose logger to enable INFO level")
+	}
+}
+
+func TestConnectSummaryTTYColorHighlighting(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+
+	var out bytes.Buffer
+	u := &ui.UI{
+		Out:             &out,
+		OutIsTerminalFn: func() bool { return true },
+	}
+	printConnectSummary(u, &hostd.PenSummary{
+		Zone:           "alpha.pens.example.com",
+		Primary:        true,
+		PenLocked:      true,
+		ConsoleEnabled: true,
+		ConsoleFQDN:    "c123456789ab.alpha.pens.example.com",
+		NodePubKeyHex:  strings.Repeat("ab", penlock.PubKeySize),
+		DeviceSAS:      "269-100 (acorn-agate-alder-amber)",
+		ConsoleSiteSAS: "789-012 (echo-foxtrot-golf-hotel)",
+	}, false)
+
+	got := out.String()
+	wantCode := "Verification code:  \x1b[1;33m269-100\x1b[0m (acorn-agate-alder-amber)"
+	if !strings.Contains(got, wantCode) {
+		t.Fatalf("expected highlighted verification code %q in TTY output:\n%q", wantCode, got)
+	}
+	if strings.Contains(got, "Site check code:") || strings.Contains(got, "789-012") {
+		t.Fatalf("default TTY summary must NOT print Site check code:\n%s", got)
 	}
 }
 

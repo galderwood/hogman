@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ type UI struct {
 	Out             io.Writer
 	Err             io.Writer
 	IsTerminalFn    func() bool
+	OutIsTerminalFn func() bool
 	ErrIsTerminalFn func() bool
 	TermWidthFn     func() int
 	AskFn           func(prompt string) string
@@ -136,6 +138,71 @@ func (u *UI) IsTerminal() bool {
 		return term.IsTerminal(int(f.Fd()))
 	}
 	return false
+}
+
+// OutIsTerminal reports whether stdout is an interactive terminal suitable for
+// ANSI styling. Unlike IsTerminal (which checks stdin), this inspects OutWriter
+// so piped/redirected stdout and bytes.Buffer test writers emit plain text.
+func (u *UI) OutIsTerminal() bool {
+	if u != nil && u.OutIsTerminalFn != nil {
+		return u.OutIsTerminalFn()
+	}
+	if f, ok := u.OutWriter().(*os.File); ok {
+		return term.IsTerminal(int(f.Fd()))
+	}
+	return false
+}
+
+// ColorEnabled reports whether ANSI color escape sequences should be emitted on
+// stdout: true only when stdout is a terminal, NO_COLOR is unset/empty, TERM is
+// not "dumb", and (on Windows) the terminal supports ANSI sequences.
+func (u *UI) ColorEnabled() bool {
+	if u == nil || !u.OutIsTerminal() {
+		return false
+	}
+	return envAllowsColor(runtime.GOOS, os.Getenv)
+}
+
+func envAllowsColor(goos string, getenv func(string) string) bool {
+	if getenv("NO_COLOR") != "" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(getenv("TERM")), "dumb") {
+		return false
+	}
+	if goos == "windows" &&
+		getenv("WT_SESSION") == "" &&
+		getenv("TERM_PROGRAM") == "" &&
+		getenv("ConEmuPID") == "" &&
+		getenv("ANSICON") == "" {
+		return false
+	}
+	return true
+}
+
+// HighlightCode wraps a short user-facing code (such as a 6-digit verification
+// code) in bold yellow/gold ANSI styling when stdout is a color-capable TTY,
+// and returns s unchanged otherwise.
+func (u *UI) HighlightCode(s string) string {
+	if s == "" || !u.ColorEnabled() {
+		return s
+	}
+	return "\x1b[1;33m" + s + "\x1b[0m"
+}
+
+// HighlightSAS highlights the leading 6-digit numeric code in a Pen Lock SAS
+// display string (e.g. "123-456 (acorn-agate-alder-amber)") while leaving any
+// trailing wordlist uncolored.
+func (u *UI) HighlightSAS(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return s
+	}
+	code, rest, hasRest := strings.Cut(trimmed, " ")
+	if !hasRest {
+		return u.HighlightCode(code)
+	}
+	return u.HighlightCode(code) + " " + rest
 }
 
 // ErrIsTerminal reports whether stderr is an interactive terminal suitable for

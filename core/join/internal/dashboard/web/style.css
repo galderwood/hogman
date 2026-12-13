@@ -417,15 +417,6 @@ code {
   letter-spacing: 0.02em;
 }
 
-.sas-divider {
-  margin-top: 6px;
-  padding-top: 8px;
-  border-top: 1px dashed var(--amber-border);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
 .non-signer-gap {
   margin-bottom: 14px;
 }

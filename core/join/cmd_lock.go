@@ -686,7 +686,7 @@ func (r *lockRunner) runStatus(ctx context.Context, pen string, asJSON bool) err
 		r.ui.Say("TKA head:         %s", view.TKAHead)
 	}
 	if view.SASDisplay != "" {
-		r.ui.Say("SAS fingerprint:  %s", view.SASDisplay)
+		r.ui.Say("SAS fingerprint:  %s", r.ui.HighlightSAS(view.SASDisplay))
 	}
 	r.ui.Say("Active keys (%d):", len(view.ActiveKeys))
 	if len(view.ActiveKeys) == 0 {
@@ -754,7 +754,7 @@ func (r *lockRunner) runInit(ctx context.Context, pen string, confirmInit bool) 
 	r.ui.Say("  TKA head:         %s", orDash(res.TKAHead))
 	r.ui.Say("  Authority key:    %s", orDash(res.AuthorityKeyID))
 	if sas.Numeric != "" {
-		r.ui.Say("  SAS fingerprint:  %s", sas.String())
+		r.ui.Say("  SAS fingerprint:  %s", r.ui.HighlightSAS(sas.String()))
 	}
 	if res.DisablementSecretHex != "" {
 		r.ui.Say("\nOwner disablement secret (shown ONCE — save offline now):")
@@ -912,7 +912,7 @@ func (r *lockRunner) runApprove(ctx context.Context, pen, rawTarget, sasFlag, me
 	if cand.NodeKeyText != "" {
 		r.ui.Say("  Node key:         %s", cand.NodeKeyText)
 	}
-	r.ui.Say("  SAS fingerprint:  %s", sas.String())
+	r.ui.Say("  SAS fingerprint:  %s", r.ui.HighlightSAS(sas.String()))
 
 	if expectedMember != "" {
 		if cand.Handle == "" || !strings.EqualFold(expectedMember, cand.Handle) {
@@ -1032,7 +1032,7 @@ func (r *lockRunner) runApproveSite(ctx context.Context, pen, rawFQDN, rawTarget
 		r.ui.Say("  Next site_seq:    %d", cand.NextSiteSeq)
 	}
 	r.ui.Say("  Signing authority: %s", signerMode)
-	r.ui.Say("  Site SAS:         %s", sas.String())
+	r.ui.Say("  Site SAS:         %s", r.ui.HighlightSAS(sas.String()))
 
 	// Global --yes NEVER bypasses out-of-band Site SAS confirmation (H-4 / Gate 8c).
 	if normalizedSAS != "" {
@@ -1247,7 +1247,7 @@ func (r *lockRunner) runRemoveKey(ctx context.Context, pen, rawKeyID, rawReason,
 	}
 	r.ui.Say("  Reason:           %s", reason)
 	if sas.Numeric != "" {
-		r.ui.Say("  SAS fingerprint:  %s", sas.String())
+		r.ui.Say("  SAS fingerprint:  %s", r.ui.HighlightSAS(sas.String()))
 	}
 
 	var confirmedCarryHashes []string

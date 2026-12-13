@@ -1063,6 +1063,7 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		`"hogman join --server " + clean`,
 		`& "$env:USERPROFILE\\hogman.exe" join --server `,
 		"item.isComputer && (!baseline || !baseline.has(item.key))",
+		"reqPayload.verified_console_site_sas = item.consoleSiteSASCode",
 	} {
 		if !strings.Contains(jsText, want) {
 			t.Fatalf("app.js missing expected connect modal behavior %q", want)
@@ -1077,6 +1078,8 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		"eval(",
 		"Open account & billing",
 		"/#settings",
+		"Site check code:",
+		"Console address:",
 	} {
 		if strings.Contains(jsText, forbidden) {
 			t.Errorf("app.js must never contain %q", forbidden)

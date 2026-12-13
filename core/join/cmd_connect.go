@@ -311,12 +311,15 @@ func quietDaemonLogger(w io.Writer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelWarn}))
 }
 
-func (r *connectRunner) resolveDaemonLogger(daemonMode bool) *slog.Logger {
-	verbose := platform.Verbose()
-	if r.verboseFn != nil {
-		verbose = r.verboseFn()
+func (r *connectRunner) isVerbose() bool {
+	if r != nil && r.verboseFn != nil {
+		return r.verboseFn()
 	}
-	if verbose || daemonMode {
+	return platform.Verbose()
+}
+
+func (r *connectRunner) resolveDaemonLogger(daemonMode bool) *slog.Logger {
+	if r.isVerbose() || daemonMode {
 		return fsutil.DaemonLogger()
 	}
 	var errOut io.Writer
@@ -521,7 +524,7 @@ func (r *connectRunner) runSetPrimaryPen(ctx context.Context, hostsBase, penQuer
 	}
 
 	r.ui.Say("✓ Primary console pen set to %s", sum.Zone)
-	printPrimaryConsoleApproval(r.ui, sum, false)
+	printPrimaryConsoleApproval(r.ui, sum, false, r.isVerbose())
 
 	_ = d.Close()
 	if wasRunning && r.startService != nil {
@@ -759,9 +762,8 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 		return errorf("could not connect to %s: %v", req.Zone, err)
 	}
 
-	printConnectSummary(r.ui, sum)
-
 	if o.foreground {
+		printConnectSummary(r.ui, sum, r.isVerbose())
 		if sum.ConsoleEnabled && sum.ConsoleFQDN != "" && r.newRemoteConsole != nil {
 			if consoleSrv != nil {
 				_ = consoleSrv.Close()
@@ -779,16 +781,21 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 	}
 
 	closeAll()
+	var daemonStatusNote string
 	if r.startService != nil {
 		managed, _, serr := r.startService(hostsBase, o.noService)
 		if serr != nil {
 			return errorf("connected %s, but could not start background host daemon: %v", sum.Zone, serr)
 		}
 		if managed {
-			r.ui.Say("  Host daemon is running in the background and starts automatically at login.")
+			daemonStatusNote = "Host daemon is running in the background and starts automatically at login."
 		} else {
-			r.ui.Say("  Host daemon is running in the background until restart.")
+			daemonStatusNote = "Host daemon is running in the background until restart."
 		}
+	}
+	printConnectSummary(r.ui, sum, r.isVerbose())
+	if r.isVerbose() && daemonStatusNote != "" {
+		r.ui.Say("  %s", daemonStatusNote)
 	}
 	return nil
 }
@@ -882,26 +889,28 @@ func activePrimaryConsoleFQDN(st hostd.DaemonStatus) string {
 	return ""
 }
 
-func printConnectSummary(u *ui.UI, sum *hostd.PenSummary) {
+func printConnectSummary(u *ui.UI, sum *hostd.PenSummary, verbose bool) {
 	if u == nil || sum == nil {
 		return
 	}
 	if sum.Primary && sum.ConsoleEnabled {
-		u.Say("\n✓ Connected this machine to %s (primary console pen)", sum.Zone)
+		u.Say("\n✓ Connected this computer to %s", sum.Zone)
 	} else {
-		u.Say("\n✓ Connected this machine to %s (shares-only)", sum.Zone)
+		u.Say("\n✓ Connected this computer to %s (shares-only)", sum.Zone)
 	}
 	if sum.PenLocked {
-		printPrimaryConsoleApproval(u, sum, true)
+		printPrimaryConsoleApproval(u, sum, true, verbose)
 		return
 	}
-	if sum.NodePubKeyHex != "" {
-		u.Say("  Node key:         nodekey:%s", sum.NodePubKeyHex)
+	if verbose {
+		if sum.NodePubKeyHex != "" {
+			u.Say("  Node key:           nodekey:%s", sum.NodePubKeyHex)
+		}
+		u.Say("  Mode:               shares-only (remote machine console disabled)")
 	}
-	u.Say("  Mode:             shares-only (remote machine console disabled)")
 }
 
-func printPrimaryConsoleApproval(u *ui.UI, sum *hostd.PenSummary, includeDeviceApprove bool) {
+func printPrimaryConsoleApproval(u *ui.UI, sum *hostd.PenSummary, includeDeviceApprove, verbose bool) {
 	if u == nil || sum == nil {
 		return
 	}
@@ -909,20 +918,44 @@ func printPrimaryConsoleApproval(u *ui.UI, sum *hostd.PenSummary, includeDeviceA
 	if sum.NodePubKeyHex != "" {
 		nodeKey = "nodekey:" + sum.NodePubKeyHex
 	}
+	needDevice := includeDeviceApprove && nodeKey != ""
+	needSite := sum.ConsoleEnabled && sum.ConsoleFQDN != "" && nodeKey != ""
+
+	if !verbose {
+		if includeDeviceApprove && sum.DeviceSAS != "" {
+			u.Say("\n  Verification code:  %s", u.HighlightSAS(sum.DeviceSAS))
+		} else if !includeDeviceApprove && sum.ConsoleEnabled && sum.ConsoleSiteSAS != "" {
+			u.Say("\n  Verification code:  %s", u.HighlightSAS(sum.ConsoleSiteSAS))
+		}
+		if needDevice || needSite {
+			target := "this computer"
+			if !needDevice {
+				target = "this computer's control panel"
+			}
+			if sum.Zone != "" {
+				u.Say("\nNext: Approve %s in your Hogman dashboard (verify the code matches):", target)
+				u.Say("  https://my.<your-name>.%s/", sum.Zone)
+			} else {
+				u.Say("\nNext: Approve %s in your Hogman dashboard on your main computer (verify the code matches).", target)
+			}
+		}
+		return
+	}
+
 	if sum.DeviceSAS != "" {
-		u.Say("  Verification code: %s", sum.DeviceSAS)
+		u.Say("  Verification code:  %s", u.HighlightSAS(sum.DeviceSAS))
 	}
 	if sum.ConsoleEnabled && sum.ConsoleFQDN != "" {
 		if sum.ConsoleSiteSAS != "" {
-			u.Say("  Site check code:   %s", sum.ConsoleSiteSAS)
+			u.Say("  Site check code:    %s", u.HighlightSAS(sum.ConsoleSiteSAS))
 		}
-		u.Say("  Control panel:     https://%s/", sum.ConsoleFQDN)
+		u.Say("  Control panel:      https://%s/", sum.ConsoleFQDN)
 	}
 	if nodeKey != "" {
-		u.Say("  Machine key:       %s", nodeKey)
+		u.Say("  Machine key:        %s", nodeKey)
 	}
 	if sum.OwnerMemberUID != "" {
-		u.Say("  Owner member ID:   %s", sum.OwnerMemberUID)
+		u.Say("  Owner member ID:    %s", sum.OwnerMemberUID)
 	}
 
 	bin := cliBinaryName()
@@ -931,13 +964,11 @@ func printPrimaryConsoleApproval(u *ui.UI, sum *hostd.PenSummary, includeDeviceA
 		penFlag = " --pen " + pen
 	}
 
-	needDevice := includeDeviceApprove && nodeKey != ""
-	needSite := sum.ConsoleEnabled && sum.ConsoleFQDN != "" && nodeKey != ""
 	if needDevice || needSite {
 		if needDevice {
-			u.Say("\nNext — approve this machine on your main computer (verify the 6-digit code above matches):")
+			u.Say("\nNext — approve this computer on your main computer (verify the 6-digit code above matches):")
 		} else {
-			u.Say("\nNext — approve this machine's control panel on your main computer (verify the 6-digit code above matches):")
+			u.Say("\nNext — approve this computer's control panel on your main computer (verify the 6-digit code above matches):")
 		}
 		if sum.Zone != "" {
 			u.Say("\n  Option 1 (recommended): Approve in your Hogman dashboard on your main computer:")

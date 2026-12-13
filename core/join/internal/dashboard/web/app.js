@@ -1023,22 +1023,14 @@
         if (item.sasWords) {
           sasBlock.appendChild(el("div", "sas-words", item.sasWords));
         }
-      }
-      if (hasConsoleSiteSAS) {
-        const siteWrap = item.sasCode ? el("div", "sas-divider") : sasBlock;
-        const consoleLine = el("div", "sas-line");
-        consoleLine.appendChild(el("span", "muted", "Console address:"));
-        consoleLine.appendChild(el("code", "", item.consoleFQDN));
-        siteWrap.appendChild(consoleLine);
-
+      } else if (hasConsoleSiteSAS) {
         const siteSASLine = el("div", "sas-line");
-        siteSASLine.appendChild(el("span", "", "Site check code:"));
+        siteSASLine.appendChild(el("span", "", "Verify code matches that computer:"));
         siteSASLine.appendChild(el("span", "sas-code", item.consoleSiteSASCode));
-        siteWrap.appendChild(siteSASLine);
+        sasBlock.appendChild(siteSASLine);
         if (item.consoleSiteSASWords) {
-          siteWrap.appendChild(el("div", "sas-words", item.consoleSiteSASWords));
+          sasBlock.appendChild(el("div", "sas-words", item.consoleSiteSASWords));
         }
-        if (siteWrap !== sasBlock) sasBlock.appendChild(siteWrap);
       }
       card.appendChild(sasBlock);
     }

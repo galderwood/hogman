@@ -45,12 +45,12 @@ func TestParseWindowsRunAgentDir(t *testing.T) {
 		t.Fatalf("ParseWindowsRunAgentDir(agent) = %q", got)
 	}
 
-	shareCmd, err := RenderWindowsRunCommand(`C:\Program Files\Hogman\hogman.exe`, "share", `C:\Users\My User\hogman-shares\north\blog`)
+	hostdCmd, err := RenderWindowsRunCommand(`C:\Program Files\Hogman\hogman.exe`, "hostd", `C:\Users\My User\hogman-hosts`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := ParseWindowsRunAgentDir(shareCmd); got != `C:\Users\My User\hogman-shares\north\blog` {
-		t.Fatalf("ParseWindowsRunAgentDir(share) = %q", got)
+	if got := ParseWindowsRunAgentDir(hostdCmd); got != `C:\Users\My User\hogman-hosts` {
+		t.Fatalf("ParseWindowsRunAgentDir(hostd) = %q", got)
 	}
 
 	legacy := `"C:\hogman\hogman-join.exe" agent "C:\Users\Bob\hogman\pen.example"`

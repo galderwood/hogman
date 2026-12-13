@@ -413,7 +413,7 @@ func resolveConfinedDir(root *os.Root, realHome, rel string, protected []resolve
 // resolves to an existing directory strictly inside homeDir, is not homeDir
 // itself, does not escape via symlinks, does not enter hidden (dot) or OS
 // application-data directories (~/Library, ~/AppData), and does not overlap
-// any protectedDirs (such as Hogman's own ConfigBase, SharesBase, or HostsBase).
+// any protectedDirs (such as Hogman's own ConfigBase or HostsBase).
 func ValidateShareFolder(homeDir, rawPath string, protectedDirs ...string) (string, error) {
 	cand := strings.TrimSpace(rawPath)
 	if cand == "" {

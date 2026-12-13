@@ -20,7 +20,7 @@ import (
 
 func TestDeletedRunningAgentSurfacesEverywhereAndKeepsFiles(t *testing.T) {
 	cfgBase := t.TempDir()
-	sharesDir := t.TempDir()
+	hostsDir := t.TempDir()
 	zone := "gone.pens.hogman.network"
 	penDir := filepath.Join(cfgBase, zone)
 	if err := os.MkdirAll(penDir, 0o700); err != nil {
@@ -72,7 +72,7 @@ func TestDeletedRunningAgentSurfacesEverywhereAndKeepsFiles(t *testing.T) {
 	}
 
 	// 2. hogman status reports deleted — run ~/hogman leave <zone> (and deleted:true in JSON).
-	stOut := buildStatusOutput(cfgBase, sharesDir)
+	stOut := buildStatusOutput(cfgBase, hostsDir)
 	if len(stOut.Pens) != 1 {
 		t.Fatalf("buildStatusOutput.Pens = %+v, want 1", stOut.Pens)
 	}
@@ -82,7 +82,7 @@ func TestDeletedRunningAgentSurfacesEverywhereAndKeepsFiles(t *testing.T) {
 	}
 
 	// 3. hogman doctor reports fail (rep.OK == false) with leave hint even when no external probe is supplied.
-	rep := runDoctor(cfgBase, sharesDir, "/usr/local/bin/hogman")
+	rep := runDoctor(cfgBase, hostsDir, "/usr/local/bin/hogman")
 	var found *doctorCheck
 	for i := range rep.Checks {
 		if rep.Checks[i].Name == "pen:"+zone {
@@ -105,7 +105,7 @@ func TestDeletedRunningAgentSurfacesEverywhereAndKeepsFiles(t *testing.T) {
 
 func TestDoctorProbesUpPensInParallelAndFailsOnlyOnConfirmedDelete(t *testing.T) {
 	cfgBase := t.TempDir()
-	sharesDir := t.TempDir()
+	hostsDir := t.TempDir()
 
 	startLivePen := func(zone string) {
 		t.Helper()
@@ -157,7 +157,7 @@ func TestDoctorProbesUpPensInParallelAndFailsOnlyOnConfirmedDelete(t *testing.T)
 	var arrivedMu sync.Mutex
 	arrived := 0
 	allArrived := make(chan struct{})
-	rep := runDoctorWithProbe(cfgBase, sharesDir, "/usr/local/bin/hogman", func(cfg *state.AgentConfig) penapi.PenStatus {
+	rep := runDoctorWithProbe(cfgBase, hostsDir, "/usr/local/bin/hogman", func(cfg *state.AgentConfig) penapi.PenStatus {
 		arrivedMu.Lock()
 		arrived++
 		if arrived == 3 {
@@ -197,7 +197,7 @@ func TestDoctorProbesUpPensInParallelAndFailsOnlyOnConfirmedDelete(t *testing.T)
 	}
 
 	// Verify offline + live pens without any deleted pen keep rep.OK == true.
-	repOnline := runDoctorWithProbe(cfgBase, sharesDir, "/usr/local/bin/hogman", func(cfg *state.AgentConfig) penapi.PenStatus {
+	repOnline := runDoctorWithProbe(cfgBase, hostsDir, "/usr/local/bin/hogman", func(cfg *state.AgentConfig) penapi.PenStatus {
 		return penapi.PenStatus{Kind: penapi.PenStatusUnreachable, Err: fmt.Errorf("offline")}
 	})
 	for _, zone := range []string{goneZone, offlineZone, liveZone} {

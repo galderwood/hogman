@@ -23,11 +23,6 @@ func UnitPath(zone string) string {
 	return filepath.Join(base, "systemd", "user", UnitName(zone))
 }
 
-func ShareUnitPath(c *state.ShareConfig) string {
-	base, _ := os.UserConfigDir()
-	return filepath.Join(base, "systemd", "user", ShareUnitName(c))
-}
-
 func HostdUnitPath() string {
 	base, _ := os.UserConfigDir()
 	return filepath.Join(base, "systemd", "user", HostdUnitName)
@@ -44,11 +39,6 @@ func ConfiguredAgentBinary(zone string) string {
 		return ""
 	}
 	return ParseSystemdUnitExecBinary(string(b))
-}
-
-func ShareServiceConfigured(c *state.ShareConfig) bool {
-	_, err := os.Stat(ShareUnitPath(c))
-	return err == nil
 }
 
 func HostdServiceConfigured() bool {
@@ -78,7 +68,7 @@ func haveUserSystemd() bool {
 
 // systemdUnitOwnership checks whether unit (loaded in systemd --user or on disk
 // at unitPath) belongs to dir. Only returns owned=true when the unit's
-// `agent <dir>` / `__share-run <dir>` argument matches dir (or exists at
+// `agent <dir>` / `__hostd-run <dir>` argument matches dir (or exists at
 // unitPath without a conflicting dir), preventing an alternate-XDG_CONFIG_HOME
 // invocation from stopping another config base's live systemd user service.
 func systemdUnitOwnership(unit, unitPath, dir string) (owned bool, foreignDir string) {
@@ -184,17 +174,6 @@ func StartExistingBinary(bin, dir string, c *state.AgentConfig, noService bool, 
 func RewriteAgentService(bin, dir string, c *state.AgentConfig) error {
 	unit := RenderSystemdUnit(c.Zone, bin, dir)
 	if err := fsutil.WriteFileAtomic(UnitPath(c.Zone), []byte(unit), 0o644); err != nil {
-		return err
-	}
-	if haveUserSystemd() {
-		_, _ = systemctlRun(systemctlBin(), "--user", "daemon-reload")
-	}
-	return nil
-}
-
-func RewriteShareService(bin, dir string, c *state.ShareConfig) error {
-	unit := RenderShareSystemdUnit(c, bin, dir)
-	if err := fsutil.WriteFileAtomic(ShareUnitPath(c), []byte(unit), 0o644); err != nil {
 		return err
 	}
 	if haveUserSystemd() {
@@ -330,57 +309,6 @@ func linuxLingerEnabled() bool {
 	}
 	out, err := Run(lc, "show-user", name, "-p", "Linger", "--value")
 	return err == nil && strings.EqualFold(strings.TrimSpace(out), "yes")
-}
-
-func StartShareServiceWithBinary(bin, dir string, c *state.ShareConfig, noService bool, note func(string, ...any)) (bool, int, error) {
-	logPath := filepath.Join(dir, "share.log")
-	if noService || !haveUserSystemd() {
-		if !noService {
-			emitNote(note, "no user service manager here; running in the background until restart")
-		}
-		pid, err := SpawnDetached(logPath, bin, "__share-run", dir)
-		return false, pid, err
-	}
-	if owned, foreignDir := systemdUnitOwnership(ShareUnitName(c), ShareUnitPath(c), dir); !owned && foreignDir != "" {
-		emitNote(note, "leaving existing %s share user service alone (belongs to %s); running in the background until restart", c.FQDN(), foreignDir)
-		pid, serr := SpawnDetached(logPath, bin, "__share-run", dir)
-		return false, pid, serr
-	}
-	existed := ShareServiceConfigured(c)
-	unit := RenderShareSystemdUnit(c, bin, dir)
-	if out, err := installSystemdUnit(ShareUnitName(c), ShareUnitPath(c), unit, !existed); err != nil {
-		if out == "" {
-			return false, 0, err
-		}
-		return false, 0, clierr.Errorf("could not start the background service: %v\n%s", err, out)
-	}
-	emitNote(note, "it will start by itself when you log in")
-	if !linuxLingerEnabled() {
-		if name := currentUsername(); name != "" {
-			emitNote(note, "to keep running after you log out (e.g. on a server): sudo loginctl enable-linger %s", name)
-		} else {
-			emitNote(note, "to keep running after you log out (e.g. on a server): sudo loginctl enable-linger $USER")
-		}
-	}
-	return true, 0, nil
-}
-
-func StopShareService(c *state.ShareConfig) {
-	unit := ShareUnitName(c)
-	path := ShareUnitPath(c)
-	dir := state.ShareDir(c.Zone, c.Name)
-	if owned, foreignDir := systemdUnitOwnership(unit, path, dir); owned {
-		if haveUserSystemd() {
-			sc := systemctlBin()
-			_, _ = systemctlRun(sc, "--user", "disable", "--now", unit)
-			_ = os.Remove(path)
-			_, _ = systemctlRun(sc, "--user", "daemon-reload")
-			return
-		}
-		_ = os.Remove(path)
-	} else if foreignDir != "" {
-		_, _ = fmt.Fprintf(os.Stderr, "  leaving existing %s share user service alone (belongs to %s)\n", c.FQDN(), foreignDir)
-	}
 }
 
 // StartHostdServiceWithBinary starts the multiplexed host daemon as a systemd

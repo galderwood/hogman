@@ -61,7 +61,6 @@ type ServerOptions struct {
 	Backend           Backend               // required (*hostd.Daemon or test fake)
 	ParseConnectToken ParseConnectTokenFunc // optional; enables POST /api/pens/connect
 	ConfigBase        string
-	SharesBase        string
 	HostsBase         string
 	HomeDir           string
 	Mode              Mode
@@ -281,9 +280,6 @@ func NewServer(opts ServerOptions) (*Server, error) {
 
 	if opts.ConfigBase == "" {
 		opts.ConfigBase = state.ConfigBase()
-	}
-	if opts.SharesBase == "" {
-		opts.SharesBase = state.SharesBase()
 	}
 	if opts.HostsBase == "" {
 		opts.HostsBase = state.HostsBase()
@@ -805,7 +801,7 @@ func (s *Server) handleAuthExchange(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) protectedDirs() []string {
-	return []string{s.opts.ConfigBase, s.opts.SharesBase, s.opts.HostsBase}
+	return []string{s.opts.ConfigBase, s.opts.HostsBase}
 }
 
 func (s *Server) ownInternalPorts() (map[int]bool, error) {

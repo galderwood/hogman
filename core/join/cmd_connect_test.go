@@ -1206,7 +1206,7 @@ func TestConnectSetPrimaryPenAndDisconnect(t *testing.T) {
 			ui:         &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
 			waitSignal: func(context.Context) error { return nil },
 		}
-		if err := rOwn.waitForegroundDaemon(context.Background(), hostsBase, dOwn, nil); err != nil {
+		if err := rOwn.waitForegroundDaemon(context.Background(), hostsBase, dOwn, nil, false); err != nil {
 			t.Fatalf("waitForegroundDaemon(own): %v", err)
 		}
 		if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
@@ -1220,7 +1220,7 @@ func TestConnectSetPrimaryPenAndDisconnect(t *testing.T) {
 				return os.WriteFile(pidPath, []byte(strconv.Itoa(otherPID)+"\n"), 0o600)
 			},
 		}
-		if err := rForeign.waitForegroundDaemon(context.Background(), hostsBase, dForeign, nil); err != nil {
+		if err := rForeign.waitForegroundDaemon(context.Background(), hostsBase, dForeign, nil, false); err != nil {
 			t.Fatalf("waitForegroundDaemon(foreign overwrite): %v", err)
 		}
 		raw, err := os.ReadFile(pidPath)
@@ -1478,10 +1478,8 @@ func TestUnifiedJoinRoleCrossChecksLeaveAndStatus(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
 		cfgBase := filepath.Join(root, "pens")
-		sharesBase := filepath.Join(root, "shares")
 		hostsBase := filepath.Join(root, "hosts")
 		_ = os.MkdirAll(cfgBase, 0o700)
-		_ = os.MkdirAll(sharesBase, 0o700)
 		_ = os.MkdirAll(hostsBase, 0o700)
 
 		zone := "alpha.pens.example.com"
@@ -1500,7 +1498,7 @@ func TestUnifiedJoinRoleCrossChecksLeaveAndStatus(t *testing.T) {
 			t.Fatalf("SavePenConfig: %v", err)
 		}
 
-		st := buildStatusOutputWithHosts(cfgBase, sharesBase, hostsBase)
+		st := buildStatusOutput(cfgBase, hostsBase)
 		if len(st.Servers) != 1 || st.Servers[0].Zone != zone || !st.Servers[0].Primary || !st.Servers[0].ConsoleEnabled {
 			t.Fatalf("status Servers = %+v", st.Servers)
 		}
@@ -1510,7 +1508,6 @@ func TestUnifiedJoinRoleCrossChecksLeaveAndStatus(t *testing.T) {
 		lr := &leaveRunner{
 			ui:         &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
 			configBase: func() string { return cfgBase },
-			sharesBase: func() string { return sharesBase },
 			hostsBase:  func() string { return hostsBase },
 			disconnectHostPen: func(_ context.Context, _ string, penQuery string, _ options) error {
 				gotDiscZone = penQuery
@@ -1536,6 +1533,162 @@ func TestUnifiedJoinRoleCrossChecksLeaveAndStatus(t *testing.T) {
 		gotDiscZone = ""
 		if err := lr.leaveCmd([]string{"alpha"}, options{leaveServer: true}); err != nil || gotDiscZone != zone {
 			t.Fatalf("leave --server alpha: err=%v got=%q", err, gotDiscZone)
+		}
+	})
+}
+
+func TestJoinServerStateDirAndEnrollOnly(t *testing.T) {
+	t.Run("CLI rejects --enroll-only and --state-dir without --server", func(t *testing.T) {
+		for _, argv := range [][]string{
+			{"join", "--enroll-only", "https://alpha.gate.example.com/join#t=abc"},
+			{"join", "--state-dir", "/tmp/sealed", "https://alpha.gate.example.com/join#t=abc"},
+		} {
+			var errBuf bytes.Buffer
+			rc := runCLI(argv, cliHandlers{
+				out:    &bytes.Buffer{},
+				errOut: &errBuf,
+				join:   func(string, options) error { t.Fatalf("join should not run for %v", argv); return nil },
+			})
+			if rc != 2 || !strings.Contains(errBuf.String(), "--server") {
+				t.Fatalf("argv=%v: rc=%d err=%q, want exit 2 mentioning --server", argv, rc, errBuf.String())
+			}
+		}
+	})
+
+	t.Run("join --server --no-console --enroll-only --state-dir --link-stdin enrolls cleanly without touching HOME or OS services", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(fakeHome, ".config"))
+		t.Setenv("AppData", filepath.Join(fakeHome, "AppData"))
+
+		stateDir := filepath.Join(t.TempDir(), "sealed-state")
+		const zone = "alpha.pens.example.com"
+
+		var outBuf, errBuf bytes.Buffer
+		u := &ui.UI{
+			In:           strings.NewReader("https://alpha.gate.example.com/join#s=k7m4-p9x2-q3w8\n"),
+			Out:          &outBuf,
+			Err:          &errBuf,
+			IsTerminalFn: func() bool { return false },
+		}
+
+		// Verify CLI flag wiring reads --link-stdin, --state-dir, --enroll-only, --hostname cleanly.
+		var parsedO options
+		rc := runCLI([]string{
+			"join", "--server", "--no-console", "--no-service", "--enroll-only",
+			"--state-dir", stateDir, "--hostname", "sealed-box", "--link-stdin",
+		}, cliHandlers{
+			ui:     u,
+			out:    &outBuf,
+			errOut: &errBuf,
+			connect: func(_ context.Context, o options) error {
+				parsedO = o
+				return nil
+			},
+		})
+		if rc != 0 || !parsedO.joinServer || !parsedO.enrollOnly || !parsedO.noConsole || !parsedO.noService || !parsedO.linkStdin || parsedO.stateDir != stateDir || parsedO.hostname != "sealed-box" {
+			t.Fatalf("CLI wiring: rc=%d o=%+v err=%q", rc, parsedO, errBuf.String())
+		}
+
+		// Execute runner directly with fake daemon.
+		var openedBase string
+		var serviceStarted bool
+		d := &fakeConnectDaemon{
+			connectFn: func(_ context.Context, req hostd.ConnectRequest) (*hostd.PenSummary, error) {
+				return &hostd.PenSummary{
+					Zone:          req.Zone,
+					PenLocked:     true,
+					NodePubKeyHex: strings.Repeat("ab", 32),
+					DeviceSAS:     "123-456",
+				}, nil
+			},
+		}
+		r := &connectRunner{
+			ui: u,
+			parseConnectToken: func(_, _ string) console.ParseConnectTokenFunc {
+				return func(_ context.Context, raw string) (hostd.ConnectRequest, error) {
+					if raw != "https://alpha.gate.example.com/join#s=k7m4-p9x2-q3w8" {
+						t.Fatalf("unexpected raw token %q", raw)
+					}
+					return hostd.ConnectRequest{
+						Zone:        zone,
+						LoginServer: "https://alpha.gate.example.com",
+						PenLocked:   true,
+					}, nil
+				}
+			},
+			openDaemonWithLogger: func(base string, _ *slog.Logger) (connectDaemon, error) {
+				openedBase = base
+				return d, nil
+			},
+			startService: func(string, bool) (bool, int, error) {
+				serviceStarted = true
+				return false, 0, nil
+			},
+			hostsBase: func() string {
+				t.Fatal("hostsBase() must NOT be called when --state-dir is set")
+				return ""
+			},
+		}
+
+		outBuf.Reset()
+		errBuf.Reset()
+		if err := r.run(context.Background(), parsedO); err != nil {
+			t.Fatalf("r.run(--enroll-only --state-dir): %v", err)
+		}
+		absStateDir, _ := filepath.Abs(stateDir)
+		if openedBase != absStateDir {
+			t.Fatalf("openedBase = %q, want %q", openedBase, absStateDir)
+		}
+		if d.started || !d.closed || serviceStarted {
+			t.Fatalf("daemon/service state: started=%v closed=%v serviceStarted=%v, want false/true/false", d.started, d.closed, serviceStarted)
+		}
+		if len(d.connectReqs) != 1 || !d.connectReqs[0].NoConsole || d.connectReqs[0].Hostname != "sealed-box" {
+			t.Fatalf("connectReqs = %+v, want NoConsole=true Hostname=sealed-box", d.connectReqs)
+		}
+		if _, err := os.Stat(filepath.Join(absStateDir, "hostd.pid")); !os.IsNotExist(err) {
+			t.Fatalf("enroll-only must not leave hostd.pid, stat err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(absStateDir, hostd.IPCSockFilename)); !os.IsNotExist(err) {
+			t.Fatalf("enroll-only must not create IPC socket, stat err=%v", err)
+		}
+		homeEntries, err := os.ReadDir(fakeHome)
+		if err != nil || len(homeEntries) != 0 {
+			t.Fatalf("--state-dir touched $HOME: entries=%v err=%v", homeEntries, err)
+		}
+		gotOut := outBuf.String()
+		if !strings.Contains(gotOut, "Enrolled server on "+zone) || !strings.Contains(gotOut, "123-456") {
+			t.Fatalf("unexpected enroll-only summary:\n%s", gotOut)
+		}
+
+		// Re-enrollment into an already-initialized state dir disconnects the prior pen first.
+		u.In = strings.NewReader("https://alpha.gate.example.com/join#s=k7m4-p9x2-q3w8\n")
+		d2 := &fakeConnectDaemon{
+			status: hostd.DaemonStatus{
+				Pens: []hostd.PenSummary{{Zone: zone}},
+			},
+		}
+		r.openDaemonWithLogger = func(string, *slog.Logger) (connectDaemon, error) { return d2, nil }
+		outBuf.Reset()
+		if err := r.run(context.Background(), parsedO); err != nil {
+			t.Fatalf("re-enroll into existing state dir failed: %v", err)
+		}
+		if len(d2.disconnectCalls) != 1 || d2.disconnectCalls[0].zone != zone || d2.disconnectCalls[0].deleteDevice {
+			t.Fatalf("expected clean local disconnect before re-enroll, got %+v", d2.disconnectCalls)
+		}
+		if len(d2.connectReqs) != 1 || !d2.closed {
+			t.Fatalf("expected re-enroll ConnectPen + Close, got reqs=%d closed=%v", len(d2.connectReqs), d2.closed)
+		}
+
+		// Reject conflicting flags with --enroll-only.
+		for _, badO := range []options{
+			{joinServer: true, enrollOnly: true, foreground: true, connectCode: "x"},
+			{joinServer: true, enrollOnly: true, setPrimaryPen: zone},
+			{joinServer: true, enrollOnly: true, disconnectPen: zone},
+		} {
+			if err := r.run(context.Background(), badO); err == nil {
+				t.Fatalf("expected error for conflicting flags %+v", badO)
+			}
 		}
 	})
 }

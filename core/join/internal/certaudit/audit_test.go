@@ -64,7 +64,6 @@ func TestAuditCertsHostsBaseHostnamesAndACMESerials(t *testing.T) {
 
 	tmp := t.TempDir()
 	cfgBase := filepath.Join(tmp, "hogman")
-	sharesDir := filepath.Join(tmp, "hogman-shares")
 	hostsDir := filepath.Join(tmp, "hogman-hosts")
 	zone := "meadow.pens.example.test"
 
@@ -135,7 +134,6 @@ func TestAuditCertsHostsBaseHostnamesAndACMESerials(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		r := NewRunner(&ui.UI{Out: &out, Err: &errBuf}, "test", "hogman")
 		r.configBase = func() string { return cfgBase }
-		r.sharesBase = func() string { return sharesDir }
 		r.hostsBase = func() string { return hostsDir }
 		r.now = func() time.Time { return time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC) }
 		r.ctBaseURL = ctSrv.URL + "/"

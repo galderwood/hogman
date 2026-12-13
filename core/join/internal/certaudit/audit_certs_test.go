@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/galderwood/hogman/core/join/internal/agent"
+	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
@@ -172,7 +173,7 @@ func TestAuditCertsRunnerEndToEndAndPrivacyGuards(t *testing.T) {
 	t.Parallel()
 	zone := "meadow.pens.hogman.network"
 	base := t.TempDir()
-	sharesDir := t.TempDir()
+	hostsDir := t.TempDir()
 
 	penDir := filepath.Join(base, zone)
 	if err := os.MkdirAll(penDir, 0o700); err != nil {
@@ -186,17 +187,15 @@ func TestAuditCertsRunnerEndToEndAndPrivacyGuards(t *testing.T) {
 	if err := cfg.Save(penDir); err != nil {
 		t.Fatal(err)
 	}
-	// Configure one local share on this device (also recognized alongside /api/directory).
-	localShareDir := filepath.Join(sharesDir, zone, "notes")
-	if err := os.MkdirAll(localShareDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := (&state.ShareConfig{
+	// Configure one local hostd share on this device (also recognized alongside /api/directory).
+	if err := hostd.SavePenConfig(hostsDir, &hostd.PenConfig{
+		Version:     hostd.PenConfigVersion,
 		Zone:        zone,
-		Name:        "notes",
 		LoginServer: cfg.LoginServer,
-		Target:      "http://127.0.0.1:8080",
-	}).Save(localShareDir); err != nil {
+		Shares: []hostd.ShareSpec{
+			{FQDN: "notes." + zone, Name: "notes", Target: "http://127.0.0.1:8080"},
+		},
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -221,7 +220,7 @@ func TestAuditCertsRunnerEndToEndAndPrivacyGuards(t *testing.T) {
 		return &Runner{
 			ui:         &ui.UI{Out: out, Err: errOut},
 			configBase: func() string { return base },
-			sharesBase: func() string { return sharesDir },
+			hostsBase:  func() string { return hostsDir },
 			now:        func() time.Time { return time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC) },
 			sourceName: "crt.sh",
 			ctBaseURL:  ctSrv.URL + "/",
@@ -353,7 +352,7 @@ func TestAuditCertsLocalShareCertSerialVerification(t *testing.T) {
 	zone := "meadow.pens.hogman.network"
 	shareFQDN := "notes." + zone
 	base := t.TempDir()
-	sharesDir := t.TempDir()
+	hostsDir := t.TempDir()
 
 	penDir := filepath.Join(base, zone)
 	if err := os.MkdirAll(penDir, 0o700); err != nil {
@@ -367,20 +366,18 @@ func TestAuditCertsLocalShareCertSerialVerification(t *testing.T) {
 	if err := cfg.Save(penDir); err != nil {
 		t.Fatal(err)
 	}
-	localShareDir := filepath.Join(sharesDir, zone, "notes")
-	if err := os.MkdirAll(localShareDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := (&state.ShareConfig{
+	if err := hostd.SavePenConfig(hostsDir, &hostd.PenConfig{
+		Version:     hostd.PenConfigVersion,
 		Zone:        zone,
-		Name:        "notes",
 		LoginServer: cfg.LoginServer,
-		Target:      "http://127.0.0.1:8080",
-	}).Save(localShareDir); err != nil {
+		Shares: []hostd.ShareSpec{
+			{FQDN: shareFQDN, Name: "notes", Target: "http://127.0.0.1:8080"},
+		},
+	}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Write a real leaf X.509 cert with known serial into CertMagic's shared store.
+	// Write a real leaf X.509 cert with known serial into the hostd pen's ACME store.
 	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -400,7 +397,11 @@ func TestAuditCertsLocalShareCertSerialVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	certDir := filepath.Join(sharesDir, "acme", "certificates", "acme-v02.api.letsencrypt.org-directory", shareFQDN)
+	acmeDir, err := state.HostPenACMEDir(hostsDir, zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := filepath.Join(acmeDir, "certificates", "acme-v02.api.letsencrypt.org-directory", shareFQDN)
 	if err := os.MkdirAll(certDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +422,7 @@ func TestAuditCertsLocalShareCertSerialVerification(t *testing.T) {
 		r := &Runner{
 			ui:         &ui.UI{Out: &out, Err: &errOut},
 			configBase: func() string { return base },
-			sharesBase: func() string { return sharesDir },
+			hostsBase:  func() string { return hostsDir },
 			now:        func() time.Time { return time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC) },
 			sourceName: "crt.sh",
 			ctBaseURL:  ctSrv.URL + "/",
@@ -467,7 +468,7 @@ func TestAuditCertsLocalShareCertSerialVerification(t *testing.T) {
 
 	// 1c. When that older serial IS recorded in acme/issued-serials,
 	// it is verified directly instead of reported as unverified.
-	histPath := filepath.Join(sharesDir, "acme", share.IssuedSerialsFilename)
+	histPath := filepath.Join(acmeDir, share.IssuedSerialsFilename)
 	if err := os.WriteFile(histPath, []byte(shareFQDN+" abcdef1122334455\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -534,16 +535,15 @@ func TestAuditCertsLocalShareCertSerialVerification(t *testing.T) {
 
 	// 3. When a local share's certificate storage cannot be read/found,
 	// audit-certs loudly warns instead of silently weakening verification.
-	missingShareDir := filepath.Join(sharesDir, zone, "blind")
-	if err := os.MkdirAll(missingShareDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := (&state.ShareConfig{
+	if err := hostd.SavePenConfig(hostsDir, &hostd.PenConfig{
+		Version:     hostd.PenConfigVersion,
 		Zone:        zone,
-		Name:        "blind",
 		LoginServer: cfg.LoginServer,
-		Target:      "http://127.0.0.1:8081",
-	}).Save(missingShareDir); err != nil {
+		Shares: []hostd.ShareSpec{
+			{FQDN: shareFQDN, Name: "notes", Target: "http://127.0.0.1:8080"},
+			{FQDN: "blind." + zone, Name: "blind", Target: "http://127.0.0.1:8081"},
+		},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	ctBody = `[
@@ -617,29 +617,30 @@ func TestAuditCertsHardening(t *testing.T) {
 		t.Fatalf("unexpected CommonName alongside known NameValue must fail audit: rep=%+v", repCN)
 	}
 
-	// 3. loadLocalShareCertInfo warns whenever the current leaf .crt is missing,
+	// 3. loadLocalHostCertInfo warns whenever the current leaf .crt is missing,
 	//    even when issued-serials history is present (while still loading history).
-	sharesDir := t.TempDir()
-	shareDir := filepath.Join(sharesDir, zone, "notes")
-	if err := os.MkdirAll(shareDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := (&state.ShareConfig{
+	hostsDir := t.TempDir()
+	if err := hostd.SavePenConfig(hostsDir, &hostd.PenConfig{
+		Version:     hostd.PenConfigVersion,
 		Zone:        zone,
-		Name:        "notes",
 		LoginServer: "https://" + zone,
-		Target:      "http://127.0.0.1:8080",
-	}).Save(shareDir); err != nil {
+		Shares: []hostd.ShareSpec{
+			{FQDN: "notes." + zone, Name: "notes", Target: "http://127.0.0.1:8080"},
+		},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	sharedACME := filepath.Join(sharesDir, "acme")
-	if err := os.MkdirAll(sharedACME, 0o700); err != nil {
+	hostACME, err := state.HostPenACMEDir(hostsDir, zone)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(sharedACME, share.IssuedSerialsFilename), []byte("notes."+zone+" deadbeef\n"), 0o600); err != nil {
+	if err := os.MkdirAll(hostACME, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	loaded, warns := loadLocalShareCertInfo(zone, sharesDir)
+	if err := os.WriteFile(filepath.Join(hostACME, share.IssuedSerialsFilename), []byte("notes."+zone+" deadbeef\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, warns := loadLocalHostCertInfo(zone, hostsDir)
 	if len(warns) != 1 || !strings.Contains(warns[0], "notes."+zone) {
 		t.Fatalf("expected warning when leaf .crt is missing despite history, got warns=%v", warns)
 	}
@@ -661,7 +662,7 @@ func TestAuditCertsHardening(t *testing.T) {
 
 func TestAuditCertsLocalDashboardCerts(t *testing.T) {
 	base := t.TempDir()
-	sharesDir := t.TempDir()
+	hostsDir := t.TempDir()
 	zone := "meadow.pens.hogman.network"
 	penDir := filepath.Join(base, zone)
 	if err := os.MkdirAll(penDir, 0o700); err != nil {
@@ -727,7 +728,7 @@ func TestAuditCertsLocalDashboardCerts(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		r := NewRunner(&ui.UI{Out: &out, Err: &errBuf}, "test", "hogman")
 		r.configBase = func() string { return base }
-		r.sharesBase = func() string { return sharesDir }
+		r.hostsBase = func() string { return hostsDir }
 		r.now = func() time.Time { return time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC) }
 		r.ctBaseURL = ctSrv.URL + "/"
 		r.ctClient = ctSrv.Client()

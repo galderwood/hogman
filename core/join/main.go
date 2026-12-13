@@ -39,14 +39,12 @@ type options struct {
 	alongside                   bool   // accepted for old scripts; it's the only way now
 	noService, noSystemProxy    bool
 	pen                         string // share/update: which pen
-	background                  bool   // share: explicit --background (now the default; kept for scripts)
-	foreground                  bool   // share: stay attached to the terminal (Ctrl-C to stop)
-	note                        string // share: one-line note for the pen directory
+	foreground                  bool   // join --server: stay attached to the terminal (Ctrl-C to stop)
+	note                        string // share / join --server: one-line note for the pen directory
 	noteSet                     bool
 	privateName                 bool   // share: allocate a random private hostname on the registrar
-	stateDir                    string // share: explicit state directory (container/sidecar deployments)
-	enrollOnly                  bool   // share: enroll state into --state-dir and exit 0
-	shareCode                   string // share: short one-time server share code (--code <pen>/<code>)
+	stateDir                    string // join --server / share: explicit state directory (sealed container/systemd deployments)
+	enrollOnly                  bool   // join --server: enroll server state and exit 0 without starting a daemon
 	upstreamHost                string // share: optional Host header override for unix:// upstreams
 	identityHeaders             bool   // share: pass verified X-Hogman-* caller identity headers to local upstreams
 	chromeID                    string // browser-setup: optional unpacked Chrome extension ID

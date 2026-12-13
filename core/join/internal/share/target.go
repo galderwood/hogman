@@ -19,18 +19,18 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/state"
 )
 
-const Usage = `hogman share: put something on your pen under its own name
+const Usage = `hogman share: put a port, local URL, or folder on a connected server pen
 
 usage:
-  hogman share                                         interactive walkthrough (pick a running port, folder, or LAN URL)
-  hogman share <name> <target>                         share from this computer (it must be on the pen)
-  hogman share <name> <target> '<server link>'         share from a computer that isn't on the pen
+  hogman share <name> <target>                         share from this server
   hogman share --private-name <target> [--note TEXT]   share under a random hostname (label stays inside the pen)
-  hogman share list                                    what this computer shares
+  hogman share <name> <target> --state-dir <dir>       serve in sealed foreground mode from an enrolled state dir
+  hogman share list                                    list what this server shares
   hogman share stop <name>                             take a share down and give its name back
 
+First connect this computer as a server with 'hogman join --server <code>'.
 <target> is a port on this computer (3000), a local web address
-(http://localhost:8080) or a folder (~/Photos or ./site) to serve as a website.
+(http://localhost:8080), a unix:// socket, or a folder (~/Photos or ./site).
 <name> becomes https://<name>.<pen-zone>, open to everyone in the pen.
 Note: <name> is publicly visible in certificate logs (contents stay private);
 don't put anything sensitive in it.
@@ -38,11 +38,11 @@ don't put anything sensitive in it.
 options:
   --private-name      use a random hostname so the friendly name stays inside the pen (pair with --note "Label" for the portal directory). Does not hide the pen name, site count, or issuance/renewal timing in certificate logs, and does not change certificate caps.
   --note TEXT         short one-line description shown on the pen's home page (--note "" clears it)
-  --foreground        stay attached to this terminal (Ctrl-C to stop) instead of running in the background
-  --no-service        don't register a login item, just run in the background
-  --pen ZONE          which pen, if this computer is on more than one
+  --pen ZONE          which connected server pen (short name or full zone; or set HOGMAN_PEN)
+  --state-dir DIR     serve in sealed foreground mode using this enrolled server state directory
+  --upstream-host H   optional Host header to send to a unix:// upstream (default: <name>.<zone>)
   --identity-headers  pass verified X-Hogman-* caller identity headers to a local upstream target (use sealed unix:// mode for automatic sign-in)
-  --force             with stop, remove local files even if the pen cannot be reached
+  --force             with stop, remove locally from pen.json if the host daemon is stopped
 `
 
 var (

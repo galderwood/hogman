@@ -8,12 +8,12 @@ import (
 	"testing"
 )
 
-func TestHostsBaseIsSiblingOfSharesBase(t *testing.T) {
+func TestHostsBaseIsSiblingOfConfigBase(t *testing.T) {
 	t.Parallel()
 	hb := HostsBase()
-	sb := SharesBase()
-	if filepath.Dir(hb) != filepath.Dir(sb) {
-		t.Fatalf("HostsBase=%q is not a sibling of SharesBase=%q", hb, sb)
+	cb := ConfigBase()
+	if filepath.Dir(hb) != filepath.Dir(cb) {
+		t.Fatalf("HostsBase=%q is not a sibling of ConfigBase=%q", hb, cb)
 	}
 	if filepath.Base(hb) != "hogman-hosts" {
 		t.Fatalf("HostsBase basename = %q, want hogman-hosts", filepath.Base(hb))

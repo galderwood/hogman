@@ -72,45 +72,52 @@ func TestWindowsRunRegistryAutostartLifecycle(t *testing.T) {
 		_ = registry.DeleteKey(registry.CURRENT_USER, `Software\HogmanTest`)
 	})
 
-	// Isolate AppData (with a space to exercise quoting) so state.ShareDir
-	// matches the test's share directory and never touches the host profile.
+	// Isolate AppData (with a space to exercise quoting) so HostsBase
+	// matches the test's hosts directory and never touches the host profile.
 	ownerAppData := filepath.Join(t.TempDir(), "AppData Roaming")
 	t.Setenv("AppData", ownerAppData)
 
 	zone := "alpha.pens.example.com"
 	agentCfg := &state.AgentConfig{Zone: zone}
-	shareCfg := &state.ShareConfig{Name: "blog", Zone: zone}
 	agentDir := filepath.Join(t.TempDir(), "pen alpha")
-	shareDir := state.ShareDir(zone, "blog")
+	hostsDir := state.HostsBase()
 	oldBin := `C:\Users\Alice Smith\AppData\Roaming\hogman\bin\hogman-old.exe`
 	newBin := `C:\Users\Alice Smith\AppData\Roaming\hogman\bin\hogman.exe`
 
 	if ServiceConfigured(zone) {
 		t.Fatal("expected ServiceConfigured=false initially")
 	}
-	if ShareServiceConfigured(shareCfg) {
-		t.Fatal("expected ShareServiceConfigured=false initially")
+	if HostdServiceConfigured() {
+		t.Fatal("expected HostdServiceConfigured=false initially")
 	}
 
 	if err := RewriteAgentService(oldBin, agentDir, agentCfg); err != nil {
 		t.Fatalf("RewriteAgentService(old): %v", err)
 	}
-	if err := RewriteShareService(oldBin, shareDir, shareCfg); err != nil {
-		t.Fatalf("RewriteShareService(old): %v", err)
+	hostdCmdOld, err := RenderWindowsRunCommand(oldBin, "hostd", hostsDir)
+	if err != nil {
+		t.Fatalf("RenderWindowsRunCommand(hostd old): %v", err)
+	}
+	if err := setWindowsRunValue(HostdWindowsRunValueName, hostdCmdOld); err != nil {
+		t.Fatalf("setWindowsRunValue(hostd old): %v", err)
 	}
 	if !ServiceConfigured(zone) {
 		t.Fatal("expected ServiceConfigured=true after RewriteAgentService")
 	}
-	if !ShareServiceConfigured(shareCfg) {
-		t.Fatal("expected ShareServiceConfigured=true after RewriteShareService")
+	if !HostdServiceConfigured() {
+		t.Fatal("expected HostdServiceConfigured=true after registering hostd Run value")
 	}
 
 	// Simulate hogman update rewriting both entries to the new canonical binary.
 	if err := RewriteAgentService(newBin, agentDir, agentCfg); err != nil {
 		t.Fatalf("RewriteAgentService(new): %v", err)
 	}
-	if err := RewriteShareService(newBin, shareDir, shareCfg); err != nil {
-		t.Fatalf("RewriteShareService(new): %v", err)
+	hostdCmdNew, err := RenderWindowsRunCommand(newBin, "hostd", hostsDir)
+	if err != nil {
+		t.Fatalf("RenderWindowsRunCommand(hostd new): %v", err)
+	}
+	if err := setWindowsRunValue(HostdWindowsRunValueName, hostdCmdNew); err != nil {
+		t.Fatalf("setWindowsRunValue(hostd new): %v", err)
 	}
 
 	k, err := registry.OpenKey(registry.CURRENT_USER, testKey, registry.QUERY_VALUE)
@@ -127,29 +134,28 @@ func TestWindowsRunRegistryAutostartLifecycle(t *testing.T) {
 		t.Fatalf("unexpected agent Run value: %q", gotAgent)
 	}
 
-	gotShare, _, err := k.GetStringValue(WindowsShareRunValueName(shareCfg))
+	gotHostd, _, err := k.GetStringValue(HostdWindowsRunValueName)
 	if err != nil {
-		t.Fatalf("read share Run value: %v", err)
+		t.Fatalf("read hostd Run value: %v", err)
 	}
-	if !strings.Contains(gotShare, newBin) || !strings.Contains(gotShare, "__start-detached share") || !strings.Contains(gotShare, shareDir) {
-		t.Fatalf("unexpected share Run value: %q", gotShare)
-	}
-
-	// A different config base must not delete another profile's Run entry.
-	t.Setenv("AppData", filepath.Join(t.TempDir(), "Other AppData"))
-	StopShareService(shareCfg)
-	if !ShareServiceConfigured(shareCfg) {
-		t.Fatal("expected foreign AppData StopShareService to leave owning Run entry alone")
+	if !strings.Contains(gotHostd, newBin) || !strings.Contains(gotHostd, "__start-detached hostd") || !strings.Contains(gotHostd, hostsDir) {
+		t.Fatalf("unexpected hostd Run value: %q", gotHostd)
 	}
 
-	// Restoring the owning AppData allows StopShareService to remove it cleanly.
-	t.Setenv("AppData", ownerAppData)
+	// A different config base must not delete another profile's hostd Run entry.
+	otherHostsDir := filepath.Join(t.TempDir(), "Other AppData", "hogman-hosts")
+	RemoveHostdService(otherHostsDir)
+	if !HostdServiceConfigured() {
+		t.Fatal("expected foreign hostsDir RemoveHostdService to leave owning Run entry alone")
+	}
+
+	// Restoring the owning hostsDir allows RemoveHostdService to remove it cleanly.
 	StopAgent(agentDir, agentCfg)
-	StopShareService(shareCfg)
+	RemoveHostdService(hostsDir)
 	if ServiceConfigured(zone) {
 		t.Fatal("expected ServiceConfigured=false after StopAgent")
 	}
-	if ShareServiceConfigured(shareCfg) {
-		t.Fatal("expected ShareServiceConfigured=false after StopShareService")
+	if HostdServiceConfigured() {
+		t.Fatal("expected HostdServiceConfigured=false after RemoveHostdService")
 	}
 }

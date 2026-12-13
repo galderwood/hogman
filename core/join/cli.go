@@ -24,7 +24,6 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/platform"
-	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 	"github.com/galderwood/hogman/core/join/internal/updater"
 )
@@ -127,16 +126,15 @@ type cliHandlers struct {
 	start         func(args []string, o options) error
 	restart       func(args []string, o options) error
 	browserSetup  func(args []string, o options) error
-	shareStart    func(name, target, rawLink string, o options) error
-	shareList     func(pen string, asJSON bool) error
-	shareStop     func(name string, o options) error
+	shareStart    func(ctx context.Context, name, target string, o options) error
+	shareList     func(ctx context.Context, pen string, asJSON bool) error
+	shareStop     func(ctx context.Context, name string, o options) error
 	connect       func(ctx context.Context, o options) error
 	uiConsole     func(ctx context.Context, o options) error
 	lock          lockService
 	bridge        func(bo bridge.Options) error
 	agent         func(dir string) error
 	agentLogout   func(dir string)
-	shareRun      func(dir string) error
 	hostdRun      func(ctx context.Context, dir string) error
 	startDetached func(kind, dir string) error
 }
@@ -150,9 +148,6 @@ func (h cliHandlers) activeUI() *ui.UI {
 
 func defaultCLIHandlers() cliHandlers {
 	u := ui.Default()
-	ensureBin := func(configBase string) (string, error) {
-		return updater.EnsureCanonicalBinary(configBase, version, u.Note)
-	}
 	return cliHandlers{
 		ui:     u,
 		out:    os.Stdout,
@@ -187,25 +182,15 @@ func defaultCLIHandlers() cliHandlers {
 		start:        func(args []string, o options) error { return defaultStartRunner(u).run(args, o, false) },
 		restart:      func(args []string, o options) error { return defaultStartRunner(u).run(args, o, true) },
 		browserSetup: func(args []string, o options) error { return browserSetupCmd(args, o, u) },
-		shareStart: func(name, target, rawLink string, o options) error {
-			return share.Start(name, target, rawLink, share.StartOptions{
-				Pen:             o.pen,
-				ControlCA:       o.controlCA,
-				Note:            o.note,
-				NoteSet:         o.noteSet,
-				PrivateName:     o.privateName,
-				Background:      o.background,
-				Foreground:      o.foreground,
-				NoService:       o.noService,
-				StateDir:        o.stateDir,
-				EnrollOnly:      o.enrollOnly,
-				UpstreamHost:    o.upstreamHost,
-				IdentityHeaders: o.identityHeaders,
-				FromCode:        o.shareCode != "",
-			}, u, ensureBin)
+		shareStart: func(ctx context.Context, name, target string, o options) error {
+			return defaultShareRunner(u).start(ctx, name, target, o)
 		},
-		shareList: func(pen string, asJSON bool) error { return share.List(pen, asJSON, u) },
-		shareStop: func(name string, o options) error { return share.StopCmd(name, o.pen, o.force, u) },
+		shareList: func(ctx context.Context, pen string, asJSON bool) error {
+			return defaultShareRunner(u).list(ctx, pen, asJSON)
+		},
+		shareStop: func(ctx context.Context, name string, o options) error {
+			return defaultShareRunner(u).stop(ctx, name, o)
+		},
 		connect:   func(ctx context.Context, o options) error { return defaultConnectRunner(u).run(ctx, o) },
 		uiConsole: func(ctx context.Context, o options) error { return defaultUIRunner(u).run(ctx, o) },
 		lock:      newDefaultLockService(),
@@ -228,7 +213,6 @@ func defaultCLIHandlers() cliHandlers {
 			})
 		},
 		agentLogout: agent.Logout,
-		shareRun:    func(dir string) error { return share.RunProcess(dir, u) },
 		hostdRun: func(ctx context.Context, dir string) error {
 			return defaultConnectRunner(u).runDaemonForeground(ctx, dir, options{})
 		},
@@ -240,9 +224,6 @@ func defaultCLIHandlers() cliHandlers {
 			switch kind {
 			case "agent":
 				return platform.StartDetached(exe, dir)
-			case "share":
-				_, err := platform.SpawnDetached(filepath.Join(dir, "share.log"), exe, "__share-run", dir)
-				return err
 			case "hostd":
 				_, err := platform.SpawnDetached(filepath.Join(dir, "hostd.log"), exe, "__hostd-run", dir)
 				return err
@@ -371,7 +352,7 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 		newStartCmd(h, &o),
 		newRestartCmd(h, &o),
 		newBrowserSetupCmd(h, &o),
-		newShareCmd(h, u, &o),
+		newShareCmd(h, &o),
 		newUICmd(h, &o),
 		newLockCmd(h, u, &o),
 		newBridgeCmd(h),
@@ -397,16 +378,6 @@ func runCLI(args []string, h cliHandlers) int {
 	cmd, err := root.ExecuteC()
 	if err == nil {
 		return 0
-	}
-	// Hidden __share-run keeps its exact exit-code contract for launchd/systemd
-	// even when global flags precede the subcommand name.
-	if cmd != nil && cmd.Name() == "__share-run" {
-		if share.IsPermanent(err) {
-			fmt.Fprintf(h.errOut, "%s (permanent failure; stopping automatic restarts)\n", err.Error())
-		} else {
-			fmt.Fprintln(h.errOut, err.Error())
-		}
-		return share.ExitCode(err)
 	}
 	if cmd != nil && cmd.Name() == "agent" {
 		fmt.Fprintln(h.errOut, err.Error())

@@ -283,7 +283,7 @@ func TestLeaveConfirmedDeletedWithoutForceAndRefusesUnpinned410(t *testing.T) {
 	r := &leaveRunner{
 		ui:         &ui.UI{Out: &out, Err: &out},
 		configBase: func() string { return base },
-		sharesBase: func() string { return filepath.Join(base, "shares") },
+		hostsBase:  func() string { return filepath.Join(base, "hosts") },
 		probePenStatus: func(loginServer, caFile, caPEM string) penapi.PenStatus {
 			return penapi.ProbePenStatus(loginServer, caFile, caPEM, 2*time.Second)
 		},

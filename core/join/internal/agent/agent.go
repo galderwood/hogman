@@ -35,7 +35,6 @@ type Agent struct {
 	Cfg         *state.AgentConfig
 	Dir         string
 	ConfigBase  string
-	SharesBase  string
 	HostsBase   string
 	StatusToken string
 	BinSHA256   string

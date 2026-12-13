@@ -467,7 +467,7 @@ func TestShareCLIRejectsSeedBearingArgvAndAcceptsHeadlessTokenM5(t *testing.T) {
 			rc := runCLI(argv, cliHandlers{
 				out:    &out,
 				errOut: &errOut,
-				shareStart: func(string, string, string, options) error {
+				shareStart: func(context.Context, string, string, options) error {
 					t.Fatal("shareStart must NOT be called for seed-bearing argv")
 					return nil
 				},
@@ -484,21 +484,39 @@ func TestShareCLIRejectsSeedBearingArgvAndAcceptsHeadlessTokenM5(t *testing.T) {
 		})
 	}
 
-	// Valid headless Pen Lock token (<pen>/<code>.<32B-b64>) MUST be recognized cleanly with --private-name!
-	t.Run("accepts headless 32B Pen Lock token with --private-name", func(t *testing.T) {
+	// Headless 32B Pen Lock token (<pen>/<code>.<32B-b64>) is accepted on `hogman join --server`,
+	// and refused cleanly on `hogman share` with server-setup guidance (without leaking the token).
+	t.Run("accepts headless 32B Pen Lock token on join --server and guides share users", func(t *testing.T) {
 		t.Parallel()
-		var gotName, gotTarget, gotLink string
+		var gotO options
 		var out, errOut bytes.Buffer
-		rc := runCLI([]string{"share", "--private-name", "3000", groupToken}, cliHandlers{
+		rc := runCLI([]string{"join", "--server", groupToken}, cliHandlers{
 			out:    &out,
 			errOut: &errOut,
-			shareStart: func(name, target, rawLink string, _ options) error {
-				gotName, gotTarget, gotLink = name, target, rawLink
+			connect: func(_ context.Context, o options) error {
+				gotO = o
 				return nil
 			},
 		})
-		if rc != 0 || gotName != "" || gotTarget != "3000" || gotLink != groupToken {
-			t.Fatalf("headless token --private-name: rc=%d name=%q target=%q link=%q err=%q", rc, gotName, gotTarget, gotLink, errOut.String())
+		if rc != 0 || !gotO.joinServer || gotO.connectCode != groupToken {
+			t.Fatalf("join --server headless token: rc=%d o=%+v err=%q", rc, gotO, errOut.String())
+		}
+
+		out.Reset()
+		errOut.Reset()
+		rc = runCLI([]string{"share", "--private-name", "3000", groupToken}, cliHandlers{
+			out:    &out,
+			errOut: &errOut,
+			shareStart: func(context.Context, string, string, options) error {
+				t.Fatal("shareStart must not be called when a token is passed to share")
+				return nil
+			},
+		})
+		if rc != 2 || !strings.Contains(errOut.String(), "hogman join --server") {
+			t.Fatalf("share --private-name with headless token: rc=%d err=%q", rc, errOut.String())
+		}
+		if strings.Contains(errOut.String(), groupToken) {
+			t.Fatalf("token leaked into share usage error: %q", errOut.String())
 		}
 	})
 }

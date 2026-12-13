@@ -13,11 +13,9 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/hostd"
-	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/nativehost"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/platform"
-	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 	"github.com/galderwood/hogman/core/join/internal/updater"
@@ -50,15 +48,11 @@ func (r *doctorReport) addAll(checks ...doctorCheck) {
 	}
 }
 
-func runDoctor(configBase, sharesDir, exePath string) doctorReport {
-	return runDoctorWithProbe(configBase, sharesDir, exePath, nil)
+func runDoctor(configBase, hostsDir, exePath string) doctorReport {
+	return runDoctorWithProbe(configBase, hostsDir, exePath, nil)
 }
 
-func runDoctorWithProbe(configBase, sharesDir, exePath string, probe func(*state.AgentConfig) penapi.PenStatus) doctorReport {
-	return runDoctorWithHosts(configBase, sharesDir, "", exePath, probe)
-}
-
-func runDoctorWithHosts(configBase, sharesDir, hostsDir, exePath string, probe func(*state.AgentConfig) penapi.PenStatus) doctorReport {
+func runDoctorWithProbe(configBase, hostsDir, exePath string, probe func(*state.AgentConfig) penapi.PenStatus) doctorReport {
 	rep := doctorReport{
 		Version:  version,
 		Platform: runtime.GOOS + "/" + runtime.GOARCH,
@@ -67,7 +61,7 @@ func runDoctorWithHosts(configBase, sharesDir, hostsDir, exePath string, probe f
 	}
 
 	rep.add(doctorCheckBinary(exePath, rep.Platform))
-	rep.add(doctorCheckBinaryLayout(configBase, sharesDir, exePath))
+	rep.add(doctorCheckBinaryLayout(configBase, exePath))
 
 	if bad := state.CorruptPenConfigs(configBase); len(bad) > 0 {
 		rep.add(doctorCheck{
@@ -86,7 +80,6 @@ func runDoctorWithHosts(configBase, sharesDir, hostsDir, exePath string, probe f
 		}
 	}
 	rep.addAll(doctorCheckPens(configBase, pens, cfgByZone, probe)...)
-	rep.addAll(doctorCheckShares(sharesDir)...)
 	rep.addAll(doctorCheckHostd(hostsDir)...)
 
 	sys := platform.DetectSystemProxyState(configs)
@@ -114,7 +107,7 @@ func doctorCheckBinary(exePath, platformStr string) doctorCheck {
 	}
 }
 
-func doctorCheckBinaryLayout(configBase, sharesDir, exePath string) doctorCheck {
+func doctorCheckBinaryLayout(configBase, exePath string) doctorCheck {
 	instName := state.InstalledBinaryName(runtime.GOOS)
 	oldInstName := state.LegacyBinaryName(runtime.GOOS)
 	canon := state.CanonicalBinaryPath(configBase)
@@ -131,9 +124,6 @@ func doctorCheckBinaryLayout(configBase, sharesDir, exePath string) doctorCheck 
 	for _, p := range updater.LoadPenTargets(configBase) {
 		checkLegacy(p.Dir, p.Zone)
 	}
-	for _, d := range state.AllSharesIn(sharesDir, "") {
-		checkLegacy(d, filepath.Base(d))
-	}
 	oldCanon := filepath.Join(configBase, "bin", oldInstName)
 	if _, err := os.Stat(oldCanon); err == nil && !fsutil.SameFilePath(oldCanon, exePath) && !fsutil.SameFilePath(oldCanon, canon) {
 		dupes = append(dupes, oldInstName)
@@ -142,7 +132,7 @@ func doctorCheckBinaryLayout(configBase, sharesDir, exePath string) doctorCheck 
 		return doctorCheck{
 			Name:   "binary-layout",
 			Status: "warn",
-			Detail: fmt.Sprintf("%d legacy per-pen/share binary copy(ies) found (%s)", len(dupes), strings.Join(dupes, ", ")),
+			Detail: fmt.Sprintf("%d legacy per-pen binary copy(ies) found (%s)", len(dupes), strings.Join(dupes, ", ")),
 			Fix:    cliBinaryName() + " update",
 		}
 	}
@@ -284,38 +274,6 @@ func doctorCheckPens(configBase string, pens []nativehost.PenEntry, cfgByZone ma
 				Status: "fail",
 				Detail: "down (" + reason + ")",
 				Fix:    fix,
-			})
-		}
-	}
-	return checks
-}
-
-func doctorCheckShares(sharesDir string) []doctorCheck {
-	var checks []doctorCheck
-	for _, d := range state.AllSharesIn(sharesDir, "") {
-		c, err := state.LoadShare(d)
-		if err != nil {
-			checks = append(checks, doctorCheck{
-				Name:   "share:" + filepath.Base(d),
-				Status: "fail",
-				Detail: "unreadable share.json: " + err.Error(),
-			})
-			continue
-		}
-		running := share.PID(d) != 0
-		st := state.ReadShareStatus(d)
-		if !running && st.State == "error" && st.Error != "" {
-			checks = append(checks, doctorCheck{
-				Name:   "share:" + c.FQDN(),
-				Status: "fail",
-				Detail: link.SingleLine(st.Error),
-				Fix:    "check log: " + filepath.Join(d, "share.log"),
-			})
-		} else if running {
-			checks = append(checks, doctorCheck{
-				Name:   "share:" + c.FQDN(),
-				Status: "ok",
-				Detail: "running -> " + c.Showing(),
 			})
 		}
 	}
@@ -496,7 +454,7 @@ func doctorCmd(o options, u *ui.UI) error {
 	if !o.jsonOut {
 		sp = u.Spin("Running diagnostics")
 	}
-	rep := runDoctorWithHosts(state.ConfigBase(), state.SharesBase(), state.HostsBase(), exePath, func(cfg *state.AgentConfig) penapi.PenStatus {
+	rep := runDoctorWithProbe(state.ConfigBase(), state.HostsBase(), exePath, func(cfg *state.AgentConfig) penapi.PenStatus {
 		return penapi.ProbePenStatus(cfg.LoginServer, o.controlCA, cfg.ControlCA, 3*time.Second)
 	})
 	sp.Stop()

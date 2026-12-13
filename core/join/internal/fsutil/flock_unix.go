@@ -45,10 +45,3 @@ func AcquireFileLock(dir, filename string) (func(), error) {
 		})
 	}, nil
 }
-
-// AcquireShareLock takes a non-blocking advisory flock on <dir>/share.lock so
-// two share processes cannot run against the same state directory, while an
-// unclean container restart (including PID 1) never deadlocks on a stale PID file.
-func AcquireShareLock(dir string) (func(), error) {
-	return AcquireFileLock(dir, "share.lock")
-}

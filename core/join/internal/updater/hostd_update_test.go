@@ -32,28 +32,27 @@ func TestResolvePlanWithHostsServerOnly(t *testing.T) {
 
 	tmp := t.TempDir()
 	cfgBase := filepath.Join(tmp, "hogman")
-	sharesDir := filepath.Join(tmp, "hogman-shares")
 	hostsDir := filepath.Join(tmp, "hogman-hosts")
 
 	seedHostPen(t, hostsDir, "alpha.pens.example.test", "https://alpha.gate.example.test", "ALPHA-CA-PEM")
 	seedHostPen(t, hostsDir, "beta.pens.example.test", "https://beta.gate.example.test", "BETA-CA-PEM")
 
 	// 1. Default release plan includes all server pens even with zero personal pens.
-	plan, err := ResolvePlanWithHosts(nil, "", cfgBase, sharesDir, hostsDir)
+	plan, err := ResolvePlan(nil, "", cfgBase, hostsDir)
 	if err != nil {
-		t.Fatalf("ResolvePlanWithHosts(default): %v", err)
+		t.Fatalf("ResolvePlan(default): %v", err)
 	}
 	if !plan.FromRelease || plan.HostsBase != hostsDir {
 		t.Fatalf("plan = %+v, want FromRelease=true HostsBase=%s", plan, hostsDir)
 	}
-	if len(plan.Pens) != 0 || len(plan.Shares) != 0 || len(plan.HostPens) != 2 {
-		t.Fatalf("targets = pens:%d shares:%d hostPens:%d, want 0/0/2", len(plan.Pens), len(plan.Shares), len(plan.HostPens))
+	if len(plan.Pens) != 0 || len(plan.HostPens) != 2 {
+		t.Fatalf("targets = pens:%d hostPens:%d, want 0/2", len(plan.Pens), len(plan.HostPens))
 	}
 
 	// 2. --pen resolves server-only pen's gate URL and ControlCA.
-	pAlpha, err := ResolvePlanWithHosts(nil, "alpha", cfgBase, sharesDir, hostsDir)
+	pAlpha, err := ResolvePlan(nil, "alpha", cfgBase, hostsDir)
 	if err != nil {
-		t.Fatalf("ResolvePlanWithHosts(--pen alpha): %v", err)
+		t.Fatalf("ResolvePlan(--pen alpha): %v", err)
 	}
 	if pAlpha.FromRelease || pAlpha.BaseURL != "https://alpha.gate.example.test" || pAlpha.ControlCA != "ALPHA-CA-PEM" {
 		t.Fatalf("pAlpha = %+v", pAlpha)
@@ -69,14 +68,14 @@ func TestResolvePlanWithHostsServerOnly(t *testing.T) {
 	}
 
 	// 4. Explicit URL matches matching server pen and rejects mismatched --pen.
-	pExpl, err := ResolvePlanWithHosts([]string{"https://beta.gate.example.test"}, "", cfgBase, sharesDir, hostsDir)
+	pExpl, err := ResolvePlan([]string{"https://beta.gate.example.test"}, "", cfgBase, hostsDir)
 	if err != nil {
-		t.Fatalf("ResolvePlanWithHosts(explicit URL): %v", err)
+		t.Fatalf("ResolvePlan(explicit URL): %v", err)
 	}
 	if len(pExpl.HostPens) != 1 || pExpl.HostPens[0].Zone != "beta.pens.example.test" || pExpl.ControlCA != "BETA-CA-PEM" {
 		t.Fatalf("pExpl = %+v", pExpl)
 	}
-	if _, err := ResolvePlanWithHosts([]string{"https://beta.gate.example.test"}, "alpha", cfgBase, sharesDir, hostsDir); err == nil {
+	if _, err := ResolvePlan([]string{"https://beta.gate.example.test"}, "alpha", cfgBase, hostsDir); err == nil {
 		t.Fatal("expected error when explicit URL mismatches --pen server pen")
 	}
 }
@@ -93,7 +92,7 @@ func TestAssessUpdateStateServerOnlyNeedsCanonicalBinary(t *testing.T) {
 	}
 	seedHostPen(t, hostsDir, "srv.pens.example.test", "https://srv.gate.example.test", "")
 
-	plan, err := ResolvePlanWithHosts(nil, "", cfgBase, filepath.Join(tmp, "shares"), hostsDir)
+	plan, err := ResolvePlan(nil, "", cfgBase, hostsDir)
 	if err != nil {
 		t.Fatal(err)
 	}

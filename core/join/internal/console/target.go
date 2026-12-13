@@ -60,7 +60,7 @@ func (e *TargetPolicyError) Error() string {
 //     /debug/pprof) returning 409 Conflict with structured confirmation metadata
 //   - confines folder targets strictly through os.OpenRoot(realHome), excluding
 //     /, $HOME, system roots, hidden dot-dirs, ~/Library, ~/AppData, ConfigBase,
-//     SharesBase, HostsBase, and any escaping symlinks.
+//     HostsBase, and any escaping symlinks.
 func ValidateConsoleShareTarget(rawTarget string, opts TargetValidationOptions) (ValidatedTarget, error) {
 	raw := strings.TrimSpace(rawTarget)
 	if raw == "" {

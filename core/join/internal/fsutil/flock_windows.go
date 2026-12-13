@@ -48,11 +48,3 @@ func AcquireFileLock(dir, filename string) (func(), error) {
 		})
 	}, nil
 }
-
-// AcquireShareLock takes a non-blocking exclusive LockFileEx lock on
-// <dir>/share.lock so two share processes cannot run against the same state
-// directory, while a crashed process releases the lock automatically when the
-// kernel closes its handle.
-func AcquireShareLock(dir string) (func(), error) {
-	return AcquireFileLock(dir, "share.lock")
-}

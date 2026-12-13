@@ -99,11 +99,10 @@ func TestDoctorCheckHostd(t *testing.T) {
 		}
 	})
 
-	t.Run("runDoctorWithHosts_marks_report_not_ok_when_hostd_stopped", func(t *testing.T) {
+	t.Run("runDoctorWithProbe_marks_report_not_ok_when_hostd_stopped", func(t *testing.T) {
 		t.Parallel()
 		tmp := t.TempDir()
 		cfgBase := filepath.Join(tmp, "hogman")
-		sharesDir := filepath.Join(tmp, "hogman-shares")
 		hostsDir := filepath.Join(tmp, "hogman-hosts")
 		if err := hostd.SavePenConfig(hostsDir, &hostd.PenConfig{
 			Version:     hostd.PenConfigVersion,
@@ -112,7 +111,7 @@ func TestDoctorCheckHostd(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		rep := runDoctorWithHosts(cfgBase, sharesDir, hostsDir, "/usr/local/bin/hogman", nil)
+		rep := runDoctorWithProbe(cfgBase, hostsDir, "/usr/local/bin/hogman", nil)
 		if rep.OK {
 			t.Fatalf("expected rep.OK=false when hostd is stopped with configured server pen: %+v", rep)
 		}

@@ -12,17 +12,18 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
-	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
 
 func TestPenCodeCLIRejectsShare(t *testing.T) {
-	// `hogman share` and `hogman share --private-name` must refuse pen codes
-	// immediately with an actionable message pointing to server setup links.
+	// Passing a pen code, server link, or --code to `hogman share` must refuse
+	// immediately and guide users to `hogman join --server <code>`.
 	cases := [][]string{
 		{"share", "blog", "8080", "bobo/k7m4-p9x2-q3w8"},
 		{"share", "blog", "8080", "https://bobo.gate.example.com/join#c=k7m4-p9x2-q3w8"},
 		{"share", "--private-name", "8080", "bobo/k7m4-p9x2-q3w8"},
+		{"share", "blog", "8080", "--code", "bobo/k7m4-p9x2-q3w8"},
+		{"share", "--private-name", "8080", "--code", "bobo/k7m4-p9x2-q3w8"},
 	}
 	for _, args := range cases {
 		var out bytes.Buffer
@@ -31,21 +32,15 @@ func TestPenCodeCLIRejectsShare(t *testing.T) {
 			ui:     u,
 			out:    &out,
 			errOut: &out,
-			shareStart: func(name, target, rawLink string, o options) error {
-				return share.Start(name, target, rawLink, share.StartOptions{
-					Pen:         o.pen,
-					PrivateName: o.privateName,
-				}, u, nil)
-			},
 		}
 		cmd := newRootCmd(h)
 		cmd.SetArgs(args)
 		err := cmd.Execute()
 		if err == nil {
-			t.Fatalf("hogman %v succeeded, want pen-code refusal", args)
+			t.Fatalf("hogman %v succeeded, want server-setup guidance error", args)
 		}
-		if !strings.Contains(err.Error(), "pen code") || !strings.Contains(err.Error(), "Connect a computer") {
-			t.Fatalf("hogman %v error = %q, want pen-code + Connect a computer guidance", args, err.Error())
+		if !strings.Contains(err.Error(), "hogman join --server") {
+			t.Fatalf("hogman %v error = %q, want hogman join --server guidance", args, err.Error())
 		}
 	}
 }
@@ -287,71 +282,30 @@ func TestRedeemWithHandleNetworkFullDoesNotLoopAndHandleTakenHintsAddDevice(t *t
 }
 
 func TestShareCodeFlagAndOneStepDeviceCodeRedeem(t *testing.T) {
-	// 1. `hogman share <name> <target> --code <pen>/<code>` wires shareCode into rawLink + FromCode.
-	t.Run("share --code wiring and mutual exclusivity", func(t *testing.T) {
-		var gotName, gotTarget, gotRawLink string
-		var gotCode string
+	// 1. Legacy `--code` and removed `--link-stdin` on `hogman share` fail closed cleanly.
+	t.Run("share rejects legacy --code and --link-stdin", func(t *testing.T) {
 		var out bytes.Buffer
 		u := &ui.UI{In: strings.NewReader(""), Out: &out, Err: &out}
-		h := cliHandlers{
-			ui:     u,
-			out:    &out,
-			errOut: &out,
-			shareStart: func(name, target, rawLink string, o options) error {
-				gotName, gotTarget, gotRawLink, gotCode = name, target, rawLink, o.shareCode
-				return nil
-			},
-		}
-		cmd := newRootCmd(h)
-		cmd.SetArgs([]string{"share", "photos", "8080", "--code", "bobo/k7m4-p9x2-q3w8"})
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("share --code: %v", err)
-		}
-		if gotName != "photos" || gotTarget != "8080" || gotRawLink != "bobo/k7m4-p9x2-q3w8" || gotCode != "bobo/k7m4-p9x2-q3w8" {
-			t.Fatalf("got (%q, %q, %q, %q)", gotName, gotTarget, gotRawLink, gotCode)
-		}
-
-		// --private-name with --code works too.
-		cmd2 := newRootCmd(h)
-		cmd2.SetArgs([]string{"share", "--private-name", "8080", "--code", "bobo/k7m4-p9x2-q3w8"})
-		if err := cmd2.Execute(); err != nil {
-			t.Fatalf("share --private-name --code: %v", err)
-		}
-		if gotName != "" || gotTarget != "8080" || gotRawLink != "bobo/k7m4-p9x2-q3w8" {
-			t.Fatalf("private-name got (%q, %q, %q)", gotName, gotTarget, gotRawLink)
-		}
-
-		// --link-stdin with bare <pen>/<code> wires both rawLink and shareCode (FromCode=true) without putting code in argv.
-		for _, tc := range []struct {
-			args     []string
-			wantName string
-		}{
-			{args: []string{"share", "photos", "8080", "--link-stdin"}, wantName: "photos"},
-			{args: []string{"share", "--private-name", "8080", "--link-stdin"}, wantName: ""},
-		} {
-			gotName, gotTarget, gotRawLink, gotCode = "", "", "", ""
-			uStdin := &ui.UI{In: strings.NewReader("bobo/k7m4-p9x2-q3w8\n"), Out: &out, Err: &out}
-			hStdin := h
-			hStdin.ui = uStdin
-			c := newRootCmd(hStdin)
-			c.SetArgs(tc.args)
-			if err := c.Execute(); err != nil {
-				t.Fatalf("share %v: %v", tc.args, err)
-			}
-			if gotName != tc.wantName || gotTarget != "8080" || gotRawLink != "bobo/k7m4-p9x2-q3w8" || gotCode != "bobo/k7m4-p9x2-q3w8" {
-				t.Fatalf("share %v got (%q, %q, %q, %q)", tc.args, gotName, gotTarget, gotRawLink, gotCode)
-			}
-		}
-
-		// Mutual exclusivity with --link-stdin and positional link.
-		for _, badArgs := range [][]string{
-			{"share", "photos", "8080", "--code", "bobo/k7m4-p9x2-q3w8", "--link-stdin"},
-			{"share", "photos", "8080", "https://bobo.gate.example.com/join#s=k7m4-p9x2-q3w8", "--code", "bobo/k7m4-p9x2-q3w8"},
+		h := cliHandlers{ui: u, out: &out, errOut: &out}
+		for _, args := range [][]string{
+			{"share", "photos", "8080", "--code", "bobo/k7m4-p9x2-q3w8"},
+			{"share", "--private-name", "8080", "--code", "bobo/k7m4-p9x2-q3w8"},
 		} {
 			c := newRootCmd(h)
-			c.SetArgs(badArgs)
+			c.SetArgs(args)
+			err := c.Execute()
+			if err == nil || !strings.Contains(err.Error(), "hogman join --server") {
+				t.Fatalf("share %v = %v, want hogman join --server guidance", args, err)
+			}
+		}
+		for _, args := range [][]string{
+			{"share", "photos", "8080", "--link-stdin"},
+			{"share", "--private-name", "8080", "--link-stdin"},
+		} {
+			c := newRootCmd(h)
+			c.SetArgs(args)
 			if err := c.Execute(); err == nil {
-				t.Fatalf("expected error for conflicting args %v", badArgs)
+				t.Fatalf("expected error for removed --link-stdin on %v", args)
 			}
 		}
 	})

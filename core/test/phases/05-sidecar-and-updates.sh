@@ -1,7 +1,7 @@
 # Phase 5: Sealed sidecar E2E, hogman update / legacy migration / downgrade guard, and dave leave.
 
-# Sealed sidecar E2E: real scratch hogman-sidecar container -> --enroll-only --link-stdin
-# -> serve over mesh via :ro UDS -> network_mode: none bridge -> app -> docker kill PID 1
+# Sealed sidecar E2E: real scratch hogman-sidecar container -> join --server --enroll-only --link-stdin
+# -> share over mesh via :ro UDS -> network_mode: none bridge -> app -> docker kill PID 1
 # -> restart on the exact same state volume and serve again.
 step "Sealed server sidecar (enroll, serve, kill PID 1, restart)"
 SIDECAR_IMG="hogman-sidecar-e2e:$$"
@@ -42,13 +42,13 @@ ENROLL_CTR="$(docker create -i \
   -e HOGMAN_ACME_RESOLVERS=hogman-run-cdns:53 \
   -e HOGMAN_ACME_PROPAGATION_DELAY=100ms \
   -e HOGMAN_ACME_PROPAGATION_TIMEOUT=30s \
-  "$SIDECAR_IMG" share sealed unix:///run/hogman-in/app.sock \
-    --state-dir=/var/lib/hogman --control-ca=/sidecar-ca/root.crt --enroll-only --link-stdin)"
+  "$SIDECAR_IMG" join --server --no-console --no-service --enroll-only \
+    --state-dir=/var/lib/hogman --control-ca=/sidecar-ca/root.crt --link-stdin)"
 docker network connect hogman-test-acme "$ENROLL_CTR"
 out="$(printf '%s\n' "$SEALED_LINK" | docker start -a -i "$ENROLL_CTR" 2>&1)"; rc=$?
 docker rm -f "$ENROLL_CTR" >/dev/null 2>&1 || true
 [ $rc = 0 ] || echo "$out" | sed 's/^/        | /'
-check "sidecar --enroll-only --link-stdin enrolls cleanly (exit $rc)" bash -c 'test "$1" = 0 && grep -q "Enrolled https://sealed.'"$ZONE"'" <<<"$2"' _ "$rc" "$out"
+check "sidecar join --server --enroll-only --link-stdin enrolls cleanly (exit $rc)" bash -c 'test "$1" = 0 && grep -q -- "Enrolled server on $3" <<<"$2"' _ "$rc" "$out" "$ZONE"
 
 docker run -d --name "$BRIDGE_CTR" \
   --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \

@@ -34,7 +34,6 @@ import (
 	"github.com/mholt/acmez/v3/acme"
 
 	"github.com/galderwood/hogman/core/join/internal/penapi"
-	"github.com/galderwood/hogman/core/join/internal/state"
 )
 
 func newTLSServerForHost(t *testing.T, host string, handler http.Handler) *httptest.Server {
@@ -1745,95 +1744,6 @@ func TestShareACMEConcurrentAccountInitSingleRegistration(t *testing.T) {
 	}
 	_ = verifyCertManagerHandshake(t, cmA, hostA, ca.caPool)
 	_ = verifyCertManagerHandshake(t, cmB, hostB, ca.caPool)
-}
-
-func TestMigrateLegacyACMEStorage(t *testing.T) {
-	const (
-		penZone   = "bobo.pens.example.com"
-		shareHost = "legacy.bobo.pens.example.com"
-	)
-	tmp := t.TempDir()
-	legacyDir := filepath.Join(tmp, "old-share", "acme")
-	sharedDir := filepath.Join(tmp, "shared-acme")
-	ca := newMockLeafACMEServer(t, shareHost)
-
-	// Seed a legacy per-share ACME directory via CertManager.
-	cmOld, err := NewCertManager(ACMEConfig{
-		Zone:       penZone,
-		Host:       shareHost,
-		StorageDir: legacyDir,
-		PrimaryCA:  ca.srv.URL + "/dir",
-		CARootFile: ca.caFile,
-		HTTPClient: &http.Client{Timeout: 5 * time.Second},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmOld.Ensure(context.Background()); err != nil {
-		cmOld.Close()
-		t.Fatalf("seed legacy Ensure failed: %v", err)
-	}
-	serialOld := verifyCertManagerHandshake(t, cmOld, shareHost, ca.caPool)
-	cmOld.Close()
-
-	// Plant a symlink inside legacyDir/acme that MUST be skipped by migration.
-	sentinel := filepath.Join(tmp, "outside-secret")
-	if err := os.WriteFile(sentinel, []byte("secret\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Symlink(sentinel, filepath.Join(legacyDir, "acme", "evil-link"))
-
-	if err := MigrateLegacyACMEStorage(context.Background(), legacyDir, sharedDir); err != nil {
-		t.Fatalf("MigrateLegacyACMEStorage failed: %v", err)
-	}
-	if _, err := os.Lstat(filepath.Join(sharedDir, "acme", "evil-link")); !os.IsNotExist(err) {
-		t.Fatalf("MigrateLegacyACMEStorage copied symlink into sharedDir")
-	}
-
-	// Delete the legacy share folder completely and ensure shared storage serves the migrated cert with 0 CA hits.
-	if err := os.RemoveAll(filepath.Dir(legacyDir)); err != nil {
-		t.Fatal(err)
-	}
-	cmNew, err := NewCertManager(ACMEConfig{
-		Zone:          penZone,
-		Host:          shareHost,
-		StorageDir:    sharedDir,
-		RetryStateDir: filepath.Join(tmp, "new-share", "acme"),
-		PrimaryCA:     ca.srv.URL + "/dir",
-		CARootFile:    ca.caFile,
-		HTTPClient:    &http.Client{Timeout: 5 * time.Second},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cmNew.Close()
-	if err := cmNew.Ensure(context.Background()); err != nil {
-		t.Fatalf("migrated Ensure failed: %v", err)
-	}
-	serialNew := verifyCertManagerHandshake(t, cmNew, shareHost, ca.caPool)
-	if serialOld.Cmp(serialNew) != 0 {
-		t.Fatalf("migrated cert serial changed: %v -> %v", serialOld, serialNew)
-	}
-	if ca.acctHits.Load() != 1 || ca.orderHits.Load() != 1 {
-		t.Fatalf("migrated Ensure hit CA again: acct=%d order=%d, want 1/1", ca.acctHits.Load(), ca.orderHits.Load())
-	}
-}
-
-func TestACMEDirForShare(t *testing.T) {
-	cfgHome := t.TempDir()
-	t.Setenv("HOME", cfgHome)
-	t.Setenv("XDG_CONFIG_HOME", cfgHome)
-	t.Setenv("AppData", cfgHome)
-
-	stdDir := state.ShareDir("bobo.pens.example.com", "photos")
-	if got, want := acmeDirForShare(stdDir), state.ShareACMEDir(); got != want {
-		t.Fatalf("acmeDirForShare(standard %q) = %q, want %q", stdDir, got, want)
-	}
-
-	explicitDir := filepath.Join(t.TempDir(), "var-lib-hogman")
-	if got, want := acmeDirForShare(explicitDir), filepath.Join(explicitDir, "acme"); got != want {
-		t.Fatalf("acmeDirForShare(explicit %q) = %q, want %q", explicitDir, got, want)
-	}
 }
 
 func TestShareCertManagerUsesP384LeafKeySource(t *testing.T) {

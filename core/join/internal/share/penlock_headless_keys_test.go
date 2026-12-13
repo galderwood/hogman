@@ -31,13 +31,11 @@ import (
 	"tailscale.com/types/persist"
 	"tailscale.com/types/views"
 
-	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/mesh"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
 	"github.com/galderwood/hogman/core/join/internal/state"
-	"github.com/galderwood/hogman/core/join/internal/ui"
 )
 
 var nlPrivTokenRE = regexp.MustCompile(`nlpriv:[0-9a-fA-F]+`)
@@ -109,12 +107,9 @@ func TestHeadlessServerStoresZeroSigningKeysAndCannotSelfMint(t *testing.T) {
 	aliceNP := key.NewNode().Public()
 	alicePub := penlock.NodePublicBytes(aliceNP)
 
-	// Prepare the headless share state directory with:
-	//  - share.json,
-	//  - a realistic node/tailscaled.state containing a non-authority local NetworkLockKey,
-	//  - a headless PendingSharePin with EMPTY CoreNodePubKey (H-4).
+	// Prepare the headless host pen state directory with a realistic
+	// node/tailscaled.state carrying a non-authority local NetworkLockKey.
 	shareDir := t.TempDir()
-	emptyPenDir := t.TempDir() // headless host: no co-located personal membership agent IPC
 
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Seen-Handle", r.Header.Get("X-Hogman-Handle"))
@@ -130,12 +125,9 @@ func TestHeadlessServerStoresZeroSigningKeysAndCannotSelfMint(t *testing.T) {
 		LoginServer:     "https://control.example.test",
 		DNSServer:       "100.64.0.2",
 	}
-	if err := shareCfg.Save(shareDir); err != nil {
-		t.Fatalf("save share.json: %v", err)
-	}
 
 	// Write a realistic tailscaled.state under <shareDir>/node/tailscaled.state
-	// carrying the share's own non-authority local NetworkLockKey (distinct from ownerTL).
+	// carrying the server's own non-authority local NetworkLockKey (distinct from ownerTL).
 	shareLocalTL := key.NewTLPrivate()
 	fileStore, err := mesh.OpenFileStateStore(shareDir)
 	if err != nil {
@@ -154,12 +146,10 @@ func TestHeadlessServerStoresZeroSigningKeysAndCannotSelfMint(t *testing.T) {
 		t.Fatalf("WriteState(profile-headless): %v", err)
 	}
 
-	if err := savePendingSharePin(shareDir, &PendingSharePin{
+	pendingPin := PendingSharePin{
 		PenZone:        zone,
 		GenesisAUMHash: hex.EncodeToString(genHash[:]),
-		CoreNodePubKey: "", // Headless share: MUST resolve from 100.64.0.1/32 (H-4).
-	}); err != nil {
-		t.Fatalf("savePendingSharePin: %v", err)
+		CoreNodePubKey: "", // Headless server: MUST resolve from 100.64.0.1/32 (H-4).
 	}
 
 	// Build local client stub matching the live locked pen netmap + TKA log.
@@ -210,32 +200,25 @@ func TestHeadlessServerStoresZeroSigningKeysAndCannotSelfMint(t *testing.T) {
 		netStatus: netStatus,
 	}
 
-	// Run headless share Pen Lock setup: NewManager + ensureSharePenLockWithClient
-	// + CheckLockPin + ServeWithPenLock readiness wiring (shareAgent.PenLock,
-	// publishLocalSiteAttest headless no-op, ConnContext + PenLock HTTP gating).
+	// Run headless server Pen Lock setup: resolve CoreNodePubKey from 100.64.0.1/32,
+	// verify non-first genesis pin via penlockrt.Manager, CheckLockPin, and verify
+	// pre-TLS ConnContext + PenLock HTTP gating.
 	mgr, err := penlockrt.NewManager(shareDir, clock)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
-	closed := false
-	if err := ensureSharePenLockWithClient(ctx, shareDir, zone, lc, func() { closed = true }, nil, mgr); err != nil {
-		t.Fatalf("ensureSharePenLockWithClient: %v", err)
+	resolvedCorePub, err := ResolveShareCoreNodePubKey(netStatus)
+	if err != nil {
+		t.Fatalf("ResolveShareCoreNodePubKey: %v", err)
 	}
-	if closed || !mgr.IsLocked() {
-		t.Fatalf("headless setup state: closed=%v locked=%v, want false, true", closed, mgr.IsLocked())
+	if err := mgr.VerifyNonFirstGenesisPin(ctx, lc, genHash, pendingPin.PenZone, resolvedCorePub); err != nil {
+		t.Fatalf("VerifyNonFirstGenesisPin: %v", err)
+	}
+	if !mgr.IsLocked() {
+		t.Fatal("headless setup state: expected mgr.IsLocked() == true")
 	}
 	if err := mgr.CheckLockPin(ctx, lc, func() { t.Error("unexpected closeNode in CheckLockPin") }); err != nil {
 		t.Fatalf("CheckLockPin: %v", err)
-	}
-
-	// Mirror ServeWithPenLock's exact readiness wiring: attach locked Manager to
-	// shareAgent, verify headless publishLocalSiteAttest is a zero-key no-op, and
-	// verify pre-TLS ConnContext + HTTP handler fails closed for unattested callers
-	// and admits owner-attested personal callers.
-	shareAgent := agent.New(shareCfg.AgentConfig(), nil)
-	shareAgent.PenLock = mgr
-	if hasLocal, aerr := publishLocalSiteAttest(ctx, emptyPenDir, shareCfg.FQDN(), sharePub, shareCfg.Name); hasLocal || aerr != nil {
-		t.Fatalf("headless publishLocalSiteAttest = (%v, %v), want (false, nil)", hasLocal, aerr)
 	}
 
 	lookup := func(context.Context, string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
@@ -298,14 +281,6 @@ func TestHeadlessServerStoresZeroSigningKeysAndCannotSelfMint(t *testing.T) {
 		t.Fatalf("attested caller: status=%d handle=%q, want 200 + alice", recAttested.Code, recAttested.Header().Get("X-Seen-Handle"))
 	}
 
-	// Verify ServeWithPenLock fails closed immediately on an unconfigured dir
-	// without writing any signing keys.
-	emptyServeDir := t.TempDir()
-	u := &ui.UI{Out: io.Discard, Err: io.Discard}
-	if serr := ServeWithPenLock(ctx, emptyServeDir, u, nil, mgr); serr == nil || !IsPermanent(serr) {
-		t.Fatalf("ServeWithPenLock(missing share.json) = %v, want Permanent error", serr)
-	}
-
 	// Assertion 3: penlock.json on disk pinned the exact CoreNodePubKey resolved from 100.64.0.1/32.
 	reloadedPin, err := penlockrt.LoadPinState(shareDir)
 	if err != nil {
@@ -365,9 +340,6 @@ func TestHeadlessServerStoresZeroSigningKeysAndCannotSelfMint(t *testing.T) {
 		}
 		if base == penlockrt.PendingPenLockInitFilename {
 			t.Errorf("forbidden genesis init journal found on headless server: %s", path)
-		}
-		if base == pendingSharePinFilename {
-			t.Errorf("stale pending_penlock_pin.json not cleaned up after lock pin succeeded: %s", path)
 		}
 		if base == penlockrt.PinStateFilename {
 			sawPenLockJSON = true

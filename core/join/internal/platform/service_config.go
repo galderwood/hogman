@@ -100,7 +100,7 @@ func ParseLaunchPlistProgram(plistXML string) string {
 
 func serviceDirFromArgs(args []string) string {
 	for i := 1; i+1 < len(args); i++ {
-		if args[i] == "agent" || args[i] == "__share-run" || args[i] == "__hostd-run" {
+		if args[i] == "agent" || args[i] == "__hostd-run" {
 			d := strings.TrimSpace(args[i+1])
 			if d != "" {
 				return path.Clean(d)
@@ -111,7 +111,7 @@ func serviceDirFromArgs(args []string) string {
 }
 
 // ParseLaunchPlistAgentDir extracts the state directory passed to `agent <dir>`
-// or `__share-run <dir>` from a macOS LaunchAgent plist XML document.
+// or `__hostd-run <dir>` from a macOS LaunchAgent plist XML document.
 func ParseLaunchPlistAgentDir(plistXML string) string {
 	return serviceDirFromArgs(ParseLaunchPlistArgs(plistXML))
 }
@@ -150,7 +150,7 @@ func ParseLaunchctlPrintPath(out string) string {
 	return ""
 }
 
-// ParseLaunchctlPrintAgentDir extracts the `agent <dir>` / `__share-run <dir>`
+// ParseLaunchctlPrintAgentDir extracts the `agent <dir>` / `__hostd-run <dir>`
 // state directory from `launchctl print` output.
 func ParseLaunchctlPrintAgentDir(out string) string {
 	return serviceDirFromArgs(ParseLaunchctlPrintArgs(out))
@@ -227,13 +227,13 @@ func ParseSystemdUnitExecBinary(unitContent string) string {
 	return ""
 }
 
-// ParseSystemdUnitAgentDir extracts the `agent <dir>` / `__share-run <dir>`
+// ParseSystemdUnitAgentDir extracts the `agent <dir>` / `__hostd-run <dir>`
 // state directory from a systemd unit file.
 func ParseSystemdUnitAgentDir(unitContent string) string {
 	return serviceDirFromArgs(ParseSystemdUnitExecArgs(unitContent))
 }
 
-// ParseSystemctlShowAgentDir extracts the `agent <dir>` / `__share-run <dir>`
+// ParseSystemctlShowAgentDir extracts the `agent <dir>` / `__hostd-run <dir>`
 // state directory from `systemctl --user show -p ExecStart --value <unit>`.
 func ParseSystemctlShowAgentDir(out string) string {
 	idx := strings.Index(out, "argv[]=")
@@ -247,7 +247,7 @@ func ParseSystemctlShowAgentDir(out string) string {
 		rest = rest[:end]
 	}
 	rest = strings.TrimSpace(rest)
-	for _, verb := range []string{" agent ", " __share-run ", " __hostd-run "} {
+	for _, verb := range []string{" agent ", " __hostd-run "} {
 		if vi := strings.Index(rest, verb); vi >= 0 {
 			d := strings.TrimSpace(rest[vi+len(verb):])
 			if d != "" {
@@ -334,11 +334,11 @@ func ParseWindowsRunArgs(cmdLine string) []string {
 
 // ParseWindowsRunAgentDir extracts the state directory from a Windows HKCU Run
 // command line (`"...hogman.exe" __start-detached agent "<dir>"`,
-// `"...hogman.exe" __start-detached share "<dir>"`, or legacy `agent`/`__share-run`).
+// `"...hogman.exe" __start-detached hostd "<dir>"`, or legacy `agent`/`__hostd-run`).
 func ParseWindowsRunAgentDir(cmdLine string) string {
 	args := ParseWindowsRunArgs(cmdLine)
 	for i := 1; i+1 < len(args); i++ {
-		if args[i] == "agent" || args[i] == "share" || args[i] == "__share-run" || args[i] == "hostd" || args[i] == "__hostd-run" {
+		if args[i] == "agent" || args[i] == "hostd" || args[i] == "__hostd-run" {
 			return strings.TrimSpace(args[i+1])
 		}
 	}

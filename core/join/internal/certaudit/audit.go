@@ -88,7 +88,6 @@ type Runner struct {
 	version        string
 	binaryName     string
 	configBase     func() string
-	sharesBase     func() string
 	hostsBase      func() string
 	now            func() time.Time
 	sourceName     string
@@ -114,7 +113,6 @@ func NewRunner(u *ui.UI, version, binaryName string) *Runner {
 		version:        version,
 		binaryName:     binaryName,
 		configBase:     state.ConfigBase,
-		sharesBase:     state.SharesBase,
 		hostsBase:      state.HostsBase,
 		now:            time.Now,
 		sourceName:     defaultCTSourceName,
@@ -129,13 +127,6 @@ func (r *Runner) cfgBase() string {
 		return r.configBase()
 	}
 	return state.ConfigBase()
-}
-
-func (r *Runner) sharesDir() string {
-	if r.sharesBase != nil {
-		return r.sharesBase()
-	}
-	return state.SharesBase()
 }
 
 func (r *Runner) hostsDir() string {
@@ -240,25 +231,8 @@ func (r *Runner) Run(args []string, o Options) error {
 		return clierr.Errorf("could not read pen directory from https://home.%s/api/directory: %v", zone, err)
 	}
 
-	known := buildKnownPenHostnames(zone, dirNames, r.sharesDir(), r.hostsDir(), target.Cfg)
-	localInfo, localWarnings := loadLocalShareCertInfo(zone, r.sharesDir())
-	hostInfo, hostWarnings := loadLocalHostCertInfo(zone, r.hostsDir())
-	for fqdn, hInfo := range hostInfo {
-		if existing, ok := localInfo[fqdn]; ok {
-			for s := range hInfo.knownSerials {
-				existing.knownSerials[s] = true
-			}
-			if hInfo.currentNotBefore.After(existing.currentNotBefore) {
-				existing.currentNotBefore = hInfo.currentNotBefore
-			}
-		} else {
-			localInfo[fqdn] = hInfo
-		}
-	}
-	if len(hostWarnings) > 0 {
-		localWarnings = append(localWarnings, hostWarnings...)
-		sort.Strings(localWarnings)
-	}
+	known := buildKnownPenHostnames(zone, dirNames, r.hostsDir(), target.Cfg)
+	localInfo, localWarnings := loadLocalHostCertInfo(zone, r.hostsDir())
 	// Personal dashboard certificates (my.<handle>.<zone>) are legitimately issued
 	// independently by each personal device a member joins to the pen, so add their
 	// discovered FQDNs to known (verifying hostname + trusted CA issuer) without
@@ -382,7 +356,7 @@ func fetchPenDirectoryNames(ctx context.Context, cfg *state.AgentConfig) ([]stri
 	return names, nil
 }
 
-func buildKnownPenHostnames(zone string, dirNames []string, sharesDir, hostsDir string, cfg *state.AgentConfig) []string {
+func buildKnownPenHostnames(zone string, dirNames []string, hostsDir string, cfg *state.AgentConfig) []string {
 	set := map[string]struct{}{
 		"home." + zone: {},
 	}
@@ -393,15 +367,6 @@ func buildKnownPenHostnames(zone string, dirNames []string, sharesDir, hostsDir 
 	for _, raw := range dirNames {
 		if n := normalizeDNSName(raw); n != "" && strings.HasSuffix(n, suffix) && !strings.HasPrefix(n, "*.") {
 			set[n] = struct{}{}
-		}
-	}
-	if sharesDir != "" {
-		for _, dir := range state.AllSharesIn(sharesDir, zone) {
-			if sc, err := state.LoadShare(dir); err == nil {
-				if fqdn := normalizeDNSName(sc.FQDN()); fqdn != "" && strings.HasSuffix(fqdn, suffix) && !strings.HasPrefix(fqdn, "*.") {
-					set[fqdn] = struct{}{}
-				}
-			}
 		}
 	}
 	if hostsDir != "" {
@@ -560,106 +525,6 @@ func loadLocalDashboardCertInfo(zone, penDir string, cfg *state.AgentConfig) (ma
 type localShareCertInfo struct {
 	knownSerials     map[string]bool // current leaf cert(s) + issued-serials history
 	currentNotBefore time.Time       // newest current leaf cert NotBefore (UTC)
-}
-
-// loadLocalShareCertInfo scans locally stored CertMagic certificates and
-// append-only issued-serials history for shares configured on this device in
-// zone. Any local share whose certificate files cannot be read (e.g. owned by
-// another service user or missing) is reported explicitly in warnings
-// rather than silently weakening verification.
-func loadLocalShareCertInfo(zone, sharesDir string) (map[string]*localShareCertInfo, []string) {
-	out := map[string]*localShareCertInfo{}
-	var warnings []string
-	if sharesDir == "" {
-		return out, nil
-	}
-	suffix := "." + zone
-	sharedACMEDir := filepath.Join(sharesDir, "acme")
-	sharedCertsRoot := filepath.Join(sharedACMEDir, "certificates")
-	sharedHistory := readIssuedSerialHistory(filepath.Join(sharedACMEDir, share.IssuedSerialsFilename))
-
-	for _, dir := range state.AllSharesIn(sharesDir, zone) {
-		sc, err := state.LoadShare(dir)
-		if err != nil {
-			continue
-		}
-		fqdn := normalizeDNSName(sc.FQDN())
-		if fqdn == "" || !strings.HasSuffix(fqdn, suffix) || strings.HasPrefix(fqdn, "*.") {
-			continue
-		}
-		info := &localShareCertInfo{knownSerials: map[string]bool{}}
-		for s := range sharedHistory[fqdn] {
-			info.knownSerials[s] = true
-		}
-		for s := range readIssuedSerialHistory(filepath.Join(dir, "acme", share.IssuedSerialsFilename))[fqdn] {
-			info.knownSerials[s] = true
-		}
-
-		var readErr string
-		foundLeaf := false
-		certDirs := []string{
-			sharedCertsRoot,
-			filepath.Join(dir, "acme", "certificates"),
-		}
-		for _, root := range certDirs {
-			issuers, err := os.ReadDir(root)
-			if err != nil {
-				if !os.IsNotExist(err) && readErr == "" {
-					readErr = err.Error()
-				}
-				continue
-			}
-			for _, iss := range issuers {
-				if !iss.IsDir() {
-					continue
-				}
-				siteDir := filepath.Join(root, iss.Name(), fqdn)
-				entries, err := os.ReadDir(siteDir)
-				if err != nil {
-					if !os.IsNotExist(err) && readErr == "" {
-						readErr = err.Error()
-					}
-					continue
-				}
-				for _, ent := range entries {
-					if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".crt") {
-						continue
-					}
-					certPath := filepath.Join(siteDir, ent.Name())
-					serial, notBefore, rerr := readLeafCertMeta(certPath, fqdn)
-					if rerr != nil {
-						if readErr == "" {
-							readErr = rerr.Error()
-						}
-						continue
-					}
-					foundLeaf = true
-					info.knownSerials[serial] = true
-					if !notBefore.IsZero() && notBefore.After(info.currentNotBefore) {
-						info.currentNotBefore = notBefore.UTC()
-					}
-				}
-			}
-		}
-
-		if len(info.knownSerials) > 0 {
-			out[fqdn] = info
-		}
-		if !foundLeaf {
-			reason := "no local certificate file found"
-			if readErr != "" {
-				reason = readErr
-			}
-			scope := "checked hostname and issuer only"
-			if len(info.knownSerials) > 0 {
-				scope = "checked historical serials only; current leaf certificate could not be verified"
-			}
-			warnings = append(warnings, fmt.Sprintf("%s: local certs unreadable (%s); %s",
-				penapi.SanitizeAPIErrorMsg(fqdn), penapi.SanitizeAPIErrorMsg(reason), scope))
-		}
-	}
-	sort.Strings(warnings)
-	return out, warnings
 }
 
 // loadLocalHostCertInfo scans locally stored CertMagic certificates and

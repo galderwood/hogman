@@ -1,16 +1,30 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/bridge"
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
+	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
+	"github.com/galderwood/hogman/core/join/internal/platform"
 	"github.com/galderwood/hogman/core/join/internal/share"
+	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
 
@@ -34,18 +48,781 @@ func isShareLinkOrCodeArg(raw string) bool {
 	return false
 }
 
-func newShareCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
+// shareListJSONItem is the JSON shape emitted by `hogman share list --json`
+// and reused in `hogman status --json`.
+type shareListJSONItem struct {
+	Name    string `json:"name"`
+	Zone    string `json:"zone"`
+	FQDN    string `json:"fqdn"`
+	URL     string `json:"url"`
+	Target  string `json:"target"`
+	Note    string `json:"note,omitempty"`
+	Private bool   `json:"private"`
+	Running bool   `json:"running"`
+}
+
+// sealedShareDaemon is the narrow hostd.Daemon surface used by sealed
+// `--state-dir` foreground share execution so CLI tests can substitute a fake.
+type sealedShareDaemon interface {
+	Start(ctx context.Context) error
+	Status() hostd.DaemonStatus
+	EnsureShare(ctx context.Context, zone string, spec hostd.ShareSpec) (*hostd.ShareAddResult, error)
+	Close() error
+}
+
+type shareRunner struct {
+	ui               *ui.UI
+	hostsBase        func() string
+	configBase       func() string
+	verboseFn        func() bool
+	ipcStatus        func(ctx context.Context, hostsBase string) (hostd.DaemonStatus, error)
+	ipcAddShare      func(ctx context.Context, hostsBase, zone string, spec hostd.ShareSpec) (*hostd.ShareAddResult, error)
+	ipcStopShare     func(ctx context.Context, hostsBase, zone, fqdn string) error
+	openSealedDaemon func(stateDir string, logger *slog.Logger) (sealedShareDaemon, error)
+	waitSignal       func(ctx context.Context) error
+	localSiteAttest  func(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string) (attempted bool, err error)
+	localSiteUnshare func(ctx context.Context, configBase, zone, fqdn string)
+}
+
+func defaultShareRunner(u *ui.UI) *shareRunner {
+	if u == nil {
+		u = ui.Default()
+	}
+	return &shareRunner{
+		ui:           u,
+		hostsBase:    state.HostsBase,
+		configBase:   state.ConfigBase,
+		ipcStatus:    hostd.IPCStatus,
+		ipcAddShare:  hostd.IPCAddShare,
+		ipcStopShare: hostd.IPCStopShare,
+		openSealedDaemon: func(stateDir string, logger *slog.Logger) (sealedShareDaemon, error) {
+			return hostd.NewDaemon(hostd.DaemonConfig{
+				HostsBase: stateDir,
+				Logger:    logger,
+			})
+		},
+		waitSignal:       waitForShutdownSignal,
+		localSiteAttest:  defaultLocalSiteAttest,
+		localSiteUnshare: defaultLocalSiteUnshare,
+	}
+}
+
+func (r *shareRunner) isVerbose() bool {
+	if r != nil && r.verboseFn != nil {
+		return r.verboseFn()
+	}
+	return platform.Verbose()
+}
+
+func (r *shareRunner) resolveSealedLogger() *slog.Logger {
+	if r.isVerbose() || r.ui == nil || !r.ui.IsTerminal() {
+		return fsutil.DaemonLogger()
+	}
+	return quietDaemonLogger(r.ui.Err)
+}
+
+func defaultLocalSiteAttest(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string) (bool, error) {
+	if strings.TrimSpace(configBase) == "" || strings.TrimSpace(zone) == "" || strings.TrimSpace(fqdn) == "" || strings.TrimSpace(nodePubHex) == "" {
+		return false, nil
+	}
+	penDir := filepath.Join(configBase, zone)
+	if _, err := os.Stat(filepath.Join(penDir, agent.PenLockIPCAddrFilename)); err != nil {
+		return false, nil
+	}
+	penCfg, err := state.LoadAgentConfig(penDir)
+	if err != nil || penCfg == nil {
+		return false, nil
+	}
+	attestCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req := agent.PenLockSiteAttestReq{
+		FQDN:               fqdn,
+		NodePubKeyHex:      nodePubHex,
+		DeviceLabel:        strings.TrimSpace(deviceLabel),
+		EnsureServerDevice: true,
+	}
+	var resp agent.PenLockSiteAttestResp
+	if err := agent.CallPenLockRPC(attestCtx, penDir, penCfg, http.MethodPost, "/pen-lock/site-attest", req, &resp); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func defaultLocalSiteUnshare(ctx context.Context, configBase, zone, fqdn string) {
+	if strings.TrimSpace(configBase) == "" || strings.TrimSpace(zone) == "" || strings.TrimSpace(fqdn) == "" {
+		return
+	}
+	penDir := filepath.Join(configBase, zone)
+	if _, err := os.Stat(filepath.Join(penDir, agent.PenLockIPCAddrFilename)); err != nil {
+		return
+	}
+	penCfg, err := state.LoadAgentConfig(penDir)
+	if err != nil || penCfg == nil {
+		return
+	}
+	unshareCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var resp agent.PenLockSiteUnshareResp
+	_ = agent.CallPenLockRPC(unshareCtx, penDir, penCfg, http.MethodPost, "/pen-lock/site-unshare", agent.PenLockSiteUnshareReq{FQDN: fqdn}, &resp)
+}
+
+func loadPersistedHostdStatus(hostsBase string) (hostd.DaemonStatus, error) {
+	ls, cfgs, err := hostd.LoadAllLifecycle(hostsBase)
+	if err != nil {
+		return hostd.DaemonStatus{}, err
+	}
+	zones := make([]string, 0, len(cfgs))
+	for z := range cfgs {
+		zones = append(zones, z)
+	}
+	sort.Strings(zones)
+	pens := make([]hostd.PenSummary, 0, len(zones))
+	for _, z := range zones {
+		c := cfgs[z]
+		if c == nil {
+			continue
+		}
+		shares := append([]hostd.ShareSpec(nil), c.Shares...)
+		sort.Slice(shares, func(i, j int) bool { return shares[i].FQDN < shares[j].FQDN })
+		pens = append(pens, hostd.PenSummary{
+			Zone:           c.Zone,
+			Running:        false,
+			Primary:        ls != nil && ls.PrimaryPen == c.Zone,
+			PenLocked:      c.PenLocked,
+			OwnerMemberUID: c.OwnerMemberUID,
+			ConsoleFQDN:    c.ConsoleFQDN,
+			ConsoleEnabled: c.ConsoleEnabled,
+			Shares:         shares,
+		})
+	}
+	primaryPen := ""
+	if ls != nil {
+		primaryPen = ls.PrimaryPen
+	}
+	return hostd.DaemonStatus{
+		Running:    false,
+		PrimaryPen: primaryPen,
+		Pens:       pens,
+	}, nil
+}
+
+func (r *shareRunner) loadHostdStatus(ctx context.Context, hostsBase string) (hostd.DaemonStatus, bool, error) {
+	if r.ipcStatus != nil {
+		st, err := r.ipcStatus(ctx, hostsBase)
+		if err == nil {
+			return st, true, nil
+		}
+		if !errors.Is(err, hostd.ErrIPCUnavailable) {
+			return hostd.DaemonStatus{}, false, err
+		}
+	}
+	st, err := loadPersistedHostdStatus(hostsBase)
+	if err != nil {
+		return hostd.DaemonStatus{}, false, err
+	}
+	return st, false, nil
+}
+
+func resolveServerPenQuery(rawPen string) (string, error) {
+	q := strings.TrimSpace(rawPen)
+	if q == "" {
+		q = strings.TrimSpace(os.Getenv("HOGMAN_PEN"))
+	}
+	if q == "" {
+		return "", nil
+	}
+	clean, err := link.ValidatePenQuery(q)
+	if err != nil {
+		return "", usageErrorf("%v", err)
+	}
+	return clean, nil
+}
+
+func resolveServerPenSummary(pens []hostd.PenSummary, rawPen string) (*hostd.PenSummary, error) {
+	q, err := resolveServerPenQuery(rawPen)
+	if err != nil {
+		return nil, err
+	}
+	if len(pens) == 0 {
+		return nil, errorf("this computer isn't set up as a Hogman server yet.\n  Open Servers in your dashboard and run:\n    %s join --server <code>", cliBinaryName())
+	}
+	if q == "" {
+		if len(pens) == 1 {
+			p := pens[0]
+			return &p, nil
+		}
+		zones := make([]string, len(pens))
+		for i, p := range pens {
+			zones[i] = p.Zone
+		}
+		return nil, errorf("this server is connected to multiple pens (%s); specify one with --pen <pen> or HOGMAN_PEN", strings.Join(zones, ", "))
+	}
+	var matches []hostd.PenSummary
+	for _, p := range pens {
+		if link.PenMatchesQuery(p.Zone, "", q) {
+			matches = append(matches, p)
+		}
+	}
+	if len(matches) == 0 {
+		zones := make([]string, len(pens))
+		for i, p := range pens {
+			zones[i] = p.Zone
+		}
+		return nil, errorf("no connected server pen matches %q (connected: %s)", q, strings.Join(zones, ", "))
+	}
+	if len(matches) > 1 {
+		zones := make([]string, len(matches))
+		for i, p := range matches {
+			zones[i] = p.Zone
+		}
+		return nil, errorf("%q matches multiple connected server pens (%s); pass the full zone", q, strings.Join(zones, ", "))
+	}
+	p := matches[0]
+	return &p, nil
+}
+
+func validateShareStartSpec(name, what string, o options) (hostd.ShareSpec, error) {
+	cleanName := strings.ToLower(strings.TrimSpace(name))
+	if o.privateName {
+		if cleanName != "" {
+			return hostd.ShareSpec{}, usageErrorf("cannot pass both a share name (%q) and --private-name", cleanName)
+		}
+	} else {
+		if !share.NameRE.MatchString(cleanName) || cleanName == "list" || cleanName == "stop" {
+			return hostd.ShareSpec{}, errorf("%q can't be a name: use lowercase letters, digits and dashes, like blog or my-notes", cleanName)
+		}
+		if share.IsReservedName(cleanName) {
+			return hostd.ShareSpec{}, errorf("%q is reserved by the network and can't be used as a share name", cleanName)
+		}
+	}
+	target, folder, err := share.ParseTarget(what)
+	if err != nil {
+		return hostd.ShareSpec{}, err
+	}
+	if o.identityHeaders {
+		if err := share.ValidateIdentityTarget(target, folder); err != nil {
+			return hostd.ShareSpec{}, err
+		}
+	}
+	uh := strings.TrimSpace(o.upstreamHost)
+	if uh != "" {
+		if folder || !strings.HasPrefix(target, "unix://") {
+			return hostd.ShareSpec{}, errorf("--upstream-host is only supported for unix:// share targets")
+		}
+		if strings.ContainsAny(uh, " \t\r\n/\\@") || strings.Contains(uh, "://") {
+			return hostd.ShareSpec{}, errorf("invalid --upstream-host %q (expected a bare hostname or host:port)", uh)
+		}
+	}
+	return hostd.ShareSpec{
+		Name:            cleanName,
+		Target:          target,
+		Folder:          folder,
+		Private:         o.privateName,
+		Note:            strings.TrimSpace(o.note),
+		UpstreamHost:    uh,
+		IdentityHeaders: o.identityHeaders,
+	}, nil
+}
+
+func (r *shareRunner) start(ctx context.Context, name, what string, o options) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	spec, err := validateShareStartSpec(name, what, o)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(o.stateDir) != "" {
+		return r.startSealed(ctx, spec, o)
+	}
+
+	hostsBase := r.hostsBase()
+	st, live, err := r.loadHostdStatus(ctx, hostsBase)
+	if err != nil {
+		return errorf("could not read server state: %v", err)
+	}
+	targetPen, err := resolveServerPenSummary(st.Pens, o.pen)
+	if err != nil {
+		return err
+	}
+	if !live {
+		return errorf("host daemon is not running; run '%s start' first", cliBinaryName())
+	}
+
+	if spec.IdentityHeaders {
+		if warn := share.FormatIdentityTCPWarning(spec.Target); warn != "" {
+			r.ui.Say("\n⚠ Warning: %s", warn)
+		}
+	}
+
+	res, err := r.ipcAddShare(ctx, hostsBase, targetPen.Zone, spec)
+	if err != nil {
+		if errors.Is(err, hostd.ErrIPCUnavailable) {
+			return errorf("host daemon is not running; run '%s start' first", cliBinaryName())
+		}
+		if errors.Is(err, hostd.ErrShareAlreadyExists) {
+			displayName := spec.Name
+			if displayName == "" {
+				displayName = spec.FQDN
+			}
+			return errorf("%s.%s is already being shared from this computer. Stop it first: %s share stop %s", displayName, targetPen.Zone, cliBinaryName(), displayName)
+		}
+		return errorf("could not start share: %v", err)
+	}
+
+	pending := res.PendingSiteApproval
+	if pending != nil && r.localSiteAttest != nil {
+		attempted, aerr := r.localSiteAttest(ctx, r.configBase(), targetPen.Zone, res.Share.FQDN, pending.NodePubKeyHex, res.Share.Name)
+		if attempted && aerr == nil {
+			pending = nil
+		} else if attempted && aerr != nil && r.isVerbose() {
+			r.ui.Note("Pen Lock could not automatically approve %s (%v); approve manually below.", res.Share.FQDN, aerr)
+		}
+	}
+
+	r.printShareStarted(targetPen.Zone, res.Share, pending)
+	return nil
+}
+
+func (r *shareRunner) startSealed(ctx context.Context, spec hostd.ShareSpec, o options) error {
+	stateDir, err := filepath.Abs(strings.TrimSpace(o.stateDir))
+	if err != nil {
+		return errorf("invalid --state-dir %q: %v", o.stateDir, err)
+	}
+	unlock, err := fsutil.AcquireFileLock(stateDir, hostd.IPCLockFilename)
+	if err != nil {
+		return errorf("state directory %s is already in use by another hogman process: %v", stateDir, err)
+	}
+	defer unlock()
+
+	persisted, err := loadPersistedHostdStatus(stateDir)
+	if err != nil {
+		return errorf("could not load server state in %s: %v", stateDir, err)
+	}
+	if len(persisted.Pens) == 0 {
+		return errorf("state directory %s is not enrolled yet. Enroll once with a server setup code:\n  %s join --server --no-console --no-service --enroll-only --state-dir %s --link-stdin",
+			stateDir, cliBinaryName(), stateDir)
+	}
+	targetPen, err := resolveServerPenSummary(persisted.Pens, o.pen)
+	if err != nil {
+		return err
+	}
+
+	if ca := strings.TrimSpace(o.controlCA); ca != "" {
+		pemText := ca
+		if !strings.Contains(ca, "-----BEGIN ") {
+			b, rerr := os.ReadFile(ca)
+			if rerr != nil {
+				return errorf("--control-ca: %v", rerr)
+			}
+			pemText = string(b)
+		}
+		(&state.AgentConfig{Zone: targetPen.Zone, ControlCA: pemText}).TrustControlCA()
+	}
+
+	if !o.noteSet {
+		spec.Note = existingShareNote(targetPen, spec)
+	}
+
+	if spec.IdentityHeaders {
+		if warn := share.FormatIdentityTCPWarning(spec.Target); warn != "" {
+			r.ui.Say("\n⚠ Warning: %s", warn)
+		}
+	}
+
+	d, err := r.openSealedDaemon(stateDir, r.resolveSealedLogger())
+	if err != nil {
+		return errorf("could not open sealed host daemon state in %s: %v", stateDir, err)
+	}
+	defer func() { _ = d.Close() }()
+
+	if err := d.Start(ctx); err != nil {
+		return errorf("could not start sealed host daemon: %v", err)
+	}
+	res, err := d.EnsureShare(ctx, targetPen.Zone, spec)
+	if err != nil {
+		return errorf("could not start share in %s: %v", stateDir, err)
+	}
+
+	r.printShareStarted(targetPen.Zone, res.Share, res.PendingSiteApproval)
+
+	waitFn := r.waitSignal
+	if waitFn == nil {
+		waitFn = waitForShutdownSignal
+	}
+	if err := waitFn(ctx); err != nil {
+		return err
+	}
+	r.ui.Note("Shutting down sealed host daemon…")
+	return d.Close()
+}
+
+func existingShareNote(pen *hostd.PenSummary, spec hostd.ShareSpec) string {
+	if pen == nil {
+		return ""
+	}
+	if !spec.Private {
+		wantFQDN := spec.Name + "." + pen.Zone
+		for _, sh := range pen.Shares {
+			if strings.EqualFold(sh.FQDN, wantFQDN) {
+				return sh.Note
+			}
+		}
+		return ""
+	}
+	var priv []hostd.ShareSpec
+	for _, sh := range pen.Shares {
+		if sh.Private {
+			priv = append(priv, sh)
+		}
+	}
+	if len(priv) == 1 {
+		return priv[0].Note
+	}
+	return ""
+}
+
+func (r *shareRunner) printShareStarted(zone string, sh hostd.ShareSpec, pending *hostd.PendingSiteApproval) {
+	r.ui.Say("✓ https://%s is up -> %s", sh.FQDN, sh.Target)
+	if sh.Private {
+		r.ui.Say("  %s", share.FormatPrivateNameNotice(sh.FQDN))
+		if sh.Note == "" {
+			r.ui.Say("  %s", share.FormatPrivateNoteTip())
+		}
+	}
+	if pending != nil {
+		printPendingSiteApproval(r.ui, zone, pending, r.isVerbose())
+	}
+}
+
+func printPendingSiteApproval(u *ui.UI, zone string, pending *hostd.PendingSiteApproval, verbose bool) {
+	if u == nil || pending == nil {
+		return
+	}
+	if !verbose {
+		if pending.SiteSAS != "" {
+			u.Say("\n  Verification code:  %s", u.HighlightSAS(pending.SiteSAS))
+		}
+		if zone != "" {
+			u.Say("\nNext: Approve this site in your Hogman dashboard (verify the code matches):")
+			u.Say("  https://my.<your-name>.%s/", zone)
+		} else {
+			u.Say("\nNext: Approve this site in your Hogman dashboard on your main computer (verify the code matches).")
+		}
+		return
+	}
+
+	if pending.SiteSAS != "" {
+		u.Say("\n  Verification code:  %s", u.HighlightSAS(pending.SiteSAS))
+	}
+	nodeKey := ""
+	if pending.NodePubKeyHex != "" {
+		nodeKey = "nodekey:" + pending.NodePubKeyHex
+		u.Say("  Machine key:        %s", nodeKey)
+	}
+	bin := cliBinaryName()
+	penFlag := ""
+	if pen := link.ShortPenLabel(zone); pen != "" {
+		penFlag = " --pen " + pen
+	}
+	u.Say("\nNext — approve this site on your main computer (verify the 6-digit code above matches):")
+	if zone != "" {
+		u.Say("\n  Option 1 (recommended): Approve in your Hogman dashboard:")
+		u.Say("    https://my.<your-name>.%s/", zone)
+	}
+	if nodeKey != "" {
+		u.Say("\n  Option 2 (CLI): Run this command on your main computer:")
+		u.Say("    %s approve-site%s %s %s", bin, penFlag, pending.FQDN, nodeKey)
+	}
+}
+
+func userSharesForPen(p hostd.PenSummary) []hostd.ShareSpec {
+	out := make([]hostd.ShareSpec, 0, len(p.Shares))
+	for _, sh := range p.Shares {
+		if p.ConsoleFQDN != "" && strings.EqualFold(sh.FQDN, p.ConsoleFQDN) {
+			continue
+		}
+		out = append(out, sh)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].FQDN < out[j].FQDN })
+	return out
+}
+
+func shareNameFromSpec(sh hostd.ShareSpec, zone string) string {
+	if n := strings.TrimSpace(sh.Name); n != "" {
+		return n
+	}
+	return strings.TrimSuffix(sh.FQDN, "."+zone)
+}
+
+func collectShareListItems(st hostd.DaemonStatus, penFilter string) ([]shareListJSONItem, []hostd.PenSummary) {
+	items := make([]shareListJSONItem, 0)
+	matchedPens := make([]hostd.PenSummary, 0, len(st.Pens))
+	for _, p := range st.Pens {
+		if penFilter != "" && !link.PenMatchesQuery(p.Zone, "", penFilter) {
+			continue
+		}
+		matchedPens = append(matchedPens, p)
+		for _, sh := range userSharesForPen(p) {
+			name := shareNameFromSpec(sh, p.Zone)
+			items = append(items, shareListJSONItem{
+				Name:    name,
+				Zone:    p.Zone,
+				FQDN:    sh.FQDN,
+				URL:     "https://" + sh.FQDN,
+				Target:  sh.Target,
+				Note:    sh.Note,
+				Private: sh.Private,
+				Running: p.Running,
+			})
+		}
+	}
+	return items, matchedPens
+}
+
+func formatShareListHuman(w io.Writer, pens []hostd.PenSummary) {
+	firstGroup := true
+	for _, p := range pens {
+		shares := userSharesForPen(p)
+		if len(shares) == 0 {
+			continue
+		}
+		if !firstGroup {
+			fmt.Fprintln(w)
+		}
+		firstGroup = false
+		stateLabel := "server stopped"
+		if p.Running {
+			stateLabel = "server running"
+		}
+		fmt.Fprintf(w, "%s (%s)\n", p.Zone, stateLabel)
+
+		nameWidth := 0
+		for _, sh := range shares {
+			n := len(shareNameFromSpec(sh, p.Zone))
+			if n > nameWidth {
+				nameWidth = n
+			}
+		}
+		if nameWidth < 6 {
+			nameWidth = 6
+		}
+		if nameWidth > 16 {
+			nameWidth = 16
+		}
+		indent := strings.Repeat(" ", nameWidth)
+		for _, sh := range shares {
+			name := shareNameFromSpec(sh, p.Zone)
+			fmt.Fprintf(w, "  %-*s  https://%s\n", nameWidth, name, sh.FQDN)
+			targetLine := "-> " + sh.Target
+			if sh.Note != "" {
+				targetLine += "  (" + sh.Note + ")"
+			}
+			fmt.Fprintf(w, "  %s  %s\n", indent, targetLine)
+		}
+	}
+}
+
+func (r *shareRunner) list(ctx context.Context, rawPen string, asJSON bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	penFilter, err := resolveServerPenQuery(rawPen)
+	if err != nil {
+		return err
+	}
+	st, _, err := r.loadHostdStatus(ctx, r.hostsBase())
+	if err != nil {
+		return errorf("could not read server shares: %v", err)
+	}
+	items, matchedPens := collectShareListItems(st, penFilter)
+	if asJSON {
+		return r.ui.WriteJSON(items)
+	}
+	bin := cliBinaryName()
+	if len(st.Pens) == 0 {
+		r.ui.Say("Nothing shared from this computer yet.")
+		r.ui.Say("  Connect as a server with '%s join --server <code>', then run '%s share <name> <target>'.", bin, bin)
+		return nil
+	}
+	if len(items) == 0 {
+		if penFilter != "" && len(matchedPens) == 0 {
+			r.ui.Say("No server pen matching %q on this computer.", penFilter)
+			return nil
+		}
+		r.ui.Say("Nothing shared from this computer yet.")
+		r.ui.Say("  Share a port, URL, or folder with: %s share <name> <target>", bin)
+		return nil
+	}
+	formatShareListHuman(r.ui.Out, matchedPens)
+	return nil
+}
+
+func resolveStopTarget(pens []hostd.PenSummary, name, rawPen string) (zone, targetFQDN string, err error) {
+	cleanArg := strings.ToLower(strings.TrimSpace(name))
+	cleanArg = strings.TrimPrefix(cleanArg, "https://")
+	cleanArg = strings.TrimPrefix(cleanArg, "http://")
+	if idx := strings.IndexByte(cleanArg, '/'); idx >= 0 {
+		cleanArg = cleanArg[:idx]
+	}
+	cleanArg = strings.TrimSuffix(cleanArg, ".")
+	if cleanArg == "" {
+		return "", "", usageErrorf("usage: %s share stop <name> [--pen ZONE] [--force]", cliBinaryName())
+	}
+	q, err := resolveServerPenQuery(rawPen)
+	if err != nil {
+		return "", "", err
+	}
+	if len(pens) == 0 {
+		return "", "", errorf("this computer isn't set up as a Hogman server yet")
+	}
+	if q != "" || len(pens) == 1 {
+		p, err := resolveServerPenSummary(pens, q)
+		if err != nil {
+			return "", "", err
+		}
+		fqdn := cleanArg
+		if !strings.Contains(fqdn, ".") {
+			fqdn = fqdn + "." + p.Zone
+		}
+		return p.Zone, fqdn, nil
+	}
+
+	// Multiple server pens and no --pen / HOGMAN_PEN: match <name> across pens if unambiguous.
+	type hit struct {
+		zone string
+		fqdn string
+	}
+	var hits []hit
+	for _, p := range pens {
+		candFQDN := cleanArg
+		if !strings.Contains(candFQDN, ".") {
+			candFQDN = candFQDN + "." + p.Zone
+		}
+		if p.ConsoleEnabled && p.ConsoleFQDN != "" && strings.EqualFold(p.ConsoleFQDN, candFQDN) {
+			hits = append(hits, hit{zone: p.Zone, fqdn: p.ConsoleFQDN})
+			continue
+		}
+		for _, sh := range p.Shares {
+			if strings.EqualFold(sh.FQDN, candFQDN) || strings.EqualFold(shareNameFromSpec(sh, p.Zone), cleanArg) {
+				hits = append(hits, hit{zone: p.Zone, fqdn: sh.FQDN})
+				break
+			}
+		}
+	}
+	if len(hits) == 1 {
+		return hits[0].zone, hits[0].fqdn, nil
+	}
+	if len(hits) > 1 {
+		zones := make([]string, len(hits))
+		for i, h := range hits {
+			zones[i] = h.zone
+		}
+		return "", "", errorf("%q is shared on more than one pen (%s); pass --pen <zone>", name, strings.Join(zones, ", "))
+	}
+	zones := make([]string, len(pens))
+	for i, p := range pens {
+		zones[i] = p.Zone
+	}
+	return "", "", errorf("no share named %q on this computer (connected server pens: %s)", name, strings.Join(zones, ", "))
+}
+
+func stopShareOfflineForce(hostsBase, zone, targetFQDN string) error {
+	penCfg, err := hostd.LoadPenConfig(hostsBase, zone)
+	if err != nil {
+		return errorf("could not load server pen config for %s: %v", zone, err)
+	}
+	if penCfg.ConsoleEnabled && penCfg.ConsoleFQDN != "" && strings.EqualFold(penCfg.ConsoleFQDN, targetFQDN) {
+		return errorf("cannot stop %s: it is this server's remote machine console route (disconnect the pen with '%s leave --server %s' instead)", targetFQDN, cliBinaryName(), zone)
+	}
+	filtered := make([]hostd.ShareSpec, 0, len(penCfg.Shares))
+	found := false
+	for _, sh := range penCfg.Shares {
+		if strings.EqualFold(sh.FQDN, targetFQDN) {
+			found = true
+			continue
+		}
+		filtered = append(filtered, sh)
+	}
+	if !found {
+		return errorf("no share named %q on %s", strings.TrimSuffix(targetFQDN, "."+zone), zone)
+	}
+	penCfg.Shares = filtered
+	if err := hostd.SavePenConfig(hostsBase, penCfg); err != nil {
+		return errorf("could not save server pen config for %s: %v", zone, err)
+	}
+	if acmeDir, err := state.HostPenACMEDir(hostsBase, zone); err == nil {
+		_ = share.PurgeCachedShareCert(acmeDir, targetFQDN)
+	}
+	return nil
+}
+
+func (r *shareRunner) stop(ctx context.Context, name string, o options) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hostsBase := r.hostsBase()
+	st, _, err := r.loadHostdStatus(ctx, hostsBase)
+	if err != nil {
+		return errorf("could not read server state: %v", err)
+	}
+	zone, targetFQDN, err := resolveStopTarget(st.Pens, name, o.pen)
+	if err != nil {
+		return err
+	}
+
+	err = r.ipcStopShare(ctx, hostsBase, zone, targetFQDN)
+	if err == nil {
+		if r.localSiteUnshare != nil {
+			r.localSiteUnshare(ctx, r.configBase(), zone, targetFQDN)
+		}
+		r.ui.Say("✓ https://%s is down.", targetFQDN)
+		return nil
+	}
+	if errors.Is(err, hostd.ErrCannotStopConsoleRoute) {
+		return errorf("cannot stop %s: it is this server's remote machine console route (disconnect the pen with '%s leave --server %s' instead)", targetFQDN, cliBinaryName(), zone)
+	}
+	if errors.Is(err, hostd.ErrShareNotFound) {
+		return errorf("no share named %q on %s", name, zone)
+	}
+	if errors.Is(err, hostd.ErrIPCUnavailable) {
+		if !o.force {
+			return errorf("host daemon is not running; run '%s start' first (or pass --force to remove it locally)", cliBinaryName())
+		}
+		if ferr := stopShareOfflineForce(hostsBase, zone, targetFQDN); ferr != nil {
+			return ferr
+		}
+		if r.localSiteUnshare != nil {
+			r.localSiteUnshare(ctx, r.configBase(), zone, targetFQDN)
+		}
+		r.ui.Say("✓ Removed https://%s locally (host daemon was stopped).", targetFQDN)
+		return nil
+	}
+	return errorf("could not stop share %s: %v", targetFQDN, err)
+}
+
+func shareCodeRemovedUsageError(privateName bool) error {
+	bin := cliBinaryName()
+	if privateName {
+		return usageErrorf("passing a server link or --code to '%s share' is no longer supported.\n  Connect this computer as a server first:\n    %s join --server <code>\n  Then run:\n    %s share --private-name <target>", bin, bin, bin)
+	}
+	return usageErrorf("passing a server link or --code to '%s share' is no longer supported.\n  Connect this computer as a server first:\n    %s join --server <code>\n  Then run:\n    %s share <name> <target>", bin, bin, bin)
+}
+
+func newShareCmd(h cliHandlers, o *options) *cobra.Command {
+	bin := cliBinaryName()
+	var goneShareCode string
 	shareC := &cobra.Command{
-		Use:   "share <name> <target> ['<server link>']",
-		Short: "Put a port, local URL, or folder on the pen over HTTPS",
+		Use:   "share <name> <target>",
+		Short: "Put a port, local URL, or folder on a connected server pen over HTTPS",
 		Long:  share.Usage,
 		Args:  cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			o.noteSet = cmd.Flags().Changed("note")
 			// M-5: reject seed-bearing Pen Lock tokens or disallowed seed URLs in CLI argv
 			// before any usage error can interpolate args.
-			if o.shareCode != "" {
-				if err := RejectSeedBearingArgv(o.shareCode); err != nil {
+			if goneShareCode != "" {
+				if err := RejectSeedBearingArgv(goneShareCode); err != nil {
 					return err
 				}
 			}
@@ -54,131 +831,51 @@ func newShareCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 					return err
 				}
 			}
-			if len(args) == 0 && !o.linkStdin && o.shareCode == "" && o.stateDir == "" && !o.enrollOnly && u.IsTerminal() {
-				res, err := share.RunWizard(share.StartOptions{
-					Pen:             o.pen,
-					ControlCA:       o.controlCA,
-					Note:            o.note,
-					NoteSet:         o.noteSet,
-					PrivateName:     o.privateName,
-					Background:      o.background,
-					Foreground:      o.foreground,
-					NoService:       o.noService,
-					UpstreamHost:    o.upstreamHost,
-					IdentityHeaders: o.identityHeaders,
-				}, u, nil)
-				if err != nil {
-					return err
-				}
-				o.pen = res.Pen
-				o.privateName = res.PrivateName
-				o.note = res.Note
-				o.noteSet = res.NoteSet
-				if link.LooksLikePenCode(res.RawLink) {
-					o.shareCode = res.RawLink
-				}
-				return h.shareStart(res.Name, res.Target, res.RawLink, *o)
+			if cmd.Flags().Changed("code") || goneShareCode != "" {
+				return shareCodeRemovedUsageError(o.privateName)
 			}
 			if o.privateName {
-				if len(args) == 3 {
-					if mayContainSecretArg(args[0]) || mayContainSecretArg(args[1]) || mayContainSecretArg(args[2]) {
-						return usageErrorf("cannot pass both a share name and --private-name; use: hogman share --private-name <target> '<server link>' [--note \"Label\"]")
-					}
-					return usageErrorf("cannot pass both a share name (%q) and --private-name; use: hogman share --private-name %s '<server link>' [--note %q]", args[0], args[1], args[0])
+				if len(args) == 2 && isShareLinkOrCodeArg(args[1]) {
+					return shareCodeRemovedUsageError(true)
 				}
-				if len(args) != 1 && len(args) != 2 {
-					return usageErrorf("usage: hogman share --private-name <target> ['<server link>'] [--note \"Label\"]\n  (run 'hogman share --help' for more)")
+				if len(args) == 3 && isShareLinkOrCodeArg(args[2]) {
+					return shareCodeRemovedUsageError(true)
 				}
 				if len(args) == 2 {
-					arg1 := link.TrimMatchingQuotes(args[1])
-					if !isShareLinkOrCodeArg(arg1) {
-						if mayContainSecretArg(args[0]) || mayContainSecretArg(args[1]) {
-							return usageErrorf("cannot pass both a share name and --private-name; use: hogman share --private-name <target> [--note \"Label\"]")
-						}
-						return usageErrorf("cannot pass both a share name (%q) and --private-name; use: hogman share --private-name %s [--note %q]", args[0], args[1], args[0])
+					if mayContainSecretArg(args[0]) || mayContainSecretArg(args[1]) {
+						return usageErrorf("cannot pass both a share name and --private-name; use: %s share --private-name <target> [--note \"Label\"]", bin)
 					}
+					return usageErrorf("cannot pass both a share name (%q) and --private-name; use: %s share --private-name %s [--note %q]", args[0], bin, args[1], args[0])
 				}
-				rawLink := ""
-				if len(args) == 2 {
-					if o.linkStdin {
-						return usageErrorf("cannot pass both a share link argument and --link-stdin")
-					}
-					if o.shareCode != "" {
-						return usageErrorf("cannot pass both a share link argument and --code")
-					}
-					rawLink = args[1]
-				} else if o.shareCode != "" {
-					if o.linkStdin {
-						return usageErrorf("cannot pass both --code and --link-stdin")
-					}
-					rawLink = o.shareCode
-				} else if o.linkStdin {
-					raw, err := u.ReadJoinLink(true, nil)
-					if err != nil {
-						return err
-					}
-					if err := RejectDisallowedSeedURL(raw); err != nil {
-						return err
-					}
-					if link.LooksLikePenCode(raw) {
-						o.shareCode = raw
-					}
-					rawLink = raw
+				if len(args) != 1 {
+					return usageErrorf("usage: %s share --private-name <target> [--pen ZONE] [--note \"Label\"]\n  (run '%s share --help' for more)", bin, bin)
 				}
-				return h.shareStart("", args[0], rawLink, *o)
+				return h.shareStart(cmdContext(cmd), "", args[0], *o)
 			}
-			if len(args) != 2 && len(args) != 3 {
-				return usageErrorf("usage: hogman share <name> <target> [--code <pen>/<code> | '<server link>']\n  (run 'hogman share --help' for more)")
+			if len(args) == 3 && isShareLinkOrCodeArg(args[2]) {
+				return shareCodeRemovedUsageError(false)
 			}
-			rawLink := ""
-			if len(args) == 3 {
-				if o.linkStdin {
-					return usageErrorf("cannot pass both a share link argument and --link-stdin")
-				}
-				if o.shareCode != "" {
-					return usageErrorf("cannot pass both a share link argument and --code")
-				}
-				rawLink = args[2]
-			} else if o.shareCode != "" {
-				if o.linkStdin {
-					return usageErrorf("cannot pass both --code and --link-stdin")
-				}
-				rawLink = o.shareCode
-			} else if o.linkStdin {
-				raw, err := u.ReadJoinLink(true, nil)
-				if err != nil {
-					return err
-				}
-				if err := RejectDisallowedSeedURL(raw); err != nil {
-					return err
-				}
-				if link.LooksLikePenCode(raw) {
-					o.shareCode = raw
-				}
-				rawLink = raw
+			if len(args) != 2 {
+				return usageErrorf("usage: %s share <name> <target> [--pen ZONE] [--note TEXT]\n  (run '%s share --help' for more)", bin, bin)
 			}
-			return h.shareStart(args[0], args[1], rawLink, *o)
+			return h.shareStart(cmdContext(cmd), args[0], args[1], *o)
 		},
 	}
 	shareC.Flags().BoolVar(&o.privateName, "private-name", false, "use a random hostname so the friendly name stays inside the pen (pair with --note \"Label\" for the portal directory). Does not hide the pen name, site count, or issuance/renewal timing in certificate logs, and does not change certificate caps.")
 	shareC.Flags().StringVar(&o.note, "note", "", "short one-line description shown on the pen's home page (--note \"\" clears it)")
-	shareC.Flags().BoolVar(&o.foreground, "foreground", false, "stay attached to this terminal (Ctrl-C to stop) instead of running in the background")
-	shareC.Flags().BoolVar(&o.background, "background", false, "run in the background and start at login (default; kept for older scripts)")
-	shareC.Flags().BoolVar(&o.noService, "no-service", false, "don't register a login item, just run in the background")
-	shareC.Flags().StringVar(&o.pen, "pen", "", "which pen, if this computer is on more than one (short name or full zone; or set HOGMAN_PEN)")
-	shareC.Flags().StringVar(&o.shareCode, "code", "", "one-time server share code (<pen>/<code> or https://<host>/join#s=<code>) for sharing from a computer not joined to the pen")
-	shareC.Flags().StringVar(&o.stateDir, "state-dir", "", "store share state in this directory instead of the default config folder (for containers)")
-	shareC.Flags().BoolVar(&o.enrollOnly, "enroll-only", false, "enroll the share, claim its name and certificate, then exit 0 (for one-shot container setup)")
-	shareC.Flags().BoolVar(&o.linkStdin, "link-stdin", false, "read the one-time server share code or link from standard input (or masked terminal prompt) instead of an argument")
+	shareC.Flags().StringVar(&o.pen, "pen", "", "which connected server pen (short name or full zone; or set HOGMAN_PEN)")
+	shareC.Flags().StringVar(&o.stateDir, "state-dir", "", "run in sealed foreground mode using this enrolled server state directory (for containers/systemd)")
 	shareC.Flags().StringVar(&o.upstreamHost, "upstream-host", "", "optional Host header to send to a unix:// upstream (default: <name>.<zone>)")
 	shareC.Flags().BoolVar(&o.identityHeaders, "identity-headers", false, "pass verified X-Hogman-* caller identity headers to a local upstream target (off by default; use sealed unix:// mode for automatic sign-in)")
+	shareC.Flags().StringVar(&goneShareCode, "code", "", "")
+	_ = shareC.Flags().MarkHidden("code")
 
 	shareListC := &cobra.Command{
 		Use:   "list",
-		Short: "List what this computer shares",
+		Short: "List what this server shares",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return h.shareList(o.pen, o.jsonOut)
+			return h.shareList(cmdContext(cmd), o.pen, o.jsonOut)
 		},
 	}
 	shareListC.Flags().StringVar(&o.pen, "pen", "", "filter shares to one pen (short name or full zone; or set HOGMAN_PEN)")
@@ -189,17 +886,14 @@ func newShareCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 		Short: "Take a share down and give its name back",
 		Args:  cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 0 {
-				return share.StopUsageError(o.pen, u)
+			if len(args) != 1 {
+				return usageErrorf("usage: %s share stop <name> [--pen ZONE] [--force]", bin)
 			}
-			if len(args) > 1 {
-				return usageErrorf("usage: hogman share stop <name> [--pen ZONE] [--force]")
-			}
-			return h.shareStop(args[0], *o)
+			return h.shareStop(cmdContext(cmd), args[0], *o)
 		},
 	}
 	shareStopC.Flags().StringVar(&o.pen, "pen", "", "which pen, if the same name is shared on more than one pen")
-	shareStopC.Flags().BoolVar(&o.force, "force", false, "remove local files even if the pen cannot be reached")
+	shareStopC.Flags().BoolVar(&o.force, "force", false, "remove the share locally from pen.json if the host daemon is stopped")
 
 	shareC.AddCommand(shareListC, shareStopC)
 	return shareC
@@ -278,14 +972,6 @@ func newInternalServiceCmds(h cliHandlers) []*cobra.Command {
 			},
 		},
 		{
-			Use:    "__share-run <dir>",
-			Hidden: true,
-			Args:   cobra.ExactArgs(1),
-			RunE: func(cmd *cobra.Command, args []string) error {
-				return h.shareRun(args[0])
-			},
-		},
-		{
 			Use:    "__hostd-run <dir>",
 			Hidden: true,
 			Args:   cobra.ExactArgs(1),
@@ -294,11 +980,11 @@ func newInternalServiceCmds(h cliHandlers) []*cobra.Command {
 			},
 		},
 		{
-			Use:    "__start-detached <agent|share|hostd> <dir>",
+			Use:    "__start-detached <agent|hostd> <dir>",
 			Hidden: true,
 			Args:   cobra.ExactArgs(2),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				if args[0] != "agent" && args[0] != "share" && args[0] != "hostd" {
+				if args[0] != "agent" && args[0] != "hostd" {
 					return usageErrorf("unknown detached target %q", args[0])
 				}
 				return h.startDetached(args[0], args[1])

@@ -267,7 +267,7 @@ func NewHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions) (http.Hand
 
 	if c.IdentityHeaders {
 		if err := ValidateIdentityTarget(c.Target, c.Folder); err != nil {
-			return nil, nil, Permanent(err)
+			return nil, nil, err
 		}
 	}
 	if c.Folder {
@@ -319,7 +319,7 @@ func NewHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions) (http.Hand
 	if strings.HasPrefix(c.Target, "unix://") {
 		sockPath, err := bridge.ValidateUnixSocketPath(strings.TrimPrefix(c.Target, "unix://"))
 		if err != nil {
-			return nil, nil, Permanent(err)
+			return nil, nil, err
 		}
 		tr.DialContext = bridge.UnixSocketDialContext(sockPath)
 		rewriteHost = strings.TrimSpace(c.UpstreamHost)
@@ -330,18 +330,18 @@ func NewHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions) (http.Hand
 	} else {
 		u, err := url.Parse(c.Target)
 		if err != nil {
-			return nil, nil, Permanent(err)
+			return nil, nil, err
 		}
 		if u.Scheme != "http" && u.Scheme != "https" {
-			return nil, nil, Permanent(clierr.Errorf("share target %q must use http://, https://, or unix://", c.Target))
+			return nil, nil, clierr.Errorf("share target %q must use http://, https://, or unix://", c.Target)
 		}
 		if IsBlockedMetadataHost(u.Hostname()) {
-			return nil, nil, Permanent(clierr.Errorf("share target %q is a cloud metadata address and cannot be shared", c.Target))
+			return nil, nil, clierr.Errorf("share target %q is a cloud metadata address and cannot be shared", c.Target)
 		}
 		isLoopbackHost := loopbackdns.IsLocalhostName(strings.ToLower(strings.TrimSpace(u.Hostname())))
 		if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
 			if !IsAllowedIP(ip) {
-				return nil, nil, Permanent(clierr.Errorf("share target %q is not a local or private LAN address", c.Target))
+				return nil, nil, clierr.Errorf("share target %q is not a local or private LAN address", c.Target)
 			}
 			isLoopbackHost = IsLoopbackIP(ip)
 		}

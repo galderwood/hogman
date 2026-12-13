@@ -178,7 +178,7 @@ func assertStrictSecurityHeaders(t *testing.T, h http.Header) {
 
 func newLocalTestServer(t *testing.T, backend *fakeBackend, parseFn ParseConnectTokenFunc, logBuf *bytes.Buffer) (*Server, string, string) {
 	t.Helper()
-	homeDir, _, configBase, sharesBase, hostsBase := setupTestHome(t)
+	homeDir, _, configBase, _, hostsBase := setupTestHome(t)
 
 	// Install one dummy pen config so ownInternalPorts() blocks its local proxy port (17420)
 	// and its local Pen Lock IPC port (17999) from penlock.addr.
@@ -224,7 +224,6 @@ func newLocalTestServer(t *testing.T, backend *fakeBackend, parseFn ParseConnect
 		Backend:           backend,
 		ParseConnectToken: parseFn,
 		ConfigBase:        configBase,
-		SharesBase:        sharesBase,
 		HostsBase:         hostsBase,
 		HomeDir:           homeDir,
 		Mode:              ModeLocalLoopback,
@@ -843,11 +842,10 @@ func TestStopShareUnlockedPenOmitsUnshareCmdAndStartContextShutdown(t *testing.T
 			}},
 		},
 	}
-	homeDir, _, configBase, sharesBase, hostsBase := setupTestHome(t)
+	homeDir, _, configBase, _, hostsBase := setupTestHome(t)
 	srv, err := NewServer(ServerOptions{
 		Backend:    backend,
 		ConfigBase: configBase,
-		SharesBase: sharesBase,
 		HostsBase:  hostsBase,
 		HomeDir:    homeDir,
 		Mode:       ModeLocalLoopback,
@@ -1043,11 +1041,10 @@ func TestRemoteInProcessPenLockAuthAndRouterIntegration(t *testing.T) {
 		},
 	}
 
-	homeDir, _, configBase, sharesBase, hostsBase := setupTestHome(t)
+	homeDir, _, configBase, _, hostsBase := setupTestHome(t)
 	srv, err := NewServer(ServerOptions{
 		Backend:     backend,
 		ConfigBase:  configBase,
-		SharesBase:  sharesBase,
 		HostsBase:   hostsBase,
 		HomeDir:     homeDir,
 		Mode:        ModeRemoteInProcess,

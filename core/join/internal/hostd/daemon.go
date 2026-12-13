@@ -1457,6 +1457,232 @@ func (d *Daemon) AddShare(ctx context.Context, zone string, spec ShareSpec) (*Sh
 	}
 	d.opMu.Lock()
 	defer d.opMu.Unlock()
+	return d.addShareLocked(ctx, zone, spec)
+}
+
+// EnsureShare idempotently ensures spec is active on zone. If a matching share
+// already exists in persisted state (same FQDN for named shares, or the existing
+// persisted private share for Private: true without an explicit FQDN), it reuses
+// that share without failing with ErrShareAlreadyExists or claiming a duplicate
+// private label — updating target/note/options in place if they changed.
+func (d *Daemon) EnsureShare(ctx context.Context, zone string, spec ShareSpec) (*ShareAddResult, error) {
+	if d == nil {
+		return nil, ErrDaemonClosed
+	}
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+
+	normZone, err := lifecycleNormalizeZone(zone)
+	if err != nil {
+		return nil, err
+	}
+
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return nil, ErrDaemonClosed
+	}
+	penState, exists := d.state.Pens[normZone]
+	if !exists || penState == nil {
+		d.mu.RUnlock()
+		return nil, fmt.Errorf("%w: %s", ErrPenNotFound, normZone)
+	}
+	penCfg := clonePenConfig(d.configs[normZone])
+	runner := d.runners[normZone]
+	nextState := d.state.Clone()
+	existingConsoleFQDN := penState.ConsoleFQDN
+	existingShares := make(map[string]ShareSpec, len(penState.Shares))
+	for k, v := range penState.Shares {
+		existingShares[k] = v
+	}
+	d.mu.RUnlock()
+
+	if runner == nil || runner.runtime == nil {
+		return nil, ErrDaemonNotStarted
+	}
+
+	spec.Target = strings.TrimSpace(spec.Target)
+	spec.Note = strings.TrimSpace(spec.Note)
+	spec.UpstreamHost = strings.TrimSpace(spec.UpstreamHost)
+	if spec.Target == "" {
+		return nil, fmt.Errorf("%w: target is required", ErrInvalidShareSpec)
+	}
+	if !spec.Private && (spec.Unlisted || spec.PenOnly) {
+		return nil, fmt.Errorf("%w: unlisted and pen_only are only valid on private shares", ErrInvalidShareSpec)
+	}
+	if err := validateShareTargetSpec(spec); err != nil {
+		return nil, err
+	}
+
+	var (
+		existing ShareSpec
+		found    bool
+	)
+	if !spec.Private {
+		_, requestedFQDN, err := resolveNamedShareLabel(spec.Name, spec.FQDN, normZone)
+		if err != nil {
+			return nil, err
+		}
+		if existingConsoleFQDN != "" && strings.EqualFold(requestedFQDN, existingConsoleFQDN) {
+			return nil, fmt.Errorf("%w: %s is reserved for the remote console", ErrShareAlreadyExists, requestedFQDN)
+		}
+		if sh, ok := existingShares[requestedFQDN]; ok {
+			if sh.Private {
+				return nil, fmt.Errorf("%w: %s is already configured as a private share", ErrInvalidShareSpec, requestedFQDN)
+			}
+			existing = sh
+			found = true
+		}
+	} else if strings.TrimSpace(spec.FQDN) != "" {
+		normFQDN, err := lifecycleNormalizeFQDN(spec.FQDN, normZone)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidShareFQDN, err)
+		}
+		if existingConsoleFQDN != "" && strings.EqualFold(normFQDN, existingConsoleFQDN) {
+			return nil, fmt.Errorf("%w: %s is reserved for the remote console", ErrShareAlreadyExists, normFQDN)
+		}
+		if sh, ok := existingShares[normFQDN]; ok {
+			if !sh.Private {
+				return nil, fmt.Errorf("%w: %s is not a private share", ErrInvalidShareSpec, normFQDN)
+			}
+			existing = sh
+			found = true
+		}
+	} else {
+		var privShares []ShareSpec
+		for _, sh := range existingShares {
+			if sh.Private {
+				privShares = append(privShares, sh)
+			}
+		}
+		sort.Slice(privShares, func(i, j int) bool { return privShares[i].FQDN < privShares[j].FQDN })
+		switch len(privShares) {
+		case 1:
+			existing = privShares[0]
+			found = true
+		case 0:
+			// Claim a fresh private share via addShareLocked below.
+		default:
+			var matched []ShareSpec
+			for _, sh := range privShares {
+				if sh.Target == spec.Target && sh.Folder == spec.Folder && sh.UpstreamHost == spec.UpstreamHost && sh.IdentityHeaders == spec.IdentityHeaders {
+					matched = append(matched, sh)
+				}
+			}
+			if len(matched) == 1 {
+				existing = matched[0]
+				found = true
+			} else {
+				return nil, fmt.Errorf("%w: multiple private shares already exist on %s; specify an FQDN or use separate state directories", ErrInvalidShareSpec, normZone)
+			}
+		}
+	}
+
+	if !found {
+		return d.addShareLocked(ctx, normZone, spec)
+	}
+
+	opCtx, cancel := d.operationContext(ctx)
+	defer cancel()
+
+	desired := existing
+	desired.Target = spec.Target
+	desired.Folder = spec.Folder
+	desired.Note = spec.Note
+	desired.UpstreamHost = spec.UpstreamHost
+	desired.IdentityHeaders = spec.IdentityHeaders
+
+	if desired == existing {
+		if err := runner.certs.AddHost(opCtx, existing.FQDN); err != nil {
+			return nil, err
+		}
+		res := &ShareAddResult{Share: existing}
+		if pending := d.checkPendingSiteApproval(normZone, existing.FQDN, runner.runtime); pending != nil {
+			res.PendingSiteApproval = pending
+		}
+		return res, nil
+	}
+
+	if desired.Note != existing.Note {
+		if err := d.claimNamedShare(opCtx, runner.runtime.MeshHTTPClient(), normZone, existing.Name, desired.Note); err != nil {
+			return nil, fmt.Errorf("hostd: update share note for %s on %s: %w", existing.Name, normZone, err)
+		}
+	}
+
+	nextState.Pens[normZone].Shares[desired.FQDN] = desired
+	if err := nextState.CheckInvariants(); err != nil {
+		return nil, err
+	}
+
+	h, cleanup, err := d.buildShareHandler(normZone, desired, runner.runtime)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := runner.certs.AddHost(opCtx, desired.FQDN); err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, err
+	}
+
+	d.mu.RLock()
+	closedBeforeSave := d.closed
+	d.mu.RUnlock()
+	if closedBeforeSave {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, ErrDaemonClosed
+	}
+
+	prevPenCfg := clonePenConfig(penCfg)
+	replaced := false
+	for i := range penCfg.Shares {
+		if penCfg.Shares[i].FQDN == desired.FQDN {
+			penCfg.Shares[i] = desired
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		penCfg.Shares = append(penCfg.Shares, desired)
+		sort.Slice(penCfg.Shares, func(i, j int) bool { return penCfg.Shares[i].FQDN < penCfg.Shares[j].FQDN })
+	}
+	if err := SavePenConfig(d.hostsBase, penCfg); err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, err
+	}
+
+	if err := runner.router.SetShareRoute(desired.FQDN, h, cleanup); err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		if prevPenCfg != nil {
+			_ = SavePenConfig(d.hostsBase, prevPenCfg)
+		}
+		return nil, err
+	}
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, ErrDaemonClosed
+	}
+	d.state = nextState
+	d.configs[normZone] = clonePenConfig(penCfg)
+	d.mu.Unlock()
+
+	res := &ShareAddResult{Share: desired}
+	if pending := d.checkPendingSiteApproval(normZone, desired.FQDN, runner.runtime); pending != nil {
+		res.PendingSiteApproval = pending
+	}
+	return res, nil
+}
+
+func (d *Daemon) addShareLocked(ctx context.Context, zone string, spec ShareSpec) (*ShareAddResult, error) {
 
 	normZone, err := lifecycleNormalizeZone(zone)
 	if err != nil {
@@ -2088,6 +2314,14 @@ func (d *Daemon) runNameClaim(ctx context.Context, fn func() (int, error)) error
 }
 
 func validateShareTargetSpec(spec ShareSpec) error {
+	if spec.UpstreamHost != "" {
+		if spec.Folder || !strings.HasPrefix(spec.Target, "unix://") {
+			return fmt.Errorf("%w: --upstream-host is only supported for unix:// share targets", ErrInvalidShareSpec)
+		}
+		if strings.ContainsAny(spec.UpstreamHost, " \t\r\n/\\@") || strings.Contains(spec.UpstreamHost, "://") {
+			return fmt.Errorf("%w: invalid --upstream-host %q (expected a bare hostname or host:port)", ErrInvalidShareSpec, spec.UpstreamHost)
+		}
+	}
 	if spec.IdentityHeaders {
 		if err := share.ValidateIdentityTarget(spec.Target, spec.Folder); err != nil {
 			return fmt.Errorf("%w: %v", ErrInvalidShareSpec, err)

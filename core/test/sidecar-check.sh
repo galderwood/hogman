@@ -60,7 +60,15 @@ for f in "$TMP_COMPOSE_DIR"/compose-*.yml; do
   compose_checked=$((compose_checked + 1))
 done
 [ "$compose_checked" -ge 2 ] || { echo "expected at least 2 compose blocks in docs/sealed-server.md, checked $compose_checked" >&2; exit 1; }
-echo "✓ docs/sealed-server.md compose configs valid ($compose_checked blocks)"
+grep -q "join --server --no-console --no-service --enroll-only" "$ROOT/docs/sealed-server.md" || {
+  echo "docs/sealed-server.md must document 'join --server --no-console --no-service --enroll-only' enrollment" >&2
+  exit 1
+}
+if grep -B2 -A2 -- "--enroll-only" "$ROOT/docs/sealed-server.md" | grep -qE '^[[:space:]]*share '; then
+  echo "docs/sealed-server.md must not document legacy 'share ... --enroll-only' enrollment" >&2
+  exit 1
+fi
+echo "✓ docs/sealed-server.md compose configs and enrollment commands valid ($compose_checked blocks)"
 
 if [ -z "${SIDECAR_PREBUILT_IMG:-}" ]; then
   echo "• Building scratch hogman-sidecar image..."

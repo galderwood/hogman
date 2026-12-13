@@ -53,7 +53,7 @@ func Run(args []string, o Options, u *ui.UI) error {
 	}
 
 	configBase := state.ConfigBase()
-	plan, err := ResolvePlanWithHosts(args, o.Pen, configBase, state.SharesBase(), state.HostsBase())
+	plan, err := ResolvePlan(args, o.Pen, configBase, state.HostsBase())
 	if err != nil {
 		return err
 	}
@@ -106,7 +106,7 @@ func Run(args []string, o Options, u *ui.UI) error {
 
 func probePlanWithSpinner(plan *Plan, o Options, u *ui.UI) map[string]penapi.PenStatus {
 	var probeSpin *ui.Spinner
-	if len(plan.Pens) > 0 || len(plan.Shares) > 0 || len(plan.HostPens) > 0 {
+	if len(plan.Pens) > 0 || len(plan.HostPens) > 0 {
 		probeSpin = u.Spin("Checking installed pens")
 	}
 	statuses := ProbePlanStatuses(plan, o, o.ProbeStatus)
@@ -234,7 +234,7 @@ func assessUpdateState(plan *Plan, configBase, selfPath, wantHex string) updateA
 	canonicalBin := state.CanonicalBinaryPath(configBase)
 	nhBin := nativehost.BinaryPath(configBase)
 
-	canonicalNeeded := len(plan.Pens) > 0 || len(plan.Shares) > 0 || len(plan.HostPens) > 0
+	canonicalNeeded := len(plan.Pens) > 0 || len(plan.HostPens) > 0
 	if _, err := os.Stat(canonicalBin); err == nil {
 		canonicalNeeded = true
 	}
@@ -300,14 +300,6 @@ func assessUpdateState(plan *Plan, configBase, selfPath, wantHex string) updateA
 			st.anyNonCanonicalService = true
 		}
 	}
-	for i := range plan.Shares {
-		if st.legacyCopyIn(plan.Shares[i].Dir) != "" {
-			st.anyLegacy = true
-		}
-		if interrupted, _ := state.ReadUpdatingMarker(plan.Shares[i].Dir); interrupted {
-			st.anyInterrupted = true
-		}
-	}
 	if len(plan.HostPens) > 0 && plan.HostsBase != "" {
 		if interrupted, _ := state.ReadUpdatingMarker(plan.HostsBase); interrupted {
 			st.anyInterrupted = true
@@ -352,26 +344,6 @@ func printDryRun(plan *Plan, st *updateAssessment, statuses map[string]penapi.Pe
 			u.Note("migrate %s login item -> %s", p.Zone, st.canonicalBin)
 		} else if AgentRunningStaleBinary(p, wantHex) {
 			u.Note("restart stale %s agent onto %s", p.Zone, st.canonicalBin)
-		}
-	}
-	for i := range plan.Shares {
-		s := &plan.Shares[i]
-		if !reportedZones[s.Zone] {
-			reportedZones[s.Zone] = true
-			if penSt, ok := statuses[s.Zone]; ok {
-				switch penSt.Kind {
-				case penapi.PenStatusDeleted:
-					u.Note("%s", formatDeletedStatusLine(s.Zone, penSt))
-					u.Note("To remove it from this computer, run: %s leave %s", o.binaryName(), s.Zone)
-					continue
-				case penapi.PenStatusSleeping:
-					u.Note("%s", formatSleepingStatusLine(s.Zone))
-					continue
-				}
-			}
-		}
-		if legacy := st.legacyCopyIn(s.Dir); legacy != "" {
-			u.Note("consolidate %s -> %s", legacy, st.canonicalBin)
 		}
 	}
 	activeHostPen := false
@@ -573,14 +545,6 @@ func migrateTargets(plan *Plan, st *updateAssessment, statuses map[string]penapi
 			}
 		}
 	}
-	for i := range plan.Shares {
-		s := &plan.Shares[i]
-		if s.Cfg != nil && s.Cfg.LoginServer != "" {
-			if stVal, ok := statuses[s.Zone]; ok {
-				byLogin[s.Cfg.LoginServer] = stVal
-			}
-		}
-	}
 	for i := range plan.HostPens {
 		h := &plan.HostPens[i]
 		if h.Cfg != nil && h.Cfg.LoginServer != "" {
@@ -596,16 +560,15 @@ func migrateTargets(plan *Plan, st *updateAssessment, statuses map[string]penapi
 		}
 		return fallbackProbe(loginServer, controlCA, opts)
 	}
-	shareOps := DefaultShareOps(u)
 	forceAll := st.selfNeedsUpdate || st.canonicalNeedsUpdate || st.hasOldBinCanonical
-	failedZones, failedShares := MigrateAll(plan, serviceBin, selfPath, st.legacyCopyIn, forceAll, o, ops, shareOps, u)
+	failedZones := MigrateAll(plan, serviceBin, selfPath, st.legacyCopyIn, forceAll, o, ops, u)
 	hostdOps := DefaultHostdOps(u)
 	hostdOps.ProbeStatus = ops.ProbeStatus
 	hostdErr := MigrateHostd(plan, serviceBin, forceAll, statuses, o, hostdOps, u)
 	if hostdErr != nil {
 		u.Note("✗ %v", hostdErr)
 	}
-	if st.hasOldBinCanonical && len(failedZones) == 0 && len(failedShares) == 0 && hostdErr == nil {
+	if st.hasOldBinCanonical && len(failedZones) == 0 && hostdErr == nil {
 		if err := os.Remove(st.oldBinCanonical); err == nil {
 			u.Note("consolidated %s -> %s", st.oldBinCanonical, st.canonicalBin)
 		}
@@ -616,13 +579,10 @@ func migrateTargets(plan *Plan, st *updateAssessment, statuses map[string]penapi
 			st.canonicalBin, plan.Host, strings.Join(skipped, ", "))
 	}
 
-	if len(failedZones) > 0 || len(failedShares) > 0 || hostdErr != nil {
+	if len(failedZones) > 0 || hostdErr != nil {
 		var parts []string
 		if len(failedZones) > 0 {
 			parts = append(parts, fmt.Sprintf("pen(s): %s (if gone, run '%s leave --force <pen>')", strings.Join(failedZones, ", "), o.binaryName()))
-		}
-		if len(failedShares) > 0 {
-			parts = append(parts, fmt.Sprintf("share(s): %s", strings.Join(failedShares, ", ")))
 		}
 		if hostdErr != nil {
 			parts = append(parts, "host daemon")

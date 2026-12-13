@@ -2,7 +2,6 @@ package updater
 
 import (
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -20,13 +19,6 @@ type PenTarget struct {
 	Cfg  *state.AgentConfig
 }
 
-type ShareTargetDir struct {
-	Zone string
-	Name string
-	Dir  string
-	Cfg  *state.ShareConfig
-}
-
 type HostTarget struct {
 	Zone string
 	Dir  string
@@ -41,7 +33,6 @@ type Plan struct {
 	ControlCA   string
 	HostsBase   string
 	Pens        []PenTarget
-	Shares      []ShareTargetDir
 	HostPens    []HostTarget
 }
 
@@ -157,29 +148,8 @@ func HostZoneList(hosts []HostTarget) string {
 	return strings.Join(zones, ", ")
 }
 
-func LoadLocalTargets(configBase, sharesDir string) ([]PenTarget, []ShareTargetDir) {
-	pens := LoadPenTargets(configBase)
-	var shares []ShareTargetDir
-	if pattern, err := filepath.Glob(filepath.Join(sharesDir, "*", "*", "share.json")); err == nil {
-		sort.Strings(pattern)
-		for _, f := range pattern {
-			dir := filepath.Dir(f)
-			if c, err := state.LoadShare(dir); err == nil && c.LoginServer != "" &&
-				c.Zone != "" && c.Name != "" &&
-				c.Zone == filepath.Base(filepath.Dir(dir)) && c.Name == filepath.Base(dir) {
-				shares = append(shares, ShareTargetDir{Zone: c.Zone, Name: c.Name, Dir: dir, Cfg: c})
-			}
-		}
-	}
-	return pens, shares
-}
-
-func ResolvePlan(args []string, pen string, configBase, sharesDir string) (*Plan, error) {
-	return ResolvePlanWithHosts(args, pen, configBase, sharesDir, "")
-}
-
-func ResolvePlanWithHosts(args []string, pen string, configBase, sharesDir, hostsDir string) (*Plan, error) {
-	allPens, allSharesList := LoadLocalTargets(configBase, sharesDir)
+func ResolvePlan(args []string, pen string, configBase, hostsDir string) (*Plan, error) {
+	allPens := LoadPenTargets(configBase)
 	allHostPens := LoadHostTargets(hostsDir)
 	penFilter := ""
 	if strings.TrimSpace(pen) != "" {
@@ -203,7 +173,6 @@ func ResolvePlanWithHosts(args []string, pen string, configBase, sharesDir, host
 			Host:        relHost,
 			HostsBase:   hostsDir,
 			Pens:        allPens,
-			Shares:      allSharesList,
 			HostPens:    allHostPens,
 		}, nil
 	}
@@ -231,24 +200,6 @@ func ResolvePlanWithHosts(args []string, pen string, configBase, sharesDir, host
 				plan.Pens = append(plan.Pens, p)
 				if plan.ControlCA == "" && p.Cfg.ControlCA != "" {
 					plan.ControlCA = p.Cfg.ControlCA
-				}
-			}
-		}
-		for _, s := range allSharesList {
-			if penFilter != "" && !link.PenMatchesQuery(s.Zone, s.Cfg.LoginServer, penFilter) {
-				continue
-			}
-			if !seenZone[s.Zone] {
-				seenZone[s.Zone] = true
-				matchedZones = append(matchedZones, s.Zone)
-			}
-			if penFilter != "" && s.Cfg.LoginServer != baseURL {
-				return nil, clierr.Errorf("%s uses %s, not %s", s.Zone, s.Cfg.LoginServer, baseURL)
-			}
-			if s.Cfg.LoginServer == baseURL {
-				plan.Shares = append(plan.Shares, s)
-				if plan.ControlCA == "" && s.Cfg.ControlCA != "" {
-					plan.ControlCA = s.Cfg.ControlCA
 				}
 			}
 		}
@@ -287,7 +238,6 @@ func ResolvePlanWithHosts(args []string, pen string, configBase, sharesDir, host
 	sources := map[string]source{}
 	zonesSeen := map[string]struct{}{}
 	var matchedPens []PenTarget
-	var matchedShares []ShareTargetDir
 	var matchedHostPens []HostTarget
 
 	for _, p := range allPens {
@@ -302,19 +252,6 @@ func ResolvePlanWithHosts(args []string, pen string, configBase, sharesDir, host
 			cur.controlCA = p.Cfg.ControlCA
 		}
 		sources[p.Cfg.LoginServer] = cur
-	}
-	for _, s := range allSharesList {
-		if penFilter != "" && !link.PenMatchesQuery(s.Zone, s.Cfg.LoginServer, penFilter) {
-			continue
-		}
-		matchedShares = append(matchedShares, s)
-		zonesSeen[s.Zone] = struct{}{}
-		cur := sources[s.Cfg.LoginServer]
-		cur.baseURL = s.Cfg.LoginServer
-		if cur.controlCA == "" && s.Cfg.ControlCA != "" {
-			cur.controlCA = s.Cfg.ControlCA
-		}
-		sources[s.Cfg.LoginServer] = cur
 	}
 	for _, h := range allHostPens {
 		if penFilter != "" && !link.PenMatchesQuery(h.Zone, h.Cfg.LoginServer, penFilter) {
@@ -367,7 +304,6 @@ func ResolvePlanWithHosts(args []string, pen string, configBase, sharesDir, host
 		ControlCA: only.controlCA,
 		HostsBase: hostsDir,
 		Pens:      matchedPens,
-		Shares:    matchedShares,
 		HostPens:  matchedHostPens,
 	}, nil
 }

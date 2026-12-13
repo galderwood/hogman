@@ -67,37 +67,6 @@
 
     <p id="lead" class="lead">Open Terminal on the computer you want to join, and paste this:</p>
 
-    <div id="share-builder" class="step-card share-builder" hidden>
-      <div class="step-head">
-        <span class="step-title">Configure your share</span>
-      </div>
-      <div class="field-group" id="share-name-row">
-        <label for="share-name" id="share-name-label">Site name</label>
-        <input id="share-name" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="photos">
-        <p class="field-hint" id="share-preview">Pick a short name for this site on your pen.</p>
-        <p class="field-err" id="share-name-err" role="alert" hidden></p>
-      </div>
-      <label class="check-row" for="share-private">
-        <input id="share-private" type="checkbox">
-        <span>Use a private random name (keeps your friendly label out of public certificate logs)</span>
-      </label>
-      <div class="field-group">
-        <label for="share-target" id="share-target-label">What to share</label>
-        <input id="share-target" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="8080, http://192.168.1.40, or ~/Photos">
-        <div class="preset-row" id="share-presets" aria-label="Quick examples">
-          <button type="button" class="chip" data-preset="port">Port 8080</button>
-          <button type="button" class="chip" data-preset="folder">Folder</button>
-          <button type="button" class="chip" data-preset="lan">LAN address</button>
-        </div>
-        <p class="field-err" id="share-target-err" role="alert" hidden></p>
-      </div>
-      <div class="field-group">
-        <label for="share-note" id="share-note-label">Description (optional)</label>
-        <input id="share-note" type="text" autocomplete="off" placeholder="Shown on your pen's home page">
-        <p class="field-err" id="share-note-err" role="alert" hidden></p>
-      </div>
-    </div>
-
     <div id="unix-panel">
       <div class="step-card">
         <div class="step-head">
@@ -255,9 +224,6 @@
     <div class="meta-foot">
       <p class="muted" id="pen-code-device-note" hidden>Already a member adding a second computer for yourself? Use <strong>Devices &rarr; + Add a device</strong> in your dashboard instead.</p>
       <p class="muted" id="join-details">When you start a new pen, your first computer automatically creates your owner key and turns on Pen Lock &mdash; everything inside is end-to-end encrypted, and only computers or people you approve can join. The <code>hogman</code> tool <span id="redeem"></span> the pen using your computer's built-in HTTPS trust store and connects you.</p>
-      <p class="muted" id="share-details" hidden>The <code>hogman</code> tool verifies the network
-        using your computer's built-in HTTPS trust store and publishes only that port or folder on
-        <strong class="zone"></strong> over HTTPS. No password is asked, and nothing else on the computer is exposed.</p>
       <p class="muted" id="sums-line">Want to check the download first? <a href="/join/dl/SHA256SUMS" target="_blank" rel="noopener noreferrer">SHA-256 checksums</a> for every platform.</p>
     </div>
   </div>

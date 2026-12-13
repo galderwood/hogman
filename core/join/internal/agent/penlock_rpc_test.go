@@ -1633,10 +1633,10 @@ func TestSiteAttestAndUnshareH4(t *testing.T) {
 		srvPriv := key.NewNode()
 		srvNP := srvPriv.Public()
 		srvRaw := penlock.NodePublicBytes(srvNP)
-		// Seed a real locally managed share under a.SharesBase so L1-remaining
-		// verifies <shareDir>/node/tailscaled.state for EnsureServerDevice=true!
-		a.SharesBase = t.TempDir()
-		seedLocalShareNode(t, a.SharesBase, zone, "app.bob", srvPriv)
+		// Seed a real locally managed hostd server node under a.HostsBase so L1-remaining
+		// verifies <hostsBase>/<zone>/node/tailscaled.state for EnsureServerDevice=true!
+		a.HostsBase = t.TempDir()
+		seedLocalHostNode(t, a.HostsBase, zone, zone, srvPriv)
 		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state" {
 				return jsonResp(http.StatusOK, `{}`), nil
@@ -2163,43 +2163,6 @@ func TestSwinherdDraft26SecurityRegressions_M1_M2_M3_L1_L3(t *testing.T) {
 	})
 }
 
-func seedLocalShareNode(t *testing.T, sharesBase, zone, shareName string, nodePriv key.NodePrivate) string {
-	t.Helper()
-	shareDir := filepath.Join(sharesBase, zone, shareName)
-	nodeDir := filepath.Join(shareDir, "node")
-	if err := os.MkdirAll(nodeDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	sc := &state.ShareConfig{
-		Name:        shareName,
-		Zone:        zone,
-		LoginServer: "https://control.example.test",
-		DNSServer:   "192.0.2.53",
-		Target:      "http://127.0.0.1:8080",
-	}
-	if err := sc.Save(shareDir); err != nil {
-		t.Fatal(err)
-	}
-	statePath := filepath.Join(nodeDir, "tailscaled.state")
-	fs, err := store.NewFileStore(func(string, ...any) {}, statePath)
-	if err != nil {
-		t.Fatalf("NewFileStore: %v", err)
-	}
-	prefs := ipn.NewPrefs()
-	prefs.ControlURL = sc.LoginServer
-	prefs.Persist = &persist.Persist{
-		PrivateNodeKey: nodePriv,
-		NetworkLockKey: key.NewTLPrivate(),
-	}
-	if err := fs.WriteState(ipn.CurrentProfileStateKey, []byte("profile-local-share")); err != nil {
-		t.Fatal(err)
-	}
-	if err := fs.WriteState("profile-local-share", prefs.ToBytes()); err != nil {
-		t.Fatal(err)
-	}
-	return shareDir
-}
-
 func TestPenLockWave2B_L1Remaining_L2RelinkResume_Spec155Checklist(t *testing.T) {
 	t.Parallel()
 	zone := "wave2b.pens.example.test"
@@ -2224,11 +2187,11 @@ func TestPenLockWave2B_L1Remaining_L2RelinkResume_Spec155Checklist(t *testing.T)
 			t.Fatal(err)
 		}
 
-		a.SharesBase = t.TempDir()
+		a.HostsBase = t.TempDir()
 		localPriv := key.NewNode()
 		localNP := localPriv.Public()
 		localRaw := penlock.NodePublicBytes(localNP)
-		seedLocalShareNode(t, a.SharesBase, zone, "localapp", localPriv)
+		seedLocalHostNode(t, a.HostsBase, zone, zone, localPriv)
 
 		remoteNP := key.NewNode().Public()
 		remoteRaw := penlock.NodePublicBytes(remoteNP)
@@ -2298,27 +2261,30 @@ func TestPenLockWave2B_L1Remaining_L2RelinkResume_Spec155Checklist(t *testing.T)
 				len(lc.signedNodes), uploadedDevPubs[remoteRaw])
 		}
 
-		// 3. Negative: local share key requested under a DIFFERENT FQDN -> fails closed 400 without SAS!
+		// 3. Negative: local hostd key requested under bare zone or wildcard FQDN -> fails closed 400 without SAS!
 		if _, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
-			FQDN:               "wrongname." + zone,
+			FQDN:               zone,
 			NodePubKeyHex:      hex.EncodeToString(localRaw[:]),
 			EnsureServerDevice: true,
 		}); err == nil || status != http.StatusBadRequest {
-			t.Fatalf("local share key with wrong FQDN: status=%d err=%v, want 400", status, err)
+			t.Fatalf("local hostd key with bare zone FQDN: status=%d err=%v, want 400", status, err)
 		}
 
-		// 3b. Negative: symlinked tailscaled.state under a local share dir MUST be refused!
+		// 3b. Negative: symlinked tailscaled.state under HostsBase/<zone>/node MUST be refused!
 		symPriv := key.NewNode()
 		symRaw := penlock.NodePublicBytes(symPriv.Public())
-		symRealDir := seedLocalShareNode(t, t.TempDir(), zone, "outside", symPriv)
-		symShareDir := filepath.Join(a.SharesBase, zone, "symapp")
-		if err := os.MkdirAll(filepath.Join(symShareDir, "node"), 0o700); err != nil {
+		symRealDir := seedLocalHostNode(t, t.TempDir(), zone, zone, symPriv)
+		symHostsBase := t.TempDir()
+		symPenDir := filepath.Join(symHostsBase, zone)
+		if err := os.MkdirAll(filepath.Join(symPenDir, "node"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := (&state.ShareConfig{Name: "symapp", Zone: zone, LoginServer: "https://control.example.test", DNSServer: "192.0.2.53", Target: "http://127.0.0.1:8080"}).Save(symShareDir); err != nil {
+		if err := os.WriteFile(filepath.Join(symPenDir, state.HostPenConfigFilename), []byte(`{"version":1,"zone":"`+zone+`"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if serr := os.Symlink(filepath.Join(symRealDir, "node", "tailscaled.state"), filepath.Join(symShareDir, "node", "tailscaled.state")); serr == nil {
+		if serr := os.Symlink(filepath.Join(symRealDir, "node", "tailscaled.state"), filepath.Join(symPenDir, "node", "tailscaled.state")); serr == nil {
+			origHostsBase := a.HostsBase
+			a.HostsBase = symHostsBase
 			if _, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
 				FQDN:               "symapp." + zone,
 				NodePubKeyHex:      hex.EncodeToString(symRaw[:]),
@@ -2326,6 +2292,7 @@ func TestPenLockWave2B_L1Remaining_L2RelinkResume_Spec155Checklist(t *testing.T)
 			}); err == nil || status != http.StatusBadRequest {
 				t.Fatalf("symlink tailscaled.state MUST fail closed 400 without SAS: status=%d err=%v", status, err)
 			}
+			a.HostsBase = origHostsBase
 		}
 
 		// 4. Positive: verified local share matching share.json FQDN & tailscaled.state ->
@@ -3180,41 +3147,36 @@ func TestPenLockWave2B_RedTeamAuditFixes(t *testing.T) {
 			TKAHead: genHash[:], IssuedAt: now - 50, ExpiresAt: now + 3600,
 		})
 		_ = a.PenLockMgr.MergeLocalDeviceAttestation(ownerDevAtt)
-		a.SharesBase = t.TempDir()
+		a.HostsBase = t.TempDir()
 
-		// M-1: share.json with empty Name ("") MUST fail closed in isLocallyManagedShareNode even if FQDN == zone!
+		// M-1: pen.json with empty zone ("") MUST fail closed in isLocallyManagedShareNode!
 		emptyPriv := key.NewNode()
 		emptyRaw := penlock.NodePublicBytes(emptyPriv.Public())
-		emptyDir := seedLocalShareNode(t, a.SharesBase, zone, "emptyname", emptyPriv)
-		if err := (&state.ShareConfig{
-			Name: "", Zone: zone, LoginServer: "https://control.example.test", DNSServer: "192.0.2.53", Target: "http://127.0.0.1:8080",
-		}).Save(emptyDir); err != nil {
-			t.Fatal(err)
-		}
+		seedLocalHostNode(t, a.HostsBase, zone, "", emptyPriv)
 		if a.isLocallyManagedShareNode(zone, emptyRaw) {
-			t.Fatal("M-1 violation: empty sc.Name matched bare zone FQDN in isLocallyManagedShareNode")
+			t.Fatal("M-1 violation: empty pen.json zone matched bare zone FQDN in isLocallyManagedShareNode")
 		}
 		if a.isLocallyManagedShareNode("emptyname."+zone, emptyRaw) {
-			t.Fatal("M-1 violation: empty sc.Name matched directory name in isLocallyManagedShareNode")
+			t.Fatal("M-1 violation: empty pen.json zone matched share FQDN in isLocallyManagedShareNode")
 		}
 
-		// L-1: symlinked parent directory (<shareDir>/node -> outside dir) MUST be refused by os.OpenRoot!
+		// L-1: symlinked parent directory (<hostsBase>/<zone>/node -> outside dir) MUST be refused by os.OpenRoot!
 		outsideBase := t.TempDir()
 		symDirPriv := key.NewNode()
 		symDirRaw := penlock.NodePublicBytes(symDirPriv.Public())
-		outsideShare := seedLocalShareNode(t, outsideBase, zone, "outside", symDirPriv)
-		escapeShareDir := filepath.Join(a.SharesBase, zone, "escapenode")
-		if err := os.MkdirAll(escapeShareDir, 0o700); err != nil {
+		outsidePen := seedLocalHostNode(t, outsideBase, zone, zone, symDirPriv)
+		escapeHostsBase := t.TempDir()
+		escapePenDir := filepath.Join(escapeHostsBase, zone)
+		if err := os.MkdirAll(escapePenDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := (&state.ShareConfig{
-			Name: "escapenode", Zone: zone, LoginServer: "https://control.example.test", DNSServer: "192.0.2.53", Target: "http://127.0.0.1:8080",
-		}).Save(escapeShareDir); err != nil {
+		if err := os.WriteFile(filepath.Join(escapePenDir, state.HostPenConfigFilename), []byte(`{"version":1,"zone":"`+zone+`"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if serr := os.Symlink(filepath.Join(outsideShare, "node"), filepath.Join(escapeShareDir, "node")); serr == nil {
+		if serr := os.Symlink(filepath.Join(outsidePen, "node"), filepath.Join(escapePenDir, "node")); serr == nil {
+			a.HostsBase = escapeHostsBase
 			if a.isLocallyManagedShareNode("escapenode."+zone, symDirRaw) {
-				t.Fatal("L-1 violation: symlinked <shareDir>/node parent dir bypassed containment")
+				t.Fatal("L-1 violation: symlinked <hostsBase>/<zone>/node parent dir bypassed containment")
 			}
 			lc := newInitTestTKAClient(key.NewTLPrivate())
 			statusFn := func(context.Context) (*ipnstate.Status, error) {
@@ -4538,8 +4500,7 @@ func TestIsLocallyManagedShareNodeHostd(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// No SharesBase set — only co-located HostsBase/<zone>.
-		a.SharesBase = ""
+		// Co-located HostsBase/<zone>.
 		a.HostsBase = t.TempDir()
 		hostPriv := key.NewNode()
 		hostPub := penlock.NodePublicBytes(hostPriv.Public())
@@ -4585,7 +4546,6 @@ func TestIsLocallyManagedShareNodeHostd(t *testing.T) {
 	t.Run("rejects_wrong_zone_and_symlink_traversal", func(t *testing.T) {
 		t.Parallel()
 		a := New(&state.AgentConfig{Zone: zone}, nil)
-		a.SharesBase = ""
 		hostPriv := key.NewNode()
 		hostPub := penlock.NodePublicBytes(hostPriv.Public())
 

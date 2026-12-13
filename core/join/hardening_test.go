@@ -82,9 +82,9 @@ func TestRedTeamCLIParseSubcommandFlagValidationAndDoubleDash(t *testing.T) {
 		status:       func(options) error { return nil },
 		doctor:       func(options) error { return nil },
 		browserSetup: func([]string, options) error { return nil },
-		shareStart:   func(string, string, string, options) error { return nil },
-		shareList:    func(string, bool) error { return nil },
-		shareStop:    func(string, options) error { return nil },
+		shareStart:   func(context.Context, string, string, options) error { return nil },
+		shareList:    func(context.Context, string, bool) error { return nil },
+		shareStop:    func(context.Context, string, options) error { return nil },
 	}
 	badCases := []struct {
 		name string
@@ -161,7 +161,7 @@ func TestRedTeamCLIParseSubcommandFlagValidationAndDoubleDash(t *testing.T) {
 	var gotName, gotTarget string
 	var gotO options
 	h := noop
-	h.shareStart = func(name, target, _ string, o options) error {
+	h.shareStart = func(_ context.Context, name, target string, o options) error {
 		gotName, gotTarget, gotO = name, target, o
 		return nil
 	}
@@ -173,17 +173,17 @@ func TestRedTeamCLIParseSubcommandFlagValidationAndDoubleDash(t *testing.T) {
 	}
 
 	// `--note --` consumes `--` as the flag's value, NOT as end-of-options.
-	if rc := runCLI([]string{"share", "--note", "--", "blog", "3000", "--background"}, h); rc != 0 {
+	if rc := runCLI([]string{"share", "--note", "--", "blog", "3000", "--identity-headers"}, h); rc != 0 {
 		t.Fatalf("runCLI(--note --) rc=%d", rc)
 	}
-	if gotO.note != "--" || !gotO.noteSet || !gotO.background || gotName != "blog" || gotTarget != "3000" {
-		t.Fatalf("got name=%q target=%q note=%q noteSet=%v bg=%v", gotName, gotTarget, gotO.note, gotO.noteSet, gotO.background)
+	if gotO.note != "--" || !gotO.noteSet || !gotO.identityHeaders || gotName != "blog" || gotTarget != "3000" {
+		t.Fatalf("got name=%q target=%q note=%q noteSet=%v idHdrs=%v", gotName, gotTarget, gotO.note, gotO.noteSet, gotO.identityHeaders)
 	}
 
 	// Valid --force on share stop.
 	var stopName string
 	var stopO options
-	h.shareStop = func(name string, o options) error {
+	h.shareStop = func(_ context.Context, name string, o options) error {
 		stopName, stopO = name, o
 		return nil
 	}
@@ -507,11 +507,12 @@ func TestRedTeamNonPositivePIDGuards(t *testing.T) {
 	}
 	dir := t.TempDir()
 	for _, raw := range []string{"0", "-1", "not-a-pid"} {
-		if err := os.WriteFile(filepath.Join(dir, "share.pid"), []byte(raw), 0o600); err != nil {
+		hostdPIDPath := filepath.Join(dir, "hostd.pid")
+		if err := os.WriteFile(hostdPIDPath, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if pid := share.PID(dir); pid != 0 {
-			t.Fatalf("share.PID(%q) = %d, want 0", raw, pid)
+		if pid, _ := platform.ReadLiveHogmanPID(hostdPIDPath); pid != 0 {
+			t.Fatalf("ReadLiveHogmanPID(%q) = %d, want 0", raw, pid)
 		}
 		pidPath := filepath.Join(dir, "agent.pid")
 		if err := os.WriteFile(pidPath, []byte(raw), 0o600); err != nil {
@@ -544,25 +545,25 @@ func TestRedTeamStalePIDDoesNotKillUnrelatedProcess(t *testing.T) {
 	otherPID := cmd.Process.Pid
 	dir := t.TempDir()
 	agentPIDPath := filepath.Join(dir, "agent.pid")
-	sharePIDPath := filepath.Join(dir, "share.pid")
+	hostdPIDPath := filepath.Join(dir, "hostd.pid")
 	pidText := []byte(strconv.Itoa(otherPID) + "\n")
 	if err := os.WriteFile(agentPIDPath, pidText, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(sharePIDPath, pidText, 0o600); err != nil {
+	if err := os.WriteFile(hostdPIDPath, pidText, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	if got := share.PID(dir); got != 0 {
-		t.Fatalf("share.PID returned non-hogman PID %d, want 0", got)
+	if got, _ := platform.ReadLiveHogmanPID(hostdPIDPath); got != 0 {
+		t.Fatalf("ReadLiveHogmanPID(hostd.pid) returned non-hogman PID %d, want 0", got)
 	}
 	if updater.AgentRunning(dir, &state.AgentConfig{Zone: "stale.pens.example.com", ProxyAddr: "127.0.0.1:1"}) {
 		t.Fatal("updater.AgentRunning returned true for stale non-hogman agent.pid")
 	}
 
-	share.StopProcess(dir)
-	if _, err := os.Stat(sharePIDPath); !os.IsNotExist(err) {
-		t.Fatalf("share.StopProcess did not remove stale share.pid (err=%v)", err)
+	platform.StopPIDFile(hostdPIDPath, time.Second)
+	if _, err := os.Stat(hostdPIDPath); !os.IsNotExist(err) {
+		t.Fatalf("platform.StopPIDFile did not remove stale hostd.pid (err=%v)", err)
 	}
 	platform.StopDetached(dir)
 	if _, err := os.Stat(agentPIDPath); !os.IsNotExist(err) {

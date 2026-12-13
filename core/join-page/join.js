@@ -20,7 +20,7 @@ function replaceLinks(doc, container, items, sep) {
 function applyWorkTheme(doc, zone, forShare) {
   const $ = id => doc.getElementById(id);
   doc.documentElement.dataset.theme = 'work';
-  doc.title = (forShare ? 'Bridge · ' : 'Join · ') + 'Hogman for Work';
+  doc.title = (forShare ? 'Connect server · ' : 'Join · ') + 'Hogman for Work';
   const meta = doc.querySelector && doc.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', '#14181f');
   if (doc.querySelectorAll) {
@@ -99,7 +99,7 @@ function applyWorkTheme(doc, zone, forShare) {
     ['FAQ', 'https://work.hogman.network/docs/faq.html'],
   ], ' \u00b7 ');
   if (forShare) {
-    $('title').textContent = 'Bridge into ' + zone;
+    $('title').textContent = 'Connect a server to ' + zone;
   }
 }
 
@@ -254,22 +254,27 @@ export function initJoinPage({
       const isShareMobile = parsed.kind === 'share';
       if ($('mobile-pen-code-val')) $('mobile-pen-code-val').textContent = mobileCode;
       if ($('mobile-pen-code-cmd-arg')) $('mobile-pen-code-cmd-arg').textContent = mobileCode;
+      if (isShareMobile && $('mobile-pen-code-title')) {
+        $('mobile-pen-code-title').textContent = 'Connect a server from a Mac, Linux, or Windows computer';
+      }
       if (isShareMobile && $('mobile-pen-code-hint')) {
         $('mobile-pen-code-hint').replaceChildren(
           doc.createTextNode('Already have Hogman on that computer? Run '),
-          Object.assign(doc.createElement('code'), { textContent: '~/hogman share <name> <target> --link-stdin' }),
-          doc.createTextNode(' and paste the code above when prompted.'),
+          Object.assign(doc.createElement('code'), { textContent: `~/hogman join --server ${mobileCode}` }),
+          doc.createTextNode(', then share folders and apps from '),
+          Object.assign(doc.createElement('strong'), { textContent: 'Servers' }),
+          doc.createTextNode(' in your dashboard.'),
         );
       }
       if (!isPen && $('mobile-pen-code-lead')) {
         $('mobile-pen-code-lead').textContent = isShareMobile
-          ? 'Phones can\'t share directly — open this link on the computer you want to share from, or use this one-time share setup code with Hogman:'
+          ? 'Phones can\'t connect as a server — open this link on the computer you want to connect as a server, or enter this one-time server setup code with Hogman:'
           : 'Phones can\'t join directly yet — the Hogman phone app is coming soon. Open this link on your computer, or enter this one-time setup code with Hogman:';
       }
       $('what').textContent = isPen
         ? 'Use this pen code on a Mac, Linux, or Windows computer.'
         : (isShareMobile
-            ? 'Use this share setup code on a Mac, Linux, or Windows computer.'
+            ? 'Use this server setup code on a Mac, Linux, or Windows computer.'
             : 'Use this setup code on a Mac, Linux, or Windows computer.');
       $('mobile-pen-code').hidden = false;
       if ($('mobile-copy-code')) {
@@ -293,7 +298,7 @@ export function initJoinPage({
       return fetchFn('/hogman/v1/network').then(r => (r.ok ? r.json() : null)).then(n => {
         if (!n || !n.zone) return;
         const isWork = n.theme === 'work';
-        $('title').textContent = (isShareMobile ? 'Share into ' : 'Join ') + n.zone;
+        $('title').textContent = (isShareMobile ? 'Connect a server to ' : 'Join ') + n.zone;
         renderFreshBanner(n.zone, isWork);
         if (isWork) {
           applyWorkTheme(doc, n.zone, isShareMobile);
@@ -319,189 +324,32 @@ export function initJoinPage({
   const isPenCode = kind === 'pen_code';
   const host = loc.host;
   let isWorkTheme = false;
-  let penZone = '';
   let activeOS = /Windows/.test(nav.userAgent) ? 'win' : 'unix';
-  const shareBuilderEl = $('share-builder');
-  const shareNameEl = $('share-name');
-  const sharePrivateEl = $('share-private');
-  const shareTargetEl = $('share-target');
-  const shareNoteEl = $('share-note');
-  const shareNameRowEl = $('share-name-row');
-  const sharePreviewEl = $('share-preview');
-  const shareNoteLabelEl = $('share-note-label');
-  const shareNameErrEl = $('share-name-err');
-  const shareTargetErrEl = $('share-target-err');
-  const shareNoteErrEl = $('share-note-err');
-  const hasShareBuilder = Boolean(forShare && shareBuilderEl && shareNameEl && shareTargetEl);
 
-  const touched = { name: false, target: false, note: false };
-  let unixCmd = '';
-  let longCmd = '';
-  let existingCmd = '';
-  let winStartCmd = '';
-  let winManualCmd = '';
-  let winExistingCmd = '';
-  let commandReady = true;
+  const built = buildJoinCommands({ host, cleanLink, forShare });
+  const unixCmd = built.startCmd;
+  const longCmd = built.manualCmd;
+  const existingCmd = built.existingCmd || '';
+  const winStartCmd = built.winStartCmd;
+  const winManualCmd = built.winManualCmd;
+  const winExistingCmd = built.winExistingCmd || '';
 
-  const setFieldErr = (el, msg) => {
-    if (!el) return;
-    el.textContent = msg || '';
-    el.hidden = !msg;
-  };
-
-  const setCopyDisabled = disabled => {
-    if ($('copy')) $('copy').disabled = disabled;
-    if ($('win-copy')) $('win-copy').disabled = disabled;
-  };
-
-  const updateSharePlaceholders = () => {
-    if (!hasShareBuilder) return;
-    if (shareNameEl) {
-      shareNameEl.placeholder = isWorkTheme ? 'cooler-1' : 'photos';
-    }
-    if (shareTargetEl) {
-      const folderEx = activeOS === 'win' ? 'C:\\Photos' : '~/Photos';
-      shareTargetEl.placeholder = isWorkTheme
-        ? `http://192.168.1.40, 8080, or ${folderEx}`
-        : `8080, http://192.168.1.40, or ${folderEx}`;
-    }
-  };
-
-  const renderCommands = () => {
-    if (!hasShareBuilder) {
-      const built = buildJoinCommands({ host, cleanLink, forShare, isWork: isWorkTheme });
-      unixCmd = built.startCmd;
-      longCmd = built.manualCmd;
-      existingCmd = built.existingCmd || '';
-      winStartCmd = built.winStartCmd;
-      winManualCmd = built.winManualCmd;
-      winExistingCmd = built.winExistingCmd || '';
-      commandReady = true;
-      $('cmd').textContent = unixCmd;
-      $('cmd-manual').textContent = longCmd;
-      if ($('win-cmd')) $('win-cmd').textContent = winStartCmd;
-      if ($('win-cmd-manual')) $('win-cmd-manual').textContent = winManualCmd;
-      if ($('unix-existing-box')) {
-        $('unix-existing-box').hidden = !existingCmd;
-        if ($('cmd-existing')) $('cmd-existing').textContent = existingCmd;
-      }
-      if ($('win-existing-box')) {
-        $('win-existing-box').hidden = !winExistingCmd;
-        if ($('win-cmd-existing')) $('win-cmd-existing').textContent = winExistingCmd;
-      }
-      setCopyDisabled(false);
-      return;
-    }
-
-    const privateName = Boolean(sharePrivateEl && sharePrivateEl.checked);
-    const rawName = String(shareNameEl.value || '');
-    const rawTarget = String(shareTargetEl.value || '');
-    const rawNote = String((shareNoteEl && shareNoteEl.value) || '');
-
-    if (shareNameRowEl) shareNameRowEl.hidden = privateName;
-    if (shareNoteLabelEl) {
-      shareNoteLabelEl.textContent = privateName
-        ? 'Portal label (recommended — stays inside the pen)'
-        : 'Description (optional)';
-    }
-
-    const built = buildJoinCommands({
-      host,
-      cleanLink,
-      forShare: true,
-      isWork: isWorkTheme,
-      share: { name: rawName, target: rawTarget, privateName, note: rawNote },
-    });
-
-    if (sharePreviewEl) {
-      const z = penZone || 'your-pen';
-      if (privateName) {
-        sharePreviewEl.textContent = `Random address under .${z} (friendly label stays inside the pen).`;
-      } else if (!built.errors.name && rawName.trim()) {
-        sharePreviewEl.textContent = `Address: https://${rawName.trim().toLowerCase()}.${z} (site names appear in public certificate logs; contents stay private).`;
-      } else {
-        sharePreviewEl.textContent = `Becomes https://<name>.${z} (site names appear in public certificate logs; contents stay private).`;
-      }
-    }
-
-    const showNameErr = !privateName && (touched.name || rawName.trim().length > 0) ? built.errors.name : '';
-    const showTargetErr = (touched.target || rawTarget.trim().length > 0) ? built.errors.target : '';
-    const showNoteErr = (touched.note || rawNote.trim().length > 0) ? built.errors.note : '';
-    setFieldErr(shareNameErrEl, showNameErr);
-    setFieldErr(shareTargetErrEl, showTargetErr);
-    setFieldErr(shareNoteErrEl, showNoteErr);
-
-    commandReady = built.ok;
-    if (built.ok) {
-      unixCmd = built.startCmd;
-      longCmd = built.manualCmd;
-      existingCmd = built.existingCmd || '';
-      winStartCmd = built.winStartCmd;
-      winManualCmd = built.winManualCmd;
-      winExistingCmd = built.winExistingCmd || '';
-      $('cmd').textContent = unixCmd;
-      $('cmd-manual').textContent = longCmd;
-      if ($('win-cmd')) $('win-cmd').textContent = winStartCmd;
-      if ($('win-cmd-manual')) $('win-cmd-manual').textContent = winManualCmd;
-      if ($('unix-existing-box')) {
-        $('unix-existing-box').hidden = !existingCmd;
-        if ($('cmd-existing')) $('cmd-existing').textContent = existingCmd;
-      }
-      if ($('win-existing-box')) {
-        $('win-existing-box').hidden = !winExistingCmd;
-        if ($('win-cmd-existing')) $('win-cmd-existing').textContent = winExistingCmd;
-      }
-      setCopyDisabled(false);
-    } else {
-      unixCmd = '';
-      longCmd = '';
-      existingCmd = '';
-      winStartCmd = '';
-      winManualCmd = '';
-      winExistingCmd = '';
-      const placeholder = privateName
-        ? 'Enter what to share above to build your command.'
-        : 'Enter a site name and what to share above to build your command.';
-      $('cmd').textContent = placeholder;
-      $('cmd-manual').textContent = placeholder;
-      if ($('win-cmd')) $('win-cmd').textContent = placeholder;
-      if ($('win-cmd-manual')) $('win-cmd-manual').textContent = placeholder;
-      if ($('unix-existing-box')) $('unix-existing-box').hidden = true;
-      if ($('win-existing-box')) $('win-existing-box').hidden = true;
-      setCopyDisabled(true);
-    }
-    if ($('copied')) $('copied').textContent = '';
-    if ($('win-copied')) $('win-copied').textContent = '';
-  };
-
-  if (shareBuilderEl) shareBuilderEl.hidden = !hasShareBuilder;
-  if (hasShareBuilder) {
-    shareNameEl.oninput = () => { touched.name = true; renderCommands(); };
-    shareTargetEl.oninput = () => { touched.target = true; renderCommands(); };
-    if (sharePrivateEl) sharePrivateEl.onchange = () => { renderCommands(); };
-    if (shareNoteEl) shareNoteEl.oninput = () => { touched.note = true; renderCommands(); };
-    doc.querySelectorAll('#share-presets button').forEach(btn => {
-      btn.onclick = () => {
-        const preset = btn.dataset.preset;
-        if (preset === 'port') {
-          shareTargetEl.value = '8080';
-        } else if (preset === 'folder') {
-          shareTargetEl.value = activeOS === 'win' ? 'C:\\Photos' : '~/Photos';
-        } else if (preset === 'lan') {
-          shareTargetEl.value = 'http://192.168.1.40';
-        }
-        touched.target = true;
-        renderCommands();
-      };
-    });
+  $('cmd').textContent = unixCmd;
+  $('cmd-manual').textContent = longCmd;
+  if ($('win-cmd')) $('win-cmd').textContent = winStartCmd;
+  if ($('win-cmd-manual')) $('win-cmd-manual').textContent = winManualCmd;
+  if ($('unix-existing-box')) {
+    $('unix-existing-box').hidden = !existingCmd;
+    if ($('cmd-existing')) $('cmd-existing').textContent = existingCmd;
   }
-
-  updateSharePlaceholders();
-  renderCommands();
+  if ($('win-existing-box')) {
+    $('win-existing-box').hidden = !winExistingCmd;
+    if ($('win-cmd-existing')) $('win-cmd-existing').textContent = winExistingCmd;
+  }
 
   $('manual').hidden = false;
   if ($('win-manual')) $('win-manual').hidden = false;
-  // Sharing doesn't need browser proxy setup or VPN coexistence steps.
+  // Connecting a server doesn't need browser proxy setup or VPN coexistence steps.
   if ($('expect-intro')) $('expect-intro').hidden = forShare;
   if ($('win-expect-intro')) $('win-expect-intro').hidden = forShare;
   $('proxy-note').hidden = forShare;
@@ -516,11 +364,13 @@ export function initJoinPage({
   const updateLead = () => {
     if (forShare) {
       if (isWorkTheme) {
-        $('lead').textContent = 'Pick a name and target below, then run the command on the on-site computer or bridge machine:';
+        $('lead').textContent = activeOS === 'win'
+          ? 'Open PowerShell on the server or on-site computer you want to connect, and paste this:'
+          : 'Open a terminal on the server or on-site computer you want to connect, and paste this:';
       } else if (activeOS === 'win') {
-        $('lead').textContent = 'Pick a name and what to share below, then paste the command into PowerShell on that Windows computer:';
+        $('lead').textContent = 'Open PowerShell on the Windows computer you want to connect as a server, and paste this:';
       } else {
-        $('lead').textContent = 'Pick a name and what to share below, then paste the command into a terminal on that computer:';
+        $('lead').textContent = 'Open Terminal on the computer you want to connect as a server, and paste this:';
       }
       return;
     }
@@ -535,10 +385,8 @@ export function initJoinPage({
     $('unix-panel').hidden = isWin;
     $('win-panel').hidden = !isWin;
     $('lead').hidden = false;
-    $('join-details').hidden = forShare;
-    $('share-details').hidden = !forShare;
+    $('join-details').hidden = false;
     $('sums-line').hidden = false;
-    updateSharePlaceholders();
     updateLead();
     doc.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.os === activeOS)));
   };
@@ -546,12 +394,12 @@ export function initJoinPage({
   show(activeOS);
 
   $('copy').onclick = () => {
-    if (!commandReady || !unixCmd) return;
+    if (!unixCmd) return;
     return copyWithFeedback(unixCmd, $('copy'), $('copied'), 'Copied.', 'Copy failed — select the command above.');
   };
   if ($('win-copy')) {
     $('win-copy').onclick = () => {
-      if (!commandReady || !winStartCmd) return;
+      if (!winStartCmd) return;
       return copyWithFeedback(winStartCmd, $('win-copy'), $('win-copied'), 'Copied.', 'Copy failed — select the command above.');
     };
   }
@@ -578,19 +426,28 @@ export function initJoinPage({
     if (!n || !n.zone) throw new Error('missing zone');
     const isWork = n.theme === 'work';
     isWorkTheme = isWork;
-    penZone = n.zone;
     doc.querySelectorAll('.zone').forEach(el => { el.textContent = '.' + n.zone; });
     if ($('proxy-zone')) $('proxy-zone').textContent = n.zone;
     if ($('vpn-zone')) $('vpn-zone').textContent = n.zone;
     if ($('win-proxy-zone')) $('win-proxy-zone').textContent = n.zone;
     if ($('win-vpn-zone')) $('win-vpn-zone').textContent = n.zone;
-    $('title').textContent = (forShare ? 'Share into ' : 'Join ') + n.zone;
+    doc.title = (forShare ? 'Connect server · ' : 'Join · ') + 'Hogman';
+    $('title').textContent = (forShare ? 'Connect a server to ' : 'Join ') + n.zone;
+    if (forShare && $('join-details')) {
+      $('join-details').replaceChildren(
+        doc.createTextNode('The '),
+        Object.assign(doc.createElement('code'), { textContent: 'hogman' }),
+        doc.createTextNode(' tool verifies the network using your computer\u2019s built-in HTTPS trust store and connects this computer as a server on '),
+        Object.assign(doc.createElement('strong'), { textContent: '.' + n.zone }),
+        doc.createTextNode('. Once connected, share folders and apps from '),
+        Object.assign(doc.createElement('strong'), { textContent: 'Servers' }),
+        doc.createTextNode(' in your dashboard.'),
+      );
+    }
     if (isWork) {
       applyWorkTheme(doc, n.zone, forShare);
     }
     renderFreshBanner(n.zone, isWork);
-    updateSharePlaceholders();
-    renderCommands();
     updateLead();
     if (isPenCode) {
       const warnCopy = isWork
@@ -617,8 +474,8 @@ export function initJoinPage({
         ? (isWork ? 'You have been invited to join this private network. This link works once.' : 'You have been invited. This link works once.')
         : kind === 'share'
           ? (isWork
-              ? 'Bridge a local LAN controller or internal web app into this pen. This link works once, for an hour.'
-              : 'Put an app or folder into this pen from this computer. This link works once, for an hour.')
+              ? 'Connect this computer as a server on this private network, then share folders and apps from Servers in your dashboard. This link works once, for an hour.'
+              : 'Connect this computer as a server, then share folders and apps from Servers in your dashboard. This link works once, for an hour.')
           : parsed.fresh
             ? (isWork
                 ? 'Connect your first computer to this private network. This setup link works once, for an hour.'

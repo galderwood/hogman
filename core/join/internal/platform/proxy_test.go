@@ -301,23 +301,22 @@ func TestServiceTemplates(t *testing.T) {
 		t.Fatalf("unit missing quoted ExecStart %q:\n%s", want, u)
 	}
 
-	c := &state.ShareConfig{Name: "blog", Zone: "bobo.hogman"}
-	if got, pen := ShareLaunchLabel(c), LaunchLabel(c.Zone); got == pen || got != "network.hogman.share.blog.bobo.hogman" {
-		t.Fatalf("ShareLaunchLabel = %q, pen label = %q", got, pen)
+	if HostdLaunchLabel == LaunchLabel("bobo.hogman") || HostdLaunchLabel != "network.hogman.hostd" {
+		t.Fatalf("HostdLaunchLabel = %q", HostdLaunchLabel)
 	}
-	if got, pen := ShareUnitName(c), UnitName(c.Zone); got == pen || got != "hogman-share-blog.bobo.hogman.service" {
-		t.Fatalf("ShareUnitName = %q, pen unit = %q", got, pen)
+	if HostdUnitName == UnitName("bobo.hogman") || HostdUnitName != "hogman-hostd.service" {
+		t.Fatalf("HostdUnitName = %q", HostdUnitName)
 	}
-	sp, err := RenderShareLaunchPlist(c, "/tmp/a & b/hogman", "/tmp/dir <1> & 2/shares/blog")
+	hp, err := RenderHostdLaunchPlist("/tmp/a & b/hogman", "/tmp/dir <1> & 2/hogman-hosts")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := xml.Unmarshal([]byte(sp), &parsed); err != nil {
-		t.Fatalf("share plist invalid XML: %v", err)
+	if err := xml.Unmarshal([]byte(hp), &parsed); err != nil {
+		t.Fatalf("hostd plist invalid XML: %v", err)
 	}
-	su := RenderShareSystemdUnit(c, `/tmp/bin "q"`, `/tmp/dir "x"\y`)
-	if !strings.Contains(su, `ExecStart="/tmp/bin \"q\"" __share-run "/tmp/dir \"x\"\\y"`) || strings.Contains(su, "Restart=always") {
-		t.Fatalf("unexpected share systemd unit:\n%s", su)
+	hu := RenderHostdUserSystemdUnit(`/tmp/bin "q"`, `/tmp/dir "x"\y`)
+	if !strings.Contains(hu, `ExecStart="/tmp/bin \"q\"" __hostd-run "/tmp/dir \"x\"\\y"`) || !strings.Contains(hu, "Restart=always") {
+		t.Fatalf("unexpected hostd systemd unit:\n%s", hu)
 	}
 }
 

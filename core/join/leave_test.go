@@ -51,8 +51,8 @@ func TestMatchLeaveTargets(t *testing.T) {
 	}
 }
 
-// localLeaveTargets must find joined pens and share-only pens from saved
-// settings alone, so leaving works when a pen's server is gone.
+// localLeaveTargets must find joined pens from saved settings alone,
+// so leaving works when a pen's server is gone.
 func TestLocalLeaveTargetsFromDisk(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -72,34 +72,30 @@ func TestLocalLeaveTargetsFromDisk(t *testing.T) {
 	}
 	write(filepath.Join(state.StateDir("a.pens.example.network"), "config.json"),
 		state.AgentConfig{Zone: "a.pens.example.network", LoginServer: "https://a.gate.example.network"})
-	write(filepath.Join(state.ShareDir("a.pens.example.network", "blog"), "share.json"),
-		state.ShareConfig{Name: "blog", Zone: "a.pens.example.network", LoginServer: "https://a.gate.example.network"})
-	write(filepath.Join(state.ShareDir("s.pens.example.network", "cooler"), "share.json"),
-		state.ShareConfig{Name: "cooler", Zone: "s.pens.example.network", LoginServer: "https://s.gate.example.network"})
+	write(filepath.Join(state.StateDir("b.pens.example.network"), "config.json"),
+		state.AgentConfig{Zone: "b.pens.example.network", LoginServer: "https://b.gate.example.network"})
 
 	got := defaultLeaveRunner(ui.Default()).localLeaveTargets()
 	if len(got) != 2 {
 		t.Fatalf("got %d targets, want 2: %+v", len(got), got)
 	}
 	if got[0].zone != "a.pens.example.network" || got[0].host != "a.gate.example.network" || got[0].cfg == nil {
-		t.Errorf("joined pen = %+v", got[0])
+		t.Errorf("joined pen a = %+v", got[0])
 	}
-	if got[1].zone != "s.pens.example.network" || got[1].host != "s.gate.example.network" || got[1].cfg != nil {
-		t.Errorf("share-only pen = %+v", got[1])
+	if got[1].zone != "b.pens.example.network" || got[1].host != "b.gate.example.network" || got[1].cfg == nil {
+		t.Errorf("joined pen b = %+v", got[1])
 	}
-	if m := matchLeaveTargets(got, leaveKey("https://s.gate.example.network/join")); len(m) != 1 {
-		t.Errorf("a keyless link should match the share-only pen: %+v", m)
+	if m := matchLeaveTargets(got, leaveKey("https://b.gate.example.network/join")); len(m) != 1 {
+		t.Errorf("a keyless link should match pen b: %+v", m)
 	}
 }
 
-// leaveFixture makes a throwaway home with three pens on disk: "own" (this
-// person owns it), "mem" (a plain member) and "shr" (only a share here), and
-// stubs the network check, the [y/N] answer and the leave steps on an isolated
-// leaveRunner (no package globals mutated).
+// leaveFixture makes a throwaway home with two pens on disk: "own" (this
+// person owns it) and "mem" (a plain member), and stubs the network check,
+// the [y/N] answer and the leave steps on an isolated leaveRunner.
 type leaveFixture struct {
 	home     string
 	cfgDir   string
-	shDir    string
 	r        *leaveRunner
 	left     []string          // zones leaveOne was called for, in order
 	asked    int               // how many times the [y/N] question was asked
@@ -116,11 +112,9 @@ func newLeaveFixture(t *testing.T) *leaveFixture {
 	t.Helper()
 	home := t.TempDir()
 	cfgDir := filepath.Join(home, "hogman")
-	shDir := filepath.Join(home, "hogman-shares")
 	f := &leaveFixture{
 		home:     home,
 		cfgDir:   cfgDir,
-		shDir:    shDir,
 		owners:   map[string]bool{"own.pens.example.network": true},
 		unknown:  map[string]bool{},
 		typed:    map[string]string{},
@@ -141,8 +135,6 @@ func newLeaveFixture(t *testing.T) *leaveFixture {
 		write(filepath.Join(cfgDir, zone, "config.json"),
 			state.AgentConfig{Zone: zone, LoginServer: "https://" + p + ".gate.example.network"})
 	}
-	write(filepath.Join(shDir, "shr.pens.example.network", "cooler", "share.json"),
-		state.ShareConfig{Name: "cooler", Zone: "shr.pens.example.network", LoginServer: "https://shr.gate.example.network"})
 
 	f.r = &leaveRunner{
 		ui: &ui.UI{
@@ -157,7 +149,7 @@ func newLeaveFixture(t *testing.T) *leaveFixture {
 			},
 		},
 		configBase: func() string { return cfgDir },
-		sharesBase: func() string { return shDir },
+		hostsBase:  func() string { return filepath.Join(home, "hogman-hosts") },
 		leaveRisk: func(c *state.AgentConfig) leaveRisk {
 			if f.unknown[c.Zone] {
 				return leaveRiskUnknown
@@ -299,8 +291,8 @@ func TestLeaveAllKeepsOwnedPens(t *testing.T) {
 	if err := f.r.leaveAllCmd(nil, options{}); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(f.left, ",") != "mem.pens.example.network,shr.pens.example.network" {
-		t.Fatalf("left %v, want mem and shr (own kept)", f.left)
+	if strings.Join(f.left, ",") != "mem.pens.example.network" {
+		t.Fatalf("left %v, want mem (own kept)", f.left)
 	}
 	if err := f.r.leaveAllCmd([]string{"mem.pens.example.network"}, options{}); err == nil {
 		t.Fatal("leave-all with a pen name should be refused")
@@ -357,7 +349,7 @@ func TestUninstallForceOwnerWithTypedName(t *testing.T) {
 	if err := f.r.uninstallCmd(nil, options{}); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.prompts) == 0 || f.asked != 1 || len(f.left) != 3 || f.settingsExist() {
+	if len(f.prompts) == 0 || f.asked != 1 || len(f.left) != 2 || f.settingsExist() {
 		t.Fatalf("interactive uninstall: prompts %v, asked %d, left %v, settings exist %v", f.prompts, f.asked, f.left, f.settingsExist())
 	}
 
@@ -367,7 +359,7 @@ func TestUninstallForceOwnerWithTypedName(t *testing.T) {
 	if err := g.r.uninstallCmd(nil, options{force: true}); err != nil {
 		t.Fatal(err)
 	}
-	if len(g.prompts) == 0 || g.asked != 1 || len(g.left) != 3 || g.settingsExist() {
+	if len(g.prompts) == 0 || g.asked != 1 || len(g.left) != 2 || g.settingsExist() {
 		t.Fatalf("force uninstall: prompts %v, asked %d, left %v, settings exist %v", g.prompts, g.asked, g.left, g.settingsExist())
 	}
 }
@@ -395,8 +387,8 @@ func TestUninstallRemovesSettingsWhenAllLeft(t *testing.T) {
 	if err := f.r.uninstallCmd(nil, options{}); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.left) != 3 || f.settingsExist() {
-		t.Fatalf("left %v, settings exist %v; want all three left and settings gone", f.left, f.settingsExist())
+	if len(f.left) != 2 || f.settingsExist() {
+		t.Fatalf("left %v, settings exist %v; want both pens left and settings gone", f.left, f.settingsExist())
 	}
 }
 
@@ -511,9 +503,7 @@ func TestUninstallForceAsksOnceAndNeverRemovesForAKeptPen(t *testing.T) {
 func TestUninstallWithNoPensAsksAndSweeps(t *testing.T) {
 	t.Parallel()
 	f := newLeaveFixture(t)
-	for _, d := range []string{f.cfgDir, f.shDir} {
-		_ = os.RemoveAll(d)
-	}
+	_ = os.RemoveAll(f.cfgDir)
 	if err := os.MkdirAll(f.cfgDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -646,7 +636,6 @@ func TestLeaveAllDisconnectsServerPensAndRemovesHostd(t *testing.T) {
 
 	home := t.TempDir()
 	cfgDir := filepath.Join(home, "hogman")
-	shDir := filepath.Join(home, "hogman-shares")
 	hostsDir := filepath.Join(home, "hogman-hosts")
 	seedLeaveServerPen(t, hostsDir, "alpha.pens.example.test")
 	seedLeaveServerPen(t, hostsDir, "beta.pens.example.test")
@@ -663,7 +652,6 @@ func TestLeaveAllDisconnectsServerPensAndRemovesHostd(t *testing.T) {
 			ConfirmFn:    func(string) bool { asked++; return answer },
 		},
 		configBase: func() string { return cfgDir },
-		sharesBase: func() string { return shDir },
 		hostsBase:  func() string { return hostsDir },
 		disconnectHostPen: func(_ context.Context, base, zone string, o options) error {
 			if base != hostsDir {

@@ -24,6 +24,8 @@ func addJoinFlags(cmd *cobra.Command, o *options) {
 	cmd.Flags().BoolVar(&o.foreground, "foreground", false, "run the server host daemon in the foreground until interrupted (--server)")
 	cmd.Flags().StringVar(&o.note, "note", "", "optional label shown for this server's console in your dashboard (--server)")
 	cmd.Flags().StringVar(&o.setPrimaryPen, "set-primary-pen", "", "promote an already-connected Pen Lock-enabled pen to be this server's primary console pen (--server)")
+	cmd.Flags().StringVar(&o.stateDir, "state-dir", "", "store server state in this directory instead of the default config folder (--server)")
+	cmd.Flags().BoolVar(&o.enrollOnly, "enroll-only", false, "enroll this server into the pen and exit 0 without starting a daemon (--server)")
 	cmd.Flags().StringVar(&o.gateDomain, "gate-domain", "", "override default hosted gate domain for short <pen>/<code> joins")
 	_ = cmd.Flags().MarkHidden("gate-domain")
 }
@@ -53,8 +55,8 @@ func newJoinCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 			}
 
 			if o.joinServer {
-				if strings.TrimSpace(o.handle) != "" || strings.TrimSpace(o.hostname) != "" || o.noSystemProxy || o.dryRun || strings.TrimSpace(o.confirmDestroyOwnerKey) != "" {
-					return usageErrorf("--handle, --hostname, --no-system-proxy, --dry-run, and --confirm-destroy-owner-key cannot be used with --server")
+				if strings.TrimSpace(o.handle) != "" || o.noSystemProxy || o.dryRun || strings.TrimSpace(o.confirmDestroyOwnerKey) != "" {
+					return usageErrorf("--handle, --no-system-proxy, --dry-run, and --confirm-destroy-owner-key cannot be used with --server")
 				}
 				if len(args) == 1 {
 					if strings.TrimSpace(o.setPrimaryPen) != "" {
@@ -78,8 +80,8 @@ func newJoinCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 				return h.connect(cmdContext(cmd), *o)
 			}
 
-			if o.noConsole || o.foreground || strings.TrimSpace(o.note) != "" || strings.TrimSpace(o.setPrimaryPen) != "" {
-				return usageErrorf("--no-console, --foreground, --note, and --set-primary-pen are only valid with --server")
+			if o.noConsole || o.foreground || strings.TrimSpace(o.note) != "" || strings.TrimSpace(o.setPrimaryPen) != "" || strings.TrimSpace(o.stateDir) != "" || o.enrollOnly {
+				return usageErrorf("--no-console, --foreground, --note, --set-primary-pen, --state-dir, and --enroll-only are only valid with --server")
 			}
 
 			if len(args) == 1 {

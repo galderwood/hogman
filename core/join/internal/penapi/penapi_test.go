@@ -263,3 +263,21 @@ func TestPenClientRefusesRedirectsLow1(t *testing.T) {
 		t.Fatalf("PenClient.CheckRedirect = %v, want http.ErrUseLastResponse", err)
 	}
 }
+
+func TestMeViewUnmarshalsMemberUID(t *testing.T) {
+	t.Parallel()
+	const payload = `{"member":{"uid":"0196f8f4-4c6e-7000-8000-000000000001","handle":"alice"},"is_owner":true}`
+	var me MeView
+	if err := json.Unmarshal([]byte(payload), &me); err != nil {
+		t.Fatalf("unmarshal MeView: %v", err)
+	}
+	if me.Member.UID != "0196f8f4-4c6e-7000-8000-000000000001" {
+		t.Fatalf("Member.UID = %q, want 0196f8f4-4c6e-7000-8000-000000000001", me.Member.UID)
+	}
+	if me.Member.Handle != "alice" {
+		t.Fatalf("Member.Handle = %q, want alice", me.Member.Handle)
+	}
+	if me.IsOwner == nil || !*me.IsOwner {
+		t.Fatalf("IsOwner = %v, want true", me.IsOwner)
+	}
+}

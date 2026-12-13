@@ -22,6 +22,7 @@ type MeDeviceView struct {
 
 type MeView struct {
 	Member struct {
+		UID    string `json:"uid"`
 		Handle string `json:"handle"`
 	} `json:"member"`
 	ThisDevice struct {

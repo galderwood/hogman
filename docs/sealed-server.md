@@ -122,15 +122,15 @@ volumes:
 
 ### 3. Enroll once via stdin (no secret file left on disk)
 
-Get a one-time **server setup link** (`#s=` or `#k=...&for=share`) from your pen's home page (*Add a site → On another computer*), then run:
+Get a one-time **server setup code or link** from your dashboard (*Servers → Connect a server*), then run:
 
 ```sh
 docker compose run --rm -i hogman-sidecar \
-  share lab-notes unix:///run/hogman-in/app.sock \
-  --state-dir=/var/lib/hogman --enroll-only --link-stdin
+  join --server --no-console --no-service --enroll-only \
+  --state-dir=/var/lib/hogman --link-stdin
 ```
 
-Paste the share link and press `Ctrl-D`. Hogman enrolls the server node, claims the name, obtains its HTTPS certificate, deletes the one-time key, and exits `0`.
+Paste the server setup code or link and press `Ctrl-D`. Hogman enrolls the server node into `/var/lib/hogman`, deletes the one-time key, and exits `0`. When you start the stack below, `hogman share` claims `lab-notes`, obtains its HTTPS certificate, and serves it in the foreground.
 
 ### 4. Start the stack
 
@@ -251,8 +251,8 @@ volumes:
 
 ```sh
 docker compose run --rm -i hogman-sidecar \
-  share my-app unix:///run/hogman-in/app.sock \
-  --state-dir=/var/lib/hogman --identity-headers --enroll-only --link-stdin
+  join --server --no-console --no-service --enroll-only \
+  --state-dir=/var/lib/hogman --link-stdin
 docker compose up -d
 ```
 
@@ -272,11 +272,12 @@ Every shared site gets its own publicly trusted TLS certificate, so its hostname
 
 ### Enrolling a sealed container with `--private-name`
 
+First enroll the server node once via stdin:
+
 ```sh
 docker compose run --rm -i hogman-sidecar \
-  share --private-name unix:///run/hogman-in/app.sock \
-  --note "Cooler 3 - North Bay" \
-  --state-dir=/var/lib/hogman --enroll-only --link-stdin
+  join --server --no-console --no-service --enroll-only \
+  --state-dir=/var/lib/hogman --link-stdin
 ```
 
 Then set the service command in `docker-compose.yml` to:
@@ -286,16 +287,17 @@ command:
   - share
   - --private-name
   - unix:///run/hogman-in/app.sock
+  - --note=Cooler 3 - North Bay
   - --state-dir=/var/lib/hogman
 ```
 
-On restart, `hogman-sidecar` reuses the random hostname saved in `/var/lib/hogman/share.json` without minting a new name.
+On first startup, `hogman-sidecar` claims a random hostname and saves it in `/var/lib/hogman/<zone>/pen.json`. On subsequent restarts, it reuses that saved hostname without minting a new name.
 
 ### Discovering private sites from a headless managing server (no browser)
 
 A headless managing server on the pen can query `GET /api/directory` without a browser or extra credentials, map each `note` to its random `https://<name>` address, and call each controller over HTTPS:
 
-- **With `hogman` (no Tailscale, local proxy):** join the managing host with a member invite or personal device link (`hogman '<join link>' --no-open --no-system-proxy` — personal devices accept zero inbound connections while reaching every site on `:443`; server share links are only for `hogman share`):
+- **With `hogman` (no Tailscale, local proxy):** join the managing host with a member invite or personal device link (`hogman join '<join link>' --no-open --no-system-proxy` — personal devices accept zero inbound connections while reaching every site on `:443`; server setup codes are for `hogman join --server`):
 
 ```sh
 # 1. Read the local proxy port for the pen from `hogman status --json`

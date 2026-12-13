@@ -107,27 +107,6 @@ func TestPACPortTokensAndMarkers(t *testing.T) {
 	if present, _ := ReadUpdatingMarker(dir); present {
 		t.Fatal("ClearUpdatingMarker did not remove marker")
 	}
-
-	// ShareACMEDir must sit outside individual share dirs and never be returned by AllSharesIn.
-	sharesRoot := t.TempDir()
-	acmeDir := filepath.Join(sharesRoot, "acme", "acme-v02.api.letsencrypt.org-directory", "users", "default")
-	if err := os.MkdirAll(acmeDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(acmeDir, "default.json"), []byte(`{}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	realShare := filepath.Join(sharesRoot, "bobo.pens.example.com", "photos")
-	if err := os.MkdirAll(realShare, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(realShare, "share.json"), []byte(`{"name":"photos","zone":"bobo.pens.example.com"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	gotShares := AllSharesIn(sharesRoot, "")
-	if len(gotShares) != 1 || gotShares[0] != realShare {
-		t.Fatalf("AllSharesIn returned %v, want [%s]", gotShares, realShare)
-	}
 }
 
 func TestValidDashboardHandleAndURL(t *testing.T) {

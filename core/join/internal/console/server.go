@@ -61,7 +61,6 @@ type ServerOptions struct {
 	Backend           Backend               // required (*hostd.Daemon or test fake)
 	ParseConnectToken ParseConnectTokenFunc // optional; enables POST /api/pens/connect
 	ConfigBase        string
-	SharesBase        string
 	HostsBase         string
 	HomeDir           string
 	Mode              Mode
@@ -281,9 +280,6 @@ func NewServer(opts ServerOptions) (*Server, error) {
 
 	if opts.ConfigBase == "" {
 		opts.ConfigBase = state.ConfigBase()
-	}
-	if opts.SharesBase == "" {
-		opts.SharesBase = state.SharesBase()
 	}
 	if opts.HostsBase == "" {
 		opts.HostsBase = state.HostsBase()
@@ -805,7 +801,32 @@ func (s *Server) handleAuthExchange(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) protectedDirs() []string {
-	return []string{s.opts.ConfigBase, s.opts.SharesBase, s.opts.HostsBase}
+	dirs := []string{s.opts.ConfigBase, s.opts.HostsBase}
+	seen := make(map[string]bool, 4)
+	for _, d := range dirs {
+		if c := strings.TrimSpace(d); c != "" {
+			seen[filepath.Clean(c)] = true
+		}
+	}
+	// Defense-in-depth: keep legacy sibling "hogman-shares" directories
+	// protected on upgraded machines so leftover standalone share state/keys
+	// can never be browsed or shared via the remote console.
+	for _, base := range []string{s.opts.ConfigBase, s.opts.HostsBase} {
+		trimmed := strings.TrimSpace(base)
+		if trimmed == "" {
+			continue
+		}
+		parent := filepath.Dir(filepath.Clean(trimmed))
+		if parent == "" || parent == "." || parent == filepath.Dir(parent) {
+			continue
+		}
+		legacyShares := filepath.Join(parent, "hogman-shares")
+		if !seen[legacyShares] {
+			seen[legacyShares] = true
+			dirs = append(dirs, legacyShares)
+		}
+	}
+	return dirs
 }
 
 func (s *Server) ownInternalPorts() (map[int]bool, error) {
@@ -816,16 +837,24 @@ func (s *Server) ownInternalPorts() (map[int]bool, error) {
 	if p > 0 {
 		blocked[p] = true
 	}
-	cfgBase := strings.TrimSpace(s.opts.ConfigBase)
-	if cfgBase == "" {
-		return blocked, nil
-	}
-
 	var firstErr error
 	recordErr := func(err error) {
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+
+	if hostsBase := strings.TrimSpace(s.opts.HostsBase); hostsBase != "" {
+		if portNum, err := readLoopbackAddrFile(filepath.Join(filepath.Clean(hostsBase), hostd.IPCAddrFilename), true); err != nil {
+			recordErr(err)
+		} else if portNum > 0 {
+			blocked[portNum] = true
+		}
+	}
+
+	cfgBase := strings.TrimSpace(s.opts.ConfigBase)
+	if cfgBase == "" {
+		return blocked, firstErr
 	}
 
 	checkedDirs := make(map[string]bool)
@@ -878,10 +907,11 @@ func (s *Server) ownInternalPorts() (map[int]bool, error) {
 	return blocked, firstErr
 }
 
-// readLoopbackAddrFile reads a Hogman internal endpoint file (penlock.addr or
-// proxy.addr) without silent truncation: returns (0, nil) if the file does not
-// exist, or a non-nil error if the file is a symlink/non-regular, unreadable,
-// exceeds maxIPCAddrFileBytes, or contains an unparseable/non-loopback endpoint.
+// readLoopbackAddrFile reads a Hogman internal endpoint file (penlock.addr,
+// proxy.addr, or hostd.addr) without silent truncation: returns (0, nil) if the
+// file does not exist, or a non-nil error if the file is a symlink/non-regular,
+// unreadable, exceeds maxIPCAddrFileBytes, or contains an unparseable/non-loopback
+// endpoint.
 func readLoopbackAddrFile(path string, allowUnix bool) (int, error) {
 	fi, err := os.Lstat(path)
 	if err != nil {

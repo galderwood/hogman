@@ -22,7 +22,6 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/platform"
-	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 	"github.com/galderwood/hogman/core/join/internal/updater"
@@ -47,7 +46,6 @@ const (
 type leaveRunner struct {
 	ui                  *ui.UI
 	configBase          func() string
-	sharesBase          func() string
 	hostsBase           func() string
 	leaveRisk           func(*state.AgentConfig) leaveRisk
 	probePenStatus      func(loginServer, caFile, caPEM string) penapi.PenStatus
@@ -56,6 +54,7 @@ type leaveRunner struct {
 	homeMeMaxBudget     time.Duration
 	leaveOne            func(leaveTarget) error
 	disconnectHostPen   func(ctx context.Context, hostsBase, penQuery string, o options) error
+	removeHostdService  func(hostsBase string)
 	sweepStaleProxy     func()
 	onTailscaleApp      func(string) bool
 }
@@ -65,10 +64,10 @@ func defaultLeaveRunner(u *ui.UI) *leaveRunner {
 		u = ui.Default()
 	}
 	r := &leaveRunner{
-		ui:         u,
-		configBase: state.ConfigBase,
-		sharesBase: state.SharesBase,
-		hostsBase:  state.HostsBase,
+		ui:                 u,
+		configBase:         state.ConfigBase,
+		hostsBase:          state.HostsBase,
+		removeHostdService: platform.RemoveHostdService,
 		disconnectHostPen: func(ctx context.Context, hostsBase, penQuery string, o options) error {
 			return defaultConnectRunner(u).runDisconnectPen(ctx, hostsBase, penQuery, o)
 		},
@@ -123,18 +122,48 @@ func (r *leaveRunner) cfgBase() string {
 	return state.ConfigBase()
 }
 
-func (r *leaveRunner) shBase() string {
-	if r.sharesBase != nil {
-		return r.sharesBase()
-	}
-	return state.SharesBase()
-}
-
 func (r *leaveRunner) hstBase() string {
 	if r.hostsBase != nil {
 		return r.hostsBase()
 	}
+	if r.configBase != nil {
+		return ""
+	}
 	return state.HostsBase()
+}
+
+func (r *leaveRunner) removeHostd(hostsBase string) {
+	if strings.TrimSpace(hostsBase) == "" {
+		return
+	}
+	if r.removeHostdService != nil {
+		r.removeHostdService(hostsBase)
+		return
+	}
+	if r.configBase == nil {
+		platform.RemoveHostdService(hostsBase)
+	}
+}
+
+func (r *leaveRunner) disconnectAllServerPens(serverZones []string, o options) error {
+	if len(serverZones) == 0 {
+		return nil
+	}
+	if r.disconnectHostPen == nil {
+		return errorf("server disconnect handler unavailable")
+	}
+	hostsBase := r.hstBase()
+	disconnectOpts := o
+	disconnectOpts.yes = true
+	for _, zone := range serverZones {
+		if err := r.disconnectHostPen(context.Background(), hostsBase, zone, disconnectOpts); err != nil {
+			return err
+		}
+	}
+	if len(r.localServerZones()) == 0 {
+		r.removeHostd(hostsBase)
+	}
+	return nil
 }
 
 func (r *leaveRunner) localServerZones() []string {
@@ -167,29 +196,13 @@ func matchServerZones(zones []string, key string) []string {
 	return out
 }
 
-// localLeaveTargets lists every pen this computer has joined or shares into,
+// localLeaveTargets lists every personal pen this computer has joined,
 // from its own saved settings: no network needed.
 func (r *leaveRunner) localLeaveTargets() []leaveTarget {
-	byZone := map[string]*leaveTarget{}
-	for _, p := range updater.LoadPenTargets(r.cfgBase()) {
-		byZone[p.Zone] = &leaveTarget{zone: p.Zone, host: link.HostOf(p.Cfg.LoginServer), cfg: p.Cfg}
-	}
-	for _, dir := range state.AllSharesIn(r.shBase(), "") {
-		c, err := state.LoadShare(dir)
-		if err != nil || c.Zone == "" {
-			continue
-		}
-		if t, ok := byZone[c.Zone]; ok {
-			if t.host == "" {
-				t.host = link.HostOf(c.LoginServer)
-			}
-			continue
-		}
-		byZone[c.Zone] = &leaveTarget{zone: c.Zone, host: link.HostOf(c.LoginServer)}
-	}
-	out := make([]leaveTarget, 0, len(byZone))
-	for _, t := range byZone {
-		out = append(out, *t)
+	pens := updater.LoadPenTargets(r.cfgBase())
+	out := make([]leaveTarget, 0, len(pens))
+	for _, p := range pens {
+		out = append(out, leaveTarget{zone: p.Zone, host: link.HostOf(p.Cfg.LoginServer), cfg: p.Cfg})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].zone < out[j].zone })
 	return out
@@ -393,19 +406,41 @@ func (r *leaveRunner) leaveAll(args []string, o options, question string) (kept 
 		return 0, errorf("leave-all takes no pen name; to leave one pen: hogman leave '<pen>'")
 	}
 	local := r.localLeaveTargets()
-	if len(local) == 0 {
+	serverZones := r.localServerZones()
+	if len(local) == 0 && len(serverZones) == 0 {
 		r.ui.Say("This computer isn't in any pen.")
 		return 0, nil
 	}
-	go_, stay := r.planLeave(local, o)
-	if len(go_) == 0 {
+	var (
+		go_  []leaveTarget
+		stay []keptPen
+	)
+	if len(local) > 0 {
+		go_, stay = r.planLeave(local, o)
+	}
+	if len(serverZones) > 0 {
+		if len(local) == 0 {
+			r.ui.Step("This computer is connected as a server to %d pen(s)", len(serverZones))
+		}
+		for _, sz := range serverZones {
+			r.ui.Note("will disconnect server  %s", sz)
+		}
+	}
+	if len(go_) == 0 && len(serverZones) == 0 {
 		return len(stay), errorf("nothing to leave")
 	}
 	if !o.yes && !r.ui.Confirm("\n"+question+"?") {
 		return len(stay), errorf("nothing changed")
 	}
-	if err := r.leaveTargets(go_); err != nil {
-		return len(stay), err
+	if len(go_) > 0 {
+		if err := r.leaveTargets(go_); err != nil {
+			return len(stay), err
+		}
+	}
+	if len(serverZones) > 0 {
+		if err := r.disconnectAllServerPens(serverZones, o); err != nil {
+			return len(stay), err
+		}
 	}
 	r.cleanupOrphanCanonicalBinary()
 	return len(stay), nil
@@ -801,21 +836,6 @@ func (r *leaveRunner) leaveOneTarget(t leaveTarget) error {
 	}
 	leaveSpin := r.ui.Spin("Disconnecting %s", t.zone)
 	defer leaveSpin.Stop()
-	for _, dir := range state.AllSharesIn(r.shBase(), t.zone) {
-		if c, err := state.LoadShare(dir); err == nil {
-			var err error
-			if t.deleted {
-				err = share.RemoveLocalOnly(dir, c)
-			} else {
-				err = share.RemoveForLeave(dir, c, r.ui)
-			}
-			if err != nil {
-				r.ui.Note("could not take down %s: %v", c.URL(), link.SingleLine(err.Error()))
-			} else {
-				r.ui.Note("took down %s", c.URL())
-			}
-		}
-	}
 	if t.cfg != nil {
 		gone := t.deleted || t.revoked
 		if !gone {
@@ -840,7 +860,6 @@ func (r *leaveRunner) leaveOneTarget(t leaveTarget) error {
 			}
 		}
 	}
-	_ = os.Remove(filepath.Join(r.shBase(), t.zone))
 	leaveSpin.Stop()
 	if !t.quietDone {
 		if t.deleted || t.revoked {
@@ -857,7 +876,14 @@ func (r *leaveRunner) uninstallCmd(args []string, o options) error {
 		return errorf("usage: hogman uninstall")
 	}
 	local := r.localLeaveTargets()
-	go_, stay := r.planLeave(local, o)
+	serverZones := r.localServerZones()
+	var (
+		go_  []leaveTarget
+		stay []keptPen
+	)
+	if len(local) > 0 {
+		go_, stay = r.planLeave(local, o)
+	}
 	if len(stay) > 0 {
 		names := make([]string, len(stay))
 		for i, k := range stay {
@@ -867,8 +893,16 @@ func (r *leaveRunner) uninstallCmd(args []string, o options) error {
 			"  Make someone else an owner under Members on the pen's home page, or re-run and type each pen's name to confirm.",
 			strings.Join(names, ", "))
 	}
+	if len(serverZones) > 0 {
+		if len(local) == 0 {
+			r.ui.Step("This computer is connected as a server to %d pen(s)", len(serverZones))
+		}
+		for _, sz := range serverZones {
+			r.ui.Note("will disconnect server  %s", sz)
+		}
+	}
 	question := "Leave these pens and remove Hogman from this computer?"
-	if len(local) == 0 {
+	if len(local) == 0 && len(serverZones) == 0 {
 		question = "Remove Hogman's settings from this computer?"
 	}
 	if !o.yes && !r.ui.Confirm("\n"+question) {
@@ -877,11 +911,23 @@ func (r *leaveRunner) uninstallCmd(args []string, o options) error {
 	if err := r.leaveTargets(go_); err != nil {
 		return err
 	}
+	hostsBase := r.hstBase()
+	if len(serverZones) > 0 {
+		if err := r.disconnectAllServerPens(serverZones, o); err != nil {
+			return err
+		}
+	}
 	r.ui.Step("Removing Hogman's settings from this computer")
 	cfgBase := r.cfgBase()
-	shBase := r.shBase()
 	nativehost.Remove(cfgBase)
-	for _, dir := range []string{cfgBase, shBase} {
+	if hostsBase != "" {
+		r.removeHostd(hostsBase)
+	}
+	dirs := []string{cfgBase}
+	if hostsBase != "" {
+		dirs = append(dirs, hostsBase)
+	}
+	for _, dir := range dirs {
 		if err := os.RemoveAll(dir); err != nil {
 			if runtime.GOOS == "windows" {
 				r.ui.Note("could not remove %s (close any open browser or Explorer windows using it, then delete it): %v", dir, err)

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,8 +11,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/platform"
-	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 	"github.com/galderwood/hogman/core/join/internal/updater"
@@ -126,20 +125,19 @@ func extractSystemdExecStartArgs(t *testing.T, unit string) []string {
 // systemd units, and internal logout invocations must keep routing byte-for-byte.
 func TestCLIInstalledServiceGoldenCommands(t *testing.T) {
 	agentDir := "/tmp/hogman state/bobo.pens.example.com"
-	shareDirPath := "/tmp/hogman shares/bobo.pens.example.com/blog"
+	hostsDir := "/tmp/hogman hosts/hogman-hosts"
 	bin := "/tmp/hogman bin/hogman"
-	sc := &state.ShareConfig{Name: "blog", Zone: "bobo.pens.example.com"}
 
 	agentPlist, err := platform.RenderLaunchPlist(platform.LaunchLabel("bobo.pens.example.com"), bin, agentDir, filepath.Join(agentDir, "agent.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharePlist, err := platform.RenderShareLaunchPlist(sc, bin, shareDirPath)
+	hostdPlist, err := platform.RenderHostdLaunchPlist(bin, hostsDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	agentUnit := platform.RenderSystemdUnit("bobo.pens.example.com", bin, agentDir)
-	shareUnit := platform.RenderShareSystemdUnit(sc, bin, shareDirPath)
+	hostdUnit := platform.RenderHostdUserSystemdUnit(bin, hostsDir)
 
 	for _, tc := range []struct {
 		name string
@@ -148,15 +146,15 @@ func TestCLIInstalledServiceGoldenCommands(t *testing.T) {
 	}{
 		{"darwin agent plist", extractPlistProgramArgs(t, agentPlist), "agent:" + agentDir},
 		{"linux agent unit", extractSystemdExecStartArgs(t, agentUnit), "agent:" + agentDir},
-		{"darwin share plist", extractPlistProgramArgs(t, sharePlist), "share-run:" + shareDirPath},
-		{"linux share unit", extractSystemdExecStartArgs(t, shareUnit), "share-run:" + shareDirPath},
+		{"darwin hostd plist", extractPlistProgramArgs(t, hostdPlist), "hostd-run:" + hostsDir},
+		{"linux hostd unit", extractSystemdExecStartArgs(t, hostdUnit), "hostd-run:" + hostsDir},
 		{"internal agent logout", []string{"__agent-logout", agentDir}, "logout:" + agentDir},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got string
 			rc := runCLI(tc.argv, cliHandlers{
 				agent:       func(dir string) error { got = "agent:" + dir; return nil },
-				shareRun:    func(dir string) error { got = "share-run:" + dir; return nil },
+				hostdRun:    func(_ context.Context, dir string) error { got = "hostd-run:" + dir; return nil },
 				agentLogout: func(dir string) { got = "logout:" + dir },
 			})
 			if rc != 0 || got != tc.want {
@@ -182,10 +180,13 @@ func TestCLIInterspersedFlagsGolden(t *testing.T) {
 	t.Run("share flags after positional args", func(t *testing.T) {
 		var gotName, gotTarget string
 		var gotO options
-		rc := runCLI([]string{"share", "x", "3000", "--background", "--pen", "bobo", "--note", "demo"}, cliHandlers{
-			shareStart: func(name, target, _ string, o options) error { gotName, gotTarget, gotO = name, target, o; return nil },
+		rc := runCLI([]string{"share", "x", "3000", "--identity-headers", "--pen", "bobo", "--note", "demo"}, cliHandlers{
+			shareStart: func(_ context.Context, name, target string, o options) error {
+				gotName, gotTarget, gotO = name, target, o
+				return nil
+			},
 		})
-		if rc != 0 || gotName != "x" || gotTarget != "3000" || !gotO.background || gotO.pen != "bobo" || gotO.note != "demo" || !gotO.noteSet {
+		if rc != 0 || gotName != "x" || gotTarget != "3000" || !gotO.identityHeaders || gotO.pen != "bobo" || gotO.note != "demo" || !gotO.noteSet {
 			t.Fatalf("rc=%d name=%q target=%q o=%+v", rc, gotName, gotTarget, gotO)
 		}
 	})
@@ -271,63 +272,55 @@ func TestCLIJoinInteractivePasteAndStdin(t *testing.T) {
 }
 
 func TestUnifiedPenResolver(t *testing.T) {
-	u := &ui.UI{IsTerminalFn: func() bool { return false }}
-
-	pens := []share.PenConn{
-		{Zone: "alpha.pens.example.com", LoginServer: "https://alpha.gate.example.com"},
-		{Zone: "beta.pens.example.com", LoginServer: "https://beta.gate.example.com"},
+	pens := []hostd.PenSummary{
+		{Zone: "alpha.pens.example.com"},
+		{Zone: "beta.pens.example.com"},
 	}
 
-	// Short name, full zone, and control host all resolve cleanly.
-	for _, q := range []string{"alpha", "alpha.pens.example.com", "alpha.gate.example.com"} {
-		p, err := share.ResolvePenConn(pens, q, u)
+	// Short name and full zone resolve cleanly.
+	for _, q := range []string{"alpha", "alpha.pens.example.com"} {
+		p, err := resolveServerPenSummary(pens, q)
 		if err != nil || p.Zone != "alpha.pens.example.com" {
-			t.Fatalf("ResolvePenConn(%q) = (%+v, %v)", q, p, err)
+			t.Fatalf("resolveServerPenSummary(%q) = (%+v, %v)", q, p, err)
 		}
 	}
 
 	// Partial prefix must NOT match.
-	if _, err := share.ResolvePenConn(pens, "alp", u); err == nil {
+	if _, err := resolveServerPenSummary(pens, "alp"); err == nil {
 		t.Fatal("partial prefix 'alp' must not match 'alpha'")
 	}
 
 	// HOGMAN_PEN env var works when --pen is empty, and --pen overrides HOGMAN_PEN.
 	t.Setenv("HOGMAN_PEN", "beta")
-	p, err := share.ResolvePenConn(pens, "", u)
+	p, err := resolveServerPenSummary(pens, "")
 	if err != nil || p.Zone != "beta.pens.example.com" {
 		t.Fatalf("HOGMAN_PEN=beta -> (%+v, %v)", p, err)
 	}
-	p, err = share.ResolvePenConn(pens, "alpha", u)
+	p, err = resolveServerPenSummary(pens, "alpha")
 	if err != nil || p.Zone != "alpha.pens.example.com" {
 		t.Fatalf("--pen alpha over HOGMAN_PEN=beta -> (%+v, %v)", p, err)
 	}
 	t.Setenv("HOGMAN_PEN", "")
 
 	// Ambiguous short name across two servers is refused with both full zones named.
-	ambig := []share.PenConn{
-		{Zone: "home.pens.a.example", LoginServer: "https://home.gate.a.example"},
-		{Zone: "home.pens.b.example", LoginServer: "https://home.gate.b.example"},
+	ambig := []hostd.PenSummary{
+		{Zone: "home.pens.a.example"},
+		{Zone: "home.pens.b.example"},
 	}
-	_, err = share.ResolvePenConn(ambig, "home", u)
+	_, err = resolveServerPenSummary(ambig, "home")
 	if err == nil || !strings.Contains(err.Error(), "home.pens.a.example") || !strings.Contains(err.Error(), "home.pens.b.example") {
 		t.Fatalf("ambiguous short name err = %v", err)
 	}
 
-	// 2+ pens on non-TTY refuses clearly mentioning --pen and HOGMAN_PEN.
-	if _, err := share.ResolvePenConn(pens, "", u); err == nil || !strings.Contains(err.Error(), "HOGMAN_PEN") {
-		t.Fatalf("non-tty multi-pen err = %v", err)
+	// 2+ pens without --pen or HOGMAN_PEN refuses clearly mentioning --pen and HOGMAN_PEN.
+	if _, err := resolveServerPenSummary(pens, ""); err == nil || !strings.Contains(err.Error(), "HOGMAN_PEN") {
+		t.Fatalf("multi-pen err = %v", err)
 	}
 
-	// 2+ pens on TTY opens numbered picker and selects chosen pen.
-	u.IsTerminalFn = func() bool { return true }
-	u.AskFn = func(string) string { return "2" }
-	p, err = share.ResolvePenConn(pens, "", u)
-	if err != nil || p.Zone != "beta.pens.example.com" {
-		t.Fatalf("TTY picker choice 2 -> (%+v, %v)", p, err)
-	}
-	u.AskFn = func(string) string { return "99" }
-	if _, err := share.ResolvePenConn(pens, "", u); err == nil {
-		t.Fatal("out-of-range TTY choice should error")
+	// Sole server pen resolves without --pen.
+	sole, err := resolveServerPenSummary(pens[:1], "")
+	if err != nil || sole.Zone != "alpha.pens.example.com" {
+		t.Fatalf("sole pen = (%+v, %v)", sole, err)
 	}
 
 	// `update --pen <short>` also supports short-name resolution and rejects ambiguous short names.
@@ -342,11 +335,11 @@ func TestUnifiedPenResolver(t *testing.T) {
 		_ = os.MkdirAll(d, 0o700)
 		_ = (&state.AgentConfig{Zone: z.zone, LoginServer: z.ls}).Save(d)
 	}
-	plan, err := updater.ResolvePlan(nil, "solo", cfgBase, filepath.Join(root, "shares"))
+	plan, err := updater.ResolvePlan(nil, "solo", cfgBase, filepath.Join(root, "hogman-hosts"))
 	if err != nil || plan.BaseURL != "https://solo.gate.a.example" {
 		t.Fatalf("update --pen solo: (%+v, %v)", plan, err)
 	}
-	if _, err := updater.ResolvePlan(nil, "work", cfgBase, filepath.Join(root, "shares")); err == nil || !strings.Contains(err.Error(), "work.pens.a.example") {
+	if _, err := updater.ResolvePlan(nil, "work", cfgBase, filepath.Join(root, "hogman-hosts")); err == nil || !strings.Contains(err.Error(), "work.pens.a.example") {
 		t.Fatalf("update --pen ambiguous work: %v", err)
 	}
 }
@@ -390,7 +383,7 @@ func TestSingleDashLongFlagsGolden(t *testing.T) {
 		var errBuf bytes.Buffer
 		h := cliHandlers{
 			errOut: &errBuf,
-			shareStop: func(name string, o options) error {
+			shareStop: func(_ context.Context, name string, o options) error {
 				gotName, gotPen, gotForce = name, o.pen, o.force
 				return nil
 			},
@@ -425,7 +418,7 @@ func TestSingleDashLongFlagsGolden(t *testing.T) {
 		var errBuf bytes.Buffer
 		h := cliHandlers{
 			errOut: &errBuf,
-			shareStart: func(_, _, _ string, o options) error {
+			shareStart: func(_ context.Context, _, _ string, o options) error {
 				gotNote = o.note
 				return nil
 			},
@@ -445,23 +438,18 @@ func TestSingleDashLongFlagsGolden(t *testing.T) {
 }
 
 func TestPenQueryValidationAndEnvNotice(t *testing.T) {
-	pens := []share.PenConn{
-		{Zone: "alpha.pens.example.com", LoginServer: "https://alpha.gate.example.com"},
-		{Zone: "beta.pens.example.com", LoginServer: "https://beta.gate.example.com"},
-	}
-
-	var notices []string
-	u := &ui.UI{
-		NoteFn: func(f string, a ...any) { notices = append(notices, fmt.Sprintf(f, a...)) },
+	pens := []hostd.PenSummary{
+		{Zone: "alpha.pens.example.com"},
+		{Zone: "beta.pens.example.com"},
 	}
 
 	// Wildcards and path traversals must be rejected before any globbing.
 	for _, bad := range []string{"*", "../..", "foo/bar", "a?b", "[a-z]", "bad pen", "..", "-leading"} {
-		if _, err := share.ResolvePenConn(pens, bad, u); err == nil {
-			t.Errorf("ResolvePenConn(%q) succeeded, want validation error", bad)
+		if _, err := resolveServerPenSummary(pens, bad); err == nil {
+			t.Errorf("resolveServerPenSummary(%q) succeeded, want validation error", bad)
 		}
-		if _, err := share.ResolveZoneFilter(nil, bad, u); err == nil {
-			t.Errorf("ResolveZoneFilter(%q) succeeded, want validation error", bad)
+		if _, err := resolveServerPenQuery(bad); err == nil {
+			t.Errorf("resolveServerPenQuery(%q) succeeded, want validation error", bad)
 		}
 		if _, err := updater.ResolvePlan(nil, bad, t.TempDir(), t.TempDir()); err == nil {
 			t.Errorf("ResolvePlan(--pen %q) succeeded, want validation error", bad)
@@ -470,27 +458,19 @@ func TestPenQueryValidationAndEnvNotice(t *testing.T) {
 
 	// HOGMAN_PEN with invalid traversal value is also rejected.
 	t.Setenv("HOGMAN_PEN", "../..")
-	if _, err := share.ResolveZoneFilter(nil, "", u); err == nil {
+	if _, err := resolveServerPenQuery(""); err == nil {
 		t.Fatal("HOGMAN_PEN=../.. should fail validation")
 	}
 
-	// HOGMAN_PEN prints an explicit notice whenever it makes the choice.
+	// HOGMAN_PEN selects matching pen when --pen is omitted, and --pen overrides HOGMAN_PEN.
 	t.Setenv("HOGMAN_PEN", "beta")
-	p, err := share.ResolvePenConn(pens, "", u)
+	p, err := resolveServerPenSummary(pens, "")
 	if err != nil || p.Zone != "beta.pens.example.com" {
-		t.Fatalf("ResolvePenConn with HOGMAN_PEN=beta: (%+v, %v)", p, err)
+		t.Fatalf("resolveServerPenSummary with HOGMAN_PEN=beta: (%+v, %v)", p, err)
 	}
-	if len(notices) != 1 || !strings.Contains(notices[0], "using pen beta.pens.example.com (from HOGMAN_PEN)") {
-		t.Fatalf("expected HOGMAN_PEN notice, got %v", notices)
-	}
-
-	// Explicit --pen overrides HOGMAN_PEN and does not print the env notice.
-	notices = nil
-	if _, err := share.ResolvePenConn(pens, "alpha", u); err != nil {
-		t.Fatalf("explicit --pen alpha failed: %v", err)
-	}
-	if len(notices) != 0 {
-		t.Fatalf("explicit --pen should not print HOGMAN_PEN notice, got %v", notices)
+	p2, err := resolveServerPenSummary(pens, "alpha")
+	if err != nil || p2.Zone != "alpha.pens.example.com" {
+		t.Fatalf("explicit --pen alpha failed: (%+v, %v)", p2, err)
 	}
 }
 
@@ -560,16 +540,18 @@ func TestStartDetachedHiddenCommand(t *testing.T) {
 			return nil
 		},
 	}
-	for _, kind := range []string{"agent", "share"} {
+	for _, kind := range []string{"agent", "hostd"} {
 		gotKind, gotDir = "", ""
 		errBuf.Reset()
 		if rc := runCLI([]string{"__start-detached", kind, "/tmp/state-dir"}, h); rc != 0 || gotKind != kind || gotDir != "/tmp/state-dir" {
 			t.Fatalf("__start-detached %s: rc=%d kind=%q dir=%q err=%q", kind, rc, gotKind, gotDir, errBuf.String())
 		}
 	}
-	errBuf.Reset()
-	if rc := runCLI([]string{"__start-detached", "evil", "/tmp/state-dir"}, h); rc != 2 {
-		t.Fatalf("__start-detached evil: rc=%d, want 2 (err=%q)", rc, errBuf.String())
+	for _, badKind := range []string{"evil", "share"} {
+		errBuf.Reset()
+		if rc := runCLI([]string{"__start-detached", badKind, "/tmp/state-dir"}, h); rc != 2 {
+			t.Fatalf("__start-detached %s: rc=%d, want 2 (err=%q)", badKind, rc, errBuf.String())
+		}
 	}
 	errBuf.Reset()
 	if rc := runCLI([]string{"__start-detached", "agent"}, h); rc != 2 {

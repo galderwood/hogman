@@ -3309,81 +3309,144 @@ func (a *Agent) rpcPenLockSiteAttest(w http.ResponseWriter, r *http.Request) {
 	writePenLockRPCJSON(w, http.StatusOK, resp)
 }
 
-// isLocallyManagedShareNode verifies that (fqdn, nodePub) belongs to a locally
-// managed share under a.SharesBase for a.Cfg.Zone using os.OpenRoot for full
-// kernel-enforced symlink containment across every path component (<zone>,
-// <shareDir>, node/, share.json, tailscaled.state) and strictly requiring a
-// non-empty sc.Name matching fqdn (L1-remaining / M-1 / L-1).
-func (a *Agent) isLocallyManagedShareNode(fqdn string, nodePub [penlock.PubKeySize]byte) bool {
-	if strings.TrimSpace(a.SharesBase) == "" || a.Cfg == nil || a.Cfg.Zone == "" || nodePub == ([penlock.PubKeySize]byte{}) {
-		return false
+// isLocallyManagedShareNode verifies that (fqdn, nodePub) belongs to a
+// co-located hostd server node under a.HostsBase (defaulting to
+// state.HostsBase()) for a.Cfg.Zone with fqdn explicitly listed in pen.json
+// shares[] (and never matching console_fqdn), using os.OpenRoot + Lstat checks
+// for full kernel-enforced symlink containment across every path component
+// (L1-remaining / M-1 / L-1).
+func (a *Agent) isLocallyManagedShareNode(fqdn string, nodePub [penlock.PubKeySize]byte) (matched bool, isPrivate bool) {
+	if a.Cfg == nil || a.Cfg.Zone == "" || nodePub == ([penlock.PubKeySize]byte{}) {
+		return false, false
 	}
 	cleanZone, err := link.ValidatePenQuery(a.Cfg.Zone)
 	if err != nil {
-		return false
+		return false, false
 	}
-	root, err := os.OpenRoot(a.SharesBase)
+	hostsBase := strings.TrimSpace(a.HostsBase)
+	if hostsBase == "" {
+		hostsBase = state.HostsBase()
+	}
+	if hostsBase == "" {
+		return false, false
+	}
+	return isLocallyManagedHostNode(hostsBase, cleanZone, fqdn, nodePub)
+}
+
+// isLocallyManagedHostNode verifies that (fqdn, nodePub) matches a configured
+// share on a co-located hostd server node at <hostsBase>/<cleanZone>/pen.json +
+// node/tailscaled.state while refusing bare/wildcard/wrong-zone FQDNs,
+// console_fqdn, unconfigured FQDNs not listed in pen.json shares[], and any
+// symlink component.
+func isLocallyManagedHostNode(hostsBase, cleanZone, fqdn string, nodePub [penlock.PubKeySize]byte) (matched bool, isPrivate bool) {
+	normFQDN, err := link.ValidatePenQuery(fqdn)
+	if err != nil || strings.Contains(normFQDN, "*") {
+		return false, false
+	}
+	suffix := "." + cleanZone
+	if !strings.HasSuffix(normFQDN, suffix) || len(normFQDN) <= len(suffix) {
+		return false, false
+	}
+
+	lfi, err := os.Lstat(hostsBase)
+	if err != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+		return false, false
+	}
+	root, err := os.OpenRoot(hostsBase)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer root.Close()
 
-	zoneDir, err := root.Open(cleanZone)
-	if err != nil {
-		return false
-	}
-	entries, err := zoneDir.ReadDir(-1)
-	_ = zoneDir.Close()
-	if err != nil {
-		return false
+	checkNoSymlink := func(rel string, wantDir bool) bool {
+		fi, err := root.Lstat(rel)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+		if wantDir {
+			return fi.IsDir()
+		}
+		return fi.Mode().IsRegular()
 	}
 
-	const maxShareConfigReadBytes = 256 << 10
-	for _, ent := range entries {
-		name := ent.Name()
-		if strings.HasPrefix(name, ".") || !ent.IsDir() {
-			continue
-		}
-		cf, err := root.Open(cleanZone + "/" + name + "/share.json")
-		if err != nil {
-			continue
-		}
-		cfi, serr := cf.Stat()
-		if serr != nil || !cfi.Mode().IsRegular() {
-			_ = cf.Close()
-			continue
-		}
-		cfgRaw, rerr := io.ReadAll(io.LimitReader(cf, maxShareConfigReadBytes+1))
+	penConfigRel := cleanZone + "/" + state.HostPenConfigFilename
+	nodeDirRel := cleanZone + "/node"
+	stateRel := nodeDirRel + "/tailscaled.state"
+	if !checkNoSymlink(cleanZone, true) ||
+		!checkNoSymlink(penConfigRel, false) ||
+		!checkNoSymlink(nodeDirRel, true) ||
+		!checkNoSymlink(stateRel, false) {
+		return false, false
+	}
+
+	const maxHostPenConfigReadBytes = 256 << 10
+	cf, err := root.Open(penConfigRel)
+	if err != nil {
+		return false, false
+	}
+	cfi, serr := cf.Stat()
+	if serr != nil || !cfi.Mode().IsRegular() {
 		_ = cf.Close()
-		if rerr != nil || len(cfgRaw) > maxShareConfigReadBytes {
-			continue
-		}
-		var sc state.ShareConfig
-		if err := json.Unmarshal(cfgRaw, &sc); err != nil {
-			continue
-		}
-		if sc.Zone != a.Cfg.Zone {
-			continue
-		}
-		if strings.TrimSpace(sc.Name) == "" || !strings.EqualFold(sc.FQDN(), fqdn) {
-			continue
-		}
-		sf, err := root.Open(cleanZone + "/" + name + "/node/tailscaled.state")
-		if err != nil {
-			continue
-		}
-		sfi, serr := sf.Stat()
-		if serr != nil || !sfi.Mode().IsRegular() {
-			_ = sf.Close()
-			continue
-		}
-		_, sharePub, perr := penlockrt.ReadNodePublicKeyFromTailscaledStateReader(sf)
-		_ = sf.Close()
-		if perr == nil && sharePub == nodePub {
-			return true
+		return false, false
+	}
+	cfgRaw, rerr := io.ReadAll(io.LimitReader(cf, maxHostPenConfigReadBytes+1))
+	_ = cf.Close()
+	if rerr != nil || len(cfgRaw) > maxHostPenConfigReadBytes {
+		return false, false
+	}
+	var pc struct {
+		Zone        string `json:"zone"`
+		ConsoleFQDN string `json:"console_fqdn"`
+		Shares      []struct {
+			FQDN    string `json:"fqdn"`
+			Private bool   `json:"private"`
+		} `json:"shares"`
+	}
+	if err := json.Unmarshal(cfgRaw, &pc); err != nil {
+		return false, false
+	}
+	if pc.Zone != cleanZone {
+		return false, false
+	}
+
+	// Never skip Site SAS for the remote console FQDN, even if it was also
+	// maliciously inserted into shares[].
+	normConsole := normalizeSiteFQDN(pc.ConsoleFQDN, cleanZone)
+	if normConsole != "" && strings.EqualFold(normFQDN, normConsole) {
+		return false, false
+	}
+
+	// Require an exact normalized match in pen.json's configured shares[].
+	foundShare := false
+	sharePrivate := false
+	for _, sh := range pc.Shares {
+		normShare := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(sh.FQDN)), ".")
+		if normShare != "" && strings.EqualFold(normFQDN, normShare) {
+			foundShare = true
+			if sh.Private {
+				sharePrivate = true
+			}
 		}
 	}
-	return false
+	if !foundShare {
+		return false, false
+	}
+
+	sf, err := root.Open(stateRel)
+	if err != nil {
+		return false, false
+	}
+	sfi, serr := sf.Stat()
+	if serr != nil || !sfi.Mode().IsRegular() {
+		_ = sf.Close()
+		return false, false
+	}
+	_, hostPub, perr := penlockrt.ReadNodePublicKeyFromTailscaledStateReader(sf)
+	_ = sf.Close()
+	if perr != nil || hostPub != nodePub {
+		return false, false
+	}
+	return true, sharePrivate
 }
 
 func (a *Agent) executePenLockSiteAttest(
@@ -3393,18 +3456,35 @@ func (a *Agent) executePenLockSiteAttest(
 	hc *http.Client,
 	req PenLockSiteAttestReq,
 ) (*PenLockSiteAttestResp, int, error) {
+	fqdn := normalizeSiteFQDN(req.FQDN, a.Cfg.Zone)
+	if fqdn == "" {
+		return nil, http.StatusBadRequest, errors.New("site fqdn is required")
+	}
+	// I-123: enforce co-located server auto-attest invariants agent-side so no
+	// caller can bypass explicit owner_override=false, rebind/collision refusal,
+	// strict owner FQDN validation, or punycode rejection.
+	if req.EnsureServerDevice {
+		if req.OwnerOverride == nil || *req.OwnerOverride {
+			return nil, http.StatusBadRequest, errors.New("owner_override must be explicitly false for co-located server auto-attest")
+		}
+		if !req.RefuseRebind && !req.RefuseAnyExisting {
+			return nil, http.StatusBadRequest, errors.New("refuse_rebind or refuse_any_existing is required for co-located server auto-attest")
+		}
+		if err := penlock.ValidateSiteFQDNForOwner(fqdn, a.Cfg.Zone); err != nil {
+			return nil, http.StatusBadRequest, err
+		}
+		if hasPunycodeLabel(fqdn) {
+			return nil, http.StatusBadRequest, errors.New("punycode (xn--) labels are not allowed for co-located server auto-attest")
+		}
+	}
 	if hc != nil {
 		if _, syncErr := a.PenLockMgr.SyncFromControl(ctx, hc, a.Cfg.Zone); syncErr != nil && (req.RefuseRebind || req.RefuseAnyExisting) {
-			return nil, http.StatusConflict, fmt.Errorf("%w: failed to sync Pen Lock state before attesting %s: %v", errSiteBindingConflict, normalizeSiteFQDN(req.FQDN, a.Cfg.Zone), syncErr)
+			return nil, http.StatusConflict, fmt.Errorf("%w: failed to sync Pen Lock state before attesting %s: %v", errSiteBindingConflict, fqdn, syncErr)
 		}
 	}
 	pin, snap, rev, err := a.PenLockMgr.Snapshots()
 	if err != nil {
 		return nil, http.StatusConflict, err
-	}
-	fqdn := normalizeSiteFQDN(req.FQDN, a.Cfg.Zone)
-	if fqdn == "" {
-		return nil, http.StatusBadRequest, errors.New("site fqdn is required")
 	}
 	nodeNP, nodePub, ok := parseNodeKeyCandidate(req.NodePubKeyHex)
 	if !ok {
@@ -3465,8 +3545,21 @@ func (a *Agent) executePenLockSiteAttest(
 
 	// L1-remaining: only bypass out-of-band Site SAS and allow auto Layer 1
 	// TailnetLockSign + KindServer DeviceAttestation when nodePub is verified to
-	// belong to a locally managed share's tailscaled.state under a.SharesBase.
-	localShareVerified := req.EnsureServerDevice && a.isLocallyManagedShareNode(fqdn, nodePub)
+	// belong to a co-located hostd server node (a.HostsBase / state.HostsBase())
+	// with fqdn explicitly listed in pen.json shares[] (and never console_fqdn).
+	localShareVerified := false
+	localSharePrivate := false
+	if req.EnsureServerDevice {
+		localShareVerified, localSharePrivate = a.isLocallyManagedShareNode(fqdn, nodePub)
+	}
+	if localShareVerified && localSharePrivate {
+		if !isValidPrivateShareFQDN(fqdn, a.Cfg.Zone) {
+			return nil, http.StatusBadRequest, fmt.Errorf("private share fqdn %q must use a single 12-character random label", fqdn)
+		}
+		if !req.RefuseAnyExisting {
+			return nil, http.StatusBadRequest, errors.New("refuse_any_existing is required for private co-located server auto-attest")
+		}
+	}
 
 	// Headless/remote server confirmation (L1 / H-4): require and verify
 	// out-of-band ComputeSiteSAS server-side whenever !localShareVerified.

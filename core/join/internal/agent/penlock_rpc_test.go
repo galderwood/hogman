@@ -1633,10 +1633,10 @@ func TestSiteAttestAndUnshareH4(t *testing.T) {
 		srvPriv := key.NewNode()
 		srvNP := srvPriv.Public()
 		srvRaw := penlock.NodePublicBytes(srvNP)
-		// Seed a real locally managed share under a.SharesBase so L1-remaining
-		// verifies <shareDir>/node/tailscaled.state for EnsureServerDevice=true!
-		a.SharesBase = t.TempDir()
-		seedLocalShareNode(t, a.SharesBase, zone, "app.bob", srvPriv)
+		// Seed a real locally managed hostd server node under a.HostsBase so L1-remaining
+		// verifies <hostsBase>/<zone>/pen.json shares[] + node/tailscaled.state for EnsureServerDevice=true!
+		a.HostsBase = t.TempDir()
+		seedLocalHostNodeWithConfig(t, a.HostsBase, zone, zone, "", []testHostShare{{FQDN: "app.bob." + zone}}, srvPriv)
 		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state" {
 				return jsonResp(http.StatusOK, `{}`), nil
@@ -1662,12 +1662,15 @@ func TestSiteAttestAndUnshareH4(t *testing.T) {
 			t.Fatalf("member requesting owner_override=true: status=%d err=%v, want 403", status, err)
 		}
 
-		// Member CAN sign <app>.bob.<zone> with EnsureServerDevice=true!
+		// Member CAN sign <app>.bob.<zone> with EnsureServerDevice=true, explicit owner_override=false, refuse_rebind=true!
+		wantFalse := false
 		resp, status, err := a.executePenLockSiteAttest(context.Background(), nil, nil, hc, PenLockSiteAttestReq{
 			FQDN:               "app.bob." + zone,
 			NodePubKeyHex:      hex.EncodeToString(srvRaw[:]),
+			OwnerOverride:      &wantFalse,
 			DeviceLabel:        "bob-app",
 			EnsureServerDevice: true,
+			RefuseRebind:       true,
 		})
 		if err != nil || status != http.StatusOK || !resp.Delegated || resp.OwnerOverride || resp.SiteSeq != 1 {
 			t.Fatalf("member delegated site-attest failed: status=%d err=%v resp=%+v", status, err, resp)
@@ -2163,43 +2166,6 @@ func TestSwinherdDraft26SecurityRegressions_M1_M2_M3_L1_L3(t *testing.T) {
 	})
 }
 
-func seedLocalShareNode(t *testing.T, sharesBase, zone, shareName string, nodePriv key.NodePrivate) string {
-	t.Helper()
-	shareDir := filepath.Join(sharesBase, zone, shareName)
-	nodeDir := filepath.Join(shareDir, "node")
-	if err := os.MkdirAll(nodeDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	sc := &state.ShareConfig{
-		Name:        shareName,
-		Zone:        zone,
-		LoginServer: "https://control.example.test",
-		DNSServer:   "192.0.2.53",
-		Target:      "http://127.0.0.1:8080",
-	}
-	if err := sc.Save(shareDir); err != nil {
-		t.Fatal(err)
-	}
-	statePath := filepath.Join(nodeDir, "tailscaled.state")
-	fs, err := store.NewFileStore(func(string, ...any) {}, statePath)
-	if err != nil {
-		t.Fatalf("NewFileStore: %v", err)
-	}
-	prefs := ipn.NewPrefs()
-	prefs.ControlURL = sc.LoginServer
-	prefs.Persist = &persist.Persist{
-		PrivateNodeKey: nodePriv,
-		NetworkLockKey: key.NewTLPrivate(),
-	}
-	if err := fs.WriteState(ipn.CurrentProfileStateKey, []byte("profile-local-share")); err != nil {
-		t.Fatal(err)
-	}
-	if err := fs.WriteState("profile-local-share", prefs.ToBytes()); err != nil {
-		t.Fatal(err)
-	}
-	return shareDir
-}
-
 func TestPenLockWave2B_L1Remaining_L2RelinkResume_Spec155Checklist(t *testing.T) {
 	t.Parallel()
 	zone := "wave2b.pens.example.test"
@@ -2224,11 +2190,11 @@ func TestPenLockWave2B_L1Remaining_L2RelinkResume_Spec155Checklist(t *testing.T)
 			t.Fatal(err)
 		}
 
-		a.SharesBase = t.TempDir()
+		a.HostsBase = t.TempDir()
 		localPriv := key.NewNode()
 		localNP := localPriv.Public()
 		localRaw := penlock.NodePublicBytes(localNP)
-		seedLocalShareNode(t, a.SharesBase, zone, "localapp", localPriv)
+		seedLocalHostNodeWithConfig(t, a.HostsBase, zone, zone, "", []testHostShare{{FQDN: "localapp." + zone}}, localPriv)
 
 		remoteNP := key.NewNode().Public()
 		remoteRaw := penlock.NodePublicBytes(remoteNP)
@@ -2264,12 +2230,15 @@ func TestPenLockWave2B_L1Remaining_L2RelinkResume_Spec155Checklist(t *testing.T)
 			return jsonResp(http.StatusOK, `{"ok":true}`), nil
 		})}
 
+		noOverride := false
 		// 1. Negative: remote/unknown node with EnsureServerDevice=true and NO ExpectedSAS -> 400 + zero TailnetLockSign!
 		if _, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
 			FQDN:               "remoteapp." + zone,
 			NodePubKeyHex:      hex.EncodeToString(remoteRaw[:]),
+			OwnerOverride:      &noOverride,
 			DeviceLabel:        "remote-srv",
 			EnsureServerDevice: true,
+			RefuseRebind:       true,
 		}); err == nil || status != http.StatusBadRequest {
 			t.Fatalf("remote EnsureServerDevice without SAS: status=%d err=%v, want 400", status, err)
 		}
@@ -2286,9 +2255,11 @@ func TestPenLockWave2B_L1Remaining_L2RelinkResume_Spec155Checklist(t *testing.T)
 		respRemote, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
 			FQDN:               "remoteapp." + zone,
 			NodePubKeyHex:      hex.EncodeToString(remoteRaw[:]),
+			OwnerOverride:      &noOverride,
 			ExpectedSAS:        remoteSAS.Numeric,
 			DeviceLabel:        "remote-srv",
 			EnsureServerDevice: true,
+			RefuseRebind:       true,
 		})
 		if err != nil || status != http.StatusOK || respRemote == nil {
 			t.Fatalf("remote EnsureServerDevice with valid SAS: status=%d err=%v", status, err)
@@ -2298,43 +2269,53 @@ func TestPenLockWave2B_L1Remaining_L2RelinkResume_Spec155Checklist(t *testing.T)
 				len(lc.signedNodes), uploadedDevPubs[remoteRaw])
 		}
 
-		// 3. Negative: local share key requested under a DIFFERENT FQDN -> fails closed 400 without SAS!
+		// 3. Negative: local hostd key requested under bare zone or wildcard FQDN -> fails closed 400 without SAS!
 		if _, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
-			FQDN:               "wrongname." + zone,
+			FQDN:               zone,
 			NodePubKeyHex:      hex.EncodeToString(localRaw[:]),
+			OwnerOverride:      &noOverride,
 			EnsureServerDevice: true,
+			RefuseRebind:       true,
 		}); err == nil || status != http.StatusBadRequest {
-			t.Fatalf("local share key with wrong FQDN: status=%d err=%v, want 400", status, err)
+			t.Fatalf("local hostd key with bare zone FQDN: status=%d err=%v, want 400", status, err)
 		}
 
-		// 3b. Negative: symlinked tailscaled.state under a local share dir MUST be refused!
+		// 3b. Negative: symlinked tailscaled.state under HostsBase/<zone>/node MUST be refused!
 		symPriv := key.NewNode()
 		symRaw := penlock.NodePublicBytes(symPriv.Public())
-		symRealDir := seedLocalShareNode(t, t.TempDir(), zone, "outside", symPriv)
-		symShareDir := filepath.Join(a.SharesBase, zone, "symapp")
-		if err := os.MkdirAll(filepath.Join(symShareDir, "node"), 0o700); err != nil {
+		symRealDir := seedLocalHostNodeWithConfig(t, t.TempDir(), zone, zone, "", []testHostShare{{FQDN: "symapp." + zone}}, symPriv)
+		symHostsBase := t.TempDir()
+		symPenDir := filepath.Join(symHostsBase, zone)
+		if err := os.MkdirAll(filepath.Join(symPenDir, "node"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := (&state.ShareConfig{Name: "symapp", Zone: zone, LoginServer: "https://control.example.test", DNSServer: "192.0.2.53", Target: "http://127.0.0.1:8080"}).Save(symShareDir); err != nil {
+		if err := os.WriteFile(filepath.Join(symPenDir, state.HostPenConfigFilename), []byte(`{"version":1,"zone":"`+zone+`","shares":[{"fqdn":"symapp.`+zone+`"}]}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if serr := os.Symlink(filepath.Join(symRealDir, "node", "tailscaled.state"), filepath.Join(symShareDir, "node", "tailscaled.state")); serr == nil {
+		if serr := os.Symlink(filepath.Join(symRealDir, "node", "tailscaled.state"), filepath.Join(symPenDir, "node", "tailscaled.state")); serr == nil {
+			origHostsBase := a.HostsBase
+			a.HostsBase = symHostsBase
 			if _, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
 				FQDN:               "symapp." + zone,
 				NodePubKeyHex:      hex.EncodeToString(symRaw[:]),
+				OwnerOverride:      &noOverride,
 				EnsureServerDevice: true,
+				RefuseRebind:       true,
 			}); err == nil || status != http.StatusBadRequest {
 				t.Fatalf("symlink tailscaled.state MUST fail closed 400 without SAS: status=%d err=%v", status, err)
 			}
+			a.HostsBase = origHostsBase
 		}
 
-		// 4. Positive: verified local share matching share.json FQDN & tailscaled.state ->
+		// 4. Positive: verified local share matching pen.json shares[] FQDN & tailscaled.state ->
 		// succeeds without ExpectedSAS, calls TailnetLockSign, and mints KindServer DeviceAttestation!
 		respLocal, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
 			FQDN:               "localapp." + zone,
 			NodePubKeyHex:      hex.EncodeToString(localRaw[:]),
+			OwnerOverride:      &noOverride,
 			DeviceLabel:        "localapp",
 			EnsureServerDevice: true,
+			RefuseRebind:       true,
 		})
 		if err != nil || status != http.StatusOK || respLocal == nil {
 			t.Fatalf("verified local share fast path failed: status=%d err=%v", status, err)
@@ -3180,41 +3161,36 @@ func TestPenLockWave2B_RedTeamAuditFixes(t *testing.T) {
 			TKAHead: genHash[:], IssuedAt: now - 50, ExpiresAt: now + 3600,
 		})
 		_ = a.PenLockMgr.MergeLocalDeviceAttestation(ownerDevAtt)
-		a.SharesBase = t.TempDir()
+		a.HostsBase = t.TempDir()
 
-		// M-1: share.json with empty Name ("") MUST fail closed in isLocallyManagedShareNode even if FQDN == zone!
+		// M-1: pen.json with empty zone ("") MUST fail closed in isLocallyManagedShareNode!
 		emptyPriv := key.NewNode()
 		emptyRaw := penlock.NodePublicBytes(emptyPriv.Public())
-		emptyDir := seedLocalShareNode(t, a.SharesBase, zone, "emptyname", emptyPriv)
-		if err := (&state.ShareConfig{
-			Name: "", Zone: zone, LoginServer: "https://control.example.test", DNSServer: "192.0.2.53", Target: "http://127.0.0.1:8080",
-		}).Save(emptyDir); err != nil {
-			t.Fatal(err)
+		seedLocalHostNodeWithConfig(t, a.HostsBase, zone, "", "", []testHostShare{{FQDN: "emptyname." + zone}}, emptyPriv)
+		if ok, _ := a.isLocallyManagedShareNode(zone, emptyRaw); ok {
+			t.Fatal("M-1 violation: empty pen.json zone matched bare zone FQDN in isLocallyManagedShareNode")
 		}
-		if a.isLocallyManagedShareNode(zone, emptyRaw) {
-			t.Fatal("M-1 violation: empty sc.Name matched bare zone FQDN in isLocallyManagedShareNode")
-		}
-		if a.isLocallyManagedShareNode("emptyname."+zone, emptyRaw) {
-			t.Fatal("M-1 violation: empty sc.Name matched directory name in isLocallyManagedShareNode")
+		if ok, _ := a.isLocallyManagedShareNode("emptyname."+zone, emptyRaw); ok {
+			t.Fatal("M-1 violation: empty pen.json zone matched share FQDN in isLocallyManagedShareNode")
 		}
 
-		// L-1: symlinked parent directory (<shareDir>/node -> outside dir) MUST be refused by os.OpenRoot!
+		// L-1: symlinked parent directory (<hostsBase>/<zone>/node -> outside dir) MUST be refused by os.OpenRoot!
 		outsideBase := t.TempDir()
 		symDirPriv := key.NewNode()
 		symDirRaw := penlock.NodePublicBytes(symDirPriv.Public())
-		outsideShare := seedLocalShareNode(t, outsideBase, zone, "outside", symDirPriv)
-		escapeShareDir := filepath.Join(a.SharesBase, zone, "escapenode")
-		if err := os.MkdirAll(escapeShareDir, 0o700); err != nil {
+		outsidePen := seedLocalHostNodeWithConfig(t, outsideBase, zone, zone, "", []testHostShare{{FQDN: "escapenode." + zone}}, symDirPriv)
+		escapeHostsBase := t.TempDir()
+		escapePenDir := filepath.Join(escapeHostsBase, zone)
+		if err := os.MkdirAll(escapePenDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := (&state.ShareConfig{
-			Name: "escapenode", Zone: zone, LoginServer: "https://control.example.test", DNSServer: "192.0.2.53", Target: "http://127.0.0.1:8080",
-		}).Save(escapeShareDir); err != nil {
+		if err := os.WriteFile(filepath.Join(escapePenDir, state.HostPenConfigFilename), []byte(`{"version":1,"zone":"`+zone+`","shares":[{"fqdn":"escapenode.`+zone+`"}]}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if serr := os.Symlink(filepath.Join(outsideShare, "node"), filepath.Join(escapeShareDir, "node")); serr == nil {
-			if a.isLocallyManagedShareNode("escapenode."+zone, symDirRaw) {
-				t.Fatal("L-1 violation: symlinked <shareDir>/node parent dir bypassed containment")
+		if serr := os.Symlink(filepath.Join(outsidePen, "node"), filepath.Join(escapePenDir, "node")); serr == nil {
+			a.HostsBase = escapeHostsBase
+			if ok, _ := a.isLocallyManagedShareNode("escapenode."+zone, symDirRaw); ok {
+				t.Fatal("L-1 violation: symlinked <hostsBase>/<zone>/node parent dir bypassed containment")
 			}
 			lc := newInitTestTKAClient(key.NewTLPrivate())
 			statusFn := func(context.Context) (*ipnstate.Status, error) {
@@ -3223,10 +3199,13 @@ func TestPenLockWave2B_RedTeamAuditFixes(t *testing.T) {
 			hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				return jsonResp(http.StatusOK, `{}`), nil
 			})}
+			noOverride := false
 			if _, st, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
 				FQDN:               "escapenode." + zone,
 				NodePubKeyHex:      hex.EncodeToString(symDirRaw[:]),
+				OwnerOverride:      &noOverride,
 				EnsureServerDevice: true,
+				RefuseRebind:       true,
 			}); err == nil || st != http.StatusBadRequest {
 				t.Fatalf("L-1 violation: symlinked node dir should fail 400 without SAS: status=%d err=%v", st, err)
 			}
@@ -4471,6 +4450,384 @@ func TestPenLockConnectCodeRPC(t *testing.T) {
 					t.Fatalf("tokenPenIdentifier() = %q, want %q", got, tc.wantPen)
 				}
 			})
+		}
+	})
+}
+
+type testHostShare struct {
+	FQDN    string `json:"fqdn"`
+	Private bool   `json:"private,omitempty"`
+}
+
+func seedLocalHostNodeWithConfig(t *testing.T, hostsBase, dirZone, cfgZone, consoleFQDN string, shares []testHostShare, nodePriv key.NodePrivate) string {
+	t.Helper()
+	penDir := filepath.Join(hostsBase, dirZone)
+	nodeDir := filepath.Join(penDir, "node")
+	if err := os.MkdirAll(nodeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{
+		"version":      1,
+		"zone":         cfgZone,
+		"login_server": "https://control.example.test",
+	}
+	if consoleFQDN != "" {
+		payload["console_fqdn"] = consoleFQDN
+		payload["console_enabled"] = true
+	}
+	if len(shares) > 0 {
+		payload["shares"] = shares
+	}
+	penJSON, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(penDir, state.HostPenConfigFilename), penJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(nodeDir, "tailscaled.state")
+	fs, err := store.NewFileStore(func(string, ...any) {}, statePath)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	prefs := ipn.NewPrefs()
+	prefs.ControlURL = "https://control.example.test"
+	prefs.Persist = &persist.Persist{
+		PrivateNodeKey: nodePriv,
+		NetworkLockKey: key.NewTLPrivate(),
+	}
+	if err := fs.WriteState(ipn.CurrentProfileStateKey, []byte("profile-local-hostd")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.WriteState("profile-local-hostd", prefs.ToBytes()); err != nil {
+		t.Fatal(err)
+	}
+	return penDir
+}
+
+func TestIsLocallyManagedShareNodeHostd(t *testing.T) {
+	t.Parallel()
+
+	const zone = "coloc.pens.example.test"
+	now := int64(1780000000)
+
+	t.Run("matches_configured_share_rejects_unconfigured_and_console_fqdn", func(t *testing.T) {
+		t.Parallel()
+		a, _, ownerEdPriv, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+		ownerUID := uuid.Must(uuid.NewV7()).String()
+		selfNP := key.NewNode().Public()
+		selfRaw := penlock.NodePublicBytes(selfNP)
+		ownerDevAtt, err := penlock.SignDeviceAttestation(ownerEdPriv, penlock.DeviceAttestation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			NodePubKey: selfRaw[:], MemberID: ownerUID, Handle: "owner",
+			Kind: penlock.KindPersonal, Role: penlock.RoleOwner, RoleEpoch: 1,
+			TKAHead: genHash[:], IssuedAt: now - 50, ExpiresAt: now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.PenLockMgr.MergeLocalDeviceAttestation(ownerDevAtt); err != nil {
+			t.Fatal(err)
+		}
+
+		// Co-located HostsBase/<zone> with console_fqdn (even maliciously duplicated in shares[])
+		// plus one named share and one 12-char private share.
+		const consoleFQDN = "p000001." + zone
+		const privFQDN = "k7p3m9x2q4v8." + zone
+		a.HostsBase = t.TempDir()
+		hostPriv := key.NewNode()
+		hostPub := penlock.NodePublicBytes(hostPriv.Public())
+		seedLocalHostNodeWithConfig(t, a.HostsBase, zone, zone, consoleFQDN, []testHostShare{
+			{FQDN: "app." + zone, Private: false},
+			{FQDN: privFQDN, Private: true},
+			{FQDN: consoleFQDN, Private: true}, // maliciously duplicated in shares[]
+		}, hostPriv)
+
+		if ok, isPriv := a.isLocallyManagedShareNode("app."+zone, hostPub); !ok || isPriv {
+			t.Fatalf("isLocallyManagedShareNode(app) = (%v, %v), want (true, false)", ok, isPriv)
+		}
+		if ok, isPriv := a.isLocallyManagedShareNode(privFQDN, hostPub); !ok || !isPriv {
+			t.Fatalf("isLocallyManagedShareNode(private) = (%v, %v), want (true, true)", ok, isPriv)
+		}
+		// Unconfigured FQDN not listed in pen.json shares[] must be rejected!
+		if ok, _ := a.isLocallyManagedShareNode("other."+zone, hostPub); ok {
+			t.Fatal("unconfigured FQDN other.<zone> must not match isLocallyManagedShareNode")
+		}
+		// console_fqdn must ALWAYS be rejected first, even if duplicated in shares[]!
+		if ok, _ := a.isLocallyManagedShareNode(consoleFQDN, hostPub); ok {
+			t.Fatal("console_fqdn must never match isLocallyManagedShareNode (even if duplicated in shares[])")
+		}
+		// Reject bare zone, wildcard, cross-zone FQDN, and wrong node key.
+		if ok, _ := a.isLocallyManagedShareNode(zone, hostPub); ok {
+			t.Fatal("bare zone must not match isLocallyManagedShareNode")
+		}
+		if ok, _ := a.isLocallyManagedShareNode("*."+zone, hostPub); ok {
+			t.Fatal("wildcard FQDN must not match isLocallyManagedShareNode")
+		}
+		if ok, _ := a.isLocallyManagedShareNode("app.other.pens.example.test", hostPub); ok {
+			t.Fatal("cross-zone FQDN must not match isLocallyManagedShareNode")
+		}
+		wrongPub := penlock.NodePublicBytes(key.NewNode().Public())
+		if ok, _ := a.isLocallyManagedShareNode("app."+zone, wrongPub); ok {
+			t.Fatal("wrong node key must not match isLocallyManagedShareNode")
+		}
+
+		lc := newInitTestTKAClient(key.NewTLPrivate())
+		statusFn := func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+		}
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return jsonResp(http.StatusOK, `{}`), nil
+		})}
+		noOverride := false
+
+		// Unconfigured FQDN and console_fqdn MUST require out-of-band Site SAS (fail 400 without SAS).
+		for _, blockedFQDN := range []string{"other." + zone, consoleFQDN} {
+			if _, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
+				FQDN:               blockedFQDN,
+				NodePubKeyHex:      hex.EncodeToString(hostPub[:]),
+				OwnerOverride:      &noOverride,
+				EnsureServerDevice: true,
+				RefuseRebind:       true,
+			}); err == nil || status != http.StatusBadRequest || !strings.Contains(err.Error(), "Site SAS") {
+				t.Fatalf("executePenLockSiteAttest(%q without SAS) = (status=%d, err=%v), want 400 requiring Site SAS", blockedFQDN, status, err)
+			}
+		}
+
+		// Configured named share succeeds WITHOUT out-of-band ExpectedSAS when owner_override=false & refuse_rebind=true.
+		resp, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
+			FQDN:               "app." + zone,
+			NodePubKeyHex:      hex.EncodeToString(hostPub[:]),
+			OwnerOverride:      &noOverride,
+			EnsureServerDevice: true,
+			RefuseRebind:       true,
+		})
+		if err != nil || status != http.StatusOK || resp == nil || resp.FQDN != "app."+zone || resp.OwnerOverride {
+			t.Fatalf("executePenLockSiteAttest(co-located named) = (resp=%+v, status=%d, err=%v), want 200 OK with OwnerOverride=false", resp, status, err)
+		}
+
+		// Configured valid 12-char private share succeeds with refuse_any_existing=true.
+		respPriv, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
+			FQDN:               privFQDN,
+			NodePubKeyHex:      hex.EncodeToString(hostPub[:]),
+			OwnerOverride:      &noOverride,
+			EnsureServerDevice: true,
+			RefuseAnyExisting:  true,
+		})
+		if err != nil || status != http.StatusOK || respPriv == nil || respPriv.FQDN != privFQDN || respPriv.OwnerOverride {
+			t.Fatalf("executePenLockSiteAttest(co-located private) = (resp=%+v, status=%d, err=%v), want 200 OK with OwnerOverride=false", respPriv, status, err)
+		}
+	})
+
+	t.Run("co_located_auto_attest_hardening_I123", func(t *testing.T) {
+		t.Parallel()
+		a, _, ownerEdPriv, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+		ownerUID := uuid.Must(uuid.NewV7()).String()
+		aliceUID := uuid.Must(uuid.NewV7()).String()
+		selfNP := key.NewNode().Public()
+		selfRaw := penlock.NodePublicBytes(selfNP)
+		ownerDevAtt, err := penlock.SignDeviceAttestation(ownerEdPriv, penlock.DeviceAttestation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			NodePubKey: selfRaw[:], MemberID: ownerUID, Handle: "owner",
+			Kind: penlock.KindPersonal, Role: penlock.RoleOwner, RoleEpoch: 1,
+			TKAHead: genHash[:], IssuedAt: now - 50, ExpiresAt: now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.PenLockMgr.MergeLocalDeviceAttestation(ownerDevAtt); err != nil {
+			t.Fatal(err)
+		}
+
+		// Seed an existing site binding held by another member ("alice") on another server.
+		_, alicePriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		alicePub := alicePriv.Public().(ed25519.PublicKey)
+		aliceDelRaw, err := penlock.SignMemberDelegation(ownerEdPriv, penlock.MemberDelegation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			MemberID: aliceUID, Handle: "alice", MemberPubKey: alicePub,
+			AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+			TKAHead:      genHash[:], IssuedAt: now - 100, ExpiresAt: now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		aliceSrvPub := penlock.NodePublicBytes(key.NewNode().Public())
+		aliceSiteRaw, err := penlock.SignSiteAttestation(alicePriv, penlock.SiteAttestation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			FQDN: "taken.alice." + zone, NodePubKey: aliceSrvPub[:],
+			MemberID: aliceUID, SiteSeq: 1, TKAHead: genHash[:],
+			IssuedAt: now - 50, ExpiresAt: now + 3600, Delegation: aliceDelRaw,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.PenLockMgr.MergeLocalSiteAttestation(aliceSiteRaw); err != nil {
+			t.Fatal(err)
+		}
+
+		// Seed co-located hostd with various shares (including adversarial private labels).
+		a.HostsBase = t.TempDir()
+		hostPriv := key.NewNode()
+		hostPub := penlock.NodePublicBytes(hostPriv.Public())
+		hostHex := hex.EncodeToString(hostPub[:])
+		seedLocalHostNodeWithConfig(t, a.HostsBase, zone, zone, "", []testHostShare{
+			{FQDN: "app." + zone, Private: false},
+			{FQDN: "taken.alice." + zone, Private: false},
+			{FQDN: "xn--foo." + zone, Private: false},
+			{FQDN: "a.b.c." + zone, Private: false},
+			{FQDN: "app.alice." + zone, Private: true},
+			{FQDN: "bank." + zone, Private: true},
+			{FQDN: "k7p3m9x2q4v8." + zone, Private: true},
+		}, hostPriv)
+
+		lc := newInitTestTKAClient(key.NewTLPrivate())
+		statusFn := func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+		}
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return jsonResp(http.StatusOK, `{}`), nil
+		})}
+		wantTrue := true
+		wantFalse := false
+
+		// (a) OwnerOverride nil or true -> 400.
+		if _, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
+			FQDN:               "app." + zone,
+			NodePubKeyHex:      hostHex,
+			EnsureServerDevice: true,
+			RefuseRebind:       true,
+		}); err == nil || status != http.StatusBadRequest {
+			t.Fatalf("EnsureServerDevice with OwnerOverride=nil: status=%d err=%v, want 400", status, err)
+		}
+		if _, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
+			FQDN:               "app." + zone,
+			NodePubKeyHex:      hostHex,
+			OwnerOverride:      &wantTrue,
+			EnsureServerDevice: true,
+			RefuseRebind:       true,
+		}); err == nil || status != http.StatusBadRequest {
+			t.Fatalf("EnsureServerDevice with OwnerOverride=true: status=%d err=%v, want 400", status, err)
+		}
+
+		// (b) Both RefuseRebind and RefuseAnyExisting false -> 400.
+		if _, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
+			FQDN:               "app." + zone,
+			NodePubKeyHex:      hostHex,
+			OwnerOverride:      &wantFalse,
+			EnsureServerDevice: true,
+		}); err == nil || status != http.StatusBadRequest {
+			t.Fatalf("EnsureServerDevice without RefuseRebind/RefuseAnyExisting: status=%d err=%v, want 400", status, err)
+		}
+
+		// (c) Punycode (xn--), multi-label dotted (a.b.c), dotted private (app.alice),
+		//     short private (bank), and private share missing RefuseAnyExisting -> 400.
+		for _, tc := range []struct {
+			name              string
+			fqdn              string
+			refuseRebind      bool
+			refuseAnyExisting bool
+		}{
+			{"punycode_label", "xn--foo." + zone, true, false},
+			{"three_label_dotted", "a.b.c." + zone, true, false},
+			{"dotted_private_label", "app.alice." + zone, false, true},
+			{"short_private_label", "bank." + zone, false, true},
+			{"private_missing_refuse_any_existing", "k7p3m9x2q4v8." + zone, true, false},
+		} {
+			if _, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
+				FQDN:               tc.fqdn,
+				NodePubKeyHex:      hostHex,
+				OwnerOverride:      &wantFalse,
+				EnsureServerDevice: true,
+				RefuseRebind:       tc.refuseRebind,
+				RefuseAnyExisting:  tc.refuseAnyExisting,
+			}); err == nil || status != http.StatusBadRequest {
+				t.Fatalf("%s (%q): status=%d err=%v, want 400", tc.name, tc.fqdn, status, err)
+			}
+		}
+
+		// (d) Another member already holds an existing site binding -> 409 conflict (rebind refused!).
+		if _, status, err := a.executePenLockSiteAttest(context.Background(), lc, statusFn, hc, PenLockSiteAttestReq{
+			FQDN:               "taken.alice." + zone,
+			NodePubKeyHex:      hostHex,
+			OwnerOverride:      &wantFalse,
+			EnsureServerDevice: true,
+			RefuseRebind:       true,
+		}); err == nil || status != http.StatusConflict || !errors.Is(err, errSiteBindingConflict) {
+			t.Fatalf("rebind of alice's active site: status=%d err=%v, want 409 errSiteBindingConflict", status, err)
+		}
+		if len(lc.signedNodes) != 0 {
+			t.Fatalf("rejected co-located auto-attest must not call TailnetLockSign; got %d", len(lc.signedNodes))
+		}
+	})
+
+	t.Run("rejects_wrong_zone_and_symlink_traversal", func(t *testing.T) {
+		t.Parallel()
+		a := New(&state.AgentConfig{Zone: zone}, nil)
+		hostPriv := key.NewNode()
+		hostPub := penlock.NodePublicBytes(hostPriv.Public())
+		appShares := []testHostShare{{FQDN: "app." + zone}}
+
+		// 1. Mismatched zone inside pen.json fails closed.
+		hostsMismatch := t.TempDir()
+		seedLocalHostNodeWithConfig(t, hostsMismatch, zone, "other.pens.example.test", "", appShares, hostPriv)
+		a.HostsBase = hostsMismatch
+		if ok, _ := a.isLocallyManagedShareNode("app."+zone, hostPub); ok {
+			t.Fatal("mismatched pen.json zone must fail closed")
+		}
+
+		// 2. Outside-root symlink on <zone>/node fails closed.
+		outsideBase := t.TempDir()
+		outsidePen := seedLocalHostNodeWithConfig(t, outsideBase, zone, zone, "", appShares, hostPriv)
+		hostsEscape := t.TempDir()
+		escapePen := filepath.Join(hostsEscape, zone)
+		if err := os.MkdirAll(escapePen, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(escapePen, state.HostPenConfigFilename), []byte(`{"version":1,"zone":"`+zone+`","shares":[{"fqdn":"app.`+zone+`"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outsidePen, "node"), filepath.Join(escapePen, "node")); err == nil {
+			a.HostsBase = hostsEscape
+			if ok, _ := a.isLocallyManagedShareNode("app."+zone, hostPub); ok {
+				t.Fatal("symlinked <zone>/node escaping HostsBase must fail closed")
+			}
+		}
+
+		// 3. Intra-root cross-pen symlink (<zone>/node -> ../other.zone/node) fails closed.
+		hostsIntra := t.TempDir()
+		otherZone := "other.pens.example.test"
+		otherPen := seedLocalHostNodeWithConfig(t, hostsIntra, otherZone, otherZone, "", nil, hostPriv)
+		intraPen := filepath.Join(hostsIntra, zone)
+		if err := os.MkdirAll(intraPen, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(intraPen, state.HostPenConfigFilename), []byte(`{"version":1,"zone":"`+zone+`","shares":[{"fqdn":"app.`+zone+`"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(otherPen, "node"), filepath.Join(intraPen, "node")); err == nil {
+			a.HostsBase = hostsIntra
+			if ok, _ := a.isLocallyManagedShareNode("app."+zone, hostPub); ok {
+				t.Fatal("intra-root cross-pen symlinked <zone>/node must fail closed")
+			}
+		}
+
+		// 4. Symlinked tailscaled.state file fails closed.
+		hostsStateSym := t.TempDir()
+		symPen := filepath.Join(hostsStateSym, zone)
+		if err := os.MkdirAll(filepath.Join(symPen, "node"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(symPen, state.HostPenConfigFilename), []byte(`{"version":1,"zone":"`+zone+`","shares":[{"fqdn":"app.`+zone+`"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outsidePen, "node", "tailscaled.state"), filepath.Join(symPen, "node", "tailscaled.state")); err == nil {
+			a.HostsBase = hostsStateSym
+			if ok, _ := a.isLocallyManagedShareNode("app."+zone, hostPub); ok {
+				t.Fatal("symlinked tailscaled.state must fail closed")
+			}
 		}
 	})
 }

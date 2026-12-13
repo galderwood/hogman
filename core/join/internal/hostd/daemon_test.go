@@ -133,16 +133,17 @@ type recordedAPICall struct {
 type mockPenMeshAPI struct {
 	zone string
 
-	mu                sync.Mutex
-	nextPrivSeq       int
-	forcePrivateLabel string
-	memberUID         string
-	failMeErr         error
-	claimed           map[string]map[string]any
-	deletedNames      []string
-	deletedDevIDs     []string
-	calls             []recordedAPICall
-	failPostNames     error
+	mu                     sync.Mutex
+	nextPrivSeq            int
+	forcePrivateLabel      string
+	memberUID              string
+	failMeErr              error
+	claimed                map[string]map[string]any
+	deletedNames           []string
+	deletedDevIDs          []string
+	calls                  []recordedAPICall
+	failPostNames          error
+	allowSameDeviceReclaim bool
 }
 
 func (m *mockPenMeshAPI) setMemberUID(uid string) {
@@ -232,7 +233,7 @@ func (m *mockPenMeshAPI) client() *http.Client {
 				if name == "" {
 					return jsonResp(http.StatusBadRequest, map[string]string{"error": "missing name"}), nil
 				}
-				if _, dup := m.claimed[name]; dup {
+				if _, dup := m.claimed[name]; dup && !m.allowSameDeviceReclaim {
 					return jsonResp(http.StatusConflict, map[string]string{"error": "name already taken"}), nil
 				}
 				m.claimed[name] = bodyMap
@@ -1991,5 +1992,204 @@ func TestDefaultConsoleNote(t *testing.T) {
 	}
 	if got := defaultConsoleNote(); strings.TrimSpace(got) == "" || len([]rune(got)) > hostdDefaultConsoleNoteMaxRunes {
 		t.Fatalf("defaultConsoleNote() = %q, want non-empty <= %d runes", got, hostdDefaultConsoleNoteMaxRunes)
+	}
+}
+
+func TestEnsureShareIdempotentRestartAndValidation(t *testing.T) {
+	t.Parallel()
+	const zone = "sealed.pens.example.test"
+
+	ca := newTestCA(t)
+	fx := newZoneFixture(t, zone)
+	api := newMockPenMeshAPI(zone)
+	api.memberUID = fx.aliceUID
+	base := state.HostsBaseIn(t.TempDir())
+
+	openDaemon := func(t *testing.T) *Daemon {
+		t.Helper()
+		rt := newFakePenRuntime(t, zone, fx, false)
+		rt.api = api
+		d, err := NewDaemon(DaemonConfig{
+			HostsBase: base,
+			Now:       func() time.Time { return time.Unix(fx.now, 0) },
+			OpenPenRuntime: func(_ context.Context, _ PenRuntimeOpenParams) (PenRuntime, error) {
+				return rt, nil
+			},
+			NewHostCertManager: ca.certFactory(t, nil),
+		})
+		if err != nil {
+			t.Fatalf("NewDaemon: %v", err)
+		}
+		if err := d.Start(context.Background()); err != nil {
+			_ = d.Close()
+			t.Fatalf("Start: %v", err)
+		}
+		return d
+	}
+
+	// 1. Initial enrollment (NoConsole: true, sealed container style) + named EnsureShare.
+	d1 := openDaemon(t)
+	if _, err := d1.ConnectPen(context.Background(), ConnectRequest{
+		Zone:        zone,
+		LoginServer: "https://control.example.test",
+		NoConsole:   true,
+	}); err != nil {
+		_ = d1.Close()
+		t.Fatalf("ConnectPen: %v", err)
+	}
+
+	up1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "v1")
+	}))
+	defer up1.Close()
+	up2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "v2")
+	}))
+	defer up2.Close()
+
+	res1, err := d1.EnsureShare(context.Background(), zone, ShareSpec{
+		Name:            "sealed",
+		Target:          up1.URL,
+		Note:            "Initial note",
+		IdentityHeaders: true,
+	})
+	if err != nil {
+		_ = d1.Close()
+		t.Fatalf("EnsureShare(initial): %v", err)
+	}
+	if res1.Share.FQDN != "sealed."+zone || res1.Share.Note != "Initial note" || !res1.Share.IdentityHeaders {
+		_ = d1.Close()
+		t.Fatalf("res1 = %+v", res1)
+	}
+
+	// Calling EnsureShare again on the same daemon is idempotent (no ErrShareAlreadyExists, no duplicate /api/names).
+	res1Again, err := d1.EnsureShare(context.Background(), zone, ShareSpec{
+		Name:            "sealed",
+		Target:          up1.URL,
+		Note:            "Initial note",
+		IdentityHeaders: true,
+	})
+	if err != nil {
+		_ = d1.Close()
+		t.Fatalf("EnsureShare(same daemon repeat): %v", err)
+	}
+	if res1Again.Share.FQDN != "sealed."+zone {
+		_ = d1.Close()
+		t.Fatalf("res1Again = %+v", res1Again)
+	}
+
+	// Validation: --upstream-host on HTTP target fails closed.
+	if _, err := d1.EnsureShare(context.Background(), zone, ShareSpec{
+		Name:         "bad-uh",
+		Target:       up1.URL,
+		UpstreamHost: "app.local",
+	}); err == nil || !strings.Contains(err.Error(), "unix://") {
+		_ = d1.Close()
+		t.Fatalf("EnsureShare(--upstream-host on http) = %v, want unix:// error", err)
+	}
+
+	// Validation: --upstream-host with path/scheme on unix:// fails closed.
+	if _, err := d1.EnsureShare(context.Background(), zone, ShareSpec{
+		Name:         "bad-uh-val",
+		Target:       "unix:///tmp/app.sock",
+		UpstreamHost: "http://evil/path",
+	}); err == nil || !strings.Contains(err.Error(), "invalid --upstream-host") {
+		_ = d1.Close()
+		t.Fatalf("EnsureShare(invalid upstream host) = %v, want invalid --upstream-host error", err)
+	}
+
+	// Private share: first call claims one private label.
+	priv1, err := d1.EnsureShare(context.Background(), zone, ShareSpec{
+		Private: true,
+		Target:  up1.URL,
+		Note:    "Private v1",
+	})
+	if err != nil {
+		_ = d1.Close()
+		t.Fatalf("EnsureShare(private initial): %v", err)
+	}
+	if !priv1.Share.Private || priv1.Share.FQDN == "" {
+		_ = d1.Close()
+		t.Fatalf("priv1 = %+v", priv1)
+	}
+	if err := d1.Close(); err != nil {
+		t.Fatalf("d1.Close: %v", err)
+	}
+
+	// 2. Simulate container kill + restart on the same state dir:
+	//    EnsureShare seamlessly resumes BOTH named share (updating Target in place with same Note)
+	//    and private share (reusing exact persisted private FQDN with same Note) with ZERO new /api/names claims!
+	callsBeforeRestart := len(api.snapshotCalls())
+	d2 := openDaemon(t)
+	defer func() { _ = d2.Close() }()
+
+	res2, err := d2.EnsureShare(context.Background(), zone, ShareSpec{
+		Name:            "sealed",
+		Target:          up2.URL,
+		Note:            "Initial note",
+		IdentityHeaders: true,
+	})
+	if err != nil {
+		t.Fatalf("EnsureShare(restart named): %v", err)
+	}
+	if res2.Share.FQDN != "sealed."+zone || res2.Share.Target != up2.URL || res2.Share.Note != "Initial note" {
+		t.Fatalf("res2 = %+v, want updated Target on sealed.%s", res2, zone)
+	}
+
+	priv2, err := d2.EnsureShare(context.Background(), zone, ShareSpec{
+		Private: true,
+		Target:  up2.URL,
+		Note:    "Private v1",
+	})
+	if err != nil {
+		t.Fatalf("EnsureShare(restart private): %v", err)
+	}
+	if priv2.Share.FQDN != priv1.Share.FQDN || priv2.Share.Target != up2.URL || priv2.Share.Note != "Private v1" {
+		t.Fatalf("priv2 = %+v, want reused private FQDN %s with updated Target", priv2, priv1.Share.FQDN)
+	}
+
+	// Verify zero new POST /api/names calls happened during target-only restart EnsureShare.
+	callsAfterRestart := api.snapshotCalls()[callsBeforeRestart:]
+	for _, c := range callsAfterRestart {
+		if c.Method == http.MethodPost && c.Path == "/api/names" {
+			t.Fatalf("EnsureShare on restart unexpectedly re-claimed name via POST /api/names: %+v", c)
+		}
+	}
+
+	// 3. Updating Note on restart sends a single same-device POST /api/names with the existing name
+	//    (never private: true) and persists the new note cleanly.
+	api.mu.Lock()
+	api.allowSameDeviceReclaim = true
+	api.mu.Unlock()
+	callsBeforeNote := len(api.snapshotCalls())
+	priv3, err := d2.EnsureShare(context.Background(), zone, ShareSpec{
+		Private: true,
+		Target:  up2.URL,
+		Note:    "Private v2",
+	})
+	if err != nil {
+		t.Fatalf("EnsureShare(update private note): %v", err)
+	}
+	if priv3.Share.FQDN != priv1.Share.FQDN || priv3.Share.Note != "Private v2" {
+		t.Fatalf("priv3 = %+v, want reused FQDN %s with updated Note", priv3, priv1.Share.FQDN)
+	}
+	noteCalls := api.snapshotCalls()[callsBeforeNote:]
+	if len(noteCalls) != 1 || noteCalls[0].Method != http.MethodPost || noteCalls[0].Path != "/api/names" {
+		t.Fatalf("expected 1 POST /api/names note update, got %+v", noteCalls)
+	}
+	if _, hasPriv := noteCalls[0].Body["private"]; hasPriv {
+		t.Fatalf("note update must re-claim existing label by name, not private=true: %+v", noteCalls[0].Body)
+	}
+	if noteCalls[0].Body["name"] != priv1.Share.Name || noteCalls[0].Body["note"] != "Private v2" {
+		t.Fatalf("unexpected note update body: %+v", noteCalls[0].Body)
+	}
+
+	// Verify pen.json persisted the updated targets/notes with no duplicate shares.
+	penCfg, err := LoadPenConfig(base, zone)
+	if err != nil {
+		t.Fatalf("LoadPenConfig: %v", err)
+	}
+	if len(penCfg.Shares) != 2 {
+		t.Fatalf("pen.json shares = %+v, want exactly 2 (no duplicates)", penCfg.Shares)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/bridge"
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
+	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
@@ -186,29 +188,34 @@ func TestBridgeValidation(t *testing.T) {
 func TestShareLockAndContainerCLIFlags(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		dir := t.TempDir()
-		unlock1, err := fsutil.AcquireShareLock(dir)
+		unlock1, err := fsutil.AcquireFileLock(dir, hostd.IPCLockFilename)
 		if err != nil {
-			t.Fatalf("first AcquireShareLock failed: %v", err)
+			t.Fatalf("first AcquireFileLock failed: %v", err)
 		}
-		if _, err := fsutil.AcquireShareLock(dir); err == nil {
-			t.Fatal("second concurrent AcquireShareLock should fail")
+		if _, err := fsutil.AcquireFileLock(dir, hostd.IPCLockFilename); err == nil {
+			t.Fatal("second concurrent AcquireFileLock should fail")
 		}
 		unlock1()
-		unlock2, err := fsutil.AcquireShareLock(dir)
+		unlock2, err := fsutil.AcquireFileLock(dir, hostd.IPCLockFilename)
 		if err != nil {
-			t.Fatalf("AcquireShareLock after unlock failed: %v", err)
+			t.Fatalf("AcquireFileLock after unlock failed: %v", err)
 		}
 		unlock2()
 	}
 
-	// CLI flag wiring for --state-dir, --enroll-only, --upstream-host, and `bridge`.
+	// CLI flag wiring for sealed `--state-dir` share, `join --server --enroll-only`, and `bridge`.
 	var gotO options
+	var gotJoinO options
 	var gotBridge bridge.Options
 	var errBuf bytes.Buffer
 	h := cliHandlers{
 		errOut: &errBuf,
-		shareStart: func(_, _, _ string, o options) error {
+		shareStart: func(_ context.Context, _, _ string, o options) error {
 			gotO = o
+			return nil
+		},
+		connect: func(_ context.Context, o options) error {
+			gotJoinO = o
 			return nil
 		},
 		bridge: func(bo bridge.Options) error {
@@ -219,18 +226,32 @@ func TestShareLockAndContainerCLIFlags(t *testing.T) {
 	rc := runCLI([]string{
 		"share", "lab-notes", "unix:///run/hogman-in/app.sock",
 		"--state-dir", "/var/lib/hogman",
-		"--enroll-only",
 		"--upstream-host", "localhost:8080",
 	}, h)
-	if rc != 0 || gotO.stateDir != "/var/lib/hogman" || !gotO.enrollOnly || gotO.upstreamHost != "localhost:8080" {
+	if rc != 0 || gotO.stateDir != "/var/lib/hogman" || gotO.upstreamHost != "localhost:8080" {
 		t.Fatalf("share container flags: rc=%d o=%+v err=%s", rc, gotO, errBuf.String())
 	}
 
-	// --link-stdin + positional link arg must fail with exit 2.
 	errBuf.Reset()
-	rc = runCLI([]string{"share", "lab-notes", "3000", "https://h.example/join#k=abc", "--link-stdin"}, h)
-	if rc != 2 {
-		t.Fatalf("share --link-stdin + arg: rc=%d want 2 (err=%s)", rc, errBuf.String())
+	rc = runCLI([]string{
+		"join", "--server", "--no-console", "--no-service", "--enroll-only",
+		"--state-dir", "/var/lib/hogman",
+		"https://h.example/join#s=k7m4-p9x2-q3w8",
+	}, h)
+	if rc != 0 || !gotJoinO.joinServer || !gotJoinO.enrollOnly || gotJoinO.stateDir != "/var/lib/hogman" {
+		t.Fatalf("join --server --enroll-only flags: rc=%d o=%+v err=%s", rc, gotJoinO, errBuf.String())
+	}
+
+	// Removed flags on `share` fail closed with exit 2.
+	for _, bad := range [][]string{
+		{"share", "lab-notes", "3000", "--enroll-only"},
+		{"share", "lab-notes", "3000", "--link-stdin"},
+		{"share", "lab-notes", "3000", "--background"},
+	} {
+		errBuf.Reset()
+		if rc = runCLI(bad, h); rc != 2 {
+			t.Fatalf("%v: rc=%d want 2 (err=%s)", bad, rc, errBuf.String())
+		}
 	}
 
 	// `hogman bridge` CLI flag routing.
@@ -427,7 +448,7 @@ func TestShareIdentityHeaders(t *testing.T) {
 	var errBuf bytes.Buffer
 	h := cliHandlers{
 		errOut: &errBuf,
-		shareStart: func(_, _, _ string, o options) error {
+		shareStart: func(_ context.Context, _, _ string, o options) error {
 			gotO = o
 			return nil
 		},
@@ -466,38 +487,41 @@ func TestShareIdentityHeadersTCPWarning(t *testing.T) {
 		t.Fatalf("FormatIdentityTCPWarning(empty) = %q, want empty", got)
 	}
 
-	// 2. share.Start emits the warning once for loopback TCP with --identity-headers,
+	// 2. shareRunner.start emits the warning once for loopback TCP with --identity-headers,
 	// stays silent for unix:// or when --identity-headers is off, and fails fast on
-	// --state-dir + --background without printing the warning.
-	makeEnrolledDir := func(t *testing.T) (string, func()) {
+	// invalid targets (e.g. folder with --identity-headers) without printing the warning.
+	makeEnrolledDir := func(t *testing.T) string {
 		t.Helper()
 		dir := t.TempDir()
-		cfg := &state.ShareConfig{
-			Name:        "notes",
+		if err := hostd.SavePenConfig(dir, &hostd.PenConfig{
+			Version:     hostd.PenConfigVersion,
 			Zone:        "ops.pens.example.com",
 			LoginServer: "https://ops.gate.example.com",
-			DNSServer:   "100.64.0.1",
-			Target:      "http://127.0.0.1:8080",
+		}); err != nil {
+			t.Fatalf("SavePenConfig: %v", err)
 		}
-		if err := cfg.Save(dir); err != nil {
-			t.Fatalf("Save share.json: %v", err)
+		return dir
+	}
+
+	newSealedStubRunner := func(u *ui.UI) *shareRunner {
+		r := defaultShareRunner(u)
+		r.openSealedDaemon = func(string, *slog.Logger) (sealedShareDaemon, error) {
+			return &fakeSealedDaemon{}, nil
 		}
-		unlock, err := fsutil.AcquireShareLock(dir)
-		if err != nil {
-			t.Fatalf("AcquireShareLock: %v", err)
-		}
-		return dir, unlock
+		r.waitSignal = func(context.Context) error { return nil }
+		return r
 	}
 
 	t.Run("tcp with identity-headers warns once", func(t *testing.T) {
-		dir, unlock := makeEnrolledDir(t)
-		defer unlock()
+		dir := makeEnrolledDir(t)
 		var outBuf, errBuf bytes.Buffer
 		u := &ui.UI{Out: &outBuf, Err: &errBuf}
-		_ = share.Start("notes", "8080", "", share.StartOptions{
-			StateDir:        dir,
-			IdentityHeaders: true,
-		}, u, nil)
+		if err := newSealedStubRunner(u).start(context.Background(), "notes", "8080", options{
+			stateDir:        dir,
+			identityHeaders: true,
+		}); err != nil {
+			t.Fatalf("startSealed: %v", err)
+		}
 		out := outBuf.String()
 		if strings.Count(out, "Warning: --identity-headers over loopback TCP:") != 1 {
 			t.Fatalf("expected exactly one loopback TCP warning, got stdout=%q stderr=%q", out, errBuf.String())
@@ -511,48 +535,83 @@ func TestShareIdentityHeadersTCPWarning(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("unix:// sockets not supported on windows")
 		}
-		dir, unlock := makeEnrolledDir(t)
-		defer unlock()
+		dir := makeEnrolledDir(t)
 		var outBuf, errBuf bytes.Buffer
 		u := &ui.UI{Out: &outBuf, Err: &errBuf}
-		_ = share.Start("notes", "unix:///run/hogman-in/app.sock", "", share.StartOptions{
-			StateDir:        dir,
-			IdentityHeaders: true,
-		}, u, nil)
+		if err := newSealedStubRunner(u).start(context.Background(), "notes", "unix:///run/hogman-in/app.sock", options{
+			stateDir:        dir,
+			identityHeaders: true,
+		}); err != nil {
+			t.Fatalf("startSealed(unix): %v", err)
+		}
 		if strings.Contains(outBuf.String(), "Warning:") || strings.Contains(errBuf.String(), "Warning:") {
 			t.Fatalf("unexpected warning for unix:// target: stdout=%q stderr=%q", outBuf.String(), errBuf.String())
 		}
 	})
 
 	t.Run("tcp without identity-headers does not warn", func(t *testing.T) {
-		dir, unlock := makeEnrolledDir(t)
-		defer unlock()
+		dir := makeEnrolledDir(t)
 		var outBuf, errBuf bytes.Buffer
 		u := &ui.UI{Out: &outBuf, Err: &errBuf}
-		_ = share.Start("notes", "8080", "", share.StartOptions{
-			StateDir:        dir,
-			IdentityHeaders: false,
-		}, u, nil)
+		if err := newSealedStubRunner(u).start(context.Background(), "notes", "8080", options{
+			stateDir:        dir,
+			identityHeaders: false,
+		}); err != nil {
+			t.Fatalf("startSealed(no id headers): %v", err)
+		}
 		if strings.Contains(outBuf.String(), "Warning:") || strings.Contains(errBuf.String(), "Warning:") {
 			t.Fatalf("unexpected warning without --identity-headers: stdout=%q stderr=%q", outBuf.String(), errBuf.String())
 		}
 	})
 
-	t.Run("invalid state-dir + background fails fast before warning", func(t *testing.T) {
-		dir, unlock := makeEnrolledDir(t)
-		defer unlock()
+	t.Run("invalid folder target with identity-headers fails fast before warning", func(t *testing.T) {
+		dir := makeEnrolledDir(t)
 		var outBuf, errBuf bytes.Buffer
 		u := &ui.UI{Out: &outBuf, Err: &errBuf}
-		err := share.Start("notes", "8080", "", share.StartOptions{
-			StateDir:        dir,
-			Background:      true,
-			IdentityHeaders: true,
-		}, u, nil)
+		err := newSealedStubRunner(u).start(context.Background(), "notes", t.TempDir(), options{
+			stateDir:        dir,
+			identityHeaders: true,
+		})
 		if err == nil {
-			t.Fatal("expected error for --state-dir + --background")
+			t.Fatal("expected error for folder target with --identity-headers")
 		}
 		if strings.Contains(outBuf.String(), "Warning:") {
-			t.Fatalf("warning printed despite early flag validation failure: %q", outBuf.String())
+			t.Fatalf("warning printed despite early target validation failure: %q", outBuf.String())
 		}
 	})
+}
+
+type fakeSealedDaemon struct {
+	started  bool
+	closed   bool
+	ensured  []hostd.ShareSpec
+	ensureFn func(ctx context.Context, zone string, spec hostd.ShareSpec) (*hostd.ShareAddResult, error)
+	startErr error
+}
+
+func (f *fakeSealedDaemon) Start(context.Context) error {
+	f.started = true
+	return f.startErr
+}
+
+func (f *fakeSealedDaemon) Status() hostd.DaemonStatus { return hostd.DaemonStatus{Running: f.started} }
+
+func (f *fakeSealedDaemon) EnsureShare(ctx context.Context, zone string, spec hostd.ShareSpec) (*hostd.ShareAddResult, error) {
+	f.ensured = append(f.ensured, spec)
+	if f.ensureFn != nil {
+		return f.ensureFn(ctx, zone, spec)
+	}
+	sh := spec
+	if sh.FQDN == "" {
+		if sh.Name == "" {
+			sh.Name = "k7p3m9x2q4v8"
+		}
+		sh.FQDN = sh.Name + "." + zone
+	}
+	return &hostd.ShareAddResult{Share: sh}, nil
+}
+
+func (f *fakeSealedDaemon) Close() error {
+	f.closed = true
+	return nil
 }

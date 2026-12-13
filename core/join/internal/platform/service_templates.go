@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"path"
 	"strings"
-
-	"github.com/galderwood/hogman/core/join/internal/state"
 )
 
 func xmlEscape(s string) (string, error) {
@@ -22,13 +20,7 @@ func LaunchLabel(zone string) string { return "network.hogman." + zone }
 
 func UnitName(zone string) string { return "hogman-" + zone + ".service" }
 
-func ShareLaunchLabel(c *state.ShareConfig) string { return "network.hogman.share." + c.FQDN() }
-
-func ShareUnitName(c *state.ShareConfig) string { return "hogman-share-" + c.FQDN() + ".service" }
-
 func WindowsRunValueName(zone string) string { return "Hogman." + zone }
-
-func WindowsShareRunValueName(c *state.ShareConfig) string { return "Hogman.share." + c.FQDN() }
 
 const (
 	// HostdUnitName is the Linux systemd unit name for the multiplexed host daemon.
@@ -59,10 +51,10 @@ func winQuoteArg(s string) (string, error) {
 }
 
 // RenderWindowsRunCommand builds the HKCU\...\Run command line for starting a
-// pen agent or share cleanly in the background at user login without leaving a
-// console window open.
+// pen agent or host daemon cleanly in the background at user login without
+// leaving a console window open.
 func RenderWindowsRunCommand(bin, kind, dir string) (string, error) {
-	if kind != "agent" && kind != "share" && kind != "hostd" {
+	if kind != "agent" && kind != "hostd" {
 		return "", fmt.Errorf("invalid Windows autostart target kind %q", kind)
 	}
 	qBin, err := winQuoteArg(bin)
@@ -78,23 +70,16 @@ func RenderWindowsRunCommand(bin, kind, dir string) (string, error) {
 
 // RenderLaunchPlist builds a macOS LaunchAgent plist for a pen agent.
 func RenderLaunchPlist(label, bin, dir, logPath string) (string, error) {
-	return renderLaunchPlistArgs(label, bin, []string{"agent", dir}, logPath, false)
-}
-
-// RenderShareLaunchPlist builds a macOS LaunchAgent plist for a managed share.
-func RenderShareLaunchPlist(c *state.ShareConfig, bin, dir string) (string, error) {
-	return renderLaunchPlistArgs(ShareLaunchLabel(c), bin, []string{"__share-run", dir}, path.Join(dir, "share.log"), true)
+	return renderLaunchPlistArgs(label, bin, []string{"agent", dir}, logPath)
 }
 
 // RenderHostdLaunchPlist builds a macOS LaunchAgent plist for the multiplexed host daemon.
 func RenderHostdLaunchPlist(bin, hostsBase string) (string, error) {
-	return renderLaunchPlistArgs(HostdLaunchLabel, bin, []string{"__hostd-run", hostsBase}, path.Join(hostsBase, "hostd.log"), false)
+	return renderLaunchPlistArgs(HostdLaunchLabel, bin, []string{"__hostd-run", hostsBase}, path.Join(hostsBase, "hostd.log"))
 }
 
 // renderLaunchPlistArgs builds a macOS LaunchAgent plist with XML-escaped strings.
-// When stopOnZeroExit is true, launchd stops relaunching on exit 0 and backs
-// off restarts by 30s on transient non-zero failures.
-func renderLaunchPlistArgs(label, bin string, args []string, logPath string, stopOnZeroExit bool) (string, error) {
+func renderLaunchPlistArgs(label, bin string, args []string, logPath string) (string, error) {
 	el, err := xmlEscape(label)
 	if err != nil {
 		return "", err
@@ -120,21 +105,17 @@ func renderLaunchPlistArgs(label, bin string, args []string, logPath string, sto
 		prog.WriteString(ea)
 		prog.WriteString("</string>")
 	}
-	keepAlive := "<key>KeepAlive</key><true/>"
-	if stopOnZeroExit {
-		keepAlive = "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n  <key>ThrottleInterval</key><integer>30</integer>"
-	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>%s</string>
   <key>ProgramArguments</key><array>%s</array>
   <key>RunAtLoad</key><true/>
-  %s
+  <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>%s</string>
   <key>StandardErrorPath</key><string>%s</string>
 </dict></plist>
-`, el, prog.String(), keepAlive, ep, ep), nil
+`, el, prog.String(), ep, ep), nil
 }
 
 func systemdQuote(s string) string {
@@ -162,24 +143,6 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 `, systemdSingleLine(zone), systemdQuote(bin), systemdQuote(dir))
-}
-
-// RenderShareSystemdUnit builds a systemd user service unit for a persistent share.
-func RenderShareSystemdUnit(c *state.ShareConfig, bin, dir string) string {
-	return fmt.Sprintf(`[Unit]
-Description=Hogman share (%s)
-After=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=5
-
-[Service]
-ExecStart=%s __share-run %s
-Restart=on-failure
-RestartSec=30
-
-[Install]
-WantedBy=default.target
-`, systemdSingleLine(c.FQDN()), systemdQuote(bin), systemdQuote(dir))
 }
 
 // RenderHostdUserSystemdUnit builds a systemd user service unit for running the

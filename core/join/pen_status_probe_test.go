@@ -17,7 +17,6 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
-	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 	"github.com/galderwood/hogman/core/join/internal/updater"
@@ -124,52 +123,28 @@ func TestUpdateMigrateAllSkipsSharesOfNonActivePensAndPromptsAfterLive(t *testin
 			Cfg:  &state.AgentConfig{Zone: zone, LoginServer: "https://" + name + ".gate.example.test"},
 		}
 	}
-	mkShare := func(penName, shareName string) updater.ShareTargetDir {
-		zone := penName + ".pens.example.test"
-		dir := filepath.Join(tmp, "shares", zone, shareName)
-		_ = os.MkdirAll(dir, 0o700)
-		return updater.ShareTargetDir{
-			Zone: zone,
-			Name: shareName,
-			Dir:  dir,
-			Cfg: &state.ShareConfig{
-				Name:        shareName,
-				Zone:        zone,
-				LoginServer: "https://" + penName + ".gate.example.test",
-				Target:      "http://127.0.0.1:8080",
-			},
-		}
-	}
-
 	plan := &updater.Plan{
 		Pens: []updater.PenTarget{
 			mkPen("gone"),
+			mkPen("gone-keep"),
 			mkPen("sleepy"),
 			mkPen("offline"),
 			mkPen("live"),
 		},
-		Shares: []updater.ShareTargetDir{
-			mkShare("gone", "app"),
-			mkShare("sleepy", "docs"),
-			mkShare("offline", "mxlu"),
-			mkShare("offline", "tmpfolder"),
-			mkShare("live", "blog"),
-			mkShare("gone-share", "files"), // share-only deleted pen (no personal agent)
-		},
 	}
 
 	probeByHost := map[string]penapi.PenStatus{
-		"https://gone.gate.example.test":       {Kind: penapi.PenStatusDeleted, Since: 1796000000, StatusCode: 410},
-		"https://sleepy.gate.example.test":     {Kind: penapi.PenStatusSleeping, Since: 1795000000, StatusCode: 503},
-		"https://offline.gate.example.test":    {Kind: penapi.PenStatusUnreachable, StatusCode: 404, Err: fmt.Errorf("pen server returned HTTP 404")},
-		"https://live.gate.example.test":       {Kind: penapi.PenStatusActive, StatusCode: 200},
-		"https://gone-share.gate.example.test": {Kind: penapi.PenStatusDeleted, StatusCode: 410},
+		"https://gone.gate.example.test":      {Kind: penapi.PenStatusDeleted, Since: 1796000000, StatusCode: 410},
+		"https://gone-keep.gate.example.test": {Kind: penapi.PenStatusDeleted, StatusCode: 410},
+		"https://sleepy.gate.example.test":    {Kind: penapi.PenStatusSleeping, Since: 1795000000, StatusCode: 503},
+		"https://offline.gate.example.test":   {Kind: penapi.PenStatusUnreachable, StatusCode: 404, Err: fmt.Errorf("pen server returned HTTP 404")},
+		"https://live.gate.example.test":      {Kind: penapi.PenStatusActive, StatusCode: 200},
 	}
 
-	// 1. Interactive TTY: live pen + live share migrate first, dead/sleeping/offline shares NEVER restart,
-	//    and deleted-pen prompts happen only after live pens & shares finish.
+	// 1. Interactive TTY: live pen migrates first, dead/sleeping/offline pens NEVER restart,
+	//    and deleted-pen prompts happen only after live pens finish.
 	var events []string
-	var stoppedPens, stoppedShares, rewrittenShares []string
+	var stoppedPens []string
 	var outBuf, errBuf bytes.Buffer
 
 	u := &ui.UI{
@@ -178,7 +153,7 @@ func TestUpdateMigrateAllSkipsSharesOfNonActivePensAndPromptsAfterLive(t *testin
 		IsTerminalFn: func() bool { return true },
 		ConfirmFn: func(prompt string) bool {
 			events = append(events, "confirm:"+prompt)
-			// Confirm removing gone, decline gone-share.
+			// Confirm removing gone, decline gone-keep.
 			return strings.Contains(prompt, "gone.pens.example.test")
 		},
 	}
@@ -202,19 +177,6 @@ func TestUpdateMigrateAllSkipsSharesOfNonActivePensAndPromptsAfterLive(t *testin
 			return nil
 		},
 	}
-	shareOps := updater.ShareOps{
-		IsRunning:  func(string) bool { return true },
-		HasService: func(*state.ShareConfig) bool { return true },
-		Stop:       func(_ string, c *state.ShareConfig) { stoppedShares = append(stoppedShares, c.FQDN()) },
-		RestartNew: func(s *updater.ShareTargetDir, _ string, _ updater.Options) error {
-			events = append(events, "share-restart:"+s.Cfg.FQDN())
-			return nil
-		},
-		RewriteService: func(_, _ string, c *state.ShareConfig) error {
-			rewrittenShares = append(rewrittenShares, c.FQDN())
-			return nil
-		},
-	}
 
 	var removedDeleted []string
 	o := updater.Options{
@@ -226,50 +188,37 @@ func TestUpdateMigrateAllSkipsSharesOfNonActivePensAndPromptsAfterLive(t *testin
 		},
 	}
 
-	failedZones, failedShares := updater.MigrateAll(plan, "/tmp/canon/hogman", "/tmp/self", nil, true, o, penOps, shareOps, u)
+	failedZones := updater.MigrateAll(plan, "/tmp/canon/hogman", "/tmp/self", nil, true, o, penOps, u)
 	if strings.Join(failedZones, ",") != "offline.pens.example.test" {
 		t.Fatalf("failedZones = %v, want only [offline.pens.example.test]", failedZones)
 	}
-	if len(failedShares) != 0 {
-		t.Fatalf("failedShares = %v, want empty (offline pen already in failedZones)", failedShares)
-	}
 
-	// Only live pen and live share were restarted!
+	// Only live pen was restarted!
 	var restarted []string
 	for _, ev := range events {
-		if strings.HasPrefix(ev, "pen-restart:") || strings.HasPrefix(ev, "share-restart:") {
+		if strings.HasPrefix(ev, "pen-restart:") {
 			restarted = append(restarted, ev)
 		}
 	}
-	if strings.Join(restarted, ",") != "pen-restart:live.pens.example.test,share-restart:blog.live.pens.example.test" {
-		t.Fatalf("restarted = %v, want only live pen + live share", restarted)
+	if strings.Join(restarted, ",") != "pen-restart:live.pens.example.test" {
+		t.Fatalf("restarted = %v, want only live pen", restarted)
 	}
 
-	// Prompts happened strictly AFTER live share finished restarting.
-	liveShareIdx, firstConfirmIdx := -1, -1
+	// Prompts happened strictly AFTER live pen finished restarting.
+	livePenIdx, firstConfirmIdx := -1, -1
 	for i, ev := range events {
-		if ev == "share-restart:blog.live.pens.example.test" {
-			liveShareIdx = i
+		if ev == "pen-restart:live.pens.example.test" {
+			livePenIdx = i
 		}
 		if strings.HasPrefix(ev, "confirm:") && firstConfirmIdx == -1 {
 			firstConfirmIdx = i
 		}
 	}
-	if liveShareIdx == -1 || firstConfirmIdx == -1 || firstConfirmIdx < liveShareIdx {
-		t.Fatalf("deleted-pen prompt ran before live share finished: events=%v", events)
+	if livePenIdx == -1 || firstConfirmIdx == -1 || firstConfirmIdx < livePenIdx {
+		t.Fatalf("deleted-pen prompt ran before live pen finished: events=%v", events)
 	}
 	if strings.Join(removedDeleted, ",") != "gone.pens.example.test" {
 		t.Fatalf("removedDeleted = %v, want [gone.pens.example.test]", removedDeleted)
-	}
-
-	// Deleted shares were stopped; sleeping & offline shares were rewritten without restart.
-	if !strings.Contains(strings.Join(stoppedShares, ","), "app.gone.pens.example.test") ||
-		!strings.Contains(strings.Join(stoppedShares, ","), "files.gone-share.pens.example.test") {
-		t.Fatalf("deleted shares were not stopped: stoppedShares=%v", stoppedShares)
-	}
-	if !strings.Contains(strings.Join(rewrittenShares, ","), "mxlu.offline.pens.example.test") ||
-		!strings.Contains(strings.Join(rewrittenShares, ","), "docs.sleepy.pens.example.test") {
-		t.Fatalf("sleeping/offline shares were not rewritten: rewrittenShares=%v", rewrittenShares)
 	}
 
 	combined := outBuf.String() + "\n" + errBuf.String()
@@ -277,9 +226,8 @@ func TestUpdateMigrateAllSkipsSharesOfNonActivePensAndPromptsAfterLive(t *testin
 		"gone.pens.example.test: skipped — this pen was deleted on 2026-11-30",
 		"sleepy.pens.example.test: skipped — this pen is asleep (an owner can wake or renew it; nothing was removed).",
 		"offline.pens.example.test: unreachable right now — skipped waiting so live pens can finish updating.",
-		"Skipped restarting shares for offline.pens.example.test (pen server unreachable). If this pen is gone, remove it with: hogman leave --force offline.pens.example.test",
 		"Removed gone.pens.example.test from this computer.",
-		"Kept gone-share.pens.example.test locally. Remove it any time with: hogman leave gone-share.pens.example.test",
+		"Kept gone-keep.pens.example.test locally. Remove it any time with: hogman leave gone-keep.pens.example.test",
 	} {
 		if !strings.Contains(combined, want) {
 			t.Errorf("interactive output missing %q\n--- output ---\n%s", want, combined)
@@ -300,41 +248,12 @@ func TestUpdateMigrateAllSkipsSharesOfNonActivePensAndPromptsAfterLive(t *testin
 		BinaryName:       "hogman",
 		RemoveDeletedPen: func(string) error { nonTTYCalled = true; return nil },
 	}
-	updater.MigrateAll(plan, "/tmp/canon/hogman", "/tmp/self", nil, true, oNonTTY, penOps, shareOps, uNonTTY)
+	updater.MigrateAll(plan, "/tmp/canon/hogman", "/tmp/self", nil, true, oNonTTY, penOps, uNonTTY)
 	if nonTTYCalled {
 		t.Fatal("non-interactive update must never prompt or auto-remove deleted pens")
 	}
 	if !strings.Contains(errBuf.String(), "To remove it from this computer, run: hogman leave gone.pens.example.test") {
 		t.Fatalf("non-interactive output missing leave hint:\n%s", errBuf.String())
-	}
-
-	// 3. Bounded share timeout on an active pen does NOT stop the share after timing out and reports clearly.
-	outBuf.Reset()
-	errBuf.Reset()
-	timeoutStopped := 0
-	timeoutShare := mkShare("live", "slow")
-	timeoutPlan := &updater.Plan{
-		Pens:   []updater.PenTarget{mkPen("live")},
-		Shares: []updater.ShareTargetDir{timeoutShare},
-	}
-	timeoutShareOps := updater.ShareOps{
-		IsRunning:  func(string) bool { return true },
-		HasService: func(*state.ShareConfig) bool { return true },
-		Stop:       func(string, *state.ShareConfig) { timeoutStopped++ },
-		RestartNew: func(s *updater.ShareTargetDir, _ string, _ updater.Options) error {
-			return fmt.Errorf("timed out: %w", share.ErrWaitTimeout)
-		},
-	}
-	_, fShares := updater.MigrateAll(timeoutPlan, "/tmp/canon/hogman", "/tmp/self", nil, true, updater.Options{BinaryName: "hogman"}, penOps, timeoutShareOps, uNonTTY)
-	if len(fShares) != 1 || fShares[0] != "slow.live.pens.example.test" {
-		t.Fatalf("timeout failedShares = %v, want [slow.live.pens.example.test]", fShares)
-	}
-	// Stop runs once before RestartNew, and MUST NOT run a second time on ErrWaitTimeout.
-	if timeoutStopped != 1 {
-		t.Fatalf("timeoutStopped = %d, want 1 (must not kill still-starting share on timeout)", timeoutStopped)
-	}
-	if !strings.Contains(errBuf.String(), "slow.live.pens.example.test: still starting (timed out waiting; check with hogman status or hogman doctor).") {
-		t.Fatalf("timeout message missing expected copy:\n%s", errBuf.String())
 	}
 }
 
@@ -343,7 +262,6 @@ func TestLeaveDeletedSleepingAndUnreachableViaProbe(t *testing.T) {
 
 	home := t.TempDir()
 	cfgDir := filepath.Join(home, "hogman")
-	shDir := filepath.Join(home, "hogman-shares")
 
 	newServer := func(status int, body string) (*httptest.Server, string) {
 		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -392,7 +310,7 @@ func TestLeaveDeletedSleepingAndUnreachableViaProbe(t *testing.T) {
 				},
 			},
 			configBase: func() string { return cfgDir },
-			sharesBase: func() string { return shDir },
+			hostsBase:  func() string { return filepath.Join(home, "hogman-hosts") },
 			probePenStatus: func(loginServer, caFile, caPEM string) penapi.PenStatus {
 				return penapi.ProbePenStatus(loginServer, caFile, caPEM, 2*time.Second)
 			},
@@ -471,8 +389,6 @@ func TestLeaveDeletedSleepingAndUnreachableViaProbe(t *testing.T) {
 func TestLeaveVerifiedRevokedAndDeletedAgentBypassForce(t *testing.T) {
 	home := t.TempDir()
 	cfgDir := filepath.Join(home, "hogman")
-	shDir := filepath.Join(home, "hogman-shares")
-	_ = os.MkdirAll(shDir, 0o700)
 
 	// Recreated pen's gate returns HTTP 200 OK (not 410), so only the running
 	// agent's authenticated /status endpoint distinguishes revoked/deleted from
@@ -525,7 +441,7 @@ func TestLeaveVerifiedRevokedAndDeletedAgentBypassForce(t *testing.T) {
 		r := &leaveRunner{
 			ui:         &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}, IsTerminalFn: func() bool { return false }},
 			configBase: func() string { return cfgDir },
-			sharesBase: func() string { return shDir },
+			hostsBase:  func() string { return filepath.Join(home, "hogman-hosts") },
 			probePenStatus: func(loginServer, caFile, caPEM string) penapi.PenStatus {
 				return penapi.ProbePenStatus(loginServer, caFile, caPEM, 2*time.Second)
 			},
@@ -568,8 +484,8 @@ func TestLeaveVerifiedRevokedAndDeletedAgentBypassForce(t *testing.T) {
 func TestDoctorDownPenProbeCopy(t *testing.T) {
 	home := t.TempDir()
 	cfgBase := filepath.Join(home, "hogman")
-	sharesDir := filepath.Join(home, "hogman-shares")
-	_ = os.MkdirAll(sharesDir, 0o700)
+	hostsDir := filepath.Join(home, "hogman-hosts")
+	_ = os.MkdirAll(hostsDir, 0o700)
 
 	for i, name := range []string{"gone", "sleepy", "unk"} {
 		zone := name + ".pens.example.test"
@@ -588,7 +504,7 @@ func TestDoctorDownPenProbeCopy(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		exePath = `C:\Users\alice\hogman.exe`
 	}
-	rep := runDoctorWithProbe(cfgBase, sharesDir, exePath, func(cfg *state.AgentConfig) penapi.PenStatus {
+	rep := runDoctorWithProbe(cfgBase, hostsDir, exePath, func(cfg *state.AgentConfig) penapi.PenStatus {
 		switch cfg.Zone {
 		case "gone.pens.example.test":
 			return penapi.PenStatus{Kind: penapi.PenStatusDeleted, StatusCode: 410}
@@ -623,8 +539,8 @@ func TestDoctorDownPenProbeCopy(t *testing.T) {
 func TestLeaveBoundedRetryAndFailClosed(t *testing.T) {
 	home := t.TempDir()
 	cfgBase := filepath.Join(home, "hogman")
-	sharesDir := filepath.Join(home, "hogman-shares")
-	_ = os.MkdirAll(sharesDir, 0o700)
+	hostsDir := filepath.Join(home, "hogman-hosts")
+	_ = os.MkdirAll(hostsDir, 0o700)
 
 	zone := "retry.pens.example.test"
 	dir := filepath.Join(cfgBase, zone)
@@ -652,7 +568,7 @@ func TestLeaveBoundedRetryAndFailClosed(t *testing.T) {
 		r := &leaveRunner{
 			ui:                  u,
 			configBase:          func() string { return cfgBase },
-			sharesBase:          func() string { return sharesDir },
+			hostsBase:           func() string { return hostsDir },
 			probePenStatus:      func(string, string, string) penapi.PenStatus { return probe },
 			fetchHomeMe:         fetch,
 			homeMeRetryBackoffs: []time.Duration{time.Millisecond, time.Millisecond},

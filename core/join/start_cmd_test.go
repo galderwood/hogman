@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/nativehost"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/state"
@@ -282,7 +283,7 @@ func TestLeaveConfirmedDeletedWithoutForceAndRefusesUnpinned410(t *testing.T) {
 	r := &leaveRunner{
 		ui:         &ui.UI{Out: &out, Err: &out},
 		configBase: func() string { return base },
-		sharesBase: func() string { return filepath.Join(base, "shares") },
+		hostsBase:  func() string { return filepath.Join(base, "hosts") },
 		probePenStatus: func(loginServer, caFile, caPEM string) penapi.PenStatus {
 			return penapi.ProbePenStatus(loginServer, caFile, caPEM, 2*time.Second)
 		},
@@ -315,5 +316,104 @@ func TestLeaveConfirmedDeletedWithoutForceAndRefusesUnpinned410(t *testing.T) {
 	}
 	if len(leftTargets) != 0 {
 		t.Fatalf("unpinned 410 must not leave pen, got %+v", leftTargets)
+	}
+}
+
+func TestStartAndRestartServerHostd(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	cfgBase := filepath.Join(tmp, "hogman")
+	hostsDir := filepath.Join(tmp, "hogman-hosts")
+	srvZone := "srv.pens.example.test"
+	if err := hostd.SavePenConfig(hostsDir, &hostd.PenConfig{
+		Version:     hostd.PenConfigVersion,
+		Zone:        srvZone,
+		LoginServer: "https://srv.gate.example.test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state.WriteUpdatingMarker(hostsDir, true)
+
+	hostdRunning := false
+	hostdHasService := true
+	srvStatus := penapi.PenStatus{Kind: penapi.PenStatusActive}
+	var events []string
+	var out, errOut bytes.Buffer
+
+	r := &startRunner{
+		ui:           &ui.UI{Out: &out, Err: &errOut},
+		configBase:   func() string { return cfgBase },
+		hostsBase:    func() string { return hostsDir },
+		canonicalBin: func(string) (string, error) { return "/canonical/hogman", nil },
+		probeStatus:  func(string, string, string) penapi.PenStatus { return srvStatus },
+		isHostdRunning: func(base string) bool {
+			if base != hostsDir {
+				t.Errorf("isHostdRunning base = %q, want %q", base, hostsDir)
+			}
+			return hostdRunning
+		},
+		hasHostdService: func() bool { return hostdHasService },
+		stopHostdService: func(base string) {
+			events = append(events, "stop:"+base)
+			hostdRunning = false
+		},
+		startHostdService: func(bin, base string, noService bool, _ func(string, ...any)) (bool, int, error) {
+			events = append(events, "start:"+bin+":"+base+":"+boolStr(noService))
+			hostdRunning = true
+			return !noService, 0, nil
+		},
+	}
+
+	// 1. Server-only `hogman start` (no args) starts stopped hostd on canonical binary and clears marker.
+	if err := r.run(nil, options{}, false); err != nil {
+		t.Fatalf("start server-only: %v\nout=%s\nerr=%s", err, out.String(), errOut.String())
+	}
+	if strings.Join(events, ",") != "start:/canonical/hogman:"+hostsDir+":false" {
+		t.Fatalf("start events = %v", events)
+	}
+	if interrupted, _ := state.ReadUpdatingMarker(hostsDir); interrupted {
+		t.Fatal("expected updating marker cleared after hostd start")
+	}
+
+	// 2. Second `hogman start` while running is a clean no-op.
+	events = nil
+	out.Reset()
+	if err := r.run(nil, options{}, false); err != nil {
+		t.Fatalf("start already running: %v", err)
+	}
+	if len(events) != 0 || !strings.Contains(out.String(), "Host daemon is already running") {
+		t.Fatalf("already-running events=%v out=%q", events, out.String())
+	}
+
+	// 3. `hogman restart srv` (short name) stops and restarts hostd.
+	events = nil
+	if err := r.run([]string{"srv"}, options{}, true); err != nil {
+		t.Fatalf("restart srv: %v", err)
+	}
+	wantRestart := "stop:" + hostsDir + ",start:/canonical/hogman:" + hostsDir + ":false"
+	if strings.Join(events, ",") != wantRestart {
+		t.Fatalf("restart srv events = %v, want %s", events, wantRestart)
+	}
+
+	// 4. `hogman start srv --no-service` passes noService=true.
+	events = nil
+	hostdRunning = false
+	if err := r.run([]string{"srv"}, options{noService: true}, false); err != nil {
+		t.Fatalf("start srv --no-service: %v", err)
+	}
+	if strings.Join(events, ",") != "start:/canonical/hogman:"+hostsDir+":true" {
+		t.Fatalf("--no-service events = %v", events)
+	}
+
+	// 5. Deleted server pen refuses explicit start and never launches hostd.
+	events = nil
+	hostdRunning = false
+	srvStatus = penapi.PenStatus{Kind: penapi.PenStatusDeleted, StatusCode: 410}
+	if err := r.run([]string{"srv"}, options{}, false); err == nil {
+		t.Fatal("expected error starting deleted server pen")
+	}
+	if len(events) != 0 {
+		t.Fatalf("deleted server pen must not start hostd, got events=%v", events)
 	}
 }

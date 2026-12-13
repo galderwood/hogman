@@ -24,8 +24,8 @@ func HostsBaseIn(configBase string) string {
 	return filepath.Join(configBase, "hogman-hosts")
 }
 
-// HostsBase is kept apart from pen connections (StateDir) and legacy shares
-// (SharesBase) as a sibling directory (<userConfigDir>/hogman-hosts).
+// HostsBase is kept apart from personal pen connections (StateDir) as a sibling
+// directory (<userConfigDir>/hogman-hosts).
 func HostsBase() string {
 	return HostsBaseIn(filepath.Dir(filepath.Dir(StateDir("x"))))
 }

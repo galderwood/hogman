@@ -57,40 +57,36 @@ func TestDarwinLaunchPlistsPassPlutilLint(t *testing.T) {
 		t.Fatalf("unexpected agent ProgramArguments: %#v", parsed["ProgramArguments"])
 	}
 
-	shareCfg := &state.ShareConfig{
-		Name: "photos",
-		Zone: "demo.pens.example.com",
-	}
-	shareDir := filepath.Join(tmp, "Library", "Application Support", "hogman", "shares", "photos.demo.pens.example.com")
-	sharePlist, err := RenderShareLaunchPlist(shareCfg, bin, shareDir)
+	hostsDir := filepath.Join(tmp, "Library", "Application Support", "hogman-hosts")
+	hostdPlist, err := RenderHostdLaunchPlist(bin, hostsDir)
 	if err != nil {
-		t.Fatalf("RenderShareLaunchPlist: %v", err)
+		t.Fatalf("RenderHostdLaunchPlist: %v", err)
 	}
-	sharePath := filepath.Join(tmp, "share.plist")
-	if err := os.WriteFile(sharePath, []byte(sharePlist), 0o644); err != nil {
-		t.Fatalf("write share.plist: %v", err)
+	hostdPath := filepath.Join(tmp, "hostd.plist")
+	if err := os.WriteFile(hostdPath, []byte(hostdPlist), 0o644); err != nil {
+		t.Fatalf("write hostd.plist: %v", err)
 	}
-	if out, err := exec.Command("/usr/bin/plutil", "-lint", sharePath).CombinedOutput(); err != nil {
-		t.Fatalf("plutil -lint share.plist failed: %v\n%s", err, out)
+	if out, err := exec.Command("/usr/bin/plutil", "-lint", hostdPath).CombinedOutput(); err != nil {
+		t.Fatalf("plutil -lint hostd.plist failed: %v\n%s", err, out)
 	}
 
-	rawShareJSON, err := exec.Command("/usr/bin/plutil", "-convert", "json", "-o", "-", sharePath).Output()
+	rawHostdJSON, err := exec.Command("/usr/bin/plutil", "-convert", "json", "-o", "-", hostdPath).Output()
 	if err != nil {
-		t.Fatalf("plutil -convert json share.plist: %v", err)
+		t.Fatalf("plutil -convert json hostd.plist: %v", err)
 	}
-	var shareParsed map[string]any
-	if err := json.Unmarshal(rawShareJSON, &shareParsed); err != nil {
-		t.Fatalf("unmarshal share plist json: %v", err)
+	var hostdParsed map[string]any
+	if err := json.Unmarshal(rawHostdJSON, &hostdParsed); err != nil {
+		t.Fatalf("unmarshal hostd plist json: %v", err)
 	}
-	if shareParsed["Label"] != "network.hogman.share.photos.demo.pens.example.com" {
-		t.Fatalf("unexpected share Label: %v", shareParsed["Label"])
+	if hostdParsed["Label"] != HostdLaunchLabel {
+		t.Fatalf("unexpected hostd Label: %v", hostdParsed["Label"])
 	}
-	if ka, ok := shareParsed["KeepAlive"].(map[string]any); !ok || ka["SuccessfulExit"] != false {
-		t.Fatalf("unexpected share KeepAlive: %#v", shareParsed["KeepAlive"])
+	if hostdParsed["RunAtLoad"] != true || hostdParsed["KeepAlive"] != true {
+		t.Fatalf("unexpected hostd RunAtLoad/KeepAlive: %v / %v", hostdParsed["RunAtLoad"], hostdParsed["KeepAlive"])
 	}
-	sargv, ok := shareParsed["ProgramArguments"].([]any)
-	if !ok || len(sargv) != 3 || sargv[0] != bin || sargv[1] != "__share-run" || sargv[2] != shareDir {
-		t.Fatalf("unexpected share ProgramArguments: %#v", shareParsed["ProgramArguments"])
+	hargv, ok := hostdParsed["ProgramArguments"].([]any)
+	if !ok || len(hargv) != 3 || hargv[0] != bin || hargv[1] != "__hostd-run" || hargv[2] != hostsDir {
+		t.Fatalf("unexpected hostd ProgramArguments: %#v", hostdParsed["ProgramArguments"])
 	}
 }
 

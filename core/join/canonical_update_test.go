@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -143,12 +144,12 @@ func TestInstallNativeHostBinarySymlinkOnUnix(t *testing.T) {
 func TestStatusShareListAndDoctorJSON(t *testing.T) {
 	home := t.TempDir()
 	cfgBase := filepath.Join(home, "hogman")
-	sharesDir := filepath.Join(home, "hogman-shares")
+	hostsDir := filepath.Join(home, "hogman-hosts")
 	_ = os.MkdirAll(cfgBase, 0o700)
-	_ = os.MkdirAll(sharesDir, 0o700)
+	_ = os.MkdirAll(hostsDir, 0o700)
 
 	// 1. Empty status JSON emits [] arrays (never null) and valid JSON.
-	out := buildStatusOutput(cfgBase, sharesDir)
+	out := buildStatusOutput(cfgBase, hostsDir)
 	var buf bytes.Buffer
 	if err := (&ui.UI{Out: &buf}).WriteJSON(out); err != nil {
 		t.Fatal(err)
@@ -164,7 +165,7 @@ func TestStatusShareListAndDoctorJSON(t *testing.T) {
 		t.Fatalf("shares should be JSON array, got %T", decoded["shares"])
 	}
 
-	// 2. Doctor flags corrupt pen configs as fail and legacy duplicates as warn.
+	// 2. Doctor flags corrupt pen configs as fail and detects package manager.
 	corruptDir := filepath.Join(cfgBase, "broken.pens.example.com")
 	_ = os.MkdirAll(corruptDir, 0o700)
 	_ = os.WriteFile(filepath.Join(corruptDir, "config.json"), []byte("{bad"), 0o600)
@@ -175,7 +176,7 @@ func TestStatusShareListAndDoctorJSON(t *testing.T) {
 		pkgExePath = `C:\Users\alice\scoop\apps\hogman\current\hogman.exe`
 		wantPkgMgr = "Scoop"
 	}
-	rep := runDoctor(cfgBase, sharesDir, pkgExePath)
+	rep := runDoctor(cfgBase, hostsDir, pkgExePath)
 	if rep.OK {
 		t.Fatal("doctor should report OK=false with corrupt pen config")
 	}
@@ -193,29 +194,11 @@ func TestStatusShareListAndDoctorJSON(t *testing.T) {
 		t.Fatalf("unexpected doctor checks: %+v", rep.Checks)
 	}
 
-	// 2b. Doctor preserves all lines of a 3-line share command/runtime error.
-	errShareDir := filepath.Join(sharesDir, "alpha.pens.example.com", "broken")
-	_ = os.MkdirAll(errShareDir, 0o700)
-	if err := (&state.ShareConfig{Name: "broken", Zone: "alpha.pens.example.com", Target: "http://127.0.0.1:3000"}).Save(errShareDir); err != nil {
-		t.Fatal(err)
-	}
-	state.WriteShareStatus(errShareDir, "error", "line one\nline two\nline three")
-	rep2 := runDoctor(cfgBase, sharesDir, "/opt/homebrew/Cellar/hogman/1.0/bin/hogman")
-	found3Line := false
-	for _, c := range rep2.Checks {
-		if c.Name == "share:broken.alpha.pens.example.com" && c.Status == "fail" && c.Detail == "line one; line two; line three" {
-			found3Line = true
-		}
-	}
-	if !found3Line {
-		t.Fatalf("doctor did not preserve all 3 lines of share error: %+v", rep2.Checks)
-	}
-
 	// 3. CLI flag routing for --json on status, share list, doctor + hogman alias.
 	var gotStatusJSON, gotShareJSON, gotDoctorJSON bool
 	h := cliHandlers{
 		status:    func(o options) error { gotStatusJSON = o.jsonOut; return nil },
-		shareList: func(_ string, asJSON bool) error { gotShareJSON = asJSON; return nil },
+		shareList: func(_ context.Context, _ string, asJSON bool) error { gotShareJSON = asJSON; return nil },
 		doctor:    func(o options) error { gotDoctorJSON = o.jsonOut; return nil },
 	}
 	if rc := runCLI([]string{"status", "--json"}, h); rc != 0 || !gotStatusJSON {
@@ -247,20 +230,12 @@ func TestUpgradeFromLegacyHogmanJoinLayout(t *testing.T) {
 	// 1. Seed a full legacy hogman-join device layout:
 	//    - Running pen "alpha" with per-pen hogman-join binary + registered login item
 	//    - Stopped pen "beta" with per-pen hogman-join binary + registered login item
-	//    - Running managed share "blog.alpha" with per-share hogman-join binary + registered login item
 	//    - Legacy regular-file copy at <configBase>/bin/hogman-native-host
 	alphaZone := "alpha.pens.example.com"
 	betaZone := "beta.pens.example.com"
 	alphaDir := state.StateDir(alphaZone)
 	betaDir := state.StateDir(betaZone)
-	shareCfg := &state.ShareConfig{
-		Name:        "blog",
-		Zone:        alphaZone,
-		LoginServer: "https://alpha.gate.example.com",
-		Target:      "http://127.0.0.1:3000",
-	}
-	blogDir := state.ShareDir(alphaZone, "blog")
-	for _, d := range []string{alphaDir, betaDir, blogDir, filepath.Dir(canonBin)} {
+	for _, d := range []string{alphaDir, betaDir, filepath.Dir(canonBin)} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -273,14 +248,10 @@ func TestUpgradeFromLegacyHogmanJoinLayout(t *testing.T) {
 	if err := betaCfg.Save(betaDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := shareCfg.Save(blogDir); err != nil {
-		t.Fatal(err)
-	}
 
 	alphaLegacyBin := filepath.Join(alphaDir, legacyName)
 	betaLegacyBin := filepath.Join(betaDir, legacyName)
-	blogLegacyBin := filepath.Join(blogDir, legacyName)
-	for _, p := range []string{alphaLegacyBin, betaLegacyBin, blogLegacyBin} {
+	for _, p := range []string{alphaLegacyBin, betaLegacyBin} {
 		if err := os.WriteFile(p, []byte("old-hogman-join-binary"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -290,15 +261,12 @@ func TestUpgradeFromLegacyHogmanJoinLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Write legacy login items pointing at the per-pen/per-share hogman-join binaries.
+	// Write legacy login items pointing at the per-pen hogman-join binaries.
 	if runtime.GOOS != "windows" {
 		if err := platform.RewriteAgentService(alphaLegacyBin, alphaDir, alphaCfg); err != nil {
 			t.Fatal(err)
 		}
 		if err := platform.RewriteAgentService(betaLegacyBin, betaDir, betaCfg); err != nil {
-			t.Fatal(err)
-		}
-		if err := platform.RewriteShareService(blogLegacyBin, blogDir, shareCfg); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -316,8 +284,8 @@ func TestUpgradeFromLegacyHogmanJoinLayout(t *testing.T) {
 		}
 	}
 	beforeUnits := serviceFiles()
-	if runtime.GOOS != "windows" && len(beforeUnits) != 3 {
-		t.Fatalf("expected 3 legacy login items before upgrade, got %d: %v", len(beforeUnits), beforeUnits)
+	if runtime.GOOS != "windows" && len(beforeUnits) != 2 {
+		t.Fatalf("expected 2 legacy login items before upgrade, got %d: %v", len(beforeUnits), beforeUnits)
 	}
 
 	// Stage the new canonical hogman binary + native-host symlink.
@@ -359,7 +327,6 @@ func TestUpgradeFromLegacyHogmanJoinLayout(t *testing.T) {
 	}
 	alphaTarget := &updater.PenTarget{Zone: alphaZone, Dir: alphaDir, Cfg: alphaCfg}
 	betaTarget := &updater.PenTarget{Zone: betaZone, Dir: betaDir, Cfg: betaCfg}
-	blogTarget := &updater.ShareTargetDir{Zone: alphaZone, Name: "blog", Dir: blogDir, Cfg: shareCfg}
 	if err := updater.MigrateAndRestartPen(alphaTarget, canonBin, alphaLegacyBin, "/tmp/hogman-cli", updater.Options{}, rollbackOps, ui.Default()); err == nil {
 		t.Fatal("expected error when restartNew fails")
 	}
@@ -376,7 +343,7 @@ func TestUpgradeFromLegacyHogmanJoinLayout(t *testing.T) {
 		t.Fatal("updating marker should be cleared after successful rollback")
 	}
 
-	// 3. Now run the full upgrade migration for running alpha, stopped beta, and running blog share.
+	// 3. Now run the full upgrade migration for running alpha and stopped beta.
 	var restartedPens []string
 	penOps := updater.PenOps{
 		IsRunning: func(dir string, _ *state.AgentConfig) bool { return dir == alphaDir },
@@ -402,31 +369,6 @@ func TestUpgradeFromLegacyHogmanJoinLayout(t *testing.T) {
 		RestartOld:     func(*updater.PenTarget, string, bool, updater.Options) error { return nil },
 		RewriteService: platform.RewriteAgentService,
 	}
-	var restartedShares []string
-	shOps := updater.ShareOps{
-		IsRunning: func(dir string) bool { return dir == blogDir },
-		HasService: func(c *state.ShareConfig) bool {
-			if runtime.GOOS == "windows" {
-				return true
-			}
-			return platform.ShareServiceConfigured(c)
-		},
-		Stop: func(string, *state.ShareConfig) {},
-		RestartNew: func(s *updater.ShareTargetDir, bin string, _ updater.Options) error {
-			if bin != canonBin {
-				return errors.New("expected canonical binary")
-			}
-			if runtime.GOOS != "windows" {
-				if err := platform.RewriteShareService(bin, s.Dir, s.Cfg); err != nil {
-					return err
-				}
-			}
-			restartedShares = append(restartedShares, s.Cfg.FQDN()+":"+bin)
-			return nil
-		},
-		RestartOld:     func(*updater.ShareTargetDir, string, updater.Options) error { return nil },
-		RewriteService: platform.RewriteShareService,
-	}
 
 	if err := updater.MigrateAndRestartPen(alphaTarget, canonBin, alphaLegacyBin, "/tmp/hogman-cli", updater.Options{}, penOps, ui.Default()); err != nil {
 		t.Fatalf("migrate alpha: %v", err)
@@ -434,20 +376,14 @@ func TestUpgradeFromLegacyHogmanJoinLayout(t *testing.T) {
 	if err := updater.MigrateAndRestartPen(betaTarget, canonBin, betaLegacyBin, "/tmp/hogman-cli", updater.Options{}, penOps, ui.Default()); err != nil {
 		t.Fatalf("migrate beta (stopped): %v", err)
 	}
-	if err := updater.MigrateAndRestartShare(blogTarget, canonBin, blogLegacyBin, "/tmp/hogman-cli", updater.Options{}, shOps, ui.Default()); err != nil {
-		t.Fatalf("migrate blog share: %v", err)
-	}
 
-	// Assert running agent and share came back up under the canonical hogman binary.
+	// Assert running agent came back up under the canonical hogman binary.
 	if len(restartedPens) != 1 || restartedPens[0] != alphaZone+":"+canonBin {
 		t.Fatalf("restartedPens = %v, want [%s:%s]", restartedPens, alphaZone, canonBin)
 	}
-	if len(restartedShares) != 1 || restartedShares[0] != "blog."+alphaZone+":"+canonBin {
-		t.Fatalf("restartedShares = %v, want [blog.%s:%s]", restartedShares, alphaZone, canonBin)
-	}
 
-	// Assert all legacy per-pen and per-share hogman-join binaries were removed.
-	for _, p := range []string{alphaLegacyBin, betaLegacyBin, blogLegacyBin} {
+	// Assert all legacy per-pen hogman-join binaries were removed.
+	for _, p := range []string{alphaLegacyBin, betaLegacyBin} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Errorf("legacy binary %s still exists after upgrade (err=%v)", p, err)
 		}

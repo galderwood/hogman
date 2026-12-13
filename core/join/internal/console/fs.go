@@ -253,6 +253,9 @@ func checkBlockedRelSegments(rel string) error {
 		if strings.HasPrefix(seg, ".") {
 			return fmt.Errorf("%w: hidden folders (starting with '.') cannot be accessed or shared from the web console", ErrFolderForbidden)
 		}
+		if strings.EqualFold(seg, "hogman-shares") {
+			return fmt.Errorf("%w: Hogman configuration and key directories cannot be accessed or shared from the web console", ErrFolderForbidden)
+		}
 	}
 	if len(segs) > 0 && isBlockedHomeTopDir(segs[0]) {
 		return fmt.Errorf("%w: sensitive application data folders (such as ~/Library or ~/AppData) cannot be accessed or shared from the web console", ErrFolderForbidden)
@@ -411,9 +414,10 @@ func resolveConfinedDir(root *os.Root, realHome, rel string, protected []resolve
 
 // ValidateShareFolder verifies through os.OpenRoot(realHome) that rawPath
 // resolves to an existing directory strictly inside homeDir, is not homeDir
-// itself, does not escape via symlinks, does not enter hidden (dot) or OS
-// application-data directories (~/Library, ~/AppData), and does not overlap
-// any protectedDirs (such as Hogman's own ConfigBase, SharesBase, or HostsBase).
+// itself, does not escape via symlinks, does not enter hidden (dot), legacy
+// hogman-shares, or OS application-data directories (~/Library, ~/AppData),
+// and does not overlap any protectedDirs (such as Hogman's own ConfigBase or
+// HostsBase).
 func ValidateShareFolder(homeDir, rawPath string, protectedDirs ...string) (string, error) {
 	cand := strings.TrimSpace(rawPath)
 	if cand == "" {

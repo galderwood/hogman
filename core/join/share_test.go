@@ -2,26 +2,17 @@ package main
 
 import (
 	"context"
-	"encoding/xml"
 	"errors"
-	"fmt"
 	"net"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
-	"github.com/galderwood/hogman/core/join/internal/mesh"
-	"github.com/galderwood/hogman/core/join/internal/penapi"
-	"github.com/galderwood/hogman/core/join/internal/platform"
+	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
-	"github.com/galderwood/hogman/core/join/internal/ui"
-	"github.com/galderwood/hogman/core/join/internal/updater"
 )
 
 func TestShareTarget(t *testing.T) {
@@ -92,23 +83,21 @@ func TestShareFolderStaysInside(t *testing.T) {
 }
 
 func TestShareNoteResolutionAndFlags(t *testing.T) {
-	// Fresh share without --note has empty note.
-	if got := share.ResolveNote(nil, "", false); got != "" {
-		t.Fatalf("fresh omit = %q want empty", got)
+	pen := &hostd.PenSummary{
+		Zone: "alpha.pens.example.com",
+		Shares: []hostd.ShareSpec{
+			{Name: "notes", FQDN: "notes.alpha.pens.example.com", Note: "saved description"},
+			{Name: "k7p3m9x2q4v8", FQDN: "k7p3m9x2q4v8.alpha.pens.example.com", Private: true, Note: "private desc"},
+		},
 	}
-	if got := share.ResolveNote(nil, "  hello  ", true); got != "hello" {
-		t.Fatalf("fresh --note = %q want hello", got)
+	if got := existingShareNote(pen, hostd.ShareSpec{Name: "notes"}); got != "saved description" {
+		t.Fatalf("existingShareNote(named) = %q, want saved description", got)
 	}
-	// Bare restart preserves saved note; --note updates; --note "" clears.
-	prev := &state.ShareConfig{Note: "saved description"}
-	if got := share.ResolveNote(prev, "", false); got != "saved description" {
-		t.Fatalf("restart without --note = %q want saved description", got)
+	if got := existingShareNote(pen, hostd.ShareSpec{Private: true}); got != "private desc" {
+		t.Fatalf("existingShareNote(private) = %q, want private desc", got)
 	}
-	if got := share.ResolveNote(prev, "new note", true); got != "new note" {
-		t.Fatalf("restart with --note = %q want new note", got)
-	}
-	if got := share.ResolveNote(prev, "", true); got != "" {
-		t.Fatalf("restart with --note '' = %q want empty", got)
+	if got := existingShareNote(pen, hostd.ShareSpec{Name: "other"}); got != "" {
+		t.Fatalf("existingShareNote(other) = %q, want empty", got)
 	}
 
 	// Flag parser tracks --note presence regardless of argument order.
@@ -117,17 +106,17 @@ func TestShareNoteResolutionAndFlags(t *testing.T) {
 		wantPos []string
 		note    string
 		noteSet bool
-		bg      bool
+		idHdrs  bool
 	}{
 		{[]string{"share", "notes", "./dir"}, []string{"notes", "./dir"}, "", false, false},
-		{[]string{"share", "notes", "./dir", "--note", "Summer trip", "--background"}, []string{"notes", "./dir"}, "Summer trip", true, true},
+		{[]string{"share", "notes", "./dir", "--note", "Summer trip", "--identity-headers"}, []string{"notes", "./dir"}, "Summer trip", true, true},
 		{[]string{"share", "--note", "", "notes", "./dir"}, []string{"notes", "./dir"}, "", true, false},
 	}
 	for _, tc := range cases {
 		var gotName, gotTarget string
 		var gotO options
 		rc := runCLI(tc.args, cliHandlers{
-			shareStart: func(name, target, _ string, o options) error {
+			shareStart: func(_ context.Context, name, target string, o options) error {
 				gotName, gotTarget, gotO = name, target, o
 				return nil
 			},
@@ -135,233 +124,9 @@ func TestShareNoteResolutionAndFlags(t *testing.T) {
 		if rc != 0 {
 			t.Fatalf("runCLI(%v) rc=%d", tc.args, rc)
 		}
-		if gotName != tc.wantPos[0] || gotTarget != tc.wantPos[1] || gotO.note != tc.note || gotO.noteSet != tc.noteSet || gotO.background != tc.bg {
-			t.Fatalf("runCLI(%v) = (%q,%q) note:%q noteSet:%v bg:%v", tc.args, gotName, gotTarget, gotO.note, gotO.noteSet, gotO.background)
+		if gotName != tc.wantPos[0] || gotTarget != tc.wantPos[1] || gotO.note != tc.note || gotO.noteSet != tc.noteSet || gotO.identityHeaders != tc.idHdrs {
+			t.Fatalf("runCLI(%v) = (%q,%q) note:%q noteSet:%v idHdrs:%v", tc.args, gotName, gotTarget, gotO.note, gotO.noteSet, gotO.identityHeaders)
 		}
-	}
-}
-
-func TestShareServiceTemplates(t *testing.T) {
-	c := &state.ShareConfig{Name: "blog", Zone: "bobo.hogman"}
-	if got, pen := platform.ShareLaunchLabel(c), platform.LaunchLabel(c.Zone); got == pen || got != "network.hogman.share.blog.bobo.hogman" {
-		t.Fatalf("ShareLaunchLabel = %q, pen label = %q", got, pen)
-	}
-	if got, pen := platform.ShareUnitName(c), platform.UnitName(c.Zone); got == pen || got != "hogman-share-blog.bobo.hogman.service" {
-		t.Fatalf("ShareUnitName = %q, pen unit = %q", got, pen)
-	}
-
-	bin := "/tmp/a & b/hogman"
-	dir := "/tmp/dir <1> & 2/shares/blog"
-	plist, err := platform.RenderShareLaunchPlist(c, bin, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var parsed any
-	if err := xml.Unmarshal([]byte(plist), &parsed); err != nil {
-		t.Fatalf("rendered share plist is not valid XML: %v\n%s", err, plist)
-	}
-	for _, want := range []string{
-		"network.hogman.share.blog.bobo.hogman",
-		"__share-run",
-		"/tmp/a &amp; b/hogman",
-		"/tmp/dir &lt;1&gt; &amp; 2/shares/blog",
-		"/tmp/dir &lt;1&gt; &amp; 2/shares/blog/share.log",
-		"<key>RunAtLoad</key><true/>",
-		"<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>",
-		"<key>ThrottleInterval</key><integer>30</integer>",
-	} {
-		if !strings.Contains(plist, want) {
-			t.Fatalf("share plist missing %q:\n%s", want, plist)
-		}
-	}
-	if strings.Contains(plist, "<key>KeepAlive</key><true/>") {
-		t.Fatalf("share plist must not keep restarting on exit 0:\n%s", plist)
-	}
-
-	unit := platform.RenderShareSystemdUnit(c, `/tmp/bin "q"`, `/tmp/dir "x"\y`)
-	for _, want := range []string{
-		"Description=Hogman share (blog.bobo.hogman)",
-		"StartLimitIntervalSec=300",
-		"StartLimitBurst=5",
-		`ExecStart="/tmp/bin \"q\"" __share-run "/tmp/dir \"x\"\\y"`,
-		"Restart=on-failure",
-		"RestartSec=30",
-	} {
-		if !strings.Contains(unit, want) {
-			t.Fatalf("share systemd unit missing %q:\n%s", want, unit)
-		}
-	}
-	if strings.Contains(unit, "Restart=always") {
-		t.Fatalf("share systemd unit must not use Restart=always:\n%s", unit)
-	}
-}
-
-func TestSharePermanentErrorClassification(t *testing.T) {
-	if got := share.ExitCode(nil); got != 0 {
-		t.Fatalf("ExitCode(nil) = %d, want 0", got)
-	}
-	if got := share.ExitCode(errors.New("transient dial error")); got != 1 {
-		t.Fatalf("ExitCode(transient) = %d, want 1", got)
-	}
-	perm := share.Permanent(errorf("could not claim blog.bobo.hogman"))
-	if !share.IsPermanent(perm) {
-		t.Fatal("expected IsPermanent(perm) = true")
-	}
-	if got := share.ExitCode(perm); got != 0 {
-		t.Fatalf("ExitCode(perm) = %d, want 0", got)
-	}
-
-	statusCases := []struct {
-		code int
-		want bool
-	}{
-		{0, false},
-		{http.StatusBadRequest, true},
-		{http.StatusForbidden, true},
-		{http.StatusNotFound, true},
-		{http.StatusConflict, true},
-		{http.StatusRequestTimeout, false},
-		{http.StatusTooManyRequests, false},
-		{http.StatusInternalServerError, false},
-		{http.StatusBadGateway, false},
-		{http.StatusServiceUnavailable, false},
-	}
-	for _, tc := range statusCases {
-		if got := share.IsPermanentNameStatus(tc.code); got != tc.want {
-			t.Fatalf("IsPermanentNameStatus(%d) = %v, want %v", tc.code, got, tc.want)
-		}
-	}
-
-	nodeCases := []struct {
-		name       string
-		hasAuthKey bool
-		state      string
-		err        error
-		want       bool
-	}{
-		{"nil error", false, "NeedsLogin", nil, false},
-		{"removed device needs login without key", false, "NeedsLogin", errors.New("context deadline exceeded"), true},
-		{"fast-fail errDeviceRemoved", false, "", mesh.ErrDeviceRemoved, true},
-		{"initial join with key briefly needs login", true, "NeedsLogin", errors.New("context deadline exceeded"), false},
-		{"offline at boot while starting", false, "Starting", errors.New("context deadline exceeded"), false},
-		{"invalid authkey message", true, "", errors.New("tsnet.Up: backend: invalid authkey"), true},
-		{"transient network timeout", true, "", errors.New("dial tcp: i/o timeout"), false},
-	}
-	for _, tc := range nodeCases {
-		if got := share.IsPermanentNodeError(tc.hasAuthKey, tc.state, tc.err); got != tc.want {
-			t.Fatalf("IsPermanentNodeError(%s) = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
-
-func TestShareListState(t *testing.T) {
-	cases := []struct {
-		running, managed bool
-		want             string
-	}{
-		{true, true, "running in the background, starts at login"},
-		{true, false, "running in the background"},
-		{false, true, "stopped (starts at login)"},
-		{false, false, "not running"},
-	}
-	for _, tc := range cases {
-		if got := share.ListState(tc.running, tc.managed); got != tc.want {
-			t.Fatalf("ListState(%v, %v) = %q, want %q", tc.running, tc.managed, got, tc.want)
-		}
-	}
-}
-
-func TestWaitShareBackgroundCleansUpOnErrorAndTimeout(t *testing.T) {
-	c := &state.ShareConfig{Name: "blog", Zone: "bobo.hogman", Target: "http://127.0.0.1:3000"}
-
-	// 1. Healthy "up" status -> returns nil without calling stopFn.
-	upDir := t.TempDir()
-	state.WriteShareStatus(upDir, "up", "")
-	stopped := false
-	if err := share.WaitBackground(upDir, c, true, 0, 100*time.Millisecond, ui.Default(), func() { stopped = true }); err != nil {
-		t.Fatalf("expected nil on up status, got %v", err)
-	}
-	if stopped {
-		t.Fatal("stopFn should not be called when share comes up cleanly")
-	}
-
-	// 2. "error" status -> returns error AND calls stopFn to unload/cleanup service.
-	errDir := t.TempDir()
-	state.WriteShareStatus(errDir, "error", "could not claim blog.bobo.hogman")
-	stopped = false
-	err := share.WaitBackground(errDir, c, true, 0, 100*time.Millisecond, ui.Default(), func() { stopped = true })
-	if err == nil || !strings.Contains(err.Error(), "could not claim") {
-		t.Fatalf("expected claim error, got %v", err)
-	}
-	if !stopped {
-		t.Fatal("stopFn must be called when background share reports error")
-	}
-
-	// 3. Timed out while "starting" -> returns timeout error AND calls stopFn.
-	slowDir := t.TempDir()
-	state.WriteShareStatus(slowDir, "starting", "")
-	stopped = false
-	err = share.WaitBackground(slowDir, c, true, 0, 50*time.Millisecond, ui.Default(), func() { stopped = true })
-	if err == nil || !strings.Contains(err.Error(), "did not come up in time") {
-		t.Fatalf("expected timeout error, got %v", err)
-	}
-	if !stopped {
-		t.Fatal("stopFn must be called when background share times out")
-	}
-}
-
-func TestFormatFreshShareCertErrorRateLimit(t *testing.T) {
-	// Wrapped *homeAPIError 429 with Retry-After -> shows verbatim message + human hint.
-	wrappedHourly := fmt.Errorf("certmagic: %w", share.DNSStepError{
-		Err: &penapi.HomeAPIError{
-			Status:     http.StatusTooManyRequests,
-			Msg:        "too many new certificate names for this pen in the last hour",
-			RetryAfter: 45 * time.Minute,
-		},
-	})
-	got := share.FormatFreshCertError("photos.bobo.pens.hogman.network", "photos", "bobo.pens.hogman.network", wrappedHourly, true).Error()
-	if !strings.Contains(got, "too many new certificate names for this pen in the last hour") {
-		t.Fatalf("missing verbatim message: %s", got)
-	}
-	if !strings.Contains(got, "try again in about 45 minutes") {
-		t.Fatalf("missing retry hint: %s", got)
-	}
-	if !strings.Contains(got, "the name photos is free again") {
-		t.Fatalf("missing rollback note: %s", got)
-	}
-
-	// Global hourly cap with short Retry-After.
-	wrappedGlobal := &penapi.HomeAPIError{
-		Status:     http.StatusTooManyRequests,
-		Msg:        "the network is busy; too many new certificate names in the last hour",
-		RetryAfter: 30 * time.Second,
-	}
-	got = share.FormatFreshCertError("photos.bobo.pens.hogman.network", "photos", "bobo.pens.hogman.network", wrappedGlobal, true).Error()
-	if !strings.Contains(got, "try again in about 1 minute") {
-		t.Fatalf("short retry hint wrong: %s", got)
-	}
-
-	// Weekly cap (~6 days).
-	wrappedWeekly := &penapi.HomeAPIError{
-		Status:     http.StatusTooManyRequests,
-		Msg:        "this pen's weekly limit on new certificate names is reached",
-		RetryAfter: 6 * 24 * time.Hour,
-	}
-	got = share.FormatFreshCertError("photos.bobo.pens.hogman.network", "photos", "bobo.pens.hogman.network", wrappedWeekly, true).Error()
-	if !strings.Contains(got, "try again in about 6 days") {
-		t.Fatalf("weekly retry hint wrong: %s", got)
-	}
-
-	// Non-429 error keeps original format when rollback succeeded.
-	got = share.FormatFreshCertError("photos.bobo.pens.hogman.network", "photos", "bobo.pens.hogman.network", errors.New("dns timeout"), true).Error()
-	if !strings.Contains(got, "Fix the problem above") || !strings.Contains(got, "Nothing was left behind") {
-		t.Fatalf("non-429 error changed unexpectedly: %s", got)
-	}
-
-	// When rollback was unconfirmed, do not falsely claim nothing was left behind.
-	got = share.FormatFreshCertError("photos.bobo.pens.hogman.network", "photos", "bobo.pens.hogman.network", errors.New("dns timeout"), false).Error()
-	if strings.Contains(got, "Nothing was left behind") || !strings.Contains(got, "Cleanup could not be fully confirmed") {
-		t.Fatalf("unconfirmed rollback message wrong: %s", got)
 	}
 }
 
@@ -408,7 +173,7 @@ func TestShareTargetLocalAndLANPolicy(t *testing.T) {
 	if _, _, err := share.NewHandler(&state.ShareConfig{Name: "cooler-1", Zone: "z.hogman", Target: "http://192.168.1.40"}); err != nil {
 		t.Errorf("NewHandler rejected valid LAN target: %v", err)
 	}
-	// Public and metadata IPs persisted in share.json must be rejected by NewHandler.
+	// Public and metadata IPs persisted in config must be rejected by NewHandler.
 	for _, bad := range []string{"http://93.184.216.34:80", "http://169.254.169.254", "http://metadata.google.internal"} {
 		if _, _, err := share.NewHandler(&state.ShareConfig{Name: "x", Zone: "z.hogman", Target: bad}); err == nil {
 			t.Errorf("NewHandler(Target=%q) succeeded; want error", bad)
@@ -439,7 +204,7 @@ func TestLocalOrLANDialContext(t *testing.T) {
 		t.Fatalf("dial should not have been called for blocked IPs, got %q", dialed)
 	}
 
-	// 2. Hostname that resolves to a public IP (e.g. facebook.com / example.com) is denied.
+	// 2. Hostname that resolves to a public IP is denied.
 	dialFn = share.LocalOrLANDialContext(
 		func(context.Context, string) ([]net.IPAddr, error) {
 			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
@@ -515,195 +280,5 @@ func TestShareCertLogNotice(t *testing.T) {
 	}
 	if !strings.Contains(share.Usage, "certificate logs") {
 		t.Fatalf("share.Usage missing certificate logs warning")
-	}
-}
-
-func TestShareForegroundFlagAndConflict(t *testing.T) {
-	var gotO options
-	rc := runCLI([]string{"share", "blog", "3000", "--foreground"}, cliHandlers{
-		shareStart: func(_, _, _ string, o options) error { gotO = o; return nil },
-	})
-	if rc != 0 || !gotO.foreground || gotO.background {
-		t.Fatalf("share --foreground: rc=%d o=%+v", rc, gotO)
-	}
-	ensureBin := func(configBase string) (string, error) {
-		return updater.EnsureCanonicalBinary(configBase, version, ui.Default().Note)
-	}
-	err := share.Start("blog", "3000", "", share.StartOptions{Background: true, Foreground: true}, ui.Default(), ensureBin)
-	if err == nil || !strings.Contains(err.Error(), "cannot combine --background and --foreground") {
-		t.Fatalf("expected conflict error, got %v", err)
-	}
-}
-
-func TestFormatShareListTable(t *testing.T) {
-	var sb strings.Builder
-	share.FormatListTable(&sb, []share.ListItem{
-		{
-			Name:   "mxlulu",
-			Zone:   "alpha-k32x.pens.example.com",
-			URL:    "https://mxlulu.alpha-k32x.pens.example.com",
-			Target: "/tmp/site",
-			Folder: true,
-			State:  "running in the background, starts at login",
-		},
-	})
-	out := sb.String()
-	for _, want := range []string{"NAME", "PEN", "URL", "TARGET", "STATUS", "mxlulu", "alpha-k32x", "https://mxlulu.alpha-k32x.pens.example.com", "/tmp/site"} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("table missing %q:\n%s", want, out)
-		}
-	}
-	if strings.Contains(out, "NOTE") {
-		t.Fatalf("table should omit NOTE column when no shares have notes:\n%s", out)
-	}
-
-	sb.Reset()
-	share.FormatListTable(&sb, []share.ListItem{
-		{
-			Name:   "media-hub",
-			Zone:   "ops.pens.example.com",
-			URL:    "https://media-hub.ops.pens.example.com",
-			Target: "http://127.0.0.1:8091",
-			Note:   "Media Hub",
-			State:  "running in the background, starts at login",
-		},
-	})
-	out = sb.String()
-	if !strings.Contains(out, "NOTE") || !strings.Contains(out, "Media Hub") {
-		t.Fatalf("table missing NOTE column/value:\n%s", out)
-	}
-}
-
-func TestFindShareFlexibleLookupAndStopZeroArgs(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", home)
-	shareDir := filepath.Join(state.SharesBase(), "alpha-k32x.pens.example.com", "mxlulu")
-	if err := os.MkdirAll(shareDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := (&state.ShareConfig{
-		Name:   "mxlulu",
-		Zone:   "alpha-k32x.pens.example.com",
-		Target: "/tmp/site",
-		Folder: true,
-	}).Save(shareDir); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, query := range []string{
-		"mxlulu",
-		"MXLULU",
-		"mxlulu.alpha-k32x",
-		"mxlulu.alpha-k32x.pens.example.com",
-		"https://mxlulu.alpha-k32x.pens.example.com",
-		"https://mxlulu.alpha-k32x.pens.example.com/",
-	} {
-		got, err := share.Find(query, "", ui.Default())
-		if err != nil || got != shareDir {
-			t.Fatalf("share.Find(%q) = (%q, %v), want %q", query, got, err, shareDir)
-		}
-	}
-
-	if _, err := share.Find("mxlulu.alpha", "", ui.Default()); err == nil || !strings.Contains(err.Error(), "hogman share stop mxlulu") {
-		t.Fatalf("expected unknown share error to list active share stop command, got: %v", err)
-	}
-
-	var errBuf strings.Builder
-	rc := runCLI([]string{"share", "stop"}, cliHandlers{errOut: &errBuf})
-	if rc != 2 {
-		t.Fatalf("share stop with 0 args: rc=%d, want 2 (stderr=%q)", rc, errBuf.String())
-	}
-	if strings.Contains(errBuf.String(), "accepts 1 arg") || !strings.Contains(errBuf.String(), "hogman share stop mxlulu") {
-		t.Fatalf("share stop with 0 args should show friendly usage + active share, got: %q", errBuf.String())
-	}
-}
-
-type closeCounter struct{ n int }
-
-func (c *closeCounter) Close() error { c.n++; return nil }
-
-// A brand-new share that never got a certificate gives its name back, takes its
-// server out of the pen, and forgets itself here (so it isn't listed as a site
-// that doesn't answer, and running the same command again starts clean).
-func TestUndoFreshShare(t *testing.T) {
-	const zone = "bobo.pens.example.com"
-	var mu sync.Mutex
-	var calls []string
-	srv := newTLSServerForHost(t, "home."+zone, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		calls = append(calls, r.Method+" "+r.URL.Path)
-		mu.Unlock()
-		switch {
-		case r.Method == "GET" && r.URL.Path == "/api/me":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"member":{"handle":"alice"},"this_device":{"id":7,"kind":"server"}}`))
-		case r.Method == "DELETE" && (r.URL.Path == "/api/names/hello" || r.URL.Path == "/api/devices/7"):
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	hc := homeMeshTestClient(srv, zone)
-
-	cfgHome := t.TempDir()
-	t.Setenv("HOME", cfgHome)
-	t.Setenv("XDG_CONFIG_HOME", cfgHome)
-	t.Setenv("AppData", cfgHome)
-	sharedACME := state.ShareACMEDir()
-	sharedAcct := filepath.Join(sharedACME, "acme", "acme-v02.api.letsencrypt.org-directory", "users", "default", "default.key")
-	helloCert := filepath.Join(sharedACME, "certificates", "acme-v02.api.letsencrypt.org-directory", "hello."+zone, "hello."+zone+".key")
-	otherCert := filepath.Join(sharedACME, "certificates", "acme-v02.api.letsencrypt.org-directory", "other."+zone, "other."+zone+".key")
-	for _, p := range []string{sharedAcct, helloCert, otherCert} {
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte("k"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	dir := state.ShareDir(zone, "hello")
-	for _, f := range []string{"node/state", "acme/retry.json", "share.json", "authkey", ".ready"} {
-		p := filepath.Join(dir, f)
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	node := &closeCounter{}
-	if !share.UndoFresh(hc, node, dir, &state.ShareConfig{Name: "hello", Zone: zone}) {
-		t.Fatal("expected UndoFresh to report clean rollback")
-	}
-
-	want := map[string]bool{"DELETE /api/names/hello": false, "GET /api/me": false, "DELETE /api/devices/7": false}
-	for _, c := range calls {
-		if _, ok := want[c]; ok {
-			want[c] = true
-		}
-	}
-	for c, seen := range want {
-		if !seen {
-			t.Errorf("expected %q; calls were %v", c, calls)
-		}
-	}
-	if node.n == 0 {
-		t.Error("the share's node was not closed")
-	}
-	for _, f := range []string{"node", "acme", "share.json", "authkey", ".ready"} {
-		if _, err := os.Stat(filepath.Join(dir, f)); !os.IsNotExist(err) {
-			t.Errorf("%s left behind", f)
-		}
-	}
-	if _, err := os.Stat(helloCert); !os.IsNotExist(err) {
-		t.Errorf("UndoFresh left released FQDN private key in shared ACME store: %s", helloCert)
-	}
-	if _, err := os.Stat(sharedAcct); err != nil {
-		t.Errorf("UndoFresh removed shared ACME account key: %v", err)
-	}
-	if _, err := os.Stat(otherCert); err != nil {
-		t.Errorf("UndoFresh removed unrelated share cert key: %v", err)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/releasesig"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
@@ -248,10 +249,10 @@ func TestStageAndVerifyAtomicReplace(t *testing.T) {
 func TestResolveUpdatePlan(t *testing.T) {
 	root := t.TempDir()
 	cfgBase := filepath.Join(root, "hogman")
-	sharesDir := filepath.Join(root, "hogman-shares")
+	hostsDir := filepath.Join(root, "hogman-hosts")
 
 	// Default with 0 pens resolves to immutable GitHub Releases.
-	p0, err := updater.ResolvePlan(nil, "", cfgBase, sharesDir)
+	p0, err := updater.ResolvePlan(nil, "", cfgBase, hostsDir)
 	if err != nil {
 		t.Fatalf("0-pen default update plan failed: %v", err)
 	}
@@ -268,59 +269,61 @@ func TestResolveUpdatePlan(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	writeShare := func(zone, name, login string) {
-		d := filepath.Join(sharesDir, zone, name)
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := (&state.ShareConfig{Zone: zone, Name: name, LoginServer: login}).Save(d); err != nil {
+	writeHostPen := func(zone, login, ca string) {
+		if err := hostd.SavePenConfig(hostsDir, &hostd.PenConfig{
+			Version:     hostd.PenConfigVersion,
+			Zone:        zone,
+			LoginServer: login,
+			ControlCA:   ca,
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	writePen("alpha.hogman", "https://alpha.example", "CA-ALPHA")
-	writeShare("alpha.hogman", "notes", "https://alpha.example")
+	writeHostPen("alpha.hogman", "https://alpha.example", "CA-ALPHA")
 	writePen("beta.hogman", "https://beta.example", "")
 
 	// Default with 2 pens on different servers still resolves to GitHub Releases
-	// and includes ALL installed pens and shares (no --pen ambiguity).
-	pAll, err := updater.ResolvePlan(nil, "", cfgBase, sharesDir)
+	// and includes ALL installed personal pens and server pens (no --pen ambiguity).
+	pAll, err := updater.ResolvePlan(nil, "", cfgBase, hostsDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !pAll.FromRelease || len(pAll.Pens) != 2 || len(pAll.Shares) != 1 {
+	if !pAll.FromRelease || len(pAll.Pens) != 2 || len(pAll.HostPens) != 1 {
 		t.Fatalf("unexpected multi-pen release plan: %+v", pAll)
 	}
 
 	// --pen selects that specific pen's server instead of GitHub Releases.
-	pBeta, err := updater.ResolvePlan(nil, "beta.hogman", cfgBase, sharesDir)
+	pBeta, err := updater.ResolvePlan(nil, "beta.hogman", cfgBase, hostsDir)
 	if err != nil || pBeta.FromRelease || pBeta.BaseURL != "https://beta.example" || len(pBeta.Pens) != 1 {
 		t.Fatalf("unexpected --pen beta plan: (%+v, %v)", pBeta, err)
 	}
 
 	// Explicit URL matching alpha picks up alpha's ControlCA and targets.
-	pExpl, err := updater.ResolvePlan([]string{"https://alpha.example"}, "", cfgBase, sharesDir)
-	if err != nil || pExpl.FromRelease || pExpl.BaseURL != "https://alpha.example" || pExpl.ControlCA != "CA-ALPHA" || len(pExpl.Pens) != 1 || len(pExpl.Shares) != 1 {
+	pExpl, err := updater.ResolvePlan([]string{"https://alpha.example"}, "", cfgBase, hostsDir)
+	if err != nil || pExpl.FromRelease || pExpl.BaseURL != "https://alpha.example" || pExpl.ControlCA != "CA-ALPHA" || len(pExpl.Pens) != 1 || len(pExpl.HostPens) != 1 {
 		t.Fatalf("unexpected explicit plan: (%+v, %v)", pExpl, err)
 	}
 
 	// Explicit URL conflicting with --pen fails cleanly.
-	if _, err := updater.ResolvePlan([]string{"https://alpha.example"}, "beta.hogman", cfgBase, sharesDir); err == nil {
+	if _, err := updater.ResolvePlan([]string{"https://alpha.example"}, "beta.hogman", cfgBase, hostsDir); err == nil {
 		t.Fatal("expected error when --pen LoginServer mismatches explicit URL")
 	}
 
-	// --pen on a share-only box resolves from share.json.
-	onlyShares := filepath.Join(t.TempDir(), "shares")
-	d := filepath.Join(onlyShares, "gamma.hogman", "blog")
-	if err := os.MkdirAll(d, 0o700); err != nil {
+	// --pen on a server-only box resolves from HostsBase pen.json.
+	onlyHosts := filepath.Join(t.TempDir(), "hogman-hosts")
+	if err := hostd.SavePenConfig(onlyHosts, &hostd.PenConfig{
+		Version:     hostd.PenConfigVersion,
+		Zone:        "gamma.hogman",
+		LoginServer: "https://gamma.example",
+		ControlCA:   "CA-GAMMA",
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&state.ShareConfig{Zone: "gamma.hogman", Name: "blog", LoginServer: "https://gamma.example", ControlCA: "CA-GAMMA"}).Save(d); err != nil {
-		t.Fatal(err)
-	}
-	pShareOnly, err := updater.ResolvePlan(nil, "gamma.hogman", filepath.Join(t.TempDir(), "none"), onlyShares)
-	if err != nil || pShareOnly.FromRelease || pShareOnly.BaseURL != "https://gamma.example" || pShareOnly.ControlCA != "CA-GAMMA" || len(pShareOnly.Shares) != 1 {
-		t.Fatalf("unexpected share-only --pen plan: (%+v, %v)", pShareOnly, err)
+	pServerOnly, err := updater.ResolvePlan(nil, "gamma.hogman", filepath.Join(t.TempDir(), "none"), onlyHosts)
+	if err != nil || pServerOnly.FromRelease || pServerOnly.BaseURL != "https://gamma.example" || pServerOnly.ControlCA != "CA-GAMMA" || len(pServerOnly.HostPens) != 1 {
+		t.Fatalf("unexpected server-only --pen plan: (%+v, %v)", pServerOnly, err)
 	}
 }
 
@@ -536,93 +539,6 @@ func TestMigrateAndRestartPenRollbackAndRecovery(t *testing.T) {
 	}
 	if present, _ := state.ReadUpdatingMarker(dir); present {
 		t.Fatal("updating marker should be cleared after successful pen migration")
-	}
-}
-
-func TestMigrateAndRestartShareRollbackAndRecovery(t *testing.T) {
-	dir := t.TempDir()
-	canonBin := filepath.Join(dir, "canonical", "hogman")
-	legacyBin := filepath.Join(dir, "hogman-join")
-	if err := os.WriteFile(legacyBin, []byte("legacy"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	s := &updater.ShareTargetDir{
-		Dir:  dir,
-		Name: "blog",
-		Cfg:  &state.ShareConfig{Name: "blog", Zone: "bobo.hogman", Target: "http://127.0.0.1:3000"},
-	}
-
-	// 1. Running managed share + restartNew fails -> stops, rolls back to legacyBin, keeps legacyBin.
-	var calls []string
-	ops := updater.ShareOps{
-		IsRunning:  func(string) bool { return true },
-		HasService: func(*state.ShareConfig) bool { return true },
-		Stop:       func(string, *state.ShareConfig) { calls = append(calls, "stop") },
-		RestartNew: func(*updater.ShareTargetDir, string, updater.Options) error {
-			calls = append(calls, "restartNew")
-			return errors.New("share failed")
-		},
-		RestartOld: func(_ *updater.ShareTargetDir, bin string, _ updater.Options) error {
-			if bin != legacyBin {
-				t.Fatalf("restartOld bin=%q, want %q", bin, legacyBin)
-			}
-			calls = append(calls, "restartOld")
-			return nil
-		},
-		RewriteService: func(string, string, *state.ShareConfig) error {
-			calls = append(calls, "rewriteService")
-			return nil
-		},
-	}
-	err := updater.MigrateAndRestartShare(s, canonBin, legacyBin, "/tmp/self", updater.Options{}, ops, ui.Default())
-	if err == nil || !strings.Contains(err.Error(), "share failed") {
-		t.Fatalf("expected restartNew error, got %v", err)
-	}
-	if !slices.Equal(calls, []string{"stop", "restartNew", "stop", "restartOld"}) {
-		t.Fatalf("managed rollback sequence = %v, want [stop restartNew stop restartOld]", calls)
-	}
-	if _, statErr := os.Stat(legacyBin); statErr != nil {
-		t.Fatalf("legacyBin removed despite rollback: %v", statErr)
-	}
-
-	// 2. Running unmanaged share -> leaves running without stopping or deleting legacyBin.
-	calls = nil
-	ops.HasService = func(*state.ShareConfig) bool { return false }
-	if err := updater.MigrateAndRestartShare(s, canonBin, legacyBin, "/tmp/self", updater.Options{}, ops, ui.Default()); err != nil {
-		t.Fatalf("unmanaged running share: %v", err)
-	}
-	if len(calls) != 0 {
-		t.Fatalf("unmanaged running share sequence = %v, want empty", calls)
-	}
-	if _, statErr := os.Stat(legacyBin); statErr != nil {
-		t.Fatalf("legacyBin removed for unmanaged running share: %v", statErr)
-	}
-
-	// 3. Running managed share happy path -> stop, restartNew, remove legacyBin.
-	calls = nil
-	ops.HasService = func(*state.ShareConfig) bool { return true }
-	ops.RestartNew = func(*updater.ShareTargetDir, string, updater.Options) error {
-		calls = append(calls, "restartNew")
-		return nil
-	}
-	if err := updater.MigrateAndRestartShare(s, canonBin, legacyBin, "/tmp/self", updater.Options{}, ops, ui.Default()); err != nil {
-		t.Fatalf("managed happy path: %v", err)
-	}
-	if !slices.Equal(calls, []string{"stop", "restartNew"}) {
-		t.Fatalf("managed happy-path sequence = %v, want [stop restartNew]", calls)
-	}
-	if _, statErr := os.Stat(legacyBin); !os.IsNotExist(statErr) {
-		t.Fatalf("legacyBin should be removed after managed migration (err=%v)", statErr)
-	}
-
-	// 4. Stopped managed share -> rewrites service without starting.
-	calls = nil
-	ops.IsRunning = func(string) bool { return false }
-	if err := updater.MigrateAndRestartShare(s, canonBin, "", "/tmp/self", updater.Options{}, ops, ui.Default()); err != nil {
-		t.Fatalf("stopped managed share: %v", err)
-	}
-	if !slices.Equal(calls, []string{"rewriteService"}) {
-		t.Fatalf("stopped managed share sequence = %v, want [rewriteService]", calls)
 	}
 }
 

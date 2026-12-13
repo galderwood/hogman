@@ -18,6 +18,7 @@ import (
 
 	"github.com/galderwood/hogman/core/internal/clierr"
 	"github.com/galderwood/hogman/core/join/internal/agent"
+	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/loopbackdns"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/share"
@@ -87,7 +88,7 @@ type Runner struct {
 	version        string
 	binaryName     string
 	configBase     func() string
-	sharesBase     func() string
+	hostsBase      func() string
 	now            func() time.Time
 	sourceName     string
 	ctBaseURL      string
@@ -112,7 +113,7 @@ func NewRunner(u *ui.UI, version, binaryName string) *Runner {
 		version:        version,
 		binaryName:     binaryName,
 		configBase:     state.ConfigBase,
-		sharesBase:     state.SharesBase,
+		hostsBase:      state.HostsBase,
 		now:            time.Now,
 		sourceName:     defaultCTSourceName,
 		ctBaseURL:      defaultCTBaseURL,
@@ -128,11 +129,11 @@ func (r *Runner) cfgBase() string {
 	return state.ConfigBase()
 }
 
-func (r *Runner) sharesDir() string {
-	if r.sharesBase != nil {
-		return r.sharesBase()
+func (r *Runner) hostsDir() string {
+	if r.hostsBase != nil {
+		return r.hostsBase()
 	}
-	return state.SharesBase()
+	return state.HostsBase()
 }
 
 func (r *Runner) clock() time.Time {
@@ -230,8 +231,8 @@ func (r *Runner) Run(args []string, o Options) error {
 		return clierr.Errorf("could not read pen directory from https://home.%s/api/directory: %v", zone, err)
 	}
 
-	known := buildKnownPenHostnames(zone, dirNames, r.sharesDir(), target.Cfg)
-	localInfo, localWarnings := loadLocalShareCertInfo(zone, r.sharesDir())
+	known := buildKnownPenHostnames(zone, dirNames, r.hostsDir(), target.Cfg)
+	localInfo, localWarnings := loadLocalHostCertInfo(zone, r.hostsDir())
 	// Personal dashboard certificates (my.<handle>.<zone>) are legitimately issued
 	// independently by each personal device a member joins to the pen, so add their
 	// discovered FQDNs to known (verifying hostname + trusted CA issuer) without
@@ -355,7 +356,7 @@ func fetchPenDirectoryNames(ctx context.Context, cfg *state.AgentConfig) ([]stri
 	return names, nil
 }
 
-func buildKnownPenHostnames(zone string, dirNames []string, sharesDir string, cfg *state.AgentConfig) []string {
+func buildKnownPenHostnames(zone string, dirNames []string, hostsDir string, cfg *state.AgentConfig) []string {
 	set := map[string]struct{}{
 		"home." + zone: {},
 	}
@@ -368,10 +369,15 @@ func buildKnownPenHostnames(zone string, dirNames []string, sharesDir string, cf
 			set[n] = struct{}{}
 		}
 	}
-	if sharesDir != "" {
-		for _, dir := range state.AllSharesIn(sharesDir, zone) {
-			if sc, err := state.LoadShare(dir); err == nil {
-				if fqdn := normalizeDNSName(sc.FQDN()); fqdn != "" && strings.HasSuffix(fqdn, suffix) && !strings.HasPrefix(fqdn, "*.") {
+	if hostsDir != "" {
+		if pc, err := hostd.LoadPenConfig(hostsDir, zone); err == nil && pc != nil {
+			if pc.ConsoleEnabled && pc.ConsoleFQDN != "" {
+				if fqdn := normalizeDNSName(pc.ConsoleFQDN); fqdn != "" && strings.HasSuffix(fqdn, suffix) && !strings.HasPrefix(fqdn, "*.") {
+					set[fqdn] = struct{}{}
+				}
+			}
+			for _, sh := range pc.Shares {
+				if fqdn := normalizeDNSName(sh.FQDN); fqdn != "" && strings.HasSuffix(fqdn, suffix) && !strings.HasPrefix(fqdn, "*.") {
 					set[fqdn] = struct{}{}
 				}
 			}
@@ -521,58 +527,75 @@ type localShareCertInfo struct {
 	currentNotBefore time.Time       // newest current leaf cert NotBefore (UTC)
 }
 
-// loadLocalShareCertInfo scans locally stored CertMagic certificates and
-// append-only issued-serials history for shares configured on this device in
-// zone. Any local share whose certificate files cannot be read (e.g. owned by
-// another service user or missing) is reported explicitly in warnings
-// rather than silently weakening verification.
-func loadLocalShareCertInfo(zone, sharesDir string) (map[string]*localShareCertInfo, []string) {
+// loadLocalHostCertInfo scans locally stored CertMagic certificates and
+// append-only issued-serials history under <hostsDir>/<zone>/acme for all
+// hostnames (remote console and shares) configured in <hostsDir>/<zone>/pen.json.
+func loadLocalHostCertInfo(zone, hostsDir string) (map[string]*localShareCertInfo, []string) {
 	out := map[string]*localShareCertInfo{}
-	var warnings []string
-	if sharesDir == "" {
+	if hostsDir == "" || zone == "" {
 		return out, nil
 	}
-	suffix := "." + zone
-	sharedACMEDir := filepath.Join(sharesDir, "acme")
-	sharedCertsRoot := filepath.Join(sharedACMEDir, "certificates")
-	sharedHistory := readIssuedSerialHistory(filepath.Join(sharedACMEDir, share.IssuedSerialsFilename))
+	pc, err := hostd.LoadPenConfig(hostsDir, zone)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil
+		}
+		return out, []string{fmt.Sprintf("hostd (%s): local server config unreadable (%s)",
+			penapi.SanitizeAPIErrorMsg(zone), penapi.SanitizeAPIErrorMsg(err.Error()))}
+	}
+	if pc == nil {
+		return out, nil
+	}
 
-	for _, dir := range state.AllSharesIn(sharesDir, zone) {
-		sc, err := state.LoadShare(dir)
-		if err != nil {
-			continue
+	suffix := "." + zone
+	fqdnSet := map[string]struct{}{}
+	if pc.ConsoleEnabled && pc.ConsoleFQDN != "" {
+		if fqdn := normalizeDNSName(pc.ConsoleFQDN); fqdn != "" && strings.HasSuffix(fqdn, suffix) && !strings.HasPrefix(fqdn, "*.") {
+			fqdnSet[fqdn] = struct{}{}
 		}
-		fqdn := normalizeDNSName(sc.FQDN())
-		if fqdn == "" || !strings.HasSuffix(fqdn, suffix) || strings.HasPrefix(fqdn, "*.") {
-			continue
+	}
+	for _, sh := range pc.Shares {
+		if fqdn := normalizeDNSName(sh.FQDN); fqdn != "" && strings.HasSuffix(fqdn, suffix) && !strings.HasPrefix(fqdn, "*.") {
+			fqdnSet[fqdn] = struct{}{}
 		}
+	}
+	if len(fqdnSet) == 0 {
+		return out, nil
+	}
+
+	fqdns := make([]string, 0, len(fqdnSet))
+	for fqdn := range fqdnSet {
+		fqdns = append(fqdns, fqdn)
+	}
+	sort.Strings(fqdns)
+
+	acmeDir, err := state.HostPenACMEDir(hostsDir, zone)
+	if err != nil {
+		return out, nil
+	}
+	certsRoot := filepath.Join(acmeDir, "certificates")
+	hostHistory := readIssuedSerialHistory(filepath.Join(acmeDir, share.IssuedSerialsFilename))
+
+	var warnings []string
+	for _, fqdn := range fqdns {
 		info := &localShareCertInfo{knownSerials: map[string]bool{}}
-		for s := range sharedHistory[fqdn] {
-			info.knownSerials[s] = true
-		}
-		for s := range readIssuedSerialHistory(filepath.Join(dir, "acme", share.IssuedSerialsFilename))[fqdn] {
+		for s := range hostHistory[fqdn] {
 			info.knownSerials[s] = true
 		}
 
 		var readErr string
 		foundLeaf := false
-		certDirs := []string{
-			sharedCertsRoot,
-			filepath.Join(dir, "acme", "certificates"),
-		}
-		for _, root := range certDirs {
-			issuers, err := os.ReadDir(root)
-			if err != nil {
-				if !os.IsNotExist(err) && readErr == "" {
-					readErr = err.Error()
-				}
-				continue
+		issuers, err := os.ReadDir(certsRoot)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				readErr = err.Error()
 			}
+		} else {
 			for _, iss := range issuers {
 				if !iss.IsDir() {
 					continue
 				}
-				siteDir := filepath.Join(root, iss.Name(), fqdn)
+				siteDir := filepath.Join(certsRoot, iss.Name(), fqdn)
 				entries, err := os.ReadDir(siteDir)
 				if err != nil {
 					if !os.IsNotExist(err) && readErr == "" {

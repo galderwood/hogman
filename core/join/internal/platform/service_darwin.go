@@ -19,11 +19,6 @@ func LaunchPlistPath(zone string) string {
 	return filepath.Join(home, "Library", "LaunchAgents", LaunchLabel(zone)+".plist")
 }
 
-func SharePlistPath(c *state.ShareConfig) string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, "Library", "LaunchAgents", ShareLaunchLabel(c)+".plist")
-}
-
 func HostdPlistPath() string {
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, "Library", "LaunchAgents", HostdLaunchLabel+".plist")
@@ -31,11 +26,6 @@ func HostdPlistPath() string {
 
 func ServiceConfigured(zone string) bool {
 	_, err := os.Stat(LaunchPlistPath(zone))
-	return err == nil
-}
-
-func ShareServiceConfigured(c *state.ShareConfig) bool {
-	_, err := os.Stat(SharePlistPath(c))
 	return err == nil
 }
 
@@ -210,14 +200,6 @@ func RewriteAgentService(bin, dir string, c *state.AgentConfig) error {
 	return fsutil.WriteFileAtomic(LaunchPlistPath(c.Zone), []byte(plist), 0o644)
 }
 
-func RewriteShareService(bin, dir string, c *state.ShareConfig) error {
-	plist, err := RenderShareLaunchPlist(c, bin, dir)
-	if err != nil {
-		return err
-	}
-	return fsutil.WriteFileAtomic(SharePlistPath(c), []byte(plist), 0o644)
-}
-
 // StopAgent unloads the pen's LaunchAgent, removes its plist, and stops any
 // running agent process. Only touches the LaunchAgent if it belongs to dir so
 // an alternate-HOME invocation never disrupts another config base's live agent.
@@ -308,48 +290,6 @@ func HasLiveAgentForDir(dir string) bool {
 func StopOrphanAgentForDir(dir string) {
 	for _, pid := range orphanAgentPIDsForDir(dir) {
 		StopProcess(pid, 3*time.Second)
-	}
-}
-
-func StartShareServiceWithBinary(bin, dir string, c *state.ShareConfig, noService bool, note func(string, ...any)) (bool, int, error) {
-	logPath := filepath.Join(dir, "share.log")
-	if noService {
-		pid, err := SpawnDetached(logPath, bin, "__share-run", dir)
-		return false, pid, err
-	}
-	domain := "gui/" + strconv.Itoa(os.Getuid())
-	if owned, foreignDir := launchAgentOwnership(domain, ShareLaunchLabel(c), SharePlistPath(c), dir); !owned && foreignDir != "" {
-		emitNote(note, "leaving existing %s share login item alone (belongs to %s); running in the background until restart", c.FQDN(), foreignDir)
-		pid, serr := SpawnDetached(logPath, bin, "__share-run", dir)
-		return false, pid, serr
-	}
-	existed := ShareServiceConfigured(c)
-	plist, err := RenderShareLaunchPlist(c, bin, dir)
-	if err != nil {
-		return false, 0, err
-	}
-	if out, err := installLaunchAgent(ShareLaunchLabel(c), SharePlistPath(c), plist, !existed); err != nil {
-		if out == "" {
-			return false, 0, err
-		}
-		emitNote(note, "could not register a login item (%s); running in the background until restart", link.SingleLine(out))
-		pid, serr := SpawnDetached(logPath, bin, "__share-run", dir)
-		return false, pid, serr
-	}
-	emitNote(note, "it will start by itself when you log in")
-	return true, 0, nil
-}
-
-func StopShareService(c *state.ShareConfig) {
-	domain := "gui/" + strconv.Itoa(os.Getuid())
-	label := ShareLaunchLabel(c)
-	plistPath := SharePlistPath(c)
-	dir := state.ShareDir(c.Zone, c.Name)
-	if owned, foreignDir := launchAgentOwnership(domain, label, plistPath, dir); owned {
-		bootoutLaunchAgent(domain, label)
-		_ = os.Remove(plistPath)
-	} else if foreignDir != "" {
-		_, _ = fmt.Fprintf(os.Stderr, "  leaving existing %s share login item alone (belongs to %s)\n", c.FQDN(), foreignDir)
 	}
 }
 

@@ -29,9 +29,18 @@ func AcquireFileLock(dir, filename string) (func(), error) {
 		return nil, err
 	}
 	lockPath := filepath.Join(dir, filename)
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("lock file %q is not a regular file", filename)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
@@ -44,11 +53,4 @@ func AcquireFileLock(dir, filename string) (func(), error) {
 			_ = f.Close()
 		})
 	}, nil
-}
-
-// AcquireShareLock takes a non-blocking advisory flock on <dir>/share.lock so
-// two share processes cannot run against the same state directory, while an
-// unclean container restart (including PID 1) never deadlocks on a stale PID file.
-func AcquireShareLock(dir string) (func(), error) {
-	return AcquireFileLock(dir, "share.lock")
 }

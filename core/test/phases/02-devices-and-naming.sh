@@ -101,7 +101,11 @@ ALICE_SHARE_LINK="$(jq -r .join_link <<<"$srv_share")"
 dc up -d alice-share
 retry 20 run alice-share test -s /etc/ssl/certs/ca-certificates.crt
 run alice-share sh -c 'mkdir -p /tmp/www && echo "hello from alice.'"$ZONE"'" > /tmp/www/index.html'
-out="$(run alice-share sh -c '"/dl/hogman-$(uname -s)-$(uname -m)" --no-open share alice /tmp/www "$1" --background' _ "$ALICE_SHARE_LINK" 2>&1)"; rc=$?
+out="$(run alice-share sh -c '"/dl/hogman-$(uname -s)-$(uname -m)" --no-open join --server --no-console --no-service --hostname alice-share "$1"' _ "$ALICE_SHARE_LINK" 2>&1)"; rc=$?
+[ $rc = 0 ] || echo "$out" | sed 's/^/        | /'
+check "alice connects alice-share as a server (exit $rc)" test "$rc" = 0
+retry 30 run alice-share sh -c 'test -s "${XDG_CONFIG_HOME:-$HOME/.config}/hogman-hosts/hostd.addr"'
+out="$(run alice-share sh -c '"/dl/hogman-$(uname -s)-$(uname -m)" --no-open share alice /tmp/www' 2>&1)"; rc=$?
 [ $rc = 0 ] || echo "$out" | sed 's/^/        | /'
 check "alice shares https://alice.$ZONE with hogman share (exit $rc)" grep -q "https://alice.$ZONE is up" <<<"$out"
 

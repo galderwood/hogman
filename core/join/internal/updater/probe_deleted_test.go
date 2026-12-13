@@ -88,9 +88,9 @@ func TestMigrateProbesStoppedAndNoServiceDeletedPens(t *testing.T) {
 				},
 			}
 
-			failedZones, failedShares := MigrateAll(plan, "/tmp/canon/hogman", "/tmp/self", nil, tc.forceAll, Options{BinaryName: "hogman"}, penOps, ShareOps{}, u)
-			if len(failedZones) != 0 || len(failedShares) != 0 {
-				t.Fatalf("unexpected failures: zones=%v shares=%v", failedZones, failedShares)
+			failedZones := MigrateAll(plan, "/tmp/canon/hogman", "/tmp/self", nil, tc.forceAll, Options{BinaryName: "hogman"}, penOps, u)
+			if len(failedZones) != 0 {
+				t.Fatalf("unexpected failures: zones=%v", failedZones)
 			}
 			if len(restarted) != 0 {
 				t.Fatalf("deleted/sleeping pens must never be restarted, got %v", restarted)

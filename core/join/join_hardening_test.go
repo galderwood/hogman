@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/galderwood/hogman/core/join/internal/penapi"
-	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
@@ -18,29 +18,17 @@ func TestRunCLISubcommandExitContractsWithLeadingGlobalFlags(t *testing.T) {
 	var errBuf bytes.Buffer
 	h := cliHandlers{
 		errOut: &errBuf,
-		shareRun: func(dir string) error {
-			return share.Permanent(errors.New("share permanently stopped"))
+		hostdRun: func(ctx context.Context, dir string) error {
+			return errors.New("hostd bind failed")
 		},
 		agent: func(dir string) error {
 			return errors.New("agent bind failed")
 		},
 	}
 
-	// Leading --verbose before __share-run must still preserve exit code 0 for
-	// permanent share failures (used by launchd/systemd to stop restart loops).
-	rc := runCLI([]string{"--verbose", "__share-run", "/tmp/does-not-matter"}, h)
-	if rc != 0 {
-		t.Fatalf("runCLI(--verbose __share-run permanent) = %d, want 0 (err=%s)", rc, errBuf.String())
-	}
-	if !strings.Contains(errBuf.String(), "permanent failure") {
-		t.Fatalf("expected permanent failure notice, got %q", errBuf.String())
-	}
-
-	errBuf.Reset()
-	h.shareRun = func(dir string) error { return errors.New("transient error") }
-	rc = runCLI([]string{"--verbose", "__share-run", "/tmp/does-not-matter"}, h)
+	rc := runCLI([]string{"--verbose", "__hostd-run", "/tmp/does-not-matter"}, h)
 	if rc != 1 {
-		t.Fatalf("runCLI(--verbose __share-run transient) = %d, want 1", rc)
+		t.Fatalf("runCLI(--verbose __hostd-run) = %d, want 1 (err=%s)", rc, errBuf.String())
 	}
 
 	errBuf.Reset()
@@ -54,9 +42,11 @@ func TestRunCLISubcommandExitContractsWithLeadingGlobalFlags(t *testing.T) {
 }
 
 func TestShareRejectsUpstreamHostOnNonUnixTarget(t *testing.T) {
-	err := share.Start("blog", "http://127.0.0.1:8080", "https://example.com/join#k=test", share.StartOptions{
-		UpstreamHost: "blog.local",
-	}, &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}, nil)
+	r := defaultShareRunner(&ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}})
+	r.hostsBase = func() string { return t.TempDir() }
+	err := r.start(context.Background(), "blog", "http://127.0.0.1:8080", options{
+		upstreamHost: "blog.local",
+	})
 	if err == nil || !strings.Contains(err.Error(), "only supported for unix://") {
 		t.Fatalf("expected error for --upstream-host on http:// target, got: %v", err)
 	}

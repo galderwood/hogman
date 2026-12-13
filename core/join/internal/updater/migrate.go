@@ -14,7 +14,6 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/platform"
-	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
@@ -200,13 +199,13 @@ func ProbePlanStatuses(plan *Plan, o Options, probeFn func(loginServer, controlC
 		seen[p.Zone] = true
 		targets = append(targets, probeTarget{zone: p.Zone, loginServer: p.Cfg.LoginServer, controlCA: p.Cfg.ControlCA})
 	}
-	for i := range plan.Shares {
-		s := &plan.Shares[i]
-		if s.Zone == "" || s.Cfg == nil || strings.TrimSpace(s.Cfg.LoginServer) == "" || seen[s.Zone] {
+	for i := range plan.HostPens {
+		h := &plan.HostPens[i]
+		if h.Zone == "" || h.Cfg == nil || strings.TrimSpace(h.Cfg.LoginServer) == "" || seen[h.Zone] {
 			continue
 		}
-		seen[s.Zone] = true
-		targets = append(targets, probeTarget{zone: s.Zone, loginServer: s.Cfg.LoginServer, controlCA: s.Cfg.ControlCA})
+		seen[h.Zone] = true
+		targets = append(targets, probeTarget{zone: h.Zone, loginServer: h.Cfg.LoginServer, controlCA: h.Cfg.ControlCA})
 	}
 	if len(targets) == 0 {
 		return statuses
@@ -270,8 +269,8 @@ func ReportNonActivePenStatuses(plan *Plan, statuses map[string]penapi.PenStatus
 	for i := range plan.Pens {
 		reportZone(plan.Pens[i].Zone)
 	}
-	for i := range plan.Shares {
-		reportZone(plan.Shares[i].Zone)
+	for i := range plan.HostPens {
+		reportZone(plan.HostPens[i].Zone)
 	}
 }
 
@@ -315,54 +314,6 @@ func RestartOldPenAgent(p *PenTarget, binPath string, hadService bool, o Options
 	}
 	_, err := agent.WaitUp(p.Cfg, 30*time.Second)
 	return err
-}
-
-type ShareOps struct {
-	IsRunning      func(dir string) bool
-	HasService     func(c *state.ShareConfig) bool
-	Stop           func(dir string, c *state.ShareConfig)
-	RestartNew     func(s *ShareTargetDir, binPath string, o Options) error
-	RestartOld     func(s *ShareTargetDir, binPath string, o Options) error
-	RewriteService func(binPath, dir string, c *state.ShareConfig) error
-}
-
-func DefaultShareOps(u *ui.UI) ShareOps {
-	return ShareOps{
-		IsRunning:  func(dir string) bool { return share.PID(dir) != 0 },
-		HasService: platform.ShareServiceConfigured,
-		Stop:       share.Stop,
-		RestartNew: func(s *ShareTargetDir, binPath string, o Options) error {
-			return RestartShareService(s, binPath, o, true, u)
-		},
-		RestartOld: func(s *ShareTargetDir, binPath string, o Options) error {
-			return RestartShareService(s, binPath, o, false, u)
-		},
-		RewriteService: platform.RewriteShareService,
-	}
-}
-
-func RestartShareService(s *ShareTargetDir, binPath string, o Options, updated bool, u *ui.UI) error {
-	_ = os.Remove(filepath.Join(s.Dir, "status.json"))
-	fsutil.RemovePIDFile(filepath.Join(s.Dir, "share.pid"))
-	managed, pid, err := platform.StartShareServiceWithBinary(binPath, s.Dir, s.Cfg, o.NoService, u.Note)
-	if err != nil {
-		return err
-	}
-	// Never pass share.Stop as stopFn during update: a slow reconnect or transient
-	// network hiccup must not unregister a previously working share's login service.
-	if err := share.WaitBackground(s.Dir, s.Cfg, managed, pid, 45*time.Second, u, nil); err != nil {
-		if errors.Is(err, share.ErrWaitTimeout) {
-			return fmt.Errorf("%s: still starting (timed out waiting; check with %s status or %s doctor): %w",
-				s.Cfg.FQDN(), o.binaryName(), o.binaryName(), share.ErrWaitTimeout)
-		}
-		return err
-	}
-	if updated {
-		u.Note("%s share restarted", s.Cfg.FQDN())
-	} else {
-		u.Note("restarted the previous %s share so it stays online", s.Cfg.FQDN())
-	}
-	return nil
 }
 
 // MigrateAndRestartPen atomically transitions a pen's agent service to
@@ -549,19 +500,15 @@ func MigratePens(pens []PenTarget, serviceBin, selfPath string, legacyCopyIn fun
 	return results
 }
 
-// MigrateAll migrates every pen and share in plan, sharing probed pen status
-// across pens and shares so dead (410), sleeping (503), or unreachable (404 /
-// timeout) pens never block live pens or hang restarting shares. Interactive
-// cleanup prompts for confirmed deleted pens run only after live pens and
-// shares finish migrating.
-func MigrateAll(plan *Plan, serviceBin, selfPath string, legacyCopyIn func(string) string, forceAll bool, o Options, penOps PenOps, shareOps ShareOps, u *ui.UI) (failedZones, failedShares []string) {
+// MigrateAll migrates every personal pen in plan, handling dead (410), sleeping
+// (503), and unreachable pens cleanly. Interactive cleanup prompts for confirmed
+// deleted pens run only after live pens finish migrating.
+func MigrateAll(plan *Plan, serviceBin, selfPath string, legacyCopyIn func(string) string, forceAll bool, o Options, penOps PenOps, u *ui.UI) (failedZones []string) {
 	penResults := MigratePens(plan.Pens, serviceBin, selfPath, legacyCopyIn, forceAll, o, penOps, u)
 
 	statusByZone := make(map[string]penapi.PenStatus, len(penResults))
-	failedZoneSet := make(map[string]bool)
 	deletedSeen := make(map[string]bool)
 	sleepingNoted := make(map[string]bool)
-	unreachableShareNoted := make(map[string]bool)
 	var deletedZones []PenMigrationResult
 
 	for _, res := range penResults {
@@ -577,7 +524,6 @@ func MigrateAll(plan *Plan, serviceBin, selfPath string, legacyCopyIn func(strin
 		}
 		if res.Err != nil {
 			failedZones = append(failedZones, res.Zone)
-			failedZoneSet[res.Zone] = true
 		}
 	}
 
@@ -612,97 +558,11 @@ func MigrateAll(plan *Plan, serviceBin, selfPath string, legacyCopyIn func(strin
 		}
 	}
 
-	removeShareLegacy := func(legacyBin string) {
-		if legacyBin != "" && !fsutil.SameFilePath(legacyBin, selfPath) && !fsutil.SameFilePath(legacyBin, serviceBin) {
-			if _, err := os.Stat(legacyBin); err == nil {
-				if err := os.Remove(legacyBin); err == nil {
-					u.Note("consolidated %s -> %s", legacyBin, serviceBin)
-				}
-			}
-		}
-	}
-
-	for i := range plan.Shares {
-		s := &plan.Shares[i]
-		legacy := ""
-		if legacyCopyIn != nil {
-			legacy = legacyCopyIn(s.Dir)
-		}
-		interrupted, _ := state.ReadUpdatingMarker(s.Dir)
-		if !forceAll && legacy == "" && !interrupted {
-			continue
-		}
-
-		penSt, known := statusByZone[s.Zone]
-		if !known {
-			if penOps.ProbeStatus != nil && s.Cfg != nil && strings.TrimSpace(s.Cfg.LoginServer) != "" {
-				penSt = penOps.ProbeStatus(s.Cfg.LoginServer, s.Cfg.ControlCA, o)
-				statusByZone[s.Zone] = penSt
-			} else {
-				penSt = penapi.PenStatus{Kind: penapi.PenStatusActive}
-			}
-		}
-
-		switch penSt.Kind {
-		case penapi.PenStatusDeleted:
-			shareOps.Stop(s.Dir, s.Cfg)
-			state.ClearUpdatingMarker(s.Dir)
-			removeShareLegacy(legacy)
-			if !deletedSeen[s.Zone] {
-				deletedSeen[s.Zone] = true
-				deletedZones = append(deletedZones, PenMigrationResult{Zone: s.Zone, Status: penSt})
-				u.Note("%s", formatDeletedStatusLine(s.Zone, penSt))
-			}
-			continue
-		case penapi.PenStatusSleeping:
-			if shareOps.IsRunning(s.Dir) {
-				shareOps.Stop(s.Dir, s.Cfg)
-			}
-			if shareOps.HasService(s.Cfg) && shareOps.RewriteService != nil {
-				_ = shareOps.RewriteService(serviceBin, s.Dir, s.Cfg)
-			}
-			state.ClearUpdatingMarker(s.Dir)
-			removeShareLegacy(legacy)
-			if !sleepingNoted[s.Zone] {
-				sleepingNoted[s.Zone] = true
-				u.Note("%s", formatSleepingStatusLine(s.Zone))
-			}
-			continue
-		case penapi.PenStatusUnreachable:
-			if shareOps.HasService(s.Cfg) && shareOps.RewriteService != nil {
-				_ = shareOps.RewriteService(serviceBin, s.Dir, s.Cfg)
-			}
-			state.ClearUpdatingMarker(s.Dir)
-			removeShareLegacy(legacy)
-			if !unreachableShareNoted[s.Zone] {
-				unreachableShareNoted[s.Zone] = true
-				u.Note("Skipped restarting shares for %s (pen server unreachable). If this pen is gone, remove it with: %s leave --force %s",
-					s.Zone, o.binaryName(), s.Zone)
-			}
-			if !failedZoneSet[s.Zone] {
-				failedShares = append(failedShares, s.Cfg.FQDN())
-			}
-			continue
-		}
-
-		if err := MigrateAndRestartShare(s, serviceBin, legacy, selfPath, o, shareOps, u); err != nil {
-			if errors.Is(err, share.ErrWaitTimeout) {
-				u.Note("%s: still starting (timed out waiting; check with %s status or %s doctor).",
-					s.Cfg.FQDN(), o.binaryName(), o.binaryName())
-			} else {
-				u.Note("✗ share %s: %v", s.Cfg.FQDN(), err)
-			}
-			failedShares = append(failedShares, s.Cfg.FQDN())
-		} else {
-			u.Note("✓ share %s migrated to %s", s.Cfg.FQDN(), serviceBin)
-		}
-	}
-
-	// Offer to remove confirmed deleted pens only after all live pens and shares
-	// have finished migrating so healthy pens are never delayed.
+	// Offer to remove confirmed deleted pens only after all live pens have
+	// finished migrating so healthy pens are never delayed.
 	for _, d := range deletedZones {
 		if u.IsTerminal() && o.RemoveDeletedPen != nil {
-			prompt := fmt.Sprintf("\nRemove deleted pen %s (and its local shares and login services) from this computer?", d.Zone)
+			prompt := fmt.Sprintf("\nRemove deleted pen %s (and its login services) from this computer?", d.Zone)
 			if u.Confirm(prompt) {
 				if err := o.RemoveDeletedPen(d.Zone); err != nil {
 					u.Note("could not remove %s: %v", d.Zone, err)
@@ -717,57 +577,137 @@ func MigrateAll(plan *Plan, serviceBin, selfPath string, legacyCopyIn func(strin
 		}
 	}
 
-	return failedZones, failedShares
+	return failedZones
 }
 
-// MigrateAndRestartShare atomically transitions a managed share to canonicalBin
-// and removes any legacy per-share duplicate copy only after it is healthy.
-func MigrateAndRestartShare(s *ShareTargetDir, canonicalBin, legacyBin, selfPath string, o Options, ops ShareOps, u *ui.UI) error {
-	running := ops.IsRunning(s.Dir)
-	managed := ops.HasService(s.Cfg)
-	interrupted, prevManaged := state.ReadUpdatingMarker(s.Dir)
-	if interrupted && prevManaged {
-		running = true
-		managed = true
+// HostdRunning reports whether a live hogman host daemon process is running
+// for hostsBase according to its verified hostd.pid file.
+func HostdRunning(hostsBase string) bool {
+	if strings.TrimSpace(hostsBase) == "" {
+		return false
 	}
-	if running && managed {
-		u.Step("Restarting %s share", s.Cfg.FQDN())
-		state.WriteUpdatingMarker(s.Dir, true)
-		ops.Stop(s.Dir, s.Cfg)
-		if err := ops.RestartNew(s, canonicalBin, o); err != nil {
-			if errors.Is(err, share.ErrWaitTimeout) {
-				// Still starting on canonicalBin — keep the service registered and
-				// clear the updating marker, but report the timeout clearly.
-				state.ClearUpdatingMarker(s.Dir)
-				return err
-			}
-			ops.Stop(s.Dir, s.Cfg)
-			if legacyBin != "" && ops.RestartOld != nil {
-				if _, serr := os.Stat(legacyBin); serr == nil {
-					if rerr := ops.RestartOld(s, legacyBin, o); rerr == nil {
-						state.ClearUpdatingMarker(s.Dir)
-					}
-				}
-			}
-			return clierr.Errorf("updated share binary, but restarting %s failed (%v).\n"+
-				"  To bring it back up: hogman share %s %s",
-				s.Cfg.FQDN(), err, s.Cfg.Name, s.Cfg.Target)
-		}
-		state.ClearUpdatingMarker(s.Dir)
-	} else if running {
-		u.Note("share %s is still running the previous process; restart it when ready", s.Cfg.URL())
+	pid, _ := platform.ReadLiveHogmanPID(filepath.Join(hostsBase, "hostd.pid"))
+	return pid > 0
+}
+
+// HostdOps injects host daemon lifecycle operations for MigrateHostd.
+type HostdOps struct {
+	IsRunning   func(hostsBase string) bool
+	HasService  func() bool
+	Stop        func(hostsBase string)
+	Start       func(binPath, hostsBase string, noService bool, note func(string, ...any)) (bool, int, error)
+	ProbeStatus func(loginServer, controlCA string, o Options) penapi.PenStatus
+}
+
+// DefaultHostdOps wires MigrateHostd to the real OS hostd service helpers.
+func DefaultHostdOps(u *ui.UI) HostdOps {
+	return HostdOps{
+		IsRunning:   HostdRunning,
+		HasService:  platform.HostdServiceConfigured,
+		Stop:        platform.StopHostdService,
+		Start:       platform.StartHostdServiceWithBinary,
+		ProbeStatus: ProbePenServerStatus,
+	}
+}
+
+// MigrateHostd updates and restarts the multiplexed host daemon (hostd) onto
+// serviceBin whenever connected --server pens exist under plan.HostsBase.
+func MigrateHostd(plan *Plan, serviceBin string, forceAll bool, statuses map[string]penapi.PenStatus, o Options, ops HostdOps, u *ui.UI) error {
+	if plan == nil || len(plan.HostPens) == 0 || strings.TrimSpace(plan.HostsBase) == "" {
 		return nil
-	} else if managed && ops.RewriteService != nil {
-		if err := ops.RewriteService(canonicalBin, s.Dir, s.Cfg); err != nil {
-			return clierr.Errorf("could not update login item for share %s: %v", s.Cfg.FQDN(), err)
-		}
 	}
-	if legacyBin != "" && !fsutil.SameFilePath(legacyBin, selfPath) && !fsutil.SameFilePath(legacyBin, canonicalBin) {
-		if _, err := os.Stat(legacyBin); err == nil {
-			if err := os.Remove(legacyBin); err == nil {
-				u.Note("consolidated %s -> %s", legacyBin, canonicalBin)
+
+	alreadyReported := make(map[string]bool, len(plan.Pens))
+	for i := range plan.Pens {
+		alreadyReported[plan.Pens[i].Zone] = true
+	}
+
+	activeCount := 0
+	liveOrUnreachable := 0
+	for i := range plan.HostPens {
+		h := &plan.HostPens[i]
+		var st penapi.PenStatus
+		probed := false
+		if statuses != nil {
+			if cached, ok := statuses[h.Zone]; ok {
+				st = cached
+				probed = true
 			}
 		}
+		if !probed && ops.ProbeStatus != nil && h.Cfg != nil && strings.TrimSpace(h.Cfg.LoginServer) != "" {
+			st = ops.ProbeStatus(h.Cfg.LoginServer, h.Cfg.ControlCA, o)
+			probed = true
+		}
+		if probed && st.Kind == penapi.PenStatusDeleted {
+			if !alreadyReported[h.Zone] {
+				alreadyReported[h.Zone] = true
+				u.Note("%s", formatDeletedStatusLine(h.Zone, st))
+				u.Note("To remove it from this computer, run: %s leave %s", o.binaryName(), h.Zone)
+			}
+			continue
+		}
+		if probed && st.Kind == penapi.PenStatusSleeping {
+			if !alreadyReported[h.Zone] {
+				alreadyReported[h.Zone] = true
+				u.Note("%s", formatSleepingStatusLine(h.Zone))
+			}
+			continue
+		}
+		liveOrUnreachable++
+		if !probed || st.Kind == penapi.PenStatusActive {
+			activeCount++
+		}
+	}
+
+	running := ops.IsRunning != nil && ops.IsRunning(plan.HostsBase)
+	hadService := ops.HasService != nil && ops.HasService()
+	interrupted, prevService := state.ReadUpdatingMarker(plan.HostsBase)
+	if interrupted {
+		running = true
+		if prevService {
+			hadService = true
+		}
+	}
+
+	if liveOrUnreachable == 0 {
+		if plan.FromRelease {
+			if running && ops.Stop != nil {
+				ops.Stop(plan.HostsBase)
+			}
+			state.ClearUpdatingMarker(plan.HostsBase)
+		}
+		return nil
+	}
+
+	if !forceAll && !interrupted {
+		if running || !hadService || activeCount == 0 || o.NoService {
+			return nil
+		}
+	}
+
+	if running || (hadService && activeCount > 0 && !o.NoService) {
+		noService := o.NoService || !hadService
+		if running {
+			u.Step("Restarting host daemon")
+		} else {
+			u.Step("Starting host daemon")
+		}
+		state.WriteUpdatingMarker(plan.HostsBase, hadService)
+		if ops.Stop != nil {
+			ops.Stop(plan.HostsBase)
+		}
+		if ops.Start != nil {
+			if _, _, err := ops.Start(serviceBin, plan.HostsBase, noService, u.Note); err != nil {
+				return clierr.Errorf("updated binary, but host daemon could not start: %v.\n"+
+					"  Log: %s\n"+
+					"  To bring it back up: run '%s start'",
+					err, filepath.Join(plan.HostsBase, "hostd.log"), o.binaryName())
+			}
+		}
+		state.ClearUpdatingMarker(plan.HostsBase)
+		u.Note("✓ host daemon migrated to %s", serviceBin)
+	} else {
+		u.Note("host daemon: stopped — run '%s start' to start it", o.binaryName())
 	}
 	return nil
 }

@@ -304,7 +304,6 @@ type connectRunner struct {
 	ui                   *ui.UI
 	hostsBase            func() string
 	configBase           func() string
-	sharesBase           func() string
 	homeDir              func() string
 	verboseFn            func() bool
 	openDaemon           func(hostsBase string) (connectDaemon, error)
@@ -365,7 +364,6 @@ func defaultConnectRunner(u *ui.UI) *connectRunner {
 		ui:         u,
 		hostsBase:  state.HostsBase,
 		configBase: state.ConfigBase,
-		sharesBase: state.SharesBase,
 		homeDir: func() string {
 			h, _ := os.UserHomeDir()
 			return h
@@ -407,7 +405,6 @@ func defaultConnectRunner(u *ui.UI) *connectRunner {
 			Backend:           d,
 			ParseConnectToken: parseToken,
 			ConfigBase:        r.configBase(),
-			SharesBase:        r.sharesBase(),
 			HostsBase:         r.hostsBase(),
 			HomeDir:           r.homeDir(),
 			Mode:              console.ModeRemoteInProcess,
@@ -434,20 +431,38 @@ func (r *connectRunner) run(ctx context.Context, o options) error {
 	}
 	setPrimary := strings.TrimSpace(o.setPrimaryPen)
 	disconnect := strings.TrimSpace(o.disconnectPen)
+	stateDir := strings.TrimSpace(o.stateDir)
 	if setPrimary != "" && disconnect != "" {
 		return usageErrorf("cannot combine --set-primary-pen and --disconnect")
 	}
-	if setPrimary != "" && (o.linkStdin || o.noConsole || o.foreground || strings.TrimSpace(o.connectCode) != "") {
-		return usageErrorf("--set-primary-pen cannot be combined with a setup code, --link-stdin, --no-console, or --foreground")
+	if setPrimary != "" && (o.linkStdin || o.noConsole || o.foreground || o.enrollOnly || stateDir != "" || strings.TrimSpace(o.connectCode) != "") {
+		return usageErrorf("--set-primary-pen cannot be combined with a setup code, --link-stdin, --no-console, --foreground, --enroll-only, or --state-dir")
 	}
-	if disconnect != "" && (o.linkStdin || o.noConsole || o.foreground || strings.TrimSpace(o.connectCode) != "") {
-		return usageErrorf("--disconnect cannot be combined with a setup code, --link-stdin, --no-console, or --foreground")
+	if disconnect != "" && (o.linkStdin || o.noConsole || o.foreground || o.enrollOnly || stateDir != "" || strings.TrimSpace(o.connectCode) != "") {
+		return usageErrorf("--disconnect cannot be combined with a setup code, --link-stdin, --no-console, --foreground, --enroll-only, or --state-dir")
+	}
+	if o.enrollOnly && o.foreground {
+		return usageErrorf("cannot combine --enroll-only and --foreground")
 	}
 	if strings.TrimSpace(o.connectCode) != "" && o.linkStdin {
 		return usageErrorf("cannot combine a positional setup code with --link-stdin")
 	}
 
-	hostsBase := r.hostsBase()
+	var hostsBase string
+	if stateDir != "" {
+		absDir, err := filepath.Abs(stateDir)
+		if err != nil {
+			return errorf("invalid --state-dir %q: %v", stateDir, err)
+		}
+		hostsBase = absDir
+		o.stateDir = absDir
+		// Sealed mode: never expose remote console, never install OS services,
+		// never touch $HOME, and never open a local IPC socket.
+		o.noConsole = true
+		o.noService = true
+	} else {
+		hostsBase = r.hostsBase()
+	}
 	if setPrimary != "" {
 		return r.runSetPrimaryPen(ctx, hostsBase, setPrimary, o)
 	}
@@ -648,7 +663,19 @@ func removeOwnPIDFile(pidPath string) {
 }
 
 func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o options) error {
-	if o.foreground {
+	sealed := strings.TrimSpace(o.stateDir) != ""
+	if sealed {
+		o.noConsole = true
+		o.noService = true
+		if !o.enrollOnly {
+			o.foreground = true
+		}
+		unlock, err := fsutil.AcquireFileLock(hostsBase, hostd.IPCLockFilename)
+		if err != nil {
+			return errorf("state directory %s is already in use by another hogman process: %v", hostsBase, err)
+		}
+		defer unlock()
+	} else if o.foreground {
 		if err := r.checkNoLiveHostd(hostsBase); err != nil {
 			return err
 		}
@@ -656,15 +683,15 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 
 	daemonMode := o.foreground && (r.ui == nil || !r.ui.IsTerminal())
 
-	// Probe persisted state first so systemd `hogman connect --foreground` boots
-	// existing pens immediately without prompting for a setup code.
+	// Probe persisted state first so systemd `hogman join --server --foreground`
+	// boots existing pens immediately without prompting for a setup code.
 	probe, err := r.openHostDaemon(hostsBase, daemonMode)
 	if err != nil {
 		return errorf("could not load host daemon state: %v", err)
 	}
 	initialStatus := probe.Status()
 
-	if o.foreground && !o.linkStdin && strings.TrimSpace(o.connectCode) == "" && len(initialStatus.Pens) > 0 {
+	if o.foreground && !o.enrollOnly && !o.linkStdin && strings.TrimSpace(o.connectCode) == "" && len(initialStatus.Pens) > 0 {
 		return r.serveDaemonForeground(ctx, probe, hostsBase, o)
 	}
 	_ = probe.Close()
@@ -717,6 +744,10 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 	}
 	defer func() { req.AuthKey = "" }()
 
+	if h := strings.TrimSpace(o.hostname); h != "" {
+		req.Hostname = h
+	}
+
 	if hasPrimary {
 		req.NoConsole = true
 		r.ui.Note("primary console pen is already %s — connecting %s as shares-only", initialStatus.PrimaryPen, req.Zone)
@@ -729,7 +760,7 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 		req.ConsoleNote = strings.TrimSpace(o.note)
 	}
 
-	if !o.foreground && r.stopService != nil {
+	if !o.foreground && !sealed && r.stopService != nil {
 		r.stopService(hostsBase)
 	}
 
@@ -754,8 +785,38 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 		_ = d.Close()
 	}
 
+	// In --enroll-only or sealed --state-dir mode, handle re-enrollment cleanly
+	// if this pen zone was already initialized in hostsBase by replacing its
+	// stale local pen state before enrolling the fresh server key.
+	if o.enrollOnly || sealed {
+		for _, p := range curStatus.Pens {
+			if strings.EqualFold(p.Zone, req.Zone) {
+				if derr := d.DisconnectPen(ctx, p.Zone, false); derr != nil {
+					closeAll()
+					return errorf("could not replace existing server state for %s: %v", req.Zone, derr)
+				}
+				break
+			}
+		}
+	}
+
+	if o.enrollOnly {
+		sum, err := d.ConnectPen(ctx, req)
+		req.AuthKey = ""
+		if err != nil {
+			closeAll()
+			if errors.Is(err, hostd.ErrPenLockRequiredForConsole) {
+				return errorf("%s", errOptionAPenLockRequiredMsg)
+			}
+			return errorf("could not enroll server on %s: %v", req.Zone, err)
+		}
+		closeAll()
+		printEnrollOnlySummary(r.ui, sum, hostsBase, sealed, r.isVerbose())
+		return nil
+	}
+
 	// Mount existing primary console handler before Start when staying in foreground.
-	if o.foreground {
+	if o.foreground && !sealed {
 		if primaryFQDN := activePrimaryConsoleFQDN(curStatus); primaryFQDN != "" && r.newRemoteConsole != nil {
 			srv, cerr := r.newRemoteConsole(d, parseFn, primaryFQDN)
 			if cerr != nil {
@@ -784,7 +845,7 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 
 	if o.foreground {
 		printConnectSummary(r.ui, sum, r.isVerbose())
-		if sum.ConsoleEnabled && sum.ConsoleFQDN != "" && r.newRemoteConsole != nil {
+		if !sealed && sum.ConsoleEnabled && sum.ConsoleFQDN != "" && r.newRemoteConsole != nil {
 			if consoleSrv != nil {
 				_ = consoleSrv.Close()
 				consoleSrv = nil
@@ -797,7 +858,7 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 			consoleSrv = srv
 			d.SetConsoleHandler(srv.Handler())
 		}
-		return r.waitForegroundDaemon(ctx, hostsBase, d, consoleSrv)
+		return r.waitForegroundDaemon(ctx, hostsBase, d, consoleSrv, sealed)
 	}
 
 	closeAll()
@@ -834,9 +895,12 @@ func (r *connectRunner) runDaemonForeground(ctx context.Context, hostsBase strin
 }
 
 func (r *connectRunner) serveDaemonForeground(ctx context.Context, d connectDaemon, hostsBase string, o options) error {
-	if err := r.checkNoLiveHostd(hostsBase); err != nil {
-		_ = d.Close()
-		return err
+	sealed := strings.TrimSpace(o.stateDir) != ""
+	if !sealed {
+		if err := r.checkNoLiveHostd(hostsBase); err != nil {
+			_ = d.Close()
+			return err
+		}
 	}
 	var consoleSrv consoleServer
 	closeAll := func() {
@@ -849,14 +913,16 @@ func (r *connectRunner) serveDaemonForeground(ctx context.Context, d connectDaem
 
 	parseFn := r.parseConnectToken(o.controlCA, o.gateDomain)
 	st := d.Status()
-	if primaryFQDN := activePrimaryConsoleFQDN(st); primaryFQDN != "" && r.newRemoteConsole != nil {
-		srv, err := r.newRemoteConsole(d, parseFn, primaryFQDN)
-		if err != nil {
-			closeAll()
-			return errorf("could not initialize remote console handler: %v", err)
+	if !sealed {
+		if primaryFQDN := activePrimaryConsoleFQDN(st); primaryFQDN != "" && r.newRemoteConsole != nil {
+			srv, err := r.newRemoteConsole(d, parseFn, primaryFQDN)
+			if err != nil {
+				closeAll()
+				return errorf("could not initialize remote console handler: %v", err)
+			}
+			consoleSrv = srv
+			d.SetConsoleHandler(srv.Handler())
 		}
-		consoleSrv = srv
-		d.SetConsoleHandler(srv.Handler())
 	}
 
 	if err := d.Start(ctx); err != nil {
@@ -864,27 +930,42 @@ func (r *connectRunner) serveDaemonForeground(ctx context.Context, d connectDaem
 		return errorf("could not start host daemon: %v", err)
 	}
 	r.ui.Step("Hogman host daemon running (%d connected pen(s))", len(d.Status().Pens))
-	if primaryFQDN := activePrimaryConsoleFQDN(d.Status()); primaryFQDN != "" {
-		r.ui.Note("Remote machine console active at https://%s/", primaryFQDN)
-	}
-	return r.waitForegroundDaemon(ctx, hostsBase, d, consoleSrv)
-}
-
-func (r *connectRunner) waitForegroundDaemon(ctx context.Context, hostsBase string, d connectDaemon, consoleSrv consoleServer) error {
-	pidPath := ""
-	if strings.TrimSpace(hostsBase) != "" {
-		if err := os.MkdirAll(hostsBase, 0o700); err == nil {
-			pidPath = filepath.Join(hostsBase, "hostd.pid")
-			_ = fsutil.WritePIDFile(pidPath)
-			defer removeOwnPIDFile(pidPath)
+	if !sealed {
+		if primaryFQDN := activePrimaryConsoleFQDN(d.Status()); primaryFQDN != "" {
+			r.ui.Note("Remote machine console active at https://%s/", primaryFQDN)
 		}
 	}
+	return r.waitForegroundDaemon(ctx, hostsBase, d, consoleSrv, sealed)
+}
+
+type connectDaemonIPC interface {
+	StartIPC() error
+}
+
+func (r *connectRunner) waitForegroundDaemon(ctx context.Context, hostsBase string, d connectDaemon, consoleSrv consoleServer, sealed bool) error {
 	defer func() {
 		if consoleSrv != nil {
 			_ = consoleSrv.Close()
 		}
 		_ = d.Close()
 	}()
+
+	if !sealed {
+		if ipc, ok := d.(connectDaemonIPC); ok {
+			if err := ipc.StartIPC(); err != nil {
+				return errorf("could not start host daemon local IPC: %v", err)
+			}
+		}
+
+		pidPath := ""
+		if strings.TrimSpace(hostsBase) != "" {
+			if err := os.MkdirAll(hostsBase, 0o700); err == nil {
+				pidPath = filepath.Join(hostsBase, "hostd.pid")
+				_ = fsutil.WritePIDFile(pidPath)
+				defer removeOwnPIDFile(pidPath)
+			}
+		}
+	}
 
 	waitFn := r.waitSignal
 	if waitFn == nil {
@@ -895,6 +976,24 @@ func (r *connectRunner) waitForegroundDaemon(ctx context.Context, hostsBase stri
 	}
 	r.ui.Note("Shutting down host daemon…")
 	return nil
+}
+
+func printEnrollOnlySummary(u *ui.UI, sum *hostd.PenSummary, hostsBase string, sealed, verbose bool) {
+	if u == nil || sum == nil {
+		return
+	}
+	if sealed && hostsBase != "" {
+		u.Say("\n✓ Enrolled server on %s in %s.", sum.Zone, hostsBase)
+	} else {
+		u.Say("\n✓ Enrolled server on %s.", sum.Zone)
+	}
+	if sum.PenLocked {
+		printPrimaryConsoleApproval(u, sum, true, verbose)
+		return
+	}
+	if verbose && sum.NodePubKeyHex != "" {
+		u.Say("  Node key:           nodekey:%s", sum.NodePubKeyHex)
+	}
 }
 
 func activePrimaryConsoleFQDN(st hostd.DaemonStatus) string {

@@ -13,7 +13,6 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/nativehost"
 	"github.com/galderwood/hogman/core/join/internal/platform"
-	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 	"github.com/galderwood/hogman/core/join/internal/updater"
@@ -59,7 +58,7 @@ type statusOutputJSON struct {
 	Platform          string                `json:"platform"`
 	Pens              []statusPenJSON       `json:"pens"`
 	Servers           []statusServerPenJSON `json:"servers,omitempty"`
-	Shares            []share.ListItem      `json:"shares"`
+	Shares            []shareListJSONItem   `json:"shares"`
 	NativeHost        statusNativeHostJSON  `json:"native_host"`
 	SystemProxy       statusSystemProxyJSON `json:"system_proxy"`
 	CorruptPenConfigs []string              `json:"corrupt_pen_configs"`
@@ -107,13 +106,13 @@ func penDashboardURL(p nativehost.PenEntry, cfgByZone map[string]*state.AgentCon
 	return cfg.DashboardURL()
 }
 
-func collectServerPens(hostsDir string) []statusServerPenJSON {
+func collectServerPensAndShares(hostsDir string) ([]statusServerPenJSON, []shareListJSONItem) {
 	if strings.TrimSpace(hostsDir) == "" {
-		return nil
+		return nil, []shareListJSONItem{}
 	}
 	ls, pens, err := hostd.LoadAllLifecycle(hostsDir)
 	if err != nil || len(pens) == 0 {
-		return nil
+		return nil, []shareListJSONItem{}
 	}
 	primaryZone := ""
 	if ls != nil {
@@ -121,30 +120,53 @@ func collectServerPens(hostsDir string) []statusServerPenJSON {
 	}
 	pid, _ := platform.ReadLiveHogmanPID(filepath.Join(hostsDir, "hostd.pid"))
 	hostdUp := pid > 0
-	out := make([]statusServerPenJSON, 0, len(pens))
-	for _, p := range pens {
+	zones := make([]string, 0, len(pens))
+	for z := range pens {
+		zones = append(zones, z)
+	}
+	sort.Strings(zones)
+
+	outServers := make([]statusServerPenJSON, 0, len(zones))
+	outShares := make([]shareListJSONItem, 0)
+	for _, zoneKey := range zones {
+		p := pens[zoneKey]
 		if p == nil || strings.TrimSpace(p.Zone) == "" {
 			continue
 		}
 		z := strings.ToLower(strings.TrimSpace(p.Zone))
-		out = append(out, statusServerPenJSON{
+		var userShares []hostd.ShareSpec
+		for _, sh := range p.Shares {
+			if p.ConsoleFQDN != "" && strings.EqualFold(sh.FQDN, p.ConsoleFQDN) {
+				continue
+			}
+			userShares = append(userShares, sh)
+		}
+		sort.Slice(userShares, func(i, j int) bool { return userShares[i].FQDN < userShares[j].FQDN })
+		outServers = append(outServers, statusServerPenJSON{
 			Zone:           z,
 			Up:             hostdUp,
 			Primary:        primaryZone != "" && z == primaryZone,
 			ConsoleEnabled: p.ConsoleEnabled,
 			ConsoleFQDN:    p.ConsoleFQDN,
-			Shares:         len(p.Shares),
+			Shares:         len(userShares),
 		})
+		for _, sh := range userShares {
+			outShares = append(outShares, shareListJSONItem{
+				Name:    shareNameFromSpec(sh, z),
+				Zone:    z,
+				FQDN:    sh.FQDN,
+				URL:     "https://" + sh.FQDN,
+				Target:  sh.Target,
+				Note:    sh.Note,
+				Private: sh.Private,
+				Running: hostdUp,
+			})
+		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Zone < out[j].Zone })
-	return out
+	return outServers, outShares
 }
 
-func buildStatusOutput(base, sharesDir string) statusOutputJSON {
-	return buildStatusOutputWithHosts(base, sharesDir, state.HostsBase())
-}
-
-func buildStatusOutputWithHosts(base, sharesDir, hostsDir string) statusOutputJSON {
+func buildStatusOutput(base, hostsDir string) statusOutputJSON {
 	pens, configs := nativehost.CollectPens(base)
 	cfgByZone := configByZone(configs)
 	outPens := make([]statusPenJSON, 0, len(pens))
@@ -167,12 +189,13 @@ func buildStatusOutputWithHosts(base, sharesDir, hostsDir string) statusOutputJS
 	if bad == nil {
 		bad = []string{}
 	}
+	servers, shares := collectServerPensAndShares(hostsDir)
 	return statusOutputJSON{
 		Version:  version,
 		Platform: runtime.GOOS + "/" + runtime.GOARCH,
 		Pens:     outPens,
-		Servers:  collectServerPens(hostsDir),
-		Shares:   share.CollectListItems(state.AllSharesIn(sharesDir, "")),
+		Servers:  servers,
+		Shares:   shares,
 		NativeHost: statusNativeHostJSON{
 			Installed: hostErr == nil,
 			Active:    hostErr == nil && nativehost.ExtensionRecentlySeen(base, 7*24*time.Hour),
@@ -194,18 +217,15 @@ func statusCmd(o options, u *ui.UI) error {
 	base := state.ConfigBase()
 	hostsDir := state.HostsBase()
 	if o.jsonOut {
-		return u.WriteJSON(buildStatusOutputWithHosts(base, state.SharesBase(), hostsDir))
+		return u.WriteJSON(buildStatusOutput(base, hostsDir))
 	}
 	sp := u.Spin("Checking pen status")
 	pens, configs := nativehost.CollectPens(base)
-	servers := collectServerPens(hostsDir)
+	servers, _ := collectServerPensAndShares(hostsDir)
 	sys := platform.DetectSystemProxyState(configs)
 	sp.Stop()
 	if len(pens) == 0 && len(servers) == 0 {
 		u.Say("No pens installed on this computer.")
-		if shares := state.AllShares(""); len(shares) > 0 {
-			u.Say("  (%d local share(s) configured; run 'hogman share list' to see them)", len(shares))
-		}
 	} else {
 		if len(pens) > 0 {
 			cfgByZone := configByZone(configs)

@@ -3,7 +3,6 @@ package share
 import (
 	"fmt"
 	"net"
-	"net/url"
 	"sort"
 	"strconv"
 	"sync"
@@ -53,27 +52,6 @@ var commonWebPorts = []DiscoveredPort{
 	{Port: 32400, Label: "Plex Media Server", SuggestedName: "plex"},
 }
 
-// HogmanProxyPorts extracts local proxy ports used by installed pens so the
-// wizard never suggests sharing Hogman's own loopback proxy.
-func HogmanProxyPorts(pens []PenConn) map[int]bool {
-	out := make(map[int]bool, len(pens))
-	for _, p := range pens {
-		if p.Proxy == "" {
-			continue
-		}
-		u, err := url.Parse(p.Proxy)
-		if err != nil {
-			continue
-		}
-		if portStr := u.Port(); portStr != "" {
-			if n, err := strconv.Atoi(portStr); err == nil && n > 0 {
-				out[n] = true
-			}
-		}
-	}
-	return out
-}
-
 // DiscoverLocalPorts probes common local web-app ports on 127.0.0.1 and [::1]
 // in parallel without elevated privileges or external commands, closing
 // connections immediately without sending bytes.
@@ -117,11 +95,4 @@ func discoverPortsOn(hosts []string, candidates []DiscoveredPort, exclude map[in
 	wg.Wait()
 	sort.Slice(hit, func(i, j int) bool { return hit[i].Port < hit[j].Port })
 	return hit
-}
-
-func formatDiscoveredPort(p DiscoveredPort) string {
-	if p.Label != "" {
-		return fmt.Sprintf("Port %d (%s)", p.Port, p.Label)
-	}
-	return fmt.Sprintf("Port %d", p.Port)
 }

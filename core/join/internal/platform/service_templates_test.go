@@ -3,8 +3,6 @@ package platform
 import (
 	"strings"
 	"testing"
-
-	"github.com/galderwood/hogman/core/join/internal/state"
 )
 
 func TestSystemdQuoteAndSingleLine(t *testing.T) {
@@ -31,9 +29,8 @@ func TestRenderWindowsRunCommand(t *testing.T) {
 	if got := WindowsRunValueName("acme.pens.example.com"); got != "Hogman.acme.pens.example.com" {
 		t.Fatalf("WindowsRunValueName = %q", got)
 	}
-	sc := &state.ShareConfig{Name: "blog", Zone: "acme.pens.example.com"}
-	if got := WindowsShareRunValueName(sc); got != "Hogman.share.blog.acme.pens.example.com" {
-		t.Fatalf("WindowsShareRunValueName = %q", got)
+	if HostdWindowsRunValueName != "Hogman.hostd" {
+		t.Fatalf("HostdWindowsRunValueName = %q", HostdWindowsRunValueName)
 	}
 
 	got, err := RenderWindowsRunCommand(
@@ -50,11 +47,11 @@ func TestRenderWindowsRunCommand(t *testing.T) {
 	}
 
 	// Trailing backslash before closing quote must be doubled for CommandLineToArgvW.
-	gotTrail, err := RenderWindowsRunCommand(`C:\hogman\hogman.exe`, "share", `C:\shares\blog\`)
+	gotTrail, err := RenderWindowsRunCommand(`C:\hogman\hogman.exe`, "hostd", `C:\hogman-hosts\`)
 	if err != nil {
 		t.Fatalf("RenderWindowsRunCommand(trailing backslash): %v", err)
 	}
-	wantTrail := `"C:\hogman\hogman.exe" __start-detached share "C:\shares\blog\\"`
+	wantTrail := `"C:\hogman\hogman.exe" __start-detached hostd "C:\hogman-hosts\\"`
 	if gotTrail != wantTrail {
 		t.Fatalf("RenderWindowsRunCommand(trailing backslash) = %q, want %q", gotTrail, wantTrail)
 	}
@@ -63,6 +60,7 @@ func TestRenderWindowsRunCommand(t *testing.T) {
 		bin, kind, dir string
 	}{
 		{`C:\hogman.exe`, "evil", `C:\dir`},
+		{`C:\hogman.exe`, "share", `C:\dir`},
 		{`C:\hogman.exe`, "", `C:\dir`},
 		{"", "agent", `C:\dir`},
 		{`C:\hogman.exe`, "agent", ""},

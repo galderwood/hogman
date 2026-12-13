@@ -17,7 +17,6 @@ import (
 	"sync"
 
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
-	"github.com/galderwood/hogman/core/join/internal/link"
 )
 
 const (
@@ -191,45 +190,6 @@ func (c *ShareConfig) Showing() string {
 	return c.Target
 }
 
-func LoadShare(dir string) (*ShareConfig, error) {
-	b, err := os.ReadFile(filepath.Join(dir, "share.json"))
-	if err != nil {
-		return nil, err
-	}
-	var c ShareConfig
-	return &c, json.Unmarshal(b, &c)
-}
-
-func (c *ShareConfig) Save(dir string) error {
-	b, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return err
-	}
-	return fsutil.WriteFileAtomic(filepath.Join(dir, "share.json"), b, 0o600)
-}
-
-type ShareStatus struct {
-	State  string `json:"state"`
-	Detail string `json:"detail,omitempty"`
-	Error  string `json:"error,omitempty"`
-}
-
-func WriteShareStatus(dir, state, msg string) {
-	WriteShareStatusDetail(dir, state, "", msg)
-}
-
-func WriteShareStatusDetail(dir, state, detail, msg string) {
-	b, _ := json.Marshal(ShareStatus{State: state, Detail: detail, Error: msg})
-	_ = fsutil.WriteFileAtomic(filepath.Join(dir, "status.json"), b, 0o600)
-}
-
-func ReadShareStatus(dir string) ShareStatus {
-	var st ShareStatus
-	b, _ := os.ReadFile(filepath.Join(dir, "status.json"))
-	_ = json.Unmarshal(b, &st)
-	return st
-}
-
 // StateDir is where one pen's side-by-side agent keeps its identity and settings.
 func StateDir(zone string) string {
 	base, err := os.UserConfigDir()
@@ -241,25 +201,6 @@ func StateDir(zone string) string {
 }
 
 func ConfigBase() string { return filepath.Dir(StateDir("x")) }
-
-// SharesBase is kept apart from pen connections (StateDir) so leaving a pen and
-// sharing on it don't trip over each other.
-func SharesBase() string {
-	return filepath.Join(filepath.Dir(filepath.Dir(StateDir("x"))), "hogman-shares")
-}
-
-func ShareDir(zone, name string) string {
-	return filepath.Clean(filepath.Join(SharesBase(), zone, name))
-}
-
-// ShareACMEDir is the shared per-computer CertMagic ACME storage directory
-// reused by every share on this computer (ACME account registrations and
-// active share certificates). Individual FQDN certificates and private keys
-// are purged when a share is stopped, left, or rolled back so keys for
-// released names never linger on disk, while the ACME account stays reused.
-func ShareACMEDir() string {
-	return filepath.Join(SharesBase(), "acme")
-}
 
 func InstalledBinaryName(goos string) string {
 	if goos == "windows" {
@@ -425,32 +366,4 @@ func LoadInstalledPenConfigs(configBase string) []*AgentConfig {
 
 func CorruptPenConfigs(configBase string) []string {
 	return ScanInstalledPens(configBase).Corrupt
-}
-
-// AllSharesIn lists share directories under base, optionally filtered to one pen zone.
-func AllSharesIn(base, zone string) []string {
-	pattern := filepath.Join(base, "*", "*", "share.json")
-	if zone != "" {
-		clean, err := link.ValidatePenQuery(zone)
-		if err != nil {
-			return nil
-		}
-		pattern = filepath.Join(base, clean, "*", "share.json")
-	}
-	m, _ := filepath.Glob(pattern)
-	sort.Strings(m)
-	out := make([]string, 0, len(m))
-	for _, f := range m {
-		d := filepath.Dir(f)
-		// Skip transient staging directories (e.g. .pending-<hex> during --private-name claim).
-		if strings.HasPrefix(filepath.Base(d), ".") {
-			continue
-		}
-		out = append(out, d)
-	}
-	return out
-}
-
-func AllShares(zone string) []string {
-	return AllSharesIn(SharesBase(), zone)
 }

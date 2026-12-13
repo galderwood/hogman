@@ -88,7 +88,8 @@ func TestDesktopLockServiceRoundTripAndPenResolution(t *testing.T) {
 	a.StatusToken = tok
 	a.PenLock = mgr
 	a.PenLockMgr = mgr
-	a.Node = &tsnet.Server{}
+	a.Node = &tsnet.Server{Dir: t.TempDir(), ControlURL: "http://127.0.0.1:1", Logf: func(string, ...any) {}}
+	defer func() { _ = a.Node.Close() }()
 	a.Now = func() time.Time { return nowTime }
 	srv := httptest.NewServer(a)
 	defer srv.Close()
@@ -205,7 +206,7 @@ func TestPenLockLeaveGuardsAndReenrollWipeH6M5(t *testing.T) {
 		lr := &leaveRunner{
 			ui:         &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
 			configBase: func() string { return base },
-			sharesBase: func() string { return filepath.Join(base, "shares") },
+			hostsBase:  func() string { return filepath.Join(base, "hosts") },
 			leaveOne:   func(leaveTarget) error { called = true; return nil },
 		}
 		err = lr.removeConfirmedDeletedPen(zone)
@@ -315,7 +316,7 @@ func TestPenLockLeaveGuardsAndReenrollWipeH6M5(t *testing.T) {
 				IsTerminalFn: func() bool { return false },
 			},
 			configBase: func() string { return base },
-			sharesBase: func() string { return filepath.Join(base, "shares") },
+			hostsBase:  func() string { return filepath.Join(base, "hosts") },
 			leaveOne:   func(leaveTarget) error { t.Fatal("leaveOne must not run without confirmation"); return nil },
 		}
 		if risk := lr.defaultAssessLeaveRisk(cfg, ""); risk != leaveRiskActiveOwnerKey {
@@ -365,7 +366,7 @@ func TestPenLockLeaveGuardsAndReenrollWipeH6M5(t *testing.T) {
 		lr := &leaveRunner{
 			ui:         &ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}},
 			configBase: func() string { return base },
-			sharesBase: func() string { return filepath.Join(base, "shares") },
+			hostsBase:  func() string { return filepath.Join(base, "hosts") },
 			leaveOne:   func(leaveTarget) error { left = true; return nil },
 		}
 		if err := lr.removeConfirmedDeletedPen(zone); err != nil {
@@ -568,7 +569,8 @@ func TestDesktopLockServiceConnectCodeIPC(t *testing.T) {
 	a.StatusToken = tok
 	a.PenLock = mgr
 	a.PenLockMgr = mgr
-	a.Node = &tsnet.Server{}
+	a.Node = &tsnet.Server{Dir: t.TempDir(), ControlURL: "http://127.0.0.1:1", Logf: func(string, ...any) {}}
+	defer func() { _ = a.Node.Close() }()
 	a.Now = func() time.Time { return nowTime }
 	a.PeerIPByNodeKey = func(_ context.Context, np [penlock.PubKeySize]byte) (netip.Addr, error) {
 		if np == corePub {

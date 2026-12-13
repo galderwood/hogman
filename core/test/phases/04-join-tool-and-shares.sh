@@ -126,22 +126,34 @@ check "no network interface was added to the computer" no_tun
 direct_ok() { run dave-laptop curl -sf -m10 -o /dev/null https://example.com; }
 check "dave's ordinary internet is untouched" direct_ok
 
-# One command puts a folder on the pen, from a laptop that only joined side by side.
+# Connect this laptop as a server too, then share a folder on the pen.
+DAVE_LAPTOP_SRV_LINK="$(run dave-laptop curl -sf -m10 --cacert "$ROOT" --proxy "http://$PROXY" \
+  -H "Origin: https://home.$ZONE" -H 'Content-Type: application/json' \
+  -d '{"kind":"server"}' "https://home.$ZONE/api/devices" | jq -r '.join_link')"
+check "dave mints a server setup link from his portal" bash -c '[[ "$1" == https://*/join#s=* ]]' _ "$DAVE_LAPTOP_SRV_LINK"
+out="$(join_tool dave-laptop join --server --no-console --no-service --hostname dave-laptop-server "$DAVE_LAPTOP_SRV_LINK" 2>&1)"; rc=$?
+[ $rc = 0 ] || echo "$out" | sed 's/^/        | /'
+check "dave connects dave-laptop as a server (exit $rc)" test "$rc" = 0
+retry 30 run dave-laptop sh -c 'test -s "${XDG_CONFIG_HOME:-$HOME/.config}/hogman-hosts/hostd.addr"'
 run dave-laptop sh -c 'mkdir -p /tmp/notes && echo "notes from dave" > /tmp/notes/index.html'
-out="$(join_tool dave-laptop share notes /tmp/notes --note "Dave's test notes" --background 2>&1)"; rc=$?
+out="$(join_tool dave-laptop share notes /tmp/notes --note "Dave's test notes" 2>&1)"; rc=$?
 echo "$out" | sed 's/^/        | /'
-check "share puts a folder on the pen in one command (exit $rc)" grep -q "https://notes.$ZONE is up" <<<"$out"
+check "share puts a folder on the pen (exit $rc)" grep -q "https://notes.$ZONE is up" <<<"$out"
 notes_via() { match "notes from dave" via_pen "https://notes.$ZONE"; }
 check "dave's laptop loads https://notes.$ZONE" retry 20 notes_via
 check "bob loads it too (with Tailscale)" retry 30 fetch notes.$ZONE "notes from dave"
 check "the name is dave's" match 'notes.*dave' $H name list
 share_dir_note() { api bob-tools GET /api/directory | jq -e --arg n "notes.$ZONE" --arg desc "Dave's test notes" 'any(.[]; .name == $n and .member == "dave" and .note == $desc)'; }
 check "the directory shows the share's note" share_dir_note
-notes_listed() { match "notes.*running" join_tool dave-laptop share list; }
+notes_listed() {
+  match "notes" join_tool dave-laptop share list &&
+    join_tool dave-laptop share list --json | jq -e 'any(.[]; .name == "notes" and .running == true)' >/dev/null
+}
 check "share list shows it running" notes_listed
 only_proxy_tcp_listen() {
-  # With ts_omit_peerapiserver, hogman agent + share must ONLY listen on
-  # the agent's 127.0.0.1:<proxyPort> socket — zero wildcard or extra TCP listeners.
+  # With ts_omit_peerapiserver, hogman agent + hostd must ONLY listen on
+  # the agent's 127.0.0.1:<proxyPort> socket — zero wildcard or extra TCP listeners
+  # (hostd uses an owner-only Unix domain socket for local IPC).
   # Ignore Docker's built-in container DNS listener on 127.0.0.11 (0B00007F).
   local want_hex
   want_hex="$(printf '0100007F:%04X' "${PROXY##*:}")"
@@ -155,29 +167,34 @@ only_proxy_tcp_listen() {
     fi
   '
 }
-check "hogman agent and share only open 127.0.0.1:<proxy> TCP listener" only_proxy_tcp_listen
-DAVE_LAPTOP_IP="$(ip_of dave-laptop)"
-check "bob's laptop cannot reach dave's tsnet laptop over the mesh (443)" not port_open bob-tools "$DAVE_LAPTOP_IP" 443
-NOTES_IP="$(ip_of notes)"
-check "alice's server cannot reach dave's notes share on 443 (server isolation)" not port_open alice-tools "$NOTES_IP" 443
-notes_device() {
+check "hogman agent and hostd only open 127.0.0.1:<proxy> TCP listener" only_proxy_tcp_listen
+DAVE_LAPTOP_IP="$($H headscale nodes list --output json | jq -r '.[] | select((.given_name // .givenName // .name // "") == "dave-laptop") | (.ip_addresses // .ipAddresses // [])[] | select(contains(":") | not)' | tr -d '\r' | head -n1)"
+laptop_unreachable() { [ -n "$1" ] && ! port_open bob-tools "$1" 443; }
+check "bob's laptop cannot reach dave's tsnet laptop over the mesh (443)" laptop_unreachable "$DAVE_LAPTOP_IP"
+NOTES_IP="$(run bob-tools dig +short "notes.$ZONE" | tr -d '\r' | grep -E '^[0-9.]+$' | head -n1)"
+share_isolated() { [ -n "$1" ] && ! port_open alice-tools "$1" 443; }
+check "alice's server cannot reach dave's notes share on 443 (server isolation)" share_isolated "$NOTES_IP"
+dave_laptop_srv_device() {
   local out
   out="$($H device list)" || return 1
-  awk '$2 == "dave" && $4 == "notes" { found=1 } END { exit !found }' <<<"$out"
+  awk '$2 == "dave" && $3 == "server" && $4 == "dave-laptop-server" { found=1 } END { exit !found }' <<<"$out"
 }
-check "it is a server of dave's, called notes" notes_device
-out="$(join_tool dave-laptop share notes /tmp/notes 2>&1)"
-check "sharing the same name twice is refused while it runs" grep -q "already being shared" <<<"$out"
+check "it is served by dave's connected server device (dave-laptop-server)" dave_laptop_srv_device
+out="$(join_tool dave-laptop share notes /tmp/notes 2>&1)"; dup_rc=$?
+check "sharing the same name twice is refused while it runs (exit $dup_rc)" bash -c 'test "$1" != 0 && grep -qiE "already being shared|already exists" <<<"$2"' _ "$dup_rc" "$out"
 out="$(join_tool dave-laptop share stop notes 2>&1)"; rc=$?
 [ $rc = 0 ] || echo "$out" | sed 's/^/        | /'
 check "share stop takes it down (exit $rc)" grep -q "notes.$ZONE is down" <<<"$out"
 check "... and gives the name back" no_match notes $H name list
-check "... and removes its server" retry 10 not notes_device
 check "bob can't load it any more" retry 15 not fetch notes.$ZONE "notes from dave"
+out="$(join_tool dave-laptop leave --server "$ZONE" 2>&1)"; rc=$?
+[ $rc = 0 ] || echo "$out" | sed 's/^/        | /'
+check "leave --server disconnects dave-laptop's server connection (exit $rc)" test "$rc" = 0
+check "... and removes its server device" retry 10 not dave_laptop_srv_device
 
-# Server links only put something in the pen with share: joining a
-# whole computer with one is refused before the link is used, and the same
-# link then works with share.
+# Server links only connect a server with `join --server`: joining a
+# personal device with one is refused before the link is used, and the same
+# link then connects the server so `hogman share` can publish sites on it.
 dc up -d dave-server dave-server-tools
 retry 20 run dave-server test -s /etc/ssl/certs/ca-certificates.crt
 
@@ -217,26 +234,29 @@ check "... and says to use hogman join --server" grep -q "hogman join --server" 
 no_dave_server() { local out; out="$($H device list)" || return 1; [ -z "$(awk '$2 == "dave" && $4 == "dave-server"' <<<"$out")" ]; }
 check "... and adds no device" no_dave_server
 
-# A computer that isn't on the pen at all: one server link, one command.
+# Connect dave-server as a server with the same unspent server link, then share port 8080.
 docker exec -d "$(dc ps -q dave-server)" sh -c 'mkdir -p /tmp/www && echo "app from a server link" > /tmp/www/index.html && caddy file-server --listen 127.0.0.1:8080 --root /tmp/www >/tmp/fs.log 2>&1'
-out="$(join_tool dave-server share app 8080 "$SHARE_LINK" 2>&1)"; rc=$?
+out="$(join_tool dave-server join --server --no-console --no-service --hostname dave-server "$SHARE_LINK" 2>&1)"; rc=$?
 echo "$out" | sed 's/^/        | /'
-check "a server link plus one command shares a port (exit $rc)" grep -q "https://app.$ZONE is up" <<<"$out"
+check "a server link connects dave-server with hogman join --server (exit $rc)" test "$rc" = 0
+retry 30 run dave-server sh -c 'test -s "${XDG_CONFIG_HOME:-$HOME/.config}/hogman-hosts/hostd.addr"'
+out="$(join_tool dave-server share app 8080 2>&1)"; rc=$?
+echo "$out" | sed 's/^/        | /'
+check "hogman share publishes a local port on the connected server (exit $rc)" grep -q "https://app.$ZONE is up" <<<"$out"
 check "members load https://app.$ZONE" retry 30 fetch app.$ZONE "app from a server link"
 out="$(join_tool dave-server share stop app 2>&1)"; rc=$?
 check "and it stops cleanly (exit $rc)" grep -q "app.$ZONE is down" <<<"$out"
 
-# Opt-in private site name: random 12-char hostname in DNS/cert,
-# friendly --note stays inside the pen, discoverable via /api/directory both
-# through a local hogman proxy (no browser) and from a tag:server device, and
-# permanently retired on stop.
+# Opt-in private site name on the same connected server node: random 12-char
+# hostname in DNS/cert, friendly --note stays inside the pen, discoverable via
+# /api/directory both through a local hogman proxy (no browser) and from a
+# tag:server device, and permanently retired on stop.
 step "Private site names (--private-name) and headless /api/directory discovery"
-PRIV_LINK="$($H device key dave server | awk '/^link:/ {print $2}')"
-out="$(join_tool dave-server share --private-name 8080 "$PRIV_LINK" --note "Cooler 3 - North Bay" --background 2>&1)"; rc=$?
+out="$(join_tool dave-server share --private-name 8080 --note "Cooler 3 - North Bay" 2>&1)"; rc=$?
 echo "$out" | sed 's/^/        | /'
 PRIV_FQDN="$(grep -oE "https://[a-z][a-z0-9]{11}\.${ZONE}" <<<"$out" | head -n 1 | sed 's|^https://||')"
 PRIV_LABEL="${PRIV_FQDN%.$ZONE}"
-check "share --private-name brings up a random 12-char hostname (exit $rc, label=$PRIV_LABEL)" \
+check "share --private-name brings up a random 12-char hostname on the same server (exit $rc, label=$PRIV_LABEL)" \
   bash -c 'test "$1" = 0 && [[ "$2" =~ ^[a-z][a-z0-9]{11}$ ]]' _ "$rc" "$PRIV_LABEL"
 check "private-name output prints honest certificate-log notice" grep -q "only this random name appears in certificate logs" <<<"$out"
 DAVE_STATUS_PORT="$(join_tool dave-laptop status --json | jq -r --arg z "$ZONE" '.pens[] | select(.zone == $z) | .port')"
@@ -259,6 +279,6 @@ priv_listed() {
 }
 check "share list --json shows private=true and note" priv_listed
 out="$(join_tool dave-server share stop "$PRIV_LABEL" 2>&1)"; rc=$?
-check "share stop retires the private name (exit $rc)" grep -q "private name is retired" <<<"$out"
+check "share stop takes down the private-name share (exit $rc)" bash -c 'test "$1" = 0 && test -n "$3" && grep -q -- "$3 is down" <<<"$2"' _ "$rc" "$out" "$PRIV_FQDN"
 check "retired private label stays retired in registrar" match "${PRIV_LABEL}.*retired" $H name list
 

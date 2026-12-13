@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -1729,5 +1730,81 @@ func TestManagerMaxStateResponseBytesConfigurableCap(t *testing.T) {
 	})}
 	if _, err := f.mgr.SyncFromControl(ctx, overDefaultHC, "demo.example.net"); !errors.Is(err, ErrResponseTooLarge) {
 		t.Fatalf("SyncFromControl(clamped 2MiB cap) = %v, want ErrResponseTooLarge", err)
+	}
+}
+
+func TestManagerMergeLocalMemberDelegation(t *testing.T) {
+	t.Parallel()
+	f := newManagerFixture(t, false)
+	memberUID := mustUUIDv7(t)
+	_, memberPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberPub := memberPriv.Public().(ed25519.PublicKey)
+
+	// Valid delegation merges and persists to disk.
+	delRaw, err := penlock.SignMemberDelegation(f.ownerPriv, penlock.MemberDelegation{
+		Version:      penlock.SchemaVersion,
+		PenZone:      "demo.example.net",
+		TKAStateID:   f.stateID[:],
+		MemberID:     memberUID,
+		Handle:       "coowner",
+		MemberPubKey: memberPub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      f.genesis[:],
+		IssuedAt:     f.now,
+		ExpiresAt:    f.now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.mgr.MergeLocalMemberDelegation(delRaw); err != nil {
+		t.Fatalf("MergeLocalMemberDelegation(valid): %v", err)
+	}
+	snap := f.mgr.PinStateSnapshot()
+	if snap.MemberDelegations[hex.EncodeToString(memberPub)] != base64.StdEncoding.EncodeToString(delRaw) {
+		t.Fatalf("expected merged MemberDelegation in PinState")
+	}
+
+	// Older issued_at for the same member_pubkey MUST fail closed (rollback).
+	olderRaw, err := penlock.SignMemberDelegation(f.ownerPriv, penlock.MemberDelegation{
+		Version:      penlock.SchemaVersion,
+		PenZone:      "demo.example.net",
+		TKAStateID:   f.stateID[:],
+		MemberID:     memberUID,
+		Handle:       "coowner",
+		MemberPubKey: memberPub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      f.genesis[:],
+		IssuedAt:     f.now - 10,
+		ExpiresAt:    f.now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.mgr.MergeLocalMemberDelegation(olderRaw); err == nil {
+		t.Fatal("MergeLocalMemberDelegation MUST reject issued_at rollback")
+	}
+
+	// Forged signature MUST fail closed.
+	_, roguePriv, _ := ed25519.GenerateKey(rand.Reader)
+	forgedRaw, err := penlock.SignMemberDelegation(roguePriv, penlock.MemberDelegation{
+		Version:      penlock.SchemaVersion,
+		PenZone:      "demo.example.net",
+		TKAStateID:   f.stateID[:],
+		MemberID:     memberUID,
+		Handle:       "coowner",
+		MemberPubKey: memberPub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      f.genesis[:],
+		IssuedAt:     f.now + 10,
+		ExpiresAt:    f.now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.mgr.MergeLocalMemberDelegation(forgedRaw); err == nil {
+		t.Fatal("MergeLocalMemberDelegation MUST reject forged signer")
 	}
 }

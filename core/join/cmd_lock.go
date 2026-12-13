@@ -298,6 +298,7 @@ type LockRelinkPlan struct {
 	PenZone                    string
 	Handle                     string
 	MemberID                   string
+	UnattestedPrePenLock       bool
 	Servers                    []LockRelinkServer
 	Sites                      []LockRelinkSite
 	LostPersonalDevices        []string
@@ -329,6 +330,7 @@ type LockRelinkConfirmedSite struct {
 // pending Step 4 revocations.
 type LockRelinkOpts struct {
 	Confirmed                      bool
+	ConfirmedMemberUID             string
 	ConfirmedServers               []LockRelinkConfirmedServer
 	ConfirmedSites                 []LockRelinkConfirmedSite
 	ConfirmedRevocationTargetsHash string
@@ -1485,10 +1487,16 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 				return err
 			}
 		} else {
+			if plan.UnattestedPrePenLock && strings.TrimSpace(plan.MemberID) == "" {
+				return errorf("relink plan for pre-Pen-Lock member %q is missing member_id", handle)
+			}
 			r.ui.Say("Pen Lock I-111 member re-link plan (%s):", orDash(plan.PenZone))
 			r.ui.Say("  Handle:           %s", orDash(plan.Handle))
 			if plan.MemberID != "" {
 				r.ui.Say("  Member ID:        %s", plan.MemberID)
+			}
+			if plan.UnattestedPrePenLock {
+				r.ui.Say("  Note: %s (%s) has no existing Pen Lock attestation yet (pre-Pen-Lock member).", orDash(plan.Handle), plan.MemberID)
 			}
 			r.ui.Say("  Old member keys:  %d", plan.OldMemberPubKeys)
 			if plan.RevocationTargetsHash != "" {
@@ -1581,6 +1589,10 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 					}
 					prompt := fmt.Sprintf("Proceed with I-111 re-link for %q (delete/revoke lost personal devices, revoke %d old member key(s), mint new token)?",
 						handle, plan.OldMemberPubKeys)
+					if plan.UnattestedPrePenLock {
+						prompt = fmt.Sprintf("Proceed with pre-Pen-Lock re-link for %q (member_id: %s, mint new token)?",
+							handle, plan.MemberID)
+					}
 					if !r.ui.Confirm(prompt) {
 						return errorf("aborted: re-link cancelled")
 					}
@@ -1604,6 +1616,7 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 			}
 			res, err = r.svc.Relink(ctx, qPen, handle, LockRelinkOpts{
 				Confirmed:                      true,
+				ConfirmedMemberUID:             plan.MemberID,
 				ConfirmedServers:               confirmedServers,
 				ConfirmedSites:                 confirmedSites,
 				ConfirmedRevocationTargetsHash: plan.RevocationTargetsHash,

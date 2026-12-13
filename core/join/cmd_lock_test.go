@@ -1818,6 +1818,134 @@ func TestLockUnshareSiteAndRelinkEmptyLostLabel(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("relink pre-Pen-Lock member prints notice and member_uid, refuses --yes bypass, and forwards ConfirmedMemberUID", func(t *testing.T) {
+		t.Parallel()
+		seedToken, _, _ := makeTestPenLockTokens(t)
+		const preLockUID = "0195a000-0000-7000-8000-000000000099"
+		preLockPlan := &LockRelinkPlan{
+			PenZone:               zone,
+			Handle:                "coowner",
+			MemberID:              preLockUID,
+			UnattestedPrePenLock:  true,
+			OldMemberPubKeys:      0,
+			RevocationTargetsHash: "hash-pre-penlock",
+		}
+
+		// 1. Non-TTY with --yes alone MUST still fail closed without calling Relink!
+		{
+			var out, errOut bytes.Buffer
+			svc := &fakeLockService{
+				planRelinkFn: func(context.Context, string, string) (*LockRelinkPlan, error) { return preLockPlan, nil },
+				relinkFn: func(context.Context, string, string, LockRelinkOpts) (*LockRelinkResult, error) {
+					t.Fatal("--yes alone MUST NOT bypass confirmation for pre-Pen-Lock member")
+					return nil, nil
+				},
+			}
+			uNoTTY := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+			if rc := runCLI([]string{"lock", "relink", "coowner", "--yes"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc}); rc != 1 || !strings.Contains(errOut.String(), "--confirm-relink") {
+				t.Fatalf("non-TTY --yes alone on pre-Pen-Lock member: rc=%d err=%q", rc, errOut.String())
+			}
+			for _, want := range []string{
+				"Member ID:        " + preLockUID,
+				"Note: coowner (" + preLockUID + ") has no existing Pen Lock attestation yet (pre-Pen-Lock member).",
+			} {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("pre-Pen-Lock plan output missing %q:\n%s", want, out.String())
+				}
+			}
+		}
+
+		// 2. Non-TTY with --confirm-relink succeeds and forwards ConfirmedMemberUID.
+		{
+			var out, errOut bytes.Buffer
+			var gotOpts LockRelinkOpts
+			svc := &fakeLockService{
+				planRelinkFn: func(context.Context, string, string) (*LockRelinkPlan, error) { return preLockPlan, nil },
+				relinkFn: func(_ context.Context, _, handle string, opts LockRelinkOpts) (*LockRelinkResult, error) {
+					gotOpts = opts
+					return &LockRelinkResult{
+						PenZone:           zone,
+						Handle:            handle,
+						MemberID:          preLockUID,
+						OwnerOverride:     false,
+						RevokedOldPubKeys: 0,
+						Token:             seedToken,
+					}, nil
+				},
+			}
+			uNoTTY := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+			if rc := runCLI([]string{"lock", "relink", "coowner", "--confirm-relink"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc}); rc != 0 {
+				t.Fatalf("non-TTY --confirm-relink pre-Pen-Lock member: rc=%d err=%q", rc, errOut.String())
+			}
+			if !gotOpts.Confirmed || gotOpts.ConfirmedMemberUID != preLockUID || gotOpts.ConfirmedRevocationTargetsHash != preLockPlan.RevocationTargetsHash {
+				t.Fatalf("relink opts = %+v, want Confirmed=true ConfirmedMemberUID=%q", gotOpts, preLockUID)
+			}
+			for _, want := range []string{
+				"Member ID:        " + preLockUID,
+				"Note: coowner (" + preLockUID + ") has no existing Pen Lock attestation yet (pre-Pen-Lock member).",
+				seedToken,
+			} {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("pre-Pen-Lock relink output missing %q:\n%s", want, out.String())
+				}
+			}
+		}
+
+		// 3. Interactive TTY displays note + member_id in prompt and forwards ConfirmedMemberUID.
+		{
+			var out, errOut bytes.Buffer
+			var gotOpts LockRelinkOpts
+			var gotPrompt string
+			svc := &fakeLockService{
+				planRelinkFn: func(context.Context, string, string) (*LockRelinkPlan, error) { return preLockPlan, nil },
+				relinkFn: func(_ context.Context, _, handle string, opts LockRelinkOpts) (*LockRelinkResult, error) {
+					gotOpts = opts
+					return &LockRelinkResult{
+						PenZone:           zone,
+						Handle:            handle,
+						MemberID:          preLockUID,
+						OwnerOverride:     false,
+						RevokedOldPubKeys: 0,
+						Token:             seedToken,
+					}, nil
+				},
+			}
+			uTTY := &ui.UI{
+				Out:          &out,
+				Err:          &errOut,
+				IsTerminalFn: func() bool { return true },
+				ConfirmFn: func(p string) bool {
+					gotPrompt = p
+					return true
+				},
+			}
+			if rc := runCLI([]string{"lock", "relink", "coowner"}, cliHandlers{ui: uTTY, out: &out, errOut: &errOut, lock: svc}); rc != 0 {
+				t.Fatalf("interactive pre-Pen-Lock relink: rc=%d err=%q", rc, errOut.String())
+			}
+			if !strings.Contains(gotPrompt, preLockUID) || !gotOpts.Confirmed || gotOpts.ConfirmedMemberUID != preLockUID {
+				t.Fatalf("interactive prompt=%q opts=%+v, want prompt with %q and ConfirmedMemberUID=%q", gotPrompt, gotOpts, preLockUID, preLockUID)
+			}
+		}
+
+		// 4. Plan missing MemberID when UnattestedPrePenLock=true fails closed before calling Relink.
+		{
+			var out, errOut bytes.Buffer
+			svc := &fakeLockService{
+				planRelinkFn: func(context.Context, string, string) (*LockRelinkPlan, error) {
+					return &LockRelinkPlan{PenZone: zone, Handle: "coowner", UnattestedPrePenLock: true}, nil
+				},
+				relinkFn: func(context.Context, string, string, LockRelinkOpts) (*LockRelinkResult, error) {
+					t.Fatal("Relink MUST NOT be called when pre-Pen-Lock plan lacks MemberID")
+					return nil, nil
+				},
+			}
+			uNoTTY := &ui.UI{Out: &out, Err: &errOut, IsTerminalFn: func() bool { return false }}
+			if rc := runCLI([]string{"lock", "relink", "coowner", "--confirm-relink"}, cliHandlers{ui: uNoTTY, out: &out, errOut: &errOut, lock: svc}); rc != 1 || !strings.Contains(errOut.String(), "missing member_id") {
+				t.Fatalf("missing member_id on pre-Pen-Lock plan: rc=%d err=%q", rc, errOut.String())
+			}
+		}
+	})
 }
 
 func TestLockConnectCode(t *testing.T) {

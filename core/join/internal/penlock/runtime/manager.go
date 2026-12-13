@@ -1519,6 +1519,56 @@ func (m *Manager) MergeLocalDeviceAttestation(raw []byte) error {
 	return nil
 }
 
+// MergeLocalMemberDelegation verifies and atomically merges a locally signed
+// MemberDelegation into PinState (rejecting issued_at rollback) so subsequent
+// local commands immediately observe the member without waiting for control sync.
+func (m *Manager) MergeLocalMemberDelegation(raw []byte) error {
+	if m == nil {
+		return verify.ErrAuthorityNotReady
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pinViolationErr != nil {
+		return m.pinViolationErr
+	}
+	if m.state == nil || !m.state.Enabled {
+		return verify.ErrAuthorityNotReady
+	}
+	snap, err := m.state.ToAuthoritySnapshot()
+	if err != nil {
+		return err
+	}
+	nowUnix := m.nowUnix()
+	del, err := verify.VerifyMemberDelegation(snap, m.rev, raw, nowUnix, m.state.OwnerWatermarkUnix)
+	if err != nil {
+		return err
+	}
+	nextState := m.state.Clone()
+	nextState.ensureMaps()
+	keyHex := hex.EncodeToString(del.MemberPubKey)
+	canonB64 := base64.StdEncoding.EncodeToString(raw)
+	if existingB64, exists := nextState.MemberDelegations[keyHex]; exists && existingB64 != canonB64 {
+		if existingRaw, decErr := base64.StdEncoding.DecodeString(existingB64); decErr == nil {
+			if existingDel, cborErr := penlock.DecodeMemberDelegation(existingRaw); cborErr == nil {
+				if del.IssuedAt < existingDel.IssuedAt {
+					return fmt.Errorf("penlock/runtime: member delegation issued_at rollback (%d < %d)", del.IssuedAt, existingDel.IssuedAt)
+				}
+			}
+		}
+	}
+	nextState.MemberDelegations[keyHex] = canonB64
+	nextState.OwnerWatermarkUnix = verify.AdvanceOwnerWatermark(nextState.OwnerWatermarkUnix, del.IssuedAt, nowUnix, true)
+	if nowUnix > nextState.LastSyncedUnix {
+		nextState.LastSyncedUnix = nowUnix
+	}
+	if err := m.savePinStateLocked(nextState); err != nil {
+		return fmt.Errorf("penlock/runtime: persist local member delegation: %w", err)
+	}
+	m.state = nextState
+	m.stateGen.Add(1)
+	return nil
+}
+
 func hardenedHTTPClient(hc *http.Client) *http.Client {
 	var cp http.Client
 	if hc != nil {

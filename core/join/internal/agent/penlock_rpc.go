@@ -1047,6 +1047,7 @@ type PenLockRelinkPlanDTO struct {
 	PenZone                    string                   `json:"pen_zone"`
 	Handle                     string                   `json:"handle"`
 	MemberID                   string                   `json:"member_id"`
+	UnattestedPrePenLock       bool                     `json:"unattested_pre_penlock,omitempty"`
 	Servers                    []PenLockRelinkServerDTO `json:"servers,omitempty"`
 	Sites                      []PenLockRelinkSiteDTO   `json:"sites,omitempty"`
 	LostPersonalDevices        []string                 `json:"lost_personal_devices,omitempty"`
@@ -1071,6 +1072,7 @@ type PenLockRelinkConfirmedSite struct {
 type PenLockRelinkReq struct {
 	Handle                         string                         `json:"handle"`
 	Confirmed                      bool                           `json:"confirmed,omitempty"`
+	ConfirmedMemberUID             string                         `json:"confirmed_member_uid,omitempty"`
 	ConfirmedServers               []PenLockRelinkConfirmedServer `json:"confirmed_servers,omitempty"`
 	ConfirmedSites                 []PenLockRelinkConfirmedSite   `json:"confirmed_sites,omitempty"`
 	ConfirmedRevocationTargetsHash string                         `json:"confirmed_revocation_targets_hash,omitempty"`
@@ -2795,6 +2797,7 @@ type adminMemberRecord struct {
 	UID    string `json:"uid"`
 	Handle string `json:"handle"`
 	Role   string `json:"role"`
+	Status string `json:"status,omitempty"`
 }
 
 func parseNodeKeyCandidate(raw string) (key.NodePublic, [penlock.PubKeySize]byte, bool) {
@@ -4222,12 +4225,22 @@ func (a *Agent) appendAndDistributeRevocationWithClients(
 	return seq, attempted, succeeded, controlSynced, nil
 }
 
+var errMemberNotInLocalPin = errors.New("not found in locally verified Pen Lock state")
+
 // findMemberUIDAndRole resolves handle strictly from verified local PinState
 // artifacts (never blindly trusting untrusted /api/admin/members, H5), scanning
 // all entries deterministically and preferring KindPersonal attestations for role.
+// Kick, demote, and all non-relink callers MUST use this strictly local helper.
 func (a *Agent) findMemberUIDAndRole(handle string) (uid, role string, err error) {
-	handle = strings.ToLower(strings.TrimSpace(handle))
 	pin := a.PenLockMgr.PinStateSnapshot()
+	return findMemberUIDAndRoleInPin(&pin, handle)
+}
+
+func findMemberUIDAndRoleInPin(pin *penlockrt.PinState, handle string) (uid, role string, err error) {
+	handle = strings.ToLower(strings.TrimSpace(handle))
+	if pin == nil {
+		return "", "", fmt.Errorf("member %q %w (sync state first)", handle, errMemberNotInLocalPin)
+	}
 	keys := make([]string, 0, len(pin.DeviceAttestations))
 	for k := range pin.DeviceAttestations {
 		keys = append(keys, k)
@@ -4271,13 +4284,88 @@ func (a *Agent) findMemberUIDAndRole(handle string) (uid, role string, err error
 			return "", "", fmt.Errorf("conflicting verified member_ids for handle %q in local cache", handle)
 		}
 	}
+	if uid == "" {
+		return "", "", fmt.Errorf("member %q %w (sync state first)", handle, errMemberNotInLocalPin)
+	}
 	if penlock.ValidateUUIDv7(uid) != nil {
-		return "", "", fmt.Errorf("member %q not found in locally verified Pen Lock state (sync state first)", handle)
+		return "", "", fmt.Errorf("member %q has invalid verified member_id in local Pen Lock state", handle)
 	}
 	if role == "" {
 		role = penlock.RoleMember
 	}
 	return uid, role, nil
+}
+
+// resolveRelinkMemberIdentity resolves a relink target's (uid, role) preferring
+// strictly verified local PinState artifacts. ONLY when the handle is absent
+// from local Pen Lock state (pre-Pen-Lock member with zero attestations yet),
+// it falls back fail-closed to GET /api/admin/members with strict active-status,
+// UUIDv7, permanent-revocation, self-target, and H5 cross-handle UID collision
+// guards. Kick, demote, and all non-relink paths MUST NOT call this helper.
+func (a *Agent) resolveRelinkMemberIdentity(
+	ctx context.Context,
+	pin *penlockrt.PinState,
+	rev verify.RevocationState,
+	hc *http.Client,
+	selfUID, selfHandle, handle string,
+) (uid, role string, unattested bool, status int, err error) {
+	handle = strings.ToLower(strings.TrimSpace(handle))
+	uid, role, err = findMemberUIDAndRoleInPin(pin, handle)
+	if err == nil {
+		return uid, role, false, http.StatusOK, nil
+	}
+	if !errors.Is(err, errMemberNotInLocalPin) {
+		return "", "", false, http.StatusConflict, err
+	}
+	if hc == nil {
+		return "", "", false, http.StatusServiceUnavailable, fmt.Errorf("member %q not found in locally verified Pen Lock state and mesh HTTP client is unavailable", handle)
+	}
+	var members []adminMemberRecord
+	if _, herr := penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodGet, "/admin/members", nil, &members); herr != nil {
+		return "", "", false, http.StatusBadGateway, fmt.Errorf("fetch /api/admin/members: %v", herr)
+	}
+	var matched *adminMemberRecord
+	for i := range members {
+		if strings.EqualFold(strings.TrimSpace(members[i].Handle), handle) {
+			if matched != nil {
+				return "", "", false, http.StatusBadGateway, fmt.Errorf("ambiguous member %q in /api/admin/members", handle)
+			}
+			m := members[i]
+			matched = &m
+		}
+	}
+	if matched == nil {
+		return "", "", false, http.StatusNotFound, fmt.Errorf("member %q not found in locally verified Pen Lock state or active pen roster", handle)
+	}
+	memberStatus := strings.ToLower(strings.TrimSpace(matched.Status))
+	if memberStatus != "active" {
+		return "", "", false, http.StatusConflict, fmt.Errorf("cannot relink member %q with status %q", handle, strings.TrimSpace(matched.Status))
+	}
+	uid = strings.TrimSpace(matched.UID)
+	if uerr := penlock.ValidateUUIDv7(uid); uerr != nil {
+		return "", "", false, http.StatusBadGateway, fmt.Errorf("control returned invalid member_uid for %q: %w", handle, uerr)
+	}
+	if rev.IsMemberPermanentlyRevoked(uid) {
+		return "", "", false, http.StatusConflict, errors.New("cannot relink a permanently revoked member")
+	}
+	if (selfUID != "" && uid == selfUID) || (selfHandle != "" && strings.EqualFold(handle, selfHandle)) {
+		return "", "", false, http.StatusForbidden, errors.New("cannot relink your own active Owner member from this device")
+	}
+	// H5 cross-handle UID collision guard: ensure NO DeviceAttestation or
+	// MemberDelegation in local PinState already binds uid to any other handle
+	// or binds handle to any other uid.
+	known, cerr := crossCheckMemberIdentityAgainstLocalPin(pin, uid, handle)
+	if cerr != nil {
+		return "", "", false, http.StatusConflict, cerr
+	}
+	if known {
+		return "", "", false, http.StatusConflict, fmt.Errorf("control-reported member_uid %s for %q collides with locally verified Pen Lock state", uid, handle)
+	}
+	role = strings.ToLower(strings.TrimSpace(matched.Role))
+	if role == "" {
+		role = penlock.RoleMember
+	}
+	return uid, role, true, http.StatusOK, nil
 }
 
 const revocationEntryChunkSize = 128
@@ -5771,13 +5859,14 @@ func (a *Agent) rpcPenLockPlanRelink(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
+	hc, _ := a.meshHTTPClient()
 	var statusFn func(context.Context) (*ipnstate.Status, error)
 	if node := a.currentNode(); node != nil {
 		if localC, lerr := node.LocalClient(); lerr == nil {
 			statusFn = localC.Status
 		}
 	}
-	planDTO, status, err := a.executePlanPenLockRelink(ctx, statusFn, req.Handle)
+	planDTO, status, err := a.executePlanPenLockRelink(ctx, statusFn, hc, req.Handle)
 	if err != nil {
 		writePenLockRPCError(w, status, err.Error())
 		return
@@ -5788,6 +5877,7 @@ func (a *Agent) rpcPenLockPlanRelink(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) executePlanPenLockRelink(
 	ctx context.Context,
 	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
 	rawHandle string,
 ) (*PenLockRelinkPlanDTO, int, error) {
 	handle := strings.ToLower(strings.TrimSpace(rawHandle))
@@ -5810,10 +5900,6 @@ func (a *Agent) executePlanPenLockRelink(
 	if hasLocalOrActiveRevLogGap(snap, rev, localKeyID) {
 		return nil, http.StatusServiceUnavailable, errors.New("revocation log has an unresolved gap; sync with pen peers before relinking")
 	}
-	memberUID, _, err := a.findMemberUIDAndRole(handle)
-	if err != nil {
-		return nil, http.StatusNotFound, err
-	}
 
 	var selfRaw32 [penlock.PubKeySize]byte
 	if statusFn != nil {
@@ -5823,6 +5909,10 @@ func (a *Agent) executePlanPenLockRelink(
 	}
 	// M1: Never allow an Owner device to relink its own member.
 	selfUID, selfHandle := a.resolveLocalSelfMemberIdentity(ctx, pin, statusFn)
+	memberUID, _, unattested, status, err := a.resolveRelinkMemberIdentity(ctx, pin, rev, hc, selfUID, selfHandle, handle)
+	if err != nil {
+		return nil, status, err
+	}
 	if (selfUID != "" && memberUID == selfUID) || (selfHandle != "" && strings.EqualFold(handle, selfHandle)) {
 		return nil, http.StatusForbidden, errors.New("cannot relink your own active Owner member from this device")
 	}
@@ -5897,6 +5987,7 @@ func (a *Agent) executePlanPenLockRelink(
 		PenZone:               a.Cfg.Zone,
 		Handle:                handle,
 		MemberID:              memberUID,
+		UnattestedPrePenLock:  unattested,
 		Servers:               servers,
 		Sites:                 sites,
 		LostPersonalDevices:   planData.lostPersonalDevices,
@@ -6059,10 +6150,6 @@ func (a *Agent) executePenLockRelinkWithDeps(
 	if _, active := snap.ActiveKeyIDs[localKeyID]; !active || snap.PermanentlyRemovedKeyIDs[localKeyID] {
 		return nil, http.StatusForbidden, errors.New("this device is not an active Owner signing key")
 	}
-	memberUID, _, err := a.findMemberUIDAndRole(handle)
-	if err != nil {
-		return nil, http.StatusNotFound, err
-	}
 
 	var selfRaw32 [penlock.PubKeySize]byte
 	if statusFn != nil {
@@ -6076,6 +6163,10 @@ func (a *Agent) executePenLockRelinkWithDeps(
 	// Check local PinState strictly (never trusting untrusted /api/me); Step 1 &
 	// Step 2 also enforce selfRaw32 guards even if self lacks a local attestation.
 	selfUID, selfHandle := a.resolveLocalSelfMemberIdentity(ctx, pin, statusFn)
+	memberUID, _, unattested, status, err := a.resolveRelinkMemberIdentity(ctx, pin, rev, hc, selfUID, selfHandle, handle)
+	if err != nil {
+		return nil, status, err
+	}
 	if (selfUID != "" && memberUID == selfUID) || (selfHandle != "" && strings.EqualFold(handle, selfHandle)) {
 		return nil, http.StatusForbidden, errors.New("cannot relink your own active Owner member from this device")
 	}
@@ -6143,6 +6234,19 @@ func (a *Agent) executePenLockRelinkWithDeps(
 		// canonical RevocationTargetsHash displayed in plan-relink.
 		if !req.Confirmed {
 			return nil, http.StatusBadRequest, errors.New("explicit confirmation required")
+		}
+		gotMemberUID := strings.ToLower(strings.TrimSpace(req.ConfirmedMemberUID))
+		if unattested {
+			if gotMemberUID == "" {
+				return nil, http.StatusBadRequest, errors.New("confirmed_member_uid is required to relink an unattested pre-Pen-Lock member")
+			}
+			if len(gotMemberUID) != len(memberUID) || subtle.ConstantTimeCompare([]byte(gotMemberUID), []byte(memberUID)) != 1 {
+				return nil, http.StatusConflict, errors.New("member_uid changed since plan; re-plan and confirm")
+			}
+		} else if gotMemberUID != "" {
+			if len(gotMemberUID) != len(memberUID) || subtle.ConstantTimeCompare([]byte(gotMemberUID), []byte(memberUID)) != 1 {
+				return nil, http.StatusConflict, errors.New("member_uid changed since plan; re-plan and confirm")
+			}
 		}
 		if hc == nil {
 			return nil, http.StatusInternalServerError, errors.New("mesh HTTP client unavailable")
@@ -6377,6 +6481,7 @@ func (a *Agent) executePenLockRelinkWithDeps(
 		_ = penlockrt.PushStateToControl(ctx, hc, a.Cfg.Zone, penlockrt.StateUploadPayload{
 			MemberDelegations: []string{base64.StdEncoding.EncodeToString(delRaw)},
 		})
+		_ = a.PenLockMgr.MergeLocalMemberDelegation(delRaw)
 
 		var genesis32 [penlock.HashSize]byte
 		gb, _ := hex.DecodeString(pin.GenesisAUMHash)

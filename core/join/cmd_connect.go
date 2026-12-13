@@ -411,20 +411,34 @@ func waitForShutdownSignal(ctx context.Context) error {
 
 func newConnectCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "connect",
+		Use:   "connect [setup-code]",
 		Short: "Connect this machine to a Hogman pen as a multiplexed host daemon",
 		Long: "Enroll this computer onto a Hogman pen as a single multiplexed tag:server host\n" +
 			"daemon hosting apps, folders, and (on Pen Lock-enabled primary pens) an in-process\n" +
 			"remote management console.\n\n" +
-			"Never pass setup codes as command arguments — run 'hogman connect' interactively\n" +
-			"(hidden terminal prompt) or pipe the code via '--link-stdin'.\n\n" +
+			"Pass a one-time machine setup code as an argument ('hogman connect <setup-code>'),\n" +
+			"run 'hogman connect' interactively (hidden terminal prompt), or pipe the code via\n" +
+			"'--link-stdin'. Seed-bearing personal invite tokens are always refused.\n\n" +
 			"Connecting a second pen defaults to shares-only without overwriting the primary\n" +
 			"console pen. Promote another Pen Lock-enabled pen locally with --set-primary-pen.",
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) > 0 {
-				return usageErrorf("refusing positional arguments on 'hogman connect' (never pass setup codes in argv — process lists and shell history expose command arguments).\n" +
-					"  Run 'hogman connect' interactively (input hidden) or pipe the code via 'hogman connect --link-stdin'.")
+			for _, a := range args {
+				if err := RejectSeedBearingArgv(a); err != nil {
+					return err
+				}
+			}
+			if len(args) > 1 {
+				return usageErrorf("too many arguments on 'hogman connect' (expected at most one setup code)")
+			}
+			if len(args) == 1 {
+				if o.linkStdin {
+					return usageErrorf("cannot combine a positional setup code with --link-stdin")
+				}
+				if strings.TrimSpace(o.setPrimaryPen) != "" || strings.TrimSpace(o.disconnectPen) != "" {
+					return usageErrorf("cannot pass a setup code with --set-primary-pen or --disconnect")
+				}
+				o.connectCode = args[0]
 			}
 			return h.connect(cmdContext(cmd), *o)
 		},
@@ -448,11 +462,14 @@ func (r *connectRunner) run(ctx context.Context, o options) error {
 	if setPrimary != "" && disconnect != "" {
 		return usageErrorf("cannot combine --set-primary-pen and --disconnect")
 	}
-	if setPrimary != "" && (o.linkStdin || o.noConsole || o.foreground) {
-		return usageErrorf("--set-primary-pen cannot be combined with --link-stdin, --no-console, or --foreground")
+	if setPrimary != "" && (o.linkStdin || o.noConsole || o.foreground || strings.TrimSpace(o.connectCode) != "") {
+		return usageErrorf("--set-primary-pen cannot be combined with a setup code, --link-stdin, --no-console, or --foreground")
 	}
-	if disconnect != "" && (o.linkStdin || o.noConsole || o.foreground) {
-		return usageErrorf("--disconnect cannot be combined with --link-stdin, --no-console, or --foreground")
+	if disconnect != "" && (o.linkStdin || o.noConsole || o.foreground || strings.TrimSpace(o.connectCode) != "") {
+		return usageErrorf("--disconnect cannot be combined with a setup code, --link-stdin, --no-console, or --foreground")
+	}
+	if strings.TrimSpace(o.connectCode) != "" && o.linkStdin {
+		return usageErrorf("cannot combine a positional setup code with --link-stdin")
 	}
 
 	hostsBase := r.hostsBase()
@@ -470,7 +487,7 @@ func (r *connectRunner) readSetupCode(fromStdin bool) (string, error) {
 		return r.ui.ReadSecretJoinToken(true, nil)
 	}
 	if !r.ui.IsTerminal() {
-		return "", usageErrorf("machine setup code required: run 'hogman connect' on a terminal (input hidden) or pipe the code via 'hogman connect --link-stdin'")
+		return "", usageErrorf("machine setup code required: pass 'hogman connect <setup-code>', run 'hogman connect' on a terminal (input hidden), or pipe the code via 'hogman connect --link-stdin'")
 	}
 	raw, err := r.ui.AskSecret("  Paste your machine setup code or link (input hidden): ")
 	if err != nil {
@@ -672,14 +689,25 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 	}
 	initialStatus := probe.Status()
 
-	if o.foreground && !o.linkStdin && len(initialStatus.Pens) > 0 {
+	if o.foreground && !o.linkStdin && strings.TrimSpace(o.connectCode) == "" && len(initialStatus.Pens) > 0 {
 		return r.serveDaemonForeground(ctx, probe, hostsBase, o)
 	}
 	_ = probe.Close()
 
-	raw, err := r.readSetupCode(o.linkStdin)
-	if err != nil {
-		return err
+	var raw string
+	if strings.TrimSpace(o.connectCode) != "" {
+		if err := RejectSeedBearingArgv(o.connectCode); err != nil {
+			o.connectCode = ""
+			return err
+		}
+		raw = o.connectCode
+		o.connectCode = ""
+	} else {
+		var rerr error
+		raw, rerr = r.readSetupCode(o.linkStdin)
+		if rerr != nil {
+			return rerr
+		}
 	}
 	defer func() { raw = "" }()
 
@@ -954,8 +982,12 @@ func printPrimaryConsoleApproval(u *ui.UI, sum *hostd.PenSummary, includeDeviceA
 		} else {
 			u.Say("\nNext — approve this machine's control panel on your main computer (verify the 6-digit code above matches):")
 		}
-		u.Say("\n  Option 1 (recommended): Approve in your Hogman dashboard:")
-		u.Say("    %s ui%s", bin, penFlag)
+		if sum.Zone != "" {
+			u.Say("\n  Option 1 (recommended): Approve in your Hogman dashboard on your main computer:")
+			u.Say("    https://my.<your-name>.%s/  (or open https://home.%s/)", sum.Zone, sum.Zone)
+		} else {
+			u.Say("\n  Option 1 (recommended): Approve in your Hogman dashboard on your main computer.")
+		}
 		if needDevice && needSite {
 			u.Say("\n  Option 2 (CLI): Run these commands on your main computer:")
 		} else {

@@ -141,36 +141,136 @@ func TestConnectRejectsArgvSecretsAndRemovedFlags(t *testing.T) {
 	t.Parallel()
 	seedToken, groupToken, _ := makeTestPenLockTokens(t)
 
-	// Zero secrets in argv: any positional argument fails closed with exit 2 and never echoes the secret.
+	// Seed-bearing personal tokens and disallowed seed/custom-scheme URLs MUST still
+	// fail closed in argv with exit 2 and never echo secret bytes.
 	secretArgs := []string{
-		"https://bobo.gate.example.com/join#s=k7m4-p9x2-q3w8",
-		groupToken,
 		seedToken,
-		"bobo/k7m4-p9x2-q3w8",
+		"https://bobo.gate.example.com/join#m=supersecretmemberseed",
+		"hogman://join/bobo/k7m4-p9x2-q3w8",
 	}
 	for _, secret := range secretArgs {
-		t.Run("reject argv "+secret[:12], func(t *testing.T) {
+		t.Run("reject secret argv "+secret[:12], func(t *testing.T) {
 			t.Parallel()
 			var out, errOut bytes.Buffer
 			rc := runCLI([]string{"connect", secret}, cliHandlers{
 				out:    &out,
 				errOut: &errOut,
 				connect: func(context.Context, options) error {
-					t.Fatal("connect handler must NOT be invoked with positional arguments")
+					t.Fatal("connect handler must NOT be invoked with seed-bearing argv")
 					return nil
 				},
 			})
 			if rc != 2 {
 				t.Fatalf("rc=%d, want 2 (err=%q)", rc, errOut.String())
 			}
-			if strings.Contains(errOut.String(), secret) || strings.Contains(errOut.String(), "k7m4-p9x2-q3w8") {
+			if strings.Contains(errOut.String(), secret) || strings.Contains(errOut.String(), "supersecretmemberseed") || strings.Contains(errOut.String(), "k7m4-p9x2-q3w8") {
 				t.Fatalf("error echoed secret argv:\n%s", errOut.String())
-			}
-			if !strings.Contains(errOut.String(), "--link-stdin") {
-				t.Fatalf("error missing --link-stdin guidance:\n%s", errOut.String())
 			}
 		})
 	}
+
+	// Seed-less single-use machine setup code IS accepted as a single positional arg.
+	t.Run("accepts seed-less Pen Lock group token positional arg", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		var gotCode string
+		rc := runCLI([]string{"connect", groupToken}, cliHandlers{
+			out:    &out,
+			errOut: &errOut,
+			connect: func(_ context.Context, o options) error {
+				gotCode = o.connectCode
+				return nil
+			},
+		})
+		if rc != 0 || gotCode != groupToken {
+			t.Fatalf("rc=%d gotCode=%q want 0 %q (err=%q)", rc, gotCode, groupToken, errOut.String())
+		}
+	})
+
+	// Too many positional args, or combining positional setup code with conflicting flags,
+	// fails closed with exit 2 without echoing the token.
+	for _, bad := range [][]string{
+		{"connect", groupToken, "extra"},
+		{"connect", "--link-stdin", groupToken},
+		{"connect", "--set-primary-pen", "alpha", groupToken},
+		{"connect", "--disconnect", "alpha", groupToken},
+	} {
+		t.Run("reject conflicting argv "+strings.Join(bad[1:], "_"), func(t *testing.T) {
+			t.Parallel()
+			var out, errOut bytes.Buffer
+			rc := runCLI(bad, cliHandlers{
+				out:    &out,
+				errOut: &errOut,
+				connect: func(context.Context, options) error {
+					t.Fatal("connect handler must NOT run with conflicting argv")
+					return nil
+				},
+			})
+			if rc != 2 {
+				t.Fatalf("argv=%v: rc=%d want 2 (err=%q)", bad, rc, errOut.String())
+			}
+			if strings.Contains(errOut.String(), groupToken) {
+				t.Fatalf("error echoed setup code:\n%s", errOut.String())
+			}
+		})
+	}
+
+	// Positional setup code flows through connectRunner.run without needing a TTY or stdin.
+	t.Run("runner consumes positional setup code non-interactively", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		var parsedRaw string
+		daemon := &fakeConnectDaemon{
+			connectFn: func(_ context.Context, req hostd.ConnectRequest) (*hostd.PenSummary, error) {
+				return &hostd.PenSummary{
+					Zone:           req.Zone,
+					Primary:        true,
+					PenLocked:      true,
+					ConsoleEnabled: true,
+					ConsoleFQDN:    "p000001." + req.Zone,
+					NodePubKeyHex:  strings.Repeat("ab", penlock.PubKeySize),
+					DeviceSAS:      "111-222 (alpha bravo charlie delta)",
+					ConsoleSiteSAS: "333-444 (echo foxtrot golf hotel)",
+				}, nil
+			},
+		}
+		r := &connectRunner{
+			ui: &ui.UI{
+				Out:          &out,
+				Err:          &errOut,
+				IsTerminalFn: func() bool { return false },
+				AskSecretFn: func(string) (string, error) {
+					t.Fatal("AskSecret must not be called when positional setup code is provided")
+					return "", nil
+				},
+			},
+			hostsBase:  func() string { return t.TempDir() },
+			openDaemon: func(string) (connectDaemon, error) { return daemon, nil },
+			parseConnectToken: func(string, string) console.ParseConnectTokenFunc {
+				return func(_ context.Context, raw string) (hostd.ConnectRequest, error) {
+					parsedRaw = raw
+					return hostd.ConnectRequest{
+						Zone:      "alpha.pens.example.com",
+						PenLocked: true,
+						AuthKey:   "tskey-positional",
+					}, nil
+				}
+			},
+			customTokenParser: true,
+		}
+		if err := r.run(context.Background(), options{connectCode: groupToken}); err != nil {
+			t.Fatalf("runner with positional setup code: %v", err)
+		}
+		if parsedRaw != groupToken {
+			t.Fatalf("parsedRaw = %q, want %q", parsedRaw, groupToken)
+		}
+		if !strings.Contains(out.String(), "https://my.<your-name>.alpha.pens.example.com/") {
+			t.Fatalf("expected embedded dashboard URL in output:\n%s", out.String())
+		}
+		if strings.Contains(out.String(), "hogman ui") {
+			t.Fatalf("connect output must not suggest stale 'hogman ui':\n%s", out.String())
+		}
+	})
 
 	// Option A: --allow-node, --unix, --allow-handle, and --port MUST NOT exist.
 	for _, forbidden := range [][]string{
@@ -534,8 +634,8 @@ func TestConnectOptionAAndGate8cSummary(t *testing.T) {
 			fullNodeKey,
 			"Owner member ID:   " + ownerUID,
 			"Verification code: 123-456 (alpha bravo charlie delta)",
-			"Option 1 (recommended): Approve in your Hogman dashboard:",
-			"hogman ui --pen alpha",
+			"Option 1 (recommended): Approve in your Hogman dashboard on your main computer:",
+			"https://my.<your-name>." + zone + "/  (or open https://home." + zone + "/)",
 			"Option 2 (CLI):",
 			"hogman approve --pen alpha " + fullNodeKey,
 			"https://" + consoleFQDN + "/",
@@ -726,8 +826,8 @@ func TestConnectSetPrimaryPenAndDisconnect(t *testing.T) {
 			"Primary console pen set to " + beta,
 			"https://" + betaConsole + "/",
 			"Site check code:   555-666 (mike november oscar papa)",
-			"Option 1 (recommended): Approve in your Hogman dashboard:",
-			"hogman ui --pen beta",
+			"Option 1 (recommended): Approve in your Hogman dashboard on your main computer:",
+			"https://my.<your-name>." + beta + "/  (or open https://home." + beta + "/)",
 			"Option 2 (CLI):",
 			"hogman approve-site --pen beta " + betaConsole + " nodekey:" + nodePubHex,
 		} {

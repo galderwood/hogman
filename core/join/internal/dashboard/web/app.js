@@ -29,6 +29,7 @@
   const UNSAFE_URL_CHARS_RE = /[\s\u0000-\u001f\u007f-\u009f\p{Cf}]/u;
   const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
   const SAFE_URL_PATH_RE = /^[a-z0-9/_-]*$/i;
+  const SAFE_CONNECT_TOKEN_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\/[a-z0-9_-]+\.[a-z0-9_-]+$/i;
 
   const AUDIT_ACTION_LABELS = Object.assign(Object.create(null), {
     "member.add": "member added",
@@ -75,6 +76,7 @@
     // Connect a computer modal state
     connectOS: "unix",
     connectCode: "",
+    connectBaselinePendingKeys: null, // Set of pending keys already present before this connect flow
     connectApprovedResult: null, // { displayName, consoleApproved, targetMachine, warnings }
     // Add personal device modal state
     addDeviceLink: "",
@@ -230,14 +232,13 @@
     connectInstallCmd: document.getElementById("connect-install-cmd"),
     connectInstallCopy: document.getElementById("connect-install-copy"),
     connectRunHint: document.getElementById("connect-run-hint"),
-    connectRunCmd: document.getElementById("connect-run-cmd"),
-    connectRunCopy: document.getElementById("connect-run-copy"),
     connectNonSignerNote: document.getElementById("connect-nonsigner-note"),
     connectCodeControls: document.getElementById("connect-code-controls"),
     connectGenCodeBtn: document.getElementById("connect-gen-code-btn"),
     connectCodeExpiry: document.getElementById("connect-code-expiry"),
     connectCodeError: document.getElementById("connect-code-error"),
     connectCodeBox: document.getElementById("connect-code-box"),
+    connectCodeLabel: document.getElementById("connect-code-label"),
     connectCodeValue: document.getElementById("connect-code-value"),
     connectCodeCopy: document.getElementById("connect-code-copy"),
     connectStep3Body: document.getElementById("connect-step3-body"),
@@ -2552,6 +2553,33 @@
     }
   }
 
+  function formatConnectCommand(code) {
+    const clean = String(code || "").trim();
+    if (!clean || !SAFE_CONNECT_TOKEN_RE.test(clean)) return "";
+    if (state.connectOS === "win") {
+      return '& "$env:USERPROFILE\\hogman.exe" connect ' + clean;
+    }
+    return "hogman connect " + clean;
+  }
+
+  function renderConnectCommand() {
+    const cmd = formatConnectCommand(state.connectCode);
+    if (els.connectCodeLabel) {
+      els.connectCodeLabel.textContent =
+        state.connectOS === "win"
+          ? "Run this command in PowerShell (works once)"
+          : "Run this command in Terminal (works once)";
+    }
+    els.connectCodeValue.textContent = cmd;
+    els.connectCodeBox.hidden = !cmd;
+  }
+
+  function snapshotPendingKeys() {
+    if (!state.overview) return null;
+    const pendingRaw = Array.isArray(state.overview.pending_approvals) ? state.overview.pending_approvals : [];
+    return new Set(pendingRaw.map((raw) => normalizePendingItem(raw).key));
+  }
+
   function renderConnectOSContent() {
     const isWin = state.connectOS === "win";
     els.connectOsUnix.classList.toggle("active", !isWin);
@@ -2564,12 +2592,10 @@
       : "Download Hogman directly, or run this one-line installer in Terminal on that computer:";
 
     els.connectRunHint.textContent = isWin
-      ? "Open PowerShell on that computer, run this command, and paste your setup code when asked:"
-      : "Open Terminal on that computer, run this command, and paste your setup code when asked:";
+      ? "Generate a one-time setup command, then paste and run it in PowerShell on that computer:"
+      : "Generate a one-time setup command, then paste and run it in Terminal on that computer:";
 
-    els.connectRunCmd.textContent = isWin
-      ? '& "$env:USERPROFILE\\hogman.exe" connect'
-      : "hogman connect";
+    renderConnectCommand();
 
     els.connectDlGrid.replaceChildren();
     const bases = resolveDownloadBases();
@@ -2631,10 +2657,20 @@
       return;
     }
 
+    if (state.connectBaselinePendingKeys === null && state.overview) {
+      state.connectBaselinePendingKeys = snapshotPendingKeys();
+    }
+
     const ov = state.overview || {};
     const pendingRaw = Array.isArray(ov.pending_approvals) ? ov.pending_approvals : [];
     const pending = pendingRaw.map(normalizePendingItem);
-    if (!pending.length) {
+    const baseline = state.connectBaselinePendingKeys;
+    const newComputers = pending.filter(
+      (item) => item.isComputer && (!baseline || !baseline.has(item.key))
+    );
+    const earlierPendingCount = pending.length - newComputers.length;
+
+    if (!newComputers.length) {
       const waitRow = el("div", "waiting-row");
       const dotWrap = el("span", "badge badge-amber");
       dotWrap.appendChild(el("span", "dot dot-pulse"));
@@ -2642,11 +2678,23 @@
       waitRow.appendChild(dotWrap);
       waitRow.appendChild(el("span", "", "Waiting for your computer to connect…"));
       els.connectStep3Body.appendChild(waitRow);
+      if (earlierPendingCount > 0) {
+        els.connectStep3Body.appendChild(
+          el(
+            "p",
+            "field-hint",
+            (earlierPendingCount === 1
+              ? "1 earlier pending approval is"
+              : earlierPendingCount + " earlier pending approvals are") +
+              " waiting on your Home tab."
+          )
+        );
+      }
       return;
     }
 
     const list = el("div", "item-list");
-    pending.forEach((item) => {
+    newComputers.forEach((item) => {
       list.appendChild(buildPendingApprovalCard(item, { inModal: true }));
     });
     els.connectStep3Body.appendChild(list);
@@ -2655,6 +2703,7 @@
   function openConnectModal() {
     state.connectCode = "";
     state.connectApprovedResult = null;
+    state.connectBaselinePendingKeys = snapshotPendingKeys();
     const canSign = canPerformPenLockSigning();
     els.connectNonSignerNote.hidden = canSign;
     els.connectCodeControls.hidden = !canSign;
@@ -2663,7 +2712,7 @@
     els.connectCodeValue.textContent = "";
     els.connectCodeExpiry.textContent = "";
     els.connectGenCodeBtn.disabled = !canSign;
-    els.connectGenCodeBtn.textContent = "Generate one-time setup code";
+    els.connectGenCodeBtn.textContent = "Generate setup command";
     renderConnectOSContent();
     renderConnectStep3();
     els.connectModal.hidden = false;
@@ -2672,6 +2721,8 @@
 
   function closeConnectModal() {
     state.connectCode = "";
+    state.connectApprovedResult = null;
+    state.connectBaselinePendingKeys = null;
     els.connectCodeValue.textContent = "";
     els.connectModal.hidden = true;
     schedulePoll();
@@ -2838,6 +2889,9 @@
     state.overview = null;
     state.activeMachine = null;
     state.machineOverview = null;
+    state.connectCode = "";
+    state.connectApprovedResult = null;
+    state.connectBaselinePendingKeys = null;
     state.auditEntries = [];
     state.auditLoadedZone = "";
     state.auditShown = 25;
@@ -3389,11 +3443,8 @@
   els.connectInstallCopy.addEventListener("click", () =>
     copyText(els.connectInstallCmd.textContent, els.connectInstallCopy, "Copy")
   );
-  els.connectRunCopy.addEventListener("click", () =>
-    copyText(els.connectRunCmd.textContent, els.connectRunCopy, "Copy")
-  );
   els.connectCodeCopy.addEventListener("click", () =>
-    copyText(state.connectCode, els.connectCodeCopy, "Copy code")
+    copyText(formatConnectCommand(state.connectCode), els.connectCodeCopy, "Copy command")
   );
   els.connectGenCodeBtn.addEventListener("click", async () => {
     els.connectCodeError.hidden = true;
@@ -3401,15 +3452,23 @@
     els.connectGenCodeBtn.textContent = "Generating…";
     try {
       const res = await apiPost(penAPI("/connect-code"), {});
-      state.connectCode = res.token || "";
-      els.connectCodeValue.textContent = state.connectCode;
+      const token = String((res && res.token) || "").trim();
+      if (!token || !SAFE_CONNECT_TOKEN_RE.test(token)) {
+        throw new Error("Setup code returned in an unexpected format.");
+      }
+      state.connectCode = token;
+      if (state.connectApprovedResult) {
+        state.connectApprovedResult = null;
+        state.connectBaselinePendingKeys = snapshotPendingKeys();
+        renderConnectStep3();
+      }
+      renderConnectCommand();
       els.connectCodeExpiry.textContent = formatExpiresIn(res.expires_at);
-      els.connectCodeBox.hidden = !state.connectCode;
-      els.connectGenCodeBtn.textContent = "Generate a new code";
+      els.connectGenCodeBtn.textContent = "Generate a new command";
     } catch (err) {
       els.connectCodeError.textContent = err.message;
       els.connectCodeError.hidden = false;
-      els.connectGenCodeBtn.textContent = "Generate one-time setup code";
+      els.connectGenCodeBtn.textContent = state.connectCode ? "Generate a new command" : "Generate setup command";
     } finally {
       els.connectGenCodeBtn.disabled = false;
     }

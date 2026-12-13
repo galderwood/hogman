@@ -1845,10 +1845,9 @@ func TestLockConnectCode(t *testing.T) {
 		for _, want := range []string{
 			"bobo.pens.example.com",
 			exp.Format(time.RFC3339),
-			groupToken,
-			"hogman connect",
+			"\n" + groupToken + "\n",
+			"hogman connect " + groupToken,
 			"input stays hidden",
-			"Never pass setup codes as command-line arguments",
 		} {
 			if !strings.Contains(got, want) {
 				t.Errorf("connect-code output missing %q:\n%s", want, got)

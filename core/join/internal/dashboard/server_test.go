@@ -1019,6 +1019,12 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 	if !strings.Contains(string(cssBytes), ".approve-name-field .input-inline") {
 		t.Fatalf("style.css missing .approve-name-field .input-inline flex override (prevents 220px tall name input)")
 	}
+	if strings.Contains(htmlText, `id="connect-run-cmd"`) {
+		t.Fatalf("index.html must not render duplicate bare connect-run-cmd box alongside the generated setup command")
+	}
+	if !strings.Contains(htmlText, `id="connect-code-box"`) || !strings.Contains(htmlText, `id="connect-code-value"`) {
+		t.Fatalf("index.html missing connect-code-box / connect-code-value elements")
+	}
 	inlineScriptRE := regexp.MustCompile(`(?is)<script(?:\s+[^>]*)?>\s*[^<]+</script>`)
 	if inlineScriptRE.MatchString(htmlText) {
 		t.Fatalf("index.html must not contain inline scripts")
@@ -1049,6 +1055,19 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		t.Fatalf("read app.js: %v", err)
 	}
 	jsText := string(jsBytes)
+	for _, want := range []string{
+		"SAFE_CONNECT_TOKEN_RE",
+		"formatConnectCommand(",
+		"connectBaselinePendingKeys",
+		"snapshotPendingKeys()",
+		`"hogman connect " + clean`,
+		`& "$env:USERPROFILE\\hogman.exe" connect `,
+		"item.isComputer && (!baseline || !baseline.has(item.key))",
+	} {
+		if !strings.Contains(jsText, want) {
+			t.Fatalf("app.js missing expected connect modal behavior %q", want)
+		}
+	}
 	for _, forbidden := range []string{
 		"innerHTML",
 		"outerHTML",

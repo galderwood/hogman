@@ -368,26 +368,22 @@
         <div class="step-card">
           <div class="step-head">
             <span class="step-num">2</span>
-            <h4>Connect &amp; paste your setup code</h4>
+            <h4>Connect this computer</h4>
           </div>
-          <p class="field-hint" id="connect-run-hint">Run this command on that computer, then paste the one-time setup code when asked:</p>
-          <div class="cmd-box">
-            <code id="connect-run-cmd">hogman connect</code>
-            <button type="button" class="btn btn-secondary btn-sm" id="connect-run-copy">Copy</button>
-          </div>
+          <p class="field-hint" id="connect-run-hint">Generate a one-time setup command, then paste and run it in Terminal on that computer:</p>
           <div id="connect-nonsigner-note" class="callout callout-amber" hidden>
-            Use your main device with Pen Lock signing enabled to generate setup codes and approve computers.
+            Use your main device with Pen Lock signing enabled to generate setup commands and approve computers.
           </div>
           <div class="connect-code-controls" id="connect-code-controls">
-            <button type="button" class="btn btn-primary btn-sm" id="connect-gen-code-btn">Generate one-time setup code</button>
+            <button type="button" class="btn btn-primary btn-sm" id="connect-gen-code-btn">Generate setup command</button>
             <span class="muted" id="connect-code-expiry"></span>
           </div>
           <div id="connect-code-error" class="callout callout-red" hidden></div>
           <div class="secret-box" id="connect-code-box" hidden>
-            <div class="secret-label">Setup code (copy entire line)</div>
+            <div class="secret-label" id="connect-code-label">Run this command in Terminal (works once)</div>
             <div class="cmd-box">
               <code id="connect-code-value" class="code-wrap"></code>
-              <button type="button" class="btn btn-primary btn-sm" id="connect-code-copy">Copy code</button>
+              <button type="button" class="btn btn-primary btn-sm" id="connect-code-copy">Copy command</button>
             </div>
           </div>
         </div>

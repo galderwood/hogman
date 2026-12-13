@@ -54,6 +54,7 @@ type options struct {
 	noConsole                   bool   // connect: shares-only without exposing remote machine console
 	setPrimaryPen               string // connect: promote a connected Pen Lock-enabled pen to primary console pen
 	disconnectPen               string // connect: disconnect this machine from a connected pen
+	connectCode                 string // connect: optional one-time setup code passed as positional argument
 	preparePenLockBootstrap     func(o *options) error
 	stagePenLock                func(dir string) error
 }

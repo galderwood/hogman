@@ -1,0 +1,1 @@
+- Accept one-time machine setup codes directly as a positional argument (`hogman connect <setup-code>`), emit a single copyable setup command in the dashboard's Connect a computer wizard, update `hogman connect` next-step instructions to point to the embedded HTTPS dashboard, and scope Connect Step 3 to newly connected computers instead of pre-existing pending approvals.

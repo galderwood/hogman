@@ -848,8 +848,9 @@ func (r *lockRunner) runConnectCode(ctx context.Context, pen string) error {
 	r.ui.Say("\nSetup code (copy this entire line):")
 	r.ui.Say("%s\n", res.Token)
 	r.ui.Say("⚠ Treat this one-time code like a password — anyone with it can enroll a machine onto %s until it expires.", lockPenLabel(res.PenZone))
-	r.ui.Say("Next — on the machine you want to connect, run '%s connect' and paste this code when asked (input stays hidden).", cliBinaryName())
-	r.ui.Say("Never pass setup codes as command-line arguments.")
+	r.ui.Say("Next — on the machine you want to connect, run:")
+	r.ui.Say("  %s connect %s", cliBinaryName(), res.Token)
+	r.ui.Say("Or run '%s connect' with no arguments and paste this code when asked (input stays hidden).", cliBinaryName())
 	return nil
 }
 

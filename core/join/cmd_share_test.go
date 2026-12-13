@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -409,6 +410,123 @@ func TestShareListCompactAndJSON(t *testing.T) {
 			t.Fatalf("empty --json = %q, want []", outBuf.String())
 		}
 	})
+}
+
+func TestShareDefaultUIWritersNoPanic(t *testing.T) {
+	// Not parallel: temporarily redirects process-global os.Stdout / os.Stderr
+	// to verify nil-writer fallback behavior with the real &ui.UI{} default.
+	const zone = "alpha.pens.example.com"
+
+	captureStream := func(target **os.File, fn func()) string {
+		t.Helper()
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		orig := *target
+		*target = pw
+
+		done := make(chan []byte, 1)
+		go func() {
+			b, _ := io.ReadAll(pr)
+			done <- b
+		}()
+
+		closedW := false
+		defer func() {
+			*target = orig
+			if !closedW {
+				_ = pw.Close()
+			}
+			_ = pr.Close()
+		}()
+
+		fn()
+		*target = orig
+		closedW = true
+		_ = pw.Close()
+		out := string(<-done)
+		_ = pr.Close()
+		return out
+	}
+
+	pens := []hostd.PenSummary{
+		{
+			Zone:    zone,
+			Running: true,
+			Shares: []hostd.ShareSpec{
+				{Name: "blog", FQDN: "blog." + zone, Target: "http://127.0.0.1:3000", Note: "Blog"},
+			},
+		},
+	}
+
+	// 1. (*shareRunner).list with &ui.UI{} (Out == nil, Err == nil) writes to os.Stdout without panicking.
+	r := defaultShareRunner(&ui.UI{})
+	r.hostsBase = func() string { return t.TempDir() }
+	r.ipcStatus = func(context.Context, string) (hostd.DaemonStatus, error) {
+		return hostd.DaemonStatus{Running: true, Pens: pens}, nil
+	}
+	var listErr error
+	gotList := captureStream(&os.Stdout, func() {
+		listErr = r.list(context.Background(), "", false)
+	})
+	if listErr != nil {
+		t.Fatalf("r.list with &ui.UI{}: %v", listErr)
+	}
+	for _, want := range []string{
+		zone + " (server running)",
+		"https://blog." + zone,
+		"-> http://127.0.0.1:3000  (Blog)",
+	} {
+		if !strings.Contains(gotList, want) {
+			t.Fatalf("r.list(&ui.UI{}) stdout missing %q:\n%s", want, gotList)
+		}
+	}
+
+	// 2. Direct formatShareListHuman(nil, ...) falls back to os.Stdout safely.
+	gotDirect := captureStream(&os.Stdout, func() {
+		formatShareListHuman(nil, pens)
+	})
+	if !strings.Contains(gotDirect, "https://blog."+zone) {
+		t.Fatalf("formatShareListHuman(nil, ...) stdout missing share URL:\n%s", gotDirect)
+	}
+
+	// 3. resolveSealedLogger handles ui == nil, bare &ui.UI{}, and terminal &ui.UI{} (Err == nil) safely.
+	for _, tc := range []struct {
+		name      string
+		ui        *ui.UI
+		checkInfo bool
+		wantInfo  bool
+	}{
+		{name: "nil_ui", ui: nil, checkInfo: true, wantInfo: true},
+		{name: "bare_default_ui", ui: &ui.UI{}, checkInfo: false},
+		{name: "default_ui_non_tty", ui: &ui.UI{IsTerminalFn: func() bool { return false }}, checkInfo: true, wantInfo: true},
+		{name: "default_ui_tty_nil_err", ui: &ui.UI{IsTerminalFn: func() bool { return true }}, checkInfo: true, wantInfo: false},
+	} {
+		sr := &shareRunner{
+			ui:        tc.ui,
+			verboseFn: func() bool { return false },
+		}
+		var logger *slog.Logger
+		gotErr := captureStream(&os.Stderr, func() {
+			logger = sr.resolveSealedLogger()
+			if logger != nil {
+				logger.Info("sealed-info-check")
+				logger.Warn("sealed-warn-check")
+			}
+		})
+		if logger == nil {
+			t.Fatalf("%s: resolveSealedLogger() returned nil", tc.name)
+		}
+		if !strings.Contains(gotErr, "sealed-warn-check") {
+			t.Fatalf("%s: expected warn log on stderr, got %q", tc.name, gotErr)
+		}
+		if tc.checkInfo {
+			if hasInfo := strings.Contains(gotErr, "sealed-info-check"); hasInfo != tc.wantInfo {
+				t.Fatalf("%s: stderr info presence = %v, want %v (stderr=%q)", tc.name, hasInfo, tc.wantInfo, gotErr)
+			}
+		}
+	}
 }
 
 func TestShareStopViaIPCAndOfflineForce(t *testing.T) {

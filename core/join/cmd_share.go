@@ -119,7 +119,7 @@ func (r *shareRunner) resolveSealedLogger() *slog.Logger {
 	if r.isVerbose() || r.ui == nil || !r.ui.IsTerminal() {
 		return fsutil.DaemonLogger()
 	}
-	return quietDaemonLogger(r.ui.Err)
+	return quietDaemonLogger(r.ui.ErrWriter())
 }
 
 var privateLabelRE = regexp.MustCompile(`^[a-z][a-z0-9]{11}$`)
@@ -644,6 +644,9 @@ func collectShareListItems(st hostd.DaemonStatus, penFilter string) ([]shareList
 }
 
 func formatShareListHuman(w io.Writer, pens []hostd.PenSummary) {
+	if w == nil {
+		w = os.Stdout
+	}
 	firstGroup := true
 	for _, p := range pens {
 		shares := userSharesForPen(p)
@@ -717,7 +720,7 @@ func (r *shareRunner) list(ctx context.Context, rawPen string, asJSON bool) erro
 		r.ui.Say("  Share a port, URL, or folder with: %s share <name> <target>", bin)
 		return nil
 	}
-	formatShareListHuman(r.ui.Out, matchedPens)
+	formatShareListHuman(r.ui.OutWriter(), matchedPens)
 	return nil
 }
 

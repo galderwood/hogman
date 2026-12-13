@@ -452,6 +452,7 @@ func (s *desktopLockService) PlanRelink(ctx context.Context, pen, handle string)
 		PenZone:                    dto.PenZone,
 		Handle:                     dto.Handle,
 		MemberID:                   dto.MemberID,
+		UnattestedPrePenLock:       dto.UnattestedPrePenLock,
 		LostPersonalDevices:        dto.LostPersonalDevices,
 		OldMemberPubKeys:           dto.OldMemberPubKeys,
 		RevocationTargetsHash:      dto.RevocationTargetsHash,
@@ -505,6 +506,7 @@ func (s *desktopLockService) Relink(ctx context.Context, pen, handle string, opt
 	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/relink", agent.PenLockRelinkReq{
 		Handle:                         handle,
 		Confirmed:                      opts.Confirmed,
+		ConfirmedMemberUID:             opts.ConfirmedMemberUID,
 		ConfirmedServers:               confirmedServers,
 		ConfirmedSites:                 confirmedSites,
 		ConfirmedRevocationTargetsHash: opts.ConfirmedRevocationTargetsHash,

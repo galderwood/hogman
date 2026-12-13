@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2451,13 +2452,13 @@ func TestPenLockWave2B_L1Remaining_L2RelinkResume_Spec155Checklist(t *testing.T)
 		}
 
 		// plan-relink for SAME handle reports ResumingPendingRevocations=true!
-		planSame, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, "alice")
+		planSame, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, nil, "alice")
 		if perr != nil || pStatus != http.StatusOK || !planSame.ResumingPendingRevocations || planSame.PendingRevocations != 2 {
 			t.Fatalf("plan-relink(alice) while journal pending: status=%d err=%v plan=%+v", pStatus, perr, planSame)
 		}
 
 		// plan-relink and relink for a DIFFERENT handle ("bob") MUST fail closed 409!
-		if _, bStatus, berr := a.executePlanPenLockRelink(context.Background(), statusFn, "bob"); berr == nil || bStatus != http.StatusConflict {
+		if _, bStatus, berr := a.executePlanPenLockRelink(context.Background(), statusFn, nil, "bob"); berr == nil || bStatus != http.StatusConflict {
 			t.Fatalf("plan-relink(bob) while alice pending: status=%d err=%v, want 409", bStatus, berr)
 		}
 		if _, bStatus, berr := a.executePenLockRelink(context.Background(), lc, statusFn, nil, hc, PenLockRelinkReq{Handle: "bob", Confirmed: true}); berr == nil || bStatus != http.StatusConflict {
@@ -2652,7 +2653,7 @@ func TestPenLockWave2B_L1Remaining_L2RelinkResume_Spec155Checklist(t *testing.T)
 		statusFn := func(context.Context) (*ipnstate.Status, error) {
 			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: key.NewNode().Public()}}, nil
 		}
-		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, "alice")
+		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, nil, "alice")
 		if perr != nil || pStatus != http.StatusOK || plan == nil {
 			t.Fatalf("executePlanPenLockRelink failed: status=%d err=%v", pStatus, perr)
 		}
@@ -2872,7 +2873,7 @@ func TestPenLockWave2B_RedTeamAuditFixes(t *testing.T) {
 		statusFn := func(context.Context) (*ipnstate.Status, error) {
 			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: key.NewNode().Public()}}, nil
 		}
-		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, "alice")
+		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, nil, "alice")
 		if perr != nil || pStatus != http.StatusOK || plan == nil {
 			t.Fatalf("plan-relink failed: status=%d err=%v", pStatus, perr)
 		}
@@ -3017,7 +3018,7 @@ func TestPenLockWave2B_RedTeamAuditFixes(t *testing.T) {
 		statusFn := func(context.Context) (*ipnstate.Status, error) {
 			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: key.NewNode().Public()}}, nil
 		}
-		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, "alice")
+		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, nil, "alice")
 		if perr != nil || pStatus != http.StatusOK || plan == nil {
 			t.Fatalf("plan-relink failed: status=%d err=%v", pStatus, perr)
 		}
@@ -3121,7 +3122,7 @@ func TestPenLockWave2B_RedTeamAuditFixes(t *testing.T) {
 		}
 
 		// 1. plan-relink -> 503.
-		if _, st, err := a.executePlanPenLockRelink(context.Background(), statusFn, "alice"); err == nil || st != http.StatusServiceUnavailable {
+		if _, st, err := a.executePlanPenLockRelink(context.Background(), statusFn, nil, "alice"); err == nil || st != http.StatusServiceUnavailable {
 			t.Fatalf("plan-relink on revlog gap: status=%d err=%v, want 503", st, err)
 		}
 		// 2. Fresh relink -> 503.
@@ -3258,7 +3259,7 @@ func TestPenLockWave2B_RedTeamAuditFixes(t *testing.T) {
 		statusFn := func(context.Context) (*ipnstate.Status, error) {
 			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: key.NewNode().Public()}}, nil
 		}
-		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, "alice")
+		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, nil, "alice")
 		if perr != nil || pStatus != http.StatusOK || len(plan.Servers) != 2 || len(plan.Sites) != 1 {
 			t.Fatalf("plan-relink failed: status=%d err=%v plan=%+v", pStatus, perr, plan)
 		}
@@ -3446,7 +3447,7 @@ func TestPenLockWave2B_RedTeamAuditFixes(t *testing.T) {
 			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: key.NewNode().Public()}}, nil
 		}
 		// plan-relink(alice) MUST report ResumingPendingRevocations=true & MemberRevoked=true (not deadlock!).
-		planAlice, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, "alice")
+		planAlice, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, nil, "alice")
 		if perr != nil || pStatus != http.StatusOK || !planAlice.ResumingPendingRevocations || !planAlice.MemberRevoked || planAlice.PendingRevocations != 1 {
 			t.Fatalf("M-4 plan-relink on remotely kicked member: status=%d err=%v plan=%+v", pStatus, perr, planAlice)
 		}
@@ -3468,7 +3469,7 @@ func TestPenLockWave2B_RedTeamAuditFixes(t *testing.T) {
 			t.Fatalf("M-4 violation: alicePub should be revoked after resume: err=%v", err)
 		}
 		// Relinking another member ("carol") is now unblocked!
-		if _, cStatus, cerr := a.executePlanPenLockRelink(context.Background(), statusFn, "carol"); cerr != nil || cStatus != http.StatusOK {
+		if _, cStatus, cerr := a.executePlanPenLockRelink(context.Background(), statusFn, nil, "carol"); cerr != nil || cStatus != http.StatusOK {
 			t.Fatalf("M-4 violation: carol plan-relink still blocked after clearing alice journal: status=%d err=%v", cStatus, cerr)
 		}
 	})
@@ -3652,7 +3653,7 @@ func confirmedRelinkReqFromPlan(
 	handle string,
 ) PenLockRelinkReq {
 	t.Helper()
-	plan, status, err := a.executePlanPenLockRelink(context.Background(), statusFn, handle)
+	plan, status, err := a.executePlanPenLockRelink(context.Background(), statusFn, nil, handle)
 	if err != nil || status != http.StatusOK || plan == nil {
 		t.Fatalf("executePlanPenLockRelink(%s) failed: status=%d err=%v", handle, status, err)
 	}
@@ -3674,6 +3675,7 @@ func confirmedRelinkReqFromPlan(
 	return PenLockRelinkReq{
 		Handle:                         handle,
 		Confirmed:                      true,
+		ConfirmedMemberUID:             plan.MemberID,
 		ConfirmedServers:               srvs,
 		ConfirmedSites:                 sites,
 		ConfirmedRevocationTargetsHash: plan.RevocationTargetsHash,
@@ -3796,7 +3798,7 @@ func TestPenLockWave2B_PR30ReviewFixes(t *testing.T) {
 		statusFn := func(context.Context) (*ipnstate.Status, error) {
 			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
 		}
-		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, "alice")
+		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, nil, "alice")
 		if perr != nil || pStatus != http.StatusOK || plan == nil {
 			t.Fatalf("plan-relink failed: status=%d err=%v", pStatus, perr)
 		}
@@ -3853,7 +3855,7 @@ func TestPenLockWave2B_PR30ReviewFixes(t *testing.T) {
 		statusFn := func(context.Context) (*ipnstate.Status, error) {
 			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: key.NewNode().Public()}}, nil
 		}
-		plan1, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, "alice")
+		plan1, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, nil, "alice")
 		if perr != nil || pStatus != http.StatusOK {
 			t.Fatalf("plan-relink failed: status=%d err=%v", pStatus, perr)
 		}
@@ -4095,7 +4097,7 @@ func TestPenLockWave2B_PR30ReviewFixes(t *testing.T) {
 		statusFn := func(context.Context) (*ipnstate.Status, error) {
 			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: key.NewNode().Public()}}, nil
 		}
-		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, "alice")
+		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, nil, "alice")
 		if perr != nil || pStatus != http.StatusOK || len(plan.Servers) != 1 {
 			t.Fatalf("plan-relink failed: st=%d err=%v plan=%+v", pStatus, perr, plan)
 		}
@@ -4828,6 +4830,633 @@ func TestIsLocallyManagedShareNodeHostd(t *testing.T) {
 			if ok, _ := a.isLocallyManagedShareNode("app."+zone, hostPub); ok {
 				t.Fatal("symlinked tailscaled.state must fail closed")
 			}
+		}
+	})
+}
+
+func TestRelinkPrePenLockMemberFailClosed(t *testing.T) {
+	t.Parallel()
+	zone := "prelock.pens.example.test"
+	now := int64(1_760_000_000)
+
+	newOwnerWithSelfAttest := func(t *testing.T) (
+		a *Agent,
+		ownerEdPriv ed25519.PrivateKey,
+		ownerKeyID [penlock.PubKeySize]byte,
+		sid [penlock.StateIDSize]byte,
+		genHash [penlock.HashSize]byte,
+		selfUID string,
+		selfNP key.NodePublic,
+		coreRaw [penlock.PubKeySize]byte,
+		statusFn func(context.Context) (*ipnstate.Status, error),
+	) {
+		t.Helper()
+		a, _, ownerEdPriv, ownerKeyID, sid, genHash, coreRaw = newLockedOwnerAgentFixture(t, zone, now)
+		selfUID = uuid.Must(uuid.NewV7()).String()
+		selfNP = key.NewNode().Public()
+		selfRaw := penlock.NodePublicBytes(selfNP)
+		ownerAtt, err := penlock.SignDeviceAttestation(ownerEdPriv, penlock.DeviceAttestation{
+			Version:     penlock.SchemaVersion,
+			PenZone:     zone,
+			TKAStateID:  sid[:],
+			NodePubKey:  selfRaw[:],
+			MemberID:    selfUID,
+			Handle:      "owner",
+			Kind:        penlock.KindPersonal,
+			Role:        penlock.RoleOwner,
+			DeviceLabel: "owner-laptop",
+			RoleEpoch:   1,
+			TKAHead:     genHash[:],
+			IssuedAt:    now - 100,
+			ExpiresAt:   now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.PenLockMgr.MergeLocalDeviceAttestation(ownerAtt); err != nil {
+			t.Fatal(err)
+		}
+		statusFn = func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+		}
+		return a, ownerEdPriv, ownerKeyID, sid, genHash, selfUID, selfNP, coreRaw, statusFn
+	}
+
+	t.Run("1_pre_penlock_active_coowner_zero_devices_succeeds_and_merges_delegation", func(t *testing.T) {
+		t.Parallel()
+		a, _, _, _, genHash, selfUID, _, _, statusFn := newOwnerWithSelfAttest(t)
+		coownerUID := uuid.Must(uuid.NewV7()).String()
+
+		var (
+			mu                  sync.Mutex
+			uploadedBundle      penlockrt.InviteBundlePayload
+			uploadedDelegations []string
+			steps               []string
+		)
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/admin/members":
+				body, _ := json.Marshal([]adminMemberRecord{
+					{UID: selfUID, Handle: "owner", Role: penlock.RoleOwner, Status: "active"},
+					{UID: coownerUID, Handle: "coowner", Role: penlock.RoleOwner, Status: "active"},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			case r.Method == http.MethodGet && r.URL.Path == "/api/admin/devices":
+				mu.Lock()
+				steps = append(steps, "2:list-devices")
+				mu.Unlock()
+				return jsonResp(http.StatusOK, `[]`), nil
+			case r.Method == http.MethodPost && r.URL.Path == "/api/admin/members/coowner/device-link":
+				mu.Lock()
+				steps = append(steps, "3a:device-link")
+				mu.Unlock()
+				return jsonResp(http.StatusOK, `{"code":"COOWN-RELINK-1","expires_at":1760003600}`), nil
+			case r.Method == http.MethodPost && r.URL.Path == "/api/pen-lock/invite-bundle":
+				var b penlockrt.InviteBundlePayload
+				_ = json.NewDecoder(r.Body).Decode(&b)
+				mu.Lock()
+				uploadedBundle = b
+				steps = append(steps, "3b:invite-bundle")
+				mu.Unlock()
+				return jsonResp(http.StatusOK, `{"ok":true}`), nil
+			case r.Method == http.MethodPost && r.URL.Path == "/api/pen-lock/state":
+				var up penlockrt.StateUploadPayload
+				_ = json.NewDecoder(r.Body).Decode(&up)
+				mu.Lock()
+				uploadedDelegations = append(uploadedDelegations, up.MemberDelegations...)
+				steps = append(steps, "3c:upload-delegation")
+				mu.Unlock()
+				return jsonResp(http.StatusOK, `{"ok":true}`), nil
+			default:
+				t.Errorf("unexpected control call: %s %s", r.Method, r.URL.Path)
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+
+		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, hc, "coowner")
+		if perr != nil || pStatus != http.StatusOK || plan == nil {
+			t.Fatalf("executePlanPenLockRelink(coowner) failed: status=%d err=%v", pStatus, perr)
+		}
+		if !plan.UnattestedPrePenLock || plan.MemberID != coownerUID || plan.Handle != "coowner" ||
+			plan.OldMemberPubKeys != 0 || len(plan.Servers) != 0 || len(plan.Sites) != 0 || len(plan.LostPersonalDevices) != 0 {
+			t.Fatalf("unexpected pre-Pen-Lock plan: %+v", plan)
+		}
+
+		resp, rStatus, rerr := a.executePenLockRelink(context.Background(), nil, statusFn, nil, hc, PenLockRelinkReq{
+			Handle:                         "coowner",
+			Confirmed:                      true,
+			ConfirmedMemberUID:             plan.MemberID,
+			ConfirmedRevocationTargetsHash: plan.RevocationTargetsHash,
+		})
+		if rerr != nil || rStatus != http.StatusOK || resp == nil {
+			t.Fatalf("executePenLockRelink(coowner) failed: status=%d err=%v", rStatus, rerr)
+		}
+		if resp.MemberID != coownerUID || resp.RevokedOldPubKeys != 0 || resp.PendingRevocations != 0 || resp.OwnerOverride {
+			t.Fatalf("unexpected pre-Pen-Lock relink resp: %+v", resp)
+		}
+		jt, jerr := penlock.ParseJoinToken(resp.Token)
+		if jerr != nil {
+			t.Fatalf("ParseJoinToken(%q): %v", resp.Token, jerr)
+		}
+		if jt.Code != "COOWN-RELINK-1" || jt.GenesisAUMHash != genHash || len(jt.MemberSeed) != ed25519.SeedSize {
+			t.Fatalf("unexpected parsed relink token: %+v", jt)
+		}
+
+		mu.Lock()
+		gotSteps := slices.Clone(steps)
+		gotBundle := uploadedBundle
+		gotDels := slices.Clone(uploadedDelegations)
+		mu.Unlock()
+		wantSteps := []string{"2:list-devices", "3a:device-link", "3b:invite-bundle", "3c:upload-delegation"}
+		if strings.Join(gotSteps, ",") != strings.Join(wantSteps, ",") {
+			t.Fatalf("steps = %v, want %v", gotSteps, wantSteps)
+		}
+		if gotBundle.MemberUID != coownerUID || gotBundle.Handle != "coowner" || gotBundle.SigCredential == "" || gotBundle.MemberDelegation == "" {
+			t.Fatalf("incomplete uploaded invite bundle: %+v", gotBundle)
+		}
+		if len(gotDels) != 1 || gotDels[0] != gotBundle.MemberDelegation {
+			t.Fatalf("expected 1 uploaded MemberDelegation matching invite bundle, got %d", len(gotDels))
+		}
+
+		// Verify newly signed MemberDelegation was merged into local PenLockMgr
+		// so subsequent local-only commands immediately see coowner without control!
+		localUID, _, lerr := a.findMemberUIDAndRole("coowner")
+		if lerr != nil || localUID != coownerUID {
+			t.Fatalf("findMemberUIDAndRole(coowner) after relink = (%q, %v), want %q", localUID, lerr, coownerUID)
+		}
+		plan2, p2Status, p2Err := a.executePlanPenLockRelink(context.Background(), statusFn, nil, "coowner")
+		if p2Err != nil || p2Status != http.StatusOK || plan2.UnattestedPrePenLock || plan2.MemberID != coownerUID || plan2.OldMemberPubKeys != 1 {
+			t.Fatalf("subsequent local-only PlanRelink(coowner): status=%d err=%v plan=%+v", p2Status, p2Err, plan2)
+		}
+	})
+
+	t.Run("2_pre_penlock_member_with_lingering_unattested_personal_device_removes_it_and_enforces_step2_guards", func(t *testing.T) {
+		t.Parallel()
+		a, ownerEdPriv, _, sid, genHash, selfUID, selfNP, coreRaw, statusFn := newOwnerWithSelfAttest(t)
+		bobUID := uuid.Must(uuid.NewV7()).String()
+		aliceUID := uuid.Must(uuid.NewV7()).String()
+
+		aliceNP := key.NewNode().Public()
+		aliceRaw := penlock.NodePublicBytes(aliceNP)
+		aliceAtt, err := penlock.SignDeviceAttestation(ownerEdPriv, penlock.DeviceAttestation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			NodePubKey: aliceRaw[:], MemberID: aliceUID, Handle: "alice",
+			Kind: penlock.KindPersonal, Role: penlock.RoleMember, DeviceLabel: "alice-phone",
+			RoleEpoch: 1, TKAHead: genHash[:], IssuedAt: now - 100, ExpiresAt: now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.PenLockMgr.MergeLocalDeviceAttestation(aliceAtt); err != nil {
+			t.Fatal(err)
+		}
+
+		bobOldNP := key.NewNode().Public()
+		bobOldRaw := penlock.NodePublicBytes(bobOldNP)
+
+		var (
+			mu         sync.Mutex
+			deletedIDs []string
+			deviceMode = "normal"
+		)
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/admin/members":
+				body, _ := json.Marshal([]adminMemberRecord{
+					{UID: selfUID, Handle: "owner", Role: penlock.RoleOwner, Status: "active"},
+					{UID: bobUID, Handle: "bob", Role: penlock.RoleMember, Status: "active"},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			case r.Method == http.MethodGet && r.URL.Path == "/api/admin/devices":
+				mu.Lock()
+				mode := deviceMode
+				mu.Unlock()
+				var devs []adminDeviceRecord
+				switch mode {
+				case "spoof_self":
+					devs = []adminDeviceRecord{{ID: 77, Name: "spoof-self", Member: "bob", MemberUID: bobUID, Kind: penlock.KindPersonal, NodeKey: selfNP.String()}}
+				case "spoof_core":
+					devs = []adminDeviceRecord{{ID: 78, Name: "spoof-core", Member: "bob", MemberUID: bobUID, Kind: penlock.KindPersonal, NodeKey: "nodekey:" + hex.EncodeToString(coreRaw[:])}}
+				default:
+					devs = []adminDeviceRecord{
+						{ID: 88, Name: "bob-old-phone", Member: "bob", MemberUID: bobUID, Kind: penlock.KindPersonal, NodeKey: bobOldNP.String()},
+						// Maliciously claim alice's verified personal device under bob: belongsToOther MUST skip it!
+						{ID: 89, Name: "alice-phone", Member: "bob", MemberUID: bobUID, Kind: penlock.KindPersonal, NodeKey: aliceNP.String()},
+					}
+				}
+				body, _ := json.Marshal(devs)
+				return jsonResp(http.StatusOK, string(body)), nil
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/devices/"):
+				mu.Lock()
+				deletedIDs = append(deletedIDs, r.URL.Path)
+				mu.Unlock()
+				return jsonResp(http.StatusNoContent, ""), nil
+			case r.Method == http.MethodPost && r.URL.Path == "/api/admin/members/bob/device-link":
+				return jsonResp(http.StatusOK, `{"code":"BOB-RELINK-1","expires_at":1760003600}`), nil
+			case r.Method == http.MethodPost && (r.URL.Path == "/api/pen-lock/invite-bundle" || r.URL.Path == "/api/pen-lock/state"):
+				return jsonResp(http.StatusOK, `{"ok":true}`), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+
+		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, hc, "bob")
+		if perr != nil || pStatus != http.StatusOK || !plan.UnattestedPrePenLock || plan.MemberID != bobUID {
+			t.Fatalf("plan(bob): status=%d err=%v plan=%+v", pStatus, perr, plan)
+		}
+		req := PenLockRelinkReq{
+			Handle:                         "bob",
+			Confirmed:                      true,
+			ConfirmedMemberUID:             bobUID,
+			ConfirmedRevocationTargetsHash: plan.RevocationTargetsHash,
+		}
+
+		// Guard check A: spoofed self device -> 403, zero deletes.
+		mu.Lock()
+		deviceMode = "spoof_self"
+		mu.Unlock()
+		if _, st, err := a.executePenLockRelink(context.Background(), nil, statusFn, nil, hc, req); err == nil || st != http.StatusForbidden {
+			t.Fatalf("spoofed self in Step 2: status=%d err=%v, want 403", st, err)
+		}
+		// Guard check B: spoofed core device -> 403, zero deletes.
+		mu.Lock()
+		deviceMode = "spoof_core"
+		mu.Unlock()
+		if _, st, err := a.executePenLockRelink(context.Background(), nil, statusFn, nil, hc, req); err == nil || st != http.StatusForbidden {
+			t.Fatalf("spoofed core in Step 2: status=%d err=%v, want 403", st, err)
+		}
+		mu.Lock()
+		if len(deletedIDs) != 0 {
+			t.Fatalf("guards failed with deletes: %v", deletedIDs)
+		}
+		deviceMode = "normal"
+		mu.Unlock()
+
+		// Normal execution: deletes bob's unattested personal device 88, skips alice's verified 89, mints token, 0 revocations.
+		resp, st, err := a.executePenLockRelink(context.Background(), nil, statusFn, nil, hc, req)
+		if err != nil || st != http.StatusOK || resp == nil || resp.Token == "" || resp.RevokedOldPubKeys != 0 {
+			t.Fatalf("relink(bob): status=%d err=%v resp=%+v", st, err, resp)
+		}
+		mu.Lock()
+		gotDeletes := slices.Clone(deletedIDs)
+		mu.Unlock()
+		if len(gotDeletes) != 1 || gotDeletes[0] != "/api/devices/88" {
+			t.Fatalf("deleted devices = %v, want [/api/devices/88] only", gotDeletes)
+		}
+		_, _, revAfter, err := a.PenLockMgr.Snapshots()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if revAfter.IsNodePubKeyRevoked(bobOldRaw) {
+			t.Fatal("M2 violation: unattested pre-Pen-Lock node key must not be added to RevocationLog")
+		}
+	})
+
+	t.Run("3_adversarial_h5_cross_handle_uid_collision_and_local_conflict_fail_closed_409", func(t *testing.T) {
+		t.Parallel()
+		a, ownerEdPriv, _, sid, genHash, selfUID, _, _, statusFn := newOwnerWithSelfAttest(t)
+		aliceUID := uuid.Must(uuid.NewV7()).String()
+		carolUID := uuid.Must(uuid.NewV7()).String()
+
+		// Alice verified via DeviceAttestation; Carol verified via MemberDelegation ONLY.
+		aliceNP := key.NewNode().Public()
+		aliceRaw := penlock.NodePublicBytes(aliceNP)
+		aliceAtt, err := penlock.SignDeviceAttestation(ownerEdPriv, penlock.DeviceAttestation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			NodePubKey: aliceRaw[:], MemberID: aliceUID, Handle: "alice",
+			Kind: penlock.KindPersonal, Role: penlock.RoleMember, DeviceLabel: "alice-phone",
+			RoleEpoch: 1, TKAHead: genHash[:], IssuedAt: now - 100, ExpiresAt: now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.PenLockMgr.MergeLocalDeviceAttestation(aliceAtt); err != nil {
+			t.Fatal(err)
+		}
+		_, carolPriv, _ := ed25519.GenerateKey(rand.Reader)
+		carolDel, err := penlock.SignMemberDelegation(ownerEdPriv, penlock.MemberDelegation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			MemberID: carolUID, Handle: "carol", MemberPubKey: carolPriv.Public().(ed25519.PublicKey),
+			AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+			TKAHead:      genHash[:], IssuedAt: now - 100, ExpiresAt: now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.PenLockMgr.MergeLocalMemberDelegation(carolDel); err != nil {
+			t.Fatal(err)
+		}
+
+		var mutations atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && r.URL.Path == "/api/admin/members" {
+				body, _ := json.Marshal([]adminMemberRecord{
+					{UID: selfUID, Handle: "owner", Role: penlock.RoleOwner, Status: "active"},
+					// Compromised control binds alice's UID to fake handle "impostor-dev"!
+					{UID: aliceUID, Handle: "impostor-dev", Role: penlock.RoleMember, Status: "active"},
+					// Compromised control binds carol's delegation-only UID to fake handle "impostor-del"!
+					{UID: carolUID, Handle: "impostor-del", Role: penlock.RoleMember, Status: "active"},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			}
+			mutations.Add(1)
+			return jsonResp(http.StatusOK, `{"ok":true}`), nil
+		})}
+
+		for _, tc := range []struct {
+			handle string
+			uid    string
+		}{
+			{"impostor-dev", aliceUID},
+			{"impostor-del", carolUID},
+		} {
+			if _, st, err := a.executePlanPenLockRelink(context.Background(), statusFn, hc, tc.handle); err == nil || st != http.StatusConflict {
+				t.Fatalf("H5 PlanRelink(%s -> %s): status=%d err=%v, want 409", tc.handle, tc.uid, st, err)
+			}
+			if _, st, err := a.executePenLockRelink(context.Background(), nil, statusFn, nil, hc, PenLockRelinkReq{
+				Handle:                         tc.handle,
+				Confirmed:                      true,
+				ConfirmedMemberUID:             tc.uid,
+				ConfirmedRevocationTargetsHash: hashRevocationTargets(nil),
+			}); err == nil || st != http.StatusConflict {
+				t.Fatalf("H5 Relink(%s -> %s): status=%d err=%v, want 409", tc.handle, tc.uid, st, err)
+			}
+		}
+		if mutations.Load() != 0 {
+			t.Fatalf("H5 collision caused %d unexpected mutations", mutations.Load())
+		}
+
+		// Also verify conflicting local member_ids for the same handle in pin fails closed (409)
+		// and NEVER falls back to /api/admin/members!
+		otherUID := uuid.Must(uuid.NewV7()).String()
+		otherNP := key.NewNode().Public()
+		otherRaw := penlock.NodePublicBytes(otherNP)
+		conflictAtt, err := penlock.SignDeviceAttestation(ownerEdPriv, penlock.DeviceAttestation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			NodePubKey: otherRaw[:], MemberID: otherUID, Handle: "alice",
+			Kind: penlock.KindPersonal, Role: penlock.RoleMember, DeviceLabel: "alice-dup",
+			RoleEpoch: 1, TKAHead: genHash[:], IssuedAt: now - 90, ExpiresAt: now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin := a.PenLockMgr.PinStateSnapshot()
+		pin.DeviceAttestations["direct:"+hex.EncodeToString(otherRaw[:])] = base64.StdEncoding.EncodeToString(conflictAtt)
+		if err := a.PenLockMgr.SetPinState(&pin); err != nil {
+			t.Fatal(err)
+		}
+		var adminMembersCalled atomic.Int32
+		hcFailIfCalled := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			adminMembersCalled.Add(1)
+			return jsonResp(http.StatusOK, `[]`), nil
+		})}
+		if _, st, err := a.executePlanPenLockRelink(context.Background(), statusFn, hcFailIfCalled, "alice"); err == nil || st != http.StatusConflict {
+			t.Fatalf("conflicting local member_ids PlanRelink(alice): status=%d err=%v, want 409", st, err)
+		}
+		if adminMembersCalled.Load() != 0 {
+			t.Fatal("conflicting local member_ids MUST NOT fall back to /api/admin/members")
+		}
+	})
+
+	t.Run("4_adversarial_confirmed_member_uid_missing_400_or_mismatched_409", func(t *testing.T) {
+		t.Parallel()
+		a, _, _, _, _, selfUID, _, _, statusFn := newOwnerWithSelfAttest(t)
+		bobUID := uuid.Must(uuid.NewV7()).String()
+		swappedUID := uuid.Must(uuid.NewV7()).String()
+
+		var (
+			mu        sync.Mutex
+			activeUID = bobUID
+			mutations atomic.Int32
+		)
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && r.URL.Path == "/api/admin/members" {
+				mu.Lock()
+				uid := activeUID
+				mu.Unlock()
+				body, _ := json.Marshal([]adminMemberRecord{
+					{UID: selfUID, Handle: "owner", Role: penlock.RoleOwner, Status: "active"},
+					{UID: uid, Handle: "bob", Role: penlock.RoleMember, Status: "active"},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			}
+			mutations.Add(1)
+			return jsonResp(http.StatusOK, `{"ok":true}`), nil
+		})}
+
+		plan, pStatus, perr := a.executePlanPenLockRelink(context.Background(), statusFn, hc, "bob")
+		if perr != nil || pStatus != http.StatusOK || !plan.UnattestedPrePenLock || plan.MemberID != bobUID {
+			t.Fatalf("plan(bob): status=%d err=%v plan=%+v", pStatus, perr, plan)
+		}
+
+		// Missing ConfirmedMemberUID -> 400.
+		if _, st, err := a.executePenLockRelink(context.Background(), nil, statusFn, nil, hc, PenLockRelinkReq{
+			Handle:                         "bob",
+			Confirmed:                      true,
+			ConfirmedMemberUID:             "",
+			ConfirmedRevocationTargetsHash: plan.RevocationTargetsHash,
+		}); err == nil || st != http.StatusBadRequest {
+			t.Fatalf("missing confirmed_member_uid: status=%d err=%v, want 400", st, err)
+		}
+
+		// Confirmed=false even with matching ConfirmedMemberUID -> 400.
+		if _, st, err := a.executePenLockRelink(context.Background(), nil, statusFn, nil, hc, PenLockRelinkReq{
+			Handle:                         "bob",
+			Confirmed:                      false,
+			ConfirmedMemberUID:             bobUID,
+			ConfirmedRevocationTargetsHash: plan.RevocationTargetsHash,
+		}); err == nil || st != http.StatusBadRequest {
+			t.Fatalf("confirmed=false: status=%d err=%v, want 400", st, err)
+		}
+
+		// Control swaps bob's UID between Plan and Execute -> 409!
+		mu.Lock()
+		activeUID = swappedUID
+		mu.Unlock()
+		if _, st, err := a.executePenLockRelink(context.Background(), nil, statusFn, nil, hc, PenLockRelinkReq{
+			Handle:                         "bob",
+			Confirmed:                      true,
+			ConfirmedMemberUID:             bobUID,
+			ConfirmedRevocationTargetsHash: plan.RevocationTargetsHash,
+		}); err == nil || st != http.StatusConflict || !strings.Contains(err.Error(), "member_uid changed since plan") {
+			t.Fatalf("swapped member_uid between plan and execute: status=%d err=%v, want 409", st, err)
+		}
+
+		if mutations.Load() != 0 {
+			t.Fatalf("rejected relink requests caused %d mutations", mutations.Load())
+		}
+	})
+
+	t.Run("5_adversarial_permanently_revoked_member_uid_fails_closed_409", func(t *testing.T) {
+		t.Parallel()
+		a, ownerEdPriv, ownerKeyID, _, _, selfUID, _, _, statusFn := newOwnerWithSelfAttest(t)
+		revokedUID := uuid.Must(uuid.NewV7()).String()
+
+		// Append permanent member revocation for revokedUID without any local attestations for bob.
+		_, _, _, _, err := a.appendAndDistributeRevocationWithClients(
+			context.Background(), ownerEdPriv, ownerKeyID,
+			[]penlock.RevocationTarget{{TargetType: penlock.RevTargetMember, MemberID: revokedUID}},
+			statusFn, nil, nil,
+		)
+		if err != nil {
+			t.Fatalf("append revocation: %v", err)
+		}
+
+		var mutations atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && r.URL.Path == "/api/admin/members" {
+				body, _ := json.Marshal([]adminMemberRecord{
+					{UID: selfUID, Handle: "owner", Role: penlock.RoleOwner, Status: "active"},
+					{UID: revokedUID, Handle: "bob", Role: penlock.RoleMember, Status: "active"},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			}
+			mutations.Add(1)
+			return jsonResp(http.StatusOK, `{"ok":true}`), nil
+		})}
+
+		if _, st, err := a.executePlanPenLockRelink(context.Background(), statusFn, hc, "bob"); err == nil || st != http.StatusConflict || !strings.Contains(err.Error(), "permanently revoked") {
+			t.Fatalf("PlanRelink(revoked pre-Pen-Lock member): status=%d err=%v, want 409", st, err)
+		}
+		if _, st, err := a.executePenLockRelink(context.Background(), nil, statusFn, nil, hc, PenLockRelinkReq{
+			Handle:                         "bob",
+			Confirmed:                      true,
+			ConfirmedMemberUID:             revokedUID,
+			ConfirmedRevocationTargetsHash: hashRevocationTargets(nil),
+		}); err == nil || st != http.StatusConflict || !strings.Contains(err.Error(), "permanently revoked") {
+			t.Fatalf("Relink(revoked pre-Pen-Lock member): status=%d err=%v, want 409", st, err)
+		}
+		if mutations.Load() != 0 {
+			t.Fatalf("revoked member relink caused %d mutations", mutations.Load())
+		}
+	})
+
+	t.Run("6_adversarial_removed_suspended_invalid_uid_and_unknown_members_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		a, _, _, _, _, selfUID, _, _, statusFn := newOwnerWithSelfAttest(t)
+		removedUID := uuid.Must(uuid.NewV7()).String()
+		suspendedUID := uuid.Must(uuid.NewV7()).String()
+		emptyStatusUID := uuid.Must(uuid.NewV7()).String()
+		dupUID1 := uuid.Must(uuid.NewV7()).String()
+		dupUID2 := uuid.Must(uuid.NewV7()).String()
+
+		var mutations atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && r.URL.Path == "/api/admin/members" {
+				body, _ := json.Marshal([]adminMemberRecord{
+					{UID: selfUID, Handle: "owner", Role: penlock.RoleOwner, Status: "active"},
+					{UID: removedUID, Handle: "gone", Role: penlock.RoleMember, Status: "removed"},
+					{UID: suspendedUID, Handle: "paused", Role: penlock.RoleMember, Status: "suspended"},
+					{UID: emptyStatusUID, Handle: "blank", Role: penlock.RoleMember, Status: ""},
+					{UID: "not-a-uuidv7", Handle: "baduid", Role: penlock.RoleMember, Status: "active"},
+					{UID: dupUID1, Handle: "dup", Role: penlock.RoleMember, Status: "active"},
+					{UID: dupUID2, Handle: "dup", Role: penlock.RoleMember, Status: "active"},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			}
+			mutations.Add(1)
+			return jsonResp(http.StatusOK, `{"ok":true}`), nil
+		})}
+
+		cases := []struct {
+			handle     string
+			uid        string
+			wantStatus int
+		}{
+			{"gone", removedUID, http.StatusConflict},
+			{"paused", suspendedUID, http.StatusConflict},
+			{"blank", emptyStatusUID, http.StatusConflict},
+			{"baduid", "not-a-uuidv7", http.StatusBadGateway},
+			{"dup", dupUID1, http.StatusBadGateway},
+			{"nobody", uuid.Must(uuid.NewV7()).String(), http.StatusNotFound},
+		}
+		for _, tc := range cases {
+			if _, st, err := a.executePlanPenLockRelink(context.Background(), statusFn, hc, tc.handle); err == nil || st != tc.wantStatus {
+				t.Errorf("PlanRelink(%s): status=%d err=%v, want %d", tc.handle, st, err, tc.wantStatus)
+			}
+			if _, st, err := a.executePenLockRelink(context.Background(), nil, statusFn, nil, hc, PenLockRelinkReq{
+				Handle:                         tc.handle,
+				Confirmed:                      true,
+				ConfirmedMemberUID:             tc.uid,
+				ConfirmedRevocationTargetsHash: hashRevocationTargets(nil),
+			}); err == nil || st != tc.wantStatus {
+				t.Errorf("Relink(%s): status=%d err=%v, want %d", tc.handle, st, err, tc.wantStatus)
+			}
+		}
+		if mutations.Load() != 0 {
+			t.Fatalf("rejected members caused %d mutations", mutations.Load())
+		}
+	})
+
+	t.Run("7_adversarial_control_tricks_relink_into_targeting_self_403", func(t *testing.T) {
+		t.Parallel()
+		a, _, _, _, _, selfUID, _, _, statusFn := newOwnerWithSelfAttest(t)
+
+		var mutations atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && r.URL.Path == "/api/admin/members" {
+				body, _ := json.Marshal([]adminMemberRecord{
+					{UID: selfUID, Handle: "owner", Role: penlock.RoleOwner, Status: "active"},
+					// Malicious control maps unattested handle "ghost" to Owner's own selfUID!
+					{UID: selfUID, Handle: "ghost", Role: penlock.RoleMember, Status: "active"},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			}
+			mutations.Add(1)
+			return jsonResp(http.StatusOK, `{"ok":true}`), nil
+		})}
+
+		if _, st, err := a.executePlanPenLockRelink(context.Background(), statusFn, hc, "ghost"); err == nil || st != http.StatusForbidden {
+			t.Fatalf("PlanRelink(ghost -> selfUID): status=%d err=%v, want 403", st, err)
+		}
+		if _, st, err := a.executePenLockRelink(context.Background(), nil, statusFn, nil, hc, PenLockRelinkReq{
+			Handle:                         "ghost",
+			Confirmed:                      true,
+			ConfirmedMemberUID:             selfUID,
+			ConfirmedRevocationTargetsHash: hashRevocationTargets(nil),
+		}); err == nil || st != http.StatusForbidden {
+			t.Fatalf("Relink(ghost -> selfUID): status=%d err=%v, want 403", st, err)
+		}
+		if mutations.Load() != 0 {
+			t.Fatalf("self-target attack caused %d mutations", mutations.Load())
+		}
+	})
+
+	t.Run("8_kick_and_demote_still_refuse_unattested_members", func(t *testing.T) {
+		t.Parallel()
+		a, _, _, _, _, selfUID, _, _, statusFn := newOwnerWithSelfAttest(t)
+		bobUID := uuid.Must(uuid.NewV7()).String()
+
+		var httpCalls atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			httpCalls.Add(1)
+			if r.Method == http.MethodGet && r.URL.Path == "/api/admin/members" {
+				body, _ := json.Marshal([]adminMemberRecord{
+					{UID: selfUID, Handle: "owner", Role: penlock.RoleOwner, Status: "active"},
+					{UID: bobUID, Handle: "bob", Role: penlock.RoleAdmin, Status: "active"},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			}
+			return jsonResp(http.StatusOK, `{"ok":true}`), nil
+		})}
+
+		// Kick MUST still refuse unattested member with 404 without calling /api/admin/members!
+		if _, st, err := a.executePenLockKickWithDeps(context.Background(), statusFn, nil, hc, "bob", nil, nil); err == nil || st != http.StatusNotFound || !strings.Contains(err.Error(), "not found in locally verified Pen Lock state") {
+			t.Fatalf("kick(unattested bob): status=%d err=%v, want 404 local-only error", st, err)
+		}
+		if httpCalls.Load() != 0 {
+			t.Fatalf("kick MUST NOT consult control for unattested member (got %d calls)", httpCalls.Load())
+		}
+
+		// Demote MUST still refuse unattested member with 404!
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/pen-lock/demote", strings.NewReader(`{"handle":"bob"}`))
+		a.rpcPenLockDemote(rec, req)
+		if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "not found in locally verified Pen Lock state") {
+			t.Fatalf("demote(unattested bob): status=%d body=%q, want 404 local-only error", rec.Code, rec.Body.String())
+		}
+		if len(a.PenLockMgr.PinStateSnapshot().RevocationEntries) != 0 {
+			t.Fatal("kick/demote on unattested member must not append revocations")
 		}
 	})
 }

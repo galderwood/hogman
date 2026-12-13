@@ -308,7 +308,7 @@ function Invoke-HogmanStart([hashtable]$State, [string]$ExpectedHostArg, [bool]$
             default { Die "the download failed; try again" }
         }
         Say "Installed $destPath"
-        Say "  Next: run & `"$destPath`" connect"
+        Say "  Next: run & `"$destPath`" join <code> (or & `"$destPath`" join --server <code> for an always-on server)"
         return
     }
 
@@ -352,7 +352,7 @@ function Invoke-HogmanStart([hashtable]$State, [string]$ExpectedHostArg, [bool]$
         if (Test-Path -LiteralPath $legacyPath) {
             Say "  note: once updated, you can delete $legacyPath"
         }
-        Say "  (to join another pen later, run: $destPath '<invite link>')"
+        Say "  (to join another pen later, run: $destPath join '<code>' or $destPath join --server '<code>')"
         $global:LASTEXITCODE = 0
         & $destPath update
         if ($null -ne $LASTEXITCODE) { $State.ExitCode = [int]$LASTEXITCODE }
@@ -474,6 +474,17 @@ function Invoke-HogmanStart([hashtable]$State, [string]$ExpectedHostArg, [bool]$
         2 { Die "there's no hogman for Windows $arch yet" }
         4 { Die "could not write $destPath (check permissions on $homeDir)" }
         default { Die "the download failed; try again" }
+    }
+
+    # Unless the caller passed an explicit subcommand (e.g. share, join) or --version,
+    # route through `hogman join` (or `hogman join --server` for server setup codes).
+    $needsJoinSub = ($ExtraArgs.Count -eq 0) -or ($ExtraArgs[0] -like "-*" -and $ExtraArgs[0] -ne "--version")
+    if ($needsJoinSub) {
+        if ($link -match '/join#s=' -or ($link -match '/join#k=' -and $link -match 'for=share')) {
+            $ExtraArgs = @("join", "--server") + @($ExtraArgs)
+        } else {
+            $ExtraArgs = @("join") + @($ExtraArgs)
+        }
     }
 
     $global:LASTEXITCODE = 0

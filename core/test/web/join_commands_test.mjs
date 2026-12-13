@@ -113,7 +113,7 @@ test('buildJoinCommands generates compact zsh-safe and PowerShell-safe start and
   );
   assert.equal(
     personalJoin.manualCmd,
-    `curl -fsS -o hogman "https://${HOST}/join/dl/hogman-$(uname -s)-$(uname -m)" && chmod +x hogman && ./hogman '${link}'`,
+    `curl -fsS -o hogman "https://${HOST}/join/dl/hogman-$(uname -s)-$(uname -m)" && chmod +x hogman && ./hogman join '${link}'`,
   );
 
   const shareLink = `https://${HOST}/join#k=hskey-TEST&for=share`;
@@ -192,10 +192,10 @@ test('buildJoinCommands generates compact zsh-safe and PowerShell-safe start and
   // Direct helpers match buildJoinCommands output.
   assert.equal(buildStartCommand(HOST, link), personalJoin.startCmd);
   assert.equal(buildStartStdinCommand(HOST), personalJoin.startStdinCmd);
-  assert.equal(buildManualCommand(HOST, link), personalJoin.manualCmd);
+  assert.equal(buildManualCommand(HOST, link, 'join '), personalJoin.manualCmd);
   assert.equal(buildWindowsStartCommand(HOST, link), personalJoin.winStartCmd);
   assert.equal(buildWindowsStartStdinCommand(HOST), personalJoin.winStartStdinCmd);
-  assert.equal(buildWindowsManualCommand(HOST, link), personalJoin.winManualCmd);
+  assert.equal(buildWindowsManualCommand(HOST, link, 'join '), personalJoin.winManualCmd);
 
   // --link-stdin / -LinkStdin forms keep the secret key completely out of the command line.
   assert.equal(
@@ -706,6 +706,7 @@ test('initJoinPage renders mobile QR pen-code card on phones and desktop pen-cod
     assert.equal(elems.get('main').hidden, true);
     assert.equal(elems.get('mobile-pen-code').hidden, false);
     assert.equal(elems.get('mobile-pen-code-val').textContent, 'example/k7m4-p9x2-q3w8');
+    assert.equal(elems.get('mobile-pen-code-cmd-arg').textContent, 'example/k7m4-p9x2-q3w8');
     await elems.get('mobile-copy-code').onclick();
     await elems.get('mobile-copy-link').onclick();
     assert.deepEqual(copied, ['example/k7m4-p9x2-q3w8', `https://${HOST}/join#c=k7m4-p9x2-q3w8`]);

@@ -29,6 +29,9 @@
   const UNSAFE_URL_CHARS_RE = /[\s\u0000-\u001f\u007f-\u009f\p{Cf}]/u;
   const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
   const SAFE_URL_PATH_RE = /^[a-z0-9/_-]*$/i;
+  const SAFE_CONNECT_TOKEN_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\/[a-z0-9_-]+\.[a-z0-9_-]+$/i;
+  const SAFE_JOIN_ARG_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\/[a-z0-9_-]+(?:\.[a-z0-9_-]+)?$/i;
+  const SAFE_DEVICE_JOIN_URL_RE = /^https:\/\/[a-z0-9.-]+\/join#[a-z0-9=_-]+$/i;
 
   const AUDIT_ACTION_LABELS = Object.assign(Object.create(null), {
     "member.add": "member added",
@@ -67,20 +70,29 @@
     csrfToken: "",
     pens: [],
     activeZone: "",
-    activeTab: "home",
+    activeView: "home",
+    machineReturnView: "home",
     overview: null,
-    // Computer detail view state
+    // Server detail view state
     activeMachine: null, // { consoleFQDN, shortName, displayName, hostname, removeDeviceID, canManage, online }
     machineOverview: null,
-    // Connect a computer modal state
+    // Inline Connect a server state (Servers view)
     connectOS: "unix",
     connectCode: "",
-    connectApprovedResult: null, // { displayName, consoleApproved, targetMachine, warnings }
-    // Add personal device modal state
+    connectBaselinePendingKeys: null,
+    connectReqSeq: 0,
+    connectGenInFlight: false,
+    // Inline Add a device state (Devices view)
     addDeviceLink: "",
     addDeviceShort: "",
+    addDeviceCLI: "",
     addDeviceReqSeq: 0,
-    // Activity tab state (admin-only, lazily loaded)
+    // Inline Invite a person state (Members view)
+    inviteToken: "",
+    inviteCmd: "",
+    inviteReqSeq: 0,
+    inviteInFlight: false,
+    // Activity view state (admin-only, lazily loaded)
     auditEntries: [],
     auditLoadedZone: "",
     auditShown: 25,
@@ -96,13 +108,13 @@
     portNameDirty: false,
     // Dangerous-target 409 confirmation state
     pendingDangerShare: null, // { payload, kind, confirmToken, onSuccess, onReset }
-    // Monotonic request guards (SF-4)
+    // Monotonic request guards
     penReqSeq: 0,
     machineReqSeq: 0,
     folderReqSeq: 0,
-    // UI interaction guards (prevent auto-poll from clobbering edits)
+    // UI interaction guards (prevent auto-poll from clobbering edits/confirmations)
     editingInlineKey: "",
-    pendingNameDrafts: Object.create(null),
+    confirmingRejectKeys: new Set(),
     armedButtons: new Map(),
     pollTimer: null,
     pollInFlight: false,
@@ -127,33 +139,98 @@
     penUnavailableActions: document.getElementById("pen-unavailable-actions"),
 
     penWorkspace: document.getElementById("pen-workspace"),
+    sidebarNav: document.getElementById("sidebar-nav"),
+    navHome: document.getElementById("nav-home"),
+    navServers: document.getElementById("nav-servers"),
+    navDevices: document.getElementById("nav-devices"),
+    navMembers: document.getElementById("nav-members"),
+    navActivity: document.getElementById("nav-activity"),
+    navSettings: document.getElementById("nav-settings"),
+    badgeServers: document.getElementById("badge-servers"),
+    badgeDevices: document.getElementById("badge-devices"),
+
     billingBanner: document.getElementById("billing-banner"),
     nonSignerBanner: document.getElementById("non-signer-banner"),
-    mainTabs: document.getElementById("main-tabs"),
-    tabMembers: document.getElementById("tab-members"),
-    tabActivity: document.getElementById("tab-activity"),
+
     viewHome: document.getElementById("view-home"),
-    viewMembers: document.getElementById("view-members"),
+    viewServers: document.getElementById("view-servers"),
     viewDevices: document.getElementById("view-devices"),
+    viewMembers: document.getElementById("view-members"),
     viewActivity: document.getElementById("view-activity"),
     viewSettings: document.getElementById("view-settings"),
 
-    pendingSection: document.getElementById("pending-section"),
-    pendingCountPill: document.getElementById("pending-count-pill"),
-    pendingList: document.getElementById("pending-list"),
-    connectComputerBtn: document.getElementById("connect-computer-btn"),
-    machinesList: document.getElementById("machines-list"),
+    // Home view
+    homeServersList: document.getElementById("home-servers-list"),
     sitesList: document.getElementById("sites-list"),
-    invitePersonBtn: document.getElementById("invite-person-btn"),
-    membersList: document.getElementById("members-list"),
+
+    // Servers view
+    serversApprovedBanner: document.getElementById("servers-approved-banner"),
+    serversPendingSection: document.getElementById("servers-pending-section"),
+    serversPendingCount: document.getElementById("servers-pending-count"),
+    serversPendingList: document.getElementById("servers-pending-list"),
+    connectOsUnix: document.getElementById("connect-os-unix"),
+    connectOsWin: document.getElementById("connect-os-win"),
+    connectInstallHint: document.getElementById("connect-install-hint"),
+    connectDlGrid: document.getElementById("connect-dl-grid"),
+    connectInstallCmdBox: document.getElementById("connect-install-cmd-box"),
+    connectInstallCmd: document.getElementById("connect-install-cmd"),
+    connectInstallCopy: document.getElementById("connect-install-copy"),
+    connectRunHint: document.getElementById("connect-run-hint"),
+    connectNonSignerNote: document.getElementById("connect-nonsigner-note"),
+    connectCodeControls: document.getElementById("connect-code-controls"),
+    connectGenCodeBtn: document.getElementById("connect-gen-code-btn"),
+    connectCodeExpiry: document.getElementById("connect-code-expiry"),
+    connectCodeError: document.getElementById("connect-code-error"),
+    connectCodeBox: document.getElementById("connect-code-box"),
+    connectCodeLabel: document.getElementById("connect-code-label"),
+    connectCodeValue: document.getElementById("connect-code-value"),
+    connectCodeCopy: document.getElementById("connect-code-copy"),
+    connectListeningRow: document.getElementById("connect-listening-row"),
+    serversList: document.getElementById("servers-list"),
+
+    // Devices view
+    devicesPendingSection: document.getElementById("devices-pending-section"),
+    devicesPendingCount: document.getElementById("devices-pending-count"),
+    devicesPendingList: document.getElementById("devices-pending-list"),
     addDeviceBtn: document.getElementById("add-device-btn"),
+    addDeviceLoading: document.getElementById("add-device-loading"),
+    addDeviceError: document.getElementById("add-device-error"),
+    addDeviceResult: document.getElementById("add-device-result"),
+    addDeviceLinkValue: document.getElementById("add-device-link-value"),
+    addDeviceLinkCopy: document.getElementById("add-device-link-copy"),
+    addDeviceExpiry: document.getElementById("add-device-expiry"),
+    addDeviceShortBox: document.getElementById("add-device-short-box"),
+    addDeviceShortValue: document.getElementById("add-device-short-value"),
+    addDeviceShortCopy: document.getElementById("add-device-short-copy"),
+    addDeviceCliBox: document.getElementById("add-device-cli-box"),
+    addDeviceCliValue: document.getElementById("add-device-cli-value"),
+    addDeviceCliCopy: document.getElementById("add-device-cli-copy"),
+    addDevicePenLockNote: document.getElementById("add-device-penlock-note"),
     devicesList: document.getElementById("devices-list"),
+
+    // Members view
+    inviteNonSignerNote: document.getElementById("invite-nonsigner-note"),
+    inviteForm: document.getElementById("invite-form"),
+    inviteHandle: document.getElementById("invite-handle"),
+    inviteRole: document.getElementById("invite-role"),
+    inviteSubmitBtn: document.getElementById("invite-submit-btn"),
+    inviteError: document.getElementById("invite-error"),
+    inviteResultBox: document.getElementById("invite-result-box"),
+    inviteResultLabel: document.getElementById("invite-result-label"),
+    inviteCmdValue: document.getElementById("invite-cmd-value"),
+    inviteCmdCopy: document.getElementById("invite-cmd-copy"),
+    inviteTokenCopy: document.getElementById("invite-token-copy"),
+    membersList: document.getElementById("members-list"),
+
+    // Activity view
     activityCount: document.getElementById("activity-count"),
     activityRefreshBtn: document.getElementById("activity-refresh-btn"),
     activityError: document.getElementById("activity-error"),
     activityList: document.getElementById("activity-list"),
     activityMoreRow: document.getElementById("activity-more-row"),
     activityMoreBtn: document.getElementById("activity-more-btn"),
+
+    // Settings view
     settingsAccountSlot: document.getElementById("settings-account-slot"),
     settingsBody: document.getElementById("settings-body"),
     penDeleteSection: document.getElementById("pen-delete-section"),
@@ -168,7 +245,7 @@
     penDeleteSubmitBtn: document.getElementById("pen-delete-submit-btn"),
     penDeleteCancelBtn: document.getElementById("pen-delete-cancel-btn"),
 
-    // Computer detail view
+    // Server detail view
     machineDetailView: document.getElementById("machine-detail-view"),
     machineBackBtn: document.getElementById("machine-back-btn"),
     machineDetailName: document.getElementById("machine-detail-name"),
@@ -218,60 +295,6 @@
     portShareError: document.getElementById("port-share-error"),
     portCancelBtn: document.getElementById("port-cancel-btn"),
     portSubmitBtn: document.getElementById("port-submit-btn"),
-
-    // Connect computer modal
-    connectModal: document.getElementById("connect-modal"),
-    connectModalClose: document.getElementById("connect-modal-close"),
-    connectOsUnix: document.getElementById("connect-os-unix"),
-    connectOsWin: document.getElementById("connect-os-win"),
-    connectInstallHint: document.getElementById("connect-install-hint"),
-    connectDlGrid: document.getElementById("connect-dl-grid"),
-    connectInstallCmdBox: document.getElementById("connect-install-cmd-box"),
-    connectInstallCmd: document.getElementById("connect-install-cmd"),
-    connectInstallCopy: document.getElementById("connect-install-copy"),
-    connectRunHint: document.getElementById("connect-run-hint"),
-    connectRunCmd: document.getElementById("connect-run-cmd"),
-    connectRunCopy: document.getElementById("connect-run-copy"),
-    connectNonSignerNote: document.getElementById("connect-nonsigner-note"),
-    connectCodeControls: document.getElementById("connect-code-controls"),
-    connectGenCodeBtn: document.getElementById("connect-gen-code-btn"),
-    connectCodeExpiry: document.getElementById("connect-code-expiry"),
-    connectCodeError: document.getElementById("connect-code-error"),
-    connectCodeBox: document.getElementById("connect-code-box"),
-    connectCodeValue: document.getElementById("connect-code-value"),
-    connectCodeCopy: document.getElementById("connect-code-copy"),
-    connectStep3Body: document.getElementById("connect-step3-body"),
-    connectDoneBtn: document.getElementById("connect-done-btn"),
-
-    // Invite modal
-    inviteModal: document.getElementById("invite-modal"),
-    inviteModalClose: document.getElementById("invite-modal-close"),
-    inviteForm: document.getElementById("invite-form"),
-    inviteHandle: document.getElementById("invite-handle"),
-    inviteRole: document.getElementById("invite-role"),
-    inviteError: document.getElementById("invite-error"),
-    inviteResultBox: document.getElementById("invite-result-box"),
-    inviteResultLabel: document.getElementById("invite-result-label"),
-    inviteTokenValue: document.getElementById("invite-token-value"),
-    inviteTokenCopy: document.getElementById("invite-token-copy"),
-    inviteCancelBtn: document.getElementById("invite-cancel-btn"),
-    inviteSubmitBtn: document.getElementById("invite-submit-btn"),
-
-    // Add personal device modal
-    addDeviceModal: document.getElementById("add-device-modal"),
-    addDeviceModalClose: document.getElementById("add-device-modal-close"),
-    addDeviceLoading: document.getElementById("add-device-loading"),
-    addDeviceError: document.getElementById("add-device-error"),
-    addDeviceResult: document.getElementById("add-device-result"),
-    addDeviceLinkValue: document.getElementById("add-device-link-value"),
-    addDeviceLinkCopy: document.getElementById("add-device-link-copy"),
-    addDeviceExpiry: document.getElementById("add-device-expiry"),
-    addDeviceShortBox: document.getElementById("add-device-short-box"),
-    addDeviceShortValue: document.getElementById("add-device-short-value"),
-    addDeviceShortCopy: document.getElementById("add-device-short-copy"),
-    addDevicePenLockNote: document.getElementById("add-device-penlock-note"),
-    addDeviceNewBtn: document.getElementById("add-device-new-btn"),
-    addDeviceDoneBtn: document.getElementById("add-device-done-btn"),
 
     // Dangerous target confirmation modal (HTTP 409)
     dangerConfirmModal: document.getElementById("danger-confirm-modal"),
@@ -506,15 +529,15 @@
     }, o.durationMs || 6500);
   }
 
-  function showSuccessBanner(text, actionLabel, onAction) {
-    els.successBanner.replaceChildren();
-    els.successBanner.appendChild(el("span", "", text));
+  function renderGreenActionBanner(targetEl, text, actionLabel, onAction) {
+    targetEl.replaceChildren();
+    targetEl.appendChild(el("span", "", text));
     const actions = el("div", "panel-actions");
     if (actionLabel && typeof onAction === "function") {
       const actBtn = el("button", "btn btn-primary btn-sm", actionLabel);
       actBtn.type = "button";
       actBtn.addEventListener("click", () => {
-        els.successBanner.hidden = true;
+        targetEl.hidden = true;
         onAction();
       });
       actions.appendChild(actBtn);
@@ -522,11 +545,27 @@
     const dismiss = el("button", "btn btn-secondary btn-sm", "Dismiss");
     dismiss.type = "button";
     dismiss.addEventListener("click", () => {
-      els.successBanner.hidden = true;
+      targetEl.hidden = true;
     });
     actions.appendChild(dismiss);
-    els.successBanner.appendChild(actions);
-    els.successBanner.hidden = false;
+    targetEl.appendChild(actions);
+    targetEl.hidden = false;
+  }
+
+  function showSuccessBanner(text, actionLabel, onAction) {
+    renderGreenActionBanner(els.successBanner, text, actionLabel, onAction);
+  }
+
+  function showServersApprovedBanner(displayName, targetMachine, warnings) {
+    const msg = warnings && warnings.length
+      ? displayName + " is approved and connected. Note: " + warnings.join(" ")
+      : displayName + " is now approved and connected.";
+    renderGreenActionBanner(
+      els.serversApprovedBanner,
+      msg,
+      targetMachine ? "Open & share files →" : "",
+      targetMachine ? () => openMachineDetail(targetMachine) : null
+    );
   }
 
   async function copyText(text, btn, idleLabel) {
@@ -803,30 +842,35 @@
     return Boolean(pen.penLockEnabled && me.canSignPenLock);
   }
 
-  function normalizePendingItem(raw) {
-    const nodePubKeyHex = raw.node_pubkey_hex || "";
+  function normalizePendingApproval(raw) {
+    const nodePubKeyHex = String(raw.node_pubkey_hex || "").trim();
+    const rawDevID = Number(raw.device_id || 0);
+    const deviceID = Number.isFinite(rawDevID) && rawDevID > 0 ? Math.floor(rawDevID) : 0;
     const deviceName = raw.device_name || raw.hostname || raw.target || "New computer";
     const handle = raw.handle || raw.owner || "";
     const kind = String(raw.kind || "personal").toLowerCase();
-    const sasCode = raw.sas_code || raw.verified_sas || raw.device_sas || raw.sas || "";
+    const sasCode = String(raw.sas_code || raw.verified_sas || raw.device_sas || raw.sas || "").trim();
     const sasWords = Array.isArray(raw.sas_words)
       ? raw.sas_words.join(" · ")
       : String(raw.sas_words || "");
-    const consoleFQDN = raw.console_fqdn || "";
-    const consoleShortName = raw.console_short_name || "";
-    const consoleSiteSASCode = raw.console_site_sas_code || "";
+    const consoleFQDN = String(raw.console_fqdn || "").trim();
+    const consoleShortName = String(raw.console_short_name || "").trim();
+    const consoleSiteSASCode = String(raw.console_site_sas_code || "").trim();
     const consoleSiteSASWords = Array.isArray(raw.console_site_sas_words)
       ? raw.console_site_sas_words.join(" · ")
       : String(raw.console_site_sas_words || "");
+    const isServer = kind === "server" || Boolean(consoleShortName || consoleFQDN);
     return {
       raw,
       key: nodePubKeyHex || (deviceName + ":" + handle),
       nodePubKeyHex,
+      deviceID,
+      canReject: Boolean(raw.can_reject),
       memberUID: raw.member_uid || "",
       deviceName,
       handle,
       kind,
-      isComputer: kind === "server" || Boolean(consoleShortName || consoleFQDN),
+      isServer,
       sasCode,
       sasWords,
       consoleFQDN,
@@ -840,7 +884,7 @@
     const consoleFQDN = raw.console_fqdn || "";
     const shortName = raw.console_short_name || raw.short_name || shortNameFromFQDN(consoleFQDN, zone);
     const hostname = raw.device_name || raw.hostname || "";
-    const displayName = raw.display_name || raw.note || hostname || shortName || "Computer";
+    const displayName = raw.display_name || raw.note || hostname || shortName || "Server";
     const siteSASCode = raw.site_sas_code || raw.site_sas || raw.console_site_sas || "";
     const siteSASWords = Array.isArray(raw.site_sas_words)
       ? raw.site_sas_words.join(" · ")
@@ -889,6 +933,12 @@
       serverTarget: raw.server_target || raw.server_node_key || raw.node_pubkey_hex || raw.device_name || "",
       removeDeviceID,
     };
+  }
+
+  function snapshotPendingKeys() {
+    if (!state.overview) return null;
+    const pendingRaw = Array.isArray(state.overview.pending_approvals) ? state.overview.pending_approvals : [];
+    return new Set(pendingRaw.map((raw) => normalizePendingApproval(raw).key));
   }
 
   // --- Header & Pen Switcher ---
@@ -940,27 +990,50 @@
     els.penlockPill.hidden = false;
   }
 
-  // --- Tabs & Views ---
+  // --- Sidebar Navigation & Action Badges ---
 
-  function setActiveTab(tab) {
+  function updateSidebarBadge(badgeEl, count) {
+    if (count > 0) {
+      badgeEl.textContent = String(count);
+      badgeEl.setAttribute("aria-label", count + " waiting for approval");
+      badgeEl.hidden = false;
+    } else {
+      badgeEl.textContent = "";
+      badgeEl.removeAttribute("aria-label");
+      badgeEl.hidden = true;
+    }
+  }
+
+  function setActiveView(view) {
     const me = getMeInfo();
-    if ((tab === "members" || tab === "activity") && !me.isAdmin) tab = "home";
-    state.activeTab = tab;
+    const validViews = ["home", "servers", "devices", "members", "activity", "settings"];
+    if (!validViews.includes(view)) view = "home";
+    if ((view === "members" || view === "activity") && !me.isAdmin) view = "home";
+
+    state.activeView = view;
     state.editingInlineKey = "";
+    state.confirmingRejectKeys.clear();
     clearArmedButtons();
 
-    els.mainTabs.querySelectorAll(".tab-btn").forEach((b) => {
-      const active = b.dataset.tab === tab;
+    els.sidebarNav.querySelectorAll(".nav-item").forEach((b) => {
+      const active = b.dataset.view === view;
       b.classList.toggle("active", active);
-      b.setAttribute("aria-selected", String(active));
+      if (active) b.setAttribute("aria-current", "page");
+      else b.removeAttribute("aria-current");
     });
 
-    els.viewHome.hidden = tab !== "home";
-    els.viewMembers.hidden = tab !== "members";
-    els.viewDevices.hidden = tab !== "devices";
-    els.viewActivity.hidden = tab !== "activity";
-    els.viewSettings.hidden = tab !== "settings";
-    if (tab === "activity" && me.isAdmin && state.auditLoadedZone !== state.activeZone) {
+    els.viewHome.hidden = view !== "home";
+    els.viewServers.hidden = view !== "servers";
+    els.viewDevices.hidden = view !== "devices";
+    els.viewMembers.hidden = view !== "members";
+    els.viewActivity.hidden = view !== "activity";
+    els.viewSettings.hidden = view !== "settings";
+
+    if (view === "servers") {
+      renderConnectOSContent();
+      syncConnectControls();
+    }
+    if (view === "activity" && me.isAdmin && state.auditLoadedZone !== state.activeZone) {
       loadActivity(false);
     }
     schedulePoll();
@@ -990,10 +1063,79 @@
     els.penUnavailable.hidden = false;
   }
 
-  // --- Pending Approvals (shared by Home Banner and Connect Modal Step 3) ---
+  // --- Transient State Cleanup on Pen Switch ---
 
-  function buildPendingApprovalCard(item, opts) {
-    const inModal = Boolean(opts && opts.inModal);
+  function clearConnectCodeState() {
+    state.connectCode = "";
+    state.connectBaselinePendingKeys = null;
+    els.connectCodeValue.textContent = "";
+    els.connectCodeExpiry.textContent = "";
+    els.connectCodeBox.hidden = true;
+    els.connectListeningRow.hidden = true;
+    els.connectCodeError.hidden = true;
+    els.connectGenCodeBtn.textContent = "Generate setup command";
+  }
+
+  function clearAddDeviceState() {
+    state.addDeviceReqSeq++;
+    state.addDeviceLink = "";
+    state.addDeviceShort = "";
+    state.addDeviceCLI = "";
+    els.addDeviceLoading.hidden = true;
+    els.addDeviceError.hidden = true;
+    els.addDeviceResult.hidden = true;
+    els.addDeviceLinkValue.textContent = "";
+    els.addDeviceShortValue.textContent = "";
+    els.addDeviceShortBox.hidden = true;
+    els.addDeviceCliValue.textContent = "";
+    els.addDeviceCliBox.hidden = true;
+    els.addDeviceExpiry.textContent = "";
+    els.addDevicePenLockNote.hidden = true;
+    els.addDeviceBtn.disabled = false;
+    els.addDeviceBtn.textContent = "Create a one-time join link";
+  }
+
+  function clearInviteState() {
+    state.inviteReqSeq++;
+    state.inviteInFlight = false;
+    state.inviteToken = "";
+    state.inviteCmd = "";
+    els.inviteHandle.value = "";
+    els.inviteRole.value = "member";
+    els.inviteError.hidden = true;
+    els.inviteResultBox.hidden = true;
+    els.inviteCmdValue.textContent = "";
+    els.inviteSubmitBtn.textContent = "Create invite code";
+  }
+
+  function resetPenTransientState() {
+    state.connectReqSeq++;
+    state.connectGenInFlight = false;
+    clearConnectCodeState();
+    els.serversApprovedBanner.hidden = true;
+    els.serversApprovedBanner.replaceChildren();
+    clearAddDeviceState();
+    clearInviteState();
+    state.auditEntries = [];
+    state.auditLoadedZone = "";
+    state.auditShown = 25;
+    state.auditReqSeq++;
+    state.penDeleteTarget = "";
+    resetPenDeleteForm();
+    els.billingBanner.hidden = true;
+    els.nonSignerBanner.hidden = true;
+    els.successBanner.hidden = true;
+    state.editingInlineKey = "";
+    state.confirmingRejectKeys.clear();
+    clearArmedButtons();
+    closeFolderModal();
+    closePortModal();
+    closeDangerConfirmModal();
+  }
+
+  // --- Pending Approval Cards (used on Servers & Devices views) ---
+
+  function buildPendingApprovalCard(item) {
     const canSign = canPerformPenLockSigning();
     const card = el("div", "row-card row-card-amber");
 
@@ -1001,7 +1143,7 @@
     const left = el("div", "row-left");
     const titleLine = el("div", "row-title-line");
     titleLine.appendChild(el("span", "row-title", item.deviceName));
-    titleLine.appendChild(makeBadge("amber", item.isComputer ? "Computer" : "Personal device", false));
+    titleLine.appendChild(makeBadge("amber", item.isServer ? "Server" : "Personal device", false));
     if (item.handle) {
       titleLine.appendChild(makeBadge("muted", "Owner: " + item.handle, false));
     }
@@ -1010,12 +1152,25 @@
     card.appendChild(top);
 
     const hasConsoleSiteSAS = Boolean(item.consoleFQDN && item.consoleSiteSASCode);
-    if (item.sasCode || hasConsoleSiteSAS) {
+    const renderedConsoleSiteSAS = hasConsoleSiteSAS ? item.consoleSiteSASCode : "";
+    if (hasConsoleSiteSAS || item.sasCode) {
       const sasBlock = el("div", "sas-block");
-      if (item.sasCode) {
+      if (hasConsoleSiteSAS) {
+        const sasLine = el("div", "sas-line");
+        sasLine.appendChild(el("span", "", "Verify code matches that server:"));
+        sasLine.appendChild(el("span", "sas-code", renderedConsoleSiteSAS));
+        sasBlock.appendChild(sasLine);
+        if (item.consoleSiteSASWords) {
+          sasBlock.appendChild(el("div", "sas-words", item.consoleSiteSASWords));
+        }
+        const addrLine = el("div", "sas-line sas-addr-line");
+        addrLine.appendChild(el("span", "muted", "Console address:"));
+        addrLine.appendChild(el("code", "", item.consoleFQDN));
+        sasBlock.appendChild(addrLine);
+      } else {
         const sasLine = el("div", "sas-line");
         sasLine.appendChild(
-          el("span", "", item.isComputer ? "Verify code matches that computer:" : "Verify code matches that device:")
+          el("span", "", item.isServer ? "Verify code matches that server:" : "Verify code matches that device:")
         );
         sasLine.appendChild(el("span", "sas-code", item.sasCode));
         sasBlock.appendChild(sasLine);
@@ -1023,361 +1178,389 @@
           sasBlock.appendChild(el("div", "sas-words", item.sasWords));
         }
       }
-      if (hasConsoleSiteSAS) {
-        const siteWrap = item.sasCode ? el("div", "sas-divider") : sasBlock;
-        const consoleLine = el("div", "sas-line");
-        consoleLine.appendChild(el("span", "muted", "Console address:"));
-        consoleLine.appendChild(el("code", "", item.consoleFQDN));
-        siteWrap.appendChild(consoleLine);
-
-        const siteSASLine = el("div", "sas-line");
-        siteSASLine.appendChild(el("span", "", "Site check code:"));
-        siteSASLine.appendChild(el("span", "sas-code", item.consoleSiteSASCode));
-        siteWrap.appendChild(siteSASLine);
-        if (item.consoleSiteSASWords) {
-          siteWrap.appendChild(el("div", "sas-words", item.consoleSiteSASWords));
-        }
-        if (siteWrap !== sasBlock) sasBlock.appendChild(siteWrap);
-      }
       card.appendChild(sasBlock);
     }
 
-    const controls = el("div", "approve-controls");
-    let nameInput = null;
-    if (canSign && (item.consoleShortName || item.isComputer)) {
-      const nameWrap = el("div", "approve-name-field");
-      const inputId = (inModal ? "modal-approve-name-" : "approve-name-") + item.key.replace(/[^a-z0-9]/gi, "").slice(0, 12);
-      const lbl = el("label", "", "Name this computer");
-      lbl.setAttribute("for", inputId);
-      nameInput = el("input", "input-inline");
-      nameInput.type = "text";
-      nameInput.id = inputId;
-      nameInput.placeholder = "e.g. Office Mac, Living Room PC";
-      nameInput.value =
-        state.pendingNameDrafts[item.key] !== undefined
-          ? state.pendingNameDrafts[item.key]
-          : item.deviceName;
-      nameInput.addEventListener("input", () => {
-        state.pendingNameDrafts[item.key] = nameInput.value;
-      });
-      nameWrap.appendChild(lbl);
-      nameWrap.appendChild(nameInput);
-      controls.appendChild(nameWrap);
-    }
+    const errRow = el("div", "callout-inline-err");
+    errRow.setAttribute("role", "alert");
+    errRow.hidden = true;
+    card.appendChild(errRow);
 
+    const controls = el("div", "approve-controls");
     if (!canSign) {
       controls.appendChild(
         el("span", "muted", "Use your main device with Pen Lock signing enabled to approve.")
       );
-      card.appendChild(controls);
-      return card;
     }
 
-    const approveBtn = el("button", "btn btn-primary", "Approve");
-    approveBtn.type = "button";
-    approveBtn.addEventListener("click", async () => {
-      const chosenName = nameInput ? nameInput.value.trim() : "";
-      approveBtn.disabled = true;
-      approveBtn.textContent = "Approving…";
-      try {
-        const reqPayload = {
-          node_pubkey_hex: item.nodePubKeyHex,
-          member_uid: item.memberUID,
-          handle: item.handle,
-          kind: item.kind,
-          verified_sas: item.sasCode,
-          console_fqdn: item.consoleFQDN,
-          console_short_name: item.consoleShortName,
-          display_name: chosenName || item.deviceName,
-        };
-        if (item.consoleFQDN && item.consoleSiteSASCode) {
-          reqPayload.verified_console_site_sas = item.consoleSiteSASCode;
-        }
-        const res = await apiPost(penAPI("/approve-machine"), reqPayload);
-        delete state.pendingNameDrafts[item.key];
-        const approvedFQDN = (res && res.console_fqdn) || item.consoleFQDN;
-        const approvedName = chosenName || (res && res.display_name) || item.deviceName;
-        const approvedShort =
-          (res && res.console_short_name) ||
-          item.consoleShortName ||
-          shortNameFromFQDN(approvedFQDN, state.activeZone);
-        const consoleApproved = Boolean(res && res.console_approved && approvedFQDN);
-        const warnings = Array.isArray(res && res.warnings) ? res.warnings.filter(Boolean) : [];
+    const actionsWrap = el("div", "approve-actions");
 
-        await refreshCurrentPen(true);
+    function renderConfirmRejectActions() {
+      actionsWrap.replaceChildren();
+      const confirmBtn = el("button", "btn btn-danger btn-danger-armed", "Confirm reject");
+      confirmBtn.type = "button";
+      const cancelBtn = el("button", "btn btn-secondary", "Cancel");
+      cancelBtn.type = "button";
 
-        if (consoleApproved) {
-          const targetMachine = {
-            consoleFQDN: approvedFQDN,
-            shortName: approvedShort,
-            displayName: approvedName,
-            hostname: item.deviceName,
-            canManage: true,
-            online: true,
-          };
-          if (inModal) {
-            state.connectApprovedResult = {
-              displayName: approvedName,
-              consoleApproved: true,
-              targetMachine: targetMachine,
-              warnings: warnings,
-            };
-            renderConnectStep3();
-          } else {
-            const msg = warnings.length
-              ? approvedName + " is approved and connected. Note: " + warnings.join(" ")
-              : approvedName + " is now approved and connected.";
-            showSuccessBanner(msg, "Open & share files →", () => openMachineDetail(targetMachine));
-          }
-        } else if (approvedFQDN) {
-          const warnText = warnings.length
-            ? " " + warnings.join(" ")
-            : " Approve its console site under Connected computers to start sharing files.";
-          if (inModal) {
-            state.connectApprovedResult = {
-              displayName: approvedName,
-              consoleApproved: false,
-              targetMachine: null,
-              warnings: warnings,
-            };
-            renderConnectStep3();
-          } else {
-            showToast("Approved " + approvedName + "." + warnText, {
-              isError: warnings.length > 0,
-              durationMs: 9000,
-            });
-          }
-        } else {
-          const msg = warnings.length
-            ? "Approved " + approvedName + ". Note: " + warnings.join(" ")
-            : "Approved " + approvedName + ".";
-          showToast(msg, { durationMs: warnings.length ? 8500 : 6000 });
+      cancelBtn.addEventListener("click", () => {
+        state.confirmingRejectKeys.delete(item.key);
+        errRow.hidden = true;
+        renderDefaultActions();
+      });
+
+      confirmBtn.addEventListener("click", async () => {
+        errRow.hidden = true;
+        confirmBtn.disabled = true;
+        cancelBtn.disabled = true;
+        confirmBtn.textContent = "Rejecting…";
+        try {
+          await apiPost(penAPI("/reject-node"), {
+            node_pubkey_hex: item.nodePubKeyHex,
+            device_id: item.deviceID,
+          });
+          state.confirmingRejectKeys.delete(item.key);
+          showToast("Rejected " + item.deviceName + ".");
+          await refreshCurrentPen(true);
+        } catch (err) {
+          state.confirmingRejectKeys.delete(item.key);
+          errRow.textContent = "Could not reject: " + err.message;
+          errRow.hidden = false;
+          showToast("Could not reject: " + err.message, { isError: true });
+          renderDefaultActions();
         }
-      } catch (err) {
-        showToast("Could not approve: " + err.message, { isError: true });
-        approveBtn.disabled = false;
-        approveBtn.textContent = "Approve";
+      });
+
+      actionsWrap.appendChild(confirmBtn);
+      actionsWrap.appendChild(cancelBtn);
+    }
+
+    function renderDefaultActions() {
+      actionsWrap.replaceChildren();
+      let approveBtn = null;
+      let rejectBtn = null;
+
+      if (canSign) {
+        approveBtn = el("button", "btn btn-primary", "Approve");
+        approveBtn.type = "button";
+        approveBtn.addEventListener("click", async () => {
+          errRow.hidden = true;
+          approveBtn.disabled = true;
+          if (rejectBtn) rejectBtn.disabled = true;
+          approveBtn.textContent = "Approving…";
+          try {
+            const reqPayload = {
+              node_pubkey_hex: item.nodePubKeyHex,
+              member_uid: item.memberUID,
+              handle: item.handle,
+              kind: item.kind,
+              verified_sas: item.sasCode,
+              console_fqdn: item.consoleFQDN,
+              console_short_name: item.consoleShortName,
+              display_name: item.deviceName,
+            };
+            if (renderedConsoleSiteSAS) {
+              reqPayload.verified_console_site_sas = renderedConsoleSiteSAS;
+            }
+            const res = await apiPost(penAPI("/approve-machine"), reqPayload);
+            state.confirmingRejectKeys.delete(item.key);
+            const approvedFQDN = (res && res.console_fqdn) || item.consoleFQDN;
+            const approvedName = (res && res.display_name) || item.deviceName;
+            const approvedShort =
+              (res && res.console_short_name) ||
+              item.consoleShortName ||
+              shortNameFromFQDN(approvedFQDN, state.activeZone);
+            const consoleApproved = Boolean(res && res.console_approved && approvedFQDN);
+            const warnings = Array.isArray(res && res.warnings) ? res.warnings.filter(Boolean) : [];
+
+            const wasNewFromConnectFlow =
+              item.isServer &&
+              Boolean(state.connectCode) &&
+              (!state.connectBaselinePendingKeys || !state.connectBaselinePendingKeys.has(item.key));
+            if (wasNewFromConnectFlow) {
+              clearConnectCodeState();
+            }
+
+            await refreshCurrentPen(true);
+
+            if (consoleApproved) {
+              const targetMachine = {
+                consoleFQDN: approvedFQDN,
+                shortName: approvedShort,
+                displayName: approvedName,
+                hostname: item.deviceName,
+                canManage: true,
+                online: true,
+              };
+              if (state.activeView === "servers") {
+                showServersApprovedBanner(approvedName, targetMachine, warnings);
+              } else {
+                const msg = warnings.length
+                  ? approvedName + " is approved and connected. Note: " + warnings.join(" ")
+                  : approvedName + " is now approved and connected.";
+                showSuccessBanner(msg, "Open & share files →", () => openMachineDetail(targetMachine));
+              }
+            } else if (approvedFQDN) {
+              const warnText = warnings.length
+                ? " " + warnings.join(" ")
+                : " Approve its console site under Connected servers to start sharing files.";
+              showToast("Approved " + approvedName + "." + warnText, {
+                isError: warnings.length > 0,
+                durationMs: 9000,
+              });
+            } else {
+              const msg = warnings.length
+                ? "Approved " + approvedName + ". Note: " + warnings.join(" ")
+                : "Approved " + approvedName + ".";
+              showToast(msg, { durationMs: warnings.length ? 8500 : 6000 });
+            }
+          } catch (err) {
+            errRow.textContent = "Could not approve: " + err.message;
+            errRow.hidden = false;
+            showToast("Could not approve: " + err.message, { isError: true });
+            approveBtn.disabled = false;
+            if (rejectBtn) rejectBtn.disabled = false;
+            approveBtn.textContent = "Approve";
+          }
+        });
+        actionsWrap.appendChild(approveBtn);
       }
-    });
-    controls.appendChild(approveBtn);
-    card.appendChild(controls);
 
+      if (item.canReject) {
+        rejectBtn = el("button", "btn btn-danger", "Reject");
+        rejectBtn.type = "button";
+        rejectBtn.addEventListener("click", () => {
+          errRow.hidden = true;
+          state.confirmingRejectKeys.add(item.key);
+          renderConfirmRejectActions();
+        });
+        actionsWrap.appendChild(rejectBtn);
+      }
+    }
+
+    if (item.canReject && state.confirmingRejectKeys.has(item.key)) {
+      renderConfirmRejectActions();
+    } else {
+      renderDefaultActions();
+    }
+
+    if (actionsWrap.childNodes.length > 0) {
+      controls.appendChild(actionsWrap);
+    }
+    if (controls.childNodes.length > 0) {
+      card.appendChild(controls);
+    }
+
+    return card;
+  }
+
+  // --- Shared Server Card Builder ---
+
+  function buildServerCard(m, opts) {
+    const showManageActions = Boolean(opts && opts.showManageActions);
+    const canSign = canPerformPenLockSigning();
+    const canOpenDetail = !m.needsSiteApproval && Boolean(m.consoleFQDN);
+
+    const card = el(
+      "div",
+      (m.needsSiteApproval ? "row-card row-card-amber" : "row-card") +
+        (canOpenDetail ? " row-card-clickable" : "")
+    );
+
+    if (canOpenDetail) {
+      card.addEventListener("click", (e) => {
+        if (e.target.closest("button, a, input, form, label, select")) return;
+        openMachineDetail(m);
+      });
+    }
+
+    const main = el("div", "row-main");
+    const left = el("div", "row-left");
+    const titleLine = el("div", "row-title-line");
+
+    titleLine.appendChild(el("span", "row-title", m.displayName));
+    titleLine.appendChild(makeBadge(m.online ? "green" : "muted", m.online ? "Online" : "Offline", true));
+    if (m.needsSiteApproval) {
+      titleLine.appendChild(makeBadge("amber", "Needs approval", false));
+    }
+    left.appendChild(titleLine);
+
+    const meta = el("div", "row-meta");
+    const metaParts = [];
+    if (m.hostname && m.hostname !== m.displayName) metaParts.push(m.hostname);
+    if (m.platform) metaParts.push(formatPlatform(m.platform));
+    if (m.owner) metaParts.push("Added by " + m.owner);
+    if (!m.online && m.lastSeen) metaParts.push("Last seen " + formatRelativeTime(m.lastSeen));
+    if (showManageActions && m.canManage && !m.removeDeviceID) {
+      metaParts.push("Stop this server's shares first to disconnect it");
+    }
+    if (metaParts.length) {
+      meta.appendChild(el("span", "", metaParts.join(" · ")));
+      left.appendChild(meta);
+    }
+
+    if (m.needsSiteApproval && m.siteSASCode) {
+      const sasLine = el("div", "sas-line");
+      sasLine.appendChild(el("span", "muted", "Verification code:"));
+      sasLine.appendChild(el("span", "sas-code", m.siteSASCode));
+      left.appendChild(sasLine);
+    }
+
+    const right = el("div", "row-right");
+    const inlineKey = "machine:" + (m.shortName || m.consoleFQDN || m.displayName);
+
+    if (m.needsSiteApproval) {
+      const approveBtn = el("button", "btn btn-primary btn-sm", "Approve");
+      approveBtn.type = "button";
+      if (!canSign) {
+        approveBtn.disabled = true;
+        approveBtn.title = "Use your main device with Pen Lock signing enabled to approve.";
+      } else {
+        approveBtn.addEventListener("click", async () => {
+          approveBtn.disabled = true;
+          approveBtn.textContent = "Approving…";
+          try {
+            await apiPost(penAPI("/approve-site"), {
+              fqdn: m.consoleFQDN,
+              server_target: m.serverTarget,
+              verified_site_sas: m.siteSASCode,
+            });
+            showToast("Approved " + m.displayName + ".");
+            await refreshCurrentPen(true);
+          } catch (err) {
+            showToast("Could not approve: " + err.message, { isError: true });
+            approveBtn.disabled = false;
+            approveBtn.textContent = "Approve";
+          }
+        });
+      }
+      right.appendChild(approveBtn);
+    } else if (m.consoleFQDN) {
+      const manageBtn = el("button", "btn btn-primary btn-sm", "Manage shares →");
+      manageBtn.type = "button";
+      manageBtn.addEventListener("click", () => openMachineDetail(m));
+      right.appendChild(manageBtn);
+    }
+
+    let renameForm = null;
+    if (showManageActions && m.shortName && m.canManage) {
+      const renameBtn = el("button", "btn btn-secondary btn-sm", "Rename");
+      renameBtn.type = "button";
+      renameForm = el("form", "inline-form");
+      renameForm.hidden = true;
+      const inp = el("input", "input-inline");
+      inp.type = "text";
+      inp.value = m.displayName;
+      inp.placeholder = "Friendly server name";
+      inp.required = true;
+      const saveBtn = el("button", "btn btn-primary btn-sm", "Save");
+      saveBtn.type = "submit";
+      const cancelBtn = el("button", "btn btn-secondary btn-sm", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", () => {
+        renameForm.hidden = true;
+        state.editingInlineKey = "";
+      });
+      renameForm.appendChild(inp);
+      renameForm.appendChild(saveBtn);
+      renameForm.appendChild(cancelBtn);
+      renameForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const newName = inp.value.trim();
+        if (!newName) return;
+        saveBtn.disabled = true;
+        saveBtn.textContent = "Saving…";
+        try {
+          await apiPost(penAPI("/rename-site"), {
+            short_name: m.shortName,
+            note: newName,
+          });
+          state.editingInlineKey = "";
+          showToast("Renamed to " + newName + ".");
+          await refreshCurrentPen(true);
+        } catch (err) {
+          showToast("Could not rename: " + err.message, { isError: true });
+          saveBtn.disabled = false;
+          saveBtn.textContent = "Save";
+        }
+      });
+      renameBtn.addEventListener("click", () => {
+        const opening = renameForm.hidden;
+        renameForm.hidden = !opening;
+        state.editingInlineKey = opening ? inlineKey : "";
+        if (opening) {
+          inp.value = m.displayName;
+          inp.focus();
+          inp.select();
+        }
+      });
+      right.appendChild(renameBtn);
+    }
+
+    if (showManageActions && m.canManage) {
+      const removeBtn = el("button", "btn btn-danger btn-sm", "Remove");
+      removeBtn.type = "button";
+      if (!m.removeDeviceID) {
+        removeBtn.disabled = true;
+        removeBtn.title = "Stop this server's shares first to disconnect it";
+      } else {
+        removeBtn.addEventListener("click", async () => {
+          if (!pressTwice("rm-machine:" + (m.consoleFQDN || m.shortName), removeBtn, "Click again to remove")) {
+            return;
+          }
+          removeBtn.disabled = true;
+          removeBtn.textContent = "Removing…";
+          try {
+            await apiPost(penAPI("/remove-site"), {
+              short_name: m.shortName,
+              fqdn: m.consoleFQDN,
+              remove_device_id: m.removeDeviceID,
+            });
+            showToast("Removed " + m.displayName + ".");
+            await refreshCurrentPen(true);
+          } catch (err) {
+            showToast("Could not remove server: " + err.message, { isError: true });
+            removeBtn.disabled = false;
+            removeBtn.textContent = "Remove";
+          }
+        });
+      }
+      right.appendChild(removeBtn);
+    }
+
+    main.appendChild(left);
+    main.appendChild(right);
+    card.appendChild(main);
+    if (renameForm) card.appendChild(renameForm);
     return card;
   }
 
   // --- Home View Renderers ---
 
-  function renderHome() {
-    const ov = state.overview || {};
-    const pen = getPenInfo();
-    const pendingRaw = Array.isArray(ov.pending_approvals) ? ov.pending_approvals : [];
-    const pending = pendingRaw.map(normalizePendingItem);
-
-    // 1. Pending approvals banner
-    els.pendingList.replaceChildren();
-    if (pending.length > 0) {
-      els.pendingCountPill.textContent = pending.length + " pending";
-      pending.forEach((item) => {
-        els.pendingList.appendChild(buildPendingApprovalCard(item, { inModal: false }));
-      });
-      els.pendingSection.hidden = false;
-    } else {
-      els.pendingSection.hidden = true;
-    }
-
-    // 2. Connected computers
-    const machinesRaw = Array.isArray(ov.machines) ? ov.machines : [];
-    const machines = machinesRaw.map((m) => normalizeMachine(m, pen.zone));
-    renderMachinesList(machines);
-
-    // 3. Shared in this pen
-    const sitesRaw = Array.isArray(ov.sites) ? ov.sites : [];
-    const sites = sitesRaw.map((s) => normalizeSite(s, pen.zone));
-    renderSitesList(sites);
-  }
-
-  function renderMachinesList(machines) {
-    els.machinesList.replaceChildren();
+  function renderHome(machines, sites) {
+    // 1. Servers summary (clutter-free, no pending wall or modals)
+    els.homeServersList.replaceChildren();
     if (!machines.length) {
       const empty = el("div", "empty-state");
       empty.appendChild(
         el(
           "span",
           "",
-          "Connect an always-on computer (Mac, Linux, or Windows) to share its folders and apps with your pen."
+          "No servers connected yet. Connect an always-on computer to share its folders and apps with your pen."
         )
       );
-      const btn = el("button", "btn btn-primary", "+ Connect a computer");
+      const btn = el("button", "btn btn-primary", "Connect a server →");
       btn.type = "button";
-      btn.addEventListener("click", openConnectModal);
+      btn.addEventListener("click", () => setActiveView("servers"));
       empty.appendChild(btn);
-      els.machinesList.appendChild(empty);
-      return;
+      els.homeServersList.appendChild(empty);
+    } else {
+      machines.forEach((m) => {
+        els.homeServersList.appendChild(buildServerCard(m, { showManageActions: false }));
+      });
     }
 
-    const canSign = canPerformPenLockSigning();
-    machines.forEach((m) => {
-      const card = el("div", m.needsSiteApproval ? "row-card row-card-amber" : "row-card");
-      const main = el("div", "row-main");
-      const left = el("div", "row-left");
-      const titleLine = el("div", "row-title-line");
-
-      titleLine.appendChild(el("span", "row-title", m.displayName));
-      titleLine.appendChild(makeBadge(m.online ? "green" : "muted", m.online ? "Online" : "Offline", true));
-      if (m.needsSiteApproval) {
-        titleLine.appendChild(makeBadge("amber", "Needs approval", false));
-      }
-      left.appendChild(titleLine);
-
-      const meta = el("div", "row-meta");
-      const metaParts = [];
-      if (m.hostname && m.hostname !== m.displayName) metaParts.push(m.hostname);
-      if (m.platform) metaParts.push(formatPlatform(m.platform));
-      if (m.owner) metaParts.push("Added by " + m.owner);
-      if (!m.online && m.lastSeen) metaParts.push("Last seen " + formatRelativeTime(m.lastSeen));
-      if (m.canManage && !m.removeDeviceID) {
-        metaParts.push("Stop this computer's shares first to disconnect it");
-      }
-      if (metaParts.length) {
-        meta.appendChild(el("span", "", metaParts.join(" · ")));
-        left.appendChild(meta);
-      }
-
-      if (m.needsSiteApproval && m.siteSASCode) {
-        const sasLine = el("div", "sas-line");
-        sasLine.appendChild(el("span", "muted", "Verification code:"));
-        sasLine.appendChild(el("span", "sas-code", m.siteSASCode));
-        left.appendChild(sasLine);
-      }
-
-      const right = el("div", "row-right");
-      const inlineKey = "machine:" + (m.shortName || m.consoleFQDN || m.displayName);
-
-      if (m.needsSiteApproval) {
-        const approveBtn = el("button", "btn btn-primary btn-sm", "Approve");
-        approveBtn.type = "button";
-        if (!canSign) {
-          approveBtn.disabled = true;
-          approveBtn.title = "Use your main device with Pen Lock signing enabled to approve.";
-        } else {
-          approveBtn.addEventListener("click", async () => {
-            approveBtn.disabled = true;
-            approveBtn.textContent = "Approving…";
-            try {
-              await apiPost(penAPI("/approve-site"), {
-                fqdn: m.consoleFQDN,
-                server_target: m.serverTarget,
-                verified_site_sas: m.siteSASCode,
-              });
-              showToast("Approved " + m.displayName + ".");
-              await refreshCurrentPen(true);
-            } catch (err) {
-              showToast("Could not approve: " + err.message, { isError: true });
-              approveBtn.disabled = false;
-              approveBtn.textContent = "Approve";
-            }
-          });
-        }
-        right.appendChild(approveBtn);
-      } else if (m.consoleFQDN) {
-        const manageBtn = el("button", "btn btn-primary btn-sm", "Manage shares →");
-        manageBtn.type = "button";
-        manageBtn.addEventListener("click", () => openMachineDetail(m));
-        right.appendChild(manageBtn);
-      }
-
-      let renameForm = null;
-      if (m.shortName && m.canManage) {
-        const renameBtn = el("button", "btn btn-secondary btn-sm", "Rename");
-        renameBtn.type = "button";
-        renameForm = el("form", "inline-form");
-        renameForm.hidden = true;
-        const inp = el("input", "input-inline");
-        inp.type = "text";
-        inp.value = m.displayName;
-        inp.placeholder = "Friendly computer name";
-        inp.required = true;
-        const saveBtn = el("button", "btn btn-primary btn-sm", "Save");
-        saveBtn.type = "submit";
-        const cancelBtn = el("button", "btn btn-secondary btn-sm", "Cancel");
-        cancelBtn.type = "button";
-        cancelBtn.addEventListener("click", () => {
-          renameForm.hidden = true;
-          state.editingInlineKey = "";
-        });
-        renameForm.appendChild(inp);
-        renameForm.appendChild(saveBtn);
-        renameForm.appendChild(cancelBtn);
-        renameForm.addEventListener("submit", async (e) => {
-          e.preventDefault();
-          const newName = inp.value.trim();
-          if (!newName) return;
-          saveBtn.disabled = true;
-          saveBtn.textContent = "Saving…";
-          try {
-            await apiPost(penAPI("/rename-site"), {
-              short_name: m.shortName,
-              note: newName,
-            });
-            state.editingInlineKey = "";
-            showToast("Renamed to " + newName + ".");
-            await refreshCurrentPen(true);
-          } catch (err) {
-            showToast("Could not rename: " + err.message, { isError: true });
-            saveBtn.disabled = false;
-            saveBtn.textContent = "Save";
-          }
-        });
-        renameBtn.addEventListener("click", () => {
-          const opening = renameForm.hidden;
-          renameForm.hidden = !opening;
-          state.editingInlineKey = opening ? inlineKey : "";
-          if (opening) {
-            inp.value = m.displayName;
-            inp.focus();
-            inp.select();
-          }
-        });
-        right.appendChild(renameBtn);
-      }
-
-      if (m.canManage) {
-        const removeBtn = el("button", "btn btn-danger btn-sm", "Remove");
-        removeBtn.type = "button";
-        if (!m.removeDeviceID) {
-          removeBtn.disabled = true;
-          removeBtn.title = "Stop this computer's shares first to disconnect it";
-        } else {
-          removeBtn.addEventListener("click", async () => {
-            if (!pressTwice("rm-machine:" + (m.consoleFQDN || m.shortName), removeBtn, "Click again to remove")) {
-              return;
-            }
-            removeBtn.disabled = true;
-            removeBtn.textContent = "Removing…";
-            try {
-              await apiPost(penAPI("/remove-site"), {
-                short_name: m.shortName,
-                fqdn: m.consoleFQDN,
-                remove_device_id: m.removeDeviceID,
-              });
-              showToast("Removed " + m.displayName + ".");
-              await refreshCurrentPen(true);
-            } catch (err) {
-              showToast("Could not remove computer: " + err.message, { isError: true });
-              removeBtn.disabled = false;
-              removeBtn.textContent = "Remove";
-            }
-          });
-        }
-        right.appendChild(removeBtn);
-      }
-
-      main.appendChild(left);
-      main.appendChild(right);
-      card.appendChild(main);
-      if (renameForm) card.appendChild(renameForm);
-      els.machinesList.appendChild(card);
-    });
+    // 2. Shared in this pen
+    renderSitesList(sites);
   }
 
   function renderSitesList(sites) {
@@ -1387,7 +1570,7 @@
         el(
           "div",
           "empty-state",
-          "Nothing shared in this pen yet. Open a connected computer above to share a folder or app."
+          "Nothing shared in this pen yet. Click any server above to share a folder or app."
         )
       );
       return;
@@ -1557,93 +1740,249 @@
     });
   }
 
-  // --- Members Tab ---
+  // --- Servers View (Pending + Inline Connect + Connected Servers) ---
 
-  function renderMembers() {
-    const ov = state.overview || {};
-    const me = getMeInfo();
+  function resolveDownloadBases() {
+    const pen = getPenInfo();
+    const raw = pen.downloadBaseURL || pen.loginServer || "";
+    const safe = safeHttpsURL(raw);
+    if (!safe) return null;
+    try {
+      const u = new URL(safe);
+      if (u.protocol !== "https:" || u.username || u.password) return null;
+      const host = String(u.hostname || "").toLowerCase();
+      if (!SAFE_ORIGIN_HOST_RE.test(host)) return null;
+      const port = String(u.port || "");
+      if (port && !/^[0-9]{1,5}$/.test(port)) return null;
+      const gateOrigin = "https://" + host + (port ? ":" + port : "");
+      const cleanPath = String(u.pathname || "").replace(/\/+$/, "");
+      if (cleanPath && !SAFE_URL_PATH_RE.test(cleanPath)) return null;
+      const dlBase = cleanPath && cleanPath !== "/" ? gateOrigin + cleanPath : gateOrigin + "/join/dl";
+      return {
+        gateOrigin: gateOrigin,
+        dlBase: dlBase,
+      };
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function formatConnectCommand(code) {
+    const clean = String(code || "").trim();
+    if (!clean || !SAFE_CONNECT_TOKEN_RE.test(clean)) return "";
+    if (state.connectOS === "win") {
+      return '& "$env:USERPROFILE\\hogman.exe" join --server ' + clean;
+    }
+    return "hogman join --server " + clean;
+  }
+
+  function renderConnectCommand() {
+    const cmd = formatConnectCommand(state.connectCode);
+    if (els.connectCodeLabel) {
+      els.connectCodeLabel.textContent =
+        state.connectOS === "win"
+          ? "Run this command in PowerShell (works once)"
+          : "Run this command in Terminal (works once)";
+    }
+    els.connectCodeValue.textContent = cmd;
+    els.connectCodeBox.hidden = !cmd;
+    els.connectListeningRow.hidden = !cmd;
+  }
+
+  function syncConnectControls() {
     const canSign = canPerformPenLockSigning();
-    els.tabMembers.hidden = !me.isAdmin;
-    els.invitePersonBtn.disabled = !canSign;
-    els.invitePersonBtn.title = canSign
-      ? ""
-      : "Use your main device with Pen Lock signing enabled to invite members.";
-    els.membersList.replaceChildren();
-    if (!me.isAdmin) return;
+    els.connectNonSignerNote.hidden = canSign;
+    els.connectCodeControls.hidden = !canSign;
+    els.connectGenCodeBtn.disabled = !canSign || state.connectGenInFlight;
+  }
 
-    const members = Array.isArray(ov.members) ? ov.members : [];
-    if (!members.length) {
-      els.membersList.appendChild(
-        el("div", "empty-state", "No other members yet. Click '+ Invite person' to invite someone to your pen.")
+  function renderConnectOSContent() {
+    const isWin = state.connectOS === "win";
+    els.connectOsUnix.classList.toggle("active", !isWin);
+    els.connectOsUnix.setAttribute("aria-pressed", String(!isWin));
+    els.connectOsWin.classList.toggle("active", isWin);
+    els.connectOsWin.setAttribute("aria-pressed", String(isWin));
+
+    els.connectInstallHint.textContent = isWin
+      ? "Download Hogman for Windows, or run this one-line installer in PowerShell on that computer:"
+      : "Download Hogman directly, or run this one-line installer in Terminal on that computer:";
+
+    els.connectRunHint.textContent = isWin
+      ? "Generate a one-time setup command, then paste and run it in PowerShell on that computer:"
+      : "Generate a one-time setup command, then paste and run it in Terminal on that computer:";
+
+    renderConnectCommand();
+
+    els.connectDlGrid.replaceChildren();
+    const bases = resolveDownloadBases();
+    if (bases) {
+      const specs = isWin
+        ? [
+            { label: "Windows (x64)", file: "hogman-windows-amd64.exe", dl: "hogman.exe" },
+            { label: "Windows (ARM64)", file: "hogman-windows-arm64.exe", dl: "hogman.exe" },
+          ]
+        : [
+            { label: "Mac (Apple Silicon)", file: "hogman-Darwin-arm64", dl: "hogman" },
+            { label: "Mac (Intel)", file: "hogman-Darwin-x86_64", dl: "hogman" },
+            { label: "Linux (x64)", file: "hogman-Linux-x86_64", dl: "hogman" },
+            { label: "Linux (ARM64)", file: "hogman-Linux-aarch64", dl: "hogman" },
+          ];
+      specs.forEach((sp) => {
+        const a = makeSafeHttpsLink("dl-chip", sp.label, bases.dlBase + "/" + sp.file, sp.dl);
+        if (a) els.connectDlGrid.appendChild(a);
+      });
+      const sums = makeSafeHttpsLink("dl-chip dl-chip-muted", "SHA256SUMS", bases.dlBase + "/SHA256SUMS");
+      if (sums) els.connectDlGrid.appendChild(sums);
+
+      const installCmd = isWin
+        ? "$s = curl.exe -fsS '" + bases.gateOrigin + "/start.ps1' | Out-String; if ($LASTEXITCODE -eq 0) { & ([scriptblock]::Create($s)) -InstallOnly }"
+        : "curl -fsS " + bases.gateOrigin + "/start | sh -s -- --install-only";
+      els.connectInstallCmd.textContent = installCmd;
+      els.connectInstallCmdBox.hidden = false;
+    } else {
+      els.connectInstallCmdBox.hidden = true;
+    }
+  }
+
+  function renderServers(pendingServers, machines) {
+    // 1. Pending servers waiting for approval
+    els.serversPendingList.replaceChildren();
+    if (pendingServers.length > 0) {
+      els.serversPendingCount.textContent = pendingServers.length + " pending";
+      pendingServers.forEach((item) => {
+        els.serversPendingList.appendChild(buildPendingApprovalCard(item));
+      });
+      els.serversPendingSection.hidden = false;
+    } else {
+      els.serversPendingSection.hidden = true;
+    }
+
+    // 2. Inline connect flow
+    syncConnectControls();
+    renderConnectOSContent();
+
+    // 3. Connected servers
+    els.serversList.replaceChildren();
+    if (!machines.length) {
+      els.serversList.appendChild(
+        el(
+          "div",
+          "empty-state",
+          "No servers connected yet. Follow the 2 steps above to connect your first server."
+        )
       );
       return;
     }
-
-    members.forEach((m) => {
-      const handle = m.handle || "";
-      const role = String(m.role || "member").toLowerCase();
-      const isSelf = Boolean(m.is_self || (me.handle && handle.toLowerCase() === me.handle.toLowerCase()));
-      const devCount = typeof m.devices === "number" ? m.devices : Number(m.device_count || 0);
-
-      const card = el("div", "row-card");
-      const main = el("div", "row-main");
-      const left = el("div", "row-left");
-      const titleLine = el("div", "row-title-line");
-
-      titleLine.appendChild(el("span", "row-title", handle || "Member"));
-      if (role === "owner") {
-        titleLine.appendChild(makeBadge("gold", "Owner", false));
-      } else if (role === "admin") {
-        titleLine.appendChild(makeBadge("amber", "Admin", false));
-      } else {
-        titleLine.appendChild(makeBadge("muted", "Member", false));
-      }
-      if (isSelf) {
-        titleLine.appendChild(makeBadge("green", "You", false));
-      }
-      if (m.status && m.status !== "active") {
-        titleLine.appendChild(makeBadge("amber", m.status, false));
-      }
-      left.appendChild(titleLine);
-
-      const meta = el("div", "row-meta");
-      meta.appendChild(el("span", "", devCount + (devCount === 1 ? " device" : " devices")));
-      left.appendChild(meta);
-
-      const right = el("div", "row-right");
-      const canKick = canSign && !isSelf && (me.isOwner || role === "member") && role !== "owner";
-      if (canKick && handle) {
-        const kickBtn = el("button", "btn btn-danger btn-sm", "Kick");
-        kickBtn.type = "button";
-        kickBtn.addEventListener("click", async () => {
-          if (!pressTwice("kick:" + handle, kickBtn, "Click again to kick")) {
-            return;
-          }
-          kickBtn.disabled = true;
-          kickBtn.textContent = "Removing…";
-          try {
-            await apiPost(penAPI("/kick"), { handle: handle, reason: "removed from dashboard" });
-            showToast("Removed " + handle + " from this pen.");
-            await refreshCurrentPen(true);
-          } catch (err) {
-            showToast("Could not kick " + handle + ": " + err.message, { isError: true });
-            kickBtn.disabled = false;
-            kickBtn.textContent = "Kick";
-          }
-        });
-        right.appendChild(kickBtn);
-      }
-
-      main.appendChild(left);
-      main.appendChild(right);
-      card.appendChild(main);
-      els.membersList.appendChild(card);
+    machines.forEach((m) => {
+      els.serversList.appendChild(buildServerCard(m, { showManageActions: true }));
     });
   }
 
-  // --- Devices Tab ---
+  // --- Devices View (Pending + Inline Add Device + Personal Devices) ---
 
-  function renderDevices() {
+  function formatDeviceJoinCommand(shortJoin, joinLink) {
+    const cleanShort = String(shortJoin || "").trim();
+    if (cleanShort && SAFE_JOIN_ARG_RE.test(cleanShort)) {
+      return "hogman join " + cleanShort;
+    }
+    const cleanLink = String(joinLink || "").trim();
+    if (cleanLink && SAFE_DEVICE_JOIN_URL_RE.test(cleanLink)) {
+      return "hogman join '" + cleanLink + "'";
+    }
+    return "";
+  }
+
+  async function requestAddDeviceLink() {
+    if (!state.activeZone) return;
+    const reqZone = state.activeZone;
+    const reqSeq = ++state.addDeviceReqSeq;
+    state.addDeviceLink = "";
+    state.addDeviceShort = "";
+    state.addDeviceCLI = "";
+    els.addDeviceLoading.hidden = false;
+    els.addDeviceError.hidden = true;
+    els.addDeviceResult.hidden = true;
+    els.addDeviceLinkValue.textContent = "";
+    els.addDeviceShortValue.textContent = "";
+    els.addDeviceShortBox.hidden = true;
+    els.addDeviceCliValue.textContent = "";
+    els.addDeviceCliBox.hidden = true;
+    els.addDeviceExpiry.textContent = "";
+    els.addDeviceBtn.disabled = true;
+
+    try {
+      const res = await apiPost("/api/pens/" + encodeURIComponent(reqZone) + "/add-device", {});
+      if (reqZone !== state.activeZone || reqSeq !== state.addDeviceReqSeq) {
+        return;
+      }
+      const safeLink = safeHttpsURL(res && res.join_link);
+      if (!safeLink) {
+        throw new Error("A valid join link was not returned.");
+      }
+      state.addDeviceLink = safeLink;
+      state.addDeviceShort = String((res && res.short_join) || "").trim();
+      state.addDeviceCLI = formatDeviceJoinCommand(state.addDeviceShort, state.addDeviceLink);
+
+      els.addDeviceLinkValue.textContent = state.addDeviceLink;
+      if (state.addDeviceShort) {
+        els.addDeviceShortValue.textContent = state.addDeviceShort;
+        els.addDeviceShortBox.hidden = false;
+      } else {
+        els.addDeviceShortBox.hidden = true;
+      }
+      if (state.addDeviceCLI) {
+        els.addDeviceCliValue.textContent = state.addDeviceCLI;
+        els.addDeviceCliBox.hidden = false;
+      } else {
+        els.addDeviceCliBox.hidden = true;
+      }
+
+      let expSec = Number(res && res.expires_at);
+      if ((!Number.isFinite(expSec) || expSec <= 0) && res && res.valid_until) {
+        const parsedMs = Date.parse(res.valid_until);
+        if (!Number.isNaN(parsedMs)) expSec = Math.floor(parsedMs / 1000);
+      }
+      if (Number.isFinite(expSec) && expSec > 0) {
+        const rel = formatExpiresIn(expSec);
+        const ts = formatTimestamp(expSec);
+        els.addDeviceExpiry.textContent = ts ? "Works once · " + rel + " (" + ts + ")." : "Works once · " + rel + ".";
+      } else {
+        els.addDeviceExpiry.textContent = "Works once.";
+      }
+
+      const pen = getPenInfo();
+      els.addDevicePenLockNote.hidden = !pen.penLockEnabled;
+      els.addDeviceResult.hidden = false;
+      els.addDeviceBtn.textContent = "Create a new join link";
+      schedulePoll();
+    } catch (err) {
+      if (reqZone !== state.activeZone || reqSeq !== state.addDeviceReqSeq) {
+        return;
+      }
+      els.addDeviceError.textContent = err.message;
+      els.addDeviceError.hidden = false;
+    } finally {
+      if (reqSeq === state.addDeviceReqSeq) {
+        els.addDeviceLoading.hidden = true;
+        els.addDeviceBtn.disabled = false;
+      }
+    }
+  }
+
+  function renderDevices(pendingDevices) {
+    // 1. Pending personal devices waiting for approval
+    els.devicesPendingList.replaceChildren();
+    if (pendingDevices.length > 0) {
+      els.devicesPendingCount.textContent = pendingDevices.length + " pending";
+      pendingDevices.forEach((item) => {
+        els.devicesPendingList.appendChild(buildPendingApprovalCard(item));
+      });
+      els.devicesPendingSection.hidden = false;
+    } else {
+      els.devicesPendingSection.hidden = true;
+    }
+
+    // 2. Existing personal devices
     const ov = state.overview || {};
     els.devicesList.replaceChildren();
     const rawDevices = Array.isArray(ov.devices) ? ov.devices : [];
@@ -1712,6 +2051,100 @@
       main.appendChild(right);
       card.appendChild(main);
       els.devicesList.appendChild(card);
+    });
+  }
+
+  // --- Members View (Owner/Admin only: Inline Invite + People List) ---
+
+  function formatInviteCommand(token) {
+    const clean = String(token || "").trim();
+    if (!clean || !SAFE_JOIN_ARG_RE.test(clean)) return "";
+    return "hogman join " + clean;
+  }
+
+  function renderMembers() {
+    const ov = state.overview || {};
+    const me = getMeInfo();
+    const canSign = canPerformPenLockSigning();
+    els.navMembers.hidden = !me.isAdmin;
+    els.inviteNonSignerNote.hidden = !me.isAdmin || canSign;
+    els.inviteHandle.disabled = !canSign;
+    els.inviteRole.disabled = !canSign;
+    els.inviteSubmitBtn.disabled = !canSign || state.inviteInFlight;
+    els.inviteSubmitBtn.title = canSign
+      ? ""
+      : "Use your main device with Pen Lock signing enabled to invite members.";
+
+    els.membersList.replaceChildren();
+    if (!me.isAdmin) return;
+
+    const members = Array.isArray(ov.members) ? ov.members : [];
+    if (!members.length) {
+      els.membersList.appendChild(
+        el("div", "empty-state", "No other members yet. Use the form above to invite someone to this pen.")
+      );
+      return;
+    }
+
+    members.forEach((m) => {
+      const handle = m.handle || "";
+      const role = String(m.role || "member").toLowerCase();
+      const isSelf = Boolean(m.is_self || (me.handle && handle.toLowerCase() === me.handle.toLowerCase()));
+      const devCount = typeof m.devices === "number" ? m.devices : Number(m.device_count || 0);
+
+      const card = el("div", "row-card");
+      const main = el("div", "row-main");
+      const left = el("div", "row-left");
+      const titleLine = el("div", "row-title-line");
+
+      titleLine.appendChild(el("span", "row-title", handle || "Member"));
+      if (role === "owner") {
+        titleLine.appendChild(makeBadge("gold", "Owner", false));
+      } else if (role === "admin") {
+        titleLine.appendChild(makeBadge("amber", "Admin", false));
+      } else {
+        titleLine.appendChild(makeBadge("muted", "Member", false));
+      }
+      if (isSelf) {
+        titleLine.appendChild(makeBadge("green", "You", false));
+      }
+      if (m.status && m.status !== "active") {
+        titleLine.appendChild(makeBadge("amber", m.status, false));
+      }
+      left.appendChild(titleLine);
+
+      const meta = el("div", "row-meta");
+      meta.appendChild(el("span", "", devCount + (devCount === 1 ? " device" : " devices")));
+      left.appendChild(meta);
+
+      const right = el("div", "row-right");
+      const canKick = canSign && !isSelf && (me.isOwner || role === "member") && role !== "owner";
+      if (canKick && handle) {
+        const kickBtn = el("button", "btn btn-danger btn-sm", "Kick");
+        kickBtn.type = "button";
+        kickBtn.addEventListener("click", async () => {
+          if (!pressTwice("kick:" + handle, kickBtn, "Click again to kick")) {
+            return;
+          }
+          kickBtn.disabled = true;
+          kickBtn.textContent = "Removing…";
+          try {
+            await apiPost(penAPI("/kick"), { handle: handle, reason: "removed from dashboard" });
+            showToast("Removed " + handle + " from this pen.");
+            await refreshCurrentPen(true);
+          } catch (err) {
+            showToast("Could not kick " + handle + ": " + err.message, { isError: true });
+            kickBtn.disabled = false;
+            kickBtn.textContent = "Kick";
+          }
+        });
+        right.appendChild(kickBtn);
+      }
+
+      main.appendChild(left);
+      main.appendChild(right);
+      card.appendChild(main);
+      els.membersList.appendChild(card);
     });
   }
 
@@ -1823,7 +2256,7 @@
     els.billingBanner.hidden = false;
   }
 
-  // --- Activity Tab (Admin-only, Lazy) ---
+  // --- Activity View (Admin-only, Lazy) ---
 
   async function loadActivity(force) {
     const me = getMeInfo();
@@ -1918,7 +2351,7 @@
     });
   }
 
-  // --- Settings Tab ---
+  // --- Settings View ---
 
   function syncPenDeleteMatch() {
     const target = state.penDeleteTarget;
@@ -2077,7 +2510,7 @@
         "div",
         "muted",
         enabled
-          ? "Every new computer, shared site, and member must be approved by a trusted owner device."
+          ? "Every new server, device, shared site, and member must be approved by a trusted owner device."
           : "Pen Lock is not active on this pen yet."
       )
     );
@@ -2123,18 +2556,20 @@
     renderPenDelete(me);
   }
 
-  // --- Computer Detail View ---
+  // --- Server Detail View ---
 
   async function openMachineDetail(machine) {
+    state.machineReturnView = state.activeView || "home";
     state.activeMachine = Object.assign({}, machine);
     state.machineOverview = null;
     state.editingInlineKey = "";
+    state.confirmingRejectKeys.clear();
     clearArmedButtons();
     stopPolling();
 
-    const pen = getPenInfo();
-    els.machineBackBtn.textContent = "← Back to " + (pen.shortName || "pen");
-    els.machineDetailName.textContent = machine.displayName || machine.hostname || "Computer";
+    els.machineBackBtn.textContent =
+      state.machineReturnView === "servers" ? "← Back to Servers" : "← Back to Home";
+    els.machineDetailName.textContent = machine.displayName || machine.hostname || "Server";
     els.machineDetailStatus.replaceChildren(
       makeBadge(machine.online ? "green" : "muted", machine.online ? "Online" : "Offline", true)
     );
@@ -2160,8 +2595,8 @@
     clearArmedButtons();
     els.machineDetailView.hidden = true;
     els.penWorkspace.hidden = false;
+    setActiveView(state.machineReturnView || state.activeView || "home");
     refreshCurrentPen(true);
-    schedulePoll();
   }
 
   async function loadMachineOverview() {
@@ -2196,10 +2631,10 @@
       ) {
         return;
       }
-      els.machineDetailError.textContent = "Could not reach this computer: " + err.message;
+      els.machineDetailError.textContent = "Could not reach this server: " + err.message;
       els.machineDetailError.hidden = false;
       els.machineSharesList.replaceChildren(
-        el("div", "empty-state", "Make sure this computer is turned on and connected, then click Refresh.")
+        el("div", "empty-state", "Make sure this server is turned on and connected, then click Refresh.")
       );
       els.machineAppsList.replaceChildren();
     } finally {
@@ -2213,14 +2648,14 @@
     const m = state.activeMachine;
     if (!m) return;
 
-    els.machineDetailName.textContent = m.displayName || ov.hostname || "Computer";
+    els.machineDetailName.textContent = m.displayName || ov.hostname || "Server";
     els.machineDetailStatus.replaceChildren(makeBadge("green", "Online", true));
     const metaBits = [];
     if (ov.hostname && ov.hostname !== m.displayName) metaBits.push(ov.hostname);
     if (ov.platform) metaBits.push(formatPlatform(ov.platform));
     els.machineDetailMeta.textContent = metaBits.join(" · ");
 
-    // Filter out the machine's own console route AND any shares belonging to other pens.
+    // Filter out the server's own console route AND any shares belonging to other pens.
     const activeZoneLower = String(state.activeZone || "").trim().toLowerCase();
     const consoleFQDNLower = String(ov.console_fqdn || m.consoleFQDN || "").toLowerCase();
     const rawShares = Array.isArray(ov.shares) ? ov.shares : [];
@@ -2236,7 +2671,7 @@
     if (!shares.length) {
       const empty = el("div", "empty-state");
       empty.appendChild(
-        el("span", "", "Nothing is shared from this computer yet. Pick a folder or a running app below.")
+        el("span", "", "Nothing is shared from this server yet. Pick a folder or a running app below.")
       );
       els.machineSharesList.appendChild(empty);
     } else {
@@ -2306,7 +2741,7 @@
       });
     }
 
-    // Running apps on this computer
+    // Running apps on this server
     const allServers = Array.isArray(ov.servers) ? ov.servers : [];
     const visibleServers = els.machineShowBg.checked
       ? allServers
@@ -2318,7 +2753,7 @@
         el(
           "div",
           "empty-state",
-          "No running apps detected right now. Start an app on this computer and click Refresh, or share a folder above."
+          "No running apps detected right now. Start an app on this server and click Refresh, or share a folder above."
         )
       );
       return;
@@ -2525,258 +2960,6 @@
     els.portModal.hidden = true;
   }
 
-  // --- Modal: Connect a Computer ---
-
-  function resolveDownloadBases() {
-    const pen = getPenInfo();
-    const raw = pen.downloadBaseURL || pen.loginServer || "";
-    const safe = safeHttpsURL(raw);
-    if (!safe) return null;
-    try {
-      const u = new URL(safe);
-      if (u.protocol !== "https:" || u.username || u.password) return null;
-      const host = String(u.hostname || "").toLowerCase();
-      if (!SAFE_ORIGIN_HOST_RE.test(host)) return null;
-      const port = String(u.port || "");
-      if (port && !/^[0-9]{1,5}$/.test(port)) return null;
-      const gateOrigin = "https://" + host + (port ? ":" + port : "");
-      const cleanPath = String(u.pathname || "").replace(/\/+$/, "");
-      if (cleanPath && !SAFE_URL_PATH_RE.test(cleanPath)) return null;
-      const dlBase = cleanPath && cleanPath !== "/" ? gateOrigin + cleanPath : gateOrigin + "/join/dl";
-      return {
-        gateOrigin: gateOrigin,
-        dlBase: dlBase,
-      };
-    } catch (_err) {
-      return null;
-    }
-  }
-
-  function renderConnectOSContent() {
-    const isWin = state.connectOS === "win";
-    els.connectOsUnix.classList.toggle("active", !isWin);
-    els.connectOsUnix.setAttribute("aria-pressed", String(!isWin));
-    els.connectOsWin.classList.toggle("active", isWin);
-    els.connectOsWin.setAttribute("aria-pressed", String(isWin));
-
-    els.connectInstallHint.textContent = isWin
-      ? "Download Hogman for Windows, or run this one-line installer in PowerShell on that computer:"
-      : "Download Hogman directly, or run this one-line installer in Terminal on that computer:";
-
-    els.connectRunHint.textContent = isWin
-      ? "Open PowerShell on that computer, run this command, and paste your setup code when asked:"
-      : "Open Terminal on that computer, run this command, and paste your setup code when asked:";
-
-    els.connectRunCmd.textContent = isWin
-      ? '& "$env:USERPROFILE\\hogman.exe" connect'
-      : "hogman connect";
-
-    els.connectDlGrid.replaceChildren();
-    const bases = resolveDownloadBases();
-    if (bases) {
-      const specs = isWin
-        ? [
-            { label: "Windows (x64)", file: "hogman-windows-amd64.exe", dl: "hogman.exe" },
-            { label: "Windows (ARM64)", file: "hogman-windows-arm64.exe", dl: "hogman.exe" },
-          ]
-        : [
-            { label: "Mac (Apple Silicon)", file: "hogman-Darwin-arm64", dl: "hogman" },
-            { label: "Mac (Intel)", file: "hogman-Darwin-x86_64", dl: "hogman" },
-            { label: "Linux (x64)", file: "hogman-Linux-x86_64", dl: "hogman" },
-            { label: "Linux (ARM64)", file: "hogman-Linux-aarch64", dl: "hogman" },
-          ];
-      specs.forEach((sp) => {
-        const a = makeSafeHttpsLink("dl-chip", sp.label, bases.dlBase + "/" + sp.file, sp.dl);
-        if (a) els.connectDlGrid.appendChild(a);
-      });
-      const sums = makeSafeHttpsLink("dl-chip dl-chip-muted", "SHA256SUMS", bases.dlBase + "/SHA256SUMS");
-      if (sums) els.connectDlGrid.appendChild(sums);
-
-      const installCmd = isWin
-        ? "$s = curl.exe -fsS '" + bases.gateOrigin + "/start.ps1' | Out-String; if ($LASTEXITCODE -eq 0) { & ([scriptblock]::Create($s)) -InstallOnly }"
-        : "curl -fsS " + bases.gateOrigin + "/start | sh -s -- --install-only";
-      els.connectInstallCmd.textContent = installCmd;
-      els.connectInstallCmdBox.hidden = false;
-    } else {
-      els.connectInstallCmdBox.hidden = true;
-    }
-  }
-
-  function renderConnectStep3() {
-    els.connectStep3Body.replaceChildren();
-    if (state.connectApprovedResult) {
-      const res = state.connectApprovedResult;
-      if (res.consoleApproved && res.targetMachine) {
-        const okBox = el("div", "callout callout-green");
-        const msg = res.warnings && res.warnings.length
-          ? res.displayName + " is approved and ready! Note: " + res.warnings.join(" ")
-          : res.displayName + " is approved and ready to share files!";
-        okBox.appendChild(el("span", "", msg));
-        const openBtn = el("button", "btn btn-primary btn-sm", "Open & share files →");
-        openBtn.type = "button";
-        openBtn.addEventListener("click", () => {
-          closeConnectModal();
-          openMachineDetail(res.targetMachine);
-        });
-        okBox.appendChild(openBtn);
-        els.connectStep3Body.appendChild(okBox);
-      } else {
-        const warnBox = el("div", "callout callout-amber");
-        const detail = res.warnings && res.warnings.length
-          ? " " + res.warnings.join(" ")
-          : " Approve its console site under Connected computers before sharing files.";
-        warnBox.appendChild(el("span", "", res.displayName + " was approved as a computer." + detail));
-        els.connectStep3Body.appendChild(warnBox);
-      }
-      return;
-    }
-
-    const ov = state.overview || {};
-    const pendingRaw = Array.isArray(ov.pending_approvals) ? ov.pending_approvals : [];
-    const pending = pendingRaw.map(normalizePendingItem);
-    if (!pending.length) {
-      const waitRow = el("div", "waiting-row");
-      const dotWrap = el("span", "badge badge-amber");
-      dotWrap.appendChild(el("span", "dot dot-pulse"));
-      dotWrap.appendChild(document.createTextNode("Listening"));
-      waitRow.appendChild(dotWrap);
-      waitRow.appendChild(el("span", "", "Waiting for your computer to connect…"));
-      els.connectStep3Body.appendChild(waitRow);
-      return;
-    }
-
-    const list = el("div", "item-list");
-    pending.forEach((item) => {
-      list.appendChild(buildPendingApprovalCard(item, { inModal: true }));
-    });
-    els.connectStep3Body.appendChild(list);
-  }
-
-  function openConnectModal() {
-    state.connectCode = "";
-    state.connectApprovedResult = null;
-    const canSign = canPerformPenLockSigning();
-    els.connectNonSignerNote.hidden = canSign;
-    els.connectCodeControls.hidden = !canSign;
-    els.connectCodeError.hidden = true;
-    els.connectCodeBox.hidden = true;
-    els.connectCodeValue.textContent = "";
-    els.connectCodeExpiry.textContent = "";
-    els.connectGenCodeBtn.disabled = !canSign;
-    els.connectGenCodeBtn.textContent = "Generate one-time setup code";
-    renderConnectOSContent();
-    renderConnectStep3();
-    els.connectModal.hidden = false;
-    schedulePoll();
-  }
-
-  function closeConnectModal() {
-    state.connectCode = "";
-    els.connectCodeValue.textContent = "";
-    els.connectModal.hidden = true;
-    schedulePoll();
-  }
-
-  // --- Modal: Add a Personal Device ---
-
-  async function requestAddDeviceLink() {
-    if (!state.activeZone) return;
-    const reqZone = state.activeZone;
-    const reqSeq = ++state.addDeviceReqSeq;
-    state.addDeviceLink = "";
-    state.addDeviceShort = "";
-    els.addDeviceLoading.hidden = false;
-    els.addDeviceError.hidden = true;
-    els.addDeviceResult.hidden = true;
-    els.addDeviceLinkValue.textContent = "";
-    els.addDeviceShortValue.textContent = "";
-    els.addDeviceShortBox.hidden = true;
-    els.addDeviceExpiry.textContent = "";
-    els.addDeviceNewBtn.disabled = true;
-
-    try {
-      const res = await apiPost("/api/pens/" + encodeURIComponent(reqZone) + "/add-device", {});
-      if (reqZone !== state.activeZone || reqSeq !== state.addDeviceReqSeq || els.addDeviceModal.hidden) {
-        return;
-      }
-      const safeLink = safeHttpsURL(res && res.join_link);
-      if (!safeLink) {
-        throw new Error("A valid join link was not returned.");
-      }
-      state.addDeviceLink = safeLink;
-      state.addDeviceShort = (res && res.short_join) || "";
-
-      els.addDeviceLinkValue.textContent = state.addDeviceLink;
-      if (state.addDeviceShort) {
-        els.addDeviceShortValue.textContent = state.addDeviceShort;
-        els.addDeviceShortBox.hidden = false;
-      } else {
-        els.addDeviceShortBox.hidden = true;
-      }
-
-      let expSec = Number(res && res.expires_at);
-      if ((!Number.isFinite(expSec) || expSec <= 0) && res && res.valid_until) {
-        const parsedMs = Date.parse(res.valid_until);
-        if (!Number.isNaN(parsedMs)) expSec = Math.floor(parsedMs / 1000);
-      }
-      if (Number.isFinite(expSec) && expSec > 0) {
-        const rel = formatExpiresIn(expSec);
-        const ts = formatTimestamp(expSec);
-        els.addDeviceExpiry.textContent = ts ? "Works once · " + rel + " (" + ts + ")." : "Works once · " + rel + ".";
-      } else {
-        els.addDeviceExpiry.textContent = "Works once.";
-      }
-
-      const pen = getPenInfo();
-      els.addDevicePenLockNote.hidden = !pen.penLockEnabled;
-      els.addDeviceResult.hidden = false;
-    } catch (err) {
-      if (reqZone !== state.activeZone || reqSeq !== state.addDeviceReqSeq || els.addDeviceModal.hidden) {
-        return;
-      }
-      els.addDeviceError.textContent = err.message;
-      els.addDeviceError.hidden = false;
-    } finally {
-      if (reqSeq === state.addDeviceReqSeq) {
-        els.addDeviceLoading.hidden = true;
-        els.addDeviceNewBtn.disabled = false;
-      }
-    }
-  }
-
-  function openAddDeviceModal() {
-    els.addDeviceModal.hidden = false;
-    requestAddDeviceLink();
-  }
-
-  function closeAddDeviceModal() {
-    state.addDeviceReqSeq++;
-    state.addDeviceLink = "";
-    state.addDeviceShort = "";
-    els.addDeviceLinkValue.textContent = "";
-    els.addDeviceShortValue.textContent = "";
-    els.addDeviceModal.hidden = true;
-  }
-
-  // --- Modal: Invite Person ---
-
-  function openInviteModal() {
-    els.inviteHandle.value = "";
-    els.inviteRole.value = "member";
-    els.inviteError.hidden = true;
-    els.inviteResultBox.hidden = true;
-    els.inviteTokenValue.textContent = "";
-    els.inviteSubmitBtn.disabled = false;
-    els.inviteSubmitBtn.textContent = "Create invite code";
-    els.inviteModal.hidden = false;
-    els.inviteHandle.focus();
-  }
-
-  function closeInviteModal() {
-    els.inviteTokenValue.textContent = "";
-    els.inviteModal.hidden = true;
-  }
-
   // --- Loading & Auto-Polling ---
 
   function shouldPausePoll() {
@@ -2784,12 +2967,11 @@
     if (!state.bearerToken || !state.activeZone) return true;
     if (state.pollInFlight) return true;
     if (state.armedButtons.size > 0) return true;
+    if (state.confirmingRejectKeys.size > 0) return true;
     if (state.editingInlineKey !== "") return true;
     if (
       !els.folderModal.hidden ||
       !els.portModal.hidden ||
-      !els.inviteModal.hidden ||
-      !els.addDeviceModal.hidden ||
       !els.dangerConfirmModal.hidden
     ) {
       return true;
@@ -2811,11 +2993,14 @@
   function schedulePoll() {
     stopPolling();
     if (!state.bearerToken || !state.activeZone) return;
-    const connectOpen = !els.connectModal.hidden;
-    const onHome = !els.penWorkspace.hidden && els.machineDetailView.hidden && state.activeTab === "home";
-    if (!connectOpen && !onHome) return;
+    if (els.penWorkspace.hidden || !els.machineDetailView.hidden) return;
+    const liveViews = state.activeView === "home" || state.activeView === "servers" || state.activeView === "devices";
+    if (!liveViews) return;
 
-    const interval = connectOpen ? CONNECT_POLL_MS : HOME_POLL_MS;
+    const waitingForEnrollment =
+      (state.activeView === "servers" && Boolean(state.connectCode)) ||
+      (state.activeView === "devices" && Boolean(state.addDeviceLink));
+    const interval = waitingForEnrollment ? CONNECT_POLL_MS : HOME_POLL_MS;
     state.pollTimer = setInterval(async () => {
       if (shouldPausePoll()) return;
       state.pollInFlight = true;
@@ -2838,17 +3023,8 @@
     state.overview = null;
     state.activeMachine = null;
     state.machineOverview = null;
-    state.auditEntries = [];
-    state.auditLoadedZone = "";
-    state.auditShown = 25;
-    state.penDeleteTarget = "";
-    resetPenDeleteForm();
-    els.billingBanner.hidden = true;
-    state.editingInlineKey = "";
-    state.pendingNameDrafts = Object.create(null);
-    clearArmedButtons();
+    resetPenTransientState();
     els.machineDetailView.hidden = true;
-    els.successBanner.hidden = true;
     els.penUnavailable.hidden = true;
     els.penWorkspace.hidden = true;
     renderPenSwitcher();
@@ -2905,14 +3081,50 @@
       state.overview = ov;
       els.authBanner.hidden = true;
 
-      // Update pending badge on the active pen pill from live overview.
-      const pendingCount = Array.isArray(ov.pending_approvals) ? ov.pending_approvals.length : 0;
-      const sitePending =
-        (Array.isArray(ov.machines) ? ov.machines.filter((m) => m.needs_site_approval).length : 0) +
-        (Array.isArray(ov.sites) ? ov.sites.filter((s) => s.needs_site_approval).length : 0);
-      summary.pending_count = pendingCount + sitePending;
+      const pen = getPenInfo();
+      const pendingRaw = Array.isArray(ov.pending_approvals) ? ov.pending_approvals : [];
+      const pending = pendingRaw.map(normalizePendingApproval);
+      const livePendingKeys = new Set(pending.map((item) => item.key));
+      state.confirmingRejectKeys.forEach((k) => {
+        if (!livePendingKeys.has(k)) state.confirmingRejectKeys.delete(k);
+      });
+      const pendingServers = pending.filter((item) => item.isServer);
+      const pendingDevices = pending.filter((item) => !item.isServer);
+      const machinesRaw = Array.isArray(ov.machines) ? ov.machines : [];
+      const machines = machinesRaw.map((m) => normalizeMachine(m, pen.zone));
+      const sitesRaw = Array.isArray(ov.sites) ? ov.sites : [];
+      const sites = sitesRaw.map((s) => normalizeSite(s, pen.zone));
+
+      // Update top-bar pen pill pending badge (deduplicating site approvals matching server.go).
+      const seenSiteKeys = new Set();
+      let sitePending = 0;
+      machines.forEach((m) => {
+        if (!m.needsSiteApproval) return;
+        const key = String(m.consoleFQDN || "").trim().toLowerCase();
+        if (key) {
+          if (seenSiteKeys.has(key)) return;
+          seenSiteKeys.add(key);
+        }
+        sitePending++;
+      });
+      sites.forEach((s) => {
+        if (!s.needsSiteApproval) return;
+        const key = String(s.fqdn || s.shortName || "").trim().toLowerCase();
+        if (key) {
+          if (seenSiteKeys.has(key)) return;
+          seenSiteKeys.add(key);
+        }
+        sitePending++;
+      });
+      summary.pending_count = pending.length + sitePending;
       renderPenSwitcher();
       renderPenLockHeaderPill();
+
+      // Update circular sidebar notification badges.
+      const serverActionCount =
+        pendingServers.length + machines.filter((m) => m.needsSiteApproval).length;
+      updateSidebarBadge(els.badgeServers, serverActionCount);
+      updateSidebarBadge(els.badgeDevices, pendingDevices.length);
 
       els.penLoading.hidden = true;
       els.penUnavailable.hidden = true;
@@ -2923,22 +3135,20 @@
       const me = getMeInfo();
       const canSign = canPerformPenLockSigning();
       els.nonSignerBanner.hidden = !(me.isAdmin && !canSign);
-      els.tabMembers.hidden = !me.isAdmin;
-      els.tabActivity.hidden = !me.isAdmin;
-      if ((state.activeTab === "members" || state.activeTab === "activity") && !me.isAdmin) {
-        setActiveTab("home");
+      els.navMembers.hidden = !me.isAdmin;
+      els.navActivity.hidden = !me.isAdmin;
+      if ((state.activeView === "members" || state.activeView === "activity") && !me.isAdmin) {
+        setActiveView("home");
       }
 
       renderBillingBanner();
-      renderHome();
+      renderHome(machines, sites);
+      renderServers(pendingServers, machines);
+      renderDevices(pendingDevices);
       renderMembers();
-      renderDevices();
       renderSettings();
-      if (!soft && state.activeTab === "activity" && me.isAdmin) {
+      if (!soft && state.activeView === "activity" && me.isAdmin) {
         loadActivity(true);
-      }
-      if (!els.connectModal.hidden) {
-        renderConnectStep3();
       }
     } catch (err) {
       if (reqZone !== state.activeZone || reqSeq !== state.penReqSeq) {
@@ -2981,6 +3191,7 @@
       if (!state.pens.length) {
         state.activeZone = "";
         state.overview = null;
+        resetPenTransientState();
         renderPenSwitcher();
         renderPenLockHeaderPill();
         showPenUnavailable(
@@ -2996,12 +3207,7 @@
         state.overview = null;
         state.activeMachine = null;
         state.machineOverview = null;
-        state.auditEntries = [];
-        state.auditLoadedZone = "";
-        state.auditShown = 25;
-        state.penDeleteTarget = "";
-        resetPenDeleteForm();
-        els.billingBanner.hidden = true;
+        resetPenTransientState();
         els.machineDetailView.hidden = true;
         els.penWorkspace.hidden = true;
         els.penUnavailable.hidden = true;
@@ -3040,15 +3246,133 @@
     }
   });
 
-  els.mainTabs.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => setActiveTab(btn.dataset.tab));
+  els.sidebarNav.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => setActiveView(btn.dataset.view));
   });
 
-  els.connectComputerBtn.addEventListener("click", openConnectModal);
-  els.invitePersonBtn.addEventListener("click", openInviteModal);
-  els.addDeviceBtn.addEventListener("click", openAddDeviceModal);
+  // Inline Connect a server events (Servers view)
+  els.connectOsUnix.addEventListener("click", () => {
+    state.connectOS = "unix";
+    renderConnectOSContent();
+  });
+  els.connectOsWin.addEventListener("click", () => {
+    state.connectOS = "win";
+    renderConnectOSContent();
+  });
+  els.connectInstallCopy.addEventListener("click", () =>
+    copyText(els.connectInstallCmd.textContent, els.connectInstallCopy, "Copy")
+  );
+  els.connectCodeCopy.addEventListener("click", () =>
+    copyText(formatConnectCommand(state.connectCode), els.connectCodeCopy, "Copy command")
+  );
+  els.connectGenCodeBtn.addEventListener("click", async () => {
+    if (!state.activeZone) return;
+    const reqZone = state.activeZone;
+    const reqSeq = ++state.connectReqSeq;
+    state.connectGenInFlight = true;
+    els.connectCodeError.hidden = true;
+    els.connectGenCodeBtn.disabled = true;
+    els.connectGenCodeBtn.textContent = "Generating…";
+    try {
+      const res = await apiPost("/api/pens/" + encodeURIComponent(reqZone) + "/connect-code", {});
+      if (reqZone !== state.activeZone || reqSeq !== state.connectReqSeq) {
+        return;
+      }
+      const token = String((res && res.token) || "").trim();
+      if (!token || !SAFE_CONNECT_TOKEN_RE.test(token)) {
+        throw new Error("Setup code returned in an unexpected format.");
+      }
+      state.connectCode = token;
+      state.connectBaselinePendingKeys = snapshotPendingKeys();
+      renderConnectCommand();
+      els.connectCodeExpiry.textContent = formatExpiresIn(res.expires_at);
+      els.connectGenCodeBtn.textContent = "Generate a new command";
+      schedulePoll();
+    } catch (err) {
+      if (reqZone !== state.activeZone || reqSeq !== state.connectReqSeq) {
+        return;
+      }
+      els.connectCodeError.textContent = err.message;
+      els.connectCodeError.hidden = false;
+      els.connectGenCodeBtn.textContent = state.connectCode ? "Generate a new command" : "Generate setup command";
+    } finally {
+      if (reqSeq === state.connectReqSeq) {
+        state.connectGenInFlight = false;
+        els.connectGenCodeBtn.disabled = !canPerformPenLockSigning();
+      }
+    }
+  });
 
-  // Activity tab events
+  // Inline Add a device events (Devices view)
+  els.addDeviceBtn.addEventListener("click", requestAddDeviceLink);
+  els.addDeviceLinkCopy.addEventListener("click", () =>
+    copyText(state.addDeviceLink, els.addDeviceLinkCopy, "Copy link")
+  );
+  els.addDeviceShortCopy.addEventListener("click", () =>
+    copyText(state.addDeviceShort, els.addDeviceShortCopy, "Copy")
+  );
+  els.addDeviceCliCopy.addEventListener("click", () =>
+    copyText(state.addDeviceCLI, els.addDeviceCliCopy, "Copy command")
+  );
+
+  // Inline Invite a person events (Members view)
+  els.inviteCmdCopy.addEventListener("click", () =>
+    copyText(state.inviteCmd, els.inviteCmdCopy, "Copy command")
+  );
+  els.inviteTokenCopy.addEventListener("click", () =>
+    copyText(state.inviteToken, els.inviteTokenCopy, "Copy code")
+  );
+  els.inviteForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.activeZone) return;
+    const handle = els.inviteHandle.value.trim().toLowerCase();
+    const role = els.inviteRole.value || "member";
+    if (!handle) return;
+    const reqZone = state.activeZone;
+    const reqSeq = ++state.inviteReqSeq;
+    state.inviteInFlight = true;
+    els.inviteError.hidden = true;
+    els.inviteSubmitBtn.disabled = true;
+    els.inviteSubmitBtn.textContent = "Creating…";
+    try {
+      const res = await apiPost("/api/pens/" + encodeURIComponent(reqZone) + "/invite", {
+        handle: handle,
+        role: role,
+      });
+      if (reqZone !== state.activeZone || reqSeq !== state.inviteReqSeq) {
+        return;
+      }
+      const token = String((res && res.token) || "").trim();
+      const cmd = formatInviteCommand(token);
+      if (!token || !cmd) {
+        throw new Error("Invite code returned in an unexpected format.");
+      }
+      state.inviteToken = token;
+      state.inviteCmd = cmd;
+      const invitedHandle = (res && res.handle) || handle;
+      const expText = res && res.expires_at_unix ? " · " + formatExpiresIn(res.expires_at_unix) : "";
+      els.inviteResultLabel.textContent = "One-time invite command for " + invitedHandle + " (works once" + expText + ")";
+      els.inviteCmdValue.textContent = cmd;
+      els.inviteResultBox.hidden = false;
+      els.inviteHandle.value = "";
+      els.inviteSubmitBtn.textContent = "Create another invite";
+      showToast("Created invite for " + invitedHandle + ".");
+    } catch (err) {
+      if (reqZone !== state.activeZone || reqSeq !== state.inviteReqSeq) {
+        return;
+      }
+      els.inviteError.textContent = err.message;
+      els.inviteError.hidden = false;
+      els.inviteSubmitBtn.textContent = state.inviteCmd ? "Create another invite" : "Create invite code";
+    } finally {
+      if (reqSeq === state.inviteReqSeq) {
+        state.inviteInFlight = false;
+        els.inviteSubmitBtn.disabled = !canPerformPenLockSigning();
+      }
+    }
+  });
+
+  // Activity view events
   els.activityRefreshBtn.addEventListener("click", () => loadActivity(true));
   els.activityMoreBtn.addEventListener("click", () => {
     state.auditShown += 25;
@@ -3108,21 +3432,7 @@
     }
   });
 
-  // Add personal device modal events
-  els.addDeviceModalClose.addEventListener("click", closeAddDeviceModal);
-  els.addDeviceDoneBtn.addEventListener("click", closeAddDeviceModal);
-  els.addDeviceNewBtn.addEventListener("click", requestAddDeviceLink);
-  els.addDeviceLinkCopy.addEventListener("click", () =>
-    copyText(state.addDeviceLink, els.addDeviceLinkCopy, "Copy link")
-  );
-  els.addDeviceShortCopy.addEventListener("click", () =>
-    copyText(state.addDeviceShort, els.addDeviceShortCopy, "Copy")
-  );
-  els.addDeviceModal.addEventListener("click", (e) => {
-    if (e.target === els.addDeviceModal) closeAddDeviceModal();
-  });
-
-  // Computer detail view events
+  // Server detail view events
   els.machineBackBtn.addEventListener("click", closeMachineDetail);
   els.machineRefreshBtn.addEventListener("click", loadMachineOverview);
   els.machineShowBg.addEventListener("change", () => {
@@ -3159,9 +3469,9 @@
       state.activeMachine.displayName = newName;
       els.machineDetailName.textContent = newName;
       els.machineRenameForm.hidden = true;
-      showToast("Renamed computer to " + newName + ".");
+      showToast("Renamed server to " + newName + ".");
     } catch (err) {
-      showToast("Could not rename computer: " + err.message, { isError: true });
+      showToast("Could not rename server: " + err.message, { isError: true });
     } finally {
       els.machineRenameSave.disabled = false;
       els.machineRenameSave.textContent = "Save name";
@@ -3173,7 +3483,7 @@
   function openDangerConfirmModal(pending) {
     state.pendingDangerShare = pending;
     els.dangerConfirmReason.textContent =
-      pending.reason || "This local service exposes sensitive controls on that computer.";
+      pending.reason || "This local service exposes sensitive controls on that server.";
     els.dangerConfirmError.hidden = true;
     els.dangerConfirmSubmit.disabled = false;
     els.dangerConfirmSubmit.textContent = "Share anyway";
@@ -3375,84 +3685,11 @@
     );
   });
 
-  // Connect computer modal events
-  els.connectModalClose.addEventListener("click", closeConnectModal);
-  els.connectDoneBtn.addEventListener("click", closeConnectModal);
-  els.connectOsUnix.addEventListener("click", () => {
-    state.connectOS = "unix";
-    renderConnectOSContent();
-  });
-  els.connectOsWin.addEventListener("click", () => {
-    state.connectOS = "win";
-    renderConnectOSContent();
-  });
-  els.connectInstallCopy.addEventListener("click", () =>
-    copyText(els.connectInstallCmd.textContent, els.connectInstallCopy, "Copy")
-  );
-  els.connectRunCopy.addEventListener("click", () =>
-    copyText(els.connectRunCmd.textContent, els.connectRunCopy, "Copy")
-  );
-  els.connectCodeCopy.addEventListener("click", () =>
-    copyText(state.connectCode, els.connectCodeCopy, "Copy code")
-  );
-  els.connectGenCodeBtn.addEventListener("click", async () => {
-    els.connectCodeError.hidden = true;
-    els.connectGenCodeBtn.disabled = true;
-    els.connectGenCodeBtn.textContent = "Generating…";
-    try {
-      const res = await apiPost(penAPI("/connect-code"), {});
-      state.connectCode = res.token || "";
-      els.connectCodeValue.textContent = state.connectCode;
-      els.connectCodeExpiry.textContent = formatExpiresIn(res.expires_at);
-      els.connectCodeBox.hidden = !state.connectCode;
-      els.connectGenCodeBtn.textContent = "Generate a new code";
-    } catch (err) {
-      els.connectCodeError.textContent = err.message;
-      els.connectCodeError.hidden = false;
-      els.connectGenCodeBtn.textContent = "Generate one-time setup code";
-    } finally {
-      els.connectGenCodeBtn.disabled = false;
-    }
-  });
-
-  // Invite modal events
-  els.inviteModalClose.addEventListener("click", closeInviteModal);
-  els.inviteCancelBtn.addEventListener("click", closeInviteModal);
-  els.inviteTokenCopy.addEventListener("click", () =>
-    copyText(els.inviteTokenValue.textContent, els.inviteTokenCopy, "Copy code")
-  );
-  els.inviteForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const handle = els.inviteHandle.value.trim().toLowerCase();
-    const role = els.inviteRole.value || "member";
-    if (!handle) return;
-    els.inviteError.hidden = true;
-    els.inviteSubmitBtn.disabled = true;
-    els.inviteSubmitBtn.textContent = "Creating…";
-    try {
-      const res = await apiPost(penAPI("/invite"), { handle: handle, role: role });
-      els.inviteResultLabel.textContent = "One-time invite code for " + (res.handle || handle) + " (copy entire line)";
-      els.inviteTokenValue.textContent = res.token || "";
-      els.inviteResultBox.hidden = !res.token;
-      els.inviteSubmitBtn.textContent = "Create another invite";
-      showToast("Created invite code for " + (res.handle || handle) + ".");
-    } catch (err) {
-      els.inviteError.textContent = err.message;
-      els.inviteError.hidden = false;
-      els.inviteSubmitBtn.textContent = "Create invite code";
-    } finally {
-      els.inviteSubmitBtn.disabled = false;
-    }
-  });
-
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
     if (!els.dangerConfirmModal.hidden) closeDangerConfirmModal();
     else if (!els.folderModal.hidden) closeFolderModal();
     else if (!els.portModal.hidden) closePortModal();
-    else if (!els.inviteModal.hidden) closeInviteModal();
-    else if (!els.addDeviceModal.hidden) closeAddDeviceModal();
-    else if (!els.connectModal.hidden) closeConnectModal();
   });
 
   document.addEventListener("visibilitychange", () => {

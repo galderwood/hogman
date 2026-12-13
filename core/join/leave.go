@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
+	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/mesh"
 	"github.com/galderwood/hogman/core/join/internal/nativehost"
@@ -46,12 +48,14 @@ type leaveRunner struct {
 	ui                  *ui.UI
 	configBase          func() string
 	sharesBase          func() string
+	hostsBase           func() string
 	leaveRisk           func(*state.AgentConfig) leaveRisk
 	probePenStatus      func(loginServer, caFile, caPEM string) penapi.PenStatus
 	fetchHomeMe         func(*state.AgentConfig) (penapi.MeView, error)
 	homeMeRetryBackoffs []time.Duration
 	homeMeMaxBudget     time.Duration
 	leaveOne            func(leaveTarget) error
+	disconnectHostPen   func(ctx context.Context, hostsBase, penQuery string, o options) error
 	sweepStaleProxy     func()
 	onTailscaleApp      func(string) bool
 }
@@ -64,6 +68,10 @@ func defaultLeaveRunner(u *ui.UI) *leaveRunner {
 		ui:         u,
 		configBase: state.ConfigBase,
 		sharesBase: state.SharesBase,
+		hostsBase:  state.HostsBase,
+		disconnectHostPen: func(ctx context.Context, hostsBase, penQuery string, o options) error {
+			return defaultConnectRunner(u).runDisconnectPen(ctx, hostsBase, penQuery, o)
+		},
 		probePenStatus: func(loginServer, caFile, caPEM string) penapi.PenStatus {
 			return penapi.ProbePenStatus(loginServer, caFile, caPEM, 4*time.Second)
 		},
@@ -120,6 +128,43 @@ func (r *leaveRunner) shBase() string {
 		return r.sharesBase()
 	}
 	return state.SharesBase()
+}
+
+func (r *leaveRunner) hstBase() string {
+	if r.hostsBase != nil {
+		return r.hostsBase()
+	}
+	return state.HostsBase()
+}
+
+func (r *leaveRunner) localServerZones() []string {
+	base := strings.TrimSpace(r.hstBase())
+	if base == "" {
+		return nil
+	}
+	_, pens, err := hostd.LoadAllLifecycle(base)
+	if err != nil || len(pens) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(pens))
+	for _, p := range pens {
+		if p != nil && strings.TrimSpace(p.Zone) != "" {
+			out = append(out, strings.ToLower(strings.TrimSpace(p.Zone)))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func matchServerZones(zones []string, key string) []string {
+	var out []string
+	for _, z := range zones {
+		short := !strings.Contains(key, ".") && strings.HasPrefix(z, key+".")
+		if key == z || short {
+			out = append(out, z)
+		}
+	}
+	return out
 }
 
 // localLeaveTargets lists every pen this computer has joined or shares into,
@@ -179,18 +224,67 @@ func matchLeaveTargets(local []leaveTarget, key string) []leaveTarget {
 }
 
 // leaveCmd takes this computer out of the one pen named (link with or without
-// its key, control host or zone).
+// its key, control host or zone), covering both personal pens and --server host pens.
 func (r *leaveRunner) leaveCmd(args []string, o options) error {
+	serverZones := r.localServerZones()
 	if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
 		local := r.localLeaveTargets()
+		allLabels := zoneList(local)
+		if len(serverZones) > 0 {
+			if allLabels == "none" {
+				allLabels = strings.Join(serverZones, ", ") + " (server)"
+			} else {
+				allLabels += "; servers: " + strings.Join(serverZones, ", ")
+			}
+		}
+		defZone := firstZoneOr(local, "home.example.pens.hogman.network")
+		if len(local) == 0 && len(serverZones) > 0 {
+			defZone = serverZones[0]
+		}
 		return errorf("leave which pen? Name it, for example:  hogman leave %s\n"+
 			"  Pens on this computer: %s\n"+
 			"  To leave every pen, run hogman leave-all (it asks first).",
-			firstZoneOr(local, "home.example.pens.hogman.network"), zoneList(local))
+			defZone, allLabels)
 	}
 	local := r.localLeaveTargets()
 	key := leaveKey(args[0])
 	targets := matchLeaveTargets(local, key)
+	serverMatches := matchServerZones(serverZones, key)
+
+	if o.leaveServer {
+		if len(serverMatches) == 0 {
+			return errorf("this computer isn't connected as a server to %s", key)
+		}
+		if len(serverMatches) > 1 {
+			return errorf("%s matches more than one server pen here (%s); give the full name", key, strings.Join(serverMatches, ", "))
+		}
+		if r.disconnectHostPen == nil {
+			return errorf("server disconnect handler unavailable")
+		}
+		if err := r.disconnectHostPen(context.Background(), r.hstBase(), serverMatches[0], o); err != nil {
+			return err
+		}
+		r.cleanupOrphanCanonicalBinary()
+		return nil
+	}
+
+	if !o.leaveDevice && len(serverMatches) > 0 {
+		if len(targets) > 0 {
+			return errorf("this computer is in %s as both a personal device and a server; pass --device or --server to choose which one to remove", targets[0].zone)
+		}
+		if len(serverMatches) > 1 {
+			return errorf("%s matches more than one server pen here (%s); give the full name", key, strings.Join(serverMatches, ", "))
+		}
+		if r.disconnectHostPen == nil {
+			return errorf("server disconnect handler unavailable")
+		}
+		if err := r.disconnectHostPen(context.Background(), r.hstBase(), serverMatches[0], o); err != nil {
+			return err
+		}
+		r.cleanupOrphanCanonicalBinary()
+		return nil
+	}
+
 	if len(targets) > 1 {
 		return errorf("%s matches more than one pen here (%s); give the full name", key, zoneList(targets))
 	}
@@ -270,7 +364,7 @@ func (r *leaveRunner) removeConfirmedDeletedPen(zone string) error {
 // and native-messaging registration once this computer has left its last pen and
 // last share.
 func (r *leaveRunner) cleanupOrphanCanonicalBinary() {
-	if len(r.localLeaveTargets()) > 0 {
+	if len(r.localLeaveTargets()) > 0 || len(r.localServerZones()) > 0 {
 		return
 	}
 	cfgBase := r.cfgBase()

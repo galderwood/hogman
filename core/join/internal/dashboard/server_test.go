@@ -662,6 +662,22 @@ func TestRouteForwarding(t *testing.T) {
 			},
 		},
 		{
+			name:       "reject-node",
+			httpMethod: http.MethodPost,
+			httpPath:   "/api/pens/" + zone + "/reject-node",
+			payload: map[string]any{
+				"node_pubkey_hex": " " + strings.Repeat("AB", 32) + " ",
+				"device_id":       14,
+			},
+			wantMethod: http.MethodPost,
+			wantPath:   "/pen-lock/dashboard/reject-node",
+			checkBody: func(t *testing.T, body map[string]any) {
+				if body["node_pubkey_hex"] != strings.Repeat("ab", 32) || body["device_id"] != float64(14) {
+					t.Fatalf("unexpected reject-node body: %+v", body)
+				}
+			},
+		},
+		{
 			name:       "approve-site",
 			httpMethod: http.MethodPost,
 			httpPath:   "/api/pens/" + zone + "/approve-site",
@@ -1016,9 +1032,23 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read style.css: %v", err)
 	}
-	if !strings.Contains(string(cssBytes), ".approve-name-field .input-inline") {
-		t.Fatalf("style.css missing .approve-name-field .input-inline flex override (prevents 220px tall name input)")
+	cssText := string(cssBytes)
+	for _, wantCSS := range []string{
+		".workspace-layout",
+		".sidebar-nav",
+		".nav-badge",
+		".sas-addr-line",
+		"border-radius: 999px",
+		"@media (max-width: 759px)",
+	} {
+		if !strings.Contains(cssText, wantCSS) {
+			t.Errorf("style.css missing expected sidebar/badge rule %q", wantCSS)
+		}
 	}
+	if strings.Contains(cssText, ".approve-name-field") {
+		t.Errorf("style.css must not retain dead .approve-name-field rules after removing approval card name input")
+	}
+
 	inlineScriptRE := regexp.MustCompile(`(?is)<script(?:\s+[^>]*)?>\s*[^<]+</script>`)
 	if inlineScriptRE.MatchString(htmlText) {
 		t.Fatalf("index.html must not contain inline scripts")
@@ -1031,16 +1061,67 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 	if inlineEventAttrRE.MatchString(htmlText) {
 		t.Fatalf("index.html must not contain inline on* event handler attributes")
 	}
-	for _, wantID := range []string{
-		`id="billing-banner"`,
-		`id="add-device-btn"`,
-		`id="add-device-modal"`,
-		`id="tab-activity"`,
+
+	// Required sidebar navigation, notification badges, views, inline enrollment panels,
+	// plain-English explainers, and preserved server-detail modals.
+	for _, wantHTML := range []string{
+		`id="sidebar-nav"`,
+		`data-view="home"`,
+		`data-view="servers"`,
+		`data-view="devices"`,
+		`data-view="members"`,
+		`data-view="activity"`,
+		`data-view="settings"`,
+		`id="badge-servers"`,
+		`id="badge-devices"`,
+		`id="nav-members"`,
+		`id="nav-activity"`,
+		`id="view-home"`,
+		`id="view-servers"`,
+		`id="view-devices"`,
+		`id="view-members"`,
 		`id="view-activity"`,
+		`id="view-settings"`,
+		`id="billing-banner"`,
+		`id="servers-pending-section"`,
+		`id="servers-approved-banner"`,
+		`id="connect-code-box"`,
+		`id="connect-code-value"`,
+		`id="connect-listening-row"`,
+		`id="devices-pending-section"`,
+		`id="add-device-btn"`,
+		`id="add-device-cli-value"`,
+		`id="invite-form"`,
+		`id="invite-cmd-value"`,
 		`id="pen-delete-section"`,
+		`id="machine-rename-btn"`,
+		`id="folder-modal"`,
+		`id="port-modal"`,
+		`id="danger-confirm-modal"`,
+		"Servers are always-on computers",
+		"Devices are personal laptops, phones, and tablets",
+		"Members are the people who belong to this pen",
+		"Audit log of membership, device, server, and site changes",
+		"Pen Lock security status, plan &amp; billing, and pen management.",
 	} {
-		if !strings.Contains(htmlText, wantID) {
-			t.Errorf("index.html missing expected element %s", wantID)
+		if !strings.Contains(htmlText, wantHTML) {
+			t.Errorf("index.html missing expected element/copy %q", wantHTML)
+		}
+	}
+
+	// Removed modals, old horizontal tabs, legacy role flags, and duplicate boxes must stay gone.
+	for _, forbiddenHTML := range []string{
+		`id="main-tabs"`,
+		`id="pending-section"`,
+		`id="connect-modal"`,
+		`id="invite-modal"`,
+		`id="add-device-modal"`,
+		`id="connect-run-cmd"`,
+		"--member",
+		"--device",
+	} {
+		if strings.Contains(htmlText, forbiddenHTML) {
+			t.Errorf("index.html must not contain removed/forbidden token %q", forbiddenHTML)
 		}
 	}
 
@@ -1049,21 +1130,27 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		t.Fatalf("read app.js: %v", err)
 	}
 	jsText := string(jsBytes)
-	for _, forbidden := range []string{
-		"innerHTML",
-		"outerHTML",
-		"insertAdjacentHTML",
-		"document.write",
-		"javascript:",
-		"eval(",
-		"Open account & billing",
-		"/#settings",
-	} {
-		if strings.Contains(jsText, forbidden) {
-			t.Errorf("app.js must never contain %q", forbidden)
-		}
-	}
-	for _, required := range []string{
+	for _, want := range []string{
+		"SAFE_CONNECT_TOKEN_RE",
+		"SAFE_JOIN_ARG_RE",
+		"formatConnectCommand(",
+		"formatDeviceJoinCommand(",
+		"formatInviteCommand(",
+		"normalizePendingApproval(",
+		"canReject: Boolean(raw.can_reject)",
+		"deviceID",
+		"connectBaselinePendingKeys",
+		"snapshotPendingKeys()",
+		`"hogman join --server " + clean`,
+		`& "$env:USERPROFILE\\hogman.exe" join --server `,
+		`"hogman join " + cleanShort`,
+		`"hogman join " + clean`,
+		`penAPI("/reject-node")`,
+		"Confirm reject",
+		"const renderedConsoleSiteSAS = hasConsoleSiteSAS ? item.consoleSiteSASCode : \"\";",
+		"reqPayload.verified_console_site_sas = renderedConsoleSiteSAS;",
+		"Console address:",
+		"resetPenTransientState()",
 		"Open shared directory",
 		"isSafeHttpsURL",
 		"/add-device",
@@ -1071,9 +1158,120 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		"/pen/delete",
 		"/audit",
 	} {
-		if !strings.Contains(jsText, required) {
-			t.Errorf("app.js missing expected token %q", required)
+		if !strings.Contains(jsText, want) {
+			t.Errorf("app.js missing expected behavior/token %q", want)
 		}
+	}
+	for _, forbidden := range []string{
+		"innerHTML",
+		"outerHTML",
+		"insertAdjacentHTML",
+		"document.write",
+		"javascript:",
+		"eval(",
+		"window.confirm",
+		"Open account & billing",
+		"/#settings",
+		"Site check code:",
+		"Name this computer",
+		"Name this server",
+		"pendingNameDrafts",
+		"--member",
+		"--device",
+	} {
+		if strings.Contains(jsText, forbidden) {
+			t.Errorf("app.js must never contain %q", forbidden)
+		}
+	}
+}
+
+func TestPendingApprovalCardVerificationCodeContract(t *testing.T) {
+	sub, err := fs.Sub(webFS, "web")
+	if err != nil {
+		t.Fatalf("fs.Sub web: %v", err)
+	}
+	jsBytes, err := fs.ReadFile(sub, "app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	jsText := string(jsBytes)
+
+	startIdx := strings.Index(jsText, "function buildPendingApprovalCard(item)")
+	if startIdx < 0 {
+		t.Fatalf("app.js missing buildPendingApprovalCard")
+	}
+	rest := jsText[startIdx:]
+	endIdx := strings.Index(rest, "\n  // --- ")
+	if endIdx < 0 {
+		t.Fatalf("could not locate end of buildPendingApprovalCard section")
+	}
+	fnBody := rest[:endIdx]
+
+	// Extract the if (hasConsoleSiteSAS) { ... } else { ... } rendering block.
+	ifMarker := "if (hasConsoleSiteSAS) {"
+	elseMarker := "} else {"
+	endBlockMarker := "card.appendChild(sasBlock);"
+	ifIdx := strings.Index(fnBody, ifMarker)
+	if ifIdx < 0 {
+		t.Fatalf("buildPendingApprovalCard must check %q first (not else-if after item.sasCode)", ifMarker)
+	}
+	afterIf := fnBody[ifIdx+len(ifMarker):]
+	elseIdx := strings.Index(afterIf, elseMarker)
+	if elseIdx < 0 {
+		t.Fatalf("buildPendingApprovalCard missing %q branch for personal devices / consoleless servers", elseMarker)
+	}
+	consoleBranch := afterIf[:elseIdx]
+	afterElse := afterIf[elseIdx+len(elseMarker):]
+	blockEndIdx := strings.Index(afterElse, endBlockMarker)
+	if blockEndIdx < 0 {
+		t.Fatalf("buildPendingApprovalCard missing %q", endBlockMarker)
+	}
+	deviceBranch := afterElse[:blockEndIdx]
+
+	// 1. Server with console (hasConsoleSiteSAS): renders ONE .sas-code (renderedConsoleSiteSAS) + Console address, never item.sasCode.
+	for _, want := range []string{
+		`el("span", "sas-code", renderedConsoleSiteSAS)`,
+		`el("span", "muted", "Console address:")`,
+		`el("code", "", item.consoleFQDN)`,
+	} {
+		if !strings.Contains(consoleBranch, want) {
+			t.Errorf("hasConsoleSiteSAS branch missing %q:\n%s", want, consoleBranch)
+		}
+	}
+	if strings.Count(consoleBranch, `"sas-code"`) != 1 {
+		t.Errorf("hasConsoleSiteSAS branch must render exactly 1 .sas-code element, got %d:\n%s", strings.Count(consoleBranch, `"sas-code"`), consoleBranch)
+	}
+	if strings.Contains(consoleBranch, "item.sasCode") {
+		t.Errorf("hasConsoleSiteSAS branch must NOT render separate device item.sasCode:\n%s", consoleBranch)
+	}
+
+	// 2. Personal device or consoleless server (!hasConsoleSiteSAS): renders ONE .sas-code (item.sasCode) and NO Console address.
+	if !strings.Contains(deviceBranch, `el("span", "sas-code", item.sasCode)`) {
+		t.Errorf("!hasConsoleSiteSAS branch missing item.sasCode render:\n%s", deviceBranch)
+	}
+	if strings.Count(deviceBranch, `"sas-code"`) != 1 {
+		t.Errorf("!hasConsoleSiteSAS branch must render exactly 1 .sas-code element, got %d:\n%s", strings.Count(deviceBranch, `"sas-code"`), deviceBranch)
+	}
+	for _, forbid := range []string{"Console address:", "consoleFQDN", "consoleSiteSASCode", "renderedConsoleSiteSAS"} {
+		if strings.Contains(deviceBranch, forbid) {
+			t.Errorf("!hasConsoleSiteSAS branch must NOT contain %q:\n%s", forbid, deviceBranch)
+		}
+	}
+
+	// 3. Approve click handler binds verified_console_site_sas directly to the rendered code variable
+	// and preserves verified_sas: item.sasCode for executePenLockApprove.
+	approveSection := afterElse[blockEndIdx:]
+	for _, want := range []string{
+		"verified_sas: item.sasCode,",
+		"if (renderedConsoleSiteSAS) {",
+		"reqPayload.verified_console_site_sas = renderedConsoleSiteSAS;",
+	} {
+		if !strings.Contains(approveSection, want) {
+			t.Errorf("approve handler missing %q", want)
+		}
+	}
+	if strings.Contains(approveSection, "reqPayload.verified_console_site_sas = item.consoleSiteSASCode") {
+		t.Errorf("approve handler must bind verified_console_site_sas to renderedConsoleSiteSAS, not unrendered item.consoleSiteSASCode")
 	}
 }
 
@@ -1903,6 +2101,161 @@ func TestAccountBillingDeleteAuditGuardsAndValidation(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != tc.status || er.OK || er.Error != tc.msg {
 			t.Fatalf("err propagation %s: status=%d body=%+v, want %d %q", tc.path, resp.StatusCode, er, tc.status, tc.msg)
+		}
+	}
+}
+
+func TestRejectNodeRouteGuardsAndValidation(t *testing.T) {
+	cfgBase := t.TempDir()
+	zone := "demo.pens.example.test"
+	writeTestPenConfig(t, cfgBase, zone, "127.0.0.1:17455")
+	host := "my.alice." + zone
+	origin := "https://" + host
+	validHex := strings.Repeat("cd", 32)
+	rejectPath := "/api/pens/" + zone + "/reject-node"
+
+	var (
+		mu       sync.Mutex
+		rpcCalls int
+		rpcErr   error
+	)
+	srv, err := NewServer(ServerOptions{
+		Mode:          ModeEmbeddedHTTPS,
+		AllowedHostFn: func() string { return host },
+		ConfigBase:    cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			mu.Lock()
+			rpcCalls++
+			errOut := rpcErr
+			mu.Unlock()
+			if method != http.MethodPost || path != "/pen-lock/dashboard/reject-node" {
+				return fmt.Errorf("unexpected RPC %s %s", method, path)
+			}
+			if errOut != nil {
+				return errOut
+			}
+			return json.Unmarshal([]byte(`{"ok":true,"device_id":14,"removed":true}`), out)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	bearer, csrf := authEmbeddedTab(t, srv, host)
+	validBody := `{"node_pubkey_hex":"` + validHex + `","device_id":14}`
+
+	// 1. Auth / CSRF / Sec-Fetch-Site / Origin guards.
+	for _, tc := range []struct {
+		name string
+		hdrs map[string]string
+		want int
+	}{
+		{
+			name: "missing Sec-Fetch-Site",
+			hdrs: map[string]string{"Origin": origin, "Authorization": "Bearer " + bearer, csrfHeaderName: csrf, "Content-Type": "application/json"},
+			want: http.StatusForbidden,
+		},
+		{
+			name: "missing Origin",
+			hdrs: map[string]string{"Sec-Fetch-Site": "same-origin", "Authorization": "Bearer " + bearer, csrfHeaderName: csrf, "Content-Type": "application/json"},
+			want: http.StatusForbidden,
+		},
+		{
+			name: "wrong Origin",
+			hdrs: map[string]string{"Sec-Fetch-Site": "same-origin", "Origin": "https://evil.example.test", "Authorization": "Bearer " + bearer, csrfHeaderName: csrf, "Content-Type": "application/json"},
+			want: http.StatusForbidden,
+		},
+		{
+			name: "missing Bearer",
+			hdrs: map[string]string{"Sec-Fetch-Site": "same-origin", "Origin": origin, csrfHeaderName: csrf, "Content-Type": "application/json"},
+			want: http.StatusUnauthorized,
+		},
+		{
+			name: "wrong CSRF",
+			hdrs: map[string]string{"Sec-Fetch-Site": "same-origin", "Origin": origin, "Authorization": "Bearer " + bearer, csrfHeaderName: "bad", "Content-Type": "application/json"},
+			want: http.StatusForbidden,
+		},
+	} {
+		resp := doEmbeddedReq(srv, http.MethodPost, host, rejectPath, tc.hdrs, validBody)
+		assertEmbeddedSecurityHeaders(t, resp, tc.name)
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("%s: status = %d, want %d", tc.name, resp.StatusCode, tc.want)
+		}
+	}
+
+	validHdrs := map[string]string{
+		"Sec-Fetch-Site": "same-origin",
+		"Origin":         origin,
+		"Authorization":  "Bearer " + bearer,
+		csrfHeaderName:   csrf,
+		"Content-Type":   "application/json",
+	}
+
+	// 2. Bad JSON / missing or invalid node_pubkey_hex / unknown field -> 400 with ZERO RPC calls.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"bad_json", `{not json`},
+		{"empty_body", ``},
+		{"missing_node_pubkey_hex", `{}`},
+		{"blank_node_pubkey_hex", `{"node_pubkey_hex":"   "}`},
+		{"short_node_pubkey_hex", `{"node_pubkey_hex":"abcd"}`},
+		{"non_hex_node_pubkey_hex", `{"node_pubkey_hex":"` + strings.Repeat("zz", 32) + `"}`},
+		{"negative_device_id", `{"node_pubkey_hex":"` + validHex + `","device_id":-5}`},
+		{"unknown_field", `{"node_pubkey_hex":"` + validHex + `","extra":true}`},
+		{"trailing_json", `{"node_pubkey_hex":"` + validHex + `"}{}`},
+	} {
+		resp := doEmbeddedReq(srv, http.MethodPost, host, rejectPath, validHdrs, tc.body)
+		assertEmbeddedSecurityHeaders(t, resp, tc.name)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d, want 400", tc.name, resp.StatusCode)
+		}
+	}
+	mu.Lock()
+	callsAfterBad := rpcCalls
+	mu.Unlock()
+	if callsAfterBad != 0 {
+		t.Fatalf("invalid reject-node requests invoked CallAgentRPC %d times, want 0", callsAfterBad)
+	}
+
+	// 3. Happy path returns 200 JSON from agent IPC.
+	respOK := doEmbeddedReq(srv, http.MethodPost, host, rejectPath, validHdrs, validBody)
+	assertEmbeddedSecurityHeaders(t, respOK, "reject-node happy path")
+	var okBody struct {
+		OK       bool  `json:"ok"`
+		DeviceID int64 `json:"device_id"`
+		Removed  bool  `json:"removed"`
+	}
+	_ = json.NewDecoder(respOK.Body).Decode(&okBody)
+	respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK || !okBody.OK || !okBody.Removed || okBody.DeviceID != 14 {
+		t.Fatalf("reject-node happy path: status=%d body=%+v", respOK.StatusCode, okBody)
+	}
+
+	// 4. Error propagation preserves 409/403 and descriptive 404 (does NOT overwrite descriptive 404 with older-agent prompt).
+	for _, tc := range []struct {
+		status  int
+		msg     string
+		wantMsg string
+	}{
+		{http.StatusConflict, "refusing to reject an already-approved device; use remove-device instead", "refusing to reject an already-approved device; use remove-device instead"},
+		{http.StatusForbidden, "forbidden: you can only reject your own pending devices", "forbidden: you can only reject your own pending devices"},
+		{http.StatusNotFound, "pending peer is not registered in the pen portal", "pending peer is not registered in the pen portal"},
+	} {
+		mu.Lock()
+		rpcErr = &agent.PenLockRPCError{Status: tc.status, Msg: tc.msg}
+		mu.Unlock()
+		resp := doEmbeddedReq(srv, http.MethodPost, host, rejectPath, validHdrs, validBody)
+		assertEmbeddedSecurityHeaders(t, resp, fmt.Sprintf("reject-node %d", tc.status))
+		var er errorResponse
+		_ = json.NewDecoder(resp.Body).Decode(&er)
+		resp.Body.Close()
+		if resp.StatusCode != tc.status || er.OK || er.Error != tc.wantMsg {
+			t.Fatalf("reject-node error %d: got status=%d body=%+v, want %q", tc.status, resp.StatusCode, er, tc.wantMsg)
 		}
 	}
 }

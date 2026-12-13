@@ -20,14 +20,13 @@ import (
 )
 
 const (
-	errSeedBearingArgvMsg = "refusing seed-bearing Pen Lock invite token in command arguments (argv exposes secrets to process lists and shell history).\n" +
-		"  Run 'hogman join' interactively (input hidden) or pipe it via 'hogman join --link-stdin'."
+	errSeedBearingArgvMsg = "refusing seed-bearing Pen Lock invite token in command arguments (member invite codes must only be used with 'hogman join')."
 
 	errDisallowedSeedURLMsg = "refusing URL carrying a Pen Lock invite or member seed: locked-pen invites are never URLs.\n" +
-		"  Run 'hogman join' interactively (input hidden) or pipe the non-URL token via 'hogman join --link-stdin'."
+		"  Run 'hogman join [code]' (or pipe the non-URL token via '--link-stdin')."
 
 	errDisallowedHogmanSchemeMsg = "refusing hogman:// URL: Pen Lock invites are non-URL tokens, never custom-scheme URLs.\n" +
-		"  Run 'hogman join' interactively (input hidden) or pipe the token via 'hogman join --link-stdin'."
+		"  Run 'hogman join [code]' (or pipe the token via '--link-stdin')."
 )
 
 func wrapDesktopPenLockInputErr(err error) error {

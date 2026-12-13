@@ -153,6 +153,11 @@ type approveMachineRequest struct {
 	DisplayName            string `json:"display_name,omitempty"`
 }
 
+type rejectNodeRequest struct {
+	NodePubKeyHex string `json:"node_pubkey_hex"`
+	DeviceID      int64  `json:"device_id,omitempty"`
+}
+
 type approveSiteRequest struct {
 	FQDN            string `json:"fqdn"`
 	ServerTarget    string `json:"server_target,omitempty"`
@@ -453,6 +458,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/pens/{zone}/overview", s.requireAPI(false, s.handlePenOverview))
 	mux.HandleFunc("POST /api/pens/{zone}/connect-code", s.requireAPI(true, s.handleConnectCode))
 	mux.HandleFunc("POST /api/pens/{zone}/approve-machine", s.requireAPI(true, s.handleApproveMachine))
+	mux.HandleFunc("POST /api/pens/{zone}/reject-node", s.requireAPI(true, s.handleRejectNode))
 	mux.HandleFunc("POST /api/pens/{zone}/approve-site", s.requireAPI(true, s.handleApproveSite))
 	mux.HandleFunc("POST /api/pens/{zone}/rename-site", s.requireAPI(true, s.handleRenameSite))
 	mux.HandleFunc("POST /api/pens/{zone}/remove-site", s.requireAPI(true, s.handleRemoveSite))
@@ -1273,6 +1279,32 @@ func (s *Server) handleApproveMachine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.proxyAgentJSON(w, r, pen, 45*time.Second, http.MethodPost, "/pen-lock/dashboard/approve-machine", req)
+}
+
+func (s *Server) handleRejectNode(w http.ResponseWriter, r *http.Request) {
+	pen, ok := s.resolvePen(w, r)
+	if !ok {
+		return
+	}
+	var req rejectNodeRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	req.NodePubKeyHex = strings.ToLower(strings.TrimSpace(req.NodePubKeyHex))
+	if req.NodePubKeyHex == "" {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "node_pubkey_hex is required"})
+		return
+	}
+	if b, err := hex.DecodeString(req.NodePubKeyHex); err != nil || len(b) != 32 {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "node_pubkey_hex must be 64 hex characters"})
+		return
+	}
+	if req.DeviceID < 0 {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "device_id must be non-negative"})
+		return
+	}
+	s.proxyAgentJSON(w, r, pen, 30*time.Second, http.MethodPost, "/pen-lock/dashboard/reject-node", req)
 }
 
 func (s *Server) handleApproveSite(w http.ResponseWriter, r *http.Request) {

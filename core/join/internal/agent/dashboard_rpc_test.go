@@ -153,6 +153,7 @@ func TestDashboardIPCAuthAndRouting(t *testing.T) {
 	for _, p := range []string{
 		"/pen-lock/dashboard/overview",
 		"/pen-lock/dashboard/approve-machine",
+		"/pen-lock/dashboard/reject-node",
 		"/pen-lock/dashboard/machine/share",
 		"/pen-lock/dashboard/add-device",
 		"/pen-lock/dashboard/billing/renew",
@@ -290,9 +291,11 @@ func TestDashboardIPCAuthAndRouting(t *testing.T) {
 		want   int
 	}{
 		{http.MethodPost, "/pen-lock/dashboard/audit", `{}`, http.StatusMethodNotAllowed},
+		{http.MethodGet, "/pen-lock/dashboard/reject-node", ``, http.StatusMethodNotAllowed},
 		{http.MethodGet, "/pen-lock/dashboard/add-device", ``, http.StatusMethodNotAllowed},
 		{http.MethodGet, "/pen-lock/dashboard/billing/renew", ``, http.StatusMethodNotAllowed},
 		{http.MethodGet, "/pen-lock/dashboard/pen/delete", ``, http.StatusMethodNotAllowed},
+		{http.MethodPost, "/pen-lock/dashboard/reject-node", `{"node_pubkey_hex":"` + strings.Repeat("aa", 32) + `","extra":1}`, http.StatusBadRequest},
 		{http.MethodPost, "/pen-lock/dashboard/add-device", `{"handle":"bob"}`, http.StatusBadRequest},
 		{http.MethodPost, "/pen-lock/dashboard/billing/renew", `{"extra":true}`, http.StatusBadRequest},
 		{http.MethodPost, "/pen-lock/dashboard/pen/delete", `{"confirm":"demo","extra":1}`, http.StatusBadRequest},
@@ -535,18 +538,18 @@ func TestDashboardOverview_LockedFullGraph(t *testing.T) {
 	if p1.SASCode != wantDevSAS1.Numeric || p1.SASWords != wantDevSAS1.WordsString() ||
 		p1.ConsoleFQDN != conPend1FQDN || p1.ConsoleShortName != "conpend1" ||
 		p1.ConsoleSiteSASCode != wantSiteSAS1.Numeric || p1.ConsoleSiteSASWords != wantSiteSAS1.WordsString() ||
-		!p1.KnownMember {
+		!p1.KnownMember || p1.DeviceID != 14 || !p1.CanReject {
 		t.Fatalf("unexpected pendSrv1 DTO: %+v", p1)
 	}
 	p2, ok := pendByHex[hex.EncodeToString(pendSrv2Raw[:])]
-	if !ok || p2.ConsoleFQDN != conPend2FQDN || p2.ConsoleShortName != "conpend2" {
+	if !ok || p2.ConsoleFQDN != conPend2FQDN || p2.ConsoleShortName != "conpend2" || p2.DeviceID != 15 || !p2.CanReject {
 		t.Fatalf("expected pendSrv2 paired via member fallback with %s, got %+v", conPend2FQDN, p2)
 	}
-	if _, ok := pendByHex[hex.EncodeToString(pendPersRaw[:])]; !ok {
-		t.Fatalf("expected policy-hidden pending personal device bob-phone in pending_approvals")
+	if pp, ok := pendByHex[hex.EncodeToString(pendPersRaw[:])]; !ok || pp.DeviceID != 2 || !pp.CanReject {
+		t.Fatalf("expected policy-hidden pending personal device bob-phone with device_id=2 can_reject=true, got ok=%v dto=%+v", ok, pp)
 	}
-	if _, ok := pendByHex[hex.EncodeToString(expiredPersRaw[:])]; !ok {
-		t.Fatalf("expected expired device bob-old-tablet in pending_approvals")
+	if ep, ok := pendByHex[hex.EncodeToString(expiredPersRaw[:])]; !ok || ep.DeviceID != 3 || !ep.CanReject {
+		t.Fatalf("expected expired device bob-old-tablet with device_id=3 can_reject=true, got ok=%v dto=%+v", ok, ep)
 	}
 
 	// Verify Machines: ONLY con1, con2, con3 (Unlisted && PenOnly); evil console,
@@ -2643,4 +2646,661 @@ func TestDashboardAudit(t *testing.T) {
 	if _, st, err := a.executeDashboardAudit(context.Background(), err500HC); err == nil || st != http.StatusInternalServerError || strings.Contains(err.Error(), "secret_table") {
 		t.Fatalf("audit 500: st=%d err=%v, want 500 without leak", st, err)
 	}
+}
+
+func TestDashboardOverview_PendingDeviceIDAndCanReject(t *testing.T) {
+	t.Parallel()
+	zone := "pending-reject.pens.example.test"
+	now := int64(1_760_000_000)
+
+	t.Run("non_admin_resolves_own_pending_device_ids_and_cannot_reject_others", func(t *testing.T) {
+		a, tlPriv, _, _, _, _, _ := newLockedOwnerAgentFixture(t, zone, now)
+		a.StateStore = makeStateStoreWithOwnerKey(t, key.NewTLPrivate())
+
+		bobUID := uuid.Must(uuid.NewV7()).String()
+		bobSelfNP := key.NewNode().Public()
+		bobPendSrvNP := key.NewNode().Public()
+		bobPendSrvRaw := penlock.NodePublicBytes(bobPendSrvNP)
+		bobPendPhoneNP := key.NewNode().Public()
+		bobPendPhoneRaw := penlock.NodePublicBytes(bobPendPhoneNP)
+		alicePendSrvNP := key.NewNode().Public()
+		alicePendSrvRaw := penlock.NodePublicBytes(alicePendSrvNP)
+
+		lc := &dashboardTestTKAClient{
+			initTestTKAClient: newInitTestTKAClient(tlPriv),
+			filteredPeers: []*ipnstate.TKAPeer{
+				{Name: "bob-srv.nodes." + zone, NodeKey: bobPendSrvNP},
+				{Name: "alice-srv.nodes." + zone, NodeKey: alicePendSrvNP},
+			},
+		}
+		lc.enabled = true
+		st := &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: bobSelfNP, Online: true, HostName: "bob-laptop"}}
+
+		var adminCalled atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasPrefix(r.URL.Path, "/api/admin/") {
+				adminCalled.Add(1)
+				return jsonResp(http.StatusForbidden, `{"error":"forbidden"}`), nil
+			}
+			switch r.URL.Path {
+			case "/api/me":
+				return jsonResp(http.StatusOK, `{
+					"member":{"id":2,"uid":"`+bobUID+`","handle":"bob","role":"member","status":"active"},
+					"this_device":{"id":5,"kind":"personal","name":"bob-laptop"},
+					"devices":[
+						{"id":5,"member_id":2,"member":"bob","kind":"personal","name":"bob-laptop"},
+						{"id":25,"member_id":2,"member":"bob","kind":"server","name":"bob-srv"},
+						{"id":26,"member_id":2,"member":"bob","kind":"personal","name":"bob-phone","node_key":"`+bobPendPhoneNP.String()+`"}
+					],
+					"is_admin":false,"is_owner":false
+				}`), nil
+			case "/api/directory":
+				return jsonResp(http.StatusOK, `[]`), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+
+		out, status, err := a.executeDashboardOverview(context.Background(), lc, func(context.Context) (*ipnstate.Status, error) { return st, nil }, hc)
+		if err != nil || status != http.StatusOK {
+			t.Fatalf("non-admin overview: status=%d err=%v", status, err)
+		}
+		if adminCalled.Load() != 0 {
+			t.Fatalf("non-admin should not call /api/admin/* (called %d times)", adminCalled.Load())
+		}
+		byHex := make(map[string]DashboardPendingApprovalDTO, len(out.PendingApprovals))
+		for _, p := range out.PendingApprovals {
+			byHex[p.NodePubKeyHex] = p
+		}
+		bobSrv := byHex[hex.EncodeToString(bobPendSrvRaw[:])]
+		if bobSrv.DeviceID != 25 || !bobSrv.CanReject || bobSrv.Kind != penlock.KindServer || bobSrv.Handle != "bob" {
+			t.Fatalf("expected bob's own pending server to have device_id=25 can_reject=true, got %+v", bobSrv)
+		}
+		bobPhone := byHex[hex.EncodeToString(bobPendPhoneRaw[:])]
+		if bobPhone.DeviceID != 26 || !bobPhone.CanReject || bobPhone.Kind != penlock.KindPersonal || bobPhone.Handle != "bob" {
+			t.Fatalf("expected bob's own pending personal device to have device_id=26 can_reject=true, got %+v", bobPhone)
+		}
+		aliceSrv := byHex[hex.EncodeToString(alicePendSrvRaw[:])]
+		if aliceSrv.DeviceID != 0 || aliceSrv.CanReject {
+			t.Fatalf("expected alice's pending peer to have device_id=0 can_reject=false for bob, got %+v", aliceSrv)
+		}
+	})
+
+	t.Run("ghost_peer_collision_l2_approved_and_admin_vs_owner_permissions", func(t *testing.T) {
+		a, tlPriv, edPriv, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+		// Strip local owner key so caller is strictly a non-owner admin.
+		a.StateStore = makeStateStoreWithOwnerKey(t, key.NewTLPrivate())
+
+		ownerUID := uuid.Must(uuid.NewV7()).String()
+		adminUID := uuid.Must(uuid.NewV7()).String()
+		carolUID := uuid.Must(uuid.NewV7()).String()
+
+		selfNP := key.NewNode().Public()
+		approvedSrvNP := key.NewNode().Public()
+		approvedSrvRaw := penlock.NodePublicBytes(approvedSrvNP)
+		l2ApprovedFilteredNP := key.NewNode().Public()
+		l2ApprovedFilteredRaw := penlock.NodePublicBytes(l2ApprovedFilteredNP)
+		ownerPendNP := key.NewNode().Public()
+		ownerPendRaw := penlock.NodePublicBytes(ownerPendNP)
+		carolPendNP := key.NewNode().Public()
+		carolPendRaw := penlock.NodePublicBytes(carolPendNP)
+		ghostNP := key.NewNode().Public()
+		ghostRaw := penlock.NodePublicBytes(ghostNP)
+		collidingNP := key.NewNode().Public()
+		collidingRaw := penlock.NodePublicBytes(collidingNP)
+
+		for _, raw := range [][]byte{
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, approvedSrvRaw, ownerUID, "alice", penlock.KindServer, "prod-box", now-100, now+3600),
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, l2ApprovedFilteredRaw, carolUID, "carol", penlock.KindServer, "l2-ready", now-100, now+3600),
+		} {
+			if err := a.PenLockMgr.MergeLocalDeviceAttestation(raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		lc := &dashboardTestTKAClient{
+			initTestTKAClient: newInitTestTKAClient(tlPriv),
+			filteredPeers: []*ipnstate.TKAPeer{
+				{Name: "ghost-node.nodes." + zone, NodeKey: ghostNP},
+				{Name: "prod-box.nodes." + zone, NodeKey: collidingNP},
+				{Name: "l2-ready.nodes." + zone, NodeKey: l2ApprovedFilteredNP},
+			},
+		}
+		lc.enabled = true
+		st := &ipnstate.Status{
+			Self: &ipnstate.PeerStatus{PublicKey: selfNP, Online: true, HostName: "admin-laptop"},
+			Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+				approvedSrvNP: {PublicKey: approvedSrvNP, Online: true, HostName: "prod-box"},
+			},
+		}
+
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/api/me":
+				return jsonResp(http.StatusOK, `{
+					"member":{"id":2,"uid":"`+adminUID+`","handle":"bob","role":"admin","status":"active"},
+					"this_device":{"id":20,"kind":"personal","name":"admin-laptop"},
+					"is_admin":true,"is_owner":false
+				}`), nil
+			case "/api/directory":
+				return jsonResp(http.StatusOK, `[]`), nil
+			case "/api/admin/devices":
+				body, _ := json.Marshal([]dashboardDeviceAPIResp{
+					{ID: 10, Member: "alice", MemberUID: ownerUID, Kind: penlock.KindServer, Name: "prod-box"},
+					{ID: 31, Member: "alice", MemberUID: ownerUID, Kind: penlock.KindServer, Name: "alice-pend", NodeKey: ownerPendNP.String()},
+					{ID: 32, Member: "carol", MemberUID: carolUID, Kind: penlock.KindServer, Name: "carol-pend", NodeKey: carolPendNP.String()},
+					{ID: 33, Member: "carol", MemberUID: carolUID, Kind: penlock.KindServer, Name: "l2-ready", NodeKey: l2ApprovedFilteredNP.String()},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			case "/api/admin/members":
+				body, _ := json.Marshal([]dashboardMemberAPIResp{
+					{ID: 1, UID: ownerUID, Handle: "alice", Role: "owner", Status: "active"},
+					{ID: 2, UID: adminUID, Handle: "bob", Role: "admin", Status: "active"},
+					{ID: 3, UID: carolUID, Handle: "carol", Role: "member", Status: "active"},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+
+		out, status, err := a.executeDashboardOverview(context.Background(), lc, func(context.Context) (*ipnstate.Status, error) { return st, nil }, hc)
+		if err != nil || status != http.StatusOK {
+			t.Fatalf("admin overview: status=%d err=%v", status, err)
+		}
+		byHex := make(map[string]DashboardPendingApprovalDTO, len(out.PendingApprovals))
+		for _, p := range out.PendingApprovals {
+			byHex[p.NodePubKeyHex] = p
+		}
+		if p := byHex[hex.EncodeToString(ghostRaw[:])]; p.DeviceID != 0 || p.CanReject {
+			t.Fatalf("ghost peer must have device_id=0 can_reject=false, got %+v", p)
+		}
+		if p := byHex[hex.EncodeToString(collidingRaw[:])]; p.DeviceID != 0 || p.CanReject {
+			t.Fatalf("colliding peer must not bind to approved prod-box id=10, got %+v", p)
+		}
+		if p := byHex[hex.EncodeToString(l2ApprovedFilteredRaw[:])]; p.DeviceID != 33 || p.CanReject {
+			t.Fatalf("already-L2-approved peer must have can_reject=false, got %+v", p)
+		}
+		if p := byHex[hex.EncodeToString(ownerPendRaw[:])]; p.DeviceID != 31 || p.CanReject {
+			t.Fatalf("non-owner admin must have can_reject=false for owner's pending device, got %+v", p)
+		}
+		if p := byHex[hex.EncodeToString(carolPendRaw[:])]; p.DeviceID != 32 || !p.CanReject {
+			t.Fatalf("non-owner admin must have can_reject=true for regular member's pending device, got %+v", p)
+		}
+	})
+}
+
+func TestDashboardRejectNode(t *testing.T) {
+	t.Parallel()
+	zone := "reject-node.pens.example.test"
+	now := int64(1_760_000_000)
+
+	t.Run("owner_happy_paths_and_security_invariants", func(t *testing.T) {
+		a, tlPriv, edPriv, keyID, sid, genHash, corePub := newLockedOwnerAgentFixture(t, zone, now)
+
+		ownerUID := uuid.Must(uuid.NewV7()).String()
+		bobUID := uuid.Must(uuid.NewV7()).String()
+
+		selfNP := key.NewNode().Public()
+		selfRaw := penlock.NodePublicBytes(selfNP)
+		selfHex := hex.EncodeToString(selfRaw[:])
+		coreHex := hex.EncodeToString(corePub[:])
+
+		approvedSrvNP := key.NewNode().Public()
+		approvedSrvRaw := penlock.NodePublicBytes(approvedSrvNP)
+		approvedSrvHex := hex.EncodeToString(approvedSrvRaw[:])
+
+		revokedSrvNP := key.NewNode().Public()
+		revokedSrvRaw := penlock.NodePublicBytes(revokedSrvNP)
+		revokedSrvHex := hex.EncodeToString(revokedSrvRaw[:])
+
+		pendSrvNP := key.NewNode().Public()
+		pendSrvRaw := penlock.NodePublicBytes(pendSrvNP)
+		pendSrvHex := hex.EncodeToString(pendSrvRaw[:])
+
+		pendPersNP := key.NewNode().Public()
+		pendPersRaw := penlock.NodePublicBytes(pendPersNP)
+		pendPersHex := hex.EncodeToString(pendPersRaw[:])
+
+		// Registrar-style pending server without node_key in /api/admin/devices:
+		pendNoKeySrvNP := key.NewNode().Public()
+		pendNoKeySrvRaw := penlock.NodePublicBytes(pendNoKeySrvNP)
+		pendNoKeySrvHex := hex.EncodeToString(pendNoKeySrvRaw[:])
+
+		// Ghost peer only in FilteredPeers, absent from portal:
+		ghostNP := key.NewNode().Public()
+		ghostRaw := penlock.NodePublicBytes(ghostNP)
+		ghostHex := hex.EncodeToString(ghostRaw[:])
+
+		// Colliding peer sharing short name with approved server:
+		collidingNP := key.NewNode().Public()
+		collidingRaw := penlock.NodePublicBytes(collidingNP)
+		collidingHex := hex.EncodeToString(collidingRaw[:])
+
+		// Ambiguous duplicate short name in portal without node_key:
+		dupNameNP := key.NewNode().Public()
+		dupNameRaw := penlock.NodePublicBytes(dupNameNP)
+		dupNameHex := hex.EncodeToString(dupNameRaw[:])
+
+		// Concurrent co-owner approval test target (not in local PinState yet, only on control):
+		concurrentApprovedNP := key.NewNode().Public()
+		concurrentApprovedRaw := penlock.NodePublicBytes(concurrentApprovedNP)
+		concurrentApprovedHex := hex.EncodeToString(concurrentApprovedRaw[:])
+		concurrentAttRaw := signTestDeviceAtt(t, edPriv, zone, sid, genHash, concurrentApprovedRaw, bobUID, "bob", penlock.KindServer, "just-approved", now-5, now+3600)
+
+		for _, raw := range [][]byte{
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, selfRaw, ownerUID, "alice", penlock.KindPersonal, "alice-laptop", now-100, now+3600),
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, approvedSrvRaw, ownerUID, "alice", penlock.KindServer, "approved-box", now-100, now+3600),
+		} {
+			if err := a.PenLockMgr.MergeLocalDeviceAttestation(raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Revoke revokedSrvRaw.
+		seq, prevHash, keyAddedAUM, err := a.PenLockMgr.NextRevocationParams(keyID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revRaw, err := penlock.SignRevocationEntry(edPriv, penlock.RevocationEntry{
+			Version:     penlock.SchemaVersion,
+			PenZone:     zone,
+			TKAStateID:  sid[:],
+			Seq:         seq,
+			PrevHash:    prevHash[:],
+			KeyAddedAUM: keyAddedAUM[:],
+			IssuedAt:    now - 20,
+			Revocations: []penlock.RevocationTarget{{
+				TargetType: penlock.RevTargetNodePubKey,
+				PubKey:     revokedSrvRaw[:],
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := a.PenLockMgr.IngestRevocationEntries([][]byte{revRaw}); err != nil {
+			t.Fatal(err)
+		}
+
+		lc := &dashboardTestTKAClient{
+			initTestTKAClient: newInitTestTKAClient(tlPriv),
+			filteredPeers: []*ipnstate.TKAPeer{
+				{Name: "pend-srv.nodes." + zone, NodeKey: pendSrvNP},
+				{Name: "win-vm.nodes." + zone, NodeKey: pendNoKeySrvNP},
+				{Name: "ghost-srv.nodes." + zone, NodeKey: ghostNP},
+				{Name: "approved-box.nodes." + zone, NodeKey: collidingNP},
+				{Name: "dup-box.nodes." + zone, NodeKey: dupNameNP},
+			},
+		}
+		lc.enabled = true
+		stFn := func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{
+				Self: &ipnstate.PeerStatus{PublicKey: selfNP, Online: true, HostName: "alice-laptop"},
+				Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+					approvedSrvNP: {PublicKey: approvedSrvNP, Online: true, HostName: "approved-box"},
+				},
+			}, nil
+		}
+
+		var (
+			mu                 sync.Mutex
+			deletedPaths       []string
+			deleteStatus       = http.StatusOK
+			serveConcurrentAtt bool
+		)
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			ds := deleteStatus
+			sca := serveConcurrentAtt
+			mu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state":
+				if sca {
+					payload, _ := json.Marshal(map[string]any{
+						"device_attestations": []string{base64.StdEncoding.EncodeToString(concurrentAttRaw)},
+					})
+					return jsonResp(http.StatusOK, string(payload)), nil
+				}
+				return jsonResp(http.StatusOK, `{}`), nil
+			case r.Method == http.MethodGet && r.URL.Path == "/api/me":
+				return jsonResp(http.StatusOK, `{
+					"member":{"id":1,"uid":"`+ownerUID+`","handle":"alice","role":"owner","status":"active"},
+					"this_device":{"id":1,"kind":"personal","name":"alice-laptop","node_key":"`+selfNP.String()+`"},
+					"is_admin":true,"is_owner":true
+				}`), nil
+			case r.Method == http.MethodGet && r.URL.Path == "/api/admin/devices":
+				body, _ := json.Marshal([]dashboardDeviceAPIResp{
+					{ID: 1, Member: "alice", MemberUID: ownerUID, Kind: penlock.KindPersonal, Name: "alice-laptop", NodeKey: selfNP.String()},
+					{ID: 11, Member: "alice", MemberUID: ownerUID, Kind: penlock.KindServer, Name: "approved-box", NodeKey: approvedSrvNP.String()},
+					{ID: 14, Member: "alice", MemberUID: ownerUID, Kind: penlock.KindServer, Name: "pend-srv", NodeKey: pendSrvNP.String()},
+					{ID: 15, Member: "bob", MemberUID: bobUID, Kind: penlock.KindPersonal, Name: "bob-phone", NodeKey: pendPersNP.String()},
+					{ID: 22, Member: "alice", MemberUID: ownerUID, Kind: penlock.KindServer, Name: "win-vm"},
+					{ID: 30, Member: "bob", MemberUID: bobUID, Kind: penlock.KindServer, Name: "dup-box"},
+					{ID: 31, Member: "bob", MemberUID: bobUID, Kind: penlock.KindServer, Name: "dup-box"},
+					{ID: 40, Member: "bob", MemberUID: bobUID, Kind: penlock.KindServer, Name: "just-approved", NodeKey: concurrentApprovedNP.String()},
+				})
+				return jsonResp(http.StatusOK, string(body)), nil
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/devices/"):
+				mu.Lock()
+				deletedPaths = append(deletedPaths, r.URL.Path)
+				mu.Unlock()
+				if ds == http.StatusNoContent {
+					return &http.Response{
+						StatusCode: http.StatusNoContent,
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("")),
+					}, nil
+				}
+				if ds >= 400 {
+					return jsonResp(ds, `{"error":"portal delete denied"}`), nil
+				}
+				return jsonResp(ds, `{"ok":true}`), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+
+		assertZeroDeletes := func(label string) {
+			t.Helper()
+			mu.Lock()
+			n := len(deletedPaths)
+			mu.Unlock()
+			if n != 0 {
+				t.Fatalf("%s: expected 0 DELETE calls, got %v", label, deletedPaths)
+			}
+		}
+
+		// 1. Invalid inputs -> 400 with ZERO DELETE calls.
+		for _, tc := range []struct {
+			name string
+			req  DashboardRejectNodeReq
+		}{
+			{"empty_hex", DashboardRejectNodeReq{}},
+			{"short_hex", DashboardRejectNodeReq{NodePubKeyHex: "abcd"}},
+			{"non_hex", DashboardRejectNodeReq{NodePubKeyHex: strings.Repeat("zz", 32)}},
+			{"nodekey_prefix_rejected", DashboardRejectNodeReq{NodePubKeyHex: pendSrvNP.String()}},
+			{"zero_key", DashboardRejectNodeReq{NodePubKeyHex: strings.Repeat("00", 32)}},
+			{"negative_device_id", DashboardRejectNodeReq{NodePubKeyHex: pendSrvHex, DeviceID: -1}},
+		} {
+			if _, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, tc.req); err == nil || st != http.StatusBadRequest {
+				t.Fatalf("%s: status=%d err=%v, want 400", tc.name, st, err)
+			}
+			assertZeroDeletes(tc.name)
+		}
+
+		// 2. Self key and core node key -> 403 Forbidden with ZERO DELETE calls.
+		if _, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{NodePubKeyHex: selfHex}); err == nil || st != http.StatusForbidden {
+			t.Fatalf("self key: status=%d err=%v, want 403", st, err)
+		}
+		if _, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{NodePubKeyHex: coreHex}); err == nil || st != http.StatusForbidden {
+			t.Fatalf("core key: status=%d err=%v, want 403", st, err)
+		}
+		assertZeroDeletes("self_and_core")
+
+		// 3. Already-approved device (local PinState) -> 409 Conflict with ZERO DELETE calls.
+		if _, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{NodePubKeyHex: approvedSrvHex, DeviceID: 11}); err == nil || st != http.StatusConflict {
+			t.Fatalf("already approved: status=%d err=%v, want 409", st, err)
+		}
+		assertZeroDeletes("already_approved")
+
+		// 4. Already-revoked device -> 409 Conflict with ZERO DELETE calls.
+		if _, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{NodePubKeyHex: revokedSrvHex}); err == nil || st != http.StatusConflict {
+			t.Fatalf("already revoked: status=%d err=%v, want 409", st, err)
+		}
+		assertZeroDeletes("already_revoked")
+
+		// 5. Concurrent co-owner approval synced from control -> 409 Conflict with ZERO DELETE calls.
+		mu.Lock()
+		serveConcurrentAtt = true
+		mu.Unlock()
+		if _, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{NodePubKeyHex: concurrentApprovedHex, DeviceID: 40}); err == nil || st != http.StatusConflict {
+			t.Fatalf("concurrently approved device: status=%d err=%v, want 409", st, err)
+		}
+		mu.Lock()
+		serveConcurrentAtt = false
+		mu.Unlock()
+		assertZeroDeletes("concurrent_approved")
+
+		// 6. Mismatched device_id vs node_pubkey_hex -> 409 Conflict with ZERO DELETE calls.
+		if _, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{NodePubKeyHex: pendSrvHex, DeviceID: 11}); err == nil || st != http.StatusConflict {
+			t.Fatalf("mismatched device_id: status=%d err=%v, want 409", st, err)
+		}
+		assertZeroDeletes("mismatched_device_id")
+
+		// 7. Ghost peer (not in portal) -> 404 Not Found with descriptive message and ZERO DELETE calls.
+		if _, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{NodePubKeyHex: ghostHex}); err == nil || st != http.StatusNotFound || !strings.Contains(err.Error(), "not registered") {
+			t.Fatalf("ghost peer: status=%d err=%v, want 404 explaining not registered", st, err)
+		}
+		assertZeroDeletes("ghost_peer")
+
+		// 8. Colliding name with approved device / ambiguous duplicate name -> 409 Conflict with ZERO DELETE calls.
+		if _, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{NodePubKeyHex: collidingHex}); err == nil || st != http.StatusConflict {
+			t.Fatalf("colliding peer name: status=%d err=%v, want 409", st, err)
+		}
+		if _, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{NodePubKeyHex: dupNameHex}); err == nil || st != http.StatusConflict {
+			t.Fatalf("ambiguous duplicate name: status=%d err=%v, want 409", st, err)
+		}
+		assertZeroDeletes("collision_and_ambiguous")
+
+		// 9. Happy path: owner rejects pending server (exact node_key + matching device_id, 200 OK).
+		resp1, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{
+			NodePubKeyHex: strings.ToUpper(pendSrvHex),
+			DeviceID:      14,
+		})
+		if err != nil || st != http.StatusOK || resp1 == nil || !resp1.OK || !resp1.Removed || resp1.DeviceID != 14 {
+			t.Fatalf("owner reject pending server: status=%d err=%v resp=%+v", st, err, resp1)
+		}
+
+		// 10. Happy path: owner rejects policy-hidden pending personal device (device_id omitted, 204 No Content).
+		mu.Lock()
+		deleteStatus = http.StatusNoContent
+		mu.Unlock()
+		resp2, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{
+			NodePubKeyHex: pendPersHex,
+		})
+		if err != nil || st != http.StatusOK || resp2 == nil || !resp2.OK || !resp2.Removed || resp2.DeviceID != 15 {
+			t.Fatalf("owner reject pending personal device: status=%d err=%v resp=%+v", st, err, resp2)
+		}
+
+		// 11. Happy path: registrar without node_key in /api/admin/devices resolves via FilteredPeers (202 Accepted).
+		mu.Lock()
+		deleteStatus = http.StatusAccepted
+		mu.Unlock()
+		resp3, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{
+			NodePubKeyHex: pendNoKeySrvHex,
+			DeviceID:      22,
+		})
+		if err != nil || st != http.StatusOK || resp3 == nil || !resp3.OK || !resp3.Removed || resp3.DeviceID != 22 {
+			t.Fatalf("owner reject node_key-less pending server: status=%d err=%v resp=%+v", st, err, resp3)
+		}
+
+		mu.Lock()
+		gotDeletes := append([]string(nil), deletedPaths...)
+		mu.Unlock()
+		wantDeletes := []string{"/api/devices/14", "/api/devices/15", "/api/devices/22"}
+		if len(gotDeletes) != len(wantDeletes) || gotDeletes[0] != wantDeletes[0] || gotDeletes[1] != wantDeletes[1] || gotDeletes[2] != wantDeletes[2] {
+			t.Fatalf("deleted paths = %v, want %v", gotDeletes, wantDeletes)
+		}
+
+		// 12. Upstream portal DELETE error propagates cleanly.
+		mu.Lock()
+		deleteStatus = http.StatusForbidden
+		mu.Unlock()
+		if _, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{
+			NodePubKeyHex: pendSrvHex,
+			DeviceID:      14,
+		}); err == nil || st != http.StatusForbidden {
+			t.Fatalf("upstream 403 DELETE: status=%d err=%v, want 403", st, err)
+		}
+	})
+
+	t.Run("non_owner_member_can_reject_own_only", func(t *testing.T) {
+		a, tlPriv, _, _, _, _, _ := newLockedOwnerAgentFixture(t, zone, now)
+		a.StateStore = makeStateStoreWithOwnerKey(t, key.NewTLPrivate())
+
+		bobUID := uuid.Must(uuid.NewV7()).String()
+		aliceUID := uuid.Must(uuid.NewV7()).String()
+		bobSelfNP := key.NewNode().Public()
+		bobPendSrvNP := key.NewNode().Public()
+		bobPendSrvRaw := penlock.NodePublicBytes(bobPendSrvNP)
+		bobPendSrvHex := hex.EncodeToString(bobPendSrvRaw[:])
+
+		bobPendPhoneNP := key.NewNode().Public()
+		bobPendPhoneRaw := penlock.NodePublicBytes(bobPendPhoneNP)
+		bobPendPhoneHex := hex.EncodeToString(bobPendPhoneRaw[:])
+
+		alicePendNP := key.NewNode().Public()
+		alicePendRaw := penlock.NodePublicBytes(alicePendNP)
+		alicePendHex := hex.EncodeToString(alicePendRaw[:])
+
+		spoofedAliceNP := key.NewNode().Public()
+		spoofedAliceRaw := penlock.NodePublicBytes(spoofedAliceNP)
+		spoofedAliceHex := hex.EncodeToString(spoofedAliceRaw[:])
+
+		lc := &dashboardTestTKAClient{
+			initTestTKAClient: newInitTestTKAClient(tlPriv),
+			filteredPeers: []*ipnstate.TKAPeer{
+				{Name: "bob-srv.nodes." + zone, NodeKey: bobPendSrvNP},
+				{Name: "alice-srv.nodes." + zone, NodeKey: alicePendNP},
+			},
+		}
+		lc.enabled = true
+		stFn := func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: bobSelfNP, Online: true, HostName: "bob-laptop"}}, nil
+		}
+
+		var (
+			adminCalls   atomic.Int32
+			deletedPaths []string
+		)
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasPrefix(r.URL.Path, "/api/admin/") {
+				adminCalls.Add(1)
+				return jsonResp(http.StatusForbidden, `{"error":"forbidden"}`), nil
+			}
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state":
+				return jsonResp(http.StatusOK, `{}`), nil
+			case r.Method == http.MethodGet && r.URL.Path == "/api/me":
+				return jsonResp(http.StatusOK, `{
+					"member":{"id":2,"uid":"`+bobUID+`","handle":"bob","role":"member","status":"active"},
+					"this_device":{"id":5,"kind":"personal","name":"bob-laptop"},
+					"devices":[
+						{"id":5,"member_id":2,"member":"bob","kind":"personal","name":"bob-laptop"},
+						{"id":25,"member_id":2,"member":"bob","kind":"server","name":"bob-srv"},
+						{"id":26,"member_id":2,"member":"bob","member_uid":"`+bobUID+`","kind":"personal","name":"bob-phone","node_key":"`+bobPendPhoneNP.String()+`"},
+						{"id":99,"member_id":1,"member":"alice","member_uid":"`+aliceUID+`","kind":"server","name":"alice-spoofed","node_key":"`+spoofedAliceNP.String()+`"}
+					],
+					"is_admin":false,"is_owner":false
+				}`), nil
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/devices/"):
+				deletedPaths = append(deletedPaths, r.URL.Path)
+				return jsonResp(http.StatusOK, `{"ok":true}`), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+
+		// 1. Bob cannot reject Alice's pending device not in his /api/me -> 404, 0 DELETEs.
+		if _, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{
+			NodePubKeyHex: alicePendHex,
+			DeviceID:      14,
+		}); err == nil || st != http.StatusNotFound {
+			t.Fatalf("member rejecting other member's device: status=%d err=%v, want 404", st, err)
+		}
+
+		// 2. Defense-in-depth: even if control injects Alice's device into Bob's /api/me -> 403, 0 DELETEs.
+		if _, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{
+			NodePubKeyHex: spoofedAliceHex,
+			DeviceID:      99,
+		}); err == nil || st != http.StatusForbidden {
+			t.Fatalf("member rejecting spoofed other-member device: status=%d err=%v, want 403", st, err)
+		}
+		if len(deletedPaths) != 0 {
+			t.Fatalf("expected 0 DELETEs for unauthorized rejects, got %v", deletedPaths)
+		}
+
+		// 3. Bob rejects his own pending server (node_key-less via FilteredPeers) -> 200 OK.
+		resp1, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{
+			NodePubKeyHex: bobPendSrvHex,
+			DeviceID:      25,
+		})
+		if err != nil || st != http.StatusOK || !resp1.OK || !resp1.Removed || resp1.DeviceID != 25 {
+			t.Fatalf("member reject own server: status=%d err=%v resp=%+v", st, err, resp1)
+		}
+
+		// 4. Bob rejects his own pending personal device (with node_key) -> 200 OK.
+		resp2, st, err := a.executeDashboardRejectNode(context.Background(), lc, stFn, hc, DashboardRejectNodeReq{
+			NodePubKeyHex: bobPendPhoneHex,
+		})
+		if err != nil || st != http.StatusOK || !resp2.OK || !resp2.Removed || resp2.DeviceID != 26 {
+			t.Fatalf("member reject own phone: status=%d err=%v resp=%+v", st, err, resp2)
+		}
+
+		if adminCalls.Load() != 0 {
+			t.Fatalf("non-admin should never call /api/admin/* (called %d times)", adminCalls.Load())
+		}
+		if len(deletedPaths) != 2 || deletedPaths[0] != "/api/devices/25" || deletedPaths[1] != "/api/devices/26" {
+			t.Fatalf("deletedPaths = %v, want [/api/devices/25 /api/devices/26]", deletedPaths)
+		}
+	})
+
+	t.Run("fail_closed_on_unlocked_pen_and_revlog_gap", func(t *testing.T) {
+		var deleteCalls atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodDelete {
+				deleteCalls.Add(1)
+			}
+			return jsonResp(http.StatusOK, `{}`), nil
+		})}
+
+		// 1. Unlocked pen fails closed 409.
+		unlockedDir := t.TempDir()
+		unlockedMgr, err := penlockrt.NewManager(unlockedDir, func() time.Time { return time.Unix(now, 0) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		ua := New(&state.AgentConfig{Zone: zone}, nil)
+		ua.Dir = unlockedDir
+		ua.PenLockMgr = unlockedMgr
+		ua.Now = func() time.Time { return time.Unix(now, 0) }
+		targetRaw := penlock.NodePublicBytes(key.NewNode().Public())
+		targetHex := hex.EncodeToString(targetRaw[:])
+		if _, st, err := ua.executeDashboardRejectNode(context.Background(), nil, nil, hc, DashboardRejectNodeReq{NodePubKeyHex: targetHex}); err == nil || st != http.StatusConflict {
+			t.Fatalf("unlocked pen reject-node: status=%d err=%v, want 409", st, err)
+		}
+
+		// 2. RevLogGap fails closed 409.
+		a, tlPriv, edPriv, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+		revGapEntry, err := penlock.SignRevocationEntry(edPriv, penlock.RevocationEntry{
+			Version:     penlock.SchemaVersion,
+			PenZone:     zone,
+			TKAStateID:  sid[:],
+			Seq:         2, // gap: Seq 1 missing
+			PrevHash:    bytes.Repeat([]byte{0xcd}, penlock.HashSize),
+			KeyAddedAUM: genHash[:],
+			IssuedAt:    now - 10,
+			Revocations: []penlock.RevocationTarget{{
+				TargetType: penlock.RevTargetSite,
+				FQDN:       "other." + zone,
+				MinSiteSeq: 1,
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gapPin := a.PenLockMgr.PinStateSnapshot()
+		gapPin.RevocationEntries = append(gapPin.RevocationEntries, base64.StdEncoding.EncodeToString(revGapEntry))
+		if err := a.PenLockMgr.SetPinState(&gapPin); err != nil {
+			t.Fatal(err)
+		}
+		lc := newInitTestTKAClient(tlPriv)
+		lc.enabled = true
+		if _, st, err := a.executeDashboardRejectNode(context.Background(), lc, nil, hc, DashboardRejectNodeReq{NodePubKeyHex: targetHex}); err == nil || st != http.StatusConflict {
+			t.Fatalf("revlog gap reject-node: status=%d err=%v, want 409", st, err)
+		}
+		if deleteCalls.Load() != 0 {
+			t.Fatalf("fail-closed reject-node made %d DELETE calls, want 0", deleteCalls.Load())
+		}
+	})
 }

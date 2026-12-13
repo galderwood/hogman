@@ -51,9 +51,13 @@ type options struct {
 	identityHeaders             bool   // share: pass verified X-Hogman-* caller identity headers to local upstreams
 	chromeID                    string // browser-setup: optional unpacked Chrome extension ID
 	firefoxID                   string // browser-setup: optional Firefox Gecko extension ID
-	noConsole                   bool   // connect: shares-only without exposing remote machine console
-	setPrimaryPen               string // connect: promote a connected Pen Lock-enabled pen to primary console pen
-	disconnectPen               string // connect: disconnect this machine from a connected pen
+	noConsole                   bool   // join --server: shares-only without exposing remote machine console
+	setPrimaryPen               string // join --server: promote a connected Pen Lock-enabled pen to primary console pen
+	disconnectPen               string // internal: disconnect this machine from a connected server pen (used by leave)
+	connectCode                 string // join --server: optional one-time setup code passed as positional argument
+	joinServer                  bool   // join: connect an always-on computer as a shared host server
+	leaveServer                 bool   // leave: remove only the --server host connection for the pen
+	leaveDevice                 bool   // leave: remove only the personal device connection for the pen
 	preparePenLockBootstrap     func(o *options) error
 	stagePenLock                func(dir string) error
 }
@@ -63,6 +67,16 @@ func main() {
 		os.Exit(nativehost.RunMain())
 	}
 	os.Exit(runCLI(os.Args[1:], defaultCLIHandlers()))
+}
+
+const alreadyUsedSecurityWarning = "If this one-time code was already used, someone else may have redeemed it — do NOT approve any unexpected pending computer or device; generate a new code instead."
+
+func joinCommandUsageError() error {
+	bin := cliBinaryName()
+	return usageErrorf("use '%s join' to join a pen:\n"+
+		"  %s join [code]            join as a personal browsing device\n"+
+		"  %s join --server [code]   connect an always-on server to share folders and apps",
+		bin, bin, bin)
 }
 
 func join(raw string, o options, u *ui.UI) error {
@@ -78,9 +92,8 @@ func join(raw string, o options, u *ui.UI) error {
 	if err != nil {
 		return errorf("%v", err)
 	}
-	if l.ForShare {
-		return errorf("that's a server link: it's for putting something in the pen, not for joining a computer.\n" +
-			"  Use it with share, for example: hogman share blog 8080 '<this link>'")
+	if l.ForShare || l.CodeHint == "s" {
+		return errorf("That is a server setup code. Run: %s join --server <code>", cliBinaryName())
 	}
 	client, err := penapi.ControlClient(o.controlCA)
 	if err != nil {
@@ -123,6 +136,7 @@ func orAsk(h string) string {
 
 func redeemWithHandle(c *http.Client, l *link.Link, portal string, o options, u *ui.UI) (*penapi.Enrolment, error) {
 	handle := strings.ToLower(strings.TrimSpace(o.handle))
+	purpose := "personal"
 	kindLabel := "invite"
 	switch {
 	case l.CodeHint == "d":
@@ -137,18 +151,25 @@ func redeemWithHandle(c *http.Client, l *link.Link, portal string, o options, u 
 	// while invites and pen codes cleanly request a handle via handle_required.
 	if l.CodeHint == "d" || (l.ShortCode != "" && l.CodeHint == "" && handle == "") {
 		redeemSpin := u.Spin("Redeeming %s", kindLabel)
-		en, err := penapi.RedeemWithPurpose(c, l.Host, l.InviteToken, "", "personal")
+		en, err := penapi.RedeemWithPurpose(c, l.Host, l.InviteToken, "", purpose)
 		redeemSpin.Stop()
 		if err == nil {
 			if en.Kind == "server" {
-				return nil, errorf("this is a server share code — use 'hogman share' to host a site")
+				return nil, errorf("That is a server setup code. Run: %s join --server <code>", cliBinaryName())
 			}
 			return en, nil
 		}
 		var re *penapi.RedeemError
+		if errors.As(err, &re) && re.Code == "wrong_code_kind" {
+			return nil, errorf("That is a server setup code. Run: %s join --server <code>", cliBinaryName())
+		}
 		if l.CodeHint == "d" || !errors.As(err, &re) || re.Status != 400 || re.Code != "handle_required" {
 			if penapi.IsInvalidToken(err) {
-				return nil, errorf("%s", penapi.FriendlyInvalidTokenMessage(l.CodeHint, l.IsPenCode, l.ForShare))
+				msg := penapi.FriendlyInvalidTokenMessage(l.CodeHint, l.IsPenCode, l.ForShare)
+				if l.CodeHint == "d" {
+					msg += "\n  ⚠ " + alreadyUsedSecurityWarning
+				}
+				return nil, errorf("%s", msg)
 			}
 			if errors.As(err, &re) {
 				return nil, errorf("the %s was not accepted: %s", kindLabel, re.Msg)
@@ -174,10 +195,13 @@ func redeemWithHandle(c *http.Client, l *link.Link, portal string, o options, u 
 			continue
 		}
 		redeemSpin := u.Spin("Redeeming %s", kindLabel)
-		en, err := penapi.RedeemWithPurpose(c, l.Host, l.InviteToken, handle, "personal")
+		en, err := penapi.RedeemWithPurpose(c, l.Host, l.InviteToken, handle, purpose)
 		redeemSpin.Stop()
 		var re *penapi.RedeemError
 		if errors.As(err, &re) {
+			if re.Code == "wrong_code_kind" {
+				return nil, errorf("That is a server setup code. Run: %s join --server <code>", cliBinaryName())
+			}
 			isHandleTaken := re.Status == 409 && (re.Code == "handle_taken" || (re.Code == "" && strings.Contains(strings.ToLower(re.Msg), "is taken")))
 			if isHandleTaken && o.handle == "" && u.IsTerminal() && attempt < 5 {
 				u.Note("%s", re.Msg)
@@ -196,7 +220,7 @@ func redeemWithHandle(c *http.Client, l *link.Link, portal string, o options, u 
 			return nil, errorf("the %s was not accepted: %s", kindLabel, re.Msg)
 		}
 		if err == nil && en.Kind == "server" {
-			return nil, errorf("this is a server share code — use 'hogman share' to host a site")
+			return nil, errorf("That is a server setup code. Run: %s join --server <code>", cliBinaryName())
 		}
 		return en, err
 	}

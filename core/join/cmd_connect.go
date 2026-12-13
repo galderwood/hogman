@@ -17,8 +17,6 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/spf13/cobra"
-
 	"github.com/galderwood/hogman/core/join/internal/console"
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/hostd"
@@ -33,7 +31,7 @@ import (
 )
 
 const (
-	errOptionAPenLockRequiredMsg = "remote machine console requires Pen Lock on this pen — run 'hogman lock init' on an owner device first, or re-run 'hogman connect --no-console' for shares-only"
+	errOptionAPenLockRequiredMsg = "remote machine console requires Pen Lock on this pen — run 'hogman lock init' on an owner device first, or re-run 'hogman join --server --no-console' for shares-only"
 	consoleUnlistedHonestyNote   = "Console is unlisted in the pen directory for other members (UX only — ACME certificates appear in public CT logs; access is enforced by Pen Lock)."
 )
 
@@ -81,6 +79,27 @@ func newParseConnectToken(controlCA, gateDomain string) console.ParseConnectToke
 	}
 }
 
+func rejectNonServerLink(l *link.Link) error {
+	bin := cliBinaryName()
+	if l.CodeHint == "c" {
+		return errorf("That is a pen code for joining as a member. Run: %s join <code>", bin)
+	}
+	if l.CodeHint == "d" {
+		return errorf("That is a personal device code. Run: %s join <code>", bin)
+	}
+	if l.CodeHint == "i" {
+		return errorf("That is a member invite code. Run: %s join <code>", bin)
+	}
+	if l.DeviceKey != "" && !l.ForShare {
+		return errorf("That is a personal device link, not a server setup code. Run: %s join <code>", bin)
+	}
+	isShortServerCode := l.InviteToken != "" && (l.ForShare || l.ShortCode != "")
+	if l.DeviceKey == "" && !isShortServerCode {
+		return errorf("That is a member invite, not a server setup code. Run: %s join <code>", bin)
+	}
+	return nil
+}
+
 func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnectTokenDeps) (hostd.ConnectRequest, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -105,7 +124,7 @@ func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnec
 	}
 	switch kind {
 	case penlock.JoinInputPenLockSeed:
-		return hostd.ConnectRequest{}, errorf("that is a personal Pen Lock invite token carrying a member seed; headless servers must never receive member_seed")
+		return hostd.ConnectRequest{}, errorf("That is a member invite code carrying a personal member seed (headless servers must never receive member_seed). Run: %s join <code>", cliBinaryName())
 	case penlock.JoinInputDisallowedURL:
 		return hostd.ConnectRequest{}, wrapDesktopPenLockInputErr(classErr)
 	case penlock.JoinInputInvalidPenLock:
@@ -127,15 +146,8 @@ func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnec
 	if err != nil {
 		return hostd.ConnectRequest{}, errorf("%v", err)
 	}
-	if l.CodeHint == "c" {
-		return hostd.ConnectRequest{}, errorf("pen codes join a personal device, not a connected machine. Use a one-time 'Connect a machine' setup code from your pen's home page")
-	}
-	if l.CodeHint == "d" || l.CodeHint == "i" {
-		return hostd.ConnectRequest{}, errorf("that is a personal join/invite code, not a machine setup code. Use a one-time 'Connect a machine' setup code from your pen's home page")
-	}
-	isShortServerCode := l.InviteToken != "" && (l.ForShare || l.ShortCode != "")
-	if l.DeviceKey == "" && !isShortServerCode {
-		return hostd.ConnectRequest{}, errorf("that is an invite, not a machine setup code. Use a one-time 'Connect a machine' setup code from your pen's home page")
+	if err := rejectNonServerLink(l); err != nil {
+		return hostd.ConnectRequest{}, err
 	}
 
 	client := deps.httpClient
@@ -159,10 +171,14 @@ func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnec
 	if authKey == "" {
 		en, rerr := redeemConnectServerCode(ctx, client, l.Host, l.InviteToken)
 		if rerr != nil {
-			if penapi.IsInvalidToken(rerr) {
-				return hostd.ConnectRequest{}, errorf("%s", penapi.FriendlyInvalidTokenMessage(l.CodeHint, l.IsPenCode, true))
+			var re *penapi.RedeemError
+			if errors.As(rerr, &re) && re.Code == "wrong_code_kind" {
+				return hostd.ConnectRequest{}, errorf("That is not a server setup code (%s). Run: %s join <code>", re.Msg, cliBinaryName())
 			}
-			return hostd.ConnectRequest{}, errorf("the machine setup code was not accepted: %v", rerr)
+			if penapi.IsInvalidToken(rerr) {
+				return hostd.ConnectRequest{}, errorf("%s\n  ⚠ %s", penapi.FriendlyInvalidTokenMessage(l.CodeHint, l.IsPenCode, true), alreadyUsedSecurityWarning)
+			}
+			return hostd.ConnectRequest{}, errorf("the server setup code was not accepted: %v", rerr)
 		}
 		if en.Kind != "server" || strings.TrimSpace(en.AuthKey) == "" {
 			return hostd.ConnectRequest{}, errorf("refusing: this code did not yield a server key")
@@ -310,12 +326,15 @@ func quietDaemonLogger(w io.Writer) *slog.Logger {
 	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelWarn}))
 }
 
-func (r *connectRunner) resolveDaemonLogger(daemonMode bool) *slog.Logger {
-	verbose := platform.Verbose()
-	if r.verboseFn != nil {
-		verbose = r.verboseFn()
+func (r *connectRunner) isVerbose() bool {
+	if r != nil && r.verboseFn != nil {
+		return r.verboseFn()
 	}
-	if verbose || daemonMode {
+	return platform.Verbose()
+}
+
+func (r *connectRunner) resolveDaemonLogger(daemonMode bool) *slog.Logger {
+	if r.isVerbose() || daemonMode {
 		return fsutil.DaemonLogger()
 	}
 	var errOut io.Writer
@@ -409,36 +428,6 @@ func waitForShutdownSignal(ctx context.Context) error {
 	return nil
 }
 
-func newConnectCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "connect",
-		Short: "Connect this machine to a Hogman pen as a multiplexed host daemon",
-		Long: "Enroll this computer onto a Hogman pen as a single multiplexed tag:server host\n" +
-			"daemon hosting apps, folders, and (on Pen Lock-enabled primary pens) an in-process\n" +
-			"remote management console.\n\n" +
-			"Never pass setup codes as command arguments — run 'hogman connect' interactively\n" +
-			"(hidden terminal prompt) or pipe the code via '--link-stdin'.\n\n" +
-			"Connecting a second pen defaults to shares-only without overwriting the primary\n" +
-			"console pen. Promote another Pen Lock-enabled pen locally with --set-primary-pen.",
-		Args: cobra.ArbitraryArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) > 0 {
-				return usageErrorf("refusing positional arguments on 'hogman connect' (never pass setup codes in argv — process lists and shell history expose command arguments).\n" +
-					"  Run 'hogman connect' interactively (input hidden) or pipe the code via 'hogman connect --link-stdin'.")
-			}
-			return h.connect(cmdContext(cmd), *o)
-		},
-	}
-	cmd.Flags().BoolVar(&o.noConsole, "no-console", false, "connect shares-only without exposing a remote machine console")
-	cmd.Flags().StringVar(&o.setPrimaryPen, "set-primary-pen", "", "promote a connected Pen Lock-enabled pen to be the primary console pen (local CLI only)")
-	cmd.Flags().StringVar(&o.disconnectPen, "disconnect", "", "disconnect this machine from a connected pen and remove its local host state")
-	cmd.Flags().BoolVar(&o.foreground, "foreground", false, "run the multiplexed host daemon in the foreground until interrupted (Ctrl-C / SIGTERM)")
-	cmd.Flags().BoolVar(&o.noService, "no-service", false, "run the background host daemon without registering a login/system service")
-	cmd.Flags().BoolVar(&o.linkStdin, "link-stdin", false, "read the one-time setup code or locked-pen token from standard input instead of prompting")
-	cmd.Flags().StringVar(&o.note, "note", "", "optional label shown for this machine's unlisted console in your portal directory")
-	return cmd
-}
-
 func (r *connectRunner) run(ctx context.Context, o options) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -448,11 +437,14 @@ func (r *connectRunner) run(ctx context.Context, o options) error {
 	if setPrimary != "" && disconnect != "" {
 		return usageErrorf("cannot combine --set-primary-pen and --disconnect")
 	}
-	if setPrimary != "" && (o.linkStdin || o.noConsole || o.foreground) {
-		return usageErrorf("--set-primary-pen cannot be combined with --link-stdin, --no-console, or --foreground")
+	if setPrimary != "" && (o.linkStdin || o.noConsole || o.foreground || strings.TrimSpace(o.connectCode) != "") {
+		return usageErrorf("--set-primary-pen cannot be combined with a setup code, --link-stdin, --no-console, or --foreground")
 	}
-	if disconnect != "" && (o.linkStdin || o.noConsole || o.foreground) {
-		return usageErrorf("--disconnect cannot be combined with --link-stdin, --no-console, or --foreground")
+	if disconnect != "" && (o.linkStdin || o.noConsole || o.foreground || strings.TrimSpace(o.connectCode) != "") {
+		return usageErrorf("--disconnect cannot be combined with a setup code, --link-stdin, --no-console, or --foreground")
+	}
+	if strings.TrimSpace(o.connectCode) != "" && o.linkStdin {
+		return usageErrorf("cannot combine a positional setup code with --link-stdin")
 	}
 
 	hostsBase := r.hostsBase()
@@ -470,14 +462,14 @@ func (r *connectRunner) readSetupCode(fromStdin bool) (string, error) {
 		return r.ui.ReadSecretJoinToken(true, nil)
 	}
 	if !r.ui.IsTerminal() {
-		return "", usageErrorf("machine setup code required: run 'hogman connect' on a terminal (input hidden) or pipe the code via 'hogman connect --link-stdin'")
+		return "", usageErrorf("server setup code required: pass 'hogman join --server <setup-code>', run 'hogman join --server' on a terminal (input hidden), or pipe the code via 'hogman join --server --link-stdin'")
 	}
-	raw, err := r.ui.AskSecret("  Paste your machine setup code or link (input hidden): ")
+	raw, err := r.ui.AskSecret("  Paste your server setup code or link (input hidden): ")
 	if err != nil {
 		return "", err
 	}
 	if strings.TrimSpace(raw) == "" {
-		return "", errorf("no machine setup code entered")
+		return "", errorf("no server setup code entered")
 	}
 	return raw, nil
 }
@@ -488,7 +480,7 @@ func (r *connectRunner) resolveConnectedPen(pens []hostd.PenSummary, rawQuery st
 		return nil, usageErrorf("%v", err)
 	}
 	if len(pens) == 0 {
-		return nil, errorf("this machine is not connected to any pens yet (run 'hogman connect' first)")
+		return nil, errorf("this machine is not connected to any pens as a server yet (run 'hogman join --server' first)")
 	}
 	var matches []hostd.PenSummary
 	for _, p := range pens {
@@ -547,7 +539,7 @@ func (r *connectRunner) runSetPrimaryPen(ctx context.Context, hostsBase, penQuer
 	}
 
 	r.ui.Say("✓ Primary console pen set to %s", sum.Zone)
-	printPrimaryConsoleApproval(r.ui, sum, false)
+	printPrimaryConsoleApproval(r.ui, sum, false, r.isVerbose())
 
 	_ = d.Close()
 	if wasRunning && r.startService != nil {
@@ -608,7 +600,7 @@ func (r *connectRunner) runDisconnectPen(ctx context.Context, hostsBase, penQuer
 	r.ui.Say("✓ Disconnected %s", target.Zone)
 	if target.Primary && remaining > 0 {
 		r.ui.Say("  Primary console pen cleared; remaining %d pen(s) stay shares-only and are never auto-promoted.", remaining)
-		r.ui.Say("  Run '%s connect --set-primary-pen <pen>' locally to enable remote console on another Pen Lock-enabled pen.", cliBinaryName())
+		r.ui.Say("  Run '%s join --server --set-primary-pen <pen>' locally to enable remote console on another Pen Lock-enabled pen.", cliBinaryName())
 	}
 
 	if remaining == 0 {
@@ -672,14 +664,25 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 	}
 	initialStatus := probe.Status()
 
-	if o.foreground && !o.linkStdin && len(initialStatus.Pens) > 0 {
+	if o.foreground && !o.linkStdin && strings.TrimSpace(o.connectCode) == "" && len(initialStatus.Pens) > 0 {
 		return r.serveDaemonForeground(ctx, probe, hostsBase, o)
 	}
 	_ = probe.Close()
 
-	raw, err := r.readSetupCode(o.linkStdin)
-	if err != nil {
-		return err
+	var raw string
+	if strings.TrimSpace(o.connectCode) != "" {
+		if err := RejectSeedBearingArgv(o.connectCode); err != nil {
+			o.connectCode = ""
+			return err
+		}
+		raw = o.connectCode
+		o.connectCode = ""
+	} else {
+		var rerr error
+		raw, rerr = r.readSetupCode(o.linkStdin)
+		if rerr != nil {
+			return rerr
+		}
 	}
 	defer func() { raw = "" }()
 
@@ -694,6 +697,11 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 			tok.Zeroize()
 		}
 		if kind == penlock.JoinInputLegacy {
+			if l, perr := link.ParseWithGateDomain(link.TrimMatchingQuotes(raw), o.gateDomain); perr == nil {
+				if rerr := rejectNonServerLink(l); rerr != nil {
+					return rerr
+				}
+			}
 			// Unlocked links and bare <pen>/<code> strings never carry a Pen Lock
 			// genesis pin; fail closed BEFORE redeeming so the user's one-time code
 			// stays unspent when they re-run with --no-console.
@@ -774,9 +782,8 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 		return errorf("could not connect to %s: %v", req.Zone, err)
 	}
 
-	printConnectSummary(r.ui, sum)
-
 	if o.foreground {
+		printConnectSummary(r.ui, sum, r.isVerbose())
 		if sum.ConsoleEnabled && sum.ConsoleFQDN != "" && r.newRemoteConsole != nil {
 			if consoleSrv != nil {
 				_ = consoleSrv.Close()
@@ -794,16 +801,21 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 	}
 
 	closeAll()
+	var daemonStatusNote string
 	if r.startService != nil {
 		managed, _, serr := r.startService(hostsBase, o.noService)
 		if serr != nil {
 			return errorf("connected %s, but could not start background host daemon: %v", sum.Zone, serr)
 		}
 		if managed {
-			r.ui.Say("  Host daemon is running in the background and starts automatically at login.")
+			daemonStatusNote = "Host daemon is running in the background and starts automatically at login."
 		} else {
-			r.ui.Say("  Host daemon is running in the background until restart.")
+			daemonStatusNote = "Host daemon is running in the background until restart."
 		}
+	}
+	printConnectSummary(r.ui, sum, r.isVerbose())
+	if r.isVerbose() && daemonStatusNote != "" {
+		r.ui.Say("  %s", daemonStatusNote)
 	}
 	return nil
 }
@@ -897,26 +909,28 @@ func activePrimaryConsoleFQDN(st hostd.DaemonStatus) string {
 	return ""
 }
 
-func printConnectSummary(u *ui.UI, sum *hostd.PenSummary) {
+func printConnectSummary(u *ui.UI, sum *hostd.PenSummary, verbose bool) {
 	if u == nil || sum == nil {
 		return
 	}
 	if sum.Primary && sum.ConsoleEnabled {
-		u.Say("\n✓ Connected this machine to %s (primary console pen)", sum.Zone)
+		u.Say("\n✓ Connected this computer to %s", sum.Zone)
 	} else {
-		u.Say("\n✓ Connected this machine to %s (shares-only)", sum.Zone)
+		u.Say("\n✓ Connected this computer to %s (shares-only)", sum.Zone)
 	}
 	if sum.PenLocked {
-		printPrimaryConsoleApproval(u, sum, true)
+		printPrimaryConsoleApproval(u, sum, true, verbose)
 		return
 	}
-	if sum.NodePubKeyHex != "" {
-		u.Say("  Node key:         nodekey:%s", sum.NodePubKeyHex)
+	if verbose {
+		if sum.NodePubKeyHex != "" {
+			u.Say("  Node key:           nodekey:%s", sum.NodePubKeyHex)
+		}
+		u.Say("  Mode:               shares-only (remote machine console disabled)")
 	}
-	u.Say("  Mode:             shares-only (remote machine console disabled)")
 }
 
-func printPrimaryConsoleApproval(u *ui.UI, sum *hostd.PenSummary, includeDeviceApprove bool) {
+func printPrimaryConsoleApproval(u *ui.UI, sum *hostd.PenSummary, includeDeviceApprove, verbose bool) {
 	if u == nil || sum == nil {
 		return
 	}
@@ -924,20 +938,44 @@ func printPrimaryConsoleApproval(u *ui.UI, sum *hostd.PenSummary, includeDeviceA
 	if sum.NodePubKeyHex != "" {
 		nodeKey = "nodekey:" + sum.NodePubKeyHex
 	}
+	needDevice := includeDeviceApprove && nodeKey != ""
+	needSite := sum.ConsoleEnabled && sum.ConsoleFQDN != "" && nodeKey != ""
+
+	if !verbose {
+		if sum.ConsoleEnabled && sum.ConsoleFQDN != "" && sum.ConsoleSiteSAS != "" {
+			u.Say("\n  Verification code:  %s", u.HighlightSAS(sum.ConsoleSiteSAS))
+		} else if includeDeviceApprove && sum.DeviceSAS != "" {
+			u.Say("\n  Verification code:  %s", u.HighlightSAS(sum.DeviceSAS))
+		}
+		if needDevice || needSite {
+			target := "this computer"
+			if !needDevice {
+				target = "this computer's control panel"
+			}
+			if sum.Zone != "" {
+				u.Say("\nNext: Approve %s in your Hogman dashboard (verify the code matches):", target)
+				u.Say("  https://my.<your-name>.%s/", sum.Zone)
+			} else {
+				u.Say("\nNext: Approve %s in your Hogman dashboard on your main computer (verify the code matches).", target)
+			}
+		}
+		return
+	}
+
 	if sum.DeviceSAS != "" {
-		u.Say("  Verification code: %s", sum.DeviceSAS)
+		u.Say("  Verification code:  %s", u.HighlightSAS(sum.DeviceSAS))
 	}
 	if sum.ConsoleEnabled && sum.ConsoleFQDN != "" {
 		if sum.ConsoleSiteSAS != "" {
-			u.Say("  Site check code:   %s", sum.ConsoleSiteSAS)
+			u.Say("  Site check code:    %s", u.HighlightSAS(sum.ConsoleSiteSAS))
 		}
-		u.Say("  Control panel:     https://%s/", sum.ConsoleFQDN)
+		u.Say("  Control panel:      https://%s/", sum.ConsoleFQDN)
 	}
 	if nodeKey != "" {
-		u.Say("  Machine key:       %s", nodeKey)
+		u.Say("  Machine key:        %s", nodeKey)
 	}
 	if sum.OwnerMemberUID != "" {
-		u.Say("  Owner member ID:   %s", sum.OwnerMemberUID)
+		u.Say("  Owner member ID:    %s", sum.OwnerMemberUID)
 	}
 
 	bin := cliBinaryName()
@@ -946,16 +984,18 @@ func printPrimaryConsoleApproval(u *ui.UI, sum *hostd.PenSummary, includeDeviceA
 		penFlag = " --pen " + pen
 	}
 
-	needDevice := includeDeviceApprove && nodeKey != ""
-	needSite := sum.ConsoleEnabled && sum.ConsoleFQDN != "" && nodeKey != ""
 	if needDevice || needSite {
 		if needDevice {
-			u.Say("\nNext — approve this machine on your main computer (verify the 6-digit code above matches):")
+			u.Say("\nNext — approve this computer on your main computer (verify the 6-digit code above matches):")
 		} else {
-			u.Say("\nNext — approve this machine's control panel on your main computer (verify the 6-digit code above matches):")
+			u.Say("\nNext — approve this computer's control panel on your main computer (verify the 6-digit code above matches):")
 		}
-		u.Say("\n  Option 1 (recommended): Approve in your Hogman dashboard:")
-		u.Say("    %s ui%s", bin, penFlag)
+		if sum.Zone != "" {
+			u.Say("\n  Option 1 (recommended): Approve in your Hogman dashboard on your main computer:")
+			u.Say("    https://my.<your-name>.%s/  (or open https://home.%s/)", sum.Zone, sum.Zone)
+		} else {
+			u.Say("\n  Option 1 (recommended): Approve in your Hogman dashboard on your main computer.")
+		}
 		if needDevice && needSite {
 			u.Say("\n  Option 2 (CLI): Run these commands on your main computer:")
 		} else {

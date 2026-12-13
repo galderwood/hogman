@@ -686,7 +686,7 @@ func (r *lockRunner) runStatus(ctx context.Context, pen string, asJSON bool) err
 		r.ui.Say("TKA head:         %s", view.TKAHead)
 	}
 	if view.SASDisplay != "" {
-		r.ui.Say("SAS fingerprint:  %s", view.SASDisplay)
+		r.ui.Say("SAS fingerprint:  %s", r.ui.HighlightSAS(view.SASDisplay))
 	}
 	r.ui.Say("Active keys (%d):", len(view.ActiveKeys))
 	if len(view.ActiveKeys) == 0 {
@@ -754,7 +754,7 @@ func (r *lockRunner) runInit(ctx context.Context, pen string, confirmInit bool) 
 	r.ui.Say("  TKA head:         %s", orDash(res.TKAHead))
 	r.ui.Say("  Authority key:    %s", orDash(res.AuthorityKeyID))
 	if sas.Numeric != "" {
-		r.ui.Say("  SAS fingerprint:  %s", sas.String())
+		r.ui.Say("  SAS fingerprint:  %s", r.ui.HighlightSAS(sas.String()))
 	}
 	if res.DisablementSecretHex != "" {
 		r.ui.Say("\nOwner disablement secret (shown ONCE — save offline now):")
@@ -811,7 +811,9 @@ func (r *lockRunner) runInvite(ctx context.Context, pen, rawHandle, rawRole stri
 	}
 	r.ui.Say("\n%s\n", res.Token)
 	r.ui.Say("⚠ Treat this code like a password — anyone with it can join as %s until it expires or is revoked.", res.Handle)
-	r.ui.Say("Send this code privately. Do NOT open it in a browser — run '%s join' and paste at the hidden prompt.", cliBinaryName())
+	r.ui.Say("Send this code privately. Do NOT open it in a browser — run:")
+	r.ui.Say("  %s join %s", cliBinaryName(), res.Token)
+	r.ui.Say("Or run '%s join' with no arguments and paste it at the hidden prompt.", cliBinaryName())
 	return nil
 }
 
@@ -848,8 +850,9 @@ func (r *lockRunner) runConnectCode(ctx context.Context, pen string) error {
 	r.ui.Say("\nSetup code (copy this entire line):")
 	r.ui.Say("%s\n", res.Token)
 	r.ui.Say("⚠ Treat this one-time code like a password — anyone with it can enroll a machine onto %s until it expires.", lockPenLabel(res.PenZone))
-	r.ui.Say("Next — on the machine you want to connect, run '%s connect' and paste this code when asked (input stays hidden).", cliBinaryName())
-	r.ui.Say("Never pass setup codes as command-line arguments.")
+	r.ui.Say("Next — on the machine you want to connect, run:")
+	r.ui.Say("  %s join --server %s", cliBinaryName(), res.Token)
+	r.ui.Say("Or run '%s join --server' with no arguments and paste this code when asked (input stays hidden).", cliBinaryName())
 	return nil
 }
 
@@ -909,7 +912,7 @@ func (r *lockRunner) runApprove(ctx context.Context, pen, rawTarget, sasFlag, me
 	if cand.NodeKeyText != "" {
 		r.ui.Say("  Node key:         %s", cand.NodeKeyText)
 	}
-	r.ui.Say("  SAS fingerprint:  %s", sas.String())
+	r.ui.Say("  SAS fingerprint:  %s", r.ui.HighlightSAS(sas.String()))
 
 	if expectedMember != "" {
 		if cand.Handle == "" || !strings.EqualFold(expectedMember, cand.Handle) {
@@ -1029,7 +1032,7 @@ func (r *lockRunner) runApproveSite(ctx context.Context, pen, rawFQDN, rawTarget
 		r.ui.Say("  Next site_seq:    %d", cand.NextSiteSeq)
 	}
 	r.ui.Say("  Signing authority: %s", signerMode)
-	r.ui.Say("  Site SAS:         %s", sas.String())
+	r.ui.Say("  Site SAS:         %s", r.ui.HighlightSAS(sas.String()))
 
 	// Global --yes NEVER bypasses out-of-band Site SAS confirmation (H-4 / Gate 8c).
 	if normalizedSAS != "" {
@@ -1244,7 +1247,7 @@ func (r *lockRunner) runRemoveKey(ctx context.Context, pen, rawKeyID, rawReason,
 	}
 	r.ui.Say("  Reason:           %s", reason)
 	if sas.Numeric != "" {
-		r.ui.Say("  SAS fingerprint:  %s", sas.String())
+		r.ui.Say("  SAS fingerprint:  %s", r.ui.HighlightSAS(sas.String()))
 	}
 
 	var confirmedCarryHashes []string

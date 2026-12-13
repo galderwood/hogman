@@ -232,3 +232,83 @@ func TestTypedConfirmAction(t *testing.T) {
 		t.Fatalf("TypedConfirmFn hook mismatch: expected=%q warn=%q", gotExpected, gotWarn)
 	}
 }
+
+func TestHighlightCodeAndSAS(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("WT_SESSION", "1")
+
+	uTTY := &UI{
+		Out:             &bytes.Buffer{},
+		OutIsTerminalFn: func() bool { return true },
+	}
+	if got := uTTY.HighlightCode("269-100"); got != "\x1b[1;33m269-100\x1b[0m" {
+		t.Fatalf("HighlightCode(tty) = %q, want bold yellow ANSI", got)
+	}
+	if got := uTTY.HighlightCode(""); got != "" {
+		t.Fatalf("HighlightCode(empty) = %q, want empty", got)
+	}
+	if got := uTTY.HighlightSAS("269-100 (acorn-agate-alder-amber)"); got != "\x1b[1;33m269-100\x1b[0m (acorn-agate-alder-amber)" {
+		t.Fatalf("HighlightSAS(tty) = %q", got)
+	}
+	if got := uTTY.HighlightSAS("269-100"); got != "\x1b[1;33m269-100\x1b[0m" {
+		t.Fatalf("HighlightSAS(tty numeric-only) = %q", got)
+	}
+
+	// Non-TTY bytes.Buffer (even when stdin IsTerminalFn is true) must emit plain text.
+	uBuf := &UI{
+		Out:          &bytes.Buffer{},
+		IsTerminalFn: func() bool { return true },
+	}
+	if got := uBuf.HighlightCode("269-100"); got != "269-100" {
+		t.Fatalf("HighlightCode(bytes.Buffer) = %q, want plain text", got)
+	}
+	if got := uBuf.HighlightSAS("269-100 (acorn-agate-alder-amber)"); got != "269-100 (acorn-agate-alder-amber)" {
+		t.Fatalf("HighlightSAS(bytes.Buffer) = %q, want plain text", got)
+	}
+
+	uNoTTY := &UI{OutIsTerminalFn: func() bool { return false }}
+	if got := uNoTTY.HighlightCode("269-100"); got != "269-100" {
+		t.Fatalf("HighlightCode(non-tty) = %q, want plain text", got)
+	}
+
+	var nilUI *UI
+	if got := nilUI.HighlightCode("269-100"); got != "269-100" {
+		t.Fatalf("nil UI HighlightCode = %q, want plain text", got)
+	}
+
+	t.Run("NO_COLOR disables ANSI", func(t *testing.T) {
+		t.Setenv("NO_COLOR", "1")
+		t.Setenv("TERM", "xterm-256color")
+		if got := uTTY.HighlightCode("269-100"); got != "269-100" {
+			t.Fatalf("HighlightCode(NO_COLOR=1) = %q, want plain text", got)
+		}
+	})
+
+	t.Run("TERM=dumb disables ANSI", func(t *testing.T) {
+		t.Setenv("NO_COLOR", "")
+		t.Setenv("TERM", "dumb")
+		if got := uTTY.HighlightCode("269-100"); got != "269-100" {
+			t.Fatalf("HighlightCode(TERM=dumb) = %q, want plain text", got)
+		}
+	})
+
+	t.Run("Windows legacy console vs Windows Terminal", func(t *testing.T) {
+		noEnv := func(string) string { return "" }
+		wtEnv := func(k string) string {
+			if k == "WT_SESSION" {
+				return "1"
+			}
+			return ""
+		}
+		if envAllowsColor("windows", noEnv) {
+			t.Fatal("expected legacy Windows console without VT env to disable color")
+		}
+		if !envAllowsColor("windows", wtEnv) {
+			t.Fatal("expected Windows Terminal to allow color")
+		}
+		if !envAllowsColor("darwin", noEnv) {
+			t.Fatal("expected macOS terminal to allow color")
+		}
+	})
+}

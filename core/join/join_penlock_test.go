@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
@@ -197,14 +198,14 @@ func TestCLIJoinPenLockArgvGuardAndHiddenPrompt(t *testing.T) {
 	seedToken, groupToken, seedPayload := makeTestPenLockTokens(t)
 	secretSentinel := "DO_NOT_ECHO_SEED_SENTINEL"
 
-	// 1. Seed-bearing token rejected on BOTH `hogman <tok>` and `hogman join <tok>`
-	// with exit code 2 and ZERO echo on stdout or stderr (including leading-char typos, M5).
+	// 1. Disallowed URLs, malformed tokens, bare root joins, and server joins
+	// with member_seed MUST fail closed with exit code 2 and ZERO secret echo
+	// on stdout or stderr.
 	longCorrupted := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345"
 	rejectedArgvs := [][]string{
 		{seedToken},
-		{"join", seedToken},
+		{"join", "--server", seedToken},
 		{"--no-open", seedToken},
-		{"join", "--handle", "alice", seedToken},
 		{seedToken, "extra-arg"},
 		{"./" + seedToken},
 		{"/" + seedToken},
@@ -215,8 +216,11 @@ func TestCLIJoinPenLockArgvGuardAndHiddenPrompt(t *testing.T) {
 		{"https://bobo.gate.example.com/join#m=" + secretSentinel},
 		{"join", "https://bobo.gate.example.com/join#member_seed=" + secretSentinel},
 		{"join", "hogman://join#m=" + secretSentinel},
+		{"join", "--server", "https://bobo.gate.example.com/join#member_seed=" + secretSentinel},
+		{"join", "--server", "hogman://join#m=" + secretSentinel},
 		{"bobo/k7m4-p9x2-q3w8." + secretSentinel},
 		{"join", "bobo/k7m4-p9x2-q3w8." + secretSentinel},
+		{"join", "--server", "bobo/k7m4-p9x2-q3w8." + secretSentinel},
 	}
 	for _, argv := range rejectedArgvs {
 		t.Run("reject "+strings.Join(argv, " "), func(t *testing.T) {
@@ -227,6 +231,10 @@ func TestCLIJoinPenLockArgvGuardAndHiddenPrompt(t *testing.T) {
 				errOut: &errOut,
 				join: func(string, options) error {
 					t.Fatal("join handler must NOT be called for rejected argv")
+					return nil
+				},
+				connect: func(context.Context, options) error {
+					t.Fatal("connect handler must NOT be called for rejected argv")
 					return nil
 				},
 			})
@@ -242,43 +250,68 @@ func TestCLIJoinPenLockArgvGuardAndHiddenPrompt(t *testing.T) {
 		})
 	}
 
-	// Verify seed-bearing rejection error guides user to interactive `hogman join` or `--link-stdin`.
-	t.Run("seed rejection message gives actionable hidden-prompt and stdin guidance", func(t *testing.T) {
+	// Verify --server rejects member_seed and guides user to `hogman join <code>` without echoing the secret.
+	t.Run("server mode rejects member_seed with hogman join guidance", func(t *testing.T) {
 		t.Parallel()
 		var out, errOut bytes.Buffer
-		rc := runCLI([]string{"join", seedToken}, cliHandlers{
-			out:    &out,
-			errOut: &errOut,
-			join:   func(string, options) error { t.Fatal("join should not run"); return nil },
+		rc := runCLI([]string{"join", "--server", seedToken}, cliHandlers{
+			out:     &out,
+			errOut:  &errOut,
+			join:    func(string, options) error { t.Fatal("join should not run"); return nil },
+			connect: func(context.Context, options) error { t.Fatal("connect should not run"); return nil },
 		})
 		if rc != 2 {
 			t.Fatalf("rc=%d, want 2", rc)
 		}
-		if !strings.Contains(errOut.String(), "hogman join") || !strings.Contains(errOut.String(), "--link-stdin") {
-			t.Fatalf("expected hogman join and --link-stdin guidance, got %q", errOut.String())
+		if !strings.Contains(errOut.String(), "Run: hogman join <code>") {
+			t.Fatalf("expected 'Run: hogman join <code>' guidance, got %q", errOut.String())
+		}
+		if strings.Contains(errOut.String(), seedToken) || strings.Contains(errOut.String(), seedPayload) {
+			t.Fatalf("leaked member_seed in error: %q", errOut.String())
 		}
 	})
 
-	// 2. Seed-less group token accepted in argv for BOTH `hogman <tok>` and `hogman join <tok>`.
-	for _, argv := range [][]string{
-		{groupToken},
-		{"join", groupToken},
-		{"join", "--handle", "alice", groupToken},
+	// 2. Both join modes accept positional code arguments uniformly.
+	for _, tc := range []struct {
+		name      string
+		argv      []string
+		wantRaw   string
+		expectSrv bool
+	}{
+		{"personal seed token positional", []string{"join", seedToken}, seedToken, false},
+		{"personal group token with handle", []string{"join", "--handle", "alice", groupToken}, groupToken, false},
+		{"server group token positional", []string{"join", "--server", groupToken}, groupToken, true},
 	} {
-		t.Run("allow group token "+argv[0], func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var gotRaw string
+			var gotO options
 			var out, errOut bytes.Buffer
-			rc := runCLI(argv, cliHandlers{
+			rc := runCLI(tc.argv, cliHandlers{
 				out:    &out,
 				errOut: &errOut,
-				join: func(raw string, _ options) error {
+				join: func(raw string, o options) error {
+					if tc.expectSrv {
+						t.Fatal("expected connect handler, got join")
+					}
 					gotRaw = raw
+					gotO = o
+					return nil
+				},
+				connect: func(_ context.Context, o options) error {
+					if !tc.expectSrv {
+						t.Fatal("expected join handler, got connect")
+					}
+					gotRaw = o.connectCode
+					gotO = o
 					return nil
 				},
 			})
-			if rc != 0 || gotRaw != groupToken {
-				t.Fatalf("argv=%v -> rc=%d got=%q err=%q", argv, rc, gotRaw, errOut.String())
+			if rc != 0 || gotRaw != tc.wantRaw {
+				t.Fatalf("argv=%v -> rc=%d got=%q err=%q", tc.argv, rc, gotRaw, errOut.String())
+			}
+			if gotO.joinServer != tc.expectSrv {
+				t.Fatalf("joinServer=%v, want %v", gotO.joinServer, tc.expectSrv)
 			}
 		})
 	}
@@ -318,35 +351,30 @@ func TestCLIJoinPenLockArgvGuardAndHiddenPrompt(t *testing.T) {
 		}
 	})
 
-	// 4. Seed-bearing token accepted cleanly via `--link-stdin` (both `hogman join --link-stdin` and `hogman --link-stdin`).
-	for _, argv := range [][]string{
-		{"join", "--link-stdin"},
-		{"--link-stdin"},
-	} {
-		t.Run("seed-bearing token via "+strings.Join(argv, " "), func(t *testing.T) {
-			t.Parallel()
-			var gotRaw string
-			var out, errOut bytes.Buffer
-			u := &ui.UI{
-				In:           strings.NewReader(seedToken + "\n"),
-				Out:          &out,
-				Err:          &errOut,
-				IsTerminalFn: func() bool { return false },
-			}
-			rc := runCLI(argv, cliHandlers{
-				ui:     u,
-				out:    &out,
-				errOut: &errOut,
-				join: func(raw string, _ options) error {
-					gotRaw = raw
-					return nil
-				},
-			})
-			if rc != 0 || gotRaw != seedToken {
-				t.Fatalf("stdin join %v: rc=%d raw=%q err=%q", argv, rc, gotRaw, errOut.String())
-			}
+	// 4. Seed-bearing token accepted cleanly via `hogman join --link-stdin`.
+	t.Run("seed-bearing token via join --link-stdin", func(t *testing.T) {
+		t.Parallel()
+		var gotRaw string
+		var out, errOut bytes.Buffer
+		u := &ui.UI{
+			In:           strings.NewReader(seedToken + "\n"),
+			Out:          &out,
+			Err:          &errOut,
+			IsTerminalFn: func() bool { return false },
+		}
+		rc := runCLI([]string{"join", "--link-stdin"}, cliHandlers{
+			ui:     u,
+			out:    &out,
+			errOut: &errOut,
+			join: func(raw string, _ options) error {
+				gotRaw = raw
+				return nil
+			},
 		})
-	}
+		if rc != 0 || gotRaw != seedToken {
+			t.Fatalf("stdin join: rc=%d raw=%q err=%q", rc, gotRaw, errOut.String())
+		}
+	})
 
 	// 5. Disallowed seed URL is rejected even via --link-stdin or masked prompt (locked-pen invites are NEVER URLs).
 	t.Run("seed URL rejected even over --link-stdin without echo", func(t *testing.T) {

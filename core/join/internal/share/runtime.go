@@ -616,7 +616,7 @@ func ensureShareSiteAttestation(
 	if u != nil {
 		u.Say("Pen Lock: %s requires site approval before pen members can open it.", fqdn)
 		if sasDisplay != "" {
-			u.Say("  Site SAS: %s", sasDisplay)
+			u.Say("  Site SAS: %s", u.HighlightSAS(sasDisplay))
 		}
 		u.Say("  Approve from an owner or owning member device: hogman lock approve-site %s %s", fqdn, nodeKeyRef)
 	}

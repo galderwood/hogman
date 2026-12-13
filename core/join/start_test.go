@@ -216,7 +216,7 @@ esac
 	if err != nil {
 		t.Fatalf("case 4 (explicit link on existing-pen machine) failed: err=%v out=%s", err, out)
 	}
-	if !strings.Contains(out, "FAKE_HOGMAN_ARGS:--no-open https://pen2.gate.example.com/join#t=abc123") {
+	if !strings.Contains(out, "FAKE_HOGMAN_ARGS:join --no-open https://pen2.gate.example.com/join#t=abc123") {
 		t.Fatalf("expected join args, got:\n%s", out)
 	}
 
@@ -251,12 +251,17 @@ esac
 		{
 			name:     "invite token",
 			token:    "t=compact123",
-			wantArgs: "FAKE_HOGMAN_ARGS:https://pen2.gate.example.com/join#t=compact123",
+			wantArgs: "FAKE_HOGMAN_ARGS:join https://pen2.gate.example.com/join#t=compact123",
 		},
 		{
 			name:     "device token",
 			token:    "k=hskey_456",
-			wantArgs: "FAKE_HOGMAN_ARGS:https://pen2.gate.example.com/join#k=hskey_456",
+			wantArgs: "FAKE_HOGMAN_ARGS:join https://pen2.gate.example.com/join#k=hskey_456",
+		},
+		{
+			name:     "server share token without explicit subcommand routes to join --server",
+			token:    "k=hskey_789&for=share",
+			wantArgs: "FAKE_HOGMAN_ARGS:join --server https://pen2.gate.example.com/join#k=hskey_789&for=share",
 		},
 		{
 			name:     "share token with flags",
@@ -299,7 +304,7 @@ esac
 	writeSignedSums(strings.ReplaceAll(sumsBody, "\n", "\r\n"))
 	out, _, err = runStart(homeFresh, []string{"HOGMAN_EXPECTED_HOST=pen2.gate.example.com"}, "https://pen2.gate.example.com/join#t=crlfok")
 	writeSignedSums(sumsBody)
-	if err != nil || !strings.Contains(out, "FAKE_HOGMAN_ARGS:https://pen2.gate.example.com/join#t=crlfok") {
+	if err != nil || !strings.Contains(out, "FAKE_HOGMAN_ARGS:join https://pen2.gate.example.com/join#t=crlfok") {
 		t.Fatalf("case 7 (CRLF SHA256SUMS) failed: err=%v out=%s", err, out)
 	}
 
@@ -391,7 +396,7 @@ sys.exit(proc.wait())
 	{
 		// 10a. Compact c=<code> expands with HOGMAN_EXPECTED_HOST and normalizes Crockford confusables.
 		out, curlLog, err = runStart(homeFresh, []string{"HOGMAN_EXPECTED_HOST=pen2.gate.example.com"}, "c=K7M4-O9I2-L3W8")
-		if err != nil || !strings.Contains(out, "FAKE_HOGMAN_ARGS:https://pen2.gate.example.com/join#c=k7m4-0912-13w8") {
+		if err != nil || !strings.Contains(out, "FAKE_HOGMAN_ARGS:join https://pen2.gate.example.com/join#c=k7m4-0912-13w8") {
 			t.Fatalf("case 10a (compact c=) failed: err=%v out=%s", err, out)
 		}
 		if !strings.Contains(curlLog, "https://pen2.gate.example.com/join/dl/SHA256SUMS") {
@@ -406,7 +411,7 @@ sys.exit(proc.wait())
 
 		// 10c. Bare <pen>/<code> hard-pins to <pen>.gate.hogman.network and IGNORES HOGMAN_GATE_DOMAIN.
 		out, curlLog, err = runStart(homeFresh, []string{"HOGMAN_GATE_DOMAIN=evil.example.com"}, "bobo/k7m4-p9x2-q3w8")
-		if err != nil || !strings.Contains(out, "FAKE_HOGMAN_ARGS:https://bobo.gate.hogman.network/join#c=k7m4-p9x2-q3w8") {
+		if err != nil || !strings.Contains(out, "FAKE_HOGMAN_ARGS:join https://bobo.gate.hogman.network/join#c=k7m4-p9x2-q3w8") {
 			t.Fatalf("case 10c (bare pen/code) failed: err=%v out=%s", err, out)
 		}
 		if !strings.Contains(curlLog, "https://bobo.gate.hogman.network/join/dl/SHA256SUMS") {
@@ -427,7 +432,7 @@ sys.exit(proc.wait())
 
 		// 10f. Explicit dotted <host>/<code> succeeds ONLY when HOGMAN_EXPECTED_HOST matches.
 		out, curlLog, err = runStart(homeFresh, []string{"HOGMAN_EXPECTED_HOST=staging.example.com"}, "staging.example.com/k7m4-p9x2-q3w8")
-		if err != nil || !strings.Contains(out, "FAKE_HOGMAN_ARGS:https://staging.example.com/join#c=k7m4-p9x2-q3w8") {
+		if err != nil || !strings.Contains(out, "FAKE_HOGMAN_ARGS:join https://staging.example.com/join#c=k7m4-p9x2-q3w8") {
 			t.Fatalf("case 10f (pinned explicit host/code) failed: err=%v out=%s", err, out)
 		}
 		if !strings.Contains(curlLog, "https://staging.example.com/join/dl/SHA256SUMS") {
@@ -490,10 +495,11 @@ sys.exit(proc.wait())
 			args     []string
 			wantArgs string
 		}{
-			{[]string{"d=K7M4-O9I2-L3W8"}, "FAKE_HOGMAN_ARGS:https://pen2.gate.example.com/join#d=k7m4-0912-13w8"},
-			{[]string{"i=k7m4-p9x2-q3w8"}, "FAKE_HOGMAN_ARGS:https://pen2.gate.example.com/join#i=k7m4-p9x2-q3w8"},
+			{[]string{"d=K7M4-O9I2-L3W8"}, "FAKE_HOGMAN_ARGS:join https://pen2.gate.example.com/join#d=k7m4-0912-13w8"},
+			{[]string{"i=k7m4-p9x2-q3w8"}, "FAKE_HOGMAN_ARGS:join https://pen2.gate.example.com/join#i=k7m4-p9x2-q3w8"},
+			{[]string{"s=k7m4-p9x2-q3w8"}, "FAKE_HOGMAN_ARGS:join --server https://pen2.gate.example.com/join#s=k7m4-p9x2-q3w8"},
 			{[]string{"s=k7m4-p9x2-q3w8", "share", "photos", "8080"}, "FAKE_HOGMAN_ARGS:share photos 8080 https://pen2.gate.example.com/join#s=k7m4-p9x2-q3w8"},
-			{[]string{"https://pen2.gate.example.com/join#d=k7m4-p9x2-q3w8&fresh=1"}, "FAKE_HOGMAN_ARGS:https://pen2.gate.example.com/join#d=k7m4-p9x2-q3w8"},
+			{[]string{"https://pen2.gate.example.com/join#d=k7m4-p9x2-q3w8&fresh=1"}, "FAKE_HOGMAN_ARGS:join https://pen2.gate.example.com/join#d=k7m4-p9x2-q3w8"},
 		} {
 			out, curlLog, err := runBaked(nil, tc.args...)
 			if err != nil || !strings.Contains(out, tc.wantArgs) {

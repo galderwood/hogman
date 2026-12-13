@@ -568,10 +568,10 @@ export function buildJoinCommands({
       errors: {},
       startCmd: buildStartCommand(host, cleanLink, ''),
       startStdinCmd: buildStartStdinCommand(host, ''),
-      manualCmd: buildManualCommand(host, cleanLink, ''),
+      manualCmd: buildManualCommand(host, cleanLink, 'join '),
       winStartCmd: buildWindowsStartCommand(host, cleanLink, []),
       winStartStdinCmd: buildWindowsStartStdinCommand(host, []),
-      winManualCmd: buildWindowsManualCommand(host, cleanLink, ''),
+      winManualCmd: buildWindowsManualCommand(host, cleanLink, 'join '),
     };
     if (shortJoin) {
       out.shortJoin = shortJoin;

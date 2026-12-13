@@ -64,15 +64,29 @@ const (
 	// hosts whenever the socket path fits within the OS sun_path ceiling.
 	PenLockIPCSockFilename = "penlock.sock"
 
-	maxLocalPenLockRPCBodyBytes = 64 << 10
-	maxLocalPenLockRPCRespBytes = 2 << 20
-	penLockSyncInterval         = 5 * time.Minute
-	penLockAutoResignInterval   = 1 * time.Hour
-	penLockDeviceTTLSeconds     = int64(180 * 24 * 60 * 60)
-	penLockDelegationTTLSeconds = int64(180 * 24 * 60 * 60)
-	penLockSiteTTLSeconds       = int64(180 * 24 * 60 * 60)
-	maxRPCNonceRetention        = 10 * time.Minute
-	maxRPCNonceEntries          = 4096
+	maxLocalPenLockRPCBodyBytes  = 64 << 10
+	maxLocalPenLockRPCRespBytes  = 2 << 20
+	penLockSyncInterval          = 5 * time.Minute
+	penLockAutoResignInterval    = 1 * time.Hour
+	penLockCoreReadyPollInterval = 100 * time.Millisecond
+	penLockCoreReadyTimeout      = 15 * time.Second
+	penLockSelfAttestMaxAttempts = 5
+	penLockSelfAttestInitialWait = 200 * time.Millisecond
+	penLockDeviceTTLSeconds      = int64(180 * 24 * 60 * 60)
+	penLockDelegationTTLSeconds  = int64(180 * 24 * 60 * 60)
+	penLockSiteTTLSeconds        = int64(180 * 24 * 60 * 60)
+	maxRPCNonceRetention         = 10 * time.Minute
+	maxRPCNonceEntries           = 4096
+)
+
+var (
+	// errOwnerSelfAttestNotAuthority indicates this device does not hold an
+	// active, non-removed TKA owner authority key (for example, regular member
+	// devices or removed owner keys).
+	errOwnerSelfAttestNotAuthority = errors.New("penlock: local device is not an active owner authority")
+	// errOwnerSelfAttestPermanent marks fail-closed identity, revocation, or
+	// state verification errors that must not be retried blindly.
+	errOwnerSelfAttestPermanent = errors.New("penlock: owner self-attestation rejected")
 )
 
 // PendingPenLockJoin holds non-secret bootstrap metadata staged by `hogman join`
@@ -689,21 +703,7 @@ func (a *Agent) startPenLockBackgroundLoops(monCtx context.Context, logger *slog
 			syncOnce := func() {
 				sctx, scancel := context.WithTimeout(monCtx, 20*time.Second)
 				defer scancel()
-				if _, serr := a.PenLockMgr.SyncFromControl(sctx, hc, a.Cfg.Zone); serr != nil && logger != nil {
-					logger.Warn("pen lock control sync failed", "zone", a.Cfg.Zone, "err", serr)
-				}
-				node := a.currentNode()
-				if node == nil {
-					return
-				}
-				if curLC, lerr := node.LocalClient(); lerr == nil {
-					if st, serr := curLC.Status(sctx); serr == nil {
-						pin := a.PenLockMgr.PinStateSnapshot()
-						if ips := activeVerifiedServerPeerIPs(st, &pin); len(ips) > 0 {
-							_, _ = a.PenLockMgr.PullRevLogsFromServers(sctx, node.Dial, ips)
-						}
-					}
-				}
+				a.runPenLockControlSyncOnce(sctx, hc, logger)
 			}
 			autoResignOnce := func() {
 				if a.StateStore == nil {
@@ -1844,61 +1844,325 @@ func (a *Agent) rpcPenLockInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Best-effort initial self DeviceAttestation publish to home.<zone>.
-	if _, edPriv, _, kerr := a.localOwnerKey(); kerr == nil {
-		defer clear(edPriv)
-		if hc, herr := a.meshHTTPClient(); herr == nil {
-			var me penapi.MeView
-			if _, merr := penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodGet, "/me", nil, &me); merr == nil && me.Member.Handle != "" {
-				var members []struct {
-					UID    string `json:"uid"`
-					Handle string `json:"handle"`
-					Role   string `json:"role"`
-				}
-				_, _ = penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodGet, "/admin/members", nil, &members)
-				memberUID := ""
-				for _, m := range members {
-					if m.Handle == me.Member.Handle {
-						memberUID = m.UID
-						break
-					}
-				}
-				if penlock.ValidateUUIDv7(memberUID) == nil {
-					latestPin := a.PenLockMgr.PinStateSnapshot()
-					sidRaw, _ := hex.DecodeString(latestPin.TKAStateID)
-					headRaw, _ := hex.DecodeString(latestPin.HeadAUMHash)
-					selfRaw32 := penlock.NodePublicBytes(st.Self.PublicKey)
-					nowUnix := a.now().Unix()
-					if attRaw, aerr := penlock.SignDeviceAttestation(edPriv, penlock.DeviceAttestation{
-						Version:     penlock.SchemaVersion,
-						PenZone:     a.Cfg.Zone,
-						TKAStateID:  sidRaw,
-						NodePubKey:  selfRaw32[:],
-						MemberID:    memberUID,
-						Handle:      me.Member.Handle,
-						Kind:        penlock.KindPersonal,
-						DeviceLabel: a.Cfg.Hostname,
-						Role:        penlock.RoleOwner,
-						RoleEpoch:   1,
-						TKAHead:     headRaw,
-						IssuedAt:    nowUnix,
-						ExpiresAt:   nowUnix + penLockDeviceTTLSeconds,
-					}); aerr == nil {
-						_ = penlockrt.PushStateToControl(ctx, hc, a.Cfg.Zone, penlockrt.StateUploadPayload{
-							DeviceAttestations: []string{base64.StdEncoding.EncodeToString(attRaw)},
-						})
-						_, _ = a.PenLockMgr.SyncFromControl(ctx, hc, a.Cfg.Zone)
-					}
+	logger := fsutil.DaemonLogger()
+	if corePub := a.PenLockMgr.CoreNodePubKey(); corePub != ([penlock.PubKeySize]byte{}) {
+		if werr := waitForVerifiedCorePeer(ctx, a.liveNodeStatus, corePub, penLockCoreReadyPollInterval); werr != nil {
+			logger.Warn("post-init core peer not yet visible in netmap; attempting initial owner self attestation", "zone", a.Cfg.Zone, "err", werr)
+		}
+	}
+
+	if hc, herr := a.meshHTTPClient(); herr != nil {
+		logger.Warn("initial owner self device attestation deferred; background sync will retry", "zone", a.Cfg.Zone, "err", herr)
+	} else if aerr := a.publishInitialOwnerDeviceAttestation(ctx, hc, logger, penLockSelfAttestMaxAttempts, penLockSelfAttestInitialWait); aerr != nil {
+		logger.Warn("initial owner self device attestation deferred; background sync will retry", "zone", a.Cfg.Zone, "err", aerr)
+	}
+
+	if a.monCtx != nil {
+		a.startPenLockBackgroundLoops(a.monCtx, logger)
+	}
+
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) liveNodeStatus(ctx context.Context) (*ipnstate.Status, error) {
+	statusFn := a.localNodeStatusFn()
+	if statusFn == nil {
+		return nil, errors.New("pen node is not online")
+	}
+	return statusFn(ctx)
+}
+
+// waitForVerifiedCorePeer polls statusFn until st.Self carries a non-zero
+// NodePublic key and the pinned core peer (corePub) is present in st.Peer with
+// exact unique /32 mesh IPv4 100.64.0.1. After PenLockInit burns K_boot and
+// signs core under K_owner, Tailscale's TKA filter transiently excludes core
+// from st.Peer until control delivers the updated netmap containing core's new
+// NKS.
+func waitForVerifiedCorePeer(
+	ctx context.Context,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	corePub [penlock.PubKeySize]byte,
+	pollInterval time.Duration,
+) error {
+	if statusFn == nil {
+		return errors.New("penlock: local status unavailable")
+	}
+	if corePub == ([penlock.PubKeySize]byte{}) {
+		return errors.New("penlock: zero core node public key")
+	}
+	if pollInterval <= 0 {
+		pollInterval = penLockCoreReadyPollInterval
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, penLockCoreReadyTimeout)
+	defer cancel()
+	if err := waitCtx.Err(); err != nil {
+		return fmt.Errorf("waiting for verified core peer in netmap: %w", err)
+	}
+
+	var lastErr error
+	checkOnce := func() bool {
+		qctx, qcancel := context.WithTimeout(waitCtx, 2*time.Second)
+		curSt, err := statusFn(qctx)
+		qcancel()
+		if err != nil {
+			lastErr = err
+			return false
+		}
+		if curSt == nil || curSt.Self == nil || curSt.Self.PublicKey.IsZero() {
+			lastErr = errors.New("penlock: local node status missing self public key")
+			return false
+		}
+		ip, err := peerstatus.UniquePeerIPForNodeKey(curSt, corePub)
+		if err != nil {
+			lastErr = err
+			return false
+		}
+		if ip.Unmap() != peerstatus.PenCoreIPv4 {
+			lastErr = fmt.Errorf("penlock: verified core peer resolved to %s, want %s", ip, peerstatus.PenCoreIPv4)
+			return false
+		}
+		return true
+	}
+
+	if checkOnce() {
+		return nil
+	}
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-waitCtx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("waiting for verified core peer in netmap: %w (last check: %w)", waitCtx.Err(), lastErr)
+			}
+			return fmt.Errorf("waiting for verified core peer in netmap: %w", waitCtx.Err())
+		case <-ticker.C:
+			if checkOnce() {
+				return nil
+			}
+		}
+	}
+}
+
+// runPenLockControlSyncOnce runs one cycle of control + server-peer revlog sync
+// and, once control sync succeeds, self-heals a missing direct owner self
+// DeviceAttestation on active owner devices.
+func (a *Agent) runPenLockControlSyncOnce(ctx context.Context, hc *http.Client, logger *slog.Logger) {
+	_, syncErr := a.PenLockMgr.SyncFromControl(ctx, hc, a.Cfg.Zone)
+	if syncErr != nil && logger != nil {
+		logger.Warn("pen lock control sync failed", "zone", a.Cfg.Zone, "err", syncErr)
+	}
+	if node := a.currentNode(); node != nil {
+		if curLC, lerr := node.LocalClient(); lerr == nil {
+			if st, serr := curLC.Status(ctx); serr == nil {
+				pin := a.PenLockMgr.PinStateSnapshot()
+				if ips := activeVerifiedServerPeerIPs(st, &pin); len(ips) > 0 {
+					_, _ = a.PenLockMgr.PullRevLogsFromServers(ctx, node.Dial, ips)
 				}
 			}
 		}
 	}
+	if syncErr == nil {
+		if aerr := a.ensureOwnerSelfDeviceAttestation(ctx, hc, logger); aerr != nil && !errors.Is(aerr, errOwnerSelfAttestNotAuthority) {
+			if logger != nil {
+				logger.Warn("pen lock owner self device attestation failed", "zone", a.Cfg.Zone, "err", aerr)
+			}
+		}
+	}
+}
 
-	if a.monCtx != nil {
-		a.startPenLockBackgroundLoops(a.monCtx, fsutil.DaemonLogger())
+// publishInitialOwnerDeviceAttestation retries ensureOwnerSelfDeviceAttestation
+// with bounded exponential backoff across transient network/control errors.
+// Permanent policy/identity failures return immediately without retrying.
+func (a *Agent) publishInitialOwnerDeviceAttestation(
+	ctx context.Context,
+	hc *http.Client,
+	logger *slog.Logger,
+	maxAttempts int,
+	initialBackoff time.Duration,
+) error {
+	if maxAttempts <= 0 {
+		maxAttempts = penLockSelfAttestMaxAttempts
+	}
+	if initialBackoff <= 0 {
+		initialBackoff = penLockSelfAttestInitialWait
+	}
+	backoff := initialBackoff
+	var lastErr error
+	for attempt := range maxAttempts {
+		lastErr = a.ensureOwnerSelfDeviceAttestation(ctx, hc, logger)
+		if lastErr == nil {
+			return nil
+		}
+		if errors.Is(lastErr, errOwnerSelfAttestPermanent) || errors.Is(lastErr, errOwnerSelfAttestNotAuthority) {
+			return lastErr
+		}
+		if attempt+1 >= maxAttempts {
+			break
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("%w (last error: %w)", ctx.Err(), lastErr)
+		case <-timer.C:
+		}
+		backoff *= 2
+	}
+	return lastErr
+}
+
+// ensureOwnerSelfDeviceAttestation ensures an active Pen Lock owner device has
+// a verified direct self DeviceAttestation published to control and synced into
+// the local PenLockMgr. It is strictly fail-closed:
+//   - Fails closed without touching control unless this device holds an active,
+//     non-removed TKA owner authority key and its live NodePublic key is not
+//     revoked.
+//   - Returns nil immediately (zero HTTP requests) when VerifyShareCaller
+//     already verifies this device.
+//   - Refuses to overwrite non-missing VerifyShareCaller failures (revoked,
+//     expired existing attestation handled by autoResign, lock-pin violation,
+//     revlog gap, or clock regression).
+//   - Verifies control confirms is_owner == true, resolves a valid UUIDv7
+//     member_uid (preferring /api/me member.uid with /api/admin/members
+//     fallback), rejects revoked members, and enforces the C6 local-pin
+//     member identity cross-check before signing and publishing.
+func (a *Agent) ensureOwnerSelfDeviceAttestation(ctx context.Context, hc *http.Client, logger *slog.Logger) error {
+	if a == nil || a.Cfg == nil || a.PenLockMgr == nil || !a.PenLockMgr.IsLocked() {
+		return fmt.Errorf("%w: %w", errOwnerSelfAttestPermanent, verify.ErrAuthorityNotReady)
+	}
+	pin, snap, rev, err := a.PenLockMgr.Snapshots()
+	if err != nil {
+		return fmt.Errorf("%w: snapshot Pen Lock state: %w", errOwnerSelfAttestPermanent, err)
+	}
+	if pin == nil || !pin.Enabled {
+		return fmt.Errorf("%w: %w", errOwnerSelfAttestPermanent, verify.ErrAuthorityNotReady)
 	}
 
-	writePenLockRPCJSON(w, http.StatusOK, resp)
+	tlPriv, edPriv, keyID, err := a.localOwnerKey()
+	if err != nil {
+		return fmt.Errorf("%w: %w", errOwnerSelfAttestNotAuthority, err)
+	}
+	defer clear(edPriv)
+	// Best-effort zeroing of Go struct value; stack/value copies cannot be guaranteed zeroed by the runtime (N-5).
+	defer func() { tlPriv = key.TLPrivate{} }()
+	_ = tlPriv
+	if _, active := snap.ActiveKeyIDs[keyID]; !active || snap.PermanentlyRemovedKeyIDs[keyID] {
+		return fmt.Errorf("%w: %w", errOwnerSelfAttestNotAuthority, verify.ErrUnknownAuthorityKey)
+	}
+
+	st, err := a.liveNodeStatus(ctx)
+	if err != nil {
+		return fmt.Errorf("read local node status: %w", err)
+	}
+	if st == nil || st.Self == nil || st.Self.PublicKey.IsZero() {
+		return errors.New("penlock: local node status missing self public key")
+	}
+	selfRaw32 := penlock.NodePublicBytes(st.Self.PublicKey)
+	if selfRaw32 == ([penlock.PubKeySize]byte{}) {
+		return errors.New("penlock: zero local node public key")
+	}
+	if snap.CoreNodePubKey != ([penlock.PubKeySize]byte{}) && selfRaw32 == snap.CoreNodePubKey {
+		return fmt.Errorf("%w: %w", errOwnerSelfAttestPermanent, verify.ErrCoreNodeForbidden)
+	}
+	if rev.IsNodePubKeyRevoked(selfRaw32) {
+		return fmt.Errorf("%w: self node public key is revoked: %w", errOwnerSelfAttestPermanent, verify.ErrRevoked)
+	}
+
+	nowUnix := a.now().Unix()
+	if _, verr := a.PenLockMgr.VerifyShareCaller(selfRaw32, nowUnix); verr == nil {
+		return nil
+	} else if !errors.Is(verr, penlockrt.ErrAttestationNotFound) {
+		return fmt.Errorf("%w: existing self attestation check failed: %w", errOwnerSelfAttestPermanent, verr)
+	}
+
+	if rev.HasActiveGap(snap) {
+		return fmt.Errorf("%w: %w", errOwnerSelfAttestPermanent, verify.ErrRevLogGap)
+	}
+	if err := verify.CheckClock(nowUnix, pin.OwnerWatermarkUnix); err != nil {
+		return fmt.Errorf("%w: %w", errOwnerSelfAttestPermanent, err)
+	}
+
+	if hc == nil {
+		return errors.New("penlock: mesh HTTP client unavailable")
+	}
+
+	var me penapi.MeView
+	if code, err := penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodGet, "/me", nil, &me); err != nil {
+		return fmt.Errorf("fetch /api/me (HTTP %d): %w", code, err)
+	}
+	if me.IsOwner == nil || !*me.IsOwner {
+		return fmt.Errorf("%w: control /api/me does not confirm owner role", errOwnerSelfAttestPermanent)
+	}
+	handle := strings.ToLower(strings.TrimSpace(me.Member.Handle))
+	if err := penlock.ValidateHandle(handle); err != nil {
+		return fmt.Errorf("%w: invalid owner handle from /api/me: %w", errOwnerSelfAttestPermanent, err)
+	}
+
+	memberUID := strings.TrimSpace(me.Member.UID)
+	if memberUID == "" {
+		var members []adminMemberRecord
+		if code, err := penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodGet, "/admin/members", nil, &members); err != nil {
+			return fmt.Errorf("fetch /api/admin/members (HTTP %d): %w", code, err)
+		}
+		for _, m := range members {
+			if strings.EqualFold(strings.TrimSpace(m.Handle), handle) {
+				cand := strings.TrimSpace(m.UID)
+				if memberUID != "" && cand != memberUID {
+					return fmt.Errorf("%w: ambiguous member_uid for handle %q in /api/admin/members", errOwnerSelfAttestPermanent, handle)
+				}
+				memberUID = cand
+			}
+		}
+	}
+	if err := penlock.ValidateUUIDv7(memberUID); err != nil {
+		return fmt.Errorf("%w: invalid owner member_uid %q: %w", errOwnerSelfAttestPermanent, memberUID, err)
+	}
+	if rev.IsMemberRevoked(memberUID, 1) {
+		return fmt.Errorf("%w: member %s is revoked: %w", errOwnerSelfAttestPermanent, memberUID, verify.ErrRevoked)
+	}
+	if _, cerr := crossCheckMemberIdentityAgainstLocalPin(pin, memberUID, handle); cerr != nil {
+		return fmt.Errorf("%w: C6 member identity cross-check failed: %w", errOwnerSelfAttestPermanent, cerr)
+	}
+
+	deviceLabel := strings.TrimSpace(a.Cfg.Hostname)
+	if deviceLabel == "" {
+		deviceLabel = strings.TrimSpace(st.Self.HostName)
+	}
+	attRaw, err := penlock.SignDeviceAttestation(edPriv, penlock.DeviceAttestation{
+		Version:     penlock.SchemaVersion,
+		PenZone:     a.Cfg.Zone,
+		TKAStateID:  snap.TKAStateID[:],
+		NodePubKey:  selfRaw32[:],
+		MemberID:    memberUID,
+		Handle:      handle,
+		Kind:        penlock.KindPersonal,
+		DeviceLabel: deviceLabel,
+		Role:        penlock.RoleOwner,
+		RoleEpoch:   1,
+		TKAHead:     snap.Head[:],
+		IssuedAt:    nowUnix,
+		ExpiresAt:   nowUnix + penLockDeviceTTLSeconds,
+	})
+	if err != nil {
+		return fmt.Errorf("%w: sign owner self DeviceAttestation: %w", errOwnerSelfAttestPermanent, err)
+	}
+
+	if err := penlockrt.PushStateToControl(ctx, hc, a.Cfg.Zone, penlockrt.StateUploadPayload{
+		DeviceAttestations: []string{base64.StdEncoding.EncodeToString(attRaw)},
+	}); err != nil {
+		return fmt.Errorf("push owner self DeviceAttestation: %w", err)
+	}
+	if _, err := a.PenLockMgr.SyncFromControl(ctx, hc, a.Cfg.Zone); err != nil {
+		return fmt.Errorf("sync Pen Lock state after owner self-attestation: %w", err)
+	}
+	if _, err := a.PenLockMgr.VerifyShareCaller(selfRaw32, a.now().Unix()); err != nil {
+		return fmt.Errorf("verify owner self DeviceAttestation after sync: %w", err)
+	}
+	if logger != nil {
+		logger.Info("published owner self DeviceAttestation", "zone", a.Cfg.Zone, "handle", handle)
+	}
+	return nil
 }
 
 // rpcPenLockInitAck completes the M-3 two-phase disablement-secret handoff by

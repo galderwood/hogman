@@ -3,8 +3,9 @@ package hostd
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
-	"crypto/subtle"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -34,12 +35,21 @@ const (
 	// IPCAddrFilename records the active local control IPC endpoint
 	// ("unix:<path>" or "tcp:127.0.0.1:<port>") atomically with mode 0600.
 	IPCAddrFilename = "hostd.addr"
-	// IPCTokenFilename holds the per-startup 32-byte crypto-random hex bearer
-	// token atomically with mode 0600.
+	// IPCTokenFilename holds the per-startup 32-byte crypto-random hex HMAC
+	// authentication secret atomically with mode 0600.
 	IPCTokenFilename = "hostd.token"
 
 	ipcUnixHost             = "hostd.local"
 	ipcTokenRandomBytes     = 32
+	ipcNonceHeader          = "X-Hostd-Nonce"
+	ipcClientAuthHeader     = "X-Hostd-Auth"
+	ipcServerAuthHeader     = "X-Hostd-Server-Auth"
+	ipcNonceRandomBytes     = 16
+	ipcNonceHexLen          = ipcNonceRandomBytes * 2
+	ipcReqAuthDomain        = "hogman-hostd-ipc-req-v1"
+	ipcRespAuthDomain       = "hogman-hostd-ipc-resp-v1"
+	maxIPCNonceEntries      = 4096
+	maxIPCNonceRetention    = 10 * time.Minute
 	maxUnixSocketPathBytes  = 95
 	maxIPCAddrFileBytes     = 256
 	maxIPCTokenFileBytes    = 256
@@ -145,18 +155,21 @@ type ipcServer struct {
 	tokenMu sync.RWMutex
 	token   []byte
 
+	nonceMu    sync.Mutex
+	seenNonces map[string]time.Time
+
 	stopSrvOnce sync.Once
 	unlockOnce  sync.Once
 	stopErr     error
 }
 
 // StartIPC starts the owner-only local control IPC server under d.hostsBase.
-// It acquires an exclusive non-blocking lock on hostd.lock, binds an owner-only
-// 0600 Unix domain socket (falling back to 127.0.0.1:0 on Windows or when the
-// Unix socket path exceeds the OS sun_path limit), writes a fresh 32-byte
-// crypto-random bearer token to 0600 hostd.token, and publishes the endpoint to
-// 0600 hostd.addr. Daemon.Close shuts down the IPC server and cleans up all
-// IPC files automatically.
+// It acquires an exclusive non-blocking lock on hostd.lock, removes any stale
+// hostd.addr/hostd.token files, binds an owner-only 0600 Unix domain socket
+// (falling back to 127.0.0.1:0 on Windows or when the Unix socket path exceeds
+// the OS sun_path limit), writes a fresh 32-byte crypto-random HMAC secret to
+// 0600 hostd.token, and publishes the endpoint to 0600 hostd.addr. Daemon.Close
+// shuts down the IPC server and cleans up all IPC files automatically.
 func (d *Daemon) StartIPC() error {
 	if d == nil {
 		return ErrDaemonClosed
@@ -265,6 +278,19 @@ func startIPCServer(d *Daemon) (*ipcServer, error) {
 		return nil, fmt.Errorf("hostd: acquire IPC lock: %w", err)
 	}
 
+	// Now that we hold the exclusive hostd.lock, remove any stale addr/token
+	// files left by an unclean shutdown before binding and writing fresh state.
+	if err := storeCheckNotSymlinkIfExists(addrFile, false); err != nil {
+		unlock()
+		return nil, err
+	}
+	if err := storeCheckNotSymlinkIfExists(tokenFile, false); err != nil {
+		unlock()
+		return nil, err
+	}
+	_ = os.Remove(addrFile)
+	_ = os.Remove(tokenFile)
+
 	var (
 		ln           net.Listener
 		sockPath     string
@@ -337,6 +363,7 @@ func startIPCServer(d *Daemon) (*ipcServer, error) {
 		serveDone:    make(chan struct{}),
 		unlock:       unlock,
 		token:        tokBytes,
+		seenNonces:   make(map[string]time.Time),
 	}
 	s.httpSrv = &http.Server{
 		Handler:           s,
@@ -365,14 +392,95 @@ func startIPCServer(d *Daemon) (*ipcServer, error) {
 	return s, nil
 }
 
-func (s *ipcServer) verifyToken(got string) bool {
-	if got == "" {
+func isValidIPCNonce(nonce string) bool {
+	if len(nonce) != ipcNonceHexLen {
+		return false
+	}
+	for i := 0; i < len(nonce); i++ {
+		c := nonce[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func computeIPCRequestMAC(token []byte, method, path, nonce string, body []byte) []byte {
+	bodySum := sha256.Sum256(body)
+	mac := hmac.New(sha256.New, token)
+	_, _ = mac.Write([]byte(ipcReqAuthDomain))
+	_, _ = mac.Write([]byte("\n"))
+	_, _ = mac.Write([]byte(method))
+	_, _ = mac.Write([]byte("\n"))
+	_, _ = mac.Write([]byte(path))
+	_, _ = mac.Write([]byte("\n"))
+	_, _ = mac.Write([]byte(nonce))
+	_, _ = mac.Write([]byte("\n"))
+	_, _ = mac.Write([]byte(hex.EncodeToString(bodySum[:])))
+	return mac.Sum(nil)
+}
+
+func computeIPCResponseMAC(token []byte, status int, nonce string, body []byte) []byte {
+	bodySum := sha256.Sum256(body)
+	mac := hmac.New(sha256.New, token)
+	_, _ = mac.Write([]byte(ipcRespAuthDomain))
+	_, _ = mac.Write([]byte("\n"))
+	_, _ = mac.Write([]byte(strconv.Itoa(status)))
+	_, _ = mac.Write([]byte("\n"))
+	_, _ = mac.Write([]byte(nonce))
+	_, _ = mac.Write([]byte("\n"))
+	_, _ = mac.Write([]byte(hex.EncodeToString(bodySum[:])))
+	return mac.Sum(nil)
+}
+
+func (s *ipcServer) verifyRequestMAC(method, path, nonce string, body []byte, gotAuthHex string) bool {
+	if len(gotAuthHex) != sha256.Size*2 {
+		return false
+	}
+	gotMAC, err := hex.DecodeString(gotAuthHex)
+	if err != nil || len(gotMAC) != sha256.Size {
 		return false
 	}
 	s.tokenMu.RLock()
-	ok := len(s.token) > 0 && subtle.ConstantTimeCompare([]byte(got), s.token) == 1
-	s.tokenMu.RUnlock()
-	return ok
+	defer s.tokenMu.RUnlock()
+	if len(s.token) == 0 {
+		return false
+	}
+	wantMAC := computeIPCRequestMAC(s.token, method, path, nonce, body)
+	return hmac.Equal(gotMAC, wantMAC)
+}
+
+func (s *ipcServer) claimNonce(nonce string) bool {
+	now := time.Now()
+	s.nonceMu.Lock()
+	defer s.nonceMu.Unlock()
+	if s.seenNonces == nil {
+		s.seenNonces = make(map[string]time.Time)
+	}
+	if _, exists := s.seenNonces[nonce]; exists {
+		return false
+	}
+	if len(s.seenNonces) >= maxIPCNonceEntries {
+		for k, ts := range s.seenNonces {
+			if now.Sub(ts) > maxIPCNonceRetention {
+				delete(s.seenNonces, k)
+			}
+		}
+		if len(s.seenNonces) >= maxIPCNonceEntries {
+			clear(s.seenNonces)
+		}
+	}
+	s.seenNonces[nonce] = now
+	return true
+}
+
+func (s *ipcServer) signResponse(status int, nonce string, body []byte) (string, bool) {
+	s.tokenMu.RLock()
+	defer s.tokenMu.RUnlock()
+	if len(s.token) == 0 {
+		return "", false
+	}
+	return hex.EncodeToString(computeIPCResponseMAC(s.token, status, nonce, body)), true
 }
 
 func (s *ipcServer) zeroToken() {
@@ -443,20 +551,37 @@ func (s *ipcServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Reject proxy-form absolute URIs and mismatched Host headers (DNS rebinding defense).
-	if r.URL.IsAbs() || r.Host != s.expectedHost {
+	// Reject proxy-form absolute URIs, query strings, and mismatched Host headers (DNS rebinding defense).
+	if r.URL.IsAbs() || r.URL.RawQuery != "" || r.Host != s.expectedHost {
 		writeIPCError(w, http.StatusForbidden, "forbidden", "invalid host header")
 		return
 	}
 
-	// Authenticate every request in constant time before routing.
-	authVals := r.Header.Values("Authorization")
-	if len(authVals) != 1 || !strings.HasPrefix(authVals[0], "Bearer ") {
+	// Authenticate every request via mutual nonce-bound HMAC-SHA256 before routing;
+	// raw secret tokens are never accepted or transmitted on the wire.
+	nonceVals := r.Header.Values(ipcNonceHeader)
+	authVals := r.Header.Values(ipcClientAuthHeader)
+	if len(nonceVals) != 1 || len(authVals) != 1 || !isValidIPCNonce(nonceVals[0]) {
 		writeIPCError(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
-	gotTok := strings.TrimPrefix(authVals[0], "Bearer ")
-	if !s.verifyToken(gotTok) {
+	nonce := nonceVals[0]
+	gotAuth := authVals[0]
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxIPCRequestBodyBytes)
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeIPCError(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body too large")
+			return
+		}
+		writeIPCError(w, http.StatusBadRequest, "invalid_body", "failed to read request body")
+		return
+	}
+	defer clear(rawBody)
+
+	if !s.verifyRequestMAC(r.Method, r.URL.Path, nonce, rawBody, gotAuth) || !s.claimNonce(nonce) {
 		writeIPCError(w, http.StatusUnauthorized, "unauthorized", "unauthorized")
 		return
 	}
@@ -465,58 +590,58 @@ func (s *ipcServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/hostd/status":
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
-			writeIPCError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
+			s.writeSignedIPCError(w, nonce, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
 			return
 		}
-		writeIPCJSON(w, http.StatusOK, s.daemon.Status())
+		s.writeSignedIPCJSON(w, nonce, http.StatusOK, s.daemon.Status())
 
 	case "/hostd/shares":
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
-			writeIPCError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+			s.writeSignedIPCError(w, nonce, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
 			return
 		}
 		var req IPCAddShareRequest
-		if !decodeIPCJSONBody(w, r, &req) {
+		if !s.decodeIPCJSONBody(w, nonce, rawBody, &req) {
 			return
 		}
 		if strings.TrimSpace(req.Zone) == "" {
-			writeIPCError(w, http.StatusBadRequest, "invalid_zone", "zone is required")
+			s.writeSignedIPCError(w, nonce, http.StatusBadRequest, "invalid_zone", "zone is required")
 			return
 		}
 		res, err := s.daemon.AddShare(r.Context(), req.Zone, req.Spec)
 		if err != nil {
-			writeIPCDaemonError(w, err)
+			s.writeSignedIPCDaemonError(w, nonce, err)
 			return
 		}
-		writeIPCJSON(w, http.StatusOK, res)
+		s.writeSignedIPCJSON(w, nonce, http.StatusOK, res)
 
 	case "/hostd/shares/stop":
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
-			writeIPCError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+			s.writeSignedIPCError(w, nonce, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
 			return
 		}
 		var req IPCStopShareRequest
-		if !decodeIPCJSONBody(w, r, &req) {
+		if !s.decodeIPCJSONBody(w, nonce, rawBody, &req) {
 			return
 		}
 		if strings.TrimSpace(req.Zone) == "" {
-			writeIPCError(w, http.StatusBadRequest, "invalid_zone", "zone is required")
+			s.writeSignedIPCError(w, nonce, http.StatusBadRequest, "invalid_zone", "zone is required")
 			return
 		}
 		if strings.TrimSpace(req.FQDN) == "" {
-			writeIPCError(w, http.StatusBadRequest, "share_not_found", "fqdn is required")
+			s.writeSignedIPCError(w, nonce, http.StatusBadRequest, "share_not_found", "fqdn is required")
 			return
 		}
 		if err := s.daemon.StopShare(r.Context(), req.Zone, req.FQDN); err != nil {
-			writeIPCDaemonError(w, err)
+			s.writeSignedIPCDaemonError(w, nonce, err)
 			return
 		}
-		writeIPCJSON(w, http.StatusOK, ipcOKResponse{OK: true})
+		s.writeSignedIPCJSON(w, nonce, http.StatusOK, ipcOKResponse{OK: true})
 
 	default:
-		writeIPCError(w, http.StatusNotFound, "not_found", "not found")
+		s.writeSignedIPCError(w, nonce, http.StatusNotFound, "not_found", "not found")
 	}
 }
 
@@ -528,34 +653,46 @@ func hasBrowserHeaders(r *http.Request) bool {
 		strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")) != ""
 }
 
-func decodeIPCJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxIPCRequestBodyBytes)
-	raw, err := io.ReadAll(r.Body)
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeIPCError(w, http.StatusRequestEntityTooLarge, "body_too_large", "request body too large")
-			return false
-		}
-		writeIPCError(w, http.StatusBadRequest, "invalid_body", "failed to read request body")
-		return false
-	}
-	defer clear(raw)
+func (s *ipcServer) decodeIPCJSONBody(w http.ResponseWriter, nonce string, raw []byte, dst any) bool {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		writeIPCError(w, http.StatusBadRequest, "empty_body", "request body is required")
+		s.writeSignedIPCError(w, nonce, http.StatusBadRequest, "empty_body", "request body is required")
 		return false
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		writeIPCError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request")
+		s.writeSignedIPCError(w, nonce, http.StatusBadRequest, "invalid_json", "invalid JSON request")
 		return false
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		writeIPCError(w, http.StatusBadRequest, "trailing_json", "trailing JSON data rejected")
+		s.writeSignedIPCError(w, nonce, http.StatusBadRequest, "trailing_json", "trailing JSON data rejected")
 		return false
 	}
 	return true
+}
+
+func (s *ipcServer) writeSignedIPCJSON(w http.ResponseWriter, nonce string, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		status = http.StatusInternalServerError
+		body = []byte(`{"error":"failed to encode response","code":"internal_error"}`)
+	}
+	body = append(body, '\n')
+	if sig, ok := s.signResponse(status, nonce, body); ok {
+		w.Header().Set(ipcServerAuthHeader, sig)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func (s *ipcServer) writeSignedIPCError(w http.ResponseWriter, nonce string, status int, code, msg string) {
+	s.writeSignedIPCJSON(w, nonce, status, ipcErrorResponse{Error: msg, Code: code})
+}
+
+func (s *ipcServer) writeSignedIPCDaemonError(w http.ResponseWriter, nonce string, err error) {
+	status, code := mapDaemonErrorToIPC(err)
+	s.writeSignedIPCError(w, nonce, status, code, err.Error())
 }
 
 func writeIPCJSON(w http.ResponseWriter, status int, v any) {
@@ -566,11 +703,6 @@ func writeIPCJSON(w http.ResponseWriter, status int, v any) {
 
 func writeIPCError(w http.ResponseWriter, status int, code, msg string) {
 	writeIPCJSON(w, status, ipcErrorResponse{Error: msg, Code: code})
-}
-
-func writeIPCDaemonError(w http.ResponseWriter, err error) {
-	status, code := mapDaemonErrorToIPC(err)
-	writeIPCError(w, status, code, err.Error())
 }
 
 func mapDaemonErrorToIPC(err error) (int, string) {
@@ -706,8 +838,8 @@ func (c *IPCClient) doJSON(ctx context.Context, method, path string, in, out any
 	}
 	defer clear(tokenBytes)
 
-	tok := strings.TrimSpace(string(tokenBytes))
-	if tok == "" {
+	tokBytes := bytes.TrimSpace(tokenBytes)
+	if len(tokBytes) == 0 {
 		return fmt.Errorf("hostd: %s is empty", IPCTokenFilename)
 	}
 
@@ -764,15 +896,26 @@ func (c *IPCClient) doJSON(ctx context.Context, method, path string, in, out any
 	}
 	defer tr.CloseIdleConnections()
 
-	var bodyReader io.Reader
+	var (
+		reqBody    []byte
+		bodyReader io.Reader
+	)
 	if in != nil {
 		raw, err := json.Marshal(in)
 		if err != nil {
 			return err
 		}
 		defer clear(raw)
+		reqBody = raw
 		bodyReader = bytes.NewReader(raw)
 	}
+
+	var rawNonce [ipcNonceRandomBytes]byte
+	if _, err := rand.Read(rawNonce[:]); err != nil {
+		return fmt.Errorf("hostd: generate IPC nonce: %w", err)
+	}
+	nonce := hex.EncodeToString(rawNonce[:])
+	reqMAC := computeIPCRequestMAC(tokBytes, method, path, nonce, reqBody)
 
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 	if err != nil {
@@ -781,7 +924,8 @@ func (c *IPCClient) doJSON(ctx context.Context, method, path string, in, out any
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set(ipcNonceHeader, nonce)
+	req.Header.Set(ipcClientAuthHeader, hex.EncodeToString(reqMAC))
 
 	hc := &http.Client{
 		Transport: tr,
@@ -804,6 +948,22 @@ func (c *IPCClient) doJSON(ctx context.Context, method, path string, in, out any
 	}
 	if len(rawResp) > maxIPCResponseBodyBytes {
 		return errors.New("hostd: IPC response exceeded maximum allowed size")
+	}
+
+	// Verify server HMAC-SHA256 in constant time BEFORE inspecting status or
+	// parsing/trusting any response body so a rogue local TCP listener can never
+	// spoof IPC responses.
+	srvAuthVals := resp.Header.Values(ipcServerAuthHeader)
+	if len(srvAuthVals) != 1 || len(srvAuthVals[0]) != sha256.Size*2 {
+		return fmt.Errorf("%w: missing or malformed server authentication header", ErrIPCUnauthorized)
+	}
+	gotSrvMAC, decErr := hex.DecodeString(srvAuthVals[0])
+	if decErr != nil || len(gotSrvMAC) != sha256.Size {
+		return fmt.Errorf("%w: invalid server authentication header", ErrIPCUnauthorized)
+	}
+	wantSrvMAC := computeIPCResponseMAC(tokBytes, resp.StatusCode, nonce, rawResp)
+	if !hmac.Equal(gotSrvMAC, wantSrvMAC) {
+		return fmt.Errorf("%w: server authentication mismatch", ErrIPCUnauthorized)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

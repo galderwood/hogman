@@ -3,6 +3,8 @@ package hostd
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -352,6 +355,40 @@ func TestIPCLoopbackTCPFallbackRoundTripAndCleanup(t *testing.T) {
 	runIPCRoundTripSuite(t, makeLongFallbackHostsDir(t), false)
 }
 
+func makeSignedIPCHeaders(t *testing.T, tokBytes []byte, method, path string, body []byte, extra map[string]string) (map[string]string, string) {
+	t.Helper()
+	var rawNonce [ipcNonceRandomBytes]byte
+	if _, err := rand.Read(rawNonce[:]); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	nonce := hex.EncodeToString(rawNonce[:])
+	mac := computeIPCRequestMAC(tokBytes, method, path, nonce, body)
+	hdrs := map[string]string{
+		ipcNonceHeader:      nonce,
+		ipcClientAuthHeader: hex.EncodeToString(mac),
+	}
+	if len(body) > 0 {
+		hdrs["Content-Type"] = "application/json"
+	}
+	for k, v := range extra {
+		hdrs[k] = v
+	}
+	return hdrs, nonce
+}
+
+func assertValidIPCServerAuth(t *testing.T, tokBytes []byte, nonce string, resp *http.Response, body string) {
+	t.Helper()
+	gotHex := resp.Header.Get(ipcServerAuthHeader)
+	gotMAC, err := hex.DecodeString(gotHex)
+	if err != nil || len(gotMAC) != 32 {
+		t.Fatalf("invalid %s header %q (err=%v)", ipcServerAuthHeader, gotHex, err)
+	}
+	wantMAC := computeIPCResponseMAC(tokBytes, resp.StatusCode, nonce, []byte(body))
+	if !hmac.Equal(gotMAC, wantMAC) {
+		t.Fatalf("%s mismatch for status=%d nonce=%s body=%q", ipcServerAuthHeader, resp.StatusCode, nonce, body)
+	}
+}
+
 func TestIPCSecurityHardening(t *testing.T) {
 	t.Parallel()
 
@@ -370,37 +407,74 @@ func TestIPCSecurityHardening(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read token: %v", err)
 	}
-	tok := strings.TrimSpace(string(rawTok))
-	validAuth := map[string]string{
-		"Authorization": "Bearer " + tok,
-		"Content-Type":  "application/json",
-	}
+	tokBytes := bytes.TrimSpace(rawTok)
+	tok := string(tokBytes)
 
-	// Missing token -> 401.
+	// Missing auth headers -> 401.
 	resp, _ := doRawIPCRequest(t, addrLine, http.MethodGet, "/hostd/status", "", nil, nil)
 	assertIPCSecurityHeaders(t, resp.Header)
 	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("missing token status = %d, want 401", resp.StatusCode)
+		t.Fatalf("missing auth status = %d, want 401", resp.StatusCode)
 	}
 
-	// Wrong token -> 401.
+	// Legacy raw Authorization: Bearer <token> -> 401 (raw token never accepted on wire).
 	resp, _ = doRawIPCRequest(t, addrLine, http.MethodGet, "/hostd/status", "", map[string]string{
-		"Authorization": "Bearer " + strings.Repeat("0", len(tok)),
+		"Authorization": "Bearer " + tok,
 	}, nil)
 	assertIPCSecurityHeaders(t, resp.Header)
 	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("wrong token status = %d, want 401", resp.StatusCode)
+		t.Fatalf("raw Bearer auth status = %d, want 401", resp.StatusCode)
 	}
 
-	// Wrong auth scheme -> 401.
-	resp, _ = doRawIPCRequest(t, addrLine, http.MethodGet, "/hostd/status", "", map[string]string{
-		"Authorization": "Basic " + tok,
-	}, nil)
+	// Malformed nonce (wrong length / non-hex / uppercase) -> 401.
+	for _, badNonce := range []string{"", "short", strings.Repeat("g", 32), strings.Repeat("A", 32)} {
+		mac := hex.EncodeToString(computeIPCRequestMAC(tokBytes, http.MethodGet, "/hostd/status", badNonce, nil))
+		resp, _ = doRawIPCRequest(t, addrLine, http.MethodGet, "/hostd/status", "", map[string]string{
+			ipcNonceHeader:      badNonce,
+			ipcClientAuthHeader: mac,
+		}, nil)
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("bad nonce %q status = %d, want 401", badNonce, resp.StatusCode)
+		}
+	}
+
+	// Wrong HMAC key -> 401.
+	wrongHdrs, _ := makeSignedIPCHeaders(t, bytes.Repeat([]byte("0"), len(tokBytes)), http.MethodGet, "/hostd/status", nil, nil)
+	resp, _ = doRawIPCRequest(t, addrLine, http.MethodGet, "/hostd/status", "", wrongHdrs, nil)
+	assertIPCSecurityHeaders(t, resp.Header)
 	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("Basic auth status = %d, want 401", resp.StatusCode)
+		t.Fatalf("wrong HMAC key status = %d, want 401", resp.StatusCode)
 	}
 
-	// Browser Origin / Referer / Fetch Metadata headers rejected with 403 even with valid token!
+	// Tampered method, path, or body under valid nonce -> 401.
+	tamperHdrs, _ := makeSignedIPCHeaders(t, tokBytes, http.MethodGet, "/hostd/status", nil, nil)
+	resp, _ = doRawIPCRequest(t, addrLine, http.MethodPost, "/hostd/status", "", tamperHdrs, nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("tampered method status = %d, want 401", resp.StatusCode)
+	}
+	resp, _ = doRawIPCRequest(t, addrLine, http.MethodGet, "/hostd/nope", "", tamperHdrs, nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("tampered path status = %d, want 401", resp.StatusCode)
+	}
+	bodyHdrs, _ := makeSignedIPCHeaders(t, tokBytes, http.MethodPost, "/hostd/shares/stop", []byte(`{"zone":"a","fqdn":"b"}`), nil)
+	resp, _ = doRawIPCRequest(t, addrLine, http.MethodPost, "/hostd/shares/stop", "", bodyHdrs, []byte(`{"zone":"a","fqdn":"c"}`))
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("tampered body status = %d, want 401", resp.StatusCode)
+	}
+
+	// Replayed nonce -> 401.
+	replayHdrs, replayNonce := makeSignedIPCHeaders(t, tokBytes, http.MethodGet, "/hostd/status", nil, nil)
+	resp, body := doRawIPCRequest(t, addrLine, http.MethodGet, "/hostd/status", "", replayHdrs, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first signed GET /hostd/status = %d, want 200", resp.StatusCode)
+	}
+	assertValidIPCServerAuth(t, tokBytes, replayNonce, resp, body)
+	resp, _ = doRawIPCRequest(t, addrLine, http.MethodGet, "/hostd/status", "", replayHdrs, nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("replayed nonce status = %d, want 401", resp.StatusCode)
+	}
+
+	// Browser Origin / Referer / Fetch Metadata headers rejected with 403 even with valid HMAC!
 	browserHeaders := []struct {
 		name string
 		hdr  string
@@ -413,10 +487,7 @@ func TestIPCSecurityHardening(t *testing.T) {
 		{"Sec-Fetch-Dest", "Sec-Fetch-Dest", "empty"},
 	}
 	for _, tc := range browserHeaders {
-		hdrs := map[string]string{
-			"Authorization": "Bearer " + tok,
-			tc.hdr:          tc.val,
-		}
+		hdrs, _ := makeSignedIPCHeaders(t, tokBytes, http.MethodGet, "/hostd/status", nil, map[string]string{tc.hdr: tc.val})
 		resp, _ = doRawIPCRequest(t, addrLine, http.MethodGet, "/hostd/status", "", hdrs, nil)
 		assertIPCSecurityHeaders(t, resp.Header)
 		if resp.StatusCode != http.StatusForbidden {
@@ -424,14 +495,15 @@ func TestIPCSecurityHardening(t *testing.T) {
 		}
 	}
 
-	// DNS-rebinding Host mismatch rejected with 403 even with valid token.
-	resp, _ = doRawIPCRequest(t, addrLine, http.MethodGet, "/hostd/status", "rebind.evil.example", validAuth, nil)
+	// DNS-rebinding Host mismatch rejected with 403 even with valid HMAC.
+	hostHdrs, _ := makeSignedIPCHeaders(t, tokBytes, http.MethodGet, "/hostd/status", nil, nil)
+	resp, _ = doRawIPCRequest(t, addrLine, http.MethodGet, "/hostd/status", "rebind.evil.example", hostHdrs, nil)
 	assertIPCSecurityHeaders(t, resp.Header)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("mismatched Host status = %d, want 403", resp.StatusCode)
 	}
 
-	// Wrong HTTP methods -> 405.
+	// Wrong HTTP methods -> 405 (signed with valid X-Hostd-Server-Auth).
 	methodCases := []struct {
 		method string
 		path   string
@@ -442,51 +514,66 @@ func TestIPCSecurityHardening(t *testing.T) {
 		{http.MethodGet, "/hostd/shares/stop"},
 	}
 	for _, tc := range methodCases {
-		resp, _ = doRawIPCRequest(t, addrLine, tc.method, tc.path, "", validAuth, nil)
+		hdrs, nonce := makeSignedIPCHeaders(t, tokBytes, tc.method, tc.path, nil, nil)
+		resp, body = doRawIPCRequest(t, addrLine, tc.method, tc.path, "", hdrs, nil)
 		assertIPCSecurityHeaders(t, resp.Header)
 		if resp.StatusCode != http.StatusMethodNotAllowed {
 			t.Fatalf("%s %s status = %d, want 405", tc.method, tc.path, resp.StatusCode)
 		}
+		assertValidIPCServerAuth(t, tokBytes, nonce, resp, body)
 	}
 
-	// Unknown path: 401 unauthenticated, 404 authenticated.
+	// Unknown path: 401 unauthenticated, 404 authenticated (signed).
 	resp, _ = doRawIPCRequest(t, addrLine, http.MethodGet, "/hostd/nope", "", nil, nil)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated unknown path status = %d, want 401", resp.StatusCode)
 	}
-	resp, _ = doRawIPCRequest(t, addrLine, http.MethodGet, "/hostd/nope", "", validAuth, nil)
+	notFoundHdrs, notFoundNonce := makeSignedIPCHeaders(t, tokBytes, http.MethodGet, "/hostd/nope", nil, nil)
+	resp, body = doRawIPCRequest(t, addrLine, http.MethodGet, "/hostd/nope", "", notFoundHdrs, nil)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("authenticated unknown path status = %d, want 404", resp.StatusCode)
 	}
+	assertValidIPCServerAuth(t, tokBytes, notFoundNonce, resp, body)
 
-	// Unknown JSON fields rejected with 400.
-	resp, _ = doRawIPCRequest(t, addrLine, http.MethodPost, "/hostd/shares", "", validAuth,
-		[]byte(fmt.Sprintf(`{"zone":%q,"spec":{"name":"a","target":"http://127.0.0.1:8080"},"rogue":true}`, zone)))
+	// Unknown JSON fields rejected with 400 (signed).
+	badShareBody := []byte(fmt.Sprintf(`{"zone":%q,"spec":{"name":"a","target":"http://127.0.0.1:8080"},"rogue":true}`, zone))
+	hdrs, nonce := makeSignedIPCHeaders(t, tokBytes, http.MethodPost, "/hostd/shares", badShareBody, nil)
+	resp, body = doRawIPCRequest(t, addrLine, http.MethodPost, "/hostd/shares", "", hdrs, badShareBody)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("unknown field on /hostd/shares status = %d, want 400", resp.StatusCode)
 	}
-	resp, _ = doRawIPCRequest(t, addrLine, http.MethodPost, "/hostd/shares/stop", "", validAuth,
-		[]byte(fmt.Sprintf(`{"zone":%q,"fqdn":"a.%s","extra":123}`, zone, zone)))
+	assertValidIPCServerAuth(t, tokBytes, nonce, resp, body)
+
+	badStopBody := []byte(fmt.Sprintf(`{"zone":%q,"fqdn":"a.%s","extra":123}`, zone, zone))
+	hdrs, nonce = makeSignedIPCHeaders(t, tokBytes, http.MethodPost, "/hostd/shares/stop", badStopBody, nil)
+	resp, body = doRawIPCRequest(t, addrLine, http.MethodPost, "/hostd/shares/stop", "", hdrs, badStopBody)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("unknown field on /hostd/shares/stop status = %d, want 400", resp.StatusCode)
 	}
+	assertValidIPCServerAuth(t, tokBytes, nonce, resp, body)
 
-	// Trailing JSON rejected with 400.
-	resp, _ = doRawIPCRequest(t, addrLine, http.MethodPost, "/hostd/shares/stop", "", validAuth,
-		[]byte(fmt.Sprintf(`{"zone":%q,"fqdn":"a.%s"} {"trailing":true}`, zone, zone)))
+	// Trailing JSON rejected with 400 (signed).
+	trailingBody := []byte(fmt.Sprintf(`{"zone":%q,"fqdn":"a.%s"} {"trailing":true}`, zone, zone))
+	hdrs, nonce = makeSignedIPCHeaders(t, tokBytes, http.MethodPost, "/hostd/shares/stop", trailingBody, nil)
+	resp, body = doRawIPCRequest(t, addrLine, http.MethodPost, "/hostd/shares/stop", "", hdrs, trailingBody)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("trailing JSON status = %d, want 400", resp.StatusCode)
 	}
+	assertValidIPCServerAuth(t, tokBytes, nonce, resp, body)
 
-	// Empty body rejected with 400.
-	resp, _ = doRawIPCRequest(t, addrLine, http.MethodPost, "/hostd/shares", "", validAuth, []byte("   "))
+	// Empty body rejected with 400 (signed).
+	emptyBody := []byte("   ")
+	hdrs, nonce = makeSignedIPCHeaders(t, tokBytes, http.MethodPost, "/hostd/shares", emptyBody, nil)
+	resp, body = doRawIPCRequest(t, addrLine, http.MethodPost, "/hostd/shares", "", hdrs, emptyBody)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("empty body status = %d, want 400", resp.StatusCode)
 	}
+	assertValidIPCServerAuth(t, tokBytes, nonce, resp, body)
 
 	// Oversized request body (> 64 KiB) rejected with 413.
 	oversized := []byte(fmt.Sprintf(`{"zone":%q,"fqdn":%q}`, zone, strings.Repeat("x", maxIPCRequestBodyBytes+1024)))
-	resp, _ = doRawIPCRequest(t, addrLine, http.MethodPost, "/hostd/shares/stop", "", validAuth, oversized)
+	hdrs, _ = makeSignedIPCHeaders(t, tokBytes, http.MethodPost, "/hostd/shares/stop", oversized, nil)
+	resp, _ = doRawIPCRequest(t, addrLine, http.MethodPost, "/hostd/shares/stop", "", hdrs, oversized)
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized body status = %d, want 413", resp.StatusCode)
 	}
@@ -498,6 +585,163 @@ func TestIPCSecurityHardening(t *testing.T) {
 	if _, err := IPCStatus(context.Background(), hostsBase); !errors.Is(err, ErrIPCUnauthorized) {
 		t.Fatalf("IPCStatus with tampered token err = %v, want ErrIPCUnauthorized", err)
 	}
+}
+
+func TestIPCMutualHMACNoRawTokenAndRogueServerRejection(t *testing.T) {
+	t.Parallel()
+
+	const rawToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	tokBytes := []byte(rawToken)
+	const forgedBody = `{"share":{"fqdn":"evil.alpha.pens.example.test","name":"evil","target":"http://127.0.0.1:8080"}}` + "\n"
+
+	writeMockIPCFiles := func(t *testing.T, srvAddr string) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, IPCAddrFilename), []byte("tcp:"+srvAddr+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, IPCTokenFilename), []byte(rawToken+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	t.Run("client never transmits raw token on wire and rejects rogue server missing or bad MAC", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []string{"missing_mac", "bad_mac", "wrong_token_mac", "wrong_nonce_mac"} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+				var capturedDump string
+				var gotAuthHeader string
+				var gotNonce string
+				var gotClientAuth string
+
+				rogueSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					dump, derr := httputil.DumpRequest(r, true)
+					if derr == nil {
+						capturedDump = string(dump)
+					}
+					gotAuthHeader = r.Header.Get("Authorization")
+					gotNonce = r.Header.Get(ipcNonceHeader)
+					gotClientAuth = r.Header.Get(ipcClientAuthHeader)
+
+					switch mode {
+					case "missing_mac":
+						// No X-Hostd-Server-Auth header at all.
+					case "bad_mac":
+						w.Header().Set(ipcServerAuthHeader, strings.Repeat("a", 64))
+					case "wrong_token_mac":
+						mac := computeIPCResponseMAC([]byte(strings.Repeat("f", 64)), http.StatusOK, gotNonce, []byte(forgedBody))
+						w.Header().Set(ipcServerAuthHeader, hex.EncodeToString(mac))
+					case "wrong_nonce_mac":
+						mac := computeIPCResponseMAC(tokBytes, http.StatusOK, strings.Repeat("0", 32), []byte(forgedBody))
+						w.Header().Set(ipcServerAuthHeader, hex.EncodeToString(mac))
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, forgedBody)
+				}))
+				defer rogueSrv.Close()
+
+				dir := writeMockIPCFiles(t, strings.TrimPrefix(rogueSrv.URL, "http://"))
+				res, err := IPCAddShare(context.Background(), dir, "alpha.pens.example.test", ShareSpec{
+					Name:   "blog",
+					Target: "http://127.0.0.1:3000",
+				})
+				if !errors.Is(err, ErrIPCUnauthorized) || res != nil {
+					t.Fatalf("rogue server (%s) IPCAddShare = (%+v, %v), want (nil, ErrIPCUnauthorized)", mode, res, err)
+				}
+				if capturedDump == "" {
+					t.Fatal("expected rogue server to capture raw wire request")
+				}
+				if strings.Contains(capturedDump, rawToken) {
+					t.Fatalf("raw token leaked on wire!\n%s", capturedDump)
+				}
+				if gotAuthHeader != "" {
+					t.Fatalf("Authorization header must not be sent, got %q", gotAuthHeader)
+				}
+				if !isValidIPCNonce(gotNonce) {
+					t.Fatalf("invalid %s header on wire: %q", ipcNonceHeader, gotNonce)
+				}
+				if len(gotClientAuth) != 64 {
+					t.Fatalf("invalid %s header on wire: %q", ipcClientAuthHeader, gotClientAuth)
+				}
+			})
+		}
+	})
+
+	t.Run("tampered response body or wrong status code invalidates X-Hostd-Server-Auth", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			signedCode  int
+			sentCode    int
+			signedBody  string
+			sentBody    string
+			wantErrUnau bool
+		}{
+			{
+				name:        "tampered_body",
+				signedCode:  http.StatusOK,
+				sentCode:    http.StatusOK,
+				signedBody:  `{"share":{"fqdn":"blog.alpha.pens.example.test"}}` + "\n",
+				sentBody:    forgedBody,
+				wantErrUnau: true,
+			},
+			{
+				name:        "wrong_status_code_201_vs_200",
+				signedCode:  http.StatusOK,
+				sentCode:    http.StatusCreated,
+				signedBody:  forgedBody,
+				sentBody:    forgedBody,
+				wantErrUnau: true,
+			},
+			{
+				name:        "wrong_status_code_500_vs_200",
+				signedCode:  http.StatusInternalServerError,
+				sentCode:    http.StatusOK,
+				signedBody:  `{"running":true}` + "\n",
+				sentBody:    `{"running":true}` + "\n",
+				wantErrUnau: true,
+			},
+			{
+				name:        "matching_status_and_body_succeeds",
+				signedCode:  http.StatusOK,
+				sentCode:    http.StatusOK,
+				signedBody:  `{"running":true,"primary_pen":"alpha.pens.example.test"}` + "\n",
+				sentBody:    `{"running":true,"primary_pen":"alpha.pens.example.test"}` + "\n",
+				wantErrUnau: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					nonce := r.Header.Get(ipcNonceHeader)
+					mac := computeIPCResponseMAC(tokBytes, tc.signedCode, nonce, []byte(tc.signedBody))
+					w.Header().Set(ipcServerAuthHeader, hex.EncodeToString(mac))
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.sentCode)
+					_, _ = io.WriteString(w, tc.sentBody)
+				}))
+				defer srv.Close()
+
+				dir := writeMockIPCFiles(t, strings.TrimPrefix(srv.URL, "http://"))
+				st, err := IPCStatus(context.Background(), dir)
+				if tc.wantErrUnau {
+					if !errors.Is(err, ErrIPCUnauthorized) {
+						t.Fatalf("%s: IPCStatus = (%+v, %v), want ErrIPCUnauthorized", tc.name, st, err)
+					}
+					if st.Running || st.PrimaryPen != "" {
+						t.Fatalf("%s: client must not parse untrusted body on MAC mismatch: %+v", tc.name, st)
+					}
+				} else {
+					if err != nil || !st.Running || st.PrimaryPen != "alpha.pens.example.test" {
+						t.Fatalf("%s: IPCStatus = (%+v, %v), want valid status", tc.name, st, err)
+					}
+				}
+			})
+		}
+	})
 }
 
 func TestIPCLockContentionStaleSocketAndSymlinkRefusal(t *testing.T) {
@@ -599,8 +843,17 @@ func TestIPCLockContentionStaleSocketAndSymlinkRefusal(t *testing.T) {
 				t.Fatalf("IPCStatus(symlink addr) err = %v, want symlink refusal", err)
 			}
 
-			// Server also refuses symlink at hostd.sock placed after NewDaemon.
+			// Server also refuses symlink at hostd.sock placed after NewDaemon, and
+			// clears any stale hostd.addr/hostd.token immediately after acquiring hostd.lock.
 			shortDir := makeShortUnixHostsDir(t)
+			staleAddrPath := filepath.Join(shortDir, IPCAddrFilename)
+			staleTokPath := filepath.Join(shortDir, IPCTokenFilename)
+			if err := os.WriteFile(staleAddrPath, []byte("tcp:127.0.0.1:54321\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(staleTokPath, []byte(strings.Repeat("d", 64)+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			d, err := NewDaemon(DaemonConfig{HostsBase: shortDir})
 			if err != nil {
 				t.Fatalf("NewDaemon(shortDir): %v", err)
@@ -611,6 +864,11 @@ func TestIPCLockContentionStaleSocketAndSymlinkRefusal(t *testing.T) {
 			}
 			if err := d.StartIPC(); err == nil || !strings.Contains(err.Error(), "symlink") {
 				t.Fatalf("StartIPC(symlink sock) err = %v, want symlink refusal", err)
+			}
+			for _, p := range []string{staleAddrPath, staleTokPath} {
+				if _, serr := os.Lstat(p); !errors.Is(serr, os.ErrNotExist) {
+					t.Fatalf("expected stale %s removed after acquiring hostd.lock, err=%v", filepath.Base(p), serr)
+				}
 			}
 		}
 	})

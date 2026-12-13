@@ -12,8 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/hostd"
+	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
 
@@ -112,7 +114,7 @@ func TestShareCLIHostdIPC(t *testing.T) {
 			SiteSAS:       "482-915",
 		}
 
-		makeRunner := func(verbose bool, attestFn func(context.Context, string, string, string, string, string) (bool, error)) (*shareRunner, *bytes.Buffer) {
+		makeRunner := func(verbose bool, attestFn func(context.Context, string, string, string, string, string, bool, string) (bool, error)) (*shareRunner, *bytes.Buffer) {
 			var outBuf bytes.Buffer
 			r := defaultShareRunner(&ui.UI{Out: &outBuf, Err: &outBuf})
 			r.hostsBase = func() string { return t.TempDir() }
@@ -131,10 +133,10 @@ func TestShareCLIHostdIPC(t *testing.T) {
 
 		// 1. Co-located personal signing agent auto-attests -> zero verification code prompt.
 		var attestCalls int
-		rLocal, outLocal := makeRunner(false, func(_ context.Context, _, z, fqdn, pub, label string) (bool, error) {
+		rLocal, outLocal := makeRunner(false, func(_ context.Context, _, z, fqdn, pub, label string, private bool, reqName string) (bool, error) {
 			attestCalls++
-			if z != zone || fqdn != "app."+zone || pub != nodeHex || label != "app" {
-				t.Errorf("unexpected localSiteAttest(%q, %q, %q, %q)", z, fqdn, pub, label)
+			if z != zone || fqdn != "app."+zone || pub != nodeHex || label != "app" || private || reqName != "app" {
+				t.Errorf("unexpected localSiteAttest(%q, %q, %q, %q, %v, %q)", z, fqdn, pub, label, private, reqName)
 			}
 			return true, nil
 		})
@@ -150,7 +152,7 @@ func TestShareCLIHostdIPC(t *testing.T) {
 
 		// 2. Remote server (no co-located signing agent): shows single Verification code + dashboard hint,
 		//    and omits Machine key / approve-site unless --verbose.
-		rRemote, outRemote := makeRunner(false, func(context.Context, string, string, string, string, string) (bool, error) {
+		rRemote, outRemote := makeRunner(false, func(context.Context, string, string, string, string, string, bool, string) (bool, error) {
 			return false, nil
 		})
 		if err := rRemote.start(context.Background(), "app", "8080", options{}); err != nil {
@@ -165,7 +167,7 @@ func TestShareCLIHostdIPC(t *testing.T) {
 		}
 
 		// 3. Remote server under --verbose prints Machine key and approve-site CLI command.
-		rVerbose, outVerbose := makeRunner(true, func(context.Context, string, string, string, string, string) (bool, error) {
+		rVerbose, outVerbose := makeRunner(true, func(context.Context, string, string, string, string, string, bool, string) (bool, error) {
 			return false, nil
 		})
 		if err := rVerbose.start(context.Background(), "app", "8080", options{}); err != nil {
@@ -557,6 +559,185 @@ func TestShareStopViaIPCAndOfflineForce(t *testing.T) {
 		}
 		if err := r.stop(context.Background(), "blog", options{}); err == nil || !strings.Contains(err.Error(), "boom") {
 			t.Fatalf("unexpected err = %v", err)
+		}
+	})
+}
+
+func TestShareCLIAutoAttestHardeningI123(t *testing.T) {
+	t.Parallel()
+	const zone = "alpha.pens.example.com"
+	nodeHex := strings.Repeat("ef", 32)
+
+	t.Run("rejects malicious control-supplied FQDNs before calling localSiteAttest", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name        string
+			reqName     string
+			privateName bool
+			returned    string
+		}{
+			{
+				name:        "dotted_private_label",
+				privateName: true,
+				returned:    "app.alice." + zone,
+			},
+			{
+				name:        "punycode_private_label",
+				privateName: true,
+				returned:    "xn--foo." + zone,
+			},
+			{
+				name:        "punycode_12char_private_label",
+				privateName: true,
+				returned:    "xn--abcdefgh." + zone,
+			},
+			{
+				name:        "short_private_label",
+				privateName: true,
+				returned:    "bank." + zone,
+			},
+			{
+				name:        "digit_leading_private_label",
+				privateName: true,
+				returned:    "1abcdefghijk." + zone,
+			},
+			{
+				name:        "mismatched_named_fqdn",
+				reqName:     "blog",
+				privateName: false,
+				returned:    "evil." + zone,
+			},
+			{
+				name:        "mismatched_named_member_scoped_fqdn",
+				reqName:     "blog",
+				privateName: false,
+				returned:    "blog.alice." + zone,
+			},
+			{
+				name:        "punycode_named_fqdn",
+				reqName:     "xn--foo",
+				privateName: false,
+				returned:    "xn--foo." + zone,
+			},
+			{
+				name:        "wildcard_fqdn",
+				privateName: true,
+				returned:    "*." + zone,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var attestCalls int
+				r := defaultShareRunner(&ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}})
+				r.hostsBase = func() string { return t.TempDir() }
+				r.configBase = func() string { return t.TempDir() }
+				r.ipcStatus = func(context.Context, string) (hostd.DaemonStatus, error) {
+					return hostd.DaemonStatus{
+						Running: true,
+						Pens:    []hostd.PenSummary{{Zone: zone, Running: true, PenLocked: true}},
+					}, nil
+				}
+				r.ipcAddShare = func(_ context.Context, _ string, _ string, spec hostd.ShareSpec) (*hostd.ShareAddResult, error) {
+					spec.FQDN = tc.returned
+					spec.Name = strings.TrimSuffix(tc.returned, "."+zone)
+					return &hostd.ShareAddResult{
+						Share: spec,
+						PendingSiteApproval: &hostd.PendingSiteApproval{
+							FQDN:          tc.returned,
+							NodePubKeyHex: nodeHex,
+							SiteSAS:       "123-456",
+						},
+					}, nil
+				}
+				r.localSiteAttest = func(context.Context, string, string, string, string, string, bool, string) (bool, error) {
+					attestCalls++
+					return true, nil
+				}
+
+				err := r.start(context.Background(), tc.reqName, "8080", options{privateName: tc.privateName})
+				if err == nil {
+					t.Fatalf("%s: expected error refusing malicious FQDN %q", tc.name, tc.returned)
+				}
+				if attestCalls != 0 {
+					t.Fatalf("%s: localSiteAttest called %d times, want 0", tc.name, attestCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("valid named and 12-char private shares send hardened PenLockSiteAttestReq flags", func(t *testing.T) {
+		t.Parallel()
+		configBase := t.TempDir()
+		penDir := filepath.Join(configBase, zone)
+		if err := os.MkdirAll(penDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&state.AgentConfig{
+			Zone:        zone,
+			LoginServer: "https://control.example.com",
+			DNSServer:   "100.64.0.1",
+			Hostname:    "laptop",
+		}).Save(penDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(penDir, agent.PenLockIPCAddrFilename), []byte("unix:/tmp/test.sock\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Named share -> OwnerOverride=&false, EnsureServerDevice=true, RefuseRebind=true, RefuseAnyExisting=false.
+		var gotNamed agent.PenLockSiteAttestReq
+		attempted, err := localSiteAttestWithRPC(context.Background(), configBase, zone, "blog."+zone, nodeHex, "blog", false, "blog",
+			func(_ context.Context, _ string, _ *state.AgentConfig, method, path string, in, _ any) error {
+				if method != "POST" || path != "/pen-lock/site-attest" {
+					t.Fatalf("unexpected RPC call: %s %s", method, path)
+				}
+				gotNamed = in.(agent.PenLockSiteAttestReq)
+				return nil
+			})
+		if err != nil || !attempted {
+			t.Fatalf("named localSiteAttestWithRPC = (%v, %v), want (true, nil)", attempted, err)
+		}
+		if gotNamed.OwnerOverride == nil || *gotNamed.OwnerOverride {
+			t.Fatalf("named OwnerOverride = %v, want explicit &false", gotNamed.OwnerOverride)
+		}
+		if !gotNamed.EnsureServerDevice || !gotNamed.RefuseRebind || gotNamed.RefuseAnyExisting {
+			t.Fatalf("named flags = EnsureServerDevice:%v RefuseRebind:%v RefuseAnyExisting:%v, want true/true/false",
+				gotNamed.EnsureServerDevice, gotNamed.RefuseRebind, gotNamed.RefuseAnyExisting)
+		}
+
+		// 2. Valid 12-char private share -> OwnerOverride=&false, EnsureServerDevice=true, RefuseRebind=false, RefuseAnyExisting=true.
+		var gotPriv agent.PenLockSiteAttestReq
+		const privLabel = "k7p3m9x2q4v8"
+		attempted, err = localSiteAttestWithRPC(context.Background(), configBase, zone, privLabel+"."+zone, nodeHex, privLabel, true, "",
+			func(_ context.Context, _ string, _ *state.AgentConfig, method, path string, in, _ any) error {
+				if method != "POST" || path != "/pen-lock/site-attest" {
+					t.Fatalf("unexpected RPC call: %s %s", method, path)
+				}
+				gotPriv = in.(agent.PenLockSiteAttestReq)
+				return nil
+			})
+		if err != nil || !attempted {
+			t.Fatalf("private localSiteAttestWithRPC = (%v, %v), want (true, nil)", attempted, err)
+		}
+		if gotPriv.OwnerOverride == nil || *gotPriv.OwnerOverride {
+			t.Fatalf("private OwnerOverride = %v, want explicit &false", gotPriv.OwnerOverride)
+		}
+		if !gotPriv.EnsureServerDevice || gotPriv.RefuseRebind || !gotPriv.RefuseAnyExisting {
+			t.Fatalf("private flags = EnsureServerDevice:%v RefuseRebind:%v RefuseAnyExisting:%v, want true/false/true",
+				gotPriv.EnsureServerDevice, gotPriv.RefuseRebind, gotPriv.RefuseAnyExisting)
+		}
+
+		// 3. Direct call to localSiteAttestWithRPC with bad private label never invokes RPC.
+		rpcCalled := false
+		attempted, err = localSiteAttestWithRPC(context.Background(), configBase, zone, "app.alice."+zone, nodeHex, "app.alice", true, "",
+			func(context.Context, string, *state.AgentConfig, string, string, any, any) error {
+				rpcCalled = true
+				return nil
+			})
+		if err == nil || attempted || rpcCalled {
+			t.Fatalf("invalid private label in localSiteAttestWithRPC: attempted=%v rpcCalled=%v err=%v", attempted, rpcCalled, err)
 		}
 	})
 }

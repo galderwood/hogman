@@ -1478,3 +1478,63 @@ func TestOwnInternalPortsIncludesHostdIPCAddr(t *testing.T) {
 		}
 	})
 }
+
+func TestServerProtectsLegacyHogmanSharesDirectory(t *testing.T) {
+	t.Parallel()
+	backend := &fakeBackend{
+		status: hostd.DaemonStatus{
+			PrimaryPen: "alpha.pen.example.test",
+			Pens: []hostd.PenSummary{{
+				Zone:      "alpha.pen.example.test",
+				Primary:   true,
+				PenLocked: true,
+			}},
+		},
+	}
+	srv, homeDir, _ := newLocalTestServer(t, backend, nil, nil)
+	bearer, csrf := exchangeLocalSession(t, srv)
+
+	wantLegacy := filepath.Join(homeDir, "hogman-shares")
+	foundProtected := false
+	for _, d := range srv.protectedDirs() {
+		if filepath.Clean(d) == filepath.Clean(wantLegacy) {
+			foundProtected = true
+			break
+		}
+	}
+	if !foundProtected {
+		t.Fatalf("protectedDirs() = %v, want legacy %q included", srv.protectedDirs(), wantLegacy)
+	}
+
+	// GET /api/folders must hide legacy hogman-shares.
+	listReq := httptest.NewRequest(http.MethodGet, "/api/folders", nil)
+	listReq.Host = srv.Addr()
+	listReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	listReq.Header.Set("Authorization", "Bearer "+bearer)
+	listReq.Header.Set("X-Hogman-CSRF", csrf)
+	listRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/folders = %d (%s), want 200", listRec.Code, listRec.Body.String())
+	}
+	if strings.Contains(listRec.Body.String(), "hogman-shares") {
+		t.Fatalf("GET /api/folders leaked legacy hogman-shares: %s", listRec.Body.String())
+	}
+
+	// POST /api/shares targeting legacy hogman-shares must return 403 Forbidden.
+	shareReq := httptest.NewRequest(http.MethodPost, "/api/shares", strings.NewReader(fmt.Sprintf(`{"zone":"alpha.pen.example.test","name":"legacy","target":%q}`, wantLegacy)))
+	shareReq.Host = srv.Addr()
+	shareReq.Header.Set("Content-Type", "application/json")
+	shareReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	shareReq.Header.Set("Origin", "http://"+srv.Addr())
+	shareReq.Header.Set("Authorization", "Bearer "+bearer)
+	shareReq.Header.Set("X-Hogman-CSRF", csrf)
+	shareRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(shareRec, shareReq)
+	if shareRec.Code != http.StatusForbidden {
+		t.Fatalf("POST /api/shares targeting hogman-shares = %d (%s), want 403", shareRec.Code, shareRec.Body.String())
+	}
+	if len(backend.addedShares) != 0 {
+		t.Fatalf("AddShare must not be invoked for legacy hogman-shares; got %+v", backend.addedShares)
+	}
+}

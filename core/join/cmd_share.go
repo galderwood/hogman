@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -80,7 +81,7 @@ type shareRunner struct {
 	ipcStopShare     func(ctx context.Context, hostsBase, zone, fqdn string) error
 	openSealedDaemon func(stateDir string, logger *slog.Logger) (sealedShareDaemon, error)
 	waitSignal       func(ctx context.Context) error
-	localSiteAttest  func(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string) (attempted bool, err error)
+	localSiteAttest  func(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string, private bool, requestedName string) (attempted bool, err error)
 	localSiteUnshare func(ctx context.Context, configBase, zone, fqdn string)
 }
 
@@ -121,9 +122,69 @@ func (r *shareRunner) resolveSealedLogger() *slog.Logger {
 	return quietDaemonLogger(r.ui.Err)
 }
 
-func defaultLocalSiteAttest(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string) (bool, error) {
+var privateLabelRE = regexp.MustCompile(`^[a-z][a-z0-9]{11}$`)
+
+func validateAutoAttestShareFQDN(fqdn, zone string, private bool, requestedName string) error {
+	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(zone)), ".")
+	normFQDN := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), ".")
+	if normZone == "" || normFQDN == "" {
+		return errors.New("site fqdn and zone are required")
+	}
+	if err := penlock.ValidateSiteFQDNForOwner(normFQDN, normZone); err != nil {
+		return err
+	}
+	suffix := "." + normZone
+	if !strings.HasSuffix(normFQDN, suffix) || len(normFQDN) <= len(suffix) {
+		return fmt.Errorf("site fqdn %q is not under zone %q", normFQDN, normZone)
+	}
+	label := strings.TrimSuffix(normFQDN, suffix)
+	for _, part := range strings.Split(label, ".") {
+		if strings.HasPrefix(part, "xn--") {
+			return fmt.Errorf("punycode (xn--) label in %q is not allowed for automatic approval", normFQDN)
+		}
+	}
+	if private {
+		if !privateLabelRE.MatchString(label) {
+			return fmt.Errorf("private share fqdn %q must use a single 12-character random label", normFQDN)
+		}
+		return nil
+	}
+	wantName := strings.ToLower(strings.TrimSpace(requestedName))
+	if wantName == "" || !strings.EqualFold(normFQDN, wantName+suffix) {
+		return fmt.Errorf("share fqdn %q does not match requested name %q", normFQDN, wantName+suffix)
+	}
+	return nil
+}
+
+func buildLocalSiteAttestReq(zone, fqdn, nodePubHex, deviceLabel string, private bool, requestedName string) (agent.PenLockSiteAttestReq, error) {
+	if err := validateAutoAttestShareFQDN(fqdn, zone, private, requestedName); err != nil {
+		return agent.PenLockSiteAttestReq{}, err
+	}
+	ownerOverride := false
+	return agent.PenLockSiteAttestReq{
+		FQDN:               strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), "."),
+		NodePubKeyHex:      strings.TrimSpace(nodePubHex),
+		OwnerOverride:      &ownerOverride,
+		DeviceLabel:        strings.TrimSpace(deviceLabel),
+		EnsureServerDevice: true,
+		RefuseRebind:       !private,
+		RefuseAnyExisting:  private,
+	}, nil
+}
+
+type penLockRPCCaller func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error
+
+func defaultLocalSiteAttest(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string, private bool, requestedName string) (bool, error) {
+	return localSiteAttestWithRPC(ctx, configBase, zone, fqdn, nodePubHex, deviceLabel, private, requestedName, agent.CallPenLockRPC)
+}
+
+func localSiteAttestWithRPC(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string, private bool, requestedName string, rpcFn penLockRPCCaller) (bool, error) {
 	if strings.TrimSpace(configBase) == "" || strings.TrimSpace(zone) == "" || strings.TrimSpace(fqdn) == "" || strings.TrimSpace(nodePubHex) == "" {
 		return false, nil
+	}
+	req, err := buildLocalSiteAttestReq(zone, fqdn, nodePubHex, deviceLabel, private, requestedName)
+	if err != nil {
+		return false, err
 	}
 	penDir := filepath.Join(configBase, zone)
 	if _, err := os.Stat(filepath.Join(penDir, agent.PenLockIPCAddrFilename)); err != nil {
@@ -135,14 +196,8 @@ func defaultLocalSiteAttest(ctx context.Context, configBase, zone, fqdn, nodePub
 	}
 	attestCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	req := agent.PenLockSiteAttestReq{
-		FQDN:               fqdn,
-		NodePubKeyHex:      nodePubHex,
-		DeviceLabel:        strings.TrimSpace(deviceLabel),
-		EnsureServerDevice: true,
-	}
 	var resp agent.PenLockSiteAttestResp
-	if err := agent.CallPenLockRPC(attestCtx, penDir, penCfg, http.MethodPost, "/pen-lock/site-attest", req, &resp); err != nil {
+	if err := rpcFn(attestCtx, penDir, penCfg, http.MethodPost, "/pen-lock/site-attest", req, &resp); err != nil {
 		return true, err
 	}
 	return true, nil
@@ -371,12 +426,20 @@ func (r *shareRunner) start(ctx context.Context, name, what string, o options) e
 	}
 
 	pending := res.PendingSiteApproval
-	if pending != nil && r.localSiteAttest != nil {
-		attempted, aerr := r.localSiteAttest(ctx, r.configBase(), targetPen.Zone, res.Share.FQDN, pending.NodePubKeyHex, res.Share.Name)
-		if attempted && aerr == nil {
-			pending = nil
-		} else if attempted && aerr != nil && r.isVerbose() {
-			r.ui.Note("Pen Lock could not automatically approve %s (%v); approve manually below.", res.Share.FQDN, aerr)
+	if pending != nil {
+		if pending.FQDN != "" && !strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(pending.FQDN), "."), strings.TrimSuffix(strings.TrimSpace(res.Share.FQDN), ".")) {
+			return errorf("refusing automatic Pen Lock approval: pending site FQDN %q does not match share FQDN %q", pending.FQDN, res.Share.FQDN)
+		}
+		if verr := validateAutoAttestShareFQDN(res.Share.FQDN, targetPen.Zone, spec.Private, spec.Name); verr != nil {
+			return errorf("refusing automatic Pen Lock approval for unexpected share FQDN %q: %v", res.Share.FQDN, verr)
+		}
+		if r.localSiteAttest != nil {
+			attempted, aerr := r.localSiteAttest(ctx, r.configBase(), targetPen.Zone, res.Share.FQDN, pending.NodePubKeyHex, res.Share.Name, spec.Private, spec.Name)
+			if attempted && aerr == nil {
+				pending = nil
+			} else if attempted && aerr != nil && r.isVerbose() {
+				r.ui.Note("Pen Lock could not automatically approve %s (%v); approve manually below.", res.Share.FQDN, aerr)
+			}
 		}
 	}
 

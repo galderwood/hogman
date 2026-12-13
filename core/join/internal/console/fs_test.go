@@ -294,4 +294,34 @@ func TestCaseInsensitiveWithinRootAndSameFileProtectedDirs(t *testing.T) {
 			}
 		}
 	}
+
+	// Defense-in-depth: legacy hogman-shares directories are blocked even when
+	// omitted from protectedDirs (at home root or nested under custom config dirs).
+	nestedLegacy := filepath.Join(homeDir, "custom-xdg", "hogman-shares", "acme")
+	if err := os.MkdirAll(nestedLegacy, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, cand := range []string{sharesBase, "hogman-shares", "custom-xdg/hogman-shares", "custom-xdg/hogman-shares/acme"} {
+		if got, err := ValidateShareFolder(homeDir, cand, configBase, hostsBase); !errors.Is(err, ErrFolderForbidden) {
+			t.Errorf("ValidateShareFolder(%q) without sharesBase in protectedDirs = (%q, %v), want ErrFolderForbidden", cand, got, err)
+		}
+	}
+	listing, err := ListFolders(homeDir, "", configBase, hostsBase)
+	if err != nil {
+		t.Fatalf("ListFolders(home): %v", err)
+	}
+	for _, d := range listing.Dirs {
+		if d.Name == "hogman-shares" {
+			t.Fatal("ListFolders(home) leaked legacy hogman-shares directory")
+		}
+	}
+	nestedListing, err := ListFolders(homeDir, "custom-xdg", configBase, hostsBase)
+	if err != nil {
+		t.Fatalf("ListFolders(custom-xdg): %v", err)
+	}
+	for _, d := range nestedListing.Dirs {
+		if d.Name == "hogman-shares" {
+			t.Fatal("ListFolders(custom-xdg) leaked nested legacy hogman-shares directory")
+		}
+	}
 }

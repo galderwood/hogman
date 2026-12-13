@@ -801,7 +801,32 @@ func (s *Server) handleAuthExchange(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) protectedDirs() []string {
-	return []string{s.opts.ConfigBase, s.opts.HostsBase}
+	dirs := []string{s.opts.ConfigBase, s.opts.HostsBase}
+	seen := make(map[string]bool, 4)
+	for _, d := range dirs {
+		if c := strings.TrimSpace(d); c != "" {
+			seen[filepath.Clean(c)] = true
+		}
+	}
+	// Defense-in-depth: keep legacy sibling "hogman-shares" directories
+	// protected on upgraded machines so leftover standalone share state/keys
+	// can never be browsed or shared via the remote console.
+	for _, base := range []string{s.opts.ConfigBase, s.opts.HostsBase} {
+		trimmed := strings.TrimSpace(base)
+		if trimmed == "" {
+			continue
+		}
+		parent := filepath.Dir(filepath.Clean(trimmed))
+		if parent == "" || parent == "." || parent == filepath.Dir(parent) {
+			continue
+		}
+		legacyShares := filepath.Join(parent, "hogman-shares")
+		if !seen[legacyShares] {
+			seen[legacyShares] = true
+			dirs = append(dirs, legacyShares)
+		}
+	}
+	return dirs
 }
 
 func (s *Server) ownInternalPorts() (map[int]bool, error) {

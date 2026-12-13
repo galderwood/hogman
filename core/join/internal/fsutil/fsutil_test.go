@@ -117,3 +117,50 @@ func TestCopyExecutableAtomicSHA256AndShareLock(t *testing.T) {
 		}
 	}
 }
+
+func TestAcquireFileLockRefusesSymlinkAndNonRegular(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("O_NOFOLLOW symlink lock refusal is Unix-only")
+	}
+	t.Parallel()
+
+	dir := t.TempDir()
+	outsideTarget := filepath.Join(t.TempDir(), "target.lock")
+	if err := os.WriteFile(outsideTarget, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Existing symlink at hostd.lock -> refused via O_NOFOLLOW.
+	symLock := filepath.Join(dir, "hostd.lock")
+	if err := os.Symlink(outsideTarget, symLock); err != nil {
+		t.Fatal(err)
+	}
+	if unlock, err := AcquireFileLock(dir, "hostd.lock"); err == nil {
+		unlock()
+		t.Fatal("AcquireFileLock(symlink hostd.lock) succeeded, want fail-closed error")
+	}
+	_ = os.Remove(symLock)
+
+	// 2. Dangling symlink at hostd.lock -> refused via O_NOFOLLOW without creating target.
+	danglingTarget := filepath.Join(t.TempDir(), "does-not-exist.lock")
+	if err := os.Symlink(danglingTarget, symLock); err != nil {
+		t.Fatal(err)
+	}
+	if unlock, err := AcquireFileLock(dir, "hostd.lock"); err == nil {
+		unlock()
+		t.Fatal("AcquireFileLock(dangling symlink hostd.lock) succeeded, want fail-closed error")
+	}
+	if _, err := os.Lstat(danglingTarget); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dangling symlink target was unexpectedly created: err=%v", err)
+	}
+	_ = os.Remove(symLock)
+
+	// 3. Directory at hostd.lock -> refused via fstat IsRegular check.
+	if err := os.Mkdir(symLock, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if unlock, err := AcquireFileLock(dir, "hostd.lock"); err == nil {
+		unlock()
+		t.Fatal("AcquireFileLock(directory hostd.lock) succeeded, want fail-closed error")
+	}
+}

@@ -1,0 +1,1 @@
+- Fix the **Name this computer** input inside pending approval cards in the local dashboard stretching to 220px tall due to `.input-inline` flex-basis applying on the column flex axis.

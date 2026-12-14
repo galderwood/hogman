@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2026.12.14-f943754] - 2026-12-14
+
+### Changed
+- `core/join`: reorganized the `hogman` CLI into five grouped help sections (`Getting Started`, `Manage a Pen`, `Host & Share`, `This Computer`, `Security & Diagnostics`) and reached full CLI parity with the local web dashboard.
+  - Added `hogman members {list,invite,kick,demote,relink}`, `hogman devices {list,add,approve,reject,remove}`, `hogman servers {list,connect-code,inspect,folders,share,stop}`, `hogman sites {list,approve,note,remove}`, `hogman activity`, and `hogman pen {renew,delete}`.
+  - Shared multi-pen server discovery, WireGuard `:41645` host proof-of-possession, and split-plane cross-pen share/stop-share orchestration via a headless `dashboard.Client` so the CLI and web dashboard execute the exact same verification code path.
+  - Scoped `hogman lock` strictly to authority key, genesis, clock watermark, and post-180d revival operations (`status`, `init`, `remove-key`, `reset-clock-watermark`, `revive`), removed duplicated top-level aliases and moved `lock` subcommands, hid `hogman bridge` from top-level help, and updated user-facing CLI hints across `core/join`.
+
 ## [2026.12.14-554e9d8] - 2026-12-14
 
 ### Added

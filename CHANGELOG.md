@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2026.12.13-be5a59a] - 2026-12-14
+
+### Fixed
+- `core/join`: show approved shares-only servers (enrolled on a secondary pen or with `--no-console`) under Connected servers in the dashboard with a `Shares only` badge, `hogman share` hint, and working device removal, without requiring a remote console site entry.
+- `core/join`: show an animated spinner, disabled inputs, and a polite status message while submitting folder or port shares in the dashboard so HTTPS certificate issuance clearly looks in progress.
+- `core/join`: allow `hogman lock relink <handle>` to re-link active pre-Pen-Lock members who have no local Pen Lock attestations yet by falling back fail-closed to `/api/admin/members` (verifying active status, canonical UUIDv7, non-revocation, non-self identity, and H5 cross-handle UID uniqueness), binding Owner confirmation to exact `confirmed_member_uid`, merging the new `MemberDelegation` locally, and keeping `kick` and `demote` strictly local-only.
+- `core/join`: detect slow or stalled binary downloads in `hogman update` and automatically retry on a fresh TCP connection (while allowing genuinely low-bandwidth transfers to complete on the final attempt), display live transfer speed and retry notices in the download spinner, and prune stale `.hogman-update-*` staging directories older than 1 hour.
+
 ## [2026.12.13-58b991f] - 2026-12-13
 
 ### Security

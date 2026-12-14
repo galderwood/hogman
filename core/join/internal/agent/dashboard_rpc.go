@@ -165,9 +165,26 @@ type DashboardMemberDTO struct {
 	IsSelf      bool   `json:"is_self"`
 }
 
+type DashboardPenLockSummaryDTO struct {
+	Enabled          bool   `json:"enabled"`
+	TKAHead          string `json:"tka_head,omitempty"`
+	GenesisAUMHash   string `json:"genesis_aum_hash,omitempty"`
+	ActiveKeysCount  int    `json:"active_keys_count,omitempty"`
+	RevocationsCount int    `json:"revocations_count,omitempty"`
+	LastSyncedAt     string `json:"last_synced_at,omitempty"`
+}
+
+type DashboardOverviewIdentityDTO struct {
+	Pen          DashboardPenDTO            `json:"pen"`
+	Me           DashboardMeDTO             `json:"me"`
+	PenLock      DashboardPenLockSummaryDTO `json:"pen_lock"`
+	PendingCount int                        `json:"pending_count"`
+}
+
 type DashboardOverviewDTO struct {
 	Pen              DashboardPenDTO               `json:"pen"`
 	Me               DashboardMeDTO                `json:"me"`
+	PendingCount     int                           `json:"pending_count"`
 	PendingApprovals []DashboardPendingApprovalDTO `json:"pending_approvals"`
 	Machines         []DashboardMachineDTO         `json:"machines"`
 	Sites            []DashboardSiteDTO            `json:"sites"`
@@ -753,19 +770,17 @@ func isValidPrivateShareFQDN(fqdn, zone string) bool {
 	return true
 }
 
-// buildVerifiedLocalMaps extracts cryptographically verified, non-expired,
-// non-revoked DeviceAttestations and SiteAttestations from local PinState.
-func buildVerifiedLocalMaps(
+// buildVerifiedLocalDevices extracts cryptographically verified, non-expired,
+// non-revoked DeviceAttestations from local PinState.
+func buildVerifiedLocalDevices(
 	pin *penlockrt.PinState,
 	snap verify.AuthoritySnapshot,
 	rev verify.RevocationState,
-	extraFQDNs []string,
 	nowUnix int64,
-) (map[string]verify.VerifiedDevice, map[string][penlock.PubKeySize]byte) {
+) map[string]verify.VerifiedDevice {
 	verifiedDevices := make(map[string]verify.VerifiedDevice)
-	verifiedSites := make(map[string][penlock.PubKeySize]byte)
 	if pin == nil {
-		return verifiedDevices, verifiedSites
+		return verifiedDevices
 	}
 
 	// Verify member-delegated device attestations first, then direct Owner
@@ -792,6 +807,23 @@ func buildVerifiedLocalMaps(
 			}
 			verifiedDevices[hexStr] = vd
 		}
+	}
+	return verifiedDevices
+}
+
+// buildVerifiedLocalMaps extracts cryptographically verified, non-expired,
+// non-revoked DeviceAttestations and SiteAttestations from local PinState.
+func buildVerifiedLocalMaps(
+	pin *penlockrt.PinState,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	extraFQDNs []string,
+	nowUnix int64,
+) (map[string]verify.VerifiedDevice, map[string][penlock.PubKeySize]byte) {
+	verifiedDevices := buildVerifiedLocalDevices(pin, snap, rev, nowUnix)
+	verifiedSites := make(map[string][penlock.PubKeySize]byte)
+	if pin == nil {
+		return verifiedDevices, verifiedSites
 	}
 
 	fqdnSet := make(map[string]struct{}, len(pin.SiteAttestations)+len(extraFQDNs))
@@ -890,29 +922,155 @@ func pendingDeviceBelongsToCaller(
 
 // ----------------------------------------- 1. GET /pen-lock/dashboard/overview
 
-func (a *Agent) rpcDashboardOverview(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-
-	lc, statusFn, hc, status, err := a.dashboardLocalDeps()
-	if err != nil {
-		writePenLockRPCError(w, status, err.Error())
-		return
+func penLockSummaryFromPenDTO(p DashboardPenDTO) DashboardPenLockSummaryDTO {
+	return DashboardPenLockSummaryDTO{
+		Enabled:          p.PenLockEnabled,
+		TKAHead:          p.TKAHead,
+		GenesisAUMHash:   p.GenesisAUMHash,
+		ActiveKeysCount:  p.ActiveKeysCount,
+		RevocationsCount: p.RevocationsCount,
+		LastSyncedAt:     p.LastSyncedAt,
 	}
-	resp, status, err := a.executeDashboardOverview(ctx, lc, statusFn, hc)
-	if err != nil {
-		writePenLockRPCError(w, status, err.Error())
-		return
-	}
-	writePenLockRPCJSON(w, http.StatusOK, resp)
 }
 
-func (a *Agent) executeDashboardOverview(
+func countPendingApprovalsFromOverview(
+	pendingApprovals []DashboardPendingApprovalDTO,
+	machines []DashboardMachineDTO,
+	sites []DashboardSiteDTO,
+) int {
+	count := len(pendingApprovals)
+	seenSites := make(map[string]bool)
+	for _, m := range machines {
+		if !m.NeedsSiteApproval {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(m.ConsoleFQDN))
+		if k != "" {
+			if seenSites[k] {
+				continue
+			}
+			seenSites[k] = true
+		}
+		count++
+	}
+	for _, s := range sites {
+		if !s.NeedsSiteApproval {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(s.FQDN))
+		if k != "" {
+			if seenSites[k] {
+				continue
+			}
+			seenSites[k] = true
+		}
+		count++
+	}
+	return count
+}
+
+func countLocalPendingDevices(
+	zone string,
+	selfRaw32 [penlock.PubKeySize]byte,
+	thisDeviceID int64,
+	tkaSt *ipnstate.TailnetLockStatus,
+	st *ipnstate.Status,
+	meDevices []dashboardDeviceAPIResp,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	verifiedDevices map[string]verify.VerifiedDevice,
+) int {
+	var zero32 [penlock.PubKeySize]byte
+	pendingHex := make(map[string]bool)
+	addCand := func(raw32 [penlock.PubKeySize]byte, fromFiltered bool) {
+		if raw32 == zero32 || raw32 == selfRaw32 {
+			return
+		}
+		if snap.CoreNodePubKey != zero32 && raw32 == snap.CoreNodePubKey {
+			return
+		}
+		if rev.IsNodePubKeyRevoked(raw32) {
+			return
+		}
+		pubHex := hex.EncodeToString(raw32[:])
+		if !fromFiltered {
+			if _, ok := verifiedDevices[pubHex]; ok {
+				return
+			}
+		}
+		pendingHex[pubHex] = true
+	}
+	if tkaSt != nil {
+		for _, fp := range tkaSt.FilteredPeers {
+			if fp.NodeKey.IsZero() {
+				continue
+			}
+			addCand(penlock.NodePublicBytes(fp.NodeKey), true)
+		}
+	}
+	if len(meDevices) > 0 {
+		livePeerByShortName := make(map[string]*ipnstate.PeerStatus)
+		if st != nil {
+			for _, p := range st.Peer {
+				if p == nil || p.PublicKey.IsZero() {
+					continue
+				}
+				if sn := stripNodesSuffix(p.HostName, zone); sn != "" {
+					livePeerByShortName[sn] = p
+				}
+			}
+		}
+		for i := range meDevices {
+			d := &meDevices[i]
+			if d.RemovedAt != nil {
+				continue
+			}
+			if thisDeviceID > 0 && d.ID == thisDeviceID {
+				continue
+			}
+			if _, r32, ok := parseNodeKeyCandidate(d.NodeKey); ok {
+				addCand(r32, false)
+				continue
+			}
+			if sn := stripNodesSuffix(d.Name, zone); sn != "" {
+				if p, ok := livePeerByShortName[sn]; ok && !p.PublicKey.IsZero() {
+					addCand(penlock.NodePublicBytes(p.PublicKey), false)
+				}
+			}
+		}
+	}
+	return len(pendingHex)
+}
+
+type overviewIdentityState struct {
+	meResp       dashboardMeAPIResp
+	nowUnix      int64
+	tkaSt        *ipnstate.TailnetLockStatus
+	st           *ipnstate.Status
+	pin          *penlockrt.PinState
+	snap         verify.AuthoritySnapshot
+	rev          verify.RevocationState
+	hasSnap      bool
+	localIsOwner bool
+	meRole       string
+	isOwner      bool
+	isAdmin      bool
+	renewOnly    bool
+	penDTO       DashboardPenDTO
+	selfNP       key.NodePublic
+	selfRaw32    [penlock.PubKeySize]byte
+	selfHex      string
+	meHandle     string
+	meUID        string
+	meDTO        DashboardMeDTO
+}
+
+func (a *Agent) loadOverviewIdentityState(
 	ctx context.Context,
 	lc penlockrt.LocalTKAClient,
 	statusFn func(context.Context) (*ipnstate.Status, error),
 	hc *http.Client,
-) (*DashboardOverviewDTO, int, error) {
+) (*overviewIdentityState, int, error) {
 	if a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
 		return nil, http.StatusInternalServerError, errors.New("agent config missing zone")
 	}
@@ -966,65 +1124,18 @@ func (a *Agent) executeDashboardOverview(
 
 	meRole := strings.ToLower(strings.TrimSpace(meResp.Member.Role))
 	isOwner := localIsOwner || meResp.IsOwner || meRole == penlock.RoleOwner
-	if meRole == "" && isOwner {
-		meRole = penlock.RoleOwner
+	if meRole == "" {
+		switch {
+		case isOwner:
+			meRole = penlock.RoleOwner
+		case meResp.IsAdmin:
+			meRole = penlock.RoleAdmin
+		case strings.TrimSpace(meResp.Member.Handle) != "":
+			meRole = penlock.RoleMember
+		}
 	}
 	isAdmin := meResp.IsAdmin || isOwner || meRole == penlock.RoleAdmin || meRole == penlock.RoleOwner
-
-	// Parallelize independent control API reads after /api/me completes (SF-5).
-	// During a temporary billing renew_only wake, control returns 403 for
-	// /directory, /admin/devices, and /admin/members; skip them cleanly to avoid
-	// guaranteed 403 fanout and spurious warnings on every poll.
 	renewOnly := meResp.Billing != nil && strings.EqualFold(strings.TrimSpace(meResp.Billing.State), "renew_only")
-	var (
-		rawDirEntries []dashboardDirectoryEntry
-		dirErr        error
-		adminDevs     []dashboardDeviceAPIResp
-		hasAdminDevs  bool
-		adminMembers  []dashboardMemberAPIResp
-		wg            sync.WaitGroup
-	)
-	if !renewOnly {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_, dirErr = homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/directory", &rawDirEntries)
-		}()
-		if isAdmin {
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
-				if _, err := homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/admin/devices", &adminDevs); err == nil {
-					hasAdminDevs = true
-				}
-			}()
-			go func() {
-				defer wg.Done()
-				_, _ = homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/admin/members", &adminMembers)
-			}()
-		}
-		wg.Wait()
-	}
-
-	warnings := make([]string, 0)
-	if dirErr != nil {
-		warnings = append(warnings, fmt.Sprintf("Could not load directory: %v", dirErr))
-	}
-
-	// Filter directory entries strictly to valid FQDNs inside a.Cfg.Zone
-	// (blocks home.<zone>, cross-zone FQDNs, external URLs, paths, reserved labels).
-	dirEntries := make([]dashboardDirectoryEntry, 0, len(rawDirEntries))
-	for _, e := range rawDirEntries {
-		rawName := strings.TrimSpace(e.Name)
-		if rawName == "" || strings.ContainsAny(rawName, " \t\r\n/:@?#*\\") {
-			continue
-		}
-		fqdn := normalizeSiteFQDN(rawName, a.Cfg.Zone)
-		if err := penlock.ValidateSiteFQDNForOwner(fqdn, a.Cfg.Zone); err != nil {
-			continue
-		}
-		dirEntries = append(dirEntries, e)
-	}
 
 	// Never overwrite a locally pinned a.Cfg.LoginServer with untrusted control output.
 	// Only fall back to meResp.Network.LoginServer when a.Cfg.LoginServer is empty
@@ -1043,7 +1154,7 @@ func (a *Agent) executeDashboardOverview(
 		LoginServer:     loginServer,
 		DownloadBaseURL: deriveDownloadBaseURL(loginServer),
 		PenLockEnabled:  hasSnap || (tkaSt != nil && tkaSt.Enabled),
-		Warnings:        warnings,
+		Warnings:        make([]string, 0),
 	}
 	if tkaSt != nil {
 		if tkaSt.Head != nil {
@@ -1096,7 +1207,6 @@ func (a *Agent) executeDashboardOverview(
 		selfNP    key.NodePublic
 		selfRaw32 [penlock.PubKeySize]byte
 		selfHex   string
-		zero32    [penlock.PubKeySize]byte
 	)
 	if st != nil && st.Self != nil && !st.Self.PublicKey.IsZero() {
 		selfNP = st.Self.PublicKey
@@ -1115,16 +1225,10 @@ func (a *Agent) executeDashboardOverview(
 			meHandle = strings.ToLower(strings.TrimSpace(localH))
 		}
 	}
-	if meUID == "" && meHandle != "" {
-		for _, m := range adminMembers {
-			if strings.EqualFold(m.Handle, meHandle) && strings.TrimSpace(m.UID) != "" {
-				if _, cerr := crossCheckMemberIdentityAgainstLocalPin(pin, m.UID, meHandle); cerr == nil {
-					meUID = strings.TrimSpace(m.UID)
-				}
-				break
-			}
-		}
+	if meRole == "" && meHandle != "" {
+		meRole = penlock.RoleMember
 	}
+
 	billingState := ""
 	var billingDTO *DashboardBillingDTO
 	if meResp.Billing != nil {
@@ -1174,6 +1278,205 @@ func (a *Agent) executeDashboardOverview(
 		Owners:         ownersCount,
 		Billing:        billingDTO,
 		PenDelete:      penDeleteDTO,
+	}
+
+	return &overviewIdentityState{
+		meResp:       meResp,
+		nowUnix:      nowUnix,
+		tkaSt:        tkaSt,
+		st:           st,
+		pin:          pin,
+		snap:         snap,
+		rev:          rev,
+		hasSnap:      hasSnap,
+		localIsOwner: localIsOwner,
+		meRole:       meRole,
+		isOwner:      isOwner,
+		isAdmin:      isAdmin,
+		renewOnly:    renewOnly,
+		penDTO:       penDTO,
+		selfNP:       selfNP,
+		selfRaw32:    selfRaw32,
+		selfHex:      selfHex,
+		meHandle:     meHandle,
+		meUID:        meUID,
+		meDTO:        meDTO,
+	}, http.StatusOK, nil
+}
+
+func (a *Agent) rpcDashboardOverview(w http.ResponseWriter, r *http.Request) {
+	scopeVals := r.URL.Query()["scope"]
+	if len(scopeVals) > 1 {
+		writePenLockRPCError(w, http.StatusBadRequest, "duplicate overview scope")
+		return
+	}
+	scope := ""
+	if len(scopeVals) == 1 {
+		scope = strings.ToLower(strings.TrimSpace(scopeVals[0]))
+	}
+	switch scope {
+	case "", "full", "me", "identity":
+	default:
+		writePenLockRPCError(w, http.StatusBadRequest, "unsupported overview scope")
+		return
+	}
+
+	timeout := 20 * time.Second
+	if scope == "me" || scope == "identity" {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+
+	lc, statusFn, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	if scope == "me" || scope == "identity" {
+		resp, status, err := a.executeDashboardOverviewIdentity(ctx, lc, statusFn, hc)
+		if err != nil {
+			writePenLockRPCError(w, status, err.Error())
+			return
+		}
+		writePenLockRPCJSON(w, http.StatusOK, resp)
+		return
+	}
+	resp, status, err := a.executeDashboardOverview(ctx, lc, statusFn, hc)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardOverviewIdentity(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+) (*DashboardOverviewIdentityDTO, int, error) {
+	id, status, err := a.loadOverviewIdentityState(ctx, lc, statusFn, hc)
+	if err != nil {
+		return nil, status, err
+	}
+	pendingCount := 0
+	if id.hasSnap {
+		verifiedDevices := buildVerifiedLocalDevices(id.pin, id.snap, id.rev, id.nowUnix)
+		pendingCount = countLocalPendingDevices(
+			a.Cfg.Zone,
+			id.selfRaw32,
+			id.meResp.ThisDevice.ID,
+			id.tkaSt,
+			id.st,
+			id.meResp.Devices,
+			id.snap,
+			id.rev,
+			verifiedDevices,
+		)
+	}
+	return &DashboardOverviewIdentityDTO{
+		Pen:          id.penDTO,
+		Me:           id.meDTO,
+		PenLock:      penLockSummaryFromPenDTO(id.penDTO),
+		PendingCount: pendingCount,
+	}, http.StatusOK, nil
+}
+
+func (a *Agent) executeDashboardOverview(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+) (*DashboardOverviewDTO, int, error) {
+	id, status, err := a.loadOverviewIdentityState(ctx, lc, statusFn, hc)
+	if err != nil {
+		return nil, status, err
+	}
+	meResp := id.meResp
+	nowUnix := id.nowUnix
+	tkaSt := id.tkaSt
+	st := id.st
+	pin := id.pin
+	snap := id.snap
+	rev := id.rev
+	hasSnap := id.hasSnap
+	localIsOwner := id.localIsOwner
+	isOwner := id.isOwner
+	isAdmin := id.isAdmin
+	renewOnly := id.renewOnly
+	penDTO := id.penDTO
+	selfNP := id.selfNP
+	selfRaw32 := id.selfRaw32
+	selfHex := id.selfHex
+	var zero32 [penlock.PubKeySize]byte
+	meHandle := id.meHandle
+	meUID := id.meUID
+	meDTO := id.meDTO
+
+	// Parallelize independent control API reads after /api/me completes (SF-5).
+	// During a temporary billing renew_only wake, control returns 403 for
+	// /directory, /admin/devices, and /admin/members; skip them cleanly to avoid
+	// guaranteed 403 fanout and spurious warnings on every poll.
+	var (
+		rawDirEntries []dashboardDirectoryEntry
+		dirErr        error
+		adminDevs     []dashboardDeviceAPIResp
+		hasAdminDevs  bool
+		adminMembers  []dashboardMemberAPIResp
+		wg            sync.WaitGroup
+	)
+	if !renewOnly {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, dirErr = homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/directory", &rawDirEntries)
+		}()
+		if isAdmin {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				if _, err := homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/admin/devices", &adminDevs); err == nil {
+					hasAdminDevs = true
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				_, _ = homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/admin/members", &adminMembers)
+			}()
+		}
+		wg.Wait()
+	}
+
+	if dirErr != nil {
+		penDTO.Warnings = append([]string{fmt.Sprintf("Could not load directory: %v", dirErr)}, penDTO.Warnings...)
+	}
+
+	// Filter directory entries strictly to valid FQDNs inside a.Cfg.Zone
+	// (blocks home.<zone>, cross-zone FQDNs, external URLs, paths, reserved labels).
+	dirEntries := make([]dashboardDirectoryEntry, 0, len(rawDirEntries))
+	for _, e := range rawDirEntries {
+		rawName := strings.TrimSpace(e.Name)
+		if rawName == "" || strings.ContainsAny(rawName, " \t\r\n/:@?#*\\") {
+			continue
+		}
+		fqdn := normalizeSiteFQDN(rawName, a.Cfg.Zone)
+		if err := penlock.ValidateSiteFQDNForOwner(fqdn, a.Cfg.Zone); err != nil {
+			continue
+		}
+		dirEntries = append(dirEntries, e)
+	}
+
+	if meUID == "" && meHandle != "" {
+		for _, m := range adminMembers {
+			if strings.EqualFold(m.Handle, meHandle) && strings.TrimSpace(m.UID) != "" {
+				if _, cerr := crossCheckMemberIdentityAgainstLocalPin(pin, m.UID, meHandle); cerr == nil {
+					meUID = strings.TrimSpace(m.UID)
+					meDTO.MemberUID = meUID
+				}
+				break
+			}
+		}
 	}
 
 	// Build verified local maps from PinState + AuthoritySnapshot + RevocationState.
@@ -2297,6 +2600,7 @@ func (a *Agent) executeDashboardOverview(
 	return &DashboardOverviewDTO{
 		Pen:              penDTO,
 		Me:               meDTO,
+		PendingCount:     countPendingApprovalsFromOverview(pendingApprovals, machines, sites),
 		PendingApprovals: pendingApprovals,
 		Machines:         machines,
 		Sites:            sites,

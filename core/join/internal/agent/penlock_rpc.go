@@ -1284,9 +1284,10 @@ func (a *Agent) consumeRPCNonce(nonce string) bool {
 }
 
 // computePenLockIPCProof computes a domain-separated HMAC-SHA256 over the
-// challenge nonce, pen zone, HTTP method, URL path, and SHA-256 request body
-// hash so every local Pen Lock IPC request/response is bound to its exact
-// endpoint and payload (N-2).
+// challenge nonce, pen zone, HTTP method, URL request target (path + optional
+// query string), and SHA-256 request body hash so every local Pen Lock IPC
+// request/response is bound to its exact endpoint, query parameters, and
+// payload (N-2).
 func computePenLockIPCProof(label, tok, nonce, zone, method, path string, body []byte) string {
 	bodySum := sha256.Sum256(body)
 	mac := hmac.New(sha256.New, []byte(tok))
@@ -1397,11 +1398,12 @@ func CallPenLockRPC(ctx context.Context, dir string, cfg *state.AgentConfig, met
 	if err != nil {
 		return err
 	}
+	reqTarget := req.URL.RequestURI()
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("X-Hogman-Challenge", nonce)
-	req.Header.Set("X-Hogman-Client-Proof", computePenLockIPCClientProof(tok, nonce, cfg.Zone, method, path, reqBody))
+	req.Header.Set("X-Hogman-Client-Proof", computePenLockIPCClientProof(tok, nonce, cfg.Zone, method, reqTarget, reqBody))
 
 	hc := &http.Client{
 		Transport: tr,
@@ -1423,7 +1425,7 @@ func CallPenLockRPC(ctx context.Context, dir string, cfg *state.AgentConfig, met
 	if len(rawResp) > maxLocalPenLockRPCRespBytes {
 		return errors.New("agent RPC response exceeded maximum allowed size")
 	}
-	wantProof := computePenLockIPCServerProof(tok, nonce, cfg.Zone, method, path, reqBody)
+	wantProof := computePenLockIPCServerProof(tok, nonce, cfg.Zone, method, reqTarget, reqBody)
 	if !hmac.Equal([]byte(strings.TrimSpace(resp.Header.Get("X-Hogman-Proof"))), []byte(wantProof)) {
 		return fmt.Errorf("agent identity verification failed for %s", cfg.Zone)
 	}
@@ -1518,16 +1520,17 @@ func (a *Agent) handlePenLockRPC(w http.ResponseWriter, r *http.Request) {
 	defer clear(rawBody)
 	r.Body = io.NopCloser(bytes.NewReader(rawBody))
 
+	reqTarget := r.URL.RequestURI()
 	nonce := strings.TrimSpace(r.Header.Get("X-Hogman-Challenge"))
 	clientProof := strings.TrimSpace(r.Header.Get("X-Hogman-Client-Proof"))
-	wantClientProof := computePenLockIPCClientProof(a.StatusToken, nonce, a.Cfg.Zone, r.Method, r.URL.Path, rawBody)
+	wantClientProof := computePenLockIPCClientProof(a.StatusToken, nonce, a.Cfg.Zone, r.Method, reqTarget, rawBody)
 	if a.StatusToken == "" || clientProof == "" ||
 		!hmac.Equal([]byte(clientProof), []byte(wantClientProof)) ||
 		!a.consumeRPCNonce(nonce) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	w.Header().Set("X-Hogman-Proof", computePenLockIPCServerProof(a.StatusToken, nonce, a.Cfg.Zone, r.Method, r.URL.Path, rawBody))
+	w.Header().Set("X-Hogman-Proof", computePenLockIPCServerProof(a.StatusToken, nonce, a.Cfg.Zone, r.Method, reqTarget, rawBody))
 
 	if a.PenLockMgr == nil {
 		writePenLockRPCError(w, http.StatusServiceUnavailable, "pen lock runtime unavailable in this agent")

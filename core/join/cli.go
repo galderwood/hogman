@@ -58,7 +58,7 @@ func flagsForCommand(cmd *cobra.Command) map[string]bool {
 // normalizeSingleDashFlags rewrites legacy Go-flag style single-dash long flags
 // (e.g. -no-open, -force, -server, -handle=alice, -version, -help) to --flag
 // before "--" using the active subcommand's own flag definitions so flags on
-// unrelated subcommands (e.g. string --member on lock approve) never leak onto
+// unrelated subcommands (e.g. string --member on devices approve) never leak onto
 // other subcommands. Unknown single-dash flags and arguments after "--" are
 // left untouched so they still fail closed.
 func normalizeSingleDashFlags(root *cobra.Command, args []string) []string {
@@ -133,6 +133,7 @@ type cliHandlers struct {
 	uiConsole     func(ctx context.Context, o options) error
 	lock          lockService
 	penView       penViewService
+	servers       serversClient
 	bridge        func(bo bridge.Options) error
 	agent         func(dir string) error
 	agentLogout   func(dir string)
@@ -196,6 +197,7 @@ func defaultCLIHandlers() cliHandlers {
 		uiConsole: func(ctx context.Context, o options) error { return defaultUIRunner(u).run(ctx, o) },
 		lock:      newDefaultLockService(),
 		penView:   newDefaultPenViewService(),
+		servers:   newDefaultServersClient(),
 		bridge:    bridge.RunCommand,
 		agent: func(dir string) error {
 			return agent.RunWithOptions(dir, agent.RunOptions{
@@ -340,33 +342,81 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 
 	root.Flags().BoolVar(&showVersion, "version", false, "print version and platform")
 
-	root.AddCommand(
+	const (
+		groupGettingStarted = "getting-started"
+		groupPenManage      = "pen-manage"
+		groupHosting        = "hosting"
+		groupMachine        = "machine"
+		groupSecurityDiag   = "security-diag"
+	)
+	root.AddGroup(
+		&cobra.Group{ID: groupGettingStarted, Title: "Getting Started:"},
+		&cobra.Group{ID: groupPenManage, Title: "Manage a Pen:"},
+		&cobra.Group{ID: groupHosting, Title: "Host & Share (on this computer):"},
+		&cobra.Group{ID: groupMachine, Title: "This Computer:"},
+		&cobra.Group{ID: groupSecurityDiag, Title: "Security & Diagnostics:"},
+	)
+	inGroup := func(groupID string, cmds ...*cobra.Command) {
+		for _, c := range cmds {
+			c.GroupID = groupID
+			root.AddCommand(c)
+		}
+	}
+
+	inGroup(groupGettingStarted,
 		newJoinCmd(h, u, &o),
-		newUpdateCmd(h, &o),
-		newLeaveCmd(h, &o),
-		newLeaveAllCmd(h, &o),
-		newUninstallCmd(h, &o),
+		newUICmd(h, &o),
 		newStatusCmd(h, &o),
-		newMembersCmd(h, u),
-		newDevicesCmd(h, u),
+	)
+	inGroup(groupPenManage,
+		newMembersCmd(h, u, &o),
+		newDevicesCmd(h, u, &o),
+		newServersCmd(h, u, &o),
+		newSitesCmd(h, u, &o),
 		newPendingCmd(h, u),
-		newDoctorCmd(h, &o),
-		newNetcheckCmd(h, &o),
-		newPeersCmd(h, &o),
-		newAuditCertsCmd(h, &o),
+		newActivityCmd(h, u),
+		newPenCmd(h, u),
+	)
+	inGroup(groupHosting,
+		newShareCmd(h, &o),
+	)
+	inGroup(groupMachine,
 		newStartCmd(h, &o),
 		newRestartCmd(h, &o),
+		newLeaveCmd(h, &o),
+		newLeaveAllCmd(h, &o),
+		newUpdateCmd(h, &o),
+		newUninstallCmd(h, &o),
 		newBrowserSetupCmd(h, &o),
-		newShareCmd(h, &o),
-		newUICmd(h, &o),
-		newLockCmd(h, u, &o),
-		newBridgeCmd(h),
 		newVersionCmd(h),
+	)
+	inGroup(groupSecurityDiag,
+		newLockCmd(h, u, &o),
+		newDoctorCmd(h, &o),
+		newPeersCmd(h, &o),
+		newNetcheckCmd(h, &o),
+		newAuditCertsCmd(h, &o),
+	)
+	root.AddCommand(
+		newBridgeCmd(h),
 		newCompletionCmd(root, h),
 	)
-	root.AddCommand(newTopLevelPenShortcutCmds(h, u)...)
 	root.AddCommand(newInternalServiceCmds(h)...)
 	return root
+}
+
+// requireSubcommandRunE fails closed (exit 2) for parent commands that require
+// an explicit subcommand (`lock`, `pen`) so removed or unknown subcommands
+// never silently print help and exit 0.
+func requireSubcommandRunE(cmd *cobra.Command, args []string) error {
+	if len(args) == 0 {
+		_ = cmd.Help()
+		return &clierr.UsageError{}
+	}
+	if mayContainSecretArg(args[0]) {
+		return usageErrorf("unknown command for %q (run '%s --help' for usage)", cmd.CommandPath(), cmd.CommandPath())
+	}
+	return usageErrorf("unknown command %q for %q (run '%s --help' for usage)", args[0], cmd.CommandPath(), cmd.CommandPath())
 }
 
 // runCLI executes the CLI with args and handlers, returning the process exit code.

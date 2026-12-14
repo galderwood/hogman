@@ -736,7 +736,7 @@ func printPendingSiteApproval(u *ui.UI, zone string, pending *hostd.PendingSiteA
 	}
 	if nodeKey != "" {
 		u.Say("\n  Option 2 (CLI): Run this command on your main computer:")
-		u.Say("    %s approve-site%s %s %s", bin, penFlag, pending.FQDN, nodeKey)
+		u.Say("    %s sites approve%s %s %s", bin, penFlag, pending.FQDN, nodeKey)
 	}
 }
 
@@ -1112,9 +1112,10 @@ func newShareCmd(h cliHandlers, o *options) *cobra.Command {
 func newBridgeCmd(h cliHandlers) *cobra.Command {
 	var bo bridge.Options
 	cmd := &cobra.Command{
-		Use:   "bridge",
-		Short: "Bridge a Unix domain socket to a loopback TCP port (for sealed containers)",
-		Args:  cobra.NoArgs,
+		Use:    "bridge",
+		Short:  "Bridge a Unix domain socket to a loopback TCP port (for sealed containers)",
+		Hidden: true,
+		Args:   cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return h.bridge(bo)
 		},

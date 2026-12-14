@@ -5,9 +5,11 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
-	"net"
+	"os"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
@@ -412,7 +414,7 @@ type lockService interface {
 	LookupPendingSiteApproval(ctx context.Context, pen, fqdn, target string) (*LockPendingSite, error)
 	ApproveSite(ctx context.Context, pen string, req LockApproveSiteRequest) (*LockApproveSiteResult, error)
 	UnshareSite(ctx context.Context, pen, fqdn string) (*LockSiteUnshareResult, error)
-	Kick(ctx context.Context, pen, handle string) (*LockKickResult, error)
+	Kick(ctx context.Context, pen, handle, reason string) (*LockKickResult, error)
 	Demote(ctx context.Context, pen, handle string) (*LockDemoteResult, error)
 	LookupRemoveKeyPlan(ctx context.Context, pen, keyID, reason string) (*LockRemoveKeyPlan, error)
 	RemoveKey(ctx context.Context, pen, keyID, reason string, opts LockRemoveKeyOpts) (*LockRemoveKeyResult, error)
@@ -466,7 +468,7 @@ func (unconfiguredLockService) ApproveSite(context.Context, string, LockApproveS
 func (unconfiguredLockService) UnshareSite(context.Context, string, string) (*LockSiteUnshareResult, error) {
 	return nil, errLockRuntimePending()
 }
-func (unconfiguredLockService) Kick(context.Context, string, string) (*LockKickResult, error) {
+func (unconfiguredLockService) Kick(context.Context, string, string, string) (*LockKickResult, error) {
 	return nil, errLockRuntimePending()
 }
 func (unconfiguredLockService) Demote(context.Context, string, string) (*LockDemoteResult, error) {
@@ -527,13 +529,26 @@ func (r *lockRunner) clock() time.Time {
 func resolveLockPenFlag(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
+		trimmed = strings.TrimSpace(os.Getenv("HOGMAN_PEN"))
+	}
+	if trimmed == "" {
 		return "", nil
+	}
+	if mayContainSecretArg(trimmed) {
+		return "", usageErrorf("invalid pen name %q: must be a DNS name or short pen label (letters, digits, dashes, dots)", "[redacted]")
 	}
 	q, err := link.ValidatePenQuery(trimmed)
 	if err != nil {
 		return "", usageErrorf("%v", err)
 	}
 	return q, nil
+}
+
+func formatRFC3339OrEmpty(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
 }
 
 func lockPenLabel(pen string) string {
@@ -572,11 +587,11 @@ func normalizeSASDigits(raw string) (string, error) {
 		s = s[:3] + s[4:]
 	}
 	if len(s) != 6 {
-		return "", usageErrorf("invalid 6-digit SAS code %q: expected 6 digits (for example: 123-456 or 123456)", raw)
+		return "", usageErrorf("invalid 6-digit SAS code %q: expected 6 digits (for example: 123-456 or 123456)", redactSecretArg(raw))
 	}
 	for i := 0; i < 6; i++ {
 		if s[i] < '0' || s[i] > '9' {
-			return "", usageErrorf("invalid 6-digit SAS code %q: expected 6 digits (for example: 123-456 or 123456)", raw)
+			return "", usageErrorf("invalid 6-digit SAS code %q: expected 6 digits (for example: 123-456 or 123456)", redactSecretArg(raw))
 		}
 	}
 	return s[:3] + "-" + s[3:], nil
@@ -592,12 +607,28 @@ func sasMatches(expectedCanonical, providedCanonical string) bool {
 func validateLockHandle(raw string, rejectReserved bool) (string, error) {
 	handle := strings.TrimSpace(raw)
 	if err := penlock.ValidateHandle(handle); err != nil {
-		return "", usageErrorf("invalid handle %q: must be 2-32 lowercase letters, digits, or dashes starting with a letter", handle)
+		return "", usageErrorf("invalid handle %q: must be 2-32 lowercase letters, digits, or dashes starting with a letter", redactSecretArg(handle))
 	}
 	if rejectReserved && penlock.IsReservedSiteLabel(handle) {
-		return "", usageErrorf("handle %q is reserved and cannot be used for a member", handle)
+		return "", usageErrorf("handle %q is reserved and cannot be used for a member", redactSecretArg(handle))
 	}
 	return handle, nil
+}
+
+func validateKickReason(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", usageErrorf("--reason must be valid UTF-8")
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return "", usageErrorf("--reason must not contain control or formatting characters")
+		}
+	}
+	reason := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(reason) > 256 {
+		return "", usageErrorf("--reason must be at most 256 characters")
+	}
+	return reason, nil
 }
 
 func appendUniqueWarning(dst []string, msg string) []string {
@@ -776,7 +807,98 @@ func (r *lockRunner) runInit(ctx context.Context, pen string, confirmInit bool) 
 	return nil
 }
 
-func (r *lockRunner) runInvite(ctx context.Context, pen, rawHandle, rawRole string) error {
+type cliInviteOutputJSON struct {
+	Pen       string `json:"pen"`
+	Handle    string `json:"handle"`
+	Role      string `json:"role"`
+	Token     string `json:"token"`
+	ExpiresAt string `json:"expires_at,omitempty"`
+}
+
+type cliConnectCodeOutputJSON struct {
+	Pen       string `json:"pen"`
+	Token     string `json:"token"`
+	ExpiresAt string `json:"expires_at,omitempty"`
+}
+
+type cliApproveOutputJSON struct {
+	OK            bool   `json:"ok"`
+	Pen           string `json:"pen"`
+	Target        string `json:"target"`
+	Handle        string `json:"handle"`
+	DeviceName    string `json:"device_name,omitempty"`
+	Kind          string `json:"kind"`
+	VerifiedSAS   string `json:"verified_sas"`
+	TKAHead       string `json:"tka_head,omitempty"`
+	DisplayName   string `json:"display_name,omitempty"`
+	Renamed       bool   `json:"renamed,omitempty"`
+	RenameWarning string `json:"rename_warning,omitempty"`
+}
+
+type cliApproveSiteOutputJSON struct {
+	OK            bool   `json:"ok"`
+	Pen           string `json:"pen"`
+	FQDN          string `json:"fqdn"`
+	NodePubKeyHex string `json:"node_pubkey_hex,omitempty"`
+	MemberID      string `json:"member_id,omitempty"`
+	SiteSeq       uint64 `json:"site_seq"`
+	OwnerOverride bool   `json:"owner_override"`
+	Delegated     bool   `json:"delegated"`
+	VerifiedSAS   string `json:"verified_sas"`
+	TKAHead       string `json:"tka_head,omitempty"`
+}
+
+type cliKickOutputJSON struct {
+	OK                    bool     `json:"ok"`
+	Pen                   string   `json:"pen"`
+	Handle                string   `json:"handle"`
+	MemberID              string   `json:"member_id,omitempty"`
+	Reason                string   `json:"reason,omitempty"`
+	RevLogSeq             uint64   `json:"revlog_seq"`
+	DirectPushAttempted   int      `json:"direct_push_attempted"`
+	DirectPushSucceeded   int      `json:"direct_push_succeeded"`
+	ControlRelaySynced    bool     `json:"control_relay_synced"`
+	RegistrarKicked       bool     `json:"registrar_kicked"`
+	JournalCleanupWarning string   `json:"journal_cleanup_warning,omitempty"`
+	FailedDirectPushHosts []string `json:"failed_direct_push_hosts,omitempty"`
+}
+
+type cliDemoteOutputJSON struct {
+	OK                    bool     `json:"ok"`
+	Pen                   string   `json:"pen"`
+	Handle                string   `json:"handle"`
+	MemberID              string   `json:"member_id,omitempty"`
+	PreviousRole          string   `json:"previous_role"`
+	NewRole               string   `json:"new_role"`
+	NewRoleEpoch          uint64   `json:"new_role_epoch"`
+	RevLogSeq             uint64   `json:"revlog_seq"`
+	DirectPushAttempted   int      `json:"direct_push_attempted"`
+	DirectPushSucceeded   int      `json:"direct_push_succeeded"`
+	ControlRelaySynced    bool     `json:"control_relay_synced"`
+	FailedDirectPushHosts []string `json:"failed_direct_push_hosts,omitempty"`
+}
+
+type cliRelinkOutputJSON struct {
+	OK                    bool     `json:"ok"`
+	Pen                   string   `json:"pen"`
+	Handle                string   `json:"handle"`
+	MemberID              string   `json:"member_id,omitempty"`
+	ResignedServers       []string `json:"resigned_servers"`
+	ResignedSites         []string `json:"resigned_sites"`
+	OwnerOverride         bool     `json:"owner_override"`
+	RevokedOldPubKeys     int      `json:"revoked_old_pub_keys"`
+	PendingRevocations    int      `json:"pending_revocations,omitempty"`
+	RevocationError       string   `json:"revocation_error,omitempty"`
+	RevocationSyncWarning string   `json:"revocation_sync_warning,omitempty"`
+	JournalSaved          bool     `json:"journal_saved,omitempty"`
+	Resumed               bool     `json:"resumed,omitempty"`
+	MemberRevoked         bool     `json:"member_revoked,omitempty"`
+	TokenExpired          bool     `json:"token_expired,omitempty"`
+	Token                 string   `json:"token,omitempty"`
+	ExpiresAt             string   `json:"expires_at,omitempty"`
+}
+
+func (r *lockRunner) runInvite(ctx context.Context, pen, rawHandle, rawRole string, asJSON bool) error {
 	qPen, err := resolveLockPenFlag(pen)
 	if err != nil {
 		return err
@@ -807,6 +929,16 @@ func (r *lockRunner) runInvite(ctx context.Context, pen, rawHandle, rawRole stri
 		return errorf("refusing invite output: locked-pen invites must never be URLs")
 	}
 
+	if asJSON {
+		return r.ui.WriteJSON(cliInviteOutputJSON{
+			Pen:       res.PenZone,
+			Handle:    res.Handle,
+			Role:      res.Role,
+			Token:     res.Token,
+			ExpiresAt: formatRFC3339OrEmpty(res.ExpiresAt),
+		})
+	}
+
 	r.ui.Say("Pen Lock invite for %s (role: %s, pen: %s)", res.Handle, res.Role, orDash(res.PenZone))
 	if !res.ExpiresAt.IsZero() {
 		r.ui.Say("Expires: %s", res.ExpiresAt.UTC().Format(time.RFC3339))
@@ -819,7 +951,7 @@ func (r *lockRunner) runInvite(ctx context.Context, pen, rawHandle, rawRole stri
 	return nil
 }
 
-func (r *lockRunner) runConnectCode(ctx context.Context, pen string) error {
+func (r *lockRunner) runConnectCode(ctx context.Context, pen string, asJSON bool) error {
 	qPen, err := resolveLockPenFlag(pen)
 	if err != nil {
 		return err
@@ -845,6 +977,14 @@ func (r *lockRunner) runConnectCode(ctx context.Context, pen string) error {
 		return errorf("refusing connect-code output: expected a seed-less genesis-pinned server token")
 	}
 
+	if asJSON {
+		return r.ui.WriteJSON(cliConnectCodeOutputJSON{
+			Pen:       res.PenZone,
+			Token:     res.Token,
+			ExpiresAt: formatRFC3339OrEmpty(res.ExpiresAt),
+		})
+	}
+
 	r.ui.Say("One-time machine setup code for %s", orDash(res.PenZone))
 	if !res.ExpiresAt.IsZero() {
 		r.ui.Say("Expires: %s", res.ExpiresAt.UTC().Format(time.RFC3339))
@@ -858,14 +998,14 @@ func (r *lockRunner) runConnectCode(ctx context.Context, pen string) error {
 	return nil
 }
 
-func (r *lockRunner) runApprove(ctx context.Context, pen, rawTarget, sasFlag, memberFlag string) error {
+func (r *lockRunner) runApprove(ctx context.Context, pen, rawTarget, sasFlag, memberFlag, nameFlag string, asJSON bool, penSvc penViewService) error {
 	qPen, err := resolveLockPenFlag(pen)
 	if err != nil {
 		return err
 	}
 	target := strings.TrimSpace(rawTarget)
 	if target == "" {
-		return usageErrorf("usage: %s lock approve <device-or-nodekey> [--sas <6-digit>] [--member <handle>] [--pen <pen>]", cliBinaryName())
+		return usageErrorf("usage: %s devices approve <device-or-nodekey> [--sas <6-digit>] [--member <handle>] [--name <display-name>] [--pen <pen>]", cliBinaryName())
 	}
 	var normalizedSAS string
 	if strings.TrimSpace(sasFlag) != "" {
@@ -875,46 +1015,52 @@ func (r *lockRunner) runApprove(ctx context.Context, pen, rawTarget, sasFlag, me
 		}
 	}
 	expectedMember := strings.TrimSpace(memberFlag)
+	displayName := strings.TrimSpace(nameFlag)
 
 	cand, err := r.svc.LookupPendingApproval(ctx, qPen, target)
 	if err != nil {
 		return err
 	}
 	if cand == nil {
-		return errorf("no pending approval found for %q", target)
+		return errorf("no pending approval found for %q", redactSecretArg(target))
+	}
+	if displayName != "" && cand.Kind != penlock.KindServer {
+		return usageErrorf("--name is only valid when approving a server (device kind is %q)", orDash(cand.Kind))
 	}
 	sas, err := resolveDeviceSAS(cand.SAS, cand.PenZone, cand.TKAStateID, cand.NodePubKey, cand.Kind, cand.SiteFQDN)
 	if err != nil {
 		return errorf("compute SAS fingerprint: %v", err)
 	}
 	if sas.Numeric == "" {
-		return errorf("cannot approve %q: unable to compute out-of-band SAS fingerprint", target)
+		return errorf("cannot approve %q: unable to compute out-of-band SAS fingerprint", redactSecretArg(target))
 	}
 
-	r.ui.Say("Pending Pen Lock approval (%s)", orDash(cand.PenZone))
-	r.ui.Say("  Target:           %s", orDash(cand.Target))
-	if cand.Handle != "" {
-		r.ui.Say("  Handle:           %s", cand.Handle)
-	}
-	if cand.MemberUID != "" {
-		r.ui.Say("  Member ID:        %s", cand.MemberUID)
-		if !cand.KnownMember {
-			r.ui.Say("  ⚠ Unseen member identity (not yet in local Pen Lock pin state) — verify handle and member ID out of band.")
+	if !asJSON {
+		r.ui.Say("Pending Pen Lock approval (%s)", orDash(cand.PenZone))
+		r.ui.Say("  Target:           %s", orDash(cand.Target))
+		if cand.Handle != "" {
+			r.ui.Say("  Handle:           %s", cand.Handle)
 		}
+		if cand.MemberUID != "" {
+			r.ui.Say("  Member ID:        %s", cand.MemberUID)
+			if !cand.KnownMember {
+				r.ui.Say("  ⚠ Unseen member identity (not yet in local Pen Lock pin state) — verify handle and member ID out of band.")
+			}
+		}
+		if cand.DeviceName != "" {
+			r.ui.Say("  Device:           %s", cand.DeviceName)
+		}
+		if cand.Kind != "" {
+			r.ui.Say("  Kind:             %s", cand.Kind)
+		}
+		if cand.SiteFQDN != "" {
+			r.ui.Say("  Site:             %s", cand.SiteFQDN)
+		}
+		if cand.NodeKeyText != "" {
+			r.ui.Say("  Node key:         %s", cand.NodeKeyText)
+		}
+		r.ui.Say("  SAS fingerprint:  %s", r.ui.HighlightSAS(sas.String()))
 	}
-	if cand.DeviceName != "" {
-		r.ui.Say("  Device:           %s", cand.DeviceName)
-	}
-	if cand.Kind != "" {
-		r.ui.Say("  Kind:             %s", cand.Kind)
-	}
-	if cand.SiteFQDN != "" {
-		r.ui.Say("  Site:             %s", cand.SiteFQDN)
-	}
-	if cand.NodeKeyText != "" {
-		r.ui.Say("  Node key:         %s", cand.NodeKeyText)
-	}
-	r.ui.Say("  SAS fingerprint:  %s", r.ui.HighlightSAS(sas.String()))
 
 	if expectedMember != "" {
 		if cand.Handle == "" || !strings.EqualFold(expectedMember, cand.Handle) {
@@ -966,15 +1112,59 @@ func (r *lockRunner) runApprove(ctx context.Context, pen, rawTarget, sasFlag, me
 	if res == nil {
 		return errorf("approve returned empty result")
 	}
+
+	renamed := false
+	renameWarning := ""
+	if displayName != "" {
+		if penSvc == nil {
+			penSvc = newDefaultPenViewService()
+		}
+		ov, ovErr := penSvc.Overview(ctx, qPen)
+		if ovErr != nil {
+			renameWarning = fmt.Sprintf("approved server, but could not look up server control panel to apply --name %q: %v", displayName, ovErr)
+		} else {
+			consoleShort := findConsoleShortNameForNodeKey(ov, nodePubHex)
+			if consoleShort == "" {
+				renameWarning = fmt.Sprintf("approved server, but no control panel site was found to rename to %q", displayName)
+			} else if _, _, rerr := penSvc.RenameSite(ctx, qPen, consoleShort, displayName); rerr != nil {
+				renameWarning = fmt.Sprintf("approved server, but could not set display name %q: %v", displayName, rerr)
+			} else {
+				renamed = true
+			}
+		}
+	}
+
+	if asJSON {
+		return r.ui.WriteJSON(cliApproveOutputJSON{
+			OK:            true,
+			Pen:           res.PenZone,
+			Target:        res.Target,
+			Handle:        res.Handle,
+			DeviceName:    res.DeviceName,
+			Kind:          res.Kind,
+			VerifiedSAS:   sas.String(),
+			TKAHead:       res.TKAHead,
+			DisplayName:   displayName,
+			Renamed:       renamed,
+			RenameWarning: renameWarning,
+		})
+	}
+
 	r.ui.Say("\n✓ Approved %s (handle: %s, kind: %s)", orDash(res.Target), orDash(res.Handle), orDash(res.Kind))
 	r.ui.Say("  Verified SAS:     %s", sas.String())
 	if res.TKAHead != "" {
 		r.ui.Say("  TKA head:         %s", res.TKAHead)
 	}
+	if renamed {
+		r.ui.Say("  Display name:     %s", displayName)
+	}
+	if renameWarning != "" {
+		r.ui.Say("⚠ WARNING: %s", renameWarning)
+	}
 	return nil
 }
 
-func (r *lockRunner) runApproveSite(ctx context.Context, pen, rawFQDN, rawTarget, sasFlag string) error {
+func (r *lockRunner) runApproveSite(ctx context.Context, pen, rawFQDN, rawTarget, sasFlag string, asJSON bool) error {
 	qPen, err := resolveLockPenFlag(pen)
 	if err != nil {
 		return err
@@ -982,7 +1172,7 @@ func (r *lockRunner) runApproveSite(ctx context.Context, pen, rawFQDN, rawTarget
 	fqdn := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawFQDN), "."))
 	target := strings.TrimSpace(rawTarget)
 	if fqdn == "" || target == "" {
-		return usageErrorf("usage: %s lock approve-site <fqdn> <device-or-nodekey> [--sas <6-digit>] [--pen <pen>]", cliBinaryName())
+		return usageErrorf("usage: %s sites approve <fqdn> <device-or-nodekey> [--sas <6-digit>] [--pen <pen>]", cliBinaryName())
 	}
 	var normalizedSAS string
 	if strings.TrimSpace(sasFlag) != "" {
@@ -997,7 +1187,7 @@ func (r *lockRunner) runApproveSite(ctx context.Context, pen, rawFQDN, rawTarget
 		return err
 	}
 	if cand == nil {
-		return errorf("no pending site approval found for %q on %q", fqdn, target)
+		return errorf("no pending site approval found for %q on %q", redactSecretArg(fqdn), redactSecretArg(target))
 	}
 	effectiveFQDN := cand.FQDN
 	if effectiveFQDN == "" {
@@ -1008,38 +1198,40 @@ func (r *lockRunner) runApproveSite(ctx context.Context, pen, rawFQDN, rawTarget
 		return errorf("compute Site SAS fingerprint: %v", err)
 	}
 	if sas.Numeric == "" {
-		return errorf("cannot approve site %q: unable to compute out-of-band Site SAS fingerprint", effectiveFQDN)
+		return errorf("cannot approve site %q: unable to compute out-of-band Site SAS fingerprint", redactSecretArg(effectiveFQDN))
 	}
 
-	signerMode := "delegated member"
-	if cand.IsOwnerSigner {
-		signerMode = "owner"
+	if !asJSON {
+		signerMode := "delegated member"
+		if cand.IsOwnerSigner {
+			signerMode = "owner"
+		}
+		r.ui.Say("Pending Pen Lock site approval (%s)", orDash(cand.PenZone))
+		r.ui.Say("  Site FQDN:        %s", effectiveFQDN)
+		r.ui.Say("  Server target:    %s", orDash(cand.Target))
+		if cand.DeviceName != "" {
+			r.ui.Say("  Server device:    %s", cand.DeviceName)
+		}
+		if cand.Handle != "" {
+			r.ui.Say("  Owner handle:     %s", cand.Handle)
+		}
+		if cand.MemberUID != "" {
+			r.ui.Say("  Member ID:        %s", cand.MemberUID)
+		}
+		if cand.NodeKeyText != "" {
+			r.ui.Say("  Server node key:  %s", cand.NodeKeyText)
+		}
+		if cand.NextSiteSeq > 0 {
+			r.ui.Say("  Next site_seq:    %d", cand.NextSiteSeq)
+		}
+		r.ui.Say("  Signing authority: %s", signerMode)
+		r.ui.Say("  Site SAS:         %s", r.ui.HighlightSAS(sas.String()))
 	}
-	r.ui.Say("Pending Pen Lock site approval (%s)", orDash(cand.PenZone))
-	r.ui.Say("  Site FQDN:        %s", effectiveFQDN)
-	r.ui.Say("  Server target:    %s", orDash(cand.Target))
-	if cand.DeviceName != "" {
-		r.ui.Say("  Server device:    %s", cand.DeviceName)
-	}
-	if cand.Handle != "" {
-		r.ui.Say("  Owner handle:     %s", cand.Handle)
-	}
-	if cand.MemberUID != "" {
-		r.ui.Say("  Member ID:        %s", cand.MemberUID)
-	}
-	if cand.NodeKeyText != "" {
-		r.ui.Say("  Server node key:  %s", cand.NodeKeyText)
-	}
-	if cand.NextSiteSeq > 0 {
-		r.ui.Say("  Next site_seq:    %d", cand.NextSiteSeq)
-	}
-	r.ui.Say("  Signing authority: %s", signerMode)
-	r.ui.Say("  Site SAS:         %s", r.ui.HighlightSAS(sas.String()))
 
 	// Global --yes NEVER bypasses out-of-band Site SAS confirmation (H-4 / Gate 8c).
 	if normalizedSAS != "" {
 		if !sasMatches(sas.Numeric, normalizedSAS) {
-			return errorf("Site SAS fingerprint mismatch for %s on %q: refusing to sign SiteAttestation (verify the 6-digit code shown on the headless server)", effectiveFQDN, target)
+			return errorf("Site SAS fingerprint mismatch for %s on %q: refusing to sign SiteAttestation (verify the 6-digit code shown on the headless server)", redactSecretArg(effectiveFQDN), redactSecretArg(target))
 		}
 	} else {
 		if !r.ui.IsTerminal() {
@@ -1066,8 +1258,24 @@ func (r *lockRunner) runApproveSite(ctx context.Context, pen, rawFQDN, rawTarget
 		return err
 	}
 	if res == nil {
-		return errorf("approve-site returned empty result")
+		return errorf("sites approve returned empty result")
 	}
+
+	if asJSON {
+		return r.ui.WriteJSON(cliApproveSiteOutputJSON{
+			OK:            true,
+			Pen:           res.PenZone,
+			FQDN:          res.FQDN,
+			NodePubKeyHex: res.NodePubKeyHex,
+			MemberID:      res.MemberID,
+			SiteSeq:       res.SiteSeq,
+			OwnerOverride: res.OwnerOverride,
+			Delegated:     res.Delegated,
+			VerifiedSAS:   sas.String(),
+			TKAHead:       res.TKAHead,
+		})
+	}
+
 	r.ui.Say("\n✓ Approved site %s (site_seq: %d, server: %s)", orDash(res.FQDN), res.SiteSeq, orDash(target))
 	r.ui.Say("  Verified Site SAS: %s", sas.String())
 	if res.TKAHead != "" {
@@ -1076,59 +1284,16 @@ func (r *lockRunner) runApproveSite(ctx context.Context, pen, rawFQDN, rawTarget
 	return nil
 }
 
-func (r *lockRunner) runUnshareSite(ctx context.Context, pen, rawFQDN string, yes bool) error {
-	qPen, err := resolveLockPenFlag(pen)
-	if err != nil {
-		return err
-	}
-	fqdn := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawFQDN), "."))
-	if fqdn == "" || strings.Contains(fqdn, "*") || strings.Contains(fqdn, "://") ||
-		net.ParseIP(fqdn) != nil || !link.ValidPublicDNSName(fqdn) {
-		return usageErrorf("invalid site FQDN %q: expected a full site hostname (for example: blog.<pen>)", rawFQDN)
-	}
-	if !yes {
-		if !r.ui.IsTerminal() {
-			return errorf("unsharing site %q requires interactive confirmation on a terminal or --yes", fqdn)
-		}
-		if !r.ui.Confirm(fmt.Sprintf("Publish a signed Pen Lock unshare tombstone (node_pubkey = ∅) for %s on %s?", fqdn, lockPenLabel(qPen))) {
-			return errorf("aborted: site unshare cancelled")
-		}
-	}
-
-	res, err := r.svc.UnshareSite(ctx, qPen, fqdn)
-	if err != nil {
-		return err
-	}
-	if res == nil {
-		return errorf("unshare-site returned empty result")
-	}
-	outFQDN := res.FQDN
-	if outFQDN == "" {
-		outFQDN = fqdn
-	}
-	r.ui.Say("✓ Unshared site %s (pen: %s)", outFQDN, orDash(res.PenZone))
-	r.ui.Say("  Tombstone:        node_pubkey = ∅")
-	r.ui.Say("  Site seq:         %d", res.SiteSeq)
-	if res.MemberID != "" {
-		r.ui.Say("  Member ID:        %s", res.MemberID)
-	}
-	if res.Delegated {
-		r.ui.Say("  Signing authority: delegated member")
-	} else {
-		r.ui.Say("  Signing authority: owner")
-	}
-	if res.TKAHead != "" {
-		r.ui.Say("  TKA head:         %s", res.TKAHead)
-	}
-	return nil
-}
-
-func (r *lockRunner) runKick(ctx context.Context, pen, rawHandle string, yes bool) error {
+func (r *lockRunner) runKick(ctx context.Context, pen, rawHandle, rawReason string, yes, asJSON bool) error {
 	qPen, err := resolveLockPenFlag(pen)
 	if err != nil {
 		return err
 	}
 	handle, err := validateLockHandle(rawHandle, false)
+	if err != nil {
+		return err
+	}
+	reason, err := validateKickReason(rawReason)
 	if err != nil {
 		return err
 	}
@@ -1141,12 +1306,29 @@ func (r *lockRunner) runKick(ctx context.Context, pen, rawHandle string, yes boo
 		}
 	}
 
-	res, err := r.svc.Kick(ctx, qPen, handle)
+	res, err := r.svc.Kick(ctx, qPen, handle, reason)
 	if err != nil {
 		return err
 	}
 	if res == nil {
 		return errorf("kick returned empty result")
+	}
+
+	if asJSON {
+		return r.ui.WriteJSON(cliKickOutputJSON{
+			OK:                    true,
+			Pen:                   res.PenZone,
+			Handle:                res.Handle,
+			MemberID:              res.MemberID,
+			Reason:                reason,
+			RevLogSeq:             res.RevLogSeq,
+			DirectPushAttempted:   res.DirectPushAttempted,
+			DirectPushSucceeded:   res.DirectPushSucceeded,
+			ControlRelaySynced:    res.ControlRelaySynced,
+			RegistrarKicked:       res.RegistrarKicked,
+			JournalCleanupWarning: res.JournalCleanupWarning,
+			FailedDirectPushHosts: res.FailedDirectPushHosts,
+		})
 	}
 
 	r.ui.Say("✓ Kicked %s (member_id: %s, pen: %s)", orDash(res.Handle), orDash(res.MemberID), orDash(res.PenZone))
@@ -1168,7 +1350,7 @@ func (r *lockRunner) runKick(ctx context.Context, pen, rawHandle string, yes boo
 	return nil
 }
 
-func (r *lockRunner) runDemote(ctx context.Context, pen, rawHandle string, yes bool) error {
+func (r *lockRunner) runDemote(ctx context.Context, pen, rawHandle string, yes, asJSON bool) error {
 	qPen, err := resolveLockPenFlag(pen)
 	if err != nil {
 		return err
@@ -1192,6 +1374,23 @@ func (r *lockRunner) runDemote(ctx context.Context, pen, rawHandle string, yes b
 	}
 	if res == nil {
 		return errorf("demote returned empty result")
+	}
+
+	if asJSON {
+		return r.ui.WriteJSON(cliDemoteOutputJSON{
+			OK:                    true,
+			Pen:                   res.PenZone,
+			Handle:                res.Handle,
+			MemberID:              res.MemberID,
+			PreviousRole:          res.PreviousRole,
+			NewRole:               res.NewRole,
+			NewRoleEpoch:          res.NewRoleEpoch,
+			RevLogSeq:             res.RevLogSeq,
+			DirectPushAttempted:   res.DirectPushAttempted,
+			DirectPushSucceeded:   res.DirectPushSucceeded,
+			ControlRelaySynced:    res.ControlRelaySynced,
+			FailedDirectPushHosts: res.FailedDirectPushHosts,
+		})
 	}
 
 	r.ui.Say("✓ Demoted %s (%s -> %s, pen: %s)", orDash(res.Handle), orDash(res.PreviousRole), orDash(res.NewRole), orDash(res.PenZone))
@@ -1429,7 +1628,7 @@ func relinkServerDisplayFields(srv LockRelinkServer) (label, nodeKey, sasDisplay
 	return label, nodeKey, sasDisplay
 }
 
-func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serverSASFlags []string, confirmRelink, resumeFlag bool) error {
+func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serverSASFlags []string, confirmRelink, resumeFlag, asJSON bool) error {
 	qPen, err := resolveLockPenFlag(pen)
 	if err != nil {
 		return err
@@ -1465,21 +1664,23 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 			return errorf("relink plan returned empty result")
 		}
 		if plan.ResumingPendingRevocations {
-			r.ui.Say("Pending Pen Lock re-link revocations for %s (%s):", orDash(plan.Handle), orDash(plan.PenZone))
-			if plan.MemberRevoked {
-				r.ui.Say("  ⚠ %s was permanently kicked since this re-link started; the pending re-link token is invalidated.", orDash(plan.Handle))
-				r.ui.Say("  Resuming Step 4 will finish revoking %d remaining old key(s) and clear the pending journal.", plan.PendingRevocations)
-			} else {
-				r.ui.Say("  Steps 1-3 already completed; %d old key/device revocation(s) remain.", plan.PendingRevocations)
-				r.ui.Say("  Resuming Step 4 will finish revoking old keys without minting a second token.")
+			if !asJSON {
+				r.ui.Say("Pending Pen Lock re-link revocations for %s (%s):", orDash(plan.Handle), orDash(plan.PenZone))
+				if plan.MemberRevoked {
+					r.ui.Say("  ⚠ %s was permanently kicked since this re-link started; the pending re-link token is invalidated.", orDash(plan.Handle))
+					r.ui.Say("  Resuming Step 4 will finish revoking %d remaining old key(s) and clear the pending journal.", plan.PendingRevocations)
+				} else {
+					r.ui.Say("  Steps 1-3 already completed; %d old key/device revocation(s) remain.", plan.PendingRevocations)
+					r.ui.Say("  Resuming Step 4 will finish revoking old keys without minting a second token.")
+				}
 			}
 			if !confirmRelink {
 				if !r.ui.IsTerminal() {
-					return errorf("pending relink revocations exist for %q (%d remaining); run '%s lock relink %s --resume' to complete Step 4",
+					return errorf("pending relink revocations exist for %q (%d remaining); run '%s members relink %s --resume' to complete Step 4",
 						handle, plan.PendingRevocations, cliBinaryName(), handle)
 				}
 				if !r.ui.Confirm(fmt.Sprintf("Resume Step 4 revocations (%d remaining) for %s?", plan.PendingRevocations, handle)) {
-					return errorf("aborted: pending relink revocations remain for %q (run '%s lock relink %s --resume' later)", handle, cliBinaryName(), handle)
+					return errorf("aborted: pending relink revocations remain for %q (run '%s members relink %s --resume' later)", handle, cliBinaryName(), handle)
 				}
 			}
 			res, err = r.svc.Relink(ctx, qPen, handle, LockRelinkOpts{Resume: true})
@@ -1490,46 +1691,48 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 			if plan.UnattestedPrePenLock && strings.TrimSpace(plan.MemberID) == "" {
 				return errorf("relink plan for pre-Pen-Lock member %q is missing member_id", handle)
 			}
-			r.ui.Say("Pen Lock I-111 member re-link plan (%s):", orDash(plan.PenZone))
-			r.ui.Say("  Handle:           %s", orDash(plan.Handle))
-			if plan.MemberID != "" {
-				r.ui.Say("  Member ID:        %s", plan.MemberID)
-			}
-			if plan.UnattestedPrePenLock {
-				r.ui.Say("  Note: %s (%s) has no existing Pen Lock attestation yet (pre-Pen-Lock member).", orDash(plan.Handle), plan.MemberID)
-			}
-			r.ui.Say("  Old member keys:  %d", plan.OldMemberPubKeys)
-			if plan.RevocationTargetsHash != "" {
-				r.ui.Say("  Revocation hash:  %s", plan.RevocationTargetsHash)
-			}
-			r.ui.Say("\nLost personal devices to delete & revoke (%d) (labels are self-reported):", len(plan.LostPersonalDevices))
-			if len(plan.LostPersonalDevices) == 0 {
-				r.ui.Say("  (none — no local attestation; control/lost-key devices still revoked)")
-			}
-			for _, dev := range plan.LostPersonalDevices {
-				r.ui.Say("  - %s", dev)
-			}
-			r.ui.Say("\nSurviving servers to re-sign (%d):", len(plan.Servers))
-			if len(plan.Servers) == 0 {
-				r.ui.Say("  (none)")
-			}
-			for _, srv := range plan.Servers {
-				label, nodeKey, sasDisplay := relinkServerDisplayFields(srv)
-				r.ui.Say("  - %s", label)
-				r.ui.Say("      Node key: %s", orDash(nodeKey))
-				r.ui.Say("      SAS:      %s", orDash(sasDisplay))
-			}
-			r.ui.Say("\nHosted sites to re-sign (%d):", len(plan.Sites))
-			if len(plan.Sites) == 0 {
-				r.ui.Say("  (none)")
-			}
-			for _, st := range plan.Sites {
-				r.ui.Say("  - %s (site_seq: %d -> %d, owner_override: false)", st.FQDN, st.CurrentSiteSeq, st.NextSiteSeq)
-				if st.ServerNodePubKeyHex != "" {
-					r.ui.Say("      Server:   nodekey:%s", st.ServerNodePubKeyHex)
+			if !asJSON {
+				r.ui.Say("Pen Lock I-111 member re-link plan (%s):", orDash(plan.PenZone))
+				r.ui.Say("  Handle:           %s", orDash(plan.Handle))
+				if plan.MemberID != "" {
+					r.ui.Say("  Member ID:        %s", plan.MemberID)
 				}
-				if st.SiteSASDisplay != "" {
-					r.ui.Say("      Site SAS: %s", st.SiteSASDisplay)
+				if plan.UnattestedPrePenLock {
+					r.ui.Say("  Note: %s (%s) has no existing Pen Lock attestation yet (pre-Pen-Lock member).", orDash(plan.Handle), plan.MemberID)
+				}
+				r.ui.Say("  Old member keys:  %d", plan.OldMemberPubKeys)
+				if plan.RevocationTargetsHash != "" {
+					r.ui.Say("  Revocation hash:  %s", plan.RevocationTargetsHash)
+				}
+				r.ui.Say("\nLost personal devices to delete & revoke (%d) (labels are self-reported):", len(plan.LostPersonalDevices))
+				if len(plan.LostPersonalDevices) == 0 {
+					r.ui.Say("  (none — no local attestation; control/lost-key devices still revoked)")
+				}
+				for _, dev := range plan.LostPersonalDevices {
+					r.ui.Say("  - %s", dev)
+				}
+				r.ui.Say("\nSurviving servers to re-sign (%d):", len(plan.Servers))
+				if len(plan.Servers) == 0 {
+					r.ui.Say("  (none)")
+				}
+				for _, srv := range plan.Servers {
+					label, nodeKey, sasDisplay := relinkServerDisplayFields(srv)
+					r.ui.Say("  - %s", label)
+					r.ui.Say("      Node key: %s", orDash(nodeKey))
+					r.ui.Say("      SAS:      %s", orDash(sasDisplay))
+				}
+				r.ui.Say("\nHosted sites to re-sign (%d):", len(plan.Sites))
+				if len(plan.Sites) == 0 {
+					r.ui.Say("  (none)")
+				}
+				for _, st := range plan.Sites {
+					r.ui.Say("  - %s (site_seq: %d -> %d, owner_override: false)", st.FQDN, st.CurrentSiteSeq, st.NextSiteSeq)
+					if st.ServerNodePubKeyHex != "" {
+						r.ui.Say("      Server:   nodekey:%s", st.ServerNodePubKeyHex)
+					}
+					if st.SiteSASDisplay != "" {
+						r.ui.Say("      Site SAS: %s", st.SiteSASDisplay)
+					}
 				}
 			}
 
@@ -1633,6 +1836,69 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 	if res.OwnerOverride {
 		return errorf("refusing re-link output: I-111 zero-outage handoff requires owner_override: false")
 	}
+	if !res.MemberRevoked && !res.TokenExpired && !(res.Resumed && strings.TrimSpace(res.Token) == "") {
+		if strings.TrimSpace(res.Token) == "" {
+			return errorf("relink returned an empty token")
+		}
+		if hasURLScheme(res.Token) {
+			return errorf("refusing re-link output: locked-pen tokens must never be URLs")
+		}
+	}
+
+	if asJSON {
+		servers := res.ResignedServers
+		if servers == nil {
+			servers = []string{}
+		}
+		sites := res.ResignedSites
+		if sites == nil {
+			sites = []string{}
+		}
+		tokOut := res.Token
+		if res.MemberRevoked || res.TokenExpired {
+			tokOut = ""
+		}
+		if werr := r.ui.WriteJSON(cliRelinkOutputJSON{
+			OK:                    res.PendingRevocations == 0 && res.RevocationError == "",
+			Pen:                   res.PenZone,
+			Handle:                res.Handle,
+			MemberID:              res.MemberID,
+			ResignedServers:       servers,
+			ResignedSites:         sites,
+			OwnerOverride:         res.OwnerOverride,
+			RevokedOldPubKeys:     res.RevokedOldPubKeys,
+			PendingRevocations:    res.PendingRevocations,
+			RevocationError:       res.RevocationError,
+			RevocationSyncWarning: res.RevocationSyncWarning,
+			JournalSaved:          res.JournalSaved,
+			Resumed:               res.Resumed,
+			MemberRevoked:         res.MemberRevoked,
+			TokenExpired:          res.TokenExpired,
+			Token:                 tokOut,
+			ExpiresAt:             formatRFC3339OrEmpty(res.ExpiresAt),
+		}); werr != nil {
+			return werr
+		}
+		if tokOut != "" && res.JournalSaved && (res.PendingRevocations > 0 || res.RevocationError != "") {
+			_ = r.svc.AckRelinkToken(ctx, qPen, handle)
+		}
+		if res.PendingRevocations > 0 || res.RevocationError != "" {
+			errDetail := strings.TrimSpace(res.RevocationError)
+			if errDetail == "" {
+				errDetail = "incomplete Step 4 revocation"
+			}
+			if res.PendingRevocations == 0 {
+				return errorf("relink revocations completed but journal cleanup failed: %s", errDetail)
+			}
+			if res.JournalSaved {
+				return errorf("relink partially completed: %d revocation target(s) still pending (%s); run '%s members relink %s --resume'",
+					res.PendingRevocations, errDetail, cliBinaryName(), handle)
+			}
+			return errorf("relink partially completed: %d revocation target(s) still pending and pending relink journal was not saved (%s)",
+				res.PendingRevocations, errDetail)
+		}
+		return nil
+	}
 
 	// M-4 / L-3 / Should-Fix #3:
 	//  - Kicked member: omit token and report journal cleared / revocations finished.
@@ -1657,7 +1923,7 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 			expDesc = res.ExpiresAt.UTC().Format(time.RFC3339)
 		}
 		r.ui.Say("\n⚠ WARNING: The previously minted re-link token expired at %s.", expDesc)
-		r.ui.Say("  Do NOT send the expired token. If %s has not joined yet, run '%s lock relink %s' to mint a fresh re-link token.",
+		r.ui.Say("  Do NOT send the expired token. If %s has not joined yet, run '%s members relink %s' to mint a fresh re-link token.",
 			orDash(res.Handle), cliBinaryName(), handle)
 		r.ui.Say("  Re-signed servers: %s", formatListOrNone(res.ResignedServers))
 		r.ui.Say("  Re-signed sites:   %s", formatListOrNone(res.ResignedSites))
@@ -1675,12 +1941,6 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 		r.ui.Say("  Site continuity:   owner_override: false (member retains site namespace continuity)")
 		r.ui.Say("  Revoked lost keys: %d", res.RevokedOldPubKeys)
 	default:
-		if strings.TrimSpace(res.Token) == "" {
-			return errorf("relink returned an empty token")
-		}
-		if hasURLScheme(res.Token) {
-			return errorf("refusing re-link output: locked-pen tokens must never be URLs")
-		}
 		if res.PendingRevocations > 0 || res.RevocationError != "" {
 			r.ui.Say("\nRe-link token for %s (pen: %s) — SAVE THIS TOKEN NOW:", orDash(res.Handle), orDash(res.PenZone))
 		} else if res.Resumed {
@@ -1720,8 +1980,8 @@ func (r *lockRunner) runRelink(ctx context.Context, pen, rawHandle string, serve
 		r.ui.Say("\n⚠ WARNING: Step 4 revocation did NOT finish (%d pending target(s)): %s",
 			res.PendingRevocations, errDetail)
 		if res.JournalSaved {
-			r.ui.Say("  Resume safely without minting a second token: %s lock relink %s --resume", cliBinaryName(), handle)
-			return errorf("relink partially completed: %d revocation target(s) still pending (%s); run '%s lock relink %s --resume'",
+			r.ui.Say("  Resume safely without minting a second token: %s members relink %s --resume", cliBinaryName(), handle)
+			return errorf("relink partially completed: %d revocation target(s) still pending (%s); run '%s members relink %s --resume'",
 				res.PendingRevocations, errDetail, cliBinaryName(), handle)
 		}
 		r.ui.Say("  Pending relink journal could NOT be persisted to disk; fix disk space/permissions and revoke the remaining old keys/devices manually.")
@@ -1845,9 +2105,11 @@ func newLockCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 
 	lockC := &cobra.Command{
 		Use:   "lock",
-		Short: "Manage Pen Lock cryptographic peer, identity, and site verification",
-		Long: "Manage Pen Lock (Layer 1 TKA peer admission + Layer 2 DeviceAttestation,\n" +
-			"SiteAttestation, and per-signer RevocationLog) directly from this native CLI.",
+		Short: "Manage Pen Lock authority keys, genesis, and recovery",
+		Long: "Manage Pen Lock cryptographic authority keys, genesis initialization,\n" +
+			"clock watermark recovery, and post-180d attestation revival.",
+		Args: cobra.ArbitraryArgs,
+		RunE: requireSubcommandRunE,
 	}
 	lockC.PersistentFlags().StringVar(&lockPen, "pen", "", "which pen to manage (short name or full zone; or set HOGMAN_PEN)")
 
@@ -1873,79 +2135,6 @@ func newLockCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 	}
 	initC.Flags().BoolVar(&confirmInit, "confirm-init", false, "confirm K_boot genesis initialization non-interactively (scripts/tests only)")
 
-	var inviteRole string
-	inviteC := &cobra.Command{
-		Use:   "invite <handle>",
-		Short: "Mint a non-URL Pen Lock invite code for a member or admin",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runInvite(cmdContext(cmd), lockPen, args[0], inviteRole)
-		},
-	}
-	inviteC.Flags().StringVar(&inviteRole, "role", penlock.RoleMember, "role for invited member: member or admin (owner is forbidden)")
-
-	connectCodeC := &cobra.Command{
-		Use:   "connect-code",
-		Short: "Mint a genesis-pinned one-time setup code for connecting a machine to this locked pen",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runConnectCode(cmdContext(cmd), lockPen)
-		},
-	}
-
-	var (
-		approveSAS    string
-		approveMember string
-	)
-	approveC := &cobra.Command{
-		Use:   "approve <device-or-nodekey>",
-		Short: "Approve a pending device after out-of-band SAS verification",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runApprove(cmdContext(cmd), lockPen, args[0], approveSAS, approveMember)
-		},
-	}
-	approveC.Flags().StringVar(&approveSAS, "sas", "", "6-digit out-of-band SAS fingerprint shown on the joining device (e.g. 123-456)")
-	approveC.Flags().StringVar(&approveMember, "member", "", "expected owning member handle to verify alongside --sas (required non-interactively)")
-
-	var approveSiteSAS string
-	approveSiteC := &cobra.Command{
-		Use:   "approve-site <fqdn> <device-or-nodekey>",
-		Short: "Sign a SiteAttestation for a headless share server after out-of-band Site SAS verification",
-		Args:  cobra.ExactArgs(2),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runApproveSite(cmdContext(cmd), lockPen, args[0], args[1], approveSiteSAS)
-		},
-	}
-	approveSiteC.Flags().StringVar(&approveSiteSAS, "sas", "", "6-digit out-of-band Site SAS fingerprint shown on the headless server (e.g. 123-456)")
-
-	unshareSiteC := &cobra.Command{
-		Use:   "unshare-site <fqdn>",
-		Short: "Publish a signed SiteAttestation unshare tombstone (node_pubkey = ∅) for a site",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runUnshareSite(cmdContext(cmd), lockPen, args[0], o.yes)
-		},
-	}
-
-	kickC := &cobra.Command{
-		Use:   "kick <handle>",
-		Short: "Revoke a member via RevocationLog, direct WireGuard push, and registrar kick",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runKick(cmdContext(cmd), lockPen, args[0], o.yes)
-		},
-	}
-
-	demoteC := &cobra.Command{
-		Use:   "demote <handle>",
-		Short: "Demote a member's role by bumping role_epoch and pushing revocations",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runDemote(cmdContext(cmd), lockPen, args[0], o.yes)
-		},
-	}
-
 	var (
 		removeReason     string
 		removeSAS        string
@@ -1964,23 +2153,6 @@ func newLockCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 	removeKeyC.Flags().StringVar(&removeSAS, "sas", "", "6-digit SAS verification against the key's SAS fingerprint")
 	removeKeyC.Flags().BoolVar(&confirmRemoveKey, "confirm-remove-key", false, "confirm permanent key removal non-interactively (scripts/tests only)")
 	removeKeyC.Flags().StringArrayVar(&carryRevocations, "carry-revocation", nil, "64-hex hash of a stolen-key revocation entry to explicitly carry forward (repeatable, --reason stolen only)")
-
-	var (
-		relinkServerSAS []string
-		confirmRelink   bool
-		resumeRelink    bool
-	)
-	relinkC := &cobra.Command{
-		Use:   "relink <handle>",
-		Short: "Run I-111 zero-outage member re-link ceremony (owner_override: false)",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runRelink(cmdContext(cmd), lockPen, args[0], relinkServerSAS, confirmRelink, resumeRelink)
-		},
-	}
-	relinkC.Flags().StringArrayVar(&relinkServerSAS, "server-sas", nil, "6-digit SAS fingerprint of each surviving server to verify non-interactively (repeatable; --yes cannot bypass)")
-	relinkC.Flags().BoolVar(&confirmRelink, "confirm-relink", false, "confirm I-111 member re-link non-interactively (scripts/tests only; surviving servers still require --server-sas)")
-	relinkC.Flags().BoolVar(&resumeRelink, "resume", false, "resume interrupted Step 4 old-key revocations from pending_penlock_relink.json without minting a second token")
 
 	var confirmClockReset bool
 	resetClockC := &cobra.Command{
@@ -2005,84 +2177,9 @@ func newLockCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 	lockC.AddCommand(
 		statusC,
 		initC,
-		inviteC,
-		connectCodeC,
-		approveC,
-		approveSiteC,
-		unshareSiteC,
-		kickC,
-		demoteC,
 		removeKeyC,
-		relinkC,
 		resetClockC,
 		reviveC,
 	)
 	return lockC
-}
-
-// newTopLevelPenShortcutCmds exposes plain-English top-level shortcuts for the
-// everyday owner actions (`connect-code`, `approve`, `approve-site`, `invite`)
-// so normal users don't have to remember the `lock` subcommand prefix.
-func newTopLevelPenShortcutCmds(h cliHandlers, u *ui.UI) []*cobra.Command {
-	r := newLockRunner(u, h.lock)
-
-	var ccPen string
-	connectCodeC := &cobra.Command{
-		Use:   "connect-code",
-		Short: "Create a one-time setup code to connect another computer or server",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runConnectCode(cmdContext(cmd), ccPen)
-		},
-	}
-	connectCodeC.Flags().StringVar(&ccPen, "pen", "", "which pen to use (short name or full zone; or set HOGMAN_PEN)")
-
-	var (
-		appPen    string
-		appSAS    string
-		appMember string
-	)
-	approveC := &cobra.Command{
-		Use:   "approve <device-or-nodekey>",
-		Short: "Approve a computer or server joining your pen",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runApprove(cmdContext(cmd), appPen, args[0], appSAS, appMember)
-		},
-	}
-	approveC.Flags().StringVar(&appPen, "pen", "", "which pen to use (short name or full zone; or set HOGMAN_PEN)")
-	approveC.Flags().StringVar(&appSAS, "sas", "", "6-digit verification code shown on the joining machine (e.g. 123-456)")
-	approveC.Flags().StringVar(&appMember, "member", "", "expected owning member handle when approving non-interactively")
-
-	var (
-		appSitePen string
-		appSiteSAS string
-	)
-	approveSiteC := &cobra.Command{
-		Use:   "approve-site <fqdn> <device-or-nodekey>",
-		Short: "Approve a site or control panel hosted by a connected machine",
-		Args:  cobra.ExactArgs(2),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runApproveSite(cmdContext(cmd), appSitePen, args[0], args[1], appSiteSAS)
-		},
-	}
-	approveSiteC.Flags().StringVar(&appSitePen, "pen", "", "which pen to use (short name or full zone; or set HOGMAN_PEN)")
-	approveSiteC.Flags().StringVar(&appSiteSAS, "sas", "", "6-digit site verification code shown on the connected machine (e.g. 123-456)")
-
-	var (
-		invPen  string
-		invRole string
-	)
-	inviteC := &cobra.Command{
-		Use:   "invite <handle>",
-		Short: "Create a private invite code for someone to join your pen",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runInvite(cmdContext(cmd), invPen, args[0], invRole)
-		},
-	}
-	inviteC.Flags().StringVar(&invPen, "pen", "", "which pen to use (short name or full zone; or set HOGMAN_PEN)")
-	inviteC.Flags().StringVar(&invRole, "role", penlock.RoleMember, "role for invited member: member or admin")
-
-	return []*cobra.Command{connectCodeC, approveC, approveSiteC, inviteC}
 }

@@ -21,9 +21,17 @@ import (
 )
 
 type fakePenViewService struct {
-	overview *agent.DashboardOverviewDTO
-	err      error
-	gotPen   string
+	overview       *agent.DashboardOverviewDTO
+	err            error
+	gotPen         string
+	addDeviceFn    func(ctx context.Context, pen string) (string, *agent.DashboardAddDeviceResp, error)
+	rejectNodeFn   func(ctx context.Context, pen string, req agent.DashboardRejectNodeReq) (string, *agent.DashboardRejectNodeResp, error)
+	removeDeviceFn func(ctx context.Context, pen string, deviceID int64) (string, *agent.DashboardRemoveDeviceResp, error)
+	renameSiteFn   func(ctx context.Context, pen, siteName, note string) (string, *agent.DashboardRenameSiteResp, error)
+	removeSiteFn   func(ctx context.Context, pen string, req agent.DashboardRemoveSiteReq) (string, *agent.DashboardRemoveSiteResp, error)
+	auditFn        func(ctx context.Context, pen string) (string, *agent.DashboardAuditResp, error)
+	billingRenewFn func(ctx context.Context, pen string) (string, *agent.DashboardRedirectURLResp, error)
+	penDeleteFn    func(ctx context.Context, pen, confirm string) (string, *agent.DashboardRedirectURLResp, error)
 }
 
 func (f *fakePenViewService) Overview(_ context.Context, pen string) (*agent.DashboardOverviewDTO, error) {
@@ -32,6 +40,70 @@ func (f *fakePenViewService) Overview(_ context.Context, pen string) (*agent.Das
 		return nil, f.err
 	}
 	return f.overview, nil
+}
+
+func (f *fakePenViewService) AddDevice(ctx context.Context, pen string) (string, *agent.DashboardAddDeviceResp, error) {
+	f.gotPen = pen
+	if f.addDeviceFn != nil {
+		return f.addDeviceFn(ctx, pen)
+	}
+	return "", nil, errors.New("AddDevice not stubbed")
+}
+
+func (f *fakePenViewService) RejectNode(ctx context.Context, pen string, req agent.DashboardRejectNodeReq) (string, *agent.DashboardRejectNodeResp, error) {
+	f.gotPen = pen
+	if f.rejectNodeFn != nil {
+		return f.rejectNodeFn(ctx, pen, req)
+	}
+	return "", nil, errors.New("RejectNode not stubbed")
+}
+
+func (f *fakePenViewService) RemoveDevice(ctx context.Context, pen string, deviceID int64) (string, *agent.DashboardRemoveDeviceResp, error) {
+	f.gotPen = pen
+	if f.removeDeviceFn != nil {
+		return f.removeDeviceFn(ctx, pen, deviceID)
+	}
+	return "", nil, errors.New("RemoveDevice not stubbed")
+}
+
+func (f *fakePenViewService) RenameSite(ctx context.Context, pen, siteName, note string) (string, *agent.DashboardRenameSiteResp, error) {
+	f.gotPen = pen
+	if f.renameSiteFn != nil {
+		return f.renameSiteFn(ctx, pen, siteName, note)
+	}
+	return "", nil, errors.New("RenameSite not stubbed")
+}
+
+func (f *fakePenViewService) RemoveSite(ctx context.Context, pen string, req agent.DashboardRemoveSiteReq) (string, *agent.DashboardRemoveSiteResp, error) {
+	f.gotPen = pen
+	if f.removeSiteFn != nil {
+		return f.removeSiteFn(ctx, pen, req)
+	}
+	return "", nil, errors.New("RemoveSite not stubbed")
+}
+
+func (f *fakePenViewService) Audit(ctx context.Context, pen string) (string, *agent.DashboardAuditResp, error) {
+	f.gotPen = pen
+	if f.auditFn != nil {
+		return f.auditFn(ctx, pen)
+	}
+	return "", nil, errors.New("Audit not stubbed")
+}
+
+func (f *fakePenViewService) BillingRenew(ctx context.Context, pen string) (string, *agent.DashboardRedirectURLResp, error) {
+	f.gotPen = pen
+	if f.billingRenewFn != nil {
+		return f.billingRenewFn(ctx, pen)
+	}
+	return "", nil, errors.New("BillingRenew not stubbed")
+}
+
+func (f *fakePenViewService) PenDelete(ctx context.Context, pen, confirm string) (string, *agent.DashboardRedirectURLResp, error) {
+	f.gotPen = pen
+	if f.penDeleteFn != nil {
+		return f.penDeleteFn(ctx, pen, confirm)
+	}
+	return "", nil, errors.New("PenDelete not stubbed")
 }
 
 func assertNoSecretKeysInJSON(t *testing.T, raw string) {
@@ -436,9 +508,9 @@ func TestPendingCommand_EmptyPendingDevicesSitesAndRoles(t *testing.T) {
 			"Pending sites (2):",
 			"con2." + zone, "desktop-2", "777-888",
 			"notes." + zone, "999-000",
-			"hogman approve --pen demo " + pendSrvNK,
-			"hogman approve-site --pen demo con2." + zone + " " + appSrvNK,
-			"hogman approve-site --pen demo notes." + zone + " " + appSrvNK,
+			"hogman devices approve --pen demo " + pendSrvNK,
+			"hogman sites approve --pen demo con2." + zone + " " + appSrvNK,
+			"hogman sites approve --pen demo notes." + zone + " " + appSrvNK,
 		} {
 			if !strings.Contains(s, want) {
 				t.Fatalf("pending output missing %q:\n%s", want, s)
@@ -464,7 +536,7 @@ func TestPendingCommand_EmptyPendingDevicesSitesAndRoles(t *testing.T) {
 		if decoded.PendingCount != 3 || len(decoded.Devices) != 1 || len(decoded.Sites) != 2 {
 			t.Fatalf("unexpected pending JSON counts: %+v", decoded)
 		}
-		if decoded.Devices[0].SASCode != "123-456" || !strings.Contains(decoded.Devices[0].ApproveHint, "hogman approve --pen demo ") {
+		if decoded.Devices[0].SASCode != "123-456" || !strings.Contains(decoded.Devices[0].ApproveHint, "hogman devices approve --pen demo ") {
 			t.Fatalf("unexpected pending device JSON: %+v", decoded.Devices[0])
 		}
 	})
@@ -492,11 +564,11 @@ func TestPendingCommand_EmptyPendingDevicesSitesAndRoles(t *testing.T) {
 			t.Fatalf("rc=%d err=%q", rc, errOut.String())
 		}
 		s := out.String()
-		if strings.Contains(s, "hogman approve --pen") {
-			t.Fatalf("regular member must not be told to run owner-only hogman approve:\n%s", s)
+		if strings.Contains(s, "hogman devices approve --pen") {
+			t.Fatalf("regular member must not be told to run owner-only hogman devices approve:\n%s", s)
 		}
-		if !strings.Contains(s, "hogman approve-site --pen demo app.bob."+zone+" "+srvNK) {
-			t.Fatalf("regular member should get approve-site hint for their own pending site:\n%s", s)
+		if !strings.Contains(s, "hogman sites approve --pen demo app.bob."+zone+" "+srvNK) {
+			t.Fatalf("regular member should get sites approve hint for their own pending site:\n%s", s)
 		}
 		if !strings.Contains(s, "A pen owner must approve pending devices") {
 			t.Fatalf("expected owner-required note for pending devices:\n%s", s)

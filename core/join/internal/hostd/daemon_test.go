@@ -1265,7 +1265,7 @@ func TestDaemonPersistenceReloadZeroAuthKeyLeakAndZeroSigningKeys(t *testing.T) 
 		t.Fatal(err)
 	}
 	wantNodeHex := hex.EncodeToString(rt1.nodePub[:])
-	wantApproveCmd := fmt.Sprintf("hogman lock approve-site %s nodekey:%s --sas %s", addUnattested.Share.FQDN, wantNodeHex, wantBlogSAS.Numeric)
+	wantApproveCmd := fmt.Sprintf("hogman sites approve %s nodekey:%s --sas %s", addUnattested.Share.FQDN, wantNodeHex, wantBlogSAS.Numeric)
 	if addUnattested.PendingSiteApproval.FQDN != addUnattested.Share.FQDN ||
 		addUnattested.PendingSiteApproval.NodePubKeyHex != wantNodeHex ||
 		addUnattested.PendingSiteApproval.SiteSAS != wantBlogSAS.String() ||

@@ -257,7 +257,7 @@ func runIPCRoundTripSuite(t *testing.T, hostsBase string, wantUnix bool) {
 	if addRes.Share.FQDN != wantGrafanaFQDN || addRes.Share.Target != upstream.URL || addRes.Share.Note != "Metrics" {
 		t.Fatalf("unexpected IPCAddShare result: %+v", addRes.Share)
 	}
-	if addRes.PendingSiteApproval == nil || addRes.PendingSiteApproval.FQDN != wantGrafanaFQDN || addRes.PendingSiteApproval.SiteSAS == "" || !strings.Contains(addRes.PendingSiteApproval.ApproveCmd, "hogman lock approve-site") {
+	if addRes.PendingSiteApproval == nil || addRes.PendingSiteApproval.FQDN != wantGrafanaFQDN || addRes.PendingSiteApproval.SiteSAS == "" || !strings.Contains(addRes.PendingSiteApproval.ApproveCmd, "hogman sites approve") {
 		t.Fatalf("expected PendingSiteApproval with SiteSAS and ApproveCmd, got %+v", addRes.PendingSiteApproval)
 	}
 

@@ -1101,10 +1101,10 @@ func printPrimaryConsoleApproval(u *ui.UI, sum *hostd.PenSummary, includeDeviceA
 			u.Say("\n  Option 2 (CLI): Run this command on your main computer:")
 		}
 		if needDevice {
-			u.Say("    %s approve%s %s", bin, penFlag, nodeKey)
+			u.Say("    %s devices approve%s %s", bin, penFlag, nodeKey)
 		}
 		if needSite {
-			u.Say("    %s approve-site%s %s %s", bin, penFlag, sum.ConsoleFQDN, nodeKey)
+			u.Say("    %s sites approve%s %s %s", bin, penFlag, sum.ConsoleFQDN, nodeKey)
 		}
 	}
 	if sum.ConsoleEnabled && sum.ConsoleFQDN != "" {

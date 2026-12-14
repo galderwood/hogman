@@ -320,13 +320,16 @@ func (s *desktopLockService) UnshareSite(ctx context.Context, pen, fqdn string) 
 	}, nil
 }
 
-func (s *desktopLockService) Kick(ctx context.Context, pen, handle string) (*LockKickResult, error) {
+func (s *desktopLockService) Kick(ctx context.Context, pen, handle, reason string) (*LockKickResult, error) {
 	dir, cfg, err := s.resolvePen(pen)
 	if err != nil {
 		return nil, err
 	}
 	var resp agent.PenLockKickResp
-	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/kick", agent.PenLockHandleReq{Handle: handle}, &resp); err != nil {
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/kick", agent.PenLockKickReq{
+		Handle: handle,
+		Reason: strings.TrimSpace(reason),
+	}, &resp); err != nil {
 		return nil, err
 	}
 	return &LockKickResult{

@@ -1562,7 +1562,7 @@ test('My Servers view, cross-pen clickable secondary server card, Share into pen
   assert.deepEqual(machineOverviewRequests[0], {
     primary_zone: alphaZone,
     console_fqdn: consoleFQDN,
-    all: false,
+    all: true,
   });
 
   // Connected pen badges shown in server header.

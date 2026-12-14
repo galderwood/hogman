@@ -46,6 +46,7 @@ type LocalServer struct {
 	Label           string     `json:"label"`
 	SuggestedName   string     `json:"suggested_name"`
 	LockdownTip     string     `json:"lockdown_tip,omitempty"`
+	KnownApp        bool       `json:"known_app,omitempty"`
 	SystemNoise     bool       `json:"system_noise,omitempty"`
 	Blocked         bool       `json:"blocked,omitempty"`
 	BlockedReason   string     `json:"blocked_reason,omitempty"`
@@ -231,6 +232,24 @@ var systemNoiseProcesses = map[string]bool{
 	"sshd":          true,
 	"screensha":     true,
 	"ardagent":      true,
+	// Non-HTTP infrastructure, VM, mesh, mail bridge, and database daemons.
+	"limactl":       true,
+	"colima":        true,
+	"qemu-syst":     true,
+	"gvproxy":       true,
+	"vfkit":         true,
+	"tailscaled":    true,
+	"tailscale":     true,
+	"postgres":      true,
+	"postmaster":    true,
+	"mysqld":        true,
+	"mariadbd":      true,
+	"mongod":        true,
+	"redis-server":  true,
+	"redis-ser":     true,
+	"memcached":     true,
+	"proton-bridge": true,
+	"proton-br":     true,
 }
 
 var slugBadRE = regexp.MustCompile(`[^a-z0-9-]+`)
@@ -278,12 +297,49 @@ func ClassifyBindAddr(raw string) (host string, port int, exp Exposure, ok bool)
 	return h, p, ExposureLAN, true
 }
 
-func inferAppMeta(port int, proc, cmdline string) appSignature {
-	if isHardBlockedPort(port) {
-		return knownPortMeta[port]
+func hasCmdSegmentOrToken(lowCmd, target string) bool {
+	if lowCmd == "" || target == "" {
+		return false
 	}
-	lowProc := strings.ToLower(proc)
-	lowCmd := strings.ToLower(cmdline)
+	for _, field := range strings.Fields(lowCmd) {
+		trimmed := strings.Trim(field, `"'(),;`)
+		if trimmed == "" {
+			continue
+		}
+		parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+			return r == '/' || r == '\\'
+		})
+		for _, seg := range parts {
+			if seg == target || strings.HasPrefix(seg, target+".") || strings.HasPrefix(seg, target+"-") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchAnySubstr(lowProc, lowCmd string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(lowProc, sub) || strings.Contains(lowCmd, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultLoopbackTip(appName string, port int) string {
+	return fmt.Sprintf(`Configure %s to listen on 127.0.0.1:%d instead of 0.0.0.0:%d (for Docker, map "127.0.0.1:%d:%d").`, appName, port, port, port, port)
+}
+
+func inferAppMeta(port int, proc, cmdline string) (appSignature, bool) {
+	if isHardBlockedPort(port) {
+		return knownPortMeta[port], false
+	}
+	if _, dangerous := dangerousLoopbackPorts[port]; dangerous {
+		return knownPortMeta[port], false
+	}
+	lowProc := strings.ToLower(strings.TrimSpace(proc))
+	lowCmd := strings.ToLower(strings.TrimSpace(cmdline))
 
 	switch {
 	case strings.Contains(lowCmd, "cam_proxy"):
@@ -291,49 +347,271 @@ func inferAppMeta(port int, proc, cmdline string) appSignature {
 			label:         "Live camera viewer",
 			suggestedName: "cam",
 			lockdownTip:   "Bind cam_proxy.py to 127.0.0.1 so only Hogman can reach it.",
-		}
-	case strings.Contains(lowProc, "go2rtc") || strings.Contains(lowCmd, "go2rtc"):
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "go2rtc"):
 		return appSignature{
 			label:         "go2rtc (media gateway)",
 			suggestedName: "go2rtc",
 			lockdownTip:   `Bind api.listen to "127.0.0.1:1984" with username, password, and local_auth: true. Do not share raw go2rtc directly to a pen.`,
-		}
+		}, true
 	case strings.Contains(lowCmd, "/hass") || strings.Contains(lowCmd, "homeassistant/__main__"):
-		return knownPortMeta[8123]
-	case strings.Contains(lowProc, "mediamtx") || strings.Contains(lowCmd, "mediamtx"):
+		return knownPortMeta[8123], true
+	case matchAnySubstr(lowProc, lowCmd, "mediamtx"):
 		return appSignature{
 			label:         "MediaMTX",
 			suggestedName: "cam",
 			lockdownTip:   `Set api: no and hlsAddress: 127.0.0.1:8888 in mediamtx.yml.`,
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "jellyseerr") || lowProc == "jellyseer":
+		return appSignature{
+			label:         "Jellyseerr",
+			suggestedName: "jellyseerr",
+			lockdownTip:   defaultLoopbackTip("Jellyseerr", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "jellyfin"):
+		return knownPortMeta[8096], true
+	case matchAnySubstr(lowProc, lowCmd, "ollama"):
+		return knownPortMeta[11434], true
+	case matchAnySubstr(lowProc, lowCmd, "qbittorrent") || lowProc == "qbittorre":
+		return appSignature{
+			label:         "qBittorrent",
+			suggestedName: "qbittorrent",
+			lockdownTip:   fmt.Sprintf(`In qBittorrent Settings -> Web UI, set IP address to 127.0.0.1 (port %d).`, port),
+		}, true
+	case lowProc == "plex" || strings.HasPrefix(lowProc, "plexmedia") || strings.HasPrefix(lowProc, `plex\x20`) ||
+		strings.Contains(lowCmd, "plexmediaserver") || strings.Contains(lowCmd, "plex media server"):
+		return knownPortMeta[32400], true
+	case matchAnySubstr(lowProc, lowCmd, "transmission") || lowProc == "transmiss":
+		return appSignature{
+			label:         "Transmission",
+			suggestedName: "transmission",
+			lockdownTip:   `Set "rpc-bind-address": "127.0.0.1" in Transmission's settings.json.`,
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "syncthing"):
+		if port == 22000 {
+			return appSignature{
+				label:         "Syncthing (sync)",
+				suggestedName: "syncthing",
+				lockdownTip:   fmt.Sprintf(`Syncthing sync traffic on port %d is not a web UI; share Syncthing's web GUI port (default 8384) instead.`, port),
+			}, false
 		}
-	case strings.Contains(lowProc, "jellyfin") || strings.Contains(lowCmd, "jellyfin"):
-		return knownPortMeta[8096]
-	case strings.Contains(lowProc, "ollama") || strings.Contains(lowCmd, "ollama"):
-		return knownPortMeta[11434]
-	case strings.Contains(lowCmd, "vite"):
-		return knownPortMeta[5173]
+		return appSignature{
+			label:         "Syncthing",
+			suggestedName: "syncthing",
+			lockdownTip:   fmt.Sprintf(`In Syncthing Settings -> GUI, set GUI Listen Address to 127.0.0.1:%d.`, port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "sonarr"):
+		return appSignature{
+			label:         "Sonarr",
+			suggestedName: "sonarr",
+			lockdownTip:   defaultLoopbackTip("Sonarr", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "radarr"):
+		return appSignature{
+			label:         "Radarr",
+			suggestedName: "radarr",
+			lockdownTip:   defaultLoopbackTip("Radarr", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "lidarr"):
+		return appSignature{
+			label:         "Lidarr",
+			suggestedName: "lidarr",
+			lockdownTip:   defaultLoopbackTip("Lidarr", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "bazarr"):
+		return appSignature{
+			label:         "Bazarr",
+			suggestedName: "bazarr",
+			lockdownTip:   defaultLoopbackTip("Bazarr", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "prowlarr"):
+		return appSignature{
+			label:         "Prowlarr",
+			suggestedName: "prowlarr",
+			lockdownTip:   defaultLoopbackTip("Prowlarr", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "readarr"):
+		return appSignature{
+			label:         "Readarr",
+			suggestedName: "readarr",
+			lockdownTip:   defaultLoopbackTip("Readarr", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "overseerr"):
+		return appSignature{
+			label:         "Overseerr",
+			suggestedName: "overseerr",
+			lockdownTip:   defaultLoopbackTip("Overseerr", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "tautulli"):
+		return appSignature{
+			label:         "Tautulli",
+			suggestedName: "tautulli",
+			lockdownTip:   defaultLoopbackTip("Tautulli", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "navidrome"):
+		return appSignature{
+			label:         "Navidrome",
+			suggestedName: "navidrome",
+			lockdownTip:   defaultLoopbackTip("Navidrome", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "audiobookshelf") || lowProc == "audiobook":
+		return appSignature{
+			label:         "Audiobookshelf",
+			suggestedName: "audiobookshelf",
+			lockdownTip:   defaultLoopbackTip("Audiobookshelf", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "calibre-web", "calibreweb") || hasCmdSegmentOrToken(lowCmd, "cps.py"):
+		return appSignature{
+			label:         "Calibre-Web",
+			suggestedName: "calibre",
+			lockdownTip:   defaultLoopbackTip("Calibre-Web", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "paperless"):
+		return appSignature{
+			label:         "Paperless-ngx",
+			suggestedName: "paperless",
+			lockdownTip:   defaultLoopbackTip("Paperless-ngx", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "portainer"):
+		return appSignature{
+			label:         "Portainer",
+			suggestedName: "portainer",
+			lockdownTip:   defaultLoopbackTip("Portainer", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "grafana") || lowProc == "grafana-s":
+		return appSignature{
+			label:         "Grafana",
+			suggestedName: "grafana",
+			lockdownTip:   `Set http_addr = 127.0.0.1 in grafana.ini.`,
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "prometheus") || lowProc == "prometheu":
+		return appSignature{
+			label:         "Prometheus",
+			suggestedName: "prometheus",
+			lockdownTip:   fmt.Sprintf(`Start Prometheus with --web.listen-address=127.0.0.1:%d.`, port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "uptime-kuma", "uptime_kuma", "uptimekuma") || lowProc == "uptime-ku":
+		return appSignature{
+			label:         "Uptime Kuma",
+			suggestedName: "uptime-kuma",
+			lockdownTip:   defaultLoopbackTip("Uptime Kuma", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "gitea"):
+		return appSignature{
+			label:         "Gitea",
+			suggestedName: "gitea",
+			lockdownTip:   `Set HTTP_ADDR = 127.0.0.1 in Gitea's app.ini.`,
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "forgejo"):
+		return appSignature{
+			label:         "Forgejo",
+			suggestedName: "forgejo",
+			lockdownTip:   `Set HTTP_ADDR = 127.0.0.1 in Forgejo's app.ini.`,
+		}, true
+	case lowProc == "ghost" || hasCmdSegmentOrToken(lowCmd, "ghost"):
+		return knownPortMeta[2368], true
+	case matchAnySubstr(lowProc, lowCmd, "open-webui", "open_webui", "openwebui"):
+		return appSignature{
+			label:         "Open WebUI",
+			suggestedName: "open-webui",
+			lockdownTip:   defaultLoopbackTip("Open WebUI", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "pihole", "pi-hole"):
+		return appSignature{
+			label:         "Pi-hole",
+			suggestedName: "pihole",
+			lockdownTip:   defaultLoopbackTip("Pi-hole", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "adguardhome", "adguard-home") || lowProc == "adguardho":
+		return appSignature{
+			label:         "AdGuard Home",
+			suggestedName: "adguard",
+			lockdownTip:   defaultLoopbackTip("AdGuard Home", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "vaultwarden") || lowProc == "vaultward":
+		return appSignature{
+			label:         "Vaultwarden",
+			suggestedName: "vaultwarden",
+			lockdownTip:   `Set ROCKET_ADDRESS=127.0.0.1 in Vaultwarden's configuration.`,
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "nextcloud"):
+		return appSignature{
+			label:         "Nextcloud",
+			suggestedName: "nextcloud",
+			lockdownTip:   defaultLoopbackTip("Nextcloud", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "mealie"):
+		return appSignature{
+			label:         "Mealie",
+			suggestedName: "mealie",
+			lockdownTip:   defaultLoopbackTip("Mealie", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "freshrss"):
+		return appSignature{
+			label:         "FreshRSS",
+			suggestedName: "freshrss",
+			lockdownTip:   defaultLoopbackTip("FreshRSS", port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "miniflux"):
+		return appSignature{
+			label:         "Miniflux",
+			suggestedName: "miniflux",
+			lockdownTip:   fmt.Sprintf(`Set LISTEN_ADDR=127.0.0.1:%d for Miniflux.`, port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "photoprism") || lowProc == "photopris":
+		return appSignature{
+			label:         "PhotoPrism",
+			suggestedName: "photoprism",
+			lockdownTip:   `Set PHOTOPRISM_HTTP_HOST=127.0.0.1.`,
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "stirling-pdf", "stirling_pdf", "stirlingpdf") || lowProc == "stirling-":
+		return appSignature{
+			label:         "Stirling-PDF",
+			suggestedName: "stirling-pdf",
+			lockdownTip:   defaultLoopbackTip("Stirling-PDF", port),
+		}, true
+	case lowProc == "n8n" || hasCmdSegmentOrToken(lowCmd, "n8n"):
+		return appSignature{
+			label:         "n8n",
+			suggestedName: "n8n",
+			lockdownTip:   `Set N8N_LISTEN_ADDRESS=127.0.0.1.`,
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "filebrowser", "file-browser") || lowProc == "filebrows":
+		return appSignature{
+			label:         "File Browser",
+			suggestedName: "files",
+			lockdownTip:   fmt.Sprintf(`Run filebrowser with --address 127.0.0.1 --port %d.`, port),
+		}, true
+	case matchAnySubstr(lowProc, lowCmd, "code-server") || lowProc == "code-serv":
+		return appSignature{
+			label:         "code-server",
+			suggestedName: "code",
+			lockdownTip:   fmt.Sprintf(`Set bind-addr: 127.0.0.1:%d in code-server's config.yaml.`, port),
+		}, true
+	case lowProc == "vite" || hasCmdSegmentOrToken(lowCmd, "vite"):
+		return knownPortMeta[5173], true
 	case strings.Contains(lowCmd, "next-server") || strings.Contains(lowCmd, "next dev") || strings.Contains(lowCmd, "next start"):
 		return appSignature{
 			label:         "Next.js",
 			suggestedName: "app",
 			lockdownTip:   `Pass "-H 127.0.0.1" (next dev -H 127.0.0.1).`,
-		}
+		}, true
 	case strings.Contains(lowProc, "caddy"):
 		return appSignature{
 			label:         "Caddy web server",
 			suggestedName: "web",
 			lockdownTip:   `Bind Caddy sites to 127.0.0.1:<port> when serving behind Hogman.`,
-		}
+		}, true
 	case strings.Contains(lowProc, "nginx"):
 		return appSignature{
 			label:         "nginx",
 			suggestedName: "web",
 			lockdownTip:   `Use "listen 127.0.0.1:<port>;" in your nginx server block.`,
-		}
+		}, true
 	}
 
 	if sig, ok := knownPortMeta[port]; ok {
-		return sig
+		return sig, false
 	}
 
 	label := cleanProcessLabel(proc, cmdline)
@@ -344,7 +622,7 @@ func inferAppMeta(port int, proc, cmdline string) appSignature {
 		label:         label,
 		suggestedName: sanitizeSuggestedName(label, port),
 		lockdownTip:   fmt.Sprintf(`Configure this app to listen on 127.0.0.1:%d instead of 0.0.0.0:%d (for Docker, map "127.0.0.1:%d:%d").`, port, port, port, port),
-	}
+	}, false
 }
 
 func sanitizeProcessName(proc string) string {
@@ -492,12 +770,27 @@ func sanitizeSuggestedName(label string, port int) string {
 	return s
 }
 
-func isSystemNoise(port int, proc string, hasShare bool) bool {
+func isSystemNoise(port int, proc, cmdline string, hasShare bool) bool {
 	if hasShare || isHardBlockedPort(port) {
 		return false
 	}
-	low := strings.ToLower(strings.TrimSpace(proc))
-	if systemNoiseProcesses[low] {
+	lowProc := strings.ToLower(strings.TrimSpace(proc))
+	lowCmd := strings.ToLower(strings.TrimSpace(cmdline))
+	if systemNoiseProcesses[lowProc] {
+		return true
+	}
+	if strings.HasPrefix(lowProc, "qemu-system-") || strings.Contains(lowCmd, "qemu-system-") {
+		return true
+	}
+	// Proton Mail Bridge / local SMTP & IMAP bridge ports.
+	if port == 1025 || port == 1143 {
+		return true
+	}
+	if lowProc == "bridge" && strings.Contains(lowCmd, "proton") {
+		return true
+	}
+	// Syncthing sync protocol listener (non-HTTP).
+	if port == 22000 && (lowProc == "" || strings.Contains(lowProc, "syncthing") || strings.Contains(lowCmd, "syncthing")) {
 		return true
 	}
 	if _, known := knownPortMeta[port]; known {
@@ -667,7 +960,7 @@ func AggregateListeners(raw []RawListener, excludePorts map[int]bool, shares []A
 	out := make([]LocalServer, 0, len(byPort))
 	for _, a := range byPort {
 		refs := shareByPort[a.port]
-		noise := isSystemNoise(a.port, a.proc, len(refs) > 0)
+		noise := isSystemNoise(a.port, a.proc, a.cmd, len(refs) > 0)
 		if noise && !includeAll {
 			continue
 		}
@@ -689,7 +982,7 @@ func AggregateListeners(raw []RawListener, excludePorts map[int]bool, shares []A
 			target = fmt.Sprintf("http://[::1]:%d", a.port)
 		}
 
-		sig := inferAppMeta(a.port, a.proc, a.cmd)
+		sig, matchedSig := inferAppMeta(a.port, a.proc, a.cmd)
 		tip := ""
 		if exp == ExposureLAN || exp == ExposureUnknown {
 			tip = sig.lockdownTip
@@ -697,6 +990,9 @@ func AggregateListeners(raw []RawListener, excludePorts map[int]bool, shares []A
 
 		_, blockedReason, blocked := hardBlockedPortInfo(a.port)
 		dangerToken, dangerReason, _ := dangerousTargetInfo(a.port, nil)
+		_, knownPort := knownPortMeta[a.port]
+		knownWebPort := knownPort && !blocked && dangerToken == ""
+		knownApp := !noise && !blocked && dangerToken == "" && (len(refs) > 0 || matchedSig || knownWebPort)
 
 		out = append(out, LocalServer{
 			Port:            a.port,
@@ -708,6 +1004,7 @@ func AggregateListeners(raw []RawListener, excludePorts map[int]bool, shares []A
 			Label:           sig.label,
 			SuggestedName:   sig.suggestedName,
 			LockdownTip:     tip,
+			KnownApp:        knownApp,
 			SystemNoise:     noise,
 			Blocked:         blocked,
 			BlockedReason:   blockedReason,
@@ -718,6 +1015,14 @@ func AggregateListeners(raw []RawListener, excludePorts map[int]bool, shares []A
 	}
 
 	sort.Slice(out, func(i, j int) bool {
+		iShared := len(out[i].SharedAs) > 0
+		jShared := len(out[j].SharedAs) > 0
+		if iShared != jShared {
+			return iShared
+		}
+		if out[i].KnownApp != out[j].KnownApp {
+			return out[i].KnownApp
+		}
 		if out[i].SystemNoise != out[j].SystemNoise {
 			return !out[i].SystemNoise
 		}

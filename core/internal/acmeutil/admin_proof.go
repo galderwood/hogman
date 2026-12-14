@@ -174,7 +174,7 @@ func SignAdminACMEProof(priv ed25519.PrivateKey, action, challengeFQDN, value st
 	normFQDN := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(challengeFQDN)), ".")
 	rest, ok := strings.CutPrefix(normFQDN, "_acme-challenge.")
 	if !ok {
-		return nil, fmt.Errorf("challenge FQDN %q must begin with _acme-challenge.", challengeFQDN)
+		return nil, fmt.Errorf("challenge FQDN %q must begin with %q", challengeFQDN, "_acme-challenge.")
 	}
 	pub, ok := priv.Public().(ed25519.PublicKey)
 	if !ok || len(pub) != ed25519.PublicKeySize {

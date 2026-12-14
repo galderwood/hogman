@@ -80,6 +80,7 @@
     // Inline Connect a server state (Servers view)
     connectOS: "unix",
     connectCode: "",
+    connectPanelExpanded: null, // null = automatic based on server count; true/false = user toggle override
     connectBaselinePendingKeys: null,
     connectReqSeq: 0,
     connectGenInFlight: false,
@@ -173,6 +174,8 @@
     serversPendingSection: document.getElementById("servers-pending-section"),
     serversPendingCount: document.getElementById("servers-pending-count"),
     serversPendingList: document.getElementById("servers-pending-list"),
+    connectServerToggle: document.getElementById("connect-server-toggle"),
+    connectServerBody: document.getElementById("connect-server-body"),
     connectOsUnix: document.getElementById("connect-os-unix"),
     connectOsWin: document.getElementById("connect-os-win"),
     connectInstallHint: document.getElementById("connect-install-hint"),
@@ -1058,6 +1061,7 @@
     if (view === "servers") {
       renderConnectOSContent();
       syncConnectControls();
+      syncConnectPanelExpanded(getCurrentMachineCount());
     }
     if (view === "activity" && me.isAdmin && state.auditLoadedZone !== state.activeZone) {
       loadActivity(false);
@@ -1094,6 +1098,7 @@
   function clearConnectCodeState() {
     state.connectCode = "";
     state.connectBaselinePendingKeys = null;
+    state.connectPanelExpanded = null;
     els.connectCodeValue.textContent = "";
     els.connectCodeExpiry.textContent = "";
     els.connectCodeBox.hidden = true;
@@ -1433,9 +1438,15 @@
     }
 
     if (m.sharesOnly) {
+      const shortPen = shortPenLabel(state.activeZone);
+      const shareCmd = shortPen && DNS_LABEL_RE.test(shortPen) ? "hogman share --pen " + shortPen : "hogman share";
       const hint = el("div", "row-hint");
-      hint.appendChild(document.createTextNode("Share folders or apps from Terminal on this computer using "));
-      hint.appendChild(el("code", "", "hogman share"));
+      hint.appendChild(
+        document.createTextNode(
+          "Connected as shares-only (remote management lives on this server's primary pen). Share from Terminal on that computer with "
+        )
+      );
+      hint.appendChild(el("code", "", shareCmd));
       hint.appendChild(document.createTextNode("."));
       left.appendChild(hint);
     } else if (m.needsSiteApproval && m.siteSASCode) {
@@ -1837,6 +1848,25 @@
     els.connectListeningRow.hidden = !cmd;
   }
 
+  function getCurrentMachineCount() {
+    const ov = state.overview;
+    return ov && Array.isArray(ov.machines) ? ov.machines.length : 0;
+  }
+
+  function isConnectPanelExpanded(serverCount) {
+    if (state.connectPanelExpanded !== null) {
+      return state.connectPanelExpanded;
+    }
+    return Boolean(state.connectCode) || serverCount === 0;
+  }
+
+  function syncConnectPanelExpanded(serverCount) {
+    const expanded = isConnectPanelExpanded(serverCount);
+    els.connectServerBody.hidden = !expanded;
+    els.connectServerToggle.setAttribute("aria-expanded", String(expanded));
+    els.connectServerToggle.textContent = expanded ? "Hide" : "+ Connect a server";
+  }
+
   function syncConnectControls() {
     const canConnect = canApproveOwnPenLockDevices();
     els.connectNonSignerNote.hidden = canConnect;
@@ -1908,6 +1938,7 @@
     // 2. Inline connect flow
     syncConnectControls();
     renderConnectOSContent();
+    syncConnectPanelExpanded(machines.length);
 
     // 3. Connected servers
     els.serversList.replaceChildren();
@@ -2626,8 +2657,14 @@
     // 4. Connection health card
     const syncCard = el("div", "setting-card");
     syncCard.appendChild(el("div", "setting-label", "Connection health"));
-    const syncedAt = pen.lastSynced ? formatRelativeTime(pen.lastSynced) : "Connected";
-    syncCard.appendChild(el("div", "setting-value", syncedAt));
+    const isSyncStale = pen.warnings.some((w) => /not synced|stale/i.test(String(w || "")));
+    syncCard.appendChild(
+      el("div", isSyncStale ? "setting-value warn-text" : "setting-value", isSyncStale ? "Sync delayed" : "Connected")
+    );
+    const lastChecked = pen.lastSynced ? formatRelativeTime(pen.lastSynced) : "";
+    if (lastChecked) {
+      syncCard.appendChild(el("div", "muted", "Last checked: " + lastChecked));
+    }
     syncCard.appendChild(el("div", "muted", "Pen address: " + (pen.zone || "—")));
     els.settingsBody.appendChild(syncCard);
 
@@ -3403,6 +3440,12 @@
   });
 
   // Inline Connect a server events (Servers view)
+  els.connectServerToggle.addEventListener("click", () => {
+    const serverCount = getCurrentMachineCount();
+    const isCurrentlyExpanded = isConnectPanelExpanded(serverCount);
+    state.connectPanelExpanded = !isCurrentlyExpanded;
+    syncConnectPanelExpanded(serverCount);
+  });
   els.connectOsUnix.addEventListener("click", () => {
     state.connectOS = "unix";
     renderConnectOSContent();
@@ -3436,7 +3479,11 @@
       }
       state.connectCode = token;
       state.connectBaselinePendingKeys = snapshotPendingKeys();
+      if (state.connectPanelExpanded === false) {
+        state.connectPanelExpanded = null;
+      }
       renderConnectCommand();
+      syncConnectPanelExpanded(getCurrentMachineCount());
       els.connectCodeExpiry.textContent = formatExpiresIn(res.expires_at);
       els.connectGenCodeBtn.textContent = "Generate a new command";
       schedulePoll();

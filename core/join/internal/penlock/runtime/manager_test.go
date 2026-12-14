@@ -1808,3 +1808,179 @@ func TestManagerMergeLocalMemberDelegation(t *testing.T) {
 		t.Fatal("MergeLocalMemberDelegation MUST reject forged signer")
 	}
 }
+
+func TestSyncFromControlQuietPenUpdatesLastSyncedWithoutAdvancingWatermark(t *testing.T) {
+	ctx := context.Background()
+	f := newManagerFixture(t, false)
+	memberID := mustUUIDv7(t)
+	ownerNode := makeTestHash(0x61)
+	serverNode := makeTestHash(0x62)
+	memberPub, _ := mustGenEd25519(t)
+	roguePub, roguePriv := mustGenEd25519(t)
+
+	issued := f.now - 100
+	expires := f.now + penlock.MaxTTLSeconds - 100
+	devRaw := f.signDirectDevice(t, f.ownerPriv, ownerNode, memberID, "alice", penlock.KindPersonal, penlock.RoleOwner, 1, issued, expires)
+	delRaw := f.signDelegation(t, f.ownerPriv, memberPub, memberID, "bob", issued, expires)
+	siteRaw := f.signDirectSite(t, f.ownerPriv, "files.demo.example.net", serverNode[:], memberID, 1, false, issued, expires)
+	revRaw, err := penlock.SignRevocationEntry(f.ownerPriv, penlock.RevocationEntry{
+		PenZone:     "demo.example.net",
+		TKAStateID:  f.stateID[:],
+		SignerKeyID: f.ownerPub,
+		Seq:         1,
+		PrevHash:    make([]byte, penlock.HashSize),
+		KeyAddedAUM: f.genesis[:],
+		IssuedAt:    issued,
+		Revocations: []penlock.RevocationTarget{
+			{TargetType: penlock.RevTargetNodePubKey, PubKey: makeTestHashSlice(0x77)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SignRevocationEntry: %v", err)
+	}
+
+	syncPayload := func(p StateUploadPayload) *SyncResult {
+		t.Helper()
+		p.PenZone = "demo.example.net"
+		raw, err := json.Marshal(p)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost {
+				return jsonHTTPResponse(http.StatusOK, `{}`), nil
+			}
+			return jsonHTTPResponse(http.StatusOK, string(raw)), nil
+		})}
+		res, err := f.mgr.SyncFromControl(ctx, hc, "demo.example.net")
+		if err != nil {
+			t.Fatalf("SyncFromControl: %v", err)
+		}
+		return res
+	}
+
+	// Initial sync populates all four Owner-signed artifact types.
+	res0 := syncPayload(StateUploadPayload{
+		RevocationEntries:  []string{base64.StdEncoding.EncodeToString(revRaw)},
+		MemberDelegations:  []string{base64.StdEncoding.EncodeToString(delRaw)},
+		DeviceAttestations: []string{base64.StdEncoding.EncodeToString(devRaw)},
+		SiteAttestations:   []string{base64.StdEncoding.EncodeToString(siteRaw)},
+	})
+	if res0.StaleWarning {
+		t.Fatalf("initial sync should not set StaleWarning: %+v", res0)
+	}
+	initialWM := f.mgr.PinStateSnapshot().OwnerWatermarkUnix
+	if initialWM != issued {
+		t.Fatalf("initial OwnerWatermarkUnix = %d, want %d", initialWM, issued)
+	}
+
+	// Quiet healthy pen: advancing clock >24h and syncing valid UNCHANGED
+	// Owner-signed artifacts advances LastSyncedUnix and suppresses false
+	// StaleWarning while NEVER advancing OwnerWatermarkUnix.
+	quietCases := []struct {
+		name    string
+		payload StateUploadPayload
+	}{
+		{
+			name:    "unchanged_direct_device_attestation",
+			payload: StateUploadPayload{DeviceAttestations: []string{base64.StdEncoding.EncodeToString(devRaw)}},
+		},
+		{
+			name:    "unchanged_member_delegation",
+			payload: StateUploadPayload{MemberDelegations: []string{base64.StdEncoding.EncodeToString(delRaw)}},
+		},
+		{
+			name:    "unchanged_direct_site_attestation",
+			payload: StateUploadPayload{SiteAttestations: []string{base64.StdEncoding.EncodeToString(siteRaw)}},
+		},
+		{
+			name:    "unchanged_persisted_revocation_entry",
+			payload: StateUploadPayload{RevocationEntries: []string{base64.StdEncoding.EncodeToString(revRaw)}},
+		},
+	}
+	for _, tc := range quietCases {
+		t.Run(tc.name, func(t *testing.T) {
+			prevSynced := f.mgr.PinStateSnapshot().LastSyncedUnix
+			f.now += StaleSyncThresholdSeconds + 3600
+			res := syncPayload(tc.payload)
+			if res.StaleWarning {
+				t.Fatalf("quiet healthy pen (%s) falsely set StaleWarning == true", tc.name)
+			}
+			if res.AddedRevocations != 0 || res.UpdatedDelegations != 0 || res.UpdatedDeviceAttestations != 0 || res.UpdatedSiteAttestations != 0 {
+				t.Fatalf("quiet sync (%s) should not report fresh additions/updates: %+v", tc.name, res)
+			}
+			snap := f.mgr.PinStateSnapshot()
+			if snap.LastSyncedUnix != f.now || snap.LastSyncedUnix <= prevSynced {
+				t.Fatalf("LastSyncedUnix = %d (prev %d), want %d", snap.LastSyncedUnix, prevSynced, f.now)
+			}
+			if snap.OwnerWatermarkUnix != initialWM {
+				t.Fatalf("OwnerWatermarkUnix advanced to %d, want unchanged %d", snap.OwnerWatermarkUnix, initialWM)
+			}
+		})
+	}
+
+	// Empty {} control response (wiped/amnesiac relay) after >24h MUST NOT advance LastSyncedUnix.
+	lastGoodSync := f.mgr.PinStateSnapshot().LastSyncedUnix
+	f.now += StaleSyncThresholdSeconds + 3600
+	resEmpty := syncPayload(StateUploadPayload{})
+	if !resEmpty.StaleWarning {
+		t.Fatal("empty {} response after >24h MUST trigger StaleWarning")
+	}
+	if got := f.mgr.PinStateSnapshot().LastSyncedUnix; got != lastGoodSync {
+		t.Fatalf("empty {} response advanced LastSyncedUnix to %d, want %d", got, lastGoodSync)
+	}
+	if got := f.mgr.PinStateSnapshot().OwnerWatermarkUnix; got != initialWM {
+		t.Fatalf("empty {} response changed OwnerWatermarkUnix to %d, want %d", got, initialWM)
+	}
+
+	// Forged-only control response after >24h MUST NOT advance LastSyncedUnix.
+	forgedDev := f.signDirectDevice(t, roguePriv, makeTestHash(0x63), memberID, "mallory", penlock.KindPersonal, penlock.RoleMember, 1, f.now-10, f.now+3600)
+	forgedDel := f.signDelegation(t, roguePriv, roguePub, memberID, "mallory", f.now-10, f.now+3600)
+	forgedSite := f.signDirectSite(t, roguePriv, "evil.demo.example.net", serverNode[:], memberID, 1, false, f.now-10, f.now+3600)
+	forgedRev, err := penlock.SignRevocationEntry(roguePriv, penlock.RevocationEntry{
+		PenZone:     "demo.example.net",
+		TKAStateID:  f.stateID[:],
+		SignerKeyID: roguePub,
+		Seq:         1,
+		PrevHash:    make([]byte, penlock.HashSize),
+		KeyAddedAUM: f.genesis[:],
+		IssuedAt:    f.now - 10,
+		Revocations: []penlock.RevocationTarget{
+			{TargetType: penlock.RevTargetNodePubKey, PubKey: makeTestHashSlice(0x78)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SignRevocationEntry(forged): %v", err)
+	}
+	resForged := syncPayload(StateUploadPayload{
+		RevocationEntries:  []string{base64.StdEncoding.EncodeToString(forgedRev)},
+		MemberDelegations:  []string{base64.StdEncoding.EncodeToString(forgedDel)},
+		DeviceAttestations: []string{base64.StdEncoding.EncodeToString(forgedDev)},
+		SiteAttestations:   []string{base64.StdEncoding.EncodeToString(forgedSite)},
+	})
+	if resForged.RejectedArtifacts != 4 {
+		t.Fatalf("forged response RejectedArtifacts = %d, want 4", resForged.RejectedArtifacts)
+	}
+	if !resForged.StaleWarning {
+		t.Fatal("forged-only response after >24h MUST trigger StaleWarning")
+	}
+	if got := f.mgr.PinStateSnapshot().LastSyncedUnix; got != lastGoodSync {
+		t.Fatalf("forged-only response advanced LastSyncedUnix to %d, want %d", got, lastGoodSync)
+	}
+
+	// Rollback-only response (older Owner-signed attestation rejected for lower issued_at)
+	// MUST NOT advance LastSyncedUnix either.
+	olderDev := f.signDirectDevice(t, f.ownerPriv, ownerNode, memberID, "alice", penlock.KindPersonal, penlock.RoleOwner, 1, issued-50, expires-50)
+	resRollback := syncPayload(StateUploadPayload{
+		DeviceAttestations: []string{base64.StdEncoding.EncodeToString(olderDev)},
+	})
+	if resRollback.RejectedArtifacts != 1 {
+		t.Fatalf("rollback response RejectedArtifacts = %d, want 1", resRollback.RejectedArtifacts)
+	}
+	if !resRollback.StaleWarning {
+		t.Fatal("rollback-only response after >24h MUST trigger StaleWarning")
+	}
+	if got := f.mgr.PinStateSnapshot().LastSyncedUnix; got != lastGoodSync {
+		t.Fatalf("rollback-only response advanced LastSyncedUnix to %d, want %d", got, lastGoodSync)
+	}
+}

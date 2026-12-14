@@ -145,8 +145,19 @@ async function flushMicrotasks(rounds = 32) {
 }
 
 async function bootDashboardApp(pendingApprovals, opts = {}) {
-  const zone = 'alpha.pens.example.test';
+  const zone = opts.defaultZone || 'alpha.pens.example.test';
   const machines = Array.isArray(opts.machines) ? opts.machines : [];
+  const pensList = Array.isArray(opts.pens)
+    ? opts.pens
+    : [
+        {
+          zone,
+          short_name: 'alpha',
+          running: true,
+          supports_dashboard: true,
+          pending_count: pendingApprovals.length,
+        },
+      ];
   const byId = new Map();
   const getById = (id) => {
     if (!byId.has(id)) byId.set(id, new FakeNode('div', id));
@@ -206,50 +217,74 @@ async function bootDashboardApp(pendingApprovals, opts = {}) {
         async json() {
           return {
             default_pen: zone,
-            pens: [
-              {
-                zone,
-                short_name: 'alpha',
-                running: true,
-                supports_dashboard: true,
-                pending_count: pendingApprovals.length,
-              },
-            ],
+            pens: pensList,
           };
         },
       };
     }
-    if (method === 'GET' && reqPath === `/api/pens/${encodeURIComponent(zone)}/overview`) {
+    const overviewMatch = method === 'GET' && reqPath.match(/^\/api\/pens\/([^/]+)\/overview$/);
+    if (overviewMatch) {
+      const reqZone = decodeURIComponent(overviewMatch[1]);
+      if (opts.overviewHandler) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return opts.overviewHandler(reqZone);
+          },
+        };
+      }
+      if (reqZone === zone) {
+        const penData = Object.assign(
+          {
+            zone,
+            pen_lock_enabled: true,
+            gate_origin: 'https://alpha.gate.example.test',
+          },
+          penOverride,
+        );
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              pen: penData,
+              me: Object.assign(
+                {
+                  handle: 'alice',
+                  role: 'owner',
+                  is_owner: true,
+                  is_admin: true,
+                  can_sign_penlock: true,
+                  can_approve_own_devices: true,
+                  owners: 1,
+                },
+                meOverride,
+              ),
+              pending_approvals: pendingApprovals,
+              machines,
+              sites: [],
+              devices: [],
+              members: [],
+            };
+          },
+        };
+      }
+    }
+    const connectCodeMatch = method === 'POST' && reqPath.match(/^\/api\/pens\/([^/]+)\/connect-code$/);
+    if (connectCodeMatch) {
+      const reqZone = decodeURIComponent(connectCodeMatch[1]);
+      const shortPen = reqZone.split('.')[0];
       return {
         ok: true,
         status: 200,
         async json() {
+          if (opts.connectCodeHandler) {
+            return opts.connectCodeHandler(reqZone);
+          }
           return {
-            pen: Object.assign(
-              {
-                zone,
-                pen_lock_enabled: true,
-                gate_origin: 'https://alpha.gate.example.test',
-              },
-              penOverride,
-            ),
-            me: Object.assign(
-              {
-                handle: 'alice',
-                role: 'owner',
-                is_owner: true,
-                is_admin: true,
-                can_sign_penlock: true,
-                can_approve_own_devices: true,
-                owners: 1,
-              },
-              meOverride,
-            ),
-            pending_approvals: pendingApprovals,
-            machines,
-            sites: [],
-            devices: [],
-            members: [],
+            token: `${shortPen}/setup123.secret456`,
+            expires_at: Math.floor(Date.now() / 1000) + 600,
           };
         },
       };
@@ -625,8 +660,11 @@ test('shares-only servers render cleanly in Servers and Home views, are non-clic
   assert.match(sharesOnlyText, /Online/);
   assert.match(sharesOnlyText, /Shares only/);
   assert.match(sharesOnlyText, /Added by alice/);
-  assert.match(sharesOnlyText, /Share folders or apps from Terminal on this computer using/);
-  assert.match(sharesOnlyText, /hogman share/);
+  assert.match(sharesOnlyText, /Connected as shares-only \(remote management lives on this server's primary pen\)/);
+  assert.match(sharesOnlyText, /Share from Terminal on that computer with/);
+  const shareCodeEls = sharesOnlyCard.querySelectorAll('code');
+  assert.equal(shareCodeEls.length, 1);
+  assert.equal(shareCodeEls[0].textContent, 'hogman share --pen alpha');
   assert.equal(findButton(sharesOnlyCard, 'Manage shares →'), null);
   assert.equal(findButton(sharesOnlyCard, 'Approve'), null);
   assert.equal(findButton(sharesOnlyCard, 'Rename'), null);
@@ -664,7 +702,8 @@ test('shares-only servers render cleanly in Servers and Home views, are non-clic
   const homeSharesOnly = homeList.children[1];
   assert.equal(homeSharesOnly.classList.contains('row-card-clickable'), false);
   assert.match(collectText(homeSharesOnly), /Shares only/);
-  assert.match(collectText(homeSharesOnly), /hogman share/);
+  assert.match(collectText(homeSharesOnly), /remote management lives on this server's primary pen/);
+  assert.match(collectText(homeSharesOnly), /hogman share --pen alpha/);
   assert.equal(findButton(homeSharesOnly, 'Remove'), null);
   assert.equal(findButton(homeSharesOnly, 'Manage shares →'), null);
 });
@@ -1064,4 +1103,211 @@ test('requestAddDeviceLink handles Pen Lock token with empty join_link and dynam
   );
   assert.equal(unlocked.byId.get('add-device-cli-value').textContent, 'hogman join alpha/k7m4-p9x2-q3w8');
   assert.equal(unlocked.byId.get('add-device-penlock-note').hidden, true);
+});
+
+test('Settings Connection health card shows Connected or Sync delayed with Last checked and Pen address', async () => {
+  const findHealthCard = (byId) => {
+    const cards = byId.get('settings-body').querySelectorAll('.setting-card');
+    return cards.find((c) => collectText(c).includes('Connection health')) || null;
+  };
+
+  // 1. Healthy pen with recent sync timestamp -> Connected + Last checked + Pen address.
+  const fiveMinAgoISO = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  const healthy = await bootDashboardApp([], {
+    pen: {
+      last_synced_at: fiveMinAgoISO,
+      warnings: [],
+    },
+  });
+  const healthyCard = findHealthCard(healthy.byId);
+  assert.ok(healthyCard, 'expected Connection health card');
+  const healthyVal = healthyCard.querySelectorAll('.setting-value')[0];
+  assert.equal(healthyVal.textContent, 'Connected');
+  assert.equal(healthyVal.classList.contains('warn-text'), false);
+  const healthyText = collectText(healthyCard);
+  assert.match(healthyText, /Last checked: 5 minutes ago/);
+  assert.match(healthyText, /Pen address: alpha\.pens\.example\.test/);
+
+  // 2. Healthy pen without last_synced_at -> Connected + Pen address (no empty Last checked line).
+  const noSyncTime = await bootDashboardApp([], {
+    pen: {
+      last_synced_at: '',
+      warnings: [],
+    },
+  });
+  const noSyncCard = findHealthCard(noSyncTime.byId);
+  assert.ok(noSyncCard);
+  assert.equal(noSyncCard.querySelectorAll('.setting-value')[0].textContent, 'Connected');
+  assert.doesNotMatch(collectText(noSyncCard), /Last checked:/);
+  assert.match(collectText(noSyncCard), /Pen address: alpha\.pens\.example\.test/);
+
+  // 3. Stale-sync notice active -> Sync delayed (warn-text) + Last checked + Pen address.
+  const twoDaysAgoISO = new Date(Date.now() - 2 * 86400 * 1000).toISOString();
+  const stale = await bootDashboardApp([], {
+    pen: {
+      last_synced_at: twoDaysAgoISO,
+      warnings: ['Pen Lock state has not synced in over 24 hours'],
+    },
+  });
+  const staleCard = findHealthCard(stale.byId);
+  assert.ok(staleCard);
+  const staleVal = staleCard.querySelectorAll('.setting-value')[0];
+  assert.equal(staleVal.textContent, 'Sync delayed');
+  assert.equal(staleVal.classList.contains('warn-text'), true);
+  const staleText = collectText(staleCard);
+  assert.match(staleText, /Last checked: 2 days ago/);
+  assert.match(staleText, /Pen address: alpha\.pens\.example\.test/);
+
+  // 4. Case-insensitive "stale" warning also flips headline to Sync delayed.
+  const staleKeyword = await bootDashboardApp([], {
+    pen: {
+      last_synced_at: twoDaysAgoISO,
+      warnings: ['Pen Lock cache is STALE'],
+    },
+  });
+  const staleKeywordCard = findHealthCard(staleKeyword.byId);
+  assert.equal(staleKeywordCard.querySelectorAll('.setting-value')[0].textContent, 'Sync delayed');
+  assert.equal(staleKeywordCard.querySelectorAll('.setting-value')[0].classList.contains('warn-text'), true);
+});
+
+test('Connect a server panel auto-expands/collapses by server count, persists toggle across refresh, stays open with connectCode, and resets on pen switch', async () => {
+  const sampleServer = {
+    console_fqdn: 'c123456789ab.alpha.pens.example.test',
+    short_name: 'c123456789ab',
+    display_name: 'Primary Box',
+    device_name: 'primary-box',
+    member: 'alice',
+    approved: true,
+    needs_site_approval: false,
+    online: true,
+    can_manage: true,
+    remove_device_id: 11,
+  };
+
+  // 1. Auto-expanded when 0 servers connected; stays expanded while connectCode is active even after a server appears on refresh.
+  let dynamicMachines = [];
+  const zeroBoot = await bootDashboardApp([], {
+    overviewHandler: () => ({
+      pen: {
+        zone: 'alpha.pens.example.test',
+        pen_lock_enabled: true,
+        gate_origin: 'https://alpha.gate.example.test',
+      },
+      me: {
+        handle: 'alice',
+        role: 'owner',
+        is_owner: true,
+        is_admin: true,
+        can_sign_penlock: true,
+        owners: 1,
+      },
+      pending_approvals: [],
+      machines: dynamicMachines,
+      sites: [],
+      devices: [],
+      members: [],
+    }),
+  });
+  assert.equal(zeroBoot.byId.get('connect-server-body').hidden, false, '0 servers must auto-expand connect box');
+  assert.equal(zeroBoot.byId.get('connect-server-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(zeroBoot.byId.get('connect-server-toggle').textContent, 'Hide');
+
+  // Generate setup command -> state.connectCode becomes active.
+  await zeroBoot.byId.get('connect-gen-code-btn').dispatch('click');
+  await flushMicrotasks();
+  assert.equal(zeroBoot.byId.get('connect-code-box').hidden, false);
+
+  // Refresh with 1 server now present while state.connectCode is still active -> MUST stay expanded!
+  dynamicMachines = [sampleServer];
+  await zeroBoot.byId.get('refresh-btn').dispatch('click');
+  await flushMicrotasks();
+  assert.equal(zeroBoot.byId.get('connect-server-body').hidden, false, 'active connectCode must keep connect box expanded');
+  assert.equal(zeroBoot.byId.get('connect-server-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(zeroBoot.byId.get('connect-server-toggle').textContent, 'Hide');
+
+  // 2. Auto-collapsed when >=1 server connected; manual toggle survives refresh; resets automatic behavior on pen switch.
+  const alphaZone = 'alpha.pens.example.test';
+  const betaZone = 'beta.pens.example.test';
+  const multiBoot = await bootDashboardApp([], {
+    defaultZone: alphaZone,
+    pens: [
+      { zone: alphaZone, short_name: 'alpha', running: true, supports_dashboard: true, pending_count: 0 },
+      { zone: betaZone, short_name: 'beta', running: true, supports_dashboard: true, pending_count: 0 },
+    ],
+    overviewHandler: (reqZone) => ({
+      pen: {
+        zone: reqZone,
+        pen_lock_enabled: true,
+        gate_origin: `https://${reqZone.split('.')[0]}.gate.example.test`,
+      },
+      me: {
+        handle: 'alice',
+        role: 'owner',
+        is_owner: true,
+        is_admin: true,
+        can_sign_penlock: true,
+        owners: 1,
+      },
+      pending_approvals: [],
+      machines: reqZone === alphaZone ? [sampleServer] : [],
+      sites: [],
+      devices: [],
+      members: [],
+    }),
+  });
+
+  const body = multiBoot.byId.get('connect-server-body');
+  const toggle = multiBoot.byId.get('connect-server-toggle');
+
+  // Alpha has 1 server -> auto-collapsed.
+  assert.equal(body.hidden, true, '>=1 server must auto-collapse connect box');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle.textContent, '+ Connect a server');
+
+  // Clicking toggle expands it and survives refresh.
+  await toggle.dispatch('click');
+  assert.equal(body.hidden, false);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(toggle.textContent, 'Hide');
+
+  await multiBoot.byId.get('refresh-btn').dispatch('click');
+  await flushMicrotasks();
+  assert.equal(body.hidden, false, 'manual expand must survive renderServers refresh');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(toggle.textContent, 'Hide');
+
+  // Clicking toggle again collapses it and survives refresh.
+  await toggle.dispatch('click');
+  assert.equal(body.hidden, true);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle.textContent, '+ Connect a server');
+
+  await multiBoot.byId.get('refresh-btn').dispatch('click');
+  await flushMicrotasks();
+  assert.equal(body.hidden, true, 'manual collapse must survive renderServers refresh');
+
+  // Expand alpha again, then switch pens to beta (0 servers) -> automatic behavior resets and auto-expands beta.
+  await toggle.dispatch('click');
+  assert.equal(body.hidden, false);
+
+  const penSwitcher = multiBoot.byId.get('pen-switcher');
+  const betaBtn = penSwitcher.querySelectorAll('button').find((b) => collectText(b).includes('beta'));
+  assert.ok(betaBtn, 'expected beta button in pen switcher');
+  await betaBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(body.hidden, false, 'beta (0 servers) must auto-expand after pen switch');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(toggle.textContent, 'Hide');
+
+  // Manually collapse beta, then switch back to alpha (1 server) -> automatic behavior resets to auto-collapsed on alpha.
+  await toggle.dispatch('click');
+  assert.equal(body.hidden, true);
+
+  const alphaBtn = penSwitcher.querySelectorAll('button').find((b) => collectText(b).includes('alpha'));
+  assert.ok(alphaBtn, 'expected alpha button in pen switcher');
+  await alphaBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(body.hidden, true, 'alpha (1 server) must auto-collapse after pen switch');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle.textContent, '+ Connect a server');
 });

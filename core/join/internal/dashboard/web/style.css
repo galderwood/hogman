@@ -374,6 +374,15 @@ code {
   margin-bottom: 16px;
 }
 
+.panel-head:has(+ [hidden]),
+.panel-head-collapsible {
+  margin-bottom: 0;
+}
+
+.panel-head-collapsible + .inline-flow-stack {
+  margin-top: 16px;
+}
+
 .panel-head > div:first-child {
   flex: 1 1 320px;
 }

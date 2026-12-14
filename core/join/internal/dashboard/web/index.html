@@ -125,7 +125,7 @@
             <div class="panel-head">
               <div>
                 <h2 id="home-servers-heading">Servers</h2>
-                <p class="panel-sub">Always-on computers sharing folders and apps with your pen. Click any server to share folders or apps.</p>
+                <p class="panel-sub">Always-on computers sharing folders and apps with your pen. Click a managed server to share folders or apps.</p>
               </div>
             </div>
             <div id="home-servers-list" class="item-list"></div>
@@ -168,14 +168,15 @@
 
           <!-- 2. CONNECT A SERVER (INLINE 2-STEP FLOW) -->
           <section class="panel" aria-labelledby="connect-server-heading">
-            <div class="panel-head">
+            <div class="panel-head panel-head-collapsible">
               <div>
                 <h2 id="connect-server-heading">Connect a server</h2>
                 <p class="panel-sub">Set up a Mac, Linux, or Windows computer so you can share its folders and apps here.</p>
               </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="connect-server-toggle" aria-expanded="false" aria-controls="connect-server-body">+ Connect a server</button>
             </div>
 
-            <div class="inline-flow-stack">
+            <div id="connect-server-body" class="inline-flow-stack" hidden>
               <div class="seg-control" role="group" aria-label="Operating system of the server you are connecting">
                 <button type="button" class="seg-btn active" id="connect-os-unix" data-os="unix" aria-pressed="true">Mac / Linux</button>
                 <button type="button" class="seg-btn" id="connect-os-win" data-os="win" aria-pressed="false">Windows</button>
@@ -233,7 +234,7 @@
             <div class="panel-head">
               <div>
                 <h2 id="connected-servers-heading">Connected servers</h2>
-                <p class="panel-sub">Approved servers sharing into this pen. Click any server to share folders or apps.</p>
+                <p class="panel-sub">Approved servers sharing into this pen. Click a managed server to share folders or apps.</p>
               </div>
             </div>
             <div id="servers-list" class="item-list"></div>

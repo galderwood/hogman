@@ -132,6 +132,7 @@ type cliHandlers struct {
 	connect       func(ctx context.Context, o options) error
 	uiConsole     func(ctx context.Context, o options) error
 	lock          lockService
+	penView       penViewService
 	bridge        func(bo bridge.Options) error
 	agent         func(dir string) error
 	agentLogout   func(dir string)
@@ -194,6 +195,7 @@ func defaultCLIHandlers() cliHandlers {
 		connect:   func(ctx context.Context, o options) error { return defaultConnectRunner(u).run(ctx, o) },
 		uiConsole: func(ctx context.Context, o options) error { return defaultUIRunner(u).run(ctx, o) },
 		lock:      newDefaultLockService(),
+		penView:   newDefaultPenViewService(),
 		bridge:    bridge.RunCommand,
 		agent: func(dir string) error {
 			return agent.RunWithOptions(dir, agent.RunOptions{
@@ -345,6 +347,9 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 		newLeaveAllCmd(h, &o),
 		newUninstallCmd(h, &o),
 		newStatusCmd(h, &o),
+		newMembersCmd(h, u),
+		newDevicesCmd(h, u),
+		newPendingCmd(h, u),
 		newDoctorCmd(h, &o),
 		newNetcheckCmd(h, &o),
 		newPeersCmd(h, &o),

@@ -3646,3 +3646,302 @@ func TestDashboardOverview_SharesOnlyServers(t *testing.T) {
 		}
 	})
 }
+
+func TestDashboardOverviewScopeMeAndIPCGuards(t *testing.T) {
+	t.Parallel()
+	zone := "scope-me.pens.example.test"
+	now := int64(1_760_000_000)
+
+	t.Run("ipc_auth_origin_browser_404_and_scope_validation", func(t *testing.T) {
+		dir := t.TempDir()
+		tok, err := state.WriteStatusToken(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nowTime := time.Unix(now, 0).UTC()
+		mgr, err := penlockrt.NewManager(dir, func() time.Time { return nowTime })
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin, _ := makeLockedPinState(t, zone, now-60)
+		if err := mgr.SetPinState(pin); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := &state.AgentConfig{Zone: zone, ProxyAddr: "127.0.0.1:21529"}
+		a := New(cfg, nil)
+		a.Dir = dir
+		a.StatusToken = tok
+		a.PenLock = mgr
+		a.PenLockMgr = mgr
+		a.Now = func() time.Time { return nowTime }
+
+		stopIPC, err := a.StartPenLockIPCServer(dir)
+		if err != nil {
+			t.Fatalf("StartPenLockIPCServer: %v", err)
+		}
+		defer stopIPC()
+		ipcHandler := a.PenLockIPCHandler()
+
+		// 1. Browser proxy listener MUST return 404 for ?scope=me and ?scope=identity.
+		for _, path := range []string{
+			"/pen-lock/dashboard/overview?scope=me",
+			"/pen-lock/dashboard/overview?scope=identity",
+		} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Host = cfg.ProxyAddr
+			rec := httptest.NewRecorder()
+			a.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("browser proxy %s = %d, want 404", path, rec.Code)
+			}
+		}
+
+		// 2. Unauthenticated ?scope=me on IPC -> 401.
+		reqNoAuth := httptest.NewRequest(http.MethodGet, "/pen-lock/dashboard/overview?scope=me", nil)
+		recNoAuth := httptest.NewRecorder()
+		ipcHandler.ServeHTTP(recNoAuth, reqNoAuth)
+		if recNoAuth.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated ?scope=me = %d, want 401", recNoAuth.Code)
+		}
+
+		// 3. Cross-origin Origin header on IPC -> 403.
+		reqCORS := httptest.NewRequest(http.MethodGet, "/pen-lock/dashboard/overview?scope=me", nil)
+		reqCORS.Header.Set("Origin", "https://evil.example.test")
+		recCORS := httptest.NewRecorder()
+		ipcHandler.ServeHTTP(recCORS, reqCORS)
+		if recCORS.Code != http.StatusForbidden {
+			t.Fatalf("cross-origin ?scope=me = %d, want 403", recCORS.Code)
+		}
+
+		// 4. Query-string tampering (HMAC computed without ?scope=me) MUST fail closed with 401.
+		nTamper, _ := state.GenerateHexToken(16)
+		reqTamper := httptest.NewRequest(http.MethodGet, "/pen-lock/dashboard/overview?scope=me", nil)
+		reqTamper.Header.Set("X-Hogman-Challenge", nTamper)
+		reqTamper.Header.Set("X-Hogman-Client-Proof", computePenLockIPCClientProof(tok, nTamper, zone, http.MethodGet, "/pen-lock/dashboard/overview", nil))
+		recTamper := httptest.NewRecorder()
+		ipcHandler.ServeHTTP(recTamper, reqTamper)
+		if recTamper.Code != http.StatusUnauthorized {
+			t.Fatalf("query-tampered ?scope=me = %d, want 401", recTamper.Code)
+		}
+
+		// 5. Authenticated CallPenLockRPC over Unix socket with ?scope=me reaches handler
+		//    (and verifies mutual HMAC proof on response, returning 503 with nil mesh node).
+		err = CallPenLockRPC(context.Background(), dir, cfg, http.MethodGet, "/pen-lock/dashboard/overview?scope=me", nil, &DashboardOverviewIdentityDTO{})
+		var rpcErr *PenLockRPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Status != http.StatusServiceUnavailable {
+			t.Fatalf("CallPenLockRPC(?scope=me) with nil node = (%T) %v, want *PenLockRPCError 503", err, err)
+		}
+
+		// 6. Invalid or duplicate ?scope values fail closed with 400.
+		a.Node = &tsnet.Server{}
+		for _, badPath := range []string{
+			"/pen-lock/dashboard/overview?scope=bogus",
+			"/pen-lock/dashboard/overview?scope=me&scope=full",
+		} {
+			err = CallPenLockRPC(context.Background(), dir, cfg, http.MethodGet, badPath, nil, &DashboardOverviewIdentityDTO{})
+			var badErr *PenLockRPCError
+			if !errors.As(err, &badErr) || badErr.Status != http.StatusBadRequest {
+				t.Fatalf("CallPenLockRPC(%s) = (%T) %v, want *PenLockRPCError 400", badPath, err, err)
+			}
+		}
+
+		// 7. Happy-path 200 OK CallPenLockRPC over Unix socket for ?scope=me decodes DashboardOverviewIdentityDTO.
+		if runtime.GOOS != "windows" {
+			sockRoot, err := os.MkdirTemp("/tmp", "hgs-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(sockRoot) })
+			rpcTok, err := state.WriteStatusToken(sockRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sockPath := filepath.Join(sockRoot, "p.sock")
+			ln, err := listenUnixPrivate(sockPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			if err := os.WriteFile(filepath.Join(sockRoot, PenLockIPCAddrFilename), []byte("unix:"+sockPath+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			okSrv := &http.Server{
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, _ := io.ReadAll(r.Body)
+					n := strings.TrimSpace(r.Header.Get("X-Hogman-Challenge"))
+					gotClient := strings.TrimSpace(r.Header.Get("X-Hogman-Client-Proof"))
+					wantClient := computePenLockIPCClientProof(rpcTok, n, zone, r.Method, r.URL.RequestURI(), body)
+					if gotClient != wantClient {
+						http.Error(w, "unauthorized", http.StatusUnauthorized)
+						return
+					}
+					w.Header().Set("X-Hogman-Proof", computePenLockIPCServerProof(rpcTok, n, zone, r.Method, r.URL.RequestURI(), body))
+					writePenLockRPCJSON(w, http.StatusOK, DashboardOverviewIdentityDTO{
+						Pen:          DashboardPenDTO{Zone: zone, ShortName: "scope-me", PenLockEnabled: true},
+						Me:           DashboardMeDTO{Handle: "alice", Role: "owner", IsOwner: true, IsAdmin: true},
+						PenLock:      DashboardPenLockSummaryDTO{Enabled: true},
+						PendingCount: 3,
+					})
+				}),
+			}
+			go func() { _ = okSrv.Serve(ln) }()
+			defer okSrv.Close()
+
+			var got DashboardOverviewIdentityDTO
+			if err := CallPenLockRPC(context.Background(), sockRoot, cfg, http.MethodGet, "/pen-lock/dashboard/overview?scope=me", nil, &got); err != nil {
+				t.Fatalf("CallPenLockRPC(?scope=me) 200 OK: %v", err)
+			}
+			if got.Me.Handle != "alice" || got.Me.Role != "owner" || !got.PenLock.Enabled || got.PendingCount != 3 {
+				t.Fatalf("unexpected decoded identity DTO: %+v", got)
+			}
+		}
+	})
+
+	t.Run("locked_owner_skips_heavy_endpoints_and_counts_local_pending", func(t *testing.T) {
+		a, tlPriv, edPriv, keyID, sid, genHash, corePub := newLockedOwnerAgentFixture(t, zone, now)
+		a.StatusToken = "super-secret-ipc-token-do-not-leak"
+		a.Cfg.ProxyAddr = "127.0.0.1:21530"
+		a.Cfg.LoginServer = "https://scope-me.gate.example.test"
+
+		ownerUID := uuid.Must(uuid.NewV7()).String()
+		selfNP := key.NewNode().Public()
+		selfRaw := penlock.NodePublicBytes(selfNP)
+		verifiedSrvNP := key.NewNode().Public()
+		verifiedSrvRaw := penlock.NodePublicBytes(verifiedSrvNP)
+		pendFilteredNP := key.NewNode().Public()
+		pendMeDevNP := key.NewNode().Public()
+		revokedNP := key.NewNode().Public()
+		revokedRaw := penlock.NodePublicBytes(revokedNP)
+
+		for _, raw := range [][]byte{
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, selfRaw, ownerUID, "alice", penlock.KindPersonal, "alice-laptop", now-100, now+3600),
+			signTestDeviceAtt(t, edPriv, zone, sid, genHash, verifiedSrvRaw, ownerUID, "alice", penlock.KindServer, "desktop-1", now-100, now+3600),
+		} {
+			if err := a.PenLockMgr.MergeLocalDeviceAttestation(raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+		seq, prevHash, keyAddedAUM, err := a.PenLockMgr.NextRevocationParams(keyID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revRaw, err := penlock.SignRevocationEntry(edPriv, penlock.RevocationEntry{
+			Version:     penlock.SchemaVersion,
+			PenZone:     zone,
+			TKAStateID:  sid[:],
+			Seq:         seq,
+			PrevHash:    prevHash[:],
+			KeyAddedAUM: keyAddedAUM[:],
+			IssuedAt:    now - 10,
+			Revocations: []penlock.RevocationTarget{{
+				TargetType: penlock.RevTargetNodePubKey,
+				PubKey:     revokedRaw[:],
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := a.PenLockMgr.IngestRevocationEntries([][]byte{revRaw}); err != nil {
+			t.Fatal(err)
+		}
+
+		coreNP, _, _ := parseNodeKeyCandidate(hex.EncodeToString(corePub[:]))
+		lc := &dashboardTestTKAClient{
+			initTestTKAClient: newInitTestTKAClient(tlPriv),
+			filteredPeers: []*ipnstate.TKAPeer{
+				{Name: "bob-phone.nodes." + zone, NodeKey: pendFilteredNP},
+				{Name: "core.nodes." + zone, NodeKey: coreNP},
+				{Name: "revoked.nodes." + zone, NodeKey: revokedNP},
+			},
+		}
+		lc.enabled = true
+		st := &ipnstate.Status{
+			Self: &ipnstate.PeerStatus{PublicKey: selfNP, Online: true, HostName: "alice-laptop"},
+		}
+
+		var nonMeCalls atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/api/me" {
+				nonMeCalls.Add(1)
+				return jsonResp(http.StatusInternalServerError, `{"error":"scope=me must not call `+r.URL.Path+`"}`), nil
+			}
+			return jsonResp(http.StatusOK, `{
+				"member":{"id":1,"uid":"`+ownerUID+`","handle":"alice","role":"owner","status":"active"},
+				"this_device":{"id":1,"kind":"personal","name":"alice-laptop","node_key":"`+selfNP.String()+`"},
+				"devices":[
+					{"id":1,"member":"alice","kind":"personal","name":"alice-laptop","node_key":"`+selfNP.String()+`"},
+					{"id":2,"member":"alice","kind":"server","name":"desktop-1","node_key":"`+verifiedSrvNP.String()+`"},
+					{"id":3,"member":"alice","kind":"personal","name":"alice-tablet","node_key":"`+pendMeDevNP.String()+`"}
+				],
+				"is_admin":true,"is_owner":true
+			}`), nil
+		})}
+
+		out, status, err := a.executeDashboardOverviewIdentity(context.Background(), lc, func(context.Context) (*ipnstate.Status, error) { return st, nil }, hc)
+		if err != nil || status != http.StatusOK || out == nil {
+			t.Fatalf("executeDashboardOverviewIdentity: status=%d err=%v out=%+v", status, err, out)
+		}
+		if nonMeCalls.Load() != 0 {
+			t.Fatalf("scope=me called %d non-/api/me endpoints, want 0", nonMeCalls.Load())
+		}
+		if out.Pen.Zone != zone || !out.PenLock.Enabled || out.PenLock.GenesisAUMHash == "" {
+			t.Fatalf("unexpected pen/pen_lock: pen=%+v pen_lock=%+v", out.Pen, out.PenLock)
+		}
+		if out.Me.Handle != "alice" || out.Me.Role != "owner" || out.Me.MemberUID != ownerUID ||
+			!out.Me.IsOwner || !out.Me.IsAdmin || !out.Me.CanSignPenLock {
+			t.Fatalf("unexpected me: %+v", out.Me)
+		}
+		// Expect exactly 2 pending: pendFilteredNP (from TKA FilteredPeers) + pendMeDevNP (from /api/me devices).
+		// Self, core, revoked, and verifiedSrvNP MUST be excluded.
+		if out.PendingCount != 2 {
+			t.Fatalf("PendingCount = %d, want 2", out.PendingCount)
+		}
+		rawJSON, err := json.Marshal(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sJSON := string(rawJSON)
+		if strings.Contains(sJSON, a.StatusToken) || strings.Contains(sJSON, `"members"`) || strings.Contains(sJSON, `"devices"`) || strings.Contains(sJSON, `"sites"`) {
+			t.Fatalf("scope=me JSON leaked unexpected fields or secret: %s", sJSON)
+		}
+	})
+
+	t.Run("regular_member_and_unlocked_pen", func(t *testing.T) {
+		dir := t.TempDir()
+		mgr, err := penlockrt.NewManager(dir, func() time.Time { return time.Unix(now, 0) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := New(&state.AgentConfig{Zone: zone, LoginServer: "https://scope-me.gate.example.test"}, nil)
+		a.Dir = dir
+		a.PenLockMgr = mgr
+		a.Now = func() time.Time { return time.Unix(now, 0) }
+
+		var nonMeCalls atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/api/me" {
+				nonMeCalls.Add(1)
+				return jsonResp(http.StatusForbidden, `{"error":"forbidden"}`), nil
+			}
+			return jsonResp(http.StatusOK, `{
+				"member":{"id":9,"uid":"uid-carol","handle":"carol","role":"member","status":"active"},
+				"is_admin":false,"is_owner":false
+			}`), nil
+		})}
+
+		out, status, err := a.executeDashboardOverviewIdentity(context.Background(), nil, nil, hc)
+		if err != nil || status != http.StatusOK || out == nil {
+			t.Fatalf("unlocked member scope=me: status=%d err=%v", status, err)
+		}
+		if nonMeCalls.Load() != 0 {
+			t.Fatalf("unlocked member scope=me called %d non-/api/me endpoints, want 0", nonMeCalls.Load())
+		}
+		if out.PenLock.Enabled || out.PendingCount != 0 {
+			t.Fatalf("expected pen_lock.enabled=false pending_count=0, got pen_lock=%+v pending=%d", out.PenLock, out.PendingCount)
+		}
+		if out.Me.Handle != "carol" || out.Me.Role != "member" || out.Me.MemberUID != "uid-carol" || out.Me.IsAdmin || out.Me.IsOwner || out.Me.CanSignPenLock {
+			t.Fatalf("unexpected unlocked member me: %+v", out.Me)
+		}
+	})
+}

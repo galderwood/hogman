@@ -469,12 +469,59 @@ func (a *Agent) pac() string {
 				active = append(active, p)
 			}
 		}
-		return state.RenderPAC(active)
+		return state.RenderPACWithAdmin(active, a.adminPACRoutes(active, selfDeleted))
 	}
 	if selfDeleted {
 		return state.RenderPAC(nil)
 	}
+	if a.Cfg != nil {
+		if fqdn := a.DashboardFQDN(); fqdn != "" {
+			return state.RenderPACWithAdmin([]*state.AgentConfig{a.Cfg}, []state.AdminPACRoute{{
+				Host:      fqdn,
+				ProxyAddr: a.Cfg.ProxyAddr,
+			}})
+		}
+	}
 	return a.Cfg.PAC()
+}
+
+func (a *Agent) adminPACRoutes(active []*state.AgentConfig, selfDeleted bool) []state.AdminPACRoute {
+	if len(active) == 0 {
+		return nil
+	}
+	id := a.AdminIdentity()
+	if id == nil {
+		return nil
+	}
+	byParent := map[string]string{}
+	if !selfDeleted && a.Cfg != nil && state.ValidPACProxyAddr(a.Cfg.ProxyAddr) {
+		if parent, ok := state.PensParentZone(a.Cfg.Zone); ok {
+			byParent[parent] = a.Cfg.ProxyAddr
+		}
+	}
+	for _, p := range active {
+		if p == nil || !state.ValidPACProxyAddr(p.ProxyAddr) {
+			continue
+		}
+		parent, ok := state.PensParentZone(p.Zone)
+		if !ok {
+			continue
+		}
+		if _, exists := byParent[parent]; !exists {
+			byParent[parent] = p.ProxyAddr
+		}
+	}
+	if len(byParent) == 0 {
+		return nil
+	}
+	routes := make([]state.AdminPACRoute, 0, len(byParent))
+	for parent, proxyAddr := range byParent {
+		routes = append(routes, state.AdminPACRoute{
+			Host:      id.Label + "." + parent,
+			ProxyAddr: proxyAddr,
+		})
+	}
+	return routes
 }
 
 // rejectBrowserProbe applies Fetch Metadata resource isolation to the local
@@ -579,6 +626,12 @@ func (a *Agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				st.NeedsLogin = needsLogin
 				st.Error = liveErr
 				a.NotifyControlFailure()
+			}
+		}
+		if !st.Deleted && st.Up && !st.Server && a.LocalDashboardHandler != nil && a.isLocalDashboardReady() {
+			if fqdn := a.DashboardFQDN(); fqdn != "" {
+				st.DashboardReady = true
+				st.DashboardURL = "https://" + fqdn + "/"
 			}
 		}
 		w.Header().Set("X-Hogman-Proof", state.ComputeStatusProof(a.StatusToken, nonce, a.Cfg.Zone))

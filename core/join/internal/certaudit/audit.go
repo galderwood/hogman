@@ -43,8 +43,7 @@ type Options struct {
 }
 
 type directoryNameEntry struct {
-	Name   string `json:"name"`
-	Member string `json:"member,omitempty"`
+	Name string `json:"name"`
 }
 
 // Finding summarizes one deduplicated certificate entry found in Certificate
@@ -231,36 +230,45 @@ func (r *Runner) Run(args []string, o Options) error {
 		return clierr.Errorf("could not read pen directory from https://home.%s/api/directory: %v", zone, err)
 	}
 
-	known := buildKnownPenHostnames(zone, dirNames, r.hostsDir(), target.Cfg)
+	known := buildKnownPenHostnames(zone, dirNames, r.hostsDir())
 	localInfo, localWarnings := loadLocalHostCertInfo(zone, r.hostsDir())
-	// Personal dashboard certificates (my.<handle>.<zone>) are legitimately issued
-	// independently by each personal device a member joins to the pen, so add their
-	// discovered FQDNs to known (verifying hostname + trusted CA issuer) without
-	// enforcing single-machine localInfo serial_mismatch exclusivity.
-	dashInfo, dashWarnings := loadLocalDashboardCertInfo(zone, target.Dir, target.Cfg)
-	if len(dashInfo) > 0 {
-		knownSet := make(map[string]struct{}, len(known)+len(dashInfo))
+	// Local per-laptop admin certificate (admin-<id>.<pensParentZone>) is
+	// key-bound to this laptop's Ed25519 identity and stored under
+	// <ConfigBase>/admin-certs/<pensParentZone>/. Enforce both hostname/issuer
+	// and local serial verification against CT logs.
+	adminInfo, adminWarnings := loadLocalAdminCertInfo(r.cfgBase(), zone)
+	var adminHosts []string
+	if len(adminInfo) > 0 {
+		knownSet := make(map[string]struct{}, len(known)+len(adminInfo))
 		for _, k := range known {
 			knownSet[k] = struct{}{}
 		}
-		for fqdn := range dashInfo {
+		for fqdn, info := range adminInfo {
 			knownSet[fqdn] = struct{}{}
+			localInfo[fqdn] = info
+			adminHosts = append(adminHosts, fqdn)
 		}
+		sort.Strings(adminHosts)
 		known = make([]string, 0, len(knownSet))
 		for k := range knownSet {
 			known = append(known, k)
 		}
 		sort.Strings(known)
 	}
-	if len(dashWarnings) > 0 {
-		localWarnings = append(localWarnings, dashWarnings...)
+	if len(adminWarnings) > 0 {
+		localWarnings = append(localWarnings, adminWarnings...)
 		sort.Strings(localWarnings)
 	}
 
 	src := r.ctSource()
 	// Always disclose on stderr which external public CT service is queried
 	// (opt-in only, never background polled).
-	r.ui.Note("Querying public Certificate Transparency log (%s) for %s — this reveals to %s that you checked this zone.", src, zone, src)
+	if len(adminHosts) > 0 {
+		r.ui.Note("Querying public Certificate Transparency log (%s) for %s and %s — this reveals to %s that you checked these names.",
+			src, zone, strings.Join(adminHosts, ", "), src)
+	} else {
+		r.ui.Note("Querying public Certificate Transparency log (%s) for %s — this reveals to %s that you checked this zone.", src, zone, src)
+	}
 
 	var sp *ui.Spinner
 	if !o.JSONOut {
@@ -268,6 +276,16 @@ func (r *Runner) Run(args []string, o Options) error {
 	}
 	ctCtx, ctCancel := context.WithTimeout(context.Background(), ctQueryTimeout)
 	entries, err := r.queryCTLog(ctCtx, zone)
+	if err == nil {
+		for _, adminFQDN := range adminHosts {
+			adminEntries, aerr := r.queryCTLogQuery(ctCtx, adminFQDN)
+			if aerr != nil {
+				err = aerr
+				break
+			}
+			entries = append(entries, adminEntries...)
+		}
+	}
 	ctCancel()
 	sp.Stop()
 	if err != nil {
@@ -310,60 +328,24 @@ func fetchPenDirectoryNames(ctx context.Context, cfg *state.AgentConfig) ([]stri
 			TLSClientConfig:   &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
 		},
 	}
-	zone := normalizeDNSName(cfg.Zone)
 	var entries []directoryNameEntry
 	if _, err := penapi.HomeAPICtx(ctx, hc, cfg.Zone, http.MethodGet, "/directory", nil, &entries); err != nil {
 		return nil, err
 	}
-	names := make([]string, 0, len(entries)+4)
+	names := make([]string, 0, len(entries))
 	for _, e := range entries {
 		if n := normalizeDNSName(e.Name); n != "" {
 			names = append(names, n)
-		}
-		if zone != "" {
-			if h := strings.ToLower(strings.TrimSpace(e.Member)); state.ValidDashboardHandle(h) {
-				names = append(names, "my."+h+"."+zone)
-			}
-		}
-	}
-	if zone != "" {
-		// Best-effort: include this member's personal dashboard host from /me.
-		var me penapi.MeView
-		if _, merr := penapi.HomeAPICtx(ctx, hc, cfg.Zone, http.MethodGet, "/me", nil, &me); merr == nil {
-			if h := strings.ToLower(strings.TrimSpace(me.Member.Handle)); state.ValidDashboardHandle(h) {
-				names = append(names, "my."+h+"."+zone)
-			}
-		}
-		// Best-effort (admins only): include active pen members' personal
-		// dashboard hosts (my.<member>.<zone>) so legitimate peer dashboard
-		// certs do not trigger false alarms while unknown/rogue hosts still fail.
-		var members []struct {
-			Handle string `json:"handle"`
-			Status string `json:"status"`
-		}
-		if _, merr := penapi.HomeAPICtx(ctx, hc, cfg.Zone, http.MethodGet, "/admin/members", nil, &members); merr == nil {
-			for _, m := range members {
-				st := strings.ToLower(strings.TrimSpace(m.Status))
-				if st != "" && st != "active" {
-					continue
-				}
-				if h := strings.ToLower(strings.TrimSpace(m.Handle)); state.ValidDashboardHandle(h) {
-					names = append(names, "my."+h+"."+zone)
-				}
-			}
 		}
 	}
 	return names, nil
 }
 
-func buildKnownPenHostnames(zone string, dirNames []string, hostsDir string, cfg *state.AgentConfig) []string {
+func buildKnownPenHostnames(zone string, dirNames []string, hostsDir string) []string {
 	set := map[string]struct{}{
 		"home." + zone: {},
 	}
 	suffix := "." + zone
-	if cfg != nil && state.ValidDashboardHandle(cfg.DashboardHandle) {
-		set["my."+cfg.DashboardHandle+"."+zone] = struct{}{}
-	}
 	for _, raw := range dirNames {
 		if n := normalizeDNSName(raw); n != "" && strings.HasSuffix(n, suffix) && !strings.HasPrefix(n, "*.") {
 			set[n] = struct{}{}
@@ -391,43 +373,46 @@ func buildKnownPenHostnames(zone string, dirNames []string, hostsDir string, cfg
 	return out
 }
 
-func isPersonalDashboardFQDN(fqdn, zone string) bool {
-	rest, ok := strings.CutPrefix(fqdn, "my.")
-	if !ok {
-		return false
-	}
-	handle, ok := strings.CutSuffix(rest, "."+zone)
-	if !ok {
-		return false
-	}
-	return state.ValidDashboardHandle(handle)
+func isAdminDashboardFQDN(fqdn, parentZone string) bool {
+	_, pz, ok := state.ParseAdminFQDN(fqdn)
+	return ok && pz == parentZone
 }
 
-// loadLocalDashboardCertInfo scans locally stored CertMagic certificates and
-// issued-serials history under <penDir>/dashboard-certs for my.<handle>.<zone>.
-func loadLocalDashboardCertInfo(zone, penDir string, cfg *state.AgentConfig) (map[string]*localShareCertInfo, []string) {
+// loadLocalAdminCertInfo scans locally stored CertMagic certificates and
+// issued-serials history under <configBase>/admin-certs/<pensParentZone>/ for
+// admin-<id>.<pensParentZone>.
+func loadLocalAdminCertInfo(configBase, zone string) (map[string]*localShareCertInfo, []string) {
 	out := map[string]*localShareCertInfo{}
-	if penDir == "" || zone == "" {
+	if configBase == "" || zone == "" {
 		return out, nil
 	}
-	dashDir := filepath.Join(penDir, "dashboard-certs")
-	if _, err := os.Stat(dashDir); err != nil {
+	parentZone, ok := state.PensParentZone(zone)
+	if !ok {
+		return out, nil
+	}
+	adminDir, err := state.AdminCertDir(configBase, zone)
+	if err != nil {
+		return out, nil
+	}
+	if _, err := os.Stat(adminDir); err != nil {
 		if os.IsNotExist(err) {
 			return out, nil
 		}
-		return out, []string{fmt.Sprintf("my.*.%s: local dashboard certs unreadable (%s)",
-			penapi.SanitizeAPIErrorMsg(zone), penapi.SanitizeAPIErrorMsg(err.Error()))}
+		return out, []string{fmt.Sprintf("admin-*.%s: local admin certs unreadable (%s)",
+			penapi.SanitizeAPIErrorMsg(parentZone), penapi.SanitizeAPIErrorMsg(err.Error()))}
 	}
 
-	dashHistory := readIssuedSerialHistory(filepath.Join(dashDir, share.IssuedSerialsFilename))
-	certsRoot := filepath.Join(dashDir, "certificates")
+	adminHistory := readIssuedSerialHistory(filepath.Join(adminDir, share.IssuedSerialsFilename))
+	certsRoot := filepath.Join(adminDir, "certificates")
 
 	candidates := map[string]struct{}{}
-	if cfg != nil && state.ValidDashboardHandle(cfg.DashboardHandle) {
-		candidates["my."+cfg.DashboardHandle+"."+zone] = struct{}{}
+	if id, err := state.LoadAdminIdentity(configBase); err == nil {
+		if fqdn := id.FQDN(zone); fqdn != "" {
+			candidates[fqdn] = struct{}{}
+		}
 	}
-	for fqdn := range dashHistory {
-		if isPersonalDashboardFQDN(fqdn, zone) {
+	for fqdn := range adminHistory {
+		if isAdminDashboardFQDN(fqdn, parentZone) {
 			candidates[fqdn] = struct{}{}
 		}
 	}
@@ -445,7 +430,7 @@ func loadLocalDashboardCertInfo(zone, penDir string, cfg *state.AgentConfig) (ma
 					continue
 				}
 				fqdn := normalizeDNSName(site.Name())
-				if isPersonalDashboardFQDN(fqdn, zone) {
+				if isAdminDashboardFQDN(fqdn, parentZone) {
 					candidates[fqdn] = struct{}{}
 				}
 			}
@@ -455,7 +440,7 @@ func loadLocalDashboardCertInfo(zone, penDir string, cfg *state.AgentConfig) (ma
 	var warnings []string
 	for fqdn := range candidates {
 		info := &localShareCertInfo{knownSerials: map[string]bool{}}
-		for s := range dashHistory[fqdn] {
+		for s := range adminHistory[fqdn] {
 			info.knownSerials[s] = true
 		}
 

@@ -23,16 +23,18 @@ import (
 
 // Status is the JSON payload served by the local agent's /status endpoint.
 type Status struct {
-	Zone       string   `json:"zone"`
-	Up         bool     `json:"up"`
-	Enrolled   bool     `json:"enrolled,omitempty"` // true once UpNode succeeded on the control plane
-	State      string   `json:"state,omitempty"`    // "deleted" once authoritative pinned-TLS 410 tombstone confirmed
-	Deleted    bool     `json:"deleted,omitempty"`
-	NeedsLogin bool     `json:"needs_login,omitempty"`
-	Error      string   `json:"error,omitempty"`
-	IPs        []string `json:"ips,omitempty"`
-	Server     bool     `json:"server,omitempty"` // the pen tagged this device a server (refused)
-	BinSHA256  string   `json:"bin_sha256,omitempty"`
+	Zone           string   `json:"zone"`
+	Up             bool     `json:"up"`
+	Enrolled       bool     `json:"enrolled,omitempty"` // true once UpNode succeeded on the control plane
+	State          string   `json:"state,omitempty"`    // "deleted" once authoritative pinned-TLS 410 tombstone confirmed
+	Deleted        bool     `json:"deleted,omitempty"`
+	NeedsLogin     bool     `json:"needs_login,omitempty"`
+	Error          string   `json:"error,omitempty"`
+	IPs            []string `json:"ips,omitempty"`
+	Server         bool     `json:"server,omitempty"` // the pen tagged this device a server (refused)
+	BinSHA256      string   `json:"bin_sha256,omitempty"`
+	DashboardReady bool     `json:"dashboard_ready,omitempty"`
+	DashboardURL   string   `json:"dashboard_url,omitempty"`
 }
 
 // JoinError marks a fatal startup, Deleted, or NeedsLogin error reported by a
@@ -122,6 +124,11 @@ func RunWithOptions(dir string, opts RunOptions) error {
 	a.ConfigBase = filepath.Dir(dir)
 	a.HostsBase = state.HostsBase()
 	a.StatusToken = statusTok
+	if id, idErr := state.LoadOrCreateAdminIdentity(a.ConfigBase); idErr != nil {
+		logger.Warn("admin identity initialization failed; continuing without local HTTPS dashboard", "zone", c.Zone, "err", idErr)
+	} else {
+		a.SetAdminIdentity(id)
+	}
 	a.PenLock = penLockMgr
 	a.PenLockMgr = penLockMgr
 	a.StateStore = istate
@@ -240,7 +247,6 @@ func RunWithOptions(dir string, opts RunOptions) error {
 				logger.Error("pen lock pin verification failed", "zone", c.Zone, "err", perr)
 				return
 			}
-			a.reconcileLockedDashboardHandle(ctx, dir, logger)
 			a.SetPenLockGatePending(false)
 			a.startPenLockBackgroundLoops(monCtx, logger)
 		} else {

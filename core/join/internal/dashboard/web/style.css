@@ -296,6 +296,18 @@ code {
   flex: none;
 }
 
+.nav-badge-muted {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+}
+
+.nav-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 6px;
+}
+
 .workspace-main {
   min-width: 0;
   display: flex;
@@ -374,6 +386,15 @@ code {
   margin-bottom: 16px;
 }
 
+.panel-head:has(+ [hidden]),
+.panel-head-collapsible {
+  margin-bottom: 0;
+}
+
+.panel-head-collapsible + .inline-flow-stack {
+  margin-top: 16px;
+}
+
 .panel-head > div:first-child {
   flex: 1 1 320px;
 }
@@ -413,6 +434,19 @@ code {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.item-list-compact {
+  gap: 7px;
+}
+
+.item-list-compact .row-card {
+  padding: 10px 14px;
+  border-radius: 9px;
+}
+
+.item-list-compact .row-left {
+  gap: 3px;
 }
 
 .row-card {
@@ -822,6 +856,14 @@ code {
   font-weight: 700;
 }
 
+.detail-pens-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
 /* Empty states & callouts */
 .empty-state {
   padding: 24px 18px;
@@ -1162,6 +1204,16 @@ code {
   color: var(--gold);
 }
 
+.seg-control-sm {
+  padding: 2px;
+  gap: 3px;
+}
+
+.seg-control-sm .seg-btn {
+  padding: 5px 11px;
+  font-size: 12.5px;
+}
+
 .step-card {
   background: var(--bg-card);
   border: 1px solid var(--border);
@@ -1406,6 +1458,13 @@ code {
 
   .nav-badge {
     margin-left: 2px;
+  }
+
+  .nav-divider {
+    width: 1px;
+    height: 22px;
+    margin: auto 2px;
+    flex: none;
   }
 }
 

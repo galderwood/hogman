@@ -82,7 +82,7 @@ export function initPortal({
       doc.querySelectorAll('.zone').forEach(node => { node.textContent = me.zone; });
     }
     const renewOnly = Boolean(me.billing && me.billing.state === 'renew_only');
-    setDashboardLinks(renewOnly ? '' : buildDashboardURL(handle, me.zone));
+    setDashboardLinks(renewOnly ? '' : buildDashboardURL(me.dashboard_host, me.zone));
   };
 
   const loadDirectory = async ({ force = true } = {}) => {

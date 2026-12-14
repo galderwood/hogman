@@ -645,3 +645,143 @@ func TestCollectPensLegacyHogman403VsUnknownSquatter(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotAdminEndpointResolution(t *testing.T) {
+	t.Parallel()
+
+	// 1. No admin identity -> admin_host and admin_port omitted.
+	baseNoID := t.TempDir()
+	sessNoID := &Session{
+		ConfigBase:  baseNoID,
+		DetectProxy: func([]*state.AgentConfig) platform.SystemProxyState { return platform.SystemProxyState{} },
+		Now:         time.Now,
+	}
+	respNoID := sessNoID.snapshot(false)
+	if respNoID.AdminHost != "" || respNoID.AdminPort != 0 {
+		t.Fatalf("without admin identity: AdminHost=%q AdminPort=%d, want empty/0", respNoID.AdminHost, respNoID.AdminPort)
+	}
+
+	// 2. Admin identity + running hosted pen -> admin_host and verified admin_port populated.
+	base := t.TempDir()
+	id, err := state.LoadOrCreateAdminIdentity(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// No pens installed yet -> admin_host omitted.
+	sess := &Session{
+		ConfigBase:  base,
+		DetectProxy: func([]*state.AgentConfig) platform.SystemProxyState { return platform.SystemProxyState{} },
+		Now:         time.Now,
+	}
+	respEmpty := sess.snapshot(false)
+	if respEmpty.AdminHost != "" || respEmpty.AdminPort != 0 {
+		t.Fatalf("without pens: AdminHost=%q AdminPort=%d, want empty/0", respEmpty.AdminHost, respEmpty.AdminPort)
+	}
+
+	// Add a stopped hosted pen -> AdminHost populated, AdminPort == 0.
+	stoppedPort := unusedPortInHogmanRange(t)
+	stoppedZone := "stopped1.pens.hogman.network"
+	stoppedDir := filepath.Join(base, stoppedZone)
+	if err := os.MkdirAll(stoppedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&state.AgentConfig{Zone: stoppedZone, ProxyAddr: fmt.Sprintf("127.0.0.1:%d", stoppedPort)}).Save(stoppedDir); err != nil {
+		t.Fatal(err)
+	}
+	wantHosted := id.Label + ".pens.hogman.network"
+	respStopped := sess.snapshot(false)
+	if respStopped.AdminHost != wantHosted || respStopped.AdminPort != 0 {
+		t.Fatalf("stopped hosted pen: AdminHost=%q AdminPort=%d, want %q/0", respStopped.AdminHost, respStopped.AdminPort, wantHosted)
+	}
+
+	// Add a squatted hosted pen -> still AdminPort == 0.
+	lnSquat, squatPort := listenInHogmanRange(t)
+	squatZone := "squatadm.pens.hogman.network"
+	squatDir := filepath.Join(base, squatZone)
+	if err := os.MkdirAll(squatDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&state.AgentConfig{Zone: squatZone, ProxyAddr: fmt.Sprintf("127.0.0.1:%d", squatPort)}).Save(squatDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.WriteStatusToken(squatDir); err != nil {
+		t.Fatal(err)
+	}
+	squatSrv := &httptest.Server{
+		Listener: lnSquat,
+		Config:   &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "nope", http.StatusForbidden) })},
+	}
+	squatSrv.Start()
+	defer squatSrv.Close()
+
+	respSquat := sess.snapshot(false)
+	if respSquat.AdminHost != wantHosted || respSquat.AdminPort != 0 {
+		t.Fatalf("squatted hosted pen: AdminHost=%q AdminPort=%d, want %q/0", respSquat.AdminHost, respSquat.AdminPort, wantHosted)
+	}
+
+	// Add a live verified hosted pen -> AdminHost + verified port returned.
+	lnUp, upPort := listenInHogmanRange(t)
+	upZone := "liveadm.pens.hogman.network"
+	upDir := filepath.Join(base, upZone)
+	if err := os.MkdirAll(upDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	upCfg := &state.AgentConfig{Zone: upZone, ProxyAddr: fmt.Sprintf("127.0.0.1:%d", upPort)}
+	if err := upCfg.Save(upDir); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := state.WriteStatusToken(upDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := agent.New(upCfg, nil)
+	a.SetReady(true, nil)
+	a.StatusToken = tok
+	upSrv := &httptest.Server{Listener: lnUp, Config: &http.Server{Handler: a}}
+	upSrv.Start()
+	defer upSrv.Close()
+
+	respUp := sess.snapshot(false)
+	if respUp.AdminHost != wantHosted || respUp.AdminPort != upPort {
+		t.Fatalf("running hosted pen: AdminHost=%q AdminPort=%d, want %q/%d", respUp.AdminHost, respUp.AdminPort, wantHosted, upPort)
+	}
+
+	// 3. Staging-only configBase resolves staging parent zone and verified port.
+	stagingBase := t.TempDir()
+	stagingID, err := state.LoadOrCreateAdminIdentity(stagingBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lnStg, stgPort := listenInHogmanRange(t)
+	stgZone := "alpha.pens.staging.hogman.network"
+	stgDir := filepath.Join(stagingBase, stgZone)
+	if err := os.MkdirAll(stgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stgCfg := &state.AgentConfig{Zone: stgZone, ProxyAddr: fmt.Sprintf("127.0.0.1:%d", stgPort)}
+	if err := stgCfg.Save(stgDir); err != nil {
+		t.Fatal(err)
+	}
+	stgTok, err := state.WriteStatusToken(stgDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stgAgent := agent.New(stgCfg, nil)
+	stgAgent.SetReady(true, nil)
+	stgAgent.StatusToken = stgTok
+	stgSrv := &httptest.Server{Listener: lnStg, Config: &http.Server{Handler: stgAgent}}
+	stgSrv.Start()
+	defer stgSrv.Close()
+
+	stgSess := &Session{
+		ConfigBase:  stagingBase,
+		DetectProxy: func([]*state.AgentConfig) platform.SystemProxyState { return platform.SystemProxyState{} },
+		Now:         time.Now,
+	}
+	respStg := stgSess.snapshot(false)
+	wantStg := stagingID.Label + ".pens.staging.hogman.network"
+	if respStg.AdminHost != wantStg || respStg.AdminPort != stgPort {
+		t.Fatalf("staging pen: AdminHost=%q AdminPort=%d, want %q/%d", respStg.AdminHost, respStg.AdminPort, wantStg, stgPort)
+	}
+}

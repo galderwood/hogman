@@ -135,12 +135,8 @@ export async function copyToClipboard(text, btn, clipboard = globalThis.navigato
 const SAFE_BARE_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const SAFE_TLD_RE = /^[a-z][a-z0-9-]{1,62}$/;
 const UNSAFE_URL_CHARS_RE = /[\s\u0000-\u001f\u007f-\u009f\p{Cf}]/u;
-const DASHBOARD_HANDLE_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-// Matches Go state.ValidDashboardHandle / certaudit.isPersonalDashboardFQDN.
-const RESERVED_DASHBOARD_HANDLES = new Set([
-  'my', 'home', 'nodes', 'api', 'www', 'gate', 'control', 'derp',
-]);
-const RESERVED_NS_RE = /^ns[0-9]*$/;
+// Matches Go acmeutil.ValidAdminLabel / state.ValidAdminLabel.
+const DASHBOARD_HOST_RE = /^admin-[a-z2-7]{12}$/;
 
 export function isValidHostname(raw) {
   const s = String(raw || '').trim().toLowerCase();
@@ -172,18 +168,26 @@ export function isValidHttpsURL(raw) {
   return Boolean(safeHttpsURL(raw));
 }
 
-export function isValidDashboardHandle(raw) {
-  if (typeof raw !== 'string') return false;
-  if (!DASHBOARD_HANDLE_RE.test(raw)) return false;
-  if (RESERVED_DASHBOARD_HANDLES.has(raw) || RESERVED_NS_RE.test(raw)) return false;
-  return true;
+export function isValidDashboardHost(raw) {
+  return typeof raw === 'string' && DASHBOARD_HOST_RE.test(raw);
 }
 
-export function buildDashboardURL(handle, zone) {
-  if (!isValidDashboardHandle(handle)) return '';
-  if (typeof zone !== 'string' || zone !== zone.trim() || !isValidHostname(zone)) return '';
-  const cleanZone = zone.toLowerCase();
-  const host = `my.${handle}.${cleanZone}`;
+export function pensParentZone(zone) {
+  if (typeof zone !== 'string' || zone !== zone.trim()) return '';
+  const cleanZone = zone.replace(/\.$/, '').toLowerCase();
+  if (!isValidHostname(cleanZone)) return '';
+  const dot = cleanZone.indexOf('.');
+  if (dot <= 0) return '';
+  const parent = cleanZone.slice(dot + 1);
+  if (!parent.includes('.') || !isValidHostname(parent)) return '';
+  return parent;
+}
+
+export function buildDashboardURL(dashboardHost, zone) {
+  if (!isValidDashboardHost(dashboardHost)) return '';
+  const parent = pensParentZone(zone);
+  if (!parent) return '';
+  const host = `${dashboardHost}.${parent}`;
   if (!isValidHostname(host)) return '';
   return `https://${host}/`;
 }

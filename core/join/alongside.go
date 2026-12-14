@@ -112,18 +112,13 @@ func reenrollExistingPen(dir string, existing *state.AgentConfig, n *penapi.Netw
 			return nil, "", err
 		}
 	}
-	dashHandle := strings.ToLower(strings.TrimSpace(handle))
-	if !state.ValidDashboardHandle(dashHandle) {
-		dashHandle = ""
-	}
 	cfg := &state.AgentConfig{
-		Zone:            n.Zone,
-		LoginServer:     n.LoginServer,
-		DNSServer:       n.DNSServer,
-		Hostname:        hostname,
-		ProxyAddr:       addr,
-		ControlCA:       existing.ControlCA,
-		DashboardHandle: dashHandle,
+		Zone:        n.Zone,
+		LoginServer: n.LoginServer,
+		DNSServer:   n.DNSServer,
+		Hostname:    hostname,
+		ProxyAddr:   addr,
+		ControlCA:   existing.ControlCA,
 	}
 	if o.controlCA != "" {
 		pemBytes, rerr := os.ReadFile(o.controlCA)
@@ -277,17 +272,12 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
-		dashHandle := strings.ToLower(strings.TrimSpace(handle))
-		if !state.ValidDashboardHandle(dashHandle) {
-			dashHandle = ""
-		}
 		cfg = &state.AgentConfig{
-			Zone:            n.Zone,
-			LoginServer:     n.LoginServer,
-			DNSServer:       n.DNSServer,
-			Hostname:        hostname,
-			ProxyAddr:       addr,
-			DashboardHandle: dashHandle,
+			Zone:        n.Zone,
+			LoginServer: n.LoginServer,
+			DNSServer:   n.DNSServer,
+			Hostname:    hostname,
+			ProxyAddr:   addr,
 		}
 		if o.controlCA != "" {
 			pemBytes, err := os.ReadFile(o.controlCA)
@@ -401,10 +391,6 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 	if handle == "" && me != nil {
 		handle = me.Member.Handle
 	}
-	if dh := strings.ToLower(strings.TrimSpace(handle)); cfg.DashboardHandle == "" && state.ValidDashboardHandle(dh) {
-		cfg.DashboardHandle = dh
-		_ = cfg.Save(dir)
-	}
 	if freshJoin && o.stagePenLock == nil && shouldAutoInitPenLock(me) {
 		if err := autoInitPenLock(ctx, dir, cfg, u); err != nil {
 			return err
@@ -445,8 +431,19 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 			}
 		}
 	}
+	if o.stagePenLock != nil || hasLocalPenLockPin(dir) {
+		var plStatus agent.PenLockStatusDTO
+		if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodGet, "/pen-lock/status", nil, &plStatus); err == nil && plStatus.Enabled && plStatus.LockedOut {
+			printPersonalPendingApprovalSummary(u, n.Zone, plStatus.DeviceSAS, browsers)
+			return nil
+		}
+	}
+	dashURL := ""
+	if id, idErr := state.LoadOrCreateAdminIdentity(state.ConfigBase()); idErr == nil {
+		dashURL = id.URL(n.Zone)
+	}
 	u.Say("\n✓ You're in. You are %s on %s.", handle, n.Zone)
-	for _, line := range joinSummaryURLLines(n.Portal, cfg.DashboardURL()) {
+	for _, line := range joinSummaryURLLines(n.Portal, dashURL) {
 		u.Say("%s", line)
 	}
 	u.Say("")
@@ -468,6 +465,31 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 		platform.OpenURL(cfg.OpenURL())
 	}
 	return nil
+}
+
+func hasLocalPenLockPin(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dir, penlockrt.PinStateFilename))
+	return err == nil
+}
+
+func printPersonalPendingApprovalSummary(u *ui.UI, zone, deviceSAS, browsers string) {
+	u.Say("\n✓ Connected this device to %s (waiting for approval)", zone)
+	if strings.TrimSpace(deviceSAS) != "" {
+		u.Say("\n  Verification code:  %s", u.HighlightSAS(deviceSAS))
+	}
+	if strings.TrimSpace(zone) != "" {
+		u.Say("\nNext: Approve this device in your Hogman dashboard on your main device (verify the code matches):")
+		u.Say("  Open Dashboard from the Hogman browser extension, or visit https://home.%s/", zone)
+	} else {
+		u.Say("\nNext: Approve this device in your Hogman dashboard on your main device (verify the code matches).")
+	}
+	if strings.TrimSpace(browsers) != "" {
+		u.Say("")
+		u.Say("  Browsers: %s", browsers)
+	}
 }
 
 func cliHintBinary(goos string) string {

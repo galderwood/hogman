@@ -1,22 +1,39 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/hostd"
+	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/nativehost"
 	"github.com/galderwood/hogman/core/join/internal/platform"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 	"github.com/galderwood/hogman/core/join/internal/updater"
 )
+
+const (
+	statusIdentityProbeTimeout = 2 * time.Second
+	statusIdentityMaxWorkers   = 8
+)
+
+type penIdentityInfo struct {
+	Handle       string
+	Role         string
+	PendingCount int
+}
+
+type penIdentityProbeFn func(ctx context.Context, penDir string, cfg *state.AgentConfig) (penIdentityInfo, bool)
 
 type statusPenJSON struct {
 	Zone         string `json:"zone"`
@@ -26,7 +43,9 @@ type statusPenJSON struct {
 	Hosted       bool   `json:"hosted"`
 	Squatted     bool   `json:"squatted,omitempty"`
 	State        string `json:"state"`
-	DashboardURL string `json:"dashboard_url,omitempty"`
+	Handle       string `json:"handle,omitempty"`
+	Role         string `json:"role,omitempty"`
+	PendingCount int    `json:"pending_count,omitempty"`
 }
 
 type statusNativeHostJSON struct {
@@ -56,6 +75,7 @@ type statusServerPenJSON struct {
 type statusOutputJSON struct {
 	Version           string                `json:"version"`
 	Platform          string                `json:"platform"`
+	DashboardURL      string                `json:"dashboard_url,omitempty"`
 	Pens              []statusPenJSON       `json:"pens"`
 	Servers           []statusServerPenJSON `json:"servers,omitempty"`
 	Shares            []shareListJSONItem   `json:"shares"`
@@ -81,29 +101,36 @@ func penStateLabel(p nativehost.PenEntry) string {
 	}
 }
 
-func configByZone(configs []*state.AgentConfig) map[string]*state.AgentConfig {
-	byZone := make(map[string]*state.AgentConfig, len(configs))
-	for _, cfg := range configs {
-		if cfg == nil {
+// statusDashboardURLs returns the unique local HTTPS dashboard URL(s) for this
+// laptop across its installed non-deleted pens (preferring hosted pens first).
+func statusDashboardURLs(base string, pens []nativehost.PenEntry) []string {
+	if base == "" || len(pens) == 0 {
+		return nil
+	}
+	id, err := state.LoadAdminIdentity(base)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var hostedURLs, otherURLs []string
+	for _, p := range pens {
+		if p.Deleted {
 			continue
 		}
-		z := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cfg.Zone), "."))
-		if z != "" {
-			byZone[z] = cfg
+		u := id.URL(p.Zone)
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		if p.Hosted {
+			hostedURLs = append(hostedURLs, u)
+		} else {
+			otherURLs = append(otherURLs, u)
 		}
 	}
-	return byZone
-}
-
-func penDashboardURL(p nativehost.PenEntry, cfgByZone map[string]*state.AgentConfig) string {
-	if p.Deleted {
-		return ""
-	}
-	cfg := cfgByZone[strings.ToLower(strings.TrimSuffix(strings.TrimSpace(p.Zone), "."))]
-	if cfg == nil {
-		return ""
-	}
-	return cfg.DashboardURL()
+	sort.Strings(hostedURLs)
+	sort.Strings(otherURLs)
+	return append(hostedURLs, otherURLs...)
 }
 
 func collectServerPensAndShares(hostsDir string) ([]statusServerPenJSON, []shareListJSONItem) {
@@ -166,11 +193,119 @@ func collectServerPensAndShares(hostsDir string) ([]statusServerPenJSON, []share
 	return outServers, outShares
 }
 
+func normZoneKey(zone string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zone), "."))
+}
+
+func configByZone(configs []*state.AgentConfig) map[string]*state.AgentConfig {
+	out := make(map[string]*state.AgentConfig, len(configs))
+	for _, c := range configs {
+		if c == nil || strings.TrimSpace(c.Zone) == "" {
+			continue
+		}
+		out[normZoneKey(c.Zone)] = c
+	}
+	return out
+}
+
+func defaultProbePenIdentity(ctx context.Context, penDir string, cfg *state.AgentConfig) (penIdentityInfo, bool) {
+	if cfg == nil || strings.TrimSpace(penDir) == "" {
+		return penIdentityInfo{}, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pctx, cancel := context.WithTimeout(ctx, statusIdentityProbeTimeout)
+	defer cancel()
+	var dto agent.DashboardOverviewIdentityDTO
+	if err := agent.CallPenLockRPC(pctx, penDir, cfg, http.MethodGet, "/pen-lock/dashboard/overview?scope=me", nil, &dto); err != nil {
+		return penIdentityInfo{}, false
+	}
+	info := penIdentityInfo{
+		Handle:       strings.TrimSpace(dto.Me.Handle),
+		Role:         strings.TrimSpace(dto.Me.Role),
+		PendingCount: dto.PendingCount,
+	}
+	if info.Handle == "" && info.Role == "" && info.PendingCount <= 0 {
+		return penIdentityInfo{}, false
+	}
+	return info, true
+}
+
+func probeRunningPenIdentities(
+	ctx context.Context,
+	base string,
+	pens []nativehost.PenEntry,
+	cfgByZone map[string]*state.AgentConfig,
+	probeFn penIdentityProbeFn,
+) map[string]penIdentityInfo {
+	out := make(map[string]penIdentityInfo)
+	if probeFn == nil || len(pens) == 0 {
+		return out
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, statusIdentityMaxWorkers)
+	)
+	for _, p := range pens {
+		if !p.Up || p.Deleted || p.Squatted {
+			continue
+		}
+		zk := normZoneKey(p.Zone)
+		cfg := cfgByZone[zk]
+		if cfg == nil || zk == "" {
+			continue
+		}
+		penDir := filepath.Join(base, cfg.Zone)
+		wg.Add(1)
+		go func(zoneKey, dir string, c *state.AgentConfig) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if info, ok := probeFn(ctx, dir, c); ok {
+				mu.Lock()
+				out[zoneKey] = info
+				mu.Unlock()
+			}
+		}(zk, penDir, cfg)
+	}
+	wg.Wait()
+	return out
+}
+
+func formatPenIdentitySuffix(id penIdentityInfo) string {
+	switch {
+	case id.Handle != "" && id.Role != "":
+		return fmt.Sprintf("as %s (%s)", id.Handle, id.Role)
+	case id.Handle != "":
+		return fmt.Sprintf("as %s", id.Handle)
+	case id.Role != "":
+		return fmt.Sprintf("(%s)", id.Role)
+	default:
+		return ""
+	}
+}
+
 func buildStatusOutput(base, hostsDir string) statusOutputJSON {
+	return buildStatusOutputWithProbe(context.Background(), base, hostsDir, defaultProbePenIdentity)
+}
+
+func buildStatusOutputWithProbe(ctx context.Context, base, hostsDir string, probeFn penIdentityProbeFn) statusOutputJSON {
 	pens, configs := nativehost.CollectPens(base)
 	cfgByZone := configByZone(configs)
+	identities := probeRunningPenIdentities(ctx, base, pens, cfgByZone, probeFn)
+	dashURLs := statusDashboardURLs(base, pens)
+	primaryDashURL := ""
+	if len(dashURLs) > 0 {
+		primaryDashURL = dashURLs[0]
+	}
 	outPens := make([]statusPenJSON, 0, len(pens))
 	for _, p := range pens {
+		id := identities[normZoneKey(p.Zone)]
 		outPens = append(outPens, statusPenJSON{
 			Zone:         p.Zone,
 			Port:         p.Port,
@@ -179,7 +314,9 @@ func buildStatusOutput(base, hostsDir string) statusOutputJSON {
 			Hosted:       p.Hosted,
 			Squatted:     p.Squatted,
 			State:        penStateLabel(p),
-			DashboardURL: penDashboardURL(p, cfgByZone),
+			Handle:       id.Handle,
+			Role:         id.Role,
+			PendingCount: id.PendingCount,
 		})
 	}
 	sys := platform.DetectSystemProxyState(configs)
@@ -191,11 +328,12 @@ func buildStatusOutput(base, hostsDir string) statusOutputJSON {
 	}
 	servers, shares := collectServerPensAndShares(hostsDir)
 	return statusOutputJSON{
-		Version:  version,
-		Platform: runtime.GOOS + "/" + runtime.GOARCH,
-		Pens:     outPens,
-		Servers:  servers,
-		Shares:   shares,
+		Version:      version,
+		Platform:     runtime.GOOS + "/" + runtime.GOARCH,
+		DashboardURL: primaryDashURL,
+		Pens:         outPens,
+		Servers:      servers,
+		Shares:       shares,
 		NativeHost: statusNativeHostJSON{
 			Installed: hostErr == nil,
 			Active:    hostErr == nil && nativehost.ExtensionRecentlySeen(base, 7*24*time.Hour),
@@ -214,13 +352,17 @@ func buildStatusOutput(base, hostsDir string) statusOutputJSON {
 }
 
 func statusCmd(o options, u *ui.UI) error {
-	base := state.ConfigBase()
-	hostsDir := state.HostsBase()
+	return statusCmdWith(context.Background(), o, u, state.ConfigBase(), state.HostsBase(), defaultProbePenIdentity)
+}
+
+func statusCmdWith(ctx context.Context, o options, u *ui.UI, base, hostsDir string, probeFn penIdentityProbeFn) error {
 	if o.jsonOut {
-		return u.WriteJSON(buildStatusOutput(base, hostsDir))
+		return u.WriteJSON(buildStatusOutputWithProbe(ctx, base, hostsDir, probeFn))
 	}
 	sp := u.Spin("Checking pen status")
 	pens, configs := nativehost.CollectPens(base)
+	cfgByZone := configByZone(configs)
+	identities := probeRunningPenIdentities(ctx, base, pens, cfgByZone, probeFn)
 	servers, _ := collectServerPensAndShares(hostsDir)
 	sys := platform.DetectSystemProxyState(configs)
 	sp.Stop()
@@ -228,17 +370,29 @@ func statusCmd(o options, u *ui.UI) error {
 		u.Say("No pens installed on this computer.")
 	} else {
 		if len(pens) > 0 {
-			cfgByZone := configByZone(configs)
 			u.Say("Pens:")
 			for _, p := range pens {
 				addr := "-"
 				if p.Port > 0 {
 					addr = fmt.Sprintf("127.0.0.1:%d", p.Port)
 				}
-				u.Say("  %-42s  %-16s  %s", p.Zone, addr, penStateLabel(p))
-				if dashURL := penDashboardURL(p, cfgByZone); dashURL != "" {
-					u.Say("    dashboard: %s", dashURL)
+				stateText := penStateLabel(p)
+				id := identities[normZoneKey(p.Zone)]
+				if suffix := formatPenIdentitySuffix(id); suffix != "" && p.Up && !p.Deleted && !p.Squatted {
+					u.Say("  %-42s  %-16s  %s  %s", p.Zone, addr, stateText, suffix)
+				} else {
+					u.Say("  %-42s  %-16s  %s", p.Zone, addr, stateText)
 				}
+				if id.PendingCount > 0 && p.Up && !p.Deleted && !p.Squatted {
+					shortPen := link.ShortPenLabel(p.Zone)
+					if shortPen == "" {
+						shortPen = p.Zone
+					}
+					u.Say("    pending:   %d awaiting approval (run: %s pending --pen %s)", id.PendingCount, cliBinaryName(), shortPen)
+				}
+			}
+			for _, dashURL := range statusDashboardURLs(base, pens) {
+				u.Say("Dashboard: %s", dashURL)
 			}
 		}
 		if len(servers) > 0 {

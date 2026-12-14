@@ -139,7 +139,8 @@ CREATE TABLE IF NOT EXISTS devices (
 	ipv6              TEXT NOT NULL DEFAULT '',
 	created_at        INTEGER NOT NULL,
 	removed_at        INTEGER,
-	hs_delete_pending INTEGER NOT NULL DEFAULT 0
+	hs_delete_pending INTEGER NOT NULL DEFAULT 0,
+	admin_host        TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS devices_live_node ON devices(hs_node_id) WHERE removed_at IS NULL;
 -- Monotonic policy generation counter bumped automatically by SQLite triggers
@@ -218,6 +219,7 @@ func Open(path string) (*Store, error) {
 		{"devices", "node_key", "TEXT NOT NULL DEFAULT ''"},
 		{"devices", "machine_key", "TEXT NOT NULL DEFAULT ''"},
 		{"devices", "hs_delete_pending", "INTEGER NOT NULL DEFAULT 0"},
+		{"devices", "admin_host", "TEXT NOT NULL DEFAULT ''"},
 		{"device_keys", "bypass_cap", "INTEGER NOT NULL DEFAULT 0"},
 		{"device_keys", "code_hash", "TEXT"},
 		{"device_keys", "code_redeemed_at", "INTEGER"},

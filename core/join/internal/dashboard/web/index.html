@@ -50,6 +50,21 @@
     <div id="pen-workspace" class="workspace-layout" hidden>
       <aside class="sidebar" aria-label="Workspace navigation">
         <nav class="sidebar-nav" id="sidebar-nav" aria-label="Dashboard sections">
+          <button type="button" class="nav-item" id="nav-my-servers" data-view="my-servers">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="2.5" y="3.5" width="19" height="6" rx="2"></rect>
+              <rect x="2.5" y="14.5" width="19" height="6" rx="2"></rect>
+              <line x1="6.5" y1="6.5" x2="6.51" y2="6.5"></line>
+              <line x1="6.5" y1="17.5" x2="6.51" y2="17.5"></line>
+              <line x1="11" y1="6.5" x2="17" y2="6.5"></line>
+              <line x1="11" y1="17.5" x2="17" y2="17.5"></line>
+            </svg>
+            <span class="nav-label">My Servers</span>
+            <span class="nav-badge nav-badge-muted" id="badge-my-servers" hidden></span>
+          </button>
+
+          <div class="nav-divider" role="separator" aria-hidden="true"></div>
+
           <button type="button" class="nav-item active" id="nav-home" data-view="home" aria-current="page">
             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M3 10.5L12 3l9 7.5"></path>
@@ -111,6 +126,27 @@
           Use your main device with Pen Lock signing enabled to approve servers, approve devices, or invite/kick members.
         </div>
 
+        <!-- VIEW: MY SERVERS (Cross-pen unified list) -->
+        <div id="view-my-servers" class="view-stack" hidden>
+          <header class="page-header">
+            <div class="page-header-text">
+              <h1 id="my-servers-heading">My Servers</h1>
+              <p class="page-intro">Your computers running Hogman across all pens. Each server appears once &mdash; click any server to share folders or apps into any of its connected pens.</p>
+            </div>
+          </header>
+
+          <section class="panel" aria-labelledby="my-servers-list-heading">
+            <div class="panel-head">
+              <div>
+                <h2 id="my-servers-list-heading">Your servers</h2>
+                <p class="panel-sub">Connected pens and active shares for each of your servers.</p>
+              </div>
+            </div>
+            <div id="my-servers-error" class="callout callout-red" role="alert" hidden></div>
+            <div id="my-servers-list" class="item-list"></div>
+          </section>
+        </div>
+
         <!-- VIEW: HOME -->
         <div id="view-home" class="view-stack">
           <header class="page-header">
@@ -125,7 +161,7 @@
             <div class="panel-head">
               <div>
                 <h2 id="home-servers-heading">Servers</h2>
-                <p class="panel-sub">Always-on computers sharing folders and apps with your pen. Click any server to share folders or apps.</p>
+                <p class="panel-sub">Always-on computers sharing folders and apps with your pen. Click a managed server to share folders or apps.</p>
               </div>
             </div>
             <div id="home-servers-list" class="item-list"></div>
@@ -168,14 +204,15 @@
 
           <!-- 2. CONNECT A SERVER (INLINE 2-STEP FLOW) -->
           <section class="panel" aria-labelledby="connect-server-heading">
-            <div class="panel-head">
+            <div class="panel-head panel-head-collapsible">
               <div>
                 <h2 id="connect-server-heading">Connect a server</h2>
                 <p class="panel-sub">Set up a Mac, Linux, or Windows computer so you can share its folders and apps here.</p>
               </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="connect-server-toggle" aria-expanded="false" aria-controls="connect-server-body">+ Connect a server</button>
             </div>
 
-            <div class="inline-flow-stack">
+            <div id="connect-server-body" class="inline-flow-stack" hidden>
               <div class="seg-control" role="group" aria-label="Operating system of the server you are connecting">
                 <button type="button" class="seg-btn active" id="connect-os-unix" data-os="unix" aria-pressed="true">Mac / Linux</button>
                 <button type="button" class="seg-btn" id="connect-os-win" data-os="win" aria-pressed="false">Windows</button>
@@ -233,7 +270,7 @@
             <div class="panel-head">
               <div>
                 <h2 id="connected-servers-heading">Connected servers</h2>
-                <p class="panel-sub">Approved servers sharing into this pen. Click any server to share folders or apps.</p>
+                <p class="panel-sub">Approved servers sharing into this pen. Click a managed server to share folders or apps.</p>
               </div>
             </div>
             <div id="servers-list" class="item-list"></div>
@@ -283,17 +320,16 @@
               <div id="add-device-error" class="callout callout-red" role="alert" hidden></div>
 
               <div id="add-device-result" class="inline-flow-stack" hidden>
-                <div class="secret-box">
+                <div class="secret-box" id="add-device-link-box">
                   <div class="secret-label">Single-use join link (phones, tablets, laptops)</div>
                   <div class="cmd-box">
                     <code id="add-device-link-value" class="code-wrap"></code>
                     <button type="button" class="btn btn-primary btn-sm" id="add-device-link-copy">Copy link</button>
                   </div>
-                  <p class="field-hint" id="add-device-expiry"></p>
                 </div>
 
                 <div class="secret-box" id="add-device-short-box" hidden>
-                  <div class="secret-label">Short join link</div>
+                  <div class="secret-label" id="add-device-short-label">Short join link</div>
                   <div class="cmd-box">
                     <code id="add-device-short-value" class="code-wrap"></code>
                     <button type="button" class="btn btn-secondary btn-sm" id="add-device-short-copy">Copy</button>
@@ -308,6 +344,8 @@
                   </div>
                   <p class="field-hint">Run this on another computer with Hogman installed.</p>
                 </div>
+
+                <p class="field-hint" id="add-device-expiry"></p>
 
                 <div id="add-device-penlock-note" class="callout callout-amber" hidden>
                   Once it connects, approve it from Waiting for your approval above on your main device.
@@ -474,6 +512,7 @@
                 <span id="machine-detail-status"></span>
               </div>
               <div id="machine-detail-meta" class="muted"></div>
+              <div id="machine-detail-pens" class="detail-pens-row" hidden></div>
             </div>
           </div>
           <div class="panel-actions">
@@ -494,7 +533,7 @@
         <div class="panel-head">
           <div>
             <h2 id="machine-shares-heading">Shared from this server</h2>
-            <p class="panel-sub">Folders and apps currently shared with your pen from this server.</p>
+            <p class="panel-sub">Folders and apps currently shared from this server across its connected pens.</p>
           </div>
           <div class="panel-actions">
             <button type="button" class="btn btn-primary" id="machine-share-folder-btn">+ Share a folder</button>
@@ -508,16 +547,16 @@
         <div class="panel-head">
           <div>
             <h2 id="machine-apps-heading">Running on this server</h2>
-            <p class="panel-sub">Apps listening on this server right now. Click Share to make one available in your pen.</p>
+            <p class="panel-sub">Apps listening on this server right now. Click Share to make one available in a pen.</p>
           </div>
           <div class="panel-actions">
-            <label class="toggle-label" id="machine-bg-toggle-wrap">
-              <input type="checkbox" id="machine-show-bg">
-              <span>Show background services</span>
-            </label>
+            <div class="seg-control seg-control-sm" id="machine-apps-filter" role="tablist" aria-label="Filter running apps">
+              <button type="button" class="seg-btn active" id="machine-filter-known" data-filter="known" role="tab" aria-selected="true" aria-pressed="true">Known apps (0)</button>
+              <button type="button" class="seg-btn" id="machine-filter-all" data-filter="all" role="tab" aria-selected="false" aria-pressed="false">All ports (0)</button>
+            </div>
           </div>
         </div>
-        <div id="machine-apps-list" class="item-list"></div>
+        <div id="machine-apps-list" class="item-list item-list-compact"></div>
       </section>
     </div>
   </main>
@@ -545,6 +584,11 @@
 
         <div id="folder-browse-error" class="callout callout-red" hidden></div>
         <div id="folder-list" class="folder-list"></div>
+
+        <div class="field" id="share-folder-pen-field" hidden>
+          <label for="share-folder-pen">Share into pen</label>
+          <select id="share-folder-pen"></select>
+        </div>
 
         <div class="field">
           <label for="folder-site-name">Site name</label>
@@ -585,6 +629,11 @@
           <label for="port-target-input">Port or local address</label>
           <input type="text" id="port-target-input" required placeholder="8080 or http://localhost:8080" autocomplete="off" spellcheck="false">
           <p class="field-hint">Enter the port number or local address of the app running on this server.</p>
+        </div>
+
+        <div class="field" id="share-port-pen-field" hidden>
+          <label for="share-port-pen">Share into pen</label>
+          <select id="share-port-pen"></select>
         </div>
 
         <div class="field">

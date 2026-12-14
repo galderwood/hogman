@@ -8,10 +8,10 @@ import (
 func TestJoinSummaryURLLines(t *testing.T) {
 	t.Parallel()
 
-	withDash := joinSummaryURLLines("https://home.demo.pens.example.com", "https://my.alice.demo.pens.example.com/")
+	withDash := joinSummaryURLLines("https://home.demo.pens.example.com", "https://admin-k7m3x5p2q4w6.pens.example.com/")
 	wantWithDash := []string{
 		"  Home: https://home.demo.pens.example.com",
-		"  Dashboard: https://my.alice.demo.pens.example.com/",
+		"  Dashboard: https://admin-k7m3x5p2q4w6.pens.example.com/",
 	}
 	if !reflect.DeepEqual(withDash, wantWithDash) {
 		t.Fatalf("joinSummaryURLLines(with dashboard) = %#v, want %#v", withDash, wantWithDash)

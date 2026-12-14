@@ -27,6 +27,10 @@ const (
 	// RevLogPath is the exact HTTP path served on RevLogWGPort.
 	RevLogPath = "/_hogman/pen-lock/revlog"
 
+	// HostProofPath is the exact HTTP path served on RevLogWGPort for
+	// cryptographic cross-pen host proof-of-possession verification.
+	HostProofPath = "/_hogman/pen-lock/host-proof"
+
 	// MaxRevLogGetResponseBytes strictly caps GET /_hogman/pen-lock/revlog at 1.5 MiB.
 	MaxRevLogGetResponseBytes = 1536 * 1024
 

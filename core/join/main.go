@@ -31,6 +31,7 @@ type options struct {
 	handle, hostname, controlCA string
 	gateDomain                  string // join: optional override for bare <pen>/<code> gate domain
 	yes, dryRun, noOpen         bool
+	loopback                    bool   // ui: force temporary 127.0.0.1 loopback dashboard instead of opening https://admin-<id>.<parentZone>/
 	jsonOut                     bool   // status/share list/doctor/audit-certs: machine-readable JSON on stdout
 	includeExpired              bool   // audit-certs: also include expired certificates in output
 	linkStdin                   bool   // join: read join link from stdin
@@ -46,6 +47,9 @@ type options struct {
 	stateDir                    string // join --server / share: explicit state directory (sealed container/systemd deployments)
 	enrollOnly                  bool   // join --server: enroll server state and exit 0 without starting a daemon
 	upstreamHost                string // share: optional Host header override for unix:// upstreams
+	upstreamCertSHA256          string // share: leaf SPKI SHA-256 fingerprint pin for an https:// upstream
+	upstreamCA                  string // share: path to PEM CA file for an https:// upstream
+	upstreamServerName          string // share: TLS ServerName (SNI/hostname) override for an https:// upstream
 	identityHeaders             bool   // share: pass verified X-Hogman-* caller identity headers to local upstreams
 	chromeID                    string // browser-setup: optional unpacked Chrome extension ID
 	firefoxID                   string // browser-setup: optional Firefox Gecko extension ID

@@ -292,3 +292,39 @@ test("Chrome onProxyError throttles native refresh probes", async (t) => {
   ctrl.handleProxyError();
   assert.equal(fake.ports[0].posted.filter((m) => m.op === "list_pens").length, 2);
 });
+
+test("Chrome background carries adminHost/adminPort, emits admin PAC route, and clears when paused or disconnected", async (t) => {
+  const { createChromeBackgroundController } = await loadChromeBackgroundModule(t);
+  const fake = makeFakeChrome();
+  const ctrl = createChromeBackgroundController(fake.chromeApi, { refreshWaitTimeoutMs: 100 });
+  t.after(() => ctrl.destroy());
+
+  ctrl.connectWatch();
+  fake.ports[0].emitMessage({
+    ok: true,
+    admin_host: "admin-k7m3x5p2q4w6.pens.hogman.network",
+    admin_port: 18444,
+    pens: [{ zone: "alpha.pens.hogman.network", port: 18444, up: true, hosted: true }],
+  });
+  await ctrl.applyProxyConfig();
+
+  assert.equal(ctrl.state.adminHost, "admin-k7m3x5p2q4w6.pens.hogman.network");
+  assert.equal(ctrl.state.adminPort, 18444);
+  const pacActive = fake.pacCalls.at(-1).value.pacScript.data;
+  assert.ok(pacActive.includes('"admin-k7m3x5p2q4w6.pens.hogman.network"'));
+  assert.ok(pacActive.includes('"PROXY 127.0.0.1:18444"'));
+
+  // Pausing removes admin route from PAC (fail closed).
+  fake.storage[STORAGE_KEYS.paused] = true;
+  await ctrl.applyProxyConfig();
+  const pacPaused = fake.pacCalls.at(-1).value.pacScript.data;
+  assert.ok(!pacPaused.includes("admin-k7m3x5p2q4w6.pens.hogman.network"));
+  assert.ok(!pacPaused.includes("18444"));
+
+  // Disconnect clears adminHost/adminPort in state.
+  fake.storage[STORAGE_KEYS.paused] = false;
+  fake.ports[0].emitDisconnect("native host exited");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctrl.state.adminHost, "");
+  assert.equal(ctrl.state.adminPort, 0);
+});

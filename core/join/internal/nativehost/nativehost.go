@@ -101,6 +101,8 @@ type Response struct {
 	OK              bool       `json:"ok"`
 	Version         string     `json:"version"`
 	Pens            []PenEntry `json:"pens,omitempty"`
+	AdminHost       string     `json:"admin_host,omitempty"`
+	AdminPort       int        `json:"admin_port,omitempty"`
 	OSProxyConflict bool       `json:"os_proxy_conflict"`
 	OSProxyKind     string     `json:"os_proxy_kind,omitempty"`
 	VPNOverride     bool       `json:"vpn_override"`
@@ -191,8 +193,60 @@ func (s *Session) maybeRecordHeartbeat() {
 	s.lastHeartbeat = now
 }
 
+func resolveAdminEndpoint(configBase string, pens []PenEntry) (string, int) {
+	if configBase == "" || len(pens) == 0 {
+		return "", 0
+	}
+	id, err := state.LoadAdminIdentity(configBase)
+	if err != nil {
+		return "", 0
+	}
+	// Prefer hosted pens (pens.hogman.network) so the published extension
+	// always receives an admin host matching its hosted suffix even if a custom
+	// self-hosted pen is also installed.
+	var hostedHost string
+	for _, p := range pens {
+		if p.Deleted || !p.Hosted {
+			continue
+		}
+		fqdn := id.FQDN(p.Zone)
+		if fqdn == "" {
+			continue
+		}
+		if hostedHost == "" {
+			hostedHost = fqdn
+		}
+		if p.Up && !p.Squatted && p.Port >= state.PortMin && p.Port <= state.PortMax {
+			return fqdn, p.Port
+		}
+	}
+	if hostedHost != "" {
+		return hostedHost, 0
+	}
+	// Fallback for staging/custom builds (e.g. *.pens.staging.hogman.network):
+	// pick an active non-deleted pen with a valid parent zone.
+	var fallbackHost string
+	for _, p := range pens {
+		if p.Deleted {
+			continue
+		}
+		fqdn := id.FQDN(p.Zone)
+		if fqdn == "" {
+			continue
+		}
+		if p.Up && !p.Squatted && p.Port >= state.PortMin && p.Port <= state.PortMax {
+			return fqdn, p.Port
+		}
+		if fallbackHost == "" {
+			fallbackHost = fqdn
+		}
+	}
+	return fallbackHost, 0
+}
+
 func (s *Session) snapshot(allowSysRefresh bool) Response {
 	pens, configs := CollectPens(s.ConfigBase)
+	adminHost, adminPort := resolveAdminEndpoint(s.ConfigBase, pens)
 	now := s.Now()
 	if s.lastSysCheck.IsZero() || (allowSysRefresh && now.Sub(s.lastSysCheck) >= proxyStateRefreshInterval) {
 		s.cachedSys = s.DetectProxy(configs)
@@ -202,6 +256,8 @@ func (s *Session) snapshot(allowSysRefresh bool) Response {
 		OK:              true,
 		Version:         ProtocolVer,
 		Pens:            pens,
+		AdminHost:       adminHost,
+		AdminPort:       adminPort,
 		OSProxyConflict: s.cachedSys.OSProxyConflict,
 		OSProxyKind:     s.cachedSys.OSProxyKind,
 		VPNOverride:     s.cachedSys.VPNOverride,

@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"strings"
 	"sync"
 	"time"
 
@@ -88,17 +87,19 @@ type Agent struct {
 	penLockLastSyncAt   time.Time
 	penLockSyncInFlight chan struct{}
 
-	localDashMu               sync.RWMutex
-	dashboardHandle           string
-	dashboardHandleOverridden bool
-	localDashGetCert          func(*tls.ClientHelloInfo) (*tls.Certificate, error)
-	localDashCertErr          string
+	localDashMu                 sync.RWMutex
+	adminIdentity               *state.AdminIdentity
+	localDashGetCert            func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	localDashCertErr            string
+	localDashReady              bool
+	testLocalDashMeshHTTPClient func() (*http.Client, error)
 
 	mu                 sync.Mutex
 	dialCache          *dialCache
 	penLockGatePending bool
 	up                 bool
 	deleted            bool
+	deletedCh          chan struct{}
 	deletedSince       int64
 	needsLogin         bool
 	startupFailed      bool
@@ -122,6 +123,7 @@ func New(c *state.AgentConfig, node *tsnet.Server) *Agent {
 		DialCacheTTL:           DefaultDialCacheTTL,
 		Now:                    time.Now,
 		controlFailCh:          make(chan struct{}, 1),
+		deletedCh:              make(chan struct{}),
 		dialCache:              newDialCache(),
 		ProbePenStatus: func(loginServer, caFile, caPEM string) penapi.PenStatus {
 			return penapi.ProbePenStatus(loginServer, caFile, caPEM, 4*time.Second)
@@ -129,9 +131,6 @@ func New(c *state.AgentConfig, node *tsnet.Server) *Agent {
 		PeerPenDeleted: func(dir string, cfg *state.AgentConfig) bool {
 			return ProbeStatus(dir, cfg, 150*time.Millisecond).State == EndpointDeleted
 		},
-	}
-	if c != nil && state.ValidDashboardHandle(c.DashboardHandle) {
-		a.dashboardHandle = c.DashboardHandle
 	}
 	if node != nil {
 		a.CloseMesh = func() {
@@ -386,61 +385,73 @@ func (a *Agent) SetStartupFailure(err error) {
 	a.startupFailed = true
 }
 
-// SetDashboardHandle records the member's validated lowercase handle used for
-// the local in-process HTTPS dashboard host (my.<handle>.<zone>). Invalid
-// handles are ignored. Safe for concurrent use.
-func (a *Agent) SetDashboardHandle(handle string) {
-	h := strings.ToLower(strings.TrimSpace(handle))
-	if !state.ValidDashboardHandle(h) {
+// SetAdminIdentity binds this laptop's persistent local Ed25519 admin identity
+// to the agent. Safe for concurrent use.
+func (a *Agent) SetAdminIdentity(id *state.AdminIdentity) {
+	if a == nil {
 		return
 	}
 	a.localDashMu.Lock()
-	a.dashboardHandle = h
-	a.dashboardHandleOverridden = true
+	a.adminIdentity = id
 	a.localDashMu.Unlock()
 }
 
-func (a *Agent) clearDashboardHandle() {
-	a.localDashMu.Lock()
-	a.dashboardHandle = ""
-	a.dashboardHandleOverridden = true
-	a.localDashMu.Unlock()
-}
-
-// DashboardHandle returns the member's validated lowercase dashboard handle,
-// or "" if not yet discovered. Safe for concurrent use.
-func (a *Agent) DashboardHandle() string {
+// AdminIdentity returns the agent's local Ed25519 admin identity, lazily loading
+// it read-only from ConfigBase if not yet bound. Safe for concurrent use.
+func (a *Agent) AdminIdentity() *state.AdminIdentity {
 	if a == nil {
-		return ""
+		return nil
 	}
 	a.localDashMu.RLock()
-	h := a.dashboardHandle
-	overridden := a.dashboardHandleOverridden
+	id := a.adminIdentity
 	a.localDashMu.RUnlock()
-	if h != "" || overridden {
-		return h
+	if id != nil {
+		return id
 	}
-	if a.Cfg != nil && state.ValidDashboardHandle(a.Cfg.DashboardHandle) {
-		return a.Cfg.DashboardHandle
+	if a.ConfigBase == "" {
+		return nil
 	}
-	return ""
+	loaded, err := state.LoadAdminIdentity(a.ConfigBase)
+	if err != nil || loaded == nil {
+		return nil
+	}
+	a.localDashMu.Lock()
+	if a.adminIdentity == nil {
+		a.adminIdentity = loaded
+	}
+	id = a.adminIdentity
+	a.localDashMu.Unlock()
+	return id
 }
 
-// DashboardFQDN returns "my.<handle>.<zone>" when the member's handle and zone
-// are known, or "" otherwise. Safe for concurrent use.
+// DashboardFQDN returns "admin-<12-base32>.<pensParentZone>" when the laptop's
+// local admin identity and a valid pens parent zone are available, or "" otherwise.
+// Safe for concurrent use.
 func (a *Agent) DashboardFQDN() string {
 	if a == nil || a.Cfg == nil {
 		return ""
 	}
-	zone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(a.Cfg.Zone), "."))
-	if zone == "" {
+	id := a.AdminIdentity()
+	if id == nil {
 		return ""
 	}
-	h := a.DashboardHandle()
-	if h == "" {
-		return ""
+	return id.FQDN(a.Cfg.Zone)
+}
+
+func (a *Agent) setLocalDashboardReady(ready bool) {
+	a.localDashMu.Lock()
+	a.localDashReady = ready
+	a.localDashMu.Unlock()
+}
+
+func (a *Agent) isLocalDashboardReady() bool {
+	if a.LocalDashboardGetCert != nil {
+		return true
 	}
-	return "my." + h + "." + zone
+	a.localDashMu.RLock()
+	ready := a.localDashReady
+	a.localDashMu.RUnlock()
+	return ready
 }
 
 func (a *Agent) setLocalDashboardGetCert(fn func(*tls.ClientHelloInfo) (*tls.Certificate, error)) {

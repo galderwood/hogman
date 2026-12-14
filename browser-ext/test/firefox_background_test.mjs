@@ -207,3 +207,33 @@ test("Firefox unknown pen refresh honors cooldown and routes newly added pen", a
   assert.deepEqual(gammaProxy, FAIL_CLOSED_FIREFOX);
   assert.equal(fake.getNativeCalls(), 2);
 });
+
+test("Firefox background routes verified admin_host and fails closed on other admin hosts or when paused", async (t) => {
+  const { createFirefoxBackgroundController } = await loadFirefoxBackgroundModule(t);
+  const adminHost = "admin-k7m3x5p2q4w6.pens.hogman.network";
+  const fake = makeFakeBrowser({
+    sendNativeMessage: async () => ({
+      ok: true,
+      admin_host: adminHost,
+      admin_port: 18555,
+      pens: [{ zone: "alpha.pens.hogman.network", port: 18555, up: true, hosted: true }],
+    }),
+  });
+  const ctrl = createFirefoxBackgroundController(fake.browserApi, { nativeTimeoutMs: 200 });
+
+  const resp = await ctrl.handleMessage({ type: "get_state" });
+  assert.equal(resp.state.adminHost, adminHost);
+  assert.equal(resp.state.adminPort, 18555);
+
+  const adminProxy = await ctrl.handleProxyRequest({ url: `https://${adminHost}/` });
+  assert.deepEqual(adminProxy, { type: "http", host: "127.0.0.1", port: 18555 });
+
+  const otherAdminProxy = await ctrl.handleProxyRequest({ url: "https://admin-a2b3c4d5e6f7.pens.hogman.network/" });
+  assert.deepEqual(otherAdminProxy, FAIL_CLOSED_FIREFOX);
+
+  // Pause must fail closed for admin host too.
+  fake.storage[STORAGE_KEYS.paused] = true;
+  await ctrl.rebuildRoutesFromCache();
+  const pausedAdmin = await ctrl.handleProxyRequest({ url: `https://${adminHost}/` });
+  assert.deepEqual(pausedAdmin, FAIL_CLOSED_FIREFOX);
+});

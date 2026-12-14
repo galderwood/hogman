@@ -162,7 +162,16 @@ func NewCertManager(cfg ACMEConfig) (*CertManager, error) {
 	if cfg.Zone == "" || cfg.Host == "" {
 		return nil, errors.New("acme: zone and host are required")
 	}
-	if !strings.HasSuffix(cfg.Host, "."+cfg.Zone) {
+	if cfg.AdminProofSigner != nil {
+		parentZone, ok := acmeutil.PensParentZone(cfg.Zone)
+		if !ok {
+			return nil, fmt.Errorf("acme: zone %q has no valid pens parent zone for admin host", cfg.Zone)
+		}
+		label, cutOK := strings.CutSuffix(cfg.Host, "."+parentZone)
+		if !cutOK || !acmeutil.ValidAdminLabel(label) {
+			return nil, fmt.Errorf("acme: admin host %q must be admin-<id>.%s", cfg.Host, parentZone)
+		}
+	} else if !strings.HasSuffix(cfg.Host, "."+cfg.Zone) {
 		return nil, fmt.Errorf("acme: host %q is outside zone %q", cfg.Host, cfg.Zone)
 	}
 	if cfg.StorageDir == "" {
@@ -208,6 +217,12 @@ func NewCertManager(cfg ACMEConfig) (*CertManager, error) {
 	if slogger == nil {
 		slogger = fsutil.DaemonLogger()
 	}
+	var dnsProvider *MeshTXTProvider
+	if cfg.AdminProofSigner != nil {
+		dnsProvider = NewAdminMeshTXTProvider(cfg.HTTPClient, cfg.Zone, cfg.Host, cfg.AdminProofSigner)
+	} else {
+		dnsProvider = NewMeshTXTProvider(cfg.HTTPClient, cfg.Zone)
+	}
 	m := &CertManager{
 		cfg:     cfg,
 		host:    cfg.Host,
@@ -215,7 +230,7 @@ func NewCertManager(cfg ACMEConfig) (*CertManager, error) {
 		solver: dns01GateSolver{
 			inner: &certmagic.DNS01Solver{
 				DNSManager: certmagic.DNSManager{
-					DNSProvider:        NewMeshTXTProvider(cfg.HTTPClient, cfg.Zone),
+					DNSProvider:        dnsProvider,
 					TTL:                60 * time.Second,
 					PropagationDelay:   cfg.PropagationDelay,
 					PropagationTimeout: cfg.PropagationTimeout,

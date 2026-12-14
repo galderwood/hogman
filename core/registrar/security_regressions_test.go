@@ -254,11 +254,11 @@ func TestAuditACMERateLimitAndAuditActor(t *testing.T) {
 	// Per-member TXT write cap = 2/hr.
 	val := "abcdefghijklmnopqrstuvwxyz012345"
 	for i := 0; i < 2; i++ {
-		if _, err := e.svc.ServerSetACMETXT(ctx, s1, "app1", val); err != nil {
+		if _, err := e.svc.ServerSetACMETXT(ctx, s1, "app1", val, nil); err != nil {
 			t.Fatalf("SetACMETXT #%d: %v", i+1, err)
 		}
 	}
-	_, err = e.svc.ServerSetACMETXT(ctx, s1, "app1", val)
+	_, err = e.svc.ServerSetACMETXT(ctx, s1, "app1", val, nil)
 	if !errors.As(err, &de) || de.Kind != registrar.KindRateLimited {
 		t.Fatalf("3rd SetACMETXT = %v, want KindRateLimited", err)
 	}

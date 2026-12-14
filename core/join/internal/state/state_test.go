@@ -26,7 +26,7 @@ func TestScanInstalledPensValidCorruptAndIgnoredDirs(t *testing.T) {
 		}
 	}
 
-	for _, ignored := range []string{"bin", "shares", ".staging", "empty-dir"} {
+	for _, ignored := range []string{"bin", "shares", AdminIdentityDirName, AdminCertsDirName, ".staging", "empty-dir"} {
 		if err := os.MkdirAll(filepath.Join(base, ignored), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -109,28 +109,29 @@ func TestPACPortTokensAndMarkers(t *testing.T) {
 	}
 }
 
-func TestValidDashboardHandleAndURL(t *testing.T) {
-	for _, valid := range []string{"a", "alice", "alice-1", "bob99", "ns-user"} {
-		if !ValidDashboardHandle(valid) {
-			t.Errorf("ValidDashboardHandle(%q) = false, want true", valid)
-		}
-		cfg := &AgentConfig{Zone: "demo.pens.example", DashboardHandle: valid}
-		want := "https://my." + valid + ".demo.pens.example/"
-		if got := cfg.DashboardURL(); got != want {
-			t.Errorf("DashboardURL(%q) = %q, want %q", valid, got, want)
-		}
+func TestRenderPACWithAdminRoutes(t *testing.T) {
+	t.Parallel()
+	pac := RenderPACWithAdmin(
+		[]*AgentConfig{
+			{Zone: "alpha.pens.example.test", ProxyAddr: "127.0.0.1:18000"},
+		},
+		[]AdminPACRoute{
+			{Host: "admin-k7m3x5p2q4w6.pens.example.test.", ProxyAddr: "127.0.0.1:18000"},
+			{Host: "sub.admin-k7m3x5p2q4w6.pens.example.test", ProxyAddr: "127.0.0.1:18000"},
+			{Host: "evil.example.test", ProxyAddr: "127.0.0.1:18000"},
+			{Host: "admin-k7m3x5p2q4w6.pens.example.test", ProxyAddr: "8.8.8.8:80"},
+		},
+	)
+	if !strings.HasPrefix(pac, PACMarker) {
+		t.Fatalf("PAC missing marker: %q", pac)
 	}
-	for _, invalid := range []string{
-		"", "Alice", "-alice", "alice-", "alice.bob", "alice/bob",
-		"my", "home", "nodes", "api", "www", "gate", "control", "derp",
-		"ns", "ns0", "ns1", "ns99", "ns123",
-	} {
-		if ValidDashboardHandle(invalid) {
-			t.Errorf("ValidDashboardHandle(%q) = true, want false", invalid)
-		}
-		cfg := &AgentConfig{Zone: "demo.pens.example", DashboardHandle: invalid}
-		if got := cfg.DashboardURL(); got != "" {
-			t.Errorf("DashboardURL(%q) = %q, want empty", invalid, got)
+	wantAdminRule := `if (host === "admin-k7m3x5p2q4w6.pens.example.test") return "PROXY 127.0.0.1:18000";`
+	if !strings.Contains(pac, wantAdminRule) {
+		t.Fatalf("PAC missing exact admin route %q:\n%s", wantAdminRule, pac)
+	}
+	for _, forbidden := range []string{"sub.admin-", "evil.example.test", "8.8.8.8", `dnsDomainIs(host, ".admin-`} {
+		if strings.Contains(pac, forbidden) {
+			t.Fatalf("PAC unexpectedly contained %q:\n%s", forbidden, pac)
 		}
 	}
 }

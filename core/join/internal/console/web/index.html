@@ -56,14 +56,14 @@
       </div>
 
       <div class="filter-row">
-        <label class="toggle-label">
-          <input type="checkbox" id="show-all-ports">
-          <span>Show system &amp; high ephemeral ports</span>
-        </label>
+        <div class="seg-control seg-control-sm" id="servers-filter" role="tablist" aria-label="Filter running servers">
+          <button type="button" class="seg-btn active" id="servers-filter-known" data-filter="known" role="tab" aria-selected="true" aria-pressed="true">Known apps (0)</button>
+          <button type="button" class="seg-btn" id="servers-filter-all" data-filter="all" role="tab" aria-selected="false" aria-pressed="false">All ports (0)</button>
+        </div>
         <span class="muted" id="server-count"></span>
       </div>
 
-      <div id="servers-list" class="item-list"></div>
+      <div id="servers-list" class="item-list item-list-compact"></div>
     </section>
 
     <!-- 3. CONNECTED PENS -->

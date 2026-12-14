@@ -46,10 +46,17 @@ func tailscaleInstallHelp() string {
 }
 
 func OpenURL(u string) {
-	if !isSafeOpenURL(u) {
-		return
+	_ = OpenWebURL(u)
+}
+
+// OpenWebURL opens a strictly validated http:// or https:// URL in the user's
+// default browser and returns any launch error.
+func OpenWebURL(raw string) error {
+	if !isSafeOpenURL(raw) {
+		return errors.New("refusing to open invalid web URL")
 	}
-	_, _ = Run(WinSystem32("rundll32.exe"), "url.dll,FileProtocolHandler", u)
+	_, err := Run(WinSystem32("rundll32.exe"), "url.dll,FileProtocolHandler", raw)
+	return err
 }
 
 // OpenLocalHTMLURL opens a strictly validated local owner-only .html file:// URL

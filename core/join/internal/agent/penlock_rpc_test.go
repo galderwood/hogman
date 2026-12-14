@@ -5460,3 +5460,756 @@ func TestRelinkPrePenLockMemberFailClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestCompletePendingPenLockJoinPersistsSigCredential(t *testing.T) {
+	t.Parallel()
+	zone := "join-sigcred.pens.example.test"
+	now := int64(1_760_000_000)
+
+	ownerTL := key.NewTLPrivate()
+	ownerEd, err := penlock.TLPrivateToEd25519(ownerTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerPub := ownerEd.Public().(ed25519.PublicKey)
+
+	lc := newInitTestTKAClient(ownerTL)
+	disableHash := tka.DisablementKDF([]byte("0123456789abcdef0123456789abcdef"))
+	if _, err := lc.TailnetLockInit(context.Background(), []tka.Key{{
+		Kind:   tka.Key25519,
+		Votes:  2,
+		Public: ownerPub,
+	}}, [][]byte{disableHash}, nil); err != nil {
+		t.Fatalf("TailnetLockInit: %v", err)
+	}
+	genHash := lc.updates[0].Hash
+	sid := penlockrt.EncodeTKAStateID(0x11223344, 0x55667788)
+
+	memberPub, memberPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceUID := uuid.Must(uuid.NewV7()).String()
+	sigCred, sigCredRaw, err := penlock.SignCredentialNKS(ownerTL, memberPub)
+	if err != nil {
+		t.Fatalf("SignCredentialNKS: %v", err)
+	}
+	delRaw, err := penlock.SignMemberDelegation(ownerEd, penlock.MemberDelegation{
+		Version:      penlock.SchemaVersion,
+		PenZone:      zone,
+		TKAStateID:   sid[:],
+		MemberID:     aliceUID,
+		Handle:       "alice",
+		MemberPubKey: memberPub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      genHash[:],
+		IssuedAt:     now - 30,
+		ExpiresAt:    now + 30*86400,
+	})
+	if err != nil {
+		t.Fatalf("SignMemberDelegation: %v", err)
+	}
+
+	selfNP := key.NewNode().Public()
+	coreNP := key.NewNode().Public()
+	coreIP := netip.MustParseAddr("100.64.0.1")
+	allowedCore := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")})
+	infraTags := views.SliceOf([]string{"tag:infra"})
+	st := &ipnstate.Status{
+		Self: &ipnstate.PeerStatus{PublicKey: selfNP},
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			coreNP: {PublicKey: coreNP, TailscaleIPs: []netip.Addr{coreIP}, AllowedIPs: &allowedCore, Tags: &infraTags},
+		},
+	}
+
+	t.Run("persists_verified_sigcred_0600_before_removing_pending_join", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		mgr, err := penlockrt.NewManager(dir, func() time.Time { return time.Unix(now, 0) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := penlockrt.SaveMemberPrivateKey(dir, memberPriv); err != nil {
+			t.Fatal(err)
+		}
+		if err := SavePendingPenLockJoin(dir, &PendingPenLockJoin{
+			PenZone:          zone,
+			GenesisAUMHash:   hex.EncodeToString(genHash[:]),
+			MemberUID:        aliceUID,
+			Handle:           "alice",
+			SigCredential:    base64.StdEncoding.EncodeToString(sigCredRaw),
+			MemberDelegation: base64.StdEncoding.EncodeToString(delRaw),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			nksCalls         atomic.Int32
+			stateUploadCalls atomic.Int32
+			sigCredOnNKS     atomic.Bool
+			pendingOnNKS     atomic.Bool
+		)
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state":
+				return jsonResp(http.StatusOK, `{"revocation_entries":[],"device_attestations":[],"member_delegations":[],"site_attestations":[]}`), nil
+			case r.Method == http.MethodPost && r.URL.Path == "/api/pen-lock/nks":
+				nksCalls.Add(1)
+				// Verify member_sigcred.bin was ALREADY persisted while pending_penlock_join.json still exists!
+				if _, lerr := penlockrt.LoadMemberSigCredential(dir); lerr == nil {
+					sigCredOnNKS.Store(true)
+				}
+				if has, _ := HasPendingPenLockJoin(dir); has {
+					pendingOnNKS.Store(true)
+				}
+				return jsonResp(http.StatusOK, `{"ok":true}`), nil
+			case r.Method == http.MethodPost && r.URL.Path == "/api/pen-lock/state":
+				stateUploadCalls.Add(1)
+				return jsonResp(http.StatusOK, `{"ok":true}`), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+
+		a := New(&state.AgentConfig{Zone: zone, Hostname: "alice-laptop"}, nil)
+		a.Dir = dir
+		a.PenLock = mgr
+		a.PenLockMgr = mgr
+		a.Now = func() time.Time { return time.Unix(now, 0) }
+
+		if err := a.completePendingPenLockJoinWithDeps(context.Background(), st, lc, func() (*http.Client, error) { return hc, nil }, nil, nil); err != nil {
+			t.Fatalf("completePendingPenLockJoinWithDeps: %v", err)
+		}
+		if nksCalls.Load() != 1 || stateUploadCalls.Load() != 1 {
+			t.Fatalf("nksCalls=%d stateUploadCalls=%d, want 1 and 1", nksCalls.Load(), stateUploadCalls.Load())
+		}
+		if !sigCredOnNKS.Load() || !pendingOnNKS.Load() {
+			t.Fatalf("expected member_sigcred.bin persisted BEFORE SubmitNKS/RemovePendingPenLockJoin (sigCredOnNKS=%v pendingOnNKS=%v)", sigCredOnNKS.Load(), pendingOnNKS.Load())
+		}
+		if has, err := HasPendingPenLockJoin(dir); err != nil || has {
+			t.Fatalf("pending_penlock_join.json should be removed after join, got has=%v err=%v", has, err)
+		}
+		loaded, err := penlockrt.LoadMemberSigCredential(dir)
+		if err != nil {
+			t.Fatalf("LoadMemberSigCredential after join: %v", err)
+		}
+		if loaded.SigKind != tka.SigCredential || !bytes.Equal(loaded.Signature, sigCred.Signature) || !bytes.Equal(loaded.WrappingPubkey, memberPub) {
+			t.Fatalf("persisted SigCredential mismatch: %+v", loaded)
+		}
+		if runtime.GOOS != "windows" {
+			fi, err := os.Stat(filepath.Join(dir, penlockrt.MemberSigCredFilename))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode().Perm() != 0o600 {
+				t.Fatalf("member_sigcred.bin mode = %#o, want 0600", fi.Mode().Perm())
+			}
+		}
+	})
+
+	t.Run("fails_closed_if_sigcred_persistence_fails", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		mgr, err := penlockrt.NewManager(dir, func() time.Time { return time.Unix(now, 0) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := penlockrt.SaveMemberPrivateKey(dir, memberPriv); err != nil {
+			t.Fatal(err)
+		}
+		if err := SavePendingPenLockJoin(dir, &PendingPenLockJoin{
+			PenZone:          zone,
+			GenesisAUMHash:   hex.EncodeToString(genHash[:]),
+			MemberUID:        aliceUID,
+			Handle:           "alice",
+			SigCredential:    base64.StdEncoding.EncodeToString(sigCredRaw),
+			MemberDelegation: base64.StdEncoding.EncodeToString(delRaw),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Block member_sigcred.bin with a directory so SaveMemberSigCredential fails closed.
+		if err := os.Mkdir(filepath.Join(dir, penlockrt.MemberSigCredFilename), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var nksCalls atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/pen-lock/nks" {
+				nksCalls.Add(1)
+			}
+			return jsonResp(http.StatusOK, `{"revocation_entries":[],"device_attestations":[],"member_delegations":[],"site_attestations":[]}`), nil
+		})}
+		a := New(&state.AgentConfig{Zone: zone, Hostname: "alice-laptop"}, nil)
+		a.Dir = dir
+		a.PenLock = mgr
+		a.PenLockMgr = mgr
+		a.Now = func() time.Time { return time.Unix(now, 0) }
+
+		if err := a.completePendingPenLockJoinWithDeps(context.Background(), st, lc, func() (*http.Client, error) { return hc, nil }, nil, nil); err == nil {
+			t.Fatal("expected fail-closed error when persisting SigCredential fails")
+		}
+		if nksCalls.Load() != 0 {
+			t.Fatalf("SubmitNKS must not be called when SaveMemberSigCredential fails (got %d calls)", nksCalls.Load())
+		}
+		if reason, err := ReadPenLockTamperMarker(dir); err != nil || reason == "" {
+			t.Fatalf("expected tamper marker after fail-closed join, got reason=%q err=%v", reason, err)
+		}
+	})
+}
+
+func TestDelegatedMemberSelfApproveDevicesAndSecurityNegative(t *testing.T) {
+	t.Parallel()
+	zone := "member-approve.pens.example.test"
+	now := int64(1_760_000_000)
+
+	type memberFixture struct {
+		a          *Agent
+		ownerTL    key.TLPrivate
+		ownerEd    ed25519.PrivateKey
+		ownerKeyID [penlock.PubKeySize]byte
+		sid        [penlock.StateIDSize]byte
+		genHash    [penlock.HashSize]byte
+		aliceUID   string
+		alicePriv  ed25519.PrivateKey
+		alicePub   ed25519.PublicKey
+		delExp     int64
+		selfNP     key.NodePublic
+		lc         *initTestTKAClient
+		statusFn   func(context.Context) (*ipnstate.Status, error)
+	}
+
+	makeMemberFixture := func(t *testing.T, allowedKinds []string, delExpiresAt int64) memberFixture {
+		t.Helper()
+		a, ownerTL, ownerEd, ownerKeyID, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+		// Strip Owner key so this device is strictly a regular delegated member!
+		a.StateStore = makeStateStoreWithOwnerKey(t, key.NewTLPrivate())
+
+		alicePub, alicePriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		aliceUID := uuid.Must(uuid.NewV7()).String()
+		_, sigCredRaw, err := penlock.SignCredentialNKS(ownerTL, alicePub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		delRaw, err := penlock.SignMemberDelegation(ownerEd, penlock.MemberDelegation{
+			Version:      penlock.SchemaVersion,
+			PenZone:      zone,
+			TKAStateID:   sid[:],
+			MemberID:     aliceUID,
+			Handle:       "alice",
+			MemberPubKey: alicePub,
+			AllowedKinds: allowedKinds,
+			TKAHead:      genHash[:],
+			IssuedAt:     now - 60,
+			ExpiresAt:    delExpiresAt,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := penlockrt.SaveMemberPrivateKey(a.Dir, alicePriv); err != nil {
+			t.Fatal(err)
+		}
+		if err := penlockrt.SaveMemberSigCredential(a.Dir, sigCredRaw); err != nil {
+			t.Fatal(err)
+		}
+		pin := a.PenLockMgr.PinStateSnapshot()
+		if pin.MemberDelegations == nil {
+			pin.MemberDelegations = map[string]string{}
+		}
+		pin.MemberDelegations[hex.EncodeToString(alicePub)] = base64.StdEncoding.EncodeToString(delRaw)
+		if err := a.PenLockMgr.SetPinState(&pin); err != nil {
+			t.Fatal(err)
+		}
+
+		selfNP := key.NewNode().Public()
+		lc := newInitTestTKAClient(key.NewTLPrivate())
+		lc.enabled = true
+		lc.nodeKeySigned = true
+		statusFn := func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{
+				Self: &ipnstate.PeerStatus{PublicKey: selfNP, HostName: "alice-main"},
+				Peer: map[key.NodePublic]*ipnstate.PeerStatus{},
+			}, nil
+		}
+		return memberFixture{
+			a:          a,
+			ownerTL:    ownerTL,
+			ownerEd:    ownerEd,
+			ownerKeyID: ownerKeyID,
+			sid:        sid,
+			genHash:    genHash,
+			aliceUID:   aliceUID,
+			alicePriv:  alicePriv,
+			alicePub:   alicePub,
+			delExp:     delExpiresAt,
+			selfNP:     selfNP,
+			lc:         lc,
+			statusFn:   statusFn,
+		}
+	}
+
+	t.Run("approves_own_personal_device_and_own_server_with_clamped_delegated_att_and_single_hop_nks", func(t *testing.T) {
+		t.Parallel()
+		// Delegation expires in 10 days (< 180d device TTL) to assert expiry clamping.
+		delExp := now + 10*86400
+		f := makeMemberFixture(t, []string{penlock.KindPersonal, penlock.KindServer}, delExp)
+
+		for _, tc := range []struct {
+			name        string
+			kind        string
+			targetLabel string
+			wantEffRole string
+		}{
+			{"personal", penlock.KindPersonal, "alice-tablet", penlock.RoleMember},
+			{"server", penlock.KindServer, "alice-pi", ""},
+		} {
+			targetNP := key.NewNode().Public()
+			targetRaw := penlock.NodePublicBytes(targetNP)
+			wantSAS, err := penlock.ComputeDeviceSAS(zone, f.sid, targetRaw, tc.kind)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var (
+				nksReq struct {
+					TargetNodeKey    string `json:"target_node_key"`
+					NodeKeySignature string `json:"node_key_signature"`
+				}
+				stateReq penlockrt.StateUploadPayload
+				nksHits  atomic.Int32
+				attHits  atomic.Int32
+			)
+			hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/api/pen-lock/nks":
+					nksHits.Add(1)
+					if err := json.NewDecoder(r.Body).Decode(&nksReq); err != nil {
+						t.Errorf("decode /api/pen-lock/nks: %v", err)
+					}
+					return jsonResp(http.StatusOK, `{"ok":true}`), nil
+				case r.Method == http.MethodPost && r.URL.Path == "/api/pen-lock/state":
+					attHits.Add(1)
+					var payload penlockrt.StateUploadPayload
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+						t.Errorf("decode /api/pen-lock/state: %v", err)
+					}
+					if attHits.Load() == 1 {
+						stateReq = payload
+					}
+					return jsonResp(http.StatusOK, `{"ok":true}`), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state":
+					pinCur := f.a.PenLockMgr.PinStateSnapshot()
+					var devs, dels []string
+					for _, b64 := range pinCur.DeviceAttestations {
+						devs = append(devs, b64)
+					}
+					for _, b64 := range pinCur.MemberDelegations {
+						dels = append(dels, b64)
+					}
+					raw, _ := json.Marshal(map[string]any{
+						"revocation_entries":  []string{},
+						"device_attestations": devs,
+						"member_delegations":  dels,
+						"site_attestations":   []string{},
+					})
+					return jsonResp(http.StatusOK, string(raw)), nil
+				default:
+					return jsonResp(http.StatusNotFound, `{}`), nil
+				}
+			})}
+
+			resp, status, err := f.a.executePenLockApprove(context.Background(), f.lc, f.statusFn, hc, PenLockApproveReq{
+				Target:        tc.targetLabel,
+				VerifiedSAS:   wantSAS.Numeric,
+				NodePubKeyHex: hex.EncodeToString(targetRaw[:]),
+				MemberUID:     f.aliceUID,
+				Handle:        "alice",
+				Kind:          tc.kind,
+			})
+			if err != nil || status != http.StatusOK || resp == nil {
+				t.Fatalf("%s: executePenLockApprove failed: status=%d err=%v", tc.name, status, err)
+			}
+			if len(f.lc.signedNodes) != 0 {
+				t.Fatalf("%s: delegated member must NEVER call TailnetLockSign, got %d calls", tc.name, len(f.lc.signedNodes))
+			}
+			if nksHits.Load() != 1 || attHits.Load() != 1 {
+				t.Fatalf("%s: nksHits=%d attHits=%d, want 1 and 1", tc.name, nksHits.Load(), attHits.Load())
+			}
+
+			// Verify Layer 1 single-hop SigRotation wrapping SigCredential with WrappingPubkey == nil!
+			if nksReq.TargetNodeKey != targetNP.String() {
+				t.Fatalf("%s: NKS target_node_key = %q, want %q", tc.name, nksReq.TargetNodeKey, targetNP.String())
+			}
+			rotRaw, err := base64.StdEncoding.DecodeString(nksReq.NodeKeySignature)
+			if err != nil {
+				t.Fatalf("%s: base64 decode NKS: %v", tc.name, err)
+			}
+			var rotNKS tka.NodeKeySignature
+			if err := rotNKS.Unserialize(rotRaw); err != nil {
+				t.Fatalf("%s: unserialize SigRotation: %v", tc.name, err)
+			}
+			if rotNKS.SigKind != tka.SigRotation {
+				t.Fatalf("%s: SigKind = %v, want SigRotation", tc.name, rotNKS.SigKind)
+			}
+			if len(rotNKS.WrappingPubkey) != 0 {
+				t.Fatalf("%s: delegated SigRotation MUST NOT propagate WrappingPubkey (len=%d)", tc.name, len(rotNKS.WrappingPubkey))
+			}
+			if rotNKS.Nested == nil || rotNKS.Nested.SigKind != tka.SigCredential {
+				t.Fatalf("%s: SigRotation Nested must be SigCredential, got %+v", tc.name, rotNKS.Nested)
+			}
+			var parsedNode key.NodePublic
+			if err := parsedNode.UnmarshalBinary(rotNKS.Pubkey); err != nil || parsedNode != targetNP {
+				t.Fatalf("%s: SigRotation Pubkey mismatch: %v / %v", tc.name, parsedNode, err)
+			}
+			rotHash := rotNKS.SigHash()
+			if !ed25519.Verify(f.alicePub, rotHash[:], rotNKS.Signature) {
+				t.Fatalf("%s: SigRotation Ed25519 signature failed verification under alicePub", tc.name)
+			}
+			pinSnap, snap, rev, err := f.a.PenLockMgr.Snapshots()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := verifySigCredentialAgainstAuthority(snap, *rotNKS.Nested, f.alicePub); err != nil {
+				t.Fatalf("%s: nested SigCredential failed authority verification: %v", tc.name, err)
+			}
+
+			// Verify Layer 2 delegated DeviceAttestation!
+			if len(stateReq.DeviceAttestations) != 1 {
+				t.Fatalf("%s: uploaded DeviceAttestations count = %d, want 1", tc.name, len(stateReq.DeviceAttestations))
+			}
+			attRaw, err := base64.StdEncoding.DecodeString(stateReq.DeviceAttestations[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			vd, err := verify.VerifyDeviceAttestationUnpinned(snap, rev, attRaw, now, pinSnap.OwnerWatermarkUnix)
+			if err != nil {
+				t.Fatalf("%s: VerifyDeviceAttestationUnpinned failed: %v", tc.name, err)
+			}
+			if !vd.IsDelegated || vd.Attestation.Role != "" || len(vd.Attestation.Delegation) == 0 ||
+				vd.Attestation.MemberID != f.aliceUID || vd.Attestation.Handle != "alice" ||
+				vd.Attestation.Kind != tc.kind || vd.Attestation.ExpiresAt != delExp ||
+				vd.EffectiveRole != tc.wantEffRole {
+				t.Fatalf("%s: unexpected verified delegated attestation: %+v", tc.name, vd)
+			}
+		}
+	})
+
+	t.Run("security_negative_cases_all_fail_closed_zero_uploads", func(t *testing.T) {
+		t.Parallel()
+		assertZeroUploads := func(t *testing.T, f memberFixture, req PenLockApproveReq, wantStatus int, label string) {
+			t.Helper()
+			var uploads atomic.Int32
+			hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPost {
+					uploads.Add(1)
+				}
+				return jsonResp(http.StatusOK, `{"ok":true}`), nil
+			})}
+			_, st, err := f.a.executePenLockApprove(context.Background(), f.lc, f.statusFn, hc, req)
+			if err == nil || st != wantStatus {
+				t.Fatalf("%s: got status=%d err=%v, want %d", label, st, err, wantStatus)
+			}
+			if uploads.Load() != 0 || len(f.lc.signedNodes) != 0 {
+				t.Fatalf("%s: failed-closed request caused uploads=%d tkaSigns=%d", label, uploads.Load(), len(f.lc.signedNodes))
+			}
+		}
+
+		// 1. Member tries to approve another member's device (bob instead of alice) -> 403.
+		{
+			f := makeMemberFixture(t, []string{penlock.KindPersonal, penlock.KindServer}, now+30*86400)
+			bobNP := key.NewNode().Public()
+			bobRaw := penlock.NodePublicBytes(bobNP)
+			bobUID := uuid.Must(uuid.NewV7()).String()
+			sas, _ := penlock.ComputeDeviceSAS(zone, f.sid, bobRaw, penlock.KindPersonal)
+			assertZeroUploads(t, f, PenLockApproveReq{
+				Target: "bob-phone", VerifiedSAS: sas.Numeric,
+				NodePubKeyHex: hex.EncodeToString(bobRaw[:]), MemberUID: bobUID, Handle: "bob", Kind: penlock.KindPersonal,
+			}, http.StatusForbidden, "approve_other_member")
+		}
+
+		// 2. Member tries to approve a kind not in del.AllowedKinds -> 403.
+		{
+			f := makeMemberFixture(t, []string{penlock.KindPersonal}, now+30*86400)
+			srvNP := key.NewNode().Public()
+			srvRaw := penlock.NodePublicBytes(srvNP)
+			sas, _ := penlock.ComputeDeviceSAS(zone, f.sid, srvRaw, penlock.KindServer)
+			assertZeroUploads(t, f, PenLockApproveReq{
+				Target: "alice-srv", VerifiedSAS: sas.Numeric,
+				NodePubKeyHex: hex.EncodeToString(srvRaw[:]), MemberUID: f.aliceUID, Handle: "alice", Kind: penlock.KindServer,
+			}, http.StatusForbidden, "kind_not_in_allowed_kinds")
+		}
+
+		// 3. Wrong SAS -> 400.
+		{
+			f := makeMemberFixture(t, []string{penlock.KindPersonal, penlock.KindServer}, now+30*86400)
+			devNP := key.NewNode().Public()
+			devRaw := penlock.NodePublicBytes(devNP)
+			sas, _ := penlock.ComputeDeviceSAS(zone, f.sid, devRaw, penlock.KindPersonal)
+			wrongSAS := "000-000"
+			if sas.Numeric == wrongSAS {
+				wrongSAS = "999-999"
+			}
+			assertZeroUploads(t, f, PenLockApproveReq{
+				Target: "alice-phone", VerifiedSAS: wrongSAS,
+				NodePubKeyHex: hex.EncodeToString(devRaw[:]), MemberUID: f.aliceUID, Handle: "alice", Kind: penlock.KindPersonal,
+			}, http.StatusBadRequest, "wrong_sas")
+		}
+
+		// 4. Member whose member_pubkey is revoked in RevocationLog -> 403.
+		{
+			f := makeMemberFixture(t, []string{penlock.KindPersonal, penlock.KindServer}, now+30*86400)
+			revRaw, err := penlock.SignRevocationEntry(f.ownerEd, penlock.RevocationEntry{
+				Version:     penlock.SchemaVersion,
+				PenZone:     zone,
+				TKAStateID:  f.sid[:],
+				SignerKeyID: f.ownerKeyID[:],
+				Seq:         1,
+				PrevHash:    make([]byte, penlock.HashSize),
+				KeyAddedAUM: f.genHash[:],
+				IssuedAt:    now - 5,
+				Revocations: []penlock.RevocationTarget{{
+					TargetType: penlock.RevTargetMemberPubKey,
+					PubKey:     f.alicePub,
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := f.a.PenLockMgr.IngestRevocationEntries([][]byte{revRaw}); err != nil {
+				t.Fatal(err)
+			}
+			devNP := key.NewNode().Public()
+			devRaw := penlock.NodePublicBytes(devNP)
+			sas, _ := penlock.ComputeDeviceSAS(zone, f.sid, devRaw, penlock.KindPersonal)
+			assertZeroUploads(t, f, PenLockApproveReq{
+				Target: "alice-phone", VerifiedSAS: sas.Numeric,
+				NodePubKeyHex: hex.EncodeToString(devRaw[:]), MemberUID: f.aliceUID, Handle: "alice", Kind: penlock.KindPersonal,
+			}, http.StatusForbidden, "revoked_member_pubkey")
+		}
+
+		// 5. Member whose member_id is permanently revoked in RevocationLog -> 403.
+		{
+			f := makeMemberFixture(t, []string{penlock.KindPersonal, penlock.KindServer}, now+30*86400)
+			revRaw, err := penlock.SignRevocationEntry(f.ownerEd, penlock.RevocationEntry{
+				Version:     penlock.SchemaVersion,
+				PenZone:     zone,
+				TKAStateID:  f.sid[:],
+				SignerKeyID: f.ownerKeyID[:],
+				Seq:         1,
+				PrevHash:    make([]byte, penlock.HashSize),
+				KeyAddedAUM: f.genHash[:],
+				IssuedAt:    now - 5,
+				Revocations: []penlock.RevocationTarget{{
+					TargetType: penlock.RevTargetMember,
+					MemberID:   f.aliceUID,
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := f.a.PenLockMgr.IngestRevocationEntries([][]byte{revRaw}); err != nil {
+				t.Fatal(err)
+			}
+			devNP := key.NewNode().Public()
+			devRaw := penlock.NodePublicBytes(devNP)
+			sas, _ := penlock.ComputeDeviceSAS(zone, f.sid, devRaw, penlock.KindPersonal)
+			assertZeroUploads(t, f, PenLockApproveReq{
+				Target: "alice-phone", VerifiedSAS: sas.Numeric,
+				NodePubKeyHex: hex.EncodeToString(devRaw[:]), MemberUID: f.aliceUID, Handle: "alice", Kind: penlock.KindPersonal,
+			}, http.StatusForbidden, "revoked_member_id")
+		}
+
+		// 6. Member whose SigCredential was signed by a REMOVED Owner key -> 403.
+		{
+			f := makeMemberFixture(t, []string{penlock.KindPersonal, penlock.KindServer}, now+30*86400)
+			removedTL := key.NewTLPrivate()
+			removedEd, _ := penlock.TLPrivateToEd25519(removedTL)
+			removedHex := hex.EncodeToString(removedEd.Public().(ed25519.PublicKey))
+			_, oldSigCredRaw, err := penlock.SignCredentialNKS(removedTL, f.alicePub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := penlockrt.SaveMemberSigCredential(f.a.Dir, oldSigCredRaw); err != nil {
+				t.Fatal(err)
+			}
+			pin := f.a.PenLockMgr.PinStateSnapshot()
+			if pin.PermanentlyRemovedKeyIDs == nil {
+				pin.PermanentlyRemovedKeyIDs = map[string]bool{}
+			}
+			pin.PermanentlyRemovedKeyIDs[removedHex] = true
+			if err := f.a.PenLockMgr.SetPinState(&pin); err != nil {
+				t.Fatal(err)
+			}
+			devNP := key.NewNode().Public()
+			devRaw := penlock.NodePublicBytes(devNP)
+			sas, _ := penlock.ComputeDeviceSAS(zone, f.sid, devRaw, penlock.KindPersonal)
+			assertZeroUploads(t, f, PenLockApproveReq{
+				Target: "alice-phone", VerifiedSAS: sas.Numeric,
+				NodePubKeyHex: hex.EncodeToString(devRaw[:]), MemberUID: f.aliceUID, Handle: "alice", Kind: penlock.KindPersonal,
+			}, http.StatusForbidden, "sigcred_signed_by_removed_owner_key")
+		}
+
+		// 7. Member whose MemberDelegation is expired -> 403.
+		{
+			f := makeMemberFixture(t, []string{penlock.KindPersonal, penlock.KindServer}, now-1)
+			devNP := key.NewNode().Public()
+			devRaw := penlock.NodePublicBytes(devNP)
+			sas, _ := penlock.ComputeDeviceSAS(zone, f.sid, devRaw, penlock.KindPersonal)
+			assertZeroUploads(t, f, PenLockApproveReq{
+				Target: "alice-phone", VerifiedSAS: sas.Numeric,
+				NodePubKeyHex: hex.EncodeToString(devRaw[:]), MemberUID: f.aliceUID, Handle: "alice", Kind: penlock.KindPersonal,
+			}, http.StatusForbidden, "expired_member_delegation")
+		}
+
+		// 8. Member missing member_sigcred.bin -> 403.
+		{
+			f := makeMemberFixture(t, []string{penlock.KindPersonal, penlock.KindServer}, now+30*86400)
+			if err := penlockrt.DeleteMemberSigCredential(f.a.Dir); err != nil {
+				t.Fatal(err)
+			}
+			devNP := key.NewNode().Public()
+			devRaw := penlock.NodePublicBytes(devNP)
+			sas, _ := penlock.ComputeDeviceSAS(zone, f.sid, devRaw, penlock.KindPersonal)
+			assertZeroUploads(t, f, PenLockApproveReq{
+				Target: "alice-phone", VerifiedSAS: sas.Numeric,
+				NodePubKeyHex: hex.EncodeToString(devRaw[:]), MemberUID: f.aliceUID, Handle: "alice", Kind: penlock.KindPersonal,
+			}, http.StatusForbidden, "missing_sigcred_file")
+		}
+
+		// 9. Member tries to downgrade a device that already has an active direct Owner DeviceAttestation -> 409.
+		{
+			f := makeMemberFixture(t, []string{penlock.KindPersonal, penlock.KindServer}, now+30*86400)
+			devNP := key.NewNode().Public()
+			devRaw := penlock.NodePublicBytes(devNP)
+			directAttRaw, err := penlock.SignDeviceAttestation(f.ownerEd, penlock.DeviceAttestation{
+				Version:     penlock.SchemaVersion,
+				PenZone:     zone,
+				TKAStateID:  f.sid[:],
+				NodePubKey:  devRaw[:],
+				MemberID:    f.aliceUID,
+				Handle:      "alice",
+				Kind:        penlock.KindPersonal,
+				Role:        penlock.RoleMember,
+				RoleEpoch:   1,
+				DeviceLabel: "alice-laptop",
+				TKAHead:     f.genHash[:],
+				IssuedAt:    now - 30,
+				ExpiresAt:   now + 30*86400,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.a.PenLockMgr.MergeLocalDeviceAttestation(directAttRaw); err != nil {
+				t.Fatal(err)
+			}
+			sas, _ := penlock.ComputeDeviceSAS(zone, f.sid, devRaw, penlock.KindPersonal)
+			assertZeroUploads(t, f, PenLockApproveReq{
+				Target: "alice-laptop", VerifiedSAS: sas.Numeric,
+				NodePubKeyHex: hex.EncodeToString(devRaw[:]), MemberUID: f.aliceUID, Handle: "alice", Kind: penlock.KindPersonal,
+			}, http.StatusConflict, "downgrade_direct_owner_attestation")
+		}
+
+		// 10. Member tries to self-approve local node -> 403.
+		{
+			f := makeMemberFixture(t, []string{penlock.KindPersonal, penlock.KindServer}, now+30*86400)
+			selfRaw := penlock.NodePublicBytes(f.selfNP)
+			sas, _ := penlock.ComputeDeviceSAS(zone, f.sid, selfRaw, penlock.KindPersonal)
+			assertZeroUploads(t, f, PenLockApproveReq{
+				Target: "alice-main", VerifiedSAS: sas.Numeric,
+				NodePubKeyHex: hex.EncodeToString(selfRaw[:]), MemberUID: f.aliceUID, Handle: "alice", Kind: penlock.KindPersonal,
+			}, http.StatusForbidden, "self_approve_local_node")
+		}
+	})
+}
+
+func TestFindApprovalCandidateNonAdminFallbackToMe(t *testing.T) {
+	t.Parallel()
+	zone := "lookup-me.pens.example.test"
+	now := int64(1_760_000_000)
+	a, _, _, _, _, _, _ := newLockedOwnerAgentFixture(t, zone, now)
+	a.StateStore = makeStateStoreWithOwnerKey(t, key.NewTLPrivate())
+
+	aliceUID := uuid.Must(uuid.NewV7()).String()
+	tabletNP := key.NewNode().Public()
+	piNP := key.NewNode().Public()
+	lc := newInitTestTKAClient(key.NewTLPrivate())
+	lc.enabled = true
+	emptySt := &ipnstate.Status{
+		Self: &ipnstate.PeerStatus{PublicKey: key.NewNode().Public()},
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{},
+	}
+
+	var meCalls atomic.Int32
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/admin/devices", "/api/admin/members":
+			return jsonResp(http.StatusForbidden, `{"error":"forbidden"}`), nil
+		case "/api/me":
+			meCalls.Add(1)
+			return jsonResp(http.StatusOK, `{
+				"member":{"id":4,"uid":"`+aliceUID+`","handle":"alice","role":"member","status":"active"},
+				"devices":[
+					{"id":10,"name":"alice-tablet","kind":"personal","node_key":"`+tabletNP.String()+`"},
+					{"id":11,"name":"alice-pi","kind":"server","node_key":"`+piNP.String()+`"}
+				]
+			}`), nil
+		default:
+			return jsonResp(http.StatusNotFound, `{}`), nil
+		}
+	})}
+
+	cand, gotNP, _, _, err := a.executeFindApprovalCandidate(
+		context.Background(), lc, func(context.Context) (*ipnstate.Status, error) { return emptySt, nil }, hc, "alice-tablet",
+	)
+	if err != nil {
+		t.Fatalf("executeFindApprovalCandidate(alice-tablet via /me): %v", err)
+	}
+	if meCalls.Load() == 0 || gotNP != tabletNP || cand.Handle != "alice" || cand.MemberUID != aliceUID || cand.Kind != penlock.KindPersonal {
+		t.Fatalf("unexpected /me fallback candidate: cand=%+v np=%v meCalls=%d", cand, gotNP, meCalls.Load())
+	}
+
+	candSrv, gotSrvNP, _, _, err := a.executeFindApprovalCandidate(
+		context.Background(), lc, func(context.Context) (*ipnstate.Status, error) { return emptySt, nil }, hc, "alice-pi",
+	)
+	if err != nil {
+		t.Fatalf("executeFindApprovalCandidate(alice-pi via /me): %v", err)
+	}
+	if gotSrvNP != piNP || candSrv.Handle != "alice" || candSrv.MemberUID != aliceUID || candSrv.Kind != penlock.KindServer {
+		t.Fatalf("unexpected /me fallback server candidate: %+v", candSrv)
+	}
+}
+
+func TestPenLockStatusLockedOutAndDeviceSAS(t *testing.T) {
+	t.Parallel()
+	zone := "status-lockedout.pens.example.test"
+	now := int64(1_760_000_000)
+	a, tlPriv, _, _, sid, _, _ := newLockedOwnerAgentFixture(t, zone, now)
+
+	selfNP := key.NewNode().Public()
+	selfRaw := penlock.NodePublicBytes(selfNP)
+	wantSAS, err := penlock.ComputeDeviceSAS(zone, sid, selfRaw, penlock.KindPersonal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusFn := func(context.Context) (*ipnstate.Status, error) {
+		return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+	}
+
+	lc := newInitTestTKAClient(tlPriv)
+	lc.enabled = true
+	lc.nodeKeySigned = false
+
+	// 1. Locked out (!NodeKeySigned) -> LockedOut: true + exact DeviceSAS.
+	dtoLocked := a.executePenLockStatus(context.Background(), lc, statusFn)
+	if !dtoLocked.Enabled || !dtoLocked.LockedOut || dtoLocked.DeviceSAS != wantSAS.String() {
+		t.Fatalf("locked-out status = %+v, want Enabled=true LockedOut=true DeviceSAS=%q", dtoLocked, wantSAS.String())
+	}
+
+	// 2. Once signed (NodeKeySigned == true) -> LockedOut: false, DeviceSAS: "".
+	lc.nodeKeySigned = true
+	dtoSigned := a.executePenLockStatus(context.Background(), lc, statusFn)
+	if !dtoSigned.Enabled || dtoSigned.LockedOut || dtoSigned.DeviceSAS != "" {
+		t.Fatalf("signed status = %+v, want Enabled=true LockedOut=false DeviceSAS=\"\"", dtoSigned)
+	}
+}

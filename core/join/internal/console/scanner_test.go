@@ -153,7 +153,7 @@ func TestAggregateListenersDockerBlockedAndDangerousMetadata(t *testing.T) {
 		{PID: 108, Process: "java", Addr: "127.0.0.1:5005"},
 		{PID: 109, Process: "etcd", Addr: "127.0.0.1:2379"},
 	}
-	servers := AggregateListeners(raw, map[int]bool{9000: true}, nil, false)
+	servers := AggregateListeners(raw, map[int]bool{9000: true}, nil, true)
 	byPort := make(map[int]LocalServer, len(servers))
 	for _, s := range servers {
 		byPort[s.Port] = s
@@ -171,8 +171,8 @@ func TestAggregateListenersDockerBlockedAndDangerousMetadata(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected Docker port %d to appear as blocked entry", dp)
 		}
-		if !srv.Blocked || srv.BlockedReason != DockerAPIPortBlockedMessage {
-			t.Errorf("port %d expected Blocked=true with canonical reason, got %+v", dp, srv)
+		if !srv.Blocked || srv.BlockedReason != DockerAPIPortBlockedMessage || srv.KnownApp {
+			t.Errorf("port %d expected Blocked=true, KnownApp=false with canonical reason, got %+v", dp, srv)
 		}
 	}
 
@@ -181,8 +181,8 @@ func TestAggregateListenersDockerBlockedAndDangerousMetadata(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected debugger port %d to appear as blocked entry", dbgPort)
 		}
-		if !srv.Blocked || srv.BlockedReason != DebuggerPortBlockedMessage {
-			t.Errorf("port %d expected Blocked=true with debugger reason, got %+v", dbgPort, srv)
+		if !srv.Blocked || srv.BlockedReason != DebuggerPortBlockedMessage || srv.KnownApp {
+			t.Errorf("port %d expected Blocked=true, KnownApp=false with debugger reason, got %+v", dbgPort, srv)
 		}
 	}
 
@@ -198,25 +198,222 @@ func TestAggregateListenersDockerBlockedAndDangerousMetadata(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected dangerous port %d", tc.port)
 		}
-		if srv.DangerousToken != tc.token || srv.DangerousReason == "" {
-			t.Errorf("port %d expected dangerous token %q, got %+v", tc.port, tc.token, srv)
+		if srv.DangerousToken != tc.token || srv.DangerousReason == "" || srv.KnownApp {
+			t.Errorf("port %d expected dangerous token %q and KnownApp=false, got %+v", tc.port, tc.token, srv)
 		}
 	}
 
 	redis := byPort[6379]
-	if redis.Exposure != ExposureLoopback {
-		t.Errorf("Redis exposure = %q, want loopback", redis.Exposure)
+	if redis.Exposure != ExposureLoopback || !redis.SystemNoise || redis.KnownApp {
+		t.Errorf("Redis expected (loopback, SystemNoise=true, KnownApp=false), got %+v", redis)
 	}
 
 	py, ok := byPort[8081]
 	if !ok {
 		t.Fatal("expected port 8081")
 	}
-	if py.Exposure != ExposureLAN || py.LockdownTip == "" {
-		t.Errorf("expected LAN exposure + lockdown tip for *:8081, got %+v", py)
+	if py.Exposure != ExposureLAN || py.LockdownTip == "" || !py.KnownApp {
+		t.Errorf("expected LAN exposure + lockdown tip + KnownApp=true for *:8081, got %+v", py)
 	}
 	if strings.Contains(py.Label, "API_KEY") || strings.Contains(py.Label, "secret") {
 		t.Errorf("port 8081 label leaked secret: %q", py.Label)
+	}
+
+	// Verify includeAll=false omits SystemNoise (e.g. redis-server) while keeping blocked/non-noise ports.
+	filtered := AggregateListeners(raw, map[int]bool{9000: true}, nil, false)
+	for _, s := range filtered {
+		if s.Port == 6379 {
+			t.Errorf("expected redis-server (SystemNoise) to be filtered out when includeAll=false")
+		}
+	}
+}
+
+func TestAggregateListenersKnownAppsNoiseAndSorting(t *testing.T) {
+	raw := []RawListener{
+		// Recognized self-hosted app on generic web port 8080 must take app signature over generic "Local web server".
+		{PID: 201, Process: "qbittorrent-nox", Command: "/usr/bin/qbittorrent-nox --webui-port=8080", Addr: "127.0.0.1:8080"},
+		// Syncthing web UI (KnownApp=true) vs sync protocol port 22000 (SystemNoise=true, KnownApp=false).
+		{PID: 202, Process: "syncthing", Command: "/usr/bin/syncthing serve", Addr: "127.0.0.1:8384"},
+		{PID: 202, Process: "syncthing", Command: "/usr/bin/syncthing serve", Addr: "0.0.0.0:22000"},
+		// Background non-HTTP daemons -> SystemNoise=true, KnownApp=false.
+		{PID: 203, Process: "bridge", Command: "/Applications/Proton Mail Bridge.app/Contents/MacOS/bridge", Addr: "127.0.0.1:1025"},
+		{PID: 203, Process: "bridge", Command: "/Applications/Proton Mail Bridge.app/Contents/MacOS/bridge", Addr: "127.0.0.1:1143"},
+		{PID: 204, Process: "limactl", Command: "limactl hostagent default", Addr: "127.0.0.1:8082"},
+		{PID: 205, Process: "postgres", Command: "postgres -D /var/lib/postgresql/data", Addr: "127.0.0.1:5432"},
+		{PID: 206, Process: "qemu-system-aarch64", Command: "qemu-system-aarch64 -machine virt", Addr: "127.0.0.1:4123"},
+		{PID: 207, Process: "tailscaled", Command: "tailscaled", Addr: "127.0.0.1:41112"},
+		{PID: 208, Process: "memcached", Command: "memcached -l 127.0.0.1", Addr: "127.0.0.1:11211"},
+		{PID: 209, Process: "mongod", Command: "mongod --bind_ip 127.0.0.1", Addr: "127.0.0.1:27017"},
+		{PID: 210, Process: "mysqld", Command: "mysqld", Addr: "127.0.0.1:3306"},
+		// Unrecognized listeners on non-standard ports -> SystemNoise=false, KnownApp=false.
+		{PID: 211, Process: "myhelper", Command: "/usr/local/bin/myhelper", Addr: "127.0.0.1:1538"},
+		{PID: 212, Process: "customsrv", Command: "/opt/customsrv --port 8790", Addr: "127.0.0.1:8790"},
+		// Terminal named ghostty must NOT falsely match Ghost blog signature.
+		{PID: 213, Process: "ghostty", Command: "/Applications/Ghostty.app/Contents/MacOS/ghostty", Addr: "127.0.0.1:8791"},
+		// Already-shared custom port -> KnownApp=true, SystemNoise=false, sorted first!
+		{PID: 214, Process: "mysharedapp", Command: "/opt/mysharedapp", Addr: "127.0.0.1:8795"},
+		// Blocked and dangerous ports -> KnownApp=false.
+		{PID: 215, Process: "dockerd", Addr: "127.0.0.1:2375"},
+		{PID: 216, Process: "etcd", Addr: "127.0.0.1:2379"},
+		// Recognized web app on port 3000 -> Grafana (not generic "Local web app").
+		{PID: 217, Process: "grafana-server", Command: "/usr/sbin/grafana-server", Addr: "127.0.0.1:3000"},
+	}
+
+	shares := []ActiveShareRef{
+		{
+			Name:   "custom",
+			Zone:   "alpha.pens.example.test",
+			FQDN:   "custom.alpha.pens.example.test",
+			Target: "http://127.0.0.1:8795",
+		},
+	}
+
+	servers := AggregateListeners(raw, nil, shares, true)
+	byPort := make(map[int]LocalServer, len(servers))
+	for _, s := range servers {
+		byPort[s.Port] = s
+	}
+
+	// 1. qBittorrent on 8080 -> labeled qBittorrent + KnownApp=true (not "Local web server").
+	qbt := byPort[8080]
+	if qbt.Label != "qBittorrent" || qbt.SuggestedName != "qbittorrent" || !qbt.KnownApp || qbt.SystemNoise {
+		t.Errorf("qBittorrent on 8080 = %+v, want Label=qBittorrent SuggestedName=qbittorrent KnownApp=true SystemNoise=false", qbt)
+	}
+
+	// 2. Grafana on 3000 -> labeled Grafana + KnownApp=true.
+	graf := byPort[3000]
+	if graf.Label != "Grafana" || graf.SuggestedName != "grafana" || !graf.KnownApp || graf.SystemNoise {
+		t.Errorf("Grafana on 3000 = %+v, want Label=Grafana KnownApp=true", graf)
+	}
+
+	// 3. Syncthing web UI (8384) -> KnownApp=true, SystemNoise=false; sync port (22000) -> SystemNoise=true, KnownApp=false.
+	syncUI := byPort[8384]
+	if syncUI.Label != "Syncthing" || syncUI.SuggestedName != "syncthing" || !syncUI.KnownApp || syncUI.SystemNoise {
+		t.Errorf("Syncthing 8384 = %+v, want Label=Syncthing KnownApp=true SystemNoise=false", syncUI)
+	}
+	syncProto := byPort[22000]
+	if !syncProto.SystemNoise || syncProto.KnownApp {
+		t.Errorf("Syncthing 22000 = %+v, want SystemNoise=true KnownApp=false", syncProto)
+	}
+
+	// 4. Non-HTTP background daemons -> SystemNoise=true, KnownApp=false.
+	for _, port := range []int{1025, 1143, 8082, 5432, 4123, 41112, 11211, 27017, 3306} {
+		srv, ok := byPort[port]
+		if !ok {
+			t.Fatalf("missing port %d in includeAll=true results", port)
+		}
+		if !srv.SystemNoise || srv.KnownApp {
+			t.Errorf("background daemon port %d = %+v, want SystemNoise=true KnownApp=false", port, srv)
+		}
+	}
+
+	// 5. Unrecognized listeners (:1538, :8790, ghostty :8791) -> SystemNoise=false, KnownApp=false.
+	for _, port := range []int{1538, 8790, 8791} {
+		srv, ok := byPort[port]
+		if !ok {
+			t.Fatalf("missing unrecognized port %d", port)
+		}
+		if srv.SystemNoise || srv.KnownApp {
+			t.Errorf("unrecognized port %d = %+v, want SystemNoise=false KnownApp=false", port, srv)
+		}
+	}
+	if byPort[8791].Label == "Ghost" {
+		t.Errorf("ghostty falsely matched Ghost signature: %+v", byPort[8791])
+	}
+
+	// 6. Already-shared custom port (:8795) -> KnownApp=true, SystemNoise=false, sorted FIRST.
+	shared := byPort[8795]
+	if !shared.KnownApp || shared.SystemNoise || len(shared.SharedAs) != 1 {
+		t.Errorf("shared custom port 8795 = %+v, want KnownApp=true SystemNoise=false SharedAs=1", shared)
+	}
+	if servers[0].Port != 8795 {
+		t.Errorf("expected already-shared port 8795 sorted first, got port %d", servers[0].Port)
+	}
+
+	// 7. Blocked (2375) and dangerous (2379) -> KnownApp=false.
+	if byPort[2375].KnownApp || !byPort[2375].Blocked {
+		t.Errorf("blocked port 2375 = %+v, want Blocked=true KnownApp=false", byPort[2375])
+	}
+	if byPort[2379].KnownApp || byPort[2379].DangerousToken != "2379" {
+		t.Errorf("dangerous port 2379 = %+v, want DangerousToken=2379 KnownApp=false", byPort[2379])
+	}
+
+	// 8. Verify full sort ordering invariant:
+	// already-shared -> KnownApp -> !SystemNoise -> ascending Port.
+	rank := func(s LocalServer) int {
+		if len(s.SharedAs) > 0 {
+			return 0
+		}
+		if s.KnownApp {
+			return 1
+		}
+		if !s.SystemNoise {
+			return 2
+		}
+		return 3
+	}
+	for i := 1; i < len(servers); i++ {
+		prev, cur := servers[i-1], servers[i]
+		rp, rc := rank(prev), rank(cur)
+		if rp > rc || (rp == rc && prev.Port >= cur.Port) {
+			t.Errorf("sort order violated at index %d: prev=(port=%d,rank=%d) cur=(port=%d,rank=%d)",
+				i, prev.Port, rp, cur.Port, rc)
+		}
+	}
+}
+
+func TestInferAppMetaRecognizesSelfHostedApps(t *testing.T) {
+	cases := []struct {
+		port    int
+		proc    string
+		cmd     string
+		wantLbl string
+		wantSug string
+	}{
+		{8080, "qbittorrent", "/usr/bin/qbittorrent-nox", "qBittorrent", "qbittorrent"},
+		{32400, "PlexMediaServer", "/usr/lib/plexmediaserver/Plex Media Server", "Plex Media Server", "plex"},
+		{9091, "transmission-da", "/usr/bin/transmission-daemon -f", "Transmission", "transmission"},
+		{8384, "syncthing", "/usr/bin/syncthing serve", "Syncthing", "syncthing"},
+		{8989, "Sonarr", "/opt/Sonarr/Sonarr", "Sonarr", "sonarr"},
+		{7878, "Radarr", "/opt/Radarr/Radarr", "Radarr", "radarr"},
+		{8686, "Lidarr", "/opt/Lidarr/Lidarr", "Lidarr", "lidarr"},
+		{6767, "python3", "python3 /opt/bazarr/bazarr.py", "Bazarr", "bazarr"},
+		{9696, "Prowlarr", "/opt/Prowlarr/Prowlarr", "Prowlarr", "prowlarr"},
+		{8787, "Readarr", "/opt/Readarr/Readarr", "Readarr", "readarr"},
+		{5055, "node", "node /app/overseerr/dist/index.js", "Overseerr", "overseerr"},
+		{5055, "node", "node /app/jellyseerr/dist/index.js", "Jellyseerr", "jellyseerr"},
+		{8181, "python3", "python3 /opt/tautulli/Tautulli.py", "Tautulli", "tautulli"},
+		{4533, "navidrome", "/usr/local/bin/navidrome", "Navidrome", "navidrome"},
+		{13378, "node", "node /app/audiobookshelf/index.js", "Audiobookshelf", "audiobookshelf"},
+		{8083, "python3", "python3 /opt/calibre-web/cps.py", "Calibre-Web", "calibre"},
+		{8000, "python3", "python3 /usr/src/paperless/src/manage.py runserver", "Paperless-ngx", "paperless"},
+		{9443, "portainer", "/portainer", "Portainer", "portainer"},
+		{3000, "grafana", "/usr/sbin/grafana server", "Grafana", "grafana"},
+		{9090, "prometheus", "/bin/prometheus", "Prometheus", "prometheus"},
+		{3001, "node", "node /app/uptime-kuma/server/server.js", "Uptime Kuma", "uptime-kuma"},
+		{3000, "gitea", "/usr/local/bin/gitea web", "Gitea", "gitea"},
+		{3000, "forgejo", "/usr/local/bin/forgejo web", "Forgejo", "forgejo"},
+		{2368, "node", "node /var/www/ghost/current/index.js", "Ghost", "blog"},
+		{8080, "python3", "python3 -m open_webui serve", "Open WebUI", "open-webui"},
+		{8080, "pihole-FTL", "/usr/bin/pihole-FTL", "Pi-hole", "pihole"},
+		{3000, "AdGuardHome", "/opt/AdGuardHome/AdGuardHome", "AdGuard Home", "adguard"},
+		{8000, "vaultwarden", "/vaultwarden", "Vaultwarden", "vaultwarden"},
+		{8080, "php-fpm", "php-fpm /var/www/nextcloud", "Nextcloud", "nextcloud"},
+		{9000, "python3", "python3 -m mealie", "Mealie", "mealie"},
+		{8080, "apache2", "apache2 /var/www/freshrss", "FreshRSS", "freshrss"},
+		{8080, "miniflux", "/usr/bin/miniflux", "Miniflux", "miniflux"},
+		{2342, "photoprism", "/opt/photoprism/bin/photoprism start", "PhotoPrism", "photoprism"},
+		{8080, "java", "java -jar /app/stirling-pdf.jar", "Stirling-PDF", "stirling-pdf"},
+		{5678, "node", "node /usr/local/bin/n8n start", "n8n", "n8n"},
+		{8080, "filebrowser", "/usr/local/bin/filebrowser -a 127.0.0.1", "File Browser", "files"},
+		{8080, "code-server", "/usr/bin/code-server --bind-addr 127.0.0.1:8080", "code-server", "code"},
+	}
+	for _, tc := range cases {
+		sig, matched := inferAppMeta(tc.port, tc.proc, tc.cmd)
+		if !matched || sig.label != tc.wantLbl || sig.suggestedName != tc.wantSug {
+			t.Errorf("inferAppMeta(%d, %q, %q) = (label=%q, sug=%q, matched=%v), want (label=%q, sug=%q, matched=true)",
+				tc.port, tc.proc, tc.cmd, sig.label, sig.suggestedName, matched, tc.wantLbl, tc.wantSug)
+		}
 	}
 }
 

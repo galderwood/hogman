@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
+	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 )
 
@@ -351,8 +352,32 @@ func storeNormalizePenConfig(cfg *PenConfig, strictLoad bool) (*PenConfig, error
 			if _, dup := seen[normFQDN]; dup {
 				return nil, fmt.Errorf("%w: duplicate share %s", ErrShareAlreadyExists, normFQDN)
 			}
+			normPin, normCA, normSNI, err := share.ValidateUpstreamTLSOptions(
+				sh.Target,
+				sh.Folder,
+				sh.UpstreamCertSHA256,
+				sh.UpstreamCAPEM,
+				sh.UpstreamServerName,
+			)
+			if err != nil {
+				return nil, fmt.Errorf("%w: share %s: %v", ErrInvalidShareSpec, normFQDN, err)
+			}
+			if strictLoad {
+				if sh.UpstreamCertSHA256 != normPin {
+					return nil, fmt.Errorf("%w: share %s has non-canonical upstream_cert_sha256", ErrInvalidShareSpec, normFQDN)
+				}
+				if sh.UpstreamCAPEM != normCA {
+					return nil, fmt.Errorf("%w: share %s has non-canonical upstream_ca_pem", ErrInvalidShareSpec, normFQDN)
+				}
+				if sh.UpstreamServerName != normSNI {
+					return nil, fmt.Errorf("%w: share %s has non-canonical upstream_servername", ErrInvalidShareSpec, normFQDN)
+				}
+			}
 			seen[normFQDN] = struct{}{}
 			sh.FQDN = normFQDN
+			sh.UpstreamCertSHA256 = normPin
+			sh.UpstreamCAPEM = normCA
+			sh.UpstreamServerName = normSNI
 			shares = append(shares, sh)
 		}
 		sort.Slice(shares, func(i, j int) bool { return shares[i].FQDN < shares[j].FQDN })

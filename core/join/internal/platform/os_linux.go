@@ -30,20 +30,28 @@ func tailscaleInstallHelp() string {
 }
 
 func OpenURL(u string) {
-	if !isSafeOpenURL(u) {
-		return
+	_ = OpenWebURL(u)
+}
+
+// OpenWebURL opens a strictly validated http:// or https:// URL in the user's
+// default browser and returns any launch error.
+func OpenWebURL(raw string) error {
+	if !isSafeOpenURL(raw) {
+		return errors.New("refusing to open invalid web URL")
 	}
 	p := LinuxSystemTool("xdg-open")
 	if p == "" {
-		return
+		return errors.New("xdg-open not found")
 	}
-	// Spawn detached so hogman join never hangs waiting for a newly launched
+	// Spawn detached so CLI commands never hang waiting for a newly launched
 	// browser process to exit.
-	cmd := exec.Command(p, u)
+	cmd := exec.Command(p, raw)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
-	if err := cmd.Start(); err == nil {
-		go func() { _ = cmd.Wait() }()
+	if err := cmd.Start(); err != nil {
+		return err
 	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // OpenLocalHTMLURL opens a strictly validated local owner-only .html file:// URL

@@ -1053,7 +1053,7 @@ func printPrimaryConsoleApproval(u *ui.UI, sum *hostd.PenSummary, includeDeviceA
 			}
 			if sum.Zone != "" {
 				u.Say("\nNext: Approve %s in your Hogman dashboard (verify the code matches):", target)
-				u.Say("  https://my.<your-name>.%s/", sum.Zone)
+				u.Say("  Open Dashboard from the Hogman browser extension, or visit https://home.%s/", sum.Zone)
 			} else {
 				u.Say("\nNext: Approve %s in your Hogman dashboard on your main computer (verify the code matches).", target)
 			}
@@ -1091,7 +1091,7 @@ func printPrimaryConsoleApproval(u *ui.UI, sum *hostd.PenSummary, includeDeviceA
 		}
 		if sum.Zone != "" {
 			u.Say("\n  Option 1 (recommended): Approve in your Hogman dashboard on your main computer:")
-			u.Say("    https://my.<your-name>.%s/  (or open https://home.%s/)", sum.Zone, sum.Zone)
+			u.Say("    Open Dashboard from the Hogman browser extension, or visit https://home.%s/", sum.Zone)
 		} else {
 			u.Say("\n  Option 1 (recommended): Approve in your Hogman dashboard on your main computer.")
 		}

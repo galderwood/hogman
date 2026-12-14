@@ -1,14 +1,23 @@
 package hostd
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 )
 
@@ -353,5 +362,162 @@ func TestStoreFailsClosedOnInvariantViolations(t *testing.T) {
 	}
 	if _, _, err := LoadAllLifecycle(base5); !errors.Is(err, ErrInvariantViolation) {
 		t.Fatalf("LoadAllLifecycle console without primary = %v, want ErrInvariantViolation", err)
+	}
+}
+
+func TestStoreUpstreamTLSRoundTripAndFailClosed(t *testing.T) {
+	t.Parallel()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "store-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	pinHex, err := share.CertSPKISHA256(caCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privKeyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}))
+
+	// 1. Round-trip persistence normalizes pin/CA/servername on save and reloads cleanly.
+	base := state.HostsBaseIn(t.TempDir())
+	if err := SavePenConfig(base, &PenConfig{
+		Zone:        "alpha.pens.example.com",
+		LoginServer: "https://alpha.gate.example.com",
+		Shares: []ShareSpec{
+			{
+				FQDN:               "pinned.alpha.pens.example.com",
+				Name:               "pinned",
+				Target:             "https://192.168.1.10:8006",
+				UpstreamCertSHA256: "SHA256:" + strings.ToUpper(pinHex[:8]) + ":" + strings.ToUpper(pinHex[8:]),
+				UpstreamServerName: "PVE.Lan.",
+			},
+			{
+				FQDN:               "customca.alpha.pens.example.com",
+				Name:               "customca",
+				Target:             "https://10.0.0.5:8443",
+				UpstreamCAPEM:      "\n  " + caPEM + "\n",
+				UpstreamServerName: "nas.lan",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SavePenConfig(valid upstream TLS): %v", err)
+	}
+	loaded, err := LoadPenConfig(base, "alpha.pens.example.com")
+	if err != nil {
+		t.Fatalf("LoadPenConfig(valid upstream TLS): %v", err)
+	}
+	if len(loaded.Shares) != 2 {
+		t.Fatalf("loaded shares len = %d, want 2", len(loaded.Shares))
+	}
+	if loaded.Shares[0].FQDN != "customca.alpha.pens.example.com" || loaded.Shares[0].UpstreamCAPEM != caPEM || loaded.Shares[0].UpstreamServerName != "nas.lan" {
+		t.Fatalf("customca share mismatch: %+v", loaded.Shares[0])
+	}
+	if loaded.Shares[1].FQDN != "pinned.alpha.pens.example.com" || loaded.Shares[1].UpstreamCertSHA256 != pinHex || loaded.Shares[1].UpstreamServerName != "pve.lan" {
+		t.Fatalf("pinned share mismatch: %+v", loaded.Shares[1])
+	}
+
+	// 2. SavePenConfig fails closed on invalid combinations / private key / non-HTTPS / disallowed IP.
+	for _, tc := range []struct {
+		name string
+		sh   ShareSpec
+	}{
+		{
+			name: "bad_pin",
+			sh:   ShareSpec{FQDN: "a.alpha.pens.example.com", Name: "a", Target: "https://192.168.1.10:8006", UpstreamCertSHA256: "not-hex"},
+		},
+		{
+			name: "private_key_in_ca_pem",
+			sh:   ShareSpec{FQDN: "a.alpha.pens.example.com", Name: "a", Target: "https://192.168.1.10:8006", UpstreamCAPEM: caPEM + "\n" + privKeyPEM},
+		},
+		{
+			name: "pin_and_ca_together",
+			sh:   ShareSpec{FQDN: "a.alpha.pens.example.com", Name: "a", Target: "https://192.168.1.10:8006", UpstreamCertSHA256: pinHex, UpstreamCAPEM: caPEM},
+		},
+		{
+			name: "pin_on_http_target",
+			sh:   ShareSpec{FQDN: "a.alpha.pens.example.com", Name: "a", Target: "http://192.168.1.10:8080", UpstreamCertSHA256: pinHex},
+		},
+		{
+			name: "pin_on_folder_target",
+			sh:   ShareSpec{FQDN: "a.alpha.pens.example.com", Name: "a", Target: "/srv/docs", Folder: true, UpstreamCertSHA256: pinHex},
+		},
+		{
+			name: "pin_on_link_local_ip",
+			sh:   ShareSpec{FQDN: "a.alpha.pens.example.com", Name: "a", Target: "https://169.254.10.20:8443", UpstreamCertSHA256: pinHex},
+		},
+		{
+			name: "pin_on_cgnat_ip",
+			sh:   ShareSpec{FQDN: "a.alpha.pens.example.com", Name: "a", Target: "https://100.64.0.1:8443", UpstreamCertSHA256: pinHex},
+		},
+	} {
+		t.Run("save_reject_"+tc.name, func(t *testing.T) {
+			err := SavePenConfig(state.HostsBaseIn(t.TempDir()), &PenConfig{
+				Zone:        "alpha.pens.example.com",
+				LoginServer: "https://alpha.gate.example.com",
+				Shares:      []ShareSpec{tc.sh},
+			})
+			if !errors.Is(err, ErrInvalidShareSpec) {
+				t.Fatalf("SavePenConfig(%s) = %v, want ErrInvalidShareSpec", tc.name, err)
+			}
+		})
+	}
+
+	// 3. Strict LoadPenConfig fails closed on tampered/non-canonical pen.json or unknown insecure field.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "non_canonical_uppercase_pin",
+			raw:  `{"version":1,"zone":"alpha.pens.example.com","shares":[{"fqdn":"a.alpha.pens.example.com","name":"a","target":"https://192.168.1.10:8006","upstream_cert_sha256":"` + strings.ToUpper(pinHex) + `"}]}`,
+		},
+		{
+			name: "non_canonical_prefixed_pin",
+			raw:  `{"version":1,"zone":"alpha.pens.example.com","shares":[{"fqdn":"a.alpha.pens.example.com","name":"a","target":"https://192.168.1.10:8006","upstream_cert_sha256":"sha256:` + pinHex + `"}]}`,
+		},
+		{
+			name: "non_canonical_servername",
+			raw:  `{"version":1,"zone":"alpha.pens.example.com","shares":[{"fqdn":"a.alpha.pens.example.com","name":"a","target":"https://192.168.1.10:8006","upstream_cert_sha256":"` + pinHex + `","upstream_servername":"PVE.LAN"}]}`,
+		},
+		{
+			name: "unknown_insecure_field",
+			raw:  `{"version":1,"zone":"alpha.pens.example.com","shares":[{"fqdn":"a.alpha.pens.example.com","name":"a","target":"https://192.168.1.10:8006","insecure":true}]}`,
+		},
+	} {
+		t.Run("load_reject_"+tc.name, func(t *testing.T) {
+			tamperedBase := state.HostsBaseIn(t.TempDir())
+			penDir := filepath.Join(tamperedBase, "alpha.pens.example.com")
+			if err := os.MkdirAll(penDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(penDir, state.HostPenConfigFilename), []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadPenConfig(tamperedBase, "alpha.pens.example.com"); err == nil {
+				t.Fatalf("LoadPenConfig(%s) succeeded, want fail-closed error", tc.name)
+			}
+		})
 	}
 }

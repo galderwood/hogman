@@ -33,6 +33,7 @@
   const SAFE_CONNECT_TOKEN_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\/[a-z0-9_-]+\.[a-z0-9_-]+$/i;
   const SAFE_JOIN_ARG_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\/[a-z0-9_-]+(?:\.[a-z0-9_-]+)?$/i;
   const SAFE_DEVICE_JOIN_URL_RE = /^https:\/\/[a-z0-9.-]+\/join#[a-z0-9=_-]+$/i;
+  const PUBKEY_HEX64_RE = /^[0-9a-f]{64}$/;
 
   const AUDIT_ACTION_LABELS = Object.assign(Object.create(null), {
     "member.add": "member added",
@@ -74,16 +75,26 @@
     activeView: "home",
     machineReturnView: "home",
     overview: null,
+    // Unified cross-pen "My Servers" state
+    myServers: [],
+    myServersById: new Map(),
+    sharesOnlyLinks: Object.create(null), // "<zone>|<node_pubkey_hex>" -> server_id
+    myServersLoaded: false,
+    myServersError: "",
+    myServersReqSeq: 0,
     // Server detail view state
-    activeMachine: null, // { consoleFQDN, shortName, displayName, hostname, removeDeviceID, canManage, online }
+    activeMachine: null, // { primaryZone, consoleFQDN, shortName, displayName, hostname, nodePubKeyHex, removeDeviceID, canManage, online, defaultTargetZone, pens }
     machineOverview: null,
+    machineAppsFilter: "known",
     // Inline Connect a server state (Servers view)
     connectOS: "unix",
     connectCode: "",
+    connectPanelExpanded: null, // null = automatic based on server count; true/false = user toggle override
     connectBaselinePendingKeys: null,
     connectReqSeq: 0,
     connectGenInFlight: false,
     // Inline Add a device state (Devices view)
+    addDeviceToken: "",
     addDeviceLink: "",
     addDeviceShort: "",
     addDeviceCLI: "",
@@ -144,24 +155,31 @@
 
     penWorkspace: document.getElementById("pen-workspace"),
     sidebarNav: document.getElementById("sidebar-nav"),
+    navMyServers: document.getElementById("nav-my-servers"),
     navHome: document.getElementById("nav-home"),
     navServers: document.getElementById("nav-servers"),
     navDevices: document.getElementById("nav-devices"),
     navMembers: document.getElementById("nav-members"),
     navActivity: document.getElementById("nav-activity"),
     navSettings: document.getElementById("nav-settings"),
+    badgeMyServers: document.getElementById("badge-my-servers"),
     badgeServers: document.getElementById("badge-servers"),
     badgeDevices: document.getElementById("badge-devices"),
 
     billingBanner: document.getElementById("billing-banner"),
     nonSignerBanner: document.getElementById("non-signer-banner"),
 
+    viewMyServers: document.getElementById("view-my-servers"),
     viewHome: document.getElementById("view-home"),
     viewServers: document.getElementById("view-servers"),
     viewDevices: document.getElementById("view-devices"),
     viewMembers: document.getElementById("view-members"),
     viewActivity: document.getElementById("view-activity"),
     viewSettings: document.getElementById("view-settings"),
+
+    // My Servers view
+    myServersError: document.getElementById("my-servers-error"),
+    myServersList: document.getElementById("my-servers-list"),
 
     // Home view
     homeServersList: document.getElementById("home-servers-list"),
@@ -172,6 +190,8 @@
     serversPendingSection: document.getElementById("servers-pending-section"),
     serversPendingCount: document.getElementById("servers-pending-count"),
     serversPendingList: document.getElementById("servers-pending-list"),
+    connectServerToggle: document.getElementById("connect-server-toggle"),
+    connectServerBody: document.getElementById("connect-server-body"),
     connectOsUnix: document.getElementById("connect-os-unix"),
     connectOsWin: document.getElementById("connect-os-win"),
     connectInstallHint: document.getElementById("connect-install-hint"),
@@ -200,10 +220,12 @@
     addDeviceLoading: document.getElementById("add-device-loading"),
     addDeviceError: document.getElementById("add-device-error"),
     addDeviceResult: document.getElementById("add-device-result"),
+    addDeviceLinkBox: document.getElementById("add-device-link-box"),
     addDeviceLinkValue: document.getElementById("add-device-link-value"),
     addDeviceLinkCopy: document.getElementById("add-device-link-copy"),
     addDeviceExpiry: document.getElementById("add-device-expiry"),
     addDeviceShortBox: document.getElementById("add-device-short-box"),
+    addDeviceShortLabel: document.getElementById("add-device-short-label"),
     addDeviceShortValue: document.getElementById("add-device-short-value"),
     addDeviceShortCopy: document.getElementById("add-device-short-copy"),
     addDeviceCliBox: document.getElementById("add-device-cli-box"),
@@ -255,6 +277,7 @@
     machineDetailName: document.getElementById("machine-detail-name"),
     machineDetailStatus: document.getElementById("machine-detail-status"),
     machineDetailMeta: document.getElementById("machine-detail-meta"),
+    machineDetailPens: document.getElementById("machine-detail-pens"),
     machineRenameBtn: document.getElementById("machine-rename-btn"),
     machineRefreshBtn: document.getElementById("machine-refresh-btn"),
     machineRenameForm: document.getElementById("machine-rename-form"),
@@ -265,8 +288,9 @@
     machineShareFolderBtn: document.getElementById("machine-share-folder-btn"),
     machineSharePortBtn: document.getElementById("machine-share-port-btn"),
     machineSharesList: document.getElementById("machine-shares-list"),
-    machineBgToggleWrap: document.getElementById("machine-bg-toggle-wrap"),
-    machineShowBg: document.getElementById("machine-show-bg"),
+    machineAppsFilter: document.getElementById("machine-apps-filter"),
+    machineFilterKnown: document.getElementById("machine-filter-known"),
+    machineFilterAll: document.getElementById("machine-filter-all"),
     machineAppsList: document.getElementById("machine-apps-list"),
 
     // Folder share modal
@@ -281,6 +305,8 @@
     folderFileCount: document.getElementById("folder-file-count"),
     folderBrowseError: document.getElementById("folder-browse-error"),
     folderList: document.getElementById("folder-list"),
+    shareFolderPenField: document.getElementById("share-folder-pen-field"),
+    shareFolderPen: document.getElementById("share-folder-pen"),
     folderSiteName: document.getElementById("folder-site-name"),
     folderUrlPreview: document.getElementById("folder-url-preview"),
     folderSiteNote: document.getElementById("folder-site-note"),
@@ -295,6 +321,8 @@
     portModalClose: document.getElementById("port-modal-close"),
     portShareForm: document.getElementById("port-share-form"),
     portTargetInput: document.getElementById("port-target-input"),
+    sharePortPenField: document.getElementById("share-port-pen-field"),
+    sharePortPen: document.getElementById("share-port-pen"),
     portSiteName: document.getElementById("port-site-name"),
     portUrlPreview: document.getElementById("port-url-preview"),
     portSiteNote: document.getElementById("port-site-note"),
@@ -840,16 +868,23 @@
     const isOwner = Boolean(me.is_owner || role === "owner");
     const isAdmin = Boolean(me.is_admin || isOwner || role === "admin");
     const canSignPenLock = Boolean(me.can_sign_penlock);
+    const canApproveOwnDevices = Boolean(me.can_approve_own_devices || canSignPenLock);
     const owners = typeof me.owners === "number" ? me.owners : 0;
     const billing = me.billing && typeof me.billing === "object" ? me.billing : null;
     const penDelete = me.pen_delete && typeof me.pen_delete === "object" ? me.pen_delete : null;
-    return { handle, role, isOwner, isAdmin, canSignPenLock, owners, billing, penDelete };
+    return { handle, role, isOwner, isAdmin, canSignPenLock, canApproveOwnDevices, owners, billing, penDelete };
   }
 
   function canPerformPenLockSigning() {
     const pen = getPenInfo();
     const me = getMeInfo();
     return Boolean(pen.penLockEnabled && me.canSignPenLock);
+  }
+
+  function canApproveOwnPenLockDevices() {
+    const pen = getPenInfo();
+    const me = getMeInfo();
+    return Boolean(pen.penLockEnabled && (me.canSignPenLock || me.canApproveOwnDevices));
   }
 
   function normalizePendingApproval(raw) {
@@ -870,11 +905,13 @@
       ? raw.console_site_sas_words.join(" · ")
       : String(raw.console_site_sas_words || "");
     const isServer = kind === "server" || Boolean(consoleShortName || consoleFQDN);
+    const canApprove = typeof raw.can_approve === "boolean" ? raw.can_approve : canPerformPenLockSigning();
     return {
       raw,
       key: nodePubKeyHex || (deviceName + ":" + handle),
       nodePubKeyHex,
       deviceID,
+      canApprove,
       canReject: Boolean(raw.can_reject),
       memberUID: raw.member_uid || "",
       deviceName,
@@ -904,6 +941,7 @@
       : String(raw.site_sas_words || "");
     const rawRmID = raw.remove_device_id !== undefined ? raw.remove_device_id : (raw.device_id || raw.id);
     const removeDeviceID = rawRmID && Number(rawRmID) > 0 ? Number(rawRmID) : null;
+    const nodePubKeyHex = String(raw.node_pubkey_hex || "").trim().toLowerCase();
     return {
       raw,
       displayName,
@@ -911,6 +949,9 @@
       consoleFQDN: sharesOnly ? "" : consoleFQDN,
       shortName,
       sharesOnly,
+      nodePubKeyHex,
+      approved: raw.approved !== false,
+      memberUID: String(raw.member_uid || "").trim(),
       removeDeviceID,
       canManage: raw.can_manage !== false,
       owner: raw.owner || raw.handle || raw.member || "",
@@ -919,9 +960,25 @@
       needsSiteApproval: sharesOnly ? false : Boolean(raw.needs_site_approval),
       siteSASCode,
       siteSASWords,
-      serverTarget: raw.server_target || raw.node_pubkey_hex || raw.node_key || hostname,
+      serverTarget: raw.server_target || nodePubKeyHex || raw.node_key || hostname,
       platform: raw.platform || "",
     };
+  }
+
+  function findLinkedManagedServer(zone, nodePubKeyHex) {
+    const z = String(zone || "").trim().toLowerCase().replace(/\.$/, "");
+    const pub = String(nodePubKeyHex || "").trim().toLowerCase();
+    if (!z || !PUBKEY_HEX64_RE.test(pub)) return null;
+    const serverID = state.sharesOnlyLinks[z + "|" + pub];
+    if (!serverID) return null;
+    return state.myServersById.get(serverID) || null;
+  }
+
+  function findManagedServerByConsole(zone, consoleFQDN) {
+    const z = String(zone || "").trim().toLowerCase().replace(/\.$/, "");
+    const fqdn = String(consoleFQDN || "").trim().toLowerCase().replace(/\.$/, "");
+    if (!z || !fqdn) return null;
+    return state.myServersById.get(z + "|" + fqdn) || null;
   }
 
   function normalizeSite(raw, zone) {
@@ -1020,7 +1077,7 @@
 
   function setActiveView(view) {
     const me = getMeInfo();
-    const validViews = ["home", "servers", "devices", "members", "activity", "settings"];
+    const validViews = ["my-servers", "home", "servers", "devices", "members", "activity", "settings"];
     if (!validViews.includes(view)) view = "home";
     if ((view === "members" || view === "activity") && !me.isAdmin) view = "home";
 
@@ -1036,6 +1093,7 @@
       else b.removeAttribute("aria-current");
     });
 
+    els.viewMyServers.hidden = view !== "my-servers";
     els.viewHome.hidden = view !== "home";
     els.viewServers.hidden = view !== "servers";
     els.viewDevices.hidden = view !== "devices";
@@ -1043,9 +1101,21 @@
     els.viewActivity.hidden = view !== "activity";
     els.viewSettings.hidden = view !== "settings";
 
+    if (view === "my-servers") {
+      els.billingBanner.hidden = true;
+      els.nonSignerBanner.hidden = true;
+      renderMyServers();
+      loadMyServers(true);
+    } else {
+      renderBillingBanner();
+      const canSign = canPerformPenLockSigning();
+      els.nonSignerBanner.hidden = !(me.isAdmin && !canSign);
+    }
+
     if (view === "servers") {
       renderConnectOSContent();
       syncConnectControls();
+      syncConnectPanelExpanded(getCurrentMachineCount());
     }
     if (view === "activity" && me.isAdmin && state.auditLoadedZone !== state.activeZone) {
       loadActivity(false);
@@ -1082,6 +1152,7 @@
   function clearConnectCodeState() {
     state.connectCode = "";
     state.connectBaselinePendingKeys = null;
+    state.connectPanelExpanded = null;
     els.connectCodeValue.textContent = "";
     els.connectCodeExpiry.textContent = "";
     els.connectCodeBox.hidden = true;
@@ -1092,12 +1163,14 @@
 
   function clearAddDeviceState() {
     state.addDeviceReqSeq++;
+    state.addDeviceToken = "";
     state.addDeviceLink = "";
     state.addDeviceShort = "";
     state.addDeviceCLI = "";
     els.addDeviceLoading.hidden = true;
     els.addDeviceError.hidden = true;
     els.addDeviceResult.hidden = true;
+    if (els.addDeviceLinkBox) els.addDeviceLinkBox.hidden = false;
     els.addDeviceLinkValue.textContent = "";
     els.addDeviceShortValue.textContent = "";
     els.addDeviceShortBox.hidden = true;
@@ -1150,7 +1223,7 @@
   // --- Pending Approval Cards (used on Servers & Devices views) ---
 
   function buildPendingApprovalCard(item) {
-    const canSign = canPerformPenLockSigning();
+    const canApprove = Boolean(item.canApprove);
     const card = el("div", "row-card row-card-amber");
 
     const top = el("div", "row-main");
@@ -1201,9 +1274,13 @@
     card.appendChild(errRow);
 
     const controls = el("div", "approve-controls");
-    if (!canSign) {
+    if (!canApprove) {
       controls.appendChild(
-        el("span", "muted", "Use your main device with Pen Lock signing enabled to approve.")
+        el(
+          "span",
+          "muted",
+          "Approve this from your main device with Pen Lock signing enabled (or ask a pen owner)."
+        )
       );
     }
 
@@ -1253,7 +1330,7 @@
       let approveBtn = null;
       let rejectBtn = null;
 
-      if (canSign) {
+      if (canApprove) {
         approveBtn = el("button", "btn btn-primary", "Approve");
         approveBtn.type = "button";
         approveBtn.addEventListener("click", async () => {
@@ -1295,9 +1372,12 @@
             }
 
             await refreshCurrentPen(true);
+            loadMyServers(true);
 
             if (consoleApproved) {
               const targetMachine = {
+                primaryZone: state.activeZone,
+                defaultTargetZone: state.activeZone,
                 consoleFQDN: approvedFQDN,
                 shortName: approvedShort,
                 displayName: approvedName,
@@ -1372,7 +1452,42 @@
   function buildServerCard(m, opts) {
     const showManageActions = Boolean(opts && opts.showManageActions);
     const canSign = canPerformPenLockSigning();
-    const canOpenDetail = !m.sharesOnly && !m.needsSiteApproval && Boolean(m.consoleFQDN);
+    const me = getMeInfo();
+    const linkedServer = m.sharesOnly ? findLinkedManagedServer(state.activeZone, m.nodePubKeyHex) : null;
+    const isLinkedCrossPen = Boolean(linkedServer && linkedServer.console_fqdn && linkedServer.primary_zone);
+    const isOtherMember = Boolean(
+      m.sharesOnly &&
+        !isLinkedCrossPen &&
+        m.owner &&
+        (!me.handle || m.owner.toLowerCase() !== me.handle.toLowerCase())
+    );
+    const canOpenDetail = (!m.sharesOnly && !m.needsSiteApproval && Boolean(m.consoleFQDN)) || isLinkedCrossPen;
+
+    function openThisServer() {
+      if (isLinkedCrossPen) {
+        openMachineDetail({
+          primaryZone: linkedServer.primary_zone,
+          consoleFQDN: linkedServer.console_fqdn,
+          shortName: linkedServer.short_name || shortNameFromFQDN(linkedServer.console_fqdn, linkedServer.primary_zone),
+          displayName: linkedServer.label || m.displayName,
+          hostname: linkedServer.hostname || m.hostname,
+          nodePubKeyHex: linkedServer.node_pubkey_hex || "",
+          online: Boolean(linkedServer.online || m.online),
+          canManage: linkedServer.can_manage !== false,
+          defaultTargetZone: state.activeZone,
+          pens: Array.isArray(linkedServer.pens) ? linkedServer.pens : [],
+        });
+        return;
+      }
+      const known = findManagedServerByConsole(state.activeZone, m.consoleFQDN);
+      openMachineDetail(
+        Object.assign({}, m, {
+          primaryZone: state.activeZone,
+          defaultTargetZone: state.activeZone,
+          pens: known && Array.isArray(known.pens) ? known.pens : [],
+        })
+      );
+    }
 
     const card = el(
       "div",
@@ -1383,7 +1498,7 @@
     if (canOpenDetail) {
       card.addEventListener("click", (e) => {
         if (e.target.closest("button, a, input, form, label, select")) return;
-        openMachineDetail(m);
+        openThisServer();
       });
     }
 
@@ -1393,9 +1508,12 @@
 
     titleLine.appendChild(el("span", "row-title", m.displayName));
     titleLine.appendChild(makeBadge(m.online ? "green" : "muted", m.online ? "Online" : "Offline", true));
-    if (m.sharesOnly) {
-      titleLine.appendChild(makeBadge("muted", "Shares only", false));
-    } else if (m.needsSiteApproval) {
+    if (isLinkedCrossPen) {
+      const viaLabel = linkedServer.primary_short_name || shortPenLabel(linkedServer.primary_zone);
+      titleLine.appendChild(makeBadge("gold", "Managed via " + viaLabel, false));
+    } else if (isOtherMember) {
+      titleLine.appendChild(makeBadge("muted", "Run by " + m.owner, false));
+    } else if (!m.sharesOnly && m.needsSiteApproval) {
       titleLine.appendChild(makeBadge("amber", "Needs approval", false));
     }
     left.appendChild(titleLine);
@@ -1404,7 +1522,7 @@
     const metaParts = [];
     if (m.hostname && m.hostname !== m.displayName) metaParts.push(m.hostname);
     if (m.platform) metaParts.push(formatPlatform(m.platform));
-    if (m.owner) metaParts.push("Added by " + m.owner);
+    if (m.owner && !isOtherMember) metaParts.push("Added by " + m.owner);
     if (!m.online && m.lastSeen) metaParts.push("Last seen " + formatRelativeTime(m.lastSeen));
     if (!m.sharesOnly && showManageActions && m.canManage && !m.removeDeviceID) {
       metaParts.push("Stop this server's shares first to disconnect it");
@@ -1414,13 +1532,19 @@
       left.appendChild(meta);
     }
 
-    if (m.sharesOnly) {
+    if (m.sharesOnly && !isLinkedCrossPen && !isOtherMember) {
+      const shortPen = shortPenLabel(state.activeZone);
+      const shareCmd = shortPen && DNS_LABEL_RE.test(shortPen) ? "hogman share --pen " + shortPen : "hogman share";
       const hint = el("div", "row-hint");
-      hint.appendChild(document.createTextNode("Share folders or apps from Terminal on this computer using "));
-      hint.appendChild(el("code", "", "hogman share"));
+      hint.appendChild(
+        document.createTextNode(
+          "Connected as shares-only (remote management lives on this server's primary pen). Share from Terminal on that computer with "
+        )
+      );
+      hint.appendChild(el("code", "", shareCmd));
       hint.appendChild(document.createTextNode("."));
       left.appendChild(hint);
-    } else if (m.needsSiteApproval && m.siteSASCode) {
+    } else if (!m.sharesOnly && m.needsSiteApproval && m.siteSASCode) {
       const sasLine = el("div", "sas-line");
       sasLine.appendChild(el("span", "muted", "Verification code:"));
       sasLine.appendChild(el("span", "sas-code", m.siteSASCode));
@@ -1448,6 +1572,7 @@
             });
             showToast("Approved " + m.displayName + ".");
             await refreshCurrentPen(true);
+            loadMyServers(true);
           } catch (err) {
             showToast("Could not approve: " + err.message, { isError: true });
             approveBtn.disabled = false;
@@ -1456,10 +1581,10 @@
         });
       }
       right.appendChild(approveBtn);
-    } else if (!m.sharesOnly && m.consoleFQDN) {
+    } else if (canOpenDetail) {
       const manageBtn = el("button", "btn btn-primary btn-sm", "Manage shares →");
       manageBtn.type = "button";
-      manageBtn.addEventListener("click", () => openMachineDetail(m));
+      manageBtn.addEventListener("click", openThisServer);
       right.appendChild(manageBtn);
     }
 
@@ -1499,6 +1624,7 @@
           state.editingInlineKey = "";
           showToast("Renamed to " + newName + ".");
           await refreshCurrentPen(true);
+          loadMyServers(true);
         } catch (err) {
           showToast("Could not rename: " + err.message, { isError: true });
           saveBtn.disabled = false;
@@ -1547,6 +1673,7 @@
             }
             showToast("Removed " + m.displayName + ".");
             await refreshCurrentPen(true);
+            loadMyServers(true);
           } catch (err) {
             showToast("Could not remove server: " + err.message, { isError: true });
             removeBtn.disabled = false;
@@ -1819,11 +1946,30 @@
     els.connectListeningRow.hidden = !cmd;
   }
 
+  function getCurrentMachineCount() {
+    const ov = state.overview;
+    return ov && Array.isArray(ov.machines) ? ov.machines.length : 0;
+  }
+
+  function isConnectPanelExpanded(serverCount) {
+    if (state.connectPanelExpanded !== null) {
+      return state.connectPanelExpanded;
+    }
+    return Boolean(state.connectCode) || serverCount === 0;
+  }
+
+  function syncConnectPanelExpanded(serverCount) {
+    const expanded = isConnectPanelExpanded(serverCount);
+    els.connectServerBody.hidden = !expanded;
+    els.connectServerToggle.setAttribute("aria-expanded", String(expanded));
+    els.connectServerToggle.textContent = expanded ? "Hide" : "+ Connect a server";
+  }
+
   function syncConnectControls() {
-    const canSign = canPerformPenLockSigning();
-    els.connectNonSignerNote.hidden = canSign;
-    els.connectCodeControls.hidden = !canSign;
-    els.connectGenCodeBtn.disabled = !canSign || state.connectGenInFlight;
+    const canConnect = canApproveOwnPenLockDevices();
+    els.connectNonSignerNote.hidden = canConnect;
+    els.connectCodeControls.hidden = !canConnect;
+    els.connectGenCodeBtn.disabled = !canConnect || state.connectGenInFlight;
   }
 
   function renderConnectOSContent() {
@@ -1890,6 +2036,7 @@
     // 2. Inline connect flow
     syncConnectControls();
     renderConnectOSContent();
+    syncConnectPanelExpanded(machines.length);
 
     // 3. Connected servers
     els.serversList.replaceChildren();
@@ -1926,12 +2073,14 @@
     if (!state.activeZone) return;
     const reqZone = state.activeZone;
     const reqSeq = ++state.addDeviceReqSeq;
+    state.addDeviceToken = "";
     state.addDeviceLink = "";
     state.addDeviceShort = "";
     state.addDeviceCLI = "";
     els.addDeviceLoading.hidden = false;
     els.addDeviceError.hidden = true;
     els.addDeviceResult.hidden = true;
+    if (els.addDeviceLinkBox) els.addDeviceLinkBox.hidden = true;
     els.addDeviceLinkValue.textContent = "";
     els.addDeviceShortValue.textContent = "";
     els.addDeviceShortBox.hidden = true;
@@ -1945,26 +2094,61 @@
       if (reqZone !== state.activeZone || reqSeq !== state.addDeviceReqSeq) {
         return;
       }
-      const safeLink = safeHttpsURL(res && res.join_link);
-      if (!safeLink) {
-        throw new Error("A valid join link was not returned.");
-      }
-      state.addDeviceLink = safeLink;
-      state.addDeviceShort = String((res && res.short_join) || "").trim();
-      state.addDeviceCLI = formatDeviceJoinCommand(state.addDeviceShort, state.addDeviceLink);
+      const token = String((res && res.token) || "").trim();
+      if (token) {
+        if (!SAFE_CONNECT_TOKEN_RE.test(token)) {
+          throw new Error("A valid join code was not returned.");
+        }
+        state.addDeviceToken = token;
+        state.addDeviceLink = "";
+        state.addDeviceShort = String((res && res.short_join) || token).trim();
+        state.addDeviceCLI = formatDeviceJoinCommand(token, "");
 
-      els.addDeviceLinkValue.textContent = state.addDeviceLink;
-      if (state.addDeviceShort) {
-        els.addDeviceShortValue.textContent = state.addDeviceShort;
-        els.addDeviceShortBox.hidden = false;
+        if (els.addDeviceLinkBox) els.addDeviceLinkBox.hidden = true;
+        els.addDeviceLinkValue.textContent = "";
+        if (els.addDeviceShortLabel) {
+          els.addDeviceShortLabel.textContent = "One-time join code";
+        }
+        if (state.addDeviceShort) {
+          els.addDeviceShortValue.textContent = state.addDeviceShort;
+          els.addDeviceShortBox.hidden = false;
+        } else {
+          els.addDeviceShortBox.hidden = true;
+        }
+        if (state.addDeviceCLI) {
+          els.addDeviceCliValue.textContent = state.addDeviceCLI;
+          els.addDeviceCliBox.hidden = false;
+        } else {
+          els.addDeviceCliBox.hidden = true;
+        }
+        els.addDeviceBtn.textContent = "Create a new join code";
       } else {
-        els.addDeviceShortBox.hidden = true;
-      }
-      if (state.addDeviceCLI) {
-        els.addDeviceCliValue.textContent = state.addDeviceCLI;
-        els.addDeviceCliBox.hidden = false;
-      } else {
-        els.addDeviceCliBox.hidden = true;
+        const safeLink = safeHttpsURL(res && res.join_link);
+        if (!safeLink) {
+          throw new Error("A valid join link was not returned.");
+        }
+        state.addDeviceLink = safeLink;
+        state.addDeviceShort = String((res && res.short_join) || "").trim();
+        state.addDeviceCLI = formatDeviceJoinCommand(state.addDeviceShort, state.addDeviceLink);
+
+        if (els.addDeviceLinkBox) els.addDeviceLinkBox.hidden = false;
+        els.addDeviceLinkValue.textContent = state.addDeviceLink;
+        if (els.addDeviceShortLabel) {
+          els.addDeviceShortLabel.textContent = "Short join link";
+        }
+        if (state.addDeviceShort) {
+          els.addDeviceShortValue.textContent = state.addDeviceShort;
+          els.addDeviceShortBox.hidden = false;
+        } else {
+          els.addDeviceShortBox.hidden = true;
+        }
+        if (state.addDeviceCLI) {
+          els.addDeviceCliValue.textContent = state.addDeviceCLI;
+          els.addDeviceCliBox.hidden = false;
+        } else {
+          els.addDeviceCliBox.hidden = true;
+        }
+        els.addDeviceBtn.textContent = "Create a new join link";
       }
 
       let expSec = Number(res && res.expires_at);
@@ -1981,9 +2165,13 @@
       }
 
       const pen = getPenInfo();
+      const me = getMeInfo();
+      const canApproveHere = canPerformPenLockSigning() || Boolean(pen.penLockEnabled && me.canApproveOwnDevices);
+      els.addDevicePenLockNote.textContent = canApproveHere
+        ? "Once it connects, approve it from Waiting for your approval above on this device."
+        : "Once it connects, approve it from your main device (or ask a pen owner).";
       els.addDevicePenLockNote.hidden = !pen.penLockEnabled;
       els.addDeviceResult.hidden = false;
-      els.addDeviceBtn.textContent = "Create a new join link";
       schedulePoll();
     } catch (err) {
       if (reqZone !== state.activeZone || reqSeq !== state.addDeviceReqSeq) {
@@ -2567,8 +2755,14 @@
     // 4. Connection health card
     const syncCard = el("div", "setting-card");
     syncCard.appendChild(el("div", "setting-label", "Connection health"));
-    const syncedAt = pen.lastSynced ? formatRelativeTime(pen.lastSynced) : "Connected";
-    syncCard.appendChild(el("div", "setting-value", syncedAt));
+    const isSyncStale = pen.warnings.some((w) => /not synced|stale/i.test(String(w || "")));
+    syncCard.appendChild(
+      el("div", isSyncStale ? "setting-value warn-text" : "setting-value", isSyncStale ? "Sync delayed" : "Connected")
+    );
+    const lastChecked = pen.lastSynced ? formatRelativeTime(pen.lastSynced) : "";
+    if (lastChecked) {
+      syncCard.appendChild(el("div", "muted", "Last checked: " + lastChecked));
+    }
     syncCard.appendChild(el("div", "muted", "Pen address: " + (pen.zone || "—")));
     els.settingsBody.appendChild(syncCard);
 
@@ -2586,28 +2780,347 @@
     renderPenDelete(me);
   }
 
+  // --- My Servers View (Cross-Pen Unified List) ---
+
+  function updateMyServersBadge() {
+    if (!els.badgeMyServers) return;
+    const count = state.myServers.length;
+    if (count > 0) {
+      els.badgeMyServers.textContent = String(count);
+      els.badgeMyServers.setAttribute("aria-label", count + (count === 1 ? " managed server" : " managed servers"));
+      els.badgeMyServers.hidden = false;
+    } else {
+      els.badgeMyServers.textContent = "";
+      els.badgeMyServers.removeAttribute("aria-label");
+      els.badgeMyServers.hidden = true;
+    }
+  }
+
+  function renderMyServers() {
+    if (!els.myServersList) return;
+    if (els.myServersError) {
+      els.myServersError.textContent = state.myServersError || "";
+      els.myServersError.hidden = !state.myServersError;
+    }
+    els.myServersList.replaceChildren();
+    if (!state.myServersLoaded && !state.myServers.length) {
+      els.myServersList.appendChild(el("div", "empty-state", "Loading your servers…"));
+      return;
+    }
+    if (!state.myServers.length) {
+      const empty = el("div", "empty-state");
+      empty.appendChild(
+        el(
+          "span",
+          "",
+          "No managed servers found across your connected pens yet. Connect a computer in any pen to manage its shares here."
+        )
+      );
+      const goBtn = el("button", "btn btn-primary", "Connect a server →");
+      goBtn.type = "button";
+      goBtn.addEventListener("click", () => setActiveView("servers"));
+      empty.appendChild(goBtn);
+      els.myServersList.appendChild(empty);
+      return;
+    }
+
+    state.myServers.forEach((srv) => {
+      const card = el("div", "row-card row-card-clickable");
+      const openSrv = () => {
+        openMachineDetail({
+          primaryZone: srv.primary_zone,
+          consoleFQDN: srv.console_fqdn,
+          shortName: srv.short_name || shortNameFromFQDN(srv.console_fqdn, srv.primary_zone),
+          displayName: srv.label || srv.hostname || "Server",
+          hostname: srv.hostname || "",
+          nodePubKeyHex: srv.node_pubkey_hex || "",
+          online: Boolean(srv.online),
+          canManage: srv.can_manage !== false,
+          defaultTargetZone: srv.primary_zone,
+          pens: Array.isArray(srv.pens) ? srv.pens : [],
+        });
+      };
+      card.addEventListener("click", (e) => {
+        if (e.target.closest("button, a, input, form, label, select")) return;
+        openSrv();
+      });
+
+      const main = el("div", "row-main");
+      const left = el("div", "row-left");
+      const titleLine = el("div", "row-title-line");
+
+      const displayLabel = srv.label || srv.hostname || "Server";
+      titleLine.appendChild(el("span", "row-title", displayLabel));
+      titleLine.appendChild(makeBadge(srv.online ? "green" : "muted", srv.online ? "Online" : "Offline", true));
+
+      const pens = Array.isArray(srv.pens) ? srv.pens : [];
+      pens.forEach((p) => {
+        const pLabel = p.short_name || shortPenLabel(p.zone);
+        if (!pLabel) return;
+        const kind = p.primary ? "gold" : (p.verified_in_pen ? "green" : "muted");
+        const pill = makeBadge(kind, pLabel, false);
+        if (!p.verified_in_pen) {
+          pill.title = "Not joined or verified in this dashboard";
+        }
+        titleLine.appendChild(pill);
+      });
+      left.appendChild(titleLine);
+
+      const metaParts = [];
+      if (srv.hostname && srv.hostname !== displayLabel) metaParts.push(srv.hostname);
+      if (srv.platform) metaParts.push(formatPlatform(srv.platform));
+      const total = Number(srv.total_shares || 0);
+      metaParts.push(total === 0 ? "No active shares" : total + (total === 1 ? " active share" : " active shares"));
+      if (pens.length > 1) {
+        const perPen = pens
+          .filter((p) => Number(p.share_count || 0) > 0)
+          .map((p) => (p.short_name || shortPenLabel(p.zone)) + ": " + p.share_count);
+        if (perPen.length) metaParts.push(perPen.join(", "));
+      }
+      if (metaParts.length) {
+        const meta = el("div", "row-meta");
+        meta.appendChild(el("span", "", metaParts.join(" · ")));
+        left.appendChild(meta);
+      }
+
+      const right = el("div", "row-right");
+      const manageBtn = el("button", "btn btn-primary btn-sm", "Manage shares →");
+      manageBtn.type = "button";
+      manageBtn.addEventListener("click", openSrv);
+      right.appendChild(manageBtn);
+
+      main.appendChild(left);
+      main.appendChild(right);
+      card.appendChild(main);
+      els.myServersList.appendChild(card);
+    });
+  }
+
+  async function loadMyServers(soft) {
+    if (!state.bearerToken) return;
+    const reqSeq = ++state.myServersReqSeq;
+    try {
+      const data = await apiGet("/api/servers");
+      if (reqSeq !== state.myServersReqSeq) return;
+      const list = Array.isArray(data && data.servers) ? data.servers : [];
+      const byId = new Map();
+      list.forEach((srv) => {
+        if (!srv || !srv.console_fqdn || !srv.primary_zone) return;
+        const id = srv.id || (srv.primary_zone + "|" + srv.console_fqdn);
+        byId.set(id, srv);
+        byId.set(String(srv.primary_zone).toLowerCase() + "|" + String(srv.console_fqdn).toLowerCase(), srv);
+      });
+      const links = Object.create(null);
+      const rawLinks = data && data.shares_only_links && typeof data.shares_only_links === "object"
+        ? data.shares_only_links
+        : {};
+      Object.keys(rawLinks).forEach((k) => {
+        const parts = String(k).toLowerCase().split("|");
+        if (parts.length !== 2 || !parts[0] || !PUBKEY_HEX64_RE.test(parts[1])) return;
+        const val = String(rawLinks[k] || "").trim();
+        if (val && byId.has(val)) {
+          links[parts[0] + "|" + parts[1]] = val;
+        }
+      });
+      state.myServers = list;
+      state.myServersById = byId;
+      state.sharesOnlyLinks = links;
+      state.myServersLoaded = true;
+      state.myServersError = "";
+      updateMyServersBadge();
+      renderMyServers();
+
+      // Re-render current pen's Home and Servers lists so newly correlated
+      // cross-pen server cards immediately upgrade to clickable.
+      if (
+        state.overview &&
+        !state.activeMachine &&
+        state.editingInlineKey === "" &&
+        state.armedButtons.size === 0 &&
+        state.confirmingRejectKeys.size === 0
+      ) {
+        const pen = getPenInfo();
+        const ov = state.overview;
+        const pendingRaw = Array.isArray(ov.pending_approvals) ? ov.pending_approvals : [];
+        const pendingServers = pendingRaw.map(normalizePendingApproval).filter((item) => item.isServer);
+        const machines = (Array.isArray(ov.machines) ? ov.machines : []).map((m) => normalizeMachine(m, pen.zone));
+        const sites = (Array.isArray(ov.sites) ? ov.sites : []).map((s) => normalizeSite(s, pen.zone));
+        renderHome(machines, sites);
+        renderServers(pendingServers, machines);
+      }
+    } catch (err) {
+      if (reqSeq !== state.myServersReqSeq) return;
+      state.myServersLoaded = true;
+      if (err.status === 401) return;
+      if (!soft || state.activeView === "my-servers") {
+        state.myServersError = err.message || "Could not load your servers.";
+      }
+      renderMyServers();
+    }
+  }
+
   // --- Server Detail View ---
+
+  function getActiveMachinePens() {
+    const m = state.activeMachine;
+    const ov = state.machineOverview;
+    if (ov && Array.isArray(ov.pens) && ov.pens.length > 0) {
+      return ov.pens;
+    }
+    if (m && Array.isArray(m.pens) && m.pens.length > 0) {
+      return m.pens;
+    }
+    if (m && m.primaryZone) {
+      return [
+        {
+          zone: m.primaryZone,
+          short_name: shortPenLabel(m.primaryZone),
+          primary: true,
+          node_pubkey_hex: m.nodePubKeyHex || "",
+          verified_in_pen: true,
+          can_share: true,
+        },
+      ];
+    }
+    return [];
+  }
+
+  function getShareablePensForActiveMachine() {
+    const m = state.activeMachine;
+    const primaryZone = String((m && m.primaryZone) || state.activeZone || "").trim().toLowerCase();
+    const rawPens = getActiveMachinePens();
+    const shareable = [];
+    const seen = new Set();
+    rawPens.forEach((p) => {
+      const z = String((p && p.zone) || "").trim().toLowerCase().replace(/\.$/, "");
+      if (!z || seen.has(z)) return;
+      const verified = p.verified_in_pen === undefined ? z === primaryZone : Boolean(p.verified_in_pen);
+      const canShare = p.can_share === undefined ? verified : Boolean(p.can_share);
+      if (!verified || !canShare) return;
+      seen.add(z);
+      shareable.push({
+        zone: z,
+        short_name: p.short_name || shortPenLabel(z),
+        primary: Boolean(p.primary || z === primaryZone),
+        node_pubkey_hex: String(p.node_pubkey_hex || "").trim().toLowerCase(),
+      });
+    });
+    if (!shareable.length && primaryZone) {
+      shareable.push({
+        zone: primaryZone,
+        short_name: shortPenLabel(primaryZone),
+        primary: true,
+        node_pubkey_hex: String((m && m.nodePubKeyHex) || "").trim().toLowerCase(),
+      });
+    }
+    return shareable;
+  }
+
+  function populateSharePenSelect(selectEl, fieldWrapEl) {
+    if (!selectEl) return;
+    const m = state.activeMachine;
+    const pens = getShareablePensForActiveMachine();
+    const preferredZone = String((m && (m.defaultTargetZone || m.primaryZone)) || state.activeZone || "")
+      .trim()
+      .toLowerCase();
+    const primaryZone = String((m && m.primaryZone) || state.activeZone || "").trim().toLowerCase();
+
+    let chosenZone = "";
+    if (pens.some((p) => p.zone === preferredZone)) {
+      chosenZone = preferredZone;
+    } else if (pens.some((p) => p.zone === primaryZone)) {
+      chosenZone = primaryZone;
+    } else if (pens.length > 0) {
+      chosenZone = pens[0].zone;
+    }
+
+    selectEl.replaceChildren();
+    pens.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.zone;
+      opt.textContent = p.primary && pens.length > 1
+        ? (p.short_name || p.zone) + " (primary)"
+        : (p.short_name || p.zone);
+      opt.selected = p.zone === chosenZone;
+      selectEl.appendChild(opt);
+    });
+    selectEl.value = chosenZone;
+    if (fieldWrapEl) {
+      fieldWrapEl.hidden = pens.length <= 1;
+    }
+  }
+
+  function getSelectedSharePen(selectEl) {
+    const pens = getShareablePensForActiveMachine();
+    const val = String((selectEl && selectEl.value) || "").trim().toLowerCase();
+    const match = pens.find((p) => p.zone === val);
+    if (match) return match;
+    if (pens.length > 0) return pens[0];
+    const m = state.activeMachine;
+    const fallbackZone = String((m && m.primaryZone) || state.activeZone || "").trim().toLowerCase();
+    return {
+      zone: fallbackZone,
+      short_name: shortPenLabel(fallbackZone),
+      primary: true,
+      node_pubkey_hex: String((m && m.nodePubKeyHex) || "").trim().toLowerCase(),
+    };
+  }
+
+  function renderMachineDetailPens(pens) {
+    if (!els.machineDetailPens) return;
+    els.machineDetailPens.replaceChildren();
+    const list = Array.isArray(pens) ? pens : [];
+    if (!list.length) {
+      els.machineDetailPens.hidden = true;
+      return;
+    }
+    list.forEach((p) => {
+      const label = p.short_name || shortPenLabel(p.zone);
+      if (!label) return;
+      const verified = p.verified_in_pen !== false;
+      const kind = p.primary ? "gold" : (verified ? "green" : "muted");
+      const badge = makeBadge(kind, p.primary ? label + " · primary" : label, false);
+      if (!verified) {
+        badge.title = "Not joined or verified on this computer";
+      }
+      els.machineDetailPens.appendChild(badge);
+    });
+    els.machineDetailPens.hidden = els.machineDetailPens.children.length === 0;
+  }
 
   async function openMachineDetail(machine) {
     if (!machine || machine.sharesOnly || !machine.consoleFQDN) return;
+    const primaryZone = String(machine.primaryZone || state.activeZone || "").trim().toLowerCase();
+    const defaultTargetZone = String(machine.defaultTargetZone || state.activeZone || primaryZone || "").trim().toLowerCase();
     state.machineReturnView = state.activeView || "home";
-    state.activeMachine = Object.assign({}, machine);
+    state.activeMachine = Object.assign({}, machine, {
+      primaryZone: primaryZone,
+      defaultTargetZone: defaultTargetZone,
+      shortName: machine.shortName || shortNameFromFQDN(machine.consoleFQDN, primaryZone),
+    });
     state.machineOverview = null;
+    state.machineAppsFilter = "known";
     state.editingInlineKey = "";
     state.confirmingRejectKeys.clear();
     clearArmedButtons();
     stopPolling();
 
     els.machineBackBtn.textContent =
-      state.machineReturnView === "servers" ? "← Back to Servers" : "← Back to Home";
+      state.machineReturnView === "my-servers"
+        ? "← Back to My Servers"
+        : state.machineReturnView === "servers"
+          ? "← Back to Servers"
+          : "← Back to Home";
     els.machineDetailName.textContent = machine.displayName || machine.hostname || "Server";
     els.machineDetailStatus.replaceChildren(
       makeBadge(machine.online ? "green" : "muted", machine.online ? "Online" : "Offline", true)
     );
     els.machineDetailMeta.textContent = machine.hostname || "";
+    renderMachineDetailPens(state.activeMachine.pens || []);
     els.machineRenameForm.hidden = true;
-    els.machineRenameBtn.hidden = !machine.shortName || !machine.canManage;
+    els.machineRenameBtn.hidden = !state.activeMachine.shortName || !state.activeMachine.canManage;
     els.machineDetailError.hidden = true;
+    syncMachineAppsFilterPills(0, 0);
     els.machineSharesList.replaceChildren(el("div", "empty-state", "Loading shared folders and apps…"));
     els.machineAppsList.replaceChildren(el("div", "empty-state", "Checking running apps…"));
 
@@ -2622,41 +3135,47 @@
   function closeMachineDetail() {
     state.activeMachine = null;
     state.machineOverview = null;
+    state.machineAppsFilter = "known";
     state.editingInlineKey = "";
     clearArmedButtons();
     els.machineDetailView.hidden = true;
     els.penWorkspace.hidden = false;
     setActiveView(state.machineReturnView || state.activeView || "home");
     refreshCurrentPen(true);
+    loadMyServers(true);
   }
 
   async function loadMachineOverview() {
     const m = state.activeMachine;
-    if (!m || !m.consoleFQDN) return;
-    const reqZone = state.activeZone;
+    if (!m || !m.consoleFQDN || !m.primaryZone) return;
+    const reqPrimaryZone = m.primaryZone;
     const reqFQDN = m.consoleFQDN;
     const reqSeq = ++state.machineReqSeq;
     els.machineRefreshBtn.disabled = true;
     els.machineDetailError.hidden = true;
     try {
-      const ov = await apiPost(penAPI("/machine/overview"), {
+      const ov = await apiPost("/api/servers/overview", {
+        primary_zone: reqPrimaryZone,
         console_fqdn: reqFQDN,
-        all: Boolean(els.machineShowBg.checked),
+        all: true,
       });
       if (
-        reqZone !== state.activeZone ||
         !state.activeMachine ||
+        state.activeMachine.primaryZone !== reqPrimaryZone ||
         state.activeMachine.consoleFQDN !== reqFQDN ||
         reqSeq !== state.machineReqSeq
       ) {
         return;
       }
       state.machineOverview = ov;
+      if (Array.isArray(ov && ov.pens) && ov.pens.length > 0) {
+        state.activeMachine.pens = ov.pens;
+      }
       renderMachineDetail(ov);
     } catch (err) {
       if (
-        reqZone !== state.activeZone ||
         !state.activeMachine ||
+        state.activeMachine.primaryZone !== reqPrimaryZone ||
         state.activeMachine.consoleFQDN !== reqFQDN ||
         reqSeq !== state.machineReqSeq
       ) {
@@ -2675,6 +3194,24 @@
     }
   }
 
+  function getLocalPenZones() {
+    const set = new Set();
+    if (Array.isArray(state.pens)) {
+      state.pens.forEach((p) => {
+        const z = String((p && p.zone) || "").trim().toLowerCase().replace(/\.$/, "");
+        if (z) set.add(z);
+      });
+    }
+    return set;
+  }
+
+  function isTrustedShareZone(zone, primaryZoneLower, localPenZones, penByZone) {
+    if (!zone || !localPenZones.has(zone)) return false;
+    if (zone === primaryZoneLower) return true;
+    const info = penByZone.get(zone);
+    return Boolean(info && info.verified_in_pen === true);
+  }
+
   function renderMachineDetail(ov) {
     const m = state.activeMachine;
     if (!m) return;
@@ -2686,16 +3223,29 @@
     if (ov.platform) metaBits.push(formatPlatform(ov.platform));
     els.machineDetailMeta.textContent = metaBits.join(" · ");
 
-    // Filter out the server's own console route AND any shares belonging to other pens.
-    const activeZoneLower = String(state.activeZone || "").trim().toLowerCase();
-    const consoleFQDNLower = String(ov.console_fqdn || m.consoleFQDN || "").toLowerCase();
+    const pensList = getActiveMachinePens();
+    renderMachineDetailPens(pensList);
+
+    const localPenZones = getLocalPenZones();
+    const penByZone = new Map();
+    const consoleFQDNs = new Set();
+    const primaryZoneLower = String(m.primaryZone || state.activeZone || "").trim().toLowerCase().replace(/\.$/, "");
+    const topConsole = String(ov.console_fqdn || m.consoleFQDN || "").trim().toLowerCase().replace(/\.$/, "");
+    if (topConsole) consoleFQDNs.add(topConsole);
+    pensList.forEach((p) => {
+      const pz = String((p && p.zone) || "").trim().toLowerCase().replace(/\.$/, "");
+      if (pz) penByZone.set(pz, p);
+      const cf = String((p && p.console_fqdn) || "").trim().toLowerCase().replace(/\.$/, "");
+      if (cf) consoleFQDNs.add(cf);
+    });
+
+    // Show ALL active non-console shares across connected pens.
     const rawShares = Array.isArray(ov.shares) ? ov.shares : [];
     const shares = rawShares.filter((sh) => {
-      const fqdn = String(sh.fqdn || "").toLowerCase();
-      const shZone = String(sh.zone || "").trim().toLowerCase();
-      if (!fqdn || fqdn === consoleFQDNLower) return false;
-      if (shZone && shZone !== activeZoneLower) return false;
-      return Boolean(safePenSiteURL(fqdn, state.activeZone));
+      const fqdn = String(sh.fqdn || "").trim().toLowerCase().replace(/\.$/, "");
+      if (!fqdn || consoleFQDNs.has(fqdn)) return false;
+      const shZone = String(sh.zone || primaryZoneLower).trim().toLowerCase().replace(/\.$/, "");
+      return Boolean(safePenSiteURL(fqdn, shZone));
     });
 
     els.machineSharesList.replaceChildren();
@@ -2712,7 +3262,14 @@
         const left = el("div", "row-left");
         const titleLine = el("div", "row-title-line");
 
-        const shareURL = safePenSiteURL(sh.fqdn, state.activeZone) || "";
+        const shZone = String(sh.zone || primaryZoneLower).trim().toLowerCase().replace(/\.$/, "");
+        const trustedZone = isTrustedShareZone(shZone, primaryZoneLower, localPenZones, penByZone) ? shZone : "";
+        const penInfo = penByZone.get(shZone) || null;
+        const penShort = (penInfo && penInfo.short_name) || sh.pen_short || shortPenLabel(shZone);
+        const penNodePubHex = String((penInfo && penInfo.node_pubkey_hex) || "").trim().toLowerCase();
+        const isPrimaryShare = Boolean(trustedZone) && shZone === primaryZoneLower;
+
+        const shareURL = safePenSiteURL(sh.fqdn, trustedZone) || "";
         const title = sh.note && sh.private ? sh.note : (sh.name || sh.fqdn);
         const titleLink = makeSafeHttpsLink("row-title-link", title, shareURL);
         if (titleLink) titleLine.appendChild(titleLink);
@@ -2722,6 +3279,9 @@
           titleLine.appendChild(makeBadge("gold", "Folder", false));
         } else {
           titleLine.appendChild(makeBadge("muted", "App", false));
+        }
+        if (penShort) {
+          titleLine.appendChild(makeBadge(isPrimaryShare ? "gold" : "muted", penShort, false));
         }
         left.appendChild(titleLine);
 
@@ -2741,28 +3301,48 @@
           right.appendChild(copyBtn);
         }
 
+        const canStopCrossPen =
+          Boolean(trustedZone) &&
+          (isPrimaryShare ||
+            (penInfo && penInfo.verified_in_pen === true && penInfo.can_share !== false && Boolean(penNodePubHex)));
         const stopBtn = el("button", "btn btn-danger btn-sm", "Stop sharing");
         stopBtn.type = "button";
-        stopBtn.addEventListener("click", async () => {
-          if (!pressTwice("stop-share:" + sh.fqdn, stopBtn, "Click again to stop")) {
-            return;
-          }
+        if (!canStopCrossPen) {
           stopBtn.disabled = true;
-          stopBtn.textContent = "Stopping…";
-          try {
-            await apiPost(penAPI("/machine/stop-share"), {
-              console_fqdn: m.consoleFQDN,
-              pen: state.activeZone,
-              fqdn: sh.fqdn,
-            });
-            showToast("Stopped sharing " + (sh.name || sh.fqdn) + ".");
-            await loadMachineOverview();
-          } catch (err) {
-            showToast("Could not stop share: " + err.message, { isError: true });
-            stopBtn.disabled = false;
-            stopBtn.textContent = "Stop sharing";
-          }
-        });
+          stopBtn.title = "Join and verify this server in " + (penShort || shZone) + " on a signing device to stop this share.";
+        } else {
+          stopBtn.addEventListener("click", async () => {
+            if (!pressTwice("stop-share:" + shZone + ":" + sh.fqdn, stopBtn, "Click again to stop")) {
+              return;
+            }
+            stopBtn.disabled = true;
+            stopBtn.textContent = "Stopping…";
+            try {
+              const res = await apiPost("/api/servers/stop-share", {
+                primary_zone: m.primaryZone,
+                console_fqdn: m.consoleFQDN,
+                target_zone: shZone,
+                target_node_pubkey_hex: penNodePubHex,
+                fqdn: sh.fqdn,
+                name: sh.name || "",
+              });
+              if (res && res.warning) {
+                showToast("Stopped sharing " + (sh.name || sh.fqdn) + ". " + res.warning, {
+                  isError: true,
+                  durationMs: 9000,
+                });
+              } else {
+                showToast("Stopped sharing " + (sh.name || sh.fqdn) + ".");
+              }
+              await loadMachineOverview();
+              loadMyServers(true);
+            } catch (err) {
+              showToast("Could not stop share: " + err.message, { isError: true });
+              stopBtn.disabled = false;
+              stopBtn.textContent = "Stop sharing";
+            }
+          });
+        }
         right.appendChild(stopBtn);
 
         main.appendChild(left);
@@ -2773,13 +3353,42 @@
     }
 
     // Running apps on this server
-    const allServers = Array.isArray(ov.servers) ? ov.servers : [];
-    const visibleServers = els.machineShowBg.checked
-      ? allServers
-      : allServers.filter((s) => !s.system_noise);
+    renderMachineApps(ov);
+  }
+
+  function syncMachineAppsFilterPills(knownCount, allCount) {
+    const showAll = state.machineAppsFilter === "all";
+    els.machineFilterKnown.textContent = "Known apps (" + knownCount + ")";
+    els.machineFilterAll.textContent = "All ports (" + allCount + ")";
+    els.machineFilterKnown.classList.toggle("active", !showAll);
+    els.machineFilterKnown.setAttribute("aria-selected", String(!showAll));
+    els.machineFilterKnown.setAttribute("aria-pressed", String(!showAll));
+    els.machineFilterAll.classList.toggle("active", showAll);
+    els.machineFilterAll.setAttribute("aria-selected", String(showAll));
+    els.machineFilterAll.setAttribute("aria-pressed", String(showAll));
+  }
+
+  function renderMachineApps(ov) {
+    const m = state.activeMachine;
+    const primaryZoneLower = String((m && m.primaryZone) || state.activeZone || "").trim().toLowerCase().replace(/\.$/, "");
+    const pensList = getActiveMachinePens();
+    const localPenZones = getLocalPenZones();
+    const penByZone = new Map();
+    pensList.forEach((p) => {
+      const pz = String((p && p.zone) || "").trim().toLowerCase().replace(/\.$/, "");
+      if (pz) penByZone.set(pz, p);
+    });
+    const multiPen = pensList.length > 1;
+    const allServers = Array.isArray(ov && ov.servers) ? ov.servers : [];
+    const knownServers = allServers.filter((s) => Boolean(s && s.known_app));
+    const showAll = state.machineAppsFilter === "all";
+
+    syncMachineAppsFilterPills(knownServers.length, allServers.length);
+
+    const visibleServers = showAll ? allServers : knownServers;
 
     els.machineAppsList.replaceChildren();
-    if (!visibleServers.length) {
+    if (!allServers.length) {
       els.machineAppsList.appendChild(
         el(
           "div",
@@ -2787,6 +3396,27 @@
           "No running apps detected right now. Start an app on this server and click Refresh, or share a folder above."
         )
       );
+      return;
+    }
+    if (!showAll && !knownServers.length) {
+      const empty = el("div", "empty-state");
+      empty.appendChild(
+        el(
+          "span",
+          "",
+          "No recognized web apps detected. Switch to All ports (" +
+            allServers.length +
+            ") to view other listening ports, or use Share a port or app to enter a port directly."
+        )
+      );
+      const switchBtn = el("button", "btn btn-secondary btn-sm", "View All ports (" + allServers.length + ")");
+      switchBtn.type = "button";
+      switchBtn.addEventListener("click", () => {
+        state.machineAppsFilter = "all";
+        renderMachineApps(ov);
+      });
+      empty.appendChild(switchBtn);
+      els.machineAppsList.appendChild(empty);
       return;
     }
 
@@ -2809,6 +3439,9 @@
       } else {
         titleLine.appendChild(makeBadge("muted", "Local app", true));
       }
+      if (srv.system_noise) {
+        titleLine.appendChild(makeBadge("muted", "Background service", false));
+      }
       left.appendChild(titleLine);
 
       if (srv.process || (srv.blocked && srv.blocked_reason)) {
@@ -2821,12 +3454,14 @@
       const right = el("div", "row-right");
       if (Array.isArray(srv.shared_as) && srv.shared_as.length) {
         srv.shared_as.forEach((ref) => {
-          const refZone = String(ref.zone || "").trim().toLowerCase();
-          if (refZone && refZone !== activeZoneLower) return;
-          const refFQDN = ref.fqdn || (ref.name && state.activeZone ? ref.name + "." + state.activeZone : "");
-          const safeRefURL = safePenSiteURL(refFQDN, state.activeZone);
+          const refZone = String(ref.zone || primaryZoneLower).trim().toLowerCase().replace(/\.$/, "");
+          const trustedRefZone = isTrustedShareZone(refZone, primaryZoneLower, localPenZones, penByZone) ? refZone : "";
+          const refFQDN = ref.fqdn || (ref.name && trustedRefZone ? ref.name + "." + trustedRefZone : "");
+          const safeRefURL = safePenSiteURL(refFQDN, trustedRefZone);
           if (!safeRefURL) return;
-          const a = makeSafeHttpsLink("btn btn-secondary btn-sm", (ref.name || "Open") + " ↗", safeRefURL);
+          const refLabel =
+            (ref.name || "Open") + (multiPen && refZone ? " (" + shortPenLabel(refZone) + ")" : "") + " ↗";
+          const a = makeSafeHttpsLink("btn btn-secondary btn-sm", refLabel, safeRefURL);
           if (a) right.appendChild(a);
         });
       }
@@ -2878,6 +3513,7 @@
     state.folderShareInFlight = busy;
     setShareStatusBusy(els.folderShareStatus, els.folderShareStatusText, busy);
     els.folderPathInput.disabled = busy;
+    if (els.shareFolderPen) els.shareFolderPen.disabled = busy;
     els.folderSiteName.disabled = busy;
     els.folderSiteNote.disabled = busy;
     els.folderGoBtn.disabled = busy;
@@ -2899,10 +3535,11 @@
   }
 
   function updateFolderPreview() {
-    const pen = getPenInfo();
+    const targetPen = getSelectedSharePen(els.shareFolderPen);
+    const zone = targetPen.zone || getPenInfo().zone;
     const clean = els.folderSiteName.value.trim().toLowerCase();
-    els.folderUrlPreview.textContent = pen.zone
-      ? "Will be available at https://" + (clean || "<name>") + "." + pen.zone
+    els.folderUrlPreview.textContent = zone
+      ? "Will be available at https://" + (clean || "<name>") + "." + zone
       : "Letters, numbers, and dashes.";
   }
 
@@ -2932,6 +3569,7 @@
     els.folderSiteNote.value = "";
     els.folderBrowseError.hidden = true;
     els.folderShareError.hidden = true;
+    populateSharePenSelect(els.shareFolderPen, els.shareFolderPenField);
     setFolderModalBusy(false);
     els.folderSubmitBtn.disabled = true;
     els.folderModal.hidden = false;
@@ -2946,17 +3584,20 @@
 
   async function browseMachineFolder(reqPath) {
     if (!state.activeMachine) return;
+    const reqPrimaryZone = state.activeMachine.primaryZone;
     const reqFQDN = state.activeMachine.consoleFQDN;
     const reqSeq = ++state.folderReqSeq;
     els.folderBrowseError.hidden = true;
     els.folderStatusText.textContent = "Loading folders…";
     try {
-      const data = await apiPost(penAPI("/machine/folders"), {
+      const data = await apiPost("/api/servers/folders", {
+        primary_zone: reqPrimaryZone,
         console_fqdn: reqFQDN,
         path: reqPath || "",
       });
       if (
         !state.activeMachine ||
+        state.activeMachine.primaryZone !== reqPrimaryZone ||
         state.activeMachine.consoleFQDN !== reqFQDN ||
         reqSeq !== state.folderReqSeq
       ) {
@@ -3018,6 +3659,7 @@
     state.portShareInFlight = busy;
     setShareStatusBusy(els.portShareStatus, els.portShareStatusText, busy);
     els.portTargetInput.disabled = busy;
+    if (els.sharePortPen) els.sharePortPen.disabled = busy;
     els.portSiteName.disabled = busy;
     els.portSiteNote.disabled = busy;
     els.portCancelBtn.disabled = busy;
@@ -3027,10 +3669,11 @@
   }
 
   function updatePortPreview() {
-    const pen = getPenInfo();
+    const targetPen = getSelectedSharePen(els.sharePortPen);
+    const zone = targetPen.zone || getPenInfo().zone;
     const clean = els.portSiteName.value.trim().toLowerCase();
-    els.portUrlPreview.textContent = pen.zone
-      ? "Will be available at https://" + (clean || "<name>") + "." + pen.zone
+    els.portUrlPreview.textContent = zone
+      ? "Will be available at https://" + (clean || "<name>") + "." + zone
       : "Letters, numbers, and dashes.";
   }
 
@@ -3042,6 +3685,7 @@
     els.portSiteName.value = p.name || "";
     els.portSiteNote.value = p.note || "";
     els.portShareError.hidden = true;
+    populateSharePenSelect(els.sharePortPen, els.sharePortPenField);
     setPortModalBusy(false);
     updatePortPreview();
     els.portModal.hidden = false;
@@ -3092,7 +3736,7 @@
 
     const waitingForEnrollment =
       (state.activeView === "servers" && Boolean(state.connectCode)) ||
-      (state.activeView === "devices" && Boolean(state.addDeviceLink));
+      (state.activeView === "devices" && Boolean(state.addDeviceLink || state.addDeviceToken || state.addDeviceCLI));
     const interval = waitingForEnrollment ? CONNECT_POLL_MS : HOME_POLL_MS;
     state.pollTimer = setInterval(async () => {
       if (shouldPausePoll()) return;
@@ -3108,11 +3752,18 @@
   }
 
   async function selectPen(zone) {
-    if (!zone || (zone === state.activeZone && els.machineDetailView.hidden && state.overview)) {
+    if (!zone) return;
+    if (zone === state.activeZone && els.machineDetailView.hidden && state.overview) {
+      if (state.activeView === "my-servers") {
+        setActiveView("home");
+      }
       return;
     }
     stopPolling();
     state.activeZone = zone;
+    if (state.activeView === "my-servers") {
+      state.activeView = "home";
+    }
     state.overview = null;
     state.activeMachine = null;
     state.machineOverview = null;
@@ -3127,6 +3778,7 @@
       showPenLoading(summary.short_name || shortPenLabel(zone));
     }
     await refreshCurrentPen(false);
+    setActiveView(state.activeView);
     schedulePoll();
   }
 
@@ -3227,14 +3879,19 @@
 
       const me = getMeInfo();
       const canSign = canPerformPenLockSigning();
-      els.nonSignerBanner.hidden = !(me.isAdmin && !canSign);
+      const showPenBanners = state.activeView !== "my-servers";
+      els.nonSignerBanner.hidden = !(showPenBanners && me.isAdmin && !canSign);
       els.navMembers.hidden = !me.isAdmin;
       els.navActivity.hidden = !me.isAdmin;
       if ((state.activeView === "members" || state.activeView === "activity") && !me.isAdmin) {
         setActiveView("home");
       }
 
-      renderBillingBanner();
+      if (showPenBanners) {
+        renderBillingBanner();
+      } else {
+        els.billingBanner.hidden = true;
+      }
       renderHome(machines, sites);
       renderServers(pendingServers, machines);
       renderDevices(pendingDevices);
@@ -3307,7 +3964,7 @@
         renderPenLockHeaderPill();
       }
       renderPenSwitcher();
-      await refreshCurrentPen(soft);
+      await Promise.all([refreshCurrentPen(soft), loadMyServers(soft)]);
       schedulePoll();
     } catch (err) {
       els.penLoading.hidden = true;
@@ -3339,11 +3996,22 @@
     }
   });
 
+  const wiredNavItems = new Set();
   els.sidebarNav.querySelectorAll(".nav-item").forEach((btn) => {
+    wiredNavItems.add(btn);
     btn.addEventListener("click", () => setActiveView(btn.dataset.view));
   });
+  if (els.navMyServers && !wiredNavItems.has(els.navMyServers)) {
+    els.navMyServers.addEventListener("click", () => setActiveView("my-servers"));
+  }
 
   // Inline Connect a server events (Servers view)
+  els.connectServerToggle.addEventListener("click", () => {
+    const serverCount = getCurrentMachineCount();
+    const isCurrentlyExpanded = isConnectPanelExpanded(serverCount);
+    state.connectPanelExpanded = !isCurrentlyExpanded;
+    syncConnectPanelExpanded(serverCount);
+  });
   els.connectOsUnix.addEventListener("click", () => {
     state.connectOS = "unix";
     renderConnectOSContent();
@@ -3377,7 +4045,11 @@
       }
       state.connectCode = token;
       state.connectBaselinePendingKeys = snapshotPendingKeys();
+      if (state.connectPanelExpanded === false) {
+        state.connectPanelExpanded = null;
+      }
       renderConnectCommand();
+      syncConnectPanelExpanded(getCurrentMachineCount());
       els.connectCodeExpiry.textContent = formatExpiresIn(res.expires_at);
       els.connectGenCodeBtn.textContent = "Generate a new command";
       schedulePoll();
@@ -3391,7 +4063,7 @@
     } finally {
       if (reqSeq === state.connectReqSeq) {
         state.connectGenInFlight = false;
-        els.connectGenCodeBtn.disabled = !canPerformPenLockSigning();
+        els.connectGenCodeBtn.disabled = !canApproveOwnPenLockDevices();
       }
     }
   });
@@ -3528,8 +4200,15 @@
   // Server detail view events
   els.machineBackBtn.addEventListener("click", closeMachineDetail);
   els.machineRefreshBtn.addEventListener("click", loadMachineOverview);
-  els.machineShowBg.addEventListener("change", () => {
-    loadMachineOverview();
+  els.machineFilterKnown.addEventListener("click", () => {
+    state.machineAppsFilter = "known";
+    if (state.machineOverview) renderMachineApps(state.machineOverview);
+    else syncMachineAppsFilterPills(0, 0);
+  });
+  els.machineFilterAll.addEventListener("click", () => {
+    state.machineAppsFilter = "all";
+    if (state.machineOverview) renderMachineApps(state.machineOverview);
+    else syncMachineAppsFilterPills(0, 0);
   });
   els.machineShareFolderBtn.addEventListener("click", openFolderModal);
   els.machineSharePortBtn.addEventListener("click", () => openPortModal({}));
@@ -3555,7 +4234,8 @@
     els.machineRenameSave.disabled = true;
     els.machineRenameSave.textContent = "Saving…";
     try {
-      await apiPost(penAPI("/rename-site"), {
+      const renameZone = state.activeMachine.primaryZone || state.activeZone;
+      await apiPost("/api/pens/" + encodeURIComponent(renameZone) + "/rename-site", {
         short_name: state.activeMachine.shortName,
         note: newName,
       });
@@ -3563,6 +4243,7 @@
       els.machineDetailName.textContent = newName;
       els.machineRenameForm.hidden = true;
       showToast("Renamed server to " + newName + ".");
+      loadMyServers(true);
     } catch (err) {
       showToast("Could not rename server: " + err.message, { isError: true });
     } finally {
@@ -3599,12 +4280,12 @@
 
   async function executeMachineShare(payload, kind, nameForFallback, onSuccess, onError) {
     try {
-      const res = await apiPost(penAPI("/machine/share"), payload);
+      const res = await apiPost("/api/servers/share", payload);
       closeDangerConfirmModal();
       if (onSuccess) onSuccess();
-      const pen = getPenInfo();
-      const candidateFQDN = (res && res.fqdn) || (nameForFallback ? nameForFallback + "." + pen.zone : "");
-      const safeURL = safePenSiteURL(candidateFQDN, state.activeZone);
+      const targetZone = payload.target_zone || payload.primary_zone || getPenInfo().zone;
+      const candidateFQDN = (res && res.fqdn) || (nameForFallback && targetZone ? nameForFallback + "." + targetZone : "");
+      const safeURL = safePenSiteURL(candidateFQDN, targetZone);
       const label = kind === "folder" ? "Folder" : "App";
       if (res && res.attest_warning) {
         showToast(label + " shared, but needs site approval: " + res.attest_warning, {
@@ -3621,6 +4302,7 @@
         showToast(label + " is now shared!");
       }
       await loadMachineOverview();
+      loadMyServers(true);
     } catch (err) {
       if (
         err.status === 409 &&
@@ -3693,6 +4375,9 @@
       updateFolderPreview();
     }
   });
+  if (els.shareFolderPen) {
+    els.shareFolderPen.addEventListener("change", updateFolderPreview);
+  }
   els.folderSiteName.addEventListener("input", () => {
     state.folderNameDirty = els.folderSiteName.value.trim() !== "";
     updateFolderPreview();
@@ -3713,13 +4398,18 @@
       els.folderShareError.hidden = false;
       return;
     }
+    const targetPen = getSelectedSharePen(els.shareFolderPen);
     els.folderShareError.hidden = true;
     setFolderModalBusy(true);
     await executeMachineShare(
       {
+        primary_zone: state.activeMachine.primaryZone,
         console_fqdn: state.activeMachine.consoleFQDN,
-        name: name,
+        target_zone: targetPen.zone,
+        target_node_pubkey_hex: targetPen.node_pubkey_hex || "",
+        kind: "folder",
         target_type: "folder",
+        name: name,
         target: target,
         note: note,
         private: false,
@@ -3741,6 +4431,9 @@
   // Port share modal events
   els.portModalClose.addEventListener("click", closePortModal);
   els.portCancelBtn.addEventListener("click", closePortModal);
+  if (els.sharePortPen) {
+    els.sharePortPen.addEventListener("change", updatePortPreview);
+  }
   els.portSiteName.addEventListener("input", () => {
     state.portNameDirty = els.portSiteName.value.trim() !== "";
     updatePortPreview();
@@ -3756,13 +4449,18 @@
       els.portShareError.hidden = false;
       return;
     }
+    const targetPen = getSelectedSharePen(els.sharePortPen);
     els.portShareError.hidden = true;
     setPortModalBusy(true);
     await executeMachineShare(
       {
+        primary_zone: state.activeMachine.primaryZone,
         console_fqdn: state.activeMachine.consoleFQDN,
-        name: name,
+        target_zone: targetPen.zone,
+        target_node_pubkey_hex: targetPen.node_pubkey_hex || "",
+        kind: "port",
         target_type: "port",
+        name: name,
         target: target,
         note: note,
         private: false,

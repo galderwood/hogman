@@ -119,11 +119,14 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
 
     let snap = null;
     let routes = {};
+    let adminRoute = null;
     let nextEntries = [];
     if (lastSnapshot) {
       snap = sanitizeNativeSnapshot(lastSnapshot);
       state.osProxyConflict = snap.osProxyConflict;
       state.osProxyKind = snap.osProxyKind;
+      state.adminHost = snap.adminHost;
+      state.adminPort = snap.adminPort;
       if (
         snap.osProxyConflict !== prefs.lastKnownOSProxyConflict ||
         snap.osProxyKind !== prefs.lastKnownOSProxyKind
@@ -137,11 +140,17 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       const computed = computeEffectiveRoutes(snap.pens, prefs);
       nextEntries = computed.entries;
       routes = prefs.paused ? {} : computed.routes;
+      if (!prefs.paused && snap.adminHost && snap.adminPort > 0) {
+        adminRoute = { host: snap.adminHost, port: snap.adminPort };
+      }
     } else {
       state.osProxyConflict = prefs.lastKnownOSProxyConflict;
       state.osProxyKind = prefs.lastKnownOSProxyKind;
+      state.adminHost = "";
+      state.adminPort = 0;
       nextEntries = [];
       routes = {};
+      adminRoute = null;
     }
 
     // Inspect levelOfControl before writing chrome.proxy.settings so we never
@@ -183,7 +192,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     // paused, or all pens disabled in this profile): buildPACScript({}) routes
     // pens.hogman.network and *.pens.hogman.network to 127.0.0.1:1 while keeping
     // ordinary browsing DIRECT.
-    const pacData = buildPACScript(routes);
+    const pacData = buildPACScript(routes, adminRoute);
     await chromeApi.proxy.settings.set({
       value: {
         mode: "pac_script",
@@ -246,6 +255,8 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
         nativePort = null;
         lastSnapshot = null;
         state.connected = false;
+        state.adminHost = "";
+        state.adminPort = 0;
         state.nativeError = errMsg;
         // If the native host was uninstalled/missing, clear any persisted OS proxy
         // conflict flag so Chrome does not stay stepped aside forever, and stop
@@ -274,6 +285,8 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       nativePort = null;
       lastSnapshot = null;
       state.connected = false;
+      state.adminHost = "";
+      state.adminPort = 0;
       state.nativeError = errMsg;
       hostMissing = HOST_MISSING_RE.test(errMsg);
       applyProxyConfig().finally(() => settleRefreshWaiters(seq));

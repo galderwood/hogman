@@ -47,6 +47,7 @@ type Backend interface {
 	ConnectPen(ctx context.Context, req hostd.ConnectRequest) (*hostd.PenSummary, error)
 	AddShare(ctx context.Context, zone string, spec hostd.ShareSpec) (*hostd.ShareAddResult, error)
 	StopShare(ctx context.Context, zone, fqdn string) error
+	ArmCrossPenHostProof(ctx context.Context, targetZone, nonceHex string) (string, error)
 }
 
 // Compile-time check that *hostd.Daemon implements Backend verbatim.
@@ -223,6 +224,19 @@ type shareStopResponse struct {
 
 type penConnectRequest struct {
 	Code string `json:"code"`
+}
+
+type penHostProofRequest struct {
+	Zone  string `json:"zone"`
+	Nonce string `json:"nonce"`
+}
+
+type penHostProofResponse struct {
+	OK                   bool   `json:"ok"`
+	PrimaryZone          string `json:"primary_zone"`
+	PrimaryNodePubKeyHex string `json:"primary_node_pubkey_hex"`
+	TargetZone           string `json:"target_zone"`
+	TargetNodePubKeyHex  string `json:"target_node_pubkey_hex"`
 }
 
 type errorResponse struct {
@@ -489,6 +503,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/shares", s.requireAPI(true, s.handleShareCreate))
 	mux.HandleFunc("POST /api/shares/stop", s.requireAPI(true, s.handleShareStop))
 	mux.HandleFunc("POST /api/pens/connect", s.requireAPI(true, s.handlePenConnect))
+	mux.HandleFunc("POST /api/pens/host-proof", s.requireAPI(true, s.handlePenHostProof))
 	mux.Handle("GET /", staticFiles)
 	return mux
 }
@@ -1493,6 +1508,67 @@ func (s *Server) handlePenConnect(w http.ResponseWriter, r *http.Request) {
 		ConsoleSiteSAS: summary.ConsoleSiteSAS,
 		ShareCount:     len(penShares),
 		Shares:         penShares,
+	})
+}
+
+func (s *Server) handlePenHostProof(w http.ResponseWriter, r *http.Request) {
+	var req penHostProofRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	normZone, err := link.ValidatePenQuery(strings.TrimSpace(req.Zone))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: fmt.Sprintf("invalid zone: %v", err)})
+		return
+	}
+	normZone = strings.ToLower(strings.TrimSuffix(normZone, "."))
+	normNonce := strings.ToLower(strings.TrimSpace(req.Nonce))
+	if len(normNonce) != 64 {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "valid 64-hex nonce is required"})
+		return
+	}
+	if b, derr := hex.DecodeString(normNonce); derr != nil || len(b) != 32 {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "valid 64-hex nonce is required"})
+		return
+	}
+
+	targetPubHex, err := s.opts.Backend.ArmCrossPenHostProof(r.Context(), normZone, normNonce)
+	if err != nil {
+		status := mapBackendErrorStatus(err)
+		if errors.Is(err, hostd.ErrInvalidHostProofNonce) {
+			status = http.StatusBadRequest
+		}
+		writeJSON(w, status, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+
+	st := s.opts.Backend.Status()
+	primaryZone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(st.PrimaryPen), "."))
+	primaryPubHex := ""
+	for _, p := range st.Pens {
+		pz := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(p.Zone), "."))
+		if (primaryZone != "" && pz == primaryZone) || (primaryZone == "" && p.Primary) {
+			primaryZone = pz
+			primaryPubHex = strings.ToLower(strings.TrimSpace(p.NodePubKeyHex))
+			break
+		}
+	}
+	targetPubHex = strings.ToLower(strings.TrimSpace(targetPubHex))
+	if primaryZone == "" || len(primaryPubHex) != 64 || len(targetPubHex) != 64 {
+		writeJSON(w, http.StatusServiceUnavailable, errorResponse{
+			OK:    false,
+			Error: "host proof metadata unavailable",
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, penHostProofResponse{
+		OK:                   true,
+		PrimaryZone:          primaryZone,
+		PrimaryNodePubKeyHex: primaryPubHex,
+		TargetZone:           normZone,
+		TargetNodePubKeyHex:  targetPubHex,
 	})
 }
 

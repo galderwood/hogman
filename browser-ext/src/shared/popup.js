@@ -1,4 +1,10 @@
-import { HOSTED_ZONE_RE, HOST_PERMISSION_ORIGINS, STORAGE_KEYS } from "./constants.js";
+import {
+  ADMIN_HOST_RE,
+  HOSTED_ZONE_RE,
+  HOST_PERMISSION_ORIGINS,
+  STORAGE_KEYS,
+} from "./constants.js";
+import { isValidHogmanPort } from "./pac.js";
 import { describePenDetail } from "./state.js";
 
 // createPopupController isolates popup rendering, storage toggles, and IPC
@@ -50,12 +56,72 @@ export function createPopupController(doc, api) {
     }
   }
 
+  function disableDashboardButton(reason) {
+    const dashBtn = getOptionalById("open-dashboard");
+    if (!dashBtn) return;
+    if (typeof dashBtn.removeAttribute === "function") {
+      dashBtn.removeAttribute("href");
+      dashBtn.removeAttribute("target");
+      dashBtn.removeAttribute("rel");
+    }
+    delete dashBtn.href;
+    delete dashBtn.target;
+    delete dashBtn.rel;
+    dashBtn.className = "dashboard-btn is-disabled";
+    dashBtn.setAttribute("aria-disabled", "true");
+    dashBtn.setAttribute("tabindex", "-1");
+    dashBtn.title = reason;
+  }
+
+  function renderDashboardButton(st) {
+    const dashBtn = getOptionalById("open-dashboard");
+    if (!dashBtn) return;
+    const hasValidAdmin =
+      typeof st.adminHost === "string" &&
+      ADMIN_HOST_RE.test(st.adminHost) &&
+      isValidHogmanPort(st.adminPort);
+    const canOpen =
+      !st.paused &&
+      !st.nativeError &&
+      !st.proxyError &&
+      !st.conflict &&
+      !(st.browser === "firefox" && st.missingHostPermission) &&
+      hasValidAdmin;
+    if (canOpen) {
+      const dashURL = `https://${st.adminHost}/`;
+      dashBtn.href = dashURL;
+      dashBtn.target = "_blank";
+      dashBtn.rel = "noopener noreferrer";
+      dashBtn.className = "dashboard-btn";
+      dashBtn.setAttribute("aria-disabled", "false");
+      if (typeof dashBtn.removeAttribute === "function") {
+        dashBtn.removeAttribute("tabindex");
+      }
+      dashBtn.title = `Open Hogman dashboard (${dashURL})`;
+      return;
+    }
+    let reason = "Start a pen agent to open the dashboard";
+    if (st.paused) {
+      reason = "Resume Hogman to open the dashboard";
+    } else if (st.nativeError) {
+      reason = "Hogman native host is not connected";
+    } else if (st.proxyError) {
+      reason = "Browser proxy settings could not be updated";
+    } else if (st.conflict) {
+      reason = "Resolve the proxy conflict to open the dashboard";
+    } else if (st.browser === "firefox" && st.missingHostPermission) {
+      reason = "Grant host permission to open the dashboard";
+    }
+    disableDashboardButton(reason);
+  }
+
   function renderIPCError() {
     const banner = doc.getElementById("banner");
     const empty = doc.getElementById("empty");
     banner.textContent = "Could not communicate with the Hogman extension background worker. Click Refresh.";
     banner.hidden = false;
     empty.hidden = true;
+    disableDashboardButton("Hogman extension background worker is unavailable");
   }
 
   function getOptionalById(id) {
@@ -108,6 +174,7 @@ export function createPopupController(doc, api) {
     }
 
     list.textContent = "";
+    renderDashboardButton(st);
     const entries = Array.isArray(st.entries) ? st.entries : [];
     empty.hidden = entries.length > 0 || Boolean(st.nativeError || st.proxyError);
 

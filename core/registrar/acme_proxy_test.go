@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -12,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/galderwood/hogman/core/internal/acmeutil"
 	"github.com/galderwood/hogman/core/registrar/internal/acme"
 	"github.com/galderwood/hogman/core/registrar/internal/api"
 	"github.com/galderwood/hogman/core/registrar/internal/headscale"
@@ -20,16 +24,22 @@ import (
 )
 
 type stubACMEBackend struct {
-	mu      sync.Mutex
-	txt     map[string][]string
-	setErr  error
-	delErr  error
-	eabErr  error
-	eabPair *acme.EABPair
-	eabHits int
+	mu           sync.Mutex
+	txt          map[string][]string
+	lastSetProof *acmeutil.AdminProof
+	lastDelProof *acmeutil.AdminProof
+	setErr       error
+	delErr       error
+	eabErr       error
+	eabPair      *acme.EABPair
+	eabHits      int
 }
 
 func (b *stubACMEBackend) SetTXT(_ context.Context, fqdn, value string) error {
+	return b.SetAdminTXT(context.Background(), fqdn, value, nil)
+}
+
+func (b *stubACMEBackend) SetAdminTXT(_ context.Context, fqdn, value string, proof *acmeutil.AdminProof) error {
 	if b.setErr != nil {
 		return b.setErr
 	}
@@ -39,15 +49,21 @@ func (b *stubACMEBackend) SetTXT(_ context.Context, fqdn, value string) error {
 		b.txt = map[string][]string{}
 	}
 	b.txt[fqdn] = append(b.txt[fqdn], value)
+	b.lastSetProof = proof
 	return nil
 }
 
 func (b *stubACMEBackend) DeleteTXT(_ context.Context, fqdn, value string) error {
+	return b.DeleteAdminTXT(context.Background(), fqdn, value, nil)
+}
+
+func (b *stubACMEBackend) DeleteAdminTXT(_ context.Context, fqdn, value string, proof *acmeutil.AdminProof) error {
 	if b.delErr != nil {
 		return b.delErr
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.lastDelProof = proof
 	vals := b.txt[fqdn]
 	kept := vals[:0]
 	for _, v := range vals {
@@ -398,7 +414,7 @@ func TestPersonalDeviceACMESecurityAndReservedMy(t *testing.T) {
 		assertForbidden("ServerClaim "+reserved, err)
 		_, _, err = e.svc.Claim(cli, "alice", reserved, aliceSrv.ID, nil)
 		assertForbidden("Claim "+reserved, err)
-		_, err = e.svc.ServerSetACMETXT(ctx, aliceSrv, reserved, validVal)
+		_, err = e.svc.ServerSetACMETXT(ctx, aliceSrv, reserved, validVal, nil)
 		assertForbidden("ServerSetACMETXT "+reserved, err)
 	}
 	// Non-exact labels containing "my" as substring remain allowed.
@@ -409,40 +425,40 @@ func TestPersonalDeviceACMESecurityAndReservedMy(t *testing.T) {
 	// 2. Unknown or spoofed device kinds fail closed with 403.
 	spoofUnknown := *alicePersonal
 	spoofUnknown.Kind = "gateway"
-	_, err = e.svc.ServerSetACMETXT(ctx, &spoofUnknown, "my.alice", validVal)
+	_, err = e.svc.ServerSetACMETXT(ctx, &spoofUnknown, "my.alice", validVal, nil)
 	assertForbidden("unknown kind SetTXT", err)
-	assertForbidden("unknown kind DeleteTXT", e.svc.ServerDeleteACMETXT(ctx, &spoofUnknown, "my.alice", validVal))
+	assertForbidden("unknown kind DeleteTXT", e.svc.ServerDeleteACMETXT(ctx, &spoofUnknown, "my.alice", validVal, nil))
 	_, err = e.svc.ServerMintACMEEAB(ctx, &spoofUnknown)
 	assertForbidden("unknown kind MintEAB", err)
 
 	spoofServerAsPersonal := *aliceSrv
 	spoofServerAsPersonal.Kind = "personal"
-	_, err = e.svc.ServerSetACMETXT(ctx, &spoofServerAsPersonal, "my.alice", validVal)
+	_, err = e.svc.ServerSetACMETXT(ctx, &spoofServerAsPersonal, "my.alice", validVal, nil)
 	assertForbidden("server spoofed as personal SetTXT", err)
 	_, err = e.svc.ServerMintACMEEAB(ctx, &spoofServerAsPersonal)
 	assertForbidden("server spoofed as personal MintEAB", err)
 
 	// 3. Personal device shares member's daily distinct-cert cap (MaxMemberCertsPerDay=2)
 	//    and hourly TXT cap (MaxMemberACMETXTPerHour=4) and daily EAB cap (MaxMemberEABPerDay=2).
-	if _, err := e.svc.ServerSetACMETXT(ctx, aliceSrv, "alice", validVal); err != nil {
+	if _, err := e.svc.ServerSetACMETXT(ctx, aliceSrv, "alice", validVal, nil); err != nil {
 		t.Fatalf("alice server cert #1: %v", err)
 	}
-	if _, err := e.svc.ServerSetACMETXT(ctx, alicePersonal, "my.alice", validVal); err != nil {
+	if _, err := e.svc.ServerSetACMETXT(ctx, alicePersonal, "my.alice", validVal, nil); err != nil {
 		t.Fatalf("alice personal cert #2: %v", err)
 	}
 	// 3rd distinct cert on alice's server hits the shared 2/day cap.
-	_, err = e.svc.ServerSetACMETXT(ctx, aliceSrv, "my-app", validVal)
+	_, err = e.svc.ServerSetACMETXT(ctx, aliceSrv, "my-app", validVal, nil)
 	var re *registrar.Error
 	if !errors.As(err, &re) || re.Kind != registrar.KindRateLimited {
 		t.Fatalf("3rd distinct cert across server+personal = %v, want KindRateLimited", err)
 	}
 	// Retrying my.alice still consumes hourly memberTXTLim (2 writes used so far; 2 left out of 4).
 	for i := 0; i < 2; i++ {
-		if _, err := e.svc.ServerSetACMETXT(ctx, alicePersonal, "my.alice", validVal); err != nil {
+		if _, err := e.svc.ServerSetACMETXT(ctx, alicePersonal, "my.alice", validVal, nil); err != nil {
 			t.Fatalf("personal retry #%d failed: %v", i, err)
 		}
 	}
-	_, err = e.svc.ServerSetACMETXT(ctx, alicePersonal, "my.alice", validVal)
+	_, err = e.svc.ServerSetACMETXT(ctx, alicePersonal, "my.alice", validVal, nil)
 	re = nil
 	if !errors.As(err, &re) || re.Kind != registrar.KindRateLimited {
 		t.Fatalf("5th hourly TXT across server+personal = %v, want KindRateLimited", err)
@@ -473,9 +489,9 @@ func TestPersonalDeviceACMESecurityAndReservedMy(t *testing.T) {
 			t.Fatalf("%s: got %d want 403 body=%s", tc.desc, rec.Code, rec.Body.String())
 		}
 	}
-	_, err = e.svc.ServerSetACMETXT(ctx, bobPersonal, "my.bob", validVal)
+	_, err = e.svc.ServerSetACMETXT(ctx, bobPersonal, "my.bob", validVal, nil)
 	assertForbidden("suspended direct SetTXT", err)
-	assertForbidden("suspended direct DeleteTXT", e.svc.ServerDeleteACMETXT(ctx, bobPersonal, "my.bob", validVal))
+	assertForbidden("suspended direct DeleteTXT", e.svc.ServerDeleteACMETXT(ctx, bobPersonal, "my.bob", validVal, nil))
 	_, err = e.svc.ServerMintACMEEAB(ctx, bobPersonal)
 	assertForbidden("suspended direct MintEAB", err)
 
@@ -483,9 +499,9 @@ func TestPersonalDeviceACMESecurityAndReservedMy(t *testing.T) {
 	if _, err := e.svc.Kick(ctx, cli, "bob", "bye"); err != nil {
 		t.Fatal(err)
 	}
-	_, err = e.svc.ServerSetACMETXT(ctx, bobPersonal, "my.bob", validVal)
+	_, err = e.svc.ServerSetACMETXT(ctx, bobPersonal, "my.bob", validVal, nil)
 	assertForbidden("kicked direct SetTXT", err)
-	assertForbidden("kicked direct DeleteTXT", e.svc.ServerDeleteACMETXT(ctx, bobPersonal, "my.bob", validVal))
+	assertForbidden("kicked direct DeleteTXT", e.svc.ServerDeleteACMETXT(ctx, bobPersonal, "my.bob", validVal, nil))
 	_, err = e.svc.ServerMintACMEEAB(ctx, bobPersonal)
 	assertForbidden("kicked direct MintEAB", err)
 
@@ -493,9 +509,194 @@ func TestPersonalDeviceACMESecurityAndReservedMy(t *testing.T) {
 	if err := e.svc.RemoveDevice(ctx, cli, alicePersonal.ID); err != nil {
 		t.Fatal(err)
 	}
-	_, err = e.svc.ServerSetACMETXT(ctx, alicePersonal, "my.alice", validVal)
+	_, err = e.svc.ServerSetACMETXT(ctx, alicePersonal, "my.alice", validVal, nil)
 	assertForbidden("removed personal SetTXT", err)
-	assertForbidden("removed personal DeleteTXT", e.svc.ServerDeleteACMETXT(ctx, alicePersonal, "my.alice", validVal))
+	assertForbidden("removed personal DeleteTXT", e.svc.ServerDeleteACMETXT(ctx, alicePersonal, "my.alice", validVal, nil))
 	_, err = e.svc.ServerMintACMEEAB(ctx, alicePersonal)
 	assertForbidden("removed personal MintEAB", err)
+}
+
+func TestAdminHostACMEProofAndDashboardHostAPI(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	cli := registrar.Actor{CLI: true}
+	now := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
+
+	if _, err := e.svc.AddMember(ctx, cli, "alice", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	e.addDevice(t, "alice", "personal", "alice-laptop", "100.64.0.10", "")
+	e.addDevice(t, "alice", "server", "alice-srv", "100.64.0.11", "")
+
+	// Mock challenge-dns verifying exact JSON payload forwarding including admin_proof.
+	type cdnsCall struct {
+		Method     string               `json:"method"`
+		Path       string               `json:"path"`
+		FQDN       string               `json:"fqdn"`
+		Value      string               `json:"value"`
+		AdminProof *acmeutil.AdminProof `json:"admin_proof,omitempty"`
+	}
+	var (
+		cdnsMu    sync.Mutex
+		cdnsCalls []cdnsCall
+	)
+	cdns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			FQDN       string               `json:"fqdn"`
+			Value      string               `json:"value"`
+			AdminProof *acmeutil.AdminProof `json:"admin_proof,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		cdnsMu.Lock()
+		cdnsCalls = append(cdnsCalls, cdnsCall{
+			Method: r.Method, Path: r.URL.Path, FQDN: body.FQDN, Value: body.Value, AdminProof: body.AdminProof,
+		})
+		cdnsMu.Unlock()
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer cdns.Close()
+
+	cdnsCli, err := acme.NewChallengeDNSClient(cdns.URL, "hcd_test_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		penZone    = "bobo.pens.example.test"
+		parentZone = "pens.example.test"
+		validVal   = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	)
+	cfg := e.svc.Config()
+	cfg.Zone = penZone
+	cfg.ACMEBackend = cdnsCli
+	cfg.Now = func() time.Time { return now }
+	svc, err := registrar.NewService(cfg, e.st, e.hsClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := e.meshHandler(svc)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	label, err := acmeutil.DeriveAdminLabel(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminHost := label + "." + parentZone
+	challengeFQDN := "_acme-challenge." + adminHost
+
+	setProof, err := acmeutil.SignAdminACMEProof(priv, "set", challengeFQDN, validVal, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delProof, err := acmeutil.SignAdminACMEProof(priv, "delete", challengeFQDN, validVal, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	marshalReq := func(name, value string, proof *acmeutil.AdminProof) string {
+		b, _ := json.Marshal(map[string]any{
+			"name":        name,
+			"value":       value,
+			"admin_proof": proof,
+		})
+		return string(b)
+	}
+
+	// 1. Valid personal POST + DELETE /api/acme/txt succeed and forward admin_proof to challenge-dns.
+	rec := doMeshReq(h, "POST", "/api/acme/txt", "100.64.0.10", marshalReq(adminHost, validVal, setProof), jsonHdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST admin host txt: got %d want 201 body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doMeshReq(h, "DELETE", "/api/acme/txt", "100.64.0.10", marshalReq(adminHost, validVal, delProof), jsonHdr)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE admin host txt: got %d want 204 body=%s", rec.Code, rec.Body.String())
+	}
+	cdnsMu.Lock()
+	if len(cdnsCalls) != 2 {
+		cdnsMu.Unlock()
+		t.Fatalf("cdnsCalls = %d, want 2", len(cdnsCalls))
+	}
+	c0, c1 := cdnsCalls[0], cdnsCalls[1]
+	cdnsMu.Unlock()
+	if c0.Method != "POST" || c0.Path != "/v1/txt" || c0.FQDN != challengeFQDN || c0.Value != validVal || c0.AdminProof == nil || c0.AdminProof.SignatureB64 != setProof.SignatureB64 {
+		t.Fatalf("unexpected POST challenge-dns call: %+v", c0)
+	}
+	if c1.Method != "DELETE" || c1.Path != "/v1/txt" || c1.FQDN != challengeFQDN || c1.Value != validVal || c1.AdminProof == nil || c1.AdminProof.SignatureB64 != delProof.SignatureB64 {
+		t.Fatalf("unexpected DELETE challenge-dns call: %+v", c1)
+	}
+
+	// 2. Negative security cases must fail closed before reaching challenge-dns.
+	staleProof, _ := acmeutil.SignAdminACMEProof(priv, "set", challengeFQDN, validVal, now.Add(-301*time.Second))
+	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	otherPub := otherPriv.Public().(ed25519.PublicKey)
+	otherLabel, _ := acmeutil.DeriveAdminLabel(otherPub)
+	otherProof, _ := acmeutil.SignAdminACMEProof(otherPriv, "set", "_acme-challenge."+otherLabel+"."+parentZone, validVal, now)
+
+	for _, tc := range []struct {
+		desc   string
+		method string
+		ip     string
+		body   string
+		want   int
+	}{
+		{"missing admin_proof", "POST", "100.64.0.10", `{"name":"` + adminHost + `","value":"` + validVal + `"}`, 403},
+		{"wrong action replay (set proof on DELETE)", "DELETE", "100.64.0.10", marshalReq(adminHost, validVal, setProof), 403},
+		{"stale timestamp > 300s", "POST", "100.64.0.10", marshalReq(adminHost, validVal, staleProof), 403},
+		{"mismatched pubkey/label", "POST", "100.64.0.10", marshalReq(adminHost, validVal, otherProof), 403},
+		{"sub-label rejected", "POST", "100.64.0.10", marshalReq("sub."+adminHost, validVal, setProof), 403},
+		{"wrong parent zone rejected", "POST", "100.64.0.10", marshalReq(label+".other.example.test", validVal, setProof), 403},
+		{"server device refused on admin_proof", "POST", "100.64.0.11", marshalReq(adminHost, validVal, setProof), 403},
+	} {
+		rec := doMeshReq(h, tc.method, "/api/acme/txt", tc.ip, tc.body, jsonHdr)
+		if rec.Code != tc.want {
+			t.Errorf("%s: got %d want %d body=%s", tc.desc, rec.Code, tc.want, rec.Body.String())
+		}
+	}
+
+	// 3. PUT /api/me/dashboard-host + GET /api/me dashboard_host (without bumping policy_gen).
+	polBefore, _, err := e.st.PolicyGenerations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = doMeshReq(h, "GET", "/api/me", "100.64.0.10", "", nil)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"dashboard_host"`) {
+		t.Fatalf("GET /api/me before PUT: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doMeshReq(h, "PUT", "/api/me/dashboard-host", "100.64.0.10", `{"dashboard_host":"`+label+`"}`, jsonHdr)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"`+label+`"`) {
+		t.Fatalf("PUT /api/me/dashboard-host: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	polAfter, _, err := e.st.PolicyGenerations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if polAfter != polBefore {
+		t.Fatalf("PUT /api/me/dashboard-host bumped policy_gen %d -> %d", polBefore, polAfter)
+	}
+	rec = doMeshReq(h, "GET", "/api/me", "100.64.0.10", "", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"dashboard_host":"`+label+`"`) {
+		t.Fatalf("GET /api/me after PUT: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Server device refused (403); invalid labels refused (400).
+	rec = doMeshReq(h, "PUT", "/api/me/dashboard-host", "100.64.0.11", `{"dashboard_host":"`+label+`"}`, jsonHdr)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("server PUT /api/me/dashboard-host: got %d want 403", rec.Code)
+	}
+	for _, bad := range []string{"", "my.alice", "admin-0189abcdef23", label + "." + parentZone, "ADMIN-aaaaaaaaaaaa"} {
+		rec = doMeshReq(h, "PUT", "/api/me/dashboard-host", "100.64.0.10", `{"dashboard_host":"`+bad+`"}`, jsonHdr)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("PUT invalid dashboard_host %q: got %d want 400 body=%s", bad, rec.Code, rec.Body.String())
+		}
+	}
 }

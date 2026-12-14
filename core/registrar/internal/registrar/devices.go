@@ -7,9 +7,35 @@ import (
 	"strings"
 	"time"
 
+	"github.com/galderwood/hogman/core/internal/acmeutil"
 	"github.com/galderwood/hogman/core/registrar/internal/headscale"
 	"github.com/galderwood/hogman/core/registrar/internal/store"
 )
+
+// SetDeviceDashboardHost records a live personal device's validated per-laptop
+// admin-<id> label (matching ^admin-[a-z2-7]{12}$) so home.<pen> can link to
+// that device's local HTTPS dashboard.
+func (s *Service) SetDeviceDashboardHost(d *store.Device, rawHost string) (string, error) {
+	if d == nil || d.Kind != "personal" {
+		return "", forbidden("personal devices only")
+	}
+	label := strings.TrimSpace(rawHost)
+	if !acmeutil.ValidAdminLabel(label) {
+		return "", bad("invalid dashboard_host (expected admin-<12 base32 chars>)")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.verifyActiveACMEDeviceLocked(d); err != nil {
+		return "", err
+	}
+	if err := s.st.SetDeviceAdminHost(d.ID, label); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return "", forbidden("device is no longer active")
+		}
+		return "", err
+	}
+	return label, nil
+}
 
 // MaxFirstOwnerKeyTTL caps the extended lifetime allowed for a new pen owner's
 // first personal device key before any device has joined.

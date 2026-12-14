@@ -23,12 +23,16 @@ test("shared constants and initial state defaults", () => {
   assert.equal(chrome.browser, "chrome");
   assert.equal(chrome.incognitoAllowed, true);
   assert.equal(chrome.proxyError, "");
+  assert.equal(chrome.adminHost, "");
+  assert.equal(chrome.adminPort, 0);
   assert.deepEqual(chrome.entries, []);
 
   const firefox = createInitialState("firefox");
   assert.equal(firefox.browser, "firefox");
   assert.equal(firefox.incognitoAllowed, false);
   assert.equal(firefox.proxyError, "");
+  assert.equal(firefox.adminHost, "");
+  assert.equal(firefox.adminPort, 0);
 });
 
 test("computeBadge and applyBadge prioritize paused, then errors/conflicts, then active count", () => {

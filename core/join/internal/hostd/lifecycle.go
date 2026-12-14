@@ -29,16 +29,19 @@ var (
 
 // ShareSpec describes one application or folder share served on a connected pen.
 type ShareSpec struct {
-	FQDN            string `json:"fqdn"`
-	Name            string `json:"name"`
-	Target          string `json:"target"`
-	Folder          bool   `json:"folder,omitempty"`
-	Private         bool   `json:"private,omitempty"`
-	Unlisted        bool   `json:"unlisted,omitempty"`
-	PenOnly         bool   `json:"pen_only,omitempty"`
-	Note            string `json:"note,omitempty"`
-	UpstreamHost    string `json:"upstream_host,omitempty"`
-	IdentityHeaders bool   `json:"identity_headers,omitempty"`
+	FQDN               string `json:"fqdn"`
+	Name               string `json:"name"`
+	Target             string `json:"target"`
+	Folder             bool   `json:"folder,omitempty"`
+	Private            bool   `json:"private,omitempty"`
+	Unlisted           bool   `json:"unlisted,omitempty"`
+	PenOnly            bool   `json:"pen_only,omitempty"`
+	Note               string `json:"note,omitempty"`
+	UpstreamHost       string `json:"upstream_host,omitempty"`
+	IdentityHeaders    bool   `json:"identity_headers,omitempty"`
+	UpstreamCertSHA256 string `json:"upstream_cert_sha256,omitempty"`
+	UpstreamCAPEM      string `json:"upstream_ca_pem,omitempty"`
+	UpstreamServerName string `json:"upstream_servername,omitempty"`
 }
 
 // PenState holds the lifecycle state of a single connected pen inside the

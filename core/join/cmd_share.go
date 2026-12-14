@@ -79,6 +79,7 @@ type shareRunner struct {
 	ipcStatus        func(ctx context.Context, hostsBase string) (hostd.DaemonStatus, error)
 	ipcAddShare      func(ctx context.Context, hostsBase, zone string, spec hostd.ShareSpec) (*hostd.ShareAddResult, error)
 	ipcStopShare     func(ctx context.Context, hostsBase, zone, fqdn string) error
+	probeUpstreamTLS func(ctx context.Context, target, serverName string, identityHeaders bool) (*share.UpstreamTLSProbeResult, error)
 	openSealedDaemon func(stateDir string, logger *slog.Logger) (sealedShareDaemon, error)
 	waitSignal       func(ctx context.Context) error
 	localSiteAttest  func(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string, private bool, requestedName string) (attempted bool, err error)
@@ -90,12 +91,13 @@ func defaultShareRunner(u *ui.UI) *shareRunner {
 		u = ui.Default()
 	}
 	return &shareRunner{
-		ui:           u,
-		hostsBase:    state.HostsBase,
-		configBase:   state.ConfigBase,
-		ipcStatus:    hostd.IPCStatus,
-		ipcAddShare:  hostd.IPCAddShare,
-		ipcStopShare: hostd.IPCStopShare,
+		ui:               u,
+		hostsBase:        state.HostsBase,
+		configBase:       state.ConfigBase,
+		ipcStatus:        hostd.IPCStatus,
+		ipcAddShare:      hostd.IPCAddShare,
+		ipcStopShare:     hostd.IPCStopShare,
+		probeUpstreamTLS: share.ProbeUpstreamTLS,
 		openSealedDaemon: func(stateDir string, logger *slog.Logger) (sealedShareDaemon, error) {
 			return hostd.NewDaemon(hostd.DaemonConfig{
 				HostsBase: stateDir,
@@ -368,15 +370,146 @@ func validateShareStartSpec(name, what string, o options) (hostd.ShareSpec, erro
 			return hostd.ShareSpec{}, errorf("invalid --upstream-host %q (expected a bare hostname or host:port)", uh)
 		}
 	}
+	hasPin := o.upstreamCertSHA256 != ""
+	hasCA := o.upstreamCA != ""
+	hasSNI := o.upstreamServerName != ""
+	var caPEM string
+	if hasPin || hasCA || hasSNI {
+		if folder || !strings.HasPrefix(target, "https://") {
+			return hostd.ShareSpec{}, errorf("upstream TLS options (--upstream-cert-sha256, --upstream-ca, --upstream-servername) are only supported for https:// share targets")
+		}
+		if hasPin && hasCA {
+			return hostd.ShareSpec{}, errorf("--upstream-cert-sha256 and --upstream-ca are mutually exclusive; specify only one trust anchor")
+		}
+		if hasCA {
+			var caErr error
+			caPEM, caErr = share.LoadUpstreamCAPEMFile(o.upstreamCA)
+			if caErr != nil {
+				return hostd.ShareSpec{}, caErr
+			}
+		}
+	}
+	normPin, normCA, normSNI, err := share.ValidateUpstreamTLSOptions(target, folder, o.upstreamCertSHA256, caPEM, o.upstreamServerName)
+	if err != nil {
+		return hostd.ShareSpec{}, err
+	}
 	return hostd.ShareSpec{
-		Name:            cleanName,
-		Target:          target,
-		Folder:          folder,
-		Private:         o.privateName,
-		Note:            strings.TrimSpace(o.note),
-		UpstreamHost:    uh,
-		IdentityHeaders: o.identityHeaders,
+		Name:               cleanName,
+		Target:             target,
+		Folder:             folder,
+		Private:            o.privateName,
+		Note:               strings.TrimSpace(o.note),
+		UpstreamHost:       uh,
+		IdentityHeaders:    o.identityHeaders,
+		UpstreamCertSHA256: normPin,
+		UpstreamCAPEM:      normCA,
+		UpstreamServerName: normSNI,
 	}, nil
+}
+
+func sanitizeCertDisplayText(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			b.WriteByte('?')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func (r *shareRunner) resolveUpstreamTLSTOFU(ctx context.Context, spec *hostd.ShareSpec) error {
+	if spec == nil || spec.Folder || !strings.HasPrefix(spec.Target, "https://") {
+		return nil
+	}
+	if spec.UpstreamCertSHA256 != "" || spec.UpstreamCAPEM != "" {
+		return nil
+	}
+	probeFn := r.probeUpstreamTLS
+	if probeFn == nil {
+		probeFn = share.ProbeUpstreamTLS
+	}
+	res, err := probeFn(ctx, spec.Target, spec.UpstreamServerName, spec.IdentityHeaders)
+	if err != nil {
+		return err
+	}
+	if res == nil || res.Trusted || res.Unreachable || !res.UntrustedCert {
+		return nil
+	}
+	pin, err := share.NormalizeUpstreamCertSHA256(res.SPKISHA256)
+	if err != nil {
+		return errorf("upstream %s presented an untrusted TLS certificate with an invalid public key fingerprint: %v", spec.Target, err)
+	}
+	reason := sanitizeCertDisplayText(strings.TrimSpace(res.VerifyErr))
+	if reason == "" {
+		reason = "certificate is not trusted by system roots"
+	}
+	// Never pin silently without an interactive terminal — even if --yes is passed.
+	if r.ui == nil || !r.ui.IsTerminal() {
+		return errorf("upstream %s presented an untrusted TLS certificate (%s, leaf SPKI SHA-256: %s). Refusing to pin without an interactive terminal; pass --upstream-cert-sha256 %s or --upstream-ca <ca.pem> explicitly.",
+			spec.Target, reason, pin, pin)
+	}
+
+	var sans []string
+	for _, d := range res.DNSNames {
+		if clean := sanitizeCertDisplayText(strings.TrimSpace(d)); clean != "" {
+			sans = append(sans, clean)
+		}
+	}
+	for _, ip := range res.IPAddresses {
+		if clean := sanitizeCertDisplayText(strings.TrimSpace(ip)); clean != "" {
+			sans = append(sans, clean)
+		}
+	}
+	sanLine := "(none)"
+	if len(sans) > 0 {
+		sanLine = strings.Join(sans, ", ")
+	}
+	subject := sanitizeCertDisplayText(strings.TrimSpace(res.Subject))
+	if subject == "" {
+		subject = "(empty)"
+	}
+	issuer := sanitizeCertDisplayText(strings.TrimSpace(res.Issuer))
+	if issuer == "" {
+		issuer = "(empty)"
+	}
+	validity := "unknown"
+	if !res.NotBefore.IsZero() || !res.NotAfter.IsZero() {
+		validity = fmt.Sprintf("%s to %s", res.NotBefore.UTC().Format(time.RFC3339), res.NotAfter.UTC().Format(time.RFC3339))
+		if res.Expired {
+			validity += " [EXPIRED]"
+		}
+	}
+
+	r.ui.Say("\nUpstream HTTPS certificate is not trusted by system roots:")
+	r.ui.Say("  Target:       %s", spec.Target)
+	if ip := sanitizeCertDisplayText(strings.TrimSpace(res.RemoteIP)); ip != "" {
+		r.ui.Say("  Resolved IP:  %s", ip)
+	}
+	r.ui.Say("  Subject:      %s", subject)
+	r.ui.Say("  Issuer:       %s", issuer)
+	r.ui.Say("  SANs:         %s", sanLine)
+	r.ui.Say("  Valid:        %s", validity)
+	r.ui.Say("  Reason:       %s", reason)
+	r.ui.Say("  SPKI SHA-256: sha256:%s", pin)
+	r.ui.Say("")
+
+	// Confirmation defaults to No and is NEVER bypassed by --yes.
+	if !r.ui.Confirm("Trust and pin this certificate's public key (SPKI SHA-256) for this share?") {
+		return errorf("aborted: upstream certificate was not pinned")
+	}
+
+	normPin, _, _, verr := share.ValidateUpstreamTLSOptions(spec.Target, spec.Folder, pin, "", spec.UpstreamServerName)
+	if verr != nil {
+		return verr
+	}
+	spec.UpstreamCertSHA256 = normPin
+	return nil
 }
 
 func (r *shareRunner) start(ctx context.Context, name, what string, o options) error {
@@ -402,6 +535,10 @@ func (r *shareRunner) start(ctx context.Context, name, what string, o options) e
 	}
 	if !live {
 		return errorf("host daemon is not running; run '%s start' first", cliBinaryName())
+	}
+
+	if err := r.resolveUpstreamTLSTOFU(ctx, &spec); err != nil {
+		return err
 	}
 
 	if spec.IdentityHeaders {
@@ -485,6 +622,10 @@ func (r *shareRunner) startSealed(ctx context.Context, spec hostd.ShareSpec, o o
 
 	if !o.noteSet {
 		spec.Note = existingShareNote(targetPen, spec)
+	}
+
+	if err := r.resolveUpstreamTLSTOFU(ctx, &spec); err != nil {
+		return err
 	}
 
 	if spec.IdentityHeaders {
@@ -932,6 +1073,9 @@ func newShareCmd(h cliHandlers, o *options) *cobra.Command {
 	shareC.Flags().StringVar(&o.pen, "pen", "", "which connected server pen (short name or full zone; or set HOGMAN_PEN)")
 	shareC.Flags().StringVar(&o.stateDir, "state-dir", "", "run in sealed foreground mode using this enrolled server state directory (for containers/systemd)")
 	shareC.Flags().StringVar(&o.upstreamHost, "upstream-host", "", "optional Host header to send to a unix:// upstream (default: <name>.<zone>)")
+	shareC.Flags().StringVar(&o.upstreamCertSHA256, "upstream-cert-sha256", "", "pin the upstream HTTPS leaf certificate's SPKI SHA-256 fingerprint (64 hex chars; survives cert renewal on the same key)")
+	shareC.Flags().StringVar(&o.upstreamCA, "upstream-ca", "", "path to a PEM CA certificate file used only for this share's HTTPS upstream (keeps hostname/IP verification on; never added to system roots)")
+	shareC.Flags().StringVar(&o.upstreamServerName, "upstream-servername", "", "TLS ServerName (SNI and hostname verification target) for an HTTPS upstream (useful with --upstream-ca when the LAN cert has no IP SAN)")
 	shareC.Flags().BoolVar(&o.identityHeaders, "identity-headers", false, "pass verified X-Hogman-* caller identity headers to a local upstream target (off by default; use sealed unix:// mode for automatic sign-in)")
 	shareC.Flags().StringVar(&goneShareCode, "code", "", "")
 	_ = shareC.Flags().MarkHidden("code")

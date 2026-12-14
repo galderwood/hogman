@@ -3,19 +3,28 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"log/slog"
+	"math/big"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/hostd"
+	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
@@ -856,6 +865,354 @@ func TestShareCLIAutoAttestHardeningI123(t *testing.T) {
 			})
 		if err == nil || attempted || rpcCalled {
 			t.Fatalf("invalid private label in localSiteAttestWithRPC: attempted=%v rpcCalled=%v err=%v", attempted, rpcCalled, err)
+		}
+	})
+}
+
+func makeTestCAPEMFile(t *testing.T, includePrivKey bool) (string, string, string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "cli-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinHex, err := share.CertSPKISHA256(cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	content := caPEM
+	if includePrivKey {
+		kder, err := x509.MarshalECPrivateKey(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content += string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder}))
+	}
+	p := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p, caPEM, pinHex
+}
+
+func TestShareCLIUpstreamTLSFlagsAndTOFU(t *testing.T) {
+	t.Parallel()
+	const zone = "alpha.pens.example.com"
+
+	caFile, caPEM, pinHex := makeTestCAPEMFile(t, false)
+	keyCAFile, _, _ := makeTestCAPEMFile(t, true)
+
+	t.Run("CLI parses upstream TLS flags and rejects --insecure / --insecure-skip-verify", func(t *testing.T) {
+		t.Parallel()
+		var gotO options
+		var errBuf bytes.Buffer
+		rc := runCLI([]string{
+			"share", "pve", "https://192.168.1.10:8006",
+			"--upstream-cert-sha256", "sha256:" + pinHex,
+			"--upstream-servername", "pve.lan",
+		}, cliHandlers{
+			errOut: &errBuf,
+			shareStart: func(_ context.Context, name, target string, o options) error {
+				if name != "pve" || target != "https://192.168.1.10:8006" {
+					t.Fatalf("unexpected args (%q, %q)", name, target)
+				}
+				gotO = o
+				return nil
+			},
+		})
+		if rc != 0 {
+			t.Fatalf("runCLI valid TLS flags rc=%d err=%q", rc, errBuf.String())
+		}
+		if gotO.upstreamCertSHA256 != "sha256:"+pinHex || gotO.upstreamServerName != "pve.lan" {
+			t.Fatalf("parsed options = %+v", gotO)
+		}
+
+		// --upstream-ca parses cleanly too.
+		errBuf.Reset()
+		rc = runCLI([]string{
+			"share", "nas", "https://192.168.1.20:8443",
+			"--upstream-ca", caFile,
+		}, cliHandlers{
+			errOut: &errBuf,
+			shareStart: func(_ context.Context, _, _ string, o options) error {
+				gotO = o
+				return nil
+			},
+		})
+		if rc != 0 || gotO.upstreamCA != caFile {
+			t.Fatalf("runCLI --upstream-ca rc=%d ca=%q err=%q", rc, gotO.upstreamCA, errBuf.String())
+		}
+
+		// Zero --insecure or --insecure-skip-verify CLI flags exist!
+		for _, forbidden := range []string{"--insecure", "--insecure-skip-verify"} {
+			errBuf.Reset()
+			rc = runCLI([]string{"share", "pve", "https://192.168.1.10:8006", forbidden}, cliHandlers{
+				errOut: &errBuf,
+				shareStart: func(context.Context, string, string, options) error {
+					t.Fatalf("%s must never reach shareStart", forbidden)
+					return nil
+				},
+			})
+			if rc != 2 || !strings.Contains(errBuf.String(), "unknown flag") {
+				t.Fatalf("runCLI(%s) rc=%d err=%q, want rc=2 unknown flag", forbidden, rc, errBuf.String())
+			}
+		}
+	})
+
+	t.Run("flag validation rejects mutual exclusion, non-HTTPS, private key CA, bad servername, link-local", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name   string
+			target string
+			o      options
+		}{
+			{"pin_and_ca", "https://192.168.1.10:8006", options{upstreamCertSHA256: pinHex, upstreamCA: caFile}},
+			{"pin_on_http", "http://192.168.1.10:8080", options{upstreamCertSHA256: pinHex}},
+			{"ca_on_port", "3000", options{upstreamCA: caFile}},
+			{"sni_on_unix", "unix:///tmp/app.sock", options{upstreamServerName: "app.lan"}},
+			{"pin_on_folder", t.TempDir(), options{upstreamCertSHA256: pinHex}},
+			{"bad_pin", "https://192.168.1.10:8006", options{upstreamCertSHA256: "not-hex"}},
+			{"private_key_in_ca_file", "https://192.168.1.10:8006", options{upstreamCA: keyCAFile}},
+			{"bad_servername_ip", "https://192.168.1.10:8006", options{upstreamServerName: "192.168.1.10"}},
+			{"pin_on_link_local", "https://169.254.10.20:8443", options{upstreamCertSHA256: pinHex}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := validateShareStartSpec("pve", tc.target, tc.o); err == nil {
+					t.Fatalf("validateShareStartSpec(%s) succeeded, want error", tc.name)
+				}
+			})
+		}
+	})
+
+	untrustedProbe := &share.UpstreamTLSProbeResult{
+		Trusted:       false,
+		UntrustedCert: true,
+		RemoteIP:      "192.168.1.10",
+		SPKISHA256:    pinHex,
+		Subject:       "CN=pve.lan\x1b[31m",
+		Issuer:        "CN=pve.lan",
+		DNSNames:      []string{"pve.lan"},
+		IPAddresses:   []string{"192.168.1.10"},
+		NotBefore:     time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:      time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC),
+		Expired:       true,
+		VerifyErr:     "x509: certificate signed by unknown authority",
+	}
+
+	makeIPCRunner := func(u *ui.UI, addCalled *int, gotSpec *hostd.ShareSpec, probeCalled *int, probeRes *share.UpstreamTLSProbeResult) *shareRunner {
+		r := defaultShareRunner(u)
+		r.hostsBase = func() string { return t.TempDir() }
+		r.ipcStatus = func(context.Context, string) (hostd.DaemonStatus, error) {
+			return hostd.DaemonStatus{Running: true, Pens: []hostd.PenSummary{{Zone: zone, Running: true}}}, nil
+		}
+		r.ipcAddShare = func(_ context.Context, _ string, z string, spec hostd.ShareSpec) (*hostd.ShareAddResult, error) {
+			*addCalled++
+			*gotSpec = spec
+			spec.FQDN = spec.Name + "." + z
+			return &hostd.ShareAddResult{Share: spec}, nil
+		}
+		r.probeUpstreamTLS = func(context.Context, string, string, bool) (*share.UpstreamTLSProbeResult, error) {
+			*probeCalled++
+			return probeRes, nil
+		}
+		return r
+	}
+
+	t.Run("interactive TTY TOFU confirm pins SPKI, sanitizes terminal escapes, and calls ipcAddShare", func(t *testing.T) {
+		t.Parallel()
+		var outBuf, errBuf bytes.Buffer
+		var addCalled, probeCalled int
+		var gotSpec hostd.ShareSpec
+		u := &ui.UI{
+			In:           strings.NewReader("y\n"),
+			Out:          &outBuf,
+			Err:          &errBuf,
+			IsTerminalFn: func() bool { return true },
+		}
+		r := makeIPCRunner(u, &addCalled, &gotSpec, &probeCalled, untrustedProbe)
+		if err := r.start(context.Background(), "pve", "https://192.168.1.10:8006", options{}); err != nil {
+			t.Fatalf("interactive TOFU confirm: %v", err)
+		}
+		if probeCalled != 1 || addCalled != 1 {
+			t.Fatalf("probeCalled=%d addCalled=%d, want 1/1", probeCalled, addCalled)
+		}
+		if gotSpec.UpstreamCertSHA256 != pinHex {
+			t.Fatalf("pinned SPKI = %q, want %q", gotSpec.UpstreamCertSHA256, pinHex)
+		}
+		out := outBuf.String()
+		for _, want := range []string{"192.168.1.10", "SPKI SHA-256: sha256:" + pinHex, "[EXPIRED]"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("TOFU output missing %q:\n%s", want, out)
+			}
+		}
+		if strings.Contains(out, "\x1b") {
+			t.Fatalf("TOFU output failed to sanitize ANSI escape from cert Subject:\n%q", out)
+		}
+	})
+
+	t.Run("interactive TTY TOFU decline (n or empty Enter default) aborts without calling ipcAddShare", func(t *testing.T) {
+		t.Parallel()
+		for _, input := range []string{"n\n", "\n"} {
+			var outBuf, errBuf bytes.Buffer
+			var addCalled, probeCalled int
+			var gotSpec hostd.ShareSpec
+			u := &ui.UI{
+				In:           strings.NewReader(input),
+				Out:          &outBuf,
+				Err:          &errBuf,
+				IsTerminalFn: func() bool { return true },
+			}
+			// Even with --yes, interactive decline must abort!
+			r := makeIPCRunner(u, &addCalled, &gotSpec, &probeCalled, untrustedProbe)
+			err := r.start(context.Background(), "pve", "https://192.168.1.10:8006", options{yes: true})
+			if err == nil || !strings.Contains(err.Error(), "not pinned") {
+				t.Fatalf("input %q err = %v, want abort", input, err)
+			}
+			if addCalled != 0 {
+				t.Fatalf("input %q called ipcAddShare %d times, want 0", input, addCalled)
+			}
+		}
+	})
+
+	t.Run("non-TTY with untrusted cert fails closed even with --yes", func(t *testing.T) {
+		t.Parallel()
+		var addCalled, probeCalled int
+		var gotSpec hostd.ShareSpec
+		u := &ui.UI{
+			In:           strings.NewReader("y\n"),
+			Out:          &bytes.Buffer{},
+			Err:          &bytes.Buffer{},
+			IsTerminalFn: func() bool { return false },
+		}
+		r := makeIPCRunner(u, &addCalled, &gotSpec, &probeCalled, untrustedProbe)
+		err := r.start(context.Background(), "pve", "https://192.168.1.10:8006", options{yes: true})
+		if err == nil {
+			t.Fatal("non-TTY untrusted cert unexpectedly succeeded")
+		}
+		for _, want := range []string{"Refusing to pin without an interactive terminal", "--upstream-cert-sha256 " + pinHex, "--upstream-ca"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("non-TTY err = %q, want substring %q", err.Error(), want)
+			}
+		}
+		if addCalled != 0 {
+			t.Fatalf("non-TTY failure called ipcAddShare %d times, want 0", addCalled)
+		}
+	})
+
+	t.Run("non-TTY with explicit --upstream-cert-sha256 or --upstream-ca succeeds without probing or prompting", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			o       options
+			wantPin string
+			wantCA  string
+		}{
+			{"explicit_pin", options{upstreamCertSHA256: "SHA256:" + strings.ToUpper(pinHex)}, pinHex, ""},
+			{"explicit_ca", options{upstreamCA: caFile, upstreamServerName: "PVE.LAN."}, "", caPEM},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var addCalled, probeCalled int
+				var gotSpec hostd.ShareSpec
+				u := &ui.UI{
+					Out:          &bytes.Buffer{},
+					Err:          &bytes.Buffer{},
+					IsTerminalFn: func() bool { return false },
+				}
+				r := makeIPCRunner(u, &addCalled, &gotSpec, &probeCalled, untrustedProbe)
+				if err := r.start(context.Background(), "pve", "https://192.168.1.10:8006", tc.o); err != nil {
+					t.Fatalf("r.start(%s): %v", tc.name, err)
+				}
+				if probeCalled != 0 || addCalled != 1 {
+					t.Fatalf("probeCalled=%d addCalled=%d, want 0/1", probeCalled, addCalled)
+				}
+				if gotSpec.UpstreamCertSHA256 != tc.wantPin || gotSpec.UpstreamCAPEM != tc.wantCA {
+					t.Fatalf("gotSpec = %+v", gotSpec)
+				}
+			})
+		}
+	})
+
+	t.Run("sealed --state-dir honors TLS flags and enforces non-TTY fail-closed TOFU", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		if err := hostd.SavePenConfig(dir, &hostd.PenConfig{
+			Version:     hostd.PenConfigVersion,
+			Zone:        zone,
+			LoginServer: "https://alpha.gate.example.com",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Non-TTY sealed start without pin/CA fails closed on untrusted cert (even with --yes)
+		//    BEFORE opening the sealed daemon!
+		uNonTTY := &ui.UI{
+			Out:          &bytes.Buffer{},
+			Err:          &bytes.Buffer{},
+			IsTerminalFn: func() bool { return false },
+		}
+		rFail := defaultShareRunner(uNonTTY)
+		rFail.probeUpstreamTLS = func(context.Context, string, string, bool) (*share.UpstreamTLSProbeResult, error) {
+			return untrustedProbe, nil
+		}
+		rFail.openSealedDaemon = func(string, *slog.Logger) (sealedShareDaemon, error) {
+			t.Fatal("openSealedDaemon must not run when non-TTY TOFU fails closed")
+			return nil, nil
+		}
+		err := rFail.start(context.Background(), "pve", "https://192.168.1.10:8006", options{stateDir: dir, yes: true})
+		if err == nil || !strings.Contains(err.Error(), "Refusing to pin without an interactive terminal") {
+			t.Fatalf("sealed non-TTY TOFU err = %v, want non-TTY refusal", err)
+		}
+
+		// 2. Non-TTY sealed start WITH explicit --upstream-ca + --upstream-servername passes normalized fields to EnsureShare.
+		fakeD := &fakeSealedDaemon{}
+		rCA := defaultShareRunner(uNonTTY)
+		rCA.probeUpstreamTLS = func(context.Context, string, string, bool) (*share.UpstreamTLSProbeResult, error) {
+			t.Fatal("probeUpstreamTLS must not run when --upstream-ca is explicit")
+			return nil, nil
+		}
+		rCA.openSealedDaemon = func(string, *slog.Logger) (sealedShareDaemon, error) { return fakeD, nil }
+		rCA.waitSignal = func(context.Context) error { return nil }
+		if err := rCA.start(context.Background(), "pve", "https://192.168.1.10:8006", options{
+			stateDir:           dir,
+			upstreamCA:         caFile,
+			upstreamServerName: "PVE.LAN.",
+		}); err != nil {
+			t.Fatalf("sealed start with --upstream-ca: %v", err)
+		}
+		if len(fakeD.ensured) != 1 || fakeD.ensured[0].UpstreamCAPEM != caPEM || fakeD.ensured[0].UpstreamServerName != "pve.lan" {
+			t.Fatalf("sealed ensured = %+v", fakeD.ensured)
+		}
+
+		// 3. Non-TTY sealed start WITH explicit --upstream-cert-sha256 passes canonical pin to EnsureShare.
+		fakeD2 := &fakeSealedDaemon{}
+		rPin := defaultShareRunner(uNonTTY)
+		rPin.openSealedDaemon = func(string, *slog.Logger) (sealedShareDaemon, error) { return fakeD2, nil }
+		rPin.waitSignal = func(context.Context) error { return nil }
+		if err := rPin.start(context.Background(), "pve", "https://192.168.1.10:8006", options{
+			stateDir:           dir,
+			upstreamCertSHA256: "sha256:" + strings.ToUpper(pinHex),
+		}); err != nil {
+			t.Fatalf("sealed start with --upstream-cert-sha256: %v", err)
+		}
+		if len(fakeD2.ensured) != 1 || fakeD2.ensured[0].UpstreamCertSHA256 != pinHex {
+			t.Fatalf("sealed ensured pin = %+v", fakeD2.ensured)
 		}
 	})
 }

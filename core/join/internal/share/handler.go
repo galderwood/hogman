@@ -260,6 +260,10 @@ func newHandlerWithPenLock(c *state.ShareConfig, resolve PeerResolver, verifier 
 // NewHandlerWithOptions builds a share handler with explicit Pen Lock, peer
 // lookup, clock, and per-share transport options.
 func NewHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions) (http.Handler, func(), error) {
+	return newHandlerWithOptions(c, opts, nil)
+}
+
+func newHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions, dnsLookup func(context.Context, string) ([]net.IPAddr, error)) (http.Handler, func(), error) {
 	resolve := opts.Resolve
 	verifier := opts.Verifier
 	lookup := opts.Lookup
@@ -269,6 +273,10 @@ func NewHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions) (http.Hand
 		if err := ValidateIdentityTarget(c.Target, c.Folder); err != nil {
 			return nil, nil, err
 		}
+	}
+	normPin, normCA, normSNI, err := ValidateUpstreamTLSOptions(c.Target, c.Folder, c.UpstreamCertSHA256, c.UpstreamCAPEM, c.UpstreamServerName)
+	if err != nil {
+		return nil, nil, err
 	}
 	if c.Folder {
 		// os.Root keeps every read inside the folder: a symlink pointing out
@@ -316,6 +324,7 @@ func NewHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions) (http.Hand
 
 	var targetURL *url.URL
 	var rewriteHost string
+	isHTTPTarget := false
 	if strings.HasPrefix(c.Target, "unix://") {
 		sockPath, err := bridge.ValidateUnixSocketPath(strings.TrimPrefix(c.Target, "unix://"))
 		if err != nil {
@@ -338,19 +347,39 @@ func NewHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions) (http.Hand
 		if IsBlockedMetadataHost(u.Hostname()) {
 			return nil, nil, clierr.Errorf("share target %q is a cloud metadata address and cannot be shared", c.Target)
 		}
+		strictPinnedLAN := normPin != "" || normCA != ""
 		isLoopbackHost := loopbackdns.IsLocalhostName(strings.ToLower(strings.TrimSpace(u.Hostname())))
 		if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
-			if !IsAllowedIP(ip) {
+			if strictPinnedLAN {
+				if !IsAllowedPinnedHTTPSIP(ip) {
+					return nil, nil, clierr.Errorf("pinned or custom-CA HTTPS target %q must be a loopback or private LAN address (RFC 1918 / ULA)", c.Target)
+				}
+			} else if !IsAllowedIP(ip) {
 				return nil, nil, clierr.Errorf("share target %q is not a local or private LAN address", c.Target)
 			}
 			isLoopbackHost = IsLoopbackIP(ip)
 		}
 		if c.IdentityHeaders || isLoopbackHost {
-			tr.DialContext = LoopbackOnlyDialContext(nil, nil)
+			tr.DialContext = LoopbackOnlyDialContext(dnsLookup, nil)
+		} else if strictPinnedLAN {
+			tr.DialContext = PinnedHTTPSDialContext(dnsLookup, nil)
 		} else {
-			tr.DialContext = LocalOrLANDialContext(nil, nil)
+			tr.DialContext = LocalOrLANDialContext(dnsLookup, nil)
+		}
+		if u.Scheme == "https" {
+			tlsCfg, err := buildUpstreamTLSConfig(normPin, normCA, normSNI)
+			if err != nil {
+				return nil, nil, err
+			}
+			tr.TLSClientConfig = tlsCfg
 		}
 		targetURL = u
+		isHTTPTarget = true
+	}
+
+	shareFQDN := ""
+	if c.Name != "" && c.Zone != "" {
+		shareFQDN = c.FQDN()
 	}
 
 	rp := &httputil.ReverseProxy{
@@ -395,9 +424,19 @@ func NewHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions) (http.Hand
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusBadGateway)
+			if errors.Is(err, ErrUpstreamCertMismatch) {
+				fmt.Fprintf(w, "%s cannot connect: upstream certificate changed (pinned public key mismatch). If this change was expected, re-share it locally on the server with 'hogman share stop' and 'hogman share'.\n", c.FQDN())
+				return
+			}
 			fmt.Fprintf(w, "%s is shared from a computer where the app isn't answering right now.\n", c.FQDN())
 		},
 		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError),
+	}
+	if isHTTPTarget && shareFQDN != "" {
+		rp.ModifyResponse = func(resp *http.Response) error {
+			rewriteUpstreamLocationHeader(resp, targetURL, shareFQDN)
+			return nil
+		}
 	}
 	subpath := targetURL.Path != "" && targetURL.Path != "/"
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -424,4 +463,85 @@ func NewHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions) (http.Hand
 		rp.ServeHTTP(w, r)
 	})
 	return wrapWithPenLockAndLookup(inner, c.IdentityHeaders, verifier, lookup, nowFn), func() { tr.CloseIdleConnections() }, nil
+}
+
+// canonicalURLOrigin returns the normalized (scheme, host, port) tuple for an
+// absolute http:// or https:// URL, expanding implicit default ports (80/443)
+// and canonicalizing IP literals and DNS hostnames.
+func canonicalURLOrigin(u *url.URL) (scheme, host, port string, ok bool) {
+	if u == nil || u.Opaque != "" || u.User != nil || u.Host == "" {
+		return "", "", "", false
+	}
+	scheme = strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", "", false
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return "", "", "", false
+	}
+	rawHost := u.Hostname()
+	if rawHost == "" {
+		return "", "", "", false
+	}
+	if ip, err := netip.ParseAddr(rawHost); err == nil {
+		if ip.Zone() != "" {
+			host = ip.String()
+		} else {
+			host = ip.Unmap().String()
+		}
+	} else {
+		host = strings.ToLower(strings.TrimSuffix(rawHost, "."))
+	}
+	port = u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return scheme, host, port, true
+}
+
+// rewriteUpstreamLocationHeader rewrites a single Location response header to
+// https://<shareFQDN> ONLY when the Location URL's normalized (scheme, host,
+// port) origin strictly matches targetURL. Relative URLs, protocol-relative
+// URLs, foreign origins, different schemes or ports, userinfo URLs, and inputs
+// containing backslashes or control characters are left untouched.
+func rewriteUpstreamLocationHeader(resp *http.Response, targetURL *url.URL, shareFQDN string) {
+	if resp == nil || targetURL == nil || shareFQDN == "" {
+		return
+	}
+	vals := resp.Header.Values("Location")
+	if len(vals) != 1 {
+		return
+	}
+	raw := vals[0]
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return
+	}
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		if b == '\\' || b < 0x20 || b == 0x7f {
+			return
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || u.User != nil || u.Scheme == "" || u.Host == "" {
+		return
+	}
+	locScheme, locHost, locPort, ok := canonicalURLOrigin(u)
+	if !ok {
+		return
+	}
+	tgtScheme, tgtHost, tgtPort, ok := canonicalURLOrigin(targetURL)
+	if !ok {
+		return
+	}
+	if locScheme != tgtScheme || locHost != tgtHost || locPort != tgtPort {
+		return
+	}
+	u.Scheme = "https"
+	u.Host = shareFQDN
+	resp.Header.Set("Location", u.String())
 }

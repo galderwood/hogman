@@ -3945,3 +3945,296 @@ func TestDashboardOverviewScopeMeAndIPCGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestDashboardAddDevice_PenLockToken(t *testing.T) {
+	t.Parallel()
+	zone := "adddev-locked.pens.example.test"
+	now := int64(1_760_000_000)
+
+	t.Run("penlock_returns_genesis_pinned_token_and_empty_join_link", func(t *testing.T) {
+		t.Parallel()
+		a, _, _, _, _, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+		a.Cfg.LoginServer = "https://adddev-locked.gate.example.test"
+
+		var gotMethod, gotPath string
+		var gotBody map[string]any
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gotMethod = r.Method
+			gotPath = r.URL.Path
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+			return jsonResp(http.StatusCreated, `{
+				"id":12,
+				"code":"k7m4-p9x2-q3w8",
+				"join_link":"https://evil.example.test/should-be-ignored",
+				"expires_at":1760003600
+			}`), nil
+		})}
+
+		resp, status, err := a.executeDashboardAddDevice(context.Background(), hc)
+		if err != nil || status != http.StatusOK || resp == nil {
+			t.Fatalf("Pen Lock add-device failed: status=%d err=%v", status, err)
+		}
+		if gotMethod != http.MethodPost || gotPath != "/api/devices" || len(gotBody) != 1 || gotBody["kind"] != penlock.KindPersonal {
+			t.Fatalf("unexpected upstream call: %s %s body=%+v", gotMethod, gotPath, gotBody)
+		}
+		if !resp.OK || resp.JoinLink != "" || resp.Token == "" || resp.ShortJoin != resp.Token ||
+			resp.Code != "k7m4-p9x2-q3w8" || resp.ExpiresAt != 1760003600 || resp.ValidUntil != "2025-10-09T09:53:20Z" {
+			t.Fatalf("unexpected Pen Lock add-device response: %+v", resp)
+		}
+		tok, err := penlock.ParseJoinToken(resp.Token)
+		if err != nil {
+			t.Fatalf("ParseJoinToken(%q): %v", resp.Token, err)
+		}
+		if tok.HasSeed() || tok.Code != "k7m4-p9x2-q3w8" || tok.GenesisAUMHash != genHash {
+			t.Fatalf("parsed token mismatch: %+v (want genesis=%x, HasSeed=false)", tok, genHash)
+		}
+	})
+
+	t.Run("penlock_fails_closed_if_control_returns_empty_code", func(t *testing.T) {
+		t.Parallel()
+		a, _, _, _, _, _, _ := newLockedOwnerAgentFixture(t, zone, now)
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return jsonResp(http.StatusCreated, `{"id":12,"code":"","expires_at":1760003600}`), nil
+		})}
+		if resp, status, err := a.executeDashboardAddDevice(context.Background(), hc); err == nil || status != http.StatusBadGateway || resp != nil {
+			t.Fatalf("empty code: resp=%+v status=%d err=%v, want 502", resp, status, err)
+		}
+	})
+
+	t.Run("penlock_fails_closed_when_snapshots_unavailable", func(t *testing.T) {
+		t.Parallel()
+		a, tlPriv, _, _, _, _, _ := newLockedOwnerAgentFixture(t, zone, now)
+		// Trigger a lock-pin violation (TKA unexpectedly disabled) so Snapshots fails closed BEFORE calling control!
+		disabledLC := newInitTestTKAClient(tlPriv)
+		disabledLC.enabled = false
+		_ = a.PenLockMgr.CheckLockPin(context.Background(), disabledLC, nil)
+		var called atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			called.Add(1)
+			return jsonResp(http.StatusCreated, `{"code":"abc"}`), nil
+		})}
+		if resp, status, err := a.executeDashboardAddDevice(context.Background(), hc); err == nil || status != http.StatusConflict || resp != nil {
+			t.Fatalf("unhealthy pin: resp=%+v status=%d err=%v, want 409", resp, status, err)
+		}
+		if called.Load() != 0 {
+			t.Fatalf("must fail closed before calling control /api/devices (called %d times)", called.Load())
+		}
+	})
+}
+
+func TestDashboardOverview_DelegatedMemberApprovalGating(t *testing.T) {
+	t.Parallel()
+	zone := "member-gating.pens.example.test"
+	now := int64(1_760_000_000)
+
+	setupDelegatedMember := func(t *testing.T, withCreds bool) (*Agent, key.TLPrivate, string, key.NodePublic, key.NodePublic, key.NodePublic, *dashboardTestTKAClient, func(context.Context) (*ipnstate.Status, error), *http.Client) {
+		t.Helper()
+		a, ownerTL, ownerEd, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+		// Strip Owner key so this device is NOT an Owner signer.
+		a.StateStore = makeStateStoreWithOwnerKey(t, key.NewTLPrivate())
+
+		bobUID := uuid.Must(uuid.NewV7()).String()
+		bobSelfNP := key.NewNode().Public()
+		bobPendPhoneNP := key.NewNode().Public()
+		bobPendSrvNP := key.NewNode().Public()
+		otherPendSrvNP := key.NewNode().Public()
+
+		if withCreds {
+			bobPub, bobPriv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, sigCredRaw, err := penlock.SignCredentialNKS(ownerTL, bobPub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			delRaw, err := penlock.SignMemberDelegation(ownerEd, penlock.MemberDelegation{
+				Version:      penlock.SchemaVersion,
+				PenZone:      zone,
+				TKAStateID:   sid[:],
+				MemberID:     bobUID,
+				Handle:       "bob",
+				MemberPubKey: bobPub,
+				AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+				TKAHead:      genHash[:],
+				IssuedAt:     now - 60,
+				ExpiresAt:    now + 30*86400,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := penlockrt.SaveMemberPrivateKey(a.Dir, bobPriv); err != nil {
+				t.Fatal(err)
+			}
+			if err := penlockrt.SaveMemberSigCredential(a.Dir, sigCredRaw); err != nil {
+				t.Fatal(err)
+			}
+			pin := a.PenLockMgr.PinStateSnapshot()
+			if pin.MemberDelegations == nil {
+				pin.MemberDelegations = map[string]string{}
+			}
+			pin.MemberDelegations[hex.EncodeToString(bobPub)] = base64.StdEncoding.EncodeToString(delRaw)
+			if err := a.PenLockMgr.SetPinState(&pin); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		topConsoleFQDN := "c123456789ab." + zone
+		lc := &dashboardTestTKAClient{
+			initTestTKAClient: newInitTestTKAClient(ownerTL),
+			filteredPeers: []*ipnstate.TKAPeer{
+				{Name: "bob-pi.nodes." + zone, NodeKey: bobPendSrvNP},
+				{Name: "carol-srv.nodes." + zone, NodeKey: otherPendSrvNP},
+			},
+		}
+		lc.enabled = true
+		lc.nodeKeySigned = true
+		st := &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: bobSelfNP, Online: true, HostName: "bob-laptop"}}
+		statusFn := func(context.Context) (*ipnstate.Status, error) { return st, nil }
+
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasPrefix(r.URL.Path, "/api/admin/") {
+				return jsonResp(http.StatusForbidden, `{"error":"forbidden"}`), nil
+			}
+			switch r.URL.Path {
+			case "/api/me":
+				return jsonResp(http.StatusOK, `{
+					"member":{"id":2,"uid":"`+bobUID+`","handle":"bob","role":"member","status":"active"},
+					"this_device":{"id":5,"kind":"personal","name":"bob-laptop"},
+					"devices":[
+						{"id":5,"member_id":2,"member":"bob","member_uid":"`+bobUID+`","kind":"personal","name":"bob-laptop"},
+						{"id":25,"member_id":2,"member":"bob","member_uid":"`+bobUID+`","kind":"server","name":"bob-pi"},
+						{"id":26,"member_id":2,"member":"bob","member_uid":"`+bobUID+`","kind":"personal","name":"bob-phone","node_key":"`+bobPendPhoneNP.String()+`"}
+					],
+					"is_admin":false,"is_owner":false
+				}`), nil
+			case "/api/directory":
+				return jsonResp(http.StatusOK, `[
+					{"name":"`+topConsoleFQDN+`","short_name":"c123456789ab","member":"bob","note":"Machine console","unlisted":true,"pen_only":true,"can_manage":true,"remove_device_id":25}
+				]`), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+		return a, ownerTL, bobUID, bobPendPhoneNP, bobPendSrvNP, otherPendSrvNP, lc, statusFn, hc
+	}
+
+	t.Run("delegated_member_main_device_can_approve_own_devices_without_owner_privileges_or_top_level_console", func(t *testing.T) {
+		t.Parallel()
+		a, _, bobUID, bobPendPhoneNP, bobPendSrvNP, otherPendSrvNP, lc, statusFn, hc := setupDelegatedMember(t, true)
+		out, status, err := a.executeDashboardOverview(context.Background(), lc, statusFn, hc)
+		if err != nil || status != http.StatusOK || out == nil {
+			t.Fatalf("delegated member overview: status=%d err=%v", status, err)
+		}
+		if out.Me.CanSignPenLock {
+			t.Fatalf("delegated member must keep CanSignPenLock=false, got %+v", out.Me)
+		}
+		if !out.Me.CanApproveOwnDevices {
+			t.Fatalf("delegated member with valid creds must have CanApproveOwnDevices=true, got %+v", out.Me)
+		}
+		byHex := make(map[string]DashboardPendingApprovalDTO, len(out.PendingApprovals))
+		for _, p := range out.PendingApprovals {
+			byHex[p.NodePubKeyHex] = p
+		}
+		otherRaw := penlock.NodePublicBytes(otherPendSrvNP)
+		if _, leaked := byHex[hex.EncodeToString(otherRaw[:])]; leaked {
+			t.Fatalf("non-admin overview must NOT expose unrelated member's pending peer: %+v", out.PendingApprovals)
+		}
+		phoneRaw := penlock.NodePublicBytes(bobPendPhoneNP)
+		phone, ok := byHex[hex.EncodeToString(phoneRaw[:])]
+		if !ok || !phone.CanApprove || phone.Kind != penlock.KindPersonal || phone.MemberUID != bobUID || phone.Handle != "bob" {
+			t.Fatalf("expected bob's pending personal device with CanApprove=true, got %+v (ok=%v)", phone, ok)
+		}
+		srvRaw := penlock.NodePublicBytes(bobPendSrvNP)
+		srv, ok := byHex[hex.EncodeToString(srvRaw[:])]
+		if !ok || !srv.CanApprove || srv.Kind != penlock.KindServer {
+			t.Fatalf("expected bob's pending server with CanApprove=true, got %+v (ok=%v)", srv, ok)
+		}
+		if srv.ConsoleFQDN != "" || srv.ConsoleSiteSASCode != "" {
+			t.Fatalf("non-owner delegated member must NOT receive top-level console_fqdn on pending server, got %+v", srv)
+		}
+		if len(out.Machines) != 0 {
+			t.Fatalf("unapproved console of pending server must not appear in machines, got %+v", out.Machines)
+		}
+	})
+
+	t.Run("secondary_member_device_without_member_creds_cannot_approve", func(t *testing.T) {
+		t.Parallel()
+		a, _, _, bobPendPhoneNP, bobPendSrvNP, _, lc, statusFn, hc := setupDelegatedMember(t, false)
+		out, status, err := a.executeDashboardOverview(context.Background(), lc, statusFn, hc)
+		if err != nil || status != http.StatusOK || out == nil {
+			t.Fatalf("secondary member overview: status=%d err=%v", status, err)
+		}
+		if out.Me.CanSignPenLock || out.Me.CanApproveOwnDevices {
+			t.Fatalf("secondary member device must have CanSignPenLock=false and CanApproveOwnDevices=false, got %+v", out.Me)
+		}
+		byHex := make(map[string]DashboardPendingApprovalDTO, len(out.PendingApprovals))
+		for _, p := range out.PendingApprovals {
+			byHex[p.NodePubKeyHex] = p
+		}
+		for _, np := range []key.NodePublic{bobPendPhoneNP, bobPendSrvNP} {
+			r := penlock.NodePublicBytes(np)
+			p, ok := byHex[hex.EncodeToString(r[:])]
+			if !ok || p.CanApprove {
+				t.Fatalf("secondary device must have CanApprove=false for %+v (ok=%v)", p, ok)
+			}
+		}
+	})
+
+	t.Run("owner_with_active_tka_key_sets_can_sign_and_can_approve_true_on_all_pending", func(t *testing.T) {
+		t.Parallel()
+		a, ownerTL, _, _, _, _, _ := newLockedOwnerAgentFixture(t, zone, now)
+		aliceUID := uuid.Must(uuid.NewV7()).String()
+		bobUID := uuid.Must(uuid.NewV7()).String()
+		selfNP := key.NewNode().Public()
+		bobSrvNP := key.NewNode().Public()
+		bobPhoneNP := key.NewNode().Public()
+		topConsoleFQDN := "c987654321ab." + zone
+
+		lc := &dashboardTestTKAClient{
+			initTestTKAClient: newInitTestTKAClient(ownerTL),
+			filteredPeers:     []*ipnstate.TKAPeer{{Name: "bob-box.nodes." + zone, NodeKey: bobSrvNP}},
+		}
+		lc.enabled = true
+		lc.nodeKeySigned = true
+		st := &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP, Online: true}}
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/api/me":
+				return jsonResp(http.StatusOK, `{"member":{"id":1,"uid":"`+aliceUID+`","handle":"alice","role":"owner"},"is_admin":true,"is_owner":true}`), nil
+			case "/api/directory":
+				return jsonResp(http.StatusOK, `[{"name":"`+topConsoleFQDN+`","short_name":"c987654321ab","member":"bob","note":"Machine console","unlisted":true,"pen_only":true,"can_manage":true,"remove_device_id":41}]`), nil
+			case "/api/admin/devices":
+				return jsonResp(http.StatusOK, `[
+					{"id":41,"member":"bob","member_uid":"`+bobUID+`","kind":"server","name":"bob-box","node_key":"`+bobSrvNP.String()+`"},
+					{"id":42,"member":"bob","member_uid":"`+bobUID+`","kind":"personal","name":"bob-phone","node_key":"`+bobPhoneNP.String()+`"}
+				]`), nil
+			case "/api/admin/members":
+				return jsonResp(http.StatusOK, `[
+					{"id":1,"uid":"`+aliceUID+`","handle":"alice","role":"owner","status":"active"},
+					{"id":2,"uid":"`+bobUID+`","handle":"bob","role":"member","status":"active"}
+				]`), nil
+			default:
+				return jsonResp(http.StatusNotFound, `{}`), nil
+			}
+		})}
+		out, status, err := a.executeDashboardOverview(context.Background(), lc, func(context.Context) (*ipnstate.Status, error) { return st, nil }, hc)
+		if err != nil || status != http.StatusOK || out == nil {
+			t.Fatalf("owner overview: status=%d err=%v", status, err)
+		}
+		if !out.Me.CanSignPenLock || !out.Me.CanApproveOwnDevices {
+			t.Fatalf("owner must have CanSignPenLock=true and CanApproveOwnDevices=true, got %+v", out.Me)
+		}
+		if len(out.PendingApprovals) != 2 {
+			t.Fatalf("expected 2 pending approvals for owner, got %+v", out.PendingApprovals)
+		}
+		for _, p := range out.PendingApprovals {
+			if !p.CanApprove {
+				t.Fatalf("owner must have CanApprove=true for %+v", p)
+			}
+			if p.Kind == penlock.KindServer && p.ConsoleFQDN != topConsoleFQDN {
+				t.Fatalf("owner should still receive top-level console_fqdn on pending server, got %+v", p)
+			}
+		}
+	})
+}

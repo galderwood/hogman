@@ -24,6 +24,7 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
+	"tailscale.com/tka"
 )
 
 const (
@@ -35,6 +36,11 @@ const (
 
 	// MemberPrivKeyFilename is the 0600 local delegated member Ed25519 key file.
 	MemberPrivKeyFilename = "member_priv.key"
+
+	// MemberSigCredFilename is the 0600 local verified Layer 1 tka.SigCredential
+	// file persisted on a delegated member's first join so the member can later
+	// self-approve additional personal devices and servers.
+	MemberSigCredFilename = "member_sigcred.bin"
 
 	// PendingPenLockInitFilename is the 0600 crash-safe genesis init journal
 	// persisting K_owner and the disablement secret BEFORE TailnetLockInit is
@@ -54,6 +60,7 @@ const (
 
 	memberPrivPrefix           = "mpriv:"
 	maxMemberPrivBytes         = 4096
+	maxMemberSigCredBytes      = 4096
 	maxPendingPenLockInitLen   = 16 << 10
 	maxPendingPenLockRelinkLen = 512 << 10
 	directKeyPrefix            = "direct:"
@@ -70,6 +77,9 @@ var (
 
 	// ErrInvalidMemberKey indicates a malformed or inconsistent member private key file.
 	ErrInvalidMemberKey = errors.New("penlock/runtime: invalid member private key")
+
+	// ErrInvalidMemberSigCred indicates a malformed or invalid member SigCredential file.
+	ErrInvalidMemberSigCred = errors.New("penlock/runtime: invalid member sig credential")
 )
 
 // PersistedChainEntry records one parent-linked AUM node in the local canonical chain map.
@@ -1018,9 +1028,136 @@ func LoadMemberPrivateKey(dir string) (ed25519.PrivateKey, error) {
 	return priv, nil
 }
 
-// WipePenLockState removes penlock.json, member_priv.key, pending_penlock_relink.json,
-// and TKA chonk state (<dir>/node/tka-profiles and <dir>/tka-profiles) during explicit
-// re-enroll or leave.
+// validateMemberSigCredBytes unmarshals and strictly validates a Layer 1
+// tka.SigCredential blob before saving or after loading from disk.
+func validateMemberSigCredBytes(raw []byte) (tka.NodeKeySignature, error) {
+	if len(raw) == 0 || len(raw) > maxMemberSigCredBytes {
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: invalid byte length %d", ErrInvalidMemberSigCred, len(raw))
+	}
+	var sigCred tka.NodeKeySignature
+	if err := sigCred.Unserialize(raw); err != nil {
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: unserialize: %v", ErrInvalidMemberSigCred, err)
+	}
+	if sigCred.SigKind != tka.SigCredential {
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: unexpected SigKind %v", ErrInvalidMemberSigCred, sigCred.SigKind)
+	}
+	if len(sigCred.WrappingPubkey) != ed25519.PublicKeySize {
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: invalid WrappingPubkey length %d", ErrInvalidMemberSigCred, len(sigCred.WrappingPubkey))
+	}
+	if len(sigCred.KeyID) != penlock.PubKeySize {
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: invalid KeyID length %d", ErrInvalidMemberSigCred, len(sigCred.KeyID))
+	}
+	if len(sigCred.Signature) == 0 {
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: empty signature", ErrInvalidMemberSigCred)
+	}
+	if len(sigCred.Pubkey) != 0 || sigCred.Nested != nil {
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: unexpected Pubkey or Nested on SigCredential", ErrInvalidMemberSigCred)
+	}
+	return sigCred, nil
+}
+
+// SaveMemberSigCredential strictly validates raw as a Layer 1 tka.SigCredential
+// and writes it atomically (0600) to <dir>/member_sigcred.bin, refusing symlinks
+// on dir or the target file.
+func SaveMemberSigCredential(dir string, raw []byte) error {
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("%w: empty state directory", ErrInvalidMemberSigCred)
+	}
+	if _, err := validateMemberSigCredBytes(raw); err != nil {
+		return err
+	}
+	if dfi, err := os.Lstat(dir); err == nil {
+		if dfi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: refusing symlink state directory", ErrInvalidMemberSigCred)
+		}
+		if !dfi.IsDir() {
+			return fmt.Errorf("%w: state path is not a directory", ErrInvalidMemberSigCred)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("penlock/runtime: stat state dir: %w", err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("penlock/runtime: create state dir: %w", err)
+	}
+	path := filepath.Join(dir, MemberSigCredFilename)
+	if lfi, err := os.Lstat(path); err == nil {
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: refusing symlink %s", ErrInvalidMemberSigCred, MemberSigCredFilename)
+		}
+		if !lfi.Mode().IsRegular() {
+			return fmt.Errorf("%w: refusing non-regular %s", ErrInvalidMemberSigCred, MemberSigCredFilename)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("penlock/runtime: stat %s: %w", MemberSigCredFilename, err)
+	}
+	return fsutil.WriteFileAtomic(path, raw, 0o600)
+}
+
+// LoadMemberSigCredential reads and strictly validates <dir>/member_sigcred.bin,
+// refusing symlinks and non-regular files. Returns os.ErrNotExist if absent.
+func LoadMemberSigCredential(dir string) (tka.NodeKeySignature, error) {
+	if strings.TrimSpace(dir) == "" {
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: empty state directory", ErrInvalidMemberSigCred)
+	}
+	dfi, err := os.Lstat(dir)
+	if err != nil {
+		return tka.NodeKeySignature{}, err
+	}
+	if dfi.Mode()&os.ModeSymlink != 0 {
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: refusing symlink state directory", ErrInvalidMemberSigCred)
+	}
+	if !dfi.IsDir() {
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: state path is not a directory", ErrInvalidMemberSigCred)
+	}
+	path := filepath.Join(dir, MemberSigCredFilename)
+	lfi, err := os.Lstat(path)
+	if err != nil {
+		return tka.NodeKeySignature{}, err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: refusing symlink %s", ErrInvalidMemberSigCred, MemberSigCredFilename)
+	}
+	if !lfi.Mode().IsRegular() {
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: refusing non-regular %s", ErrInvalidMemberSigCred, MemberSigCredFilename)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return tka.NodeKeySignature{}, err
+	}
+	defer f.Close()
+	ffi, err := f.Stat()
+	if err != nil {
+		return tka.NodeKeySignature{}, err
+	}
+	if !ffi.Mode().IsRegular() || !os.SameFile(lfi, ffi) {
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: %s changed during open", ErrInvalidMemberSigCred, MemberSigCredFilename)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxMemberSigCredBytes+1))
+	if err != nil {
+		return tka.NodeKeySignature{}, err
+	}
+	if len(data) > maxMemberSigCredBytes {
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: %s exceeds max size", ErrInvalidMemberSigCred, MemberSigCredFilename)
+	}
+	return validateMemberSigCredBytes(data)
+}
+
+// DeleteMemberSigCredential deletes <dir>/member_sigcred.bin if present.
+// Returns nil when dir is empty or the file does not exist.
+func DeleteMemberSigCredential(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	err := os.Remove(filepath.Join(dir, MemberSigCredFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// WipePenLockState removes penlock.json, member_priv.key, member_sigcred.bin,
+// pending_penlock_relink.json, and TKA chonk state (<dir>/node/tka-profiles and
+// <dir>/tka-profiles) during explicit re-enroll or leave.
 func WipePenLockState(dir string) error {
 	if strings.TrimSpace(dir) == "" {
 		return fmt.Errorf("%w: empty state directory", ErrInvalidPinState)
@@ -1038,6 +1175,7 @@ func WipePenLockState(dir string) error {
 	}
 	removeFile(filepath.Join(dir, PinStateFilename))
 	removeFile(filepath.Join(dir, MemberPrivKeyFilename))
+	removeFile(filepath.Join(dir, MemberSigCredFilename))
 	removeFile(filepath.Join(dir, PendingPenLockRelinkFilename))
 	removeDir(filepath.Join(dir, "node", "tka-profiles"))
 	removeDir(filepath.Join(dir, "tka-profiles"))

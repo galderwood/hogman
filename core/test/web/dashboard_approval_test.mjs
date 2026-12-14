@@ -185,6 +185,9 @@ async function bootDashboardApp(pendingApprovals, opts = {}) {
   const removeSiteRequests = [];
   const machineOverviewRequests = [];
   const machineShareRequests = [];
+  const addDeviceRequests = [];
+  const penOverride = opts.pen && typeof opts.pen === 'object' ? opts.pen : {};
+  const meOverride = opts.me && typeof opts.me === 'object' ? opts.me : {};
   const fetchMock = async (reqPath, fetchOpts = {}) => {
     const method = (fetchOpts.method || 'GET').toUpperCase();
     if (method === 'POST' && reqPath === '/api/auth') {
@@ -222,19 +225,26 @@ async function bootDashboardApp(pendingApprovals, opts = {}) {
         status: 200,
         async json() {
           return {
-            pen: {
-              zone,
-              pen_lock_enabled: true,
-              gate_origin: 'https://alpha.gate.example.test',
-            },
-            me: {
-              handle: 'alice',
-              role: 'owner',
-              is_owner: true,
-              is_admin: true,
-              can_sign_penlock: true,
-              owners: 1,
-            },
+            pen: Object.assign(
+              {
+                zone,
+                pen_lock_enabled: true,
+                gate_origin: 'https://alpha.gate.example.test',
+              },
+              penOverride,
+            ),
+            me: Object.assign(
+              {
+                handle: 'alice',
+                role: 'owner',
+                is_owner: true,
+                is_admin: true,
+                can_sign_penlock: true,
+                can_approve_own_devices: true,
+                owners: 1,
+              },
+              meOverride,
+            ),
             pending_approvals: pendingApprovals,
             machines,
             sites: [],
@@ -336,6 +346,26 @@ async function bootDashboardApp(pendingApprovals, opts = {}) {
         },
       };
     }
+    if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zone)}/add-device`) {
+      addDeviceRequests.push(reqPath);
+      if (opts.addDeviceHandler) {
+        return opts.addDeviceHandler();
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            token: 'alpha/k7m4-p9x2-q3w8.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+            short_join: 'alpha/k7m4-p9x2-q3w8.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+            join_link: '',
+            code: 'k7m4-p9x2-q3w8',
+            expires_at: Math.floor(Date.now() / 1000) + 900,
+          };
+        },
+      };
+    }
     throw new Error(`unexpected fetch: ${method} ${reqPath}`);
   };
 
@@ -367,6 +397,7 @@ async function bootDashboardApp(pendingApprovals, opts = {}) {
     removeSiteRequests,
     machineOverviewRequests,
     machineShareRequests,
+    addDeviceRequests,
   };
 }
 
@@ -803,4 +834,234 @@ test('share port and folder modals show spinner, polite status line, and disable
   assert.equal(byId.get('folder-path-input').disabled, false);
   assert.equal(machineShareRequests.length, 4);
   assert.equal(shareResponses.length, 4);
+});
+
+test('delegated member can approve own pending devices/servers while Members/Invite stay locked to owners', async () => {
+  const { byId, approveRequests } = await bootDashboardApp(
+    [
+      {
+        node_pubkey_hex: '11'.repeat(32),
+        device_id: 201,
+        member_uid: '0195a000-0000-7000-8000-000000000099',
+        device_name: 'bob-tablet',
+        handle: 'bob',
+        kind: 'personal',
+        sas_code: '111-222',
+        sas_words: ['acorn', 'agate', 'alder', 'amber'],
+        can_approve: true,
+        can_reject: true,
+      },
+      {
+        node_pubkey_hex: '22'.repeat(32),
+        device_id: 202,
+        member_uid: '0195a000-0000-7000-8000-000000000099',
+        device_name: 'bob-pi',
+        handle: 'bob',
+        kind: 'server',
+        sas_code: '333-444',
+        sas_words: ['birch', 'cedar', 'elm', 'maple'],
+        console_fqdn: '',
+        console_short_name: '',
+        console_site_sas_code: '',
+        console_site_sas_words: '',
+        can_approve: true,
+        can_reject: true,
+      },
+    ],
+    {
+      me: {
+        handle: 'bob',
+        role: 'member',
+        is_owner: false,
+        is_admin: false,
+        can_sign_penlock: false,
+        can_approve_own_devices: true,
+      },
+    },
+  );
+
+  // Members nav stays hidden and Invite submit stays disabled (owner-only).
+  assert.equal(byId.get('nav-members').hidden, true);
+  assert.equal(byId.get('invite-submit-btn').disabled, true);
+  assert.equal(byId.get('invite-handle').disabled, true);
+
+  // Delegated member with can_approve_own_devices=true can generate server connect commands.
+  assert.equal(byId.get('connect-nonsigner-note').hidden, true);
+  assert.equal(byId.get('connect-code-controls').hidden, false);
+  assert.equal(byId.get('connect-gen-code-btn').disabled, false);
+
+  // Personal device card renders Approve button and submits cleanly.
+  const devCard = byId.get('devices-pending-list').children[0];
+  const devApproveBtn = findButton(devCard, 'Approve');
+  assert.ok(devApproveBtn, 'delegated member should see Approve button on own pending personal device');
+  await devApproveBtn.dispatch('click');
+  await flushMicrotasks();
+
+  // Server card renders Approve button (device SAS only, no top-level console) and submits cleanly.
+  const srvCard = byId.get('servers-pending-list').children[0];
+  const srvApproveBtn = findButton(srvCard, 'Approve');
+  assert.ok(srvApproveBtn, 'delegated member should see Approve button on own pending server');
+  await srvApproveBtn.dispatch('click');
+  await flushMicrotasks();
+
+  assert.equal(approveRequests.length, 2);
+  assert.equal(approveRequests[0].kind, 'personal');
+  assert.equal(approveRequests[0].verified_sas, '111-222');
+  assert.equal(approveRequests[1].kind, 'server');
+  assert.equal(approveRequests[1].verified_sas, '333-444');
+  assert.equal(approveRequests[1].console_fqdn, '');
+  assert.equal(Object.prototype.hasOwnProperty.call(approveRequests[1], 'verified_console_site_sas'), false);
+});
+
+test('non-signer secondary device hides Approve button and shows clear main-device message', async () => {
+  const { byId } = await bootDashboardApp(
+    [
+      {
+        node_pubkey_hex: '33'.repeat(32),
+        device_id: 203,
+        member_uid: '0195a000-0000-7000-8000-000000000099',
+        device_name: 'bob-ipad',
+        handle: 'bob',
+        kind: 'personal',
+        sas_code: '555-666',
+        sas_words: ['oak', 'pine', 'spruce', 'willow'],
+        can_approve: false,
+        can_reject: true,
+      },
+    ],
+    {
+      me: {
+        handle: 'bob',
+        role: 'member',
+        is_owner: false,
+        is_admin: false,
+        can_sign_penlock: false,
+        can_approve_own_devices: false,
+      },
+    },
+  );
+
+  const card = byId.get('devices-pending-list').children[0];
+  assert.equal(findButton(card, 'Approve'), null, 'non-signer secondary device must not show Approve button');
+  assert.match(
+    collectText(card),
+    /Approve this from your main device with Pen Lock signing enabled \(or ask a pen owner\)\./,
+  );
+  assert.equal(byId.get('connect-gen-code-btn').disabled, true);
+  assert.equal(byId.get('connect-nonsigner-note').hidden, false);
+});
+
+test('requestAddDeviceLink handles Pen Lock token with empty join_link and dynamic note for signer vs non-signer', async () => {
+  const penLockToken = 'alpha/k7m4-p9x2-q3w8.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+
+  // 1. Delegated member (can_approve_own_devices=true, can_sign_penlock=false) on Pen Lock pen.
+  const signer = await bootDashboardApp([], {
+    me: {
+      handle: 'bob',
+      role: 'member',
+      is_owner: false,
+      is_admin: false,
+      can_sign_penlock: false,
+      can_approve_own_devices: true,
+    },
+    addDeviceHandler: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ok: true,
+          token: penLockToken,
+          short_join: penLockToken,
+          join_link: '',
+          code: 'k7m4-p9x2-q3w8',
+          expires_at: Math.floor(Date.now() / 1000) + 900,
+        };
+      },
+    }),
+  });
+
+  await signer.byId.get('add-device-btn').dispatch('click');
+  await flushMicrotasks();
+
+  assert.equal(signer.byId.get('add-device-error').hidden, true, 'Pen Lock token with empty join_link must succeed');
+  assert.equal(signer.byId.get('add-device-result').hidden, false);
+  assert.equal(signer.byId.get('add-device-link-box').hidden, true, 'legacy browser link box must be hidden on Pen Lock');
+  assert.equal(signer.byId.get('add-device-link-value').textContent, '');
+  assert.equal(signer.byId.get('add-device-short-box').hidden, false);
+  assert.equal(signer.byId.get('add-device-short-value').textContent, penLockToken);
+  assert.equal(signer.byId.get('add-device-cli-box').hidden, false);
+  assert.equal(signer.byId.get('add-device-cli-value').textContent, 'hogman join ' + penLockToken);
+  assert.equal(signer.byId.get('add-device-penlock-note').hidden, false);
+  assert.equal(
+    signer.byId.get('add-device-penlock-note').textContent,
+    'Once it connects, approve it from Waiting for your approval above on this device.',
+  );
+
+  // 2. Non-signer secondary device on Pen Lock pen shows main-device / owner note.
+  const nonSigner = await bootDashboardApp([], {
+    me: {
+      handle: 'bob',
+      role: 'member',
+      is_owner: false,
+      is_admin: false,
+      can_sign_penlock: false,
+      can_approve_own_devices: false,
+    },
+    addDeviceHandler: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ok: true,
+          token: penLockToken,
+          short_join: penLockToken,
+          join_link: '',
+          code: 'k7m4-p9x2-q3w8',
+          expires_at: Math.floor(Date.now() / 1000) + 900,
+        };
+      },
+    }),
+  });
+
+  await nonSigner.byId.get('add-device-btn').dispatch('click');
+  await flushMicrotasks();
+
+  assert.equal(nonSigner.byId.get('add-device-error').hidden, true);
+  assert.equal(nonSigner.byId.get('add-device-link-box').hidden, true);
+  assert.equal(nonSigner.byId.get('add-device-cli-value').textContent, 'hogman join ' + penLockToken);
+  assert.equal(
+    nonSigner.byId.get('add-device-penlock-note').textContent,
+    'Once it connects, approve it from your main device (or ask a pen owner).',
+  );
+
+  // 3. Unlocked pen preserves legacy browser join_link box and hides Pen Lock note.
+  const unlocked = await bootDashboardApp([], {
+    pen: { pen_lock_enabled: false },
+    me: { can_sign_penlock: false, can_approve_own_devices: false },
+    addDeviceHandler: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ok: true,
+          join_link: 'https://alpha.gate.example.test/join#d=k7m4-p9x2-q3w8',
+          short_join: 'alpha/k7m4-p9x2-q3w8',
+          code: 'k7m4-p9x2-q3w8',
+          expires_at: Math.floor(Date.now() / 1000) + 900,
+        };
+      },
+    }),
+  });
+
+  await unlocked.byId.get('add-device-btn').dispatch('click');
+  await flushMicrotasks();
+
+  assert.equal(unlocked.byId.get('add-device-error').hidden, true);
+  assert.equal(unlocked.byId.get('add-device-link-box').hidden, false);
+  assert.equal(
+    unlocked.byId.get('add-device-link-value').textContent,
+    'https://alpha.gate.example.test/join#d=k7m4-p9x2-q3w8',
+  );
+  assert.equal(unlocked.byId.get('add-device-cli-value').textContent, 'hogman join alpha/k7m4-p9x2-q3w8');
+  assert.equal(unlocked.byId.get('add-device-penlock-note').hidden, true);
 });

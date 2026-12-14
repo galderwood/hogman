@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/galderwood/hogman/core/internal/clierr"
@@ -29,20 +30,29 @@ usage:
   hogman share stop <name>                             take a share down and give its name back
 
 First connect this computer as a server with 'hogman join --server <code>'.
-<target> is a port on this computer (3000), a local web address
-(http://localhost:8080), a unix:// socket, or a folder (~/Photos or ./site).
+<target> is a port on this computer (3000), a local or LAN web address
+(http://localhost:8080, https://192.168.1.10:8006), a unix:// socket, or a
+folder (~/Photos or ./site).
 <name> becomes https://<name>.<pen-zone>, open to everyone in the pen.
 Note: <name> is publicly visible in certificate logs (contents stay private);
 don't put anything sensitive in it.
 
+For an https:// LAN upstream with a self-signed certificate, 'hogman share'
+probes the certificate and asks for interactive confirmation to pin its leaf
+public key (SPKI SHA-256). Non-interactive runs must pass --upstream-cert-sha256
+or --upstream-ca explicitly.
+
 options:
-  --private-name      use a random hostname so the friendly name stays inside the pen (pair with --note "Label" for the portal directory). Does not hide the pen name, site count, or issuance/renewal timing in certificate logs, and does not change certificate caps.
-  --note TEXT         short one-line description shown on the pen's home page (--note "" clears it)
-  --pen ZONE          which connected server pen (short name or full zone; or set HOGMAN_PEN)
-  --state-dir DIR     serve in sealed foreground mode using this enrolled server state directory
-  --upstream-host H   optional Host header to send to a unix:// upstream (default: <name>.<zone>)
-  --identity-headers  pass verified X-Hogman-* caller identity headers to a local upstream target (use sealed unix:// mode for automatic sign-in)
-  --force             with stop, remove locally from pen.json if the host daemon is stopped
+  --private-name              use a random hostname so the friendly name stays inside the pen (pair with --note "Label" for the portal directory). Does not hide the pen name, site count, or issuance/renewal timing in certificate logs, and does not change certificate caps.
+  --note TEXT                 short one-line description shown on the pen's home page (--note "" clears it)
+  --pen ZONE                  which connected server pen (short name or full zone; or set HOGMAN_PEN)
+  --state-dir DIR             serve in sealed foreground mode using this enrolled server state directory
+  --upstream-host H           optional Host header to send to a unix:// upstream (default: <name>.<zone>)
+  --upstream-cert-sha256 HEX  pin an https:// upstream's leaf certificate SPKI SHA-256 fingerprint (64 hex chars; not whole-cert DER SHA-256; survives cert renewal on the same key)
+  --upstream-ca FILE          PEM CA certificate file used only for this share's https:// upstream (keeps hostname/IP verification on; never added to system roots)
+  --upstream-servername HOST  TLS ServerName (SNI and hostname verification target) for an https:// upstream (useful with --upstream-ca when a LAN cert has no IP SAN)
+  --identity-headers          pass verified X-Hogman-* caller identity headers to a local upstream target (use sealed unix:// mode for automatic sign-in)
+  --force                     with stop, remove locally from pen.json if the host daemon is stopped
 `
 
 var (
@@ -78,6 +88,8 @@ func IsBlockedMetadataHost(host string) bool {
 	return h == "metadata.google.internal" || h == "metadata.goog" || h == "instance-data"
 }
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
 // IsAllowedIP reports whether addr is a local or private LAN address suitable
 // as a share target: loopback (127.0.0.0/8, ::1), RFC 1918 (10/8, 172.16/12,
 // 192.168/16), IPv6 ULA (fc00::/7), or link-local LAN (169.254/16, fe80::/10)
@@ -95,6 +107,26 @@ func IsAllowedIP(addr netip.Addr) bool {
 		return false
 	}
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
+// IsAllowedPinnedHTTPSIP reports whether addr is strictly a loopback
+// (127.0.0.0/8, ::1) or private LAN address (RFC 1918 10/8, 172.16/12,
+// 192.168/16, or IPv6 ULA fc00::/7) permitted for pinned or custom-CA HTTPS
+// upstreams. It rejects zones, cloud metadata IPs, unspecified/multicast IPs,
+// all link-local ranges (169.254.0.0/16 and fe80::/10), CGNAT (100.64.0.0/10),
+// and public internet addresses.
+func IsAllowedPinnedHTTPSIP(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	ip := addr.Unmap()
+	if blockedMetadataIPs[ip] || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return false
+	}
+	if cgnatPrefix.Contains(ip) {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate()
 }
 
 // IsLoopbackIP reports whether addr is strictly a loopback address (127.0.0.0/8
@@ -150,6 +182,25 @@ func LocalOrLANDialContext(lookup func(context.Context, string) ([]net.IPAddr, e
 	return shareDialContext(IsAllowedIP, "only local and private LAN targets are allowed", wrapped, dial)
 }
 
+// PinnedHTTPSDialContext enforces at dial time (after resolving DNS and via
+// net.Dialer.Control right before OS connect) that pinned or custom-CA HTTPS
+// upstreams only ever connect to loopback or private LAN addresses
+// (RFC 1918 / IPv6 ULA), denying public IPs, CGNAT, cloud metadata, and all
+// link-local addresses (169.254/16 and fe80::/10).
+func PinnedHTTPSDialContext(lookup func(context.Context, string) ([]net.IPAddr, error), dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	baseLookup := lookup
+	if baseLookup == nil {
+		baseLookup = net.DefaultResolver.LookupIPAddr
+	}
+	wrapped := func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		if loopbackdns.IsLocalhostName(host) {
+			return loopbackdns.LookupIPAddr(ctx, host)
+		}
+		return baseLookup(ctx, host)
+	}
+	return shareDialContext(IsAllowedPinnedHTTPSIP, "pinned or custom-CA HTTPS targets must be loopback or private LAN addresses (RFC 1918 / ULA)", wrapped, dial)
+}
+
 // LoopbackOnlyDialContext enforces at dial time that upstream connections only
 // ever reach loopback addresses (127.0.0.0/8 or ::1). When lookup is nil, it
 // uses the non-forwarding loopbackdns resolver so hostnames never leak
@@ -161,12 +212,32 @@ func LoopbackOnlyDialContext(lookup func(context.Context, string) ([]net.IPAddr,
 	return shareDialContext(IsLoopbackIP, "--identity-headers requires a loopback target", lookup, dial)
 }
 
+func dialControlFunc(allowIP func(netip.Addr) bool, reason string) func(string, string, syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return clierr.WrapErrorf(ErrUpstreamTargetDisallowed, "refusing to connect to invalid address %q (%s)", address, reason)
+		}
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !allowIP(ip) {
+			return clierr.WrapErrorf(ErrUpstreamTargetDisallowed, "refusing to connect to disallowed address %q (%s)", host, reason)
+		}
+		return nil
+	}
+}
+
 func shareDialContext(allowIP func(netip.Addr) bool, reason string, lookup func(context.Context, string) ([]net.IPAddr, error), dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
 	if lookup == nil {
 		lookup = net.DefaultResolver.LookupIPAddr
 	}
 	if dial == nil {
-		d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		d := &net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+			// Defense-in-depth: re-verify the concrete target IP right before
+			// OS connect() so no resolver/socket seam can bypass allowIP.
+			Control: dialControlFunc(allowIP, reason),
+		}
 		dial = d.DialContext
 	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -175,12 +246,12 @@ func shareDialContext(allowIP func(netip.Addr) bool, reason string, lookup func(
 			return nil, err
 		}
 		if IsBlockedMetadataHost(host) {
-			return nil, clierr.Errorf("refusing to proxy to cloud metadata host %q", host)
+			return nil, clierr.WrapErrorf(ErrUpstreamTargetDisallowed, "refusing to proxy to cloud metadata host %q", host)
 		}
 		var targets []string
 		if ip, err := netip.ParseAddr(host); err == nil {
 			if !allowIP(ip) {
-				return nil, clierr.Errorf("refusing to proxy to disallowed address %q (%s)", host, reason)
+				return nil, clierr.WrapErrorf(ErrUpstreamTargetDisallowed, "refusing to proxy to disallowed address %q (%s)", host, reason)
 			}
 			if ip.Zone() != "" {
 				targets = []string{ip.String()}
@@ -198,14 +269,14 @@ func shareDialContext(allowIP func(netip.Addr) bool, reason string, lookup func(
 			for _, r := range resolved {
 				ip, ok := netip.AddrFromSlice(r.IP)
 				if !ok {
-					return nil, clierr.Errorf("refusing to proxy to invalid resolved address for %q", host)
+					return nil, clierr.WrapErrorf(ErrUpstreamTargetDisallowed, "refusing to proxy to invalid resolved address for %q", host)
 				}
 				ip = ip.Unmap()
 				if r.Zone != "" {
 					ip = ip.WithZone(r.Zone)
 				}
 				if !allowIP(ip) {
-					return nil, clierr.Errorf("refusing to proxy to disallowed address %s resolved for %q (%s)", ip, host, reason)
+					return nil, clierr.WrapErrorf(ErrUpstreamTargetDisallowed, "refusing to proxy to disallowed address %s resolved for %q (%s)", ip, host, reason)
 				}
 				targets = append(targets, ip.String())
 			}

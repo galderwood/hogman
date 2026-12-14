@@ -149,18 +149,21 @@ func (c *AgentConfig) InZone(host string) bool {
 
 // ShareConfig holds one local share's configuration on disk.
 type ShareConfig struct {
-	Name              string `json:"name"`
-	PrivateName       bool   `json:"private_name,omitempty"`
-	BootstrapHostname string `json:"bootstrap_hostname,omitempty"`
-	Zone              string `json:"zone"`
-	LoginServer       string `json:"login_server"`
-	DNSServer         string `json:"dns_server"`
-	Target            string `json:"target"` // http://host:port, unix:///path/to.sock, or an absolute folder path
-	Folder            bool   `json:"folder,omitempty"`
-	Note              string `json:"note,omitempty"`
-	ControlCA         string `json:"control_ca,omitempty"`
-	UpstreamHost      string `json:"upstream_host,omitempty"`
-	IdentityHeaders   bool   `json:"identity_headers,omitempty"`
+	Name               string `json:"name"`
+	PrivateName        bool   `json:"private_name,omitempty"`
+	BootstrapHostname  string `json:"bootstrap_hostname,omitempty"`
+	Zone               string `json:"zone"`
+	LoginServer        string `json:"login_server"`
+	DNSServer          string `json:"dns_server"`
+	Target             string `json:"target"` // http(s)://host:port, unix:///path/to.sock, or an absolute folder path
+	Folder             bool   `json:"folder,omitempty"`
+	Note               string `json:"note,omitempty"`
+	ControlCA          string `json:"control_ca,omitempty"`
+	UpstreamHost       string `json:"upstream_host,omitempty"`
+	IdentityHeaders    bool   `json:"identity_headers,omitempty"`
+	UpstreamCertSHA256 string `json:"upstream_cert_sha256,omitempty"`
+	UpstreamCAPEM      string `json:"upstream_ca_pem,omitempty"`
+	UpstreamServerName string `json:"upstream_servername,omitempty"`
 }
 
 func (c *ShareConfig) FQDN() string { return c.Name + "." + c.Zone }

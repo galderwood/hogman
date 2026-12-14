@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -2191,5 +2192,229 @@ func TestEnsureShareIdempotentRestartAndValidation(t *testing.T) {
 	}
 	if len(penCfg.Shares) != 2 {
 		t.Fatalf("pen.json shares = %+v, want exactly 2 (no duplicates)", penCfg.Shares)
+	}
+}
+
+func TestDaemonPinnedHTTPSUpstreamEndToEndAndRegistrarPrivacy(t *testing.T) {
+	t.Parallel()
+	const zone = "lanhttps.pens.example.test"
+
+	ca := newTestCA(t)
+	fx := newZoneFixture(t, zone)
+	api := newMockPenMeshAPI(zone)
+	api.memberUID = fx.aliceUID
+	base := state.HostsBaseIn(t.TempDir())
+
+	rt := newFakePenRuntime(t, zone, fx, false)
+	rt.api = api
+	d, err := NewDaemon(DaemonConfig{
+		HostsBase: base,
+		Now:       func() time.Time { return time.Unix(fx.now, 0) },
+		OpenPenRuntime: func(_ context.Context, _ PenRuntimeOpenParams) (PenRuntime, error) {
+			return rt, nil
+		},
+		NewHostCertManager: ca.certFactory(t, nil),
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		_ = d.Close()
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	if _, err := d.ConnectPen(context.Background(), ConnectRequest{
+		Zone:        zone,
+		LoginServer: "https://control.example.test",
+		NoConsole:   true,
+	}); err != nil {
+		t.Fatalf("ConnectPen: %v", err)
+	}
+
+	// Self-signed local HTTPS upstream with hot-swappable cert.
+	newSelfSigned := func(cn string) (tls.Certificate, string) {
+		t.Helper()
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: cn},
+			DNSNames:              []string{cn},
+			IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(24 * time.Hour),
+			KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin, err := share.CertSPKISHA256(leaf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv, Leaf: leaf}, pin
+	}
+
+	certA, pinA := newSelfSigned("appliance-a.lan")
+	certB, pinB := newSelfSigned("appliance-b.lan")
+	var activeCert atomic.Pointer[tls.Certificate]
+	activeCert.Store(&certA)
+
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "lan-https-body")
+	}))
+	upstream.Config.SetKeepAlivesEnabled(false)
+	upstream.Listener = tls.NewListener(upstream.Listener, &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return activeCert.Load(), nil
+		},
+	})
+	upstream.Start()
+	upstream.URL = "https://" + upstream.Listener.Addr().String()
+	defer upstream.Close()
+
+	// Add pinned share with non-canonical pin; daemon normalizes and persists locally.
+	res, err := d.AddShare(context.Background(), zone, ShareSpec{
+		Name:               "proxmox",
+		Target:             upstream.URL,
+		Note:               "LAN console",
+		UpstreamCertSHA256: "SHA256:" + strings.ToUpper(pinA),
+		UpstreamServerName: "APPLIANCE-A.LAN.",
+	})
+	if err != nil {
+		t.Fatalf("AddShare(pinned): %v", err)
+	}
+	if res.Share.UpstreamCertSHA256 != pinA || res.Share.UpstreamServerName != "appliance-a.lan" {
+		t.Fatalf("AddShare did not normalize TLS fields: %+v", res.Share)
+	}
+
+	// Verify registrar POST /api/names NEVER receives pin, CA PEM, servername, or target!
+	for _, call := range api.snapshotCalls() {
+		if call.Method == http.MethodPost && call.Path == "/api/names" {
+			for _, forbidden := range []string{"upstream_cert_sha256", "upstream_ca_pem", "upstream_servername", "target", "insecure"} {
+				if _, exists := call.Body[forbidden]; exists {
+					t.Fatalf("POST /api/names leaked local-only field %q: %+v", forbidden, call.Body)
+				}
+			}
+		}
+	}
+
+	// 1. Live end-to-end request through hostd TLS listener -> pinned upstream succeeds (200).
+	fqdn := "proxmox." + zone
+	resp, body, err := doTLSGet(t, ca, rt.addr(), fqdn, fqdn, "/", nil)
+	if err != nil {
+		t.Fatalf("doTLSGet(matching pin): %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || body != "lan-https-body" {
+		t.Fatalf("matching pin response = %d %q, want 200 lan-https-body", resp.StatusCode, body)
+	}
+
+	// 2. Upstream switches to a different key pair -> fails closed with 502 and specific message.
+	activeCert.Store(&certB)
+	resp, body, err = doTLSGet(t, ca, rt.addr(), fqdn, fqdn, "/", nil)
+	if err != nil {
+		t.Fatalf("doTLSGet(mismatched pin): %v", err)
+	}
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(body, "upstream certificate changed (pinned public key mismatch)") {
+		t.Fatalf("mismatched pin response = %d %q, want 502 pinned mismatch", resp.StatusCode, body)
+	}
+
+	// 3. EnsureShare updates pin in place (zero new /api/names claims) and traffic recovers cleanly.
+	callsBeforeEnsure := len(api.snapshotCalls())
+	upd, err := d.EnsureShare(context.Background(), zone, ShareSpec{
+		Name:               "proxmox",
+		Target:             upstream.URL,
+		Note:               "LAN console",
+		UpstreamCertSHA256: pinB,
+		UpstreamServerName: "appliance-b.lan",
+	})
+	if err != nil {
+		t.Fatalf("EnsureShare(update pin): %v", err)
+	}
+	if upd.Share.UpstreamCertSHA256 != pinB || upd.Share.UpstreamServerName != "appliance-b.lan" {
+		t.Fatalf("EnsureShare updated share = %+v", upd.Share)
+	}
+	for _, call := range api.snapshotCalls()[callsBeforeEnsure:] {
+		if call.Method == http.MethodPost && call.Path == "/api/names" {
+			t.Fatalf("EnsureShare pin update unexpectedly called POST /api/names: %+v", call)
+		}
+	}
+	resp, body, err = doTLSGet(t, ca, rt.addr(), fqdn, fqdn, "/", nil)
+	if err != nil {
+		t.Fatalf("doTLSGet(after EnsureShare pin update): %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || body != "lan-https-body" {
+		t.Fatalf("post-EnsureShare response = %d %q, want 200 lan-https-body", resp.StatusCode, body)
+	}
+
+	// 4. EnsureShare switching from pin to custom CA PEM (using certB as its own CA) works in place.
+	caBPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certB.Leaf.Raw}))
+	updCA, err := d.EnsureShare(context.Background(), zone, ShareSpec{
+		Name:               "proxmox",
+		Target:             upstream.URL,
+		Note:               "LAN console",
+		UpstreamCAPEM:      caBPEM,
+		UpstreamServerName: "appliance-b.lan",
+	})
+	if err != nil {
+		t.Fatalf("EnsureShare(switch to CA): %v", err)
+	}
+	if updCA.Share.UpstreamCertSHA256 != "" || updCA.Share.UpstreamCAPEM != caBPEM {
+		t.Fatalf("EnsureShare CA switch = %+v", updCA.Share)
+	}
+	resp, body, err = doTLSGet(t, ca, rt.addr(), fqdn, fqdn, "/", nil)
+	if err != nil {
+		t.Fatalf("doTLSGet(custom CA): %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || body != "lan-https-body" {
+		t.Fatalf("custom CA response = %d %q, want 200 lan-https-body", resp.StatusCode, body)
+	}
+
+	// 5. Persisted pen.json holds canonical values and reloads strictly across daemon restart.
+	persisted, err := LoadPenConfig(base, zone)
+	if err != nil {
+		t.Fatalf("LoadPenConfig: %v", err)
+	}
+	if len(persisted.Shares) != 1 || persisted.Shares[0].UpstreamCAPEM != caBPEM || persisted.Shares[0].UpstreamCertSHA256 != "" || persisted.Shares[0].UpstreamServerName != "appliance-b.lan" {
+		t.Fatalf("persisted shares = %+v", persisted.Shares)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("d.Close: %v", err)
+	}
+	rt2 := newFakePenRuntime(t, zone, fx, false)
+	rt2.api = api
+	d2, err := NewDaemon(DaemonConfig{
+		HostsBase: base,
+		Now:       func() time.Time { return time.Unix(fx.now, 0) },
+		OpenPenRuntime: func(_ context.Context, _ PenRuntimeOpenParams) (PenRuntime, error) {
+			return rt2, nil
+		},
+		NewHostCertManager: ca.certFactory(t, nil),
+	})
+	if err != nil {
+		t.Fatalf("NewDaemon(reload): %v", err)
+	}
+	defer func() { _ = d2.Close() }()
+	if err := d2.Start(context.Background()); err != nil {
+		t.Fatalf("d2.Start: %v", err)
+	}
+	resp, body, err = doTLSGet(t, ca, rt2.addr(), fqdn, fqdn, "/", nil)
+	if err != nil {
+		t.Fatalf("doTLSGet(reloaded daemon): %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || body != "lan-https-body" {
+		t.Fatalf("reloaded daemon response = %d %q, want 200 lan-https-body", resp.StatusCode, body)
 	}
 }

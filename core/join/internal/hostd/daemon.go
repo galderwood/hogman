@@ -1510,7 +1510,7 @@ func (d *Daemon) EnsureShare(ctx context.Context, zone string, spec ShareSpec) (
 	if !spec.Private && (spec.Unlisted || spec.PenOnly) {
 		return nil, fmt.Errorf("%w: unlisted and pen_only are only valid on private shares", ErrInvalidShareSpec)
 	}
-	if err := validateShareTargetSpec(spec); err != nil {
+	if err := validateShareTargetSpec(&spec); err != nil {
 		return nil, err
 	}
 
@@ -1565,7 +1565,11 @@ func (d *Daemon) EnsureShare(ctx context.Context, zone string, spec ShareSpec) (
 		default:
 			var matched []ShareSpec
 			for _, sh := range privShares {
-				if sh.Target == spec.Target && sh.Folder == spec.Folder && sh.UpstreamHost == spec.UpstreamHost && sh.IdentityHeaders == spec.IdentityHeaders {
+				if sh.Target == spec.Target && sh.Folder == spec.Folder &&
+					sh.UpstreamHost == spec.UpstreamHost && sh.IdentityHeaders == spec.IdentityHeaders &&
+					sh.UpstreamCertSHA256 == spec.UpstreamCertSHA256 &&
+					sh.UpstreamCAPEM == spec.UpstreamCAPEM &&
+					sh.UpstreamServerName == spec.UpstreamServerName {
 					matched = append(matched, sh)
 				}
 			}
@@ -1591,6 +1595,9 @@ func (d *Daemon) EnsureShare(ctx context.Context, zone string, spec ShareSpec) (
 	desired.Note = spec.Note
 	desired.UpstreamHost = spec.UpstreamHost
 	desired.IdentityHeaders = spec.IdentityHeaders
+	desired.UpstreamCertSHA256 = spec.UpstreamCertSHA256
+	desired.UpstreamCAPEM = spec.UpstreamCAPEM
+	desired.UpstreamServerName = spec.UpstreamServerName
 
 	if desired == existing {
 		if err := runner.certs.AddHost(opCtx, existing.FQDN); err != nil {
@@ -1722,7 +1729,7 @@ func (d *Daemon) addShareLocked(ctx context.Context, zone string, spec ShareSpec
 	if !spec.Private && (spec.Unlisted || spec.PenOnly) {
 		return nil, fmt.Errorf("%w: unlisted and pen_only are only valid on private shares", ErrInvalidShareSpec)
 	}
-	if err := validateShareTargetSpec(spec); err != nil {
+	if err := validateShareTargetSpec(&spec); err != nil {
 		return nil, err
 	}
 
@@ -2157,14 +2164,17 @@ func (d *Daemon) buildShareHandler(zone string, spec ShareSpec, rt PenRuntime) (
 		name = strings.TrimSuffix(spec.FQDN, "."+zone)
 	}
 	sc := &state.ShareConfig{
-		Name:            name,
-		PrivateName:     spec.Private,
-		Zone:            zone,
-		Target:          spec.Target,
-		Folder:          spec.Folder,
-		Note:            spec.Note,
-		UpstreamHost:    spec.UpstreamHost,
-		IdentityHeaders: spec.IdentityHeaders,
+		Name:               name,
+		PrivateName:        spec.Private,
+		Zone:               zone,
+		Target:             spec.Target,
+		Folder:             spec.Folder,
+		Note:               spec.Note,
+		UpstreamHost:       spec.UpstreamHost,
+		IdentityHeaders:    spec.IdentityHeaders,
+		UpstreamCertSHA256: spec.UpstreamCertSHA256,
+		UpstreamCAPEM:      spec.UpstreamCAPEM,
+		UpstreamServerName: spec.UpstreamServerName,
 	}
 
 	var (
@@ -2313,7 +2323,10 @@ func (d *Daemon) runNameClaim(ctx context.Context, fn func() (int, error)) error
 	return err
 }
 
-func validateShareTargetSpec(spec ShareSpec) error {
+func validateShareTargetSpec(spec *ShareSpec) error {
+	if spec == nil {
+		return fmt.Errorf("%w: share spec is required", ErrInvalidShareSpec)
+	}
 	if spec.UpstreamHost != "" {
 		if spec.Folder || !strings.HasPrefix(spec.Target, "unix://") {
 			return fmt.Errorf("%w: --upstream-host is only supported for unix:// share targets", ErrInvalidShareSpec)
@@ -2327,6 +2340,19 @@ func validateShareTargetSpec(spec ShareSpec) error {
 			return fmt.Errorf("%w: %v", ErrInvalidShareSpec, err)
 		}
 	}
+	normPin, normCA, normSNI, err := share.ValidateUpstreamTLSOptions(
+		spec.Target,
+		spec.Folder,
+		spec.UpstreamCertSHA256,
+		spec.UpstreamCAPEM,
+		spec.UpstreamServerName,
+	)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidShareSpec, err)
+	}
+	spec.UpstreamCertSHA256 = normPin
+	spec.UpstreamCAPEM = normCA
+	spec.UpstreamServerName = normSNI
 	if spec.Folder {
 		fi, err := os.Stat(spec.Target)
 		if err != nil || !fi.IsDir() {
@@ -2359,8 +2385,14 @@ func validateShareTargetSpec(spec ShareSpec) error {
 	if share.IsBlockedMetadataHost(u.Hostname()) {
 		return fmt.Errorf("%w: cloud metadata target %q forbidden", ErrInvalidShareSpec, spec.Target)
 	}
-	if ip, err := netip.ParseAddr(u.Hostname()); err == nil && !share.IsAllowedIP(ip) {
-		return fmt.Errorf("%w: target %q is not a local or private LAN address", ErrInvalidShareSpec, spec.Target)
+	if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
+		if spec.UpstreamCertSHA256 != "" || spec.UpstreamCAPEM != "" {
+			if !share.IsAllowedPinnedHTTPSIP(ip) {
+				return fmt.Errorf("%w: pinned or custom-CA HTTPS target %q must be a loopback or private LAN address (RFC 1918 / ULA)", ErrInvalidShareSpec, spec.Target)
+			}
+		} else if !share.IsAllowedIP(ip) {
+			return fmt.Errorf("%w: target %q is not a local or private LAN address", ErrInvalidShareSpec, spec.Target)
+		}
 	}
 	return nil
 }

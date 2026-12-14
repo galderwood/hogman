@@ -1538,3 +1538,141 @@ func TestServerProtectsLegacyHogmanSharesDirectory(t *testing.T) {
 		t.Fatalf("AddShare must not be invoked for legacy hogman-shares; got %+v", backend.addedShares)
 	}
 }
+
+func TestConsoleRejectsUpstreamTLSAndInsecureFields(t *testing.T) {
+	t.Parallel()
+	const (
+		zone        = "alpha.pen.example.test"
+		consoleFQDN = "k7x9m2p4q8r1.alpha.pen.example.test"
+		dummyPin    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	)
+
+	backend := &fakeBackend{
+		status: hostd.DaemonStatus{
+			PrimaryPen: zone,
+			Pens: []hostd.PenSummary{{
+				Zone:           zone,
+				Primary:        true,
+				PenLocked:      true,
+				ConsoleFQDN:    consoleFQDN,
+				ConsoleEnabled: true,
+				Shares: []hostd.ShareSpec{{
+					FQDN:               "proxmox." + zone,
+					Name:               "proxmox",
+					Target:             "https://192.168.1.10:8006",
+					UpstreamCertSHA256: dummyPin,
+					UpstreamServerName: "pve.lan",
+				}},
+			}},
+		},
+	}
+
+	homeDir, _, configBase, _, hostsBase := setupTestHome(t)
+	remoteSrv, err := NewServer(ServerOptions{
+		Backend:     backend,
+		ConfigBase:  configBase,
+		HostsBase:   hostsBase,
+		HomeDir:     homeDir,
+		Mode:        ModeRemoteInProcess,
+		ConsoleFQDN: consoleFQDN,
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewServer(remote): %v", err)
+	}
+	remoteSrv.discoverFn = func(_ context.Context, _ map[int]bool, _ []ActiveShareRef, _ bool) []LocalServer {
+		return nil
+	}
+
+	ownerUID, err := uuid.NewV7()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerKey := key.NewNode().Public()
+	ownerPub := penlock.NodePublicBytes(ownerKey)
+	corePub := penlock.NodePublicBytes(key.NewNode().Public())
+	ownerIP := netip.MustParseAddr("100.64.0.42")
+	verifier := &remoteTestVerifier{
+		corePub: corePub,
+		owner: verify.VerifiedDevice{
+			Attestation: penlock.DeviceAttestation{
+				MemberID:    ownerUID.String(),
+				Handle:      "alice",
+				Kind:        penlock.KindPersonal,
+				Role:        "owner",
+				DeviceLabel: "laptop",
+				NodePubKey:  ownerPub[:],
+			},
+			EffectiveRole: "owner",
+		},
+	}
+	allowed := views.SliceOf([]netip.Prefix{netip.PrefixFrom(ownerIP, 32)})
+	lookup := func(_ context.Context, _ string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+		return &ipnstate.Status{
+			Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+				ownerKey: {PublicKey: ownerKey, TailscaleIPs: []netip.Addr{ownerIP}, AllowedIPs: &allowed},
+			},
+		}, &apitype.WhoIsResponse{
+			Node:        &tailcfg.Node{Key: ownerKey, Addresses: []netip.Prefix{netip.PrefixFrom(ownerIP, 32)}, AllowedIPs: []netip.Prefix{netip.PrefixFrom(ownerIP, 32)}},
+			UserProfile: &tailcfg.UserProfile{LoginName: "alice@"},
+		}, nil
+	}
+	authWrapped, err := hostd.WrapConsoleAuth(remoteSrv.Handler(), hostd.ConsoleAuthConfig{
+		OwnerMemberUID: ownerUID.String(),
+		ConsoleFQDN:    consoleFQDN,
+		Verifier:       verifier,
+		Lookup:         lookup,
+	})
+	if err != nil {
+		t.Fatalf("WrapConsoleAuth: %v", err)
+	}
+	connCtxHook := hostd.ConsoleConnContext(verifier, lookup)
+
+	doRemote := func(method, path, body string) *httptest.ResponseRecorder {
+		c := &stubConn{remote: &net.TCPAddr{IP: net.ParseIP(ownerIP.String()), Port: 51234}}
+		ctx := connCtxHook(context.Background(), c)
+		req := httptest.NewRequest(method, "https://"+consoleFQDN+path, strings.NewReader(body)).WithContext(ctx)
+		req.RemoteAddr = ownerIP.String() + ":51234"
+		req.Host = consoleFQDN
+		req.TLS = &tls.ConnectionState{ServerName: consoleFQDN}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "https://"+consoleFQDN)
+		req.Header.Set("X-Console-CSRF", "1")
+		rec := httptest.NewRecorder()
+		authWrapped.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Remote web console MUST reject any pin / CA / servername / insecure fields on POST /api/shares.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"upstream_cert_sha256", `{"zone":"` + zone + `","name":"pve","target":"8123","upstream_cert_sha256":"` + dummyPin + `"}`},
+		{"upstream_ca_pem", `{"zone":"` + zone + `","name":"pve","target":"8123","upstream_ca_pem":"-----BEGIN CERTIFICATE-----"}`},
+		{"upstream_servername", `{"zone":"` + zone + `","name":"pve","target":"8123","upstream_servername":"pve.lan"}`},
+		{"insecure", `{"zone":"` + zone + `","name":"pve","target":"8123","insecure":true}`},
+		{"insecure_skip_verify", `{"zone":"` + zone + `","name":"pve","target":"8123","insecure_skip_verify":true}`},
+	} {
+		rec := doRemote(http.MethodPost, "/api/shares", tc.body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("remote POST /api/shares (%s) = %d (%s), want 400", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	if len(backend.addedShares) != 0 {
+		t.Fatalf("remote console unexpectedly called AddShare: %+v", backend.addedShares)
+	}
+
+	// Remote GET /api/overview must never expose upstream pin/CA/servername fields.
+	ovRec := doRemote(http.MethodGet, "/api/overview", "")
+	if ovRec.Code != http.StatusOK {
+		t.Fatalf("remote GET /api/overview = %d (%s), want 200", ovRec.Code, ovRec.Body.String())
+	}
+	ovBody := ovRec.Body.String()
+	for _, hidden := range []string{"upstream_cert_sha256", "upstream_ca_pem", "upstream_servername", dummyPin, "insecure"} {
+		if strings.Contains(ovBody, hidden) {
+			t.Fatalf("remote GET /api/overview leaked %q: %s", hidden, ovBody)
+		}
+	}
+}

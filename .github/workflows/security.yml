@@ -270,7 +270,7 @@ jobs:
       - name: Upload to code scanning
         # Pull requests from forks get a read-only token and can't upload.
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: ${{ runner.temp }}/gosec.sarif
           category: ${{ steps.cat.outputs.name }}

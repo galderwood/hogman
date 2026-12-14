@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/caddyserver/certmagic"
+
+	"github.com/galderwood/hogman/core/internal/acmeutil"
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/penacme"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/state"
@@ -25,18 +30,24 @@ const (
 	localDashboardCertWaitTimeout  = 25 * time.Second
 	localDashboardHandshakeTimeout = 30 * time.Second
 	localDashboardMaxHeaderBytes   = 64 << 10
+	maxSharedAdminCertFileBytes    = 256 << 10
+	adminIssuerLockFilename        = "issuer.lock"
 )
 
 var (
-	localDashboardMePollBackoff = []time.Duration{
-		1 * time.Second,
-		2 * time.Second,
-		5 * time.Second,
-		15 * time.Second,
-	}
 	localDashboardGatePollInterval    = 500 * time.Millisecond
 	localDashboardNonRetryableBackoff = 15 * time.Minute
 	localDashboardRetryLoopPause      = 5 * time.Second
+	localDashboardWatchPollInterval   = 1 * time.Second
+	localDashboardCertReloadInterval  = 30 * time.Second
+	localDashboardLockRetryInterval   = 30 * time.Second
+	localDashboardRegisterBackoff     = []time.Duration{
+		2 * time.Second,
+		5 * time.Second,
+		15 * time.Second,
+		30 * time.Second,
+		60 * time.Second,
+	}
 )
 
 func (a *Agent) isLocalDashboardHost(host string) bool {
@@ -285,158 +296,271 @@ func (a *Agent) waitPenLockGateClear(ctx context.Context) bool {
 	return ctx.Err() == nil
 }
 
-func (a *Agent) persistDashboardHandle(dir, handle string, logger *slog.Logger) {
-	if dir == "" || !state.ValidDashboardHandle(handle) {
+// registerDashboardHostLoop announces this laptop's admin-<id> label to
+// home.<zone> via PUT /api/me/dashboard-host once on startup with bounded
+// retry. Older servers returning 404/405 during rollout are handled cleanly.
+func (a *Agent) registerDashboardHostLoop(ctx context.Context, label string, logger *slog.Logger) {
+	if !state.ValidAdminLabel(label) || a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
 		return
 	}
-	cfg, err := state.LoadAgentConfig(dir)
-	if err != nil {
-		if a.Cfg == nil {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Cfg.Zone)), ".")
+	payload := map[string]string{"dashboard_host": label}
+
+	for attempt := 0; attempt <= len(localDashboardRegisterBackoff); attempt++ {
+		if ctx.Err() != nil {
 			return
 		}
-		cp := *a.Cfg
-		cfg = &cp
-	}
-	if cfg.DashboardHandle == handle {
-		return
-	}
-	cfg.DashboardHandle = handle
-	if err := cfg.Save(dir); err != nil && logger != nil {
-		logger.Debug("could not persist dashboard_handle", "dir", dir, "err", err)
-	}
-}
-
-// resolveLockedDashboardHandle extracts this device's member handle strictly
-// from locally verified PinState DeviceAttestations (never trusting /api/me).
-func (a *Agent) resolveLockedDashboardHandle(ctx context.Context) (string, bool) {
-	if a.PenLockMgr == nil {
-		return "", false
-	}
-	pin, _, _, err := a.PenLockMgr.Snapshots()
-	if err != nil || pin == nil {
-		return "", false
-	}
-	statusFn := a.localNodeStatusFn()
-	if statusFn == nil {
-		return "", false
-	}
-	_, rawHandle := a.resolveLocalSelfMemberIdentity(ctx, pin, statusFn)
-	h := strings.ToLower(strings.TrimSpace(rawHandle))
-	if !state.ValidDashboardHandle(h) {
-		return "", false
-	}
-	return h, true
-}
-
-// reconcileLockedDashboardHandle validates any pre-loaded config.json
-// DashboardHandle against locally verified PinState once Pen Lock is active,
-// overwriting and persisting the verified handle on mismatch, or clearing an
-// unverified pre-loaded handle until PinState sync supplies our self attestation.
-func (a *Agent) reconcileLockedDashboardHandle(ctx context.Context, dir string, logger *slog.Logger) {
-	if !a.isPenLockLocked() || a.PenLockMgr == nil {
-		return
-	}
-	h, ok := a.resolveLockedDashboardHandle(ctx)
-	if !ok {
-		a.clearDashboardHandle()
-		return
-	}
-	prev := a.DashboardHandle()
-	a.SetDashboardHandle(h)
-	if prev != h {
-		if logger != nil && prev != "" {
-			logger.Warn("local dashboard: replacing unverified config dashboard_handle with Pen Lock verified handle",
-				"previous", prev, "verified", h)
-		}
-		a.persistDashboardHandle(dir, h, logger)
-	}
-}
-
-func (a *Agent) discoverLocalDashboardHandle(ctx context.Context, dir string, logger *slog.Logger) (string, bool) {
-	if a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
-		return "", false
-	}
-
-	// On a locked pen, NEVER trust untrusted /api/me or an unverified pre-loaded
-	// config.json handle: derive strictly from locally verified PinState via
-	// resolveLocalSelfMemberIdentity, overwriting and persisting if it differs.
-	if a.isPenLockLocked() {
-		attempt := 0
-		for {
-			if ctx.Err() != nil {
-				return "", false
-			}
-			if h, ok := a.resolveLockedDashboardHandle(ctx); ok {
-				prev := a.DashboardHandle()
-				a.SetDashboardHandle(h)
-				if prev != "" && prev != h && logger != nil {
-					logger.Warn("local dashboard: overwriting mismatched config dashboard_handle with Pen Lock verified handle",
-						"previous", prev, "verified", h)
-				}
-				a.persistDashboardHandle(dir, h, logger)
-				return h, true
-			}
-			// Do not expose an unverified pre-loaded handle while waiting for PinState.
-			a.clearDashboardHandle()
-			idx := attempt
-			if idx >= len(localDashboardMePollBackoff) {
-				idx = len(localDashboardMePollBackoff) - 1
-			}
-			attempt++
-			if !sleepContext(ctx, localDashboardMePollBackoff[idx]) {
-				return "", false
-			}
-		}
-	}
-
-	if h := a.DashboardHandle(); h != "" {
-		return h, true
-	}
-
-	attempt := 0
-	for {
-		if ctx.Err() != nil {
-			return "", false
-		}
-		if h := a.DashboardHandle(); h != "" {
-			return h, true
-		}
-
 		hc, err := a.meshHTTPClient()
 		if err == nil {
 			reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			var me penapi.MeView
-			_, merr := homeAPIGetWithRetry(reqCtx, hc, a.Cfg.Zone, "/me", &me)
+			_, putErr := penapi.HomeAPICtx(reqCtx, hc, normZone, http.MethodPut, "/me/dashboard-host", payload, nil)
 			cancel()
-			if merr == nil {
-				h := strings.ToLower(strings.TrimSpace(me.Member.Handle))
-				if state.ValidDashboardHandle(h) {
-					a.SetDashboardHandle(h)
-					a.persistDashboardHandle(dir, h, logger)
-					return h, true
-				}
-			} else if logger != nil {
-				logger.Debug("local dashboard handle discovery retry", "zone", a.Cfg.Zone, "err", merr)
+			if putErr == nil {
+				logger.Debug("local dashboard: registered admin host with pen", "zone", normZone, "dashboard_host", label)
+				return
 			}
-		} else if logger != nil {
-			logger.Debug("local dashboard handle discovery mesh client error", "zone", a.Cfg.Zone, "err", err)
+			var apiErr *penapi.HomeAPIError
+			if errors.As(putErr, &apiErr) {
+				switch apiErr.Status {
+				case http.StatusNotFound, http.StatusMethodNotAllowed:
+					logger.Debug("local dashboard: pen server does not support PUT /api/me/dashboard-host yet", "zone", normZone, "status", apiErr.Status)
+					return
+				case http.StatusBadRequest, http.StatusForbidden:
+					logger.Debug("local dashboard: registration rejected by pen", "zone", normZone, "status", apiErr.Status, "err", apiErr.Msg)
+					return
+				}
+			}
+			logger.Debug("local dashboard: dashboard-host registration retry", "zone", normZone, "attempt", attempt+1, "err", putErr)
+		} else {
+			logger.Debug("local dashboard: mesh HTTP client unavailable for dashboard-host registration", "zone", normZone, "err", err)
 		}
-
-		idx := attempt
-		if idx >= len(localDashboardMePollBackoff) {
-			idx = len(localDashboardMePollBackoff) - 1
+		if attempt >= len(localDashboardRegisterBackoff) {
+			return
 		}
-		attempt++
-		if !sleepContext(ctx, localDashboardMePollBackoff[idx]) {
-			return "", false
+		if !sleepContext(ctx, localDashboardRegisterBackoff[attempt]) {
+			return
 		}
 	}
 }
 
-// runLocalDashboardCertLoop discovers the member's handle if unknown, then
-// obtains and renews a public ACME TLS certificate for my.<handle>.<zone>,
-// persisting certmagic state under 0700 dashboard-certs/ and serving it
-// strictly inside the local loopback proxy (never binding WireGuard).
+// sharedAdminCertReader loads and refreshes a shared CertMagic-managed PEM
+// certificate/key pair from <certDir>/certificates/<issuer>/<fqdn>/ for
+// non-lock-holding pen agents sharing the same <pensParentZone>.
+type sharedAdminCertReader struct {
+	certDir string
+	fqdn    string
+	nowFn   func() time.Time
+
+	mu       sync.Mutex
+	cached   *tls.Certificate
+	notAfter time.Time
+	certPath string
+	keyPath  string
+	crtMod   time.Time
+	crtSize  int64
+	keyMod   time.Time
+	keySize  int64
+}
+
+func newSharedAdminCertReader(certDir, fqdn string, nowFn func() time.Time) *sharedAdminCertReader {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &sharedAdminCertReader{
+		certDir: certDir,
+		fqdn:    fqdn,
+		nowFn:   nowFn,
+	}
+}
+
+func readRegularSmallFile(path string) ([]byte, os.FileInfo, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	if fi.Size() <= 0 || fi.Size() > maxSharedAdminCertFileBytes {
+		return nil, nil, fmt.Errorf("%s has invalid size %d", path, fi.Size())
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	return b, fi, nil
+}
+
+func (r *sharedAdminCertReader) reload() bool {
+	safeHost := certmagic.StorageKeys.Safe(r.fqdn)
+	if safeHost == "" || safeHost == "." || safeHost == ".." || strings.ContainsAny(safeHost, `/\`) {
+		return false
+	}
+	certsRoot := filepath.Join(r.certDir, "certificates")
+	rootInfo, err := os.Lstat(certsRoot)
+	if err != nil || !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	issuers, err := os.ReadDir(certsRoot)
+	if err != nil {
+		return false
+	}
+
+	now := r.nowFn()
+
+	r.mu.Lock()
+	prevCert := r.cached
+	prevNotAfter := r.notAfter
+	prevCertPath := r.certPath
+	prevKeyPath := r.keyPath
+	prevCrtMod := r.crtMod
+	prevCrtSize := r.crtSize
+	prevKeyMod := r.keyMod
+	prevKeySize := r.keySize
+	r.mu.Unlock()
+
+	type candidate struct {
+		cert     *tls.Certificate
+		notAfter time.Time
+		certPath string
+		keyPath  string
+		crtMod   time.Time
+		crtSize  int64
+		keyMod   time.Time
+		keySize  int64
+	}
+	var best *candidate
+
+	for _, iss := range issuers {
+		issName := iss.Name()
+		if issName == "" || issName == "." || issName == ".." {
+			continue
+		}
+		issPath := filepath.Join(certsRoot, issName)
+		issInfo, err := os.Lstat(issPath)
+		if err != nil || !issInfo.IsDir() || issInfo.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		siteDir := filepath.Join(issPath, safeHost)
+		siteInfo, err := os.Lstat(siteDir)
+		if err != nil || !siteInfo.IsDir() || siteInfo.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		certPath := filepath.Join(siteDir, safeHost+".crt")
+		keyPath := filepath.Join(siteDir, safeHost+".key")
+		crtFI, err := os.Lstat(certPath)
+		if err != nil || crtFI.Mode()&os.ModeSymlink != 0 || !crtFI.Mode().IsRegular() {
+			continue
+		}
+		keyFI, err := os.Lstat(keyPath)
+		if err != nil || keyFI.Mode()&os.ModeSymlink != 0 || !keyFI.Mode().IsRegular() {
+			continue
+		}
+
+		if prevCert != nil &&
+			certPath == prevCertPath && keyPath == prevKeyPath &&
+			crtFI.ModTime().Equal(prevCrtMod) && crtFI.Size() == prevCrtSize &&
+			keyFI.ModTime().Equal(prevKeyMod) && keyFI.Size() == prevKeySize &&
+			now.Before(prevNotAfter) {
+			cand := &candidate{
+				cert:     prevCert,
+				notAfter: prevNotAfter,
+				certPath: certPath,
+				keyPath:  keyPath,
+				crtMod:   prevCrtMod,
+				crtSize:  prevCrtSize,
+				keyMod:   prevKeyMod,
+				keySize:  prevKeySize,
+			}
+			if best == nil || cand.notAfter.After(best.notAfter) {
+				best = cand
+			}
+			continue
+		}
+
+		certPEM, crtFI2, err := readRegularSmallFile(certPath)
+		if err != nil {
+			continue
+		}
+		keyPEM, keyFI2, err := readRegularSmallFile(keyPath)
+		if err != nil {
+			continue
+		}
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil || len(pair.Certificate) == 0 {
+			continue
+		}
+		leaf, err := x509.ParseCertificate(pair.Certificate[0])
+		if err != nil || leaf.IsCA {
+			continue
+		}
+		if err := leaf.VerifyHostname(r.fqdn); err != nil {
+			continue
+		}
+		if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+			continue
+		}
+		pair.Leaf = leaf
+		pairCopy := pair
+		cand := &candidate{
+			cert:     &pairCopy,
+			notAfter: leaf.NotAfter,
+			certPath: certPath,
+			keyPath:  keyPath,
+			crtMod:   crtFI2.ModTime(),
+			crtSize:  crtFI2.Size(),
+			keyMod:   keyFI2.ModTime(),
+			keySize:  keyFI2.Size(),
+		}
+		if best == nil || cand.notAfter.After(best.notAfter) {
+			best = cand
+		}
+	}
+
+	if best == nil {
+		return false
+	}
+	r.mu.Lock()
+	r.cached = best.cert
+	r.notAfter = best.notAfter
+	r.certPath = best.certPath
+	r.keyPath = best.keyPath
+	r.crtMod = best.crtMod
+	r.crtSize = best.crtSize
+	r.keyMod = best.keyMod
+	r.keySize = best.keySize
+	r.mu.Unlock()
+	return true
+}
+
+func (r *sharedAdminCertReader) getCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	now := r.nowFn()
+	r.mu.Lock()
+	cert := r.cached
+	notAfter := r.notAfter
+	r.mu.Unlock()
+	if cert != nil && now.Before(notAfter) {
+		return cert, nil
+	}
+	if r.reload() {
+		r.mu.Lock()
+		cert = r.cached
+		r.mu.Unlock()
+		if cert != nil {
+			return cert, nil
+		}
+	}
+	return nil, errors.New("shared local dashboard certificate not yet available")
+}
+
+// runLocalDashboardCertLoop coordinates shared ACME issuance and renewal for
+// this laptop's single admin-<id>.<pensParentZone> hostname under
+// <ConfigBase>/admin-certs/<pensParentZone>/ using a non-blocking OS file lock
+// (issuer.lock) so multiple running pen agents never race Let's Encrypt while
+// every running agent can immediately serve the shared HTTPS dashboard.
 func (a *Agent) runLocalDashboardCertLoop(ctx context.Context, dir string, logger *slog.Logger) {
 	if logger == nil {
 		logger = slog.Default()
@@ -446,67 +570,94 @@ func (a *Agent) runLocalDashboardCertLoop(ctx context.Context, dir string, logge
 	}
 
 	// Wait cleanly while Pen Lock startup/init gate is pending so an incomplete
-	// `hogman lock init` never triggers /api/me failures or writes retry.json.
+	// `hogman lock init` never triggers mesh requests or creates cert state early.
 	if !a.waitPenLockGateClear(ctx) {
 		return
 	}
 
-	handle, ok := a.discoverLocalDashboardHandle(ctx, dir, logger)
-	if !ok {
+	configBase := a.ConfigBase
+	if configBase == "" && dir != "" {
+		configBase = filepath.Dir(dir)
+	}
+	id := a.AdminIdentity()
+	if id == nil {
+		var err error
+		id, err = state.LoadOrCreateAdminIdentity(configBase)
+		if err != nil {
+			logger.Warn("local dashboard: could not load or create admin identity", "err", err)
+			return
+		}
+		a.SetAdminIdentity(id)
+	}
+
+	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Cfg.Zone)), ".")
+	fqdn := id.FQDN(normZone)
+	if fqdn == "" {
+		logger.Debug("local dashboard: zone does not support per-laptop admin host", "zone", normZone)
 		return
 	}
-	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Cfg.Zone)), ".")
-	fqdn := "my." + handle + "." + normZone
-
-	certDir := filepath.Join(dir, "dashboard-certs")
+	certDir, err := state.AdminCertDir(configBase, normZone)
+	if err != nil {
+		logger.Warn("local dashboard: invalid admin cert directory", "zone", normZone, "err", err)
+		return
+	}
 	if err := os.MkdirAll(certDir, 0o700); err != nil {
 		logger.Warn("local dashboard: failed to create certificate directory", "dir", certDir, "err", err)
 		return
 	}
-
-	hc, err := a.meshHTTPClient()
-	if err != nil {
-		logger.Warn("local dashboard: mesh HTTP client unavailable for ACME", "fqdn", fqdn, "err", err)
+	if err := fsutil.RestrictOwnerOnly(certDir); err != nil {
+		logger.Warn("local dashboard: failed to restrict certificate directory permissions", "dir", certDir, "err", err)
 		return
 	}
 
-	acmeCfg := penacme.DefaultConfig(normZone, fqdn, certDir, hc)
-	acmeCfg.Logger = logger
-	mgr, err := penacme.NewManager(acmeCfg)
-	if err != nil {
-		logger.Warn("local dashboard: failed to initialize ACME manager", "fqdn", fqdn, "err", err)
-		return
-	}
+	// Announce this laptop's admin-<id> label to home.<zone> in the background
+	// so every joined pen's portal can show the "Open dashboard" link.
+	go a.registerDashboardHostLoop(ctx, id.Label, logger)
 
 	readyCh := make(chan struct{})
 	doneCh := make(chan struct{})
 	var (
 		readyOnce sync.Once
-		mgrMu     sync.RWMutex
-		mgrClosed bool
+		curMu     sync.RWMutex
+		curGet    func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+		curClosed bool
 	)
 	markReady := func() {
+		a.setLocalDashboardReady(true)
 		readyOnce.Do(func() {
 			close(readyCh)
 		})
 	}
+	setGetter := func(fn func(*tls.ClientHelloInfo) (*tls.Certificate, error)) {
+		curMu.Lock()
+		if !curClosed {
+			curGet = fn
+		}
+		curMu.Unlock()
+	}
 	getCertNow := func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		mgrMu.RLock()
-		defer mgrMu.RUnlock()
-		if mgrClosed || ctx.Err() != nil {
+		curMu.RLock()
+		fn := curGet
+		closed := curClosed
+		curMu.RUnlock()
+		if closed || ctx.Err() != nil {
 			return nil, errors.New("local dashboard certificate manager stopped")
 		}
-		return mgr.GetCertificate(hello)
+		if fn == nil {
+			return nil, errors.New("local dashboard certificate not ready yet")
+		}
+		return fn(hello)
 	}
 
 	defer func() {
 		a.setLocalDashboardGetCert(nil)
 		a.setLocalDashboardCertError("")
+		a.setLocalDashboardReady(false)
 		close(doneCh)
-		mgrMu.Lock()
-		mgrClosed = true
-		mgrMu.Unlock()
-		mgr.Close()
+		curMu.Lock()
+		curClosed = true
+		curGet = nil
+		curMu.Unlock()
 	}()
 
 	a.setLocalDashboardGetCert(func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -534,8 +685,116 @@ func (a *Agent) runLocalDashboardCertLoop(ctx context.Context, dir string, logge
 		}
 	})
 
+	reader := newSharedAdminCertReader(certDir, fqdn, a.now)
+
+	// Coordinate across concurrent pen agents sharing <certDir> via issuer.lock:
+	// - Lock holder becomes issuer/leader and runs penacme.Manager.
+	// - Followers watch <certDir> on disk so every running agent serves TLS, and
+	//   periodically attempt non-blocking lock acquisition for seamless failover.
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		unlock, lockErr := fsutil.AcquireFileLock(certDir, adminIssuerLockFilename)
+		if lockErr == nil {
+			a.runLocalDashboardIssuerLeader(ctx, normZone, fqdn, certDir, id, unlock, setGetter, markReady, logger)
+			return
+		}
+		if !errors.Is(lockErr, fsutil.ErrLocked) {
+			logger.Warn("local dashboard: issuer lock error; retrying", "dir", certDir, "err", lockErr)
+			if !sleepContext(ctx, localDashboardRetryLoopPause) {
+				return
+			}
+			continue
+		}
+
+		// Follower mode: serve from shared disk cache and retry lock periodically.
+		loaded := reader.reload()
+		if loaded {
+			setGetter(reader.getCertificate)
+			a.setLocalDashboardCertError("")
+			markReady()
+			logger.Info("local dashboard certificate loaded from shared cache", "fqdn", fqdn)
+		}
+
+		watchInterval := localDashboardWatchPollInterval
+		if loaded {
+			watchInterval = localDashboardCertReloadInterval
+		}
+		watchTicker := time.NewTicker(watchInterval)
+		lockTicker := time.NewTicker(localDashboardLockRetryInterval)
+		acquired := false
+		for !acquired {
+			select {
+			case <-ctx.Done():
+				watchTicker.Stop()
+				lockTicker.Stop()
+				return
+			case <-watchTicker.C:
+				if reader.reload() {
+					if !loaded {
+						loaded = true
+						setGetter(reader.getCertificate)
+						a.setLocalDashboardCertError("")
+						markReady()
+						logger.Info("local dashboard certificate loaded from shared cache", "fqdn", fqdn)
+						watchTicker.Reset(localDashboardCertReloadInterval)
+					}
+				}
+			case <-lockTicker.C:
+				if u, err := fsutil.AcquireFileLock(certDir, adminIssuerLockFilename); err == nil {
+					watchTicker.Stop()
+					lockTicker.Stop()
+					a.runLocalDashboardIssuerLeader(ctx, normZone, fqdn, certDir, id, u, setGetter, markReady, logger)
+					return
+				}
+			}
+		}
+	}
+}
+
+func (a *Agent) runLocalDashboardIssuerLeader(
+	ctx context.Context,
+	normZone, fqdn, certDir string,
+	id *state.AdminIdentity,
+	unlock func(),
+	setGetter func(func(*tls.ClientHelloInfo) (*tls.Certificate, error)),
+	markReady func(),
+	logger *slog.Logger,
+) {
+	defer unlock()
+
+	hc, err := a.meshHTTPClient()
+	if err != nil {
+		logger.Warn("local dashboard: mesh HTTP client unavailable for ACME", "fqdn", fqdn, "err", err)
+		return
+	}
+
+	acmeCfg := penacme.DefaultConfig(normZone, fqdn, certDir, hc)
+	acmeCfg.Logger = logger
+	acmeCfg.AdminProofSigner = func(action, challengeFQDN, value string) (*acmeutil.AdminProof, error) {
+		return id.SignAdminACMEProof(action, challengeFQDN, value, a.now())
+	}
+	mgr, err := penacme.NewManager(acmeCfg)
+	if err != nil {
+		logger.Warn("local dashboard: failed to initialize ACME manager", "fqdn", fqdn, "err", err)
+		return
+	}
+	defer func() {
+		setGetter(nil)
+		mgr.Close()
+	}()
+
+	// If a follower promoted to leader while already serving a valid cert from
+	// disk, keep serving it until mgr caches it (or install mgr.GetCertificate
+	// immediately if nothing is ready yet).
+	if !a.isLocalDashboardReady() {
+		setGetter(mgr.GetCertificate)
+	}
+
 	for {
 		if err := mgr.EnsureWithBackoff(ctx); err == nil {
+			setGetter(mgr.GetCertificate)
 			a.setLocalDashboardCertError("")
 			markReady()
 			logger.Info("local dashboard certificate ready", "fqdn", fqdn)

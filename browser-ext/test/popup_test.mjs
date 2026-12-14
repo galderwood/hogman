@@ -41,6 +41,13 @@ class FakeElement {
   setAttribute(name, value) {
     this.attrs[name] = value;
   }
+
+  removeAttribute(name) {
+    delete this.attrs[name];
+    if (name === "href" || name === "target" || name === "rel") {
+      delete this[name];
+    }
+  }
 }
 
 function collectMatching(el, pred, out = []) {
@@ -65,6 +72,7 @@ function makeFakePopupDOM() {
     "incognito-row",
     "pause",
     "refresh",
+    "open-dashboard",
     "pen-list",
     "empty",
   ]) {
@@ -459,4 +467,86 @@ test("setControlsDisabled cleans up prevDisabled on pre-disabled controls and li
   const links = collectMatching(byId["pen-list"], (e) => e.tag === "a");
   assert.equal(links.length, 1);
   assert.equal(links[0].textContent, "pushed.pens.hogman.network");
+});
+
+test("Open Dashboard button enables only for valid unpaused admin host + port and disables safely otherwise", async () => {
+  const { doc, byId } = makeFakePopupDOM();
+  let stateObj = {
+    browser: "chrome",
+    paused: false,
+    nativeError: "",
+    proxyError: "",
+    conflict: "",
+    conflictDetail: "",
+    incognitoAllowed: true,
+    missingHostPermission: false,
+    adminHost: "admin-k7m3x5p2q4w6.pens.hogman.network",
+    adminPort: 18500,
+    entries: [],
+  };
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return { state: stateObj };
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+
+  const ctrl = createPopupController(doc, api);
+  await ctrl.load();
+
+  const dash = byId["open-dashboard"];
+  assert.equal(dash.href, "https://admin-k7m3x5p2q4w6.pens.hogman.network/");
+  assert.equal(dash.target, "_blank");
+  assert.equal(dash.rel, "noopener noreferrer");
+  assert.equal(dash.className, "dashboard-btn");
+  assert.equal(dash.attrs["aria-disabled"], "false");
+  assert.equal(dash.attrs.tabindex, undefined);
+
+  // Paused -> disabled with tooltip, href removed.
+  stateObj = { ...stateObj, paused: true };
+  await ctrl.load();
+  assert.equal(dash.href, undefined);
+  assert.equal(dash.className, "dashboard-btn is-disabled");
+  assert.equal(dash.attrs["aria-disabled"], "true");
+  assert.equal(dash.attrs.tabindex, "-1");
+  assert.match(dash.title, /resume/i);
+
+  // No running agent (adminPort: 0) -> disabled.
+  stateObj = { ...stateObj, paused: false, adminPort: 0 };
+  await ctrl.load();
+  assert.equal(dash.href, undefined);
+  assert.equal(dash.attrs["aria-disabled"], "true");
+  assert.match(dash.title, /start a pen agent/i);
+
+  // Invalid / non-admin host -> disabled (never links to arbitrary host).
+  stateObj = { ...stateObj, adminHost: "evil.example.com", adminPort: 18500 };
+  await ctrl.load();
+  assert.equal(dash.href, undefined);
+  assert.equal(dash.attrs["aria-disabled"], "true");
+
+  // Proxy conflict -> disabled.
+  stateObj = {
+    ...stateObj,
+    adminHost: "admin-k7m3x5p2q4w6.pens.hogman.network",
+    adminPort: 18500,
+    conflict: "os_proxy",
+  };
+  await ctrl.load();
+  assert.equal(dash.href, undefined);
+  assert.equal(dash.attrs["aria-disabled"], "true");
+  assert.match(dash.title, /conflict/i);
+
+  // Firefox missing host permission -> disabled.
+  stateObj = {
+    ...stateObj,
+    browser: "firefox",
+    conflict: "",
+    missingHostPermission: true,
+  };
+  await ctrl.load();
+  assert.equal(dash.href, undefined);
+  assert.equal(dash.attrs["aria-disabled"], "true");
+  assert.match(dash.title, /permission/i);
 });

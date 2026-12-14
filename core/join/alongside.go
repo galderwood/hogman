@@ -112,18 +112,13 @@ func reenrollExistingPen(dir string, existing *state.AgentConfig, n *penapi.Netw
 			return nil, "", err
 		}
 	}
-	dashHandle := strings.ToLower(strings.TrimSpace(handle))
-	if !state.ValidDashboardHandle(dashHandle) {
-		dashHandle = ""
-	}
 	cfg := &state.AgentConfig{
-		Zone:            n.Zone,
-		LoginServer:     n.LoginServer,
-		DNSServer:       n.DNSServer,
-		Hostname:        hostname,
-		ProxyAddr:       addr,
-		ControlCA:       existing.ControlCA,
-		DashboardHandle: dashHandle,
+		Zone:        n.Zone,
+		LoginServer: n.LoginServer,
+		DNSServer:   n.DNSServer,
+		Hostname:    hostname,
+		ProxyAddr:   addr,
+		ControlCA:   existing.ControlCA,
 	}
 	if o.controlCA != "" {
 		pemBytes, rerr := os.ReadFile(o.controlCA)
@@ -277,17 +272,12 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
-		dashHandle := strings.ToLower(strings.TrimSpace(handle))
-		if !state.ValidDashboardHandle(dashHandle) {
-			dashHandle = ""
-		}
 		cfg = &state.AgentConfig{
-			Zone:            n.Zone,
-			LoginServer:     n.LoginServer,
-			DNSServer:       n.DNSServer,
-			Hostname:        hostname,
-			ProxyAddr:       addr,
-			DashboardHandle: dashHandle,
+			Zone:        n.Zone,
+			LoginServer: n.LoginServer,
+			DNSServer:   n.DNSServer,
+			Hostname:    hostname,
+			ProxyAddr:   addr,
 		}
 		if o.controlCA != "" {
 			pemBytes, err := os.ReadFile(o.controlCA)
@@ -401,10 +391,6 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 	if handle == "" && me != nil {
 		handle = me.Member.Handle
 	}
-	if dh := strings.ToLower(strings.TrimSpace(handle)); cfg.DashboardHandle == "" && state.ValidDashboardHandle(dh) {
-		cfg.DashboardHandle = dh
-		_ = cfg.Save(dir)
-	}
 	if freshJoin && o.stagePenLock == nil && shouldAutoInitPenLock(me) {
 		if err := autoInitPenLock(ctx, dir, cfg, u); err != nil {
 			return err
@@ -445,8 +431,12 @@ func joinAlongside(l *link.Link, n *penapi.NetworkInfo, client *http.Client, o o
 			}
 		}
 	}
+	dashURL := ""
+	if id, idErr := state.LoadOrCreateAdminIdentity(state.ConfigBase()); idErr == nil {
+		dashURL = id.URL(n.Zone)
+	}
 	u.Say("\n✓ You're in. You are %s on %s.", handle, n.Zone)
-	for _, line := range joinSummaryURLLines(n.Portal, cfg.DashboardURL()) {
+	for _, line := range joinSummaryURLLines(n.Portal, dashURL) {
 		u.Say("%s", line)
 	}
 	u.Say("")

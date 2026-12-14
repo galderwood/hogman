@@ -10,7 +10,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -30,9 +29,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"tailscale.com/ipn/ipnstate"
-	"tailscale.com/types/key"
 
 	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
@@ -57,6 +54,15 @@ type localDashDisabledTKAClient struct {
 
 func (localDashDisabledTKAClient) TailnetLockStatus(context.Context) (*ipnstate.TailnetLockStatus, error) {
 	return &ipnstate.TailnetLockStatus{Enabled: false}, nil
+}
+
+func mustTestAdminIdentity(t *testing.T, cfgBase string) *state.AdminIdentity {
+	t.Helper()
+	id, err := state.LoadOrCreateAdminIdentity(cfgBase)
+	if err != nil {
+		t.Fatalf("LoadOrCreateAdminIdentity: %v", err)
+	}
+	return id
 }
 
 func makeLocalDashTestCert(t *testing.T, dnsName string) (tls.Certificate, *x509.CertPool, []byte) {
@@ -155,11 +161,10 @@ func openCONNECTTunnel(t *testing.T, proxyAddr, target string) (net.Conn, *bufio
 
 func TestLocalDashboardCONNECTOverRealTLSAndKeepAlive(t *testing.T) {
 	t.Parallel()
-	const (
-		zone   = "demo.pens.example"
-		handle = "alice"
-		fqdn   = "my.alice.demo.pens.example"
-	)
+	const zone = "demo.pens.example"
+	cfgBase := t.TempDir()
+	id := mustTestAdminIdentity(t, cfgBase)
+	fqdn := id.FQDN(zone)
 
 	cert, pool, _ := makeLocalDashTestCert(t, fqdn)
 
@@ -183,10 +188,9 @@ func TestLocalDashboardCONNECTOverRealTLSAndKeepAlive(t *testing.T) {
 		})
 	})
 
-	a := New(&state.AgentConfig{
-		Zone:            zone,
-		DashboardHandle: handle,
-	}, nil)
+	a := New(&state.AgentConfig{Zone: zone}, nil)
+	a.ConfigBase = cfgBase
+	a.SetAdminIdentity(id)
 	// Enable Pen Lock AND make DialMesh panic so we prove local dashboard
 	// terminates strictly in-process and NEVER touches WireGuard or Pen Lock site dial!
 	a.PenLock = localDashLockedStub{}
@@ -250,16 +254,15 @@ func TestLocalDashboardCONNECTOverRealTLSAndKeepAlive(t *testing.T) {
 
 func TestLocalDashboardCONNECTPipelinedClientHello(t *testing.T) {
 	t.Parallel()
-	const (
-		zone = "demo.pens.example"
-		fqdn = "my.alice.demo.pens.example"
-	)
+	const zone = "demo.pens.example"
+	cfgBase := t.TempDir()
+	id := mustTestAdminIdentity(t, cfgBase)
+	fqdn := id.FQDN(zone)
 	cert, pool, _ := makeLocalDashTestCert(t, fqdn)
 
-	a := New(&state.AgentConfig{
-		Zone:            zone,
-		DashboardHandle: "alice",
-	}, nil)
+	a := New(&state.AgentConfig{Zone: zone}, nil)
+	a.ConfigBase = cfgBase
+	a.SetAdminIdentity(id)
 	a.LocalDashboardHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "pipelined-ok")
 	})
@@ -268,7 +271,6 @@ func TestLocalDashboardCONNECTPipelinedClientHello(t *testing.T) {
 	}
 	proxyAddr := startLocalDashProxyServer(t, a)
 
-	// Pipeline the CONNECT request and verify buffered bytes work via prefixedConn.
 	rawConn, err := net.DialTimeout("tcp", proxyAddr, 3*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -306,8 +308,7 @@ func TestLocalDashboardCONNECTPipelinedClientHello(t *testing.T) {
 		t.Fatalf("body = %q, want %q", string(body), "pipelined-ok")
 	}
 
-	// Also verify true single-write pipelining (CONNECT + TLS ClientHello in one write)
-	// so buf.Reader.Buffered() > 0 exercises prefixedConn.
+	// Single-write pipelining (CONNECT + TLS ClientHello in one write) exercises prefixedConn.
 	clientHello := captureRealClientHello(t, fqdn, tls.VersionTLS12, tls.VersionTLS13)
 	rawConn2, err := net.DialTimeout("tcp", proxyAddr, 3*time.Second)
 	if err != nil {
@@ -339,18 +340,20 @@ func TestLocalDashboardCONNECTPipelinedClientHello(t *testing.T) {
 
 func TestLocalDashboardCONNECTSecurityBoundaries(t *testing.T) {
 	t.Parallel()
-	const (
-		zone      = "demo.pens.example"
-		selfFQDN  = "my.alice.demo.pens.example"
-		otherFQDN = "my.bob.demo.pens.example"
-	)
+	const zone = "demo.pens.example"
+	cfgBase := t.TempDir()
+	id := mustTestAdminIdentity(t, cfgBase)
+	selfFQDN := id.FQDN(zone)
+	otherFQDN := "admin-aaaaaaaaaaaa.pens.example"
+	if otherFQDN == selfFQDN {
+		otherFQDN = "admin-bbbbbbbbbbbb.pens.example"
+	}
 	cert, pool, _ := makeLocalDashTestCert(t, selfFQDN)
 
 	var localHits atomic.Int32
-	a := New(&state.AgentConfig{
-		Zone:            zone,
-		DashboardHandle: "alice",
-	}, nil)
+	a := New(&state.AgentConfig{Zone: zone}, nil)
+	a.ConfigBase = cfgBase
+	a.SetAdminIdentity(id)
 	a.LocalDashboardHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		localHits.Add(1)
 		w.WriteHeader(http.StatusOK)
@@ -370,7 +373,7 @@ func TestLocalDashboardCONNECTSecurityBoundaries(t *testing.T) {
 
 	proxyAddr := startLocalDashProxyServer(t, a)
 
-	// 1. Mismatched TLS SNI on CONNECT my.alice... MUST fail closed!
+	// 1. Mismatched TLS SNI on CONNECT admin-<id>... MUST fail closed!
 	for _, badSNI := range []string{otherFQDN, "home." + zone, ""} {
 		conn, _, code, _ := openCONNECTTunnel(t, proxyAddr, selfFQDN+":443")
 		if code != http.StatusOK {
@@ -397,15 +400,14 @@ func TestLocalDashboardCONNECTSecurityBoundaries(t *testing.T) {
 		t.Fatalf("local dashboard handler served %d requests despite mismatched SNI", localHits.Load())
 	}
 
-	// 2. CONNECT my.bob.demo.pens.example:443 (another member's handle!) MUST NOT
-	//    be intercepted locally; it must fall through to normal mesh dial.
+	// 2. CONNECT to another laptop's admin-* host MUST fail closed (403 outside pen, NEVER intercepted locally or dialed!).
 	conn, _, code, _ := openCONNECTTunnel(t, proxyAddr, otherFQDN+":443")
 	_ = conn.Close()
-	if code != http.StatusBadGateway {
-		t.Fatalf("CONNECT %s status = %d, want 502 (from DialMesh error)", otherFQDN, code)
+	if code != http.StatusForbidden {
+		t.Fatalf("CONNECT %s status = %d, want 403 (outside pen)", otherFQDN, code)
 	}
-	if dialMeshCalls.Load() != 1 {
-		t.Fatalf("expected DialMesh to be called once for %s, got %d", otherFQDN, dialMeshCalls.Load())
+	if dialMeshCalls.Load() != 0 {
+		t.Fatalf("expected 0 DialMesh calls for foreign admin host %s, got %d", otherFQDN, dialMeshCalls.Load())
 	}
 	if localHits.Load() != 0 {
 		t.Fatalf("local dashboard handler served %d requests for %s", localHits.Load(), otherFQDN)
@@ -436,7 +438,9 @@ func TestLocalDashboardCONNECTSecurityBoundaries(t *testing.T) {
 	}
 
 	// 6. Initializing state (nil cert getter) returns 503 Service Unavailable.
-	a2 := New(&state.AgentConfig{Zone: zone, DashboardHandle: "alice"}, nil)
+	a2 := New(&state.AgentConfig{Zone: zone}, nil)
+	a2.ConfigBase = cfgBase
+	a2.SetAdminIdentity(id)
 	a2.LocalDashboardHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
 	proxyAddr2 := startLocalDashProxyServer(t, a2)
 	conn, _, code, _ = openCONNECTTunnel(t, proxyAddr2, selfFQDN+":443")
@@ -458,7 +462,9 @@ func TestLocalDashboardCONNECTSecurityBoundaries(t *testing.T) {
 	if verr := mgr.CheckLockPin(context.Background(), localDashDisabledTKAClient{}, func() {}); !errors.Is(verr, penlockrt.ErrLockPinViolation) {
 		t.Fatalf("CheckLockPin = %v, want ErrLockPinViolation", verr)
 	}
-	a3 := New(&state.AgentConfig{Zone: zone, DashboardHandle: "alice"}, nil)
+	a3 := New(&state.AgentConfig{Zone: zone}, nil)
+	a3.ConfigBase = cfgBase
+	a3.SetAdminIdentity(id)
 	a3.PenLockMgr = mgr
 	a3.LocalDashboardHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
 	a3.LocalDashboardGetCert = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &cert, nil }
@@ -479,20 +485,21 @@ func TestLocalDashboardCONNECTSecurityBoundaries(t *testing.T) {
 
 func TestLocalDashboardPlainHTTPPermanentRedirect(t *testing.T) {
 	t.Parallel()
-	const (
-		zone      = "demo.pens.example"
-		selfFQDN  = "my.alice.demo.pens.example"
-		otherFQDN = "my.bob.demo.pens.example"
-	)
+	const zone = "demo.pens.example"
+	cfgBase := t.TempDir()
+	id := mustTestAdminIdentity(t, cfgBase)
+	selfFQDN := id.FQDN(zone)
+	otherFQDN := "admin-cccccccccccc.pens.example"
+	if otherFQDN == selfFQDN {
+		otherFQDN = "admin-dddddddddddd.pens.example"
+	}
 
 	a := New(&state.AgentConfig{
-		Zone:            zone,
-		DashboardHandle: "alice",
-		ProxyAddr:       "127.0.0.1:21000",
+		Zone:      zone,
+		ProxyAddr: "127.0.0.1:21000",
 	}, nil)
-	// Even with Pen Lock enabled, plain HTTP to our own local dashboard host
-	// redirects 308 -> https://my.alice.demo.pens.example/... when a local
-	// dashboard handler is wired, while another host is still blocked with 403.
+	a.ConfigBase = cfgBase
+	a.SetAdminIdentity(id)
 	a.PenLock = localDashLockedStub{}
 	a.LocalDashboardHandler = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
 
@@ -522,13 +529,13 @@ func TestLocalDashboardPlainHTTPPermanentRedirect(t *testing.T) {
 		}
 	}
 
-	// SF-6: When LocalDashboardHandler == nil (e.g. agent.Run without dashboard),
-	// my.<handle>.<zone> MUST NOT be intercepted locally by forward() or connect().
+	// When LocalDashboardHandler == nil, admin-<id>.<parentZone> MUST NOT be intercepted locally.
 	aNoDash := New(&state.AgentConfig{
-		Zone:            zone,
-		DashboardHandle: "alice",
-		ProxyAddr:       "127.0.0.1:21009",
+		Zone:      zone,
+		ProxyAddr: "127.0.0.1:21009",
 	}, nil)
+	aNoDash.ConfigBase = cfgBase
+	aNoDash.SetAdminIdentity(id)
 	aNoDash.PenLock = localDashLockedStub{}
 	req := httptest.NewRequest(http.MethodGet, "http://"+selfFQDN+"/foo", nil)
 	rec := httptest.NewRecorder()
@@ -541,62 +548,15 @@ func TestLocalDashboardPlainHTTPPermanentRedirect(t *testing.T) {
 	}
 }
 
-func TestLocalDashboardStateConfigDashboardURL(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name string
-		cfg  *state.AgentConfig
-		want string
-	}{
-		{"nil", nil, ""},
-		{"valid", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "alice"}, "https://my.alice.demo.pens.example/"},
-		{"single-char-label", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "a"}, "https://my.a.demo.pens.example/"},
-		{"hyphenated", &state.AgentConfig{Zone: "demo.pens.example.", DashboardHandle: "alice-1"}, "https://my.alice-1.demo.pens.example/"},
-		{"empty-handle", &state.AgentConfig{Zone: "demo.pens.example"}, ""},
-		{"empty-zone", &state.AgentConfig{DashboardHandle: "alice"}, ""},
-		{"uppercase-handle", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "Alice"}, ""},
-		{"leading-hyphen", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "-alice"}, ""},
-		{"trailing-hyphen", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "alice-"}, ""},
-		{"dot-in-handle", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "alice.bob"}, ""},
-		{"slash-in-handle", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "alice/bob"}, ""},
-		{"reserved-my", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "my"}, ""},
-		{"reserved-home", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "home"}, ""},
-		{"reserved-nodes", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "nodes"}, ""},
-		{"reserved-api", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "api"}, ""},
-		{"reserved-www", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "www"}, ""},
-		{"reserved-gate", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "gate"}, ""},
-		{"reserved-control", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "control"}, ""},
-		{"reserved-derp", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "derp"}, ""},
-		{"reserved-ns", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "ns"}, ""},
-		{"reserved-ns0", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "ns0"}, ""},
-		{"reserved-ns99", &state.AgentConfig{Zone: "demo.pens.example", DashboardHandle: "ns99"}, ""},
-	}
-	for _, tc := range cases {
-		if got := tc.cfg.DashboardURL(); got != tc.want {
-			t.Errorf("%s: DashboardURL() = %q, want %q", tc.name, got, tc.want)
-		}
-	}
+func TestLocalDashboardRegisterDashboardHost(t *testing.T) {
+	origBackoff := localDashboardRegisterBackoff
+	localDashboardRegisterBackoff = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
+	t.Cleanup(func() { localDashboardRegisterBackoff = origBackoff })
 
-	dir := t.TempDir()
-	orig := &state.AgentConfig{
-		Zone:            "demo.pens.example",
-		ProxyAddr:       "127.0.0.1:21001",
-		DashboardHandle: "alice",
-	}
-	if err := orig.Save(dir); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := state.LoadAgentConfig(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if loaded.DashboardHandle != "alice" || loaded.DashboardURL() != "https://my.alice.demo.pens.example/" {
-		t.Fatalf("loaded config = %+v, URL=%q", loaded, loaded.DashboardURL())
-	}
-}
-
-func TestLocalDashboardHandleDiscoveryAndPersistence(t *testing.T) {
 	const zone = "demo.pens.example"
+	cfgBase := t.TempDir()
+	id := mustTestAdminIdentity(t, cfgBase)
+
 	homeCert, _, caPEM := makeLocalDashTestCert(t, "home."+zone)
 	caFile := filepath.Join(t.TempDir(), "ca.pem")
 	if err := os.WriteFile(caFile, caPEM, 0o600); err != nil {
@@ -604,36 +564,36 @@ func TestLocalDashboardHandleDiscoveryAndPersistence(t *testing.T) {
 	}
 	t.Setenv("HOGMAN_ACME_CA_ROOT", caFile)
 
-	var meCalls atomic.Int32
+	var (
+		putCalls atomic.Int32
+		gotLabel atomic.Value
+	)
 	homeSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/me" {
+		if r.Method != http.MethodPut || r.URL.Path != "/api/me/dashboard-host" {
 			http.NotFound(w, r)
 			return
 		}
-		if meCalls.Add(1) == 1 {
-			// Simulate transient failure on first poll before succeeding.
+		if putCalls.Add(1) == 1 {
 			http.Error(w, `{"error":"temporary"}`, http.StatusServiceUnavailable)
 			return
 		}
+		var body struct {
+			DashboardHost string `json:"dashboard_host"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		gotLabel.Store(body.DashboardHost)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"member": map[string]any{"handle": "alice-ops"},
-		})
+		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
 	homeSrv.TLS = &tls.Config{Certificates: []tls.Certificate{homeCert}}
 	homeSrv.StartTLS()
 	defer homeSrv.Close()
 
-	dir := t.TempDir()
-	cfg := &state.AgentConfig{
-		Zone:      zone,
-		ProxyAddr: "127.0.0.1:21002",
-	}
-	if err := cfg.Save(dir); err != nil {
-		t.Fatal(err)
-	}
-
-	a := New(cfg, nil)
+	a := New(&state.AgentConfig{Zone: zone, ProxyAddr: "127.0.0.1:21002"}, nil)
+	a.ConfigBase = cfgBase
 	a.LookupDNS = func(context.Context, string) ([]string, error) { return []string{"100.64.0.1"}, nil }
 	a.IsPeer = func(context.Context, netip.Addr) bool { return true }
 	a.DialMesh = func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -642,19 +602,29 @@ func TestLocalDashboardHandleDiscoveryAndPersistence(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	h, ok := a.discoverLocalDashboardHandle(ctx, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if !ok || h != "alice-ops" {
-		t.Fatalf("discoverLocalDashboardHandle = (%q, %v), want (alice-ops, true)", h, ok)
+	a.registerDashboardHostLoop(ctx, id.Label, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if got := putCalls.Load(); got != 2 {
+		t.Fatalf("PUT calls = %d, want 2 (1 retry after 503)", got)
 	}
-	if got := a.DashboardFQDN(); got != "my.alice-ops."+zone {
-		t.Fatalf("DashboardFQDN() = %q, want my.alice-ops.%s", got, zone)
+	if v, _ := gotLabel.Load().(string); v != id.Label {
+		t.Fatalf("registered dashboard_host = %q, want %q", v, id.Label)
 	}
-	reloaded, err := state.LoadAgentConfig(dir)
-	if err != nil {
-		t.Fatal(err)
+
+	// 404/405 from older server stops immediately without retrying.
+	var oldHits atomic.Int32
+	oldSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		oldHits.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	oldSrv.TLS = &tls.Config{Certificates: []tls.Certificate{homeCert}}
+	oldSrv.StartTLS()
+	defer oldSrv.Close()
+	a.DialMesh = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, oldSrv.Listener.Addr().String())
 	}
-	if reloaded.DashboardHandle != "alice-ops" {
-		t.Fatalf("persisted DashboardHandle = %q, want alice-ops", reloaded.DashboardHandle)
+	a.registerDashboardHostLoop(ctx, id.Label, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if oldHits.Load() != 1 {
+		t.Fatalf("expected 1 call on 404 from legacy server, got %d", oldHits.Load())
 	}
 }
 
@@ -809,10 +779,10 @@ func TestDashboardHomeAPIGetWithRetryEOF(t *testing.T) {
 
 func TestLocalDashboardPeerUIDVerificationRejected(t *testing.T) {
 	t.Parallel()
-	const (
-		zone = "demo.pens.example"
-		fqdn = "my.alice.demo.pens.example"
-	)
+	const zone = "demo.pens.example"
+	cfgBase := t.TempDir()
+	id := mustTestAdminIdentity(t, cfgBase)
+	fqdn := id.FQDN(zone)
 	cert, _, _ := makeLocalDashTestCert(t, fqdn)
 
 	var (
@@ -820,10 +790,9 @@ func TestLocalDashboardPeerUIDVerificationRejected(t *testing.T) {
 		certCalls   atomic.Int32
 		dashCalls   atomic.Int32
 	)
-	a := New(&state.AgentConfig{
-		Zone:            zone,
-		DashboardHandle: "alice",
-	}, nil)
+	a := New(&state.AgentConfig{Zone: zone}, nil)
+	a.ConfigBase = cfgBase
+	a.SetAdminIdentity(id)
 	a.LocalDashboardHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		dashCalls.Add(1)
 		w.WriteHeader(http.StatusOK)
@@ -853,7 +822,7 @@ func TestLocalDashboardPeerUIDVerificationRejected(t *testing.T) {
 		t.Fatalf("expected 0 cert/handler calls after peer rejection, got cert=%d dash=%d", certCalls.Load(), dashCalls.Load())
 	}
 
-	// Missing LocalAddrContextKey (e.g. non-TCP direct invocation) MUST also fail closed with 403.
+	// Missing LocalAddrContextKey MUST also fail closed with 403.
 	req := httptest.NewRequest(http.MethodConnect, "https://"+fqdn+":443", nil)
 	req.Host = fqdn + ":443"
 	req.RemoteAddr = "127.0.0.1:54321"
@@ -864,122 +833,15 @@ func TestLocalDashboardPeerUIDVerificationRejected(t *testing.T) {
 	}
 }
 
-func TestLocalDashboardLockedHandleFromPinStateOnly(t *testing.T) {
-	t.Parallel()
-	const zone = "demo.pens.example"
-	nowTime := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
-
-	dir := t.TempDir()
-	// Pre-populate config.json with an untrusted/spoofed handle.
-	cfg := &state.AgentConfig{
-		Zone:            zone,
-		ProxyAddr:       "127.0.0.1:21010",
-		DashboardHandle: "spoofed-bob",
-	}
-	if err := cfg.Save(dir); err != nil {
-		t.Fatal(err)
-	}
-
-	mgr, err := penlockrt.NewManager(dir, func() time.Time { return nowTime })
-	if err != nil {
-		t.Fatal(err)
-	}
-	pin, ownerPriv := makeLockedPinState(t, zone, nowTime.Unix()-60)
-
-	// Self node key + cryptographically signed DeviceAttestation for "real-alice".
-	selfPriv := key.NewNode()
-	selfPub := selfPriv.Public()
-	selfRaw32 := penlock.NodePublicBytes(selfPub)
-	selfHex := hex.EncodeToString(selfRaw32[:])
-	sidBytes, _ := hex.DecodeString(pin.TKAStateID)
-	genBytes, _ := hex.DecodeString(pin.GenesisAUMHash)
-	var sid [penlock.StateIDSize]byte
-	var genHash [penlock.HashSize]byte
-	copy(sid[:], sidBytes)
-	copy(genHash[:], genBytes)
-	memberUID := uuid.Must(uuid.NewV7()).String()
-	rawAtt := signTestDeviceAtt(t, ownerPriv, zone, sid, genHash, selfRaw32, memberUID, "real-alice", penlock.KindPersonal, "laptop", nowTime.Unix()-60, nowTime.Unix()+3600)
-
-	// First verify reconcileLockedDashboardHandle clears unverified pre-loaded handle
-	// when PinState does NOT yet hold our self DeviceAttestation.
-	if err := mgr.SetPinState(pin); err != nil {
-		t.Fatal(err)
-	}
-	a := New(cfg, nil)
-	a.PenLock = mgr
-	a.PenLockMgr = mgr
-	a.Now = func() time.Time { return nowTime }
-	a.DialMesh = func(context.Context, string, string) (net.Conn, error) {
-		panic("DialMesh / /api/me MUST NEVER be contacted on a locked pen")
-	}
-	a.LocalNodeStatus = func(context.Context) (*ipnstate.Status, error) {
-		return &ipnstate.Status{
-			Self: &ipnstate.PeerStatus{PublicKey: selfPub},
-		}, nil
-	}
-
-	a.reconcileLockedDashboardHandle(context.Background(), dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if got := a.DashboardHandle(); got != "" {
-		t.Fatalf("expected unverified pre-loaded handle to be cleared without self attestation, got %q", got)
-	}
-
-	// Now populate our signed DeviceAttestation in PinState and verify both
-	// discoverLocalDashboardHandle and config.json overwrite "spoofed-bob" -> "real-alice"
-	// without ever touching /api/me.
-	pinWithSelf := mgr.PinStateSnapshot()
-	pinWithSelf.DeviceAttestations["direct:"+selfHex] = base64.StdEncoding.EncodeToString(rawAtt)
-	if err := mgr.SetPinState(&pinWithSelf); err != nil {
-		t.Fatal(err)
-	}
-
-	// Re-seed untrusted handle in memory to prove discoverLocalDashboardHandle overrides it too.
-	a.SetDashboardHandle("spoofed-bob")
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	gotHandle, ok := a.discoverLocalDashboardHandle(ctx, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if !ok || gotHandle != "real-alice" {
-		t.Fatalf("discoverLocalDashboardHandle = (%q, %v), want (real-alice, true)", gotHandle, ok)
-	}
-	if got := a.DashboardFQDN(); got != "my.real-alice."+zone {
-		t.Fatalf("DashboardFQDN() = %q, want my.real-alice.%s", got, zone)
-	}
-	reloaded, err := state.LoadAgentConfig(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reloaded.DashboardHandle != "real-alice" {
-		t.Fatalf("persisted config.json DashboardHandle = %q, want real-alice", reloaded.DashboardHandle)
-	}
-}
-
-func TestLocalDashboardWaitGateAndNonRetryableRecovery(t *testing.T) {
-	// Not parallel: temporarily adjusts package-level poll/backoff durations.
-	origGatePoll := localDashboardGatePollInterval
-	origNonRetryBackoff := localDashboardNonRetryableBackoff
-	origRetryPause := localDashboardRetryLoopPause
-	localDashboardGatePollInterval = 15 * time.Millisecond
-	localDashboardNonRetryableBackoff = 40 * time.Millisecond
-	localDashboardRetryLoopPause = 15 * time.Millisecond
-	t.Cleanup(func() {
-		localDashboardGatePollInterval = origGatePoll
-		localDashboardNonRetryableBackoff = origNonRetryBackoff
-		localDashboardRetryLoopPause = origRetryPause
-	})
-
-	const (
-		zone = "demo.pens.example"
-		fqdn = "my.alice.demo.pens.example"
-	)
-
-	// 1. Mock ACME CA that rejects first order with non-retryable 403 unauthorized,
-	//    then succeeds (issuing a real signed leaf cert) on the retry after backoff.
+func startMockLocalDashACMECA(t *testing.T, fqdn string, allowIssue *atomic.Bool, orderHits *atomic.Int32) (*httptest.Server, *x509.CertPool, string) {
+	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	caTmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(5001),
-		Subject:               pkix.Name{CommonName: "Recovery Test ACME CA"},
+		Subject:               pkix.Name{CommonName: "Local Admin Test ACME CA"},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(48 * time.Hour),
 		IsCA:                  true,
@@ -998,11 +860,9 @@ func TestLocalDashboardWaitGateAndNonRetryableRecovery(t *testing.T) {
 	caPool.AddCert(caCert)
 
 	var (
-		orderHits  atomic.Int32
-		allowIssue atomic.Bool
-		nonces     atomic.Int64
-		mu         sync.Mutex
-		issuedPEM  []byte
+		nonces    atomic.Int64
+		mu        sync.Mutex
+		issuedPEM []byte
 	)
 	nextNonce := func(w http.ResponseWriter) {
 		w.Header().Set("Replay-Nonce", "rec-nonce-"+big.NewInt(nonces.Add(1)).String())
@@ -1100,26 +960,54 @@ func TestLocalDashboardWaitGateAndNonRetryableRecovery(t *testing.T) {
 		_, _ = w.Write(pemBytes)
 	})
 	acmeSrv := httptest.NewTLSServer(acmeMux)
-	defer acmeSrv.Close()
+	t.Cleanup(acmeSrv.Close)
 
 	caFile := filepath.Join(t.TempDir(), "acme-ca.pem")
 	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: acmeSrv.Certificate().Raw}), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return acmeSrv, caPool, caFile
+}
+
+func TestLocalDashboardWaitGateAndNonRetryableRecovery(t *testing.T) {
+	origGatePoll := localDashboardGatePollInterval
+	origNonRetryBackoff := localDashboardNonRetryableBackoff
+	origRetryPause := localDashboardRetryLoopPause
+	localDashboardGatePollInterval = 15 * time.Millisecond
+	localDashboardNonRetryableBackoff = 40 * time.Millisecond
+	localDashboardRetryLoopPause = 15 * time.Millisecond
+	t.Cleanup(func() {
+		localDashboardGatePollInterval = origGatePoll
+		localDashboardNonRetryableBackoff = origNonRetryBackoff
+		localDashboardRetryLoopPause = origRetryPause
+	})
+
+	const zone = "demo.pens.example"
+	cfgBase := t.TempDir()
+	penDir := filepath.Join(cfgBase, zone)
+	if err := os.MkdirAll(penDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	id := mustTestAdminIdentity(t, cfgBase)
+	fqdn := id.FQDN(zone)
+
+	var (
+		orderHits  atomic.Int32
+		allowIssue atomic.Bool
+	)
+	acmeSrv, caPool, caFile := startMockLocalDashACMECA(t, fqdn, &allowIssue, &orderHits)
+
 	t.Setenv("HOGMAN_ACME_CA_URL", acmeSrv.URL+"/dir")
 	t.Setenv("HOGMAN_ACME_FALLBACK_CA_URL", "none")
 	t.Setenv("HOGMAN_ACME_CA_ROOT", caFile)
 	t.Setenv("HOGMAN_ACME_EMAIL", "")
 
-	dir := t.TempDir()
-	a := New(&state.AgentConfig{
-		Zone:            zone,
-		DashboardHandle: "alice",
-	}, nil)
+	a := New(&state.AgentConfig{Zone: zone}, nil)
+	a.ConfigBase = cfgBase
+	a.SetAdminIdentity(id)
 	a.LocalDashboardHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "recovered-ok")
 	})
-	// Gate pending (SF-7): loop must wait cleanly without creating dashboard-certs or retry.json.
 	a.SetPenLockGatePending(true)
 
 	proxyAddr := startLocalDashProxyServer(t, a)
@@ -1128,23 +1016,26 @@ func TestLocalDashboardWaitGateAndNonRetryableRecovery(t *testing.T) {
 	loopDone := make(chan struct{})
 	go func() {
 		defer close(loopDone)
-		a.runLocalDashboardCertLoop(loopCtx, dir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		a.runLocalDashboardCertLoop(loopCtx, penDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	}()
 	t.Cleanup(func() {
 		loopCancel()
 		<-loopDone
 	})
 
+	certDir, err := state.AdminCertDir(cfgBase, zone)
+	if err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(60 * time.Millisecond)
-	if _, err := os.Stat(filepath.Join(dir, "dashboard-certs")); !os.IsNotExist(err) {
-		t.Fatalf("dashboard-certs created while penLockGatePending=true: stat err=%v", err)
+	if _, err := os.Stat(certDir); !os.IsNotExist(err) {
+		t.Fatalf("admin-certs created while penLockGatePending=true: stat err=%v", err)
 	}
 	if orderHits.Load() != 0 {
 		t.Fatalf("ACME order attempted while penLockGatePending=true: hits=%d", orderHits.Load())
 	}
 
-	// Open the Pen Lock gate; first attempt hits non-retryable 403 and must set
-	// a distinct "unavailable" 503 message without exiting the loop permanently.
+	// Open Pen Lock gate; first attempt hits non-retryable 403 and sets distinct unavailable error.
 	a.SetPenLockGatePending(false)
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -1162,7 +1053,7 @@ func TestLocalDashboardWaitGateAndNonRetryableRecovery(t *testing.T) {
 		t.Fatalf("CONNECT during non-retryable backoff = (%d, %q), want (503, currently unavailable)", code, body)
 	}
 
-	// Now allow issuance; the loop MUST automatically recover on its next backoff tick!
+	// Allow issuance; loop recovers automatically and serves HTTPS.
 	allowIssue.Store(true)
 	proxyURL, _ := url.Parse("http://" + proxyAddr)
 	client := &http.Client{
@@ -1191,5 +1082,169 @@ func TestLocalDashboardWaitGateAndNonRetryableRecovery(t *testing.T) {
 	if recoveredBody != "recovered-ok" {
 		t.Fatalf("expected automatic recovery to serve HTTPS dashboard, got body=%q certErr=%q orders=%d",
 			recoveredBody, a.localDashboardCertError(), orderHits.Load())
+	}
+}
+
+func TestLocalDashboardSharedCertMultiAgentLockAndFailover(t *testing.T) {
+	origWatch := localDashboardWatchPollInterval
+	origReload := localDashboardCertReloadInterval
+	origLockRetry := localDashboardLockRetryInterval
+	localDashboardWatchPollInterval = 20 * time.Millisecond
+	localDashboardCertReloadInterval = 40 * time.Millisecond
+	localDashboardLockRetryInterval = 40 * time.Millisecond
+	t.Cleanup(func() {
+		localDashboardWatchPollInterval = origWatch
+		localDashboardCertReloadInterval = origReload
+		localDashboardLockRetryInterval = origLockRetry
+	})
+
+	const (
+		zoneA = "alpha.pens.example.test"
+		zoneB = "beta.pens.example.test"
+	)
+	cfgBase := t.TempDir()
+	dirA := filepath.Join(cfgBase, zoneA)
+	dirB := filepath.Join(cfgBase, zoneB)
+	if err := os.MkdirAll(dirA, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	id := mustTestAdminIdentity(t, cfgBase)
+	fqdn := id.FQDN(zoneA)
+	if fqdn != id.FQDN(zoneB) {
+		t.Fatalf("expected identical admin FQDN across sibling pens: %q vs %q", fqdn, id.FQDN(zoneB))
+	}
+
+	var (
+		orderHits  atomic.Int32
+		allowIssue atomic.Bool
+	)
+	allowIssue.Store(true)
+	acmeSrv, caPool, caFile := startMockLocalDashACMECA(t, fqdn, &allowIssue, &orderHits)
+
+	t.Setenv("HOGMAN_ACME_CA_URL", acmeSrv.URL+"/dir")
+	t.Setenv("HOGMAN_ACME_FALLBACK_CA_URL", "none")
+	t.Setenv("HOGMAN_ACME_CA_ROOT", caFile)
+	t.Setenv("HOGMAN_ACME_EMAIL", "")
+
+	newTestAgent := func(zone, tag, dir string) (*Agent, string) {
+		tok, err := state.WriteStatusToken(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := New(&state.AgentConfig{Zone: zone}, nil)
+		a.ConfigBase = cfgBase
+		a.StatusToken = tok
+		a.SetReady(true, nil)
+		a.SetAdminIdentity(id)
+		a.LocalDashboardHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "served-by-"+tag)
+		})
+		addr := startLocalDashProxyServer(t, a)
+		return a, addr
+	}
+
+	agentA, proxyA := newTestAgent(zoneA, "alpha", dirA)
+	agentB, proxyB := newTestAgent(zoneB, "beta", dirB)
+
+	// Start agent A first so it deterministically holds issuer.lock, then start follower agent B.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		agentA.runLocalDashboardCertLoop(ctxA, dirA, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	t.Cleanup(func() {
+		cancelA()
+		<-doneA
+	})
+
+	fetchVia := func(proxyAddr string) (string, error) {
+		pu, _ := url.Parse("http://" + proxyAddr)
+		c := &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{
+				Proxy:           http.ProxyURL(pu),
+				TLSClientConfig: &tls.Config{RootCAs: caPool, MinVersion: tls.VersionTLS12},
+			},
+		}
+		defer c.CloseIdleConnections()
+		resp, err := c.Get("https://" + fqdn + "/")
+		if err != nil {
+			return "", err
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return "", errors.New(resp.Status)
+		}
+		return string(b), nil
+	}
+
+	waitReady := func(proxyAddr, wantBody string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		var lastErr error
+		for time.Now().Before(deadline) {
+			body, err := fetchVia(proxyAddr)
+			if err == nil && body == wantBody {
+				return
+			}
+			lastErr = err
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("proxy %s did not serve %q in time (lastErr=%v)", proxyAddr, wantBody, lastErr)
+	}
+
+	// Leader A issues cert and serves HTTPS.
+	waitReady(proxyA, "served-by-alpha")
+	if got := orderHits.Load(); got != 1 {
+		t.Fatalf("ACME order hits after leader = %d, want 1", got)
+	}
+
+	// Start follower B: must load shared cert from disk WITHOUT hitting ACME again!
+	ctxB, cancelB := context.WithCancel(context.Background())
+	doneB := make(chan struct{})
+	go func() {
+		defer close(doneB)
+		agentB.runLocalDashboardCertLoop(ctxB, dirB, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	t.Cleanup(func() {
+		cancelB()
+		<-doneB
+	})
+
+	waitReady(proxyB, "served-by-beta")
+	if got := orderHits.Load(); got != 1 {
+		t.Fatalf("follower B unexpectedly triggered ACME order: hits = %d, want 1", got)
+	}
+
+	// Verify authenticated /status reports DashboardReady=true & DashboardURL on BOTH agents.
+	for _, pair := range []struct {
+		dir string
+		cfg *state.AgentConfig
+	}{{dirA, agentA.Cfg}, {dirB, agentB.Cfg}} {
+		st, err := StateInDir(pair.dir, pair.cfg)
+		if err != nil {
+			t.Fatalf("StateInDir(%s): %v", pair.cfg.Zone, err)
+		}
+		if !st.DashboardReady || st.DashboardURL != "https://"+fqdn+"/" {
+			t.Fatalf("status(%s) = %+v, want DashboardReady=true DashboardURL=https://%s/", pair.cfg.Zone, st, fqdn)
+		}
+	}
+
+	// Stop leader A: follower B seamlessly acquires issuer.lock and continues serving without re-issuing.
+	cancelA()
+	<-doneA
+	time.Sleep(120 * time.Millisecond)
+
+	body, err := fetchVia(proxyB)
+	if err != nil || body != "served-by-beta" {
+		t.Fatalf("agent B after leader exit: body=%q err=%v", body, err)
+	}
+	if got := orderHits.Load(); got != 1 {
+		t.Fatalf("failover unexpectedly triggered duplicate ACME order: hits = %d, want 1", got)
 	}
 }

@@ -22,11 +22,17 @@ import (
 
 const defaultFallbackACMECA = "https://dv.acme-v02.api.pki.goog/directory"
 
+// AdminProofSigner signs key-bound admin ACME DNS-01 proofs for action
+// ("set" or "delete") over challengeFQDN and value.
+type AdminProofSigner func(action, challengeFQDN, value string) (*acmeutil.AdminProof, error)
+
 // MeshTXTProvider writes and cleans up DNS-01 TXT records through the pen
 // registrar's /api/acme/txt mesh endpoint using the caller's mesh identity.
 type MeshTXTProvider struct {
-	hc      *http.Client
-	penZone string
+	hc               *http.Client
+	penZone          string
+	adminHost        string
+	adminProofSigner AdminProofSigner
 }
 
 // NewMeshTXTProvider constructs a DNS-01 TXT provider targeting penZone over hc.
@@ -37,64 +43,107 @@ func NewMeshTXTProvider(hc *http.Client, penZone string) *MeshTXTProvider {
 	}
 }
 
-func (p *MeshTXTProvider) recordNameForACME(zone, rrName string) (string, error) {
+// NewAdminMeshTXTProvider constructs a DNS-01 TXT provider for a laptop's
+// key-bound admin-<id>.<pensParentZone> host, signing each set/delete call with
+// signer and sending {"name": adminHost, "value": txt, "admin_proof": ...}.
+func NewAdminMeshTXTProvider(hc *http.Client, penZone, adminHost string, signer AdminProofSigner) *MeshTXTProvider {
+	return &MeshTXTProvider{
+		hc:               hc,
+		penZone:          strings.TrimSuffix(strings.ToLower(strings.TrimSpace(penZone)), "."),
+		adminHost:        strings.TrimSuffix(strings.ToLower(strings.TrimSpace(adminHost)), "."),
+		adminProofSigner: signer,
+	}
+}
+
+func (p *MeshTXTProvider) recordNameForACME(zone, rrName string) (name, challengeFQDN string, err error) {
 	fqdn := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(libdns.AbsoluteName(rrName, zone))), ".")
 	rest, ok := strings.CutPrefix(fqdn, "_acme-challenge.")
 	if !ok {
-		return "", fmt.Errorf("unexpected ACME challenge record %q", fqdn)
+		return "", "", fmt.Errorf("unexpected ACME challenge record %q", fqdn)
+	}
+	if p.adminProofSigner != nil {
+		if p.adminHost == "" || rest != p.adminHost {
+			return "", "", fmt.Errorf("challenge record %q does not match expected admin host %q", fqdn, p.adminHost)
+		}
+		return p.adminHost, fqdn, nil
 	}
 	ownerName, ok := strings.CutSuffix(rest, "."+p.penZone)
 	if !ok || ownerName == "" {
-		return "", fmt.Errorf("challenge record %q is outside pen zone %s", fqdn, p.penZone)
+		return "", "", fmt.Errorf("challenge record %q is outside pen zone %s", fqdn, p.penZone)
 	}
-	return ownerName, nil
+	return ownerName, fqdn, nil
+}
+
+type meshACMETXTRequest struct {
+	Name       string               `json:"name"`
+	Value      string               `json:"value"`
+	AdminProof *acmeutil.AdminProof `json:"admin_proof,omitempty"`
 }
 
 func (p *MeshTXTProvider) AppendRecords(ctx context.Context, zone string, recs []libdns.Record) ([]libdns.Record, error) {
-	type txtReq struct {
-		Name  string `json:"name"`
-		Value string `json:"value"`
+	type createdRecord struct {
+		name          string
+		challengeFQDN string
+		value         string
 	}
-	var created []txtReq
+	var created []createdRecord
 	out := make([]libdns.Record, 0, len(recs))
 	for _, r := range recs {
 		rr := r.RR()
 		if !strings.EqualFold(rr.Type, "TXT") {
 			return nil, fmt.Errorf("mesh ACME TXT provider supports TXT only, got %q", rr.Type)
 		}
-		name, err := p.recordNameForACME(zone, rr.Name)
+		name, challengeFQDN, err := p.recordNameForACME(zone, rr.Name)
 		if err != nil {
 			return nil, err
 		}
-		reqBody := txtReq{Name: name, Value: rr.Data}
+		reqBody := meshACMETXTRequest{Name: name, Value: rr.Data}
+		if p.adminProofSigner != nil {
+			proof, perr := p.adminProofSigner("set", challengeFQDN, rr.Data)
+			if perr != nil {
+				return nil, fmt.Errorf("sign admin ACME set proof: %w", perr)
+			}
+			reqBody.AdminProof = proof
+		}
 		if _, err := penapi.HomeAPICtx(ctx, p.hc, p.penZone, http.MethodPost, "/acme/txt", reqBody, nil); err != nil {
 			for _, prev := range created {
-				_, _ = penapi.HomeAPICtx(context.Background(), p.hc, p.penZone, http.MethodDelete, "/acme/txt", prev, nil)
+				delBody := meshACMETXTRequest{Name: prev.name, Value: prev.value}
+				if p.adminProofSigner != nil {
+					if delProof, derr := p.adminProofSigner("delete", prev.challengeFQDN, prev.value); derr == nil {
+						delBody.AdminProof = delProof
+					} else {
+						continue
+					}
+				}
+				_, _ = penapi.HomeAPICtx(context.Background(), p.hc, p.penZone, http.MethodDelete, "/acme/txt", delBody, nil)
 			}
 			return nil, err
 		}
-		created = append(created, reqBody)
+		created = append(created, createdRecord{name: name, challengeFQDN: challengeFQDN, value: rr.Data})
 		out = append(out, libdns.TXT{Name: rr.Name, TTL: rr.TTL, Text: rr.Data})
 	}
 	return out, nil
 }
 
 func (p *MeshTXTProvider) DeleteRecords(ctx context.Context, zone string, recs []libdns.Record) ([]libdns.Record, error) {
-	type txtReq struct {
-		Name  string `json:"name"`
-		Value string `json:"value"`
-	}
 	out := make([]libdns.Record, 0, len(recs))
 	for _, r := range recs {
 		rr := r.RR()
 		if !strings.EqualFold(rr.Type, "TXT") {
 			continue
 		}
-		name, err := p.recordNameForACME(zone, rr.Name)
+		name, challengeFQDN, err := p.recordNameForACME(zone, rr.Name)
 		if err != nil {
 			return out, err
 		}
-		reqBody := txtReq{Name: name, Value: rr.Data}
+		reqBody := meshACMETXTRequest{Name: name, Value: rr.Data}
+		if p.adminProofSigner != nil {
+			proof, perr := p.adminProofSigner("delete", challengeFQDN, rr.Data)
+			if perr != nil {
+				return out, fmt.Errorf("sign admin ACME delete proof: %w", perr)
+			}
+			reqBody.AdminProof = proof
+		}
 		_, err = penapi.HomeAPICtx(ctx, p.hc, p.penZone, http.MethodDelete, "/acme/txt", reqBody, nil)
 		if err != nil {
 			var me *penapi.HomeAPIError
@@ -184,6 +233,7 @@ type ACMEConfig struct {
 	PropagationTimeout time.Duration
 	HTTPClient         *http.Client
 	Logger             *slog.Logger
+	AdminProofSigner   AdminProofSigner
 }
 
 // Config is an alias for ACMEConfig.

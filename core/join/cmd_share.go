@@ -568,7 +568,7 @@ func printPendingSiteApproval(u *ui.UI, zone string, pending *hostd.PendingSiteA
 		}
 		if zone != "" {
 			u.Say("\nNext: Approve this site in your Hogman dashboard (verify the code matches):")
-			u.Say("  https://my.<your-name>.%s/", zone)
+			u.Say("  Open Dashboard from the Hogman browser extension, or visit https://home.%s/", zone)
 		} else {
 			u.Say("\nNext: Approve this site in your Hogman dashboard on your main computer (verify the code matches).")
 		}
@@ -591,7 +591,7 @@ func printPendingSiteApproval(u *ui.UI, zone string, pending *hostd.PendingSiteA
 	u.Say("\nNext — approve this site on your main computer (verify the 6-digit code above matches):")
 	if zone != "" {
 		u.Say("\n  Option 1 (recommended): Approve in your Hogman dashboard:")
-		u.Say("    https://my.<your-name>.%s/", zone)
+		u.Say("    Open Dashboard from the Hogman browser extension, or visit https://home.%s/", zone)
 	}
 	if nodeKey != "" {
 		u.Say("\n  Option 2 (CLI): Run this command on your main computer:")

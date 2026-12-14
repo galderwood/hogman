@@ -160,7 +160,7 @@ func TestShareCLIHostdIPC(t *testing.T) {
 			t.Fatalf("remote start: %v", err)
 		}
 		got := outRemote.String()
-		if !strings.Contains(got, "Verification code:") || !strings.Contains(got, "482-915") || !strings.Contains(got, "https://my.<your-name>."+zone+"/") {
+		if !strings.Contains(got, "Verification code:") || !strings.Contains(got, "482-915") || !strings.Contains(got, "Open Dashboard from the Hogman browser extension, or visit https://home."+zone+"/") {
 			t.Fatalf("remote output missing verification code or dashboard hint:\n%s", got)
 		}
 		if strings.Contains(got, "Machine key:") || strings.Contains(got, "approve-site") {

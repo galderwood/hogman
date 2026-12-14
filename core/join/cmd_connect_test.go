@@ -274,8 +274,8 @@ func TestConnectRejectsArgvSecretsAndRemovedFlags(t *testing.T) {
 		if strings.Contains(out.String(), "111-222") {
 			t.Fatalf("default output with console must not also print separate device SAS:\n%s", out.String())
 		}
-		if !strings.Contains(out.String(), "https://my.<your-name>.alpha.pens.example.com/") {
-			t.Fatalf("expected embedded dashboard URL in output:\n%s", out.String())
+		if !strings.Contains(out.String(), "Open Dashboard from the Hogman browser extension, or visit https://home.alpha.pens.example.com/") {
+			t.Fatalf("expected dashboard guidance in output:\n%s", out.String())
 		}
 		if strings.Contains(out.String(), "hogman ui") {
 			t.Fatalf("connect output must not suggest stale 'hogman ui':\n%s", out.String())
@@ -669,7 +669,7 @@ func TestConnectOptionAAndGate8cSummary(t *testing.T) {
 			"✓ Connected this computer to " + zone,
 			"Verification code:  789-012 (echo foxtrot golf hotel)",
 			"Next: Approve this computer in your Hogman dashboard (verify the code matches):",
-			"https://my.<your-name>." + zone + "/",
+			"Open Dashboard from the Hogman browser extension, or visit https://home." + zone + "/",
 		} {
 			if !strings.Contains(gotDefault, want) {
 				t.Errorf("default connect summary missing %q:\n%s", want, gotDefault)
@@ -706,7 +706,7 @@ func TestConnectOptionAAndGate8cSummary(t *testing.T) {
 			"Owner member ID:    " + ownerUID,
 			"Verification code:  123-456 (alpha bravo charlie delta)",
 			"Option 1 (recommended): Approve in your Hogman dashboard on your main computer:",
-			"https://my.<your-name>." + zone + "/  (or open https://home." + zone + "/)",
+			"Open Dashboard from the Hogman browser extension, or visit https://home." + zone + "/",
 			"Option 2 (CLI):",
 			"hogman approve --pen alpha " + fullNodeKey,
 			"Control panel:      https://" + consoleFQDN + "/",
@@ -815,7 +815,7 @@ func TestConnectOptionAAndGate8cSummary(t *testing.T) {
 		for _, want := range []string{
 			"✓ Connected this computer to " + zone + " (shares-only)",
 			"Verification code:  123-456 (alpha bravo charlie delta)",
-			"https://my.<your-name>." + zone + "/",
+			"Open Dashboard from the Hogman browser extension, or visit https://home." + zone + "/",
 		} {
 			if !strings.Contains(got, want) {
 				t.Errorf("consoleless locked connect output missing %q:\n%s", want, got)
@@ -963,7 +963,7 @@ func TestConnectSetPrimaryPenAndDisconnect(t *testing.T) {
 		for _, want := range []string{
 			"Primary console pen set to " + beta,
 			"Verification code:  555-666 (mike november oscar papa)",
-			"https://my.<your-name>." + beta + "/",
+			"Open Dashboard from the Hogman browser extension, or visit https://home." + beta + "/",
 		} {
 			if !strings.Contains(outDefault.String(), want) {
 				t.Errorf("default set-primary output missing %q:\n%s", want, outDefault.String())
@@ -992,7 +992,7 @@ func TestConnectSetPrimaryPenAndDisconnect(t *testing.T) {
 			"Control panel:      https://" + betaConsole + "/",
 			"Site check code:    555-666 (mike november oscar papa)",
 			"Option 1 (recommended): Approve in your Hogman dashboard on your main computer:",
-			"https://my.<your-name>." + beta + "/  (or open https://home." + beta + "/)",
+			"Open Dashboard from the Hogman browser extension, or visit https://home." + beta + "/",
 			"Option 2 (CLI):",
 			"hogman approve-site --pen beta " + betaConsole + " nodekey:" + nodePubHex,
 		} {

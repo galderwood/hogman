@@ -2,6 +2,7 @@
 // Loaded as an ES module by Chrome/Firefox background workers, popup, and tests.
 
 import {
+  ADMIN_HOST_RE,
   FAIL_CLOSED_FIREFOX,
   FAIL_CLOSED_PROXY,
   HOGMAN_PORT_MAX,
@@ -11,6 +12,7 @@ import {
 } from "./constants.js";
 
 export {
+  ADMIN_HOST_RE,
   FAIL_CLOSED_FIREFOX,
   FAIL_CLOSED_PROXY,
   HOGMAN_PORT_MAX,
@@ -25,7 +27,11 @@ export function normalizeHost(host) {
 }
 
 export function isHostedZone(zone) {
-  return typeof zone === "string" && HOSTED_ZONE_RE.test(zone);
+  return typeof zone === "string" && !zone.startsWith("admin-") && HOSTED_ZONE_RE.test(zone);
+}
+
+export function isValidAdminHost(host) {
+  return typeof host === "string" && ADMIN_HOST_RE.test(host);
 }
 
 export function isValidHogmanPort(port) {
@@ -59,10 +65,15 @@ export function sanitizeNativeSnapshot(raw) {
   pens.sort((a, b) => (b.zone.length - a.zone.length) || a.zone.localeCompare(b.zone));
   const rawProxyKind = typeof (raw && raw.os_proxy_kind) === "string" ? raw.os_proxy_kind : "";
   const rawVpnIface = typeof (raw && raw.vpn_interface) === "string" ? raw.vpn_interface : "";
+  const rawAdminHost = normalizeHost(raw && raw.admin_host);
+  const adminHost = isValidAdminHost(rawAdminHost) ? rawAdminHost : "";
+  const adminPort = adminHost && isValidHogmanPort(raw && raw.admin_port) ? raw.admin_port : 0;
   return {
     ok: Boolean(raw && raw.ok),
     version: typeof (raw && raw.version) === "string" ? raw.version : "",
     pens,
+    adminHost,
+    adminPort,
     osProxyConflict: Boolean(raw && raw.os_proxy_conflict),
     osProxyKind: rawProxyKind.length <= 64 ? rawProxyKind : "",
     vpnOverride: Boolean(raw && raw.vpn_override),
@@ -107,7 +118,7 @@ export function computeEffectiveRoutes(pens, profilePrefs = {}) {
 // appends "; DIRECT" to Hogman proxy rules. Even with routes === {} (no host,
 // zero pens, paused, or all pens disabled), pens.hogman.network and all its
 // subdomains fail closed while ordinary browsing stays DIRECT.
-export function buildPACScript(routes = {}) {
+export function buildPACScript(routes = {}, adminRoute = null) {
   const safeInput = routes && typeof routes === "object" ? routes : {};
   const zones = Object.keys(safeInput).sort((a, b) => (b.length - a.length) || a.localeCompare(b));
   const table = {};
@@ -119,13 +130,25 @@ export function buildPACScript(routes = {}) {
     }
   }
   const ordered = Object.keys(table);
+  let adminHost = "";
+  let adminTarget = "";
+  if (adminRoute && typeof adminRoute === "object") {
+    const candidateHost = normalizeHost(adminRoute.host);
+    if (isValidAdminHost(candidateHost) && isValidHogmanPort(adminRoute.port)) {
+      adminHost = candidateHost;
+      adminTarget = `PROXY 127.0.0.1:${adminRoute.port}`;
+    }
+  }
   return [
     "// Generated in memory by the Hogman browser extension.",
+    `var ADMIN_HOST = ${JSON.stringify(adminHost)};`,
+    `var ADMIN_TARGET = ${JSON.stringify(adminTarget)};`,
     `var ZONES = ${JSON.stringify(ordered)};`,
     `var ROUTES = ${JSON.stringify(table)};`,
     `var FAIL_CLOSED = ${JSON.stringify(FAIL_CLOSED_PROXY)};`,
     "function FindProxyForURL(url, host) {",
     '  host = String(host || "").toLowerCase().replace(/\\.+$/, "");',
+    "  if (ADMIN_HOST && host === ADMIN_HOST) return ADMIN_TARGET;",
     "  for (var i = 0; i < ZONES.length; i++) {",
     "    var z = ZONES[i];",
     '    if (host === z || dnsDomainIs(host, "." + z)) return ROUTES[z];',
@@ -152,9 +175,15 @@ export function isKnownPenHost(rawHost, routes = {}) {
 // resolveFirefoxProxy returns a Firefox proxy.ProxyInfo object for a request
 // host matching pens.hogman.network or *.pens.hogman.network (always fail-closed
 // for disabled, squatted, paused, or unknown pen hostnames).
-export function resolveFirefoxProxy(rawHost, routes = {}) {
+export function resolveFirefoxProxy(rawHost, routes = {}, adminRoute = null) {
   const host = normalizeHost(rawHost);
   if (!host) return FAIL_CLOSED_FIREFOX;
+  if (adminRoute && typeof adminRoute === "object") {
+    const adminHost = normalizeHost(adminRoute.host);
+    if (isValidAdminHost(adminHost) && isValidHogmanPort(adminRoute.port) && host === adminHost) {
+      return { type: "http", host: "127.0.0.1", port: adminRoute.port };
+    }
+  }
   const safeRoutes = routes && typeof routes === "object" ? routes : {};
   const zones = Object.keys(safeRoutes).sort((a, b) => (b.length - a.length) || a.localeCompare(b));
   for (const z of zones) {

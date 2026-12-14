@@ -31,6 +31,7 @@ type options struct {
 	handle, hostname, controlCA string
 	gateDomain                  string // join: optional override for bare <pen>/<code> gate domain
 	yes, dryRun, noOpen         bool
+	loopback                    bool   // ui: force temporary 127.0.0.1 loopback dashboard instead of opening https://admin-<id>.<parentZone>/
 	jsonOut                     bool   // status/share list/doctor/audit-certs: machine-readable JSON on stdout
 	includeExpired              bool   // audit-certs: also include expired certificates in output
 	linkStdin                   bool   // join: read join link from stdin

@@ -660,7 +660,7 @@ func TestAuditCertsHardening(t *testing.T) {
 	}
 }
 
-func TestAuditCertsLocalDashboardCerts(t *testing.T) {
+func TestAuditCertsLocalAdminCerts(t *testing.T) {
 	base := t.TempDir()
 	hostsDir := t.TempDir()
 	zone := "meadow.pens.hogman.network"
@@ -669,18 +669,27 @@ func TestAuditCertsLocalDashboardCerts(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &state.AgentConfig{
-		Zone:            zone,
-		LoginServer:     "https://meadow.pens.hogman.network",
-		ProxyAddr:       "127.0.0.1:21234",
-		DashboardHandle: "alice",
+		Zone:        zone,
+		LoginServer: "https://meadow.pens.hogman.network",
+		ProxyAddr:   "127.0.0.1:21234",
 	}
 	if err := cfg.Save(penDir); err != nil {
 		t.Fatal(err)
 	}
 
-	dashFQDN := "my.alice." + zone
-	dashDir := filepath.Join(penDir, "dashboard-certs")
-	certDir := filepath.Join(dashDir, "certificates", "acme-v02.api.letsencrypt.org-directory", dashFQDN)
+	id, err := state.LoadOrCreateAdminIdentity(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminFQDN := id.FQDN(zone)
+	if adminFQDN == "" {
+		t.Fatalf("empty admin FQDN for zone %s", zone)
+	}
+	adminDir, err := state.AdminCertDir(base, zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := filepath.Join(adminDir, "certificates", "acme-v02.api.letsencrypt.org-directory", adminFQDN)
 	if err := os.MkdirAll(certDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -693,8 +702,8 @@ func TestAuditCertsLocalDashboardCerts(t *testing.T) {
 	curSerial.SetString("0aa1b2c3d4e5f60718293a4b5c6d7e8f", 16)
 	leafTmpl := &x509.Certificate{
 		SerialNumber: curSerial,
-		Subject:      pkix.Name{CommonName: dashFQDN},
-		DNSNames:     []string{dashFQDN},
+		Subject:      pkix.Name{CommonName: adminFQDN},
+		DNSNames:     []string{adminFQDN},
 		NotBefore:    time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
 		NotAfter:     time.Date(2027, 1, 30, 0, 0, 0, 0, time.UTC),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
@@ -705,22 +714,32 @@ func TestAuditCertsLocalDashboardCerts(t *testing.T) {
 		t.Fatal(err)
 	}
 	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	if err := os.WriteFile(filepath.Join(certDir, dashFQDN+".crt"), leafPEM, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(certDir, adminFQDN+".crt"), leafPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	histSerial := "cafebabe00112233"
 	if err := os.WriteFile(
-		filepath.Join(dashDir, share.IssuedSerialsFilename),
-		[]byte(dashFQDN+" "+histSerial+"\n"),
+		filepath.Join(adminDir, share.IssuedSerialsFilename),
+		[]byte(adminFQDN+" "+histSerial+"\n"),
 		0o600,
 	); err != nil {
 		t.Fatal(err)
 	}
 
-	var ctBody string
+	var zoneCTBody string
+	var adminCTBody string
+	var adminQueries atomic.Int32
 	ctSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(ctBody))
+		switch r.URL.Query().Get("q") {
+		case "%." + zone:
+			_, _ = w.Write([]byte(zoneCTBody))
+		case adminFQDN:
+			adminQueries.Add(1)
+			_, _ = w.Write([]byte(adminCTBody))
+		default:
+			http.Error(w, "unexpected q="+r.URL.Query().Get("q"), http.StatusBadRequest)
+		}
 	}))
 	defer ctSrv.Close()
 
@@ -735,25 +754,27 @@ func TestAuditCertsLocalDashboardCerts(t *testing.T) {
 		r.verifyEndpoint = func(string, *state.AgentConfig) (agent.EndpointState, agent.EndpointDetail) {
 			return agent.EndpointUp, agent.EndpointDetail{Verified: true}
 		}
-		// Simulate /api/directory + /api/admin/members returning another active member's my.bob.<zone>.
 		r.fetchDirectory = func(context.Context, *state.AgentConfig) ([]string, error) {
-			return []string{"my.bob." + zone}, nil
+			return []string{"photos." + zone}, nil
 		}
 		err := r.Run([]string{zone}, Options{JSONOut: jsonOut})
 		return out.String(), err
 	}
 
-	// 1. Local dashboard cert + historical serial + active second personal device
-	//    for the same member + active peer member my.bob.<zone> MUST NOT be flagged Unexpected.
-	ctBody = `[
-		{"id":101,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + dashFQDN + `","serial_number":"000AA1B2C3D4E5F60718293A4B5C6D7E8F","not_before":"2026-11-01T00:00:00","not_after":"2027-01-30T00:00:00"},
-		{"id":100,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + dashFQDN + `","serial_number":"` + histSerial + `","not_before":"2026-09-15T00:00:00","not_after":"2026-12-15T00:00:00"},
-		{"id":103,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + dashFQDN + `","serial_number":"9988776655443322","not_before":"2026-12-01T00:00:00","not_after":"2027-03-01T00:00:00"},
-		{"id":102,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"my.bob.` + zone + `","serial_number":"1122334455667788","not_before":"2026-11-10T00:00:00","not_after":"2027-02-08T00:00:00"}
+	// 1. Current local admin cert + historical renewal serial MUST pass cleanly.
+	zoneCTBody = `[
+		{"id":10,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"home.` + zone + `","not_before":"2026-11-01T00:00:00","not_after":"2027-01-30T00:00:00"}
+	]`
+	adminCTBody = `[
+		{"id":101,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + adminFQDN + `","serial_number":"000AA1B2C3D4E5F60718293A4B5C6D7E8F","not_before":"2026-11-01T00:00:00","not_after":"2027-01-30T00:00:00"},
+		{"id":100,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + adminFQDN + `","serial_number":"` + histSerial + `","not_before":"2026-09-15T00:00:00","not_after":"2026-12-15T00:00:00"}
 	]`
 	jsonOK, err := runAudit(true)
 	if err != nil {
-		t.Fatalf("expected clean audit for multi-device dashboard certs + peer member cert, got err=%v\n%s", err, jsonOK)
+		t.Fatalf("expected clean audit for local admin certs, got err=%v\n%s", err, jsonOK)
+	}
+	if adminQueries.Load() == 0 {
+		t.Fatal("expected CT query for adminFQDN")
 	}
 	var repOK Report
 	if err := json.Unmarshal([]byte(jsonOK), &repOK); err != nil {
@@ -766,12 +787,27 @@ func TestAuditCertsLocalDashboardCerts(t *testing.T) {
 		if f.Unexpected {
 			t.Fatalf("finding %+v unexpectedly flagged Unexpected=true", f)
 		}
+		if f.Name == adminFQDN && (!f.LocalShare || f.LocalSerialMatch == nil || !*f.LocalSerialMatch) {
+			t.Fatalf("expected local serial verification for %s, got %+v", adminFQDN, f)
+		}
 	}
 
-	// 2. Unknown evil.<zone> CT entry alongside known my.alice.<zone> MUST still be flagged Unexpected!
-	ctBody = `[
-		{"id":101,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + dashFQDN + `","serial_number":"0aa1b2c3d4e5f60718293a4b5c6d7e8f","not_before":"2026-11-01T00:00:00","not_after":"2027-01-30T00:00:00"},
+	// 2. Rogue active cert for this laptop's key-bound admin-<id> MUST fail closed on serial_mismatch!
+	adminCTBody = `[
+		{"id":101,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + adminFQDN + `","serial_number":"0aa1b2c3d4e5f60718293a4b5c6d7e8f","not_before":"2026-11-01T00:00:00","not_after":"2027-01-30T00:00:00"},
+		{"id":103,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + adminFQDN + `","serial_number":"9988776655443322","not_before":"2026-12-01T00:00:00","not_after":"2027-03-01T00:00:00"}
+	]`
+	outSerial, err := runAudit(false)
+	if err == nil || !strings.Contains(err.Error(), "1 unexpected active certificate") {
+		t.Fatalf("rogue admin serial err = %v, want 1 unexpected active certificate\n%s", err, outSerial)
+	}
+
+	// 3. Unknown evil.<zone> CT entry alongside valid adminFQDN MUST still be flagged Unexpected.
+	zoneCTBody = `[
 		{"id":200,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"evil.` + zone + `","serial_number":"deadbeefcafebabe","not_before":"2026-11-20T00:00:00","not_after":"2027-02-18T00:00:00"}
+	]`
+	adminCTBody = `[
+		{"id":101,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + adminFQDN + `","serial_number":"0aa1b2c3d4e5f60718293a4b5c6d7e8f","not_before":"2026-11-01T00:00:00","not_after":"2027-01-30T00:00:00"}
 	]`
 	jsonEvil, err := runAudit(true)
 	if err != nil {
@@ -787,17 +823,18 @@ func TestAuditCertsLocalDashboardCerts(t *testing.T) {
 	if len(repEvil.Findings) != 2 || !repEvil.Findings[0].Unexpected || repEvil.Findings[0].Name != "evil."+zone {
 		t.Fatalf("expected evil.%s flagged Unexpected, got %+v", zone, repEvil.Findings)
 	}
-	if repEvil.Findings[1].Unexpected || repEvil.Findings[1].Name != dashFQDN {
-		t.Fatalf("expected %s to remain verified, got %+v", dashFQDN, repEvil.Findings[1])
+	if repEvil.Findings[1].Unexpected || repEvil.Findings[1].Name != adminFQDN {
+		t.Fatalf("expected %s to remain verified, got %+v", adminFQDN, repEvil.Findings[1])
 	}
 
-	// 3. Untrusted CA issuer for my.alice.<zone> MUST still fail closed!
-	ctBody = `[
-		{"id":101,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + dashFQDN + `","serial_number":"0aa1b2c3d4e5f60718293a4b5c6d7e8f","not_before":"2026-11-01T00:00:00","not_after":"2027-01-30T00:00:00"},
-		{"id":201,"issuer_name":"C=US, O=Rogue CA, CN=Evil","name_value":"` + dashFQDN + `","serial_number":"9988776655443322","not_before":"2026-12-01T00:00:00","not_after":"2027-03-01T00:00:00"}
+	// 4. Untrusted CA issuer for adminFQDN MUST fail closed!
+	zoneCTBody = `[]`
+	adminCTBody = `[
+		{"id":101,"issuer_name":"C=US, O=Let's Encrypt, CN=E6","name_value":"` + adminFQDN + `","serial_number":"0aa1b2c3d4e5f60718293a4b5c6d7e8f","not_before":"2026-11-01T00:00:00","not_after":"2027-01-30T00:00:00"},
+		{"id":201,"issuer_name":"C=US, O=Rogue CA, CN=Evil","name_value":"` + adminFQDN + `","serial_number":"9988776655443322","not_before":"2026-12-01T00:00:00","not_after":"2027-03-01T00:00:00"}
 	]`
 	outRogue, err := runAudit(false)
 	if err == nil || !strings.Contains(err.Error(), "1 unexpected active certificate") {
-		t.Fatalf("untrusted issuer dashboard cert err = %v, want 1 unexpected active certificate\n%s", err, outRogue)
+		t.Fatalf("untrusted issuer admin cert err = %v, want 1 unexpected active certificate\n%s", err, outRogue)
 	}
 }

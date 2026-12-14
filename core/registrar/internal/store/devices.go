@@ -22,14 +22,15 @@ type Device struct {
 	IPv6       string `json:"ipv6,omitempty"`
 	CreatedAt  int64  `json:"created_at"`
 	RemovedAt  *int64 `json:"removed_at,omitempty"`
+	AdminHost  string `json:"-"`
 }
 
-const deviceCols = `d.id, d.member_id, m.handle, d.kind, d.hs_node_id, d.node_key, d.machine_key, d.name, d.ipv4, d.ipv6, d.created_at, d.removed_at`
+const deviceCols = `d.id, d.member_id, m.handle, d.kind, d.hs_node_id, d.node_key, d.machine_key, d.name, d.ipv4, d.ipv6, d.created_at, d.removed_at, d.admin_host`
 const deviceFrom = ` FROM devices d JOIN members m ON m.id = d.member_id `
 
 func scanDevice(r interface{ Scan(...any) error }) (*Device, error) {
 	var d Device
-	err := r.Scan(&d.ID, &d.MemberID, &d.Member, &d.Kind, &d.HSNodeID, &d.NodeKey, &d.MachineKey, &d.Name, &d.IPv4, &d.IPv6, &d.CreatedAt, &d.RemovedAt)
+	err := r.Scan(&d.ID, &d.MemberID, &d.Member, &d.Kind, &d.HSNodeID, &d.NodeKey, &d.MachineKey, &d.Name, &d.IPv4, &d.IPv6, &d.CreatedAt, &d.RemovedAt, &d.AdminHost)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -385,4 +386,21 @@ func (s *Store) HasPendingDeviceDeletes() (bool, error) {
 func (s *Store) ClearDeviceHSDeletePending(id int64) error {
 	_, err := s.db.Exec(`UPDATE devices SET hs_delete_pending = 0 WHERE id = ?`, id)
 	return err
+}
+
+// SetDeviceAdminHost updates an active personal device's validated admin-<id>
+// dashboard host label. Does not touch columns watched by devices_policy_gen_au.
+func (s *Store) SetDeviceAdminHost(id int64, adminHost string) error {
+	res, err := s.db.Exec(`UPDATE devices SET admin_host = ? WHERE id = ? AND kind = 'personal' AND removed_at IS NULL`, adminHost, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrNotFound
+	}
+	return nil
 }

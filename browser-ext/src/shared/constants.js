@@ -17,6 +17,9 @@ export const HOST_PERMISSION_ORIGINS = Object.freeze([
 export const HOSTED_ZONE_RE = new RegExp(
   `^[a-z][a-z0-9-]{1,28}[a-z0-9]\\.${escapeRegExp(ZONE_SUFFIX)}$`,
 );
+export const ADMIN_HOST_RE = new RegExp(
+  `^admin-[a-z2-7]{12}\\.${escapeRegExp(ZONE_SUFFIX)}$`,
+);
 export const HOGMAN_PORT_MIN = 17000;
 export const HOGMAN_PORT_MAX = 26999;
 

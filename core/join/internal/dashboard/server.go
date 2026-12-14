@@ -52,7 +52,7 @@ const (
 	// bootstrapped with a single-use #t= fragment launch token (used by `hogman ui`).
 	ModeLocalLoopback ServerMode = ""
 	// ModeEmbeddedHTTPS serves the dashboard directly as an http.Handler mounted
-	// inside a pen agent over HTTPS (https://my.<handle>.<zone>) without #t= URLs.
+	// inside a pen agent over HTTPS (https://admin-<id>.<pensParentZone>) without #t= URLs.
 	ModeEmbeddedHTTPS ServerMode = "embedded_https"
 )
 
@@ -65,7 +65,7 @@ type sessionPair struct {
 // ServerOptions configures the local unified Hogman dashboard server.
 type ServerOptions struct {
 	Mode          ServerMode    // ModeLocalLoopback (default "") or ModeEmbeddedHTTPS
-	AllowedHostFn func() string // ModeEmbeddedHTTPS: dynamic canonical expected hostname (e.g. "my.<handle>.<zone>")
+	AllowedHostFn func() string // ModeEmbeddedHTTPS: dynamic canonical expected hostname (e.g. "admin-<id>.<pensParentZone>")
 	ConfigBase    string        // directory holding joined pens (defaults to state.ConfigBase() if empty)
 	DefaultPen    string        // optional pen zone or short name to select initially
 	Logger        *slog.Logger  // optional; defaults to slog.Default()

@@ -1,2 +1,0 @@
-- `core/join`: show caller handle, role, and pending approval counts in `hogman status` (preserving existing proxy column layout and adding `handle`, `role`, and `pending_count` fields to `hogman status --json`) using a lightweight local agent IPC query (`GET /pen-lock/dashboard/overview?scope=me`).
-- `core/join`: add read-only `hogman members`, `hogman devices`, and `hogman pending` CLI commands (with `--pen` and `--json`) backed by the running pen agent's local Unix-socket IPC.

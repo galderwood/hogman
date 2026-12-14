@@ -4820,8 +4820,8 @@ func TestCrossPenHostProofAndSameMemberOwnershipEnforcement(t *testing.T) {
 
 	// Simulate hostd's per-runner proof slot for Alice's studio server (srvBetaNP) on :41645.
 	var (
-		armedMu   sync.Mutex
-		armedMap  = make(map[string]map[string]any)
+		armedMu    sync.Mutex
+		armedMap   = make(map[string]map[string]any)
 		wgOverride map[string]any
 	)
 	wgProofSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

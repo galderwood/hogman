@@ -23,14 +23,14 @@ import (
 
 // Status is the JSON payload served by the local agent's /status endpoint.
 type Status struct {
-	Zone       string   `json:"zone"`
-	Up         bool     `json:"up"`
-	Enrolled   bool     `json:"enrolled,omitempty"` // true once UpNode succeeded on the control plane
-	State      string   `json:"state,omitempty"`    // "deleted" once authoritative pinned-TLS 410 tombstone confirmed
-	Deleted    bool     `json:"deleted,omitempty"`
-	NeedsLogin bool     `json:"needs_login,omitempty"`
-	Error      string   `json:"error,omitempty"`
-	IPs        []string `json:"ips,omitempty"`
+	Zone           string   `json:"zone"`
+	Up             bool     `json:"up"`
+	Enrolled       bool     `json:"enrolled,omitempty"` // true once UpNode succeeded on the control plane
+	State          string   `json:"state,omitempty"`    // "deleted" once authoritative pinned-TLS 410 tombstone confirmed
+	Deleted        bool     `json:"deleted,omitempty"`
+	NeedsLogin     bool     `json:"needs_login,omitempty"`
+	Error          string   `json:"error,omitempty"`
+	IPs            []string `json:"ips,omitempty"`
 	Server         bool     `json:"server,omitempty"` // the pen tagged this device a server (refused)
 	BinSHA256      string   `json:"bin_sha256,omitempty"`
 	DashboardReady bool     `json:"dashboard_ready,omitempty"`

@@ -24,15 +24,15 @@ import (
 )
 
 type stubACMEBackend struct {
-	mu            sync.Mutex
-	txt           map[string][]string
-	lastSetProof  *acmeutil.AdminProof
-	lastDelProof  *acmeutil.AdminProof
-	setErr        error
-	delErr        error
-	eabErr        error
-	eabPair       *acme.EABPair
-	eabHits       int
+	mu           sync.Mutex
+	txt          map[string][]string
+	lastSetProof *acmeutil.AdminProof
+	lastDelProof *acmeutil.AdminProof
+	setErr       error
+	delErr       error
+	eabErr       error
+	eabPair      *acme.EABPair
+	eabHits      int
 }
 
 func (b *stubACMEBackend) SetTXT(_ context.Context, fqdn, value string) error {

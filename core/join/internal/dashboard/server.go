@@ -33,12 +33,12 @@ import (
 var webFS embed.FS
 
 const (
-	csrfHeaderName      = "X-Hogman-CSRF"
-	maxJSONBodyBytes    = 64 * 1024
-	launchTokenTTL      = 5 * time.Minute
-	maxAuthFailures     = 16
-	maxEmbeddedSessions = 32
-	embeddedSessionTTL  = 12 * time.Hour
+	csrfHeaderName        = "X-Hogman-CSRF"
+	maxJSONBodyBytes      = 64 * 1024
+	launchTokenTTL        = 5 * time.Minute
+	maxAuthFailures       = 16
+	maxEmbeddedSessions   = 32
+	embeddedSessionTTL    = 12 * time.Hour
 	defaultProbeWindow    = 6 * time.Second
 	maxProbeWorkers       = 8
 	hostProofCacheTTL     = 60 * time.Second
@@ -2140,7 +2140,7 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 				// Prevent a compromised console from spoofing a different primary pen key
 				// or claiming another host/member's node_pubkey_hex on a secondary pen.
 				if cpZone == c.pen.Zone {
-					if (!hasPrimaryPub || cpPubHex == primaryPubHex) {
+					if !hasPrimaryPub || cpPubHex == primaryPubHex {
 						if tm, ok := findVerifiedMachineByPubKey(targetOv, cpPubHex); ok {
 							verifiedInPen = true
 							matchedMachine = tm
@@ -2372,7 +2372,7 @@ func (s *Server) handleServerOverview(w http.ResponseWriter, r *http.Request) {
 
 		if targetOv, exists := overviewsByZone[cpZone]; exists && hasCPPub {
 			if cpZone == primaryPen.Zone {
-				if (!hasPrimaryPub || cpPubHex == primaryPubHex) {
+				if !hasPrimaryPub || cpPubHex == primaryPubHex {
 					if tm, found := findVerifiedMachineByPubKey(targetOv, cpPubHex); found {
 						verifiedInPen = true
 						penLocked = targetOv.Pen.PenLockEnabled

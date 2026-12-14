@@ -332,8 +332,8 @@ func buildStatusOutputWithProbe(ctx context.Context, base, hostsDir string, prob
 		Platform:     runtime.GOOS + "/" + runtime.GOARCH,
 		DashboardURL: primaryDashURL,
 		Pens:         outPens,
-		Servers:  servers,
-		Shares:   shares,
+		Servers:      servers,
+		Shares:       shares,
 		NativeHost: statusNativeHostJSON{
 			Installed: hostErr == nil,
 			Active:    hostErr == nil && nativehost.ExtensionRecentlySeen(base, 7*24*time.Hour),

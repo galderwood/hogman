@@ -1175,28 +1175,28 @@ func countLocalPendingDevices(
 }
 
 type overviewIdentityState struct {
-	meResp       dashboardMeAPIResp
-	nowUnix      int64
-	tkaSt        *ipnstate.TailnetLockStatus
-	st           *ipnstate.Status
-	pin          *penlockrt.PinState
-	snap         verify.AuthoritySnapshot
-	rev          verify.RevocationState
+	meResp                dashboardMeAPIResp
+	nowUnix               int64
+	tkaSt                 *ipnstate.TailnetLockStatus
+	st                    *ipnstate.Status
+	pin                   *penlockrt.PinState
+	snap                  verify.AuthoritySnapshot
+	rev                   verify.RevocationState
 	hasSnap               bool
 	localIsOwner          bool
 	localCanApproveMember bool
 	localMemberDel        *penlock.MemberDelegation
 	meRole                string
-	isOwner      bool
-	isAdmin      bool
-	renewOnly    bool
-	penDTO       DashboardPenDTO
-	selfNP       key.NodePublic
-	selfRaw32    [penlock.PubKeySize]byte
-	selfHex      string
-	meHandle     string
-	meUID        string
-	meDTO        DashboardMeDTO
+	isOwner               bool
+	isAdmin               bool
+	renewOnly             bool
+	penDTO                DashboardPenDTO
+	selfNP                key.NodePublic
+	selfRaw32             [penlock.PubKeySize]byte
+	selfHex               string
+	meHandle              string
+	meUID                 string
+	meDTO                 DashboardMeDTO
 }
 
 func (a *Agent) loadOverviewIdentityState(

@@ -159,22 +159,22 @@ func TestDaemonCrossPenHostProofLifecycleAndPeerAuth(t *testing.T) {
 				tagView = views.SliceOf(tags)
 			}
 			return &ipnstate.Status{
-					Peer: map[key.NodePublic]*ipnstate.PeerStatus{
-						nk: {
-							PublicKey:    nk,
-							TailscaleIPs: []netip.Addr{ip},
-							AllowedIPs:   &allowed,
-							Tags:         &tagView,
-						},
+				Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+					nk: {
+						PublicKey:    nk,
+						TailscaleIPs: []netip.Addr{ip},
+						AllowedIPs:   &allowed,
+						Tags:         &tagView,
 					},
-				}, &apitype.WhoIsResponse{
-					Node: &tailcfg.Node{
-						Key:        nk,
-						Addresses:  []netip.Prefix{netip.PrefixFrom(ip, 32)},
-						AllowedIPs: []netip.Prefix{netip.PrefixFrom(ip, 32)},
-						Tags:       tags,
-					},
-				}, nil
+				},
+			}, &apitype.WhoIsResponse{
+				Node: &tailcfg.Node{
+					Key:        nk,
+					Addresses:  []netip.Prefix{netip.PrefixFrom(ip, 32)},
+					AllowedIPs: []netip.Prefix{netip.PrefixFrom(ip, 32)},
+					Tags:       tags,
+				},
+			}, nil
 		}
 	}
 

@@ -97,6 +97,15 @@ func mayContainSecretArg(raw string) bool {
 	return penlock.MayContainSecretInput(raw)
 }
 
+// redactSecretArg returns "[redacted]" when raw may contain a secret token or
+// URL fragment so CLI error paths never echo secret material to stderr.
+func redactSecretArg(raw string) string {
+	if mayContainSecretArg(raw) {
+		return "[redacted]"
+	}
+	return raw
+}
+
 // msgEchoesSecretArg reports whether a Cobra/pflag error string contains any
 // secret-bearing CLI argument so runCLI never echoes secrets on flag typos.
 func msgEchoesSecretArg(args []string, msg string) bool {

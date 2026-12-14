@@ -28,10 +28,18 @@ import (
 
 const penViewRPCTimeout = 20 * time.Second
 
-// penViewService fetches read-only pen state from the running pen agent's
-// dedicated local Unix-socket IPC (`GET /pen-lock/dashboard/overview`).
+// penViewService communicates with the running pen agent's dedicated local
+// Unix-socket IPC (`/pen-lock/dashboard/*`).
 type penViewService interface {
 	Overview(ctx context.Context, pen string) (*agent.DashboardOverviewDTO, error)
+	AddDevice(ctx context.Context, pen string) (penZone string, resp *agent.DashboardAddDeviceResp, err error)
+	RejectNode(ctx context.Context, pen string, req agent.DashboardRejectNodeReq) (penZone string, resp *agent.DashboardRejectNodeResp, err error)
+	RemoveDevice(ctx context.Context, pen string, deviceID int64) (penZone string, resp *agent.DashboardRemoveDeviceResp, err error)
+	RenameSite(ctx context.Context, pen, siteName, note string) (penZone string, resp *agent.DashboardRenameSiteResp, err error)
+	RemoveSite(ctx context.Context, pen string, req agent.DashboardRemoveSiteReq) (penZone string, resp *agent.DashboardRemoveSiteResp, err error)
+	Audit(ctx context.Context, pen string) (penZone string, resp *agent.DashboardAuditResp, err error)
+	BillingRenew(ctx context.Context, pen string) (penZone string, resp *agent.DashboardRedirectURLResp, err error)
+	PenDelete(ctx context.Context, pen, confirm string) (penZone string, resp *agent.DashboardRedirectURLResp, err error)
 }
 
 type desktopPenViewService struct {
@@ -67,6 +75,9 @@ func resolvePenViewQuery(rawPen string) (string, error) {
 	}
 	if q == "" {
 		return "", nil
+	}
+	if mayContainSecretArg(q) {
+		return "", usageErrorf("invalid pen name %q: must be a DNS name or short pen label (letters, digits, dashes, dots)", "[redacted]")
 	}
 	clean, err := link.ValidatePenQuery(q)
 	if err != nil {
@@ -130,13 +141,74 @@ func wrapPenViewError(err error) error {
 	if errors.As(err, &userErr) {
 		return err
 	}
-	return errorf("%v", err)
+	return clierr.WrapErrorf(err, "%v", err)
+}
+
+func (s *desktopPenViewService) callPenRPC(ctx context.Context, pen, method, rpcPath string, timeout time.Duration, in, out any) (string, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return "", err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rctx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		rctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	if err := s.rpc()(rctx, dir, cfg, method, rpcPath, in, out); err != nil {
+		return "", wrapPenViewError(err)
+	}
+	return cfg.Zone, nil
 }
 
 func (s *desktopPenViewService) Overview(ctx context.Context, pen string) (*agent.DashboardOverviewDTO, error) {
+	var dto agent.DashboardOverviewDTO
+	if _, err := s.callPenRPC(ctx, pen, http.MethodGet, "/pen-lock/dashboard/overview", penViewRPCTimeout, nil, &dto); err != nil {
+		return nil, err
+	}
+	return &dto, nil
+}
+
+func (s *desktopPenViewService) AddDevice(ctx context.Context, pen string) (string, *agent.DashboardAddDeviceResp, error) {
+	var resp agent.DashboardAddDeviceResp
+	zone, err := s.callPenRPC(ctx, pen, http.MethodPost, "/pen-lock/dashboard/add-device", penViewRPCTimeout, nil, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+	return zone, &resp, nil
+}
+
+func (s *desktopPenViewService) RejectNode(ctx context.Context, pen string, req agent.DashboardRejectNodeReq) (string, *agent.DashboardRejectNodeResp, error) {
+	var resp agent.DashboardRejectNodeResp
+	zone, err := s.callPenRPC(ctx, pen, http.MethodPost, "/pen-lock/dashboard/reject-node", 30*time.Second, req, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+	return zone, &resp, nil
+}
+
+func (s *desktopPenViewService) RemoveDevice(ctx context.Context, pen string, deviceID int64) (string, *agent.DashboardRemoveDeviceResp, error) {
+	var resp agent.DashboardRemoveDeviceResp
+	zone, err := s.callPenRPC(ctx, pen, http.MethodPost, "/pen-lock/dashboard/remove-device", 30*time.Second, agent.DashboardRemoveDeviceReq{
+		DeviceID: deviceID,
+	}, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+	return zone, &resp, nil
+}
+
+func (s *desktopPenViewService) RenameSite(ctx context.Context, pen, siteName, note string) (string, *agent.DashboardRenameSiteResp, error) {
 	dir, cfg, err := s.resolvePen(pen)
 	if err != nil {
-		return nil, err
+		return "", nil, err
+	}
+	shortName, err := normalizeSiteShortNameForPen(siteName, cfg.Zone)
+	if err != nil {
+		return "", nil, err
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -147,11 +219,52 @@ func (s *desktopPenViewService) Overview(ctx context.Context, pen string) (*agen
 		rctx, cancel = context.WithTimeout(ctx, penViewRPCTimeout)
 		defer cancel()
 	}
-	var dto agent.DashboardOverviewDTO
-	if err := s.rpc()(rctx, dir, cfg, http.MethodGet, "/pen-lock/dashboard/overview", nil, &dto); err != nil {
-		return nil, wrapPenViewError(err)
+	var resp agent.DashboardRenameSiteResp
+	if err := s.rpc()(rctx, dir, cfg, http.MethodPost, "/pen-lock/dashboard/rename-site", agent.DashboardRenameSiteReq{
+		ShortName: shortName,
+		Note:      note,
+	}, &resp); err != nil {
+		return "", nil, wrapPenViewError(err)
 	}
-	return &dto, nil
+	return cfg.Zone, &resp, nil
+}
+
+func (s *desktopPenViewService) RemoveSite(ctx context.Context, pen string, req agent.DashboardRemoveSiteReq) (string, *agent.DashboardRemoveSiteResp, error) {
+	var resp agent.DashboardRemoveSiteResp
+	zone, err := s.callPenRPC(ctx, pen, http.MethodPost, "/pen-lock/dashboard/remove-site", 30*time.Second, req, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+	return zone, &resp, nil
+}
+
+func (s *desktopPenViewService) Audit(ctx context.Context, pen string) (string, *agent.DashboardAuditResp, error) {
+	var resp agent.DashboardAuditResp
+	zone, err := s.callPenRPC(ctx, pen, http.MethodGet, "/pen-lock/dashboard/audit", penViewRPCTimeout, nil, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+	return zone, &resp, nil
+}
+
+func (s *desktopPenViewService) BillingRenew(ctx context.Context, pen string) (string, *agent.DashboardRedirectURLResp, error) {
+	var resp agent.DashboardRedirectURLResp
+	zone, err := s.callPenRPC(ctx, pen, http.MethodPost, "/pen-lock/dashboard/billing/renew", penViewRPCTimeout, nil, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+	return zone, &resp, nil
+}
+
+func (s *desktopPenViewService) PenDelete(ctx context.Context, pen, confirm string) (string, *agent.DashboardRedirectURLResp, error) {
+	var resp agent.DashboardRedirectURLResp
+	zone, err := s.callPenRPC(ctx, pen, http.MethodPost, "/pen-lock/dashboard/pen/delete", penViewRPCTimeout, agent.DashboardPenDeleteReq{
+		Confirm: confirm,
+	}, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+	return zone, &resp, nil
 }
 
 // ------------------------------------------------------ metadata-only JSON --
@@ -710,7 +823,7 @@ func (r *penViewRunner) runPending(ctx context.Context, pen string, asJSON bool)
 		}
 		hint := ""
 		if canApproveOwner && shortPen != "" && targetArg != "" {
-			hint = fmt.Sprintf("%s approve --pen %s %s", bin, shortPen, targetArg)
+			hint = fmt.Sprintf("%s devices approve --pen %s %s", bin, shortPen, targetArg)
 		}
 		devices = append(devices, cliPendingDeviceJSON{
 			Kind:                kind,
@@ -741,7 +854,7 @@ func (r *penViewRunner) runPending(ctx context.Context, pen string, asJSON bool)
 		hint := ""
 		canApproveSite := canApproveOwner || (owner != "" && me.Handle != "" && strings.EqualFold(owner, me.Handle))
 		if canApproveSite && shortPen != "" && nk != "" {
-			hint = fmt.Sprintf("%s approve-site --pen %s %s %s", bin, shortPen, normFQDN, nk)
+			hint = fmt.Sprintf("%s sites approve --pen %s %s %s", bin, shortPen, normFQDN, nk)
 		}
 		sites = append(sites, cliPendingSiteJSON{
 			Kind:         kind,
@@ -876,44 +989,6 @@ func (r *penViewRunner) runPending(ctx context.Context, pen string, asJSON bool)
 }
 
 // ------------------------------------------------------ top-level commands --
-
-func newMembersCmd(h cliHandlers, u *ui.UI) *cobra.Command {
-	r := newPenViewRunner(u, h.penView)
-	var (
-		pen    string
-		asJSON bool
-	)
-	cmd := &cobra.Command{
-		Use:   "members",
-		Short: "List members of a joined pen",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runMembers(cmdContext(cmd), pen, asJSON)
-		},
-	}
-	cmd.Flags().StringVar(&pen, "pen", "", "which pen to inspect (short name or full zone; or set HOGMAN_PEN)")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "output pen members as JSON")
-	return cmd
-}
-
-func newDevicesCmd(h cliHandlers, u *ui.UI) *cobra.Command {
-	r := newPenViewRunner(u, h.penView)
-	var (
-		pen    string
-		asJSON bool
-	)
-	cmd := &cobra.Command{
-		Use:   "devices",
-		Short: "List personal devices and connected servers in a joined pen",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return r.runDevices(cmdContext(cmd), pen, asJSON)
-		},
-	}
-	cmd.Flags().StringVar(&pen, "pen", "", "which pen to inspect (short name or full zone; or set HOGMAN_PEN)")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "output pen devices and servers as JSON")
-	return cmd
-}
 
 func newPendingCmd(h cliHandlers, u *ui.UI) *cobra.Command {
 	r := newPenViewRunner(u, h.penView)

@@ -2443,7 +2443,7 @@ func TestPenLockWave2B_L1Remaining_L2RelinkResume_Spec155Checklist(t *testing.T)
 		}
 		foundRelinkWarn := false
 		for _, w := range statusDTO.Warnings {
-			if strings.Contains(w, "hogman lock relink alice --resume") {
+			if strings.Contains(w, "hogman members relink alice --resume") {
 				foundRelinkWarn = true
 			}
 		}
@@ -4256,7 +4256,7 @@ func TestPenLockWave2B_PR30ReviewFixes(t *testing.T) {
 			return a.appendAndDistributeRevocationWithClients(ctx, priv, keyID, targets, sf, dw, c)
 		}
 		resp, st, err := a.executePenLockKickWithDeps(
-			context.Background(), statusFn, nil, nil, "alice",
+			context.Background(), statusFn, nil, nil, "alice", "",
 			countingRevoker,
 			func(string) error { return errors.New("simulated EPERM removing journal") },
 		)
@@ -5441,7 +5441,7 @@ func TestRelinkPrePenLockMemberFailClosed(t *testing.T) {
 		})}
 
 		// Kick MUST still refuse unattested member with 404 without calling /api/admin/members!
-		if _, st, err := a.executePenLockKickWithDeps(context.Background(), statusFn, nil, hc, "bob", nil, nil); err == nil || st != http.StatusNotFound || !strings.Contains(err.Error(), "not found in locally verified Pen Lock state") {
+		if _, st, err := a.executePenLockKickWithDeps(context.Background(), statusFn, nil, hc, "bob", "", nil, nil); err == nil || st != http.StatusNotFound || !strings.Contains(err.Error(), "not found in locally verified Pen Lock state") {
 			t.Fatalf("kick(unattested bob): status=%d err=%v, want 404 local-only error", st, err)
 		}
 		if httpCalls.Load() != 0 {
@@ -6211,5 +6211,40 @@ func TestPenLockStatusLockedOutAndDeviceSAS(t *testing.T) {
 	dtoSigned := a.executePenLockStatus(context.Background(), lc, statusFn)
 	if !dtoSigned.Enabled || dtoSigned.LockedOut || dtoSigned.DeviceSAS != "" {
 		t.Fatalf("signed status = %+v, want Enabled=true LockedOut=false DeviceSAS=\"\"", dtoSigned)
+	}
+}
+
+func TestExecutePenLockKickRejectsMalformedReasons(t *testing.T) {
+	t.Parallel()
+	a := &Agent{}
+	badReasons := []struct {
+		name   string
+		reason string
+	}{
+		{name: "newline", reason: "left\nteam"},
+		{name: "leading_newline", reason: "\nleft"},
+		{name: "carriage_return", reason: "left\rteam"},
+		{name: "tab", reason: "left\tteam"},
+		{name: "nul", reason: "left\x00team"},
+		{name: "ansi_escape", reason: "left\x1b[31mteam"},
+		{name: "del", reason: "left\x7fteam"},
+		{name: "c1_control", reason: "left\u0085team"},
+		{name: "bidi_override", reason: "left\u202eteam"},
+		{name: "zwsp_format", reason: "left\u200bteam"},
+		{name: "invalid_utf8", reason: string([]byte{0xff, 0xfe, 'a'})},
+		{name: "too_long", reason: strings.Repeat("a", 257)},
+	}
+	for _, tc := range badReasons {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, status, err := a.executePenLockKickWithDeps(context.Background(), nil, nil, nil, "bob", tc.reason, nil, nil)
+			if status != http.StatusBadRequest || err == nil {
+				t.Fatalf("reason %q: status=%d err=%v, want 400 with error", tc.name, status, err)
+			}
+		})
+	}
+	// Valid 256-rune UTF-8 reason passes validation (and fails later on nil PenLockMgr, not 400).
+	if got, err := validatePenLockKickReason("  " + strings.Repeat("é", 256) + "  "); err != nil || len([]rune(got)) != 256 {
+		t.Fatalf("valid 256-rune reason failed: got=%q err=%v", got, err)
 	}
 }

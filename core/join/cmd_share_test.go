@@ -161,7 +161,7 @@ func TestShareCLIHostdIPC(t *testing.T) {
 		}
 
 		// 2. Remote server (no co-located signing agent): shows single Verification code + dashboard hint,
-		//    and omits Machine key / approve-site unless --verbose.
+		//    and omits Machine key / sites approve unless --verbose.
 		rRemote, outRemote := makeRunner(false, func(context.Context, string, string, string, string, string, bool, string) (bool, error) {
 			return false, nil
 		})
@@ -172,11 +172,11 @@ func TestShareCLIHostdIPC(t *testing.T) {
 		if !strings.Contains(got, "Verification code:") || !strings.Contains(got, "482-915") || !strings.Contains(got, "Open Dashboard from the Hogman browser extension, or visit https://home."+zone+"/") {
 			t.Fatalf("remote output missing verification code or dashboard hint:\n%s", got)
 		}
-		if strings.Contains(got, "Machine key:") || strings.Contains(got, "approve-site") {
-			t.Fatalf("non-verbose remote output should not print Machine key or approve-site CLI:\n%s", got)
+		if strings.Contains(got, "Machine key:") || strings.Contains(got, "sites approve") {
+			t.Fatalf("non-verbose remote output should not print Machine key or sites approve CLI:\n%s", got)
 		}
 
-		// 3. Remote server under --verbose prints Machine key and approve-site CLI command.
+		// 3. Remote server under --verbose prints Machine key and sites approve CLI command.
 		rVerbose, outVerbose := makeRunner(true, func(context.Context, string, string, string, string, string, bool, string) (bool, error) {
 			return false, nil
 		})
@@ -184,8 +184,8 @@ func TestShareCLIHostdIPC(t *testing.T) {
 			t.Fatalf("remote verbose start: %v", err)
 		}
 		gotV := outVerbose.String()
-		if !strings.Contains(gotV, "Machine key:") || !strings.Contains(gotV, "nodekey:"+nodeHex) || !strings.Contains(gotV, "approve-site --pen alpha app."+zone) {
-			t.Fatalf("verbose output missing Machine key / approve-site command:\n%s", gotV)
+		if !strings.Contains(gotV, "Machine key:") || !strings.Contains(gotV, "nodekey:"+nodeHex) || !strings.Contains(gotV, "sites approve --pen alpha app."+zone) {
+			t.Fatalf("verbose output missing Machine key / sites approve command:\n%s", gotV)
 		}
 	})
 }

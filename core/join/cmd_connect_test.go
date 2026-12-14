@@ -687,7 +687,7 @@ func TestConnectOptionAAndGate8cSummary(t *testing.T) {
 			"Machine key:",
 			"Owner member ID:",
 			"Option 2 (CLI)",
-			"approve-site",
+			"sites approve",
 			consoleUnlistedHonestyNote,
 			"--sas",
 			"\x1b[",
@@ -712,10 +712,10 @@ func TestConnectOptionAAndGate8cSummary(t *testing.T) {
 			"Option 1 (recommended): Approve in your Hogman dashboard on your main computer:",
 			"Open Dashboard from the Hogman browser extension, or visit https://home." + zone + "/",
 			"Option 2 (CLI):",
-			"hogman approve --pen alpha " + fullNodeKey,
+			"hogman devices approve --pen alpha " + fullNodeKey,
 			"Control panel:      https://" + consoleFQDN + "/",
 			"Site check code:    789-012 (echo foxtrot golf hotel)",
-			"hogman approve-site --pen alpha " + consoleFQDN + " " + fullNodeKey,
+			"hogman sites approve --pen alpha " + consoleFQDN + " " + fullNodeKey,
 			consoleUnlistedHonestyNote,
 		} {
 			if !strings.Contains(gotVerbose, want) {
@@ -973,7 +973,7 @@ func TestConnectSetPrimaryPenAndDisconnect(t *testing.T) {
 				t.Errorf("default set-primary output missing %q:\n%s", want, outDefault.String())
 			}
 		}
-		for _, forbid := range []string{"Site check code:", "Machine key:", "Option 2 (CLI)", "approve-site", "--sas"} {
+		for _, forbid := range []string{"Site check code:", "Machine key:", "Option 2 (CLI)", "sites approve", "--sas"} {
 			if strings.Contains(outDefault.String(), forbid) {
 				t.Errorf("default set-primary output must NOT contain %q:\n%s", forbid, outDefault.String())
 			}
@@ -998,7 +998,7 @@ func TestConnectSetPrimaryPenAndDisconnect(t *testing.T) {
 			"Option 1 (recommended): Approve in your Hogman dashboard on your main computer:",
 			"Open Dashboard from the Hogman browser extension, or visit https://home." + beta + "/",
 			"Option 2 (CLI):",
-			"hogman approve-site --pen beta " + betaConsole + " nodekey:" + nodePubHex,
+			"hogman sites approve --pen beta " + betaConsole + " nodekey:" + nodePubHex,
 		} {
 			if !strings.Contains(outVerbose.String(), want) {
 				t.Errorf("verbose set-primary output missing %q:\n%s", want, outVerbose.String())

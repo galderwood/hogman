@@ -515,7 +515,7 @@ func TestSharesDockerBlockDangerousConfirmAndPendingApproval(t *testing.T) {
 		pendingOnAdd: &hostd.PendingSiteApproval{
 			NodePubKeyHex: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
 			SiteSAS:       "111-222 (oak-river-stone)",
-			ApproveCmd:    "hogman lock approve-site app.alpha.pen.example.test nodekey:abcdef --sas 111-222",
+			ApproveCmd:    "hogman sites approve app.alpha.pen.example.test nodekey:abcdef --sas 111-222",
 		},
 	}
 	srv, homeDir, hostsBase := newLocalTestServer(t, backend, nil, nil)
@@ -650,7 +650,7 @@ func TestSharesDockerBlockDangerousConfirmAndPendingApproval(t *testing.T) {
 	if err := json.Unmarshal(rec201.Body.Bytes(), &createResp); err != nil {
 		t.Fatal(err)
 	}
-	if createResp.PendingSiteApproval == nil || createResp.PendingSiteApproval.SiteSAS == "" || !strings.Contains(createResp.PendingSiteApproval.ApproveCmd, "hogman lock approve-site") {
+	if createResp.PendingSiteApproval == nil || createResp.PendingSiteApproval.SiteSAS == "" || !strings.Contains(createResp.PendingSiteApproval.ApproveCmd, "hogman sites approve") {
 		t.Fatalf("expected pending_site_approval with SAS & approve-site cmd, got %+v", createResp.PendingSiteApproval)
 	}
 
@@ -765,7 +765,7 @@ func TestSharesDockerBlockDangerousConfirmAndPendingApproval(t *testing.T) {
 	if err := json.Unmarshal(stopOK.Body.Bytes(), &stopResp); err != nil {
 		t.Fatal(err)
 	}
-	wantCmd := "hogman lock unshare-site photos.alpha.pen.example.test"
+	wantCmd := "hogman sites remove photos.alpha.pen.example.test"
 	if !stopResp.OK || stopResp.UnshareSiteCmd != wantCmd {
 		t.Fatalf("stop response = %+v, want unshare_site_cmd=%q", stopResp, wantCmd)
 	}

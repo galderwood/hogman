@@ -2659,7 +2659,7 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 
 	// 1. Same-pen share calls primary /machine/share directly (1 RPC).
 	resetCalls()
-	resp := doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", serverShareRequest{
+	resp := doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", ServerShareRequest{
 		PrimaryZone: alphaZone,
 		ConsoleFQDN: consoleFQDN,
 		TargetZone:  alphaZone,
@@ -2681,7 +2681,7 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 	// 2. Cross-pen share runs exact 5-step sequence:
 	//    arm-host-proof(alpha) -> verify-host-proof(beta) -> preflight(beta) -> relay(alpha) -> attest(beta).
 	resetCalls()
-	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", serverShareRequest{
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", ServerShareRequest{
 		PrimaryZone:         alphaZone,
 		ConsoleFQDN:         consoleFQDN,
 		TargetZone:          betaZone,
@@ -2716,7 +2716,7 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 	mu.Lock()
 	verifyProofErr = &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "forbidden: host proof failed"}
 	mu.Unlock()
-	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", serverShareRequest{
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", ServerShareRequest{
 		PrimaryZone:         alphaZone,
 		ConsoleFQDN:         consoleFQDN,
 		TargetZone:          betaZone,
@@ -2742,7 +2742,7 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 	mu.Lock()
 	preflightErr = &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "forbidden: server not approved"}
 	mu.Unlock()
-	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", serverShareRequest{
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", ServerShareRequest{
 		PrimaryZone:         alphaZone,
 		ConsoleFQDN:         consoleFQDN,
 		TargetZone:          betaZone,
@@ -2766,7 +2766,7 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 	mu.Lock()
 	attestErr = &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "forbidden: pending_node_pubkey_hex mismatch", Code: "node_pubkey_mismatch"}
 	mu.Unlock()
-	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", serverShareRequest{
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", ServerShareRequest{
 		PrimaryZone:         alphaZone,
 		ConsoleFQDN:         consoleFQDN,
 		TargetZone:          betaZone,
@@ -2784,7 +2784,7 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 	mu.Lock()
 	attestErr = &agent.PenLockRPCError{Status: http.StatusBadGateway, Msg: "control unavailable"}
 	mu.Unlock()
-	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", serverShareRequest{
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", ServerShareRequest{
 		PrimaryZone:         alphaZone,
 		ConsoleFQDN:         consoleFQDN,
 		TargetZone:          betaZone,
@@ -2803,7 +2803,7 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 	// 5. Cross-pen stop runs exact 5-step sequence:
 	//    arm-host-proof(alpha) -> verify-host-proof(beta) -> verify-stop(beta) -> relay-stop(alpha) -> unshare-site(beta).
 	resetCalls()
-	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/stop-share", serverStopShareRequest{
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/stop-share", ServerStopShareRequest{
 		PrimaryZone:         alphaZone,
 		ConsoleFQDN:         consoleFQDN,
 		TargetZone:          betaZone,
@@ -2833,7 +2833,7 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 	mu.Lock()
 	verifyProofErr = &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "forbidden: host proof failed"}
 	mu.Unlock()
-	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/stop-share", serverStopShareRequest{
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/stop-share", ServerStopShareRequest{
 		PrimaryZone:         alphaZone,
 		ConsoleFQDN:         consoleFQDN,
 		TargetZone:          betaZone,
@@ -2857,7 +2857,7 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 	mu.Lock()
 	verifyStopErr = &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "forbidden: attested to different server"}
 	mu.Unlock()
-	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/stop-share", serverStopShareRequest{
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/stop-share", ServerStopShareRequest{
 		PrimaryZone:         alphaZone,
 		ConsoleFQDN:         consoleFQDN,
 		TargetZone:          betaZone,

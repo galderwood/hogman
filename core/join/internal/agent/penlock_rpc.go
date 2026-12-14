@@ -29,6 +29,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tka"
@@ -916,6 +918,11 @@ type PenLockApproveResp struct {
 
 type PenLockHandleReq struct {
 	Handle string `json:"handle"`
+}
+
+type PenLockKickReq struct {
+	Handle string `json:"handle"`
+	Reason string `json:"reason,omitempty"`
 }
 
 type PenLockKickResp struct {
@@ -1836,9 +1843,9 @@ func (a *Agent) executePenLockStatus(
 					if hasRev {
 						remCount = len(filterUnrevokedTargets(revState, pr.PendingTargets))
 					}
-					out.Warnings = append(out.Warnings, fmt.Sprintf("Pending Pen Lock relink revocations for %q (%d remaining); run 'hogman lock relink %s --resume' to finish revoking old keys", pr.Handle, remCount, pr.Handle))
+					out.Warnings = append(out.Warnings, fmt.Sprintf("Pending Pen Lock relink revocations for %q (%d remaining); run 'hogman members relink %s --resume' to finish revoking old keys", pr.Handle, remCount, pr.Handle))
 					if pr.Token != "" {
-						out.Warnings = append(out.Warnings, fmt.Sprintf("Pending Pen Lock relink journal (%s) still holds a seed-bearing re-link token for %q on disk; acknowledge or run 'hogman lock relink %s --resume' to scrub it", penlockrt.PendingPenLockRelinkFilename, pr.Handle, pr.Handle))
+						out.Warnings = append(out.Warnings, fmt.Sprintf("Pending Pen Lock relink journal (%s) still holds a seed-bearing re-link token for %q on disk; acknowledge or run 'hogman members relink %s --resume' to scrub it", penlockrt.PendingPenLockRelinkFilename, pr.Handle, pr.Handle))
 					}
 				}
 			}
@@ -4190,7 +4197,7 @@ func (a *Agent) executePenLockSiteAttest(
 	// agent, ensure the share's own server node also has a valid server
 	// DeviceAttestation (and Layer 1 signature when local device is Owner) so
 	// ResolveSiteWithDevice succeeds. Remote servers MUST be L1-signed explicitly
-	// via 'hogman lock approve', never silently via site-attest (L1-remaining).
+	// via 'hogman devices approve', never silently via site-attest (L1-remaining).
 	var devAttRaw []byte
 	if localShareVerified && !hasServerAtt && handle != "" {
 		if isOwner && lc != nil {
@@ -4621,7 +4628,7 @@ func (a *Agent) resolveRelinkMemberIdentity(
 const revocationEntryChunkSize = 128
 
 func (a *Agent) rpcPenLockKick(w http.ResponseWriter, r *http.Request) {
-	var req PenLockHandleReq
+	var req PenLockKickReq
 	if !decodePenLockRPCBody(w, r, &req) {
 		return
 	}
@@ -4640,7 +4647,7 @@ func (a *Agent) rpcPenLockKick(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	resp, status, err := a.executePenLockKickWithDeps(
-		ctx, statusFn, dialWG, hc, req.Handle,
+		ctx, statusFn, dialWG, hc, req.Handle, req.Reason,
 		a.appendAndDistributeRevocationWithClients,
 		penlockrt.RemovePendingPenLockRelink,
 	)
@@ -4651,12 +4658,29 @@ func (a *Agent) rpcPenLockKick(w http.ResponseWriter, r *http.Request) {
 	writePenLockRPCJSON(w, http.StatusOK, resp)
 }
 
+func validatePenLockKickReason(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", errors.New("kick reason must be valid UTF-8")
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return "", errors.New("kick reason must not contain control or formatting characters")
+		}
+	}
+	reason := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(reason) > 256 {
+		return "", errors.New("kick reason must be at most 256 characters")
+	}
+	return reason, nil
+}
+
 func (a *Agent) executePenLockKickWithDeps(
 	ctx context.Context,
 	statusFn func(context.Context) (*ipnstate.Status, error),
 	dialWG func(ctx context.Context, network, addr string) (net.Conn, error),
 	hc *http.Client,
 	rawHandle string,
+	rawReason string,
 	revokeChunk relinkRevokeChunkFn,
 	removeJournal func(string) error,
 ) (*PenLockKickResp, int, error) {
@@ -4668,6 +4692,10 @@ func (a *Agent) executePenLockKickWithDeps(
 	}
 	handle := strings.ToLower(strings.TrimSpace(rawHandle))
 	if err := penlock.ValidateHandle(handle); err != nil {
+		return nil, http.StatusBadRequest, err
+	}
+	reason, err := validatePenLockKickReason(rawReason)
+	if err != nil {
 		return nil, http.StatusBadRequest, err
 	}
 
@@ -4797,7 +4825,11 @@ func (a *Agent) executePenLockKickWithDeps(
 
 	registrarKicked := false
 	if hc != nil {
-		if _, kerr := penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodPost, "/admin/members/"+url.PathEscape(handle)+"/kick", map[string]string{}, nil); kerr == nil {
+		kickBody := map[string]string{}
+		if reason != "" {
+			kickBody["reason"] = reason
+		}
+		if _, kerr := penapi.HomeAPICtx(ctx, hc, a.Cfg.Zone, http.MethodPost, "/admin/members/"+url.PathEscape(handle)+"/kick", kickBody, nil); kerr == nil {
 			registrarKicked = true
 		}
 	}
@@ -6192,7 +6224,7 @@ func (a *Agent) executePlanPenLockRelink(
 				return nil, http.StatusConflict, fmt.Errorf("pending relink journal zone %q does not match %q", journal.PenZone, a.Cfg.Zone)
 			}
 			if !strings.EqualFold(journal.Handle, handle) {
-				return nil, http.StatusConflict, fmt.Errorf("pending relink journal exists for %q; finish 'hogman lock relink %s --resume' first", journal.Handle, journal.Handle)
+				return nil, http.StatusConflict, fmt.Errorf("pending relink journal exists for %q; finish 'hogman members relink %s --resume' first", journal.Handle, journal.Handle)
 			}
 			if journal.MemberID != memberUID {
 				return nil, http.StatusConflict, fmt.Errorf("pending relink journal member_id %s conflicts with verified member_id %s", journal.MemberID, memberUID)
@@ -6442,7 +6474,7 @@ func (a *Agent) executePenLockRelinkWithDeps(
 				return nil, http.StatusConflict, fmt.Errorf("pending relink journal zone %q does not match %q", existing.PenZone, a.Cfg.Zone)
 			}
 			if !strings.EqualFold(existing.Handle, handle) {
-				return nil, http.StatusConflict, fmt.Errorf("pending relink journal exists for %q; finish 'hogman lock relink %s --resume' first", existing.Handle, existing.Handle)
+				return nil, http.StatusConflict, fmt.Errorf("pending relink journal exists for %q; finish 'hogman members relink %s --resume' first", existing.Handle, existing.Handle)
 			}
 			if existing.MemberID != memberUID {
 				return nil, http.StatusConflict, fmt.Errorf("pending relink journal member_id %s conflicts with verified member_id %s", existing.MemberID, memberUID)

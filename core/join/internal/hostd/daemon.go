@@ -2149,12 +2149,12 @@ func (d *Daemon) checkPendingSiteApproval(zone, fqdn string, rt PenRuntime) *Pen
 	pending := &PendingSiteApproval{
 		FQDN:          fqdn,
 		NodePubKeyHex: nodePubHex,
-		ApproveCmd:    fmt.Sprintf("hogman lock approve-site %s nodekey:%s", fqdn, nodePubHex),
+		ApproveCmd:    fmt.Sprintf("hogman sites approve %s nodekey:%s", fqdn, nodePubHex),
 	}
 	if stateID, err := verifier.TKAStateID(); err == nil && stateID != ([penlock.StateIDSize]byte{}) {
 		if sas, sasErr := penlock.ComputeSiteSAS(zone, stateID, nodePub, fqdn); sasErr == nil {
 			pending.SiteSAS = sas.String()
-			pending.ApproveCmd = fmt.Sprintf("hogman lock approve-site %s nodekey:%s --sas %s", fqdn, nodePubHex, sas.Numeric)
+			pending.ApproveCmd = fmt.Sprintf("hogman sites approve %s nodekey:%s --sas %s", fqdn, nodePubHex, sas.Numeric)
 		}
 	}
 	return pending

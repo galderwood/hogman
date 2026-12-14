@@ -1435,7 +1435,7 @@ func (s *Server) handleShareStop(w http.ResponseWriter, r *http.Request) {
 		FQDN: normFQDN,
 	}
 	if penLocked {
-		resp.UnshareSiteCmd = fmt.Sprintf("hogman lock unshare-site %s", normFQDN)
+		resp.UnshareSiteCmd = fmt.Sprintf("hogman sites remove %s", normFQDN)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

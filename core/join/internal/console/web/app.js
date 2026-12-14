@@ -8,6 +8,7 @@
     bearerToken: "",
     csrfToken: "",
     overview: null,
+    serversFilter: "known",
     selectedServer: null,
     folderRoot: "",
     folderPath: "",
@@ -29,7 +30,8 @@
     toast: document.getElementById("toast"),
     consoleRouteSlot: document.getElementById("console-route-slot"),
     sharesList: document.getElementById("shares-list"),
-    showAllPorts: document.getElementById("show-all-ports"),
+    serversFilterKnown: document.getElementById("servers-filter-known"),
+    serversFilterAll: document.getElementById("servers-filter-all"),
     serverCount: document.getElementById("server-count"),
     serversList: document.getElementById("servers-list"),
     pensList: document.getElementById("pens-list"),
@@ -490,14 +492,54 @@
     });
   }
 
-  function renderServers(servers) {
-    els.serversList.replaceChildren();
-    els.serverCount.textContent = servers.length + (servers.length === 1 ? " server detected" : " servers detected");
+  function syncServersFilterPills(knownCount, allCount) {
+    const showAll = state.serversFilter === "all";
+    els.serversFilterKnown.textContent = "Known apps (" + knownCount + ")";
+    els.serversFilterAll.textContent = "All ports (" + allCount + ")";
+    els.serversFilterKnown.classList.toggle("active", !showAll);
+    els.serversFilterKnown.setAttribute("aria-selected", String(!showAll));
+    els.serversFilterKnown.setAttribute("aria-pressed", String(!showAll));
+    els.serversFilterAll.classList.toggle("active", showAll);
+    els.serversFilterAll.setAttribute("aria-selected", String(showAll));
+    els.serversFilterAll.setAttribute("aria-pressed", String(showAll));
+  }
 
-    if (!servers.length) {
+  function renderServers(allServers) {
+    const list = Array.isArray(allServers) ? allServers : [];
+    const knownServers = list.filter((s) => Boolean(s && s.known_app));
+    const showAll = state.serversFilter === "all";
+    syncServersFilterPills(knownServers.length, list.length);
+
+    const servers = showAll ? list : knownServers;
+    els.serversList.replaceChildren();
+    els.serverCount.textContent = servers.length + (servers.length === 1 ? " server shown" : " servers shown");
+
+    if (!list.length) {
       els.serversList.appendChild(
         el("div", "empty-state", "No local web servers detected right now. Start a local app, click Refresh, or share a folder.")
       );
+      return;
+    }
+
+    if (!showAll && !knownServers.length) {
+      const empty = el("div", "empty-state");
+      empty.appendChild(
+        el(
+          "span",
+          "",
+          "No recognized web apps detected. Switch to All ports (" +
+            list.length +
+            ") to view other listening ports, or use Share a port or app to enter a port directly."
+        )
+      );
+      const switchBtn = el("button", "btn btn-secondary btn-sm", "View All ports (" + list.length + ")");
+      switchBtn.type = "button";
+      switchBtn.addEventListener("click", () => {
+        state.serversFilter = "all";
+        renderServers(list);
+      });
+      empty.appendChild(switchBtn);
+      els.serversList.appendChild(empty);
       return;
     }
 
@@ -528,7 +570,7 @@
         titleLine.appendChild(makeBadge("red", "Requires typed confirmation", false));
       }
       if (srv.system_noise) {
-        titleLine.appendChild(makeBadge("muted", "System / high port", false));
+        titleLine.appendChild(makeBadge("muted", "Background service", false));
       }
 
       left.appendChild(titleLine);
@@ -855,8 +897,7 @@
     els.refreshBtn.disabled = true;
     els.refreshBtn.textContent = "Refreshing…";
     try {
-      const q = els.showAllPorts.checked ? "?all=1" : "";
-      const ov = await apiGet("/api/overview" + q);
+      const ov = await apiGet("/api/overview?all=1");
       state.overview = ov;
       state.mode = ov.mode || state.mode;
       els.authBanner.hidden = true;
@@ -896,7 +937,14 @@
 
   // Event wiring
   els.refreshBtn.addEventListener("click", refresh);
-  els.showAllPorts.addEventListener("change", refresh);
+  els.serversFilterKnown.addEventListener("click", () => {
+    state.serversFilter = "known";
+    renderServers((state.overview && state.overview.servers) || []);
+  });
+  els.serversFilterAll.addEventListener("click", () => {
+    state.serversFilter = "all";
+    renderServers((state.overview && state.overview.servers) || []);
+  });
   els.shareFolderBtn.addEventListener("click", () => openFolderModal(false));
   els.shareCustomBtn.addEventListener("click", () => openShareModal({}));
   els.openFolderPickerBtn.addEventListener("click", () => openFolderModal(true));

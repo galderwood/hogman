@@ -511,13 +511,13 @@
             <p class="panel-sub">Apps listening on this server right now. Click Share to make one available in your pen.</p>
           </div>
           <div class="panel-actions">
-            <label class="toggle-label" id="machine-bg-toggle-wrap">
-              <input type="checkbox" id="machine-show-bg">
-              <span>Show background services</span>
-            </label>
+            <div class="seg-control seg-control-sm" id="machine-apps-filter" role="tablist" aria-label="Filter running apps">
+              <button type="button" class="seg-btn active" id="machine-filter-known" data-filter="known" role="tab" aria-selected="true" aria-pressed="true">Known apps (0)</button>
+              <button type="button" class="seg-btn" id="machine-filter-all" data-filter="all" role="tab" aria-selected="false" aria-pressed="false">All ports (0)</button>
+            </div>
           </div>
         </div>
-        <div id="machine-apps-list" class="item-list"></div>
+        <div id="machine-apps-list" class="item-list item-list-compact"></div>
       </section>
     </div>
   </main>

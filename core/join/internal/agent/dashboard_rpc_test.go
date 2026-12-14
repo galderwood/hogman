@@ -3646,3 +3646,52 @@ func TestDashboardOverview_SharesOnlyServers(t *testing.T) {
 		}
 	})
 }
+
+func TestExecuteDashboardOverviewEmitsDashboardFQDN(t *testing.T) {
+	const zone = "demo.pens.example.test"
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/api/me":
+			return jsonResp(http.StatusOK, `{"member":{"id":1,"handle":"alice","role":"owner"},"this_device":{"id":1,"kind":"personal","name":"alice-laptop"},"is_admin":true,"is_owner":true}`), nil
+		case "/api/directory", "/api/admin/devices", "/api/admin/members":
+			return jsonResp(http.StatusOK, `[]`), nil
+		default:
+			return jsonResp(http.StatusNotFound, `{}`), nil
+		}
+	})}
+
+	a := New(&state.AgentConfig{
+		Zone:            zone,
+		LoginServer:     "https://demo.gate.example.test",
+		DashboardHandle: "alice",
+	}, nil)
+
+	// 1. Without LocalDashboardHandler, DashboardFQDN must be omitted.
+	outNoHandler, status, err := a.executeDashboardOverview(context.Background(), nil, nil, hc)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("overview without handler: status=%d err=%v", status, err)
+	}
+	if outNoHandler.Pen.DashboardFQDN != "" {
+		t.Fatalf("DashboardFQDN without handler = %q, want empty", outNoHandler.Pen.DashboardFQDN)
+	}
+
+	// 2. With LocalDashboardHandler and healthy cert state, DashboardFQDN is emitted.
+	a.LocalDashboardHandler = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	outReady, status, err := a.executeDashboardOverview(context.Background(), nil, nil, hc)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("overview with handler: status=%d err=%v", status, err)
+	}
+	if outReady.Pen.DashboardFQDN != "my.alice."+zone {
+		t.Fatalf("DashboardFQDN = %q, want my.alice.%s", outReady.Pen.DashboardFQDN, zone)
+	}
+
+	// 3. When a local dashboard certificate error is recorded, DashboardFQDN is suppressed.
+	a.setLocalDashboardCertError("cert unavailable")
+	outCertErr, status, err := a.executeDashboardOverview(context.Background(), nil, nil, hc)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("overview with cert error: status=%d err=%v", status, err)
+	}
+	if outCertErr.Pen.DashboardFQDN != "" {
+		t.Fatalf("DashboardFQDN with cert error = %q, want empty", outCertErr.Pen.DashboardFQDN)
+	}
+}

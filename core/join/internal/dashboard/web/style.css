@@ -415,6 +415,19 @@ code {
   gap: 10px;
 }
 
+.item-list-compact {
+  gap: 7px;
+}
+
+.item-list-compact .row-card {
+  padding: 10px 14px;
+  border-radius: 9px;
+}
+
+.item-list-compact .row-left {
+  gap: 3px;
+}
+
 .row-card {
   background: var(--bg-card);
   border: 1px solid var(--border);
@@ -1160,6 +1173,16 @@ code {
   background: var(--gold-soft);
   border-color: var(--gold-border);
   color: var(--gold);
+}
+
+.seg-control-sm {
+  padding: 2px;
+  gap: 3px;
+}
+
+.seg-control-sm .seg-btn {
+  padding: 5px 11px;
+  font-size: 12.5px;
 }
 
 .step-card {

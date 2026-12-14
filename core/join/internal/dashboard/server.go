@@ -111,6 +111,7 @@ type PenSummary struct {
 	Zone              string `json:"zone"`
 	ShortName         string `json:"short_name"`
 	ProxyAddr         string `json:"proxy_addr"`
+	DashboardURL      string `json:"dashboard_url,omitempty"`
 	Running           bool   `json:"running"`
 	SupportsDashboard bool   `json:"supports_dashboard"`
 	PendingCount      int    `json:"pending_count"`
@@ -988,6 +989,10 @@ func (s *Server) handleListPens(w http.ResponseWriter, r *http.Request) {
 				item.Running = true
 				item.SupportsDashboard = true
 				item.PendingCount = probe.pendingCount()
+				if fqdn := strings.TrimSpace(probe.Pen.DashboardFQDN); fqdn != "" {
+					rawDashURL := "https://" + strings.ToLower(strings.TrimSuffix(fqdn, ".")) + "/"
+					item.DashboardURL = validateDashboardURLForZone(rawDashURL, p.Zone)
+				}
 			} else {
 				classifyProbeError(&item, short, err, isLoopbackProxyListening(proxyAddr))
 			}
@@ -1027,7 +1032,38 @@ func (s *Server) handleListPens(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// validateDashboardURLForZone strictly validates that rawURL matches
+// https://my.<handle>.<exact-zone>/ with a valid lowercase RFC 1123 dashboard
+// handle, no port, no query, no fragment, and no userinfo. Returns "" on any
+// mismatch so callers fail closed.
+func validateDashboardURLForZone(rawURL, zone string) string {
+	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(zone)), ".")
+	if normZone == "" || !state.ValidPACZone(normZone) {
+		return ""
+	}
+	prefix := "https://my."
+	suffix := "." + normZone + "/"
+	if !strings.HasPrefix(rawURL, prefix) || !strings.HasSuffix(rawURL, suffix) {
+		return ""
+	}
+	if len(rawURL) <= len(prefix)+len(suffix) {
+		return ""
+	}
+	handle := rawURL[len(prefix) : len(rawURL)-len(suffix)]
+	if !state.ValidDashboardHandle(handle) {
+		return ""
+	}
+	canonical := prefix + handle + suffix
+	if rawURL != canonical {
+		return ""
+	}
+	return canonical
+}
+
 type overviewProbePayload struct {
+	Pen struct {
+		DashboardFQDN string `json:"dashboard_fqdn"`
+	} `json:"pen"`
 	PendingApprovals []json.RawMessage `json:"pending_approvals"`
 	Machines         []struct {
 		ConsoleFQDN       string `json:"console_fqdn"`

@@ -77,6 +77,7 @@
     // Server detail view state
     activeMachine: null, // { consoleFQDN, shortName, displayName, hostname, removeDeviceID, canManage, online }
     machineOverview: null,
+    machineAppsFilter: "known",
     // Inline Connect a server state (Servers view)
     connectOS: "unix",
     connectCode: "",
@@ -265,8 +266,9 @@
     machineShareFolderBtn: document.getElementById("machine-share-folder-btn"),
     machineSharePortBtn: document.getElementById("machine-share-port-btn"),
     machineSharesList: document.getElementById("machine-shares-list"),
-    machineBgToggleWrap: document.getElementById("machine-bg-toggle-wrap"),
-    machineShowBg: document.getElementById("machine-show-bg"),
+    machineAppsFilter: document.getElementById("machine-apps-filter"),
+    machineFilterKnown: document.getElementById("machine-filter-known"),
+    machineFilterAll: document.getElementById("machine-filter-all"),
     machineAppsList: document.getElementById("machine-apps-list"),
 
     // Folder share modal
@@ -366,6 +368,53 @@
     const labels = prefix.split(".");
     if (!labels.every((lbl) => DNS_LABEL_RE.test(lbl))) return null;
     return safeHttpsURL("https://" + fqdn);
+  }
+
+  function isPenDashboardOrigin() {
+    const loc = window.location || {};
+    if (loc.protocol !== "https:") return false;
+    let host = String(loc.hostname || "").trim().toLowerCase();
+    if (!host && typeof loc.origin === "string" && loc.origin) {
+      try {
+        host = new URL(loc.origin).hostname.toLowerCase();
+      } catch (_err) {
+        return false;
+      }
+    }
+    return host.startsWith("my.");
+  }
+
+  function currentWindowOrigin() {
+    const loc = window.location || {};
+    if (typeof loc.origin === "string" && loc.origin) {
+      return loc.origin.toLowerCase();
+    }
+    if (loc.protocol && loc.host) {
+      return (loc.protocol + "//" + loc.host).toLowerCase();
+    }
+    return "";
+  }
+
+  function safePenDashboardURL(rawURL, zone) {
+    if (typeof rawURL !== "string" || !rawURL) return null;
+    if (UNSAFE_URL_CHARS_RE.test(rawURL)) return null;
+    const normZone = String(zone || "").trim().toLowerCase().replace(/\.$/, "");
+    if (!normZone || !SAFE_ORIGIN_HOST_RE.test(normZone)) return null;
+    try {
+      const u = new URL(rawURL);
+      if (u.protocol !== "https:") return null;
+      if (u.username || u.password || u.port) return null;
+      const host = String(u.hostname || "").toLowerCase();
+      if (!host.startsWith("my.")) return null;
+      if (!host.endsWith("." + normZone)) return null;
+      const handle = host.slice("my.".length, host.length - normZone.length - 1);
+      if (!handle || !DNS_LABEL_RE.test(handle)) return null;
+      if (u.pathname !== "/" || u.search !== "" || u.hash !== "") return null;
+      if (u.href !== "https://my." + handle + "." + normZone + "/") return null;
+      return u;
+    } catch (_err) {
+      return null;
+    }
   }
 
   function makeSafeHttpsLink(className, text, rawURL, downloadAs) {
@@ -2593,6 +2642,7 @@
     state.machineReturnView = state.activeView || "home";
     state.activeMachine = Object.assign({}, machine);
     state.machineOverview = null;
+    state.machineAppsFilter = "known";
     state.editingInlineKey = "";
     state.confirmingRejectKeys.clear();
     clearArmedButtons();
@@ -2608,6 +2658,7 @@
     els.machineRenameForm.hidden = true;
     els.machineRenameBtn.hidden = !machine.shortName || !machine.canManage;
     els.machineDetailError.hidden = true;
+    syncMachineAppsFilterPills(0, 0);
     els.machineSharesList.replaceChildren(el("div", "empty-state", "Loading shared folders and apps…"));
     els.machineAppsList.replaceChildren(el("div", "empty-state", "Checking running apps…"));
 
@@ -2641,7 +2692,7 @@
     try {
       const ov = await apiPost(penAPI("/machine/overview"), {
         console_fqdn: reqFQDN,
-        all: Boolean(els.machineShowBg.checked),
+        all: true,
       });
       if (
         reqZone !== state.activeZone ||
@@ -2773,13 +2824,33 @@
     }
 
     // Running apps on this server
-    const allServers = Array.isArray(ov.servers) ? ov.servers : [];
-    const visibleServers = els.machineShowBg.checked
-      ? allServers
-      : allServers.filter((s) => !s.system_noise);
+    renderMachineApps(ov);
+  }
+
+  function syncMachineAppsFilterPills(knownCount, allCount) {
+    const showAll = state.machineAppsFilter === "all";
+    els.machineFilterKnown.textContent = "Known apps (" + knownCount + ")";
+    els.machineFilterAll.textContent = "All ports (" + allCount + ")";
+    els.machineFilterKnown.classList.toggle("active", !showAll);
+    els.machineFilterKnown.setAttribute("aria-selected", String(!showAll));
+    els.machineFilterKnown.setAttribute("aria-pressed", String(!showAll));
+    els.machineFilterAll.classList.toggle("active", showAll);
+    els.machineFilterAll.setAttribute("aria-selected", String(showAll));
+    els.machineFilterAll.setAttribute("aria-pressed", String(showAll));
+  }
+
+  function renderMachineApps(ov) {
+    const activeZoneLower = String(state.activeZone || "").trim().toLowerCase();
+    const allServers = Array.isArray(ov && ov.servers) ? ov.servers : [];
+    const knownServers = allServers.filter((s) => Boolean(s && s.known_app));
+    const showAll = state.machineAppsFilter === "all";
+
+    syncMachineAppsFilterPills(knownServers.length, allServers.length);
+
+    const visibleServers = showAll ? allServers : knownServers;
 
     els.machineAppsList.replaceChildren();
-    if (!visibleServers.length) {
+    if (!allServers.length) {
       els.machineAppsList.appendChild(
         el(
           "div",
@@ -2787,6 +2858,27 @@
           "No running apps detected right now. Start an app on this server and click Refresh, or share a folder above."
         )
       );
+      return;
+    }
+    if (!showAll && !knownServers.length) {
+      const empty = el("div", "empty-state");
+      empty.appendChild(
+        el(
+          "span",
+          "",
+          "No recognized web apps detected. Switch to All ports (" +
+            allServers.length +
+            ") to view other listening ports, or use Share a port or app to enter a port directly."
+        )
+      );
+      const switchBtn = el("button", "btn btn-secondary btn-sm", "View All ports (" + allServers.length + ")");
+      switchBtn.type = "button";
+      switchBtn.addEventListener("click", () => {
+        state.machineAppsFilter = "all";
+        renderMachineApps(ov);
+      });
+      empty.appendChild(switchBtn);
+      els.machineAppsList.appendChild(empty);
       return;
     }
 
@@ -2808,6 +2900,9 @@
         titleLine.appendChild(makeBadge("amber", "Wi-Fi / LAN", true));
       } else {
         titleLine.appendChild(makeBadge("muted", "Local app", true));
+      }
+      if (srv.system_noise) {
+        titleLine.appendChild(makeBadge("muted", "Background service", false));
       }
       left.appendChild(titleLine);
 
@@ -3108,7 +3203,22 @@
   }
 
   async function selectPen(zone) {
-    if (!zone || (zone === state.activeZone && els.machineDetailView.hidden && state.overview)) {
+    if (!zone) return;
+    const targetPen = state.pens.find((p) => p.zone === zone) || null;
+    if (
+      targetPen &&
+      targetPen.running &&
+      targetPen.supports_dashboard &&
+      targetPen.dashboard_url &&
+      isPenDashboardOrigin()
+    ) {
+      const targetURL = safePenDashboardURL(targetPen.dashboard_url, targetPen.zone);
+      if (targetURL && targetURL.origin.toLowerCase() !== currentWindowOrigin()) {
+        window.location.assign(targetURL.href);
+        return;
+      }
+    }
+    if (zone === state.activeZone && els.machineDetailView.hidden && state.overview) {
       return;
     }
     stopPolling();
@@ -3528,8 +3638,15 @@
   // Server detail view events
   els.machineBackBtn.addEventListener("click", closeMachineDetail);
   els.machineRefreshBtn.addEventListener("click", loadMachineOverview);
-  els.machineShowBg.addEventListener("change", () => {
-    loadMachineOverview();
+  els.machineFilterKnown.addEventListener("click", () => {
+    state.machineAppsFilter = "known";
+    if (state.machineOverview) renderMachineApps(state.machineOverview);
+    else syncMachineAppsFilterPills(0, 0);
+  });
+  els.machineFilterAll.addEventListener("click", () => {
+    state.machineAppsFilter = "all";
+    if (state.machineOverview) renderMachineApps(state.machineOverview);
+    else syncMachineAppsFilterPills(0, 0);
   });
   els.machineShareFolderBtn.addEventListener("click", openFolderModal);
   els.machineSharePortBtn.addEventListener("click", () => openPortModal({}));

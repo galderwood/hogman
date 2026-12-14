@@ -1,0 +1,2 @@
+- `core/join`: add passive web-app classification (`Known apps` vs `All ports` segmented toggle with counts and tighter row spacing) to "Running on this server" in the dashboard and machine console, recognizing common self-hosted apps by process/command line and filtering non-HTTP background daemons out of the default view.
+- `core/join`: navigate the dashboard pen switcher to each running pen's validated `https://my.<handle>.<pen>/` URL when opened on a pen dashboard origin, with automatic fallback to in-page switching on loopback (`127.0.0.1`) or for offline pens.

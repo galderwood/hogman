@@ -1041,6 +1041,8 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		".row-hint",
 		".share-progress",
 		".spinner",
+		".item-list-compact",
+		".seg-control-sm",
 		"@keyframes hogman-spin",
 		"@media (prefers-reduced-motion: reduce)",
 		"border-radius: 999px",
@@ -1100,6 +1102,9 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		`id="invite-cmd-value"`,
 		`id="pen-delete-section"`,
 		`id="machine-rename-btn"`,
+		`id="machine-apps-filter"`,
+		`id="machine-filter-known"`,
+		`id="machine-filter-all"`,
 		`id="folder-modal"`,
 		`id="folder-share-status"`,
 		`id="port-modal"`,
@@ -1127,6 +1132,7 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		`id="invite-modal"`,
 		`id="add-device-modal"`,
 		`id="connect-run-cmd"`,
+		`id="machine-show-bg"`,
 		"--member",
 		"--device",
 	} {
@@ -1163,6 +1169,8 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		"resetPenTransientState()",
 		"Open shared directory",
 		"isSafeHttpsURL",
+		"safePenDashboardURL",
+		"renderMachineApps",
 		"const sharesOnly = Boolean(raw.shares_only || !consoleFQDN);",
 		`"Shares only"`,
 		`penAPI("/remove-device")`,
@@ -2272,6 +2280,136 @@ func TestRejectNodeRouteGuardsAndValidation(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != tc.status || er.OK || er.Error != tc.wantMsg {
 			t.Fatalf("reject-node error %d: got status=%d body=%+v, want %q", tc.status, resp.StatusCode, er, tc.wantMsg)
+		}
+	}
+}
+
+func TestListPensDashboardURLEmissionAndValidation(t *testing.T) {
+	cfgBase := t.TempDir()
+	alpha := "alpha.pens.example.test"
+	beta := "beta.pens.example.test"
+	gamma := "gamma.pens.example.test"
+	delta := "delta.pens.example.test"
+	eps := "epsilon.pens.example.test"
+
+	writePenWithHandle := func(zone, proxyAddr, handle string) {
+		dir := writeTestPenConfig(t, cfgBase, zone, proxyAddr)
+		cfg, err := state.LoadAgentConfig(dir)
+		if err != nil {
+			t.Fatalf("load config %s: %v", zone, err)
+		}
+		cfg.DashboardHandle = handle
+		if err := cfg.Save(dir); err != nil {
+			t.Fatalf("save config %s: %v", zone, err)
+		}
+	}
+
+	// alpha: live pen.dashboard_fqdn overrides stale config handle.
+	writePenWithHandle(alpha, "127.0.0.1:17501", "stale-alice")
+	// beta: running pen omitting pen.dashboard_fqdn (e.g. cert error / no local dashboard)
+	// MUST fail closed to "" even when config.json has DashboardHandle set.
+	writePenWithHandle(beta, "127.0.0.1:17502", "bob-1")
+	// gamma: offline pen with valid config handle MUST NOT emit dashboard_url.
+	writePenWithHandle(gamma, "127.0.0.1:17503", "alice")
+	// delta: running pen returning malicious/cross-zone pen.dashboard_fqdn MUST fail closed ("").
+	writePenWithHandle(delta, "127.0.0.1:17504", "alice")
+	// epsilon: older-binary pen (404) MUST NOT emit dashboard_url.
+	writePenWithHandle(eps, "127.0.0.1:17505", "alice")
+
+	srv, err := NewServer(ServerOptions{
+		ConfigBase: cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			switch cfg.Zone {
+			case alpha:
+				return json.Unmarshal([]byte(`{"pen":{"dashboard_fqdn":"my.alice.`+alpha+`"},"pending_approvals":[]}`), out)
+			case beta:
+				return json.Unmarshal([]byte(`{"pen":{},"pending_approvals":[]}`), out)
+			case gamma:
+				return fmt.Errorf("pen lock IPC not ready: %w", os.ErrNotExist)
+			case delta:
+				return json.Unmarshal([]byte(`{"pen":{"dashboard_fqdn":"my.alice.evil.example.test"},"pending_approvals":[]}`), out)
+			case eps:
+				return &agent.PenLockRPCError{Status: http.StatusNotFound, Msg: "404 page not found"}
+			default:
+				return fmt.Errorf("unexpected zone %s", cfg.Zone)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	bearer, csrf := authenticateTestServer(t, srv)
+	resp := doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodGet, "/api/pens", nil)
+	defer resp.Body.Close()
+	assertStrictSecurityHeaders(t, resp, "GET /api/pens dashboard_url")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/pens status = %d, want 200", resp.StatusCode)
+	}
+
+	var list PensResponse
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatalf("decode /api/pens: %v", err)
+	}
+	byZone := make(map[string]PenSummary, len(list.Pens))
+	for _, p := range list.Pens {
+		byZone[p.Zone] = p
+	}
+
+	if got := byZone[alpha].DashboardURL; got != "https://my.alice."+alpha+"/" {
+		t.Errorf("alpha dashboard_url = %q, want %q", got, "https://my.alice."+alpha+"/")
+	}
+	if got := byZone[beta].DashboardURL; got != "" {
+		t.Errorf("beta (omitted pen.dashboard_fqdn) dashboard_url = %q, want empty (fail closed)", got)
+	}
+	if got := byZone[gamma].DashboardURL; got != "" {
+		t.Errorf("offline gamma dashboard_url = %q, want empty", got)
+	}
+	if got := byZone[delta].DashboardURL; got != "" {
+		t.Errorf("malicious delta dashboard_url = %q, want empty (fail closed)", got)
+	}
+	if got := byZone[eps].DashboardURL; got != "" {
+		t.Errorf("unsupported epsilon dashboard_url = %q, want empty", got)
+	}
+
+	// Direct validation matrix for validateDashboardURLForZone.
+	zone := "demo.pens.example.test"
+	validCases := []string{
+		"https://my.alice." + zone + "/",
+		"https://my.alice-1." + zone + "/",
+		"https://my.a." + zone + "/",
+	}
+	for _, raw := range validCases {
+		if got := validateDashboardURLForZone(raw, zone); got != raw {
+			t.Errorf("validateDashboardURLForZone(%q, %q) = %q, want %q", raw, zone, got, raw)
+		}
+	}
+	invalidCases := []string{
+		"",
+		"http://my.alice." + zone + "/",
+		"https://my.alice." + zone,
+		"https://my.alice." + zone + "/evil",
+		"https://my.alice." + zone + "/?next=1",
+		"https://my.alice." + zone + "/#frag",
+		"https://my.alice." + zone + ":8443/",
+		"https://my.Alice." + zone + "/",
+		"https://my.alice.other.pens.example.test/",
+		"https://my.a.b." + zone + "/",
+		"https://my.-alice." + zone + "/",
+		"https://my.alice-." + zone + "/",
+		"https://my.home." + zone + "/",
+		"https://my.my." + zone + "/",
+		"https://user:pass@my.alice." + zone + "/",
+		"https://evil.example.test/",
+		"javascript:alert(1)",
+	}
+	for _, raw := range invalidCases {
+		if got := validateDashboardURLForZone(raw, zone); got != "" {
+			t.Errorf("validateDashboardURLForZone(%q, %q) = %q, want empty", raw, zone, got)
 		}
 	}
 }

@@ -45,6 +45,7 @@ type DashboardPenDTO struct {
 	Zone             string   `json:"zone"`
 	ShortName        string   `json:"short_name"`
 	ProxyAddr        string   `json:"proxy_addr"`
+	DashboardFQDN    string   `json:"dashboard_fqdn,omitempty"`
 	LoginServer      string   `json:"login_server"`
 	DownloadBaseURL  string   `json:"download_base_url"`
 	PenLockEnabled   bool     `json:"pen_lock_enabled"`
@@ -1036,10 +1037,16 @@ func (a *Agent) executeDashboardOverview(
 		}
 	}
 
+	dashboardFQDN := ""
+	if a.LocalDashboardHandler != nil && a.localDashboardCertError() == "" {
+		dashboardFQDN = a.DashboardFQDN()
+	}
+
 	penDTO := DashboardPenDTO{
 		Zone:            a.Cfg.Zone,
 		ShortName:       link.ShortPenLabel(a.Cfg.Zone),
 		ProxyAddr:       a.Cfg.ProxyAddr,
+		DashboardFQDN:   dashboardFQDN,
 		LoginServer:     loginServer,
 		DownloadBaseURL: deriveDownloadBaseURL(loginServer),
 		PenLockEnabled:  hasSnap || (tkaSt != nil && tkaSt.Enabled),

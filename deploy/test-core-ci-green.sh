@@ -113,7 +113,7 @@ def make_run(
     updated_age: int | None = None,
     repo: str = REPO,
     path: str | None = None,
-    head_repo: str = REPO,
+    head_repo: str | None = REPO,
     head_fork: bool = False,
     pr_numbers: list[int] | None = None,
     html_url: str | None = None,
@@ -136,7 +136,7 @@ def make_run(
         "updated_at": iso(updated_age),
         "html_url": html_url if html_url is not None else f"https://github.com/{repo}/actions/runs/{run_id}",
         "repository": {"full_name": repo},
-        "head_repository": {"full_name": head_repo, "fork": head_fork},
+        "head_repository": None if head_repo is None else {"full_name": head_repo, "fork": head_fork},
         "pull_requests": [{"number": n} for n in (pr_numbers or [])],
     }
 
@@ -384,6 +384,26 @@ if path_part.startswith(f"repos/{REPO}/actions/workflows/") and path_part.endswi
             emit({"total_count": 1, "workflow_runs": [
                 make_run(wf_base_id + 44, wf, PR_HEAD_SHA, pr_numbers=[46], html_url="https://evil.example/actions/runs/1")
             ]})
+        if case == "pr-null-head-repo":
+            emit({"total_count": 1, "workflow_runs": [
+                make_run(wf_base_id + 45, wf, PR_HEAD_SHA, head_repo=None, pr_numbers=[46])
+            ]})
+        if case == "pr-null-head-repo-live":
+            emit({"total_count": 1, "workflow_runs": [
+                make_run(wf_base_id + 46, wf, PR_HEAD_SHA, pr_numbers=[46])
+            ]})
+        if case == "pr-empty-pull-requests":
+            emit({"total_count": 1, "workflow_runs": [
+                make_run(wf_base_id + 47, wf, PR_HEAD_SHA, pr_numbers=[])
+            ]})
+        if case == "pr-empty-pull-requests-live":
+            emit({"total_count": 1, "workflow_runs": [
+                make_run(wf_base_id + 48, wf, PR_HEAD_SHA, pr_numbers=[46])
+            ]})
+        if case in ("pr-missing-job-started-at", "pr-missing-job-completed-at"):
+            emit({"total_count": 1, "workflow_runs": [
+                make_run(wf_base_id + 49, wf, PR_HEAD_SHA, pr_numbers=[46])
+            ]})
         emit({"total_count": 0, "workflow_runs": []})
 
 # 4. Run detail: repos/{repo}/actions/runs/{run_id}
@@ -432,6 +452,12 @@ if path_part.startswith(f"repos/{REPO}/actions/runs/") and "/attempts/" not in p
         emit(make_run(run_id, wf, PR_HEAD_SHA, attempt=2, status="completed", conclusion="failure", pr_numbers=[46]))
     if rem == 44:
         emit(make_run(run_id, wf, PR_HEAD_SHA, pr_numbers=[46], html_url="https://evil.example/actions/runs/1"))
+    if rem == 46:
+        emit(make_run(run_id, wf, PR_HEAD_SHA, head_repo=None, pr_numbers=[46]))
+    if rem == 48:
+        emit(make_run(run_id, wf, PR_HEAD_SHA, pr_numbers=[]))
+    if rem == 49:
+        emit(make_run(run_id, wf, PR_HEAD_SHA, pr_numbers=[46]))
 
 # 5. Paginated attempt jobs: repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs
 if "/attempts/" in path_part and path_part.endswith("/jobs"):
@@ -510,6 +536,10 @@ if "/attempts/" in path_part and path_part.endswith("/jobs"):
         emit({"total_count": len(REQ_JOBS[wf]), "jobs": make_jobs(wf, run_id, attempt=attempt, age=71 * 3600 - 10)})
     if case == "pr-72h-exact":
         emit({"total_count": len(REQ_JOBS[wf]), "jobs": make_jobs(wf, run_id, attempt=attempt, age=259200)})
+    if case == "pr-missing-job-started-at":
+        emit({"total_count": len(REQ_JOBS[wf]), "jobs": make_jobs(wf, run_id, attempt=attempt, overrides={"changes": {"started_at": None}})})
+    if case == "pr-missing-job-completed-at":
+        emit({"total_count": len(REQ_JOBS[wf]), "jobs": make_jobs(wf, run_id, attempt=attempt, overrides={"changes": {"completed_at": ""}})})
 
     emit({"total_count": len(REQ_JOBS[wf]), "jobs": make_jobs(wf, run_id, attempt=attempt)})
 
@@ -659,6 +689,12 @@ run_case "Wrong workflow path rejected" "pr-wrong-path" "e2e.yml" 1 "none" "fals
 run_case "Wrong repository rejected" "pr-wrong-repo" "e2e.yml" 1 "none" "false"
 run_case "Wrong PR number in run.pull_requests rejected" "pr-wrong-pr-number" "e2e.yml" 1 "none" "false"
 run_case "Unexpected external html_url rejected" "pr-bad-url" "e2e.yml" 1 "none" "false"
+run_case "Null head_repository on PR run list rejected (HGA-046)" "pr-null-head-repo" "e2e.yml" 1 "none" "false"
+run_case "Null head_repository on live PR run detail rejected (HGA-046)" "pr-null-head-repo-live" "e2e.yml" 1 "none" "false"
+run_case "Empty pull_requests on PR run list rejected (HGA-046)" "pr-empty-pull-requests" "e2e.yml" 1 "none" "false"
+run_case "Empty pull_requests on live PR run detail rejected (HGA-046)" "pr-empty-pull-requests-live" "e2e.yml" 1 "none" "false"
+run_case "Missing job started_at timestamp rejected (HGA-046)" "pr-missing-job-started-at" "e2e.yml" 1 "none" "false"
+run_case "Missing job completed_at timestamp rejected (HGA-046)" "pr-missing-job-completed-at" "e2e.yml" 1 "none" "false"
 
 # 12. Refused workflows (build.yml / unknown), invalid CLI args, API errors -> exit 2.
 run_case "build.yml explicitly refused (exit 2)" "pr-pass" "build.yml" 2 "" ""
@@ -1032,6 +1068,89 @@ then
   pass "release.yml 'Choose and check the commit' end-to-end gate, summary & ci-provenance.md"
 else
   fail "release.yml 'Choose and check the commit' end-to-end test failed"
+fi
+
+# 18. Security audit workflow supply-chain guardrails (HGA-015, HGA-046, HGA-048, L-14).
+if python3 -IB - "$REPO_DIR" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+
+repo_dir = Path(sys.argv[1])
+wf_dir = repo_dir / ".github/workflows"
+
+def load_yaml(path: Path) -> dict:
+    try:
+        import yaml  # type: ignore
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+    except ModuleNotFoundError:
+        out = subprocess.check_output(
+            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))", str(path)],
+            text=True,
+        )
+        return json.loads(out)
+
+def get_on_block(data: dict) -> dict:
+    return data.get("on") or data.get(True) or data.get("true") or {}
+
+# HGA-015: build.yml bins job must not mint attestations on PR or non-main branches.
+build_raw = (wf_dir / "build.yml").read_text(encoding="utf-8")
+build_yaml = load_yaml(wf_dir / "build.yml")
+build_on = get_on_block(build_yaml)
+if build_on.get("pull_request", {}).get("branches") != ["main"]:
+    sys.exit("build.yml pull_request trigger must pin branches: [main]")
+bins_if = str(build_yaml["jobs"]["bins"].get("if", ""))
+if "github.event_name != 'pull_request'" not in bins_if or "github.ref == 'refs/heads/main'" not in bins_if:
+    sys.exit(f"build.yml bins job must gate on non-PR refs/heads/main (got {bins_if!r})")
+if "--source-ref refs/heads/main" not in build_raw or "--deny-self-hosted-runners" not in build_raw:
+    sys.exit("build.yml verification docs must include --source-ref refs/heads/main and --deny-self-hosted-runners")
+
+# HGA-046: e2e/vuln/security pull_request triggers pin branches: [main].
+for wf in ("e2e.yml", "vuln.yml", "security.yml"):
+    data = load_yaml(wf_dir / wf)
+    on_block = get_on_block(data)
+    if on_block.get("pull_request", {}).get("branches") != ["main"]:
+        sys.exit(f"{wf} pull_request trigger must pin branches: [main]")
+
+# L-14: security.yml and vuln.yml fail closed on draft PRs; zizmor binary is SHA-256 pinned.
+sec_raw = (wf_dir / "security.yml").read_text(encoding="utf-8")
+sec_yaml = load_yaml(wf_dir / "security.yml")
+if "pipx run" in sec_raw:
+    sys.exit("security.yml must not download zizmor via unpinned pipx run")
+if "sha256sum -c -" not in sec_raw or "zizmor_sha256=" not in sec_raw:
+    sys.exit("security.yml must verify zizmor tarball against pinned SHA-256")
+zizmor_steps = sec_yaml["jobs"]["zizmor"]["steps"]
+if not any(s.get("name") == "Fail closed on draft pull requests" for s in zizmor_steps):
+    sys.exit("security.yml zizmor job missing draft-PR fail-closed guard")
+
+vuln_yaml = load_yaml(wf_dir / "vuln.yml")
+vuln_steps = vuln_yaml["jobs"]["govulncheck-join"]["steps"]
+if not any(s.get("name") == "Fail closed on draft pull requests" for s in vuln_steps):
+    sys.exit("vuln.yml govulncheck-join job missing draft-PR fail-closed guard")
+
+# HGA-015 & HGA-048: release.yml exports build_id & attests SHA256SUMS/latest; promote.yml binds subject[].name, target_commit, and --version.
+rel_raw = (wf_dir / "release.yml").read_text(encoding="utf-8")
+for needle in ('echo "build_id=$build_id"', "BUILD_RUN_ID:", "SHA256SUMS", "latest", '--source-ref "refs/heads/main"'):
+    if needle not in rel_raw:
+        sys.exit(f"release.yml missing required guardrail {needle!r}")
+
+prom_raw = (wf_dir / "promote.yml").read_text(encoding="utf-8")
+for needle in (
+    "fetch-depth: 0",
+    "merge-base --is-ancestor",
+    "verify_subject_binding",
+    "hogman-Linux-x86_64\" --version",
+    "docker run --rm",
+    "--source-ref \"refs/heads/main\"",
+    "--expect-version",
+    "cand_serial",
+):
+    if needle not in prom_raw:
+        sys.exit(f"promote.yml missing required guardrail {needle!r}")
+PY
+then
+  pass "Supply-chain workflow guardrails (HGA-015, HGA-046, HGA-048, L-14)"
+else
+  fail "Supply-chain workflow guardrails failed"
 fi
 
 echo ""

@@ -181,6 +181,8 @@ module penlock {
     delegations: str -> MemberDelegation,
     deviceAtts: str -> DeviceAttestation,
     siteBindings: str -> SiteBinding,
+    directSites: str -> SiteAttestation,       // dual-slot cache: direct:<fqdn>
+    memberSites: str -> SiteAttestation,       // dual-slot cache: member:<fqdn>
     maxSiteSeq: str -> int,
     ownerOverrideSeq: str -> int,
     l1SignedBy: str -> Set[str]                // nodePubkey -> TKA keys that signed its L1 NKS
@@ -212,12 +214,24 @@ module penlock {
     attackSeen: str            // "" | "fake_genesis" | "tka_disabled"
   }
 
+  type SiteAutoResignRecord = {
+    sourceId: str,
+    sourceIsDelegated: bool,
+    newIsDelegated: bool,
+    sourceSeq: int,
+    newSeq: int,
+    fqdn: str,
+    nodePubkey: str,
+    ownerOverride: bool
+  }
+
   type ControlState = {
     aums: str -> AUM,
     revs: Set[RevEntry],
     delegs: str -> MemberDelegation,
     deviceAtts: str -> DeviceAttestation,
     siteAtts: str -> SiteAttestation,
+    siteAutoResigns: str -> SiteAutoResignRecord,
     snapshotAums: str -> AUM,
     snapshotRevs: Set[RevEntry],
     snapshotSiteAtts: str -> SiteAttestation,
@@ -759,11 +773,15 @@ module penlock {
           maxInt(h.maxValidOwnerContrib, minInt(sa.issuedAt, h.now))
         else
           h.maxValidOwnerContrib
+        val nextDirectSites = if (not(sa.isDelegated)) h.directSites.put(sa.fqdn, sa) else h.directSites
+        val nextMemberSites = if (sa.isDelegated) h.memberSites.put(sa.fqdn, sa) else h.memberSites
         val nextHost = {
           ...h,
           ownerWatermark: nextWatermark,
           maxValidOwnerContrib: nextContrib,
           siteBindings: h.siteBindings.put(sa.fqdn, binding),
+          directSites: nextDirectSites,
+          memberSites: nextMemberSites,
           maxSiteSeq: h.maxSiteSeq.put(sa.fqdn, sa.siteSeq),
           ownerOverrideSeq: h.ownerOverrideSeq.put(sa.fqdn, nextOverride)
         }
@@ -824,6 +842,138 @@ module penlock {
           sigValid: true
         }
         verifySiteAttestation(h, sa, delegs, deviceAtts)
+      }
+    }
+  }
+
+  // Dual-slot SiteAttestation selector (HGA-005): resolves over separate
+  // direct:<fqdn> and member:<fqdn> slots, failing closed on equal-siteSeq
+  // non-override ties with differing targets (never silently preferring direct:).
+  type DualSlotChoice = {
+    ok: bool,
+    slot: str,        // "direct" | "member" | ""
+    siteId: str,
+    nodePubkey: str,
+    isTombstone: bool,
+    reason: str
+  }
+
+  pure def selectDualSlotWinner(
+    h: HostState,
+    fqdn: str,
+    delegs: str -> MemberDelegation,
+    deviceAtts: str -> DeviceAttestation
+  ): DualSlotChoice = {
+    val curMax = if (fqdn.in(h.maxSiteSeq.keys())) h.maxSiteSeq.get(fqdn) else 0
+    val curOverride = if (fqdn.in(h.ownerOverrideSeq.keys())) h.ownerOverrideSeq.get(fqdn) else 0
+    val hasDirect = fqdn.in(h.directSites.keys())
+    val hasMember = fqdn.in(h.memberSites.keys())
+    val directOk = hasDirect and {
+      val d = h.directSites.get(fqdn)
+      not(d.isDelegated) and d.siteSeq >= curMax and verifySiteAttestation(h, d, delegs, deviceAtts).allow
+    }
+    val memberOk = hasMember and {
+      val m = h.memberSites.get(fqdn)
+      m.isDelegated
+        and m.siteSeq >= curMax
+        and not(curOverride > 0 and m.siteSeq <= curOverride)
+        and verifySiteAttestation(h, m, delegs, deviceAtts).allow
+    }
+    if (directOk and memberOk) {
+      val d = h.directSites.get(fqdn)
+      val m = h.memberSites.get(fqdn)
+      if (d.ownerOverride and d.siteSeq >= m.siteSeq) {
+        { ok: true, slot: "direct", siteId: d.id, nodePubkey: d.nodePubkey, isTombstone: d.nodePubkey == "", reason: "ok" }
+      } else if (d.siteSeq > m.siteSeq) {
+        { ok: true, slot: "direct", siteId: d.id, nodePubkey: d.nodePubkey, isTombstone: d.nodePubkey == "", reason: "ok" }
+      } else if (m.siteSeq > d.siteSeq) {
+        { ok: true, slot: "member", siteId: m.id, nodePubkey: m.nodePubkey, isTombstone: m.nodePubkey == "", reason: "ok" }
+      } else if (d.nodePubkey == m.nodePubkey and d.memberId == m.memberId) {
+        { ok: true, slot: "direct", siteId: d.id, nodePubkey: d.nodePubkey, isTombstone: d.nodePubkey == "", reason: "ok" }
+      } else {
+        // Equal siteSeq non-override conflict between direct: and member: MUST fail closed!
+        { ok: false, slot: "", siteId: "", nodePubkey: "", isTombstone: false, reason: "site_seq_conflict" }
+      }
+    } else if (directOk) {
+      val d = h.directSites.get(fqdn)
+      { ok: true, slot: "direct", siteId: d.id, nodePubkey: d.nodePubkey, isTombstone: d.nodePubkey == "", reason: "ok" }
+    } else if (memberOk) {
+      val m = h.memberSites.get(fqdn)
+      { ok: true, slot: "member", siteId: m.id, nodePubkey: m.nodePubkey, isTombstone: m.nodePubkey == "", reason: "ok" }
+    } else {
+      { ok: false, slot: "", siteId: "", nodePubkey: "", isTombstone: false, reason: "site_not_attested" }
+    }
+  }
+
+  // Dual-slot live resolution check mirroring verify.ResolveSite over directSites & memberSites.
+  pure def resolveDualSlotSite(
+    h: HostState,
+    fqdn: str,
+    targetNode: str,
+    sni: str,
+    delegs: str -> MemberDelegation,
+    deviceAtts: str -> DeviceAttestation
+  ): Verdict = {
+    if (not(hostLockHealthy(h))) {
+      { allow: false, reason: "fail_open_lock_pin_closed" }
+    } else if (hostHasAnyGap(h)) {
+      { allow: false, reason: "revlog_gap" }
+    } else if (h.now < h.ownerWatermark - SKEW_WINDOW) {
+      { allow: false, reason: "clock_unsynced" }
+    } else if (sni != fqdn) {
+      { allow: false, reason: "sni_mismatch" }
+    } else if (fqdn == "home.example.pen") {
+      if (targetNode == "node_core") { allow: true, reason: "ok_home_core" }
+      else { allow: false, reason: "home_must_be_core" }
+    } else if (targetNode == "node_core") {
+      { allow: false, reason: "core_site_forbidden" }
+    } else {
+      val choice = selectDualSlotWinner(h, fqdn, delegs, deviceAtts)
+      if (not(choice.ok)) {
+        { allow: false, reason: choice.reason }
+      } else if (choice.isTombstone or choice.nodePubkey == "") {
+        { allow: false, reason: "site_tombstoned" }
+      } else if (choice.nodePubkey != targetNode) {
+        { allow: false, reason: "site_node_mismatch" }
+      } else {
+        { allow: true, reason: "ok" }
+      }
+    }
+  }
+
+  // Guarded background SiteAttestation autoResign (HGA-005):
+  // - Direct Owner-signed SiteAttestations only (never member-delegated)
+  // - Never re-signs expired (>180d) attestations
+  // - MUST skip any direct:<fqdn> superseded by maxSiteSeq[fqdn] > sa.siteSeq
+  // - MUST skip any direct:<fqdn> not currently selected by selectDualSlotWinner
+  pure def canAutoResignSite(
+    ownerHost: HostState,
+    ownerKeyId: str,
+    sa: SiteAttestation,
+    delegs: str -> MemberDelegation,
+    deviceAtts: str -> DeviceAttestation
+  ): Verdict = {
+    val curMax = if (sa.fqdn.in(ownerHost.maxSiteSeq.keys())) ownerHost.maxSiteSeq.get(sa.fqdn) else 0
+    if (not(hostLockHealthy(ownerHost))) {
+      { allow: false, reason: "fail_open_lock_pin_closed" }
+    } else if (ownerKeyId.in(ownerHost.permanentlyRemovedKeys) or not(ownerKeyId.in(ownerHost.activeKeys))) {
+      { allow: false, reason: "site_signer_removed_or_inactive" }
+    } else if (sa.isDelegated) {
+      { allow: false, reason: "autoresign_site_skip_delegated" }
+    } else if (ownerHost.now >= sa.expiresAt) {
+      { allow: false, reason: "autoresign_site_skip_expired" }
+    } else if (not(sa.fqdn.in(ownerHost.directSites.keys())) or ownerHost.directSites.get(sa.fqdn).id != sa.id) {
+      { allow: false, reason: "autoresign_site_skip_not_current_direct" }
+    } else if (curMax > sa.siteSeq) {
+      { allow: false, reason: "autoresign_site_skip_superseded" }
+    } else {
+      val choice = selectDualSlotWinner(ownerHost, sa.fqdn, delegs, deviceAtts)
+      if (not(choice.ok) or choice.slot != "direct" or choice.siteId != sa.id) {
+        { allow: false, reason: if (choice.reason == "site_seq_conflict") "site_seq_conflict" else "autoresign_site_skip_not_selected" }
+      } else {
+        val v = verifySiteAttestation(ownerHost, sa, delegs, deviceAtts)
+        if (not(v.allow)) v
+        else { allow: true, reason: "ok" }
       }
     }
   }
@@ -1250,6 +1400,8 @@ module penlock {
     delegations: INIT_DELEGS,
     deviceAtts: INIT_DEVICE_ATTS,
     siteBindings: Map(),
+    directSites: Map(),
+    memberSites: Map(),
     maxSiteSeq: Map(),
     ownerOverrideSeq: Map(),
     l1SignedBy: INIT_L1_SIGNED
@@ -1324,6 +1476,7 @@ module penlock {
       delegs: INIT_DELEGS,
       deviceAtts: INIT_DEVICE_ATTS,
       siteAtts: INIT_SITE_ATTS,
+      siteAutoResigns: Map(),
       snapshotAums: INIT_AUMS,
       snapshotRevs: Set(),
       snapshotSiteAtts: INIT_SITE_ATTS,
@@ -1638,6 +1791,223 @@ module penlock {
         expectedAllow: res.verdict.allow,
         expectedReason: res.verdict.reason,
         siteAtt: Set(sa)
+      }
+    }
+  }
+
+  // Guarded Owner/Co-Owner SiteAttestation autoResign (HGA-005)
+  action runOwnerSiteAutoResign(ownerHostId: str, ownerKeyId: str, sa: SiteAttestation, newId: str, issuedAt: int): bool = {
+    val ownerH = hosts.get(ownerHostId)
+    val v = canAutoResignSite(ownerH, ownerKeyId, sa, ownerH.delegations, ownerH.deviceAtts)
+    if (v.allow) {
+      val refreshed: SiteAttestation = {
+        ...sa,
+        id: newId,
+        siteSeq: sa.siteSeq + 1,
+        tkaHead: ownerH.headHash,
+        issuedAt: issuedAt,
+        expiresAt: issuedAt + MAX_TTL,
+        signerKeyId: ownerKeyId
+      }
+      val ing = ingestSiteAttestation(ownerH, refreshed, ownerH.delegations, ownerH.deviceAtts)
+      val rec: SiteAutoResignRecord = {
+        sourceId: sa.id,
+        sourceIsDelegated: sa.isDelegated,
+        newIsDelegated: refreshed.isDelegated,
+        sourceSeq: sa.siteSeq,
+        newSeq: refreshed.siteSeq,
+        fqdn: sa.fqdn,
+        nodePubkey: sa.nodePubkey,
+        ownerOverride: sa.ownerOverride
+      }
+      all {
+        ctrl' = {
+          ...ctrl,
+          siteAtts: ctrl.siteAtts.put(newId, refreshed),
+          siteAutoResigns: ctrl.siteAutoResigns.put(newId, rec)
+        },
+        hosts' = hosts.put(ownerHostId, ing.host),
+        firstOwner' = firstOwner,
+        nonFirstJoiner' = nonFirstJoiner,
+        lastStep' = {
+          ...INIT_STEP,
+          op: "auto_resign_site",
+          actor: ownerHostId,
+          artifactId: newId,
+          fqdn: sa.fqdn,
+          targetNode: sa.nodePubkey,
+          clockNow: ownerH.now,
+          detail: sa.id,
+          expectedAllow: true,
+          expectedReason: "ok",
+          siteAtt: Set(refreshed)
+        }
+      }
+    } else {
+      all {
+        ctrl' = ctrl,
+        hosts' = hosts,
+        firstOwner' = firstOwner,
+        nonFirstJoiner' = nonFirstJoiner,
+        lastStep' = {
+          ...INIT_STEP,
+          op: "auto_resign_site",
+          actor: ownerHostId,
+          artifactId: sa.id,
+          fqdn: sa.fqdn,
+          targetNode: sa.nodePubkey,
+          clockNow: ownerH.now,
+          detail: sa.id,
+          expectedAllow: false,
+          expectedReason: v.reason,
+          siteAtt: Set(sa)
+        }
+      }
+    }
+  }
+
+  // Models a cold-load dual-slot snapshot delivering a valid SiteAttestation into
+  // its respective direct: or member: slot (allowing equal-siteSeq dual-slot states
+  // to be tested directly against resolveDualSlotSite).
+  action coldLoadDualSiteSlot(hostId: str, sa: SiteAttestation): bool = {
+    val h = hosts.get(hostId)
+    val v = verifySiteAttestation(h, sa, h.delegations, h.deviceAtts)
+    val curMax = if (sa.fqdn.in(h.maxSiteSeq.keys())) h.maxSiteSeq.get(sa.fqdn) else 0
+    val curOverride = if (sa.fqdn.in(h.ownerOverrideSeq.keys())) h.ownerOverrideSeq.get(sa.fqdn) else 0
+    if (not(v.allow)) {
+      all {
+        hosts' = hosts,
+        ctrl' = ctrl,
+        firstOwner' = firstOwner,
+        nonFirstJoiner' = nonFirstJoiner,
+        lastStep' = {
+          ...INIT_STEP,
+          op: "cold_load_dual_site",
+          actor: hostId,
+          artifactId: sa.id,
+          fqdn: sa.fqdn,
+          targetNode: sa.nodePubkey,
+          clockNow: h.now,
+          detail: "rejected_invalid",
+          expectedAllow: false,
+          expectedReason: v.reason,
+          siteAtt: Set(sa)
+        }
+      }
+    } else if (sa.siteSeq < curMax) {
+      all {
+        hosts' = hosts,
+        ctrl' = ctrl,
+        firstOwner' = firstOwner,
+        nonFirstJoiner' = nonFirstJoiner,
+        lastStep' = {
+          ...INIT_STEP,
+          op: "cold_load_dual_site",
+          actor: hostId,
+          artifactId: sa.id,
+          fqdn: sa.fqdn,
+          targetNode: sa.nodePubkey,
+          clockNow: h.now,
+          detail: "rejected_replay",
+          expectedAllow: false,
+          expectedReason: "site_seq_replay",
+          siteAtt: Set(sa)
+        }
+      }
+    } else if (sa.isDelegated and curOverride > 0 and sa.siteSeq <= curOverride) {
+      all {
+        hosts' = hosts,
+        ctrl' = ctrl,
+        firstOwner' = firstOwner,
+        nonFirstJoiner' = nonFirstJoiner,
+        lastStep' = {
+          ...INIT_STEP,
+          op: "cold_load_dual_site",
+          actor: hostId,
+          artifactId: sa.id,
+          fqdn: sa.fqdn,
+          targetNode: sa.nodePubkey,
+          clockNow: h.now,
+          detail: "rejected_owner_override",
+          expectedAllow: false,
+          expectedReason: "owner_override_sticky",
+          siteAtt: Set(sa)
+        }
+      }
+    } else if (sa.siteSeq > curMax) {
+      val ing = ingestSiteAttestation(h, sa, h.delegations, h.deviceAtts)
+      all {
+        hosts' = hosts.put(hostId, ing.host),
+        ctrl' = ctrl,
+        firstOwner' = firstOwner,
+        nonFirstJoiner' = nonFirstJoiner,
+        lastStep' = {
+          ...INIT_STEP,
+          op: "cold_load_dual_site",
+          actor: hostId,
+          artifactId: sa.id,
+          fqdn: sa.fqdn,
+          targetNode: sa.nodePubkey,
+          clockNow: h.now,
+          detail: "higher_seq_loaded",
+          expectedAllow: ing.verdict.allow,
+          expectedReason: ing.verdict.reason,
+          siteAtt: Set(sa)
+        }
+      }
+    } else {
+      // Equal siteSeq: place in opposite slot without overwriting siteBindings so
+      // resolveDualSlotSite can exercise equal-siteSeq tie-breaking directly!
+      val nextDirect = if (not(sa.isDelegated)) h.directSites.put(sa.fqdn, sa) else h.directSites
+      val nextMember = if (sa.isDelegated) h.memberSites.put(sa.fqdn, sa) else h.memberSites
+      val nextOverride = if (not(sa.isDelegated) and sa.ownerOverride) maxInt(curOverride, sa.siteSeq) else curOverride
+      val nextHost = {
+        ...h,
+        directSites: nextDirect,
+        memberSites: nextMember,
+        ownerOverrideSeq: h.ownerOverrideSeq.put(sa.fqdn, nextOverride)
+      }
+      all {
+        hosts' = hosts.put(hostId, nextHost),
+        ctrl' = ctrl,
+        firstOwner' = firstOwner,
+        nonFirstJoiner' = nonFirstJoiner,
+        lastStep' = {
+          ...INIT_STEP,
+          op: "cold_load_dual_site",
+          actor: hostId,
+          artifactId: sa.id,
+          fqdn: sa.fqdn,
+          targetNode: sa.nodePubkey,
+          clockNow: h.now,
+          detail: "equal_seq_dual_slot_loaded",
+          expectedAllow: true,
+          expectedReason: "ok",
+          siteAtt: Set(sa)
+        }
+      }
+    }
+  }
+
+  action checkResolveDualSlotSite(callerId: str, fqdn: str, targetNode: str, sni: str): bool = {
+    val h = hosts.get(callerId)
+    val v = resolveDualSlotSite(h, fqdn, targetNode, sni, h.delegations, h.deviceAtts)
+    all {
+      hosts' = hosts,
+      ctrl' = ctrl,
+      firstOwner' = firstOwner,
+      nonFirstJoiner' = nonFirstJoiner,
+      lastStep' = {
+        ...INIT_STEP,
+        op: "resolve_dual_slot_site",
+        actor: callerId,
+        fqdn: fqdn,
+        targetNode: targetNode,
+        sni: sni,
+        clockNow: h.now,
+        detail: "dual_slot_sni_check",
+        expectedAllow: v.allow,
+        expectedReason: v.reason
       }
     }
   }
@@ -2225,6 +2595,13 @@ module penlock {
     tkaHead: "aum_add_k2", issuedAt: START_TIME + 250, expiresAt: START_TIME + 200 + MAX_TTL,
     signerKeyId: "mp_carol_2", isDelegated: true, delegationId: "del_carol_2", sigValid: true
   }
+  pure val SITE_CAROL_3_TOMBSTONE: SiteAttestation = {
+    id: "site_carol_3_tombstone", penZone: PEN_ZONE, tkaStateId: STATE_ID,
+    fqdn: "blog.carol.example.pen", nodePubkey: "", memberId: "m_carol",
+    siteSeq: 3, ownerOverride: false,
+    tkaHead: "aum_add_k2", issuedAt: START_TIME + 250, expiresAt: START_TIME + 200 + MAX_TTL,
+    signerKeyId: "mp_carol_2", isDelegated: true, delegationId: "del_carol_2", sigValid: true
+  }
 
   // SiteAttestation transfer, tombstone & colluding Mallory namespace attacks
   pure val SITE_APP_2_TRANSFER: SiteAttestation = {
@@ -2368,6 +2745,7 @@ module penlock {
         SITE_CAROL_1,
         SITE_CAROL_I111_OWNER,
         SITE_CAROL_3_NEWKEY,
+        SITE_CAROL_3_TOMBSTONE,
         SITE_MALLORY_OWN_VALID,
         SITE_MALLORY_FORGED_TOPLEVEL,
         SITE_MALLORY_FORGED_CAROL,
@@ -2379,14 +2757,34 @@ module penlock {
       publishSiteAtt(sa, "sim_publish_site")
     },
     all {
+      nondet cid = oneOf(Set("Caller", "Owner2"))
       nondet sid = oneOf(ctrl.siteAtts.keys())
-      deliverSiteToCaller("Caller", ctrl.siteAtts.get(sid))
+      deliverSiteToCaller(cid, ctrl.siteAtts.get(sid))
+    },
+    all {
+      nondet sid = oneOf(ctrl.siteAtts.keys())
+      coldLoadDualSiteSlot("Caller", ctrl.siteAtts.get(sid))
+    },
+    all {
+      hosts.get("Owner2").directSites.keys().size() > 0,
+      nondet fqdn = oneOf(hosts.get("Owner2").directSites.keys())
+      val sa = hosts.get("Owner2").directSites.get(fqdn)
+      val rid = if (fqdn == "app.example.pen") "site_autoresign_app"
+                else if (fqdn == "blog.carol.example.pen") "site_autoresign_carol"
+                else "site_autoresign_other"
+      runOwnerSiteAutoResign("Owner2", "K2", sa, rid, hosts.get("Owner2").now)
     },
     all {
       nondet fqdn = oneOf(FQDN_TABLE.keys())
       nondet node = oneOf(Set("node_owner_srv", "node_carol_srv", "node_carol_srv2", "node_mallory_srv", "node_core"))
       nondet sni = oneOf(Set(fqdn, "other.example.pen"))
       checkResolveSite("Caller", fqdn, node, sni)
+    },
+    all {
+      nondet fqdn = oneOf(FQDN_TABLE.keys())
+      nondet node = oneOf(Set("node_owner_srv", "node_carol_srv", "node_carol_srv2", "node_mallory_srv", "node_core"))
+      nondet sni = oneOf(Set(fqdn, "other.example.pen"))
+      checkResolveDualSlotSite("Caller", fqdn, node, sni)
     },
 
     // 5. B2 24h restore rollback, anti-entropy heal, clock skew/jumps, bootstrap 500 fault
@@ -2654,6 +3052,69 @@ module penlock {
     })
   })
 
+  // Invariant 12 (HGA-005): Dual-slot SiteAttestation auto-resign never resurrects
+  // unshared (tombstoned) or migrated member sites after I-111 relink, and equal-siteSeq
+  // non-override direct:/member: conflicts always fail closed.
+  val noSiteAutoResignResurrection: bool = and {
+    // Every auto-resigned SiteAttestation comes from a direct Owner attestation,
+    // bumps siteSeq by exactly 1, and preserves fqdn/nodePubkey/ownerOverride verbatim
+    // (checked both on the ghost log and on ctrl.siteAtts when not rolled back by B2).
+    ctrl.siteAutoResigns.keys().forall(newId => {
+      val rec = ctrl.siteAutoResigns.get(newId)
+      and {
+        not(rec.sourceIsDelegated),
+        not(rec.newIsDelegated),
+        rec.newSeq == rec.sourceSeq + 1,
+        newId.in(ctrl.siteAtts.keys()).implies({
+          val sa = ctrl.siteAtts.get(newId)
+          and {
+            not(sa.isDelegated),
+            sa.siteSeq == rec.sourceSeq + 1,
+            sa.fqdn == rec.fqdn,
+            sa.nodePubkey == rec.nodePubkey,
+            sa.ownerOverride == rec.ownerOverride
+          }
+        })
+      }
+    }),
+    HOSTS.forall(hid => {
+      val h = hosts.get(hid)
+      h.directSites.keys().forall(fqdn => {
+        val d = h.directSites.get(fqdn)
+        val curMax = if (fqdn.in(h.maxSiteSeq.keys())) h.maxSiteSeq.get(fqdn) else 0
+        val curOverride = if (fqdn.in(h.ownerOverrideSeq.keys())) h.ownerOverrideSeq.get(fqdn) else 0
+        and {
+          // A synced host with maxSiteSeq > direct.siteSeq MUST refuse auto-resign of direct:<fqdn>
+          (curMax > d.siteSeq).implies(and {
+            not(canAutoResignSite(h, "K1", d, h.delegations, h.deviceAtts).allow),
+            not(canAutoResignSite(h, "K2", d, h.delegations, h.deviceAtts).allow)
+          }),
+          // Whenever member:<fqdn> holds a valid attestation at >= direct.siteSeq (not blocked by
+          // ownerOverride) with a different target or unshare tombstone, direct.nodePubkey MUST NOT resolve!
+          fqdn.in(h.memberSites.keys()).implies({
+            val m = h.memberSites.get(fqdn)
+            val memberValid = and {
+              m.isDelegated,
+              m.siteSeq >= curMax,
+              not(curOverride > 0 and m.siteSeq <= curOverride),
+              verifySiteAttestation(h, m, h.delegations, h.deviceAtts).allow
+            }
+            (memberValid and not(d.ownerOverride) and m.siteSeq >= d.siteSeq).implies(and {
+              (m.nodePubkey != d.nodePubkey and d.nodePubkey != "").implies(
+                not(resolveDualSlotSite(h, fqdn, d.nodePubkey, fqdn, h.delegations, h.deviceAtts).allow)
+              ),
+              (m.nodePubkey == "").implies(
+                Set("node_owner_srv", "node_carol_srv", "node_carol_srv2", "node_mallory_srv", "node_core").forall(n =>
+                  not(resolveDualSlotSite(h, fqdn, n, fqdn, h.delegations, h.deviceAtts).allow)
+                )
+              )
+            })
+          })
+        }
+      })
+    })
+  }
+
   // Combined safety invariant checked by `quint run`
   val allInvariants: bool = and {
     monotonicLocalRevocations,
@@ -2666,7 +3127,8 @@ module penlock {
     noSiteReplay,
     genesisPinSafe,
     kbootBurnSafe,
-    noFailOpenAdmission
+    noFailOpenAdmission,
+    noSiteAutoResignResurrection
   }
 
   // ---------------------------------------------------------------------------
@@ -3123,4 +3585,81 @@ module penlock {
       .then(deliverRevToHost("Caller", REV_K1_SEQ1_SITE_APP_MIN2, "wg_direct_push"))
       .then(checkResolveSite("Caller", "app.example.pen", "node_owner_srv", "app.example.pen"))
       .expect(not(lastStep.expectedAllow) and lastStep.expectedReason == "revoked_site" and allInvariants)
+
+  // HGA-005 Witness 1: After I-111 relink creates direct:<fqdn> (seq=2, ownerOverride=false),
+  // a member unshare tombstone in member:<fqdn> (seq=3) leaves direct:<fqdn> cached at seq=2;
+  // synced RunAutoResign MUST skip it (never resurrecting the unshared site).
+  run siteAutoResignDualSlotNoUnshareResurrectionTest =
+    init
+      .then(deliverSiteToCaller("Caller", SITE_CAROL_1))
+      .then(deliverSiteToCaller("Owner2", SITE_CAROL_1))
+      // I-111 relink: Owner re-signs server + direct:blog.carol.example.pen (seq=2, ownerOverride=false)
+      .then(publishDeviceAtt(ATT_CAROL_SRV_OWNER_RESIGN, "i111_owner_resign_srv"))
+      .then(publishSiteAtt(SITE_CAROL_I111_OWNER, "i111_owner_resign_site"))
+      .then(deliverSiteToCaller("Caller", SITE_CAROL_I111_OWNER))
+      .then(deliverSiteToCaller("Owner2", SITE_CAROL_I111_OWNER))
+      .then(publishDelegation(DEL_CAROL_2))
+      .then(publishRevToControl(REV_K1_I111_CAROL, "i111_revoke_mp_carol_1"))
+      .then(deliverRevToHost("Caller", REV_K1_I111_CAROL, "wg_direct_push"))
+      .then(deliverRevToHost("Owner2", REV_K1_I111_CAROL, "wg_direct_push"))
+      // Carol unshares blog.carol.example.pen via member:<fqdn> tombstone at seq=3
+      .then(publishSiteAtt(SITE_CAROL_3_TOMBSTONE, "carol_unshare_tombstone_seq3"))
+      .then(deliverSiteToCaller("Caller", SITE_CAROL_3_TOMBSTONE))
+      .then(deliverSiteToCaller("Owner2", SITE_CAROL_3_TOMBSTONE))
+      .expect(
+        lastStep.expectedAllow
+        and lastStep.expectedReason == "site_tombstone_accepted"
+        and hosts.get("Owner2").directSites.get("blog.carol.example.pen").siteSeq == 2
+        and hosts.get("Owner2").memberSites.get("blog.carol.example.pen").siteSeq == 3
+      )
+      // Synced Owner2 RunAutoResign MUST skip stale direct:<fqdn> (curMax 3 > sa.siteSeq 2)
+      .then(runOwnerSiteAutoResign("Owner2", "K2", SITE_CAROL_I111_OWNER, "site_carol_resurrect_blocked", START_TIME + 300))
+      .expect(not(lastStep.expectedAllow) and lastStep.expectedReason == "autoresign_site_skip_superseded")
+      // Dual-slot resolution on Caller confirms site stays tombstoned (never resurrected)
+      .then(checkResolveDualSlotSite("Caller", "blog.carol.example.pen", "node_carol_srv", "blog.carol.example.pen"))
+      .expect(not(lastStep.expectedAllow) and lastStep.expectedReason == "site_tombstoned" and allInvariants)
+
+  // HGA-005 Witness 2: After I-111 relink + member migration to node_carol_srv2 (seq=3),
+  // even if a partitioned/stale co-owner runs autoResign on direct:<fqdn> (seq=2 -> seq=3),
+  // both single-slot ingestion and dual-slot resolution MUST fail closed with site_seq_conflict
+  // (never silently hijacking traffic back to node_carol_srv), and once synced Owner2 skips it.
+  run siteAutoResignDualSlotNoMigrationHijackAndTieFailClosedTest =
+    init
+      .then(deliverSiteToCaller("Caller", SITE_CAROL_1))
+      .then(deliverSiteToCaller("Owner2", SITE_CAROL_1))
+      .then(publishDeviceAtt(ATT_CAROL_SRV_OWNER_RESIGN, "i111_owner_resign_srv"))
+      .then(publishSiteAtt(SITE_CAROL_I111_OWNER, "i111_owner_resign_site"))
+      .then(deliverSiteToCaller("Caller", SITE_CAROL_I111_OWNER))
+      .then(deliverSiteToCaller("Owner2", SITE_CAROL_I111_OWNER))
+      .then(publishDelegation(DEL_CAROL_2))
+      .then(publishRevToControl(REV_K1_I111_CAROL, "i111_revoke_mp_carol_1"))
+      .then(deliverRevToHost("Caller", REV_K1_I111_CAROL, "wg_direct_push"))
+      .then(deliverRevToHost("Owner2", REV_K1_I111_CAROL, "wg_direct_push"))
+      // Carol migrates blog.carol.example.pen to node_carol_srv2 (seq=3); delivered to Caller only (Owner2 is stale)
+      .then(publishDeviceAtt(ATT_CAROL_SRV2_NEWKEY, "carol_newkey_srv2"))
+      .then(publishSiteAtt(SITE_CAROL_3_NEWKEY, "carol_migrated_srv2_seq3"))
+      .then(deliverSiteToCaller("Caller", SITE_CAROL_3_NEWKEY))
+      .expect(lastStep.expectedAllow)
+      .then(checkResolveDualSlotSite("Caller", "blog.carol.example.pen", "node_carol_srv2", "blog.carol.example.pen"))
+      .expect(lastStep.expectedAllow)
+      // Stale Owner2 auto-resigns direct:<fqdn> (seq 2 -> seq 3 for node_carol_srv, ownerOverride=false)
+      .then(runOwnerSiteAutoResign("Owner2", "K2", SITE_CAROL_I111_OWNER, "site_carol_stale_autoresign_seq3", START_TIME + 300))
+      .expect(lastStep.expectedAllow and ctrl.siteAtts.get("site_carol_stale_autoresign_seq3").siteSeq == 3)
+      // Delivering that equal-siteSeq direct: binding to Caller rejects with site_seq_conflict
+      .then(deliverSiteToCaller("Caller", ctrl.siteAtts.get("site_carol_stale_autoresign_seq3")))
+      .expect(not(lastStep.expectedAllow) and lastStep.expectedReason == "site_seq_conflict")
+      // Even if a cold-load snapshot holds both direct: (seq=3, node_carol_srv) and member: (seq=3, node_carol_srv2)
+      // side by side, dual-slot resolution MUST fail closed with site_seq_conflict (never preferring direct:)!
+      .then(coldLoadDualSiteSlot("Caller", ctrl.siteAtts.get("site_carol_stale_autoresign_seq3")))
+      .expect(lastStep.expectedAllow)
+      .then(checkResolveDualSlotSite("Caller", "blog.carol.example.pen", "node_carol_srv", "blog.carol.example.pen"))
+      .expect(not(lastStep.expectedAllow) and lastStep.expectedReason == "site_seq_conflict")
+      .then(checkResolveDualSlotSite("Caller", "blog.carol.example.pen", "node_carol_srv2", "blog.carol.example.pen"))
+      .expect(not(lastStep.expectedAllow) and lastStep.expectedReason == "site_seq_conflict")
+      // Meanwhile a freshly synced Owner2 receiving Carol's migration MUST skip auto-resign of stale direct:
+      .then(deliverSiteToCaller("H1", SITE_CAROL_I111_OWNER))
+      .then(deliverRevToHost("H1", REV_K1_I111_CAROL, "wg_direct_push"))
+      .then(deliverSiteToCaller("H1", SITE_CAROL_3_NEWKEY))
+      .then(runOwnerSiteAutoResign("H1", "K1", SITE_CAROL_I111_OWNER, "site_carol_synced_skip", START_TIME + 320))
+      .expect(not(lastStep.expectedAllow) and lastStep.expectedReason == "autoresign_site_skip_superseded" and allInvariants)
 }

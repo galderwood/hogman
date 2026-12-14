@@ -109,3 +109,54 @@ func TestDualManifestSignVerifyAndStrictAND(t *testing.T) {
 		t.Fatal("expected empty manifest to fail closed")
 	}
 }
+
+func TestManifestMetadataStampAndParse(t *testing.T) {
+	t.Parallel()
+	raw := []byte(strings.Repeat("ab", 32) + "  hogman-Linux-x86_64\n")
+	stamped, err := StampManifestMetadata(raw, "2026.12.14-a84a9e1", 1797200000)
+	if err != nil {
+		t.Fatalf("StampManifestMetadata: %v", err)
+	}
+	meta, err := ParseManifestMetadata(stamped)
+	if err != nil {
+		t.Fatalf("ParseManifestMetadata: %v", err)
+	}
+	if meta.Version != "2026.12.14-a84a9e1" || meta.Serial != 1797200000 {
+		t.Fatalf("meta = %+v, want version=2026.12.14-a84a9e1 serial=1797200000", meta)
+	}
+
+	// Double-stamping fails closed.
+	if _, err := StampManifestMetadata(stamped, "2026.12.14-a84a9e1", 1797200000); err == nil {
+		t.Fatal("expected double-stamp to fail closed")
+	}
+
+	// Leading 'v' or zero serial rejected.
+	if _, err := StampManifestMetadata(raw, "v2026.12.14-a84a9e1", 1); err == nil {
+		t.Fatal("expected leading v version to fail closed")
+	}
+	if _, err := StampManifestMetadata(raw, "2026.12.14-a84a9e1", 0); err == nil {
+		t.Fatal("expected serial=0 to fail closed")
+	}
+
+	// Missing, duplicate, zero, or malformed headers fail closed.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"missing_both", string(raw)},
+		{"missing_serial", "# hogman-release-version: 2026.12.14-a84a9e1\n" + string(raw)},
+		{"missing_version", "# hogman-release-serial: 42\n" + string(raw)},
+		{"zero_serial", "# hogman-release-version: 2026.12.14-a84a9e1\n# hogman-release-serial: 0\n" + string(raw)},
+		{"leading_zero_serial", "# hogman-release-version: 2026.12.14-a84a9e1\n# hogman-release-serial: 042\n" + string(raw)},
+		{"negative_serial", "# hogman-release-version: 2026.12.14-a84a9e1\n# hogman-release-serial: -1\n" + string(raw)},
+		{"duplicate_version", "# hogman-release-version: 2026.12.14-a84a9e1\n# hogman-release-version: 2026.12.15-bbbbbbb\n# hogman-release-serial: 42\n" + string(raw)},
+		{"duplicate_serial", "# hogman-release-version: 2026.12.14-a84a9e1\n# hogman-release-serial: 42\n# hogman-release-serial: 43\n" + string(raw)},
+		{"leading_v_version", "# hogman-release-version: v2026.12.14-a84a9e1\n# hogman-release-serial: 42\n" + string(raw)},
+		{"traversal_version", "# hogman-release-version: 2026..14\n# hogman-release-serial: 42\n" + string(raw)},
+		{"unknown_header", "# hogman-release-version: 2026.12.14-a84a9e1\n# hogman-release-serial: 42\n# hogman-release-extra: x\n" + string(raw)},
+	} {
+		if _, err := ParseManifestMetadata([]byte(tc.body)); err == nil {
+			t.Fatalf("ParseManifestMetadata(%s) unexpectedly succeeded", tc.name)
+		}
+	}
+}

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "quint_version": "0.35.0",
   "model_file": "formal/penlock/penlock.qnt",
-  "model_sha256": "8cde16cdc6703dcfda65a7867588b44d257d71d9674904dcd07c66f1f7d534c4",
+  "model_sha256": "6d5e70922dc4fe00408efb7bbd2971d4c48c3e9420e42cb88878be1a2b7d8859",
   "constants": {
     "pen_zone": "example.pen",
     "state_id": "state-id-gen-1",

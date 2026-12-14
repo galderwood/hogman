@@ -397,10 +397,10 @@ verify_candidate_run() {
       "FAIL\trun \(.id) event \(.event // "<none>") is not allowed for direct main check"
     elif ($mode == "pr" and .event != "pull_request") then
       "FAIL\trun \(.id) event \(.event // "<none>") != pull_request"
-    elif ($mode == "pr" and .head_repository != null and (.head_repository.full_name != $repo or .head_repository.fork != false)) then
-      "FAIL\trun \(.id) originated from fork or external repository (\(.head_repository.full_name // "<none>"))"
-    elif ($mode == "pr" and (.pull_requests | type == "array" and length > 0) and (any(.pull_requests[]; .number == $pr_num) | not)) then
-      "FAIL\trun \(.id) pull_requests do not include PR #\($pr_num)"
+    elif ($mode == "pr" and (.head_repository == null or .head_repository.full_name != $repo or .head_repository.fork != false)) then
+      "FAIL\trun \(.id) missing head_repository or originated from fork/external repository (\(.head_repository.full_name // "<none>"))"
+    elif ($mode == "pr" and ((.pull_requests | type) != "array" or (.pull_requests | length) == 0 or (any(.pull_requests[]; .number == $pr_num) | not))) then
+      "FAIL\trun \(.id) pull_requests missing or do not include PR #\($pr_num)"
     elif ((.run_attempt | type) != "number" or (.run_attempt != (.run_attempt | floor)) or (.run_attempt < 1)) then
       "FAIL\trun \(.id) missing valid integer run_attempt"
     elif (.run_attempt != $listed_attempt) then
@@ -484,21 +484,24 @@ verify_candidate_run() {
         null
       end;
     def check_job_ts($j):
-      ([$j.started_at, $j.completed_at] | map(select(. != null and . != ""))) as $ts
-      | if ($ts | length) == 0 then null
-        elif ($ts | map(parse_iso) | any(. == null)) then
-          "job \($j.name) has invalid timestamp"
-        else
-          ($ts | map(parse_iso) | min) as $oldest
-          | ($now - $oldest) as $age
-          | if $age > $max_age then
-              "job \($j.name) is stale (age \($age)s > max \($max_age)s)"
-            elif $age < -300 then
-              "job \($j.name) timestamp is in the future (skew \(-$age)s)"
-            else
-              null
-            end
-        end;
+      if ($j.started_at == null or $j.started_at == "" or $j.completed_at == null or $j.completed_at == "") then
+        "job \($j.name) missing started_at or completed_at timestamp"
+      else
+        ([$j.started_at, $j.completed_at] | map(parse_iso)) as $parsed
+        | if ($parsed | any(. == null)) then
+            "job \($j.name) has invalid timestamp"
+          else
+            ($parsed | min) as $oldest
+            | ($now - $oldest) as $age
+            | if $age > $max_age then
+                "job \($j.name) is stale (age \($age)s > max \($max_age)s)"
+              elif $age < -300 then
+                "job \($j.name) timestamp is in the future (skew \(-$age)s)"
+              else
+                null
+              end
+          end
+      end;
     . as $all_jobs
     | [
         (
@@ -683,8 +686,12 @@ pr_run_pick="$(jq -r \
         and .path == $wf_path
         and .head_sha == $pr_head_sha
         and .event == "pull_request"
-        and (if .head_repository != null then (.head_repository.full_name == $repo and .head_repository.fork == false) else true end)
-        and (if (.pull_requests | type == "array" and length > 0) then any(.pull_requests[]; .number == $pr_num) else true end)
+        and .head_repository != null
+        and .head_repository.full_name == $repo
+        and .head_repository.fork == false
+        and (.pull_requests | type) == "array"
+        and (.pull_requests | length) > 0
+        and any(.pull_requests[]; .number == $pr_num)
       )
   ] as $rows
   | if ($rows | length) == 0 then

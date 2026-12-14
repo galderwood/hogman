@@ -258,41 +258,81 @@ func fetchBoundedReleaseFile(client *http.Client, urlStr, label string, maxBytes
 	return data, nil
 }
 
-// FetchVerifiedSHA256URL downloads a SHA256SUMS manifest together with its
+// VerifiedManifest holds the verified binary digest and signed anti-rollback
+// metadata extracted from a dual-signed SHA256SUMS manifest.
+type VerifiedManifest struct {
+	Digest  string
+	Version string
+	Serial  uint64
+}
+
+// FetchVerifiedManifestURL downloads a SHA256SUMS manifest together with its
 // companion Ed25519 (.sig) and ML-DSA-87 (.mldsa87.sig) signatures, enforces
-// strict AND verification against the supplied keyrings and context, and only
-// then parses the requested binary's SHA-256 digest.
-func FetchVerifiedSHA256URL(client *http.Client, urlStr, binName string, edKeys []ed25519.PublicKey, pqKeys []*mldsa.PublicKey, sigCtx string) (string, error) {
+// strict AND verification against the supplied keyrings and context, requires
+// signed `# hogman-release-version:` and `# hogman-release-serial:` metadata
+// headers, and parses the requested binary's SHA-256 digest.
+func FetchVerifiedManifestURL(client *http.Client, urlStr, binName string, edKeys []ed25519.PublicKey, pqKeys []*mldsa.PublicKey, sigCtx string) (VerifiedManifest, error) {
 	if strings.ContainsAny(urlStr, "?#") {
-		return "", clierr.Errorf("refusing SHA256SUMS URL with query or fragment: %q", urlStr)
+		return VerifiedManifest{}, clierr.Errorf("refusing SHA256SUMS URL with query or fragment: %q", urlStr)
 	}
 	data, err := fetchBoundedReleaseFile(client, urlStr, "SHA256SUMS", maxSHA256SUMSBytes)
 	if err != nil {
-		return "", err
+		return VerifiedManifest{}, err
 	}
 	edSig, err := fetchBoundedReleaseFile(client, urlStr+".sig", "Ed25519 signature", releasesig.MaxEd25519SigBytes)
 	if err != nil {
-		return "", err
+		return VerifiedManifest{}, err
 	}
 	pqEnv, err := fetchBoundedReleaseFile(client, urlStr+".mldsa87.sig", "ML-DSA-87 signature", releasesig.MaxMLDSA87SigEnvelopeBytes)
 	if err != nil {
-		return "", err
+		return VerifiedManifest{}, err
 	}
 	if err := releasesig.VerifyDualManifestSignature(data, edSig, pqEnv, edKeys, pqKeys, sigCtx); err != nil {
-		return "", clierr.Errorf("release manifest signature verification failed: %v (refusing update)", err)
+		return VerifiedManifest{}, clierr.Errorf("release manifest signature verification failed: %v (refusing update)", err)
 	}
-	return ParseSHA256SUMS(data, binName)
+	meta, err := releasesig.ParseManifestMetadata(data)
+	if err != nil {
+		return VerifiedManifest{}, clierr.Errorf("release manifest anti-rollback metadata invalid: %v (refusing update)", err)
+	}
+	digest, err := ParseSHA256SUMS(data, binName)
+	if err != nil {
+		return VerifiedManifest{}, err
+	}
+	return VerifiedManifest{
+		Digest:  digest,
+		Version: meta.Version,
+		Serial:  meta.Serial,
+	}, nil
 }
 
-// FetchExpectedSHA256URL downloads and cryptographically verifies SHA256SUMS
-// against the compiled-in pinned dual Ed25519 + ML-DSA-87 release keyrings
-// before returning the expected SHA-256 hex digest for binName.
-func FetchExpectedSHA256URL(client *http.Client, urlStr, binName string) (string, error) {
+// FetchExpectedManifestURL downloads and cryptographically verifies SHA256SUMS
+// against the compiled-in pinned dual Ed25519 + ML-DSA-87 release keyrings and
+// parses its signed release version, serial, and expected binary SHA-256 digest.
+func FetchExpectedManifestURL(client *http.Client, urlStr, binName string) (VerifiedManifest, error) {
 	edKeys, pqKeys, err := ActiveReleaseKeyrings()
 	if err != nil {
-		return "", clierr.Errorf("pinned release keyrings unavailable: %v", err)
+		return VerifiedManifest{}, clierr.Errorf("pinned release keyrings unavailable: %v", err)
 	}
-	return FetchVerifiedSHA256URL(client, urlStr, binName, edKeys, pqKeys, ReleaseSigContext)
+	return FetchVerifiedManifestURL(client, urlStr, binName, edKeys, pqKeys, ReleaseSigContext)
+}
+
+// FetchVerifiedSHA256URL verifies the manifest and returns only the binary digest.
+func FetchVerifiedSHA256URL(client *http.Client, urlStr, binName string, edKeys []ed25519.PublicKey, pqKeys []*mldsa.PublicKey, sigCtx string) (string, error) {
+	m, err := FetchVerifiedManifestURL(client, urlStr, binName, edKeys, pqKeys, sigCtx)
+	if err != nil {
+		return "", err
+	}
+	return m.Digest, nil
+}
+
+// FetchExpectedSHA256URL verifies the manifest against pinned release keys and
+// returns only the binary digest.
+func FetchExpectedSHA256URL(client *http.Client, urlStr, binName string) (string, error) {
+	m, err := FetchExpectedManifestURL(client, urlStr, binName)
+	if err != nil {
+		return "", err
+	}
+	return m.Digest, nil
 }
 
 func DigestEqualHex(a, b string) bool {
@@ -868,39 +908,42 @@ func QueryBinaryVersion(binPath string) string {
 	return ""
 }
 
+func parseNumericReleaseVersion(raw string) ([]int, string, bool) {
+	s := strings.TrimPrefix(strings.TrimSpace(raw), "v")
+	if s == "" {
+		return nil, "", false
+	}
+	suffix := ""
+	if i := strings.IndexAny(s, "-+"); i >= 0 {
+		suffix = s[i:]
+		s = s[:i]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 {
+		return nil, "", false
+	}
+	nums := make([]int, len(parts))
+	for i, p := range parts {
+		if p == "" {
+			return nil, "", false
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return nil, "", false
+		}
+		nums[i] = n
+	}
+	return nums, suffix, true
+}
+
 // CompareReleaseVersions compares two dot-separated numeric release versions
 // (such as "2026.11.24-d17d2f9" or "0.2.1"). Returns (-1/0/+1, true) when both
 // strings parse as numeric release versions and can be ordered unambiguously.
+// Same-day different-commit versions return (0, false); callers enforcing
+// anti-rollback must rely on signed manifest serials to order them.
 func CompareReleaseVersions(a, b string) (int, bool) {
-	parse := func(raw string) ([]int, string, bool) {
-		s := strings.TrimPrefix(strings.TrimSpace(raw), "v")
-		if s == "" {
-			return nil, "", false
-		}
-		suffix := ""
-		if i := strings.IndexAny(s, "-+"); i >= 0 {
-			suffix = s[i:]
-			s = s[:i]
-		}
-		parts := strings.Split(s, ".")
-		if len(parts) < 2 {
-			return nil, "", false
-		}
-		nums := make([]int, len(parts))
-		for i, p := range parts {
-			if p == "" {
-				return nil, "", false
-			}
-			n, err := strconv.Atoi(p)
-			if err != nil || n < 0 {
-				return nil, "", false
-			}
-			nums[i] = n
-		}
-		return nums, suffix, true
-	}
-	pa, sufA, okA := parse(a)
-	pb, sufB, okB := parse(b)
+	pa, sufA, okA := parseNumericReleaseVersion(a)
+	pb, sufB, okB := parseNumericReleaseVersion(b)
 	if !okA || !okB {
 		return 0, false
 	}
@@ -927,6 +970,34 @@ func CompareReleaseVersions(a, b string) (int, bool) {
 		return 0, false
 	}
 	return 0, true
+}
+
+// IsSameDayDifferentCommit reports whether a and b have identical numeric
+// version prefixes (e.g. same UTC release date) but different commit/build
+// suffixes and therefore cannot be ordered without a signed release serial.
+func IsSameDayDifferentCommit(a, b string) bool {
+	pa, sufA, okA := parseNumericReleaseVersion(a)
+	pb, sufB, okB := parseNumericReleaseVersion(b)
+	if !okA || !okB || sufA == sufB {
+		return false
+	}
+	n := len(pa)
+	if len(pb) > n {
+		n = len(pb)
+	}
+	for i := 0; i < n; i++ {
+		va, vb := 0, 0
+		if i < len(pa) {
+			va = pa[i]
+		}
+		if i < len(pb) {
+			vb = pb[i]
+		}
+		if va != vb {
+			return false
+		}
+	}
+	return true
 }
 
 // EnsureCanonicalBinary ensures the single canonical managed binary under

@@ -1,11 +1,13 @@
 # Known vulnerabilities in our Go code and its dependencies (govulncheck only
 # reports ones our code can actually reach). Runs on non-draft Go/module PRs,
 # nightly on main, and on workflow_dispatch (including pre-release verification
-# for release.yml), while draft and docs-only PRs skip cleanly (D-78).
+# for release.yml); docs-only ready PRs skip cleanly while draft PRs fail closed
+# immediately without checkout so a draft cannot merge as skipped=pass (D-78).
 name: vuln
 
 on:
   pull_request:
+    branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: "17 6 * * *"
@@ -61,10 +63,15 @@ jobs:
   govulncheck-join:
     name: govulncheck (core/join)
     needs: changes
-    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.changes.result != 'success' || needs.changes.outputs.run_go != 'false') }}
+    if: ${{ always() && !cancelled() && ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) || needs.changes.result != 'success' || needs.changes.outputs.run_go != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - name: Fail closed on draft pull requests
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
+        run: |
+          echo "draft: CI not run (mark PR ready for review to run required checks)" >&2
+          exit 1
       - name: Fail closed if changes classifier failed
         if: needs.changes.result != 'success'
         env:

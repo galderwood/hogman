@@ -134,6 +134,7 @@ func newUpdateCmd(h cliHandlers, o *options) *cobra.Command {
 	cmd.Flags().StringVar(&o.pen, "pen", "", "update from one specific pen's server instead of GitHub Releases")
 	cmd.Flags().BoolVar(&o.dryRun, "dry-run", false, "check checksums and show what would change without modifying files")
 	cmd.Flags().BoolVar(&o.noService, "no-service", false, "keep restarted agents in the background rather than a login item")
+	cmd.Flags().BoolVar(&o.allowDowngrade, "allow-downgrade", false, "explicitly allow installing an older signed release version/serial")
 	return cmd
 }
 

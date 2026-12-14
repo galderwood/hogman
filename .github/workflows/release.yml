@@ -277,13 +277,15 @@ jobs:
           echo "ver=$ver" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "image=$image" >> "$GITHUB_OUTPUT"
-          echo "releasing $full ($tag, sidecar $image)"
+          echo "build_id=$build_id" >> "$GITHUB_OUTPUT"
+          echo "releasing $full ($tag, sidecar $image, build.yml run $build_id)"
 
       # Signing secrets are isolated strictly to this step;
       # sidecar builds, provenance attestations, and publish never see them.
       - name: Package and dual-sign (no publish)
         env:
           FULL: ${{ steps.pick.outputs.full }}
+          BUILD_RUN_ID: ${{ steps.pick.outputs.build_id }}
           CORE_RELEASE_SIGNING_KEY: ${{ secrets.CORE_RELEASE_SIGNING_KEY }}
           CORE_RELEASE_MLDSA87_KEY: ${{ secrets.CORE_RELEASE_MLDSA87_KEY }}
         run: |
@@ -317,8 +319,8 @@ jobs:
           ctx="$RUNNER_TEMP/sidecar-ctx"
           rm -rf "$ctx"
           mkdir -p "$ctx"
-          want_amd64="$(awk '$2 == "hogman-Linux-x86_64" { print $1 }' "$RUNNER_TEMP/out/hogman-SHA256SUMS")"
-          want_arm64="$(awk '$2 == "hogman-Linux-aarch64" { print $1 }' "$RUNNER_TEMP/out/hogman-SHA256SUMS")"
+          want_amd64="$(awk '!/^[[:space:]]*#/ && $2 == "hogman-Linux-x86_64" { print $1 }' "$RUNNER_TEMP/out/hogman-SHA256SUMS")"
+          want_arm64="$(awk '!/^[[:space:]]*#/ && $2 == "hogman-Linux-aarch64" { print $1 }' "$RUNNER_TEMP/out/hogman-SHA256SUMS")"
           [[ "$want_amd64" =~ ^[0-9a-f]{64}$ ]] || { echo "missing amd64 checksum in hogman-SHA256SUMS" >&2; exit 1; }
           [[ "$want_arm64" =~ ^[0-9a-f]{64}$ ]] || { echo "missing arm64 checksum in hogman-SHA256SUMS" >&2; exit 1; }
 
@@ -407,12 +409,14 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --deny-self-hosted-runners \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "refs/heads/main" \
             --source-digest "$GITHUB_SHA"
           gh attestation verify "oci://$IMAGE@$DIGEST" \
             --repo "$GITHUB_REPOSITORY" \
             --bundle-from-oci \
             --deny-self-hosted-runners \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "refs/heads/main" \
             --source-digest "$GITHUB_SHA"
 
           insp="$(docker buildx imagetools inspect "$IMAGE@$DIGEST")"
@@ -433,13 +437,15 @@ jobs:
           echo "verified pushed $IMAGE@$DIGEST (provenance + OCI bundle OK, amd64+arm64, UID 65532, no shell, $ver_out)"
 
       # Provenance for the files people actually download: which workflow,
-      # commit and runner packaged them. Check with
-      # `gh attestation verify FILE --repo galderwood/hogman`.
+      # commit and runner packaged them. Check with:
+      #   gh attestation verify FILE --repo galderwood/hogman --source-ref refs/heads/main --deny-self-hosted-runners
       - name: Attest release files
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             ${{ runner.temp }}/out/hogman-*
+            ${{ runner.temp }}/out/SHA256SUMS
+            ${{ runner.temp }}/out/latest
 
       - name: Publish prerelease
         env:

@@ -51,22 +51,34 @@ cat "$ACME/certs/ca.crt" "$ACME/issued-root.crt" > "$ACME/bundle.crt"
 chmod 644 "$ACME/issued-root.crt" "$ACME/bundle.crt"
 
 rsync -a --exclude data --exclude .env "$SRC/" "$WORK/"
-# Pin the ephemeral E2E Ed25519 public key into the throwaway $WORK copy of start.sh
-# so the test front door's /start accepts E2E-signed SHA256SUMS.sig without any
-# runtime override in start.sh or mutation of the git-tracked core/join-page/start.sh.
+# Pin the ephemeral E2E Ed25519 public key into the throwaway $WORK copy of
+# start.sh and start.ps1 so the test front door's /start accepts E2E-signed
+# SHA256SUMS.sig without any runtime override or mutation of tracked scripts.
 if [ -f "$WORK/prebuilt/test-bins/e2e-ed25519.pub.pem" ]; then
-  python3 - "$WORK/join-page/start.sh" "$WORK/prebuilt/test-bins/e2e-ed25519.pub.pem" <<'PYEOF' || exit 1
+  python3 - "$WORK/join-page/start.sh" "$WORK/join-page/start.ps1" "$WORK/prebuilt/test-bins/e2e-ed25519.pub.pem" <<'PYEOF' || exit 1
 import re, sys
-src = open(sys.argv[1], "r", encoding="utf-8").read()
-pub = open(sys.argv[2], "r", encoding="utf-8").read().strip()
-updated, count = re.subn(
+pub = open(sys.argv[3], "r", encoding="utf-8").read().strip()
+
+src_sh = open(sys.argv[1], "r", encoding="utf-8").read()
+updated_sh, count_sh = re.subn(
     r"HOGMAN_RELEASE_ED25519_PUBKEYS_PEM='[^']+'",
     f"HOGMAN_RELEASE_ED25519_PUBKEYS_PEM='{pub}'",
-    src,
+    src_sh,
     count=1,
 )
-assert count == 1, "start.sh missing HOGMAN_RELEASE_ED25519_PUBKEYS_PEM"
-open(sys.argv[1], "w", encoding="utf-8").write(updated)
+assert count_sh == 1, "start.sh missing HOGMAN_RELEASE_ED25519_PUBKEYS_PEM"
+open(sys.argv[1], "w", encoding="utf-8").write(updated_sh)
+
+src_ps1 = open(sys.argv[2], "r", encoding="utf-8").read()
+updated_ps1, count_ps1 = re.subn(
+    r"\$HogmanReleaseEd25519PubKeysPEM = @'\r?\n.*?\r?\n'@",
+    f"$HogmanReleaseEd25519PubKeysPEM = @'\n{pub}\n'@",
+    src_ps1,
+    count=1,
+    flags=re.S,
+)
+assert count_ps1 == 1, "start.ps1 missing $HogmanReleaseEd25519PubKeysPEM"
+open(sys.argv[2], "w", encoding="utf-8").write(updated_ps1)
 PYEOF
 fi
 cd "$WORK"

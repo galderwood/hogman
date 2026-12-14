@@ -137,14 +137,24 @@ check "... and new agent loads alice.$ZONE" retry 20 alice_via
 # I-10 E2E (2): two legacy pens where the first pen's server is unreachable and
 # the second pen is healthy: `hogman update` must not stop at the dead pen, must
 # skip the 60s online wait for it, and must still migrate the healthy pen.
-docker exec -d "$(dc ps -q dave-server)" sh -c '
+DAVE_SRV_CID="$(dc ps -q dave-server)"
+REL_FUTURE_VER="2099.01.01-bbbbbbb"
+run dave-server mkdir -p "/tmp/rel/latest/download" "/tmp/rel/download/v${REL_FUTURE_VER}" "/tmp/rel/download/v2020.01.01"
+if [ -d "$SRC/prebuilt/test-bins/rel-2099" ]; then
+  for relf in hogman-Linux-x86_64 hogman-SHA256SUMS hogman-SHA256SUMS.sig hogman-SHA256SUMS.mldsa87.sig; do
+    docker cp "$SRC/prebuilt/test-bins/rel-2099/$relf" "$DAVE_SRV_CID:/tmp/rel/download/v${REL_FUTURE_VER}/$relf"
+  done
+else
+  run dave-server sh -c '
+    cp /dl/SHA256SUMS "/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS"
+    cp /dl/SHA256SUMS.sig "/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS.sig"
+    cp /dl/SHA256SUMS.mldsa87.sig "/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS.mldsa87.sig"
+    cp /dl/hogman-* "/tmp/rel/download/v'"$REL_FUTURE_VER"'/"
+  '
+fi
+docker exec -d "$DAVE_SRV_CID" sh -c '
   set -e
-  mkdir -p /tmp/rel/latest/download /tmp/rel/download/v2099.01.01 /tmp/rel/download/v2020.01.01
-  printf "2099.01.01\n" > /tmp/rel/latest/download/latest
-  cp /dl/SHA256SUMS /tmp/rel/download/v2099.01.01/hogman-SHA256SUMS
-  cp /dl/SHA256SUMS.sig /tmp/rel/download/v2099.01.01/hogman-SHA256SUMS.sig
-  cp /dl/SHA256SUMS.mldsa87.sig /tmp/rel/download/v2099.01.01/hogman-SHA256SUMS.mldsa87.sig
-  cp /dl/hogman-* /tmp/rel/download/v2099.01.01/
+  printf "%s\n" "'"$REL_FUTURE_VER"'" > /tmp/rel/latest/download/latest
   cp /dl/SHA256SUMS /tmp/rel/download/v2020.01.01/hogman-SHA256SUMS
   cat > /tmp/rel/Caddyfile <<EOF
 {
@@ -163,25 +173,25 @@ run dave-server cat /data/caddy/pki/authorities/local/root.crt | docker exec -i 
 
 # Negative E2E guards: hogman update MUST fail closed when a newer release's
 # signature is missing, corrupted, or the manifest is tampered.
-run dave-server mv /tmp/rel/download/v2099.01.01/hogman-SHA256SUMS.mldsa87.sig /tmp/rel/hogman-SHA256SUMS.mldsa87.sig.bak
+run dave-server mv "/tmp/rel/download/v${REL_FUTURE_VER}/hogman-SHA256SUMS.mldsa87.sig" /tmp/rel/hogman-SHA256SUMS.mldsa87.sig.bak
 out="$(run dave-laptop sh -c 'HOGMAN_RELEASE_BASE="https://dave-server:8443" "/dl/hogman-$(uname -s)-$(uname -m)" --no-open update --dry-run' 2>&1)"; rc=$?
-run dave-server mv /tmp/rel/hogman-SHA256SUMS.mldsa87.sig.bak /tmp/rel/download/v2099.01.01/hogman-SHA256SUMS.mldsa87.sig
+run dave-server mv /tmp/rel/hogman-SHA256SUMS.mldsa87.sig.bak "/tmp/rel/download/v${REL_FUTURE_VER}/hogman-SHA256SUMS.mldsa87.sig"
 check "hogman update refuses missing ML-DSA-87 signature on newer release (exit $rc)" bash -c 'test "$1" != 0 && grep -q "refusing unsigned update" <<<"$2"' _ "$rc" "$out"
 
-run dave-server sh -c 'cp /tmp/rel/download/v2099.01.01/hogman-SHA256SUMS.sig /tmp/rel/hogman-SHA256SUMS.sig.bak && dd if=/dev/zero of=/tmp/rel/download/v2099.01.01/hogman-SHA256SUMS.sig bs=64 count=1 2>/dev/null'
+run dave-server sh -c 'cp "/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS.sig" /tmp/rel/hogman-SHA256SUMS.sig.bak && dd if=/dev/zero of="/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS.sig" bs=64 count=1 2>/dev/null'
 out="$(run dave-laptop sh -c 'HOGMAN_RELEASE_BASE="https://dave-server:8443" "/dl/hogman-$(uname -s)-$(uname -m)" --no-open update --dry-run' 2>&1)"; rc=$?
-run dave-server mv /tmp/rel/hogman-SHA256SUMS.sig.bak /tmp/rel/download/v2099.01.01/hogman-SHA256SUMS.sig
+run dave-server mv /tmp/rel/hogman-SHA256SUMS.sig.bak "/tmp/rel/download/v${REL_FUTURE_VER}/hogman-SHA256SUMS.sig"
 check "hogman update refuses forged Ed25519 signature on newer release (exit $rc)" bash -c 'test "$1" != 0 && grep -q "signature verification failed" <<<"$2"' _ "$rc" "$out"
 
-run dave-server sh -c 'cp /tmp/rel/download/v2099.01.01/hogman-SHA256SUMS /tmp/rel/hogman-SHA256SUMS.bak && printf "# tampered\n" >> /tmp/rel/download/v2099.01.01/hogman-SHA256SUMS'
+run dave-server sh -c 'cp "/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS" /tmp/rel/hogman-SHA256SUMS.bak && printf "# tampered\n" >> "/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS"'
 out="$(run dave-laptop sh -c 'HOGMAN_RELEASE_BASE="https://dave-server:8443" "/dl/hogman-$(uname -s)-$(uname -m)" --no-open update --dry-run' 2>&1)"; rc=$?
-run dave-server mv /tmp/rel/hogman-SHA256SUMS.bak /tmp/rel/download/v2099.01.01/hogman-SHA256SUMS
+run dave-server mv /tmp/rel/hogman-SHA256SUMS.bak "/tmp/rel/download/v${REL_FUTURE_VER}/hogman-SHA256SUMS"
 check "hogman update refuses tampered hogman-SHA256SUMS on newer release (exit $rc)" bash -c 'test "$1" != 0 && grep -q "signature verification failed" <<<"$2"' _ "$rc" "$out"
 
 # Older unsigned latest release: hogman update compares versions first and exits 0 ("already up to date").
 run dave-server sh -c 'printf "2020.01.01\n" > /tmp/rel/latest/download/latest'
 out="$(run dave-laptop sh -c 'HOGMAN_RELEASE_BASE="https://dave-server:8443" "/dl/hogman-$(uname -s)-$(uname -m)" --no-open update --dry-run' 2>&1)"; rc=$?
-run dave-server sh -c 'printf "2099.01.01\n" > /tmp/rel/latest/download/latest'
+run dave-server sh -c 'printf "%s\n" "'"$REL_FUTURE_VER"'" > /tmp/rel/latest/download/latest'
 check "hogman update exits 0 (up to date) against older unsigned latest release (exit $rc)" bash -c 'test "$1" = 0 && grep -q "already up to date" <<<"$2"' _ "$rc" "$out"
 BEFORE_MULTI_PID="$(run dave-laptop cat "/root/.config/hogman/$ZONE/agent.pid" 2>/dev/null | tr -d '\r')"
 run dave-laptop sh -c '
@@ -190,11 +200,12 @@ run dave-laptop sh -c '
   cp "/dl/hogman-$(uname -s)-$(uname -m)" /root/.config/hogman/aaa-dead.example.test/hogman-join
   nohup /root/.config/hogman/aaa-dead.example.test/hogman-join agent /root/.config/hogman/aaa-dead.example.test >/root/.config/hogman/aaa-dead.example.test/agent.log 2>&1 </dev/null &
   cp "/dl/hogman-$(uname -s)-$(uname -m)" "/root/.config/hogman/'"$ZONE"'/hogman-join"
+  cp "/dl/hogman-$(uname -s)-$(uname -m)" /tmp/hogman-i10 && chmod 0755 /tmp/hogman-i10
 '
 retry 20 run dave-laptop sh -c 'test -s /root/.config/hogman/aaa-dead.example.test/agent.pid && kill -0 "$(cat /root/.config/hogman/aaa-dead.example.test/agent.pid)" 2>/dev/null'
 DEAD_OLD_PID="$(run dave-laptop cat /root/.config/hogman/aaa-dead.example.test/agent.pid 2>/dev/null | tr -d '\r')"
 t0="$(date +%s)"
-out="$(run dave-laptop sh -c 'HOGMAN_RELEASE_BASE="https://dave-server:8443" "/dl/hogman-$(uname -s)-$(uname -m)" --no-open update' 2>&1)"; rc=$?
+out="$(run dave-laptop sh -c 'HOGMAN_RELEASE_BASE="https://dave-server:8443" /tmp/hogman-i10 --no-open update' 2>&1)"; rc=$?
 t_multi=$(( $(date +%s) - t0 ))
 check "hogman update with one dead pen + one live pen reports failure (exit $rc, ${t_multi}s)" bash -c 'test "$1" != 0 && grep -q "hogman leave --force aaa-dead.example.test" <<<"$2"' _ "$rc" "$out"
 check "... skipped the 60s wait on the unreachable pen (${t_multi}s < 45s)" test "$t_multi" -lt 45
@@ -203,7 +214,13 @@ AFTER_MULTI_PID="$(run dave-laptop cat "/root/.config/hogman/$ZONE/agent.pid" 2>
 check "... still migrated and restarted the healthy pen ($BEFORE_MULTI_PID -> $AFTER_MULTI_PID)" test -n "$BEFORE_MULTI_PID" -a -n "$AFTER_MULTI_PID" -a "$BEFORE_MULTI_PID" != "$AFTER_MULTI_PID"
 check "... removed legacy hogman-join copy on BOTH pens" run dave-laptop sh -c 'test ! -e /root/.config/hogman/aaa-dead.example.test/hogman-join && test ! -e "/root/.config/hogman/'"$ZONE"'/hogman-join"'
 check "... and healthy pen still loads alice.$ZONE" retry 20 alice_via
-run dave-laptop sh -c 'pid="$(cat /root/.config/hogman/aaa-dead.example.test/agent.pid 2>/dev/null || true)"; [ -n "$pid" ] && kill "$pid" 2>/dev/null || true; rm -rf /root/.config/hogman/aaa-dead.example.test'
+run dave-laptop sh -c 'pid="$(cat /root/.config/hogman/aaa-dead.example.test/agent.pid 2>/dev/null || true)"; [ -n "$pid" ] && kill "$pid" 2>/dev/null || true; rm -rf /root/.config/hogman/aaa-dead.example.test /tmp/hogman-i10'
+
+# Anti-rollback E2E guard (HGA-017): after upgrading to REL_FUTURE_VER (higher
+# signed release serial persisted in release_serial.json), attempting to update
+# from the pen's older signed manifest MUST fail closed unless --allow-downgrade.
+out="$(run dave-laptop /root/.config/hogman/bin/hogman --no-open update --pen "$ZONE" --dry-run 2>&1)"; rc=$?
+check "hogman update refuses older signed pen manifest rollback (exit $rc)" bash -c 'test "$1" != 0 && grep -q "refusing release rollback" <<<"$2"' _ "$rc" "$out"
 
 # Downgrade guard E2E (I-8 follow-up) + I-20 stale running-agent self-heal E2E.
 DAVE_ARCH="$(run dave-laptop uname -m | tr -d '\r')"
@@ -228,12 +245,13 @@ docker cp "$WORK/ver-bins/hogman-old" "$DAVE_CID:/tmp/hogman-old"
 docker cp "$WORK/ver-bins/hogman-new" "$DAVE_CID:/tmp/hogman-new"
 run dave-laptop chmod 0755 /tmp/hogman-old /tmp/hogman-new
 
-# I-20 E2E: on-disk binaries already match the release, a deleted pen returns
+# I-20 E2E: canonical bin/hogman already matches the release, a deleted pen returns
 # HTTP 404 from the front door, and the live pen's running agent is still on an
 # older (then-deleted) binary. `hogman update` must NOT say "already up to date";
 # it must skip the 404 pen's 60s wait and restart the live pen onto bin/hogman.
 run dave-laptop sh -c '
   cp /tmp/hogman-old /tmp/hogman-stale-deleted && chmod 0755 /tmp/hogman-stale-deleted
+  cp /tmp/hogman-old /tmp/hogman-i20 && chmod 0755 /tmp/hogman-i20
   pid="$(cat "/root/.config/hogman/'"$ZONE"'/agent.pid" 2>/dev/null || true)"
   [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
   sleep 1
@@ -248,7 +266,7 @@ retry 20 alice_via
 run dave-laptop rm -f /tmp/hogman-stale-deleted
 STALE_LIVE_PID="$(run dave-laptop cat "/root/.config/hogman/$ZONE/agent.pid" 2>/dev/null | tr -d '\r')"
 t0="$(date +%s)"
-out="$(run dave-laptop sh -c 'HOGMAN_RELEASE_BASE="https://dave-server:8443" "/dl/hogman-$(uname -s)-$(uname -m)" --no-open update' 2>&1)"; rc=$?
+out="$(run dave-laptop sh -c 'HOGMAN_RELEASE_BASE="https://dave-server:8443" /tmp/hogman-i20 --no-open update' 2>&1)"; rc=$?
 t_i20=$(( $(date +%s) - t0 ))
 check "I-20: update with 404 deleted pen + stale live agent does not say already up to date (exit $rc, ${t_i20}s)" bash -c 'test "$1" != 0 && ! grep -q "already up to date" <<<"$2" && grep -q "aaa-gone.example.test" <<<"$2"' _ "$rc" "$out"
 check "... skipped 60s wait on HTTP 404 deleted pen (${t_i20}s < 45s)" test "$t_i20" -lt 45
@@ -258,9 +276,9 @@ check "... restarted live pen off deleted old binary onto canonical bin/hogman (
 check "... live pen agent now runs /root/.config/hogman/bin/hogman" run dave-laptop sh -c 'test "$(readlink -f "/proc/$1/exe" 2>/dev/null)" = "/root/.config/hogman/bin/hogman"' _ "$HEALED_LIVE_PID"
 check "... and healed live pen still loads alice.$ZONE" retry 20 alice_via
 run dave-laptop sh -c 'pid="$(cat /root/.config/hogman/aaa-gone.example.test/agent.pid 2>/dev/null || true)"; [ -n "$pid" ] && kill "$pid" 2>/dev/null || true; rm -rf /root/.config/hogman/aaa-gone.example.test'
-out="$(run dave-laptop sh -c 'HOGMAN_RELEASE_BASE="https://dave-server:8443" "/dl/hogman-$(uname -s)-$(uname -m)" --no-open update' 2>&1)"; rc=$?
+out="$(run dave-laptop sh -c 'HOGMAN_RELEASE_BASE="https://dave-server:8443" /tmp/hogman-i20 --no-open update' 2>&1)"; rc=$?
 check "... follow-up update with healthy current agent reports already up to date (exit $rc)" bash -c 'test "$1" = 0 && grep -q "already up to date" <<<"$2"' _ "$rc" "$out"
-run dave-laptop sh -c 'rm -f /usr/local/share/ca-certificates/rel-ca.crt && update-ca-certificates --fresh >/dev/null 2>&1'
+run dave-laptop sh -c 'rm -f /usr/local/share/ca-certificates/rel-ca.crt /tmp/hogman-i20 && update-ca-certificates --fresh >/dev/null 2>&1'
 
 run dave-laptop sh -c 'cp /tmp/hogman-old /root/.config/hogman/bin/hogman.tmp && mv -f /root/.config/hogman/bin/hogman.tmp /root/.config/hogman/bin/hogman'
 out="$(run dave-laptop /tmp/hogman-new --no-open join "$DAVE_LINK" 2>&1)"; rc=$?
@@ -271,7 +289,7 @@ out="$(run dave-laptop /tmp/hogman-old --no-open join "$DAVE_LINK" 2>&1)"; rc=$?
 check "older-dated client does not downgrade newer shared binary (exit $rc)" bash -c 'test "$1" = 0 && grep -q "keeping newer shared binary" <<<"$2"' _ "$rc" "$out"
 check "... shared binary version stays 2099.01.01-bbbbbbb" match '2099\.01\.01-bbbbbbb' run dave-laptop /root/.config/hogman/bin/hogman --version
 check "... shared binary hash is unchanged" test "$(run dave-laptop sha256sum /root/.config/hogman/bin/hogman | awk '{print $1}')" = "$NEW_BIN_SUM"
-run dave-laptop sh -c 'cp "/dl/hogman-$(uname -s)-$(uname -m)" /root/.config/hogman/bin/hogman.tmp && mv -f /root/.config/hogman/bin/hogman.tmp /root/.config/hogman/bin/hogman && rm -f /tmp/hogman-old /tmp/hogman-new'
+run dave-laptop sh -c 'cp "/dl/hogman-$(uname -s)-$(uname -m)" /root/.config/hogman/bin/hogman.tmp && mv -f /root/.config/hogman/bin/hogman.tmp /root/.config/hogman/bin/hogman && rm -f /tmp/hogman-old /tmp/hogman-new /root/.config/hogman/release_serial.json'
 
 out="$(join_tool dave-laptop leave "$DAVE_LINK" 2>&1)"; rc=$?
 [ $rc = 0 ] || echo "$out" | sed 's/^/        | /'

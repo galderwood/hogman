@@ -38,8 +38,10 @@ D2="FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210"
 D2_LC="fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 D3="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-# Standard two-space, binary-mode '*', uppercase + CRLF, near-match names, and malformed rows.
-printf '%s  hogman-Linux-aarch64\n' "$D1" > "$TMP/sums.txt"
+# Signed metadata header lines (# hogman-release-version / # hogman-release-serial),
+# standard two-space, binary-mode '*', uppercase + CRLF, near-match names, and malformed rows.
+printf '# hogman-release-version: 2026.12.14-a84a9e1\n# hogman-release-serial: 1797200000\n' > "$TMP/sums.txt"
+printf '%s  hogman-Linux-aarch64\n' "$D1" >> "$TMP/sums.txt"
 printf '%s *hogman-Darwin-arm64\r\n' "$D2" >> "$TMP/sums.txt"
 printf '%s  hogman-Linux-aarch64.bak\n' "$D3" >> "$TMP/sums.txt"
 printf '%s  my-hogman-Linux-aarch64\n' "$D3" >> "$TMP/sums.txt"

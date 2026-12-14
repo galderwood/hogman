@@ -5,9 +5,9 @@
 #
 # It's safe to read this first: it's short. It validates your invite link,
 # downloads hogman.exe for this computer from the address in that link,
-# verifies it against the SHA-256 published there, saves it as
-# %USERPROFILE%\hogman.exe (keep it: it updates, shares things and leaves
-# the pen later), and runs it.
+# verifies the published SHA256SUMS against Hogman's pinned Ed25519 release
+# signing key, checks the binary's SHA-256, saves it as %USERPROFILE%\hogman.exe
+# (keep it: it updates, shares things and leaves the pen later), and runs it.
 #
 # Your invite link is only sent to the pen host it belongs to -- never to any
 # third party. Treat the command like a password and don't share it.
@@ -29,6 +29,18 @@ $ErrorActionPreference = "Stop"
 
 # Pen gate host baked in by registrar at serve time (empty in static source).
 $HogmanBakedHost = ''
+
+# Pinned Ed25519 release signing public keyring (must match
+# core/join/internal/releasesig/keys.go PinnedReleaseEd25519PubKeysPEM).
+# Multiple PEM blocks are supported for append-rotate-retire key rotation.
+# Note: start.ps1 verifies Ed25519 (SHA256SUMS.sig) for initial bootstrap via
+# pure managed C# RFC 8032 (zero external DLLs on PS 5.1 and PS 7+); once
+# installed, `hogman update` enforces strict AND Ed25519 + FIPS 204 ML-DSA-87.
+$HogmanReleaseEd25519PubKeysPEM = @'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAr8KUkcvnezl/nkTO/zIih1byfLYN62hNhtI0lQzUN3g=
+-----END PUBLIC KEY-----
+'@
 
 function Say([string]$Message) {
     [Console]::Out.WriteLine($Message)
@@ -97,7 +109,7 @@ function Parse-ExpectedSHA256([string]$SumsPath, [string]$TargetFile) {
     $lines = Get-Content -LiteralPath $SumsPath
     foreach ($rawLine in $lines) {
         $line = ($rawLine + "").TrimEnd("`r")
-        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith("#")) { continue }
         if ($line -match '^([0-9a-fA-F]{64}) [ \*](.+)$') {
             $digest = $Matches[1].ToLowerInvariant()
             $name = $Matches[2]
@@ -110,6 +122,339 @@ function Parse-ExpectedSHA256([string]$SumsPath, [string]$TargetFile) {
         }
     }
     return $want
+}
+
+function Initialize-HogmanEd25519 {
+    if ([System.Management.Automation.PSTypeName]'HogmanStartEd25519V1'.Type) {
+        return
+    }
+    $csharp = @'
+using System;
+using System.Globalization;
+using System.Numerics;
+using System.Security.Cryptography;
+
+public static class HogmanStartEd25519V1
+{
+    private static readonly byte[] SpkiPrefix = new byte[] {
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00
+    };
+    private static readonly BigInteger P = (BigInteger.One << 255) - 19;
+    private static readonly BigInteger L = (BigInteger.One << 252) + BigInteger.Parse("27742317777372353535851937790883648493", CultureInfo.InvariantCulture);
+    private static readonly BigInteger D = Mod(new BigInteger(-121665) * ModInv(new BigInteger(121666)));
+    private static readonly BigInteger SqrtM1 = BigInteger.ModPow(new BigInteger(2), (P - 1) >> 2, P);
+    private static readonly BigInteger Bx = BigInteger.Parse("15112221349535400772501151409588531511454012693041857206046113283949847762202", CultureInfo.InvariantCulture);
+    private static readonly BigInteger By = Mod(new BigInteger(4) * ModInv(new BigInteger(5)));
+    private static readonly BigInteger[] BasePoint = new BigInteger[] { Bx, By, BigInteger.One, Mod(Bx * By) };
+
+    private static BigInteger Mod(BigInteger x)
+    {
+        BigInteger r = x % P;
+        if (r.Sign < 0)
+        {
+            r += P;
+        }
+        return r;
+    }
+
+    private static BigInteger ModInv(BigInteger x)
+    {
+        return BigInteger.ModPow(Mod(x), P - 2, P);
+    }
+
+    private static BigInteger FromUnsignedLE(byte[] src, int offset, int count)
+    {
+        byte[] buf = new byte[count + 1];
+        Buffer.BlockCopy(src, offset, buf, 0, count);
+        buf[count] = 0;
+        return new BigInteger(buf);
+    }
+
+    private static BigInteger[] DecodePoint(byte[] enc, int offset)
+    {
+        int sign = (enc[offset + 31] >> 7) & 1;
+        byte[] yBytes = new byte[33];
+        Buffer.BlockCopy(enc, offset, yBytes, 0, 32);
+        yBytes[31] = (byte)(yBytes[31] & 0x7F);
+        yBytes[32] = 0;
+        BigInteger y = new BigInteger(yBytes);
+        if (y >= P)
+        {
+            return null;
+        }
+        BigInteger y2 = Mod(y * y);
+        BigInteger u = Mod(y2 - BigInteger.One);
+        BigInteger v = Mod(D * y2 + BigInteger.One);
+        BigInteger v3 = Mod(Mod(v * v) * v);
+        BigInteger v7 = Mod(Mod(v3 * v3) * v);
+        BigInteger uv7 = Mod(u * v7);
+        BigInteger x = Mod(Mod(u * v3) * BigInteger.ModPow(uv7, (P - 5) >> 3, P));
+        BigInteger vx2 = Mod(v * Mod(x * x));
+        if (vx2 != u)
+        {
+            if (vx2 == Mod(-u))
+            {
+                x = Mod(x * SqrtM1);
+            }
+            else
+            {
+                return null;
+            }
+        }
+        if (x.IsZero && sign == 1)
+        {
+            return null;
+        }
+        int xParity = x.IsEven ? 0 : 1;
+        if (xParity != sign)
+        {
+            x = Mod(-x);
+        }
+        return new BigInteger[] { x, y, BigInteger.One, Mod(x * y) };
+    }
+
+    private static BigInteger[] PointAdd(BigInteger[] p1, BigInteger[] p2)
+    {
+        BigInteger a = Mod((p1[1] - p1[0]) * (p2[1] - p2[0]));
+        BigInteger b = Mod((p1[1] + p1[0]) * (p2[1] + p2[0]));
+        BigInteger c = Mod(Mod(new BigInteger(2) * p1[3] * p2[3]) * D);
+        BigInteger dd = Mod(new BigInteger(2) * p1[2] * p2[2]);
+        BigInteger e = Mod(b - a);
+        BigInteger f = Mod(dd - c);
+        BigInteger g = Mod(dd + c);
+        BigInteger h = Mod(b + a);
+        return new BigInteger[] { Mod(e * f), Mod(g * h), Mod(f * g), Mod(e * h) };
+    }
+
+    private static BigInteger[] ScalarMul(BigInteger[] pt, BigInteger k)
+    {
+        BigInteger[] acc = new BigInteger[] { BigInteger.Zero, BigInteger.One, BigInteger.One, BigInteger.Zero };
+        BigInteger[] q = pt;
+        while (k.Sign > 0)
+        {
+            if (!k.IsEven)
+            {
+                acc = PointAdd(acc, q);
+            }
+            q = PointAdd(q, q);
+            k >>= 1;
+        }
+        return acc;
+    }
+
+    private static bool PointEqual(BigInteger[] p1, BigInteger[] p2)
+    {
+        return Mod(p1[0] * p2[2]) == Mod(p2[0] * p1[2])
+            && Mod(p1[1] * p2[2]) == Mod(p2[1] * p1[2]);
+    }
+
+    public static bool Verify(byte[] pubKey, byte[] message, byte[] signature)
+    {
+        if (pubKey == null || message == null || signature == null)
+        {
+            return false;
+        }
+        if (pubKey.Length != 32 || signature.Length != 64)
+        {
+            return false;
+        }
+        BigInteger[] aPt = DecodePoint(pubKey, 0);
+        if (aPt == null)
+        {
+            return false;
+        }
+        BigInteger[] rPt = DecodePoint(signature, 0);
+        if (rPt == null)
+        {
+            return false;
+        }
+        BigInteger s = FromUnsignedLE(signature, 32, 32);
+        if (s >= L)
+        {
+            return false;
+        }
+        byte[] hashInput = new byte[64 + message.Length];
+        Buffer.BlockCopy(signature, 0, hashInput, 0, 32);
+        Buffer.BlockCopy(pubKey, 0, hashInput, 32, 32);
+        Buffer.BlockCopy(message, 0, hashInput, 64, message.Length);
+        byte[] hBytes;
+        using (SHA512 sha = SHA512.Create())
+        {
+            hBytes = sha.ComputeHash(hashInput);
+        }
+        BigInteger k = FromUnsignedLE(hBytes, 0, 64) % L;
+        BigInteger[] lhs = ScalarMul(BasePoint, s);
+        BigInteger[] rhs = PointAdd(rPt, ScalarMul(aPt, k));
+        return PointEqual(lhs, rhs);
+    }
+
+    public static bool VerifyAnyPEM(string pemText, byte[] message, byte[] signature)
+    {
+        if (string.IsNullOrEmpty(pemText) || message == null || message.Length == 0 || signature == null || signature.Length != 64)
+        {
+            return false;
+        }
+        const string beginMarker = "-----BEGIN PUBLIC KEY-----";
+        const string endMarker = "-----END PUBLIC KEY-----";
+        int pos = 0;
+        while (pos < pemText.Length)
+        {
+            int start = pemText.IndexOf(beginMarker, pos, StringComparison.Ordinal);
+            if (start < 0)
+            {
+                break;
+            }
+            int bodyStart = start + beginMarker.Length;
+            int end = pemText.IndexOf(endMarker, bodyStart, StringComparison.Ordinal);
+            if (end < 0)
+            {
+                break;
+            }
+            pos = end + endMarker.Length;
+            string body = pemText.Substring(bodyStart, end - bodyStart);
+            System.Text.StringBuilder sb = new System.Text.StringBuilder(body.Length);
+            for (int i = 0; i < body.Length; i++)
+            {
+                char c = body[i];
+                if (!char.IsWhiteSpace(c))
+                {
+                    sb.Append(c);
+                }
+            }
+            byte[] der;
+            try
+            {
+                der = Convert.FromBase64String(sb.ToString());
+            }
+            catch (FormatException)
+            {
+                continue;
+            }
+            if (der.Length != 44)
+            {
+                continue;
+            }
+            bool prefixOk = true;
+            for (int i = 0; i < 12; i++)
+            {
+                if (der[i] != SpkiPrefix[i])
+                {
+                    prefixOk = false;
+                    break;
+                }
+            }
+            if (!prefixOk)
+            {
+                continue;
+            }
+            byte[] rawPub = new byte[32];
+            Buffer.BlockCopy(der, 12, rawPub, 0, 32);
+            if (Verify(rawPub, message, signature))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+'@
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        Add-Type -TypeDefinition $csharp -ReferencedAssemblies @("System.Numerics") -ErrorAction Stop
+    } else {
+        Add-Type -TypeDefinition $csharp -ErrorAction Stop
+    }
+}
+
+function Verify-SumsEd25519([string]$SumsPath, [string]$SigPath) {
+    $sigInfo = Get-Item -LiteralPath $SigPath -ErrorAction Stop
+    if ($sigInfo.Length -ne 64) {
+        return $false
+    }
+    $sumsBytes = [System.IO.File]::ReadAllBytes($SumsPath)
+    $sigBytes = [System.IO.File]::ReadAllBytes($SigPath)
+    if ($null -eq $sumsBytes -or $sumsBytes.Length -eq 0 -or $null -eq $sigBytes -or $sigBytes.Length -ne 64) {
+        return $false
+    }
+    Initialize-HogmanEd25519
+    return [HogmanStartEd25519V1]::VerifyAnyPEM($HogmanReleaseEd25519PubKeysPEM, $sumsBytes, $sigBytes)
+}
+
+function Test-AllowedRedirectHost([string]$ExpectedHost, [string]$GotHost) {
+    if ([string]::IsNullOrWhiteSpace($ExpectedHost) -or [string]::IsNullOrWhiteSpace($GotHost)) {
+        return $false
+    }
+    $exp = $ExpectedHost.ToLowerInvariant()
+    $got = $GotHost.ToLowerInvariant()
+    if ($got -eq $exp) { return $true }
+    if ($exp -eq "github.com") {
+        return ($got -eq "objects.githubusercontent.com" -or $got -eq "release-assets.githubusercontent.com")
+    }
+    return $false
+}
+
+function Invoke-PinnedCurlDownload([string]$CurlExe, [string]$Url, [string]$DestPath, [switch]$AllowRedirects, [switch]$ShowProgress) {
+    $origUri = $null
+    if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$origUri)) {
+        Die "invalid download URL: $Url"
+    }
+    if ($origUri.Scheme -ne "https" -or -not [string]::IsNullOrEmpty($origUri.UserInfo)) {
+        Die "refusing non-HTTPS or credentialed download URL"
+    }
+    $expectedHost = $origUri.Host.ToLowerInvariant()
+    $baseArgs = @("--tlsv1.2", "--connect-timeout", "15", "--max-time", "120", "--proto", "=https")
+    if ($ShowProgress) {
+        $modeArgs = @("-f", "--progress-bar")
+    } else {
+        $modeArgs = @("-fsS")
+    }
+
+    if (-not $AllowRedirects) {
+        $curlArgs = $modeArgs + $baseArgs + @("-o", $DestPath, $Url)
+        & $CurlExe @curlArgs | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    }
+
+    $curUrl = $Url
+    for ($hop = 0; $hop -le 5; $hop++) {
+        if (Test-Path -LiteralPath $DestPath) {
+            Remove-Item -LiteralPath $DestPath -Force -ErrorAction SilentlyContinue
+        }
+        $curlArgs = $modeArgs + $baseArgs + @("-w", '%{http_code}\n%{redirect_url}', "-o", $DestPath, $curUrl)
+        $metaLines = @(& $CurlExe @curlArgs)
+        if ($LASTEXITCODE -ne 0) {
+            return $false
+        }
+        $statusCode = 0
+        if ($metaLines.Count -ge 1) {
+            [void][int]::TryParse(($metaLines[0] + "").Trim(), [ref]$statusCode)
+        }
+        $redirUrl = if ($metaLines.Count -ge 2) { ($metaLines[1] + "").Trim() } else { "" }
+        if ($statusCode -in @(301, 302, 303, 307, 308)) {
+            if ($hop -ge 5) {
+                Die "too many redirects while downloading from $expectedHost"
+            }
+            if ([string]::IsNullOrWhiteSpace($redirUrl)) {
+                Die "empty redirect target while downloading from $expectedHost"
+            }
+            $nextUri = $null
+            if (-not [System.Uri]::TryCreate($redirUrl, [System.UriKind]::Absolute, [ref]$nextUri)) {
+                Die "invalid redirect URL while downloading from $expectedHost"
+            }
+            if ($nextUri.Scheme -ne "https" -or -not [string]::IsNullOrEmpty($nextUri.UserInfo)) {
+                Die "refusing non-HTTPS or credentialed redirect target"
+            }
+            if (-not (Test-AllowedRedirectHost -ExpectedHost $expectedHost -GotHost $nextUri.Host)) {
+                Die "refusing redirect to untrusted host $($nextUri.Host)"
+            }
+            $curUrl = $nextUri.AbsoluteUri
+            continue
+        }
+        if ($statusCode -eq 200) {
+            return $true
+        }
+        return $false
+    }
+    return $false
 }
 
 function Install-StagedBinary([string]$SourceBin, [string]$TargetPath) {
@@ -153,16 +498,19 @@ function Download-AndInstall([string]$CurlExe, [string]$Arch, [string]$FileName,
         Say ""
         Say "* Downloading hogman for Windows $Arch from $SrcLabel"
         $sumsPath = Join-Path $tmpDir "SHA256SUMS"
+        $sigPath = Join-Path $tmpDir "SHA256SUMS.sig"
         $binPath = Join-Path $tmpDir "hogman.exe"
 
-        $baseCurlArgs = @("--connect-timeout", "15", "--max-time", "120", "--proto", "=https")
-        if ($AllowRedirects) {
-            $sumsArgs = @("-fsSL", "--max-redirs", "5", "--proto-redir", "=https") + $baseCurlArgs
-        } else {
-            $sumsArgs = @("-fsS") + $baseCurlArgs
+        if (-not (Invoke-PinnedCurlDownload -CurlExe $CurlExe -Url $SumsUrl -DestPath $sumsPath -AllowRedirects:$AllowRedirects)) {
+            return 1
         }
-        & $CurlExe @sumsArgs -o $sumsPath $SumsUrl | Out-Null
-        if ($LASTEXITCODE -ne 0) { return 1 }
+        if (-not (Invoke-PinnedCurlDownload -CurlExe $CurlExe -Url ($SumsUrl + ".sig") -DestPath $sigPath -AllowRedirects:$AllowRedirects)) {
+            return 5
+        }
+        if (-not (Verify-SumsEd25519 -SumsPath $sumsPath -SigPath $sigPath)) {
+            Die "release signature verification failed for SHA256SUMS; refusing to install"
+        }
+        Say "  checked: release signature matches pinned key"
 
         $want = Parse-ExpectedSHA256 -SumsPath $sumsPath -TargetFile $FileName
         if ([string]::IsNullOrWhiteSpace($want)) { return 2 }
@@ -171,17 +519,9 @@ function Download-AndInstall([string]$CurlExe, [string]$Arch, [string]$FileName,
         if ($env:TERM -ne "dumb" -and $env:HOGMAN_NO_SPINNER -ne "1") {
             try { $showProgress = -not [Console]::IsErrorRedirected } catch { $showProgress = $false }
         }
-        if ($showProgress) {
-            if ($AllowRedirects) {
-                $binArgs = @("-fL", "--progress-bar", "--max-redirs", "5", "--proto-redir", "=https") + $baseCurlArgs
-            } else {
-                $binArgs = @("-f", "--progress-bar") + $baseCurlArgs
-            }
-        } else {
-            $binArgs = $sumsArgs
+        if (-not (Invoke-PinnedCurlDownload -CurlExe $CurlExe -Url $BinUrl -DestPath $binPath -AllowRedirects:$AllowRedirects -ShowProgress:$showProgress)) {
+            return 3
         }
-        & $CurlExe @binArgs -o $binPath $BinUrl | Out-Null
-        if ($LASTEXITCODE -ne 0) { return 3 }
 
         $got = Get-FileSHA256Hex -Path $binPath
         if ($got -ne $want) {
@@ -305,6 +645,7 @@ function Invoke-HogmanStart([hashtable]$State, [string]$ExpectedHostArg, [bool]$
             1 { Die "couldn't reach download server" }
             2 { Die "there's no hogman for Windows $arch yet" }
             4 { Die "could not write $destPath (check permissions on $homeDir)" }
+            5 { Die "missing release signature; refusing to install unverified binary" }
             default { Die "the download failed; try again" }
         }
         Say "Installed $destPath"
@@ -473,6 +814,7 @@ function Invoke-HogmanStart([hashtable]$State, [string]$ExpectedHostArg, [bool]$
         1 { Die "couldn't reach https://$linkHost" }
         2 { Die "there's no hogman for Windows $arch yet" }
         4 { Die "could not write $destPath (check permissions on $homeDir)" }
+        5 { Die "missing release signature (https://$linkHost/join/dl/SHA256SUMS.sig); refusing to install unverified binary" }
         default { Die "the download failed; try again" }
     }
 

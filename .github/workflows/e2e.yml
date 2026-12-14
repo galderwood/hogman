@@ -10,6 +10,7 @@ name: e2e
 # workflow_dispatch (including pre-release verification for release.yml).
 on:
   pull_request:
+    branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: "11 7 * * *"
@@ -504,17 +505,40 @@ jobs:
           ) &
           p_lane2=$!
           wait "$p_cdns" "$p_lane1" "$p_lane2"
+          e2e_serial="$(date -u +%s)"
           (cd "$out/join" && sha256sum hogman-* > SHA256SUMS)
           (cd core && CGO_ENABLED=0 go run ./join/cmd/release-sig sign \
             --ed25519-key "$e2e_keys/ed25519.key.pem" \
             --mldsa87-key "$e2e_keys/mldsa87.seed.pem" \
+            --version "$ver" \
+            --serial "$e2e_serial" \
             --in "$out/join/SHA256SUMS")
           (cd core && CGO_ENABLED=0 go run ./join/cmd/release-sig verify \
             --in "$out/join/SHA256SUMS" \
             --ed-pubkeys "$e2e_keys/ed25519.pub.pem" \
-            --mldsa87-pubkeys "$e2e_keys/mldsa87.pub.pem")
+            --mldsa87-pubkeys "$e2e_keys/mldsa87.pub.pem" \
+            --expect-version "$ver" \
+            --min-serial "$e2e_serial")
+          # Signed future release fixture (version=2099.01.01-bbbbbbb, higher serial)
+          # used by core/test/phases/05-sidecar-and-updates.sh to exercise end-to-end
+          # update verification and anti-rollback enforcement.
+          mkdir -p "$out/test-bins/rel-2099"
+          install -m 0755 "$out/test-bins/hogman-new" "$out/test-bins/rel-2099/hogman-Linux-x86_64"
+          (cd "$out/test-bins/rel-2099" && sha256sum hogman-Linux-x86_64 > hogman-SHA256SUMS)
+          (cd core && CGO_ENABLED=0 go run ./join/cmd/release-sig sign \
+            --ed25519-key "$e2e_keys/ed25519.key.pem" \
+            --mldsa87-key "$e2e_keys/mldsa87.seed.pem" \
+            --version "2099.01.01-bbbbbbb" \
+            --serial "$((e2e_serial + 1000))" \
+            --in "$out/test-bins/rel-2099/hogman-SHA256SUMS")
+          (cd core && CGO_ENABLED=0 go run ./join/cmd/release-sig verify \
+            --in "$out/test-bins/rel-2099/hogman-SHA256SUMS" \
+            --ed-pubkeys "$e2e_keys/ed25519.pub.pem" \
+            --mldsa87-pubkeys "$e2e_keys/mldsa87.pub.pem" \
+            --expect-version "2099.01.01-bbbbbbb" \
+            --min-serial "$((e2e_serial + 1000))")
           # Export the ephemeral E2E Ed25519 PUBLIC key strictly into test-bins so
-          # core/test/run.sh can pin it into its throwaway $WORK/join-page/start.sh copy.
+          # core/test/run.sh can pin it into its throwaway $WORK/join-page/start.{sh,ps1} copy.
           install -m 0644 "$e2e_keys/ed25519.pub.pem" "$out/test-bins/e2e-ed25519.pub.pem"
           rm -rf "$e2e_keys"
           ls -lh "$out"/*/*
@@ -540,7 +564,7 @@ jobs:
           name: e2e-prebuilt
           path: core/prebuilt
       - name: Restore execute bits on prebuilt binaries
-        run: find core/prebuilt -type f ! -name 'SHA256SUMS*' -exec chmod 0755 {} +
+        run: find core/prebuilt -type f ! -name '*SHA256SUMS*' ! -name '*.pem' -exec chmod 0755 {} +
       - name: Tools
         run: |
           docker version --format 'docker {{.Server.Version}}'
@@ -568,7 +592,7 @@ jobs:
           name: e2e-prebuilt
           path: core/prebuilt
       - name: Restore execute bits on prebuilt binaries
-        run: find core/prebuilt -type f ! -name 'SHA256SUMS*' -exec chmod 0755 {} +
+        run: find core/prebuilt -type f ! -name '*SHA256SUMS*' ! -name '*.pem' -exec chmod 0755 {} +
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build ACME test images with BuildKit cache
         run: |
@@ -618,8 +642,8 @@ jobs:
           set -euo pipefail
           ctx="$RUNNER_TEMP/sidecar-ctx"
           mkdir -p "$ctx"
-          want_amd64="$(awk '$2 == "hogman-Linux-x86_64" { print $1 }' core/prebuilt/join/SHA256SUMS)"
-          want_arm64="$(awk '$2 == "hogman-Linux-aarch64" { print $1 }' core/prebuilt/join/SHA256SUMS)"
+          want_amd64="$(awk '!/^[[:space:]]*#/ && $2 == "hogman-Linux-x86_64" { print $1 }' core/prebuilt/join/SHA256SUMS)"
+          want_arm64="$(awk '!/^[[:space:]]*#/ && $2 == "hogman-Linux-aarch64" { print $1 }' core/prebuilt/join/SHA256SUMS)"
           [ -n "$want_amd64" ] && [ -n "$want_arm64" ] || { echo "missing Linux checksums in core/prebuilt/join/SHA256SUMS" >&2; exit 1; }
           install -m 0755 core/prebuilt/join/hogman-Linux-x86_64 "$ctx/hogman-linux-amd64"
           install -m 0755 core/prebuilt/join/hogman-Linux-aarch64 "$ctx/hogman-linux-arm64"

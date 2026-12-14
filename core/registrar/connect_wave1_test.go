@@ -489,16 +489,16 @@ func TestPerMemberDailyDistinctCertCapAcrossServersAndRestarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	refundBackend.setErr = &acme.ChallengeError{Status: http.StatusBadRequest, Msg: "bad"}
-	if _, err := svc3.ServerSetACMETXT(ctx, d3, "one", validVal); err == nil {
+	if _, err := svc3.ServerSetACMETXT(ctx, d3, "one", validVal, nil); err == nil {
 		t.Fatal("expected 400 error")
 	}
 	refundBackend.setErr = nil
 	// Slot was refunded, so "two" succeeds.
-	if _, err := svc3.ServerSetACMETXT(ctx, d3, "two", validVal); err != nil {
+	if _, err := svc3.ServerSetACMETXT(ctx, d3, "two", validVal, nil); err != nil {
 		t.Fatalf("ServerSetACMETXT(two) after 4xx refund: %v", err)
 	}
 	// Now 1/1 is used, so "one" fails with KindRateLimited.
-	if _, err := svc3.ServerSetACMETXT(ctx, d3, "one", validVal); err == nil {
+	if _, err := svc3.ServerSetACMETXT(ctx, d3, "one", validVal, nil); err == nil {
 		t.Fatal("expected daily cert cap to reject 'one' after 'two' succeeded")
 	}
 }

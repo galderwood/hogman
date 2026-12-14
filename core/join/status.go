@@ -43,7 +43,6 @@ type statusPenJSON struct {
 	Hosted       bool   `json:"hosted"`
 	Squatted     bool   `json:"squatted,omitempty"`
 	State        string `json:"state"`
-	DashboardURL string `json:"dashboard_url,omitempty"`
 	Handle       string `json:"handle,omitempty"`
 	Role         string `json:"role,omitempty"`
 	PendingCount int    `json:"pending_count,omitempty"`
@@ -76,6 +75,7 @@ type statusServerPenJSON struct {
 type statusOutputJSON struct {
 	Version           string                `json:"version"`
 	Platform          string                `json:"platform"`
+	DashboardURL      string                `json:"dashboard_url,omitempty"`
 	Pens              []statusPenJSON       `json:"pens"`
 	Servers           []statusServerPenJSON `json:"servers,omitempty"`
 	Shares            []shareListJSONItem   `json:"shares"`
@@ -101,29 +101,36 @@ func penStateLabel(p nativehost.PenEntry) string {
 	}
 }
 
-func configByZone(configs []*state.AgentConfig) map[string]*state.AgentConfig {
-	byZone := make(map[string]*state.AgentConfig, len(configs))
-	for _, cfg := range configs {
-		if cfg == nil {
+// statusDashboardURLs returns the unique local HTTPS dashboard URL(s) for this
+// laptop across its installed non-deleted pens (preferring hosted pens first).
+func statusDashboardURLs(base string, pens []nativehost.PenEntry) []string {
+	if base == "" || len(pens) == 0 {
+		return nil
+	}
+	id, err := state.LoadAdminIdentity(base)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var hostedURLs, otherURLs []string
+	for _, p := range pens {
+		if p.Deleted {
 			continue
 		}
-		z := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cfg.Zone), "."))
-		if z != "" {
-			byZone[z] = cfg
+		u := id.URL(p.Zone)
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		if p.Hosted {
+			hostedURLs = append(hostedURLs, u)
+		} else {
+			otherURLs = append(otherURLs, u)
 		}
 	}
-	return byZone
-}
-
-func penDashboardURL(p nativehost.PenEntry, cfgByZone map[string]*state.AgentConfig) string {
-	if p.Deleted {
-		return ""
-	}
-	cfg := cfgByZone[strings.ToLower(strings.TrimSuffix(strings.TrimSpace(p.Zone), "."))]
-	if cfg == nil {
-		return ""
-	}
-	return cfg.DashboardURL()
+	sort.Strings(hostedURLs)
+	sort.Strings(otherURLs)
+	return append(hostedURLs, otherURLs...)
 }
 
 func collectServerPensAndShares(hostsDir string) ([]statusServerPenJSON, []shareListJSONItem) {
@@ -188,6 +195,17 @@ func collectServerPensAndShares(hostsDir string) ([]statusServerPenJSON, []share
 
 func normZoneKey(zone string) string {
 	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zone), "."))
+}
+
+func configByZone(configs []*state.AgentConfig) map[string]*state.AgentConfig {
+	out := make(map[string]*state.AgentConfig, len(configs))
+	for _, c := range configs {
+		if c == nil || strings.TrimSpace(c.Zone) == "" {
+			continue
+		}
+		out[normZoneKey(c.Zone)] = c
+	}
+	return out
 }
 
 func defaultProbePenIdentity(ctx context.Context, penDir string, cfg *state.AgentConfig) (penIdentityInfo, bool) {
@@ -280,6 +298,11 @@ func buildStatusOutputWithProbe(ctx context.Context, base, hostsDir string, prob
 	pens, configs := nativehost.CollectPens(base)
 	cfgByZone := configByZone(configs)
 	identities := probeRunningPenIdentities(ctx, base, pens, cfgByZone, probeFn)
+	dashURLs := statusDashboardURLs(base, pens)
+	primaryDashURL := ""
+	if len(dashURLs) > 0 {
+		primaryDashURL = dashURLs[0]
+	}
 	outPens := make([]statusPenJSON, 0, len(pens))
 	for _, p := range pens {
 		id := identities[normZoneKey(p.Zone)]
@@ -291,7 +314,6 @@ func buildStatusOutputWithProbe(ctx context.Context, base, hostsDir string, prob
 			Hosted:       p.Hosted,
 			Squatted:     p.Squatted,
 			State:        penStateLabel(p),
-			DashboardURL: penDashboardURL(p, cfgByZone),
 			Handle:       id.Handle,
 			Role:         id.Role,
 			PendingCount: id.PendingCount,
@@ -306,9 +328,10 @@ func buildStatusOutputWithProbe(ctx context.Context, base, hostsDir string, prob
 	}
 	servers, shares := collectServerPensAndShares(hostsDir)
 	return statusOutputJSON{
-		Version:  version,
-		Platform: runtime.GOOS + "/" + runtime.GOARCH,
-		Pens:     outPens,
+		Version:      version,
+		Platform:     runtime.GOOS + "/" + runtime.GOARCH,
+		DashboardURL: primaryDashURL,
+		Pens:         outPens,
 		Servers:  servers,
 		Shares:   shares,
 		NativeHost: statusNativeHostJSON{
@@ -360,9 +383,6 @@ func statusCmdWith(ctx context.Context, o options, u *ui.UI, base, hostsDir stri
 				} else {
 					u.Say("  %-42s  %-16s  %s", p.Zone, addr, stateText)
 				}
-				if dashURL := penDashboardURL(p, cfgByZone); dashURL != "" {
-					u.Say("    dashboard: %s", dashURL)
-				}
 				if id.PendingCount > 0 && p.Up && !p.Deleted && !p.Squatted {
 					shortPen := link.ShortPenLabel(p.Zone)
 					if shortPen == "" {
@@ -370,6 +390,9 @@ func statusCmdWith(ctx context.Context, o options, u *ui.UI, base, hostsDir stri
 					}
 					u.Say("    pending:   %d awaiting approval (run: %s pending --pen %s)", id.PendingCount, cliBinaryName(), shortPen)
 				}
+			}
+			for _, dashURL := range statusDashboardURLs(base, pens) {
+				u.Say("Dashboard: %s", dashURL)
 			}
 		}
 		if len(servers) > 0 {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/dashboard"
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/link"
@@ -32,6 +33,8 @@ type uiRunner struct {
 	runtimeDir           func() string
 	newDashboard         func(defaultPen string) (consoleServer, error)
 	openURL              func(url string) error
+	openWebURL           func(url string) error
+	findReadyAdminURL    func(configBase, penQuery string) string
 	redirectCleanupDelay time.Duration
 	waitSignal           func(ctx context.Context) error
 }
@@ -47,6 +50,8 @@ func defaultUIRunner(u *ui.UI) *uiRunner {
 			return os.Getenv("XDG_RUNTIME_DIR")
 		},
 		openURL:              platform.OpenLocalHTMLURL,
+		openWebURL:           platform.OpenWebURL,
+		findReadyAdminURL:    findReadyLocalAdminURL,
 		redirectCleanupDelay: defaultUIRedirectCleanupDelay,
 		waitSignal:           waitForShutdownSignal,
 	}
@@ -60,16 +65,57 @@ func defaultUIRunner(u *ui.UI) *uiRunner {
 	return r
 }
 
+func findReadyLocalAdminURL(configBase, penQuery string) string {
+	if configBase == "" {
+		return ""
+	}
+	id, err := state.LoadAdminIdentity(configBase)
+	if err != nil {
+		return ""
+	}
+	scanned := state.ScanInstalledPens(configBase)
+	if len(scanned.Pens) == 0 {
+		return ""
+	}
+	// Check hosted pens before custom zones so multi-pen machines open the
+	// hosted admin URL deterministically when --pen is omitted.
+	ordered := make([]state.InstalledPen, 0, len(scanned.Pens))
+	for _, p := range scanned.Pens {
+		if state.IsHostedPenZone(p.Zone) {
+			ordered = append(ordered, p)
+		}
+	}
+	for _, p := range scanned.Pens {
+		if !state.IsHostedPenZone(p.Zone) {
+			ordered = append(ordered, p)
+		}
+	}
+	for _, p := range ordered {
+		if penQuery != "" && p.Zone != penQuery && link.ShortPenLabel(p.Zone) != penQuery {
+			continue
+		}
+		wantURL := id.URL(p.Zone)
+		if wantURL == "" {
+			continue
+		}
+		st, err := agent.StateInDir(p.Dir, p.Config)
+		if err == nil && st != nil && st.Up && !st.Deleted && st.DashboardReady && st.DashboardURL == wantURL {
+			return wantURL
+		}
+	}
+	return ""
+}
+
 func newUICmd(h cliHandlers, o *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "ui",
 		Aliases: []string{"dashboard"},
 		Short:   "Open the local Hogman dashboard in your browser",
-		Long: "Start a loopback-only local Hogman dashboard on 127.0.0.1 (ephemeral port) for\n" +
-			"viewing joined pens, approving pending Pen Lock devices and sites, managing\n" +
-			"connected computers, and checking network status.\n\n" +
-			"Pass --pen to open directly to a specific pen when this computer is on more\n" +
-			"than one. Pass --no-open to print the one-time launch link without launching a\n" +
+		Long: "Open your local Hogman HTTPS dashboard (https://admin-<id>.<parentZone>/) when\n" +
+			"a joined pen agent has its local HTTPS certificate ready, or start a temporary\n" +
+			"loopback-only dashboard on 127.0.0.1 (ephemeral port) as a fallback.\n\n" +
+			"Pass --loopback to force the temporary 127.0.0.1 loopback server. Pass --pen to\n" +
+			"select a specific pen. Pass --no-open to print the URL without launching a\n" +
 			"browser.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -77,6 +123,7 @@ func newUICmd(h cliHandlers, o *options) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&o.pen, "pen", "", "which pen to open first (short name or full zone)")
+	cmd.Flags().BoolVar(&o.loopback, "loopback", false, "force a temporary local 127.0.0.1 loopback dashboard instead of HTTPS")
 	return cmd
 }
 
@@ -188,6 +235,26 @@ func (r *uiRunner) run(ctx context.Context, o options) error {
 			return usageErrorf("%v", err)
 		}
 		defaultPen = q
+	}
+
+	if !o.loopback {
+		findAdmin := r.findReadyAdminURL
+		if findAdmin == nil {
+			findAdmin = findReadyLocalAdminURL
+		}
+		if adminURL := findAdmin(r.configBase(), defaultPen); adminURL != "" {
+			if o.noOpen || r.openWebURL == nil {
+				r.ui.Say("%s", adminURL)
+				return nil
+			}
+			if oerr := r.openWebURL(adminURL); oerr != nil {
+				r.ui.Note("Could not open browser automatically (%v); open this link manually:", oerr)
+				r.ui.Say("  %s", adminURL)
+				return nil
+			}
+			r.ui.Say("Opening Hogman dashboard at %s", adminURL)
+			return nil
+		}
 	}
 
 	srv, err := r.newDashboard(defaultPen)

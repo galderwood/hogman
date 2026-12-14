@@ -11,9 +11,10 @@ import {
   copyToClipboard,
   formatUTCDate,
   formatUTCTime,
-  isValidDashboardHandle,
+  isValidDashboardHost,
   isValidHostname,
   isValidHttpsURL,
+  pensParentZone,
   relativeTime,
 } from '../../portal/js/dom.js';
 import { applyWorkTheme } from '../../portal/js/theme.js';
@@ -175,12 +176,14 @@ test('createApiClient sends no-store JSON requests and extracts server or HTTP e
   await assert.rejects(() => api('GET', '/err-bad-json'), err => err.message === 'HTTP 502' && err.status === 502);
 });
 
-test('buildDashboardURL validates strict lowercase DNS handles and zones', () => {
-  assert.equal(buildDashboardURL('alice', 'demo.pens.example.com'), 'https://my.alice.demo.pens.example.com/');
-  assert.equal(buildDashboardURL('admin', 'demo.pens.example.com'), 'https://my.admin.demo.pens.example.com/');
-  assert.equal(buildDashboardURL('a', 'demo.pens.example.com'), 'https://my.a.demo.pens.example.com/');
-  assert.equal(buildDashboardURL('alice-01', 'demo.pens.example.com'), 'https://my.alice-01.demo.pens.example.com/');
-  assert.equal(isValidDashboardHandle('alice'), true);
+test('buildDashboardURL validates strict admin-<12-base32> hosts and pen zones', () => {
+  const validHost = 'admin-k7m3x5p2q4w6';
+  assert.equal(buildDashboardURL(validHost, 'demo.pens.example.com'), 'https://admin-k7m3x5p2q4w6.pens.example.com/');
+  assert.equal(buildDashboardURL(validHost, 'alpha.pens.staging.example.com'), 'https://admin-k7m3x5p2q4w6.pens.staging.example.com/');
+  assert.equal(buildDashboardURL(validHost, 'demo.pens.example.com.'), 'https://admin-k7m3x5p2q4w6.pens.example.com/');
+  assert.equal(isValidDashboardHost(validHost), true);
+  assert.equal(pensParentZone('demo.pens.example.com'), 'pens.example.com');
+  assert.equal(pensParentZone('example.com'), '');
   assert.equal(isValidHostname('demo.pens.example.com'), true);
   assert.equal(isValidHostname('127.0.0.1'), false);
   assert.equal(isValidHostname('0x7f.0.0.1'), false);
@@ -206,27 +209,32 @@ test('buildDashboardURL validates strict lowercase DNS handles and zones', () =>
     assert.equal(isValidHttpsURL(badUrl), false, `expected URL rejection for ${JSON.stringify(badUrl)}`);
   }
 
-  // Reject uppercase, dots, slashes, leading/trailing hyphens, >63 chars, whitespace, non-strings, reserved labels.
-  for (const badHandle of [
+  // Reject non-admin labels, uppercase, non-base32 digits (0,1,8,9), wrong lengths, dots, whitespace, non-strings.
+  for (const badHost of [
     '', null, undefined, 123,
-    'Alice', 'ALICE',
-    'alice.bob', 'a.b',
-    'alice/evil', 'alice?x=1', 'alice#frag', 'alice@evil',
-    '-alice', 'alice-', ' alice', 'alice ',
-    'a'.repeat(64),
-    'home', 'www', 'my', 'nodes', 'api', 'gate', 'control', 'derp', 'ns', 'ns1', 'ns42',
+    'alice', 'my.alice',
+    'ADMIN-k7m3x5p2q4w6', 'admin-K7M3X5P2Q4W6',
+    'admin-k7m3x9p2q4w8', // 8 and 9 are invalid RFC 4648 base32 chars
+    'admin-0123456789ab', // 0 and 1 are invalid base32 chars
+    'admin-k7m3x5p2q4w',  // 11 chars (too short)
+    'admin-k7m3x5p2q4w6a', // 13 chars (too long)
+    'admin-k7m3x5p2q4w6.pens.example.com', // full FQDN instead of label
+    ' admin-k7m3x5p2q4w6', 'admin-k7m3x5p2q4w6 ',
+    'admin-k7m3x5p2q4w6/evil', 'admin-k7m3x5p2q4w6?x=1',
   ]) {
+    assert.equal(isValidDashboardHost(badHost), false, `expected host rejection for ${JSON.stringify(badHost)}`);
     assert.equal(
-      buildDashboardURL(badHandle, 'demo.pens.example.com'),
+      buildDashboardURL(badHost, 'demo.pens.example.com'),
       '',
-      `expected rejection for handle ${JSON.stringify(badHandle)}`,
+      `expected URL rejection for dashboard host ${JSON.stringify(badHost)}`,
     );
   }
 
-  // Reject invalid zones or overlong combined hostnames.
+  // Reject invalid zones, zones whose parent has < 2 labels, or overlong combined hostnames.
   for (const badZone of [
     '', null, undefined,
     'singlelabel',
+    'example.com', // stripping first label leaves only "com" (< 2 labels)
     'demo.pens.example.com/path',
     'https://demo.pens.example.com',
     'demo..example.com',
@@ -236,7 +244,7 @@ test('buildDashboardURL validates strict lowercase DNS handles and zones', () =>
     'a.'.repeat(120) + 'example.com',
   ]) {
     assert.equal(
-      buildDashboardURL('alice', badZone),
+      buildDashboardURL(validHost, badZone),
       '',
       `expected rejection for zone ${JSON.stringify(badZone)}`,
     );
@@ -487,6 +495,7 @@ test('initPortal loads /api/me + /api/directory, populates dashboard link, ignor
           async json() {
             return {
               zone: 'demo.pens.example.com',
+              dashboard_host: 'admin-k7m3x5p2q4w6',
               member: { id: 1, handle: 'alice' },
               this_device: { id: 1, name: 'macbook' },
               network: { theme: 'work' },
@@ -517,8 +526,8 @@ test('initPortal loads /api/me + /api/directory, populates dashboard link, ignor
   assert.equal(zoneEl.textContent, 'demo.pens.example.com');
   assert.equal(byId.whoami.textContent, 'alice · macbook');
   assert.equal(byId['open-dashboard-link'].hidden, false);
-  assert.equal(byId['open-dashboard-link'].href, 'https://my.alice.demo.pens.example.com/');
-  assert.equal(byId['sites-empty-dashboard'].href, 'https://my.alice.demo.pens.example.com/');
+  assert.equal(byId['open-dashboard-link'].href, 'https://admin-k7m3x5p2q4w6.pens.example.com/');
+  assert.equal(byId['sites-empty-dashboard'].href, 'https://admin-k7m3x5p2q4w6.pens.example.com/');
   assert.equal(byId.directory.children.length, 1);
 
   // Secret URL hash must never appear anywhere in the DOM.
@@ -527,7 +536,7 @@ test('initPortal loads /api/me + /api/directory, populates dashboard link, ignor
   assert.equal(allDomText.includes('device-secret'), false);
   portal.destroy();
 
-  // Invalid/reserved handle hides dashboard link; top-level me.theme === 'work' also applies Work theme.
+  // Missing or invalid dashboard_host (e.g. mobile devices) hides dashboard link; top-level me.theme === 'work' also applies Work theme.
   const dom2 = makeFakeDoc(ids);
   dom2.byId['open-dashboard-link'].hidden = true;
   const portal2 = initPortal({
@@ -543,7 +552,7 @@ test('initPortal loads /api/me + /api/directory, populates dashboard link, ignor
           async json() {
             return {
               zone: 'demo.pens.example.com',
-              member: { id: 1, handle: 'home' }, // reserved handle
+              member: { id: 1, handle: 'alice' },
               theme: 'work',
             };
           },
@@ -560,7 +569,7 @@ test('initPortal loads /api/me + /api/directory, populates dashboard link, ignor
   assert.equal(dom2.byId['sites-empty-hint'].hidden, true);
   portal2.destroy();
 
-  // renew_only state hides directory and dashboard link and does not poll /api/directory.
+  // renew_only state hides directory and dashboard link (even when dashboard_host is set) and does not poll /api/directory.
   const dom3 = makeFakeDoc(ids);
   const fetched3 = [];
   const portal3 = initPortal({
@@ -576,6 +585,7 @@ test('initPortal loads /api/me + /api/directory, populates dashboard link, ignor
         async json() {
           return {
             zone: 'demo.pens.example.com',
+            dashboard_host: 'admin-k7m3x5p2q4w6',
             member: { id: 1, handle: 'alice' },
             billing: { state: 'renew_only', can_renew: true, wake_until: '2026-11-26T12:20:00Z' },
           };

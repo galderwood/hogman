@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/galderwood/hogman/core/internal/acmeutil"
 	"github.com/galderwood/hogman/core/registrar/internal/registrar"
 	"github.com/galderwood/hogman/core/registrar/internal/stats"
 	"github.com/galderwood/hogman/core/registrar/internal/store"
@@ -34,6 +35,7 @@ func (a *meshAPI) routes() http.Handler {
 
 	// Member routes
 	reg("GET /api/me", routePolicy{Device: deviceAny, AllowRenewOnly: true}, a.handleMe)
+	reg("PUT /api/me/dashboard-host", routePolicy{}, a.handleSetDashboardHost)
 	reg("POST /api/billing/renew-token", routePolicy{Role: roleAdmin, AllowRenewOnly: true}, a.handleRenewToken)
 	reg("POST /api/pen/delete-token", routePolicy{Role: roleAdmin, AllowRenewOnly: true}, a.handlePenDeleteToken)
 	reg("POST /api/devices", routePolicy{}, a.handleCreateDevice)
@@ -122,6 +124,9 @@ func (a *meshAPI) handleMe(w http.ResponseWriter, r *http.Request, c caller) {
 		"is_admin":   act.IsAdmin(), "is_owner": act.IsOwner(),
 		"network": s.NetworkInfo(),
 	}
+	if c.device.AdminHost != "" {
+		resp["dashboard_host"] = c.device.AdminHost
+	}
 	if act.IsAdmin() {
 		n, err := s.CountOwners()
 		if err != nil {
@@ -145,6 +150,21 @@ func (a *meshAPI) handleMe(w http.ResponseWriter, r *http.Request, c caller) {
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (a *meshAPI) handleSetDashboardHost(w http.ResponseWriter, r *http.Request, c caller) {
+	var in struct {
+		DashboardHost string `json:"dashboard_host"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	host, err := a.svc.SetDeviceDashboardHost(c.device, in.DashboardHost)
+	if err != nil {
+		writeError(a.logger, w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "dashboard_host": host})
 }
 
 func (a *meshAPI) handleRenewToken(w http.ResponseWriter, r *http.Request, c caller) {
@@ -346,13 +366,14 @@ func (a *meshAPI) handleReleaseName(w http.ResponseWriter, r *http.Request, c ca
 
 func (a *meshAPI) handleSetACMETXT(w http.ResponseWriter, r *http.Request, c caller) {
 	var in struct {
-		Name  string `json:"name"`
-		Value string `json:"value"`
+		Name       string               `json:"name"`
+		Value      string               `json:"value"`
+		AdminProof *acmeutil.AdminProof `json:"admin_proof,omitempty"`
 	}
 	if !readJSON(w, r, &in) {
 		return
 	}
-	fqdn, err := a.svc.ServerSetACMETXT(r.Context(), c.device, in.Name, in.Value)
+	fqdn, err := a.svc.ServerSetACMETXT(r.Context(), c.device, in.Name, in.Value, in.AdminProof)
 	if err != nil {
 		writeError(a.logger, w, err)
 		return
@@ -362,13 +383,14 @@ func (a *meshAPI) handleSetACMETXT(w http.ResponseWriter, r *http.Request, c cal
 
 func (a *meshAPI) handleDeleteACMETXT(w http.ResponseWriter, r *http.Request, c caller) {
 	var in struct {
-		Name  string `json:"name"`
-		Value string `json:"value"`
+		Name       string               `json:"name"`
+		Value      string               `json:"value"`
+		AdminProof *acmeutil.AdminProof `json:"admin_proof,omitempty"`
 	}
 	if !readJSON(w, r, &in) {
 		return
 	}
-	if err := a.svc.ServerDeleteACMETXT(r.Context(), c.device, in.Name, in.Value); err != nil {
+	if err := a.svc.ServerDeleteACMETXT(r.Context(), c.device, in.Name, in.Value, in.AdminProof); err != nil {
 		writeError(a.logger, w, err)
 		return
 	}

@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/galderwood/hogman/core/internal/acmeutil"
 )
 
 // TXTValueRE matches a valid ACME DNS-01 challenge TXT token.
@@ -53,6 +55,13 @@ type PrecheckBackend interface {
 	CheckTXT(ctx context.Context, fqdn string) error
 }
 
+// AdminTXTBackend is an optional extension of Backend that forwards key-bound
+// AdminProof objects for per-laptop admin-<id>.<pensParentZone> DNS-01 records.
+type AdminTXTBackend interface {
+	SetAdminTXT(ctx context.Context, fqdn, value string, proof *acmeutil.AdminProof) error
+	DeleteAdminTXT(ctx context.Context, fqdn, value string, proof *acmeutil.AdminProof) error
+}
+
 // HomeCertStatus summarizes non-sensitive home.<zone> TLS certificate readiness
 // for /hogman/v1/network so clients and the /join page can explain capacity or
 // issuance waits instead of leaving users with a raw TLS handshake failure.
@@ -71,6 +80,7 @@ type ChallengeDNSClient struct {
 
 var _ Backend = (*ChallengeDNSClient)(nil)
 var _ PrecheckBackend = (*ChallengeDNSClient)(nil)
+var _ AdminTXTBackend = (*ChallengeDNSClient)(nil)
 
 // NewChallengeDNSClient builds a client from CHALLENGE_DNS_URL and token.
 func NewChallengeDNSClient(baseURL, token string) (*ChallengeDNSClient, error) {
@@ -187,9 +197,14 @@ func (c *ChallengeDNSClient) doJSON(ctx context.Context, method, path string, in
 }
 
 func (c *ChallengeDNSClient) CheckTXT(ctx context.Context, fqdn string) error {
+	return c.CheckAdminTXT(ctx, fqdn, nil)
+}
+
+func (c *ChallengeDNSClient) CheckAdminTXT(ctx context.Context, fqdn string, proof *acmeutil.AdminProof) error {
 	payload := struct {
-		FQDN string `json:"fqdn"`
-	}{FQDN: normalizeFQDN(fqdn)}
+		FQDN       string               `json:"fqdn"`
+		AdminProof *acmeutil.AdminProof `json:"admin_proof,omitempty"`
+	}{FQDN: normalizeFQDN(fqdn), AdminProof: proof}
 	err := c.doJSON(ctx, http.MethodPost, "/v1/check", payload, nil, http.StatusOK)
 	if err != nil {
 		// Older challenge-dns servers without POST /v1/check return 404/405:
@@ -204,18 +219,28 @@ func (c *ChallengeDNSClient) CheckTXT(ctx context.Context, fqdn string) error {
 }
 
 func (c *ChallengeDNSClient) SetTXT(ctx context.Context, fqdn, value string) error {
+	return c.SetAdminTXT(ctx, fqdn, value, nil)
+}
+
+func (c *ChallengeDNSClient) SetAdminTXT(ctx context.Context, fqdn, value string, proof *acmeutil.AdminProof) error {
 	payload := struct {
-		FQDN  string `json:"fqdn"`
-		Value string `json:"value"`
-	}{FQDN: normalizeFQDN(fqdn), Value: value}
+		FQDN       string               `json:"fqdn"`
+		Value      string               `json:"value"`
+		AdminProof *acmeutil.AdminProof `json:"admin_proof,omitempty"`
+	}{FQDN: normalizeFQDN(fqdn), Value: value, AdminProof: proof}
 	return c.doJSON(ctx, http.MethodPost, "/v1/txt", payload, nil, http.StatusCreated, http.StatusOK)
 }
 
 func (c *ChallengeDNSClient) DeleteTXT(ctx context.Context, fqdn, value string) error {
+	return c.DeleteAdminTXT(ctx, fqdn, value, nil)
+}
+
+func (c *ChallengeDNSClient) DeleteAdminTXT(ctx context.Context, fqdn, value string, proof *acmeutil.AdminProof) error {
 	payload := struct {
-		FQDN  string `json:"fqdn"`
-		Value string `json:"value"`
-	}{FQDN: normalizeFQDN(fqdn), Value: value}
+		FQDN       string               `json:"fqdn"`
+		Value      string               `json:"value"`
+		AdminProof *acmeutil.AdminProof `json:"admin_proof,omitempty"`
+	}{FQDN: normalizeFQDN(fqdn), Value: value, AdminProof: proof}
 	return c.doJSON(ctx, http.MethodDelete, "/v1/txt", payload, nil, http.StatusNoContent, http.StatusOK)
 }
 

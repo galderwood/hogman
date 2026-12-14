@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/galderwood/hogman/core/internal/acmeutil"
 	"github.com/galderwood/hogman/core/registrar/internal/acme"
 	"github.com/galderwood/hogman/core/registrar/internal/store"
 )
@@ -88,27 +89,77 @@ func (s *Service) serverOwnsACMEName(d *store.Device, rawName string) (string, e
 	return name, nil
 }
 
-// deviceOwnsACMENameLocked (s.mu held) enforces strict per-kind authorization
-// for ACME DNS-01 challenge writes and deletes:
-//   - "server": must actively own the claimed, non-reserved site name in SQLite.
-//   - "personal": must be an active personal device of an active member, and
-//     rawName must equal the exact "my.<handle>" hostname for that member.
-//   - any other kind: fail closed 403.
-func (s *Service) deviceOwnsACMENameLocked(d *store.Device, rawName string) (string, error) {
-	if d == nil {
-		return "", forbidden("server or personal devices only")
+// personalAdminACMEFQDN validates a key-bound per-laptop admin hostname
+// (<admin-label>.<pensParentZone> or bare <admin-label>) and verifies proof.
+func personalAdminACMEFQDN(penZone, action, rawName, value string, proof *acmeutil.AdminProof, now time.Time) (string, error) {
+	parentZone, ok := acmeutil.PensParentZone(penZone)
+	if !ok {
+		return "", forbidden("pen zone does not support per-laptop admin host certificates")
 	}
+	norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rawName)), ".")
+	label := norm
+	if strings.Contains(norm, ".") {
+		var cutOK bool
+		label, cutOK = strings.CutSuffix(norm, "."+parentZone)
+		if !cutOK {
+			return "", forbidden("admin host %q is outside %s", norm, parentZone)
+		}
+	}
+	if !acmeutil.ValidAdminLabel(label) {
+		return "", forbidden("invalid admin host label %q", label)
+	}
+	certFQDN := label + "." + parentZone
+	challengeFQDN := "_acme-challenge." + certFQDN
+	if err := acmeutil.VerifyAdminACMEProof(parentZone, action, challengeFQDN, value, proof, now); err != nil {
+		return "", forbidden("%s", err.Error())
+	}
+	return certFQDN, nil
+}
+
+// deviceACMECertFQDNLocked (s.mu held) enforces strict per-kind authorization
+// for ACME DNS-01 challenge writes and deletes, returning the canonical cert
+// FQDN (without the _acme-challenge. prefix) and whether AdminProof applies:
+//   - "server": must actively own the claimed, non-reserved site name in SQLite
+//     and must NOT supply an AdminProof.
+//   - "personal": must be an active personal device of an active member, and
+//     either (a) key-bound admin-<id>.<pensParentZone> with valid AdminProof,
+//     or (b) legacy exact my.<handle>.<zone> without AdminProof during rollout.
+//   - any other kind: fail closed 403.
+func (s *Service) deviceACMECertFQDNLocked(d *store.Device, action, rawName, value string, proof *acmeutil.AdminProof, now time.Time) (certFQDN string, isAdminHost bool, err error) {
+	if d == nil {
+		return "", false, forbidden("server or personal devices only")
+	}
+	normZone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s.cfg.Zone), "."))
 	switch d.Kind {
 	case "server":
-		return s.serverOwnsACMEName(d, rawName)
+		if proof != nil {
+			return "", false, forbidden("server devices cannot use admin_proof")
+		}
+		name, err := s.serverOwnsACMEName(d, rawName)
+		if err != nil {
+			return "", false, err
+		}
+		return name + "." + normZone, false, nil
 	case "personal":
 		m, err := s.verifyActiveACMEDeviceLocked(d)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
-		return personalACMEName(s.cfg.Zone, m, rawName)
+		normRaw := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rawName)), ".")
+		if proof != nil || strings.HasPrefix(normRaw, "admin-") {
+			certFQDN, err := personalAdminACMEFQDN(normZone, action, rawName, value, proof, now)
+			if err != nil {
+				return "", false, err
+			}
+			return certFQDN, true, nil
+		}
+		name, err := personalACMEName(normZone, m, rawName)
+		if err != nil {
+			return "", false, err
+		}
+		return name + "." + normZone, false, nil
 	default:
-		return "", forbidden("server or personal devices only")
+		return "", false, forbidden("server or personal devices only")
 	}
 }
 
@@ -152,8 +203,9 @@ func shouldRefundACMEQuota(err error) bool {
 }
 
 // ServerSetACMETXT writes an ACME DNS-01 challenge TXT record for a name authorized for d
-// (a claimed site name for a server device, or exact my.<handle> for a personal device).
-func (s *Service) ServerSetACMETXT(ctx context.Context, d *store.Device, rawName, value string) (string, error) {
+// (a claimed site name for a server device, or a key-bound admin-<id>.<pensParentZone>
+// host with valid AdminProof for a personal device).
+func (s *Service) ServerSetACMETXT(ctx context.Context, d *store.Device, rawName, value string, proof *acmeutil.AdminProof) (string, error) {
 	if s.acme == nil {
 		return "", unavailable("ACME challenge DNS is not configured")
 	}
@@ -161,19 +213,26 @@ func (s *Service) ServerSetACMETXT(ctx context.Context, d *store.Device, rawName
 		return "", bad("invalid ACME TXT value")
 	}
 	s.mu.Lock()
-	name, err := s.deviceOwnsACMENameLocked(d, rawName)
+	nowTS := s.clock()
+	certFQDN, isAdminHost, err := s.deviceACMECertFQDNLocked(d, "set", rawName, value, proof, nowTS)
 	if err != nil {
 		s.mu.Unlock()
 		return "", err
 	}
-	nowTS := s.clock()
+	var adminBackend acme.AdminTXTBackend
+	if isAdminHost {
+		var ok bool
+		adminBackend, ok = s.acme.(acme.AdminTXTBackend)
+		if !ok {
+			s.mu.Unlock()
+			return "", unavailable("ACME challenge DNS backend does not support admin host proofs")
+		}
+	}
 	ok, retry, release := s.memberTXTLim.Reserve(d.MemberID, s.cfg.MaxMemberACMETXTPerHour, nowTS)
 	if !ok {
 		s.mu.Unlock()
 		return "", rateLimited(retry, "too many ACME challenge writes for this member in the last hour")
 	}
-	normZone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s.cfg.Zone), "."))
-	certFQDN := name + "." + normZone
 	utcDay := nowTS.UTC().Format("2006-01-02")
 	pruneBefore := nowTS.UTC().AddDate(0, 0, -2).Format("2006-01-02")
 	dailyOK, dailyErr := s.st.ReserveMemberDailyCert(d.MemberID, utcDay, certFQDN, pruneBefore, s.cfg.MaxMemberCertsPerDay)
@@ -188,7 +247,12 @@ func (s *Service) ServerSetACMETXT(ctx context.Context, d *store.Device, rawName
 	}
 	fqdn := "_acme-challenge." + certFQDN
 	t0 := time.Now()
-	if err := s.acme.SetTXT(ctx, fqdn, value); err != nil {
+	if isAdminHost {
+		err = adminBackend.SetAdminTXT(ctx, fqdn, value, proof)
+	} else {
+		err = s.acme.SetTXT(ctx, fqdn, value)
+	}
+	if err != nil {
 		s.stats.ACME.Record(false, time.Since(t0))
 		if shouldRefundACMEQuota(err) {
 			release()
@@ -203,8 +267,9 @@ func (s *Service) ServerSetACMETXT(ctx context.Context, d *store.Device, rawName
 }
 
 // ServerDeleteACMETXT removes an ACME DNS-01 challenge TXT record for a name authorized for d
-// (a claimed site name for a server device, or exact my.<handle> for a personal device).
-func (s *Service) ServerDeleteACMETXT(ctx context.Context, d *store.Device, rawName, value string) error {
+// (a claimed site name for a server device, or a key-bound admin-<id>.<pensParentZone>
+// host with valid AdminProof for a personal device).
+func (s *Service) ServerDeleteACMETXT(ctx context.Context, d *store.Device, rawName, value string, proof *acmeutil.AdminProof) error {
 	if s.acme == nil {
 		return unavailable("ACME challenge DNS is not configured")
 	}
@@ -212,15 +277,23 @@ func (s *Service) ServerDeleteACMETXT(ctx context.Context, d *store.Device, rawN
 		return bad("invalid ACME TXT value")
 	}
 	s.mu.Lock()
-	name, err := s.deviceOwnsACMENameLocked(d, rawName)
+	nowTS := s.clock()
+	certFQDN, isAdminHost, err := s.deviceACMECertFQDNLocked(d, "delete", rawName, value, proof, nowTS)
 	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	normZone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s.cfg.Zone), "."))
-	fqdn := "_acme-challenge." + name + "." + normZone
+	fqdn := "_acme-challenge." + certFQDN
 	t0 := time.Now()
-	err = s.acme.DeleteTXT(ctx, fqdn, value)
+	if isAdminHost {
+		adminBackend, ok := s.acme.(acme.AdminTXTBackend)
+		if !ok {
+			return unavailable("ACME challenge DNS backend does not support admin host proofs")
+		}
+		err = adminBackend.DeleteAdminTXT(ctx, fqdn, value, proof)
+	} else {
+		err = s.acme.DeleteTXT(ctx, fqdn, value)
+	}
 	s.stats.ACME.Record(err == nil, time.Since(t0))
 	return err
 }

@@ -203,21 +203,21 @@ func TestServerACMEProxyConcurrentReserveRefundAndLiveAuth(t *testing.T) {
 	validVal := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 	backend.setErr = &acme.ChallengeError{Status: http.StatusBadRequest, Msg: "bad txt"}
 	for i := 0; i < 3; i++ {
-		if _, err := e.svc.ServerSetACMETXT(ctx, srvDev, "photos", validVal); err == nil {
+		if _, err := e.svc.ServerSetACMETXT(ctx, srvDev, "photos", validVal, nil); err == nil {
 			t.Fatal("expected upstream 4xx TXT error")
 		}
 	}
 	// Context cancellation / non-4xx error MUST NOT refund quota (upstream may have accepted the write).
 	backend.setErr = context.Canceled
-	if _, err := e.svc.ServerSetACMETXT(ctx, srvDev, "photos", validVal); err == nil {
+	if _, err := e.svc.ServerSetACMETXT(ctx, srvDev, "photos", validVal, nil); err == nil {
 		t.Fatal("expected canceled TXT error")
 	}
 	backend.setErr = nil
 	// With limit=2 and 1 slot consumed by canceled call, only 1 more attempt may succeed.
-	if _, err := e.svc.ServerSetACMETXT(ctx, srvDev, "photos", validVal); err != nil {
+	if _, err := e.svc.ServerSetACMETXT(ctx, srvDev, "photos", validVal, nil); err != nil {
 		t.Fatalf("TXT attempt after 1 canceled call failed: %v", err)
 	}
-	if _, err := e.svc.ServerSetACMETXT(ctx, srvDev, "photos", validVal); err == nil {
+	if _, err := e.svc.ServerSetACMETXT(ctx, srvDev, "photos", validVal, nil); err == nil {
 		t.Fatal("expected canceled TXT error to retain consumed quota and block 2nd subsequent write")
 	}
 
@@ -228,7 +228,7 @@ func TestServerACMEProxyConcurrentReserveRefundAndLiveAuth(t *testing.T) {
 	if _, err := e.svc.ServerMintACMEEAB(ctx, srvDev); err == nil {
 		t.Fatal("expected removed server device to be rejected by ServerMintACMEEAB")
 	}
-	if _, err := e.svc.ServerSetACMETXT(ctx, srvDev, "photos", validVal); err == nil {
+	if _, err := e.svc.ServerSetACMETXT(ctx, srvDev, "photos", validVal, nil); err == nil {
 		t.Fatal("expected removed server device to be rejected by ServerSetACMETXT")
 	}
 }

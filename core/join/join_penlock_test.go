@@ -529,16 +529,16 @@ func TestPrintPersonalPendingApprovalSummary(t *testing.T) {
 	sas := "269-100 (acorn agate alder amber)"
 	browsers := "configured automatically"
 
-	t.Run("plain_output_with_handle_dashboard_url", func(t *testing.T) {
+	t.Run("plain_output_with_dashboard_guidance", func(t *testing.T) {
 		var out bytes.Buffer
 		u := &ui.UI{Out: &out, Err: &bytes.Buffer{}, OutIsTerminalFn: func() bool { return false }}
-		printPersonalPendingApprovalSummary(u, zone, "alice", "https://my.alice."+zone+"/", sas, browsers)
+		printPersonalPendingApprovalSummary(u, zone, sas, browsers)
 		got := out.String()
 		for _, want := range []string{
 			"✓ Connected this device to " + zone + " (waiting for approval)",
 			"Verification code:  " + sas,
 			"Next: Approve this device in your Hogman dashboard on your main device (verify the code matches):",
-			"  https://my.alice." + zone + "/",
+			"  Open Dashboard from the Hogman browser extension, or visit https://home." + zone + "/",
 			"  Browsers: " + browsers,
 		} {
 			if !strings.Contains(got, want) {
@@ -548,18 +548,21 @@ func TestPrintPersonalPendingApprovalSummary(t *testing.T) {
 		if strings.Contains(got, "You're in") {
 			t.Errorf("locked-out summary must not claim 'You're in':\n%s", got)
 		}
+		if strings.Contains(got, "https://my.") {
+			t.Errorf("locked-out summary must not reference removed my.<handle> URL:\n%s", got)
+		}
 	})
 
-	t.Run("tty_highlights_sas_and_falls_back_when_handle_empty", func(t *testing.T) {
+	t.Run("tty_highlights_sas_and_handles_empty_zone", func(t *testing.T) {
 		var out bytes.Buffer
 		u := &ui.UI{Out: &out, Err: &bytes.Buffer{}, OutIsTerminalFn: func() bool { return true }}
-		printPersonalPendingApprovalSummary(u, zone, "", "", sas, "")
+		printPersonalPendingApprovalSummary(u, zone, sas, "")
 		got := out.String()
 		if !strings.Contains(got, "Verification code:  \x1b[1;33m269-100\x1b[0m (acorn agate alder amber)") {
 			t.Errorf("expected ANSI-highlighted SAS on TTY:\n%q", got)
 		}
-		if !strings.Contains(got, "https://my.<your-name>."+zone+"/") {
-			t.Errorf("expected fallback dashboard placeholder URL:\n%s", got)
+		if !strings.Contains(got, "Open Dashboard from the Hogman browser extension, or visit https://home."+zone+"/") {
+			t.Errorf("expected single-admin dashboard guidance:\n%s", got)
 		}
 	})
 }

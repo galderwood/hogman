@@ -32,6 +32,7 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
 
   let cachedSnapshot = null;
   let cachedRoutes = {};
+  let cachedAdminRoute = null;
   let prefsLoaded = false;
   let lastFetchAt = 0;
   let lastFailedFetchAt = 0;
@@ -112,7 +113,10 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
 
   const rebuildRoutesFromCache = createSerializedRunner(rebuildRoutesFromCacheOnce, () => {
     cachedRoutes = {};
+    cachedAdminRoute = null;
     prefsLoaded = false;
+    state.adminHost = "";
+    state.adminPort = 0;
     state.entries = [];
     updateBadge();
     notifyPopup();
@@ -134,6 +138,9 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     state.incognitoAllowed = incognitoAllowed;
     if (!cachedSnapshot) {
       cachedRoutes = {};
+      cachedAdminRoute = null;
+      state.adminHost = "";
+      state.adminPort = 0;
       state.entries = [];
       prefsLoaded = true;
       updateBadge();
@@ -143,6 +150,12 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     const snap = sanitizeNativeSnapshot(cachedSnapshot);
     const { routes, entries } = computeEffectiveRoutes(snap.pens, prefs);
     cachedRoutes = prefs.paused ? {} : routes;
+    state.adminHost = snap.adminHost;
+    state.adminPort = snap.adminPort;
+    cachedAdminRoute =
+      !prefs.paused && snap.adminHost && snap.adminPort > 0
+        ? { host: snap.adminHost, port: snap.adminPort }
+        : null;
     state.entries = entries;
     prefsLoaded = true;
     updateBadge();
@@ -173,17 +186,23 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
         } else {
           cachedSnapshot = null;
           cachedRoutes = {};
+          cachedAdminRoute = null;
           lastFetchAt = 0;
           lastFailedFetchAt = nowFn();
           state.connected = false;
+          state.adminHost = "";
+          state.adminPort = 0;
           state.nativeError = (resp && resp.error) || "unexpected native host response";
         }
       } catch (err) {
         cachedSnapshot = null;
         cachedRoutes = {};
+        cachedAdminRoute = null;
         lastFetchAt = 0;
         lastFailedFetchAt = nowFn();
         state.connected = false;
+        state.adminHost = "";
+        state.adminPort = 0;
         state.nativeError = formatErrorMessage(err);
       } finally {
         try {
@@ -217,7 +236,7 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
         await refreshSnapshot(false);
       }
       if (state.paused) return FAIL_CLOSED_FIREFOX;
-      let resolved = resolveFirefoxProxy(host, cachedRoutes);
+      let resolved = resolveFirefoxProxy(host, cachedRoutes, cachedAdminRoute);
       // Only force-refresh for a genuinely unknown pen zone when connected (never
       // bypass nativeErrorBackoffMs when !cachedSnapshot, and never respawn the
       // native host for a pen already known disabled/squatted/down).
@@ -230,7 +249,7 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
         lastUnknownRefreshAt = nowFn();
         await refreshSnapshot(true);
         if (state.paused) return FAIL_CLOSED_FIREFOX;
-        resolved = resolveFirefoxProxy(host, cachedRoutes);
+        resolved = resolveFirefoxProxy(host, cachedRoutes, cachedAdminRoute);
       }
       return resolved || FAIL_CLOSED_FIREFOX;
     } catch (_) {

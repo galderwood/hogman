@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/galderwood/hogman/core/join/internal/penapi"
+	"github.com/galderwood/hogman/core/join/internal/state"
 )
 
 // ctLogEntry matches the fields returned by crt.sh's ?output=json endpoint.
@@ -41,6 +42,10 @@ func ctCheckRedirect(req *http.Request, via []*http.Request) error {
 }
 
 func (r *Runner) queryCTLog(ctx context.Context, zone string) ([]ctLogEntry, error) {
+	return r.queryCTLogQuery(ctx, "%."+zone)
+}
+
+func (r *Runner) queryCTLogQuery(ctx context.Context, query string) ([]ctLogEntry, error) {
 	base := strings.TrimSpace(r.ctBaseURL)
 	if base == "" {
 		base = defaultCTBaseURL
@@ -50,7 +55,7 @@ func (r *Runner) queryCTLog(ctx context.Context, zone string) ([]ctLogEntry, err
 		return nil, fmt.Errorf("invalid CT log URL %q (must use https://)", base)
 	}
 	q := u.Query()
-	q.Set("q", "%."+zone)
+	q.Set("q", query)
 	q.Set("output", "json")
 	u.RawQuery = q.Encode()
 
@@ -131,6 +136,7 @@ func evaluateCTAudit(zone, source string, now time.Time, knownNames []string, lo
 	}
 
 	suffix := "." + zone
+	parentZone, hasParent := state.PensParentZone(zone)
 	agg := make(map[ctAggKey]*ctAggState)
 
 	// For each local share, compute the earliest not_before covered by
@@ -186,7 +192,9 @@ func evaluateCTAudit(zone, source string, now time.Time, knownNames []string, lo
 			if dnsName == "" || seenInEntry[dnsName] {
 				continue
 			}
-			if dnsName != zone && !strings.HasSuffix(dnsName, suffix) {
+			inZone := dnsName == zone || strings.HasSuffix(dnsName, suffix)
+			inAdmin := hasParent && isAdminDashboardFQDN(dnsName, parentZone) && (knownSet[dnsName] || localInfo[dnsName] != nil)
+			if !inZone && !inAdmin {
 				continue
 			}
 			seenInEntry[dnsName] = true

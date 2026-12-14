@@ -15,6 +15,8 @@ export function createInitialState(browser) {
     osProxyConflict: false,
     osProxyKind: "",
     allowOSProxyOverride: false,
+    adminHost: "",
+    adminPort: 0,
     entries: [],
     incognitoAllowed: browser === "chrome",
     missingHostPermission: false,

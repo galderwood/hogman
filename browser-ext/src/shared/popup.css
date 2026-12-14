@@ -63,6 +63,38 @@ input[type="checkbox"]:disabled {
   border-color: #fcd34d;
 }
 .banner p { margin: 0 0 6px; }
+.dashboard-bar {
+  margin-bottom: 10px;
+}
+.dashboard-btn {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  text-align: center;
+  text-decoration: none;
+  font-weight: 600;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid #15803d;
+  background: #15803d;
+  color: #fff;
+  cursor: pointer;
+}
+.dashboard-btn:hover:not(.is-disabled) {
+  background: #166534;
+  border-color: #166534;
+}
+.dashboard-btn:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+.dashboard-btn.is-disabled {
+  background: #f4f4f5;
+  border-color: #d4d4d8;
+  color: #71717a;
+  cursor: not-allowed;
+  pointer-events: none;
+}
 .row-hdr {
   display: flex;
   align-items: center;
@@ -138,4 +170,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
   .pen-link:hover, .pen-link:focus-visible { color: #86efac; }
   .pill.offline, .pill.down, .pill.disabled { background: #27272a; color: #a1a1aa; }
   .pill.squatted, .pill.deleted { background: #7f1d1d; color: #fecaca; }
+  .dashboard-btn { background: #16a34a; border-color: #16a34a; color: #fff; }
+  .dashboard-btn:hover:not(.is-disabled) { background: #15803d; border-color: #15803d; }
+  .dashboard-btn.is-disabled { background: #27272a; border-color: #3f3f46; color: #71717a; }
 }

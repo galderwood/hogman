@@ -43,6 +43,10 @@ func TestPACChecksPeerPensInParallel(t *testing.T) {
 
 	a := New(selfCfg, nil)
 	a.ConfigBase = cfgBase
+	id, err := state.LoadOrCreateAdminIdentity(cfgBase)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var calls atomic.Int32
 	a.PeerPenDeleted = func(_ string, cfg *state.AgentConfig) bool {
 		calls.Add(1)
@@ -63,6 +67,10 @@ func TestPACChecksPeerPensInParallel(t *testing.T) {
 	}
 	if strings.Contains(pac, "peer2.pens.example.com") {
 		t.Fatalf("deleted peer2 should be omitted from PAC:\n%s", pac)
+	}
+	wantAdmin := `if (host === "` + id.Label + `.pens.example.com") return "PROXY ` + selfCfg.ProxyAddr + `";`
+	if !strings.Contains(pac, wantAdmin) {
+		t.Fatalf("expected admin route %q in PAC:\n%s", wantAdmin, pac)
 	}
 	for _, want := range []string{"self.pens.example.com", "peer1.pens.example.com", "peer3.pens.example.com", "peer4.pens.example.com"} {
 		if !strings.Contains(pac, want) {

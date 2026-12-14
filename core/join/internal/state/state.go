@@ -10,7 +10,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -39,28 +38,6 @@ type AgentConfig struct {
 	// self-signed certificate (the --control-ca option). The agent then trusts
 	// exactly this certificate for its connection to the control host.
 	ControlCA string `json:"control_ca,omitempty"`
-	// DashboardHandle caches the member's lowercase handle for this pen so the
-	// local HTTPS dashboard URL (https://my.<handle>.<zone>/) is immediately
-	// available across restarts.
-	DashboardHandle string `json:"dashboard_handle,omitempty"`
-}
-
-var (
-	dashboardHandleRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-	reservedNSLabelRE = regexp.MustCompile(`^ns[0-9]*$`)
-)
-
-// ValidDashboardHandle reports whether handle is a strict lowercase RFC 1123
-// DNS label suitable for my.<handle>.<zone>, rejecting reserved network labels.
-func ValidDashboardHandle(handle string) bool {
-	if !dashboardHandleRE.MatchString(handle) {
-		return false
-	}
-	switch handle {
-	case "my", "home", "nodes", "api", "www", "gate", "control", "derp":
-		return false
-	}
-	return !reservedNSLabelRE.MatchString(handle)
 }
 
 var (
@@ -128,19 +105,6 @@ func (c *AgentConfig) ProxyURL() string { return "http://" + c.ProxyAddr }
 func (c *AgentConfig) PACURL() string   { return "http://" + c.ProxyAddr + "/proxy.pac" }
 func (c *AgentConfig) OpenURL() string  { return "http://" + c.ProxyAddr + "/open" }
 func (c *AgentConfig) PAC() string      { return RenderPAC([]*AgentConfig{c}) }
-
-// DashboardURL returns the local HTTPS dashboard URL (https://my.<handle>.<zone>/)
-// when DashboardHandle is a valid lowercase DNS label and Zone is non-empty.
-func (c *AgentConfig) DashboardURL() string {
-	if c == nil || !ValidDashboardHandle(c.DashboardHandle) {
-		return ""
-	}
-	zone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(c.Zone)), ".")
-	if zone == "" || !ValidPACZone(zone) {
-		return ""
-	}
-	return "https://my." + c.DashboardHandle + "." + zone + "/"
-}
 
 func (c *AgentConfig) InZone(host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
@@ -331,7 +295,7 @@ func ScanInstalledPens(configBase string) PenScanResult {
 			continue
 		}
 		name := ent.Name()
-		if name == "bin" || name == "shares" || strings.HasPrefix(name, ".") {
+		if name == "bin" || name == "shares" || name == AdminIdentityDirName || name == AdminCertsDirName || strings.HasPrefix(name, ".") {
 			continue
 		}
 		dir := filepath.Join(configBase, name)

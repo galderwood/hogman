@@ -3,11 +3,14 @@ import test from "node:test";
 import vm from "node:vm";
 
 import {
+  ADMIN_HOST_RE,
   FAIL_CLOSED_FIREFOX,
   FAIL_CLOSED_PROXY,
   buildPACScript,
   computeEffectiveRoutes,
+  isHostedZone,
   isKnownPenHost,
+  isValidAdminHost,
   isValidHogmanPort,
   resolveFirefoxProxy,
   sanitizeNativeSnapshot,
@@ -207,4 +210,88 @@ test("deleted pens always fail closed with port 0, up false, and routeStatus del
   const pac = buildPACScript(routes);
   assert.ok(!pac.includes("127.0.0.1:18123"));
   assert.ok(pac.includes("127.0.0.1:18125"));
+});
+
+test("admin host validation, snapshot sanitization, and fail-closed PAC/Firefox routing", () => {
+  const validAdmin = "admin-k7m3x5p2q4w6.pens.hogman.network";
+  const otherAdmin = "admin-a2b3c4d5e6f7.pens.hogman.network";
+
+  assert.equal(ADMIN_HOST_RE.test(validAdmin), true);
+  assert.equal(isValidAdminHost(validAdmin), true);
+  assert.equal(isHostedZone(validAdmin), false, "admin-* hosts must not be accepted as pen zones");
+
+  for (const bad of [
+    "",
+    "admin-k7m3x9p2q4w8.pens.hogman.network", // 8/9 outside RFC 4648 base32 [a-z2-7]
+    "admin-0123456789ab.pens.hogman.network", // 0/1 outside base32
+    "admin-k7m3x5p2q4w.pens.hogman.network", // 11 chars
+    "admin-k7m3x5p2q4w6a.pens.hogman.network", // 13 chars
+    "sub.admin-k7m3x5p2q4w6.pens.hogman.network",
+    "admin-k7m3x5p2q4w6.other.example.com",
+    "ADMIN-k7m3x5p2q4w6.pens.hogman.network",
+  ]) {
+    assert.equal(isValidAdminHost(bad), false, `expected rejection for ${bad}`);
+  }
+
+  // Valid admin_host + valid admin_port in snapshot; admin-* in pens[] must be ignored.
+  const snapValid = sanitizeNativeSnapshot({
+    ok: true,
+    version: "1",
+    admin_host: "ADMIN-K7M3X5P2Q4W6.PENS.HOGMAN.NETWORK.",
+    admin_port: 19234,
+    pens: [
+      { zone: validAdmin, port: 19234, up: true },
+      { zone: "farm2.pens.hogman.network", port: 19234, up: true },
+    ],
+  });
+  assert.equal(snapValid.adminHost, validAdmin);
+  assert.equal(snapValid.adminPort, 19234);
+  assert.deepEqual(snapValid.pens.map((p) => p.zone), ["farm2.pens.hogman.network"]);
+
+  // Out-of-range admin_port clears port to 0 while keeping valid adminHost.
+  const snapBadPort = sanitizeNativeSnapshot({
+    ok: true,
+    admin_host: validAdmin,
+    admin_port: 8080,
+    pens: [],
+  });
+  assert.equal(snapBadPort.adminHost, validAdmin);
+  assert.equal(snapBadPort.adminPort, 0);
+
+  // Invalid admin_host clears both adminHost and adminPort.
+  const snapBadHost = sanitizeNativeSnapshot({
+    ok: true,
+    admin_host: "evil.pens.hogman.network",
+    admin_port: 19234,
+    pens: [],
+  });
+  assert.equal(snapBadHost.adminHost, "");
+  assert.equal(snapBadHost.adminPort, 0);
+
+  // Chrome PAC with valid adminRoute routes exact host (case-insensitive / trailing dot)
+  // and fails closed on subdomains, other admin-* hosts, and when paused (null adminRoute).
+  const routes = { "farm2.pens.hogman.network": "PROXY 127.0.0.1:25148" };
+  const findActive = evalPAC(buildPACScript(routes, { host: validAdmin, port: 19234 }));
+  assert.equal(findActive(`https://${validAdmin}/`, validAdmin), "PROXY 127.0.0.1:19234");
+  assert.equal(findActive(`https://${validAdmin}/`, `${validAdmin.toUpperCase()}.`), "PROXY 127.0.0.1:19234");
+  assert.equal(findActive(`https://sub.${validAdmin}/`, `sub.${validAdmin}`), FAIL_CLOSED_PROXY);
+  assert.equal(findActive(`https://${otherAdmin}/`, otherAdmin), FAIL_CLOSED_PROXY);
+  assert.equal(findActive("https://example.com/", "example.com"), "DIRECT");
+
+  const findPaused = evalPAC(buildPACScript({}, null));
+  assert.equal(findPaused(`https://${validAdmin}/`, validAdmin), FAIL_CLOSED_PROXY);
+
+  // Invalid adminRoute passed directly to buildPACScript is safely ignored (fail closed).
+  const findInjected = evalPAC(buildPACScript({}, { host: 'evil";return "DIRECT', port: 19234 }));
+  assert.equal(findInjected(`https://${validAdmin}/`, validAdmin), FAIL_CLOSED_PROXY);
+  assert.equal(findInjected("https://example.com/", "example.com"), "DIRECT");
+
+  // Firefox resolver mirrors exact-host match + fail-closed behavior.
+  const ffAdmin = { host: validAdmin, port: 19234 };
+  assert.deepEqual(resolveFirefoxProxy(validAdmin, routes, ffAdmin), { type: "http", host: "127.0.0.1", port: 19234 });
+  assert.deepEqual(resolveFirefoxProxy(`${validAdmin.toUpperCase()}.`, routes, ffAdmin), { type: "http", host: "127.0.0.1", port: 19234 });
+  assert.deepEqual(resolveFirefoxProxy(`sub.${validAdmin}`, routes, ffAdmin), FAIL_CLOSED_FIREFOX);
+  assert.deepEqual(resolveFirefoxProxy(otherAdmin, routes, ffAdmin), FAIL_CLOSED_FIREFOX);
+  assert.deepEqual(resolveFirefoxProxy(validAdmin, {}, null), FAIL_CLOSED_FIREFOX);
+  assert.equal(resolveFirefoxProxy("example.com", routes, ffAdmin), undefined);
 });

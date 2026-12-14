@@ -1037,6 +1037,8 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		".workspace-layout",
 		".sidebar-nav",
 		".nav-badge",
+		".nav-divider",
+		".detail-pens-row",
 		".sas-addr-line",
 		".row-hint",
 		".share-progress",
@@ -1071,16 +1073,20 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 	// plain-English explainers, and preserved server-detail modals.
 	for _, wantHTML := range []string{
 		`id="sidebar-nav"`,
+		`id="nav-my-servers"`,
+		`data-view="my-servers"`,
 		`data-view="home"`,
 		`data-view="servers"`,
 		`data-view="devices"`,
 		`data-view="members"`,
 		`data-view="activity"`,
 		`data-view="settings"`,
+		`id="badge-my-servers"`,
 		`id="badge-servers"`,
 		`id="badge-devices"`,
 		`id="nav-members"`,
 		`id="nav-activity"`,
+		`id="view-my-servers"`,
 		`id="view-home"`,
 		`id="view-servers"`,
 		`id="view-devices"`,
@@ -1100,9 +1106,12 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		`id="invite-cmd-value"`,
 		`id="pen-delete-section"`,
 		`id="machine-rename-btn"`,
+		`id="machine-detail-pens"`,
 		`id="folder-modal"`,
+		`id="share-folder-pen"`,
 		`id="folder-share-status"`,
 		`id="port-modal"`,
+		`id="share-port-pen"`,
 		`id="port-share-status"`,
 		`id="danger-confirm-modal"`,
 		`id="danger-confirm-status"`,
@@ -1164,7 +1173,15 @@ func TestEmbeddedWebUISafetyInvariants(t *testing.T) {
 		"Open shared directory",
 		"isSafeHttpsURL",
 		"const sharesOnly = Boolean(raw.shares_only || !consoleFQDN);",
-		`"Shares only"`,
+		`"Managed via "`,
+		`"Run by "`,
+		`"/api/servers"`,
+		`"/api/servers/overview"`,
+		`"/api/servers/folders"`,
+		`"/api/servers/share"`,
+		`"/api/servers/stop-share"`,
+		"PUBKEY_HEX64_RE",
+		"findLinkedManagedServer",
 		`penAPI("/remove-device")`,
 		"SHARE_PROGRESS_MSG",
 		"setFolderModalBusy",
@@ -2272,6 +2289,499 @@ func TestRejectNodeRouteGuardsAndValidation(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != tc.status || er.OK || er.Error != tc.wantMsg {
 			t.Fatalf("reject-node error %d: got status=%d body=%+v, want %q", tc.status, resp.StatusCode, er, tc.wantMsg)
+		}
+	}
+}
+
+func TestMultiPenServersCorrelationAndAntiSpoofing(t *testing.T) {
+	cfgBase := t.TempDir()
+	alphaZone := "alpha.pens.example.test"
+	betaZone := "beta.pens.example.test"
+	gammaZone := "gamma.pens.example.test"
+	writeTestPenConfig(t, cfgBase, alphaZone, "127.0.0.1:21501")
+	writeTestPenConfig(t, cfgBase, betaZone, "127.0.0.1:21502")
+	writeTestPenConfig(t, cfgBase, gammaZone, "127.0.0.1:21503")
+
+	alphaPubHex := strings.Repeat("11", 32)
+	betaPubHex := strings.Repeat("22", 32)
+	spoofPubHex := strings.Repeat("33", 32)
+	gammaPubHex := strings.Repeat("44", 32)
+	otherConsolePubHex := strings.Repeat("55", 32)
+	offlinePubHex := strings.Repeat("66", 32)
+	consoleFQDN := "c123456789ab." + alphaZone
+	otherConsoleFQDN := "c99999999999." + alphaZone
+	offlineConsoleFQDN := "c77777777777." + alphaZone
+
+	srv, err := NewServer(ServerOptions{
+		ConfigBase: cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			switch {
+			case cfg.Zone == alphaZone && path == "/pen-lock/dashboard/overview":
+				return json.Unmarshal([]byte(fmt.Sprintf(`{
+					"pen":{"zone":%q,"short_name":"alpha","pen_lock_enabled":true},
+					"me":{"handle":"alice","member_uid":"uid-alice","is_owner":true,"can_sign_penlock":true,"can_sign_sites":true,"billing_state":"active"},
+					"machines":[
+						{"console_fqdn":%q,"short_name":"c123456789ab","display_name":"Studio Mac","device_name":"studio-mac","node_pubkey_hex":%q,"member":"alice","approved":true,"online":true,"can_manage":true},
+						{"console_fqdn":%q,"short_name":"c99999999999","display_name":"Bob Box","device_name":"bob-box","node_pubkey_hex":%q,"member":"bob","approved":true,"online":true,"can_manage":false},
+						{"console_fqdn":%q,"short_name":"c77777777777","display_name":"Sleepy Box","device_name":"sleepy-box","node_pubkey_hex":%q,"member":"alice","approved":true,"online":false,"can_manage":true}
+					]
+				}`, alphaZone, consoleFQDN, alphaPubHex, otherConsoleFQDN, otherConsolePubHex, offlineConsoleFQDN, offlinePubHex)), out)
+
+			case cfg.Zone == betaZone && path == "/pen-lock/dashboard/overview":
+				return json.Unmarshal([]byte(fmt.Sprintf(`{
+					"pen":{"zone":%q,"short_name":"beta","pen_lock_enabled":true},
+					"me":{"handle":"alice","member_uid":"uid-alice","is_owner":true,"can_sign_penlock":true,"can_sign_sites":true,"billing_state":"active"},
+					"machines":[
+						{"console_fqdn":"","display_name":"Studio Mac","device_name":"studio-mac","node_pubkey_hex":%q,"member":"alice","approved":true,"shares_only":true,"online":true,"can_manage":true},
+						{"console_fqdn":"","display_name":"Studio Mac","device_name":"studio-mac","node_pubkey_hex":%q,"member":"bob","approved":true,"shares_only":true,"online":true,"can_manage":false}
+					]
+				}`, betaZone, betaPubHex, spoofPubHex)), out)
+
+			case cfg.Zone == gammaZone && path == "/pen-lock/dashboard/overview":
+				// Non-signer on gamma: server IS verified, but caller CANNOT sign Pen Lock sites!
+				return json.Unmarshal([]byte(fmt.Sprintf(`{
+					"pen":{"zone":%q,"short_name":"gamma","pen_lock_enabled":true},
+					"me":{"handle":"alice","member_uid":"uid-alice","is_owner":false,"can_sign_penlock":false,"can_sign_sites":false,"billing_state":"active"},
+					"machines":[
+						{"console_fqdn":"","display_name":"Studio Mac","device_name":"studio-mac","node_pubkey_hex":%q,"member":"alice","approved":true,"shares_only":true,"online":true,"can_manage":true}
+					]
+				}`, gammaZone, gammaPubHex)), out)
+
+			case cfg.Zone == alphaZone && path == "/pen-lock/dashboard/machine/overview":
+				rawIn, _ := json.Marshal(in)
+				var req machineOverviewRequest
+				_ = json.Unmarshal(rawIn, &req)
+				switch req.ConsoleFQDN {
+				case consoleFQDN:
+					return json.Unmarshal([]byte(fmt.Sprintf(`{
+						"mode":"remote",
+						"hostname":"studio-mac",
+						"platform":"darwin/arm64",
+						"primary_pen":%q,
+						"console_fqdn":%q,
+						"shares":[
+							{"fqdn":"docs.%s","zone":%q},
+							{"fqdn":"media.%s","zone":%q}
+						],
+						"pens":[
+							{"zone":%q,"short_name":"alpha","primary":true,"pen_locked":true,"node_pubkey_hex":%q,"share_count":1},
+							{"zone":%q,"short_name":"beta","primary":false,"pen_locked":true,"node_pubkey_hex":%q,"share_count":1},
+							{"zone":%q,"short_name":"gamma","primary":false,"pen_locked":true,"node_pubkey_hex":%q,"share_count":0},
+							{"zone":"unjoined.pens.example.test","short_name":"unjoined","primary":false,"pen_locked":true,"node_pubkey_hex":"%s","share_count":0}
+						]
+					}`, alphaZone, consoleFQDN, alphaZone, alphaZone, betaZone, betaZone,
+						alphaZone, alphaPubHex, betaZone, betaPubHex, gammaZone, gammaPubHex, strings.Repeat("99", 32))), out)
+				case otherConsoleFQDN:
+					return &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "forbidden: not owner of console"}
+				case offlineConsoleFQDN:
+					return &agent.PenLockRPCError{Status: http.StatusBadGateway, Msg: "could not reach machine"}
+				}
+			}
+			return &agent.PenLockRPCError{Status: http.StatusNotFound, Msg: "not found"}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	bearer, csrf := authenticateTestServer(t, srv)
+
+	// 1. GET /api/servers correlates strictly by (zone, node_pubkey_hex).
+	resp := doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodGet, "/api/servers", nil)
+	assertStrictSecurityHeaders(t, resp, "GET /api/servers")
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("GET /api/servers status = %d, body = %s", resp.StatusCode, string(raw))
+	}
+	var out ServersResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode /api/servers: %v", err)
+	}
+	resp.Body.Close()
+
+	// Expect 2 servers: Sleepy Box (offline owned) and Studio Mac (online), sorted alphabetically; Bob Box (403) excluded!
+	if len(out.Servers) != 2 {
+		t.Fatalf("len(servers) = %d (%+v), want 2", len(out.Servers), out.Servers)
+	}
+	if out.Servers[0].Label != "Sleepy Box" || out.Servers[0].Online {
+		t.Fatalf("servers[0] = %+v, want offline Sleepy Box", out.Servers[0])
+	}
+	studio := out.Servers[1]
+	wantID := alphaZone + "|" + consoleFQDN
+	if studio.ID != wantID || !studio.Online || studio.TotalShares != 2 || len(studio.Pens) != 4 {
+		t.Fatalf("studio server = %+v, want id=%s online=true total_shares=2 4 pens", studio, wantID)
+	}
+	penByZone := make(map[string]ServerPenSummary)
+	for _, p := range studio.Pens {
+		penByZone[p.Zone] = p
+	}
+	if !penByZone[alphaZone].VerifiedInPen || !penByZone[alphaZone].CanShare || !penByZone[alphaZone].Primary {
+		t.Fatalf("alpha pen summary = %+v, want primary+verified+can_share", penByZone[alphaZone])
+	}
+	if !penByZone[betaZone].VerifiedInPen || !penByZone[betaZone].CanShare || penByZone[betaZone].Primary {
+		t.Fatalf("beta pen summary = %+v, want verified+can_share", penByZone[betaZone])
+	}
+	if !penByZone[gammaZone].VerifiedInPen || penByZone[gammaZone].CanShare {
+		t.Fatalf("gamma pen summary = %+v, want verified=true can_share=false (non-signer)", penByZone[gammaZone])
+	}
+	if penByZone["unjoined.pens.example.test"].VerifiedInPen || penByZone["unjoined.pens.example.test"].CanShare {
+		t.Fatalf("unjoined pen summary = %+v, want verified=false can_share=false", penByZone["unjoined.pens.example.test"])
+	}
+
+	// Cryptographic shares_only_links MUST include betaPubHex & gammaPubHex, and NEVER spoofPubHex (same display name!).
+	if got := out.SharesOnlyLinks[betaZone+"|"+betaPubHex]; got != wantID {
+		t.Fatalf("shares_only_links[beta|betaPubHex] = %q, want %q", got, wantID)
+	}
+	if got := out.SharesOnlyLinks[gammaZone+"|"+gammaPubHex]; got != wantID {
+		t.Fatalf("shares_only_links[gamma|gammaPubHex] = %q, want %q", got, wantID)
+	}
+	if _, spoofed := out.SharesOnlyLinks[betaZone+"|"+spoofPubHex]; spoofed {
+		t.Fatalf("same-display-name spoofed server MUST NOT appear in shares_only_links: %+v", out.SharesOnlyLinks)
+	}
+	if _, unjoined := out.SharesOnlyLinks["unjoined.pens.example.test|"+strings.Repeat("99", 32)]; unjoined {
+		t.Fatalf("unjoined pen MUST NOT appear in shares_only_links: %+v", out.SharesOnlyLinks)
+	}
+
+	// 2. POST /api/servers/overview enriches pens[] with verified_in_pen & can_share.
+	ovResp := doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/overview", serverOverviewRequest{
+		PrimaryZone: alphaZone,
+		ConsoleFQDN: consoleFQDN,
+	})
+	assertStrictSecurityHeaders(t, ovResp, "POST /api/servers/overview")
+	var ovOut struct {
+		PrimaryZone string             `json:"primary_zone"`
+		Hostname    string             `json:"hostname"`
+		Pens        []ServerPenSummary `json:"pens"`
+	}
+	if err := json.NewDecoder(ovResp.Body).Decode(&ovOut); err != nil {
+		ovResp.Body.Close()
+		t.Fatalf("decode /api/servers/overview: %v", err)
+	}
+	ovResp.Body.Close()
+	if ovResp.StatusCode != http.StatusOK || ovOut.PrimaryZone != alphaZone || ovOut.Hostname != "studio-mac" || len(ovOut.Pens) != 4 {
+		t.Fatalf("/api/servers/overview: status=%d body=%+v", ovResp.StatusCode, ovOut)
+	}
+	ovPenMap := make(map[string]ServerPenSummary)
+	for _, p := range ovOut.Pens {
+		ovPenMap[p.Zone] = p
+	}
+	if !ovPenMap[betaZone].VerifiedInPen || !ovPenMap[betaZone].CanShare || !ovPenMap[gammaZone].VerifiedInPen || ovPenMap[gammaZone].CanShare || ovPenMap["unjoined.pens.example.test"].VerifiedInPen {
+		t.Fatalf("enriched overview pens = %+v", ovPenMap)
+	}
+}
+
+func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
+	cfgBase := t.TempDir()
+	alphaZone := "alpha.pens.example.test"
+	betaZone := "beta.pens.example.test"
+	writeTestPenConfig(t, cfgBase, alphaZone, "127.0.0.1:21511")
+	writeTestPenConfig(t, cfgBase, betaZone, "127.0.0.1:21512")
+
+	betaPubHex := strings.Repeat("22", 32)
+	consoleFQDN := "c123456789ab." + alphaZone
+
+	var (
+		mu              sync.Mutex
+		calls           []recordedRPCCall
+		preflightErr    error
+		relayShareErr   error
+		attestErr       error
+		verifyStopErr   error
+		relayStopErr    error
+		unshareErr      error
+		relayPendingPub = betaPubHex
+	)
+	resetCalls := func() {
+		mu.Lock()
+		calls = nil
+		preflightErr = nil
+		relayShareErr = nil
+		attestErr = nil
+		verifyStopErr = nil
+		relayStopErr = nil
+		unshareErr = nil
+		relayPendingPub = betaPubHex
+		mu.Unlock()
+	}
+
+	srv, err := NewServer(ServerOptions{
+		ConfigBase: cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			var bodyMap map[string]any
+			if in != nil {
+				raw, _ := json.Marshal(in)
+				_ = json.Unmarshal(raw, &bodyMap)
+			}
+			mu.Lock()
+			calls = append(calls, recordedRPCCall{Dir: dir, Zone: cfg.Zone, Method: method, Path: path, Body: bodyMap})
+			pErr, rsErr, aErr, vsErr, rStopErr, uErr, pendPub := preflightErr, relayShareErr, attestErr, verifyStopErr, relayStopErr, unshareErr, relayPendingPub
+			mu.Unlock()
+
+			switch path {
+			case "/pen-lock/dashboard/machine/folders":
+				return json.Unmarshal([]byte(`{"root":"/home/alice","path":"/home/alice/My Folder "}`), out)
+			case "/pen-lock/dashboard/machine/share":
+				return json.Unmarshal([]byte(fmt.Sprintf(`{"ok":true,"fqdn":"docs.%s","url":"https://docs.%s/","attested":true,"share":{"fqdn":"docs.%s"}}`, alphaZone, alphaZone, alphaZone)), out)
+			case "/pen-lock/dashboard/machine/stop-share":
+				return json.Unmarshal([]byte(`{"ok":true,"unshared_penlock":true}`), out)
+			case "/pen-lock/dashboard/machine/preflight-share":
+				if pErr != nil {
+					return pErr
+				}
+				return json.Unmarshal([]byte(fmt.Sprintf(`{"ok":true,"zone":%q,"pen_locked":true}`, cfg.Zone)), out)
+			case "/pen-lock/dashboard/machine/relay-share":
+				if rsErr != nil {
+					return rsErr
+				}
+				name, _ := bodyMap["name"].(string)
+				tz, _ := bodyMap["target_zone"].(string)
+				fqdn := name + "." + tz
+				return json.Unmarshal([]byte(fmt.Sprintf(`{"ok":true,"fqdn":%q,"share_fqdn":%q,"url":"https://%s/","node_pubkey_hex":%q,"share":{"fqdn":%q,"zone":%q},"attested":false}`, fqdn, fqdn, fqdn, pendPub, fqdn, tz)), out)
+			case "/pen-lock/dashboard/machine/attest-share":
+				if aErr != nil {
+					return aErr
+				}
+				fqdn, _ := bodyMap["share_fqdn"].(string)
+				return json.Unmarshal([]byte(fmt.Sprintf(`{"ok":true,"fqdn":%q,"url":"https://%s/","attested":true}`, fqdn, fqdn)), out)
+			case "/pen-lock/dashboard/machine/verify-stop-share":
+				if vsErr != nil {
+					return vsErr
+				}
+				fqdn, _ := bodyMap["fqdn"].(string)
+				name, _ := bodyMap["name"].(string)
+				return json.Unmarshal([]byte(fmt.Sprintf(`{"ok":true,"zone":%q,"fqdn":%q,"forward_name":%q,"pen_locked":true}`, cfg.Zone, fqdn, name)), out)
+			case "/pen-lock/dashboard/machine/relay-stop-share":
+				if rStopErr != nil {
+					return rStopErr
+				}
+				fqdn, _ := bodyMap["fqdn"].(string)
+				return json.Unmarshal([]byte(fmt.Sprintf(`{"ok":true,"zone":%q,"fqdn":%q}`, betaZone, fqdn)), out)
+			case "/pen-lock/dashboard/machine/unshare-site":
+				if uErr != nil {
+					return uErr
+				}
+				return json.Unmarshal([]byte(`{"ok":true,"unshared_penlock":true}`), out)
+			default:
+				return &agent.PenLockRPCError{Status: http.StatusNotFound, Msg: "not found"}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	bearer, csrf := authenticateTestServer(t, srv)
+
+	// 1. Same-pen share calls primary /machine/share directly (1 RPC).
+	resetCalls()
+	resp := doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", serverShareRequest{
+		PrimaryZone: alphaZone,
+		ConsoleFQDN: consoleFQDN,
+		TargetZone:  alphaZone,
+		Kind:        "port",
+		Target:      "8080",
+		Name:        "docs",
+	})
+	assertStrictSecurityHeaders(t, resp, "same-pen share")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("same-pen share status = %d, want 200", resp.StatusCode)
+	}
+	mu.Lock()
+	if len(calls) != 1 || calls[0].Zone != alphaZone || calls[0].Path != "/pen-lock/dashboard/machine/share" {
+		t.Fatalf("same-pen share calls = %+v", calls)
+	}
+	mu.Unlock()
+
+	// 2. Cross-pen share runs exact 3-step split-plane sequence: preflight(beta) -> relay(alpha) -> attest(beta).
+	resetCalls()
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", serverShareRequest{
+		PrimaryZone:         alphaZone,
+		ConsoleFQDN:         consoleFQDN,
+		TargetZone:          betaZone,
+		TargetNodePubKeyHex: betaPubHex,
+		Kind:                "port",
+		Target:              "3000",
+		Name:                "wiki",
+	})
+	var shOut agent.DashboardMachineShareResp
+	_ = json.NewDecoder(resp.Body).Decode(&shOut)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !shOut.OK || !shOut.Attested || shOut.FQDN != "wiki."+betaZone {
+		t.Fatalf("cross-pen share happy path: status=%d resp=%+v", resp.StatusCode, shOut)
+	}
+	mu.Lock()
+	if len(calls) != 3 ||
+		calls[0].Zone != betaZone || calls[0].Path != "/pen-lock/dashboard/machine/preflight-share" ||
+		calls[1].Zone != alphaZone || calls[1].Path != "/pen-lock/dashboard/machine/relay-share" ||
+		calls[2].Zone != betaZone || calls[2].Path != "/pen-lock/dashboard/machine/attest-share" {
+		t.Fatalf("cross-pen share call order = %+v", calls)
+	}
+	if calls[2].Body["pending_node_pubkey_hex"] != betaPubHex {
+		t.Fatalf("attest-share pending_node_pubkey_hex = %v, want %s", calls[2].Body["pending_node_pubkey_hex"], betaPubHex)
+	}
+	mu.Unlock()
+
+	// 3. Preflight 403 aborts BEFORE touching primary console!
+	resetCalls()
+	mu.Lock()
+	preflightErr = &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "forbidden: server not approved"}
+	mu.Unlock()
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", serverShareRequest{
+		PrimaryZone:         alphaZone,
+		ConsoleFQDN:         consoleFQDN,
+		TargetZone:          betaZone,
+		TargetNodePubKeyHex: betaPubHex,
+		Kind:                "port",
+		Target:              "3000",
+		Name:                "wiki",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("preflight 403 status = %d, want 403", resp.StatusCode)
+	}
+	mu.Lock()
+	if len(calls) != 1 || calls[0].Path != "/pen-lock/dashboard/machine/preflight-share" {
+		t.Fatalf("preflight failure must not call primary relay, calls = %+v", calls)
+	}
+	mu.Unlock()
+
+	// 4. Attest-share 403 (e.g. pubkey mismatch) fails closed 403; transient 502 returns 200 with AttestWarning!
+	resetCalls()
+	mu.Lock()
+	attestErr = &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "forbidden: pending_node_pubkey_hex mismatch", Code: "node_pubkey_mismatch"}
+	mu.Unlock()
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", serverShareRequest{
+		PrimaryZone:         alphaZone,
+		ConsoleFQDN:         consoleFQDN,
+		TargetZone:          betaZone,
+		TargetNodePubKeyHex: betaPubHex,
+		Kind:                "port",
+		Target:              "3000",
+		Name:                "wiki",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("attest 403 status = %d, want 403", resp.StatusCode)
+	}
+
+	resetCalls()
+	mu.Lock()
+	attestErr = &agent.PenLockRPCError{Status: http.StatusBadGateway, Msg: "control unavailable"}
+	mu.Unlock()
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", serverShareRequest{
+		PrimaryZone:         alphaZone,
+		ConsoleFQDN:         consoleFQDN,
+		TargetZone:          betaZone,
+		TargetNodePubKeyHex: betaPubHex,
+		Kind:                "port",
+		Target:              "3000",
+		Name:                "wiki",
+	})
+	var warnOut agent.DashboardMachineShareResp
+	_ = json.NewDecoder(resp.Body).Decode(&warnOut)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !warnOut.OK || warnOut.Attested || warnOut.AttestWarning == "" {
+		t.Fatalf("attest 502 partial failure = status %d resp %+v, want 200 with AttestWarning", resp.StatusCode, warnOut)
+	}
+
+	// 5. Cross-pen stop runs exact 3-step sequence: verify-stop(beta) -> relay-stop(alpha) -> unshare-site(beta).
+	resetCalls()
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/stop-share", serverStopShareRequest{
+		PrimaryZone:         alphaZone,
+		ConsoleFQDN:         consoleFQDN,
+		TargetZone:          betaZone,
+		TargetNodePubKeyHex: betaPubHex,
+		FQDN:                "wiki." + betaZone,
+		Name:                "wiki",
+	})
+	var stopOut agent.DashboardMachineStopShareResp
+	_ = json.NewDecoder(resp.Body).Decode(&stopOut)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !stopOut.OK || !stopOut.UnsharedPenLock {
+		t.Fatalf("cross-pen stop happy path: status=%d resp=%+v", resp.StatusCode, stopOut)
+	}
+	mu.Lock()
+	if len(calls) != 3 ||
+		calls[0].Zone != betaZone || calls[0].Path != "/pen-lock/dashboard/machine/verify-stop-share" ||
+		calls[1].Zone != alphaZone || calls[1].Path != "/pen-lock/dashboard/machine/relay-stop-share" ||
+		calls[2].Zone != betaZone || calls[2].Path != "/pen-lock/dashboard/machine/unshare-site" {
+		t.Fatalf("cross-pen stop call order = %+v", calls)
+	}
+	mu.Unlock()
+
+	// 6. Verify-stop 403 aborts before calling primary relay-stop!
+	resetCalls()
+	mu.Lock()
+	verifyStopErr = &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "forbidden: attested to different server"}
+	mu.Unlock()
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/stop-share", serverStopShareRequest{
+		PrimaryZone:         alphaZone,
+		ConsoleFQDN:         consoleFQDN,
+		TargetZone:          betaZone,
+		TargetNodePubKeyHex: betaPubHex,
+		FQDN:                "wiki." + betaZone,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("verify-stop 403 status = %d, want 403", resp.StatusCode)
+	}
+	mu.Lock()
+	if len(calls) != 1 || calls[0].Path != "/pen-lock/dashboard/machine/verify-stop-share" {
+		t.Fatalf("verify-stop 403 must not call relay-stop, calls = %+v", calls)
+	}
+	mu.Unlock()
+
+	// 7. POST /api/servers/folders preserves whitespace in folder path.
+	resetCalls()
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/folders", serverFoldersRequest{
+		PrimaryZone: alphaZone,
+		ConsoleFQDN: consoleFQDN,
+		Path:        "/home/alice/My Folder ",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/api/servers/folders status = %d, want 200", resp.StatusCode)
+	}
+	mu.Lock()
+	if len(calls) != 1 || calls[0].Body["path"] != "/home/alice/My Folder " {
+		t.Fatalf("/api/servers/folders forwarded = %+v", calls)
+	}
+	mu.Unlock()
+
+	// 8. Missing Sec-Fetch-Site is blocked 403 on all new /api/servers* routes.
+	for _, ep := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/servers"},
+		{http.MethodPost, "/api/servers/overview"},
+		{http.MethodPost, "/api/servers/folders"},
+		{http.MethodPost, "/api/servers/share"},
+		{http.MethodPost, "/api/servers/stop-share"},
+	} {
+		req, _ := http.NewRequest(ep.method, "http://"+srv.Addr()+ep.path, strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("X-Hogman-CSRF", csrf)
+		req.Header.Set("Origin", "http://"+srv.Addr())
+		r, err := testHTTPClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", ep.method, ep.path, err)
+		}
+		assertStrictSecurityHeaders(t, r, "no Sec-Fetch-Site "+ep.path)
+		r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s %s without Sec-Fetch-Site = %d, want 403", ep.method, ep.path, r.StatusCode)
 		}
 	}
 }

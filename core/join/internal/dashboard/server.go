@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -121,6 +122,80 @@ type PenSummary struct {
 type PensResponse struct {
 	DefaultPen string       `json:"default_pen"`
 	Pens       []PenSummary `json:"pens"`
+}
+
+// ServerPenSummary describes one pen attached to a managed physical server.
+type ServerPenSummary struct {
+	Zone          string `json:"zone"`
+	ShortName     string `json:"short_name"`
+	Primary       bool   `json:"primary"`
+	NodePubKeyHex string `json:"node_pubkey_hex"`
+	VerifiedInPen bool   `json:"verified_in_pen"`
+	CanShare      bool   `json:"can_share"`
+	PenLocked     bool   `json:"pen_locked"`
+	ShareCount    int    `json:"share_count"`
+}
+
+// ServerSummary describes one physical managed server returned by GET /api/servers.
+type ServerSummary struct {
+	ID               string             `json:"id"`
+	Label            string             `json:"label"`
+	Hostname         string             `json:"hostname"`
+	Platform         string             `json:"platform,omitempty"`
+	PrimaryZone      string             `json:"primary_zone"`
+	PrimaryShortName string             `json:"primary_short_name"`
+	ConsoleFQDN      string             `json:"console_fqdn"`
+	ShortName        string             `json:"short_name,omitempty"`
+	NodePubKeyHex    string             `json:"node_pubkey_hex,omitempty"`
+	Online           bool               `json:"online"`
+	CanManage        bool               `json:"can_manage"`
+	OwnerHandle      string             `json:"owner_handle"`
+	Pens             []ServerPenSummary `json:"pens"`
+	TotalShares      int                `json:"total_shares"`
+}
+
+// ServersResponse is returned by GET /api/servers.
+type ServersResponse struct {
+	Servers         []ServerSummary   `json:"servers"`
+	SharesOnlyLinks map[string]string `json:"shares_only_links"`
+}
+
+type serverOverviewRequest struct {
+	PrimaryZone string `json:"primary_zone"`
+	ConsoleFQDN string `json:"console_fqdn"`
+	All         bool   `json:"all,omitempty"`
+}
+
+type serverFoldersRequest struct {
+	PrimaryZone string `json:"primary_zone"`
+	ConsoleFQDN string `json:"console_fqdn"`
+	Path        string `json:"path,omitempty"`
+}
+
+type serverShareRequest struct {
+	PrimaryZone            string `json:"primary_zone"`
+	ConsoleFQDN            string `json:"console_fqdn"`
+	TargetZone             string `json:"target_zone,omitempty"`
+	TargetNodePubKeyHex    string `json:"target_node_pubkey_hex,omitempty"`
+	Kind                   string `json:"kind,omitempty"`
+	TargetType             string `json:"target_type,omitempty"`
+	Target                 string `json:"target"`
+	Name                   string `json:"name,omitempty"`
+	Note                   string `json:"note,omitempty"`
+	Private                bool   `json:"private,omitempty"`
+	Unlisted               bool   `json:"unlisted,omitempty"`
+	PenOnly                bool   `json:"pen_only,omitempty"`
+	IdentityHeaders        bool   `json:"identity_headers,omitempty"`
+	ConfirmDangerousTarget string `json:"confirm_dangerous_target,omitempty"`
+}
+
+type serverStopShareRequest struct {
+	PrimaryZone         string `json:"primary_zone"`
+	ConsoleFQDN         string `json:"console_fqdn"`
+	TargetZone          string `json:"target_zone,omitempty"`
+	TargetNodePubKeyHex string `json:"target_node_pubkey_hex,omitempty"`
+	FQDN                string `json:"fqdn"`
+	Name                string `json:"name,omitempty"`
 }
 
 type authExchangeRequest struct {
@@ -455,6 +530,11 @@ func (s *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/auth", s.handleAuthExchange)
 	mux.HandleFunc("GET /api/pens", s.requireAPI(false, s.handleListPens))
+	mux.HandleFunc("GET /api/servers", s.requireAPI(false, s.handleListServers))
+	mux.HandleFunc("POST /api/servers/overview", s.requireAPI(true, s.handleServerOverview))
+	mux.HandleFunc("POST /api/servers/folders", s.requireAPI(true, s.handleServerFolders))
+	mux.HandleFunc("POST /api/servers/share", s.requireAPI(true, s.handleServerShare))
+	mux.HandleFunc("POST /api/servers/stop-share", s.requireAPI(true, s.handleServerStopShare))
 	mux.HandleFunc("GET /api/pens/{zone}/overview", s.requireAPI(false, s.handlePenOverview))
 	mux.HandleFunc("POST /api/pens/{zone}/connect-code", s.requireAPI(true, s.handleConnectCode))
 	mux.HandleFunc("POST /api/pens/{zone}/approve-machine", s.requireAPI(true, s.handleApproveMachine))
@@ -933,8 +1013,8 @@ func (s *Server) handleEmbeddedAuth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) resolvePen(w http.ResponseWriter, r *http.Request) (state.InstalledPen, bool) {
-	rawZone := strings.TrimSpace(r.PathValue("zone"))
+func (s *Server) resolvePenByZone(w http.ResponseWriter, rawZone string) (state.InstalledPen, bool) {
+	rawZone = strings.TrimSpace(rawZone)
 	if rawZone == "" || strings.ContainsAny(rawZone, "/\\\x00 \t\r\n") || strings.Contains(rawZone, "..") {
 		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "invalid pen zone"})
 		return state.InstalledPen{}, false
@@ -952,6 +1032,10 @@ func (s *Server) resolvePen(w http.ResponseWriter, r *http.Request) (state.Insta
 	}
 	writeJSON(w, http.StatusNotFound, errorResponse{OK: false, Error: fmt.Sprintf("pen %q is not joined on this computer", normZone)})
 	return state.InstalledPen{}, false
+}
+
+func (s *Server) resolvePen(w http.ResponseWriter, r *http.Request) (state.InstalledPen, bool) {
+	return s.resolvePenByZone(w, r.PathValue("zone"))
 }
 
 func (s *Server) handleListPens(w http.ResponseWriter, r *http.Request) {
@@ -1194,37 +1278,41 @@ func mapRPCErrorStatus(err error) int {
 	}
 }
 
+func (s *Server) writeAgentRPCError(w http.ResponseWriter, rpcPath string, err error) {
+	var rpcErr *agent.PenLockRPCError
+	if errors.As(err, &rpcErr) {
+		status := rpcErr.Status
+		if status < 400 || status > 599 {
+			status = http.StatusBadGateway
+		}
+		msg := penapi.SanitizeAPIErrorMsg(rpcErr.Error())
+		if status == http.StatusNotFound && strings.HasPrefix(rpcPath, "/pen-lock/dashboard/") &&
+			(msg == "" || strings.EqualFold(msg, "not found") || strings.Contains(strings.ToLower(msg), "404 page not found")) {
+			msg = "This pen is running an older version of Hogman. Run 'hogman update' to enable the dashboard."
+		}
+		writeJSON(w, status, errorResponse{
+			OK:           false,
+			Error:        msg,
+			Code:         penapi.SanitizeAPIErrorMsg(rpcErr.Code),
+			ConfirmToken: penapi.SanitizeAPIErrorMsg(rpcErr.ConfirmToken),
+			Reason:       penapi.SanitizeAPIErrorMsg(rpcErr.Reason),
+		})
+		return
+	}
+	msg := penapi.SanitizeAPIErrorMsg(err.Error())
+	if isDashboardUnsupportedError(err) {
+		msg = "This pen is running an older version of Hogman. Run 'hogman update' to enable the dashboard."
+	}
+	writeJSON(w, mapRPCErrorStatus(err), errorResponse{OK: false, Error: msg})
+}
+
 func (s *Server) proxyAgentJSON(w http.ResponseWriter, r *http.Request, pen state.InstalledPen, timeout time.Duration, method, rpcPath string, payload any) {
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
 	var raw json.RawMessage
 	if err := s.callAgentRPC(ctx, pen.Dir, pen.Config, method, rpcPath, payload, &raw); err != nil {
-		var rpcErr *agent.PenLockRPCError
-		if errors.As(err, &rpcErr) {
-			status := rpcErr.Status
-			if status < 400 || status > 599 {
-				status = http.StatusBadGateway
-			}
-			msg := penapi.SanitizeAPIErrorMsg(rpcErr.Error())
-			if status == http.StatusNotFound && strings.HasPrefix(rpcPath, "/pen-lock/dashboard/") &&
-				(msg == "" || strings.EqualFold(msg, "not found") || strings.Contains(strings.ToLower(msg), "404 page not found")) {
-				msg = "This pen is running an older version of Hogman. Run 'hogman update' to enable the dashboard."
-			}
-			writeJSON(w, status, errorResponse{
-				OK:           false,
-				Error:        msg,
-				Code:         penapi.SanitizeAPIErrorMsg(rpcErr.Code),
-				ConfirmToken: penapi.SanitizeAPIErrorMsg(rpcErr.ConfirmToken),
-				Reason:       penapi.SanitizeAPIErrorMsg(rpcErr.Reason),
-			})
-			return
-		}
-		msg := penapi.SanitizeAPIErrorMsg(err.Error())
-		if isDashboardUnsupportedError(err) {
-			msg = "This pen is running an older version of Hogman. Run 'hogman update' to enable the dashboard."
-		}
-		writeJSON(w, mapRPCErrorStatus(err), errorResponse{OK: false, Error: msg})
+		s.writeAgentRPCError(w, rpcPath, err)
 		return
 	}
 	writeRawJSON(w, http.StatusOK, raw)
@@ -1593,6 +1681,879 @@ func (s *Server) handleMachineStopShare(w http.ResponseWriter, r *http.Request) 
 		req.Pen = pen.Zone
 	}
 	s.proxyAgentJSON(w, r, pen, 30*time.Second, http.MethodPost, "/pen-lock/dashboard/machine/stop-share", req)
+}
+
+// ------------------------------------- Multi-Pen Server Orchestrator API --
+
+func normalizePubKeyHex64(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) != 64 {
+		return "", false
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != 32 {
+		return "", false
+	}
+	allZero := true
+	for _, v := range b {
+		if v != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		return "", false
+	}
+	return s, true
+}
+
+func canShareOnPen(ov *agent.DashboardOverviewDTO, m agent.DashboardMachineDTO) bool {
+	if ov == nil || !m.Approved || m.NeedsSiteApproval {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(ov.Me.BillingState), "renew_only") {
+		return false
+	}
+	if ov.Pen.PenLockEnabled {
+		if ov.Me.CanSignPenLock {
+			return true
+		}
+		if ov.Me.CanSignSites {
+			if m.MemberUID != "" && ov.Me.MemberUID != "" {
+				return m.MemberUID == ov.Me.MemberUID
+			}
+			if m.Member != "" && ov.Me.Handle != "" {
+				return strings.EqualFold(strings.TrimSpace(m.Member), strings.TrimSpace(ov.Me.Handle))
+			}
+		}
+		return false
+	}
+	return m.CanManage
+}
+
+func findVerifiedMachineByPubKey(ov *agent.DashboardOverviewDTO, wantPubHex string) (*agent.DashboardMachineDTO, bool) {
+	if ov == nil || wantPubHex == "" {
+		return nil, false
+	}
+	for i := range ov.Machines {
+		m := &ov.Machines[i]
+		if !m.Approved || m.NeedsSiteApproval {
+			continue
+		}
+		mPubHex, ok := normalizePubKeyHex64(m.NodePubKeyHex)
+		if ok && mPubHex == wantPubHex {
+			return m, true
+		}
+	}
+	return nil, false
+}
+
+type remoteConsoleShareView struct {
+	FQDN string `json:"fqdn"`
+	Zone string `json:"zone"`
+}
+
+type remoteConsolePenView struct {
+	Zone           string                   `json:"zone"`
+	ShortName      string                   `json:"short_name"`
+	Primary        bool                     `json:"primary"`
+	PenLocked      bool                     `json:"pen_locked"`
+	ConsoleFQDN    string                   `json:"console_fqdn,omitempty"`
+	ConsoleEnabled bool                     `json:"console_enabled"`
+	NodePubKeyHex  string                   `json:"node_pubkey_hex,omitempty"`
+	ShareCount     int                      `json:"share_count"`
+	Shares         []remoteConsoleShareView `json:"shares,omitempty"`
+}
+
+type remoteConsoleOverview struct {
+	Hostname    string                   `json:"hostname"`
+	Platform    string                   `json:"platform"`
+	PrimaryPen  string                   `json:"primary_pen"`
+	ConsoleFQDN string                   `json:"console_fqdn"`
+	Shares      []remoteConsoleShareView `json:"shares"`
+	Pens        []remoteConsolePenView   `json:"pens"`
+}
+
+func (s *Server) fetchPenOverviews(ctx context.Context, pens []state.InstalledPen) map[string]*agent.DashboardOverviewDTO {
+	out := make(map[string]*agent.DashboardOverviewDTO, len(pens))
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, maxProbeWorkers)
+	)
+	for _, pen := range pens {
+		wg.Add(1)
+		go func(p state.InstalledPen) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			probeCtx, cancel := context.WithTimeout(ctx, s.probeTimeout)
+			var ov agent.DashboardOverviewDTO
+			err := s.callAgentRPC(probeCtx, p.Dir, p.Config, http.MethodGet, "/pen-lock/dashboard/overview", nil, &ov)
+			cancel()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			out[p.Zone] = &ov
+			mu.Unlock()
+		}(pen)
+	}
+	wg.Wait()
+	return out
+}
+
+func countNonConsoleShares(shares []remoteConsoleShareView, filterZone string, consoleFQDNs map[string]bool) int {
+	n := 0
+	for _, sh := range shares {
+		fqdn := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sh.FQDN), "."))
+		if fqdn == "" || consoleFQDNs[fqdn] {
+			continue
+		}
+		if filterZone != "" {
+			shZone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sh.Zone), "."))
+			if shZone != "" && shZone != filterZone {
+				continue
+			}
+			if shZone == "" && !strings.HasSuffix(fqdn, "."+filterZone) {
+				continue
+			}
+		}
+		n++
+	}
+	return n
+}
+
+func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
+	scanned := state.ScanInstalledPens(s.configBase)
+	overviewsByZone := s.fetchPenOverviews(r.Context(), scanned.Pens)
+
+	type consoleCandidate struct {
+		pen     state.InstalledPen
+		penOv   *agent.DashboardOverviewDTO
+		machine agent.DashboardMachineDTO
+		fqdn    string
+	}
+	candidates := make([]consoleCandidate, 0)
+	for _, p := range scanned.Pens {
+		ov, ok := overviewsByZone[p.Zone]
+		if !ok || ov == nil {
+			continue
+		}
+		for _, m := range ov.Machines {
+			if m.SharesOnly || !m.Approved || m.NeedsSiteApproval {
+				continue
+			}
+			fqdn, err := validateConsoleFQDN(m.ConsoleFQDN)
+			if err != nil {
+				continue
+			}
+			candidates = append(candidates, consoleCandidate{
+				pen:     p,
+				penOv:   ov,
+				machine: m,
+				fqdn:    fqdn,
+			})
+		}
+	}
+
+	type consoleProbeResult struct {
+		cand consoleCandidate
+		ov   *remoteConsoleOverview
+		err  error
+	}
+	results := make([]consoleProbeResult, len(candidates))
+	var (
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, maxProbeWorkers)
+	)
+	for i, cand := range candidates {
+		wg.Add(1)
+		go func(idx int, c consoleCandidate) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			probeCtx, cancel := context.WithTimeout(r.Context(), s.probeTimeout)
+			var cov remoteConsoleOverview
+			err := s.callAgentRPC(probeCtx, c.pen.Dir, c.pen.Config, http.MethodPost, "/pen-lock/dashboard/machine/overview", machineOverviewRequest{
+				ConsoleFQDN: c.fqdn,
+			}, &cov)
+			cancel()
+			if err != nil {
+				results[idx] = consoleProbeResult{cand: c, err: err}
+				return
+			}
+			results[idx] = consoleProbeResult{cand: c, ov: &cov}
+		}(i, cand)
+	}
+	wg.Wait()
+
+	servers := make([]ServerSummary, 0, len(results))
+	sharesOnlyLinks := make(map[string]string)
+	ambiguousLinks := make(map[string]bool)
+
+	for _, res := range results {
+		c := res.cand
+		serverID := c.pen.Zone + "|" + c.fqdn
+		primaryShort := link.ShortPenLabel(c.pen.Zone)
+		primaryPubHex, hasPrimaryPub := normalizePubKeyHex64(c.machine.NodePubKeyHex)
+		ownerHandle := strings.ToLower(strings.TrimSpace(c.machine.Member))
+		if ownerHandle == "" {
+			ownerHandle = strings.ToLower(strings.TrimSpace(c.penOv.Me.Handle))
+		}
+		meHandle := strings.ToLower(strings.TrimSpace(c.penOv.Me.Handle))
+
+		if res.err != nil {
+			var rpcErr *agent.PenLockRPCError
+			if errors.As(res.err, &rpcErr) && (rpcErr.Status == http.StatusForbidden || rpcErr.Status == http.StatusUnauthorized) {
+				// Not authorized to access this console (e.g., another member's server).
+				continue
+			}
+			if ownerHandle != "" && meHandle != "" && ownerHandle != meHandle {
+				// Offline server owned by another member: exclude from caller's "My Servers".
+				continue
+			}
+			label := strings.TrimSpace(c.machine.DisplayName)
+			if label == "" {
+				label = strings.TrimSpace(c.machine.DeviceName)
+			}
+			if label == "" {
+				label = "Server"
+			}
+			hostname := strings.TrimSpace(c.machine.DeviceName)
+			primaryPenSummary := ServerPenSummary{
+				Zone:          c.pen.Zone,
+				ShortName:     primaryShort,
+				Primary:       true,
+				NodePubKeyHex: primaryPubHex,
+				VerifiedInPen: hasPrimaryPub && c.machine.Approved,
+				CanShare:      hasPrimaryPub && canShareOnPen(c.penOv, c.machine),
+				PenLocked:     c.penOv.Pen.PenLockEnabled,
+				ShareCount:    0,
+			}
+			servers = append(servers, ServerSummary{
+				ID:               serverID,
+				Label:            label,
+				Hostname:         hostname,
+				PrimaryZone:      c.pen.Zone,
+				PrimaryShortName: primaryShort,
+				ConsoleFQDN:      c.fqdn,
+				ShortName:        c.machine.ShortName,
+				NodePubKeyHex:    primaryPubHex,
+				Online:           false,
+				CanManage:        c.machine.CanManage,
+				OwnerHandle:      ownerHandle,
+				Pens:             []ServerPenSummary{primaryPenSummary},
+				TotalShares:      0,
+			})
+			continue
+		}
+
+		cov := res.ov
+		consoleFQDNs := map[string]bool{c.fqdn: true}
+		if cf := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cov.ConsoleFQDN), ".")); cf != "" {
+			consoleFQDNs[cf] = true
+		}
+		for _, cp := range cov.Pens {
+			if cf := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cp.ConsoleFQDN), ".")); cf != "" {
+				consoleFQDNs[cf] = true
+			}
+		}
+
+		seenZones := make(map[string]bool, len(cov.Pens)+1)
+		penSummaries := make([]ServerPenSummary, 0, len(cov.Pens)+1)
+		for _, cp := range cov.Pens {
+			cpZone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cp.Zone), "."))
+			if cpZone == "" || !state.ValidPACZone(cpZone) || seenZones[cpZone] {
+				continue
+			}
+			seenZones[cpZone] = true
+
+			cpPubHex, hasCPPub := normalizePubKeyHex64(cp.NodePubKeyHex)
+			verifiedInPen := false
+			canShare := false
+			penLocked := cp.PenLocked
+			var matchedMachine *agent.DashboardMachineDTO
+
+			if targetOv, exists := overviewsByZone[cpZone]; exists && hasCPPub {
+				// Prevent a compromised console from spoofing a different primary pen key.
+				if cpZone == c.pen.Zone && hasPrimaryPub && cpPubHex != primaryPubHex {
+					verifiedInPen = false
+				} else if tm, ok := findVerifiedMachineByPubKey(targetOv, cpPubHex); ok {
+					verifiedInPen = true
+					matchedMachine = tm
+					penLocked = targetOv.Pen.PenLockEnabled
+					canShare = canShareOnPen(targetOv, *tm)
+				}
+			}
+
+			shareCount := 0
+			if len(cp.Shares) > 0 {
+				shareCount = countNonConsoleShares(cp.Shares, cpZone, consoleFQDNs)
+			} else if len(cov.Shares) > 0 {
+				shareCount = countNonConsoleShares(cov.Shares, cpZone, consoleFQDNs)
+			} else if cp.ShareCount > 0 {
+				shareCount = cp.ShareCount
+			}
+
+			penSummaries = append(penSummaries, ServerPenSummary{
+				Zone:          cpZone,
+				ShortName:     link.ShortPenLabel(cpZone),
+				Primary:       cp.Primary || cpZone == c.pen.Zone,
+				NodePubKeyHex: cpPubHex,
+				VerifiedInPen: verifiedInPen,
+				CanShare:      canShare,
+				PenLocked:     penLocked,
+				ShareCount:    shareCount,
+			})
+
+			if verifiedInPen && matchedMachine != nil && cpPubHex != "" && (matchedMachine.SharesOnly || cpZone != c.pen.Zone) {
+				linkKey := cpZone + "|" + cpPubHex
+				if existingID, taken := sharesOnlyLinks[linkKey]; taken && existingID != serverID {
+					delete(sharesOnlyLinks, linkKey)
+					ambiguousLinks[linkKey] = true
+				} else if !ambiguousLinks[linkKey] {
+					sharesOnlyLinks[linkKey] = serverID
+				}
+			}
+		}
+
+		// Ensure the primary pen is always represented even if a console omitted pens[].
+		if !seenZones[c.pen.Zone] {
+			penSummaries = append(penSummaries, ServerPenSummary{
+				Zone:          c.pen.Zone,
+				ShortName:     primaryShort,
+				Primary:       true,
+				NodePubKeyHex: primaryPubHex,
+				VerifiedInPen: hasPrimaryPub && c.machine.Approved,
+				CanShare:      hasPrimaryPub && canShareOnPen(c.penOv, c.machine),
+				PenLocked:     c.penOv.Pen.PenLockEnabled,
+				ShareCount:    countNonConsoleShares(cov.Shares, c.pen.Zone, consoleFQDNs),
+			})
+		}
+
+		slices.SortFunc(penSummaries, func(a, b ServerPenSummary) int {
+			if a.Primary != b.Primary {
+				if a.Primary {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.Zone, b.Zone)
+		})
+
+		totalShares := 0
+		if len(cov.Shares) > 0 {
+			totalShares = countNonConsoleShares(cov.Shares, "", consoleFQDNs)
+		} else {
+			for _, ps := range penSummaries {
+				totalShares += ps.ShareCount
+			}
+		}
+
+		hostname := strings.TrimSpace(cov.Hostname)
+		if hostname == "" {
+			hostname = strings.TrimSpace(c.machine.DeviceName)
+		}
+		label := strings.TrimSpace(c.machine.DisplayName)
+		if label == "" || label == "Connected computer" {
+			label = hostname
+		}
+		if label == "" {
+			label = "Server"
+		}
+
+		servers = append(servers, ServerSummary{
+			ID:               serverID,
+			Label:            label,
+			Hostname:         hostname,
+			Platform:         strings.TrimSpace(cov.Platform),
+			PrimaryZone:      c.pen.Zone,
+			PrimaryShortName: primaryShort,
+			ConsoleFQDN:      c.fqdn,
+			ShortName:        c.machine.ShortName,
+			NodePubKeyHex:    primaryPubHex,
+			Online:           true,
+			CanManage:        c.machine.CanManage,
+			OwnerHandle:      ownerHandle,
+			Pens:             penSummaries,
+			TotalShares:      totalShares,
+		})
+	}
+
+	slices.SortFunc(servers, func(a, b ServerSummary) int {
+		la := strings.ToLower(a.Label)
+		lb := strings.ToLower(b.Label)
+		if la != lb {
+			return strings.Compare(la, lb)
+		}
+		if a.Hostname != b.Hostname {
+			return strings.Compare(strings.ToLower(a.Hostname), strings.ToLower(b.Hostname))
+		}
+		if a.PrimaryZone != b.PrimaryZone {
+			return strings.Compare(a.PrimaryZone, b.PrimaryZone)
+		}
+		return strings.Compare(a.ConsoleFQDN, b.ConsoleFQDN)
+	})
+
+	writeJSON(w, http.StatusOK, ServersResponse{
+		Servers:         servers,
+		SharesOnlyLinks: sharesOnlyLinks,
+	})
+}
+
+func (s *Server) handleServerOverview(w http.ResponseWriter, r *http.Request) {
+	var req serverOverviewRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	primaryPen, ok := s.resolvePenByZone(w, req.PrimaryZone)
+	if !ok {
+		return
+	}
+	fqdn, err := validateConsoleFQDN(req.ConsoleFQDN)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	var rawObj map[string]json.RawMessage
+	if err := s.callAgentRPC(ctx, primaryPen.Dir, primaryPen.Config, http.MethodPost, "/pen-lock/dashboard/machine/overview", machineOverviewRequest{
+		ConsoleFQDN: fqdn,
+		All:         req.All,
+	}, &rawObj); err != nil {
+		s.writeAgentRPCError(w, "/pen-lock/dashboard/machine/overview", err)
+		return
+	}
+	if rawObj == nil {
+		rawObj = make(map[string]json.RawMessage)
+	}
+
+	var rawPens []map[string]any
+	if pensRaw, exists := rawObj["pens"]; exists && len(bytes.TrimSpace(pensRaw)) > 0 {
+		_ = json.Unmarshal(pensRaw, &rawPens)
+	}
+
+	// Collect locally joined pens referenced by this console (plus primaryPen)
+	// and verify each attached pen cryptographically by (zone, node_pubkey_hex).
+	scanned := state.ScanInstalledPens(s.configBase)
+	installedByZone := make(map[string]state.InstalledPen, len(scanned.Pens))
+	for _, p := range scanned.Pens {
+		installedByZone[p.Zone] = p
+	}
+	wantZones := map[string]bool{primaryPen.Zone: true}
+	for _, rp := range rawPens {
+		if zStr, ok := rp["zone"].(string); ok {
+			z := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zStr), "."))
+			if z != "" && state.ValidPACZone(z) {
+				wantZones[z] = true
+			}
+		}
+	}
+	toFetch := make([]state.InstalledPen, 0, len(wantZones))
+	for z := range wantZones {
+		if ip, exists := installedByZone[z]; exists {
+			toFetch = append(toFetch, ip)
+		}
+	}
+	overviewsByZone := s.fetchPenOverviews(ctx, toFetch)
+
+	var (
+		primaryPubHex string
+		hasPrimaryPub bool
+		primaryMach   *agent.DashboardMachineDTO
+	)
+	if primaryOv := overviewsByZone[primaryPen.Zone]; primaryOv != nil {
+		for i := range primaryOv.Machines {
+			m := &primaryOv.Machines[i]
+			if strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(m.ConsoleFQDN), "."), fqdn) {
+				primaryMach = m
+				primaryPubHex, hasPrimaryPub = normalizePubKeyHex64(m.NodePubKeyHex)
+				break
+			}
+		}
+	}
+
+	enrichedPens := make([]map[string]any, 0, len(rawPens)+1)
+	seenZones := make(map[string]bool, len(rawPens)+1)
+	for _, rp := range rawPens {
+		zStr, _ := rp["zone"].(string)
+		cpZone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zStr), "."))
+		if cpZone == "" || !state.ValidPACZone(cpZone) || seenZones[cpZone] {
+			continue
+		}
+		seenZones[cpZone] = true
+
+		pubStr, _ := rp["node_pubkey_hex"].(string)
+		cpPubHex, hasCPPub := normalizePubKeyHex64(pubStr)
+		verifiedInPen := false
+		canShare := false
+		penLocked, _ := rp["pen_locked"].(bool)
+
+		if targetOv, exists := overviewsByZone[cpZone]; exists && hasCPPub {
+			if cpZone == primaryPen.Zone && hasPrimaryPub && cpPubHex != primaryPubHex {
+				verifiedInPen = false
+			} else if tm, found := findVerifiedMachineByPubKey(targetOv, cpPubHex); found {
+				verifiedInPen = true
+				penLocked = targetOv.Pen.PenLockEnabled
+				canShare = canShareOnPen(targetOv, *tm)
+			}
+		}
+
+		entry := make(map[string]any, len(rp)+4)
+		for k, v := range rp {
+			entry[k] = v
+		}
+		entry["zone"] = cpZone
+		entry["short_name"] = link.ShortPenLabel(cpZone)
+		if cpPubHex != "" {
+			entry["node_pubkey_hex"] = cpPubHex
+		}
+		if cpZone == primaryPen.Zone {
+			entry["primary"] = true
+		}
+		entry["verified_in_pen"] = verifiedInPen
+		entry["can_share"] = canShare
+		entry["pen_locked"] = penLocked
+		enrichedPens = append(enrichedPens, entry)
+	}
+
+	if !seenZones[primaryPen.Zone] {
+		primaryOv := overviewsByZone[primaryPen.Zone]
+		penLocked := primaryOv != nil && primaryOv.Pen.PenLockEnabled
+		canShare := primaryMach != nil && hasPrimaryPub && canShareOnPen(primaryOv, *primaryMach)
+		enrichedPens = append(enrichedPens, map[string]any{
+			"zone":            primaryPen.Zone,
+			"short_name":      link.ShortPenLabel(primaryPen.Zone),
+			"primary":         true,
+			"node_pubkey_hex": primaryPubHex,
+			"verified_in_pen": primaryMach != nil && hasPrimaryPub && primaryMach.Approved,
+			"can_share":       canShare,
+			"pen_locked":      penLocked,
+			"share_count":     0,
+		})
+	}
+
+	slices.SortFunc(enrichedPens, func(a, b map[string]any) int {
+		ap, _ := a["primary"].(bool)
+		bp, _ := b["primary"].(bool)
+		if ap != bp {
+			if ap {
+				return -1
+			}
+			return 1
+		}
+		az, _ := a["zone"].(string)
+		bz, _ := b["zone"].(string)
+		return strings.Compare(az, bz)
+	})
+
+	if b, err := json.Marshal(enrichedPens); err == nil {
+		rawObj["pens"] = b
+	}
+	if b, err := json.Marshal(primaryPen.Zone); err == nil {
+		rawObj["primary_zone"] = b
+	}
+	writeJSON(w, http.StatusOK, rawObj)
+}
+
+func (s *Server) handleServerFolders(w http.ResponseWriter, r *http.Request) {
+	var req serverFoldersRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	primaryPen, ok := s.resolvePenByZone(w, req.PrimaryZone)
+	if !ok {
+		return
+	}
+	fqdn, err := validateConsoleFQDN(req.ConsoleFQDN)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	s.proxyAgentJSON(w, r, primaryPen, 20*time.Second, http.MethodPost, "/pen-lock/dashboard/machine/folders", machineFoldersRequest{
+		ConsoleFQDN: fqdn,
+		Path:        req.Path,
+	})
+}
+
+func (s *Server) handleServerShare(w http.ResponseWriter, r *http.Request) {
+	var req serverShareRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	primaryPen, ok := s.resolvePenByZone(w, req.PrimaryZone)
+	if !ok {
+		return
+	}
+	fqdn, err := validateConsoleFQDN(req.ConsoleFQDN)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+
+	targetType := strings.TrimSpace(req.Kind)
+	if targetType == "" {
+		targetType = strings.TrimSpace(req.TargetType)
+	}
+	targetType = strings.ToLower(targetType)
+	if targetType != "" && targetType != "folder" && targetType != "port" && targetType != "url" {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "kind must be folder, port, or url"})
+		return
+	}
+	target := req.Target
+	if targetType != "folder" {
+		target = strings.TrimSpace(target)
+	}
+	if strings.TrimSpace(target) == "" {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "target is required"})
+		return
+	}
+
+	req.Name = strings.TrimSpace(req.Name)
+	req.Note = strings.TrimSpace(req.Note)
+	req.ConfirmDangerousTarget = strings.TrimSpace(req.ConfirmDangerousTarget)
+	rawTargetZone := strings.ToLower(strings.TrimSpace(req.TargetZone))
+
+	// Same-pen share: delegate directly to primary pen's existing machine/share RPC.
+	if rawTargetZone == "" || rawTargetZone == primaryPen.Zone {
+		s.proxyAgentJSON(w, r, primaryPen, 45*time.Second, http.MethodPost, "/pen-lock/dashboard/machine/share", machineShareRequest{
+			ConsoleFQDN:            fqdn,
+			Name:                   req.Name,
+			TargetType:             targetType,
+			Target:                 target,
+			Note:                   req.Note,
+			Private:                req.Private,
+			Unlisted:               req.Unlisted,
+			PenOnly:                req.PenOnly,
+			IdentityHeaders:        req.IdentityHeaders,
+			ConfirmDangerousTarget: req.ConfirmDangerousTarget,
+		})
+		return
+	}
+
+	// Cross-pen share: split-plane orchestration across targetPen and primaryPen.
+	targetPen, ok := s.resolvePenByZone(w, rawTargetZone)
+	if !ok {
+		return
+	}
+	targetPubHex, ok := normalizePubKeyHex64(req.TargetNodePubKeyHex)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, errorResponse{
+			OK:    false,
+			Error: "valid 64-hex target_node_pubkey_hex is required for cross-pen share",
+		})
+		return
+	}
+
+	// 1. Pre-flight on target pen (fails closed before touching the console).
+	preCtx, preCancel := context.WithTimeout(r.Context(), 20*time.Second)
+	var preResp agent.DashboardMachinePreflightShareResp
+	err = s.callAgentRPC(preCtx, targetPen.Dir, targetPen.Config, http.MethodPost, "/pen-lock/dashboard/machine/preflight-share", agent.DashboardMachinePreflightShareReq{
+		TargetNodePubKeyHex: targetPubHex,
+		Name:                req.Name,
+		Private:             req.Private,
+	}, &preResp)
+	preCancel()
+	if err != nil {
+		s.writeAgentRPCError(w, "/pen-lock/dashboard/machine/preflight-share", err)
+		return
+	}
+
+	// 2. Relay share creation to the console via primary pen agent.
+	relayCtx, relayCancel := context.WithTimeout(r.Context(), 45*time.Second)
+	var relayResp agent.DashboardMachineRelayShareResp
+	err = s.callAgentRPC(relayCtx, primaryPen.Dir, primaryPen.Config, http.MethodPost, "/pen-lock/dashboard/machine/relay-share", agent.DashboardMachineRelayShareReq{
+		ConsoleFQDN:            fqdn,
+		TargetZone:             targetPen.Zone,
+		Name:                   req.Name,
+		Kind:                   targetType,
+		TargetType:             targetType,
+		Target:                 target,
+		Note:                   req.Note,
+		Private:                req.Private,
+		Unlisted:               req.Unlisted,
+		PenOnly:                req.PenOnly,
+		IdentityHeaders:        req.IdentityHeaders,
+		ConfirmDangerousTarget: req.ConfirmDangerousTarget,
+	}, &relayResp)
+	relayCancel()
+	if err != nil {
+		s.writeAgentRPCError(w, "/pen-lock/dashboard/machine/relay-share", err)
+		return
+	}
+
+	shareFQDN := strings.TrimSpace(relayResp.ShareFQDN)
+	if shareFQDN == "" {
+		shareFQDN = strings.TrimSpace(relayResp.FQDN)
+	}
+	shareURL := strings.TrimSpace(relayResp.URL)
+	if shareURL == "" && shareFQDN != "" {
+		shareURL = "https://" + shareFQDN + "/"
+	}
+	pendingPubHex := strings.TrimSpace(relayResp.NodePubKeyHex)
+	if pendingPubHex == "" && relayResp.PendingSiteApproval != nil {
+		pendingPubHex = strings.TrimSpace(relayResp.PendingSiteApproval.NodePubKeyHex)
+	}
+
+	// 3. Complete Pen Lock SiteAttestation on target pen agent.
+	attCtx, attCancel := context.WithTimeout(r.Context(), 30*time.Second)
+	var attestResp agent.DashboardMachineAttestShareResp
+	err = s.callAgentRPC(attCtx, targetPen.Dir, targetPen.Config, http.MethodPost, "/pen-lock/dashboard/machine/attest-share", agent.DashboardMachineAttestShareReq{
+		TargetNodePubKeyHex:  targetPubHex,
+		ShareFQDN:            shareFQDN,
+		RequestedName:        req.Name,
+		Private:              req.Private,
+		PendingNodePubKeyHex: pendingPubHex,
+	}, &attestResp)
+	attCancel()
+	if err != nil {
+		status := mapRPCErrorStatus(err)
+		if status == http.StatusBadRequest || status == http.StatusForbidden || status == http.StatusConflict {
+			s.writeAgentRPCError(w, "/pen-lock/dashboard/machine/attest-share", err)
+			return
+		}
+		writeJSON(w, http.StatusOK, agent.DashboardMachineShareResp{
+			OK:            true,
+			Share:         relayResp.Share,
+			FQDN:          shareFQDN,
+			URL:           shareURL,
+			Attested:      false,
+			AttestWarning: fmt.Sprintf("Share was created on the server, but automatic Pen Lock approval on %s failed: %s", link.ShortPenLabel(targetPen.Zone), penapi.SanitizeAPIErrorMsg(err.Error())),
+		})
+		return
+	}
+
+	finalFQDN := attestResp.FQDN
+	if finalFQDN == "" {
+		finalFQDN = shareFQDN
+	}
+	finalURL := attestResp.URL
+	if finalURL == "" {
+		finalURL = shareURL
+	}
+	writeJSON(w, http.StatusOK, agent.DashboardMachineShareResp{
+		OK:            true,
+		Share:         relayResp.Share,
+		FQDN:          finalFQDN,
+		URL:           finalURL,
+		Attested:      attestResp.Attested,
+		AttestWarning: attestResp.AttestWarning,
+	})
+}
+
+func (s *Server) handleServerStopShare(w http.ResponseWriter, r *http.Request) {
+	var req serverStopShareRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	primaryPen, ok := s.resolvePenByZone(w, req.PrimaryZone)
+	if !ok {
+		return
+	}
+	fqdn, err := validateConsoleFQDN(req.ConsoleFQDN)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+
+	req.FQDN = strings.TrimSpace(req.FQDN)
+	req.Name = strings.TrimSpace(req.Name)
+	if req.FQDN == "" && req.Name == "" {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "fqdn is required"})
+		return
+	}
+	rawTargetZone := strings.ToLower(strings.TrimSpace(req.TargetZone))
+
+	// Same-pen stop: delegate directly to primary pen's existing machine/stop-share RPC.
+	if rawTargetZone == "" || rawTargetZone == primaryPen.Zone {
+		s.proxyAgentJSON(w, r, primaryPen, 30*time.Second, http.MethodPost, "/pen-lock/dashboard/machine/stop-share", machineStopShareRequest{
+			ConsoleFQDN: fqdn,
+			Zone:        primaryPen.Zone,
+			FQDN:        req.FQDN,
+			Name:        req.Name,
+		})
+		return
+	}
+
+	// Cross-pen stop: verify on target -> relay stop on primary -> tombstone on target.
+	targetPen, ok := s.resolvePenByZone(w, rawTargetZone)
+	if !ok {
+		return
+	}
+	targetPubHex, ok := normalizePubKeyHex64(req.TargetNodePubKeyHex)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, errorResponse{
+			OK:    false,
+			Error: "valid 64-hex target_node_pubkey_hex is required for cross-pen stop-share",
+		})
+		return
+	}
+
+	// 1. Verify active site binding & server authorization on target pen.
+	verCtx, verCancel := context.WithTimeout(r.Context(), 20*time.Second)
+	var verifyResp agent.DashboardMachineVerifyStopShareResp
+	err = s.callAgentRPC(verCtx, targetPen.Dir, targetPen.Config, http.MethodPost, "/pen-lock/dashboard/machine/verify-stop-share", agent.DashboardMachineVerifyStopShareReq{
+		TargetNodePubKeyHex: targetPubHex,
+		FQDN:                req.FQDN,
+		Name:                req.Name,
+	}, &verifyResp)
+	verCancel()
+	if err != nil {
+		s.writeAgentRPCError(w, "/pen-lock/dashboard/machine/verify-stop-share", err)
+		return
+	}
+
+	shareFQDN := strings.TrimSpace(verifyResp.FQDN)
+	if shareFQDN == "" {
+		shareFQDN = req.FQDN
+	}
+
+	// 2. Relay stop-share to the console via primary pen agent.
+	relayCtx, relayCancel := context.WithTimeout(r.Context(), 30*time.Second)
+	var relayResp agent.DashboardMachineRelayStopShareResp
+	err = s.callAgentRPC(relayCtx, primaryPen.Dir, primaryPen.Config, http.MethodPost, "/pen-lock/dashboard/machine/relay-stop-share", agent.DashboardMachineRelayStopShareReq{
+		ConsoleFQDN: fqdn,
+		TargetZone:  targetPen.Zone,
+		FQDN:        shareFQDN,
+		Name:        verifyResp.ForwardName,
+	}, &relayResp)
+	relayCancel()
+	if err != nil {
+		s.writeAgentRPCError(w, "/pen-lock/dashboard/machine/relay-stop-share", err)
+		return
+	}
+
+	// 3. Best-effort Pen Lock site unshare tombstone on target pen agent.
+	unshareCtx, unshareCancel := context.WithTimeout(r.Context(), 20*time.Second)
+	var unshareResp agent.DashboardMachineUnshareSiteResp
+	err = s.callAgentRPC(unshareCtx, targetPen.Dir, targetPen.Config, http.MethodPost, "/pen-lock/dashboard/machine/unshare-site", agent.DashboardMachineUnshareSiteReq{
+		TargetNodePubKeyHex: targetPubHex,
+		FQDN:                shareFQDN,
+	}, &unshareResp)
+	unshareCancel()
+	if err != nil {
+		writeJSON(w, http.StatusOK, agent.DashboardMachineStopShareResp{
+			OK:              true,
+			UnsharedPenLock: false,
+			Warning:         fmt.Sprintf("Stopped share on server, but Pen Lock cleanup on %s failed: %s", link.ShortPenLabel(targetPen.Zone), penapi.SanitizeAPIErrorMsg(err.Error())),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, agent.DashboardMachineStopShareResp{
+		OK:              true,
+		UnsharedPenLock: unshareResp.UnsharedPenLock,
+		Warning:         unshareResp.Warning,
+	})
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {

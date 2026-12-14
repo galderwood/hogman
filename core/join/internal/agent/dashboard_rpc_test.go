@@ -156,6 +156,12 @@ func TestDashboardIPCAuthAndRouting(t *testing.T) {
 		"/pen-lock/dashboard/approve-machine",
 		"/pen-lock/dashboard/reject-node",
 		"/pen-lock/dashboard/machine/share",
+		"/pen-lock/dashboard/machine/preflight-share",
+		"/pen-lock/dashboard/machine/relay-share",
+		"/pen-lock/dashboard/machine/attest-share",
+		"/pen-lock/dashboard/machine/verify-stop-share",
+		"/pen-lock/dashboard/machine/relay-stop-share",
+		"/pen-lock/dashboard/machine/unshare-site",
 		"/pen-lock/dashboard/add-device",
 		"/pen-lock/dashboard/billing/renew",
 		"/pen-lock/dashboard/pen/delete",
@@ -3645,4 +3651,453 @@ func TestDashboardOverview_SharesOnlyServers(t *testing.T) {
 			t.Fatalf("machines[1] = %+v, want shares-only secondary-nas (id=32)", m1)
 		}
 	})
+}
+
+func TestDashboardCrossPenMachineSplitPlaneRPCs(t *testing.T) {
+	t.Parallel()
+	now := int64(1797264000)
+	primaryZone := "alpha.pens.example.test"
+	targetZone := "beta.pens.example.test"
+
+	primaryAgent, _, primEdPriv, _, primSID, primGenHash, _ := newLockedOwnerAgentFixture(t, primaryZone, now)
+	targetAgent, _, targEdPriv, _, targSID, targGenHash, _ := newLockedOwnerAgentFixture(t, targetZone, now)
+	primOwnerUID := uuid.Must(uuid.NewV7()).String()
+	targOwnerUID := uuid.Must(uuid.NewV7()).String()
+
+	// Server A has distinct node keys on alpha (primary console) and beta (secondary shares-only).
+	srvAlphaNP := key.NewNode().Public()
+	srvAlphaRaw := penlock.NodePublicBytes(srvAlphaNP)
+	srvBetaNP := key.NewNode().Public()
+	srvBetaRaw := penlock.NodePublicBytes(srvBetaNP)
+	srvBetaHex := hex.EncodeToString(srvBetaRaw[:])
+
+	// Server B on beta (used for cross-server rebind/stop rejection tests).
+	srvBOtherNP := key.NewNode().Public()
+	srvBOtherRaw := penlock.NodePublicBytes(srvBOtherNP)
+	srvBOtherHex := hex.EncodeToString(srvBOtherRaw[:])
+
+	// Unapproved server on beta (no DeviceAttestation).
+	unapprovedNP := key.NewNode().Public()
+	unapprovedRaw := penlock.NodePublicBytes(unapprovedNP)
+	unapprovedHex := hex.EncodeToString(unapprovedRaw[:])
+
+	// Approved personal device on beta (not KindServer!).
+	personalNP := key.NewNode().Public()
+	personalRaw := penlock.NodePublicBytes(personalNP)
+	personalHex := hex.EncodeToString(personalRaw[:])
+
+	approvedConsole := "c123456789ab." + primaryZone
+	if err := primaryAgent.PenLockMgr.MergeLocalDeviceAttestation(
+		signTestDeviceAtt(t, primEdPriv, primaryZone, primSID, primGenHash, srvAlphaRaw, primOwnerUID, "alice", penlock.KindServer, "studio-box", now-60, now+3600),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := primaryAgent.PenLockMgr.MergeLocalSiteAttestation(
+		signTestSiteAtt(t, primEdPriv, primaryZone, primSID, primGenHash, approvedConsole, srvAlphaRaw[:], primOwnerUID, 1, now-60, now+3600),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := targetAgent.PenLockMgr.MergeLocalDeviceAttestation(
+		signTestDeviceAtt(t, targEdPriv, targetZone, targSID, targGenHash, srvBetaRaw, targOwnerUID, "alice", penlock.KindServer, "studio-box", now-60, now+3600),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := targetAgent.PenLockMgr.MergeLocalDeviceAttestation(
+		signTestDeviceAtt(t, targEdPriv, targetZone, targSID, targGenHash, srvBOtherRaw, targOwnerUID, "alice", penlock.KindServer, "other-box", now-60, now+3600),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := targetAgent.PenLockMgr.MergeLocalDeviceAttestation(
+		signTestDeviceAtt(t, targEdPriv, targetZone, targSID, targGenHash, personalRaw, targOwnerUID, "alice", penlock.KindPersonal, "phone", now-60, now+3600),
+	); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-existing site on beta bound to Server B.
+	otherServerSite := "billing." + targetZone
+	if err := targetAgent.PenLockMgr.MergeLocalSiteAttestation(
+		signTestSiteAtt(t, targEdPriv, targetZone, targSID, targGenHash, otherServerSite, srvBOtherRaw[:], targOwnerUID, 1, now-60, now+3600),
+	); err != nil {
+		t.Fatal(err)
+	}
+	existingPrivateBeta := "abcd1234ef56." + targetZone
+	if err := targetAgent.PenLockMgr.MergeLocalSiteAttestation(
+		signTestSiteAtt(t, targEdPriv, targetZone, targSID, targGenHash, existingPrivateBeta, srvBOtherRaw[:], targOwnerUID, 1, now-60, now+3600),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		gotCreateReq remoteConsoleShareCreateReq
+		gotStopReq   remoteConsoleShareStopReq
+	)
+	primaryHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == "home."+primaryZone && r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state":
+			return jsonResp(http.StatusOK, `{}`), nil
+		case r.URL.Host == "home."+primaryZone && r.Method == http.MethodPost && r.URL.Path == "/api/pen-lock/state":
+			return jsonResp(http.StatusOK, `{"ok":true}`), nil
+		case r.URL.Host == approvedConsole && r.Method == http.MethodPost && r.URL.Path == "/api/shares":
+			dec := json.NewDecoder(r.Body)
+			dec.DisallowUnknownFields()
+			var cr remoteConsoleShareCreateReq
+			if err := dec.Decode(&cr); err != nil {
+				return jsonResp(http.StatusBadRequest, `{"ok":false,"error":"bad body"}`), nil
+			}
+			gotCreateReq = cr
+			if cr.Target == "6379" && cr.ConfirmDangerousTarget == "" {
+				return jsonResp(http.StatusConflict, `{"ok":false,"error":"dangerous target","code":"dangerous_target_confirmation_required","confirm_token":"confirm:6379","reason":"redis"}`), nil
+			}
+			if cr.Name == "hijack" {
+				return jsonResp(http.StatusCreated, `{"ok":true,"share":{"fqdn":"victim.`+cr.Zone+`"}}`), nil
+			}
+			fqdn := cr.Name + "." + cr.Zone
+			if cr.Private {
+				fqdn = "z9x8c7v6b5n4." + cr.Zone
+			}
+			return jsonResp(http.StatusCreated, `{"ok":true,"share":{"fqdn":"`+fqdn+`","name":"`+cr.Name+`","zone":"`+cr.Zone+`","target":"`+cr.Target+`"},"pending_site_approval":{"fqdn":"`+fqdn+`","node_pubkey_hex":"`+srvBetaHex+`"}}`), nil
+		case r.URL.Host == approvedConsole && r.Method == http.MethodPost && r.URL.Path == "/api/shares/stop":
+			dec := json.NewDecoder(r.Body)
+			dec.DisallowUnknownFields()
+			var sr remoteConsoleShareStopReq
+			if err := dec.Decode(&sr); err != nil {
+				return jsonResp(http.StatusBadRequest, `{"ok":false,"error":"bad body"}`), nil
+			}
+			gotStopReq = sr
+			return jsonResp(http.StatusOK, `{"ok":true,"fqdn":"`+sr.FQDN+`"}`), nil
+		default:
+			return jsonResp(http.StatusNotFound, `{"error":"not found"}`), nil
+		}
+	})}
+	targetHC := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == "home."+targetZone && r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state":
+			return jsonResp(http.StatusOK, `{}`), nil
+		case r.URL.Host == "home."+targetZone && r.Method == http.MethodPost && r.URL.Path == "/api/pen-lock/state":
+			return jsonResp(http.StatusOK, `{"ok":true}`), nil
+		default:
+			return jsonResp(http.StatusNotFound, `{"error":"not found"}`), nil
+		}
+	})}
+
+	// 1. End-to-end cross-pen share creation: preflight(beta) -> relay(alpha) -> attest(beta).
+	preResp, status, rerr := targetAgent.executeDashboardMachinePreflightShare(context.Background(), nil, nil, targetHC, DashboardMachinePreflightShareReq{
+		TargetNodePubKeyHex: srvBetaHex,
+		Name:                "photos",
+	})
+	if rerr != nil || status != http.StatusOK || !preResp.OK || preResp.Zone != targetZone || !preResp.PenLocked {
+		t.Fatalf("preflight-share happy path: status=%d err=%+v resp=%+v", status, rerr, preResp)
+	}
+
+	relayResp, status, rerr := primaryAgent.executeDashboardMachineRelayShare(context.Background(), nil, nil, primaryHC, DashboardMachineRelayShareReq{
+		ConsoleFQDN: approvedConsole,
+		TargetZone:  targetZone,
+		Name:        "photos",
+		Kind:        "folder",
+		Target:      "/home/alice/Photos",
+		Note:        "Shared album",
+	})
+	if rerr != nil || status != http.StatusOK || !relayResp.OK || relayResp.Attested ||
+		relayResp.ShareFQDN != "photos."+targetZone || relayResp.NodePubKeyHex != srvBetaHex {
+		t.Fatalf("relay-share cross-pen: status=%d err=%+v resp=%+v", status, rerr, relayResp)
+	}
+	if gotCreateReq.Zone != targetZone || gotCreateReq.Name != "photos" || gotCreateReq.Target != "/home/alice/Photos" {
+		t.Fatalf("relay-share forwarded payload = %+v", gotCreateReq)
+	}
+	// Primary zone MUST NOT have attested the target_zone site!
+	if _, perr := primaryAgent.PenLockMgr.ResolveVerifiedSite("photos."+targetZone, now); perr == nil {
+		t.Fatalf("primary pen must never attest target_zone site")
+	}
+
+	attResp, status, rerr := targetAgent.executeDashboardMachineAttestShare(context.Background(), nil, nil, targetHC, DashboardMachineAttestShareReq{
+		TargetNodePubKeyHex:  srvBetaHex,
+		ShareFQDN:            relayResp.ShareFQDN,
+		RequestedName:        "photos",
+		PendingNodePubKeyHex: relayResp.NodePubKeyHex,
+	})
+	if rerr != nil || status != http.StatusOK || !attResp.OK || !attResp.Attested || attResp.FQDN != "photos."+targetZone {
+		t.Fatalf("attest-share cross-pen: status=%d err=%+v resp=%+v", status, rerr, attResp)
+	}
+	resolved, err := targetAgent.PenLockMgr.ResolveVerifiedSite("photos."+targetZone, now)
+	if err != nil || resolved.NodePubKey != srvBetaRaw || resolved.Site.Attestation.OwnerOverride {
+		t.Fatalf("target pen site resolution = (%+v, %v), want srvBetaRaw with OwnerOverride=false", resolved, err)
+	}
+
+	// 2. End-to-end cross-pen stop: verify(beta) -> relay-stop(alpha) -> unshare-site(beta).
+	verResp, status, rerr := targetAgent.executeDashboardMachineVerifyStopShare(context.Background(), nil, nil, targetHC, DashboardMachineVerifyStopShareReq{
+		TargetNodePubKeyHex: srvBetaHex,
+		FQDN:                "photos." + targetZone,
+		Name:                "photos",
+	})
+	if rerr != nil || status != http.StatusOK || !verResp.OK || verResp.FQDN != "photos."+targetZone || verResp.ForwardName != "photos" {
+		t.Fatalf("verify-stop-share: status=%d err=%+v resp=%+v", status, rerr, verResp)
+	}
+	rStopResp, status, rerr := primaryAgent.executeDashboardMachineRelayStopShare(context.Background(), primaryHC, DashboardMachineRelayStopShareReq{
+		ConsoleFQDN: approvedConsole,
+		TargetZone:  targetZone,
+		FQDN:        verResp.FQDN,
+		Name:        verResp.ForwardName,
+	})
+	if rerr != nil || status != http.StatusOK || !rStopResp.OK || gotStopReq.Zone != targetZone || gotStopReq.FQDN != "photos."+targetZone {
+		t.Fatalf("relay-stop-share: status=%d err=%+v resp=%+v forwarded=%+v", status, rerr, rStopResp, gotStopReq)
+	}
+	unResp, status, rerr := targetAgent.executeDashboardMachineUnshareSite(context.Background(), nil, targetHC, DashboardMachineUnshareSiteReq{
+		TargetNodePubKeyHex: srvBetaHex,
+		FQDN:                "photos." + targetZone,
+	})
+	if rerr != nil || status != http.StatusOK || !unResp.OK || !unResp.UnsharedPenLock {
+		t.Fatalf("unshare-site: status=%d err=%+v resp=%+v", status, rerr, unResp)
+	}
+	if _, rerr := targetAgent.PenLockMgr.ResolveVerifiedSite("photos."+targetZone, now); !errors.Is(rerr, verify.ErrSiteUnshared) {
+		t.Fatalf("expected photos.%s tombstoned, got %v", targetZone, rerr)
+	}
+
+	// 3. Private cross-pen share creation & collision refusal.
+	privRelay, status, rerr := primaryAgent.executeDashboardMachineRelayShare(context.Background(), nil, nil, primaryHC, DashboardMachineRelayShareReq{
+		ConsoleFQDN: approvedConsole,
+		TargetZone:  targetZone,
+		Target:      "8080",
+		Private:     true,
+	})
+	if rerr != nil || status != http.StatusOK || privRelay.ShareFQDN != "z9x8c7v6b5n4."+targetZone {
+		t.Fatalf("private relay-share: status=%d err=%+v resp=%+v", status, rerr, privRelay)
+	}
+	privAtt, status, rerr := targetAgent.executeDashboardMachineAttestShare(context.Background(), nil, nil, targetHC, DashboardMachineAttestShareReq{
+		TargetNodePubKeyHex:  srvBetaHex,
+		ShareFQDN:            privRelay.ShareFQDN,
+		Private:              true,
+		PendingNodePubKeyHex: privRelay.NodePubKeyHex,
+	})
+	if rerr != nil || status != http.StatusOK || !privAtt.Attested {
+		t.Fatalf("private attest-share: status=%d err=%+v resp=%+v", status, rerr, privAtt)
+	}
+	// Colliding private share MUST fail 409 site_attestation_conflict.
+	if _, status, rerr := targetAgent.executeDashboardMachineAttestShare(context.Background(), nil, nil, targetHC, DashboardMachineAttestShareReq{
+		TargetNodePubKeyHex:  srvBetaHex,
+		ShareFQDN:            existingPrivateBeta,
+		Private:              true,
+		PendingNodePubKeyHex: srvBetaHex,
+	}); rerr == nil || status != http.StatusConflict || rerr.Code != "site_attestation_conflict" {
+		t.Fatalf("private collision attest-share: status=%d err=%+v, want 409 site_attestation_conflict", status, rerr)
+	}
+
+	// 4. Security negative tests!
+	// 4a. Unapproved server and non-server (personal) device MUST be rejected 403 on preflight, attest, and verify-stop!
+	for _, badPub := range []string{unapprovedHex, personalHex} {
+		if _, status, rerr := targetAgent.executeDashboardMachinePreflightShare(context.Background(), nil, nil, targetHC, DashboardMachinePreflightShareReq{
+			TargetNodePubKeyHex: badPub,
+			Name:                "wiki",
+		}); rerr == nil || status != http.StatusForbidden {
+			t.Fatalf("preflight-share(%s): status=%d err=%+v, want 403", badPub[:8], status, rerr)
+		}
+		if _, status, rerr := targetAgent.executeDashboardMachineAttestShare(context.Background(), nil, nil, targetHC, DashboardMachineAttestShareReq{
+			TargetNodePubKeyHex: badPub,
+			ShareFQDN:           "wiki." + targetZone,
+			RequestedName:       "wiki",
+		}); rerr == nil || status != http.StatusForbidden {
+			t.Fatalf("attest-share(%s): status=%d err=%+v, want 403", badPub[:8], status, rerr)
+		}
+		if _, status, rerr := targetAgent.executeDashboardMachineVerifyStopShare(context.Background(), nil, nil, targetHC, DashboardMachineVerifyStopShareReq{
+			TargetNodePubKeyHex: badPub,
+			FQDN:                "wiki." + targetZone,
+		}); rerr == nil || status != http.StatusForbidden {
+			t.Fatalf("verify-stop-share(%s): status=%d err=%+v, want 403", badPub[:8], status, rerr)
+		}
+	}
+
+	// 4b. Mismatched pending_node_pubkey_hex MUST fail closed 403 node_pubkey_mismatch!
+	if _, status, rerr := targetAgent.executeDashboardMachineAttestShare(context.Background(), nil, nil, targetHC, DashboardMachineAttestShareReq{
+		TargetNodePubKeyHex:  srvBetaHex,
+		ShareFQDN:            "wiki." + targetZone,
+		RequestedName:        "wiki",
+		PendingNodePubKeyHex: srvBOtherHex,
+	}); rerr == nil || status != http.StatusForbidden || rerr.Code != "node_pubkey_mismatch" {
+		t.Fatalf("mismatched pending_node_pubkey_hex: status=%d err=%+v, want 403 node_pubkey_mismatch", status, rerr)
+	}
+
+	// 4c. Cross-server site rebind MUST fail closed 409 site_attestation_conflict on BOTH preflight and attest!
+	if _, status, rerr := targetAgent.executeDashboardMachinePreflightShare(context.Background(), nil, nil, targetHC, DashboardMachinePreflightShareReq{
+		TargetNodePubKeyHex: srvBetaHex,
+		Name:                "billing",
+	}); rerr == nil || status != http.StatusConflict || rerr.Code != "site_attestation_conflict" {
+		t.Fatalf("cross-server preflight rebind: status=%d err=%+v, want 409 site_attestation_conflict", status, rerr)
+	}
+	if _, status, rerr := targetAgent.executeDashboardMachineAttestShare(context.Background(), nil, nil, targetHC, DashboardMachineAttestShareReq{
+		TargetNodePubKeyHex:  srvBetaHex,
+		ShareFQDN:            otherServerSite,
+		RequestedName:        "billing",
+		PendingNodePubKeyHex: srvBetaHex,
+	}); rerr == nil || status != http.StatusConflict || rerr.Code != "site_attestation_conflict" {
+		t.Fatalf("cross-server attest rebind: status=%d err=%+v, want 409 site_attestation_conflict", status, rerr)
+	}
+	// Verify Server B's binding was NOT modified.
+	if resB, err := targetAgent.PenLockMgr.ResolveVerifiedSite(otherServerSite, now); err != nil || resB.NodePubKey != srvBOtherRaw {
+		t.Fatalf("Server B site %s was modified: (%+v, %v)", otherServerSite, resB, err)
+	}
+
+	// 4d. Cross-server stop & unshare MUST fail closed 403!
+	if _, status, rerr := targetAgent.executeDashboardMachineVerifyStopShare(context.Background(), nil, nil, targetHC, DashboardMachineVerifyStopShareReq{
+		TargetNodePubKeyHex: srvBetaHex,
+		FQDN:                otherServerSite,
+	}); rerr == nil || status != http.StatusForbidden {
+		t.Fatalf("cross-server verify-stop-share: status=%d err=%+v, want 403", status, rerr)
+	}
+	if _, status, rerr := targetAgent.executeDashboardMachineUnshareSite(context.Background(), nil, targetHC, DashboardMachineUnshareSiteReq{
+		TargetNodePubKeyHex: srvBetaHex,
+		FQDN:                otherServerSite,
+	}); rerr == nil || status != http.StatusForbidden {
+		t.Fatalf("cross-server unshare-site: status=%d err=%+v, want 403", status, rerr)
+	}
+
+	// 4e. Unauthorized signer on target_zone (no active owner key & no delegation) MUST fail 403!
+	nonSignerTarget, _, nsEdPriv, _, nsSID, nsGenHash, _ := newLockedOwnerAgentFixture(t, targetZone, now)
+	nsUID := uuid.Must(uuid.NewV7()).String()
+	nonSignerTarget.StateStore = makeStateStoreWithOwnerKey(t, key.NewTLPrivate())
+	if err := nonSignerTarget.PenLockMgr.MergeLocalDeviceAttestation(
+		signTestDeviceAtt(t, nsEdPriv, targetZone, nsSID, nsGenHash, srvBetaRaw, nsUID, "alice", penlock.KindServer, "studio-box", now-60, now+3600),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, status, rerr := nonSignerTarget.executeDashboardMachinePreflightShare(context.Background(), nil, nil, targetHC, DashboardMachinePreflightShareReq{
+		TargetNodePubKeyHex: srvBetaHex,
+		Name:                "wiki",
+	}); rerr == nil || status != http.StatusForbidden {
+		t.Fatalf("non-signer preflight-share: status=%d err=%+v, want 403", status, rerr)
+	}
+	if _, status, rerr := nonSignerTarget.executeDashboardMachineAttestShare(context.Background(), nil, nil, targetHC, DashboardMachineAttestShareReq{
+		TargetNodePubKeyHex:  srvBetaHex,
+		ShareFQDN:            "wiki." + targetZone,
+		RequestedName:        "wiki",
+		PendingNodePubKeyHex: srvBetaHex,
+	}); rerr == nil || status != http.StatusForbidden {
+		t.Fatalf("non-signer attest-share: status=%d err=%+v, want 403", status, rerr)
+	}
+	if _, status, rerr := nonSignerTarget.executeDashboardMachineVerifyStopShare(context.Background(), nil, nil, targetHC, DashboardMachineVerifyStopShareReq{
+		TargetNodePubKeyHex: srvBetaHex,
+		FQDN:                "wiki." + targetZone,
+	}); rerr == nil || status != http.StatusForbidden {
+		t.Fatalf("non-signer verify-stop-share: status=%d err=%+v, want 403", status, rerr)
+	}
+
+	// 4f. Delegated member on target_zone: allowed for own server under <app>.bob.<zone>,
+	//     rejected for root <app>.<zone> and rejected for another member's server!
+	delegTarget, _, dEdPriv, _, dSID, dGenHash, _ := newLockedOwnerAgentFixture(t, targetZone, now)
+	dOwnerUID := uuid.Must(uuid.NewV7()).String()
+	delegTarget.StateStore = makeStateStoreWithOwnerKey(t, key.NewTLPrivate())
+	bobUID := uuid.Must(uuid.NewV7()).String()
+	_, bobPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobPub := bobPriv.Public().(ed25519.PublicKey)
+	if err := penlockrt.SaveMemberPrivateKey(delegTarget.Dir, bobPriv); err != nil {
+		t.Fatal(err)
+	}
+	bobDelRaw, err := penlock.SignMemberDelegation(dEdPriv, penlock.MemberDelegation{
+		Version:      penlock.SchemaVersion,
+		PenZone:      targetZone,
+		TKAStateID:   dSID[:],
+		MemberID:     bobUID,
+		Handle:       "bob",
+		MemberPubKey: bobPub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      dGenHash[:],
+		IssuedAt:     now - 50,
+		ExpiresAt:    now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dPin := delegTarget.PenLockMgr.PinStateSnapshot()
+	dPin.MemberDelegations[hex.EncodeToString(bobPub)] = base64.StdEncoding.EncodeToString(bobDelRaw)
+	if err := delegTarget.PenLockMgr.SetPinState(&dPin); err != nil {
+		t.Fatal(err)
+	}
+	if err := delegTarget.PenLockMgr.MergeLocalDeviceAttestation(
+		signTestDeviceAtt(t, dEdPriv, targetZone, dSID, dGenHash, srvBetaRaw, bobUID, "bob", penlock.KindServer, "bob-box", now-50, now+3600),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := delegTarget.PenLockMgr.MergeLocalDeviceAttestation(
+		signTestDeviceAtt(t, dEdPriv, targetZone, dSID, dGenHash, srvBOtherRaw, dOwnerUID, "alice", penlock.KindServer, "alice-box", now-50, now+3600),
+	); err != nil {
+		t.Fatal(err)
+	}
+	// Delegated member targeting own server under wiki.bob -> allowed!
+	if resp, status, rerr := delegTarget.executeDashboardMachinePreflightShare(context.Background(), nil, nil, targetHC, DashboardMachinePreflightShareReq{
+		TargetNodePubKeyHex: srvBetaHex,
+		Name:                "wiki.bob",
+	}); rerr != nil || status != http.StatusOK || !resp.OK {
+		t.Fatalf("delegated preflight own server wiki.bob: status=%d err=%+v resp=%+v", status, rerr, resp)
+	}
+	// Delegated member targeting root name -> 403!
+	if _, status, rerr := delegTarget.executeDashboardMachinePreflightShare(context.Background(), nil, nil, targetHC, DashboardMachinePreflightShareReq{
+		TargetNodePubKeyHex: srvBetaHex,
+		Name:                "wiki",
+	}); rerr == nil || status != http.StatusForbidden {
+		t.Fatalf("delegated preflight root name: status=%d err=%+v, want 403", status, rerr)
+	}
+	// Delegated member targeting Alice's server -> 403!
+	if _, status, rerr := delegTarget.executeDashboardMachinePreflightShare(context.Background(), nil, nil, targetHC, DashboardMachinePreflightShareReq{
+		TargetNodePubKeyHex: srvBOtherHex,
+		Name:                "wiki.bob",
+	}); rerr == nil || status != http.StatusForbidden {
+		t.Fatalf("delegated preflight other member server: status=%d err=%+v, want 403", status, rerr)
+	}
+
+	// 4g. Relay-share rejects compromised console hijack (502), propagates 409 dangerous target,
+	//     and relay-stop-share blocks self-lockout (403).
+	if _, status, rerr := primaryAgent.executeDashboardMachineRelayShare(context.Background(), nil, nil, primaryHC, DashboardMachineRelayShareReq{
+		ConsoleFQDN: approvedConsole,
+		TargetZone:  targetZone,
+		Name:        "hijack",
+		Target:      "8080",
+	}); rerr == nil || status != http.StatusBadGateway {
+		t.Fatalf("relay-share compromised console hijack: status=%d err=%+v, want 502", status, rerr)
+	}
+	if _, status, rerr := primaryAgent.executeDashboardMachineRelayShare(context.Background(), nil, nil, primaryHC, DashboardMachineRelayShareReq{
+		ConsoleFQDN: approvedConsole,
+		TargetZone:  targetZone,
+		Name:        "redis",
+		Target:      "6379",
+	}); rerr == nil || status != http.StatusConflict || rerr.Code != "dangerous_target_confirmation_required" || rerr.ConfirmToken != "confirm:6379" {
+		t.Fatalf("relay-share 409 dangerous target: status=%d err=%+v", status, rerr)
+	}
+	if _, status, rerr := primaryAgent.executeDashboardMachineRelayStopShare(context.Background(), primaryHC, DashboardMachineRelayStopShareReq{
+		ConsoleFQDN: approvedConsole,
+		TargetZone:  primaryZone,
+		FQDN:        approvedConsole,
+	}); rerr == nil || status != http.StatusForbidden {
+		t.Fatalf("relay-stop-share self-lockout: status=%d err=%+v, want 403", status, rerr)
+	}
+
+	// 5. Unlocked target_zone passes preflight/attest/unshare cleanly with pen_locked=false / attested=false.
+	unlockedDir := t.TempDir()
+	unlockedMgr, err := penlockrt.NewManager(unlockedDir, func() time.Time { return time.Unix(now, 0) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlockedTarget := New(&state.AgentConfig{Zone: targetZone}, nil)
+	unlockedTarget.PenLockMgr = unlockedMgr
+	unlockedTarget.Now = func() time.Time { return time.Unix(now, 0) }
+	if resp, status, rerr := unlockedTarget.executeDashboardMachinePreflightShare(context.Background(), nil, nil, nil, DashboardMachinePreflightShareReq{
+		TargetNodePubKeyHex: srvBetaHex,
+		Name:                "docs",
+	}); rerr != nil || status != http.StatusOK || !resp.OK || resp.PenLocked {
+		t.Fatalf("unlocked preflight-share: status=%d err=%+v resp=%+v", status, rerr, resp)
+	}
+	if resp, status, rerr := unlockedTarget.executeDashboardMachineAttestShare(context.Background(), nil, nil, nil, DashboardMachineAttestShareReq{
+		TargetNodePubKeyHex:  srvBetaHex,
+		ShareFQDN:            "docs." + targetZone,
+		RequestedName:        "docs",
+		PendingNodePubKeyHex: srvBetaHex,
+	}); rerr != nil || status != http.StatusOK || !resp.OK || resp.Attested {
+		t.Fatalf("unlocked attest-share: status=%d err=%+v resp=%+v", status, rerr, resp)
+	}
+	if resp, status, rerr := unlockedTarget.executeDashboardMachineUnshareSite(context.Background(), nil, nil, DashboardMachineUnshareSiteReq{
+		TargetNodePubKeyHex: srvBetaHex,
+		FQDN:                "docs." + targetZone,
+	}); rerr != nil || status != http.StatusOK || !resp.OK || resp.UnsharedPenLock {
+		t.Fatalf("unlocked unshare-site: status=%d err=%+v resp=%+v", status, rerr, resp)
+	}
 }

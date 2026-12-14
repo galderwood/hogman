@@ -1,1 +1,0 @@
-- `core/join`: detect slow or stalled binary downloads in `hogman update` and automatically retry on a fresh TCP connection (while allowing genuinely low-bandwidth transfers to complete on the final attempt), display live transfer speed and retry notices in the download spinner, and prune stale `.hogman-update-*` staging directories older than 1 hour.

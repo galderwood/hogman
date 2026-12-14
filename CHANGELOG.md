@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2026.12.14-554e9d8] - 2026-12-14
+
+### Added
+- `core/join`: replaced per-pen `my.<handle>.<pen>` local dashboard hosting with a single per-laptop key-bound admin URL (`https://admin-<id>.<parent-zone>/`) backed by a persistent Ed25519 identity (`admin-identity/key.json`) and a shared certificate store (`admin-certs/<parent-zone>/`) coordinated across running pen agents via OS file locks (`issuer.lock`) with automatic failover.
+- `core/join`: updated `penacme` DNS-01 requests to sign key-bound `admin_proof` challenges, updated `audit-certs` to verify local admin certificate serials against Certificate Transparency logs, updated PAC/native-host/status/`hogman ui` (`--loopback` fallback) for the unified admin URL, and registered each laptop's admin host label with `PUT /api/me/dashboard-host`.
+- `core/registrar` & `core/portal`: added key-bound `admin_proof` verification on `/api/acme/txt`, added `PUT /api/me/dashboard-host` and `dashboard_host` in `GET /api/me`, and updated the pen portal dashboard link to use `dashboard_host` (hiding it on devices without a local desktop dashboard).
+- `browser-ext` (0.1.4): routed verified `admin-<id>.<zone-suffix>` requests to the active local pen agent (failing closed when paused or for unknown `admin-*` hosts) and added an Open Dashboard button in the extension popup with no new manifest permissions.
+- `core/join`: added a top-level **My Servers** dashboard view listing each managed server once with its connected pens and active shares across pens, plus split-plane cross-pen sharing and stopping (with a **Share into pen** selector in folder and port share modals) verified strictly by `(zone, node_pubkey_hex)`, WireGuard proof-of-possession, and Pen Lock site attestation on the target pen.
+- `core/join`: made secondary pen server cards clickable (`Managed via <primary>`) when cryptographically matched to one of your managed servers, and displayed clear `Run by <handle>` read-only attribution on other members' servers.
+- `core/join`: persisted verified member Layer 1 `SigCredential` on first Pen Lock join and added delegated member self-approval of their own additional personal devices and servers (single-hop `SigRotation` with no wrapping key propagation and delegated `DeviceAttestation` clamped to delegation expiry), with `/api/me` lookup fallback for non-admin members.
+- `core/join`: emitted genesis-pinned non-URL Pen Lock join tokens from dashboard **Add a device** on locked pens, surfaced `can_approve_own_devices` and per-item `can_approve` gating in the dashboard while keeping owner-only controls locked to owners, and displayed the device verification code on `hogman join` when a newly joined personal device is waiting for Pen Lock approval.
+- `core/join`: added pinned and custom-CA HTTPS upstream support to `hogman share` (`--upstream-cert-sha256` for leaf SPKI SHA-256 pinning, `--upstream-ca` for per-share private CA bundles, and `--upstream-servername` for SNI/hostname verification), interactive trust-on-first-use confirmation for self-signed LAN certificates (failing closed on non-interactive terminals and on certificate changes), strict loopback/RFC 1918/ULA dial-time scoping for pinned and custom-CA HTTPS targets, and exact-origin `Location` redirect rewriting.
+- `core/join`: showed caller handle, role, and pending approval counts in `hogman status` (preserving existing proxy column layout and adding `handle`, `role`, and `pending_count` fields to `hogman status --json`) and added read-only `hogman members`, `hogman devices`, and `hogman pending` CLI commands (with `--pen` and `--json`) backed by the running pen agent's local Unix-socket IPC.
+
+### Changed
+- `core/join`: added passive web-app classification (`Known apps` vs `All ports` segmented toggle with counts and tighter row spacing) to "Running on this server" in the dashboard and machine console, recognizing common self-hosted apps by process/command line and filtering non-HTTP background daemons out of the default view.
+
+### Fixed
+- `core/join`: updated Pen Lock `LastSyncedUnix` during `SyncFromControl` when control returns verified Owner-signed artifacts (even if unchanged), preventing false 24-hour stale sync warnings on healthy quiet pens while preserving stale detection for empty, forged, rolled-back, or delegated-only responses and keeping `OwnerWatermarkUnix` strictly tied to Owner-signed `IssuedAt` timestamps.
+- `core/join`: clarified the Settings **Connection health** card to display `Connected` (or `Sync delayed` when a stale-sync warning is active) above `Last checked: <relative time>` and the pen address, and made the **Connect a server** box collapsible (auto-expanded when no servers are connected or waiting on a generated setup command, auto-collapsed once a server is connected).
+- `core/join`: showed approved shares-only servers (enrolled on a secondary pen or with `--no-console`) under Connected servers in the dashboard with a `Shares only` badge, `hogman share` hint, and working device removal, plus an animated spinner and disabled inputs while submitting folder or port shares.
+- `core/join`: allowed `hogman lock relink <handle>` to re-link active pre-Pen-Lock members who have no local Pen Lock attestations yet by falling back fail-closed to `/api/admin/members` (verifying active status, canonical UUIDv7, non-revocation, non-self identity, and H5 cross-handle UID uniqueness), binding Owner confirmation to exact `confirmed_member_uid`, merging the new `MemberDelegation` locally, and keeping `kick` and `demote` strictly local-only.
+- `core/join`: detected slow or stalled binary downloads in `hogman update` and automatically retried on a fresh TCP connection (while allowing genuinely low-bandwidth transfers to complete on the final attempt), displayed live transfer speed and retry notices in the download spinner, and pruned stale `.hogman-update-*` staging directories older than 1 hour.
+
 ## [2026.12.13-58b991f] - 2026-12-13
 
 ### Security

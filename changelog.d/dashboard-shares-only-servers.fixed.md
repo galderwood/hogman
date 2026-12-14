@@ -1,2 +1,0 @@
-- `core/join`: show approved shares-only servers (enrolled on a secondary pen or with `--no-console`) under Connected servers in the dashboard with a `Shares only` badge, `hogman share` hint, and working device removal, without requiring a remote console site entry.
-- `core/join`: show an animated spinner, disabled inputs, and a polite status message while submitting folder or port shares in the dashboard so HTTPS certificate issuance clearly looks in progress.

@@ -25,6 +25,20 @@ func (a *Agent) IsDeleted() bool {
 	return a.deleted
 }
 
+// DeletedCh returns a channel that is closed once this pen has been latched
+// into the permanently deleted state via MarkDeleted.
+func (a *Agent) DeletedCh() <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.deletedCh == nil {
+		a.deletedCh = make(chan struct{})
+		if a.deleted {
+			close(a.deletedCh)
+		}
+	}
+	return a.deletedCh
+}
+
 // MarkDeleted latches the pen into the permanently deleted state, disables
 // proxy traffic and PAC routing for this zone, and shuts down the mesh node
 // without removing any local config, login item, or data files.
@@ -39,6 +53,12 @@ func (a *Agent) MarkDeleted(since int64) {
 	a.needsLogin = false
 	a.ips = nil
 	a.err = "pen was deleted"
+	if a.deletedCh == nil {
+		a.deletedCh = make(chan struct{})
+	}
+	if !already {
+		close(a.deletedCh)
+	}
 	a.mu.Unlock()
 	if !already {
 		a.closeMesh()

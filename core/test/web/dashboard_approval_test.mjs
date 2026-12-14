@@ -1649,3 +1649,230 @@ test('My Servers view, cross-pen clickable secondary server card, Share into pen
     name: 'media',
   });
 });
+
+test('malicious console returning external or unverified zones in shares[] and servers[].shared_as[] NEVER renders clickable external <a> links', async () => {
+  const alphaZone = 'alpha.pens.example.test';
+  const betaZone = 'beta.pens.example.test';
+  const gammaZone = 'gamma.pens.example.test';
+  const alphaPubHex = '11'.repeat(32);
+  const betaPubHex = '22'.repeat(32);
+  const gammaPubHex = '44'.repeat(32);
+  const consoleFQDN = `c123456789ab.${alphaZone}`;
+  const serverID = `${alphaZone}|${consoleFQDN}`;
+
+  const serverSummary = {
+    id: serverID,
+    label: 'Studio Mac',
+    hostname: 'studio-mac',
+    platform: 'darwin/arm64',
+    primary_zone: alphaZone,
+    primary_short_name: 'alpha',
+    console_fqdn: consoleFQDN,
+    short_name: 'c123456789ab',
+    node_pubkey_hex: alphaPubHex,
+    online: true,
+    can_manage: true,
+    owner_handle: 'alice',
+    total_shares: 4,
+    pens: [
+      {
+        zone: alphaZone,
+        short_name: 'alpha',
+        primary: true,
+        node_pubkey_hex: alphaPubHex,
+        verified_in_pen: true,
+        can_share: true,
+        pen_locked: true,
+        share_count: 1,
+      },
+      {
+        zone: betaZone,
+        short_name: 'beta',
+        primary: false,
+        node_pubkey_hex: betaPubHex,
+        verified_in_pen: true,
+        can_share: true,
+        pen_locked: true,
+        share_count: 1,
+      },
+      {
+        zone: gammaZone,
+        short_name: 'gamma',
+        primary: false,
+        node_pubkey_hex: gammaPubHex,
+        verified_in_pen: false,
+        can_share: false,
+        pen_locked: true,
+        share_count: 1,
+      },
+    ],
+  };
+
+  const { byId } = await bootDashboardApp([], {
+    defaultZone: alphaZone,
+    pens: [
+      { zone: alphaZone, short_name: 'alpha', running: true, supports_dashboard: true, pending_count: 0 },
+      { zone: betaZone, short_name: 'beta', running: true, supports_dashboard: true, pending_count: 0 },
+      { zone: gammaZone, short_name: 'gamma', running: true, supports_dashboard: true, pending_count: 0 },
+    ],
+    overviewsByZone: {
+      [alphaZone]: {
+        pen: { zone: alphaZone, short_name: 'alpha', pen_lock_enabled: true },
+        me: {
+          handle: 'alice',
+          role: 'owner',
+          is_owner: true,
+          is_admin: true,
+          can_sign_penlock: true,
+          can_sign_sites: true,
+          owners: 1,
+        },
+        pending_approvals: [],
+        machines: [
+          {
+            console_fqdn: consoleFQDN,
+            short_name: 'c123456789ab',
+            display_name: 'Studio Mac',
+            device_name: 'studio-mac',
+            node_pubkey_hex: alphaPubHex,
+            member: 'alice',
+            approved: true,
+            needs_site_approval: false,
+            online: true,
+            can_manage: true,
+          },
+        ],
+        sites: [],
+        devices: [],
+        members: [],
+      },
+    },
+    serversPayload: {
+      servers: [serverSummary],
+      shares_only_links: {},
+    },
+    machineOverviewHandler: (payload) => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          mode: 'remote',
+          hostname: 'studio-mac',
+          platform: 'darwin/arm64',
+          primary_zone: payload.primary_zone,
+          console_fqdn: payload.console_fqdn,
+          pens: serverSummary.pens,
+          shares: [
+            {
+              fqdn: 'login.evil.example',
+              name: 'login',
+              zone: 'evil.example',
+              target: '8080',
+              folder: false,
+            },
+            {
+              fqdn: `phish.${gammaZone}`,
+              name: 'phish',
+              zone: gammaZone,
+              target: '8081',
+              folder: false,
+            },
+            {
+              fqdn: `docs.${alphaZone}`,
+              name: 'docs',
+              zone: alphaZone,
+              target: '/srv/docs',
+              folder: true,
+            },
+            {
+              fqdn: `media.${betaZone}`,
+              name: 'media',
+              zone: betaZone,
+              target: '8096',
+              folder: false,
+            },
+          ],
+          servers: [
+            {
+              port: 8096,
+              label: 'Media Server',
+              process: 'jellyfin',
+              known_app: true,
+              exposure: 'loopback',
+              blocked: false,
+              shared_as: [
+                { fqdn: 'login.evil.example', name: 'login', zone: 'evil.example' },
+                { fqdn: `phish.${gammaZone}`, name: 'phish', zone: gammaZone },
+                { fqdn: `media.${betaZone}`, name: 'media', zone: betaZone },
+              ],
+            },
+          ],
+        };
+      },
+    }),
+  });
+
+  // Open machine detail view for Studio Mac.
+  await byId.get('nav-my-servers').dispatch('click');
+  await flushMicrotasks();
+  const myList = byId.get('my-servers-list');
+  const openBtn = findButton(myList.children[0], 'Manage shares →') || myList.children[0];
+  await openBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('machine-detail-view').hidden, false);
+
+  function collectAnchors(node, out = []) {
+    if (!node) return out;
+    if (String(node.tag || node.tagName || '').toLowerCase() === 'a') {
+      out.push(node);
+    }
+    if (Array.isArray(node.children)) {
+      for (const ch of node.children) collectAnchors(ch, out);
+    }
+    return out;
+  }
+
+  const shareAnchors = collectAnchors(byId.get('machine-shares-list'));
+  const appAnchors = collectAnchors(byId.get('machine-apps-list'));
+  const allHrefs = [...shareAnchors, ...appAnchors].map((a) => String(a.href || ''));
+
+  // External evil.example and unverified gamma MUST NEVER appear as clickable hrefs!
+  assert.equal(
+    allHrefs.some((h) => h.includes('evil.example')),
+    false,
+    `unexpected external evil.example link rendered: ${JSON.stringify(allHrefs)}`
+  );
+  assert.equal(
+    allHrefs.some((h) => h.includes(gammaZone)),
+    false,
+    `unexpected unverified ${gammaZone} link rendered: ${JSON.stringify(allHrefs)}`
+  );
+
+  // Legitimate primary (alpha) and verified secondary (beta) links STILL render cleanly!
+  assert.equal(
+    shareAnchors.some((a) => String(a.href || '').startsWith(`https://docs.${alphaZone}`)),
+    true,
+    `expected primary alpha share link, got ${JSON.stringify(allHrefs)}`
+  );
+  assert.equal(
+    shareAnchors.some((a) => String(a.href || '').startsWith(`https://media.${betaZone}`)),
+    true,
+    `expected verified beta share link, got ${JSON.stringify(allHrefs)}`
+  );
+  assert.equal(
+    appAnchors.some((a) => String(a.href || '').startsWith(`https://media.${betaZone}`)),
+    true,
+    `expected verified beta app shared_as link, got ${JSON.stringify(allHrefs)}`
+  );
+
+  // Stop sharing buttons for evil.example and unverified gamma MUST be disabled!
+  const shareCards = byId.get('machine-shares-list').children;
+  for (const card of shareCards) {
+    const txt = collectText(card);
+    if (txt.includes('login') || txt.includes('phish')) {
+      const stopBtn = findButton(card, 'Stop sharing');
+      assert.ok(stopBtn, 'expected disabled Stop sharing button');
+      assert.equal(stopBtn.disabled, true, `Stop sharing must be disabled for untrusted share card: ${txt}`);
+    }
+  }
+});

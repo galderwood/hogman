@@ -27,6 +27,7 @@ import (
 	"tailscale.com/types/key"
 
 	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/peerstatus"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
@@ -451,6 +452,32 @@ type DashboardMachineUnshareSiteResp struct {
 	OK              bool   `json:"ok"`
 	UnsharedPenLock bool   `json:"unshared_penlock"`
 	Warning         string `json:"warning,omitempty"`
+}
+
+type DashboardMachineArmHostProofReq struct {
+	ConsoleFQDN string `json:"console_fqdn"`
+	TargetZone  string `json:"target_zone"`
+	Nonce       string `json:"nonce"`
+}
+
+type DashboardMachineArmHostProofResp struct {
+	OK                   bool   `json:"ok"`
+	PrimaryZone          string `json:"primary_zone"`
+	PrimaryNodePubKeyHex string `json:"primary_node_pubkey_hex"`
+	TargetZone           string `json:"target_zone"`
+	TargetNodePubKeyHex  string `json:"target_node_pubkey_hex"`
+}
+
+type DashboardMachineVerifyHostProofReq struct {
+	PrimaryZone          string `json:"primary_zone"`
+	PrimaryNodePubKeyHex string `json:"primary_node_pubkey_hex"`
+	TargetNodePubKeyHex  string `json:"target_node_pubkey_hex"`
+	Nonce                string `json:"nonce"`
+}
+
+type DashboardMachineVerifyHostProofResp struct {
+	OK       bool `json:"ok"`
+	Verified bool `json:"verified"`
 }
 
 type DashboardRemoteErrorResp struct {
@@ -4363,22 +4390,168 @@ func (a *Agent) executeDashboardMachineStopShare(
 
 // ------------------------------------ 8. Cross-Pen Split-Plane Machine RPCs --
 
-func parseStrictNodePubKeyHex64(raw string) ([penlock.PubKeySize]byte, string, error) {
+func parseStrictHex64PubKey(raw, fieldName string) ([penlock.PubKeySize]byte, string, error) {
 	var zero [penlock.PubKeySize]byte
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if len(s) != penlock.PubKeySize*2 {
-		return zero, "", errors.New("valid 64-hex target_node_pubkey_hex is required")
+		return zero, "", fmt.Errorf("valid 64-hex %s is required", fieldName)
 	}
 	b, err := hex.DecodeString(s)
 	if err != nil || len(b) != penlock.PubKeySize {
-		return zero, "", errors.New("valid 64-hex target_node_pubkey_hex is required")
+		return zero, "", fmt.Errorf("valid 64-hex %s is required", fieldName)
 	}
 	var pub32 [penlock.PubKeySize]byte
 	copy(pub32[:], b)
 	if pub32 == zero {
-		return zero, "", errors.New("target_node_pubkey_hex cannot be all zeros")
+		return zero, "", fmt.Errorf("%s cannot be all zeros", fieldName)
 	}
 	return pub32, s, nil
+}
+
+func parseStrictNodePubKeyHex64(raw string) ([penlock.PubKeySize]byte, string, error) {
+	return parseStrictHex64PubKey(raw, "target_node_pubkey_hex")
+}
+
+func parseStrictNonceHex64(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) != 64 {
+		return "", errors.New("valid 64-hex nonce is required")
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != 32 {
+		return "", errors.New("valid 64-hex nonce is required")
+	}
+	return s, nil
+}
+
+func (a *Agent) verifyLockedSameMemberOwnership(
+	ctx context.Context,
+	pin *penlockrt.PinState,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	vd verify.VerifiedDevice,
+) (int, *DashboardRemoteErrorResp) {
+	if statusFn == nil || pin == nil {
+		return http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: local device identity unavailable for same-member verification",
+		}
+	}
+	st, err := statusFn(ctx)
+	if err != nil || st == nil || st.Self == nil || st.Self.PublicKey.IsZero() {
+		return http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: local device identity unavailable for same-member verification",
+		}
+	}
+	selfPub32 := penlock.NodePublicBytes(st.Self.PublicKey)
+	selfHex := hex.EncodeToString(selfPub32[:])
+	nowUnix := a.now().Unix()
+	var callerMemberID string
+	for _, prefix := range []string{"direct:", "member:"} {
+		b64, ok := pin.DeviceAttestations[prefix+selfHex]
+		if !ok {
+			continue
+		}
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil {
+			continue
+		}
+		selfVD, verr := verify.VerifyDeviceAttestation(snap, rev, raw, selfPub32, nowUnix, pin.OwnerWatermarkUnix)
+		if verr == nil && selfVD.Attestation.Kind == penlock.KindPersonal && penlock.ValidateUUIDv7(selfVD.Attestation.MemberID) == nil {
+			callerMemberID = selfVD.Attestation.MemberID
+			break
+		}
+	}
+	if callerMemberID == "" {
+		return http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: verified local personal device attestation required for cross-pen access",
+		}
+	}
+	if vd.Attestation.MemberID == "" || callerMemberID != vd.Attestation.MemberID {
+		return http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: cross-pen target server does not belong to the local member",
+		}
+	}
+	return http.StatusOK, nil
+}
+
+func (a *Agent) verifyUnlockedSameMemberOwnership(
+	ctx context.Context,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	targetPub32 [penlock.PubKeySize]byte,
+) (int, *DashboardRemoteErrorResp) {
+	if statusFn == nil || hc == nil {
+		return http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: unable to verify target server ownership on unlocked pen",
+		}
+	}
+	st, err := statusFn(ctx)
+	if err != nil || st == nil {
+		return http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: local mesh status unavailable for ownership verification",
+		}
+	}
+	if st.Self != nil && !st.Self.PublicKey.IsZero() && penlock.NodePublicBytes(st.Self.PublicKey) == targetPub32 {
+		return http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: refusing to target personal device node key",
+		}
+	}
+	var peerShortName string
+	for _, p := range st.Peer {
+		if p == nil || p.Expired || p.PublicKey.IsZero() {
+			continue
+		}
+		if penlock.NodePublicBytes(p.PublicKey) == targetPub32 {
+			peerShortName = stripNodesSuffix(p.HostName, a.Cfg.Zone)
+			break
+		}
+	}
+	peerIP, _ := UniquePeerIPForNodeKey(st, targetPub32)
+
+	var meResp dashboardMeAPIResp
+	if code, err := homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/me", &meResp); err != nil {
+		stCode, msg := homeAPIErrorStatus(code, err)
+		return stCode, &DashboardRemoteErrorResp{Error: fmt.Sprintf("fetch /api/me: %s", msg)}
+	}
+	for i := range meResp.Devices {
+		d := &meResp.Devices[i]
+		if d.RemovedAt != nil {
+			continue
+		}
+		if meResp.ThisDevice.ID > 0 && d.ID == meResp.ThisDevice.ID {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(d.Kind), penlock.KindServer) {
+			continue
+		}
+		matched := false
+		if _, raw32, ok := parseNodeKeyCandidate(d.NodeKey); ok {
+			matched = raw32 == targetPub32
+		} else {
+			if peerShortName != "" && stripNodesSuffix(d.Name, a.Cfg.Zone) == peerShortName {
+				matched = true
+			} else if peerIP.IsValid() && strings.TrimSpace(d.IPv4) == peerIP.String() {
+				matched = true
+			}
+		}
+		if !matched {
+			continue
+		}
+		if meResp.Member.ID > 0 && d.MemberID > 0 && d.MemberID != meResp.Member.ID {
+			continue
+		}
+		if meResp.Member.UID != "" && d.MemberUID != "" && d.MemberUID != meResp.Member.UID {
+			continue
+		}
+		if meResp.Member.Handle != "" && d.Member != "" && !strings.EqualFold(strings.TrimSpace(d.Member), strings.TrimSpace(meResp.Member.Handle)) {
+			continue
+		}
+		return http.StatusOK, nil
+	}
+	return http.StatusForbidden, &DashboardRemoteErrorResp{
+		Error: "forbidden: cross-pen target server does not belong to the local member",
+	}
 }
 
 func verifyApprovedServerInPin(
@@ -4557,6 +4730,9 @@ func (a *Agent) executeDashboardMachinePreflightShare(
 		if rerr != nil {
 			return nil, status, rerr
 		}
+		if status, rerr := a.verifyLockedSameMemberOwnership(ctx, pin, snap, rev, statusFn, vd); rerr != nil {
+			return nil, status, rerr
+		}
 		nowUnix := a.now().Unix()
 		isOwner, signerPriv, del, _, serr := a.resolveLocalSiteSigner(pin, snap, rev, nowUnix)
 		if serr != nil {
@@ -4592,6 +4768,10 @@ func (a *Agent) executeDashboardMachinePreflightShare(
 					Code:  "site_attestation_conflict",
 				}
 			}
+		}
+	} else {
+		if status, rerr := a.verifyUnlockedSameMemberOwnership(ctx, statusFn, hc, targetPub32); rerr != nil {
+			return nil, status, rerr
 		}
 	}
 
@@ -4897,8 +5077,11 @@ func (a *Agent) executeDashboardMachineAttestShare(
 		}, http.StatusOK, nil
 	}
 
-	_, snap, _, _, status, rerr := a.verifyLockedTargetServer(ctx, lc, statusFn, hc, targetPub32, true)
+	pin, snap, rev, vd, status, rerr := a.verifyLockedTargetServer(ctx, lc, statusFn, hc, targetPub32, true)
 	if rerr != nil {
+		return nil, status, rerr
+	}
+	if status, rerr := a.verifyLockedSameMemberOwnership(ctx, pin, snap, rev, statusFn, vd); rerr != nil {
 		return nil, status, rerr
 	}
 
@@ -5007,6 +5190,9 @@ func (a *Agent) executeDashboardMachineVerifyStopShare(
 		if rerr != nil {
 			return nil, status, rerr
 		}
+		if status, rerr := a.verifyLockedSameMemberOwnership(ctx, pin, snap, rev, statusFn, vd); rerr != nil {
+			return nil, status, rerr
+		}
 		nowUnix := a.now().Unix()
 		isOwner, signerPriv, del, _, serr := a.resolveLocalSiteSigner(pin, snap, rev, nowUnix)
 		if serr != nil {
@@ -5033,6 +5219,10 @@ func (a *Agent) executeDashboardMachineVerifyStopShare(
 			return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
 				Error: fmt.Sprintf("forbidden: site %s is attested to a different server", shareFQDN),
 			}
+		}
+	} else {
+		if status, rerr := a.verifyUnlockedSameMemberOwnership(ctx, statusFn, hc, targetPub32); rerr != nil {
+			return nil, status, rerr
 		}
 	}
 
@@ -5140,12 +5330,12 @@ func (a *Agent) rpcDashboardMachineUnshareSite(w http.ResponseWriter, r *http.Re
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
-	_, statusFn, hc, status, err := a.dashboardLocalDeps()
+	lc, statusFn, hc, status, err := a.dashboardLocalDeps()
 	if err != nil {
 		writePenLockRPCError(w, status, err.Error())
 		return
 	}
-	resp, status, remoteErr := a.executeDashboardMachineUnshareSite(ctx, statusFn, hc, req)
+	resp, status, remoteErr := a.executeDashboardMachineUnshareSite(ctx, lc, statusFn, hc, req)
 	if remoteErr != nil {
 		writePenLockRPCJSON(w, status, remoteErr)
 		return
@@ -5155,6 +5345,7 @@ func (a *Agent) rpcDashboardMachineUnshareSite(w http.ResponseWriter, r *http.Re
 
 func (a *Agent) executeDashboardMachineUnshareSite(
 	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
 	statusFn func(context.Context) (*ipnstate.Status, error),
 	hc *http.Client,
 	req DashboardMachineUnshareSiteReq,
@@ -5180,16 +5371,31 @@ func (a *Agent) executeDashboardMachineUnshareSite(
 		}, http.StatusOK, nil
 	}
 
-	if hc != nil {
-		_, _ = a.PenLockMgr.SyncFromControl(ctx, hc, a.Cfg.Zone)
+	pin, snap, rev, vd, status, rerr := a.verifyLockedTargetServer(ctx, lc, statusFn, hc, targetPub32, true)
+	if rerr != nil {
+		return nil, status, rerr
 	}
-	pin, snap, rev, serr := a.PenLockMgr.Snapshots()
+	if status, rerr := a.verifyLockedSameMemberOwnership(ctx, pin, snap, rev, statusFn, vd); rerr != nil {
+		return nil, status, rerr
+	}
+	nowUnix := a.now().Unix()
+	isOwner, signerPriv, del, _, serr := a.resolveLocalSiteSigner(pin, snap, rev, nowUnix)
 	if serr != nil {
-		return nil, http.StatusConflict, &DashboardRemoteErrorResp{
-			Error: fmt.Sprintf("cannot verify site ownership for %s: %v", shareFQDN, serr),
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: serr.Error()}
+	}
+	clear(signerPriv)
+	if !isOwner {
+		if del.MemberID != vd.Attestation.MemberID {
+			return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+				Error: "forbidden: delegated member cannot unshare a site on another member's server",
+			}
+		}
+		if err := penlock.ValidateSiteFQDNForDelegation(shareFQDN, a.Cfg.Zone, del.Handle); err != nil {
+			return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: err.Error()}
 		}
 	}
-	existing, hasExisting, berr := resolveActiveSiteBinding(pin, snap, rev, shareFQDN, a.now().Unix())
+
+	existing, hasExisting, berr := resolveActiveSiteBinding(pin, snap, rev, shareFQDN, nowUnix)
 	if berr != nil {
 		return nil, http.StatusConflict, &DashboardRemoteErrorResp{
 			Error: fmt.Sprintf("cannot verify site ownership for %s: %v", shareFQDN, berr),
@@ -5206,5 +5412,312 @@ func (a *Agent) executeDashboardMachineUnshareSite(
 		OK:              true,
 		UnsharedPenLock: unsharedPenLock,
 		Warning:         warn,
+	}, http.StatusOK, nil
+}
+
+func (a *Agent) rpcDashboardMachineArmHostProof(w http.ResponseWriter, r *http.Request) {
+	var req DashboardMachineArmHostProofReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	_, _, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, remoteErr := a.executeDashboardMachineArmHostProof(ctx, hc, req)
+	if remoteErr != nil {
+		writePenLockRPCJSON(w, status, remoteErr)
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardMachineArmHostProof(
+	ctx context.Context,
+	hc *http.Client,
+	req DashboardMachineArmHostProofReq,
+) (*DashboardMachineArmHostProofResp, int, *DashboardRemoteErrorResp) {
+	normFQDN, primaryPub32, err := a.verifyApprovedConsoleFQDN(req.ConsoleFQDN)
+	if err != nil {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: err.Error()}
+	}
+	normLocalZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Cfg.Zone)), ".")
+	validatedTZ, zerr := link.ValidatePenQuery(strings.TrimSpace(req.TargetZone))
+	if zerr != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("invalid target_zone: %v", zerr),
+		}
+	}
+	targetZone := strings.TrimSuffix(strings.ToLower(validatedTZ), ".")
+	normNonce, nerr := parseStrictNonceHex64(req.Nonce)
+	if nerr != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: nerr.Error()}
+	}
+
+	rawResp, remoteStatus, remoteErr := a.doRemoteMachineRequest(ctx, hc, normFQDN, http.MethodPost, "/api/pens/host-proof", map[string]string{
+		"zone":  targetZone,
+		"nonce": normNonce,
+	})
+	if remoteErr != nil {
+		return nil, remoteStatus, remoteErr
+	}
+
+	var parsed struct {
+		OK                   bool   `json:"ok"`
+		PrimaryZone          string `json:"primary_zone"`
+		PrimaryNodePubKeyHex string `json:"primary_node_pubkey_hex"`
+		TargetZone           string `json:"target_zone"`
+		TargetNodePubKeyHex  string `json:"target_node_pubkey_hex"`
+	}
+	if err := json.Unmarshal(rawResp, &parsed); err != nil || !parsed.OK {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+			Error: "invalid host-proof response from remote machine console",
+		}
+	}
+	_, targetPubHex, perr := parseStrictHex64PubKey(parsed.TargetNodePubKeyHex, "target_node_pubkey_hex")
+	if perr != nil {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+			Error: "remote machine console returned invalid target_node_pubkey_hex",
+		}
+	}
+	if rpz := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(parsed.PrimaryZone)), "."); rpz != "" && rpz != normLocalZone {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: remote console primary_zone mismatch",
+		}
+	}
+	if rtz := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(parsed.TargetZone)), "."); rtz != "" && rtz != targetZone {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: remote console target_zone mismatch",
+		}
+	}
+	if rpp := strings.TrimSpace(parsed.PrimaryNodePubKeyHex); rpp != "" {
+		respPrimaryPub32, _, err := parseStrictHex64PubKey(rpp, "primary_node_pubkey_hex")
+		if err != nil || subtle.ConstantTimeCompare(respPrimaryPub32[:], primaryPub32[:]) != 1 {
+			return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+				Error: "forbidden: remote console primary_node_pubkey_hex mismatch",
+			}
+		}
+	}
+
+	return &DashboardMachineArmHostProofResp{
+		OK:                   true,
+		PrimaryZone:          normLocalZone,
+		PrimaryNodePubKeyHex: hex.EncodeToString(primaryPub32[:]),
+		TargetZone:           targetZone,
+		TargetNodePubKeyHex:  targetPubHex,
+	}, http.StatusOK, nil
+}
+
+func (a *Agent) rpcDashboardMachineVerifyHostProof(w http.ResponseWriter, r *http.Request) {
+	var req DashboardMachineVerifyHostProofReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	lc, statusFn, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, remoteErr := a.executeDashboardMachineVerifyHostProof(ctx, lc, statusFn, hc, req)
+	if remoteErr != nil {
+		writePenLockRPCJSON(w, status, remoteErr)
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardMachineVerifyHostProof(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	req DashboardMachineVerifyHostProofReq,
+) (*DashboardMachineVerifyHostProofResp, int, *DashboardRemoteErrorResp) {
+	if a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
+		return nil, http.StatusInternalServerError, &DashboardRemoteErrorResp{Error: "agent config missing zone"}
+	}
+	normLocalZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Cfg.Zone)), ".")
+	validatedPZ, zerr := link.ValidatePenQuery(strings.TrimSpace(req.PrimaryZone))
+	if zerr != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("invalid primary_zone: %v", zerr),
+		}
+	}
+	normPrimaryZone := strings.TrimSuffix(strings.ToLower(validatedPZ), ".")
+	wantPrimaryPub32, _, err := parseStrictHex64PubKey(req.PrimaryNodePubKeyHex, "primary_node_pubkey_hex")
+	if err != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: err.Error()}
+	}
+	targetPub32, _, err := parseStrictNodePubKeyHex64(req.TargetNodePubKeyHex)
+	if err != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: err.Error()}
+	}
+	normNonce, nerr := parseStrictNonceHex64(req.Nonce)
+	if nerr != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: nerr.Error()}
+	}
+
+	if a.PenLockMgr != nil && a.PenLockMgr.IsLocked() {
+		pin, snap, rev, vd, status, rerr := a.verifyLockedTargetServer(ctx, lc, statusFn, hc, targetPub32, true)
+		if rerr != nil {
+			return nil, status, rerr
+		}
+		if status, rerr := a.verifyLockedSameMemberOwnership(ctx, pin, snap, rev, statusFn, vd); rerr != nil {
+			return nil, status, rerr
+		}
+	} else {
+		if status, rerr := a.verifyUnlockedSameMemberOwnership(ctx, statusFn, hc, targetPub32); rerr != nil {
+			return nil, status, rerr
+		}
+	}
+
+	if statusFn == nil {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: local mesh status unavailable for host proof verification",
+		}
+	}
+	st, err := statusFn(ctx)
+	if err != nil || st == nil {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: failed to query local mesh status for host proof verification",
+		}
+	}
+	var peerOnline bool
+	for _, p := range st.Peer {
+		if p == nil || p.Expired || p.PublicKey.IsZero() {
+			continue
+		}
+		if penlock.NodePublicBytes(p.PublicKey) == targetPub32 {
+			peerOnline = p.Online
+			break
+		}
+	}
+	if !peerOnline {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: target server peer is offline in this pen",
+		}
+	}
+	targetIP, uerr := UniquePeerIPForNodeKey(st, targetPub32)
+	if uerr != nil || !targetIP.IsValid() || !targetIP.Is4() || targetIP == peerstatus.PenCoreIPv4 || !link.InMeshRanges(targetIP) {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: target server WireGuard IPv4 address could not be verified",
+		}
+	}
+
+	dialMesh := a.dialMeshFn()
+	if dialMesh == nil {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: WireGuard mesh dialer unavailable for host proof verification",
+		}
+	}
+	verifyPeerFn := a.verifyPeerNodeKeyForIPFn()
+	wantDialAddr := net.JoinHostPort(targetIP.String(), strconv.Itoa(penlockrt.RevLogWGPort))
+	proofClient := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(dctx context.Context, _, addr string) (net.Conn, error) {
+				if addr != wantDialAddr {
+					return nil, errors.New("unexpected host-proof dial destination")
+				}
+				conn, derr := dialMesh(dctx, "tcp", wantDialAddr)
+				if derr != nil {
+					return nil, derr
+				}
+				if verifyPeerFn != nil {
+					if verr := verifyPeerFn(dctx, targetIP, targetPub32); verr != nil {
+						_ = conn.Close()
+						return nil, verr
+					}
+				}
+				return conn, nil
+			},
+		},
+	}
+
+	bodyBytes, err := json.Marshal(map[string]string{"nonce": normNonce})
+	if err != nil {
+		return nil, http.StatusInternalServerError, &DashboardRemoteErrorResp{Error: "failed to encode host-proof request"}
+	}
+	reqURL := "http://" + wantDialAddr + penlockrt.HostProofPath
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, http.StatusInternalServerError, &DashboardRemoteErrorResp{Error: "failed to build host-proof request"}
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	httpResp, err := proofClient.Do(httpReq)
+	if err != nil {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("forbidden: target server failed host proof challenge: %s", penapi.SanitizeAPIErrorMsg(err.Error())),
+		}
+	}
+	defer httpResp.Body.Close()
+
+	rawResp, err := io.ReadAll(io.LimitReader(httpResp.Body, 4096+1))
+	if err != nil || len(rawResp) > 4096 {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: invalid host proof response size",
+		}
+	}
+	if httpResp.StatusCode != http.StatusOK {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("forbidden: target server rejected host proof challenge (HTTP %d)", httpResp.StatusCode),
+		}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(rawResp))
+	dec.DisallowUnknownFields()
+	var proofResp struct {
+		OK                   bool   `json:"ok"`
+		PrimaryZone          string `json:"primary_zone"`
+		PrimaryNodePubKeyHex string `json:"primary_node_pubkey_hex"`
+		TargetZone           string `json:"target_zone"`
+		TargetNodePubKeyHex  string `json:"target_node_pubkey_hex"`
+	}
+	if err := dec.Decode(&proofResp); err != nil || !proofResp.OK {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: invalid host proof response payload",
+		}
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: trailing data in host proof response",
+		}
+	}
+
+	respPrimaryZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(proofResp.PrimaryZone)), ".")
+	respTargetZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(proofResp.TargetZone)), ".")
+	respPrimaryPub32, _, err := parseStrictHex64PubKey(proofResp.PrimaryNodePubKeyHex, "primary_node_pubkey_hex")
+	if err != nil {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: "forbidden: invalid host proof primary key"}
+	}
+	respTargetPub32, _, err := parseStrictNodePubKeyHex64(proofResp.TargetNodePubKeyHex)
+	if err != nil {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: "forbidden: invalid host proof target key"}
+	}
+
+	if subtle.ConstantTimeCompare([]byte(respPrimaryZone), []byte(normPrimaryZone)) != 1 ||
+		subtle.ConstantTimeCompare(respPrimaryPub32[:], wantPrimaryPub32[:]) != 1 ||
+		subtle.ConstantTimeCompare([]byte(respTargetZone), []byte(normLocalZone)) != 1 ||
+		subtle.ConstantTimeCompare(respTargetPub32[:], targetPub32[:]) != 1 {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: host proof cryptographic binding mismatch",
+		}
+	}
+
+	return &DashboardMachineVerifyHostProofResp{
+		OK:       true,
+		Verified: true,
 	}, http.StatusOK, nil
 }

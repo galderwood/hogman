@@ -39,8 +39,10 @@ const (
 	maxAuthFailures     = 16
 	maxEmbeddedSessions = 32
 	embeddedSessionTTL  = 12 * time.Hour
-	defaultProbeWindow  = 6 * time.Second
-	maxProbeWorkers     = 8
+	defaultProbeWindow    = 6 * time.Second
+	maxProbeWorkers       = 8
+	hostProofCacheTTL     = 60 * time.Second
+	maxHostProofCacheSize = 256
 
 	strictCSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 )
@@ -61,6 +63,13 @@ type sessionPair struct {
 	bearer    string
 	csrf      string
 	expiresAt time.Time
+}
+
+type hostProofCacheKey struct {
+	primaryZone  string
+	consoleFQDN  string
+	targetZone   string
+	targetPubHex string
 }
 
 // ServerOptions configures the local unified Hogman dashboard server.
@@ -102,6 +111,9 @@ type Server struct {
 	httpSrv          *http.Server
 	serveDone        chan struct{}
 	stopWatch        chan struct{}
+
+	hostProofMu    sync.Mutex
+	hostProofCache map[hostProofCacheKey]time.Time
 
 	mux     *http.ServeMux
 	handler http.Handler
@@ -1707,11 +1719,32 @@ func normalizePubKeyHex64(raw string) (string, bool) {
 	return s, true
 }
 
-func canShareOnPen(ov *agent.DashboardOverviewDTO, m agent.DashboardMachineDTO) bool {
+func isSameMemberMachine(ov *agent.DashboardOverviewDTO, m agent.DashboardMachineDTO) bool {
+	if ov == nil {
+		return false
+	}
+	mUID := strings.TrimSpace(m.MemberUID)
+	meUID := strings.TrimSpace(ov.Me.MemberUID)
+	if ov.Pen.PenLockEnabled {
+		// On locked pens, require strict MemberUID equality (never fall back to display handle).
+		return mUID != "" && meUID != "" && mUID == meUID
+	}
+	if mUID != "" && meUID != "" {
+		return mUID == meUID
+	}
+	mHandle := strings.TrimSpace(m.Member)
+	meHandle := strings.TrimSpace(ov.Me.Handle)
+	return mHandle != "" && meHandle != "" && strings.EqualFold(mHandle, meHandle)
+}
+
+func canShareOnPen(ov *agent.DashboardOverviewDTO, m agent.DashboardMachineDTO, isSecondary bool) bool {
 	if ov == nil || !m.Approved || m.NeedsSiteApproval {
 		return false
 	}
 	if strings.EqualFold(strings.TrimSpace(ov.Me.BillingState), "renew_only") {
+		return false
+	}
+	if isSecondary && !isSameMemberMachine(ov, m) {
 		return false
 	}
 	if ov.Pen.PenLockEnabled {
@@ -1719,16 +1752,138 @@ func canShareOnPen(ov *agent.DashboardOverviewDTO, m agent.DashboardMachineDTO) 
 			return true
 		}
 		if ov.Me.CanSignSites {
-			if m.MemberUID != "" && ov.Me.MemberUID != "" {
-				return m.MemberUID == ov.Me.MemberUID
-			}
-			if m.Member != "" && ov.Me.Handle != "" {
-				return strings.EqualFold(strings.TrimSpace(m.Member), strings.TrimSpace(ov.Me.Handle))
-			}
+			return isSameMemberMachine(ov, m)
 		}
 		return false
 	}
 	return m.CanManage
+}
+
+func (s *Server) verifyCrossPenHostBinding(
+	ctx context.Context,
+	primaryPen state.InstalledPen,
+	consoleFQDN string,
+	targetPen state.InstalledPen,
+	targetPubHex string,
+	allowCache bool,
+) error {
+	normPrimaryZone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(primaryPen.Zone), "."))
+	normConsoleFQDN := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(consoleFQDN), "."))
+	normTargetZone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(targetPen.Zone), "."))
+	normTargetPub, ok := normalizePubKeyHex64(targetPubHex)
+	if normPrimaryZone == "" || normConsoleFQDN == "" || normTargetZone == "" || !ok {
+		return &agent.PenLockRPCError{
+			Status: http.StatusForbidden,
+			Msg:    "forbidden: invalid cross-pen host proof parameters",
+		}
+	}
+
+	nowFn := s.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	key := hostProofCacheKey{
+		primaryZone:  normPrimaryZone,
+		consoleFQDN:  normConsoleFQDN,
+		targetZone:   normTargetZone,
+		targetPubHex: normTargetPub,
+	}
+	if allowCache {
+		now := nowFn()
+		s.hostProofMu.Lock()
+		for k, exp := range s.hostProofCache {
+			if !now.Before(exp) {
+				delete(s.hostProofCache, k)
+			}
+		}
+		if exp, exists := s.hostProofCache[key]; exists && now.Before(exp) {
+			s.hostProofMu.Unlock()
+			return nil
+		}
+		s.hostProofMu.Unlock()
+	}
+
+	var nonceBytes [32]byte
+	if _, err := rand.Read(nonceBytes[:]); err != nil {
+		return fmt.Errorf("generate host proof nonce: %w", err)
+	}
+	nonceHex := hex.EncodeToString(nonceBytes[:])
+
+	var armResp agent.DashboardMachineArmHostProofResp
+	if err := s.callAgentRPC(ctx, primaryPen.Dir, primaryPen.Config, http.MethodPost, "/pen-lock/dashboard/machine/arm-host-proof", agent.DashboardMachineArmHostProofReq{
+		ConsoleFQDN: normConsoleFQDN,
+		TargetZone:  normTargetZone,
+		Nonce:       nonceHex,
+	}, &armResp); err != nil {
+		return err
+	}
+	if !armResp.OK {
+		return &agent.PenLockRPCError{
+			Status: http.StatusForbidden,
+			Msg:    "forbidden: primary console rejected cross-pen host proof arming",
+		}
+	}
+	armPrimaryPubHex, ok := normalizePubKeyHex64(armResp.PrimaryNodePubKeyHex)
+	if !ok {
+		return &agent.PenLockRPCError{
+			Status: http.StatusForbidden,
+			Msg:    "forbidden: primary pen returned invalid primary_node_pubkey_hex",
+		}
+	}
+	armTargetPubHex, ok := normalizePubKeyHex64(armResp.TargetNodePubKeyHex)
+	if !ok || subtle.ConstantTimeCompare([]byte(armTargetPubHex), []byte(normTargetPub)) != 1 {
+		return &agent.PenLockRPCError{
+			Status: http.StatusForbidden,
+			Msg:    "forbidden: cross-pen host proof target node key mismatch",
+		}
+	}
+
+	var verResp agent.DashboardMachineVerifyHostProofResp
+	if err := s.callAgentRPC(ctx, targetPen.Dir, targetPen.Config, http.MethodPost, "/pen-lock/dashboard/machine/verify-host-proof", agent.DashboardMachineVerifyHostProofReq{
+		PrimaryZone:          normPrimaryZone,
+		PrimaryNodePubKeyHex: armPrimaryPubHex,
+		TargetNodePubKeyHex:  normTargetPub,
+		Nonce:                nonceHex,
+	}, &verResp); err != nil {
+		return err
+	}
+	if !verResp.OK || !verResp.Verified {
+		return &agent.PenLockRPCError{
+			Status: http.StatusForbidden,
+			Msg:    "forbidden: target pen rejected cross-pen host proof",
+		}
+	}
+
+	now := nowFn()
+	s.hostProofMu.Lock()
+	if s.hostProofCache == nil {
+		s.hostProofCache = make(map[hostProofCacheKey]time.Time)
+	}
+	for k, exp := range s.hostProofCache {
+		if !now.Before(exp) {
+			delete(s.hostProofCache, k)
+		}
+	}
+	if _, exists := s.hostProofCache[key]; !exists && len(s.hostProofCache) >= maxHostProofCacheSize {
+		var (
+			oldestKey hostProofCacheKey
+			oldestExp time.Time
+			hasOldest bool
+		)
+		for k, exp := range s.hostProofCache {
+			if !hasOldest || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+				hasOldest = true
+			}
+		}
+		if hasOldest {
+			delete(s.hostProofCache, oldestKey)
+		}
+	}
+	s.hostProofCache[key] = now.Add(hostProofCacheTTL)
+	s.hostProofMu.Unlock()
+	return nil
 }
 
 func findVerifiedMachineByPubKey(ov *agent.DashboardOverviewDTO, wantPubHex string) (*agent.DashboardMachineDTO, bool) {
@@ -1827,6 +1982,10 @@ func countNonConsoleShares(shares []remoteConsoleShareView, filterZone string, c
 
 func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 	scanned := state.ScanInstalledPens(s.configBase)
+	installedByZone := make(map[string]state.InstalledPen, len(scanned.Pens))
+	for _, p := range scanned.Pens {
+		installedByZone[p.Zone] = p
+	}
 	overviewsByZone := s.fetchPenOverviews(r.Context(), scanned.Pens)
 
 	type consoleCandidate struct {
@@ -1929,7 +2088,7 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 				Primary:       true,
 				NodePubKeyHex: primaryPubHex,
 				VerifiedInPen: hasPrimaryPub && c.machine.Approved,
-				CanShare:      hasPrimaryPub && canShareOnPen(c.penOv, c.machine),
+				CanShare:      hasPrimaryPub && canShareOnPen(c.penOv, c.machine, false),
 				PenLocked:     c.penOv.Pen.PenLockEnabled,
 				ShareCount:    0,
 			}
@@ -1978,14 +2137,29 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 			var matchedMachine *agent.DashboardMachineDTO
 
 			if targetOv, exists := overviewsByZone[cpZone]; exists && hasCPPub {
-				// Prevent a compromised console from spoofing a different primary pen key.
-				if cpZone == c.pen.Zone && hasPrimaryPub && cpPubHex != primaryPubHex {
-					verifiedInPen = false
-				} else if tm, ok := findVerifiedMachineByPubKey(targetOv, cpPubHex); ok {
-					verifiedInPen = true
-					matchedMachine = tm
-					penLocked = targetOv.Pen.PenLockEnabled
-					canShare = canShareOnPen(targetOv, *tm)
+				// Prevent a compromised console from spoofing a different primary pen key
+				// or claiming another host/member's node_pubkey_hex on a secondary pen.
+				if cpZone == c.pen.Zone {
+					if (!hasPrimaryPub || cpPubHex == primaryPubHex) {
+						if tm, ok := findVerifiedMachineByPubKey(targetOv, cpPubHex); ok {
+							verifiedInPen = true
+							matchedMachine = tm
+							penLocked = targetOv.Pen.PenLockEnabled
+							canShare = canShareOnPen(targetOv, *tm, false)
+						}
+					}
+				} else if targetPen, installed := installedByZone[cpZone]; installed {
+					if tm, ok := findVerifiedMachineByPubKey(targetOv, cpPubHex); ok && isSameMemberMachine(targetOv, *tm) {
+						proofCtx, proofCancel := context.WithTimeout(r.Context(), s.probeTimeout)
+						proofErr := s.verifyCrossPenHostBinding(proofCtx, c.pen, c.fqdn, targetPen, cpPubHex, true)
+						proofCancel()
+						if proofErr == nil {
+							verifiedInPen = true
+							matchedMachine = tm
+							penLocked = targetOv.Pen.PenLockEnabled
+							canShare = canShareOnPen(targetOv, *tm, true)
+						}
+					}
 				}
 			}
 
@@ -2028,7 +2202,7 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request) {
 				Primary:       true,
 				NodePubKeyHex: primaryPubHex,
 				VerifiedInPen: hasPrimaryPub && c.machine.Approved,
-				CanShare:      hasPrimaryPub && canShareOnPen(c.penOv, c.machine),
+				CanShare:      hasPrimaryPub && canShareOnPen(c.penOv, c.machine, false),
 				PenLocked:     c.penOv.Pen.PenLockEnabled,
 				ShareCount:    countNonConsoleShares(cov.Shares, c.pen.Zone, consoleFQDNs),
 			})
@@ -2197,12 +2371,25 @@ func (s *Server) handleServerOverview(w http.ResponseWriter, r *http.Request) {
 		penLocked, _ := rp["pen_locked"].(bool)
 
 		if targetOv, exists := overviewsByZone[cpZone]; exists && hasCPPub {
-			if cpZone == primaryPen.Zone && hasPrimaryPub && cpPubHex != primaryPubHex {
-				verifiedInPen = false
-			} else if tm, found := findVerifiedMachineByPubKey(targetOv, cpPubHex); found {
-				verifiedInPen = true
-				penLocked = targetOv.Pen.PenLockEnabled
-				canShare = canShareOnPen(targetOv, *tm)
+			if cpZone == primaryPen.Zone {
+				if (!hasPrimaryPub || cpPubHex == primaryPubHex) {
+					if tm, found := findVerifiedMachineByPubKey(targetOv, cpPubHex); found {
+						verifiedInPen = true
+						penLocked = targetOv.Pen.PenLockEnabled
+						canShare = canShareOnPen(targetOv, *tm, false)
+					}
+				}
+			} else if targetPen, installed := installedByZone[cpZone]; installed {
+				if tm, found := findVerifiedMachineByPubKey(targetOv, cpPubHex); found && isSameMemberMachine(targetOv, *tm) {
+					proofCtx, proofCancel := context.WithTimeout(ctx, s.probeTimeout)
+					proofErr := s.verifyCrossPenHostBinding(proofCtx, primaryPen, fqdn, targetPen, cpPubHex, true)
+					proofCancel()
+					if proofErr == nil {
+						verifiedInPen = true
+						penLocked = targetOv.Pen.PenLockEnabled
+						canShare = canShareOnPen(targetOv, *tm, true)
+					}
+				}
 			}
 		}
 
@@ -2227,7 +2414,7 @@ func (s *Server) handleServerOverview(w http.ResponseWriter, r *http.Request) {
 	if !seenZones[primaryPen.Zone] {
 		primaryOv := overviewsByZone[primaryPen.Zone]
 		penLocked := primaryOv != nil && primaryOv.Pen.PenLockEnabled
-		canShare := primaryMach != nil && hasPrimaryPub && canShareOnPen(primaryOv, *primaryMach)
+		canShare := primaryMach != nil && hasPrimaryPub && canShareOnPen(primaryOv, *primaryMach, false)
 		enrichedPens = append(enrichedPens, map[string]any{
 			"zone":            primaryPen.Zone,
 			"short_name":      link.ShortPenLabel(primaryPen.Zone),
@@ -2351,6 +2538,16 @@ func (s *Server) handleServerShare(w http.ResponseWriter, r *http.Request) {
 			OK:    false,
 			Error: "valid 64-hex target_node_pubkey_hex is required for cross-pen share",
 		})
+		return
+	}
+
+	// 0. Cryptographically prove that primaryPen's console and targetPen's
+	// targetPubHex reside on the same hostd daemon (fresh uncached challenge!).
+	proofCtx, proofCancel := context.WithTimeout(r.Context(), 15*time.Second)
+	err = s.verifyCrossPenHostBinding(proofCtx, primaryPen, fqdn, targetPen, targetPubHex, false)
+	proofCancel()
+	if err != nil {
+		s.writeAgentRPCError(w, "/pen-lock/dashboard/machine/verify-host-proof", err)
 		return
 	}
 
@@ -2496,6 +2693,16 @@ func (s *Server) handleServerStopShare(w http.ResponseWriter, r *http.Request) {
 			OK:    false,
 			Error: "valid 64-hex target_node_pubkey_hex is required for cross-pen stop-share",
 		})
+		return
+	}
+
+	// 0. Cryptographically prove that primaryPen's console and targetPen's
+	// targetPubHex reside on the same hostd daemon (fresh uncached challenge!).
+	proofCtx, proofCancel := context.WithTimeout(r.Context(), 15*time.Second)
+	err = s.verifyCrossPenHostBinding(proofCtx, primaryPen, fqdn, targetPen, targetPubHex, false)
+	proofCancel()
+	if err != nil {
+		s.writeAgentRPCError(w, "/pen-lock/dashboard/machine/verify-host-proof", err)
 		return
 	}
 

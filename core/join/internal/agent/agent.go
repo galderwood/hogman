@@ -87,17 +87,19 @@ type Agent struct {
 	penLockLastSyncAt   time.Time
 	penLockSyncInFlight chan struct{}
 
-	localDashMu      sync.RWMutex
-	adminIdentity    *state.AdminIdentity
-	localDashGetCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
-	localDashCertErr string
-	localDashReady   bool
+	localDashMu                 sync.RWMutex
+	adminIdentity               *state.AdminIdentity
+	localDashGetCert            func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+	localDashCertErr            string
+	localDashReady              bool
+	testLocalDashMeshHTTPClient func() (*http.Client, error)
 
 	mu                 sync.Mutex
 	dialCache          *dialCache
 	penLockGatePending bool
 	up                 bool
 	deleted            bool
+	deletedCh          chan struct{}
 	deletedSince       int64
 	needsLogin         bool
 	startupFailed      bool
@@ -121,6 +123,7 @@ func New(c *state.AgentConfig, node *tsnet.Server) *Agent {
 		DialCacheTTL:           DefaultDialCacheTTL,
 		Now:                    time.Now,
 		controlFailCh:          make(chan struct{}, 1),
+		deletedCh:              make(chan struct{}),
 		dialCache:              newDialCache(),
 		ProbePenStatus: func(loginServer, caFile, caPEM string) penapi.PenStatus {
 			return penapi.ProbePenStatus(loginServer, caFile, caPEM, 4*time.Second)

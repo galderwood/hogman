@@ -153,6 +153,20 @@ func (b *fakeBackend) StopShare(_ context.Context, zone, fqdn string) error {
 	return hostd.ErrPenNotFound
 }
 
+func (b *fakeBackend) ArmCrossPenHostProof(_ context.Context, targetZone, nonceHex string) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, p := range b.status.Pens {
+		if strings.EqualFold(p.Zone, targetZone) {
+			if p.NodePubKeyHex != "" {
+				return p.NodePubKeyHex, nil
+			}
+			return strings.Repeat("bb", 32), nil
+		}
+	}
+	return "", hostd.ErrPenNotFound
+}
+
 func assertStrictSecurityHeaders(t *testing.T, h http.Header) {
 	t.Helper()
 	want := map[string]string{
@@ -1674,5 +1688,156 @@ func TestConsoleRejectsUpstreamTLSAndInsecureFields(t *testing.T) {
 		if strings.Contains(ovBody, hidden) {
 			t.Fatalf("remote GET /api/overview leaked %q: %s", hidden, ovBody)
 		}
+	}
+}
+
+func TestRemoteConsolePenHostProofAuthAndValidation(t *testing.T) {
+	t.Parallel()
+
+	alphaZone := "alpha.pens.example.test"
+	betaZone := "beta.pens.example.test"
+	alphaPubHex := strings.Repeat("11", 32)
+	betaPubHex := strings.Repeat("22", 32)
+	consoleFQDN := "c123456789ab." + alphaZone
+	ownerUID := uuid.Must(uuid.NewV7())
+	ownerKey := key.NewNode().Public()
+	ownerIP := netip.MustParseAddr("100.64.0.61")
+
+	backend := &fakeBackend{
+		status: hostd.DaemonStatus{
+			Running:    true,
+			PrimaryPen: alphaZone,
+			Pens: []hostd.PenSummary{
+				{
+					Zone:           alphaZone,
+					Running:        true,
+					Primary:        true,
+					PenLocked:      true,
+					OwnerMemberUID: ownerUID.String(),
+					ConsoleFQDN:    consoleFQDN,
+					ConsoleEnabled: true,
+					NodePubKeyHex:  alphaPubHex,
+				},
+				{
+					Zone:           betaZone,
+					Running:        true,
+					Primary:        false,
+					PenLocked:      true,
+					OwnerMemberUID: ownerUID.String(),
+					NodePubKeyHex:  betaPubHex,
+				},
+			},
+		},
+	}
+
+	remoteSrv, err := NewServer(ServerOptions{
+		Backend:     backend,
+		Mode:        ModeRemoteInProcess,
+		ConsoleFQDN: consoleFQDN,
+		HomeDir:     t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer remoteSrv.Close()
+
+	ownerPub := penlock.NodePublicBytes(ownerKey)
+	corePub := penlock.NodePublicBytes(key.NewNode().Public())
+	verifier := &remoteTestVerifier{
+		corePub: corePub,
+		owner: verify.VerifiedDevice{
+			Attestation: penlock.DeviceAttestation{
+				MemberID:    ownerUID.String(),
+				Handle:      "alice",
+				Kind:        penlock.KindPersonal,
+				Role:        "owner",
+				DeviceLabel: "laptop",
+				NodePubKey:  ownerPub[:],
+			},
+			EffectiveRole: "owner",
+		},
+	}
+	allowed := views.SliceOf([]netip.Prefix{netip.PrefixFrom(ownerIP, 32)})
+	lookup := func(_ context.Context, _ string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+		return &ipnstate.Status{
+			Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+				ownerKey: {PublicKey: ownerKey, TailscaleIPs: []netip.Addr{ownerIP}, AllowedIPs: &allowed},
+			},
+		}, &apitype.WhoIsResponse{
+			Node:        &tailcfg.Node{Key: ownerKey, Addresses: []netip.Prefix{netip.PrefixFrom(ownerIP, 32)}, AllowedIPs: []netip.Prefix{netip.PrefixFrom(ownerIP, 32)}},
+			UserProfile: &tailcfg.UserProfile{LoginName: "alice@"},
+		}, nil
+	}
+	authWrapped, err := hostd.WrapConsoleAuth(remoteSrv.Handler(), hostd.ConsoleAuthConfig{
+		OwnerMemberUID: ownerUID.String(),
+		ConsoleFQDN:    consoleFQDN,
+		Verifier:       verifier,
+		Lookup:         lookup,
+	})
+	if err != nil {
+		t.Fatalf("WrapConsoleAuth: %v", err)
+	}
+	connCtxHook := hostd.ConsoleConnContext(verifier, lookup)
+
+	doReq := func(body string, withCSRF, withSameOrigin, withOrigin bool) *httptest.ResponseRecorder {
+		c := &stubConn{remote: &net.TCPAddr{IP: net.ParseIP(ownerIP.String()), Port: 51234}}
+		ctx := connCtxHook(context.Background(), c)
+		req := httptest.NewRequest(http.MethodPost, "https://"+consoleFQDN+"/api/pens/host-proof", strings.NewReader(body)).WithContext(ctx)
+		req.RemoteAddr = ownerIP.String() + ":51234"
+		req.Host = consoleFQDN
+		req.TLS = &tls.ConnectionState{ServerName: consoleFQDN}
+		req.Header.Set("Content-Type", "application/json")
+		if withSameOrigin {
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+		}
+		if withOrigin {
+			req.Header.Set("Origin", "https://"+consoleFQDN)
+		}
+		if withCSRF {
+			req.Header.Set("X-Console-CSRF", "1")
+		}
+		rec := httptest.NewRecorder()
+		authWrapped.ServeHTTP(rec, req)
+		return rec
+	}
+
+	nonce := strings.Repeat("ab", 32)
+	validBody := `{"zone":"` + betaZone + `","nonce":"` + nonce + `"}`
+
+	// Missing CSRF / Sec-Fetch-Site / Origin MUST fail closed 403!
+	if rec := doReq(validBody, false, true, true); rec.Code != http.StatusForbidden {
+		t.Fatalf("missing CSRF = %d, want 403", rec.Code)
+	}
+	if rec := doReq(validBody, true, false, true); rec.Code != http.StatusForbidden {
+		t.Fatalf("missing Sec-Fetch-Site = %d, want 403", rec.Code)
+	}
+	if rec := doReq(validBody, true, true, false); rec.Code != http.StatusForbidden {
+		t.Fatalf("missing Origin = %d, want 403", rec.Code)
+	}
+
+	// Malformed nonce / unknown field -> 400; unknown pen -> 404.
+	if rec := doReq(`{"zone":"`+betaZone+`","nonce":"short"}`, true, true, true); rec.Code != http.StatusBadRequest {
+		t.Fatalf("short nonce = %d, want 400", rec.Code)
+	}
+	if rec := doReq(`{"zone":"`+betaZone+`","nonce":"`+nonce+`","extra":true}`, true, true, true); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field = %d, want 400", rec.Code)
+	}
+	if rec := doReq(`{"zone":"missing.pens.example.test","nonce":"`+nonce+`"}`, true, true, true); rec.Code != http.StatusNotFound {
+		t.Fatalf("unattached pen = %d, want 404", rec.Code)
+	}
+
+	// Valid request returns 200 with exact primary & target binding.
+	rec := doReq(validBody, true, true, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid POST /api/pens/host-proof = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	assertStrictSecurityHeaders(t, rec.Header())
+	var out penHostProofResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !out.OK || out.PrimaryZone != alphaZone || out.PrimaryNodePubKeyHex != alphaPubHex ||
+		out.TargetZone != betaZone || out.TargetNodePubKeyHex != betaPubHex {
+		t.Fatalf("unexpected response: %+v", out)
 	}
 }

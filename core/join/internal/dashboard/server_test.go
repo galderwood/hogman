@@ -2342,9 +2342,9 @@ func TestMultiPenServersCorrelationAndAntiSpoofing(t *testing.T) {
 					"pen":{"zone":%q,"short_name":"alpha","pen_lock_enabled":true},
 					"me":{"handle":"alice","member_uid":"uid-alice","is_owner":true,"can_sign_penlock":true,"can_sign_sites":true,"billing_state":"active"},
 					"machines":[
-						{"console_fqdn":%q,"short_name":"c123456789ab","display_name":"Studio Mac","device_name":"studio-mac","node_pubkey_hex":%q,"member":"alice","approved":true,"online":true,"can_manage":true},
-						{"console_fqdn":%q,"short_name":"c99999999999","display_name":"Bob Box","device_name":"bob-box","node_pubkey_hex":%q,"member":"bob","approved":true,"online":true,"can_manage":false},
-						{"console_fqdn":%q,"short_name":"c77777777777","display_name":"Sleepy Box","device_name":"sleepy-box","node_pubkey_hex":%q,"member":"alice","approved":true,"online":false,"can_manage":true}
+						{"console_fqdn":%q,"short_name":"c123456789ab","display_name":"Studio Mac","device_name":"studio-mac","node_pubkey_hex":%q,"member":"alice","member_uid":"uid-alice","approved":true,"online":true,"can_manage":true},
+						{"console_fqdn":%q,"short_name":"c99999999999","display_name":"Bob Box","device_name":"bob-box","node_pubkey_hex":%q,"member":"bob","member_uid":"uid-bob","approved":true,"online":true,"can_manage":false},
+						{"console_fqdn":%q,"short_name":"c77777777777","display_name":"Sleepy Box","device_name":"sleepy-box","node_pubkey_hex":%q,"member":"alice","member_uid":"uid-alice","approved":true,"online":false,"can_manage":true}
 					]
 				}`, alphaZone, consoleFQDN, alphaPubHex, otherConsoleFQDN, otherConsolePubHex, offlineConsoleFQDN, offlinePubHex)), out)
 
@@ -2353,8 +2353,8 @@ func TestMultiPenServersCorrelationAndAntiSpoofing(t *testing.T) {
 					"pen":{"zone":%q,"short_name":"beta","pen_lock_enabled":true},
 					"me":{"handle":"alice","member_uid":"uid-alice","is_owner":true,"can_sign_penlock":true,"can_sign_sites":true,"billing_state":"active"},
 					"machines":[
-						{"console_fqdn":"","display_name":"Studio Mac","device_name":"studio-mac","node_pubkey_hex":%q,"member":"alice","approved":true,"shares_only":true,"online":true,"can_manage":true},
-						{"console_fqdn":"","display_name":"Studio Mac","device_name":"studio-mac","node_pubkey_hex":%q,"member":"bob","approved":true,"shares_only":true,"online":true,"can_manage":false}
+						{"console_fqdn":"","display_name":"Studio Mac","device_name":"studio-mac","node_pubkey_hex":%q,"member":"alice","member_uid":"uid-alice","approved":true,"shares_only":true,"online":true,"can_manage":true},
+						{"console_fqdn":"","display_name":"Studio Mac","device_name":"studio-mac","node_pubkey_hex":%q,"member":"bob","member_uid":"uid-bob","approved":true,"shares_only":true,"online":true,"can_manage":false}
 					]
 				}`, betaZone, betaPubHex, spoofPubHex)), out)
 
@@ -2364,9 +2364,38 @@ func TestMultiPenServersCorrelationAndAntiSpoofing(t *testing.T) {
 					"pen":{"zone":%q,"short_name":"gamma","pen_lock_enabled":true},
 					"me":{"handle":"alice","member_uid":"uid-alice","is_owner":false,"can_sign_penlock":false,"can_sign_sites":false,"billing_state":"active"},
 					"machines":[
-						{"console_fqdn":"","display_name":"Studio Mac","device_name":"studio-mac","node_pubkey_hex":%q,"member":"alice","approved":true,"shares_only":true,"online":true,"can_manage":true}
+						{"console_fqdn":"","display_name":"Studio Mac","device_name":"studio-mac","node_pubkey_hex":%q,"member":"alice","member_uid":"uid-alice","approved":true,"shares_only":true,"online":true,"can_manage":true}
 					]
 				}`, gammaZone, gammaPubHex)), out)
+
+			case cfg.Zone == alphaZone && path == "/pen-lock/dashboard/machine/arm-host-proof":
+				rawIn, _ := json.Marshal(in)
+				var req agent.DashboardMachineArmHostProofReq
+				_ = json.Unmarshal(rawIn, &req)
+				targetPub := ""
+				switch req.TargetZone {
+				case betaZone:
+					targetPub = betaPubHex
+				case gammaZone:
+					targetPub = gammaPubHex
+				default:
+					return &agent.PenLockRPCError{Status: http.StatusNotFound, Msg: "pen not attached"}
+				}
+				return json.Unmarshal([]byte(fmt.Sprintf(`{"ok":true,"primary_zone":%q,"primary_node_pubkey_hex":%q,"target_zone":%q,"target_node_pubkey_hex":%q}`,
+					alphaZone, alphaPubHex, req.TargetZone, targetPub)), out)
+
+			case (cfg.Zone == betaZone || cfg.Zone == gammaZone) && path == "/pen-lock/dashboard/machine/verify-host-proof":
+				rawIn, _ := json.Marshal(in)
+				var req agent.DashboardMachineVerifyHostProofReq
+				_ = json.Unmarshal(rawIn, &req)
+				wantTarget := betaPubHex
+				if cfg.Zone == gammaZone {
+					wantTarget = gammaPubHex
+				}
+				if req.PrimaryZone == alphaZone && req.PrimaryNodePubKeyHex == alphaPubHex && req.TargetNodePubKeyHex == wantTarget && len(req.Nonce) == 64 {
+					return json.Unmarshal([]byte(`{"ok":true,"verified":true}`), out)
+				}
+				return &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "forbidden: host proof mismatch"}
 
 			case cfg.Zone == alphaZone && path == "/pen-lock/dashboard/machine/overview":
 				rawIn, _ := json.Marshal(in)
@@ -2504,12 +2533,15 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 	writeTestPenConfig(t, cfgBase, alphaZone, "127.0.0.1:21511")
 	writeTestPenConfig(t, cfgBase, betaZone, "127.0.0.1:21512")
 
+	alphaPubHex := strings.Repeat("11", 32)
 	betaPubHex := strings.Repeat("22", 32)
 	consoleFQDN := "c123456789ab." + alphaZone
 
 	var (
 		mu              sync.Mutex
 		calls           []recordedRPCCall
+		armProofErr     error
+		verifyProofErr  error
 		preflightErr    error
 		relayShareErr   error
 		attestErr       error
@@ -2517,10 +2549,13 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 		relayStopErr    error
 		unshareErr      error
 		relayPendingPub = betaPubHex
+		seenNonces      = make(map[string]bool)
 	)
 	resetCalls := func() {
 		mu.Lock()
 		calls = nil
+		armProofErr = nil
+		verifyProofErr = nil
 		preflightErr = nil
 		relayShareErr = nil
 		attestErr = nil
@@ -2541,10 +2576,29 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 			}
 			mu.Lock()
 			calls = append(calls, recordedRPCCall{Dir: dir, Zone: cfg.Zone, Method: method, Path: path, Body: bodyMap})
-			pErr, rsErr, aErr, vsErr, rStopErr, uErr, pendPub := preflightErr, relayShareErr, attestErr, verifyStopErr, relayStopErr, unshareErr, relayPendingPub
+			apErr, vpErr, pErr, rsErr, aErr, vsErr, rStopErr, uErr, pendPub := armProofErr, verifyProofErr, preflightErr, relayShareErr, attestErr, verifyStopErr, relayStopErr, unshareErr, relayPendingPub
 			mu.Unlock()
 
 			switch path {
+			case "/pen-lock/dashboard/machine/arm-host-proof":
+				if apErr != nil {
+					return apErr
+				}
+				nonce, _ := bodyMap["nonce"].(string)
+				tz, _ := bodyMap["target_zone"].(string)
+				mu.Lock()
+				if seenNonces[nonce] {
+					mu.Unlock()
+					return &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "reused host proof nonce"}
+				}
+				seenNonces[nonce] = true
+				mu.Unlock()
+				return json.Unmarshal([]byte(fmt.Sprintf(`{"ok":true,"primary_zone":%q,"primary_node_pubkey_hex":%q,"target_zone":%q,"target_node_pubkey_hex":%q}`, alphaZone, alphaPubHex, tz, betaPubHex)), out)
+			case "/pen-lock/dashboard/machine/verify-host-proof":
+				if vpErr != nil {
+					return vpErr
+				}
+				return json.Unmarshal([]byte(`{"ok":true,"verified":true}`), out)
 			case "/pen-lock/dashboard/machine/folders":
 				return json.Unmarshal([]byte(`{"root":"/home/alice","path":"/home/alice/My Folder "}`), out)
 			case "/pen-lock/dashboard/machine/share":
@@ -2624,7 +2678,8 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 2. Cross-pen share runs exact 3-step split-plane sequence: preflight(beta) -> relay(alpha) -> attest(beta).
+	// 2. Cross-pen share runs exact 5-step sequence:
+	//    arm-host-proof(alpha) -> verify-host-proof(beta) -> preflight(beta) -> relay(alpha) -> attest(beta).
 	resetCalls()
 	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", serverShareRequest{
 		PrimaryZone:         alphaZone,
@@ -2642,18 +2697,47 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 		t.Fatalf("cross-pen share happy path: status=%d resp=%+v", resp.StatusCode, shOut)
 	}
 	mu.Lock()
-	if len(calls) != 3 ||
-		calls[0].Zone != betaZone || calls[0].Path != "/pen-lock/dashboard/machine/preflight-share" ||
-		calls[1].Zone != alphaZone || calls[1].Path != "/pen-lock/dashboard/machine/relay-share" ||
-		calls[2].Zone != betaZone || calls[2].Path != "/pen-lock/dashboard/machine/attest-share" {
+	if len(calls) != 5 ||
+		calls[0].Zone != alphaZone || calls[0].Path != "/pen-lock/dashboard/machine/arm-host-proof" ||
+		calls[1].Zone != betaZone || calls[1].Path != "/pen-lock/dashboard/machine/verify-host-proof" ||
+		calls[2].Zone != betaZone || calls[2].Path != "/pen-lock/dashboard/machine/preflight-share" ||
+		calls[3].Zone != alphaZone || calls[3].Path != "/pen-lock/dashboard/machine/relay-share" ||
+		calls[4].Zone != betaZone || calls[4].Path != "/pen-lock/dashboard/machine/attest-share" {
 		t.Fatalf("cross-pen share call order = %+v", calls)
 	}
-	if calls[2].Body["pending_node_pubkey_hex"] != betaPubHex {
-		t.Fatalf("attest-share pending_node_pubkey_hex = %v, want %s", calls[2].Body["pending_node_pubkey_hex"], betaPubHex)
+	if calls[4].Body["pending_node_pubkey_hex"] != betaPubHex {
+		t.Fatalf("attest-share pending_node_pubkey_hex = %v, want %s", calls[4].Body["pending_node_pubkey_hex"], betaPubHex)
 	}
 	mu.Unlock()
 
-	// 3. Preflight 403 aborts BEFORE touching primary console!
+	// 2b. Host-proof failure (e.g. compromised console spoofing another server Y) aborts 403 BEFORE preflight/relay/attest!
+	//     AND mutating share MUST NOT reuse the positive cache populated by step 2 above!
+	resetCalls()
+	mu.Lock()
+	verifyProofErr = &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "forbidden: host proof failed"}
+	mu.Unlock()
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/share", serverShareRequest{
+		PrimaryZone:         alphaZone,
+		ConsoleFQDN:         consoleFQDN,
+		TargetZone:          betaZone,
+		TargetNodePubKeyHex: betaPubHex,
+		Kind:                "port",
+		Target:              "3000",
+		Name:                "wiki",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("host-proof failure on share status = %d, want 403", resp.StatusCode)
+	}
+	mu.Lock()
+	if len(calls) != 2 ||
+		calls[0].Path != "/pen-lock/dashboard/machine/arm-host-proof" ||
+		calls[1].Path != "/pen-lock/dashboard/machine/verify-host-proof" {
+		t.Fatalf("host-proof failure must abort before preflight/relay/attest, calls = %+v", calls)
+	}
+	mu.Unlock()
+
+	// 3. Preflight 403 aborts BEFORE touching primary console relay!
 	resetCalls()
 	mu.Lock()
 	preflightErr = &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "forbidden: server not approved"}
@@ -2672,7 +2756,7 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 		t.Fatalf("preflight 403 status = %d, want 403", resp.StatusCode)
 	}
 	mu.Lock()
-	if len(calls) != 1 || calls[0].Path != "/pen-lock/dashboard/machine/preflight-share" {
+	if len(calls) != 3 || calls[2].Path != "/pen-lock/dashboard/machine/preflight-share" {
 		t.Fatalf("preflight failure must not call primary relay, calls = %+v", calls)
 	}
 	mu.Unlock()
@@ -2716,7 +2800,8 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 		t.Fatalf("attest 502 partial failure = status %d resp %+v, want 200 with AttestWarning", resp.StatusCode, warnOut)
 	}
 
-	// 5. Cross-pen stop runs exact 3-step sequence: verify-stop(beta) -> relay-stop(alpha) -> unshare-site(beta).
+	// 5. Cross-pen stop runs exact 5-step sequence:
+	//    arm-host-proof(alpha) -> verify-host-proof(beta) -> verify-stop(beta) -> relay-stop(alpha) -> unshare-site(beta).
 	resetCalls()
 	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/stop-share", serverStopShareRequest{
 		PrimaryZone:         alphaZone,
@@ -2733,11 +2818,37 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 		t.Fatalf("cross-pen stop happy path: status=%d resp=%+v", resp.StatusCode, stopOut)
 	}
 	mu.Lock()
-	if len(calls) != 3 ||
-		calls[0].Zone != betaZone || calls[0].Path != "/pen-lock/dashboard/machine/verify-stop-share" ||
-		calls[1].Zone != alphaZone || calls[1].Path != "/pen-lock/dashboard/machine/relay-stop-share" ||
-		calls[2].Zone != betaZone || calls[2].Path != "/pen-lock/dashboard/machine/unshare-site" {
+	if len(calls) != 5 ||
+		calls[0].Zone != alphaZone || calls[0].Path != "/pen-lock/dashboard/machine/arm-host-proof" ||
+		calls[1].Zone != betaZone || calls[1].Path != "/pen-lock/dashboard/machine/verify-host-proof" ||
+		calls[2].Zone != betaZone || calls[2].Path != "/pen-lock/dashboard/machine/verify-stop-share" ||
+		calls[3].Zone != alphaZone || calls[3].Path != "/pen-lock/dashboard/machine/relay-stop-share" ||
+		calls[4].Zone != betaZone || calls[4].Path != "/pen-lock/dashboard/machine/unshare-site" {
 		t.Fatalf("cross-pen stop call order = %+v", calls)
+	}
+	mu.Unlock()
+
+	// 5b. Host-proof failure on stop-share aborts 403 BEFORE verify-stop/relay-stop/unshare-site (never cached!).
+	resetCalls()
+	mu.Lock()
+	verifyProofErr = &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "forbidden: host proof failed"}
+	mu.Unlock()
+	resp = doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/stop-share", serverStopShareRequest{
+		PrimaryZone:         alphaZone,
+		ConsoleFQDN:         consoleFQDN,
+		TargetZone:          betaZone,
+		TargetNodePubKeyHex: betaPubHex,
+		FQDN:                "wiki." + betaZone,
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("host-proof failure on stop-share status = %d, want 403", resp.StatusCode)
+	}
+	mu.Lock()
+	if len(calls) != 2 ||
+		calls[0].Path != "/pen-lock/dashboard/machine/arm-host-proof" ||
+		calls[1].Path != "/pen-lock/dashboard/machine/verify-host-proof" {
+		t.Fatalf("host-proof failure must abort before verify-stop/relay-stop/unshare, calls = %+v", calls)
 	}
 	mu.Unlock()
 
@@ -2758,7 +2869,7 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 		t.Fatalf("verify-stop 403 status = %d, want 403", resp.StatusCode)
 	}
 	mu.Lock()
-	if len(calls) != 1 || calls[0].Path != "/pen-lock/dashboard/machine/verify-stop-share" {
+	if len(calls) != 3 || calls[2].Path != "/pen-lock/dashboard/machine/verify-stop-share" {
 		t.Fatalf("verify-stop 403 must not call relay-stop, calls = %+v", calls)
 	}
 	mu.Unlock()
@@ -2803,6 +2914,132 @@ func TestMultiPenServerShareAndStopOrchestration(t *testing.T) {
 		r.Body.Close()
 		if r.StatusCode != http.StatusForbidden {
 			t.Fatalf("%s %s without Sec-Fetch-Site = %d, want 403", ep.method, ep.path, r.StatusCode)
+		}
+	}
+}
+
+func TestMultiPenCrossPenSpoofingAndOwnerCrossMemberBlocked(t *testing.T) {
+	cfgBase := t.TempDir()
+	alphaZone := "alpha.pens.example.test"
+	betaZone := "beta.pens.example.test"
+	writeTestPenConfig(t, cfgBase, alphaZone, "127.0.0.1:21521")
+	writeTestPenConfig(t, cfgBase, betaZone, "127.0.0.1:21522")
+
+	alphaPubHex := strings.Repeat("11", 32)
+	bobBetaPubHex := strings.Repeat("33", 32)
+	aliceOtherBetaPubHex := strings.Repeat("44", 32)
+	consoleFQDN := "c123456789ab." + alphaZone
+	console2FQDN := "c22222222222." + alphaZone
+
+	srv, err := NewServer(ServerOptions{
+		ConfigBase: cfgBase,
+		CallAgentRPC: func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error {
+			switch {
+			case cfg.Zone == alphaZone && path == "/pen-lock/dashboard/overview":
+				return json.Unmarshal([]byte(fmt.Sprintf(`{
+					"pen":{"zone":%q,"short_name":"alpha","pen_lock_enabled":true},
+					"me":{"handle":"alice","member_uid":"uid-alice","is_owner":true,"can_sign_penlock":true,"can_sign_sites":true,"billing_state":"active"},
+					"machines":[
+						{"console_fqdn":%q,"short_name":"c123456789ab","display_name":"Evil Box 1","device_name":"evil-1","node_pubkey_hex":%q,"member":"alice","member_uid":"uid-alice","approved":true,"online":true,"can_manage":true},
+						{"console_fqdn":%q,"short_name":"c22222222222","display_name":"Evil Box 2","device_name":"evil-2","node_pubkey_hex":%q,"member":"alice","member_uid":"uid-alice","approved":true,"online":true,"can_manage":true}
+					]
+				}`, alphaZone, consoleFQDN, alphaPubHex, console2FQDN, strings.Repeat("55", 32))), out)
+
+			case cfg.Zone == betaZone && path == "/pen-lock/dashboard/overview":
+				// Alice IS Pen Owner on beta (can_sign_penlock=true), yet Bob's server MUST NOT correlate!
+				return json.Unmarshal([]byte(fmt.Sprintf(`{
+					"pen":{"zone":%q,"short_name":"beta","pen_lock_enabled":true},
+					"me":{"handle":"alice","member_uid":"uid-alice","is_owner":true,"can_sign_penlock":true,"can_sign_sites":true,"billing_state":"active"},
+					"machines":[
+						{"console_fqdn":"","display_name":"Bob Prod","device_name":"bob-prod","node_pubkey_hex":%q,"member":"bob","member_uid":"uid-bob","approved":true,"shares_only":true,"online":true,"can_manage":true},
+						{"console_fqdn":"","display_name":"Alice Other","device_name":"alice-other","node_pubkey_hex":%q,"member":"alice","member_uid":"uid-alice","approved":true,"shares_only":true,"online":true,"can_manage":true}
+					]
+				}`, betaZone, bobBetaPubHex, aliceOtherBetaPubHex)), out)
+
+			case cfg.Zone == alphaZone && path == "/pen-lock/dashboard/machine/overview":
+				rawIn, _ := json.Marshal(in)
+				var req machineOverviewRequest
+				_ = json.Unmarshal(rawIn, &req)
+				if req.ConsoleFQDN == consoleFQDN {
+					// Compromised console 1 tries to claim Bob's server key on beta!
+					return json.Unmarshal([]byte(fmt.Sprintf(`{
+						"hostname":"evil-1","primary_pen":%q,"console_fqdn":%q,
+						"pens":[
+							{"zone":%q,"primary":true,"pen_locked":true,"node_pubkey_hex":%q},
+							{"zone":%q,"primary":false,"pen_locked":true,"node_pubkey_hex":%q}
+						]
+					}`, alphaZone, consoleFQDN, alphaZone, alphaPubHex, betaZone, bobBetaPubHex)), out)
+				}
+				// Compromised console 2 tries to claim Alice's OTHER physical server on beta!
+				return json.Unmarshal([]byte(fmt.Sprintf(`{
+					"hostname":"evil-2","primary_pen":%q,"console_fqdn":%q,
+					"pens":[
+						{"zone":%q,"primary":true,"pen_locked":true,"node_pubkey_hex":%q},
+						{"zone":%q,"primary":false,"pen_locked":true,"node_pubkey_hex":%q}
+					]
+				}`, alphaZone, console2FQDN, alphaZone, strings.Repeat("55", 32), betaZone, aliceOtherBetaPubHex)), out)
+
+			case cfg.Zone == alphaZone && path == "/pen-lock/dashboard/machine/arm-host-proof":
+				// Compromised console claims to arm aliceOtherBetaPubHex, but does NOT control that physical host!
+				return json.Unmarshal([]byte(fmt.Sprintf(`{"ok":true,"primary_zone":%q,"primary_node_pubkey_hex":%q,"target_zone":%q,"target_node_pubkey_hex":%q}`,
+					alphaZone, strings.Repeat("55", 32), betaZone, aliceOtherBetaPubHex)), out)
+
+			case cfg.Zone == betaZone && path == "/pen-lock/dashboard/machine/verify-host-proof":
+				// Physical host alice-other does NOT have the nonce -> 403!
+				return &agent.PenLockRPCError{Status: http.StatusForbidden, Msg: "forbidden: host proof not found on target peer"}
+			}
+			return &agent.PenLockRPCError{Status: http.StatusNotFound, Msg: "not found"}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+
+	bearer, csrf := authenticateTestServer(t, srv)
+
+	resp := doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodGet, "/api/servers", nil)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("GET /api/servers = %d, want 200", resp.StatusCode)
+	}
+	var out ServersResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode: %v", err)
+	}
+	resp.Body.Close()
+
+	// NEITHER Bob's server NOR Alice's spoofed other physical server may appear in shares_only_links!
+	if len(out.SharesOnlyLinks) != 0 {
+		t.Fatalf("spoofed/foreign servers leaked into shares_only_links: %+v", out.SharesOnlyLinks)
+	}
+	for _, s := range out.Servers {
+		for _, p := range s.Pens {
+			if p.Zone == betaZone && (p.VerifiedInPen || p.CanShare) {
+				t.Fatalf("server %s spoofed beta pen must have verified=false can_share=false, got %+v", s.Label, p)
+			}
+		}
+	}
+
+	// POST /api/servers/overview MUST also mark both spoofed beta entries verified_in_pen=false & can_share=false!
+	for _, cf := range []string{consoleFQDN, console2FQDN} {
+		ovResp := doAuthedReq(t, srv.Addr(), bearer, csrf, http.MethodPost, "/api/servers/overview", serverOverviewRequest{
+			PrimaryZone: alphaZone,
+			ConsoleFQDN: cf,
+		})
+		var ovOut struct {
+			Pens []ServerPenSummary `json:"pens"`
+		}
+		_ = json.NewDecoder(ovResp.Body).Decode(&ovOut)
+		ovResp.Body.Close()
+		for _, p := range ovOut.Pens {
+			if p.Zone == betaZone && (p.VerifiedInPen || p.CanShare) {
+				t.Fatalf("overview(%s) spoofed beta pen = %+v, want verified=false can_share=false", cf, p)
+			}
 		}
 	}
 }

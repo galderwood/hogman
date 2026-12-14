@@ -1670,6 +1670,10 @@ func (a *Agent) handlePenLockRPC(w http.ResponseWriter, r *http.Request) {
 		a.rpcDashboardMachineRelayStopShare(w, r)
 	case "/pen-lock/dashboard/machine/unshare-site":
 		a.rpcDashboardMachineUnshareSite(w, r)
+	case "/pen-lock/dashboard/machine/arm-host-proof":
+		a.rpcDashboardMachineArmHostProof(w, r)
+	case "/pen-lock/dashboard/machine/verify-host-proof":
+		a.rpcDashboardMachineVerifyHostProof(w, r)
 	default:
 		http.NotFound(w, r)
 	}

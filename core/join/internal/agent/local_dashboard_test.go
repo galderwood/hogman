@@ -23,14 +23,17 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/caddyserver/certmagic"
 	"tailscale.com/ipn/ipnstate"
 
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
@@ -1247,4 +1250,602 @@ func TestLocalDashboardSharedCertMultiAgentLockAndFailover(t *testing.T) {
 	if got := orderHits.Load(); got != 1 {
 		t.Fatalf("failover unexpectedly triggered duplicate ACME order: hits = %d, want 1", got)
 	}
+}
+
+func TestLocalDashboardIssuerLockReleaseOnNonRetryableAndMarkDeleted(t *testing.T) {
+	origWatch := localDashboardWatchPollInterval
+	origReload := localDashboardCertReloadInterval
+	origLockRetry := localDashboardLockRetryInterval
+	origNonRetry := localDashboardNonRetryableBackoff
+	origRetryPause := localDashboardRetryLoopPause
+	localDashboardWatchPollInterval = 20 * time.Millisecond
+	localDashboardCertReloadInterval = 40 * time.Millisecond
+	localDashboardLockRetryInterval = 25 * time.Millisecond
+	localDashboardNonRetryableBackoff = 10 * time.Second
+	localDashboardRetryLoopPause = 20 * time.Millisecond
+	t.Cleanup(func() {
+		localDashboardWatchPollInterval = origWatch
+		localDashboardCertReloadInterval = origReload
+		localDashboardLockRetryInterval = origLockRetry
+		localDashboardNonRetryableBackoff = origNonRetry
+		localDashboardRetryLoopPause = origRetryPause
+	})
+
+	// Subtest 1: Leader A hits non-retryable 403 -> releases issuer.lock immediately ->
+	// sibling B acquires issuer.lock well before A's 10s backoff, issues cert, and BOTH serve 200!
+	t.Run("non_retryable_releases_lock_for_sibling", func(t *testing.T) {
+		const (
+			zoneA = "alpha.pens.example.test"
+			zoneB = "beta.pens.example.test"
+		)
+		cfgBase := t.TempDir()
+		dirA := filepath.Join(cfgBase, zoneA)
+		dirB := filepath.Join(cfgBase, zoneB)
+		if err := os.MkdirAll(dirA, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dirB, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		id := mustTestAdminIdentity(t, cfgBase)
+		fqdn := id.FQDN(zoneA)
+
+		var (
+			orderHits  atomic.Int32
+			allowIssue atomic.Bool
+		)
+		acmeSrv, caPool, caFile := startMockLocalDashACMECA(t, fqdn, &allowIssue, &orderHits)
+		t.Setenv("HOGMAN_ACME_CA_URL", acmeSrv.URL+"/dir")
+		t.Setenv("HOGMAN_ACME_FALLBACK_CA_URL", "none")
+		t.Setenv("HOGMAN_ACME_CA_ROOT", caFile)
+		t.Setenv("HOGMAN_ACME_EMAIL", "")
+
+		agentA := New(&state.AgentConfig{Zone: zoneA}, nil)
+		agentA.ConfigBase = cfgBase
+		agentA.SetAdminIdentity(id)
+		agentA.LocalDashboardHandler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "from-a")
+		})
+		proxyA := startLocalDashProxyServer(t, agentA)
+
+		agentB := New(&state.AgentConfig{Zone: zoneB}, nil)
+		agentB.ConfigBase = cfgBase
+		agentB.SetAdminIdentity(id)
+		agentB.LocalDashboardHandler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "from-b")
+		})
+		proxyB := startLocalDashProxyServer(t, agentB)
+
+		ctxA, cancelA := context.WithCancel(context.Background())
+		doneA := make(chan struct{})
+		go func() {
+			defer close(doneA)
+			agentA.runLocalDashboardCertLoop(ctxA, dirA, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		}()
+		t.Cleanup(func() {
+			cancelA()
+			<-doneA
+		})
+
+		// Wait for leader A to hit 403 and set unavailable error.
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if agentA.localDashboardCertError() != "" {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if agentA.localDashboardCertError() == "" {
+			t.Fatalf("expected leader A to observe non-retryable 403")
+		}
+
+		// Now enable ACME issuance and start sibling B: B MUST acquire issuer.lock immediately
+		// (A has a 10s non-retryable backoff, so if A had held the lock this would time out!).
+		allowIssue.Store(true)
+		ctxB, cancelB := context.WithCancel(context.Background())
+		doneB := make(chan struct{})
+		go func() {
+			defer close(doneB)
+			agentB.runLocalDashboardCertLoop(ctxB, dirB, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		}()
+		t.Cleanup(func() {
+			cancelB()
+			<-doneB
+		})
+
+		fetch := func(proxyAddr string) (string, error) {
+			pu, _ := url.Parse("http://" + proxyAddr)
+			c := &http.Client{
+				Timeout: 2 * time.Second,
+				Transport: &http.Transport{
+					Proxy:           http.ProxyURL(pu),
+					TLSClientConfig: &tls.Config{RootCAs: caPool, MinVersion: tls.VersionTLS12},
+				},
+			}
+			defer c.CloseIdleConnections()
+			resp, err := c.Get("https://" + fqdn + "/")
+			if err != nil {
+				return "", err
+			}
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return "", errors.New(resp.Status)
+			}
+			return string(b), nil
+		}
+
+		waitServe := func(proxyAddr, want string) {
+			t.Helper()
+			dl := time.Now().Add(3 * time.Second)
+			var lastErr error
+			for time.Now().Before(dl) {
+				if body, err := fetch(proxyAddr); err == nil && body == want {
+					return
+				} else {
+					lastErr = err
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			t.Fatalf("proxy %s did not serve %q within 3s (lastErr=%v)", proxyAddr, want, lastErr)
+		}
+
+		waitServe(proxyB, "from-b")
+		waitServe(proxyA, "from-a")
+	})
+
+	// Subtest 2: Tombstoning leader A via MarkDeleted() immediately releases issuer.lock
+	// even while ctxA is still active!
+	t.Run("mark_deleted_releases_issuer_lock", func(t *testing.T) {
+		const zoneA = "alpha.pens.example.test"
+		cfgBase := t.TempDir()
+		dirA := filepath.Join(cfgBase, zoneA)
+		if err := os.MkdirAll(dirA, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		id := mustTestAdminIdentity(t, cfgBase)
+		fqdn := id.FQDN(zoneA)
+
+		var (
+			orderHits  atomic.Int32
+			allowIssue atomic.Bool
+		)
+		allowIssue.Store(true)
+		acmeSrv, _, caFile := startMockLocalDashACMECA(t, fqdn, &allowIssue, &orderHits)
+		t.Setenv("HOGMAN_ACME_CA_URL", acmeSrv.URL+"/dir")
+		t.Setenv("HOGMAN_ACME_FALLBACK_CA_URL", "none")
+		t.Setenv("HOGMAN_ACME_CA_ROOT", caFile)
+		t.Setenv("HOGMAN_ACME_EMAIL", "")
+
+		agentA := New(&state.AgentConfig{Zone: zoneA}, nil)
+		agentA.ConfigBase = cfgBase
+		agentA.SetAdminIdentity(id)
+		agentA.LocalDashboardHandler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+
+		ctxA, cancelA := context.WithCancel(context.Background())
+		doneA := make(chan struct{})
+		go func() {
+			defer close(doneA)
+			agentA.runLocalDashboardCertLoop(ctxA, dirA, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		}()
+		t.Cleanup(func() {
+			cancelA()
+			<-doneA
+		})
+
+		// Wait until leader A is ready (holding issuer.lock inside RunFailoverLoop).
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			if agentA.isLocalDashboardReady() {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !agentA.isLocalDashboardReady() {
+			t.Fatalf("leader A did not become ready in time")
+		}
+
+		certDir, err := state.AdminCertDir(cfgBase, zoneA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Confirm lock is currently held by leader A.
+		if u, lerr := fsutil.AcquireFileLock(certDir, adminIssuerLockFilename); lerr == nil {
+			u()
+			t.Fatalf("expected leader A to hold issuer.lock while active")
+		}
+
+		// Tombstone pen A without cancelling ctxA: leader MUST wake via DeletedCh() and release lock!
+		agentA.MarkDeleted(time.Now().Unix())
+		select {
+		case <-doneA:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("leader A cert loop did not exit after MarkDeleted()")
+		}
+
+		u, lerr := fsutil.AcquireFileLock(certDir, adminIssuerLockFilename)
+		if lerr != nil {
+			t.Fatalf("expected issuer.lock to be released immediately after MarkDeleted(), got err=%v", lerr)
+		}
+		u()
+	})
+}
+
+func TestLocalDashboardTransientMeshHTTPClientRecovery(t *testing.T) {
+	origRetryPause := localDashboardRetryLoopPause
+	origLockRetry := localDashboardLockRetryInterval
+	localDashboardRetryLoopPause = 20 * time.Millisecond
+	localDashboardLockRetryInterval = 20 * time.Millisecond
+	t.Cleanup(func() {
+		localDashboardRetryLoopPause = origRetryPause
+		localDashboardLockRetryInterval = origLockRetry
+	})
+
+	const zone = "demo.pens.example.test"
+	cfgBase := t.TempDir()
+	penDir := filepath.Join(cfgBase, zone)
+	if err := os.MkdirAll(penDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	id := mustTestAdminIdentity(t, cfgBase)
+	fqdn := id.FQDN(zone)
+
+	var (
+		orderHits  atomic.Int32
+		allowIssue atomic.Bool
+		hcAttempts atomic.Int32
+	)
+	allowIssue.Store(true)
+	acmeSrv, caPool, caFile := startMockLocalDashACMECA(t, fqdn, &allowIssue, &orderHits)
+	t.Setenv("HOGMAN_ACME_CA_URL", acmeSrv.URL+"/dir")
+	t.Setenv("HOGMAN_ACME_FALLBACK_CA_URL", "none")
+	t.Setenv("HOGMAN_ACME_CA_ROOT", caFile)
+	t.Setenv("HOGMAN_ACME_EMAIL", "")
+
+	a := New(&state.AgentConfig{Zone: zone}, nil)
+	a.ConfigBase = cfgBase
+	a.SetAdminIdentity(id)
+	a.LocalDashboardHandler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "mesh-recovered-ok")
+	})
+	a.testLocalDashMeshHTTPClient = func() (*http.Client, error) {
+		if hcAttempts.Add(1) <= 2 {
+			return nil, errors.New("transient mesh CA error")
+		}
+		return a.meshHTTPClient()
+	}
+	proxyAddr := startLocalDashProxyServer(t, a)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.runLocalDashboardCertLoop(ctx, penDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	pu, _ := url.Parse("http://" + proxyAddr)
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(pu),
+			TLSClientConfig: &tls.Config{RootCAs: caPool, MinVersion: tls.VersionTLS12},
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	deadline := time.Now().Add(4 * time.Second)
+	var body string
+	for time.Now().Before(deadline) {
+		resp, err := client.Get("https://" + fqdn + "/")
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				body = string(b)
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if body != "mesh-recovered-ok" || hcAttempts.Load() < 3 {
+		t.Fatalf("expected recovery after transient meshHTTPClient failures: body=%q attempts=%d", body, hcAttempts.Load())
+	}
+}
+
+func writeTestSharedAdminCertFiles(t *testing.T, certDir, issuerName, fqdn string, cert tls.Certificate, keyMode os.FileMode) (string, string) {
+	t.Helper()
+	safeHost := certmagic.StorageKeys.Safe(fqdn)
+	siteDir := filepath.Join(certDir, "certificates", issuerName, safeHost)
+	if err := os.MkdirAll(siteDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(siteDir, safeHost+".crt")
+	keyPath := filepath.Join(siteDir, safeHost+".key")
+
+	var certPEM []byte
+	for _, der := range cert.Certificate {
+		certPEM = append(certPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(cert.PrivateKey.(*ecdsa.PrivateKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, keyMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(keyPath, keyMode); err != nil {
+		t.Fatal(err)
+	}
+	return certPath, keyPath
+}
+
+func TestLocalDashboardFollowerPromotedToLeaderRenewalFailureStillServes200(t *testing.T) {
+	origWatch := localDashboardWatchPollInterval
+	origReload := localDashboardCertReloadInterval
+	origLockRetry := localDashboardLockRetryInterval
+	origNonRetry := localDashboardNonRetryableBackoff
+	localDashboardWatchPollInterval = 15 * time.Millisecond
+	localDashboardCertReloadInterval = 30 * time.Millisecond
+	localDashboardLockRetryInterval = 25 * time.Millisecond
+	localDashboardNonRetryableBackoff = 500 * time.Millisecond
+	t.Cleanup(func() {
+		localDashboardWatchPollInterval = origWatch
+		localDashboardCertReloadInterval = origReload
+		localDashboardLockRetryInterval = origLockRetry
+		localDashboardNonRetryableBackoff = origNonRetry
+	})
+
+	const zone = "beta.pens.example.test"
+	cfgBase := t.TempDir()
+	penDir := filepath.Join(cfgBase, zone)
+	if err := os.MkdirAll(penDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	id := mustTestAdminIdentity(t, cfgBase)
+	fqdn := id.FQDN(zone)
+
+	certDir, err := state.ValidateAndEnsureAdminCertDirs(cfgBase, zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stage a valid unexpired certificate under a different issuer directory so follower loads it,
+	// and when promoted to leader, CertMagic attempts issuance under the mock ACME issuer and gets 403!
+	cachedCert, cachedPool, _ := makeLocalDashTestCert(t, fqdn)
+	writeTestSharedAdminCertFiles(t, certDir, "other-issuer.example", fqdn, cachedCert, 0o600)
+
+	var (
+		orderHits  atomic.Int32
+		allowIssue atomic.Bool // stays false -> ACME 403 non-retryable!
+	)
+	acmeSrv, _, caFile := startMockLocalDashACMECA(t, fqdn, &allowIssue, &orderHits)
+	t.Setenv("HOGMAN_ACME_CA_URL", acmeSrv.URL+"/dir")
+	t.Setenv("HOGMAN_ACME_FALLBACK_CA_URL", "none")
+	t.Setenv("HOGMAN_ACME_CA_ROOT", caFile)
+	t.Setenv("HOGMAN_ACME_EMAIL", "")
+
+	// Hold issuer.lock initially so the agent starts as a follower with the valid cached cert.
+	holdUnlock, err := fsutil.AcquireFileLock(certDir, adminIssuerLockFilename)
+	if err != nil {
+		t.Fatalf("pre-lock issuer.lock: %v", err)
+	}
+	releasedHold := false
+	defer func() {
+		if !releasedHold {
+			holdUnlock()
+		}
+	}()
+
+	a := New(&state.AgentConfig{Zone: zone}, nil)
+	a.ConfigBase = cfgBase
+	a.SetAdminIdentity(id)
+	a.LocalDashboardHandler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "cached-cert-200")
+	})
+	proxyAddr := startLocalDashProxyServer(t, a)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.runLocalDashboardCertLoop(ctx, penDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	pu, _ := url.Parse("http://" + proxyAddr)
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(pu),
+			TLSClientConfig: &tls.Config{RootCAs: cachedPool, MinVersion: tls.VersionTLS12},
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	// 1. Follower serves HTTPS 200 from cached cert.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := client.Get("https://" + fqdn + "/")
+		if err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && string(b) == "cached-cert-200" {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 2. Release issuer.lock -> follower promotes to leader -> hits ACME 403 non-retryable failure!
+	holdUnlock()
+	releasedHold = true
+	dl := time.Now().Add(3 * time.Second)
+	for time.Now().Before(dl) && orderHits.Load() == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if orderHits.Load() == 0 {
+		t.Fatalf("expected promoted leader to attempt ACME order")
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	// 3. Even after hitting ACME 403, HTTPS MUST STILL serve 200 (NEVER 503!) and error must be clear!
+	if gotErr := a.localDashboardCertError(); gotErr != "" {
+		t.Fatalf("expected empty localDashboardCertError when valid cached cert is available, got %q", gotErr)
+	}
+	resp, err := client.Get("https://" + fqdn + "/still-up")
+	if err != nil {
+		t.Fatalf("HTTPS GET after leader renewal failure failed: %v", err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(b) != "cached-cert-200" {
+		t.Fatalf("HTTPS GET after leader renewal failure = (%d, %q), want (200, cached-cert-200)", resp.StatusCode, string(b))
+	}
+}
+
+func TestLocalDashboardAdminCertsSymlinkAndPermissionHygiene(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink and chmod 0644 hygiene test runs on Unix")
+	}
+	t.Parallel()
+
+	const zone = "demo.pens.example.test"
+
+	// 1. Symlinked <configBase>/admin-certs MUST be rejected!
+	t.Run("symlinked_admin_certs_root", func(t *testing.T) {
+		cfgBase := t.TempDir()
+		decoy := t.TempDir()
+		if err := os.Symlink(decoy, filepath.Join(cfgBase, state.AdminCertsDirName)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := state.ValidateAndEnsureAdminCertDirs(cfgBase, zone); err == nil {
+			t.Fatalf("expected ValidateAndEnsureAdminCertDirs to reject symlinked admin-certs")
+		}
+		certDir, _ := state.AdminCertDir(cfgBase, zone)
+		reader := newSharedAdminCertReader(certDir, "admin-aaaaaaaaaaaa.pens.example.test", time.Now)
+		if reader.reload() {
+			t.Fatalf("expected sharedAdminCertReader.reload to reject symlinked admin-certs")
+		}
+	})
+
+	// 2. Symlinked <configBase>/admin-certs/<pensParentZone> MUST be rejected!
+	t.Run("symlinked_parent_zone_dir", func(t *testing.T) {
+		cfgBase := t.TempDir()
+		rootDir := filepath.Join(cfgBase, state.AdminCertsDirName)
+		if err := os.MkdirAll(rootDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		decoy := t.TempDir()
+		certDir, err := state.AdminCertDir(cfgBase, zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(decoy, certDir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := state.ValidateAndEnsureAdminCertDirs(cfgBase, zone); err == nil {
+			t.Fatalf("expected ValidateAndEnsureAdminCertDirs to reject symlinked parentZone dir")
+		}
+		reader := newSharedAdminCertReader(certDir, "admin-aaaaaaaaaaaa.pens.example.test", time.Now)
+		if reader.reload() {
+			t.Fatalf("expected sharedAdminCertReader.reload to reject symlinked parentZone dir")
+		}
+	})
+
+	// 3. Symlinked .crt and symlinked .key MUST be rejected!
+	t.Run("symlinked_crt_and_key", func(t *testing.T) {
+		cfgBase := t.TempDir()
+		fqdn := "admin-aaaaaaaaaaaa.pens.example.test"
+		certDir, err := state.ValidateAndEnsureAdminCertDirs(cfgBase, zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, _, _ := makeLocalDashTestCert(t, fqdn)
+		certPath, keyPath := writeTestSharedAdminCertFiles(t, certDir, "issuer-a", fqdn, cert, 0o600)
+
+		// Verify valid baseline loads first.
+		reader := newSharedAdminCertReader(certDir, fqdn, time.Now)
+		if !reader.reload() {
+			t.Fatalf("expected valid 0600 cert/key to load")
+		}
+
+		// Replace .crt with a symlink to a copy -> MUST reject!
+		decoyCrt := filepath.Join(t.TempDir(), "decoy.crt")
+		crtBytes, _ := os.ReadFile(certPath)
+		_ = os.WriteFile(decoyCrt, crtBytes, 0o600)
+		_ = os.Remove(certPath)
+		if err := os.Symlink(decoyCrt, certPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := readRegularSmallFile(certPath, false); err == nil {
+			t.Fatalf("expected readRegularSmallFile to reject symlinked .crt")
+		}
+		if reader.reload() {
+			t.Fatalf("expected sharedAdminCertReader.reload to reject symlinked .crt")
+		}
+
+		// Restore .crt, replace .key with a symlink -> MUST reject!
+		_ = os.Remove(certPath)
+		_ = os.WriteFile(certPath, crtBytes, 0o600)
+		decoyKey := filepath.Join(t.TempDir(), "decoy.key")
+		keyBytes, _ := os.ReadFile(keyPath)
+		_ = os.WriteFile(decoyKey, keyBytes, 0o600)
+		_ = os.Remove(keyPath)
+		if err := os.Symlink(decoyKey, keyPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := readRegularSmallFile(keyPath, true); err == nil {
+			t.Fatalf("expected readRegularSmallFile to reject symlinked .key")
+		}
+		if reader.reload() {
+			t.Fatalf("expected sharedAdminCertReader.reload to reject symlinked .key")
+		}
+	})
+
+	// 4. World-readable .key (0644) MUST be rejected on both initial load and cached fast-path reload!
+	t.Run("world_readable_key_rejected", func(t *testing.T) {
+		cfgBase := t.TempDir()
+		fqdn := "admin-bbbbbbbbbbbb.pens.example.test"
+		certDir, err := state.ValidateAndEnsureAdminCertDirs(cfgBase, zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, _, _ := makeLocalDashTestCert(t, fqdn)
+		_, keyPath := writeTestSharedAdminCertFiles(t, certDir, "issuer-b", fqdn, cert, 0o644)
+
+		if _, _, err := readRegularSmallFile(keyPath, true); err == nil {
+			t.Fatalf("expected readRegularSmallFile(requireOwnerOnly=true) to reject 0644 .key")
+		}
+		reader := newSharedAdminCertReader(certDir, fqdn, time.Now)
+		if reader.reload() {
+			t.Fatalf("expected sharedAdminCertReader.reload to reject 0644 .key")
+		}
+
+		// Tighten to 0600 -> loads cleanly; then loosen back to 0644 -> fast-path reload MUST reject!
+		if err := os.Chmod(keyPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !reader.reload() {
+			t.Fatalf("expected 0600 .key to load cleanly")
+		}
+		if err := os.Chmod(keyPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if reader.reload() {
+			t.Fatalf("expected fast-path reload to reject .key after chmod 0644")
+		}
+	})
 }

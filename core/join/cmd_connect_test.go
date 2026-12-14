@@ -68,6 +68,10 @@ func (f *fakeConnectDaemon) StopShare(context.Context, string, string) error {
 	return nil
 }
 
+func (f *fakeConnectDaemon) ArmCrossPenHostProof(context.Context, string, string) (string, error) {
+	return strings.Repeat("aa", 32), nil
+}
+
 func (f *fakeConnectDaemon) DisconnectPen(ctx context.Context, zone string, deleteDevice bool) error {
 	f.disconnectCalls = append(f.disconnectCalls, struct {
 		zone         string

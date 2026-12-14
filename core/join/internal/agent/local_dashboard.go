@@ -167,7 +167,7 @@ func (a *Agent) serveLocalDashboardCONNECT(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "local dashboard is not enabled", http.StatusServiceUnavailable)
 		return
 	}
-	if a.LocalDashboardGetCert == nil {
+	if a.LocalDashboardGetCert == nil && !a.isLocalDashboardReady() {
 		if reason := a.localDashboardCertError(); reason != "" {
 			http.Error(w, reason, http.StatusServiceUnavailable)
 			return
@@ -287,6 +287,40 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+func sleepContextOrDeleted(ctx context.Context, deletedCh <-chan struct{}, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case <-deletedCh:
+		return false
+	default:
+	}
+	if d <= 0 {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-deletedCh:
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (a *Agent) localDashboardMeshHTTPClient() (*http.Client, error) {
+	a.localDashMu.RLock()
+	fn := a.testLocalDashMeshHTTPClient
+	a.localDashMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return a.meshHTTPClient()
+}
+
 func (a *Agent) waitPenLockGateClear(ctx context.Context) bool {
 	for a.isPenLockGatePending() {
 		if !sleepContext(ctx, localDashboardGatePollInterval) {
@@ -376,32 +410,92 @@ func newSharedAdminCertReader(certDir, fqdn string, nowFn func() time.Time) *sha
 	}
 }
 
-func readRegularSmallFile(path string) ([]byte, os.FileInfo, error) {
-	fi, err := os.Lstat(path)
+func readRegularSmallFile(path string, requireOwnerOnly bool) ([]byte, os.FileInfo, error) {
+	lfi, err := os.Lstat(path)
 	if err != nil {
 		return nil, nil, err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
 		return nil, nil, fmt.Errorf("%s is not a regular file", path)
 	}
-	if fi.Size() <= 0 || fi.Size() > maxSharedAdminCertFileBytes {
-		return nil, nil, fmt.Errorf("%s has invalid size %d", path, fi.Size())
+	if err := state.VerifyPathOwner(path, lfi); err != nil {
+		return nil, nil, err
 	}
-	b, err := os.ReadFile(path)
+	if requireOwnerOnly {
+		if err := state.VerifyFileModeOwnerOnly(path, lfi); err != nil {
+			return nil, nil, err
+		}
+		if err := fsutil.VerifyOwnerOnlyACL(path); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	f, err := state.OpenNoFollowReadOnly(path)
 	if err != nil {
 		return nil, nil, err
 	}
-	return b, fi, nil
+	defer f.Close()
+
+	ffi, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !ffi.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	if err := state.VerifyPathOwner(path, ffi); err != nil {
+		return nil, nil, err
+	}
+	if requireOwnerOnly {
+		if err := state.VerifyFileModeOwnerOnly(path, ffi); err != nil {
+			return nil, nil, err
+		}
+	}
+	if ffi.Size() <= 0 || ffi.Size() > maxSharedAdminCertFileBytes {
+		return nil, nil, fmt.Errorf("%s has invalid size %d", path, ffi.Size())
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxSharedAdminCertFileBytes+1))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(b) == 0 || len(b) > maxSharedAdminCertFileBytes {
+		return nil, nil, fmt.Errorf("%s exceeds %d bytes", path, maxSharedAdminCertFileBytes)
+	}
+	return b, ffi, nil
+}
+
+func (r *sharedAdminCertReader) hasValidCert() bool {
+	now := r.nowFn()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cached != nil && now.Before(r.notAfter)
+}
+
+func (r *sharedAdminCertReader) clearCache() {
+	r.mu.Lock()
+	r.cached = nil
+	r.notAfter = time.Time{}
+	r.certPath = ""
+	r.keyPath = ""
+	r.crtMod = time.Time{}
+	r.crtSize = 0
+	r.keyMod = time.Time{}
+	r.keySize = 0
+	r.mu.Unlock()
 }
 
 func (r *sharedAdminCertReader) reload() bool {
+	if err := state.ValidateAdminCertDirPath(r.certDir); err != nil {
+		r.clearCache()
+		return false
+	}
 	safeHost := certmagic.StorageKeys.Safe(r.fqdn)
 	if safeHost == "" || safeHost == "." || safeHost == ".." || strings.ContainsAny(safeHost, `/\`) {
 		return false
 	}
 	certsRoot := filepath.Join(r.certDir, "certificates")
 	rootInfo, err := os.Lstat(certsRoot)
-	if err != nil || !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
+	if err != nil || !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 || state.VerifyPathOwner(certsRoot, rootInfo) != nil {
 		return false
 	}
 	issuers, err := os.ReadDir(certsRoot)
@@ -441,22 +535,25 @@ func (r *sharedAdminCertReader) reload() bool {
 		}
 		issPath := filepath.Join(certsRoot, issName)
 		issInfo, err := os.Lstat(issPath)
-		if err != nil || !issInfo.IsDir() || issInfo.Mode()&os.ModeSymlink != 0 {
+		if err != nil || !issInfo.IsDir() || issInfo.Mode()&os.ModeSymlink != 0 || state.VerifyPathOwner(issPath, issInfo) != nil {
 			continue
 		}
 		siteDir := filepath.Join(issPath, safeHost)
 		siteInfo, err := os.Lstat(siteDir)
-		if err != nil || !siteInfo.IsDir() || siteInfo.Mode()&os.ModeSymlink != 0 {
+		if err != nil || !siteInfo.IsDir() || siteInfo.Mode()&os.ModeSymlink != 0 || state.VerifyPathOwner(siteDir, siteInfo) != nil {
 			continue
 		}
 		certPath := filepath.Join(siteDir, safeHost+".crt")
 		keyPath := filepath.Join(siteDir, safeHost+".key")
 		crtFI, err := os.Lstat(certPath)
-		if err != nil || crtFI.Mode()&os.ModeSymlink != 0 || !crtFI.Mode().IsRegular() {
+		if err != nil || crtFI.Mode()&os.ModeSymlink != 0 || !crtFI.Mode().IsRegular() || state.VerifyPathOwner(certPath, crtFI) != nil {
 			continue
 		}
 		keyFI, err := os.Lstat(keyPath)
-		if err != nil || keyFI.Mode()&os.ModeSymlink != 0 || !keyFI.Mode().IsRegular() {
+		if err != nil || keyFI.Mode()&os.ModeSymlink != 0 || !keyFI.Mode().IsRegular() ||
+			state.VerifyPathOwner(keyPath, keyFI) != nil ||
+			state.VerifyFileModeOwnerOnly(keyPath, keyFI) != nil ||
+			fsutil.VerifyOwnerOnlyACL(keyPath) != nil {
 			continue
 		}
 
@@ -481,11 +578,11 @@ func (r *sharedAdminCertReader) reload() bool {
 			continue
 		}
 
-		certPEM, crtFI2, err := readRegularSmallFile(certPath)
+		certPEM, crtFI2, err := readRegularSmallFile(certPath, false)
 		if err != nil {
 			continue
 		}
-		keyPEM, keyFI2, err := readRegularSmallFile(keyPath)
+		keyPEM, keyFI2, err := readRegularSmallFile(keyPath, true)
 		if err != nil {
 			continue
 		}
@@ -596,17 +693,9 @@ func (a *Agent) runLocalDashboardCertLoop(ctx context.Context, dir string, logge
 		logger.Debug("local dashboard: zone does not support per-laptop admin host", "zone", normZone)
 		return
 	}
-	certDir, err := state.AdminCertDir(configBase, normZone)
+	certDir, err := state.ValidateAndEnsureAdminCertDirs(configBase, normZone)
 	if err != nil {
-		logger.Warn("local dashboard: invalid admin cert directory", "zone", normZone, "err", err)
-		return
-	}
-	if err := os.MkdirAll(certDir, 0o700); err != nil {
-		logger.Warn("local dashboard: failed to create certificate directory", "dir", certDir, "err", err)
-		return
-	}
-	if err := fsutil.RestrictOwnerOnly(certDir); err != nil {
-		logger.Warn("local dashboard: failed to restrict certificate directory permissions", "dir", certDir, "err", err)
+		logger.Warn("local dashboard: invalid or unsafe admin cert directory", "zone", normZone, "err", err)
 		return
 	}
 
@@ -686,30 +775,60 @@ func (a *Agent) runLocalDashboardCertLoop(ctx context.Context, dir string, logge
 	})
 
 	reader := newSharedAdminCertReader(certDir, fqdn, a.now)
+	deletedCh := a.DeletedCh()
+	var backoffUntil time.Time
 
 	// Coordinate across concurrent pen agents sharing <certDir> via issuer.lock:
 	// - Lock holder becomes issuer/leader and runs penacme.Manager.
+	// - Any leader error (transient, non-retryable, or tombstone) immediately
+	//   releases issuer.lock so healthy sibling pen agents can acquire it, while
+	//   continuing to serve any valid cached certificate from shared disk state.
 	// - Followers watch <certDir> on disk so every running agent serves TLS, and
 	//   periodically attempt non-blocking lock acquisition for seamless failover.
 	for {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || a.IsDeleted() {
 			return
 		}
-		unlock, lockErr := fsutil.AcquireFileLock(certDir, adminIssuerLockFilename)
+		if err := state.ValidateAdminCertDirPath(certDir); err != nil {
+			logger.Warn("local dashboard: admin cert directory validation failed; retrying", "dir", certDir, "err", err)
+			if !sleepContextOrDeleted(ctx, deletedCh, localDashboardRetryLoopPause) {
+				return
+			}
+			continue
+		}
+
+		var (
+			unlock  func()
+			lockErr error
+		)
+		if backoffUntil.IsZero() || !a.now().Before(backoffUntil) {
+			unlock, lockErr = fsutil.AcquireFileLock(certDir, adminIssuerLockFilename)
+		} else {
+			lockErr = fsutil.ErrLocked
+		}
+
 		if lockErr == nil {
-			a.runLocalDashboardIssuerLeader(ctx, normZone, fqdn, certDir, id, unlock, setGetter, markReady, logger)
-			return
-		}
-		if !errors.Is(lockErr, fsutil.ErrLocked) {
+			retryAfter := a.runLocalDashboardIssuerLeader(ctx, normZone, fqdn, certDir, id, reader, unlock, setGetter, markReady, logger)
+			if ctx.Err() != nil || a.IsDeleted() {
+				return
+			}
+			if retryAfter > 0 {
+				backoffUntil = a.now().Add(retryAfter)
+			} else {
+				backoffUntil = time.Time{}
+			}
+			// Drop into follower mode during our backoff window so sibling pens can
+			// take issuer.lock immediately and we pick up any cert they write.
+		} else if !errors.Is(lockErr, fsutil.ErrLocked) {
 			logger.Warn("local dashboard: issuer lock error; retrying", "dir", certDir, "err", lockErr)
-			if !sleepContext(ctx, localDashboardRetryLoopPause) {
+			if !sleepContextOrDeleted(ctx, deletedCh, localDashboardRetryLoopPause) {
 				return
 			}
 			continue
 		}
 
 		// Follower mode: serve from shared disk cache and retry lock periodically.
-		loaded := reader.reload()
+		loaded := reader.reload() || reader.hasValidCert()
 		if loaded {
 			setGetter(reader.getCertificate)
 			a.setLocalDashboardCertError("")
@@ -722,11 +841,23 @@ func (a *Agent) runLocalDashboardCertLoop(ctx context.Context, dir string, logge
 			watchInterval = localDashboardCertReloadInterval
 		}
 		watchTicker := time.NewTicker(watchInterval)
-		lockTicker := time.NewTicker(localDashboardLockRetryInterval)
-		acquired := false
-		for !acquired {
+		lockRetryInterval := localDashboardLockRetryInterval
+		if !backoffUntil.IsZero() {
+			if rem := backoffUntil.Sub(a.now()); rem > 0 && rem < lockRetryInterval {
+				lockRetryInterval = rem
+			}
+		}
+		if lockRetryInterval <= 0 {
+			lockRetryInterval = 10 * time.Millisecond
+		}
+		lockTicker := time.NewTicker(lockRetryInterval)
+		for {
 			select {
 			case <-ctx.Done():
+				watchTicker.Stop()
+				lockTicker.Stop()
+				return
+			case <-deletedCh:
 				watchTicker.Stop()
 				lockTicker.Stop()
 				return
@@ -742,14 +873,29 @@ func (a *Agent) runLocalDashboardCertLoop(ctx context.Context, dir string, logge
 					}
 				}
 			case <-lockTicker.C:
+				if !backoffUntil.IsZero() && a.now().Before(backoffUntil) {
+					continue
+				}
+				backoffUntil = time.Time{}
+				if err := state.ValidateAdminCertDirPath(certDir); err != nil {
+					logger.Warn("local dashboard: admin cert directory validation failed", "dir", certDir, "err", err)
+					continue
+				}
 				if u, err := fsutil.AcquireFileLock(certDir, adminIssuerLockFilename); err == nil {
 					watchTicker.Stop()
 					lockTicker.Stop()
-					a.runLocalDashboardIssuerLeader(ctx, normZone, fqdn, certDir, id, u, setGetter, markReady, logger)
-					return
+					retryAfter := a.runLocalDashboardIssuerLeader(ctx, normZone, fqdn, certDir, id, reader, u, setGetter, markReady, logger)
+					if ctx.Err() != nil || a.IsDeleted() {
+						return
+					}
+					if retryAfter > 0 {
+						backoffUntil = a.now().Add(retryAfter)
+					}
+					goto nextCycle
 				}
 			}
 		}
+	nextCycle:
 	}
 }
 
@@ -757,17 +903,60 @@ func (a *Agent) runLocalDashboardIssuerLeader(
 	ctx context.Context,
 	normZone, fqdn, certDir string,
 	id *state.AdminIdentity,
+	reader *sharedAdminCertReader,
 	unlock func(),
 	setGetter func(func(*tls.ClientHelloInfo) (*tls.Certificate, error)),
 	markReady func(),
 	logger *slog.Logger,
-) {
+) time.Duration {
 	defer unlock()
 
-	hc, err := a.meshHTTPClient()
+	if ctx.Err() != nil || a.IsDeleted() {
+		return 0
+	}
+
+	restoreCacheOrClear := func() {
+		if reader != nil && (reader.reload() || reader.hasValidCert()) {
+			setGetter(reader.getCertificate)
+			a.setLocalDashboardCertError("")
+			markReady()
+			return
+		}
+		setGetter(nil)
+		a.setLocalDashboardReady(false)
+	}
+
+	hasValidCache := reader != nil && (reader.reload() || reader.hasValidCert())
+	if hasValidCache {
+		setGetter(reader.getCertificate)
+		a.setLocalDashboardCertError("")
+		markReady()
+	}
+
+	leaderCtx, leaderCancel := context.WithCancel(ctx)
+	defer leaderCancel()
+	stopDelWatch := make(chan struct{})
+	delWatchDone := make(chan struct{})
+	deletedCh := a.DeletedCh()
+	go func() {
+		defer close(delWatchDone)
+		select {
+		case <-deletedCh:
+			leaderCancel()
+		case <-leaderCtx.Done():
+		case <-stopDelWatch:
+		}
+	}()
+	defer func() {
+		close(stopDelWatch)
+		<-delWatchDone
+	}()
+
+	hc, err := a.localDashboardMeshHTTPClient()
 	if err != nil {
-		logger.Warn("local dashboard: mesh HTTP client unavailable for ACME", "fqdn", fqdn, "err", err)
-		return
+		logger.Warn("local dashboard: mesh HTTP client unavailable for ACME; releasing issuer lock", "fqdn", fqdn, "err", err)
+		restoreCacheOrClear()
+		return localDashboardRetryLoopPause
 	}
 
 	acmeCfg := penacme.DefaultConfig(normZone, fqdn, certDir, hc)
@@ -777,51 +966,56 @@ func (a *Agent) runLocalDashboardIssuerLeader(
 	}
 	mgr, err := penacme.NewManager(acmeCfg)
 	if err != nil {
-		logger.Warn("local dashboard: failed to initialize ACME manager", "fqdn", fqdn, "err", err)
-		return
+		logger.Warn("local dashboard: failed to initialize ACME manager; releasing issuer lock", "fqdn", fqdn, "err", err)
+		restoreCacheOrClear()
+		return localDashboardRetryLoopPause
 	}
 	defer func() {
-		setGetter(nil)
+		restoreCacheOrClear()
 		mgr.Close()
 	}()
 
 	// If a follower promoted to leader while already serving a valid cert from
 	// disk, keep serving it until mgr caches it (or install mgr.GetCertificate
 	// immediately if nothing is ready yet).
-	if !a.isLocalDashboardReady() {
+	if !hasValidCache && !a.isLocalDashboardReady() {
 		setGetter(mgr.GetCertificate)
 	}
 
-	for {
-		if err := mgr.EnsureWithBackoff(ctx); err == nil {
-			setGetter(mgr.GetCertificate)
-			a.setLocalDashboardCertError("")
-			markReady()
-			logger.Info("local dashboard certificate ready", "fqdn", fqdn)
-			break
-		} else {
-			if ctx.Err() != nil {
-				return
-			}
-			if penacme.IsNonRetryableCertErr(err) {
-				logger.Warn("local dashboard certificate unavailable; will retry after backoff",
-					"fqdn", fqdn, "retry_in", localDashboardNonRetryableBackoff, "err", err)
-				a.setLocalDashboardCertError("local dashboard certificate is currently unavailable; retrying automatically")
-				if !sleepContext(ctx, localDashboardNonRetryableBackoff) {
-					return
-				}
-				continue
-			}
-			a.setLocalDashboardCertError("")
-			logger.Warn("local dashboard certificate issuance failed; will retry", "fqdn", fqdn, "err", err)
-			if !sleepContext(ctx, localDashboardRetryLoopPause) {
-				return
-			}
+	if err := mgr.EnsureWithBackoff(leaderCtx); err != nil {
+		if ctx.Err() != nil || a.IsDeleted() {
+			return 0
 		}
+		hasCache := reader != nil && (reader.reload() || reader.hasValidCert())
+		if penacme.IsNonRetryableCertErr(err) {
+			logger.Warn("local dashboard certificate unavailable; releasing issuer lock for backoff",
+				"fqdn", fqdn, "retry_in", localDashboardNonRetryableBackoff, "err", err)
+			if !hasCache {
+				a.setLocalDashboardCertError("local dashboard certificate is currently unavailable; retrying automatically")
+			} else {
+				a.setLocalDashboardCertError("")
+			}
+			return localDashboardNonRetryableBackoff
+		}
+		if !hasCache {
+			a.setLocalDashboardCertError("")
+		}
+		logger.Warn("local dashboard certificate issuance failed; releasing issuer lock before retry", "fqdn", fqdn, "err", err)
+		return localDashboardRetryLoopPause
 	}
+
+	setGetter(mgr.GetCertificate)
+	a.setLocalDashboardCertError("")
+	markReady()
+	logger.Info("local dashboard certificate ready", "fqdn", fqdn)
 
 	// CertMagic's Cache maintenance loop automatically renews cached managed
 	// certificates in the background; RunFailoverLoop handles fallback CA
 	// failover if a background primary renewal encounters a CA outage/rate limit.
-	mgr.RunFailoverLoop(ctx)
+	// leaderCtx cancels immediately if ctx is cancelled OR this pen is tombstoned.
+	mgr.RunFailoverLoop(leaderCtx)
+	if ctx.Err() != nil || a.IsDeleted() {
+		return 0
+	}
+	return localDashboardRetryLoopPause
 }

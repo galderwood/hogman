@@ -506,15 +506,17 @@ type fakePenRuntime struct {
 	verifier *fakePenLockVerifier
 	nodePub  [penlock.PubKeySize]byte
 
-	mu            sync.RWMutex
-	lookupFn      PeerLookupFunc
-	syncFn        func(context.Context) error
-	meshLn        *meshAddrListener
-	tlsAddr       string
-	seenAuthKey   string
-	revLogStarted atomic.Int32
-	syncCalls     atomic.Int32
-	closed        atomic.Bool
+	mu                sync.RWMutex
+	lookupFn          PeerLookupFunc
+	syncFn            func(context.Context) error
+	hostProofHandler  http.Handler
+	meshLn            *meshAddrListener
+	tlsAddr           string
+	seenAuthKey       string
+	revLogStarted     atomic.Int32
+	wgInternalStarted atomic.Int32
+	syncCalls         atomic.Int32
+	closed            atomic.Bool
 }
 
 func newFakePenRuntime(t *testing.T, zone string, fx *consoleAuthFixture, locked bool) *fakePenRuntime {
@@ -593,8 +595,14 @@ func (r *fakePenRuntime) ListenTLS(tlsCfg *tls.Config) (net.Listener, error) {
 	return tls.NewListener(NewPeerConnLimitListener(ln, DefaultMaxConnsPerPeerIP), tlsCfg), nil
 }
 
-func (r *fakePenRuntime) StartRevLogGossip(_ context.Context) error {
-	r.revLogStarted.Add(1)
+func (r *fakePenRuntime) StartWGInternalServer(_ context.Context, hostProofHandler http.Handler) error {
+	r.wgInternalStarted.Add(1)
+	r.mu.Lock()
+	r.hostProofHandler = hostProofHandler
+	r.mu.Unlock()
+	if r.verifier != nil && r.verifier.IsLocked() {
+		r.revLogStarted.Add(1)
+	}
 	return nil
 }
 

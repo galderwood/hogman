@@ -142,18 +142,101 @@ func AdminURLForConfigBase(configBase, penZone string) string {
 }
 
 func validateAdminIdentityDir(dir string) error {
+	return ValidateOwnerOnlyDir(dir)
+}
+
+// ValidateOwnerOnlyDir verifies dir exists as a regular non-symlink directory
+// owned by the current user with strict owner-only permissions/ACL.
+func ValidateOwnerOnlyDir(dir string) error {
 	fi, err := os.Lstat(dir)
 	if err != nil {
 		return err
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-		return fmt.Errorf("admin identity directory %s is not a regular directory", dir)
+		return fmt.Errorf("admin directory %s is not a regular directory", dir)
 	}
-	if err := verifyPathOwner(dir, fi); err != nil {
+	if err := VerifyPathOwner(dir, fi); err != nil {
+		return err
+	}
+	if err := VerifyFileModeOwnerOnly(dir, fi); err != nil {
 		return err
 	}
 	if err := fsutil.VerifyOwnerOnlyACL(dir); err != nil {
 		return err
+	}
+	return nil
+}
+
+func ensureOwnerOnlyDir(dir string) error {
+	if fi, err := os.Lstat(dir); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return fmt.Errorf("admin directory %s is not a regular directory", dir)
+		}
+		if err := VerifyPathOwner(dir, fi); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	} else {
+		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return fmt.Errorf("admin directory %s is not a regular directory", dir)
+		}
+		if err := VerifyPathOwner(dir, fi); err != nil {
+			return err
+		}
+	}
+	if err := fsutil.RestrictOwnerOnly(dir); err != nil {
+		return err
+	}
+	return ValidateOwnerOnlyDir(dir)
+}
+
+// ValidateAndEnsureAdminCertDirs validates and creates (0700, owner-only ACL)
+// BOTH <configBase>/admin-certs and <configBase>/admin-certs/<pensParentZone>,
+// failing closed if either path is a symlink, non-directory, wrong owner, or
+// accessible to other users.
+func ValidateAndEnsureAdminCertDirs(configBase, penZone string) (string, error) {
+	certDir, err := AdminCertDir(configBase, penZone)
+	if err != nil {
+		return "", err
+	}
+	base := strings.TrimSpace(configBase)
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return "", fmt.Errorf("create config base directory: %w", err)
+	}
+	rootDir := filepath.Join(base, AdminCertsDirName)
+	if err := ensureOwnerOnlyDir(rootDir); err != nil {
+		return "", fmt.Errorf("validate admin-certs root directory: %w", err)
+	}
+	if err := ensureOwnerOnlyDir(certDir); err != nil {
+		return "", fmt.Errorf("validate admin-certs zone directory: %w", err)
+	}
+	return certDir, nil
+}
+
+// ValidateAdminCertDirPath validates an existing <configBase>/admin-certs/<parent>
+// directory AND its parent <configBase>/admin-certs directory (read-only).
+func ValidateAdminCertDirPath(certDir string) error {
+	clean := filepath.Clean(strings.TrimSpace(certDir))
+	if clean == "" || clean == "." {
+		return errors.New("admin cert directory is required")
+	}
+	rootDir := filepath.Dir(clean)
+	if filepath.Base(rootDir) != AdminCertsDirName {
+		return fmt.Errorf("unexpected admin cert directory parent %s", rootDir)
+	}
+	if err := ValidateOwnerOnlyDir(rootDir); err != nil {
+		return fmt.Errorf("validate admin-certs root directory: %w", err)
+	}
+	if err := ValidateOwnerOnlyDir(clean); err != nil {
+		return fmt.Errorf("validate admin-certs zone directory: %w", err)
 	}
 	return nil
 }
@@ -197,6 +280,9 @@ func LoadAdminIdentity(configBase string) (*AdminIdentity, error) {
 		return nil, fmt.Errorf("admin identity file %s is not a regular file", keyPath)
 	}
 	if err := verifyPathOwner(keyPath, ffi); err != nil {
+		return nil, err
+	}
+	if err := VerifyFileModeOwnerOnly(keyPath, ffi); err != nil {
 		return nil, err
 	}
 	if ffi.Size() <= 0 || ffi.Size() > maxAdminIdentityFileBytes {

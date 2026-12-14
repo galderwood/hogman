@@ -3194,6 +3194,24 @@
     }
   }
 
+  function getLocalPenZones() {
+    const set = new Set();
+    if (Array.isArray(state.pens)) {
+      state.pens.forEach((p) => {
+        const z = String((p && p.zone) || "").trim().toLowerCase().replace(/\.$/, "");
+        if (z) set.add(z);
+      });
+    }
+    return set;
+  }
+
+  function isTrustedShareZone(zone, primaryZoneLower, localPenZones, penByZone) {
+    if (!zone || !localPenZones.has(zone)) return false;
+    if (zone === primaryZoneLower) return true;
+    const info = penByZone.get(zone);
+    return Boolean(info && info.verified_in_pen === true);
+  }
+
   function renderMachineDetail(ov) {
     const m = state.activeMachine;
     if (!m) return;
@@ -3208,9 +3226,10 @@
     const pensList = getActiveMachinePens();
     renderMachineDetailPens(pensList);
 
+    const localPenZones = getLocalPenZones();
     const penByZone = new Map();
     const consoleFQDNs = new Set();
-    const primaryZoneLower = String(m.primaryZone || state.activeZone || "").trim().toLowerCase();
+    const primaryZoneLower = String(m.primaryZone || state.activeZone || "").trim().toLowerCase().replace(/\.$/, "");
     const topConsole = String(ov.console_fqdn || m.consoleFQDN || "").trim().toLowerCase().replace(/\.$/, "");
     if (topConsole) consoleFQDNs.add(topConsole);
     pensList.forEach((p) => {
@@ -3244,12 +3263,13 @@
         const titleLine = el("div", "row-title-line");
 
         const shZone = String(sh.zone || primaryZoneLower).trim().toLowerCase().replace(/\.$/, "");
+        const trustedZone = isTrustedShareZone(shZone, primaryZoneLower, localPenZones, penByZone) ? shZone : "";
         const penInfo = penByZone.get(shZone) || null;
         const penShort = (penInfo && penInfo.short_name) || sh.pen_short || shortPenLabel(shZone);
         const penNodePubHex = String((penInfo && penInfo.node_pubkey_hex) || "").trim().toLowerCase();
-        const isPrimaryShare = shZone === primaryZoneLower;
+        const isPrimaryShare = Boolean(trustedZone) && shZone === primaryZoneLower;
 
-        const shareURL = safePenSiteURL(sh.fqdn, shZone) || "";
+        const shareURL = safePenSiteURL(sh.fqdn, trustedZone) || "";
         const title = sh.note && sh.private ? sh.note : (sh.name || sh.fqdn);
         const titleLink = makeSafeHttpsLink("row-title-link", title, shareURL);
         if (titleLink) titleLine.appendChild(titleLink);
@@ -3282,8 +3302,9 @@
         }
 
         const canStopCrossPen =
-          isPrimaryShare ||
-          (penInfo && penInfo.verified_in_pen !== false && penInfo.can_share !== false && Boolean(penNodePubHex));
+          Boolean(trustedZone) &&
+          (isPrimaryShare ||
+            (penInfo && penInfo.verified_in_pen === true && penInfo.can_share !== false && Boolean(penNodePubHex)));
         const stopBtn = el("button", "btn btn-danger btn-sm", "Stop sharing");
         stopBtn.type = "button";
         if (!canStopCrossPen) {
@@ -3349,8 +3370,14 @@
 
   function renderMachineApps(ov) {
     const m = state.activeMachine;
-    const primaryZoneLower = String((m && m.primaryZone) || state.activeZone || "").trim().toLowerCase();
+    const primaryZoneLower = String((m && m.primaryZone) || state.activeZone || "").trim().toLowerCase().replace(/\.$/, "");
     const pensList = getActiveMachinePens();
+    const localPenZones = getLocalPenZones();
+    const penByZone = new Map();
+    pensList.forEach((p) => {
+      const pz = String((p && p.zone) || "").trim().toLowerCase().replace(/\.$/, "");
+      if (pz) penByZone.set(pz, p);
+    });
     const multiPen = pensList.length > 1;
     const allServers = Array.isArray(ov && ov.servers) ? ov.servers : [];
     const knownServers = allServers.filter((s) => Boolean(s && s.known_app));
@@ -3428,8 +3455,9 @@
       if (Array.isArray(srv.shared_as) && srv.shared_as.length) {
         srv.shared_as.forEach((ref) => {
           const refZone = String(ref.zone || primaryZoneLower).trim().toLowerCase().replace(/\.$/, "");
-          const refFQDN = ref.fqdn || (ref.name && refZone ? ref.name + "." + refZone : "");
-          const safeRefURL = safePenSiteURL(refFQDN, refZone);
+          const trustedRefZone = isTrustedShareZone(refZone, primaryZoneLower, localPenZones, penByZone) ? refZone : "";
+          const refFQDN = ref.fqdn || (ref.name && trustedRefZone ? ref.name + "." + trustedRefZone : "");
+          const safeRefURL = safePenSiteURL(refFQDN, trustedRefZone);
           if (!safeRefURL) return;
           const refLabel =
             (ref.name || "Open") + (multiPen && refZone ? " (" + shortPenLabel(refZone) + ")" : "") + " ↗";

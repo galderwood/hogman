@@ -146,18 +146,20 @@ async function flushMicrotasks(rounds = 32) {
 
 async function bootDashboardApp(pendingApprovals, opts = {}) {
   const zone = opts.defaultZone || 'alpha.pens.example.test';
-  const machines = Array.isArray(opts.machines) ? opts.machines : [];
   const pensList = Array.isArray(opts.pens)
     ? opts.pens
     : [
         {
           zone,
-          short_name: 'alpha',
+          short_name: zone.split('.')[0],
           running: true,
           supports_dashboard: true,
           pending_count: pendingApprovals.length,
         },
       ];
+  const machines = Array.isArray(opts.machines) ? opts.machines : [];
+  const overviewsByZone = opts.overviewsByZone || {};
+  const serversPayload = opts.serversPayload || { servers: [], shares_only_links: {} };
   const byId = new Map();
   const getById = (id) => {
     if (!byId.has(id)) byId.set(id, new FakeNode('div', id));
@@ -195,8 +197,10 @@ async function bootDashboardApp(pendingApprovals, opts = {}) {
   const removeDeviceRequests = [];
   const removeSiteRequests = [];
   const machineOverviewRequests = [];
+  const machineFoldersRequests = [];
   const machineShareRequests = [];
   const addDeviceRequests = [];
+  const machineStopShareRequests = [];
   const penOverride = opts.pen && typeof opts.pen === 'object' ? opts.pen : {};
   const meOverride = opts.me && typeof opts.me === 'object' ? opts.me : {};
   const fetchMock = async (reqPath, fetchOpts = {}) => {
@@ -222,6 +226,18 @@ async function bootDashboardApp(pendingApprovals, opts = {}) {
         },
       };
     }
+    if (method === 'GET' && reqPath === '/api/servers') {
+      if (opts.serversHandler) {
+        return opts.serversHandler();
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return serversPayload;
+        },
+      };
+    }
     const overviewMatch = method === 'GET' && reqPath.match(/^\/api\/pens\/([^/]+)\/overview$/);
     if (overviewMatch) {
       const reqZone = decodeURIComponent(overviewMatch[1]);
@@ -234,42 +250,50 @@ async function bootDashboardApp(pendingApprovals, opts = {}) {
           },
         };
       }
-      if (reqZone === zone) {
-        const penData = Object.assign(
-          {
-            zone,
-            pen_lock_enabled: true,
-            gate_origin: 'https://alpha.gate.example.test',
-          },
-          penOverride,
-        );
+      if (overviewsByZone[reqZone]) {
         return {
           ok: true,
           status: 200,
           async json() {
-            return {
-              pen: penData,
-              me: Object.assign(
-                {
-                  handle: 'alice',
-                  role: 'owner',
-                  is_owner: true,
-                  is_admin: true,
-                  can_sign_penlock: true,
-                  can_approve_own_devices: true,
-                  owners: 1,
-                },
-                meOverride,
-              ),
-              pending_approvals: pendingApprovals,
-              machines,
-              sites: [],
-              devices: [],
-              members: [],
-            };
+            return overviewsByZone[reqZone];
           },
         };
       }
+      const penData = Object.assign(
+        {
+          zone: reqZone,
+          pen_lock_enabled: true,
+          gate_origin: `https://${reqZone.split('.')[0]}.gate.example.test`,
+        },
+        reqZone === zone ? penOverride : {},
+      );
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            pen: penData,
+            me: Object.assign(
+              {
+                handle: 'alice',
+                role: 'owner',
+                is_owner: true,
+                is_admin: true,
+                can_sign_penlock: true,
+                can_approve_own_devices: true,
+                can_sign_sites: true,
+                owners: 1,
+              },
+              reqZone === zone ? meOverride : {},
+            ),
+            pending_approvals: reqZone === zone ? pendingApprovals : [],
+            machines: reqZone === zone ? machines : [],
+            sites: [],
+            devices: [],
+            members: [],
+          };
+        },
+      };
     }
     const connectCodeMatch = method === 'POST' && reqPath.match(/^\/api\/pens\/([^/]+)\/connect-code$/);
     if (connectCodeMatch) {
@@ -307,7 +331,7 @@ async function bootDashboardApp(pendingApprovals, opts = {}) {
         },
       };
     }
-    if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zone)}/remove-device`) {
+    if (method === 'POST' && /^\/api\/pens\/[^/]+\/remove-device$/.test(reqPath)) {
       const payload = JSON.parse(fetchOpts.body);
       removeDeviceRequests.push(payload);
       return {
@@ -318,7 +342,7 @@ async function bootDashboardApp(pendingApprovals, opts = {}) {
         },
       };
     }
-    if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zone)}/remove-site`) {
+    if (method === 'POST' && /^\/api\/pens\/[^/]+\/remove-site$/.test(reqPath)) {
       const payload = JSON.parse(fetchOpts.body);
       removeSiteRequests.push(payload);
       return {
@@ -329,7 +353,7 @@ async function bootDashboardApp(pendingApprovals, opts = {}) {
         },
       };
     }
-    if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zone)}/machine/overview`) {
+    if (method === 'POST' && (reqPath === '/api/servers/overview' || reqPath === `/api/pens/${encodeURIComponent(zone)}/machine/overview`)) {
       const payload = JSON.parse(fetchOpts.body);
       machineOverviewRequests.push(payload);
       if (opts.machineOverviewHandler) {
@@ -341,14 +365,26 @@ async function bootDashboardApp(pendingApprovals, opts = {}) {
         async json() {
           return {
             console_fqdn: payload.console_fqdn,
+            primary_zone: payload.primary_zone || zone,
             shares: [],
-            services: [],
+            servers: [],
+            pens: [
+              {
+                zone: payload.primary_zone || zone,
+                short_name: (payload.primary_zone || zone).split('.')[0],
+                primary: true,
+                verified_in_pen: true,
+                can_share: true,
+                pen_locked: true,
+              },
+            ],
           };
         },
       };
     }
-    if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zone)}/machine/folders`) {
+    if (method === 'POST' && (reqPath === '/api/servers/folders' || reqPath === `/api/pens/${encodeURIComponent(zone)}/machine/folders`)) {
       const payload = JSON.parse(fetchOpts.body);
+      machineFoldersRequests.push(payload);
       if (opts.machineFoldersHandler) {
         return opts.machineFoldersHandler(payload);
       }
@@ -367,17 +403,32 @@ async function bootDashboardApp(pendingApprovals, opts = {}) {
         },
       };
     }
-    if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zone)}/machine/share`) {
+    if (method === 'POST' && (reqPath === '/api/servers/share' || reqPath === `/api/pens/${encodeURIComponent(zone)}/machine/share`)) {
       const payload = JSON.parse(fetchOpts.body);
       machineShareRequests.push(payload);
       if (opts.machineShareHandler) {
         return opts.machineShareHandler(payload);
       }
+      const targetZ = payload.target_zone || payload.primary_zone || zone;
       return {
         ok: true,
         status: 200,
         async json() {
-          return { ok: true, fqdn: `${payload.name}.${zone}` };
+          return { ok: true, fqdn: `${payload.name}.${targetZ}`, attested: true };
+        },
+      };
+    }
+    if (method === 'POST' && (reqPath === '/api/servers/stop-share' || reqPath === `/api/pens/${encodeURIComponent(zone)}/machine/stop-share`)) {
+      const payload = JSON.parse(fetchOpts.body);
+      machineStopShareRequests.push(payload);
+      if (opts.machineStopShareHandler) {
+        return opts.machineStopShareHandler(payload);
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, unshared_penlock: true };
         },
       };
     }
@@ -431,8 +482,10 @@ async function bootDashboardApp(pendingApprovals, opts = {}) {
     removeDeviceRequests,
     removeSiteRequests,
     machineOverviewRequests,
+    machineFoldersRequests,
     machineShareRequests,
     addDeviceRequests,
+    machineStopShareRequests,
   };
 }
 
@@ -598,7 +651,7 @@ test('dashboard pending approval card never submits verified_console_site_sas wh
   assert.equal(Object.prototype.hasOwnProperty.call(approveRequests[0], 'verified_console_site_sas'), false);
 });
 
-test('shares-only servers render cleanly in Servers and Home views, are non-clickable, and remove via /remove-device', async () => {
+test('unlinked shares-only servers render clear CLI hint or Run by attribution, stay non-clickable, and remove via /remove-device', async () => {
   const { byId, removeDeviceRequests, removeSiteRequests, machineOverviewRequests } = await bootDashboardApp([], {
     machines: [
       {
@@ -654,11 +707,11 @@ test('shares-only servers render cleanly in Servers and Home views, are non-clic
   assert.doesNotMatch(collectText(consoleCard), /Shares only/);
 
   const sharesOnlyCard = serversList.children[1];
-  assert.equal(sharesOnlyCard.classList.contains('row-card-clickable'), false, 'shares-only card must not be clickable');
+  assert.equal(sharesOnlyCard.classList.contains('row-card-clickable'), false, 'unlinked own shares-only card must not be clickable');
   const sharesOnlyText = collectText(sharesOnlyCard);
   assert.match(sharesOnlyText, /backup-nas/);
   assert.match(sharesOnlyText, /Online/);
-  assert.match(sharesOnlyText, /Shares only/);
+  assert.doesNotMatch(sharesOnlyText, /Shares only/);
   assert.match(sharesOnlyText, /Added by alice/);
   assert.match(sharesOnlyText, /Connected as shares-only \(remote management lives on this server's primary pen\)/);
   assert.match(sharesOnlyText, /Share from Terminal on that computer with/);
@@ -669,12 +722,12 @@ test('shares-only servers render cleanly in Servers and Home views, are non-clic
   assert.equal(findButton(sharesOnlyCard, 'Approve'), null);
   assert.equal(findButton(sharesOnlyCard, 'Rename'), null);
   const removeBtn = findButton(sharesOnlyCard, 'Remove');
-  assert.ok(removeBtn, 'manageable shares-only card must keep Remove button');
+  assert.ok(removeBtn, 'manageable unlinked server card must keep Remove button');
 
   // Clicking card body must NOT open machine detail view.
   await sharesOnlyCard.dispatch('click', { target: { closest: () => null }, preventDefault() {} });
   await flushMicrotasks();
-  assert.equal(machineOverviewRequests.length, 0, 'clicking shares-only card must not load machine detail');
+  assert.equal(machineOverviewRequests.length, 0, 'clicking unlinked shares-only card must not load machine detail');
 
   // Press-twice Remove calls /remove-device (NOT /remove-site).
   await removeBtn.dispatch('click');
@@ -686,26 +739,29 @@ test('shares-only servers render cleanly in Servers and Home views, are non-clic
   assert.deepEqual(removeDeviceRequests[0], { device_id: 42 });
   assert.equal(removeSiteRequests.length, 0);
 
-  // Unmanageable shares-only card shows Offline + Shares only and no Remove button or misleading hint.
+  // Other member's server shows Offline + "Run by bob" and NO "Shares only" or CLI hint.
   const otherCard = serversList.children[2];
   assert.equal(otherCard.classList.contains('row-card-clickable'), false);
   const otherText = collectText(otherCard);
   assert.match(otherText, /bob-nas/);
   assert.match(otherText, /Offline/);
-  assert.match(otherText, /Shares only/);
+  assert.match(otherText, /Run by bob/);
+  assert.doesNotMatch(otherText, /Shares only/);
+  assert.doesNotMatch(otherText, /hogman share/);
   assert.doesNotMatch(otherText, /Stop this server's shares first/);
   assert.equal(findButton(otherCard, 'Remove'), null);
 
-  // Home view summary also renders shares-only servers cleanly without manage actions.
+  // Home view summary renders cleanly without manage actions.
   const homeList = byId.get('home-servers-list');
   assert.equal(homeList.children.length, 3);
   const homeSharesOnly = homeList.children[1];
   assert.equal(homeSharesOnly.classList.contains('row-card-clickable'), false);
-  assert.match(collectText(homeSharesOnly), /Shares only/);
+  assert.doesNotMatch(collectText(homeSharesOnly), /Shares only/);
   assert.match(collectText(homeSharesOnly), /remote management lives on this server's primary pen/);
   assert.match(collectText(homeSharesOnly), /hogman share --pen alpha/);
   assert.equal(findButton(homeSharesOnly, 'Remove'), null);
   assert.equal(findButton(homeSharesOnly, 'Manage shares →'), null);
+  assert.match(collectText(homeList.children[2]), /Run by bob/);
 });
 
 test('share port and folder modals show spinner, polite status line, and disabled inputs during submit, and clear on error and success', async () => {
@@ -1310,4 +1366,286 @@ test('Connect a server panel auto-expands/collapses by server count, persists to
   assert.equal(body.hidden, true, 'alpha (1 server) must auto-collapse after pen switch');
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
   assert.equal(toggle.textContent, '+ Connect a server');
+});
+
+test('My Servers view, cross-pen clickable secondary server card, Share into pen selector, URL preview, and cross-pen share/stop work end-to-end', async () => {
+  const alphaZone = 'alpha.pens.example.test';
+  const betaZone = 'beta.pens.example.test';
+  const alphaPubHex = '11'.repeat(32);
+  const betaPubHex = '22'.repeat(32);
+  const spoofPubHex = '33'.repeat(32);
+  const consoleFQDN = `c123456789ab.${alphaZone}`;
+  const serverID = `${alphaZone}|${consoleFQDN}`;
+
+  const serverSummary = {
+    id: serverID,
+    label: 'Studio Mac',
+    hostname: 'studio-mac',
+    platform: 'darwin/arm64',
+    primary_zone: alphaZone,
+    primary_short_name: 'alpha',
+    console_fqdn: consoleFQDN,
+    short_name: 'c123456789ab',
+    node_pubkey_hex: alphaPubHex,
+    online: true,
+    can_manage: true,
+    owner_handle: 'alice',
+    total_shares: 2,
+    pens: [
+      {
+        zone: alphaZone,
+        short_name: 'alpha',
+        primary: true,
+        node_pubkey_hex: alphaPubHex,
+        verified_in_pen: true,
+        can_share: true,
+        pen_locked: true,
+        share_count: 1,
+      },
+      {
+        zone: betaZone,
+        short_name: 'beta',
+        primary: false,
+        node_pubkey_hex: betaPubHex,
+        verified_in_pen: true,
+        can_share: true,
+        pen_locked: true,
+        share_count: 1,
+      },
+    ],
+  };
+
+  const {
+    byId,
+    machineOverviewRequests,
+    machineFoldersRequests,
+    machineShareRequests,
+    machineStopShareRequests,
+  } = await bootDashboardApp([], {
+    defaultZone: betaZone,
+    pens: [
+      { zone: alphaZone, short_name: 'alpha', running: true, supports_dashboard: true, pending_count: 0 },
+      { zone: betaZone, short_name: 'beta', running: true, supports_dashboard: true, pending_count: 0 },
+    ],
+    overviewsByZone: {
+      [betaZone]: {
+        pen: { zone: betaZone, short_name: 'beta', pen_lock_enabled: true },
+        me: {
+          handle: 'alice',
+          role: 'owner',
+          is_owner: true,
+          is_admin: true,
+          can_sign_penlock: true,
+          can_sign_sites: true,
+          owners: 1,
+        },
+        pending_approvals: [],
+        machines: [
+          {
+            console_fqdn: '',
+            short_name: '',
+            display_name: 'Studio Mac',
+            device_name: 'studio-mac',
+            node_pubkey_hex: betaPubHex,
+            member: 'alice',
+            approved: true,
+            needs_site_approval: false,
+            shares_only: true,
+            online: true,
+            can_manage: true,
+            remove_device_id: 77,
+          },
+          {
+            // Same display name, different node_pubkey_hex -> MUST NOT link!
+            console_fqdn: '',
+            short_name: '',
+            display_name: 'Studio Mac',
+            device_name: 'studio-mac',
+            node_pubkey_hex: spoofPubHex,
+            member: 'bob',
+            approved: true,
+            needs_site_approval: false,
+            shares_only: true,
+            online: true,
+            can_manage: false,
+            remove_device_id: null,
+          },
+        ],
+        sites: [],
+        devices: [],
+        members: [],
+      },
+    },
+    serversPayload: {
+      servers: [serverSummary],
+      shares_only_links: {
+        [`${betaZone}|${betaPubHex}`]: serverID,
+      },
+    },
+    machineOverviewHandler: (payload) => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          mode: 'remote',
+          hostname: 'studio-mac',
+          platform: 'darwin/arm64',
+          primary_zone: payload.primary_zone,
+          console_fqdn: payload.console_fqdn,
+          pens: serverSummary.pens,
+          shares: [
+            {
+              fqdn: `docs.${alphaZone}`,
+              name: 'docs',
+              zone: alphaZone,
+              pen_short: 'alpha',
+              target: '/home/alice/Docs',
+              folder: true,
+            },
+            {
+              fqdn: `media.${betaZone}`,
+              name: 'media',
+              zone: betaZone,
+              pen_short: 'beta',
+              target: '8096',
+              folder: false,
+            },
+          ],
+          servers: [],
+        };
+      },
+    }),
+  });
+
+  // 1. My Servers badge and view list each owned server once with connected pen pills.
+  assert.equal(byId.get('badge-my-servers').hidden, false);
+  assert.equal(byId.get('badge-my-servers').textContent, '1');
+
+  await byId.get('nav-my-servers').dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('view-my-servers').hidden, false);
+  assert.equal(byId.get('view-home').hidden, true);
+  const myList = byId.get('my-servers-list');
+  assert.equal(myList.children.length, 1);
+  const myCardText = collectText(myList.children[0]);
+  assert.match(myCardText, /Studio Mac/);
+  assert.match(myCardText, /alpha/);
+  assert.match(myCardText, /beta/);
+  assert.match(myCardText, /2 active shares/);
+
+  // 2. On secondary pen (beta), linked shares-only server card is clickable with "Managed via alpha"
+  //    while spoofed same-name card stays non-clickable with "Run by bob".
+  const betaServersList = byId.get('servers-list');
+  assert.equal(betaServersList.children.length, 2);
+  const linkedCard = betaServersList.children[0];
+  assert.equal(linkedCard.classList.contains('row-card-clickable'), true, 'linked secondary server card must be clickable');
+  const linkedText = collectText(linkedCard);
+  assert.match(linkedText, /Managed via alpha/);
+  assert.doesNotMatch(linkedText, /Shares only/);
+  assert.doesNotMatch(linkedText, /hogman share/);
+  assert.ok(findButton(linkedCard, 'Manage shares →'));
+  assert.ok(findButton(linkedCard, 'Remove'), 'secondary server card keeps Remove button in Servers view');
+
+  const spoofCard = betaServersList.children[1];
+  assert.equal(spoofCard.classList.contains('row-card-clickable'), false, 'same-name spoofed server MUST NOT link');
+  const spoofText = collectText(spoofCard);
+  assert.match(spoofText, /Run by bob/);
+  assert.doesNotMatch(spoofText, /Managed via/);
+  assert.equal(findButton(spoofCard, 'Manage shares →'), null);
+
+  // 3. Clicking the linked secondary card from beta opens unified detail view via primary_zone=alpha
+  //    with beta pre-selected as the default target pen!
+  await findButton(linkedCard, 'Manage shares →').dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('machine-detail-view').hidden, false);
+  assert.equal(machineOverviewRequests.length, 1);
+  assert.deepEqual(machineOverviewRequests[0], {
+    primary_zone: alphaZone,
+    console_fqdn: consoleFQDN,
+    all: false,
+  });
+
+  // Connected pen badges shown in server header.
+  const detailPensText = collectText(byId.get('machine-detail-pens'));
+  assert.match(detailPensText, /alpha/);
+  assert.match(detailPensText, /beta/);
+
+  // ALL active shares across BOTH alpha and beta are rendered with pen pills.
+  const shareCards = byId.get('machine-shares-list').children;
+  assert.equal(shareCards.length, 2, 'must show shares across all connected pens');
+  assert.match(collectText(shareCards[0]), /docs/);
+  assert.match(collectText(shareCards[0]), /alpha/);
+  assert.match(collectText(shareCards[1]), /media/);
+  assert.match(collectText(shareCards[1]), /beta/);
+
+  // 4. Port share modal: pre-selected to beta, updates URL preview dynamically, submits cross-pen payload!
+  await byId.get('machine-share-port-btn').dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('share-port-pen-field').hidden, false, 'Share into pen selector must be visible when >1 shareable pen');
+  assert.equal(byId.get('share-port-pen').value, betaZone, 'must pre-select active secondary pen (beta)');
+  byId.get('port-target-input').value = '3000';
+  byId.get('port-site-name').value = 'wiki';
+  await byId.get('port-site-name').dispatch('input');
+  assert.equal(byId.get('port-url-preview').textContent, `Will be available at https://wiki.${betaZone}`);
+
+  // Switching selector to alpha updates URL preview dynamically, then switch back to beta.
+  byId.get('share-port-pen').value = alphaZone;
+  await byId.get('share-port-pen').dispatch('change');
+  assert.equal(byId.get('port-url-preview').textContent, `Will be available at https://wiki.${alphaZone}`);
+  byId.get('share-port-pen').value = betaZone;
+  await byId.get('share-port-pen').dispatch('change');
+  assert.equal(byId.get('port-url-preview').textContent, `Will be available at https://wiki.${betaZone}`);
+
+  await byId.get('port-share-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(machineShareRequests.length, 1);
+  assert.equal(machineShareRequests[0].primary_zone, alphaZone);
+  assert.equal(machineShareRequests[0].console_fqdn, consoleFQDN);
+  assert.equal(machineShareRequests[0].target_zone, betaZone);
+  assert.equal(machineShareRequests[0].target_node_pubkey_hex, betaPubHex);
+  assert.equal(machineShareRequests[0].kind, 'port');
+  assert.equal(machineShareRequests[0].name, 'wiki');
+  assert.equal(machineShareRequests[0].target, '3000');
+
+  // 5. Folder share modal: browses via primary_zone=alpha, pre-selects beta, updates URL preview, submits cross-pen folder share!
+  await byId.get('machine-share-folder-btn').dispatch('click');
+  await flushMicrotasks();
+  assert.equal(machineFoldersRequests.length, 1);
+  assert.equal(machineFoldersRequests[0].primary_zone, alphaZone);
+  assert.equal(byId.get('share-folder-pen-field').hidden, false);
+  assert.equal(byId.get('share-folder-pen').value, betaZone);
+  assert.equal(byId.get('folder-url-preview').textContent, `Will be available at https://photos.${betaZone}`);
+
+  byId.get('share-folder-pen').value = alphaZone;
+  await byId.get('share-folder-pen').dispatch('change');
+  assert.equal(byId.get('folder-url-preview').textContent, `Will be available at https://photos.${alphaZone}`);
+  byId.get('share-folder-pen').value = betaZone;
+  await byId.get('share-folder-pen').dispatch('change');
+
+  await byId.get('folder-share-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(machineShareRequests.length, 2);
+  assert.equal(machineShareRequests[1].primary_zone, alphaZone);
+  assert.equal(machineShareRequests[1].target_zone, betaZone);
+  assert.equal(machineShareRequests[1].target_node_pubkey_hex, betaPubHex);
+  assert.equal(machineShareRequests[1].kind, 'folder');
+  assert.equal(machineShareRequests[1].name, 'photos');
+
+  // 6. Stopping a secondary pen share sends target_zone=beta + target_node_pubkey_hex=betaPubHex!
+  const betaShareCard = byId.get('machine-shares-list').children[1];
+  const stopBtn = findButton(betaShareCard, 'Stop sharing');
+  assert.ok(stopBtn, 'expected Stop sharing button on beta share');
+  await stopBtn.dispatch('click');
+  assert.equal(stopBtn.textContent, 'Click again to stop');
+  await stopBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(machineStopShareRequests.length, 1);
+  assert.deepEqual(machineStopShareRequests[0], {
+    primary_zone: alphaZone,
+    console_fqdn: consoleFQDN,
+    target_zone: betaZone,
+    target_node_pubkey_hex: betaPubHex,
+    fqdn: `media.${betaZone}`,
+    name: 'media',
+  });
 });

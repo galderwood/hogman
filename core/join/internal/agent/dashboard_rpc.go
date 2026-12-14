@@ -82,6 +82,7 @@ type DashboardMeDTO struct {
 	IsOwner              bool                   `json:"is_owner"`
 	CanSignPenLock       bool                   `json:"can_sign_penlock"`
 	CanApproveOwnDevices bool                   `json:"can_approve_own_devices,omitempty"`
+	CanSignSites         bool                   `json:"can_sign_sites,omitempty"`
 	BillingState         string                 `json:"billing_state"`
 	Owners               int                    `json:"owners,omitempty"`
 	Billing              *DashboardBillingDTO   `json:"billing,omitempty"`
@@ -116,6 +117,7 @@ type DashboardMachineDTO struct {
 	NodeKey           string `json:"node_key"`
 	NodePubKeyHex     string `json:"node_pubkey_hex"`
 	Member            string `json:"member"`
+	MemberUID         string `json:"member_uid,omitempty"`
 	Approved          bool   `json:"approved"`
 	NeedsSiteApproval bool   `json:"needs_site_approval"`
 	SharesOnly        bool   `json:"shares_only,omitempty"`
@@ -346,6 +348,106 @@ type DashboardMachineStopShareReq struct {
 }
 
 type DashboardMachineStopShareResp struct {
+	OK              bool   `json:"ok"`
+	UnsharedPenLock bool   `json:"unshared_penlock"`
+	Warning         string `json:"warning,omitempty"`
+}
+
+type DashboardMachinePreflightShareReq struct {
+	TargetNodePubKeyHex string `json:"target_node_pubkey_hex"`
+	Name                string `json:"name,omitempty"`
+	Private             bool   `json:"private,omitempty"`
+}
+
+type DashboardMachinePreflightShareResp struct {
+	OK        bool   `json:"ok"`
+	Zone      string `json:"zone"`
+	PenLocked bool   `json:"pen_locked"`
+}
+
+type DashboardMachineRelayShareReq struct {
+	ConsoleFQDN            string `json:"console_fqdn"`
+	TargetZone             string `json:"target_zone,omitempty"`
+	Name                   string `json:"name,omitempty"`
+	Kind                   string `json:"kind,omitempty"`
+	TargetType             string `json:"target_type,omitempty"`
+	Target                 string `json:"target"`
+	Note                   string `json:"note,omitempty"`
+	Private                bool   `json:"private,omitempty"`
+	Unlisted               bool   `json:"unlisted,omitempty"`
+	PenOnly                bool   `json:"pen_only,omitempty"`
+	IdentityHeaders        bool   `json:"identity_headers,omitempty"`
+	ConfirmDangerousTarget string `json:"confirm_dangerous_target,omitempty"`
+}
+
+type DashboardMachinePendingSiteApprovalDTO struct {
+	FQDN          string `json:"fqdn,omitempty"`
+	NodePubKeyHex string `json:"node_pubkey_hex,omitempty"`
+	SiteSAS       string `json:"site_sas,omitempty"`
+	ApproveCmd    string `json:"approve_cmd,omitempty"`
+}
+
+type DashboardMachineRelayShareResp struct {
+	OK                  bool                                    `json:"ok"`
+	Share               json.RawMessage                         `json:"share"`
+	FQDN                string                                  `json:"fqdn"`
+	ShareFQDN           string                                  `json:"share_fqdn"`
+	URL                 string                                  `json:"url"`
+	NodePubKeyHex       string                                  `json:"node_pubkey_hex,omitempty"`
+	PendingSiteApproval *DashboardMachinePendingSiteApprovalDTO `json:"pending_site_approval,omitempty"`
+	Attested            bool                                    `json:"attested"`
+	AttestWarning       string                                  `json:"attest_warning,omitempty"`
+}
+
+type DashboardMachineAttestShareReq struct {
+	TargetNodePubKeyHex  string `json:"target_node_pubkey_hex"`
+	ShareFQDN            string `json:"share_fqdn"`
+	RequestedName        string `json:"requested_name,omitempty"`
+	Private              bool   `json:"private,omitempty"`
+	PendingNodePubKeyHex string `json:"pending_node_pubkey_hex,omitempty"`
+}
+
+type DashboardMachineAttestShareResp struct {
+	OK            bool   `json:"ok"`
+	FQDN          string `json:"fqdn"`
+	URL           string `json:"url"`
+	Attested      bool   `json:"attested"`
+	AttestWarning string `json:"attest_warning,omitempty"`
+}
+
+type DashboardMachineVerifyStopShareReq struct {
+	TargetNodePubKeyHex string `json:"target_node_pubkey_hex"`
+	FQDN                string `json:"fqdn"`
+	Name                string `json:"name,omitempty"`
+}
+
+type DashboardMachineVerifyStopShareResp struct {
+	OK          bool   `json:"ok"`
+	Zone        string `json:"zone"`
+	FQDN        string `json:"fqdn"`
+	ForwardName string `json:"forward_name,omitempty"`
+	PenLocked   bool   `json:"pen_locked"`
+}
+
+type DashboardMachineRelayStopShareReq struct {
+	ConsoleFQDN string `json:"console_fqdn"`
+	TargetZone  string `json:"target_zone"`
+	FQDN        string `json:"fqdn"`
+	Name        string `json:"name,omitempty"`
+}
+
+type DashboardMachineRelayStopShareResp struct {
+	OK   bool   `json:"ok"`
+	Zone string `json:"zone"`
+	FQDN string `json:"fqdn"`
+}
+
+type DashboardMachineUnshareSiteReq struct {
+	TargetNodePubKeyHex string `json:"target_node_pubkey_hex"`
+	FQDN                string `json:"fqdn"`
+}
+
+type DashboardMachineUnshareSiteResp struct {
 	OK              bool   `json:"ok"`
 	UnsharedPenLock bool   `json:"unshared_penlock"`
 	Warning         string `json:"warning,omitempty"`
@@ -1117,8 +1219,9 @@ func (a *Agent) loadOverviewIdentityState(
 	}
 
 	// Determine local Owner signing authority strictly from local TKA active key,
-	// and delegated Member self-approval capability strictly from verified local
-	// member_priv.key + member_sigcred.bin + MemberDelegation.
+	// delegated Member self-approval capability strictly from verified local
+	// member_priv.key + member_sigcred.bin + MemberDelegation, and site-signing
+	// authority (Owner OR active delegated Member with KindServer).
 	localIsOwner := false
 	if _, edPriv, keyID, kerr := a.localOwnerKey(); kerr == nil {
 		clear(edPriv)
@@ -1137,6 +1240,13 @@ func (a *Agent) loadOverviewIdentityState(
 				localCanApproveMember = true
 				localMemberDel = del
 			}
+		}
+	}
+	canSignSites := localIsOwner
+	if !canSignSites && hasSnap {
+		if _, signerPriv, _, _, serr := a.resolveLocalSiteSigner(pin, snap, rev, nowUnix); serr == nil {
+			clear(signerPriv)
+			canSignSites = true
 		}
 	}
 
@@ -1293,6 +1403,7 @@ func (a *Agent) loadOverviewIdentityState(
 		IsOwner:              isOwner,
 		CanSignPenLock:       localIsOwner,
 		CanApproveOwnDevices: localIsOwner || localCanApproveMember,
+		CanSignSites:         canSignSites,
 		BillingState:         billingState,
 		Owners:               ownersCount,
 		Billing:              billingDTO,
@@ -1300,28 +1411,28 @@ func (a *Agent) loadOverviewIdentityState(
 	}
 
 	return &overviewIdentityState{
-		meResp:       meResp,
-		nowUnix:      nowUnix,
-		tkaSt:        tkaSt,
-		st:           st,
-		pin:          pin,
-		snap:         snap,
-		rev:          rev,
+		meResp:                meResp,
+		nowUnix:               nowUnix,
+		tkaSt:                 tkaSt,
+		st:                    st,
+		pin:                   pin,
+		snap:                  snap,
+		rev:                   rev,
 		hasSnap:               hasSnap,
 		localIsOwner:          localIsOwner,
 		localCanApproveMember: localCanApproveMember,
 		localMemberDel:        localMemberDel,
 		meRole:                meRole,
-		isOwner:      isOwner,
-		isAdmin:      isAdmin,
-		renewOnly:    renewOnly,
-		penDTO:       penDTO,
-		selfNP:       selfNP,
-		selfRaw32:    selfRaw32,
-		selfHex:      selfHex,
-		meHandle:     meHandle,
-		meUID:        meUID,
-		meDTO:        meDTO,
+		isOwner:               isOwner,
+		isAdmin:               isAdmin,
+		renewOnly:             renewOnly,
+		penDTO:                penDTO,
+		selfNP:                selfNP,
+		selfRaw32:             selfRaw32,
+		selfHex:               selfHex,
+		meHandle:              meHandle,
+		meUID:                 meUID,
+		meDTO:                 meDTO,
 	}, http.StatusOK, nil
 }
 
@@ -2159,6 +2270,7 @@ func (a *Agent) executeDashboardOverview(
 				needsSiteApproval bool
 				nodeKey           string
 				nodePubHex        string
+				memberUID         string
 				deviceName        string
 				siteSASCode       string
 				siteSASWords      string
@@ -2168,11 +2280,12 @@ func (a *Agent) executeDashboardOverview(
 				if entry.RemoveDeviceID != nil {
 					if ad, exists := adminDevByID[*entry.RemoveDeviceID]; exists {
 						deviceName = stripNodesSuffix(ad.Name, a.Cfg.Zone)
+						memberUID = strings.TrimSpace(ad.MemberUID)
 						if np, _, h, hasKey := resolveDevicePubKey(ad); hasKey {
 							nodeKey = np.String()
-							nodePubHex = h
+							nodePubHex = strings.ToLower(h)
 							if entry.Online == nil {
-								if p, ok := livePeerByHex[h]; ok {
+								if p, ok := livePeerByHex[nodePubHex]; ok {
 									online = p.Online
 								}
 							}
@@ -2183,8 +2296,14 @@ func (a *Agent) executeDashboardOverview(
 				approved = true
 				nodePubHex = hex.EncodeToString(serverPub[:])
 				nodeKey = nodeKeyStringFromRaw32(serverPub)
+				if vd, ok := verifiedDevicesByPubHex[nodePubHex]; ok {
+					memberUID = strings.TrimSpace(vd.Attestation.MemberID)
+				}
 				if ad, exists := adminDevByHex[nodePubHex]; exists {
 					deviceName = stripNodesSuffix(ad.Name, a.Cfg.Zone)
+					if memberUID == "" {
+						memberUID = strings.TrimSpace(ad.MemberUID)
+					}
 				}
 				if deviceName == "" && entry.RemoveDeviceID != nil {
 					if ad, exists := adminDevByID[*entry.RemoveDeviceID]; exists {
@@ -2218,15 +2337,18 @@ func (a *Agent) executeDashboardOverview(
 				}
 				approved = false
 				needsSiteApproval = true
-				nodePubHex = srvHex
+				nodePubHex = strings.ToLower(srvHex)
 				nodeKey = nodeKeyStringFromRaw32(srvPub)
 				deviceName = srvName
+				if vd, ok := verifiedDevicesByPubHex[nodePubHex]; ok {
+					memberUID = strings.TrimSpace(vd.Attestation.MemberID)
+				}
 				if siteSAS, err := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, srvPub, fqdn); err == nil {
 					siteSASCode = siteSAS.Numeric
 					siteSASWords = siteSAS.WordsString()
 				}
 				if entry.Online == nil {
-					if p, ok := livePeerByHex[srvHex]; ok {
+					if p, ok := livePeerByHex[nodePubHex]; ok {
 						online = p.Online
 					}
 				}
@@ -2260,6 +2382,7 @@ func (a *Agent) executeDashboardOverview(
 				NodeKey:           nodeKey,
 				NodePubKeyHex:     nodePubHex,
 				Member:            entry.Member,
+				MemberUID:         memberUID,
 				Approved:          approved,
 				NeedsSiteApproval: needsSiteApproval,
 				SiteSASCode:       siteSASCode,
@@ -2411,8 +2534,9 @@ func (a *Agent) executeDashboardOverview(
 					DisplayName:       displayName,
 					DeviceName:        deviceName,
 					NodeKey:           nodeKeyStringFromRaw32(raw32),
-					NodePubKeyHex:     pubHex,
+					NodePubKeyHex:     strings.ToLower(pubHex),
 					Member:            member,
+					MemberUID:         memberUID,
 					Approved:          true,
 					NeedsSiteApproval: false,
 					SharesOnly:        true,
@@ -2502,8 +2626,9 @@ func (a *Agent) executeDashboardOverview(
 					DisplayName:       displayName,
 					DeviceName:        deviceName,
 					NodeKey:           nodeKey,
-					NodePubKeyHex:     pubHex,
+					NodePubKeyHex:     strings.ToLower(pubHex),
 					Member:            member,
+					MemberUID:         memberUID,
 					Approved:          true,
 					NeedsSiteApproval: false,
 					SharesOnly:        true,
@@ -4230,6 +4355,854 @@ func (a *Agent) executeDashboardMachineStopShare(
 
 	unsharedPenLock, warn := a.bestEffortUnshareVerifiedSite(ctx, statusFn, hc, shareFQDN)
 	return &DashboardMachineStopShareResp{
+		OK:              true,
+		UnsharedPenLock: unsharedPenLock,
+		Warning:         warn,
+	}, http.StatusOK, nil
+}
+
+// ------------------------------------ 8. Cross-Pen Split-Plane Machine RPCs --
+
+func parseStrictNodePubKeyHex64(raw string) ([penlock.PubKeySize]byte, string, error) {
+	var zero [penlock.PubKeySize]byte
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) != penlock.PubKeySize*2 {
+		return zero, "", errors.New("valid 64-hex target_node_pubkey_hex is required")
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != penlock.PubKeySize {
+		return zero, "", errors.New("valid 64-hex target_node_pubkey_hex is required")
+	}
+	var pub32 [penlock.PubKeySize]byte
+	copy(pub32[:], b)
+	if pub32 == zero {
+		return zero, "", errors.New("target_node_pubkey_hex cannot be all zeros")
+	}
+	return pub32, s, nil
+}
+
+func verifyApprovedServerInPin(
+	pin *penlockrt.PinState,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	targetPub32 [penlock.PubKeySize]byte,
+	nowUnix int64,
+) (verify.VerifiedDevice, bool) {
+	if pin == nil {
+		return verify.VerifiedDevice{}, false
+	}
+	targetHex := hex.EncodeToString(targetPub32[:])
+	for _, prefix := range []string{"direct:", "member:"} {
+		b64, exists := pin.DeviceAttestations[prefix+targetHex]
+		if !exists {
+			continue
+		}
+		rawAtt, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			continue
+		}
+		vd, err := verify.VerifyDeviceAttestation(snap, rev, rawAtt, targetPub32, nowUnix, pin.OwnerWatermarkUnix)
+		if err != nil {
+			continue
+		}
+		if vd.Attestation.Kind == penlock.KindServer {
+			return vd, true
+		}
+	}
+	return verify.VerifiedDevice{}, false
+}
+
+func (a *Agent) verifyLockedTargetServer(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	targetPub32 [penlock.PubKeySize]byte,
+	syncRequired bool,
+) (*penlockrt.PinState, verify.AuthoritySnapshot, verify.RevocationState, verify.VerifiedDevice, int, *DashboardRemoteErrorResp) {
+	var (
+		zero32 [penlock.PubKeySize]byte
+		zeroVD verify.VerifiedDevice
+	)
+	if a.PenLockMgr == nil || !a.PenLockMgr.IsLocked() {
+		return nil, verify.AuthoritySnapshot{}, verify.RevocationState{}, zeroVD, http.StatusConflict, &DashboardRemoteErrorResp{
+			Error: "Pen Lock is not active on this pen",
+		}
+	}
+	if v := a.PenLockMgr.LockPinViolation(); v != nil {
+		return nil, verify.AuthoritySnapshot{}, verify.RevocationState{}, zeroVD, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("forbidden: Pen Lock integrity check failed: %v", v),
+		}
+	}
+	if hc != nil {
+		if _, syncErr := a.PenLockMgr.SyncFromControl(ctx, hc, a.Cfg.Zone); syncErr != nil && syncRequired {
+			return nil, verify.AuthoritySnapshot{}, verify.RevocationState{}, zeroVD, http.StatusConflict, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("failed to sync Pen Lock state for %s: %v", a.Cfg.Zone, syncErr),
+			}
+		}
+	}
+	pin, snap, rev, serr := a.PenLockMgr.Snapshots()
+	if serr != nil {
+		return nil, verify.AuthoritySnapshot{}, verify.RevocationState{}, zeroVD, http.StatusConflict, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("Pen Lock authority state unavailable: %v", serr),
+		}
+	}
+	if snap.CoreNodePubKey != zero32 && targetPub32 == snap.CoreNodePubKey {
+		return nil, verify.AuthoritySnapshot{}, verify.RevocationState{}, zeroVD, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: refusing to target shared core node key",
+		}
+	}
+	if statusFn != nil {
+		if st, err := statusFn(ctx); err == nil && st != nil && st.Self != nil && !st.Self.PublicKey.IsZero() && penlock.NodePublicBytes(st.Self.PublicKey) == targetPub32 {
+			return nil, verify.AuthoritySnapshot{}, verify.RevocationState{}, zeroVD, http.StatusForbidden, &DashboardRemoteErrorResp{
+				Error: "forbidden: refusing to target personal device node key",
+			}
+		}
+	}
+	if rev.IsNodePubKeyRevoked(targetPub32) {
+		return nil, verify.AuthoritySnapshot{}, verify.RevocationState{}, zeroVD, http.StatusConflict, &DashboardRemoteErrorResp{
+			Error: "target server node key is revoked in this pen",
+		}
+	}
+	if lc != nil {
+		if tkaSt, err := lc.TailnetLockStatus(ctx); err == nil && tkaSt != nil {
+			for _, fp := range tkaSt.FilteredPeers {
+				if !fp.NodeKey.IsZero() && penlock.NodePublicBytes(fp.NodeKey) == targetPub32 {
+					return nil, verify.AuthoritySnapshot{}, verify.RevocationState{}, zeroVD, http.StatusForbidden, &DashboardRemoteErrorResp{
+						Error: "forbidden: target server is still pending approval in this pen",
+					}
+				}
+			}
+		}
+	}
+	vd, ok := verifyApprovedServerInPin(pin, snap, rev, targetPub32, a.now().Unix())
+	if !ok {
+		return nil, verify.AuthoritySnapshot{}, verify.RevocationState{}, zeroVD, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "forbidden: target server is not an approved server in this pen",
+		}
+	}
+	return pin, snap, rev, vd, http.StatusOK, nil
+}
+
+func (a *Agent) rpcDashboardMachinePreflightShare(w http.ResponseWriter, r *http.Request) {
+	var req DashboardMachinePreflightShareReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	lc, statusFn, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, remoteErr := a.executeDashboardMachinePreflightShare(ctx, lc, statusFn, hc, req)
+	if remoteErr != nil {
+		writePenLockRPCJSON(w, status, remoteErr)
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardMachinePreflightShare(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	req DashboardMachinePreflightShareReq,
+) (*DashboardMachinePreflightShareResp, int, *DashboardRemoteErrorResp) {
+	if a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
+		return nil, http.StatusInternalServerError, &DashboardRemoteErrorResp{Error: "agent config missing zone"}
+	}
+	targetPub32, _, err := parseStrictNodePubKeyHex64(req.TargetNodePubKeyHex)
+	if err != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: err.Error()}
+	}
+	if statusFn != nil {
+		if st, serr := statusFn(ctx); serr == nil && st != nil && st.Self != nil && !st.Self.PublicKey.IsZero() && penlock.NodePublicBytes(st.Self.PublicKey) == targetPub32 {
+			return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+				Error: "forbidden: refusing to target personal device node key",
+			}
+		}
+	}
+
+	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Cfg.Zone)), ".")
+	var expectedFQDN string
+	if !req.Private {
+		rawName := strings.ToLower(strings.TrimSpace(req.Name))
+		rawName = strings.TrimSuffix(rawName, "."+normZone)
+		validName, verr := validateDashboardShortName(rawName)
+		if verr != nil {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+				Error: "valid share name is required when private is false",
+			}
+		}
+		expectedFQDN = shortNameToFQDN(validName, a.Cfg.Zone)
+		if err := penlock.ValidateSiteFQDNForOwner(expectedFQDN, a.Cfg.Zone); err != nil {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("invalid share name: %v", err),
+			}
+		}
+		if hasPunycodeLabel(expectedFQDN) {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+				Error: "punycode (xn--) share names are not allowed",
+			}
+		}
+	}
+
+	locked := a.PenLockMgr != nil && a.PenLockMgr.IsLocked()
+	if locked {
+		pin, snap, rev, vd, status, rerr := a.verifyLockedTargetServer(ctx, lc, statusFn, hc, targetPub32, true)
+		if rerr != nil {
+			return nil, status, rerr
+		}
+		nowUnix := a.now().Unix()
+		isOwner, signerPriv, del, _, serr := a.resolveLocalSiteSigner(pin, snap, rev, nowUnix)
+		if serr != nil {
+			return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: serr.Error()}
+		}
+		clear(signerPriv)
+		if !isOwner {
+			if del.MemberID != vd.Attestation.MemberID {
+				return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+					Error: "forbidden: delegated member cannot share onto another member's server",
+				}
+			}
+			if req.Private {
+				return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+					Error: "forbidden: delegated members cannot attest private top-level shares on a locked pen",
+				}
+			}
+			if err := penlock.ValidateSiteFQDNForDelegation(expectedFQDN, a.Cfg.Zone, del.Handle); err != nil {
+				return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: err.Error()}
+			}
+		}
+		if !req.Private {
+			existing, hasExisting, berr := resolveActiveSiteBinding(pin, snap, rev, expectedFQDN, nowUnix)
+			if berr != nil {
+				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+					Error: fmt.Sprintf("cannot verify existing site binding for %s: %v", expectedFQDN, berr),
+					Code:  "site_attestation_conflict",
+				}
+			}
+			if hasExisting && existing.NodePubKey != targetPub32 {
+				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+					Error: fmt.Sprintf("site %s is already attested to a different server", expectedFQDN),
+					Code:  "site_attestation_conflict",
+				}
+			}
+		}
+	}
+
+	return &DashboardMachinePreflightShareResp{
+		OK:        true,
+		Zone:      a.Cfg.Zone,
+		PenLocked: locked,
+	}, http.StatusOK, nil
+}
+
+func (a *Agent) rpcDashboardMachineRelayShare(w http.ResponseWriter, r *http.Request) {
+	var req DashboardMachineRelayShareReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+
+	lc, statusFn, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, remoteErr := a.executeDashboardMachineRelayShare(ctx, lc, statusFn, hc, req)
+	if remoteErr != nil {
+		writePenLockRPCJSON(w, status, remoteErr)
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardMachineRelayShare(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	req DashboardMachineRelayShareReq,
+) (*DashboardMachineRelayShareResp, int, *DashboardRemoteErrorResp) {
+	normFQDN, serverPub32, err := a.verifyApprovedConsoleFQDN(req.ConsoleFQDN)
+	if err != nil {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: err.Error()}
+	}
+
+	normLocalZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Cfg.Zone)), ".")
+	targetZone := normLocalZone
+	if rawTZ := strings.TrimSpace(req.TargetZone); rawTZ != "" {
+		validatedTZ, zerr := link.ValidatePenQuery(rawTZ)
+		if zerr != nil {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("invalid target_zone: %v", zerr),
+			}
+		}
+		targetZone = strings.TrimSuffix(strings.ToLower(validatedTZ), ".")
+	}
+
+	rawType := strings.TrimSpace(req.TargetType)
+	if rawType == "" {
+		rawType = strings.TrimSpace(req.Kind)
+	}
+	targetType := strings.ToLower(rawType)
+	if targetType != "" && targetType != "folder" && targetType != "port" && targetType != "url" {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: "target_type must be folder, port, or url"}
+	}
+	target := req.Target
+	if targetType != "folder" {
+		target = strings.TrimSpace(target)
+	}
+	if strings.TrimSpace(target) == "" {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: "target is required"}
+	}
+
+	var normName string
+	if !req.Private {
+		rawName := strings.ToLower(strings.TrimSpace(req.Name))
+		rawName = strings.TrimSuffix(rawName, "."+targetZone)
+		validName, verr := validateDashboardShortName(rawName)
+		if verr != nil {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+				Error: "valid share name is required when private is false",
+			}
+		}
+		expectedFQDN := shortNameToFQDN(validName, targetZone)
+		if err := penlock.ValidateSiteFQDNForOwner(expectedFQDN, targetZone); err != nil {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("invalid share name: %v", err),
+			}
+		}
+		if strings.EqualFold(expectedFQDN, normFQDN) {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+				Error: "share name cannot match machine console fqdn",
+			}
+		}
+		normName = validName
+	}
+
+	remotePayload := remoteConsoleShareCreateReq{
+		Zone:                   targetZone,
+		Name:                   normName,
+		Target:                 target,
+		Note:                   strings.TrimSpace(req.Note),
+		Private:                req.Private,
+		Unlisted:               req.Unlisted,
+		PenOnly:                req.PenOnly,
+		IdentityHeaders:        req.IdentityHeaders,
+		ConfirmDangerousTarget: strings.TrimSpace(req.ConfirmDangerousTarget),
+	}
+
+	rawResp, remoteStatus, remoteErr := a.doRemoteMachineRequest(ctx, hc, normFQDN, http.MethodPost, "/api/shares", remotePayload)
+	if remoteErr != nil {
+		return nil, remoteStatus, remoteErr
+	}
+
+	if strings.EqualFold(targetZone, normLocalZone) {
+		sameResp, st, rerr := a.completeMachineShare(ctx, lc, statusFn, hc, normFQDN, serverPub32, normName, req.Private, rawResp)
+		if rerr != nil {
+			return nil, st, rerr
+		}
+		return &DashboardMachineRelayShareResp{
+			OK:            sameResp.OK,
+			Share:         sameResp.Share,
+			FQDN:          sameResp.FQDN,
+			ShareFQDN:     sameResp.FQDN,
+			URL:           sameResp.URL,
+			NodePubKeyHex: hex.EncodeToString(serverPub32[:]),
+			Attested:      sameResp.Attested,
+			AttestWarning: sameResp.AttestWarning,
+		}, http.StatusOK, nil
+	}
+
+	// Cross-pen share: strictly validate returned share_fqdn against targetZone,
+	// return pending_site_approval & node_pubkey_hex, and NEVER attempt to attest
+	// a targetZone site on primary_zone.
+	var parsed struct {
+		OK                  bool                                    `json:"ok"`
+		Share               json.RawMessage                         `json:"share"`
+		FQDN                string                                  `json:"fqdn"`
+		PendingSiteApproval *DashboardMachinePendingSiteApprovalDTO `json:"pending_site_approval"`
+	}
+	if err := json.Unmarshal(rawResp, &parsed); err != nil {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+			Error: "invalid share creation response from remote machine",
+		}
+	}
+	var shareMeta struct {
+		FQDN                string                                  `json:"fqdn"`
+		PendingSiteApproval *DashboardMachinePendingSiteApprovalDTO `json:"pending_site_approval"`
+	}
+	if len(bytes.TrimSpace(parsed.Share)) > 0 {
+		_ = json.Unmarshal(parsed.Share, &shareMeta)
+	}
+	rawShareFQDN := strings.TrimSpace(shareMeta.FQDN)
+	if rawShareFQDN == "" {
+		rawShareFQDN = strings.TrimSpace(parsed.FQDN)
+	}
+	shareFQDN := normalizeSiteFQDN(rawShareFQDN, targetZone)
+	if err := penlock.ValidateSiteFQDNForOwner(shareFQDN, targetZone); err != nil {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("remote machine returned invalid share fqdn: %v", err),
+		}
+	}
+	if hasPunycodeLabel(shareFQDN) {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+			Error: "remote machine returned disallowed punycode (xn--) share fqdn",
+		}
+	}
+	if strings.EqualFold(shareFQDN, normFQDN) {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+			Error: "remote machine returned console fqdn as share fqdn",
+		}
+	}
+	if !req.Private {
+		expectedFQDN := shortNameToFQDN(normName, targetZone)
+		if !strings.EqualFold(shareFQDN, expectedFQDN) {
+			return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("remote machine returned unexpected share fqdn %q (expected %q)", shareFQDN, expectedFQDN),
+			}
+		}
+	} else if !isValidPrivateShareFQDN(shareFQDN, targetZone) {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("remote machine returned invalid private share fqdn %q (must be a single 12-character random top-level label)", shareFQDN),
+		}
+	}
+
+	pending := parsed.PendingSiteApproval
+	if pending == nil {
+		pending = shareMeta.PendingSiteApproval
+	}
+	pendingPubHex := ""
+	if pending != nil {
+		pendingPubHex = strings.ToLower(strings.TrimSpace(pending.NodePubKeyHex))
+	}
+	shareRaw := parsed.Share
+	if len(bytes.TrimSpace(shareRaw)) == 0 {
+		shareRaw = json.RawMessage(rawResp)
+	}
+	return &DashboardMachineRelayShareResp{
+		OK:                  true,
+		Share:               shareRaw,
+		FQDN:                shareFQDN,
+		ShareFQDN:           shareFQDN,
+		URL:                 "https://" + shareFQDN + "/",
+		NodePubKeyHex:       pendingPubHex,
+		PendingSiteApproval: pending,
+		Attested:            false,
+	}, http.StatusOK, nil
+}
+
+func (a *Agent) rpcDashboardMachineAttestShare(w http.ResponseWriter, r *http.Request) {
+	var req DashboardMachineAttestShareReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	lc, statusFn, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, remoteErr := a.executeDashboardMachineAttestShare(ctx, lc, statusFn, hc, req)
+	if remoteErr != nil {
+		writePenLockRPCJSON(w, status, remoteErr)
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardMachineAttestShare(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	req DashboardMachineAttestShareReq,
+) (*DashboardMachineAttestShareResp, int, *DashboardRemoteErrorResp) {
+	if a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
+		return nil, http.StatusInternalServerError, &DashboardRemoteErrorResp{Error: "agent config missing zone"}
+	}
+	targetPub32, targetHex, err := parseStrictNodePubKeyHex64(req.TargetNodePubKeyHex)
+	if err != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: err.Error()}
+	}
+
+	rawShareFQDN := strings.TrimSpace(req.ShareFQDN)
+	if rawShareFQDN == "" || strings.ContainsAny(rawShareFQDN, " \t\r\n/:@?#*\\") {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: "valid share_fqdn is required"}
+	}
+	shareFQDN := normalizeSiteFQDN(rawShareFQDN, a.Cfg.Zone)
+	if err := penlock.ValidateSiteFQDNForOwner(shareFQDN, a.Cfg.Zone); err != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("invalid share_fqdn: %v", err),
+		}
+	}
+	if hasPunycodeLabel(shareFQDN) {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+			Error: "punycode (xn--) share_fqdn is not allowed",
+		}
+	}
+
+	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Cfg.Zone)), ".")
+	if !req.Private {
+		rawName := strings.ToLower(strings.TrimSpace(req.RequestedName))
+		rawName = strings.TrimSuffix(rawName, "."+normZone)
+		validName, verr := validateDashboardShortName(rawName)
+		if verr != nil {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+				Error: "valid requested_name is required when private is false",
+			}
+		}
+		expectedFQDN := shortNameToFQDN(validName, a.Cfg.Zone)
+		if !strings.EqualFold(shareFQDN, expectedFQDN) {
+			return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("remote machine returned unexpected share_fqdn %q (expected %q)", shareFQDN, expectedFQDN),
+			}
+		}
+	} else if !isValidPrivateShareFQDN(shareFQDN, a.Cfg.Zone) {
+		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("remote machine returned invalid private share_fqdn %q (must be a single 12-character random top-level label)", shareFQDN),
+		}
+	}
+
+	if pendingRaw := strings.TrimSpace(req.PendingNodePubKeyHex); pendingRaw != "" {
+		pendingPub32, _, perr := parseStrictNodePubKeyHex64(pendingRaw)
+		if perr != nil {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+				Error: "invalid pending_node_pubkey_hex",
+			}
+		}
+		if subtle.ConstantTimeCompare(pendingPub32[:], targetPub32[:]) != 1 {
+			return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+				Error: "forbidden: pending_node_pubkey_hex does not match target server node key",
+				Code:  "node_pubkey_mismatch",
+			}
+		}
+	}
+
+	if a.PenLockMgr == nil || !a.PenLockMgr.IsLocked() {
+		return &DashboardMachineAttestShareResp{
+			OK:       true,
+			FQDN:     shareFQDN,
+			URL:      "https://" + shareFQDN + "/",
+			Attested: false,
+		}, http.StatusOK, nil
+	}
+
+	_, snap, _, _, status, rerr := a.verifyLockedTargetServer(ctx, lc, statusFn, hc, targetPub32, true)
+	if rerr != nil {
+		return nil, status, rerr
+	}
+
+	siteSAS, sasErr := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, targetPub32, shareFQDN)
+	if sasErr != nil {
+		return nil, http.StatusInternalServerError, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("could not compute Site SAS for %s: %v", shareFQDN, sasErr),
+		}
+	}
+
+	noOverride := false
+	_, attestStatus, aerr := a.executePenLockSiteAttest(ctx, lc, statusFn, hc, PenLockSiteAttestReq{
+		FQDN:              shareFQDN,
+		NodePubKeyHex:     targetHex,
+		OwnerOverride:     &noOverride,
+		ExpectedSAS:       siteSAS.Numeric,
+		RefuseRebind:      !req.Private,
+		RefuseAnyExisting: req.Private,
+	})
+	if aerr != nil {
+		if errors.Is(aerr, errSiteBindingConflict) {
+			return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("refusing automatic attestation: %v", aerr),
+				Code:  "site_attestation_conflict",
+			}
+		}
+		if attestStatus < 400 || attestStatus > 599 {
+			attestStatus = http.StatusBadGateway
+		}
+		return nil, attestStatus, &DashboardRemoteErrorResp{
+			Error: aerr.Error(),
+		}
+	}
+
+	return &DashboardMachineAttestShareResp{
+		OK:       true,
+		FQDN:     shareFQDN,
+		URL:      "https://" + shareFQDN + "/",
+		Attested: true,
+	}, http.StatusOK, nil
+}
+
+func (a *Agent) rpcDashboardMachineVerifyStopShare(w http.ResponseWriter, r *http.Request) {
+	var req DashboardMachineVerifyStopShareReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	lc, statusFn, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, remoteErr := a.executeDashboardMachineVerifyStopShare(ctx, lc, statusFn, hc, req)
+	if remoteErr != nil {
+		writePenLockRPCJSON(w, status, remoteErr)
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardMachineVerifyStopShare(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	req DashboardMachineVerifyStopShareReq,
+) (*DashboardMachineVerifyStopShareResp, int, *DashboardRemoteErrorResp) {
+	if a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
+		return nil, http.StatusInternalServerError, &DashboardRemoteErrorResp{Error: "agent config missing zone"}
+	}
+	targetPub32, _, err := parseStrictNodePubKeyHex64(req.TargetNodePubKeyHex)
+	if err != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: err.Error()}
+	}
+
+	rawShareFQDN := strings.TrimSpace(req.FQDN)
+	rawName := strings.TrimSpace(req.Name)
+	if rawShareFQDN == "" && rawName != "" {
+		rawShareFQDN = shortNameToFQDN(rawName, a.Cfg.Zone)
+	}
+	shareFQDN := normalizeSiteFQDN(rawShareFQDN, a.Cfg.Zone)
+	if err := penlock.ValidateSiteFQDNForOwner(shareFQDN, a.Cfg.Zone); err != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("invalid share fqdn: %v", err),
+		}
+	}
+	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Cfg.Zone)), ".")
+	canonicalShortName := strings.TrimSuffix(shareFQDN, "."+normZone)
+	forwardName := ""
+	if rawName != "" {
+		nameFQDN := normalizeSiteFQDN(shortNameToFQDN(strings.TrimSuffix(strings.ToLower(rawName), "."+normZone), a.Cfg.Zone), a.Cfg.Zone)
+		if !strings.EqualFold(nameFQDN, shareFQDN) {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+				Error: "share name does not match fqdn",
+			}
+		}
+		forwardName = canonicalShortName
+	}
+
+	locked := a.PenLockMgr != nil && a.PenLockMgr.IsLocked()
+	if locked {
+		pin, snap, rev, vd, status, rerr := a.verifyLockedTargetServer(ctx, lc, statusFn, hc, targetPub32, true)
+		if rerr != nil {
+			return nil, status, rerr
+		}
+		nowUnix := a.now().Unix()
+		isOwner, signerPriv, del, _, serr := a.resolveLocalSiteSigner(pin, snap, rev, nowUnix)
+		if serr != nil {
+			return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: serr.Error()}
+		}
+		clear(signerPriv)
+		if !isOwner {
+			if del.MemberID != vd.Attestation.MemberID {
+				return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+					Error: "forbidden: delegated member cannot stop a share on another member's server",
+				}
+			}
+			if err := penlock.ValidateSiteFQDNForDelegation(shareFQDN, a.Cfg.Zone, del.Handle); err != nil {
+				return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: err.Error()}
+			}
+		}
+		existing, hasExisting, berr := resolveActiveSiteBinding(pin, snap, rev, shareFQDN, nowUnix)
+		if berr != nil {
+			return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("cannot verify site ownership for %s: %v", shareFQDN, berr),
+			}
+		}
+		if hasExisting && existing.NodePubKey != targetPub32 {
+			return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("forbidden: site %s is attested to a different server", shareFQDN),
+			}
+		}
+	}
+
+	return &DashboardMachineVerifyStopShareResp{
+		OK:          true,
+		Zone:        a.Cfg.Zone,
+		FQDN:        shareFQDN,
+		ForwardName: forwardName,
+		PenLocked:   locked,
+	}, http.StatusOK, nil
+}
+
+func (a *Agent) rpcDashboardMachineRelayStopShare(w http.ResponseWriter, r *http.Request) {
+	var req DashboardMachineRelayStopShareReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	_, _, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, remoteErr := a.executeDashboardMachineRelayStopShare(ctx, hc, req)
+	if remoteErr != nil {
+		writePenLockRPCJSON(w, status, remoteErr)
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardMachineRelayStopShare(
+	ctx context.Context,
+	hc *http.Client,
+	req DashboardMachineRelayStopShareReq,
+) (*DashboardMachineRelayStopShareResp, int, *DashboardRemoteErrorResp) {
+	normFQDN, _, err := a.verifyApprovedConsoleFQDN(req.ConsoleFQDN)
+	if err != nil {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: err.Error()}
+	}
+
+	rawTZ := strings.TrimSpace(req.TargetZone)
+	if rawTZ == "" {
+		rawTZ = a.Cfg.Zone
+	}
+	validatedTZ, zerr := link.ValidatePenQuery(rawTZ)
+	if zerr != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("invalid target_zone: %v", zerr),
+		}
+	}
+	targetZone := strings.TrimSuffix(strings.ToLower(validatedTZ), ".")
+
+	rawShareFQDN := strings.TrimSpace(req.FQDN)
+	rawName := strings.TrimSpace(req.Name)
+	if rawShareFQDN == "" && rawName != "" {
+		rawShareFQDN = shortNameToFQDN(rawName, targetZone)
+	}
+	shareFQDN := normalizeSiteFQDN(rawShareFQDN, targetZone)
+	if err := penlock.ValidateSiteFQDNForOwner(shareFQDN, targetZone); err != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("invalid share fqdn: %v", err),
+		}
+	}
+	canonicalShortName := strings.TrimSuffix(shareFQDN, "."+targetZone)
+	forwardName := ""
+	if rawName != "" {
+		nameFQDN := normalizeSiteFQDN(shortNameToFQDN(strings.TrimSuffix(strings.ToLower(rawName), "."+targetZone), targetZone), targetZone)
+		if !strings.EqualFold(nameFQDN, shareFQDN) {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+				Error: "share name does not match fqdn",
+			}
+		}
+		forwardName = canonicalShortName
+	}
+	if strings.EqualFold(shareFQDN, normFQDN) {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: "cannot stop active machine console route",
+		}
+	}
+
+	remotePayload := remoteConsoleShareStopReq{
+		Zone: targetZone,
+		FQDN: shareFQDN,
+		Name: forwardName,
+	}
+	_, remoteStatus, remoteErr := a.doRemoteMachineRequest(ctx, hc, normFQDN, http.MethodPost, "/api/shares/stop", remotePayload)
+	if remoteErr != nil {
+		return nil, remoteStatus, remoteErr
+	}
+	return &DashboardMachineRelayStopShareResp{
+		OK:   true,
+		Zone: targetZone,
+		FQDN: shareFQDN,
+	}, http.StatusOK, nil
+}
+
+func (a *Agent) rpcDashboardMachineUnshareSite(w http.ResponseWriter, r *http.Request) {
+	var req DashboardMachineUnshareSiteReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	_, statusFn, hc, status, err := a.dashboardLocalDeps()
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	resp, status, remoteErr := a.executeDashboardMachineUnshareSite(ctx, statusFn, hc, req)
+	if remoteErr != nil {
+		writePenLockRPCJSON(w, status, remoteErr)
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) executeDashboardMachineUnshareSite(
+	ctx context.Context,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	req DashboardMachineUnshareSiteReq,
+) (*DashboardMachineUnshareSiteResp, int, *DashboardRemoteErrorResp) {
+	if a.Cfg == nil || strings.TrimSpace(a.Cfg.Zone) == "" {
+		return nil, http.StatusInternalServerError, &DashboardRemoteErrorResp{Error: "agent config missing zone"}
+	}
+	targetPub32, _, err := parseStrictNodePubKeyHex64(req.TargetNodePubKeyHex)
+	if err != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: err.Error()}
+	}
+	shareFQDN := normalizeSiteFQDN(strings.TrimSpace(req.FQDN), a.Cfg.Zone)
+	if err := penlock.ValidateSiteFQDNForOwner(shareFQDN, a.Cfg.Zone); err != nil {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("invalid share fqdn: %v", err),
+		}
+	}
+
+	if a.PenLockMgr == nil || !a.PenLockMgr.IsLocked() {
+		return &DashboardMachineUnshareSiteResp{
+			OK:              true,
+			UnsharedPenLock: false,
+		}, http.StatusOK, nil
+	}
+
+	if hc != nil {
+		_, _ = a.PenLockMgr.SyncFromControl(ctx, hc, a.Cfg.Zone)
+	}
+	pin, snap, rev, serr := a.PenLockMgr.Snapshots()
+	if serr != nil {
+		return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("cannot verify site ownership for %s: %v", shareFQDN, serr),
+		}
+	}
+	existing, hasExisting, berr := resolveActiveSiteBinding(pin, snap, rev, shareFQDN, a.now().Unix())
+	if berr != nil {
+		return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("cannot verify site ownership for %s: %v", shareFQDN, berr),
+		}
+	}
+	if hasExisting && existing.NodePubKey != targetPub32 {
+		return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("forbidden: site %s is attested to a different server", shareFQDN),
+		}
+	}
+
+	unsharedPenLock, warn := a.bestEffortUnshareVerifiedSite(ctx, statusFn, hc, shareFQDN)
+	return &DashboardMachineUnshareSiteResp{
 		OK:              true,
 		UnsharedPenLock: unsharedPenLock,
 		Warning:         warn,

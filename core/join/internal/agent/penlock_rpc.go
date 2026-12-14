@@ -1658,6 +1658,18 @@ func (a *Agent) handlePenLockRPC(w http.ResponseWriter, r *http.Request) {
 		a.rpcDashboardMachineShare(w, r)
 	case "/pen-lock/dashboard/machine/stop-share":
 		a.rpcDashboardMachineStopShare(w, r)
+	case "/pen-lock/dashboard/machine/preflight-share":
+		a.rpcDashboardMachinePreflightShare(w, r)
+	case "/pen-lock/dashboard/machine/relay-share":
+		a.rpcDashboardMachineRelayShare(w, r)
+	case "/pen-lock/dashboard/machine/attest-share":
+		a.rpcDashboardMachineAttestShare(w, r)
+	case "/pen-lock/dashboard/machine/verify-stop-share":
+		a.rpcDashboardMachineVerifyStopShare(w, r)
+	case "/pen-lock/dashboard/machine/relay-stop-share":
+		a.rpcDashboardMachineRelayStopShare(w, r)
+	case "/pen-lock/dashboard/machine/unshare-site":
+		a.rpcDashboardMachineUnshareSite(w, r)
 	default:
 		http.NotFound(w, r)
 	}

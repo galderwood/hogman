@@ -50,6 +50,21 @@
     <div id="pen-workspace" class="workspace-layout" hidden>
       <aside class="sidebar" aria-label="Workspace navigation">
         <nav class="sidebar-nav" id="sidebar-nav" aria-label="Dashboard sections">
+          <button type="button" class="nav-item" id="nav-my-servers" data-view="my-servers">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="2.5" y="3.5" width="19" height="6" rx="2"></rect>
+              <rect x="2.5" y="14.5" width="19" height="6" rx="2"></rect>
+              <line x1="6.5" y1="6.5" x2="6.51" y2="6.5"></line>
+              <line x1="6.5" y1="17.5" x2="6.51" y2="17.5"></line>
+              <line x1="11" y1="6.5" x2="17" y2="6.5"></line>
+              <line x1="11" y1="17.5" x2="17" y2="17.5"></line>
+            </svg>
+            <span class="nav-label">My Servers</span>
+            <span class="nav-badge nav-badge-muted" id="badge-my-servers" hidden></span>
+          </button>
+
+          <div class="nav-divider" role="separator" aria-hidden="true"></div>
+
           <button type="button" class="nav-item active" id="nav-home" data-view="home" aria-current="page">
             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M3 10.5L12 3l9 7.5"></path>
@@ -109,6 +124,27 @@
         <div id="billing-banner" class="callout callout-amber billing-banner" role="alert" hidden></div>
         <div id="non-signer-banner" class="callout callout-amber non-signer-gap" role="note" hidden>
           Use your main device with Pen Lock signing enabled to approve servers, approve devices, or invite/kick members.
+        </div>
+
+        <!-- VIEW: MY SERVERS (Cross-pen unified list) -->
+        <div id="view-my-servers" class="view-stack" hidden>
+          <header class="page-header">
+            <div class="page-header-text">
+              <h1 id="my-servers-heading">My Servers</h1>
+              <p class="page-intro">Your computers running Hogman across all pens. Each server appears once &mdash; click any server to share folders or apps into any of its connected pens.</p>
+            </div>
+          </header>
+
+          <section class="panel" aria-labelledby="my-servers-list-heading">
+            <div class="panel-head">
+              <div>
+                <h2 id="my-servers-list-heading">Your servers</h2>
+                <p class="panel-sub">Connected pens and active shares for each of your servers.</p>
+              </div>
+            </div>
+            <div id="my-servers-error" class="callout callout-red" role="alert" hidden></div>
+            <div id="my-servers-list" class="item-list"></div>
+          </section>
         </div>
 
         <!-- VIEW: HOME -->
@@ -476,6 +512,7 @@
                 <span id="machine-detail-status"></span>
               </div>
               <div id="machine-detail-meta" class="muted"></div>
+              <div id="machine-detail-pens" class="detail-pens-row" hidden></div>
             </div>
           </div>
           <div class="panel-actions">
@@ -496,7 +533,7 @@
         <div class="panel-head">
           <div>
             <h2 id="machine-shares-heading">Shared from this server</h2>
-            <p class="panel-sub">Folders and apps currently shared with your pen from this server.</p>
+            <p class="panel-sub">Folders and apps currently shared from this server across its connected pens.</p>
           </div>
           <div class="panel-actions">
             <button type="button" class="btn btn-primary" id="machine-share-folder-btn">+ Share a folder</button>
@@ -510,7 +547,7 @@
         <div class="panel-head">
           <div>
             <h2 id="machine-apps-heading">Running on this server</h2>
-            <p class="panel-sub">Apps listening on this server right now. Click Share to make one available in your pen.</p>
+            <p class="panel-sub">Apps listening on this server right now. Click Share to make one available in a pen.</p>
           </div>
           <div class="panel-actions">
             <label class="toggle-label" id="machine-bg-toggle-wrap">
@@ -547,6 +584,11 @@
 
         <div id="folder-browse-error" class="callout callout-red" hidden></div>
         <div id="folder-list" class="folder-list"></div>
+
+        <div class="field" id="share-folder-pen-field" hidden>
+          <label for="share-folder-pen">Share into pen</label>
+          <select id="share-folder-pen"></select>
+        </div>
 
         <div class="field">
           <label for="folder-site-name">Site name</label>
@@ -587,6 +629,11 @@
           <label for="port-target-input">Port or local address</label>
           <input type="text" id="port-target-input" required placeholder="8080 or http://localhost:8080" autocomplete="off" spellcheck="false">
           <p class="field-hint">Enter the port number or local address of the app running on this server.</p>
+        </div>
+
+        <div class="field" id="share-port-pen-field" hidden>
+          <label for="share-port-pen">Share into pen</label>
+          <select id="share-port-pen"></select>
         </div>
 
         <div class="field">

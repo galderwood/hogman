@@ -89,6 +89,19 @@ func RestrictOwnerOnly(path string) error {
 // VerifyOwnerOnlyACL verifies that path has a protected DACL (no inherited
 // ACEs) granting access strictly to the current user's SID and/or LocalSystem.
 func VerifyOwnerOnlyACL(path string) error {
+	return verifyOwnerOnlyACL(path, true)
+}
+
+// VerifyOwnerOnlyPrincipals verifies that path has a non-null DACL granting
+// access strictly to the current user's SID and/or LocalSystem. Unlike
+// VerifyOwnerOnlyACL, it permits ACEs inherited from an already-verified
+// protected parent directory (such as CertMagic-managed leaf key files stored
+// inside a protected owner-only admin-certs directory).
+func VerifyOwnerOnlyPrincipals(path string) error {
+	return verifyOwnerOnlyACL(path, false)
+}
+
+func verifyOwnerOnlyACL(path string, requireProtected bool) error {
 	userSID, sysSID, err := currentUserAndSystemSIDs()
 	if err != nil {
 		return err
@@ -107,7 +120,7 @@ func VerifyOwnerOnlyACL(path string) error {
 	if ctrl&windows.SE_DACL_PRESENT == 0 {
 		return fmt.Errorf("fsutil: %s has no DACL", path)
 	}
-	if ctrl&windows.SE_DACL_PROTECTED == 0 {
+	if requireProtected && ctrl&windows.SE_DACL_PROTECTED == 0 {
 		return fmt.Errorf("fsutil: %s DACL is not protected against inheritance", path)
 	}
 	dacl, _, err := sd.DACL()
@@ -123,7 +136,7 @@ func VerifyOwnerOnlyACL(path string) error {
 		if err := windows.GetAce(dacl, i, &ace); err != nil {
 			return fmt.Errorf("fsutil: inspect ACE %d on %s: %w", i, path, err)
 		}
-		if ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
+		if requireProtected && ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
 			return fmt.Errorf("fsutil: %s has unexpected inherited ACE at index %d", path, i)
 		}
 		if ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE {

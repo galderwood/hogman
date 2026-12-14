@@ -32,3 +32,8 @@ func VerifyOwnerOnlyACL(path string) error {
 	}
 	return nil
 }
+
+// VerifyOwnerOnlyPrincipals enforces strict owner-only mode bits on Unix.
+func VerifyOwnerOnlyPrincipals(path string) error {
+	return VerifyOwnerOnlyACL(path)
+}

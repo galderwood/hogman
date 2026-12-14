@@ -425,7 +425,7 @@ func readRegularSmallFile(path string, requireOwnerOnly bool) ([]byte, os.FileIn
 		if err := state.VerifyFileModeOwnerOnly(path, lfi); err != nil {
 			return nil, nil, err
 		}
-		if err := fsutil.VerifyOwnerOnlyACL(path); err != nil {
+		if err := fsutil.VerifyOwnerOnlyPrincipals(path); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -553,7 +553,7 @@ func (r *sharedAdminCertReader) reload() bool {
 		if err != nil || keyFI.Mode()&os.ModeSymlink != 0 || !keyFI.Mode().IsRegular() ||
 			state.VerifyPathOwner(keyPath, keyFI) != nil ||
 			state.VerifyFileModeOwnerOnly(keyPath, keyFI) != nil ||
-			fsutil.VerifyOwnerOnlyACL(keyPath) != nil {
+			fsutil.VerifyOwnerOnlyPrincipals(keyPath) != nil {
 			continue
 		}
 

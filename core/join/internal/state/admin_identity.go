@@ -339,8 +339,6 @@ func LoadOrCreateAdminIdentity(configBase string) (*AdminIdentity, error) {
 	}
 	if id, err := LoadAdminIdentity(base); err == nil {
 		return id, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
 	}
 
 	dir := filepath.Join(base, AdminIdentityDirName)

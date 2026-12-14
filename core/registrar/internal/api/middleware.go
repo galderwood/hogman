@@ -45,6 +45,7 @@ type roleRequirement int
 const (
 	roleAny roleRequirement = iota
 	roleAdmin
+	roleOwner
 )
 
 type devicePolicy int
@@ -88,8 +89,18 @@ func enforceRoutePolicy(pol routePolicy, c caller, renewOnly bool) error {
 	default:
 		return httpForbidden("unsupported device policy")
 	}
-	if pol.Role == roleAdmin && !c.actor().IsAdmin() {
-		return httpForbidden("admins only")
+	switch pol.Role {
+	case roleAny:
+	case roleAdmin:
+		if !c.actor().IsAdmin() {
+			return httpForbidden("admins only")
+		}
+	case roleOwner:
+		if !c.actor().IsOwner() {
+			return httpForbidden("owners only")
+		}
+	default:
+		return httpForbidden("unsupported role policy")
 	}
 	return nil
 }

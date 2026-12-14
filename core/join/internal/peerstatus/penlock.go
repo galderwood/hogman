@@ -17,6 +17,10 @@ var (
 	// shared core node (home.<zone>).
 	PenCoreIPv4 = netip.MustParseAddr("100.64.0.1")
 
+	// SplitDNSStubIPv4 is the reserved local stub resolver address intercepted
+	// by the mobile split-DNS stub and never assignable to any mesh peer.
+	SplitDNSStubIPv4 = netip.MustParseAddr("100.100.100.100")
+
 	tailscaleULAPrefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 
 	// ErrCorePeerNotSynced indicates no peer in the netmap currently claims 100.64.0.1.
@@ -159,7 +163,7 @@ func UniquePeerIPForNodeKey(st *ipnstate.Status, wantPub [penlock.PubKeySize]byt
 			allowedULA[addr] = true
 		}
 	}
-	if !targetIP.IsValid() || !link.InMeshRanges(targetIP) {
+	if !targetIP.IsValid() || !link.InMeshRanges(targetIP) || targetIP == SplitDNSStubIPv4 {
 		return netip.Addr{}, errors.New("penlock: peer has no valid mesh IPv4 address")
 	}
 

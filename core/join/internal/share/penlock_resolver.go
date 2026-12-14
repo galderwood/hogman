@@ -154,11 +154,16 @@ func WithPinnedPeerCloser(ctx context.Context, closeFn func()) context.Context {
 	return withPinnedPeerCloser(ctx, closeFn)
 }
 
-func closePinnedPeerConn(ctx context.Context) {
+func pinnedPeerCloser(ctx context.Context) func() {
 	if ctx == nil {
-		return
+		return nil
 	}
-	if fn, ok := ctx.Value(pinnedPeerCloserCtxKey{}).(func()); ok && fn != nil {
+	fn, _ := ctx.Value(pinnedPeerCloserCtxKey{}).(func())
+	return fn
+}
+
+func closePinnedPeerConn(ctx context.Context) {
+	if fn := pinnedPeerCloser(ctx); fn != nil {
 		fn()
 	}
 }
@@ -563,9 +568,26 @@ func rejectPenLock(w http.ResponseWriter, r *http.Request, status int, msg strin
 	closePinnedPeerConn(r.Context())
 }
 
-func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier PenLockVerifier, lookup peerLookupFunc, nowFn func() time.Time) http.Handler {
+func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier PenLockVerifier, lookup peerLookupFunc, nowFn func() time.Time, sessions *SessionTracker, route string) http.Handler {
+	wrapSession := func(next http.Handler) http.Handler {
+		if sessions == nil {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if TrackedSessionFromContext(r.Context()) != nil {
+				next.ServeHTTP(w, r)
+				return
+			}
+			sctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			sess, unregister := sessions.Register(route, cancel, pinnedPeerCloser(sctx))
+			defer unregister()
+			r = r.WithContext(WithTrackedSession(sctx, sess))
+			next.ServeHTTP(WrapHijackTrackingWriter(w, sess), r)
+		})
+	}
 	if verifier == nil {
-		return inner
+		return wrapSession(inner)
 	}
 	var (
 		syncer, _  = verifier.(PenLockSyncer)
@@ -622,7 +644,7 @@ func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier
 			return false
 		}
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return wrapSession(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !verifier.IsLocked() {
 			inner.ServeHTTP(w, r)
 			return
@@ -689,12 +711,23 @@ func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier
 		if err != nil {
 			switch {
 			case errors.Is(err, verify.ErrRevLogGap):
+				if sessions != nil {
+					sessions.ClosePeer(nodePub)
+				}
 				rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable: revocation log gap")
 			case errors.Is(err, verify.ErrClockUnsynced):
 				rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable: clock unsynced")
-			case errors.Is(err, penlockrt.ErrLockPinViolation), errors.Is(err, verify.ErrAuthorityNotReady):
+			case errors.Is(err, penlockrt.ErrLockPinViolation):
+				if sessions != nil {
+					sessions.CloseAll()
+				}
+				rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable")
+			case errors.Is(err, verify.ErrAuthorityNotReady):
 				rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable")
 			default:
+				if sessions != nil {
+					sessions.ClosePeer(nodePub)
+				}
 				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
 			}
 			return
@@ -719,6 +752,13 @@ func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier
 			}
 		}
 
+		if sess := TrackedSessionFromContext(r.Context()); sess != nil {
+			if !sess.BindPeer(nodePub, vd.Attestation.MemberID) {
+				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+		}
+
 		if identityHeaders {
 			id, idErr := verifiedPeerIdentity(r.RemoteAddr, vd)
 			if idErr != nil {
@@ -728,5 +768,5 @@ func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier
 			r = r.WithContext(context.WithValue(r.Context(), shareIdentityCtxKey{}, id))
 		}
 		inner.ServeHTTP(w, r)
-	})
+	}))
 }

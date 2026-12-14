@@ -372,45 +372,66 @@ func (m *MultiCertManager) RemoveHost(fqdn string, purgeCert bool) error {
 	return nil
 }
 
-// TLSConfig returns a TLS 1.2+ config whose GetCertificate dispatches strictly
-// to the exact registered hostname matching normalized SNI, failing closed on
-// empty, wildcard, cross-zone, or unregistered hostnames.
+// TLSConfig returns a TLS 1.2+ config with session tickets disabled whose
+// GetConfigForClient and GetCertificate callbacks dispatch strictly to the
+// exact registered hostname matching normalized SNI, failing closed on empty,
+// wildcard, cross-zone, or unregistered hostnames on both full and resumed
+// handshakes.
 func (m *MultiCertManager) TLSConfig() *tls.Config {
 	return &tls.Config{
-		MinVersion:     tls.VersionTLS12,
-		NextProtos:     []string{"h2", "http/1.1"},
-		GetCertificate: m.getCertificate,
+		MinVersion:             tls.VersionTLS12,
+		NextProtos:             []string{"h2", "http/1.1"},
+		SessionTicketsDisabled: true,
+		GetConfigForClient:     m.getConfigForClient,
+		GetCertificate:         m.getCertificate,
 	}
 }
 
-func (m *MultiCertManager) getCertificate(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+func (m *MultiCertManager) lookupHostEntry(chi *tls.ClientHelloInfo) (string, *hostCertEntry, error) {
 	if m == nil {
-		return nil, ErrCertManagerClosed
+		return "", nil, ErrCertManagerClosed
 	}
 	if chi == nil {
-		return nil, fmt.Errorf("%w: missing ClientHelloInfo", ErrUnregisteredSNI)
+		return "", nil, fmt.Errorf("%w: missing ClientHelloInfo", ErrUnregisteredSNI)
 	}
 	if chi.ServerName == "" {
-		return nil, fmt.Errorf("%w: empty SNI", ErrUnregisteredSNI)
+		return "", nil, fmt.Errorf("%w: empty SNI", ErrUnregisteredSNI)
 	}
 	strictSNI, err := normalizeStrictHostname(chi.ServerName)
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid SNI %q", ErrUnregisteredSNI, chi.ServerName)
+		return "", nil, fmt.Errorf("%w: invalid SNI %q", ErrUnregisteredSNI, chi.ServerName)
 	}
 	sni, err := lifecycleNormalizeFQDN(strictSNI, m.zone)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrUnregisteredSNI, err)
+		return "", nil, fmt.Errorf("%w: %v", ErrUnregisteredSNI, err)
 	}
 
 	m.mu.RLock()
 	if m.closed {
 		m.mu.RUnlock()
-		return nil, ErrCertManagerClosed
+		return "", nil, ErrCertManagerClosed
 	}
 	entry, ok := m.hosts[sni]
 	m.mu.RUnlock()
 	if !ok || entry == nil || entry.handle == nil {
-		return nil, fmt.Errorf("%w: %s", ErrUnregisteredSNI, sni)
+		return "", nil, fmt.Errorf("%w: %s", ErrUnregisteredSNI, sni)
+	}
+	return sni, entry, nil
+}
+
+func (m *MultiCertManager) getConfigForClient(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+	if _, _, err := m.lookupHostEntry(chi); err != nil {
+		return nil, err
+	}
+	// Return (nil, nil) so crypto/tls continues using the parent TLSConfig
+	// (with SessionTicketsDisabled: true and GetCertificate: m.getCertificate).
+	return nil, nil
+}
+
+func (m *MultiCertManager) getCertificate(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	sni, entry, err := m.lookupHostEntry(chi)
+	if err != nil {
+		return nil, err
 	}
 
 	hostTLS := entry.handle.TLSConfig()

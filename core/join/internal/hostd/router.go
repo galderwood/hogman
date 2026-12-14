@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/galderwood/hogman/core/join/internal/penlock"
 	"github.com/galderwood/hogman/core/join/internal/share"
 )
 
@@ -243,6 +244,7 @@ func (s *shareRoute) runCleanup() {
 type Router struct {
 	cfg        RouterConfig
 	consoleSem chan struct{}
+	sessions   *share.SessionTracker
 
 	mu                 sync.RWMutex
 	closed             bool
@@ -259,8 +261,44 @@ func NewRouter(cfg RouterConfig) *Router {
 	return &Router{
 		cfg:        norm,
 		consoleSem: make(chan struct{}, norm.MaxConcurrentConsole),
+		sessions:   share.NewSessionTracker(),
 		shares:     make(map[string]*shareRoute),
 	}
+}
+
+// Sessions returns the Router's active session tracker used to immediately
+// terminate hijacked WebSockets and long-lived streams on StopShare, Pen Lock
+// revocation, or lock-pin violation.
+func (rt *Router) Sessions() *share.SessionTracker {
+	if rt == nil {
+		return nil
+	}
+	return rt.sessions
+}
+
+// CloseAllSessions immediately cancels and closes all active sessions on this
+// Router (used on Pen Lock lock-pin violation or pen shutdown).
+func (rt *Router) CloseAllSessions() int {
+	if rt == nil || rt.sessions == nil {
+		return 0
+	}
+	return rt.sessions.CloseAll()
+}
+
+// SweepRevokedSessions re-verifies every peer currently holding an active
+// session on this Router and immediately terminates sessions for any peer that
+// is revoked, expired, or blocked by a revlog gap or lock-pin violation.
+func (rt *Router) SweepRevokedSessions(verifier share.PenLockVerifier, nowUnix int64) int {
+	if rt == nil || rt.sessions == nil || verifier == nil || !verifier.IsLocked() {
+		return 0
+	}
+	if checkLockPinViolation(verifier) != nil {
+		return rt.sessions.CloseAll()
+	}
+	return rt.sessions.SweepRevoked(func(nodePub [penlock.PubKeySize]byte) bool {
+		_, err := verifier.VerifyShareCaller(nodePub, nowUnix)
+		return err == nil
+	})
 }
 
 // ConsoleSemaphore returns the Router's reserved console concurrency channel
@@ -317,18 +355,24 @@ func (rt *Router) setConsoleRoute(fqdn string, h http.Handler, authManaged bool)
 	return nil
 }
 
-// ClearConsoleRoute removes the active remote console route if present.
+// ClearConsoleRoute removes the active remote console route if present and
+// terminates any active console sessions immediately.
 func (rt *Router) ClearConsoleRoute() {
 	rt.mu.Lock()
+	prevFQDN := rt.consoleFQDN
 	rt.consoleFQDN = ""
 	rt.consoleHandler = nil
 	rt.consoleAuthManaged = false
 	rt.mu.Unlock()
+	if prevFQDN != "" && rt.sessions != nil {
+		rt.sessions.CloseRoute(prevFQDN)
+	}
 }
 
 // SetShareRoute registers or replaces a share route under fqdn with a fresh
 // per-share concurrency semaphore. It rejects collisions with the active console
-// FQDN and invokes any replaced route's cleanup outside the router lock.
+// FQDN and terminates any active sessions plus invokes cleanup on a replaced
+// route outside the router lock.
 func (rt *Router) SetShareRoute(fqdn string, h http.Handler, cleanup func()) error {
 	if h == nil {
 		return ErrNilHandler
@@ -357,14 +401,18 @@ func (rt *Router) SetShareRoute(fqdn string, h http.Handler, cleanup func()) err
 	rt.mu.Unlock()
 
 	if prev != nil {
+		if rt.sessions != nil {
+			rt.sessions.CloseRoute(norm)
+		}
 		prev.runCleanup()
 	}
 	return nil
 }
 
-// RemoveShareRoute removes the share route for fqdn and invokes its cleanup
-// outside the router lock. Attempting to remove the active console FQDN fails
-// closed with ErrRouterCannotRemoveConsole.
+// RemoveShareRoute removes the share route for fqdn, immediately terminates any
+// active or hijacked sessions on that route, and invokes its cleanup outside
+// the router lock. Attempting to remove the active console FQDN fails closed
+// with ErrRouterCannotRemoveConsole.
 func (rt *Router) RemoveShareRoute(fqdn string) error {
 	norm, err := normalizeStrictHostname(fqdn)
 	if err != nil {
@@ -381,6 +429,9 @@ func (rt *Router) RemoveShareRoute(fqdn string) error {
 	delete(rt.shares, norm)
 	rt.mu.Unlock()
 
+	if rt.sessions != nil {
+		rt.sessions.CloseRoute(norm)
+	}
 	if prev != nil {
 		prev.runCleanup()
 	}
@@ -420,6 +471,9 @@ func (rt *Router) Close() {
 	}
 	rt.mu.Unlock()
 
+	if rt.sessions != nil {
+		rt.sessions.CloseAll()
+	}
 	for _, entry := range toClean {
 		entry.runCleanup()
 	}
@@ -499,7 +553,13 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			defer func() { <-rt.consoleSem }()
 		}
 
-		nw := &noSetCookieResponseWriter{ResponseWriter: w}
+		sctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		sess, unregister := rt.sessions.Register(fqdn, cancel, consoleConnCloser(sctx))
+		defer unregister()
+		r = r.WithContext(share.WithTrackedSession(sctx, sess))
+
+		nw := &noSetCookieResponseWriter{ResponseWriter: share.WrapHijackTrackingWriter(w, sess)}
 		defer stripSetCookieHeaders(w.Header())
 		consoleHandler.ServeHTTP(nw, r)
 		return
@@ -512,7 +572,13 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer func() { <-sr.sem }()
 
-		sr.handler.ServeHTTP(w, r)
+		sctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		sess, unregister := rt.sessions.Register(fqdn, cancel, consoleConnCloser(sctx))
+		defer unregister()
+		r = r.WithContext(share.WithTrackedSession(sctx, sess))
+
+		sr.handler.ServeHTTP(share.WrapHijackTrackingWriter(w, sess), r)
 		return
 	}
 
@@ -614,8 +680,10 @@ func NewMultiplexedHTTPServer(handler http.Handler, tlsCfg *tls.Config, connCont
 type peerConnLimitListener struct {
 	net.Listener
 	maxPerPeer int
+	maxGlobal  int
 
 	mu     sync.Mutex
+	total  int
 	counts map[netip.Addr]int
 }
 
@@ -640,15 +708,28 @@ func (c *peerLimitedConn) Close() error {
 // to DefaultMaxConnsPerPeerIP when maxPerPeer <= 0). Excess connections from a
 // saturated peer IP are closed immediately without blocking accept for others.
 func NewPeerConnLimitListener(ln net.Listener, maxPerPeer int) net.Listener {
+	return NewPeerAndGlobalConnLimitListener(ln, maxPerPeer, 0)
+}
+
+// NewPeerAndGlobalConnLimitListener wraps a raw TCP net.Listener to cap both
+// per-peer-IP concurrent connections (defaulting to DefaultMaxConnsPerPeerIP
+// when maxPerPeer <= 0) and total listener-wide concurrent connections (when
+// maxGlobal > 0). Excess connections are closed immediately without blocking
+// Accept for other callers.
+func NewPeerAndGlobalConnLimitListener(ln net.Listener, maxPerPeer, maxGlobal int) net.Listener {
 	if ln == nil {
 		return nil
 	}
 	if maxPerPeer <= 0 {
 		maxPerPeer = DefaultMaxConnsPerPeerIP
 	}
+	if maxGlobal < 0 {
+		maxGlobal = 0
+	}
 	return &peerConnLimitListener{
 		Listener:   ln,
 		maxPerPeer: maxPerPeer,
+		maxGlobal:  maxGlobal,
 		counts:     make(map[netip.Addr]int),
 	}
 }
@@ -670,12 +751,13 @@ func (l *peerConnLimitListener) Accept() (net.Conn, error) {
 		}
 
 		l.mu.Lock()
-		if l.counts[ip] >= l.maxPerPeer {
+		if (l.maxGlobal > 0 && l.total >= l.maxGlobal) || l.counts[ip] >= l.maxPerPeer {
 			l.mu.Unlock()
 			_ = c.Close()
 			continue
 		}
 		l.counts[ip]++
+		l.total++
 		l.mu.Unlock()
 
 		return &peerLimitedConn{
@@ -686,6 +768,9 @@ func (l *peerConnLimitListener) Accept() (net.Conn, error) {
 					delete(l.counts, ip)
 				} else {
 					l.counts[ip] = n - 1
+				}
+				if l.total > 0 {
+					l.total--
 				}
 				l.mu.Unlock()
 			},

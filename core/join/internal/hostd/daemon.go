@@ -44,8 +44,12 @@ const (
 	hostdPinSyncPollInterval        = time.Second
 	hostdPenLockSyncInterval        = 5 * time.Minute
 	hostdRollbackAPITimeout         = 10 * time.Second
-	hostdMeshUpTimeout              = 2 * time.Minute
-	hostdNameClaimRetryWindow       = 90 * time.Second
+	hostdMeshUpTimeout          = 2 * time.Minute
+	hostdNameClaimRetryWindow   = 90 * time.Second
+	wgInternalMaxConnsPerPeerIP = 8
+	wgInternalMaxTotalConns     = 64
+	wgInternalReadTimeout       = 10 * time.Second
+	wgInternalWriteTimeout      = 10 * time.Second
 	// hostdTrialOwnerPlaceholderUID is used strictly for pre-enrollment
 	// LifecycleState invariant checks when OwnerMemberUID will be resolved from
 	// GET /api/me after connecting to the mesh.
@@ -127,6 +131,10 @@ type needsLoginChecker interface {
 
 type removalWatcher interface {
 	WatchRemoval(ctx context.Context) error
+}
+
+type sessionInvalidationBinder interface {
+	SetSessionInvalidationHooks(onPenLockChange func(), onLockPinViolation func())
 }
 
 // PenRuntimeOpenParams provides the per-pen directory, non-secret config, and
@@ -621,7 +629,7 @@ func (d *Daemon) startPersistedPenRunner(
 	}
 
 	for _, spec := range cfg.Shares {
-		h, cleanup, err := d.buildShareHandler(cfg.Zone, spec, rt)
+		h, cleanup, err := d.buildShareHandler(cfg.Zone, spec, rt, router.Sessions())
 		if err != nil {
 			cleanupAll()
 			return nil, err
@@ -674,6 +682,16 @@ func (d *Daemon) launchPenRunner(
 	var shareVerifier share.PenLockVerifier
 	if verifier != nil {
 		shareVerifier = verifier
+	}
+	if binder, ok := rt.(sessionInvalidationBinder); ok {
+		binder.SetSessionInvalidationHooks(
+			func() {
+				router.SweepRevokedSessions(shareVerifier, d.now().Unix())
+			},
+			func() {
+				router.CloseAllSessions()
+			},
+		)
 	}
 	lookup := rt.PeerLookup()
 	tlsCfg := WrapTLSConfigWithPeerPin(certs.TLSConfig(), shareVerifier, lookup)
@@ -1623,7 +1641,11 @@ func (d *Daemon) EnsureShare(ctx context.Context, zone string, spec ShareSpec) (
 		return nil, err
 	}
 
-	h, cleanup, err := d.buildShareHandler(normZone, desired, runner.runtime)
+	var shareSessions *share.SessionTracker
+	if runner != nil && runner.router != nil {
+		shareSessions = runner.router.Sessions()
+	}
+	h, cleanup, err := d.buildShareHandler(normZone, desired, runner.runtime, shareSessions)
 	if err != nil {
 		return nil, err
 	}
@@ -1830,7 +1852,11 @@ func (d *Daemon) addShareLocked(ctx context.Context, zone string, spec ShareSpec
 		return nil, err
 	}
 
-	h, cleanup, err := d.buildShareHandler(normZone, spec, runner.runtime)
+	var shareSessions *share.SessionTracker
+	if runner != nil && runner.router != nil {
+		shareSessions = runner.router.Sessions()
+	}
+	h, cleanup, err := d.buildShareHandler(normZone, spec, runner.runtime, shareSessions)
 	if err != nil {
 		return nil, err
 	}
@@ -2160,7 +2186,7 @@ func (d *Daemon) checkPendingSiteApproval(zone, fqdn string, rt PenRuntime) *Pen
 	return pending
 }
 
-func (d *Daemon) buildShareHandler(zone string, spec ShareSpec, rt PenRuntime) (http.Handler, func(), error) {
+func (d *Daemon) buildShareHandler(zone string, spec ShareSpec, rt PenRuntime, sessions *share.SessionTracker) (http.Handler, func(), error) {
 	name := strings.TrimSpace(spec.Name)
 	if name == "" {
 		name = strings.TrimSuffix(spec.FQDN, "."+zone)
@@ -2219,6 +2245,7 @@ func (d *Daemon) buildShareHandler(zone string, spec ShareSpec, rt PenRuntime) (
 		Lookup:    lookup,
 		Now:       d.now,
 		Transport: tr,
+		Sessions:  sessions,
 	})
 }
 
@@ -2559,14 +2586,60 @@ type tsnetPenRuntime struct {
 	logger  *slog.Logger
 	nodePub [penlock.PubKeySize]byte
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	mu        sync.Mutex
-	revLogSrv *http.Server
-	revLogLn  net.Listener
-	closeOnce sync.Once
-	closeErr  error
+	ctx                context.Context
+	cancel             context.CancelFunc
+	wg                 sync.WaitGroup
+	mu                 sync.Mutex
+	revLogSrv          *http.Server
+	revLogLn           net.Listener
+	onPenLockChange    func()
+	onLockPinViolation func()
+	closeOnce          sync.Once
+	closeErr           error
+}
+
+func (r *tsnetPenRuntime) SetSessionInvalidationHooks(onPenLockChange func(), onLockPinViolation func()) {
+	r.mu.Lock()
+	r.onPenLockChange = onPenLockChange
+	r.onLockPinViolation = onLockPinViolation
+	r.mu.Unlock()
+}
+
+func (r *tsnetPenRuntime) notifyPenLockChange() {
+	r.mu.Lock()
+	fn := r.onPenLockChange
+	r.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (r *tsnetPenRuntime) notifyLockPinViolation() {
+	r.mu.Lock()
+	fn := r.onLockPinViolation
+	r.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(p)
 }
 
 func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (PenRuntime, error) {
@@ -2590,7 +2663,10 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 		Hostname:    hostname,
 		ControlCA:   params.Config.ControlCA,
 	}
-	ac.TrustControlCA()
+	controlCAPool, err := mesh.ParseControlCAPool(params.Config.ControlCA)
+	if err != nil {
+		return nil, fmt.Errorf("invalid control_ca for pen %s: %w", params.Config.Zone, err)
+	}
 
 	// penlockrt.Manager reads/writes only penlock.json (public pins & verified
 	// attestations/revlogs); zero Pen Lock / TKA signing keys are ever stored on
@@ -2601,7 +2677,10 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 		return nil, fmt.Errorf("invalid pen lock state: %w", err)
 	}
 
-	node, connMon := mesh.NewNodeWithMonitor(params.PenDir, ac, authKey, logger)
+	node, connMon, err := mesh.NewNodeWithControlCAAndMonitor(params.PenDir, ac, authKey, controlCAPool, logger)
+	if err != nil {
+		return nil, fmt.Errorf("initialize pen %s node: %w", params.Config.Zone, err)
+	}
 	upCtx, upCancel := context.WithTimeout(ctx, hostdMeshUpTimeout)
 	st, err := mesh.UpNode(upCtx, node, authKey != "")
 	upCancel()
@@ -2691,14 +2770,18 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 			_ = rt.Close()
 			return nil, fmt.Errorf("pen lock local client: %w", lerr)
 		}
-		if err := mgr.CheckLockPin(ctx, lc, func() { _ = node.Close() }); err != nil {
+		onPinFail := func() {
+			rt.notifyLockPinViolation()
+			_ = node.Close()
+		}
+		if err := mgr.CheckLockPin(ctx, lc, onPinFail); err != nil {
 			_ = rt.Close()
 			return nil, fmt.Errorf("pen lock verification failed: %w", err)
 		}
 		rt.wg.Add(1)
 		go func() {
 			defer rt.wg.Done()
-			_ = mgr.RunLockPinGuard(rtCtx, lc, penlockrt.DefaultLockPinGuardInterval, func() { _ = node.Close() })
+			_ = mgr.RunLockPinGuard(rtCtx, lc, penlockrt.DefaultLockPinGuardInterval, onPinFail)
 		}()
 		rt.wg.Add(1)
 		go func() {
@@ -2713,6 +2796,8 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 					sctx, scancel := context.WithTimeout(rtCtx, 20*time.Second)
 					if _, serr := mgr.SyncFromControl(sctx, hc, params.Config.Zone); serr != nil {
 						logger.Warn("hostd: periodic pen lock sync failed", "zone", params.Config.Zone, "err", serr)
+					} else {
+						rt.notifyPenLockChange()
 					}
 					scancel()
 				}
@@ -2905,10 +2990,11 @@ func (r *tsnetPenRuntime) StartWGInternalServer(ctx context.Context, hostProofHa
 	if err != nil {
 		return err
 	}
-	ln, err := r.node.Listen("tcp", fmt.Sprintf(":%d", penlockrt.RevLogWGPort))
+	rawLn, err := r.node.Listen("tcp", fmt.Sprintf(":%d", penlockrt.RevLogWGPort))
 	if err != nil {
 		return err
 	}
+	ln := NewPeerAndGlobalConnLimitListener(rawLn, wgInternalMaxConnsPerPeerIP, wgInternalMaxTotalConns)
 
 	mux := http.NewServeMux()
 	if hostProofHandler != nil {
@@ -2945,11 +3031,20 @@ func (r *tsnetPenRuntime) StartWGInternalServer(ctx context.Context, hostProofHa
 			}
 			return pub, false, nil
 		}
-		mux.Handle(penlockrt.RevLogPath, penlockrt.NewRevLogHandler(r.mgr, resolveRevPeer))
+		revLogHandler := penlockrt.NewRevLogHandler(r.mgr, resolveRevPeer)
+		mux.Handle(penlockrt.RevLogPath, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			cw := &statusCaptureWriter{ResponseWriter: w}
+			revLogHandler.ServeHTTP(cw, req)
+			if req.Method == http.MethodPost && cw.status == http.StatusOK {
+				r.notifyPenLockChange()
+			}
+		}))
 	}
 
 	srv := &http.Server{
 		Handler:           mux,
+		ReadTimeout:       wgInternalReadTimeout,
+		WriteTimeout:      wgInternalWriteTimeout,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    16 << 10,
@@ -2980,6 +3075,9 @@ func (r *tsnetPenRuntime) SyncPenLock(ctx context.Context) error {
 		return nil
 	}
 	_, err := r.mgr.SyncFromControl(ctx, r.hc, r.zone)
+	if err == nil {
+		r.notifyPenLockChange()
+	}
 	return err
 }
 

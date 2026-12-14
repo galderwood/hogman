@@ -41,6 +41,7 @@ export const BADGE_COLORS = Object.freeze({
 export const STORAGE_KEYS = Object.freeze({
   paused: "paused",
   enabledZones: "enabledZones",
+  allowDashboard: "allowDashboard",
   allowOSProxyOverride: "allowOSProxyOverride",
   lastKnownOSProxyConflict: "lastKnownOSProxyConflict",
   lastKnownOSProxyKind: "lastKnownOSProxyKind",

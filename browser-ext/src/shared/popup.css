@@ -66,6 +66,18 @@ input[type="checkbox"]:disabled {
 .dashboard-bar {
   margin-bottom: 10px;
 }
+.dashboard-opt-in {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: #52525b;
+  cursor: pointer;
+}
+.dashboard-opt-in[hidden] {
+  display: none;
+}
 .dashboard-btn {
   display: block;
   width: 100%;
@@ -161,7 +173,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 
 @media (prefers-color-scheme: dark) {
   body { background: #18181b; color: #f4f4f5; }
-  h2, .pen-meta, .muted { color: #a1a1aa; }
+  h2, .pen-meta, .muted, .dashboard-opt-in { color: #a1a1aa; }
   button { background: #27272a; border-color: #3f3f46; }
   .pen-item, .ftr { border-color: #27272a; }
   .banner { background: #450a0a; color: #fecaca; border-color: #991b1b; }

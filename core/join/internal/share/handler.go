@@ -7,12 +7,14 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -27,44 +29,126 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/state"
 )
 
-// noDotfilesFS wraps a folder share's fs.FS to deny hidden dotfiles/directories
-// (like .git, .env, .DS_Store) on both direct Open and directory listings,
-// while allowing .well-known.
-type noDotfilesFS struct{ inner fs.FS }
+const maxNoDotfilesSymlinkHops = 40
+
+// noDotfilesFS wraps a folder share's *os.Root to deny hidden dotfiles and
+// hidden directories (like .git, .env, .DS_Store) on direct Open, directory
+// listings, AND intra-folder non-dot symlinks resolving through or to hidden
+// dot-segments, while allowing .well-known.
+type noDotfilesFS struct {
+	root  *os.Root
+	inner fs.FS
+}
 
 func isHiddenDotEntry(name string) bool {
 	return strings.HasPrefix(name, ".") && name != "." && name != ".well-known"
 }
 
-func (f noDotfilesFS) Open(name string) (fs.File, error) {
-	if name != "." {
-		for _, seg := range strings.Split(name, "/") {
-			if isHiddenDotEntry(seg) {
-				return nil, fs.ErrNotExist
-			}
+// resolveSafePath walks every path component via root.Lstat/root.Readlink so
+// non-dot symlinks inside the shared folder cannot bypass noDotfilesFS to
+// reach hidden dotfiles/directories (e.g. public -> .git/config).
+func (f noDotfilesFS) resolveSafePath(name string) (string, error) {
+	if !fs.ValidPath(name) {
+		return "", fs.ErrInvalid
+	}
+	if name == "." {
+		return ".", nil
+	}
+	remaining := strings.Split(name, "/")
+	for _, seg := range remaining {
+		if isHiddenDotEntry(seg) {
+			return "", fs.ErrNotExist
 		}
 	}
-	file, err := f.inner.Open(name)
+	if f.root == nil {
+		return name, nil
+	}
+
+	resolved := make([]string, 0, len(remaining))
+	hops := 0
+	for len(remaining) > 0 {
+		seg := remaining[0]
+		remaining = remaining[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(resolved) == 0 {
+				return "", fs.ErrNotExist
+			}
+			resolved = resolved[:len(resolved)-1]
+			continue
+		}
+		if isHiddenDotEntry(seg) {
+			return "", fs.ErrNotExist
+		}
+		candidate := seg
+		if len(resolved) > 0 {
+			candidate = strings.Join(resolved, "/") + "/" + seg
+		}
+		fi, err := f.root.Lstat(candidate)
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxNoDotfilesSymlinkHops {
+				return "", fs.ErrNotExist
+			}
+			target, err := f.root.Readlink(candidate)
+			if err != nil || target == "" {
+				return "", fs.ErrNotExist
+			}
+			if strings.HasPrefix(target, "/") || strings.ContainsRune(target, '\\') {
+				return "", fs.ErrNotExist
+			}
+			targetSegs := strings.Split(target, "/")
+			next := make([]string, 0, len(targetSegs)+len(remaining))
+			next = append(next, targetSegs...)
+			next = append(next, remaining...)
+			remaining = next
+			continue
+		}
+		resolved = append(resolved, seg)
+	}
+	if len(resolved) == 0 {
+		return ".", nil
+	}
+	return strings.Join(resolved, "/"), nil
+}
+
+func (f noDotfilesFS) Open(name string) (fs.File, error) {
+	safePath, err := f.resolveSafePath(name)
+	if err != nil {
+		return nil, err
+	}
+	file, err := f.inner.Open(safePath)
 	if err != nil {
 		return nil, err
 	}
 	if rdf, ok := file.(fs.ReadDirFile); ok {
-		return noDotfilesDir{ReadDirFile: rdf}, nil
+		if fi, statErr := file.Stat(); statErr == nil && fi.IsDir() {
+			return noDotfilesDir{ReadDirFile: rdf, parentFS: f, dirPath: safePath}, nil
+		}
 	}
 	return file, nil
 }
 
-type noDotfilesDir struct{ fs.ReadDirFile }
+type noDotfilesDir struct {
+	fs.ReadDirFile
+	parentFS noDotfilesFS
+	dirPath  string
+}
 
 func (d noDotfilesDir) ReadDir(n int) ([]fs.DirEntry, error) {
 	if n <= 0 {
 		all, err := d.ReadDirFile.ReadDir(n)
-		return filterDotDirEntries(all), err
+		return d.filterEntries(all), err
 	}
 	var out []fs.DirEntry
 	for len(out) < n {
 		batch, err := d.ReadDirFile.ReadDir(n - len(out))
-		out = append(out, filterDotDirEntries(batch)...)
+		out = append(out, d.filterEntries(batch)...)
 		if err != nil {
 			if len(out) > 0 && errors.Is(err, io.EOF) {
 				return out, nil
@@ -78,14 +162,143 @@ func (d noDotfilesDir) ReadDir(n int) ([]fs.DirEntry, error) {
 	return out, nil
 }
 
-func filterDotDirEntries(entries []fs.DirEntry) []fs.DirEntry {
+func (d noDotfilesDir) filterEntries(entries []fs.DirEntry) []fs.DirEntry {
 	out := entries[:0]
 	for _, e := range entries {
-		if !isHiddenDotEntry(e.Name()) {
-			out = append(out, e)
+		name := e.Name()
+		if isHiddenDotEntry(name) {
+			continue
 		}
+		if d.parentFS.root != nil && e.Type()&os.ModeSymlink != 0 {
+			child := name
+			if d.dirPath != "" && d.dirPath != "." {
+				child = d.dirPath + "/" + name
+			}
+			if _, err := d.parentFS.resolveSafePath(child); err != nil {
+				continue
+			}
+		}
+		out = append(out, e)
 	}
 	return out
+}
+
+const folderShareCSP = "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"
+
+func isActiveFolderDocExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".html", ".htm", ".svg", ".xml", ".xhtml", ".js", ".mjs":
+		return true
+	default:
+		return false
+	}
+}
+
+func isActiveFolderDocMIME(rawContentType string) bool {
+	if rawContentType == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(rawContentType)
+	if err != nil {
+		mt = strings.ToLower(strings.TrimSpace(strings.SplitN(rawContentType, ";", 2)[0]))
+	}
+	switch strings.ToLower(mt) {
+	case "text/html",
+		"application/xhtml+xml",
+		"image/svg+xml",
+		"text/xml",
+		"application/xml",
+		"text/javascript",
+		"application/javascript",
+		"application/ecmascript",
+		"application/x-javascript":
+		return true
+	default:
+		return false
+	}
+}
+
+func setFolderSecurityHeaders(h http.Header) {
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Content-Security-Policy", folderShareCSP)
+	for k := range h {
+		if strings.EqualFold(k, "set-cookie") || strings.EqualFold(k, "set-cookie2") {
+			delete(h, k)
+		}
+	}
+}
+
+type folderSecurityResponseWriter struct {
+	http.ResponseWriter
+	forceAttachment        bool
+	checkMIMEForAttachment bool
+	wroteHeader            bool
+}
+
+func (w *folderSecurityResponseWriter) WriteHeader(statusCode int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	h := w.Header()
+	setFolderSecurityHeaders(h)
+	if statusCode >= 200 && statusCode < 300 {
+		if w.forceAttachment || (w.checkMIMEForAttachment && isActiveFolderDocMIME(h.Get("Content-Type"))) {
+			h.Set("Content-Disposition", "attachment")
+		}
+	}
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *folderSecurityResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *folderSecurityResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func wrapFolderSecurityHeaders(inner http.Handler, fsys fs.FS) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setFolderSecurityHeaders(w.Header())
+
+		forceAttachment := false
+		checkMIME := false
+		cleaned := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if cleaned == "" {
+			cleaned = "."
+		}
+		if fi, err := fs.Stat(fsys, cleaned); err == nil {
+			if fi.IsDir() {
+				idxPath := "index.html"
+				if cleaned != "." {
+					idxPath = cleaned + "/index.html"
+				}
+				if idxInfo, idxErr := fs.Stat(fsys, idxPath); idxErr == nil && !idxInfo.IsDir() {
+					forceAttachment = true
+				}
+			} else {
+				checkMIME = true
+				if isActiveFolderDocExt(path.Ext(cleaned)) {
+					forceAttachment = true
+				}
+			}
+		} else if isActiveFolderDocExt(path.Ext(cleaned)) {
+			forceAttachment = true
+		}
+
+		fw := &folderSecurityResponseWriter{
+			ResponseWriter:         w,
+			forceAttachment:        forceAttachment,
+			checkMIMEForAttachment: checkMIME,
+		}
+		inner.ServeHTTP(fw, r)
+	})
 }
 
 // hasPathTraversal reports whether a request's path or raw escaped path attempts
@@ -236,6 +449,7 @@ type HandlerOptions struct {
 	Lookup    PeerLookupFunc
 	Now       func() time.Time
 	Transport *http.Transport
+	Sessions  *SessionTracker
 }
 
 // NewHandlerWithPenLock builds a share handler wrapped unconditionally by the
@@ -281,12 +495,14 @@ func newHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions, dnsLookup 
 	if c.Folder {
 		// os.Root keeps every read inside the folder: a symlink pointing out
 		// of it (to ~/.ssh, say) is refused, not followed; noDotfilesFS also
-		// hides .git/.env and similar dotfiles.
+		// hides .git/.env and intra-folder symlinks resolving to dotfiles.
 		root, err := os.OpenRoot(c.Target)
 		if err != nil {
 			return nil, nil, clierr.Errorf("cannot open the folder %s: %v", c.Target, err)
 		}
-		h := wrapWithPenLockAndLookup(http.FileServerFS(noDotfilesFS{inner: root.FS()}), false, verifier, lookup, nowFn)
+		fsys := noDotfilesFS{root: root, inner: root.FS()}
+		fileHandler := wrapFolderSecurityHeaders(http.FileServerFS(fsys), fsys)
+		h := wrapWithPenLockAndLookup(fileHandler, false, verifier, lookup, nowFn, opts.Sessions, c.FQDN())
 		return h, func() { _ = root.Close() }, nil
 	}
 
@@ -330,7 +546,7 @@ func newHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions, dnsLookup 
 		if err != nil {
 			return nil, nil, err
 		}
-		tr.DialContext = bridge.UnixSocketDialContext(sockPath)
+		tr.DialContext = wrapSessionTrackingDialContext(bridge.UnixSocketDialContext(sockPath))
 		rewriteHost = strings.TrimSpace(c.UpstreamHost)
 		if rewriteHost == "" {
 			rewriteHost = c.FQDN()
@@ -360,11 +576,11 @@ func newHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions, dnsLookup 
 			isLoopbackHost = IsLoopbackIP(ip)
 		}
 		if c.IdentityHeaders || isLoopbackHost {
-			tr.DialContext = LoopbackOnlyDialContext(dnsLookup, nil)
+			tr.DialContext = wrapSessionTrackingDialContext(LoopbackOnlyDialContext(dnsLookup, nil))
 		} else if strictPinnedLAN {
-			tr.DialContext = PinnedHTTPSDialContext(dnsLookup, nil)
+			tr.DialContext = wrapSessionTrackingDialContext(PinnedHTTPSDialContext(dnsLookup, nil))
 		} else {
-			tr.DialContext = LocalOrLANDialContext(dnsLookup, nil)
+			tr.DialContext = wrapSessionTrackingDialContext(LocalOrLANDialContext(dnsLookup, nil))
 		}
 		if u.Scheme == "https" {
 			tlsCfg, err := buildUpstreamTLSConfig(normPin, normCA, normSNI)
@@ -462,7 +678,7 @@ func newHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions, dnsLookup 
 		}
 		rp.ServeHTTP(w, r)
 	})
-	return wrapWithPenLockAndLookup(inner, c.IdentityHeaders, verifier, lookup, nowFn), func() { tr.CloseIdleConnections() }, nil
+	return wrapWithPenLockAndLookup(inner, c.IdentityHeaders, verifier, lookup, nowFn, opts.Sessions, shareFQDN), func() { tr.CloseIdleConnections() }, nil
 }
 
 // canonicalURLOrigin returns the normalized (scheme, host, port) tuple for an

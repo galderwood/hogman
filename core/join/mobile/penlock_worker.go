@@ -487,12 +487,41 @@ func (c *Controller) runPenLockWorker(at *activeTunnel, meta *PenMeta) {
 		return
 	}
 
-	// Case C: Unlocked pen — fail closed if control advertises enabled TKA without a local pin.
+	// Case C: Unlocked pen — keep DNS & SNI gates closed until initial TKA
+	// verification passes, then periodically re-check so mid-session Pen Lock
+	// activation on the control plane cannot go undetected.
 	if err := verifyMobileUnlockedTKAStatus(at.penLockCtx, tkaClient); err != nil {
 		if at.penLockCtx.Err() != nil {
 			return
 		}
 		triggerFailClosed(err, false)
+		return
+	}
+	at.penLockLocked.Store(false)
+	at.penLockGatePending.Store(false)
+	if at.sniFilter != nil {
+		at.sniFilter.SetLockState(nil, false, false, [penlock.PubKeySize]byte{})
+	}
+
+	guardInterval := at.lockPinGuardInterval
+	if guardInterval <= 0 {
+		guardInterval = penlockrt.DefaultLockPinGuardInterval
+	}
+	ticker := time.NewTicker(guardInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-at.penLockCtx.Done():
+			return
+		case <-ticker.C:
+			if err := verifyMobileUnlockedTKAStatus(at.penLockCtx, tkaClient); err != nil {
+				if at.penLockCtx.Err() != nil {
+					return
+				}
+				triggerFailClosed(err, false)
+				return
+			}
+		}
 	}
 }
 

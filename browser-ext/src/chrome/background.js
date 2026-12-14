@@ -2,6 +2,7 @@ import { NATIVE_HOST, STORAGE_KEYS } from "./constants.js";
 import {
   buildPACScript,
   computeEffectiveRoutes,
+  isDashboardAllowedInProfile,
   sanitizeNativeSnapshot,
 } from "./pac.js";
 import {
@@ -84,6 +85,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     const stored = await chromeApi.storage.local.get([
       STORAGE_KEYS.paused,
       STORAGE_KEYS.enabledZones,
+      STORAGE_KEYS.allowDashboard,
       STORAGE_KEYS.allowOSProxyOverride,
       STORAGE_KEYS.lastKnownOSProxyConflict,
       STORAGE_KEYS.lastKnownOSProxyKind,
@@ -91,6 +93,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     return {
       paused: Boolean(stored[STORAGE_KEYS.paused]),
       enabledZones: stored[STORAGE_KEYS.enabledZones] || {},
+      allowDashboard: Boolean(stored[STORAGE_KEYS.allowDashboard]),
       allowOSProxyOverride: Boolean(stored[STORAGE_KEYS.allowOSProxyOverride]),
       lastKnownOSProxyConflict: Boolean(stored[STORAGE_KEYS.lastKnownOSProxyConflict]),
       lastKnownOSProxyKind:
@@ -115,12 +118,14 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
   async function applyProxyConfigOnce() {
     const prefs = await loadPrefs();
     state.paused = prefs.paused;
+    state.allowDashboard = prefs.allowDashboard;
     state.allowOSProxyOverride = prefs.allowOSProxyOverride;
 
     let snap = null;
     let routes = {};
     let adminRoute = null;
     let nextEntries = [];
+    let dashboardAllowed = false;
     if (lastSnapshot) {
       snap = sanitizeNativeSnapshot(lastSnapshot);
       state.osProxyConflict = snap.osProxyConflict;
@@ -140,7 +145,8 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       const computed = computeEffectiveRoutes(snap.pens, prefs);
       nextEntries = computed.entries;
       routes = prefs.paused ? {} : computed.routes;
-      if (!prefs.paused && snap.adminHost && snap.adminPort > 0) {
+      dashboardAllowed = isDashboardAllowedInProfile(nextEntries, prefs);
+      if (!prefs.paused && dashboardAllowed && snap.adminHost && snap.adminPort > 0) {
         adminRoute = { host: snap.adminHost, port: snap.adminPort };
       }
     } else {
@@ -150,8 +156,10 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       state.adminPort = 0;
       nextEntries = [];
       routes = {};
+      dashboardAllowed = isDashboardAllowedInProfile(nextEntries, prefs);
       adminRoute = null;
     }
+    state.dashboardAllowed = dashboardAllowed;
 
     // Inspect levelOfControl before writing chrome.proxy.settings so we never
     // silently override another VPN/proxy extension or organization policy.
@@ -375,6 +383,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
         area === "local" &&
         (changes[STORAGE_KEYS.paused] ||
           changes[STORAGE_KEYS.enabledZones] ||
+          changes[STORAGE_KEYS.allowDashboard] ||
           changes[STORAGE_KEYS.allowOSProxyOverride])
       ) {
         applyProxyConfig().catch(() => {});

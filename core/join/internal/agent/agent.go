@@ -94,6 +94,9 @@ type Agent struct {
 	localDashReady              bool
 	testLocalDashMeshHTTPClient func() (*http.Client, error)
 
+	peerAuthCacheMu sync.Mutex
+	peerAuthCache   map[string]time.Time
+
 	mu                 sync.Mutex
 	dialCache          *dialCache
 	penLockGatePending bool

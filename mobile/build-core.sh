@@ -80,6 +80,7 @@ build_android() {
   tc="$(find_ndk_toolchain_bin "$ndk")"
   api="${ANDROID_API:-28}"
   out_dir="$OUT_ROOT/android"
+  rm -rf "$out_dir"
   mkdir -p "$out_dir/jniLibs/arm64-v8a" "$out_dir/jniLibs/x86_64" "$out_dir/include"
 
   echo "==> Building Android arm64-v8a (API $api, 16 KB page-aligned)"

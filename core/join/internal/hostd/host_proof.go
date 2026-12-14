@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -18,10 +19,88 @@ import (
 )
 
 const (
-	hostProofTTL          = 30 * time.Second
-	maxHostProofEntries   = 32
-	maxHostProofBodyBytes = 4096
+	hostProofTTL            = 30 * time.Second
+	maxHostProofEntries     = 32
+	maxHostProofBodyBytes   = 4096
+	hostProofRateBurst      = 12.0
+	hostProofRatePerSec     = 2.0
+	hostProofMaxTrackedIPs  = 1024
+	hostProofRateEntryTTL   = 5 * time.Minute
+	maxHostProofConcurrent  = 8
 )
+
+type hostProofRateBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+type hostProofIPRateLimiter struct {
+	mu      sync.Mutex
+	nowFn   func() time.Time
+	buckets map[netip.Addr]*hostProofRateBucket
+}
+
+func newHostProofIPRateLimiter(nowFn func() time.Time) *hostProofIPRateLimiter {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &hostProofIPRateLimiter{
+		nowFn:   nowFn,
+		buckets: make(map[netip.Addr]*hostProofRateBucket),
+	}
+}
+
+func (l *hostProofIPRateLimiter) allow(ip netip.Addr) bool {
+	if l == nil || !ip.IsValid() {
+		return false
+	}
+	now := l.nowFn()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	b, ok := l.buckets[ip]
+	if !ok {
+		if len(l.buckets) >= hostProofMaxTrackedIPs {
+			for k, existing := range l.buckets {
+				if now.Sub(existing.last) >= hostProofRateEntryTTL {
+					delete(l.buckets, k)
+				}
+			}
+			if len(l.buckets) >= hostProofMaxTrackedIPs {
+				var (
+					evictKey  netip.Addr
+					evictLast time.Time
+					hasEvict  bool
+				)
+				for k, existing := range l.buckets {
+					if !hasEvict || existing.last.Before(evictLast) {
+						evictKey = k
+						evictLast = existing.last
+						hasEvict = true
+					}
+				}
+				if hasEvict {
+					delete(l.buckets, evictKey)
+				}
+			}
+		}
+		b = &hostProofRateBucket{tokens: hostProofRateBurst, last: now}
+		l.buckets[ip] = b
+	} else {
+		if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
+			b.tokens += elapsed * hostProofRatePerSec
+			if b.tokens > hostProofRateBurst {
+				b.tokens = hostProofRateBurst
+			}
+		}
+		b.last = now
+	}
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens -= 1.0
+	return true
+}
 
 var (
 	// ErrInvalidHostProofNonce indicates a malformed host-proof challenge nonce.
@@ -139,7 +218,56 @@ func makeHostProofPeerAuthorizer(rt PenRuntime, nowFn func() time.Time) func(ctx
 	var (
 		syncMu   sync.Mutex
 		lastSync time.Time
+		inFlight chan struct{}
 	)
+	tryOnDemandSync := func(reqCtx context.Context) bool {
+		if reqCtx == nil {
+			reqCtx = context.Background()
+		}
+		syncMu.Lock()
+		if waitCh := inFlight; waitCh != nil {
+			// Coalesce concurrent callers onto the in-flight sync so simultaneous
+			// legitimate requests wait for fresh state without consuming cooldowns.
+			syncMu.Unlock()
+			select {
+			case <-waitCh:
+				return true
+			case <-reqCtx.Done():
+				return false
+			}
+		}
+		now := nowFn()
+		if !lastSync.IsZero() && now.Sub(lastSync) < consoleOnDemandSyncInterval {
+			syncMu.Unlock()
+			return false
+		}
+		lastSync = now
+		done := make(chan struct{})
+		inFlight = done
+		syncMu.Unlock()
+
+		// Isolate the sync from the triggering caller's cancellation so a rogue
+		// peer dropping TCP after 1ms cannot abort a real sync while consuming
+		// the 10-second cooldown.
+		syncCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), consoleOnDemandSyncTimeout)
+		go func() {
+			defer func() {
+				cancel()
+				syncMu.Lock()
+				inFlight = nil
+				syncMu.Unlock()
+				close(done)
+			}()
+			_ = rt.SyncPenLock(syncCtx)
+		}()
+
+		select {
+		case <-done:
+			return true
+		case <-reqCtx.Done():
+			return false
+		}
+	}
 	return func(ctx context.Context, remoteAddr string) error {
 		if rt == nil {
 			return errors.New("hostd: pen runtime unavailable")
@@ -187,18 +315,16 @@ func makeHostProofPeerAuthorizer(rt PenRuntime, nowFn func() time.Time) func(ctx
 			return err
 		}
 
-		syncMu.Lock()
-		canSync := lastSync.IsZero() || nowFn().Sub(lastSync) >= consoleOnDemandSyncInterval
-		if canSync {
-			lastSync = nowFn()
+		if tryOnDemandSync(ctx) {
+			if err := checkLockPinViolation(verifier); err != nil {
+				return err
+			}
+			_, err = verifier.VerifyShareCaller(nodePub, nowFn().Unix())
+			return err
 		}
-		syncMu.Unlock()
-		if canSync {
-			sctx, scancel := context.WithTimeout(ctx, consoleOnDemandSyncTimeout)
-			_ = rt.SyncPenLock(sctx)
-			scancel()
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
 		}
-
 		if err := checkLockPinViolation(verifier); err != nil {
 			return err
 		}
@@ -211,6 +337,13 @@ func newHostProofHTTPHandler(
 	store *hostProofStore,
 	authorizePeer func(ctx context.Context, remoteAddr string) error,
 ) http.Handler {
+	var nowFn func() time.Time
+	if store != nil {
+		nowFn = store.now
+	}
+	limiter := newHostProofIPRateLimiter(nowFn)
+	sem := make(chan struct{}, maxHostProofConcurrent)
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != penlockrt.HostProofPath {
 			http.NotFound(w, r)
@@ -228,6 +361,33 @@ func newHostProofHTTPHandler(
 			writeHostProofJSON(w, http.StatusServiceUnavailable, map[string]any{
 				"ok":    false,
 				"error": "host proof verification unavailable",
+			})
+			return
+		}
+		remoteIP, err := parseRemoteIP(r.RemoteAddr)
+		if err != nil {
+			writeHostProofJSON(w, http.StatusForbidden, map[string]any{
+				"ok":    false,
+				"error": "forbidden",
+			})
+			return
+		}
+		if !limiter.allow(remoteIP) {
+			w.Header().Set("Retry-After", "1")
+			writeHostProofJSON(w, http.StatusTooManyRequests, map[string]any{
+				"ok":    false,
+				"error": "rate limit exceeded",
+			})
+			return
+		}
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		default:
+			w.Header().Set("Retry-After", "1")
+			writeHostProofJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"ok":    false,
+				"error": "service busy",
 			})
 			return
 		}

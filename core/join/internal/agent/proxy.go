@@ -555,7 +555,161 @@ func rejectBrowserProbe(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+const (
+	loopbackPeerCacheTTL        = 5 * time.Second
+	loopbackPeerCacheMaxEntries = 256
+)
+
+type connSameUserCheckCtxKey struct{}
+type loopbackPeerVerifiedCtxKey struct{}
+
+// connSameUserCheck performs same-user loopback TCP peer verification at most
+// once per accepted TCP connection (inside that connection's HTTP goroutine,
+// never blocking http.Server's accept loop) and records the close hook so
+// cross-user peers are rejected and disconnected immediately.
+type connSameUserCheck struct {
+	remoteAddr net.Addr
+	localAddr  net.Addr
+	closeConn  func()
+
+	once sync.Once
+	err  error
+}
+
+func (c *connSameUserCheck) verify(fn func(remoteAddr, localAddr net.Addr) error) error {
+	if c == nil {
+		return errors.New("missing loopback peer connection context")
+	}
+	c.once.Do(func() {
+		if c.remoteAddr == nil || c.localAddr == nil {
+			c.err = errors.New("missing TCP endpoint address")
+			return
+		}
+		if fn == nil {
+			fn = verifySameUserLoopbackTCPPeer
+		}
+		c.err = fn(c.remoteAddr, c.localAddr)
+	})
+	return c.err
+}
+
+// ProxyConnContext returns an http.Server.ConnContext hook that attaches a
+// lazy per-connection same-user loopback TCP peer verifier to every accepted
+// client connection. Enforcement runs once per TCP connection on the first
+// request handled by Agent.ServeHTTP, failing closed across all proxy routes
+// (CONNECT, forward, /proxy.pac, /open, /status, /diag, and admin-<id>).
+func (a *Agent) ProxyConnContext() func(ctx context.Context, c net.Conn) context.Context {
+	return func(ctx context.Context, c net.Conn) context.Context {
+		chk := &connSameUserCheck{}
+		if c != nil {
+			chk.remoteAddr = c.RemoteAddr()
+			chk.localAddr = c.LocalAddr()
+			chk.closeConn = func() { _ = c.Close() }
+		}
+		return context.WithValue(ctx, connSameUserCheckCtxKey{}, chk)
+	}
+}
+
+func connSameUserCheckFromContext(ctx context.Context) *connSameUserCheck {
+	if ctx == nil {
+		return nil
+	}
+	chk, _ := ctx.Value(connSameUserCheckCtxKey{}).(*connSameUserCheck)
+	return chk
+}
+
+func isLoopbackPeerVerified(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	ok, _ := ctx.Value(loopbackPeerVerifiedCtxKey{}).(bool)
+	return ok
+}
+
+func (a *Agent) verifyLoopbackTCPPeerForRequest(r *http.Request) (verified bool, closeConn func(), err error) {
+	if r == nil {
+		return false, nil, errors.New("nil request")
+	}
+	verifyFn := a.VerifyLocalDashboardPeer
+	isCustomHook := verifyFn != nil
+	if verifyFn == nil {
+		verifyFn = verifySameUserLoopbackTCPPeer
+	}
+
+	if chk := connSameUserCheckFromContext(r.Context()); chk != nil {
+		if verr := chk.verify(verifyFn); verr != nil {
+			return false, chk.closeConn, verr
+		}
+		return true, nil, nil
+	}
+
+	// Fallback for real http.Server instances (e.g. httptest.NewServer) that did
+	// not wire ProxyConnContext: Go's net/http always populates LocalAddrContextKey
+	// on accepted TCP connections.
+	localAddr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	if !ok || localAddr == nil {
+		return false, nil, nil
+	}
+	remoteAddr, rerr := net.ResolveTCPAddr("tcp", r.RemoteAddr)
+	if rerr != nil || remoteAddr == nil {
+		return false, nil, errors.New("cannot resolve remote TCP peer address")
+	}
+
+	var cacheKey string
+	if !isCustomHook {
+		cacheKey = remoteAddr.String() + "->" + localAddr.String()
+		now := a.now()
+		a.peerAuthCacheMu.Lock()
+		if exp, hit := a.peerAuthCache[cacheKey]; hit && now.Before(exp) {
+			a.peerAuthCacheMu.Unlock()
+			return true, nil, nil
+		}
+		a.peerAuthCacheMu.Unlock()
+	}
+
+	if verr := verifyFn(remoteAddr, localAddr); verr != nil {
+		return false, nil, verr
+	}
+
+	if !isCustomHook {
+		now := a.now()
+		a.peerAuthCacheMu.Lock()
+		if a.peerAuthCache == nil {
+			a.peerAuthCache = make(map[string]time.Time)
+		}
+		if len(a.peerAuthCache) >= loopbackPeerCacheMaxEntries {
+			for k, exp := range a.peerAuthCache {
+				if !now.Before(exp) {
+					delete(a.peerAuthCache, k)
+				}
+			}
+			if len(a.peerAuthCache) >= loopbackPeerCacheMaxEntries {
+				clear(a.peerAuthCache)
+			}
+		}
+		a.peerAuthCache[cacheKey] = now.Add(loopbackPeerCacheTTL)
+		a.peerAuthCacheMu.Unlock()
+	}
+	return true, nil, nil
+}
+
 func (a *Agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	verified, closeConn, peerErr := a.verifyLoopbackTCPPeerForRequest(r)
+	if peerErr != nil {
+		w.Header().Set("Connection", "close")
+		http.Error(w, "forbidden: local proxy access restricted to owning user", http.StatusForbidden)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		if closeConn != nil {
+			closeConn()
+		}
+		return
+	}
+	if verified {
+		r = r.WithContext(context.WithValue(r.Context(), loopbackPeerVerifiedCtxKey{}, true))
+	}
+
 	switch {
 	case r.Method == http.MethodConnect:
 		a.connect(w, r)

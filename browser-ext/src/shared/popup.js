@@ -39,7 +39,7 @@ export function createPopupController(doc, api) {
 
   function setControlsDisabled(disabled) {
     for (const el of doc.querySelectorAll(
-      "#pen-list input[type=checkbox], #refresh, #pause, #override-btn, #restore-os-proxy-btn, #perm-btn",
+      "#pen-list input[type=checkbox], #allow-dashboard-toggle, #refresh, #pause, #override-btn, #restore-os-proxy-btn, #perm-btn",
     )) {
       if (disabled) {
         el.dataset.prevDisabled = el.disabled ? "1" : "0";
@@ -75,18 +75,30 @@ export function createPopupController(doc, api) {
 
   function renderDashboardButton(st) {
     const dashBtn = getOptionalById("open-dashboard");
-    if (!dashBtn) return;
+    const optInRow = getOptionalById("dashboard-opt-in-row");
+    const allowToggle = getOptionalById("allow-dashboard-toggle");
+    const entries = Array.isArray(st.entries) ? st.entries : [];
+    const hasEnabledPen = entries.some((e) => Boolean(e && e.allowedByProfile && !e.squatted && !e.deleted));
+    const dashboardAllowed =
+      Boolean(st.dashboardAllowed) || Boolean(st.allowDashboard) || hasEnabledPen;
     const hasValidAdmin =
       typeof st.adminHost === "string" &&
       ADMIN_HOST_RE.test(st.adminHost) &&
       isValidHogmanPort(st.adminPort);
+    if (optInRow && allowToggle) {
+      optInRow.hidden = hasEnabledPen || Boolean(st.nativeError || st.proxyError);
+      allowToggle.checked = Boolean(st.allowDashboard);
+      allowToggle.disabled = Boolean(st.paused || st.nativeError || st.proxyError);
+    }
+    if (!dashBtn) return;
     const canOpen =
       !st.paused &&
       !st.nativeError &&
       !st.proxyError &&
       !st.conflict &&
       !(st.browser === "firefox" && st.missingHostPermission) &&
-      hasValidAdmin;
+      hasValidAdmin &&
+      dashboardAllowed;
     if (canOpen) {
       const dashURL = `https://${st.adminHost}/`;
       dashBtn.href = dashURL;
@@ -111,6 +123,8 @@ export function createPopupController(doc, api) {
       reason = "Resolve the proxy conflict to open the dashboard";
     } else if (st.browser === "firefox" && st.missingHostPermission) {
       reason = "Grant host permission to open the dashboard";
+    } else if (hasValidAdmin && !dashboardAllowed) {
+      reason = "Enable a pen or enable the dashboard in this profile";
     }
     disableDashboardButton(reason);
   }
@@ -284,6 +298,15 @@ export function createPopupController(doc, api) {
       await storageSet({ [STORAGE_KEYS.allowOSProxyOverride]: true });
       await load();
     });
+
+  const allowDashboardToggle = getOptionalById("allow-dashboard-toggle");
+  if (allowDashboardToggle) {
+    allowDashboardToggle.onchange = () =>
+      withDisabledControls(async () => {
+        await storageSet({ [STORAGE_KEYS.allowDashboard]: Boolean(allowDashboardToggle.checked) });
+        await load();
+      });
+  }
 
   const restoreBtn = getOptionalById("restore-os-proxy-btn");
   if (restoreBtn) {

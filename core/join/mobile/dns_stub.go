@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"strings"
@@ -91,6 +92,7 @@ type SplitDNSStub struct {
 	// Optional hooks for deterministic unit testing.
 	forwardPen      func(ctx context.Context, raw []byte, server netip.Addr) ([]byte, error)
 	forwardUpstream func(ctx context.Context, raw []byte, servers []netip.Addr) ([]byte, error)
+	injectInbound   func(pkt []byte) bool
 }
 
 func NewSplitDNSStub(zone string, protect func(fd int) error) *SplitDNSStub {
@@ -192,14 +194,22 @@ func (s *SplitDNSStub) UpdatePen(selfIP, penDNS netip.Addr, verifiedPeers map[ne
 	cp := make(map[netip.Addr]key.NodePublic, len(verifiedPeers))
 	for rawIP, pub := range verifiedPeers {
 		ip := rawIP.Unmap()
-		if !ip.Is4() || pub.IsZero() {
+		if !ip.Is4() || ip == SplitDNSStubIP || pub.IsZero() {
 			continue
 		}
 		cp[ip] = pub
 	}
+	uSelf := selfIP.Unmap()
+	if uSelf == SplitDNSStubIP {
+		uSelf = netip.Addr{}
+	}
+	uDNS := penDNS.Unmap()
+	if uDNS == SplitDNSStubIP {
+		uDNS = netip.Addr{}
+	}
 	s.mu.Lock()
-	s.selfIP = selfIP.Unmap()
-	s.penDNS = penDNS.Unmap()
+	s.selfIP = uSelf
+	s.penDNS = uDNS
 	s.peers = cp
 	s.routesConfirmed = routesConfirmed
 	s.mu.Unlock()
@@ -250,15 +260,90 @@ func hostInPenDNS(qname, zone, loginHost string) bool {
 	return name == zone || strings.HasSuffix(name, "."+zone)
 }
 
-// HandlePacket intercepts outbound IPv4 UDP DNS queries addressed to
-// SplitDNSStubIP:53 on t and injects the response asynchronously. Returns true
-// if the packet was consumed.
-func (s *SplitDNSStub) HandlePacket(p *packet.Parsed, t *tstun.Wrapper) bool {
-	if p == nil || p.IPVersion != 4 || p.IPProto != ipproto.UDP {
+func isIPv4DestinedTo(p *packet.Parsed, target netip.Addr) bool {
+	if p == nil || !target.Is4() {
 		return false
 	}
-	if p.Dst.Addr() != SplitDNSStubIP || p.Dst.Port() != 53 {
+	if p.IPVersion == 4 && p.Dst.Addr().Unmap() == target {
+		return true
+	}
+	buf := p.Buffer()
+	if len(buf) >= 20 && (buf[0]>>4) == 4 {
+		want := target.As4()
+		return buf[16] == want[0] && buf[17] == want[1] && buf[18] == want[2] && buf[19] == want[3]
+	}
+	return false
+}
+
+// HandlePacket unconditionally intercepts every outbound IPv4 packet addressed
+// to SplitDNSStubIP so no traffic to the local stub address can ever escape
+// into the WireGuard engine:
+//   - Non-fragmented IPv4 UDP:53 DNS queries are resolved asynchronously and
+//     answered via inbound TUN injection.
+//   - Non-fragmented IPv4 TCP SYN packets to :853 (opportunistic DoT, e.g.
+//     Android 9+ Private DNS) or :53 (DNS-over-TCP) receive a synthesized
+//     inbound TCP RST|ACK so the OS resolver immediately falls back to UDP:53
+//     without stalling.
+//   - All other traffic destined to SplitDNSStubIP (IPv4 fragments, DoQ
+//     UDP:853, non-SYN TCP, ICMP, other ports/protocols) is dropped silently.
+//
+// Returns true if the packet was consumed.
+func (s *SplitDNSStub) HandlePacket(p *packet.Parsed, t *tstun.Wrapper) bool {
+	if !isIPv4DestinedTo(p, SplitDNSStubIP) {
 		return false
+	}
+	buf := p.Buffer()
+	if len(buf) < 20 {
+		return true
+	}
+	totalLen := int(binary.BigEndian.Uint16(buf[2:4]))
+	ihl := int(buf[0]&0x0f) * 4
+	if ihl < 20 || totalLen < ihl || totalLen > len(buf) {
+		return true
+	}
+	// Drop all IPv4 fragments destined to SplitDNSStubIP (MF bit or non-zero offset).
+	if p.IPProto == ipproto.Fragment || (buf[6]&0x3f) != 0 || buf[7] != 0 {
+		return true
+	}
+
+	inject := s.injectInbound
+	if inject == nil && t != nil {
+		inject = func(pkt []byte) bool {
+			return t.InjectInboundCopy(pkt) == nil
+		}
+	}
+
+	// Reject TCP traffic to SplitDNSStubIP locally; synthesize an immediate
+	// RST|ACK for bare TCP SYN to :853 (DoT) or :53 (DNS-over-TCP) so OS
+	// resolvers fall back to UDP:53 without waiting on handshake timeouts.
+	if p.IPProto == ipproto.TCP {
+		tcpSeg := buf[ihl:totalLen]
+		if len(tcpSeg) >= 20 {
+			tcpHdrLen := int(tcpSeg[12]>>4) * 4
+			if tcpHdrLen >= 20 && tcpHdrLen <= len(tcpSeg) {
+				srcIP := p.Src.Addr().Unmap()
+				dstIP := p.Dst.Addr().Unmap()
+				srcPort := binary.BigEndian.Uint16(tcpSeg[0:2])
+				dstPort := binary.BigEndian.Uint16(tcpSeg[2:4])
+				seq := binary.BigEndian.Uint32(tcpSeg[4:8])
+				ack := binary.BigEndian.Uint32(tcpSeg[8:12])
+				flags := packet.TCPFlag(tcpSeg[13])
+				var payloadLen uint32
+				if n := len(tcpSeg) - tcpHdrLen; n > 0 && n <= math.MaxUint16 {
+					payloadLen = uint32(n)
+				}
+				isBareSyn := flags&packet.TCPSyn != 0 && flags&(packet.TCPAck|packet.TCPRst) == 0
+				if isBareSyn && (dstPort == 853 || dstPort == 53) && srcIP.Is4() && dstIP == SplitDNSStubIP && srcPort != 0 {
+					sendInboundRST(inject, srcIP, srcPort, dstIP, dstPort, seq, ack, flags, payloadLen)
+				}
+			}
+		}
+		return true
+	}
+
+	// Drop all non-UDP:53 traffic (DoQ UDP:853, other UDP ports, ICMP, etc.).
+	if p.IPProto != ipproto.UDP || p.Dst.Port() != 53 {
+		return true
 	}
 	payload := p.Payload()
 	if len(payload) == 0 || len(payload) > maxDNSWireBytes {
@@ -303,7 +388,9 @@ func (s *SplitDNSStub) HandlePacket(p *packet.Parsed, t *tstun.Wrapper) bool {
 			SrcPort: dst.Port(),
 			DstPort: src.Port(),
 		}
-		t.InjectInboundCopy(packet.Generate(hdr, respWire))
+		if inject != nil {
+			_ = inject(packet.Generate(hdr, respWire))
+		}
 	}()
 	return true
 }

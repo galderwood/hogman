@@ -1169,7 +1169,7 @@ func TestWrapWithPenLockOnDemandSyncAdmitsNewMemberAndSkipsRevoked(t *testing.T)
 	h := wrapWithPenLockAndLookup(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "admitted")
-	}), false, syncVerifier, nil, nowFn)
+	}), false, syncVerifier, nil, nowFn, nil, "")
 
 	// 1. Revoked caller MUST NOT trigger OnDemandSync (terminal denial).
 	reqRev := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(WithPinnedPeerNodeKey(context.Background(), fx.revokedPub))

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"strconv"
@@ -152,42 +153,105 @@ func parseProcNetAddrPort(field string, isV6 bool) (netip.Addr, uint16, bool) {
 	return netip.AddrFrom16(b).Unmap(), uint16(p64), true
 }
 
-// matchLsofEstablishedPeer parses `lsof -F pun` output and returns true iff
-// exactly one distinct process owned by wantUID holds an ESTABLISHED TCP socket
-// matching the exact client-side directed 4-tuple `<peerHP>-><serverHP>`
-// (failing closed on 0 matches, cross-UID matches, or ambiguous multi-PID matches).
-func matchLsofEstablishedPeer(out []byte, wantUID int, peerHP, serverHP string) bool {
-	wantUIDStr := strconv.Itoa(wantUID)
-	wantTuple := peerHP + "->" + serverHP
-	curPID := ""
-	curUID := ""
-	matchedPID := ""
-	sc := bufio.NewScanner(strings.NewReader(string(out)))
-	for sc.Scan() {
-		line := sc.Text()
-		if len(line) < 2 {
-			continue
-		}
-		switch line[0] {
-		case 'p':
-			curPID = line[1:]
-			curUID = ""
-		case 'u':
-			curUID = line[1:]
-		case 'n':
-			if line[1:] != wantTuple {
-				continue
-			}
-			if curUID != wantUIDStr || curPID == "" {
-				return false
-			}
-			if matchedPID != "" && matchedPID != curPID {
-				return false
-			}
-			matchedPID = curPID
-		}
+// macOS net.inet.tcp.pcblist64 binary layout constants (#pragma pack(4),
+// ABI-identical on darwin/arm64 and darwin/amd64 from XNU <netinet/in_pcb.h>,
+// <netinet/tcp_var.h>, <netinet/tcp_fsm.h>, and <sys/socketvar.h>).
+const (
+	darwinXInpGenMinLen  = 24
+	darwinXTcpCB64MinLen = 472
+	darwinOffInpFPort    = 20
+	darwinOffInpLPort    = 22
+	darwinOffInpVFlag    = 96
+	darwinOffInpFAddr6   = 100
+	darwinOffInpFAddr4   = 112
+	darwinOffInpLAddr6   = 116
+	darwinOffInpLAddr4   = 128
+	darwinOffXsoSo       = 152
+	darwinOffSoUID       = 252
+	darwinOffTState      = 292
+
+	darwinInpIPv4       = 0x1
+	darwinInpIPv6       = 0x2
+	darwinTCPSEstab     = 4
+)
+
+// parseDarwinTCPPCBList64 parses the raw output of sysctl net.inet.tcp.pcblist64
+// and returns the owning kernel socket UID (so_uid) for the ESTABLISHED TCP
+// socket matching the exact client-side directed 4-tuple
+// (local == peerIP:peerPort, foreign == serverIP:serverPort).
+// Placed in OS-independent code so binary parsing unit tests run on all OSes.
+func parseDarwinTCPPCBList64(buf []byte, peerIP netip.Addr, peerPort uint16, serverIP netip.Addr, serverPort uint16) (uint32, bool) {
+	if len(buf) < darwinXInpGenMinLen {
+		return 0, false
 	}
-	return matchedPID != ""
+	headLen := binary.LittleEndian.Uint32(buf[0:4])
+	if headLen < darwinXInpGenMinLen || uint64(headLen) > uint64(len(buf)) {
+		return 0, false
+	}
+
+	var (
+		matchedUID   uint32
+		matchedSoPtr uint64
+		matched      bool
+	)
+	off := uint64(headLen)
+	total := uint64(len(buf))
+	for off+darwinXInpGenMinLen <= total {
+		xlen := uint64(binary.LittleEndian.Uint32(buf[off : off+4]))
+		if xlen <= darwinXInpGenMinLen {
+			// Trailing struct xinpgen terminator.
+			break
+		}
+		if xlen > total-off {
+			return 0, false
+		}
+		if xlen >= darwinXTcpCB64MinLen {
+			rec := buf[off : off+xlen]
+			state := binary.LittleEndian.Uint32(rec[darwinOffTState : darwinOffTState+4])
+			if state == darwinTCPSEstab {
+				// inp_lport and inp_fport are stored in network byte order (big-endian).
+				fport := binary.BigEndian.Uint16(rec[darwinOffInpFPort : darwinOffInpFPort+2])
+				lport := binary.BigEndian.Uint16(rec[darwinOffInpLPort : darwinOffInpLPort+2])
+				if lport == peerPort && fport == serverPort {
+					vflag := rec[darwinOffInpVFlag]
+					var locIP, remIP netip.Addr
+					switch {
+					case vflag&darwinInpIPv4 != 0:
+						var l4, f4 [4]byte
+						copy(l4[:], rec[darwinOffInpLAddr4:darwinOffInpLAddr4+4])
+						copy(f4[:], rec[darwinOffInpFAddr4:darwinOffInpFAddr4+4])
+						locIP = netip.AddrFrom4(l4)
+						remIP = netip.AddrFrom4(f4)
+					case vflag&darwinInpIPv6 != 0:
+						var l16, f16 [16]byte
+						copy(l16[:], rec[darwinOffInpLAddr6:darwinOffInpLAddr6+16])
+						copy(f16[:], rec[darwinOffInpFAddr6:darwinOffInpFAddr6+16])
+						locIP = netip.AddrFrom16(l16).Unmap()
+						remIP = netip.AddrFrom16(f16).Unmap()
+					}
+					if locIP.IsValid() && remIP.IsValid() && locIP == peerIP && remIP == serverIP {
+						uid := binary.LittleEndian.Uint32(rec[darwinOffSoUID : darwinOffSoUID+4])
+						soPtr := binary.LittleEndian.Uint64(rec[darwinOffXsoSo : darwinOffXsoSo+8])
+						if matched {
+							if uid == matchedUID && soPtr != 0 && soPtr == matchedSoPtr {
+								off += xlen
+								continue
+							}
+							return 0, false
+						}
+						matched = true
+						matchedUID = uid
+						matchedSoPtr = soPtr
+					}
+				}
+			}
+		}
+		off += xlen
+	}
+	if !matched {
+		return 0, false
+	}
+	return matchedUID, true
 }
 
 const (
@@ -259,12 +323,13 @@ func parseInetDiagReply(buf []byte, family uint8, wantSeq uint32, peerIP netip.A
 	if len(buf) < linuxNLMsgHdrLen {
 		return 0, false, 0, errors.New("short netlink reply")
 	}
-	msgLen := int(binary.NativeEndian.Uint32(buf[0:4]))
+	rawLen := binary.NativeEndian.Uint32(buf[0:4])
 	msgType := binary.NativeEndian.Uint16(buf[4:6])
 	msgSeq := binary.NativeEndian.Uint32(buf[8:12])
-	if msgLen < linuxNLMsgHdrLen || msgLen > len(buf) {
-		return 0, false, 0, fmt.Errorf("invalid netlink message length %d (buf=%d)", msgLen, len(buf))
+	if rawLen < linuxNLMsgHdrLen || uint64(rawLen) > uint64(len(buf)) {
+		return 0, false, 0, fmt.Errorf("invalid netlink message length %d (buf=%d)", rawLen, len(buf))
 	}
+	msgLen := int(rawLen)
 	if msgSeq != wantSeq {
 		return 0, false, 0, fmt.Errorf("unexpected netlink sequence %d (want %d)", msgSeq, wantSeq)
 	}
@@ -273,9 +338,19 @@ func parseInetDiagReply(buf []byte, family uint8, wantSeq uint32, peerIP netip.A
 		if len(payload) < 4 {
 			return 0, false, 0, errors.New("short NLMSG_ERROR payload")
 		}
-		code := int(int32(binary.NativeEndian.Uint32(payload[0:4])))
-		if code < 0 {
-			code = -code
+		rawCode := binary.NativeEndian.Uint32(payload[0:4])
+		var code int
+		switch {
+		case rawCode == 0:
+			code = 0
+		case rawCode > math.MaxInt32:
+			mag := ^rawCode + 1
+			if mag > math.MaxInt32 {
+				return 0, false, 0, errors.New("invalid netlink error code")
+			}
+			code = int(mag)
+		default:
+			code = int(rawCode)
 		}
 		return 0, false, code, nil
 	}

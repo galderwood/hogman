@@ -5,7 +5,6 @@ package fsutil
 import (
 	"errors"
 	"fmt"
-	"os"
 	"runtime"
 	"unsafe"
 
@@ -27,14 +26,48 @@ func currentUserAndSystemSIDs() (*windows.SID, *windows.SID, error) {
 	return tu.User.Sid, sysSID, nil
 }
 
+func openNoReparseHandle(path string, access uint32) (windows.Handle, bool, error) {
+	pathPtr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, false, fmt.Errorf("fsutil: invalid path %s: %w", path, err)
+	}
+	h, err := windows.CreateFile(
+		pathPtr,
+		access,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return 0, false, err
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		_ = windows.CloseHandle(h)
+		return 0, false, fmt.Errorf("fsutil: inspect handle for %s: %w", path, err)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(h)
+		return 0, false, fmt.Errorf("fsutil: refusing symlink or reparse point %s", path)
+	}
+	isDir := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
+	return h, isDir, nil
+}
+
 // RestrictOwnerOnly sets a protected Windows DACL on path granting GENERIC_ALL
 // strictly to the current user's SID and LocalSystem, stripping all inherited
 // and non-owner principals (Users, Everyone, Authenticated Users, etc.).
+// Opens path with FILE_FLAG_OPEN_REPARSE_POINT and applies SetSecurityInfo by
+// handle to prevent symlink/reparse TOCTOU attacks.
 func RestrictOwnerOnly(path string) error {
-	fi, err := os.Stat(path)
+	h, isDir, err := openNoReparseHandle(path, windows.WRITE_DAC)
 	if err != nil {
 		return err
 	}
+	defer windows.CloseHandle(h)
+
 	userSID, sysSID, err := currentUserAndSystemSIDs()
 	if err != nil {
 		return err
@@ -46,7 +79,7 @@ func RestrictOwnerOnly(path string) error {
 	defer pinner.Unpin()
 
 	inheritance := uint32(windows.NO_INHERITANCE)
-	if fi.IsDir() {
+	if isDir {
 		inheritance = windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT
 	}
 
@@ -80,7 +113,7 @@ func RestrictOwnerOnly(path string) error {
 		return fmt.Errorf("fsutil: build owner-only DACL for %s: %w", path, err)
 	}
 	secInfo := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
-	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, secInfo, nil, nil, dacl, nil); err != nil {
+	if err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, secInfo, nil, nil, dacl, nil); err != nil {
 		return fmt.Errorf("fsutil: apply owner-only DACL to %s: %w", path, err)
 	}
 	return nil
@@ -106,12 +139,29 @@ func verifyOwnerOnlyACL(path string, requireProtected bool) error {
 	if err != nil {
 		return err
 	}
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	h, _, err := openNoReparseHandle(path, windows.READ_CONTROL)
 	if err != nil {
-		return fmt.Errorf("fsutil: read DACL for %s: %w", path, err)
+		return fmt.Errorf("fsutil: open %s for ACL verification: %w", path, err)
+	}
+	defer windows.CloseHandle(h)
+
+	sd, err := windows.GetSecurityInfo(
+		h,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
+	if err != nil {
+		return fmt.Errorf("fsutil: read security descriptor for %s: %w", path, err)
 	}
 	if sd == nil {
 		return fmt.Errorf("fsutil: %s has no security descriptor", path)
+	}
+	ownerSID, _, err := sd.Owner()
+	if err != nil || ownerSID == nil {
+		return fmt.Errorf("fsutil: read owner SID for %s: %w", path, err)
+	}
+	if !ownerSID.Equals(userSID) && !ownerSID.Equals(sysSID) {
+		return fmt.Errorf("fsutil: %s is owned by unauthorized principal %s", path, ownerSID.String())
 	}
 	ctrl, _, err := sd.Control()
 	if err != nil {

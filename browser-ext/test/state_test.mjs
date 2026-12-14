@@ -18,11 +18,14 @@ test("shared constants and initial state defaults", () => {
     "*://pens.hogman.network/*",
   ]);
   assert.equal(STORAGE_KEYS.enabledZones, "enabledZones");
+  assert.equal(STORAGE_KEYS.allowDashboard, "allowDashboard");
 
   const chrome = createInitialState("chrome");
   assert.equal(chrome.browser, "chrome");
   assert.equal(chrome.incognitoAllowed, true);
   assert.equal(chrome.proxyError, "");
+  assert.equal(chrome.allowDashboard, false);
+  assert.equal(chrome.dashboardAllowed, false);
   assert.equal(chrome.adminHost, "");
   assert.equal(chrome.adminPort, 0);
   assert.deepEqual(chrome.entries, []);

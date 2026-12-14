@@ -1690,6 +1690,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 	var addedRevHashes [][penlock.HashSize]byte
 	res := &SyncResult{}
 	sawFreshVerified := false
+	verifiedServerArtifacts := 0
 
 	// Track server-present canonical items to compute the B2 DR anti-entropy diff (M-1).
 	type devVersion struct {
@@ -1715,6 +1716,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		serverRevHashes[sum] = true
 		// H-1 / M-6: Skip exact already-persisted entries before Ed25519/active-key checks.
 		if _, exists := persistedHashes[sum]; exists {
+			verifiedServerArtifacts++
 			continue
 		}
 		appliedRev, verdict, err := verify.ApplyRevocationEntry(snap, nextRev, raw, nowUnix)
@@ -1722,6 +1724,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 			res.RejectedArtifacts++
 			continue
 		}
+		verifiedServerArtifacts++
 		nextRev = appliedRev
 		if !verdict.Duplicate {
 			nextState.RevocationEntries = append(nextState.RevocationEntries, base64.StdEncoding.EncodeToString(raw))
@@ -1755,6 +1758,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		if existingB64, exists := nextState.MemberDelegations[keyHex]; exists {
 			if existingB64 == canonB64 {
 				nextWatermark = verify.AdvanceOwnerWatermark(nextWatermark, del.IssuedAt, nowUnix, true)
+				verifiedServerArtifacts++
 				continue
 			}
 			if existingRaw, decErr := base64.StdEncoding.DecodeString(existingB64); decErr == nil {
@@ -1769,6 +1773,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		nextState.MemberDelegations[keyHex] = canonB64
 		nextWatermark = verify.AdvanceOwnerWatermark(nextWatermark, del.IssuedAt, nowUnix, true)
 		res.UpdatedDelegations++
+		verifiedServerArtifacts++
 		sawFreshVerified = true
 	}
 
@@ -1800,6 +1805,9 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		if existingB64, exists := nextState.DeviceAttestations[storeKey]; exists {
 			if existingB64 == canonB64 {
 				nextWatermark = verify.AdvanceOwnerWatermark(nextWatermark, vd.Attestation.IssuedAt, nowUnix, !vd.IsDelegated)
+				if !vd.IsDelegated {
+					verifiedServerArtifacts++
+				}
 				continue
 			}
 			if existingRaw, decErr := base64.StdEncoding.DecodeString(existingB64); decErr == nil {
@@ -1816,6 +1824,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		nextWatermark = verify.AdvanceOwnerWatermark(nextWatermark, vd.Attestation.IssuedAt, nowUnix, !vd.IsDelegated)
 		res.UpdatedDeviceAttestations++
 		if !vd.IsDelegated {
+			verifiedServerArtifacts++
 			sawFreshVerified = true
 		}
 	}
@@ -1855,6 +1864,9 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 			if existingB64 == canonB64 {
 				nextWatermark = verify.AdvanceOwnerWatermark(nextWatermark, vs.Attestation.IssuedAt, nowUnix, !vs.IsDelegated)
 				touchedFQDNs[vs.Attestation.FQDN] = true
+				if !vs.IsDelegated {
+					verifiedServerArtifacts++
+				}
 				continue
 			}
 			if existingRaw, decErr := base64.StdEncoding.DecodeString(existingB64); decErr == nil {
@@ -1893,6 +1905,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		nextWatermark = verify.AdvanceOwnerWatermark(nextWatermark, vs.Attestation.IssuedAt, nowUnix, !vs.IsDelegated)
 		res.UpdatedSiteAttestations++
 		if !vs.IsDelegated {
+			verifiedServerArtifacts++
 			sawFreshVerified = true
 		}
 	}
@@ -1913,7 +1926,11 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 	if nextWatermark > nextState.OwnerWatermarkUnix {
 		nextState.OwnerWatermarkUnix = nextWatermark
 	}
-	if sawFreshVerified || nextState.LastSyncedUnix == 0 {
+	// Advance LastSyncedUnix when control returns at least one verified
+	// Owner-signed artifact (fresh or unchanged), so healthy quiet pens do not
+	// raise false 24h stale warnings while wiped/forged/delegated-only
+	// responses still trigger StaleWarning (M4).
+	if sawFreshVerified || verifiedServerArtifacts > 0 || nextState.LastSyncedUnix == 0 {
 		if nowUnix > nextState.LastSyncedUnix {
 			nextState.LastSyncedUnix = nowUnix
 		}

@@ -84,6 +84,7 @@
     connectReqSeq: 0,
     connectGenInFlight: false,
     // Inline Add a device state (Devices view)
+    addDeviceToken: "",
     addDeviceLink: "",
     addDeviceShort: "",
     addDeviceCLI: "",
@@ -200,10 +201,12 @@
     addDeviceLoading: document.getElementById("add-device-loading"),
     addDeviceError: document.getElementById("add-device-error"),
     addDeviceResult: document.getElementById("add-device-result"),
+    addDeviceLinkBox: document.getElementById("add-device-link-box"),
     addDeviceLinkValue: document.getElementById("add-device-link-value"),
     addDeviceLinkCopy: document.getElementById("add-device-link-copy"),
     addDeviceExpiry: document.getElementById("add-device-expiry"),
     addDeviceShortBox: document.getElementById("add-device-short-box"),
+    addDeviceShortLabel: document.getElementById("add-device-short-label"),
     addDeviceShortValue: document.getElementById("add-device-short-value"),
     addDeviceShortCopy: document.getElementById("add-device-short-copy"),
     addDeviceCliBox: document.getElementById("add-device-cli-box"),
@@ -840,16 +843,23 @@
     const isOwner = Boolean(me.is_owner || role === "owner");
     const isAdmin = Boolean(me.is_admin || isOwner || role === "admin");
     const canSignPenLock = Boolean(me.can_sign_penlock);
+    const canApproveOwnDevices = Boolean(me.can_approve_own_devices || canSignPenLock);
     const owners = typeof me.owners === "number" ? me.owners : 0;
     const billing = me.billing && typeof me.billing === "object" ? me.billing : null;
     const penDelete = me.pen_delete && typeof me.pen_delete === "object" ? me.pen_delete : null;
-    return { handle, role, isOwner, isAdmin, canSignPenLock, owners, billing, penDelete };
+    return { handle, role, isOwner, isAdmin, canSignPenLock, canApproveOwnDevices, owners, billing, penDelete };
   }
 
   function canPerformPenLockSigning() {
     const pen = getPenInfo();
     const me = getMeInfo();
     return Boolean(pen.penLockEnabled && me.canSignPenLock);
+  }
+
+  function canApproveOwnPenLockDevices() {
+    const pen = getPenInfo();
+    const me = getMeInfo();
+    return Boolean(pen.penLockEnabled && (me.canSignPenLock || me.canApproveOwnDevices));
   }
 
   function normalizePendingApproval(raw) {
@@ -870,11 +880,13 @@
       ? raw.console_site_sas_words.join(" · ")
       : String(raw.console_site_sas_words || "");
     const isServer = kind === "server" || Boolean(consoleShortName || consoleFQDN);
+    const canApprove = typeof raw.can_approve === "boolean" ? raw.can_approve : canPerformPenLockSigning();
     return {
       raw,
       key: nodePubKeyHex || (deviceName + ":" + handle),
       nodePubKeyHex,
       deviceID,
+      canApprove,
       canReject: Boolean(raw.can_reject),
       memberUID: raw.member_uid || "",
       deviceName,
@@ -1092,12 +1104,14 @@
 
   function clearAddDeviceState() {
     state.addDeviceReqSeq++;
+    state.addDeviceToken = "";
     state.addDeviceLink = "";
     state.addDeviceShort = "";
     state.addDeviceCLI = "";
     els.addDeviceLoading.hidden = true;
     els.addDeviceError.hidden = true;
     els.addDeviceResult.hidden = true;
+    if (els.addDeviceLinkBox) els.addDeviceLinkBox.hidden = false;
     els.addDeviceLinkValue.textContent = "";
     els.addDeviceShortValue.textContent = "";
     els.addDeviceShortBox.hidden = true;
@@ -1150,7 +1164,7 @@
   // --- Pending Approval Cards (used on Servers & Devices views) ---
 
   function buildPendingApprovalCard(item) {
-    const canSign = canPerformPenLockSigning();
+    const canApprove = Boolean(item.canApprove);
     const card = el("div", "row-card row-card-amber");
 
     const top = el("div", "row-main");
@@ -1201,9 +1215,13 @@
     card.appendChild(errRow);
 
     const controls = el("div", "approve-controls");
-    if (!canSign) {
+    if (!canApprove) {
       controls.appendChild(
-        el("span", "muted", "Use your main device with Pen Lock signing enabled to approve.")
+        el(
+          "span",
+          "muted",
+          "Approve this from your main device with Pen Lock signing enabled (or ask a pen owner)."
+        )
       );
     }
 
@@ -1253,7 +1271,7 @@
       let approveBtn = null;
       let rejectBtn = null;
 
-      if (canSign) {
+      if (canApprove) {
         approveBtn = el("button", "btn btn-primary", "Approve");
         approveBtn.type = "button";
         approveBtn.addEventListener("click", async () => {
@@ -1820,10 +1838,10 @@
   }
 
   function syncConnectControls() {
-    const canSign = canPerformPenLockSigning();
-    els.connectNonSignerNote.hidden = canSign;
-    els.connectCodeControls.hidden = !canSign;
-    els.connectGenCodeBtn.disabled = !canSign || state.connectGenInFlight;
+    const canConnect = canApproveOwnPenLockDevices();
+    els.connectNonSignerNote.hidden = canConnect;
+    els.connectCodeControls.hidden = !canConnect;
+    els.connectGenCodeBtn.disabled = !canConnect || state.connectGenInFlight;
   }
 
   function renderConnectOSContent() {
@@ -1926,12 +1944,14 @@
     if (!state.activeZone) return;
     const reqZone = state.activeZone;
     const reqSeq = ++state.addDeviceReqSeq;
+    state.addDeviceToken = "";
     state.addDeviceLink = "";
     state.addDeviceShort = "";
     state.addDeviceCLI = "";
     els.addDeviceLoading.hidden = false;
     els.addDeviceError.hidden = true;
     els.addDeviceResult.hidden = true;
+    if (els.addDeviceLinkBox) els.addDeviceLinkBox.hidden = true;
     els.addDeviceLinkValue.textContent = "";
     els.addDeviceShortValue.textContent = "";
     els.addDeviceShortBox.hidden = true;
@@ -1945,26 +1965,61 @@
       if (reqZone !== state.activeZone || reqSeq !== state.addDeviceReqSeq) {
         return;
       }
-      const safeLink = safeHttpsURL(res && res.join_link);
-      if (!safeLink) {
-        throw new Error("A valid join link was not returned.");
-      }
-      state.addDeviceLink = safeLink;
-      state.addDeviceShort = String((res && res.short_join) || "").trim();
-      state.addDeviceCLI = formatDeviceJoinCommand(state.addDeviceShort, state.addDeviceLink);
+      const token = String((res && res.token) || "").trim();
+      if (token) {
+        if (!SAFE_CONNECT_TOKEN_RE.test(token)) {
+          throw new Error("A valid join code was not returned.");
+        }
+        state.addDeviceToken = token;
+        state.addDeviceLink = "";
+        state.addDeviceShort = String((res && res.short_join) || token).trim();
+        state.addDeviceCLI = formatDeviceJoinCommand(token, "");
 
-      els.addDeviceLinkValue.textContent = state.addDeviceLink;
-      if (state.addDeviceShort) {
-        els.addDeviceShortValue.textContent = state.addDeviceShort;
-        els.addDeviceShortBox.hidden = false;
+        if (els.addDeviceLinkBox) els.addDeviceLinkBox.hidden = true;
+        els.addDeviceLinkValue.textContent = "";
+        if (els.addDeviceShortLabel) {
+          els.addDeviceShortLabel.textContent = "One-time join code";
+        }
+        if (state.addDeviceShort) {
+          els.addDeviceShortValue.textContent = state.addDeviceShort;
+          els.addDeviceShortBox.hidden = false;
+        } else {
+          els.addDeviceShortBox.hidden = true;
+        }
+        if (state.addDeviceCLI) {
+          els.addDeviceCliValue.textContent = state.addDeviceCLI;
+          els.addDeviceCliBox.hidden = false;
+        } else {
+          els.addDeviceCliBox.hidden = true;
+        }
+        els.addDeviceBtn.textContent = "Create a new join code";
       } else {
-        els.addDeviceShortBox.hidden = true;
-      }
-      if (state.addDeviceCLI) {
-        els.addDeviceCliValue.textContent = state.addDeviceCLI;
-        els.addDeviceCliBox.hidden = false;
-      } else {
-        els.addDeviceCliBox.hidden = true;
+        const safeLink = safeHttpsURL(res && res.join_link);
+        if (!safeLink) {
+          throw new Error("A valid join link was not returned.");
+        }
+        state.addDeviceLink = safeLink;
+        state.addDeviceShort = String((res && res.short_join) || "").trim();
+        state.addDeviceCLI = formatDeviceJoinCommand(state.addDeviceShort, state.addDeviceLink);
+
+        if (els.addDeviceLinkBox) els.addDeviceLinkBox.hidden = false;
+        els.addDeviceLinkValue.textContent = state.addDeviceLink;
+        if (els.addDeviceShortLabel) {
+          els.addDeviceShortLabel.textContent = "Short join link";
+        }
+        if (state.addDeviceShort) {
+          els.addDeviceShortValue.textContent = state.addDeviceShort;
+          els.addDeviceShortBox.hidden = false;
+        } else {
+          els.addDeviceShortBox.hidden = true;
+        }
+        if (state.addDeviceCLI) {
+          els.addDeviceCliValue.textContent = state.addDeviceCLI;
+          els.addDeviceCliBox.hidden = false;
+        } else {
+          els.addDeviceCliBox.hidden = true;
+        }
+        els.addDeviceBtn.textContent = "Create a new join link";
       }
 
       let expSec = Number(res && res.expires_at);
@@ -1981,9 +2036,13 @@
       }
 
       const pen = getPenInfo();
+      const me = getMeInfo();
+      const canApproveHere = canPerformPenLockSigning() || Boolean(pen.penLockEnabled && me.canApproveOwnDevices);
+      els.addDevicePenLockNote.textContent = canApproveHere
+        ? "Once it connects, approve it from Waiting for your approval above on this device."
+        : "Once it connects, approve it from your main device (or ask a pen owner).";
       els.addDevicePenLockNote.hidden = !pen.penLockEnabled;
       els.addDeviceResult.hidden = false;
-      els.addDeviceBtn.textContent = "Create a new join link";
       schedulePoll();
     } catch (err) {
       if (reqZone !== state.activeZone || reqSeq !== state.addDeviceReqSeq) {
@@ -3092,7 +3151,7 @@
 
     const waitingForEnrollment =
       (state.activeView === "servers" && Boolean(state.connectCode)) ||
-      (state.activeView === "devices" && Boolean(state.addDeviceLink));
+      (state.activeView === "devices" && Boolean(state.addDeviceLink || state.addDeviceToken || state.addDeviceCLI));
     const interval = waitingForEnrollment ? CONNECT_POLL_MS : HOME_POLL_MS;
     state.pollTimer = setInterval(async () => {
       if (shouldPausePoll()) return;
@@ -3391,7 +3450,7 @@
     } finally {
       if (reqSeq === state.connectReqSeq) {
         state.connectGenInFlight = false;
-        els.connectGenCodeBtn.disabled = !canPerformPenLockSigning();
+        els.connectGenCodeBtn.disabled = !canApproveOwnPenLockDevices();
       }
     }
   });

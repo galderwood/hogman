@@ -75,16 +75,17 @@ type DashboardPenDeleteDTO struct {
 }
 
 type DashboardMeDTO struct {
-	Handle         string                 `json:"handle"`
-	MemberUID      string                 `json:"member_uid"`
-	Role           string                 `json:"role"`
-	IsAdmin        bool                   `json:"is_admin"`
-	IsOwner        bool                   `json:"is_owner"`
-	CanSignPenLock bool                   `json:"can_sign_penlock"`
-	BillingState   string                 `json:"billing_state"`
-	Owners         int                    `json:"owners,omitempty"`
-	Billing        *DashboardBillingDTO   `json:"billing,omitempty"`
-	PenDelete      *DashboardPenDeleteDTO `json:"pen_delete,omitempty"`
+	Handle               string                 `json:"handle"`
+	MemberUID            string                 `json:"member_uid"`
+	Role                 string                 `json:"role"`
+	IsAdmin              bool                   `json:"is_admin"`
+	IsOwner              bool                   `json:"is_owner"`
+	CanSignPenLock       bool                   `json:"can_sign_penlock"`
+	CanApproveOwnDevices bool                   `json:"can_approve_own_devices,omitempty"`
+	BillingState         string                 `json:"billing_state"`
+	Owners               int                    `json:"owners,omitempty"`
+	Billing              *DashboardBillingDTO   `json:"billing,omitempty"`
+	PenDelete            *DashboardPenDeleteDTO `json:"pen_delete,omitempty"`
 }
 
 type DashboardPendingApprovalDTO struct {
@@ -96,6 +97,7 @@ type DashboardPendingApprovalDTO struct {
 	Handle              string `json:"handle"`
 	MemberUID           string `json:"member_uid"`
 	KnownMember         bool   `json:"known_member"`
+	CanApprove          bool   `json:"can_approve"`
 	CanReject           bool   `json:"can_reject"`
 	SASCode             string `json:"sas_code"`
 	SASWords            string `json:"sas_words"`
@@ -254,7 +256,8 @@ type DashboardRemoveDeviceResp struct {
 
 type DashboardAddDeviceResp struct {
 	OK         bool   `json:"ok"`
-	JoinLink   string `json:"join_link"`
+	Token      string `json:"token,omitempty"`
+	JoinLink   string `json:"join_link,omitempty"`
 	ShortJoin  string `json:"short_join,omitempty"`
 	Code       string `json:"code,omitempty"`
 	ValidUntil string `json:"valid_until,omitempty"`
@@ -953,13 +956,26 @@ func (a *Agent) executeDashboardOverview(
 		}
 	}
 
-	// Determine local Owner signing authority strictly from local TKA active key.
+	// Determine local Owner signing authority strictly from local TKA active key,
+	// and delegated Member self-approval capability strictly from verified local
+	// member_priv.key + member_sigcred.bin + MemberDelegation.
 	localIsOwner := false
 	if _, edPriv, keyID, kerr := a.localOwnerKey(); kerr == nil {
 		clear(edPriv)
 		if hasSnap {
 			if _, active := snap.ActiveKeyIDs[keyID]; active && !snap.PermanentlyRemovedKeyIDs[keyID] {
 				localIsOwner = true
+			}
+		}
+	}
+	localCanApproveMember := false
+	var localMemberDel *penlock.MemberDelegation
+	if hasSnap && !localIsOwner {
+		if isOwnerApprover, signerPriv, _, del, _, derr := a.resolveLocalDeviceApprover(pin, snap, rev, nowUnix); derr == nil {
+			clear(signerPriv)
+			if !isOwnerApprover && del != nil {
+				localCanApproveMember = true
+				localMemberDel = del
 			}
 		}
 	}
@@ -1164,16 +1180,17 @@ func (a *Agent) executeDashboardOverview(
 		}
 	}
 	meDTO := DashboardMeDTO{
-		Handle:         meHandle,
-		MemberUID:      meUID,
-		Role:           meRole,
-		IsAdmin:        isAdmin,
-		IsOwner:        isOwner,
-		CanSignPenLock: localIsOwner,
-		BillingState:   billingState,
-		Owners:         ownersCount,
-		Billing:        billingDTO,
-		PenDelete:      penDeleteDTO,
+		Handle:               meHandle,
+		MemberUID:            meUID,
+		Role:                 meRole,
+		IsAdmin:              isAdmin,
+		IsOwner:              isOwner,
+		CanSignPenLock:       localIsOwner,
+		CanApproveOwnDevices: localIsOwner || localCanApproveMember,
+		BillingState:         billingState,
+		Owners:               ownersCount,
+		Billing:              billingDTO,
+		PenDelete:            penDeleteDTO,
 	}
 
 	// Build verified local maps from PinState + AuthoritySnapshot + RevocationState.
@@ -1504,12 +1521,25 @@ func (a *Agent) executeDashboardOverview(
 			})
 		}
 
+		canPairConsoleFQDN := func(fqdn string) bool {
+			if localIsOwner {
+				return true
+			}
+			if localCanApproveMember && localMemberDel != nil {
+				return penlock.ValidateSiteFQDNForDelegation(fqdn, a.Cfg.Zone, localMemberDel.Handle) == nil
+			}
+			return false
+		}
+
 		type pendingBuilt struct {
 			cand *pendingCand
 			dto  DashboardPendingApprovalDTO
 		}
 		built := make([]pendingBuilt, 0, len(cands))
 		for _, c := range cands {
+			if !isAdmin && !pendingDeviceBelongsToCaller(c.adminDevID, c.handle, c.memberUID, myDevIDs, meHandle, meUID) {
+				continue
+			}
 			knownMember, cerr := crossCheckMemberIdentityAgainstLocalPin(pin, c.memberUID, c.handle)
 			if cerr != nil {
 				penDTO.Warnings = append(penDTO.Warnings, fmt.Sprintf("Blocked pending device %s due to identity conflict: %v", c.pubHex[:12], cerr))
@@ -1520,6 +1550,15 @@ func (a *Agent) executeDashboardOverview(
 				continue
 			}
 			_, alreadyApprovedL2 := verifiedDevicesByPubHex[c.pubHex]
+			canApprove := false
+			if localIsOwner {
+				canApprove = true
+			} else if localCanApproveMember && localMemberDel != nil &&
+				c.memberUID == localMemberDel.MemberID &&
+				c.handle == strings.ToLower(strings.TrimSpace(localMemberDel.Handle)) &&
+				slices.Contains(localMemberDel.AllowedKinds, c.kind) {
+				canApprove = true
+			}
 			canReject := false
 			if c.adminDevID > 0 && !alreadyApprovedL2 && !renewOnly && (meResp.ThisDevice.ID <= 0 || c.adminDevID != meResp.ThisDevice.ID) {
 				if pendingDeviceBelongsToCaller(c.adminDevID, c.handle, c.memberUID, myDevIDs, meHandle, meUID) {
@@ -1548,25 +1587,31 @@ func (a *Agent) executeDashboardOverview(
 				Handle:        c.handle,
 				MemberUID:     c.memberUID,
 				KnownMember:   knownMember,
+				CanApprove:    canApprove,
 				CanReject:     canReject,
 				SASCode:       devSAS.Numeric,
 				SASWords:      devSAS.WordsString(),
 			}
 			// Pass 1: exact RemoveDeviceID -> adminDev.ID pairing for servers.
+			// Only attach console_fqdn when the local approver can attest that FQDN
+			// (top-level <12-char>.<zone> requires Owner; delegated members can only
+			// attest <app>.<handle>.<zone>).
 			if c.kind == penlock.KindServer && c.adminDevID > 0 {
 				for _, u := range unapprovedConsoles {
 					if u.paired || u.entry.RemoveDeviceID == nil || *u.entry.RemoveDeviceID != c.adminDevID {
 						continue
 					}
-					if siteSAS, err := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, c.raw32, u.fqdn); err == nil {
-						dto.ConsoleFQDN = u.fqdn
-						dto.ConsoleShortName = u.shortName
-						dto.ConsoleSiteSASCode = siteSAS.Numeric
-						dto.ConsoleSiteSASWords = siteSAS.WordsString()
-						u.paired = true
-						pendingConsoleFQDNs[u.fqdn] = true
-						break
+					u.paired = true
+					pendingConsoleFQDNs[u.fqdn] = true
+					if canPairConsoleFQDN(u.fqdn) {
+						if siteSAS, err := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, c.raw32, u.fqdn); err == nil {
+							dto.ConsoleFQDN = u.fqdn
+							dto.ConsoleShortName = u.shortName
+							dto.ConsoleSiteSASCode = siteSAS.Numeric
+							dto.ConsoleSiteSASWords = siteSAS.WordsString()
+						}
 					}
+					break
 				}
 			}
 			pendingPubHexSet[c.pubHex] = true
@@ -1611,13 +1656,15 @@ func (a *Agent) executeDashboardOverview(
 			}
 			idx := idxs[0]
 			u := uList[0]
-			if siteSAS, err := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, built[idx].cand.raw32, u.fqdn); err == nil {
-				built[idx].dto.ConsoleFQDN = u.fqdn
-				built[idx].dto.ConsoleShortName = u.shortName
-				built[idx].dto.ConsoleSiteSASCode = siteSAS.Numeric
-				built[idx].dto.ConsoleSiteSASWords = siteSAS.WordsString()
-				u.paired = true
-				pendingConsoleFQDNs[u.fqdn] = true
+			u.paired = true
+			pendingConsoleFQDNs[u.fqdn] = true
+			if canPairConsoleFQDN(u.fqdn) {
+				if siteSAS, err := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, built[idx].cand.raw32, u.fqdn); err == nil {
+					built[idx].dto.ConsoleFQDN = u.fqdn
+					built[idx].dto.ConsoleShortName = u.shortName
+					built[idx].dto.ConsoleSiteSASCode = siteSAS.Numeric
+					built[idx].dto.ConsoleSiteSASWords = siteSAS.WordsString()
+				}
 			}
 		}
 
@@ -3099,6 +3146,67 @@ func (a *Agent) executeDashboardAddDevice(
 	}
 	if hc == nil {
 		return nil, http.StatusInternalServerError, errors.New("mesh HTTP client unavailable")
+	}
+
+	if a.PenLockMgr != nil && a.PenLockMgr.IsLocked() {
+		pin, _, _, err := a.PenLockMgr.Snapshots()
+		if err != nil {
+			return nil, http.StatusConflict, fmt.Errorf("pen lock not active: %w", err)
+		}
+		if pin == nil || !pin.Enabled {
+			return nil, http.StatusConflict, errors.New("pen lock is not enabled on this pen")
+		}
+		gb, err := hex.DecodeString(strings.TrimSpace(pin.GenesisAUMHash))
+		if err != nil || len(gb) != penlock.HashSize {
+			return nil, http.StatusConflict, errors.New("pen lock pin is missing a valid genesis_aum_hash")
+		}
+		var genesis32 [penlock.HashSize]byte
+		copy(genesis32[:], gb)
+		if genesis32 == ([penlock.HashSize]byte{}) {
+			return nil, http.StatusConflict, errors.New("pen lock pin has zero genesis_aum_hash")
+		}
+
+		var apiResp struct {
+			Code      string `json:"code"`
+			ExpiresAt int64  `json:"expires_at"`
+		}
+		code, err := penapi.HomeAPICtx(
+			ctx, hc, a.Cfg.Zone, http.MethodPost,
+			"/devices",
+			map[string]string{"kind": penlock.KindPersonal},
+			&apiResp,
+		)
+		if err != nil {
+			st, msg := homeAPIErrorStatus(code, err)
+			return nil, st, errors.New(msg)
+		}
+		rawCode := strings.TrimSpace(apiResp.Code)
+		if rawCode == "" {
+			return nil, http.StatusBadGateway, errors.New("control server returned an incomplete device join code")
+		}
+		// Pin strictly to our locally verified pin.GenesisAUMHash (never trusting
+		// the control server) and emit a non-URL seed-less Pen Lock join token.
+		tokenStr, err := penlock.FormatJoinToken(penlock.JoinToken{
+			Pen:            a.tokenPenIdentifier(),
+			Code:           rawCode,
+			GenesisAUMHash: genesis32,
+		})
+		if err != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("format device join token: %w", err)
+		}
+		validUntil := ""
+		if apiResp.ExpiresAt > 0 {
+			validUntil = time.Unix(apiResp.ExpiresAt, 0).UTC().Format(time.RFC3339)
+		}
+		return &DashboardAddDeviceResp{
+			OK:         true,
+			Token:      tokenStr,
+			JoinLink:   "",
+			ShortJoin:  tokenStr,
+			Code:       penapi.SanitizeAPIErrorMsg(rawCode),
+			ValidUntil: validUntil,
+			ExpiresAt:  apiResp.ExpiresAt,
+		}, http.StatusOK, nil
 	}
 
 	var apiResp struct {

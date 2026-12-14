@@ -283,17 +283,16 @@
               <div id="add-device-error" class="callout callout-red" role="alert" hidden></div>
 
               <div id="add-device-result" class="inline-flow-stack" hidden>
-                <div class="secret-box">
+                <div class="secret-box" id="add-device-link-box">
                   <div class="secret-label">Single-use join link (phones, tablets, laptops)</div>
                   <div class="cmd-box">
                     <code id="add-device-link-value" class="code-wrap"></code>
                     <button type="button" class="btn btn-primary btn-sm" id="add-device-link-copy">Copy link</button>
                   </div>
-                  <p class="field-hint" id="add-device-expiry"></p>
                 </div>
 
                 <div class="secret-box" id="add-device-short-box" hidden>
-                  <div class="secret-label">Short join link</div>
+                  <div class="secret-label" id="add-device-short-label">Short join link</div>
                   <div class="cmd-box">
                     <code id="add-device-short-value" class="code-wrap"></code>
                     <button type="button" class="btn btn-secondary btn-sm" id="add-device-short-copy">Copy</button>
@@ -308,6 +307,8 @@
                   </div>
                   <p class="field-hint">Run this on another computer with Hogman installed.</p>
                 </div>
+
+                <p class="field-hint" id="add-device-expiry"></p>
 
                 <div id="add-device-penlock-note" class="callout callout-amber" hidden>
                   Once it connects, approve it from Waiting for your approval above on your main device.

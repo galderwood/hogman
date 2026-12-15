@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -99,7 +100,12 @@ func (f noDotfilesFS) resolveSafePath(name string) (string, error) {
 			if err != nil || target == "" {
 				return "", fs.ErrNotExist
 			}
-			if strings.HasPrefix(target, "/") || strings.ContainsRune(target, '\\') {
+			if strings.HasPrefix(target, "/") || strings.HasPrefix(target, "\\") || filepath.IsAbs(target) || filepath.VolumeName(target) != "" || (len(target) >= 2 && target[1] == ':') {
+				return "", fs.ErrNotExist
+			}
+			if os.PathSeparator == '\\' {
+				target = filepath.ToSlash(target)
+			} else if strings.ContainsRune(target, '\\') {
 				return "", fs.ErrNotExist
 			}
 			targetSegs := strings.Split(target, "/")

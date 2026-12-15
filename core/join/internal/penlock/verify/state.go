@@ -167,11 +167,13 @@ type SiteRevocation struct {
 
 // SubPenRevocationState records the monotonic revocation state for one sub-pen slug.
 type SubPenRevocationState struct {
-	RevokeAll          bool                   // true once any target with min_policy_seq == 0 is accepted (permanent delete)
-	MinPolicySeq       uint64                 // highest min_policy_seq barrier seen
-	MinPolicyHash      [penlock.HashSize]byte // content hash commitment at MinPolicySeq (when HasPolicyHash is true)
+	RevokeAll          bool                                       // true once any target with min_policy_seq == 0 is accepted (permanent delete)
+	MinPolicySeq       uint64                                     // highest min_policy_seq barrier seen
+	MinPolicyHash      [penlock.HashSize]byte                     // content hash commitment at MinPolicySeq (when HasPolicyHash is true)
 	HasPolicyHash      bool
-	PolicyHashConflict bool // true if conflicting MinPolicyHash values were observed at the same MinPolicySeq
+	PolicyHashConflict bool                                       // true if any seq has >=2 distinct observed hashes with at least one unacknowledged (MaxAckSeq[h] <= seq)
+	HashesBySeq        map[uint64]map[[penlock.HashSize]byte]struct{}
+	MaxAckSeq          map[[penlock.HashSize]byte]uint64
 }
 
 // BufferedRevEntry tracks an out-of-order or unlinked RevocationEntry waiting
@@ -230,7 +232,22 @@ func (s RevocationState) Clone() RevocationState {
 	maps.Copy(out.RevokedMemberPubKeys, s.RevokedMemberPubKeys)
 	maps.Copy(out.RevokedNodePubKeys, s.RevokedNodePubKeys)
 	maps.Copy(out.RevokedSites, s.RevokedSites)
-	maps.Copy(out.RevokedSubPens, s.RevokedSubPens)
+	for slug, st := range s.RevokedSubPens {
+		cp := st
+		if st.HashesBySeq != nil {
+			cp.HashesBySeq = make(map[uint64]map[[penlock.HashSize]byte]struct{}, len(st.HashesBySeq))
+			for seq, hashes := range st.HashesBySeq {
+				hCopy := make(map[[penlock.HashSize]byte]struct{}, len(hashes))
+				maps.Copy(hCopy, hashes)
+				cp.HashesBySeq[seq] = hCopy
+			}
+		}
+		if st.MaxAckSeq != nil {
+			cp.MaxAckSeq = make(map[[penlock.HashSize]byte]uint64, len(st.MaxAckSeq))
+			maps.Copy(cp.MaxAckSeq, st.MaxAckSeq)
+		}
+		out.RevokedSubPens[slug] = cp
+	}
 	for k, v := range s.Signers {
 		if v == nil {
 			continue
@@ -338,20 +355,17 @@ func (s RevocationState) IsSubPenDeleted(slug string) bool {
 }
 
 // IsSubPenPolicyRevoked reports whether (slug, policySeq, contentHash) is
-// rejected by RevokedSubPens (RevokeAll, sequence below MinPolicySeq, or
-// hash mismatch/conflict at exact MinPolicySeq).
+// rejected by RevokedSubPens (RevokeAll, unresolved PolicyHashConflict at any
+// seq, sequence below MinPolicySeq, or hash mismatch at exact MinPolicySeq).
 func (s RevocationState) IsSubPenPolicyRevoked(slug string, policySeq uint64, contentHash [penlock.HashSize]byte) bool {
 	r, ok := s.RevokedSubPens[slug]
 	if !ok {
 		return false
 	}
-	if r.RevokeAll || policySeq < r.MinPolicySeq {
+	if r.RevokeAll || r.PolicyHashConflict || policySeq < r.MinPolicySeq {
 		return true
 	}
 	if policySeq == r.MinPolicySeq && r.MinPolicySeq >= 1 {
-		if r.PolicyHashConflict {
-			return true
-		}
 		if r.HasPolicyHash && contentHash != r.MinPolicyHash {
 			return true
 		}

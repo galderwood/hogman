@@ -53,18 +53,52 @@ type SubPenPolicyView struct {
 	MinObservedSeq map[string]uint64
 }
 
-func (v *SubPenPolicyView) hasSlug(slug string) bool {
+// IsAuthenticSubPenPolicy reports whether raw decodes canonically as a
+// SubPenPolicy for slug under snap with a valid header, active non-removed
+// Owner key, and verified Ed25519 signature (ignoring expiry/revocation).
+func IsAuthenticSubPenPolicy(snap AuthoritySnapshot, slug string, raw []byte) bool {
+	canonical, err := snap.prepare()
+	if err != nil {
+		return false
+	}
+	return isAuthenticSubPenPolicy(snap, canonical, slug, raw)
+}
+
+func isAuthenticSubPenPolicy(snap AuthoritySnapshot, canonical map[[penlock.HashSize]byte]bool, slug string, raw []byte) bool {
+	p, err := penlock.DecodeSubPenPolicy(raw)
+	if err != nil || p.Slug != slug {
+		return false
+	}
+	if err := checkHeader(snap, canonical, p.PenZone, p.TKAStateID, p.TKAHead); err != nil {
+		return false
+	}
+	pub, err := snap.ActiveKey(toArray32(p.SignerKeyID))
+	if err != nil {
+		return false
+	}
+	return p.VerifySignature(pub) == nil
+}
+
+func (v *SubPenPolicyView) hasSlug(snap AuthoritySnapshot, canonical map[[penlock.HashSize]byte]bool, slug string) bool {
 	if v == nil {
 		return false
 	}
-	return len(v.PoliciesBySlug[slug]) > 0 || v.MinObservedSeq[slug] > 0
+	if v.MinObservedSeq[slug] > 0 {
+		return true
+	}
+	for _, raw := range v.PoliciesBySlug[slug] {
+		if isAuthenticSubPenPolicy(snap, canonical, slug, raw) {
+			return true
+		}
+	}
+	return false
 }
 
-func isKnownSubPen(slug string, rev RevocationState, view *SubPenPolicyView) bool {
+func isKnownSubPen(snap AuthoritySnapshot, canonical map[[penlock.HashSize]byte]bool, slug string, rev RevocationState, view *SubPenPolicyView) bool {
 	if rev.HasSubPenRevocation(slug) {
 		return true
 	}
-	return view.hasSlug(slug)
+	return view.hasSlug(snap, canonical, slug)
 }
 
 // ArtifactKind selects the schema type for AutoResignEligible.
@@ -330,10 +364,10 @@ func VerifySubPenPolicy(
 	if rev.IsSubPenDeleted(p.Slug) {
 		return penlock.SubPenPolicy{}, ErrSubPenDeleted
 	}
+	if r, ok := rev.RevokedSubPens[p.Slug]; ok && r.PolicyHashConflict {
+		return penlock.SubPenPolicy{}, ErrSubPenSeqConflict
+	}
 	if rev.IsSubPenPolicyRevoked(p.Slug, p.PolicySeq, p.ContentHash()) {
-		if r := rev.RevokedSubPens[p.Slug]; r.PolicyHashConflict && p.PolicySeq == r.MinPolicySeq {
-			return penlock.SubPenPolicy{}, ErrSubPenSeqConflict
-		}
 		return penlock.SubPenPolicy{}, ErrRevoked
 	}
 	if rev.HasActiveGap(snap) {
@@ -374,11 +408,16 @@ func ResolveSubPenPolicy(
 	if rev.IsSubPenDeleted(slug) {
 		return SubPenPolicyResolution{}, ErrSubPenDeleted
 	}
+	if r, ok := rev.RevokedSubPens[slug]; ok && r.PolicyHashConflict {
+		return SubPenPolicyResolution{}, ErrSubPenSeqConflict
+	}
 
 	var valid []penlock.SubPenPolicy
 	var highestValidSigSeq uint64
+	var hashesAtHighestSigSeq map[[penlock.HashSize]byte]struct{}
 	sawExpired := false
-	sawHashConflict := false
+	sawExpiredAtHighest := false
+	sawClockUnsynced := false
 	for _, raw := range candidates {
 		p, err := penlock.DecodeSubPenPolicy(raw)
 		if err != nil || p.Slug != slug {
@@ -394,30 +433,46 @@ func ResolveSubPenPolicy(
 		if err := p.VerifySignature(pub); err != nil {
 			continue
 		}
-		if rev.IsSubPenPolicyRevoked(slug, p.PolicySeq, p.ContentHash()) {
-			if r := rev.RevokedSubPens[slug]; r.PolicyHashConflict && p.PolicySeq == r.MinPolicySeq {
-				sawHashConflict = true
-			}
+		contentHash := p.ContentHash()
+		if rev.IsSubPenPolicyRevoked(slug, p.PolicySeq, contentHash) {
 			continue
 		}
 		if p.PolicySeq > highestValidSigSeq {
 			highestValidSigSeq = p.PolicySeq
+			hashesAtHighestSigSeq = map[[penlock.HashSize]byte]struct{}{contentHash: {}}
+			sawExpiredAtHighest = false
+		} else if p.PolicySeq == highestValidSigSeq {
+			if hashesAtHighestSigSeq == nil {
+				hashesAtHighestSigSeq = make(map[[penlock.HashSize]byte]struct{}, 2)
+			}
+			hashesAtHighestSigSeq[contentHash] = struct{}{}
 		}
 		if err := checkValidityWindow(p.IssuedAt, p.ExpiresAt, now); err != nil {
 			if errors.Is(err, ErrExpired) {
 				sawExpired = true
+				if p.PolicySeq == highestValidSigSeq {
+					sawExpiredAtHighest = true
+				}
+			} else if errors.Is(err, ErrClockUnsynced) {
+				sawClockUnsynced = true
 			}
 			continue
 		}
 		valid = append(valid, p)
 	}
 
+	// Conflicting content hashes at the highest non-revoked signature-valid
+	// PolicySeq ALWAYS fail closed even if one or all conflicting branches expired.
+	if len(hashesAtHighestSigSeq) > 1 {
+		return SubPenPolicyResolution{}, ErrSubPenSeqConflict
+	}
+
 	if len(valid) == 0 {
 		if sawExpired {
 			return SubPenPolicyResolution{}, ErrExpired
 		}
-		if sawHashConflict {
-			return SubPenPolicyResolution{}, ErrSubPenSeqConflict
+		if sawClockUnsynced {
+			return SubPenPolicyResolution{}, ErrClockUnsynced
 		}
 		return SubPenPolicyResolution{}, ErrSubPenNotFound
 	}
@@ -429,7 +484,10 @@ func ResolveSubPenPolicy(
 		}
 	}
 	if best.PolicySeq < highestValidSigSeq {
-		return SubPenPolicyResolution{}, ErrExpired
+		if sawExpiredAtHighest {
+			return SubPenPolicyResolution{}, ErrExpired
+		}
+		return SubPenPolicyResolution{}, ErrClockUnsynced
 	}
 	if best.PolicySeq < minObservedSeq {
 		return SubPenPolicyResolution{}, ErrSubPenSeqRollback
@@ -477,7 +535,7 @@ func VerifySubPenMemberAccess(
 	if rev.IsMemberPermanentlyRevoked(memberID) {
 		return res, ErrRevoked
 	}
-	if _, found := slices.BinarySearch(res.Policy.MemberIDs, memberID); !found {
+	if !res.Policy.HasMember(memberID) {
 		return res, ErrSubPenAccessDenied
 	}
 	return res, nil
@@ -491,7 +549,7 @@ func VerifySiteAttestation(
 	now int64,
 	ownerWatermark int64,
 ) (VerifiedSite, error) {
-	return verifySiteAttestation(snap, rev, raw, now, ownerWatermark, true, nil)
+	return verifySiteAttestation(snap, rev, raw, now, ownerWatermark, true, true, nil)
 }
 
 // VerifySiteAttestationWithSubPens verifies a SiteAttestation while enforcing
@@ -504,7 +562,7 @@ func VerifySiteAttestationWithSubPens(
 	ownerWatermark int64,
 	subPens *SubPenPolicyView,
 ) (VerifiedSite, error) {
-	return verifySiteAttestation(snap, rev, raw, now, ownerWatermark, true, subPens)
+	return verifySiteAttestation(snap, rev, raw, now, ownerWatermark, true, true, subPens)
 }
 
 // VerifySiteAttestationDeferNodeRevocation verifies a SiteAttestation using all
@@ -520,7 +578,7 @@ func VerifySiteAttestationDeferNodeRevocation(
 	now int64,
 	ownerWatermark int64,
 ) (VerifiedSite, error) {
-	return verifySiteAttestation(snap, rev, raw, now, ownerWatermark, false, nil)
+	return verifySiteAttestation(snap, rev, raw, now, ownerWatermark, false, true, nil)
 }
 
 // VerifySiteAttestationDeferNodeRevocationWithSubPens is the sub-pen-aware
@@ -533,7 +591,23 @@ func VerifySiteAttestationDeferNodeRevocationWithSubPens(
 	ownerWatermark int64,
 	subPens *SubPenPolicyView,
 ) (VerifiedSite, error) {
-	return verifySiteAttestation(snap, rev, raw, now, ownerWatermark, false, subPens)
+	return verifySiteAttestation(snap, rev, raw, now, ownerWatermark, false, true, subPens)
+}
+
+// VerifySiteAttestationForSyncWithSubPens verifies a SiteAttestation while
+// deferring BOTH IsNodePubKeyRevoked and SubPenPolicy.MemberIDs membership
+// checks until ResolveSiteWithSubPens selects the highest SiteSeq winner, so
+// syncing a higher-SiteSeq binding from a removed sub-pen member fails closed
+// with ErrSubPenAccessDenied instead of falling back to a superseded lower SiteSeq.
+func VerifySiteAttestationForSyncWithSubPens(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	now int64,
+	ownerWatermark int64,
+	subPens *SubPenPolicyView,
+) (VerifiedSite, error) {
+	return verifySiteAttestation(snap, rev, raw, now, ownerWatermark, false, false, subPens)
 }
 
 func verifySiteAttestation(
@@ -543,6 +617,7 @@ func verifySiteAttestation(
 	now int64,
 	ownerWatermark int64,
 	checkNodeRevoked bool,
+	checkSubPenMember bool,
 	subPens *SubPenPolicyView,
 ) (VerifiedSite, error) {
 	canonical, err := snap.prepare()
@@ -626,7 +701,7 @@ func verifySiteAttestation(
 	if err != nil {
 		return VerifiedSite{}, err
 	}
-	if len(labels) == 2 && isKnownSubPen(labels[1], rev, subPens) {
+	if len(labels) == 2 && isKnownSubPen(snap, canonical, labels[1], rev, subPens) {
 		slug := labels[1]
 		if out.IsDelegated {
 			return VerifiedSite{}, fmt.Errorf("%w: delegated site %q collides with sub-pen %q", ErrSubPenNamespaceConflict, sa.FQDN, slug)
@@ -641,10 +716,8 @@ func verifySiteAttestation(
 		if spErr != nil {
 			return VerifiedSite{}, spErr
 		}
-		if !sa.OwnerOverride {
-			if _, found := slices.BinarySearch(spRes.Policy.MemberIDs, sa.MemberID); !found {
-				return VerifiedSite{}, fmt.Errorf("%w: site member_id %s is not in sub-pen %q", ErrSubPenAccessDenied, sa.MemberID, slug)
-			}
+		if checkSubPenMember && !sa.IsTombstone() && !sa.OwnerOverride && !spRes.Policy.HasMember(sa.MemberID) {
+			return VerifiedSite{}, fmt.Errorf("%w: site member_id %s is not in sub-pen %q", ErrSubPenAccessDenied, sa.MemberID, slug)
 		}
 	}
 	return out, nil
@@ -682,7 +755,8 @@ func ResolveSiteWithSubPens(
 	ownerWatermark int64,
 	subPens *SubPenPolicyView,
 ) (SiteResolution, error) {
-	if err := snap.Validate(); err != nil {
+	canonical, err := snap.prepare()
+	if err != nil {
 		return SiteResolution{}, err
 	}
 	if err := CheckClock(now, ownerWatermark); err != nil {
@@ -695,26 +769,35 @@ func ResolveSiteWithSubPens(
 		return SiteResolution{}, ErrRevLogGap
 	}
 
-	if labels, lerr := penlock.SiteRelativeLabels(fqdn, snap.PenZone); lerr == nil && len(labels) == 2 && isKnownSubPen(labels[1], rev, subPens) {
-		slug := labels[1]
+	var (
+		hasSubPenPolicy bool
+		subPenSlug      string
+		subPenPolicy    penlock.SubPenPolicy
+	)
+	if labels, lerr := penlock.SiteRelativeLabels(fqdn, snap.PenZone); lerr == nil && len(labels) == 2 && isKnownSubPen(snap, canonical, labels[1], rev, subPens) {
+		subPenSlug = labels[1]
 		var spCands [][]byte
 		var spMinObs uint64
 		if subPens != nil {
-			spCands = subPens.PoliciesBySlug[slug]
-			spMinObs = subPens.MinObservedSeq[slug]
+			spCands = subPens.PoliciesBySlug[subPenSlug]
+			spMinObs = subPens.MinObservedSeq[subPenSlug]
 		}
-		if _, spErr := ResolveSubPenPolicy(snap, rev, slug, spCands, spMinObs, now, ownerWatermark); spErr != nil {
+		spRes, spErr := ResolveSubPenPolicy(snap, rev, subPenSlug, spCands, spMinObs, now, ownerWatermark)
+		if spErr != nil {
 			return SiteResolution{}, spErr
 		}
+		hasSubPenPolicy = true
+		subPenPolicy = spRes.Policy
 	}
 
 	var direct, delegated []VerifiedSite
 	var lastSubPenErr error
 	for _, raw := range candidates {
-		// Defer IsNodePubKeyRevoked until after selecting the winning candidate so a
-		// revoked winning host fails closed (ErrRevoked) rather than falling back to
-		// a superseded site_seq or dropping an active owner_override=true lockout.
-		vs, err := verifySiteAttestation(snap, rev, raw, now, ownerWatermark, false, subPens)
+		// Defer IsNodePubKeyRevoked and SubPenPolicy.MemberIDs checks until after
+		// selecting the highest SiteSeq winner so a revoked host or removed sub-pen
+		// member fails closed at the winning SiteSeq instead of falling back to a
+		// superseded lower SiteSeq or resurrecting an unshare tombstone.
+		vs, err := verifySiteAttestation(snap, rev, raw, now, ownerWatermark, false, false, subPens)
 		if err != nil {
 			if errors.Is(err, ErrSubPenAccessDenied) || errors.Is(err, ErrSubPenNamespaceConflict) {
 				if sa, derr := penlock.DecodeSiteAttestation(raw); derr == nil && sa.FQDN == fqdn {
@@ -796,6 +879,9 @@ func ResolveSiteWithSubPens(
 		return res, ErrSiteUnshared
 	}
 	res.NodePubKey = toArray32(winner.Attestation.NodePubKey)
+	if hasSubPenPolicy && !winner.Attestation.OwnerOverride && !subPenPolicy.HasMember(winner.Attestation.MemberID) {
+		return res, fmt.Errorf("%w: site member_id %s is not in sub-pen %q", ErrSubPenAccessDenied, winner.Attestation.MemberID, subPenSlug)
+	}
 	if rev.IsNodePubKeyRevoked(res.NodePubKey) {
 		return res, ErrRevoked
 	}

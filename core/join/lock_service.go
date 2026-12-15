@@ -143,6 +143,7 @@ func (s *desktopLockService) Init(ctx context.Context, pen string, opts LockInit
 		NodePubKey:           decodeHex32(resp.NodePubKeyHex),
 		DisablementSecretHex: resp.DisablementSecretHex,
 		BackupKeyHint:        resp.BackupKeyHint,
+		Warnings:             resp.Warnings,
 	}, nil
 }
 
@@ -437,6 +438,7 @@ func (s *desktopLockService) RemoveKey(ctx context.Context, pen, keyID, reason s
 		RevokedDelegations:     resp.RevokedDelegations,
 		RevokedDevices:         resp.RevokedDevices,
 		RevokedSites:           resp.RevokedSites,
+		AffectedSubPenPolicies: resp.AffectedSubPenPolicies,
 		RotatedSigCredentials:  resp.RotatedSigCredentials,
 		DirectPushAttempted:    resp.DirectPushAttempted,
 		DirectPushSucceeded:    resp.DirectPushSucceeded,
@@ -578,6 +580,11 @@ func (s *desktopLockService) PlanRevive(ctx context.Context, pen string) (*LockR
 			FQDN: st.FQDN, Handle: st.Handle, NodeKey: st.NodeKey, ExpiredAt: unixToTime(st.ExpiredAtUnix),
 		})
 	}
+	for _, sp := range dto.SubPenPolicies {
+		plan.SubPenPolicies = append(plan.SubPenPolicies, LockReviveSubPen{
+			Slug: sp.Slug, PolicySeq: sp.PolicySeq, MemberCount: sp.MemberCount, ExpiredAt: unixToTime(sp.ExpiredAtUnix),
+		})
+	}
 	return plan, nil
 }
 
@@ -591,11 +598,12 @@ func (s *desktopLockService) Revive(ctx context.Context, pen string, confirmed b
 		return nil, err
 	}
 	return &LockReviveResult{
-		PenZone:         resp.PenZone,
-		ResignedMembers: resp.ResignedMembers,
-		ResignedDevices: resp.ResignedDevices,
-		ResignedSites:   resp.ResignedSites,
-		NewExpiresAt:    unixToTime(resp.NewExpiresAtUnix),
-		TKAHead:         resp.TKAHead,
+		PenZone:                resp.PenZone,
+		ResignedMembers:        resp.ResignedMembers,
+		ResignedDevices:        resp.ResignedDevices,
+		ResignedSites:          resp.ResignedSites,
+		ResignedSubPenPolicies: resp.ResignedSubPenPolicies,
+		NewExpiresAt:           unixToTime(resp.NewExpiresAtUnix),
+		TKAHead:                resp.TKAHead,
 	}, nil
 }

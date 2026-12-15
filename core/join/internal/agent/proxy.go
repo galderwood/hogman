@@ -222,7 +222,10 @@ func isRetryablePenLockSiteErr(err error) bool {
 		errors.Is(err, verify.ErrExpired) ||
 		errors.Is(err, verify.ErrUnknownAuthorityKey) ||
 		errors.Is(err, verify.ErrAuthorityNotReady) ||
-		errors.Is(err, penlockrt.ErrTKAStillSyncing)
+		errors.Is(err, penlockrt.ErrTKAStillSyncing) ||
+		errors.Is(err, verify.ErrSubPenNotFound) ||
+		errors.Is(err, verify.ErrSubPenSeqConflict) ||
+		errors.Is(err, verify.ErrSubPenAccessDenied)
 }
 
 func (a *Agent) tryOnDemandPenLockSync(reqCtx context.Context) bool {

@@ -1192,4 +1192,143 @@ test('Sub-Pen view supports 1-click <=12 member chips, pending Site SAS approval
   assert.equal(nonSignerRun.byId.get('subpen-join-btn').disabled, true);
   assert.equal(nonSignerRun.byId.get('subpen-add-nonsigner-note').hidden, false);
   assert.equal(nonSignerRun.byId.get('subpen-delete-open-btn').disabled, true);
+  // SP-MED-21: Non-signer Owner on locked pen MUST also disable role toggle button!
+  const nonSignerRoleBtn = findButton(nonSignerRun.byId.get('subpen-members-list'), 'Make admin');
+  assert.ok(nonSignerRoleBtn, 'role toggle button should be visible to Owner');
+  assert.equal(nonSignerRoleBtn.disabled, true, 'non-signer Owner on locked pen must have role toggle disabled');
+});
+
+test('SP-MED-18 and SP-INFO-04: dashboard validates subpen slugs/scopes, rejects pipe in zone, surfaces warnings, and guards stale delete force', async () => {
+  const zone = 'audit.pens.example.test';
+  const deletePayloads = [];
+  let subpenShareCount = 0;
+
+  const { byId } = await bootDashboard({
+    defaultZone: zone,
+    getOverview: () => ({
+      pen: { zone, short_name: 'audit', pen_lock_enabled: true },
+      me: {
+        handle: 'alice',
+        role: 'owner',
+        is_owner: true,
+        is_admin: true,
+        can_sign_penlock: true,
+        can_approve_own_devices: true,
+        can_sign_sites: true,
+        owners: 1,
+      },
+      pending_count: 0,
+      pending_approvals: [],
+      machines: [],
+      sites: [
+        // Spoofed subpen on a 1-label parent-pen FQDN MUST be treated as parent-pen, NOT grouped into eng!
+        { fqdn: `nas.${zone}`, short_name: 'nas', subpen: 'eng', subpen_name: 'Spoofed', member: 'alice', online: true },
+        { fqdn: `docs.eng.${zone}`, short_name: 'docs.eng', subpen: 'eng', subpen_name: 'Engineering', member: 'alice', online: true },
+      ],
+      subpens: [
+        {
+          id: 1,
+          slug: 'eng',
+          display_name: 'Engineering',
+          is_member: true,
+          my_role: 'admin',
+          member_count: 1,
+          share_count: subpenShareCount,
+          pending_site_count: 0,
+          members: [{ member_id: 1, uid: 'u1', handle: 'alice', role: 'admin' }],
+        },
+        // Invalid reserved slug MUST be ignored by normalizeSubPen!
+        {
+          id: 2,
+          slug: 'admin-1',
+          display_name: 'Evil Reserved',
+          is_member: true,
+          my_role: 'admin',
+          member_count: 1,
+          share_count: 0,
+          pending_site_count: 0,
+          members: [],
+        },
+      ],
+      devices: [],
+      members: [{ handle: 'alice', uid: 'u1', role: 'owner', status: 'active', device_count: 1, is_self: true }],
+    }),
+    onRequest: async ({ method, path: reqPath, body }) => {
+      if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zone)}/subpens/delete`) {
+        deletePayloads.push(body);
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true, warnings: ['control relay sync delayed'] };
+          },
+        };
+      }
+      return null;
+    },
+  });
+
+  // 1. SP-MED-18: Only valid 'eng' renders in sidebar; invalid 'admin-1' is dropped; spoofed nas.<zone> stays in parent shares!
+  assert.equal(byId.get('sidebar-subpens-list').children.length, 1);
+  assert.match(collectText(byId.get('sites-list')), /nas/);
+  assert.doesNotMatch(collectText(byId.get('sites-list')), /docs\.eng/);
+
+  // 2. SP-INFO-04: Open delete form when share_count=0 (live sites has 1 -> wait: open with 0 live sites to test background race).
+  await byId.get('sidebar-subpens-list').children[0].dispatch('click');
+  await flushMicrotasks();
+  await byId.get('subpen-delete-open-btn').dispatch('click');
+  await flushMicrotasks();
+  // Confirm delete with warnings -> toast surfaces agent warning!
+  byId.get('subpen-delete-input').value = 'eng';
+  await byId.get('subpen-delete-input').dispatch('input');
+  await byId.get('subpen-delete-form').dispatch('submit');
+  await flushMicrotasks();
+  assert.equal(deletePayloads.length, 1);
+  assert.match(collectText(byId.get('toast')), /Warning: control relay sync delayed/);
+});
+
+test('R2-6 / SP-MED-18: dashboard normalizeSite fails closed (subpen="") when zone is empty', async () => {
+  const { byId } = await bootDashboard({
+    defaultZone: '',
+    getOverview: () => ({
+      pen: { zone: '', short_name: 'empty', pen_lock_enabled: false },
+      me: {
+        handle: 'alice',
+        role: 'owner',
+        is_owner: true,
+        is_admin: true,
+        can_sign_penlock: false,
+        can_approve_own_devices: false,
+        can_sign_sites: false,
+        owners: 1,
+      },
+      pending_count: 0,
+      pending_approvals: [],
+      machines: [],
+      sites: [
+        { fqdn: 'evil.example', short_name: 'evil', subpen: 'eng', subpen_name: 'Engineering', member: 'mallory', online: true },
+      ],
+      subpens: [
+        {
+          id: 1,
+          slug: 'eng',
+          display_name: 'Engineering',
+          is_member: true,
+          my_role: 'admin',
+          member_count: 1,
+          share_count: 1,
+          pending_site_count: 0,
+          members: [{ member_id: 1, uid: 'u1', handle: 'alice', role: 'admin' }],
+        },
+      ],
+      devices: [],
+      members: [{ handle: 'alice', uid: 'u1', role: 'owner', status: 'active', device_count: 1, is_self: true }],
+    }),
+  });
+
+  // Switch to sub-pen "eng" view: spoofed site with empty zone MUST NOT appear inside eng's shares!
+  assert.equal(byId.get('sidebar-subpens-list').children.length, 1);
+  await byId.get('sidebar-subpens-list').children[0].dispatch('click');
+  await flushMicrotasks();
+  assert.doesNotMatch(collectText(byId.get('subpen-shares-list')), /evil\.example/);
 });

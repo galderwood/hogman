@@ -3,6 +3,7 @@ package share
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -11,6 +12,22 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 )
+
+// ForceCloseConn tears down c immediately without blocking on crypto/tls's
+// 5-second closeNotify write deadline for a stalled peer. When c is a *tls.Conn
+// with an underlying NetConn, the underlying socket is closed first so the TLS
+// Close returns immediately.
+func ForceCloseConn(c net.Conn) {
+	if c == nil {
+		return
+	}
+	if tc, ok := c.(*tls.Conn); ok {
+		if underlying := tc.NetConn(); underlying != nil {
+			_ = underlying.Close()
+		}
+	}
+	_ = c.Close()
+}
 
 // TrackedSession represents one active HTTP, SSE/streaming, or hijacked
 // WebSocket session on a share or console route. Terminating the session
@@ -21,17 +38,20 @@ type TrackedSession struct {
 	id      uint64
 	route   string
 
-	mu       sync.Mutex
-	subPen   string
-	nodePub  [penlock.PubKeySize]byte
-	memberID string
-	cancel   context.CancelFunc
-	closers  []func()
-	closed   bool
+	mu              sync.Mutex
+	subPen          string
+	nodePub         [penlock.PubKeySize]byte
+	memberID        string
+	cancel          context.CancelFunc
+	closers         []func()
+	upstreamClosers []func()
+	closed          bool
+	finished        bool
 }
 
 // AddCloser registers a connection close callback with this session. If the
-// session was already terminated, fn is invoked immediately.
+// session was already terminated, fn is invoked immediately. If the session
+// already completed normally, fn is ignored.
 func (s *TrackedSession) AddCloser(fn func()) {
 	if s == nil || fn == nil {
 		return
@@ -42,19 +62,45 @@ func (s *TrackedSession) AddCloser(fn func()) {
 		fn()
 		return
 	}
+	if s.finished {
+		s.mu.Unlock()
+		return
+	}
 	s.closers = append(s.closers, fn)
+	s.mu.Unlock()
+}
+
+// AddUpstreamCloser registers a pooled upstream connection close callback with
+// this session. Unlike client connection closers, upstream closers are cleared
+// when the request finishes normally so a concurrent Sweep snapshot cannot tear
+// down a keep-alive upstream connection already returned to http.Transport.
+func (s *TrackedSession) AddUpstreamCloser(fn func()) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		fn()
+		return
+	}
+	if s.finished {
+		s.mu.Unlock()
+		return
+	}
+	s.upstreamClosers = append(s.upstreamClosers, fn)
 	s.mu.Unlock()
 }
 
 // BindPeer associates a verified WireGuard peer public key and optional
 // member ID with an already-registered session. If the session has already
-// been terminated, BindPeer returns false.
+// been terminated or finished, BindPeer returns false.
 func (s *TrackedSession) BindPeer(nodePub [penlock.PubKeySize]byte, memberID string) bool {
 	if s == nil {
 		return false
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.finished {
 		s.mu.Unlock()
 		return false
 	}
@@ -75,7 +121,7 @@ func (s *TrackedSession) BindRoutePeer(subPen string, nodePub [penlock.PubKeySiz
 		return false
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.finished {
 		s.mu.Unlock()
 		return false
 	}
@@ -98,20 +144,28 @@ func (s *TrackedSession) BindRoutePeer(subPen string, nodePub [penlock.PubKeySiz
 }
 
 // Terminate cancels this session's request context and closes all associated
-// client and upstream connections at most once.
+// client and upstream connections at most once. If the session already finished
+// normally (removed from tracker), Terminate is a no-op so pooled upstream
+// connections returned to http.Transport are never disrupted.
 func (s *TrackedSession) Terminate() {
+	_ = s.terminate()
+}
+
+func (s *TrackedSession) terminate() bool {
 	if s == nil {
-		return
+		return false
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.finished {
 		s.mu.Unlock()
-		return
+		return false
 	}
 	s.closed = true
 	cancel := s.cancel
 	closers := s.closers
+	upstreamClosers := s.upstreamClosers
 	s.closers = nil
+	s.upstreamClosers = nil
 	s.mu.Unlock()
 
 	if cancel != nil {
@@ -122,6 +176,12 @@ func (s *TrackedSession) Terminate() {
 			fn()
 		}
 	}
+	for _, fn := range upstreamClosers {
+		if fn != nil {
+			fn()
+		}
+	}
+	return true
 }
 
 // SessionTracker tracks active share and console sessions (including hijacked
@@ -220,6 +280,9 @@ func (t *SessionTracker) remove(s *TrackedSession) {
 	s.mu.Lock()
 	nodePub := s.nodePub
 	memberID := s.memberID
+	s.finished = true
+	s.upstreamClosers = nil
+	s.closers = nil
 	s.mu.Unlock()
 
 	t.mu.Lock()
@@ -264,10 +327,13 @@ func (t *SessionTracker) CloseRoute(route string) int {
 	}
 	t.mu.Unlock()
 
+	closed := 0
 	for _, s := range list {
-		s.Terminate()
+		if s.terminate() {
+			closed++
+		}
 	}
-	return len(list)
+	return closed
 }
 
 // ClosePeer immediately terminates all active sessions belonging to nodePub.
@@ -283,10 +349,13 @@ func (t *SessionTracker) ClosePeer(nodePub [penlock.PubKeySize]byte) int {
 	}
 	t.mu.Unlock()
 
+	closed := 0
 	for _, s := range list {
-		s.Terminate()
+		if s.terminate() {
+			closed++
+		}
 	}
-	return len(list)
+	return closed
 }
 
 // CloseMember immediately terminates all active sessions belonging to memberID.
@@ -302,10 +371,13 @@ func (t *SessionTracker) CloseMember(memberID string) int {
 	}
 	t.mu.Unlock()
 
+	closed := 0
 	for _, s := range list {
-		s.Terminate()
+		if s.terminate() {
+			closed++
+		}
 	}
-	return len(list)
+	return closed
 }
 
 // CloseAll immediately terminates every tracked active session.
@@ -320,10 +392,13 @@ func (t *SessionTracker) CloseAll() int {
 	}
 	t.mu.Unlock()
 
+	closed := 0
 	for _, s := range list {
-		s.Terminate()
+		if s.terminate() {
+			closed++
+		}
 	}
-	return len(list)
+	return closed
 }
 
 // Sweep evaluates isAllowed for every active tracked session that has bound a
@@ -344,21 +419,22 @@ func (t *SessionTracker) Sweep(isAllowed func(route, subPen string, nodePub [pen
 	closed := 0
 	for _, s := range list {
 		s.mu.Lock()
-		isClosed := s.closed
+		isDone := s.closed || s.finished
 		route := s.route
 		subPen := s.subPen
 		nodePub := s.nodePub
 		memberID := s.memberID
 		s.mu.Unlock()
-		if isClosed {
+		if isDone {
 			continue
 		}
-		if subPen == "" && nodePub == ([penlock.PubKeySize]byte{}) && memberID == "" {
+		if route == "" && subPen == "" && nodePub == ([penlock.PubKeySize]byte{}) && memberID == "" {
 			continue
 		}
 		if !isAllowed(route, subPen, nodePub, memberID) {
-			s.Terminate()
-			closed++
+			if s.terminate() {
+				closed++
+			}
 		}
 	}
 	return closed
@@ -447,7 +523,7 @@ func (w *hijackTrackingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, er
 		return nil, nil, err
 	}
 	if conn != nil && w.sess != nil {
-		w.sess.AddCloser(func() { _ = conn.Close() })
+		w.sess.AddCloser(func() { ForceCloseConn(conn) })
 	}
 	return conn, rw, nil
 }
@@ -472,7 +548,7 @@ func wrapSessionTrackingDialContext(base func(context.Context, string, string) (
 			return nil, err
 		}
 		if sess := TrackedSessionFromContext(ctx); sess != nil && conn != nil {
-			sess.AddCloser(func() { _ = conn.Close() })
+			sess.AddUpstreamCloser(func() { ForceCloseConn(conn) })
 		}
 		return conn, nil
 	}

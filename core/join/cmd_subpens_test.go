@@ -246,4 +246,112 @@ func TestCLISubPensCommands(t *testing.T) {
 			t.Fatalf("resolveStopTarget(docs --subpen eng) = (%q, %q, %v), want (%q, docs.eng.%s)", z2, fq2, err, zone, zone)
 		}
 	})
+
+	t.Run("SP-LOW-08/09/10 and SP-INFO-04 CLI regressions", func(t *testing.T) {
+		t.Parallel()
+		// 1. SP-LOW-08: Sanitize ANSI escape & bidi control chars in subpens list/show/remove & reject oversized/control flags!
+		evilOV := &agent.DashboardOverviewDTO{
+			Pen: agent.DashboardPenDTO{Zone: zone, ShortName: "demo"},
+			Me:  agent.DashboardMeDTO{Handle: "alice", Role: "owner", IsOwner: true},
+			SubPens: []agent.DashboardSubPenDTO{{
+				ID: 1, Slug: "eng", DisplayName: "Eng\x1b[31mEvil\u202e", Description: "Desc\x1b[2J",
+				IsMember: true, MyRole: "admin", MemberCount: 1, ShareCount: 1,
+				Members: []agent.DashboardSubPenMemberDTO{{MemberID: 1, Handle: "bob\x1b[32m", Role: "member"}},
+			}},
+			Sites: []agent.DashboardSiteDTO{{
+				FQDN: "docs.eng." + zone, ShortName: "docs.eng", Member: "bob", SubPen: "eng", Note: "Note\x1b[33m", Online: true,
+			}},
+		}
+		var out, errOut bytes.Buffer
+		pv := &fakePenViewService{
+			overview: evilOV,
+			createSubPenFn: func(_ context.Context, _ string, req agent.DashboardSubPenCreateReq) (string, *agent.DashboardSubPenResp, error) {
+				return zone, &agent.DashboardSubPenResp{
+					OK:       true,
+					SubPen:   agent.DashboardSubPenDTO{Slug: req.Slug, DisplayName: req.DisplayName, MemberCount: 1},
+					Warnings: []string{"relay sync delayed\x1b[31m"},
+				}, nil
+			},
+			removeSubPenMemberFn: func(_ context.Context, _ string, req agent.DashboardSubPenRemoveMemberReq) (string, *agent.DashboardSubPenMutationResp, error) {
+				return zone, &agent.DashboardSubPenMutationResp{
+					OK:             true,
+					ReleasedShares: []string{"docs.eng." + zone + "\x1b[31m"},
+					Warnings:       []string{"background sync will retry"},
+				}, nil
+			},
+		}
+		if rc := runCLI([]string{"subpens", "list"}, cliHandlers{ui: &ui.UI{Out: &out, Err: &errOut}, out: &out, errOut: &errOut, penView: pv}); rc != 0 {
+			t.Fatalf("subpens list rc=%d err=%q", rc, errOut.String())
+		}
+		if strings.Contains(out.String(), "\x1b") || strings.Contains(out.String(), "\u202e") {
+			t.Fatalf("subpens list leaked raw terminal control/bidi chars: %q", out.String())
+		}
+		out.Reset()
+		errOut.Reset()
+		if rc := runCLI([]string{"subpens", "show", "eng"}, cliHandlers{ui: &ui.UI{Out: &out, Err: &errOut}, out: &out, errOut: &errOut, penView: pv}); rc != 0 {
+			t.Fatalf("subpens show rc=%d err=%q", rc, errOut.String())
+		}
+		if strings.Contains(out.String(), "\x1b") || strings.Contains(out.String(), "\u202e") {
+			t.Fatalf("subpens show leaked raw terminal control/bidi chars: %q", out.String())
+		}
+		// SP-INFO-04: Warnings surfaced cleanly in CLI human & JSON output (sanitized!).
+		out.Reset()
+		errOut.Reset()
+		if rc := runCLI([]string{"subpens", "create", "ops", "--name", "Ops"}, cliHandlers{ui: &ui.UI{Out: &out, Err: &errOut}, out: &out, errOut: &errOut, penView: pv}); rc != 0 {
+			t.Fatalf("subpens create rc=%d err=%q", rc, errOut.String())
+		}
+		if !strings.Contains(out.String(), "relay sync delayed") || strings.Contains(out.String(), "\x1b") {
+			t.Fatalf("subpens create must surface sanitized warnings, got %q", out.String())
+		}
+		out.Reset()
+		errOut.Reset()
+		if rc := runCLI([]string{"subpens", "remove", "eng", "bob", "--force", "--yes"}, cliHandlers{ui: &ui.UI{Out: &out, Err: &errOut}, out: &out, errOut: &errOut, penView: pv}); rc != 0 {
+			t.Fatalf("subpens remove rc=%d err=%q", rc, errOut.String())
+		}
+		if !strings.Contains(out.String(), "background sync will retry") || strings.Contains(out.String(), "\x1b") {
+			t.Fatalf("subpens remove must surface warnings and sanitize ReleasedShares, got %q", out.String())
+		}
+		// Reject oversized --name > 64 runes.
+		out.Reset()
+		errOut.Reset()
+		if rc := runCLI([]string{"subpens", "create", "ops", "--name", strings.Repeat("a", 65)}, cliHandlers{ui: &ui.UI{Out: &out, Err: &errOut}, out: &out, errOut: &errOut, penView: pv}); rc == 0 {
+			t.Fatal("subpens create --name > 64 runes must fail")
+		}
+
+		// 2. SP-LOW-09: Secret-bearing --subpen and --role NEVER echoed in error messages!
+		const secretURL = "https://home.demo.pens.example.test/join#k=supersecret9876543210"
+		const seedToken = "demo/abc123.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+		for _, secretArg := range []string{secretURL, seedToken} {
+			if _, err := validateShareStartSpec("docs", "8080", options{subPen: secretArg}); err == nil || strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), "AAAA") {
+				t.Fatalf("validateShareStartSpec echoed secret --subpen in error: %v", err)
+			}
+			pens := []hostd.PenSummary{{Zone: zone, Shares: []hostd.ShareSpec{{Name: "docs.eng", FQDN: "docs.eng." + zone, SubPen: "eng"}}}}
+			if _, _, err := resolveStopTarget(pens, "docs", "", secretArg); err == nil || strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), "AAAA") {
+				t.Fatalf("resolveStopTarget echoed secret --subpen in error: %v", err)
+			}
+			out.Reset()
+			errOut.Reset()
+			if rc := runCLI([]string{"subpens", "role", "eng", "bob", secretArg}, cliHandlers{ui: &ui.UI{Out: &out, Err: &errOut}, out: &out, errOut: &errOut, penView: pv}); rc == 0 || strings.Contains(errOut.String(), "supersecret") || strings.Contains(errOut.String(), "AAAA") {
+				t.Fatalf("subpens role echoed secret role arg: rc=%d err=%q", rc, errOut.String())
+			}
+		}
+		pens := []hostd.PenSummary{{Zone: zone, Shares: []hostd.ShareSpec{{Name: "docs.eng", FQDN: "docs.eng." + zone, SubPen: "eng"}}}}
+
+		// 3. SP-LOW-10: resolveStopTarget enforces full FQDN matches --subpen; validateAutoAttestShareFQDN enforces 2-label .<subpen>!
+		if _, _, err := resolveStopTarget(pens, "docs.other."+zone, "", "eng"); err == nil {
+			t.Fatal("resolveStopTarget must reject full FQDN under wrong --subpen")
+		}
+		if _, _, err := resolveStopTarget(pens, "wiki."+zone, "", "eng"); err == nil {
+			t.Fatal("resolveStopTarget must reject 1-label full FQDN when --subpen is set")
+		}
+		if z, fq, err := resolveStopTarget(pens, "docs.eng."+zone, "", "eng"); err != nil || z != zone || fq != "docs.eng."+zone {
+			t.Fatalf("resolveStopTarget matching full FQDN + --subpen = (%q, %q, %v)", z, fq, err)
+		}
+		if err := validateAutoAttestShareFQDN("docs."+zone, zone, "eng", false, "docs"); err == nil {
+			t.Fatal("validateAutoAttestShareFQDN must reject non-private sub-pen share missing .<subpen>")
+		}
+		if err := validateAutoAttestShareFQDN("a.b.eng."+zone, zone, "eng", false, "a.b.eng"); err == nil {
+			t.Fatal("validateAutoAttestShareFQDN must reject nested 3-label sub-pen share")
+		}
+	})
 }

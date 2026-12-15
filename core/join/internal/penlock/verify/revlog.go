@@ -315,24 +315,61 @@ func applyTargets(state *RevocationState, targets []penlock.RevocationTarget) {
 			cur := state.RevokedSubPens[tgt.SubPenSlug]
 			if tgt.MinPolicySeq == 0 {
 				cur.RevokeAll = true
-			} else if tgt.MinPolicySeq > cur.MinPolicySeq {
-				cur.MinPolicySeq = tgt.MinPolicySeq
 				cur.PolicyHashConflict = false
+				cur.MinPolicySeq = 0
+				cur.MinPolicyHash = [penlock.HashSize]byte{}
+				cur.HasPolicyHash = false
+				cur.HashesBySeq = nil
+				cur.MaxAckSeq = nil
+			} else if !cur.RevokeAll {
 				if len(tgt.MinPolicyHash) == penlock.HashSize {
-					cur.MinPolicyHash = toArray32(tgt.MinPolicyHash)
-					cur.HasPolicyHash = true
-				} else {
-					cur.MinPolicyHash = [penlock.HashSize]byte{}
-					cur.HasPolicyHash = false
+					h := toArray32(tgt.MinPolicyHash)
+					if cur.HashesBySeq == nil {
+						cur.HashesBySeq = make(map[uint64]map[[penlock.HashSize]byte]struct{})
+					}
+					if cur.HashesBySeq[tgt.MinPolicySeq] == nil {
+						cur.HashesBySeq[tgt.MinPolicySeq] = make(map[[penlock.HashSize]byte]struct{})
+					}
+					cur.HashesBySeq[tgt.MinPolicySeq][h] = struct{}{}
+					if tgt.MinPolicySeq > cur.MinPolicySeq {
+						cur.MinPolicySeq = tgt.MinPolicySeq
+						cur.MinPolicyHash = h
+						cur.HasPolicyHash = true
+					} else if tgt.MinPolicySeq == cur.MinPolicySeq && cur.HasPolicyHash && cur.MinPolicyHash != h {
+						cur.HasPolicyHash = false
+						cur.MinPolicyHash = [penlock.HashSize]byte{}
+					}
 				}
-			} else if tgt.MinPolicySeq == cur.MinPolicySeq && len(tgt.MinPolicyHash) == penlock.HashSize {
-				h := toArray32(tgt.MinPolicyHash)
-				if !cur.HasPolicyHash {
-					cur.MinPolicyHash = h
-					cur.HasPolicyHash = true
-				} else if cur.MinPolicyHash != h {
-					cur.PolicyHashConflict = true
+				if len(tgt.ResolvedPolicyHashes) > 0 {
+					if cur.MaxAckSeq == nil {
+						cur.MaxAckSeq = make(map[[penlock.HashSize]byte]uint64)
+					}
+					for _, rawRH := range tgt.ResolvedPolicyHashes {
+						if len(rawRH) != penlock.HashSize {
+							continue
+						}
+						rh := toArray32(rawRH)
+						if tgt.MinPolicySeq > cur.MaxAckSeq[rh] {
+							cur.MaxAckSeq[rh] = tgt.MinPolicySeq
+						}
+					}
 				}
+				conflict := false
+				for seq, hashes := range cur.HashesBySeq {
+					if len(hashes) < 2 {
+						continue
+					}
+					for h := range hashes {
+						if cur.MaxAckSeq[h] <= seq {
+							conflict = true
+							break
+						}
+					}
+					if conflict {
+						break
+					}
+				}
+				cur.PolicyHashConflict = conflict
 			}
 			state.RevokedSubPens[tgt.SubPenSlug] = cur
 		}

@@ -5505,9 +5505,12 @@ func TestRelinkPrePenLockMemberFailClosed(t *testing.T) {
 		a, _, _, _, _, selfUID, _, _, statusFn := newOwnerWithSelfAttest(t)
 		bobUID := uuid.Must(uuid.NewV7()).String()
 
-		var httpCalls atomic.Int32
+		var controlAuthCalls atomic.Int32
 		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			httpCalls.Add(1)
+			if r.URL.Path == "/api/pen-lock/state" {
+				return jsonResp(http.StatusOK, `{}`), nil
+			}
+			controlAuthCalls.Add(1)
 			if r.Method == http.MethodGet && r.URL.Path == "/api/admin/members" {
 				body, _ := json.Marshal([]adminMemberRecord{
 					{UID: selfUID, Handle: "owner", Role: penlock.RoleOwner, Status: "active"},
@@ -5518,12 +5521,12 @@ func TestRelinkPrePenLockMemberFailClosed(t *testing.T) {
 			return jsonResp(http.StatusOK, `{"ok":true}`), nil
 		})}
 
-		// Kick MUST still refuse unattested member with 404 without calling /api/admin/members!
+		// Kick MUST still refuse unattested member with 404 without calling /api/admin/members or /kick!
 		if _, st, err := a.executePenLockKickWithDeps(context.Background(), statusFn, nil, hc, "bob", "", nil, nil); err == nil || st != http.StatusNotFound || !strings.Contains(err.Error(), "not found in locally verified Pen Lock state") {
 			t.Fatalf("kick(unattested bob): status=%d err=%v, want 404 local-only error", st, err)
 		}
-		if httpCalls.Load() != 0 {
-			t.Fatalf("kick MUST NOT consult control for unattested member (got %d calls)", httpCalls.Load())
+		if controlAuthCalls.Load() != 0 {
+			t.Fatalf("kick MUST NOT consult control member/kick endpoints for unattested member (got %d calls)", controlAuthCalls.Load())
 		}
 
 		// Demote MUST still refuse unattested member with 404!

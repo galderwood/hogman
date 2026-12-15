@@ -749,21 +749,29 @@ func (m *Manager) RevocationEntriesBase64() []string {
 // inactive/removed signer key), the entire batch is rejected without mutating
 // state.
 func (m *Manager) IngestRevocationEntries(rawEntries [][]byte) (accepted int, alreadyPresent int, err error) {
+	entries, dupCount, err := m.ingestRevocationEntriesDetailed(rawEntries)
+	if err != nil {
+		return 0, 0, err
+	}
+	return len(entries), dupCount, nil
+}
+
+func (m *Manager) ingestRevocationEntriesDetailed(rawEntries [][]byte) (acceptedEntries []penlock.RevocationEntry, alreadyPresent int, err error) {
 	if m == nil {
-		return 0, 0, verify.ErrAuthorityNotReady
+		return nil, 0, verify.ErrAuthorityNotReady
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if m.pinViolationErr != nil {
-		return 0, 0, m.pinViolationErr
+		return nil, 0, m.pinViolationErr
 	}
 	if m.state == nil || !m.state.Enabled {
-		return 0, 0, verify.ErrAuthorityNotReady
+		return nil, 0, verify.ErrAuthorityNotReady
 	}
 	snap, err := m.state.ToAuthoritySnapshot()
 	if err != nil {
-		return 0, 0, err
+		return nil, 0, err
 	}
 
 	nowUnix := m.nowUnix()
@@ -793,7 +801,7 @@ func (m *Manager) IngestRevocationEntries(rawEntries [][]byte) (accepted int, al
 
 		appliedRev, verdict, err := verify.ApplyRevocationEntry(snap, nextRev, raw, nowUnix)
 		if err != nil {
-			return 0, 0, err
+			return nil, 0, err
 		}
 		nextRev = appliedRev
 		if verdict.Duplicate {
@@ -802,7 +810,7 @@ func (m *Manager) IngestRevocationEntries(rawEntries [][]byte) (accepted int, al
 			continue
 		}
 		batchSeen[sum] = struct{}{}
-		accepted++
+		acceptedEntries = append(acceptedEntries, verdict.Entry)
 		newB64 = append(newB64, base64.StdEncoding.EncodeToString(raw))
 		newHashes = append(newHashes, sum)
 		if verdict.WatermarkEligible {
@@ -810,8 +818,8 @@ func (m *Manager) IngestRevocationEntries(rawEntries [][]byte) (accepted int, al
 		}
 	}
 
-	if accepted == 0 {
-		return 0, alreadyPresent, nil
+	if len(acceptedEntries) == 0 {
+		return nil, alreadyPresent, nil
 	}
 
 	nextState := m.state.Clone()
@@ -823,7 +831,7 @@ func (m *Manager) IngestRevocationEntries(rawEntries [][]byte) (accepted int, al
 		nextState.LastSyncedUnix = nowUnix
 	}
 	if err := m.savePinStateLocked(nextState); err != nil {
-		return 0, 0, err
+		return nil, 0, err
 	}
 	m.state = nextState
 	m.rev = nextRev
@@ -832,7 +840,7 @@ func (m *Manager) IngestRevocationEntries(rawEntries [][]byte) (accepted int, al
 	}
 	m.revHashSourceLen = len(nextState.RevocationEntries)
 	m.stateGen.Add(1)
-	return accepted, alreadyPresent, nil
+	return acceptedEntries, alreadyPresent, nil
 }
 
 // VerifyDevice resolves and cryptographically verifies any cached direct or
@@ -952,9 +960,10 @@ func (m *Manager) ResolveVerifiedSite(fqdn string, nowUnix int64) (verify.SiteRe
 	}
 
 	// Monotonically advance MinObservedSiteSeq on verified resolution, verified
-	// unshare tombstone, or winning binding pointing to a revoked host so an
-	// attacker cannot replay superseded site_seq bindings.
-	if (err == nil || errors.Is(err, verify.ErrSiteUnshared) || errors.Is(err, verify.ErrRevoked)) && res.HighestSeq > minSeq {
+	// unshare tombstone, winning binding pointing to a revoked host, or winning
+	// binding whose member was removed from a sub-pen so an attacker cannot
+	// replay superseded site_seq bindings.
+	if (err == nil || errors.Is(err, verify.ErrSiteUnshared) || errors.Is(err, verify.ErrRevoked) || errors.Is(err, verify.ErrSubPenAccessDenied)) && res.HighestSeq > minSeq {
 		nextState := m.state.Clone()
 		nextState.ensureMaps()
 		nextState.MinObservedSiteSeq[fqdn] = res.HighestSeq
@@ -1025,13 +1034,143 @@ func CollectSubPenPolicyCandidates(st *PinState, slug string) [][]byte {
 	return candidates
 }
 
+func isSubPenSignedByRemovedKey(snap verify.AuthoritySnapshot, raw []byte) bool {
+	p, err := penlock.DecodeSubPenPolicy(raw)
+	if err != nil {
+		return false
+	}
+	var kid [penlock.PubKeySize]byte
+	copy(kid[:], p.SignerKeyID)
+	return snap.PermanentlyRemovedKeyIDs[kid]
+}
+
+func subPenExistingBlocksReplacement(err error) bool {
+	return err == nil ||
+		errors.Is(err, verify.ErrExpired) ||
+		errors.Is(err, verify.ErrRevLogGap) ||
+		errors.Is(err, verify.ErrClockUnsynced)
+}
+
+// pruneRemovedKeySubPenSlug removes SubPenPolicy primary and conflict blobs for
+// slug that were signed by a permanently removed authority key (or are corrupt).
+// If a removed-key blob occupied the primary slot while a surviving active-key
+// blob was sitting in SubPenPolicyConflicts, the surviving blob is promoted.
+// When any removed-key blob is pruned for slug, MinObservedSubPenSeq[slug] is
+// clamped down to max(rev.MinPolicySeq, highest remaining authentic policy_seq)
+// (or deleted if 0) so a removed stolen key cannot poison namespaces or block
+// lower-PolicySeq recovery.
+func pruneRemovedKeySubPenSlug(st *PinState, snap verify.AuthoritySnapshot, rev verify.RevocationState, slug string) bool {
+	if st == nil || slug == "" {
+		return false
+	}
+	prunedRemovedKey := false
+
+	// 1. Prune corrupt or permanently-removed-key entries from SubPenPolicyConflicts[slug].
+	var keptConflicts []string
+	if conflicts := st.SubPenPolicyConflicts[slug]; len(conflicts) > 0 {
+		for _, b64 := range conflicts {
+			raw, derr := base64.StdEncoding.DecodeString(b64)
+			if derr != nil || len(raw) == 0 {
+				continue
+			}
+			if _, cerr := penlock.DecodeSubPenPolicy(raw); cerr != nil {
+				continue
+			}
+			if isSubPenSignedByRemovedKey(snap, raw) {
+				prunedRemovedKey = true
+				continue
+			}
+			keptConflicts = append(keptConflicts, b64)
+		}
+		if len(keptConflicts) == 0 {
+			delete(st.SubPenPolicyConflicts, slug)
+		} else {
+			st.SubPenPolicyConflicts[slug] = keptConflicts
+		}
+	}
+
+	// 2. Check primary SubPenPolicies[slug]; prune if corrupt or signed by removed key.
+	if primaryB64, exists := st.SubPenPolicies[slug]; exists {
+		dropPrimary := false
+		raw, derr := base64.StdEncoding.DecodeString(primaryB64)
+		if derr != nil || len(raw) == 0 {
+			dropPrimary = true
+		} else if _, cerr := penlock.DecodeSubPenPolicy(raw); cerr != nil {
+			dropPrimary = true
+		} else if isSubPenSignedByRemovedKey(snap, raw) {
+			dropPrimary = true
+			prunedRemovedKey = true
+		}
+		if dropPrimary {
+			if len(keptConflicts) > 0 {
+				bestIdx := -1
+				var bestPol penlock.SubPenPolicy
+				for i, cb64 := range keptConflicts {
+					craw, _ := base64.StdEncoding.DecodeString(cb64)
+					cpol, cerr := penlock.DecodeSubPenPolicy(craw)
+					if cerr != nil {
+						continue
+					}
+					if bestIdx < 0 ||
+						cpol.PolicySeq > bestPol.PolicySeq ||
+						(cpol.PolicySeq == bestPol.PolicySeq &&
+							(cpol.ExpiresAt > bestPol.ExpiresAt ||
+								(cpol.ExpiresAt == bestPol.ExpiresAt && cpol.IssuedAt > bestPol.IssuedAt))) {
+						bestIdx = i
+						bestPol = cpol
+					}
+				}
+				if bestIdx >= 0 {
+					st.SubPenPolicies[slug] = keptConflicts[bestIdx]
+					remaining := make([]string, 0, len(keptConflicts)-1)
+					remaining = append(remaining, keptConflicts[:bestIdx]...)
+					remaining = append(remaining, keptConflicts[bestIdx+1:]...)
+					if len(remaining) == 0 {
+						delete(st.SubPenPolicyConflicts, slug)
+					} else {
+						st.SubPenPolicyConflicts[slug] = remaining
+					}
+				} else {
+					delete(st.SubPenPolicies, slug)
+				}
+			} else {
+				delete(st.SubPenPolicies, slug)
+			}
+		}
+	}
+
+	// 3. Recompute monotonic watermark floor for slugs touched by a removed key.
+	if prunedRemovedKey {
+		var floorSeq uint64
+		if r, ok := rev.RevokedSubPens[slug]; ok && r.MinPolicySeq > floorSeq {
+			floorSeq = r.MinPolicySeq
+		}
+		for _, raw := range CollectSubPenPolicyCandidates(st, slug) {
+			if !verify.IsAuthenticSubPenPolicy(snap, slug, raw) {
+				continue
+			}
+			if p, err := penlock.DecodeSubPenPolicy(raw); err == nil && p.PolicySeq > floorSeq {
+				floorSeq = p.PolicySeq
+			}
+		}
+		if floorSeq == 0 {
+			delete(st.MinObservedSubPenSeq, slug)
+		} else if st.MinObservedSubPenSeq[slug] > floorSeq {
+			st.MinObservedSubPenSeq[slug] = floorSeq
+		}
+	}
+	return prunedRemovedKey
+}
+
 // BuildSubPenPolicyViewFromPinState constructs a verify.SubPenPolicyView from st
-// for sub-pen-aware site verification. Returns nil when st has no cached
-// sub-pen policies or sequence watermarks.
+// for sub-pen-aware site verification. Skips unverified/removed-key policy blobs
+// so a removed stolen key or bogus raw blob cannot poison namespaces. Returns
+// nil when st has no authentic cached sub-pen policies or valid watermarks.
 func BuildSubPenPolicyViewFromPinState(st *PinState) *verify.SubPenPolicyView {
 	if st == nil || (len(st.SubPenPolicies) == 0 && len(st.SubPenPolicyConflicts) == 0 && len(st.MinObservedSubPenSeq) == 0) {
 		return nil
 	}
+	snap, snapErr := st.ToAuthoritySnapshot()
 	view := &verify.SubPenPolicyView{
 		PoliciesBySlug: make(map[string][][]byte, len(st.SubPenPolicies)+len(st.SubPenPolicyConflicts)),
 		MinObservedSeq: make(map[string]uint64, len(st.MinObservedSubPenSeq)),
@@ -1043,12 +1182,37 @@ func BuildSubPenPolicyViewFromPinState(st *PinState) *verify.SubPenPolicyView {
 	for slug := range st.SubPenPolicyConflicts {
 		slugs[slug] = struct{}{}
 	}
+	allUnverified := make(map[string]bool)
 	for slug := range slugs {
-		if cands := CollectSubPenPolicyCandidates(st, slug); len(cands) > 0 {
+		cands := CollectSubPenPolicyCandidates(st, slug)
+		if len(cands) == 0 {
+			continue
+		}
+		if snapErr == nil {
+			authentic := make([][]byte, 0, len(cands))
+			for _, raw := range cands {
+				if verify.IsAuthenticSubPenPolicy(snap, slug, raw) {
+					authentic = append(authentic, raw)
+				}
+			}
+			if len(authentic) > 0 {
+				view.PoliciesBySlug[slug] = authentic
+			} else {
+				allUnverified[slug] = true
+			}
+		} else {
 			view.PoliciesBySlug[slug] = cands
 		}
 	}
-	maps.Copy(view.MinObservedSeq, st.MinObservedSubPenSeq)
+	for slug, seq := range st.MinObservedSubPenSeq {
+		if seq == 0 || allUnverified[slug] {
+			continue
+		}
+		view.MinObservedSeq[slug] = seq
+	}
+	if len(view.PoliciesBySlug) == 0 && len(view.MinObservedSeq) == 0 {
+		return nil
+	}
 	return view
 }
 
@@ -1067,9 +1231,10 @@ func (m *Manager) BuildSubPenPolicyView(nowUnix int64) *verify.SubPenPolicyView 
 	return BuildSubPenPolicyViewFromPinState(m.state)
 }
 
-// KnownSubPenForLabel reports whether label matches any known SubPenPolicy,
-// SubPenPolicyConflicts entry, MinObservedSubPenSeq watermark, or
-// RevTargetSubPen entry (active or RevokeAll) in the manager's Pen Lock state.
+// KnownSubPenForLabel reports whether label matches any authentic active-key
+// SubPenPolicy, valid MinObservedSubPenSeq watermark, or RevTargetSubPen entry
+// (active or RevokeAll) in the manager's Pen Lock state. Unverified or
+// removed-key blobs never count as a known sub-pen.
 func (m *Manager) KnownSubPenForLabel(label string) bool {
 	if m == nil || label == "" {
 		return false
@@ -1082,10 +1247,20 @@ func (m *Manager) KnownSubPenForLabel(label string) bool {
 	if m.rev.HasSubPenRevocation(label) {
 		return true
 	}
-	if m.state.SubPenPolicies[label] != "" || len(m.state.SubPenPolicyConflicts[label]) > 0 || m.state.MinObservedSubPenSeq[label] > 0 {
-		return true
+	snap, err := m.state.ToAuthoritySnapshot()
+	if err != nil {
+		return m.state.SubPenPolicies[label] != "" || len(m.state.SubPenPolicyConflicts[label]) > 0 || m.state.MinObservedSubPenSeq[label] > 0
 	}
-	return false
+	cands := CollectSubPenPolicyCandidates(m.state, label)
+	for _, raw := range cands {
+		if verify.IsAuthenticSubPenPolicy(snap, label, raw) {
+			return true
+		}
+	}
+	if len(cands) > 0 {
+		return false
+	}
+	return m.state.MinObservedSubPenSeq[label] > 0
 }
 
 // VerifySubPenAccess cryptographically verifies that memberID is authorized
@@ -1150,13 +1325,25 @@ func (m *Manager) NextSubPenPolicySeq(slug string) uint64 {
 	if m.state == nil || !m.state.Enabled {
 		return 1
 	}
-	maxSeq := m.state.MinObservedSubPenSeq[slug]
+	snap, snapErr := m.state.ToAuthoritySnapshot()
+	cands := CollectSubPenPolicyCandidates(m.state, slug)
+	var maxSeq uint64
 	if r, ok := m.rev.RevokedSubPens[slug]; ok && r.MinPolicySeq > maxSeq {
 		maxSeq = r.MinPolicySeq
 	}
-	for _, raw := range CollectSubPenPolicyCandidates(m.state, slug) {
+	hasAuthentic := false
+	for _, raw := range cands {
+		if snapErr == nil && !verify.IsAuthenticSubPenPolicy(snap, slug, raw) {
+			continue
+		}
+		hasAuthentic = true
 		if p, err := penlock.DecodeSubPenPolicy(raw); err == nil && p.PolicySeq > maxSeq {
 			maxSeq = p.PolicySeq
+		}
+	}
+	if len(cands) == 0 || hasAuthentic {
+		if m.state.MinObservedSubPenSeq[slug] > maxSeq {
+			maxSeq = m.state.MinObservedSubPenSeq[slug]
 		}
 	}
 	return maxSeq + 1
@@ -1185,25 +1372,34 @@ func (m *Manager) MergeLocalSubPenPolicy(raw []byte) error {
 	if err != nil {
 		return err
 	}
-	if minSeq := m.state.MinObservedSubPenSeq[p.Slug]; p.PolicySeq < minSeq {
-		return verify.ErrSubPenSeqRollback
-	}
 	nextState := m.state.Clone()
 	nextState.ensureMaps()
+	pruneRemovedKeySubPenSlug(nextState, snap, m.rev, p.Slug)
+	if minSeq := nextState.MinObservedSubPenSeq[p.Slug]; p.PolicySeq < minSeq {
+		return verify.ErrSubPenSeqRollback
+	}
 	canonB64 := base64.StdEncoding.EncodeToString(raw)
 	if existingB64, exists := nextState.SubPenPolicies[p.Slug]; exists && existingB64 != canonB64 {
+		replaceDirectly := true
 		if existingRaw, decErr := base64.StdEncoding.DecodeString(existingB64); decErr == nil {
-			if existingPolicy, cborErr := penlock.DecodeSubPenPolicy(existingRaw); cborErr == nil {
-				if p.PolicySeq < existingPolicy.PolicySeq {
-					return verify.ErrSubPenSeqRollback
-				}
-				if p.PolicySeq == existingPolicy.PolicySeq && p.ContentHash() != existingPolicy.ContentHash() {
-					return verify.ErrSubPenSeqConflict
-				}
-				if p.PolicySeq > existingPolicy.PolicySeq {
-					delete(nextState.SubPenPolicyConflicts, p.Slug)
+			_, existingErr := verify.VerifySubPenPolicy(snap, m.rev, existingRaw, nowUnix, nextState.OwnerWatermarkUnix)
+			if subPenExistingBlocksReplacement(existingErr) {
+				if existingPolicy, cborErr := penlock.DecodeSubPenPolicy(existingRaw); cborErr == nil {
+					replaceDirectly = false
+					if p.PolicySeq < existingPolicy.PolicySeq {
+						return verify.ErrSubPenSeqRollback
+					}
+					if p.PolicySeq == existingPolicy.PolicySeq && p.ContentHash() != existingPolicy.ContentHash() {
+						return verify.ErrSubPenSeqConflict
+					}
+					if p.PolicySeq > existingPolicy.PolicySeq {
+						delete(nextState.SubPenPolicyConflicts, p.Slug)
+					}
 				}
 			}
+		}
+		if replaceDirectly {
+			delete(nextState.SubPenPolicyConflicts, p.Slug)
 		}
 	}
 	nextState.SubPenPolicies[p.Slug] = canonB64
@@ -2153,6 +2349,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 	serverSiteMaxSeq := make(map[string]uint64, len(payload.SiteAttestations))
 	type subPenVersion struct {
 		policySeq uint64
+		expiresAt int64
 		issuedAt  int64
 	}
 	serverSubPenRaw := make(map[string]bool, len(payload.SubPenPolicies))
@@ -2336,10 +2533,27 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 	}
 	enforceDelegatedDeviceCaps(nextState.DeviceAttestations)
 
-	// 3.5. Merge verified SubPenPolicies BEFORE SiteAttestations so sub-pen
-	//      SiteAttestations validate against the freshest synced policies in
-	//      the same sync pass. Retains conflicting same-PolicySeq candidates
-	//      so ResolveSubPenPolicy fails closed with ErrSubPenSeqConflict.
+	// 3.5a. SP-HIGH-07: Prune SubPenPolicies and SubPenPolicyConflicts signed by
+	//       permanently removed authority keys before merging synced policies so
+	//       a removed stolen key cannot permanently poison a namespace or block
+	//       lower-PolicySeq recovery.
+	cachedSubPenSlugs := make(map[string]struct{}, len(nextState.SubPenPolicies)+len(nextState.SubPenPolicyConflicts))
+	for slug := range nextState.SubPenPolicies {
+		cachedSubPenSlugs[slug] = struct{}{}
+	}
+	for slug := range nextState.SubPenPolicyConflicts {
+		cachedSubPenSlugs[slug] = struct{}{}
+	}
+	for _, slug := range sortedMapKeys(cachedSubPenSlugs) {
+		pruneRemovedKeySubPenSlug(nextState, snap, nextRev, slug)
+	}
+
+	// 3.5b. Merge verified SubPenPolicies BEFORE SiteAttestations so sub-pen
+	//       SiteAttestations validate against the freshest synced policies in
+	//       the same sync pass. Verifies cached policies before rollback/conflict
+	//       checks so removed-key or revoked cached policies never block updates,
+	//       while preserving expired higher-seq policies against rollback and
+	//       retaining active-key same-PolicySeq conflicts.
 	touchedSubPens := make(map[string]bool)
 	for _, b64 := range payload.SubPenPolicies {
 		raw, err := base64.StdEncoding.DecodeString(b64)
@@ -2354,8 +2568,10 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		}
 		canonB64 := base64.StdEncoding.EncodeToString(raw)
 		serverSubPenRaw[canonB64] = true
-		if cur, ok := serverSubPenMax[p.Slug]; !ok || p.PolicySeq > cur.policySeq || (p.PolicySeq == cur.policySeq && p.IssuedAt > cur.issuedAt) {
-			serverSubPenMax[p.Slug] = subPenVersion{policySeq: p.PolicySeq, issuedAt: p.IssuedAt}
+		if cur, ok := serverSubPenMax[p.Slug]; !ok ||
+			p.PolicySeq > cur.policySeq ||
+			(p.PolicySeq == cur.policySeq && (p.ExpiresAt > cur.expiresAt || (p.ExpiresAt == cur.expiresAt && p.IssuedAt > cur.issuedAt))) {
+			serverSubPenMax[p.Slug] = subPenVersion{policySeq: p.PolicySeq, expiresAt: p.ExpiresAt, issuedAt: p.IssuedAt}
 		}
 		if minSeq := nextState.MinObservedSubPenSeq[p.Slug]; p.PolicySeq < minSeq {
 			res.RejectedArtifacts++
@@ -2369,27 +2585,35 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 				verifiedServerArtifacts++
 				continue
 			}
+			replaceDirectly := true
 			if existingRaw, decErr := base64.StdEncoding.DecodeString(existingB64); decErr == nil {
-				if existingPolicy, cborErr := penlock.DecodeSubPenPolicy(existingRaw); cborErr == nil {
-					if p.PolicySeq < existingPolicy.PolicySeq {
-						res.RejectedArtifacts++
-						continue
-					}
-					if p.PolicySeq == existingPolicy.PolicySeq {
-						if p.ContentHash() != existingPolicy.ContentHash() {
-							isConflict = true
-							conflicts := nextState.SubPenPolicyConflicts[p.Slug]
-							if !slices.Contains(conflicts, canonB64) && len(conflicts) < 4 {
-								nextState.SubPenPolicyConflicts[p.Slug] = append(conflicts, canonB64)
-							}
-						} else if p.ExpiresAt < existingPolicy.ExpiresAt || (p.ExpiresAt == existingPolicy.ExpiresAt && p.IssuedAt < existingPolicy.IssuedAt) {
+				_, existingErr := verify.VerifySubPenPolicy(snap, nextRev, existingRaw, nowUnix, nextWatermark)
+				if subPenExistingBlocksReplacement(existingErr) {
+					if existingPolicy, cborErr := penlock.DecodeSubPenPolicy(existingRaw); cborErr == nil {
+						replaceDirectly = false
+						if p.PolicySeq < existingPolicy.PolicySeq {
 							res.RejectedArtifacts++
 							continue
 						}
-					} else {
-						delete(nextState.SubPenPolicyConflicts, p.Slug)
+						if p.PolicySeq == existingPolicy.PolicySeq {
+							if p.ContentHash() != existingPolicy.ContentHash() {
+								isConflict = true
+								conflicts := nextState.SubPenPolicyConflicts[p.Slug]
+								if !slices.Contains(conflicts, canonB64) && len(conflicts) < 4 {
+									nextState.SubPenPolicyConflicts[p.Slug] = append(conflicts, canonB64)
+								}
+							} else if p.ExpiresAt < existingPolicy.ExpiresAt || (p.ExpiresAt == existingPolicy.ExpiresAt && p.IssuedAt < existingPolicy.IssuedAt) {
+								res.RejectedArtifacts++
+								continue
+							}
+						} else {
+							delete(nextState.SubPenPolicyConflicts, p.Slug)
+						}
 					}
 				}
+			}
+			if replaceDirectly {
+				delete(nextState.SubPenPolicyConflicts, p.Slug)
 			}
 		}
 		if !isConflict {
@@ -2412,9 +2636,11 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 	subPenView := BuildSubPenPolicyViewFromPinState(nextState)
 
 	// 4. Merge verified SiteAttestations (direct and member stored separately;
-	//    defers IsNodePubKeyRevoked so a revoked winning host or owner_override
-	//    lockout is preserved instead of falling back to a superseded site_seq;
-	//    retains conflicting same-site_seq candidates so ResolveSite fails closed).
+	//    defers IsNodePubKeyRevoked and SubPenPolicy.MemberIDs checks until
+	//    ResolveSiteWithSubPens so a revoked winning host, owner_override lockout,
+	//    or removed sub-pen member at a higher SiteSeq fails closed instead of
+	//    falling back to a superseded site_seq; retains conflicting same-site_seq
+	//    candidates so ResolveSite fails closed).
 	touchedFQDNs := make(map[string]bool)
 	for _, b64 := range payload.SiteAttestations {
 		raw, err := base64.StdEncoding.DecodeString(b64)
@@ -2422,7 +2648,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 			res.RejectedArtifacts++
 			continue
 		}
-		vs, err := verify.VerifySiteAttestationDeferNodeRevocationWithSubPens(snap, nextRev, raw, nowUnix, nextWatermark, subPenView)
+		vs, err := verify.VerifySiteAttestationForSyncWithSubPens(snap, nextRev, raw, nowUnix, nextWatermark, subPenView)
 		if err != nil {
 			res.RejectedArtifacts++
 			continue
@@ -2499,7 +2725,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		cands := CollectSiteCandidates(nextState, fqdn)
 		minSeq := nextState.MinObservedSiteSeq[fqdn]
 		resolved, resolveErr := verify.ResolveSiteWithSubPens(snap, nextRev, fqdn, cands, minSeq, nowUnix, nextWatermark, subPenView)
-		if (resolveErr == nil || errors.Is(resolveErr, verify.ErrSiteUnshared) || errors.Is(resolveErr, verify.ErrRevoked)) && resolved.HighestSeq > minSeq {
+		if (resolveErr == nil || errors.Is(resolveErr, verify.ErrSiteUnshared) || errors.Is(resolveErr, verify.ErrRevoked) || errors.Is(resolveErr, verify.ErrSubPenAccessDenied)) && resolved.HighestSeq > minSeq {
 			nextState.MinObservedSiteSeq[fqdn] = resolved.HighestSeq
 		}
 	}
@@ -2609,7 +2835,8 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 			continue
 		}
 		if srvVer, ok := serverSubPenMax[slug]; ok {
-			if srvVer.policySeq > p.PolicySeq || (srvVer.policySeq == p.PolicySeq && srvVer.issuedAt >= p.IssuedAt) {
+			if srvVer.policySeq > p.PolicySeq ||
+				(srvVer.policySeq == p.PolicySeq && (srvVer.expiresAt > p.ExpiresAt || (srvVer.expiresAt == p.ExpiresAt && srvVer.issuedAt >= p.IssuedAt))) {
 				continue
 			}
 		}
@@ -2811,6 +3038,9 @@ func computeWarningsLocked(st *PinState, snap verify.AuthoritySnapshot, rev veri
 		}
 		raw, err := base64.StdEncoding.DecodeString(st.SubPenPolicies[slug])
 		if err != nil {
+			continue
+		}
+		if !verify.IsAuthenticSubPenPolicy(snap, slug, raw) {
 			continue
 		}
 		if p, err := penlock.DecodeSubPenPolicy(raw); err == nil {
@@ -3460,7 +3690,12 @@ func (m *Manager) RunAutoResign(
 	updatedDevices := make(map[string]string)
 	updatedDelegations := make(map[string]string)
 	updatedSites := make(map[string]string)
-	updatedSubPens := make(map[string]string)
+	type updatedSubPenEntry struct {
+		b64         string
+		policySeq   uint64
+		contentHash [penlock.HashSize]byte
+	}
+	updatedSubPens := make(map[string]updatedSubPenEntry)
 	subPenView := BuildSubPenPolicyViewFromPinState(stSnap)
 
 	// Direct DeviceAttestations only (delegated devices refresh via MemberDelegation).
@@ -3633,7 +3868,11 @@ func (m *Manager) RunAutoResign(
 			return nil, fmt.Errorf("penlock/runtime: sign auto-resigned subpen policy %s: %w", slug, err)
 		}
 		b64 := base64.StdEncoding.EncodeToString(signedRaw)
-		updatedSubPens[slug] = b64
+		updatedSubPens[slug] = updatedSubPenEntry{
+			b64:         b64,
+			policySeq:   prior.PolicySeq,
+			contentHash: prior.ContentHash(),
+		}
 		upload.SubPenPolicies = append(upload.SubPenPolicies, b64)
 		report.ResignedSubPenPolicies++
 	}
@@ -3680,10 +3919,17 @@ func (m *Manager) RunAutoResign(
 			}
 		}
 	}
-	for slug, v := range updatedSubPens {
-		if nextState.SubPenPolicies[slug] == stSnap.SubPenPolicies[slug] {
-			nextState.SubPenPolicies[slug] = v
+	for slug, u := range updatedSubPens {
+		if nextState.SubPenPolicies[slug] != stSnap.SubPenPolicies[slug] {
+			continue
 		}
+		if m.rev.IsSubPenDeleted(slug) || m.rev.IsSubPenPolicyRevoked(slug, u.policySeq, u.contentHash) {
+			continue
+		}
+		if nextState.MinObservedSubPenSeq[slug] > u.policySeq {
+			continue
+		}
+		nextState.SubPenPolicies[slug] = u.b64
 	}
 	nextState.OwnerWatermarkUnix = verify.AdvanceOwnerWatermark(nextState.OwnerWatermarkUnix, nowUnix, nowUnix, true)
 	if nowUnix > nextState.LastSyncedUnix {

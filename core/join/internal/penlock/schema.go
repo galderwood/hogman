@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -45,6 +46,9 @@ const (
 
 	// MaxDeviceLabelBytes caps optional DeviceLabel UTF-8 byte length.
 	MaxDeviceLabelBytes = 256
+
+	// MaxResolvedPolicyHashes caps RevocationTarget.ResolvedPolicyHashes.
+	MaxResolvedPolicyHashes = 16
 )
 
 var (
@@ -127,15 +131,16 @@ type RevocationEntry struct {
 // barrier inside a RevocationEntry. Optional fields are strictly mutually
 // exclusive according to TargetType.
 type RevocationTarget struct {
-	TargetType    string `cbor:"1,keyasint"`
-	MemberID      string `cbor:"2,keyasint,omitempty"`
-	PubKey        []byte `cbor:"3,keyasint,omitempty"`
-	FQDN          string `cbor:"4,keyasint,omitempty"`
-	MinRoleEpoch  uint64 `cbor:"5,keyasint,omitempty"`
-	MinSiteSeq    uint64 `cbor:"6,keyasint,omitempty"`
-	SubPenSlug    string `cbor:"7,keyasint,omitempty"`
-	MinPolicySeq  uint64 `cbor:"8,keyasint,omitempty"`
-	MinPolicyHash []byte `cbor:"9,keyasint,omitempty"`
+	TargetType           string   `cbor:"1,keyasint"`
+	MemberID             string   `cbor:"2,keyasint,omitempty"`
+	PubKey               []byte   `cbor:"3,keyasint,omitempty"`
+	FQDN                 string   `cbor:"4,keyasint,omitempty"`
+	MinRoleEpoch         uint64   `cbor:"5,keyasint,omitempty"`
+	MinSiteSeq           uint64   `cbor:"6,keyasint,omitempty"`
+	SubPenSlug           string   `cbor:"7,keyasint,omitempty"`
+	MinPolicySeq         uint64   `cbor:"8,keyasint,omitempty"`
+	MinPolicyHash        []byte   `cbor:"9,keyasint,omitempty"`
+	ResolvedPolicyHashes [][]byte `cbor:"10,keyasint,omitempty"`
 }
 
 // SubPenPolicy binds a sub-pen slug inside a locked parent pen to its sorted,
@@ -262,6 +267,12 @@ func SubPenContentHash(penZone, slug string, memberIDs []string) [HashSize]byte 
 // ContentHash returns the canonical content hash of this SubPenPolicy.
 func (p SubPenPolicy) ContentHash() [HashSize]byte {
 	return SubPenContentHash(p.PenZone, p.Slug, p.MemberIDs)
+}
+
+// HasMember reports whether memberID is present in the sorted MemberIDs list.
+func (p SubPenPolicy) HasMember(memberID string) bool {
+	_, found := slices.BinarySearch(p.MemberIDs, memberID)
+	return found
 }
 
 // SiteRelativeLabels parses and validates the relative DNS labels of fqdn under
@@ -536,7 +547,7 @@ func (t RevocationTarget) ValidateForZone(penZone string) error {
 			return err
 		}
 		if len(t.PubKey) != 0 || t.FQDN != "" || t.MinSiteSeq != 0 ||
-			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 {
+			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 || len(t.ResolvedPolicyHashes) != 0 {
 			return fmt.Errorf("%w: member revocation target must not set pubkey, fqdn, min_site_seq, or subpen fields", ErrInvalidSchema)
 		}
 		if t.MinRoleEpoch > math.MaxInt64 {
@@ -549,7 +560,7 @@ func (t RevocationTarget) ValidateForZone(penZone string) error {
 			return fmt.Errorf("%w: %s revocation target requires 32-byte pubkey", ErrInvalidSchema, t.TargetType)
 		}
 		if t.MemberID != "" || t.FQDN != "" || t.MinRoleEpoch != 0 || t.MinSiteSeq != 0 ||
-			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 {
+			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 || len(t.ResolvedPolicyHashes) != 0 {
 			return fmt.Errorf("%w: %s revocation target must not set member_id, fqdn, min_role_epoch, min_site_seq, or subpen fields", ErrInvalidSchema, t.TargetType)
 		}
 		return nil
@@ -559,7 +570,7 @@ func (t RevocationTarget) ValidateForZone(penZone string) error {
 			return err
 		}
 		if t.MemberID != "" || len(t.PubKey) != 0 || t.MinRoleEpoch != 0 ||
-			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 {
+			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 || len(t.ResolvedPolicyHashes) != 0 {
 			return fmt.Errorf("%w: site revocation target must not set member_id, pubkey, min_role_epoch, or subpen fields", ErrInvalidSchema)
 		}
 		if t.MinSiteSeq > math.MaxInt64 {
@@ -581,8 +592,25 @@ func (t RevocationTarget) ValidateForZone(penZone string) error {
 			if len(t.MinPolicyHash) != 0 {
 				return fmt.Errorf("%w: subpen RevokeAll target (min_policy_seq == 0) must not set min_policy_hash", ErrInvalidSchema)
 			}
-		} else if len(t.MinPolicyHash) != 0 && len(t.MinPolicyHash) != HashSize {
-			return fmt.Errorf("%w: subpen min_policy_hash must be 0 or %d bytes", ErrInvalidSchema, HashSize)
+		} else if len(t.MinPolicyHash) != HashSize {
+			return fmt.Errorf("%w: subpen min_policy_hash must be %d bytes when min_policy_seq >= 1", ErrInvalidSchema, HashSize)
+		}
+		if t.MinPolicySeq <= 1 {
+			if len(t.ResolvedPolicyHashes) != 0 {
+				return fmt.Errorf("%w: subpen resolved_policy_hashes forbidden when min_policy_seq <= 1", ErrInvalidSchema)
+			}
+		} else if len(t.ResolvedPolicyHashes) > 0 {
+			if len(t.ResolvedPolicyHashes) > MaxResolvedPolicyHashes {
+				return fmt.Errorf("%w: subpen resolved_policy_hashes count %d exceeds max %d", ErrInvalidSchema, len(t.ResolvedPolicyHashes), MaxResolvedPolicyHashes)
+			}
+			for i, h := range t.ResolvedPolicyHashes {
+				if len(h) != HashSize {
+					return fmt.Errorf("%w: subpen resolved_policy_hashes[%d] must be %d bytes", ErrInvalidSchema, i, HashSize)
+				}
+				if i > 0 && bytes.Compare(t.ResolvedPolicyHashes[i-1], h) >= 0 {
+					return fmt.Errorf("%w: subpen resolved_policy_hashes must be strictly ascending with no duplicates", ErrInvalidSchema)
+				}
+			}
 		}
 		return nil
 

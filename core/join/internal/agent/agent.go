@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/ipn/ipnstate"
@@ -84,9 +85,10 @@ type Agent struct {
 	rpcNonces  map[string]time.Time
 	relinkMu   sync.Mutex
 
-	penLockSyncMu       sync.Mutex
-	penLockLastSyncAt   time.Time
-	penLockSyncInFlight chan struct{}
+	penLockSyncMu            sync.Mutex
+	penLockLastSyncAt        time.Time
+	penLockSyncInFlight      chan struct{}
+	initialSubPenSeedPending atomic.Bool
 
 	localDashMu                 sync.RWMutex
 	adminIdentity               *state.AdminIdentity

@@ -168,6 +168,11 @@ func validateAutoAttestShareFQDN(fqdn, zone, subPen string, private bool, reques
 		}
 		return nil
 	}
+	if normSubPen != "" {
+		if !strings.HasSuffix(label, "."+normSubPen) || strings.Count(label, ".") != 1 {
+			return fmt.Errorf("sub-pen share fqdn %q must be a single label under %s.%s", normFQDN, normSubPen, normZone)
+		}
+	}
 	wantName := strings.ToLower(strings.TrimSpace(requestedName))
 	if wantName == "" || !strings.EqualFold(normFQDN, wantName+suffix) {
 		return fmt.Errorf("share fqdn %q does not match requested name %q", normFQDN, wantName+suffix)
@@ -184,6 +189,7 @@ func buildLocalSiteAttestReq(zone, fqdn, nodePubHex, deviceLabel, subPen string,
 		FQDN:               strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), "."),
 		NodePubKeyHex:      strings.TrimSpace(nodePubHex),
 		OwnerOverride:      &ownerOverride,
+		ExpectedSubPen:     strings.ToLower(strings.TrimSpace(subPen)),
 		DeviceLabel:        strings.TrimSpace(deviceLabel),
 		EnsureServerDevice: true,
 		RefuseRebind:       !private,
@@ -386,10 +392,17 @@ func resolveServerPenSummary(pens []hostd.PenSummary, rawPen string) (*hostd.Pen
 }
 
 func validateShareStartSpec(name, what string, o options) (hostd.ShareSpec, error) {
-	subPen := strings.ToLower(strings.TrimSpace(o.subPen))
-	if subPen != "" {
+	var subPen string
+	if strings.TrimSpace(o.subPen) != "" {
+		if err := RejectSeedBearingArgv(o.subPen); err != nil {
+			return hostd.ShareSpec{}, err
+		}
+		if mayContainSecretArg(o.subPen) {
+			return hostd.ShareSpec{}, usageErrorf("invalid --subpen")
+		}
+		subPen = strings.ToLower(strings.TrimSpace(o.subPen))
 		if err := penlock.ValidateSubPenSlug(subPen); err != nil {
-			return hostd.ShareSpec{}, usageErrorf("invalid --subpen %q: %v", o.subPen, err)
+			return hostd.ShareSpec{}, usageErrorf("invalid --subpen %q: %v", subPen, err)
 		}
 	}
 	cleanName := strings.ToLower(strings.TrimSpace(name))
@@ -948,10 +961,17 @@ func resolveStopTarget(pens []hostd.PenSummary, name, rawPen, rawSubPen string) 
 	if cleanArg == "" {
 		return "", "", usageErrorf("usage: %s share stop <name> [--pen ZONE] [--subpen SLUG] [--force]", cliBinaryName())
 	}
-	subPen := strings.ToLower(strings.TrimSpace(rawSubPen))
-	if subPen != "" {
+	var subPen string
+	if strings.TrimSpace(rawSubPen) != "" {
+		if err := RejectSeedBearingArgv(rawSubPen); err != nil {
+			return "", "", err
+		}
+		if mayContainSecretArg(rawSubPen) {
+			return "", "", usageErrorf("invalid --subpen")
+		}
+		subPen = strings.ToLower(strings.TrimSpace(rawSubPen))
 		if err := penlock.ValidateSubPenSlug(subPen); err != nil {
-			return "", "", usageErrorf("invalid --subpen %q: %v", rawSubPen, err)
+			return "", "", usageErrorf("invalid --subpen %q: %v", subPen, err)
 		}
 	}
 	q, err := resolveServerPenQuery(rawPen)
@@ -961,25 +981,38 @@ func resolveStopTarget(pens []hostd.PenSummary, name, rawPen, rawSubPen string) 
 	if len(pens) == 0 {
 		return "", "", errorf("this computer isn't set up as a Hogman server yet")
 	}
-	qualifyForZone := func(arg, z string) string {
+	qualifyForZone := func(arg, z string) (string, error) {
 		normZ := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(z), "."))
 		fqdn := arg
-		if subPen != "" && !strings.HasSuffix(fqdn, "."+normZ) {
-			if !strings.HasSuffix(fqdn, "."+subPen) {
+		if subPen != "" {
+			if strings.HasSuffix(fqdn, "."+normZ) {
+				rel := strings.TrimSuffix(fqdn, "."+normZ)
+				if !strings.HasSuffix(rel, "."+subPen) || strings.Count(rel, ".") != 1 {
+					return "", usageErrorf("share %q does not belong to sub-pen %q", arg, subPen)
+				}
+			} else if strings.Contains(fqdn, ".") {
+				if !strings.HasSuffix(fqdn, "."+subPen) || strings.Count(fqdn, ".") != 1 {
+					return "", usageErrorf("share %q does not belong to sub-pen %q", arg, subPen)
+				}
+			} else {
 				fqdn = fqdn + "." + subPen
 			}
 		}
 		if fqdn != normZ && !strings.HasSuffix(fqdn, "."+normZ) {
 			fqdn = fqdn + "." + normZ
 		}
-		return fqdn
+		return fqdn, nil
 	}
 	if q != "" || len(pens) == 1 {
 		p, err := resolveServerPenSummary(pens, q)
 		if err != nil {
 			return "", "", err
 		}
-		return p.Zone, qualifyForZone(cleanArg, p.Zone), nil
+		fqdn, err := qualifyForZone(cleanArg, p.Zone)
+		if err != nil {
+			return "", "", err
+		}
+		return p.Zone, fqdn, nil
 	}
 
 	// Multiple server pens and no --pen / HOGMAN_PEN: match <name> across pens if unambiguous.
@@ -988,8 +1021,19 @@ func resolveStopTarget(pens []hostd.PenSummary, name, rawPen, rawSubPen string) 
 		fqdn string
 	}
 	var hits []hit
+	var firstSubPenErr error
 	for _, p := range pens {
-		candFQDN := qualifyForZone(cleanArg, p.Zone)
+		candFQDN, qerr := qualifyForZone(cleanArg, p.Zone)
+		if qerr != nil {
+			normZ := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(p.Zone), "."))
+			if strings.HasSuffix(cleanArg, "."+normZ) {
+				return "", "", qerr
+			}
+			if firstSubPenErr == nil {
+				firstSubPenErr = qerr
+			}
+			continue
+		}
 		if p.ConsoleEnabled && p.ConsoleFQDN != "" && strings.EqualFold(p.ConsoleFQDN, candFQDN) {
 			hits = append(hits, hit{zone: p.Zone, fqdn: p.ConsoleFQDN})
 			continue
@@ -1001,6 +1045,9 @@ func resolveStopTarget(pens []hostd.PenSummary, name, rawPen, rawSubPen string) 
 				break
 			}
 		}
+	}
+	if len(hits) == 0 && firstSubPenErr != nil {
+		return "", "", firstSubPenErr
 	}
 	if len(hits) == 1 {
 		return hits[0].zone, hits[0].fqdn, nil

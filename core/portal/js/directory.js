@@ -1,10 +1,56 @@
 import { copyToClipboard, el, isValidHostname, presenceBadge } from './dom.js';
 
 const SUBPEN_SLUG_RE = /^[a-z][a-z0-9-]{0,30}[a-z0-9]$/;
+const DNS_SINGLE_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const RESERVED_SUBPEN_SLUGS = new Set([
+  'home',
+  'ns',
+  'control',
+  'derp',
+  'api',
+  'gate',
+  'www',
+  'my',
+  'nodes',
+  'registrar',
+  'search',
+  'join',
+  'admin',
+  '_acme-challenge',
+  'hogman',
+  'hog',
+  'pen',
+]);
 
 function cleanSubPenSlug(raw) {
   const s = String(raw || '').trim().toLowerCase();
-  return SUBPEN_SLUG_RE.test(s) ? s : '';
+  if (!SUBPEN_SLUG_RE.test(s)) return '';
+  if (RESERVED_SUBPEN_SLUGS.has(s) || /^ns[0-9]+$/.test(s) || s.startsWith('admin-')) return '';
+  return s;
+}
+
+export function resolveScopedZone(doc, rawZone, win = null) {
+  const explicit = String(rawZone || '').trim().toLowerCase().replace(/\.$/, '');
+  const validExplicit = explicit && isValidHostname(explicit) && explicit.includes('.') ? explicit : '';
+
+  const rawLocHost = (doc && doc.location && typeof doc.location.hostname === 'string' && doc.location.hostname)
+    || (win && win.location && typeof win.location.hostname === 'string' && win.location.hostname)
+    || '';
+  const locHost = String(rawLocHost).trim().toLowerCase().replace(/\.$/, '');
+  if (locHost) {
+    if (!isValidHostname(locHost) || !locHost.startsWith('home.')) {
+      return '';
+    }
+    const locZone = locHost.slice('home.'.length);
+    if (!locZone || !locZone.includes('.') || !isValidHostname(locZone)) {
+      return '';
+    }
+    if (explicit && explicit !== locZone) {
+      return '';
+    }
+    return locZone;
+  }
+  return validExplicit;
 }
 
 function buildSiteItem(doc, s, { clipboard, nowMs }) {
@@ -53,22 +99,31 @@ export function renderDirectory(doc, sites, optsOrNowMs = {}) {
     nowMs = Date.now(),
     clipboard = globalThis.navigator?.clipboard,
     zone = '',
+    win = null,
   } = opts;
-  const cleanZone = isValidHostname(zone) ? String(zone).trim().toLowerCase() : '';
+  const cleanZone = resolveScopedZone(doc, zone, win);
   const $ = id => doc.getElementById(id);
   const rawList = Array.isArray(sites) ? sites : [];
-  const list = rawList.filter(s => {
+  // SP-MED-17: Fail closed when zone cannot be determined (render 0 sites)
+  // and enforce strict single non-punycode DNS label <app>.<slug>.<zone> for sub-pens.
+  const list = !cleanZone ? [] : rawList.filter(s => {
     if (!s || s.unlisted || !isValidHostname(s.name)) return false;
-    const cleanHost = s.name.trim().toLowerCase();
-    if (cleanZone) {
-      if (!cleanHost.endsWith('.' + cleanZone) || cleanHost === 'home.' + cleanZone) {
-        return false;
-      }
+    const cleanHost = s.name.trim().toLowerCase().replace(/\.$/, '');
+    const zoneSuffix = '.' + cleanZone;
+    if (!cleanHost.endsWith(zoneSuffix) || cleanHost === 'home' + zoneSuffix || cleanHost.length <= zoneSuffix.length) {
+      return false;
+    }
+    const rel = cleanHost.slice(0, -zoneSuffix.length);
+    const relLabels = rel.split('.');
+    if (relLabels.some(lbl => !DNS_SINGLE_LABEL_RE.test(lbl) || lbl.startsWith('xn--'))) {
+      return false;
     }
     const slug = cleanSubPenSlug(s.subpen);
     if (s.subpen && !slug) return false;
-    if (slug && cleanZone && !cleanHost.endsWith('.' + slug + '.' + cleanZone)) {
-      return false;
+    if (slug) {
+      if (relLabels.length !== 2 || relLabels[1] !== slug) {
+        return false;
+      }
     }
     return true;
   });

@@ -108,6 +108,7 @@
     subpenDeleteOpen: false,
     subpenDeleteTarget: "",
     subpenDeleteForce: false,
+    subpenDeleteShownShareCount: 0,
     subpenMemberSearch: "",
     subpenPendingForceRemove: null, // { slug, handle, isSelf, activeShares }
     subpenFeedback: null, // { slug, text }
@@ -1087,8 +1088,20 @@
     return false;
   }
 
+  function showSubPenActionToast(baseMsg, res) {
+    const warnings = Array.isArray(res && res.warnings)
+      ? res.warnings.map((w) => String(w || "").trim()).filter(Boolean)
+      : [];
+    if (warnings.length > 0) {
+      showToast(baseMsg + " Warning: " + warnings.join(" "));
+      return;
+    }
+    showToast(baseMsg);
+  }
+
   function normalizeSubPen(raw) {
-    const slug = String((raw && raw.slug) || "").trim().toLowerCase();
+    const rawSlug = String((raw && raw.slug) || "").trim().toLowerCase();
+    const slug = rawSlug && !validateSubPenSlugClient(rawSlug) ? rawSlug : "";
     const rawDisplayName = String((raw && raw.display_name) || "").trim();
     const description = String((raw && raw.description) || "").trim();
     const members = Array.isArray(raw && raw.members)
@@ -1309,8 +1322,18 @@
     const rawRmID = raw.remove_device_id !== undefined ? raw.remove_device_id : raw.device_id;
     const removeDeviceID = rawRmID && Number(rawRmID) > 0 ? Number(rawRmID) : null;
     const url = safePenSiteURL(fqdn, zone) || "";
-    const subpen = String(raw.subpen || "").trim().toLowerCase();
-    const subpenName = String(raw.subpen_name || "").trim();
+    const rawSubPen = String(raw.subpen || "").trim().toLowerCase();
+    const normZone = String(zone || "").trim().toLowerCase().replace(/\.$/, "");
+    const normHost = String(fqdn || "").trim().toLowerCase().replace(/\.$/, "");
+    let subpen = "";
+    if (rawSubPen && normZone && !validateSubPenSlugClient(rawSubPen) && normHost.endsWith("." + normZone)) {
+      const rel = normHost.slice(0, -(normZone.length + 1));
+      const labels = rel.split(".");
+      if (labels.length === 2 && labels[1] === rawSubPen && DNS_LABEL_RE.test(labels[0]) && !labels[0].startsWith("xn--")) {
+        subpen = rawSubPen;
+      }
+    }
+    const subpenName = subpen ? String(raw.subpen_name || "").trim() : "";
     return {
       raw,
       fqdn,
@@ -1495,6 +1518,7 @@
       state.subpenEditOpen = false;
       state.subpenDeleteOpen = false;
       state.subpenDeleteForce = false;
+      state.subpenDeleteShownShareCount = 0;
       state.subpenMemberSearch = "";
       state.subpenPendingForceRemove = null;
       if (state.subpenFeedback && state.subpenFeedback.slug !== clean) {
@@ -1662,6 +1686,7 @@
     state.subpenDeleteOpen = false;
     state.subpenDeleteTarget = "";
     state.subpenDeleteForce = false;
+    state.subpenDeleteShownShareCount = 0;
     state.subpenMemberSearch = "";
     state.subpenPendingForceRemove = null;
     state.subpenFeedback = null;
@@ -2566,9 +2591,10 @@
         state.subpenPendingForceRemove = null;
         const rel = Array.isArray(res && res.released_shares) ? res.released_shares.length : shares.length;
         const stoppedMsg = rel > 0 ? " Stopped " + rel + (rel === 1 ? " share." : " shares.") : "";
-        showToast(
+        showSubPenActionToast(
           (pending.isSelf ? "Left " + pending.slug + "." : "Removed " + pending.handle + " from " + pending.slug + ".") +
-            stoppedMsg
+            stoppedMsg,
+          res
         );
         await refreshCurrentPen(true);
         loadMyServers(true);
@@ -2598,13 +2624,16 @@
     try {
       const payload = { slug: cleanSlug, handle: cleanHandle };
       if (role) payload.role = role;
-      await apiPost(penAPI("/subpens/add-member"), payload);
+      const res = await apiPost(penAPI("/subpens/add-member"), payload);
       state.subpenFeedback = {
         slug: cleanSlug,
         text:
           feedbackText ||
           cleanHandle + " now has access to " + cleanSlug + " — no setup or code needed on their device.",
       };
+      if (Array.isArray(res && res.warnings) && res.warnings.length > 0) {
+        showSubPenActionToast("Added " + cleanHandle + " to " + cleanSlug + ".", res);
+      }
       await refreshCurrentPen(true);
       loadMyServers(true);
     } catch (err) {
@@ -2630,12 +2659,12 @@
       triggerBtn.textContent = isSelf ? "Leaving…" : "Removing…";
     }
     try {
-      await apiPost(penAPI("/subpens/remove-member"), {
+      const res = await apiPost(penAPI("/subpens/remove-member"), {
         slug: cleanSlug,
         handle: cleanHandle,
       });
       state.subpenPendingForceRemove = null;
-      showToast(isSelf ? "Left " + cleanSlug + "." : "Removed " + cleanHandle + " from " + cleanSlug + ".");
+      showSubPenActionToast(isSelf ? "Left " + cleanSlug + "." : "Removed " + cleanHandle + " from " + cleanSlug + ".", res);
       await refreshCurrentPen(true);
       loadMyServers(true);
     } catch (err) {
@@ -2784,6 +2813,7 @@
   function resetSubPenDeleteForm() {
     state.subpenDeleteOpen = false;
     state.subpenDeleteForce = false;
+    state.subpenDeleteShownShareCount = 0;
     if (els.subpenDeleteForm) els.subpenDeleteForm.hidden = true;
     if (els.subpenDeleteOpenRow) els.subpenDeleteOpenRow.hidden = false;
     if (els.subpenDeleteError) els.subpenDeleteError.hidden = true;
@@ -2998,6 +3028,7 @@
 
         const right = el("div", "row-right");
         if (me.isOwner) {
+          const canSetRole = canCreateOrDeleteSubPen();
           const nextRole = m.role === "admin" ? "member" : "admin";
           const roleBtn = el(
             "button",
@@ -3005,23 +3036,28 @@
             m.role === "admin" ? "Make member" : "Make admin"
           );
           roleBtn.type = "button";
-          roleBtn.addEventListener("click", async () => {
+          if (!canSetRole) {
             roleBtn.disabled = true;
-            roleBtn.textContent = "Updating…";
-            try {
-              await apiPost(penAPI("/subpens/set-role"), {
-                slug: sp.slug,
-                handle: m.handle,
-                role: nextRole,
-              });
-              showToast("Updated " + m.handle + " to " + nextRole + " in " + sp.slug + ".");
-              await refreshCurrentPen(true);
-            } catch (err) {
-              showToast("Could not update role: " + err.message, { isError: true });
-              roleBtn.disabled = false;
-              roleBtn.textContent = m.role === "admin" ? "Make member" : "Make admin";
-            }
-          });
+            roleBtn.title = "Use your main device with Pen Lock signing enabled to change sub-pen roles.";
+          } else {
+            roleBtn.addEventListener("click", async () => {
+              roleBtn.disabled = true;
+              roleBtn.textContent = "Updating…";
+              try {
+                const res = await apiPost(penAPI("/subpens/set-role"), {
+                  slug: sp.slug,
+                  handle: m.handle,
+                  role: nextRole,
+                });
+                showSubPenActionToast("Updated " + m.handle + " to " + nextRole + " in " + sp.slug + ".", res);
+                await refreshCurrentPen(true);
+              } catch (err) {
+                showToast("Could not update role: " + err.message, { isError: true });
+                roleBtn.disabled = false;
+                roleBtn.textContent = m.role === "admin" ? "Make member" : "Make admin";
+              }
+            });
+          }
           right.appendChild(roleBtn);
         }
 
@@ -4364,12 +4400,19 @@
 
   function deriveSubPenSummariesForZone(zone, rawPenSubPens) {
     if (Array.isArray(rawPenSubPens)) {
-      return rawPenSubPens
-        .filter((sp) => sp && sp.slug && sp.can_share !== false)
-        .map((sp) => ({
-          slug: String(sp.slug).trim().toLowerCase(),
+      const seen = new Set();
+      const out = [];
+      rawPenSubPens.forEach((sp) => {
+        if (!sp || !sp.slug || sp.can_share === false) return;
+        const slug = String(sp.slug).trim().toLowerCase();
+        if (validateSubPenSlugClient(slug) || seen.has(slug)) return;
+        seen.add(slug);
+        out.push({
+          slug: slug,
           display_name: String(sp.display_name || "").trim(),
-        }));
+        });
+      });
+      return out;
     }
     const activeZ = String(state.activeZone || "").trim().toLowerCase().replace(/\.$/, "");
     if (zone && zone === activeZ && state.overview && Array.isArray(state.overview.subpens)) {
@@ -4391,7 +4434,7 @@
     const seen = new Set();
     rawPens.forEach((p) => {
       const z = String((p && p.zone) || "").trim().toLowerCase().replace(/\.$/, "");
-      if (!z || seen.has(z)) return;
+      if (!z || z.includes("|") || seen.has(z)) return;
       const verified = p.verified_in_pen === undefined ? z === primaryZone : Boolean(p.verified_in_pen);
       const canShare = p.can_share === undefined ? verified : Boolean(p.can_share);
       if (!verified || !canShare) return;
@@ -4404,7 +4447,7 @@
         subpens: deriveSubPenSummariesForZone(z, p.subpens),
       });
     });
-    if (!shareable.length && primaryZone) {
+    if (!shareable.length && primaryZone && !primaryZone.includes("|")) {
       shareable.push({
         zone: primaryZone,
         short_name: shortPenLabel(primaryZone),
@@ -4506,8 +4549,10 @@
     const pens = getShareablePensForActiveMachine();
     const rawVal = String((selectEl && selectEl.value) || "").trim().toLowerCase();
     const sepIdx = rawVal.indexOf("|");
+    const hasExtraSep = sepIdx >= 0 && rawVal.indexOf("|", sepIdx + 1) >= 0;
     const zoneVal = sepIdx >= 0 ? rawVal.slice(0, sepIdx) : rawVal;
-    const subpenVal = sepIdx >= 0 ? rawVal.slice(sepIdx + 1) : "";
+    const rawSubPenVal = sepIdx >= 0 && !hasExtraSep ? rawVal.slice(sepIdx + 1) : "";
+    const subpenVal = rawSubPenVal && !validateSubPenSlugClient(rawSubPenVal) ? rawSubPenVal : "";
 
     const match = pens.find((p) => p.zone === zoneVal) || (pens.length > 0 ? pens[0] : null);
     if (match) {
@@ -6085,13 +6130,13 @@
         els.subpenEditSaveBtn.textContent = "Saving…";
       }
       try {
-        await apiPost(penAPI("/subpens/update"), {
+        const res = await apiPost(penAPI("/subpens/update"), {
           slug: sp.slug,
           display_name: displayName,
           description: description,
         });
         state.subpenEditOpen = false;
-        showToast("Updated " + sp.slug + ".");
+        showSubPenActionToast("Updated " + sp.slug + ".", res);
         await refreshCurrentPen(true);
         loadMyServers(true);
       } catch (err) {
@@ -6144,6 +6189,15 @@
   if (els.subpenDeleteOpenBtn) {
     els.subpenDeleteOpenBtn.addEventListener("click", () => {
       if (!canCreateOrDeleteSubPen()) return;
+      const sp = findSubPen(state.activeSubPenSlug);
+      const ov = state.overview || {};
+      const penZone = (getPenInfo() || {}).zone || "";
+      const liveSitesCount = sp
+        ? (Array.isArray(ov.sites) ? ov.sites : [])
+            .map((s) => normalizeSite(s, penZone))
+            .filter((s) => s.subpen === sp.slug).length
+        : 0;
+      state.subpenDeleteShownShareCount = sp ? Math.max(sp.shareCount, liveSitesCount) : 0;
       state.subpenDeleteOpen = true;
       if (els.subpenDeleteOpenRow) els.subpenDeleteOpenRow.hidden = true;
       if (els.subpenDeleteForm) els.subpenDeleteForm.hidden = false;
@@ -6184,9 +6238,9 @@
         els.subpenDeleteSubmitBtn.disabled = true;
         els.subpenDeleteSubmitBtn.textContent = "Deleting…";
       }
-      const shouldForce = sp.shareCount > 0 || state.subpenDeleteForce;
+      const shouldForce = state.subpenDeleteForce || (state.subpenDeleteShownShareCount > 0 && sp.shareCount > 0);
       try {
-        await apiPost(penAPI("/subpens/delete"), {
+        const res = await apiPost(penAPI("/subpens/delete"), {
           slug: sp.slug,
           force: shouldForce,
         });
@@ -6195,7 +6249,7 @@
         state.activeSubPenSlug = "";
         state.subpenFeedback = null;
         state.subpenPendingForceRemove = null;
-        showToast("Deleted sub-pen " + deletedSlug + ".");
+        showSubPenActionToast("Deleted sub-pen " + deletedSlug + ".", res);
         setActiveView("home");
         await refreshCurrentPen(true);
         loadMyServers(true);
@@ -6285,7 +6339,7 @@
         await refreshCurrentPen(true);
         loadMyServers(true);
         openSubPenView(createdSlug);
-        showToast("Created sub-pen " + createdSlug + ".");
+        showSubPenActionToast("Created sub-pen " + createdSlug + ".", res);
       } catch (err) {
         if (els.createSubpenError) {
           els.createSubpenError.textContent = err.message;

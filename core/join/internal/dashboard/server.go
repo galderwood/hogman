@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/galderwood/hogman/core/join/internal/agent"
@@ -1819,6 +1820,24 @@ func (s *Server) handleMachineStopShare(w http.ResponseWriter, r *http.Request) 
 	s.proxyAgentJSON(w, r, pen, 30*time.Second, http.MethodPost, "/pen-lock/dashboard/machine/stop-share", req)
 }
 
+const (
+	maxSubPenDisplayNameRunes = 64
+	maxSubPenDescriptionRunes = 240
+)
+
+func validateSubPenTextField(field, raw string, maxRunes int) (string, error) {
+	s := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(s) > maxRunes {
+		return "", fmt.Errorf("%s exceeds %d characters", field, maxRunes)
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return "", fmt.Errorf("%s contains disallowed control characters", field)
+		}
+	}
+	return s, nil
+}
+
 func (s *Server) handleSubPenCreate(w http.ResponseWriter, r *http.Request) {
 	pen, ok := s.resolvePen(w, r)
 	if !ok {
@@ -1834,8 +1853,15 @@ func (s *Server) handleSubPenCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
 		return
 	}
-	req.DisplayName = strings.TrimSpace(req.DisplayName)
-	req.Description = strings.TrimSpace(req.Description)
+	var err error
+	if req.DisplayName, err = validateSubPenTextField("display_name", req.DisplayName, maxSubPenDisplayNameRunes); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	if req.Description, err = validateSubPenTextField("description", req.Description, maxSubPenDescriptionRunes); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
 	if len(req.MemberHandles) > 0 {
 		handles := make([]string, 0, len(req.MemberHandles))
 		for _, h := range req.MemberHandles {
@@ -1872,6 +1898,22 @@ func (s *Server) handleSubPenUpdate(w http.ResponseWriter, r *http.Request) {
 	if req.DisplayName == nil && req.Description == nil {
 		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "display_name or description is required"})
 		return
+	}
+	if req.DisplayName != nil {
+		clean, err := validateSubPenTextField("display_name", *req.DisplayName, maxSubPenDisplayNameRunes)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+			return
+		}
+		req.DisplayName = &clean
+	}
+	if req.Description != nil {
+		clean, err := validateSubPenTextField("description", *req.Description, maxSubPenDescriptionRunes)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+			return
+		}
+		req.Description = &clean
 	}
 	s.proxyAgentJSON(w, r, pen, 15*time.Second, http.MethodPost, "/pen-lock/dashboard/subpens/update", req)
 }
@@ -1977,12 +2019,14 @@ func serverSubPenSummariesForOverview(ov *agent.DashboardOverviewDTO, penCanShar
 	if ov == nil || len(ov.SubPens) == 0 {
 		return nil
 	}
+	seen := make(map[string]bool, len(ov.SubPens))
 	out := make([]ServerSubPenSummary, 0, len(ov.SubPens))
 	for _, sp := range ov.SubPens {
 		slug := strings.ToLower(strings.TrimSpace(sp.Slug))
-		if slug == "" {
+		if penlock.ValidateSubPenSlug(slug) != nil || seen[slug] {
 			continue
 		}
+		seen[slug] = true
 		canShare := false
 		if penCanShare {
 			if ov.Pen.PenLockEnabled {
@@ -2723,6 +2767,8 @@ func (s *Server) ServerOverview(ctx context.Context, primaryZone, consoleFQDN st
 		for k, v := range rp {
 			entry[k] = v
 		}
+		// SP-MED-19: Never preserve untrusted remote server console subpens[].
+		delete(entry, "subpens")
 		entry["zone"] = cpZone
 		entry["short_name"] = link.ShortPenLabel(cpZone)
 		if cpPubHex != "" {
@@ -2994,8 +3040,28 @@ func (s *Server) ServerShare(ctx context.Context, req ServerShareRequest) (*agen
 	attCancel()
 	if err != nil {
 		status := mapRPCErrorStatus(err)
-		if status == http.StatusBadRequest || status == http.StatusForbidden || status == http.StatusConflict {
+		var rpcErr *agent.PenLockRPCError
+		isFQDNMismatch := errors.As(err, &rpcErr) && rpcErr.Code == "share_fqdn_mismatch"
+		if status == http.StatusBadRequest || status == http.StatusForbidden || status == http.StatusConflict || isFQDNMismatch {
 			return nil, s.rpcToAPIError("/pen-lock/dashboard/machine/attest-share", err)
+		}
+		// SP-LOW-11: Never return 200 OK if relay-share returned a shareFQDN
+		// outside targetPen.Zone or inconsistent with req.SubPen.
+		normReturnedFQDN := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(shareFQDN), "."))
+		if penlock.ValidateSiteFQDNForOwner(normReturnedFQDN, targetPen.Zone) != nil {
+			return nil, &APIError{
+				HTTPStatus: http.StatusBadGateway,
+				Message:    fmt.Sprintf("remote machine returned invalid share fqdn %q for %s", shareFQDN, targetPen.Zone),
+			}
+		}
+		if req.SubPen != "" {
+			if labels, lerr := penlock.SiteRelativeLabels(normReturnedFQDN, targetPen.Zone); lerr != nil || len(labels) != 2 || labels[1] != req.SubPen {
+				return nil, &APIError{
+					HTTPStatus: http.StatusConflict,
+					Message:    fmt.Sprintf("remote machine returned share fqdn %q outside sub-pen %q", shareFQDN, req.SubPen),
+					Code:       "share_fqdn_mismatch",
+				}
+			}
 		}
 		return &agent.DashboardMachineShareResp{
 			OK:            true,

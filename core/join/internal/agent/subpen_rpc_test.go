@@ -41,7 +41,10 @@ func TestSubPenRPC_LockedLifecycleInitOverviewAndSiteAttest(t *testing.T) {
 	srvRaw := penlock.NodePublicBytes(srvNP)
 	srvIP := netip.MustParseAddr("100.64.0.55")
 
-	// Seed Alice's personal DeviceAttestation and Alice's server DeviceAttestation.
+	// Seed Alice's personal DeviceAttestation, Alice's server DeviceAttestation,
+	// and Bob's personal DeviceAttestation so both Alice and Bob are locally
+	// verified members in PinState (SP-CRIT-01).
+	bobNP := key.NewNode().Public()
 	if err := a.PenLockMgr.MergeLocalDeviceAttestation(
 		signTestDeviceAtt(t, edPriv, zone, sid, genHash, penlock.NodePublicBytes(selfNP), aliceUID, "alice", penlock.KindPersonal, "alice-laptop", now-60, now+86400),
 	); err != nil {
@@ -49,6 +52,11 @@ func TestSubPenRPC_LockedLifecycleInitOverviewAndSiteAttest(t *testing.T) {
 	}
 	if err := a.PenLockMgr.MergeLocalDeviceAttestation(
 		signTestDeviceAtt(t, edPriv, zone, sid, genHash, srvRaw, aliceUID, "alice", penlock.KindServer, "alice-srv", now-60, now+86400),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.PenLockMgr.MergeLocalDeviceAttestation(
+		signTestDeviceAtt(t, edPriv, zone, sid, genHash, penlock.NodePublicBytes(bobNP), bobUID, "bob", penlock.KindPersonal, "bob-laptop", now-60, now+86400),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +153,7 @@ func TestSubPenRPC_LockedLifecycleInitOverviewAndSiteAttest(t *testing.T) {
 			if blockForce && r.URL.Query().Get("force") != "1" {
 				return jsonResp(http.StatusConflict, `{"error":"member has active shares","code":"member_has_subpen_shares","active_shares":["docs.eng.`+zone+`"]}`), nil
 			}
+			blockForce = false
 			subPenMembers = []penapi.SubPenMemberView{{MemberID: 1, UID: aliceUID, Handle: "alice", Role: "admin"}}
 			return jsonResp(http.StatusOK, `{"ok":true,"released_shares":["docs.eng.`+zone+`"]}`), nil
 		case r.URL.Path == "/api/subpens/eng/members/alice" && r.Method == http.MethodDelete:
@@ -156,7 +165,13 @@ func TestSubPenRPC_LockedLifecycleInitOverviewAndSiteAttest(t *testing.T) {
 		case r.URL.Path == "/api/me":
 			return jsonResp(http.StatusOK, `{"member":{"id":1,"uid":"`+aliceUID+`","handle":"alice","role":"owner"},"this_device":{"id":1,"kind":"personal","name":"alice-laptop"},"is_admin":true,"is_owner":true,"devices":[{"id":1,"kind":"personal","name":"alice-laptop","member":"alice","member_uid":"`+aliceUID+`"},{"id":2,"kind":"server","name":"alice-srv","member":"alice","member_uid":"`+aliceUID+`","node_key":"`+srvNP.String()+`"}]}`), nil
 		case r.URL.Path == "/api/directory":
-			return jsonResp(http.StatusOK, `[{"name":"docs.eng.`+zone+`","short_name":"docs.eng","member":"alice","note":"Eng docs","subpen":"eng","subpen_name":"Engineering","can_manage":true}]`), nil
+			if blockForce {
+				return jsonResp(http.StatusOK, `[{"name":"docs.eng.`+zone+`","short_name":"docs.eng","member":"bob","note":"Eng docs","subpen":"eng","subpen_name":"Engineering","can_manage":true}]`), nil
+			}
+			if len(subPenMembers) == 2 {
+				return jsonResp(http.StatusOK, `[{"name":"docs.eng.`+zone+`","short_name":"docs.eng","member":"alice","note":"Eng docs","subpen":"eng","subpen_name":"Engineering","can_manage":true}]`), nil
+			}
+			return jsonResp(http.StatusOK, `[]`), nil
 		case r.URL.Path == "/api/admin/members":
 			return jsonResp(http.StatusOK, `[{"id":1,"uid":"`+aliceUID+`","handle":"alice","role":"owner","status":"active"},{"id":2,"uid":"`+bobUID+`","handle":"bob","role":"member","status":"active"}]`), nil
 		case r.URL.Path == "/api/admin/devices":
@@ -166,8 +181,10 @@ func TestSubPenRPC_LockedLifecycleInitOverviewAndSiteAttest(t *testing.T) {
 		}
 	})}
 
+	lc := newInitTestTKAClient(tlPriv)
+
 	// 1. Create sub-pen "eng" on locked pen -> PolicySeq=1 signed, anchored in revlog, uploaded, notify pushed!
-	createResp, st, rerr := a.executeDashboardSubPenCreate(context.Background(), statusFn, dialWG, hc, DashboardSubPenCreateReq{
+	createResp, st, rerr := a.executeDashboardSubPenCreate(context.Background(), lc, statusFn, dialWG, hc, DashboardSubPenCreateReq{
 		Slug: "eng", DisplayName: "Engineering", MemberHandles: []string{"bob"},
 	})
 	if rerr != nil || st != http.StatusOK || createResp.PolicySeq != 1 {
@@ -183,7 +200,6 @@ func TestSubPenRPC_LockedLifecycleInitOverviewAndSiteAttest(t *testing.T) {
 	wgMu.Unlock()
 
 	// 2. Overview populates SubPens, PendingSiteCount, PendingCount, Site.SubPen/SubPenName, Member.SubPens!
-	lc := newInitTestTKAClient(tlPriv)
 	ov, ovSt, ovErr := a.executeDashboardOverview(context.Background(), lc, statusFn, hc)
 	if ovErr != nil || ovSt != http.StatusOK {
 		t.Fatalf("executeDashboardOverview = (%d, %v)", ovSt, ovErr)
@@ -207,11 +223,11 @@ func TestSubPenRPC_LockedLifecycleInitOverviewAndSiteAttest(t *testing.T) {
 		t.Fatalf("overview Members missing bob with SubPens=[eng]: %+v", ov.Members)
 	}
 
-	// 3. Remove bob without --force when control returns 409 -> propagates 409 + active_shares WITHOUT mutating Pen Lock!
+	// 3. Remove bob without --force when active share exists -> propagates 409 + active_shares WITHOUT mutating Pen Lock!
 	ctrlMu.Lock()
 	blockForce = true
 	ctrlMu.Unlock()
-	_, rmSt, rmErr := a.executeDashboardSubPenRemoveMember(context.Background(), statusFn, dialWG, hc, DashboardSubPenRemoveMemberReq{
+	_, rmSt, rmErr := a.executeDashboardSubPenRemoveMember(context.Background(), lc, statusFn, dialWG, hc, DashboardSubPenRemoveMemberReq{
 		Slug: "eng", Handle: "bob", Force: false,
 	})
 	if rmErr == nil || rmSt != http.StatusConflict || rmErr.Code != "member_has_subpen_shares" || len(rmErr.ActiveShares) != 1 {
@@ -223,7 +239,7 @@ func TestSubPenRPC_LockedLifecycleInitOverviewAndSiteAttest(t *testing.T) {
 	}
 
 	// 4. Remove bob WITH force -> PolicySeq=2 + RevTargetSubPen + RevTargetSite emitted, bob immediately denied!
-	rmResp, rmSt, rmErr := a.executeDashboardSubPenRemoveMember(context.Background(), statusFn, dialWG, hc, DashboardSubPenRemoveMemberReq{
+	rmResp, rmSt, rmErr := a.executeDashboardSubPenRemoveMember(context.Background(), lc, statusFn, dialWG, hc, DashboardSubPenRemoveMemberReq{
 		Slug: "eng", Handle: "bob", Force: true,
 	})
 	if rmErr != nil || rmSt != http.StatusOK || rmResp.PolicySeq != 2 {
@@ -235,7 +251,7 @@ func TestSubPenRPC_LockedLifecycleInitOverviewAndSiteAttest(t *testing.T) {
 
 	// 5. Owner opts out of eng (PolicySeq=3, MemberIDs=[]), then attests status.eng.<zone> on Owner's server ->
 	//    executePenLockSiteAttest sets OwnerOverride=true automatically so Owner can still host!
-	if _, st, rerr := a.executeDashboardSubPenRemoveMember(context.Background(), statusFn, dialWG, hc, DashboardSubPenRemoveMemberReq{
+	if _, st, rerr := a.executeDashboardSubPenRemoveMember(context.Background(), lc, statusFn, dialWG, hc, DashboardSubPenRemoveMemberReq{
 		Slug: "eng", Handle: "alice", Force: false,
 	}); rerr != nil || st != http.StatusOK {
 		t.Fatalf("owner opt-out = (%d, %+v)", st, rerr)
@@ -260,7 +276,7 @@ func TestSubPenRPC_LockedLifecycleInitOverviewAndSiteAttest(t *testing.T) {
 	}
 
 	// 6. Delete sub-pen "eng" -> permanent RevokeAll tombstone kills status.eng.<zone> AND eng!
-	delResp, delSt, delErr := a.executeDashboardSubPenDelete(context.Background(), statusFn, dialWG, hc, DashboardSubPenDeleteReq{
+	delResp, delSt, delErr := a.executeDashboardSubPenDelete(context.Background(), lc, statusFn, dialWG, hc, DashboardSubPenDeleteReq{
 		Slug: "eng", Force: true,
 	})
 	if delErr != nil || delSt != http.StatusOK || len(delResp.ReleasedShares) != 1 {
@@ -279,8 +295,14 @@ func TestPublishInitialSubPenPolicies_ActiveAndDeleted(t *testing.T) {
 	const zone = "demo.pens.example.test"
 	now := int64(1_760_000_000)
 
-	a, _, _, _, _, _, _ := newLockedOwnerAgentFixture(t, zone, now)
+	a, _, edPriv, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
 	aliceUID := uuid.Must(uuid.NewV7()).String()
+	aliceNP := key.NewNode().Public()
+	if err := a.PenLockMgr.MergeLocalDeviceAttestation(
+		signTestDeviceAtt(t, edPriv, zone, sid, genHash, penlock.NodePublicBytes(aliceNP), aliceUID, "alice", penlock.KindPersonal, "alice-laptop", now-60, now+86400),
+	); err != nil {
+		t.Fatal(err)
+	}
 	deletedAt := now - 3600
 
 	var uploadedSubPens atomic.Int32
@@ -386,10 +408,10 @@ func TestSubPenRPC_UnlockedPushesNotifyToOnlineServers(t *testing.T) {
 		return jsonResp(http.StatusOK, `{}`), nil
 	})}
 
-	if _, st, rerr := a.executeDashboardSubPenCreate(context.Background(), statusFn, dialWG, hc, DashboardSubPenCreateReq{Slug: "eng"}); rerr != nil || st != http.StatusOK {
+	if _, st, rerr := a.executeDashboardSubPenCreate(context.Background(), nil, statusFn, dialWG, hc, DashboardSubPenCreateReq{Slug: "eng"}); rerr != nil || st != http.StatusOK {
 		t.Fatalf("unlocked create = (%d, %+v)", st, rerr)
 	}
-	if _, st, rerr := a.executeDashboardSubPenRemoveMember(context.Background(), statusFn, dialWG, hc, DashboardSubPenRemoveMemberReq{Slug: "eng", Handle: "bob"}); rerr != nil || st != http.StatusOK {
+	if _, st, rerr := a.executeDashboardSubPenRemoveMember(context.Background(), nil, statusFn, dialWG, hc, DashboardSubPenRemoveMemberReq{Slug: "eng", Handle: "bob"}); rerr != nil || st != http.StatusOK {
 		t.Fatalf("unlocked remove = (%d, %+v)", st, rerr)
 	}
 	if notifyHits.Load() != 2 {

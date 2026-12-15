@@ -285,6 +285,11 @@ func (s *LifecycleState) AddShare(zone string, spec ShareSpec) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidShareFQDN, err)
 	}
+	expectedName := strings.TrimSuffix(normFQDN, "."+normZone)
+	trimmedName := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(spec.Name)), "."), "."+normZone)
+	if trimmedName != "" && trimmedName != expectedName {
+		return fmt.Errorf("%w: share name %q does not match FQDN %q", ErrInvalidShareFQDN, spec.Name, normFQDN)
+	}
 	normSubPen, err := validateShareSubPenFQDN(spec.SubPen, normFQDN, normZone, false)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidShareFQDN, err)
@@ -299,6 +304,7 @@ func (s *LifecycleState) AddShare(zone string, spec ShareSpec) error {
 		p.Shares = make(map[string]ShareSpec)
 	}
 	spec.FQDN = normFQDN
+	spec.Name = expectedName
 	spec.SubPen = normSubPen
 	p.Shares[normFQDN] = spec
 	return nil
@@ -428,6 +434,10 @@ func (s *LifecycleState) CheckInvariants() error {
 			}
 			if spec.FQDN != sk {
 				return fmt.Errorf("%w: pen %q share key %q mismatches spec.FQDN %q", ErrInvariantViolation, key, sk, spec.FQDN)
+			}
+			expectedName := strings.TrimSuffix(sk, "."+key)
+			if spec.Name != expectedName {
+				return fmt.Errorf("%w: pen %q share %q has mismatched spec.Name %q (expected %q)", ErrInvariantViolation, key, sk, spec.Name, expectedName)
 			}
 			if _, err := validateShareSubPenFQDN(spec.SubPen, sk, key, true); err != nil {
 				return fmt.Errorf("%w: pen %q share %q subpen invariant violated: %v", ErrInvariantViolation, key, sk, err)

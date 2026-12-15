@@ -1,6 +1,6 @@
 import { createApiClient } from './js/api.js';
 import { renderBillingBanner } from './js/billing.js';
-import { renderDirectory } from './js/directory.js';
+import { renderDirectory, resolveScopedZone } from './js/directory.js';
 import { buildDashboardURL, showErrorIn } from './js/dom.js';
 import { applyWorkTheme } from './js/theme.js';
 
@@ -78,11 +78,12 @@ export function initPortal({
         ? `${handle} \u00b7 ${deviceName}`
         : (handle || deviceName || '');
     }
-    if (doc.querySelectorAll && me.zone) {
-      doc.querySelectorAll('.zone').forEach(node => { node.textContent = me.zone; });
+    const effectiveZone = resolveScopedZone(doc, me && me.zone, win);
+    if (doc.querySelectorAll && effectiveZone) {
+      doc.querySelectorAll('.zone').forEach(node => { node.textContent = effectiveZone; });
     }
     const renewOnly = Boolean(me.billing && me.billing.state === 'renew_only');
-    setDashboardLinks(renewOnly ? '' : buildDashboardURL(me.dashboard_host, me.zone));
+    setDashboardLinks(renewOnly ? '' : buildDashboardURL(me.dashboard_host, effectiveZone));
   };
 
   const loadDirectory = async ({ force = true } = {}) => {
@@ -94,7 +95,8 @@ export function initPortal({
       return false;
     }
     lastDirectoryJSON = snap;
-    renderDirectory(doc, list, { clipboard, nowMs: nowFn(), zone: me && me.zone ? me.zone : '' });
+    const rawZone = me && me.zone ? String(me.zone).trim() : '';
+    renderDirectory(doc, list, { clipboard, nowMs: nowFn(), zone: rawZone, win });
     return true;
   };
 

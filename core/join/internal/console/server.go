@@ -1236,7 +1236,7 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "share name is required (or enable private random name)"})
 			return
 		}
-		normName = strings.ToLower(strings.TrimSuffix(req.Name, "."+normZone))
+		normName = strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(req.Name), "."), "."+normZone)
 		if req.SubPen != "" {
 			normName = strings.TrimSuffix(normName, "."+req.SubPen)
 			if normName == "" || strings.Contains(normName, ".") || !share.NameRE.MatchString(normName) || share.IsReservedName(normName) {
@@ -1249,6 +1249,12 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		normFQDN = normName + "." + normZone
+		if req.SubPen == "" {
+			if label2 := share.ExtractRouteSubPenLabel(normFQDN, normZone); label2 != "" && s.isKnownSubPenLabel(normZone, label2) {
+				writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: fmt.Sprintf("share name %q targets sub-pen %q; specify subpen explicitly", req.Name, label2)})
+				return
+			}
+		}
 	}
 
 	internalPorts, portErr := s.ownInternalPorts()
@@ -1400,12 +1406,21 @@ func (s *Server) handleShareStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawFQDN := req.FQDN
-	if rawFQDN == "" && req.Name != "" {
-		cleanName := strings.ToLower(strings.TrimSuffix(req.Name, "."+normZone))
-		rawFQDN = cleanName + "." + normZone
+	var normFQDN string
+	if req.FQDN != "" {
+		cleanFQDN := strings.TrimSuffix(strings.ToLower(req.FQDN), ".")
+		if cleanFQDN != "" {
+			if cleanFQDN != normZone && !strings.HasSuffix(cleanFQDN, "."+normZone) {
+				cleanFQDN = cleanFQDN + "." + normZone
+			}
+			normFQDN = cleanFQDN
+		}
+	} else if req.Name != "" {
+		cleanName := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(req.Name), "."), "."+normZone)
+		if cleanName != "" {
+			normFQDN = cleanName + "." + normZone
+		}
 	}
-	normFQDN := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rawFQDN)), ".")
 	if normFQDN == "" {
 		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "share fqdn or name is required"})
 		return
@@ -1457,6 +1472,28 @@ func (s *Server) handleShareStop(w http.ResponseWriter, r *http.Request) {
 		resp.UnshareSiteCmd = fmt.Sprintf("hogman sites remove %s", normFQDN)
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) isKnownSubPenLabel(normZone, label string) bool {
+	if s == nil || s.opts.Backend == nil || label == "" {
+		return false
+	}
+	if kc, ok := s.opts.Backend.(interface {
+		KnownSubPenForLabel(zone, label string) bool
+	}); ok && kc.KnownSubPenForLabel(normZone, label) {
+		return true
+	}
+	for _, p := range s.opts.Backend.Status().Pens {
+		if !strings.EqualFold(p.Zone, normZone) {
+			continue
+		}
+		for _, sh := range p.Shares {
+			if strings.EqualFold(strings.TrimSpace(sh.SubPen), label) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) handlePenConnect(w http.ResponseWriter, r *http.Request) {

@@ -301,9 +301,9 @@ func TestRevTargetSubPen_ValidationAndMutualExclusion(t *testing.T) {
 		t.Fatalf("decoded target mismatch: %+v", dec.Revocations[0])
 	}
 
-	// Valid floor without MinPolicyHash.
-	if _, err := signOne(RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 1}); err != nil {
-		t.Fatalf("sign RevTargetSubPen floor without hash: %v", err)
+	// SP-INFO-01: hashless floor (MinPolicySeq >= 1 without MinPolicyHash) MUST be rejected.
+	if _, err := signOne(RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 1}); !errors.Is(err, ErrInvalidSchema) {
+		t.Fatalf("sign RevTargetSubPen floor without hash = %v, want ErrInvalidSchema", err)
 	}
 
 	// Invalid cases:
@@ -311,14 +311,15 @@ func TestRevTargetSubPen_ValidationAndMutualExclusion(t *testing.T) {
 		name string
 		tgt  RevocationTarget
 	}{
-		{"missing slug", RevocationTarget{TargetType: RevTargetSubPen, MinPolicySeq: 1}},
-		{"reserved slug", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "home", MinPolicySeq: 1}},
-		{"admin- slug", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "admin-1", MinPolicySeq: 1}},
+		{"missing slug", RevocationTarget{TargetType: RevTargetSubPen, MinPolicySeq: 1, MinPolicyHash: h32[:]}},
+		{"reserved slug", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "home", MinPolicySeq: 1, MinPolicyHash: h32[:]}},
+		{"admin- slug", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "admin-1", MinPolicySeq: 1, MinPolicyHash: h32[:]}},
 		{"RevokeAll with hash", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 0, MinPolicyHash: h32[:]}},
+		{"missing hash on MinPolicySeq>=1", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 2}},
 		{"bad hash len", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 1, MinPolicyHash: []byte{1, 2, 3}}},
-		{"MinPolicySeq overflow", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: uint64(math.MaxInt64) + 1}},
-		{"mixed with FQDN", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 1, FQDN: "a.demo.example.net"}},
-		{"mixed with MemberID", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 1, MemberID: mustTestUUIDv7(t)}},
+		{"MinPolicySeq overflow", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: uint64(math.MaxInt64) + 1, MinPolicyHash: h32[:]}},
+		{"mixed with FQDN", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 1, MinPolicyHash: h32[:], FQDN: "a.demo.example.net"}},
+		{"mixed with MemberID", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 1, MinPolicyHash: h32[:], MemberID: mustTestUUIDv7(t)}},
 		{"site target with SubPenSlug", RevocationTarget{TargetType: RevTargetSite, FQDN: "a.demo.example.net", SubPenSlug: "eng"}},
 		{"site target with MinPolicySeq", RevocationTarget{TargetType: RevTargetSite, FQDN: "a.demo.example.net", MinPolicySeq: 1}},
 		{"site target with MinPolicyHash", RevocationTarget{TargetType: RevTargetSite, FQDN: "a.demo.example.net", MinPolicyHash: h32[:]}},
@@ -326,6 +327,79 @@ func TestRevTargetSubPen_ValidationAndMutualExclusion(t *testing.T) {
 	for _, tc := range badTargets {
 		if _, err := signOne(tc.tgt); err == nil {
 			t.Errorf("%s: expected validation error, got nil", tc.name)
+		}
+	}
+
+	// R1-3 / SP-HIGH-08: ResolvedPolicyHashes schema validation & round-trip.
+	hA := [HashSize]byte{0x10}
+	hB := [HashSize]byte{0x20}
+	hC := [HashSize]byte{0x30}
+
+	// Valid: MinPolicySeq >= 2, sorted unique 32-byte hashes, including an element equal to MinPolicyHash!
+	rawRes, err := signOne(RevocationTarget{
+		TargetType:           RevTargetSubPen,
+		SubPenSlug:           "eng",
+		MinPolicySeq:         4,
+		MinPolicyHash:        hA[:],
+		ResolvedPolicyHashes: [][]byte{hA[:], hB[:]},
+	})
+	if err != nil {
+		t.Fatalf("sign RevTargetSubPen with ResolvedPolicyHashes (including MinPolicyHash): %v", err)
+	}
+	decRes, err := DecodeRevocationEntry(rawRes)
+	if err != nil {
+		t.Fatalf("decode RevTargetSubPen with ResolvedPolicyHashes: %v", err)
+	}
+	if len(decRes.Revocations[0].ResolvedPolicyHashes) != 2 ||
+		!bytes.Equal(decRes.Revocations[0].ResolvedPolicyHashes[0], hA[:]) ||
+		!bytes.Equal(decRes.Revocations[0].ResolvedPolicyHashes[1], hB[:]) {
+		t.Fatalf("decoded ResolvedPolicyHashes mismatch: %+v", decRes.Revocations[0].ResolvedPolicyHashes)
+	}
+
+	// Valid: exact MaxResolvedPolicyHashes (16) sorted hashes.
+	maxResolved := make([][]byte, MaxResolvedPolicyHashes)
+	for i := range maxResolved {
+		var hh [HashSize]byte
+		hh[0] = byte(i + 1)
+		maxResolved[i] = hh[:]
+	}
+	if rawMax, err := signOne(RevocationTarget{
+		TargetType:           RevTargetSubPen,
+		SubPenSlug:           "eng",
+		MinPolicySeq:         2,
+		MinPolicyHash:        hC[:],
+		ResolvedPolicyHashes: maxResolved,
+	}); err != nil {
+		t.Fatalf("sign 16 ResolvedPolicyHashes: %v", err)
+	} else if _, err := DecodeRevocationEntry(rawMax); err != nil {
+		t.Fatalf("decode 16 ResolvedPolicyHashes: %v", err)
+	}
+
+	tooManyResolved := append(slices.Clone(maxResolved), func() []byte {
+		var hh [HashSize]byte
+		hh[0] = byte(MaxResolvedPolicyHashes + 1)
+		return hh[:]
+	}())
+	var pub32 [PubKeySize]byte
+	pub32[0] = 0x55
+	badResolved := []struct {
+		name string
+		tgt  RevocationTarget
+	}{
+		{"member with ResolvedPolicyHashes", RevocationTarget{TargetType: RevTargetMember, MemberID: mustTestUUIDv7(t), ResolvedPolicyHashes: [][]byte{hA[:]}}},
+		{"member_pubkey with ResolvedPolicyHashes", RevocationTarget{TargetType: RevTargetMemberPubKey, PubKey: pub32[:], ResolvedPolicyHashes: [][]byte{hA[:]}}},
+		{"node_pubkey with ResolvedPolicyHashes", RevocationTarget{TargetType: RevTargetNodePubKey, PubKey: pub32[:], ResolvedPolicyHashes: [][]byte{hA[:]}}},
+		{"site with ResolvedPolicyHashes", RevocationTarget{TargetType: RevTargetSite, FQDN: "a.demo.example.net", ResolvedPolicyHashes: [][]byte{hA[:]}}},
+		{"subpen MinPolicySeq=0 with ResolvedPolicyHashes", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 0, ResolvedPolicyHashes: [][]byte{hA[:]}}},
+		{"subpen MinPolicySeq=1 with ResolvedPolicyHashes", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 1, MinPolicyHash: hA[:], ResolvedPolicyHashes: [][]byte{hB[:]}}},
+		{"subpen >MaxResolvedPolicyHashes", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 2, MinPolicyHash: hC[:], ResolvedPolicyHashes: tooManyResolved}},
+		{"subpen short hash in ResolvedPolicyHashes", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 2, MinPolicyHash: hC[:], ResolvedPolicyHashes: [][]byte{{1, 2, 3}}}},
+		{"subpen unsorted ResolvedPolicyHashes", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 2, MinPolicyHash: hC[:], ResolvedPolicyHashes: [][]byte{hB[:], hA[:]}}},
+		{"subpen duplicate ResolvedPolicyHashes", RevocationTarget{TargetType: RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 2, MinPolicyHash: hC[:], ResolvedPolicyHashes: [][]byte{hA[:], hA[:]}}},
+	}
+	for _, tc := range badResolved {
+		if _, err := signOne(tc.tgt); !errors.Is(err, ErrInvalidSchema) {
+			t.Errorf("%s: got %v, want ErrInvalidSchema", tc.name, err)
 		}
 	}
 }

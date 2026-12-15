@@ -27,9 +27,10 @@ type SubPenView struct {
 	DeletedAt   *int64             `json:"deleted_at,omitempty"`
 	IsMember    bool               `json:"is_member"`
 	MyRole      string             `json:"my_role,omitempty"`
-	MemberCount int                `json:"member_count"`
-	ShareCount  int                `json:"share_count"`
-	Members     []SubPenMemberView `json:"members"`
+	MemberCount      int                `json:"member_count"`
+	ShareCount       int                `json:"share_count"`
+	Members          []SubPenMemberView `json:"members"`
+	SuspendedMembers []SubPenMemberView `json:"suspended_members,omitempty"`
 }
 
 // DirectoryEntry matches one entry returned by GET /api/directory.

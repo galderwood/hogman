@@ -269,11 +269,12 @@ func handleRevLogPost(w http.ResponseWriter, r *http.Request, mgr *Manager, onPo
 		rawEntries = append(rawEntries, raw)
 	}
 
-	accepted, alreadyPresent, err := mgr.IngestRevocationEntries(rawEntries)
+	acceptedEntries, alreadyPresent, err := mgr.ingestRevocationEntriesDetailed(rawEntries)
 	if err != nil {
 		http.Error(w, "revocation entry rejected", revLogIngestErrorStatus(err))
 		return
 	}
+	accepted := len(acceptedEntries)
 
 	respBytes, err := json.Marshal(revLogPostResponse{
 		Accepted:       accepted,
@@ -286,14 +287,8 @@ func handleRevLogPost(w http.ResponseWriter, r *http.Request, mgr *Manager, onPo
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(respBytes)
-	if onPostSuccess != nil {
-		decoded := make([]penlock.RevocationEntry, 0, len(rawEntries))
-		for _, raw := range rawEntries {
-			if e, derr := penlock.DecodeRevocationEntry(raw); derr == nil {
-				decoded = append(decoded, e)
-			}
-		}
-		onPostSuccess(decoded, accepted)
+	if onPostSuccess != nil && accepted > 0 {
+		onPostSuccess(acceptedEntries, accepted)
 	}
 }
 

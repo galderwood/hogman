@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -1163,6 +1164,434 @@ func TestH2LookupRemoveKeyReadOnlyAndM4L2L4Guards(t *testing.T) {
 		})
 		if ok {
 			t.Fatal("L4 VIOLATION: approve_site must reject personal device node_pubkey")
+		}
+	})
+}
+
+func TestSP_CRIT_03_MobileApproveSiteSubPenEnforcement(t *testing.T) {
+	ownerUID := testMemberAlice
+	bobUID := testMemberTomb
+	charlieUID := "01944c50-0000-7000-8000-000000000099"
+
+	boolPtr := func(v bool) *bool { return &v }
+
+	t.Run("NilSubViewRevAnchoredAndDeletedRejectWithoutPanic", func(t *testing.T) {
+		env := newPenLockAPITestEnv(t)
+		srvPub := penlock.NodePublicBytes(env.serverNode)
+		srvHex := hex.EncodeToString(srvPub[:])
+		selfPub := penlock.NodePublicBytes(env.selfNode.Public())
+
+		// Attest Owner's own personal device + server.
+		ownerDev, err := penlock.SignDeviceAttestation(env.ownerEd, penlock.DeviceAttestation{
+			Version: penlock.SchemaVersion, PenZone: env.zone, TKAStateID: env.fakeTKA.stateID[:],
+			NodePubKey: selfPub[:], MemberID: ownerUID, Handle: "alice", Kind: penlock.KindPersonal,
+			Role: penlock.RoleOwner, DeviceLabel: "owner-phone", RoleEpoch: 1,
+			TKAHead: env.fakeTKA.genesisHash[:], IssuedAt: env.now.Unix() - 10, ExpiresAt: env.now.Unix() + 86400,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srvDev, err := penlock.SignDeviceAttestation(env.ownerEd, penlock.DeviceAttestation{
+			Version: penlock.SchemaVersion, PenZone: env.zone, TKAStateID: env.fakeTKA.stateID[:],
+			NodePubKey: srvPub[:], MemberID: ownerUID, Handle: "alice", Kind: penlock.KindServer,
+			RoleEpoch: 1, TKAHead: env.fakeTKA.genesisHash[:], IssuedAt: env.now.Unix() - 10, ExpiresAt: env.now.Unix() + 86400,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := env.mgr.MergeLocalDeviceAttestation(ownerDev); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.mgr.MergeLocalDeviceAttestation(srvDev); err != nil {
+			t.Fatal(err)
+		}
+
+		// Revlog anchors "ghost" (active anchor, NO cached SubPenPolicy so subView == nil!)
+		// and "retired" (permanently deleted, MinPolicySeq=0).
+		hGhost := penlock.SubPenContentHash(env.zone, "ghost", []string{ownerUID})
+		revRaw, err := penlock.SignRevocationEntry(env.ownerEd, penlock.RevocationEntry{
+			Version: penlock.SchemaVersion, PenZone: env.zone, TKAStateID: env.fakeTKA.stateID[:],
+			Seq: 1, PrevHash: make([]byte, penlock.HashSize), KeyAddedAUM: env.fakeTKA.genesisHash[:],
+			IssuedAt: env.now.Unix() - 5,
+			Revocations: []penlock.RevocationTarget{
+				{TargetType: penlock.RevTargetSubPen, SubPenSlug: "ghost", MinPolicySeq: 1, MinPolicyHash: hGhost[:]},
+				{TargetType: penlock.RevTargetSubPen, SubPenSlug: "retired", MinPolicySeq: 0},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := env.mgr.IngestRevocationEntries([][]byte{revRaw}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Missing policy with subView == nil MUST reject cleanly without nil panic!
+		ghostFQDN := "docs.ghost." + env.zone
+		ghostSAS, _ := penlock.ComputeSiteSAS(env.zone, env.fakeTKA.stateID, srvPub, ghostFQDN)
+		_, errCode, ok := callPenLockJSON[PenLockApproveSiteResponse](t, env.ctrl, env.dataDir, env.stateKey, env.zone, "approve_site", PenLockApproveSiteRequest{
+			FQDN:          ghostFQDN,
+			NodePubKeyHex: srvHex,
+			ExpectedSAS:   ghostSAS.Numeric,
+		})
+		if ok || errCode != "subpen_policy_invalid" {
+			t.Fatalf("missing policy under nil subView: ok=%v errCode=%q, want subpen_policy_invalid", ok, errCode)
+		}
+
+		// 2. Permanently deleted sub-pen MUST be rejected!
+		retFQDN := "docs.retired." + env.zone
+		retSAS, _ := penlock.ComputeSiteSAS(env.zone, env.fakeTKA.stateID, srvPub, retFQDN)
+		_, errCode, ok = callPenLockJSON[PenLockApproveSiteResponse](t, env.ctrl, env.dataDir, env.stateKey, env.zone, "approve_site", PenLockApproveSiteRequest{
+			FQDN:          retFQDN,
+			NodePubKeyHex: srvHex,
+			ExpectedSAS:   retSAS.Numeric,
+		})
+		if ok || errCode != "subpen_deleted" {
+			t.Fatalf("deleted sub-pen approve_site: ok=%v errCode=%q, want subpen_deleted", ok, errCode)
+		}
+	})
+
+	t.Run("MemberOverrideForcedFalse_NonMemberRejected_OptedOutOwnerSelfAllowed", func(t *testing.T) {
+		env := newPenLockAPITestEnv(t)
+		selfPub := penlock.NodePublicBytes(env.selfNode.Public())
+		ownerSrvPub := penlock.NodePublicBytes(env.serverNode)
+		bobSrvPub := penlock.NodePublicBytes(key.NewNode().Public())
+		charlieSrvPub := penlock.NodePublicBytes(key.NewNode().Public())
+
+		signDev := func(nk [penlock.PubKeySize]byte, uid, handle, kind, role string) {
+			raw, err := penlock.SignDeviceAttestation(env.ownerEd, penlock.DeviceAttestation{
+				Version: penlock.SchemaVersion, PenZone: env.zone, TKAStateID: env.fakeTKA.stateID[:],
+				NodePubKey: nk[:], MemberID: uid, Handle: handle, Kind: kind, Role: role,
+				RoleEpoch: 1, TKAHead: env.fakeTKA.genesisHash[:], IssuedAt: env.now.Unix() - 10, ExpiresAt: env.now.Unix() + 86400,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := env.mgr.MergeLocalDeviceAttestation(raw); err != nil {
+				t.Fatal(err)
+			}
+		}
+		signDev(selfPub, ownerUID, "alice", penlock.KindPersonal, penlock.RoleOwner)
+		signDev(ownerSrvPub, ownerUID, "alice", penlock.KindServer, "")
+		signDev(bobSrvPub, bobUID, "bob", penlock.KindServer, "")
+		signDev(charlieSrvPub, charlieUID, "charlie", penlock.KindServer, "")
+
+		// Sub-pen "eng" contains ONLY bob (Owner alice opted out, charlie is NOT a member).
+		if _, _, err := env.mgr.SignAndStoreSubPenPolicy(env.ownerEd, "eng", []string{bobUID}, 1, 86400); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Approving bob's sub-pen site with OwnerOverride: nil MUST default & force OwnerOverride=false!
+		bobFQDN := "docs.eng." + env.zone
+		bobSAS, _ := penlock.ComputeSiteSAS(env.zone, env.fakeTKA.stateID, bobSrvPub, bobFQDN)
+		resp, errCode, ok := callPenLockJSON[PenLockApproveSiteResponse](t, env.ctrl, env.dataDir, env.stateKey, env.zone, "approve_site", PenLockApproveSiteRequest{
+			FQDN:          bobFQDN,
+			NodePubKeyHex: hex.EncodeToString(bobSrvPub[:]),
+			ExpectedSAS:   bobSAS.Numeric,
+			OwnerOverride: nil,
+		})
+		if !ok {
+			t.Fatalf("approve_site(bob in eng, default override) failed errCode=%q", errCode)
+		}
+		if resp.OwnerOverride {
+			t.Fatal("SP-CRIT-03 VIOLATION: OwnerOverride must be false for sub-pen member site (default nil)")
+		}
+
+		// 2. Approving bob's sub-pen site with explicit OwnerOverride: &true MUST STILL force OwnerOverride=false!
+		bobFQDN2 := "wiki.eng." + env.zone
+		bobSAS2, _ := penlock.ComputeSiteSAS(env.zone, env.fakeTKA.stateID, bobSrvPub, bobFQDN2)
+		resp2, errCode, ok := callPenLockJSON[PenLockApproveSiteResponse](t, env.ctrl, env.dataDir, env.stateKey, env.zone, "approve_site", PenLockApproveSiteRequest{
+			FQDN:          bobFQDN2,
+			NodePubKeyHex: hex.EncodeToString(bobSrvPub[:]),
+			ExpectedSAS:   bobSAS2.Numeric,
+			OwnerOverride: boolPtr(true),
+		})
+		if !ok {
+			t.Fatalf("approve_site(bob in eng, explicit true) failed errCode=%q", errCode)
+		}
+		if resp2.OwnerOverride {
+			t.Fatal("SP-CRIT-03 VIOLATION: OwnerOverride must be forced false when memberID is in SubPenPolicy.MemberIDs")
+		}
+
+		// 3. Approving non-member charlie's sub-pen site MUST be rejected even with OwnerOverride: nil or &true!
+		charlieFQDN := "app.eng." + env.zone
+		charlieSAS, _ := penlock.ComputeSiteSAS(env.zone, env.fakeTKA.stateID, charlieSrvPub, charlieFQDN)
+		for _, ov := range []*bool{nil, boolPtr(true), boolPtr(false)} {
+			_, errCode, ok = callPenLockJSON[PenLockApproveSiteResponse](t, env.ctrl, env.dataDir, env.stateKey, env.zone, "approve_site", PenLockApproveSiteRequest{
+				FQDN:          charlieFQDN,
+				NodePubKeyHex: hex.EncodeToString(charlieSrvPub[:]),
+				ExpectedSAS:   charlieSAS.Numeric,
+				OwnerOverride: ov,
+			})
+			if ok || errCode != "forbidden" {
+				t.Fatalf("SP-CRIT-03 VIOLATION: non-member charlie approve_site (ov=%v) = (ok=%v errCode=%q), want forbidden", ov, ok, errCode)
+			}
+		}
+
+		// 4. Opted-out Owner (memberID == selfOwnerUID) hosting directly on eng:
+		//    - OwnerOverride: &false rejected (explicit opt-out)
+		//    - OwnerOverride: nil succeeds with OwnerOverride: true!
+		ownerFQDN := "status.eng." + env.zone
+		ownerSAS, _ := penlock.ComputeSiteSAS(env.zone, env.fakeTKA.stateID, ownerSrvPub, ownerFQDN)
+		_, errCode, ok = callPenLockJSON[PenLockApproveSiteResponse](t, env.ctrl, env.dataDir, env.stateKey, env.zone, "approve_site", PenLockApproveSiteRequest{
+			FQDN:          ownerFQDN,
+			NodePubKeyHex: hex.EncodeToString(ownerSrvPub[:]),
+			ExpectedSAS:   ownerSAS.Numeric,
+			OwnerOverride: boolPtr(false),
+		})
+		if ok || errCode != "forbidden" {
+			t.Fatalf("opted-out Owner with OwnerOverride=false: ok=%v errCode=%q, want forbidden", ok, errCode)
+		}
+		ownerResp, errCode, ok := callPenLockJSON[PenLockApproveSiteResponse](t, env.ctrl, env.dataDir, env.stateKey, env.zone, "approve_site", PenLockApproveSiteRequest{
+			FQDN:          ownerFQDN,
+			NodePubKeyHex: hex.EncodeToString(ownerSrvPub[:]),
+			ExpectedSAS:   ownerSAS.Numeric,
+		})
+		if !ok {
+			t.Fatalf("opted-out Owner self site failed errCode=%q", errCode)
+		}
+		if !ownerResp.OwnerOverride {
+			t.Fatal("expected OwnerOverride=true for opted-out Owner self sub-pen site")
+		}
+	})
+
+	t.Run("DelegatedMemberCollidingWithSubPenNamespaceRejected", func(t *testing.T) {
+		env := newPenLockAPITestEnv(t)
+		// Remove local Owner TKA key from store and seed a delegated member key whose handle == "eng".
+		memPub, memPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		delRaw, err := penlock.SignMemberDelegation(env.ownerEd, penlock.MemberDelegation{
+			Version: penlock.SchemaVersion, PenZone: env.zone, TKAStateID: env.fakeTKA.stateID[:],
+			MemberID: bobUID, Handle: "eng", MemberPubKey: memPub,
+			AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+			TKAHead:      env.fakeTKA.genesisHash[:], IssuedAt: env.now.Unix() - 10, ExpiresAt: env.now.Unix() + 86400,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := env.mgr.MergeLocalMemberDelegation(delRaw); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := env.mgr.SignAndStoreSubPenPolicy(env.ownerEd, "eng", []string{bobUID}, 1, 86400); err != nil {
+			t.Fatal(err)
+		}
+		// Replace local TKA key in profile with a non-active key so resolveLocalMobileSiteSigner falls back to delegated member key.
+		seedProfileNetworkLockKey(t, env.store, key.NewTLPrivate(), env.selfNode)
+		if err := saveMemberPrivBlob(env.store, memPriv); err != nil {
+			t.Fatal(err)
+		}
+
+		srvPub := penlock.NodePublicBytes(env.serverNode)
+		fqdn := "docs.eng." + env.zone
+		sas, _ := penlock.ComputeSiteSAS(env.zone, env.fakeTKA.stateID, srvPub, fqdn)
+		_, errCode, ok := callPenLockJSON[PenLockApproveSiteResponse](t, env.ctrl, env.dataDir, env.stateKey, env.zone, "approve_site", PenLockApproveSiteRequest{
+			FQDN:          fqdn,
+			NodePubKeyHex: hex.EncodeToString(srvPub[:]),
+			ExpectedSAS:   sas.Numeric,
+		})
+		if ok || errCode != "forbidden" {
+			t.Fatalf("delegated member colliding with sub-pen namespace: ok=%v errCode=%q, want forbidden", ok, errCode)
+		}
+	})
+}
+
+func TestSP_HIGH_11_MobileRemoveKeyAndReviveSubPenPolicies(t *testing.T) {
+	setupTwoOwnerWithSubPens := func(t *testing.T) (*penLockTestEnv, ed25519.PrivateKey, string) {
+		t.Helper()
+		otherKey := key.NewTLPrivate()
+		otherEd, err := penlock.TLPrivateToEd25519(otherKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { clear(otherEd) })
+		otherPub := bytes.Clone(otherEd.Public().(ed25519.PublicKey))
+		otherHex := hex.EncodeToString(otherPub)
+
+		env := newPenLockAPITestEnv(t, tka.Key{
+			Kind:   tka.Key25519,
+			Votes:  2,
+			Public: otherPub,
+		})
+
+		// K_other signs active SubPenPolicy "eng" (seq=2) AND deleted SubPenPolicy "old" (seq=1).
+		members := []string{testMemberAlice, testMemberTomb}
+		slices.Sort(members)
+		if _, _, err := env.mgr.SignAndStoreSubPenPolicy(otherEd, "eng", members, 2, 86400); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := env.mgr.SignAndStoreSubPenPolicy(otherEd, "old", []string{testMemberAlice}, 1, 86400); err != nil {
+			t.Fatal(err)
+		}
+		hEng := penlock.SubPenContentHash(env.zone, "eng", members)
+		revRaw, err := penlock.SignRevocationEntry(env.ownerEd, penlock.RevocationEntry{
+			Version: penlock.SchemaVersion, PenZone: env.zone, TKAStateID: env.fakeTKA.stateID[:],
+			Seq: 1, PrevHash: make([]byte, penlock.HashSize), KeyAddedAUM: env.fakeTKA.genesisHash[:],
+			IssuedAt: env.now.Unix() - 5,
+			Revocations: []penlock.RevocationTarget{
+				{TargetType: penlock.RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 2, MinPolicyHash: hEng[:]},
+				{TargetType: penlock.RevTargetSubPen, SubPenSlug: "old", MinPolicySeq: 0},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := env.mgr.IngestRevocationEntries([][]byte{revRaw}); err != nil {
+			t.Fatal(err)
+		}
+		return env, otherEd, otherHex
+	}
+
+	t.Run("RoutineRemoveKeyResignsAndMergesSubPenPolicies", func(t *testing.T) {
+		env, _, otherHex := setupTwoOwnerWithSubPens(t)
+
+		// 1. lookup_remove_key reports AffectedSubPenPolicies=["eng"] (excluding deleted "old").
+		plan, errCode, ok := callPenLockJSON[PenLockRemoveKeyPlan](t, env.ctrl, env.dataDir, env.stateKey, env.zone, "lookup_remove_key", PenLockLookupRemoveKeyRequest{KeyID: otherHex})
+		if !ok {
+			t.Fatalf("lookup_remove_key failed errCode=%q", errCode)
+		}
+		if !slices.Equal(plan.AffectedSubPenPolicies, []string{"eng"}) {
+			t.Fatalf("plan.AffectedSubPenPolicies = %v, want [eng]", plan.AffectedSubPenPolicies)
+		}
+
+		// 2. remove_key --reason routine re-signs "eng" (preserving PolicySeq=2 & MemberIDs) before TKA removal.
+		res, errCode, ok := callPenLockJSON[PenLockRemoveKeyResponse](t, env.ctrl, env.dataDir, env.stateKey, env.zone, "remove_key", PenLockRemoveKeyRequest{
+			KeyID:     otherHex,
+			Reason:    "routine",
+			Confirmed: true,
+		})
+		if !ok {
+			t.Fatalf("remove_key(routine) failed errCode=%q", errCode)
+		}
+		if res.ResignedSubPenPolicies != 1 {
+			t.Fatalf("ResignedSubPenPolicies = %d, want 1", res.ResignedSubPenPolicies)
+		}
+
+		// 3. First upload (pre-removal) contains strictly 1 re-signed SubPenPolicy ("eng", PolicySeq=2,
+		//    signed by surviving owner key, skipping deleted "old"); any subsequent anti-entropy upload
+		//    against the empty mock control contains the exact same policy.
+		env.mu.Lock()
+		if len(env.uploadedStates) == 0 || len(env.uploadedStates[0].SubPenPolicies) != 1 {
+			env.mu.Unlock()
+			t.Fatalf("expected 1 SubPenPolicy in pre-removal upload, got uploads=%+v", env.uploadedStates)
+		}
+		firstSPB64 := env.uploadedStates[0].SubPenPolicies[0]
+		var allUploadedSubPens []string
+		for _, up := range env.uploadedStates {
+			allUploadedSubPens = append(allUploadedSubPens, up.SubPenPolicies...)
+		}
+		env.mu.Unlock()
+		for _, spB64 := range allUploadedSubPens {
+			if spB64 != firstSPB64 {
+				t.Fatalf("unexpected distinct uploaded SubPenPolicy blob (deleted sub-pen leaked?)")
+			}
+		}
+		rawSP, _ := base64.StdEncoding.DecodeString(firstSPB64)
+		sp, err := penlock.DecodeSubPenPolicy(rawSP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sp.Slug != "eng" || sp.PolicySeq != 2 || !bytes.Equal(sp.SignerKeyID, env.ownerPub) {
+			t.Fatalf("unexpected re-signed SubPenPolicy: slug=%q seq=%d signerMatch=%v", sp.Slug, sp.PolicySeq, bytes.Equal(sp.SignerKeyID, env.ownerPub))
+		}
+
+		// 4. After K_other is permanently removed, local VerifySubPenAccess MUST still succeed!
+		if err := env.mgr.VerifySubPenAccess("eng", testMemberTomb, env.now.Unix()); err != nil {
+			t.Fatalf("SP-HIGH-11 VIOLATION: sub-pen eng bricked after mobile routine remove_key: %v", err)
+		}
+	})
+
+	t.Run("StolenRemoveKeyReportsAffectedSubPenPolicies", func(t *testing.T) {
+		env, _, otherHex := setupTwoOwnerWithSubPens(t)
+		res, errCode, ok := callPenLockJSON[PenLockRemoveKeyResponse](t, env.ctrl, env.dataDir, env.stateKey, env.zone, "remove_key", PenLockRemoveKeyRequest{
+			KeyID:     otherHex,
+			Reason:    "stolen",
+			Confirmed: true,
+		})
+		if !ok {
+			t.Fatalf("remove_key(stolen) failed errCode=%q", errCode)
+		}
+		if !slices.Equal(res.AffectedSubPenPolicies, []string{"eng"}) {
+			t.Fatalf("stolen remove_key AffectedSubPenPolicies = %v, want [eng]", res.AffectedSubPenPolicies)
+		}
+		// Must NOT permanently delete "eng"!
+		_, _, revAfter, err := env.mgr.Snapshots()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if revAfter.IsSubPenDeleted("eng") {
+			t.Fatal("stolen remove_key must NOT permanently delete active sub-pen eng")
+		}
+	})
+
+	t.Run("PlanReviveAndReviveResignExpiredSubPenPolicies", func(t *testing.T) {
+		env := newPenLockAPITestEnv(t)
+		expiredAt := env.now.Unix() - 3600
+		members := []string{testMemberAlice, testMemberTomb}
+		slices.Sort(members)
+
+		// Expired non-deleted "eng" (seq=3) and expired deleted "old" (seq=1).
+		pEngExp, err := penlock.SignSubPenPolicy(env.ownerEd, penlock.SubPenPolicy{
+			Version: penlock.SchemaVersion, PenZone: env.zone, TKAStateID: env.fakeTKA.stateID[:],
+			Slug: "eng", PolicySeq: 3, MemberIDs: members, TKAHead: env.fakeTKA.genesisHash[:],
+			IssuedAt: expiredAt - 180*86400, ExpiresAt: expiredAt,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pOldExp, err := penlock.SignSubPenPolicy(env.ownerEd, penlock.SubPenPolicy{
+			Version: penlock.SchemaVersion, PenZone: env.zone, TKAStateID: env.fakeTKA.stateID[:],
+			Slug: "old", PolicySeq: 1, MemberIDs: []string{testMemberAlice}, TKAHead: env.fakeTKA.genesisHash[:],
+			IssuedAt: expiredAt - 180*86400, ExpiresAt: expiredAt,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hEng := penlock.SubPenContentHash(env.zone, "eng", members)
+		revRaw, err := penlock.SignRevocationEntry(env.ownerEd, penlock.RevocationEntry{
+			Version: penlock.SchemaVersion, PenZone: env.zone, TKAStateID: env.fakeTKA.stateID[:],
+			Seq: 1, PrevHash: make([]byte, penlock.HashSize), KeyAddedAUM: env.fakeTKA.genesisHash[:],
+			IssuedAt: env.now.Unix() - 10,
+			Revocations: []penlock.RevocationTarget{
+				{TargetType: penlock.RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 3, MinPolicyHash: hEng[:]},
+				{TargetType: penlock.RevTargetSubPen, SubPenSlug: "old", MinPolicySeq: 0},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := env.mgr.IngestRevocationEntries([][]byte{revRaw}); err != nil {
+			t.Fatal(err)
+		}
+		pin := env.mgr.PinStateSnapshot()
+		pin.SubPenPolicies = map[string]string{
+			"eng": base64.StdEncoding.EncodeToString(pEngExp),
+			"old": base64.StdEncoding.EncodeToString(pOldExp),
+		}
+		pin.MinObservedSubPenSeq = map[string]uint64{"eng": 3, "old": 1}
+		if err := env.mgr.SetPinState(&pin); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. plan_revive discovers ONLY non-deleted "eng".
+		plan, errCode, ok := callPenLockJSON[PenLockRevivePlan](t, env.ctrl, env.dataDir, env.stateKey, env.zone, "plan_revive", nil)
+		if !ok {
+			t.Fatalf("plan_revive failed errCode=%q", errCode)
+		}
+		if len(plan.SubPens) != 1 || plan.SubPens[0].Slug != "eng" || plan.SubPens[0].PolicySeq != 3 || plan.SubPens[0].MemberCount != 2 {
+			t.Fatalf("unexpected plan_revive.SubPens: %+v", plan.SubPens)
+		}
+
+		// 2. revive re-signs "eng" preserving PolicySeq=3 and MemberIDs, pushes & merges locally!
+		revResp, errCode, ok := callPenLockJSON[PenLockReviveResponse](t, env.ctrl, env.dataDir, env.stateKey, env.zone, "revive", PenLockConfirmRequest{Confirmed: true})
+		if !ok {
+			t.Fatalf("revive failed errCode=%q", errCode)
+		}
+		if revResp.ResignedSubPenPolicies != 1 {
+			t.Fatalf("ResignedSubPenPolicies = %d, want 1", revResp.ResignedSubPenPolicies)
+		}
+		if err := env.mgr.VerifySubPenAccess("eng", testMemberTomb, env.now.Unix()); err != nil {
+			t.Fatalf("SP-HIGH-11 VIOLATION: VerifySubPenAccess(eng) failed after mobile revive: %v", err)
 		}
 	})
 }

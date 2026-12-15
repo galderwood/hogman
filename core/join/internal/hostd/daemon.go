@@ -221,15 +221,16 @@ type DaemonStatus struct {
 }
 
 type penRunner struct {
-	zone        string
-	penDir      string
-	runtime     PenRuntime
-	certs       *MultiCertManager
-	router      *Router
-	proofs      *hostProofStore
-	subPenCache *unlockedSubPenCache
-	ln          net.Listener
-	httpSrv     *http.Server
+	zone         string
+	penDir       string
+	runtime      PenRuntime
+	certs        *MultiCertManager
+	router       *Router
+	proofs       *hostProofStore
+	subPenCache  *unlockedSubPenCache
+	onDemandSync *share.PenLockOnDemandSyncGate
+	ln           net.Listener
+	httpSrv      *http.Server
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -634,18 +635,21 @@ func (d *Daemon) startPersistedPenRunner(
 	router := NewRouter(d.routerCfg)
 	router.SetZone(cfg.Zone)
 	var subPenCache *unlockedSubPenCache
+	var onDemandSync *share.PenLockOnDemandSyncGate
 	if verifier == nil || !verifier.IsLocked() {
 		subPenCache = newUnlockedSubPenCache(
 			cfg.Zone,
 			rt.MeshHTTPClient(),
 			d.now,
 			func() {
-				router.SweepUnlockedSubPenSessions(subPenCache.IsHandleAllowedCached)
+				router.SweepUnlockedSubPenSessions(subPenCache.IsHandleAllowedCached, subPenCache.KnownSubPenForLabel)
 			},
 			func() bool {
 				return d.hasSubPenShares(cfg.Zone)
 			},
 		)
+	} else {
+		onDemandSync = share.NewPenLockOnDemandSyncGate(rt.SyncPenLock, d.now)
 	}
 	cleanupAll := func() {
 		router.Close()
@@ -680,12 +684,12 @@ func (d *Daemon) startPersistedPenRunner(
 	}
 
 	for _, spec := range cfg.Shares {
-		h, cleanup, err := d.buildShareHandler(cfg.Zone, spec, rt, router.Sessions(), subPenCache)
+		h, cleanup, err := d.buildShareHandler(cfg.Zone, spec, rt, router, subPenCache, onDemandSync)
 		if err != nil {
 			cleanupAll()
 			return nil, false, err
 		}
-		if err := router.SetShareRoute(spec.FQDN, h, cleanup); err != nil {
+		if err := router.SetAuthenticatedShareRoute(spec.FQDN, h, cleanup); err != nil {
 			if cleanup != nil {
 				cleanup()
 			}
@@ -698,7 +702,7 @@ func (d *Daemon) startPersistedPenRunner(
 		}
 	}
 
-	runner, err := d.launchPenRunner(cfg.Zone, penDir, cfg.OwnerMemberUID, rt, certs, router, subPenCache)
+	runner, err := d.launchPenRunner(cfg.Zone, penDir, cfg.OwnerMemberUID, rt, certs, router, subPenCache, onDemandSync)
 	if err != nil {
 		cleanupAll()
 		return nil, false, err
@@ -720,7 +724,58 @@ func (d *Daemon) hasSubPenShares(zone string) bool {
 		return false
 	}
 	for _, sh := range ps.Shares {
-		if sh.SubPen != "" {
+		if sh.SubPen != "" || share.ExtractRouteSubPenLabel(sh.FQDN, zone) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// KnownSubPenForLabel reports whether label matches a known sub-pen slug on
+// zone (from locked Pen Lock state, the unlocked sub-pen membership cache, or
+// any configured sub-pen share on that pen).
+func (d *Daemon) KnownSubPenForLabel(zone, label string) bool {
+	if d == nil {
+		return false
+	}
+	normZone, err := lifecycleNormalizeZone(zone)
+	if err != nil {
+		return false
+	}
+	normLabel := strings.ToLower(strings.TrimSpace(label))
+	if normLabel == "" {
+		return false
+	}
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return false
+	}
+	runner := d.runners[normZone]
+	var ps *PenState
+	if d.state != nil {
+		ps = d.state.Pens[normZone]
+	}
+	hasConfigured := false
+	if ps != nil {
+		for _, sh := range ps.Shares {
+			if strings.EqualFold(sh.SubPen, normLabel) {
+				hasConfigured = true
+				break
+			}
+		}
+	}
+	d.mu.RUnlock()
+	if hasConfigured {
+		return true
+	}
+	if runner != nil {
+		if runner.runtime != nil {
+			if v := runner.runtime.PenLockVerifier(); v != nil && v.IsLocked() && v.KnownSubPenForLabel(normLabel) {
+				return true
+			}
+		}
+		if runner.subPenCache != nil && runner.subPenCache.KnownSubPenForLabel(normLabel) {
 			return true
 		}
 	}
@@ -735,6 +790,7 @@ func (d *Daemon) launchPenRunner(
 	certs *MultiCertManager,
 	router *Router,
 	subPenCache *unlockedSubPenCache,
+	onDemandSync *share.PenLockOnDemandSyncGate,
 ) (*penRunner, error) {
 	d.mu.RLock()
 	lifeCtx := d.lifeCtx
@@ -788,18 +844,19 @@ func (d *Daemon) launchPenRunner(
 
 	serveDone := make(chan struct{})
 	runner := &penRunner{
-		zone:        zone,
-		penDir:      penDir,
-		runtime:     rt,
-		certs:       certs,
-		router:      router,
-		proofs:      proofs,
-		subPenCache: subPenCache,
-		ln:          ln,
-		httpSrv:     srv,
-		ctx:         runCtx,
-		cancel:      runCancel,
-		serveDone:   serveDone,
+		zone:         zone,
+		penDir:       penDir,
+		runtime:      rt,
+		certs:        certs,
+		router:       router,
+		proofs:       proofs,
+		subPenCache:  subPenCache,
+		onDemandSync: onDemandSync,
+		ln:           ln,
+		httpSrv:      srv,
+		ctx:          runCtx,
+		cancel:       runCancel,
+		serveDone:    serveDone,
 	}
 
 	go func() {
@@ -1173,18 +1230,21 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 	router = NewRouter(d.routerCfg)
 	router.SetZone(normZone)
 	var subPenCache *unlockedSubPenCache
+	var onDemandSync *share.PenLockOnDemandSyncGate
 	if verifier == nil || !verifier.IsLocked() {
 		subPenCache = newUnlockedSubPenCache(
 			normZone,
 			rt.MeshHTTPClient(),
 			d.now,
 			func() {
-				router.SweepUnlockedSubPenSessions(subPenCache.IsHandleAllowedCached)
+				router.SweepUnlockedSubPenSessions(subPenCache.IsHandleAllowedCached, subPenCache.KnownSubPenForLabel)
 			},
 			func() bool {
 				return d.hasSubPenShares(normZone)
 			},
 		)
+	} else {
+		onDemandSync = share.NewPenLockOnDemandSyncGate(rt.SyncPenLock, d.now)
 	}
 	if penCfg.ConsoleEnabled {
 		wrappedConsole, err := d.wrapConsoleForRouter(router, consoleInner, penCfg.ConsoleFQDN, penCfg.OwnerMemberUID, rt)
@@ -1204,7 +1264,7 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 		}
 	}
 
-	runner, err = d.launchPenRunner(normZone, penDir, penCfg.OwnerMemberUID, rt, certs, router, subPenCache)
+	runner, err = d.launchPenRunner(normZone, penDir, penCfg.OwnerMemberUID, rt, certs, router, subPenCache, onDemandSync)
 	if err != nil {
 		return nil, err
 	}
@@ -1829,11 +1889,7 @@ func (d *Daemon) EnsureShare(ctx context.Context, zone string, spec ShareSpec) (
 		return nil, err
 	}
 
-	var shareSessions *share.SessionTracker
-	if runner != nil && runner.router != nil {
-		shareSessions = runner.router.Sessions()
-	}
-	h, cleanup, err := d.buildShareHandler(normZone, desired, runner.runtime, shareSessions, runner.subPenCache)
+	h, cleanup, err := d.buildShareHandler(normZone, desired, runner.runtime, runner.router, runner.subPenCache, runner.onDemandSync)
 	if err != nil {
 		return nil, err
 	}
@@ -1875,7 +1931,7 @@ func (d *Daemon) EnsureShare(ctx context.Context, zone string, spec ShareSpec) (
 		return nil, err
 	}
 
-	if err := runner.router.SetShareRoute(desired.FQDN, h, cleanup); err != nil {
+	if err := runner.router.SetAuthenticatedShareRoute(desired.FQDN, h, cleanup); err != nil {
 		if cleanup != nil {
 			cleanup()
 		}
@@ -1923,8 +1979,12 @@ func (d *Daemon) addShareLocked(ctx context.Context, zone string, spec ShareSpec
 	nextState := d.state.Clone()
 	existingConsoleFQDN := penState.ConsoleFQDN
 	existingShares := make(map[string]struct{}, len(penState.Shares))
-	for k := range penState.Shares {
+	configuredSubPens := make(map[string]struct{})
+	for k, sh := range penState.Shares {
 		existingShares[k] = struct{}{}
+		if sh.SubPen != "" {
+			configuredSubPens[strings.ToLower(sh.SubPen)] = struct{}{}
+		}
 	}
 	d.mu.RUnlock()
 
@@ -1964,6 +2024,29 @@ func (d *Daemon) addShareLocked(ctx context.Context, zone string, spec ShareSpec
 		}
 		if _, dup := existingShares[fqdn]; dup {
 			return nil, fmt.Errorf("%w: %s", ErrShareAlreadyExists, fqdn)
+		}
+		// Reject creating a SubPen == "" share whose 2nd label matches a known
+		// sub-pen slug so sub-pen isolation cannot be bypassed by omitting SubPen.
+		if spec.SubPen == "" {
+			if label2 := share.ExtractRouteSubPenLabel(fqdn, normZone); label2 != "" {
+				if _, ok := configuredSubPens[label2]; ok {
+					return nil, fmt.Errorf("%w: share %s targets sub-pen %q; specify subpen explicitly", ErrInvalidShareSpec, fqdn, label2)
+				}
+				if v := runner.runtime.PenLockVerifier(); v != nil && v.IsLocked() {
+					if v.KnownSubPenForLabel(label2) {
+						return nil, fmt.Errorf("%w: share %s targets sub-pen %q; specify subpen explicitly", ErrInvalidShareSpec, fqdn, label2)
+					}
+				} else if runner.subPenCache != nil {
+					if !runner.subPenCache.KnownSubPenForLabel(label2) {
+						qctx, qcancel := d.operationContext(ctx)
+						_ = runner.subPenCache.RefreshCoalesced(qctx, false)
+						qcancel()
+					}
+					if runner.subPenCache.KnownSubPenForLabel(label2) {
+						return nil, fmt.Errorf("%w: share %s targets sub-pen %q; specify subpen explicitly", ErrInvalidShareSpec, fqdn, label2)
+					}
+				}
+			}
 		}
 		requestedClaimLabel = claimLabel
 		requestedFullName = fullName
@@ -2051,11 +2134,7 @@ func (d *Daemon) addShareLocked(ctx context.Context, zone string, spec ShareSpec
 		return nil, err
 	}
 
-	var shareSessions *share.SessionTracker
-	if runner != nil && runner.router != nil {
-		shareSessions = runner.router.Sessions()
-	}
-	h, cleanup, err := d.buildShareHandler(normZone, spec, runner.runtime, shareSessions, runner.subPenCache)
+	h, cleanup, err := d.buildShareHandler(normZone, spec, runner.runtime, runner.router, runner.subPenCache, runner.onDemandSync)
 	if err != nil {
 		return nil, err
 	}
@@ -2068,7 +2147,7 @@ func (d *Daemon) addShareLocked(ctx context.Context, zone string, spec ShareSpec
 	}
 	addedCert = true
 
-	if err := runner.router.SetShareRoute(finalFQDN, h, cleanup); err != nil {
+	if err := runner.router.SetAuthenticatedShareRoute(finalFQDN, h, cleanup); err != nil {
 		if cleanup != nil {
 			cleanup()
 		}
@@ -2100,7 +2179,7 @@ func (d *Daemon) addShareLocked(ctx context.Context, zone string, spec ShareSpec
 	committed = true
 	d.mu.Unlock()
 
-	if spec.SubPen != "" && runner.subPenCache != nil {
+	if (spec.SubPen != "" || share.ExtractRouteSubPenLabel(finalFQDN, normZone) != "") && runner.subPenCache != nil {
 		go func(c *unlockedSubPenCache, runCtx context.Context) {
 			_ = c.RefreshCoalesced(runCtx, true)
 		}(runner.subPenCache, runner.ctx)
@@ -2136,7 +2215,6 @@ func (d *Daemon) StopShare(ctx context.Context, zone, fqdn string) error {
 		return ErrDaemonClosed
 	}
 	nextState := d.state.Clone()
-	penState := d.state.Pens[normZone]
 	penCfg := clonePenConfig(d.configs[normZone])
 	runner := d.runners[normZone]
 	d.mu.RUnlock()
@@ -2160,11 +2238,6 @@ func (d *Daemon) StopShare(ctx context.Context, zone, fqdn string) error {
 
 	normFQDN := targetFQDN
 	shareName := strings.TrimSuffix(normFQDN, "."+normZone)
-	if penState != nil {
-		if existing, ok := penState.Shares[normFQDN]; ok && strings.TrimSpace(existing.Name) != "" {
-			shareName = strings.TrimSpace(existing.Name)
-		}
-	}
 
 	if runner != nil && runner.router != nil {
 		if err := runner.router.RemoveShareRoute(normFQDN); err != nil {
@@ -2407,10 +2480,19 @@ func (d *Daemon) checkPendingSiteApproval(zone, fqdn string, rt PenRuntime) *Pen
 	return pending
 }
 
-func (d *Daemon) buildShareHandler(zone string, spec ShareSpec, rt PenRuntime, sessions *share.SessionTracker, subPenChecker share.SubPenAccessChecker) (http.Handler, func(), error) {
-	name := strings.TrimSpace(spec.Name)
-	if name == "" {
-		name = strings.TrimSuffix(spec.FQDN, "."+zone)
+func (d *Daemon) buildShareHandler(
+	zone string,
+	spec ShareSpec,
+	rt PenRuntime,
+	router *Router,
+	subPenChecker share.SubPenAccessChecker,
+	onDemandSync *share.PenLockOnDemandSyncGate,
+) (http.Handler, func(), error) {
+	normZone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zone), "."))
+	normFQDN := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(spec.FQDN), "."))
+	name := strings.TrimSuffix(normFQDN, "."+normZone)
+	if normFQDN == "" || name == normFQDN {
+		name = strings.TrimSpace(spec.Name)
 	}
 	sc := &state.ShareConfig{
 		Name:               name,
@@ -2440,6 +2522,9 @@ func (d *Daemon) buildShareHandler(zone string, spec ShareSpec, rt PenRuntime, s
 				if err != nil {
 					return nil, err
 				}
+				if who == nil || who.Node == nil || who.Node.Expired || who.Node.UnsignedPeerAPIOnly {
+					return nil, errors.New("hostd: unverified or expired peer")
+				}
 				return share.PeerIdentityFromWhoIs(remoteAddr, who), nil
 			}
 		}
@@ -2461,6 +2546,15 @@ func (d *Daemon) buildShareHandler(zone string, spec ShareSpec, rt PenRuntime, s
 		}
 	}
 
+	var (
+		sessions     *share.SessionTracker
+		postAuthWrap func(http.Handler) http.Handler
+	)
+	if router != nil {
+		sessions = router.Sessions()
+		postAuthWrap = router.NewShareConcurrencyMiddleware()
+	}
+
 	return share.NewHandlerWithOptions(sc, share.HandlerOptions{
 		Resolve:       resolve,
 		Verifier:      verifier,
@@ -2469,6 +2563,8 @@ func (d *Daemon) buildShareHandler(zone string, spec ShareSpec, rt PenRuntime, s
 		Transport:     tr,
 		Sessions:      sessions,
 		SubPenChecker: subPenChecker,
+		OnDemandSync:  onDemandSync,
+		PostAuthWrap:  postAuthWrap,
 	})
 }
 
@@ -2540,7 +2636,7 @@ func (d *Daemon) claimPrivateNameWithSubPen(
 			return "", "", fmt.Errorf("pen returned invalid sub-pen private name %q for subpen %q", resp.Name, subPen)
 		}
 	} else {
-		if !share.NameRE.MatchString(lbl) || share.IsReservedName(lbl) {
+		if strings.Contains(lbl, ".") || !share.NameRE.MatchString(lbl) || share.IsReservedName(lbl) {
 			return "", "", fmt.Errorf("pen returned invalid private name %q", resp.Name)
 		}
 	}
@@ -3098,8 +3194,9 @@ func clonePenState(ps *PenState) *PenState {
 // ---------------------------------------------------------------------------
 
 type penLockManagerAdapter struct {
-	mgr    *penlockrt.Manager
-	syncFn func(context.Context) error
+	mgr          *penlockrt.Manager
+	syncFn       func(context.Context) error
+	onDemandSync *share.PenLockOnDemandSyncGate
 }
 
 func (a *penLockManagerAdapter) SyncPenLock(ctx context.Context) error {
@@ -3107,6 +3204,13 @@ func (a *penLockManagerAdapter) SyncPenLock(ctx context.Context) error {
 		return nil
 	}
 	return a.syncFn(ctx)
+}
+
+func (a *penLockManagerAdapter) TryOnDemandSync(ctx context.Context) bool {
+	if a == nil || a.onDemandSync == nil {
+		return false
+	}
+	return a.onDemandSync.TryOnDemandSync(ctx)
 }
 
 func (a *penLockManagerAdapter) IsLocked() bool {
@@ -3188,13 +3292,15 @@ func (a *penLockManagerAdapter) ResolveVerifiedSite(fqdn string, nowUnix int64) 
 }
 
 type tsnetPenRuntime struct {
-	zone    string
-	penDir  string
-	node    *tsnet.Server
-	hc      *http.Client
-	mgr     *penlockrt.Manager
-	logger  *slog.Logger
-	nodePub [penlock.PubKeySize]byte
+	zone         string
+	penDir       string
+	node         *tsnet.Server
+	hc           *http.Client
+	mgr          *penlockrt.Manager
+	logger       *slog.Logger
+	nowFn        func() time.Time
+	nodePub      [penlock.PubKeySize]byte
+	onDemandSync *share.PenLockOnDemandSyncGate
 
 	ctx                context.Context
 	cancel             context.CancelFunc
@@ -3356,6 +3462,10 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 	}
 
 	rtCtx, rtCancel := context.WithCancel(context.Background())
+	nowFn := params.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	rt := &tsnetPenRuntime{
 		zone:    params.Config.Zone,
 		penDir:  params.PenDir,
@@ -3363,10 +3473,12 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 		hc:      hc,
 		mgr:     mgr,
 		logger:  logger,
+		nowFn:   nowFn,
 		nodePub: nodePub,
 		ctx:     rtCtx,
 		cancel:  rtCancel,
 	}
+	rt.onDemandSync = share.NewPenLockOnDemandSyncGate(rt.SyncPenLock, nowFn)
 
 	rt.wg.Add(1)
 	go func() {
@@ -3406,10 +3518,11 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 					sctx, scancel := context.WithTimeout(rtCtx, 20*time.Second)
 					if _, serr := mgr.SyncFromControl(sctx, hc, params.Config.Zone); serr != nil {
 						logger.Warn("hostd: periodic pen lock sync failed", "zone", params.Config.Zone, "err", serr)
-					} else {
-						rt.notifyPenLockChange()
 					}
 					scancel()
+					// Unconditionally sweep live sessions on every periodic tick so
+					// expired attestations/policies are evicted even while offline.
+					rt.notifyPenLockChange()
 				}
 			}
 		}()
@@ -3560,7 +3673,7 @@ func (r *tsnetPenRuntime) PenLockVerifier() PenLockVerifier {
 	if r.mgr == nil {
 		return nil
 	}
-	return &penLockManagerAdapter{mgr: r.mgr, syncFn: r.SyncPenLock}
+	return &penLockManagerAdapter{mgr: r.mgr, syncFn: r.SyncPenLock, onDemandSync: r.onDemandSync}
 }
 
 func (r *tsnetPenRuntime) NodePublicKey() ([penlock.PubKeySize]byte, error) {
@@ -3644,32 +3757,12 @@ func (r *tsnetPenRuntime) StartWGInternalServer(ctx context.Context, hostProofHa
 			}
 			return pub, false, nil
 		}
-		var (
-			subPenSyncMu   sync.Mutex
-			subPenSyncBusy bool
-		)
-		revLogHandler := penlockrt.NewRevLogHandlerWithCallback(r.mgr, resolveRevPeer, func(entries []penlock.RevocationEntry, _ int) {
-			r.notifyPenLockChange()
-			if revEntriesHaveSubPenTarget(entries) {
-				subPenSyncMu.Lock()
-				if subPenSyncBusy {
-					subPenSyncMu.Unlock()
-					return
-				}
-				subPenSyncBusy = true
-				subPenSyncMu.Unlock()
-				go func() {
-					defer func() {
-						subPenSyncMu.Lock()
-						subPenSyncBusy = false
-						subPenSyncMu.Unlock()
-					}()
-					sctx, scancel := context.WithTimeout(r.ctx, subPenNotifySyncTimeout)
-					defer scancel()
-					_ = r.SyncPenLock(sctx)
-				}()
-			}
+		subPenSyncer := newSubPenRevLogSyncer(r.ctx, subPenRevLogSyncCooldown, r.nowFn, func(syncCtx context.Context) {
+			sctx, scancel := context.WithTimeout(syncCtx, subPenNotifySyncTimeout)
+			defer scancel()
+			_ = r.SyncPenLock(sctx)
 		})
+		revLogHandler := penlockrt.NewRevLogHandlerWithCallback(r.mgr, resolveRevPeer, makeRevLogPostCallback(r.notifyPenLockChange, subPenSyncer))
 		mux.Handle(penlockrt.RevLogPath, revLogHandler)
 	}
 
@@ -3707,9 +3800,7 @@ func (r *tsnetPenRuntime) SyncPenLock(ctx context.Context) error {
 		return nil
 	}
 	_, err := r.mgr.SyncFromControl(ctx, r.hc, r.zone)
-	if err == nil {
-		r.notifyPenLockChange()
-	}
+	r.notifyPenLockChange()
 	return err
 }
 

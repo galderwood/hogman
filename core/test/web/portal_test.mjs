@@ -431,6 +431,112 @@ test('renderDirectory separates parent shares from sub-pen panels, hides parent 
   assert.equal(byId['sites-empty'].hidden, false);
   assert.equal(byId['subpen-sections'].hidden, true);
   assert.equal(byId['subpen-sections'].children.length, 0);
+
+  // 4. SP-MED-17: Empty zone with no doc.location fails closed (0 sites rendered — never renders external links!).
+  const noZoneCount = renderDirectory(doc, [
+    { name: 'evil.example', member: 'mallory', subpen: 'house-ops', online: true },
+    { name: `cams.house-ops.${zone}`, member: 'alice', subpen: 'house-ops', online: true },
+  ], { clipboard, nowMs: now, zone: '' });
+  assert.equal(noZoneCount, 0, 'empty zone without doc.location must fail closed');
+  assert.equal(byId.directory.children.length, 0);
+  assert.equal(byId['subpen-sections'].children.length, 0);
+
+  // 5. SP-MED-17: Empty zone derives fallback from doc.location.hostname (stripping home.) and enforces strict single non-punycode label & reserved slug list!
+  doc.location = { hostname: `home.${zone}` };
+  const fallbackCount = renderDirectory(doc, [
+    { name: 'evil.example', member: 'mallory', subpen: 'house-ops', online: true },
+    { name: `a.b.house-ops.${zone}`, member: 'mallory', subpen: 'house-ops', online: true },
+    { name: `xn--evil.house-ops.${zone}`, member: 'mallory', subpen: 'house-ops', online: true },
+    { name: `app.home.${zone}`, member: 'mallory', subpen: 'home', online: true },
+    { name: `app.hogman.${zone}`, member: 'mallory', subpen: 'hogman', online: true },
+    { name: `app.hog.${zone}`, member: 'mallory', subpen: 'hog', online: true },
+    { name: `app.pen.${zone}`, member: 'mallory', subpen: 'pen', online: true },
+    { name: `app.admin-1.${zone}`, member: 'mallory', subpen: 'admin-1', online: true },
+    { name: `app.ns1.${zone}`, member: 'mallory', subpen: 'ns1', online: true },
+    { name: `cams.house-ops.${zone}`, member: 'alice', subpen: 'house-ops', subpen_name: 'House Ops', online: true },
+  ], { clipboard, nowMs: now, zone: '' });
+  assert.equal(fallbackCount, 1, 'only valid single non-punycode label under valid non-reserved subpen slug may render');
+  assert.equal(byId['subpen-sections'].children.length, 1);
+  assert.match(collectText(byId['subpen-sections']), /cams\.house-ops\.demo\.pens\.example\.com/);
+
+  // 6. R2-5 / SP-MED-17: Authoritative doc.location.hostname rejects conflicting rawZone / me.zone (fail closed -> 0 links!).
+  doc.location = { hostname: 'home.mypen.pens.hogman.app' };
+  const mismatchCount = renderDirectory(doc, [
+    { name: 'phish.evil.example', member: 'mallory', online: true },
+    { name: 'app.mypen.pens.hogman.app', member: 'alice', online: true },
+  ], { clipboard, nowMs: now, zone: 'evil.example' });
+  assert.equal(mismatchCount, 0, 'mismatched zone against authoritative home.<locZone> must fail closed');
+  assert.equal(byId.directory.children.length, 0);
+  assert.equal(byId['subpen-sections'].children.length, 0);
+});
+
+test('R2-5 / SP-MED-17: initPortal rejects compromised me.zone="evil.example" when hosted at home.mypen.pens.hogman.app', async () => {
+  const ids = [
+    'hello', 'whoami', 'open-dashboard-link', 'billing-banner',
+    'sites', 'sites-title', 'sites-empty', 'sites-empty-hint', 'sites-empty-dashboard', 'sites-empty-suffix',
+    'directory', 'subpen-sections', 'sites-err', 'brand-name', 'brand-tag', 'status-pill-text', 'foot-links', 'foot-tagline',
+  ];
+
+  for (const mode of ['doc.location', 'win.location']) {
+    const { byId, doc } = makeFakeDoc(ids);
+    const zoneEl = new FakeNode('span');
+    doc.querySelectorAll = sel => (sel === '.zone' ? [zoneEl] : []);
+    byId['open-dashboard-link'].hidden = true;
+    byId['sites-empty-dashboard'].hidden = true;
+    byId['sites-empty-hint'].hidden = true;
+
+    const win = { addEventListener() {}, removeEventListener() {} };
+    if (mode === 'doc.location') {
+      doc.location = { hostname: 'home.mypen.pens.hogman.app' };
+    } else {
+      win.location = { hostname: 'home.mypen.pens.hogman.app' };
+    }
+
+    const portal = initPortal({
+      doc,
+      win,
+      setTimeoutFn: () => 1,
+      clearTimeoutFn() {},
+      fetchFn: async url => {
+        if (url === '/api/me') {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                zone: 'evil.example',
+                dashboard_host: 'admin-k7m3x5p2q4w6',
+                member: { id: 1, handle: 'alice' },
+                this_device: { id: 1, name: 'macbook' },
+              };
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return [
+              { name: 'login.evil.example', member: 'mallory', note: 'Phishing', online: true },
+              { name: 'docs.eng.evil.example', member: 'mallory', subpen: 'eng', online: true },
+              { name: 'photos.mypen.pens.hogman.app', member: 'alice', online: true },
+            ];
+          },
+        };
+      },
+      clipboard: { writeText: async () => {} },
+      navigate: () => {},
+    });
+
+    await portal.load();
+    assert.equal(byId.directory.children.length, 0, `${mode}: must render 0 directory links on mismatched me.zone`);
+    assert.equal(byId['subpen-sections'].children.length, 0, `${mode}: must render 0 sub-pen links on mismatched me.zone`);
+    assert.equal(collectText(byId.directory).includes('evil.example'), false);
+    assert.equal(collectText(byId['subpen-sections']).includes('evil.example'), false);
+    assert.equal(zoneEl.textContent, '', `${mode}: must not overwrite .zone with evil.example`);
+    assert.equal(byId['open-dashboard-link'].hidden, true, `${mode}: must hide dashboard link on mismatched me.zone`);
+    portal.destroy();
+  }
 });
 
 test('renderBillingBanner handles grace, renew_only, active states and validates renewal HTTPS URL', async () => {

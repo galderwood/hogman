@@ -197,6 +197,19 @@ func TestExecutePenLockDemoteIgnoresDelegatedAndGuardsEpochOverflow_HGA002(t *te
 
 		var uploadedDevices []penlock.DeviceAttestation
 		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state" {
+				// Return already-synced state so B2 anti-entropy during pre-demote SyncFromControl
+				// does not re-upload pre-existing attestations unrelated to demote.
+				stateBody, _ := json.Marshal(penlockrt.StateUploadPayload{
+					MemberDelegations: []string{base64.StdEncoding.EncodeToString(bobDel)},
+					DeviceAttestations: []string{
+						base64.StdEncoding.EncodeToString(ownerDirectAtt),
+						base64.StdEncoding.EncodeToString(bobAdminAtt),
+						base64.StdEncoding.EncodeToString(bobSpoofOwnerNode),
+					},
+				})
+				return jsonResp(http.StatusOK, string(stateBody)), nil
+			}
 			if r.Method == http.MethodPost && r.URL.Path == "/api/pen-lock/state" {
 				var payload penlockrt.StateUploadPayload
 				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {

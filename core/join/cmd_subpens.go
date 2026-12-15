@@ -7,10 +7,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
 	"github.com/galderwood/hogman/core/join/internal/agent"
+	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
@@ -30,6 +33,11 @@ type cliSubPenShowOutputJSON struct {
 	Sites          []cliSiteItemJSON        `json:"sites"`
 }
 
+const (
+	maxCLISubPenDisplayNameRunes = 64
+	maxCLISubPenDescriptionRunes = 240
+)
+
 type cliSubPenMutationOutputJSON struct {
 	OK             bool     `json:"ok"`
 	Pen            string   `json:"pen"`
@@ -37,6 +45,7 @@ type cliSubPenMutationOutputJSON struct {
 	Handle         string   `json:"handle,omitempty"`
 	ReleasedShares []string `json:"released_shares,omitempty"`
 	PolicySeq      uint64   `json:"policy_seq,omitempty"`
+	Warnings       []string `json:"warnings,omitempty"`
 }
 
 type cliSubPenActionOutputJSON struct {
@@ -44,6 +53,43 @@ type cliSubPenActionOutputJSON struct {
 	Pen       string                   `json:"pen"`
 	SubPen    agent.DashboardSubPenDTO `json:"subpen"`
 	PolicySeq uint64                   `json:"policy_seq,omitempty"`
+	Warnings  []string                 `json:"warnings,omitempty"`
+}
+
+func sanitizeCLIText(raw string) string {
+	return penapi.SanitizeAPIErrorMsg(raw)
+}
+
+func sanitizeCLISlice(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, len(items))
+	for i, s := range items {
+		out[i] = sanitizeCLIText(s)
+	}
+	return out
+}
+
+func validateCLISubPenText(flagName, raw string, maxRunes int) (string, error) {
+	s := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(s) > maxRunes {
+		return "", usageErrorf("%s exceeds %d characters", flagName, maxRunes)
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return "", usageErrorf("%s contains disallowed control characters", flagName)
+		}
+	}
+	return s, nil
+}
+
+func printSubPenWarnings(u *ui.UI, warnings []string) {
+	for _, w := range warnings {
+		if clean := sanitizeCLIText(w); clean != "" {
+			u.Say("  ⚠ %s", clean)
+		}
+	}
 }
 
 func formatSubPenRPCError(err error, forceHint string) error {
@@ -52,14 +98,14 @@ func formatSubPenRPCError(err error, forceHint string) error {
 	}
 	var rpcErr *agent.PenLockRPCError
 	if errors.As(err, &rpcErr) && len(rpcErr.ActiveShares) > 0 {
-		msg := strings.TrimSpace(rpcErr.Error())
+		msg := sanitizeCLIText(rpcErr.Error())
 		if msg == "" {
 			msg = "sub-pen has active shares"
 		}
 		var b strings.Builder
 		b.WriteString(msg)
 		b.WriteString("\n  Active shares: ")
-		b.WriteString(strings.Join(rpcErr.ActiveShares, ", "))
+		b.WriteString(strings.Join(sanitizeCLISlice(rpcErr.ActiveShares), ", "))
 		if forceHint != "" {
 			b.WriteString("\n  ")
 			b.WriteString(forceHint)
@@ -70,6 +116,9 @@ func formatSubPenRPCError(err error, forceHint string) error {
 }
 
 func normalizeSubPenSlugArg(raw string) (string, error) {
+	if err := RejectSeedBearingArgv(raw); err != nil {
+		return "", err
+	}
 	if mayContainSecretArg(raw) {
 		return "", usageErrorf("invalid sub-pen slug")
 	}
@@ -81,6 +130,9 @@ func normalizeSubPenSlugArg(raw string) (string, error) {
 }
 
 func normalizeSubPenHandleArg(raw string) (string, error) {
+	if err := RejectSeedBearingArgv(raw); err != nil {
+		return "", err
+	}
 	if mayContainSecretArg(raw) {
 		return "", usageErrorf("invalid member handle")
 	}
@@ -148,13 +200,13 @@ func (r *penViewRunner) runSubPensList(ctx context.Context, pen string, asJSON b
 	r.ui.Say("")
 	rows := make([][]string, 0, len(subpens))
 	for _, sp := range subpens {
-		role := sp.MyRole
+		role := sanitizeCLIText(sp.MyRole)
 		if !sp.IsMember {
 			role = "not a member"
 		}
 		rows = append(rows, []string{
-			sp.Slug,
-			orDash(sp.DisplayName),
+			sanitizeCLIText(sp.Slug),
+			orDash(sanitizeCLIText(sp.DisplayName)),
 			orDash(role),
 			strconv.Itoa(sp.MemberCount),
 			strconv.Itoa(sp.ShareCount),
@@ -239,12 +291,12 @@ func (r *penViewRunner) runSubPenShow(ctx context.Context, pen, rawSlug string, 
 		return r.ui.WriteJSON(out)
 	}
 
-	r.ui.Say("Sub-pen: %s (%s) on %s", found.Slug, orDash(found.DisplayName), orDash(ov.Pen.Zone))
-	if found.Description != "" {
-		r.ui.Say("Description: %s", found.Description)
+	r.ui.Say("Sub-pen: %s (%s) on %s", sanitizeCLIText(found.Slug), orDash(sanitizeCLIText(found.DisplayName)), orDash(sanitizeCLIText(ov.Pen.Zone)))
+	if cleanDesc := sanitizeCLIText(found.Description); cleanDesc != "" {
+		r.ui.Say("Description: %s", cleanDesc)
 	}
 	if found.IsMember {
-		r.ui.Say("Your role: %s", orDash(found.MyRole))
+		r.ui.Say("Your role: %s", orDash(sanitizeCLIText(found.MyRole)))
 	} else {
 		r.ui.Say("Your role: not a member (parent owner)")
 	}
@@ -256,7 +308,7 @@ func (r *penViewRunner) runSubPenShow(ctx context.Context, pen, rawSlug string, 
 	} else {
 		rows := make([][]string, 0, len(found.Members))
 		for _, m := range found.Members {
-			rows = append(rows, []string{orDash(m.Handle), orDash(m.Role)})
+			rows = append(rows, []string{orDash(sanitizeCLIText(m.Handle)), orDash(sanitizeCLIText(m.Role))})
 		}
 		renderAlignedTable(r.ui, "  ", []string{"HANDLE", "ROLE"}, rows)
 	}
@@ -268,7 +320,13 @@ func (r *penViewRunner) runSubPenShow(ctx context.Context, pen, rawSlug string, 
 	} else {
 		rows := make([][]string, 0, len(sites))
 		for _, s := range sites {
-			rows = append(rows, []string{s.Name, orDash(s.URL), orDash(s.RunBy), s.Status, orDash(s.Note)})
+			rows = append(rows, []string{
+				sanitizeCLIText(s.Name),
+				orDash(sanitizeCLIText(s.URL)),
+				orDash(sanitizeCLIText(s.RunBy)),
+				sanitizeCLIText(s.Status),
+				orDash(sanitizeCLIText(s.Note)),
+			})
 		}
 		renderAlignedTable(r.ui, "  ", []string{"NAME", "URL", "RUN BY", "STATUS", "NOTE"}, rows)
 	}
@@ -284,14 +342,22 @@ func (r *penViewRunner) runSubPenCreate(ctx context.Context, pen, rawSlug, name,
 	if err != nil {
 		return err
 	}
+	cleanName, err := validateCLISubPenText("--name", name, maxCLISubPenDisplayNameRunes)
+	if err != nil {
+		return err
+	}
+	cleanDesc, err := validateCLISubPenText("--description", description, maxCLISubPenDescriptionRunes)
+	if err != nil {
+		return err
+	}
 	handles, err := parseSubPenMembersCSV(membersCSV)
 	if err != nil {
 		return err
 	}
 	zone, resp, err := r.svc.CreateSubPen(ctx, qPen, agent.DashboardSubPenCreateReq{
 		Slug:          slug,
-		DisplayName:   strings.TrimSpace(name),
-		Description:   strings.TrimSpace(description),
+		DisplayName:   cleanName,
+		Description:   cleanDesc,
 		MemberHandles: handles,
 	})
 	if err != nil {
@@ -306,9 +372,11 @@ func (r *penViewRunner) runSubPenCreate(ctx context.Context, pen, rawSlug, name,
 			Pen:       zone,
 			SubPen:    resp.SubPen,
 			PolicySeq: resp.PolicySeq,
+			Warnings:  resp.Warnings,
 		})
 	}
-	r.ui.Say("✓ Created sub-pen %s (%s) on %s (%d member(s))", resp.SubPen.Slug, orDash(resp.SubPen.DisplayName), orDash(zone), resp.SubPen.MemberCount)
+	r.ui.Say("✓ Created sub-pen %s (%s) on %s (%d member(s))", sanitizeCLIText(resp.SubPen.Slug), orDash(sanitizeCLIText(resp.SubPen.DisplayName)), orDash(sanitizeCLIText(zone)), resp.SubPen.MemberCount)
+	printSubPenWarnings(r.ui, resp.Warnings)
 	return nil
 }
 
@@ -346,9 +414,11 @@ func (r *penViewRunner) runSubPenAddMember(ctx context.Context, pen, rawSlug, ra
 			Pen:       zone,
 			SubPen:    resp.SubPen,
 			PolicySeq: resp.PolicySeq,
+			Warnings:  resp.Warnings,
 		})
 	}
-	r.ui.Say("✓ Added %s to sub-pen %s as %s on %s", handle, slug, role, orDash(zone))
+	r.ui.Say("✓ Added %s to sub-pen %s as %s on %s", handle, slug, role, orDash(sanitizeCLIText(zone)))
+	printSubPenWarnings(r.ui, resp.Warnings)
 	return nil
 }
 
@@ -392,12 +462,14 @@ func (r *penViewRunner) runSubPenRemoveMember(ctx context.Context, pen, rawSlug,
 			Handle:         handle,
 			ReleasedShares: resp.ReleasedShares,
 			PolicySeq:      resp.PolicySeq,
+			Warnings:       resp.Warnings,
 		})
 	}
-	r.ui.Say("✓ Removed %s from sub-pen %s on %s", handle, slug, orDash(zone))
+	r.ui.Say("✓ Removed %s from sub-pen %s on %s", handle, slug, orDash(sanitizeCLIText(zone)))
 	if len(resp.ReleasedShares) > 0 {
-		r.ui.Say("  Released shares: %s", strings.Join(resp.ReleasedShares, ", "))
+		r.ui.Say("  Released shares: %s", strings.Join(sanitizeCLISlice(resp.ReleasedShares), ", "))
 	}
+	printSubPenWarnings(r.ui, resp.Warnings)
 	return nil
 }
 
@@ -414,9 +486,15 @@ func (r *penViewRunner) runSubPenSetRole(ctx context.Context, pen, rawSlug, rawH
 	if err != nil {
 		return err
 	}
+	if err := RejectSeedBearingArgv(rawRole); err != nil {
+		return err
+	}
+	if mayContainSecretArg(rawRole) {
+		return usageErrorf("role must be 'member' or 'admin'")
+	}
 	role := strings.ToLower(strings.TrimSpace(rawRole))
 	if role != "member" && role != "admin" {
-		return usageErrorf("role must be 'member' or 'admin' (got %q)", rawRole)
+		return usageErrorf("role must be 'member' or 'admin' (got %q)", sanitizeCLIText(rawRole))
 	}
 	zone, resp, err := r.svc.SetSubPenMemberRole(ctx, qPen, agent.DashboardSubPenSetRoleReq{
 		Slug:   slug,
@@ -435,9 +513,11 @@ func (r *penViewRunner) runSubPenSetRole(ctx context.Context, pen, rawSlug, rawH
 			Pen:       zone,
 			SubPen:    resp.SubPen,
 			PolicySeq: resp.PolicySeq,
+			Warnings:  resp.Warnings,
 		})
 	}
-	r.ui.Say("✓ Set %s role in sub-pen %s to %s on %s", handle, slug, role, orDash(zone))
+	r.ui.Say("✓ Set %s role in sub-pen %s to %s on %s", handle, slug, role, orDash(sanitizeCLIText(zone)))
+	printSubPenWarnings(r.ui, resp.Warnings)
 	return nil
 }
 
@@ -507,12 +587,14 @@ func (r *penViewRunner) runSubPenDelete(ctx context.Context, pen, rawSlug string
 			Slug:           slug,
 			ReleasedShares: resp.ReleasedShares,
 			PolicySeq:      resp.PolicySeq,
+			Warnings:       resp.Warnings,
 		})
 	}
-	r.ui.Say("✓ Deleted sub-pen %s on %s", slug, orDash(zone))
+	r.ui.Say("✓ Deleted sub-pen %s on %s", slug, orDash(sanitizeCLIText(zone)))
 	if len(resp.ReleasedShares) > 0 {
-		r.ui.Say("  Released shares: %s", strings.Join(resp.ReleasedShares, ", "))
+		r.ui.Say("  Released shares: %s", strings.Join(sanitizeCLISlice(resp.ReleasedShares), ", "))
 	}
+	printSubPenWarnings(r.ui, resp.Warnings)
 	return nil
 }
 

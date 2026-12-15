@@ -39,6 +39,7 @@ type options struct {
 	confirmDestroyOwnerKey      string // leave/re-enroll (non-TTY): exact pen zone to confirm destroying a local Pen Lock Owner key (N-4/SF-3)
 	alongside                   bool   // accepted for old scripts; it's the only way now
 	noService, noSystemProxy    bool
+	allowDowngrade              bool   // update: explicitly allow rolling back to an older signed release
 	pen                         string // share/update: which pen
 	foreground                  bool   // join --server: stay attached to the terminal (Ctrl-C to stop)
 	note                        string // share / join --server: one-line note for the pen directory

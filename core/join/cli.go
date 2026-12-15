@@ -161,6 +161,7 @@ func defaultCLIHandlers() cliHandlers {
 				ControlCA:      o.controlCA,
 				DryRun:         o.dryRun,
 				NoService:      o.noService,
+				AllowDowngrade: o.allowDowngrade,
 				BinaryName:     cliBinaryName(),
 				CurrentVersion: version,
 				RemoveDeletedPen: func(zone string) error {

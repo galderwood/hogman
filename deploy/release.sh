@@ -53,7 +53,36 @@ cli_bins=(
   hogman-windows-arm64.exe
 )
 
-sums_names() { awk '{ sub(/^\*/, "", $2); print $2 }' "$1" | sort; }
+sums_names() { awk '!/^[[:space:]]*#/ && NF >= 2 { sub(/^\*/, "", $2); print $2 }' "$1" | sort; }
+
+compute_release_serial() {
+  if [ -n "${RELEASE_SERIAL:-}" ]; then
+    [[ "$RELEASE_SERIAL" =~ ^[1-9][0-9]*$ ]] || { echo "invalid RELEASE_SERIAL: $RELEASE_SERIAL" >&2; exit 1; }
+    printf '%s\n' "$RELEASE_SERIAL"
+    return 0
+  fi
+  local now_epoch max_prev=0 prev_tags ptag tmp_sums ser
+  now_epoch="$(date -u +%s)"
+  [[ "$now_epoch" =~ ^[1-9][0-9]*$ ]] || { echo "invalid UTC epoch timestamp: $now_epoch" >&2; exit 1; }
+  prev_tags="$(gh release list --repo "$repo" --exclude-drafts --limit 10 --json tagName --jq '.[].tagName')" \
+    || { echo "could not list existing releases on $repo to compute monotonic release serial" >&2; exit 1; }
+  tmp_sums="$work/prev-hogman-SHA256SUMS"
+  while IFS= read -r ptag; do
+    [ -n "$ptag" ] || continue
+    rm -f "$tmp_sums"
+    if gh release download "$ptag" --repo "$repo" --pattern hogman-SHA256SUMS --output "$tmp_sums" >/dev/null 2>&1; then
+      ser="$(awk -F': ' '/^# hogman-release-serial: / { print $2; exit }' "$tmp_sums" | tr -d '\r\n')"
+      if [[ "$ser" =~ ^[1-9][0-9]*$ ]] && [ "$ser" -gt "$max_prev" ]; then
+        max_prev="$ser"
+      fi
+    fi
+  done <<<"$prev_tags"
+  if [ "$now_epoch" -le "$max_prev" ]; then
+    printf '%s\n' "$((max_prev + 1))"
+  else
+    printf '%s\n' "$now_epoch"
+  fi
+}
 
 build_release_sig() {
   if [ -n "${HOGMAN_RELEASE_SIG_BIN:-}" ]; then
@@ -91,18 +120,35 @@ materialize_signing_key() {
 
 package() {
 echo "using GitHub's build of $sha..."
-# Only push or manual runs: a pull-request run builds a merge commit, and its
-# artifact is named after that, not $full (and isn't attested).
-# Filter status/conclusion client-side instead of --status success (GitHub API index bug).
-run="$(gh run list --workflow build.yml --commit "$full" --limit 20 \
-        --json databaseId,event,status,conclusion \
-        --jq '[.[] | select(.status == "completed" and .conclusion == "success" and .event != "pull_request")][0].databaseId // empty')"
+# Only push or manual runs on main: a pull-request or non-main run is never
+# attested for release. Prefer Gate 1's verified BUILD_RUN_ID when provided,
+# and always verify live run metadata on main.
+if [ -n "${BUILD_RUN_ID:-}" ]; then
+  [[ "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ ]] || { echo "invalid BUILD_RUN_ID: $BUILD_RUN_ID" >&2; exit 1; }
+  run="$BUILD_RUN_ID"
+  run_ok="$(gh api "repos/${repo}/actions/runs/${run}" \
+    | jq -r --arg sha "$full" --arg repo "$repo" '
+      if (.repository != null and .repository.full_name == $repo
+          and .path == ".github/workflows/build.yml"
+          and .head_sha == $sha
+          and .head_branch == "main"
+          and (.event == "push" or .event == "workflow_dispatch")
+          and .status == "completed"
+          and .conclusion == "success") then "ok" else "bad" end')" \
+    || { echo "could not verify BUILD_RUN_ID=$run via GitHub API" >&2; exit 1; }
+  [ "$run_ok" = "ok" ] || { echo "BUILD_RUN_ID=$run is not a green main build.yml run for $full: not releasing" >&2; exit 1; }
+else
+  # Filter status/conclusion client-side instead of --status success (GitHub API index bug).
+  run="$(gh run list --repo "$repo" --workflow build.yml --branch main --commit "$full" --limit 20 \
+          --json databaseId,event,headBranch,status,conclusion \
+          --jq '[.[] | select(.status == "completed" and .conclusion == "success" and .headBranch == "main" and (.event == "push" or .event == "workflow_dispatch"))][0].databaseId // empty')"
+fi
 if [ -z "$run" ]; then
-  echo "no successful GitHub build for $sha yet. Watch it: gh run list --workflow build.yml" >&2
-  echo "(it runs on every push to main; or start one: gh workflow run build.yml --ref main)" >&2
+  echo "no successful GitHub main build for $sha yet. Watch it: gh run list --workflow build.yml --branch main" >&2
+  echo "(start one: gh workflow run build.yml --ref main)" >&2
   exit 1
 fi
-if ! gh run download "$run" --name "hogman-bin-$full" --dir "$work/prebuilt"; then
+if ! gh run download "$run" --repo "$repo" --name "hogman-bin-$full" --dir "$work/prebuilt"; then
   echo "GitHub's build of $sha can't be downloaded (builds are kept 30 days); release a newer commit." >&2
   exit 1
 fi
@@ -119,12 +165,14 @@ find "$work/prebuilt" -type f ! -name SHA256SUMS -exec chmod 0755 {} +
 checked=0
 while IFS= read -r -d '' f; do
   gh attestation verify "$f" --repo "$repo" --deny-self-hosted-runners \
-    --signer-workflow "$repo/.github/workflows/build.yml" --source-digest "$full" >/dev/null \
+    --signer-workflow "$repo/.github/workflows/build.yml" \
+    --source-ref "refs/heads/main" \
+    --source-digest "$full" >/dev/null \
     || { echo "no valid provenance for ${f#"$work/"}: not releasing" >&2; exit 1; }
   checked=$((checked + 1))
 done < <(find "$work/prebuilt" -type f -print0)
 [ "$checked" -gt 0 ] || { echo "GitHub's build of $sha has no files: not releasing" >&2; exit 1; }
-echo "provenance checked: $checked files, each built by build.yml from $sha on GitHub's runners"
+echo "provenance checked: $checked files, each built by build.yml@refs/heads/main from $sha on GitHub's runners"
 
 # Refuse to publish a client whose embedded --version doesn't match this release
 # (prevents releasing binaries stamped "dev" or built for another commit).
@@ -153,9 +201,12 @@ done
 sig_bin="$(build_release_sig)"
 ed_key_file="$(materialize_signing_key CORE_RELEASE_SIGNING_KEY "${CORE_RELEASE_SIGNING_KEY_FILE:-}" "${CORE_RELEASE_SIGNING_KEY:-}" "$work/core-ed25519.key.pem")"
 pq_key_file="$(materialize_signing_key CORE_RELEASE_MLDSA87_KEY "${CORE_RELEASE_MLDSA87_KEY_FILE:-}" "${CORE_RELEASE_MLDSA87_KEY:-}" "$work/core-mldsa87.seed.pem")"
+release_serial="$(compute_release_serial)"
 "$sig_bin" sign \
   --ed25519-key "$ed_key_file" \
   --mldsa87-key "$pq_key_file" \
+  --version "$ver" \
+  --serial "$release_serial" \
   --in "$work/prebuilt/join/SHA256SUMS" \
   --out-prefix "$work/prebuilt/join/SHA256SUMS"
 chmod 0644 "$work/prebuilt/join/SHA256SUMS" "$work/prebuilt/join/SHA256SUMS.sig" "$work/prebuilt/join/SHA256SUMS.mldsa87.sig"
@@ -163,8 +214,10 @@ chmod 0644 "$work/prebuilt/join/SHA256SUMS" "$work/prebuilt/join/SHA256SUMS.sig"
   --in "$work/prebuilt/join/SHA256SUMS" \
   --ed-sig "$work/prebuilt/join/SHA256SUMS.sig" \
   --mldsa87-sig "$work/prebuilt/join/SHA256SUMS.mldsa87.sig" \
+  --expect-version "$ver" \
+  --min-serial "$release_serial" \
   || { echo "dual Ed25519 + ML-DSA-87 self-verification failed against pinned keys in $REF: not releasing" >&2; exit 1; }
-echo "dual-signed prebuilt/join/SHA256SUMS (Ed25519 + ML-DSA-87 verified against pinned keys)"
+echo "dual-signed prebuilt/join/SHA256SUMS (version=$ver serial=$release_serial, Ed25519 + ML-DSA-87 verified against pinned keys)"
 
 # Only now that the compiled parts and dual signatures check out, package release assets from $REF.
 git archive --format=tar --prefix= "$REF" core LICENSE README.md \
@@ -203,6 +256,8 @@ cp "$work/prebuilt/join/SHA256SUMS.mldsa87.sig" "$out/hogman-SHA256SUMS.mldsa87.
   --in "$out/hogman-SHA256SUMS" \
   --ed-sig "$out/hogman-SHA256SUMS.sig" \
   --mldsa87-sig "$out/hogman-SHA256SUMS.mldsa87.sig" \
+  --expect-version "$ver" \
+  --min-serial "$release_serial" \
   || { echo "hogman-SHA256SUMS dual signature verification failed: not releasing" >&2; exit 1; }
 
 ( cd "$out"
@@ -246,6 +301,7 @@ if [ -n "${PUBLISH_FROM:-}" ]; then
     --in "$out/hogman-SHA256SUMS" \
     --ed-sig "$out/hogman-SHA256SUMS.sig" \
     --mldsa87-sig "$out/hogman-SHA256SUMS.mldsa87.sig" \
+    --expect-version "$ver" \
     || { echo "hogman-SHA256SUMS dual signature verification failed: not publishing" >&2; exit 1; }
 else
   package
@@ -279,7 +335,7 @@ if [ "${NO_DEPLOY:-}" != 1 ]; then
         || { echo "SIDECAR_IMAGE_REF tag '$sidecar_tag' does not match release tag '$tag'" >&2; exit 1; }
       printf '\n### Sidecar container image (`linux/amd64`, `linux/arm64`)\n'
       printf -- '- `%s`\n' "$SIDECAR_IMAGE_REF"
-      printf -- '- Verify provenance: `gh attestation verify oci://%s@%s --repo %s --signer-workflow %s/.github/workflows/release.yml`\n' \
+      printf -- '- Verify provenance: `gh attestation verify oci://%s@%s --repo %s --source-ref refs/heads/main --deny-self-hosted-runners --signer-workflow %s/.github/workflows/release.yml`\n' \
         "$sidecar_img" "$sidecar_dig" "$repo" "$repo"
     fi
     if [ -n "${CI_PROVENANCE_FILE:-}" ]; then
@@ -331,7 +387,7 @@ if [ "${NO_DEPLOY:-}" != 1 ]; then
 
   live=""
   for _ in 1 2 3 4 5; do
-    live="$(curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/$repo/releases/download/$tag/latest" 2>/dev/null | tr -d '\r\n' || true)"
+    live="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "https://github.com/$repo/releases/download/$tag/latest" 2>/dev/null | tr -d '\r\n' || true)"
     [ "$live" = "$ver" ] && break
     sleep 2
   done

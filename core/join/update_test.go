@@ -132,7 +132,7 @@ func TestDownloadVerifiedBinary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := []byte(wantHex + "  " + binName + "\n")
+	manifest := []byte("# hogman-release-version: 2026.12.14-abc1234\n# hogman-release-serial: 1797200000\n" + wantHex + "  " + binName + "\n")
 	edSig, pqEnv, err := releasesig.SignDualManifest(manifest, edPriv, pqPriv, releasesig.ReleaseSigContext)
 	if err != nil {
 		t.Fatal(err)
@@ -365,7 +365,7 @@ func TestGitHubReleaseFlowAndRedirects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := []byte(wantHex + "  " + binName + "\n")
+	manifest := []byte("# hogman-release-version: 2026.11.23-abc1234\n# hogman-release-serial: 1795300000\n" + wantHex + "  " + binName + "\n")
 	edSig, pqEnv, err := releasesig.SignDualManifest(manifest, edPriv, pqPriv, releasesig.ReleaseSigContext)
 	if err != nil {
 		t.Fatal(err)
@@ -444,8 +444,18 @@ func TestParseCLIArgsUpdate(t *testing.T) {
 			return nil
 		},
 	})
-	if rc != 0 || len(gotArgs) != 1 || gotArgs[0] != "https://control.example" {
-		t.Fatalf("unexpected positional parse: rc=%d args=%v", rc, gotArgs)
+	if rc != 0 || len(gotArgs) != 1 || gotArgs[0] != "https://control.example" || gotO.allowDowngrade {
+		t.Fatalf("unexpected positional parse: rc=%d args=%v o=%+v", rc, gotArgs, gotO)
+	}
+
+	rc = runCLI([]string{"update", "--allow-downgrade", "https://control.example"}, cliHandlers{
+		update: func(args []string, o options) error {
+			gotArgs, gotO = args, o
+			return nil
+		},
+	})
+	if rc != 0 || len(gotArgs) != 1 || gotArgs[0] != "https://control.example" || !gotO.allowDowngrade {
+		t.Fatalf("unexpected allow-downgrade parse: rc=%d args=%v o=%+v", rc, gotArgs, gotO)
 	}
 }
 

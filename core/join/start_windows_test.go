@@ -3,20 +3,28 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/galderwood/hogman/core/join/internal/releasesig"
 )
 
 const fakeCurlSrc = `package main
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -24,14 +32,17 @@ import (
 )
 
 func main() {
-	var out, url string
+	var out, url, writeOut string
 	args := os.Args[1:]
 	for i := 0; i < len(args); i++ {
 		switch {
 		case args[i] == "-o" && i+1 < len(args):
 			out = args[i+1]
 			i++
-		case strings.HasPrefix(args[i], "https://"):
+		case args[i] == "-w" && i+1 < len(args):
+			writeOut = args[i+1]
+			i++
+		case strings.HasPrefix(args[i], "https://") || strings.HasPrefix(args[i], "http://"):
 			url = args[i]
 		}
 	}
@@ -42,9 +53,32 @@ func main() {
 			_ = f.Close()
 		}
 	}
+	if redirBase := os.Getenv("FAKE_REDIRECT_BASE"); redirBase != "" && strings.HasPrefix(url, "https://github.com/") {
+		if writeOut != "" {
+			idx := strings.LastIndex(url, "/")
+			base := ""
+			if idx >= 0 {
+				base = url[idx+1:]
+			}
+			fmt.Printf("302\n%s/%s\n", strings.TrimRight(redirBase, "/"), base)
+			return
+		}
+	}
 	dlDir := os.Getenv("FAKE_DL_DIR")
 	var src string
 	switch {
+	case strings.HasSuffix(url, "/SHA256SUMS.sig") || strings.HasSuffix(url, "/hogman-SHA256SUMS.sig"):
+		if _, err := os.Stat(filepath.Join(dlDir, "fail_pen")); err == nil && strings.Contains(url, "pen1.gate.example.com") {
+			os.Exit(22)
+		}
+		if _, err := os.Stat(filepath.Join(dlDir, "missing_sig")); err == nil {
+			os.Exit(22)
+		}
+		if _, err := os.Stat(filepath.Join(dlDir, "bad_sums")); err == nil {
+			src = filepath.Join(dlDir, "SHA256SUMS.bad.sig")
+		} else {
+			src = filepath.Join(dlDir, "SHA256SUMS.sig")
+		}
 	case strings.HasSuffix(url, "/SHA256SUMS") || strings.HasSuffix(url, "/hogman-SHA256SUMS"):
 		if _, err := os.Stat(filepath.Join(dlDir, "fail_pen")); err == nil && strings.Contains(url, "pen1.gate.example.com") {
 			os.Exit(22)
@@ -72,6 +106,9 @@ func main() {
 	defer w.Close()
 	if _, err := io.Copy(w, in); err != nil {
 		os.Exit(23)
+	}
+	if writeOut != "" {
+		fmt.Printf("200\n\n")
 	}
 }
 `
@@ -148,7 +185,38 @@ func TestStartPs1BehaviorAndSecurity(t *testing.T) {
 	}
 	binFile := fmt.Sprintf("hogman-windows-%s.exe", arch)
 
+	// Verify core/join-page/start.ps1 pins the exact same production Ed25519 keyring as releasesig.
+	rawOrigStart, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("read start.ps1: %v", err)
+	}
+	wantPinnedPEM := strings.TrimSpace(releasesig.PinnedReleaseEd25519PubKeysPEM)
+	pinnedDecl := "$HogmanReleaseEd25519PubKeysPEM = @'\n" + wantPinnedPEM + "\n'@"
+	normalizedOrig := strings.ReplaceAll(string(rawOrigStart), "\r\n", "\n")
+	if !strings.Contains(normalizedOrig, pinnedDecl) {
+		t.Fatalf("core/join-page/start.ps1 pinned Ed25519 keyring does not match releasesig.PinnedReleaseEd25519PubKeysPEM")
+	}
+
+	// Generate an ephemeral Ed25519 test keypair and substitute ONLY the pinned
+	// keyring constant into a temp test copy of start.ps1 (zero runtime bypass env vars).
+	testPub, testPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testPubDER, err := x509.MarshalPKIXPublicKey(testPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testPubPEM := strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: testPubDER})))
+
 	tmp := t.TempDir()
+	testScriptPath := filepath.Join(tmp, "start-test.ps1")
+	testStartSrc := strings.Replace(normalizedOrig, pinnedDecl, "$HogmanReleaseEd25519PubKeysPEM = @'\n"+testPubPEM+"\n'@", 1)
+	if err := os.WriteFile(testScriptPath, []byte(testStartSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scriptPath = testScriptPath
+
 	buildDir := filepath.Join(tmp, "build")
 	binDir := filepath.Join(tmp, "bin")
 	dlDir := filepath.Join(tmp, "dl")
@@ -170,13 +238,26 @@ func TestStartPs1BehaviorAndSecurity(t *testing.T) {
 	}
 	sumBytes := sha256.Sum256(fakeBinBytes)
 	sumHex := hex.EncodeToString(sumBytes[:])
+	sumsBody := fmt.Sprintf("# hogman-release-version: 2026.12.14-aaaaaaa\n# hogman-release-serial: 1797200000\n%s  %s\n", sumHex, binFile)
+	badSumsBody := fmt.Sprintf("# hogman-release-version: 2026.12.14-aaaaaaa\n# hogman-release-serial: 1797200000\n%s  %s\n", strings.Repeat("0", 64), binFile)
+	writeSignedSums := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dlDir, "SHA256SUMS"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sig := ed25519.Sign(testPriv, []byte(body))
+		if err := os.WriteFile(filepath.Join(dlDir, "SHA256SUMS.sig"), sig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.WriteFile(filepath.Join(dlDir, binFile), fakeBinBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dlDir, "SHA256SUMS"), []byte(fmt.Sprintf("%s  %s\n", sumHex, binFile)), 0o600); err != nil {
+	writeSignedSums(sumsBody)
+	if err := os.WriteFile(filepath.Join(dlDir, "SHA256SUMS.bad"), []byte(badSumsBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dlDir, "SHA256SUMS.bad"), []byte(fmt.Sprintf("%s  %s\n", strings.Repeat("0", 64), binFile)), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dlDir, "SHA256SUMS.bad.sig"), ed25519.Sign(testPriv, []byte(badSumsBody)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -496,6 +577,155 @@ func TestStartPs1BehaviorAndSecurity(t *testing.T) {
 				if err == nil || strings.TrimSpace(curlLog) != "" {
 					t.Fatalf("case 10f (bad pen code %q) must fail before curl, err=%v curlLog=%q out=%s", bad, err, curlLog, out)
 				}
+			}
+
+			// 11. Pinned Ed25519 signature verification: missing/tampered/malleated/wrong-key
+			// signatures fail closed before installing hogman.exe, and multi-key rotation works.
+			sigHome := filepath.Join(tmp, shellName+"-sig")
+			_ = os.MkdirAll(sigHome, 0o700)
+
+			// 11a. Missing .sig fails closed.
+			_ = os.WriteFile(filepath.Join(dlDir, "missing_sig"), []byte("1"), 0o600)
+			out, _, err = runStart(sigHome, nil, "-ExpectedHost", "pen2.gate.example.com", "t=sigmissing")
+			_ = os.Remove(filepath.Join(dlDir, "missing_sig"))
+			if err == nil || !strings.Contains(out, "missing release signature") {
+				t.Fatalf("case 11a (missing .sig) must fail closed, err=%v out=%s", err, out)
+			}
+			if _, statErr := os.Stat(filepath.Join(sigHome, "hogman.exe")); !os.IsNotExist(statErr) {
+				t.Fatalf("case 11a must not install hogman.exe on missing .sig")
+			}
+
+			// 11b. Short, zeroed, flipped-bit, wrong-key, and malleated (S+L) signatures fail closed.
+			validSig := ed25519.Sign(testPriv, []byte(sumsBody))
+			flippedSig := append([]byte(nil), validSig...)
+			flippedSig[10] ^= 0x01
+			_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+			wrongKeySig := ed25519.Sign(otherPriv, []byte(sumsBody))
+
+			// Construct a non-canonical S = s + L (where L = 2^252 + 27742317777372353535851937790883648493).
+			orderL, _ := new(big.Int).SetString("7237005577332262213973186563042994240857116359379907606001950938285454250989", 10)
+			sLE := validSig[32:64]
+			sBE := make([]byte, 32)
+			for i := 0; i < 32; i++ {
+				sBE[31-i] = sLE[i]
+			}
+			sBig := new(big.Int).SetBytes(sBE)
+			sBig.Add(sBig, orderL)
+			malS := make([]byte, 32)
+			malBE := sBig.Bytes()
+			for i := 0; i < len(malBE) && i < 32; i++ {
+				malS[i] = malBE[len(malBE)-1-i]
+			}
+			malleatedSig := append(append([]byte(nil), validSig[:32]...), malS...)
+
+			for _, tc := range []struct {
+				name string
+				sig  []byte
+			}{
+				{"short_sig", validSig[:63]},
+				{"zero_sig", make([]byte, 64)},
+				{"flipped_sig", flippedSig},
+				{"wrong_key_sig", wrongKeySig},
+				{"malleated_s_ge_l", malleatedSig},
+			} {
+				_ = os.WriteFile(filepath.Join(dlDir, "SHA256SUMS.sig"), tc.sig, 0o600)
+				out, _, err = runStart(sigHome, nil, "-ExpectedHost", "pen2.gate.example.com", "t=sigbad")
+				if err == nil || !strings.Contains(out, "release signature verification failed") {
+					t.Fatalf("case 11b (%s) must fail closed, err=%v out=%s", tc.name, err, out)
+				}
+				if _, statErr := os.Stat(filepath.Join(sigHome, "hogman.exe")); !os.IsNotExist(statErr) {
+					t.Fatalf("case 11b (%s) must not install hogman.exe", tc.name)
+				}
+			}
+			writeSignedSums(sumsBody)
+
+			// 11c. Multi-key rotation keyring accepts signature from 2nd pinned key.
+			rotPub, rotPriv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rotDER, _ := x509.MarshalPKIXPublicKey(rotPub)
+			rotPEM := strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: rotDER})))
+			multiScript := filepath.Join(tmp, shellName+"-start-multi.ps1")
+			multiSrc := strings.Replace(normalizedOrig, pinnedDecl, "$HogmanReleaseEd25519PubKeysPEM = @'\n"+testPubPEM+"\n"+rotPEM+"\n'@", 1)
+			if err := os.WriteFile(multiScript, []byte(multiSrc), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.WriteFile(filepath.Join(dlDir, "SHA256SUMS.sig"), ed25519.Sign(rotPriv, []byte(sumsBody)), 0o600)
+			multiArgs := []string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", multiScript, "-ExpectedHost", "pen2.gate.example.com", "t=rotok"}
+			cmdMulti := exec.Command(shellExe, multiArgs...)
+			cmdMulti.Stdin = strings.NewReader("")
+			cmdMulti.Env = mergeEnv(os.Environ(), map[string]string{
+				"USERPROFILE": sigHome,
+				"HOME":        sigHome,
+				"APPDATA":     filepath.Join(sigHome, "AppData", "Roaming"),
+				"TEMP":        filepath.Join(sigHome, "Temp"),
+				"TMP":         filepath.Join(sigHome, "Temp"),
+				"PATH":        binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"FAKE_DL_DIR": dlDir,
+			}, dropForShell...)
+			_ = os.MkdirAll(filepath.Join(sigHome, "AppData", "Roaming"), 0o700)
+			_ = os.MkdirAll(filepath.Join(sigHome, "Temp"), 0o700)
+			if multiOut, merr := cmdMulti.CombinedOutput(); merr != nil || !strings.Contains(string(multiOut), "release signature matches pinned key") {
+				t.Fatalf("case 11c (multi-key rotation) failed: err=%v out=%s", merr, string(multiOut))
+			}
+			writeSignedSums(sumsBody)
+
+			// 11d. Direct RFC 8032 Test Vectors 1-3 check on compiled HogmanStartEd25519V1.
+			rfcCmd := `$s = [System.IO.File]::ReadAllText('` + escapedScript + `')
+$null = & ([scriptblock]::Create($s)) -ExpectedHost 'pen2.gate.example.com' 'https://pen2.gate.example.com/join#t=init'
+function FromHex([string]$h) {
+  if ([string]::IsNullOrEmpty($h)) { return ,(New-Object byte[] 0) }
+  $b = New-Object byte[] ($h.Length / 2)
+  for ($i = 0; $i -lt $b.Length; $i++) { $b[$i] = [Convert]::ToByte($h.Substring($i * 2, 2), 16) }
+  return ,$b
+}
+$v1 = [HogmanStartEd25519V1]::Verify((FromHex 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'), (FromHex ''), (FromHex 'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b'))
+$v2 = [HogmanStartEd25519V1]::Verify((FromHex '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c'), (FromHex '72'), (FromHex '92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00'))
+$v3 = [HogmanStartEd25519V1]::Verify((FromHex 'fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025'), (FromHex 'af82'), (FromHex '6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a'))
+if (-not ($v1 -and $v2 -and $v3)) { throw "RFC 8032 vector failed: $v1 $v2 $v3" }
+[Console]::Out.WriteLine("RFC8032-OK")`
+			cmdRFC := exec.Command(shellExe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", rfcCmd)
+			cmdRFC.Stdin = strings.NewReader("")
+			cmdRFC.Env = mergeEnv(os.Environ(), map[string]string{
+				"USERPROFILE": sigHome,
+				"HOME":        sigHome,
+				"APPDATA":     filepath.Join(sigHome, "AppData", "Roaming"),
+				"TEMP":        filepath.Join(sigHome, "Temp"),
+				"TMP":         filepath.Join(sigHome, "Temp"),
+				"PATH":        binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"FAKE_DL_DIR": dlDir,
+			}, dropForShell...)
+			if rfcOut, rerr := cmdRFC.CombinedOutput(); rerr != nil || !strings.Contains(string(rfcOut), "RFC8032-OK") {
+				t.Fatalf("case 11d (RFC 8032 test vectors) failed: err=%v out=%s", rerr, string(rfcOut))
+			}
+
+			// 12. Redirect host pinning: allowed GitHub asset hosts succeed; third-party/HTTP redirects fail closed.
+			redirHome := filepath.Join(tmp, shellName+"-redir")
+			_ = os.MkdirAll(redirHome, 0o700)
+			out, curlLog, err = runStart(redirHome, map[string]string{
+				"FAKE_REDIRECT_BASE": "https://objects.githubusercontent.com/release",
+			}, "-InstallOnly")
+			if err != nil || !strings.Contains(curlLog, "https://objects.githubusercontent.com/release/hogman-SHA256SUMS") {
+				t.Fatalf("case 12a (allowed GitHub asset redirect) failed: err=%v out=%s curlLog=%s", err, out, curlLog)
+			}
+			out, _, err = runStart(redirHome, map[string]string{
+				"FAKE_REDIRECT_BASE": "https://evil.example.com/release",
+			}, "-InstallOnly")
+			if err == nil || !strings.Contains(out, "refusing redirect to untrusted host evil.example.com") {
+				t.Fatalf("case 12b (third-party redirect) must fail closed, err=%v out=%s", err, out)
+			}
+			out, _, err = runStart(redirHome, map[string]string{
+				"FAKE_REDIRECT_BASE": "http://objects.githubusercontent.com/release",
+			}, "-InstallOnly")
+			if err == nil || !strings.Contains(out, "refusing non-HTTPS or credentialed redirect target") {
+				t.Fatalf("case 12c (HTTP downgrade redirect) must fail closed, err=%v out=%s", err, out)
+			}
+			out, _, err = runStart(redirHome, map[string]string{
+				"FAKE_REDIRECT_BASE": "https://objects.githubusercontent.com:8443/release",
+			}, "-InstallOnly")
+			if err == nil || !strings.Contains(out, "refusing redirect to non-default port 8443") {
+				t.Fatalf("case 12d (non-default port redirect) must fail closed, err=%v out=%s", err, out)
 			}
 		})
 	}

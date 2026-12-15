@@ -29,6 +29,12 @@ HOGMAN_BAKED_HOST=""
 # Pinned Ed25519 release signing public keyring (must match
 # core/join/internal/releasesig/keys.go PinnedReleaseEd25519PubKeysPEM).
 # Multiple PEM blocks are supported for append-rotate-retire key rotation.
+#
+# Cryptographic boundary (I-02): POSIX start.sh verifies Ed25519 (SHA256SUMS.sig)
+# for initial client bootstrap using tools available on stock Linux/macOS hosts
+# (OpenSSL 3+ or macOS osascript/shasum). Once installed, `hogman update`
+# enforces strict AND dual Ed25519 + FIPS 204 ML-DSA-87 verification plus signed
+# release version/serial anti-rollback.
 HOGMAN_RELEASE_ED25519_PUBKEYS_PEM='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAr8KUkcvnezl/nkTO/zIih1byfLYN62hNhtI0lQzUN3g=
 -----END PUBLIC KEY-----'
@@ -112,15 +118,15 @@ _curl_fetch() {
   _dest="$4"
   if [ "$_allow_redir" = 1 ]; then
     if [ "$_progress" = 1 ]; then
-      curl -fL --progress-bar --max-redirs 5 --connect-timeout 15 --max-time 120 --proto =https --proto-redir =https "$_url" -o "$_dest"
+      curl -fL --progress-bar --max-redirs 5 --connect-timeout 15 --max-time 120 --tlsv1.2 --proto =https --proto-redir =https "$_url" -o "$_dest"
     else
-      curl -fsSL --max-redirs 5 --connect-timeout 15 --max-time 120 --proto =https --proto-redir =https "$_url" -o "$_dest"
+      curl -fsSL --max-redirs 5 --connect-timeout 15 --max-time 120 --tlsv1.2 --proto =https --proto-redir =https "$_url" -o "$_dest"
     fi
   else
     if [ "$_progress" = 1 ]; then
-      curl -f --progress-bar --connect-timeout 15 --max-time 120 --proto =https "$_url" -o "$_dest"
+      curl -f --progress-bar --connect-timeout 15 --max-time 120 --tlsv1.2 --proto =https "$_url" -o "$_dest"
     else
-      curl -fsS --connect-timeout 15 --max-time 120 --proto =https "$_url" -o "$_dest"
+      curl -fsS --connect-timeout 15 --max-time 120 --tlsv1.2 --proto =https "$_url" -o "$_dest"
     fi
   fi
 }
@@ -408,7 +414,7 @@ if [ "$link_stdin" != 1 ] && [ -z "$link" ] && [ $# -eq 0 ] && [ "$has_pens" = 1
         "$gh_base/$file" 1 && installed=1 || true
     fi
   fi
-  [ "$installed" = 1 ] || die "could not download $file; try: curl -fsSL --proto '=https' --proto-redir '=https' -o ~/hogman https://hogman.network/dl/$file && chmod +x ~/hogman && ~/hogman update"
+  [ "$installed" = 1 ] || die "could not download $file; try: curl -fsSL --tlsv1.2 --proto '=https' --proto-redir '=https' -o ~/hogman https://hogman.network/dl/$file && chmod +x ~/hogman && ~/hogman update"
   [ -e "$HOME/hogman-join" ] && say "  note: once updated, you can delete $HOME/hogman-join"
   say "  (to join another pen later, run: ~/hogman join '<code>' or ~/hogman join --server '<code>')"
   if have_tty; then

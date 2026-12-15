@@ -675,7 +675,7 @@ func TestStartPs1BehaviorAndSecurity(t *testing.T) {
 			rfcCmd := `$s = [System.IO.File]::ReadAllText('` + escapedScript + `')
 $null = & ([scriptblock]::Create($s)) -ExpectedHost 'pen2.gate.example.com' 'https://pen2.gate.example.com/join#t=init'
 function FromHex([string]$h) {
-  if ([string]::IsNullOrEmpty($h)) { return [byte[]]@() }
+  if ([string]::IsNullOrEmpty($h)) { return ,(New-Object byte[] 0) }
   $b = New-Object byte[] ($h.Length / 2)
   for ($i = 0; $i -lt $b.Length; $i++) { $b[$i] = [Convert]::ToByte($h.Substring($i * 2, 2), 16) }
   return ,$b

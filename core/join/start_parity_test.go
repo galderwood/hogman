@@ -24,6 +24,9 @@ func TestStartScriptsReleaseKeyParityAndHardening(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, statErr := os.Stat(filepath.Dir(shPath)); os.IsNotExist(statErr) {
+		t.Skip("core/join-page directory not present in isolated Docker test layer")
+	}
 	shBytes, err := os.ReadFile(shPath)
 	if err != nil {
 		t.Fatalf("read start.sh: %v", err)

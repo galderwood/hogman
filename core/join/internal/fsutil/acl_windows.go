@@ -89,7 +89,11 @@ func openNoReparseHandle(path string, access uint32) (windows.Handle, bool, erro
 // Opens path with FILE_FLAG_OPEN_REPARSE_POINT and applies SetSecurityInfo by
 // handle to prevent symlink/reparse TOCTOU attacks.
 func RestrictOwnerOnly(path string) error {
-	h, isDir, err := openNoReparseHandle(path, windows.WRITE_DAC)
+	// SetSecurityInfo with PROTECTED_DACL_SECURITY_INFORMATION on directories
+	// queries the current security descriptor and enumerates child entries to
+	// propagate inheritance, requiring READ_CONTROL, FILE_LIST_DIRECTORY, and
+	// SYNCHRONIZE in addition to WRITE_DAC.
+	h, isDir, err := openNoReparseHandle(path, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE)
 	if err != nil {
 		return err
 	}

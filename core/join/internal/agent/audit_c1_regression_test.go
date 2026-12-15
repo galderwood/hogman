@@ -267,10 +267,10 @@ func TestExecutePenLockDemoteIgnoresDelegatedAndGuardsEpochOverflow_HGA002(t *te
 }
 
 type auditRemoveKeyTKAClient struct {
-	mu           sync.Mutex
-	signer       key.TLPrivate
-	mem          *tka.Mem
-	auth         *tka.Authority
+	mu            sync.Mutex
+	signer        key.TLPrivate
+	mem           *tka.Mem
+	auth          *tka.Authority
 	stateID1      uint64
 	events        []string
 	signedNodes   []key.NodePublic

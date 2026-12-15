@@ -24,6 +24,7 @@ type Options struct {
 	ControlCA        string
 	DryRun           bool
 	NoService        bool
+	AllowDowngrade   bool
 	BinaryName       string
 	CurrentVersion   string
 	RemoveDeletedPen func(zone string) error

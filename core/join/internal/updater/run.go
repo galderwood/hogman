@@ -34,10 +34,11 @@ Pass a pen's host/link or --pen ZONE to update from a pen's server instead
 (for firewalled networks or private test pens).
 
 options:
-  --pen ZONE        update from one specific pen's server instead of GitHub Releases
-  --dry-run         check checksums and show what would change without modifying files
-  --no-service      keep restarted agents in the background rather than a login item
-  --control-ca FILE extra certificate to trust for a custom server
+  --pen ZONE         update from one specific pen's server instead of GitHub Releases
+  --dry-run          check checksums and show what would change without modifying files
+  --no-service       keep restarted agents in the background rather than a login item
+  --allow-downgrade  explicitly allow installing an older signed release version/serial
+  --control-ca FILE  extra certificate to trust for a custom server
 `
 
 func Run(args []string, o Options, u *ui.UI) error {
@@ -59,7 +60,12 @@ func Run(args []string, o Options, u *ui.UI) error {
 		return err
 	}
 
-	binURL, wantHex, upToDate, err := fetchUpdateTarget(plan, binName, o, u)
+	localSerial, err := LoadReleaseSerial(configBase)
+	if err != nil && !o.AllowDowngrade {
+		return clierr.Errorf("refusing update with unreadable local release watermark: %v (pass --allow-downgrade to override)", err)
+	}
+
+	binURL, manifest, upToDate, err := fetchUpdateTarget(plan, binName, localSerial, o, u)
 	if err != nil {
 		return err
 	}
@@ -69,6 +75,7 @@ func Run(args []string, o Options, u *ui.UI) error {
 		reportUpToDate(plan, statuses, configBase, verLabel, o, u)
 		return nil
 	}
+	wantHex := manifest.Digest
 
 	st := assessUpdateState(plan, configBase, selfPath, wantHex)
 	if st.selfNeedsUpdate && st.pkgManaged && !o.DryRun {
@@ -80,6 +87,11 @@ func Run(args []string, o Options, u *ui.UI) error {
 	statuses := probePlanWithSpinner(plan, o, u)
 
 	if !st.anyUpdate() {
+		if !o.DryRun && manifest.Serial > 0 && (o.AllowDowngrade || manifest.Serial > localSerial.Serial) {
+			if serr := SaveReleaseSerial(configBase, ReleaseSerialState{Serial: manifest.Serial, Version: manifest.Version}); serr != nil {
+				u.Note("warning: could not save release serial watermark: %v", serr)
+			}
+		}
 		reportUpToDate(plan, statuses, configBase, wantHex, o, u)
 		return nil
 	}
@@ -89,8 +101,13 @@ func Run(args []string, o Options, u *ui.UI) error {
 		return nil
 	}
 
-	if err := stageUpdatedBinaries(plan, &st, configBase, selfPath, binName, binURL, wantHex, o, u); err != nil {
+	if err := stageUpdatedBinaries(plan, &st, configBase, selfPath, binName, binURL, manifest, localSerial, o, u); err != nil {
 		return err
+	}
+	if manifest.Serial > 0 {
+		if serr := SaveReleaseSerial(configBase, ReleaseSerialState{Serial: manifest.Serial, Version: manifest.Version}); serr != nil {
+			return clierr.Errorf("updated binary, but failed persisting release serial watermark: %v", serr)
+		}
 	}
 	if err := migrateTargets(plan, &st, statuses, configBase, selfPath, wantHex, o, u); err != nil {
 		return err
@@ -145,30 +162,36 @@ func reportUpToDate(plan *Plan, statuses map[string]penapi.PenStatus, configBase
 	}
 }
 
-func fetchUpdateTarget(plan *Plan, binName string, o Options, u *ui.UI) (binURL, wantHex string, upToDate bool, err error) {
+func fetchUpdateTarget(plan *Plan, binName string, localSerial ReleaseSerialState, o Options, u *ui.UI) (binURL string, manifest VerifiedManifest, upToDate bool, err error) {
 	metaClient, err := HTTPClient(o.ControlCA, plan.ControlCA, plan.Host, 30*time.Second)
 	if err != nil {
-		return "", "", false, err
+		return "", VerifiedManifest{}, false, err
 	}
-	var sumsURL string
+	var (
+		sumsURL    string
+		pointerVer string
+	)
 	if plan.FromRelease {
 		u.Step("Checking GitHub Releases for updates (%s)", binName)
 		sp := u.Spin("Checking GitHub Releases")
 		ver, tag, dlBase, err := FetchLatestReleaseTag(metaClient, plan.ReleaseBase)
 		sp.Stop()
 		if err != nil {
-			return "", "", false, err
+			return "", VerifiedManifest{}, false, err
 		}
+		pointerVer = ver
 		u.Note("latest release: %s (%s)", ver, tag)
 		// Compare versions before fetching or verifying release manifests so
 		// running a prerelease or newer build prints "already up to date" and
 		// exits 0 without touching installed binaries, even when GitHub's latest
 		// release is older and unsigned, while still refusing unsigned newer releases.
-		if cmp, ok := CompareReleaseVersions(o.CurrentVersion, ver); ok && cmp >= 0 {
-			if cmp > 0 {
-				u.Note("installed version (%s) is newer than latest release (%s)", strings.TrimPrefix(strings.TrimSpace(o.CurrentVersion), "v"), ver)
+		if !o.AllowDowngrade {
+			if cmp, ok := CompareReleaseVersions(o.CurrentVersion, ver); ok && cmp >= 0 {
+				if cmp > 0 {
+					u.Note("installed version (%s) is newer than latest release (%s)", strings.TrimPrefix(strings.TrimSpace(o.CurrentVersion), "v"), ver)
+				}
+				return "", VerifiedManifest{}, true, nil
 			}
-			return "", "", true, nil
 		}
 		sumsURL = dlBase + "/hogman-SHA256SUMS"
 		binURL = dlBase + "/" + binName
@@ -178,13 +201,22 @@ func fetchUpdateTarget(plan *Plan, binName string, o Options, u *ui.UI) (binURL,
 		binURL = plan.BaseURL + "/join/dl/" + binName
 	}
 	sumsSpin := u.Spin("Fetching checksums")
-	wantHex, err = FetchExpectedSHA256URL(metaClient, sumsURL, binName)
+	manifest, err = FetchExpectedManifestURL(metaClient, sumsURL, binName)
 	sumsSpin.Stop()
 	if err != nil {
-		return "", "", false, err
+		return "", VerifiedManifest{}, false, err
 	}
-	u.Note("expected SHA-256: %s", wantHex)
-	return binURL, wantHex, false, nil
+	if plan.FromRelease && manifest.Version != pointerVer {
+		return "", VerifiedManifest{}, false, clierr.Errorf(
+			"signed release manifest version %q does not match fetched release %q (possible rollback or manifest substitution); refusing update",
+			manifest.Version, pointerVer)
+	}
+	if err := CheckManifestAntiRollback(manifest, localSerial, o.CurrentVersion, o.AllowDowngrade); err != nil {
+		return "", VerifiedManifest{}, false, err
+	}
+	u.Note("signed release: %s (serial %d)", manifest.Version, manifest.Serial)
+	u.Note("expected SHA-256: %s", manifest.Digest)
+	return binURL, manifest, false, nil
 }
 
 type updateAssessment struct {
@@ -378,10 +410,32 @@ func printDryRun(plan *Plan, st *updateAssessment, statuses map[string]penapi.Pe
 	}
 }
 
-func checkSharedBinaryDowngrade(plan *Plan, st *updateAssessment, configBase, selfPath, verifiedSrc, binName string) error {
+func checkSharedBinaryDowngrade(plan *Plan, st *updateAssessment, configBase, selfPath, verifiedSrc, binName string, manifest VerifiedManifest, localSerial ReleaseSerialState, allowDowngrade bool) error {
 	if plan == nil {
 		return nil
 	}
+
+	// Always bind a downloaded binary's runtime --version output to the signed
+	// manifest version before installing — even under --allow-downgrade.
+	downloadedVer := QueryBinaryVersion(verifiedSrc)
+	if st.selfNeedsUpdate && manifest.Version != "" {
+		if downloadedVer == "" {
+			return clierr.Errorf("could not verify version of downloaded %s against signed manifest %s; refusing update", binName, manifest.Version)
+		}
+		if downloadedVer != manifest.Version {
+			return clierr.Errorf("downloaded %s reported version %q, expected signed manifest version %q; refusing update", binName, downloadedVer, manifest.Version)
+		}
+	}
+
+	if allowDowngrade {
+		return nil
+	}
+	if manifest.Serial > 0 {
+		if err := CheckManifestAntiRollback(manifest, localSerial, "", false); err != nil {
+			return err
+		}
+	}
+
 	willUpdateCanonical := st.canonicalNeedsUpdate || (st.selfNeedsUpdate && fsutil.SameFilePath(selfPath, st.canonicalBin))
 	if !willUpdateCanonical {
 		return nil
@@ -390,24 +444,45 @@ func checkSharedBinaryDowngrade(plan *Plan, st *updateAssessment, configBase, se
 		return nil
 	}
 
-	if !plan.FromRelease {
-		if otherPens := PensAndHostsOutsidePlan(configBase, plan.HostsBase, plan.Pens, plan.HostPens); len(otherPens) > 0 {
-			curVer := QueryBinaryVersion(st.canonicalBin)
-			if curVer == "" {
-				return clierr.Errorf("refusing to replace shared binary %s from %s while other pens (%s) share it: could not verify the existing binary version.\n"+
-					"  Run 'hogman update' (without --pen) to update all pens from GitHub Releases.",
-					st.canonicalBin, plan.Host, strings.Join(otherPens, ", "))
-			}
-			newVer := QueryBinaryVersion(verifiedSrc)
-			if newVer == "" {
-				return clierr.Errorf("refusing to replace shared binary %s (%s) from %s while other pens (%s) share it: could not verify the downloaded %s version.\n"+
-					"  Run 'hogman update' (without --pen) to update all pens from GitHub Releases.",
-					st.canonicalBin, curVer, plan.Host, strings.Join(otherPens, ", "), binName)
-			}
-			if cmp, ok := CompareReleaseVersions(newVer, curVer); ok && cmp < 0 {
+	curVer := QueryBinaryVersion(st.canonicalBin)
+	otherPens := PensAndHostsOutsidePlan(configBase, plan.HostsBase, plan.Pens, plan.HostPens)
+	if !plan.FromRelease && len(otherPens) > 0 {
+		if curVer == "" {
+			return clierr.Errorf("refusing to replace shared binary %s from %s while other pens (%s) share it: could not verify the existing binary version.\n"+
+				"  Run 'hogman update' (without --pen) to update all pens from GitHub Releases.",
+				st.canonicalBin, plan.Host, strings.Join(otherPens, ", "))
+		}
+		if downloadedVer == "" {
+			return clierr.Errorf("refusing to replace shared binary %s (%s) from %s while other pens (%s) share it: could not verify the downloaded %s version.\n"+
+				"  Run 'hogman update' (without --pen) to update all pens from GitHub Releases.",
+				st.canonicalBin, curVer, plan.Host, strings.Join(otherPens, ", "), binName)
+		}
+	}
+
+	targetVer := downloadedVer
+	if targetVer == "" {
+		targetVer = manifest.Version
+	}
+	if curVer != "" && targetVer != "" {
+		if cmp, ok := CompareReleaseVersions(targetVer, curVer); ok && cmp < 0 {
+			if !plan.FromRelease && len(otherPens) > 0 {
 				return clierr.Errorf("refusing to downgrade shared binary %s (%s -> %s) from %s while other pens (%s) share it.\n"+
 					"  Run 'hogman update' (without --pen) to update all pens from GitHub Releases.",
-					st.canonicalBin, curVer, newVer, plan.Host, strings.Join(otherPens, ", "))
+					st.canonicalBin, curVer, targetVer, plan.Host, strings.Join(otherPens, ", "))
+			}
+			return clierr.Errorf("refusing to downgrade shared binary %s (%s -> %s).\n"+
+				"  Pass --allow-downgrade to override intentionally.",
+				st.canonicalBin, curVer, targetVer)
+		} else if !ok && IsSameDayDifferentCommit(targetVer, curVer) {
+			// Same-day different commits cannot be ordered by date string alone;
+			// require a strictly higher signed manifest serial over a persisted
+			// local watermark whenever replacing another pen's shared binary or
+			// copying the running binary over a canonical binary.
+			provenNewerBySerial := manifest.Serial > 0 && localSerial.Serial > 0 && manifest.Serial > localSerial.Serial
+			if !provenNewerBySerial && (manifest.Serial == 0 || localSerial.Serial > 0 || len(otherPens) > 0 || fsutil.SameFilePath(verifiedSrc, selfPath)) {
+				return clierr.Errorf("refusing ambiguous same-day replacement of shared binary %s (%s -> %s) without strictly higher signed release serial.\n"+
+					"  Pass --allow-downgrade to override intentionally.",
+					st.canonicalBin, curVer, targetVer)
 			}
 		}
 	}
@@ -415,20 +490,17 @@ func checkSharedBinaryDowngrade(plan *Plan, st *updateAssessment, configBase, se
 	// Whenever verifiedSrc is the running CLI binary (regardless of plan.FromRelease),
 	// refuse to let an older running binary downgrade a newer canonical binary,
 	// matching EnsureCanonicalBinary's invariant.
-	if fsutil.SameFilePath(verifiedSrc, selfPath) {
-		curVer := QueryBinaryVersion(st.canonicalBin)
-		newVer := QueryBinaryVersion(verifiedSrc)
-		if curVer != "" && newVer != "" {
-			if cmp, ok := CompareReleaseVersions(newVer, curVer); ok && cmp < 0 {
-				return clierr.Errorf("refusing to downgrade shared binary %s (%s -> %s) with older running %s",
-					st.canonicalBin, curVer, newVer, binName)
-			}
+	if fsutil.SameFilePath(verifiedSrc, selfPath) && curVer != "" && downloadedVer != "" {
+		if cmp, ok := CompareReleaseVersions(downloadedVer, curVer); ok && cmp < 0 {
+			return clierr.Errorf("refusing to downgrade shared binary %s (%s -> %s) with older running %s",
+				st.canonicalBin, curVer, downloadedVer, binName)
 		}
 	}
 	return nil
 }
 
-func stageUpdatedBinaries(plan *Plan, st *updateAssessment, configBase, selfPath, binName, binURL, wantHex string, o Options, u *ui.UI) error {
+func stageUpdatedBinaries(plan *Plan, st *updateAssessment, configBase, selfPath, binName, binURL string, manifest VerifiedManifest, localSerial ReleaseSerialState, o Options, u *ui.UI) error {
+	wantHex := manifest.Digest
 	if st.selfNeedsUpdate {
 		if err := CheckDirWritable(filepath.Dir(selfPath)); err != nil {
 			return clierr.Errorf("cannot update %s (%v). Move hogman to a writable folder or re-run with write permission", selfPath, err)
@@ -487,7 +559,7 @@ func stageUpdatedBinaries(plan *Plan, st *updateAssessment, configBase, selfPath
 		u.Note("checksum verified (%s)", wantHex)
 	}
 
-	if err := checkSharedBinaryDowngrade(plan, st, configBase, selfPath, verifiedSrc, binName); err != nil {
+	if err := checkSharedBinaryDowngrade(plan, st, configBase, selfPath, verifiedSrc, binName, manifest, localSerial, o.AllowDowngrade); err != nil {
 		return err
 	}
 

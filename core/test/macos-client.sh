@@ -86,6 +86,8 @@ TEST_SIG_KEYS="$TMP/sigkeys"
   go run ./join/cmd/release-sig sign \
     --ed25519-key "$TEST_SIG_KEYS/ed25519.key.pem" \
     --mldsa87-key "$TEST_SIG_KEYS/mldsa87.seed.pem" \
+    --version "2026.12.01-mactest" \
+    --serial 1796083200 \
     --in "$BUILD_DIR/SHA256SUMS"
 )
 python3 - "$REPO/core/join-page/start.sh" "$TEST_SIG_KEYS/ed25519.pub.pem" "$TMP/start-test.sh" <<'PYEOF'

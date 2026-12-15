@@ -83,31 +83,44 @@ func TestCheckSharedBinaryDowngrade(t *testing.T) {
 		canonicalBin:         canonicalBin,
 		canonicalNeedsUpdate: false,
 	}
-	if err := checkSharedBinaryDowngrade(plan, stSame, configBase, canonicalBin, olderBin, "hogman"); err == nil || !strings.Contains(err.Error(), "refusing to downgrade") {
+	if err := checkSharedBinaryDowngrade(plan, stSame, configBase, canonicalBin, olderBin, "hogman", VerifiedManifest{Version: "2026.11.01", Serial: 100}, ReleaseSerialState{}, false); err == nil || !strings.Contains(err.Error(), "refusing to downgrade") {
 		t.Fatalf("expected downgrade refusal when selfPath==canonicalBin, got: %v", err)
 	}
 
 	// 2. When the downloaded binary's version cannot be queried (e.g. non-executable),
 	// fail closed instead of silently skipping downgrade protection.
-	if err := checkSharedBinaryDowngrade(plan, stSame, configBase, canonicalBin, unreadableBin, "hogman"); err == nil || !strings.Contains(err.Error(), "could not verify") {
+	if err := checkSharedBinaryDowngrade(plan, stSame, configBase, canonicalBin, unreadableBin, "hogman", VerifiedManifest{Version: "2026.12.06", Serial: 101}, ReleaseSerialState{}, false); err == nil || !strings.Contains(err.Error(), "could not verify") {
 		t.Fatalf("expected fail-closed refusal when downloaded version is unreadable, got: %v", err)
 	}
 
+	// 2b. Downloaded binary --version mismatch vs signed manifest.Version fails closed.
+	if err := checkSharedBinaryDowngrade(plan, stSame, configBase, canonicalBin, olderBin, "hogman", VerifiedManifest{Version: "2026.12.06", Serial: 101}, ReleaseSerialState{}, false); err == nil || !strings.Contains(err.Error(), "reported version") {
+		t.Fatalf("expected downloaded version vs signed manifest mismatch refusal, got: %v", err)
+	}
+
 	// 3. Newer version is allowed.
-	if err := checkSharedBinaryDowngrade(plan, stSame, configBase, canonicalBin, newerBin, "hogman"); err != nil {
+	if err := checkSharedBinaryDowngrade(plan, stSame, configBase, canonicalBin, newerBin, "hogman", VerifiedManifest{Version: "2026.12.06", Serial: 101}, ReleaseSerialState{}, false); err != nil {
 		t.Fatalf("expected newer version to pass downgrade check, got: %v", err)
+	}
+
+	// 3b. Single-pen / FromRelease downgrade is ALSO refused unconditionally unless --allow-downgrade is set.
+	releasePlan := &Plan{FromRelease: true, Host: "github.com"}
+	if err := checkSharedBinaryDowngrade(releasePlan, stSame, configBase, canonicalBin, olderBin, "hogman", VerifiedManifest{Version: "2026.11.01", Serial: 100}, ReleaseSerialState{}, false); err == nil || !strings.Contains(err.Error(), "refusing to downgrade") {
+		t.Fatalf("expected FromRelease downgrade refusal, got: %v", err)
+	}
+	if err := checkSharedBinaryDowngrade(releasePlan, stSame, configBase, canonicalBin, olderBin, "hogman", VerifiedManifest{Version: "2026.11.01", Serial: 100}, ReleaseSerialState{}, true); err != nil {
+		t.Fatalf("expected allowDowngrade=true to allow explicit rollback, got: %v", err)
 	}
 
 	// 4. Even when plan.FromRelease is true, verifiedSrc == selfPath must never
 	// downgrade a newer canonical binary.
-	releasePlan := &Plan{FromRelease: true, Host: "github.com"}
 	stFromSelf := &updateAssessment{
 		selfPath:             olderBin,
 		selfNeedsUpdate:      false,
 		canonicalBin:         canonicalBin,
 		canonicalNeedsUpdate: true,
 	}
-	if err := checkSharedBinaryDowngrade(releasePlan, stFromSelf, configBase, olderBin, olderBin, "hogman"); err == nil || !strings.Contains(err.Error(), "refusing to downgrade") {
+	if err := checkSharedBinaryDowngrade(releasePlan, stFromSelf, configBase, olderBin, olderBin, "hogman", VerifiedManifest{Version: "2026.11.01", Serial: 100}, ReleaseSerialState{}, false); err == nil || !strings.Contains(err.Error(), "refusing to downgrade") {
 		t.Fatalf("expected downgrade refusal when FromRelease && verifiedSrc==selfPath, got: %v", err)
 	}
 
@@ -116,7 +129,7 @@ func TestCheckSharedBinaryDowngrade(t *testing.T) {
 	if err := os.WriteFile(canonicalBin, []byte("corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkSharedBinaryDowngrade(plan, stSame, configBase, canonicalBin, newerBin, "hogman"); err == nil || !strings.Contains(err.Error(), "could not verify the existing binary version") {
+	if err := checkSharedBinaryDowngrade(plan, stSame, configBase, canonicalBin, newerBin, "hogman", VerifiedManifest{Version: "2026.12.06", Serial: 101}, ReleaseSerialState{}, false); err == nil || !strings.Contains(err.Error(), "could not verify the existing binary version") {
 		t.Fatalf("expected fail-closed refusal when existing canonical binary version is unreadable, got: %v", err)
 	}
 }

@@ -43,7 +43,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	case "sign":
 		return cmdSign(args[1:], stderr)
 	case "verify":
-		return cmdVerify(args[1:], stderr)
+		return cmdVerify(args[1:], stdout, stderr)
 	default:
 		return fmt.Errorf("unknown subcommand %q", args[0])
 	}
@@ -146,6 +146,39 @@ func cmdKeygen(args []string, stdout, stderr io.Writer) error {
 	return err
 }
 
+func writeAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".release-sig-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	keep := false
+	defer func() {
+		_ = tmp.Close()
+		if !keep {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	keep = true
+	return nil
+}
+
 func cmdSign(args []string, stderr io.Writer) error {
 	fs := flag.NewFlagSet("sign", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -154,11 +187,16 @@ func cmdSign(args []string, stderr io.Writer) error {
 	inFile := fs.String("in", "", "manifest file to sign (e.g. hogman-SHA256SUMS)")
 	outPrefix := fs.String("out-prefix", "", "output prefix (writes <prefix>.sig and <prefix>.mldsa87.sig; defaults to --in)")
 	ctxStr := fs.String("context", releasesig.ReleaseSigContext, "FIPS 204 ML-DSA-87 domain-separation context")
+	stampVersion := fs.String("version", "", "canonical release version to stamp into manifest headers before signing")
+	stampSerial := fs.Uint64("serial", 0, "positive monotonic release serial to stamp into manifest headers before signing")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 || *edKeyFile == "" || *pqKeyFile == "" || *inFile == "" {
 		return errors.New("sign requires --ed25519-key, --mldsa87-key, and --in")
+	}
+	if (*stampVersion != "") != (*stampSerial != 0) {
+		return errors.New("sign requires both --version and --serial when stamping manifest metadata")
 	}
 	prefix := *outPrefix
 	if prefix == "" {
@@ -185,6 +223,29 @@ func cmdSign(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if *stampVersion != "" {
+		if existing, perr := releasesig.ParseManifestMetadata(manifest); perr == nil {
+			if existing.Version != *stampVersion || existing.Serial != *stampSerial {
+				return fmt.Errorf("manifest metadata (%s, serial %d) does not match requested (%s, serial %d)",
+					existing.Version, existing.Serial, *stampVersion, *stampSerial)
+			}
+		} else {
+			stamped, serr := releasesig.StampManifestMetadata(manifest, *stampVersion, *stampSerial)
+			if serr != nil {
+				return serr
+			}
+			if int64(len(stamped)) > maxManifestBytes {
+				return fmt.Errorf("%s exceeds %d-byte limit after stamping headers", *inFile, maxManifestBytes)
+			}
+			if werr := writeAtomic(*inFile, stamped, 0o644); werr != nil {
+				return werr
+			}
+			manifest = stamped
+		}
+	}
+	if _, err := releasesig.ParseManifestMetadata(manifest); err != nil {
+		return fmt.Errorf("refusing to sign manifest without valid release metadata: %w", err)
+	}
 
 	edSig, pqEnv, err := releasesig.SignDualManifest(manifest, edPriv, pqPriv, *ctxStr)
 	if err != nil {
@@ -196,7 +257,7 @@ func cmdSign(args []string, stderr io.Writer) error {
 	return os.WriteFile(prefix+".mldsa87.sig", pqEnv, 0o644)
 }
 
-func cmdVerify(args []string, stderr io.Writer) error {
+func cmdVerify(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	inFile := fs.String("in", "", "manifest file to verify")
@@ -205,6 +266,9 @@ func cmdVerify(args []string, stderr io.Writer) error {
 	edPubFile := fs.String("ed-pubkeys", "", "optional Ed25519 public keyring PEM override (defaults to compiled-in pinned keys)")
 	pqPubFile := fs.String("mldsa87-pubkeys", "", "optional ML-DSA-87 public keyring PEM override (defaults to compiled-in pinned keys)")
 	ctxStr := fs.String("context", releasesig.ReleaseSigContext, "FIPS 204 ML-DSA-87 domain-separation context")
+	expectVersion := fs.String("expect-version", "", "optional expected signed # hogman-release-version value")
+	minSerial := fs.Uint64("min-serial", 0, "optional minimum signed # hogman-release-serial value")
+	printMeta := fs.Bool("print-metadata", false, "print verified version=<v> and serial=<s> lines to stdout")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -264,5 +328,23 @@ func cmdVerify(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return releasesig.VerifyDualManifestSignature(manifest, edSig, pqEnv, edKeys, pqKeys, *ctxStr)
+	if err := releasesig.VerifyDualManifestSignature(manifest, edSig, pqEnv, edKeys, pqKeys, *ctxStr); err != nil {
+		return err
+	}
+	meta, err := releasesig.ParseManifestMetadata(manifest)
+	if err != nil {
+		return err
+	}
+	if *expectVersion != "" && meta.Version != *expectVersion {
+		return fmt.Errorf("signed manifest version %q != expected %q", meta.Version, *expectVersion)
+	}
+	if *minSerial > 0 && meta.Serial < *minSerial {
+		return fmt.Errorf("signed manifest serial %d < minimum %d", meta.Serial, *minSerial)
+	}
+	if *printMeta {
+		if _, err := fmt.Fprintf(stdout, "version=%s\nserial=%d\n", meta.Version, meta.Serial); err != nil {
+			return err
+		}
+	}
+	return nil
 }

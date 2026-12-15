@@ -14,6 +14,7 @@ name: security
 
 on:
   pull_request:
+    branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: "41 6 * * *"
@@ -197,10 +198,15 @@ jobs:
   zizmor:
     name: zizmor (workflows)
     needs: changes
-    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.changes.result != 'success' || needs.changes.outputs.run_zizmor != 'false') }}
+    if: ${{ always() && !cancelled() && ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) || needs.changes.result != 'success' || needs.changes.outputs.run_zizmor != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - name: Fail closed on draft pull requests
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
+        run: |
+          echo "draft: CI not run (mark PR ready for review to run required checks)" >&2
+          exit 1
       - name: Fail closed if changes classifier failed
         if: needs.changes.result != 'success'
         env:
@@ -213,7 +219,18 @@ jobs:
           persist-credentials: false
       - name: zizmor
         run: |
-          pipx run 'zizmor==1.33.1' --offline --min-severity low .github/workflows
+          set -euo pipefail
+          zizmor_ver="1.33.1"
+          zizmor_sha256="3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43"
+          zizmor_url="https://github.com/zizmorcore/zizmor/releases/download/v${zizmor_ver}/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          zizmor_dir="$RUNNER_TEMP/zizmor-${zizmor_ver}"
+          mkdir -p "$zizmor_dir"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "$zizmor_url" -o "$zizmor_dir/zizmor.tar.gz"
+          printf '%s  %s\n' "$zizmor_sha256" "$zizmor_dir/zizmor.tar.gz" | sha256sum -c -
+          tar -xzf "$zizmor_dir/zizmor.tar.gz" -C "$zizmor_dir" zizmor
+          chmod 0755 "$zizmor_dir/zizmor"
+          "$zizmor_dir/zizmor" --offline --min-severity low .github/workflows
       - name: Validate workflow shell & embedded Python syntax
         run: python3 -IB deploy/check-workflows.py .github/workflows
 

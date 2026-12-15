@@ -41,18 +41,23 @@ func TestFetchVerifiedSHA256URLHTTPGuards(t *testing.T) {
 	edPub, edPriv, pqPub, pqPriv, _, _ := genTestReleaseKeys(t)
 	binName := "hogman-Linux-x86_64"
 	wantHex := strings.Repeat("12", 32)
-	manifest := []byte(wantHex + "  " + binName + "\n")
+	manifest := []byte("# hogman-release-version: 2026.12.14-aaaaaaa\n# hogman-release-serial: 1797200000\n" + wantHex + "  " + binName + "\n")
 	edSig, pqEnv, err := releasesig.SignDualManifest(manifest, edPriv, pqPriv, ReleaseSigContext)
 	if err != nil {
 		t.Fatal(err)
 	}
+	unstampedManifest := []byte(wantHex + "  " + binName + "\n")
+	unstampedEdSig, unstampedPQEnv, err := releasesig.SignDualManifest(unstampedManifest, edPriv, pqPriv, ReleaseSigContext)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	var serveEdSig, servePQEnv []byte
+	var serveManifest, serveEdSig, servePQEnv []byte
 	var missingEd, missingPQ bool
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/hogman-SHA256SUMS":
-			_, _ = w.Write(manifest)
+			_, _ = w.Write(serveManifest)
 		case "/hogman-SHA256SUMS.sig":
 			if missingEd {
 				http.NotFound(w, r)
@@ -79,12 +84,19 @@ func TestFetchVerifiedSHA256URLHTTPGuards(t *testing.T) {
 	}
 	sumsURL := srv.URL + "/hogman-SHA256SUMS"
 
-	// 1. Valid dual-signed manifest succeeds.
-	serveEdSig, servePQEnv = edSig, pqEnv
-	got, err := FetchVerifiedSHA256URL(client, sumsURL, binName, []ed25519.PublicKey{edPub}, []*mldsa.PublicKey{pqPub}, ReleaseSigContext)
-	if err != nil || got != wantHex {
-		t.Fatalf("valid FetchVerifiedSHA256URL = (%q, %v), want %q", got, err, wantHex)
+	// 1. Valid dual-signed manifest with signed version + serial succeeds.
+	serveManifest, serveEdSig, servePQEnv = manifest, edSig, pqEnv
+	gotManifest, err := FetchVerifiedManifestURL(client, sumsURL, binName, []ed25519.PublicKey{edPub}, []*mldsa.PublicKey{pqPub}, ReleaseSigContext)
+	if err != nil || gotManifest.Digest != wantHex || gotManifest.Version != "2026.12.14-aaaaaaa" || gotManifest.Serial != 1797200000 {
+		t.Fatalf("valid FetchVerifiedManifestURL = (%+v, %v), want digest=%q version=2026.12.14-aaaaaaa serial=1797200000", gotManifest, err, wantHex)
 	}
+
+	// 1b. Dual-signed manifest missing required signed version/serial headers fails closed.
+	serveManifest, serveEdSig, servePQEnv = unstampedManifest, unstampedEdSig, unstampedPQEnv
+	if _, err := FetchVerifiedManifestURL(client, sumsURL, binName, []ed25519.PublicKey{edPub}, []*mldsa.PublicKey{pqPub}, ReleaseSigContext); err == nil || !strings.Contains(err.Error(), "anti-rollback metadata") {
+		t.Fatalf("unstamped manifest err = %v, want anti-rollback metadata error", err)
+	}
+	serveManifest, serveEdSig, servePQEnv = manifest, edSig, pqEnv
 
 	// 2. Production FetchExpectedSHA256URL rejects test-key-signed manifest (enforces pinned prod keys).
 	if _, err := FetchExpectedSHA256URL(client, sumsURL, binName); err == nil {

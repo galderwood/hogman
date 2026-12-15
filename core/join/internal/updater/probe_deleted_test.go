@@ -142,7 +142,7 @@ func TestRunUpToDateAndDryRunProbeDeletedPens(t *testing.T) {
 
 	var serveHash string
 	serveManifestAndSigs := func(w http.ResponseWriter, r *http.Request) bool {
-		manifest := []byte(serveHash + "  " + binName + "\n")
+		manifest := []byte("# hogman-release-version: 2026.12.14-aaaaaaa\n# hogman-release-serial: 1797200000\n" + serveHash + "  " + binName + "\n")
 		switch r.URL.Path {
 		case "/join/dl/SHA256SUMS":
 			_, _ = w.Write(manifest)

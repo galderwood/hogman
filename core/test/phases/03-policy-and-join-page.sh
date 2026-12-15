@@ -169,7 +169,7 @@ edge_blocked_routes_ok() {
 }
 check "edge blocks Headscale root, register, auth, apple, windows, version (-> 404)" edge_blocked_routes_ok
 sums="$(from_internet "https://$PUBLIC_HOST/join/dl/SHA256SUMS")"
-check "the join tool is downloadable for 6 platforms" test "$(grep -c hogman <<<"$sums")" = 6
+check "the join tool is downloadable for 6 platforms" test "$(grep -Ec '^[0-9a-f]{64}  hogman-' <<<"$sums")" = 6
 check "edge serves /start.ps1 as plain text" match 'Join a Hogman pen on Windows' from_internet "https://$PUBLIC_HOST/start.ps1"
 check "edge serves /start directly (HTTP 200 without following redirects)" test "$(from_internet_status "https://$PUBLIC_HOST/start")" = 200
 check "the network info endpoint is public" net_ok

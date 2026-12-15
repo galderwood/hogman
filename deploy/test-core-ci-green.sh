@@ -251,12 +251,21 @@ if path_part == f"repos/{REPO}/commits/{MAIN_SHA}/pulls":
         emit([make_pr(head_repo="contributor/hogman", head_fork=False)])
     if case == "pr-deleted-head-repo":
         emit([make_pr(head_repo=None)])
+    if case == "pr-empty-pull-requests-dev-squash-pass":
+        emit([make_pr(number=46, base_ref="main", head_ref="dev", head_sha=PR_HEAD_SHA, merge_sha=MAIN_SHA)])
     emit([make_pr()])
 
 # 2b. Pulls lookup for PR head commit (used when run.pull_requests is empty after merge/branch delete)
 if path_part == f"repos/{REPO}/commits/{PR_HEAD_SHA}/pulls":
     if case == "pr-empty-pull-requests-competing-pr":
         emit([make_pr(number=46, base_ref="main"), make_pr(number=99, base_ref="staging")])
+    if case == "pr-empty-pull-requests-competing-dev-head":
+        emit([make_pr(number=46, base_ref="main"), make_pr(number=98, base_ref="dev", head_sha=PR_HEAD_SHA, merge_sha=OTHER_SHA)])
+    if case == "pr-empty-pull-requests-dev-squash-pass":
+        emit([
+            make_pr(number=46, base_ref="main", head_ref="dev", head_sha=PR_HEAD_SHA, merge_sha=MAIN_SHA),
+            make_pr(number=45, base_ref="dev", head_ref="feat/subpen", head_sha=OTHER_SHA, merge_sha=PR_HEAD_SHA),
+        ])
     if case == "pr-empty-pull-requests-no-head-pulls":
         emit([])
     emit([make_pr(number=46, base_ref="main")])
@@ -404,11 +413,14 @@ if path_part.startswith(f"repos/{REPO}/actions/workflows/") and path_part.endswi
             ]})
         if case in (
             "pr-empty-pull-requests-pass",
+            "pr-empty-pull-requests-dev-squash-pass",
             "pr-empty-pull-requests-competing-pr",
+            "pr-empty-pull-requests-competing-dev-head",
             "pr-empty-pull-requests-no-head-pulls",
         ):
+            branch = "dev" if case == "pr-empty-pull-requests-dev-squash-pass" else "feat/example"
             emit({"total_count": 1, "workflow_runs": [
-                make_run(wf_base_id + 47, wf, PR_HEAD_SHA, pr_numbers=[])
+                make_run(wf_base_id + 47, wf, PR_HEAD_SHA, branch=branch, pr_numbers=[])
             ]})
         if case == "pr-empty-pull-requests-live":
             emit({"total_count": 1, "workflow_runs": [
@@ -477,7 +489,8 @@ if path_part.startswith(f"repos/{REPO}/actions/runs/") and "/attempts/" not in p
     if rem == 46:
         emit(make_run(run_id, wf, PR_HEAD_SHA, head_repo=None, pr_numbers=[46]))
     if rem == 47:
-        emit(make_run(run_id, wf, PR_HEAD_SHA, pr_numbers=[]))
+        branch = "dev" if case == "pr-empty-pull-requests-dev-squash-pass" else "feat/example"
+        emit(make_run(run_id, wf, PR_HEAD_SHA, branch=branch, pr_numbers=[]))
     if rem == 48:
         emit(make_run(run_id, wf, PR_HEAD_SHA, pr_numbers=[]))
     if rem == 49:
@@ -718,8 +731,10 @@ run_case "Unexpected external html_url rejected" "pr-bad-url" "e2e.yml" 1 "none"
 run_case "Null head_repository on PR run list rejected (HGA-046)" "pr-null-head-repo" "e2e.yml" 1 "none" "false"
 run_case "Null head_repository on live PR run detail rejected (HGA-046)" "pr-null-head-repo-live" "e2e.yml" 1 "none" "false"
 run_case "Empty pull_requests on merged PR with single main PR passes (HGA-046)" "pr-empty-pull-requests-pass" "e2e.yml" 0 "pr-reuse" "true"
+run_case "Empty pull_requests on dev->main release PR whose head is squash/merge commit of a dev PR passes" "pr-empty-pull-requests-dev-squash-pass" "e2e.yml" 0 "pr-reuse" "true"
 run_case "Empty pull_requests on live detail with single main PR passes (HGA-046)" "pr-empty-pull-requests-live" "e2e.yml" 0 "pr-reuse" "true"
 run_case "Empty pull_requests with competing non-main PR on head SHA rejected (HGA-046)" "pr-empty-pull-requests-competing-pr" "e2e.yml" 1 "none" "false"
+run_case "Empty pull_requests with competing dev PR sharing head SHA rejected" "pr-empty-pull-requests-competing-dev-head" "e2e.yml" 1 "none" "false"
 run_case "Empty pull_requests with no head-commit PRs rejected (HGA-046)" "pr-empty-pull-requests-no-head-pulls" "e2e.yml" 1 "none" "false"
 run_case "Mismatched head_branch on PR run list rejected (HGA-046)" "pr-mismatched-head-branch" "e2e.yml" 1 "none" "false"
 run_case "Mismatched head_branch on live PR run detail rejected (HGA-046)" "pr-mismatched-head-branch-live" "e2e.yml" 1 "none" "false"

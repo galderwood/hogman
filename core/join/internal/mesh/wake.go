@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"tailscale.com/health"
+	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
 	"tailscale.com/tsconst"
 	"tailscale.com/tsnet"
@@ -22,18 +23,24 @@ import (
 )
 
 const (
-	defaultWakeTick          = 2 * time.Second
-	defaultWakeJumpThreshold = 15 * time.Second
-	defaultWakeCooldown      = 10 * time.Second
-	controlTCPUserTimeout    = 15 * time.Second
-	controlTCPKeepAliveIdle  = 15 * time.Second
-	controlTCPKeepAliveInt   = 5 * time.Second
-	controlTCPKeepAliveCount = 3
+	defaultWakeTick             = 2 * time.Second
+	defaultWakeJumpThreshold    = 8 * time.Second
+	defaultWakeCooldown         = 10 * time.Second
+	defaultLinkChangeCooldown   = 3 * time.Second
+	defaultDERPNudgeCooldown    = 5 * time.Second
+	defaultControlRecoverMinOut = 3 * time.Second
+	controlTCPUserTimeout       = 15 * time.Second
+	controlTCPKeepAliveIdle     = 15 * time.Second
+	controlTCPKeepAliveInt      = 5 * time.Second
+	controlTCPKeepAliveCount    = 3
 )
 
-// WakeStats summarizes wake/pause connection refreshes performed by ConnMonitor.
+// WakeStats summarizes wake/pause, link-change, and DERP recovery refreshes
+// performed by ConnMonitor.
 type WakeStats struct {
 	Refreshes     int       `json:"wake_refreshes,omitempty"`
+	LinkChanges   int       `json:"link_change_refreshes,omitempty"`
+	DERPNudges    int       `json:"derp_nudges,omitempty"`
 	LastWakeAt    time.Time `json:"last_wake_at,omitempty"`
 	LastWakeSlept string    `json:"last_wake_slept,omitempty"`
 }
@@ -148,24 +155,35 @@ func (c *trackedConn) CloseWrite() error {
 	return nil
 }
 
-// ConnMonitor watches for machine sleep/VM pause wakes and logs structured
-// relay/control lifecycle transitions for a running tsnet node.
+// ConnMonitor watches for machine sleep/VM pause wakes, major network link
+// switches, and control-plane recovery events to keep relay/control connections
+// responsive without waiting out long exponential backoffs (I-105 / I-122).
 type ConnMonitor struct {
 	node    *tsnet.Server
 	zone    string
 	logger  *slog.Logger
 	tracker *systemConnTracker
 
-	TickInterval  time.Duration
-	JumpThreshold time.Duration
-	Cooldown      time.Duration
-	Now           func() time.Time
-	OnWake        func(slept time.Duration)
+	TickInterval          time.Duration
+	JumpThreshold         time.Duration
+	Cooldown              time.Duration
+	LinkChangeCooldown    time.Duration
+	DERPNudgeCooldown     time.Duration
+	ControlRecoverMinDown time.Duration
+	Now                   func() time.Time
+	OnWake                func(slept time.Duration)
+	OnLinkChange          func(ev netmon.ChangeDelta)
+	OnDERPNudge           func(reason string)
 
-	mu            sync.Mutex
-	refreshes     int
-	lastWakeAt    time.Time
-	lastWakeSlept time.Duration
+	mu             sync.Mutex
+	refreshes      int
+	linkChanges    int
+	derpNudges     int
+	lastWakeAt     time.Time
+	lastWakeSlept  time.Duration
+	lastLinkChange time.Time
+	lastDERPNudge  time.Time
+	unhealthySince map[health.WarnableCode]time.Time
 }
 
 // NewConnMonitor constructs a ConnMonitor bound to node (node may be nil in unit tests).
@@ -174,16 +192,22 @@ func NewConnMonitor(node *tsnet.Server, zone string, logger *slog.Logger, tracke
 		logger = slog.New(slog.DiscardHandler)
 	}
 	m := &ConnMonitor{
-		node:          node,
-		zone:          zone,
-		logger:        logger,
-		tracker:       tracker,
-		TickInterval:  defaultWakeTick,
-		JumpThreshold: defaultWakeJumpThreshold,
-		Cooldown:      defaultWakeCooldown,
-		Now:           time.Now,
+		node:                  node,
+		zone:                  zone,
+		logger:                logger,
+		tracker:               tracker,
+		TickInterval:          defaultWakeTick,
+		JumpThreshold:         defaultWakeJumpThreshold,
+		Cooldown:              defaultWakeCooldown,
+		LinkChangeCooldown:    defaultLinkChangeCooldown,
+		DERPNudgeCooldown:     defaultDERPNudgeCooldown,
+		ControlRecoverMinDown: defaultControlRecoverMinOut,
+		Now:                   time.Now,
+		unhealthySince:        make(map[health.WarnableCode]time.Time),
 	}
 	m.OnWake = m.refreshMeshOnWake
+	m.OnLinkChange = m.refreshMeshOnLinkChange
+	m.OnDERPNudge = m.nudgeDERPReconnect
 	return m
 }
 
@@ -195,13 +219,217 @@ func (m *ConnMonitor) WakeStats() WakeStats {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ws := WakeStats{
-		Refreshes:  m.refreshes,
-		LastWakeAt: m.lastWakeAt,
+		Refreshes:   m.refreshes,
+		LinkChanges: m.linkChanges,
+		DERPNudges:  m.derpNudges,
+		LastWakeAt:  m.lastWakeAt,
 	}
 	if m.lastWakeSlept > 0 {
 		ws.LastWakeSlept = m.lastWakeSlept.Round(time.Second).String()
 	}
 	return ws
+}
+
+// IsConnectivityDegraded reports whether any tracked control or DERP
+// connectivity health warnable is currently active.
+func (m *ConnMonitor) IsConnectivityDegraded() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.unhealthySince) > 0
+}
+
+// NudgeReconnect requests a cooldown-gated DERP (and, if control is down,
+// control TCP + netmon) reconnect nudge when connectivity is degraded or has
+// zero active DERP relays. Returns true if a nudge was triggered.
+func (m *ConnMonitor) NudgeReconnect(reason string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	degraded := len(m.unhealthySince) > 0
+	_, notInMap := m.unhealthySince[tsconst.HealthWarnableNotInMapPoll]
+	m.mu.Unlock()
+
+	zeroDERPs := false
+	if !degraded && m.node != nil {
+		if sys := m.node.Sys(); sys != nil {
+			if mc, ok := sys.MagicSock.GetOK(); ok && mc != nil && mc.DERPs() == 0 {
+				zeroDERPs = true
+			}
+		}
+	}
+	if !degraded && !zeroDERPs {
+		return false
+	}
+	if !m.tryDERPNudge(reason) {
+		return false
+	}
+	if notInMap {
+		if m.tracker != nil {
+			m.tracker.CloseActive()
+		}
+		if m.node != nil {
+			if sys := m.node.Sys(); sys != nil {
+				if nm, ok := sys.NetMon.GetOK(); ok && nm != nil {
+					nm.InjectEvent()
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (m *ConnMonitor) tryDERPNudge(reason string) bool {
+	now := m.now()
+	cd := m.DERPNudgeCooldown
+	if cd < 0 {
+		cd = 0
+	}
+	m.mu.Lock()
+	if !m.lastDERPNudge.IsZero() && cd > 0 && now.Sub(m.lastDERPNudge) < cd {
+		m.mu.Unlock()
+		return false
+	}
+	m.lastDERPNudge = now
+	m.derpNudges++
+	cb := m.OnDERPNudge
+	m.mu.Unlock()
+
+	if cb != nil {
+		cb(reason)
+	}
+	return true
+}
+
+func (m *ConnMonitor) nudgeDERPReconnect(reason string) {
+	m.logger.Info("nudging relay reconnect", "zone", m.zone, "reason", reason)
+	if m.node == nil {
+		return
+	}
+	sys := m.node.Sys()
+	if sys == nil {
+		return
+	}
+	if mc, ok := sys.MagicSock.GetOK(); ok && mc != nil {
+		// DebugBreakDERPConns cancels backed-off runDerpReader contexts and starts
+		// a fresh 0ms-backoff home DERP dial; ReSTUN also handles myDerp==0.
+		if err := mc.DebugBreakDERPConns(); err != nil {
+			m.logger.Warn("failed to reset relay connections", "zone", m.zone, "reason", reason, "err", err)
+		}
+		mc.ReSTUN(reason)
+	}
+}
+
+func (m *ConnMonitor) handleLinkChange(ev netmon.ChangeDelta) bool {
+	if ev.IsInitialState || !ev.DefaultInterfaceMaybeViable {
+		return false
+	}
+	if !ev.DefaultInterfaceChanged && !ev.InterfaceIPsChanged && !ev.AvailableProtocolsChanged {
+		return false
+	}
+	now := m.now()
+	cd := m.LinkChangeCooldown
+	if cd < 0 {
+		cd = 0
+	}
+	m.mu.Lock()
+	if !m.lastLinkChange.IsZero() && cd > 0 && now.Sub(m.lastLinkChange) < cd {
+		m.mu.Unlock()
+		return false
+	}
+	m.lastLinkChange = now
+	m.linkChanges++
+	cb := m.OnLinkChange
+	m.mu.Unlock()
+
+	if cb != nil {
+		cb(ev)
+	}
+	return true
+}
+
+func (m *ConnMonitor) refreshMeshOnLinkChange(ev netmon.ChangeDelta) {
+	closed := 0
+	if m.tracker != nil {
+		closed = m.tracker.CloseActive()
+	}
+	m.logger.Info("major network link change; refreshed control connections",
+		"zone", m.zone,
+		"default_if_changed", ev.DefaultInterfaceChanged,
+		"ips_changed", ev.InterfaceIPsChanged,
+		"closed", closed,
+	)
+	if m.node == nil {
+		return
+	}
+	if sys := m.node.Sys(); sys != nil {
+		if mc, ok := sys.MagicSock.GetOK(); ok && mc != nil {
+			mc.ReSTUN("link-change")
+		}
+	}
+}
+
+func (m *ConnMonitor) handleHealthChange(ev health.Change) {
+	if !ev.WarnableChanged || ev.Warnable == nil {
+		return
+	}
+	code := ev.Warnable.Code
+	if !isConnectivityWarnable(code) {
+		return
+	}
+	now := m.now().UTC()
+	if ev.UnhealthyState != nil {
+		m.mu.Lock()
+		_, already := m.unhealthySince[code]
+		if !already {
+			m.unhealthySince[code] = now
+		}
+		m.mu.Unlock()
+		if !already {
+			m.logger.Warn("mesh connectivity degraded",
+				"zone", m.zone,
+				"code", string(code),
+				"detail", sanitizeLogLine(ev.UnhealthyState.Text),
+			)
+		}
+		return
+	}
+
+	m.mu.Lock()
+	since, was := m.unhealthySince[code]
+	if was {
+		delete(m.unhealthySince, code)
+	}
+	_, noDERPConn := m.unhealthySince[tsconst.HealthWarnableNoDERPConnection]
+	_, noDERPHome := m.unhealthySince[tsconst.HealthWarnableNoDERPHome]
+	m.mu.Unlock()
+
+	if !was {
+		return
+	}
+	downFor := now.Sub(since)
+	m.logger.Info("mesh connectivity recovered",
+		"zone", m.zone,
+		"code", string(code),
+		"down_for", downFor.Round(time.Millisecond).String(),
+	)
+
+	// I-122: When the control map stream recovers after a pen sleep/outage,
+	// DERP may still be sitting in runDerpReader's exponential backoff (from
+	// derper 403 kicks during sleep) or waiting on the next periodic ReSTUN.
+	// Nudge DERP immediately if DERP is unhealthy or control was down >= minOut.
+	if code == tsconst.HealthWarnableNotInMapPoll {
+		minDown := m.ControlRecoverMinDown
+		if minDown <= 0 {
+			minDown = defaultControlRecoverMinOut
+		}
+		if noDERPConn || noDERPHome || downFor >= minDown {
+			m.tryDERPNudge("control-recovered")
+		}
+	}
 }
 
 // RefreshControl closes active tracked host-network control sockets so
@@ -376,8 +604,7 @@ func (m *ConnMonitor) runBusMonitor(ctx context.Context) {
 
 	derpSub := eventbus.Subscribe[magicsock.HomeDERPChanged](ec)
 	healthSub := eventbus.Subscribe[health.Change](ec)
-
-	unhealthySince := make(map[health.WarnableCode]time.Time)
+	linkSub := eventbus.Subscribe[netmon.ChangeDelta](ec)
 
 	for {
 		select {
@@ -391,31 +618,10 @@ func (m *ConnMonitor) runBusMonitor(ctx context.Context) {
 			} else if ev.Old != ev.New {
 				m.logger.Info("home relay changed", "zone", m.zone, "old_derp", int(ev.Old), "new_derp", int(ev.New))
 			}
+		case ev := <-linkSub.Events():
+			m.handleLinkChange(ev)
 		case ev := <-healthSub.Events():
-			if !ev.WarnableChanged || ev.Warnable == nil {
-				continue
-			}
-			code := ev.Warnable.Code
-			if !isConnectivityWarnable(code) {
-				continue
-			}
-			if ev.UnhealthyState != nil {
-				if _, already := unhealthySince[code]; !already {
-					unhealthySince[code] = m.now().UTC()
-					m.logger.Warn("mesh connectivity degraded",
-						"zone", m.zone,
-						"code", string(code),
-						"detail", sanitizeLogLine(ev.UnhealthyState.Text),
-					)
-				}
-			} else if since, was := unhealthySince[code]; was {
-				delete(unhealthySince, code)
-				m.logger.Info("mesh connectivity recovered",
-					"zone", m.zone,
-					"code", string(code),
-					"down_for", m.now().UTC().Sub(since).Round(time.Millisecond).String(),
-				)
-			}
+			m.handleHealthChange(ev)
 		}
 	}
 }

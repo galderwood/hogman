@@ -59,6 +59,7 @@ type Agent struct {
 	Diag                     func(ctx context.Context, probe bool) (*DiagReport, error)
 	WakeStats                func() mesh.WakeStats
 	RefreshControl           func() int
+	nudgeReconnectFn         func(reason string) bool
 	ProbePenStatus           func(loginServer, caFile, caPEM string) penapi.PenStatus
 	CloseMesh                func()
 	PeerPenDeleted           func(dir string, cfg *state.AgentConfig) bool
@@ -506,4 +507,21 @@ func (a *Agent) localNodeStatusFn() func(context.Context) (*ipnstate.Status, err
 		return nil
 	}
 	return lc.Status
+}
+
+// SetNudgeReconnect installs a thread-safe reconnect nudge callback (typically
+// mesh.ConnMonitor.NudgeReconnect) invoked on mesh dial errors (I-122).
+func (a *Agent) SetNudgeReconnect(fn func(reason string) bool) {
+	a.meshMu.Lock()
+	a.nudgeReconnectFn = fn
+	a.meshMu.Unlock()
+}
+
+func (a *Agent) nudgeReconnect(reason string) {
+	a.meshMu.Lock()
+	fn := a.nudgeReconnectFn
+	a.meshMu.Unlock()
+	if fn != nil {
+		go fn(reason)
+	}
 }

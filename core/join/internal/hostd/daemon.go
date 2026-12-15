@@ -3,7 +3,6 @@ package hostd
 import (
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -801,25 +800,30 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 	ownerUID := strings.TrimSpace(req.OwnerMemberUID)
 	willHaveConsole := existingPrimary == "" && !req.NoConsole
 
+	// HGA-003: On a Pen-Lock-enabled pen, OwnerMemberUID MUST be cryptographically
+	// pinned in the server connect token (never sourced from untrusted /api/me).
+	if req.PenLocked {
+		if ownerUID == "" {
+			return nil, fmt.Errorf("%w: %s (pinned owner_member_uid required in Pen Lock server token)", ErrOwnerMemberUIDRequired, normZone)
+		}
+		if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
+			return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
+		}
+	}
+
 	// Enforce LifecycleState.ConnectPen fail-closed BEFORE creating directories
-	// or calling into the mesh. When OwnerMemberUID is empty (resolved live from
-	// GET /api/me after enrollment), supply a placeholder UUIDv7 strictly for
-	// pre-enrollment Option A / duplicate-zone / primary-pen invariant checks.
+	// or calling into the mesh.
 	if willHaveConsole {
 		if ownerUID != "" {
 			if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
 				return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
 			}
 		}
-		trialOwnerUID := ownerUID
-		if trialOwnerUID == "" {
-			trialOwnerUID = hostdTrialOwnerPlaceholderUID
-		}
 		probeFQDN := "console-probe." + normZone
 		if _, err := trialState.ConnectPen(ConnectPenInput{
 			Zone:           normZone,
 			PenLocked:      req.PenLocked,
-			OwnerMemberUID: trialOwnerUID,
+			OwnerMemberUID: ownerUID,
 			ConsoleFQDN:    probeFQDN,
 			NoConsole:      false,
 		}); err != nil {
@@ -976,16 +980,21 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 		}
 	}
 
-	if ownerUID == "" && (willHaveConsole || penCfg.PenLocked) && rt.MeshHTTPClient() != nil {
-		resolvedUID, uidErr := d.fetchOwnerMemberUIDFromMe(opCtx, rt.MeshHTTPClient(), normZone)
-		if uidErr != nil {
-			if willHaveConsole {
-				return nil, uidErr
+	// HGA-003: On Pen-Lock-enabled pens, OwnerMemberUID MUST come strictly from
+	// the offline token pin (fail closed if missing — never accept unpinned
+	// /api/me). When /api/me is reachable, cross-check and fail closed if the
+	// control server returns a different member_uid than the pinned ownerUID.
+	if penCfg.PenLocked {
+		if ownerUID == "" {
+			return nil, fmt.Errorf("%w: %s (pinned owner_member_uid required in Pen Lock server token)", ErrOwnerMemberUIDRequired, normZone)
+		}
+		if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
+			return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
+		}
+		if willHaveConsole && rt.MeshHTTPClient() != nil {
+			if meUID, meErr := d.fetchOwnerMemberUIDFromMe(opCtx, rt.MeshHTTPClient(), normZone); meErr == nil && meUID != "" && meUID != ownerUID {
+				return nil, fmt.Errorf("hostd: control server /api/me member_uid does not match pinned owner_member_uid")
 			}
-			d.logger.Warn("hostd: could not resolve owner member UID from /api/me on shares-only locked pen", "zone", normZone, "err", uidErr)
-		} else {
-			ownerUID = resolvedUID
-			penCfg.OwnerMemberUID = resolvedUID
 		}
 	}
 	if willHaveConsole {
@@ -1267,15 +1276,46 @@ func (d *Daemon) SetPrimaryPenLocal(ctx context.Context, zone string) (*PenSumma
 	opCtx, cancel := d.operationContext(ctx)
 	defer cancel()
 
+	// HGA-003: Never derive OwnerMemberUID from unverified control GET /api/me.
+	// If an existing pre-HGA-003 shares-only pen.json lacks OwnerMemberUID,
+	// derive it strictly from a locally verified Pen Lock KindServer
+	// DeviceAttestation for NodePublicKey (failing closed on ambiguity or absence).
+	_ = targetRunner.runtime.SyncPenLock(opCtx)
+	selfPub, selfErr := targetRunner.runtime.NodePublicKey()
+	hasSelf := selfErr == nil && selfPub != ([penlock.PubKeySize]byte{})
 	if ownerUID == "" {
-		resolvedUID, uidErr := d.fetchOwnerMemberUIDFromMe(opCtx, targetRunner.runtime.MeshHTTPClient(), normZone)
-		if uidErr != nil {
-			return nil, fmt.Errorf("%w: %s (%v)", ErrOwnerMemberUIDRequired, normZone, uidErr)
+		if !hasSelf {
+			return nil, fmt.Errorf("%w: %s (self node key unavailable for Pen Lock attestation check)", ErrOwnerMemberUIDRequired, normZone)
 		}
-		ownerUID = resolvedUID
-	}
-	if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
-		return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
+		selfDev, verr := verifier.VerifyDevice(selfPub, d.now().Unix())
+		if verr != nil {
+			return nil, fmt.Errorf("%w: %s (locally verified KindServer attestation required: %v)", ErrOwnerMemberUIDRequired, normZone, verr)
+		}
+		if selfDev.Attestation.Kind != penlock.KindServer || penlock.ValidateUUIDv7(selfDev.Attestation.MemberID) != nil {
+			return nil, fmt.Errorf("%w: %s (locally verified self attestation is not a valid KindServer binding)", ErrOwnerMemberUIDRequired, normZone)
+		}
+		ownerUID = selfDev.Attestation.MemberID
+	} else {
+		if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
+			return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
+		}
+		if hasSelf {
+			type memberBoundVerifier interface {
+				VerifyDeviceForMember(nodePub [penlock.PubKeySize]byte, expectedMemberUID string, nowUnix int64) (verify.VerifiedDevice, error)
+			}
+			var (
+				selfDev verify.VerifiedDevice
+				verr    error
+			)
+			if mv, ok := verifier.(memberBoundVerifier); ok {
+				selfDev, verr = mv.VerifyDeviceForMember(selfPub, ownerUID, d.now().Unix())
+			} else {
+				selfDev, verr = verifier.VerifyDevice(selfPub, d.now().Unix())
+			}
+			if verr == nil && selfDev.Attestation.Kind == penlock.KindServer && selfDev.Attestation.MemberID != ownerUID {
+				return nil, fmt.Errorf("hostd: locally verified KindServer attestation member_uid conflicts with pinned OwnerMemberUID")
+			}
+		}
 	}
 
 	prevTargetCfg := clonePenConfig(targetCfg)
@@ -2495,26 +2535,20 @@ func (a *penLockManagerAdapter) VerifyDevice(nodePub [penlock.PubKeySize]byte, n
 	if a == nil || a.mgr == nil {
 		return verify.VerifiedDevice{}, verify.ErrAuthorityNotReady
 	}
-	pin, snap, rev, err := a.mgr.Snapshots()
-	if err != nil {
-		return verify.VerifiedDevice{}, err
+	if nowUnix <= 0 {
+		nowUnix = time.Now().Unix()
 	}
-	nodeHex := hex.EncodeToString(nodePub[:])
-	b64, ok := pin.DeviceAttestations["direct:"+nodeHex]
-	if !ok {
-		b64, ok = pin.DeviceAttestations["member:"+nodeHex]
-	}
-	if !ok {
-		return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
-	}
-	raw, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil {
-		return verify.VerifiedDevice{}, fmt.Errorf("hostd: decode cached device attestation: %w", err)
+	return a.mgr.VerifyDevice(nodePub, nowUnix)
+}
+
+func (a *penLockManagerAdapter) VerifyDeviceForMember(nodePub [penlock.PubKeySize]byte, expectedMemberUID string, nowUnix int64) (verify.VerifiedDevice, error) {
+	if a == nil || a.mgr == nil {
+		return verify.VerifiedDevice{}, verify.ErrAuthorityNotReady
 	}
 	if nowUnix <= 0 {
 		nowUnix = time.Now().Unix()
 	}
-	return verify.VerifyDeviceAttestation(snap, rev, raw, nodePub, nowUnix, pin.OwnerWatermarkUnix)
+	return a.mgr.VerifyDeviceForMember(nodePub, expectedMemberUID, nowUnix)
 }
 
 func (a *penLockManagerAdapter) CoreNodePubKey() [penlock.PubKeySize]byte {

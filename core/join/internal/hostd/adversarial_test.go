@@ -1517,16 +1517,41 @@ func TestAdversarialPoisonedMeOwnerMemberUIDBlockedBySelfAttestation(t *testing.
 		t.Fatal(err)
 	}
 
-	sum, err := d.ConnectPen(context.Background(), ConnectRequest{
+	// HGA-003 Layer 1: Compromised control poisoning /api/me MUST fail closed at
+	// ConnectPen when token pins Alice's OwnerMemberUID (and empty OwnerMemberUID
+	// MUST be rejected upfront).
+	if _, err := d.ConnectPen(context.Background(), ConnectRequest{
 		Zone:        zone,
 		LoginServer: "https://control.example.test",
 		PenLocked:   true,
+	}); !errors.Is(err, ErrOwnerMemberUIDRequired) {
+		t.Fatalf("ConnectPen(unpinned locked pen) = %v, want ErrOwnerMemberUIDRequired", err)
+	}
+	if _, err := d.ConnectPen(context.Background(), ConnectRequest{
+		Zone:           zone,
+		LoginServer:    "https://control.example.test",
+		PenLocked:      true,
+		OwnerMemberUID: fx.aliceUID,
+	}); err == nil || !strings.Contains(err.Error(), "does not match pinned owner_member_uid") {
+		t.Fatalf("ConnectPen(poisoned /api/me vs pinned Alice) = %v, want fail-closed mismatch", err)
+	}
+
+	// HGA-003 Layer 2 (defense-in-depth): Even if an attacker somehow had Bob's
+	// UID persisted on disk in pen.json, live TLS console auth from Mallory's
+	// validly attested personal device MUST fail 403 because this server's signed
+	// KindServer attestation belongs to Alice, not Mallory!
+	rt.api.setMemberUID(fx.bobUID)
+	sum, err := d.ConnectPen(context.Background(), ConnectRequest{
+		Zone:           zone,
+		LoginServer:    "https://control.example.test",
+		PenLocked:      true,
+		OwnerMemberUID: fx.bobUID,
 	})
 	if err != nil {
-		t.Fatalf("ConnectPen: %v", err)
+		t.Fatalf("ConnectPen(defense-in-depth): %v", err)
 	}
 	if sum.OwnerMemberUID != fx.bobUID {
-		t.Fatalf("expected poisoned OwnerMemberUID=%q to be persisted from /api/me, got %q", fx.bobUID, sum.OwnerMemberUID)
+		t.Fatalf("expected OwnerMemberUID=%q, got %q", fx.bobUID, sum.OwnerMemberUID)
 	}
 
 	// Live TLS request from Mallory's validly attested personal device MUST fail 403
@@ -1575,9 +1600,10 @@ func TestAdversarialPoisonedMeOwnerMemberUIDBlockedBySelfAttestation(t *testing.
 	// Remove again after ConnectPen's initial SyncPenLock so the live request
 	// exercises WrapConsoleAuth's OnDemandSync directly.
 	sum2, err := d2.ConnectPen(context.Background(), ConnectRequest{
-		Zone:        syncZone,
-		LoginServer: "https://control.example.test",
-		PenLocked:   true,
+		Zone:           syncZone,
+		LoginServer:    "https://control.example.test",
+		PenLocked:      true,
+		OwnerMemberUID: fxSync.aliceUID,
 	})
 	if err != nil {
 		t.Fatalf("ConnectPen(syncZone): %v", err)

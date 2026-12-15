@@ -187,6 +187,9 @@ func verifyDeviceAttestation(
 		if att.Role != "" {
 			return VerifiedDevice{}, fmt.Errorf("%w: role forbidden on delegated attestation", ErrDelegationMismatch)
 		}
+		if att.RoleEpoch != 1 {
+			return VerifiedDevice{}, fmt.Errorf("%w: delegated attestation role_epoch must be 1", ErrDelegationMismatch)
+		}
 		del, err := verifyMemberDelegation(snap, rev, att.Delegation, now, ownerWatermark, false)
 		if err != nil {
 			return VerifiedDevice{}, err
@@ -431,9 +434,18 @@ func ResolveSite(
 		}
 		switch {
 		case hasDirect && hasDelegated:
-			if bestDelegated.Attestation.SiteSeq > bestDirect.Attestation.SiteSeq {
+			switch {
+			case bestDelegated.Attestation.SiteSeq > bestDirect.Attestation.SiteSeq:
 				winner = bestDelegated
-			} else {
+			case bestDirect.Attestation.SiteSeq > bestDelegated.Attestation.SiteSeq:
+				winner = bestDirect
+			default:
+				// Equal site_seq with owner_override=false: fail closed when targets or
+				// member attribution differ (matching formal/penlock/penlock.qnt:732).
+				if !bytes.Equal(bestDirect.Attestation.NodePubKey, bestDelegated.Attestation.NodePubKey) ||
+					bestDirect.Attestation.MemberID != bestDelegated.Attestation.MemberID {
+					return SiteResolution{}, ErrSiteSeqConflict
+				}
 				winner = bestDirect
 			}
 			hasWinner = true

@@ -243,6 +243,226 @@ func decodeHexExact16(s string) ([16]byte, error) {
 	return out, nil
 }
 
+// DirectDeviceKey returns the PinState.DeviceAttestations map key for a direct
+// Owner-signed DeviceAttestation.
+func DirectDeviceKey(nodeHex string) string {
+	return directKeyPrefix + strings.ToLower(nodeHex)
+}
+
+// DelegatedDeviceKey returns the PinState.DeviceAttestations map key for a
+// member-delegated DeviceAttestation scoped by (member_pubkey, node_pubkey)
+// so distinct members can never overwrite each other's cache slots (HGA-001).
+func DelegatedDeviceKey(memberPubHex, nodeHex string) string {
+	return memberKeyPrefix + strings.ToLower(memberPubHex) + ":" + strings.ToLower(nodeHex)
+}
+
+// ParseDeviceAttestationKey parses a PinState.DeviceAttestations key.
+// Supported forms:
+//   - "direct:<64-hex node_pubkey>"
+//   - "member:<64-hex member_pubkey>:<64-hex node_pubkey>"
+//   - legacy "member:<64-hex node_pubkey>" (from pre-HGA-001 persisted state)
+func ParseDeviceAttestationKey(k string) (isDirect bool, memberPubHex string, nodeHex string, ok bool) {
+	switch {
+	case strings.HasPrefix(k, directKeyPrefix):
+		rest := strings.TrimPrefix(k, directKeyPrefix)
+		if _, err := decodeHexExact32(rest); err != nil {
+			return false, "", "", false
+		}
+		return true, "", rest, true
+	case strings.HasPrefix(k, memberKeyPrefix):
+		rest := strings.TrimPrefix(k, memberKeyPrefix)
+		if mp, nh, hasColon := strings.Cut(rest, ":"); hasColon {
+			if _, err := decodeHexExact32(mp); err != nil {
+				return false, "", "", false
+			}
+			if _, err := decodeHexExact32(nh); err != nil {
+				return false, "", "", false
+			}
+			return false, mp, nh, true
+		}
+		if _, err := decodeHexExact32(rest); err != nil {
+			return false, "", "", false
+		}
+		return false, "", rest, true
+	default:
+		return false, "", "", false
+	}
+}
+
+func deviceVerifyErrorPriority(err error) int {
+	switch {
+	case errors.Is(err, verify.ErrRevLogGap):
+		return 5
+	case errors.Is(err, verify.ErrClockUnsynced):
+		return 4
+	case errors.Is(err, verify.ErrRevoked):
+		return 3
+	case errors.Is(err, verify.ErrExpired):
+		return 2
+	case err != nil:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// ResolveVerifiedDevice resolves and cryptographically verifies the active
+// DeviceAttestation for nodePub from st. Direct Owner-signed attestations
+// ("direct:<node>") always take precedence over member-delegated attestations.
+// If no direct attestation exists and two distinct non-revoked members hold
+// valid delegated attestations for nodePub (or conflicting kinds), this method
+// fails closed with verify.ErrDeviceAttestationConflict (HGA-001).
+func (st *PinState) ResolveVerifiedDevice(
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	nodePub [penlock.PubKeySize]byte,
+	nowUnix int64,
+) (verify.VerifiedDevice, error) {
+	if st == nil || !st.Enabled {
+		return verify.VerifiedDevice{}, verify.ErrAuthorityNotReady
+	}
+	nodeHex := hex.EncodeToString(nodePub[:])
+	if b64, ok := st.DeviceAttestations[directKeyPrefix+nodeHex]; ok {
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return verify.VerifiedDevice{}, fmt.Errorf("penlock/runtime: decode cached device attestation: %w", err)
+		}
+		return verify.VerifyDeviceAttestation(snap, rev, raw, nodePub, nowUnix, st.OwnerWatermarkUnix)
+	}
+
+	var (
+		hasValid bool
+		best     verify.VerifiedDevice
+		bestErr  error
+	)
+	for _, k := range sortedMapKeys(st.DeviceAttestations) {
+		isDirect, _, keyNodeHex, ok := ParseDeviceAttestationKey(k)
+		if !ok || isDirect || keyNodeHex != nodeHex {
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(st.DeviceAttestations[k])
+		if err != nil {
+			if deviceVerifyErrorPriority(err) > deviceVerifyErrorPriority(bestErr) {
+				bestErr = fmt.Errorf("penlock/runtime: decode cached device attestation: %w", err)
+			}
+			continue
+		}
+		vd, err := verify.VerifyDeviceAttestation(snap, rev, raw, nodePub, nowUnix, st.OwnerWatermarkUnix)
+		if err != nil {
+			if deviceVerifyErrorPriority(err) > deviceVerifyErrorPriority(bestErr) {
+				bestErr = err
+			}
+			continue
+		}
+		if !hasValid {
+			best = vd
+			hasValid = true
+			continue
+		}
+		if vd.Attestation.MemberID != best.Attestation.MemberID || vd.Attestation.Kind != best.Attestation.Kind {
+			return verify.VerifiedDevice{}, verify.ErrDeviceAttestationConflict
+		}
+		if vd.Attestation.IssuedAt > best.Attestation.IssuedAt {
+			best = vd
+		}
+	}
+	if hasValid {
+		return best, nil
+	}
+	if bestErr != nil {
+		return verify.VerifiedDevice{}, bestErr
+	}
+	return verify.VerifiedDevice{}, fmt.Errorf("%w: device %s", ErrAttestationNotFound, shortKeyID(nodeHex))
+}
+
+// ResolveVerifiedDeviceForMember resolves and verifies the DeviceAttestation
+// for nodePub bound to expectedMemberUID. A direct Owner-signed attestation
+// always takes precedence (returned verbatim for the caller to verify MemberID).
+// When only delegated attestations exist, entries from other members are ignored
+// so a malicious active member cannot lock out another member's server or site
+// by uploading a competing delegated attestation for nodePub (HGA-001).
+func (st *PinState) ResolveVerifiedDeviceForMember(
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	nodePub [penlock.PubKeySize]byte,
+	expectedMemberUID string,
+	nowUnix int64,
+) (verify.VerifiedDevice, error) {
+	if st == nil || !st.Enabled {
+		return verify.VerifiedDevice{}, verify.ErrAuthorityNotReady
+	}
+	nodeHex := hex.EncodeToString(nodePub[:])
+	if b64, ok := st.DeviceAttestations[directKeyPrefix+nodeHex]; ok {
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return verify.VerifiedDevice{}, fmt.Errorf("penlock/runtime: decode cached device attestation: %w", err)
+		}
+		return verify.VerifyDeviceAttestation(snap, rev, raw, nodePub, nowUnix, st.OwnerWatermarkUnix)
+	}
+
+	var (
+		hasMatch       bool
+		best           verify.VerifiedDevice
+		gapOrClockErr  error
+		memberErr      error
+		nodeRevokedErr error
+	)
+	for _, k := range sortedMapKeys(st.DeviceAttestations) {
+		isDirect, _, keyNodeHex, ok := ParseDeviceAttestationKey(k)
+		if !ok || isDirect || keyNodeHex != nodeHex {
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(st.DeviceAttestations[k])
+		if err != nil {
+			continue
+		}
+		vd, err := verify.VerifyDeviceAttestation(snap, rev, raw, nodePub, nowUnix, st.OwnerWatermarkUnix)
+		if err != nil {
+			if errors.Is(err, verify.ErrRevLogGap) || errors.Is(err, verify.ErrClockUnsynced) {
+				if deviceVerifyErrorPriority(err) > deviceVerifyErrorPriority(gapOrClockErr) {
+					gapOrClockErr = err
+				}
+				continue
+			}
+			if att, derr := penlock.DecodeDeviceAttestation(raw); derr == nil && att.MemberID == expectedMemberUID {
+				if deviceVerifyErrorPriority(err) > deviceVerifyErrorPriority(memberErr) {
+					memberErr = err
+				}
+			} else if errors.Is(err, verify.ErrRevoked) && rev.IsNodePubKeyRevoked(nodePub) {
+				nodeRevokedErr = err
+			}
+			continue
+		}
+		if vd.Attestation.MemberID != expectedMemberUID {
+			continue
+		}
+		if !hasMatch {
+			best = vd
+			hasMatch = true
+			continue
+		}
+		if vd.Attestation.Kind != best.Attestation.Kind {
+			return verify.VerifiedDevice{}, verify.ErrDeviceAttestationConflict
+		}
+		if vd.Attestation.IssuedAt > best.Attestation.IssuedAt {
+			best = vd
+		}
+	}
+	if hasMatch {
+		return best, nil
+	}
+	if gapOrClockErr != nil {
+		return verify.VerifiedDevice{}, gapOrClockErr
+	}
+	if memberErr != nil {
+		return verify.VerifiedDevice{}, memberErr
+	}
+	if nodeRevokedErr != nil {
+		return verify.VerifiedDevice{}, nodeRevokedErr
+	}
+	return verify.VerifiedDevice{}, fmt.Errorf("%w: device %s", ErrAttestationNotFound, shortKeyID(nodeHex))
+}
+
 func validateBase64Blob(b64 string) ([]byte, error) {
 	if b64 == "" {
 		return nil, fmt.Errorf("%w: empty base64 artifact", ErrInvalidPinState)
@@ -292,17 +512,8 @@ func (st *PinState) Validate() error {
 		}
 	}
 	for k, b64 := range st.DeviceAttestations {
-		var hexPart string
-		switch {
-		case strings.HasPrefix(k, directKeyPrefix):
-			hexPart = strings.TrimPrefix(k, directKeyPrefix)
-		case strings.HasPrefix(k, memberKeyPrefix):
-			hexPart = strings.TrimPrefix(k, memberKeyPrefix)
-		default:
-			return fmt.Errorf("%w: device_attestations key %q must start with %q or %q", ErrInvalidPinState, k, directKeyPrefix, memberKeyPrefix)
-		}
-		if _, err := decodeHexExact32(hexPart); err != nil {
-			return fmt.Errorf("%w: device_attestations key %q: %v", ErrInvalidPinState, k, err)
+		if _, _, _, ok := ParseDeviceAttestationKey(k); !ok {
+			return fmt.Errorf("%w: invalid device_attestations key %q", ErrInvalidPinState, k)
 		}
 		if _, err := validateBase64Blob(b64); err != nil {
 			return fmt.Errorf("%w: device_attestations[%q]: %v", ErrInvalidPinState, k, err)
@@ -487,11 +698,21 @@ func (st *PinState) ToAuthoritySnapshot() (verify.AuthoritySnapshot, error) {
 // to retain their already-persisted entries. Newly received entries from the
 // network are NEVER verified via this replay path.
 func (st *PinState) RebuildRevocationState(snap verify.AuthoritySnapshot, nowUnix int64) (verify.RevocationState, error) {
+	rev, _, err := st.RebuildRevocationStateWithOrphans(snap, nowUnix)
+	return rev, err
+}
+
+// RebuildRevocationStateWithOrphans replays st.RevocationEntries into a fresh
+// verify.RevocationState and additionally reports sorted lowercase hex IDs of
+// any active winning-fork authority signers whose persisted entries referenced
+// a key_added_aum pruned by a concurrent TKA fork switch (L-02). Entries signed
+// by keys not active in the current winning TKA state still fail closed.
+func (st *PinState) RebuildRevocationStateWithOrphans(snap verify.AuthoritySnapshot, nowUnix int64) (verify.RevocationState, []string, error) {
 	if err := snap.Validate(); err != nil {
-		return verify.NewRevocationState(), err
+		return verify.NewRevocationState(), nil, err
 	}
 	if st == nil {
-		return verify.NewRevocationState(), nil
+		return verify.NewRevocationState(), nil, nil
 	}
 
 	// Build a historical-retention snapshot strictly from keys introduced on
@@ -519,18 +740,36 @@ func (st *PinState) RebuildRevocationState(snap verify.AuthoritySnapshot, nowUni
 	replaySnap.PermanentlyRemovedKeyIDs = nil
 
 	rev := verify.NewRevocationState()
+	orphanedSet := make(map[string]bool)
 	for i, b64 := range st.RevocationEntries {
 		raw, err := validateBase64Blob(b64)
 		if err != nil {
-			return verify.NewRevocationState(), fmt.Errorf("revocation_entries[%d]: %w", i, err)
+			return verify.NewRevocationState(), nil, fmt.Errorf("revocation_entries[%d]: %w", i, err)
 		}
 		nextRev, _, err := verify.ApplyRevocationEntry(replaySnap, rev, raw, nowUnix)
 		if err != nil {
-			return verify.NewRevocationState(), fmt.Errorf("revocation_entries[%d]: %w", i, err)
+			if errors.Is(err, verify.ErrOffCanonicalChain) || errors.Is(err, verify.ErrKeyAddedAUMMismatch) {
+				// L-02: If a concurrent TKA fork pruned this entry's original
+				// key_added_aum, retain its revocations ONLY if the signer key is
+				// genuinely active & introduced on the winning fork and the raw
+				// Ed25519 signature verifies. Untrusted/removed keys fail closed.
+				forkRev, verdict, forkErr := verify.ApplyPersistedForkOrphanedRevocationEntry(snap, rev, raw, nowUnix)
+				if forkErr == nil {
+					rev = forkRev
+					orphanedSet[hex.EncodeToString(verdict.Entry.SignerKeyID)] = true
+					continue
+				}
+			}
+			return verify.NewRevocationState(), nil, fmt.Errorf("revocation_entries[%d]: %w", i, err)
 		}
 		rev = nextRev
 	}
-	return rev, nil
+	var orphanedSigners []string
+	for kidHex := range orphanedSet {
+		orphanedSigners = append(orphanedSigners, kidHex)
+	}
+	slices.Sort(orphanedSigners)
+	return rev, orphanedSigners, nil
 }
 
 // PinStateStorage abstracts durable persistence of PinState so desktop uses
@@ -605,14 +844,15 @@ func DecodePinStateBytes(data []byte, maxBytes int) (*PinState, error) {
 	return &st, nil
 }
 
-// LoadPinState reads and strictly validates <dir>/penlock.json.
+// LoadPinState reads and strictly validates <dir>/penlock.json without
+// following symlinks or opening non-regular files.
 // Returns os.ErrNotExist when the file does not exist.
 func LoadPinState(dir string) (*PinState, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, fmt.Errorf("%w: empty state directory", ErrInvalidPinState)
 	}
 	path := filepath.Join(dir, PinStateFilename)
-	f, err := os.Open(path)
+	f, err := OpenRegularNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
@@ -724,27 +964,19 @@ func SavePendingPenLockInit(dir string, p *PendingPenLockInit) error {
 	return fsutil.WriteFileAtomic(filepath.Join(dir, PendingPenLockInitFilename), buf, 0o600)
 }
 
-// LoadPendingPenLockInit reads and validates pending_penlock_init.json if present.
-// Returns (nil, nil) if the file does not exist.
+// LoadPendingPenLockInit reads and validates pending_penlock_init.json if present
+// (refusing symlinks and non-regular files). Returns (nil, nil) if absent.
 func LoadPendingPenLockInit(dir string) (*PendingPenLockInit, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, nil
 	}
-	f, err := os.Open(filepath.Join(dir, PendingPenLockInitFilename))
+	data, err := ReadRegularFileNoFollow(filepath.Join(dir, PendingPenLockInitFilename), maxPendingPenLockInitLen)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxPendingPenLockInitLen+1))
 	defer clear(data)
 	if err != nil {
 		return nil, err
-	}
-	if len(data) > maxPendingPenLockInitLen {
-		return nil, fmt.Errorf("penlock/runtime: %s exceeds max size", PendingPenLockInitFilename)
 	}
 	var p PendingPenLockInit
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -761,19 +993,13 @@ func LoadPendingPenLockInit(dir string) (*PendingPenLockInit, error) {
 	return &p, nil
 }
 
-// HasPendingPenLockInit reports whether pending_penlock_init.json exists in dir.
+// HasPendingPenLockInit reports whether a regular pending_penlock_init.json
+// file exists in dir, failing closed on symlinks or non-regular files.
 func HasPendingPenLockInit(dir string) (bool, error) {
 	if strings.TrimSpace(dir) == "" {
 		return false, nil
 	}
-	_, err := os.Stat(filepath.Join(dir, PendingPenLockInitFilename))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
+	return CheckRegularNoFollow(filepath.Join(dir, PendingPenLockInitFilename))
 }
 
 // RemovePendingPenLockInit deletes pending_penlock_init.json once genesis init
@@ -868,42 +1094,13 @@ func LoadPendingPenLockRelink(dir string) (*PendingPenLockRelink, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, nil
 	}
-	path := filepath.Join(dir, PendingPenLockRelinkFilename)
-	lfi, err := os.Lstat(path)
+	data, err := ReadRegularFileNoFollow(filepath.Join(dir, PendingPenLockRelinkFilename), maxPendingPenLockRelinkLen)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	if lfi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("penlock/runtime: refusing symlink %s", PendingPenLockRelinkFilename)
-	}
-	if !lfi.Mode().IsRegular() {
-		return nil, fmt.Errorf("penlock/runtime: refusing non-regular %s", PendingPenLockRelinkFilename)
-	}
-	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	ffi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !ffi.Mode().IsRegular() || !os.SameFile(lfi, ffi) {
-		return nil, fmt.Errorf("penlock/runtime: %s changed during open", PendingPenLockRelinkFilename)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxPendingPenLockRelinkLen+1))
 	defer clear(data)
 	if err != nil {
 		return nil, err
-	}
-	if len(data) > maxPendingPenLockRelinkLen {
-		return nil, fmt.Errorf("penlock/runtime: %s exceeds max size", PendingPenLockRelinkFilename)
 	}
 	var p PendingPenLockRelink
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -926,20 +1123,7 @@ func HasPendingPenLockRelink(dir string) (bool, error) {
 	if strings.TrimSpace(dir) == "" {
 		return false, nil
 	}
-	lfi, err := os.Lstat(filepath.Join(dir, PendingPenLockRelinkFilename))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if lfi.Mode()&os.ModeSymlink != 0 {
-		return false, fmt.Errorf("penlock/runtime: refusing symlink %s", PendingPenLockRelinkFilename)
-	}
-	if !lfi.Mode().IsRegular() {
-		return false, fmt.Errorf("penlock/runtime: refusing non-regular %s", PendingPenLockRelinkFilename)
-	}
-	return true, nil
+	return CheckRegularNoFollow(filepath.Join(dir, PendingPenLockRelinkFilename))
 }
 
 // RemovePendingPenLockRelink deletes pending_penlock_relink.json once Step 4
@@ -985,13 +1169,13 @@ func SaveMemberPrivateKey(dir string, priv ed25519.PrivateKey) error {
 }
 
 // LoadMemberPrivateKey reads and validates the 64-byte Ed25519 private key from
-// <dir>/member_priv.key. Returns os.ErrNotExist if absent.
+// <dir>/member_priv.key without following symlinks. Returns os.ErrNotExist if absent.
 func LoadMemberPrivateKey(dir string) (ed25519.PrivateKey, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, fmt.Errorf("%w: empty state directory", ErrInvalidMemberKey)
 	}
 	path := filepath.Join(dir, MemberPrivKeyFilename)
-	f, err := os.Open(path)
+	f, err := OpenRegularNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
@@ -1110,28 +1294,14 @@ func LoadMemberSigCredential(dir string) (tka.NodeKeySignature, error) {
 		return tka.NodeKeySignature{}, fmt.Errorf("%w: state path is not a directory", ErrInvalidMemberSigCred)
 	}
 	path := filepath.Join(dir, MemberSigCredFilename)
-	lfi, err := os.Lstat(path)
+	f, err := OpenRegularNoFollow(path)
 	if err != nil {
-		return tka.NodeKeySignature{}, err
-	}
-	if lfi.Mode()&os.ModeSymlink != 0 {
-		return tka.NodeKeySignature{}, fmt.Errorf("%w: refusing symlink %s", ErrInvalidMemberSigCred, MemberSigCredFilename)
-	}
-	if !lfi.Mode().IsRegular() {
-		return tka.NodeKeySignature{}, fmt.Errorf("%w: refusing non-regular %s", ErrInvalidMemberSigCred, MemberSigCredFilename)
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return tka.NodeKeySignature{}, err
+		if errors.Is(err, os.ErrNotExist) {
+			return tka.NodeKeySignature{}, err
+		}
+		return tka.NodeKeySignature{}, fmt.Errorf("%w: %v", ErrInvalidMemberSigCred, err)
 	}
 	defer f.Close()
-	ffi, err := f.Stat()
-	if err != nil {
-		return tka.NodeKeySignature{}, err
-	}
-	if !ffi.Mode().IsRegular() || !os.SameFile(lfi, ffi) {
-		return tka.NodeKeySignature{}, fmt.Errorf("%w: %s changed during open", ErrInvalidMemberSigCred, MemberSigCredFilename)
-	}
 	data, err := io.ReadAll(io.LimitReader(f, maxMemberSigCredBytes+1))
 	if err != nil {
 		return tka.NodeKeySignature{}, err
@@ -1156,8 +1326,8 @@ func DeleteMemberSigCredential(dir string) error {
 }
 
 // WipePenLockState removes penlock.json, member_priv.key, member_sigcred.bin,
-// pending_penlock_relink.json, and TKA chonk state (<dir>/node/tka-profiles and
-// <dir>/tka-profiles) during explicit re-enroll or leave.
+// pending_penlock_init.json, pending_penlock_relink.json, and TKA chonk state
+// (<dir>/node/tka-profiles and <dir>/tka-profiles) during explicit re-enroll or leave.
 func WipePenLockState(dir string) error {
 	if strings.TrimSpace(dir) == "" {
 		return fmt.Errorf("%w: empty state directory", ErrInvalidPinState)
@@ -1176,6 +1346,7 @@ func WipePenLockState(dir string) error {
 	removeFile(filepath.Join(dir, PinStateFilename))
 	removeFile(filepath.Join(dir, MemberPrivKeyFilename))
 	removeFile(filepath.Join(dir, MemberSigCredFilename))
+	removeFile(filepath.Join(dir, PendingPenLockInitFilename))
 	removeFile(filepath.Join(dir, PendingPenLockRelinkFilename))
 	removeDir(filepath.Join(dir, "node", "tka-profiles"))
 	removeDir(filepath.Join(dir, "tka-profiles"))

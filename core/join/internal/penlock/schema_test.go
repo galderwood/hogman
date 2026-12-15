@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 
@@ -668,5 +669,58 @@ func TestSchemaValidationConstraints(t *testing.T) {
 	badDelegatedSite.OwnerOverride = true
 	if _, err := SignSiteAttestation(memberPriv, badDelegatedSite); !errors.Is(err, ErrInvalidSchema) {
 		t.Fatalf("delegated SiteAttestation with owner_override=true must fail, got %v", err)
+	}
+}
+
+func TestDelegatedDeviceAttestationRequiresRoleEpochOne_HGA001(t *testing.T) {
+	ownerPub, ownerPriv := mustEd25519(t)
+	memberPub, memberPriv := mustEd25519(t)
+	del := sampleMemberDelegation(t, ownerPub, memberPub)
+	rawDel, err := SignMemberDelegation(ownerPriv, del)
+	if err != nil {
+		t.Fatalf("SignMemberDelegation: %v", err)
+	}
+
+	for _, badEpoch := range []uint64{0, 2, 42, math.MaxUint64} {
+		att := sampleDirectDeviceAttestation(t, memberPub)
+		att.MemberID = del.MemberID
+		att.Handle = del.Handle
+		att.Role = ""
+		att.RoleEpoch = badEpoch
+		att.Delegation = rawDel
+		if _, err := SignDeviceAttestation(memberPriv, att); !errors.Is(err, ErrInvalidSchema) {
+			t.Fatalf("SignDeviceAttestation(delegated, role_epoch=%d) = %v, want ErrInvalidSchema", badEpoch, err)
+		}
+
+		// Craft raw canonical CBOR with non-1 RoleEpoch and valid Ed25519 sig
+		// to verify DecodeDeviceAttestation also rejects it fail-closed.
+		att.Sig = nil
+		sig, err := signUnsigned(memberPriv, DomainDeviceAttestation, att)
+		if err != nil {
+			t.Fatalf("signUnsigned: %v", err)
+		}
+		att.Sig = sig
+		forged, err := cborEncMode.Marshal(att)
+		if err != nil {
+			t.Fatalf("cborEncMode.Marshal(signed): %v", err)
+		}
+		if _, err := DecodeDeviceAttestation(forged); !errors.Is(err, ErrInvalidSchema) {
+			t.Fatalf("DecodeDeviceAttestation(delegated, role_epoch=%d) = %v, want ErrInvalidSchema", badEpoch, err)
+		}
+	}
+
+	// RoleEpoch == 1 succeeds.
+	good := sampleDirectDeviceAttestation(t, memberPub)
+	good.MemberID = del.MemberID
+	good.Handle = del.Handle
+	good.Role = ""
+	good.RoleEpoch = 1
+	good.Delegation = rawDel
+	rawGood, err := SignDeviceAttestation(memberPriv, good)
+	if err != nil {
+		t.Fatalf("SignDeviceAttestation(delegated, role_epoch=1): %v", err)
+	}
+	if _, err := DecodeDeviceAttestation(rawGood); err != nil {
+		t.Fatalf("DecodeDeviceAttestation(delegated, role_epoch=1): %v", err)
 	}
 }

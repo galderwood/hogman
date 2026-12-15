@@ -35,9 +35,10 @@ var (
 	ErrSiteUnshared           = errors.New("penlock/verify: site is unshared (tombstone)")
 	ErrSiteSeqRollback        = errors.New("penlock/verify: site_seq is below minimum observed sequence")
 	ErrSiteSeqConflict        = errors.New("penlock/verify: conflicting SiteAttestations at highest site_seq")
-	ErrServerDeviceMismatch   = errors.New("penlock/verify: hosting server DeviceAttestation mismatch")
-	ErrServerCallerForbidden  = errors.New("penlock/verify: server device cannot initiate share requests")
-	ErrOwnerOverrideForbidden = errors.New("penlock/verify: owner_override forbidden on delegated SiteAttestation")
+	ErrServerDeviceMismatch      = errors.New("penlock/verify: hosting server DeviceAttestation mismatch")
+	ErrServerCallerForbidden     = errors.New("penlock/verify: server device cannot initiate share requests")
+	ErrOwnerOverrideForbidden    = errors.New("penlock/verify: owner_override forbidden on delegated SiteAttestation")
+	ErrDeviceAttestationConflict = errors.New("penlock/verify: conflicting delegated DeviceAttestations for node_pubkey")
 )
 
 // ChainEntry represents one AUM node in the parent-linked canonical chain.

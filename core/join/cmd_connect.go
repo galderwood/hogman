@@ -113,9 +113,10 @@ func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnec
 	}
 
 	var (
-		pendingPin *share.PendingSharePin
-		penLocked  bool
-		parseRaw   = cleaned
+		pendingPin     *share.PendingSharePin
+		penLocked      bool
+		pinnedOwnerUID string
+		parseRaw       = cleaned
 	)
 
 	kind, tok, classErr := penlock.ClassifyJoinInput(cleaned)
@@ -124,7 +125,7 @@ func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnec
 	}
 	switch kind {
 	case penlock.JoinInputPenLockSeed:
-		return hostd.ConnectRequest{}, errorf("That is a member invite code carrying a personal member seed (headless servers must never receive member_seed). Run: %s join <code>", cliBinaryName())
+		return hostd.ConnectRequest{}, errorf("That is a member invite code carrying a personal member seed (headless servers must never receive member_seed). Run '%s join' with no arguments and paste it at the hidden prompt.", cliBinaryName())
 	case penlock.JoinInputDisallowedURL:
 		return hostd.ConnectRequest{}, wrapDesktopPenLockInputErr(classErr)
 	case penlock.JoinInputInvalidPenLock:
@@ -133,7 +134,11 @@ func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnec
 		if tok == nil || tok.GenesisAUMHash == ([penlock.HashSize]byte{}) {
 			return hostd.ConnectRequest{}, errorf("invalid Pen Lock setup token: missing genesis pin")
 		}
+		if !tok.HasOwnerMemberUID() {
+			return hostd.ConnectRequest{}, errorf("invalid Pen Lock server setup token: missing pinned owner_member_uid (generate a fresh code with '%s servers connect-code')", cliBinaryName())
+		}
 		penLocked = true
+		pinnedOwnerUID = tok.OwnerMemberUID
 		pendingPin = &share.PendingSharePin{
 			GenesisAUMHash: hex.EncodeToString(tok.GenesisAUMHash[:]),
 		}
@@ -167,7 +172,7 @@ func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnec
 	}
 
 	authKey := l.DeviceKey
-	ownerMemberUID := ""
+	ownerMemberUID := pinnedOwnerUID
 	if authKey == "" {
 		en, rerr := redeemConnectServerCode(ctx, client, l.Host, l.InviteToken)
 		if rerr != nil {
@@ -188,7 +193,14 @@ func parseConnectTokenWithDeps(ctx context.Context, raw string, deps parseConnec
 			if verr := penlock.ValidateUUIDv7(uid); verr != nil {
 				return hostd.ConnectRequest{}, errorf("refusing: control server returned invalid member_uid: %v", verr)
 			}
-			ownerMemberUID = uid
+			// HGA-003: Fail closed if control substitutes a different member_uid
+			// than the one cryptographically pinned in the offline server token.
+			if pinnedOwnerUID != "" && uid != pinnedOwnerUID {
+				return hostd.ConnectRequest{}, errorf("refusing: control server member_uid does not match setup token pinned owner_member_uid")
+			}
+			if ownerMemberUID == "" {
+				ownerMemberUID = uid
+			}
 		}
 	}
 

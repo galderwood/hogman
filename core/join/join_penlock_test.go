@@ -250,8 +250,8 @@ func TestCLIJoinPenLockArgvGuardAndHiddenPrompt(t *testing.T) {
 		})
 	}
 
-	// Verify --server rejects member_seed and guides user to `hogman join <code>` without echoing the secret.
-	t.Run("server mode rejects member_seed with hogman join guidance", func(t *testing.T) {
+	// Verify --server rejects member_seed and guides user to hidden prompt without echoing the secret (HGA-019).
+	t.Run("server mode rejects member_seed with hidden-prompt guidance", func(t *testing.T) {
 		t.Parallel()
 		var out, errOut bytes.Buffer
 		rc := runCLI([]string{"join", "--server", seedToken}, cliHandlers{
@@ -263,22 +263,39 @@ func TestCLIJoinPenLockArgvGuardAndHiddenPrompt(t *testing.T) {
 		if rc != 2 {
 			t.Fatalf("rc=%d, want 2", rc)
 		}
-		if !strings.Contains(errOut.String(), "Run: hogman join <code>") {
-			t.Fatalf("expected 'Run: hogman join <code>' guidance, got %q", errOut.String())
+		if !strings.Contains(errOut.String(), "hogman join") || strings.Contains(errOut.String(), "hogman join <code>") {
+			t.Fatalf("expected hidden-prompt 'hogman join' guidance without argv <code>, got %q", errOut.String())
 		}
 		if strings.Contains(errOut.String(), seedToken) || strings.Contains(errOut.String(), seedPayload) {
 			t.Fatalf("leaked member_seed in error: %q", errOut.String())
 		}
 	})
 
-	// 2. Both join modes accept positional code arguments uniformly.
+	// HGA-019: Seed-bearing Pen Lock invite tokens MUST be rejected in CLI argv with exit code 2 and zero echo.
+	t.Run("personal seed token positional rejected fail-closed (HGA-019)", func(t *testing.T) {
+		t.Parallel()
+		var out, errOut bytes.Buffer
+		rc := runCLI([]string{"join", seedToken}, cliHandlers{
+			out:    &out,
+			errOut: &errOut,
+			join:   func(string, options) error { t.Fatal("join must not run with seed-bearing argv"); return nil },
+		})
+		if rc != 2 {
+			t.Fatalf("argv=[join <seed>] -> rc=%d, want 2 (err=%q)", rc, errOut.String())
+		}
+		combined := out.String() + errOut.String()
+		if strings.Contains(combined, seedToken) || strings.Contains(combined, seedPayload) {
+			t.Fatalf("seed-bearing argv rejection leaked secret in output: %q", combined)
+		}
+	})
+
+	// 2. Seed-less tokens remain accepted as positional code arguments.
 	for _, tc := range []struct {
 		name      string
 		argv      []string
 		wantRaw   string
 		expectSrv bool
 	}{
-		{"personal seed token positional", []string{"join", seedToken}, seedToken, false},
 		{"personal group token with handle", []string{"join", "--handle", "alice", groupToken}, groupToken, false},
 		{"server group token positional", []string{"join", "--server", groupToken}, groupToken, true},
 	} {

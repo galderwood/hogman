@@ -279,3 +279,55 @@ func TestTKABridgeRoundTripAndRealAuthority(t *testing.T) {
 		t.Fatal("SignRotationNKS must reject mismatched memberPriv")
 	}
 }
+
+func TestJoinTokenOwnerMemberUIDPinning_HGA003(t *testing.T) {
+	var genesis [HashSize]byte
+	copy(genesis[:], testBytes(HashSize, 0x33))
+	ownerUID := mustUUIDv7(t)
+
+	// 1. 48-byte owner-pinned server connect token round-trips cleanly.
+	tokStr, err := FormatJoinToken(JoinToken{
+		Pen:            "demo.gate.example.com",
+		Code:           "a1b2-c3d4-e5f6",
+		GenesisAUMHash: genesis,
+		OwnerMemberUID: ownerUID,
+	})
+	if err != nil {
+		t.Fatalf("FormatJoinToken(owner-pinned): %v", err)
+	}
+	parsed, err := ParseJoinToken(tokStr)
+	if err != nil {
+		t.Fatalf("ParseJoinToken(owner-pinned): %v", err)
+	}
+	if parsed.HasSeed() || !parsed.HasOwnerMemberUID() {
+		t.Fatalf("expected HasSeed=false HasOwnerMemberUID=true, got %+v", parsed)
+	}
+	if parsed.GenesisAUMHash != genesis || parsed.OwnerMemberUID != ownerUID {
+		t.Fatalf("round-trip mismatch: got %+v, want genesis=%x owner=%s", parsed, genesis, ownerUID)
+	}
+	kind, classified, err := ClassifyJoinInput(tokStr)
+	if err != nil || kind != JoinInputPenLockGroup || classified == nil || classified.OwnerMemberUID != ownerUID {
+		t.Fatalf("ClassifyJoinInput(owner-pinned) = (%v, %+v, %v)", kind, classified, err)
+	}
+
+	// 2. MemberSeed and OwnerMemberUID are strictly mutually exclusive.
+	if _, err := FormatJoinToken(JoinToken{
+		Pen:            "demo",
+		Code:           "a1b2-c3d4-e5f6",
+		GenesisAUMHash: genesis,
+		MemberSeed:     testBytes(ed25519.SeedSize, 0x11),
+		OwnerMemberUID: ownerUID,
+	}); !errors.Is(err, ErrInvalidJoinToken) {
+		t.Fatalf("FormatJoinToken(seed+owner) = %v, want ErrInvalidJoinToken", err)
+	}
+
+	// 3. Reject non-UUIDv7 16-byte suffix in 48-byte token (e.g. UUIDv4).
+	var raw48 [HashSize + MemberUIDSize]byte
+	copy(raw48[:HashSize], genesis[:])
+	raw48[HashSize+6] = 0x40 // version 4 instead of 7
+	raw48[HashSize+8] = 0x80 // RFC 4122 variant
+	badV4Token := "demo/a1b2-c3d4-e5f6." + base64.RawURLEncoding.EncodeToString(raw48[:])
+	if _, err := ParseJoinToken(badV4Token); !errors.Is(err, ErrInvalidJoinToken) {
+		t.Fatalf("ParseJoinToken(48B UUIDv4 suffix) = %v, want ErrInvalidJoinToken", err)
+	}
+}

@@ -4320,14 +4320,41 @@ func TestPenLockConnectCodeRPC(t *testing.T) {
 	const zone = "bobo.pens.example.com"
 	nowTime := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
 
-	t.Run("mints genesis-pinned seed-less token from local PinState ignoring control genesis spoof", func(t *testing.T) {
+	t.Run("mints genesis+owner-pinned seed-less token from local PinState ignoring control genesis spoof", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		mgr, err := penlockrt.NewManager(dir, func() time.Time { return nowTime })
 		if err != nil {
 			t.Fatal(err)
 		}
-		pin, _ := makeLockedPinState(t, zone, nowTime.Unix())
+		pin, ownerPriv := makeLockedPinState(t, zone, nowTime.Unix())
+		const ownerUID = "01950000-0000-7000-8000-000000000011"
+		selfNP := key.NewNode().Public()
+		selfRaw := penlock.NodePublicBytes(selfNP)
+		sidBytes, _ := hex.DecodeString(pin.TKAStateID)
+		genBytes, _ := hex.DecodeString(pin.HeadAUMHash)
+		ownerPub := ownerPriv.Public().(ed25519.PublicKey)
+		attRaw, err := penlock.SignDeviceAttestation(ownerPriv, penlock.DeviceAttestation{
+			Version:     1,
+			PenZone:     zone,
+			TKAStateID:  sidBytes,
+			NodePubKey:  selfRaw[:],
+			MemberID:    ownerUID,
+			Handle:      "alice",
+			Role:        penlock.RoleOwner,
+			RoleEpoch:   1,
+			Kind:        penlock.KindPersonal,
+			TKAHead:     genBytes,
+			IssuedAt:    nowTime.Unix() - 60,
+			ExpiresAt:   nowTime.Unix() + 3600,
+			SignerKeyID: ownerPub,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin.DeviceAttestations = map[string]string{
+			penlockrt.DirectDeviceKey(hex.EncodeToString(selfRaw[:])): base64.StdEncoding.EncodeToString(attRaw),
+		}
 		if err := mgr.SetPinState(pin); err != nil {
 			t.Fatal(err)
 		}
@@ -4336,6 +4363,9 @@ func TestPenLockConnectCodeRPC(t *testing.T) {
 		a.Dir = dir
 		a.PenLockMgr = mgr
 		a.Now = func() time.Time { return nowTime }
+		statusFn := func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+		}
 
 		var gotKind string
 		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -4349,7 +4379,8 @@ func TestPenLockConnectCodeRPC(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			gotKind = body.Kind
 			// Even if a compromised control server injects a spoofed genesis_aum_hash,
-			// executePenLockConnectCode MUST pin strictly to local pin.GenesisAUMHash.
+			// executePenLockConnectCode MUST pin strictly to local pin.GenesisAUMHash
+			// and locally verified OwnerMemberUID (HGA-003).
 			return jsonResp(http.StatusCreated, `{
 				"id": 9,
 				"code": "k7m4-p9x2-q3w8",
@@ -4358,9 +4389,9 @@ func TestPenLockConnectCodeRPC(t *testing.T) {
 			}`), nil
 		})}
 
-		resp, status, err := a.executePenLockConnectCode(context.Background(), hc)
+		resp, status, err := a.executePenLockConnectCodeWithDeps(context.Background(), statusFn, hc)
 		if err != nil || status != http.StatusCreated || resp == nil {
-			t.Fatalf("executePenLockConnectCode: status=%d resp=%+v err=%v", status, resp, err)
+			t.Fatalf("executePenLockConnectCodeWithDeps: status=%d resp=%+v err=%v", status, resp, err)
 		}
 		if gotKind != penlock.KindServer {
 			t.Fatalf("POST /api/devices kind = %q, want %q", gotKind, penlock.KindServer)
@@ -4378,6 +4409,36 @@ func TestPenLockConnectCodeRPC(t *testing.T) {
 		}
 		if hex.EncodeToString(tok.GenesisAUMHash[:]) != pin.GenesisAUMHash {
 			t.Fatalf("token genesis = %x, want local pin %s", tok.GenesisAUMHash, pin.GenesisAUMHash)
+		}
+		if !tok.HasOwnerMemberUID() || tok.OwnerMemberUID != ownerUID {
+			t.Fatalf("token OwnerMemberUID = %q, want %q", tok.OwnerMemberUID, ownerUID)
+		}
+	})
+
+	t.Run("fails closed when caller lacks locally verified personal attestation or member delegation (HGA-003)", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		mgr, err := penlockrt.NewManager(dir, func() time.Time { return nowTime })
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin, _ := makeLockedPinState(t, zone, nowTime.Unix())
+		if err := mgr.SetPinState(pin); err != nil {
+			t.Fatal(err)
+		}
+		a := New(&state.AgentConfig{Zone: zone}, nil)
+		a.Dir = dir
+		a.PenLockMgr = mgr
+		a.Now = func() time.Time { return nowTime }
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state" {
+				return jsonResp(http.StatusOK, `{}`), nil
+			}
+			t.Fatalf("must not mint server setup code without verified local identity: %s %s", r.Method, r.URL.Path)
+			return jsonResp(http.StatusInternalServerError, `{}`), nil
+		})}
+		if _, status, err := a.executePenLockConnectCodeWithDeps(context.Background(), nil, hc); err == nil || status != http.StatusConflict {
+			t.Fatalf("unattested executePenLockConnectCodeWithDeps = (status=%d, err=%v), want 409", status, err)
 		}
 	})
 

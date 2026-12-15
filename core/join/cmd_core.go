@@ -73,7 +73,7 @@ func newJoinCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 						return usageErrorf("%v", classErr)
 					}
 					if kind == penlock.JoinInputPenLockSeed {
-						return usageErrorf("That is a member invite code. Run: %s join <code>", bin)
+						return usageErrorf("That is a member invite code carrying a personal member seed. Run '%s join' with no arguments and paste it at the hidden prompt.", bin)
 					}
 					o.connectCode = args[0]
 				}
@@ -85,6 +85,11 @@ func newJoinCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 			}
 
 			if len(args) == 1 {
+				// HGA-019: Reject seed-bearing Pen Lock invite tokens passed via CLI
+				// argv so secret member_seed bytes never land in ps output or shell history.
+				if err := RejectSeedBearingArgv(args[0]); err != nil {
+					return err
+				}
 				kind, tok, classErr := penlock.ClassifyJoinInput(link.TrimMatchingQuotes(args[0]))
 				if tok != nil {
 					tok.Zeroize()

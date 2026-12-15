@@ -608,7 +608,13 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 		}
 	}
 
+	type memberBoundDeviceVerifier interface {
+		VerifyDeviceForMember(nodePub [penlock.PubKeySize]byte, expectedMemberUID string, nowUnix int64) (verify.VerifiedDevice, error)
+	}
 	verifySelfDevice := func(nowUnix int64) (verify.VerifiedDevice, error) {
+		if mv, ok := cfg.Verifier.(memberBoundDeviceVerifier); ok {
+			return mv.VerifyDeviceForMember(cfg.SelfNodePubKey, cfg.OwnerMemberUID, nowUnix)
+		}
 		if dv, ok := cfg.Verifier.(deviceAttestationVerifier); ok {
 			return dv.VerifyDevice(cfg.SelfNodePubKey, nowUnix)
 		}
@@ -740,6 +746,17 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 				len(selfDev.Attestation.NodePubKey) != penlock.PubKeySize ||
 				!bytes.Equal(selfDev.Attestation.NodePubKey, cfg.SelfNodePubKey[:]) ||
 				selfDev.Attestation.MemberID != cfg.OwnerMemberUID {
+				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+			// HGA-003: When the console is bound to a Pen Owner (direct RoleOwner
+			// caller), require a direct Owner-signed KindServer self-attestation
+			// so no delegated member attestation can ever satisfy step 10b.
+			callerRole := vd.EffectiveRole
+			if callerRole == "" {
+				callerRole = vd.Attestation.Role
+			}
+			if callerRole == penlock.RoleOwner && (selfDev.IsDelegated || len(selfDev.Attestation.Delegation) > 0) {
 				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
 				return
 			}

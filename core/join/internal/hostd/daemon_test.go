@@ -780,12 +780,19 @@ func TestDaemonMultiPenConnectSharesAndConsoleProtection(t *testing.T) {
 		t.Fatalf("expected :41645 revlog gossip started once on locked pen, got %d", rtAlpha.revLogStarted.Load())
 	}
 
-	// Verify exact multiplexed POST /api/names contract for console claim.
+	// Verify exact multiplexed POST /api/names contract for console claim
+	// (preceded by HGA-003 GET /api/me cross-check against pinned OwnerMemberUID).
 	alphaCalls := rtAlpha.api.snapshotCalls()
-	if len(alphaCalls) != 1 || alphaCalls[0].Method != http.MethodPost || alphaCalls[0].Path != "/api/names" {
+	var nameCalls []recordedAPICall
+	for _, c := range alphaCalls {
+		if c.Method == http.MethodPost && c.Path == "/api/names" {
+			nameCalls = append(nameCalls, c)
+		}
+	}
+	if len(nameCalls) != 1 {
 		t.Fatalf("unexpected alpha API calls: %+v", alphaCalls)
 	}
-	body := alphaCalls[0].Body
+	body := nameCalls[0].Body
 	if body["private"] != true || body["new"] != true || body["unlisted"] != true || body["pen_only"] != true || body["note"] != "Home server" {
 		t.Fatalf("console POST /api/names payload = %#v, want private/new/unlisted/pen_only=true note='Home server'", body)
 	}
@@ -875,7 +882,16 @@ func TestDaemonMultiPenConnectSharesAndConsoleProtection(t *testing.T) {
 
 	// Verify POST /api/names payloads for named vs private shares.
 	alphaCalls = rtAlpha.api.snapshotCalls()
-	namedCall := alphaCalls[1].Body
+	nameCalls = nameCalls[:0]
+	for _, c := range alphaCalls {
+		if c.Method == http.MethodPost && c.Path == "/api/names" {
+			nameCalls = append(nameCalls, c)
+		}
+	}
+	if len(nameCalls) < 3 {
+		t.Fatalf("expected at least 3 POST /api/names calls, got %+v", nameCalls)
+	}
+	namedCall := nameCalls[1].Body
 	if namedCall["name"] != "app1" || namedCall["note"] != "App One" {
 		t.Fatalf("named share payload = %#v", namedCall)
 	}
@@ -885,7 +901,7 @@ func TestDaemonMultiPenConnectSharesAndConsoleProtection(t *testing.T) {
 	if _, hasPenOnly := namedCall["pen_only"]; hasPenOnly {
 		t.Fatalf("named share must not set pen_only: %#v", namedCall)
 	}
-	privCall := alphaCalls[2].Body
+	privCall := nameCalls[2].Body
 	if privCall["private"] != true || privCall["new"] != true || privCall["note"] != "Private App" {
 		t.Fatalf("private share payload = %#v, want private=true new=true note='Private App'", privCall)
 	}
@@ -1808,7 +1824,7 @@ func TestDaemonRedTeamL2StaleLeftoverDirAndL4URLValidation(t *testing.T) {
 func TestDaemonOwnerMemberUIDFromMeAndRollback(t *testing.T) {
 	t.Parallel()
 
-	t.Run("ConnectPen resolves OwnerMemberUID from GET /api/me for primary and locked secondary -> SetPrimaryPenLocal", func(t *testing.T) {
+	t.Run("ConnectPen requires pinned OwnerMemberUID and SetPrimaryPenLocal derives legacy UID only from verified Pen Lock self-attestation (HGA-003)", func(t *testing.T) {
 		t.Parallel()
 		const (
 			alphaZone = "me-alpha.pens.example.test"
@@ -1822,16 +1838,30 @@ func TestDaemonOwnerMemberUIDFromMeAndRollback(t *testing.T) {
 		rtAlpha := newFakePenRuntime(t, alphaZone, fxAlpha, true)
 		rtBeta := newFakePenRuntime(t, betaZone, fxBeta, true)
 		rtGamma := newFakePenRuntime(t, gammaZone, fxGamma, true)
-		// Gamma's /api/me fails initially during shares-only connect, then recovers
-		// before SetPrimaryPenLocal to verify live fallback in SetPrimaryPenLocal.
-		rtGamma.api.setFailMe(errors.New("temporary me error"))
+		// Poison /api/me on gamma with Bob's UID to verify SetPrimaryPenLocal ignores
+		// untrusted /api/me and derives OwnerMemberUID strictly from Pen Lock self-attestation!
+		rtGamma.api.setMemberUID(fxGamma.bobUID)
+
+		base := state.HostsBaseIn(t.TempDir())
+		// Pre-seed a legacy pre-HGA-003 shares-only gamma pen.json with empty OwnerMemberUID
+		// (simulating an already-enrolled live server on disk).
+		if err := SavePenConfig(base, &PenConfig{
+			Version:     PenConfigVersion,
+			Zone:        gammaZone,
+			LoginServer: "https://control.example.test",
+			PenLocked:   true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := SaveHostConfig(base, &HostConfig{Version: HostConfigVersion}); err != nil {
+			t.Fatal(err)
+		}
 
 		runtimes := map[string]*fakePenRuntime{
 			alphaZone: rtAlpha,
 			betaZone:  rtBeta,
 			gammaZone: rtGamma,
 		}
-		base := state.HostsBaseIn(t.TempDir())
 		d, err := NewDaemon(DaemonConfig{
 			HostsBase: base,
 			ConsoleHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1852,31 +1882,42 @@ func TestDaemonOwnerMemberUIDFromMeAndRollback(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// 1. Primary pen with empty OwnerMemberUID resolves from GET /api/me!
-		sumAlpha, err := d.ConnectPen(context.Background(), ConnectRequest{
+		// 1. Locked pen with empty OwnerMemberUID MUST fail closed (never trust unpinned /api/me).
+		if _, err := d.ConnectPen(context.Background(), ConnectRequest{
 			Zone:        alphaZone,
 			LoginServer: "https://control.example.test",
 			PenLocked:   true,
+		}); !errors.Is(err, ErrOwnerMemberUIDRequired) {
+			t.Fatalf("ConnectPen(alpha, empty OwnerMemberUID) = %v, want ErrOwnerMemberUIDRequired", err)
+		}
+
+		// 2. Locked pen with pinned OwnerMemberUID succeeds and serves console.
+		sumAlpha, err := d.ConnectPen(context.Background(), ConnectRequest{
+			Zone:           alphaZone,
+			LoginServer:    "https://control.example.test",
+			PenLocked:      true,
+			OwnerMemberUID: fxAlpha.aliceUID,
 		})
 		if err != nil {
-			t.Fatalf("ConnectPen(alpha, empty OwnerMemberUID): %v", err)
+			t.Fatalf("ConnectPen(alpha, pinned OwnerMemberUID): %v", err)
 		}
 		if !sumAlpha.Primary || !sumAlpha.ConsoleEnabled || sumAlpha.OwnerMemberUID != fxAlpha.aliceUID {
 			t.Fatalf("unexpected alpha summary: %+v, want OwnerMemberUID=%q", sumAlpha, fxAlpha.aliceUID)
 		}
 		resp, body, err := doTLSGet(t, ca, rtAlpha.addr(), sumAlpha.ConsoleFQDN, sumAlpha.ConsoleFQDN, "/api/overview", nil)
 		if err != nil || resp.StatusCode != http.StatusOK || body != "console:"+fxAlpha.aliceUID {
-			t.Fatalf("primary console after /api/me resolution: (%v, %q, %v)", resp, body, err)
+			t.Fatalf("primary console with pinned OwnerMemberUID: (%v, %q, %v)", resp, body, err)
 		}
 
-		// 2. Locked secondary pen with empty OwnerMemberUID persists resolved UID for SetPrimaryPenLocal.
+		// 3. Locked secondary pen with pinned OwnerMemberUID promotes cleanly via SetPrimaryPenLocal.
 		sumBeta, err := d.ConnectPen(context.Background(), ConnectRequest{
-			Zone:        betaZone,
-			LoginServer: "https://control.example.test",
-			PenLocked:   true,
+			Zone:           betaZone,
+			LoginServer:    "https://control.example.test",
+			PenLocked:      true,
+			OwnerMemberUID: fxBeta.aliceUID,
 		})
 		if err != nil {
-			t.Fatalf("ConnectPen(beta, empty OwnerMemberUID): %v", err)
+			t.Fatalf("ConnectPen(beta, pinned OwnerMemberUID): %v", err)
 		}
 		if sumBeta.Primary || sumBeta.ConsoleEnabled || sumBeta.OwnerMemberUID != fxBeta.aliceUID {
 			t.Fatalf("unexpected beta summary: %+v, want OwnerMemberUID=%q", sumBeta, fxBeta.aliceUID)
@@ -1889,89 +1930,68 @@ func TestDaemonOwnerMemberUIDFromMeAndRollback(t *testing.T) {
 			t.Fatalf("unexpected promoted beta summary: %+v", promotedBeta)
 		}
 
-		// 3. Locked secondary pen whose /api/me failed during connect succeeds shares-only,
-		// then SetPrimaryPenLocal resolves OwnerMemberUID live once /api/me recovers.
-		sumGamma, err := d.ConnectPen(context.Background(), ConnectRequest{
-			Zone:        gammaZone,
-			LoginServer: "https://control.example.test",
-			PenLocked:   true,
-		})
-		if err != nil {
-			t.Fatalf("ConnectPen(gamma, failing /api/me on shares-only): %v", err)
-		}
-		if sumGamma.OwnerMemberUID != "" {
-			t.Fatalf("expected empty OwnerMemberUID when /api/me failed on shares-only, got %q", sumGamma.OwnerMemberUID)
-		}
+		// 4. Legacy pre-HGA-003 shares-only gamma with empty OwnerMemberUID:
+		//    - Fails closed if self server DeviceAttestation is absent (ignores poisoned /api/me).
+		//    - Once self server DeviceAttestation is verified for Alice, derives Alice (NOT Bob from /api/me!).
+		savedGammaSrv := fxGamma.byNode[fxGamma.aliceServerPub]
+		delete(fxGamma.byNode, fxGamma.aliceServerPub)
 		if _, err := d.SetPrimaryPenLocal(context.Background(), gammaZone); !errors.Is(err, ErrOwnerMemberUIDRequired) {
-			t.Fatalf("SetPrimaryPenLocal(gamma) while /api/me still failing = %v, want ErrOwnerMemberUIDRequired", err)
+			t.Fatalf("SetPrimaryPenLocal(gamma, unattested self) = %v, want ErrOwnerMemberUIDRequired", err)
 		}
-		rtGamma.api.setFailMe(nil)
+		fxGamma.byNode[fxGamma.aliceServerPub] = savedGammaSrv
 		promotedGamma, err := d.SetPrimaryPenLocal(context.Background(), gammaZone)
 		if err != nil {
-			t.Fatalf("SetPrimaryPenLocal(gamma) after /api/me recovery: %v", err)
+			t.Fatalf("SetPrimaryPenLocal(gamma, attested self): %v", err)
 		}
 		if !promotedGamma.Primary || !promotedGamma.ConsoleEnabled || promotedGamma.OwnerMemberUID != fxGamma.aliceUID {
-			t.Fatalf("unexpected promoted gamma summary: %+v", promotedGamma)
+			t.Fatalf("SetPrimaryPenLocal(gamma) OwnerMemberUID = %q, want Alice %q (must ignore poisoned /api/me Bob %q)",
+				promotedGamma.OwnerMemberUID, fxGamma.aliceUID, fxGamma.bobUID)
 		}
 	})
 
-	t.Run("ConnectPen fails closed and rolls back cleanly when /api/me omits or forges member.uid", func(t *testing.T) {
+	t.Run("ConnectPen fails closed and rolls back cleanly when /api/me conflicts with pinned OwnerMemberUID (HGA-003)", func(t *testing.T) {
 		t.Parallel()
-		for _, tc := range []struct {
-			name      string
-			memberUID string
-			wantErr   error
-		}{
-			{name: "missing_uid", memberUID: "", wantErr: ErrOwnerMemberUIDRequired},
-			{name: "non_uuidv7_uid", memberUID: "550e8400-e29b-41d4-a716-446655440000"},
-			{name: "garbage_uid", memberUID: "not-a-uuid"},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				const zone = "me-fail.pens.example.test"
-				ca := newTestCA(t)
-				fx := newZoneFixture(t, zone)
-				rt := newFakePenRuntime(t, zone, fx, true)
-				rt.api.setMemberUID(tc.memberUID)
+		const zone = "me-conflict.pens.example.test"
+		ca := newTestCA(t)
+		fx := newZoneFixture(t, zone)
+		rt := newFakePenRuntime(t, zone, fx, true)
+		// Compromised control returns Bob's UID via /api/me while token pins Alice's UID!
+		rt.api.setMemberUID(fx.bobUID)
 
-				base := state.HostsBaseIn(t.TempDir())
-				d, err := NewDaemon(DaemonConfig{
-					HostsBase: base,
-					Now:       func() time.Time { return time.Unix(fx.now, 0) },
-					OpenPenRuntime: func(_ context.Context, _ PenRuntimeOpenParams) (PenRuntime, error) {
-						return rt, nil
-					},
-					NewHostCertManager: ca.certFactory(t, nil),
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = d.Close() }()
-				if err := d.Start(context.Background()); err != nil {
-					t.Fatal(err)
-				}
+		base := state.HostsBaseIn(t.TempDir())
+		d, err := NewDaemon(DaemonConfig{
+			HostsBase: base,
+			Now:       func() time.Time { return time.Unix(fx.now, 0) },
+			OpenPenRuntime: func(_ context.Context, _ PenRuntimeOpenParams) (PenRuntime, error) {
+				return rt, nil
+			},
+			NewHostCertManager: ca.certFactory(t, nil),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = d.Close() }()
+		if err := d.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
 
-				_, err = d.ConnectPen(context.Background(), ConnectRequest{
-					Zone:        zone,
-					LoginServer: "https://control.example.test",
-					PenLocked:   true,
-				})
-				if err == nil {
-					t.Fatalf("ConnectPen(%s) unexpectedly succeeded", tc.name)
-				}
-				if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
-					t.Fatalf("ConnectPen(%s) err = %v, want %v", tc.name, err, tc.wantErr)
-				}
-				if _, statErr := os.Stat(filepath.Join(base, zone)); !os.IsNotExist(statErr) {
-					t.Fatalf("rollback left pen directory on disk (stat err=%v)", statErr)
-				}
-				if st := d.Status(); st.PrimaryPen != "" || len(st.Pens) != 0 {
-					t.Fatalf("rollback left dirty daemon status: %+v", st)
-				}
-				if ids := rt.api.snapshotDeletedDevIDs(); len(ids) != 1 || ids[0] != "42" {
-					t.Fatalf("ConnectPen rollback must DELETE enrolled server device slot, got deletedDevIDs=%v", ids)
-				}
-			})
+		_, err = d.ConnectPen(context.Background(), ConnectRequest{
+			Zone:           zone,
+			LoginServer:    "https://control.example.test",
+			PenLocked:      true,
+			OwnerMemberUID: fx.aliceUID,
+		})
+		if err == nil || !strings.Contains(err.Error(), "does not match pinned owner_member_uid") {
+			t.Fatalf("ConnectPen(conflicting /api/me) = %v, want mismatch error", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(base, zone)); !os.IsNotExist(statErr) {
+			t.Fatalf("rollback left pen directory on disk (stat err=%v)", statErr)
+		}
+		if st := d.Status(); st.PrimaryPen != "" || len(st.Pens) != 0 {
+			t.Fatalf("rollback left dirty daemon status: %+v", st)
+		}
+		if ids := rt.api.snapshotDeletedDevIDs(); len(ids) != 1 || ids[0] != "42" {
+			t.Fatalf("ConnectPen rollback must DELETE enrolled server device slot, got deletedDevIDs=%v", ids)
 		}
 	})
 }

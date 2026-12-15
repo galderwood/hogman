@@ -4493,24 +4493,6 @@ func (a *Agent) executePenLockSiteUnshare(
 	}, http.StatusOK, nil
 }
 
-func (a *Agent) appendAndDistributeRevocation(
-	ctx context.Context,
-	edPriv ed25519.PrivateKey,
-	keyID [penlock.PubKeySize]byte,
-	targets []penlock.RevocationTarget,
-) (seq uint64, attempted, succeeded int, controlSynced bool, err error) {
-	hc, _ := a.meshHTTPClient()
-	var statusFn func(context.Context) (*ipnstate.Status, error)
-	var dialWG func(ctx context.Context, network, addr string) (net.Conn, error)
-	if node := a.currentNode(); node != nil {
-		dialWG = node.Dial
-		if lc, lerr := node.LocalClient(); lerr == nil {
-			statusFn = lc.Status
-		}
-	}
-	return a.appendAndDistributeRevocationWithClients(ctx, edPriv, keyID, targets, statusFn, dialWG, hc)
-}
-
 func (a *Agent) appendAndDistributeRevocationWithClients(
 	ctx context.Context,
 	edPriv ed25519.PrivateKey,
@@ -5429,7 +5411,7 @@ func (a *Agent) executePenLockRemoveKeyWithDeps(
 		}
 	}
 
-	pin, snap, revCur, err := a.PenLockMgr.Snapshots()
+	pin, snap, _, err := a.PenLockMgr.Snapshots()
 	if err != nil {
 		return nil, http.StatusConflict, err
 	}
@@ -5497,6 +5479,7 @@ func (a *Agent) executePenLockRemoveKeyWithDeps(
 
 	// Refresh snapshots after carrying forward revocations so pre-removal checks
 	// observe the complete monotonic revocation union.
+	var revCur verify.RevocationState
 	pin, snap, revCur, err = a.PenLockMgr.Snapshots()
 	if err != nil {
 		return nil, http.StatusConflict, err

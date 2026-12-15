@@ -153,12 +153,6 @@ func (m *mockPenMeshAPI) setMemberUID(uid string) {
 	m.mu.Unlock()
 }
 
-func (m *mockPenMeshAPI) setFailMe(err error) {
-	m.mu.Lock()
-	m.failMeErr = err
-	m.mu.Unlock()
-}
-
 func (m *mockPenMeshAPI) setForcePrivateLabel(lbl string) {
 	m.mu.Lock()
 	m.forcePrivateLabel = lbl

@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"net/http"
 	"os"
@@ -965,7 +964,6 @@ func TestAgentStateNoFollowSizeCapAndStartupTamperFailClosed_L01(t *testing.T) {
 	if err := Run(symDir); err == nil || !strings.Contains(err.Error(), "tamper marker read failed") {
 		t.Fatalf("Run() with symlinked tamper marker = %v, want fail-closed tamper marker read error", err)
 	}
-	_ = fmt.Sprintf("verified L-01")
 }
 
 func TestDemotedAdminCanSelfApproveDelegatedDeviceAndCoLocatedServer_HGA001(t *testing.T) {

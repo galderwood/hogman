@@ -45,10 +45,6 @@ const (
 	hostdRollbackAPITimeout         = 10 * time.Second
 	hostdMeshUpTimeout              = 2 * time.Minute
 	hostdNameClaimRetryWindow       = 90 * time.Second
-	// hostdTrialOwnerPlaceholderUID is used strictly for pre-enrollment
-	// LifecycleState invariant checks when OwnerMemberUID will be resolved from
-	// GET /api/me after connecting to the mesh.
-	hostdTrialOwnerPlaceholderUID = "01950000-0000-7000-8000-000000000001"
 )
 
 // defaultConsoleNote returns this computer's short hostname (stripped of any

@@ -39,9 +39,10 @@ var (
 	localDashboardNonRetryableBackoff = 15 * time.Minute
 	localDashboardRetryLoopPause      = 5 * time.Second
 	localDashboardWatchPollInterval   = 1 * time.Second
-	localDashboardCertReloadInterval  = 30 * time.Second
-	localDashboardLockRetryInterval   = 30 * time.Second
-	localDashboardRegisterBackoff     = []time.Duration{
+	localDashboardCertReloadInterval     = 30 * time.Second
+	localDashboardLockRetryInterval      = 30 * time.Second
+	localDashboardPendingPenLockInterval = 30 * time.Second
+	localDashboardRegisterBackoff        = []time.Duration{
 		2 * time.Second,
 		5 * time.Second,
 		15 * time.Second,
@@ -352,7 +353,9 @@ func (a *Agent) registerDashboardHostLoop(ctx context.Context, label string, log
 	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Cfg.Zone)), ".")
 	payload := map[string]string{"dashboard_host": label}
 
-	for attempt := 0; attempt <= len(localDashboardRegisterBackoff); attempt++ {
+	normalAttempt := 0
+	pendingAttempt := 0
+	for {
 		if ctx.Err() != nil {
 			return
 		}
@@ -374,19 +377,39 @@ func (a *Agent) registerDashboardHostLoop(ctx context.Context, label string, log
 				case http.StatusNotFound, http.StatusMethodNotAllowed:
 					logger.Debug("local dashboard: pen server does not support PUT /api/me/dashboard-host yet", "zone", normZone, "status", apiErr.Status)
 					return
-				case http.StatusBadRequest, http.StatusForbidden:
+				case http.StatusBadRequest:
 					logger.Debug("local dashboard: registration rejected by pen", "zone", normZone, "status", apiErr.Status, "err", apiErr.Msg)
 					return
+				case http.StatusForbidden:
+					if !penapi.IsPendingPenLockError(putErr) {
+						logger.Debug("local dashboard: registration rejected by pen", "zone", normZone, "status", apiErr.Status, "err", apiErr.Msg)
+						return
+					}
+					wait := localDashboardPendingPenLockInterval
+					if pendingAttempt < len(localDashboardRegisterBackoff) {
+						wait = localDashboardRegisterBackoff[pendingAttempt]
+						pendingAttempt++
+						if localDashboardPendingPenLockInterval > 0 && wait > localDashboardPendingPenLockInterval {
+							wait = localDashboardPendingPenLockInterval
+						}
+					}
+					logger.Debug("local dashboard: waiting for Pen Lock approval before registering dashboard host", "zone", normZone, "retry_in", wait, "err", apiErr.Msg)
+					if !sleepContext(ctx, wait) {
+						return
+					}
+					continue
 				}
 			}
-			logger.Debug("local dashboard: dashboard-host registration retry", "zone", normZone, "attempt", attempt+1, "err", putErr)
+			logger.Debug("local dashboard: dashboard-host registration retry", "zone", normZone, "attempt", normalAttempt+1, "err", putErr)
 		} else {
 			logger.Debug("local dashboard: mesh HTTP client unavailable for dashboard-host registration", "zone", normZone, "err", err)
 		}
-		if attempt >= len(localDashboardRegisterBackoff) {
+		if normalAttempt >= len(localDashboardRegisterBackoff) {
 			return
 		}
-		if !sleepContext(ctx, localDashboardRegisterBackoff[attempt]) {
+		wait := localDashboardRegisterBackoff[normalAttempt]
+		normalAttempt++
+		if !sleepContext(ctx, wait) {
 			return
 		}
 	}

@@ -6248,3 +6248,123 @@ func TestExecutePenLockKickRejectsMalformedReasons(t *testing.T) {
 		t.Fatalf("valid 256-rune reason failed: got=%q err=%v", got, err)
 	}
 }
+
+func TestPenLockEnsureLocalServer(t *testing.T) {
+	t.Parallel()
+
+	const zone = "local-srv.pens.example.test"
+	const now = int64(1700000100)
+
+	newFixture := func(t *testing.T) (*Agent, *initTestTKAClient, func(context.Context) (*ipnstate.Status, error), *http.Client, *atomic.Int32) {
+		t.Helper()
+		a, _, ownerEdPriv, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+		ownerUID := uuid.Must(uuid.NewV7()).String()
+		selfNP := key.NewNode().Public()
+		selfRaw := penlock.NodePublicBytes(selfNP)
+		ownerDevAtt, err := penlock.SignDeviceAttestation(ownerEdPriv, penlock.DeviceAttestation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			NodePubKey: selfRaw[:], MemberID: ownerUID, Handle: "owner",
+			Kind: penlock.KindPersonal, Role: penlock.RoleOwner, RoleEpoch: 1,
+			TKAHead: genHash[:], IssuedAt: now - 50, ExpiresAt: now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.PenLockMgr.MergeLocalDeviceAttestation(ownerDevAtt); err != nil {
+			t.Fatal(err)
+		}
+		a.HostsBase = t.TempDir()
+		lc := newInitTestTKAClient(key.NewTLPrivate())
+		statusFn := func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+		}
+		var serverAttUploads atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/pen-lock/state") && r.Body != nil {
+				rawBody, _ := io.ReadAll(r.Body)
+				var up penlockrt.StateUploadPayload
+				if json.Unmarshal(rawBody, &up) == nil {
+					for _, b64 := range up.DeviceAttestations {
+						if rawAtt, err := base64.StdEncoding.DecodeString(b64); err == nil {
+							if att, err := penlock.DecodeDeviceAttestation(rawAtt); err == nil && att.Kind == penlock.KindServer {
+								serverAttUploads.Add(1)
+							}
+						}
+					}
+				}
+			}
+			return jsonResp(http.StatusOK, `{}`), nil
+		})}
+		return a, lc, statusFn, hc, &serverAttUploads
+	}
+
+	t.Run("approves_local_shares_only_server_and_is_idempotent", func(t *testing.T) {
+		t.Parallel()
+		a, lc, statusFn, hc, uploads := newFixture(t)
+		hostPriv := key.NewNode()
+		hostPub := penlock.NodePublicBytes(hostPriv.Public())
+		seedLocalHostNodeWithConfig(t, a.HostsBase, zone, zone, "", nil, hostPriv)
+
+		resp, status, err := a.executePenLockEnsureLocalServer(context.Background(), lc, statusFn, hc, PenLockEnsureLocalServerReq{
+			NodePubKeyHex: hex.EncodeToString(hostPub[:]),
+			DeviceLabel:   "local-share",
+		})
+		if err != nil || status != http.StatusOK || resp == nil || resp.AlreadyApproved {
+			t.Fatalf("first executePenLockEnsureLocalServer = (resp=%+v, status=%d, err=%v), want 200 AlreadyApproved=false", resp, status, err)
+		}
+		if len(lc.signedNodes) != 1 || penlock.NodePublicBytes(lc.signedNodes[0]) != hostPub {
+			t.Fatalf("expected TailnetLockSign for hostPub, got %v", lc.signedNodes)
+		}
+		if uploads.Load() != 1 {
+			t.Fatalf("expected 1 KindServer DeviceAttestation upload, got %d", uploads.Load())
+		}
+
+		// Second call returns AlreadyApproved=true without redundant L1 signing.
+		resp2, status2, err2 := a.executePenLockEnsureLocalServer(context.Background(), lc, statusFn, hc, PenLockEnsureLocalServerReq{
+			NodePubKeyHex: hex.EncodeToString(hostPub[:]),
+		})
+		if err2 != nil || status2 != http.StatusOK || resp2 == nil || !resp2.AlreadyApproved {
+			t.Fatalf("second executePenLockEnsureLocalServer = (resp=%+v, status=%d, err=%v), want 200 AlreadyApproved=true", resp2, status2, err2)
+		}
+		if len(lc.signedNodes) != 1 {
+			t.Fatalf("redundant TailnetLockSign calls: got %d, want 1", len(lc.signedNodes))
+		}
+	})
+
+	t.Run("rejects_remote_and_console_enabled_or_pending_console_servers", func(t *testing.T) {
+		t.Parallel()
+		a, lc, statusFn, hc, _ := newFixture(t)
+		hostPriv := key.NewNode()
+		hostPub := penlock.NodePublicBytes(hostPriv.Public())
+
+		// 1. Remote/unknown server key not in HostsBase -> 403.
+		if _, status, err := a.executePenLockEnsureLocalServer(context.Background(), lc, statusFn, hc, PenLockEnsureLocalServerReq{
+			NodePubKeyHex: hex.EncodeToString(hostPub[:]),
+		}); err == nil || status != http.StatusForbidden {
+			t.Fatalf("remote node status=%d err=%v, want 403", status, err)
+		}
+
+		// 2. Co-located server with console_fqdn -> 403 (L1-remaining preserved).
+		seedLocalHostNodeWithConfig(t, a.HostsBase, zone, zone, "console."+zone, nil, hostPriv)
+		if _, status, err := a.executePenLockEnsureLocalServer(context.Background(), lc, statusFn, hc, PenLockEnsureLocalServerReq{
+			NodePubKeyHex: hex.EncodeToString(hostPub[:]),
+		}); err == nil || status != http.StatusForbidden {
+			t.Fatalf("console-enabled local server status=%d err=%v, want 403", status, err)
+		}
+
+		// 3. Co-located server with pending_console=true -> 403.
+		penCfgPath := filepath.Join(a.HostsBase, zone, state.HostPenConfigFilename)
+		pendingCfg := fmt.Sprintf(`{"version":1,"zone":%q,"pen_locked":true,"pending_console":true}`, zone)
+		if err := os.WriteFile(penCfgPath, []byte(pendingCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, status, err := a.executePenLockEnsureLocalServer(context.Background(), lc, statusFn, hc, PenLockEnsureLocalServerReq{
+			NodePubKeyHex: hex.EncodeToString(hostPub[:]),
+		}); err == nil || status != http.StatusForbidden {
+			t.Fatalf("pending-console local server status=%d err=%v, want 403", status, err)
+		}
+		if len(lc.signedNodes) != 0 {
+			t.Fatalf("rejected servers must never be L1-signed, got %d", len(lc.signedNodes))
+		}
+	})
+}

@@ -183,7 +183,7 @@ func (d noDotfilesDir) filterEntries(entries []fs.DirEntry) []fs.DirEntry {
 	return out
 }
 
-const folderShareCSP = "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"
+const folderShareCSP = "sandbox allow-downloads; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"
 
 func isActiveFolderDocExt(ext string) bool {
 	switch strings.ToLower(ext) {

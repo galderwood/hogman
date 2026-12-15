@@ -185,22 +185,6 @@ func WrapTLSConfigWithPeerPin(tlsCfg *tls.Config, verifier share.PenLockVerifier
 		}
 	}
 
-	cloned.GetConfigForClient = func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
-		var selected *tls.Config
-		if baseGetConfig != nil {
-			cfg, err := baseGetConfig(chi)
-			if err != nil {
-				return nil, err
-			}
-			if cfg != nil {
-				selected = cfg.Clone()
-				selected.SessionTicketsDisabled = true
-			}
-		}
-		pinFromClientHello(chi)
-		return selected, nil
-	}
-
 	if baseGetCert != nil {
 		cloned.GetCertificate = func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			cert, err := baseGetCert(chi)
@@ -212,6 +196,33 @@ func WrapTLSConfigWithPeerPin(tlsCfg *tls.Config, verifier share.PenLockVerifier
 			pinFromClientHello(chi)
 			return cert, nil
 		}
+	}
+
+	// Immutable fallback snapshot returned when baseGetConfig is nil or returns
+	// (nil, nil), preventing callers from re-enabling session tickets by
+	// mutating the returned outer *tls.Config.
+	fallbackCfg := cloned.Clone()
+	fallbackCfg.GetConfigForClient = nil
+	fallbackCfg.SessionTicketsDisabled = true
+
+	cloned.GetConfigForClient = func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+		var selected *tls.Config
+		if baseGetConfig != nil {
+			cfg, err := baseGetConfig(chi)
+			if err != nil {
+				return nil, err
+			}
+			if cfg != nil {
+				selected = cfg.Clone()
+				selected.GetConfigForClient = nil
+				selected.SessionTicketsDisabled = true
+			}
+		}
+		pinFromClientHello(chi)
+		if selected == nil {
+			return fallbackCfg.Clone(), nil
+		}
+		return selected, nil
 	}
 	return cloned
 }
@@ -713,6 +724,16 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 		if corePub != ([penlock.PubKeySize]byte{}) && (pinnedPub == corePub || livePub == corePub) {
 			rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
 			return
+		}
+
+		// Bind verified peer nodePub to any active tracked session immediately
+		// (before VerifyShareCaller and ConsoleSem acquisition) so a concurrent
+		// Pen Lock revocation sweep closes this session without a TOCTOU window.
+		if sess := share.TrackedSessionFromContext(r.Context()); sess != nil {
+			if !sess.BindPeer(livePub, "") {
+				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
 		}
 
 		// 9. Cryptographically verify caller attestation via Pen Lock (retrying once

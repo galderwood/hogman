@@ -260,9 +260,11 @@ private final class PasteAwareUITextField: UITextField {
     var onPasteChangeCount: ((Int) -> Void)?
 
     override func paste(_ sender: Any?) {
+        let before = text ?? ""
         let count = UIPasteboard.general.changeCount
         super.paste(sender)
-        if let current = text, !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let current = text ?? ""
+        if current != before && !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             onPasteChangeCount?(count)
         }
     }

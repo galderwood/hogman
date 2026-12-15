@@ -1216,3 +1216,153 @@ func TestShareCLIUpstreamTLSFlagsAndTOFU(t *testing.T) {
 		}
 	})
 }
+
+func TestShareStartEnsuresLocalSharesOnlyServerBeforeIPCAddShare(t *testing.T) {
+	t.Parallel()
+	const zone = "demo.pens.example"
+	nodeHex := strings.Repeat("b", 64)
+
+	t.Run("runs_ensure_local_server_before_ipcAddShare_on_locked_no_console_pen", func(t *testing.T) {
+		t.Parallel()
+		var order []string
+		r := defaultShareRunner(&ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}})
+		r.hostsBase = func() string { return t.TempDir() }
+		r.configBase = func() string { return t.TempDir() }
+		r.ipcStatus = func(context.Context, string) (hostd.DaemonStatus, error) {
+			return hostd.DaemonStatus{
+				Running: true,
+				Pens: []hostd.PenSummary{{
+					Zone:           zone,
+					Running:        true,
+					PenLocked:      true,
+					ConsoleEnabled: false,
+					PendingConsole: false,
+					NodePubKeyHex:  nodeHex,
+				}},
+			}, nil
+		}
+		r.localEnsureServerDevice = func(_ context.Context, _, gotZone, gotPub, _ string) (bool, error) {
+			if gotZone != zone || gotPub != nodeHex {
+				t.Errorf("localEnsureServerDevice(%q, %q), want (%q, %q)", gotZone, gotPub, zone, nodeHex)
+			}
+			order = append(order, "ensure-local-server")
+			return true, nil
+		}
+		r.ipcAddShare = func(_ context.Context, _ string, _ string, spec hostd.ShareSpec) (*hostd.ShareAddResult, error) {
+			order = append(order, "ipc-add-share")
+			spec.Name = "blog"
+			spec.FQDN = "blog." + zone
+			return &hostd.ShareAddResult{
+				Share: spec,
+				PendingSiteApproval: &hostd.PendingSiteApproval{
+					FQDN:          spec.FQDN,
+					NodePubKeyHex: nodeHex,
+					SiteSAS:       "123-456",
+				},
+			}, nil
+		}
+		r.localSiteAttest = func(context.Context, string, string, string, string, string, bool, string) (bool, error) {
+			order = append(order, "local-site-attest")
+			return true, nil
+		}
+
+		if err := r.start(context.Background(), "blog", "8080", options{}); err != nil {
+			t.Fatalf("shareRunner.start failed: %v", err)
+		}
+		want := []string{"ensure-local-server", "ipc-add-share", "local-site-attest"}
+		if strings.Join(order, ",") != strings.Join(want, ",") {
+			t.Fatalf("call order = %v, want %v", order, want)
+		}
+	})
+
+	t.Run("skips_ensure_local_server_for_console_pending_console_or_unlocked_pens", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			pen  hostd.PenSummary
+		}{
+			{
+				name: "console_enabled",
+				pen: hostd.PenSummary{
+					Zone: zone, Running: true, PenLocked: true,
+					ConsoleEnabled: true, ConsoleFQDN: "console." + zone, NodePubKeyHex: nodeHex,
+				},
+			},
+			{
+				name: "pending_console",
+				pen: hostd.PenSummary{
+					Zone: zone, Running: true, PenLocked: true,
+					PendingConsole: true, NodePubKeyHex: nodeHex,
+				},
+			},
+			{
+				name: "unlocked",
+				pen: hostd.PenSummary{
+					Zone: zone, Running: true, PenLocked: false, NodePubKeyHex: nodeHex,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				ensureCalls := 0
+				r := defaultShareRunner(&ui.UI{Out: &bytes.Buffer{}, Err: &bytes.Buffer{}})
+				r.hostsBase = func() string { return t.TempDir() }
+				r.configBase = func() string { return t.TempDir() }
+				r.ipcStatus = func(context.Context, string) (hostd.DaemonStatus, error) {
+					return hostd.DaemonStatus{Running: true, Pens: []hostd.PenSummary{tc.pen}}, nil
+				}
+				r.localEnsureServerDevice = func(context.Context, string, string, string, string) (bool, error) {
+					ensureCalls++
+					return true, nil
+				}
+				r.ipcAddShare = func(_ context.Context, _ string, _ string, spec hostd.ShareSpec) (*hostd.ShareAddResult, error) {
+					spec.Name = "blog"
+					spec.FQDN = "blog." + zone
+					return &hostd.ShareAddResult{Share: spec}, nil
+				}
+				if err := r.start(context.Background(), "blog", "8080", options{}); err != nil {
+					t.Fatalf("%s: start failed: %v", tc.name, err)
+				}
+				if ensureCalls != 0 {
+					t.Fatalf("%s: localEnsureServerDevice called %d times, want 0", tc.name, ensureCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("localEnsureServerDeviceWithRPC_posts_ensure_local_server", func(t *testing.T) {
+		t.Parallel()
+		configBase := t.TempDir()
+		penDir := filepath.Join(configBase, zone)
+		if err := os.MkdirAll(penDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&state.AgentConfig{
+			Zone:        zone,
+			LoginServer: "https://control.example.com",
+			DNSServer:   "100.64.0.1",
+			Hostname:    "laptop",
+		}).Save(penDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(penDir, agent.PenLockIPCAddrFilename), []byte("unix:/tmp/test.sock\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var gotReq agent.PenLockEnsureLocalServerReq
+		attempted, err := localEnsureServerDeviceWithRPC(context.Background(), configBase, zone, nodeHex, "srv",
+			func(_ context.Context, _ string, _ *state.AgentConfig, method, path string, in, _ any) error {
+				if method != "POST" || path != "/pen-lock/ensure-local-server" {
+					t.Fatalf("unexpected RPC call: %s %s", method, path)
+				}
+				gotReq = in.(agent.PenLockEnsureLocalServerReq)
+				return nil
+			})
+		if err != nil || !attempted {
+			t.Fatalf("localEnsureServerDeviceWithRPC = (%v, %v), want (true, nil)", attempted, err)
+		}
+		if gotReq.NodePubKeyHex != nodeHex || gotReq.DeviceLabel != "srv" {
+			t.Fatalf("got req = %+v, want pub=%s label=srv", gotReq, nodeHex)
+		}
+	})
+}

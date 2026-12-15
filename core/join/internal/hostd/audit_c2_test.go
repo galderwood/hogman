@@ -2,8 +2,10 @@ package hostd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +26,7 @@ import (
 	"tailscale.com/types/key"
 	"tailscale.com/types/views"
 
+	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
@@ -524,6 +528,27 @@ func TestTLSResumptionDisabledAndPeerPinEnforcedInGetConfigForClient(t *testing.
 	if lookupCalls.Load() != 2 || pinnedSeen.Load() != 2 {
 		t.Fatalf("lookupCalls=%d pinnedSeen=%d, want 2 and 2", lookupCalls.Load(), pinnedSeen.Load())
 	}
+
+	// 3. Mutating SessionTicketsDisabled=false on the outer *tls.Config MUST NOT
+	// re-enable session tickets in configs returned by GetConfigForClient
+	// (both for MultiCertManager and for plain fallback configs with nil baseGetConfig).
+	wrappedTLS.SessionTicketsDisabled = false
+	perHandshake, err := wrappedTLS.GetConfigForClient(&tls.ClientHelloInfo{ServerName: appFQDN})
+	if err != nil {
+		t.Fatalf("GetConfigForClient(appFQDN): %v", err)
+	}
+	if perHandshake == nil || !perHandshake.SessionTicketsDisabled {
+		t.Fatalf("MultiCertManager GetConfigForClient returned SessionTicketsDisabled=%v, want true", perHandshake != nil && perHandshake.SessionTicketsDisabled)
+	}
+	plainWrapped := WrapTLSConfigWithPeerPin(&tls.Config{MinVersion: tls.VersionTLS12}, verifier, lookup)
+	plainWrapped.SessionTicketsDisabled = false
+	plainPerHandshake, err := plainWrapped.GetConfigForClient(&tls.ClientHelloInfo{ServerName: appFQDN})
+	if err != nil {
+		t.Fatalf("plain GetConfigForClient: %v", err)
+	}
+	if plainPerHandshake == nil || !plainPerHandshake.SessionTicketsDisabled {
+		t.Fatalf("fallback GetConfigForClient returned SessionTicketsDisabled=%v, want true", plainPerHandshake != nil && plainPerHandshake.SessionTicketsDisabled)
+	}
 }
 
 func TestRouterTerminatesActiveHijackedWebSocketOnRemoveShareAndRevocation(t *testing.T) {
@@ -714,4 +739,475 @@ func (v *revocableVerifier) VerifyShareCaller(nodePub [penlock.PubKeySize]byte, 
 		return verify.VerifiedDevice{}, verify.ErrRevoked
 	}
 	return v.inner.VerifyShareCaller(nodePub, nowUnix)
+}
+
+func TestHostProofPerPeerConcurrencyCapPreventsStarvation(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0)
+	store := newHostProofStore(func() time.Time { return now })
+	blockPeerA := make(chan struct{})
+	peerAInAuth := make(chan struct{}, maxHostProofPerPeerConcurrent+2)
+	var peerBReached atomic.Int32
+
+	h := newHostProofHTTPHandler(store, func(ctx context.Context, remoteAddr string) error {
+		if strings.HasPrefix(remoteAddr, "100.64.9.1:") {
+			peerAInAuth <- struct{}{}
+			select {
+			case <-blockPeerA:
+			case <-ctx.Done():
+			}
+			return errors.New("denied")
+		}
+		peerBReached.Add(1)
+		return errors.New("denied")
+	})
+
+	var wg sync.WaitGroup
+	for i := 0; i < maxHostProofPerPeerConcurrent; i++ {
+		wg.Add(1)
+		go func(port int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, penlockrt.HostProofPath, strings.NewReader(`{"nonce":"`+strings.Repeat("a", 64)+`"}`))
+			req.RemoteAddr = fmt.Sprintf("100.64.9.1:%d", port)
+			h.ServeHTTP(httptest.NewRecorder(), req)
+		}(51000 + i)
+	}
+	for i := 0; i < maxHostProofPerPeerConcurrent; i++ {
+		<-peerAInAuth
+	}
+
+	// Peer A's 3rd concurrent request hits per-peer cap (503).
+	extraA := httptest.NewRequest(http.MethodPost, penlockrt.HostProofPath, strings.NewReader(`{"nonce":"`+strings.Repeat("a", 64)+`"}`))
+	extraA.RemoteAddr = "100.64.9.1:51099"
+	recA := httptest.NewRecorder()
+	h.ServeHTTP(recA, extraA)
+	if recA.Code != http.StatusServiceUnavailable {
+		t.Fatalf("peer A excess concurrent status = %d, want 503", recA.Code)
+	}
+
+	// Peer B MUST NOT be starved by peer A holding its per-peer slots.
+	reqB := httptest.NewRequest(http.MethodPost, penlockrt.HostProofPath, strings.NewReader(`{"nonce":"`+strings.Repeat("a", 64)+`"}`))
+	reqB.RemoteAddr = "100.64.9.2:52000"
+	recB := httptest.NewRecorder()
+	h.ServeHTTP(recB, reqB)
+	if recB.Code == http.StatusServiceUnavailable {
+		t.Fatalf("peer B unexpectedly got 503 (starved by peer A)")
+	}
+	if peerBReached.Load() != 1 {
+		t.Fatalf("peer B authorizePeer calls = %d, want 1", peerBReached.Load())
+	}
+
+	close(blockPeerA)
+	wg.Wait()
+}
+
+type selfRevocableVerifier struct {
+	inner       *fakePenLockVerifier
+	selfNodePub [penlock.PubKeySize]byte
+	selfRevoked *atomic.Bool
+}
+
+func (v *selfRevocableVerifier) IsLocked() bool                       { return v.inner.IsLocked() }
+func (v *selfRevocableVerifier) CoreNodePubKey() [penlock.PubKeySize]byte { return v.inner.CoreNodePubKey() }
+func (v *selfRevocableVerifier) VerifyShareCaller(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+	return v.inner.VerifyShareCaller(nodePub, nowUnix)
+}
+func (v *selfRevocableVerifier) VerifyDevice(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+	if nodePub == v.selfNodePub && v.selfRevoked.Load() {
+		return verify.VerifiedDevice{}, verify.ErrRevoked
+	}
+	return v.inner.VerifyDevice(nodePub, nowUnix)
+}
+
+func TestRouterSweepRevokedSessionsWithSelfClosesConsole(t *testing.T) {
+	t.Parallel()
+
+	ca := newTestCA(t)
+	zone := "alpha.pens.example.test"
+	consoleFQDN := "console." + zone
+	fx := newZoneFixture(t, zone)
+	var selfRevoked atomic.Bool
+	baseVer := &fakePenLockVerifier{
+		fx:     fx,
+		locked: true,
+		rev:    verify.NewRevocationState(),
+	}
+	dynVer := &selfRevocableVerifier{
+		inner:       baseVer,
+		selfNodePub: fx.aliceServerPub,
+		selfRevoked: &selfRevoked,
+	}
+
+	peerIP := netip.MustParseAddr("100.64.0.51")
+	lookup := func(_ context.Context, _ string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+		allowed := views.SliceOf([]netip.Prefix{netip.PrefixFrom(peerIP, 32)})
+		return &ipnstate.Status{
+			Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+				fx.aliceLaptopKey: {
+					PublicKey:    fx.aliceLaptopKey,
+					TailscaleIPs: []netip.Addr{peerIP},
+					AllowedIPs:   &allowed,
+				},
+			},
+		}, &apitype.WhoIsResponse{
+			Node: &tailcfg.Node{
+				Key:        fx.aliceLaptopKey,
+				Addresses:  []netip.Prefix{netip.PrefixFrom(peerIP, 32)},
+				AllowedIPs: []netip.Prefix{netip.PrefixFrom(peerIP, 32)},
+			},
+		}, nil
+	}
+
+	router := NewRouter(RouterConfig{})
+	defer router.Close()
+
+	streamStarted := make(chan struct{}, 1)
+	streamClosed := make(chan struct{}, 1)
+	consoleHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case streamStarted <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+		select {
+		case streamClosed <- struct{}{}:
+		default:
+		}
+	})
+
+	consoleSem, consoleTimeout := router.ConsoleSemaphore()
+	wrappedConsole, err := WrapConsoleAuth(consoleHandler, ConsoleAuthConfig{
+		OwnerMemberUID:        fx.aliceUID,
+		ConsoleFQDN:           consoleFQDN,
+		SelfNodePubKey:        fx.aliceServerPub,
+		Verifier:              dynVer,
+		Lookup:                lookup,
+		Now:                   func() time.Time { return time.Unix(fx.now, 0) },
+		ConsoleSem:            consoleSem,
+		ConsoleAcquireTimeout: consoleTimeout,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := router.SetAuthenticatedConsoleRoute(consoleFQDN, wrappedConsole); err != nil {
+		t.Fatal(err)
+	}
+
+	mcm, err := NewMultiCertManager(MultiACMEConfig{
+		Zone:               zone,
+		StorageDir:         t.TempDir(),
+		NewHostCertManager: ca.certFactory(t, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mcm.Close()
+	if err := mcm.AddHost(context.Background(), consoleFQDN); err != nil {
+		t.Fatal(err)
+	}
+
+	wrappedTLS := WrapTLSConfigWithPeerPin(mcm.TLSConfig(), dynVer, lookup)
+	srv := NewMultiplexedHTTPServer(router, wrappedTLS, ConsoleConnContext(dynVer, lookup))
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meshLn := &overrideRemoteAddrListener{
+		Listener: rawLn,
+		remote:   &net.TCPAddr{IP: net.ParseIP(peerIP.String()), Port: 51236},
+	}
+	tlsLn := tls.NewListener(meshLn, wrappedTLS)
+	go func() { _ = srv.Serve(tlsLn) }()
+	defer func() { _ = srv.Close() }()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", rawLn.Addr().String())
+			},
+			TLSClientConfig: &tls.Config{
+				ServerName: consoleFQDN,
+				RootCAs:    ca.pool,
+				MinVersion: tls.VersionTLS12,
+			},
+		},
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "https://"+consoleFQDN+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("console stream GET: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("console stream GET status = %d body=%q, want 200", resp.StatusCode, string(body))
+	}
+	select {
+	case <-streamStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for console stream to start")
+	}
+
+	// Revoke this server's own KindServer attestation while caller remains valid.
+	selfRevoked.Store(true)
+	if closed := router.SweepRevokedSessionsWithSelf(dynVer, fx.aliceServerPub, fx.now); closed != 1 {
+		t.Fatalf("SweepRevokedSessionsWithSelf = %d, want 1", closed)
+	}
+	select {
+	case <-streamClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected active console session to terminate when server KindServer attestation is revoked")
+	}
+}
+
+type pendingAPIRuntime struct {
+	*fakePenRuntime
+	hc *http.Client
+}
+
+func (r *pendingAPIRuntime) MeshHTTPClient() *http.Client { return r.hc }
+
+func TestDeferredConsoleNameClaimAndCertOnPendingNKS(t *testing.T) {
+	t.Parallel()
+
+	t.Run("defers_console_claim_on_pending_pen_lock_403_and_activates_after_approval", func(t *testing.T) {
+		t.Parallel()
+		zone := "alpha.pens.example.test"
+		fx := newZoneFixture(t, zone)
+		ca := newTestCA(t)
+		hostsBase := t.TempDir()
+
+		var pendingNames atomic.Bool
+		pendingNames.Store(true)
+		var pendingACME atomic.Bool
+		pendingACME.Store(true)
+		var acmeAttempts atomic.Int32
+		var factoryCalled atomic.Int32
+		var factoryClosed atomic.Int32
+		var factoryFQDN atomic.Value
+
+		baseRT := newFakePenRuntime(t, zone, fx, true)
+		baseRT.api.setMemberUID(fx.aliceUID)
+		baseClient := baseRT.api.client()
+		wrappedHC := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPost && r.URL.Path == "/api/names" && pendingNames.Load() {
+					b, _ := json.Marshal(map[string]string{"error": "device pending pen lock approval"})
+					return &http.Response{
+						StatusCode: http.StatusForbidden,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(bytes.NewReader(b)),
+						Request:    r,
+					}, nil
+				}
+				return baseClient.Transport.RoundTrip(r)
+			}),
+		}
+		rt := &pendingAPIRuntime{fakePenRuntime: baseRT, hc: wrappedHC}
+
+		d, err := NewDaemon(DaemonConfig{
+			HostsBase: hostsBase,
+			Now:       func() time.Time { return time.Unix(fx.now, 0) },
+			OpenPenRuntime: func(context.Context, PenRuntimeOpenParams) (PenRuntime, error) {
+				return rt, nil
+			},
+			NewHostCertManager: ca.certFactory(t, func(fqdn string) error {
+				acmeAttempts.Add(1)
+				if pendingACME.Load() {
+					return &penapi.HomeAPIError{Status: http.StatusForbidden, Msg: "device pending pen lock approval"}
+				}
+				return nil
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.deferredConsoleRetryInitial = 15 * time.Millisecond
+		d.deferredConsoleRetryMax = 30 * time.Millisecond
+		d.SetConsoleHandlerFactory(func(consoleFQDN string) (http.Handler, func() error, error) {
+			factoryCalled.Add(1)
+			factoryFQDN.Store(consoleFQDN)
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}), func() error {
+				factoryClosed.Add(1)
+				return nil
+			}, nil
+		})
+		if err := d.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		// ConnectPen MUST succeed immediately despite 403 pending pen lock on POST /api/names.
+		sum, err := d.ConnectPen(context.Background(), ConnectRequest{
+			Zone:           zone,
+			LoginServer:    "https://control.example.test",
+			PenLocked:      true,
+			OwnerMemberUID: fx.aliceUID,
+			ConsoleNote:    "My Server",
+		})
+		if err != nil {
+			t.Fatalf("ConnectPen failed on pending pen lock 403: %v", err)
+		}
+		if !sum.PendingConsole || sum.ConsoleEnabled || sum.ConsoleFQDN != "" || sum.DeviceSAS == "" {
+			t.Fatalf("initial PenSummary = %+v, want PendingConsole=true ConsoleEnabled=false ConsoleFQDN='' DeviceSAS!=''", sum)
+		}
+		if len(baseRT.api.snapshotDeletedDevIDs()) != 0 {
+			t.Fatalf("ConnectPen rolled back device on pending 403: %v", baseRT.api.snapshotDeletedDevIDs())
+		}
+
+		// Persisted pen.json must record pending_console=true while hostd.json PrimaryPen stays empty.
+		persistedPen, err := LoadPenConfig(hostsBase, zone)
+		if err != nil || !persistedPen.PendingConsole || persistedPen.ConsoleEnabled {
+			t.Fatalf("persisted pen.json = (%+v, %v), want PendingConsole=true ConsoleEnabled=false", persistedPen, err)
+		}
+
+		// Approve the server device (control now permits POST /api/names, then permits ACME).
+		pendingNames.Store(false)
+		deadline := time.Now().Add(3 * time.Second)
+		var activatedFQDN string
+		for time.Now().Before(deadline) {
+			st := d.Status()
+			if st.PrimaryPen == zone && len(st.Pens) == 1 && st.Pens[0].ConsoleEnabled && !st.Pens[0].PendingConsole && st.Pens[0].ConsoleFQDN != "" {
+				activatedFQDN = st.Pens[0].ConsoleFQDN
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if activatedFQDN == "" {
+			t.Fatalf("deferred console did not activate after approval; status=%+v", d.Status())
+		}
+		if factoryCalled.Load() != 1 || factoryFQDN.Load() != activatedFQDN {
+			t.Fatalf("console factory called=%d fqdn=%v, want 1 and %q", factoryCalled.Load(), factoryFQDN.Load(), activatedFQDN)
+		}
+
+		// Now unblock ACME and verify deferred cert worker completes certificate issuance.
+		pendingACME.Store(false)
+		deadline = time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			d.mu.RLock()
+			r := d.runners[zone]
+			d.mu.RUnlock()
+			if r != nil && r.certs != nil && slices.Contains(r.certs.Hosts(), activatedFQDN) {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		d.mu.RLock()
+		r := d.runners[zone]
+		d.mu.RUnlock()
+		if r == nil || r.certs == nil || !slices.Contains(r.certs.Hosts(), activatedFQDN) {
+			t.Fatalf("deferred console cert was not issued for %s (attempts=%d)", activatedFQDN, acmeAttempts.Load())
+		}
+		if acmeAttempts.Load() < 2 {
+			t.Fatalf("expected >=2 ACME attempts (initial 403 + retry), got %d", acmeAttempts.Load())
+		}
+
+		if err := d.Close(); err != nil {
+			t.Fatalf("Daemon.Close: %v", err)
+		}
+		if factoryClosed.Load() != 1 {
+			t.Fatalf("console factory closer called %d times on Daemon.Close, want 1", factoryClosed.Load())
+		}
+	})
+
+	t.Run("defers_console_cert_when_name_succeeds_but_acme_returns_pending_403", func(t *testing.T) {
+		t.Parallel()
+		zone := "beta.pens.example.test"
+		fx := newZoneFixture(t, zone)
+		ca := newTestCA(t)
+		hostsBase := t.TempDir()
+
+		var pendingACME atomic.Bool
+		pendingACME.Store(true)
+		var acmeAttempts atomic.Int32
+		rt := newFakePenRuntime(t, zone, fx, true)
+		rt.api.setMemberUID(fx.aliceUID)
+
+		d, err := NewDaemon(DaemonConfig{
+			HostsBase: hostsBase,
+			Now:       func() time.Time { return time.Unix(fx.now, 0) },
+			OpenPenRuntime: func(context.Context, PenRuntimeOpenParams) (PenRuntime, error) {
+				return rt, nil
+			},
+			NewHostCertManager: ca.certFactory(t, func(fqdn string) error {
+				acmeAttempts.Add(1)
+				if pendingACME.Load() {
+					return &penapi.HomeAPIError{Status: http.StatusForbidden, Msg: "device pending pen lock approval"}
+				}
+				return nil
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = d.Close() }()
+		d.deferredConsoleRetryInitial = 15 * time.Millisecond
+		d.deferredConsoleRetryMax = 30 * time.Millisecond
+		if err := d.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		sum, err := d.ConnectPen(context.Background(), ConnectRequest{
+			Zone:           zone,
+			LoginServer:    "https://control.example.test",
+			PenLocked:      true,
+			OwnerMemberUID: fx.aliceUID,
+		})
+		if err != nil {
+			t.Fatalf("ConnectPen failed when ACME returned pending 403: %v", err)
+		}
+		if !sum.ConsoleEnabled || sum.ConsoleFQDN == "" {
+			t.Fatalf("expected ConsoleEnabled=true with FQDN, got %+v", sum)
+		}
+
+		pendingACME.Store(false)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			d.mu.RLock()
+			r := d.runners[zone]
+			d.mu.RUnlock()
+			if r != nil && r.certs != nil && slices.Contains(r.certs.Hosts(), sum.ConsoleFQDN) {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		d.mu.RLock()
+		r := d.runners[zone]
+		d.mu.RUnlock()
+		if r == nil || r.certs == nil || !slices.Contains(r.certs.Hosts(), sum.ConsoleFQDN) {
+			t.Fatalf("deferred console cert worker did not issue cert for %s (attempts=%d)", sum.ConsoleFQDN, acmeAttempts.Load())
+		}
+	})
+
+	t.Run("runNameClaim_retries_pending_pen_lock_403", func(t *testing.T) {
+		t.Parallel()
+		d := &Daemon{usingDefaultRT: true}
+		var calls atomic.Int32
+		err := d.runNameClaim(context.Background(), func() (int, error) {
+			if calls.Add(1) == 1 {
+				return http.StatusForbidden, &penapi.HomeAPIError{
+					Status: http.StatusForbidden,
+					Msg:    "device pending pen lock approval",
+				}
+			}
+			return http.StatusOK, nil
+		})
+		if err != nil {
+			t.Fatalf("runNameClaim did not retry pending pen lock 403: %v", err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("runNameClaim calls = %d, want 2", calls.Load())
+		}
+	})
 }

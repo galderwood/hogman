@@ -113,8 +113,8 @@ func TestFolderShareSecurityHeadersAndActiveDocAttachment(t *testing.T) {
 			t.Errorf("%s: X-Frame-Options = %q, want DENY", reqPath, got)
 		}
 		csp := rec.Header().Get("Content-Security-Policy")
-		if !strings.Contains(csp, "sandbox") || !strings.Contains(csp, "default-src 'none'") {
-			t.Errorf("%s: Content-Security-Policy = %q, want strict sandbox CSP", reqPath, csp)
+		if !strings.Contains(csp, "sandbox allow-downloads;") || !strings.Contains(csp, "default-src 'none'") {
+			t.Errorf("%s: Content-Security-Policy = %q, want strict sandbox allow-downloads CSP", reqPath, csp)
 		}
 	}
 

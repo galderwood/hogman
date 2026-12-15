@@ -11,19 +11,46 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func currentUserAndSystemSIDs() (*windows.SID, *windows.SID, error) {
-	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+func currentOwnerAndSystemSIDs() (*windows.SID, *windows.SID, *windows.SID, error) {
+	tok := windows.GetCurrentProcessToken()
+	tu, err := tok.GetTokenUser()
 	if err != nil {
-		return nil, nil, fmt.Errorf("fsutil: query current user SID: %w", err)
+		return nil, nil, nil, fmt.Errorf("fsutil: query current user SID: %w", err)
 	}
 	if tu == nil || tu.User.Sid == nil {
-		return nil, nil, errors.New("fsutil: current user SID is nil")
+		return nil, nil, nil, errors.New("fsutil: current user SID is nil")
 	}
+
+	var needed uint32
+	err = windows.GetTokenInformation(tok, windows.TokenOwner, nil, 0, &needed)
+	if err != nil && !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
+		return nil, nil, nil, fmt.Errorf("fsutil: query current token owner size: %w", err)
+	}
+	if needed < uint32(unsafe.Sizeof(uintptr(0))) {
+		return nil, nil, nil, errors.New("fsutil: current token owner buffer too small")
+	}
+	ownerBuf := make([]byte, needed)
+	if err := windows.GetTokenInformation(tok, windows.TokenOwner, &ownerBuf[0], needed, &needed); err != nil {
+		return nil, nil, nil, fmt.Errorf("fsutil: query current token owner SID: %w", err)
+	}
+	type tokenOwner struct {
+		Owner *windows.SID
+	}
+	to := (*tokenOwner)(unsafe.Pointer(&ownerBuf[0]))
+	if to == nil || to.Owner == nil {
+		return nil, nil, nil, errors.New("fsutil: current token owner SID is nil")
+	}
+	tokenOwnerSID, err := to.Owner.Copy()
+	runtime.KeepAlive(ownerBuf)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("fsutil: copy current token owner SID: %w", err)
+	}
+
 	sysSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
-		return nil, nil, fmt.Errorf("fsutil: create LocalSystem SID: %w", err)
+		return nil, nil, nil, fmt.Errorf("fsutil: create LocalSystem SID: %w", err)
 	}
-	return tu.User.Sid, sysSID, nil
+	return tu.User.Sid, tokenOwnerSID, sysSID, nil
 }
 
 func openNoReparseHandle(path string, access uint32) (windows.Handle, bool, error) {
@@ -33,7 +60,7 @@ func openNoReparseHandle(path string, access uint32) (windows.Handle, bool, erro
 	}
 	h, err := windows.CreateFile(
 		pathPtr,
-		access,
+		access|windows.FILE_READ_ATTRIBUTES,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil,
 		windows.OPEN_EXISTING,
@@ -68,7 +95,7 @@ func RestrictOwnerOnly(path string) error {
 	}
 	defer windows.CloseHandle(h)
 
-	userSID, sysSID, err := currentUserAndSystemSIDs()
+	userSID, _, sysSID, err := currentOwnerAndSystemSIDs()
 	if err != nil {
 		return err
 	}
@@ -135,7 +162,7 @@ func VerifyOwnerOnlyPrincipals(path string) error {
 }
 
 func verifyOwnerOnlyACL(path string, requireProtected bool) error {
-	userSID, sysSID, err := currentUserAndSystemSIDs()
+	userSID, tokenOwnerSID, sysSID, err := currentOwnerAndSystemSIDs()
 	if err != nil {
 		return err
 	}
@@ -160,7 +187,7 @@ func verifyOwnerOnlyACL(path string, requireProtected bool) error {
 	if err != nil || ownerSID == nil {
 		return fmt.Errorf("fsutil: read owner SID for %s: %w", path, err)
 	}
-	if !ownerSID.Equals(userSID) && !ownerSID.Equals(sysSID) {
+	if !ownerSID.Equals(userSID) && !ownerSID.Equals(tokenOwnerSID) && !ownerSID.Equals(sysSID) {
 		return fmt.Errorf("fsutil: %s is owned by unauthorized principal %s", path, ownerSID.String())
 	}
 	ctrl, _, err := sd.Control()

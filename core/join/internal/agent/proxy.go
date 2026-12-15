@@ -555,11 +555,6 @@ func rejectBrowserProbe(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-const (
-	loopbackPeerCacheTTL        = 5 * time.Second
-	loopbackPeerCacheMaxEntries = 256
-)
-
 type connSameUserCheckCtxKey struct{}
 type loopbackPeerVerifiedCtxKey struct{}
 
@@ -631,7 +626,6 @@ func (a *Agent) verifyLoopbackTCPPeerForRequest(r *http.Request) (verified bool,
 		return false, nil, errors.New("nil request")
 	}
 	verifyFn := a.VerifyLocalDashboardPeer
-	isCustomHook := verifyFn != nil
 	if verifyFn == nil {
 		verifyFn = verifySameUserLoopbackTCPPeer
 	}
@@ -645,7 +639,8 @@ func (a *Agent) verifyLoopbackTCPPeerForRequest(r *http.Request) (verified bool,
 
 	// Fallback for real http.Server instances (e.g. httptest.NewServer) that did
 	// not wire ProxyConnContext: Go's net/http always populates LocalAddrContextKey
-	// on accepted TCP connections.
+	// on accepted TCP connections. Always verify directly without a 4-tuple TTL
+	// cache so ephemeral port reuse cannot bypass same-user authentication.
 	localAddr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
 	if !ok || localAddr == nil {
 		return false, nil, nil
@@ -654,41 +649,8 @@ func (a *Agent) verifyLoopbackTCPPeerForRequest(r *http.Request) (verified bool,
 	if rerr != nil || remoteAddr == nil {
 		return false, nil, errors.New("cannot resolve remote TCP peer address")
 	}
-
-	var cacheKey string
-	if !isCustomHook {
-		cacheKey = remoteAddr.String() + "->" + localAddr.String()
-		now := a.now()
-		a.peerAuthCacheMu.Lock()
-		if exp, hit := a.peerAuthCache[cacheKey]; hit && now.Before(exp) {
-			a.peerAuthCacheMu.Unlock()
-			return true, nil, nil
-		}
-		a.peerAuthCacheMu.Unlock()
-	}
-
 	if verr := verifyFn(remoteAddr, localAddr); verr != nil {
 		return false, nil, verr
-	}
-
-	if !isCustomHook {
-		now := a.now()
-		a.peerAuthCacheMu.Lock()
-		if a.peerAuthCache == nil {
-			a.peerAuthCache = make(map[string]time.Time)
-		}
-		if len(a.peerAuthCache) >= loopbackPeerCacheMaxEntries {
-			for k, exp := range a.peerAuthCache {
-				if !now.Before(exp) {
-					delete(a.peerAuthCache, k)
-				}
-			}
-			if len(a.peerAuthCache) >= loopbackPeerCacheMaxEntries {
-				clear(a.peerAuthCache)
-			}
-		}
-		a.peerAuthCache[cacheKey] = now.Add(loopbackPeerCacheTTL)
-		a.peerAuthCacheMu.Unlock()
 	}
 	return true, nil, nil
 }

@@ -553,8 +553,13 @@ func TestLocalDashboardPlainHTTPPermanentRedirect(t *testing.T) {
 
 func TestLocalDashboardRegisterDashboardHost(t *testing.T) {
 	origBackoff := localDashboardRegisterBackoff
+	origPending := localDashboardPendingPenLockInterval
 	localDashboardRegisterBackoff = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}
-	t.Cleanup(func() { localDashboardRegisterBackoff = origBackoff })
+	localDashboardPendingPenLockInterval = 10 * time.Millisecond
+	t.Cleanup(func() {
+		localDashboardRegisterBackoff = origBackoff
+		localDashboardPendingPenLockInterval = origPending
+	})
 
 	const zone = "demo.pens.example"
 	cfgBase := t.TempDir()
@@ -628,6 +633,50 @@ func TestLocalDashboardRegisterDashboardHost(t *testing.T) {
 	a.registerDashboardHostLoop(ctx, id.Label, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if oldHits.Load() != 1 {
 		t.Fatalf("expected 1 call on 404 from legacy server, got %d", oldHits.Load())
+	}
+
+	// Non-pending 403 stops immediately without retrying.
+	var permForbiddenHits atomic.Int32
+	permForbiddenSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		permForbiddenHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"error":"forbidden"}`)
+	}))
+	permForbiddenSrv.TLS = &tls.Config{Certificates: []tls.Certificate{homeCert}}
+	permForbiddenSrv.StartTLS()
+	defer permForbiddenSrv.Close()
+	a.DialMesh = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, permForbiddenSrv.Listener.Addr().String())
+	}
+	a.registerDashboardHostLoop(ctx, id.Label, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if permForbiddenHits.Load() != 1 {
+		t.Fatalf("expected 1 call on non-pending 403, got %d", permForbiddenHits.Load())
+	}
+
+	// Transient 403 "pending pen lock" retries past len(localDashboardRegisterBackoff) until approved.
+	var pendingHits atomic.Int32
+	var pendingRegistered atomic.Bool
+	pendingSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := pendingHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n <= 4 {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":"device pending pen lock approval"}`)
+			return
+		}
+		pendingRegistered.Store(true)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	pendingSrv.TLS = &tls.Config{Certificates: []tls.Certificate{homeCert}}
+	pendingSrv.StartTLS()
+	defer pendingSrv.Close()
+	a.DialMesh = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, pendingSrv.Listener.Addr().String())
+	}
+	a.registerDashboardHostLoop(ctx, id.Label, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if !pendingRegistered.Load() || pendingHits.Load() != 5 {
+		t.Fatalf("pending pen lock retry registered=%v hits=%d, want true and 5", pendingRegistered.Load(), pendingHits.Load())
 	}
 }
 

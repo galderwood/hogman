@@ -696,6 +696,16 @@ func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier
 			liveWho = who
 		}
 
+		// Bind verified peer nodePub to any active tracked session immediately
+		// before VerifyShareCaller so concurrent revocation sweeps close this
+		// session without a TOCTOU gap.
+		if sess := TrackedSessionFromContext(r.Context()); sess != nil {
+			if !sess.BindPeer(nodePub, "") {
+				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+		}
+
 		now := time.Now()
 		if nowFn != nil {
 			now = nowFn()

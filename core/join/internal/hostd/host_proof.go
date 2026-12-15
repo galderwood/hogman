@@ -25,8 +25,9 @@ const (
 	hostProofRateBurst      = 12.0
 	hostProofRatePerSec     = 2.0
 	hostProofMaxTrackedIPs  = 1024
-	hostProofRateEntryTTL   = 5 * time.Minute
-	maxHostProofConcurrent  = 8
+	hostProofRateEntryTTL         = 5 * time.Minute
+	maxHostProofConcurrent        = 24
+	maxHostProofPerPeerConcurrent = 2
 )
 
 type hostProofRateBucket struct {
@@ -343,6 +344,26 @@ func newHostProofHTTPHandler(
 	}
 	limiter := newHostProofIPRateLimiter(nowFn)
 	sem := make(chan struct{}, maxHostProofConcurrent)
+	var peerConcMu sync.Mutex
+	peerInFlight := make(map[netip.Addr]int)
+	acquirePeerSlot := func(ip netip.Addr) bool {
+		peerConcMu.Lock()
+		defer peerConcMu.Unlock()
+		if peerInFlight[ip] >= maxHostProofPerPeerConcurrent {
+			return false
+		}
+		peerInFlight[ip]++
+		return true
+	}
+	releasePeerSlot := func(ip netip.Addr) {
+		peerConcMu.Lock()
+		if n := peerInFlight[ip]; n <= 1 {
+			delete(peerInFlight, ip)
+		} else {
+			peerInFlight[ip] = n - 1
+		}
+		peerConcMu.Unlock()
+	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != penlockrt.HostProofPath {
@@ -380,6 +401,15 @@ func newHostProofHTTPHandler(
 			})
 			return
 		}
+		if !acquirePeerSlot(remoteIP) {
+			w.Header().Set("Retry-After", "1")
+			writeHostProofJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"ok":    false,
+				"error": "service busy",
+			})
+			return
+		}
+		defer releasePeerSlot(remoteIP)
 		select {
 		case sem <- struct{}{}:
 			defer func() { <-sem }()

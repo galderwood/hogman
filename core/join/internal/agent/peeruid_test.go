@@ -241,6 +241,15 @@ func TestPeerUIDParsers(t *testing.T) {
 		if _, ok := parseDarwinTCPPCBList64(raw[:len(raw)-50], loop4, 50000, loop4, 17000); ok {
 			t.Fatal("parseDarwinTCPPCBList64 must fail closed on truncated buffer")
 		}
+		// Zero-length or short record (< darwinXInpGenMinLen) must fail closed, not terminate cleanly.
+		for _, badLen := range []uint32{0, 16} {
+			badTail := make([]byte, darwinXInpGenMinLen)
+			binary.LittleEndian.PutUint32(badTail[0:4], badLen)
+			corrupt := append(append([]byte(nil), raw[:len(raw)-darwinXInpGenMinLen]...), badTail...)
+			if _, ok := parseDarwinTCPPCBList64(corrupt, loop4, 50000, loop4, 17000); ok {
+				t.Fatalf("parseDarwinTCPPCBList64 must fail closed on short xlen=%d", badLen)
+			}
+		}
 	})
 
 	t.Run("linux-proc-net-tcp-same-inode-dup-vs-conflict", func(t *testing.T) {

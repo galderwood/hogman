@@ -27,7 +27,14 @@ func verifySameUserLoopbackTCPPeer(remoteAddr, localAddr net.Addr) error {
 	}
 	myUID := uint32(myUIDInt)
 
-	raw, err := unix.SysctlRaw("net.inet.tcp.pcblist64")
+	const maxPCBSysctlAttempts = 4
+	var raw []byte
+	for attempt := 0; attempt < maxPCBSysctlAttempts; attempt++ {
+		raw, err = unix.SysctlRaw("net.inet.tcp.pcblist64")
+		if err == nil || !errors.Is(err, unix.ENOMEM) {
+			break
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("sysctl net.inet.tcp.pcblist64: %w", err)
 	}

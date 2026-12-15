@@ -289,16 +289,38 @@ func (rt *Router) CloseAllSessions() int {
 // session on this Router and immediately terminates sessions for any peer that
 // is revoked, expired, or blocked by a revlog gap or lock-pin violation.
 func (rt *Router) SweepRevokedSessions(verifier share.PenLockVerifier, nowUnix int64) int {
+	return rt.SweepRevokedSessionsWithSelf(verifier, [penlock.PubKeySize]byte{}, nowUnix)
+}
+
+// SweepRevokedSessionsWithSelf behaves like SweepRevokedSessions and, when
+// selfNodePub is non-zero and verifier supports device attestation checks,
+// also terminates active console sessions if this server's own KindServer
+// attestation is revoked or no longer valid.
+func (rt *Router) SweepRevokedSessionsWithSelf(verifier share.PenLockVerifier, selfNodePub [penlock.PubKeySize]byte, nowUnix int64) int {
 	if rt == nil || rt.sessions == nil || verifier == nil || !verifier.IsLocked() {
 		return 0
 	}
 	if checkLockPinViolation(verifier) != nil {
 		return rt.sessions.CloseAll()
 	}
-	return rt.sessions.SweepRevoked(func(nodePub [penlock.PubKeySize]byte) bool {
+	closed := rt.sessions.SweepRevoked(func(nodePub [penlock.PubKeySize]byte) bool {
 		_, err := verifier.VerifyShareCaller(nodePub, nowUnix)
 		return err == nil
 	})
+	if selfNodePub != ([penlock.PubKeySize]byte{}) {
+		rt.mu.RLock()
+		consoleFQDN := rt.consoleFQDN
+		rt.mu.RUnlock()
+		if consoleFQDN != "" {
+			if dv, ok := verifier.(deviceAttestationVerifier); ok {
+				selfDev, err := dv.VerifyDevice(selfNodePub, nowUnix)
+				if err != nil || selfDev.Attestation.Kind != penlock.KindServer {
+					closed += rt.sessions.CloseRoute(consoleFQDN)
+				}
+			}
+		}
+	}
+	return closed
 }
 
 // ConsoleSemaphore returns the Router's reserved console concurrency channel

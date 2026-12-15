@@ -198,7 +198,10 @@ func parseDarwinTCPPCBList64(buf []byte, peerIP netip.Addr, peerPort uint16, ser
 	total := uint64(len(buf))
 	for off+darwinXInpGenMinLen <= total {
 		xlen := uint64(binary.LittleEndian.Uint32(buf[off : off+4]))
-		if xlen <= darwinXInpGenMinLen {
+		if xlen < darwinXInpGenMinLen {
+			return 0, false
+		}
+		if xlen == darwinXInpGenMinLen {
 			// Trailing struct xinpgen terminator.
 			break
 		}

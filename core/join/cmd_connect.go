@@ -717,7 +717,8 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 	if err := RejectDisallowedSeedURL(raw); err != nil {
 		return err
 	}
-	hasPrimary := initialStatus.PrimaryPen != ""
+	primaryZone := activeOrPendingPrimaryPen(initialStatus)
+	hasPrimary := primaryZone != ""
 	if !r.customTokenParser && !hasPrimary && !o.noConsole {
 		kind, tok, _ := penlock.ClassifyJoinInput(link.TrimMatchingQuotes(raw))
 		if tok != nil {
@@ -750,7 +751,7 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 
 	if hasPrimary {
 		req.NoConsole = true
-		r.ui.Note("primary console pen is already %s — connecting %s as shares-only", initialStatus.PrimaryPen, req.Zone)
+		r.ui.Note("primary console pen is already %s — connecting %s as shares-only", primaryZone, req.Zone)
 	} else if o.noConsole {
 		req.NoConsole = true
 	} else {
@@ -772,7 +773,7 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 	// Re-check primary pen after stopping any running background daemon so we
 	// never race a concurrent change and never overwrite an existing primary pen.
 	curStatus := d.Status()
-	if curStatus.PrimaryPen != "" {
+	if activeOrPendingPrimaryPen(curStatus) != "" {
 		req.NoConsole = true
 	}
 
@@ -815,8 +816,11 @@ func (r *connectRunner) runConnect(ctx context.Context, hostsBase string, o opti
 		return nil
 	}
 
-	// Mount existing primary console handler before Start when staying in foreground.
+	// Mount existing primary console handler before Start when staying in foreground,
+	// and register a deferred factory so pending-Pen-Lock consoles activate seamlessly
+	// once approved.
 	if o.foreground && !sealed {
+		r.registerDeferredConsoleFactory(d, parseFn)
 		if primaryFQDN := activePrimaryConsoleFQDN(curStatus); primaryFQDN != "" && r.newRemoteConsole != nil {
 			srv, cerr := r.newRemoteConsole(d, parseFn, primaryFQDN)
 			if cerr != nil {
@@ -914,6 +918,7 @@ func (r *connectRunner) serveDaemonForeground(ctx context.Context, d connectDaem
 	parseFn := r.parseConnectToken(o.controlCA, o.gateDomain)
 	st := d.Status()
 	if !sealed {
+		r.registerDeferredConsoleFactory(d, parseFn)
 		if primaryFQDN := activePrimaryConsoleFQDN(st); primaryFQDN != "" && r.newRemoteConsole != nil {
 			srv, err := r.newRemoteConsole(d, parseFn, primaryFQDN)
 			if err != nil {
@@ -940,6 +945,27 @@ func (r *connectRunner) serveDaemonForeground(ctx context.Context, d connectDaem
 
 type connectDaemonIPC interface {
 	StartIPC() error
+}
+
+type connectDaemonConsoleFactory interface {
+	SetConsoleHandlerFactory(fn func(consoleFQDN string) (http.Handler, func() error, error))
+}
+
+func (r *connectRunner) registerDeferredConsoleFactory(d connectDaemon, parseFn console.ParseConnectTokenFunc) {
+	if r == nil || r.newRemoteConsole == nil || d == nil {
+		return
+	}
+	cf, ok := d.(connectDaemonConsoleFactory)
+	if !ok {
+		return
+	}
+	cf.SetConsoleHandlerFactory(func(consoleFQDN string) (http.Handler, func() error, error) {
+		srv, err := r.newRemoteConsole(d, parseFn, consoleFQDN)
+		if err != nil {
+			return nil, nil, err
+		}
+		return srv.Handler(), srv.Close, nil
+	})
 }
 
 func (r *connectRunner) waitForegroundDaemon(ctx context.Context, hostsBase string, d connectDaemon, consoleSrv consoleServer, sealed bool) error {
@@ -996,6 +1022,18 @@ func printEnrollOnlySummary(u *ui.UI, sum *hostd.PenSummary, hostsBase string, s
 	}
 }
 
+func activeOrPendingPrimaryPen(st hostd.DaemonStatus) string {
+	if st.PrimaryPen != "" {
+		return st.PrimaryPen
+	}
+	for _, p := range st.Pens {
+		if p.PendingConsole {
+			return p.Zone
+		}
+	}
+	return ""
+}
+
 func activePrimaryConsoleFQDN(st hostd.DaemonStatus) string {
 	if st.PrimaryPen == "" {
 		return ""
@@ -1014,6 +1052,8 @@ func printConnectSummary(u *ui.UI, sum *hostd.PenSummary, verbose bool) {
 	}
 	if sum.Primary && sum.ConsoleEnabled {
 		u.Say("\n✓ Connected this computer to %s", sum.Zone)
+	} else if sum.PendingConsole {
+		u.Say("\n✓ Connected this computer to %s (control panel activates after approval)", sum.Zone)
 	} else {
 		u.Say("\n✓ Connected this computer to %s (shares-only)", sum.Zone)
 	}

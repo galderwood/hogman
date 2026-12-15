@@ -42,6 +42,24 @@ func TestVerifyOwnerOnlyACLUnixRejectsSymlinksAndWidePerms(t *testing.T) {
 	if err := VerifyOwnerOnlyACL(sym); err == nil {
 		t.Fatal("VerifyOwnerOnlyACL accepted symlink")
 	}
+	// RestrictOwnerOnly must also refuse symlinks without mutating the target.
+	targetWide := filepath.Join(dir, "wide.txt")
+	if err := os.WriteFile(targetWide, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(targetWide, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symWide := filepath.Join(dir, "wide-link.txt")
+	if err := os.Symlink(targetWide, symWide); err != nil {
+		t.Fatal(err)
+	}
+	if err := RestrictOwnerOnly(symWide); err == nil {
+		t.Fatal("RestrictOwnerOnly accepted symlink")
+	}
+	if fi, err := os.Stat(targetWide); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("RestrictOwnerOnly mutated symlink target mode: err=%v perm=%04o", err, fi.Mode().Perm())
+	}
 
 	// A file owned by another UID (e.g. root-owned /etc/passwd if non-root) MUST fail.
 	if os.Geteuid() != 0 {

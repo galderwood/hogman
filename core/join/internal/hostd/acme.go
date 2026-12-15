@@ -423,9 +423,15 @@ func (m *MultiCertManager) getConfigForClient(chi *tls.ClientHelloInfo) (*tls.Co
 	if _, _, err := m.lookupHostEntry(chi); err != nil {
 		return nil, err
 	}
-	// Return (nil, nil) so crypto/tls continues using the parent TLSConfig
-	// (with SessionTicketsDisabled: true and GetCertificate: m.getCertificate).
-	return nil, nil
+	// Return a fresh per-handshake *tls.Config so callers mutating the outer
+	// TLSConfig (for example re-enabling session tickets) cannot bypass
+	// SessionTicketsDisabled or SNI enforcement.
+	return &tls.Config{
+		MinVersion:             tls.VersionTLS12,
+		NextProtos:             []string{"h2", "http/1.1"},
+		SessionTicketsDisabled: true,
+		GetCertificate:         m.getCertificate,
+	}, nil
 }
 
 func (m *MultiCertManager) getCertificate(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {

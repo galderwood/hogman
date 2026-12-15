@@ -30,9 +30,9 @@ func TestWriteFileAtomicWindowsOwnerOnlyDACL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWellKnownSid(WinWorldSid): %v", err)
 	}
-	userSID, _, err := currentUserAndSystemSIDs()
+	userSID, _, _, err := currentOwnerAndSystemSIDs()
 	if err != nil {
-		t.Fatalf("currentUserAndSystemSIDs: %v", err)
+		t.Fatalf("currentOwnerAndSystemSIDs: %v", err)
 	}
 	var pinner runtime.Pinner
 	pinner.Pin(userSID)

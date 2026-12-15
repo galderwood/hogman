@@ -10,11 +10,14 @@ import (
 )
 
 // RestrictOwnerOnly locks path to owner-only permissions (0700 for directories,
-// 0600 for regular files).
+// 0600 for regular files), refusing symlinks fail-closed.
 func RestrictOwnerOnly(path string) error {
-	fi, err := os.Stat(path)
+	fi, err := os.Lstat(path)
 	if err != nil {
 		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("fsutil: refusing symlink %s", path)
 	}
 	mode := os.FileMode(0o600)
 	if fi.IsDir() {

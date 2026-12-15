@@ -985,3 +985,58 @@ func TestResolveSiteEqualSeqNonOverrideTieFailsClosed_HGA005(t *testing.T) {
 		t.Fatalf("owner_override=true equal-seq = (%+v, %v), want srvA override", resOverride, err)
 	}
 }
+
+func TestDemotedAdminDelegatedDevicesSurviveButKickRevokes_HGA001(t *testing.T) {
+	fx := newFixture(t)
+	aliceID := mustUUIDv7(t)
+	alicePub, alicePriv := mustKeypair(t)
+	directAdminNode := makeNodeKey(0x81)
+	delegatedPersonalNode := makeNodeKey(0x82)
+	delegatedServerNode := makeNodeKey(0x83)
+
+	directAdminRaw := fx.signDirectDevice(fx.owner1Prv, directAdminNode, aliceID, "alice", penlock.KindPersonal, penlock.RoleAdmin, 1, fx.head, fx.now-60, fx.now+3600)
+	delRaw := fx.signDelegation(aliceID, "alice", alicePub, []string{penlock.KindPersonal, penlock.KindServer}, fx.now-60, fx.now+3600)
+	delPersonalRaw := fx.signDelegatedDevice(alicePriv, delRaw, delegatedPersonalNode, aliceID, "alice", penlock.KindPersonal, 1, fx.now-30, fx.now+3600)
+	delServerRaw := fx.signDelegatedDevice(alicePriv, delRaw, delegatedServerNode, aliceID, "alice", penlock.KindServer, 1, fx.now-30, fx.now+3600)
+
+	// Demote Alice from admin to member (MinRoleEpoch = 2).
+	demoteEntry := fx.signRevEntry(fx.owner1Prv, 1, [32]byte{}, fx.genesis, fx.now, penlock.RevocationTarget{
+		TargetType:   penlock.RevTargetMember,
+		MemberID:     aliceID,
+		MinRoleEpoch: 2,
+	})
+	revDemoted, _, err := ApplyRevocationEntry(fx.snap, NewRevocationState(), demoteEntry, fx.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Old direct RoleAdmin attestation at RoleEpoch=1 MUST be revoked.
+	if _, err := VerifyDeviceAttestation(fx.snap, revDemoted, directAdminRaw, directAdminNode, fx.now, 0); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("demoted admin direct RoleEpoch=1 = %v, want ErrRevoked", err)
+	}
+	// Delegated personal and server devices (Role=="", RoleEpoch==1) MUST stay valid!
+	vdPers, err := VerifyDeviceAttestation(fx.snap, revDemoted, delPersonalRaw, delegatedPersonalNode, fx.now, 0)
+	if err != nil || vdPers.EffectiveRole != penlock.RoleMember || !vdPers.IsDelegated {
+		t.Fatalf("demoted admin delegated personal device must stay valid: vd=%+v err=%v", vdPers, err)
+	}
+	vdSrv, err := VerifyDeviceAttestation(fx.snap, revDemoted, delServerRaw, delegatedServerNode, fx.now, 0)
+	if err != nil || vdSrv.Attestation.Kind != penlock.KindServer || !vdSrv.IsDelegated {
+		t.Fatalf("demoted admin delegated server device must stay valid: vd=%+v err=%v", vdSrv, err)
+	}
+
+	// Permanent kick (MinRoleEpoch == 0) MUST still immediately revoke ALL delegated devices!
+	kickEntry := fx.signRevEntry(fx.owner1Prv, 2, penlock.HashCanonicalEntry(demoteEntry), fx.genesis, fx.now+1, penlock.RevocationTarget{
+		TargetType: penlock.RevTargetMember,
+		MemberID:   aliceID,
+	})
+	revKicked, _, err := ApplyRevocationEntry(fx.snap, revDemoted, kickEntry, fx.now+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyDeviceAttestation(fx.snap, revKicked, delPersonalRaw, delegatedPersonalNode, fx.now+1, 0); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("kicked member delegated personal device = %v, want ErrRevoked", err)
+	}
+	if _, err := VerifyDeviceAttestation(fx.snap, revKicked, delServerRaw, delegatedServerNode, fx.now+1, 0); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("kicked member delegated server device = %v, want ErrRevoked", err)
+	}
+}

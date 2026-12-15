@@ -620,6 +620,12 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 		}
 		return cfg.Verifier.VerifyShareCaller(cfg.SelfNodePubKey, nowUnix)
 	}
+	verifyCallerDevice := func(livePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+		if mv, ok := cfg.Verifier.(memberBoundDeviceVerifier); ok {
+			return mv.VerifyDeviceForMember(livePub, cfg.OwnerMemberUID, nowUnix)
+		}
+		return cfg.Verifier.VerifyShareCaller(livePub, nowUnix)
+	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 1. Strip all inbound X-Hogman-* headers and trailers unconditionally.
@@ -691,13 +697,15 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 
 		// 9. Cryptographically verify caller attestation via Pen Lock (retrying once
 		// after a rate-limited on-demand sync on retryable freshness errors only).
-		vd, err := cfg.Verifier.VerifyShareCaller(livePub, nowFn().Unix())
+		// Bind lookup to cfg.OwnerMemberUID when supported so a competing active
+		// member cannot DoS the console owner via ErrDeviceAttestationConflict.
+		vd, err := verifyCallerDevice(livePub, nowFn().Unix())
 		if err != nil && isRetryablePenLockAuthErr(err) && tryOnDemandSync(r.Context()) {
 			if !cfg.Verifier.IsLocked() || checkLockPinViolation(cfg.Verifier) != nil {
 				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
 				return
 			}
-			vd, err = cfg.Verifier.VerifyShareCaller(livePub, nowFn().Unix())
+			vd, err = verifyCallerDevice(livePub, nowFn().Unix())
 		}
 		if err != nil {
 			if errors.Is(err, verify.ErrRevLogGap) {

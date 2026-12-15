@@ -58,6 +58,15 @@ const (
 	// on both save and load of persisted PinState.
 	MaxPinStateBytes = 8 << 20
 
+	// MaxDelegatedDevicesPerMember bounds how many delegated DeviceAttestation
+	// slots any single member_pubkey may occupy in PinState (HGA-001 DoS cap).
+	MaxDelegatedDevicesPerMember = 64
+
+	// MaxTotalDelegatedDevices bounds total delegated DeviceAttestation slots
+	// across all members in PinState so delegated spam cannot exhaust
+	// MaxPinStateBytes and wedge revocation persistence.
+	MaxTotalDelegatedDevices = 1024
+
 	memberPrivPrefix           = "mpriv:"
 	maxMemberPrivBytes         = 4096
 	maxMemberSigCredBytes      = 4096
@@ -511,12 +520,27 @@ func (st *PinState) Validate() error {
 			return fmt.Errorf("%w: revocation_entries[%d]: %v", ErrInvalidPinState, i, err)
 		}
 	}
+	delegatedPerMember := make(map[string]int)
+	totalDelegated := 0
 	for k, b64 := range st.DeviceAttestations {
-		if _, _, _, ok := ParseDeviceAttestationKey(k); !ok {
+		isDirect, memberPubHex, _, ok := ParseDeviceAttestationKey(k)
+		if !ok {
 			return fmt.Errorf("%w: invalid device_attestations key %q", ErrInvalidPinState, k)
 		}
 		if _, err := validateBase64Blob(b64); err != nil {
 			return fmt.Errorf("%w: device_attestations[%q]: %v", ErrInvalidPinState, k, err)
+		}
+		if !isDirect {
+			totalDelegated++
+			if totalDelegated > MaxTotalDelegatedDevices {
+				return fmt.Errorf("%w: delegated device_attestations exceeds max total cap (%d)", ErrInvalidPinState, MaxTotalDelegatedDevices)
+			}
+			if memberPubHex != "" {
+				delegatedPerMember[memberPubHex]++
+				if delegatedPerMember[memberPubHex] > MaxDelegatedDevicesPerMember {
+					return fmt.Errorf("%w: delegated device_attestations for member %s exceeds cap (%d)", ErrInvalidPinState, memberPubHex, MaxDelegatedDevicesPerMember)
+				}
+			}
 		}
 	}
 	for k, b64 := range st.MemberDelegations {
@@ -750,13 +774,19 @@ func (st *PinState) RebuildRevocationStateWithOrphans(snap verify.AuthoritySnaps
 		if err != nil {
 			if errors.Is(err, verify.ErrOffCanonicalChain) || errors.Is(err, verify.ErrKeyAddedAUMMismatch) {
 				// L-02: If a concurrent TKA fork pruned this entry's original
-				// key_added_aum, retain its revocations ONLY if the signer key is
-				// genuinely active & introduced on the winning fork and the raw
-				// Ed25519 signature verifies. Untrusted/removed keys fail closed.
-				forkRev, verdict, forkErr := verify.ApplyPersistedForkOrphanedRevocationEntry(snap, rev, raw, nowUnix)
+				// key_added_aum, retain its revocations monotonically ONLY if the
+				// signer key was legitimately introduced on snap's winning canonical
+				// chain (replaySnap, so later removing that key never bricks reload)
+				// and the raw Ed25519 signature verifies. Keys only on the losing
+				// fork fail closed.
+				forkRev, verdict, forkErr := verify.ApplyPersistedForkOrphanedRevocationEntry(replaySnap, rev, raw, nowUnix)
 				if forkErr == nil {
 					rev = forkRev
-					orphanedSet[hex.EncodeToString(verdict.Entry.SignerKeyID)] = true
+					var signerID [penlock.PubKeySize]byte
+					copy(signerID[:], verdict.Entry.SignerKeyID)
+					if _, active := snap.ActiveKeyIDs[signerID]; active && !snap.PermanentlyRemovedKeyIDs[signerID] {
+						orphanedSet[hex.EncodeToString(verdict.Entry.SignerKeyID)] = true
+					}
 					continue
 				}
 			}

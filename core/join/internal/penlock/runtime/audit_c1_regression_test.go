@@ -387,6 +387,126 @@ func TestVerifyNonFirstGenesisPinPreservesStateOnRetry_HGA018(t *testing.T) {
 	if err := fx.mgr.VerifyNonFirstGenesisPin(ctx, fx.lc, wrongGenesis, "demo.example.net", fx.corePub); !errors.Is(err, ErrGenesisPinMismatch) {
 		t.Fatalf("VerifyNonFirstGenesisPin(wrong genesis) = %v, want ErrGenesisPinMismatch", err)
 	}
+
+	// Low #10: A latched in-memory pinViolationErr MUST fail closed at entry of
+	// VerifyNonFirstGenesisPin and never be cleared by a valid retry.
+	fx.mgr.mu.Lock()
+	fx.mgr.pinViolationErr = ErrLockPinViolation
+	fx.mgr.mu.Unlock()
+	if err := fx.mgr.VerifyNonFirstGenesisPin(ctx, fx.lc, fx.genesis, "demo.example.net", fx.corePub); !errors.Is(err, ErrLockPinViolation) {
+		t.Fatalf("VerifyNonFirstGenesisPin(latched violation) = %v, want ErrLockPinViolation", err)
+	}
+	if !errors.Is(fx.mgr.LockPinViolation(), ErrLockPinViolation) {
+		t.Fatal("VerifyNonFirstGenesisPin cleared latched pinViolationErr!")
+	}
+}
+
+func TestDelegatedDeviceAttestationCapsEnforced_HGA001(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	fx := newManagerFixture(t, false)
+	aliceID := mustTestUUIDv7(t)
+	bobID := mustTestUUIDv7(t)
+	alicePub, alicePriv, _ := ed25519.GenerateKey(rand.Reader)
+	bobPub, bobPriv, _ := ed25519.GenerateKey(rand.Reader)
+
+	aliceDel := fx.signDelegation(t, fx.ownerPriv, alicePub, aliceID, "alice", fx.now-1000, fx.now+3600)
+	bobDel := fx.signDelegation(t, fx.ownerPriv, bobPub, bobID, "bob", fx.now-1000, fx.now+3600)
+	head, _ := decodeHexExact32(fx.mgr.PinStateSnapshot().HeadAUMHash)
+
+	var devB64s []string
+	var aliceNewestKey string
+	var aliceOldestKey string
+	for i := range MaxDelegatedDevicesPerMember + 16 {
+		var nk [32]byte
+		nk[0] = 0x10
+		nk[1] = byte(i)
+		raw, err := penlock.SignDeviceAttestation(alicePriv, penlock.DeviceAttestation{
+			PenZone:    "demo.example.net",
+			TKAStateID: fx.stateID[:],
+			NodePubKey: nk[:],
+			MemberID:   aliceID,
+			Handle:     "alice",
+			Kind:       penlock.KindPersonal,
+			RoleEpoch:  1,
+			TKAHead:    head[:],
+			IssuedAt:   fx.now - 500 + int64(i),
+			ExpiresAt:  fx.now + 3600,
+			Delegation: aliceDel,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(nk[:]))
+		if i == 0 {
+			aliceOldestKey = k
+		}
+		if i == MaxDelegatedDevicesPerMember+15 {
+			aliceNewestKey = k
+		}
+		devB64s = append(devB64s, base64.StdEncoding.EncodeToString(raw))
+	}
+	bobNode := makeTestHash(0x91)
+	bobAtt, err := penlock.SignDeviceAttestation(bobPriv, penlock.DeviceAttestation{
+		PenZone:    "demo.example.net",
+		TKAStateID: fx.stateID[:],
+		NodePubKey: bobNode[:],
+		MemberID:   bobID,
+		Handle:     "bob",
+		Kind:       penlock.KindPersonal,
+		RoleEpoch:  1,
+		TKAHead:    head[:],
+		IssuedAt:   fx.now - 800,
+		ExpiresAt:  fx.now + 3600,
+		Delegation: bobDel,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	devB64s = append(devB64s, base64.StdEncoding.EncodeToString(bobAtt))
+
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state" {
+			b, _ := json.Marshal(map[string]any{
+				"member_delegations":  []string{base64.StdEncoding.EncodeToString(aliceDel), base64.StdEncoding.EncodeToString(bobDel)},
+				"device_attestations": devB64s,
+			})
+			return jsonHTTPResponse(http.StatusOK, string(b)), nil
+		}
+		return jsonHTTPResponse(http.StatusOK, `{"ok":true}`), nil
+	})}
+
+	if _, err := fx.mgr.SyncFromControl(ctx, hc, "demo.example.net"); err != nil {
+		t.Fatalf("SyncFromControl(spam): %v", err)
+	}
+	snapPin := fx.mgr.PinStateSnapshot()
+	aliceCount := 0
+	for k := range snapPin.DeviceAttestations {
+		isDirect, mpHex, _, ok := ParseDeviceAttestationKey(k)
+		if ok && !isDirect && mpHex == hex.EncodeToString(alicePub) {
+			aliceCount++
+		}
+	}
+	if aliceCount != MaxDelegatedDevicesPerMember {
+		t.Fatalf("Alice delegated count = %d, want capped %d", aliceCount, MaxDelegatedDevicesPerMember)
+	}
+	if _, keptNewest := snapPin.DeviceAttestations[aliceNewestKey]; !keptNewest {
+		t.Fatal("expected newest Alice delegated entry to be retained")
+	}
+	if _, keptOldest := snapPin.DeviceAttestations[aliceOldestKey]; keptOldest {
+		t.Fatal("expected oldest Alice delegated entry to be evicted")
+	}
+	if _, err := fx.mgr.VerifyShareCaller(bobNode, fx.now); err != nil {
+		t.Fatalf("Bob's device must remain intact despite Alice's spam: %v", err)
+	}
+
+	// PinState.Validate() MUST also reject an uncapped PinState (> MaxDelegatedDevicesPerMember).
+	uncapped := snapPin.Clone()
+	extraNode := makeTestHash(0xf2)
+	uncapped.DeviceAttestations[DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(extraNode[:]))] = devB64s[0]
+	if err := uncapped.Validate(); !errors.Is(err, ErrInvalidPinState) {
+		t.Fatalf("PinState.Validate(over per-member cap) = %v, want ErrInvalidPinState", err)
+	}
 }
 
 func TestNoFollowSymlinkRefusalAndWipePendingInit_L01(t *testing.T) {
@@ -639,20 +759,81 @@ func TestCheckLockPinHandlesForkOrphanedRevLogKeyAddedAUM_L02(t *testing.T) {
 	if activeEntries := mgr.ActiveRevocationEntries(); len(activeEntries) != 0 {
 		t.Fatalf("ActiveRevocationEntries should omit off-canonical fork-orphaned entry, got %d", len(activeEntries))
 	}
-	// 4. Reloading Manager from disk MUST ALSO succeed cleanly and preserve K2's revocation!
-	reloaded, err := NewManager(dir, func() time.Time { return time.Unix(now, 0) })
+	// 4. Medium #8: Because fork-orphaned replay applied K2's revocation targets
+	//    WITHOUT polluting K2's winning-fork revlog cursor, K2 issuing a fresh
+	//    seq=1 entry citing addK2HashB on Branch B MUST succeed with zero false
+	//    equivocation and zero gap!
+	addK2HashB := aumsB1[0].Hash()
+	revokedMemberB := mustTestUUIDv7(t)
+	k2WinRevRaw, err := penlock.SignRevocationEntry(k2Priv, penlock.RevocationEntry{
+		PenZone:     "demo.example.net",
+		TKAStateID:  sid[:],
+		Seq:         1,
+		PrevHash:    make([]byte, penlock.HashSize),
+		KeyAddedAUM: addK2HashB[:],
+		IssuedAt:    now + 10,
+		Revocations: []penlock.RevocationTarget{{TargetType: penlock.RevTargetMember, MemberID: revokedMemberB}},
+	})
 	if err != nil {
-		t.Fatalf("NewManager reload after fork-orphaned revlog: %v", err)
+		t.Fatal(err)
+	}
+	if accepted, _, err := mgr.IngestRevocationEntries([][]byte{k2WinRevRaw}); err != nil || accepted != 1 {
+		t.Fatalf("IngestRevocationEntries(K2 winning fork seq=1) = (%d, %v)", accepted, err)
+	}
+	_, snapWin, revWin, err := mgr.Snapshots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var k2ID [penlock.PubKeySize]byte
+	copy(k2ID[:], k2Pub)
+	if stK2 := revWin.Signers[k2ID]; stK2 == nil || stK2.MaxSeq != 1 || stK2.HasGap || stK2.EquivocationDetected {
+		t.Fatalf("K2 winning-fork revlog state polluted by fork-orphaned entry: %+v", stK2)
+	}
+	if !revWin.IsMemberPermanentlyRevoked(revokedMember) || !revWin.IsMemberPermanentlyRevoked(revokedMemberB) {
+		t.Fatal("expected BOTH fork-orphaned and winning-fork K2 revocations enforced")
+	}
+	if revWin.HasActiveGap(snapWin) {
+		t.Fatal("unexpected revlog gap on winning fork")
+	}
+
+	// 5. Medium #8: Removing K2 from Branch B later MUST NOT brick CheckLockPin
+	//    or NewManager reload, MUST preserve K2's fork-orphaned revocation, and
+	//    MUST clear the active-signer orphan warning!
+	upBRemoveK2 := authB.NewUpdater(k1TL)
+	if err := upBRemoveK2.RemoveKey(k2KeyB.MustID()); err != nil {
+		t.Fatal(err)
+	}
+	aumsRemoveK2, err := upBRemoveK2.Finalize(storeB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := authB.Inform(storeB, aumsRemoveK2); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.CheckLockPin(ctx, lc, func() { meshClosed = true }); err != nil {
+		t.Fatalf("CheckLockPin after removing fork-orphaned signer K2 must NOT brick host: %v", err)
+	}
+	if meshClosed {
+		t.Fatal("CheckLockPin closed mesh after legitimately removing fork-orphaned signer K2")
+	}
+	if wAfterRm := mgr.Warnings(now + 20); wAfterRm.OrphanedRevLogWarning {
+		t.Fatalf("expected OrphanedRevLogWarning cleared once K2 is removed, got %+v", wAfterRm)
+	}
+
+	// 6. Reloading Manager from disk MUST ALSO succeed cleanly and preserve K2's revocation!
+	reloaded, err := NewManager(dir, func() time.Time { return time.Unix(now+20, 0) })
+	if err != nil {
+		t.Fatalf("NewManager reload after fork-orphaned revlog + K2 removal: %v", err)
 	}
 	_, _, revReloaded, err := reloaded.Snapshots()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !revReloaded.IsMemberPermanentlyRevoked(revokedMember) {
-		t.Fatal("reloaded Manager lost fork-orphaned K2 revocation")
+	if !revReloaded.IsMemberPermanentlyRevoked(revokedMember) || !revReloaded.IsMemberPermanentlyRevoked(revokedMemberB) {
+		t.Fatal("reloaded Manager lost K2 revocations after removal")
 	}
 
-	// 5. Conversely, a rogue key NOT active in the winning TKA fork MUST STILL fail closed!
+	// 7. Conversely, a rogue key NOT introduced on the winning TKA fork MUST STILL fail closed!
 	rogueRevRaw, err := penlock.SignRevocationEntry(kRoguePriv, penlock.RevocationEntry{
 		PenZone:     "demo.example.net",
 		TKAStateID:  sid[:],

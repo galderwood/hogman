@@ -1406,6 +1406,9 @@ func (m *Manager) VerifyNonFirstGenesisPin(
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.pinViolationErr != nil {
+		return m.pinViolationErr
+	}
 	var existing *PinState
 	if m.state != nil && m.state.Enabled {
 		if m.state.GenesisAUMHash != genesisHex || m.state.TKAStateID != stateIDHex || m.state.PenZone != penZone {
@@ -1627,6 +1630,9 @@ func (m *Manager) MergeLocalDeviceAttestation(raw []byte) error {
 		storeKey = DirectDeviceKey(nodeHex)
 	}
 	nextState.DeviceAttestations[storeKey] = base64.StdEncoding.EncodeToString(raw)
+	if vd.IsDelegated {
+		enforceDelegatedDeviceCaps(nextState.DeviceAttestations)
+	}
 	if !vd.IsDelegated {
 		nextState.OwnerWatermarkUnix = verify.AdvanceOwnerWatermark(nextState.OwnerWatermarkUnix, vd.Attestation.IssuedAt, nowUnix, true)
 		if nowUnix > nextState.LastSyncedUnix {
@@ -2003,6 +2009,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 			sawFreshVerified = true
 		}
 	}
+	enforceDelegatedDeviceCaps(nextState.DeviceAttestations)
 
 	// 4. Merge verified SiteAttestations (direct and member stored separately;
 	//    defers IsNodePubKeyRevoked so a revoked winning host or owner_override
@@ -2744,6 +2751,199 @@ func IsActiveDirectSiteWinner(
 		bytes.Equal(res.Site.Attestation.NodePubKey, sa.NodePubKey) &&
 		res.Site.Attestation.MemberID == sa.MemberID &&
 		res.Site.Attestation.OwnerOverride == sa.OwnerOverride
+}
+
+// enforceDelegatedDeviceCaps bounds delegated DeviceAttestation storage in
+// devMap per member_pubkey (MaxDelegatedDevicesPerMember) and globally
+// (MaxTotalDelegatedDevices), keeping the newest IssuedAt entries per member
+// and trimming from the largest members first on global overflow so a single
+// malicious member cannot exhaust MaxPinStateBytes or evict honest members.
+func enforceDelegatedDeviceCaps(devMap map[string]string) {
+	if len(devMap) == 0 {
+		return
+	}
+	type delEntry struct {
+		key      string
+		issuedAt int64
+	}
+	byMember := make(map[string][]delEntry)
+	total := 0
+	for k, b64 := range devMap {
+		isDirect, memberPubHex, _, ok := ParseDeviceAttestationKey(k)
+		if !ok || isDirect {
+			continue
+		}
+		var issuedAt int64
+		if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
+			if att, err := penlock.DecodeDeviceAttestation(raw); err == nil {
+				issuedAt = att.IssuedAt
+			}
+		}
+		byMember[memberPubHex] = append(byMember[memberPubHex], delEntry{key: k, issuedAt: issuedAt})
+		total++
+	}
+	if total == 0 {
+		return
+	}
+	// Sort each member's entries oldest-first (deterministic tie-break by key).
+	sortOldestFirst := func(entries []delEntry) {
+		slices.SortFunc(entries, func(a, b delEntry) int {
+			if a.issuedAt != b.issuedAt {
+				if a.issuedAt < b.issuedAt {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.key, b.key)
+		})
+	}
+	// 1. Enforce per-member cap, evicting oldest first.
+	for memberPubHex, entries := range byMember {
+		sortOldestFirst(entries)
+		if memberPubHex != "" && len(entries) > MaxDelegatedDevicesPerMember {
+			drop := len(entries) - MaxDelegatedDevicesPerMember
+			for _, e := range entries[:drop] {
+				delete(devMap, e.key)
+				total--
+			}
+			entries = entries[drop:]
+		}
+		byMember[memberPubHex] = entries
+	}
+	// 2. Enforce global cap, evicting the oldest entry from the member with the
+	//    largest current footprint first so spammy members cannot evict quiet ones.
+	for total > MaxTotalDelegatedDevices {
+		var (
+			victimMember string
+			victimCount  int
+			victimOldest int64
+		)
+		for memberPubHex, entries := range byMember {
+			if len(entries) == 0 {
+				continue
+			}
+			if victimMember == "" ||
+				len(entries) > victimCount ||
+				(len(entries) == victimCount && entries[0].issuedAt < victimOldest) ||
+				(len(entries) == victimCount && entries[0].issuedAt == victimOldest && memberPubHex < victimMember) {
+				victimMember = memberPubHex
+				victimCount = len(entries)
+				victimOldest = entries[0].issuedAt
+			}
+		}
+		if victimMember == "" {
+			break
+		}
+		entries := byMember[victimMember]
+		delete(devMap, entries[0].key)
+		byMember[victimMember] = entries[1:]
+		total--
+	}
+}
+
+// IsRevivableDirectSiteWinner reports whether a cached direct Owner-signed
+// SiteAttestation sa is eligible to be revived (re-signed after expiry) without
+// resurrecting an unshared, migrated, or conflicting site binding (HGA-005).
+// Unlike IsActiveDirectSiteWinner, it evaluates all signature-valid, non-revoked
+// cached candidates for sa.FQDN while ignoring attestation expiry.
+func IsRevivableDirectSiteWinner(
+	st *PinState,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	sa penlock.SiteAttestation,
+) bool {
+	if st == nil || len(sa.Delegation) != 0 {
+		return false
+	}
+	if st.MinObservedSiteSeq[sa.FQDN] > sa.SiteSeq {
+		return false
+	}
+	// Build historical non-removed owner key lookup (same revivability rule as revive).
+	revivableOwnerPub := func(signerKeyID []byte) (ed25519.PublicKey, bool) {
+		if len(signerKeyID) != penlock.PubKeySize {
+			return nil, false
+		}
+		var kid [penlock.PubKeySize]byte
+		copy(kid[:], signerKeyID)
+		if snap.PermanentlyRemovedKeyIDs[kid] {
+			return nil, false
+		}
+		if pub, ok := snap.ActiveKeyIDs[kid]; ok {
+			return pub, true
+		}
+		for _, entry := range snap.CanonicalChain {
+			if slices.Contains(entry.AddedKeyIDs, kid) {
+				return ed25519.PublicKey(bytes.Clone(kid[:])), true
+			}
+		}
+		return nil, false
+	}
+
+	cands := CollectSiteCandidates(st, sa.FQDN)
+	for _, raw := range cands {
+		cand, err := penlock.DecodeSiteAttestation(raw)
+		if err != nil || cand.FQDN != sa.FQDN || cand.PenZone != snap.PenZone || !bytes.Equal(cand.TKAStateID, snap.TKAStateID[:]) {
+			continue
+		}
+		if rev.IsMemberPermanentlyRevoked(cand.MemberID) || rev.IsSiteRevoked(sa.FQDN, cand.SiteSeq) {
+			continue
+		}
+		if len(cand.Delegation) == 0 {
+			pub, ok := revivableOwnerPub(cand.SignerKeyID)
+			if !ok || cand.VerifySignature(pub) != nil {
+				continue
+			}
+		} else {
+			if cand.OwnerOverride {
+				continue
+			}
+			del, derr := penlock.DecodeMemberDelegation(cand.Delegation)
+			if derr != nil || del.PenZone != snap.PenZone || !bytes.Equal(del.TKAStateID, snap.TKAStateID[:]) {
+				continue
+			}
+			if cand.MemberID != del.MemberID || !bytes.Equal(cand.SignerKeyID, del.MemberPubKey) || cand.ExpiresAt > del.ExpiresAt {
+				continue
+			}
+			if penlock.ValidateSiteFQDNForDelegation(sa.FQDN, snap.PenZone, del.Handle) != nil {
+				continue
+			}
+			var mp [penlock.PubKeySize]byte
+			copy(mp[:], del.MemberPubKey)
+			if rev.IsMemberPermanentlyRevoked(del.MemberID) || rev.IsMemberPubKeyRevoked(mp) {
+				continue
+			}
+			ownerPub, ok := revivableOwnerPub(del.SignerKeyID)
+			if !ok || del.VerifySignature(ownerPub) != nil {
+				continue
+			}
+			if cand.VerifySignature(ed25519.PublicKey(del.MemberPubKey)) != nil {
+				continue
+			}
+		}
+
+		sameTarget := bytes.Equal(cand.NodePubKey, sa.NodePubKey) && cand.MemberID == sa.MemberID
+		if sa.OwnerOverride {
+			if len(cand.Delegation) == 0 && cand.OwnerOverride {
+				if cand.SiteSeq > sa.SiteSeq {
+					return false
+				}
+				if cand.SiteSeq == sa.SiteSeq && !sameTarget {
+					return false
+				}
+			}
+		} else {
+			if len(cand.Delegation) == 0 && cand.OwnerOverride {
+				return false
+			}
+			if cand.SiteSeq > sa.SiteSeq {
+				return false
+			}
+			if cand.SiteSeq == sa.SiteSeq && !sameTarget {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // RunAutoResign executes guarded background Layer 2 artifact renewal:

@@ -65,10 +65,15 @@ func ApplyRevocationEntry(
 //
 // It strictly fails closed unless:
 //   - entry decodes canonically with matching PenZone and TKAStateID,
-//   - entry.SignerKeyID is an ACTIVE, non-removed authority key in snap,
+//   - entry.SignerKeyID is trusted in snap (the local historical replay snapshot
+//     of keys introduced on the winning canonical Head -> ... -> Genesis chain),
 //   - entry.SignerKeyID was legitimately introduced on snap's winning canonical
 //     Head -> ... -> Genesis chain, and
 //   - entry's Ed25519 signature verifies over the original canonical CBOR bytes.
+//
+// Fork-orphaned entries apply their revocation targets monotonically WITHOUT
+// mutating state.Signers[signerID] (MaxSeq / LastHash / Buffered / HasGap /
+// EquivocationDetected), leaving the signer's winning-fork revlog cursor clean.
 func ApplyPersistedForkOrphanedRevocationEntry(
 	snap AuthoritySnapshot,
 	state RevocationState,
@@ -107,7 +112,16 @@ func ApplyPersistedForkOrphanedRevocationEntry(
 	if err := entry.VerifySignature(pub); err != nil {
 		return state, RevocationVerdict{}, err
 	}
-	return applyVerifiedRevocationEntry(state, entry, signerID, rawBytes, now)
+
+	entryHash := penlock.HashCanonicalEntry(rawBytes)
+	watermarkEligible := now > 0 && entry.IssuedAt-now <= penlock.MaxClockSkewSeconds
+	next := state.Clone()
+	applyTargets(&next, entry.Revocations)
+	return next, RevocationVerdict{
+		Entry:             entry,
+		EntryHash:         entryHash,
+		WatermarkEligible: watermarkEligible,
+	}, nil
 }
 
 func applyVerifiedRevocationEntry(

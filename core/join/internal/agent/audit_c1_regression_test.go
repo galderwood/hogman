@@ -271,10 +271,11 @@ type auditRemoveKeyTKAClient struct {
 	signer       key.TLPrivate
 	mem          *tka.Mem
 	auth         *tka.Authority
-	stateID1     uint64
-	events       []string
-	signedNodes  []key.NodePublic
-	failSignNode *key.NodePublic
+	stateID1      uint64
+	events        []string
+	signedNodes   []key.NodePublic
+	failSignNode  *key.NodePublic
+	filteredPeers []*ipnstate.TKAPeer
 }
 
 func newTwoOwnerTKAClient(t *testing.T, k1TL, k2TL key.TLPrivate, stateID1, stateID2 uint64) (*auditRemoveKeyTKAClient, [penlock.HashSize]byte) {
@@ -330,6 +331,7 @@ func (c *auditRemoveKeyTKAClient) TailnetLockStatus(context.Context) (*ipnstate.
 		NodeKeySigned: true,
 		TrustedKeys:   tkaKeys,
 		StateID:       c.stateID1,
+		FilteredPeers: c.filteredPeers,
 	}, nil
 }
 
@@ -541,10 +543,86 @@ func TestExecutePenLockRemoveKeyRoutineReSignsL1AndL2BeforeRemoval_HGA004_HGA005
 		t.Fatal(err)
 	}
 
+	// High #3: Add an unapproved FilteredPeer (with valid L2 attestation, NOT in
+	// statusSt.Peer), a live conflicting peer (claimed by two active members),
+	// AND expired K2-signed delegation + direct device attestations — NONE of
+	// these may be L1-signed or L2-resurrected during remove-key(routine)!
+	bobPub, bobPriv, _ := ed25519.GenerateKey(rand.Reader)
+	bobDel, err := penlock.SignMemberDelegation(k2Ed, penlock.MemberDelegation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		MemberID: bobUID, Handle: "bob", MemberPubKey: bobPub,
+		AllowedKinds: []string{penlock.KindPersonal},
+		TKAHead:      genHash[:], IssuedAt: now - 100, ExpiresAt: now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	filteredPeerNP := key.NewNode().Public()
+	filteredPeerRaw := penlock.NodePublicBytes(filteredPeerNP)
+	filteredPeerAtt, err := penlock.SignDeviceAttestation(alicePriv, penlock.DeviceAttestation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		NodePubKey: filteredPeerRaw[:], MemberID: aliceUID, Handle: "alice",
+		Kind: penlock.KindPersonal, RoleEpoch: 1, TKAHead: genHash[:],
+		IssuedAt: now - 100, ExpiresAt: now + 3600, Delegation: aliceDel,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lc.filteredPeers = []*ipnstate.TKAPeer{{Name: "pending-unapproved", NodeKey: filteredPeerNP}}
+
+	conflictPeerNP := key.NewNode().Public()
+	conflictPeerRaw := penlock.NodePublicBytes(conflictPeerNP)
+	conflictAliceAtt, err := penlock.SignDeviceAttestation(alicePriv, penlock.DeviceAttestation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		NodePubKey: conflictPeerRaw[:], MemberID: aliceUID, Handle: "alice",
+		Kind: penlock.KindPersonal, RoleEpoch: 1, TKAHead: genHash[:],
+		IssuedAt: now - 50, ExpiresAt: now + 3600, Delegation: aliceDel,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflictBobAtt, err := penlock.SignDeviceAttestation(bobPriv, penlock.DeviceAttestation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		NodePubKey: conflictPeerRaw[:], MemberID: bobUID, Handle: "bob",
+		Kind: penlock.KindPersonal, RoleEpoch: 1, TKAHead: genHash[:],
+		IssuedAt: now - 50, ExpiresAt: now + 3600, Delegation: bobDel,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expiredMemberUID := uuid.Must(uuid.NewV7()).String()
+	expiredPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	expiredDel, err := penlock.SignMemberDelegation(k2Ed, penlock.MemberDelegation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		MemberID: expiredMemberUID, Handle: "carol", MemberPubKey: expiredPub,
+		AllowedKinds: []string{penlock.KindPersonal},
+		TKAHead:      genHash[:], IssuedAt: now - 7200, ExpiresAt: now - 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredDevRaw := penlock.NodePublicBytes(key.NewNode().Public())
+	expiredDevAtt, err := penlock.SignDeviceAttestation(k2Ed, penlock.DeviceAttestation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		NodePubKey: expiredDevRaw[:], MemberID: expiredMemberUID, Handle: "carol",
+		Kind: penlock.KindPersonal, Role: penlock.RoleMember, RoleEpoch: 1,
+		TKAHead: genHash[:], IssuedAt: now - 7200, ExpiresAt: now - 60,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	pin := a.PenLockMgr.PinStateSnapshot()
 	pin.MemberDelegations[hex.EncodeToString(alicePub)] = base64.StdEncoding.EncodeToString(aliceDel)
+	pin.MemberDelegations[hex.EncodeToString(bobPub)] = base64.StdEncoding.EncodeToString(bobDel)
+	pin.MemberDelegations[hex.EncodeToString(expiredPub)] = base64.StdEncoding.EncodeToString(expiredDel)
 	pin.DeviceAttestations[penlockrt.DirectDeviceKey(hex.EncodeToString(peerDirectRaw[:]))] = base64.StdEncoding.EncodeToString(peerDirectAtt)
+	pin.DeviceAttestations[penlockrt.DirectDeviceKey(hex.EncodeToString(expiredDevRaw[:]))] = base64.StdEncoding.EncodeToString(expiredDevAtt)
 	pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(peerDelegatedRaw[:]))] = base64.StdEncoding.EncodeToString(peerDelegatedAtt)
+	pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(filteredPeerRaw[:]))] = base64.StdEncoding.EncodeToString(filteredPeerAtt)
+	pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(conflictPeerRaw[:]))] = base64.StdEncoding.EncodeToString(conflictAliceAtt)
+	pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(bobPub), hex.EncodeToString(conflictPeerRaw[:]))] = base64.StdEncoding.EncodeToString(conflictBobAtt)
 	pin.SiteAttestations["direct:"+activeSiteFQDN] = base64.StdEncoding.EncodeToString(activeSiteRaw)
 	pin.SiteAttestations["direct:"+unsharedSiteFQDN] = base64.StdEncoding.EncodeToString(supersededDirectSiteRaw)
 	pin.SiteAttestations["member:"+unsharedSiteFQDN] = base64.StdEncoding.EncodeToString(memberTombstoneRaw)
@@ -561,18 +639,33 @@ func TestExecutePenLockRemoveKeyRoutineReSignsL1AndL2BeforeRemoval_HGA004_HGA005
 				coreNP:          {PublicKey: coreNP},
 				peerDirectNP:    {PublicKey: peerDirectNP},
 				peerDelegatedNP: {PublicKey: peerDelegatedNP},
+				conflictPeerNP:  {PublicKey: conflictPeerNP},
 				peerRogueNP:     {PublicKey: peerRogueNP},
 			},
 		}, nil
 	}
 
 	var uploadedSites []string
+	var uploadedDelegationHandles []string
+	var uploadedDeviceNodes []string
 	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodPost && r.URL.Path == "/api/pen-lock/state" {
 			lc.record("L2_PUSH")
 			var payload penlockrt.StateUploadPayload
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 				t.Errorf("decode upload: %v", err)
+			}
+			for _, b64 := range payload.MemberDelegations {
+				raw, _ := base64.StdEncoding.DecodeString(b64)
+				if del, derr := penlock.DecodeMemberDelegation(raw); derr == nil {
+					uploadedDelegationHandles = append(uploadedDelegationHandles, del.Handle)
+				}
+			}
+			for _, b64 := range payload.DeviceAttestations {
+				raw, _ := base64.StdEncoding.DecodeString(b64)
+				if att, aerr := penlock.DecodeDeviceAttestation(raw); aerr == nil {
+					uploadedDeviceNodes = append(uploadedDeviceNodes, hex.EncodeToString(att.NodePubKey))
+				}
 			}
 			for _, b64 := range payload.SiteAttestations {
 				raw, _ := base64.StdEncoding.DecodeString(b64)
@@ -614,6 +707,18 @@ func TestExecutePenLockRemoveKeyRoutineReSignsL1AndL2BeforeRemoval_HGA004_HGA005
 	if slices.Contains(lc.events, "L1_SIGN:"+hex.EncodeToString(rogueRaw[:])) {
 		t.Fatalf("unattested rogue peer must NEVER be L1-signed! events=%v", lc.events)
 	}
+	if slices.Contains(lc.events, "L1_SIGN:"+hex.EncodeToString(filteredPeerRaw[:])) {
+		t.Fatalf("High #3 REGRESSION: unapproved FilteredPeer must NEVER be L1-signed! events=%v", lc.events)
+	}
+	if slices.Contains(lc.events, "L1_SIGN:"+hex.EncodeToString(conflictPeerRaw[:])) {
+		t.Fatalf("High #3 REGRESSION: multi-member conflicting peer must NEVER be L1-signed! events=%v", lc.events)
+	}
+	if slices.Contains(uploadedDelegationHandles, "carol") {
+		t.Fatalf("High #3 REGRESSION: expired MemberDelegation was resurrected! %v", uploadedDelegationHandles)
+	}
+	if slices.Contains(uploadedDeviceNodes, hex.EncodeToString(expiredDevRaw[:])) {
+		t.Fatalf("High #3 REGRESSION: expired DeviceAttestation was resurrected! %v", uploadedDeviceNodes)
+	}
 	if !slices.Contains(uploadedSites, activeSiteFQDN) {
 		t.Fatalf("active site %s missing from re-signed upload: %v", activeSiteFQDN, uploadedSites)
 	}
@@ -639,44 +744,102 @@ func TestExecutePenLockRemoveKeyRoutineReSignsL1AndL2BeforeRemoval_HGA004_HGA005
 	}
 }
 
-func TestExecutePenLockRemoveKeyStolenGuardsSiteSeqOverflow_HGA005(t *testing.T) {
+func TestExecutePenLockRemoveKeyMaxSiteSeqStolenAndRoutine_HGA005(t *testing.T) {
 	t.Parallel()
-	const zone = "rmkey-overflow.pens.example.test"
+	const zone = "rmkey-maxseq.pens.example.test"
 	now := int64(1_760_000_000)
 
-	a, lc, _, k2Ed, k2ID, sid, genHash, _, selfNP := setupTwoOwnerRemoveKeyFixture(t, zone, now)
-	bobUID := uuid.Must(uuid.NewV7()).String()
-	srvRaw := penlock.NodePublicBytes(key.NewNode().Public())
-	const fqdn = "maxseq." + zone
-	maxSeqSiteRaw, err := penlock.SignSiteAttestation(k2Ed, penlock.SiteAttestation{
-		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
-		FQDN: fqdn, NodePubKey: srvRaw[:], MemberID: bobUID,
-		SiteSeq: math.MaxInt64, OwnerOverride: true, TKAHead: genHash[:],
-		IssuedAt: now - 100, ExpiresAt: now + 3600,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pin := a.PenLockMgr.PinStateSnapshot()
-	pin.SiteAttestations["direct:"+fqdn] = base64.StdEncoding.EncodeToString(maxSeqSiteRaw)
-	if err := a.PenLockMgr.SetPinState(&pin); err != nil {
-		t.Fatal(err)
-	}
-	statusFn := func(context.Context) (*ipnstate.Status, error) {
-		return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
-	}
-	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return jsonResp(http.StatusOK, `{"ok":true}`), nil
-	})}
+	// Subtest 1 (High #2): Stolen key removal with SiteSeq == math.MaxInt64 MUST
+	// SUCCEED (never self-immortalize a compromised key!) and emit RevTargetSite
+	// with MinSiteSeq: 0 (revoke-all) without uint64 overflow!
+	t.Run("stolen_succeeds_with_revoke_all_barrier", func(t *testing.T) {
+		t.Parallel()
+		a, lc, _, k2Ed, k2ID, sid, genHash, _, selfNP := setupTwoOwnerRemoveKeyFixture(t, zone, now)
+		bobUID := uuid.Must(uuid.NewV7()).String()
+		srvRaw := penlock.NodePublicBytes(key.NewNode().Public())
+		const fqdn = "maxseq." + zone
+		maxSeqSiteRaw, err := penlock.SignSiteAttestation(k2Ed, penlock.SiteAttestation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			FQDN: fqdn, NodePubKey: srvRaw[:], MemberID: bobUID,
+			SiteSeq: math.MaxInt64, OwnerOverride: true, TKAHead: genHash[:],
+			IssuedAt: now - 100, ExpiresAt: now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin := a.PenLockMgr.PinStateSnapshot()
+		pin.SiteAttestations["direct:"+fqdn] = base64.StdEncoding.EncodeToString(maxSeqSiteRaw)
+		if err := a.PenLockMgr.SetPinState(&pin); err != nil {
+			t.Fatal(err)
+		}
+		statusFn := func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+		}
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return jsonResp(http.StatusOK, `{"ok":true}`), nil
+		})}
 
-	_, st, err := a.executePenLockRemoveKeyWithDeps(context.Background(), lc, statusFn, nil, hc, PenLockRemoveKeyReq{
-		KeyID:     hex.EncodeToString(k2ID[:]),
-		Reason:    "stolen",
-		Confirmed: true,
+		resp, st, err := a.executePenLockRemoveKeyWithDeps(context.Background(), lc, statusFn, nil, hc, PenLockRemoveKeyReq{
+			KeyID:     hex.EncodeToString(k2ID[:]),
+			Reason:    "stolen",
+			Confirmed: true,
+		})
+		if err != nil || st != http.StatusOK || resp == nil {
+			t.Fatalf("stolen remove-key at MaxInt64 SiteSeq must succeed: status=%d err=%v", st, err)
+		}
+		if !slices.Contains(lc.events, "L1_REMOVE_KEY") {
+			t.Fatal("expected stolen key removed from TKA")
+		}
+		_, snapAfter, revAfter, err := a.PenLockMgr.Snapshots()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !snapAfter.PermanentlyRemovedKeyIDs[k2ID] {
+			t.Fatal("expected k2 permanently removed")
+		}
+		if !revAfter.IsSiteRevoked(fqdn, math.MaxInt64) {
+			t.Fatal("expected MaxInt64 site permanently revoked via MinSiteSeq=0 barrier")
+		}
 	})
-	if err == nil || st != http.StatusConflict || !strings.Contains(err.Error(), "overflow") {
-		t.Fatalf("stolen remove-key at MaxInt64 SiteSeq = (status=%d, err=%v), want 409 overflow", st, err)
-	}
+
+	// Subtest 2: Routine key removal with SiteSeq == math.MaxInt64 still fails
+	// closed cleanly (409) before mutating TKA without wrapping SiteSeq!
+	t.Run("routine_fails_closed_without_wrapping", func(t *testing.T) {
+		t.Parallel()
+		a, lc, _, k2Ed, k2ID, sid, genHash, _, selfNP := setupTwoOwnerRemoveKeyFixture(t, zone, now)
+		bobUID := uuid.Must(uuid.NewV7()).String()
+		srvRaw := penlock.NodePublicBytes(key.NewNode().Public())
+		const fqdn = "maxseq." + zone
+		maxSeqSiteRaw, err := penlock.SignSiteAttestation(k2Ed, penlock.SiteAttestation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			FQDN: fqdn, NodePubKey: srvRaw[:], MemberID: bobUID,
+			SiteSeq: math.MaxInt64, OwnerOverride: true, TKAHead: genHash[:],
+			IssuedAt: now - 100, ExpiresAt: now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin := a.PenLockMgr.PinStateSnapshot()
+		pin.SiteAttestations["direct:"+fqdn] = base64.StdEncoding.EncodeToString(maxSeqSiteRaw)
+		if err := a.PenLockMgr.SetPinState(&pin); err != nil {
+			t.Fatal(err)
+		}
+		statusFn := func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+		}
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return jsonResp(http.StatusOK, `{"ok":true}`), nil
+		})}
+
+		_, st, err := a.executePenLockRemoveKeyWithDeps(context.Background(), lc, statusFn, nil, hc, PenLockRemoveKeyReq{
+			KeyID:     hex.EncodeToString(k2ID[:]),
+			Reason:    "routine",
+			Confirmed: true,
+		})
+		if err == nil || st != http.StatusConflict || slices.Contains(lc.events, "L1_REMOVE_KEY") {
+			t.Fatalf("routine remove-key at MaxInt64 SiteSeq = (status=%d, err=%v, events=%v), want 409 before L1_REMOVE_KEY", st, err, lc.events)
+		}
+	})
 }
 
 func TestExecutePenLockFailClosedStatusAndRevLogGap_HGA020(t *testing.T) {
@@ -803,4 +966,376 @@ func TestAgentStateNoFollowSizeCapAndStartupTamperFailClosed_L01(t *testing.T) {
 		t.Fatalf("Run() with symlinked tamper marker = %v, want fail-closed tamper marker read error", err)
 	}
 	_ = fmt.Sprintf("verified L-01")
+}
+
+func TestDemotedAdminCanSelfApproveDelegatedDeviceAndCoLocatedServer_HGA001(t *testing.T) {
+	t.Parallel()
+	const zone = "demoted-member.pens.example.test"
+	now := int64(1_760_000_000)
+
+	// Build a member agent for Bob (NOT an Owner) after Bob was demoted from Admin
+	// (MinRoleEpoch = 2). Bob holds a valid MemberDelegation + SigCredential.
+	_, ownerTL, ownerEd, _, sid, genHash, corePub := newLockedOwnerAgentFixture(t, zone, now)
+	ownerPub := ownerEd.Public().(ed25519.PublicKey)
+	ownerHex := hex.EncodeToString(ownerPub)
+	genHex := hex.EncodeToString(genHash[:])
+
+	bobUID := uuid.Must(uuid.NewV7()).String()
+	bobPub, bobPriv, _ := ed25519.GenerateKey(rand.Reader)
+	bobDelRaw, err := penlock.SignMemberDelegation(ownerEd, penlock.MemberDelegation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		MemberID: bobUID, Handle: "bob", MemberPubKey: bobPub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      genHash[:], IssuedAt: now - 100, ExpiresAt: now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sigCredBytes, err := penlock.SignCredentialNKS(ownerTL, bobPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	demoteRev, err := penlock.SignRevocationEntry(ownerEd, penlock.RevocationEntry{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		Seq: 1, PrevHash: make([]byte, penlock.HashSize), KeyAddedAUM: genHash[:],
+		IssuedAt: now - 50,
+		Revocations: []penlock.RevocationTarget{{
+			TargetType:   penlock.RevTargetMember,
+			MemberID:     bobUID,
+			MinRoleEpoch: 2,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	memberDir := t.TempDir()
+	if err := penlockrt.SaveMemberPrivateKey(memberDir, bobPriv); err != nil {
+		t.Fatal(err)
+	}
+	if err := penlockrt.SaveMemberSigCredential(memberDir, sigCredBytes); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := penlockrt.NewManager(memberDir, func() time.Time { return time.Unix(now, 0) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.SetPinState(&penlockrt.PinState{
+		Version:            penlockrt.PinStateVersion,
+		Enabled:            true,
+		PenZone:            zone,
+		GenesisAUMHash:     genHex,
+		TKAStateID:         hex.EncodeToString(sid[:]),
+		HeadAUMHash:        genHex,
+		CoreNodePubKey:     hex.EncodeToString(corePub[:]),
+		ActiveKeys:         map[string]string{ownerHex: ownerHex},
+		CanonicalChain:     map[string]penlockrt.PersistedChainEntry{genHex: {Height: 0, AddedKeyIDs: []string{ownerHex}}},
+		MemberDelegations:  map[string]string{hex.EncodeToString(bobPub): base64.StdEncoding.EncodeToString(bobDelRaw)},
+		RevocationEntries:  []string{base64.StdEncoding.EncodeToString(demoteRev)},
+		OwnerWatermarkUnix: now - 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New(&state.AgentConfig{Zone: zone, Hostname: "bob-laptop"}, nil)
+	a.Dir = memberDir
+	a.PenLock = mgr
+	a.PenLockMgr = mgr
+	a.Now = func() time.Time { return time.Unix(now, 0) }
+
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(http.StatusOK, `{"ok":true}`), nil
+	})}
+
+	// 1. Demoted Bob approves a new delegated personal device -> MUST succeed with RoleEpoch=1!
+	newDevNP := key.NewNode().Public()
+	newDevRaw := penlock.NodePublicBytes(newDevNP)
+	devSAS, _ := penlock.ComputeDeviceSAS(zone, sid, newDevRaw, penlock.KindPersonal)
+	lc := newInitTestTKAClient(key.NewTLPrivate())
+	selfNP := key.NewNode().Public()
+	statusFn := func(context.Context) (*ipnstate.Status, error) {
+		return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+	}
+	resp, st, err := a.executePenLockApprove(context.Background(), lc, statusFn, hc, PenLockApproveReq{
+		NodePubKeyHex: hex.EncodeToString(newDevRaw[:]),
+		MemberUID:     bobUID,
+		Handle:        "bob",
+		Kind:          penlock.KindPersonal,
+		VerifiedSAS:   devSAS.Numeric,
+	})
+	if err != nil || st != http.StatusOK || resp == nil {
+		t.Fatalf("demoted admin delegated approve failed: status=%d err=%v", st, err)
+	}
+	if _, err := mgr.VerifyShareCaller(newDevRaw, now); err != nil {
+		t.Fatalf("demoted admin's newly approved delegated device failed VerifyShareCaller: %v", err)
+	}
+
+	// 2. Demoted Bob co-located site-attest (EnsureServerDevice=true) -> MUST succeed with RoleEpoch=1!
+	srvPriv := key.NewNode()
+	srvNP := srvPriv.Public()
+	srvRaw := penlock.NodePublicBytes(srvNP)
+	a.HostsBase = t.TempDir()
+	seedLocalHostNodeWithConfig(t, a.HostsBase, zone, zone, "", []testHostShare{{FQDN: "notes.bob." + zone}}, srvPriv)
+	hcSite := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state" {
+			return jsonResp(http.StatusOK, `{}`), nil
+		}
+		return jsonResp(http.StatusOK, `{"ok":true}`), nil
+	})}
+	noOverride := false
+	siteSAS, _ := penlock.ComputeSiteSAS(zone, sid, srvRaw, "notes.bob."+zone)
+	sresp, sst, serr := a.executePenLockSiteAttest(context.Background(), lc, nil, hcSite, PenLockSiteAttestReq{
+		FQDN:               "notes.bob." + zone,
+		NodePubKeyHex:      hex.EncodeToString(srvRaw[:]),
+		OwnerOverride:      &noOverride,
+		ExpectedSAS:        siteSAS.Numeric,
+		EnsureServerDevice: true,
+		RefuseRebind:       true,
+	})
+	if serr != nil || sst != http.StatusOK || sresp == nil {
+		t.Fatalf("demoted admin co-located site-attest failed: status=%d err=%v", sst, serr)
+	}
+	if _, err := mgr.ResolveVerifiedSite("notes.bob."+zone, now); err != nil {
+		t.Fatalf("demoted admin's co-located site failed ResolveVerifiedSite: %v", err)
+	}
+}
+
+func TestNodeRevocationGuardAndRelinkResistDelegatedSabotage_HGA001(t *testing.T) {
+	t.Parallel()
+	const zone = "guard-relink.pens.example.test"
+	now := int64(1_760_000_000)
+	a, _, edPriv, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+
+	aliceUID := uuid.Must(uuid.NewV7()).String()
+	bobUID := uuid.Must(uuid.NewV7()).String()
+	alicePub, alicePriv, _ := ed25519.GenerateKey(rand.Reader)
+	bobPub, bobPriv, _ := ed25519.GenerateKey(rand.Reader)
+
+	aliceDel, _ := penlock.SignMemberDelegation(edPriv, penlock.MemberDelegation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		MemberID: aliceUID, Handle: "alice", MemberPubKey: alicePub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      genHash[:], IssuedAt: now - 100, ExpiresAt: now + 3600,
+	})
+	bobDel, _ := penlock.SignMemberDelegation(edPriv, penlock.MemberDelegation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		MemberID: bobUID, Handle: "bob", MemberPubKey: bobPub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      genHash[:], IssuedAt: now - 100, ExpiresAt: now + 3600,
+	})
+
+	bobDirectPersonalRaw := penlock.NodePublicBytes(key.NewNode().Public())
+	bobDelegatedSrvRaw := penlock.NodePublicBytes(key.NewNode().Public())
+	bobDirectPersonalAtt, _ := penlock.SignDeviceAttestation(edPriv, penlock.DeviceAttestation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		NodePubKey: bobDirectPersonalRaw[:], MemberID: bobUID, Handle: "bob",
+		Kind: penlock.KindPersonal, Role: penlock.RoleMember, RoleEpoch: 1,
+		TKAHead: genHash[:], IssuedAt: now - 80, ExpiresAt: now + 3600,
+	})
+	bobDelegatedSrvAtt, _ := penlock.SignDeviceAttestation(bobPriv, penlock.DeviceAttestation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		NodePubKey: bobDelegatedSrvRaw[:], MemberID: bobUID, Handle: "bob",
+		Kind: penlock.KindServer, RoleEpoch: 1, TKAHead: genHash[:],
+		IssuedAt: now - 80, ExpiresAt: now + 3600, Delegation: bobDel,
+	})
+
+	// Sabotage 1: Alice signs a forged member:* KindServer attestation naming Bob's
+	// direct: personal device (trying to shield Bob from kick AND promote to server).
+	aliceSpoofBobPersonalAsSrv, _ := penlock.SignDeviceAttestation(alicePriv, penlock.DeviceAttestation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		NodePubKey: bobDirectPersonalRaw[:], MemberID: aliceUID, Handle: "alice",
+		Kind: penlock.KindServer, RoleEpoch: 1, TKAHead: genHash[:],
+		IssuedAt: now - 10, ExpiresAt: now + 3600, Delegation: aliceDel,
+	})
+	// Sabotage 2: Alice signs a forged member:* KindPersonal attestation naming Bob's
+	// delegated server (trying to make relink(alice) emit RevTargetNodePubKey for Bob's server).
+	aliceSpoofBobSrvAsPersonal, _ := penlock.SignDeviceAttestation(alicePriv, penlock.DeviceAttestation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		NodePubKey: bobDelegatedSrvRaw[:], MemberID: aliceUID, Handle: "alice",
+		Kind: penlock.KindPersonal, RoleEpoch: 1, TKAHead: genHash[:],
+		IssuedAt: now - 10, ExpiresAt: now + 3600, Delegation: aliceDel,
+	})
+
+	pin := a.PenLockMgr.PinStateSnapshot()
+	pin.MemberDelegations[hex.EncodeToString(alicePub)] = base64.StdEncoding.EncodeToString(aliceDel)
+	pin.MemberDelegations[hex.EncodeToString(bobPub)] = base64.StdEncoding.EncodeToString(bobDel)
+	pin.DeviceAttestations[penlockrt.DirectDeviceKey(hex.EncodeToString(bobDirectPersonalRaw[:]))] = base64.StdEncoding.EncodeToString(bobDirectPersonalAtt)
+	pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(bobPub), hex.EncodeToString(bobDelegatedSrvRaw[:]))] = base64.StdEncoding.EncodeToString(bobDelegatedSrvAtt)
+	pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(bobDirectPersonalRaw[:]))] = base64.StdEncoding.EncodeToString(aliceSpoofBobPersonalAsSrv)
+	pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(bobDelegatedSrvRaw[:]))] = base64.StdEncoding.EncodeToString(aliceSpoofBobSrvAsPersonal)
+	if err := a.PenLockMgr.SetPinState(&pin); err != nil {
+		t.Fatal(err)
+	}
+
+	pinSnap, snap, rev, err := a.PenLockMgr.Snapshots()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Check 1: buildRelinkPlanLocked(bob) MUST still revoke Bob's direct: personal
+	// device despite Alice's forged member:* attestation claiming it!
+	planBob, err := buildRelinkPlanLocked(zone, pinSnap, snap, rev, bobUID, [penlock.PubKeySize]byte{}, now)
+	if err != nil {
+		t.Fatalf("buildRelinkPlanLocked(bob): %v", err)
+	}
+	revokesBobDirect := false
+	for _, tgt := range planBob.revTargets {
+		if tgt.TargetType == penlock.RevTargetNodePubKey && bytes.Equal(tgt.PubKey, bobDirectPersonalRaw[:]) {
+			revokesBobDirect = true
+		}
+	}
+	if !revokesBobDirect {
+		t.Fatalf("High #4 REGRESSION: Alice's member:* entry shielded Bob's direct: device from relink revocation! targets=%+v", planBob.revTargets)
+	}
+
+	// Check 2: buildRelinkPlanLocked(alice) MUST NOT promote Bob's direct: personal
+	// device into Alice's surviving servers AND MUST NOT emit RevTargetNodePubKey
+	// for Bob's delegated server!
+	planAlice, err := buildRelinkPlanLocked(zone, pinSnap, snap, rev, aliceUID, [penlock.PubKeySize]byte{}, now)
+	if err != nil {
+		t.Fatalf("buildRelinkPlanLocked(alice): %v", err)
+	}
+	if len(planAlice.servers) != 0 {
+		t.Fatalf("High #4 REGRESSION: forged member:* KindServer promoted Bob's direct: personal device into Alice's relink servers! %+v", planAlice.servers)
+	}
+	for _, tgt := range planAlice.revTargets {
+		if tgt.TargetType == penlock.RevTargetNodePubKey {
+			t.Fatalf("High #4 REGRESSION: relink(alice) emitted RevTargetNodePubKey from member:* delegated entry! %+v", tgt)
+		}
+	}
+}
+
+func TestExecutePenLockReviveSkipsSupersededAndConflictingDirectSites_HGA005(t *testing.T) {
+	t.Parallel()
+	const zone = "revive-hga005.pens.example.test"
+	now := int64(1_760_000_000)
+	a, _, edPriv, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+
+	aliceUID := uuid.Must(uuid.NewV7()).String()
+	alicePub, alicePriv, _ := ed25519.GenerateKey(rand.Reader)
+	srvA := penlock.NodePublicBytes(key.NewNode().Public())
+	srvB := penlock.NodePublicBytes(key.NewNode().Public())
+	selfNP := key.NewNode().Public()
+
+	// All artifacts are EXPIRED (160d TTL, expired 10d ago — sleeping pen ready for revive).
+	issued := now - 170*86400
+	expired := now - 10*86400
+	aliceDel, err := penlock.SignMemberDelegation(edPriv, penlock.MemberDelegation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		MemberID: aliceUID, Handle: "alice", MemberPubKey: alicePub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      genHash[:], IssuedAt: issued, ExpiresAt: expired,
+	})
+	if err != nil {
+		t.Fatalf("SignMemberDelegation: %v", err)
+	}
+
+	// Site 1: Superseded direct (seq=2, override=false) vs expired member tombstone (seq=3), WITHOUT MinObservedSiteSeq set!
+	const fqdnUnshared = "blog.alice." + zone
+	directUnshared, _ := penlock.SignSiteAttestation(edPriv, penlock.SiteAttestation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		FQDN: fqdnUnshared, NodePubKey: srvA[:], MemberID: aliceUID,
+		SiteSeq: 2, OwnerOverride: false, TKAHead: genHash[:],
+		IssuedAt: issued, ExpiresAt: expired,
+	})
+	memberTomb, _ := penlock.SignSiteAttestation(alicePriv, penlock.SiteAttestation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		FQDN: fqdnUnshared, NodePubKey: nil, MemberID: aliceUID,
+		SiteSeq: 3, OwnerOverride: false, TKAHead: genHash[:],
+		IssuedAt: issued + 100, ExpiresAt: expired, Delegation: aliceDel,
+	})
+
+	// Site 2: Equal-seq conflict (direct seq=2 srvA vs member seq=2 srvB).
+	const fqdnConflict = "wiki.alice." + zone
+	directConflict, _ := penlock.SignSiteAttestation(edPriv, penlock.SiteAttestation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		FQDN: fqdnConflict, NodePubKey: srvA[:], MemberID: aliceUID,
+		SiteSeq: 2, OwnerOverride: false, TKAHead: genHash[:],
+		IssuedAt: issued, ExpiresAt: expired,
+	})
+	memberConflict, _ := penlock.SignSiteAttestation(alicePriv, penlock.SiteAttestation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		FQDN: fqdnConflict, NodePubKey: srvB[:], MemberID: aliceUID,
+		SiteSeq: 2, OwnerOverride: false, TKAHead: genHash[:],
+		IssuedAt: issued + 100, ExpiresAt: expired, Delegation: aliceDel,
+	})
+
+	// Site 3: Legitimate expired active direct site -> MUST be revived!
+	const fqdnGood = "photos." + zone
+	directGood, _ := penlock.SignSiteAttestation(edPriv, penlock.SiteAttestation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		FQDN: fqdnGood, NodePubKey: srvA[:], MemberID: aliceUID,
+		SiteSeq: 1, OwnerOverride: true, TKAHead: genHash[:],
+		IssuedAt: issued, ExpiresAt: expired,
+	})
+
+	pin := a.PenLockMgr.PinStateSnapshot()
+	pin.MemberDelegations[hex.EncodeToString(alicePub)] = base64.StdEncoding.EncodeToString(aliceDel)
+	pin.SiteAttestations["direct:"+fqdnUnshared] = base64.StdEncoding.EncodeToString(directUnshared)
+	pin.SiteAttestations["member:"+fqdnUnshared] = base64.StdEncoding.EncodeToString(memberTomb)
+	pin.SiteAttestations["direct:"+fqdnConflict] = base64.StdEncoding.EncodeToString(directConflict)
+	pin.SiteAttestations["member:"+fqdnConflict] = base64.StdEncoding.EncodeToString(memberConflict)
+	pin.SiteAttestations["direct:"+fqdnGood] = base64.StdEncoding.EncodeToString(directGood)
+	if err := a.PenLockMgr.SetPinState(&pin); err != nil {
+		t.Fatal(err)
+	}
+
+	var revivedSites []string
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/pen-lock/state" {
+			var up penlockrt.StateUploadPayload
+			_ = json.NewDecoder(r.Body).Decode(&up)
+			for _, b64 := range up.SiteAttestations {
+				raw, _ := base64.StdEncoding.DecodeString(b64)
+				if sa, err := penlock.DecodeSiteAttestation(raw); err == nil {
+					revivedSites = append(revivedSites, sa.FQDN)
+				}
+			}
+		}
+		return jsonResp(http.StatusOK, `{"ok":true}`), nil
+	})}
+	statusFn := func(context.Context) (*ipnstate.Status, error) {
+		return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+	}
+
+	resp, st, err := a.executePenLockReviveWithDeps(context.Background(), statusFn, nil, hc, PenLockConfirmReq{Confirmed: true})
+	if err != nil || st != http.StatusOK || resp == nil {
+		t.Fatalf("executePenLockReviveWithDeps: status=%d err=%v", st, err)
+	}
+	if len(revivedSites) != 1 || revivedSites[0] != fqdnGood {
+		t.Fatalf("Medium #7 REGRESSION: revive resurrected superseded/conflicting sites! got=%v want=[%s]", revivedSites, fqdnGood)
+	}
+}
+
+func TestResolveLocalSelfMemberIdentityFailsClosedOnInvalidAttestation_L09(t *testing.T) {
+	t.Parallel()
+	const zone = "selfid-l09.pens.example.test"
+	now := int64(1_760_000_000)
+	a, _, _, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+
+	// Forge a direct:<self> attestation signed by an UNTRUSTED rogue Ed25519 key.
+	_, roguePriv, _ := ed25519.GenerateKey(rand.Reader)
+	selfNP := key.NewNode().Public()
+	selfRaw := penlock.NodePublicBytes(selfNP)
+	forgedAtt, err := penlock.SignDeviceAttestation(roguePriv, penlock.DeviceAttestation{
+		Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+		NodePubKey: selfRaw[:], MemberID: uuid.Must(uuid.NewV7()).String(), Handle: "spoof",
+		Kind: penlock.KindPersonal, Role: penlock.RoleOwner, RoleEpoch: 1,
+		TKAHead: genHash[:], IssuedAt: now - 10, ExpiresAt: now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := a.PenLockMgr.PinStateSnapshot()
+	pin.DeviceAttestations[penlockrt.DirectDeviceKey(hex.EncodeToString(selfRaw[:]))] = base64.StdEncoding.EncodeToString(forgedAtt)
+	if err := a.PenLockMgr.SetPinState(&pin); err != nil {
+		t.Fatal(err)
+	}
+	statusFn := func(context.Context) (*ipnstate.Status, error) {
+		return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+	}
+	uid, handle := a.resolveLocalSelfMemberIdentity(context.Background(), &pin, statusFn)
+	if uid != "" || handle != "" {
+		t.Fatalf("Low #9 REGRESSION: resolveLocalSelfMemberIdentity accepted unverified forged attestation: (%q, %q)", uid, handle)
+	}
 }

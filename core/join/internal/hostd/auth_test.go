@@ -1840,6 +1840,25 @@ func TestConsoleAuthOwnerDirectServerAndMemberBoundVerifier_HGA003(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Alice ALSO uploads a competing delegated attestation claiming Bob's personal
+	// device (Medium #5): step 9 MUST bind caller verification to OwnerMemberUID
+	// via VerifyDeviceForMember so Alice cannot DoS Bob's console!
+	aliceSpoofBobPersonalRaw, err := penlock.SignDeviceAttestation(alicePriv, penlock.DeviceAttestation{
+		PenZone:    fx.zone,
+		TKAStateID: fx.stateID[:],
+		NodePubKey: fx.bobPub[:],
+		MemberID:   fx.aliceUID,
+		Handle:     "alice",
+		Kind:       penlock.KindPersonal,
+		RoleEpoch:  1,
+		TKAHead:    fx.head[:],
+		IssuedAt:   fx.now - 5,
+		ExpiresAt:  fx.now + 3600,
+		Delegation: aliceDelRaw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	pin := &penlockrt.PinState{
 		Version:        penlockrt.PinStateVersion,
@@ -1860,6 +1879,7 @@ func TestConsoleAuthOwnerDirectServerAndMemberBoundVerifier_HGA003(t *testing.T)
 			penlockrt.DirectDeviceKey(hex.EncodeToString(fx.penOwnerPub[:])):                                     base64.StdEncoding.EncodeToString(fx.byNode[fx.penOwnerPub]),
 			penlockrt.DelegatedDeviceKey(hex.EncodeToString(carolPub), hex.EncodeToString(fx.aliceServerPub[:])): base64.StdEncoding.EncodeToString(carolDelegatedSrvRaw),
 			penlockrt.DelegatedDeviceKey(hex.EncodeToString(bobPub), hex.EncodeToString(fx.bobPub[:])):           base64.StdEncoding.EncodeToString(bobPersonalRaw),
+			penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(fx.bobPub[:])):         base64.StdEncoding.EncodeToString(aliceSpoofBobPersonalRaw),
 			penlockrt.DelegatedDeviceKey(hex.EncodeToString(bobPub), hex.EncodeToString(bobServerPub[:])):        base64.StdEncoding.EncodeToString(bobSrvRaw),
 			penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(bobServerPub[:])):      base64.StdEncoding.EncodeToString(aliceSpoofBobSrvRaw),
 		},

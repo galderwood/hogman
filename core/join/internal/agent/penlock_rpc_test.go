@@ -3753,6 +3753,16 @@ func TestPenLockWave2B_PR30ReviewFixes(t *testing.T) {
 			Kind: penlock.KindServer, DeviceLabel: "alice-srv", RoleEpoch: 1,
 			TKAHead: genHash[:], IssuedAt: now - 200, ExpiresAt: now + 3600,
 		})
+		aliceDirectLaptopRaw := penlock.NodePublicBytes(key.NewNode().Public())
+		aliceDirectLaptopAtt, err := penlock.SignDeviceAttestation(edPriv, penlock.DeviceAttestation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			NodePubKey: aliceDirectLaptopRaw[:], MemberID: aliceUID, Handle: "alice",
+			Kind: penlock.KindPersonal, Role: penlock.RoleMember, DeviceLabel: "alice-laptop",
+			RoleEpoch: 1, TKAHead: genHash[:], IssuedAt: now - 160, ExpiresAt: now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		alicePhoneAtt, err := penlock.SignDeviceAttestation(alicePriv, penlock.DeviceAttestation{
 			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
 			NodePubKey: alicePhoneRaw[:], MemberID: aliceUID, Handle: "alice",
@@ -3785,12 +3795,13 @@ func TestPenLockWave2B_PR30ReviewFixes(t *testing.T) {
 		pin.DeviceAttestations["direct:"+hex.EncodeToString(coOwnerRaw[:])] = base64.StdEncoding.EncodeToString(coOwnerAtt)
 		pin.DeviceAttestations["direct:"+hex.EncodeToString(bobRaw[:])] = base64.StdEncoding.EncodeToString(bobAtt)
 		pin.DeviceAttestations["direct:"+hex.EncodeToString(aliceSrvRaw[:])] = base64.StdEncoding.EncodeToString(aliceSrvAtt)
-		pin.DeviceAttestations["member:"+hex.EncodeToString(alicePhoneRaw[:])] = base64.StdEncoding.EncodeToString(alicePhoneAtt)
-		pin.DeviceAttestations["member:"+hex.EncodeToString(coOwnerRaw[:])] = signPoison(coOwnerRaw, "fake-coowner")
-		pin.DeviceAttestations["member:"+hex.EncodeToString(bobRaw[:])] = signPoison(bobRaw, "fake-bob")
-		pin.DeviceAttestations["member:"+hex.EncodeToString(aliceSrvRaw[:])] = signPoison(aliceSrvRaw, "fake-srv")
-		pin.DeviceAttestations["member:"+hex.EncodeToString(selfRaw[:])] = signPoison(selfRaw, "fake-self")
-		pin.DeviceAttestations["member:"+hex.EncodeToString(corePub[:])] = signPoison(corePub, "fake-core")
+		pin.DeviceAttestations["direct:"+hex.EncodeToString(aliceDirectLaptopRaw[:])] = base64.StdEncoding.EncodeToString(aliceDirectLaptopAtt)
+		pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(alicePhoneRaw[:]))] = base64.StdEncoding.EncodeToString(alicePhoneAtt)
+		pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(coOwnerRaw[:]))] = signPoison(coOwnerRaw, "fake-coowner")
+		pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(bobRaw[:]))] = signPoison(bobRaw, "fake-bob")
+		pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(aliceSrvRaw[:]))] = signPoison(aliceSrvRaw, "fake-srv")
+		pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(selfRaw[:]))] = signPoison(selfRaw, "fake-self")
+		pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(corePub[:]))] = signPoison(corePub, "fake-core")
 		if err := a.PenLockMgr.SetPinState(&pin); err != nil {
 			t.Fatal(err)
 		}
@@ -3802,8 +3813,11 @@ func TestPenLockWave2B_PR30ReviewFixes(t *testing.T) {
 		if perr != nil || pStatus != http.StatusOK || plan == nil {
 			t.Fatalf("plan-relink failed: status=%d err=%v", pStatus, perr)
 		}
-		if len(plan.LostPersonalDevices) != 1 || !strings.Contains(plan.LostPersonalDevices[0], hex.EncodeToString(alicePhoneRaw[:])) {
-			t.Fatalf("Must-Fix #1a violation: poisoned node keys leaked into LostPersonalDevices: %+v", plan.LostPersonalDevices)
+		// HGA-001: RevTargetNodePubKey is emitted strictly from verified direct:
+		// entries (aliceDirectLaptopRaw); delegated member:* entries (alicePhoneRaw
+		// and any forged cross-member entries) are invalidated via RevTargetMemberPubKey.
+		if len(plan.LostPersonalDevices) != 1 || !strings.Contains(plan.LostPersonalDevices[0], hex.EncodeToString(aliceDirectLaptopRaw[:])) {
+			t.Fatalf("Must-Fix #1a / HGA-001 violation: expected only direct laptop in LostPersonalDevices, got %+v", plan.LostPersonalDevices)
 		}
 		if len(plan.Servers) != 1 || plan.Servers[0].NodePubKeyHex != hex.EncodeToString(aliceSrvRaw[:]) {
 			t.Fatalf("alice's direct server must survive: %+v", plan.Servers)
@@ -3816,12 +3830,15 @@ func TestPenLockWave2B_PR30ReviewFixes(t *testing.T) {
 		if rerr != nil || rStatus != http.StatusOK || resp == nil {
 			t.Fatalf("relink failed: status=%d err=%v", rStatus, rerr)
 		}
-		_, _, revAfter, err := a.PenLockMgr.Snapshots()
+		_, snapAfter, revAfter, err := a.PenLockMgr.Snapshots()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !revAfter.IsMemberPubKeyRevoked(alicePubArr) || !revAfter.IsNodePubKeyRevoked(alicePhoneRaw) {
-			t.Fatal("alice's old key and real personal phone MUST be revoked")
+		if !revAfter.IsMemberPubKeyRevoked(alicePubArr) || !revAfter.IsNodePubKeyRevoked(aliceDirectLaptopRaw) {
+			t.Fatal("alice's old key and direct personal laptop MUST be revoked")
+		}
+		if _, derr := verify.VerifyDeviceAttestation(snapAfter, revAfter, alicePhoneAtt, alicePhoneRaw, now, pin.OwnerWatermarkUnix); !errors.Is(derr, verify.ErrRevoked) {
+			t.Fatalf("alice's delegated phone must be invalidated via RevTargetMemberPubKey, got err=%v", derr)
 		}
 		for name, protected := range map[string][penlock.PubKeySize]byte{
 			"coOwner":  coOwnerRaw,

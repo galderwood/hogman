@@ -217,8 +217,18 @@ func verifyDeviceAttestation(
 		}
 	}
 
-	if rev.IsMemberRevoked(att.MemberID, att.RoleEpoch) || rev.IsNodePubKeyRevoked(toArray32(att.NodePubKey)) {
-		return VerifiedDevice{}, ErrRevoked
+	if out.IsDelegated {
+		// Delegated DeviceAttestations never assert elevated roles (Role == "",
+		// RoleEpoch == 1). Role-epoch demotions (MinRoleEpoch > 1) revoke only
+		// elevated direct attestations; permanent kick (MinRoleEpoch == 0) still
+		// immediately revokes all delegated devices and servers.
+		if rev.IsMemberPermanentlyRevoked(att.MemberID) || rev.IsNodePubKeyRevoked(toArray32(att.NodePubKey)) {
+			return VerifiedDevice{}, ErrRevoked
+		}
+	} else {
+		if rev.IsMemberRevoked(att.MemberID, att.RoleEpoch) || rev.IsNodePubKeyRevoked(toArray32(att.NodePubKey)) {
+			return VerifiedDevice{}, ErrRevoked
+		}
 	}
 	if rev.HasActiveGap(snap) {
 		return VerifiedDevice{}, ErrRevLogGap

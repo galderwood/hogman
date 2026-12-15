@@ -3487,8 +3487,10 @@ func (a *Agent) executePenLockApprove(
 	}
 
 	roleEpoch := uint64(1)
-	if minEp := rev.RevokedMembers[memberUID].MinRoleEpoch; minEp > roleEpoch {
-		roleEpoch = minEp
+	if isOwner {
+		if minEp := rev.RevokedMembers[memberUID].MinRoleEpoch; minEp > roleEpoch {
+			roleEpoch = minEp
+		}
 	}
 
 	var attRaw []byte
@@ -3534,8 +3536,10 @@ func (a *Agent) executePenLockApprove(
 		if serr := penlockrt.SubmitNKS(ctx, hc, a.Cfg.Zone, targetNP.String(), rotBytes); serr != nil {
 			return nil, http.StatusBadGateway, fmt.Errorf("submit delegated SigRotation NKS: %v", serr)
 		}
-		// Layer 2: delegated DeviceAttestation MUST have Role == "" (verify.go
-		// forbids non-empty Role and derives EffectiveRole=RoleMember for personal).
+		// Layer 2: delegated DeviceAttestation MUST have Role == "" and
+		// RoleEpoch == 1 (verify.go forbids non-empty Role and non-1 RoleEpoch
+		// on delegated attestations; demotion MinRoleEpoch applies only to
+		// direct elevated attestations).
 		att := penlock.DeviceAttestation{
 			Version:     penlock.SchemaVersion,
 			PenZone:     a.Cfg.Zone,
@@ -3545,7 +3549,7 @@ func (a *Agent) executePenLockApprove(
 			Handle:      del.Handle,
 			Kind:        kind,
 			DeviceLabel: deviceName,
-			RoleEpoch:   roleEpoch,
+			RoleEpoch:   1,
 			TKAHead:     snap.Head[:],
 			IssuedAt:    nowUnix,
 			ExpiresAt:   delegatedAttExp,
@@ -3672,58 +3676,27 @@ func (a *Agent) resolveLocalSiteSigner(
 }
 
 // resolveLocalSelfMemberIdentity extracts the local node's (memberUID, handle)
-// strictly from locally verified DeviceAttestations in pin (zero control calls).
+// strictly from cryptographically verified DeviceAttestations via PenLockMgr
+// (zero control calls; fails closed on invalid, expired, revoked, or conflicting
+// attestations).
 func (a *Agent) resolveLocalSelfMemberIdentity(
 	ctx context.Context,
 	pin *penlockrt.PinState,
 	statusFn func(context.Context) (*ipnstate.Status, error),
 ) (memberUID, handle string) {
-	if statusFn != nil && pin != nil {
-		if st, err := statusFn(ctx); err == nil && st != nil && st.Self != nil && !st.Self.PublicKey.IsZero() {
-			selfRaw := penlock.NodePublicBytes(st.Self.PublicKey)
-			if a.PenLockMgr != nil {
-				if vd, verr := a.PenLockMgr.VerifyDevice(selfRaw, a.now().Unix()); verr == nil && penlock.ValidateUUIDv7(vd.Attestation.MemberID) == nil {
-					return vd.Attestation.MemberID, vd.Attestation.Handle
-				}
-			}
-			selfHex := hex.EncodeToString(selfRaw[:])
-			if b64, ok := pin.DeviceAttestations["direct:"+selfHex]; ok {
-				if raw, derr := base64.StdEncoding.DecodeString(b64); derr == nil {
-					if att, aerr := penlock.DecodeDeviceAttestation(raw); aerr == nil && penlock.ValidateUUIDv7(att.MemberID) == nil {
-						return att.MemberID, att.Handle
-					}
-				}
-			}
-			var (
-				foundUID    string
-				foundHandle string
-			)
-			for k, b64 := range pin.DeviceAttestations {
-				isDirect, _, keyNodeHex, ok := penlockrt.ParseDeviceAttestationKey(k)
-				if !ok || isDirect || keyNodeHex != selfHex {
-					continue
-				}
-				raw, derr := base64.StdEncoding.DecodeString(b64)
-				if derr != nil {
-					continue
-				}
-				att, aerr := penlock.DecodeDeviceAttestation(raw)
-				if aerr != nil || penlock.ValidateUUIDv7(att.MemberID) != nil {
-					continue
-				}
-				if foundUID != "" && foundUID != att.MemberID {
-					// Fail closed on multi-member conflict.
-					return "", ""
-				}
-				foundUID = att.MemberID
-				foundHandle = att.Handle
-			}
-			if foundUID != "" {
-				return foundUID, foundHandle
-			}
-		}
+	if statusFn == nil || pin == nil || a.PenLockMgr == nil {
+		return "", ""
 	}
-	return "", ""
+	st, err := statusFn(ctx)
+	if err != nil || st == nil || st.Self == nil || st.Self.PublicKey.IsZero() {
+		return "", ""
+	}
+	selfRaw := penlock.NodePublicBytes(st.Self.PublicKey)
+	vd, verr := a.PenLockMgr.VerifyDevice(selfRaw, a.now().Unix())
+	if verr != nil || penlock.ValidateUUIDv7(vd.Attestation.MemberID) != nil {
+		return "", ""
+	}
+	return vd.Attestation.MemberID, vd.Attestation.Handle
 }
 
 // lookupLocalVerifiedMemberHandle returns the locally verified handle for
@@ -4318,8 +4291,10 @@ func (a *Agent) executePenLockSiteAttest(
 		}
 		if devExp > nowUnix {
 			roleEpoch := uint64(1)
-			if minEp := rev.RevokedMembers[memberID].MinRoleEpoch; minEp > roleEpoch {
-				roleEpoch = minEp
+			if isOwner {
+				if minEp := rev.RevokedMembers[memberID].MinRoleEpoch; minEp > roleEpoch {
+					roleEpoch = minEp
+				}
 			}
 			devAtt := penlock.DeviceAttestation{
 				Version:     penlock.SchemaVersion,
@@ -4338,10 +4313,12 @@ func (a *Agent) executePenLockSiteAttest(
 			if !isOwner {
 				devAtt.Delegation = delRaw
 			}
-			if raw, derr := penlock.SignDeviceAttestation(signerPriv, devAtt); derr == nil {
-				devAttRaw = raw
-				upload.DeviceAttestations = []string{base64.StdEncoding.EncodeToString(raw)}
+			raw, derr := penlock.SignDeviceAttestation(signerPriv, devAtt)
+			if derr != nil {
+				return nil, http.StatusInternalServerError, fmt.Errorf("sign co-located server DeviceAttestation: %v", derr)
 			}
+			devAttRaw = raw
+			upload.DeviceAttestations = []string{base64.StdEncoding.EncodeToString(raw)}
 		}
 	}
 
@@ -5533,11 +5510,11 @@ func (a *Agent) executePenLockRemoveKeyWithDeps(
 
 		// HGA-004 Step 1: BEFORE removing targetKey from TKA, re-sign Layer 1
 		// NodeKeySignatures under the surviving authority key for core
-		// (100.64.0.1), self, and every verified active non-revoked registered
-		// peer (covering both SigDirect and SigCredential/SigRotation peers)
-		// so TKA never drops core or peers mid-rotation.
+		// (100.64.0.1), self, and every locally verified live admitted peer in
+		// statusSt.Peer (NEVER signing unapproved tkaSt.FilteredPeers or
+		// conflicting/revoked peers) so TKA never drops core or peers mid-rotation.
 		tkaSt, tkaErr := lc.TailnetLockStatus(ctx)
-		if tkaErr != nil || tkaSt == nil {
+		if tkaErr != nil || tkaSt == nil || !tkaSt.Enabled {
 			return nil, http.StatusServiceUnavailable, fmt.Errorf("TailnetLockStatus before routine key removal: %v", tkaErr)
 		}
 		registeredNodes := make(map[[penlock.PubKeySize]byte]key.NodePublic)
@@ -5547,11 +5524,6 @@ func (a *Agent) executePenLockRemoveKeyWithDeps(
 		for _, p := range statusSt.Peer {
 			if p != nil && !p.Expired && !p.PublicKey.IsZero() {
 				registeredNodes[penlock.NodePublicBytes(p.PublicKey)] = p.PublicKey
-			}
-		}
-		for _, fp := range tkaSt.FilteredPeers {
-			if !fp.NodeKey.IsZero() {
-				registeredNodes[penlock.NodePublicBytes(fp.NodeKey)] = fp.NodeKey
 			}
 		}
 
@@ -5578,27 +5550,26 @@ func (a *Agent) executePenLockRemoveKeyWithDeps(
 		if selfRaw32 != ([penlock.PubKeySize]byte{}) && !revCur.IsNodePubKeyRevoked(selfRaw32) {
 			queueL1(selfRaw32, registeredNodes[selfRaw32])
 		}
-		// Every verified active non-revoked peer present in the pen's netmap
-		// (never blindly signing unattested control-injected peers).
-		devKeys := make([]string, 0, len(pin.DeviceAttestations))
-		for k := range pin.DeviceAttestations {
-			devKeys = append(devKeys, k)
+		// Resolve each live admitted peer via PinState.ResolveVerifiedDevice so
+		// direct-over-delegated precedence and multi-member conflicts are honored
+		// fail-closed (never blindly signing unattested or conflicting peers).
+		peerNodeHexes := make([]string, 0, len(registeredNodes))
+		peerByHex := make(map[string][penlock.PubKeySize]byte, len(registeredNodes))
+		for nk := range registeredNodes {
+			if seenL1[nk] {
+				continue
+			}
+			h := hex.EncodeToString(nk[:])
+			peerNodeHexes = append(peerNodeHexes, h)
+			peerByHex[h] = nk
 		}
-		slices.Sort(devKeys)
-		for _, k := range devKeys {
-			raw, derr := base64.StdEncoding.DecodeString(pin.DeviceAttestations[k])
-			if derr != nil {
+		slices.Sort(peerNodeHexes)
+		for _, h := range peerNodeHexes {
+			nk := peerByHex[h]
+			if _, verr := pin.ResolveVerifiedDevice(snap, revCur, nk, nowUnix); verr != nil {
 				continue
 			}
-			vd, verr := verify.VerifyDeviceAttestationUnpinned(snap, revCur, raw, nowUnix, pin.OwnerWatermarkUnix)
-			if verr != nil || len(vd.Attestation.NodePubKey) != penlock.PubKeySize {
-				continue
-			}
-			var nk [penlock.PubKeySize]byte
-			copy(nk[:], vd.Attestation.NodePubKey)
-			if np, registered := registeredNodes[nk]; registered {
-				queueL1(nk, np)
-			}
+			queueL1(nk, registeredNodes[nk])
 		}
 		for _, np := range l1ToSign {
 			if err := lc.TailnetLockSign(ctx, np, nil); err != nil {
@@ -5606,10 +5577,10 @@ func (a *Agent) executePenLockRemoveKeyWithDeps(
 			}
 		}
 
-		// HGA-004 Step 2: Re-sign and upload ALL Layer 2 artifacts under the
-		// surviving authority key BEFORE calling TailnetLockModify(remove) so
-		// home.<zone> is guaranteed reachable and failures abort cleanly before
-		// mutating TKA. snap.Head remains on the canonical chain after RemoveKey.
+		// HGA-004 Step 2: Re-sign and upload ALL active, non-expired Layer 2
+		// artifacts signed by targetKey under the surviving authority key BEFORE
+		// calling TailnetLockModify(remove) so home.<zone> is guaranteed reachable
+		// and expired/invalid cached artifacts are never resurrected.
 		headBytes := bytes.Clone(snap.Head[:])
 		var up penlockrt.StateUploadPayload
 		delKeys := make([]string, 0, len(pin.MemberDelegations))
@@ -5622,13 +5593,8 @@ func (a *Agent) executePenLockRemoveKeyWithDeps(
 			if derr != nil {
 				continue
 			}
-			del, aerr := penlock.DecodeMemberDelegation(raw)
-			if aerr != nil || !bytes.Equal(del.SignerKeyID, targetKey32[:]) {
-				continue
-			}
-			var mp [penlock.PubKeySize]byte
-			copy(mp[:], del.MemberPubKey)
-			if revCur.IsMemberPermanentlyRevoked(del.MemberID) || revCur.IsMemberPubKeyRevoked(mp) {
+			del, verr := verify.VerifyMemberDelegation(snap, revCur, raw, nowUnix, pin.OwnerWatermarkUnix)
+			if verr != nil || !bytes.Equal(del.SignerKeyID, targetKey32[:]) {
 				continue
 			}
 			del.SignerKeyID = nil
@@ -5643,6 +5609,11 @@ func (a *Agent) executePenLockRemoveKeyWithDeps(
 			up.MemberDelegations = append(up.MemberDelegations, base64.StdEncoding.EncodeToString(sraw))
 			resp.ResignedDelegations++
 		}
+		devKeys := make([]string, 0, len(pin.DeviceAttestations))
+		for k := range pin.DeviceAttestations {
+			devKeys = append(devKeys, k)
+		}
+		slices.Sort(devKeys)
 		for _, k := range devKeys {
 			if !strings.HasPrefix(k, "direct:") {
 				continue
@@ -5651,18 +5622,11 @@ func (a *Agent) executePenLockRemoveKeyWithDeps(
 			if derr != nil {
 				continue
 			}
-			att, aerr := penlock.DecodeDeviceAttestation(raw)
-			if aerr != nil || len(att.Delegation) != 0 || !bytes.Equal(att.SignerKeyID, targetKey32[:]) {
+			vd, verr := verify.VerifyDeviceAttestationUnpinned(snap, revCur, raw, nowUnix, pin.OwnerWatermarkUnix)
+			if verr != nil || vd.IsDelegated || len(vd.Attestation.Delegation) != 0 || !bytes.Equal(vd.Attestation.SignerKeyID, targetKey32[:]) {
 				continue
 			}
-			var nk [penlock.PubKeySize]byte
-			copy(nk[:], att.NodePubKey)
-			if revCur.IsMemberPermanentlyRevoked(att.MemberID) || revCur.IsNodePubKeyRevoked(nk) {
-				continue
-			}
-			if minEp := revCur.RevokedMembers[att.MemberID].MinRoleEpoch; att.RoleEpoch < minEp {
-				continue
-			}
+			att := vd.Attestation
 			att.SignerKeyID = nil
 			att.Sig = nil
 			att.TKAHead = headBytes
@@ -5796,10 +5760,15 @@ func (a *Agent) executePenLockRemoveKeyWithDeps(
 	for _, b64 := range pin.SiteAttestations {
 		if raw, derr := base64.StdEncoding.DecodeString(b64); derr == nil {
 			if sa, aerr := penlock.DecodeSiteAttestation(raw); aerr == nil && len(sa.Delegation) == 0 && bytes.Equal(sa.SignerKeyID, targetKey32[:]) {
-				if sa.SiteSeq >= math.MaxInt64 {
-					return nil, http.StatusConflict, fmt.Errorf("site %s site_seq (%d) reached maximum int64 ceiling; cannot compute revocation barrier", sa.FQDN, sa.SiteSeq)
+				// HGA-005: Never abort stolen-key removal on high SiteSeq (which
+				// would let a compromised key make itself unremovable). When
+				// sa.SiteSeq >= math.MaxInt64, emit MinSiteSeq: 0 (revoke-all)
+				// instead of overflowing uint64.
+				minSeq := uint64(0)
+				if sa.SiteSeq < math.MaxInt64 {
+					minSeq = sa.SiteSeq + 1
 				}
-				revTargets = append(revTargets, penlock.RevocationTarget{TargetType: penlock.RevTargetSite, FQDN: sa.FQDN, MinSiteSeq: sa.SiteSeq + 1})
+				revTargets = append(revTargets, penlock.RevocationTarget{TargetType: penlock.RevTargetSite, FQDN: sa.FQDN, MinSiteSeq: minSeq})
 				resp.RevokedSites++
 			}
 		}
@@ -5867,15 +5836,17 @@ func (p *relinkPlanData) sortedServerPubKeysHex() []string {
 	return out
 }
 
-// nodeRevocationGuard pre-indexes PinState.DeviceAttestations so relink and
-// kick strictly exclude self, shared core, cross-member devices, servers (when
-// excludeServers is true), and any direct: Owner-attested node key referenced
-// by a delegated (member:) attestation (Must-Fix #1a / Low #5).
+// nodeRevocationGuard pre-indexes PinState.DeviceAttestations so relink,
+// demote, and kick strictly exclude self, shared core, cross-member devices,
+// servers (when excludeServers is true), and any direct: Owner-attested node
+// key referenced by a delegated (member:) attestation — while NEVER allowing a
+// forged member:* delegated entry to exclude a direct: Owner-signed entry.
 type nodeRevocationGuard struct {
-	selfRaw32         [penlock.PubKeySize]byte
-	coreNodePubKey    [penlock.PubKeySize]byte
-	hasDirect         map[[penlock.PubKeySize]byte]bool
-	hasExcludedAttest map[[penlock.PubKeySize]byte]bool
+	selfRaw32            [penlock.PubKeySize]byte
+	coreNodePubKey       [penlock.PubKeySize]byte
+	hasDirect            map[[penlock.PubKeySize]byte]bool
+	hasDirectExcluded    map[[penlock.PubKeySize]byte]bool
+	hasDelegatedExcluded map[[penlock.PubKeySize]byte]bool
 }
 
 func newNodeRevocationGuard(
@@ -5886,10 +5857,11 @@ func newNodeRevocationGuard(
 	excludeServers bool,
 ) *nodeRevocationGuard {
 	g := &nodeRevocationGuard{
-		selfRaw32:         selfRaw32,
-		coreNodePubKey:    snap.CoreNodePubKey,
-		hasDirect:         make(map[[penlock.PubKeySize]byte]bool),
-		hasExcludedAttest: make(map[[penlock.PubKeySize]byte]bool),
+		selfRaw32:            selfRaw32,
+		coreNodePubKey:       snap.CoreNodePubKey,
+		hasDirect:            make(map[[penlock.PubKeySize]byte]bool),
+		hasDirectExcluded:    make(map[[penlock.PubKeySize]byte]bool),
+		hasDelegatedExcluded: make(map[[penlock.PubKeySize]byte]bool),
 	}
 	if pin == nil {
 		return g
@@ -5908,14 +5880,14 @@ func newNodeRevocationGuard(
 		raw, derr := base64.StdEncoding.DecodeString(b64)
 		if derr != nil {
 			if isDirectKey && hasKeyNK {
-				g.hasExcludedAttest[keyNK] = true
+				g.hasDirectExcluded[keyNK] = true
 			}
 			continue
 		}
 		att, aerr := penlock.DecodeDeviceAttestation(raw)
 		if aerr != nil || len(att.NodePubKey) != penlock.PubKeySize {
 			if isDirectKey && hasKeyNK {
-				g.hasExcludedAttest[keyNK] = true
+				g.hasDirectExcluded[keyNK] = true
 			}
 			continue
 		}
@@ -5925,7 +5897,11 @@ func newNodeRevocationGuard(
 			g.hasDirect[nk] = true
 		}
 		if att.MemberID != memberUID || (excludeServers && att.Kind == penlock.KindServer) {
-			g.hasExcludedAttest[nk] = true
+			if isDirectKey {
+				g.hasDirectExcluded[nk] = true
+			} else {
+				g.hasDelegatedExcluded[nk] = true
+			}
 		}
 	}
 	return g
@@ -5941,10 +5917,10 @@ func (g *nodeRevocationGuard) isExcluded(nk [penlock.PubKeySize]byte, isDelegate
 	if g.coreNodePubKey != ([penlock.PubKeySize]byte{}) && nk == g.coreNodePubKey {
 		return true
 	}
-	if g.hasExcludedAttest[nk] {
+	if g.hasDirectExcluded[nk] {
 		return true
 	}
-	if isDelegatedEntry && g.hasDirect[nk] {
+	if isDelegatedEntry && (g.hasDirect[nk] || g.hasDelegatedExcluded[nk]) {
 		return true
 	}
 	return false
@@ -6075,44 +6051,53 @@ func buildRelinkPlanLocked(
 	}
 
 	// 2a. Collect cryptographically verified surviving server devices first via
-	// VerifyDeviceAttestationUnpinned (H-1).
+	// ResolveVerifiedDeviceForMember so direct-over-delegated precedence is
+	// strictly enforced and a forged member:* entry can never promote a direct:
+	// KindPersonal device into a KindServer (H-1 / HGA-001).
 	devKeys := make([]string, 0, len(pin.DeviceAttestations))
+	seenNodeHex := make(map[string]bool)
+	var candidateNodeHexes []string
 	for k := range pin.DeviceAttestations {
 		devKeys = append(devKeys, k)
+		if _, _, nodeHex, ok := penlockrt.ParseDeviceAttestationKey(k); ok && !seenNodeHex[nodeHex] {
+			seenNodeHex[nodeHex] = true
+			candidateNodeHexes = append(candidateNodeHexes, nodeHex)
+		}
 	}
 	slices.Sort(devKeys)
+	slices.Sort(candidateNodeHexes)
 	bestServerByNode := make(map[[penlock.PubKeySize]byte]verify.VerifiedDevice)
-	for _, k := range devKeys {
-		raw, derr := base64.StdEncoding.DecodeString(pin.DeviceAttestations[k])
-		if derr != nil {
-			continue
-		}
-		vd, verr := verify.VerifyDeviceAttestationUnpinned(snap, rev, raw, nowUnix, pin.OwnerWatermarkUnix)
-		if verr != nil || vd.Attestation.Kind != penlock.KindServer || vd.Attestation.MemberID != memberUID || len(vd.Attestation.NodePubKey) != penlock.PubKeySize {
+	for _, nodeHex := range candidateNodeHexes {
+		nb, err := hex.DecodeString(nodeHex)
+		if err != nil || len(nb) != penlock.PubKeySize {
 			continue
 		}
 		var nk [penlock.PubKeySize]byte
-		copy(nk[:], vd.Attestation.NodePubKey)
-		prev, exists := bestServerByNode[nk]
-		if !exists || (prev.IsDelegated && !vd.IsDelegated) ||
-			(prev.IsDelegated == vd.IsDelegated && vd.Attestation.IssuedAt > prev.Attestation.IssuedAt) {
-			bestServerByNode[nk] = vd
+		copy(nk[:], nb)
+		vd, verr := pin.ResolveVerifiedDeviceForMember(snap, rev, nk, memberUID, nowUnix)
+		if verr != nil || vd.Attestation.Kind != penlock.KindServer || vd.Attestation.MemberID != memberUID {
+			continue
 		}
+		bestServerByNode[nk] = vd
 	}
 
-	// 2b. Collect lost personal devices to revoke, strictly excluding self,
-	// core, cross-member devices, servers (including bestServerByNode), and
-	// any direct: Owner-attested node key referenced by a delegated entry
-	// (Must-Fix #1a).
+	// 2b. Collect lost direct personal devices to revoke, strictly from verified
+	// direct: Owner-signed entries (mirroring executePenLockKickWithDeps;
+	// RevTargetMemberPubKey already invalidates all old member:* delegated
+	// devices without allowing a stolen member key to weaponize relink against
+	// innocent members' devices).
 	guard := newNodeRevocationGuard(pin, snap, memberUID, selfRaw32, true)
 	seenOldNodeKeys := map[string]bool{}
 	for _, k := range devKeys {
+		if !strings.HasPrefix(k, "direct:") {
+			continue
+		}
 		raw, derr := base64.StdEncoding.DecodeString(pin.DeviceAttestations[k])
 		if derr != nil {
 			continue
 		}
 		att, aerr := penlock.DecodeDeviceAttestation(raw)
-		if aerr != nil || att.MemberID != memberUID || att.Kind != penlock.KindPersonal || len(att.NodePubKey) != penlock.PubKeySize {
+		if aerr != nil || len(att.Delegation) > 0 || att.MemberID != memberUID || att.Kind != penlock.KindPersonal || len(att.NodePubKey) != penlock.PubKeySize {
 			continue
 		}
 		var nk [penlock.PubKeySize]byte
@@ -6123,8 +6108,7 @@ func buildRelinkPlanLocked(
 		if _, isSurvivingServer := bestServerByNode[nk]; isSurvivingServer {
 			continue
 		}
-		isDelegatedEntry := !strings.HasPrefix(k, "direct:") || len(att.Delegation) > 0
-		if guard.isExcluded(nk, isDelegatedEntry) {
+		if guard.isExcluded(nk, false) {
 			continue
 		}
 		nkHex := hex.EncodeToString(nk[:])
@@ -6352,12 +6336,15 @@ func validateRelinkResumeTargets(
 	allowedNodePubs := make(map[[penlock.PubKeySize]byte]bool)
 	if pin != nil {
 		for k, b64 := range pin.DeviceAttestations {
+			if !strings.HasPrefix(k, "direct:") {
+				continue
+			}
 			raw, derr := base64.StdEncoding.DecodeString(b64)
 			if derr != nil {
 				continue
 			}
 			att, aerr := penlock.DecodeDeviceAttestation(raw)
-			if aerr != nil || att.MemberID != memberUID || att.Kind != penlock.KindPersonal || len(att.NodePubKey) != penlock.PubKeySize {
+			if aerr != nil || len(att.Delegation) > 0 || att.MemberID != memberUID || att.Kind != penlock.KindPersonal || len(att.NodePubKey) != penlock.PubKeySize {
 				continue
 			}
 			var nk [penlock.PubKeySize]byte
@@ -6365,8 +6352,7 @@ func validateRelinkResumeTargets(
 			if rev.IsNodePubKeyRevoked(nk) {
 				continue
 			}
-			isDelegatedEntry := !strings.HasPrefix(k, "direct:") || len(att.Delegation) > 0
-			if guard.isExcluded(nk, isDelegatedEntry) {
+			if guard.isExcluded(nk, false) {
 				continue
 			}
 			allowedNodePubs[nk] = true
@@ -7556,7 +7542,8 @@ func (a *Agent) executePenLockReviveWithDeps(
 	}
 
 	// 3. Revive eligible direct SiteAttestations (skipping tombstones, revoked sites,
-	//    revoked hosts, superseded SiteSeq, and stolen/removed signers, C7).
+	//    revoked hosts, superseded SiteSeq, equal-seq conflicts, and stolen/removed
+	//    signers, C7 / HGA-005).
 	for _, b64 := range pin.SiteAttestations {
 		raw, derr := base64.StdEncoding.DecodeString(b64)
 		if derr != nil {
@@ -7571,7 +7558,7 @@ func (a *Agent) executePenLockReviveWithDeps(
 		if rev.IsMemberPermanentlyRevoked(sa.MemberID) ||
 			rev.IsSiteRevoked(sa.FQDN, sa.SiteSeq) ||
 			rev.IsNodePubKeyRevoked(nk32) ||
-			pin.MinObservedSiteSeq[sa.FQDN] > sa.SiteSeq {
+			!penlockrt.IsRevivableDirectSiteWinner(pin, snap, rev, sa) {
 			continue
 		}
 		pub, ok := verifyRevivableOwnerSigner(snap, sa.SignerKeyID)

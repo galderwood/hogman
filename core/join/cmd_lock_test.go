@@ -396,10 +396,15 @@ func TestLockInviteValidationAndNonURLOutput(t *testing.T) {
 			if rc != 0 || gotHandle != "alice" || gotRole != role {
 				t.Fatalf("rc=%d handle=%q role=%q err=%q", rc, gotHandle, gotRole, errOut.String())
 			}
-			for _, want := range []string{seedToken, "Do NOT open it in a browser", "hogman join " + seedToken, "hidden prompt"} {
+			// HGA-019: Invite output MUST print the token on its own line and direct the
+			// recipient to the hidden prompt, NEVER printing `hogman join <seed-token>`.
+			for _, want := range []string{seedToken, "Do NOT open it in a browser", "hidden prompt", "'hogman join'"} {
 				if !strings.Contains(out.String(), want) {
 					t.Errorf("invite output missing %q:\n%s", want, out.String())
 				}
+			}
+			if strings.Contains(out.String(), "hogman join "+seedToken) {
+				t.Errorf("HGA-019 violation: invite output printed seed-bearing token as argv command:\n%s", out.String())
 			}
 			if strings.Contains(out.String(), "--member") || strings.Contains(out.String(), "--device") {
 				t.Errorf("invite output must not mention removed --member/--device flags:\n%s", out.String())
@@ -1986,8 +1991,21 @@ func TestLockUnshareSiteAndRelinkEmptyLostLabel(t *testing.T) {
 func TestLockConnectCode(t *testing.T) {
 	t.Parallel()
 	seedToken, groupToken, _ := makeTestPenLockTokens(t)
+	var genHash [penlock.HashSize]byte
+	for i := range genHash {
+		genHash[i] = byte(0x40 + i)
+	}
+	serverToken, err := penlock.FormatJoinToken(penlock.JoinToken{
+		Pen:            "bobo",
+		Code:           "k7m4-p9x2-q3w8",
+		GenesisAUMHash: genHash,
+		OwnerMemberUID: "0195a000-0000-7000-8000-000000000042",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	t.Run("prints genesis-pinned setup token and hidden-prompt connect instructions", func(t *testing.T) {
+	t.Run("prints owner-pinned setup token and hidden-prompt connect instructions", func(t *testing.T) {
 		t.Parallel()
 		var out, errOut bytes.Buffer
 		var gotPen string
@@ -1997,7 +2015,7 @@ func TestLockConnectCode(t *testing.T) {
 				gotPen = pen
 				return &LockConnectCodeResult{
 					PenZone:   "bobo.pens.example.com",
-					Token:     groupToken,
+					Token:     serverToken,
 					ExpiresAt: exp,
 				}, nil
 			},
@@ -2011,8 +2029,8 @@ func TestLockConnectCode(t *testing.T) {
 		for _, want := range []string{
 			"bobo.pens.example.com",
 			exp.Format(time.RFC3339),
-			"\n" + groupToken + "\n",
-			"hogman join --server " + groupToken,
+			"\n" + serverToken + "\n",
+			"hogman join --server " + serverToken,
 			"input stays hidden",
 		} {
 			if !strings.Contains(got, want) {
@@ -2029,7 +2047,7 @@ func TestLockConnectCode(t *testing.T) {
 			t.Fatalf("servers connect-code --json: rc=%d pen=%q err=%q", rc, gotPen, errOut.String())
 		}
 		var ccJSON cliConnectCodeOutputJSON
-		if err := json.Unmarshal(out.Bytes(), &ccJSON); err != nil || ccJSON.Token != groupToken || ccJSON.Pen != "bobo.pens.example.com" {
+		if err := json.Unmarshal(out.Bytes(), &ccJSON); err != nil || ccJSON.Token != serverToken || ccJSON.Pen != "bobo.pens.example.com" {
 			t.Fatalf("servers connect-code --json decoded=%+v err=%v raw=%s", ccJSON, err, out.String())
 		}
 
@@ -2043,11 +2061,12 @@ func TestLockConnectCode(t *testing.T) {
 		}
 	})
 
-	t.Run("refuses URL or member_seed token fail-closed", func(t *testing.T) {
+	t.Run("refuses URL, member_seed, or unpinned 32B token fail-closed", func(t *testing.T) {
 		t.Parallel()
 		for _, bad := range []string{
 			"https://bobo.gate.example.com/join#s=k7m4-p9x2-q3w8",
 			seedToken,
+			groupToken,
 			"bobo/k7m4-p9x2-q3w8",
 		} {
 			var out, errOut bytes.Buffer

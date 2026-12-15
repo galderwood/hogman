@@ -8,6 +8,7 @@ import {
   FAIL_CLOSED_PROXY,
   buildPACScript,
   computeEffectiveRoutes,
+  isDashboardAllowedInProfile,
   isHostedZone,
   isKnownPenHost,
   isValidAdminHost,
@@ -294,4 +295,25 @@ test("admin host validation, snapshot sanitization, and fail-closed PAC/Firefox 
   assert.deepEqual(resolveFirefoxProxy(otherAdmin, routes, ffAdmin), FAIL_CLOSED_FIREFOX);
   assert.deepEqual(resolveFirefoxProxy(validAdmin, {}, null), FAIL_CLOSED_FIREFOX);
   assert.equal(resolveFirefoxProxy("example.com", routes, ffAdmin), undefined);
+});
+
+test("isDashboardAllowedInProfile fails closed for zero-pen profiles unless explicitly opted in", () => {
+  assert.equal(isDashboardAllowedInProfile([], {}), false);
+  assert.equal(
+    isDashboardAllowedInProfile([{ zone: "a.pens.hogman.network", allowedByProfile: false }], {}),
+    false,
+  );
+  assert.equal(
+    isDashboardAllowedInProfile([{ zone: "a.pens.hogman.network", allowedByProfile: true, squatted: true }], {}),
+    false,
+  );
+  assert.equal(
+    isDashboardAllowedInProfile([{ zone: "a.pens.hogman.network", allowedByProfile: true, deleted: true }], {}),
+    false,
+  );
+  assert.equal(
+    isDashboardAllowedInProfile([{ zone: "a.pens.hogman.network", allowedByProfile: true }], {}),
+    true,
+  );
+  assert.equal(isDashboardAllowedInProfile([], { allowDashboard: true }), true);
 });

@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"bytes"
 	"slices"
 
 	"github.com/galderwood/hogman/core/join/internal/penlock"
@@ -53,6 +54,83 @@ func ApplyRevocationEntry(
 	if err := entry.VerifySignature(pub); err != nil {
 		return state, RevocationVerdict{}, err
 	}
+
+	return applyVerifiedRevocationEntry(state, entry, signerID, rawBytes, now)
+}
+
+// ApplyPersistedForkOrphanedRevocationEntry replays an already-persisted local
+// RevocationEntry whose original key_added_aum was pruned by a winning concurrent
+// TKA fork switch (L-02). It MUST ONLY be called when replaying locally
+// persisted PinState entries—NEVER for newly received network entries.
+//
+// It strictly fails closed unless:
+//   - entry decodes canonically with matching PenZone and TKAStateID,
+//   - entry.SignerKeyID is trusted in snap (the local historical replay snapshot
+//     of keys introduced on the winning canonical Head -> ... -> Genesis chain),
+//   - entry.SignerKeyID was legitimately introduced on snap's winning canonical
+//     Head -> ... -> Genesis chain, and
+//   - entry's Ed25519 signature verifies over the original canonical CBOR bytes.
+//
+// Fork-orphaned entries apply their revocation targets monotonically WITHOUT
+// mutating state.Signers[signerID] (MaxSeq / LastHash / Buffered / HasGap /
+// EquivocationDetected), leaving the signer's winning-fork revlog cursor clean.
+func ApplyPersistedForkOrphanedRevocationEntry(
+	snap AuthoritySnapshot,
+	state RevocationState,
+	rawBytes []byte,
+	now int64,
+) (RevocationState, RevocationVerdict, error) {
+	canonical, err := snap.prepare()
+	if err != nil {
+		return state, RevocationVerdict{}, err
+	}
+	entry, err := penlock.DecodeRevocationEntry(rawBytes)
+	if err != nil {
+		return state, RevocationVerdict{}, err
+	}
+	if entry.PenZone != snap.PenZone {
+		return state, RevocationVerdict{}, ErrPenMismatch
+	}
+	if !bytes.Equal(entry.TKAStateID, snap.TKAStateID[:]) {
+		return state, RevocationVerdict{}, ErrStateIDMismatch
+	}
+	signerID := toArray32(entry.SignerKeyID)
+	pub, err := snap.ActiveKey(signerID)
+	if err != nil {
+		return state, RevocationVerdict{}, err
+	}
+	introducedOnWinningFork := false
+	for h := range canonical {
+		if slices.Contains(snap.CanonicalChain[h].AddedKeyIDs, signerID) {
+			introducedOnWinningFork = true
+			break
+		}
+	}
+	if !introducedOnWinningFork {
+		return state, RevocationVerdict{}, ErrKeyAddedAUMMismatch
+	}
+	if err := entry.VerifySignature(pub); err != nil {
+		return state, RevocationVerdict{}, err
+	}
+
+	entryHash := penlock.HashCanonicalEntry(rawBytes)
+	watermarkEligible := now > 0 && entry.IssuedAt-now <= penlock.MaxClockSkewSeconds
+	next := state.Clone()
+	applyTargets(&next, entry.Revocations)
+	return next, RevocationVerdict{
+		Entry:             entry,
+		EntryHash:         entryHash,
+		WatermarkEligible: watermarkEligible,
+	}, nil
+}
+
+func applyVerifiedRevocationEntry(
+	state RevocationState,
+	entry penlock.RevocationEntry,
+	signerID [penlock.PubKeySize]byte,
+	rawBytes []byte,
+	now int64,
+) (RevocationState, RevocationVerdict, error) {
 
 	entryHash := penlock.HashCanonicalEntry(rawBytes)
 	prevHash := toArray32(entry.PrevHash)

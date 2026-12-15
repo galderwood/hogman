@@ -88,10 +88,11 @@ var (
 type AUMDiffKind string
 
 const (
-	AUMDiffKeyAdded           AUMDiffKind = "key_added"
-	AUMDiffKeyRemoved         AUMDiffKind = "key_removed"
-	AUMDiffKeyVotesChanged    AUMDiffKind = "key_votes_changed"
-	AUMDiffDisablementChanged AUMDiffKind = "disablement_values_changed"
+	AUMDiffKeyAdded                  AUMDiffKind = "key_added"
+	AUMDiffKeyRemoved                AUMDiffKind = "key_removed"
+	AUMDiffKeyVotesChanged           AUMDiffKind = "key_votes_changed"
+	AUMDiffDisablementChanged        AUMDiffKind = "disablement_values_changed"
+	AUMDiffRevLogKeyAddedAUMOrphaned AUMDiffKind = "revlog_key_added_aum_orphaned"
 )
 
 // AUMDiffAlert describes a security-relevant mutation to effective TKA state.
@@ -225,11 +226,13 @@ type ExpiringArtifactWarning struct {
 
 // StateWarnings summarizes client health warnings derived from local Pen Lock state.
 type StateWarnings struct {
-	StaleWarning         bool
-	ExpiringSoonWarnings []ExpiringArtifactWarning
-	RevLogGap            bool
-	EquivocationDetected bool
-	Reconciling          bool
+	StaleWarning          bool
+	ExpiringSoonWarnings  []ExpiringArtifactWarning
+	RevLogGap             bool
+	EquivocationDetected  bool
+	Reconciling           bool
+	OrphanedRevLogWarning bool
+	OrphanedRevLogSigners []string
 }
 
 // SyncResult reports the outcome and warnings of SyncFromControl.
@@ -245,6 +248,8 @@ type SyncResult struct {
 	ExpiringSoonWarnings      []ExpiringArtifactWarning
 	RevLogGap                 bool
 	EquivocationDetected      bool
+	OrphanedRevLogWarning     bool
+	OrphanedRevLogSigners     []string
 }
 
 // StateUploadPayload is the blind-relay JSON envelope exchanged with
@@ -323,14 +328,15 @@ type Manager struct {
 	OnSecurityAlert       func(AUMDiffAlert)
 	MaxStateResponseBytes int64
 
-	storage          PinStateStorage
-	state            *PinState
-	rev              verify.RevocationState
-	revEntryHashes   map[[penlock.HashSize]byte]struct{}
-	revHashSourceLen int
-	reconciling      bool
-	pinViolationErr  error
-	stateGen         atomic.Uint64
+	storage               PinStateStorage
+	state                 *PinState
+	rev                   verify.RevocationState
+	orphanedRevLogSigners []string
+	revEntryHashes        map[[penlock.HashSize]byte]struct{}
+	revHashSourceLen      int
+	reconciling           bool
+	pinViolationErr       error
+	stateGen              atomic.Uint64
 }
 
 // NewManager initializes a Manager backed by <dir>/penlock.json. If
@@ -384,11 +390,12 @@ func NewManagerWithStorage(storage PinStateStorage, clock func() time.Time) (*Ma
 		if err != nil {
 			return nil, fmt.Errorf("penlock/runtime: invalid authority snapshot in %s: %w", PinStateFilename, err)
 		}
-		rev, err := cp.RebuildRevocationState(snap, clock().Unix())
+		rev, orphaned, err := cp.RebuildRevocationStateWithOrphans(snap, clock().Unix())
 		if err != nil {
 			return nil, fmt.Errorf("penlock/runtime: rebuild revocation state: %w", err)
 		}
 		m.rev = rev
+		m.orphanedRevLogSigners = orphaned
 	}
 	m.state = cp
 	m.rebuildRevEntryHashesLocked()
@@ -603,13 +610,16 @@ func (m *Manager) SetPinState(st *PinState) error {
 	if err := cp.Validate(); err != nil {
 		return err
 	}
-	var rev verify.RevocationState
+	var (
+		rev      verify.RevocationState
+		orphaned []string
+	)
 	if cp.Enabled {
 		snap, err := cp.ToAuthoritySnapshot()
 		if err != nil {
 			return err
 		}
-		rev, err = cp.RebuildRevocationState(snap, m.nowUnix())
+		rev, orphaned, err = cp.RebuildRevocationStateWithOrphans(snap, m.nowUnix())
 		if err != nil {
 			return err
 		}
@@ -624,6 +634,7 @@ func (m *Manager) SetPinState(st *PinState) error {
 	}
 	m.state = cp
 	m.rev = rev
+	m.orphanedRevLogSigners = orphaned
 	m.rebuildRevEntryHashesLocked()
 	m.pinViolationErr = nil
 	m.stateGen.Add(1)
@@ -678,13 +689,17 @@ func (m *Manager) ActiveRevocationEntriesBase64() []string {
 
 func isActiveSignerRevocation(snap verify.AuthoritySnapshot, raw []byte) bool {
 	rv, err := penlock.DecodeRevocationEntry(raw)
-	if err != nil || len(rv.SignerKeyID) != penlock.PubKeySize {
+	if err != nil || len(rv.SignerKeyID) != penlock.PubKeySize || len(rv.KeyAddedAUM) != penlock.HashSize {
 		return false
 	}
 	var kid [penlock.PubKeySize]byte
 	copy(kid[:], rv.SignerKeyID)
-	_, err = snap.ActiveKey(kid)
-	return err == nil
+	if _, err := snap.ActiveKey(kid); err != nil {
+		return false
+	}
+	var addedAUM [penlock.HashSize]byte
+	copy(addedAUM[:], rv.KeyAddedAUM)
+	return snap.IsOnCanonicalChain(addedAUM)
 }
 
 // RevocationEntries returns cloned raw canonical CBOR bytes of all persisted
@@ -816,11 +831,12 @@ func (m *Manager) IngestRevocationEntries(rawEntries [][]byte) (accepted int, al
 	return accepted, alreadyPresent, nil
 }
 
-// VerifyShareCaller verifies an inbound share caller pinned to nodePub.
-// Prefers a direct owner-signed attestation ("direct:<hex>") over a delegated
-// member attestation ("member:<hex>"), and fails closed on any lock-pin
-// violation, missing attestation, revocation, revlog gap, or clock error.
-func (m *Manager) VerifyShareCaller(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+// VerifyDevice resolves and cryptographically verifies any cached direct or
+// delegated DeviceAttestation pinned to nodePub. Direct Owner-signed
+// attestations take precedence over delegated attestations; conflicting valid
+// delegated attestations from distinct members fail closed with
+// verify.ErrDeviceAttestationConflict (HGA-001).
+func (m *Manager) VerifyDevice(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
 	if m == nil {
 		return verify.VerifiedDevice{}, verify.ErrAuthorityNotReady
 	}
@@ -840,27 +856,58 @@ func (m *Manager) VerifyShareCaller(nodePub [penlock.PubKeySize]byte, nowUnix in
 	if err != nil {
 		return verify.VerifiedDevice{}, err
 	}
+	return m.state.ResolveVerifiedDevice(snap, m.rev, nodePub, nowUnix)
+}
 
-	nodeHex := hex.EncodeToString(nodePub[:])
-	b64, ok := m.state.DeviceAttestations[directKeyPrefix+nodeHex]
-	if !ok {
-		b64, ok = m.state.DeviceAttestations[memberKeyPrefix+nodeHex]
+// VerifyDeviceForMember resolves and verifies the DeviceAttestation for nodePub
+// bound to expectedMemberUID. Direct Owner attestations always take precedence;
+// competing delegated attestations signed by other members are ignored so an
+// active malicious member cannot DoS another member's server binding (HGA-001).
+func (m *Manager) VerifyDeviceForMember(nodePub [penlock.PubKeySize]byte, expectedMemberUID string, nowUnix int64) (verify.VerifiedDevice, error) {
+	if m == nil {
+		return verify.VerifiedDevice{}, verify.ErrAuthorityNotReady
 	}
-	if !ok {
-		return verify.VerifiedDevice{}, fmt.Errorf("%w: device %s", ErrAttestationNotFound, shortKeyID(nodeHex))
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if m.pinViolationErr != nil {
+		return verify.VerifiedDevice{}, m.pinViolationErr
 	}
-	raw, err := base64.StdEncoding.DecodeString(b64)
+	if m.state == nil || !m.state.Enabled {
+		return verify.VerifiedDevice{}, verify.ErrAuthorityNotReady
+	}
+	if nowUnix <= 0 {
+		nowUnix = m.nowUnix()
+	}
+	snap, err := m.state.ToAuthoritySnapshot()
 	if err != nil {
-		return verify.VerifiedDevice{}, fmt.Errorf("penlock/runtime: decode cached device attestation: %w", err)
+		return verify.VerifiedDevice{}, err
 	}
-	return verify.VerifyShareCaller(snap, m.rev, raw, nodePub, nowUnix, m.state.OwnerWatermarkUnix)
+	return m.state.ResolveVerifiedDeviceForMember(snap, m.rev, nodePub, expectedMemberUID, nowUnix)
+}
+
+// VerifyShareCaller verifies an inbound share caller pinned to nodePub.
+// Prefers a direct owner-signed attestation ("direct:<hex>") over delegated
+// member attestations, fails closed with ErrDeviceAttestationConflict on
+// multi-member delegated ambiguity, and fails closed on any lock-pin violation,
+// missing attestation, server caller, revocation, revlog gap, or clock error.
+func (m *Manager) VerifyShareCaller(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+	vd, err := m.VerifyDevice(nodePub, nowUnix)
+	if err != nil {
+		return verify.VerifiedDevice{}, err
+	}
+	if vd.Attestation.Kind != penlock.KindPersonal {
+		return verify.VerifiedDevice{}, verify.ErrServerCallerForbidden
+	}
+	return vd, nil
 }
 
 // ResolveVerifiedSite resolves fqdn against cached direct and member
 // SiteAttestations and server DeviceAttestations (preferring direct over
-// member), advancing and atomically persisting MinObservedSiteSeq[fqdn]
-// monotonically whenever a higher verified SiteSeq (including a signed unshare
-// tombstone) is observed.
+// member and binding delegated server lookup to SiteAttestation.MemberID so
+// competing member attestations cannot lock out a member's site), advancing and
+// atomically persisting MinObservedSiteSeq[fqdn] monotonically whenever a
+// higher verified SiteSeq (including a signed unshare tombstone) is observed.
 func (m *Manager) ResolveVerifiedSite(fqdn string, nowUnix int64) (verify.SiteResolution, error) {
 	if m == nil {
 		return verify.SiteResolution{}, verify.ErrAuthorityNotReady
@@ -883,36 +930,21 @@ func (m *Manager) ResolveVerifiedSite(fqdn string, nowUnix int64) (verify.SiteRe
 	}
 
 	candidates := CollectSiteCandidates(m.state, fqdn)
-
-	devMap := make(map[[penlock.PubKeySize]byte][]byte, len(m.state.DeviceAttestations))
-	// Populate member attestations first, then overwrite with direct so direct always wins.
-	for k, b64 := range m.state.DeviceAttestations {
-		if !strings.HasPrefix(k, memberKeyPrefix) {
-			continue
-		}
-		nodeArr, err := decodeHexExact32(strings.TrimPrefix(k, memberKeyPrefix))
-		if err != nil {
-			continue
-		}
-		if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
-			devMap[nodeArr] = raw
-		}
-	}
-	for k, b64 := range m.state.DeviceAttestations {
-		if !strings.HasPrefix(k, directKeyPrefix) {
-			continue
-		}
-		nodeArr, err := decodeHexExact32(strings.TrimPrefix(k, directKeyPrefix))
-		if err != nil {
-			continue
-		}
-		if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
-			devMap[nodeArr] = raw
-		}
-	}
-
 	minSeq := m.state.MinObservedSiteSeq[fqdn]
-	res, err := verify.ResolveSiteWithDevice(snap, m.rev, fqdn, candidates, devMap, minSeq, nowUnix, m.state.OwnerWatermarkUnix)
+	res, err := verify.ResolveSite(snap, m.rev, fqdn, candidates, minSeq, nowUnix, m.state.OwnerWatermarkUnix)
+	if err == nil {
+		dev, devErr := m.state.ResolveVerifiedDeviceForMember(snap, m.rev, res.NodePubKey, res.Site.Attestation.MemberID, nowUnix)
+		if devErr != nil {
+			return verify.SiteResolution{}, fmt.Errorf("%w: %v", verify.ErrServerDeviceMismatch, devErr)
+		}
+		if dev.Attestation.Kind != penlock.KindServer {
+			return verify.SiteResolution{}, fmt.Errorf("%w: hosting device kind is %q, want %q", verify.ErrServerDeviceMismatch, dev.Attestation.Kind, penlock.KindServer)
+		}
+		if dev.Attestation.MemberID != res.Site.Attestation.MemberID {
+			return verify.SiteResolution{}, fmt.Errorf("%w: hosting server member_id does not match SiteAttestation", verify.ErrServerDeviceMismatch)
+		}
+		res.Server = &dev
+	}
 
 	// Monotonically advance MinObservedSiteSeq on verified resolution, verified
 	// unshare tombstone, or winning binding pointing to a revoked host so an
@@ -1145,18 +1177,35 @@ func (m *Manager) CheckLockPin(ctx context.Context, lc LocalTKAClient, closeFn f
 			return triggerViolation("updated authority snapshot invalid: " + err.Error())
 		}
 		// Rebuild revocations BEFORE persisting so a chain update that
-		// invalidates persisted revlog entries fails closed immediately rather
-		// than writing state that bricks reload.
-		nextRev, revErr := nextState.RebuildRevocationState(snap, m.nowUnix())
+		// invalidates persisted revlog entries under untrusted keys fails closed
+		// immediately rather than writing state that bricks reload. If a winning
+		// concurrent TKA fork pruned an active authority signer's original
+		// key_added_aum (L-02), retain its verified revocations and surface an
+		// explicit owner alert instead of bricking the host.
+		nextRev, orphanedSigners, revErr := nextState.RebuildRevocationStateWithOrphans(snap, m.nowUnix())
 		if revErr != nil {
 			m.mu.Unlock()
 			return triggerViolation("revocation log rebuild failed on updated chain: " + revErr.Error())
+		}
+		prevOrphaned := make(map[string]bool, len(m.orphanedRevLogSigners))
+		for _, kid := range m.orphanedRevLogSigners {
+			prevOrphaned[kid] = true
+		}
+		for _, kidHex := range orphanedSigners {
+			if !prevOrphaned[kidHex] {
+				alerts = append(alerts, AUMDiffAlert{
+					Kind:     AUMDiffRevLogKeyAddedAUMOrphaned,
+					KeyIDHex: kidHex,
+					Summary:  fmt.Sprintf("TKA fork pruned key_added_aum for active authority signer %s; persisted revocations retained locally — carry forward revocations on the winning fork", shortKeyID(kidHex)),
+				})
+			}
 		}
 		if err := m.savePinStateLocked(nextState); err != nil {
 			m.mu.Unlock()
 			return fmt.Errorf("penlock/runtime: persist updated lock-pin state: %w", err)
 		}
 		m.rev = nextRev
+		m.orphanedRevLogSigners = orphanedSigners
 		m.state = nextState
 		m.rebuildRevEntryHashesLocked()
 		m.stateGen.Add(1)
@@ -1346,13 +1395,6 @@ func (m *Manager) VerifyNonFirstGenesisPin(
 	}
 
 	trustedKeys := extractTrustedKeys(st.TrustedKeys)
-	activeKeys := make(map[string]string, len(trustedKeys))
-	for kidHex := range trustedKeys {
-		if parsed.removedKeyIDs[kidHex] {
-			continue
-		}
-		activeKeys[kidHex] = kidHex
-	}
 
 	var coreHex string
 	if coreNodePub != ([32]byte{}) {
@@ -1360,13 +1402,65 @@ func (m *Manager) VerifyNonFirstGenesisPin(
 	}
 	genesisHex := hex.EncodeToString(expectedGenesisHash[:])
 	stateIDHex := hex.EncodeToString(stateID[:])
+	newHeadHex := hex.EncodeToString(st.Head[:])
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.pinViolationErr != nil {
+		return m.pinViolationErr
+	}
+	var existing *PinState
 	if m.state != nil && m.state.Enabled {
 		if m.state.GenesisAUMHash != genesisHex || m.state.TKAStateID != stateIDHex || m.state.PenZone != penZone {
 			return fmt.Errorf("%w: conflicts with existing local pin", ErrGenesisPinMismatch)
 		}
+		if m.state.CoreNodePubKey != "" && coreHex != "" && m.state.CoreNodePubKey != coreHex {
+			return fmt.Errorf("%w: core_node_pubkey conflicts with existing local pin", ErrGenesisPinMismatch)
+		}
+		existing = m.state.Clone()
+	}
+
+	mergedRemoved := make(map[string]bool, len(parsed.removedKeyIDs))
+	maps.Copy(mergedRemoved, parsed.removedKeyIDs)
+	mergedChain := make(map[string]PersistedChainEntry, len(parsed.chain))
+	if existing != nil {
+		// HGA-018: Preserve monotonic security state across same-genesis retry
+		// (revocations, clock watermark, MinObservedSiteSeq, PermanentlyRemovedKeyIDs,
+		// canonical ancestors, and cached attestations).
+		for k, v := range existing.CanonicalChain {
+			mergedChain[k] = PersistedChainEntry{
+				ParentHash:  v.ParentHash,
+				Height:      v.Height,
+				AddedKeyIDs: slices.Clone(v.AddedKeyIDs),
+			}
+		}
+		for kidHex, isRem := range existing.PermanentlyRemovedKeyIDs {
+			if isRem {
+				mergedRemoved[kidHex] = true
+			}
+		}
+		if coreHex == "" {
+			coreHex = existing.CoreNodePubKey
+		}
+	}
+	for k, v := range parsed.chain {
+		mergedChain[k] = PersistedChainEntry{
+			ParentHash:  v.ParentHash,
+			Height:      v.Height,
+			AddedKeyIDs: slices.Clone(v.AddedKeyIDs),
+		}
+	}
+	if existing != nil && newHeadHex != existing.HeadAUMHash && isStrictAncestor(mergedChain, existing.HeadAUMHash, newHeadHex) {
+		return fmt.Errorf("%w: TKA head rolled back to strict ancestor on retry", ErrGenesisPinMismatch)
+	}
+	prunedChain := pruneCanonicalChain(mergedChain, newHeadHex)
+
+	finalActive := make(map[string]string, len(trustedKeys))
+	for kidHex := range trustedKeys {
+		if mergedRemoved[kidHex] {
+			continue
+		}
+		finalActive[kidHex] = kidHex
 	}
 
 	pin := &PinState{
@@ -1375,11 +1469,11 @@ func (m *Manager) VerifyNonFirstGenesisPin(
 		PenZone:                  penZone,
 		GenesisAUMHash:           genesisHex,
 		TKAStateID:               stateIDHex,
-		HeadAUMHash:              hex.EncodeToString(st.Head[:]),
+		HeadAUMHash:              newHeadHex,
 		CoreNodePubKey:           coreHex,
-		ActiveKeys:               activeKeys,
-		CanonicalChain:           parsed.chain,
-		PermanentlyRemovedKeyIDs: parsed.removedKeyIDs,
+		ActiveKeys:               finalActive,
+		CanonicalChain:           prunedChain,
+		PermanentlyRemovedKeyIDs: mergedRemoved,
 		MinObservedSiteSeq:       make(map[string]uint64),
 		DeviceAttestations:       make(map[string]string),
 		MemberDelegations:        make(map[string]string),
@@ -1390,17 +1484,37 @@ func (m *Manager) VerifyNonFirstGenesisPin(
 		LastDisablementCount:     len(parsed.disablementValues),
 		LastDisablementValues:    slices.Clone(parsed.disablementValues),
 	}
+	if existing != nil {
+		pin.OwnerWatermarkUnix = existing.OwnerWatermarkUnix
+		pin.RevocationEntries = slices.Clone(existing.RevocationEntries)
+		maps.Copy(pin.MinObservedSiteSeq, existing.MinObservedSiteSeq)
+		maps.Copy(pin.DeviceAttestations, existing.DeviceAttestations)
+		maps.Copy(pin.MemberDelegations, existing.MemberDelegations)
+		maps.Copy(pin.SiteAttestations, existing.SiteAttestations)
+		for k, v := range existing.SiteAttestationConflicts {
+			pin.SiteAttestationConflicts[k] = slices.Clone(v)
+		}
+		if existing.LastSyncedUnix > pin.LastSyncedUnix {
+			pin.LastSyncedUnix = existing.LastSyncedUnix
+		}
+	}
 	if err := pin.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", ErrGenesisPinMismatch, err)
 	}
-	if _, err := pin.ToAuthoritySnapshot(); err != nil {
+	snap, err := pin.ToAuthoritySnapshot()
+	if err != nil {
 		return fmt.Errorf("%w: %v", ErrGenesisPinMismatch, err)
+	}
+	rebuiltRev, orphanedSigners, err := pin.RebuildRevocationStateWithOrphans(snap, m.nowUnix())
+	if err != nil {
+		return fmt.Errorf("%w: rebuild persisted revocations on retry: %v", ErrGenesisPinMismatch, err)
 	}
 	if err := m.savePinStateLocked(pin); err != nil {
 		return fmt.Errorf("penlock/runtime: persist non-first pin state: %w", err)
 	}
 	m.state = pin
-	m.rev = verify.NewRevocationState()
+	m.rev = rebuiltRev
+	m.orphanedRevLogSigners = orphanedSigners
 	m.rebuildRevEntryHashesLocked()
 	m.reconciling = false
 	m.pinViolationErr = nil
@@ -1499,12 +1613,26 @@ func (m *Manager) MergeLocalDeviceAttestation(raw []byte) error {
 	}
 	nextState := m.state.Clone()
 	nextState.ensureMaps()
-	prefix := directKeyPrefix
-	if vd.IsDelegated {
-		prefix = memberKeyPrefix
+	nodeHex := hex.EncodeToString(vd.Attestation.NodePubKey)
+	var storeKey string
+	if vd.IsDelegated && vd.Delegation != nil {
+		memberPubHex := hex.EncodeToString(vd.Delegation.MemberPubKey)
+		storeKey = DelegatedDeviceKey(memberPubHex, nodeHex)
+		// Clean up legacy single-slot "member:<nodeHex>" entry if it belongs to this member.
+		if legacyB64, hasLegacy := nextState.DeviceAttestations[memberKeyPrefix+nodeHex]; hasLegacy {
+			if legacyRaw, derr := base64.StdEncoding.DecodeString(legacyB64); derr == nil {
+				if legacyAtt, aerr := penlock.DecodeDeviceAttestation(legacyRaw); aerr == nil && bytes.Equal(legacyAtt.SignerKeyID, vd.Delegation.MemberPubKey) {
+					delete(nextState.DeviceAttestations, memberKeyPrefix+nodeHex)
+				}
+			}
+		}
+	} else {
+		storeKey = DirectDeviceKey(nodeHex)
 	}
-	storeKey := prefix + hex.EncodeToString(vd.Attestation.NodePubKey)
 	nextState.DeviceAttestations[storeKey] = base64.StdEncoding.EncodeToString(raw)
+	if vd.IsDelegated {
+		enforceDelegatedDeviceCaps(nextState.DeviceAttestations)
+	}
 	if !vd.IsDelegated {
 		nextState.OwnerWatermarkUnix = verify.AdvanceOwnerWatermark(nextState.OwnerWatermarkUnix, vd.Attestation.IssuedAt, nowUnix, true)
 		if nowUnix > nextState.LastSyncedUnix {
@@ -1777,8 +1905,53 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		sawFreshVerified = true
 	}
 
-	// 3. Merge verified DeviceAttestations (direct and member stored separately;
-	//    never lets delegated clobber direct; rejects role_epoch / issued_at rollback).
+	// 3a. HGA-001: Evict revoked/expired/invalid cached delegated DeviceAttestations
+	//     and migrate valid legacy "member:<nodeHex>" keys to per-(member_pubkey, node_pubkey)
+	//     keys so a kicked or expired member can never stick in a cache slot.
+	for _, k := range sortedMapKeys(nextState.DeviceAttestations) {
+		isDirect, _, _, ok := ParseDeviceAttestationKey(k)
+		if !ok || isDirect {
+			continue
+		}
+		b64 := nextState.DeviceAttestations[k]
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil {
+			delete(nextState.DeviceAttestations, k)
+			continue
+		}
+		existingVD, verr := verify.VerifyDeviceAttestationUnpinned(snap, nextRev, raw, nowUnix, nextWatermark)
+		if verr != nil {
+			if !errors.Is(verr, verify.ErrRevLogGap) && !errors.Is(verr, verify.ErrClockUnsynced) {
+				delete(nextState.DeviceAttestations, k)
+			}
+			continue
+		}
+		if existingVD.IsDelegated && existingVD.Delegation != nil {
+			canonicalKey := DelegatedDeviceKey(
+				hex.EncodeToString(existingVD.Delegation.MemberPubKey),
+				hex.EncodeToString(existingVD.Attestation.NodePubKey),
+			)
+			if k != canonicalKey {
+				delete(nextState.DeviceAttestations, k)
+				keepNew := true
+				if curB64, exists := nextState.DeviceAttestations[canonicalKey]; exists {
+					if curRaw, cErr := base64.StdEncoding.DecodeString(curB64); cErr == nil {
+						if curAtt, caErr := penlock.DecodeDeviceAttestation(curRaw); caErr == nil && curAtt.IssuedAt >= existingVD.Attestation.IssuedAt {
+							keepNew = false
+						}
+					}
+				}
+				if keepNew {
+					nextState.DeviceAttestations[canonicalKey] = b64
+				}
+			}
+		}
+	}
+
+	// 3b. Merge verified DeviceAttestations (direct stored under "direct:<node>";
+	//     delegated stored per-(member_pubkey, node_pubkey) under "member:<mpub>:<node>";
+	//     never lets delegated clobber direct or another member; rejects rollback
+	//     against still-valid cached entries).
 	for _, b64 := range payload.DeviceAttestations {
 		raw, err := base64.StdEncoding.DecodeString(b64)
 		if err != nil {
@@ -1790,11 +1963,13 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 			res.RejectedArtifacts++
 			continue
 		}
-		prefix := directKeyPrefix
-		if vd.IsDelegated {
-			prefix = memberKeyPrefix
+		nodeHex := hex.EncodeToString(vd.Attestation.NodePubKey)
+		var storeKey string
+		if vd.IsDelegated && vd.Delegation != nil {
+			storeKey = DelegatedDeviceKey(hex.EncodeToString(vd.Delegation.MemberPubKey), nodeHex)
+		} else {
+			storeKey = DirectDeviceKey(nodeHex)
 		}
-		storeKey := prefix + hex.EncodeToString(vd.Attestation.NodePubKey)
 		canonB64 := base64.StdEncoding.EncodeToString(raw)
 		serverDevRaw[canonB64] = true
 		if cur, ok := serverDevMax[storeKey]; !ok ||
@@ -1811,11 +1986,17 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 				continue
 			}
 			if existingRaw, decErr := base64.StdEncoding.DecodeString(existingB64); decErr == nil {
-				if existingAtt, cborErr := penlock.DecodeDeviceAttestation(existingRaw); cborErr == nil {
-					if vd.Attestation.RoleEpoch < existingAtt.RoleEpoch ||
-						(vd.Attestation.RoleEpoch == existingAtt.RoleEpoch && vd.Attestation.IssuedAt < existingAtt.IssuedAt) {
-						res.RejectedArtifacts++
-						continue
+				// Only enforce monotonic rollback against an existing entry that is still
+				// valid (non-revoked, non-expired) so stale/revoked entries never block updates.
+				_, existingErr := verify.VerifyDeviceAttestationUnpinned(snap, nextRev, existingRaw, nowUnix, nextWatermark)
+				existingStillValid := existingErr == nil || errors.Is(existingErr, verify.ErrRevLogGap) || errors.Is(existingErr, verify.ErrClockUnsynced)
+				if existingStillValid {
+					if existingAtt, cborErr := penlock.DecodeDeviceAttestation(existingRaw); cborErr == nil {
+						if vd.Attestation.RoleEpoch < existingAtt.RoleEpoch ||
+							(vd.Attestation.RoleEpoch == existingAtt.RoleEpoch && vd.Attestation.IssuedAt < existingAtt.IssuedAt) {
+							res.RejectedArtifacts++
+							continue
+						}
 					}
 				}
 			}
@@ -1828,6 +2009,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 			sawFreshVerified = true
 		}
 	}
+	enforceDelegatedDeviceCaps(nextState.DeviceAttestations)
 
 	// 4. Merge verified SiteAttestations (direct and member stored separately;
 	//    defers IsNodePubKeyRevoked so a revoked winning host or owner_override
@@ -1996,10 +2178,12 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		if verr != nil {
 			continue
 		}
-		// Control deletes superseded member:<hex> rows once a direct:<hex> Owner
+		// Control deletes superseded member rows once a direct:<hex> Owner
 		// attestation exists; avoid endlessly re-uploading superseded delegated rows.
-		if strings.HasPrefix(k, memberKeyPrefix) {
-			if _, hasDirect := serverDevMax[directKeyPrefix+strings.TrimPrefix(k, memberKeyPrefix)]; hasDirect {
+		if isDirect, _, nodeHex, keyOK := ParseDeviceAttestationKey(k); !keyOK {
+			continue
+		} else if !isDirect {
+			if _, hasDirect := serverDevMax[directKeyPrefix+nodeHex]; hasDirect {
 				continue
 			}
 		}
@@ -2038,13 +2222,15 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 	diffCount := len(diff.RevocationEntries) + len(diff.MemberDelegations) + len(diff.DeviceAttestations) + len(diff.SiteAttestations)
 	if diffCount == 0 {
 		m.reconciling = false
-		warnings := computeWarningsLocked(nextState, snap, nextRev, nowUnix, m.reconciling)
+		warnings := computeWarningsLocked(nextState, snap, nextRev, nowUnix, m.reconciling, m.orphanedRevLogSigners)
 		m.mu.Unlock()
 		res.StaleWarning = warnings.StaleWarning
 		res.ExpiringSoonWarnings = warnings.ExpiringSoonWarnings
 		res.RevLogGap = warnings.RevLogGap
 		res.EquivocationDetected = warnings.EquivocationDetected
 		res.Reconciling = warnings.Reconciling
+		res.OrphanedRevLogWarning = warnings.OrphanedRevLogWarning
+		res.OrphanedRevLogSigners = warnings.OrphanedRevLogSigners
 		return res, nil
 	}
 
@@ -2062,10 +2248,11 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 	reconcilingNow := m.reconciling
 	curState := m.state
 	curRev := m.rev
+	curOrphans := m.orphanedRevLogSigners
 	curSnap, snapErr := curState.ToAuthoritySnapshot()
 	var warnings StateWarnings
 	if snapErr == nil {
-		warnings = computeWarningsLocked(curState, curSnap, curRev, nowUnix, reconcilingNow)
+		warnings = computeWarningsLocked(curState, curSnap, curRev, nowUnix, reconcilingNow, curOrphans)
 	} else {
 		warnings.Reconciling = reconcilingNow
 	}
@@ -2077,6 +2264,8 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 	res.ExpiringSoonWarnings = warnings.ExpiringSoonWarnings
 	res.RevLogGap = warnings.RevLogGap
 	res.EquivocationDetected = warnings.EquivocationDetected
+	res.OrphanedRevLogWarning = warnings.OrphanedRevLogWarning
+	res.OrphanedRevLogSigners = warnings.OrphanedRevLogSigners
 	return res, nil
 }
 
@@ -2140,15 +2329,17 @@ func (m *Manager) Warnings(nowUnix int64) StateWarnings {
 	if err != nil {
 		return StateWarnings{}
 	}
-	return computeWarningsLocked(m.state, snap, m.rev, nowUnix, m.reconciling)
+	return computeWarningsLocked(m.state, snap, m.rev, nowUnix, m.reconciling, m.orphanedRevLogSigners)
 }
 
-func computeWarningsLocked(st *PinState, snap verify.AuthoritySnapshot, rev verify.RevocationState, nowUnix int64, reconciling bool) StateWarnings {
+func computeWarningsLocked(st *PinState, snap verify.AuthoritySnapshot, rev verify.RevocationState, nowUnix int64, reconciling bool, orphanedRevLogSigners []string) StateWarnings {
 	w := StateWarnings{
-		StaleWarning:         st.LastSyncedUnix > 0 && nowUnix-st.LastSyncedUnix > StaleSyncThresholdSeconds,
-		RevLogGap:            rev.HasActiveGap(snap),
-		EquivocationDetected: rev.HasEquivocation(),
-		Reconciling:          reconciling,
+		StaleWarning:          st.LastSyncedUnix > 0 && nowUnix-st.LastSyncedUnix > StaleSyncThresholdSeconds,
+		RevLogGap:             rev.HasActiveGap(snap),
+		EquivocationDetected:  rev.HasEquivocation(),
+		Reconciling:           reconciling,
+		OrphanedRevLogWarning: len(orphanedRevLogSigners) > 0,
+		OrphanedRevLogSigners: slices.Clone(orphanedRevLogSigners),
 	}
 
 	addWarning := func(kind, subject string, expiresAt int64) {
@@ -2524,6 +2715,237 @@ func (m *Manager) ResetClockWatermark(nowUnix int64) error {
 	return nil
 }
 
+// IsActiveDirectSiteWinner reports whether a cached direct Owner-signed
+// SiteAttestation sa is STILL the authoritative winning binding for sa.FQDN
+// under st, snap, and rev (not superseded by MinObservedSiteSeq, a higher-seq
+// member tombstone/migration after I-111 relink, or a site_seq conflict) (HGA-005).
+func IsActiveDirectSiteWinner(
+	st *PinState,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	sa penlock.SiteAttestation,
+	nowUnix int64,
+) bool {
+	if st == nil || len(sa.Delegation) != 0 {
+		return false
+	}
+	minSeq := st.MinObservedSiteSeq[sa.FQDN]
+	if minSeq > sa.SiteSeq {
+		return false
+	}
+	cands := CollectSiteCandidates(st, sa.FQDN)
+	res, err := verify.ResolveSite(snap, rev, sa.FQDN, cands, minSeq, nowUnix, st.OwnerWatermarkUnix)
+	if sa.IsTombstone() {
+		return errors.Is(err, verify.ErrSiteUnshared) &&
+			!res.Site.IsDelegated &&
+			res.IsTombstone &&
+			res.HighestSeq == sa.SiteSeq &&
+			res.Site.Attestation.MemberID == sa.MemberID &&
+			res.Site.Attestation.OwnerOverride == sa.OwnerOverride
+	}
+	if err != nil {
+		return false
+	}
+	return !res.Site.IsDelegated &&
+		res.HighestSeq == sa.SiteSeq &&
+		bytes.Equal(res.Site.Attestation.NodePubKey, sa.NodePubKey) &&
+		res.Site.Attestation.MemberID == sa.MemberID &&
+		res.Site.Attestation.OwnerOverride == sa.OwnerOverride
+}
+
+// enforceDelegatedDeviceCaps bounds delegated DeviceAttestation storage in
+// devMap per member_pubkey (MaxDelegatedDevicesPerMember) and globally
+// (MaxTotalDelegatedDevices), keeping the newest IssuedAt entries per member
+// and trimming from the largest members first on global overflow so a single
+// malicious member cannot exhaust MaxPinStateBytes or evict honest members.
+func enforceDelegatedDeviceCaps(devMap map[string]string) {
+	if len(devMap) == 0 {
+		return
+	}
+	type delEntry struct {
+		key      string
+		issuedAt int64
+	}
+	byMember := make(map[string][]delEntry)
+	total := 0
+	for k, b64 := range devMap {
+		isDirect, memberPubHex, _, ok := ParseDeviceAttestationKey(k)
+		if !ok || isDirect {
+			continue
+		}
+		var issuedAt int64
+		if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
+			if att, err := penlock.DecodeDeviceAttestation(raw); err == nil {
+				issuedAt = att.IssuedAt
+			}
+		}
+		byMember[memberPubHex] = append(byMember[memberPubHex], delEntry{key: k, issuedAt: issuedAt})
+		total++
+	}
+	if total == 0 {
+		return
+	}
+	// Sort each member's entries oldest-first (deterministic tie-break by key).
+	sortOldestFirst := func(entries []delEntry) {
+		slices.SortFunc(entries, func(a, b delEntry) int {
+			if a.issuedAt != b.issuedAt {
+				if a.issuedAt < b.issuedAt {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.key, b.key)
+		})
+	}
+	// 1. Enforce per-member cap, evicting oldest first.
+	for memberPubHex, entries := range byMember {
+		sortOldestFirst(entries)
+		if memberPubHex != "" && len(entries) > MaxDelegatedDevicesPerMember {
+			drop := len(entries) - MaxDelegatedDevicesPerMember
+			for _, e := range entries[:drop] {
+				delete(devMap, e.key)
+				total--
+			}
+			entries = entries[drop:]
+		}
+		byMember[memberPubHex] = entries
+	}
+	// 2. Enforce global cap, evicting the oldest entry from the member with the
+	//    largest current footprint first so spammy members cannot evict quiet ones.
+	for total > MaxTotalDelegatedDevices {
+		var (
+			victimMember string
+			victimCount  int
+			victimOldest int64
+		)
+		for memberPubHex, entries := range byMember {
+			if len(entries) == 0 {
+				continue
+			}
+			if victimMember == "" ||
+				len(entries) > victimCount ||
+				(len(entries) == victimCount && entries[0].issuedAt < victimOldest) ||
+				(len(entries) == victimCount && entries[0].issuedAt == victimOldest && memberPubHex < victimMember) {
+				victimMember = memberPubHex
+				victimCount = len(entries)
+				victimOldest = entries[0].issuedAt
+			}
+		}
+		if victimMember == "" {
+			break
+		}
+		entries := byMember[victimMember]
+		delete(devMap, entries[0].key)
+		byMember[victimMember] = entries[1:]
+		total--
+	}
+}
+
+// IsRevivableDirectSiteWinner reports whether a cached direct Owner-signed
+// SiteAttestation sa is eligible to be revived (re-signed after expiry) without
+// resurrecting an unshared, migrated, or conflicting site binding (HGA-005).
+// Unlike IsActiveDirectSiteWinner, it evaluates all signature-valid, non-revoked
+// cached candidates for sa.FQDN while ignoring attestation expiry.
+func IsRevivableDirectSiteWinner(
+	st *PinState,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	sa penlock.SiteAttestation,
+) bool {
+	if st == nil || len(sa.Delegation) != 0 {
+		return false
+	}
+	if st.MinObservedSiteSeq[sa.FQDN] > sa.SiteSeq {
+		return false
+	}
+	// Build historical non-removed owner key lookup (same revivability rule as revive).
+	revivableOwnerPub := func(signerKeyID []byte) (ed25519.PublicKey, bool) {
+		if len(signerKeyID) != penlock.PubKeySize {
+			return nil, false
+		}
+		var kid [penlock.PubKeySize]byte
+		copy(kid[:], signerKeyID)
+		if snap.PermanentlyRemovedKeyIDs[kid] {
+			return nil, false
+		}
+		if pub, ok := snap.ActiveKeyIDs[kid]; ok {
+			return pub, true
+		}
+		for _, entry := range snap.CanonicalChain {
+			if slices.Contains(entry.AddedKeyIDs, kid) {
+				return ed25519.PublicKey(bytes.Clone(kid[:])), true
+			}
+		}
+		return nil, false
+	}
+
+	cands := CollectSiteCandidates(st, sa.FQDN)
+	for _, raw := range cands {
+		cand, err := penlock.DecodeSiteAttestation(raw)
+		if err != nil || cand.FQDN != sa.FQDN || cand.PenZone != snap.PenZone || !bytes.Equal(cand.TKAStateID, snap.TKAStateID[:]) {
+			continue
+		}
+		if rev.IsMemberPermanentlyRevoked(cand.MemberID) || rev.IsSiteRevoked(sa.FQDN, cand.SiteSeq) {
+			continue
+		}
+		if len(cand.Delegation) == 0 {
+			pub, ok := revivableOwnerPub(cand.SignerKeyID)
+			if !ok || cand.VerifySignature(pub) != nil {
+				continue
+			}
+		} else {
+			if cand.OwnerOverride {
+				continue
+			}
+			del, derr := penlock.DecodeMemberDelegation(cand.Delegation)
+			if derr != nil || del.PenZone != snap.PenZone || !bytes.Equal(del.TKAStateID, snap.TKAStateID[:]) {
+				continue
+			}
+			if cand.MemberID != del.MemberID || !bytes.Equal(cand.SignerKeyID, del.MemberPubKey) || cand.ExpiresAt > del.ExpiresAt {
+				continue
+			}
+			if penlock.ValidateSiteFQDNForDelegation(sa.FQDN, snap.PenZone, del.Handle) != nil {
+				continue
+			}
+			var mp [penlock.PubKeySize]byte
+			copy(mp[:], del.MemberPubKey)
+			if rev.IsMemberPermanentlyRevoked(del.MemberID) || rev.IsMemberPubKeyRevoked(mp) {
+				continue
+			}
+			ownerPub, ok := revivableOwnerPub(del.SignerKeyID)
+			if !ok || del.VerifySignature(ownerPub) != nil {
+				continue
+			}
+			if cand.VerifySignature(ed25519.PublicKey(del.MemberPubKey)) != nil {
+				continue
+			}
+		}
+
+		sameTarget := bytes.Equal(cand.NodePubKey, sa.NodePubKey) && cand.MemberID == sa.MemberID
+		if sa.OwnerOverride {
+			if len(cand.Delegation) == 0 && cand.OwnerOverride {
+				if cand.SiteSeq > sa.SiteSeq {
+					return false
+				}
+				if cand.SiteSeq == sa.SiteSeq && !sameTarget {
+					return false
+				}
+			}
+		} else {
+			if len(cand.Delegation) == 0 && cand.OwnerOverride {
+				return false
+			}
+			if cand.SiteSeq > sa.SiteSeq {
+				return false
+			}
+			if cand.SiteSeq == sa.SiteSeq && !sameTarget {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // RunAutoResign executes guarded background Layer 2 artifact renewal:
 //  1. MUST execute pullRevLogs(ctx) FIRST (gossip-before-autoResign); aborts
 //     fail-closed if pullRevLogs is nil or fails or if an active revlog gap exists.
@@ -2692,6 +3114,10 @@ func (m *Manager) RunAutoResign(
 		prior, err := penlock.DecodeSiteAttestation(raw)
 		if err != nil {
 			report.Skipped = append(report.Skipped, AutoResignSkipped{Kind: "site_attestation", Subject: k, Reason: err.Error()})
+			continue
+		}
+		if !IsActiveDirectSiteWinner(stSnap, snap, revSnap, prior, nowUnix) {
+			report.Skipped = append(report.Skipped, AutoResignSkipped{Kind: "site_attestation", Subject: k, Reason: "superseded by higher site_seq or non-direct winner"})
 			continue
 		}
 		if prior.SiteSeq >= math.MaxInt64 {

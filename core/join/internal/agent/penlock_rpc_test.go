@@ -3753,6 +3753,16 @@ func TestPenLockWave2B_PR30ReviewFixes(t *testing.T) {
 			Kind: penlock.KindServer, DeviceLabel: "alice-srv", RoleEpoch: 1,
 			TKAHead: genHash[:], IssuedAt: now - 200, ExpiresAt: now + 3600,
 		})
+		aliceDirectLaptopRaw := penlock.NodePublicBytes(key.NewNode().Public())
+		aliceDirectLaptopAtt, err := penlock.SignDeviceAttestation(edPriv, penlock.DeviceAttestation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			NodePubKey: aliceDirectLaptopRaw[:], MemberID: aliceUID, Handle: "alice",
+			Kind: penlock.KindPersonal, Role: penlock.RoleMember, DeviceLabel: "alice-laptop",
+			RoleEpoch: 1, TKAHead: genHash[:], IssuedAt: now - 160, ExpiresAt: now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		alicePhoneAtt, err := penlock.SignDeviceAttestation(alicePriv, penlock.DeviceAttestation{
 			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
 			NodePubKey: alicePhoneRaw[:], MemberID: aliceUID, Handle: "alice",
@@ -3785,12 +3795,13 @@ func TestPenLockWave2B_PR30ReviewFixes(t *testing.T) {
 		pin.DeviceAttestations["direct:"+hex.EncodeToString(coOwnerRaw[:])] = base64.StdEncoding.EncodeToString(coOwnerAtt)
 		pin.DeviceAttestations["direct:"+hex.EncodeToString(bobRaw[:])] = base64.StdEncoding.EncodeToString(bobAtt)
 		pin.DeviceAttestations["direct:"+hex.EncodeToString(aliceSrvRaw[:])] = base64.StdEncoding.EncodeToString(aliceSrvAtt)
-		pin.DeviceAttestations["member:"+hex.EncodeToString(alicePhoneRaw[:])] = base64.StdEncoding.EncodeToString(alicePhoneAtt)
-		pin.DeviceAttestations["member:"+hex.EncodeToString(coOwnerRaw[:])] = signPoison(coOwnerRaw, "fake-coowner")
-		pin.DeviceAttestations["member:"+hex.EncodeToString(bobRaw[:])] = signPoison(bobRaw, "fake-bob")
-		pin.DeviceAttestations["member:"+hex.EncodeToString(aliceSrvRaw[:])] = signPoison(aliceSrvRaw, "fake-srv")
-		pin.DeviceAttestations["member:"+hex.EncodeToString(selfRaw[:])] = signPoison(selfRaw, "fake-self")
-		pin.DeviceAttestations["member:"+hex.EncodeToString(corePub[:])] = signPoison(corePub, "fake-core")
+		pin.DeviceAttestations["direct:"+hex.EncodeToString(aliceDirectLaptopRaw[:])] = base64.StdEncoding.EncodeToString(aliceDirectLaptopAtt)
+		pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(alicePhoneRaw[:]))] = base64.StdEncoding.EncodeToString(alicePhoneAtt)
+		pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(coOwnerRaw[:]))] = signPoison(coOwnerRaw, "fake-coowner")
+		pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(bobRaw[:]))] = signPoison(bobRaw, "fake-bob")
+		pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(aliceSrvRaw[:]))] = signPoison(aliceSrvRaw, "fake-srv")
+		pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(selfRaw[:]))] = signPoison(selfRaw, "fake-self")
+		pin.DeviceAttestations[penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(corePub[:]))] = signPoison(corePub, "fake-core")
 		if err := a.PenLockMgr.SetPinState(&pin); err != nil {
 			t.Fatal(err)
 		}
@@ -3802,8 +3813,11 @@ func TestPenLockWave2B_PR30ReviewFixes(t *testing.T) {
 		if perr != nil || pStatus != http.StatusOK || plan == nil {
 			t.Fatalf("plan-relink failed: status=%d err=%v", pStatus, perr)
 		}
-		if len(plan.LostPersonalDevices) != 1 || !strings.Contains(plan.LostPersonalDevices[0], hex.EncodeToString(alicePhoneRaw[:])) {
-			t.Fatalf("Must-Fix #1a violation: poisoned node keys leaked into LostPersonalDevices: %+v", plan.LostPersonalDevices)
+		// HGA-001: RevTargetNodePubKey is emitted strictly from verified direct:
+		// entries (aliceDirectLaptopRaw); delegated member:* entries (alicePhoneRaw
+		// and any forged cross-member entries) are invalidated via RevTargetMemberPubKey.
+		if len(plan.LostPersonalDevices) != 1 || !strings.Contains(plan.LostPersonalDevices[0], hex.EncodeToString(aliceDirectLaptopRaw[:])) {
+			t.Fatalf("Must-Fix #1a / HGA-001 violation: expected only direct laptop in LostPersonalDevices, got %+v", plan.LostPersonalDevices)
 		}
 		if len(plan.Servers) != 1 || plan.Servers[0].NodePubKeyHex != hex.EncodeToString(aliceSrvRaw[:]) {
 			t.Fatalf("alice's direct server must survive: %+v", plan.Servers)
@@ -3816,12 +3830,15 @@ func TestPenLockWave2B_PR30ReviewFixes(t *testing.T) {
 		if rerr != nil || rStatus != http.StatusOK || resp == nil {
 			t.Fatalf("relink failed: status=%d err=%v", rStatus, rerr)
 		}
-		_, _, revAfter, err := a.PenLockMgr.Snapshots()
+		_, snapAfter, revAfter, err := a.PenLockMgr.Snapshots()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !revAfter.IsMemberPubKeyRevoked(alicePubArr) || !revAfter.IsNodePubKeyRevoked(alicePhoneRaw) {
-			t.Fatal("alice's old key and real personal phone MUST be revoked")
+		if !revAfter.IsMemberPubKeyRevoked(alicePubArr) || !revAfter.IsNodePubKeyRevoked(aliceDirectLaptopRaw) {
+			t.Fatal("alice's old key and direct personal laptop MUST be revoked")
+		}
+		if _, derr := verify.VerifyDeviceAttestation(snapAfter, revAfter, alicePhoneAtt, alicePhoneRaw, now, pin.OwnerWatermarkUnix); !errors.Is(derr, verify.ErrRevoked) {
+			t.Fatalf("alice's delegated phone must be invalidated via RevTargetMemberPubKey, got err=%v", derr)
 		}
 		for name, protected := range map[string][penlock.PubKeySize]byte{
 			"coOwner":  coOwnerRaw,
@@ -4320,14 +4337,41 @@ func TestPenLockConnectCodeRPC(t *testing.T) {
 	const zone = "bobo.pens.example.com"
 	nowTime := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
 
-	t.Run("mints genesis-pinned seed-less token from local PinState ignoring control genesis spoof", func(t *testing.T) {
+	t.Run("mints genesis+owner-pinned seed-less token from local PinState ignoring control genesis spoof", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		mgr, err := penlockrt.NewManager(dir, func() time.Time { return nowTime })
 		if err != nil {
 			t.Fatal(err)
 		}
-		pin, _ := makeLockedPinState(t, zone, nowTime.Unix())
+		pin, ownerPriv := makeLockedPinState(t, zone, nowTime.Unix())
+		const ownerUID = "01950000-0000-7000-8000-000000000011"
+		selfNP := key.NewNode().Public()
+		selfRaw := penlock.NodePublicBytes(selfNP)
+		sidBytes, _ := hex.DecodeString(pin.TKAStateID)
+		genBytes, _ := hex.DecodeString(pin.HeadAUMHash)
+		ownerPub := ownerPriv.Public().(ed25519.PublicKey)
+		attRaw, err := penlock.SignDeviceAttestation(ownerPriv, penlock.DeviceAttestation{
+			Version:     1,
+			PenZone:     zone,
+			TKAStateID:  sidBytes,
+			NodePubKey:  selfRaw[:],
+			MemberID:    ownerUID,
+			Handle:      "alice",
+			Role:        penlock.RoleOwner,
+			RoleEpoch:   1,
+			Kind:        penlock.KindPersonal,
+			TKAHead:     genBytes,
+			IssuedAt:    nowTime.Unix() - 60,
+			ExpiresAt:   nowTime.Unix() + 3600,
+			SignerKeyID: ownerPub,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin.DeviceAttestations = map[string]string{
+			penlockrt.DirectDeviceKey(hex.EncodeToString(selfRaw[:])): base64.StdEncoding.EncodeToString(attRaw),
+		}
 		if err := mgr.SetPinState(pin); err != nil {
 			t.Fatal(err)
 		}
@@ -4336,6 +4380,9 @@ func TestPenLockConnectCodeRPC(t *testing.T) {
 		a.Dir = dir
 		a.PenLockMgr = mgr
 		a.Now = func() time.Time { return nowTime }
+		statusFn := func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+		}
 
 		var gotKind string
 		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -4349,7 +4396,8 @@ func TestPenLockConnectCodeRPC(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			gotKind = body.Kind
 			// Even if a compromised control server injects a spoofed genesis_aum_hash,
-			// executePenLockConnectCode MUST pin strictly to local pin.GenesisAUMHash.
+			// executePenLockConnectCode MUST pin strictly to local pin.GenesisAUMHash
+			// and locally verified OwnerMemberUID (HGA-003).
 			return jsonResp(http.StatusCreated, `{
 				"id": 9,
 				"code": "k7m4-p9x2-q3w8",
@@ -4358,9 +4406,9 @@ func TestPenLockConnectCodeRPC(t *testing.T) {
 			}`), nil
 		})}
 
-		resp, status, err := a.executePenLockConnectCode(context.Background(), hc)
+		resp, status, err := a.executePenLockConnectCodeWithDeps(context.Background(), statusFn, hc)
 		if err != nil || status != http.StatusCreated || resp == nil {
-			t.Fatalf("executePenLockConnectCode: status=%d resp=%+v err=%v", status, resp, err)
+			t.Fatalf("executePenLockConnectCodeWithDeps: status=%d resp=%+v err=%v", status, resp, err)
 		}
 		if gotKind != penlock.KindServer {
 			t.Fatalf("POST /api/devices kind = %q, want %q", gotKind, penlock.KindServer)
@@ -4378,6 +4426,36 @@ func TestPenLockConnectCodeRPC(t *testing.T) {
 		}
 		if hex.EncodeToString(tok.GenesisAUMHash[:]) != pin.GenesisAUMHash {
 			t.Fatalf("token genesis = %x, want local pin %s", tok.GenesisAUMHash, pin.GenesisAUMHash)
+		}
+		if !tok.HasOwnerMemberUID() || tok.OwnerMemberUID != ownerUID {
+			t.Fatalf("token OwnerMemberUID = %q, want %q", tok.OwnerMemberUID, ownerUID)
+		}
+	})
+
+	t.Run("fails closed when caller lacks locally verified personal attestation or member delegation (HGA-003)", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		mgr, err := penlockrt.NewManager(dir, func() time.Time { return nowTime })
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin, _ := makeLockedPinState(t, zone, nowTime.Unix())
+		if err := mgr.SetPinState(pin); err != nil {
+			t.Fatal(err)
+		}
+		a := New(&state.AgentConfig{Zone: zone}, nil)
+		a.Dir = dir
+		a.PenLockMgr = mgr
+		a.Now = func() time.Time { return nowTime }
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && r.URL.Path == "/api/pen-lock/state" {
+				return jsonResp(http.StatusOK, `{}`), nil
+			}
+			t.Fatalf("must not mint server setup code without verified local identity: %s %s", r.Method, r.URL.Path)
+			return jsonResp(http.StatusInternalServerError, `{}`), nil
+		})}
+		if _, status, err := a.executePenLockConnectCodeWithDeps(context.Background(), nil, hc); err == nil || status != http.StatusConflict {
+			t.Fatalf("unattested executePenLockConnectCodeWithDeps = (status=%d, err=%v), want 409", status, err)
 		}
 	})
 
@@ -6247,4 +6325,124 @@ func TestExecutePenLockKickRejectsMalformedReasons(t *testing.T) {
 	if got, err := validatePenLockKickReason("  " + strings.Repeat("é", 256) + "  "); err != nil || len([]rune(got)) != 256 {
 		t.Fatalf("valid 256-rune reason failed: got=%q err=%v", got, err)
 	}
+}
+
+func TestPenLockEnsureLocalServer(t *testing.T) {
+	t.Parallel()
+
+	const zone = "local-srv.pens.example.test"
+	const now = int64(1700000100)
+
+	newFixture := func(t *testing.T) (*Agent, *initTestTKAClient, func(context.Context) (*ipnstate.Status, error), *http.Client, *atomic.Int32) {
+		t.Helper()
+		a, _, ownerEdPriv, _, sid, genHash, _ := newLockedOwnerAgentFixture(t, zone, now)
+		ownerUID := uuid.Must(uuid.NewV7()).String()
+		selfNP := key.NewNode().Public()
+		selfRaw := penlock.NodePublicBytes(selfNP)
+		ownerDevAtt, err := penlock.SignDeviceAttestation(ownerEdPriv, penlock.DeviceAttestation{
+			Version: penlock.SchemaVersion, PenZone: zone, TKAStateID: sid[:],
+			NodePubKey: selfRaw[:], MemberID: ownerUID, Handle: "owner",
+			Kind: penlock.KindPersonal, Role: penlock.RoleOwner, RoleEpoch: 1,
+			TKAHead: genHash[:], IssuedAt: now - 50, ExpiresAt: now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.PenLockMgr.MergeLocalDeviceAttestation(ownerDevAtt); err != nil {
+			t.Fatal(err)
+		}
+		a.HostsBase = t.TempDir()
+		lc := newInitTestTKAClient(key.NewTLPrivate())
+		statusFn := func(context.Context) (*ipnstate.Status, error) {
+			return &ipnstate.Status{Self: &ipnstate.PeerStatus{PublicKey: selfNP}}, nil
+		}
+		var serverAttUploads atomic.Int32
+		hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/pen-lock/state") && r.Body != nil {
+				rawBody, _ := io.ReadAll(r.Body)
+				var up penlockrt.StateUploadPayload
+				if json.Unmarshal(rawBody, &up) == nil {
+					for _, b64 := range up.DeviceAttestations {
+						if rawAtt, err := base64.StdEncoding.DecodeString(b64); err == nil {
+							if att, err := penlock.DecodeDeviceAttestation(rawAtt); err == nil && att.Kind == penlock.KindServer {
+								serverAttUploads.Add(1)
+							}
+						}
+					}
+				}
+			}
+			return jsonResp(http.StatusOK, `{}`), nil
+		})}
+		return a, lc, statusFn, hc, &serverAttUploads
+	}
+
+	t.Run("approves_local_shares_only_server_and_is_idempotent", func(t *testing.T) {
+		t.Parallel()
+		a, lc, statusFn, hc, uploads := newFixture(t)
+		hostPriv := key.NewNode()
+		hostPub := penlock.NodePublicBytes(hostPriv.Public())
+		seedLocalHostNodeWithConfig(t, a.HostsBase, zone, zone, "", nil, hostPriv)
+
+		resp, status, err := a.executePenLockEnsureLocalServer(context.Background(), lc, statusFn, hc, PenLockEnsureLocalServerReq{
+			NodePubKeyHex: hex.EncodeToString(hostPub[:]),
+			DeviceLabel:   "local-share",
+		})
+		if err != nil || status != http.StatusOK || resp == nil || resp.AlreadyApproved {
+			t.Fatalf("first executePenLockEnsureLocalServer = (resp=%+v, status=%d, err=%v), want 200 AlreadyApproved=false", resp, status, err)
+		}
+		if len(lc.signedNodes) != 1 || penlock.NodePublicBytes(lc.signedNodes[0]) != hostPub {
+			t.Fatalf("expected TailnetLockSign for hostPub, got %v", lc.signedNodes)
+		}
+		if uploads.Load() != 1 {
+			t.Fatalf("expected 1 KindServer DeviceAttestation upload, got %d", uploads.Load())
+		}
+
+		// Second call returns AlreadyApproved=true without redundant L1 signing.
+		resp2, status2, err2 := a.executePenLockEnsureLocalServer(context.Background(), lc, statusFn, hc, PenLockEnsureLocalServerReq{
+			NodePubKeyHex: hex.EncodeToString(hostPub[:]),
+		})
+		if err2 != nil || status2 != http.StatusOK || resp2 == nil || !resp2.AlreadyApproved {
+			t.Fatalf("second executePenLockEnsureLocalServer = (resp=%+v, status=%d, err=%v), want 200 AlreadyApproved=true", resp2, status2, err2)
+		}
+		if len(lc.signedNodes) != 1 {
+			t.Fatalf("redundant TailnetLockSign calls: got %d, want 1", len(lc.signedNodes))
+		}
+	})
+
+	t.Run("rejects_remote_and_console_enabled_or_pending_console_servers", func(t *testing.T) {
+		t.Parallel()
+		a, lc, statusFn, hc, _ := newFixture(t)
+		hostPriv := key.NewNode()
+		hostPub := penlock.NodePublicBytes(hostPriv.Public())
+
+		// 1. Remote/unknown server key not in HostsBase -> 403.
+		if _, status, err := a.executePenLockEnsureLocalServer(context.Background(), lc, statusFn, hc, PenLockEnsureLocalServerReq{
+			NodePubKeyHex: hex.EncodeToString(hostPub[:]),
+		}); err == nil || status != http.StatusForbidden {
+			t.Fatalf("remote node status=%d err=%v, want 403", status, err)
+		}
+
+		// 2. Co-located server with console_fqdn -> 403 (L1-remaining preserved).
+		seedLocalHostNodeWithConfig(t, a.HostsBase, zone, zone, "console."+zone, nil, hostPriv)
+		if _, status, err := a.executePenLockEnsureLocalServer(context.Background(), lc, statusFn, hc, PenLockEnsureLocalServerReq{
+			NodePubKeyHex: hex.EncodeToString(hostPub[:]),
+		}); err == nil || status != http.StatusForbidden {
+			t.Fatalf("console-enabled local server status=%d err=%v, want 403", status, err)
+		}
+
+		// 3. Co-located server with pending_console=true -> 403.
+		penCfgPath := filepath.Join(a.HostsBase, zone, state.HostPenConfigFilename)
+		pendingCfg := fmt.Sprintf(`{"version":1,"zone":%q,"pen_locked":true,"pending_console":true}`, zone)
+		if err := os.WriteFile(penCfgPath, []byte(pendingCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, status, err := a.executePenLockEnsureLocalServer(context.Background(), lc, statusFn, hc, PenLockEnsureLocalServerReq{
+			NodePubKeyHex: hex.EncodeToString(hostPub[:]),
+		}); err == nil || status != http.StatusForbidden {
+			t.Fatalf("pending-console local server status=%d err=%v, want 403", status, err)
+		}
+		if len(lc.signedNodes) != 0 {
+			t.Fatalf("rejected servers must never be L1-signed, got %d", len(lc.signedNodes))
+		}
+	})
 }

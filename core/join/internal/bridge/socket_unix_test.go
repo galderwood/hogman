@@ -114,4 +114,34 @@ func TestListenPrivateUnixSocketAndParentChecks(t *testing.T) {
 	if err := VerifyUnixSocketNoSymlink(filepath.Join(nestedUnderWide, "app.sock")); err == nil {
 		t.Fatal("VerifyUnixSocketNoSymlink accepted socket under 0777 ancestor")
 	}
+
+	// 6. HGA-026: Reject a real socket whose direct parent directory is group-
+	// or world-writable (0770 / 0777).
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"group_writable_0770", 0o770},
+		{"world_writable_0777", 0o777},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(base, tc.name)
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			sp := filepath.Join(dir, "s.sock")
+			sln, err := net.Listen("unix", sp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sln.Close()
+			if err := os.Chmod(dir, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = os.Chmod(dir, 0o700) }()
+			if err := VerifyUnixSocketNoSymlink(sp); err == nil {
+				t.Fatalf("VerifyUnixSocketNoSymlink accepted socket in %04o direct parent", tc.mode)
+			}
+		})
+	}
 }

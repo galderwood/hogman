@@ -72,18 +72,19 @@ type sealedShareDaemon interface {
 }
 
 type shareRunner struct {
-	ui               *ui.UI
-	hostsBase        func() string
-	configBase       func() string
-	verboseFn        func() bool
-	ipcStatus        func(ctx context.Context, hostsBase string) (hostd.DaemonStatus, error)
-	ipcAddShare      func(ctx context.Context, hostsBase, zone string, spec hostd.ShareSpec) (*hostd.ShareAddResult, error)
-	ipcStopShare     func(ctx context.Context, hostsBase, zone, fqdn string) error
-	probeUpstreamTLS func(ctx context.Context, target, serverName string, identityHeaders bool) (*share.UpstreamTLSProbeResult, error)
-	openSealedDaemon func(stateDir string, logger *slog.Logger) (sealedShareDaemon, error)
-	waitSignal       func(ctx context.Context) error
-	localSiteAttest  func(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string, private bool, requestedName string) (attempted bool, err error)
-	localSiteUnshare func(ctx context.Context, configBase, zone, fqdn string)
+	ui                      *ui.UI
+	hostsBase               func() string
+	configBase              func() string
+	verboseFn               func() bool
+	ipcStatus               func(ctx context.Context, hostsBase string) (hostd.DaemonStatus, error)
+	ipcAddShare             func(ctx context.Context, hostsBase, zone string, spec hostd.ShareSpec) (*hostd.ShareAddResult, error)
+	ipcStopShare            func(ctx context.Context, hostsBase, zone, fqdn string) error
+	probeUpstreamTLS        func(ctx context.Context, target, serverName string, identityHeaders bool) (*share.UpstreamTLSProbeResult, error)
+	openSealedDaemon        func(stateDir string, logger *slog.Logger) (sealedShareDaemon, error)
+	waitSignal              func(ctx context.Context) error
+	localEnsureServerDevice func(ctx context.Context, configBase, zone, nodePubHex, deviceLabel string) (attempted bool, err error)
+	localSiteAttest         func(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string, private bool, requestedName string) (attempted bool, err error)
+	localSiteUnshare        func(ctx context.Context, configBase, zone, fqdn string)
 }
 
 func defaultShareRunner(u *ui.UI) *shareRunner {
@@ -104,9 +105,10 @@ func defaultShareRunner(u *ui.UI) *shareRunner {
 				Logger:    logger,
 			})
 		},
-		waitSignal:       waitForShutdownSignal,
-		localSiteAttest:  defaultLocalSiteAttest,
-		localSiteUnshare: defaultLocalSiteUnshare,
+		waitSignal:              waitForShutdownSignal,
+		localEnsureServerDevice: defaultLocalEnsureServerDevice,
+		localSiteAttest:         defaultLocalSiteAttest,
+		localSiteUnshare:        defaultLocalSiteUnshare,
 	}
 }
 
@@ -175,6 +177,35 @@ func buildLocalSiteAttestReq(zone, fqdn, nodePubHex, deviceLabel string, private
 }
 
 type penLockRPCCaller func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error
+
+func defaultLocalEnsureServerDevice(ctx context.Context, configBase, zone, nodePubHex, deviceLabel string) (bool, error) {
+	return localEnsureServerDeviceWithRPC(ctx, configBase, zone, nodePubHex, deviceLabel, agent.CallPenLockRPC)
+}
+
+func localEnsureServerDeviceWithRPC(ctx context.Context, configBase, zone, nodePubHex, deviceLabel string, rpcFn penLockRPCCaller) (bool, error) {
+	if strings.TrimSpace(configBase) == "" || strings.TrimSpace(zone) == "" || strings.TrimSpace(nodePubHex) == "" {
+		return false, nil
+	}
+	penDir := filepath.Join(configBase, zone)
+	if _, err := os.Stat(filepath.Join(penDir, agent.PenLockIPCAddrFilename)); err != nil {
+		return false, nil
+	}
+	penCfg, err := state.LoadAgentConfig(penDir)
+	if err != nil || penCfg == nil {
+		return false, nil
+	}
+	ensureCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var resp agent.PenLockEnsureLocalServerResp
+	req := agent.PenLockEnsureLocalServerReq{
+		NodePubKeyHex: strings.TrimSpace(nodePubHex),
+		DeviceLabel:   strings.TrimSpace(deviceLabel),
+	}
+	if err := rpcFn(ensureCtx, penDir, penCfg, http.MethodPost, "/pen-lock/ensure-local-server", req, &resp); err != nil {
+		return true, err
+	}
+	return true, nil
+}
 
 func defaultLocalSiteAttest(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string, private bool, requestedName string) (bool, error) {
 	return localSiteAttestWithRPC(ctx, configBase, zone, fqdn, nodePubHex, deviceLabel, private, requestedName, agent.CallPenLockRPC)
@@ -249,6 +280,7 @@ func loadPersistedHostdStatus(hostsBase string) (hostd.DaemonStatus, error) {
 			OwnerMemberUID: c.OwnerMemberUID,
 			ConsoleFQDN:    c.ConsoleFQDN,
 			ConsoleEnabled: c.ConsoleEnabled,
+			PendingConsole: c.PendingConsole,
 			Shares:         shares,
 		})
 	}
@@ -544,6 +576,17 @@ func (r *shareRunner) start(ctx context.Context, name, what string, o options) e
 	if spec.IdentityHeaders {
 		if warn := share.FormatIdentityTCPWarning(spec.Target); warn != "" {
 			r.ui.Say("\n⚠ Warning: %s", warn)
+		}
+	}
+
+	// On a Pen-Lock-enabled shares-only (--no-console) server running on the
+	// same machine as the personal agent, sign Layer 1 NKS + KindServer before
+	// ipcAddShare claims POST /api/names and requests ACME certificates so
+	// freshly enrolled PendingNKS servers never hit 403 (HGA-006).
+	if targetPen.PenLocked && !targetPen.ConsoleEnabled && !targetPen.PendingConsole && targetPen.NodePubKeyHex != "" && r.localEnsureServerDevice != nil {
+		attempted, aerr := r.localEnsureServerDevice(ctx, r.configBase(), targetPen.Zone, targetPen.NodePubKeyHex, "")
+		if attempted && aerr != nil && r.isVerbose() {
+			r.ui.Note("Pen Lock could not automatically approve local server %s (%v); continuing.", targetPen.Zone, aerr)
 		}
 	}
 

@@ -161,9 +161,6 @@ func resolveUIRedirectParentDir(xdgRuntimeDir, configBase string) (string, error
 	if !fi.Mode().IsDir() {
 		return "", errors.New("ui-launch path is not a regular directory")
 	}
-	if err := os.Chmod(parent, 0o700); err != nil {
-		return "", err
-	}
 	if err := fsutil.RestrictOwnerOnly(parent); err != nil {
 		return "", err
 	}
@@ -180,10 +177,6 @@ func writeLaunchRedirectFile(launchURL, xdgRuntimeDir, configBase string) (dirPa
 	}
 	dir, err := os.MkdirTemp(parent, "hogman-ui-*")
 	if err != nil {
-		return "", "", err
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		_ = os.RemoveAll(dir)
 		return "", "", err
 	}
 	if err := fsutil.RestrictOwnerOnly(dir); err != nil {

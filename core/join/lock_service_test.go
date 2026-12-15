@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -490,6 +491,33 @@ func TestDesktopLockServiceConnectCodeIPC(t *testing.T) {
 	cb, _ := hex.DecodeString(coreHex)
 	copy(corePub[:], cb)
 	sid := penlockrt.EncodeTKAStateID(42, 99)
+	memberPub, memberPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const expectedMemberUID = "01950000-0000-7000-8000-000000000042"
+	if err := penlockrt.SaveMemberPrivateKey(dir, memberPriv); err != nil {
+		t.Fatal(err)
+	}
+	var keyID [penlock.PubKeySize]byte
+	copy(keyID[:], edPriv.Public().(ed25519.PublicKey))
+	genBytes, _ := hex.DecodeString(genHex)
+	delRaw, err := penlock.SignMemberDelegation(edPriv, penlock.MemberDelegation{
+		Version:      1,
+		PenZone:      zone,
+		TKAStateID:   sid[:],
+		MemberID:     expectedMemberUID,
+		Handle:       "alice",
+		MemberPubKey: memberPub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      genBytes,
+		IssuedAt:     nowTime.Unix() - 60,
+		ExpiresAt:    nowTime.Unix() + 3600,
+		SignerKeyID:  keyID[:],
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := mgr.SetPinState(&penlockrt.PinState{
 		Version:            penlockrt.PinStateVersion,
 		Enabled:            true,
@@ -500,6 +528,7 @@ func TestDesktopLockServiceConnectCodeIPC(t *testing.T) {
 		CoreNodePubKey:     coreHex,
 		ActiveKeys:         map[string]string{keyHex: keyHex},
 		CanonicalChain:     map[string]penlockrt.PersistedChainEntry{genHex: {Height: 0, AddedKeyIDs: []string{keyHex}}},
+		MemberDelegations:  map[string]string{hex.EncodeToString(memberPub): base64.StdEncoding.EncodeToString(delRaw)},
 		OwnerWatermarkUnix: nowTime.Unix(),
 	}); err != nil {
 		t.Fatal(err)
@@ -607,7 +636,7 @@ func TestDesktopLockServiceConnectCodeIPC(t *testing.T) {
 		t.Fatalf("ClassifyJoinInput(%q) = (%v, %+v, %v)", res.Token, kind, parsed, perr)
 	}
 	defer parsed.Zeroize()
-	if parsed.Pen != "demo.gate.example.com" || parsed.Code != "w9q2-m4n7-p3k8" || len(parsed.MemberSeed) != 0 || hex.EncodeToString(parsed.GenesisAUMHash[:]) != genHex {
+	if parsed.Pen != "demo.gate.example.com" || parsed.Code != "w9q2-m4n7-p3k8" || len(parsed.MemberSeed) != 0 || hex.EncodeToString(parsed.GenesisAUMHash[:]) != genHex || parsed.OwnerMemberUID != expectedMemberUID {
 		t.Fatalf("unexpected parsed connect-code token: %+v", parsed)
 	}
 }

@@ -183,6 +183,9 @@ func VerifyUnixSocketNoSymlink(sockPath string) error {
 	if pfi.Mode()&os.ModeSymlink != 0 || !pfi.IsDir() {
 		return clierr.Errorf("refusing Unix socket %q: parent %q must be a real directory (not a symlink)", sockPath, parent)
 	}
+	if pfi.Mode().Perm()&0o022 != 0 {
+		return clierr.Errorf("refusing Unix socket %q: parent directory %q must not be group- or world-writable (mode %04o)", sockPath, parent, pfi.Mode().Perm())
+	}
 	fi, err := os.Lstat(sockPath)
 	if err != nil {
 		return err

@@ -2,11 +2,15 @@ package mesh
 
 import (
 	"context"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	// Enable WebSocket-DERP fallback when a middlebox blocks
@@ -61,6 +65,74 @@ func OpenFileStateStore(dir string) (ipn.StateStore, error) {
 		}
 	}
 	return st, nil
+}
+
+// ParseControlCAPool parses a PEM-encoded custom control CA certificate into
+// an isolated *x509.CertPool without mutating process-global fallback roots.
+// Returns (nil, nil) when pemText is empty/whitespace.
+func ParseControlCAPool(pemText string) (*x509.CertPool, error) {
+	trimmed := strings.TrimSpace(pemText)
+	if trimmed == "" {
+		return nil, nil
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(trimmed)) {
+		return nil, errors.New("control_ca contains no valid PEM certificate")
+	}
+	return pool, nil
+}
+
+// extraRootCAsStateStore wraps an ipn.StateStore so that before ipnlocal
+// constructs its control client during tsnet.Server.Start(), the server's
+// per-node tsd.System.ExtraRootCAs is populated with a pen-scoped CertPool.
+type extraRootCAsStateStore struct {
+	inner ipn.StateStore
+	srv   *tsnet.Server
+	pool  *x509.CertPool
+	once  sync.Once
+}
+
+func (s *extraRootCAsStateStore) attachRoots() {
+	s.once.Do(func() {
+		if s.srv == nil || s.pool == nil {
+			return
+		}
+		if sys := s.srv.Sys(); sys != nil && sys.ExtraRootCAs == nil {
+			sys.ExtraRootCAs = s.pool
+		}
+	})
+}
+
+func (s *extraRootCAsStateStore) ReadState(id ipn.StateKey) ([]byte, error) {
+	s.attachRoots()
+	return s.inner.ReadState(id)
+}
+
+func (s *extraRootCAsStateStore) WriteState(id ipn.StateKey, bs []byte) error {
+	s.attachRoots()
+	return s.inner.WriteState(id, bs)
+}
+
+// NewNodeWithControlCAAndMonitor behaves like NewNodeWithMonitor and scopes an
+// optional per-pen custom ControlCA CertPool strictly to this tsnet.Server's
+// tsd.System (via ExtraRootCAs / tls.Config.RootCAs) without modifying
+// process-global x509 fallback roots or affecting sibling pens.
+func NewNodeWithControlCAAndMonitor(dir string, c *state.AgentConfig, authKey string, controlCAPool *x509.CertPool, logger *slog.Logger) (*tsnet.Server, *ConnMonitor, error) {
+	if controlCAPool == nil {
+		s, mon := NewNodeWithMonitor(dir, c, authKey, logger)
+		return s, mon, nil
+	}
+	baseStore, err := OpenFileStateStore(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	wrapped := &extraRootCAsStateStore{
+		inner: baseStore,
+		pool:  controlCAPool,
+	}
+	s, mon := NewNodeWithStoreAndMonitor(dir, c, authKey, wrapped, logger)
+	wrapped.srv = s
+	return s, mon, nil
 }
 
 // NewNodeWithMonitor constructs an embedded userspace tsnet.Server with

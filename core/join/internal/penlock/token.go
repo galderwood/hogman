@@ -9,7 +9,12 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/google/uuid"
 )
+
+// MemberUIDSize is the exact byte length of a binary RFC 9562 UUIDv7 member UID.
+const MemberUIDSize = 16
 
 var (
 	// ErrInvalidJoinToken indicates a malformed or disallowed non-URL Pen Lock join token.
@@ -21,12 +26,15 @@ var (
 // JoinToken represents a non-URL Pen Lock enrollment token:
 //   - Seed-bearing (1-person invite / I-111 re-link):
 //     <pen>/<code>.<rawurl-b64(32B genesis_aum_hash || 32B member_seed)>
-//   - Seed-less (group invite):
+//   - Server connect token (owner-pinned, HGA-003):
+//     <pen>/<code>.<rawurl-b64(32B genesis_aum_hash || 16B owner_member_uid)>
+//   - Seed-less (group / personal device code):
 //     <pen>/<code>.<rawurl-b64(32B genesis_aum_hash)>
 type JoinToken struct {
 	Pen            string
 	Code           string
 	GenesisAUMHash [HashSize]byte
+	OwnerMemberUID string // optional canonical lowercase UUIDv7 (16B in 48B server connect token); mutually exclusive with MemberSeed
 	MemberSeed     []byte // nil when seed-less; exact 32 bytes when seed-bearing
 }
 
@@ -34,6 +42,11 @@ type JoinToken struct {
 // Seed-bearing tokens must never be passed via CLI argv or custom-scheme URLs.
 func (t *JoinToken) HasSeed() bool {
 	return t != nil && len(t.MemberSeed) == ed25519.SeedSize
+}
+
+// HasOwnerMemberUID reports whether the token carries a pinned UUIDv7 owner_member_uid.
+func (t *JoinToken) HasOwnerMemberUID() bool {
+	return t != nil && t.OwnerMemberUID != ""
 }
 
 // Zeroize overwrites MemberSeed in memory and clears the slice reference.
@@ -88,11 +101,26 @@ func FormatJoinToken(tok JoinToken) (string, error) {
 	if tok.GenesisAUMHash == ([HashSize]byte{}) {
 		return "", fmt.Errorf("%w: genesis_aum_hash must be non-zero", ErrInvalidJoinToken)
 	}
+	if len(tok.MemberSeed) > 0 && tok.OwnerMemberUID != "" {
+		return "", fmt.Errorf("%w: member_seed and owner_member_uid are mutually exclusive", ErrInvalidJoinToken)
+	}
 	var payload []byte
-	switch len(tok.MemberSeed) {
-	case 0:
+	switch {
+	case tok.OwnerMemberUID != "":
+		if err := ValidateUUIDv7(tok.OwnerMemberUID); err != nil {
+			return "", fmt.Errorf("%w: invalid owner_member_uid: %v", ErrInvalidJoinToken, err)
+		}
+		u, err := uuid.Parse(tok.OwnerMemberUID)
+		if err != nil {
+			return "", fmt.Errorf("%w: parse owner_member_uid: %v", ErrInvalidJoinToken, err)
+		}
+		buf := make([]byte, HashSize+MemberUIDSize)
+		copy(buf[:HashSize], tok.GenesisAUMHash[:])
+		copy(buf[HashSize:], u[:])
+		payload = buf
+	case len(tok.MemberSeed) == 0:
 		payload = tok.GenesisAUMHash[:]
-	case ed25519.SeedSize:
+	case len(tok.MemberSeed) == ed25519.SeedSize:
 		buf := make([]byte, HashSize+ed25519.SeedSize)
 		copy(buf[:HashSize], tok.GenesisAUMHash[:])
 		copy(buf[HashSize:], tok.MemberSeed)
@@ -160,13 +188,21 @@ func ParseJoinToken(raw string) (*JoinToken, error) {
 	switch len(decoded) {
 	case HashSize:
 		copy(tok.GenesisAUMHash[:], decoded[:HashSize])
+	case HashSize + MemberUIDSize:
+		copy(tok.GenesisAUMHash[:], decoded[:HashSize])
+		u, uerr := uuid.FromBytes(decoded[HashSize:])
+		if uerr != nil || ValidateUUIDv7(u.String()) != nil {
+			clear(decoded)
+			return nil, fmt.Errorf("%w: pinned owner_member_uid must be RFC 9562 UUIDv7", ErrInvalidJoinToken)
+		}
+		tok.OwnerMemberUID = u.String()
 	case HashSize + ed25519.SeedSize:
 		copy(tok.GenesisAUMHash[:], decoded[:HashSize])
 		tok.MemberSeed = make([]byte, ed25519.SeedSize)
 		copy(tok.MemberSeed, decoded[HashSize:])
 	default:
 		clear(decoded)
-		return nil, fmt.Errorf("%w: decoded payload length must be 32 or 64 bytes (got %d)", ErrInvalidJoinToken, len(decoded))
+		return nil, fmt.Errorf("%w: decoded payload length must be 32, 48, or 64 bytes (got %d)", ErrInvalidJoinToken, len(decoded))
 	}
 	clear(decoded)
 

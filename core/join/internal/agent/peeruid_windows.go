@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -50,7 +51,7 @@ func verifySameUserLoopbackTCPPeer(remoteAddr, localAddr net.Addr) error {
 	if pid == 0 {
 		return errors.New("loopback TCP peer owned by system idle process")
 	}
-	if pid == uint32(os.Getpid()) {
+	if selfPID := os.Getpid(); selfPID > 0 && uint64(selfPID) <= math.MaxUint32 && pid == uint32(selfPID) {
 		return nil
 	}
 
@@ -156,10 +157,12 @@ func matchWindowsTCP4Table(buf []byte, peerIP netip.Addr, peerPort uint16, serve
 	if len(buf) < 4 {
 		return 0, false
 	}
-	n := int(binary.LittleEndian.Uint32(buf[0:4]))
-	if n <= 0 || len(buf) < 4+n*winTCP4RowSize {
+	rawN := binary.LittleEndian.Uint32(buf[0:4])
+	maxRows := (len(buf) - 4) / winTCP4RowSize
+	if rawN == 0 || uint64(rawN) > uint64(maxRows) {
 		return 0, false
 	}
+	n := int(rawN)
 	var (
 		matchedPID uint32
 		matches    int
@@ -197,10 +200,12 @@ func matchWindowsTCP6Table(buf []byte, peerIP netip.Addr, peerPort uint16, serve
 	if len(buf) < 4 {
 		return 0, false
 	}
-	n := int(binary.LittleEndian.Uint32(buf[0:4]))
-	if n <= 0 || len(buf) < 4+n*winTCP6RowSize {
+	rawN := binary.LittleEndian.Uint32(buf[0:4])
+	maxRows := (len(buf) - 4) / winTCP6RowSize
+	if rawN == 0 || uint64(rawN) > uint64(maxRows) {
 		return 0, false
 	}
+	n := int(rawN)
 	var (
 		matchedPID uint32
 		matches    int

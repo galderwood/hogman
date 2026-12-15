@@ -146,7 +146,7 @@ func (c *Controller) Leave(dataDir string, stateKey []byte, zone string, force b
 		// Mirror desktop leave: if the pen server authoritatively reports 410
 		// deleted, clean local removal is safe without typed force confirmation.
 		if meta, merr := loadPenMeta(dir); merr == nil && meta.LoginServer != "" {
-			st := probePenStatusFn(meta.LoginServer, "", meta.ControlCA, 4*time.Second)
+			st := probePenStatusFn(meta.LoginServer, "", effectiveControlCA(meta), 4*time.Second)
 			switch st.Kind {
 			case penapi.PenStatusDeleted:
 				return c.stopZoneAndRemoveDir(zone, dir, stateKey, force)
@@ -176,15 +176,45 @@ func (c *Controller) stopZoneAndRemoveDir(zone, dir string, stateKey []byte, for
 	if activeSameZone {
 		c.stopTunnelLocked()
 	}
-	if _, err := os.Stat(dir); err == nil {
-		unlock, lerr := fsutil.AcquireFileLock(dir, engineLockFilename)
-		if lerr != nil {
-			return fmt.Errorf("cannot remove pen %s while another process holds its state lock: %w", zone, lerr)
+	if _, err := os.Stat(dir); err != nil {
+		if os.IsNotExist(err) {
+			return nil
 		}
-		_ = WipeAllPenLockFiles(dir)
-		unlock()
+		return err
 	}
-	return os.RemoveAll(dir)
+	unlock, lerr := fsutil.AcquireFileLock(dir, engineLockFilename)
+	if lerr != nil {
+		return fmt.Errorf("cannot remove pen %s while another process holds its state lock: %w", zone, lerr)
+	}
+	// Delete all pen files while holding .engine.lock so another process cannot
+	// acquire the lock and write new state that gets wiped after unlock.
+	var removeErr error
+	if err := WipeAllPenLockFiles(dir); err != nil && removeErr == nil {
+		removeErr = err
+	}
+	if entries, rerr := os.ReadDir(dir); rerr == nil {
+		for _, entry := range entries {
+			if entry.Name() == engineLockFilename {
+				continue
+			}
+			if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) && removeErr == nil {
+				removeErr = err
+			}
+		}
+	} else if !errors.Is(rerr, os.ErrNotExist) && removeErr == nil {
+		removeErr = rerr
+	}
+	lockPath := filepath.Join(dir, engineLockFilename)
+	_ = os.Remove(lockPath)
+	dirRemoved := os.Remove(dir) == nil
+	unlock()
+	if !dirRemoved {
+		_ = os.Remove(lockPath)
+		if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) && removeErr == nil {
+			removeErr = err
+		}
+	}
+	return removeErr
 }
 
 func selfDeleteOverTunnel(zone string, selfIPv4, homeIP netip.Addr, tunName string, routesConfirmed, force bool, checkNeedsLogin func(context.Context) bool) error {

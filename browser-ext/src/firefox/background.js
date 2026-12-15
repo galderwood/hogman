@@ -6,6 +6,7 @@ import {
 import {
   FAIL_CLOSED_FIREFOX,
   computeEffectiveRoutes,
+  isDashboardAllowedInProfile,
   isKnownPenHost,
   normalizeHost,
   resolveFirefoxProxy,
@@ -54,10 +55,12 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     const stored = await browserApi.storage.local.get([
       STORAGE_KEYS.paused,
       STORAGE_KEYS.enabledZones,
+      STORAGE_KEYS.allowDashboard,
     ]);
     return {
       paused: Boolean(stored[STORAGE_KEYS.paused]),
       enabledZones: stored[STORAGE_KEYS.enabledZones] || {},
+      allowDashboard: Boolean(stored[STORAGE_KEYS.allowDashboard]),
     };
   }
 
@@ -134,11 +137,13 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
       }
     }
     state.paused = prefs.paused;
+    state.allowDashboard = prefs.allowDashboard;
     state.missingHostPermission = missingHostPermission;
     state.incognitoAllowed = incognitoAllowed;
     if (!cachedSnapshot) {
       cachedRoutes = {};
       cachedAdminRoute = null;
+      state.dashboardAllowed = isDashboardAllowedInProfile([], prefs);
       state.adminHost = "";
       state.adminPort = 0;
       state.entries = [];
@@ -149,11 +154,13 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     }
     const snap = sanitizeNativeSnapshot(cachedSnapshot);
     const { routes, entries } = computeEffectiveRoutes(snap.pens, prefs);
+    const dashboardAllowed = isDashboardAllowedInProfile(entries, prefs);
     cachedRoutes = prefs.paused ? {} : routes;
+    state.dashboardAllowed = dashboardAllowed;
     state.adminHost = snap.adminHost;
     state.adminPort = snap.adminPort;
     cachedAdminRoute =
-      !prefs.paused && snap.adminHost && snap.adminPort > 0
+      !prefs.paused && dashboardAllowed && snap.adminHost && snap.adminPort > 0
         ? { host: snap.adminHost, port: snap.adminPort }
         : null;
     state.entries = entries;
@@ -244,6 +251,7 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
         cachedSnapshot &&
         resolved === FAIL_CLOSED_FIREFOX &&
         !isKnownPenHost(host, cachedRoutes) &&
+        host !== state.adminHost &&
         nowFn() - lastUnknownRefreshAt >= unknownRefreshCooldownMs
       ) {
         lastUnknownRefreshAt = nowFn();
@@ -287,7 +295,12 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
       browserApi.permissions.onRemoved.addListener(() => rebuildRoutesFromCache().catch(() => {}));
     }
     browserApi.storage.onChanged.addListener((changes, area) => {
-      if (area === "local" && (changes[STORAGE_KEYS.paused] || changes[STORAGE_KEYS.enabledZones])) {
+      if (
+        area === "local" &&
+        (changes[STORAGE_KEYS.paused] ||
+          changes[STORAGE_KEYS.enabledZones] ||
+          changes[STORAGE_KEYS.allowDashboard])
+      ) {
         rebuildRoutesFromCache().catch(() => {});
       }
     });

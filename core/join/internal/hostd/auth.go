@@ -156,35 +156,73 @@ func (p *connPeerPin) applyToRequestContext(ctx context.Context, fallbackRemoteA
 	return share.WithPinnedPeerNodeKey(ctx, p.pub)
 }
 
-// WrapTLSConfigWithPeerPin clones tlsCfg and wraps GetCertificate so each
-// accepted connection's one-time Status+WhoIs WireGuard peer pin executes
-// inside that connection's goroutine during the TLS handshake (after SNI
-// lookup and before any HTTP request bytes are processed), keeping
-// http.Server's accept loop completely non-blocking.
+// WrapTLSConfigWithPeerPin clones tlsCfg, disables TLS session tickets/PSK
+// resumption, and wraps GetConfigForClient (plus idempotent fallback in
+// GetCertificate) so each accepted connection's one-time Status+WhoIs WireGuard
+// peer pin and TLS-layer SNI registration checks execute inside that
+// connection's goroutine during the TLS handshake (before any HTTP request
+// bytes are processed and without being skippable via TLS 1.3 PSK resumption),
+// keeping http.Server's accept loop completely non-blocking.
 func WrapTLSConfigWithPeerPin(tlsCfg *tls.Config, verifier share.PenLockVerifier, lookup PeerLookupFunc) *tls.Config {
 	if tlsCfg == nil {
 		return nil
 	}
 	cloned := tlsCfg.Clone()
+	cloned.SessionTicketsDisabled = true
+	baseGetConfig := cloned.GetConfigForClient
 	baseGetCert := cloned.GetCertificate
-	if baseGetCert == nil {
-		return cloned
-	}
-	cloned.GetCertificate = func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		cert, err := baseGetCert(chi)
-		if err != nil {
-			return nil, err
+
+	pinFromClientHello := func(chi *tls.ClientHelloInfo) {
+		if chi == nil {
+			return
 		}
-		if chi != nil {
-			if pin := connPeerPinFromContext(chi.Context()); pin != nil {
-				var fallbackAddr string
-				if chi.Conn != nil && chi.Conn.RemoteAddr() != nil {
-					fallbackAddr = chi.Conn.RemoteAddr().String()
-				}
-				pin.ensurePinned(chi.Context(), fallbackAddr, verifier, lookup)
+		if pin := connPeerPinFromContext(chi.Context()); pin != nil {
+			var fallbackAddr string
+			if chi.Conn != nil && chi.Conn.RemoteAddr() != nil {
+				fallbackAddr = chi.Conn.RemoteAddr().String()
+			}
+			pin.ensurePinned(chi.Context(), fallbackAddr, verifier, lookup)
+		}
+	}
+
+	if baseGetCert != nil {
+		cloned.GetCertificate = func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			cert, err := baseGetCert(chi)
+			if err != nil {
+				return nil, err
+			}
+			// Idempotent no-op when GetConfigForClient already ran; retained
+			// for direct GetCertificate unit tests.
+			pinFromClientHello(chi)
+			return cert, nil
+		}
+	}
+
+	// Immutable fallback snapshot returned when baseGetConfig is nil or returns
+	// (nil, nil), preventing callers from re-enabling session tickets by
+	// mutating the returned outer *tls.Config.
+	fallbackCfg := cloned.Clone()
+	fallbackCfg.GetConfigForClient = nil
+	fallbackCfg.SessionTicketsDisabled = true
+
+	cloned.GetConfigForClient = func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+		var selected *tls.Config
+		if baseGetConfig != nil {
+			cfg, err := baseGetConfig(chi)
+			if err != nil {
+				return nil, err
+			}
+			if cfg != nil {
+				selected = cfg.Clone()
+				selected.GetConfigForClient = nil
+				selected.SessionTicketsDisabled = true
 			}
 		}
-		return cert, nil
+		pinFromClientHello(chi)
+		if selected == nil {
+			return fallbackCfg.Clone(), nil
+		}
+		return selected, nil
 	}
 	return cloned
 }
@@ -210,11 +248,16 @@ func withConsoleConnCloser(ctx context.Context, closeFn func()) context.Context 
 	return context.WithValue(ctx, consoleConnCloserCtxKey{}, closeFn)
 }
 
-func closeConsoleConn(ctx context.Context) {
+func consoleConnCloser(ctx context.Context) func() {
 	if ctx == nil {
-		return
+		return nil
 	}
-	if fn, ok := ctx.Value(consoleConnCloserCtxKey{}).(func()); ok && fn != nil {
+	fn, _ := ctx.Value(consoleConnCloserCtxKey{}).(func())
+	return fn
+}
+
+func closeConsoleConn(ctx context.Context) {
+	if fn := consoleConnCloser(ctx); fn != nil {
 		fn()
 	}
 }
@@ -608,11 +651,23 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 		}
 	}
 
+	type memberBoundDeviceVerifier interface {
+		VerifyDeviceForMember(nodePub [penlock.PubKeySize]byte, expectedMemberUID string, nowUnix int64) (verify.VerifiedDevice, error)
+	}
 	verifySelfDevice := func(nowUnix int64) (verify.VerifiedDevice, error) {
+		if mv, ok := cfg.Verifier.(memberBoundDeviceVerifier); ok {
+			return mv.VerifyDeviceForMember(cfg.SelfNodePubKey, cfg.OwnerMemberUID, nowUnix)
+		}
 		if dv, ok := cfg.Verifier.(deviceAttestationVerifier); ok {
 			return dv.VerifyDevice(cfg.SelfNodePubKey, nowUnix)
 		}
 		return cfg.Verifier.VerifyShareCaller(cfg.SelfNodePubKey, nowUnix)
+	}
+	verifyCallerDevice := func(livePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+		if mv, ok := cfg.Verifier.(memberBoundDeviceVerifier); ok {
+			return mv.VerifyDeviceForMember(livePub, cfg.OwnerMemberUID, nowUnix)
+		}
+		return cfg.Verifier.VerifyShareCaller(livePub, nowUnix)
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -683,15 +738,27 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 			return
 		}
 
+		// Bind verified peer nodePub to any active tracked session immediately
+		// (before VerifyShareCaller and ConsoleSem acquisition) so a concurrent
+		// Pen Lock revocation sweep closes this session without a TOCTOU window.
+		if sess := share.TrackedSessionFromContext(r.Context()); sess != nil {
+			if !sess.BindPeer(livePub, "") {
+				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+		}
+
 		// 9. Cryptographically verify caller attestation via Pen Lock (retrying once
 		// after a rate-limited on-demand sync on retryable freshness errors only).
-		vd, err := cfg.Verifier.VerifyShareCaller(livePub, nowFn().Unix())
+		// Bind lookup to cfg.OwnerMemberUID when supported so a competing active
+		// member cannot DoS the console owner via ErrDeviceAttestationConflict.
+		vd, err := verifyCallerDevice(livePub, nowFn().Unix())
 		if err != nil && isRetryablePenLockAuthErr(err) && tryOnDemandSync(r.Context()) {
 			if !cfg.Verifier.IsLocked() || checkLockPinViolation(cfg.Verifier) != nil {
 				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
 				return
 			}
-			vd, err = cfg.Verifier.VerifyShareCaller(livePub, nowFn().Unix())
+			vd, err = verifyCallerDevice(livePub, nowFn().Unix())
 		}
 		if err != nil {
 			if errors.Is(err, verify.ErrRevLogGap) {
@@ -743,6 +810,17 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
 				return
 			}
+			// HGA-003: When the console is bound to a Pen Owner (direct RoleOwner
+			// caller), require a direct Owner-signed KindServer self-attestation
+			// so no delegated member attestation can ever satisfy step 10b.
+			callerRole := vd.EffectiveRole
+			if callerRole == "" {
+				callerRole = vd.Attestation.Role
+			}
+			if callerRole == penlock.RoleOwner && (selfDev.IsDelegated || len(selfDev.Attestation.Delegation) > 0) {
+				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
 		}
 
 		// Cross-check WhoIs UserProfile handle against attested handle if present.
@@ -771,7 +849,14 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 			role = vd.Attestation.Role
 		}
 
-		// 12. Attach verified ConsoleCaller to context and invoke inner handler.
+		// 12. Bind verified peer identity to any active tracked session, attach
+		// verified ConsoleCaller to context, and invoke inner handler.
+		if sess := share.TrackedSessionFromContext(r.Context()); sess != nil {
+			if !sess.BindPeer(livePub, vd.Attestation.MemberID) {
+				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+		}
 		caller := &ConsoleCaller{
 			MemberUID:   vd.Attestation.MemberID,
 			Handle:      vd.Attestation.Handle,

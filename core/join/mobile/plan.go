@@ -39,13 +39,13 @@ func ComputeTunnelPlan(st *ipnstate.Status, configuredDNS string) TunnelPlan {
 	if st.Self != nil {
 		for _, ip := range st.Self.TailscaleIPs {
 			ip = ip.Unmap()
-			if isMeshCGNATIPv4(ip) {
+			if isMeshCGNATIPv4(ip) && ip != SplitDNSStubIP {
 				selfIPv4 = ip
 				break
 			}
 		}
 	}
-	if !isMeshCGNATIPv4(selfIPv4) {
+	if !isMeshCGNATIPv4(selfIPv4) || selfIPv4 == SplitDNSStubIP {
 		return plan
 	}
 	plan.SelfIPv4 = selfIPv4
@@ -54,7 +54,7 @@ func ComputeTunnelPlan(st *ipnstate.Status, configuredDNS string) TunnelPlan {
 	if err == nil {
 		for rawIP, pub := range verifiedAll {
 			ip := rawIP.Unmap()
-			if !isMeshCGNATIPv4(ip) || pub.IsZero() {
+			if !isMeshCGNATIPv4(ip) || ip == SplitDNSStubIP || pub.IsZero() {
 				continue
 			}
 			p := st.Peer[pub]

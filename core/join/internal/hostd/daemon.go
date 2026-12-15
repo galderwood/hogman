@@ -3,7 +3,6 @@ package hostd
 import (
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -38,18 +37,20 @@ import (
 )
 
 const (
-	hostdDefaultConsoleNoteFallback = "Connected computer"
-	hostdDefaultConsoleNoteMaxRunes = 64
-	hostdPinSyncPollAttempts        = 30
-	hostdPinSyncPollInterval        = time.Second
-	hostdPenLockSyncInterval        = 5 * time.Minute
-	hostdRollbackAPITimeout         = 10 * time.Second
-	hostdMeshUpTimeout              = 2 * time.Minute
-	hostdNameClaimRetryWindow       = 90 * time.Second
-	// hostdTrialOwnerPlaceholderUID is used strictly for pre-enrollment
-	// LifecycleState invariant checks when OwnerMemberUID will be resolved from
-	// GET /api/me after connecting to the mesh.
-	hostdTrialOwnerPlaceholderUID = "01950000-0000-7000-8000-000000000001"
+	hostdDefaultConsoleNoteFallback  = "Connected computer"
+	hostdDefaultConsoleNoteMaxRunes  = 64
+	hostdPinSyncPollAttempts         = 30
+	hostdPinSyncPollInterval         = time.Second
+	hostdPenLockSyncInterval         = 5 * time.Minute
+	hostdRollbackAPITimeout          = 10 * time.Second
+	hostdMeshUpTimeout               = 2 * time.Minute
+	hostdNameClaimRetryWindow        = 90 * time.Second
+	hostdDeferredConsoleRetryInitial = 2 * time.Second
+	hostdDeferredConsoleRetryMax     = 15 * time.Second
+	wgInternalMaxConnsPerPeerIP      = 8
+	wgInternalMaxTotalConns          = 64
+	wgInternalReadTimeout            = 10 * time.Second
+	wgInternalWriteTimeout           = 10 * time.Second
 )
 
 // defaultConsoleNote returns this computer's short hostname (stripped of any
@@ -129,6 +130,10 @@ type removalWatcher interface {
 	WatchRemoval(ctx context.Context) error
 }
 
+type sessionInvalidationBinder interface {
+	SetSessionInvalidationHooks(onPenLockChange func(), onLockPinViolation func())
+}
+
 // PenRuntimeOpenParams provides the per-pen directory, non-secret config, and
 // strictly in-memory initial enrollment credentials to PenRuntimeOpener.
 // AuthKey is consumed strictly in memory during enrollment and never persisted.
@@ -185,6 +190,7 @@ type PenSummary struct {
 	OwnerMemberUID       string                `json:"owner_member_uid,omitempty"`
 	ConsoleFQDN          string                `json:"console_fqdn,omitempty"`
 	ConsoleEnabled       bool                  `json:"console_enabled"`
+	PendingConsole       bool                  `json:"pending_console,omitempty"`
 	NodePubKeyHex        string                `json:"node_pubkey_hex,omitempty"`
 	DeviceSAS            string                `json:"device_sas,omitempty"`
 	ConsoleSiteSAS       string                `json:"console_site_sas,omitempty"`
@@ -228,6 +234,7 @@ type penRunner struct {
 	cancel    context.CancelFunc
 	serveDone chan struct{}
 	watchDone chan struct{}
+	deferDone chan struct{}
 
 	stopServingOnce sync.Once
 	closeOnce       sync.Once
@@ -266,6 +273,9 @@ func (r *penRunner) close() error {
 		if r.watchDone != nil {
 			<-r.watchDone
 		}
+		if r.deferDone != nil {
+			<-r.deferDone
+		}
 		if r.certs != nil {
 			r.certs.Close()
 		}
@@ -280,28 +290,32 @@ func (r *penRunner) close() error {
 // one isolated per-pen MultiCertManager, one strict SNI==Host Router, and
 // optional Pen Lock verification + :41645 revlog gossip per connected pen).
 type Daemon struct {
-	hostsBase          string
-	routerCfg          RouterConfig
-	logger             *slog.Logger
-	now                func() time.Time
-	openPenRuntime     PenRuntimeOpener
-	usingDefaultRT     bool
-	newHostCertManager func(share.ACMEConfig) (HostCertHandle, error)
+	hostsBase                   string
+	routerCfg                   RouterConfig
+	logger                      *slog.Logger
+	now                         func() time.Time
+	openPenRuntime              PenRuntimeOpener
+	usingDefaultRT              bool
+	newHostCertManager          func(share.ACMEConfig) (HostCertHandle, error)
+	deferredConsoleRetryInitial time.Duration
+	deferredConsoleRetryMax     time.Duration
 
 	// Lock hierarchy: opMu MUST always be acquired before mu.
 	// mu is NEVER held across network, filesystem, or PenRuntime calls.
 	opMu sync.Mutex
 
-	mu             sync.RWMutex
-	lifeCtx        context.Context
-	lifeCancel     context.CancelFunc
-	started        bool
-	closed         bool
-	consoleHandler http.Handler
-	state          *LifecycleState
-	configs        map[string]*PenConfig
-	runners        map[string]*penRunner
-	ipc            *ipcServer
+	mu                    sync.RWMutex
+	lifeCtx               context.Context
+	lifeCancel            context.CancelFunc
+	started               bool
+	closed                bool
+	consoleHandler        http.Handler
+	consoleHandlerFactory func(consoleFQDN string) (http.Handler, func() error, error)
+	consoleFactoryCloser  func() error
+	state                 *LifecycleState
+	configs               map[string]*PenConfig
+	runners               map[string]*penRunner
+	ipc                   *ipcServer
 }
 
 // NewDaemon loads persisted hostd.json and per-pen pen.json files under
@@ -401,6 +415,18 @@ func (d *Daemon) SetConsoleHandler(h http.Handler) {
 	if err := primaryRunner.router.SetAuthenticatedConsoleRoute(consoleFQDN, wrapped); err != nil {
 		d.logger.Warn("hostd: could not update live console route", "zone", primaryZone, "fqdn", consoleFQDN, "err", err)
 	}
+}
+
+// SetConsoleHandlerFactory registers an optional factory invoked when a
+// deferred remote console activates after Pen Lock approval and no console
+// handler has been bound yet.
+func (d *Daemon) SetConsoleHandlerFactory(fn func(consoleFQDN string) (http.Handler, func() error, error)) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.consoleHandlerFactory = fn
+	d.mu.Unlock()
 }
 
 func (d *Daemon) wrapConsoleForRouter(
@@ -503,6 +529,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	defer cancel()
 
 	opened := make(map[string]*penRunner, len(zones))
+	deferredCertZones := make(map[string]bool)
 	rollback := func() {
 		for _, r := range opened {
 			_ = r.close()
@@ -519,12 +546,15 @@ func (d *Daemon) Start(ctx context.Context) error {
 			rollback()
 			return fmt.Errorf("%w: pen %s has ConsoleEnabled without being PrimaryPen", ErrInvariantViolation, zone)
 		}
-		runner, err := d.startPersistedPenRunner(opCtx, cfg, isPrimary, consoleInner)
+		runner, deferredCert, err := d.startPersistedPenRunner(opCtx, cfg, isPrimary, consoleInner)
 		if err != nil {
 			rollback()
 			return err
 		}
 		opened[zone] = runner
+		if deferredCert {
+			deferredCertZones[zone] = true
+		}
 	}
 
 	d.mu.Lock()
@@ -539,8 +569,15 @@ func (d *Daemon) Start(ctx context.Context) error {
 	d.started = true
 	d.mu.Unlock()
 
-	for _, runner := range opened {
+	for zone, runner := range opened {
 		d.startRemovalWatcher(runner)
+		if cfg := cfgs[zone]; cfg != nil {
+			if cfg.PendingConsole && !cfg.ConsoleEnabled {
+				d.startDeferredConsoleWorker(runner, zone, cfg.PendingConsoleNote)
+			} else if deferredCertZones[zone] && cfg.ConsoleEnabled && cfg.ConsoleFQDN != "" {
+				d.startDeferredConsoleCertWorker(runner, zone, cfg.ConsoleFQDN)
+			}
+		}
 	}
 	return nil
 }
@@ -550,14 +587,14 @@ func (d *Daemon) startPersistedPenRunner(
 	cfg *PenConfig,
 	isPrimary bool,
 	consoleInner http.Handler,
-) (*penRunner, error) {
+) (*penRunner, bool, error) {
 	penDir, err := state.HostPenDir(d.hostsBase, cfg.Zone)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	acmeDir, err := state.HostPenACMEDir(d.hostsBase, cfg.Zone)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	rt, err := d.openPenRuntime(ctx, PenRuntimeOpenParams{
@@ -567,13 +604,13 @@ func (d *Daemon) startPersistedPenRunner(
 		Now:    d.now,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("hostd: open pen %s runtime: %w", cfg.Zone, err)
+		return nil, false, fmt.Errorf("hostd: open pen %s runtime: %w", cfg.Zone, err)
 	}
 
 	verifier := rt.PenLockVerifier()
 	if cfg.PenLocked && (verifier == nil || !verifier.IsLocked()) {
 		_ = rt.Close()
-		return nil, fmt.Errorf("%w: persisted pen %s requires active Pen Lock", ErrPenLockRequiredForConsole, cfg.Zone)
+		return nil, false, fmt.Errorf("%w: persisted pen %s requires active Pen Lock", ErrPenLockRequiredForConsole, cfg.Zone)
 	}
 	if verifier != nil && verifier.IsLocked() {
 		if syncErr := rt.SyncPenLock(ctx); syncErr != nil {
@@ -590,7 +627,7 @@ func (d *Daemon) startPersistedPenRunner(
 	})
 	if err != nil {
 		_ = rt.Close()
-		return nil, err
+		return nil, false, err
 	}
 
 	router := NewRouter(d.routerCfg)
@@ -600,51 +637,57 @@ func (d *Daemon) startPersistedPenRunner(
 		_ = rt.Close()
 	}
 
+	deferredConsoleCert := false
 	if cfg.ConsoleEnabled && isPrimary {
 		if !cfg.PenLocked || verifier == nil || !verifier.IsLocked() {
 			cleanupAll()
-			return nil, fmt.Errorf("%w: %s", ErrPenLockRequiredForConsole, cfg.Zone)
+			return nil, false, fmt.Errorf("%w: %s", ErrPenLockRequiredForConsole, cfg.Zone)
 		}
 		wrappedConsole, err := d.wrapConsoleForRouter(router, consoleInner, cfg.ConsoleFQDN, cfg.OwnerMemberUID, rt)
 		if err != nil {
 			cleanupAll()
-			return nil, err
+			return nil, false, err
 		}
 		if err := router.SetAuthenticatedConsoleRoute(cfg.ConsoleFQDN, wrappedConsole); err != nil {
 			cleanupAll()
-			return nil, err
+			return nil, false, err
 		}
 		if err := certs.AddHost(ctx, cfg.ConsoleFQDN); err != nil {
-			cleanupAll()
-			return nil, err
+			if cfg.PenLocked && penapi.IsPendingPenLockError(err) {
+				deferredConsoleCert = true
+				d.logger.Info("hostd: deferring console TLS certificate until Pen Lock approval completes", "zone", cfg.Zone, "fqdn", cfg.ConsoleFQDN)
+			} else {
+				cleanupAll()
+				return nil, false, err
+			}
 		}
 	}
 
 	for _, spec := range cfg.Shares {
-		h, cleanup, err := d.buildShareHandler(cfg.Zone, spec, rt)
+		h, cleanup, err := d.buildShareHandler(cfg.Zone, spec, rt, router.Sessions())
 		if err != nil {
 			cleanupAll()
-			return nil, err
+			return nil, false, err
 		}
 		if err := router.SetShareRoute(spec.FQDN, h, cleanup); err != nil {
 			if cleanup != nil {
 				cleanup()
 			}
 			cleanupAll()
-			return nil, err
+			return nil, false, err
 		}
 		if err := certs.AddHost(ctx, spec.FQDN); err != nil {
 			cleanupAll()
-			return nil, err
+			return nil, false, err
 		}
 	}
 
 	runner, err := d.launchPenRunner(cfg.Zone, penDir, rt, certs, router)
 	if err != nil {
 		cleanupAll()
-		return nil, err
+		return nil, false, err
 	}
-	return runner, nil
+	return runner, deferredConsoleCert, nil
 }
 
 func (d *Daemon) launchPenRunner(
@@ -674,6 +717,17 @@ func (d *Daemon) launchPenRunner(
 	var shareVerifier share.PenLockVerifier
 	if verifier != nil {
 		shareVerifier = verifier
+	}
+	if binder, ok := rt.(sessionInvalidationBinder); ok {
+		selfPub, _ := rt.NodePublicKey()
+		binder.SetSessionInvalidationHooks(
+			func() {
+				router.SweepRevokedSessionsWithSelf(shareVerifier, selfPub, d.now().Unix())
+			},
+			func() {
+				router.CloseAllSessions()
+			},
+		)
 	}
 	lookup := rt.PeerLookup()
 	tlsCfg := WrapTLSConfigWithPeerPin(certs.TLSConfig(), shareVerifier, lookup)
@@ -791,6 +845,13 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 	}
 	trialState := d.state.Clone()
 	existingPrimary := d.state.PrimaryPen
+	hasPendingPrimary := false
+	for _, cfg := range d.configs {
+		if cfg != nil && cfg.PendingConsole {
+			hasPendingPrimary = true
+			break
+		}
+	}
 	consoleInner := d.resolveConsoleInner(d.consoleHandler)
 	d.mu.RUnlock()
 
@@ -799,27 +860,32 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 		return nil, err
 	}
 	ownerUID := strings.TrimSpace(req.OwnerMemberUID)
-	willHaveConsole := existingPrimary == "" && !req.NoConsole
+	willHaveConsole := existingPrimary == "" && !hasPendingPrimary && !req.NoConsole
+
+	// HGA-003: On a Pen-Lock-enabled pen, OwnerMemberUID MUST be cryptographically
+	// pinned in the server connect token (never sourced from untrusted /api/me).
+	if req.PenLocked {
+		if ownerUID == "" {
+			return nil, fmt.Errorf("%w: %s (pinned owner_member_uid required in Pen Lock server token)", ErrOwnerMemberUIDRequired, normZone)
+		}
+		if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
+			return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
+		}
+	}
 
 	// Enforce LifecycleState.ConnectPen fail-closed BEFORE creating directories
-	// or calling into the mesh. When OwnerMemberUID is empty (resolved live from
-	// GET /api/me after enrollment), supply a placeholder UUIDv7 strictly for
-	// pre-enrollment Option A / duplicate-zone / primary-pen invariant checks.
+	// or calling into the mesh.
 	if willHaveConsole {
 		if ownerUID != "" {
 			if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
 				return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
 			}
 		}
-		trialOwnerUID := ownerUID
-		if trialOwnerUID == "" {
-			trialOwnerUID = hostdTrialOwnerPlaceholderUID
-		}
 		probeFQDN := "console-probe." + normZone
 		if _, err := trialState.ConnectPen(ConnectPenInput{
 			Zone:           normZone,
 			PenLocked:      req.PenLocked,
-			OwnerMemberUID: trialOwnerUID,
+			OwnerMemberUID: ownerUID,
 			ConsoleFQDN:    probeFQDN,
 			NoConsole:      false,
 		}); err != nil {
@@ -976,16 +1042,21 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 		}
 	}
 
-	if ownerUID == "" && (willHaveConsole || penCfg.PenLocked) && rt.MeshHTTPClient() != nil {
-		resolvedUID, uidErr := d.fetchOwnerMemberUIDFromMe(opCtx, rt.MeshHTTPClient(), normZone)
-		if uidErr != nil {
-			if willHaveConsole {
-				return nil, uidErr
+	// HGA-003: On Pen-Lock-enabled pens, OwnerMemberUID MUST come strictly from
+	// the offline token pin (fail closed if missing — never accept unpinned
+	// /api/me). When /api/me is reachable, cross-check and fail closed if the
+	// control server returns a different member_uid than the pinned ownerUID.
+	if penCfg.PenLocked {
+		if ownerUID == "" {
+			return nil, fmt.Errorf("%w: %s (pinned owner_member_uid required in Pen Lock server token)", ErrOwnerMemberUIDRequired, normZone)
+		}
+		if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
+			return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
+		}
+		if willHaveConsole && rt.MeshHTTPClient() != nil {
+			if meUID, meErr := d.fetchOwnerMemberUIDFromMe(opCtx, rt.MeshHTTPClient(), normZone); meErr == nil && meUID != "" && meUID != ownerUID {
+				return nil, fmt.Errorf("hostd: control server /api/me member_uid does not match pinned owner_member_uid")
 			}
-			d.logger.Warn("hostd: could not resolve owner member UID from /api/me on shares-only locked pen", "zone", normZone, "err", uidErr)
-		} else {
-			ownerUID = resolvedUID
-			penCfg.OwnerMemberUID = resolvedUID
 		}
 	}
 	if willHaveConsole {
@@ -997,18 +1068,32 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 		}
 	}
 
+	var (
+		deferredConsole     bool
+		deferredConsoleNote string
+		deferredConsoleCert bool
+	)
 	if willHaveConsole {
 		note := strings.TrimSpace(req.ConsoleNote)
 		if note == "" {
 			note = defaultConsoleNote()
 		}
-		label, fqdn, err := d.claimPrivateName(opCtx, rt.MeshHTTPClient(), normZone, true, true, note)
+		label, fqdn, err := d.claimPrivateNameImmediate(opCtx, rt.MeshHTTPClient(), normZone, true, true, note)
 		if err != nil {
-			return nil, fmt.Errorf("hostd: claim console name on %s: %w", normZone, err)
+			if penCfg.PenLocked && penapi.IsPendingPenLockError(err) {
+				deferredConsole = true
+				deferredConsoleNote = note
+				penCfg.PendingConsole = true
+				penCfg.PendingConsoleNote = note
+				d.logger.Info("hostd: deferring console name claim until Pen Lock approval completes", "zone", normZone)
+			} else {
+				return nil, fmt.Errorf("hostd: claim console name on %s: %w", normZone, err)
+			}
+		} else {
+			claimedConsoleName = label
+			penCfg.ConsoleFQDN = fqdn
+			penCfg.ConsoleEnabled = true
 		}
-		claimedConsoleName = label
-		penCfg.ConsoleFQDN = fqdn
-		penCfg.ConsoleEnabled = true
 	}
 
 	d.mu.RLock()
@@ -1020,7 +1105,7 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 		PenLocked:      penCfg.PenLocked,
 		OwnerMemberUID: penCfg.OwnerMemberUID,
 		ConsoleFQDN:    penCfg.ConsoleFQDN,
-		NoConsole:      !willHaveConsole,
+		NoConsole:      !penCfg.ConsoleEnabled,
 	}); err != nil {
 		return nil, err
 	}
@@ -1049,7 +1134,12 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 			return nil, err
 		}
 		if err := certs.AddHost(opCtx, penCfg.ConsoleFQDN); err != nil {
-			return nil, err
+			if penCfg.PenLocked && penapi.IsPendingPenLockError(err) {
+				deferredConsoleCert = true
+				d.logger.Info("hostd: deferring console TLS certificate until Pen Lock approval completes", "zone", normZone, "fqdn", penCfg.ConsoleFQDN)
+			} else {
+				return nil, err
+			}
 		}
 	}
 
@@ -1088,6 +1178,11 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 	d.mu.Unlock()
 
 	d.startRemovalWatcher(runner)
+	if deferredConsole {
+		d.startDeferredConsoleWorker(runner, normZone, deferredConsoleNote)
+	} else if deferredConsoleCert {
+		d.startDeferredConsoleCertWorker(runner, normZone, penCfg.ConsoleFQDN)
+	}
 	return d.buildPenSummary(nextState.Pens[normZone], runner), nil
 }
 
@@ -1267,15 +1362,46 @@ func (d *Daemon) SetPrimaryPenLocal(ctx context.Context, zone string) (*PenSumma
 	opCtx, cancel := d.operationContext(ctx)
 	defer cancel()
 
+	// HGA-003: Never derive OwnerMemberUID from unverified control GET /api/me.
+	// If an existing pre-HGA-003 shares-only pen.json lacks OwnerMemberUID,
+	// derive it strictly from a locally verified Pen Lock KindServer
+	// DeviceAttestation for NodePublicKey (failing closed on ambiguity or absence).
+	_ = targetRunner.runtime.SyncPenLock(opCtx)
+	selfPub, selfErr := targetRunner.runtime.NodePublicKey()
+	hasSelf := selfErr == nil && selfPub != ([penlock.PubKeySize]byte{})
 	if ownerUID == "" {
-		resolvedUID, uidErr := d.fetchOwnerMemberUIDFromMe(opCtx, targetRunner.runtime.MeshHTTPClient(), normZone)
-		if uidErr != nil {
-			return nil, fmt.Errorf("%w: %s (%v)", ErrOwnerMemberUIDRequired, normZone, uidErr)
+		if !hasSelf {
+			return nil, fmt.Errorf("%w: %s (self node key unavailable for Pen Lock attestation check)", ErrOwnerMemberUIDRequired, normZone)
 		}
-		ownerUID = resolvedUID
-	}
-	if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
-		return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
+		selfDev, verr := verifier.VerifyDevice(selfPub, d.now().Unix())
+		if verr != nil {
+			return nil, fmt.Errorf("%w: %s (locally verified KindServer attestation required: %v)", ErrOwnerMemberUIDRequired, normZone, verr)
+		}
+		if selfDev.Attestation.Kind != penlock.KindServer || penlock.ValidateUUIDv7(selfDev.Attestation.MemberID) != nil {
+			return nil, fmt.Errorf("%w: %s (locally verified self attestation is not a valid KindServer binding)", ErrOwnerMemberUIDRequired, normZone)
+		}
+		ownerUID = selfDev.Attestation.MemberID
+	} else {
+		if err := penlock.ValidateUUIDv7(ownerUID); err != nil {
+			return nil, fmt.Errorf("hostd: invalid OwnerMemberUID: %w", err)
+		}
+		if hasSelf {
+			type memberBoundVerifier interface {
+				VerifyDeviceForMember(nodePub [penlock.PubKeySize]byte, expectedMemberUID string, nowUnix int64) (verify.VerifiedDevice, error)
+			}
+			var (
+				selfDev verify.VerifiedDevice
+				verr    error
+			)
+			if mv, ok := verifier.(memberBoundVerifier); ok {
+				selfDev, verr = mv.VerifyDeviceForMember(selfPub, ownerUID, d.now().Unix())
+			} else {
+				selfDev, verr = verifier.VerifyDevice(selfPub, d.now().Unix())
+			}
+			if verr == nil && selfDev.Attestation.Kind == penlock.KindServer && selfDev.Attestation.MemberID != ownerUID {
+				return nil, fmt.Errorf("hostd: locally verified KindServer attestation member_uid conflicts with pinned OwnerMemberUID")
+			}
+		}
 	}
 
 	prevTargetCfg := clonePenConfig(targetCfg)
@@ -1623,7 +1749,11 @@ func (d *Daemon) EnsureShare(ctx context.Context, zone string, spec ShareSpec) (
 		return nil, err
 	}
 
-	h, cleanup, err := d.buildShareHandler(normZone, desired, runner.runtime)
+	var shareSessions *share.SessionTracker
+	if runner != nil && runner.router != nil {
+		shareSessions = runner.router.Sessions()
+	}
+	h, cleanup, err := d.buildShareHandler(normZone, desired, runner.runtime, shareSessions)
 	if err != nil {
 		return nil, err
 	}
@@ -1830,7 +1960,11 @@ func (d *Daemon) addShareLocked(ctx context.Context, zone string, spec ShareSpec
 		return nil, err
 	}
 
-	h, cleanup, err := d.buildShareHandler(normZone, spec, runner.runtime)
+	var shareSessions *share.SessionTracker
+	if runner != nil && runner.router != nil {
+		shareSessions = runner.router.Sessions()
+	}
+	h, cleanup, err := d.buildShareHandler(normZone, spec, runner.runtime, shareSessions)
 	if err != nil {
 		return nil, err
 	}
@@ -2057,6 +2191,8 @@ func (d *Daemon) Close() error {
 		runners = append(runners, r)
 		delete(d.runners, z)
 	}
+	consoleCloser := d.consoleFactoryCloser
+	d.consoleFactoryCloser = nil
 	d.mu.Unlock()
 
 	if ipc != nil {
@@ -2070,6 +2206,11 @@ func (d *Daemon) Close() error {
 			errs = append(errs, err)
 		}
 	}
+	if consoleCloser != nil {
+		if err := consoleCloser(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if ipc != nil {
 		ipc.releaseLock()
 	}
@@ -2080,6 +2221,13 @@ func (d *Daemon) buildPenSummary(ps *PenState, runner *penRunner) *PenSummary {
 	if ps == nil {
 		return nil
 	}
+	d.mu.RLock()
+	pendingConsole := false
+	if cfg := d.configs[ps.Zone]; cfg != nil {
+		pendingConsole = cfg.PendingConsole
+	}
+	d.mu.RUnlock()
+
 	shares := make([]ShareSpec, 0, len(ps.Shares))
 	for _, sh := range ps.Shares {
 		shares = append(shares, sh)
@@ -2094,6 +2242,7 @@ func (d *Daemon) buildPenSummary(ps *PenState, runner *penRunner) *PenSummary {
 		OwnerMemberUID: ps.OwnerMemberUID,
 		ConsoleFQDN:    ps.ConsoleFQDN,
 		ConsoleEnabled: ps.ConsoleEnabled,
+		PendingConsole: pendingConsole,
 		Shares:         shares,
 	}
 
@@ -2160,7 +2309,7 @@ func (d *Daemon) checkPendingSiteApproval(zone, fqdn string, rt PenRuntime) *Pen
 	return pending
 }
 
-func (d *Daemon) buildShareHandler(zone string, spec ShareSpec, rt PenRuntime) (http.Handler, func(), error) {
+func (d *Daemon) buildShareHandler(zone string, spec ShareSpec, rt PenRuntime, sessions *share.SessionTracker) (http.Handler, func(), error) {
 	name := strings.TrimSpace(spec.Name)
 	if name == "" {
 		name = strings.TrimSuffix(spec.FQDN, "."+zone)
@@ -2219,6 +2368,7 @@ func (d *Daemon) buildShareHandler(zone string, spec ShareSpec, rt PenRuntime) (
 		Lookup:    lookup,
 		Now:       d.now,
 		Transport: tr,
+		Sessions:  sessions,
 	})
 }
 
@@ -2229,6 +2379,29 @@ func (d *Daemon) claimPrivateName(
 	unlisted bool,
 	penOnly bool,
 	note string,
+) (label string, fqdn string, err error) {
+	return d.claimPrivateNameWithRetry(ctx, hc, zone, unlisted, penOnly, note, true)
+}
+
+func (d *Daemon) claimPrivateNameImmediate(
+	ctx context.Context,
+	hc *http.Client,
+	zone string,
+	unlisted bool,
+	penOnly bool,
+	note string,
+) (label string, fqdn string, err error) {
+	return d.claimPrivateNameWithRetry(ctx, hc, zone, unlisted, penOnly, note, false)
+}
+
+func (d *Daemon) claimPrivateNameWithRetry(
+	ctx context.Context,
+	hc *http.Client,
+	zone string,
+	unlisted bool,
+	penOnly bool,
+	note string,
+	retryPendingPenLock bool,
 ) (label string, fqdn string, err error) {
 	if hc == nil {
 		return "", "", errors.New("mesh HTTP client unavailable")
@@ -2252,7 +2425,7 @@ func (d *Daemon) claimPrivateName(
 		resp.Name = ""
 		return penapi.HomeAPICtx(ctx, hc, zone, http.MethodPost, "/names", payload, &resp)
 	}
-	if err := d.runNameClaim(ctx, call); err != nil {
+	if err := d.runNameClaimWithOptions(ctx, call, retryPendingPenLock); err != nil {
 		return "", "", err
 	}
 	lbl := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(resp.Name)), "."+zone)
@@ -2312,17 +2485,319 @@ func (d *Daemon) fetchOwnerMemberUIDFromMe(ctx context.Context, hc *http.Client,
 }
 
 func (d *Daemon) runNameClaim(ctx context.Context, fn func() (int, error)) error {
+	return d.runNameClaimWithOptions(ctx, fn, true)
+}
+
+func (d *Daemon) runNameClaimWithOptions(ctx context.Context, fn func() (int, error), retryPendingPenLock bool) error {
 	if d.usingDefaultRT {
 		return share.UntilOK(ctx, hostdNameClaimRetryWindow, func() (bool, error) {
 			code, err := fn()
 			if err == nil {
 				return false, nil
 			}
-			return code == 0 || penapi.IsNotEnrolledError(err), err
+			retryable := code == 0 || penapi.IsNotEnrolledError(err) || (retryPendingPenLock && penapi.IsPendingPenLockError(err))
+			return retryable, err
 		})
 	}
 	_, err := fn()
 	return err
+}
+
+func (d *Daemon) deferredRetryBounds() (time.Duration, time.Duration) {
+	initial := d.deferredConsoleRetryInitial
+	if initial <= 0 {
+		initial = hostdDeferredConsoleRetryInitial
+	}
+	maxWait := d.deferredConsoleRetryMax
+	if maxWait <= 0 {
+		maxWait = hostdDeferredConsoleRetryMax
+	}
+	if maxWait < initial {
+		maxWait = initial
+	}
+	return initial, maxWait
+}
+
+func sleepDeferredContext(ctx context.Context, wait time.Duration) bool {
+	if wait <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (d *Daemon) tryLockOpContext(ctx context.Context) bool {
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		if d.opMu.TryLock() {
+			if ctx.Err() != nil {
+				d.opMu.Unlock()
+				return false
+			}
+			return true
+		}
+		if !sleepDeferredContext(ctx, 5*time.Millisecond) {
+			return false
+		}
+	}
+}
+
+func (d *Daemon) startDeferredConsoleWorker(runner *penRunner, zone, note string) {
+	if d == nil || runner == nil || runner.runtime == nil {
+		return
+	}
+	deferDone := make(chan struct{})
+	runner.deferDone = deferDone
+	go func() {
+		defer close(deferDone)
+		initial, maxWait := d.deferredRetryBounds()
+		wait := initial
+		for {
+			if !sleepDeferredContext(runner.ctx, wait) {
+				return
+			}
+			d.mu.RLock()
+			active := !d.closed && d.runners[zone] == runner
+			hasPrimary := d.state.PrimaryPen != ""
+			cfg := d.configs[zone]
+			stillPending := active && !hasPrimary && cfg != nil && cfg.PendingConsole && !cfg.ConsoleEnabled
+			d.mu.RUnlock()
+			if !stillPending {
+				return
+			}
+
+			if strings.TrimSpace(note) == "" {
+				note = defaultConsoleNote()
+			}
+			label, fqdn, err := d.claimPrivateNameImmediate(runner.ctx, runner.runtime.MeshHTTPClient(), zone, true, true, note)
+			if err != nil {
+				if runner.ctx.Err() != nil {
+					return
+				}
+				if penapi.IsPendingPenLockError(err) {
+					d.logger.Debug("hostd: console name claim still awaiting Pen Lock approval", "zone", zone, "retry_in", wait)
+				} else {
+					d.logger.Warn("hostd: deferred console name claim retry", "zone", zone, "retry_in", wait, "err", err)
+				}
+				wait *= 2
+				if wait > maxWait {
+					wait = maxWait
+				}
+				continue
+			}
+
+			activated, err := d.activateDeferredConsole(runner, zone, label, fqdn)
+			if err != nil {
+				if runner.ctx.Err() != nil {
+					return
+				}
+				d.logger.Warn("hostd: deferred console activation failed; will retry", "zone", zone, "fqdn", fqdn, "err", err)
+				wait *= 2
+				if wait > maxWait {
+					wait = maxWait
+				}
+				continue
+			}
+			if !activated {
+				return
+			}
+			d.retryDeferredConsoleCertLoop(runner, zone, fqdn, false)
+			return
+		}
+	}()
+}
+
+func (d *Daemon) activateDeferredConsole(runner *penRunner, zone, label, fqdn string) (bool, error) {
+	rollbackName := func() {
+		if runner.runtime == nil || runner.runtime.MeshHTTPClient() == nil || label == "" {
+			return
+		}
+		rctx, rcancel := context.WithTimeout(context.Background(), hostdRollbackAPITimeout)
+		_, _ = penapi.HomeAPICtx(rctx, runner.runtime.MeshHTTPClient(), zone, http.MethodDelete, "/names/"+url.PathEscape(label), nil, nil)
+		rcancel()
+	}
+
+	if runner.runtime != nil {
+		syncCtx, syncCancel := context.WithTimeout(runner.ctx, 10*time.Second)
+		_ = runner.runtime.SyncPenLock(syncCtx)
+		syncCancel()
+	}
+
+	if !d.tryLockOpContext(runner.ctx) {
+		rollbackName()
+		return false, nil
+	}
+	defer d.opMu.Unlock()
+
+	d.mu.RLock()
+	if d.closed || d.runners[zone] != runner || d.state.PrimaryPen != "" {
+		d.mu.RUnlock()
+		rollbackName()
+		return false, nil
+	}
+	curCfg := d.configs[zone]
+	if curCfg == nil || !curCfg.PendingConsole || curCfg.ConsoleEnabled {
+		d.mu.RUnlock()
+		rollbackName()
+		return false, nil
+	}
+	penCfg := clonePenConfig(curCfg)
+	nextState := d.state.Clone()
+	curHandler := d.consoleHandler
+	factory := d.consoleHandlerFactory
+	d.mu.RUnlock()
+
+	if err := nextState.SetPrimaryPenLocal(zone, fqdn, penCfg.OwnerMemberUID); err != nil {
+		rollbackName()
+		return false, err
+	}
+	if err := nextState.CheckInvariants(); err != nil {
+		rollbackName()
+		return false, err
+	}
+
+	var createdCloser func() error
+	consoleInner := curHandler
+	if consoleInner == nil && factory != nil {
+		fh, closer, err := factory(fqdn)
+		if err != nil {
+			rollbackName()
+			return false, err
+		}
+		consoleInner = fh
+		createdCloser = closer
+	}
+
+	wrappedConsole, err := d.wrapConsoleForRouter(runner.router, d.resolveConsoleInner(consoleInner), fqdn, penCfg.OwnerMemberUID, runner.runtime)
+	if err != nil {
+		if createdCloser != nil {
+			_ = createdCloser()
+		}
+		rollbackName()
+		return false, err
+	}
+	if err := runner.router.SetAuthenticatedConsoleRoute(fqdn, wrappedConsole); err != nil {
+		if createdCloser != nil {
+			_ = createdCloser()
+		}
+		rollbackName()
+		return false, err
+	}
+
+	penCfg.ConsoleFQDN = fqdn
+	penCfg.ConsoleEnabled = true
+	penCfg.PendingConsole = false
+	penCfg.PendingConsoleNote = ""
+
+	if err := SavePenConfig(d.hostsBase, penCfg); err != nil {
+		runner.router.ClearConsoleRoute()
+		if createdCloser != nil {
+			_ = createdCloser()
+		}
+		rollbackName()
+		return false, err
+	}
+	if err := SaveHostConfig(d.hostsBase, &HostConfig{
+		Version:    HostConfigVersion,
+		PrimaryPen: nextState.PrimaryPen,
+	}); err != nil {
+		_ = SavePenConfig(d.hostsBase, curCfg)
+		runner.router.ClearConsoleRoute()
+		if createdCloser != nil {
+			_ = createdCloser()
+		}
+		rollbackName()
+		return false, err
+	}
+
+	var oldCloser func() error
+	d.mu.Lock()
+	if d.closed || d.runners[zone] != runner {
+		d.mu.Unlock()
+		runner.router.ClearConsoleRoute()
+		if createdCloser != nil {
+			_ = createdCloser()
+		}
+		return false, nil
+	}
+	d.state = nextState
+	d.configs[zone] = clonePenConfig(penCfg)
+	if createdCloser != nil {
+		if d.consoleHandler == nil {
+			d.consoleHandler = consoleInner
+			oldCloser = d.consoleFactoryCloser
+			d.consoleFactoryCloser = createdCloser
+		} else {
+			oldCloser = createdCloser
+		}
+	}
+	d.mu.Unlock()
+
+	if oldCloser != nil {
+		_ = oldCloser()
+	}
+	d.logger.Info("hostd: deferred remote console activated after Pen Lock approval", "zone", zone, "fqdn", fqdn)
+	return true, nil
+}
+
+func (d *Daemon) startDeferredConsoleCertWorker(runner *penRunner, zone, fqdn string) {
+	if d == nil || runner == nil || runner.certs == nil || fqdn == "" {
+		return
+	}
+	deferDone := make(chan struct{})
+	runner.deferDone = deferDone
+	go func() {
+		defer close(deferDone)
+		d.retryDeferredConsoleCertLoop(runner, zone, fqdn, true)
+	}()
+}
+
+func (d *Daemon) retryDeferredConsoleCertLoop(runner *penRunner, zone, fqdn string, sleepFirst bool) {
+	initial, maxWait := d.deferredRetryBounds()
+	wait := initial
+	for {
+		if sleepFirst {
+			if !sleepDeferredContext(runner.ctx, wait) {
+				return
+			}
+		}
+		sleepFirst = true
+
+		d.mu.RLock()
+		active := !d.closed && d.runners[zone] == runner
+		cfg := d.configs[zone]
+		stillTarget := active && cfg != nil && cfg.ConsoleEnabled && strings.EqualFold(cfg.ConsoleFQDN, fqdn)
+		d.mu.RUnlock()
+		if !stillTarget {
+			return
+		}
+
+		err := runner.certs.AddHost(runner.ctx, fqdn)
+		if err == nil {
+			d.logger.Info("hostd: deferred console TLS certificate ready", "zone", zone, "fqdn", fqdn)
+			return
+		}
+		if runner.ctx.Err() != nil {
+			return
+		}
+		if penapi.IsPendingPenLockError(err) {
+			d.logger.Debug("hostd: console TLS certificate still awaiting Pen Lock approval", "zone", zone, "fqdn", fqdn, "retry_in", wait)
+		} else {
+			d.logger.Warn("hostd: deferred console TLS certificate retry", "zone", zone, "fqdn", fqdn, "retry_in", wait, "err", err)
+		}
+		wait *= 2
+		if wait > maxWait {
+			wait = maxWait
+		}
+	}
 }
 
 func validateShareTargetSpec(spec *ShareSpec) error {
@@ -2495,26 +2970,20 @@ func (a *penLockManagerAdapter) VerifyDevice(nodePub [penlock.PubKeySize]byte, n
 	if a == nil || a.mgr == nil {
 		return verify.VerifiedDevice{}, verify.ErrAuthorityNotReady
 	}
-	pin, snap, rev, err := a.mgr.Snapshots()
-	if err != nil {
-		return verify.VerifiedDevice{}, err
+	if nowUnix <= 0 {
+		nowUnix = time.Now().Unix()
 	}
-	nodeHex := hex.EncodeToString(nodePub[:])
-	b64, ok := pin.DeviceAttestations["direct:"+nodeHex]
-	if !ok {
-		b64, ok = pin.DeviceAttestations["member:"+nodeHex]
-	}
-	if !ok {
-		return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
-	}
-	raw, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil {
-		return verify.VerifiedDevice{}, fmt.Errorf("hostd: decode cached device attestation: %w", err)
+	return a.mgr.VerifyDevice(nodePub, nowUnix)
+}
+
+func (a *penLockManagerAdapter) VerifyDeviceForMember(nodePub [penlock.PubKeySize]byte, expectedMemberUID string, nowUnix int64) (verify.VerifiedDevice, error) {
+	if a == nil || a.mgr == nil {
+		return verify.VerifiedDevice{}, verify.ErrAuthorityNotReady
 	}
 	if nowUnix <= 0 {
 		nowUnix = time.Now().Unix()
 	}
-	return verify.VerifyDeviceAttestation(snap, rev, raw, nodePub, nowUnix, pin.OwnerWatermarkUnix)
+	return a.mgr.VerifyDeviceForMember(nodePub, expectedMemberUID, nowUnix)
 }
 
 func (a *penLockManagerAdapter) CoreNodePubKey() [penlock.PubKeySize]byte {
@@ -2559,14 +3028,60 @@ type tsnetPenRuntime struct {
 	logger  *slog.Logger
 	nodePub [penlock.PubKeySize]byte
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	mu        sync.Mutex
-	revLogSrv *http.Server
-	revLogLn  net.Listener
-	closeOnce sync.Once
-	closeErr  error
+	ctx                context.Context
+	cancel             context.CancelFunc
+	wg                 sync.WaitGroup
+	mu                 sync.Mutex
+	revLogSrv          *http.Server
+	revLogLn           net.Listener
+	onPenLockChange    func()
+	onLockPinViolation func()
+	closeOnce          sync.Once
+	closeErr           error
+}
+
+func (r *tsnetPenRuntime) SetSessionInvalidationHooks(onPenLockChange func(), onLockPinViolation func()) {
+	r.mu.Lock()
+	r.onPenLockChange = onPenLockChange
+	r.onLockPinViolation = onLockPinViolation
+	r.mu.Unlock()
+}
+
+func (r *tsnetPenRuntime) notifyPenLockChange() {
+	r.mu.Lock()
+	fn := r.onPenLockChange
+	r.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (r *tsnetPenRuntime) notifyLockPinViolation() {
+	r.mu.Lock()
+	fn := r.onLockPinViolation
+	r.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(p)
 }
 
 func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (PenRuntime, error) {
@@ -2590,7 +3105,10 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 		Hostname:    hostname,
 		ControlCA:   params.Config.ControlCA,
 	}
-	ac.TrustControlCA()
+	controlCAPool, err := mesh.ParseControlCAPool(params.Config.ControlCA)
+	if err != nil {
+		return nil, fmt.Errorf("invalid control_ca for pen %s: %w", params.Config.Zone, err)
+	}
 
 	// penlockrt.Manager reads/writes only penlock.json (public pins & verified
 	// attestations/revlogs); zero Pen Lock / TKA signing keys are ever stored on
@@ -2601,7 +3119,10 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 		return nil, fmt.Errorf("invalid pen lock state: %w", err)
 	}
 
-	node, connMon := mesh.NewNodeWithMonitor(params.PenDir, ac, authKey, logger)
+	node, connMon, err := mesh.NewNodeWithControlCAAndMonitor(params.PenDir, ac, authKey, controlCAPool, logger)
+	if err != nil {
+		return nil, fmt.Errorf("initialize pen %s node: %w", params.Config.Zone, err)
+	}
 	upCtx, upCancel := context.WithTimeout(ctx, hostdMeshUpTimeout)
 	st, err := mesh.UpNode(upCtx, node, authKey != "")
 	upCancel()
@@ -2691,14 +3212,18 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 			_ = rt.Close()
 			return nil, fmt.Errorf("pen lock local client: %w", lerr)
 		}
-		if err := mgr.CheckLockPin(ctx, lc, func() { _ = node.Close() }); err != nil {
+		onPinFail := func() {
+			rt.notifyLockPinViolation()
+			_ = node.Close()
+		}
+		if err := mgr.CheckLockPin(ctx, lc, onPinFail); err != nil {
 			_ = rt.Close()
 			return nil, fmt.Errorf("pen lock verification failed: %w", err)
 		}
 		rt.wg.Add(1)
 		go func() {
 			defer rt.wg.Done()
-			_ = mgr.RunLockPinGuard(rtCtx, lc, penlockrt.DefaultLockPinGuardInterval, func() { _ = node.Close() })
+			_ = mgr.RunLockPinGuard(rtCtx, lc, penlockrt.DefaultLockPinGuardInterval, onPinFail)
 		}()
 		rt.wg.Add(1)
 		go func() {
@@ -2713,6 +3238,8 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 					sctx, scancel := context.WithTimeout(rtCtx, 20*time.Second)
 					if _, serr := mgr.SyncFromControl(sctx, hc, params.Config.Zone); serr != nil {
 						logger.Warn("hostd: periodic pen lock sync failed", "zone", params.Config.Zone, "err", serr)
+					} else {
+						rt.notifyPenLockChange()
 					}
 					scancel()
 				}
@@ -2905,10 +3432,11 @@ func (r *tsnetPenRuntime) StartWGInternalServer(ctx context.Context, hostProofHa
 	if err != nil {
 		return err
 	}
-	ln, err := r.node.Listen("tcp", fmt.Sprintf(":%d", penlockrt.RevLogWGPort))
+	rawLn, err := r.node.Listen("tcp", fmt.Sprintf(":%d", penlockrt.RevLogWGPort))
 	if err != nil {
 		return err
 	}
+	ln := NewPeerAndGlobalConnLimitListener(rawLn, wgInternalMaxConnsPerPeerIP, wgInternalMaxTotalConns)
 
 	mux := http.NewServeMux()
 	if hostProofHandler != nil {
@@ -2945,11 +3473,20 @@ func (r *tsnetPenRuntime) StartWGInternalServer(ctx context.Context, hostProofHa
 			}
 			return pub, false, nil
 		}
-		mux.Handle(penlockrt.RevLogPath, penlockrt.NewRevLogHandler(r.mgr, resolveRevPeer))
+		revLogHandler := penlockrt.NewRevLogHandler(r.mgr, resolveRevPeer)
+		mux.Handle(penlockrt.RevLogPath, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			cw := &statusCaptureWriter{ResponseWriter: w}
+			revLogHandler.ServeHTTP(cw, req)
+			if req.Method == http.MethodPost && cw.status == http.StatusOK {
+				r.notifyPenLockChange()
+			}
+		}))
 	}
 
 	srv := &http.Server{
 		Handler:           mux,
+		ReadTimeout:       wgInternalReadTimeout,
+		WriteTimeout:      wgInternalWriteTimeout,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    16 << 10,
@@ -2980,6 +3517,9 @@ func (r *tsnetPenRuntime) SyncPenLock(ctx context.Context) error {
 		return nil
 	}
 	_, err := r.mgr.SyncFromControl(ctx, r.hc, r.zone)
+	if err == nil {
+		r.notifyPenLockChange()
+	}
 	return err
 }
 

@@ -5,37 +5,101 @@ package fsutil
 import (
 	"errors"
 	"fmt"
-	"os"
 	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func currentUserAndSystemSIDs() (*windows.SID, *windows.SID, error) {
-	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+func currentOwnerAndSystemSIDs() (*windows.SID, *windows.SID, *windows.SID, error) {
+	tok := windows.GetCurrentProcessToken()
+	tu, err := tok.GetTokenUser()
 	if err != nil {
-		return nil, nil, fmt.Errorf("fsutil: query current user SID: %w", err)
+		return nil, nil, nil, fmt.Errorf("fsutil: query current user SID: %w", err)
 	}
 	if tu == nil || tu.User.Sid == nil {
-		return nil, nil, errors.New("fsutil: current user SID is nil")
+		return nil, nil, nil, errors.New("fsutil: current user SID is nil")
 	}
+
+	var needed uint32
+	err = windows.GetTokenInformation(tok, windows.TokenOwner, nil, 0, &needed)
+	if err != nil && !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
+		return nil, nil, nil, fmt.Errorf("fsutil: query current token owner size: %w", err)
+	}
+	if needed < uint32(unsafe.Sizeof(uintptr(0))) {
+		return nil, nil, nil, errors.New("fsutil: current token owner buffer too small")
+	}
+	ownerBuf := make([]byte, needed)
+	if err := windows.GetTokenInformation(tok, windows.TokenOwner, &ownerBuf[0], needed, &needed); err != nil {
+		return nil, nil, nil, fmt.Errorf("fsutil: query current token owner SID: %w", err)
+	}
+	type tokenOwner struct {
+		Owner *windows.SID
+	}
+	to := (*tokenOwner)(unsafe.Pointer(&ownerBuf[0]))
+	if to == nil || to.Owner == nil {
+		return nil, nil, nil, errors.New("fsutil: current token owner SID is nil")
+	}
+	tokenOwnerSID, err := to.Owner.Copy()
+	runtime.KeepAlive(ownerBuf)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("fsutil: copy current token owner SID: %w", err)
+	}
+
 	sysSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
-		return nil, nil, fmt.Errorf("fsutil: create LocalSystem SID: %w", err)
+		return nil, nil, nil, fmt.Errorf("fsutil: create LocalSystem SID: %w", err)
 	}
-	return tu.User.Sid, sysSID, nil
+	return tu.User.Sid, tokenOwnerSID, sysSID, nil
+}
+
+func openNoReparseHandle(path string, access uint32) (windows.Handle, bool, error) {
+	pathPtr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, false, fmt.Errorf("fsutil: invalid path %s: %w", path, err)
+	}
+	h, err := windows.CreateFile(
+		pathPtr,
+		access|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return 0, false, err
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		_ = windows.CloseHandle(h)
+		return 0, false, fmt.Errorf("fsutil: inspect handle for %s: %w", path, err)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(h)
+		return 0, false, fmt.Errorf("fsutil: refusing symlink or reparse point %s", path)
+	}
+	isDir := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
+	return h, isDir, nil
 }
 
 // RestrictOwnerOnly sets a protected Windows DACL on path granting GENERIC_ALL
 // strictly to the current user's SID and LocalSystem, stripping all inherited
 // and non-owner principals (Users, Everyone, Authenticated Users, etc.).
+// Opens path with FILE_FLAG_OPEN_REPARSE_POINT and applies SetSecurityInfo by
+// handle to prevent symlink/reparse TOCTOU attacks.
 func RestrictOwnerOnly(path string) error {
-	fi, err := os.Stat(path)
+	// SetSecurityInfo with PROTECTED_DACL_SECURITY_INFORMATION on directories
+	// queries the current security descriptor and enumerates child entries to
+	// propagate inheritance, requiring READ_CONTROL, FILE_LIST_DIRECTORY, and
+	// SYNCHRONIZE in addition to WRITE_DAC.
+	h, isDir, err := openNoReparseHandle(path, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_LIST_DIRECTORY|windows.SYNCHRONIZE)
 	if err != nil {
 		return err
 	}
-	userSID, sysSID, err := currentUserAndSystemSIDs()
+	defer windows.CloseHandle(h)
+
+	userSID, _, sysSID, err := currentOwnerAndSystemSIDs()
 	if err != nil {
 		return err
 	}
@@ -46,7 +110,7 @@ func RestrictOwnerOnly(path string) error {
 	defer pinner.Unpin()
 
 	inheritance := uint32(windows.NO_INHERITANCE)
-	if fi.IsDir() {
+	if isDir {
 		inheritance = windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT
 	}
 
@@ -80,7 +144,7 @@ func RestrictOwnerOnly(path string) error {
 		return fmt.Errorf("fsutil: build owner-only DACL for %s: %w", path, err)
 	}
 	secInfo := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
-	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, secInfo, nil, nil, dacl, nil); err != nil {
+	if err := windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, secInfo, nil, nil, dacl, nil); err != nil {
 		return fmt.Errorf("fsutil: apply owner-only DACL to %s: %w", path, err)
 	}
 	return nil
@@ -102,16 +166,33 @@ func VerifyOwnerOnlyPrincipals(path string) error {
 }
 
 func verifyOwnerOnlyACL(path string, requireProtected bool) error {
-	userSID, sysSID, err := currentUserAndSystemSIDs()
+	userSID, tokenOwnerSID, sysSID, err := currentOwnerAndSystemSIDs()
 	if err != nil {
 		return err
 	}
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	h, _, err := openNoReparseHandle(path, windows.READ_CONTROL)
 	if err != nil {
-		return fmt.Errorf("fsutil: read DACL for %s: %w", path, err)
+		return fmt.Errorf("fsutil: open %s for ACL verification: %w", path, err)
+	}
+	defer windows.CloseHandle(h)
+
+	sd, err := windows.GetSecurityInfo(
+		h,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
+	if err != nil {
+		return fmt.Errorf("fsutil: read security descriptor for %s: %w", path, err)
 	}
 	if sd == nil {
 		return fmt.Errorf("fsutil: %s has no security descriptor", path)
+	}
+	ownerSID, _, err := sd.Owner()
+	if err != nil || ownerSID == nil {
+		return fmt.Errorf("fsutil: read owner SID for %s: %w", path, err)
+	}
+	if !ownerSID.Equals(userSID) && !ownerSID.Equals(tokenOwnerSID) && !ownerSID.Equals(sysSID) {
+		return fmt.Errorf("fsutil: %s is owned by unauthorized principal %s", path, ownerSID.String())
 	}
 	ctrl, _, err := sd.Control()
 	if err != nil {

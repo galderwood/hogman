@@ -945,9 +945,10 @@ func (r *lockRunner) runInvite(ctx context.Context, pen, rawHandle, rawRole stri
 	}
 	r.ui.Say("\n%s\n", res.Token)
 	r.ui.Say("⚠ Treat this code like a password — anyone with it can join as %s until it expires or is revoked.", res.Handle)
-	r.ui.Say("Send this code privately. Do NOT open it in a browser — run:")
-	r.ui.Say("  %s join %s", cliBinaryName(), res.Token)
-	r.ui.Say("Or run '%s join' with no arguments and paste it at the hidden prompt.", cliBinaryName())
+	// HGA-019: Seed-bearing Pen Lock invites must NEVER be printed as
+	// `hogman join <token>` (which leaks member_seed into argv/shell history).
+	r.ui.Say("Send this code privately. Do NOT open it in a browser or pass it as a command argument.")
+	r.ui.Say("Have %s run '%s join' with no arguments and paste this code at the hidden prompt (or use '--link-stdin').", res.Handle, cliBinaryName())
 	return nil
 }
 
@@ -967,14 +968,15 @@ func (r *lockRunner) runConnectCode(ctx context.Context, pen string, asJSON bool
 		return errorf("refusing connect-code output: locked-pen machine setup codes must never be URLs")
 	}
 	kind, tok, classErr := penlock.ClassifyJoinInput(res.Token)
+	hasOwnerPin := tok != nil && tok.HasOwnerMemberUID()
 	if tok != nil {
 		tok.Zeroize()
 	}
-	if kind != penlock.JoinInputPenLockGroup {
+	if kind != penlock.JoinInputPenLockGroup || !hasOwnerPin {
 		if classErr != nil {
 			return errorf("refusing connect-code output: invalid genesis-pinned server token (%v)", classErr)
 		}
-		return errorf("refusing connect-code output: expected a seed-less genesis-pinned server token")
+		return errorf("refusing connect-code output: expected a seed-less owner-pinned Pen Lock server token")
 	}
 
 	if asJSON {

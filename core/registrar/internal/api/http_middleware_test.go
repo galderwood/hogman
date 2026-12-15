@@ -54,6 +54,13 @@ func TestEnforceRoutePolicyMatrix(t *testing.T) {
 		{"admin route member denied", routePolicy{Role: roleAdmin}, memberPersonal, false, false},
 		{"admin route server denied", routePolicy{Role: roleAdmin}, ownerServer, false, false},
 
+		{"owner route owner allowed", routePolicy{Role: roleOwner}, ownerPersonal, false, true},
+		{"owner route admin denied", routePolicy{Role: roleOwner}, adminPersonal, false, false},
+		{"owner route member denied", routePolicy{Role: roleOwner}, memberPersonal, false, false},
+		{"owner route server denied", routePolicy{Role: roleOwner}, ownerServer, false, false},
+		{"owner route renew_only owner allowed", routePolicy{Role: roleOwner, AllowRenewOnly: true}, ownerPersonal, true, true},
+		{"owner route renew_only admin denied", routePolicy{Role: roleOwner, AllowRenewOnly: true}, adminPersonal, true, false},
+
 		{"server-only server allowed", routePolicy{Device: deviceServerOnly}, ownerServer, false, true},
 		{"server-only personal denied", routePolicy{Device: deviceServerOnly}, ownerPersonal, false, false},
 		{"server-only renew_only denied", routePolicy{Device: deviceServerOnly}, ownerServer, true, false},

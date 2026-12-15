@@ -836,13 +836,15 @@ func (f *OutboundSNIFilter) handleOutboundPacket(
 			// Silently drop exact TCP retransmissions of already-buffered ClientHello
 			// bytes (e.g. cellular/Wi-Fi RTO on segment 1 while awaiting segment 2),
 			// while rejecting any mismatched bytes, partial overlap, or forward gap.
-			offset := int32(seq - pf.baseSeq)
-			if offset >= 0 && int(offset) <= len(pf.helloBuf) &&
-				len(payload) <= len(pf.helloBuf)-int(offset) &&
-				bytes.Equal(pf.helloBuf[int(offset):int(offset)+len(payload)], payload) {
-				pf.lastSeen = now
-				f.mu.Unlock()
-				return filter.DropSilently
+			delta := seq - pf.baseSeq
+			if uint64(delta) <= uint64(len(pf.helloBuf)) {
+				offset := int(delta)
+				if len(payload) <= len(pf.helloBuf)-offset &&
+					bytes.Equal(pf.helloBuf[offset:offset+len(payload)], payload) {
+					pf.lastSeen = now
+					f.mu.Unlock()
+					return filter.DropSilently
+				}
 			}
 			return rejectPending()
 		}
@@ -1234,6 +1236,9 @@ func buildTCP4ResetAck(
 		rstSeq = origAck
 	}
 	rstAck := origSeq + payloadLen
+	if origFlags&packet.TCPSyn != 0 {
+		rstAck++
+	}
 	if origFlags&packet.TCPFin != 0 {
 		rstAck++
 	}

@@ -1,0 +1,410 @@
+package share
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"sync"
+	"sync/atomic"
+
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+)
+
+// TrackedSession represents one active HTTP, SSE/streaming, or hijacked
+// WebSocket session on a share or console route. Terminating the session
+// cancels its request context and closes all tracked client and upstream
+// network connections immediately.
+type TrackedSession struct {
+	tracker *SessionTracker
+	id      uint64
+	route   string
+
+	mu       sync.Mutex
+	nodePub  [penlock.PubKeySize]byte
+	memberID string
+	cancel   context.CancelFunc
+	closers  []func()
+	closed   bool
+}
+
+// AddCloser registers a connection close callback with this session. If the
+// session was already terminated, fn is invoked immediately.
+func (s *TrackedSession) AddCloser(fn func()) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		fn()
+		return
+	}
+	s.closers = append(s.closers, fn)
+	s.mu.Unlock()
+}
+
+// BindPeer associates a verified WireGuard peer public key and optional
+// member ID with an already-registered session. If the session has already
+// been terminated, BindPeer returns false.
+func (s *TrackedSession) BindPeer(nodePub [penlock.PubKeySize]byte, memberID string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	s.nodePub = nodePub
+	s.memberID = memberID
+	s.mu.Unlock()
+	if s.tracker != nil {
+		s.tracker.updatePeer(s, nodePub, memberID)
+	}
+	return true
+}
+
+// Terminate cancels this session's request context and closes all associated
+// client and upstream connections at most once.
+func (s *TrackedSession) Terminate() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	cancel := s.cancel
+	closers := s.closers
+	s.closers = nil
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	for _, fn := range closers {
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
+// SessionTracker tracks active share and console sessions (including hijacked
+// WebSockets and long-lived streams) keyed by route FQDN, peer node public
+// key, and member ID so StopShare, Pen Lock revocations, and lock-pin
+// violations terminate active sessions immediately.
+type SessionTracker struct {
+	nextID atomic.Uint64
+
+	mu       sync.Mutex
+	sessions map[uint64]*TrackedSession
+	byRoute  map[string]map[uint64]*TrackedSession
+	byPeer   map[[penlock.PubKeySize]byte]map[uint64]*TrackedSession
+	byMember map[string]map[uint64]*TrackedSession
+}
+
+// NewSessionTracker constructs a new empty SessionTracker.
+func NewSessionTracker() *SessionTracker {
+	return &SessionTracker{
+		sessions: make(map[uint64]*TrackedSession),
+		byRoute:  make(map[string]map[uint64]*TrackedSession),
+		byPeer:   make(map[[penlock.PubKeySize]byte]map[uint64]*TrackedSession),
+		byMember: make(map[string]map[uint64]*TrackedSession),
+	}
+}
+
+// Register adds a new active session to the tracker and returns its handle
+// along with an idempotent unregister callback to defer when ServeHTTP returns.
+func (t *SessionTracker) Register(route string, cancel context.CancelFunc, connClose func()) (*TrackedSession, func()) {
+	if t == nil {
+		return nil, func() {}
+	}
+	id := t.nextID.Add(1)
+	s := &TrackedSession{
+		tracker: t,
+		id:      id,
+		route:   route,
+		cancel:  cancel,
+	}
+	if connClose != nil {
+		s.closers = append(s.closers, connClose)
+	}
+
+	t.mu.Lock()
+	t.sessions[id] = s
+	if route != "" {
+		m := t.byRoute[route]
+		if m == nil {
+			m = make(map[uint64]*TrackedSession)
+			t.byRoute[route] = m
+		}
+		m[id] = s
+	}
+	t.mu.Unlock()
+
+	var once sync.Once
+	unregister := func() {
+		once.Do(func() {
+			t.remove(s)
+		})
+	}
+	return s, unregister
+}
+
+func (t *SessionTracker) updatePeer(s *TrackedSession, nodePub [penlock.PubKeySize]byte, memberID string) {
+	if t == nil || s == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, ok := t.sessions[s.id]; !ok {
+		return
+	}
+	if nodePub != ([penlock.PubKeySize]byte{}) {
+		m := t.byPeer[nodePub]
+		if m == nil {
+			m = make(map[uint64]*TrackedSession)
+			t.byPeer[nodePub] = m
+		}
+		m[s.id] = s
+	}
+	if memberID != "" {
+		m := t.byMember[memberID]
+		if m == nil {
+			m = make(map[uint64]*TrackedSession)
+			t.byMember[memberID] = m
+		}
+		m[s.id] = s
+	}
+}
+
+func (t *SessionTracker) remove(s *TrackedSession) {
+	if t == nil || s == nil {
+		return
+	}
+	s.mu.Lock()
+	nodePub := s.nodePub
+	memberID := s.memberID
+	s.mu.Unlock()
+
+	t.mu.Lock()
+	delete(t.sessions, s.id)
+	if s.route != "" {
+		if m := t.byRoute[s.route]; m != nil {
+			delete(m, s.id)
+			if len(m) == 0 {
+				delete(t.byRoute, s.route)
+			}
+		}
+	}
+	if nodePub != ([penlock.PubKeySize]byte{}) {
+		if m := t.byPeer[nodePub]; m != nil {
+			delete(m, s.id)
+			if len(m) == 0 {
+				delete(t.byPeer, nodePub)
+			}
+		}
+	}
+	if memberID != "" {
+		if m := t.byMember[memberID]; m != nil {
+			delete(m, s.id)
+			if len(m) == 0 {
+				delete(t.byMember, memberID)
+			}
+		}
+	}
+	t.mu.Unlock()
+}
+
+// CloseRoute immediately terminates all active sessions on route.
+func (t *SessionTracker) CloseRoute(route string) int {
+	if t == nil || route == "" {
+		return 0
+	}
+	t.mu.Lock()
+	src := t.byRoute[route]
+	list := make([]*TrackedSession, 0, len(src))
+	for _, s := range src {
+		list = append(list, s)
+	}
+	t.mu.Unlock()
+
+	for _, s := range list {
+		s.Terminate()
+	}
+	return len(list)
+}
+
+// ClosePeer immediately terminates all active sessions belonging to nodePub.
+func (t *SessionTracker) ClosePeer(nodePub [penlock.PubKeySize]byte) int {
+	if t == nil || nodePub == ([penlock.PubKeySize]byte{}) {
+		return 0
+	}
+	t.mu.Lock()
+	src := t.byPeer[nodePub]
+	list := make([]*TrackedSession, 0, len(src))
+	for _, s := range src {
+		list = append(list, s)
+	}
+	t.mu.Unlock()
+
+	for _, s := range list {
+		s.Terminate()
+	}
+	return len(list)
+}
+
+// CloseMember immediately terminates all active sessions belonging to memberID.
+func (t *SessionTracker) CloseMember(memberID string) int {
+	if t == nil || memberID == "" {
+		return 0
+	}
+	t.mu.Lock()
+	src := t.byMember[memberID]
+	list := make([]*TrackedSession, 0, len(src))
+	for _, s := range src {
+		list = append(list, s)
+	}
+	t.mu.Unlock()
+
+	for _, s := range list {
+		s.Terminate()
+	}
+	return len(list)
+}
+
+// CloseAll immediately terminates every tracked active session.
+func (t *SessionTracker) CloseAll() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	list := make([]*TrackedSession, 0, len(t.sessions))
+	for _, s := range t.sessions {
+		list = append(list, s)
+	}
+	t.mu.Unlock()
+
+	for _, s := range list {
+		s.Terminate()
+	}
+	return len(list)
+}
+
+// SweepRevoked evaluates isAllowed for every peer public key currently holding
+// an active session and immediately terminates all sessions whose peer is no
+// longer permitted (revoked device, kicked/demoted member, removed authority
+// key, expired attestation, or revlog gap).
+func (t *SessionTracker) SweepRevoked(isAllowed func(nodePub [penlock.PubKeySize]byte) bool) int {
+	if t == nil || isAllowed == nil {
+		return 0
+	}
+	t.mu.Lock()
+	peers := make([][penlock.PubKeySize]byte, 0, len(t.byPeer))
+	for pub := range t.byPeer {
+		peers = append(peers, pub)
+	}
+	t.mu.Unlock()
+
+	closed := 0
+	for _, pub := range peers {
+		if !isAllowed(pub) {
+			closed += t.ClosePeer(pub)
+		}
+	}
+	return closed
+}
+
+// ActiveCount returns the current number of active tracked sessions.
+func (t *SessionTracker) ActiveCount() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.sessions)
+}
+
+type trackedSessionCtxKey struct{}
+
+// WithTrackedSession attaches sess to ctx so downstream handlers and dialers
+// can bind peer identity and register hijacked/upstream connection closers.
+func WithTrackedSession(ctx context.Context, sess *TrackedSession) context.Context {
+	if sess == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, trackedSessionCtxKey{}, sess)
+}
+
+// TrackedSessionFromContext retrieves the active TrackedSession from ctx, if any.
+func TrackedSessionFromContext(ctx context.Context) *TrackedSession {
+	if ctx == nil {
+		return nil
+	}
+	s, _ := ctx.Value(trackedSessionCtxKey{}).(*TrackedSession)
+	return s
+}
+
+// WrapHijackTrackingWriter wraps w so that if a downstream handler (such as
+// httputil.ReverseProxy handling a WebSocket upgrade) calls Hijack(), the
+// hijacked net.Conn is registered with sess for immediate teardown on
+// StopShare, Pen Lock revocation, or lock-pin violation.
+func WrapHijackTrackingWriter(w http.ResponseWriter, sess *TrackedSession) http.ResponseWriter {
+	if w == nil || sess == nil {
+		return w
+	}
+	return &hijackTrackingResponseWriter{
+		ResponseWriter: w,
+		sess:           sess,
+	}
+}
+
+type hijackTrackingResponseWriter struct {
+	http.ResponseWriter
+	sess *TrackedSession
+}
+
+func (w *hijackTrackingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("share: %w", http.ErrNotSupported)
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	if conn != nil && w.sess != nil {
+		w.sess.AddCloser(func() { _ = conn.Close() })
+	}
+	return conn, rw, nil
+}
+
+func (w *hijackTrackingResponseWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+func (w *hijackTrackingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func wrapSessionTrackingDialContext(base func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	if base == nil {
+		return nil
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := base(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if sess := TrackedSessionFromContext(ctx); sess != nil && conn != nil {
+			sess.AddCloser(func() { _ = conn.Close() })
+		}
+		return conn, nil
+	}
+}

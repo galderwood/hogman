@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"net"
 	"net/http"
@@ -1694,4 +1696,256 @@ func TestWrapConsoleAuthSelfAttestationAndOnDemandSync(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestConsoleAuthOwnerDirectServerAndMemberBoundVerifier_HGA003(t *testing.T) {
+	t.Parallel()
+
+	fx := newConsoleAuthFixture(t)
+	nowFn := func() time.Time { return time.Unix(fx.now, 0) }
+	const consoleHost = "console.demo.pens.example.test"
+
+	ownerKeyHex := hex.EncodeToString(fx.ownerPub)
+	headHex := hex.EncodeToString(fx.head[:])
+	mgr, err := penlockrt.NewManager(t.TempDir(), nowFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alicePub, alicePriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobPub, bobPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceDelRaw, err := penlock.SignMemberDelegation(fx.ownerPriv, penlock.MemberDelegation{
+		PenZone:      fx.zone,
+		TKAStateID:   fx.stateID[:],
+		MemberID:     fx.aliceUID,
+		Handle:       "alice",
+		MemberPubKey: alicePub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      fx.head[:],
+		IssuedAt:     fx.now - 60,
+		ExpiresAt:    fx.now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobDelRaw, err := penlock.SignMemberDelegation(fx.ownerPriv, penlock.MemberDelegation{
+		PenZone:      fx.zone,
+		TKAStateID:   fx.stateID[:],
+		MemberID:     fx.bobUID,
+		Handle:       "bob",
+		MemberPubKey: bobPub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      fx.head[:],
+		IssuedAt:     fx.now - 60,
+		ExpiresAt:    fx.now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	carolPub, carolPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	carolDelRaw, err := penlock.SignMemberDelegation(fx.ownerPriv, penlock.MemberDelegation{
+		PenZone:      fx.zone,
+		TKAStateID:   fx.stateID[:],
+		MemberID:     fx.penOwnUID,
+		Handle:       "carol",
+		MemberPubKey: carolPub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      fx.head[:],
+		IssuedAt:     fx.now - 60,
+		ExpiresAt:    fx.now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Subtest 1: When caller is RoleOwner (Carol), step 10b MUST reject a delegated
+	// KindServer self-attestation even if its MemberID == OwnerMemberUID.
+	carolDelegatedSrvRaw, err := penlock.SignDeviceAttestation(carolPriv, penlock.DeviceAttestation{
+		PenZone:    fx.zone,
+		TKAStateID: fx.stateID[:],
+		NodePubKey: fx.aliceServerPub[:],
+		MemberID:   fx.penOwnUID,
+		Handle:     "carol",
+		Kind:       penlock.KindServer,
+		RoleEpoch:  1,
+		TKAHead:    fx.head[:],
+		IssuedAt:   fx.now - 30,
+		ExpiresAt:  fx.now + 3600,
+		Delegation: carolDelRaw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Subtest 2: Bob's server has Bob's valid delegated KindServer attestation,
+	// AND Alice uploads a competing delegated attestation naming Bob's server!
+	// Because step 10b binds to OwnerMemberUID (Bob) via VerifyDeviceForMember,
+	// Alice's competing delegated entry MUST NOT DoS Bob's console!
+	bobServerKey := key.NewNode().Public()
+	bobServerPub := penlock.NodePublicBytes(bobServerKey)
+	bobSrvRaw, err := penlock.SignDeviceAttestation(bobPriv, penlock.DeviceAttestation{
+		PenZone:    fx.zone,
+		TKAStateID: fx.stateID[:],
+		NodePubKey: bobServerPub[:],
+		MemberID:   fx.bobUID,
+		Handle:     "bob",
+		Kind:       penlock.KindServer,
+		RoleEpoch:  1,
+		TKAHead:    fx.head[:],
+		IssuedAt:   fx.now - 40,
+		ExpiresAt:  fx.now + 3600,
+		Delegation: bobDelRaw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceSpoofBobSrvRaw, err := penlock.SignDeviceAttestation(alicePriv, penlock.DeviceAttestation{
+		PenZone:    fx.zone,
+		TKAStateID: fx.stateID[:],
+		NodePubKey: bobServerPub[:],
+		MemberID:   fx.aliceUID,
+		Handle:     "alice",
+		Kind:       penlock.KindServer,
+		RoleEpoch:  1,
+		TKAHead:    fx.head[:],
+		IssuedAt:   fx.now - 10,
+		ExpiresAt:  fx.now + 3600,
+		Delegation: aliceDelRaw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobPersonalRaw, err := penlock.SignDeviceAttestation(bobPriv, penlock.DeviceAttestation{
+		PenZone:    fx.zone,
+		TKAStateID: fx.stateID[:],
+		NodePubKey: fx.bobPub[:],
+		MemberID:   fx.bobUID,
+		Handle:     "bob",
+		Kind:       penlock.KindPersonal,
+		RoleEpoch:  1,
+		TKAHead:    fx.head[:],
+		IssuedAt:   fx.now - 40,
+		ExpiresAt:  fx.now + 3600,
+		Delegation: bobDelRaw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Alice ALSO uploads a competing delegated attestation claiming Bob's personal
+	// device (Medium #5): step 9 MUST bind caller verification to OwnerMemberUID
+	// via VerifyDeviceForMember so Alice cannot DoS Bob's console!
+	aliceSpoofBobPersonalRaw, err := penlock.SignDeviceAttestation(alicePriv, penlock.DeviceAttestation{
+		PenZone:    fx.zone,
+		TKAStateID: fx.stateID[:],
+		NodePubKey: fx.bobPub[:],
+		MemberID:   fx.aliceUID,
+		Handle:     "alice",
+		Kind:       penlock.KindPersonal,
+		RoleEpoch:  1,
+		TKAHead:    fx.head[:],
+		IssuedAt:   fx.now - 5,
+		ExpiresAt:  fx.now + 3600,
+		Delegation: aliceDelRaw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pin := &penlockrt.PinState{
+		Version:        penlockrt.PinStateVersion,
+		Enabled:        true,
+		PenZone:        fx.zone,
+		GenesisAUMHash: headHex,
+		TKAStateID:     hex.EncodeToString(fx.stateID[:]),
+		HeadAUMHash:    headHex,
+		CoreNodePubKey: hex.EncodeToString(fx.corePub[:]),
+		ActiveKeys:     map[string]string{ownerKeyHex: ownerKeyHex},
+		CanonicalChain: map[string]penlockrt.PersistedChainEntry{headHex: {Height: 0, AddedKeyIDs: []string{ownerKeyHex}}},
+		MemberDelegations: map[string]string{
+			hex.EncodeToString(alicePub): base64.StdEncoding.EncodeToString(aliceDelRaw),
+			hex.EncodeToString(bobPub):   base64.StdEncoding.EncodeToString(bobDelRaw),
+			hex.EncodeToString(carolPub): base64.StdEncoding.EncodeToString(carolDelRaw),
+		},
+		DeviceAttestations: map[string]string{
+			penlockrt.DirectDeviceKey(hex.EncodeToString(fx.penOwnerPub[:])):                                     base64.StdEncoding.EncodeToString(fx.byNode[fx.penOwnerPub]),
+			penlockrt.DelegatedDeviceKey(hex.EncodeToString(carolPub), hex.EncodeToString(fx.aliceServerPub[:])): base64.StdEncoding.EncodeToString(carolDelegatedSrvRaw),
+			penlockrt.DelegatedDeviceKey(hex.EncodeToString(bobPub), hex.EncodeToString(fx.bobPub[:])):           base64.StdEncoding.EncodeToString(bobPersonalRaw),
+			penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(fx.bobPub[:])):         base64.StdEncoding.EncodeToString(aliceSpoofBobPersonalRaw),
+			penlockrt.DelegatedDeviceKey(hex.EncodeToString(bobPub), hex.EncodeToString(bobServerPub[:])):        base64.StdEncoding.EncodeToString(bobSrvRaw),
+			penlockrt.DelegatedDeviceKey(hex.EncodeToString(alicePub), hex.EncodeToString(bobServerPub[:])):      base64.StdEncoding.EncodeToString(aliceSpoofBobSrvRaw),
+		},
+		OwnerWatermarkUnix: fx.now - 120,
+		LastSyncedUnix:     fx.now,
+	}
+	if err := mgr.SetPinState(pin); err != nil {
+		t.Fatalf("SetPinState: %v", err)
+	}
+	adapter := &penLockManagerAdapter{mgr: mgr}
+
+	// Subtest 1: RoleOwner caller MUST NOT accept delegated KindServer self-attestation.
+	carolSt, carolWho := fx.peerStatusAndWhoIs(fx.penOwnerKey, "100.64.0.10", "carol@", nil)
+	carolLookup := func(context.Context, string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+		return carolSt, carolWho, nil
+	}
+	hOwner, err := WrapConsoleAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), ConsoleAuthConfig{
+		OwnerMemberUID: fx.penOwnUID,
+		ConsoleFQDN:    consoleHost,
+		SelfNodePubKey: fx.aliceServerPub,
+		Verifier:       adapter,
+		Lookup:         carolLookup,
+		Now:            nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn1 := &stubRemoteConn{remote: &net.TCPAddr{IP: net.ParseIP("100.64.0.10"), Port: 54321}}
+	ctx1 := ConsoleConnContext(adapter, carolLookup)(context.Background(), conn1)
+	req1 := httptest.NewRequest(http.MethodGet, "https://"+consoleHost+"/api/overview", nil).WithContext(ctx1)
+	req1.RemoteAddr = "100.64.0.10:54321"
+	req1.Header.Set("Sec-Fetch-Site", "same-origin")
+	rec1 := httptest.NewRecorder()
+	hOwner.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusForbidden {
+		t.Fatalf("RoleOwner with delegated KindServer self-attestation: status=%d, want 403", rec1.Code)
+	}
+
+	// Subtest 2: Bob's console admits Bob via VerifyDeviceForMember even with Alice's competing delegated entry.
+	bobSt, bobWho := fx.peerStatusAndWhoIs(fx.bobKey, "100.64.0.20", "bob@", nil)
+	bobLookup := func(context.Context, string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+		return bobSt, bobWho, nil
+	}
+	hBob, err := WrapConsoleAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), ConsoleAuthConfig{
+		OwnerMemberUID: fx.bobUID,
+		ConsoleFQDN:    consoleHost,
+		SelfNodePubKey: bobServerPub,
+		Verifier:       adapter,
+		Lookup:         bobLookup,
+		Now:            nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn2 := &stubRemoteConn{remote: &net.TCPAddr{IP: net.ParseIP("100.64.0.20"), Port: 54322}}
+	ctx2 := ConsoleConnContext(adapter, bobLookup)(context.Background(), conn2)
+	req2 := httptest.NewRequest(http.MethodGet, "https://"+consoleHost+"/api/overview", nil).WithContext(ctx2)
+	req2.RemoteAddr = "100.64.0.20:54322"
+	req2.Header.Set("Sec-Fetch-Site", "same-origin")
+	rec2 := httptest.NewRecorder()
+	hBob.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("Bob console with competing Alice delegated server attestation: status=%d body=%q, want 200", rec2.Code, rec2.Body.String())
+	}
 }

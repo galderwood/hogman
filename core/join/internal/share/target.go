@@ -77,10 +77,29 @@ func IsReservedName(name string) bool {
 var blockedMetadataIPs = map[netip.Addr]bool{
 	netip.MustParseAddr("169.254.169.254"): true, // AWS/GCP/Azure/DO/Oracle IMDS
 	netip.MustParseAddr("169.254.170.2"):   true, // AWS ECS task metadata
+	netip.MustParseAddr("169.254.170.23"):  true, // AWS EKS Pod Identity / ECS metadata
 	netip.MustParseAddr("169.254.169.253"): true, // AWS VPC DNS
 	netip.MustParseAddr("169.254.169.123"): true, // AWS Time Sync
 	netip.MustParseAddr("100.100.100.200"): true, // Alibaba Cloud IMDS
 	netip.MustParseAddr("fd00:ec2::254"):   true, // AWS IPv6 IMDS
+}
+
+var blockedSharePrefixes = []netip.Prefix{
+	netip.MustParsePrefix("169.254.0.0/16"),      // IPv4 link-local & cloud metadata services
+	netip.MustParsePrefix("fd00:ec2::/32"),       // AWS IPv6 IMDS / VPC metadata prefix
+	netip.MustParsePrefix("fd7a:115c:a1e0::/48"), // Tailscale IPv6 ULA mesh prefix
+}
+
+func isBlockedShareIP(ip netip.Addr) bool {
+	if blockedMetadataIPs[ip] {
+		return true
+	}
+	for _, pfx := range blockedSharePrefixes {
+		if pfx.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func IsBlockedMetadataHost(host string) bool {
@@ -92,9 +111,10 @@ var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
 // IsAllowedIP reports whether addr is a local or private LAN address suitable
 // as a share target: loopback (127.0.0.0/8, ::1), RFC 1918 (10/8, 172.16/12,
-// 192.168/16), IPv6 ULA (fc00::/7), or link-local LAN (169.254/16, fe80::/10)
-// — always denying cloud metadata endpoints, unspecified/multicast addresses,
-// and public internet IPs.
+// 192.168/16), non-blocked IPv6 ULA (fc00::/7 excluding fd00:ec2::/32 and
+// fd7a:115c:a1e0::/48), or IPv6 link-local LAN (fe80::/10) — always denying
+// all IPv4 link-local / cloud metadata endpoints (169.254.0.0/16), unspecified
+// or multicast addresses, and public internet IPs.
 func IsAllowedIP(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return false
@@ -103,7 +123,7 @@ func IsAllowedIP(addr netip.Addr) bool {
 	if addr.Zone() != "" && !ip.IsLinkLocalUnicast() {
 		return false
 	}
-	if blockedMetadataIPs[ip] || ip.IsUnspecified() || ip.IsMulticast() {
+	if isBlockedShareIP(ip) || ip.IsUnspecified() || ip.IsMulticast() {
 		return false
 	}
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
@@ -111,16 +131,17 @@ func IsAllowedIP(addr netip.Addr) bool {
 
 // IsAllowedPinnedHTTPSIP reports whether addr is strictly a loopback
 // (127.0.0.0/8, ::1) or private LAN address (RFC 1918 10/8, 172.16/12,
-// 192.168/16, or IPv6 ULA fc00::/7) permitted for pinned or custom-CA HTTPS
-// upstreams. It rejects zones, cloud metadata IPs, unspecified/multicast IPs,
-// all link-local ranges (169.254.0.0/16 and fe80::/10), CGNAT (100.64.0.0/10),
-// and public internet addresses.
+// 192.168/16, or IPv6 ULA fc00::/7 excluding fd00:ec2::/32 and
+// fd7a:115c:a1e0::/48) permitted for pinned or custom-CA HTTPS upstreams. It
+// rejects zones, cloud metadata IPs/prefixes, unspecified/multicast IPs, all
+// link-local ranges (169.254.0.0/16 and fe80::/10), CGNAT (100.64.0.0/10),
+// Tailscale ULA (fd7a:115c:a1e0::/48), and public internet addresses.
 func IsAllowedPinnedHTTPSIP(addr netip.Addr) bool {
 	if !addr.IsValid() || addr.Zone() != "" {
 		return false
 	}
 	ip := addr.Unmap()
-	if blockedMetadataIPs[ip] || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+	if isBlockedShareIP(ip) || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return false
 	}
 	if cgnatPrefix.Contains(ip) {

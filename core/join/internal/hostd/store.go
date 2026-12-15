@@ -34,17 +34,19 @@ type HostConfig struct {
 // PenConfig holds one connected pen's non-secret configuration in <base>/<zone>/pen.json.
 // It intentionally never stores auth keys, setup codes, or Pen Lock / TKA signing keys.
 type PenConfig struct {
-	Version        int         `json:"version"`
-	Zone           string      `json:"zone"`
-	LoginServer    string      `json:"login_server"`
-	DNSServer      string      `json:"dns_server,omitempty"`
-	Hostname       string      `json:"hostname,omitempty"`
-	ControlCA      string      `json:"control_ca,omitempty"`
-	PenLocked      bool        `json:"pen_locked"`
-	OwnerMemberUID string      `json:"owner_member_uid,omitempty"`
-	ConsoleFQDN    string      `json:"console_fqdn,omitempty"`
-	ConsoleEnabled bool        `json:"console_enabled"`
-	Shares         []ShareSpec `json:"shares,omitempty"`
+	Version            int         `json:"version"`
+	Zone               string      `json:"zone"`
+	LoginServer        string      `json:"login_server"`
+	DNSServer          string      `json:"dns_server,omitempty"`
+	Hostname           string      `json:"hostname,omitempty"`
+	ControlCA          string      `json:"control_ca,omitempty"`
+	PenLocked          bool        `json:"pen_locked"`
+	OwnerMemberUID     string      `json:"owner_member_uid,omitempty"`
+	ConsoleFQDN        string      `json:"console_fqdn,omitempty"`
+	ConsoleEnabled     bool        `json:"console_enabled"`
+	PendingConsole     bool        `json:"pending_console,omitempty"`
+	PendingConsoleNote string      `json:"pending_console_note,omitempty"`
+	Shares             []ShareSpec `json:"shares,omitempty"`
 }
 
 // SaveHostConfig validates and atomically persists <base>/hostd.json (0600) in
@@ -320,6 +322,9 @@ func storeNormalizePenConfig(cfg *PenConfig, strictLoad bool) (*PenConfig, error
 		if out.OwnerMemberUID == "" {
 			return nil, fmt.Errorf("%w: %s", ErrOwnerMemberUIDRequired, zone)
 		}
+		if strictLoad && out.PendingConsole {
+			return nil, fmt.Errorf("%w: pending_console cannot be set when console_enabled is true", ErrInvariantViolation)
+		}
 		normConsole, err := lifecycleNormalizeFQDN(out.ConsoleFQDN, zone)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrInvalidConsoleFQDN, err)
@@ -328,11 +333,24 @@ func storeNormalizePenConfig(cfg *PenConfig, strictLoad bool) (*PenConfig, error
 			return nil, fmt.Errorf("%w: non-canonical console_fqdn %q", ErrInvalidConsoleFQDN, out.ConsoleFQDN)
 		}
 		out.ConsoleFQDN = normConsole
+		out.PendingConsole = false
+		out.PendingConsoleNote = ""
 	} else {
 		if strings.TrimSpace(out.ConsoleFQDN) != "" {
 			return nil, fmt.Errorf("%w: console_fqdn %q must be empty when console_enabled is false", ErrInvalidConsoleFQDN, out.ConsoleFQDN)
 		}
 		out.ConsoleFQDN = ""
+		if out.PendingConsole {
+			if !out.PenLocked {
+				return nil, fmt.Errorf("%w: %s", ErrPenLockRequiredForConsole, zone)
+			}
+			if out.OwnerMemberUID == "" {
+				return nil, fmt.Errorf("%w: %s", ErrOwnerMemberUIDRequired, zone)
+			}
+			out.PendingConsoleNote = strings.TrimSpace(out.PendingConsoleNote)
+		} else {
+			out.PendingConsoleNote = ""
+		}
 	}
 
 	if len(out.Shares) > 0 {

@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -915,30 +914,30 @@ func buildVerifiedLocalDevices(
 		return verifiedDevices
 	}
 
-	// Verify member-delegated device attestations first, then direct Owner
-	// attestations so direct always takes precedence.
-	for _, prefix := range []string{"member:", "direct:"} {
-		for k, b64 := range pin.DeviceAttestations {
-			if !strings.HasPrefix(k, prefix) {
-				continue
-			}
-			hexStr := strings.ToLower(strings.TrimPrefix(k, prefix))
-			rawKey, err := hex.DecodeString(hexStr)
-			if err != nil || len(rawKey) != penlock.PubKeySize {
-				continue
-			}
-			var pub32 [penlock.PubKeySize]byte
-			copy(pub32[:], rawKey)
-			rawAtt, err := base64.StdEncoding.DecodeString(b64)
-			if err != nil {
-				continue
-			}
-			vd, err := verify.VerifyDeviceAttestation(snap, rev, rawAtt, pub32, nowUnix, pin.OwnerWatermarkUnix)
-			if err != nil {
-				continue
-			}
-			verifiedDevices[hexStr] = vd
+	// Collect unique node public keys from PinState (supporting both
+	// "direct:<node>" and per-member "member:<mpub>:<node>" keys) and resolve
+	// each via ResolveVerifiedDevice so direct takes precedence and multi-member
+	// delegated conflicts fail closed (HGA-001).
+	seenNodes := make(map[string]struct{}, len(pin.DeviceAttestations))
+	for k := range pin.DeviceAttestations {
+		_, _, nodeHex, ok := penlockrt.ParseDeviceAttestationKey(k)
+		if !ok {
+			continue
 		}
+		seenNodes[nodeHex] = struct{}{}
+	}
+	for hexStr := range seenNodes {
+		rawKey, err := hex.DecodeString(hexStr)
+		if err != nil || len(rawKey) != penlock.PubKeySize {
+			continue
+		}
+		var pub32 [penlock.PubKeySize]byte
+		copy(pub32[:], rawKey)
+		vd, err := pin.ResolveVerifiedDevice(snap, rev, pub32, nowUnix)
+		if err != nil {
+			continue
+		}
+		verifiedDevices[hexStr] = vd
 	}
 	return verifiedDevices
 }
@@ -4444,23 +4443,12 @@ func (a *Agent) verifyLockedSameMemberOwnership(
 		}
 	}
 	selfPub32 := penlock.NodePublicBytes(st.Self.PublicKey)
-	selfHex := hex.EncodeToString(selfPub32[:])
 	nowUnix := a.now().Unix()
 	var callerMemberID string
-	for _, prefix := range []string{"direct:", "member:"} {
-		b64, ok := pin.DeviceAttestations[prefix+selfHex]
-		if !ok {
-			continue
-		}
-		raw, derr := base64.StdEncoding.DecodeString(b64)
-		if derr != nil {
-			continue
-		}
-		selfVD, verr := verify.VerifyDeviceAttestation(snap, rev, raw, selfPub32, nowUnix, pin.OwnerWatermarkUnix)
-		if verr == nil && selfVD.Attestation.Kind == penlock.KindPersonal && penlock.ValidateUUIDv7(selfVD.Attestation.MemberID) == nil {
-			callerMemberID = selfVD.Attestation.MemberID
-			break
-		}
+	if selfVD, verr := pin.ResolveVerifiedDevice(snap, rev, selfPub32, nowUnix); verr == nil &&
+		selfVD.Attestation.Kind == penlock.KindPersonal &&
+		penlock.ValidateUUIDv7(selfVD.Attestation.MemberID) == nil {
+		callerMemberID = selfVD.Attestation.MemberID
 	}
 	if callerMemberID == "" {
 		return http.StatusForbidden, &DashboardRemoteErrorResp{
@@ -4564,25 +4552,11 @@ func verifyApprovedServerInPin(
 	if pin == nil {
 		return verify.VerifiedDevice{}, false
 	}
-	targetHex := hex.EncodeToString(targetPub32[:])
-	for _, prefix := range []string{"direct:", "member:"} {
-		b64, exists := pin.DeviceAttestations[prefix+targetHex]
-		if !exists {
-			continue
-		}
-		rawAtt, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			continue
-		}
-		vd, err := verify.VerifyDeviceAttestation(snap, rev, rawAtt, targetPub32, nowUnix, pin.OwnerWatermarkUnix)
-		if err != nil {
-			continue
-		}
-		if vd.Attestation.Kind == penlock.KindServer {
-			return vd, true
-		}
+	vd, err := pin.ResolveVerifiedDevice(snap, rev, targetPub32, nowUnix)
+	if err != nil || vd.Attestation.Kind != penlock.KindServer {
+		return verify.VerifiedDevice{}, false
 	}
-	return verify.VerifiedDevice{}, false
+	return vd, true
 }
 
 func (a *Agent) verifyLockedTargetServer(

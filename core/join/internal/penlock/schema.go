@@ -370,6 +370,9 @@ func (a DeviceAttestation) validateUnsigned() error {
 		if a.Role != "" {
 			return fmt.Errorf("%w: role is forbidden on delegated DeviceAttestation", ErrInvalidSchema)
 		}
+		if a.RoleEpoch != 1 {
+			return fmt.Errorf("%w: delegated DeviceAttestation role_epoch must be 1", ErrInvalidSchema)
+		}
 	} else {
 		switch a.Kind {
 		case KindPersonal:
@@ -381,9 +384,9 @@ func (a DeviceAttestation) validateUnsigned() error {
 				return fmt.Errorf("%w: role is forbidden on server DeviceAttestation", ErrInvalidSchema)
 			}
 		}
-	}
-	if a.RoleEpoch < 1 {
-		return fmt.Errorf("%w: role_epoch must be >= 1", ErrInvalidSchema)
+		if a.RoleEpoch < 1 {
+			return fmt.Errorf("%w: role_epoch must be >= 1", ErrInvalidSchema)
+		}
 	}
 	if err := ValidateDeviceLabel(a.DeviceLabel); err != nil {
 		return err

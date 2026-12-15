@@ -608,11 +608,23 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 		}
 	}
 
+	type memberBoundDeviceVerifier interface {
+		VerifyDeviceForMember(nodePub [penlock.PubKeySize]byte, expectedMemberUID string, nowUnix int64) (verify.VerifiedDevice, error)
+	}
 	verifySelfDevice := func(nowUnix int64) (verify.VerifiedDevice, error) {
+		if mv, ok := cfg.Verifier.(memberBoundDeviceVerifier); ok {
+			return mv.VerifyDeviceForMember(cfg.SelfNodePubKey, cfg.OwnerMemberUID, nowUnix)
+		}
 		if dv, ok := cfg.Verifier.(deviceAttestationVerifier); ok {
 			return dv.VerifyDevice(cfg.SelfNodePubKey, nowUnix)
 		}
 		return cfg.Verifier.VerifyShareCaller(cfg.SelfNodePubKey, nowUnix)
+	}
+	verifyCallerDevice := func(livePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
+		if mv, ok := cfg.Verifier.(memberBoundDeviceVerifier); ok {
+			return mv.VerifyDeviceForMember(livePub, cfg.OwnerMemberUID, nowUnix)
+		}
+		return cfg.Verifier.VerifyShareCaller(livePub, nowUnix)
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -685,13 +697,15 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 
 		// 9. Cryptographically verify caller attestation via Pen Lock (retrying once
 		// after a rate-limited on-demand sync on retryable freshness errors only).
-		vd, err := cfg.Verifier.VerifyShareCaller(livePub, nowFn().Unix())
+		// Bind lookup to cfg.OwnerMemberUID when supported so a competing active
+		// member cannot DoS the console owner via ErrDeviceAttestationConflict.
+		vd, err := verifyCallerDevice(livePub, nowFn().Unix())
 		if err != nil && isRetryablePenLockAuthErr(err) && tryOnDemandSync(r.Context()) {
 			if !cfg.Verifier.IsLocked() || checkLockPinViolation(cfg.Verifier) != nil {
 				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
 				return
 			}
-			vd, err = cfg.Verifier.VerifyShareCaller(livePub, nowFn().Unix())
+			vd, err = verifyCallerDevice(livePub, nowFn().Unix())
 		}
 		if err != nil {
 			if errors.Is(err, verify.ErrRevLogGap) {
@@ -740,6 +754,17 @@ func WrapConsoleAuth(inner http.Handler, cfg ConsoleAuthConfig) (http.Handler, e
 				len(selfDev.Attestation.NodePubKey) != penlock.PubKeySize ||
 				!bytes.Equal(selfDev.Attestation.NodePubKey, cfg.SelfNodePubKey[:]) ||
 				selfDev.Attestation.MemberID != cfg.OwnerMemberUID {
+				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+			// HGA-003: When the console is bound to a Pen Owner (direct RoleOwner
+			// caller), require a direct Owner-signed KindServer self-attestation
+			// so no delegated member attestation can ever satisfy step 10b.
+			callerRole := vd.EffectiveRole
+			if callerRole == "" {
+				callerRole = vd.Attestation.Role
+			}
+			if callerRole == penlock.RoleOwner && (selfDev.IsDelegated || len(selfDev.Attestation.Delegation) > 0) {
 				rejectConsoleAuth(w, r, http.StatusForbidden, "forbidden")
 				return
 			}

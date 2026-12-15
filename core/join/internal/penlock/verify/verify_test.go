@@ -748,7 +748,7 @@ func TestClockWatermarkAndGuardedAutoResign(t *testing.T) {
 	// Delegated device & site attestations -> owner never silently re-signs directly; MemberDelegation & owner site ARE eligible.
 	mPub, mPriv := mustKeypair(t)
 	delRaw := fx.signDelegation(memberID, "alice", mPub, []string{penlock.KindPersonal, penlock.KindServer}, issued, expires)
-	delDevRaw := fx.signDelegatedDevice(mPriv, delRaw, node, memberID, "alice", penlock.KindPersonal, 4, issued, expires)
+	delDevRaw := fx.signDelegatedDevice(mPriv, delRaw, node, memberID, "alice", penlock.KindPersonal, 1, issued, expires)
 	delSiteRaw := fx.signSite(mPriv, "notes.alice.demo.example.net", node[:], memberID, 1, false, delRaw, issued, expires)
 	ownerSiteRaw := fx.signSite(fx.owner1Prv, "photos.demo.example.net", node[:], memberID, 1, true, nil, issued, expires)
 
@@ -936,5 +936,107 @@ func TestVerifyDeviceAttestationAndShareCallerRequireNonZeroPin(t *testing.T) {
 	}
 	if _, err := VerifyDeviceAttestationUnpinned(fx.snap, revAfter, rawAtt, fx.now, 0); !errors.Is(err, ErrRevoked) {
 		t.Fatalf("VerifyDeviceAttestationUnpinned(revoked node): got err=%v, want ErrRevoked", err)
+	}
+}
+
+func TestResolveSiteEqualSeqNonOverrideTieFailsClosed_HGA005(t *testing.T) {
+	fx := newFixture(t)
+	aliceID := mustUUIDv7(t)
+	bobID := mustUUIDv7(t)
+	alicePub, alicePriv := mustKeypair(t)
+	srvA := makeNodeKey(0x71)
+	srvB := makeNodeKey(0x72)
+	const fqdn = "blog.alice.demo.example.net"
+
+	delRaw := fx.signDelegation(aliceID, "alice", alicePub, []string{penlock.KindPersonal, penlock.KindServer}, fx.now-60, fx.now+3600)
+	rev := NewRevocationState()
+
+	// 1. Equal site_seq non-override tie with differing NodePubKey MUST fail closed
+	// with ErrSiteSeqConflict (matching formal/penlock/penlock.qnt:732).
+	directNonOverride := fx.signSite(fx.owner1Prv, fqdn, srvA[:], aliceID, 5, false, nil, fx.now-30, fx.now+3600)
+	delegatedDifferentNode := fx.signSite(alicePriv, fqdn, srvB[:], aliceID, 5, false, delRaw, fx.now-20, fx.now+3600)
+	if _, err := ResolveSite(fx.snap, rev, fqdn, [][]byte{directNonOverride, delegatedDifferentNode}, 0, fx.now, 0); !errors.Is(err, ErrSiteSeqConflict) {
+		t.Fatalf("equal-seq non-override differing node = %v, want ErrSiteSeqConflict", err)
+	}
+
+	// 2. Equal site_seq non-override tie vs delegated tombstone MUST fail closed.
+	delegatedTombstone := fx.signSite(alicePriv, fqdn, nil, aliceID, 5, false, delRaw, fx.now-20, fx.now+3600)
+	if _, err := ResolveSite(fx.snap, rev, fqdn, [][]byte{directNonOverride, delegatedTombstone}, 0, fx.now, 0); !errors.Is(err, ErrSiteSeqConflict) {
+		t.Fatalf("equal-seq non-override vs tombstone = %v, want ErrSiteSeqConflict", err)
+	}
+
+	// 3. Equal site_seq non-override tie with differing MemberID MUST fail closed.
+	directDifferentMember := fx.signSite(fx.owner1Prv, fqdn, srvA[:], bobID, 5, false, nil, fx.now-30, fx.now+3600)
+	delegatedSameNode := fx.signSite(alicePriv, fqdn, srvA[:], aliceID, 5, false, delRaw, fx.now-20, fx.now+3600)
+	if _, err := ResolveSite(fx.snap, rev, fqdn, [][]byte{directDifferentMember, delegatedSameNode}, 0, fx.now, 0); !errors.Is(err, ErrSiteSeqConflict) {
+		t.Fatalf("equal-seq non-override differing member = %v, want ErrSiteSeqConflict", err)
+	}
+
+	// 4. Equal site_seq non-override tie with identical NodePubKey AND MemberID succeeds.
+	resSame, err := ResolveSite(fx.snap, rev, fqdn, [][]byte{directNonOverride, delegatedSameNode}, 0, fx.now, 0)
+	if err != nil || !bytes.Equal(resSame.Site.Attestation.NodePubKey, srvA[:]) {
+		t.Fatalf("equal-seq identical target = (%+v, %v), want srvA", resSame, err)
+	}
+
+	// 5. Explicit owner_override=true STILL wins over delegated at equal site_seq.
+	directOverride := fx.signSite(fx.owner1Prv, fqdn, srvA[:], aliceID, 5, true, nil, fx.now-10, fx.now+3600)
+	resOverride, err := ResolveSite(fx.snap, rev, fqdn, [][]byte{directOverride, delegatedDifferentNode}, 0, fx.now, 0)
+	if err != nil || !bytes.Equal(resOverride.Site.Attestation.NodePubKey, srvA[:]) || !resOverride.Site.Attestation.OwnerOverride {
+		t.Fatalf("owner_override=true equal-seq = (%+v, %v), want srvA override", resOverride, err)
+	}
+}
+
+func TestDemotedAdminDelegatedDevicesSurviveButKickRevokes_HGA001(t *testing.T) {
+	fx := newFixture(t)
+	aliceID := mustUUIDv7(t)
+	alicePub, alicePriv := mustKeypair(t)
+	directAdminNode := makeNodeKey(0x81)
+	delegatedPersonalNode := makeNodeKey(0x82)
+	delegatedServerNode := makeNodeKey(0x83)
+
+	directAdminRaw := fx.signDirectDevice(fx.owner1Prv, directAdminNode, aliceID, "alice", penlock.KindPersonal, penlock.RoleAdmin, 1, fx.head, fx.now-60, fx.now+3600)
+	delRaw := fx.signDelegation(aliceID, "alice", alicePub, []string{penlock.KindPersonal, penlock.KindServer}, fx.now-60, fx.now+3600)
+	delPersonalRaw := fx.signDelegatedDevice(alicePriv, delRaw, delegatedPersonalNode, aliceID, "alice", penlock.KindPersonal, 1, fx.now-30, fx.now+3600)
+	delServerRaw := fx.signDelegatedDevice(alicePriv, delRaw, delegatedServerNode, aliceID, "alice", penlock.KindServer, 1, fx.now-30, fx.now+3600)
+
+	// Demote Alice from admin to member (MinRoleEpoch = 2).
+	demoteEntry := fx.signRevEntry(fx.owner1Prv, 1, [32]byte{}, fx.genesis, fx.now, penlock.RevocationTarget{
+		TargetType:   penlock.RevTargetMember,
+		MemberID:     aliceID,
+		MinRoleEpoch: 2,
+	})
+	revDemoted, _, err := ApplyRevocationEntry(fx.snap, NewRevocationState(), demoteEntry, fx.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Old direct RoleAdmin attestation at RoleEpoch=1 MUST be revoked.
+	if _, err := VerifyDeviceAttestation(fx.snap, revDemoted, directAdminRaw, directAdminNode, fx.now, 0); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("demoted admin direct RoleEpoch=1 = %v, want ErrRevoked", err)
+	}
+	// Delegated personal and server devices (Role=="", RoleEpoch==1) MUST stay valid!
+	vdPers, err := VerifyDeviceAttestation(fx.snap, revDemoted, delPersonalRaw, delegatedPersonalNode, fx.now, 0)
+	if err != nil || vdPers.EffectiveRole != penlock.RoleMember || !vdPers.IsDelegated {
+		t.Fatalf("demoted admin delegated personal device must stay valid: vd=%+v err=%v", vdPers, err)
+	}
+	vdSrv, err := VerifyDeviceAttestation(fx.snap, revDemoted, delServerRaw, delegatedServerNode, fx.now, 0)
+	if err != nil || vdSrv.Attestation.Kind != penlock.KindServer || !vdSrv.IsDelegated {
+		t.Fatalf("demoted admin delegated server device must stay valid: vd=%+v err=%v", vdSrv, err)
+	}
+
+	// Permanent kick (MinRoleEpoch == 0) MUST still immediately revoke ALL delegated devices!
+	kickEntry := fx.signRevEntry(fx.owner1Prv, 2, penlock.HashCanonicalEntry(demoteEntry), fx.genesis, fx.now+1, penlock.RevocationTarget{
+		TargetType: penlock.RevTargetMember,
+		MemberID:   aliceID,
+	})
+	revKicked, _, err := ApplyRevocationEntry(fx.snap, revDemoted, kickEntry, fx.now+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyDeviceAttestation(fx.snap, revKicked, delPersonalRaw, delegatedPersonalNode, fx.now+1, 0); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("kicked member delegated personal device = %v, want ErrRevoked", err)
+	}
+	if _, err := VerifyDeviceAttestation(fx.snap, revKicked, delServerRaw, delegatedServerNode, fx.now+1, 0); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("kicked member delegated server device = %v, want ErrRevoked", err)
 	}
 }

@@ -93,8 +93,13 @@ func RunWithOptions(dir string, opts RunOptions) error {
 		return fmt.Errorf("pen lock state: %w", err)
 	}
 	// Fail closed immediately if a prior Pen Lock tamper/pin mismatch latched
-	// a tamper marker — a restarted service must NEVER boot unlocked (C2).
-	if tamperReason, terr := ReadPenLockTamperMarker(dir); terr == nil && tamperReason != "" {
+	// a tamper marker OR if reading the marker fails with any non-ErrNotExist
+	// error — a restarted service must NEVER boot unlocked (C2/L-01).
+	tamperReason, terr := ReadPenLockTamperMarker(dir)
+	if terr != nil && !errors.Is(terr, os.ErrNotExist) {
+		return fmt.Errorf("pen lock tamper marker read failed (refusing to start): %w", terr)
+	}
+	if tamperReason != "" {
 		return fmt.Errorf("pen lock tamper marker present (refusing to start unlocked): %s", tamperReason)
 	}
 	hasPendingLock, pendingErr := HasPendingPenLockJoin(dir)
@@ -134,10 +139,10 @@ func RunWithOptions(dir string, opts RunOptions) error {
 	a.StateStore = istate
 	a.WakeStats = connMon.WakeStats
 	a.RefreshControl = connMon.RefreshControl
-	// Gate ALL proxy traffic fail-closed until initial Pen Lock join/pin/init verification completes (H2/B-1).
-	if penLockMgr.IsLocked() || hasPendingLock || hasIncompleteInit {
-		a.SetPenLockGatePending(true)
-	}
+	// Gate ALL proxy traffic fail-closed unconditionally before srv.Serve until
+	// initial Pen Lock join/pin/init OR unlocked TKA verification completes (H2/B-1/L-01).
+	_ = hasPendingLock
+	a.SetPenLockGatePending(true)
 	if exe, err := fsutil.ResolvedExePath(); err == nil {
 		a.BinSHA256, _ = fsutil.FileSHA256(exe)
 	}

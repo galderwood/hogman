@@ -351,8 +351,8 @@ func TestParseConnectTokenValidationAndRedeem(t *testing.T) {
 				return nil, nil
 			})},
 		})
-		if err == nil || !strings.Contains(err.Error(), "member_seed") || !strings.Contains(err.Error(), "Run: hogman join <code>") {
-			t.Fatalf("seed token err = %v, want member_seed + Run: hogman join <code> guidance", err)
+		if err == nil || !strings.Contains(err.Error(), "member_seed") || !strings.Contains(err.Error(), "hogman join") || strings.Contains(err.Error(), "hogman join <code>") {
+			t.Fatalf("seed token err = %v, want member_seed + hidden-prompt hogman join guidance", err)
 		}
 	})
 
@@ -426,7 +426,7 @@ func TestParseConnectTokenValidationAndRedeem(t *testing.T) {
 		return baseTransport.RoundTrip(clone)
 	})
 
-	t.Run("parses locked-pen server token (pen/code.<32B>) into PenLocked ConnectRequest", func(t *testing.T) {
+	t.Run("parses locked-pen owner-pinned server token (pen/code.<48B>) into PenLocked ConnectRequest", func(t *testing.T) {
 		var genHash [penlock.HashSize]byte
 		for i := range genHash {
 			genHash[i] = byte(0x20 + i)
@@ -435,6 +435,7 @@ func TestParseConnectTokenValidationAndRedeem(t *testing.T) {
 			Pen:            "alpha",
 			Code:           "k7m4-p9x2-q3w8",
 			GenesisAUMHash: genHash,
+			OwnerMemberUID: ownerUID,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -459,6 +460,54 @@ func TestParseConnectTokenValidationAndRedeem(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects unpinned 32B locked-pen server token fail-closed (HGA-003)", func(t *testing.T) {
+		var genHash [penlock.HashSize]byte
+		for i := range genHash {
+			genHash[i] = byte(0x25 + i)
+		}
+		unpinnedTok, err := penlock.FormatJoinToken(penlock.JoinToken{
+			Pen:            "alpha",
+			Code:           "k7m4-p9x2-q3w8",
+			GenesisAUMHash: genHash,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parseConnectTokenWithDeps(context.Background(), unpinnedTok, parseConnectTokenDeps{
+			gateDomain: "gate.example.com",
+			httpClient: &http.Client{Transport: roundTripErrorFunc(func(*http.Request) (*http.Response, error) {
+				t.Fatal("network must not be contacted for unpinned 32B server token")
+				return nil, nil
+			})},
+		}); err == nil || !strings.Contains(err.Error(), "owner_member_uid") {
+			t.Fatalf("unpinned 32B server token err = %v, want missing pinned owner_member_uid", err)
+		}
+	})
+
+	t.Run("rejects /redeem member_uid mismatch against token-pinned OwnerMemberUID (HGA-003)", func(t *testing.T) {
+		redeemMemberUID = "0195a000-0000-7000-8000-000000000099"
+		defer func() { redeemMemberUID = ownerUID }()
+		var genHash [penlock.HashSize]byte
+		for i := range genHash {
+			genHash[i] = byte(0x27 + i)
+		}
+		lockedTok, err := penlock.FormatJoinToken(penlock.JoinToken{
+			Pen:            "alpha",
+			Code:           "k7m4-p9x2-q3w8",
+			GenesisAUMHash: genHash,
+			OwnerMemberUID: ownerUID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parseConnectTokenWithDeps(context.Background(), lockedTok, parseConnectTokenDeps{
+			gateDomain: "gate.example.com",
+			httpClient: client,
+		}); err == nil || !strings.Contains(err.Error(), "does not match setup token pinned owner_member_uid") {
+			t.Fatalf("mismatched /redeem member_uid err = %v, want fail-closed mismatch", err)
+		}
+	})
+
 	t.Run("parses unlocked s= link into PenLocked=false ConnectRequest", func(t *testing.T) {
 		redeemMemberUID = ""
 		req, err := parseConnectTokenWithDeps(context.Background(), "https://"+gateHost+"/join#s=k7m4-p9x2-q3w8", parseConnectTokenDeps{
@@ -473,7 +522,7 @@ func TestParseConnectTokenValidationAndRedeem(t *testing.T) {
 		}
 	})
 
-	t.Run("parses locked-pen server token cleanly when /redeem omits member_uid (resolved via hostd GET /api/me)", func(t *testing.T) {
+	t.Run("preserves token-pinned OwnerMemberUID even when /redeem omits member_uid (HGA-003)", func(t *testing.T) {
 		redeemMemberUID = ""
 		var genHash [penlock.HashSize]byte
 		for i := range genHash {
@@ -483,6 +532,7 @@ func TestParseConnectTokenValidationAndRedeem(t *testing.T) {
 			Pen:            "alpha",
 			Code:           "k7m4-p9x2-q3w8",
 			GenesisAUMHash: genHash,
+			OwnerMemberUID: ownerUID,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -493,9 +543,9 @@ func TestParseConnectTokenValidationAndRedeem(t *testing.T) {
 			hostnameFn: func() (string, error) { return "home-box", nil },
 		})
 		if err != nil {
-			t.Fatalf("parseConnectToken(locked without member_uid): %v", err)
+			t.Fatalf("parseConnectToken(locked without redeem member_uid): %v", err)
 		}
-		if !req.PenLocked || req.OwnerMemberUID != "" || req.AuthKey != "tskey-auth-server-123" {
+		if !req.PenLocked || req.OwnerMemberUID != ownerUID || req.AuthKey != "tskey-auth-server-123" {
 			t.Fatalf("unexpected locked ConnectRequest without redeem member_uid: %+v", req)
 		}
 	})

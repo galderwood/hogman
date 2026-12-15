@@ -125,7 +125,7 @@ function Parse-ExpectedSHA256([string]$SumsPath, [string]$TargetFile) {
 }
 
 function Initialize-HogmanEd25519 {
-    if ([System.Management.Automation.PSTypeName]'HogmanStartEd25519V1'.Type) {
+    if (([System.Management.Automation.PSTypeName]'HogmanStartEd25519V1').Type) {
         return
     }
     $csharp = @'
@@ -366,13 +366,17 @@ public static class HogmanStartEd25519V1
 }
 
 function Verify-SumsEd25519([string]$SumsPath, [string]$SigPath) {
+    $sumsInfo = Get-Item -LiteralPath $SumsPath -ErrorAction Stop
+    if ($sumsInfo.Length -le 0 -or $sumsInfo.Length -gt 65536) {
+        return $false
+    }
     $sigInfo = Get-Item -LiteralPath $SigPath -ErrorAction Stop
     if ($sigInfo.Length -ne 64) {
         return $false
     }
     $sumsBytes = [System.IO.File]::ReadAllBytes($SumsPath)
     $sigBytes = [System.IO.File]::ReadAllBytes($SigPath)
-    if ($null -eq $sumsBytes -or $sumsBytes.Length -eq 0 -or $null -eq $sigBytes -or $sigBytes.Length -ne 64) {
+    if ($null -eq $sumsBytes -or $sumsBytes.Length -eq 0 -or $sumsBytes.Length -gt 65536 -or $null -eq $sigBytes -or $sigBytes.Length -ne 64) {
         return $false
     }
     Initialize-HogmanEd25519
@@ -409,9 +413,25 @@ function Invoke-PinnedCurlDownload([string]$CurlExe, [string]$Url, [string]$Dest
     }
 
     if (-not $AllowRedirects) {
-        $curlArgs = $modeArgs + $baseArgs + @("-o", $DestPath, $Url)
-        & $CurlExe @curlArgs | Out-Null
-        return ($LASTEXITCODE -eq 0)
+        if (Test-Path -LiteralPath $DestPath) {
+            Remove-Item -LiteralPath $DestPath -Force -ErrorAction SilentlyContinue
+        }
+        $curlArgs = $modeArgs + $baseArgs + @("-w", '%{http_code}', "-o", $DestPath, $Url)
+        $metaLines = @(& $CurlExe @curlArgs)
+        if ($LASTEXITCODE -ne 0) {
+            return $false
+        }
+        $statusCode = 0
+        if ($metaLines.Count -ge 1) {
+            [void][int]::TryParse(($metaLines[0] + "").Trim(), [ref]$statusCode)
+        }
+        if ($statusCode -ne 200) {
+            if (Test-Path -LiteralPath $DestPath) {
+                Remove-Item -LiteralPath $DestPath -Force -ErrorAction SilentlyContinue
+            }
+            return $false
+        }
+        return $true
     }
 
     $curUrl = $Url
@@ -428,13 +448,13 @@ function Invoke-PinnedCurlDownload([string]$CurlExe, [string]$Url, [string]$Dest
         if ($metaLines.Count -ge 1) {
             [void][int]::TryParse(($metaLines[0] + "").Trim(), [ref]$statusCode)
         }
-        $redirUrl = if ($metaLines.Count -ge 2) { ($metaLines[1] + "").Trim() } else { "" }
+        $redirUrl = if ($metaLines.Count -ge 2) { ($metaLines[1] + "").TrimEnd("`r", "`n") } else { "" }
         if ($statusCode -in @(301, 302, 303, 307, 308)) {
             if ($hop -ge 5) {
                 Die "too many redirects while downloading from $expectedHost"
             }
-            if ([string]::IsNullOrWhiteSpace($redirUrl)) {
-                Die "empty redirect target while downloading from $expectedHost"
+            if ([string]::IsNullOrWhiteSpace($redirUrl) -or ($redirUrl -match '[\s\x00-\x1f]')) {
+                Die "invalid redirect URL while downloading from $expectedHost"
             }
             $nextUri = $null
             if (-not [System.Uri]::TryCreate($redirUrl, [System.UriKind]::Absolute, [ref]$nextUri)) {
@@ -446,7 +466,14 @@ function Invoke-PinnedCurlDownload([string]$CurlExe, [string]$Url, [string]$Dest
             if (-not (Test-AllowedRedirectHost -ExpectedHost $expectedHost -GotHost $nextUri.Host)) {
                 Die "refusing redirect to untrusted host $($nextUri.Host)"
             }
-            $curUrl = $nextUri.AbsoluteUri
+            if ($origUri.IsDefaultPort) {
+                if (-not $nextUri.IsDefaultPort) {
+                    Die "refusing redirect to non-default port $($nextUri.Port) on $($nextUri.Host)"
+                }
+            } elseif ($nextUri.Port -ne $origUri.Port) {
+                Die "refusing redirect to unexpected port $($nextUri.Port) on $($nextUri.Host)"
+            }
+            $curUrl = $nextUri.OriginalString
             continue
         }
         if ($statusCode -eq 200) {

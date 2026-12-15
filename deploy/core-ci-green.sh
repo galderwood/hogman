@@ -351,7 +351,7 @@ VERIFY_RUN_ATTEMPT=""
 VERIFY_RUN_URL=""
 
 verify_candidate_run() {
-  local mode="$1" target_sha="$2" listed_id="$3" listed_attempt="$4" pr_num="${5:-0}"
+  local mode="$1" target_sha="$2" listed_id="$3" listed_attempt="$4" pr_num="${5:-0}" pr_head_ref="${6:-}"
   VERIFY_ERR=""
   VERIFY_RUN_ID=""
   VERIFY_RUN_ATTEMPT=""
@@ -369,6 +369,7 @@ verify_candidate_run() {
     --arg repo "$REPO" \
     --arg wf_path "$WF_PATH" \
     --arg target_sha "$target_sha" \
+    --arg pr_head_ref "$pr_head_ref" \
     --argjson listed_id "$listed_id" \
     --argjson listed_attempt "$listed_attempt" \
     --argjson pr_num "$pr_num" \
@@ -397,10 +398,12 @@ verify_candidate_run() {
       "FAIL\trun \(.id) event \(.event // "<none>") is not allowed for direct main check"
     elif ($mode == "pr" and .event != "pull_request") then
       "FAIL\trun \(.id) event \(.event // "<none>") != pull_request"
+    elif ($mode == "pr" and .head_branch != $pr_head_ref) then
+      "FAIL\trun \(.id) head_branch is \(.head_branch // "<none>"), expected \($pr_head_ref)"
     elif ($mode == "pr" and (.head_repository == null or .head_repository.full_name != $repo or .head_repository.fork != false)) then
       "FAIL\trun \(.id) missing head_repository or originated from fork/external repository (\(.head_repository.full_name // "<none>"))"
-    elif ($mode == "pr" and ((.pull_requests | type) != "array" or (.pull_requests | length) == 0 or (any(.pull_requests[]; .number == $pr_num) | not))) then
-      "FAIL\trun \(.id) pull_requests missing or do not include PR #\($pr_num)"
+    elif ($mode == "pr" and ((.pull_requests | type) != "array" or ((.pull_requests | length) > 0 and (any(.pull_requests[]; .number == $pr_num) | not)))) then
+      "FAIL\trun \(.id) pull_requests invalid or do not include PR #\($pr_num)"
     elif ((.run_attempt | type) != "number" or (.run_attempt != (.run_attempt | floor)) or (.run_attempt < 1)) then
       "FAIL\trun \(.id) missing valid integer run_attempt"
     elif (.run_attempt != $listed_attempt) then
@@ -423,7 +426,7 @@ verify_candidate_run() {
             elif ($age < -300) then
               "FAIL\trun \(.id) timestamp is in the future (skew \(-$age)s)"
             else
-              "OK\t\(.id)\t\(.run_attempt)\t\(.html_url // "")"
+              "OK\t\(.id)\t\(.run_attempt)\t\((.pull_requests // []) | length)\t\(.html_url // "")"
             end
         end
     end
@@ -442,8 +445,47 @@ verify_candidate_run() {
     return 1
   fi
 
-  local run_id run_attempt run_url
-  IFS=$'\t' read -r _ run_id run_attempt run_url <<<"$detail_verdict"
+  local run_id run_attempt pr_list_len run_url
+  IFS=$'\t' read -r _ run_id run_attempt pr_list_len run_url <<<"$detail_verdict"
+
+  # GitHub clears run.pull_requests to [] after a PR is merged and its branch is
+  # deleted (even for same-repo non-fork PRs). When empty on a PR run, verify via
+  # /commits/<pr_head_sha>/pulls that EVERY PR associated with pr_head_sha is
+  # this exact main-targeted PR in $REPO so a run from a competing non-main PR
+  # can never be reused.
+  if [ "$mode" = "pr" ] && [ "$pr_list_len" -eq 0 ]; then
+    local head_pulls_raw="$WORK_DIR/head-pulls-${run_id}.raw"
+    local head_pulls_file="$WORK_DIR/head-pulls-${run_id}.json"
+    gh_api_get "repos/${REPO}/commits/${target_sha}/pulls?per_page=100" 1 "$head_pulls_raw"
+    if ! jq -s '[ .[] | (if type == "array" then .[] else error("malformed head pulls payload") end) ]' \
+      "$head_pulls_raw" >"$head_pulls_file" 2>"$WORK_DIR/jq.err"; then
+      die_err "failed parsing pulls for PR head commit ${target_sha}: $(cat "$WORK_DIR/jq.err")"
+    fi
+    local head_pulls_verdict
+    if ! head_pulls_verdict="$(jq -r \
+      --arg repo "$REPO" \
+      --argjson pr_num "$pr_num" \
+      '
+      if (type != "array" or length == 0) then
+        "FAIL\tno PRs associated with head commit while run.pull_requests is empty"
+      elif (all(.[]; type == "object"
+                and .number == $pr_num
+                and .base != null
+                and .base.ref == "main"
+                and .base.repo != null
+                and .base.repo.full_name == $repo) | not) then
+        "FAIL\thead commit has competing or non-main PR(s) while run.pull_requests is empty"
+      else
+        "OK"
+      end
+      ' "$head_pulls_file" 2>"$WORK_DIR/jq.err")"; then
+      die_err "failed evaluating pulls for PR head commit ${target_sha}: $(cat "$WORK_DIR/jq.err")"
+    fi
+    if [ "$head_pulls_verdict" != "OK" ]; then
+      VERIFY_ERR="run ${run_id}: ${head_pulls_verdict#FAIL$'\t'}"
+      return 1
+    fi
+  fi
 
   # Sanitize/validate run_url strictly so no untrusted markup or cross-repo URL enters summaries/notes.
   local expected_url="https://github.com/${REPO}/actions/runs/${run_id}"
@@ -646,8 +688,10 @@ pr_pick="$(jq -r \
           "FAIL\tPR has invalid number"
         elif (($pr.head.sha | type) != "string" or ($pr.head.sha | test("^[0-9a-f]{40}$") | not)) then
           "FAIL\tPR #\($pr.number) has invalid head SHA"
+        elif (($pr.head.ref | type) != "string" or ($pr.head.ref | length) == 0) then
+          "FAIL\tPR #\($pr.number) missing head branch ref"
         else
-          "OK\t\($pr.number)\t\($pr.head.sha)"
+          "OK\t\($pr.number)\t\($pr.head.sha)\t\($pr.head.ref)"
         end
     end
   ' "$pulls_file")"
@@ -656,7 +700,7 @@ if [ "${pr_pick%%$'\t'*}" != "OK" ]; then
   fail_not_green "${pr_pick#FAIL$'\t'}"
 fi
 
-IFS=$'\t' read -r _ pr_number pr_head_sha <<<"$pr_pick"
+IFS=$'\t' read -r _ pr_number pr_head_sha pr_head_ref <<<"$pr_pick"
 
 # Exact git tree equality between RELEASE_SHA and pr.head.sha.
 release_tree="$(fetch_commit_tree "$SHA")"
@@ -670,6 +714,7 @@ pr_run_pick="$(jq -r \
   --arg repo "$REPO" \
   --arg wf_path "$WF_PATH" \
   --arg pr_head_sha "$pr_head_sha" \
+  --arg pr_head_ref "$pr_head_ref" \
   --argjson pr_num "$pr_number" \
   '
   def parse_iso:
@@ -685,13 +730,13 @@ pr_run_pick="$(jq -r \
         and .repository.full_name == $repo
         and .path == $wf_path
         and .head_sha == $pr_head_sha
+        and .head_branch == $pr_head_ref
         and .event == "pull_request"
         and .head_repository != null
         and .head_repository.full_name == $repo
         and .head_repository.fork == false
         and (.pull_requests | type) == "array"
-        and (.pull_requests | length) > 0
-        and any(.pull_requests[]; .number == $pr_num)
+        and ((.pull_requests | length) == 0 or any(.pull_requests[]; .number == $pr_num))
       )
   ] as $rows
   | if ($rows | length) == 0 then
@@ -712,7 +757,7 @@ if [ "${pr_run_pick%%$'\t'*}" != "FOUND" ]; then
 fi
 
 IFS=$'\t' read -r _ pr_run_id pr_run_attempt <<<"$pr_run_pick"
-if verify_candidate_run "pr" "$pr_head_sha" "$pr_run_id" "$pr_run_attempt" "$pr_number"; then
+if verify_candidate_run "pr" "$pr_head_sha" "$pr_run_id" "$pr_run_attempt" "$pr_number" "$pr_head_ref"; then
   reason="verified PR #${pr_number} pull_request run ${VERIFY_RUN_ID} (attempt ${VERIFY_RUN_ATTEMPT}, tree matches release SHA)"
   emit_result true "pr-reuse" "$pr_number" "$pr_head_sha" "$VERIFY_RUN_ID" "$VERIFY_RUN_ATTEMPT" "$VERIFY_RUN_URL" "$reason"
   exit 0

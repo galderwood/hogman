@@ -205,12 +205,15 @@ jobs:
           # If a promoted latest release already carries a signed serial, require strict monotonicity.
           if [ "$non_pre_count" != "0" ]; then
             lat_tag="$(jq -r '.tagName // empty' <<<"$cur_latest")"
+            [ -n "$lat_tag" ] || { echo "promote: could not resolve current latest tagName" >&2; exit 1; }
             lat_work="$work/cur-latest"
             mkdir -p "$lat_work"
-            if gh release download "$lat_tag" --repo "$GITHUB_REPOSITORY" \
-                --pattern "hogman-SHA256SUMS*" --dir "$lat_work" >/dev/null 2>&1 \
-                && [ -f "$lat_work/hogman-SHA256SUMS" ] \
-                && grep -q '^# hogman-release-serial: ' "$lat_work/hogman-SHA256SUMS"; then
+            gh release download "$lat_tag" --repo "$GITHUB_REPOSITORY" \
+              --pattern "hogman-SHA256SUMS*" --dir "$lat_work" \
+              || { echo "promote: failed downloading hogman-SHA256SUMS* from current latest $lat_tag" >&2; exit 1; }
+            [ -f "$lat_work/hogman-SHA256SUMS" ] \
+              || { echo "promote: current latest $lat_tag is missing hogman-SHA256SUMS" >&2; exit 1; }
+            if grep -q '^# hogman-release-serial: ' "$lat_work/hogman-SHA256SUMS"; then
               lat_meta="$(cd core && GOPROXY=off CGO_ENABLED=0 go run ./join/cmd/release-sig verify \
                 --in "$lat_work/hogman-SHA256SUMS" \
                 --ed-sig "$lat_work/hogman-SHA256SUMS.sig" \
@@ -222,6 +225,8 @@ jobs:
               [ "$cand_serial" -gt "$lat_serial" ] \
                 || { echo "promote: refusing rollback — candidate serial $cand_serial <= current latest $lat_tag serial $lat_serial" >&2; exit 1; }
               echo "verified signed release serial $cand_serial > current latest $lat_tag serial $lat_serial"
+            else
+              echo "note: current latest $lat_tag predates signed '# hogman-release-serial:' metadata (pre-HGA-017 bootstrap transition); skipping serial delta check"
             fi
           fi
 

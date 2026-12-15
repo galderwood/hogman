@@ -178,6 +178,7 @@ def make_pr(
     number: int = 46,
     merge_sha: str = MAIN_SHA,
     head_sha: str = PR_HEAD_SHA,
+    head_ref: str = "feat/example",
     merged_at: str | None = "2026-12-13T11:30:00Z",
     state: str = "closed",
     draft: bool = False,
@@ -195,6 +196,7 @@ def make_pr(
         "base": {"ref": base_ref, "repo": {"full_name": base_repo}},
         "head": {
             "sha": head_sha,
+            "ref": head_ref,
             "repo": None if head_repo is None else {"full_name": head_repo, "fork": head_fork},
         },
     }
@@ -250,6 +252,14 @@ if path_part == f"repos/{REPO}/commits/{MAIN_SHA}/pulls":
     if case == "pr-deleted-head-repo":
         emit([make_pr(head_repo=None)])
     emit([make_pr()])
+
+# 2b. Pulls lookup for PR head commit (used when run.pull_requests is empty after merge/branch delete)
+if path_part == f"repos/{REPO}/commits/{PR_HEAD_SHA}/pulls":
+    if case == "pr-empty-pull-requests-competing-pr":
+        emit([make_pr(number=46, base_ref="main"), make_pr(number=99, base_ref="staging")])
+    if case == "pr-empty-pull-requests-no-head-pulls":
+        emit([])
+    emit([make_pr(number=46, base_ref="main")])
 
 # 3. Workflow runs list: repos/{repo}/actions/workflows/{wf}/runs
 if path_part.startswith(f"repos/{REPO}/actions/workflows/") and path_part.endswith("/runs"):
@@ -392,7 +402,11 @@ if path_part.startswith(f"repos/{REPO}/actions/workflows/") and path_part.endswi
             emit({"total_count": 1, "workflow_runs": [
                 make_run(wf_base_id + 46, wf, PR_HEAD_SHA, pr_numbers=[46])
             ]})
-        if case == "pr-empty-pull-requests":
+        if case in (
+            "pr-empty-pull-requests-pass",
+            "pr-empty-pull-requests-competing-pr",
+            "pr-empty-pull-requests-no-head-pulls",
+        ):
             emit({"total_count": 1, "workflow_runs": [
                 make_run(wf_base_id + 47, wf, PR_HEAD_SHA, pr_numbers=[])
             ]})
@@ -403,6 +417,14 @@ if path_part.startswith(f"repos/{REPO}/actions/workflows/") and path_part.endswi
         if case in ("pr-missing-job-started-at", "pr-missing-job-completed-at"):
             emit({"total_count": 1, "workflow_runs": [
                 make_run(wf_base_id + 49, wf, PR_HEAD_SHA, pr_numbers=[46])
+            ]})
+        if case == "pr-mismatched-head-branch":
+            emit({"total_count": 1, "workflow_runs": [
+                make_run(wf_base_id + 50, wf, PR_HEAD_SHA, branch="other/branch", pr_numbers=[46])
+            ]})
+        if case == "pr-mismatched-head-branch-live":
+            emit({"total_count": 1, "workflow_runs": [
+                make_run(wf_base_id + 51, wf, PR_HEAD_SHA, branch="feat/example", pr_numbers=[46])
             ]})
         emit({"total_count": 0, "workflow_runs": []})
 
@@ -454,10 +476,14 @@ if path_part.startswith(f"repos/{REPO}/actions/runs/") and "/attempts/" not in p
         emit(make_run(run_id, wf, PR_HEAD_SHA, pr_numbers=[46], html_url="https://evil.example/actions/runs/1"))
     if rem == 46:
         emit(make_run(run_id, wf, PR_HEAD_SHA, head_repo=None, pr_numbers=[46]))
+    if rem == 47:
+        emit(make_run(run_id, wf, PR_HEAD_SHA, pr_numbers=[]))
     if rem == 48:
         emit(make_run(run_id, wf, PR_HEAD_SHA, pr_numbers=[]))
     if rem == 49:
         emit(make_run(run_id, wf, PR_HEAD_SHA, pr_numbers=[46]))
+    if rem == 51:
+        emit(make_run(run_id, wf, PR_HEAD_SHA, branch="other/branch", pr_numbers=[46]))
 
 # 5. Paginated attempt jobs: repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs
 if "/attempts/" in path_part and path_part.endswith("/jobs"):
@@ -691,8 +717,12 @@ run_case "Wrong PR number in run.pull_requests rejected" "pr-wrong-pr-number" "e
 run_case "Unexpected external html_url rejected" "pr-bad-url" "e2e.yml" 1 "none" "false"
 run_case "Null head_repository on PR run list rejected (HGA-046)" "pr-null-head-repo" "e2e.yml" 1 "none" "false"
 run_case "Null head_repository on live PR run detail rejected (HGA-046)" "pr-null-head-repo-live" "e2e.yml" 1 "none" "false"
-run_case "Empty pull_requests on PR run list rejected (HGA-046)" "pr-empty-pull-requests" "e2e.yml" 1 "none" "false"
-run_case "Empty pull_requests on live PR run detail rejected (HGA-046)" "pr-empty-pull-requests-live" "e2e.yml" 1 "none" "false"
+run_case "Empty pull_requests on merged PR with single main PR passes (HGA-046)" "pr-empty-pull-requests-pass" "e2e.yml" 0 "pr-reuse" "true"
+run_case "Empty pull_requests on live detail with single main PR passes (HGA-046)" "pr-empty-pull-requests-live" "e2e.yml" 0 "pr-reuse" "true"
+run_case "Empty pull_requests with competing non-main PR on head SHA rejected (HGA-046)" "pr-empty-pull-requests-competing-pr" "e2e.yml" 1 "none" "false"
+run_case "Empty pull_requests with no head-commit PRs rejected (HGA-046)" "pr-empty-pull-requests-no-head-pulls" "e2e.yml" 1 "none" "false"
+run_case "Mismatched head_branch on PR run list rejected (HGA-046)" "pr-mismatched-head-branch" "e2e.yml" 1 "none" "false"
+run_case "Mismatched head_branch on live PR run detail rejected (HGA-046)" "pr-mismatched-head-branch-live" "e2e.yml" 1 "none" "false"
 run_case "Missing job started_at timestamp rejected (HGA-046)" "pr-missing-job-started-at" "e2e.yml" 1 "none" "false"
 run_case "Missing job completed_at timestamp rejected (HGA-046)" "pr-missing-job-completed-at" "e2e.yml" 1 "none" "false"
 
@@ -989,7 +1019,7 @@ if path_part == f"repos/{{REPO}}/commits/{{REL_SHA}}/pulls":
         "number": 46, "state": "closed", "draft": False,
         "merged_at": NOW_ISO, "merge_commit_sha": REL_SHA,
         "base": {{"ref": "main", "repo": {{"full_name": REPO}}}},
-        "head": {{"sha": PR_SHA, "repo": {{"full_name": REPO, "fork": False}}}},
+        "head": {{"sha": PR_SHA, "ref": "feat/x", "repo": {{"full_name": REPO, "fork": False}}}},
     }}])
 if path_part.startswith(f"repos/{{REPO}}/actions/workflows/") and path_part.endswith("/runs"):
     wf = path_part.split("/")[-2]

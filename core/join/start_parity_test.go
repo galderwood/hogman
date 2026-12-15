@@ -63,8 +63,16 @@ func TestStartScriptsReleaseKeyParityAndHardening(t *testing.T) {
 	if strings.Count(psSrc, "$HogmanBakedHost = ''") != 1 {
 		t.Fatal("core/join-page/start.ps1 must contain unique $HogmanBakedHost = '' placeholder")
 	}
+	if strings.Contains(psSrc, "[System.Management.Automation.PSTypeName]'HogmanStartEd25519V1'.Type") {
+		t.Fatal("core/join-page/start.ps1 has unparenthesized [PSTypeName]'...'.Type cast (crashes under Set-StrictMode -Version Latest)")
+	}
+	if strings.Contains(psSrc, "$nextUri.AbsoluteUri") {
+		t.Fatal("core/join-page/start.ps1 must use $nextUri.OriginalString (not .AbsoluteUri) to preserve signed CDN redirect query escaping")
+	}
 	for _, want := range []string{
+		"([System.Management.Automation.PSTypeName]'HogmanStartEd25519V1').Type",
 		"Verify-SumsEd25519",
+		"$sumsInfo.Length -gt 65536",
 		"HogmanStartEd25519V1",
 		"27742317777372353535851937790883648493",
 		"15112221349535400772501151409588531511454012693041857206046113283949847762202",
@@ -72,6 +80,9 @@ func TestStartScriptsReleaseKeyParityAndHardening(t *testing.T) {
 		"objects.githubusercontent.com",
 		"release-assets.githubusercontent.com",
 		"refusing redirect to untrusted host",
+		"refusing redirect to non-default port",
+		`$redirUrl -match '[\s\x00-\x1f]'`,
+		"$nextUri.OriginalString",
 		"--tlsv1.2",
 		"SHA256SUMS.sig",
 	} {

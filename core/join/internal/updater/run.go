@@ -411,17 +411,12 @@ func printDryRun(plan *Plan, st *updateAssessment, statuses map[string]penapi.Pe
 }
 
 func checkSharedBinaryDowngrade(plan *Plan, st *updateAssessment, configBase, selfPath, verifiedSrc, binName string, manifest VerifiedManifest, localSerial ReleaseSerialState, allowDowngrade bool) error {
-	if plan == nil || allowDowngrade {
+	if plan == nil {
 		return nil
 	}
-	if manifest.Serial > 0 {
-		if err := CheckManifestAntiRollback(manifest, localSerial, "", false); err != nil {
-			return err
-		}
-	}
 
-	// When a new binary was downloaded from a signed manifest, bind its
-	// runtime --version output to the signed manifest version before installing.
+	// Always bind a downloaded binary's runtime --version output to the signed
+	// manifest version before installing — even under --allow-downgrade.
 	downloadedVer := QueryBinaryVersion(verifiedSrc)
 	if st.selfNeedsUpdate && manifest.Version != "" {
 		if downloadedVer == "" {
@@ -429,6 +424,15 @@ func checkSharedBinaryDowngrade(plan *Plan, st *updateAssessment, configBase, se
 		}
 		if downloadedVer != manifest.Version {
 			return clierr.Errorf("downloaded %s reported version %q, expected signed manifest version %q; refusing update", binName, downloadedVer, manifest.Version)
+		}
+	}
+
+	if allowDowngrade {
+		return nil
+	}
+	if manifest.Serial > 0 {
+		if err := CheckManifestAntiRollback(manifest, localSerial, "", false); err != nil {
+			return err
 		}
 	}
 

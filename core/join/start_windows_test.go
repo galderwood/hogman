@@ -721,6 +721,12 @@ if (-not ($v1 -and $v2 -and $v3)) { throw "RFC 8032 vector failed: $v1 $v2 $v3" 
 			if err == nil || !strings.Contains(out, "refusing non-HTTPS or credentialed redirect target") {
 				t.Fatalf("case 12c (HTTP downgrade redirect) must fail closed, err=%v out=%s", err, out)
 			}
+			out, _, err = runStart(redirHome, map[string]string{
+				"FAKE_REDIRECT_BASE": "https://objects.githubusercontent.com:8443/release",
+			}, "-InstallOnly")
+			if err == nil || !strings.Contains(out, "refusing redirect to non-default port 8443") {
+				t.Fatalf("case 12d (non-default port redirect) must fail closed, err=%v out=%s", err, out)
+			}
 		})
 	}
 }

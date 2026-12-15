@@ -227,3 +227,30 @@ func TestUpdateRefusesUnsignedLatestManifestSubstitutionAndRollback(t *testing.T
 		t.Fatalf("--allow-downgrade dry-run failed unexpectedly: %v", err)
 	}
 }
+
+func TestAllowDowngradeStillEnforcesDownloadedBinaryVersionBinding(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake binary helper requires POSIX /bin/sh")
+	}
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "hogman-downloaded")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\necho 'hogman 2026.12.10-1111111 (linux/amd64)'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plan := &Plan{FromRelease: true}
+	st := &updateAssessment{selfNeedsUpdate: true}
+	local := ReleaseSerialState{Serial: 500, Version: "2026.12.14-bbbbbbb"}
+
+	// Mismatched downloaded binary --version MUST still fail even with allowDowngrade=true.
+	badManifest := VerifiedManifest{Version: "2026.12.11-2222222", Serial: 400}
+	err := checkSharedBinaryDowngrade(plan, st, dir, filepath.Join(dir, "self"), fakeBin, "hogman-Linux-x86_64", badManifest, local, true)
+	if err == nil || !strings.Contains(err.Error(), "expected signed manifest version") {
+		t.Fatalf("mismatched version under --allow-downgrade err = %v, want version mismatch refusal", err)
+	}
+
+	// Matching downloaded binary --version under --allow-downgrade succeeds.
+	goodManifest := VerifiedManifest{Version: "2026.12.10-1111111", Serial: 400}
+	if err := checkSharedBinaryDowngrade(plan, st, dir, filepath.Join(dir, "self"), fakeBin, "hogman-Linux-x86_64", goodManifest, local, true); err != nil {
+		t.Fatalf("matching version under --allow-downgrade failed: %v", err)
+	}
+}

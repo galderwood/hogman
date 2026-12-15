@@ -139,18 +139,55 @@ check "... and new agent loads alice.$ZONE" retry 20 alice_via
 # skip the 60s online wait for it, and must still migrate the healthy pen.
 DAVE_SRV_CID="$(dc ps -q dave-server)"
 REL_FUTURE_VER="2099.01.01-bbbbbbb"
-run dave-server mkdir -p "/tmp/rel/latest/download" "/tmp/rel/download/v${REL_FUTURE_VER}" "/tmp/rel/download/v2020.01.01"
 if [ -d "$SRC/prebuilt/test-bins/rel-2099" ]; then
+  run dave-server mkdir -p "/tmp/rel/latest/download" "/tmp/rel/download/v${REL_FUTURE_VER}" "/tmp/rel/download/v2020.01.01"
   for relf in hogman-Linux-x86_64 hogman-SHA256SUMS hogman-SHA256SUMS.sig hogman-SHA256SUMS.mldsa87.sig; do
     docker cp "$SRC/prebuilt/test-bins/rel-2099/$relf" "$DAVE_SRV_CID:/tmp/rel/download/v${REL_FUTURE_VER}/$relf"
   done
 else
-  run dave-server sh -c '
-    cp /dl/SHA256SUMS "/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS"
-    cp /dl/SHA256SUMS.sig "/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS.sig"
-    cp /dl/SHA256SUMS.mldsa87.sig "/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS.mldsa87.sig"
-    cp /dl/hogman-* "/tmp/rel/download/v'"$REL_FUTURE_VER"'/"
-  '
+  # Local non-prebuilt fallback: keep the served tag matched to /dl/SHA256SUMS's
+  # signed '# hogman-release-version:' header when already stamped, or stamp (and
+  # optionally re-sign via E2E_SIGNING_KEYS_DIR) with REL_FUTURE_VER so HGA-017
+  # manifest version/serial checks stay aligned.
+  dl_signed_ver="$(run dave-server awk '/^# hogman-release-version:[[:space:]]+/ { print $3; exit }' /dl/SHA256SUMS 2>/dev/null | tr -d '\r' || true)"
+  if [ -n "$dl_signed_ver" ]; then
+    REL_FUTURE_VER="$dl_signed_ver"
+    run dave-server mkdir -p "/tmp/rel/latest/download" "/tmp/rel/download/v${REL_FUTURE_VER}" "/tmp/rel/download/v2020.01.01"
+    run dave-server sh -c '
+      cp /dl/SHA256SUMS "/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS"
+      cp /dl/SHA256SUMS.sig "/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS.sig"
+      cp /dl/SHA256SUMS.mldsa87.sig "/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS.mldsa87.sig"
+      cp /dl/hogman-* "/tmp/rel/download/v'"$REL_FUTURE_VER"'/"
+    '
+  else
+    run dave-server mkdir -p "/tmp/rel/latest/download" "/tmp/rel/download/v${REL_FUTURE_VER}" "/tmp/rel/download/v2020.01.01"
+    fallback_serial="$(( $(date -u +%s) + 1000 ))"
+    fallback_dir="$WORK/rel-fallback"
+    mkdir -p "$fallback_dir"
+    run dave-server cat /dl/SHA256SUMS > "$fallback_dir/hogman-SHA256SUMS.raw"
+    {
+      printf '# hogman-release-version: %s\n' "$REL_FUTURE_VER"
+      printf '# hogman-release-serial: %s\n' "$fallback_serial"
+      awk '!/^[[:space:]]*#/' "$fallback_dir/hogman-SHA256SUMS.raw"
+    } > "$fallback_dir/hogman-SHA256SUMS"
+    if [ -n "${E2E_SIGNING_KEYS_DIR:-}" ] && [ -f "$E2E_SIGNING_KEYS_DIR/ed25519.key.pem" ] && [ -f "$E2E_SIGNING_KEYS_DIR/mldsa87.seed.pem" ]; then
+      (cd "$REPO/core" && CGO_ENABLED=0 go run ./join/cmd/release-sig sign \
+        --ed25519-key "$E2E_SIGNING_KEYS_DIR/ed25519.key.pem" \
+        --mldsa87-key "$E2E_SIGNING_KEYS_DIR/mldsa87.seed.pem" \
+        --version "$REL_FUTURE_VER" \
+        --serial "$fallback_serial" \
+        --in "$fallback_dir/hogman-SHA256SUMS")
+      docker cp "$fallback_dir/hogman-SHA256SUMS.sig" "$DAVE_SRV_CID:/tmp/rel/download/v${REL_FUTURE_VER}/hogman-SHA256SUMS.sig"
+      docker cp "$fallback_dir/hogman-SHA256SUMS.mldsa87.sig" "$DAVE_SRV_CID:/tmp/rel/download/v${REL_FUTURE_VER}/hogman-SHA256SUMS.mldsa87.sig"
+    else
+      run dave-server sh -c '
+        [ -f /dl/SHA256SUMS.sig ] && cp /dl/SHA256SUMS.sig "/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS.sig" || true
+        [ -f /dl/SHA256SUMS.mldsa87.sig ] && cp /dl/SHA256SUMS.mldsa87.sig "/tmp/rel/download/v'"$REL_FUTURE_VER"'/hogman-SHA256SUMS.mldsa87.sig" || true
+      '
+    fi
+    docker cp "$fallback_dir/hogman-SHA256SUMS" "$DAVE_SRV_CID:/tmp/rel/download/v${REL_FUTURE_VER}/hogman-SHA256SUMS"
+    run dave-server sh -c 'cp /dl/hogman-* "/tmp/rel/download/v'"$REL_FUTURE_VER"'/"'
+  fi
 fi
 docker exec -d "$DAVE_SRV_CID" sh -c '
   set -e

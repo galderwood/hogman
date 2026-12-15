@@ -222,13 +222,21 @@ func ValidateHandle(handle string) error {
 	return nil
 }
 
+// reservedSubPenSlugs lists product/domain slugs forbidden specifically for sub-pens
+// in addition to IsReservedSiteLabel and the admin-* prefix.
+var reservedSubPenSlugs = map[string]bool{
+	"hogman": true,
+	"hog":    true,
+	"pen":    true,
+}
+
 // ValidateSubPenSlug checks that slug matches the strict 2-32 char ASCII
 // grammar and is not a reserved network label or "admin-*".
 func ValidateSubPenSlug(slug string) error {
 	if !handleRE.MatchString(slug) {
 		return fmt.Errorf("%w: invalid sub-pen slug %q", ErrInvalidSchema, slug)
 	}
-	if IsReservedSiteLabel(slug) || strings.HasPrefix(slug, "admin-") {
+	if IsReservedSiteLabel(slug) || reservedSubPenSlugs[slug] || strings.HasPrefix(slug, "admin-") {
 		return fmt.Errorf("%w: sub-pen slug %q is reserved", ErrInvalidSchema, slug)
 	}
 	return nil

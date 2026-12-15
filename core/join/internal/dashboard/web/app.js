@@ -49,6 +49,9 @@
     "search",
     "join",
     "admin",
+    "hogman",
+    "hog",
+    "pen",
     "_acme-challenge",
   ]);
 

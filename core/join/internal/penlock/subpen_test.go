@@ -60,6 +60,9 @@ func TestValidateSubPenSlug(t *testing.T) {
 		"registrar",
 		"search",
 		"join",
+		"hogman",
+		"hog",
+		"pen",
 		"_acme-challenge",
 	}
 	for _, s := range invalid {

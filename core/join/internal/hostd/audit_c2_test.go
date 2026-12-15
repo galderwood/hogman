@@ -379,7 +379,7 @@ type hostProofRetryVerifier struct {
 	synced  *atomic.Bool
 }
 
-func (v *hostProofRetryVerifier) IsLocked() bool                       { return true }
+func (v *hostProofRetryVerifier) IsLocked() bool                           { return true }
 func (v *hostProofRetryVerifier) CoreNodePubKey() [penlock.PubKeySize]byte { return v.corePub }
 func (v *hostProofRetryVerifier) TKAStateID() ([penlock.StateIDSize]byte, error) {
 	return [penlock.StateIDSize]byte{}, nil
@@ -732,8 +732,10 @@ type revocableVerifier struct {
 	revoked *atomic.Bool
 }
 
-func (v *revocableVerifier) IsLocked() bool                       { return v.inner.IsLocked() }
-func (v *revocableVerifier) CoreNodePubKey() [penlock.PubKeySize]byte { return v.inner.CoreNodePubKey() }
+func (v *revocableVerifier) IsLocked() bool { return v.inner.IsLocked() }
+func (v *revocableVerifier) CoreNodePubKey() [penlock.PubKeySize]byte {
+	return v.inner.CoreNodePubKey()
+}
 func (v *revocableVerifier) VerifyShareCaller(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
 	if v.revoked.Load() {
 		return verify.VerifiedDevice{}, verify.ErrRevoked
@@ -808,8 +810,10 @@ type selfRevocableVerifier struct {
 	selfRevoked *atomic.Bool
 }
 
-func (v *selfRevocableVerifier) IsLocked() bool                       { return v.inner.IsLocked() }
-func (v *selfRevocableVerifier) CoreNodePubKey() [penlock.PubKeySize]byte { return v.inner.CoreNodePubKey() }
+func (v *selfRevocableVerifier) IsLocked() bool { return v.inner.IsLocked() }
+func (v *selfRevocableVerifier) CoreNodePubKey() [penlock.PubKeySize]byte {
+	return v.inner.CoreNodePubKey()
+}
 func (v *selfRevocableVerifier) VerifyShareCaller(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
 	return v.inner.VerifyShareCaller(nodePub, nowUnix)
 }
@@ -1038,11 +1042,11 @@ func TestDeferredConsoleNameClaimAndCertOnPendingNKS(t *testing.T) {
 			factoryCalled.Add(1)
 			factoryFQDN.Store(consoleFQDN)
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusOK)
-			}), func() error {
-				factoryClosed.Add(1)
-				return nil
-			}, nil
+					w.WriteHeader(http.StatusOK)
+				}), func() error {
+					factoryClosed.Add(1)
+					return nil
+				}, nil
 		})
 		if err := d.Start(context.Background()); err != nil {
 			t.Fatal(err)

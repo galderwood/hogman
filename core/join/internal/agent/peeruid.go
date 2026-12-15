@@ -170,9 +170,9 @@ const (
 	darwinOffSoUID       = 252
 	darwinOffTState      = 292
 
-	darwinInpIPv4       = 0x1
-	darwinInpIPv6       = 0x2
-	darwinTCPSEstab     = 4
+	darwinInpIPv4   = 0x1
+	darwinInpIPv6   = 0x2
+	darwinTCPSEstab = 4
 )
 
 // parseDarwinTCPPCBList64 parses the raw output of sysctl net.inet.tcp.pcblist64

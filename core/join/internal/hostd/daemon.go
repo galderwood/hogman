@@ -38,20 +38,20 @@ import (
 )
 
 const (
-	hostdDefaultConsoleNoteFallback = "Connected computer"
-	hostdDefaultConsoleNoteMaxRunes = 64
-	hostdPinSyncPollAttempts        = 30
-	hostdPinSyncPollInterval        = time.Second
-	hostdPenLockSyncInterval        = 5 * time.Minute
-	hostdRollbackAPITimeout         = 10 * time.Second
+	hostdDefaultConsoleNoteFallback  = "Connected computer"
+	hostdDefaultConsoleNoteMaxRunes  = 64
+	hostdPinSyncPollAttempts         = 30
+	hostdPinSyncPollInterval         = time.Second
+	hostdPenLockSyncInterval         = 5 * time.Minute
+	hostdRollbackAPITimeout          = 10 * time.Second
 	hostdMeshUpTimeout               = 2 * time.Minute
 	hostdNameClaimRetryWindow        = 90 * time.Second
 	hostdDeferredConsoleRetryInitial = 2 * time.Second
 	hostdDeferredConsoleRetryMax     = 15 * time.Second
 	wgInternalMaxConnsPerPeerIP      = 8
-	wgInternalMaxTotalConns     = 64
-	wgInternalReadTimeout       = 10 * time.Second
-	wgInternalWriteTimeout      = 10 * time.Second
+	wgInternalMaxTotalConns          = 64
+	wgInternalReadTimeout            = 10 * time.Second
+	wgInternalWriteTimeout           = 10 * time.Second
 	// hostdTrialOwnerPlaceholderUID is used strictly for pre-enrollment
 	// LifecycleState invariant checks when OwnerMemberUID will be resolved from
 	// GET /api/me after connecting to the mesh.
@@ -295,11 +295,11 @@ func (r *penRunner) close() error {
 // one isolated per-pen MultiCertManager, one strict SNI==Host Router, and
 // optional Pen Lock verification + :41645 revlog gossip per connected pen).
 type Daemon struct {
-	hostsBase          string
-	routerCfg          RouterConfig
-	logger             *slog.Logger
-	now                func() time.Time
-	openPenRuntime     PenRuntimeOpener
+	hostsBase                   string
+	routerCfg                   RouterConfig
+	logger                      *slog.Logger
+	now                         func() time.Time
+	openPenRuntime              PenRuntimeOpener
 	usingDefaultRT              bool
 	newHostCertManager          func(share.ACMEConfig) (HostCertHandle, error)
 	deferredConsoleRetryInitial time.Duration
@@ -318,9 +318,9 @@ type Daemon struct {
 	consoleHandlerFactory func(consoleFQDN string) (http.Handler, func() error, error)
 	consoleFactoryCloser  func() error
 	state                 *LifecycleState
-	configs        map[string]*PenConfig
-	runners        map[string]*penRunner
-	ipc            *ipcServer
+	configs               map[string]*PenConfig
+	runners               map[string]*penRunner
+	ipc                   *ipcServer
 }
 
 // NewDaemon loads persisted hostd.json and per-pen pen.json files under

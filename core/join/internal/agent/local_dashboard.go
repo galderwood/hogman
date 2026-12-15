@@ -35,10 +35,10 @@ const (
 )
 
 var (
-	localDashboardGatePollInterval    = 500 * time.Millisecond
-	localDashboardNonRetryableBackoff = 15 * time.Minute
-	localDashboardRetryLoopPause      = 5 * time.Second
-	localDashboardWatchPollInterval   = 1 * time.Second
+	localDashboardGatePollInterval       = 500 * time.Millisecond
+	localDashboardNonRetryableBackoff    = 15 * time.Minute
+	localDashboardRetryLoopPause         = 5 * time.Second
+	localDashboardWatchPollInterval      = 1 * time.Second
 	localDashboardCertReloadInterval     = 30 * time.Second
 	localDashboardLockRetryInterval      = 30 * time.Second
 	localDashboardPendingPenLockInterval = 30 * time.Second

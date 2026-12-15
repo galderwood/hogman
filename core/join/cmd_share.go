@@ -72,16 +72,16 @@ type sealedShareDaemon interface {
 }
 
 type shareRunner struct {
-	ui               *ui.UI
-	hostsBase        func() string
-	configBase       func() string
-	verboseFn        func() bool
-	ipcStatus        func(ctx context.Context, hostsBase string) (hostd.DaemonStatus, error)
-	ipcAddShare      func(ctx context.Context, hostsBase, zone string, spec hostd.ShareSpec) (*hostd.ShareAddResult, error)
-	ipcStopShare     func(ctx context.Context, hostsBase, zone, fqdn string) error
-	probeUpstreamTLS func(ctx context.Context, target, serverName string, identityHeaders bool) (*share.UpstreamTLSProbeResult, error)
-	openSealedDaemon func(stateDir string, logger *slog.Logger) (sealedShareDaemon, error)
-	waitSignal       func(ctx context.Context) error
+	ui                      *ui.UI
+	hostsBase               func() string
+	configBase              func() string
+	verboseFn               func() bool
+	ipcStatus               func(ctx context.Context, hostsBase string) (hostd.DaemonStatus, error)
+	ipcAddShare             func(ctx context.Context, hostsBase, zone string, spec hostd.ShareSpec) (*hostd.ShareAddResult, error)
+	ipcStopShare            func(ctx context.Context, hostsBase, zone, fqdn string) error
+	probeUpstreamTLS        func(ctx context.Context, target, serverName string, identityHeaders bool) (*share.UpstreamTLSProbeResult, error)
+	openSealedDaemon        func(stateDir string, logger *slog.Logger) (sealedShareDaemon, error)
+	waitSignal              func(ctx context.Context) error
 	localEnsureServerDevice func(ctx context.Context, configBase, zone, nodePubHex, deviceLabel string) (attempted bool, err error)
 	localSiteAttest         func(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string, private bool, requestedName string) (attempted bool, err error)
 	localSiteUnshare        func(ctx context.Context, configBase, zone, fqdn string)

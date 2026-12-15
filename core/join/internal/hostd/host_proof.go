@@ -19,12 +19,12 @@ import (
 )
 
 const (
-	hostProofTTL            = 30 * time.Second
-	maxHostProofEntries     = 32
-	maxHostProofBodyBytes   = 4096
-	hostProofRateBurst      = 12.0
-	hostProofRatePerSec     = 2.0
-	hostProofMaxTrackedIPs  = 1024
+	hostProofTTL                  = 30 * time.Second
+	maxHostProofEntries           = 32
+	maxHostProofBodyBytes         = 4096
+	hostProofRateBurst            = 12.0
+	hostProofRatePerSec           = 2.0
+	hostProofMaxTrackedIPs        = 1024
 	hostProofRateEntryTTL         = 5 * time.Minute
 	maxHostProofConcurrent        = 24
 	maxHostProofPerPeerConcurrent = 2

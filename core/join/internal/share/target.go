@@ -85,8 +85,8 @@ var blockedMetadataIPs = map[netip.Addr]bool{
 }
 
 var blockedSharePrefixes = []netip.Prefix{
-	netip.MustParsePrefix("169.254.0.0/16"),     // IPv4 link-local & cloud metadata services
-	netip.MustParsePrefix("fd00:ec2::/32"),      // AWS IPv6 IMDS / VPC metadata prefix
+	netip.MustParsePrefix("169.254.0.0/16"),      // IPv4 link-local & cloud metadata services
+	netip.MustParsePrefix("fd00:ec2::/32"),       // AWS IPv6 IMDS / VPC metadata prefix
 	netip.MustParsePrefix("fd7a:115c:a1e0::/48"), // Tailscale IPv6 ULA mesh prefix
 }
 

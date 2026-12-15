@@ -34,13 +34,13 @@ type HostConfig struct {
 // PenConfig holds one connected pen's non-secret configuration in <base>/<zone>/pen.json.
 // It intentionally never stores auth keys, setup codes, or Pen Lock / TKA signing keys.
 type PenConfig struct {
-	Version        int         `json:"version"`
-	Zone           string      `json:"zone"`
-	LoginServer    string      `json:"login_server"`
-	DNSServer      string      `json:"dns_server,omitempty"`
-	Hostname       string      `json:"hostname,omitempty"`
-	ControlCA      string      `json:"control_ca,omitempty"`
-	PenLocked      bool        `json:"pen_locked"`
+	Version            int         `json:"version"`
+	Zone               string      `json:"zone"`
+	LoginServer        string      `json:"login_server"`
+	DNSServer          string      `json:"dns_server,omitempty"`
+	Hostname           string      `json:"hostname,omitempty"`
+	ControlCA          string      `json:"control_ca,omitempty"`
+	PenLocked          bool        `json:"pen_locked"`
 	OwnerMemberUID     string      `json:"owner_member_uid,omitempty"`
 	ConsoleFQDN        string      `json:"console_fqdn,omitempty"`
 	ConsoleEnabled     bool        `json:"console_enabled"`

@@ -265,17 +265,19 @@ func (c *Controller) StartTunnel(dataDir string, stateKey []byte, zone string, m
 	sniFilter.AttachTunnel(tundev)
 	at.sniFilter = sniFilter
 
-	// Arm Pen Lock fail-closed DNS & SNI gates BEFORE tundev.Start() so zero
-	// outbound traffic can leak before CheckLockPin / VerifyNonFirstGenesisPin.
+	// Arm Pen Lock fail-closed DNS & SNI gates BEFORE tundev.Start() for ALL
+	// pens (locked, pending-join, and unlocked) so zero outbound traffic can
+	// leak before CheckLockPin / VerifyNonFirstGenesisPin /
+	// verifyMobileUnlockedTKAStatus completes.
 	dnsStub.SetPenLock(penLockMgr, func() (bool, bool) {
 		return at.penLockLocked.Load(), at.penLockGatePending.Load()
 	})
+	at.penLockLocked.Store(penLockMgr.IsLocked())
+	at.penLockGatePending.Store(true)
+	// Pass zero coreNodePub pre-gate so zero packets (not even 100.64.0.1:443
+	// or :41645) can escape before verification completes.
+	sniFilter.SetLockState(penLockMgr, penLockMgr.IsLocked(), true, [penlock.PubKeySize]byte{})
 	if penLockMgr.IsLocked() || hasPendingJoin {
-		at.penLockLocked.Store(penLockMgr.IsLocked())
-		at.penLockGatePending.Store(true)
-		// M1: Pass zero coreNodePub pre-gate so zero packets (not even 100.64.0.1:443
-		// or :41645) can escape before CheckLockPin / VerifyNonFirstGenesisPin succeeds.
-		sniFilter.SetLockState(penLockMgr, penLockMgr.IsLocked(), true, [penlock.PubKeySize]byte{})
 		at.penLockSummary = &PenLockSummary{
 			Locked: penLockMgr.IsLocked(),
 			State:  "syncing",
@@ -357,7 +359,7 @@ func (c *Controller) watchTunnel(at *activeTunnel, meta *PenMeta, hadAuthKey boo
 			return false
 		}
 		if n.ErrMessage != nil && *n.ErrMessage != "" {
-			if st := probePenStatusFn(meta.LoginServer, "", meta.ControlCA, 3*time.Second); st.Kind == penapi.PenStatusDeleted {
+			if st := probePenStatusFn(meta.LoginServer, "", effectiveControlCA(meta), 3*time.Second); st.Kind == penapi.PenStatusDeleted {
 				c.setStatusIfActive(at, TunnelStatus{
 					State:      "removed",
 					Zone:       at.zone,

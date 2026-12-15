@@ -122,18 +122,43 @@ func NewEncryptedStateStore(dir, zone string, key []byte) (*EncryptedStateStore,
 	if err != nil {
 		return nil, fmt.Errorf("acquire pen engine lock: %w", err)
 	}
+	return newEncryptedStateStoreWithUnlock(dir, zone, key, unlock)
+}
+
+// newEncryptedStateStoreWithHeldLock opens an encrypted state store when the
+// caller already owns the exclusive <dir>/.engine.lock for the full duration of
+// the store's lifetime. Closing the returned store wipes in-memory keys without
+// releasing the caller's lock.
+func newEncryptedStateStoreWithHeldLock(dir, zone string, key []byte) (*EncryptedStateStore, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, errors.New("state store directory is required")
+	}
+	if err := validateStateKey(key); err != nil {
+		return nil, err
+	}
+	if zone == "" {
+		return nil, errors.New("state store zone is required")
+	}
+	return newEncryptedStateStoreWithUnlock(dir, zone, key, nil)
+}
+
+func newEncryptedStateStoreWithUnlock(dir, zone string, key []byte, unlock func()) (*EncryptedStateStore, error) {
 	keyCopy := make([]byte, StateKeyLen)
 	copy(keyCopy, key)
 	block, err := aes.NewCipher(keyCopy)
 	if err != nil {
 		clear(keyCopy)
-		unlock()
+		if unlock != nil {
+			unlock()
+		}
 		return nil, err
 	}
 	aead, err := cipher.NewGCM(block)
 	if err != nil {
 		clear(keyCopy)
-		unlock()
+		if unlock != nil {
+			unlock()
+		}
 		return nil, err
 	}
 	s := &EncryptedStateStore{

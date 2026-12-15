@@ -141,7 +141,6 @@ func TestShareTargetLocalAndLANPolicy(t *testing.T) {
 		"http://10.0.0.5:8080",
 		"http://172.16.4.10:9000",
 		"http://[fd12:3456:789a::1]:8080",
-		"http://169.254.10.20:8080",
 		"http://cooler-1.local:8080",
 	}
 	for _, in := range allowed {
@@ -151,9 +150,13 @@ func TestShareTargetLocalAndLANPolicy(t *testing.T) {
 	}
 
 	rejected := []string{
+		"http://169.254.10.20:8080",
 		"http://169.254.169.254/latest/meta-data/",
 		"http://169.254.170.2/v2/credentials",
+		"http://169.254.170.23/v1/credentials",
 		"http://[fd00:ec2::254]/latest/meta-data/",
+		"http://[fd00:ec2::1]/",
+		"http://[fd7a:115c:a1e0::1]:8080/",
 		"http://100.100.100.200/latest/meta-data/",
 		"http://metadata.google.internal/computeMetadata/v1/",
 		"http://93.184.216.34/",

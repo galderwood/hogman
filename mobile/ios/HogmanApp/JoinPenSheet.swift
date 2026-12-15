@@ -70,13 +70,18 @@ struct JoinPenSheet: View {
                             .disabled(submitting)
                         }
 
-                        TextField("Join link, pen/code, or Pen Lock token", text: $rawLink)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .disabled(submitting)
-                            .onChange(of: rawLink) { newVal in
-                                validate(newVal)
+                        PasteAwareTextField(
+                            placeholder: "Join link, pen/code, or Pen Lock token",
+                            text: $rawLink,
+                            isDisabled: submitting,
+                            onPaste: { count in
+                                pasteChangeCount = count
+                                submitErr = nil
                             }
+                        )
+                        .onChange(of: rawLink) { newVal in
+                            validate(newVal)
+                        }
 
                         if let summary = parsedSummary {
                             HStack(spacing: 6) {
@@ -247,6 +252,90 @@ struct JoinPenSheet: View {
                 submitting = false
                 submitErr = error.localizedDescription
             }
+        }
+    }
+}
+
+private final class PasteAwareUITextField: UITextField {
+    var onPasteChangeCount: ((Int) -> Void)?
+
+    override func paste(_ sender: Any?) {
+        let before = text ?? ""
+        let count = UIPasteboard.general.changeCount
+        super.paste(sender)
+        let current = text ?? ""
+        if current != before && !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            onPasteChangeCount?(count)
+        }
+    }
+}
+
+private struct PasteAwareTextField: UIViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    let isDisabled: Bool
+    let onPaste: (Int) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> PasteAwareUITextField {
+        let tf = PasteAwareUITextField()
+        tf.placeholder = placeholder
+        tf.autocapitalizationType = .none
+        tf.autocorrectionType = .no
+        tf.spellCheckingType = .no
+        tf.smartQuotesType = .no
+        tf.smartDashesType = .no
+        tf.smartInsertDeleteType = .no
+        tf.returnKeyType = .done
+        tf.clearButtonMode = .whileEditing
+        tf.font = UIFont.preferredFont(forTextStyle: .body)
+        tf.adjustsFontForContentSizeCategory = true
+        tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tf.delegate = context.coordinator
+        tf.addTarget(
+            context.coordinator,
+            action: #selector(Coordinator.editingChanged(_:)),
+            for: .editingChanged
+        )
+        tf.onPasteChangeCount = { count in
+            context.coordinator.handlePaste(count)
+        }
+        return tf
+    }
+
+    func updateUIView(_ uiView: PasteAwareUITextField, context: Context) {
+        context.coordinator.parent = self
+        if uiView.text != text {
+            uiView.text = text
+        }
+        uiView.isEnabled = !isDisabled
+        uiView.textColor = isDisabled ? .secondaryLabel : .label
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: PasteAwareTextField
+
+        init(parent: PasteAwareTextField) {
+            self.parent = parent
+        }
+
+        @objc func editingChanged(_ sender: UITextField) {
+            let newText = sender.text ?? ""
+            if parent.text != newText {
+                parent.text = newText
+            }
+        }
+
+        func handlePaste(_ count: Int) {
+            parent.onPaste(count)
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            textField.resignFirstResponder()
+            return true
         }
     }
 }

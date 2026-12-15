@@ -293,7 +293,7 @@ test("Chrome onProxyError throttles native refresh probes", async (t) => {
   assert.equal(fake.ports[0].posted.filter((m) => m.op === "list_pens").length, 2);
 });
 
-test("Chrome background carries adminHost/adminPort, emits admin PAC route, and clears when paused or disconnected", async (t) => {
+test("Chrome background gates admin PAC route behind per-profile enablement and clears when paused or disconnected", async (t) => {
   const { createChromeBackgroundController } = await loadChromeBackgroundModule(t);
   const fake = makeFakeChrome();
   const ctrl = createChromeBackgroundController(fake.chromeApi, { refreshWaitTimeoutMs: 100 });
@@ -308,8 +308,27 @@ test("Chrome background carries adminHost/adminPort, emits admin PAC route, and 
   });
   await ctrl.applyProxyConfig();
 
+  // Zero-pen profile with allowDashboard=false MUST fail closed on admin_host!
   assert.equal(ctrl.state.adminHost, "admin-k7m3x5p2q4w6.pens.hogman.network");
   assert.equal(ctrl.state.adminPort, 18444);
+  assert.equal(ctrl.state.dashboardAllowed, false);
+  const pacZeroPen = fake.pacCalls.at(-1).value.pacScript.data;
+  assert.ok(!pacZeroPen.includes("admin-k7m3x5p2q4w6.pens.hogman.network"));
+  assert.ok(!pacZeroPen.includes("18444"));
+
+  // Explicit per-profile allowDashboard enables admin PAC route while pens remain blocked.
+  fake.storage[STORAGE_KEYS.allowDashboard] = true;
+  await ctrl.applyProxyConfig();
+  assert.equal(ctrl.state.dashboardAllowed, true);
+  const pacOptIn = fake.pacCalls.at(-1).value.pacScript.data;
+  assert.ok(pacOptIn.includes('"admin-k7m3x5p2q4w6.pens.hogman.network"'));
+  assert.ok(pacOptIn.includes('"PROXY 127.0.0.1:18444"'));
+
+  // Turning off allowDashboard and enabling a pen in this profile also enables admin PAC route.
+  fake.storage[STORAGE_KEYS.allowDashboard] = false;
+  fake.storage[STORAGE_KEYS.enabledZones] = { "alpha.pens.hogman.network": true };
+  await ctrl.applyProxyConfig();
+  assert.equal(ctrl.state.dashboardAllowed, true);
   const pacActive = fake.pacCalls.at(-1).value.pacScript.data;
   assert.ok(pacActive.includes('"admin-k7m3x5p2q4w6.pens.hogman.network"'));
   assert.ok(pacActive.includes('"PROXY 127.0.0.1:18444"'));

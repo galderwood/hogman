@@ -73,10 +73,13 @@ function makeFakePopupDOM() {
     "pause",
     "refresh",
     "open-dashboard",
+    "dashboard-opt-in-row",
+    "allow-dashboard-toggle",
     "pen-list",
     "empty",
   ]) {
-    byId[id] = new FakeElement("div", id);
+    byId[id] = new FakeElement(id === "allow-dashboard-toggle" ? "input" : "div", id);
+    if (id === "allow-dashboard-toggle") byId[id].type = "checkbox";
   }
   const doc = {
     getElementById(id) {
@@ -92,7 +95,14 @@ function makeFakePopupDOM() {
       if (selector.includes("#pen-list input[type=checkbox]")) {
         collectMatching(byId["pen-list"], (e) => e.tag === "input" && e.type === "checkbox", out);
       }
-      for (const id of ["refresh", "pause", "override-btn", "restore-os-proxy-btn", "perm-btn"]) {
+      for (const id of [
+        "allow-dashboard-toggle",
+        "refresh",
+        "pause",
+        "override-btn",
+        "restore-os-proxy-btn",
+        "perm-btn",
+      ]) {
         if (selector.includes(`#${id}`)) out.push(byId[id]);
       }
       return out;
@@ -469,8 +479,9 @@ test("setControlsDisabled cleans up prevDisabled on pre-disabled controls and li
   assert.equal(links[0].textContent, "pushed.pens.hogman.network");
 });
 
-test("Open Dashboard button enables only for valid unpaused admin host + port and disables safely otherwise", async () => {
+test("Open Dashboard button requires per-profile enablement (enabled pen or explicit opt-in) and disables safely otherwise", async () => {
   const { doc, byId } = makeFakePopupDOM();
+  const storage = {};
   let stateObj = {
     browser: "chrome",
     paused: false,
@@ -480,6 +491,8 @@ test("Open Dashboard button enables only for valid unpaused admin host + port an
     conflictDetail: "",
     incognitoAllowed: true,
     missingHostPermission: false,
+    allowDashboard: false,
+    dashboardAllowed: false,
     adminHost: "admin-k7m3x5p2q4w6.pens.hogman.network",
     adminPort: 18500,
     entries: [],
@@ -487,22 +500,75 @@ test("Open Dashboard button enables only for valid unpaused admin host + port an
   const api = {
     runtime: {
       async sendMessage() {
-        return { state: stateObj };
+        const allowDashboard = Boolean(storage[STORAGE_KEYS.allowDashboard]);
+        return {
+          state: {
+            ...stateObj,
+            allowDashboard,
+            dashboardAllowed: Boolean(stateObj.dashboardAllowed) || allowDashboard,
+          },
+        };
       },
     },
-    storage: { local: { async get() { return {}; }, async set() {} } },
+    storage: {
+      local: {
+        async get(keys) {
+          const out = {};
+          for (const k of keys) out[k] = storage[k];
+          return out;
+        },
+        async set(obj) {
+          Object.assign(storage, obj);
+        },
+      },
+    },
   };
 
   const ctrl = createPopupController(doc, api);
   await ctrl.load();
 
+  // Zero-pen profile with allowDashboard=false -> button disabled, opt-in toggle shown!
   const dash = byId["open-dashboard"];
+  const optInRow = byId["dashboard-opt-in-row"];
+  const allowToggle = byId["allow-dashboard-toggle"];
+  assert.equal(dash.href, undefined);
+  assert.equal(dash.className, "dashboard-btn is-disabled");
+  assert.equal(dash.attrs["aria-disabled"], "true");
+  assert.equal(dash.attrs.tabindex, "-1");
+  assert.match(dash.title, /enable a pen|dashboard in this profile/i);
+  assert.equal(optInRow.hidden, false);
+  assert.equal(allowToggle.checked, false);
+
+  // Toggling "Enable dashboard in this profile" persists allowDashboard and enables the button!
+  allowToggle.checked = true;
+  await allowToggle.onchange();
+  assert.equal(storage[STORAGE_KEYS.allowDashboard], true);
   assert.equal(dash.href, "https://admin-k7m3x5p2q4w6.pens.hogman.network/");
   assert.equal(dash.target, "_blank");
   assert.equal(dash.rel, "noopener noreferrer");
   assert.equal(dash.className, "dashboard-btn");
   assert.equal(dash.attrs["aria-disabled"], "false");
   assert.equal(dash.attrs.tabindex, undefined);
+
+  // Having an enabled pen hides the zero-pen opt-in row and enables Open Dashboard even with allowDashboard=false.
+  storage[STORAGE_KEYS.allowDashboard] = false;
+  stateObj = {
+    ...stateObj,
+    entries: [
+      {
+        zone: "alpha.pens.hogman.network",
+        port: 18500,
+        allowedByProfile: true,
+        squatted: false,
+        deleted: false,
+        routeStatus: "active",
+      },
+    ],
+  };
+  await ctrl.load();
+  assert.equal(optInRow.hidden, true);
+  assert.equal(dash.href, "https://admin-k7m3x5p2q4w6.pens.hogman.network/");
+  assert.equal(dash.attrs["aria-disabled"], "false");
 
   // Paused -> disabled with tooltip, href removed.
   stateObj = { ...stateObj, paused: true };

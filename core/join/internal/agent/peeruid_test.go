@@ -171,46 +171,84 @@ func TestPeerUIDParsers(t *testing.T) {
 		}
 	})
 
-	t.Run("darwin-lsof-output-matching", func(t *testing.T) {
-		// Agent (UID 501) only holds the reversed server->client tuple; attacker (UID 502) holds client->server.
-		crossUser := []byte(strings.Join([]string{
-			"p100",
-			"u501",
-			"f5",
-			"n127.0.0.1:17000->127.0.0.1:50000",
-			"p200",
-			"u502",
-			"f6",
-			"n127.0.0.1:50000->127.0.0.1:17000",
-		}, "\n"))
-		if matchLsofEstablishedPeer(crossUser, 501, "127.0.0.1:50000", "127.0.0.1:17000") {
-			t.Fatal("matchLsofEstablishedPeer matched cross-user or reversed 4-tuple")
+	t.Run("darwin-pcblist64-parsing", func(t *testing.T) {
+		buildPCBList64 := func(recs ...[]byte) []byte {
+			var out []byte
+			head := make([]byte, darwinXInpGenMinLen)
+			binary.LittleEndian.PutUint32(head[0:4], darwinXInpGenMinLen)
+			out = append(out, head...)
+			for _, r := range recs {
+				out = append(out, r...)
+			}
+			tail := make([]byte, darwinXInpGenMinLen)
+			binary.LittleEndian.PutUint32(tail[0:4], darwinXInpGenMinLen)
+			out = append(out, tail...)
+			return out
+		}
+		makeRec := func(vflag byte, locIP, remIP netip.Addr, lport, fport uint16, state, uid uint32, soPtr uint64) []byte {
+			rec := make([]byte, darwinXTcpCB64MinLen)
+			binary.LittleEndian.PutUint32(rec[0:4], darwinXTcpCB64MinLen)
+			binary.BigEndian.PutUint16(rec[darwinOffInpFPort:darwinOffInpFPort+2], fport)
+			binary.BigEndian.PutUint16(rec[darwinOffInpLPort:darwinOffInpLPort+2], lport)
+			rec[darwinOffInpVFlag] = vflag
+			if vflag&darwinInpIPv4 != 0 {
+				l4 := locIP.Unmap().As4()
+				f4 := remIP.Unmap().As4()
+				copy(rec[darwinOffInpLAddr4:darwinOffInpLAddr4+4], l4[:])
+				copy(rec[darwinOffInpFAddr4:darwinOffInpFAddr4+4], f4[:])
+			} else {
+				l16 := locIP.As16()
+				f16 := remIP.As16()
+				copy(rec[darwinOffInpLAddr6:darwinOffInpLAddr6+16], l16[:])
+				copy(rec[darwinOffInpFAddr6:darwinOffInpFAddr6+16], f16[:])
+			}
+			binary.LittleEndian.PutUint64(rec[darwinOffXsoSo:darwinOffXsoSo+8], soPtr)
+			binary.LittleEndian.PutUint32(rec[darwinOffSoUID:darwinOffSoUID+4], uid)
+			binary.LittleEndian.PutUint32(rec[darwinOffTState:darwinOffTState+4], state)
+			return rec
 		}
 
-		// Same user (UID 501) holding exact IPv4 and IPv6 client->server tuples.
-		sameUser := []byte(strings.Join([]string{
-			"p100",
-			"u501",
-			"f5",
-			"n127.0.0.1:50000->127.0.0.1:17000",
-			"f6",
-			"n[::1]:50001->[::1]:17000",
-		}, "\n"))
-		if !matchLsofEstablishedPeer(sameUser, 501, "127.0.0.1:50000", "127.0.0.1:17000") {
-			t.Fatal("matchLsofEstablishedPeer failed to match valid IPv4 same-user tuple")
+		loop4 := netip.MustParseAddr("127.0.0.1")
+		loop6 := netip.MustParseAddr("::1")
+		mapped4 := netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1})
+
+		// Agent (UID 501) holds reversed server->client tuple; attacker (UID 502) holds client->server.
+		raw := buildPCBList64(
+			makeRec(darwinInpIPv4, loop4, loop4, 17000, 50000, darwinTCPSEstab, 501, 0x1001),
+			makeRec(darwinInpIPv4, loop4, loop4, 50000, 17000, 1 /* LISTEN */, 501, 0x1002),
+			makeRec(darwinInpIPv4, loop4, loop4, 50000, 17000, darwinTCPSEstab, 502, 0x1003),
+			makeRec(darwinInpIPv6, loop6, loop6, 50001, 17000, darwinTCPSEstab, 501, 0x1004),
+			makeRec(darwinInpIPv6, mapped4, mapped4, 50002, 17000, darwinTCPSEstab, 503, 0x1005),
+		)
+		if uid, ok := parseDarwinTCPPCBList64(raw, loop4, 50000, loop4, 17000); !ok || uid != 502 {
+			t.Fatalf("parseDarwinTCPPCBList64(v4) = (%d, %v), want (502, true)", uid, ok)
 		}
-		if !matchLsofEstablishedPeer(sameUser, 501, "[::1]:50001", "[::1]:17000") {
-			t.Fatal("matchLsofEstablishedPeer failed to match valid IPv6 same-user tuple")
+		if uid, ok := parseDarwinTCPPCBList64(raw, loop6, 50001, loop6, 17000); !ok || uid != 501 {
+			t.Fatalf("parseDarwinTCPPCBList64(v6) = (%d, %v), want (501, true)", uid, ok)
 		}
-		// Ensure pid reset clears prior UID.
-		missingUID := []byte(strings.Join([]string{
-			"p100",
-			"u501",
-			"p101",
-			"n127.0.0.1:50000->127.0.0.1:17000",
-		}, "\n"))
-		if matchLsofEstablishedPeer(missingUID, 501, "127.0.0.1:50000", "127.0.0.1:17000") {
-			t.Fatal("matchLsofEstablishedPeer carried over UID across process boundaries")
+		if uid, ok := parseDarwinTCPPCBList64(raw, loop4, 50002, loop4, 17000); !ok || uid != 503 {
+			t.Fatalf("parseDarwinTCPPCBList64(v4-mapped-v6) = (%d, %v), want (503, true)", uid, ok)
+		}
+		// Conflicting duplicate client records with different UIDs must fail closed.
+		conflict := buildPCBList64(
+			makeRec(darwinInpIPv4, loop4, loop4, 50000, 17000, darwinTCPSEstab, 501, 0x2001),
+			makeRec(darwinInpIPv4, loop4, loop4, 50000, 17000, darwinTCPSEstab, 502, 0x2002),
+		)
+		if _, ok := parseDarwinTCPPCBList64(conflict, loop4, 50000, loop4, 17000); ok {
+			t.Fatal("parseDarwinTCPPCBList64 must fail closed on conflicting UIDs")
+		}
+		// Truncated buffer must fail closed.
+		if _, ok := parseDarwinTCPPCBList64(raw[:len(raw)-50], loop4, 50000, loop4, 17000); ok {
+			t.Fatal("parseDarwinTCPPCBList64 must fail closed on truncated buffer")
+		}
+		// Zero-length or short record (< darwinXInpGenMinLen) must fail closed, not terminate cleanly.
+		for _, badLen := range []uint32{0, 16} {
+			badTail := make([]byte, darwinXInpGenMinLen)
+			binary.LittleEndian.PutUint32(badTail[0:4], badLen)
+			corrupt := append(append([]byte(nil), raw[:len(raw)-darwinXInpGenMinLen]...), badTail...)
+			if _, ok := parseDarwinTCPPCBList64(corrupt, loop4, 50000, loop4, 17000); ok {
+				t.Fatalf("parseDarwinTCPPCBList64 must fail closed on short xlen=%d", badLen)
+			}
 		}
 	})
 

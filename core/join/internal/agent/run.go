@@ -172,7 +172,12 @@ func RunWithOptions(dir string, opts RunOptions) error {
 	}
 
 	// Serve the proxy straight away, so the setup step can watch us come up.
-	srv := &http.Server{Handler: a, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	srv := &http.Server{
+		Handler:           a,
+		ConnContext:       a.ProxyConnContext(),
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	srvErr := make(chan error, 1)
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {

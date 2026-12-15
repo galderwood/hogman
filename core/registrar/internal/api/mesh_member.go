@@ -37,7 +37,7 @@ func (a *meshAPI) routes() http.Handler {
 	reg("GET /api/me", routePolicy{Device: deviceAny, AllowRenewOnly: true}, a.handleMe)
 	reg("PUT /api/me/dashboard-host", routePolicy{}, a.handleSetDashboardHost)
 	reg("POST /api/billing/renew-token", routePolicy{Role: roleAdmin, AllowRenewOnly: true}, a.handleRenewToken)
-	reg("POST /api/pen/delete-token", routePolicy{Role: roleAdmin, AllowRenewOnly: true}, a.handlePenDeleteToken)
+	reg("POST /api/pen/delete-token", routePolicy{Role: roleOwner, AllowRenewOnly: true}, a.handlePenDeleteToken)
 	reg("POST /api/devices", routePolicy{}, a.handleCreateDevice)
 	reg("DELETE /api/devices/{id}", routePolicy{Device: deviceAny}, a.handleDeleteDevice)
 	reg("GET /api/device-keys", routePolicy{}, a.handleListDeviceKeys)

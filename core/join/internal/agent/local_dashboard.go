@@ -35,13 +35,14 @@ const (
 )
 
 var (
-	localDashboardGatePollInterval    = 500 * time.Millisecond
-	localDashboardNonRetryableBackoff = 15 * time.Minute
-	localDashboardRetryLoopPause      = 5 * time.Second
-	localDashboardWatchPollInterval   = 1 * time.Second
-	localDashboardCertReloadInterval  = 30 * time.Second
-	localDashboardLockRetryInterval   = 30 * time.Second
-	localDashboardRegisterBackoff     = []time.Duration{
+	localDashboardGatePollInterval       = 500 * time.Millisecond
+	localDashboardNonRetryableBackoff    = 15 * time.Minute
+	localDashboardRetryLoopPause         = 5 * time.Second
+	localDashboardWatchPollInterval      = 1 * time.Second
+	localDashboardCertReloadInterval     = 30 * time.Second
+	localDashboardLockRetryInterval      = 30 * time.Second
+	localDashboardPendingPenLockInterval = 30 * time.Second
+	localDashboardRegisterBackoff        = []time.Duration{
 		2 * time.Second,
 		5 * time.Second,
 		15 * time.Second,
@@ -156,9 +157,14 @@ func (a *Agent) verifyLocalDashboardClientPeer(r *http.Request) error {
 func (a *Agent) serveLocalDashboardCONNECT(w http.ResponseWriter, r *http.Request, connectHost string) {
 	// Strictly verify same-UID/SID loopback client ownership BEFORE hijacking,
 	// terminating TLS, or exposing dashboard readiness status (Spec §5 / M1).
-	if err := a.verifyLocalDashboardClientPeer(r); err != nil {
-		http.Error(w, "forbidden: local dashboard access restricted to owning user", http.StatusForbidden)
-		return
+	// When ServeHTTP already verified this accepted TCP connection, skip the
+	// duplicate check; direct ServeHTTP calls without LocalAddrContextKey still
+	// fail closed here.
+	if !isLoopbackPeerVerified(r.Context()) {
+		if err := a.verifyLocalDashboardClientPeer(r); err != nil {
+			http.Error(w, "forbidden: local dashboard access restricted to owning user", http.StatusForbidden)
+			return
+		}
 	}
 
 	handler := a.LocalDashboardHandler
@@ -221,9 +227,11 @@ func (a *Agent) serveLocalDashboardCONNECT(w http.ResponseWriter, r *http.Reques
 	}
 
 	tlsConn := tls.Server(rawConn, tlsCfg)
-	hsCtx, hsCancel := context.WithTimeout(baseCtx, localDashboardHandshakeTimeout)
-	err = tlsConn.HandshakeContext(hsCtx)
-	hsCancel()
+	err = func() error {
+		hsCtx, hsCancel := context.WithTimeout(baseCtx, localDashboardHandshakeTimeout)
+		defer hsCancel()
+		return tlsConn.HandshakeContext(hsCtx)
+	}()
 	if err != nil {
 		_ = tlsConn.Close()
 		return
@@ -253,9 +261,11 @@ func (a *Agent) serveLocalDashboardCONNECT(w http.ResponseWriter, r *http.Reques
 		defer close(watchDone)
 		select {
 		case <-baseCtx.Done():
-			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = srv.Shutdown(shutCtx)
-			cancel()
+			func() {
+				shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = srv.Shutdown(shutCtx)
+			}()
 			_ = ln.Close()
 			_ = tlsConn.Close()
 		case <-stopCancelWatch:
@@ -343,15 +353,20 @@ func (a *Agent) registerDashboardHostLoop(ctx context.Context, label string, log
 	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Cfg.Zone)), ".")
 	payload := map[string]string{"dashboard_host": label}
 
-	for attempt := 0; attempt <= len(localDashboardRegisterBackoff); attempt++ {
+	normalAttempt := 0
+	pendingAttempt := 0
+	for {
 		if ctx.Err() != nil {
 			return
 		}
 		hc, err := a.meshHTTPClient()
 		if err == nil {
-			reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			_, putErr := penapi.HomeAPICtx(reqCtx, hc, normZone, http.MethodPut, "/me/dashboard-host", payload, nil)
-			cancel()
+			putErr := func() error {
+				reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+				_, err := penapi.HomeAPICtx(reqCtx, hc, normZone, http.MethodPut, "/me/dashboard-host", payload, nil)
+				return err
+			}()
 			if putErr == nil {
 				logger.Debug("local dashboard: registered admin host with pen", "zone", normZone, "dashboard_host", label)
 				return
@@ -362,19 +377,39 @@ func (a *Agent) registerDashboardHostLoop(ctx context.Context, label string, log
 				case http.StatusNotFound, http.StatusMethodNotAllowed:
 					logger.Debug("local dashboard: pen server does not support PUT /api/me/dashboard-host yet", "zone", normZone, "status", apiErr.Status)
 					return
-				case http.StatusBadRequest, http.StatusForbidden:
+				case http.StatusBadRequest:
 					logger.Debug("local dashboard: registration rejected by pen", "zone", normZone, "status", apiErr.Status, "err", apiErr.Msg)
 					return
+				case http.StatusForbidden:
+					if !penapi.IsPendingPenLockError(putErr) {
+						logger.Debug("local dashboard: registration rejected by pen", "zone", normZone, "status", apiErr.Status, "err", apiErr.Msg)
+						return
+					}
+					wait := localDashboardPendingPenLockInterval
+					if pendingAttempt < len(localDashboardRegisterBackoff) {
+						wait = localDashboardRegisterBackoff[pendingAttempt]
+						pendingAttempt++
+						if localDashboardPendingPenLockInterval > 0 && wait > localDashboardPendingPenLockInterval {
+							wait = localDashboardPendingPenLockInterval
+						}
+					}
+					logger.Debug("local dashboard: waiting for Pen Lock approval before registering dashboard host", "zone", normZone, "retry_in", wait, "err", apiErr.Msg)
+					if !sleepContext(ctx, wait) {
+						return
+					}
+					continue
 				}
 			}
-			logger.Debug("local dashboard: dashboard-host registration retry", "zone", normZone, "attempt", attempt+1, "err", putErr)
+			logger.Debug("local dashboard: dashboard-host registration retry", "zone", normZone, "attempt", normalAttempt+1, "err", putErr)
 		} else {
 			logger.Debug("local dashboard: mesh HTTP client unavailable for dashboard-host registration", "zone", normZone, "err", err)
 		}
-		if attempt >= len(localDashboardRegisterBackoff) {
+		if normalAttempt >= len(localDashboardRegisterBackoff) {
 			return
 		}
-		if !sleepContext(ctx, localDashboardRegisterBackoff[attempt]) {
+		wait := localDashboardRegisterBackoff[normalAttempt]
+		normalAttempt++
+		if !sleepContext(ctx, wait) {
 			return
 		}
 	}
@@ -934,7 +969,6 @@ func (a *Agent) runLocalDashboardIssuerLeader(
 	}
 
 	leaderCtx, leaderCancel := context.WithCancel(ctx)
-	defer leaderCancel()
 	stopDelWatch := make(chan struct{})
 	delWatchDone := make(chan struct{})
 	deletedCh := a.DeletedCh()
@@ -948,6 +982,7 @@ func (a *Agent) runLocalDashboardIssuerLeader(
 		}
 	}()
 	defer func() {
+		leaderCancel()
 		close(stopDelWatch)
 		<-delWatchDone
 	}()

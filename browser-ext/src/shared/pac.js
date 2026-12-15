@@ -113,6 +113,20 @@ export function computeEffectiveRoutes(pens, profilePrefs = {}) {
   return { routes, entries };
 }
 
+// isDashboardAllowedInProfile reports whether the local admin dashboard host
+// (admin-<id>.pens.hogman.network) may be routed in this browser profile.
+// Zero-pen profiles fail closed by default until the user enables at least one
+// pen in this profile or explicitly opts in via allowDashboard.
+export function isDashboardAllowedInProfile(entries, profilePrefs = {}) {
+  if (Boolean(profilePrefs && profilePrefs.allowDashboard)) {
+    return true;
+  }
+  if (!Array.isArray(entries)) {
+    return false;
+  }
+  return entries.some((e) => Boolean(e && e.allowedByProfile && !e.squatted && !e.deleted));
+}
+
 // buildPACScript generates a pure-data, fail-closed PAC script in memory.
 // Never interpolates raw strings as JS code, never uses dnsResolve(), and never
 // appends "; DIRECT" to Hogman proxy rules. Even with routes === {} (no host,

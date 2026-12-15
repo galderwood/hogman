@@ -513,3 +513,48 @@ func TestResolveCoreNodePeer(t *testing.T) {
 		t.Fatal("self claiming 100.64.0.1 must be rejected")
 	}
 }
+
+func TestUniquePeerIPRejectsSplitDNSStubIP(t *testing.T) {
+	t.Parallel()
+	selfKey := key.NewNode().Public()
+	stubKey := key.NewNode().Public()
+	goodKey := key.NewNode().Public()
+
+	st := &ipnstate.Status{
+		Self: &ipnstate.PeerStatus{
+			PublicKey:    selfKey,
+			TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.10")},
+		},
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			stubKey: {
+				PublicKey:    stubKey,
+				TailscaleIPs: []netip.Addr{SplitDNSStubIPv4},
+				AllowedIPs:   testPrefixes("100.100.100.100/32"),
+				Tags:         testTags("tag:infra"),
+			},
+			goodKey: {
+				PublicKey:    goodKey,
+				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.9")},
+				AllowedIPs:   testPrefixes("100.64.0.9/32"),
+				Tags:         testTags("tag:server"),
+			},
+		},
+	}
+
+	if _, err := UniquePeerIPForNodeKey(st, penlock.NodePublicBytes(stubKey)); err == nil {
+		t.Fatal("UniquePeerIPForNodeKey must reject peer claiming SplitDNSStubIPv4 (100.100.100.100)")
+	}
+	got, err := VerifiedPeerMap(st)
+	if err != nil {
+		t.Fatalf("VerifiedPeerMap: %v", err)
+	}
+	if _, ok := got[SplitDNSStubIPv4]; ok {
+		t.Fatalf("VerifiedPeerMap must exclude SplitDNSStubIPv4: %v", got)
+	}
+	if got[netip.MustParseAddr("100.64.0.9")] != goodKey {
+		t.Fatalf("good peer missing from VerifiedPeerMap: %v", got)
+	}
+	if ip, ok := ResolvePenDNSIP(st, SplitDNSStubIPv4.String()); ok && ip == SplitDNSStubIPv4 {
+		t.Fatalf("ResolvePenDNSIP must never return SplitDNSStubIPv4")
+	}
+}

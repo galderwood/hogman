@@ -30,9 +30,9 @@ func TestWriteFileAtomicWindowsOwnerOnlyDACL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWellKnownSid(WinWorldSid): %v", err)
 	}
-	userSID, _, err := currentUserAndSystemSIDs()
+	userSID, _, _, err := currentOwnerAndSystemSIDs()
 	if err != nil {
-		t.Fatalf("currentUserAndSystemSIDs: %v", err)
+		t.Fatalf("currentOwnerAndSystemSIDs: %v", err)
 	}
 	var pinner runtime.Pinner
 	pinner.Pin(userSID)
@@ -79,5 +79,24 @@ func TestWriteFileAtomicWindowsOwnerOnlyDACL(t *testing.T) {
 	}
 	if err := VerifyOwnerOnlyACL(plainFile); err == nil {
 		t.Fatal("VerifyOwnerOnlyACL MUST reject an unprotected inheriting file")
+	}
+
+	// VerifyOwnerOnlyPrincipals succeeds on the valid owner-only secret file.
+	if err := RestrictOwnerOnly(secretFile); err != nil {
+		t.Fatalf("RestrictOwnerOnly(secretFile): %v", err)
+	}
+	if err := VerifyOwnerOnlyPrincipals(secretFile); err != nil {
+		t.Fatalf("VerifyOwnerOnlyPrincipals(secretFile): %v", err)
+	}
+
+	// Symlink / reparse point MUST be refused (if symlink creation is permitted).
+	sym := filepath.Join(dir, "sym.json")
+	if err := os.Symlink(secretFile, sym); err == nil {
+		if err := VerifyOwnerOnlyACL(sym); err == nil {
+			t.Fatal("VerifyOwnerOnlyACL MUST reject reparse point / symlink")
+		}
+		if err := VerifyOwnerOnlyPrincipals(sym); err == nil {
+			t.Fatal("VerifyOwnerOnlyPrincipals MUST reject reparse point / symlink")
+		}
 	}
 }

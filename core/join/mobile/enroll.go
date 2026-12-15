@@ -289,18 +289,15 @@ func (c *Controller) JoinWithOptions(dataDir string, stateKey []byte, opts JoinO
 	if allowCustomControlCA && controlCAPEM != "" {
 		meta.ControlCA = controlCAPEM
 	}
-	// Coordinate re-enroll wipe and metadata/authkey writes across processes
-	// under .engine.lock, releasing cleanly before NewEncryptedStateStore opens.
+	// Hold .engine.lock continuously across the stale-state wipe, encrypted
+	// authkey and Pen Lock blob writes, and final pen.json write so no
+	// concurrent process can interleave or observe partial enrollment state.
 	unlockDir, lerr := fsutil.AcquireFileLock(dir, engineLockFilename)
 	if lerr != nil {
 		return nil, fmt.Errorf("acquire pen engine lock for re-enroll: %w", lerr)
 	}
-	dirUnlocked := false
-	defer func() {
-		if !dirUnlocked {
-			unlockDir()
-		}
-	}()
+	defer unlockDir()
+
 	// Reset stale encrypted node state, plaintext netmap cache, TKA profiles,
 	// and all encrypted/plaintext Pen Lock artifacts when re-enrolling.
 	_ = os.Remove(filepath.Join(dir, encryptedStoreFilename))
@@ -308,9 +305,6 @@ func (c *Controller) JoinWithOptions(dataDir string, stateKey []byte, opts JoinO
 	_ = os.RemoveAll(filepath.Join(dir, "tka-profiles"))
 	_ = WipeAllPenLockFiles(dir)
 
-	if err := savePenMeta(dir, meta); err != nil {
-		return nil, err
-	}
 	authPath := filepath.Join(dir, encryptedAuthKeyFile)
 	authBytes := []byte(authKey)
 	err = saveEncryptedSecret(authPath, stateKey, []byte("hogman-authkey:"+zone), authBytes)
@@ -318,16 +312,14 @@ func (c *Controller) JoinWithOptions(dataDir string, stateKey []byte, opts JoinO
 	if err != nil {
 		return nil, err
 	}
-	unlockDir()
-	dirUnlocked = true
 
 	if isPenLock && pendingJoin != nil {
-		encStore, serr := NewEncryptedStateStore(dir, zone, stateKey)
+		encStore, serr := newEncryptedStateStoreWithHeldLock(dir, zone, stateKey)
 		if serr != nil {
 			return nil, fmt.Errorf("open encrypted store for Pen Lock join: %w", serr)
 		}
-		defer encStore.Close()
 		if err := savePendingPenLockJoinBlob(encStore, pendingJoin); err != nil {
+			encStore.Close()
 			return nil, fmt.Errorf("persist encrypted Pen Lock pending join: %w", err)
 		}
 		if len(memberPriv) > 0 {
@@ -335,9 +327,17 @@ func (c *Controller) JoinWithOptions(dataDir string, stateKey []byte, opts JoinO
 			clear(memberPriv)
 			memberPriv = nil
 			if err != nil {
+				encStore.Close()
 				return nil, fmt.Errorf("persist encrypted member private key: %w", err)
 			}
 		}
+		encStore.Close()
+	}
+
+	// Write pen.json last while still holding .engine.lock so readers never
+	// observe metadata before authkey.enc and encrypted Pen Lock blobs exist.
+	if err := savePenMeta(dir, meta); err != nil {
+		return nil, err
 	}
 	return meta, nil
 }

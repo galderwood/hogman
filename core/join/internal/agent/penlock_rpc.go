@@ -1009,6 +1009,19 @@ type PenLockSiteUnshareResp struct {
 	TKAHead   string `json:"tka_head"`
 }
 
+type PenLockEnsureLocalServerReq struct {
+	NodePubKeyHex string `json:"node_pubkey_hex"`
+	DeviceLabel   string `json:"device_label,omitempty"`
+}
+
+type PenLockEnsureLocalServerResp struct {
+	PenZone         string `json:"pen_zone"`
+	NodePubKeyHex   string `json:"node_pubkey_hex"`
+	MemberID        string `json:"member_id,omitempty"`
+	Delegated       bool   `json:"delegated,omitempty"`
+	AlreadyApproved bool   `json:"already_approved,omitempty"`
+}
+
 type PenLockRevEntrySummaryDTO struct {
 	EntryHashHex string   `json:"entry_hash_hex"`
 	Seq          uint64   `json:"seq"`
@@ -1603,6 +1616,8 @@ func (a *Agent) handlePenLockRPC(w http.ResponseWriter, r *http.Request) {
 		a.rpcPenLockLookupSiteApproval(w, r)
 	case "/pen-lock/site-attest":
 		a.rpcPenLockSiteAttest(w, r)
+	case "/pen-lock/ensure-local-server":
+		a.rpcPenLockEnsureLocalServer(w, r)
 	case "/pen-lock/site-unshare":
 		a.rpcPenLockSiteUnshare(w, r)
 	case "/pen-lock/kick":
@@ -3903,6 +3918,326 @@ func (a *Agent) rpcPenLockSiteAttest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+func (a *Agent) rpcPenLockEnsureLocalServer(w http.ResponseWriter, r *http.Request) {
+	var req PenLockEnsureLocalServerReq
+	if !decodePenLockRPCBody(w, r, &req) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	lc, err := a.Node.LocalClient()
+	if err != nil {
+		writePenLockRPCError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hc, err := a.meshHTTPClient()
+	if err != nil {
+		writePenLockRPCError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp, status, err := a.executePenLockEnsureLocalServer(ctx, lc, lc.Status, hc, req)
+	if err != nil {
+		writePenLockRPCError(w, status, err.Error())
+		return
+	}
+	writePenLockRPCJSON(w, http.StatusOK, resp)
+}
+
+// isLocallyManagedSharesOnlyServerNode verifies that nodePub belongs to a
+// co-located shares-only (--no-console) hostd server node under a.HostsBase
+// (defaulting to state.HostsBase()) for a.Cfg.Zone, refusing console-enabled
+// or pending-console servers and any symlink component.
+func (a *Agent) isLocallyManagedSharesOnlyServerNode(nodePub [penlock.PubKeySize]byte) bool {
+	if a.Cfg == nil || a.Cfg.Zone == "" || nodePub == ([penlock.PubKeySize]byte{}) {
+		return false
+	}
+	cleanZone, err := link.ValidatePenQuery(a.Cfg.Zone)
+	if err != nil {
+		return false
+	}
+	hostsBase := strings.TrimSpace(a.HostsBase)
+	if hostsBase == "" {
+		hostsBase = state.HostsBase()
+	}
+	if hostsBase == "" {
+		return false
+	}
+	return isLocallyManagedSharesOnlyHostNode(hostsBase, cleanZone, nodePub)
+}
+
+func isLocallyManagedSharesOnlyHostNode(hostsBase, cleanZone string, nodePub [penlock.PubKeySize]byte) bool {
+	lfi, err := os.Lstat(hostsBase)
+	if err != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+		return false
+	}
+	root, err := os.OpenRoot(hostsBase)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+
+	checkNoSymlink := func(rel string, wantDir bool) bool {
+		fi, err := root.Lstat(rel)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+		if wantDir {
+			return fi.IsDir()
+		}
+		return fi.Mode().IsRegular()
+	}
+
+	penConfigRel := cleanZone + "/" + state.HostPenConfigFilename
+	nodeDirRel := cleanZone + "/node"
+	stateRel := nodeDirRel + "/tailscaled.state"
+	if !checkNoSymlink(cleanZone, true) ||
+		!checkNoSymlink(penConfigRel, false) ||
+		!checkNoSymlink(nodeDirRel, true) ||
+		!checkNoSymlink(stateRel, false) {
+		return false
+	}
+
+	const maxHostPenConfigReadBytes = 256 << 10
+	cf, err := root.Open(penConfigRel)
+	if err != nil {
+		return false
+	}
+	cfi, serr := cf.Stat()
+	if serr != nil || !cfi.Mode().IsRegular() {
+		_ = cf.Close()
+		return false
+	}
+	cfgRaw, rerr := io.ReadAll(io.LimitReader(cf, maxHostPenConfigReadBytes+1))
+	_ = cf.Close()
+	if rerr != nil || len(cfgRaw) > maxHostPenConfigReadBytes {
+		return false
+	}
+	var pc struct {
+		Zone           string `json:"zone"`
+		ConsoleEnabled bool   `json:"console_enabled"`
+		PendingConsole bool   `json:"pending_console"`
+		ConsoleFQDN    string `json:"console_fqdn"`
+	}
+	if err := json.Unmarshal(cfgRaw, &pc); err != nil {
+		return false
+	}
+	if pc.Zone != cleanZone {
+		return false
+	}
+	// Preserve L1-remaining: remote-console servers must always go through
+	// explicit out-of-band Device SAS approval.
+	if pc.ConsoleEnabled || pc.PendingConsole || strings.TrimSpace(pc.ConsoleFQDN) != "" {
+		return false
+	}
+
+	sf, err := root.Open(stateRel)
+	if err != nil {
+		return false
+	}
+	sfi, serr := sf.Stat()
+	if serr != nil || !sfi.Mode().IsRegular() {
+		_ = sf.Close()
+		return false
+	}
+	_, hostPub, perr := penlockrt.ReadNodePublicKeyFromTailscaledStateReader(sf)
+	_ = sf.Close()
+	return perr == nil && hostPub == nodePub
+}
+
+// executePenLockEnsureLocalServer ensures a co-located shares-only (--no-console)
+// hostd server node has Layer 1 NKS and a Layer 2 KindServer DeviceAttestation
+// before `hogman share` claims a name or requests ACME certificates (HGA-006).
+func (a *Agent) executePenLockEnsureLocalServer(
+	ctx context.Context,
+	lc penlockrt.LocalTKAClient,
+	statusFn func(context.Context) (*ipnstate.Status, error),
+	hc *http.Client,
+	req PenLockEnsureLocalServerReq,
+) (*PenLockEnsureLocalServerResp, int, error) {
+	nodeNP, nodePub, ok := parseNodeKeyCandidate(req.NodePubKeyHex)
+	if !ok {
+		return nil, http.StatusBadRequest, errors.New("valid 64-hex node_pubkey_hex is required")
+	}
+	nodeHex := hex.EncodeToString(nodePub[:])
+
+	if !a.isLocallyManagedSharesOnlyServerNode(nodePub) {
+		return nil, http.StatusForbidden, errors.New("target node is not a co-located shares-only server for this pen")
+	}
+
+	if hc != nil {
+		_, _ = a.PenLockMgr.SyncFromControl(ctx, hc, a.Cfg.Zone)
+	}
+	pin, snap, rev, err := a.PenLockMgr.Snapshots()
+	if err != nil {
+		return nil, http.StatusConflict, err
+	}
+	if snap.CoreNodePubKey != ([penlock.PubKeySize]byte{}) && nodePub == snap.CoreNodePubKey {
+		return nil, http.StatusForbidden, errors.New("refusing to approve shared core node key")
+	}
+	if rev.IsNodePubKeyRevoked(nodePub) {
+		return nil, http.StatusConflict, errors.New("refusing to approve revoked server node_pubkey")
+	}
+	if statusFn != nil {
+		if st, serr := statusFn(ctx); serr == nil && st != nil && st.Self != nil && !st.Self.PublicKey.IsZero() && penlock.NodePublicBytes(st.Self.PublicKey) == nodePub {
+			return nil, http.StatusForbidden, errors.New("refusing to self-approve personal device as server")
+		}
+	}
+
+	nowUnix := a.now().Unix()
+	isOwner, signerPriv, sigCred, del, delRaw, err := a.resolveLocalDeviceApprover(pin, snap, rev, nowUnix)
+	if err != nil {
+		return nil, http.StatusForbidden, err
+	}
+	defer clear(signerPriv)
+
+	var (
+		hasValidServerAtt bool
+		hasDirectAtt      bool
+		existingMemberID  string
+	)
+	for _, prefix := range []string{"direct:", "member:"} {
+		if b64, exists := pin.DeviceAttestations[prefix+nodeHex]; exists {
+			if raw, derr := base64.StdEncoding.DecodeString(b64); derr == nil {
+				if vd, verr := verify.VerifyDeviceAttestation(snap, rev, raw, nodePub, nowUnix, pin.OwnerWatermarkUnix); verr == nil {
+					if prefix == "direct:" {
+						hasDirectAtt = true
+					}
+					if vd.Attestation.Kind == penlock.KindServer {
+						hasValidServerAtt = true
+						existingMemberID = vd.Attestation.MemberID
+						break
+					}
+				}
+			}
+		}
+	}
+
+	tkaFiltered := false
+	if lc != nil {
+		if tkaSt, terr := lc.TailnetLockStatus(ctx); terr == nil && tkaSt != nil {
+			for _, fp := range tkaSt.FilteredPeers {
+				if !fp.NodeKey.IsZero() && penlock.NodePublicBytes(fp.NodeKey) == nodePub {
+					tkaFiltered = true
+					break
+				}
+			}
+		}
+	}
+
+	if hasValidServerAtt && !tkaFiltered {
+		if !isOwner && existingMemberID != del.MemberID {
+			return nil, http.StatusForbidden, errors.New("delegated member cannot approve another member's server")
+		}
+		return &PenLockEnsureLocalServerResp{
+			PenZone:         a.Cfg.Zone,
+			NodePubKeyHex:   nodeHex,
+			MemberID:        existingMemberID,
+			Delegated:       !isOwner,
+			AlreadyApproved: true,
+		}, http.StatusOK, nil
+	}
+
+	var (
+		memberID string
+		handle   string
+		devExp   int64
+	)
+	if isOwner {
+		memberID, handle = a.resolveSelfMemberIdentity(ctx, pin, statusFn, hc)
+		devExp = nowUnix + penLockDeviceTTLSeconds
+	} else {
+		if !slices.Contains(del.AllowedKinds, penlock.KindServer) {
+			return nil, http.StatusForbidden, errors.New("local MemberDelegation does not permit approving server devices")
+		}
+		if hasDirectAtt && !hasValidServerAtt {
+			return nil, http.StatusConflict, errors.New("cannot downgrade an owner-signed device attestation with a delegated member key")
+		}
+		memberID = del.MemberID
+		handle = del.Handle
+		devExp = nowUnix + penLockDeviceTTLSeconds
+		if del.ExpiresAt < devExp {
+			devExp = del.ExpiresAt
+		}
+		if devExp <= nowUnix {
+			return nil, http.StatusForbidden, errors.New("local MemberDelegation has expired")
+		}
+	}
+	if penlock.ValidateUUIDv7(memberID) != nil || handle == "" {
+		return nil, http.StatusBadRequest, errors.New("could not determine valid member identity for server DeviceAttestation")
+	}
+	if rev.IsMemberPermanentlyRevoked(memberID) {
+		return nil, http.StatusConflict, errors.New("cannot approve server for permanently revoked member")
+	}
+
+	// Layer 1 NKS signing.
+	if isOwner {
+		if lc == nil {
+			return nil, http.StatusServiceUnavailable, errors.New("local TKA client unavailable")
+		}
+		if err := lc.TailnetLockSign(ctx, nodeNP, nil); err != nil {
+			return nil, http.StatusBadGateway, fmt.Errorf("TailnetLockSign: %v", err)
+		}
+	} else {
+		if hc == nil {
+			return nil, http.StatusInternalServerError, errors.New("mesh client for NKS upload unavailable")
+		}
+		_, rotBytes, rerr := penlock.SignRotationNKS(signerPriv, nodeNP, *sigCred, nil)
+		if rerr != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("sign delegated SigRotation NKS: %v", rerr)
+		}
+		if serr := penlockrt.SubmitNKS(ctx, hc, a.Cfg.Zone, nodeNP.String(), rotBytes); serr != nil {
+			return nil, http.StatusBadGateway, fmt.Errorf("submit delegated SigRotation NKS: %v", serr)
+		}
+	}
+
+	// Layer 2 KindServer DeviceAttestation.
+	if !hasValidServerAtt {
+		if hc == nil {
+			return nil, http.StatusInternalServerError, errors.New("mesh client for attestation upload unavailable")
+		}
+		roleEpoch := uint64(1)
+		if minEp := rev.RevokedMembers[memberID].MinRoleEpoch; minEp > roleEpoch {
+			roleEpoch = minEp
+		}
+		devAtt := penlock.DeviceAttestation{
+			Version:     penlock.SchemaVersion,
+			PenZone:     a.Cfg.Zone,
+			TKAStateID:  snap.TKAStateID[:],
+			NodePubKey:  nodePub[:],
+			MemberID:    memberID,
+			Handle:      handle,
+			Kind:        penlock.KindServer,
+			DeviceLabel: strings.TrimSpace(req.DeviceLabel),
+			RoleEpoch:   roleEpoch,
+			TKAHead:     snap.Head[:],
+			IssuedAt:    nowUnix,
+			ExpiresAt:   devExp,
+		}
+		if !isOwner {
+			devAtt.Delegation = delRaw
+		}
+		attRaw, aerr := penlock.SignDeviceAttestation(signerPriv, devAtt)
+		if aerr != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("sign DeviceAttestation: %v", aerr)
+		}
+		if perr := penlockrt.PushStateToControl(ctx, hc, a.Cfg.Zone, penlockrt.StateUploadPayload{
+			DeviceAttestations: []string{base64.StdEncoding.EncodeToString(attRaw)},
+		}); perr != nil {
+			return nil, http.StatusBadGateway, fmt.Errorf("upload DeviceAttestation to control: %v", perr)
+		}
+		_ = a.PenLockMgr.MergeLocalDeviceAttestation(attRaw)
+	}
+
+	return &PenLockEnsureLocalServerResp{
+		PenZone:         a.Cfg.Zone,
+		NodePubKeyHex:   nodeHex,
+		MemberID:        memberID,
+		Delegated:       !isOwner,
+		AlreadyApproved: false,
+	}, http.StatusOK, nil
 }
 
 // isLocallyManagedShareNode verifies that (fqdn, nodePub) belongs to a

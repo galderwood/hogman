@@ -228,7 +228,17 @@ func loadPenMeta(dir string) (*PenMeta, error) {
 		// server-supplied URL (prevents tel:/market:/intent: scheme injection).
 		m.Portal = canonicalPortalURL(zone)
 	}
+	if !allowCustomControlCA {
+		m.ControlCA = ""
+	}
 	return &m, nil
+}
+
+func effectiveControlCA(meta *PenMeta) string {
+	if !allowCustomControlCA || meta == nil {
+		return ""
+	}
+	return meta.ControlCA
 }
 
 func savePenMeta(dir string, m *PenMeta) error {

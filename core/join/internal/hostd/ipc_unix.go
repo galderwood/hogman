@@ -8,6 +8,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+
+	"github.com/galderwood/hogman/core/join/internal/fsutil"
 )
 
 // listenUnixPrivate creates a 0600 Unix domain socket inside an owner-only
@@ -17,7 +19,12 @@ import (
 // at path is guaranteed stale; symlinks and non-socket entries fail closed.
 func listenUnixPrivate(path string) (net.Listener, error) {
 	parent := filepath.Dir(path)
-	if err := os.Chmod(parent, 0o700); err != nil {
+	if pfi, err := os.Lstat(parent); err != nil {
+		return nil, fmt.Errorf("hostd: inspect Unix socket parent dir: %w", err)
+	} else if pfi.Mode()&os.ModeSymlink != 0 || !pfi.IsDir() {
+		return nil, fmt.Errorf("hostd: refusing non-directory Unix socket parent %s", filepath.Base(parent))
+	}
+	if err := fsutil.RestrictOwnerOnly(parent); err != nil {
 		return nil, fmt.Errorf("hostd: lock Unix socket parent dir 0700: %w", err)
 	}
 	if lfi, err := os.Lstat(path); err == nil {

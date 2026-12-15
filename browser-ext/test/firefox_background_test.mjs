@@ -208,7 +208,7 @@ test("Firefox unknown pen refresh honors cooldown and routes newly added pen", a
   assert.equal(fake.getNativeCalls(), 2);
 });
 
-test("Firefox background routes verified admin_host and fails closed on other admin hosts or when paused", async (t) => {
+test("Firefox background gates verified admin_host behind per-profile enablement and fails closed otherwise", async (t) => {
   const { createFirefoxBackgroundController } = await loadFirefoxBackgroundModule(t);
   const adminHost = "admin-k7m3x5p2q4w6.pens.hogman.network";
   const fake = makeFakeBrowser({
@@ -224,7 +224,27 @@ test("Firefox background routes verified admin_host and fails closed on other ad
   const resp = await ctrl.handleMessage({ type: "get_state" });
   assert.equal(resp.state.adminHost, adminHost);
   assert.equal(resp.state.adminPort, 18555);
+  assert.equal(resp.state.dashboardAllowed, false);
 
+  // Zero-pen profile with allowDashboard=false MUST fail closed on adminHost!
+  const blockedAdmin = await ctrl.handleProxyRequest({ url: `https://${adminHost}/` });
+  assert.deepEqual(blockedAdmin, FAIL_CLOSED_FIREFOX);
+  assert.equal(fake.getNativeCalls(), 1, "blocked known adminHost must not force-respawn native host");
+
+  // Explicit per-profile allowDashboard enables adminHost while pen zones remain blocked.
+  fake.storage[STORAGE_KEYS.allowDashboard] = true;
+  await ctrl.rebuildRoutesFromCache();
+  assert.equal(ctrl.state.dashboardAllowed, true);
+  const optInAdmin = await ctrl.handleProxyRequest({ url: `https://${adminHost}/` });
+  assert.deepEqual(optInAdmin, { type: "http", host: "127.0.0.1", port: 18555 });
+  const penStillBlocked = await ctrl.handleProxyRequest({ url: "https://home.alpha.pens.hogman.network/" });
+  assert.deepEqual(penStillBlocked, FAIL_CLOSED_FIREFOX);
+
+  // Enabling a pen in this profile also enables adminHost even when allowDashboard is false.
+  fake.storage[STORAGE_KEYS.allowDashboard] = false;
+  fake.storage[STORAGE_KEYS.enabledZones] = { "alpha.pens.hogman.network": true };
+  await ctrl.rebuildRoutesFromCache();
+  assert.equal(ctrl.state.dashboardAllowed, true);
   const adminProxy = await ctrl.handleProxyRequest({ url: `https://${adminHost}/` });
   assert.deepEqual(adminProxy, { type: "http", host: "127.0.0.1", port: 18555 });
 

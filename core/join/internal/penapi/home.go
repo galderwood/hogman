@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -177,6 +178,22 @@ var ConfirmPollInterval = 150 * time.Millisecond
 
 func IsNotEnrolledError(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "not enrolled")
+}
+
+// IsPendingPenLockError reports whether err is a transient HTTP 403 error from
+// the pen control server while this node's Pen Lock (NKS) approval is pending.
+func IsPendingPenLockError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *HomeAPIError
+	if errors.As(err, &apiErr) && apiErr.Status != http.StatusForbidden {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "pending pen lock") ||
+		strings.Contains(msg, "pending nks") ||
+		strings.Contains(msg, "pending_nks")
 }
 
 // ConfirmDeviceRemoved verifies an ambiguous code-0 self-delete using two

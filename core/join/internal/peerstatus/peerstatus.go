@@ -61,7 +61,7 @@ func ResolvePenDNSIP(st *ipnstate.Status, configured string) (netip.Addr, bool) 
 	if configured != "" {
 		if ip, err := netip.ParseAddr(configured); err == nil {
 			ip = ip.Unmap()
-			if ip.Is4() && StatusHasPeerIP(st, ip) {
+			if ip.Is4() && ip != SplitDNSStubIPv4 && StatusHasPeerIP(st, ip) {
 				return ip, true
 			}
 		}
@@ -73,7 +73,7 @@ func ResolvePenDNSIP(st *ipnstate.Status, configured string) (netip.Addr, bool) 
 		}
 		for _, raw := range p.TailscaleIPs {
 			ip := raw.Unmap()
-			if !ip.Is4() {
+			if !ip.Is4() || ip == SplitDNSStubIPv4 {
 				continue
 			}
 			if p.Online {

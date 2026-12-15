@@ -248,6 +248,7 @@ type Router struct {
 
 	mu                 sync.RWMutex
 	closed             bool
+	zone               string
 	consoleFQDN        string
 	consoleHandler     http.Handler
 	consoleAuthManaged bool
@@ -292,10 +293,26 @@ func (rt *Router) SweepRevokedSessions(verifier share.PenLockVerifier, nowUnix i
 	return rt.SweepRevokedSessionsWithSelf(verifier, [penlock.PubKeySize]byte{}, nowUnix)
 }
 
+// SetZone records the normalized pen zone served by this Router so route-aware
+// session sweeps can inspect 2-label sub-pen FQDNs even if a session did not
+// explicitly record a SubPen label.
+func (rt *Router) SetZone(zone string) {
+	if rt == nil {
+		return
+	}
+	rt.mu.Lock()
+	rt.zone = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zone), "."))
+	rt.mu.Unlock()
+}
+
 // SweepRevokedSessionsWithSelf behaves like SweepRevokedSessions and, when
 // selfNodePub is non-zero and verifier supports device attestation checks,
 // also terminates active console sessions if this server's own KindServer
 // attestation is revoked or no longer valid.
+//
+// Sweeps are route- and sub-pen-aware: removing a member from a sub-pen
+// immediately terminates their active sessions on that sub-pen's routes without
+// disturbing their parent-pen sessions.
 func (rt *Router) SweepRevokedSessionsWithSelf(verifier share.PenLockVerifier, selfNodePub [penlock.PubKeySize]byte, nowUnix int64) int {
 	if rt == nil || rt.sessions == nil || verifier == nil || !verifier.IsLocked() {
 		return 0
@@ -303,24 +320,60 @@ func (rt *Router) SweepRevokedSessionsWithSelf(verifier share.PenLockVerifier, s
 	if checkLockPinViolation(verifier) != nil {
 		return rt.sessions.CloseAll()
 	}
-	closed := rt.sessions.SweepRevoked(func(nodePub [penlock.PubKeySize]byte) bool {
-		_, err := verifier.VerifyShareCaller(nodePub, nowUnix)
-		return err == nil
+	rt.mu.RLock()
+	zone := rt.zone
+	consoleFQDN := rt.consoleFQDN
+	rt.mu.RUnlock()
+
+	closed := rt.sessions.Sweep(func(route, subPen string, nodePub [penlock.PubKeySize]byte, _ string) bool {
+		if nodePub == ([penlock.PubKeySize]byte{}) {
+			return true
+		}
+		vd, err := verifier.VerifyShareCaller(nodePub, nowUnix)
+		if err != nil {
+			return false
+		}
+		effSubPen := subPen
+		if effSubPen == "" && zone != "" && route != "" && route != consoleFQDN {
+			if labels, lerr := penlock.SiteRelativeLabels(route, zone); lerr == nil && len(labels) == 2 && verifier.KnownSubPenForLabel(labels[1]) {
+				effSubPen = labels[1]
+			}
+		}
+		if effSubPen != "" {
+			if err := verifier.VerifySubPenAccess(effSubPen, vd.Attestation.MemberID, nowUnix); err != nil {
+				return false
+			}
+		}
+		return true
 	})
-	if selfNodePub != ([penlock.PubKeySize]byte{}) {
-		rt.mu.RLock()
-		consoleFQDN := rt.consoleFQDN
-		rt.mu.RUnlock()
-		if consoleFQDN != "" {
-			if dv, ok := verifier.(deviceAttestationVerifier); ok {
-				selfDev, err := dv.VerifyDevice(selfNodePub, nowUnix)
-				if err != nil || selfDev.Attestation.Kind != penlock.KindServer {
-					closed += rt.sessions.CloseRoute(consoleFQDN)
-				}
+	if selfNodePub != ([penlock.PubKeySize]byte{}) && consoleFQDN != "" {
+		if dv, ok := verifier.(deviceAttestationVerifier); ok {
+			selfDev, err := dv.VerifyDevice(selfNodePub, nowUnix)
+			if err != nil || selfDev.Attestation.Kind != penlock.KindServer {
+				closed += rt.sessions.CloseRoute(consoleFQDN)
 			}
 		}
 	}
 	return closed
+}
+
+// SweepUnlockedSubPenSessions re-checks every active unlocked sub-pen session
+// against isAllowed(subPen, handle) and immediately terminates sessions whose
+// member was removed from the sub-pen or whose membership cache went stale,
+// without disturbing parent-pen sessions (subPen == "").
+func (rt *Router) SweepUnlockedSubPenSessions(isAllowed func(subPen, handle string) bool) int {
+	if rt == nil || rt.sessions == nil || isAllowed == nil {
+		return 0
+	}
+	return rt.sessions.Sweep(func(_ string, subPen string, _ [penlock.PubKeySize]byte, memberID string) bool {
+		if subPen == "" {
+			return true
+		}
+		if memberID == "" {
+			return false
+		}
+		return isAllowed(subPen, memberID)
+	})
 }
 
 // ConsoleSemaphore returns the Router's reserved console concurrency channel

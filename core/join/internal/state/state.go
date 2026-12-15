@@ -114,6 +114,7 @@ func (c *AgentConfig) InZone(host string) bool {
 // ShareConfig holds one local share's configuration on disk.
 type ShareConfig struct {
 	Name               string `json:"name"`
+	SubPen             string `json:"subpen,omitempty"`
 	PrivateName        bool   `json:"private_name,omitempty"`
 	BootstrapHostname  string `json:"bootstrap_hostname,omitempty"`
 	Zone               string `json:"zone"`

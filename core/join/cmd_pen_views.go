@@ -40,6 +40,12 @@ type penViewService interface {
 	Audit(ctx context.Context, pen string) (penZone string, resp *agent.DashboardAuditResp, err error)
 	BillingRenew(ctx context.Context, pen string) (penZone string, resp *agent.DashboardRedirectURLResp, err error)
 	PenDelete(ctx context.Context, pen, confirm string) (penZone string, resp *agent.DashboardRedirectURLResp, err error)
+	CreateSubPen(ctx context.Context, pen string, req agent.DashboardSubPenCreateReq) (penZone string, resp *agent.DashboardSubPenResp, err error)
+	UpdateSubPen(ctx context.Context, pen string, req agent.DashboardSubPenUpdateReq) (penZone string, resp *agent.DashboardSubPenResp, err error)
+	DeleteSubPen(ctx context.Context, pen string, req agent.DashboardSubPenDeleteReq) (penZone string, resp *agent.DashboardSubPenMutationResp, err error)
+	AddSubPenMember(ctx context.Context, pen string, req agent.DashboardSubPenAddMemberReq) (penZone string, resp *agent.DashboardSubPenResp, err error)
+	RemoveSubPenMember(ctx context.Context, pen string, req agent.DashboardSubPenRemoveMemberReq) (penZone string, resp *agent.DashboardSubPenMutationResp, err error)
+	SetSubPenMemberRole(ctx context.Context, pen string, req agent.DashboardSubPenSetRoleReq) (penZone string, resp *agent.DashboardSubPenResp, err error)
 }
 
 type desktopPenViewService struct {
@@ -261,6 +267,60 @@ func (s *desktopPenViewService) PenDelete(ctx context.Context, pen, confirm stri
 	zone, err := s.callPenRPC(ctx, pen, http.MethodPost, "/pen-lock/dashboard/pen/delete", penViewRPCTimeout, agent.DashboardPenDeleteReq{
 		Confirm: confirm,
 	}, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+	return zone, &resp, nil
+}
+
+func (s *desktopPenViewService) CreateSubPen(ctx context.Context, pen string, req agent.DashboardSubPenCreateReq) (string, *agent.DashboardSubPenResp, error) {
+	var resp agent.DashboardSubPenResp
+	zone, err := s.callPenRPC(ctx, pen, http.MethodPost, "/pen-lock/dashboard/subpens/create", 30*time.Second, req, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+	return zone, &resp, nil
+}
+
+func (s *desktopPenViewService) UpdateSubPen(ctx context.Context, pen string, req agent.DashboardSubPenUpdateReq) (string, *agent.DashboardSubPenResp, error) {
+	var resp agent.DashboardSubPenResp
+	zone, err := s.callPenRPC(ctx, pen, http.MethodPost, "/pen-lock/dashboard/subpens/update", penViewRPCTimeout, req, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+	return zone, &resp, nil
+}
+
+func (s *desktopPenViewService) DeleteSubPen(ctx context.Context, pen string, req agent.DashboardSubPenDeleteReq) (string, *agent.DashboardSubPenMutationResp, error) {
+	var resp agent.DashboardSubPenMutationResp
+	zone, err := s.callPenRPC(ctx, pen, http.MethodPost, "/pen-lock/dashboard/subpens/delete", 30*time.Second, req, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+	return zone, &resp, nil
+}
+
+func (s *desktopPenViewService) AddSubPenMember(ctx context.Context, pen string, req agent.DashboardSubPenAddMemberReq) (string, *agent.DashboardSubPenResp, error) {
+	var resp agent.DashboardSubPenResp
+	zone, err := s.callPenRPC(ctx, pen, http.MethodPost, "/pen-lock/dashboard/subpens/add-member", 30*time.Second, req, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+	return zone, &resp, nil
+}
+
+func (s *desktopPenViewService) RemoveSubPenMember(ctx context.Context, pen string, req agent.DashboardSubPenRemoveMemberReq) (string, *agent.DashboardSubPenMutationResp, error) {
+	var resp agent.DashboardSubPenMutationResp
+	zone, err := s.callPenRPC(ctx, pen, http.MethodPost, "/pen-lock/dashboard/subpens/remove-member", 30*time.Second, req, &resp)
+	if err != nil {
+		return "", nil, err
+	}
+	return zone, &resp, nil
+}
+
+func (s *desktopPenViewService) SetSubPenMemberRole(ctx context.Context, pen string, req agent.DashboardSubPenSetRoleReq) (string, *agent.DashboardSubPenResp, error) {
+	var resp agent.DashboardSubPenResp
+	zone, err := s.callPenRPC(ctx, pen, http.MethodPost, "/pen-lock/dashboard/subpens/set-role", penViewRPCTimeout, req, &resp)
 	if err != nil {
 		return "", nil, err
 	}

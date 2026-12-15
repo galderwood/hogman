@@ -1018,6 +1018,10 @@ func (v *remoteTestVerifier) VerifyShareCaller(nodePub [penlock.PubKeySize]byte,
 	}
 	return verify.VerifiedDevice{}, errors.New("unverified peer")
 }
+func (v *remoteTestVerifier) VerifySubPenAccess(string, string, int64) error {
+	return verify.ErrSubPenNotFound
+}
+func (v *remoteTestVerifier) KnownSubPenForLabel(string) bool { return false }
 
 func TestRemoteInProcessPenLockAuthAndRouterIntegration(t *testing.T) {
 	const (

@@ -307,6 +307,34 @@ func applyTargets(state *RevocationState, targets []penlock.RevocationTarget) {
 				cur.MinSiteSeq = tgt.MinSiteSeq
 			}
 			state.RevokedSites[tgt.FQDN] = cur
+
+		case penlock.RevTargetSubPen:
+			if state.RevokedSubPens == nil {
+				state.RevokedSubPens = make(map[string]SubPenRevocationState)
+			}
+			cur := state.RevokedSubPens[tgt.SubPenSlug]
+			if tgt.MinPolicySeq == 0 {
+				cur.RevokeAll = true
+			} else if tgt.MinPolicySeq > cur.MinPolicySeq {
+				cur.MinPolicySeq = tgt.MinPolicySeq
+				cur.PolicyHashConflict = false
+				if len(tgt.MinPolicyHash) == penlock.HashSize {
+					cur.MinPolicyHash = toArray32(tgt.MinPolicyHash)
+					cur.HasPolicyHash = true
+				} else {
+					cur.MinPolicyHash = [penlock.HashSize]byte{}
+					cur.HasPolicyHash = false
+				}
+			} else if tgt.MinPolicySeq == cur.MinPolicySeq && len(tgt.MinPolicyHash) == penlock.HashSize {
+				h := toArray32(tgt.MinPolicyHash)
+				if !cur.HasPolicyHash {
+					cur.MinPolicyHash = h
+					cur.HasPolicyHash = true
+				} else if cur.MinPolicyHash != h {
+					cur.PolicyHashConflict = true
+				}
+			}
+			state.RevokedSubPens[tgt.SubPenSlug] = cur
 		}
 	}
 }

@@ -22,6 +22,7 @@ type TrackedSession struct {
 	route   string
 
 	mu       sync.Mutex
+	subPen   string
 	nodePub  [penlock.PubKeySize]byte
 	memberID string
 	cancel   context.CancelFunc
@@ -62,6 +63,36 @@ func (s *TrackedSession) BindPeer(nodePub [penlock.PubKeySize]byte, memberID str
 	s.mu.Unlock()
 	if s.tracker != nil {
 		s.tracker.updatePeer(s, nodePub, memberID)
+	}
+	return true
+}
+
+// BindRoutePeer associates a sub-pen scope, optional WireGuard peer public key,
+// and member identifier (UUIDv7 on locked pens, handle on unlocked pens) with
+// an already-registered session so route-aware Sweep can evict it immediately.
+func (s *TrackedSession) BindRoutePeer(subPen string, nodePub [penlock.PubKeySize]byte, memberID string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	if subPen != "" {
+		s.subPen = subPen
+	}
+	if nodePub != ([penlock.PubKeySize]byte{}) {
+		s.nodePub = nodePub
+	}
+	if memberID != "" {
+		s.memberID = memberID
+	}
+	curPub := s.nodePub
+	curMember := s.memberID
+	s.mu.Unlock()
+	if s.tracker != nil {
+		s.tracker.updatePeer(s, curPub, curMember)
 	}
 	return true
 }
@@ -293,6 +324,44 @@ func (t *SessionTracker) CloseAll() int {
 		s.Terminate()
 	}
 	return len(list)
+}
+
+// Sweep evaluates isAllowed for every active tracked session that has bound a
+// sub-pen scope, WireGuard peer public key, or member identifier (covering both
+// locked and unlocked pens) and immediately terminates any session for which
+// isAllowed returns false.
+func (t *SessionTracker) Sweep(isAllowed func(route, subPen string, nodePub [penlock.PubKeySize]byte, memberID string) bool) int {
+	if t == nil || isAllowed == nil {
+		return 0
+	}
+	t.mu.Lock()
+	list := make([]*TrackedSession, 0, len(t.sessions))
+	for _, s := range t.sessions {
+		list = append(list, s)
+	}
+	t.mu.Unlock()
+
+	closed := 0
+	for _, s := range list {
+		s.mu.Lock()
+		isClosed := s.closed
+		route := s.route
+		subPen := s.subPen
+		nodePub := s.nodePub
+		memberID := s.memberID
+		s.mu.Unlock()
+		if isClosed {
+			continue
+		}
+		if subPen == "" && nodePub == ([penlock.PubKeySize]byte{}) && memberID == "" {
+			continue
+		}
+		if !isAllowed(route, subPen, nodePub, memberID) {
+			s.Terminate()
+			closed++
+		}
+	}
+	return closed
 }
 
 // SweepRevoked evaluates isAllowed for every peer public key currently holding

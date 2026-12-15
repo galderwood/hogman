@@ -34,9 +34,11 @@ import (
 )
 
 type stubPenLockVerifier struct {
-	locked  bool
-	corePub [penlock.PubKeySize]byte
-	fn      func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error)
+	locked     bool
+	corePub    [penlock.PubKeySize]byte
+	fn         func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error)
+	subPenFn   func(slug, memberID string, nowUnix int64) error
+	knownSubFn func(label string) bool
 }
 
 func (s *stubPenLockVerifier) IsLocked() bool { return s.locked }
@@ -48,6 +50,18 @@ func (s *stubPenLockVerifier) VerifyShareCaller(nodePub [penlock.PubKeySize]byte
 		return verify.VerifiedDevice{}, verify.ErrAuthorityNotReady
 	}
 	return s.fn(nodePub, nowUnix)
+}
+func (s *stubPenLockVerifier) VerifySubPenAccess(slug, memberID string, nowUnix int64) error {
+	if s.subPenFn == nil {
+		return verify.ErrSubPenNotFound
+	}
+	return s.subPenFn(slug, memberID, nowUnix)
+}
+func (s *stubPenLockVerifier) KnownSubPenForLabel(label string) bool {
+	if s.knownSubFn == nil {
+		return false
+	}
+	return s.knownSubFn(label)
 }
 
 func mustNodePub32(t *testing.T, k key.NodePublic) [penlock.PubKeySize]byte {
@@ -1169,7 +1183,7 @@ func TestWrapWithPenLockOnDemandSyncAdmitsNewMemberAndSkipsRevoked(t *testing.T)
 	h := wrapWithPenLockAndLookup(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "admitted")
-	}), false, syncVerifier, nil, nowFn, nil, "")
+	}), false, syncVerifier, nil, nil, nowFn, nil, "", "", "", nil)
 
 	// 1. Revoked caller MUST NOT trigger OnDemandSync (terminal denial).
 	reqRev := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(WithPinnedPeerNodeKey(context.Background(), fx.revokedPub))

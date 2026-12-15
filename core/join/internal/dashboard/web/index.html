@@ -70,7 +70,7 @@
               <path d="M3 10.5L12 3l9 7.5"></path>
               <path d="M5 9.5V20h14V9.5"></path>
             </svg>
-            <span class="nav-label">Home</span>
+            <span class="nav-label">Overview</span>
           </button>
 
           <button type="button" class="nav-item" id="nav-servers" data-view="servers">
@@ -118,6 +118,15 @@
             <span class="nav-label">Settings</span>
           </button>
         </nav>
+
+        <section class="sidebar-subpens" id="sidebar-subpens" aria-label="Sub-pens" hidden>
+          <div class="sidebar-subpens-head">
+            <span class="sidebar-section-label">Sub-pens</span>
+            <button type="button" class="sidebar-subpen-add" id="sidebar-subpen-new-btn" hidden>+ New</button>
+          </div>
+          <nav class="sidebar-subpens-list" id="sidebar-subpens-list" aria-label="Sub-pen list"></nav>
+          <button type="button" class="sidebar-subpen-hint" id="sidebar-subpen-hint" hidden>Create a sub-pen to share with a subset of people.</button>
+        </section>
       </aside>
 
       <div class="workspace-main">
@@ -147,12 +156,12 @@
           </section>
         </div>
 
-        <!-- VIEW: HOME -->
+        <!-- VIEW: HOME / OVERVIEW -->
         <div id="view-home" class="view-stack">
           <header class="page-header">
             <div class="page-header-text">
-              <h1 id="home-heading">Home</h1>
-              <p class="page-intro">Overview of the servers and shared websites, folders, and apps in this pen.</p>
+              <h1 id="home-heading">Overview</h1>
+              <p class="page-intro">Overview of the servers, shared websites, folders, apps, and sub-pens in this pen.</p>
             </div>
           </header>
 
@@ -167,15 +176,149 @@
             <div id="home-servers-list" class="item-list"></div>
           </section>
 
-          <!-- 2. SHARED IN THIS PEN -->
+          <!-- 2. SHARED WITH EVERYONE IN THIS PEN -->
           <section class="panel" aria-labelledby="sites-heading">
             <div class="panel-head">
               <div>
-                <h2 id="sites-heading">Shared in this pen</h2>
+                <h2 id="sites-heading">Shared with everyone in this pen</h2>
                 <p class="panel-sub">Private websites, folders, and apps everyone in this pen can open.</p>
               </div>
             </div>
             <div id="sites-list" class="item-list"></div>
+          </section>
+
+          <!-- 3. SUB-PENS -->
+          <section id="home-subpens-section" class="panel" aria-labelledby="home-subpens-heading" hidden>
+            <div class="panel-head">
+              <div>
+                <h2 id="home-subpens-heading">Sub-pens</h2>
+                <p class="panel-sub">Private spaces inside this pen for sharing with a subset of people.</p>
+              </div>
+              <div class="panel-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="home-subpen-new-btn" hidden>+ New sub-pen</button>
+              </div>
+            </div>
+            <div id="home-subpens-grid" class="subpen-card-grid"></div>
+          </section>
+        </div>
+
+        <!-- VIEW: SUB-PEN DETAIL -->
+        <div id="view-subpen" class="view-stack" hidden>
+          <section class="panel subpen-hero" aria-labelledby="subpen-title">
+            <nav class="subpen-breadcrumb" aria-label="Breadcrumb">
+              <button type="button" class="breadcrumb-link" id="subpen-breadcrumb-pen">pen</button>
+              <span class="breadcrumb-sep" aria-hidden="true">/</span>
+              <span class="breadcrumb-current" id="subpen-breadcrumb-slug"></span>
+            </nav>
+
+            <div class="subpen-hero-row">
+              <div class="subpen-hero-text">
+                <div class="row-title-line">
+                  <h1 id="subpen-title" class="detail-title">Sub-pen</h1>
+                  <span class="badge badge-muted subpen-slug-pill" id="subpen-slug-badge"></span>
+                  <span class="badge badge-green" id="subpen-lock-pill" hidden>
+                    <span class="dot" aria-hidden="true"></span>
+                    <span>Protected</span>
+                  </span>
+                  <span id="subpen-role-badge-slot"></span>
+                </div>
+                <p id="subpen-description" class="page-intro" hidden></p>
+              </div>
+              <div class="panel-actions" id="subpen-header-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="subpen-share-btn" hidden>Share</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="subpen-edit-toggle-btn" hidden>Edit details</button>
+              </div>
+            </div>
+
+            <form id="subpen-edit-form" class="subpen-edit-form" hidden>
+              <div class="invite-fields-grid">
+                <div class="field">
+                  <label for="subpen-edit-name">Display name</label>
+                  <input type="text" id="subpen-edit-name" placeholder="House Ops, Engineering" autocomplete="off">
+                </div>
+                <div class="field">
+                  <label for="subpen-edit-desc">Description (optional)</label>
+                  <input type="text" id="subpen-edit-desc" placeholder="Private tools and folders for this group" autocomplete="off">
+                </div>
+              </div>
+              <div id="subpen-edit-error" class="callout callout-red" role="alert" hidden></div>
+              <div class="panel-actions">
+                <button type="submit" class="btn btn-primary btn-sm" id="subpen-edit-save-btn">Save details</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="subpen-edit-cancel-btn">Cancel</button>
+              </div>
+            </form>
+          </section>
+
+          <div id="subpen-not-member-callout" class="callout callout-amber" role="note" hidden>
+            <span id="subpen-not-member-text"></span>
+            <button type="button" class="btn btn-primary btn-sm" id="subpen-join-btn">Join</button>
+          </div>
+
+          <!-- 1. SHARED IN THIS SUB-PEN -->
+          <section class="panel" aria-labelledby="subpen-shares-heading">
+            <div class="panel-head">
+              <div>
+                <h2 id="subpen-shares-heading">Shared in sub-pen</h2>
+                <p class="panel-sub" id="subpen-shares-sub"></p>
+              </div>
+            </div>
+            <div id="subpen-shares-list" class="item-list"></div>
+          </section>
+
+          <!-- 2. PEOPLE IN THIS SUB-PEN -->
+          <section class="panel" aria-labelledby="subpen-people-heading">
+            <div class="panel-head">
+              <div>
+                <h2 id="subpen-people-heading">People</h2>
+                <p class="panel-sub">Members gain access on their existing devices right away &mdash; no invite code needed.</p>
+              </div>
+              <div class="panel-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="subpen-leave-btn" hidden>Leave</button>
+              </div>
+            </div>
+
+            <div id="subpen-people-feedback" class="callout callout-green subpen-inline-gap" role="status" aria-live="polite" hidden></div>
+            <div id="subpen-force-remove-box" class="callout callout-amber subpen-force-box subpen-inline-gap" role="alert" hidden></div>
+            <div id="subpen-members-list" class="item-list item-list-compact"></div>
+
+            <div id="subpen-add-member-wrap" class="subpen-add-wrap" hidden>
+              <div class="subpen-add-head">
+                <h3 id="subpen-add-heading">Add from pen</h3>
+              </div>
+              <div id="subpen-add-nonsigner-note" class="callout callout-amber" hidden></div>
+              <div id="subpen-member-search-wrap" class="subpen-search-wrap" hidden>
+                <input type="text" id="subpen-member-search" class="input-inline" placeholder="Search people…" autocomplete="off" spellcheck="false" aria-label="Search pen members to add">
+              </div>
+              <div id="subpen-add-picker" class="member-chip-grid"></div>
+              <div id="subpen-add-error" class="callout callout-red" role="alert" hidden></div>
+            </div>
+
+            <p id="subpen-people-footer" class="field-hint subpen-people-footer"></p>
+          </section>
+
+          <!-- 3. DANGER ZONE (Owner only) -->
+          <section id="subpen-delete-section" class="panel panel-danger" aria-labelledby="subpen-delete-heading" hidden>
+            <div class="panel-head">
+              <div>
+                <h2 id="subpen-delete-heading">Delete sub-pen</h2>
+                <p class="panel-sub" id="subpen-delete-lead"></p>
+              </div>
+            </div>
+            <ul id="subpen-delete-bullets" class="danger-bullets"></ul>
+            <div id="subpen-delete-open-row" class="panel-actions">
+              <button type="button" class="btn btn-danger" id="subpen-delete-open-btn">Delete sub-pen&hellip;</button>
+            </div>
+            <form id="subpen-delete-form" class="danger-confirm-box" hidden>
+              <div class="field">
+                <label for="subpen-delete-input" id="subpen-delete-label">Type slug to confirm</label>
+                <input type="text" id="subpen-delete-input" autocomplete="off" spellcheck="false">
+              </div>
+              <div id="subpen-delete-error" class="callout callout-red" role="alert" hidden></div>
+              <div class="panel-actions">
+                <button type="submit" class="btn btn-danger btn-danger-armed" id="subpen-delete-submit-btn" disabled>Delete sub-pen</button>
+                <button type="button" class="btn btn-secondary" id="subpen-delete-cancel-btn">Cancel</button>
+              </div>
+            </form>
           </section>
         </div>
 
@@ -430,7 +573,7 @@
             <div class="panel-head">
               <div>
                 <h2 id="members-list-heading">People in this pen</h2>
-                <p class="panel-sub">People who belong to this pen, their roles, and connected devices.</p>
+                <p class="panel-sub">People who belong to this pen, their roles, sub-pens, and connected devices. Removing someone here also removes them from every sub-pen.</p>
               </div>
             </div>
             <div id="members-list" class="item-list"></div>
@@ -586,7 +729,7 @@
         <div id="folder-list" class="folder-list"></div>
 
         <div class="field" id="share-folder-pen-field" hidden>
-          <label for="share-folder-pen">Share into pen</label>
+          <label for="share-folder-pen" id="share-folder-pen-label">Share into pen</label>
           <select id="share-folder-pen"></select>
         </div>
 
@@ -632,7 +775,7 @@
         </div>
 
         <div class="field" id="share-port-pen-field" hidden>
-          <label for="share-port-pen">Share into pen</label>
+          <label for="share-port-pen" id="share-port-pen-label">Share into pen</label>
           <select id="share-port-pen"></select>
         </div>
 
@@ -674,7 +817,7 @@
         <div class="callout callout-amber">
           <span id="danger-confirm-reason">This local service exposes sensitive controls on that server.</span>
         </div>
-        <p class="field-hint">Only continue if you trust everyone in this pen with access to this service.</p>
+        <p class="field-hint" id="danger-confirm-hint">Only continue if you trust everyone in this pen with access to this service.</p>
         <div id="danger-confirm-error" class="callout callout-red" hidden></div>
         <div id="danger-confirm-status" class="share-progress" role="status" aria-live="polite" hidden>
           <span class="spinner" aria-hidden="true"></span>
@@ -685,6 +828,50 @@
           <button type="button" class="btn btn-danger btn-danger-armed" id="danger-confirm-submit">Share anyway</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CREATE SUB-PEN -->
+  <div class="modal-backdrop" id="create-subpen-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="create-subpen-title">
+      <div class="modal-head">
+        <h3 id="create-subpen-title">Create a sub-pen</h3>
+        <button type="button" class="icon-btn" id="create-subpen-close" aria-label="Close">&times;</button>
+      </div>
+
+      <form id="create-subpen-form" class="form-stack">
+        <div class="field">
+          <label for="create-subpen-name">Display name</label>
+          <input type="text" id="create-subpen-name" placeholder="House Ops, Finance, Engineering" autocomplete="off">
+        </div>
+
+        <div class="field">
+          <label for="create-subpen-slug">Slug</label>
+          <input type="text" id="create-subpen-slug" class="input-mono" required placeholder="house-ops" autocomplete="off" spellcheck="false">
+          <p class="field-hint" id="create-subpen-url-preview">Lowercase letters, numbers, and dashes (2&ndash;32 characters).</p>
+        </div>
+
+        <div class="field">
+          <label for="create-subpen-desc">Description (optional)</label>
+          <input type="text" id="create-subpen-desc" placeholder="Private tools and folders for this group" autocomplete="off">
+        </div>
+
+        <div class="field" id="create-subpen-members-field">
+          <label>Initial members</label>
+          <p class="field-hint">Selected people gain access immediately on their existing devices &mdash; no invite code needed.</p>
+          <div id="create-subpen-member-filter-wrap" hidden>
+            <input type="text" id="create-subpen-member-filter" placeholder="Filter people…" autocomplete="off" spellcheck="false" aria-label="Filter initial members">
+          </div>
+          <div id="create-subpen-members-picker" class="member-chip-grid"></div>
+        </div>
+
+        <div id="create-subpen-error" class="callout callout-red" role="alert" hidden></div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" id="create-subpen-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="create-subpen-submit">Create sub-pen</button>
+        </div>
+      </form>
     </div>
   </div>
 

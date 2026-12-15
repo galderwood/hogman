@@ -174,6 +174,8 @@ type cliSiteItemJSON struct {
 	FQDN              string `json:"fqdn"`
 	URL               string `json:"url"`
 	RunBy             string `json:"run_by"`
+	SubPen            string `json:"subpen,omitempty"`
+	SubPenName        string `json:"subpen_name,omitempty"`
 	Online            bool   `json:"online"`
 	Status            string `json:"status"`
 	Approval          string `json:"approval"`
@@ -186,6 +188,7 @@ type cliSiteItemJSON struct {
 
 type cliSitesOutputJSON struct {
 	Pen            string            `json:"pen"`
+	SubPen         string            `json:"subpen,omitempty"`
 	Me             cliPenViewMeJSON  `json:"me"`
 	PenLockEnabled bool              `json:"pen_lock_enabled"`
 	Sites          []cliSiteItemJSON `json:"sites"`
@@ -560,7 +563,15 @@ func (r *penViewRunner) runDevicesRemove(ctx context.Context, pen, rawTarget str
 
 // ------------------------------------------------------------ sites actions --
 
-func (r *penViewRunner) runSites(ctx context.Context, pen string, asJSON bool) error {
+func (r *penViewRunner) runSites(ctx context.Context, pen, rawSubPen string, asJSON bool) error {
+	subPenFilter := ""
+	if strings.TrimSpace(rawSubPen) != "" {
+		slug, err := normalizeSubPenSlugArg(rawSubPen)
+		if err != nil {
+			return err
+		}
+		subPenFilter = slug
+	}
 	ov, err := r.fetchOverview(ctx, pen, asJSON, "Loading shared sites")
 	if err != nil {
 		return err
@@ -569,7 +580,15 @@ func (r *penViewRunner) runSites(ctx context.Context, pen string, asJSON bool) e
 	me := meViewFromDTO(ov.Me)
 	normZone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(ov.Pen.Zone), "."))
 	sites := make([]cliSiteItemJSON, 0, len(ov.Sites))
+	hasSubPenSites := false
 	for _, s := range ov.Sites {
+		siteSubPen := strings.ToLower(strings.TrimSpace(s.SubPen))
+		if subPenFilter != "" && siteSubPen != subPenFilter {
+			continue
+		}
+		if siteSubPen != "" {
+			hasSubPenSites = true
+		}
 		fqdn := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s.FQDN), "."))
 		name := strings.TrimSpace(s.ShortName)
 		if name == "" && fqdn != "" && normZone != "" {
@@ -592,6 +611,8 @@ func (r *penViewRunner) runSites(ctx context.Context, pen string, asJSON bool) e
 			FQDN:              fqdn,
 			URL:               urlStr,
 			RunBy:             strings.TrimSpace(s.Member),
+			SubPen:            siteSubPen,
+			SubPenName:        strings.TrimSpace(s.SubPenName),
 			Online:            s.Online,
 			Status:            status,
 			Approval:          approval,
@@ -611,6 +632,7 @@ func (r *penViewRunner) runSites(ctx context.Context, pen string, asJSON bool) e
 
 	out := cliSitesOutputJSON{
 		Pen:            ov.Pen.Zone,
+		SubPen:         subPenFilter,
 		Me:             me,
 		PenLockEnabled: ov.Pen.PenLockEnabled,
 		Sites:          sites,
@@ -619,25 +641,47 @@ func (r *penViewRunner) runSites(ctx context.Context, pen string, asJSON bool) e
 		return r.ui.WriteJSON(out)
 	}
 
-	r.ui.Say("Pen: %s (Pen Lock: %s)", orDash(out.Pen), penLockEnabledLabel(out.PenLockEnabled))
+	if subPenFilter != "" {
+		r.ui.Say("Pen: %s / sub-pen: %s (Pen Lock: %s)", orDash(out.Pen), subPenFilter, penLockEnabledLabel(out.PenLockEnabled))
+	} else {
+		r.ui.Say("Pen: %s (Pen Lock: %s)", orDash(out.Pen), penLockEnabledLabel(out.PenLockEnabled))
+	}
 	if len(out.Sites) == 0 {
 		r.ui.Say("")
-		r.ui.Say("No shared sites on %s.", orDash(out.Pen))
+		if subPenFilter != "" {
+			r.ui.Say("No shared sites in sub-pen %s on %s.", subPenFilter, orDash(out.Pen))
+		} else {
+			r.ui.Say("No shared sites on %s.", orDash(out.Pen))
+		}
 		return nil
 	}
 
 	r.ui.Say("")
 	rows := make([][]string, 0, len(out.Sites))
-	for _, s := range out.Sites {
-		rows = append(rows, []string{
-			s.Name,
-			orDash(s.URL),
-			orDash(s.RunBy),
-			s.Status,
-			orDash(s.Note),
-		})
+	if hasSubPenSites {
+		for _, s := range out.Sites {
+			rows = append(rows, []string{
+				s.Name,
+				orDash(s.URL),
+				orDash(s.SubPen),
+				orDash(s.RunBy),
+				s.Status,
+				orDash(s.Note),
+			})
+		}
+		renderAlignedTable(r.ui, "", []string{"NAME", "URL", "SUB-PEN", "RUN BY", "STATUS", "NOTE"}, rows)
+	} else {
+		for _, s := range out.Sites {
+			rows = append(rows, []string{
+				s.Name,
+				orDash(s.URL),
+				orDash(s.RunBy),
+				s.Status,
+				orDash(s.Note),
+			})
+		}
+		renderAlignedTable(r.ui, "", []string{"NAME", "URL", "RUN BY", "STATUS", "NOTE"}, rows)
 	}
-	renderAlignedTable(r.ui, "", []string{"NAME", "URL", "RUN BY", "STATUS", "NOTE"}, rows)
 	return nil
 }
 
@@ -1148,6 +1192,7 @@ func newSitesCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 	lr := newLockRunner(u, h.lock)
 	var (
 		pen    string
+		subPen string
 		asJSON bool
 	)
 
@@ -1156,20 +1201,22 @@ func newSitesCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 		Short: "List and manage shared sites in a pen",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return pv.runSites(cmdContext(cmd), pen, asJSON)
+			return pv.runSites(cmdContext(cmd), pen, subPen, asJSON)
 		},
 	}
 	cmd.PersistentFlags().StringVar(&pen, "pen", "", "which pen to manage (short name or full zone; or set HOGMAN_PEN)")
 	cmd.PersistentFlags().BoolVar(&asJSON, "json", false, "output as JSON")
+	cmd.Flags().StringVar(&subPen, "subpen", "", "filter sites to one sub-pen slug")
 
 	listC := &cobra.Command{
 		Use:   "list",
 		Short: "List shared sites in a joined pen",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return pv.runSites(cmdContext(cmd), pen, asJSON)
+			return pv.runSites(cmdContext(cmd), pen, subPen, asJSON)
 		},
 	}
+	listC.Flags().StringVar(&subPen, "subpen", "", "filter sites to one sub-pen slug")
 
 	var approveSiteSAS string
 	approveC := &cobra.Command{

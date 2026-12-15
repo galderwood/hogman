@@ -404,6 +404,7 @@ func (s *desktopLockService) LookupRemoveKeyPlan(ctx context.Context, pen, keyID
 		AffectedMemberDelegations:  dto.AffectedMemberDelegations,
 		AffectedDeviceAttestations: dto.AffectedDeviceAttestations,
 		AffectedSiteAttestations:   dto.AffectedSiteAttestations,
+		AffectedSubPenPolicies:     dto.AffectedSubPenPolicies,
 		AffectedSigCredentials:     dto.AffectedSigCredentials,
 	}, nil
 }
@@ -424,21 +425,22 @@ func (s *desktopLockService) RemoveKey(ctx context.Context, pen, keyID, reason s
 		return nil, err
 	}
 	return &LockRemoveKeyResult{
-		PenZone:               resp.PenZone,
-		KeyID:                 resp.KeyID,
-		Reason:                resp.Reason,
-		TKAHead:               resp.TKAHead,
-		CarriedForwardCount:   resp.CarriedForwardCount,
-		ResignedDelegations:   resp.ResignedDelegations,
-		ResignedDevices:       resp.ResignedDevices,
-		ResignedSites:         resp.ResignedSites,
-		RevokedDelegations:    resp.RevokedDelegations,
-		RevokedDevices:        resp.RevokedDevices,
-		RevokedSites:          resp.RevokedSites,
-		RotatedSigCredentials: resp.RotatedSigCredentials,
-		DirectPushAttempted:   resp.DirectPushAttempted,
-		DirectPushSucceeded:   resp.DirectPushSucceeded,
-		FailedDirectPushHosts: resp.FailedDirectPushHosts,
+		PenZone:                resp.PenZone,
+		KeyID:                  resp.KeyID,
+		Reason:                 resp.Reason,
+		TKAHead:                resp.TKAHead,
+		CarriedForwardCount:    resp.CarriedForwardCount,
+		ResignedDelegations:    resp.ResignedDelegations,
+		ResignedDevices:        resp.ResignedDevices,
+		ResignedSites:          resp.ResignedSites,
+		ResignedSubPenPolicies: resp.ResignedSubPenPolicies,
+		RevokedDelegations:     resp.RevokedDelegations,
+		RevokedDevices:         resp.RevokedDevices,
+		RevokedSites:           resp.RevokedSites,
+		RotatedSigCredentials:  resp.RotatedSigCredentials,
+		DirectPushAttempted:    resp.DirectPushAttempted,
+		DirectPushSucceeded:    resp.DirectPushSucceeded,
+		FailedDirectPushHosts:  resp.FailedDirectPushHosts,
 	}, nil
 }
 

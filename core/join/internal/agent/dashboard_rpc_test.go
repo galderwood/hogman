@@ -2137,7 +2137,7 @@ func TestDashboardNoSilentRebindAndFailClosedBinding(t *testing.T) {
 	// completeMachineShare MUST fail closed 409 site_attestation_conflict on ErrRevLogGap!
 	if _, status, rerr := a.completeMachineShare(
 		context.Background(), nil, nil, emptyCtrlHC,
-		consoleM, srvMRaw, "freshgap", false,
+		consoleM, srvMRaw, "freshgap", "", false,
 		[]byte(`{"ok":true,"share":{"fqdn":"`+freshFQDN+`"}}`),
 	); rerr == nil || status != http.StatusConflict || rerr.Code != "site_attestation_conflict" {
 		t.Fatalf("completeMachineShare with revlog gap: status=%d err=%+v, want 409 site_attestation_conflict", status, rerr)

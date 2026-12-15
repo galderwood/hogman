@@ -250,27 +250,29 @@ type LockRemoveKeyPlan struct {
 	AffectedMemberDelegations  []string
 	AffectedDeviceAttestations []string
 	AffectedSiteAttestations   []string
+	AffectedSubPenPolicies     []string
 	AffectedSigCredentials     []string
 }
 
 // LockRemoveKeyResult summarizes a completed authority-key removal.
 type LockRemoveKeyResult struct {
-	PenZone               string
-	KeyID                 string
-	Reason                string
-	TKAHead               string
-	SAS                   penlock.SAS
-	CarriedForwardCount   int
-	ResignedDelegations   int
-	ResignedDevices       int
-	ResignedSites         int
-	RevokedDelegations    int
-	RevokedDevices        int
-	RevokedSites          int
-	RotatedSigCredentials int
-	DirectPushAttempted   int
-	DirectPushSucceeded   int
-	FailedDirectPushHosts []string
+	PenZone                string
+	KeyID                  string
+	Reason                 string
+	TKAHead                string
+	SAS                    penlock.SAS
+	CarriedForwardCount    int
+	ResignedDelegations    int
+	ResignedDevices        int
+	ResignedSites          int
+	ResignedSubPenPolicies int
+	RevokedDelegations     int
+	RevokedDevices         int
+	RevokedSites           int
+	RotatedSigCredentials  int
+	DirectPushAttempted    int
+	DirectPushSucceeded    int
+	FailedDirectPushHosts  []string
 }
 
 // LockRelinkServer describes one surviving kind=="server" node displayed for
@@ -1481,7 +1483,11 @@ func (r *lockRunner) runRemoveKey(ctx context.Context, pen, rawKeyID, rawReason,
 			len(plan.AffectedDeviceAttestations), formatListOrNone(plan.AffectedDeviceAttestations))
 		r.ui.Say("  4. Revoke affected SiteAttestations signed by stolen key (%d): %s",
 			len(plan.AffectedSiteAttestations), formatListOrNone(plan.AffectedSiteAttestations))
-		r.ui.Say("  5. Rotate SigCredentials (%d): %s",
+		if len(plan.AffectedSubPenPolicies) > 0 {
+			r.ui.Say("  5. SubPenPolicies signed by stolen key (%d, invalidated on TKA removal): %s",
+				len(plan.AffectedSubPenPolicies), formatListOrNone(plan.AffectedSubPenPolicies))
+		}
+		r.ui.Say("  6. Rotate SigCredentials (%d): %s",
 			len(plan.AffectedSigCredentials), formatListOrNone(plan.AffectedSigCredentials))
 
 		if len(carryHashesFlag) > 0 {
@@ -1507,6 +1513,9 @@ func (r *lockRunner) runRemoveKey(ctx context.Context, pen, rawKeyID, rawReason,
 		r.ui.Say("  • Active MemberDelegations to re-sign:           %d", len(plan.AffectedMemberDelegations))
 		r.ui.Say("  • Active DeviceAttestations to re-sign:          %d", len(plan.AffectedDeviceAttestations))
 		r.ui.Say("  • Active SiteAttestations to re-sign:            %d", len(plan.AffectedSiteAttestations))
+		if len(plan.AffectedSubPenPolicies) > 0 {
+			r.ui.Say("  • Active SubPenPolicies to re-sign:              %d", len(plan.AffectedSubPenPolicies))
+		}
 	}
 
 	sasVerified := false

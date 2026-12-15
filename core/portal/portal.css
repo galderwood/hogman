@@ -307,6 +307,44 @@ ul.devices.site-grid li:hover {
   flex: none;
 }
 
+/* ---------- Sub-pen directory panels ---------- */
+.subpen-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 1.15rem;
+  margin-top: 1.15rem;
+}
+
+#sites[hidden] + .subpen-sections {
+  margin-top: 0;
+}
+
+.subpen-head-group {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+}
+
+.subpen-slug-tag {
+  font: 600 0.78rem/1.2 var(--mono);
+  color: var(--ink-muted);
+  background: var(--surface-pill);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.14rem 0.54rem;
+}
+
+.subpen-scope-pill {
+  font: 600 0.74rem/1.2 var(--text);
+  color: var(--accent-tag-ink);
+  background: var(--accent-soft-bg);
+  border: 1px solid var(--accent-soft-border);
+  border-radius: 999px;
+  padding: 0.16rem 0.58rem;
+  white-space: nowrap;
+}
+
 /* ---------- Work theme refinements ---------- */
 html[data-theme="work"] ul.devices.site-grid li,
 body.work-theme ul.devices.site-grid li {

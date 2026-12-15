@@ -143,12 +143,14 @@ export function initPortal({
     } catch (err) {
       if (err && (err.status === 401 || err.status === 403)) {
         if ($('whoami')) $('whoami').textContent = 'Access ended: ' + (err.message || 'reconnect or rejoin the pen.');
+        if ($('sites')) $('sites').hidden = false;
         showErrorIn(doc, 'sites-err', err);
         destroy();
         return;
       }
       consecutivePollFailures++;
       if (consecutivePollFailures >= 2) {
+        if ($('sites')) $('sites').hidden = false;
         showErrorIn(doc, 'sites-err', err);
       }
     } finally {
@@ -215,12 +217,17 @@ export function initPortal({
       renderBillingBanner({ doc, api, navigate, now: nowFn }, me, me.billing);
     } catch (e) {
       if ($('whoami')) $('whoami').textContent = 'Could not load your details: ' + e.message;
+      if ($('sites')) $('sites').hidden = false;
       showErrorIn(doc, 'sites-err', e);
       setDashboardLinks('');
       return;
     }
     if (me.billing && me.billing.state === 'renew_only') {
       if ($('sites')) $('sites').hidden = true;
+      if ($('subpen-sections')) {
+        $('subpen-sections').replaceChildren();
+        $('subpen-sections').hidden = true;
+      }
       destroy();
       return;
     }

@@ -364,6 +364,11 @@ func storeNormalizePenConfig(cfg *PenConfig, strictLoad bool) (*PenConfig, error
 			if strictLoad && sh.FQDN != normFQDN {
 				return nil, fmt.Errorf("%w: non-canonical share fqdn %q", ErrInvalidShareFQDN, sh.FQDN)
 			}
+			normSubPen, err := validateShareSubPenFQDN(sh.SubPen, normFQDN, zone, strictLoad)
+			if err != nil {
+				return nil, fmt.Errorf("%w: share %s: %v", ErrInvalidShareSpec, normFQDN, err)
+			}
+			sh.SubPen = normSubPen
 			if out.ConsoleFQDN != "" && strings.EqualFold(normFQDN, out.ConsoleFQDN) {
 				return nil, fmt.Errorf("%w: share %s collides with console_fqdn", ErrShareAlreadyExists, normFQDN)
 			}

@@ -31,6 +31,11 @@ const (
 	// cryptographic cross-pen host proof-of-possession verification.
 	HostProofPath = "/_hogman/pen-lock/host-proof"
 
+	// SubPenNotifyPath is the exact HTTP path served on RevLogWGPort for
+	// immediate sub-pen membership refresh + session sweep notifications on
+	// both unlocked and locked pens.
+	SubPenNotifyPath = "/_hogman/subpen/notify"
+
 	// MaxRevLogGetResponseBytes strictly caps GET /_hogman/pen-lock/revlog at 1.5 MiB.
 	MaxRevLogGetResponseBytes = 1536 * 1024
 
@@ -142,6 +147,18 @@ func NewRevLogHandler(
 	mgr *Manager,
 	resolvePeer func(ctx context.Context, remoteAddr string) (nodePub [32]byte, isCore bool, err error),
 ) http.Handler {
+	return NewRevLogHandlerWithCallback(mgr, resolvePeer, nil)
+}
+
+// NewRevLogHandlerWithCallback behaves like NewRevLogHandler and invokes
+// onPostSuccess after a valid POST /_hogman/pen-lock/revlog is accepted,
+// passing the decoded canonical CBOR entries so hostd can trigger immediate
+// session sweeps and control syncs (e.g. when a RevTargetSubPen entry arrives).
+func NewRevLogHandlerWithCallback(
+	mgr *Manager,
+	resolvePeer func(ctx context.Context, remoteAddr string) (nodePub [32]byte, isCore bool, err error),
+	onPostSuccess func(entries []penlock.RevocationEntry, accepted int),
+) http.Handler {
 	var nowFn func() time.Time
 	if mgr != nil && mgr.Clock != nil {
 		nowFn = mgr.Clock
@@ -185,7 +202,7 @@ func NewRevLogHandler(
 		case http.MethodGet:
 			handleRevLogGet(w, mgr)
 		case http.MethodPost:
-			handleRevLogPost(w, r, mgr)
+			handleRevLogPost(w, r, mgr, onPostSuccess)
 		}
 	})
 }
@@ -209,7 +226,7 @@ func handleRevLogGet(w http.ResponseWriter, mgr *Manager) {
 	_, _ = w.Write(body)
 }
 
-func handleRevLogPost(w http.ResponseWriter, r *http.Request, mgr *Manager) {
+func handleRevLogPost(w http.ResponseWriter, r *http.Request, mgr *Manager, onPostSuccess func(entries []penlock.RevocationEntry, accepted int)) {
 	r.Body = http.MaxBytesReader(w, r.Body, MaxRevLogPostBodyBytes)
 	defer r.Body.Close()
 
@@ -269,6 +286,15 @@ func handleRevLogPost(w http.ResponseWriter, r *http.Request, mgr *Manager) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(respBytes)
+	if onPostSuccess != nil {
+		decoded := make([]penlock.RevocationEntry, 0, len(rawEntries))
+		for _, raw := range rawEntries {
+			if e, derr := penlock.DecodeRevocationEntry(raw); derr == nil {
+				decoded = append(decoded, e)
+			}
+		}
+		onPostSuccess(decoded, accepted)
+	}
 }
 
 func revLogIngestErrorStatus(err error) int {
@@ -631,4 +657,58 @@ func pullEntriesFromPeer(ctx context.Context, client *http.Client, ip netip.Addr
 		rawEntries = append(rawEntries, raw)
 	}
 	return rawEntries, nil
+}
+
+func subPenNotifyURLForIP(ip netip.Addr) string {
+	return "http://" + net.JoinHostPort(ip.Unmap().String(), strconv.Itoa(RevLogWGPort)) + SubPenNotifyPath
+}
+
+// PushSubPenNotifyToPeers sends best-effort POST /_hogman/subpen/notify
+// notifications over WireGuard port 41645 to online server peers so they
+// immediately refresh sub-pen membership/policies and sweep revoked sessions.
+func PushSubPenNotifyToPeers(
+	ctx context.Context,
+	dialWG func(ctx context.Context, network, addr string) (net.Conn, error),
+	serverIPs []netip.Addr,
+) int {
+	if dialWG == nil || len(serverIPs) == 0 {
+		return 0
+	}
+	client := newWGRevLogHTTPClient(dialWG)
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		notified int
+	)
+	sem := make(chan struct{}, revLogMaxFanOut)
+	for _, ip := range serverIPs {
+		if !ip.IsValid() {
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(peerIP netip.Addr) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			peerCtx, cancel := context.WithTimeout(ctx, revLogPeerTimeout)
+			defer cancel()
+			req, err := http.NewRequestWithContext(peerCtx, http.MethodPost, subPenNotifyURLForIP(peerIP), nil)
+			if err != nil {
+				return
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK {
+				mu.Lock()
+				notified++
+				mu.Unlock()
+			}
+		}(ip)
+	}
+	wg.Wait()
+	return notified
 }

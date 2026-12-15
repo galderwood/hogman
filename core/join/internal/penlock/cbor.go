@@ -25,6 +25,8 @@ const (
 	DomainMemberDelegation  = "hogman-pen-lock/delegate/v1\x00"
 	DomainRevocationEntry   = "hogman-pen-lock/revlog/v1\x00"
 	DomainSiteAttestation   = "hogman-pen-lock/site/v1\x00"
+	DomainSubPenPolicy      = "hogman-pen-lock/subpen/v1\x00"
+	DomainSubPenContent     = "hogman-pen-lock/subpen-content/v1\x00"
 	DomainSAS               = "hogman-pen-lock/sas/v1\x00"
 
 	// MaxTTLSeconds is the uniform 180-day hygiene TTL ceiling for all Layer 2
@@ -36,6 +38,12 @@ const (
 
 	// MaxArtifactBytes bounds raw CBOR artifact decoding to match server RPC caps.
 	MaxArtifactBytes = 256 * 1024
+
+	// MaxSubPenMembers bounds SubPenPolicy.MemberIDs.
+	MaxSubPenMembers = 256
+
+	// MaxSubPenPolicyBytes bounds raw CBOR SubPenPolicy decoding and encoding.
+	MaxSubPenPolicyBytes = 16 * 1024
 
 	// MaxRevocationTargets matches the strict CBOR MaxArrayElements bound.
 	MaxRevocationTargets = 1024

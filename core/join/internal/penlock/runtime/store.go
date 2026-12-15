@@ -113,11 +113,14 @@ type PinState struct {
 	PermanentlyRemovedKeyIDs map[string]bool                `json:"permanently_removed_key_ids,omitempty"`
 	OwnerWatermarkUnix       int64                          `json:"owner_watermark_unix,omitempty"`
 	MinObservedSiteSeq       map[string]uint64              `json:"min_observed_site_seq,omitempty"`
+	MinObservedSubPenSeq     map[string]uint64              `json:"min_observed_subpen_seq,omitempty"`
 	RevocationEntries        []string                       `json:"revocation_entries,omitempty"`
 	DeviceAttestations       map[string]string              `json:"device_attestations,omitempty"`
 	MemberDelegations        map[string]string              `json:"member_delegations,omitempty"`
 	SiteAttestations         map[string]string              `json:"site_attestations,omitempty"`
 	SiteAttestationConflicts map[string][]string            `json:"site_attestation_conflicts,omitempty"`
+	SubPenPolicies           map[string]string              `json:"subpen_policies,omitempty"`
+	SubPenPolicyConflicts    map[string][]string            `json:"subpen_policy_conflicts,omitempty"`
 	LastSyncedUnix           int64                          `json:"last_synced_unix,omitempty"`
 	LastAUMKeys              map[string]uint                `json:"last_aum_keys,omitempty"`
 	LastDisablementCount     int                            `json:"last_disablement_count,omitempty"`
@@ -167,6 +170,10 @@ func (st *PinState) Clone() *PinState {
 		cp.MinObservedSiteSeq = make(map[string]uint64, len(st.MinObservedSiteSeq))
 		maps.Copy(cp.MinObservedSiteSeq, st.MinObservedSiteSeq)
 	}
+	if st.MinObservedSubPenSeq != nil {
+		cp.MinObservedSubPenSeq = make(map[string]uint64, len(st.MinObservedSubPenSeq))
+		maps.Copy(cp.MinObservedSubPenSeq, st.MinObservedSubPenSeq)
+	}
 	if st.RevocationEntries != nil {
 		cp.RevocationEntries = slices.Clone(st.RevocationEntries)
 	}
@@ -186,6 +193,16 @@ func (st *PinState) Clone() *PinState {
 		cp.SiteAttestationConflicts = make(map[string][]string, len(st.SiteAttestationConflicts))
 		for k, v := range st.SiteAttestationConflicts {
 			cp.SiteAttestationConflicts[k] = slices.Clone(v)
+		}
+	}
+	if st.SubPenPolicies != nil {
+		cp.SubPenPolicies = make(map[string]string, len(st.SubPenPolicies))
+		maps.Copy(cp.SubPenPolicies, st.SubPenPolicies)
+	}
+	if st.SubPenPolicyConflicts != nil {
+		cp.SubPenPolicyConflicts = make(map[string][]string, len(st.SubPenPolicyConflicts))
+		for k, v := range st.SubPenPolicyConflicts {
+			cp.SubPenPolicyConflicts[k] = slices.Clone(v)
 		}
 	}
 	if st.LastAUMKeys != nil {
@@ -211,6 +228,9 @@ func (st *PinState) ensureMaps() {
 	if st.MinObservedSiteSeq == nil {
 		st.MinObservedSiteSeq = make(map[string]uint64)
 	}
+	if st.MinObservedSubPenSeq == nil {
+		st.MinObservedSubPenSeq = make(map[string]uint64)
+	}
 	if st.DeviceAttestations == nil {
 		st.DeviceAttestations = make(map[string]string)
 	}
@@ -222,6 +242,12 @@ func (st *PinState) ensureMaps() {
 	}
 	if st.SiteAttestationConflicts == nil {
 		st.SiteAttestationConflicts = make(map[string][]string)
+	}
+	if st.SubPenPolicies == nil {
+		st.SubPenPolicies = make(map[string]string)
+	}
+	if st.SubPenPolicyConflicts == nil {
+		st.SubPenPolicyConflicts = make(map[string][]string)
 	}
 	if st.LastAUMKeys == nil {
 		st.LastAUMKeys = make(map[string]uint)
@@ -603,6 +629,37 @@ func (st *PinState) Validate() error {
 	for fqdn := range st.MinObservedSiteSeq {
 		if err := penlock.ValidateSiteFQDNForOwner(fqdn, st.PenZone); err != nil {
 			return fmt.Errorf("%w: min_observed_site_seq key %q: %v", ErrInvalidPinState, fqdn, err)
+		}
+	}
+	for slug := range st.MinObservedSubPenSeq {
+		if err := penlock.ValidateSubPenSlug(slug); err != nil {
+			return fmt.Errorf("%w: min_observed_subpen_seq key %q: %v", ErrInvalidPinState, slug, err)
+		}
+	}
+	for slug, b64 := range st.SubPenPolicies {
+		if err := penlock.ValidateSubPenSlug(slug); err != nil {
+			return fmt.Errorf("%w: subpen_policies key %q: %v", ErrInvalidPinState, slug, err)
+		}
+		raw, err := validateBase64Blob(b64)
+		if err != nil {
+			return fmt.Errorf("%w: subpen_policies[%q]: %v", ErrInvalidPinState, slug, err)
+		}
+		if len(raw) > penlock.MaxSubPenPolicyBytes {
+			return fmt.Errorf("%w: subpen_policies[%q] exceeds %d bytes", ErrInvalidPinState, slug, penlock.MaxSubPenPolicyBytes)
+		}
+	}
+	for slug, list := range st.SubPenPolicyConflicts {
+		if err := penlock.ValidateSubPenSlug(slug); err != nil {
+			return fmt.Errorf("%w: subpen_policy_conflicts key %q: %v", ErrInvalidPinState, slug, err)
+		}
+		for i, b64 := range list {
+			raw, err := validateBase64Blob(b64)
+			if err != nil {
+				return fmt.Errorf("%w: subpen_policy_conflicts[%q][%d]: %v", ErrInvalidPinState, slug, i, err)
+			}
+			if len(raw) > penlock.MaxSubPenPolicyBytes {
+				return fmt.Errorf("%w: subpen_policy_conflicts[%q][%d] exceeds %d bytes", ErrInvalidPinState, slug, i, penlock.MaxSubPenPolicyBytes)
+			}
 		}
 	}
 	return nil

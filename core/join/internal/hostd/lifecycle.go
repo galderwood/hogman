@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
+	"github.com/galderwood/hogman/core/join/internal/share"
 )
 
 // Sentinel errors for the multi-pen host daemon lifecycle state machine.
@@ -31,6 +33,7 @@ var (
 type ShareSpec struct {
 	FQDN               string `json:"fqdn"`
 	Name               string `json:"name"`
+	SubPen             string `json:"subpen,omitempty"`
 	Target             string `json:"target"`
 	Folder             bool   `json:"folder,omitempty"`
 	Private            bool   `json:"private,omitempty"`
@@ -282,6 +285,10 @@ func (s *LifecycleState) AddShare(zone string, spec ShareSpec) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidShareFQDN, err)
 	}
+	normSubPen, err := validateShareSubPenFQDN(spec.SubPen, normFQDN, normZone, false)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidShareFQDN, err)
+	}
 	if p.ConsoleFQDN != "" && strings.EqualFold(normFQDN, p.ConsoleFQDN) {
 		return fmt.Errorf("%w: %s is reserved for the remote console", ErrShareAlreadyExists, normFQDN)
 	}
@@ -292,6 +299,7 @@ func (s *LifecycleState) AddShare(zone string, spec ShareSpec) error {
 		p.Shares = make(map[string]ShareSpec)
 	}
 	spec.FQDN = normFQDN
+	spec.SubPen = normSubPen
 	p.Shares[normFQDN] = spec
 	return nil
 }
@@ -421,6 +429,9 @@ func (s *LifecycleState) CheckInvariants() error {
 			if spec.FQDN != sk {
 				return fmt.Errorf("%w: pen %q share key %q mismatches spec.FQDN %q", ErrInvariantViolation, key, sk, spec.FQDN)
 			}
+			if _, err := validateShareSubPenFQDN(spec.SubPen, sk, key, true); err != nil {
+				return fmt.Errorf("%w: pen %q share %q subpen invariant violated: %v", ErrInvariantViolation, key, sk, err)
+			}
 			if p.ConsoleFQDN != "" && strings.EqualFold(sk, p.ConsoleFQDN) {
 				return fmt.Errorf("%w: pen %q ConsoleFQDN %q must not also appear in Shares", ErrInvariantViolation, key, sk)
 			}
@@ -467,4 +478,32 @@ func lifecycleNormalizeFQDN(raw, normZone string) (string, error) {
 		return "", fmt.Errorf("FQDN %q must be a strict subdomain of %q", fqdn, normZone)
 	}
 	return fqdn, nil
+}
+
+// validateShareSubPenFQDN enforces the hostd sub-pen ShareSpec invariant:
+//   - When subPen != "": subPen must be a valid canonical slug and normFQDN
+//     MUST equal <single-label>.<subPen>.<normZone> where <single-label> is a
+//     valid non-reserved DNS label.
+//   - When subPen == "": returns "" without error (parent-pen shares and
+//     delegated member shares leave SubPen empty).
+func validateShareSubPenFQDN(rawSubPen, normFQDN, normZone string, strict bool) (string, error) {
+	subPen := strings.ToLower(strings.TrimSpace(rawSubPen))
+	if strict && rawSubPen != subPen {
+		return "", fmt.Errorf("non-canonical subpen %q", rawSubPen)
+	}
+	if subPen == "" {
+		return "", nil
+	}
+	if err := penlock.ValidateSubPenSlug(subPen); err != nil {
+		return "", err
+	}
+	rel := strings.TrimSuffix(normFQDN, "."+normZone)
+	labels := strings.Split(rel, ".")
+	if len(labels) != 2 || labels[1] != subPen {
+		return "", fmt.Errorf("subpen share FQDN %q must match <label>.%s.%s", normFQDN, subPen, normZone)
+	}
+	if labels[0] == "" || strings.Contains(labels[0], ".") || !share.NameRE.MatchString(labels[0]) || share.IsReservedName(labels[0]) {
+		return "", fmt.Errorf("invalid subpen share label %q in %q", labels[0], normFQDN)
+	}
+	return subPen, nil
 }

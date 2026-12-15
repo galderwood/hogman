@@ -2157,7 +2157,7 @@ func TestSwinherdDraft26SecurityRegressions_M1_M2_M3_L1_L3(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, _, entries, localRevs, unseenRevs := a.inspectKeyRemovalImpact(pinBefore, otherHex, map[string]bool{}, peeked)
+		_, _, _, _, entries, localRevs, unseenRevs := a.inspectKeyRemovalImpact(pinBefore, otherHex, map[string]bool{}, peeked)
 		if localRevs != 0 || unseenRevs != 1 || len(entries) != 1 || !entries[0].UnseenServer {
 			t.Fatalf("H2 desktop inspectKeyRemovalImpact = (local=%d unseen=%d entries=%+v), want (0, 1, unseen=true)", localRevs, unseenRevs, entries)
 		}
@@ -3168,10 +3168,10 @@ func TestPenLockWave2B_RedTeamAuditFixes(t *testing.T) {
 		emptyPriv := key.NewNode()
 		emptyRaw := penlock.NodePublicBytes(emptyPriv.Public())
 		seedLocalHostNodeWithConfig(t, a.HostsBase, zone, "", "", []testHostShare{{FQDN: "emptyname." + zone}}, emptyPriv)
-		if ok, _ := a.isLocallyManagedShareNode(zone, emptyRaw); ok {
+		if ok, _, _ := a.isLocallyManagedShareNode(zone, emptyRaw); ok {
 			t.Fatal("M-1 violation: empty pen.json zone matched bare zone FQDN in isLocallyManagedShareNode")
 		}
-		if ok, _ := a.isLocallyManagedShareNode("emptyname."+zone, emptyRaw); ok {
+		if ok, _, _ := a.isLocallyManagedShareNode("emptyname."+zone, emptyRaw); ok {
 			t.Fatal("M-1 violation: empty pen.json zone matched share FQDN in isLocallyManagedShareNode")
 		}
 
@@ -3190,7 +3190,7 @@ func TestPenLockWave2B_RedTeamAuditFixes(t *testing.T) {
 		}
 		if serr := os.Symlink(filepath.Join(outsidePen, "node"), filepath.Join(escapePenDir, "node")); serr == nil {
 			a.HostsBase = escapeHostsBase
-			if ok, _ := a.isLocallyManagedShareNode("escapenode."+zone, symDirRaw); ok {
+			if ok, _, _ := a.isLocallyManagedShareNode("escapenode."+zone, symDirRaw); ok {
 				t.Fatal("L-1 violation: symlinked <hostsBase>/<zone>/node parent dir bypassed containment")
 			}
 			lc := newInitTestTKAClient(key.NewTLPrivate())
@@ -4623,32 +4623,32 @@ func TestIsLocallyManagedShareNodeHostd(t *testing.T) {
 			{FQDN: consoleFQDN, Private: true}, // maliciously duplicated in shares[]
 		}, hostPriv)
 
-		if ok, isPriv := a.isLocallyManagedShareNode("app."+zone, hostPub); !ok || isPriv {
+		if ok, isPriv, _ := a.isLocallyManagedShareNode("app."+zone, hostPub); !ok || isPriv {
 			t.Fatalf("isLocallyManagedShareNode(app) = (%v, %v), want (true, false)", ok, isPriv)
 		}
-		if ok, isPriv := a.isLocallyManagedShareNode(privFQDN, hostPub); !ok || !isPriv {
+		if ok, isPriv, _ := a.isLocallyManagedShareNode(privFQDN, hostPub); !ok || !isPriv {
 			t.Fatalf("isLocallyManagedShareNode(private) = (%v, %v), want (true, true)", ok, isPriv)
 		}
 		// Unconfigured FQDN not listed in pen.json shares[] must be rejected!
-		if ok, _ := a.isLocallyManagedShareNode("other."+zone, hostPub); ok {
+		if ok, _, _ := a.isLocallyManagedShareNode("other."+zone, hostPub); ok {
 			t.Fatal("unconfigured FQDN other.<zone> must not match isLocallyManagedShareNode")
 		}
 		// console_fqdn must ALWAYS be rejected first, even if duplicated in shares[]!
-		if ok, _ := a.isLocallyManagedShareNode(consoleFQDN, hostPub); ok {
+		if ok, _, _ := a.isLocallyManagedShareNode(consoleFQDN, hostPub); ok {
 			t.Fatal("console_fqdn must never match isLocallyManagedShareNode (even if duplicated in shares[])")
 		}
 		// Reject bare zone, wildcard, cross-zone FQDN, and wrong node key.
-		if ok, _ := a.isLocallyManagedShareNode(zone, hostPub); ok {
+		if ok, _, _ := a.isLocallyManagedShareNode(zone, hostPub); ok {
 			t.Fatal("bare zone must not match isLocallyManagedShareNode")
 		}
-		if ok, _ := a.isLocallyManagedShareNode("*."+zone, hostPub); ok {
+		if ok, _, _ := a.isLocallyManagedShareNode("*."+zone, hostPub); ok {
 			t.Fatal("wildcard FQDN must not match isLocallyManagedShareNode")
 		}
-		if ok, _ := a.isLocallyManagedShareNode("app.other.pens.example.test", hostPub); ok {
+		if ok, _, _ := a.isLocallyManagedShareNode("app.other.pens.example.test", hostPub); ok {
 			t.Fatal("cross-zone FQDN must not match isLocallyManagedShareNode")
 		}
 		wrongPub := penlock.NodePublicBytes(key.NewNode().Public())
-		if ok, _ := a.isLocallyManagedShareNode("app."+zone, wrongPub); ok {
+		if ok, _, _ := a.isLocallyManagedShareNode("app."+zone, wrongPub); ok {
 			t.Fatal("wrong node key must not match isLocallyManagedShareNode")
 		}
 
@@ -4854,7 +4854,7 @@ func TestIsLocallyManagedShareNodeHostd(t *testing.T) {
 		hostsMismatch := t.TempDir()
 		seedLocalHostNodeWithConfig(t, hostsMismatch, zone, "other.pens.example.test", "", appShares, hostPriv)
 		a.HostsBase = hostsMismatch
-		if ok, _ := a.isLocallyManagedShareNode("app."+zone, hostPub); ok {
+		if ok, _, _ := a.isLocallyManagedShareNode("app."+zone, hostPub); ok {
 			t.Fatal("mismatched pen.json zone must fail closed")
 		}
 
@@ -4871,7 +4871,7 @@ func TestIsLocallyManagedShareNodeHostd(t *testing.T) {
 		}
 		if err := os.Symlink(filepath.Join(outsidePen, "node"), filepath.Join(escapePen, "node")); err == nil {
 			a.HostsBase = hostsEscape
-			if ok, _ := a.isLocallyManagedShareNode("app."+zone, hostPub); ok {
+			if ok, _, _ := a.isLocallyManagedShareNode("app."+zone, hostPub); ok {
 				t.Fatal("symlinked <zone>/node escaping HostsBase must fail closed")
 			}
 		}
@@ -4889,7 +4889,7 @@ func TestIsLocallyManagedShareNodeHostd(t *testing.T) {
 		}
 		if err := os.Symlink(filepath.Join(otherPen, "node"), filepath.Join(intraPen, "node")); err == nil {
 			a.HostsBase = hostsIntra
-			if ok, _ := a.isLocallyManagedShareNode("app."+zone, hostPub); ok {
+			if ok, _, _ := a.isLocallyManagedShareNode("app."+zone, hostPub); ok {
 				t.Fatal("intra-root cross-pen symlinked <zone>/node must fail closed")
 			}
 		}
@@ -4905,7 +4905,7 @@ func TestIsLocallyManagedShareNodeHostd(t *testing.T) {
 		}
 		if err := os.Symlink(filepath.Join(outsidePen, "node", "tailscaled.state"), filepath.Join(symPen, "node", "tailscaled.state")); err == nil {
 			a.HostsBase = hostsStateSym
-			if ok, _ := a.isLocallyManagedShareNode("app."+zone, hostPub); ok {
+			if ok, _, _ := a.isLocallyManagedShareNode("app."+zone, hostPub); ok {
 				t.Fatal("symlinked tailscaled.state must fail closed")
 			}
 		}

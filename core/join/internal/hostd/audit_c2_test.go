@@ -401,6 +401,10 @@ func (v *hostProofRetryVerifier) VerifyShareCaller(nodePub [penlock.PubKeySize]b
 	}
 	return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
 }
+func (v *hostProofRetryVerifier) VerifySubPenAccess(string, string, int64) error {
+	return verify.ErrSubPenNotFound
+}
+func (v *hostProofRetryVerifier) KnownSubPenForLabel(string) bool { return false }
 
 func TestTLSResumptionDisabledAndPeerPinEnforcedInGetConfigForClient(t *testing.T) {
 	t.Parallel()
@@ -742,6 +746,15 @@ func (v *revocableVerifier) VerifyShareCaller(nodePub [penlock.PubKeySize]byte, 
 	}
 	return v.inner.VerifyShareCaller(nodePub, nowUnix)
 }
+func (v *revocableVerifier) VerifySubPenAccess(slug, memberID string, nowUnix int64) error {
+	if v.revoked.Load() {
+		return verify.ErrRevoked
+	}
+	return v.inner.VerifySubPenAccess(slug, memberID, nowUnix)
+}
+func (v *revocableVerifier) KnownSubPenForLabel(label string) bool {
+	return v.inner.KnownSubPenForLabel(label)
+}
 
 func TestHostProofPerPeerConcurrencyCapPreventsStarvation(t *testing.T) {
 	t.Parallel()
@@ -822,6 +835,12 @@ func (v *selfRevocableVerifier) VerifyDevice(nodePub [penlock.PubKeySize]byte, n
 		return verify.VerifiedDevice{}, verify.ErrRevoked
 	}
 	return v.inner.VerifyDevice(nodePub, nowUnix)
+}
+func (v *selfRevocableVerifier) VerifySubPenAccess(slug, memberID string, nowUnix int64) error {
+	return v.inner.VerifySubPenAccess(slug, memberID, nowUnix)
+}
+func (v *selfRevocableVerifier) KnownSubPenForLabel(label string) bool {
+	return v.inner.KnownSubPenForLabel(label)
 }
 
 func TestRouterSweepRevokedSessionsWithSelfClosesConsole(t *testing.T) {

@@ -450,12 +450,13 @@ func NewHandlerWithResolver(c *state.ShareConfig, resolve PeerResolver) (http.Ha
 // lookup, clock injection, and isolated upstream transport for
 // NewHandlerWithOptions.
 type HandlerOptions struct {
-	Resolve   PeerResolver
-	Verifier  PenLockVerifier
-	Lookup    PeerLookupFunc
-	Now       func() time.Time
-	Transport *http.Transport
-	Sessions  *SessionTracker
+	Resolve       PeerResolver
+	Verifier      PenLockVerifier
+	Lookup        PeerLookupFunc
+	Now           func() time.Time
+	Transport     *http.Transport
+	Sessions      *SessionTracker
+	SubPenChecker SubPenAccessChecker
 }
 
 // NewHandlerWithPenLock builds a share handler wrapped unconditionally by the
@@ -508,7 +509,7 @@ func newHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions, dnsLookup 
 		}
 		fsys := noDotfilesFS{root: root, inner: root.FS()}
 		fileHandler := wrapFolderSecurityHeaders(http.FileServerFS(fsys), fsys)
-		h := wrapWithPenLockAndLookup(fileHandler, false, verifier, lookup, nowFn, opts.Sessions, c.FQDN())
+		h := wrapWithPenLockAndLookup(fileHandler, false, verifier, lookup, resolve, nowFn, opts.Sessions, c.FQDN(), c.Zone, c.SubPen, opts.SubPenChecker)
 		return h, func() { _ = root.Close() }, nil
 	}
 
@@ -684,7 +685,7 @@ func newHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions, dnsLookup 
 		}
 		rp.ServeHTTP(w, r)
 	})
-	return wrapWithPenLockAndLookup(inner, c.IdentityHeaders, verifier, lookup, nowFn, opts.Sessions, shareFQDN), func() { tr.CloseIdleConnections() }, nil
+	return wrapWithPenLockAndLookup(inner, c.IdentityHeaders, verifier, lookup, resolve, nowFn, opts.Sessions, shareFQDN, c.Zone, c.SubPen, opts.SubPenChecker), func() { tr.CloseIdleConnections() }, nil
 }
 
 // canonicalURLOrigin returns the normalized (scheme, host, port) tuple for an

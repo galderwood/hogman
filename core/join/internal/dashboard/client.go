@@ -20,6 +20,7 @@ type APIError struct {
 	HTTPStatus   int
 	Message      string
 	Code         string
+	ActiveShares []string
 	ConfirmToken string
 	Reason       string
 }
@@ -34,17 +35,18 @@ func (e *APIError) Error() string {
 // ServerOverviewPen describes one connected pen in a ServerOverview response,
 // enriched with cryptographic verification and share permissions.
 type ServerOverviewPen struct {
-	Zone           string              `json:"zone"`
-	ShortName      string              `json:"short_name"`
-	Primary        bool                `json:"primary"`
-	PenLocked      bool                `json:"pen_locked"`
-	ConsoleFQDN    string              `json:"console_fqdn,omitempty"`
-	ConsoleEnabled bool                `json:"console_enabled"`
-	NodePubKeyHex  string              `json:"node_pubkey_hex,omitempty"`
-	VerifiedInPen  bool                `json:"verified_in_pen"`
-	CanShare       bool                `json:"can_share"`
-	ShareCount     int                 `json:"share_count"`
-	Shares         []console.ShareView `json:"shares,omitempty"`
+	Zone           string                `json:"zone"`
+	ShortName      string                `json:"short_name"`
+	Primary        bool                  `json:"primary"`
+	PenLocked      bool                  `json:"pen_locked"`
+	ConsoleFQDN    string                `json:"console_fqdn,omitempty"`
+	ConsoleEnabled bool                  `json:"console_enabled"`
+	NodePubKeyHex  string                `json:"node_pubkey_hex,omitempty"`
+	VerifiedInPen  bool                  `json:"verified_in_pen"`
+	CanShare       bool                  `json:"can_share"`
+	ShareCount     int                   `json:"share_count"`
+	Shares         []console.ShareView   `json:"shares,omitempty"`
+	SubPens        []ServerSubPenSummary `json:"subpens,omitempty"`
 }
 
 // ServerOverview is the typed view decoded from Client.ServerOverview.

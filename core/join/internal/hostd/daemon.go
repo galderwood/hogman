@@ -3339,25 +3339,6 @@ func (r *tsnetPenRuntime) notifyLockPinViolation() {
 	}
 }
 
-type statusCaptureWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *statusCaptureWriter) WriteHeader(code int) {
-	if w.status == 0 {
-		w.status = code
-	}
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *statusCaptureWriter) Write(p []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-	}
-	return w.ResponseWriter.Write(p)
-}
-
 func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (PenRuntime, error) {
 	authKey := strings.TrimSpace(params.AuthKey)
 	params.AuthKey = ""

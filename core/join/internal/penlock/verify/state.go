@@ -167,11 +167,11 @@ type SiteRevocation struct {
 
 // SubPenRevocationState records the monotonic revocation state for one sub-pen slug.
 type SubPenRevocationState struct {
-	RevokeAll          bool                                       // true once any target with min_policy_seq == 0 is accepted (permanent delete)
-	MinPolicySeq       uint64                                     // highest min_policy_seq barrier seen
-	MinPolicyHash      [penlock.HashSize]byte                     // content hash commitment at MinPolicySeq (when HasPolicyHash is true)
+	RevokeAll          bool                   // true once any target with min_policy_seq == 0 is accepted (permanent delete)
+	MinPolicySeq       uint64                 // highest min_policy_seq barrier seen
+	MinPolicyHash      [penlock.HashSize]byte // content hash commitment at MinPolicySeq (when HasPolicyHash is true)
 	HasPolicyHash      bool
-	PolicyHashConflict bool                                       // true if any seq has >=2 distinct observed hashes with at least one unacknowledged (MaxAckSeq[h] <= seq)
+	PolicyHashConflict bool // true if any seq has >=2 distinct observed hashes with at least one unacknowledged (MaxAckSeq[h] <= seq)
 	HashesBySeq        map[uint64]map[[penlock.HashSize]byte]struct{}
 	MaxAckSeq          map[[penlock.HashSize]byte]uint64
 }

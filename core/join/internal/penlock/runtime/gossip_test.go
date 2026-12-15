@@ -572,9 +572,9 @@ func TestSP_HIGH_12_RevLogPostCallbackSkipsDuplicatesAndOnlyPassesNewlyAccepted(
 	callerPeer := makeTestHash(0xf3)
 
 	var (
-		cbCalls         int
-		lastCBEntries   []penlock.RevocationEntry
-		lastCBAccepted  int
+		cbCalls        int
+		lastCBEntries  []penlock.RevocationEntry
+		lastCBAccepted int
 	)
 	handler := NewRevLogHandlerWithCallback(
 		f.mgr,

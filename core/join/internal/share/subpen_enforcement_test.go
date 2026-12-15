@@ -915,7 +915,9 @@ func TestReservedShareNamesParityAndExtractRouteSubPenLabel(t *testing.T) {
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }),
 		false,
 		&stubPenLockVerifier{locked: false},
-		func(context.Context, string) (*ipnstate.Status, *apitype.WhoIsResponse, error) { return stBob, whoBob, nil },
+		func(context.Context, string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+			return stBob, whoBob, nil
+		},
 		nil, nil, nil, "api.eng."+zone, zone, "",
 		&stubSubPenAccessChecker{
 			knownFn: func(label string) bool { return label == "eng" },

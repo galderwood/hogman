@@ -1856,10 +1856,10 @@ func (b *knownSubPenBackend) KnownSubPenForLabel(_, label string) bool {
 }
 
 // Regression test for SP-HIGH-14 (console side) & SP-MED-16:
-// - handleShareCreate normalizes uppercase/trailing-dot zone suffix cleanly (no doubled zone)
-//   and rejects creating a SubPen=="" share whose label2 matches a known sub-pen slug.
-// - handleShareStop normalizes uppercase/trailing-dot names and expands short req.FQDN
-//   BEFORE self-lockout checks, pendingApprovals pruning, and UnshareSiteCmd generation.
+//   - handleShareCreate normalizes uppercase/trailing-dot zone suffix cleanly (no doubled zone)
+//     and rejects creating a SubPen=="" share whose label2 matches a known sub-pen slug.
+//   - handleShareStop normalizes uppercase/trailing-dot names and expands short req.FQDN
+//     BEFORE self-lockout checks, pendingApprovals pruning, and UnshareSiteCmd generation.
 func TestConsoleShareCreateAndStop_SubPenGuardAndNormalization(t *testing.T) {
 	const zone = "alpha.pen.example.test"
 	const consoleFQDN = "console." + zone

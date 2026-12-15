@@ -1962,10 +1962,11 @@ func TestR2_6_KnownSubPenLabel2GuardsAndOverviewHardening(t *testing.T) {
 
 	// 4. completeMachineShare with subPen=="" and shareFQDN targeting known sub-pen MUST fail closed on 403/409!
 	//    Remove alice's signing key so executePenLockSiteAttest returns 403.
-	aNoKey := *a
-	aNoKey.StateStore = nil
+	origStateStore := a.StateStore
+	a.StateStore = nil
+	defer func() { a.StateStore = origStateStore }()
 	rawResp := []byte(`{"ok":true,"fqdn":"docs.eng.` + zone + `"}`)
-	if _, st, rerr := aNoKey.completeMachineShare(context.Background(), lc, statusFn, hcRemote, "box."+zone, srvRaw, "docs.eng", "", false, rawResp); rerr == nil || (st != http.StatusForbidden && st != http.StatusConflict) {
+	if _, st, rerr := a.completeMachineShare(context.Background(), lc, statusFn, hcRemote, "box."+zone, srvRaw, "docs.eng", "", false, rawResp); rerr == nil || (st != http.StatusForbidden && st != http.StatusConflict) {
 		t.Fatalf("completeMachineShare targeting known sub-pen label2 without SubPen = (%d, %+v), want 403/409 fail-closed", st, rerr)
 	}
 }

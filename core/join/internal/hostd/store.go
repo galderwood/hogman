@@ -34,19 +34,20 @@ type HostConfig struct {
 // PenConfig holds one connected pen's non-secret configuration in <base>/<zone>/pen.json.
 // It intentionally never stores auth keys, setup codes, or Pen Lock / TKA signing keys.
 type PenConfig struct {
-	Version            int         `json:"version"`
-	Zone               string      `json:"zone"`
-	LoginServer        string      `json:"login_server"`
-	DNSServer          string      `json:"dns_server,omitempty"`
-	Hostname           string      `json:"hostname,omitempty"`
-	ControlCA          string      `json:"control_ca,omitempty"`
-	PenLocked          bool        `json:"pen_locked"`
-	OwnerMemberUID     string      `json:"owner_member_uid,omitempty"`
-	ConsoleFQDN        string      `json:"console_fqdn,omitempty"`
-	ConsoleEnabled     bool        `json:"console_enabled"`
-	PendingConsole     bool        `json:"pending_console,omitempty"`
-	PendingConsoleNote string      `json:"pending_console_note,omitempty"`
-	Shares             []ShareSpec `json:"shares,omitempty"`
+	Version            int             `json:"version"`
+	Zone               string          `json:"zone"`
+	LoginServer        string          `json:"login_server"`
+	DNSServer          string          `json:"dns_server,omitempty"`
+	Hostname           string          `json:"hostname,omitempty"`
+	ControlCA          string          `json:"control_ca,omitempty"`
+	PenLocked          bool            `json:"pen_locked"`
+	OwnerMemberUID     string          `json:"owner_member_uid,omitempty"`
+	ConsoleFQDN        string          `json:"console_fqdn,omitempty"`
+	ConsoleEnabled     bool            `json:"console_enabled"`
+	PendingConsole     bool            `json:"pending_console,omitempty"`
+	PendingConsoleNote string          `json:"pending_console_note,omitempty"`
+	Shares             []ShareSpec     `json:"shares,omitempty"`
+	PortShares         []PortShareSpec `json:"port_shares,omitempty"`
 }
 
 // SaveHostConfig validates and atomically persists <base>/hostd.json (0600) in
@@ -280,6 +281,10 @@ func LoadAllLifecycle(base string) (*LifecycleState, map[string]*PenConfig, erro
 		for _, sh := range penCfg.Shares {
 			shares[sh.FQDN] = sh
 		}
+		portShares := make(map[string]PortShareSpec, len(penCfg.PortShares))
+		for _, ps := range penCfg.PortShares {
+			portShares[ps.CanonicalKey()] = ps.Clone()
+		}
 		ls.Pens[zone] = &PenState{
 			Zone:           penCfg.Zone,
 			Primary:        hostCfg.PrimaryPen != "" && penCfg.Zone == hostCfg.PrimaryPen,
@@ -288,6 +293,7 @@ func LoadAllLifecycle(base string) (*LifecycleState, map[string]*PenConfig, erro
 			ConsoleFQDN:    penCfg.ConsoleFQDN,
 			ConsoleEnabled: penCfg.ConsoleEnabled,
 			Shares:         shares,
+			PortShares:     portShares,
 		}
 	}
 
@@ -419,6 +425,48 @@ func storeNormalizePenConfig(cfg *PenConfig, strictLoad bool) (*PenConfig, error
 		out.Shares = shares
 	} else {
 		out.Shares = nil
+	}
+
+	if len(out.PortShares) > 0 {
+		seenPS := make(map[string]struct{}, len(out.PortShares))
+		portShares := make([]PortShareSpec, 0, len(out.PortShares))
+		configuredSubPens := make(map[string]struct{})
+		for _, sh := range out.Shares {
+			if sh.SubPen != "" {
+				configuredSubPens[sh.SubPen] = struct{}{}
+			}
+		}
+		for _, ps := range out.PortShares {
+			normPS, err := normalizePortShareSpec(ps, strictLoad)
+			if err != nil {
+				return nil, err
+			}
+			key := normPS.CanonicalKey()
+			if _, dup := seenPS[key]; dup {
+				return nil, fmt.Errorf("%w: duplicate port share %s", ErrPortShareAlreadyExists, key)
+			}
+			seenPS[key] = struct{}{}
+			if normPS.SubPen != "" {
+				configuredSubPens[normPS.SubPen] = struct{}{}
+			}
+			portShares = append(portShares, normPS)
+		}
+		for _, ps := range portShares {
+			if ps.SubPen == "" {
+				if err := checkParentPortShareSubPenCollision(ps.Name, func(slug string) bool {
+					_, ok := configuredSubPens[slug]
+					return ok
+				}); err != nil {
+					return nil, err
+				}
+			}
+		}
+		sort.Slice(portShares, func(i, j int) bool {
+			return portShares[i].CanonicalKey() < portShares[j].CanonicalKey()
+		})
+		out.PortShares = portShares
+	} else {
+		out.PortShares = nil
 	}
 
 	return &out, nil

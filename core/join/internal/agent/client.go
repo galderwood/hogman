@@ -2,11 +2,8 @@ package agent
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,27 +15,12 @@ import (
 )
 
 // PickLocalAddr chooses a random port outside the OS ephemeral range
-// (17000-26999), scanning forward if that port is in use, so remote web pages
-// cannot predict a pen's loopback proxy port from its zone name.
+// (17000-26999), scanning forward if that port is in use and skipping
+// well-known game server ports (19132, 19133, 25565), so remote web pages
+// cannot predict a pen's loopback proxy port from its zone name and proxy
+// listeners never collide with local game servers.
 func PickLocalAddr(_ string) (string, error) {
-	const basePort = state.PortMin
-	const span = state.PortMax - state.PortMin + 1
-	var rb [4]byte
-	if _, err := rand.Read(rb[:]); err != nil {
-		return "", fmt.Errorf("pick local port: %w", err)
-	}
-	start := int(binary.BigEndian.Uint32(rb[:]) % span)
-	for i := 0; i < span; i++ {
-		port := basePort + (start+i)%span
-		addr := fmt.Sprintf("127.0.0.1:%d", port)
-		l, err := net.Listen("tcp", addr)
-		if err != nil {
-			continue
-		}
-		_ = l.Close()
-		return l.Addr().String(), nil
-	}
-	return "", fmt.Errorf("no free local port in %d-%d", basePort, basePort+span-1)
+	return state.PickAgentProxyAddr()
 }
 
 // PickPACHost picks the best pen agent to serve the combined /proxy.pac URL,

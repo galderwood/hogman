@@ -43,6 +43,7 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 	"github.com/galderwood/hogman/core/join/internal/state"
 )
 
@@ -780,9 +781,9 @@ func (a *Agent) startPenLockBackgroundLoops(monCtx context.Context, logger *slog
 					if logger != nil {
 						logger.Warn("pen lock autoResign skipped", "zone", a.Cfg.Zone, "err", rerr)
 					}
-				} else if rep != nil && rep.ResignedDevices+rep.ResignedDelegations+rep.ResignedSites+rep.ResignedSubPenPolicies > 0 && logger != nil {
+				} else if rep != nil && rep.ResignedDevices+rep.ResignedDelegations+rep.ResignedSites+rep.ResignedPortShares+rep.ResignedSubPenPolicies > 0 && logger != nil {
 					logger.Info("pen lock autoResign refreshed artifacts", "zone", a.Cfg.Zone,
-						"devices", rep.ResignedDevices, "delegations", rep.ResignedDelegations, "sites", rep.ResignedSites, "subpens", rep.ResignedSubPenPolicies)
+						"devices", rep.ResignedDevices, "delegations", rep.ResignedDelegations, "sites", rep.ResignedSites, "port_shares", rep.ResignedPortShares, "subpens", rep.ResignedSubPenPolicies)
 				}
 			}
 
@@ -1042,19 +1043,20 @@ type PenLockRemoveKeyReq struct {
 }
 
 type PenLockRemoveKeyPlanDTO struct {
-	PenZone                    string                      `json:"pen_zone"`
-	KeyID                      string                      `json:"key_id"`
-	KeyLabel                   string                      `json:"key_label,omitempty"`
-	TKAStateIDHex              string                      `json:"tka_state_id_hex"`
-	NodePubKeyHex              string                      `json:"node_pubkey_hex,omitempty"`
-	LocalRevocationsToCarry    int                         `json:"local_revocations_to_carry"`
-	UnseenServerRevocations    int                         `json:"unseen_server_revocations"`
-	RevocationEntries          []PenLockRevEntrySummaryDTO `json:"revocation_entries,omitempty"`
-	AffectedMemberDelegations  []string                    `json:"affected_member_delegations,omitempty"`
-	AffectedDeviceAttestations []string                    `json:"affected_device_attestations,omitempty"`
-	AffectedSiteAttestations   []string                    `json:"affected_site_attestations,omitempty"`
-	AffectedSubPenPolicies     []string                    `json:"affected_subpen_policies,omitempty"`
-	AffectedSigCredentials     []string                    `json:"affected_sig_credentials,omitempty"`
+	PenZone                       string                      `json:"pen_zone"`
+	KeyID                         string                      `json:"key_id"`
+	KeyLabel                      string                      `json:"key_label,omitempty"`
+	TKAStateIDHex                 string                      `json:"tka_state_id_hex"`
+	NodePubKeyHex                 string                      `json:"node_pubkey_hex,omitempty"`
+	LocalRevocationsToCarry       int                         `json:"local_revocations_to_carry"`
+	UnseenServerRevocations       int                         `json:"unseen_server_revocations"`
+	RevocationEntries             []PenLockRevEntrySummaryDTO `json:"revocation_entries,omitempty"`
+	AffectedMemberDelegations     []string                    `json:"affected_member_delegations,omitempty"`
+	AffectedDeviceAttestations    []string                    `json:"affected_device_attestations,omitempty"`
+	AffectedSiteAttestations      []string                    `json:"affected_site_attestations,omitempty"`
+	AffectedPortShareAttestations []string                    `json:"affected_port_share_attestations,omitempty"`
+	AffectedSubPenPolicies        []string                    `json:"affected_subpen_policies,omitempty"`
+	AffectedSigCredentials        []string                    `json:"affected_sig_credentials,omitempty"`
 }
 
 type PenLockRemoveKeyResp struct {
@@ -1066,10 +1068,12 @@ type PenLockRemoveKeyResp struct {
 	ResignedDelegations    int      `json:"resigned_delegations"`
 	ResignedDevices        int      `json:"resigned_devices"`
 	ResignedSites          int      `json:"resigned_sites"`
+	ResignedPortShares     int      `json:"resigned_port_shares,omitempty"`
 	ResignedSubPenPolicies int      `json:"resigned_subpen_policies,omitempty"`
 	RevokedDelegations     int      `json:"revoked_delegations"`
 	RevokedDevices         int      `json:"revoked_devices"`
 	RevokedSites           int      `json:"revoked_sites"`
+	RevokedPortShares      int      `json:"revoked_port_shares,omitempty"`
 	AffectedSubPenPolicies []string `json:"affected_subpen_policies,omitempty"`
 	RotatedSigCredentials  int      `json:"rotated_sig_credentials"`
 	DirectPushAttempted    int      `json:"direct_push_attempted"`
@@ -1181,12 +1185,22 @@ type PenLockReviveSubPenDTO struct {
 	ExpiredAtUnix int64  `json:"expired_at_unix"`
 }
 
+type PenLockRevivePortShareDTO struct {
+	Name          string   `json:"name"`
+	SubPen        string   `json:"subpen,omitempty"`
+	Proto         string   `json:"proto"`
+	Ports         []uint16 `json:"ports"`
+	NodeKey       string   `json:"node_key"`
+	ExpiredAtUnix int64    `json:"expired_at_unix"`
+}
+
 type PenLockRevivePlanDTO struct {
-	PenZone        string                   `json:"pen_zone"`
-	Members        []PenLockReviveMemberDTO `json:"members,omitempty"`
-	Devices        []PenLockReviveDeviceDTO `json:"devices,omitempty"`
-	Sites          []PenLockReviveSiteDTO   `json:"sites,omitempty"`
-	SubPenPolicies []PenLockReviveSubPenDTO `json:"subpen_policies,omitempty"`
+	PenZone        string                      `json:"pen_zone"`
+	Members        []PenLockReviveMemberDTO    `json:"members,omitempty"`
+	Devices        []PenLockReviveDeviceDTO    `json:"devices,omitempty"`
+	Sites          []PenLockReviveSiteDTO      `json:"sites,omitempty"`
+	PortShares     []PenLockRevivePortShareDTO `json:"port_shares,omitempty"`
+	SubPenPolicies []PenLockReviveSubPenDTO    `json:"subpen_policies,omitempty"`
 }
 
 type PenLockReviveResp struct {
@@ -1194,6 +1208,7 @@ type PenLockReviveResp struct {
 	ResignedMembers        int    `json:"resigned_members"`
 	ResignedDevices        int    `json:"resigned_devices"`
 	ResignedSites          int    `json:"resigned_sites"`
+	ResignedPortShares     int    `json:"resigned_port_shares,omitempty"`
 	ResignedSubPenPolicies int    `json:"resigned_subpen_policies,omitempty"`
 	NewExpiresAtUnix       int64  `json:"new_expires_at_unix"`
 	TKAHead                string `json:"tka_head"`
@@ -1600,13 +1615,15 @@ func (a *Agent) handlePenLockRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// /pen-lock/status, /pen-lock/init (resuming after a closed mesh in B-1),
-	// /pen-lock/init/ack (M-3), and /pen-lock/reset-clock-watermark operate even
-	// when the mesh node is currently closed.
+	// /pen-lock/init/ack (M-3), /pen-lock/reset-clock-watermark, and local
+	// tunnel list/stop operate even when the mesh node is currently closed.
 	if a.currentNode() == nil &&
 		r.URL.Path != "/pen-lock/status" &&
 		r.URL.Path != "/pen-lock/init" &&
 		r.URL.Path != "/pen-lock/init/ack" &&
-		r.URL.Path != "/pen-lock/reset-clock-watermark" {
+		r.URL.Path != "/pen-lock/reset-clock-watermark" &&
+		r.URL.Path != "/pen-lock/tunnels" &&
+		r.URL.Path != "/pen-lock/tunnels/stop" {
 		writePenLockRPCError(w, http.StatusServiceUnavailable, "pen lock runtime unavailable in this agent")
 		return
 	}
@@ -1724,6 +1741,26 @@ func (a *Agent) handlePenLockRPC(w http.ResponseWriter, r *http.Request) {
 		a.rpcDashboardSubPenRemoveMember(w, r)
 	case "/pen-lock/dashboard/subpens/set-role":
 		a.rpcDashboardSubPenSetRole(w, r)
+	case "/pen-lock/port-share-attest":
+		a.rpcPenLockPortShareAttest(w, r)
+	case "/pen-lock/port-share-unshare":
+		a.rpcPenLockPortShareUnshare(w, r)
+	case "/pen-lock/dashboard/port-shares":
+		a.rpcDashboardPortShares(w, r)
+	case "/pen-lock/dashboard/machine/port-share":
+		a.rpcDashboardMachinePortShare(w, r)
+	case "/pen-lock/dashboard/machine/port-share/stop":
+		a.rpcDashboardMachinePortShareStop(w, r)
+	case "/pen-lock/dashboard/approve-port-share":
+		a.rpcDashboardApprovePortShare(w, r)
+	case "/pen-lock/dashboard/remove-port-share":
+		a.rpcDashboardRemovePortShare(w, r)
+	case "/pen-lock/tunnels/start":
+		a.rpcTunnelsStart(w, r)
+	case "/pen-lock/tunnels/stop":
+		a.rpcTunnelsStop(w, r)
+	case "/pen-lock/tunnels":
+		a.rpcTunnelsList(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -5578,6 +5615,12 @@ func formatRevocationTargetSummary(t penlock.RevocationTarget) string {
 			return fmt.Sprintf("delete sub-pen %s (permanent)", t.SubPenSlug)
 		}
 		return fmt.Sprintf("revoke sub-pen %s (min_policy_seq=%d)", t.SubPenSlug, t.MinPolicySeq)
+	case penlock.RevTargetPortShare:
+		key := portshare.CanonicalKey(t.SubPenSlug, t.ShareName)
+		if t.MinShareSeq == 0 {
+			return fmt.Sprintf("revoke port share %s (permanent)", key)
+		}
+		return fmt.Sprintf("revoke port share %s (min_share_seq=%d)", key, t.MinShareSeq)
 	default:
 		return t.TargetType
 	}
@@ -5633,7 +5676,7 @@ func resolveRemovedOwnerNodePubKey(pin *penlockrt.PinState, targetKey32, selfRaw
 	return zero, false
 }
 
-func (a *Agent) inspectKeyRemovalImpact(pin *penlockrt.PinState, targetKeyHex string, prePullHashes map[string]bool, peekedEntries [][]byte) (dels, devs, sites, subpens []string, entries []PenLockRevEntrySummaryDTO, localRevs, unseenRevs int) {
+func (a *Agent) inspectKeyRemovalImpact(pin *penlockrt.PinState, targetKeyHex string, prePullHashes map[string]bool, peekedEntries [][]byte) (dels, devs, sites, portShares, subpens []string, entries []PenLockRevEntrySummaryDTO, localRevs, unseenRevs int) {
 	targetKeyHex = strings.ToLower(strings.TrimSpace(targetKeyHex))
 	for _, b64 := range pin.MemberDelegations {
 		if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
@@ -5656,6 +5699,27 @@ func (a *Agent) inspectKeyRemovalImpact(pin *penlockrt.PinState, targetKeyHex st
 			}
 		}
 	}
+	seenPortShares := make(map[string]bool)
+	recordAffectedPS := func(b64 string) {
+		if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
+			if ps, err := penlock.DecodePortShareAttestation(raw); err == nil && len(ps.Delegation) == 0 && hex.EncodeToString(ps.SignerKeyID) == targetKeyHex {
+				k := ps.CanonicalKey()
+				if !seenPortShares[k] {
+					seenPortShares[k] = true
+					portShares = append(portShares, k)
+				}
+			}
+		}
+	}
+	for _, b64 := range pin.PortShareAttestations {
+		recordAffectedPS(b64)
+	}
+	for _, list := range pin.PortShareAttestationConflicts {
+		for _, b64 := range list {
+			recordAffectedPS(b64)
+		}
+	}
+	slices.Sort(portShares)
 	for _, b64 := range pin.SubPenPolicies {
 		if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
 			if sp, err := penlock.DecodeSubPenPolicy(raw); err == nil && hex.EncodeToString(sp.SignerKeyID) == targetKeyHex {
@@ -5707,6 +5771,7 @@ func (a *Agent) inspectKeyRemovalImpact(pin *penlockrt.PinState, targetKeyHex st
 	slices.Sort(dels)
 	slices.Sort(devs)
 	slices.Sort(sites)
+	slices.Sort(portShares)
 	slices.Sort(subpens)
 	slices.SortFunc(entries, func(a, b PenLockRevEntrySummaryDTO) int {
 		if a.Seq != b.Seq {
@@ -5717,7 +5782,7 @@ func (a *Agent) inspectKeyRemovalImpact(pin *penlockrt.PinState, targetKeyHex st
 		}
 		return strings.Compare(a.EntryHashHex, b.EntryHashHex)
 	})
-	return dels, devs, sites, subpens, entries, localRevs, unseenRevs
+	return dels, devs, sites, portShares, subpens, entries, localRevs, unseenRevs
 }
 
 func (a *Agent) rpcPenLockLookupRemoveKey(w http.ResponseWriter, r *http.Request) {
@@ -5774,7 +5839,7 @@ func (a *Agent) rpcPenLockLookupRemoveKey(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	dels, devs, sites, subpens, entries, localRevs, unseenRevs := a.inspectKeyRemovalImpact(pinBefore, keyHex, prePullHashes, peekedEntries)
+	dels, devs, sites, portShares, subpens, entries, localRevs, unseenRevs := a.inspectKeyRemovalImpact(pinBefore, keyHex, prePullHashes, peekedEntries)
 
 	// C5: Resolve the REMOVED device's node_pubkey (never selfRaw32!).
 	var targetNodeHex string
@@ -5782,17 +5847,18 @@ func (a *Agent) rpcPenLockLookupRemoveKey(w http.ResponseWriter, r *http.Request
 		targetNodeHex = hex.EncodeToString(targetNodePub[:])
 	}
 	writePenLockRPCJSON(w, http.StatusOK, PenLockRemoveKeyPlanDTO{
-		PenZone:                    a.Cfg.Zone,
-		KeyID:                      keyHex,
-		TKAStateIDHex:              hex.EncodeToString(snapBefore.TKAStateID[:]),
-		NodePubKeyHex:              targetNodeHex,
-		LocalRevocationsToCarry:    localRevs,
-		UnseenServerRevocations:    unseenRevs,
-		RevocationEntries:          entries,
-		AffectedMemberDelegations:  dels,
-		AffectedDeviceAttestations: devs,
-		AffectedSiteAttestations:   sites,
-		AffectedSubPenPolicies:     subpens,
+		PenZone:                       a.Cfg.Zone,
+		KeyID:                         keyHex,
+		TKAStateIDHex:                 hex.EncodeToString(snapBefore.TKAStateID[:]),
+		NodePubKeyHex:                 targetNodeHex,
+		LocalRevocationsToCarry:       localRevs,
+		UnseenServerRevocations:       unseenRevs,
+		RevocationEntries:             entries,
+		AffectedMemberDelegations:     dels,
+		AffectedDeviceAttestations:    devs,
+		AffectedSiteAttestations:      sites,
+		AffectedPortShareAttestations: portShares,
+		AffectedSubPenPolicies:        subpens,
 	})
 }
 
@@ -6159,6 +6225,52 @@ func (a *Agent) executePenLockRemoveKeyWithDeps(
 			up.SiteAttestations = append(up.SiteAttestations, base64.StdEncoding.EncodeToString(sraw))
 			resp.ResignedSites++
 		}
+		psKeys := make([]string, 0, len(pin.PortShareAttestations))
+		for k := range pin.PortShareAttestations {
+			if strings.HasPrefix(k, "direct:") {
+				psKeys = append(psKeys, k)
+			}
+		}
+		slices.Sort(psKeys)
+		var resignedPortShareRaws [][]byte
+		for _, k := range psKeys {
+			raw, derr := base64.StdEncoding.DecodeString(pin.PortShareAttestations[k])
+			if derr != nil {
+				continue
+			}
+			ps, aerr := penlock.DecodePortShareAttestation(raw)
+			if aerr != nil || len(ps.Delegation) != 0 || !bytes.Equal(ps.SignerKeyID, targetKey32[:]) {
+				continue
+			}
+			var nk [penlock.PubKeySize]byte
+			if len(ps.NodePubKey) == penlock.PubKeySize {
+				copy(nk[:], ps.NodePubKey)
+			}
+			if revCur.IsMemberPermanentlyRevoked(ps.MemberID) || revCur.IsPortShareRevoked(ps.CanonicalKey(), ps.ShareSeq) ||
+				(nk != ([penlock.PubKeySize]byte{}) && revCur.IsNodePubKeyRevoked(nk)) {
+				continue
+			}
+			if !penlockrt.IsActiveDirectPortShareWinner(pin, snap, revCur, ps, nowUnix) {
+				continue
+			}
+			nextSeq, seqErr := a.PenLockMgr.NextPortShareSeq(ps.SubPenSlug, ps.Name)
+			if seqErr != nil {
+				return nil, http.StatusConflict, fmt.Errorf("re-sign PortShareAttestation for %s: %v", ps.CanonicalKey(), seqErr)
+			}
+			ps.SignerKeyID = nil
+			ps.Sig = nil
+			ps.ShareSeq = nextSeq
+			ps.TKAHead = headBytes
+			ps.IssuedAt = nowUnix
+			ps.ExpiresAt = nowUnix + penLockPortShareTTLSeconds
+			sraw, serr := penlock.SignPortShareAttestation(edPriv, ps)
+			if serr != nil {
+				return nil, http.StatusInternalServerError, fmt.Errorf("re-sign PortShareAttestation for %s: %v", ps.CanonicalKey(), serr)
+			}
+			up.PortShares = append(up.PortShares, base64.StdEncoding.EncodeToString(sraw))
+			resignedPortShareRaws = append(resignedPortShareRaws, sraw)
+			resp.ResignedPortShares++
+		}
 		subPenSlugs := sortedSubPenPolicySlugs(pin)
 		var resignedSubPenRaws [][]byte
 		for _, slug := range subPenSlugs {
@@ -6182,9 +6294,14 @@ func (a *Agent) executePenLockRemoveKeyWithDeps(
 			resignedSubPenRaws = append(resignedSubPenRaws, sraw)
 			resp.ResignedSubPenPolicies++
 		}
-		if len(up.MemberDelegations)+len(up.DeviceAttestations)+len(up.SiteAttestations)+len(up.SubPenPolicies) > 0 {
+		if len(up.MemberDelegations)+len(up.DeviceAttestations)+len(up.SiteAttestations)+len(up.PortShares)+len(up.SubPenPolicies) > 0 {
 			if perr := penlockrt.PushStateToControl(ctx, hc, a.Cfg.Zone, up); perr != nil {
 				return nil, http.StatusBadGateway, fmt.Errorf("upload re-signed artifacts before routine removal: %v", perr)
+			}
+		}
+		for _, sraw := range resignedPortShareRaws {
+			if merr := a.PenLockMgr.MergeLocalPortShareAttestation(sraw); merr != nil {
+				return nil, http.StatusInternalServerError, fmt.Errorf("merge re-signed PortShareAttestation locally before routine removal: %v", merr)
 			}
 		}
 		for _, sraw := range resignedSubPenRaws {
@@ -6273,6 +6390,60 @@ func (a *Agent) executePenLockRemoveKeyWithDeps(
 				resp.RevokedSites++
 			}
 		}
+	}
+	// GS-MED-04: Scan BOTH PortShareAttestations and PortShareAttestationConflicts
+	// signed by the stolen key, deduplicating by canonical key and tracking the
+	// highest ShareSeq < math.MaxInt64. Do NOT emit RevokeAll (MinShareSeq: 0)
+	// solely for ps.ShareSeq >= math.MaxInt64 because TKA key removal already
+	// permanently invalidates the stolen key's signature.
+	type stolenPSRev struct {
+		subPen string
+		name   string
+		maxSeq uint64
+	}
+	stolenPortShares := make(map[string]*stolenPSRev)
+	recordStolenPS := func(b64 string) {
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil {
+			return
+		}
+		ps, aerr := penlock.DecodePortShareAttestation(raw)
+		if aerr != nil || len(ps.Delegation) != 0 || !bytes.Equal(ps.SignerKeyID, targetKey32[:]) {
+			return
+		}
+		if ps.ShareSeq >= math.MaxInt64 {
+			return
+		}
+		k := ps.CanonicalKey()
+		cur := stolenPortShares[k]
+		if cur == nil {
+			stolenPortShares[k] = &stolenPSRev{subPen: ps.SubPenSlug, name: ps.Name, maxSeq: ps.ShareSeq}
+		} else if ps.ShareSeq > cur.maxSeq {
+			cur.maxSeq = ps.ShareSeq
+		}
+	}
+	for _, b64 := range pin.PortShareAttestations {
+		recordStolenPS(b64)
+	}
+	for _, list := range pin.PortShareAttestationConflicts {
+		for _, b64 := range list {
+			recordStolenPS(b64)
+		}
+	}
+	stolenPSKeys := make([]string, 0, len(stolenPortShares))
+	for k := range stolenPortShares {
+		stolenPSKeys = append(stolenPSKeys, k)
+	}
+	slices.Sort(stolenPSKeys)
+	for _, k := range stolenPSKeys {
+		cur := stolenPortShares[k]
+		revTargets = append(revTargets, penlock.RevocationTarget{
+			TargetType:  penlock.RevTargetPortShare,
+			SubPenSlug:  cur.subPen,
+			ShareName:   cur.name,
+			MinShareSeq: cur.maxSeq + 1,
+		})
+		resp.RevokedPortShares++
 	}
 	// SP-HIGH-11: Report all non-deleted SubPenPolicies signed by the removed stolen key.
 	seenAffectedSubPens := make(map[string]bool)
@@ -7987,6 +8158,31 @@ func (a *Agent) buildRevivePlan(pin *penlockrt.PinState, snap verify.AuthoritySn
 			ExpiredAtUnix: sa.ExpiresAt,
 		})
 	}
+	psReviveKeys := make([]string, 0, len(pin.PortShareAttestations))
+	for k := range pin.PortShareAttestations {
+		if strings.HasPrefix(k, "direct:") {
+			psReviveKeys = append(psReviveKeys, k)
+		}
+	}
+	slices.Sort(psReviveKeys)
+	for _, k := range psReviveKeys {
+		raw, err := base64.StdEncoding.DecodeString(pin.PortShareAttestations[k])
+		if err != nil {
+			continue
+		}
+		ps, err := penlock.DecodePortShareAttestation(raw)
+		if err != nil || !isRevivablePortShareCandidate(pin, snap, rev, ps) {
+			continue
+		}
+		plan.PortShares = append(plan.PortShares, PenLockRevivePortShareDTO{
+			Name:          ps.Name,
+			SubPen:        ps.SubPenSlug,
+			Proto:         ps.Proto,
+			Ports:         slices.Clone(ps.Ports),
+			NodeKey:       "nodekey:" + hex.EncodeToString(ps.NodePubKey),
+			ExpiredAtUnix: ps.ExpiresAt,
+		})
+	}
 	for _, slug := range sortedSubPenPolicySlugs(pin) {
 		sp, ok := collectRevivableSubPenPolicy(pin, snap, rev, slug)
 		if !ok {
@@ -8000,6 +8196,52 @@ func (a *Agent) buildRevivePlan(pin *penlockrt.PinState, snap verify.AuthoritySn
 		})
 	}
 	return plan
+}
+
+// isRevivablePortShareCandidate validates all GS-HIGH-07 invariants before
+// including a cached direct PortShareAttestation in a revive plan or batch:
+// pen zone, TKAStateID, canonical chain membership, active/revivable owner
+// signer, non-revoked member/node/share, winner status, and (for sub-pen port
+// shares) a revivable conflict-free SubPenPolicy with membership or OwnerOverride.
+func isRevivablePortShareCandidate(
+	pin *penlockrt.PinState,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	ps penlock.PortShareAttestation,
+) bool {
+	if len(ps.Delegation) != 0 || len(ps.NodePubKey) != penlock.PubKeySize {
+		return false
+	}
+	if ps.PenZone != snap.PenZone || !bytes.Equal(ps.TKAStateID, snap.TKAStateID[:]) || len(ps.TKAHead) != penlock.HashSize {
+		return false
+	}
+	var head32 [penlock.HashSize]byte
+	copy(head32[:], ps.TKAHead)
+	if !snap.IsOnCanonicalChain(head32) {
+		return false
+	}
+	var nk32 [penlock.PubKeySize]byte
+	copy(nk32[:], ps.NodePubKey)
+	if rev.IsMemberPermanentlyRevoked(ps.MemberID) ||
+		rev.IsPortShareRevoked(ps.CanonicalKey(), ps.ShareSeq) ||
+		rev.IsNodePubKeyRevoked(nk32) ||
+		!penlockrt.IsRevivableDirectPortShareWinner(pin, snap, rev, ps) {
+		return false
+	}
+	pub, ok := verifyRevivableOwnerSigner(snap, ps.SignerKeyID)
+	if !ok || ps.VerifySignature(pub) != nil {
+		return false
+	}
+	if ps.SubPenSlug != "" {
+		sp, spOK := collectRevivableSubPenPolicy(pin, snap, rev, ps.SubPenSlug)
+		if !spOK {
+			return false
+		}
+		if !ps.OwnerOverride && !slices.Contains(sp.MemberIDs, ps.MemberID) {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *Agent) rpcPenLockPlanRevive(w http.ResponseWriter, r *http.Request) {
@@ -8219,9 +8461,46 @@ func (a *Agent) executePenLockReviveWithDeps(
 		up.SiteAttestations = append(up.SiteAttestations, base64.StdEncoding.EncodeToString(sraw))
 	}
 
-	// 4. Revive eligible non-deleted SubPenPolicies (preserving PolicySeq and
+	// 4. Revive eligible direct PortShareAttestations (GS-HIGH-07).
+	revivePSKeys := make([]string, 0, len(pin.PortShareAttestations))
+	for k := range pin.PortShareAttestations {
+		if strings.HasPrefix(k, "direct:") {
+			revivePSKeys = append(revivePSKeys, k)
+		}
+	}
+	slices.Sort(revivePSKeys)
+	var revivedPortShareRaws [][]byte
+	for _, k := range revivePSKeys {
+		raw, derr := base64.StdEncoding.DecodeString(pin.PortShareAttestations[k])
+		if derr != nil {
+			continue
+		}
+		ps, aerr := penlock.DecodePortShareAttestation(raw)
+		if aerr != nil || !isRevivablePortShareCandidate(pin, snap, rev, ps) {
+			continue
+		}
+		nextSeq, seqErr := a.PenLockMgr.NextPortShareSeq(ps.SubPenSlug, ps.Name)
+		if seqErr != nil {
+			return nil, http.StatusConflict, fmt.Errorf("revive PortShareAttestation for %s: %v", ps.CanonicalKey(), seqErr)
+		}
+		ps.SignerKeyID = nil
+		ps.Sig = nil
+		ps.ShareSeq = nextSeq
+		ps.TKAHead = bytes.Clone(snap.Head[:])
+		ps.IssuedAt = nowUnix
+		ps.ExpiresAt = newExp
+		sraw, serr := penlock.SignPortShareAttestation(edPriv, ps)
+		if serr != nil {
+			return nil, http.StatusInternalServerError, fmt.Errorf("revive PortShareAttestation for %s: %v", ps.CanonicalKey(), serr)
+		}
+		up.PortShares = append(up.PortShares, base64.StdEncoding.EncodeToString(sraw))
+		revivedPortShareRaws = append(revivedPortShareRaws, sraw)
+	}
+
+	// 5. Revive eligible non-deleted SubPenPolicies (preserving PolicySeq and
 	//    MemberIDs verbatim via BuildAutoResignedSubPenPolicy so ContentHash /
 	//    MinPolicyHash remain intact across >180d revival, SP-HIGH-11).
+	var revivedSubPenRaws [][]byte
 	for _, slug := range sortedSubPenPolicySlugs(pin) {
 		prior, ok := collectRevivableSubPenPolicy(pin, snap, rev, slug)
 		if !ok {
@@ -8236,11 +8515,22 @@ func (a *Agent) executePenLockReviveWithDeps(
 			return nil, http.StatusInternalServerError, fmt.Errorf("revive SubPenPolicy for %s: %v", slug, serr)
 		}
 		up.SubPenPolicies = append(up.SubPenPolicies, base64.StdEncoding.EncodeToString(sraw))
+		revivedSubPenRaws = append(revivedSubPenRaws, sraw)
 	}
 
-	if len(up.MemberDelegations)+len(up.DeviceAttestations)+len(up.SiteAttestations)+len(up.SubPenPolicies) > 0 {
+	if len(up.MemberDelegations)+len(up.DeviceAttestations)+len(up.SiteAttestations)+len(up.PortShares)+len(up.SubPenPolicies) > 0 {
 		if err := penlockrt.PushStateToControl(ctx, hc, a.Cfg.Zone, up); err != nil {
 			return nil, http.StatusBadGateway, fmt.Errorf("upload revived roster: %v", err)
+		}
+		for _, sraw := range revivedSubPenRaws {
+			if merr := a.PenLockMgr.MergeLocalSubPenPolicy(sraw); merr != nil {
+				return nil, http.StatusInternalServerError, fmt.Errorf("merge revived SubPenPolicy locally: %v", merr)
+			}
+		}
+		for _, sraw := range revivedPortShareRaws {
+			if merr := a.PenLockMgr.MergeLocalPortShareAttestation(sraw); merr != nil {
+				return nil, http.StatusInternalServerError, fmt.Errorf("merge revived PortShareAttestation locally: %v", merr)
+			}
 		}
 		_, _ = a.PenLockMgr.SyncFromControl(ctx, hc, a.Cfg.Zone)
 	}
@@ -8250,6 +8540,7 @@ func (a *Agent) executePenLockReviveWithDeps(
 		ResignedMembers:        len(seenMembers),
 		ResignedDevices:        len(up.DeviceAttestations),
 		ResignedSites:          len(up.SiteAttestations),
+		ResignedPortShares:     len(up.PortShares),
 		ResignedSubPenPolicies: len(up.SubPenPolicies),
 		NewExpiresAtUnix:       newExp,
 		TKAHead:                pin.HeadAUMHash,

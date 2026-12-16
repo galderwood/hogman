@@ -25,3 +25,9 @@ func DiscoverLocalServers(_ context.Context, excludePorts map[int]bool, shares [
 	}
 	return AggregateListeners(raw, excludePorts, shares, true)
 }
+
+// DiscoverLocalUDPServers returns an empty slice on platforms without OS
+// unconnected UDP socket inspection (connect-probing UDP is unreliable).
+func DiscoverLocalUDPServers(_ context.Context, _ map[int]bool, _ bool) []LocalServer {
+	return []LocalServer{}
+}

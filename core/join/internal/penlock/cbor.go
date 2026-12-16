@@ -21,13 +21,14 @@ const (
 	// Fixed NUL-terminated ASCII domain separation prefixes. Every signed
 	// message is strictly longer than 32 bytes, making Layer 2 signatures
 	// cryptographically disjoint from Layer 1 TKA 32-byte BLAKE2s hashes.
-	DomainDeviceAttestation = "hogman-pen-lock/attest/v1\x00"
-	DomainMemberDelegation  = "hogman-pen-lock/delegate/v1\x00"
-	DomainRevocationEntry   = "hogman-pen-lock/revlog/v1\x00"
-	DomainSiteAttestation   = "hogman-pen-lock/site/v1\x00"
-	DomainSubPenPolicy      = "hogman-pen-lock/subpen/v1\x00"
-	DomainSubPenContent     = "hogman-pen-lock/subpen-content/v1\x00"
-	DomainSAS               = "hogman-pen-lock/sas/v1\x00"
+	DomainDeviceAttestation    = "hogman-pen-lock/attest/v1\x00"
+	DomainMemberDelegation     = "hogman-pen-lock/delegate/v1\x00"
+	DomainRevocationEntry      = "hogman-pen-lock/revlog/v1\x00"
+	DomainSiteAttestation      = "hogman-pen-lock/site/v1\x00"
+	DomainPortShareAttestation = "hogman-pen-lock/portshare/v1\x00"
+	DomainSubPenPolicy         = "hogman-pen-lock/subpen/v1\x00"
+	DomainSubPenContent        = "hogman-pen-lock/subpen-content/v1\x00"
+	DomainSAS                  = "hogman-pen-lock/sas/v1\x00"
 
 	// MaxTTLSeconds is the uniform 180-day hygiene TTL ceiling for all Layer 2
 	// attestations and delegations.
@@ -44,6 +45,12 @@ const (
 
 	// MaxSubPenPolicyBytes bounds raw CBOR SubPenPolicy decoding and encoding.
 	MaxSubPenPolicyBytes = 16 * 1024
+
+	// MaxPortShareAttestationBytes bounds raw CBOR PortShareAttestation decoding and encoding.
+	MaxPortShareAttestationBytes = 16 * 1024
+
+	// MaxPortSharesPerBatch bounds PortShareAttestations accepted per state upload batch.
+	MaxPortSharesPerBatch = 64
 
 	// MaxRevocationTargets matches the strict CBOR MaxArrayElements bound.
 	MaxRevocationTargets = 1024

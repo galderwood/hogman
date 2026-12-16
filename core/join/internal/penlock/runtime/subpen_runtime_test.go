@@ -16,6 +16,7 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 )
 
 func mustRuntimeUUIDv7(t *testing.T) string {
@@ -559,5 +560,231 @@ func TestSP_LOW_01_RunAutoResignRechecksRevocationUnderLock(t *testing.T) {
 	}
 	if pinAfter.SubPenPolicies["revrace"] != origRevB64 {
 		t.Fatal("SP-LOW-01 VIOLATION: RunAutoResign committed stale policy for concurrently revoked sub-pen")
+	}
+}
+
+// Regression test for I-126 #7: SyncFromControl MUST NEVER silently truncate
+// conflict evidence once a conflict list reaches maxConflictEvidencePerSlot (4)
+// across SubPenPolicyConflicts, SiteAttestationConflicts, and
+// PortShareAttestationConflicts. The 5th distinct same-seq conflict MUST
+// increment ConflictOverflowCount & RejectedArtifacts and record a warning.
+func TestI126_07_ConflictOverflowNeverSilentlyTruncated(t *testing.T) {
+	t.Parallel()
+	f := newManagerFixture(t, true)
+	_, snap, _, err := f.mgr.Snapshots()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	members := make([]string, 6)
+	for i := range members {
+		members[i] = mustRuntimeUUIDv7(t)
+	}
+
+	// Build 1 primary + 5 distinct same-seq conflicts for each of the 3 artifact types.
+	subPenB64 := make([]string, 6)
+	siteB64 := make([]string, 6)
+	portShareB64 := make([]string, 6)
+	for i := range 6 {
+		spRaw, err := penlock.SignSubPenPolicy(f.ownerPriv, penlock.SubPenPolicy{
+			Version:    penlock.SchemaVersion,
+			PenZone:    "demo.example.net",
+			TKAStateID: f.stateID[:],
+			Slug:       "eng",
+			PolicySeq:  2,
+			MemberIDs:  []string{members[i]},
+			TKAHead:    snap.Head[:],
+			IssuedAt:   f.now + int64(i),
+			ExpiresAt:  f.now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subPenB64[i] = base64.StdEncoding.EncodeToString(spRaw)
+
+		srvPub := makeTestHash(byte(0x10 + i))
+		siteRaw, err := penlock.SignSiteAttestation(f.ownerPriv, penlock.SiteAttestation{
+			Version:    penlock.SchemaVersion,
+			PenZone:    "demo.example.net",
+			TKAStateID: f.stateID[:],
+			FQDN:       "app.demo.example.net",
+			NodePubKey: srvPub[:],
+			MemberID:   members[0],
+			SiteSeq:    2,
+			TKAHead:    snap.Head[:],
+			IssuedAt:   f.now + int64(i),
+			ExpiresAt:  f.now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		siteB64[i] = base64.StdEncoding.EncodeToString(siteRaw)
+
+		psRaw, err := penlock.SignPortShareAttestation(f.ownerPriv, penlock.PortShareAttestation{
+			Version:    penlock.SchemaVersion,
+			PenZone:    "demo.example.net",
+			TKAStateID: f.stateID[:],
+			Name:       "valheim",
+			Proto:      portshare.ProtoUDP,
+			Ports:      []uint16{uint16(2456 + i)},
+			NodePubKey: srvPub[:],
+			MemberID:   members[0],
+			ShareSeq:   2,
+			TKAHead:    snap.Head[:],
+			IssuedAt:   f.now + int64(i),
+			ExpiresAt:  f.now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		portShareB64[i] = base64.StdEncoding.EncodeToString(psRaw)
+	}
+
+	syncPayload := func(p StateUploadPayload) *SyncResult {
+		t.Helper()
+		hc := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet {
+				b, _ := json.Marshal(p)
+				return jsonHTTPResponse(http.StatusOK, string(b)), nil
+			}
+			return jsonHTTPResponse(http.StatusOK, `{"accepted":1}`), nil
+		})}
+		res, err := f.mgr.SyncFromControl(context.Background(), hc, "demo.example.net")
+		if err != nil {
+			t.Fatalf("SyncFromControl: %v", err)
+		}
+		return res
+	}
+
+	// 1. Primary + first 4 distinct conflicts fit cleanly inside the 4-slot cap (0 overflows).
+	resFit := syncPayload(StateUploadPayload{
+		PenZone:          "demo.example.net",
+		SubPenPolicies:   subPenB64[:5],
+		SiteAttestations: siteB64[:5],
+		PortShares:       portShareB64[:5],
+	})
+	if resFit.ConflictOverflowCount != 0 {
+		t.Fatalf("first 4 conflicts overflowed unexpectedly: ConflictOverflowCount=%d", resFit.ConflictOverflowCount)
+	}
+	pin := f.mgr.PinStateSnapshot()
+	if got := len(pin.SubPenPolicyConflicts["eng"]); got != 4 {
+		t.Fatalf("len(SubPenPolicyConflicts[eng]) = %d, want 4", got)
+	}
+	if got := len(pin.SiteAttestationConflicts["direct:app.demo.example.net"]); got != 4 {
+		t.Fatalf("len(SiteAttestationConflicts) = %d, want 4", got)
+	}
+	if got := len(pin.PortShareAttestationConflicts["direct:_/valheim"]); got != 4 {
+		t.Fatalf("len(PortShareAttestationConflicts) = %d, want 4", got)
+	}
+
+	// 2. Duplicate re-delivery of an already-recorded conflict MUST NOT trigger overflow.
+	resDup := syncPayload(StateUploadPayload{
+		PenZone:          "demo.example.net",
+		SubPenPolicies:   []string{subPenB64[1]},
+		SiteAttestations: []string{siteB64[1]},
+		PortShares:       []string{portShareB64[1]},
+	})
+	if resDup.ConflictOverflowCount != 0 || resDup.RejectedArtifacts != 0 {
+		t.Fatalf("duplicate conflict triggered overflow/reject: overflow=%d rejected=%d", resDup.ConflictOverflowCount, resDup.RejectedArtifacts)
+	}
+
+	// 3. 5th distinct conflict for each of the 3 artifact types MUST increment
+	//    ConflictOverflowCount, RejectedArtifacts, and Warnings (never silently truncated).
+	resOverflow := syncPayload(StateUploadPayload{
+		PenZone:          "demo.example.net",
+		SubPenPolicies:   []string{subPenB64[5]},
+		SiteAttestations: []string{siteB64[5]},
+		PortShares:       []string{portShareB64[5]},
+	})
+	if resOverflow.ConflictOverflowCount != 3 {
+		t.Fatalf("ConflictOverflowCount = %d, want 3", resOverflow.ConflictOverflowCount)
+	}
+	if resOverflow.RejectedArtifacts != 3 {
+		t.Fatalf("RejectedArtifacts = %d, want 3", resOverflow.RejectedArtifacts)
+	}
+	if len(resOverflow.Warnings) != 3 {
+		t.Fatalf("len(Warnings) = %d, want 3 (%v)", len(resOverflow.Warnings), resOverflow.Warnings)
+	}
+
+	// 4. All three resolvers MUST still fail closed with their respective conflict errors.
+	if err := f.mgr.VerifySubPenAccess("eng", members[0], f.now+10); !errors.Is(err, verify.ErrSubPenSeqConflict) {
+		t.Fatalf("VerifySubPenAccess after overflow = %v, want ErrSubPenSeqConflict", err)
+	}
+	if _, err := f.mgr.ResolveVerifiedSite("app.demo.example.net", f.now+10); !errors.Is(err, verify.ErrSiteSeqConflict) {
+		t.Fatalf("ResolveVerifiedSite after overflow = %v, want ErrSiteSeqConflict", err)
+	}
+	if _, err := f.mgr.ResolveVerifiedPortShare("", "valheim", f.now+10); !errors.Is(err, verify.ErrPortShareSeqConflict) {
+		t.Fatalf("ResolveVerifiedPortShare after overflow = %v, want ErrPortShareSeqConflict", err)
+	}
+}
+
+// Regression test for #71 Nit 1: MergeLocalSubPenPolicy MUST record same-PolicySeq
+// conflicts (with different ContentHash) into SubPenPolicyConflicts (respecting the
+// 4-slot cap) and return verify.ErrSubPenSeqConflict so subsequent verification
+// fails closed.
+func TestPR71Nit1_MergeLocalSubPenPolicyRecordsSameSeqConflict(t *testing.T) {
+	t.Parallel()
+	f := newManagerFixture(t, true)
+	_, snap, _, err := f.mgr.Snapshots()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	members := make([]string, 6)
+	for i := range members {
+		members[i] = mustRuntimeUUIDv7(t)
+	}
+	signPol := func(i int) []byte {
+		t.Helper()
+		raw, err := penlock.SignSubPenPolicy(f.ownerPriv, penlock.SubPenPolicy{
+			Version:    penlock.SchemaVersion,
+			PenZone:    "demo.example.net",
+			TKAStateID: f.stateID[:],
+			Slug:       "eng",
+			PolicySeq:  2,
+			MemberIDs:  []string{members[i]},
+			TKAHead:    snap.Head[:],
+			IssuedAt:   f.now + int64(i),
+			ExpiresAt:  f.now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	p0 := signPol(0)
+	if err := f.mgr.MergeLocalSubPenPolicy(p0); err != nil {
+		t.Fatalf("MergeLocalSubPenPolicy(p0): %v", err)
+	}
+	p0B64 := base64.StdEncoding.EncodeToString(p0)
+
+	// Merge 4 distinct conflicting same-seq policies -> each recorded & returns ErrSubPenSeqConflict.
+	for i := 1; i <= 4; i++ {
+		pi := signPol(i)
+		if err := f.mgr.MergeLocalSubPenPolicy(pi); !errors.Is(err, verify.ErrSubPenSeqConflict) {
+			t.Fatalf("MergeLocalSubPenPolicy(conflict %d) = %v, want ErrSubPenSeqConflict", i, err)
+		}
+		pin := f.mgr.PinStateSnapshot()
+		if pin.SubPenPolicies["eng"] != p0B64 {
+			t.Fatalf("primary SubPenPolicies[eng] overwritten by conflict %d", i)
+		}
+		if got := len(pin.SubPenPolicyConflicts["eng"]); got != i {
+			t.Fatalf("len(SubPenPolicyConflicts[eng]) after conflict %d = %d, want %d", i, got, i)
+		}
+	}
+
+	// VerifySubPenAccess MUST fail closed with ErrSubPenSeqConflict now that conflict evidence is persisted.
+	if err := f.mgr.VerifySubPenAccess("eng", members[0], f.now+10); !errors.Is(err, verify.ErrSubPenSeqConflict) {
+		t.Fatalf("VerifySubPenAccess after local conflict = %v, want ErrSubPenSeqConflict", err)
+	}
+
+	// 5th distinct conflict respects cap (remains at 4) and returns ErrSubPenSeqConflict.
+	p5 := signPol(5)
+	if err := f.mgr.MergeLocalSubPenPolicy(p5); !errors.Is(err, verify.ErrSubPenSeqConflict) {
+		t.Fatalf("MergeLocalSubPenPolicy(conflict 5) = %v, want ErrSubPenSeqConflict", err)
+	}
+	if got := len(f.mgr.PinStateSnapshot().SubPenPolicyConflicts["eng"]); got != 4 {
+		t.Fatalf("len(SubPenPolicyConflicts[eng]) after overflow = %d, want 4", got)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/galderwood/hogman/core/join/internal/penlock"
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 )
 
 // VerifiedDevice is the deterministic verdict for a verified DeviceAttestation.
@@ -34,6 +35,19 @@ type SiteResolution struct {
 	Server      *VerifiedDevice
 	NodePubKey  [penlock.PubKeySize]byte
 	HighestSeq  uint64
+	IsTombstone bool
+}
+
+// VerifiedPortShare is the deterministic verdict for a verified or resolved
+// PortShareAttestation (including resolved Server DeviceAttestation and pinned
+// 32-byte NodePubKey when produced by ResolvePortShare* or Manager.ResolveVerifiedPortShare).
+type VerifiedPortShare struct {
+	Attestation penlock.PortShareAttestation
+	Delegation  *penlock.MemberDelegation
+	Server      *VerifiedDevice
+	NodePubKey  [penlock.PubKeySize]byte
+	HighestSeq  uint64
+	IsDelegated bool
 	IsTombstone bool
 }
 
@@ -64,6 +78,104 @@ func IsAuthenticSubPenPolicy(snap AuthoritySnapshot, slug string, raw []byte) bo
 	return isAuthenticSubPenPolicy(snap, canonical, slug, raw)
 }
 
+// IsAuthenticMemberDelegation reports whether raw decodes canonically as a
+// MemberDelegation under snap with a valid header/canonical chain, active
+// non-removed Owner key, verified Ed25519 signature, no active revlog gap, and
+// non-revoked member ID / member_pubkey (ignoring validity window expiry so
+// member-handle classification works independently of caller clock).
+func IsAuthenticMemberDelegation(snap AuthoritySnapshot, rev RevocationState, raw []byte) (penlock.MemberDelegation, bool) {
+	canonical, err := snap.prepare()
+	if err != nil || rev.HasActiveGap(snap) {
+		return penlock.MemberDelegation{}, false
+	}
+	return authenticateMemberDelegation(snap, canonical, rev, raw)
+}
+
+func authenticateMemberDelegation(
+	snap AuthoritySnapshot,
+	canonical map[[penlock.HashSize]byte]bool,
+	rev RevocationState,
+	raw []byte,
+) (penlock.MemberDelegation, bool) {
+	del, err := penlock.DecodeMemberDelegation(raw)
+	if err != nil {
+		return penlock.MemberDelegation{}, false
+	}
+	if err := checkHeader(snap, canonical, del.PenZone, del.TKAStateID, del.TKAHead); err != nil {
+		return penlock.MemberDelegation{}, false
+	}
+	pub, err := snap.ActiveKey(toArray32(del.SignerKeyID))
+	if err != nil {
+		return penlock.MemberDelegation{}, false
+	}
+	if err := del.VerifySignature(pub); err != nil {
+		return penlock.MemberDelegation{}, false
+	}
+	if rev.IsMemberPermanentlyRevoked(del.MemberID) || rev.IsMemberPubKeyRevoked(toArray32(del.MemberPubKey)) {
+		return penlock.MemberDelegation{}, false
+	}
+	return del, true
+}
+
+// IsAuthenticDeviceAttestation reports whether raw decodes canonically as a
+// direct or member-delegated DeviceAttestation under snap with a valid
+// header/canonical chain, non-core node pubkey, active non-removed authority
+// signature chain, no active revlog gap, and non-revoked member/node keys
+// (ignoring validity window expiry).
+func IsAuthenticDeviceAttestation(snap AuthoritySnapshot, rev RevocationState, raw []byte) (penlock.DeviceAttestation, bool) {
+	canonical, err := snap.prepare()
+	if err != nil || rev.HasActiveGap(snap) {
+		return penlock.DeviceAttestation{}, false
+	}
+	att, err := penlock.DecodeDeviceAttestation(raw)
+	if err != nil {
+		return penlock.DeviceAttestation{}, false
+	}
+	if err := checkHeader(snap, canonical, att.PenZone, att.TKAStateID, att.TKAHead); err != nil {
+		return penlock.DeviceAttestation{}, false
+	}
+	if snap.CoreNodePubKey != ([penlock.PubKeySize]byte{}) && bytes.Equal(att.NodePubKey, snap.CoreNodePubKey[:]) {
+		return penlock.DeviceAttestation{}, false
+	}
+	if len(att.Delegation) == 0 {
+		pub, err := snap.ActiveKey(toArray32(att.SignerKeyID))
+		if err != nil {
+			return penlock.DeviceAttestation{}, false
+		}
+		if err := att.VerifySignature(pub); err != nil {
+			return penlock.DeviceAttestation{}, false
+		}
+		if rev.IsMemberRevoked(att.MemberID, att.RoleEpoch) || rev.IsNodePubKeyRevoked(toArray32(att.NodePubKey)) {
+			return penlock.DeviceAttestation{}, false
+		}
+		return att, true
+	}
+
+	if att.Role != "" || att.RoleEpoch != 1 {
+		return penlock.DeviceAttestation{}, false
+	}
+	del, ok := authenticateMemberDelegation(snap, canonical, rev, att.Delegation)
+	if !ok {
+		return penlock.DeviceAttestation{}, false
+	}
+	if att.MemberID != del.MemberID || att.Handle != del.Handle {
+		return penlock.DeviceAttestation{}, false
+	}
+	if !slices.Contains(del.AllowedKinds, att.Kind) || att.ExpiresAt > del.ExpiresAt {
+		return penlock.DeviceAttestation{}, false
+	}
+	if !bytes.Equal(att.SignerKeyID, del.MemberPubKey) {
+		return penlock.DeviceAttestation{}, false
+	}
+	if err := att.VerifySignature(ed25519.PublicKey(del.MemberPubKey)); err != nil {
+		return penlock.DeviceAttestation{}, false
+	}
+	if rev.IsMemberPermanentlyRevoked(att.MemberID) || rev.IsNodePubKeyRevoked(toArray32(att.NodePubKey)) {
+		return penlock.DeviceAttestation{}, false
+	}
+	return att, true
+}
+
 func isAuthenticSubPenPolicy(snap AuthoritySnapshot, canonical map[[penlock.HashSize]byte]bool, slug string, raw []byte) bool {
 	p, err := penlock.DecodeSubPenPolicy(raw)
 	if err != nil || p.Slug != slug {
@@ -77,6 +189,98 @@ func isAuthenticSubPenPolicy(snap AuthoritySnapshot, canonical map[[penlock.Hash
 		return false
 	}
 	return p.VerifySignature(pub) == nil
+}
+
+// IsAuthenticPortShareAttestation reports whether raw decodes canonically as a
+// PortShareAttestation for key under snap with a valid header/canonical chain
+// and an active non-removed authority signature chain (ignoring expiry,
+// member/node/share revocations, and sub-pen membership). For delegated
+// attestations, also requires the embedded MemberDelegation to be authentic
+// under snap and its MemberPubKey not revoked in rev.
+func IsAuthenticPortShareAttestation(snap AuthoritySnapshot, rev RevocationState, key string, raw []byte) bool {
+	canonical, err := snap.prepare()
+	if err != nil {
+		return false
+	}
+	_, ok := authenticatePortShareCandidate(snap, canonical, rev, key, raw)
+	return ok
+}
+
+func authenticatePortShareCandidate(
+	snap AuthoritySnapshot,
+	canonical map[[penlock.HashSize]byte]bool,
+	rev RevocationState,
+	key string,
+	raw []byte,
+) (VerifiedPortShare, bool) {
+	ps, err := penlock.DecodePortShareAttestation(raw)
+	if err != nil || ps.CanonicalKey() != key {
+		return VerifiedPortShare{}, false
+	}
+	if err := checkHeader(snap, canonical, ps.PenZone, ps.TKAStateID, ps.TKAHead); err != nil {
+		return VerifiedPortShare{}, false
+	}
+	if !ps.IsTombstone() && snap.CoreNodePubKey != ([penlock.PubKeySize]byte{}) && bytes.Equal(ps.NodePubKey, snap.CoreNodePubKey[:]) {
+		return VerifiedPortShare{}, false
+	}
+	out := VerifiedPortShare{
+		Attestation: ps,
+		HighestSeq:  ps.ShareSeq,
+		IsTombstone: ps.IsTombstone(),
+	}
+	if !ps.IsTombstone() {
+		out.NodePubKey = toArray32(ps.NodePubKey)
+	}
+	if len(ps.Delegation) == 0 {
+		if err := penlock.ValidatePortShareNameForOwner(ps.SubPenSlug, ps.Name); err != nil {
+			return VerifiedPortShare{}, false
+		}
+		pub, err := snap.ActiveKey(toArray32(ps.SignerKeyID))
+		if err != nil {
+			return VerifiedPortShare{}, false
+		}
+		if err := ps.VerifySignature(pub); err != nil {
+			return VerifiedPortShare{}, false
+		}
+		return out, true
+	}
+
+	if ps.OwnerOverride || ps.SubPenSlug != "" {
+		return VerifiedPortShare{}, false
+	}
+	del, err := penlock.DecodeMemberDelegation(ps.Delegation)
+	if err != nil {
+		return VerifiedPortShare{}, false
+	}
+	if err := checkHeader(snap, canonical, del.PenZone, del.TKAStateID, del.TKAHead); err != nil {
+		return VerifiedPortShare{}, false
+	}
+	ownerPub, err := snap.ActiveKey(toArray32(del.SignerKeyID))
+	if err != nil {
+		return VerifiedPortShare{}, false
+	}
+	if err := del.VerifySignature(ownerPub); err != nil {
+		return VerifiedPortShare{}, false
+	}
+	if rev.IsMemberPubKeyRevoked(toArray32(del.MemberPubKey)) {
+		return VerifiedPortShare{}, false
+	}
+	if ps.MemberID != del.MemberID || !slices.Contains(del.AllowedKinds, penlock.KindServer) {
+		return VerifiedPortShare{}, false
+	}
+	if err := penlock.ValidatePortShareNameForDelegation(ps.SubPenSlug, ps.Name, del.Handle); err != nil {
+		return VerifiedPortShare{}, false
+	}
+	if ps.ExpiresAt > del.ExpiresAt || !bytes.Equal(ps.SignerKeyID, del.MemberPubKey) {
+		return VerifiedPortShare{}, false
+	}
+	if err := ps.VerifySignature(ed25519.PublicKey(del.MemberPubKey)); err != nil {
+		return VerifiedPortShare{}, false
+	}
+	delCopy := del
+	out.Delegation = &delCopy
+	out.IsDelegated = true
+	return out, true
 }
 
 func (v *SubPenPolicyView) hasSlug(snap AuthoritySnapshot, canonical map[[penlock.HashSize]byte]bool, slug string) bool {
@@ -109,6 +313,7 @@ const (
 	ArtifactMemberDelegation
 	ArtifactSiteAttestation
 	ArtifactSubPenPolicy
+	ArtifactPortShareAttestation
 )
 
 // AutoResignDecision reports whether a background owner autoResign is permitted.
@@ -960,6 +1165,504 @@ func pickHighestSite(list []VerifiedSite) (VerifiedSite, bool, error) {
 	return best, true, nil
 }
 
+// VerifyPortShareAttestation verifies a direct Owner-signed or member-delegated
+// PortShareAttestation against snap, rev, now, and ownerWatermark.
+func VerifyPortShareAttestation(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	now int64,
+	ownerWatermark int64,
+) (VerifiedPortShare, error) {
+	return verifyPortShareAttestation(snap, rev, raw, now, ownerWatermark, true, true, nil)
+}
+
+// VerifyPortShareAttestationWithSubPens verifies a PortShareAttestation while
+// enforcing sub-pen policy validity, membership, and parent-pen namespace
+// disjointness.
+func VerifyPortShareAttestationWithSubPens(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	now int64,
+	ownerWatermark int64,
+	subPens *SubPenPolicyView,
+) (VerifiedPortShare, error) {
+	return verifyPortShareAttestation(snap, rev, raw, now, ownerWatermark, true, true, subPens)
+}
+
+// VerifyPortShareAttestationDeferNodeRevocationWithSubPens verifies a
+// PortShareAttestation while deferring IsNodePubKeyRevoked so a winning binding
+// pointing to a revoked host is retained instead of falling back to a lower seq.
+func VerifyPortShareAttestationDeferNodeRevocationWithSubPens(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	now int64,
+	ownerWatermark int64,
+	subPens *SubPenPolicyView,
+) (VerifiedPortShare, error) {
+	return verifyPortShareAttestation(snap, rev, raw, now, ownerWatermark, false, true, subPens)
+}
+
+// VerifyPortShareAttestationForSyncWithSubPens verifies a PortShareAttestation
+// while deferring BOTH IsNodePubKeyRevoked and SubPenPolicy.MemberIDs checks
+// until ResolvePortShareWithSubPens selects the highest ShareSeq winner.
+func VerifyPortShareAttestationForSyncWithSubPens(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	now int64,
+	ownerWatermark int64,
+	subPens *SubPenPolicyView,
+) (VerifiedPortShare, error) {
+	return verifyPortShareAttestation(snap, rev, raw, now, ownerWatermark, false, false, subPens)
+}
+
+func verifyPortShareAttestation(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	now int64,
+	ownerWatermark int64,
+	checkNodeRevoked bool,
+	checkSubPenMember bool,
+	subPens *SubPenPolicyView,
+) (VerifiedPortShare, error) {
+	canonical, err := snap.prepare()
+	if err != nil {
+		return VerifiedPortShare{}, err
+	}
+	if err := CheckClock(now, ownerWatermark); err != nil {
+		return VerifiedPortShare{}, err
+	}
+
+	ps, err := penlock.DecodePortShareAttestation(raw)
+	if err != nil {
+		return VerifiedPortShare{}, err
+	}
+	if err := checkHeader(snap, canonical, ps.PenZone, ps.TKAStateID, ps.TKAHead); err != nil {
+		return VerifiedPortShare{}, err
+	}
+	if !ps.IsTombstone() && snap.CoreNodePubKey != ([penlock.PubKeySize]byte{}) && bytes.Equal(ps.NodePubKey, snap.CoreNodePubKey[:]) {
+		return VerifiedPortShare{}, ErrCoreNodeForbidden
+	}
+
+	out := VerifiedPortShare{
+		Attestation: ps,
+		HighestSeq:  ps.ShareSeq,
+		IsTombstone: ps.IsTombstone(),
+	}
+	if !ps.IsTombstone() {
+		out.NodePubKey = toArray32(ps.NodePubKey)
+	}
+
+	if len(ps.Delegation) == 0 {
+		if err := penlock.ValidatePortShareNameForOwner(ps.SubPenSlug, ps.Name); err != nil {
+			return VerifiedPortShare{}, err
+		}
+		pub, err := snap.ActiveKey(toArray32(ps.SignerKeyID))
+		if err != nil {
+			return VerifiedPortShare{}, err
+		}
+		if err := ps.VerifySignature(pub); err != nil {
+			return VerifiedPortShare{}, err
+		}
+	} else {
+		if ps.OwnerOverride {
+			return VerifiedPortShare{}, ErrOwnerOverrideForbidden
+		}
+		if ps.SubPenSlug != "" {
+			return VerifiedPortShare{}, fmt.Errorf("%w: subpen_slug is forbidden on delegated PortShareAttestation", ErrDelegationMismatch)
+		}
+		del, err := verifyMemberDelegation(snap, rev, ps.Delegation, now, ownerWatermark, false)
+		if err != nil {
+			return VerifiedPortShare{}, err
+		}
+		if ps.MemberID != del.MemberID {
+			return VerifiedPortShare{}, fmt.Errorf("%w: port share member_id mismatch", ErrDelegationMismatch)
+		}
+		if !slices.Contains(del.AllowedKinds, penlock.KindServer) {
+			return VerifiedPortShare{}, fmt.Errorf("%w: delegation does not permit server kind", ErrDelegationMismatch)
+		}
+		if err := penlock.ValidatePortShareNameForDelegation(ps.SubPenSlug, ps.Name, del.Handle); err != nil {
+			return VerifiedPortShare{}, fmt.Errorf("%w: %v", ErrDelegationMismatch, err)
+		}
+		if ps.ExpiresAt > del.ExpiresAt {
+			return VerifiedPortShare{}, fmt.Errorf("%w: port share expires_at exceeds delegation expires_at", ErrDelegationMismatch)
+		}
+		if !bytes.Equal(ps.SignerKeyID, del.MemberPubKey) {
+			return VerifiedPortShare{}, fmt.Errorf("%w: signer_key_id does not match delegation member_pubkey", ErrDelegationMismatch)
+		}
+		if err := ps.VerifySignature(ed25519.PublicKey(del.MemberPubKey)); err != nil {
+			return VerifiedPortShare{}, err
+		}
+		delCopy := del
+		out.Delegation = &delCopy
+		out.IsDelegated = true
+	}
+
+	if rev.IsPortShareRevoked(ps.CanonicalKey(), ps.ShareSeq) {
+		return VerifiedPortShare{}, ErrRevoked
+	}
+	if (!ps.IsTombstone() || out.IsDelegated) && rev.IsMemberPermanentlyRevoked(ps.MemberID) {
+		return VerifiedPortShare{}, ErrRevoked
+	}
+	if checkNodeRevoked && !ps.IsTombstone() && rev.IsNodePubKeyRevoked(toArray32(ps.NodePubKey)) {
+		return VerifiedPortShare{}, ErrRevoked
+	}
+	if rev.HasActiveGap(snap) {
+		return VerifiedPortShare{}, ErrRevLogGap
+	}
+	if err := checkValidityWindow(ps.IssuedAt, ps.ExpiresAt, now); err != nil {
+		return VerifiedPortShare{}, err
+	}
+
+	if ps.SubPenSlug != "" {
+		if rev.IsSubPenDeleted(ps.SubPenSlug) {
+			return VerifiedPortShare{}, ErrSubPenDeleted
+		}
+		var cands [][]byte
+		var minObs uint64
+		if subPens != nil {
+			cands = subPens.PoliciesBySlug[ps.SubPenSlug]
+			minObs = subPens.MinObservedSeq[ps.SubPenSlug]
+		}
+		spRes, spErr := ResolveSubPenPolicy(snap, rev, ps.SubPenSlug, cands, minObs, now, ownerWatermark)
+		if spErr != nil {
+			return VerifiedPortShare{}, spErr
+		}
+		if checkSubPenMember && !ps.IsTombstone() && !ps.OwnerOverride && !spRes.Policy.HasMember(ps.MemberID) {
+			return VerifiedPortShare{}, fmt.Errorf("%w: port share member_id %s is not in sub-pen %q", ErrSubPenAccessDenied, ps.MemberID, ps.SubPenSlug)
+		}
+	} else {
+		labels, lerr := penlock.PortShareNameLabels(ps.Name)
+		if lerr != nil {
+			return VerifiedPortShare{}, lerr
+		}
+		topLabel := labels[len(labels)-1]
+		if isKnownSubPen(snap, canonical, topLabel, rev, subPens) {
+			return VerifiedPortShare{}, fmt.Errorf("%w: parent-pen port share %q collides with sub-pen %q", ErrPortShareNamespaceConflict, ps.Name, topLabel)
+		}
+	}
+
+	return out, nil
+}
+
+// ResolvePortShare selects the authoritative PortShareAttestation for
+// (subPenSlug, name) without sub-pen policy or hosting server device-binding
+// context. Live connection authorization MUST use ResolvePortShareWithDeviceAndSubPens
+// (via Manager.ResolveVerifiedPortShare) so the hosting server's KindServer
+// DeviceAttestation and MemberID are enforced.
+func ResolvePortShare(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	subPenSlug string,
+	name string,
+	candidates [][]byte,
+	minObservedSeq uint64,
+	now int64,
+	ownerWatermark int64,
+) (VerifiedPortShare, error) {
+	return ResolvePortShareWithSubPens(snap, rev, subPenSlug, name, candidates, minObservedSeq, now, ownerWatermark, nil)
+}
+
+// ResolvePortShareWithSubPens selects the authoritative PortShareAttestation
+// for (subPenSlug, name), enforcing sub-pen deletion/policy checks, parent-pen
+// namespace disjointness, same-ShareSeq tie-conflict detection across
+// (NodePubKey, MemberID, OwnerOverride, Proto, Ports), anti-rollback, tombstone
+// handling (exempting tombstones from deferred sub-pen membership & node
+// revocation checks), and owner_override precedence.
+//
+// This lower-level resolver intentionally inspects raw PortShareAttestation
+// candidates without requiring an active hosting server DeviceAttestation so
+// rebind/tombstone flows, sync watermark advancement, and winner checks can
+// determine the authoritative ShareSeq even when the previously attested server
+// is offline, unattested, or revoked. Live data-plane and client-connect
+// authorization MUST use ResolvePortShareWithDeviceAndSubPens.
+func ResolvePortShareWithSubPens(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	subPenSlug string,
+	name string,
+	candidates [][]byte,
+	minObservedSeq uint64,
+	now int64,
+	ownerWatermark int64,
+	subPens *SubPenPolicyView,
+) (VerifiedPortShare, error) {
+	canonical, err := snap.prepare()
+	if err != nil {
+		return VerifiedPortShare{}, err
+	}
+	if err := CheckClock(now, ownerWatermark); err != nil {
+		return VerifiedPortShare{}, err
+	}
+	if err := penlock.ValidatePortShareNameForOwner(subPenSlug, name); err != nil {
+		return VerifiedPortShare{}, err
+	}
+	if rev.HasActiveGap(snap) {
+		return VerifiedPortShare{}, ErrRevLogGap
+	}
+
+	key := portshare.CanonicalKey(subPenSlug, name)
+	var (
+		hasSubPenPolicy bool
+		subPenPolicy    penlock.SubPenPolicy
+	)
+	if subPenSlug != "" {
+		if rev.IsSubPenDeleted(subPenSlug) {
+			return VerifiedPortShare{}, ErrSubPenDeleted
+		}
+		var spCands [][]byte
+		var spMinObs uint64
+		if subPens != nil {
+			spCands = subPens.PoliciesBySlug[subPenSlug]
+			spMinObs = subPens.MinObservedSeq[subPenSlug]
+		}
+		spRes, spErr := ResolveSubPenPolicy(snap, rev, subPenSlug, spCands, spMinObs, now, ownerWatermark)
+		if spErr != nil {
+			return VerifiedPortShare{}, spErr
+		}
+		hasSubPenPolicy = true
+		subPenPolicy = spRes.Policy
+	} else {
+		labels, lerr := penlock.PortShareNameLabels(name)
+		if lerr != nil {
+			return VerifiedPortShare{}, lerr
+		}
+		topLabel := labels[len(labels)-1]
+		if isKnownSubPen(snap, canonical, topLabel, rev, subPens) {
+			return VerifiedPortShare{}, fmt.Errorf("%w: parent-pen port share %q collides with sub-pen %q", ErrPortShareNamespaceConflict, name, topLabel)
+		}
+	}
+
+	// Validate canonical CBOR, header/canonical chain, active signer/delegation
+	// signature, non-revoked PortShare / MemberPubKey, and namespace disjointness
+	// BEFORE checking validity windows and IsMemberPermanentlyRevoked so expired,
+	// future-dated, or kicked-member higher-ShareSeq candidates fail closed
+	// instead of falling back to lower ShareSeqs or suppressing same-seq conflicts.
+	var direct, delegated []portShareCandidate
+	for _, raw := range candidates {
+		vp, ok := authenticatePortShareCandidate(snap, canonical, rev, key, raw)
+		if !ok {
+			continue
+		}
+		if rev.IsPortShareRevoked(key, vp.Attestation.ShareSeq) {
+			continue
+		}
+		var windowErr error
+		if vp.Delegation != nil {
+			windowErr = checkValidityWindow(vp.Delegation.IssuedAt, vp.Delegation.ExpiresAt, now)
+		}
+		if psErr := checkValidityWindow(vp.Attestation.IssuedAt, vp.Attestation.ExpiresAt, now); psErr != nil {
+			if windowErr == nil || errors.Is(psErr, ErrExpired) {
+				windowErr = psErr
+			}
+		}
+		cand := portShareCandidate{vp: vp, windowErr: windowErr}
+		if vp.IsDelegated {
+			delegated = append(delegated, cand)
+		} else {
+			direct = append(direct, cand)
+		}
+	}
+
+	bestDirect, hasDirect, err := pickHighestPortShareCand(direct)
+	if err != nil {
+		return VerifiedPortShare{}, err
+	}
+
+	var winnerCand portShareCandidate
+	var hasWinner bool
+
+	if hasDirect && bestDirect.vp.Attestation.OwnerOverride {
+		// Owner override locks out delegated member bindings at any share_seq.
+		winnerCand = bestDirect
+		hasWinner = true
+	} else {
+		bestDelegated, hasDelegated, err := pickHighestPortShareCand(delegated)
+		if err != nil {
+			return VerifiedPortShare{}, err
+		}
+		switch {
+		case hasDirect && hasDelegated:
+			switch {
+			case bestDelegated.vp.Attestation.ShareSeq > bestDirect.vp.Attestation.ShareSeq:
+				winnerCand = bestDelegated
+			case bestDirect.vp.Attestation.ShareSeq > bestDelegated.vp.Attestation.ShareSeq:
+				winnerCand = bestDirect
+			default:
+				if !samePortShareBinding(bestDirect.vp.Attestation, bestDelegated.vp.Attestation, false) {
+					return VerifiedPortShare{}, ErrPortShareSeqConflict
+				}
+				switch {
+				case bestDirect.windowErr == nil:
+					winnerCand = bestDirect
+				case bestDelegated.windowErr == nil:
+					winnerCand = bestDelegated
+				default:
+					winnerCand = bestDirect
+					if errors.Is(bestDelegated.windowErr, ErrExpired) {
+						winnerCand.windowErr = ErrExpired
+					}
+				}
+			}
+			hasWinner = true
+		case hasDirect:
+			winnerCand = bestDirect
+			hasWinner = true
+		case hasDelegated:
+			winnerCand = bestDelegated
+			hasWinner = true
+		}
+	}
+
+	if !hasWinner {
+		return VerifiedPortShare{}, ErrPortShareNotFound
+	}
+	if winnerCand.windowErr != nil {
+		return VerifiedPortShare{}, winnerCand.windowErr
+	}
+	winner := winnerCand.vp
+	if winner.Attestation.ShareSeq < minObservedSeq {
+		return VerifiedPortShare{}, ErrPortShareSeqRollback
+	}
+	winner.HighestSeq = winner.Attestation.ShareSeq
+	if winner.IsTombstone {
+		if winner.IsDelegated && rev.IsMemberPermanentlyRevoked(winner.Attestation.MemberID) {
+			return winner, ErrRevoked
+		}
+		return winner, ErrPortShareUnshared
+	}
+	if rev.IsMemberPermanentlyRevoked(winner.Attestation.MemberID) {
+		return winner, ErrRevoked
+	}
+	winner.NodePubKey = toArray32(winner.Attestation.NodePubKey)
+	if hasSubPenPolicy && !winner.Attestation.OwnerOverride && !subPenPolicy.HasMember(winner.Attestation.MemberID) {
+		return winner, fmt.Errorf("%w: port share member_id %s is not in sub-pen %q", ErrSubPenAccessDenied, winner.Attestation.MemberID, subPenSlug)
+	}
+	if rev.IsNodePubKeyRevoked(winner.NodePubKey) {
+		return winner, ErrRevoked
+	}
+	return winner, nil
+}
+
+// ResolvePortShareWithDeviceAndSubPens resolves (subPenSlug, name) and
+// additionally verifies via resolveDevice that the hosting server holds a valid
+// KindServer DeviceAttestation matching PortShareAttestation.MemberID. On
+// ErrServerDeviceMismatch, the returned VerifiedPortShare still carries the
+// winning HighestSeq so callers can persist monotonic anti-rollback watermarks.
+func ResolvePortShareWithDeviceAndSubPens(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	subPenSlug string,
+	name string,
+	candidates [][]byte,
+	resolveDevice func(nodePub [penlock.PubKeySize]byte, expectedMemberID string) (VerifiedDevice, error),
+	minObservedSeq uint64,
+	now int64,
+	ownerWatermark int64,
+	subPens *SubPenPolicyView,
+) (VerifiedPortShare, error) {
+	res, err := ResolvePortShareWithSubPens(snap, rev, subPenSlug, name, candidates, minObservedSeq, now, ownerWatermark, subPens)
+	if err != nil {
+		return res, err
+	}
+	if resolveDevice == nil {
+		return res, fmt.Errorf("%w: missing server DeviceAttestation resolver", ErrServerDeviceMismatch)
+	}
+	dev, err := resolveDevice(res.NodePubKey, res.Attestation.MemberID)
+	if err != nil {
+		return res, fmt.Errorf("%w: %v", ErrServerDeviceMismatch, err)
+	}
+	if dev.Attestation.Kind != penlock.KindServer {
+		return res, fmt.Errorf("%w: hosting device kind is %q, want %q", ErrServerDeviceMismatch, dev.Attestation.Kind, penlock.KindServer)
+	}
+	if dev.Attestation.MemberID != res.Attestation.MemberID {
+		return res, fmt.Errorf("%w: hosting server member_id does not match PortShareAttestation", ErrServerDeviceMismatch)
+	}
+	res.Server = &dev
+	return res, nil
+}
+
+type portShareCandidate struct {
+	vp        VerifiedPortShare
+	windowErr error
+}
+
+func portShareNewer(a, b penlock.PortShareAttestation) bool {
+	return a.ExpiresAt > b.ExpiresAt || (a.ExpiresAt == b.ExpiresAt && a.IssuedAt > b.IssuedAt)
+}
+
+func samePortShareBinding(a, b penlock.PortShareAttestation, checkOverride bool) bool {
+	if !bytes.Equal(a.NodePubKey, b.NodePubKey) ||
+		a.MemberID != b.MemberID ||
+		a.Proto != b.Proto ||
+		!slices.Equal(a.Ports, b.Ports) {
+		return false
+	}
+	if checkOverride && a.OwnerOverride != b.OwnerOverride {
+		return false
+	}
+	return true
+}
+
+func pickHighestPortShareCand(list []portShareCandidate) (portShareCandidate, bool, error) {
+	if len(list) == 0 {
+		return portShareCandidate{}, false, nil
+	}
+	var highestSeq uint64
+	for _, item := range list {
+		if item.vp.Attestation.ShareSeq > highestSeq {
+			highestSeq = item.vp.Attestation.ShareSeq
+		}
+	}
+	var (
+		hasFirst            bool
+		first               penlock.PortShareAttestation
+		hasLive             bool
+		bestLive            portShareCandidate
+		hasNonLive          bool
+		bestNonLive         portShareCandidate
+		sawExpiredAtHighest bool
+	)
+	for _, item := range list {
+		if item.vp.Attestation.ShareSeq != highestSeq {
+			continue
+		}
+		if !hasFirst {
+			first = item.vp.Attestation
+			hasFirst = true
+		} else if !samePortShareBinding(item.vp.Attestation, first, true) {
+			return portShareCandidate{}, false, ErrPortShareSeqConflict
+		}
+		if item.windowErr == nil {
+			if !hasLive || portShareNewer(item.vp.Attestation, bestLive.vp.Attestation) {
+				bestLive = item
+				hasLive = true
+			}
+		} else {
+			if errors.Is(item.windowErr, ErrExpired) {
+				sawExpiredAtHighest = true
+			}
+			if !hasNonLive || portShareNewer(item.vp.Attestation, bestNonLive.vp.Attestation) {
+				bestNonLive = item
+				hasNonLive = true
+			}
+		}
+	}
+	if hasLive {
+		return bestLive, true, nil
+	}
+	if sawExpiredAtHighest {
+		bestNonLive.windowErr = ErrExpired
+	} else {
+		bestNonLive.windowErr = ErrClockUnsynced
+	}
+	return bestNonLive, true, nil
+}
+
 // AutoResignEligible checks whether localSignerKeyID may silently auto-resign
 // the given Layer 2 artifact in the background.
 func AutoResignEligible(
@@ -980,6 +1683,8 @@ func AutoResignEligible(
 		return AutoResignSiteEligible(snap, rev, raw, localSignerKeyID, now, ownerWatermark)
 	case ArtifactSubPenPolicy:
 		return AutoResignSubPenPolicyEligible(snap, rev, raw, localSignerKeyID, now, ownerWatermark)
+	case ArtifactPortShareAttestation:
+		return AutoResignPortShareEligible(snap, rev, raw, localSignerKeyID, now, ownerWatermark)
 	default:
 		return AutoResignDecision{Eligible: false, Reason: "unknown artifact kind"}, penlock.ErrInvalidSchema
 	}
@@ -1101,6 +1806,81 @@ func AutoResignSubPenPolicyEligible(
 		return AutoResignDecision{Eligible: false, Reason: "remaining TTL above 50% renewal threshold"}, nil
 	}
 	return AutoResignDecision{Eligible: true}, nil
+}
+
+// AutoResignPortShareEligible checks background renewal eligibility for an
+// owner-signed PortShareAttestation without sub-pen policy context.
+func AutoResignPortShareEligible(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	localSignerKeyID [penlock.PubKeySize]byte,
+	now int64,
+	ownerWatermark int64,
+) (AutoResignDecision, error) {
+	return AutoResignPortShareEligibleWithSubPens(snap, rev, raw, localSignerKeyID, now, ownerWatermark, nil)
+}
+
+// AutoResignPortShareEligibleWithSubPens checks background renewal eligibility
+// for an owner-signed PortShareAttestation while enforcing sub-pen policy validity.
+func AutoResignPortShareEligibleWithSubPens(
+	snap AuthoritySnapshot,
+	rev RevocationState,
+	raw []byte,
+	localSignerKeyID [penlock.PubKeySize]byte,
+	now int64,
+	ownerWatermark int64,
+	subPens *SubPenPolicyView,
+) (AutoResignDecision, error) {
+	if _, err := snap.ActiveKey(localSignerKeyID); err != nil {
+		return AutoResignDecision{Eligible: false, Reason: "local signer key is not active"}, err
+	}
+	vp, err := VerifyPortShareAttestationWithSubPens(snap, rev, raw, now, ownerWatermark, subPens)
+	if err != nil {
+		return AutoResignDecision{Eligible: false, Reason: err.Error()}, err
+	}
+	if vp.IsDelegated {
+		return AutoResignDecision{Eligible: false, Reason: "delegated PortShareAttestation must be refreshed by member"}, nil
+	}
+	if !withinRenewalWindow(vp.Attestation.IssuedAt, vp.Attestation.ExpiresAt, now) {
+		return AutoResignDecision{Eligible: false, Reason: "remaining TTL above 50% renewal threshold"}, nil
+	}
+	return AutoResignDecision{Eligible: true}, nil
+}
+
+// BuildAutoResignedPortShareAttestation constructs a refreshed unsigned
+// PortShareAttestation from a verified prior direct attestation, bumping
+// ShareSeq by 1 and stamping the new TKAHead, SignerKeyID, IssuedAt, and ExpiresAt.
+func BuildAutoResignedPortShareAttestation(
+	prior penlock.PortShareAttestation,
+	newHead [penlock.HashSize]byte,
+	newSignerKeyID [penlock.PubKeySize]byte,
+	now int64,
+	ttlSeconds int64,
+) (penlock.PortShareAttestation, error) {
+	if len(prior.Delegation) > 0 {
+		return penlock.PortShareAttestation{}, ErrDelegationMismatch
+	}
+	if prior.ShareSeq >= math.MaxInt64 {
+		return penlock.PortShareAttestation{}, penlock.ErrInvalidSchema
+	}
+	if now <= 0 || ttlSeconds <= 0 || ttlSeconds > penlock.MaxTTLSeconds || now > math.MaxInt64-ttlSeconds {
+		return penlock.PortShareAttestation{}, penlock.ErrInvalidSchema
+	}
+	refreshed := prior
+	refreshed.ShareSeq = prior.ShareSeq + 1
+	refreshed.Ports = slices.Clone(prior.Ports)
+	refreshed.NodePubKey = bytes.Clone(prior.NodePubKey)
+	if refreshed.NodePubKey == nil {
+		refreshed.NodePubKey = []byte{}
+	}
+	refreshed.TKAStateID = bytes.Clone(prior.TKAStateID)
+	refreshed.TKAHead = bytes.Clone(newHead[:])
+	refreshed.SignerKeyID = bytes.Clone(newSignerKeyID[:])
+	refreshed.IssuedAt = now
+	refreshed.ExpiresAt = now + ttlSeconds
+	refreshed.Sig = nil
+	return refreshed, nil
 }
 
 // BuildAutoResignedSubPenPolicy constructs a refreshed unsigned SubPenPolicy

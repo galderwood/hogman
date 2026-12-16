@@ -45,6 +45,7 @@ type PenLockVerifier interface {
 	VerifyShareCaller(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error)
 	VerifySubPenAccess(slug, memberID string, nowUnix int64) error
 	KnownSubPenForLabel(label string) bool
+	IsVerifiedMemberHandle(label string) bool
 	CoreNodePubKey() [penlock.PubKeySize]byte
 }
 
@@ -1000,12 +1001,64 @@ func wrapWithPenLockAndLookup(
 			}
 		}
 
+		recheckCallerAfterSync := func() (time.Time, bool) {
+			if !verifier.IsLocked() || r.Context().Err() != nil {
+				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				return time.Time{}, false
+			}
+			reNow := time.Now()
+			if nowFn != nil {
+				reNow = nowFn()
+			}
+			// Re-run VerifyShareCaller after on-demand sync so a newly fetched
+			// device/member revocation or expiry is enforced before admission.
+			reVD, reErr := verifier.VerifyShareCaller(nodePub, reNow.Unix())
+			if reErr != nil {
+				rejectShareCallerErr(w, r, nodePub, reErr)
+				return time.Time{}, false
+			}
+			if reVD.Attestation.Kind != penlock.KindPersonal ||
+				len(reVD.Attestation.NodePubKey) != penlock.PubKeySize ||
+				!bytes.Equal(reVD.Attestation.NodePubKey, nodePub[:]) {
+				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				return time.Time{}, false
+			}
+			if liveWho != nil && liveWho.UserProfile != nil {
+				whoHandle := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(liveWho.UserProfile.LoginName)), "@")
+				attestedHandle := strings.ToLower(strings.TrimSpace(reVD.Attestation.Handle))
+				if whoHandle != "" && whoHandle != attestedHandle {
+					rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+					return time.Time{}, false
+				}
+			}
+			vd = reVD
+			return reNow, true
+		}
+
 		// Enforce sub-pen membership whenever spec.SubPen is configured OR
-		// label2 of a 2-label FQDN matches any known SubPenPolicy / RevTargetSubPen
-		// (fail-closed even if spec.SubPen == "").
+		// label2 of a 2-label FQDN (<app>.<label2>.<zone>) matches any known
+		// SubPenPolicy / RevTargetSubPen OR is NOT a cryptographically verified
+		// member handle (fail-closed on fresh hosts or after removed-key pruning
+		// even if spec.SubPen == "").
 		effSubPen := configuredSubPen
-		if effSubPen == "" && routeLabel2 != "" && verifier.KnownSubPenForLabel(routeLabel2) {
-			effSubPen = routeLabel2
+		syncedLabel2 := false
+		if effSubPen == "" && routeLabel2 != "" {
+			if verifier.KnownSubPenForLabel(routeLabel2) {
+				effSubPen = routeLabel2
+			} else if !verifier.IsVerifiedMemberHandle(routeLabel2) {
+				if tryOnDemandSync(r.Context()) {
+					syncedLabel2 = true
+					if _, ok := recheckCallerAfterSync(); !ok {
+						return
+					}
+				} else if r.Context().Err() != nil {
+					rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+					return
+				}
+				if verifier.KnownSubPenForLabel(routeLabel2) || !verifier.IsVerifiedMemberHandle(routeLabel2) {
+					effSubPen = routeLabel2
+				}
+			}
 		}
 
 		if sess := TrackedSessionFromContext(r.Context()); sess != nil {
@@ -1021,37 +1074,12 @@ func wrapWithPenLockAndLookup(
 				spNow = nowFn()
 			}
 			spErr := verifier.VerifySubPenAccess(effSubPen, vd.Attestation.MemberID, spNow.Unix())
-			if spErr != nil && isRetryableSubPenPenLockErr(spErr) && tryOnDemandSync(r.Context()) {
-				if !verifier.IsLocked() || r.Context().Err() != nil {
-					rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+			if !syncedLabel2 && spErr != nil && isRetryableSubPenPenLockErr(spErr) && tryOnDemandSync(r.Context()) {
+				reNow, ok := recheckCallerAfterSync()
+				if !ok {
 					return
 				}
-				spNow = time.Now()
-				if nowFn != nil {
-					spNow = nowFn()
-				}
-				// Re-run VerifyShareCaller after on-demand sync so a newly fetched
-				// device/member revocation or expiry is enforced before admission.
-				reVD, reErr := verifier.VerifyShareCaller(nodePub, spNow.Unix())
-				if reErr != nil {
-					rejectShareCallerErr(w, r, nodePub, reErr)
-					return
-				}
-				if reVD.Attestation.Kind != penlock.KindPersonal ||
-					len(reVD.Attestation.NodePubKey) != penlock.PubKeySize ||
-					!bytes.Equal(reVD.Attestation.NodePubKey, nodePub[:]) {
-					rejectPenLock(w, r, http.StatusForbidden, "forbidden")
-					return
-				}
-				if liveWho != nil && liveWho.UserProfile != nil {
-					whoHandle := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(liveWho.UserProfile.LoginName)), "@")
-					attestedHandle := strings.ToLower(strings.TrimSpace(reVD.Attestation.Handle))
-					if whoHandle != "" && whoHandle != attestedHandle {
-						rejectPenLock(w, r, http.StatusForbidden, "forbidden")
-						return
-					}
-				}
-				vd = reVD
+				spNow = reNow
 				if sess := TrackedSessionFromContext(r.Context()); sess != nil {
 					if !sess.BindRoutePeer(effSubPen, nodePub, vd.Attestation.MemberID) {
 						rejectPenLock(w, r, http.StatusForbidden, "forbidden")

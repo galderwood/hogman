@@ -25,7 +25,9 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 )
@@ -51,8 +53,19 @@ type Backend interface {
 	ArmCrossPenHostProof(ctx context.Context, targetZone, nonceHex string) (string, error)
 }
 
-// Compile-time check that *hostd.Daemon implements Backend verbatim.
-var _ Backend = (*hostd.Daemon)(nil)
+// PortShareBackend is an optional extension of Backend implemented by
+// *hostd.Daemon to manage scoped TCP/UDP game server port shares.
+type PortShareBackend interface {
+	EnsurePortShare(ctx context.Context, zone string, req hostd.PortShareRequest) (*hostd.PortShareEnsureResult, error)
+	StopPortShare(ctx context.Context, zone, subPen, name string, id int64) error
+	ListPortShares(zone string) []hostd.PortShareStatus
+}
+
+// Compile-time checks that *hostd.Daemon implements Backend and PortShareBackend.
+var (
+	_ Backend          = (*hostd.Daemon)(nil)
+	_ PortShareBackend = (*hostd.Daemon)(nil)
+)
 
 // ParseConnectTokenFunc parses a raw setup code/link (s=... or locked-pen pen/code.<payload>)
 // strictly in memory into a hostd.ConnectRequest (refusing member_seed tokens).
@@ -86,15 +99,18 @@ const (
 // Server serves the authenticated local loopback or remote in-process Hogman
 // machine management console.
 type Server struct {
-	opts        ServerOptions
-	consoleFQDN string
-	nowFn       func() time.Time
-	discoverFn  func(ctx context.Context, exclude map[int]bool, shares []ActiveShareRef, includeAll bool) []LocalServer
+	opts               ServerOptions
+	addrFileConfigBase string
+	consoleFQDN        string
+	nowFn              func() time.Time
+	discoverFn         func(ctx context.Context, exclude map[int]bool, shares []ActiveShareRef, includeAll bool) []LocalServer
+	discoverUDPFn      func(ctx context.Context, exclude map[int]bool, includeAll bool) []LocalServer
 
 	mu               sync.Mutex
 	started          bool
 	closed           bool
 	addr             string
+	addrFile         string
 	expectedHost     string
 	port             int
 	launchToken      string
@@ -153,35 +169,52 @@ type ShareView struct {
 	PendingSiteApproval *PendingSiteApprovalView `json:"pending_site_approval,omitempty"`
 }
 
+// ConsolePortShareDTO is the JSON representation of one scoped TCP/UDP port
+// share returned by /api/overview and /api/port-shares.
+type ConsolePortShareDTO struct {
+	ID                 int64    `json:"id"`
+	Zone               string   `json:"zone,omitempty"`
+	Name               string   `json:"name"`
+	SubPen             string   `json:"subpen,omitempty"`
+	Proto              string   `json:"proto"`
+	Ports              []uint16 `json:"ports"`
+	Note               string   `json:"note"`
+	AllowFragmentedUDP bool     `json:"allow_fragmented_udp"`
+	Running            bool     `json:"running"`
+	ActiveFlows        int      `json:"active_flows"`
+}
+
 // PenView is the UI-friendly representation of a connected hostd pen.
 type PenView struct {
-	Zone           string      `json:"zone"`
-	ShortName      string      `json:"short_name"`
-	PortalURL      string      `json:"portal_url"`
-	Primary        bool        `json:"primary"`
-	PenLocked      bool        `json:"pen_locked"`
-	ConsoleFQDN    string      `json:"console_fqdn,omitempty"`
-	ConsoleEnabled bool        `json:"console_enabled"`
-	NodePubKeyHex  string      `json:"node_pubkey_hex,omitempty"`
-	DeviceSAS      string      `json:"device_sas,omitempty"`
-	ConsoleSiteSAS string      `json:"console_site_sas,omitempty"`
-	ShareCount     int         `json:"share_count"`
-	Shares         []ShareView `json:"shares,omitempty"`
+	Zone           string                `json:"zone"`
+	ShortName      string                `json:"short_name"`
+	PortalURL      string                `json:"portal_url"`
+	Primary        bool                  `json:"primary"`
+	PenLocked      bool                  `json:"pen_locked"`
+	ConsoleFQDN    string                `json:"console_fqdn,omitempty"`
+	ConsoleEnabled bool                  `json:"console_enabled"`
+	NodePubKeyHex  string                `json:"node_pubkey_hex,omitempty"`
+	DeviceSAS      string                `json:"device_sas,omitempty"`
+	ConsoleSiteSAS string                `json:"console_site_sas,omitempty"`
+	ShareCount     int                   `json:"share_count"`
+	Shares         []ShareView           `json:"shares,omitempty"`
+	PortShares     []ConsolePortShareDTO `json:"port_shares,omitempty"`
 }
 
 // OverviewResponse is returned by GET /api/overview.
 type OverviewResponse struct {
-	Mode          string        `json:"mode"`
-	Caller        *CallerView   `json:"caller,omitempty"`
-	Hostname      string        `json:"hostname"`
-	Platform      string        `json:"platform"`
-	PrimaryPen    string        `json:"primary_pen,omitempty"`
-	ConsoleFQDN   string        `json:"console_fqdn,omitempty"`
-	CanConnectPen bool          `json:"can_connect_pen"`
-	UnlistedNote  string        `json:"unlisted_note"`
-	Shares        []ShareView   `json:"shares"`
-	Servers       []LocalServer `json:"servers"`
-	Pens          []PenView     `json:"pens"`
+	Mode          string                `json:"mode"`
+	Caller        *CallerView           `json:"caller,omitempty"`
+	Hostname      string                `json:"hostname"`
+	Platform      string                `json:"platform"`
+	PrimaryPen    string                `json:"primary_pen,omitempty"`
+	ConsoleFQDN   string                `json:"console_fqdn,omitempty"`
+	CanConnectPen bool                  `json:"can_connect_pen"`
+	UnlistedNote  string                `json:"unlisted_note"`
+	Shares        []ShareView           `json:"shares"`
+	PortShares    []ConsolePortShareDTO `json:"port_shares"`
+	Servers       []LocalServer         `json:"servers"`
+	Pens          []PenView             `json:"pens"`
 }
 
 type authExchangeRequest struct {
@@ -248,6 +281,46 @@ type errorResponse struct {
 	Code         string `json:"code,omitempty"`
 	ConfirmToken string `json:"confirm_token,omitempty"`
 	Reason       string `json:"reason,omitempty"`
+	Port         uint16 `json:"port,omitempty"`
+	Label        string `json:"label,omitempty"`
+}
+
+type portShareListResponse struct {
+	PortShares []ConsolePortShareDTO `json:"port_shares"`
+}
+
+type portShareCreateRequest struct {
+	Zone               string   `json:"zone,omitempty"`
+	Name               string   `json:"name"`
+	SubPen             string   `json:"subpen,omitempty"`
+	Proto              string   `json:"proto"`
+	Ports              []uint16 `json:"ports"`
+	Note               string   `json:"note,omitempty"`
+	AllowFragmentedUDP bool     `json:"allow_fragmented_udp,omitempty"`
+	ConfirmPort        bool     `json:"confirm_port,omitempty"`
+}
+
+type portShareCreateResponse struct {
+	OK                   bool                `json:"ok"`
+	PortShare            ConsolePortShareDTO `json:"port_share"`
+	NeedsPenLockApproval bool                `json:"needs_pen_lock_approval"`
+	ApproveCmd           string              `json:"approve_cmd,omitempty"`
+}
+
+type portShareDeleteRequest struct {
+	Zone   string `json:"zone,omitempty"`
+	Name   string `json:"name,omitempty"`
+	SubPen string `json:"subpen,omitempty"`
+	ID     int64  `json:"id,omitempty"`
+}
+
+type portShareDeleteResponse struct {
+	OK         bool   `json:"ok"`
+	UnshareCmd string `json:"unshare_cmd,omitempty"`
+}
+
+type portsResponse struct {
+	Ports []LocalServer `json:"ports"`
 }
 
 func randomHex(nBytes int) (string, error) {
@@ -295,6 +368,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		}
 	}
 
+	explicitConfigBase := strings.TrimSpace(opts.ConfigBase)
 	if opts.ConfigBase == "" {
 		opts.ConfigBase = state.ConfigBase()
 	}
@@ -325,13 +399,15 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	}
 
 	s := &Server{
-		opts:             opts,
-		consoleFQDN:      consoleFQDN,
-		nowFn:            nowFn,
-		discoverFn:       DiscoverLocalServers,
-		launchToken:      launchTok,
-		launchExpiresAt:  expiresAt,
-		pendingApprovals: make(map[string]PendingSiteApprovalView),
+		opts:               opts,
+		addrFileConfigBase: explicitConfigBase,
+		consoleFQDN:        consoleFQDN,
+		nowFn:              nowFn,
+		discoverFn:         DiscoverLocalServers,
+		discoverUDPFn:      DiscoverLocalUDPServers,
+		launchToken:        launchTok,
+		launchExpiresAt:    expiresAt,
+		pendingApprovals:   make(map[string]PendingSiteApprovalView),
 	}
 	s.mux = s.routes()
 	s.handler = s.wrapSecurity(s.mux)
@@ -374,6 +450,15 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 
 	addr := fmt.Sprintf("127.0.0.1:%d", tcpAddr.Port)
+	var addrFile string
+	if s.addrFileConfigBase != "" {
+		addrFile = filepath.Join(s.addrFileConfigBase, state.ConsoleAddrFilename)
+		if err := state.WriteLoopbackAddrFile(addrFile, addr); err != nil {
+			_ = ln.Close()
+			s.mu.Unlock()
+			return fmt.Errorf("console: write %s: %w", state.ConsoleAddrFilename, err)
+		}
+	}
 	httpSrv := &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -387,6 +472,7 @@ func (s *Server) Start(ctx context.Context) error {
 	s.httpSrv = httpSrv
 	s.port = tcpAddr.Port
 	s.addr = addr
+	s.addrFile = addrFile
 	s.expectedHost = addr
 	s.serveDone = serveDone
 	s.stopWatch = stopWatch
@@ -470,6 +556,8 @@ func (s *Server) Close() error {
 	s.csrfToken = ""
 	httpSrv := s.httpSrv
 	ln := s.listener
+	addrFile := s.addrFile
+	s.addrFile = ""
 	serveDone := s.serveDone
 	stopWatch := s.stopWatch
 	s.mu.Unlock()
@@ -489,6 +577,9 @@ func (s *Server) Close() error {
 	if serveDone != nil {
 		<-serveDone
 	}
+	if addrFile != "" {
+		state.RemoveLoopbackAddrFile(addrFile)
+	}
 	return err
 }
 
@@ -502,9 +593,13 @@ func (s *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/auth", s.handleAuthExchange)
 	mux.HandleFunc("GET /api/overview", s.requireAPI(false, s.handleOverview))
+	mux.HandleFunc("GET /api/ports", s.requireAPI(false, s.handlePorts))
 	mux.HandleFunc("GET /api/folders", s.requireAPI(false, s.handleFolders))
 	mux.HandleFunc("POST /api/shares", s.requireAPI(true, s.handleShareCreate))
 	mux.HandleFunc("POST /api/shares/stop", s.requireAPI(true, s.handleShareStop))
+	mux.HandleFunc("GET /api/port-shares", s.requireAPI(false, s.handlePortSharesList))
+	mux.HandleFunc("POST /api/port-shares", s.requireAPI(true, s.handlePortShareCreate))
+	mux.HandleFunc("DELETE /api/port-shares", s.requireAPI(true, s.handlePortShareDelete))
 	mux.HandleFunc("POST /api/pens/connect", s.requireAPI(true, s.handlePenConnect))
 	mux.HandleFunc("POST /api/pens/host-proof", s.requireAPI(true, s.handlePenHostProof))
 	mux.Handle("GET /", staticFiles)
@@ -882,15 +977,20 @@ func (s *Server) ownInternalPorts() (map[int]bool, error) {
 			return
 		}
 		checkedDirs[cleanDir] = true
-		if portNum, err := readLoopbackAddrFile(filepath.Join(cleanDir, "penlock.addr"), true); err != nil {
-			recordErr(err)
-		} else if portNum > 0 {
-			blocked[portNum] = true
-		}
-		if portNum, err := readLoopbackAddrFile(filepath.Join(cleanDir, "proxy.addr"), false); err != nil {
-			recordErr(err)
-		} else if portNum > 0 {
-			blocked[portNum] = true
+		for _, spec := range []struct {
+			name      string
+			allowUnix bool
+		}{
+			{name: "penlock.addr", allowUnix: true},
+			{name: "proxy.addr", allowUnix: false},
+			{name: state.ConsoleAddrFilename, allowUnix: false},
+			{name: state.DashboardAddrFilename, allowUnix: false},
+		} {
+			if portNum, err := readLoopbackAddrFile(filepath.Join(cleanDir, spec.name), spec.allowUnix); err != nil {
+				recordErr(err)
+			} else if portNum > 0 {
+				blocked[portNum] = true
+			}
 		}
 	}
 
@@ -1080,6 +1180,11 @@ func (s *Server) collectOverview(ctx context.Context, includeAll bool) OverviewR
 	consoleFQDN := s.consoleFQDN
 	pensOut := make([]PenView, 0, len(st.Pens))
 	sharesOut := make([]ShareView, 0, len(activeRefs))
+	portSharesOut := s.listConsolePortShares("", st)
+	portSharesByZone := make(map[string][]ConsolePortShareDTO)
+	for _, ps := range portSharesOut {
+		portSharesByZone[ps.Zone] = append(portSharesByZone[ps.Zone], ps)
+	}
 
 	for _, p := range st.Pens {
 		if consoleFQDN == "" && p.ConsoleEnabled && p.ConsoleFQDN != "" {
@@ -1108,6 +1213,7 @@ func (s *Server) collectOverview(ctx context.Context, includeAll bool) OverviewR
 			ConsoleSiteSAS: p.ConsoleSiteSAS,
 			ShareCount:     len(penShares),
 			Shares:         penShares,
+			PortShares:     portSharesByZone[p.Zone],
 		})
 	}
 
@@ -1129,9 +1235,435 @@ func (s *Server) collectOverview(ctx context.Context, includeAll bool) OverviewR
 		CanConnectPen: s.opts.ParseConnectToken != nil,
 		UnlistedNote:  unlistedDirectoryNote,
 		Shares:        sharesOut,
+		PortShares:    portSharesOut,
 		Servers:       servers,
 		Pens:          pensOut,
 	}
+}
+
+func (s *Server) listConsolePortShares(filterZone string, st hostd.DaemonStatus) []ConsolePortShareDTO {
+	out := make([]ConsolePortShareDTO, 0)
+	if psb, ok := s.opts.Backend.(PortShareBackend); ok {
+		for _, item := range psb.ListPortShares(filterZone) {
+			out = append(out, ConsolePortShareDTO{
+				ID:                 item.PortShare.ID,
+				Zone:               item.Zone,
+				Name:               item.PortShare.Name,
+				SubPen:             item.PortShare.SubPen,
+				Proto:              item.PortShare.Proto,
+				Ports:              append([]uint16(nil), item.PortShare.Ports...),
+				Note:               item.PortShare.Note,
+				AllowFragmentedUDP: item.PortShare.AllowFragmentedUDP,
+				Running:            item.Running,
+				ActiveFlows:        item.ActiveFlows,
+			})
+		}
+		return out
+	}
+	for _, p := range st.Pens {
+		if filterZone != "" && !strings.EqualFold(p.Zone, filterZone) {
+			continue
+		}
+		for _, ps := range p.PortShares {
+			out = append(out, ConsolePortShareDTO{
+				ID:                 ps.ID,
+				Zone:               p.Zone,
+				Name:               ps.Name,
+				SubPen:             ps.SubPen,
+				Proto:              ps.Proto,
+				Ports:              append([]uint16(nil), ps.Ports...),
+				Note:               ps.Note,
+				AllowFragmentedUDP: ps.AllowFragmentedUDP,
+				Running:            p.Running,
+				ActiveFlows:        0,
+			})
+		}
+	}
+	return out
+}
+
+func (s *Server) resolvePortShareZone(rawZone string) (string, hostd.DaemonStatus, error) {
+	st := s.opts.Backend.Status()
+	trimmed := strings.TrimSpace(rawZone)
+	if trimmed != "" {
+		z, err := link.ValidatePenQuery(trimmed)
+		if err != nil {
+			return "", st, fmt.Errorf("invalid pen zone %q", rawZone)
+		}
+		return z, st, nil
+	}
+	if strings.TrimSpace(st.PrimaryPen) != "" {
+		z, err := link.ValidatePenQuery(st.PrimaryPen)
+		if err == nil {
+			return z, st, nil
+		}
+	}
+	if len(st.Pens) == 1 && strings.TrimSpace(st.Pens[0].Zone) != "" {
+		z, err := link.ValidatePenQuery(st.Pens[0].Zone)
+		if err == nil {
+			return z, st, nil
+		}
+	}
+	return "", st, errors.New("pen zone is required")
+}
+
+func (s *Server) handlePorts(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	includeAll := q.Get("all") == "1"
+	protoParam := strings.ToLower(strings.TrimSpace(q.Get("proto")))
+	wantUDP := q.Get("udp") == "1" || q.Get("include_udp") == "1" || protoParam == "udp" || protoParam == "all"
+	wantTCP := protoParam != "udp"
+
+	st := s.opts.Backend.Status()
+	activeRefs := make([]ActiveShareRef, 0)
+	for _, p := range st.Pens {
+		for _, sh := range p.Shares {
+			fqdn := sh.FQDN
+			if fqdn == "" && sh.Name != "" && p.Zone != "" {
+				fqdn = sh.Name + "." + p.Zone
+			}
+			activeRefs = append(activeRefs, ActiveShareRef{
+				Name:   sh.Name,
+				Zone:   p.Zone,
+				FQDN:   fqdn,
+				Target: sh.Target,
+				Folder: sh.Folder,
+			})
+		}
+	}
+
+	excludePorts, portErr := s.ownInternalPorts()
+	if portErr != nil {
+		s.opts.Logger.Warn("failed to read one or more internal Hogman port files", "err", portErr)
+	}
+
+	out := make([]LocalServer, 0)
+	if wantTCP {
+		tcpServers := s.discoverFn(r.Context(), excludePorts, activeRefs, includeAll)
+		for _, srv := range tcpServers {
+			if srv.Proto == "" {
+				srv.Proto = portshare.ProtoTCP
+			}
+			if srv.GameLabel == "" && srv.Port >= portshare.MinSharePort && srv.Port <= portshare.MaxSharePort {
+				srv.GameLabel, _ = portshare.CuratedGamePortLabel(uint16(srv.Port))
+			}
+			out = append(out, srv)
+		}
+	}
+	if wantUDP && s.discoverUDPFn != nil {
+		udpServers := s.discoverUDPFn(r.Context(), excludePorts, includeAll)
+		for _, srv := range udpServers {
+			srv.Proto = portshare.ProtoUDP
+			if srv.Port >= portshare.MinSharePort && srv.Port <= portshare.MaxSharePort {
+				srv.GameLabel, _ = portshare.CuratedGamePortLabel(uint16(srv.Port))
+			} else {
+				srv.GameLabel = ""
+			}
+			out = append(out, srv)
+		}
+	}
+	writeJSON(w, http.StatusOK, portsResponse{Ports: out})
+}
+
+func (s *Server) handlePortSharesList(w http.ResponseWriter, r *http.Request) {
+	filterZone := strings.TrimSpace(r.URL.Query().Get("zone"))
+	if filterZone != "" {
+		norm, err := link.ValidatePenQuery(filterZone)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: fmt.Sprintf("invalid pen zone %q", filterZone)})
+			return
+		}
+		filterZone = norm
+	}
+	st := s.opts.Backend.Status()
+	list := s.listConsolePortShares(filterZone, st)
+	writeJSON(w, http.StatusOK, portShareListResponse{PortShares: list})
+}
+
+func (s *Server) handlePortShareCreate(w http.ResponseWriter, r *http.Request) {
+	psb, ok := s.opts.Backend.(PortShareBackend)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, errorResponse{
+			OK:    false,
+			Error: "port shares are not supported by this host daemon",
+		})
+		return
+	}
+
+	var req portShareCreateRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+
+	normZone, _, err := s.resolvePortShareZone(req.Zone)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+
+	normSubPen := strings.ToLower(strings.TrimSpace(req.SubPen))
+	normName := strings.ToLower(strings.TrimSpace(req.Name))
+	normProto := strings.ToLower(strings.TrimSpace(req.Proto))
+	normNote := strings.TrimSpace(req.Note)
+
+	if err := penlock.ValidatePortShareNameForOwner(normSubPen, normName); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	if err := portshare.ValidateProto(normProto); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+
+	internalPortsInt, portErr := s.ownInternalPorts()
+	if portErr != nil {
+		s.opts.Logger.Error("refusing port-share creation because internal Hogman port files could not be verified", "err", portErr)
+		writeJSON(w, http.StatusServiceUnavailable, errorResponse{
+			OK:    false,
+			Error: "cannot verify Hogman internal ports; refusing port share creation until local pen state files are repaired",
+			Code:  "internal_ports_unavailable",
+		})
+		return
+	}
+	internalPorts := make(map[uint16]bool, len(internalPortsInt))
+	for p := range internalPortsInt {
+		if p >= 1 && p <= 65535 {
+			internalPorts[uint16(p)] = true
+		}
+	}
+
+	if err := portshare.ValidatePortList(req.Ports, req.ConfirmPort, internalPorts); err != nil {
+		s.writePortSharePolicyError(w, err, req.Ports)
+		return
+	}
+
+	s.actionMu.Lock()
+	res, err := psb.EnsurePortShare(r.Context(), normZone, hostd.PortShareRequest{
+		Name:               normName,
+		SubPen:             normSubPen,
+		Proto:              normProto,
+		Ports:              append([]uint16(nil), req.Ports...),
+		Note:               normNote,
+		AllowFragmentedUDP: req.AllowFragmentedUDP,
+		ConfirmPort:        req.ConfirmPort,
+	})
+	s.actionMu.Unlock()
+	if err != nil {
+		s.writePortShareBackendError(w, err, req.Ports)
+		return
+	}
+	if res == nil {
+		res = &hostd.PortShareEnsureResult{
+			PortShare: hostd.PortShareSpec{
+				Name:               normName,
+				SubPen:             normSubPen,
+				Proto:              normProto,
+				Ports:              append([]uint16(nil), req.Ports...),
+				Note:               normNote,
+				AllowFragmentedUDP: req.AllowFragmentedUDP,
+			},
+			Running: true,
+		}
+	}
+
+	dto := ConsolePortShareDTO{
+		ID:                 res.PortShare.ID,
+		Zone:               normZone,
+		Name:               res.PortShare.Name,
+		SubPen:             res.PortShare.SubPen,
+		Proto:              res.PortShare.Proto,
+		Ports:              append([]uint16(nil), res.PortShare.Ports...),
+		Note:               res.PortShare.Note,
+		AllowFragmentedUDP: res.PortShare.AllowFragmentedUDP,
+		Running:            res.Running,
+		ActiveFlows:        res.ActiveFlows,
+	}
+	writeJSON(w, http.StatusCreated, portShareCreateResponse{
+		OK:                   true,
+		PortShare:            dto,
+		NeedsPenLockApproval: res.NeedsPenLockApproval,
+		ApproveCmd:           res.ApproveCmd,
+	})
+}
+
+func (s *Server) handlePortShareDelete(w http.ResponseWriter, r *http.Request) {
+	psb, ok := s.opts.Backend.(PortShareBackend)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, errorResponse{
+			OK:    false,
+			Error: "port shares are not supported by this host daemon",
+		})
+		return
+	}
+
+	var req portShareDeleteRequest
+	if r.Body != nil {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "invalid request body"})
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			dec := json.NewDecoder(strings.NewReader(string(raw)))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&req); err != nil {
+				writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: fmt.Sprintf("invalid request body: %v", err)})
+				return
+			}
+			if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+				writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "unexpected trailing data in request body"})
+				return
+			}
+		}
+	}
+	q := r.URL.Query()
+	if req.Zone == "" {
+		req.Zone = q.Get("zone")
+	}
+	if req.Name == "" {
+		req.Name = q.Get("name")
+	}
+	if req.SubPen == "" {
+		req.SubPen = q.Get("subpen")
+	}
+	if req.ID == 0 {
+		if rawID := strings.TrimSpace(q.Get("id")); rawID != "" {
+			parsedID, err := strconv.ParseInt(rawID, 10, 64)
+			if err != nil || parsedID <= 0 {
+				writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "invalid port share id"})
+				return
+			}
+			req.ID = parsedID
+		}
+	}
+
+	normZone, st, err := s.resolvePortShareZone(req.Zone)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+
+	normSubPen := strings.ToLower(strings.TrimSpace(req.SubPen))
+	normName := strings.ToLower(strings.TrimSpace(req.Name))
+	if normName == "" && req.ID <= 0 {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "port share name or id is required"})
+		return
+	}
+
+	penLocked := false
+	for _, p := range st.Pens {
+		if strings.EqualFold(p.Zone, normZone) {
+			penLocked = p.PenLocked
+			break
+		}
+	}
+
+	resolvedSubPen := normSubPen
+	resolvedName := normName
+	if resolvedName == "" && req.ID > 0 {
+		for _, item := range psb.ListPortShares(normZone) {
+			if item.PortShare.ID == req.ID {
+				resolvedSubPen = item.PortShare.SubPen
+				resolvedName = item.PortShare.Name
+				break
+			}
+		}
+	}
+
+	s.actionMu.Lock()
+	err = psb.StopPortShare(r.Context(), normZone, normSubPen, normName, req.ID)
+	s.actionMu.Unlock()
+	if err != nil {
+		writeJSON(w, mapBackendErrorStatus(err), errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+
+	resp := portShareDeleteResponse{OK: true}
+	if penLocked && resolvedName != "" {
+		resp.UnshareCmd = hostd.FormatPortShareUnshareCmd(normZone, resolvedSubPen, resolvedName)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) writePortSharePolicyError(w http.ResponseWriter, err error, ports []uint16) {
+	switch {
+	case errors.Is(err, portshare.ErrPortConfirmationRequired):
+		var port uint16
+		var label string
+		for _, p := range ports {
+			if lbl, ok := portshare.RequiresPortConfirmation(p); ok {
+				port = p
+				label = lbl
+				break
+			}
+		}
+		writeJSON(w, http.StatusConflict, errorResponse{
+			OK:    false,
+			Error: err.Error(),
+			Code:  "port_confirmation_required",
+			Port:  port,
+			Label: label,
+		})
+	case errors.Is(err, portshare.ErrPortBlocked):
+		writeJSON(w, http.StatusForbidden, errorResponse{
+			OK:    false,
+			Error: err.Error(),
+			Code:  "port_blocked",
+		})
+	case errors.Is(err, portshare.ErrPortInternal):
+		writeJSON(w, http.StatusForbidden, errorResponse{
+			OK:    false,
+			Error: err.Error(),
+			Code:  "internal_port_blocked",
+		})
+	default:
+		writeJSON(w, http.StatusBadRequest, errorResponse{
+			OK:    false,
+			Error: err.Error(),
+		})
+	}
+}
+
+func (s *Server) writePortShareBackendError(w http.ResponseWriter, err error, ports []uint16) {
+	var pce *hostd.PortConfirmationError
+	if errors.As(err, &pce) {
+		writeJSON(w, http.StatusConflict, errorResponse{
+			OK:    false,
+			Error: pce.Msg,
+			Code:  "port_confirmation_required",
+			Port:  pce.Port,
+			Label: pce.Label,
+		})
+		return
+	}
+	var he *penapi.HomeAPIError
+	if errors.As(err, &he) && he.Status == http.StatusConflict && he.Code == "port_confirmation_required" {
+		var port uint16
+		var label string
+		for _, p := range ports {
+			if lbl, ok := portshare.RequiresPortConfirmation(p); ok {
+				port = p
+				label = lbl
+				break
+			}
+		}
+		writeJSON(w, http.StatusConflict, errorResponse{
+			OK:    false,
+			Error: he.Msg,
+			Code:  "port_confirmation_required",
+			Port:  port,
+			Label: label,
+		})
+		return
+	}
+	if errors.Is(err, portshare.ErrPortConfirmationRequired) ||
+		errors.Is(err, portshare.ErrPortBlocked) ||
+		errors.Is(err, portshare.ErrPortInternal) {
+		s.writePortSharePolicyError(w, err, ports)
+		return
+	}
+	writeJSON(w, mapBackendErrorStatus(err), errorResponse{OK: false, Error: err.Error()})
 }
 
 func buildShareView(zone string, penLocked bool, sh hostd.ShareSpec, srvByPort map[int]LocalServer) ShareView {
@@ -1492,6 +2024,11 @@ func (s *Server) isKnownSubPenLabel(normZone, label string) bool {
 				return true
 			}
 		}
+		for _, psh := range p.PortShares {
+			if strings.EqualFold(strings.TrimSpace(psh.SubPen), label) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -1636,12 +2173,16 @@ func mapBackendErrorStatus(err error) int {
 		errors.Is(err, hostd.ErrConsoleRequiresPrimaryPen):
 		return http.StatusForbidden
 	case errors.Is(err, hostd.ErrPenNotFound),
-		errors.Is(err, hostd.ErrShareNotFound):
+		errors.Is(err, hostd.ErrShareNotFound),
+		errors.Is(err, hostd.ErrPortShareNotFound):
 		return http.StatusNotFound
 	case errors.Is(err, hostd.ErrShareAlreadyExists),
-		errors.Is(err, hostd.ErrPenAlreadyConnected):
+		errors.Is(err, hostd.ErrPortShareAlreadyExists),
+		errors.Is(err, hostd.ErrPenAlreadyConnected),
+		errors.Is(err, portshare.ErrPortConfirmationRequired):
 		return http.StatusConflict
 	case errors.Is(err, hostd.ErrInvalidShareSpec),
+		errors.Is(err, hostd.ErrInvalidPortShareSpec),
 		errors.Is(err, hostd.ErrInvalidShareFQDN),
 		errors.Is(err, hostd.ErrInvalidConsoleFQDN),
 		errors.Is(err, hostd.ErrInvalidZone),

@@ -14,6 +14,7 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/loopbackdns"
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 	"github.com/galderwood/hogman/core/join/internal/share"
 )
 
@@ -35,9 +36,11 @@ type ShareRef struct {
 	URL  string `json:"url"`
 }
 
-// LocalServer represents a listening TCP server found on this computer.
+// LocalServer represents a listening TCP or UDP server found on this computer.
 type LocalServer struct {
 	Port            int        `json:"port"`
+	Proto           string     `json:"proto,omitempty"`
+	GameLabel       string     `json:"game_label,omitempty"`
 	Target          string     `json:"target"`
 	BindAddrs       []string   `json:"bind_addrs"`
 	Exposure        Exposure   `json:"exposure"`
@@ -60,10 +63,116 @@ type RawListener struct {
 	PID         int
 	Process     string
 	Command     string
+	Proto       string // "tcp" (default when empty) or "udp"
 	Addr        string // raw host:port or [ipv6]:port or *:port (empty for connect-probe fallback)
+	PeerAddr    string // optional remote peer endpoint for UDP unconnected filtering
 	Port        int    // listening port when UnknownBind is true (probe-only discovery)
 	IPv6Only    bool   // true when UnknownBind is true and only [::1] responded to probe
 	UnknownBind bool   // true when the bind interface could not be inspected (never classified as verified loopback)
+}
+
+const (
+	// MinUDPScanPort and MaxUDPScanPort strictly bound optional UDP port scanning.
+	MinUDPScanPort = 1024
+	MaxUDPScanPort = 49151
+)
+
+// isUnconnectedUDPPeer reports whether peer represents an unconnected UDP
+// remote endpoint (0.0.0.0:0, 0.0.0.0:*, *:*, [::]:0, [::]:*, :::0, :::*).
+func isUnconnectedUDPPeer(peer string) bool {
+	s := strings.ToLower(strings.TrimSpace(peer))
+	switch s {
+	case "", "0.0.0.0:0", "0.0.0.0:*", "*:*", "*:0", "[::]:0", "[::]:*", ":::0", ":::*":
+		return true
+	default:
+		return false
+	}
+}
+
+var ssUDPProcRE = regexp.MustCompile(`"([^"]+)",pid=(\d+)`)
+
+// ParseLsofUDPOutput parses `lsof -nP -iUDP -F pcn` output and keeps strictly
+// unconnected UDP listening sockets (either no `->` peer or peer in
+// {0.0.0.0:0, *:*, [::]:0}).
+func ParseLsofUDPOutput(text string) []RawListener {
+	var (
+		out     []RawListener
+		curPID  int
+		curProc string
+	)
+	for _, line := range strings.Split(text, "\n") {
+		if len(line) < 2 {
+			continue
+		}
+		tag, val := line[0], line[1:]
+		switch tag {
+		case 'p':
+			curPID, _ = strconv.Atoi(strings.TrimSpace(val))
+			curProc = ""
+		case 'c':
+			curProc = strings.TrimSpace(val)
+		case 'n':
+			addr := strings.TrimSpace(val)
+			if i := strings.IndexByte(addr, ' '); i > 0 {
+				addr = addr[:i]
+			}
+			localAddr := addr
+			peerAddr := ""
+			if left, right, connected := strings.Cut(addr, "->"); connected {
+				if !isUnconnectedUDPPeer(right) {
+					continue
+				}
+				localAddr = left
+				peerAddr = right
+			}
+			out = append(out, RawListener{
+				PID:      curPID,
+				Process:  curProc,
+				Proto:    portshare.ProtoUDP,
+				Addr:     localAddr,
+				PeerAddr: peerAddr,
+			})
+		}
+	}
+	return out
+}
+
+// ParseSSUDPOutput parses `ss -ulnpH` output and keeps strictly unconnected
+// listening UDP endpoints (`UNCONN` state and peer in {0.0.0.0:0, 0.0.0.0:*,
+// *:*, [::]:0, [::]:*}).
+func ParseSSUDPOutput(text string) []RawListener {
+	var out []RawListener
+	for _, line := range strings.Split(text, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		if !strings.EqualFold(fields[0], "UNCONN") {
+			continue
+		}
+		localAddr := fields[3]
+		peerAddr := fields[4]
+		if !isUnconnectedUDPPeer(peerAddr) {
+			continue
+		}
+		var proc string
+		var pid int
+		if len(fields) >= 6 {
+			rest := strings.Join(fields[5:], " ")
+			if m := ssUDPProcRE.FindStringSubmatch(rest); m != nil {
+				proc = m[1]
+				pid, _ = strconv.Atoi(m[2])
+			}
+		}
+		out = append(out, RawListener{
+			PID:      pid,
+			Process:  proc,
+			Proto:    portshare.ProtoUDP,
+			Addr:     localAddr,
+			PeerAddr: peerAddr,
+		})
+	}
+	return out
 }
 
 type appSignature struct {
@@ -216,22 +325,25 @@ var knownPortMeta = map[int]appSignature{
 }
 
 var systemNoiseProcesses = map[string]bool{
-	"controlce":     true,
-	"controlcenter": true,
-	"adb":           true,
-	"rapportd":      true,
-	"airplayxp":     true,
-	"mdnsrespo":     true,
-	"sharingd":      true,
-	"identitys":     true,
-	"remoted":       true,
-	"launchd":       true,
-	"cupsd":         true,
-	"avahi-dae":     true,
-	"systemd-r":     true,
-	"sshd":          true,
-	"screensha":     true,
-	"ardagent":      true,
+	"controlce":        true,
+	"controlcenter":    true,
+	"adb":              true,
+	"rapportd":         true,
+	"airplayxp":        true,
+	"mdnsrespo":        true,
+	"mdnsresponder":    true,
+	"sharingd":         true,
+	"identitys":        true,
+	"remoted":          true,
+	"launchd":          true,
+	"cupsd":            true,
+	"avahi-dae":        true,
+	"avahi-daemon":     true,
+	"systemd-r":        true,
+	"systemd-resolved": true,
+	"sshd":             true,
+	"screensha":        true,
+	"ardagent":         true,
 	// Non-HTTP infrastructure, VM, mesh, mail bridge, and database daemons.
 	"limactl":       true,
 	"colima":        true,
@@ -992,10 +1104,16 @@ func AggregateListeners(raw []RawListener, excludePorts map[int]bool, shares []A
 		dangerToken, dangerReason, _ := dangerousTargetInfo(a.port, nil)
 		_, knownPort := knownPortMeta[a.port]
 		knownWebPort := knownPort && !blocked && dangerToken == ""
-		knownApp := !noise && !blocked && dangerToken == "" && (len(refs) > 0 || matchedSig || knownWebPort)
+		var gameLabel string
+		if a.port >= portshare.MinSharePort && a.port <= portshare.MaxSharePort {
+			gameLabel, _ = portshare.CuratedGamePortLabel(uint16(a.port))
+		}
+		knownApp := !noise && !blocked && dangerToken == "" && (len(refs) > 0 || matchedSig || knownWebPort || gameLabel != "")
 
 		out = append(out, LocalServer{
 			Port:            a.port,
+			Proto:           portshare.ProtoTCP,
+			GameLabel:       gameLabel,
 			Target:          target,
 			BindAddrs:       addrs,
 			Exposure:        exp,
@@ -1020,6 +1138,137 @@ func AggregateListeners(raw []RawListener, excludePorts map[int]bool, shares []A
 		if iShared != jShared {
 			return iShared
 		}
+		if out[i].KnownApp != out[j].KnownApp {
+			return out[i].KnownApp
+		}
+		if out[i].SystemNoise != out[j].SystemNoise {
+			return !out[i].SystemNoise
+		}
+		return out[i].Port < out[j].Port
+	})
+	return out
+}
+
+// AggregateUDPListeners groups raw unconnected UDP listening sockets by port,
+// strictly enforcing:
+//   - unconnected endpoints only (remote == 0.0.0.0:0 / *:* / [::]:0)
+//   - ports strictly in 1024..49151
+//   - excluding Hogman's own processes and dynamic excludePorts
+//   - applying systemNoiseProcesses and cleanProcessLabel
+//   - tagging every entry with proto="udp" and game_label populated strictly
+//     from portshare.CuratedGamePortLabel.
+func AggregateUDPListeners(raw []RawListener, excludePorts map[int]bool, includeAll bool) []LocalServer {
+	type acc struct {
+		port    int
+		pid     int
+		proc    string
+		cmd     string
+		addrs   map[string]bool
+		hasLAN  bool
+		hasLoop bool
+	}
+	byPort := make(map[int]*acc)
+
+	for _, r := range raw {
+		if r.PeerAddr != "" && !isUnconnectedUDPPeer(r.PeerAddr) {
+			continue
+		}
+		cleanProc := sanitizeProcessName(r.Process)
+		lowProc := strings.ToLower(cleanProc)
+		if lowProc == "hogman" || strings.HasPrefix(lowProc, "hogman-") {
+			continue
+		}
+		_, port, exp, ok := ClassifyBindAddr(r.Addr)
+		if !ok || port < MinUDPScanPort || port > MaxUDPScanPort || excludePorts[port] {
+			continue
+		}
+		a, exists := byPort[port]
+		if !exists {
+			a = &acc{port: port, pid: r.PID, proc: cleanProc, cmd: r.Command, addrs: make(map[string]bool)}
+			byPort[port] = a
+		}
+		if a.cmd == "" && r.Command != "" {
+			a.cmd = r.Command
+		}
+		if a.proc == "" && cleanProc != "" {
+			a.proc = cleanProc
+		}
+		a.addrs[r.Addr] = true
+		if exp == ExposureLAN {
+			a.hasLAN = true
+		} else if exp == ExposureLoopback {
+			a.hasLoop = true
+		}
+	}
+
+	out := make([]LocalServer, 0, len(byPort))
+	for _, a := range byPort {
+		noise := isSystemNoise(a.port, a.proc, a.cmd, false)
+		if noise && !includeAll {
+			continue
+		}
+		addrs := make([]string, 0, len(a.addrs))
+		for addr := range a.addrs {
+			addrs = append(addrs, addr)
+		}
+		sort.Strings(addrs)
+
+		exp := ExposureUnknown
+		if a.hasLAN {
+			exp = ExposureLAN
+		} else if a.hasLoop {
+			exp = ExposureLoopback
+		}
+
+		gameLabel, isCuratedGame := portshare.CuratedGamePortLabel(uint16(a.port))
+		label := cleanProcessLabel(a.proc, a.cmd)
+		if label == "" {
+			if isCuratedGame {
+				label = gameLabel
+			} else {
+				label = fmt.Sprintf("UDP service (:%d)", a.port)
+			}
+		}
+		suggestedSource := label
+		if isCuratedGame {
+			suggestedSource = gameLabel
+		}
+
+		blocked := portshare.IsHardBlockedPort(uint16(a.port))
+		blockedReason := ""
+		if blocked {
+			blockedReason = fmt.Sprintf("port %d is blocked by security policy", a.port)
+		}
+		dangerToken := ""
+		dangerReason := ""
+		if !blocked {
+			if confLabel, ok := portshare.RequiresPortConfirmation(uint16(a.port)); ok {
+				dangerToken = strconv.Itoa(a.port)
+				dangerReason = fmt.Sprintf("%s (port %d) requires explicit confirmation before sharing.", confLabel, a.port)
+			}
+		}
+
+		out = append(out, LocalServer{
+			Port:            a.port,
+			Proto:           portshare.ProtoUDP,
+			GameLabel:       gameLabel,
+			Target:          fmt.Sprintf("udp:%d", a.port),
+			BindAddrs:       addrs,
+			Exposure:        exp,
+			PID:             a.pid,
+			Process:         a.proc,
+			Label:           label,
+			SuggestedName:   sanitizeSuggestedName(suggestedSource, a.port),
+			KnownApp:        !noise && !blocked && dangerToken == "" && isCuratedGame,
+			SystemNoise:     noise,
+			Blocked:         blocked,
+			BlockedReason:   blockedReason,
+			DangerousToken:  dangerToken,
+			DangerousReason: dangerReason,
+		})
+	}
+
+	sort.Slice(out, func(i, j int) bool {
 		if out[i].KnownApp != out[j].KnownApp {
 			return out[i].KnownApp
 		}

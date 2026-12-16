@@ -1852,6 +1852,51 @@ code {
   background: var(--gold-soft);
 }
 
+/* Game & TCP/UDP port shares */
+.form-stack-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.port-mode-switch {
+  align-self: flex-start;
+}
+
+.game-suggestion-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tunnel-addr-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  font-size: 13px;
+}
+
+.tunnel-addr-code {
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--gold);
+}
+
+.port-share-err {
+  margin-top: 8px;
+  padding: 8px 11px;
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.port-share-err strong {
+  color: #fecaca;
+}
+
 @media (max-width: 759px) {
   .workspace-layout {
     grid-template-columns: minmax(0, 1fr);

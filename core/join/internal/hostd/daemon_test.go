@@ -449,6 +449,27 @@ func (v *fakePenLockVerifier) KnownSubPenForLabel(label string) bool {
 	return len(v.subPens[label]) > 0
 }
 
+func (v *fakePenLockVerifier) IsVerifiedMemberHandle(label string) bool {
+	label = strings.ToLower(strings.TrimSpace(label))
+	if !v.locked || label == "" || v.KnownSubPenForLabel(label) {
+		return false
+	}
+	v.mu.RLock()
+	rev := v.rev.Clone()
+	pinErr := v.pinError
+	v.mu.RUnlock()
+	if pinErr != nil || v.fx == nil {
+		return false
+	}
+	for _, raw := range v.fx.byNode {
+		att, ok := verify.IsAuthenticDeviceAttestation(v.fx.snap, rev, raw)
+		if ok && strings.ToLower(strings.TrimSpace(att.Handle)) == label {
+			return true
+		}
+	}
+	return false
+}
+
 func (v *fakePenLockVerifier) ResolveVerifiedSite(fqdn string, nowUnix int64) (verify.SiteResolution, error) {
 	if !v.locked {
 		return verify.SiteResolution{}, verify.ErrAuthorityNotReady

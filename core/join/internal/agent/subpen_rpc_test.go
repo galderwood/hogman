@@ -437,7 +437,7 @@ func TestInspectKeyRemovalImpact_IncludesSubPenPolicies(t *testing.T) {
 	pin := a.PenLockMgr.PinStateSnapshot()
 	pin.SubPenPolicies["eng"] = base64.StdEncoding.EncodeToString(raw)
 
-	_, _, _, subpens, _, _, _ := a.inspectKeyRemovalImpact(&pin, pubHex, nil, nil)
+	_, _, _, _, subpens, _, _, _ := a.inspectKeyRemovalImpact(&pin, pubHex, nil, nil)
 	if !slices.Equal(subpens, []string{"eng"}) {
 		t.Fatalf("inspectKeyRemovalImpact subpens = %v, want [eng]", subpens)
 	}

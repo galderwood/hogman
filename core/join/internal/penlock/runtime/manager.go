@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 )
 
 const (
@@ -43,6 +45,7 @@ const (
 	MaxStateUploadDelegations = 64
 	MaxStateUploadSites       = 64
 	MaxStateUploadSubPens     = 64
+	MaxStateUploadPortShares  = 64
 	MaxStateUploadRevocations = 128
 
 	// StaleSyncThresholdSeconds is the 24h freeze-detection warning window.
@@ -55,7 +58,24 @@ const (
 	DefaultLockPinGuardInterval = 30 * time.Second
 
 	defaultControlHTTPTimeout = 15 * time.Second
+
+	// maxConflictEvidencePerSlot caps distinct same-seq conflicting blobs stored
+	// per conflict slot; additional distinct conflicts trigger explicit overflow
+	// counters and warnings instead of silent truncation.
+	maxConflictEvidencePerSlot = 4
 )
+
+func appendConflictEvidence(conflictsMap map[string][]string, key, canonB64 string) (added, overflow bool) {
+	conflicts := conflictsMap[key]
+	if slices.Contains(conflicts, canonB64) {
+		return false, false
+	}
+	if len(conflicts) >= maxConflictEvidencePerSlot {
+		return false, true
+	}
+	conflictsMap[key] = append(conflicts, canonB64)
+	return true, false
+}
 
 var (
 	// ErrLockPinViolation indicates the local TKA authority failed open, stopped
@@ -238,20 +258,23 @@ type StateWarnings struct {
 
 // SyncResult reports the outcome and warnings of SyncFromControl.
 type SyncResult struct {
-	AddedRevocations          int
-	UpdatedDelegations        int
-	UpdatedDeviceAttestations int
-	UpdatedSiteAttestations   int
-	UpdatedSubPenPolicies     int
-	RejectedArtifacts         int
-	ReconciledUploads         int
-	Reconciling               bool
-	StaleWarning              bool
-	ExpiringSoonWarnings      []ExpiringArtifactWarning
-	RevLogGap                 bool
-	EquivocationDetected      bool
-	OrphanedRevLogWarning     bool
-	OrphanedRevLogSigners     []string
+	AddedRevocations             int
+	UpdatedDelegations           int
+	UpdatedDeviceAttestations    int
+	UpdatedSiteAttestations      int
+	UpdatedPortShareAttestations int
+	UpdatedSubPenPolicies        int
+	RejectedArtifacts            int
+	ConflictOverflowCount        int
+	Warnings                     []string
+	ReconciledUploads            int
+	Reconciling                  bool
+	StaleWarning                 bool
+	ExpiringSoonWarnings         []ExpiringArtifactWarning
+	RevLogGap                    bool
+	EquivocationDetected         bool
+	OrphanedRevLogWarning        bool
+	OrphanedRevLogSigners        []string
 }
 
 // StateUploadPayload is the blind-relay JSON envelope exchanged with
@@ -267,6 +290,7 @@ type StateUploadPayload struct {
 	DeviceAttestations []string `json:"device_attestations,omitempty"`
 	SiteAttestations   []string `json:"site_attestations,omitempty"`
 	SubPenPolicies     []string `json:"subpen_policies,omitempty"`
+	PortShares         []string `json:"port_shares,omitempty"`
 	Truncated          bool     `json:"truncated,omitempty"`
 }
 
@@ -318,6 +342,7 @@ type AutoResignReport struct {
 	ResignedDevices        int
 	ResignedDelegations    int
 	ResignedSites          int
+	ResignedPortShares     int
 	ResignedSubPenPolicies int
 	Skipped                []AutoResignSkipped
 }
@@ -1006,6 +1031,413 @@ func CollectSiteCandidates(st *PinState, fqdn string) [][]byte {
 	return candidates
 }
 
+// CollectPortShareCandidates gathers all unique raw CBOR PortShareAttestation
+// blobs stored for canonicalKey ("_/<name>" or "<subpen>/<name>") across
+// direct/member primary and conflict caches in st.
+func CollectPortShareCandidates(st *PinState, canonicalKey string) [][]byte {
+	if st == nil {
+		return nil
+	}
+	var candidates [][]byte
+	seen := make(map[string]bool)
+	addB64 := func(b64 string) {
+		if b64 == "" || seen[b64] {
+			return
+		}
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return
+		}
+		seen[b64] = true
+		candidates = append(candidates, raw)
+	}
+	for _, storeKey := range []string{directKeyPrefix + canonicalKey, memberKeyPrefix + canonicalKey} {
+		if b64, ok := st.PortShareAttestations[storeKey]; ok {
+			addB64(b64)
+		}
+		for _, conflictB64 := range st.PortShareAttestationConflicts[storeKey] {
+			addB64(conflictB64)
+		}
+	}
+	return candidates
+}
+
+// NextPortShareSeq computes the next strictly increasing ShareSeq (>= 1) above
+// any locally observed PortShareAttestation, conflict candidate, watermark, or
+// revlog MinShareSeq barrier for (subPenSlug, name). Fails closed with
+// verify.ErrRevoked if the port share was permanently revoked (MinShareSeq == 0).
+func (m *Manager) NextPortShareSeq(subPenSlug, name string) (uint64, error) {
+	if m == nil {
+		return 0, verify.ErrAuthorityNotReady
+	}
+	if err := penlock.ValidatePortShareNameForOwner(subPenSlug, name); err != nil {
+		return 0, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.pinViolationErr != nil {
+		return 0, m.pinViolationErr
+	}
+	if m.state == nil || !m.state.Enabled {
+		return 0, verify.ErrAuthorityNotReady
+	}
+	key := portshare.CanonicalKey(subPenSlug, name)
+	if rs, ok := m.rev.RevokedPortShares[key]; ok && rs.RevokeAll {
+		return 0, verify.ErrRevoked
+	}
+	snap, snapErr := m.state.ToAuthoritySnapshot()
+	cands := CollectPortShareCandidates(m.state, key)
+	var maxSeq uint64
+	hasAuthentic := false
+	hasRemovedKey := false
+	for _, raw := range cands {
+		if snapErr == nil {
+			if isPortShareSignedByRemovedKey(snap, m.rev, raw) {
+				hasRemovedKey = true
+				continue
+			}
+			if !verify.IsAuthenticPortShareAttestation(snap, m.rev, key, raw) {
+				continue
+			}
+		}
+		hasAuthentic = true
+		if ps, err := penlock.DecodePortShareAttestation(raw); err == nil && ps.ShareSeq > maxSeq {
+			maxSeq = ps.ShareSeq
+		}
+	}
+	if !hasRemovedKey && (len(cands) == 0 || hasAuthentic) {
+		if m.state.MinObservedPortShareSeq[key] > maxSeq {
+			maxSeq = m.state.MinObservedPortShareSeq[key]
+		}
+	}
+	if maxSeq >= math.MaxInt64 {
+		return 0, fmt.Errorf("penlock/runtime: share_seq for %q reached maximum int64 ceiling", key)
+	}
+	nextSeq := maxSeq + 1
+	if minRev := m.rev.RevokedPortShares[key].MinShareSeq; minRev > nextSeq {
+		if minRev > math.MaxInt64 {
+			return 0, fmt.Errorf("penlock/runtime: min_share_seq for %q reached maximum int64 ceiling", key)
+		}
+		nextSeq = minRev
+	}
+	return nextSeq, nil
+}
+
+// ResolveVerifiedPortShare resolves (subPenSlug, name) against cached direct
+// and delegated PortShareAttestations, SubPenPolicies, and hosting server
+// DeviceAttestations, advancing and atomically persisting
+// MinObservedPortShareSeq[key] monotonically whenever a higher verified
+// ShareSeq (including a tombstone, revoked host, or removed sub-pen member) is
+// observed.
+func (m *Manager) ResolveVerifiedPortShare(subPenSlug, name string, nowUnix int64) (verify.VerifiedPortShare, error) {
+	if m == nil {
+		return verify.VerifiedPortShare{}, verify.ErrAuthorityNotReady
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.pinViolationErr != nil {
+		return verify.VerifiedPortShare{}, m.pinViolationErr
+	}
+	if m.state == nil || !m.state.Enabled {
+		return verify.VerifiedPortShare{}, verify.ErrAuthorityNotReady
+	}
+	if nowUnix <= 0 {
+		nowUnix = m.nowUnix()
+	}
+	snap, err := m.state.ToAuthoritySnapshot()
+	if err != nil {
+		return verify.VerifiedPortShare{}, err
+	}
+
+	key := portshare.CanonicalKey(subPenSlug, name)
+	candidates := CollectPortShareCandidates(m.state, key)
+	minSeq := m.state.MinObservedPortShareSeq[key]
+	subPenView := BuildSubPenPolicyViewFromPinState(m.state)
+	res, err := verify.ResolvePortShareWithDeviceAndSubPens(
+		snap,
+		m.rev,
+		subPenSlug,
+		name,
+		candidates,
+		func(nodePub [penlock.PubKeySize]byte, expectedMemberID string) (verify.VerifiedDevice, error) {
+			return m.state.ResolveVerifiedDeviceForMember(snap, m.rev, nodePub, expectedMemberID, nowUnix)
+		},
+		minSeq,
+		nowUnix,
+		m.state.OwnerWatermarkUnix,
+		subPenView,
+	)
+	if (err == nil ||
+		errors.Is(err, verify.ErrPortShareUnshared) ||
+		errors.Is(err, verify.ErrRevoked) ||
+		errors.Is(err, verify.ErrSubPenAccessDenied) ||
+		errors.Is(err, verify.ErrServerDeviceMismatch)) && res.HighestSeq > minSeq {
+		nextState := m.state.Clone()
+		nextState.ensureMaps()
+		nextState.MinObservedPortShareSeq[key] = res.HighestSeq
+		if saveErr := m.savePinStateLocked(nextState); saveErr != nil {
+			return verify.VerifiedPortShare{}, fmt.Errorf("penlock/runtime: persist min_observed_port_share_seq: %w", saveErr)
+		}
+		m.state = nextState
+		m.stateGen.Add(1)
+	}
+	if err != nil {
+		if errors.Is(err, verify.ErrServerDeviceMismatch) {
+			return verify.VerifiedPortShare{}, err
+		}
+		return res, err
+	}
+	return res, nil
+}
+
+// MergeLocalPortShareAttestation verifies and atomically merges a locally
+// signed direct or member-delegated PortShareAttestation (including signed
+// unshare tombstones) into PinState so local tunnel/hostd verification
+// immediately observes it.
+func (m *Manager) MergeLocalPortShareAttestation(raw []byte) error {
+	if m == nil {
+		return verify.ErrAuthorityNotReady
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pinViolationErr != nil {
+		return m.pinViolationErr
+	}
+	if m.state == nil || !m.state.Enabled {
+		return verify.ErrAuthorityNotReady
+	}
+	snap, err := m.state.ToAuthoritySnapshot()
+	if err != nil {
+		return err
+	}
+	nowUnix := m.nowUnix()
+	subPenView := BuildSubPenPolicyViewFromPinState(m.state)
+	vp, err := verify.VerifyPortShareAttestationDeferNodeRevocationWithSubPens(snap, m.rev, raw, nowUnix, m.state.OwnerWatermarkUnix, subPenView)
+	if err != nil {
+		return err
+	}
+	key := vp.Attestation.CanonicalKey()
+	nextState := m.state.Clone()
+	nextState.ensureMaps()
+	pruneRemovedKeyPortShare(nextState, snap, m.rev, key)
+	if minSeq := nextState.MinObservedPortShareSeq[key]; vp.Attestation.ShareSeq < minSeq {
+		return verify.ErrPortShareSeqRollback
+	}
+	prefix := directKeyPrefix
+	if vp.IsDelegated {
+		prefix = memberKeyPrefix
+	}
+	storeKey := prefix + key
+	canonB64 := base64.StdEncoding.EncodeToString(raw)
+	if existingB64, exists := nextState.PortShareAttestations[storeKey]; exists && existingB64 != canonB64 {
+		replaceDirectly := true
+		if existingRaw, decErr := base64.StdEncoding.DecodeString(existingB64); decErr == nil {
+			if existingPS, cborErr := penlock.DecodePortShareAttestation(existingRaw); cborErr == nil {
+				_, existingErr := verify.VerifyPortShareAttestationForSyncWithSubPens(snap, m.rev, existingRaw, nowUnix, nextState.OwnerWatermarkUnix, subPenView)
+				if portShareExistingBlocksReplacement(snap, m.rev, key, existingRaw, existingPS, existingErr) {
+					replaceDirectly = false
+					if vp.Attestation.ShareSeq < existingPS.ShareSeq {
+						return verify.ErrPortShareSeqRollback
+					}
+					if vp.Attestation.ShareSeq == existingPS.ShareSeq {
+						sameBinding := bytes.Equal(vp.Attestation.NodePubKey, existingPS.NodePubKey) &&
+							vp.Attestation.MemberID == existingPS.MemberID &&
+							vp.Attestation.OwnerOverride == existingPS.OwnerOverride &&
+							vp.Attestation.Proto == existingPS.Proto &&
+							slices.Equal(vp.Attestation.Ports, existingPS.Ports)
+						if !sameBinding {
+							return verify.ErrPortShareSeqConflict
+						}
+					} else {
+						delete(nextState.PortShareAttestationConflicts, storeKey)
+					}
+				}
+			}
+		}
+		if replaceDirectly {
+			delete(nextState.PortShareAttestationConflicts, storeKey)
+		}
+	}
+	nextState.PortShareAttestations[storeKey] = canonB64
+	if vp.Attestation.ShareSeq > nextState.MinObservedPortShareSeq[key] {
+		nextState.MinObservedPortShareSeq[key] = vp.Attestation.ShareSeq
+	}
+	if !vp.IsDelegated {
+		nextState.OwnerWatermarkUnix = verify.AdvanceOwnerWatermark(nextState.OwnerWatermarkUnix, vp.Attestation.IssuedAt, nowUnix, true)
+		if nowUnix > nextState.LastSyncedUnix {
+			nextState.LastSyncedUnix = nowUnix
+		}
+	}
+	if err := m.savePinStateLocked(nextState); err != nil {
+		return fmt.Errorf("penlock/runtime: persist local port share attestation: %w", err)
+	}
+	m.state = nextState
+	m.stateGen.Add(1)
+	return nil
+}
+
+func isPortShareSignedByRemovedKey(snap verify.AuthoritySnapshot, rev verify.RevocationState, raw []byte) bool {
+	ps, err := penlock.DecodePortShareAttestation(raw)
+	if err != nil {
+		return false
+	}
+	if len(ps.Delegation) == 0 {
+		var kid [penlock.PubKeySize]byte
+		copy(kid[:], ps.SignerKeyID)
+		return snap.PermanentlyRemovedKeyIDs[kid]
+	}
+	del, err := penlock.DecodeMemberDelegation(ps.Delegation)
+	if err != nil {
+		return false
+	}
+	var kid [penlock.PubKeySize]byte
+	copy(kid[:], del.SignerKeyID)
+	if snap.PermanentlyRemovedKeyIDs[kid] {
+		return true
+	}
+	if len(del.MemberPubKey) == penlock.PubKeySize {
+		var mpub [penlock.PubKeySize]byte
+		copy(mpub[:], del.MemberPubKey)
+		if rev.IsMemberPubKeyRevoked(mpub) {
+			return true
+		}
+	}
+	return false
+}
+
+func portShareExistingBlocksReplacement(
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	key string,
+	existingRaw []byte,
+	existingPS penlock.PortShareAttestation,
+	existingErr error,
+) bool {
+	if existingErr == nil ||
+		errors.Is(existingErr, verify.ErrExpired) ||
+		errors.Is(existingErr, verify.ErrRevLogGap) ||
+		errors.Is(existingErr, verify.ErrClockUnsynced) {
+		return true
+	}
+	return verify.IsAuthenticPortShareAttestation(snap, rev, key, existingRaw) &&
+		!rev.IsPortShareRevoked(key, existingPS.ShareSeq)
+}
+
+// pruneRemovedKeyPortShare removes PortShareAttestation primary and conflict
+// blobs for canonical key (across both direct: and member: slots) that were
+// signed by a permanently removed authority key (or are corrupt). If a
+// removed-key blob occupied a primary slot while a surviving active-key blob
+// was sitting in PortShareAttestationConflicts, the surviving blob is promoted.
+// When any removed-key blob is pruned for key, MinObservedPortShareSeq[key] is
+// clamped down to max(rev.MinShareSeq, highest remaining authentic ShareSeq)
+// (or deleted if 0) so a removed stolen key (including one that inflated
+// ShareSeq to math.MaxInt64) cannot permanently brick a share name.
+func pruneRemovedKeyPortShare(st *PinState, snap verify.AuthoritySnapshot, rev verify.RevocationState, key string) bool {
+	if st == nil || key == "" {
+		return false
+	}
+	prunedRemovedKey := false
+
+	for _, storeKey := range []string{directKeyPrefix + key, memberKeyPrefix + key} {
+		// 1. Prune corrupt or permanently-removed-key entries from PortShareAttestationConflicts[storeKey].
+		var keptConflicts []string
+		if conflicts := st.PortShareAttestationConflicts[storeKey]; len(conflicts) > 0 {
+			for _, b64 := range conflicts {
+				raw, derr := base64.StdEncoding.DecodeString(b64)
+				if derr != nil || len(raw) == 0 {
+					continue
+				}
+				if _, cerr := penlock.DecodePortShareAttestation(raw); cerr != nil {
+					continue
+				}
+				if isPortShareSignedByRemovedKey(snap, rev, raw) {
+					prunedRemovedKey = true
+					continue
+				}
+				keptConflicts = append(keptConflicts, b64)
+			}
+			if len(keptConflicts) == 0 {
+				delete(st.PortShareAttestationConflicts, storeKey)
+			} else {
+				st.PortShareAttestationConflicts[storeKey] = keptConflicts
+			}
+		}
+
+		// 2. Check primary PortShareAttestations[storeKey]; prune if corrupt or signed by removed key.
+		if primaryB64, exists := st.PortShareAttestations[storeKey]; exists {
+			dropPrimary := false
+			raw, derr := base64.StdEncoding.DecodeString(primaryB64)
+			if derr != nil || len(raw) == 0 {
+				dropPrimary = true
+			} else if _, cerr := penlock.DecodePortShareAttestation(raw); cerr != nil {
+				dropPrimary = true
+			} else if isPortShareSignedByRemovedKey(snap, rev, raw) {
+				dropPrimary = true
+				prunedRemovedKey = true
+			}
+			if dropPrimary {
+				if len(keptConflicts) > 0 {
+					bestIdx := -1
+					var bestPS penlock.PortShareAttestation
+					for i, cb64 := range keptConflicts {
+						craw, _ := base64.StdEncoding.DecodeString(cb64)
+						cps, cerr := penlock.DecodePortShareAttestation(craw)
+						if cerr != nil {
+							continue
+						}
+						if bestIdx < 0 ||
+							cps.ShareSeq > bestPS.ShareSeq ||
+							(cps.ShareSeq == bestPS.ShareSeq &&
+								(cps.ExpiresAt > bestPS.ExpiresAt ||
+									(cps.ExpiresAt == bestPS.ExpiresAt && cps.IssuedAt > bestPS.IssuedAt))) {
+							bestIdx = i
+							bestPS = cps
+						}
+					}
+					if bestIdx >= 0 {
+						st.PortShareAttestations[storeKey] = keptConflicts[bestIdx]
+						remaining := make([]string, 0, len(keptConflicts)-1)
+						remaining = append(remaining, keptConflicts[:bestIdx]...)
+						remaining = append(remaining, keptConflicts[bestIdx+1:]...)
+						if len(remaining) == 0 {
+							delete(st.PortShareAttestationConflicts, storeKey)
+						} else {
+							st.PortShareAttestationConflicts[storeKey] = remaining
+						}
+					} else {
+						delete(st.PortShareAttestations, storeKey)
+					}
+				} else {
+					delete(st.PortShareAttestations, storeKey)
+				}
+			}
+		}
+	}
+
+	// 3. Recompute monotonic watermark floor for keys touched by a removed key.
+	if prunedRemovedKey {
+		var floorSeq uint64
+		if r, ok := rev.RevokedPortShares[key]; ok && r.MinShareSeq > floorSeq {
+			floorSeq = r.MinShareSeq
+		}
+		for _, raw := range CollectPortShareCandidates(st, key) {
+			if !verify.IsAuthenticPortShareAttestation(snap, rev, key, raw) {
+				continue
+			}
+			if ps, err := penlock.DecodePortShareAttestation(raw); err == nil && ps.ShareSeq > floorSeq {
+				floorSeq = ps.ShareSeq
+			}
+		}
+		if floorSeq == 0 {
+			delete(st.MinObservedPortShareSeq, key)
+		} else if st.MinObservedPortShareSeq[key] > floorSeq {
+			st.MinObservedPortShareSeq[key] = floorSeq
+		}
+	}
+	return prunedRemovedKey
+}
+
 // CollectSubPenPolicyCandidates gathers all unique raw CBOR SubPenPolicy blobs
 // stored for slug across primary and conflict caches in st.
 func CollectSubPenPolicyCandidates(st *PinState, slug string) [][]byte {
@@ -1236,11 +1668,16 @@ func (m *Manager) BuildSubPenPolicyView(nowUnix int64) *verify.SubPenPolicyView 
 // (active or RevokeAll) in the manager's Pen Lock state. Unverified or
 // removed-key blobs never count as a known sub-pen.
 func (m *Manager) KnownSubPenForLabel(label string) bool {
+	label = strings.ToLower(strings.TrimSpace(label))
 	if m == nil || label == "" {
 		return false
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.knownSubPenForLabelLocked(label)
+}
+
+func (m *Manager) knownSubPenForLabelLocked(label string) bool {
 	if m.state == nil || !m.state.Enabled {
 		return false
 	}
@@ -1261,6 +1698,57 @@ func (m *Manager) KnownSubPenForLabel(label string) bool {
 		return false
 	}
 	return m.state.MinObservedSubPenSeq[label] > 0
+}
+
+// IsVerifiedMemberHandle reports whether label (lowercased) matches a non-empty
+// handle of any authentic, non-removed-key, non-revoked MemberDelegation or
+// DeviceAttestation in PinState. Always returns false when KnownSubPenForLabel(label)
+// is true, on lock-pin violations, or when an active revlog gap prevents verifying
+// member revocations.
+func (m *Manager) IsVerifiedMemberHandle(label string) bool {
+	label = strings.ToLower(strings.TrimSpace(label))
+	if m == nil || label == "" {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.pinViolationErr != nil || m.state == nil || !m.state.Enabled {
+		return false
+	}
+	if m.knownSubPenForLabelLocked(label) {
+		return false
+	}
+	snap, err := m.state.ToAuthoritySnapshot()
+	if err != nil || m.rev.HasActiveGap(snap) {
+		return false
+	}
+	for _, b64 := range m.state.MemberDelegations {
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil || len(raw) == 0 {
+			continue
+		}
+		del, ok := verify.IsAuthenticMemberDelegation(snap, m.rev, raw)
+		if !ok {
+			continue
+		}
+		if h := strings.ToLower(strings.TrimSpace(del.Handle)); h != "" && h == label {
+			return true
+		}
+	}
+	for _, b64 := range m.state.DeviceAttestations {
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil || len(raw) == 0 {
+			continue
+		}
+		att, ok := verify.IsAuthenticDeviceAttestation(snap, m.rev, raw)
+		if !ok {
+			continue
+		}
+		if h := strings.ToLower(strings.TrimSpace(att.Handle)); h != "" && h == label {
+			return true
+		}
+	}
+	return false
 }
 
 // VerifySubPenAccess cryptographically verifies that memberID is authorized
@@ -1390,6 +1878,16 @@ func (m *Manager) MergeLocalSubPenPolicy(raw []byte) error {
 						return verify.ErrSubPenSeqRollback
 					}
 					if p.PolicySeq == existingPolicy.PolicySeq && p.ContentHash() != existingPolicy.ContentHash() {
+						added, overflow := appendConflictEvidence(nextState.SubPenPolicyConflicts, p.Slug, canonB64)
+						if overflow {
+							slog.Warn("penlock/runtime: conflict evidence cap reached", "kind", "subpen_policy", "key", p.Slug, "seq", p.PolicySeq, "cap", maxConflictEvidencePerSlot)
+						} else if added {
+							if saveErr := m.savePinStateLocked(nextState); saveErr != nil {
+								return fmt.Errorf("penlock/runtime: persist local subpen policy conflict: %w", saveErr)
+							}
+							m.state = nextState
+							m.stateGen.Add(1)
+						}
 						return verify.ErrSubPenSeqConflict
 					}
 					if p.PolicySeq > existingPolicy.PolicySeq {
@@ -1970,39 +2468,47 @@ func (m *Manager) VerifyNonFirstGenesisPin(
 	}
 
 	pin := &PinState{
-		Version:                  PinStateVersion,
-		Enabled:                  true,
-		PenZone:                  penZone,
-		GenesisAUMHash:           genesisHex,
-		TKAStateID:               stateIDHex,
-		HeadAUMHash:              newHeadHex,
-		CoreNodePubKey:           coreHex,
-		ActiveKeys:               finalActive,
-		CanonicalChain:           prunedChain,
-		PermanentlyRemovedKeyIDs: mergedRemoved,
-		MinObservedSiteSeq:       make(map[string]uint64),
-		MinObservedSubPenSeq:     make(map[string]uint64),
-		DeviceAttestations:       make(map[string]string),
-		MemberDelegations:        make(map[string]string),
-		SiteAttestations:         make(map[string]string),
-		SiteAttestationConflicts: make(map[string][]string),
-		SubPenPolicies:           make(map[string]string),
-		SubPenPolicyConflicts:    make(map[string][]string),
-		LastSyncedUnix:           m.nowUnix(),
-		LastAUMKeys:              trustedKeys,
-		LastDisablementCount:     len(parsed.disablementValues),
-		LastDisablementValues:    slices.Clone(parsed.disablementValues),
+		Version:                       PinStateVersion,
+		Enabled:                       true,
+		PenZone:                       penZone,
+		GenesisAUMHash:                genesisHex,
+		TKAStateID:                    stateIDHex,
+		HeadAUMHash:                   newHeadHex,
+		CoreNodePubKey:                coreHex,
+		ActiveKeys:                    finalActive,
+		CanonicalChain:                prunedChain,
+		PermanentlyRemovedKeyIDs:      mergedRemoved,
+		MinObservedSiteSeq:            make(map[string]uint64),
+		MinObservedSubPenSeq:          make(map[string]uint64),
+		MinObservedPortShareSeq:       make(map[string]uint64),
+		DeviceAttestations:            make(map[string]string),
+		MemberDelegations:             make(map[string]string),
+		SiteAttestations:              make(map[string]string),
+		SiteAttestationConflicts:      make(map[string][]string),
+		PortShareAttestations:         make(map[string]string),
+		PortShareAttestationConflicts: make(map[string][]string),
+		SubPenPolicies:                make(map[string]string),
+		SubPenPolicyConflicts:         make(map[string][]string),
+		LastSyncedUnix:                m.nowUnix(),
+		LastAUMKeys:                   trustedKeys,
+		LastDisablementCount:          len(parsed.disablementValues),
+		LastDisablementValues:         slices.Clone(parsed.disablementValues),
 	}
 	if existing != nil {
 		pin.OwnerWatermarkUnix = existing.OwnerWatermarkUnix
 		pin.RevocationEntries = slices.Clone(existing.RevocationEntries)
 		maps.Copy(pin.MinObservedSiteSeq, existing.MinObservedSiteSeq)
 		maps.Copy(pin.MinObservedSubPenSeq, existing.MinObservedSubPenSeq)
+		maps.Copy(pin.MinObservedPortShareSeq, existing.MinObservedPortShareSeq)
 		maps.Copy(pin.DeviceAttestations, existing.DeviceAttestations)
 		maps.Copy(pin.MemberDelegations, existing.MemberDelegations)
 		maps.Copy(pin.SiteAttestations, existing.SiteAttestations)
 		for k, v := range existing.SiteAttestationConflicts {
 			pin.SiteAttestationConflicts[k] = slices.Clone(v)
+		}
+		maps.Copy(pin.PortShareAttestations, existing.PortShareAttestations)
+		for k, v := range existing.PortShareAttestationConflicts {
+			pin.PortShareAttestationConflicts[k] = slices.Clone(v)
 		}
 		maps.Copy(pin.SubPenPolicies, existing.SubPenPolicies)
 		for k, v := range existing.SubPenPolicyConflicts {
@@ -2347,6 +2853,8 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 	serverDevMax := make(map[string]devVersion, len(payload.DeviceAttestations))
 	serverSiteRaw := make(map[string]bool, len(payload.SiteAttestations))
 	serverSiteMaxSeq := make(map[string]uint64, len(payload.SiteAttestations))
+	serverPortShareRaw := make(map[string]bool, len(payload.PortShares))
+	serverPortShareMaxSeq := make(map[string]uint64, len(payload.PortShares))
 	type subPenVersion struct {
 		policySeq uint64
 		expiresAt int64
@@ -2598,9 +3106,13 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 						if p.PolicySeq == existingPolicy.PolicySeq {
 							if p.ContentHash() != existingPolicy.ContentHash() {
 								isConflict = true
-								conflicts := nextState.SubPenPolicyConflicts[p.Slug]
-								if !slices.Contains(conflicts, canonB64) && len(conflicts) < 4 {
-									nextState.SubPenPolicyConflicts[p.Slug] = append(conflicts, canonB64)
+								if _, overflow := appendConflictEvidence(nextState.SubPenPolicyConflicts, p.Slug, canonB64); overflow {
+									res.ConflictOverflowCount++
+									res.RejectedArtifacts++
+									msg := fmt.Sprintf("subpen_policy conflict evidence cap (%d) reached for %q at policy_seq=%d", maxConflictEvidencePerSlot, p.Slug, p.PolicySeq)
+									res.Warnings = append(res.Warnings, msg)
+									slog.Warn("penlock/runtime: conflict evidence cap reached", "kind", "subpen_policy", "key", p.Slug, "seq", p.PolicySeq, "cap", maxConflictEvidencePerSlot)
+									continue
 								}
 							} else if p.ExpiresAt < existingPolicy.ExpiresAt || (p.ExpiresAt == existingPolicy.ExpiresAt && p.IssuedAt < existingPolicy.IssuedAt) {
 								res.RejectedArtifacts++
@@ -2691,9 +3203,13 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 							// Distinct target/owner/override at the exact same site_seq:
 							// retain both candidates so ResolveSite fails closed with ErrSiteSeqConflict.
 							isConflict = true
-							conflicts := nextState.SiteAttestationConflicts[storeKey]
-							if !slices.Contains(conflicts, canonB64) && len(conflicts) < 4 {
-								nextState.SiteAttestationConflicts[storeKey] = append(conflicts, canonB64)
+							if _, overflow := appendConflictEvidence(nextState.SiteAttestationConflicts, storeKey, canonB64); overflow {
+								res.ConflictOverflowCount++
+								res.RejectedArtifacts++
+								msg := fmt.Sprintf("site_attestation conflict evidence cap (%d) reached for %q at site_seq=%d", maxConflictEvidencePerSlot, storeKey, vs.Attestation.SiteSeq)
+								res.Warnings = append(res.Warnings, msg)
+								slog.Warn("penlock/runtime: conflict evidence cap reached", "kind", "site_attestation", "key", storeKey, "seq", vs.Attestation.SiteSeq, "cap", maxConflictEvidencePerSlot)
+								continue
 							}
 						} else if vs.Attestation.IssuedAt < existingSite.IssuedAt {
 							res.RejectedArtifacts++
@@ -2727,6 +3243,139 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		resolved, resolveErr := verify.ResolveSiteWithSubPens(snap, nextRev, fqdn, cands, minSeq, nowUnix, nextWatermark, subPenView)
 		if (resolveErr == nil || errors.Is(resolveErr, verify.ErrSiteUnshared) || errors.Is(resolveErr, verify.ErrRevoked) || errors.Is(resolveErr, verify.ErrSubPenAccessDenied)) && resolved.HighestSeq > minSeq {
 			nextState.MinObservedSiteSeq[fqdn] = resolved.HighestSeq
+		}
+	}
+
+	// 4.5a. GS-HIGH-05: Prune PortShareAttestations and PortShareAttestationConflicts
+	//       signed by permanently removed authority keys before merging synced
+	//       attestations so a removed stolen key (including one inflating ShareSeq
+	//       to math.MaxInt64) cannot permanently brick a share name.
+	cachedPortShareKeys := make(map[string]struct{}, len(nextState.PortShareAttestations)+len(nextState.PortShareAttestationConflicts))
+	addCachedPortShareKey := func(storeKey string) {
+		if k, ok := strings.CutPrefix(storeKey, directKeyPrefix); ok && k != "" {
+			cachedPortShareKeys[k] = struct{}{}
+		} else if k, ok := strings.CutPrefix(storeKey, memberKeyPrefix); ok && k != "" {
+			cachedPortShareKeys[k] = struct{}{}
+		}
+	}
+	for sk := range nextState.PortShareAttestations {
+		addCachedPortShareKey(sk)
+	}
+	for sk := range nextState.PortShareAttestationConflicts {
+		addCachedPortShareKey(sk)
+	}
+	for _, key := range sortedMapKeys(cachedPortShareKeys) {
+		pruneRemovedKeyPortShare(nextState, snap, nextRev, key)
+	}
+
+	// 4.5b. Merge verified PortShareAttestations (direct and member stored
+	//       separately; defers IsNodePubKeyRevoked and SubPenPolicy.MemberIDs
+	//       until ResolvePortShareWithSubPens; verifies cached entries before
+	//       blocking replacement; retains conflicting same-share_seq candidates
+	//       across NodePubKey/MemberID/OwnerOverride/Proto/Ports).
+	type touchedPortShare struct {
+		subPenSlug string
+		name       string
+	}
+	touchedPortShares := make(map[string]touchedPortShare)
+	for _, b64 := range payload.PortShares {
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			res.RejectedArtifacts++
+			continue
+		}
+		vp, err := verify.VerifyPortShareAttestationForSyncWithSubPens(snap, nextRev, raw, nowUnix, nextWatermark, subPenView)
+		if err != nil {
+			res.RejectedArtifacts++
+			continue
+		}
+		prefix := directKeyPrefix
+		if vp.IsDelegated {
+			prefix = memberKeyPrefix
+		}
+		key := vp.Attestation.CanonicalKey()
+		storeKey := prefix + key
+		canonB64 := base64.StdEncoding.EncodeToString(raw)
+		serverPortShareRaw[canonB64] = true
+		if cur, ok := serverPortShareMaxSeq[storeKey]; !ok || vp.Attestation.ShareSeq > cur {
+			serverPortShareMaxSeq[storeKey] = vp.Attestation.ShareSeq
+		}
+		if minSeq := nextState.MinObservedPortShareSeq[key]; vp.Attestation.ShareSeq < minSeq {
+			res.RejectedArtifacts++
+			continue
+		}
+		isConflict := false
+		if existingB64, exists := nextState.PortShareAttestations[storeKey]; exists {
+			if existingB64 == canonB64 {
+				nextWatermark = verify.AdvanceOwnerWatermark(nextWatermark, vp.Attestation.IssuedAt, nowUnix, !vp.IsDelegated)
+				touchedPortShares[key] = touchedPortShare{subPenSlug: vp.Attestation.SubPenSlug, name: vp.Attestation.Name}
+				if !vp.IsDelegated {
+					verifiedServerArtifacts++
+				}
+				continue
+			}
+			replaceDirectly := true
+			if existingRaw, decErr := base64.StdEncoding.DecodeString(existingB64); decErr == nil {
+				if existingPS, cborErr := penlock.DecodePortShareAttestation(existingRaw); cborErr == nil {
+					_, existingErr := verify.VerifyPortShareAttestationForSyncWithSubPens(snap, nextRev, existingRaw, nowUnix, nextWatermark, subPenView)
+					if portShareExistingBlocksReplacement(snap, nextRev, key, existingRaw, existingPS, existingErr) {
+						replaceDirectly = false
+						if vp.Attestation.ShareSeq < existingPS.ShareSeq {
+							res.RejectedArtifacts++
+							continue
+						}
+						if vp.Attestation.ShareSeq == existingPS.ShareSeq {
+							sameBinding := bytes.Equal(vp.Attestation.NodePubKey, existingPS.NodePubKey) &&
+								vp.Attestation.MemberID == existingPS.MemberID &&
+								vp.Attestation.OwnerOverride == existingPS.OwnerOverride &&
+								vp.Attestation.Proto == existingPS.Proto &&
+								slices.Equal(vp.Attestation.Ports, existingPS.Ports)
+							if !sameBinding {
+								isConflict = true
+								if _, overflow := appendConflictEvidence(nextState.PortShareAttestationConflicts, storeKey, canonB64); overflow {
+									res.ConflictOverflowCount++
+									res.RejectedArtifacts++
+									msg := fmt.Sprintf("port_share_attestation conflict evidence cap (%d) reached for %q at share_seq=%d", maxConflictEvidencePerSlot, storeKey, vp.Attestation.ShareSeq)
+									res.Warnings = append(res.Warnings, msg)
+									slog.Warn("penlock/runtime: conflict evidence cap reached", "kind", "port_share_attestation", "key", storeKey, "seq", vp.Attestation.ShareSeq, "cap", maxConflictEvidencePerSlot)
+									continue
+								}
+							} else if vp.Attestation.ExpiresAt < existingPS.ExpiresAt ||
+								(vp.Attestation.ExpiresAt == existingPS.ExpiresAt && vp.Attestation.IssuedAt < existingPS.IssuedAt) {
+								res.RejectedArtifacts++
+								continue
+							}
+						} else {
+							delete(nextState.PortShareAttestationConflicts, storeKey)
+						}
+					}
+				}
+			}
+			if replaceDirectly {
+				delete(nextState.PortShareAttestationConflicts, storeKey)
+			}
+		}
+		if !isConflict {
+			nextState.PortShareAttestations[storeKey] = canonB64
+		}
+		touchedPortShares[key] = touchedPortShare{subPenSlug: vp.Attestation.SubPenSlug, name: vp.Attestation.Name}
+		nextWatermark = verify.AdvanceOwnerWatermark(nextWatermark, vp.Attestation.IssuedAt, nowUnix, !vp.IsDelegated)
+		res.UpdatedPortShareAttestations++
+		if !vp.IsDelegated {
+			verifiedServerArtifacts++
+			sawFreshVerified = true
+		}
+	}
+	// Intentionally resolve raw port-share attestations without requiring an
+	// active server DeviceAttestation so monotonic MinObservedPortShareSeq
+	// advances for tombstones and revoked-server winners even if the hosting
+	// server's DeviceAttestation is absent or revoked.
+	for key, info := range touchedPortShares {
+		cands := CollectPortShareCandidates(nextState, key)
+		minSeq := nextState.MinObservedPortShareSeq[key]
+		resolved, resolveErr := verify.ResolvePortShareWithSubPens(snap, nextRev, info.subPenSlug, info.name, cands, minSeq, nowUnix, nextWatermark, subPenView)
+		if (resolveErr == nil || errors.Is(resolveErr, verify.ErrPortShareUnshared) || errors.Is(resolveErr, verify.ErrRevoked) || errors.Is(resolveErr, verify.ErrSubPenAccessDenied)) && resolved.HighestSeq > minSeq {
+			nextState.MinObservedPortShareSeq[key] = resolved.HighestSeq
 		}
 	}
 
@@ -2865,8 +3514,31 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 		}
 		diff.SiteAttestations = append(diff.SiteAttestations, base64.StdEncoding.EncodeToString(raw))
 	}
+	for _, k := range sortedMapKeys(nextState.PortShareAttestations) {
+		b64 := nextState.PortShareAttestations[k]
+		if serverPortShareRaw[b64] {
+			continue
+		}
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil || len(raw) == 0 {
+			continue
+		}
+		vp, verr := verify.VerifyPortShareAttestationDeferNodeRevocationWithSubPens(snap, nextRev, raw, nowUnix, nextState.OwnerWatermarkUnix, subPenView)
+		if verr != nil {
+			continue
+		}
+		if strings.HasPrefix(k, memberKeyPrefix) {
+			if directSeq, hasDirect := serverPortShareMaxSeq[directKeyPrefix+strings.TrimPrefix(k, memberKeyPrefix)]; hasDirect && directSeq >= vp.Attestation.ShareSeq {
+				continue
+			}
+		}
+		if srvSeq, ok := serverPortShareMaxSeq[k]; ok && srvSeq >= vp.Attestation.ShareSeq {
+			continue
+		}
+		diff.PortShares = append(diff.PortShares, base64.StdEncoding.EncodeToString(raw))
+	}
 
-	diffCount := len(diff.RevocationEntries) + len(diff.MemberDelegations) + len(diff.DeviceAttestations) + len(diff.SiteAttestations) + len(diff.SubPenPolicies)
+	diffCount := len(diff.RevocationEntries) + len(diff.MemberDelegations) + len(diff.DeviceAttestations) + len(diff.SiteAttestations) + len(diff.SubPenPolicies) + len(diff.PortShares)
 	if diffCount == 0 {
 		m.reconciling = false
 		warnings := computeWarningsLocked(nextState, snap, nextRev, nowUnix, m.reconciling, m.orphanedRevLogSigners)
@@ -2917,7 +3589,7 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 }
 
 func pushAntiEntropyDiff(ctx context.Context, hc *http.Client, zone string, diff StateUploadPayload) (int, error) {
-	total := len(diff.RevocationEntries) + len(diff.MemberDelegations) + len(diff.DeviceAttestations) + len(diff.SiteAttestations) + len(diff.SubPenPolicies)
+	total := len(diff.RevocationEntries) + len(diff.MemberDelegations) + len(diff.DeviceAttestations) + len(diff.SiteAttestations) + len(diff.SubPenPolicies) + len(diff.PortShares)
 	if total == 0 {
 		return 0, nil
 	}
@@ -2957,6 +3629,9 @@ func pushAntiEntropyDiff(ctx context.Context, hc *http.Client, zone string, diff
 	}
 	for _, s := range diff.SiteAttestations {
 		pushOne(StateUploadPayload{SiteAttestations: []string{s}})
+	}
+	for _, ps := range diff.PortShares {
+		pushOne(StateUploadPayload{PortShares: []string{ps}})
 	}
 	return uploaded, firstErr
 }
@@ -3032,6 +3707,15 @@ func computeWarningsLocked(st *PinState, snap verify.AuthoritySnapshot, rev veri
 			addWarning("site_attestation", k, sa.ExpiresAt)
 		}
 	}
+	for _, k := range sortedMapKeys(st.PortShareAttestations) {
+		raw, err := base64.StdEncoding.DecodeString(st.PortShareAttestations[k])
+		if err != nil {
+			continue
+		}
+		if ps, err := penlock.DecodePortShareAttestation(raw); err == nil {
+			addWarning("port_share_attestation", k, ps.ExpiresAt)
+		}
+	}
 	for _, slug := range sortedMapKeys(st.SubPenPolicies) {
 		if rev.IsSubPenDeleted(slug) {
 			continue
@@ -3080,7 +3764,8 @@ func chunkStateUploadPayload(payload StateUploadPayload) []StateUploadPayload {
 		len(payload.MemberDelegations) <= MaxStateUploadDelegations &&
 		len(payload.DeviceAttestations) <= MaxStateUploadDevices &&
 		len(payload.SiteAttestations) <= MaxStateUploadSites &&
-		len(payload.SubPenPolicies) <= MaxStateUploadSubPens {
+		len(payload.SubPenPolicies) <= MaxStateUploadSubPens &&
+		len(payload.PortShares) <= MaxStateUploadPortShares {
 		return []StateUploadPayload{payload}
 	}
 	header := StateUploadPayload{
@@ -3118,6 +3803,12 @@ func chunkStateUploadPayload(payload StateUploadPayload) []StateUploadPayload {
 		end := min(i+MaxStateUploadSites, len(payload.SiteAttestations))
 		c := header
 		c.SiteAttestations = payload.SiteAttestations[i:end]
+		chunks = append(chunks, c)
+	}
+	for i := 0; i < len(payload.PortShares); i += MaxStateUploadPortShares {
+		end := min(i+MaxStateUploadPortShares, len(payload.PortShares))
+		c := header
+		c.PortShares = payload.PortShares[i:end]
 		chunks = append(chunks, c)
 	}
 	return chunks
@@ -3425,6 +4116,52 @@ func IsActiveDirectSiteWinner(
 		res.Site.Attestation.OwnerOverride == sa.OwnerOverride
 }
 
+// IsActiveDirectPortShareWinner reports whether a cached direct Owner-signed
+// PortShareAttestation ps is STILL the authoritative winning binding for
+// ps.CanonicalKey() under st, snap, and rev.
+//
+// Intentionally inspects raw port-share attestations via ResolvePortShareWithSubPens
+// without requiring an active hosting server DeviceAttestation so tombstone and
+// auto-resign/carry-forward checks determine ShareSeq winner status even when
+// the hosting server is offline, unattested, or being rebound.
+func IsActiveDirectPortShareWinner(
+	st *PinState,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	ps penlock.PortShareAttestation,
+	nowUnix int64,
+) bool {
+	if st == nil || len(ps.Delegation) != 0 {
+		return false
+	}
+	key := ps.CanonicalKey()
+	minSeq := st.MinObservedPortShareSeq[key]
+	if minSeq > ps.ShareSeq {
+		return false
+	}
+	cands := CollectPortShareCandidates(st, key)
+	res, err := verify.ResolvePortShareWithSubPens(snap, rev, ps.SubPenSlug, ps.Name, cands, minSeq, nowUnix, st.OwnerWatermarkUnix, BuildSubPenPolicyViewFromPinState(st))
+	if ps.IsTombstone() {
+		return errors.Is(err, verify.ErrPortShareUnshared) &&
+			!res.IsDelegated &&
+			res.IsTombstone &&
+			res.HighestSeq == ps.ShareSeq &&
+			res.Attestation.MemberID == ps.MemberID &&
+			res.Attestation.OwnerOverride == ps.OwnerOverride &&
+			res.Attestation.Proto == ps.Proto
+	}
+	if err != nil {
+		return false
+	}
+	return !res.IsDelegated &&
+		res.HighestSeq == ps.ShareSeq &&
+		bytes.Equal(res.Attestation.NodePubKey, ps.NodePubKey) &&
+		res.Attestation.MemberID == ps.MemberID &&
+		res.Attestation.OwnerOverride == ps.OwnerOverride &&
+		res.Attestation.Proto == ps.Proto &&
+		slices.Equal(res.Attestation.Ports, ps.Ports)
+}
+
 // enforceDelegatedDeviceCaps bounds delegated DeviceAttestation storage in
 // devMap per member_pubkey (MaxDelegatedDevicesPerMember) and globally
 // (MaxTotalDelegatedDevices), keeping the newest IssuedAt entries per member
@@ -3621,6 +4358,199 @@ func IsRevivableDirectSiteWinner(
 	return true
 }
 
+func walkCanonicalChain(snap verify.AuthoritySnapshot) (map[[penlock.HashSize]byte]bool, map[[penlock.PubKeySize]byte]bool, bool) {
+	if snap.Head == ([penlock.HashSize]byte{}) || len(snap.CanonicalChain) == 0 {
+		return nil, nil, false
+	}
+	hashes := make(map[[penlock.HashSize]byte]bool, len(snap.CanonicalChain))
+	addedKeys := make(map[[penlock.PubKeySize]byte]bool)
+	cur := snap.Head
+	for {
+		if hashes[cur] {
+			return nil, nil, false
+		}
+		entry, ok := snap.CanonicalChain[cur]
+		if !ok {
+			return nil, nil, false
+		}
+		if entry.Hash != ([penlock.HashSize]byte{}) && entry.Hash != cur {
+			return nil, nil, false
+		}
+		hashes[cur] = true
+		for _, kid := range entry.AddedKeyIDs {
+			addedKeys[kid] = true
+		}
+		if entry.ParentHash == ([penlock.HashSize]byte{}) {
+			if snap.Genesis != ([penlock.HashSize]byte{}) && cur != snap.Genesis {
+				return nil, nil, false
+			}
+			return hashes, addedKeys, true
+		}
+		cur = entry.ParentHash
+	}
+}
+
+// IsRevivableDirectPortShareWinner reports whether a cached direct Owner-signed
+// PortShareAttestation ps is eligible to be revived (re-signed after expiry)
+// without resurrecting an unshared, migrated, or conflicting port share binding.
+//
+// Intentionally inspects raw port-share attestations without requiring an active
+// hosting server DeviceAttestation because revival runs after expiry/outage and
+// must still detect superseding tombstones, rebinds, or conflicts independently
+// of server device attestation status.
+func IsRevivableDirectPortShareWinner(
+	st *PinState,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	ps penlock.PortShareAttestation,
+) bool {
+	if st == nil || len(ps.Delegation) != 0 {
+		return false
+	}
+	if ps.PenZone != snap.PenZone || !bytes.Equal(ps.TKAStateID, snap.TKAStateID[:]) || len(ps.TKAHead) != penlock.HashSize {
+		return false
+	}
+	canonicalHashes, canonicalAddedKeys, chainOK := walkCanonicalChain(snap)
+	if !chainOK {
+		return false
+	}
+	var psHead [penlock.HashSize]byte
+	copy(psHead[:], ps.TKAHead)
+	if !canonicalHashes[psHead] {
+		return false
+	}
+	key := ps.CanonicalKey()
+	if st.MinObservedPortShareSeq[key] > ps.ShareSeq {
+		return false
+	}
+	if ps.SubPenSlug != "" && rev.IsSubPenDeleted(ps.SubPenSlug) {
+		return false
+	}
+	if ps.SubPenSlug == "" {
+		labels, lerr := penlock.PortShareNameLabels(ps.Name)
+		if lerr != nil {
+			return false
+		}
+		topLabel := labels[len(labels)-1]
+		if rev.HasSubPenRevocation(topLabel) {
+			return false
+		}
+		spCands := CollectSubPenPolicyCandidates(st, topLabel)
+		for _, spRaw := range spCands {
+			if verify.IsAuthenticSubPenPolicy(snap, topLabel, spRaw) {
+				return false
+			}
+		}
+		if len(spCands) == 0 && st.MinObservedSubPenSeq[topLabel] > 0 {
+			return false
+		}
+	}
+	revivableOwnerPub := func(signerKeyID []byte) (ed25519.PublicKey, bool) {
+		if len(signerKeyID) != penlock.PubKeySize {
+			return nil, false
+		}
+		var kid [penlock.PubKeySize]byte
+		copy(kid[:], signerKeyID)
+		if snap.PermanentlyRemovedKeyIDs[kid] {
+			return nil, false
+		}
+		if pub, ok := snap.ActiveKeyIDs[kid]; ok {
+			return pub, true
+		}
+		if canonicalAddedKeys[kid] {
+			return ed25519.PublicKey(bytes.Clone(kid[:])), true
+		}
+		return nil, false
+	}
+
+	cands := CollectPortShareCandidates(st, key)
+	for _, raw := range cands {
+		cand, err := penlock.DecodePortShareAttestation(raw)
+		if err != nil || cand.CanonicalKey() != key || cand.PenZone != snap.PenZone || !bytes.Equal(cand.TKAStateID, snap.TKAStateID[:]) || len(cand.TKAHead) != penlock.HashSize {
+			continue
+		}
+		var candHead [penlock.HashSize]byte
+		copy(candHead[:], cand.TKAHead)
+		if !canonicalHashes[candHead] {
+			continue
+		}
+		if rev.IsPortShareRevoked(key, cand.ShareSeq) {
+			continue
+		}
+		if len(cand.Delegation) == 0 {
+			pub, ok := revivableOwnerPub(cand.SignerKeyID)
+			if !ok || cand.VerifySignature(pub) != nil {
+				continue
+			}
+		} else {
+			if cand.OwnerOverride || cand.SubPenSlug != "" {
+				continue
+			}
+			del, derr := penlock.DecodeMemberDelegation(cand.Delegation)
+			if derr != nil || del.PenZone != snap.PenZone || !bytes.Equal(del.TKAStateID, snap.TKAStateID[:]) || len(del.TKAHead) != penlock.HashSize {
+				continue
+			}
+			var delHead [penlock.HashSize]byte
+			copy(delHead[:], del.TKAHead)
+			if !canonicalHashes[delHead] {
+				continue
+			}
+			if cand.MemberID != del.MemberID || !bytes.Equal(cand.SignerKeyID, del.MemberPubKey) || cand.ExpiresAt > del.ExpiresAt {
+				continue
+			}
+			if !slices.Contains(del.AllowedKinds, penlock.KindServer) {
+				continue
+			}
+			if penlock.ValidatePortShareNameForDelegation(cand.SubPenSlug, cand.Name, del.Handle) != nil {
+				continue
+			}
+			var mp [penlock.PubKeySize]byte
+			copy(mp[:], del.MemberPubKey)
+			if rev.IsMemberPubKeyRevoked(mp) {
+				continue
+			}
+			ownerPub, ok := revivableOwnerPub(del.SignerKeyID)
+			if !ok || del.VerifySignature(ownerPub) != nil {
+				continue
+			}
+			if cand.VerifySignature(ed25519.PublicKey(del.MemberPubKey)) != nil {
+				continue
+			}
+		}
+
+		sameBaseBinding := bytes.Equal(cand.NodePubKey, ps.NodePubKey) &&
+			cand.MemberID == ps.MemberID &&
+			cand.Proto == ps.Proto &&
+			slices.Equal(cand.Ports, ps.Ports)
+
+		if len(cand.Delegation) == 0 {
+			// Direct candidates are evaluated identically to ResolvePortShareWithSubPens:
+			// any higher direct ShareSeq (including an OwnerOverride release or tombstone)
+			// supersedes ps, and any same-ShareSeq direct binding mismatch (including
+			// OwnerOverride mismatch) conflicts with ps.
+			if cand.ShareSeq > ps.ShareSeq {
+				return false
+			}
+			if cand.ShareSeq == ps.ShareSeq && (!sameBaseBinding || cand.OwnerOverride != ps.OwnerOverride) {
+				return false
+			}
+			continue
+		}
+
+		// Delegated candidates are locked out only when ps.OwnerOverride == true.
+		if ps.OwnerOverride {
+			continue
+		}
+		if cand.ShareSeq > ps.ShareSeq {
+			return false
+		}
+		if cand.ShareSeq == ps.ShareSeq && !sameBaseBinding {
+			return false
+		}
+	}
+	return true
+}
+
 // RunAutoResign executes guarded background Layer 2 artifact renewal:
 //  1. MUST execute pullRevLogs(ctx) FIRST (gossip-before-autoResign); aborts
 //     fail-closed if pullRevLogs is nil or fails or if an active revlog gap exists.
@@ -3690,6 +4620,7 @@ func (m *Manager) RunAutoResign(
 	updatedDevices := make(map[string]string)
 	updatedDelegations := make(map[string]string)
 	updatedSites := make(map[string]string)
+	updatedPortShares := make(map[string]string)
 	type updatedSubPenEntry struct {
 		b64         string
 		policySeq   uint64
@@ -3823,6 +4754,49 @@ func (m *Manager) RunAutoResign(
 		report.ResignedSites++
 	}
 
+	// Direct PortShareAttestations only.
+	for _, k := range sortedMapKeys(stSnap.PortShareAttestations) {
+		if !strings.HasPrefix(k, directKeyPrefix) {
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(stSnap.PortShareAttestations[k])
+		if err != nil {
+			report.Skipped = append(report.Skipped, AutoResignSkipped{Kind: "port_share_attestation", Subject: k, Reason: err.Error()})
+			continue
+		}
+		dec, err := verify.AutoResignPortShareEligibleWithSubPens(snap, revSnap, raw, localSignerKeyID, nowUnix, stSnap.OwnerWatermarkUnix, subPenView)
+		if err != nil || !dec.Eligible {
+			reason := dec.Reason
+			if reason == "" && err != nil {
+				reason = err.Error()
+			}
+			report.Skipped = append(report.Skipped, AutoResignSkipped{Kind: "port_share_attestation", Subject: k, Reason: reason})
+			continue
+		}
+		prior, err := penlock.DecodePortShareAttestation(raw)
+		if err != nil {
+			report.Skipped = append(report.Skipped, AutoResignSkipped{Kind: "port_share_attestation", Subject: k, Reason: err.Error()})
+			continue
+		}
+		if !IsActiveDirectPortShareWinner(stSnap, snap, revSnap, prior, nowUnix) {
+			report.Skipped = append(report.Skipped, AutoResignSkipped{Kind: "port_share_attestation", Subject: k, Reason: "superseded by higher share_seq or non-direct winner"})
+			continue
+		}
+		refreshed, err := verify.BuildAutoResignedPortShareAttestation(prior, snap.Head, localSignerKeyID, nowUnix, penlock.MaxTTLSeconds)
+		if err != nil {
+			report.Skipped = append(report.Skipped, AutoResignSkipped{Kind: "port_share_attestation", Subject: k, Reason: err.Error()})
+			continue
+		}
+		signedRaw, err := penlock.SignPortShareAttestation(signerPriv, refreshed)
+		if err != nil {
+			return nil, fmt.Errorf("penlock/runtime: sign auto-resigned port share attestation %s: %w", k, err)
+		}
+		b64 := base64.StdEncoding.EncodeToString(signedRaw)
+		updatedPortShares[k] = b64
+		upload.PortShares = append(upload.PortShares, b64)
+		report.ResignedPortShares++
+	}
+
 	// Active, non-deleted, conflict-free SubPenPolicies (re-signing the exact
 	// same PolicySeq and MemberIDs so ContentHash / MinPolicyHash stays intact).
 	for _, slug := range sortedMapKeys(stSnap.SubPenPolicies) {
@@ -3877,7 +4851,7 @@ func (m *Manager) RunAutoResign(
 		report.ResignedSubPenPolicies++
 	}
 
-	if report.ResignedDevices+report.ResignedDelegations+report.ResignedSites+report.ResignedSubPenPolicies == 0 {
+	if report.ResignedDevices+report.ResignedDelegations+report.ResignedSites+report.ResignedPortShares+report.ResignedSubPenPolicies == 0 {
 		return report, nil
 	}
 
@@ -3917,6 +4891,44 @@ func (m *Manager) RunAutoResign(
 					}
 				}
 			}
+		}
+	}
+	for k, v := range updatedPortShares {
+		if nextState.PortShareAttestations[k] != stSnap.PortShareAttestations[k] {
+			continue
+		}
+		if !slices.Equal(nextState.PortShareAttestationConflicts[k], stSnap.PortShareAttestationConflicts[k]) {
+			continue
+		}
+		raw, derr := base64.StdEncoding.DecodeString(v)
+		if derr != nil {
+			continue
+		}
+		ps, serr := penlock.DecodePortShareAttestation(raw)
+		if serr != nil {
+			continue
+		}
+		ck := ps.CanonicalKey()
+		if m.rev.IsPortShareRevoked(ck, ps.ShareSeq) ||
+			m.rev.IsMemberPermanentlyRevoked(ps.MemberID) ||
+			(ps.SubPenSlug != "" && m.rev.IsSubPenDeleted(ps.SubPenSlug)) {
+			continue
+		}
+		if !ps.IsTombstone() {
+			var nk [penlock.PubKeySize]byte
+			copy(nk[:], ps.NodePubKey)
+			if m.rev.IsNodePubKeyRevoked(nk) {
+				continue
+			}
+		}
+		curMin := nextState.MinObservedPortShareSeq[ck]
+		if curMin > ps.ShareSeq || (curMin == ps.ShareSeq && curMin > stSnap.MinObservedPortShareSeq[ck]) {
+			continue
+		}
+		nextState.PortShareAttestations[k] = v
+		delete(nextState.PortShareAttestationConflicts, k)
+		if ps.ShareSeq > nextState.MinObservedPortShareSeq[ck] {
+			nextState.MinObservedPortShareSeq[ck] = ps.ShareSeq
 		}
 	}
 	for slug, u := range updatedSubPens {

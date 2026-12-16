@@ -45,6 +45,21 @@ func DiscoverLocalServers(ctx context.Context, excludePorts map[int]bool, shares
 	return AggregateListeners(raw, excludePorts, shares, includeAll)
 }
 
+// DiscoverLocalUDPServers enumerates unconnected listening UDP endpoints in
+// 1024..49151 on Linux via `ss -ulnpH`.
+func DiscoverLocalUDPServers(ctx context.Context, excludePorts map[int]bool, includeAll bool) []LocalServer {
+	tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	ssBin := resolveLinuxBin("/usr/sbin/ss", "/sbin/ss", "/usr/bin/ss", "ss")
+	out, err := exec.CommandContext(tctx, ssBin, "-ulnpH").Output()
+	if err != nil && len(out) == 0 {
+		return []LocalServer{}
+	}
+	raw := ParseSSUDPOutput(string(out))
+	return AggregateUDPListeners(raw, excludePorts, includeAll)
+}
+
 // ParseSSOutput parses `ss -tlnpH` output into RawListener entries.
 func ParseSSOutput(text string) []RawListener {
 	var out []RawListener

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -25,6 +26,7 @@ type fakeLockService struct {
 	approveFn             func(ctx context.Context, pen string, req LockApproveRequest) (*LockApproveResult, error)
 	lookupSiteApproveFn   func(ctx context.Context, pen, fqdn, target string) (*LockPendingSite, error)
 	approveSiteFn         func(ctx context.Context, pen string, req LockApproveSiteRequest) (*LockApproveSiteResult, error)
+	approvePortShareFn    func(ctx context.Context, pen string, req LockApprovePortShareRequest) (*LockApprovePortShareResult, error)
 	unshareSiteFn         func(ctx context.Context, pen, fqdn string) (*LockSiteUnshareResult, error)
 	kickFn                func(ctx context.Context, pen, handle, reason string) (*LockKickResult, error)
 	demoteFn              func(ctx context.Context, pen, handle string) (*LockDemoteResult, error)
@@ -67,6 +69,12 @@ func (f *fakeLockService) LookupPendingSiteApproval(ctx context.Context, pen, fq
 }
 func (f *fakeLockService) ApproveSite(ctx context.Context, pen string, req LockApproveSiteRequest) (*LockApproveSiteResult, error) {
 	return f.approveSiteFn(ctx, pen, req)
+}
+func (f *fakeLockService) ApprovePortShare(ctx context.Context, pen string, req LockApprovePortShareRequest) (*LockApprovePortShareResult, error) {
+	if f.approvePortShareFn != nil {
+		return f.approvePortShareFn(ctx, pen, req)
+	}
+	return nil, errLockRuntimePending()
 }
 func (f *fakeLockService) UnshareSite(ctx context.Context, pen, fqdn string) (*LockSiteUnshareResult, error) {
 	return f.unshareSiteFn(ctx, pen, fqdn)
@@ -2080,6 +2088,83 @@ func TestLockConnectCode(t *testing.T) {
 			if rc != 1 || strings.Contains(out.String(), bad) {
 				t.Errorf("bad connect-code %q: rc=%d out=%q err=%q", bad, rc, out.String(), errOut.String())
 			}
+		}
+	})
+}
+
+func TestLockApprovePortShare_Crit01AndMed14(t *testing.T) {
+	t.Parallel()
+	seedToken := "bobo/k7m4-p9x2-q3w8." + base64.RawURLEncoding.EncodeToString(make([]byte, 64))
+
+	t.Run("requires --sas and rejects malformed or secret-bearing flags", func(t *testing.T) {
+		t.Parallel()
+		called := false
+		svc := &fakeLockService{
+			approvePortShareFn: func(context.Context, string, LockApprovePortShareRequest) (*LockApprovePortShareResult, error) {
+				called = true
+				return nil, nil
+			},
+		}
+		cases := []struct {
+			name   string
+			args   []string
+			noLeak string
+		}{
+			{"missing sas", []string{"lock", "approve-port-share", "minecraft"}, ""},
+			{"bad sas redacted", []string{"lock", "approve-port-share", "minecraft", "--sas", "https://example.test/#d=secret999"}, "secret999"},
+			{"seed in subpen", []string{"lock", "approve-port-share", "minecraft", "--sas", "123-456", "--subpen", seedToken}, seedToken},
+			{"seed in target", []string{"lock", "approve-port-share", "minecraft", "--sas", "123-456", "--target", seedToken}, seedToken},
+			{"seed in node-key", []string{"lock", "approve-port-share", "minecraft", "--sas", "123-456", "--node-key", seedToken}, seedToken},
+		}
+		for _, tc := range cases {
+			var out, errOut bytes.Buffer
+			u := &ui.UI{Out: &out, Err: &errOut}
+			rc := runCLI(tc.args, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
+			if rc != 2 {
+				t.Errorf("%s: rc=%d, want 2 (err=%q)", tc.name, rc, errOut.String())
+			}
+			if tc.noLeak != "" && strings.Contains(errOut.String(), tc.noLeak) {
+				t.Errorf("%s: leaked secret %q in stderr: %q", tc.name, tc.noLeak, errOut.String())
+			}
+		}
+		if called {
+			t.Fatalf("ApprovePortShare must not be invoked on invalid CLI arguments")
+		}
+	})
+
+	t.Run("defaults rebind and confirm-port to false and forwards explicit flags", func(t *testing.T) {
+		t.Parallel()
+		var got LockApprovePortShareRequest
+		svc := &fakeLockService{
+			approvePortShareFn: func(_ context.Context, _ string, req LockApprovePortShareRequest) (*LockApprovePortShareResult, error) {
+				got = req
+				return &LockApprovePortShareResult{
+					PenZone: "friends.pens.example.test",
+					Name:    req.Name,
+					SubPen:  req.SubPen,
+					Proto:   "tcp",
+					Ports:   []uint16{25575},
+				}, nil
+			},
+		}
+		var out, errOut bytes.Buffer
+		u := &ui.UI{Out: &out, Err: &errOut}
+		rc := runCLI([]string{"lock", "approve-port-share", "rcon", "--sas", "654321"}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
+		if rc != 0 {
+			t.Fatalf("default flags rc=%d err=%q", rc, errOut.String())
+		}
+		if got.VerifiedPortShareSAS != "654-321" || got.Rebind || got.ConfirmPort {
+			t.Fatalf("unexpected default req: %+v", got)
+		}
+
+		out.Reset()
+		errOut.Reset()
+		rc = runCLI([]string{"lock", "approve-port-share", "rcon", "--sas", "654-321", "--rebind", "--confirm-port"}, cliHandlers{ui: u, out: &out, errOut: &errOut, lock: svc})
+		if rc != 0 {
+			t.Fatalf("explicit flags rc=%d err=%q", rc, errOut.String())
+		}
+		if got.VerifiedPortShareSAS != "654-321" || !got.Rebind || !got.ConfirmPort {
+			t.Fatalf("unexpected explicit req: %+v", got)
 		}
 	})
 }

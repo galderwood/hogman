@@ -5,6 +5,11 @@
 .env.*
 !.env.example
 
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.profraw
+
 __pycache__/
 *.pyc
 mobile/build/

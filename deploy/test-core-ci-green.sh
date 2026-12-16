@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Offline unit & adversarial test suite for deploy/core-ci-green.sh,
-# .github/workflows/security.yml path gates, and release.yml/promote.yml parity.
+# .github/workflows/security.yml path gates, and release.yml/promote.yml guards & parity.
 set -euo pipefail
 
 DEPLOY_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -1228,6 +1228,215 @@ then
 else
   fail "Supply-chain workflow guardrails failed"
 fi
+
+# 19. promote.yml governance sign-off guard invariants & fail-closed validation.
+promote_guard_check() {
+  local mode="$1" label="$2"
+  if python3 -IB - "$REPO_DIR/.github/workflows/promote.yml" "$TMP" "$mode" <<'PY'
+import json, os, re, subprocess, sys
+from pathlib import Path
+
+promote_path = Path(sys.argv[1])
+tmp = Path(sys.argv[2])
+mode = sys.argv[3]
+
+raw = promote_path.read_text(encoding="utf-8")
+try:
+    import yaml  # type: ignore
+    data = yaml.safe_load(raw)
+except ModuleNotFoundError:
+    out = subprocess.check_output(
+        ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))", str(promote_path)],
+        text=True,
+    )
+    data = json.loads(out)
+
+on_block = data.get("on")
+if on_block is None:
+    on_block = data.get(True)
+if on_block is None:
+    on_block = data.get("true")
+assert isinstance(on_block, dict), f"promote.yml missing 'on' mapping: keys={list(data.keys())}"
+
+job = data["jobs"]["promote"]
+steps = job["steps"]
+gov_idx = None
+gov_step = None
+for idx, step in enumerate(steps):
+    if isinstance(step, dict) and step.get("id") == "governance":
+        gov_idx = idx
+        gov_step = step
+        break
+assert gov_step is not None and isinstance(gov_step.get("run"), str), "promote.yml missing governance step"
+
+if mode == "invariants":
+    inputs = on_block.get("workflow_dispatch", {}).get("inputs", {})
+    for field in ("tag", "decision_ref", "staging_signoff_ref"):
+        spec = inputs.get(field)
+        if not isinstance(spec, dict):
+            sys.exit(f"promote.yml missing workflow_dispatch input {field!r}")
+        if spec.get("required") is not True:
+            sys.exit(f"promote.yml input {field!r} must have required: true (got {spec.get('required')!r})")
+        if spec.get("type") != "string":
+            sys.exit(f"promote.yml input {field!r} must have type: string (got {spec.get('type')!r})")
+        if not isinstance(spec.get("description"), str) or not spec["description"].strip():
+            sys.exit(f"promote.yml input {field!r} missing description")
+        if field in ("decision_ref", "staging_signoff_ref") and "default" in spec:
+            sys.exit(f"promote.yml input {field!r} must not define a default value")
+
+    if data.get("permissions") != {"contents": "read"}:
+        sys.exit(f"promote.yml top-level permissions changed unexpectedly: {data.get('permissions')!r}")
+    want_job_perms = {"contents": "write", "attestations": "read", "packages": "write"}
+    if job.get("permissions") != want_job_perms:
+        sys.exit(f"promote.yml job permissions changed unexpectedly: {job.get('permissions')!r}")
+    if job.get("environment") != "release":
+        sys.exit(f"promote.yml environment must remain 'release' (got {job.get('environment')!r})")
+    if job.get("if") != "github.ref == 'refs/heads/main'":
+        sys.exit(f"promote.yml branch guard changed unexpectedly: {job.get('if')!r}")
+
+    if gov_idx != 0:
+        sys.exit(f"promote.yml governance step must be the first step (got index {gov_idx})")
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+        run_s = step.get("run")
+        if isinstance(run_s, str):
+            if re.search(r"\$\{\{\s*inputs\.", run_s):
+                sys.exit(f"promote.yml step #{idx} interpolates inputs.* inline in run script")
+            if ("gh release edit" in run_s or "imagetools create" in run_s) and idx <= gov_idx:
+                sys.exit(f"promote.yml mutation step #{idx} runs before governance validation")
+        if step.get("id") == "verify" and idx <= gov_idx:
+            sys.exit("promote.yml verify step runs before governance validation")
+
+    job_env = job.get("env") or {}
+    gov_env = gov_step.get("env") or {}
+    if job_env.get("TAG_INPUT") != "${{ inputs.tag }}":
+        sys.exit(f"promote.yml job env TAG_INPUT mismatch: {job_env.get('TAG_INPUT')!r}")
+    if gov_env.get("DECISION_REF") != "${{ inputs.decision_ref }}":
+        sys.exit(f"promote.yml governance env DECISION_REF mismatch: {gov_env.get('DECISION_REF')!r}")
+    if gov_env.get("STAGING_SIGNOFF_REF") != "${{ inputs.staging_signoff_ref }}":
+        sys.exit(f"promote.yml governance env STAGING_SIGNOFF_REF mismatch: {gov_env.get('STAGING_SIGNOFF_REF')!r}")
+    sys.exit(0)
+
+gov_script = gov_step["run"]
+
+def run_gov(tag, decision_ref, staging_ref, case_idx):
+    summ = tmp / f"promote-gov-{mode}-{case_idx}.md"
+    summ.write_text("", encoding="utf-8")
+    env = os.environ.copy()
+    for k in ("TAG_INPUT", "DECISION_REF", "STAGING_SIGNOFF_REF"):
+        env.pop(k, None)
+    if tag is not None:
+        env["TAG_INPUT"] = tag
+    if decision_ref is not None:
+        env["DECISION_REF"] = decision_ref
+    if staging_ref is not None:
+        env["STAGING_SIGNOFF_REF"] = staging_ref
+    env["GITHUB_STEP_SUMMARY"] = str(summ)
+    proc = subprocess.run(["bash", "-c", gov_script], env=env, capture_output=True, text=True)
+    return proc, summ.read_text(encoding="utf-8")
+
+VALID_TAG = "v2026.12.13-be5a59a"
+
+if mode == "valid":
+    cases = [
+        (VALID_TAG, "D-90", "#4064"),
+        ("v2026.01.01-0123456", "D-1", "#1"),
+    ]
+    for i, (tag, dref, sref) in enumerate(cases):
+        proc, summary = run_gov(tag, dref, sref, i)
+        if proc.returncode != 0:
+            sys.exit(f"valid case {(tag, dref, sref)} failed (rc={proc.returncode}): {proc.stderr}")
+        for want in (
+            "### Promotion governance",
+            f"| `tag` | `{tag}` |",
+            f"| `decision_ref` | `{dref}` |",
+            f"| `staging_signoff_ref` | `{sref}` |",
+        ):
+            if want not in summary:
+                sys.exit(f"GITHUB_STEP_SUMMARY missing {want!r} for valid case:\n{summary}")
+elif mode == "bad-decision":
+    bad_vals = [
+        None,
+        "",
+        "D-0",
+        "D-01",
+        "D-",
+        "d-90",
+        "I-125",
+        "none",
+        "bypass",
+        "D-90; rm -rf",
+        "D-90\nfoo",
+        "D-90\n",
+        " D-90",
+        "D-90 ",
+    ]
+    for i, val in enumerate(bad_vals):
+        proc, summary = run_gov(VALID_TAG, val, "#4064", i)
+        if proc.returncode == 0:
+            sys.exit(f"invalid decision_ref {val!r} unexpectedly passed")
+        if "invalid decision_ref" not in proc.stderr:
+            sys.exit(f"invalid decision_ref {val!r} missing clear stderr error: {proc.stderr!r}")
+        if summary != "":
+            sys.exit(f"invalid decision_ref {val!r} unexpectedly wrote summary: {summary!r}")
+elif mode == "bad-staging":
+    bad_vals = [
+        None,
+        "",
+        "#0",
+        "#01",
+        "#",
+        "4064",
+        "abc",
+        "none",
+        "bypass",
+        "#4064; rm -rf",
+        "#4064\nfoo",
+        "#4064\n",
+        " #4064",
+        "#4064 ",
+    ]
+    for i, val in enumerate(bad_vals):
+        proc, summary = run_gov(VALID_TAG, "D-90", val, i)
+        if proc.returncode == 0:
+            sys.exit(f"invalid staging_signoff_ref {val!r} unexpectedly passed")
+        if "invalid staging_signoff_ref" not in proc.stderr:
+            sys.exit(f"invalid staging_signoff_ref {val!r} missing clear stderr error: {proc.stderr!r}")
+        if summary != "":
+            sys.exit(f"invalid staging_signoff_ref {val!r} unexpectedly wrote summary: {summary!r}")
+elif mode == "bad-tag":
+    bad_vals = [
+        None,
+        "",
+        "newest",
+        "v2026.12.13-be5a59a; rm -rf",
+        "v2026.12.13-be5a59a\n## spoof",
+        "v2026.12.13-GGGGGGG",
+    ]
+    for i, val in enumerate(bad_vals):
+        proc, summary = run_gov(val, "D-90", "#4064", i)
+        if proc.returncode == 0:
+            sys.exit(f"invalid tag {val!r} unexpectedly passed")
+        if "invalid core prerelease tag" not in proc.stderr:
+            sys.exit(f"invalid tag {val!r} missing clear stderr error: {proc.stderr!r}")
+        if summary != "":
+            sys.exit(f"invalid tag {val!r} unexpectedly wrote summary: {summary!r}")
+else:
+    sys.exit(f"unknown mode: {mode}")
+PY
+  then
+    pass "$label"
+  else
+    fail "$label"
+  fi
+}
+
+promote_guard_check "invariants" "promote.yml governance inputs (required string), permissions, ordering & env hygiene"
+promote_guard_check "valid" "promote.yml governance step accepts valid refs (D-90/#4064, D-1/#1) & writes summary"
+promote_guard_check "bad-decision" "promote.yml governance step fails closed on invalid/missing decision_ref (14 cases)"
+promote_guard_check "bad-staging" "promote.yml governance step fails closed on invalid/missing staging_signoff_ref (14 cases)"
+promote_guard_check "bad-tag" "promote.yml governance step fails closed on invalid/missing tag (6 cases)"
 
 echo ""
 echo "Summary: ${PASS_COUNT} passed, ${FAIL_COUNT} failed"

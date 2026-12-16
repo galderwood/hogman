@@ -4,7 +4,7 @@
 Default (store build):
   Builds unpacked directories and reproducible .zip bundles for Chrome (MV3) and
   Firefox (MV3) under browser-ext/dist/ along with SHA256SUMS, strictly scoped
-  to pens.hogman.network.
+  to p.hogpen.network.
 
 Staging / custom-domain test build (--zone-suffix <suffix>):
   Builds unpacked-only, never-published extensions under
@@ -26,7 +26,7 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parent
 SRC = ROOT / "src"
 DIST = ROOT / "dist"
-DEFAULT_ZONE_SUFFIX = "pens.hogman.network"
+DEFAULT_ZONE_SUFFIX = "p.hogpen.network"
 FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 IGNORED_NAMES = frozenset({"Thumbs.db", "__pycache__"})
 IGNORED_SUFFIXES = (".swp", ".swo", ".tmp", ".pyc", "~")

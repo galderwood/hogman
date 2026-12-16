@@ -531,6 +531,38 @@ mod tests {
             set_cookie_guard: SetCookieGuardMode::Strip,
         };
         assert!(imds_target.validate("pens.example", &policy).is_err());
+
+        // Production multi-label pen apex `p.hogpen.network` validates root & sub-pen shares
+        // and rejects multi-label prefixes before `.p.hogpen.network`.
+        let prod_root = ShareConfig {
+            fqdn: "share--pen.p.hogpen.network".to_owned(),
+            scope: ShareScope::RootPen,
+            target: root_ok.target.clone(),
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        };
+        assert!(prod_root.validate(crate::DEFAULT_PEN_APEX, &policy).is_ok());
+
+        let prod_sub = ShareConfig {
+            fqdn: "share--subpen--pen.p.hogpen.network".to_owned(),
+            scope: ShareScope::SubPen {
+                subpen_id: SubPenId([9u8; 16]),
+                subpen_slug: "subpen".to_owned(),
+            },
+            target: root_ok.target.clone(),
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        };
+        assert!(prod_sub.validate(crate::DEFAULT_PEN_APEX, &policy).is_ok());
+
+        let prod_multilabel = ShareConfig {
+            fqdn: "a.share--pen.p.hogpen.network".to_owned(),
+            scope: ShareScope::RootPen,
+            target: root_ok.target,
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        };
+        assert!(prod_multilabel.validate(crate::DEFAULT_PEN_APEX, &policy).is_err());
     }
 
     #[test]

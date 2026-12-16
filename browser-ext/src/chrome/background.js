@@ -203,7 +203,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
 
     // Always fail closed in every controllable state (including no host, zero pens,
     // paused, or all pens disabled in this profile): buildPACScript({}) routes
-    // pens.hogman.network and *.pens.hogman.network to 127.0.0.1:1 while keeping
+    // p.hogpen.network and *.p.hogpen.network to 127.0.0.1:1 while keeping
     // ordinary browsing DIRECT.
     const isV2 = Boolean(snap && snap.v2);
     const pacData = buildPACScript(routes, adminRoute, {
@@ -365,7 +365,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
   }
 
   function handleProxyError() {
-    // Wakes a sleeping worker when an unmapped *.pens.hogman.network hits fail-closed,
+    // Wakes a sleeping worker when an unmapped *.p.hogpen.network hits fail-closed,
     // throttled so repeated subresource errors do not hammer the native host.
     const now = nowFn();
     if (now - lastProxyErrorRefreshAt < proxyErrorCooldownMs) return;

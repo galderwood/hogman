@@ -12,8 +12,8 @@ use hogman_dag::invite::{
 };
 use hogman_dag::log::{GenesisOp, LogOp, UnsignedLogEntry};
 use hogman_dag::names::{
-    ShareLabel, compute_dns_scope_commit, is_reserved_share_slug, validate_pen_slug,
-    validate_share_slug, validate_subpen_slug,
+    DEFAULT_PEN_APEX, ShareLabel, compute_dns_scope_commit, is_reserved_share_slug,
+    validate_pen_apex, validate_pen_slug, validate_share_slug, validate_subpen_slug,
 };
 use hogman_dag::recovery::{
     GeneratedRecoveryBundle, RecoveryPhrase, decrypt_recovery_dk, encrypt_recovery_dk,
@@ -317,4 +317,44 @@ fn url_grammar_validation_and_dns_scope_commit_test_vector() {
     assert_ne!(commit, other_pen_commit);
     assert_ne!(commit, other_subpen_commit);
     assert_ne!(commit, other_salt_commit);
+}
+
+#[test]
+fn production_default_pen_apex_p_hogpen_network_validates_strictly() {
+    assert_eq!(DEFAULT_PEN_APEX, "p.hogpen.network");
+    validate_pen_apex(DEFAULT_PEN_APEX).expect("multi-label p.hogpen.network valid");
+
+    let root = ShareLabel::parse_fqdn("share--pen.p.hogpen.network", DEFAULT_PEN_APEX)
+        .expect("root share on p.hogpen.network");
+    assert_eq!(root.share(), "share");
+    assert_eq!(root.subpen(), None);
+    assert_eq!(root.pen(), "pen");
+    assert_eq!(
+        root.to_fqdn(DEFAULT_PEN_APEX).unwrap(),
+        "share--pen.p.hogpen.network"
+    );
+
+    let sub = ShareLabel::parse_fqdn("share--subpen--pen.p.hogpen.network", DEFAULT_PEN_APEX)
+        .expect("subpen share on p.hogpen.network");
+    assert_eq!(sub.share(), "share");
+    assert_eq!(sub.subpen(), Some("subpen"));
+    assert_eq!(sub.pen(), "pen");
+    assert_eq!(
+        sub.to_fqdn(DEFAULT_PEN_APEX).unwrap(),
+        "share--subpen--pen.p.hogpen.network"
+    );
+
+    // Reject multi-label prefixes before `.p.hogpen.network`, parent domain, and bare apex.
+    for bad in [
+        "a.share--pen.p.hogpen.network",
+        "share--pen.sub.p.hogpen.network",
+        "share--pen.hogpen.network",
+        "share--pen.otherp.hogpen.network",
+        "p.hogpen.network",
+    ] {
+        assert!(
+            ShareLabel::parse_fqdn(bad, DEFAULT_PEN_APEX).is_err(),
+            "expected invalid FQDN rejection for {bad:?}"
+        );
+    }
 }

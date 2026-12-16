@@ -187,8 +187,8 @@ pub use crate::log::{
     UnsignedLogEntry, WrapBlobKey,
 };
 pub use crate::names::{
-    ShareLabel, compute_dns_scope_commit, is_reserved_share_slug, validate_pen_apex,
-    validate_pen_slug, validate_share_slug, validate_subpen_slug,
+    DEFAULT_PEN_APEX, ShareLabel, compute_dns_scope_commit, is_reserved_share_slug,
+    validate_pen_apex, validate_pen_slug, validate_share_slug, validate_subpen_slug,
 };
 pub use crate::recovery::{
     EncryptedRecoveryDk, GeneratedRecoveryBundle, RecoveredAuthority, RecoveryDerivedSecrets,

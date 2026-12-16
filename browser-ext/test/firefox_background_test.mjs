@@ -104,7 +104,7 @@ test("Firefox sendNativeMessage timeout fails closed, clears inFlightRefresh, an
     now: () => now,
   });
 
-  const proxyResult = await ctrl.handleProxyRequest({ url: "https://home.alpha.pens.hogman.network/" });
+  const proxyResult = await ctrl.handleProxyRequest({ url: "https://home.alpha.p.hogpen.network/" });
   assert.deepEqual(proxyResult, FAIL_CLOSED_FIREFOX);
   assert.equal(ctrl.state.connected, false);
   assert.match(ctrl.state.nativeError, /timed out/i);
@@ -112,7 +112,7 @@ test("Firefox sendNativeMessage timeout fails closed, clears inFlightRefresh, an
 
   // Within backoff window, subsequent request fails closed without spawning another native host.
   now += 1000;
-  const second = await ctrl.handleProxyRequest({ url: "https://home.alpha.pens.hogman.network/" });
+  const second = await ctrl.handleProxyRequest({ url: "https://home.alpha.p.hogpen.network/" });
   assert.deepEqual(second, FAIL_CLOSED_FIREFOX);
   assert.equal(fake.getNativeCalls(), 1, "must honor nativeErrorBackoffMs after timeout");
 });
@@ -121,13 +121,13 @@ test("Firefox cold-start get_state hydrates snapshot before replying and omits d
   const { createFirefoxBackgroundController } = await loadFirefoxBackgroundModule(t);
   const fake = makeFakeBrowser({
     initialStorage: {
-      [STORAGE_KEYS.enabledZones]: { "alpha.pens.hogman.network": true },
+      [STORAGE_KEYS.enabledZones]: { "alpha.p.hogpen.network": true },
     },
     sendNativeMessage: async () => ({
       ok: true,
       os_proxy_conflict: true,
       os_proxy_kind: "IgnoredOnFirefox",
-      pens: [{ zone: "alpha.pens.hogman.network", port: 18010, up: true, hosted: true }],
+      pens: [{ zone: "alpha.p.hogpen.network", port: 18010, up: true, hosted: true }],
     }),
   });
   const ctrl = createFirefoxBackgroundController(fake.browserApi, { nativeTimeoutMs: 200 });
@@ -139,7 +139,7 @@ test("Firefox cold-start get_state hydrates snapshot before replying and omits d
   assert.equal(resp.state.osProxyConflict, false, "Firefox must not track unused Chrome OS proxy conflict fields");
   assert.equal(resp.state.osProxyKind, "");
 
-  const proxy = await ctrl.handleProxyRequest({ url: "https://home.alpha.pens.hogman.network/" });
+  const proxy = await ctrl.handleProxyRequest({ url: "https://home.alpha.p.hogpen.network/" });
   assert.deepEqual(proxy, { type: "http", host: "127.0.0.1", port: 18010 });
 });
 
@@ -148,17 +148,17 @@ test("Firefox handleProxyRequest fails closed when paused or when storage throws
   const fake = makeFakeBrowser({
     initialStorage: {
       [STORAGE_KEYS.paused]: true,
-      [STORAGE_KEYS.enabledZones]: { "alpha.pens.hogman.network": true },
+      [STORAGE_KEYS.enabledZones]: { "alpha.p.hogpen.network": true },
     },
     sendNativeMessage: async () => ({
       ok: true,
-      pens: [{ zone: "alpha.pens.hogman.network", port: 18010, up: true, hosted: true }],
+      pens: [{ zone: "alpha.p.hogpen.network", port: 18010, up: true, hosted: true }],
     }),
   });
   const ctrl = createFirefoxBackgroundController(fake.browserApi);
 
   // Paused must fail closed without touching native host.
-  const pausedRes = await ctrl.handleProxyRequest({ url: "https://home.alpha.pens.hogman.network/" });
+  const pausedRes = await ctrl.handleProxyRequest({ url: "https://home.alpha.p.hogpen.network/" });
   assert.deepEqual(pausedRes, FAIL_CLOSED_FIREFOX);
   assert.equal(fake.getNativeCalls(), 0);
 
@@ -166,19 +166,19 @@ test("Firefox handleProxyRequest fails closed when paused or when storage throws
   fake.browserApi.storage.local.get = async () => {
     throw new Error("storage unavailable");
   };
-  const errRes = await ctrl.handleProxyRequest({ url: "https://home.alpha.pens.hogman.network/" });
+  const errRes = await ctrl.handleProxyRequest({ url: "https://home.alpha.p.hogpen.network/" });
   assert.deepEqual(errRes, FAIL_CLOSED_FIREFOX);
 });
 
 test("Firefox unknown pen refresh honors cooldown and routes newly added pen", async (t) => {
   const { createFirefoxBackgroundController } = await loadFirefoxBackgroundModule(t);
   let now = 20000;
-  let pens = [{ zone: "alpha.pens.hogman.network", port: 18010, up: true, hosted: true }];
+  let pens = [{ zone: "alpha.p.hogpen.network", port: 18010, up: true, hosted: true }];
   const fake = makeFakeBrowser({
     initialStorage: {
       [STORAGE_KEYS.enabledZones]: {
-        "alpha.pens.hogman.network": true,
-        "beta.pens.hogman.network": true,
+        "alpha.p.hogpen.network": true,
+        "beta.p.hogpen.network": true,
       },
     },
     sendNativeMessage: async () => ({ ok: true, pens }),
@@ -195,28 +195,28 @@ test("Firefox unknown pen refresh honors cooldown and routes newly added pen", a
   // Add beta pen; first request for unknown beta forces refresh and succeeds.
   pens = [
     ...pens,
-    { zone: "beta.pens.hogman.network", port: 18011, up: true, hosted: true },
+    { zone: "beta.p.hogpen.network", port: 18011, up: true, hosted: true },
   ];
-  const betaProxy = await ctrl.handleProxyRequest({ url: "https://home.beta.pens.hogman.network/" });
+  const betaProxy = await ctrl.handleProxyRequest({ url: "https://home.beta.p.hogpen.network/" });
   assert.deepEqual(betaProxy, { type: "http", host: "127.0.0.1", port: 18011 });
   assert.equal(fake.getNativeCalls(), 2);
 
   // Another unknown pen within 15s cooldown must fail closed without re-spawning native host.
   now += 2000;
-  const gammaProxy = await ctrl.handleProxyRequest({ url: "https://home.gamma.pens.hogman.network/" });
+  const gammaProxy = await ctrl.handleProxyRequest({ url: "https://home.gamma.p.hogpen.network/" });
   assert.deepEqual(gammaProxy, FAIL_CLOSED_FIREFOX);
   assert.equal(fake.getNativeCalls(), 2);
 });
 
 test("Firefox background gates verified admin_host behind per-profile enablement and fails closed otherwise", async (t) => {
   const { createFirefoxBackgroundController } = await loadFirefoxBackgroundModule(t);
-  const adminHost = "admin-k7m3x5p2q4w6.pens.hogman.network";
+  const adminHost = "admin-k7m3x5p2q4w6.p.hogpen.network";
   const fake = makeFakeBrowser({
     sendNativeMessage: async () => ({
       ok: true,
       admin_host: adminHost,
       admin_port: 18555,
-      pens: [{ zone: "alpha.pens.hogman.network", port: 18555, up: true, hosted: true }],
+      pens: [{ zone: "alpha.p.hogpen.network", port: 18555, up: true, hosted: true }],
     }),
   });
   const ctrl = createFirefoxBackgroundController(fake.browserApi, { nativeTimeoutMs: 200 });
@@ -237,18 +237,18 @@ test("Firefox background gates verified admin_host behind per-profile enablement
   assert.equal(ctrl.state.dashboardAllowed, true);
   const optInAdmin = await ctrl.handleProxyRequest({ url: `https://${adminHost}/` });
   assert.deepEqual(optInAdmin, { type: "http", host: "127.0.0.1", port: 18555 });
-  const penStillBlocked = await ctrl.handleProxyRequest({ url: "https://home.alpha.pens.hogman.network/" });
+  const penStillBlocked = await ctrl.handleProxyRequest({ url: "https://home.alpha.p.hogpen.network/" });
   assert.deepEqual(penStillBlocked, FAIL_CLOSED_FIREFOX);
 
   // Enabling a pen in this profile also enables adminHost even when allowDashboard is false.
   fake.storage[STORAGE_KEYS.allowDashboard] = false;
-  fake.storage[STORAGE_KEYS.enabledZones] = { "alpha.pens.hogman.network": true };
+  fake.storage[STORAGE_KEYS.enabledZones] = { "alpha.p.hogpen.network": true };
   await ctrl.rebuildRoutesFromCache();
   assert.equal(ctrl.state.dashboardAllowed, true);
   const adminProxy = await ctrl.handleProxyRequest({ url: `https://${adminHost}/` });
   assert.deepEqual(adminProxy, { type: "http", host: "127.0.0.1", port: 18555 });
 
-  const otherAdminProxy = await ctrl.handleProxyRequest({ url: "https://admin-a2b3c4d5e6f7.pens.hogman.network/" });
+  const otherAdminProxy = await ctrl.handleProxyRequest({ url: "https://admin-a2b3c4d5e6f7.p.hogpen.network/" });
   assert.deepEqual(otherAdminProxy, FAIL_CLOSED_FIREFOX);
 
   // Pause must fail closed for admin host too.
@@ -262,22 +262,22 @@ test("Firefox background enforces v2Only fail-closed multi-label routing and sup
   const { createFirefoxBackgroundController } = await loadFirefoxBackgroundModule(t);
   const fake = makeFakeBrowser({
     initialStorage: {
-      [STORAGE_KEYS.enabledZones]: { "42farm.pens.hogman.network": true },
+      [STORAGE_KEYS.enabledZones]: { "42farm.p.hogpen.network": true },
     },
     sendNativeMessage: async () => ({
       ok: true,
       version: "2",
-      pens: [{ pen: "42farm", apex: "pens.hogman.network", port: 54321, up: true }],
+      pens: [{ pen: "42farm", apex: "p.hogpen.network", port: 54321, up: true }],
     }),
   });
   const ctrl = createFirefoxBackgroundController(fake.browserApi, { nativeTimeoutMs: 200 });
 
-  const okProxy = await ctrl.handleProxyRequest({ url: "https://app--42farm.pens.hogman.network/" });
+  const okProxy = await ctrl.handleProxyRequest({ url: "https://app--42farm.p.hogpen.network/" });
   assert.deepEqual(okProxy, { type: "http", host: "127.0.0.1", port: 54321 });
 
   // V1 multi-label subdomain and multi-label V2 prefix MUST fail closed in V2 snapshots.
-  const v1MultiLabel = await ctrl.handleProxyRequest({ url: "https://home.42farm.pens.hogman.network/" });
+  const v1MultiLabel = await ctrl.handleProxyRequest({ url: "https://home.42farm.p.hogpen.network/" });
   assert.deepEqual(v1MultiLabel, FAIL_CLOSED_FIREFOX);
-  const badMultiLabel = await ctrl.handleProxyRequest({ url: "https://a.b--42farm.pens.hogman.network/" });
+  const badMultiLabel = await ctrl.handleProxyRequest({ url: "https://a.b--42farm.p.hogpen.network/" });
   assert.deepEqual(badMultiLabel, FAIL_CLOSED_FIREFOX);
 });

@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 use crate::crypto::{DnsScopeCommit, GroupId, ScopeSalt};
 use crate::{DNS_SCOPE_DOMAIN, DagError, Result};
 
+/// Production Hogman V2 dedicated pen apex domain (`NS p.hogpen.network -> ns1.hogman.network`).
+pub const DEFAULT_PEN_APEX: &str = "p.hogpen.network";
+
 /// Minimum length of a share slug (guarantees positions 3–4 are never `--`).
 pub const MIN_SHARE_LEN: usize = 3;
 /// Maximum length of a share slug.
@@ -106,7 +109,7 @@ pub fn is_rfc1123_lower_label(label: &str) -> bool {
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Validates a canonical lowercase multi-label pen apex domain (e.g. `pens.example`).
+/// Validates a canonical lowercase multi-label pen apex domain (e.g. `p.hogpen.network`).
 pub fn validate_pen_apex(pen_apex: &str) -> Result<()> {
     if pen_apex.is_empty()
         || pen_apex.len() > MAX_FQDN_LEN

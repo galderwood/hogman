@@ -764,4 +764,40 @@ mod tests {
             Err(ProxyRejectReason::BadRequest(_))
         ));
     }
+
+    #[test]
+    fn scope_policy_accepts_production_p_hogpen_network_and_rejects_multilabel_prefix() {
+        let root = ScopeProxyPolicy::new("pen", None, crate::DEFAULT_PEN_APEX).expect("root");
+        let sub = ScopeProxyPolicy::new("pen", Some("subpen".to_owned()), crate::DEFAULT_PEN_APEX)
+            .expect("sub");
+
+        let (host, label) =
+            validate_connect_authority("share--pen.p.hogpen.network:443", &root).expect("root ok");
+        assert_eq!(host, "share--pen.p.hogpen.network");
+        assert_eq!(label.share(), "share");
+        assert_eq!(label.subpen(), None);
+        assert_eq!(label.pen(), "pen");
+
+        let (sub_host, sub_label) =
+            validate_connect_authority("share--subpen--pen.p.hogpen.network:443", &sub)
+                .expect("sub ok");
+        assert_eq!(sub_host, "share--subpen--pen.p.hogpen.network");
+        assert_eq!(sub_label.subpen(), Some("subpen"));
+
+        // Any dot before `.p.hogpen.network` or parent domain mismatch must fail closed.
+        for bad in [
+            "a.share--pen.p.hogpen.network:443",
+            "share--pen.sub.p.hogpen.network:443",
+            "share--pen.hogpen.network:443",
+            "p.hogpen.network:443",
+        ] {
+            assert!(
+                matches!(
+                    validate_connect_authority(bad, &root),
+                    Err(ProxyRejectReason::InvalidShareFqdn(_))
+                ),
+                "expected invalid FQDN rejection for {bad}"
+            );
+        }
+    }
 }

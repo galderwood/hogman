@@ -52,6 +52,9 @@ use crate::sidecar::{CaBundleReport, load_ca_bundle};
 /// Crate semantic version.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Production Hogman V2 dedicated pen apex domain (`p.hogpen.network`).
+pub use hogman_dag::DEFAULT_PEN_APEX;
+
 /// Top-level error type for `hogman-hostd`.
 #[derive(Debug, Error)]
 pub enum HostdError {

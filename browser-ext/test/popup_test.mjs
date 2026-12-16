@@ -131,14 +131,14 @@ test("toggling a valid pen keeps squatted pen checkboxes disabled after re-rende
             missingHostPermission: false,
             entries: [
               {
-                zone: "good.pens.hogman.network",
+                zone: "good.p.hogpen.network",
                 port: 18000,
-                allowedByProfile: Boolean(enabled["good.pens.hogman.network"]),
+                allowedByProfile: Boolean(enabled["good.p.hogpen.network"]),
                 squatted: false,
-                routeStatus: enabled["good.pens.hogman.network"] ? "active" : "disabled",
+                routeStatus: enabled["good.p.hogpen.network"] ? "active" : "disabled",
               },
               {
-                zone: "squat.pens.hogman.network",
+                zone: "squat.p.hogpen.network",
                 port: 0,
                 allowedByProfile: false,
                 squatted: true,
@@ -177,7 +177,7 @@ test("toggling a valid pen keeps squatted pen checkboxes disabled after re-rende
   await boxes[0].onchange();
 
   boxes = doc.querySelectorAll("#pen-list input[type=checkbox]");
-  assert.equal(storage[STORAGE_KEYS.enabledZones]["good.pens.hogman.network"], true);
+  assert.equal(storage[STORAGE_KEYS.enabledZones]["good.p.hogpen.network"], true);
   assert.equal(boxes[0].checked, true);
   assert.equal(boxes[0].disabled, false);
   assert.equal(boxes[1].disabled, true, "squatted checkbox must stay disabled after toggle re-render");
@@ -214,28 +214,28 @@ test("only active, unpaused, valid pens render clickable home links", async () =
   let paused = false;
   const entries = [
     {
-      zone: "good.pens.hogman.network",
+      zone: "good.p.hogpen.network",
       port: 18000,
       allowedByProfile: true,
       squatted: false,
       routeStatus: "active",
     },
     {
-      zone: "off.pens.hogman.network",
+      zone: "off.p.hogpen.network",
       port: 18001,
       allowedByProfile: false,
       squatted: false,
       routeStatus: "disabled",
     },
     {
-      zone: "down.pens.hogman.network",
+      zone: "down.p.hogpen.network",
       port: 0,
       allowedByProfile: true,
       squatted: false,
       routeStatus: "offline",
     },
     {
-      zone: "squat.pens.hogman.network",
+      zone: "squat.p.hogpen.network",
       port: 0,
       allowedByProfile: true,
       squatted: true,
@@ -275,10 +275,10 @@ test("only active, unpaused, valid pens render clickable home links", async () =
 
   const links = collectMatching(byId["pen-list"], (e) => e.tag === "a");
   assert.equal(links.length, 1, "only active valid pen should render a link");
-  assert.equal(links[0].href, "https://home.good.pens.hogman.network");
+  assert.equal(links[0].href, "https://home.good.p.hogpen.network");
   assert.equal(links[0].target, "_blank");
   assert.equal(links[0].rel, "noopener noreferrer");
-  assert.equal(links[0].textContent, "good.pens.hogman.network");
+  assert.equal(links[0].textContent, "good.p.hogpen.network");
 
   // When paused, no pen should render a clickable link.
   paused = true;
@@ -304,7 +304,7 @@ test("deleted pens render red deleted pill, leave hint, disabled checkbox, and n
             missingHostPermission: false,
             entries: [
               {
-                zone: "gone.pens.hogman.network",
+                zone: "gone.p.hogpen.network",
                 port: 0,
                 allowedByProfile: true,
                 squatted: false,
@@ -332,7 +332,7 @@ test("deleted pens render red deleted pill, leave hint, disabled checkbox, and n
 
   const spans = collectMatching(byId["pen-list"], (e) => e.tag === "span");
   assert.ok(
-    spans.some((s) => s.textContent === "run ~/hogman leave gone.pens.hogman.network"),
+    spans.some((s) => s.textContent === "run ~/hogman leave gone.p.hogpen.network"),
     "expected leave hint for deleted pen",
   );
 
@@ -465,7 +465,7 @@ test("setControlsDisabled cleans up prevDisabled on pre-disabled controls and li
       missingHostPermission: false,
       entries: [
         {
-          zone: "pushed.pens.hogman.network",
+          zone: "pushed.p.hogpen.network",
           port: 18055,
           allowedByProfile: true,
           squatted: false,
@@ -476,7 +476,7 @@ test("setControlsDisabled cleans up prevDisabled on pre-disabled controls and li
   });
   const links = collectMatching(byId["pen-list"], (e) => e.tag === "a");
   assert.equal(links.length, 1);
-  assert.equal(links[0].textContent, "pushed.pens.hogman.network");
+  assert.equal(links[0].textContent, "pushed.p.hogpen.network");
 });
 
 test("Open Dashboard button requires per-profile enablement (enabled pen or explicit opt-in) and disables safely otherwise", async () => {
@@ -493,7 +493,7 @@ test("Open Dashboard button requires per-profile enablement (enabled pen or expl
     missingHostPermission: false,
     allowDashboard: false,
     dashboardAllowed: false,
-    adminHost: "admin-k7m3x5p2q4w6.pens.hogman.network",
+    adminHost: "admin-k7m3x5p2q4w6.p.hogpen.network",
     adminPort: 18500,
     entries: [],
   };
@@ -543,7 +543,7 @@ test("Open Dashboard button requires per-profile enablement (enabled pen or expl
   allowToggle.checked = true;
   await allowToggle.onchange();
   assert.equal(storage[STORAGE_KEYS.allowDashboard], true);
-  assert.equal(dash.href, "https://admin-k7m3x5p2q4w6.pens.hogman.network/");
+  assert.equal(dash.href, "https://admin-k7m3x5p2q4w6.p.hogpen.network/");
   assert.equal(dash.target, "_blank");
   assert.equal(dash.rel, "noopener noreferrer");
   assert.equal(dash.className, "dashboard-btn");
@@ -556,7 +556,7 @@ test("Open Dashboard button requires per-profile enablement (enabled pen or expl
     ...stateObj,
     entries: [
       {
-        zone: "alpha.pens.hogman.network",
+        zone: "alpha.p.hogpen.network",
         port: 18500,
         allowedByProfile: true,
         squatted: false,
@@ -567,7 +567,7 @@ test("Open Dashboard button requires per-profile enablement (enabled pen or expl
   };
   await ctrl.load();
   assert.equal(optInRow.hidden, true);
-  assert.equal(dash.href, "https://admin-k7m3x5p2q4w6.pens.hogman.network/");
+  assert.equal(dash.href, "https://admin-k7m3x5p2q4w6.p.hogpen.network/");
   assert.equal(dash.attrs["aria-disabled"], "false");
 
   // Paused -> disabled with tooltip, href removed.
@@ -595,7 +595,7 @@ test("Open Dashboard button requires per-profile enablement (enabled pen or expl
   // Proxy conflict -> disabled.
   stateObj = {
     ...stateObj,
-    adminHost: "admin-k7m3x5p2q4w6.pens.hogman.network",
+    adminHost: "admin-k7m3x5p2q4w6.p.hogpen.network",
     adminPort: 18500,
     conflict: "os_proxy",
   };
@@ -624,8 +624,8 @@ test("popup renders pre-PSL >1-pen warning banner when >= 2 pens are enabled in 
 
   let pslListed = false;
   let entries = [
-    { zone: "alpha.pens.hogman.network", port: 54321, allowedByProfile: true, routeStatus: "active" },
-    { zone: "beta.pens.hogman.network", port: 54322, allowedByProfile: false, routeStatus: "disabled" },
+    { zone: "alpha.p.hogpen.network", port: 54321, allowedByProfile: true, routeStatus: "active" },
+    { zone: "beta.p.hogpen.network", port: 54322, allowedByProfile: false, routeStatus: "disabled" },
   ];
   const api = {
     runtime: {
@@ -667,7 +667,7 @@ test("quarantined pens do not enable dashboard or clickable links, and V2 pens o
   const { doc, byId } = makeFakePopupDOM();
   let entries = [
     {
-      zone: "quar.pens.hogman.network",
+      zone: "quar.p.hogpen.network",
       pen: "quar",
       v2: true,
       port: 0,
@@ -693,7 +693,7 @@ test("quarantined pens do not enable dashboard or clickable links, and V2 pens o
             missingHostPermission: false,
             allowDashboard: false,
             dashboardAllowed: false,
-            adminHost: "admin-k7m3x5p2q4w6.pens.hogman.network",
+            adminHost: "admin-k7m3x5p2q4w6.p.hogpen.network",
             adminPort: 18500,
             entries,
           },
@@ -727,7 +727,7 @@ test("quarantined pens do not enable dashboard or clickable links, and V2 pens o
   // Active V2 pen (including digit-leading `42farm`) must NOT generate a V1 `https://home.<zone>` link.
   entries = [
     {
-      zone: "42farm.pens.hogman.network",
+      zone: "42farm.p.hogpen.network",
       pen: "42farm",
       v2: true,
       port: 54321,
@@ -738,7 +738,7 @@ test("quarantined pens do not enable dashboard or clickable links, and V2 pens o
       routeStatus: "active",
     },
     {
-      zone: "myfarm.pens.hogman.network",
+      zone: "myfarm.p.hogpen.network",
       pen: "myfarm",
       v2: true,
       port: 54322,

@@ -20,6 +20,9 @@ pub mod runtime;
 /// Crate semantic version.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Production Hogman V2 dedicated pen apex domain (`p.hogpen.network`).
+pub use hogman_dag::DEFAULT_PEN_APEX;
+
 /// Null-terminated static version string exposed across the C ABI.
 pub(crate) const CRATE_VERSION_CSTR: &CStr =
     match CStr::from_bytes_with_nul(concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes()) {

@@ -20,7 +20,9 @@ pub use crate::client::{
     AcmeConfig, CertManager, DEFAULT_GTS_DIRECTORY_URL, IssuedCertificate, RenewalDecision,
     build_certified_key, should_failover_to_fallback,
 };
-pub use crate::fqdn::{FqdnError, ShareFqdn, validate_pen_apex, validate_single_san};
+pub use crate::fqdn::{
+    DEFAULT_PEN_APEX, FqdnError, ShareFqdn, validate_pen_apex, validate_single_san,
+};
 pub use crate::ns1::{
     CheckTxtRequest, Dns01Client, EabRequest, EabResponse, Ed25519HostSigner, GtsEabCredentials,
     HostKeySigner, HostPoP, IssuedCertRequest, NS1_POP_DOMAIN, NS1_POP_MAX_SKEW_SECS, Ns1Action,

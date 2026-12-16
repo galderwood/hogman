@@ -41,8 +41,8 @@ use crate::state::{
     PenLifecycleStatus, assert_owner_transport_key_separation,
 };
 
-/// Default pen apex placeholder used when `--apex` is omitted in local/dev flows.
-pub const DEFAULT_PEN_APEX: &str = "pens.hogman.network";
+/// Production Hogman V2 dedicated pen apex domain (`p.hogpen.network`).
+pub use hogman_dag::DEFAULT_PEN_APEX;
 
 /// Default registry URL placeholder used when `--registry` is omitted.
 pub const DEFAULT_REGISTRY_URL: &str = "https://registry.hogman.network";
@@ -79,7 +79,7 @@ pub enum Commands {
         #[arg(long)]
         name: String,
 
-        /// Dedicated pen apex domain (e.g. `pens.example`).
+        /// Dedicated pen apex domain (default: `p.hogpen.network`).
         #[arg(long, default_value = DEFAULT_PEN_APEX)]
         apex: String,
 
@@ -1040,6 +1040,38 @@ mod tests {
                 Cli::try_parse_from(argv.clone()).is_ok(),
                 "failed parsing {argv:?}"
             );
+        }
+    }
+
+    #[test]
+    fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
+        assert_eq!(DEFAULT_PEN_APEX, "p.hogpen.network");
+
+        let init = Cli::try_parse_from(["hogman", "init", "--pen", "myfarm", "--name", "My Farm"])
+            .expect("parse init");
+        match init.command {
+            Commands::Init { apex, .. } => assert_eq!(apex, "p.hogpen.network"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let share_url =
+            Cli::try_parse_from(["hogman", "share", "url", "--pen", "myfarm", "--share", "photos"])
+                .expect("parse share url");
+        match share_url.command {
+            Commands::Share {
+                action: ShareCommand::Url { apex, .. },
+            } => assert_eq!(apex, "p.hogpen.network"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let share_pac =
+            Cli::try_parse_from(["hogman", "share", "pac", "--pen", "myfarm", "--port", "54321"])
+                .expect("parse share pac");
+        match share_pac.command {
+            Commands::Share {
+                action: ShareCommand::Pac { apex, .. },
+            } => assert_eq!(apex, "p.hogpen.network"),
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 

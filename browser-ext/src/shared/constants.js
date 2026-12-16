@@ -3,7 +3,8 @@
 
 export const NATIVE_HOST = "network.hogman.browser";
 
-export const ZONE_SUFFIX = "pens.hogman.network";
+export const ZONE_SUFFIX = "p.hogpen.network";
+export const V2_DEFAULT_PEN_APEX = ZONE_SUFFIX;
 
 function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

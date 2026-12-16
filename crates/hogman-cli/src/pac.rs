@@ -201,4 +201,60 @@ mod tests {
         assert!(PacPenEntry::new("bar", "singlelabel", 54321).is_err());
         assert!(PacPenEntry::new("bar", "pens.example", 0).is_err());
     }
+
+    #[test]
+    fn production_multi_label_p_hogpen_network_pac_routes_strictly_single_label() {
+        let entries = vec![
+            PacPenEntry::new("pen", hogman_dag::DEFAULT_PEN_APEX, 54321).expect("prod entry"),
+        ];
+        let pac = generate_static_pac(&entries, true).expect("generate prod pac");
+        assert!(pac.contains("--pen.p.hogpen.network"));
+        assert!(pac.contains("\".p.hogpen.network\""));
+
+        // Single-label root and sub-pen shares route to the pen loopback port.
+        assert_eq!(
+            evaluate_pac_route(&entries, "share--pen.p.hogpen.network", true),
+            "PROXY 127.0.0.1:54321"
+        );
+        assert_eq!(
+            evaluate_pac_route(&entries, "share--subpen--pen.p.hogpen.network", true),
+            "PROXY 127.0.0.1:54321"
+        );
+        assert_eq!(
+            evaluate_pac_route(&entries, "SHARE--SUBPEN--PEN.P.HOGPEN.NETWORK.", true),
+            "PROXY 127.0.0.1:54321"
+        );
+
+        // Multi-label prefixes before `.p.hogpen.network`, partial pen suffix, and bare apex fail closed.
+        assert_eq!(
+            evaluate_pac_route(&entries, "a.share--pen.p.hogpen.network", true),
+            FAIL_CLOSED_PAC_PROXY
+        );
+        assert_eq!(
+            evaluate_pac_route(&entries, "share--pen.sub.p.hogpen.network", true),
+            FAIL_CLOSED_PAC_PROXY
+        );
+        assert_eq!(
+            evaluate_pac_route(&entries, "share--otherpen.p.hogpen.network", true),
+            FAIL_CLOSED_PAC_PROXY
+        );
+        assert_eq!(
+            evaluate_pac_route(&entries, "p.hogpen.network", true),
+            FAIL_CLOSED_PAC_PROXY
+        );
+
+        // Parent/sibling domains outside `p.hogpen.network` stay DIRECT.
+        assert_eq!(
+            evaluate_pac_route(&entries, "hogpen.network", true),
+            "DIRECT"
+        );
+        assert_eq!(
+            evaluate_pac_route(&entries, "share--pen.hogpen.network", true),
+            "DIRECT"
+        );
+        assert_eq!(
+            evaluate_pac_route(&entries, "share--pen.otherp.hogpen.network", true),
+            "DIRECT"
+        );
+    }
 }

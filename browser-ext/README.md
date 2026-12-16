@@ -1,10 +1,10 @@
 # Hogman Browser Extension
 
-Minimal Manifest V3 browser extension for Chrome, Brave, Edge, Arc, Vivaldi, Chromium, Firefox (140+), and LibreWolf that routes your Hogman pen sites (`*.pens.hogman.network`) straight to your local `hogman` proxy — even while an OS VPN (ProtonVPN, Mullvad, corporate VPNs) is connected and overriding macOS system proxy settings.
+Minimal Manifest V3 browser extension for Chrome, Brave, Edge, Arc, Vivaldi, Chromium, Firefox (140+), and LibreWolf that routes your Hogman pen sites (`*.p.hogpen.network`) straight to your local `hogman` proxy — even while an OS VPN (ProtonVPN, Mullvad, corporate VPNs) is connected and overriding macOS system proxy settings.
 
 > **Status:** Published on the Chrome Web Store (`mgokdogedagoejnjmjpmbcmicbmhplkk`), with Firefox Add-ons (AMO, `hogman-browser@hogman.network`) review pending. Developers can also build and load unpacked builds locally from `browser-ext/dist/` using the steps below.
 >
-> **Scope (hosted `*.pens.hogman.network` only):** The published store builds cover hosted `*.pens.hogman.network` pens exclusively so extension permissions stay minimal (no `<all_urls>`). Pens on any other domain (such as staging environments or custom/self-hosted domains) are ignored by the store build — use the automatic proxy URL (`proxy.pac`) method, or build an unpacked staging extension with `--zone-suffix` below.
+> **Scope (hosted `*.p.hogpen.network` only):** The published store builds cover hosted `*.p.hogpen.network` pens exclusively so extension permissions stay minimal (no `<all_urls>`). Pens on any other domain (such as staging environments or custom/self-hosted domains) are ignored by the store build — use the automatic proxy URL (`proxy.pac`) method, or build an unpacked staging extension with `--zone-suffix` below.
 
 Ordinary browsing is never routed through Hogman: non-pen traffic returns `DIRECT` (on Chrome/Brave/Edge) or passes through untouched (on Firefox), so it continues riding through your VPN as normal.
 
@@ -13,7 +13,7 @@ Ordinary browsing is never routed through Hogman: non-pen traffic returns `DIREC
 1. `hogman` installs a read-only user-space Native Messaging host (`hogman-native-host`, `network.hogman.browser`) with no `sudo`.
 2. The extension asks the native host for installed pens (`zone`, loopback `127.0.0.1:17000-26999` port, and HMAC-verified liveness).
 3. The extension validates every zone and port itself and builds its own fail-closed routing rules in memory — it never downloads or evaluates remote PAC scripts.
-4. **Fail-closed everywhere:** in every controllable state (no host, zero pens, paused, disabled pen, squatted port, or unknown pen), `pens.hogman.network` and `*.pens.hogman.network` route to `127.0.0.1:1` (never `DIRECT`), so pen hostnames never leak to public DNS.
+4. **Fail-closed everywhere:** in every controllable state (no host, zero pens, paused, disabled pen, squatted port, or unknown pen), `p.hogpen.network` and `*.p.hogpen.network` route to `127.0.0.1:1` (never `DIRECT`), so pen hostnames never leak to public DNS.
 5. **Per-profile allowlist by default:** each browser profile starts with an empty allowlist (`enabledZones: {}`). No pen routes in a browser profile until you explicitly enable that pen in that profile's popup, keeping mutually untrusted pens isolated across browser profiles.
 6. **Proxy conflict safety:** on Chromium, the extension checks `chrome.proxy.settings.get({})` (`levelOfControl`) and the native host's OS-proxy check before applying its PAC, refusing to silently overwrite another VPN/proxy extension or corporate OS proxy.
 7. **Firefox Private Windows:** Firefox disables extensions in Private Windows by default. Pen names opened in a Private Window go to public DNS unless you enable **"Run in Private Windows"** for Hogman in Add-ons.
@@ -21,7 +21,7 @@ Ordinary browsing is never routed through Hogman: non-pen traffic returns `DIREC
 ## Permissions
 
 - **Chrome / Brave / Edge:** `proxy`, `nativeMessaging`, `storage` (no `host_permissions`, no `<all_urls>`, no `tabs`, no `cookies`, no `webRequest`).
-- **Firefox (140+):** `proxy`, `nativeMessaging`, `storage`, and `host_permissions` scoped strictly to `*://*.pens.hogman.network/*` and `*://pens.hogman.network/*` (required by Firefox for `browser.proxy.onRequest` URL filtering). Declares `data_collection_permissions: { required: ["none"] }`.
+- **Firefox (140+):** `proxy`, `nativeMessaging`, `storage`, and `host_permissions` scoped strictly to `*://*.p.hogpen.network/*` and `*://p.hogpen.network/*` (required by Firefox for `browser.proxy.onRequest` URL filtering). Declares `data_collection_permissions: { required: ["none"] }`.
 
 ## Build and test
 

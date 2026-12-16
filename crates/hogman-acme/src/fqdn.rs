@@ -23,6 +23,9 @@ use std::fmt;
 
 use thiserror::Error;
 
+/// Production Hogman V2 dedicated pen apex domain (`p.hogpen.network`).
+pub use hogman_dag::DEFAULT_PEN_APEX;
+
 /// Minimum length of a share slug (guarantees positions 3–4 are never `--`).
 pub const MIN_SHARE_LEN: usize = 3;
 /// Maximum length of a share slug.
@@ -569,5 +572,58 @@ mod tests {
 
         // Empty SAN rejected
         assert!(validate_single_san(&expected, &[], false).is_err());
+    }
+
+    #[test]
+    fn production_multi_label_pen_apex_validates_and_rejects_multilabel_prefix() {
+        assert_eq!(DEFAULT_PEN_APEX, "p.hogpen.network");
+        validate_pen_apex(DEFAULT_PEN_APEX).unwrap();
+
+        let root = ShareFqdn::parse("share--pen.p.hogpen.network", DEFAULT_PEN_APEX).unwrap();
+        assert_eq!(root.share(), "share");
+        assert_eq!(root.subpen(), None);
+        assert_eq!(root.pen(), "pen");
+        assert_eq!(root.pen_apex(), "p.hogpen.network");
+        assert_eq!(
+            root.challenge_fqdn(),
+            "_acme-challenge.share--pen.p.hogpen.network"
+        );
+
+        let sub =
+            ShareFqdn::parse("share--subpen--pen.p.hogpen.network", DEFAULT_PEN_APEX).unwrap();
+        assert_eq!(sub.share(), "share");
+        assert_eq!(sub.subpen(), Some("subpen"));
+        assert_eq!(sub.pen(), "pen");
+        assert_eq!(
+            ShareFqdn::parse_challenge_fqdn(
+                "_acme-challenge.share--subpen--pen.p.hogpen.network",
+                DEFAULT_PEN_APEX
+            )
+            .unwrap(),
+            sub
+        );
+
+        let rebuilt =
+            ShareFqdn::from_parts("share", Some("subpen"), "pen", DEFAULT_PEN_APEX).unwrap();
+        assert_eq!(rebuilt.as_str(), "share--subpen--pen.p.hogpen.network");
+        assert!(validate_single_san(&rebuilt, &[rebuilt.as_str().into()], false).is_ok());
+
+        // Reject any `.` before `.p.hogpen.network` and reject parent/sibling domains.
+        assert!(matches!(
+            ShareFqdn::parse("a.share--pen.p.hogpen.network", DEFAULT_PEN_APEX),
+            Err(FqdnError::MultiLabelForbidden(_))
+        ));
+        assert!(matches!(
+            ShareFqdn::parse("share--pen.sub.p.hogpen.network", DEFAULT_PEN_APEX),
+            Err(FqdnError::MultiLabelForbidden(_))
+        ));
+        assert!(matches!(
+            ShareFqdn::parse("share--pen.hogpen.network", DEFAULT_PEN_APEX),
+            Err(FqdnError::ApexMismatch(_, _))
+        ));
+        assert!(matches!(
+            ShareFqdn::parse("share--pen.otherp.hogpen.network", DEFAULT_PEN_APEX),
+            Err(FqdnError::ApexMismatch(_, _))
+        ));
     }
 }

@@ -415,6 +415,10 @@ func (v *portShareStubVerifier) KnownSubPenForLabel(label string) bool {
 	return v.knownSubPens[strings.ToLower(label)]
 }
 
+func (v *portShareStubVerifier) IsVerifiedMemberHandle(label string) bool {
+	return false
+}
+
 func (v *portShareStubVerifier) ResolveVerifiedSite(string, int64) (verify.SiteResolution, error) {
 	return verify.SiteResolution{}, verify.ErrSiteNotFound
 }

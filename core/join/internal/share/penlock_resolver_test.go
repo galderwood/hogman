@@ -34,11 +34,12 @@ import (
 )
 
 type stubPenLockVerifier struct {
-	locked     bool
-	corePub    [penlock.PubKeySize]byte
-	fn         func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error)
-	subPenFn   func(slug, memberID string, nowUnix int64) error
-	knownSubFn func(label string) bool
+	locked        bool
+	corePub       [penlock.PubKeySize]byte
+	fn            func(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error)
+	subPenFn      func(slug, memberID string, nowUnix int64) error
+	knownSubFn    func(label string) bool
+	verifiedMemFn func(label string) bool
 }
 
 func (s *stubPenLockVerifier) IsLocked() bool { return s.locked }
@@ -62,6 +63,12 @@ func (s *stubPenLockVerifier) KnownSubPenForLabel(label string) bool {
 		return false
 	}
 	return s.knownSubFn(label)
+}
+func (s *stubPenLockVerifier) IsVerifiedMemberHandle(label string) bool {
+	if s.verifiedMemFn == nil {
+		return false
+	}
+	return s.verifiedMemFn(label)
 }
 
 func mustNodePub32(t *testing.T, k key.NodePublic) [penlock.PubKeySize]byte {

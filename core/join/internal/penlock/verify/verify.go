@@ -78,6 +78,104 @@ func IsAuthenticSubPenPolicy(snap AuthoritySnapshot, slug string, raw []byte) bo
 	return isAuthenticSubPenPolicy(snap, canonical, slug, raw)
 }
 
+// IsAuthenticMemberDelegation reports whether raw decodes canonically as a
+// MemberDelegation under snap with a valid header/canonical chain, active
+// non-removed Owner key, verified Ed25519 signature, no active revlog gap, and
+// non-revoked member ID / member_pubkey (ignoring validity window expiry so
+// member-handle classification works independently of caller clock).
+func IsAuthenticMemberDelegation(snap AuthoritySnapshot, rev RevocationState, raw []byte) (penlock.MemberDelegation, bool) {
+	canonical, err := snap.prepare()
+	if err != nil || rev.HasActiveGap(snap) {
+		return penlock.MemberDelegation{}, false
+	}
+	return authenticateMemberDelegation(snap, canonical, rev, raw)
+}
+
+func authenticateMemberDelegation(
+	snap AuthoritySnapshot,
+	canonical map[[penlock.HashSize]byte]bool,
+	rev RevocationState,
+	raw []byte,
+) (penlock.MemberDelegation, bool) {
+	del, err := penlock.DecodeMemberDelegation(raw)
+	if err != nil {
+		return penlock.MemberDelegation{}, false
+	}
+	if err := checkHeader(snap, canonical, del.PenZone, del.TKAStateID, del.TKAHead); err != nil {
+		return penlock.MemberDelegation{}, false
+	}
+	pub, err := snap.ActiveKey(toArray32(del.SignerKeyID))
+	if err != nil {
+		return penlock.MemberDelegation{}, false
+	}
+	if err := del.VerifySignature(pub); err != nil {
+		return penlock.MemberDelegation{}, false
+	}
+	if rev.IsMemberPermanentlyRevoked(del.MemberID) || rev.IsMemberPubKeyRevoked(toArray32(del.MemberPubKey)) {
+		return penlock.MemberDelegation{}, false
+	}
+	return del, true
+}
+
+// IsAuthenticDeviceAttestation reports whether raw decodes canonically as a
+// direct or member-delegated DeviceAttestation under snap with a valid
+// header/canonical chain, non-core node pubkey, active non-removed authority
+// signature chain, no active revlog gap, and non-revoked member/node keys
+// (ignoring validity window expiry).
+func IsAuthenticDeviceAttestation(snap AuthoritySnapshot, rev RevocationState, raw []byte) (penlock.DeviceAttestation, bool) {
+	canonical, err := snap.prepare()
+	if err != nil || rev.HasActiveGap(snap) {
+		return penlock.DeviceAttestation{}, false
+	}
+	att, err := penlock.DecodeDeviceAttestation(raw)
+	if err != nil {
+		return penlock.DeviceAttestation{}, false
+	}
+	if err := checkHeader(snap, canonical, att.PenZone, att.TKAStateID, att.TKAHead); err != nil {
+		return penlock.DeviceAttestation{}, false
+	}
+	if snap.CoreNodePubKey != ([penlock.PubKeySize]byte{}) && bytes.Equal(att.NodePubKey, snap.CoreNodePubKey[:]) {
+		return penlock.DeviceAttestation{}, false
+	}
+	if len(att.Delegation) == 0 {
+		pub, err := snap.ActiveKey(toArray32(att.SignerKeyID))
+		if err != nil {
+			return penlock.DeviceAttestation{}, false
+		}
+		if err := att.VerifySignature(pub); err != nil {
+			return penlock.DeviceAttestation{}, false
+		}
+		if rev.IsMemberRevoked(att.MemberID, att.RoleEpoch) || rev.IsNodePubKeyRevoked(toArray32(att.NodePubKey)) {
+			return penlock.DeviceAttestation{}, false
+		}
+		return att, true
+	}
+
+	if att.Role != "" || att.RoleEpoch != 1 {
+		return penlock.DeviceAttestation{}, false
+	}
+	del, ok := authenticateMemberDelegation(snap, canonical, rev, att.Delegation)
+	if !ok {
+		return penlock.DeviceAttestation{}, false
+	}
+	if att.MemberID != del.MemberID || att.Handle != del.Handle {
+		return penlock.DeviceAttestation{}, false
+	}
+	if !slices.Contains(del.AllowedKinds, att.Kind) || att.ExpiresAt > del.ExpiresAt {
+		return penlock.DeviceAttestation{}, false
+	}
+	if !bytes.Equal(att.SignerKeyID, del.MemberPubKey) {
+		return penlock.DeviceAttestation{}, false
+	}
+	if err := att.VerifySignature(ed25519.PublicKey(del.MemberPubKey)); err != nil {
+		return penlock.DeviceAttestation{}, false
+	}
+	if rev.IsMemberPermanentlyRevoked(att.MemberID) || rev.IsNodePubKeyRevoked(toArray32(att.NodePubKey)) {
+		return penlock.DeviceAttestation{}, false
+	}
+	return att, true
+}
+
 func isAuthenticSubPenPolicy(snap AuthoritySnapshot, canonical map[[penlock.HashSize]byte]bool, slug string, raw []byte) bool {
 	p, err := penlock.DecodeSubPenPolicy(raw)
 	if err != nil || p.Slug != slug {
@@ -1252,7 +1350,10 @@ func verifyPortShareAttestation(
 }
 
 // ResolvePortShare selects the authoritative PortShareAttestation for
-// (subPenSlug, name) without sub-pen policy context.
+// (subPenSlug, name) without sub-pen policy or hosting server device-binding
+// context. Live connection authorization MUST use ResolvePortShareWithDeviceAndSubPens
+// (via Manager.ResolveVerifiedPortShare) so the hosting server's KindServer
+// DeviceAttestation and MemberID are enforced.
 func ResolvePortShare(
 	snap AuthoritySnapshot,
 	rev RevocationState,
@@ -1272,6 +1373,13 @@ func ResolvePortShare(
 // (NodePubKey, MemberID, OwnerOverride, Proto, Ports), anti-rollback, tombstone
 // handling (exempting tombstones from deferred sub-pen membership & node
 // revocation checks), and owner_override precedence.
+//
+// This lower-level resolver intentionally inspects raw PortShareAttestation
+// candidates without requiring an active hosting server DeviceAttestation so
+// rebind/tombstone flows, sync watermark advancement, and winner checks can
+// determine the authoritative ShareSeq even when the previously attested server
+// is offline, unattested, or revoked. Live data-plane and client-connect
+// authorization MUST use ResolvePortShareWithDeviceAndSubPens.
 func ResolvePortShareWithSubPens(
 	snap AuthoritySnapshot,
 	rev RevocationState,
@@ -1441,15 +1549,17 @@ func ResolvePortShareWithSubPens(
 }
 
 // ResolvePortShareWithDeviceAndSubPens resolves (subPenSlug, name) and
-// additionally verifies that the hosting server holds a valid KindServer
-// DeviceAttestation matching MemberID.
+// additionally verifies via resolveDevice that the hosting server holds a valid
+// KindServer DeviceAttestation matching PortShareAttestation.MemberID. On
+// ErrServerDeviceMismatch, the returned VerifiedPortShare still carries the
+// winning HighestSeq so callers can persist monotonic anti-rollback watermarks.
 func ResolvePortShareWithDeviceAndSubPens(
 	snap AuthoritySnapshot,
 	rev RevocationState,
 	subPenSlug string,
 	name string,
 	candidates [][]byte,
-	deviceAttestationsByNode map[[penlock.PubKeySize]byte][]byte,
+	resolveDevice func(nodePub [penlock.PubKeySize]byte, expectedMemberID string) (VerifiedDevice, error),
 	minObservedSeq uint64,
 	now int64,
 	ownerWatermark int64,
@@ -1459,11 +1569,10 @@ func ResolvePortShareWithDeviceAndSubPens(
 	if err != nil {
 		return res, err
 	}
-	rawDev, ok := deviceAttestationsByNode[res.NodePubKey]
-	if !ok {
-		return res, fmt.Errorf("%w: missing server DeviceAttestation", ErrServerDeviceMismatch)
+	if resolveDevice == nil {
+		return res, fmt.Errorf("%w: missing server DeviceAttestation resolver", ErrServerDeviceMismatch)
 	}
-	dev, err := VerifyDeviceAttestation(snap, rev, rawDev, res.NodePubKey, now, ownerWatermark)
+	dev, err := resolveDevice(res.NodePubKey, res.Attestation.MemberID)
 	if err != nil {
 		return res, fmt.Errorf("%w: %v", ErrServerDeviceMismatch, err)
 	}

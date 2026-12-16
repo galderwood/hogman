@@ -30,17 +30,19 @@ import (
 
 const (
 	// Default §3.5 Direct-Only P2P timing parameters.
-	defaultDirectWarmupBudget    = 8 * time.Second
-	defaultDirectWarmupInterval  = 1 * time.Second
-	defaultTunnelKeepalive       = 12 * time.Second // <= 15s per §3.5
-	defaultDirectLossGraceWindow = 15 * time.Second // §3.5 15s mid-session NAT rebind grace window
-	defaultDirectRePunchInterval = 1 * time.Second
-	defaultTCPPreludeTimeout     = 5 * time.Second
-	defaultTCPHTTPPeekTimeout    = 100 * time.Millisecond
-	defaultUDPFlowIdleTimeout    = 60 * time.Second
-	defaultMaxLocalUDPFlows      = 256
-	defaultMaxActiveTunnels      = 32
-	defaultMaxActiveTCPConns     = 256
+	defaultDirectWarmupBudget     = 8 * time.Second
+	defaultDirectWarmupInterval   = 1 * time.Second
+	defaultTunnelKeepalive        = 12 * time.Second // <= 15s per §3.5
+	defaultDirectLossGraceWindow  = 15 * time.Second // §3.5 15s mid-session NAT rebind grace window
+	defaultDirectRePunchInterval  = 1 * time.Second
+	defaultTCPPreludeTimeout      = 5 * time.Second
+	defaultTCPHTTPPeekTimeout     = 100 * time.Millisecond
+	defaultUDPFlowIdleTimeout     = 60 * time.Second
+	defaultUDPUIDReverifyGap      = 5 * time.Second
+	defaultUDPUIDReverifyInterval = 10 * time.Second
+	defaultMaxLocalUDPFlows       = 256
+	defaultMaxActiveTunnels       = 32
+	defaultMaxActiveTCPConns      = 256
 
 	// Error codes returned by TunnelManager / agent tunnel IPC.
 	TunnelErrCodeDirectRequired = "direct_connection_required"
@@ -84,19 +86,21 @@ func (e *TunnelError) Is(target error) bool {
 // TunnelConfig configures timing and resource bounds for TunnelManager.
 // Zero values use §3.5 production defaults.
 type TunnelConfig struct {
-	DirectWarmupBudget    time.Duration
-	DirectWarmupInterval  time.Duration
-	KeepaliveInterval     time.Duration
-	DirectLossGraceWindow time.Duration
-	RePunchInterval       time.Duration
-	TCPPreludeTimeout     time.Duration
-	TCPHTTPPeekTimeout    time.Duration
-	UDPFlowIdleTimeout    time.Duration
-	MaxLocalUDPFlows      int
-	MaxActiveTunnels      int
-	MaxActiveTCPConns     int
-	Now                   func() time.Time
-	Logger                *slog.Logger
+	DirectWarmupBudget     time.Duration
+	DirectWarmupInterval   time.Duration
+	KeepaliveInterval      time.Duration
+	DirectLossGraceWindow  time.Duration
+	RePunchInterval        time.Duration
+	TCPPreludeTimeout      time.Duration
+	TCPHTTPPeekTimeout     time.Duration
+	UDPFlowIdleTimeout     time.Duration
+	UDPUIDReverifyGap      time.Duration
+	UDPUIDReverifyInterval time.Duration
+	MaxLocalUDPFlows       int
+	MaxActiveTunnels       int
+	MaxActiveTCPConns      int
+	Now                    func() time.Time
+	Logger                 *slog.Logger
 }
 
 func (c TunnelConfig) withDefaults() TunnelConfig {
@@ -123,6 +127,12 @@ func (c TunnelConfig) withDefaults() TunnelConfig {
 	}
 	if c.UDPFlowIdleTimeout <= 0 {
 		c.UDPFlowIdleTimeout = defaultUDPFlowIdleTimeout
+	}
+	if c.UDPUIDReverifyGap <= 0 {
+		c.UDPUIDReverifyGap = defaultUDPUIDReverifyGap
+	}
+	if c.UDPUIDReverifyInterval <= 0 {
+		c.UDPUIDReverifyInterval = defaultUDPUIDReverifyInterval
 	}
 	if c.MaxLocalUDPFlows <= 0 {
 		c.MaxLocalUDPFlows = defaultMaxLocalUDPFlows
@@ -551,6 +561,8 @@ func (m *TunnelManager) Start(ctx context.Context, target TunnelTarget) (TunnelI
 			existing.nodePubKey == target.NodePubKey &&
 			existing.proto == proto &&
 			slices.Equal(existing.remotePorts, target.Ports) &&
+			existing.allowHTTP == target.AllowHTTP &&
+			existing.allowFragmentedUDP == target.AllowFragmentedUDP &&
 			(target.PreferredLocalPort == 0 || (len(info.LocalPorts) > 0 && info.LocalPorts[0] == target.PreferredLocalPort)) {
 			m.mu.Unlock()
 
@@ -918,10 +930,11 @@ type udpFlowKey struct {
 }
 
 type udpFlow struct {
-	portIdx    uint8
-	clientAddr netip.AddrPort
-	flowID     uint32
-	lastActive time.Time
+	portIdx      uint8
+	clientAddr   netip.AddrPort
+	flowID       uint32
+	lastActive   time.Time
+	lastUIDCheck time.Time
 }
 
 type activeTunnel struct {
@@ -1371,12 +1384,48 @@ func (t *activeTunnel) getOrCreateUDPFlow(portIdx uint8, localAddr, clientAddr n
 	lk := udpLocalKey{portIdx: portIdx, clientAddr: clientAddr}
 
 	t.mu.Lock()
-	if f, ok := t.udpByLocal[lk]; ok {
-		f.lastActive = now
+	if t.closed {
 		t.mu.Unlock()
-		return f, true
+		return nil, false
 	}
-	t.mu.Unlock()
+	if f, ok := t.udpByLocal[lk]; ok {
+		needsReverify := now.Sub(f.lastActive) >= t.mgr.cfg.UDPUIDReverifyGap ||
+			now.Sub(f.lastUIDCheck) >= t.mgr.cfg.UDPUIDReverifyInterval
+		if !needsReverify {
+			f.lastActive = now
+			t.mu.Unlock()
+			return f, true
+		}
+		t.mu.Unlock()
+
+		// I-126 #3: Re-verify loopback UDP peer UID on idle flow resume or periodic
+		// interval so another local OS user reusing an ephemeral port cannot hijack
+		// an existing flow.
+		err := t.mgr.deps.VerifyLoopbackUDPPeer(localAddr, clientAddr)
+		t.mu.Lock()
+		if err != nil {
+			if t.udpByLocal[lk] == f {
+				delete(t.udpByLocal, lk)
+				delete(t.udpByFlow, udpFlowKey{portIdx: f.portIdx, flowID: f.flowID})
+			}
+			t.mu.Unlock()
+			return nil, false
+		}
+		if t.closed {
+			t.mu.Unlock()
+			return nil, false
+		}
+		if t.udpByLocal[lk] == f {
+			f.lastUIDCheck = now
+			f.lastActive = now
+			t.mu.Unlock()
+			return f, true
+		}
+		// Flow was evicted concurrently while verifying UID; fall through to create fresh flow.
+		t.mu.Unlock()
+	} else {
+		t.mu.Unlock()
+	}
 
 	// §6.2: First packet of every new local UDP client address MUST pass
 	// cross-platform same-user OS UID verification (fail closed on missing or
@@ -1396,6 +1445,7 @@ func (t *activeTunnel) getOrCreateUDPFlow(portIdx uint8, localAddr, clientAddr n
 		return nil, false
 	}
 	if f, ok := t.udpByLocal[lk]; ok {
+		f.lastUIDCheck = now
 		f.lastActive = now
 		return f, true
 	}
@@ -1427,10 +1477,11 @@ func (t *activeTunnel) getOrCreateUDPFlow(portIdx uint8, localAddr, clientAddr n
 		return nil, false
 	}
 	f := &udpFlow{
-		portIdx:    portIdx,
-		clientAddr: clientAddr,
-		flowID:     flowID,
-		lastActive: now,
+		portIdx:      portIdx,
+		clientAddr:   clientAddr,
+		flowID:       flowID,
+		lastActive:   now,
+		lastUIDCheck: now,
 	}
 	t.udpByLocal[lk] = f
 	t.udpByFlow[udpFlowKey{portIdx: portIdx, flowID: flowID}] = f

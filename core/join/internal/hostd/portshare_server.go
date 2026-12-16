@@ -736,7 +736,6 @@ type activeTCPSessionMeta struct {
 }
 
 type udpAuthWorkItem struct {
-	route   portShareRoute
 	hdr     portshare.UDPHeader
 	payload []byte
 	raddr   net.Addr
@@ -2354,35 +2353,38 @@ func (s *portShareServer) serveUDP(pc net.PacketConn) {
 }
 
 func (s *portShareServer) handleRawUDPDatagram(pkt []byte, raddr net.Addr) {
-	if raddr == nil || len(pkt) < portshare.HeaderSize {
+	if raddr == nil {
+		return
+	}
+	rip, err := parseRemoteIP(raddr.String())
+	if err != nil || !rip.Is4() || !link.InMeshRanges(rip) || rip == peerstatus.PenCoreIPv4 {
+		return
+	}
+	if len(pkt) < portshare.HeaderSize {
 		return
 	}
 	hdr, err := portshare.DecodeUDPHeader(pkt[:portshare.HeaderSize])
 	if err != nil {
 		return
 	}
-	route, ok := s.lookupRoute(hdr.ShareID)
-	if !ok || !route.AllowUDP || int(hdr.PortIdx) >= len(route.Spec.Ports) {
-		return
-	}
 	payload := pkt[portshare.HeaderSize:]
-	if len(payload) > route.MaxUDPPayload {
-		return
-	}
 
-	rip, err := parseRemoteIP(raddr.String())
-	if err != nil || !rip.Is4() || !link.InMeshRanges(rip) || rip == peerstatus.PenCoreIPv4 {
-		return
-	}
-
-	// Fast hot-path cache lookup (never blocks pc.ReadFrom on LocalClient RPCs).
-	if cached, shareAllowed, shareHit, capturedGen, hit := s.authCache.GetWithShareVerdict(rip, route.ShareID); hit {
+	// Fast hot-path peer auth cache lookup BEFORE route lookup so negatively
+	// cached or relayed peers drop silently without touching s.lookupRoute.
+	if cached, shareAllowed, shareHit, capturedGen, hit := s.authCache.GetWithShareVerdict(rip, hdr.ShareID); hit {
 		if !cached.Allowed {
 			// Negatively cached: drop silently in nanoseconds.
 			return
 		}
 		// §3.5 Direct-Only check: silently drop relayed peers.
 		if strings.TrimSpace(cached.DirectAddr) == "" {
+			return
+		}
+		route, ok := s.lookupRoute(hdr.ShareID)
+		if !ok || !route.AllowUDP || int(hdr.PortIdx) >= len(route.Spec.Ports) {
+			return
+		}
+		if len(payload) > route.MaxUDPPayload {
 			return
 		}
 		if shareHit {
@@ -2399,6 +2401,8 @@ func (s *portShareServer) handleRawUDPDatagram(pkt []byte, raddr net.Addr) {
 			s.forwardUDPPacket(route, hdr, payload, raddr, rip, cached, capturedGen)
 			return
 		}
+	} else if len(payload) > portshare.MaxFragmentedUDPPayload {
+		return
 	}
 
 	// Cache miss (peer or share verdict): copy bounded payload and hand off to
@@ -2407,7 +2411,6 @@ func (s *portShareServer) handleRawUDPDatagram(pkt []byte, raddr net.Addr) {
 	copy(cp, payload)
 	select {
 	case s.authQueue <- udpAuthWorkItem{
-		route:   route,
 		hdr:     hdr,
 		payload: cp,
 		raddr:   raddr,
@@ -2431,6 +2434,8 @@ func (s *portShareServer) runUDPAuthWorker() {
 }
 
 func (s *portShareServer) processUDPAuthWork(item udpAuthWorkItem) {
+	// Authenticate peer BEFORE route lookup so unauthenticated or relayed peers
+	// never touch s.lookupRoute or probe ShareIDs.
 	auth, capturedGen, ok := s.authCache.GetOrDo(s.ctx, item.rip, func(ctx context.Context) portSharePeerAuth {
 		a, _ := s.authenticatePeerLive(ctx, item.raddr.String(), item.rip)
 		return a
@@ -2446,21 +2451,31 @@ func (s *portShareServer) processUDPAuthWork(item udpAuthWorkItem) {
 		return
 	}
 
-	shareAllowed, shareHit := s.authCache.GetShareVerdict(item.rip, item.route.ShareID)
+	route, exists := s.lookupRoute(item.hdr.ShareID)
+	if !exists || !route.AllowUDP || int(item.hdr.PortIdx) >= len(route.Spec.Ports) || len(item.payload) > route.MaxUDPPayload {
+		return
+	}
+
+	shareAllowed, shareHit := s.authCache.GetShareVerdict(item.rip, route.ShareID)
 	if !shareHit {
-		shareAllowed = s.authorizeShareForPeer(s.ctx, item.route, auth)
-		s.authCache.PutShareVerdict(item.rip, item.route.ShareID, shareAllowed, capturedGen)
+		shareAllowed = s.authorizeShareForPeer(s.ctx, route, auth)
+		s.authCache.PutShareVerdict(item.rip, route.ShareID, shareAllowed, capturedGen)
 	}
 	if !shareAllowed {
 		return
 	}
+	if !auth.IsLocked && route.Spec.SubPen != "" {
+		if s.subPenCache == nil || !s.subPenCache.IsHandleAllowedCached(route.Spec.SubPen, auth.MemberID) {
+			return
+		}
+	}
 
 	// Re-check route still active with identical spec after async verification.
-	route, exists := s.lookupRoute(item.route.ShareID)
-	if !exists || !portShareRouteMatchesUDP(route, item.route, item.hdr.PortIdx, len(item.payload)) {
+	curRoute, stillExists := s.lookupRoute(route.ShareID)
+	if !stillExists || !portShareRouteMatchesUDP(curRoute, route, item.hdr.PortIdx, len(item.payload)) {
 		return
 	}
-	s.forwardUDPPacket(route, item.hdr, item.payload, item.raddr, item.rip, auth, capturedGen)
+	s.forwardUDPPacket(curRoute, item.hdr, item.payload, item.raddr, item.rip, auth, capturedGen)
 }
 
 func (s *portShareServer) peerLimiterLocked(nodePub [penlock.PubKeySize]byte, now time.Time) *udpPeerLimiter {

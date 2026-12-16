@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/portshare"
+	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
 
@@ -124,6 +129,139 @@ func TestTunnelCLI_StartListStopAndJSON(t *testing.T) {
 	errOut.Reset()
 	if rc := runCLI([]string{"tunnel", "valheim", "--port", "80"}, h); rc != 2 {
 		t.Fatalf("tunnel --port 80 rc=%d, want 2", rc)
+	}
+}
+
+func TestTunnelCLI_AllowHTTPWarningAndNonPersistence(t *testing.T) {
+	t.Parallel()
+	const zone = "friends.pens.example.test"
+
+	base := t.TempDir()
+	penDir := filepath.Join(base, zone)
+	if err := os.MkdirAll(penDir, 0o700); err != nil {
+		t.Fatalf("mkdir penDir: %v", err)
+	}
+	cfg := &state.AgentConfig{
+		Zone:        zone,
+		ProxyAddr:   "127.0.0.1:41580",
+		LoginServer: "https://control.example.test",
+	}
+	if err := cfg.Save(penDir); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	cfgPath := filepath.Join(penDir, "config.json")
+	beforeCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read before config.json: %v", err)
+	}
+
+	var (
+		gotReqs     []agent.TunnelStartReq
+		out, errOut bytes.Buffer
+	)
+	svc := &desktopTunnelService{
+		configBase: func() string { return base },
+		callRPC: func(_ context.Context, _ string, _ *state.AgentConfig, method, path string, in, outPtr any) error {
+			if method != http.MethodPost || path != "/pen-lock/tunnels/start" {
+				t.Fatalf("unexpected RPC %s %s", method, path)
+			}
+			req, ok := in.(agent.TunnelStartReq)
+			if !ok {
+				t.Fatalf("unexpected RPC request type %T", in)
+			}
+			gotReqs = append(gotReqs, req)
+			dst := outPtr.(*agent.TunnelInfoDTO)
+			*dst = agent.TunnelInfoDTO{
+				Key:         portshare.CanonicalKey(req.SubPen, req.Name),
+				Name:        req.Name,
+				SubPen:      req.SubPen,
+				Proto:       portshare.ProtoTCP,
+				RemotePorts: []uint16{25565},
+				LocalAddr:   "127.0.0.1:25565",
+				LocalPorts:  []uint16{25565},
+				Direct:      true,
+				LatencyMs:   14,
+				Status:      "active",
+			}
+			return nil
+		},
+	}
+	h := cliHandlers{ui: &ui.UI{Out: &out, Err: &errOut}, out: &out, errOut: &errOut, tunnel: svc}
+
+	// 1. Default invocation without --allow-http emits NO warning on stderr.
+	rc := runCLI([]string{"tunnel", "minecraft", "--pen", "friends"}, h)
+	if rc != 0 {
+		t.Fatalf("tunnel start without --allow-http rc=%d err=%q", rc, errOut.String())
+	}
+	if errOut.Len() != 0 {
+		t.Fatalf("expected empty stderr without --allow-http, got %q", errOut.String())
+	}
+	if len(gotReqs) != 1 || gotReqs[0].AllowHTTP {
+		t.Fatalf("expected AllowHTTP=false, got %+v", gotReqs)
+	}
+
+	// 2. Human mode with --allow-http emits clear browser-to-localhost SSRF & session-only warning on stderr only.
+	out.Reset()
+	errOut.Reset()
+	rc = runCLI([]string{"tunnel", "minecraft", "--allow-http", "--pen", "friends"}, h)
+	if rc != 0 {
+		t.Fatalf("tunnel start --allow-http rc=%d err=%q", rc, errOut.String())
+	}
+	if len(gotReqs) != 2 || !gotReqs[1].AllowHTTP {
+		t.Fatalf("expected AllowHTTP=true, got %+v", gotReqs)
+	}
+	warnText := errOut.String()
+	for _, want := range []string{"Warning:", "--allow-http", "HTTP-verb guard", "browser", "local tunnel port", "session", "never persisted"} {
+		if !strings.Contains(warnText, want) {
+			t.Fatalf("stderr warning missing %q:\n%s", want, warnText)
+		}
+	}
+	if strings.Contains(out.String(), "Warning:") || strings.Contains(out.String(), "--allow-http") {
+		t.Fatalf("warning leaked onto stdout:\n%s", out.String())
+	}
+
+	// 3. --allow-http with --json STILL emits warning to stderr while keeping stdout strictly valid JSON!
+	out.Reset()
+	errOut.Reset()
+	rc = runCLI([]string{"tunnel", "minecraft", "--allow-http", "--json", "--pen", "friends"}, h)
+	if rc != 0 {
+		t.Fatalf("tunnel start --allow-http --json rc=%d err=%q", rc, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "Warning:") || !strings.Contains(errOut.String(), "--allow-http") {
+		t.Fatalf("expected stderr warning with --json, got %q", errOut.String())
+	}
+	var parsed cliTunnelListItem
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+		t.Fatalf("--json stdout corrupted by --allow-http warning: %v\nstdout=%q", err, out.String())
+	}
+	if parsed.Name != "minecraft" || parsed.LocalAddr != "127.0.0.1:25565" {
+		t.Fatalf("unexpected parsed JSON output: %+v", parsed)
+	}
+
+	// 4. Verify --allow-http is never persisted anywhere in the pen config tree.
+	var files []string
+	if err := filepath.WalkDir(base, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if !d.IsDir() {
+			rel, _ := filepath.Rel(base, p)
+			files = append(files, filepath.ToSlash(rel))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk config base: %v", err)
+	}
+	wantFile := zone + "/config.json"
+	if len(files) != 1 || files[0] != wantFile {
+		t.Fatalf("unexpected files persisted in config base: %v (want only [%s])", files, wantFile)
+	}
+	afterCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read after config.json: %v", err)
+	}
+	if !bytes.Equal(beforeCfg, afterCfg) {
+		t.Fatalf("config.json was modified by --allow-http:\nbefore=%s\nafter=%s", beforeCfg, afterCfg)
 	}
 }
 

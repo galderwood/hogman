@@ -518,3 +518,93 @@ func TestPortShareVerify_GS_HIGH_03_NoLowerSeqFallbackConflictSuppressionOrTombs
 		t.Fatalf("direct tombstone for kicked member at seq=3: res=%+v err=%v, want (tombstone seq=3, ErrPortShareUnshared)", resTomb, err)
 	}
 }
+
+func TestPortShareVerify_ResolvePortShareWithDeviceAndSubPens(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	alice := mustUUIDv7(t)
+	bob := mustUUIDv7(t)
+	srv1 := bytes.Repeat([]byte{0x61}, penlock.PubKeySize)
+	var srv1Arr [penlock.PubKeySize]byte
+	copy(srv1Arr[:], srv1)
+	rev := NewRevocationState()
+
+	psRaw := f.signPortShare(f.owner1Prv, penlock.PortShareAttestation{
+		Name:       "valheim",
+		Proto:      portshare.ProtoUDP,
+		Ports:      []uint16{2456},
+		NodePubKey: srv1,
+		MemberID:   alice,
+		ShareSeq:   4,
+	})
+
+	signDev := func(memberID, kind string) VerifiedDevice {
+		role := ""
+		if kind == penlock.KindPersonal {
+			role = penlock.RoleMember
+		}
+		raw, err := penlock.SignDeviceAttestation(f.owner1Prv, penlock.DeviceAttestation{
+			Version:     penlock.SchemaVersion,
+			PenZone:     f.penZone,
+			TKAStateID:  f.stateID[:],
+			NodePubKey:  srv1,
+			MemberID:    memberID,
+			Handle:      "alice",
+			Kind:        kind,
+			Role:        role,
+			RoleEpoch:   1,
+			DeviceLabel: "srv1",
+			TKAHead:     f.head[:],
+			IssuedAt:    f.now - 10,
+			ExpiresAt:   f.now + 3600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		vd, err := VerifyDeviceAttestation(f.snap, rev, raw, srv1Arr, f.now, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return vd
+	}
+
+	// 1. Valid KindServer matching MemberID succeeds with Server populated.
+	goodDev := signDev(alice, penlock.KindServer)
+	res, err := ResolvePortShareWithDeviceAndSubPens(
+		f.snap, rev, "", "valheim", [][]byte{psRaw},
+		func(nodePub [penlock.PubKeySize]byte, expectedMemberID string) (VerifiedDevice, error) {
+			if nodePub != srv1Arr || expectedMemberID != alice {
+				return VerifiedDevice{}, errors.New("unexpected lookup args")
+			}
+			return goodDev, nil
+		},
+		0, f.now, 0, nil,
+	)
+	if err != nil || res.Server == nil || res.HighestSeq != 4 {
+		t.Fatalf("ResolvePortShareWithDeviceAndSubPens(good): res=%+v err=%v", res, err)
+	}
+
+	// 2. Missing device, personal kind, or mismatched member_id fail with ErrServerDeviceMismatch
+	//    while preserving HighestSeq=4 for monotonic watermark persistence.
+	badCases := []struct {
+		name string
+		fn   func([penlock.PubKeySize]byte, string) (VerifiedDevice, error)
+	}{
+		{"nil resolver", nil},
+		{"missing device", func([penlock.PubKeySize]byte, string) (VerifiedDevice, error) {
+			return VerifiedDevice{}, errors.New("not found")
+		}},
+		{"personal kind", func([penlock.PubKeySize]byte, string) (VerifiedDevice, error) {
+			return signDev(alice, penlock.KindPersonal), nil
+		}},
+		{"wrong member_id", func([penlock.PubKeySize]byte, string) (VerifiedDevice, error) {
+			return signDev(bob, penlock.KindServer), nil
+		}},
+	}
+	for _, tc := range badCases {
+		got, err := ResolvePortShareWithDeviceAndSubPens(f.snap, rev, "", "valheim", [][]byte{psRaw}, tc.fn, 0, f.now, 0, nil)
+		if !errors.Is(err, ErrServerDeviceMismatch) || got.HighestSeq != 4 {
+			t.Fatalf("ResolvePortShareWithDeviceAndSubPens(%s): HighestSeq=%d err=%v, want (4, ErrServerDeviceMismatch)", tc.name, got.HighestSeq, err)
+		}
+	}
+}

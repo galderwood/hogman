@@ -264,6 +264,9 @@ func (r *tunnelRunner) runStart(ctx context.Context, rawName, rawSubPen, pen str
 	if err != nil {
 		return err
 	}
+	if allowHTTP {
+		fmt.Fprintln(r.ui.ErrWriter(), "Warning: --allow-http disables the localhost HTTP-verb guard, allowing web pages open in your browser to send HTTP requests to the local tunnel port (browser-to-localhost SSRF). This flag applies only to this tunnel session and is never persisted to disk.")
+	}
 	zone, info, err := r.svc.Start(ctx, qPen, agent.TunnelStartReq{
 		Name:      name,
 		SubPen:    subPen,
@@ -402,7 +405,7 @@ func newTunnelCmd(h cliHandlers, u *ui.UI) *cobra.Command {
 	tunnelC.Flags().StringVar(&pen, "pen", "", "which pen (short name or full zone; or set HOGMAN_PEN)")
 	tunnelC.Flags().StringVar(&subPen, "subpen", "", "sub-pen slug if the game share belongs to a sub-pen")
 	tunnelC.Flags().IntVar(&localPort, "port", 0, "preferred local loopback port (falls back to a contiguous free block if busy)")
-	tunnelC.Flags().BoolVar(&allowHTTP, "allow-http", false, "opt in to allow raw HTTP verbs over this local TCP tunnel")
+	tunnelC.Flags().BoolVar(&allowHTTP, "allow-http", false, "opt in to allow raw HTTP verbs over this local TCP tunnel (disables localhost HTTP-verb guard; session-only, never persisted)")
 	tunnelC.Flags().BoolVar(&asJSON, "json", false, "output tunnel details as JSON")
 
 	var (

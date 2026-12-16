@@ -10,6 +10,7 @@ quotes in f-strings) and re-introduction of GitHub's flaky `gh run list
 from __future__ import annotations
 
 import ast
+import fnmatch
 import glob
 import json
 import os
@@ -107,8 +108,94 @@ def check_embedded_python(script: str, label: str, errors: list[str]) -> None:
             )
 
 
+def branch_pattern_matches_dev(pattern: str) -> bool:
+    """Return True if a GitHub Actions branch glob pattern matches 'dev'."""
+    norm = pattern.strip()
+    while "**" in norm:
+        norm = norm.replace("**", "*")
+    return fnmatch.fnmatchcase("dev", norm)
+
+
+def check_no_dev_pr_trigger(data: dict, path: Path, errors: list[str]) -> None:
+    """Assert no workflow triggers pull_request / pull_request_target on 'dev'."""
+    # PyYAML (YAML 1.1) parses bare `on:` as boolean True; Ruby Psych + JSON.generate
+    # emits string "true"; YAML 1.2 / quoted `"on":` emits string "on".
+    if "on" in data:
+        on_block = data["on"]
+    elif True in data:
+        on_block = data[True]
+    elif "true" in data:
+        on_block = data["true"]
+    else:
+        return
+
+    pr_events = ("pull_request", "pull_request_target")
+
+    if isinstance(on_block, str):
+        if on_block in pr_events:
+            errors.append(
+                f"{path}: unfiltered 'on: {on_block}' triggers on 'dev'; "
+                "restrict explicitly via 'branches' excluding 'dev'"
+            )
+        return
+
+    if isinstance(on_block, list):
+        for item in on_block:
+            if isinstance(item, str) and item in pr_events:
+                errors.append(
+                    f"{path}: unfiltered '{item}' in 'on' list triggers on 'dev'; "
+                    "restrict explicitly via 'branches' excluding 'dev'"
+                )
+        return
+
+    if not isinstance(on_block, dict):
+        errors.append(f"{path}: invalid 'on' trigger block (expected string, list, or mapping)")
+        return
+
+    for ev_name in pr_events:
+        if ev_name not in on_block:
+            continue
+        ev_cfg = on_block[ev_name]
+        if ev_cfg is None:
+            errors.append(
+                f"{path}: unfiltered 'on.{ev_name}' with no 'branches' restriction triggers on 'dev'"
+            )
+            continue
+        if not isinstance(ev_cfg, dict):
+            errors.append(f"{path}: invalid 'on.{ev_name}' configuration (expected mapping)")
+            continue
+        branches = ev_cfg.get("branches")
+        if isinstance(branches, str):
+            branches = [branches]
+        if not isinstance(branches, list) or not branches:
+            errors.append(
+                f"{path}: 'on.{ev_name}' must declare an explicit non-empty 'branches' allowlist "
+                "so it cannot trigger on 'dev'"
+            )
+            continue
+        has_positive = False
+        for raw_pat in branches:
+            if not isinstance(raw_pat, str) or not raw_pat.strip():
+                errors.append(f"{path}: 'on.{ev_name}.branches' contains invalid pattern {raw_pat!r}")
+                continue
+            pat = raw_pat.strip()
+            if pat.startswith("!"):
+                continue
+            has_positive = True
+            if branch_pattern_matches_dev(pat):
+                errors.append(
+                    f"{path}: 'on.{ev_name}.branches' pattern {raw_pat!r} matches 'dev'; "
+                    "PR workflows must not trigger on 'dev'"
+                )
+        if not has_positive:
+            errors.append(
+                f"{path}: 'on.{ev_name}.branches' must include at least one positive branch pattern excluding 'dev'"
+            )
+
+
 def check_workflow_file(path: Path, errors: list[str]) -> int:
     data = load_yaml(path)
+    check_no_dev_pr_trigger(data, path, errors)
     jobs = data.get("jobs")
     if not isinstance(jobs, dict):
         errors.append(f"{path}: missing 'jobs' mapping")

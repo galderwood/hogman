@@ -1168,3 +1168,252 @@ func TestTunnelManager_StartIdempotentFastPathFailsClosedOnLostPeerOrDirect(t *t
 		t.Fatalf("stale loopback listener %s remained open after direct PingDisco failure", info3.LocalAddr)
 	}
 }
+
+func TestTunnelManager_UDPUIDReverifyOnIdleGapAndPeriodicInterval(t *testing.T) {
+	t.Parallel()
+	const zone = "i126-udp-uid.pens.example.test"
+	selfIP := netip.MustParseAddr("100.64.0.15")
+	srvIP := netip.MustParseAddr("100.64.0.25")
+	nodePub := testPeerNodePub(0xa5)
+	wantShareID := portshare.ComputeShareID(zone, "", "valheim")
+
+	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var fakeNowUnixNano atomic.Int64
+	fakeNowUnixNano.Store(baseTime.UnixNano())
+	setFakeNow := func(offset time.Duration) {
+		fakeNowUnixNano.Store(baseTime.Add(offset).UnixNano())
+	}
+
+	var (
+		mu            sync.Mutex
+		seenFrames    int
+		seenFlowIDs   []uint32
+		uidCheckCalls atomic.Int32
+		rejectUID     atomic.Bool
+		uidCheckedCh  = make(chan int32, 32)
+	)
+
+	deps := TunnelMeshDeps{
+		SelfIPv4:               func(context.Context) (netip.Addr, error) { return selfIP, nil },
+		PeerIPByNodeKey:        func(context.Context, [penlock.PubKeySize]byte) (netip.Addr, error) { return srvIP, nil },
+		VerifyPeerNodeKeyForIP: func(context.Context, netip.Addr, [penlock.PubKeySize]byte) error { return nil },
+		PingDisco: func(context.Context, netip.Addr) (*ipnstate.PingResult, error) {
+			return &ipnstate.PingResult{Endpoint: "203.0.113.25:41641", DERPRegionID: 0, LatencySeconds: 0.011}, nil
+		},
+		ListenMeshUDP: func(gotSelf netip.Addr) (net.PacketConn, error) {
+			var pc *fakeMeshPacketConn
+			pc = newFakeMeshPacketConn(gotSelf, func(frame []byte, dst *net.UDPAddr) {
+				if dst.Port != portshare.MuxPort || dst.AddrPort().Addr().Unmap() != srvIP {
+					return
+				}
+				hdr, payload, err := portshare.DecodeUDPDatagram(frame, false)
+				if err != nil || hdr.ShareID != wantShareID {
+					return
+				}
+				mu.Lock()
+				seenFrames++
+				seenFlowIDs = append(seenFlowIDs, hdr.FlowID)
+				mu.Unlock()
+				replyPayload := append([]byte("ECHO:"), payload...)
+				if respFrame, err := portshare.EncodeUDPDatagram(nil, hdr, replyPayload, false); err == nil {
+					pc.Deliver(respFrame, &net.UDPAddr{IP: srvIP.AsSlice(), Port: portshare.MuxPort})
+				}
+			})
+			return pc, nil
+		},
+		VerifyLoopbackUDPPeer: func(_, _ netip.AddrPort) error {
+			n := uidCheckCalls.Add(1)
+			select {
+			case uidCheckedCh <- n:
+			default:
+			}
+			if rejectUID.Load() {
+				return errors.New("udp loopback peer owned by different OS UID")
+			}
+			return nil
+		},
+	}
+
+	mgr := NewTunnelManager(deps, TunnelConfig{
+		DirectWarmupBudget:     500 * time.Millisecond,
+		DirectWarmupInterval:   15 * time.Millisecond,
+		KeepaliveInterval:      10 * time.Second,
+		UDPFlowIdleTimeout:     60 * time.Second,
+		UDPUIDReverifyGap:      5 * time.Second,
+		UDPUIDReverifyInterval: 10 * time.Second,
+		Now: func() time.Time {
+			return time.Unix(0, fakeNowUnixNano.Load()).UTC()
+		},
+	})
+	defer mgr.CloseAll()
+
+	basePort := freeTestLoopbackPort(t, 1)
+	info, err := mgr.Start(context.Background(), TunnelTarget{
+		PenZone:            zone,
+		Name:               "valheim",
+		Proto:              portshare.ProtoUDP,
+		Ports:              []uint16{2456},
+		NodePubKey:         nodePub,
+		PreferredLocalPort: basePort,
+	})
+	if err != nil {
+		t.Fatalf("Start UDP: %v", err)
+	}
+
+	mgr.mu.Lock()
+	tun := mgr.tunnels[portshare.CanonicalKey("", "valheim")]
+	mgr.mu.Unlock()
+	if tun == nil {
+		t.Fatalf("expected activeTunnel in manager")
+	}
+
+	flowCounts := func() (byLocal, byFlow int) {
+		tun.mu.Lock()
+		defer tun.mu.Unlock()
+		return len(tun.udpByLocal), len(tun.udpByFlow)
+	}
+
+	waitUIDChecks := func(want int32) {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for uidCheckCalls.Load() < want {
+			select {
+			case <-uidCheckedCh:
+			case <-deadline:
+				t.Fatalf("timed out waiting for uidCheckCalls >= %d (got %d)", want, uidCheckCalls.Load())
+			}
+		}
+	}
+
+	client, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(info.LocalPorts[0])})
+	if err != nil {
+		t.Fatalf("dial local udp: %v", err)
+	}
+	defer client.Close()
+
+	sendAndExpectEcho := func(payload string) {
+		t.Helper()
+		if _, err := client.Write([]byte(payload)); err != nil {
+			t.Fatalf("write %q: %v", payload, err)
+		}
+		_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var buf [256]byte
+		n, err := client.Read(buf[:])
+		if err != nil {
+			t.Fatalf("read echo for %q: %v", payload, err)
+		}
+		if got, want := string(buf[:n]), "ECHO:"+payload; got != want {
+			t.Fatalf("echo = %q, want %q", got, want)
+		}
+	}
+
+	// --- Case (a): Idle gap >= UDPUIDReverifyGap (5s) triggers UID re-verification ---
+	// T=0s: initial packet creates flow (UID check #1).
+	setFakeNow(0)
+	sendAndExpectEcho("P1")
+	if got := uidCheckCalls.Load(); got != 1 {
+		t.Fatalf("after P1 uidCheckCalls = %d, want 1", got)
+	}
+
+	// T=4s (< 5s gap, < 10s interval): no re-verify needed.
+	setFakeNow(4 * time.Second)
+	sendAndExpectEcho("P2")
+	if got := uidCheckCalls.Load(); got != 1 {
+		t.Fatalf("after P2 (4s gap) uidCheckCalls = %d, want 1", got)
+	}
+
+	// T=9s (5s idle gap >= 5s, 9s < 10s interval): passing re-verify keeps existing flowID.
+	setFakeNow(9 * time.Second)
+	sendAndExpectEcho("P3")
+	if got := uidCheckCalls.Load(); got != 2 {
+		t.Fatalf("after P3 (5s idle gap) uidCheckCalls = %d, want 2", got)
+	}
+	mu.Lock()
+	if len(seenFlowIDs) != 3 || seenFlowIDs[0] != seenFlowIDs[2] {
+		t.Fatalf("expected passing re-verify to preserve flowID, got %v", seenFlowIDs)
+	}
+	mu.Unlock()
+
+	// T=14s (5s idle gap >= 5s): mock VerifyLoopbackUDPPeer now fails (different OS UID) ->
+	// packet MUST be dropped and flow MUST be evicted from both maps!
+	rejectUID.Store(true)
+	setFakeNow(14 * time.Second)
+	mu.Lock()
+	framesBeforeGapDrop := seenFrames
+	mu.Unlock()
+	if _, err := client.Write([]byte("HIJACK-GAP")); err != nil {
+		t.Fatalf("write HIJACK-GAP: %v", err)
+	}
+	waitUIDChecks(3)
+	// Wait briefly to confirm eviction has completed and no echo arrives.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		bl, bf := flowCounts()
+		if bl == 0 && bf == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if bl, bf := flowCounts(); bl != 0 || bf != 0 {
+		t.Fatalf("flow was not evicted after idle-gap UID failure: byLocal=%d byFlow=%d", bl, bf)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	var dropBuf [64]byte
+	if _, rerr := client.Read(dropBuf[:]); rerr == nil {
+		t.Fatalf("expected dropped packet after idle-gap UID failure to receive no echo")
+	}
+	mu.Lock()
+	if seenFrames != framesBeforeGapDrop {
+		t.Fatalf("packet forwarded to mesh despite idle-gap UID failure: seenFrames %d -> %d", framesBeforeGapDrop, seenFrames)
+	}
+	mu.Unlock()
+
+	// --- Case (b): Continuous active traffic triggers periodic UID re-verify at >= UDPUIDReverifyInterval (10s) ---
+	rejectUID.Store(false)
+	setFakeNow(20 * time.Second)
+	sendAndExpectEcho("C1") // Creates fresh flow (UID check #4), lastUIDCheck = 20s.
+	if got := uidCheckCalls.Load(); got != 4 {
+		t.Fatalf("after C1 uidCheckCalls = %d, want 4", got)
+	}
+
+	// Send continuous packets every 3s (< 5s gap) up to 29s (< 10s interval) -> zero extra UID checks.
+	for i, off := range []time.Duration{23 * time.Second, 26 * time.Second, 29 * time.Second} {
+		setFakeNow(off)
+		sendAndExpectEcho(fmt.Sprintf("C%d", i+2))
+	}
+	if got := uidCheckCalls.Load(); got != 4 {
+		t.Fatalf("during continuous traffic <10s uidCheckCalls = %d, want 4", got)
+	}
+
+	// Advance only 1s to T=30s (1s < 5s gap, but 30s - 20s = 10s >= UDPUIDReverifyInterval)
+	// with failing UID check -> packet MUST be dropped and flow MUST be evicted!
+	rejectUID.Store(true)
+	setFakeNow(30 * time.Second)
+	mu.Lock()
+	framesBeforeIntervalDrop := seenFrames
+	mu.Unlock()
+	if _, err := client.Write([]byte("HIJACK-INTERVAL")); err != nil {
+		t.Fatalf("write HIJACK-INTERVAL: %v", err)
+	}
+	waitUIDChecks(5)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		bl, bf := flowCounts()
+		if bl == 0 && bf == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if bl, bf := flowCounts(); bl != 0 || bf != 0 {
+		t.Fatalf("flow was not evicted after periodic-interval UID failure: byLocal=%d byFlow=%d", bl, bf)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	if _, rerr := client.Read(dropBuf[:]); rerr == nil {
+		t.Fatalf("expected dropped packet after periodic-interval UID failure to receive no echo")
+	}
+	mu.Lock()
+	if seenFrames != framesBeforeIntervalDrop {
+		t.Fatalf("packet forwarded to mesh despite periodic-interval UID failure: seenFrames %d -> %d", framesBeforeIntervalDrop, seenFrames)
+	}
+	mu.Unlock()
+}

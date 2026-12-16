@@ -328,6 +328,9 @@ func (rt *Router) SweepRevokedSessionsWithSelf(verifier share.PenLockVerifier, s
 
 	closed := rt.sessions.Sweep(func(route, subPen string, nodePub [penlock.PubKeySize]byte, _ string) bool {
 		if nodePub == ([penlock.PubKeySize]byte{}) {
+			if subPen != "" || (zone != "" && route != "" && route != consoleFQDN && share.ExtractRouteSubPenLabel(route, zone) != "") {
+				return false
+			}
 			return true
 		}
 		vd, err := verifier.VerifyShareCaller(nodePub, nowUnix)
@@ -336,7 +339,7 @@ func (rt *Router) SweepRevokedSessionsWithSelf(verifier share.PenLockVerifier, s
 		}
 		effSubPen := subPen
 		if effSubPen == "" && zone != "" && route != "" && route != consoleFQDN {
-			if label2 := share.ExtractRouteSubPenLabel(route, zone); label2 != "" && verifier.KnownSubPenForLabel(label2) {
+			if label2 := share.ExtractRouteSubPenLabel(route, zone); label2 != "" && (verifier.KnownSubPenForLabel(label2) || !verifier.IsVerifiedMemberHandle(label2)) {
 				effSubPen = label2
 			}
 		}

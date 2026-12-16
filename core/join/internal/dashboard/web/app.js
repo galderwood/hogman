@@ -193,6 +193,9 @@
     // Port share Pen Lock SAS approval modal state
     pendingApprovePortShare: null,
     approvePortShareInFlight: false,
+    // Site & console-site Pen Lock SAS approval modal state
+    pendingApproveSite: null,
+    approveSiteInFlight: false,
     // Monotonic request guards
     penReqSeq: 0,
     machineReqSeq: 0,
@@ -512,9 +515,6 @@
     approvePSScope: document.getElementById("approve-ps-scope"),
     approvePSTarget: document.getElementById("approve-ps-target"),
     approvePSServer: document.getElementById("approve-ps-server"),
-    approvePSSASRow: document.getElementById("approve-ps-sas-row"),
-    approvePSSASCode: document.getElementById("approve-ps-sas-code"),
-    approvePSSASWords: document.getElementById("approve-ps-sas-words"),
     approvePSSASInput: document.getElementById("approve-ps-sas-input"),
     approvePSConfirmPortWrap: document.getElementById("approve-ps-confirm-port-wrap"),
     approvePSConfirmPortReason: document.getElementById("approve-ps-confirm-port-reason"),
@@ -524,6 +524,17 @@
     approvePSError: document.getElementById("approve-ps-error"),
     approvePSCancel: document.getElementById("approve-ps-cancel"),
     approvePSSubmit: document.getElementById("approve-ps-submit"),
+
+    // Site Pen Lock SAS approval modal
+    approveSiteModal: document.getElementById("approve-site-modal"),
+    approveSiteModalClose: document.getElementById("approve-site-modal-close"),
+    approveSiteForm: document.getElementById("approve-site-form"),
+    approveSiteFQDN: document.getElementById("approve-site-fqdn"),
+    approveSiteServer: document.getElementById("approve-site-server"),
+    approveSiteSASInput: document.getElementById("approve-site-sas-input"),
+    approveSiteError: document.getElementById("approve-site-error"),
+    approveSiteCancel: document.getElementById("approve-site-cancel"),
+    approveSiteSubmit: document.getElementById("approve-site-submit"),
   };
 
   // --- Safe DOM & Formatting Helpers ---
@@ -1443,10 +1454,6 @@
       : (raw.console_short_name || raw.short_name || shortNameFromFQDN(consoleFQDN, zone));
     const hostname = raw.device_name || raw.hostname || "";
     const displayName = raw.display_name || raw.note || hostname || shortName || "Server";
-    const siteSASCode = raw.site_sas_code || raw.site_sas || raw.console_site_sas || "";
-    const siteSASWords = Array.isArray(raw.site_sas_words)
-      ? raw.site_sas_words.join(" · ")
-      : String(raw.site_sas_words || "");
     const rawRmID = raw.remove_device_id !== undefined ? raw.remove_device_id : (raw.device_id || raw.id);
     const removeDeviceID = rawRmID && Number(rawRmID) > 0 ? Number(rawRmID) : null;
     const nodePubKeyHex = String(raw.node_pubkey_hex || "").trim().toLowerCase();
@@ -1466,8 +1473,6 @@
       online: Boolean(raw.online),
       lastSeen: raw.last_seen || "",
       needsSiteApproval: sharesOnly ? false : Boolean(raw.needs_site_approval),
-      siteSASCode,
-      siteSASWords,
       serverTarget: raw.server_target || nodePubKeyHex || raw.node_key || hostname,
       platform: raw.platform || "",
     };
@@ -1522,7 +1527,7 @@
       canManage: raw.can_manage !== false,
       penLockVerified: raw.pen_lock_verified !== undefined ? Boolean(raw.pen_lock_verified) : true,
       needsSiteApproval: Boolean(raw.needs_site_approval),
-      siteSASCode: raw.site_sas_code || raw.site_sas || "",
+      deviceName: String(raw.device_name || raw.server_name || "").trim(),
       serverTarget: raw.server_target || raw.server_node_key || raw.node_pubkey_hex || raw.device_name || "",
       removeDeviceID,
     };
@@ -1580,8 +1585,6 @@
       canManage: raw.can_manage !== false,
       penLockVerified: raw.pen_lock_verified !== undefined ? Boolean(raw.pen_lock_verified) : true,
       needsApproval: Boolean(raw.needs_approval),
-      portShareSASCode: String(raw.port_share_sas_code || "").trim(),
-      portShareSASWords: String(raw.port_share_sas_words || "").trim(),
       tunnel,
     };
   }
@@ -1944,6 +1947,7 @@
     closeDangerConfirmModal();
     closeCreateSubPenModal();
     closeApprovePortShareModal();
+    closeApproveSiteModal();
   }
 
   // --- Pending Approval Cards (used on Servers & Devices views) ---
@@ -2270,11 +2274,6 @@
       hint.appendChild(el("code", "", shareCmd));
       hint.appendChild(document.createTextNode("."));
       left.appendChild(hint);
-    } else if (!m.sharesOnly && m.needsSiteApproval && m.siteSASCode) {
-      const sasLine = el("div", "sas-line");
-      sasLine.appendChild(el("span", "muted", "Verification code:"));
-      sasLine.appendChild(el("span", "sas-code", m.siteSASCode));
-      left.appendChild(sasLine);
     }
 
     const right = el("div", "row-right");
@@ -2287,23 +2286,14 @@
         approveBtn.disabled = true;
         approveBtn.title = "Use your main device with Pen Lock signing enabled to approve.";
       } else {
-        approveBtn.addEventListener("click", async () => {
-          approveBtn.disabled = true;
-          approveBtn.textContent = "Approving…";
-          try {
-            await apiPost(penAPI("/approve-site"), {
-              fqdn: m.consoleFQDN,
-              server_target: m.serverTarget,
-              verified_site_sas: m.siteSASCode,
-            });
-            showToast("Approved " + m.displayName + ".");
-            await refreshCurrentPen(true);
-            loadMyServers(true);
-          } catch (err) {
-            showToast("Could not approve: " + err.message, { isError: true });
-            approveBtn.disabled = false;
-            approveBtn.textContent = "Approve";
-          }
+        approveBtn.addEventListener("click", () => {
+          openApproveSiteModal({
+            fqdn: m.consoleFQDN,
+            serverTarget: m.serverTarget,
+            serverName: m.displayName || m.hostname || m.shortName,
+            label: m.displayName,
+            reloadServers: true,
+          });
         });
       }
       right.appendChild(approveBtn);
@@ -2466,16 +2456,6 @@
     if (metaParts.length) {
       meta.appendChild(el("span", "", metaParts.join(" · ")));
       left.appendChild(meta);
-    }
-
-    if (ps.needsApproval && ps.portShareSASCode) {
-      const sasLine = el("div", "sas-line");
-      sasLine.appendChild(el("span", "muted", "Verification code:"));
-      sasLine.appendChild(el("span", "sas-code", ps.portShareSASCode));
-      if (ps.portShareSASWords) {
-        sasLine.appendChild(el("span", "muted", "(" + ps.portShareSASWords + ")"));
-      }
-      left.appendChild(sasLine);
     }
 
     if (isTunnelActive && tunnel.localAddr) {
@@ -2820,13 +2800,6 @@
     if (s.member) meta.appendChild(el("span", "", "· run by " + s.member));
     left.appendChild(meta);
 
-    if (s.needsSiteApproval && s.siteSASCode) {
-      const sasLine = el("div", "sas-line");
-      sasLine.appendChild(el("span", "muted", "Verification code:"));
-      sasLine.appendChild(el("span", "sas-code", s.siteSASCode));
-      left.appendChild(sasLine);
-    }
-
     const right = el("div", "row-right");
     if (s.needsSiteApproval) {
       const approveBtn = el("button", "btn btn-primary btn-sm", "Approve site");
@@ -2835,22 +2808,14 @@
         approveBtn.disabled = true;
         approveBtn.title = "Use your main device with Pen Lock signing enabled to approve.";
       } else {
-        approveBtn.addEventListener("click", async () => {
-          approveBtn.disabled = true;
-          approveBtn.textContent = "Approving…";
-          try {
-            await apiPost(penAPI("/approve-site"), {
-              fqdn: s.fqdn,
-              server_target: s.serverTarget,
-              verified_site_sas: s.siteSASCode,
-            });
-            showToast("Approved " + (s.shortName || s.fqdn) + ".");
-            await refreshCurrentPen(true);
-          } catch (err) {
-            showToast("Could not approve site: " + err.message, { isError: true });
-            approveBtn.disabled = false;
-            approveBtn.textContent = "Approve site";
-          }
+        approveBtn.addEventListener("click", () => {
+          openApproveSiteModal({
+            fqdn: s.fqdn,
+            serverTarget: s.serverTarget,
+            serverName: s.deviceName || "",
+            label: s.shortName || s.fqdn,
+            reloadServers: false,
+          });
         });
       }
       right.appendChild(approveBtn);
@@ -6002,7 +5967,8 @@
       !els.portModal.hidden ||
       !els.dangerConfirmModal.hidden ||
       (els.createSubpenModal && !els.createSubpenModal.hidden) ||
-      Boolean(state.pendingApprovePortShare)
+      Boolean(state.pendingApprovePortShare) ||
+      Boolean(state.pendingApproveSite)
     ) {
       return true;
     }
@@ -7266,13 +7232,6 @@
     if (els.approvePSServer) {
       els.approvePSServer.textContent = ps.deviceName || (ps.nodePubKeyHex ? ps.nodePubKeyHex.slice(0, 12) + "…" : "Unknown server");
     }
-    if (els.approvePSSASRow) {
-      els.approvePSSASRow.hidden = !ps.portShareSASCode;
-    }
-    if (els.approvePSSASCode) els.approvePSSASCode.textContent = ps.portShareSASCode || "";
-    if (els.approvePSSASWords) {
-      els.approvePSSASWords.textContent = ps.portShareSASWords ? "(" + ps.portShareSASWords + ")" : "";
-    }
     if (els.approvePSSASInput) els.approvePSSASInput.value = "";
 
     const sensitive = findConfirmationPorts(ps.ports);
@@ -7297,6 +7256,7 @@
 
   function closeApprovePortShareModal() {
     setApprovePortShareBusy(false);
+    if (els.approvePSSASInput) els.approvePSSASInput.value = "";
     if (els.approvePortShareModal) els.approvePortShareModal.hidden = true;
     state.pendingApprovePortShare = null;
   }
@@ -7329,15 +7289,8 @@
 
       const enteredSAS = normalizeSASInputClient(els.approvePSSASInput ? els.approvePSSASInput.value : "");
       if (!enteredSAS) {
-        showApproveErr("Enter the 6-digit verification code shown on the server (for example: 123-456).");
+        showApproveErr("Enter the 6-digit verification code shown on the server terminal (for example: 123-456).");
         return;
-      }
-      if (ps.portShareSASCode) {
-        const expectedSAS = normalizeSASInputClient(ps.portShareSASCode);
-        if (expectedSAS && enteredSAS !== expectedSAS) {
-          showApproveErr("Verification code does not match. Confirm the code shown on the server before approving.");
-          return;
-        }
       }
       const sensitive = findConfirmationPorts(ps.ports);
       const confirmPortChecked = Boolean(els.approvePSConfirmPort && els.approvePSConfirmPort.checked);
@@ -7378,9 +7331,117 @@
     });
   }
 
+  function resolveSiteServerLabel(site) {
+    if (site && site.serverName) return site.serverName;
+    const rawTarget = String((site && site.serverTarget) || "").trim();
+    const normHex = rawTarget.toLowerCase().replace(/^nodekey:/, "");
+    const machinesRaw = state.overview && Array.isArray(state.overview.machines) ? state.overview.machines : [];
+    for (const rawM of machinesRaw) {
+      if (!rawM || typeof rawM !== "object") continue;
+      const m = normalizeMachine(rawM, state.activeZone);
+      const mTargetHex = String(m.serverTarget || "").trim().toLowerCase().replace(/^nodekey:/, "");
+      if (
+        (normHex && (m.nodePubKeyHex === normHex || mTargetHex === normHex)) ||
+        (rawTarget && (m.hostname === rawTarget || m.displayName === rawTarget || m.serverTarget === rawTarget))
+      ) {
+        return m.displayName || m.hostname || m.shortName || rawTarget;
+      }
+    }
+    if (PUBKEY_HEX64_RE.test(normHex)) {
+      return normHex.slice(0, 12) + "…";
+    }
+    return rawTarget || "Unknown server";
+  }
+
+  function setApproveSiteBusy(busy) {
+    state.approveSiteInFlight = busy;
+    if (els.approveSiteCancel) els.approveSiteCancel.disabled = busy;
+    if (els.approveSiteModalClose) els.approveSiteModalClose.disabled = busy;
+    if (els.approveSiteSubmit) {
+      setSubmitButtonBusy(els.approveSiteSubmit, busy, "Approve site", "Approving…");
+      els.approveSiteSubmit.disabled = busy;
+    }
+  }
+
+  function openApproveSiteModal(site) {
+    if (!els.approveSiteModal || !site) return;
+    state.pendingApproveSite = site;
+    if (els.approveSiteFQDN) els.approveSiteFQDN.textContent = site.fqdn || "";
+    if (els.approveSiteServer) els.approveSiteServer.textContent = resolveSiteServerLabel(site);
+    if (els.approveSiteSASInput) els.approveSiteSASInput.value = "";
+    if (els.approveSiteError) {
+      els.approveSiteError.textContent = "";
+      els.approveSiteError.hidden = true;
+    }
+    setApproveSiteBusy(false);
+    els.approveSiteModal.hidden = false;
+    if (els.approveSiteSASInput) els.approveSiteSASInput.focus();
+  }
+
+  function closeApproveSiteModal() {
+    setApproveSiteBusy(false);
+    if (els.approveSiteSASInput) els.approveSiteSASInput.value = "";
+    if (els.approveSiteModal) els.approveSiteModal.hidden = true;
+    state.pendingApproveSite = null;
+  }
+
+  if (els.approveSiteModal) {
+    els.approveSiteModal.hidden = true;
+  }
+  if (els.approveSiteModalClose) {
+    els.approveSiteModalClose.addEventListener("click", () => {
+      if (!state.approveSiteInFlight) closeApproveSiteModal();
+    });
+  }
+  if (els.approveSiteCancel) {
+    els.approveSiteCancel.addEventListener("click", () => {
+      if (!state.approveSiteInFlight) closeApproveSiteModal();
+    });
+  }
+  if (els.approveSiteForm) {
+    els.approveSiteForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (state.approveSiteInFlight || !state.pendingApproveSite) return;
+      const target = state.pendingApproveSite;
+      const showSiteApproveErr = (msg) => {
+        if (els.approveSiteError) {
+          els.approveSiteError.textContent = msg;
+          els.approveSiteError.hidden = false;
+        }
+      };
+      if (els.approveSiteError) els.approveSiteError.hidden = true;
+
+      const enteredSAS = normalizeSASInputClient(els.approveSiteSASInput ? els.approveSiteSASInput.value : "");
+      if (!enteredSAS) {
+        showSiteApproveErr("Enter the 6-digit verification code shown on the server terminal (for example: 123-456).");
+        return;
+      }
+
+      setApproveSiteBusy(true);
+      try {
+        await apiPost(penAPI("/approve-site"), {
+          fqdn: target.fqdn,
+          server_target: target.serverTarget,
+          verified_site_sas: enteredSAS,
+        });
+        closeApproveSiteModal();
+        showToast("Approved " + (target.label || target.fqdn) + ".");
+        await refreshCurrentPen(true);
+        if (target.reloadServers) {
+          loadMyServers(true);
+        }
+      } catch (err) {
+        showSiteApproveErr(err.message || "Could not approve site.");
+        setApproveSiteBusy(false);
+      }
+    });
+  }
+
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (state.pendingApprovePortShare) {
+    if (state.pendingApproveSite) {
+      if (!state.approveSiteInFlight) closeApproveSiteModal();
+    } else if (state.pendingApprovePortShare) {
       if (!state.approvePortShareInFlight) closeApprovePortShareModal();
     } else if (!els.dangerConfirmModal.hidden) {
       if (!state.dangerShareInFlight) closeDangerConfirmModal();

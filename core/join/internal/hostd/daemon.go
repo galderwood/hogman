@@ -4016,6 +4016,13 @@ func (a *penLockManagerAdapter) KnownSubPenForLabel(label string) bool {
 	return a.mgr.KnownSubPenForLabel(label)
 }
 
+func (a *penLockManagerAdapter) IsVerifiedMemberHandle(label string) bool {
+	if a == nil || a.mgr == nil {
+		return false
+	}
+	return a.mgr.IsVerifiedMemberHandle(label)
+}
+
 func (a *penLockManagerAdapter) VerifyDevice(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
 	if a == nil || a.mgr == nil {
 		return verify.VerifiedDevice{}, verify.ErrAuthorityNotReady

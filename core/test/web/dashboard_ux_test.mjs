@@ -178,13 +178,27 @@ async function bootDashboard(opts = {}) {
     return byId.get(id);
   };
 
+  const docListeners = new Map();
   const doc = {
     hidden: false,
     getElementById: getById,
     createElement: (tag) => new FakeNode(tag),
     createTextNode: (text) => ({ nodeType: 3, textContent: String(text), children: [] }),
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) {
+      const list = docListeners.get(type) || [];
+      list.push(fn);
+      docListeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type) || [];
+      docListeners.set(type, list.filter((h) => h !== fn));
+    },
+  };
+  const dispatchDoc = async (type, event = {}) => {
+    const list = docListeners.get(type) || [];
+    for (const fn of list) {
+      await fn(event);
+    }
   };
 
   const storage = new Map();
@@ -322,7 +336,7 @@ async function bootDashboard(opts = {}) {
   await flushMicrotasks();
 
   assert.equal(byId.get('auth-banner')?.textContent || '', '', 'unexpected auth error during boot');
-  return { byId, overviewZones, machineOverviewCalls, apiCalls };
+  return { byId, overviewZones, machineOverviewCalls, apiCalls, dispatchDoc };
 }
 
 async function bootStandaloneConsole(servers) {
@@ -331,13 +345,27 @@ async function bootStandaloneConsole(servers) {
     if (!byId.has(id)) byId.set(id, new FakeNode('div', id));
     return byId.get(id);
   };
+  const docListeners = new Map();
   const doc = {
     hidden: false,
     getElementById: getById,
     createElement: (tag) => new FakeNode(tag),
     createTextNode: (text) => ({ nodeType: 3, textContent: String(text), children: [] }),
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) {
+      const list = docListeners.get(type) || [];
+      list.push(fn);
+      docListeners.set(type, list);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type) || [];
+      docListeners.set(type, list.filter((h) => h !== fn));
+    },
+  };
+  const dispatchDoc = async (type, event = {}) => {
+    const list = docListeners.get(type) || [];
+    for (const fn of list) {
+      await fn(event);
+    }
   };
   const win = {
     location: { protocol: 'https:', pathname: '/', search: '', hash: '' },
@@ -1123,6 +1151,15 @@ test('Sub-Pen view supports 1-click <=12 member chips, pending Site SAS approval
     onRequest: async ({ method, path: reqPath, body }) => {
       if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zone)}/approve-site`) {
         approveCalls.push(body);
+        if (body.verified_site_sas !== '739-104') {
+          return {
+            ok: false,
+            status: 400,
+            async json() {
+              return { ok: false, error: 'verified Site SAS does not match target site and server' };
+            },
+          };
+        }
         sitesState[0].needs_site_approval = false;
         subpensState[0].pending_site_count = 0;
         return { ok: true, status: 200, async json() { return { ok: true }; } };
@@ -1140,15 +1177,41 @@ test('Sub-Pen view supports 1-click <=12 member chips, pending Site SAS approval
   await signerRun.byId.get('sidebar-subpens-list').children[0].dispatch('click');
   await flushMicrotasks();
 
-  // Pending site approval card rendered with 6-digit SAS code and Approve site button.
+  // Pending site approval card NEVER displays expected SAS code; Approve site opens #approve-site-modal.
   const shareCard = signerRun.byId.get('subpen-shares-list').children[0];
   assert.equal(shareCard.classList.contains('row-card-amber'), true);
-  assert.match(collectText(shareCard), /739104/);
+  assert.doesNotMatch(collectText(shareCard), /739-?104/, 'pending site card must never display expected SAS');
   const approveSiteBtn = findButton(shareCard, 'Approve site');
   assert.ok(approveSiteBtn);
   await approveSiteBtn.dispatch('click');
   await flushMicrotasks();
-  assert.deepEqual(approveCalls, [{ fqdn: `mix.audio.${zone}`, server_target: 'srv-1', verified_site_sas: '739104' }]);
+  assert.equal(approveCalls.length, 0, 'clicking Approve site must open modal without auto-submitting SAS');
+  assert.equal(signerRun.byId.get('approve-site-modal').hidden, false);
+  assert.equal(signerRun.byId.get('approve-site-fqdn').textContent, `mix.audio.${zone}`);
+  assert.equal(signerRun.byId.get('approve-site-server').textContent, 'srv-1');
+  assert.equal(signerRun.byId.get('approve-site-sas-input').value, '', 'SAS input must never be pre-filled');
+
+  // Non-6-digit input fails local format check with zero API calls.
+  signerRun.byId.get('approve-site-sas-input').value = 'bad';
+  await signerRun.byId.get('approve-site-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(approveCalls.length, 0);
+  assert.equal(signerRun.byId.get('approve-site-error').hidden, false);
+
+  // Wrong 6-digit SAS is posted to server for server-side verification (never compared client-side).
+  signerRun.byId.get('approve-site-sas-input').value = '111-222';
+  await signerRun.byId.get('approve-site-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks();
+  assert.deepEqual(approveCalls, [{ fqdn: `mix.audio.${zone}`, server_target: 'srv-1', verified_site_sas: '111-222' }]);
+  assert.equal(signerRun.byId.get('approve-site-modal').hidden, false);
+  assert.match(signerRun.byId.get('approve-site-error').textContent, /does not match/);
+
+  // Owner-typed matching 6-digit SAS succeeds and closes modal.
+  signerRun.byId.get('approve-site-sas-input').value = '739104';
+  await signerRun.byId.get('approve-site-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks();
+  assert.deepEqual(approveCalls[1], { fqdn: `mix.audio.${zone}`, server_target: 'srv-1', verified_site_sas: '739-104' });
+  assert.equal(signerRun.byId.get('approve-site-modal').hidden, true);
 
   // <= 12 eligible members uses direct 1-click "+ dave" chip (search hidden).
   assert.equal(signerRun.byId.get('subpen-member-search-wrap').hidden, true);
@@ -1617,6 +1680,15 @@ test('dashboard Overview and Sub-Pen Games & Ports render Play/Stop toggle, Dire
       }
       if (method === 'POST' && reqPath === `${prefix}/approve-port-share`) {
         approveCalls.push(body);
+        if (body.verified_port_share_sas !== '482-910') {
+          return {
+            ok: false,
+            status: 400,
+            async json() {
+              return { ok: false, error: 'verified Port Share SAS does not match target port share and server' };
+            },
+          };
+        }
         portSharesState[1].needs_approval = false;
         portSharesState[1].pen_lock_verified = true;
         return { ok: true, status: 200, async json() { return { ok: true }; } };
@@ -1631,39 +1703,51 @@ test('dashboard Overview and Sub-Pen Games & Ports render Play/Stop toggle, Dire
   assert.equal(homeCards.length, 2);
   assert.doesNotMatch(collectText(byId.get('home-port-shares-list')), /raid-srv/);
 
-  // Approve pending-mc port share via out-of-band SAS confirmation modal (GS-CRIT-01).
+  // Approve pending-mc port share via out-of-band SAS confirmation modal (GS-CRIT-01 / I-126 #2).
   const pendingCard = homeCards[0];
   assert.match(collectText(pendingCard), /pending-mc/);
   assert.match(collectText(pendingCard), /Needs approval/);
-  assert.match(collectText(pendingCard), /482-910/);
+  assert.doesNotMatch(collectText(pendingCard), /482-?910/, 'pending port-share card must never display expected SAS code');
+  assert.doesNotMatch(collectText(pendingCard), /amber-cedar-falcon-river/, 'pending port-share card must never display expected SAS words');
   const approveBtn = findButton(pendingCard, 'Approve');
   assert.ok(approveBtn);
   await approveBtn.dispatch('click');
   await flushMicrotasks();
-  // Clicking Approve opens confirmation modal; does NOT immediately POST without SAS!
+  // Clicking Approve opens confirmation modal; NEVER displays or pre-fills expected SAS!
   assert.equal(approveCalls.length, 0);
   assert.equal(byId.get('approve-port-share-modal').hidden, false);
   assert.equal(byId.get('approve-ps-name').textContent, 'pending-mc');
   assert.equal(byId.get('approve-ps-scope').textContent, 'Pen');
   assert.match(byId.get('approve-ps-target').textContent, /TCP 25565/);
   assert.equal(byId.get('approve-ps-server').textContent, 'home-box');
-  assert.equal(byId.get('approve-ps-sas-code').textContent, '482-910');
-  assert.match(byId.get('approve-ps-sas-words').textContent, /amber-cedar-falcon-river/);
+  assert.equal(byId.get('approve-ps-sas-input').value, '', 'port-share SAS input must never be pre-filled');
+  assert.equal(byId.has('approve-ps-sas-code'), false, 'dashboard must not populate expected SAS code element');
+  assert.equal(byId.has('approve-ps-sas-words'), false, 'dashboard must not populate expected SAS words element');
 
-  // Submitting mismatched SAS is rejected locally with zero API calls.
-  byId.get('approve-ps-sas-input').value = '999-999';
+  // Non-6-digit input fails local format check with zero API calls.
+  byId.get('approve-ps-sas-input').value = 'not-digits';
   await byId.get('approve-port-share-form').dispatch('submit', { preventDefault() {} });
   await flushMicrotasks();
   assert.equal(approveCalls.length, 0);
   assert.equal(byId.get('approve-ps-error').hidden, false);
 
-  // Submitting matching 6-digit SAS posts /approve-port-share with verified_port_share_sas.
-  byId.get('approve-ps-sas-input').value = '482910';
+  // Submitting wrong 6-digit SAS is verified strictly server-side (never compared client-side).
+  byId.get('approve-ps-sas-input').value = '999-999';
   await byId.get('approve-port-share-form').dispatch('submit', { preventDefault() {} });
   await flushMicrotasks();
   assert.equal(approveCalls.length, 1);
-  assert.equal(approveCalls[0].name, 'pending-mc');
-  assert.equal(approveCalls[0].verified_port_share_sas, '482-910');
+  assert.equal(approveCalls[0].verified_port_share_sas, '999-999');
+  assert.equal(byId.get('approve-port-share-modal').hidden, false);
+  assert.equal(byId.get('approve-ps-error').hidden, false);
+  assert.match(byId.get('approve-ps-error').textContent, /does not match/);
+
+  // Submitting Owner-typed matching 6-digit SAS posts /approve-port-share and closes modal.
+  byId.get('approve-ps-sas-input').value = '482910';
+  await byId.get('approve-port-share-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(approveCalls.length, 2);
+  assert.equal(approveCalls[1].name, 'pending-mc');
+  assert.equal(approveCalls[1].verified_port_share_sas, '482-910');
   assert.equal(byId.get('approve-port-share-modal').hidden, true);
 
   // Click Play on valheim -> Direct P2P · 18 ms + Copy 127.0.0.1:2456 + Stop!
@@ -1960,12 +2044,153 @@ test('delegated 2-label parent-pen port shares render in dashboard while subpen 
   assert.equal(byId.get('subpen-port-shares-list').children.length, 0);
 });
 
-test('dashboard web assets enforce strict CSP hygiene (zero innerHTML, eval, or inline HTML handlers)', () => {
+test('I-126 #2: console-site approval modal hides expected SAS, posts only Owner-typed code, and closes on Escape or pen switch', async () => {
+  const zoneA = 'alpha.pens.example.test';
+  const zoneB = 'beta.pens.example.test';
+  const consoleFQDN = `c11223344556.${zoneA}`;
+  const approveCalls = [];
+  let machineNeedsApproval = true;
+
+  const makeOverview = (zone, shortName, machines) => ({
+    pen: { zone, short_name: shortName, pen_lock_enabled: true },
+    me: {
+      handle: 'alice',
+      role: 'owner',
+      is_owner: true,
+      is_admin: true,
+      can_sign_penlock: true,
+      can_approve_own_devices: true,
+      can_sign_sites: true,
+      owners: 1,
+    },
+    pending_count: machines.filter((m) => m.needs_site_approval).length,
+    pending_approvals: [],
+    machines,
+    sites: [],
+    port_shares: [],
+    subpens: [],
+    devices: [],
+    members: [{ handle: 'alice', uid: 'u1', role: 'owner', status: 'active', device_count: 1, is_self: true }],
+  });
+
+  const { byId, dispatchDoc } = await bootDashboard({
+    defaultZone: zoneA,
+    pens: [
+      { zone: zoneA, short_name: 'alpha', running: true, supports_dashboard: true, pending_count: 1 },
+      { zone: zoneB, short_name: 'beta', running: true, supports_dashboard: true, pending_count: 0 },
+    ],
+    getOverview: (zone) => {
+      if (zone === zoneB) {
+        return makeOverview(zoneB, 'beta', []);
+      }
+      return makeOverview(zoneA, 'alpha', [
+        {
+          console_fqdn: consoleFQDN,
+          short_name: 'c11223344556',
+          display_name: 'Studio Mac',
+          device_name: 'studio-mac',
+          node_pubkey_hex: 'ee'.repeat(32),
+          member: 'alice',
+          approved: true,
+          online: true,
+          can_manage: true,
+          needs_site_approval: machineNeedsApproval,
+          site_sas_code: '852-963',
+          site_sas_words: ['amber', 'birch', 'cedar', 'delta'],
+        },
+      ]);
+    },
+    onRequest: async ({ method, path: reqPath, body }) => {
+      if (method === 'POST' && reqPath === `/api/pens/${encodeURIComponent(zoneA)}/approve-site`) {
+        approveCalls.push(body);
+        if (body.verified_site_sas !== '852-963') {
+          return {
+            ok: false,
+            status: 400,
+            async json() {
+              return { ok: false, error: 'verified Site SAS does not match target site and server' };
+            },
+          };
+        }
+        machineNeedsApproval = false;
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
+      return null;
+    },
+  });
+
+  // 1. Server card must NEVER display expected console-site SAS code or words.
+  const serverCard = byId.get('servers-list').children[0];
+  assert.ok(serverCard);
+  assert.doesNotMatch(collectText(serverCard), /852-?963/, 'server card must not render expected site SAS code');
+  assert.doesNotMatch(collectText(serverCard), /amber.*birch/, 'server card must not render expected site SAS words');
+
+  // 2. Clicking Approve opens #approve-site-modal without auto-submitting or pre-filling SAS.
+  const approveBtn = findButton(serverCard, 'Approve');
+  assert.ok(approveBtn);
+  await approveBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(approveCalls.length, 0);
+  assert.equal(byId.get('approve-site-modal').hidden, false);
+  assert.equal(byId.get('approve-site-fqdn').textContent, consoleFQDN);
+  assert.equal(byId.get('approve-site-server').textContent, 'Studio Mac');
+  assert.equal(byId.get('approve-site-sas-input').value, '');
+
+  // 3. Pressing Escape closes #approve-site-modal cleanly.
+  await dispatchDoc('keydown', { key: 'Escape' });
+  await flushMicrotasks();
+  assert.equal(byId.get('approve-site-modal').hidden, true);
+
+  // 4. Re-open modal, then switch to pen beta -> resetPenTransientState closes #approve-site-modal!
+  await approveBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('approve-site-modal').hidden, false);
+
+  const betaBtn = byId.get('pen-switcher').children.find((c) => /beta/.test(collectText(c)));
+  assert.ok(betaBtn);
+  await betaBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('approve-site-modal').hidden, true);
+
+  // 5. Switch back to alpha, open modal, verify wrong SAS goes to server and matching Owner-typed SAS succeeds.
+  const alphaBtn = byId.get('pen-switcher').children.find((c) => /alpha/.test(collectText(c)));
+  assert.ok(alphaBtn);
+  await alphaBtn.dispatch('click');
+  await flushMicrotasks();
+  const approveBtnAgain = findButton(byId.get('servers-list').children[0], 'Approve');
+  assert.ok(approveBtnAgain);
+  await approveBtnAgain.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('approve-site-modal').hidden, false);
+
+  byId.get('approve-site-sas-input').value = '000-000';
+  await byId.get('approve-site-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(approveCalls.length, 1);
+  assert.equal(approveCalls[0].verified_site_sas, '000-000');
+  assert.equal(byId.get('approve-site-modal').hidden, false);
+  assert.equal(byId.get('approve-site-error').hidden, false);
+
+  byId.get('approve-site-sas-input').value = '852963';
+  await byId.get('approve-site-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(approveCalls.length, 2);
+  assert.deepEqual(approveCalls[1], {
+    fqdn: consoleFQDN,
+    server_target: 'ee'.repeat(32),
+    verified_site_sas: '852-963',
+  });
+  assert.equal(byId.get('approve-site-modal').hidden, true);
+});
+
+test('dashboard web assets enforce strict CSP hygiene (zero innerHTML, eval, or inline HTML handlers) and omit expected SAS display rows', () => {
   const htmlPath = path.resolve(__dirname, '../../join/internal/dashboard/web/index.html');
   const html = fs.readFileSync(htmlPath, 'utf8');
   assert.doesNotMatch(html, /\sstyle\s*=/i, 'dashboard index.html must not contain inline style attributes');
   assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/i, 'dashboard index.html must not contain inline scripts');
   assert.doesNotMatch(html, /\son[a-z]+\s*=/i, 'dashboard index.html must not contain inline on* event handlers');
+  assert.doesNotMatch(html, /id="approve-ps-sas-(row|code|words)"/, 'dashboard index.html must not contain expected port-share SAS display elements');
+  assert.match(html, /id="approve-site-modal"/, 'dashboard index.html must define #approve-site-modal');
   assert.doesNotMatch(DASHBOARD_APP_JS_SOURCE, /\b(innerHTML|outerHTML|insertAdjacentHTML)\b/, 'dashboard app.js must not use innerHTML');
   assert.doesNotMatch(DASHBOARD_APP_JS_SOURCE, /\beval\s*\(/, 'dashboard app.js must not use eval');
 });

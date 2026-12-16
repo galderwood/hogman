@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math"
 	"net/http"
@@ -57,7 +58,24 @@ const (
 	DefaultLockPinGuardInterval = 30 * time.Second
 
 	defaultControlHTTPTimeout = 15 * time.Second
+
+	// maxConflictEvidencePerSlot caps distinct same-seq conflicting blobs stored
+	// per conflict slot; additional distinct conflicts trigger explicit overflow
+	// counters and warnings instead of silent truncation.
+	maxConflictEvidencePerSlot = 4
 )
+
+func appendConflictEvidence(conflictsMap map[string][]string, key, canonB64 string) (added, overflow bool) {
+	conflicts := conflictsMap[key]
+	if slices.Contains(conflicts, canonB64) {
+		return false, false
+	}
+	if len(conflicts) >= maxConflictEvidencePerSlot {
+		return false, true
+	}
+	conflictsMap[key] = append(conflicts, canonB64)
+	return true, false
+}
 
 var (
 	// ErrLockPinViolation indicates the local TKA authority failed open, stopped
@@ -247,6 +265,8 @@ type SyncResult struct {
 	UpdatedPortShareAttestations int
 	UpdatedSubPenPolicies        int
 	RejectedArtifacts            int
+	ConflictOverflowCount        int
+	Warnings                     []string
 	ReconciledUploads            int
 	Reconciling                  bool
 	StaleWarning                 bool
@@ -1134,8 +1154,25 @@ func (m *Manager) ResolveVerifiedPortShare(subPenSlug, name string, nowUnix int6
 	candidates := CollectPortShareCandidates(m.state, key)
 	minSeq := m.state.MinObservedPortShareSeq[key]
 	subPenView := BuildSubPenPolicyViewFromPinState(m.state)
-	res, err := verify.ResolvePortShareWithSubPens(snap, m.rev, subPenSlug, name, candidates, minSeq, nowUnix, m.state.OwnerWatermarkUnix, subPenView)
-	if (err == nil || errors.Is(err, verify.ErrPortShareUnshared) || errors.Is(err, verify.ErrRevoked) || errors.Is(err, verify.ErrSubPenAccessDenied)) && res.HighestSeq > minSeq {
+	res, err := verify.ResolvePortShareWithDeviceAndSubPens(
+		snap,
+		m.rev,
+		subPenSlug,
+		name,
+		candidates,
+		func(nodePub [penlock.PubKeySize]byte, expectedMemberID string) (verify.VerifiedDevice, error) {
+			return m.state.ResolveVerifiedDeviceForMember(snap, m.rev, nodePub, expectedMemberID, nowUnix)
+		},
+		minSeq,
+		nowUnix,
+		m.state.OwnerWatermarkUnix,
+		subPenView,
+	)
+	if (err == nil ||
+		errors.Is(err, verify.ErrPortShareUnshared) ||
+		errors.Is(err, verify.ErrRevoked) ||
+		errors.Is(err, verify.ErrSubPenAccessDenied) ||
+		errors.Is(err, verify.ErrServerDeviceMismatch)) && res.HighestSeq > minSeq {
 		nextState := m.state.Clone()
 		nextState.ensureMaps()
 		nextState.MinObservedPortShareSeq[key] = res.HighestSeq
@@ -1146,19 +1183,11 @@ func (m *Manager) ResolveVerifiedPortShare(subPenSlug, name string, nowUnix int6
 		m.stateGen.Add(1)
 	}
 	if err != nil {
+		if errors.Is(err, verify.ErrServerDeviceMismatch) {
+			return verify.VerifiedPortShare{}, err
+		}
 		return res, err
 	}
-	dev, devErr := m.state.ResolveVerifiedDeviceForMember(snap, m.rev, res.NodePubKey, res.Attestation.MemberID, nowUnix)
-	if devErr != nil {
-		return verify.VerifiedPortShare{}, fmt.Errorf("%w: %v", verify.ErrServerDeviceMismatch, devErr)
-	}
-	if dev.Attestation.Kind != penlock.KindServer {
-		return verify.VerifiedPortShare{}, fmt.Errorf("%w: hosting device kind is %q, want %q", verify.ErrServerDeviceMismatch, dev.Attestation.Kind, penlock.KindServer)
-	}
-	if dev.Attestation.MemberID != res.Attestation.MemberID {
-		return verify.VerifiedPortShare{}, fmt.Errorf("%w: hosting server member_id does not match PortShareAttestation", verify.ErrServerDeviceMismatch)
-	}
-	res.Server = &dev
 	return res, nil
 }
 
@@ -1639,11 +1668,16 @@ func (m *Manager) BuildSubPenPolicyView(nowUnix int64) *verify.SubPenPolicyView 
 // (active or RevokeAll) in the manager's Pen Lock state. Unverified or
 // removed-key blobs never count as a known sub-pen.
 func (m *Manager) KnownSubPenForLabel(label string) bool {
+	label = strings.ToLower(strings.TrimSpace(label))
 	if m == nil || label == "" {
 		return false
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.knownSubPenForLabelLocked(label)
+}
+
+func (m *Manager) knownSubPenForLabelLocked(label string) bool {
 	if m.state == nil || !m.state.Enabled {
 		return false
 	}
@@ -1664,6 +1698,57 @@ func (m *Manager) KnownSubPenForLabel(label string) bool {
 		return false
 	}
 	return m.state.MinObservedSubPenSeq[label] > 0
+}
+
+// IsVerifiedMemberHandle reports whether label (lowercased) matches a non-empty
+// handle of any authentic, non-removed-key, non-revoked MemberDelegation or
+// DeviceAttestation in PinState. Always returns false when KnownSubPenForLabel(label)
+// is true, on lock-pin violations, or when an active revlog gap prevents verifying
+// member revocations.
+func (m *Manager) IsVerifiedMemberHandle(label string) bool {
+	label = strings.ToLower(strings.TrimSpace(label))
+	if m == nil || label == "" {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.pinViolationErr != nil || m.state == nil || !m.state.Enabled {
+		return false
+	}
+	if m.knownSubPenForLabelLocked(label) {
+		return false
+	}
+	snap, err := m.state.ToAuthoritySnapshot()
+	if err != nil || m.rev.HasActiveGap(snap) {
+		return false
+	}
+	for _, b64 := range m.state.MemberDelegations {
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil || len(raw) == 0 {
+			continue
+		}
+		del, ok := verify.IsAuthenticMemberDelegation(snap, m.rev, raw)
+		if !ok {
+			continue
+		}
+		if h := strings.ToLower(strings.TrimSpace(del.Handle)); h != "" && h == label {
+			return true
+		}
+	}
+	for _, b64 := range m.state.DeviceAttestations {
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil || len(raw) == 0 {
+			continue
+		}
+		att, ok := verify.IsAuthenticDeviceAttestation(snap, m.rev, raw)
+		if !ok {
+			continue
+		}
+		if h := strings.ToLower(strings.TrimSpace(att.Handle)); h != "" && h == label {
+			return true
+		}
+	}
+	return false
 }
 
 // VerifySubPenAccess cryptographically verifies that memberID is authorized
@@ -1793,6 +1878,16 @@ func (m *Manager) MergeLocalSubPenPolicy(raw []byte) error {
 						return verify.ErrSubPenSeqRollback
 					}
 					if p.PolicySeq == existingPolicy.PolicySeq && p.ContentHash() != existingPolicy.ContentHash() {
+						added, overflow := appendConflictEvidence(nextState.SubPenPolicyConflicts, p.Slug, canonB64)
+						if overflow {
+							slog.Warn("penlock/runtime: conflict evidence cap reached", "kind", "subpen_policy", "key", p.Slug, "seq", p.PolicySeq, "cap", maxConflictEvidencePerSlot)
+						} else if added {
+							if saveErr := m.savePinStateLocked(nextState); saveErr != nil {
+								return fmt.Errorf("penlock/runtime: persist local subpen policy conflict: %w", saveErr)
+							}
+							m.state = nextState
+							m.stateGen.Add(1)
+						}
 						return verify.ErrSubPenSeqConflict
 					}
 					if p.PolicySeq > existingPolicy.PolicySeq {
@@ -3011,9 +3106,13 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 						if p.PolicySeq == existingPolicy.PolicySeq {
 							if p.ContentHash() != existingPolicy.ContentHash() {
 								isConflict = true
-								conflicts := nextState.SubPenPolicyConflicts[p.Slug]
-								if !slices.Contains(conflicts, canonB64) && len(conflicts) < 4 {
-									nextState.SubPenPolicyConflicts[p.Slug] = append(conflicts, canonB64)
+								if _, overflow := appendConflictEvidence(nextState.SubPenPolicyConflicts, p.Slug, canonB64); overflow {
+									res.ConflictOverflowCount++
+									res.RejectedArtifacts++
+									msg := fmt.Sprintf("subpen_policy conflict evidence cap (%d) reached for %q at policy_seq=%d", maxConflictEvidencePerSlot, p.Slug, p.PolicySeq)
+									res.Warnings = append(res.Warnings, msg)
+									slog.Warn("penlock/runtime: conflict evidence cap reached", "kind", "subpen_policy", "key", p.Slug, "seq", p.PolicySeq, "cap", maxConflictEvidencePerSlot)
+									continue
 								}
 							} else if p.ExpiresAt < existingPolicy.ExpiresAt || (p.ExpiresAt == existingPolicy.ExpiresAt && p.IssuedAt < existingPolicy.IssuedAt) {
 								res.RejectedArtifacts++
@@ -3104,9 +3203,13 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 							// Distinct target/owner/override at the exact same site_seq:
 							// retain both candidates so ResolveSite fails closed with ErrSiteSeqConflict.
 							isConflict = true
-							conflicts := nextState.SiteAttestationConflicts[storeKey]
-							if !slices.Contains(conflicts, canonB64) && len(conflicts) < 4 {
-								nextState.SiteAttestationConflicts[storeKey] = append(conflicts, canonB64)
+							if _, overflow := appendConflictEvidence(nextState.SiteAttestationConflicts, storeKey, canonB64); overflow {
+								res.ConflictOverflowCount++
+								res.RejectedArtifacts++
+								msg := fmt.Sprintf("site_attestation conflict evidence cap (%d) reached for %q at site_seq=%d", maxConflictEvidencePerSlot, storeKey, vs.Attestation.SiteSeq)
+								res.Warnings = append(res.Warnings, msg)
+								slog.Warn("penlock/runtime: conflict evidence cap reached", "kind", "site_attestation", "key", storeKey, "seq", vs.Attestation.SiteSeq, "cap", maxConflictEvidencePerSlot)
+								continue
 							}
 						} else if vs.Attestation.IssuedAt < existingSite.IssuedAt {
 							res.RejectedArtifacts++
@@ -3229,9 +3332,13 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 								slices.Equal(vp.Attestation.Ports, existingPS.Ports)
 							if !sameBinding {
 								isConflict = true
-								conflicts := nextState.PortShareAttestationConflicts[storeKey]
-								if !slices.Contains(conflicts, canonB64) && len(conflicts) < 4 {
-									nextState.PortShareAttestationConflicts[storeKey] = append(conflicts, canonB64)
+								if _, overflow := appendConflictEvidence(nextState.PortShareAttestationConflicts, storeKey, canonB64); overflow {
+									res.ConflictOverflowCount++
+									res.RejectedArtifacts++
+									msg := fmt.Sprintf("port_share_attestation conflict evidence cap (%d) reached for %q at share_seq=%d", maxConflictEvidencePerSlot, storeKey, vp.Attestation.ShareSeq)
+									res.Warnings = append(res.Warnings, msg)
+									slog.Warn("penlock/runtime: conflict evidence cap reached", "kind", "port_share_attestation", "key", storeKey, "seq", vp.Attestation.ShareSeq, "cap", maxConflictEvidencePerSlot)
+									continue
 								}
 							} else if vp.Attestation.ExpiresAt < existingPS.ExpiresAt ||
 								(vp.Attestation.ExpiresAt == existingPS.ExpiresAt && vp.Attestation.IssuedAt < existingPS.IssuedAt) {
@@ -3259,6 +3366,10 @@ func (m *Manager) SyncFromControl(ctx context.Context, hc *http.Client, zone str
 			sawFreshVerified = true
 		}
 	}
+	// Intentionally resolve raw port-share attestations without requiring an
+	// active server DeviceAttestation so monotonic MinObservedPortShareSeq
+	// advances for tombstones and revoked-server winners even if the hosting
+	// server's DeviceAttestation is absent or revoked.
 	for key, info := range touchedPortShares {
 		cands := CollectPortShareCandidates(nextState, key)
 		minSeq := nextState.MinObservedPortShareSeq[key]
@@ -4008,6 +4119,11 @@ func IsActiveDirectSiteWinner(
 // IsActiveDirectPortShareWinner reports whether a cached direct Owner-signed
 // PortShareAttestation ps is STILL the authoritative winning binding for
 // ps.CanonicalKey() under st, snap, and rev.
+//
+// Intentionally inspects raw port-share attestations via ResolvePortShareWithSubPens
+// without requiring an active hosting server DeviceAttestation so tombstone and
+// auto-resign/carry-forward checks determine ShareSeq winner status even when
+// the hosting server is offline, unattested, or being rebound.
 func IsActiveDirectPortShareWinner(
 	st *PinState,
 	snap verify.AuthoritySnapshot,
@@ -4277,6 +4393,11 @@ func walkCanonicalChain(snap verify.AuthoritySnapshot) (map[[penlock.HashSize]by
 // IsRevivableDirectPortShareWinner reports whether a cached direct Owner-signed
 // PortShareAttestation ps is eligible to be revived (re-signed after expiry)
 // without resurrecting an unshared, migrated, or conflicting port share binding.
+//
+// Intentionally inspects raw port-share attestations without requiring an active
+// hosting server DeviceAttestation because revival runs after expiry/outage and
+// must still detect superseding tombstones, rebinds, or conflicts independently
+// of server device attestation status.
 func IsRevivableDirectPortShareWinner(
 	st *PinState,
 	snap verify.AuthoritySnapshot,

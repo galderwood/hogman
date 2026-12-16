@@ -939,22 +939,17 @@
       </div>
 
       <form id="approve-port-share-form" class="form-stack">
-        <p class="field-hint">Verify these details and the 6-digit verification code match the terminal output on the hosting server before signing.</p>
+        <p class="field-hint">Verify these details and enter the 6-digit verification code shown on the server terminal before signing.</p>
 
         <div class="callout">
           <div><strong>Share:</strong> <span id="approve-ps-name"></span></div>
           <div><strong>Scope:</strong> <span id="approve-ps-scope"></span></div>
           <div><strong>Target:</strong> <code id="approve-ps-target"></code></div>
           <div><strong>Server:</strong> <span id="approve-ps-server"></span></div>
-          <div id="approve-ps-sas-row" class="sas-line">
-            <span class="muted">Verification code:</span>
-            <span class="sas-code" id="approve-ps-sas-code"></span>
-            <span class="muted" id="approve-ps-sas-words"></span>
-          </div>
         </div>
 
         <div class="field">
-          <label for="approve-ps-sas-input">Enter 6-digit verification code from the server</label>
+          <label for="approve-ps-sas-input">Enter the 6-digit verification code shown on the server terminal</label>
           <input type="text" id="approve-ps-sas-input" class="input-mono" required placeholder="123-456" autocomplete="off" spellcheck="false">
         </div>
 
@@ -979,6 +974,37 @@
         <div class="modal-foot">
           <button type="button" class="btn btn-secondary" id="approve-ps-cancel">Cancel</button>
           <button type="submit" class="btn btn-primary" id="approve-ps-submit">Approve port share</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: APPROVE SITE (OUT-OF-BAND SAS VERIFICATION) -->
+  <div class="modal-backdrop" id="approve-site-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="approve-site-title">
+      <div class="modal-head">
+        <h3 id="approve-site-title">Approve site</h3>
+        <button type="button" class="icon-btn" id="approve-site-modal-close" aria-label="Close">&times;</button>
+      </div>
+
+      <form id="approve-site-form" class="form-stack">
+        <p class="field-hint">Verify these details and enter the 6-digit verification code shown on the server terminal before signing.</p>
+
+        <div class="callout">
+          <div><strong>Site:</strong> <code id="approve-site-fqdn"></code></div>
+          <div><strong>Server:</strong> <span id="approve-site-server"></span></div>
+        </div>
+
+        <div class="field">
+          <label for="approve-site-sas-input">Enter the 6-digit verification code shown on the server terminal</label>
+          <input type="text" id="approve-site-sas-input" class="input-mono" required placeholder="123-456" autocomplete="off" spellcheck="false">
+        </div>
+
+        <div id="approve-site-error" class="callout callout-red" role="alert" hidden></div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" id="approve-site-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="approve-site-submit">Approve site</button>
         </div>
       </form>
     </div>

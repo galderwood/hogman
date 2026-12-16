@@ -1837,3 +1837,205 @@ func TestGS_MED_11_And_INFO_02_Hardening(t *testing.T) {
 		}
 	})
 }
+
+// ---------------------------------------------------------------------------
+// I-126 #4: UDP Peer Auth Runs Before Route Lookup
+// ---------------------------------------------------------------------------
+
+func TestI126_04_UDPPeerAuthBeforeRouteLookup(t *testing.T) {
+	t.Parallel()
+
+	const zone = "alpha.pens.example.test"
+	udpPort, stopUDP := startLocalUDPEcho(t)
+	defer stopUDP()
+
+	topo := newFakeMeshTopology("100.64.0.2")
+	aliceIP := netip.MustParseAddr("100.64.0.40")
+	aliceKey := key.NewNode().Public()
+	topo.SetPeer(fakeMeshPeerRecord{
+		IP:      aliceIP,
+		Key:     aliceKey,
+		Handle:  "alice",
+		CurAddr: "198.51.100.40:51820",
+	})
+
+	relayedIP := netip.MustParseAddr("100.64.0.41")
+	relayedKey := key.NewNode().Public()
+	topo.SetPeer(fakeMeshPeerRecord{
+		IP:      relayedIP,
+		Key:     relayedKey,
+		Handle:  "bob",
+		CurAddr: "", // relayed peer
+	})
+
+	taggedIP := netip.MustParseAddr("100.64.0.42")
+	taggedKey := key.NewNode().Public()
+	topo.SetPeer(fakeMeshPeerRecord{
+		IP:      taggedIP,
+		Key:     taggedKey,
+		Handle:  "srv",
+		Tags:    []string{"tag:server"},
+		CurAddr: "198.51.100.42:51820",
+	})
+
+	pingCh := make(chan netip.Addr, 4)
+	topo.pingFn = func(_ context.Context, ip netip.Addr) (*ipnstate.PingResult, error) {
+		select {
+		case pingCh <- ip:
+		default:
+		}
+		// Keep peer relayed so negative relayed entry stays cached for packet 2.
+		return &ipnstate.PingResult{IP: ip.String(), DERPRegionID: 1}, nil
+	}
+
+	wgUDP := newFakeMeshPacketConn("100.64.0.2:41646")
+	srv := newPortShareServer(context.Background(), portShareServerConfig{
+		Zone:           zone,
+		SelfNodePubKey: penlock.NodePublicBytes(topo.selfKey),
+		Lookup:         topo.Lookup,
+		StatusFn:       topo.Status,
+		PingDisco:      topo.PingDisco,
+	})
+	valheimSpec := PortShareSpec{
+		Name:  "valheim",
+		Proto: portshare.ProtoUDP,
+		Ports: []uint16{udpPort},
+	}
+	srv.SetRoute(valheimSpec)
+	if err := srv.Start(nil, wgUDP, topo.selfIP); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	validSID := portshare.ComputeShareID(zone, "", "valheim")
+	unknownSID := portshare.ComputeShareID(zone, "", "nonexistent-udp-share")
+
+	makePkt := func(sid [portshare.ShareIDSize]byte, payload []byte) []byte {
+		pkt, err := portshare.EncodeUDPDatagram(nil, portshare.NewUDPHeader(sid, 0, 1), payload, true)
+		if err != nil {
+			t.Fatalf("EncodeUDPDatagram: %v", err)
+		}
+		return pkt
+	}
+
+	// Acquiring srv.routesMu.Lock() guarantees any call to srv.lookupRoute()
+	// would block instead of returning immediately.
+	assertNoRouteLookup := func(name string, fn func()) {
+		t.Helper()
+		srv.routesMu.Lock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fn()
+		}()
+		select {
+		case <-done:
+			srv.routesMu.Unlock()
+		case <-time.After(500 * time.Millisecond):
+			srv.routesMu.Unlock()
+			<-done
+			t.Fatalf("%s unexpectedly blocked on routesMu (called lookupRoute before peer auth)", name)
+		}
+	}
+
+	// 1. Non-mesh IP and Core IP (100.64.0.1) MUST be rejected before header decode,
+	//    route lookup, or authQueue enqueue.
+	beforeLookups := topo.lookups.Load()
+	validPkt := makePkt(validSID, []byte("probe"))
+	assertNoRouteLookup("non-mesh IP", func() {
+		srv.handleRawUDPDatagram(validPkt, &net.UDPAddr{IP: net.ParseIP("192.0.2.55"), Port: 41000})
+	})
+	assertNoRouteLookup("core IP 100.64.0.1", func() {
+		srv.handleRawUDPDatagram(validPkt, &net.UDPAddr{IP: net.ParseIP("100.64.0.1"), Port: 41000})
+	})
+	if topo.lookups.Load() != beforeLookups {
+		t.Fatalf("non-mesh/core UDP packets triggered peer Lookup (%d -> %d)", beforeLookups, topo.lookups.Load())
+	}
+
+	// 2. Unauthenticated (tagged) mesh peer probing a NON-EXISTENT ShareID MUST
+	//    still execute authenticatePeerLive BEFORE lookupRoute and populate the
+	//    negative auth cache without touching routesMu.
+	unknownPkt := makePkt(unknownSID, []byte("unauth-probe"))
+	taggedAddr := &net.UDPAddr{IP: net.ParseIP(taggedIP.String()), Port: 42000}
+	beforeTagged := topo.lookups.Load()
+	assertNoRouteLookup("unauthenticated peer processUDPAuthWork", func() {
+		hdr, err := portshare.DecodeUDPHeader(unknownPkt[:portshare.HeaderSize])
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.processUDPAuthWork(udpAuthWorkItem{
+			hdr:     hdr,
+			payload: unknownPkt[portshare.HeaderSize:],
+			raddr:   taggedAddr,
+			rip:     taggedIP,
+		})
+	})
+	if topo.lookups.Load() <= beforeTagged {
+		t.Fatal("expected authenticatePeerLive (Lookup) to run BEFORE lookupRoute for unauthenticated UDP peer")
+	}
+	cachedTagged, hit := srv.authCache.Get(taggedIP)
+	if !hit || cachedTagged.Allowed {
+		t.Fatalf("expected negatively cached auth entry for taggedIP, got (auth=%+v, hit=%v)", cachedTagged, hit)
+	}
+
+	// 3. Subsequent packet from negatively cached IP targeting a REAL route MUST
+	//    drop silently in handleRawUDPDatagram without touching lookupRoute or Lookup.
+	afterTagged := topo.lookups.Load()
+	assertNoRouteLookup("negatively cached peer hot-path drop", func() {
+		srv.handleRawUDPDatagram(validPkt, taggedAddr)
+	})
+	if topo.lookups.Load() != afterTagged {
+		t.Fatalf("negatively cached UDP peer triggered extra Lookup (%d -> %d)", afterTagged, topo.lookups.Load())
+	}
+
+	// 4. Relayed authorized peer probing a NON-EXISTENT ShareID MUST authenticate
+	//    and fire the bounded async PingDisco nudge BEFORE lookupRoute, and drop
+	//    subsequent packets on the hot path without touching lookupRoute.
+	relayedAddr := &net.UDPAddr{IP: net.ParseIP(relayedIP.String()), Port: 43000}
+	assertNoRouteLookup("relayed peer processUDPAuthWork", func() {
+		hdr, err := portshare.DecodeUDPHeader(unknownPkt[:portshare.HeaderSize])
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.processUDPAuthWork(udpAuthWorkItem{
+			hdr:     hdr,
+			payload: unknownPkt[portshare.HeaderSize:],
+			raddr:   relayedAddr,
+			rip:     relayedIP,
+		})
+	})
+	select {
+	case gotIP := <-pingCh:
+		if gotIP != relayedIP {
+			t.Fatalf("async PingDisco target = %v, want %v", gotIP, relayedIP)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected bounded async PingDisco nudge for relayed peer before route lookup")
+	}
+	assertNoRouteLookup("relayed peer hot-path drop", func() {
+		srv.handleRawUDPDatagram(validPkt, relayedAddr)
+	})
+
+	// 5. Oversized payload on peer cache miss drops without touching routesMu or Lookup.
+	oversized := make([]byte, portshare.HeaderSize+portshare.MaxFragmentedUDPPayload+1)
+	copy(oversized[:portshare.HeaderSize], validPkt[:portshare.HeaderSize])
+	missIP := netip.MustParseAddr("100.64.0.49")
+	beforeOversized := topo.lookups.Load()
+	assertNoRouteLookup("oversized payload on peer cache miss", func() {
+		srv.handleRawUDPDatagram(oversized, &net.UDPAddr{IP: net.ParseIP(missIP.String()), Port: 44000})
+	})
+	time.Sleep(40 * time.Millisecond)
+	if topo.lookups.Load() != beforeOversized {
+		t.Fatalf("oversized UDP payload triggered auth worker Lookup (%d -> %d)", beforeOversized, topo.lookups.Load())
+	}
+
+	// 6. Legitimate direct peer still succeeds end-to-end.
+	wgUDP.Inject(aliceIP.String()+":45000", makePkt(validSID, []byte("hello-udp")))
+	resp, ok := wgUDP.Recv(2 * time.Second)
+	if !ok {
+		t.Fatal("expected legitimate direct UDP peer to receive echo response")
+	}
+	if !bytes.Equal(resp.data[portshare.HeaderSize:], []byte("hello-udp")) {
+		t.Fatalf("echo payload = %q, want %q", resp.data[portshare.HeaderSize:], "hello-udp")
+	}
+}

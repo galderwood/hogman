@@ -193,6 +193,117 @@ func TestSASFingerprintAndWordlist(t *testing.T) {
 	}
 }
 
+func TestComputePortShareSAS(t *testing.T) {
+	var stateID [StateIDSize]byte
+	var nodePub [PubKeySize]byte
+	copy(stateID[:], testBytes(StateIDSize, 11))
+	copy(nodePub[:], testBytes(PubKeySize, 22))
+
+	base, err := ComputePortShareSAS("demo.example.net", stateID, nodePub, "", "valheim", "udp", []uint16{2456, 2457})
+	if err != nil {
+		t.Fatalf("ComputePortShareSAS(base): %v", err)
+	}
+	numericRE := regexp.MustCompile(`^\d{3}-\d{3}$`)
+	if !numericRE.MatchString(base.Numeric) {
+		t.Fatalf("unexpected numeric SAS format: %q", base.Numeric)
+	}
+	if len(strings.Split(base.WordsString(), "-")) != 4 {
+		t.Fatalf("unexpected words SAS: %q", base.WordsString())
+	}
+
+	// Determinism.
+	again, err := ComputePortShareSAS("demo.example.net", stateID, nodePub, "", "valheim", "udp", []uint16{2456, 2457})
+	if err != nil || again != base {
+		t.Fatalf("ComputePortShareSAS not deterministic: %+v vs %+v (err=%v)", again, base, err)
+	}
+
+	// Domain separation from ComputeDeviceSAS (tag 0) and ComputeSiteSAS (tag 1).
+	devSAS, err := ComputeDeviceSAS("demo.example.net", stateID, nodePub, KindServer)
+	if err != nil || devSAS.Digest == base.Digest {
+		t.Fatalf("PortShare SAS must differ from ComputeDeviceSAS")
+	}
+	siteSAS, err := ComputeSiteSAS("demo.example.net", stateID, nodePub, "valheim.demo.example.net")
+	if err != nil || siteSAS.Digest == base.Digest {
+		t.Fatalf("PortShare SAS must differ from ComputeSiteSAS")
+	}
+
+	// Sensitivity to every input field.
+	stateID2 := stateID
+	stateID2[0] ^= 0x01
+	nodePub2 := nodePub
+	nodePub2[0] ^= 0x01
+
+	variants := []struct {
+		label      string
+		penZone    string
+		stateID    [StateIDSize]byte
+		nodePub    [PubKeySize]byte
+		subPenSlug string
+		name       string
+		proto      string
+		ports      []uint16
+	}{
+		{"penZone", "other.example.net", stateID, nodePub, "", "valheim", "udp", []uint16{2456, 2457}},
+		{"tkaStateID", "demo.example.net", stateID2, nodePub, "", "valheim", "udp", []uint16{2456, 2457}},
+		{"nodePubKey", "demo.example.net", stateID, nodePub2, "", "valheim", "udp", []uint16{2456, 2457}},
+		{"subPenSlug", "demo.example.net", stateID, nodePub, "gamenight", "valheim", "udp", []uint16{2456, 2457}},
+		{"name", "demo.example.net", stateID, nodePub, "", "valheim.alice", "udp", []uint16{2456, 2457}},
+		{"proto", "demo.example.net", stateID, nodePub, "", "valheim", "tcp+udp", []uint16{2456, 2457}},
+		{"ports_single", "demo.example.net", stateID, nodePub, "", "valheim", "udp", []uint16{2456}},
+		{"ports_shifted", "demo.example.net", stateID, nodePub, "", "valheim", "udp", []uint16{2457, 2458}},
+	}
+	for _, tc := range variants {
+		got, err := ComputePortShareSAS(tc.penZone, tc.stateID, tc.nodePub, tc.subPenSlug, tc.name, tc.proto, tc.ports)
+		if err != nil {
+			t.Fatalf("ComputePortShareSAS(%s): %v", tc.label, err)
+		}
+		if got.Digest == base.Digest {
+			t.Fatalf("changing %s did not change PortShare SAS digest", tc.label)
+		}
+	}
+
+	// Confirmation-required ports (e.g. 25575 Minecraft RCON, 11434 Ollama) are allowed.
+	for _, confirmPort := range []uint16{25575, 11434} {
+		got, err := ComputePortShareSAS("demo.example.net", stateID, nodePub, "", "rcon", "tcp", []uint16{confirmPort})
+		if err != nil {
+			t.Fatalf("ComputePortShareSAS(confirm port %d) unexpected error: %v", confirmPort, err)
+		}
+		if got.Digest == base.Digest {
+			t.Fatalf("confirm port %d SAS unexpectedly equal to base", confirmPort)
+		}
+	}
+
+	// Invalid inputs rejected.
+	badCases := []struct {
+		label      string
+		penZone    string
+		subPenSlug string
+		name       string
+		proto      string
+		ports      []uint16
+	}{
+		{"uppercase_zone", "DEMO.example.net", "", "valheim", "udp", []uint16{2456}},
+		{"empty_name", "demo.example.net", "", "", "udp", []uint16{2456}},
+		{"reserved_name", "demo.example.net", "", "home", "udp", []uint16{2456}},
+		{"punycode_name", "demo.example.net", "", "xn--game", "udp", []uint16{2456}},
+		{"dotted_subpen_name", "demo.example.net", "gamenight", "mc.alice", "tcp", []uint16{25565}},
+		{"invalid_subpen_slug", "demo.example.net", "_", "mc", "tcp", []uint16{25565}},
+		{"invalid_proto", "demo.example.net", "", "valheim", "sctp", []uint16{2456}},
+		{"empty_ports", "demo.example.net", "", "valheim", "udp", nil},
+		{"too_many_ports", "demo.example.net", "", "valheim", "udp", []uint16{2456, 2457, 2458, 2459, 2460}},
+		{"privileged_port", "demo.example.net", "", "valheim", "tcp", []uint16{443}},
+		{"non_contiguous_ports", "demo.example.net", "", "valheim", "udp", []uint16{2456, 2458}},
+		{"descending_ports", "demo.example.net", "", "valheim", "udp", []uint16{2457, 2456}},
+		{"hard_blocked_port_postgres", "demo.example.net", "", "db", "tcp", []uint16{5432}},
+		{"hard_blocked_port_mux", "demo.example.net", "", "mux", "tcp", []uint16{41646}},
+	}
+	for _, tc := range badCases {
+		if _, err := ComputePortShareSAS(tc.penZone, stateID, nodePub, tc.subPenSlug, tc.name, tc.proto, tc.ports); err == nil {
+			t.Errorf("ComputePortShareSAS(%s): expected error, got nil", tc.label)
+		}
+	}
+}
+
 func TestTKABridgeRoundTripAndRealAuthority(t *testing.T) {
 	// 1. Lossless TLPrivate <-> Ed25519 conversion.
 	tl1 := key.NewTLPrivate()

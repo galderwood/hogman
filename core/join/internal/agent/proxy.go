@@ -229,6 +229,11 @@ func isRetryablePenLockSiteErr(err error) bool {
 }
 
 func (a *Agent) tryOnDemandPenLockSync(reqCtx context.Context) bool {
+	ran, _ := a.tryOnDemandPenLockSyncResult(reqCtx)
+	return ran
+}
+
+func (a *Agent) tryOnDemandPenLockSyncResult(reqCtx context.Context) (bool, error) {
 	syncFn := a.SyncPenLock
 	if syncFn == nil && a.PenLockMgr != nil {
 		syncFn = func(sctx context.Context) error {
@@ -241,7 +246,7 @@ func (a *Agent) tryOnDemandPenLockSync(reqCtx context.Context) bool {
 		}
 	}
 	if syncFn == nil {
-		return false
+		return false, nil
 	}
 	if reqCtx == nil {
 		reqCtx = context.Background()
@@ -251,15 +256,19 @@ func (a *Agent) tryOnDemandPenLockSync(reqCtx context.Context) bool {
 		a.penLockSyncMu.Unlock()
 		select {
 		case <-waitCh:
-			return true
+			a.penLockSyncMu.Lock()
+			lastErr := a.penLockLastSyncErr
+			a.penLockSyncMu.Unlock()
+			return true, lastErr
 		case <-reqCtx.Done():
-			return false
+			return false, reqCtx.Err()
 		}
 	}
 	now := a.now()
 	if !a.penLockLastSyncAt.IsZero() && now.Sub(a.penLockLastSyncAt) < agentOnDemandSyncInterval {
+		lastErr := a.penLockLastSyncErr
 		a.penLockSyncMu.Unlock()
-		return false
+		return false, lastErr
 	}
 	a.penLockLastSyncAt = now
 	done := make(chan struct{})
@@ -268,21 +277,26 @@ func (a *Agent) tryOnDemandPenLockSync(reqCtx context.Context) bool {
 
 	syncCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), agentOnDemandSyncTimeout)
 	go func() {
+		var syncErr error
 		defer func() {
 			cancel()
 			a.penLockSyncMu.Lock()
+			a.penLockLastSyncErr = syncErr
 			a.penLockSyncInFlight = nil
 			a.penLockSyncMu.Unlock()
 			close(done)
 		}()
-		_ = syncFn(syncCtx)
+		syncErr = syncFn(syncCtx)
 	}()
 
 	select {
 	case <-done:
-		return true
+		a.penLockSyncMu.Lock()
+		lastErr := a.penLockLastSyncErr
+		a.penLockSyncMu.Unlock()
+		return true, lastErr
 	case <-reqCtx.Done():
-		return false
+		return false, reqCtx.Err()
 	}
 }
 
@@ -753,6 +767,14 @@ func (a *Agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				st.Up = false
 				st.NeedsLogin = needsLogin
 				st.Error = liveErr
+				if needsLogin {
+					a.mu.Lock()
+					if !a.deleted {
+						a.needsLogin = true
+					}
+					a.mu.Unlock()
+					a.CloseTunnels()
+				}
 				a.NotifyControlFailure()
 			}
 		}

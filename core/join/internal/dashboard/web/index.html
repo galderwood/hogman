@@ -187,6 +187,17 @@
             <div id="sites-list" class="item-list"></div>
           </section>
 
+          <!-- 2B. GAMES & PORTS -->
+          <section id="home-port-shares-section" class="panel" aria-labelledby="home-port-shares-heading" hidden>
+            <div class="panel-head">
+              <div>
+                <h2 id="home-port-shares-heading">Games &amp; Ports</h2>
+                <p class="panel-sub">Direct peer-to-peer game servers and TCP/UDP ports shared with everyone in this pen.</p>
+              </div>
+            </div>
+            <div id="home-port-shares-list" class="item-list"></div>
+          </section>
+
           <!-- 3. SUB-PENS -->
           <section id="home-subpens-section" class="panel" aria-labelledby="home-subpens-heading" hidden>
             <div class="panel-head">
@@ -263,6 +274,17 @@
               </div>
             </div>
             <div id="subpen-shares-list" class="item-list"></div>
+          </section>
+
+          <!-- 1B. GAMES & PORTS IN THIS SUB-PEN -->
+          <section id="subpen-port-shares-section" class="panel" aria-labelledby="subpen-port-shares-heading" hidden>
+            <div class="panel-head">
+              <div>
+                <h2 id="subpen-port-shares-heading">Games &amp; Ports</h2>
+                <p class="panel-sub" id="subpen-port-shares-sub">Direct peer-to-peer game servers and TCP/UDP ports in this sub-pen.</p>
+              </div>
+            </div>
+            <div id="subpen-port-shares-list" class="item-list"></div>
           </section>
 
           <!-- 2. PEOPLE IN THIS SUB-PEN -->
@@ -768,10 +790,43 @@
       </div>
 
       <form id="port-share-form" class="form-stack">
-        <div class="field">
+        <div class="seg-control port-mode-switch" role="group" aria-label="Share type">
+          <button type="button" class="seg-btn active" id="port-mode-web" data-mode="web" aria-pressed="true">Web App (HTTPS)</button>
+          <button type="button" class="seg-btn" id="port-mode-game" data-mode="game" aria-pressed="false">Game / TCP-UDP Port</button>
+        </div>
+
+        <div class="field" id="port-web-target-field">
           <label for="port-target-input">Port or local address</label>
           <input type="text" id="port-target-input" required placeholder="8080 or http://localhost:8080" autocomplete="off" spellcheck="false">
           <p class="field-hint">Enter the port number or local address of the app running on this server.</p>
+        </div>
+
+        <div id="port-game-fields" class="form-stack-inner" hidden>
+          <div class="field" id="port-game-suggestions-field" hidden>
+            <label>Detected game &amp; UDP servers</label>
+            <div class="game-suggestion-chips" id="port-game-suggestions"></div>
+          </div>
+
+          <div class="invite-fields-grid">
+            <div class="field">
+              <label for="port-game-proto">Protocol</label>
+              <select id="port-game-proto">
+                <option value="udp">UDP</option>
+                <option value="tcp">TCP</option>
+                <option value="tcp+udp">TCP + UDP</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="port-game-ports">Port or range (1&ndash;4 ports)</label>
+              <input type="text" id="port-game-ports" class="input-mono" placeholder="25565 or 2456-2457" autocomplete="off" spellcheck="false">
+            </div>
+          </div>
+          <p class="field-hint">Single port (e.g. <code>25565</code>) or contiguous range up to 4 ports (e.g. <code>2456-2457</code>).</p>
+
+          <label class="toggle-label" id="port-game-fragmented-row">
+            <input type="checkbox" id="port-game-fragmented">
+            <span>Allow fragmented UDP packets (1472B max; off uses strict 1228B)</span>
+          </label>
         </div>
 
         <div class="field" id="share-port-pen-field" hidden>
@@ -780,7 +835,7 @@
         </div>
 
         <div class="field">
-          <label for="port-site-name">Site name</label>
+          <label for="port-site-name" id="port-site-name-label">Site name</label>
           <input type="text" id="port-site-name" required placeholder="media, dashboard, wiki" autocomplete="off" spellcheck="false">
           <p class="field-hint" id="port-url-preview">Letters, numbers, and dashes.</p>
         </div>
@@ -870,6 +925,60 @@
         <div class="modal-foot">
           <button type="button" class="btn btn-secondary" id="create-subpen-cancel">Cancel</button>
           <button type="submit" class="btn btn-primary" id="create-subpen-submit">Create sub-pen</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: APPROVE PORT SHARE (OUT-OF-BAND SAS VERIFICATION) -->
+  <div class="modal-backdrop" id="approve-port-share-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="approve-ps-title">
+      <div class="modal-head">
+        <h3 id="approve-ps-title">Approve game / port share</h3>
+        <button type="button" class="icon-btn" id="approve-ps-modal-close" aria-label="Close">&times;</button>
+      </div>
+
+      <form id="approve-port-share-form" class="form-stack">
+        <p class="field-hint">Verify these details and the 6-digit verification code match the terminal output on the hosting server before signing.</p>
+
+        <div class="callout">
+          <div><strong>Share:</strong> <span id="approve-ps-name"></span></div>
+          <div><strong>Scope:</strong> <span id="approve-ps-scope"></span></div>
+          <div><strong>Target:</strong> <code id="approve-ps-target"></code></div>
+          <div><strong>Server:</strong> <span id="approve-ps-server"></span></div>
+          <div id="approve-ps-sas-row" class="sas-line">
+            <span class="muted">Verification code:</span>
+            <span class="sas-code" id="approve-ps-sas-code"></span>
+            <span class="muted" id="approve-ps-sas-words"></span>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="approve-ps-sas-input">Enter 6-digit verification code from the server</label>
+          <input type="text" id="approve-ps-sas-input" class="input-mono" required placeholder="123-456" autocomplete="off" spellcheck="false">
+        </div>
+
+        <div id="approve-ps-confirm-port-wrap" class="callout callout-amber" hidden>
+          <div id="approve-ps-confirm-port-reason">This share exposes a sensitive port.</div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="approve-ps-confirm-port">
+            <span>I understand and want to approve this sensitive port</span>
+          </label>
+        </div>
+
+        <div id="approve-ps-rebind-wrap" class="callout callout-amber" hidden>
+          <div>This share name is already attested to a different server.</div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="approve-ps-rebind">
+            <span>Explicitly rebind this port share to the new server</span>
+          </label>
+        </div>
+
+        <div id="approve-ps-error" class="callout callout-red" role="alert" hidden></div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" id="approve-ps-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="approve-ps-submit">Approve port share</button>
         </div>
       </form>
     </div>

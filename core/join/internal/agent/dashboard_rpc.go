@@ -217,6 +217,7 @@ type DashboardOverviewDTO struct {
 	PendingApprovals []DashboardPendingApprovalDTO `json:"pending_approvals"`
 	Machines         []DashboardMachineDTO         `json:"machines"`
 	Sites            []DashboardSiteDTO            `json:"sites"`
+	PortShares       []DashboardPortShareDTO       `json:"port_shares"`
 	SubPens          []DashboardSubPenDTO          `json:"subpens"`
 	Devices          []DashboardDeviceDTO          `json:"devices"`
 	Members          []DashboardMemberDTO          `json:"members"`
@@ -1148,6 +1149,7 @@ func countPendingApprovalsFromOverview(
 	pendingApprovals []DashboardPendingApprovalDTO,
 	machines []DashboardMachineDTO,
 	sites []DashboardSiteDTO,
+	portShares []DashboardPortShareDTO,
 ) int {
 	count := len(pendingApprovals)
 	seenSites := make(map[string]bool)
@@ -1174,6 +1176,20 @@ func countPendingApprovalsFromOverview(
 				continue
 			}
 			seenSites[k] = true
+		}
+		count++
+	}
+	seenPortShares := make(map[string]bool)
+	for _, ps := range portShares {
+		if !ps.NeedsApproval {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(ps.SubPen)) + "/" + strings.ToLower(strings.TrimSpace(ps.Name))
+		if k != "/" {
+			if seenPortShares[k] {
+				continue
+			}
+			seenPortShares[k] = true
 		}
 		count++
 	}
@@ -1661,6 +1677,7 @@ func (a *Agent) executeDashboardOverview(
 	var (
 		rawDirEntries []dashboardDirectoryEntry
 		dirErr        error
+		rawPortShares []penapi.PortShareDTO
 		rawSubPens    []penapi.SubPenView
 		adminDevs     []dashboardDeviceAPIResp
 		hasAdminDevs  bool
@@ -1668,10 +1685,16 @@ func (a *Agent) executeDashboardOverview(
 		wg            sync.WaitGroup
 	)
 	if !renewOnly {
-		wg.Add(2)
+		wg.Add(3)
 		go func() {
 			defer wg.Done()
 			_, dirErr = homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/directory", &rawDirEntries)
+		}()
+		go func() {
+			defer wg.Done()
+			if list, _, err := penapi.ListPortShares(ctx, hc, a.Cfg.Zone); err == nil {
+				rawPortShares = list
+			}
 		}()
 		go func() {
 			defer wg.Done()
@@ -2982,13 +3005,16 @@ func (a *Agent) executeDashboardOverview(
 		}
 	}
 
+	portShares := a.enrichPortShares(rawPortShares, pin, snap, rev, hasSnap, nowUnix)
+
 	return &DashboardOverviewDTO{
 		Pen:              penDTO,
 		Me:               meDTO,
-		PendingCount:     countPendingApprovalsFromOverview(pendingApprovals, machines, sites),
+		PendingCount:     countPendingApprovalsFromOverview(pendingApprovals, machines, sites, portShares),
 		PendingApprovals: pendingApprovals,
 		Machines:         machines,
 		Sites:            sites,
+		PortShares:       portShares,
 		SubPens:          subPens,
 		Devices:          devices,
 		Members:          members,
@@ -4132,7 +4158,7 @@ func (a *Agent) doRemoteMachineRequest(
 		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: "failed to build remote machine request"}
 	}
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
-	if method == http.MethodPost {
+	if method == http.MethodPost || method == http.MethodDelete || method == http.MethodPut || method == http.MethodPatch {
 		req.Header.Set("Origin", "https://"+normFQDN)
 		req.Header.Set("X-Console-CSRF", "1")
 		req.Header.Set("Content-Type", "application/json")

@@ -1363,29 +1363,61 @@ func TestUnlockedSubPenCache_ExactHardMaxAgeBoundaryAndDeadlineTimer(t *testing.
 		t.Fatalf("initial access = (%d, %v), want 200", code, err)
 	}
 
-	// Advance to EXACTLY 2m0s (== unlockedSubPenHardMaxAge) with control down.
+	// Advance to 2s BEFORE unlockedSubPenHardMaxAge with control down so a failed
+	// refresh sets lastMissAttempt without sweeping yet; then advance 2s to EXACTLY
+	// == unlockedSubPenHardMaxAge (within the 5s refresh window) and verify the
+	// short-circuited RefreshCoalesced STILL sweeps ONCE (SP-MED-12), while
+	// repeated 503 checks do NOT re-invoke onSweep() (GS-MED-09).
 	mu.Lock()
 	failHTTP = true
-	now = now.Add(unlockedSubPenHardMaxAge)
+	now = now.Add(unlockedSubPenHardMaxAge - 2*time.Second)
+	mu.Unlock()
+	_ = cache.RefreshCoalesced(context.Background(), false)
+
+	mu.Lock()
+	now = now.Add(2 * time.Second)
 	mu.Unlock()
 
 	if cache.IsHandleAllowedCached("eng", "alice") {
 		t.Fatal("IsHandleAllowedCached at exact == unlockedSubPenHardMaxAge MUST return false")
 	}
-	beforeSweeps := sweeps.Load()
-	code, _ := cache.VerifyUnlockedSubPenAccess(context.Background(), "eng", "alice")
-	if code != http.StatusServiceUnavailable {
-		t.Fatalf("VerifyUnlockedSubPenAccess at exact == hardMaxAge = %d, want 503", code)
-	}
-	if sweeps.Load() <= beforeSweeps {
-		t.Fatal("expected onSweep() to run when VerifyUnlockedSubPenAccess hits 503 hard-age ceiling")
-	}
-
-	// Within 5s refresh window, short-circuited stale RefreshCoalesced MUST STILL call onSweep().
 	beforeShortCircuit := sweeps.Load()
 	_ = cache.RefreshCoalesced(context.Background(), false)
-	if sweeps.Load() <= beforeShortCircuit {
-		t.Fatal("expected short-circuited RefreshCoalesced past hardMaxAge to invoke onSweep()")
+	if sweeps.Load() != beforeShortCircuit+1 {
+		t.Fatalf("expected short-circuited RefreshCoalesced crossing hardMaxAge to invoke onSweep() once; got delta=%d", sweeps.Load()-beforeShortCircuit)
+	}
+
+	// Subsequent 503 checks while still in outage MUST NOT re-invoke onSweep() (GS-MED-09 latch).
+	latchedSweeps := sweeps.Load()
+	for range 5 {
+		code, _ := cache.VerifyUnlockedSubPenAccess(context.Background(), "eng", "alice")
+		if code != http.StatusServiceUnavailable {
+			t.Fatalf("VerifyUnlockedSubPenAccess at exact == hardMaxAge = %d, want 503", code)
+		}
+	}
+	if sweeps.Load() != latchedSweeps {
+		t.Fatalf("repeated 503 calls re-invoked onSweep() %d extra times; expected latched 0", sweeps.Load()-latchedSweeps)
+	}
+
+	// Recovery resets the latch so a future hardMaxAge breach sweeps once again.
+	mu.Lock()
+	failHTTP = false
+	now = now.Add(unlockedSubPenRefreshWindow + time.Second)
+	mu.Unlock()
+	if code, err := cache.VerifyUnlockedSubPenAccess(context.Background(), "eng", "alice"); err != nil || code != http.StatusOK {
+		t.Fatalf("recovered access = (%d, %v), want 200", code, err)
+	}
+	mu.Lock()
+	failHTTP = true
+	now = now.Add(unlockedSubPenHardMaxAge)
+	mu.Unlock()
+	beforeSecondOutage := sweeps.Load()
+	code, _ := cache.VerifyUnlockedSubPenAccess(context.Background(), "eng", "alice")
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("VerifyUnlockedSubPenAccess on second outage = %d, want 503", code)
+	}
+	if sweeps.Load() != beforeSecondOutage+1 {
+		t.Fatalf("expected second outage after recovery to invoke onSweep() once; got delta=%d", sweeps.Load()-beforeSecondOutage)
 	}
 
 	// Part 2: Exact deadline timer in runPeriodic fires at hardMaxAge (120ms) WITHOUT

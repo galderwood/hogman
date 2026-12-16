@@ -16,35 +16,40 @@ import (
 )
 
 var (
-	ErrAuthorityNotReady         = errors.New("penlock/verify: authority snapshot invalid or not ready")
-	ErrPenMismatch               = errors.New("penlock/verify: pen_zone mismatch")
-	ErrStateIDMismatch           = errors.New("penlock/verify: tka_state_id mismatch")
-	ErrKeyPermanentlyRemoved     = errors.New("penlock/verify: signer key was permanently removed")
-	ErrUnknownAuthorityKey       = errors.New("penlock/verify: signer key is not active in authority")
-	ErrOffCanonicalChain         = errors.New("penlock/verify: AUM hash is not on current canonical chain")
-	ErrKeyAddedAUMMismatch       = errors.New("penlock/verify: key_added_aum did not introduce signer_key_id")
-	ErrClockUnsynced             = errors.New("penlock/verify: clock unsynced")
-	ErrExpired                   = errors.New("penlock/verify: artifact expired")
-	ErrRevoked                   = errors.New("penlock/verify: revoked")
-	ErrRevLogGap                 = errors.New("penlock/verify: revlog gap")
-	ErrNodeKeyMismatch           = errors.New("penlock/verify: node_pubkey mismatch")
-	ErrDelegationMismatch        = errors.New("penlock/verify: delegation constraint violation")
-	ErrCoreNodeForbidden         = errors.New("penlock/verify: core node key cannot satisfy SiteAttestation")
-	ErrReservedFQDN              = errors.New("penlock/verify: reserved fqdn cannot be resolved via SiteAttestation")
-	ErrSiteNotFound              = errors.New("penlock/verify: no valid SiteAttestation for fqdn")
-	ErrSiteUnshared              = errors.New("penlock/verify: site is unshared (tombstone)")
-	ErrSiteSeqRollback           = errors.New("penlock/verify: site_seq is below minimum observed sequence")
-	ErrSiteSeqConflict           = errors.New("penlock/verify: conflicting SiteAttestations at highest site_seq")
-	ErrServerDeviceMismatch      = errors.New("penlock/verify: hosting server DeviceAttestation mismatch")
-	ErrServerCallerForbidden     = errors.New("penlock/verify: server device cannot initiate share requests")
-	ErrOwnerOverrideForbidden    = errors.New("penlock/verify: owner_override forbidden on delegated SiteAttestation")
-	ErrDeviceAttestationConflict = errors.New("penlock/verify: conflicting delegated DeviceAttestations for node_pubkey")
-	ErrSubPenNotFound            = errors.New("penlock/verify: no valid SubPenPolicy for sub-pen")
-	ErrSubPenDeleted             = errors.New("penlock/verify: sub-pen is permanently deleted")
-	ErrSubPenSeqRollback         = errors.New("penlock/verify: sub-pen policy_seq is below minimum observed sequence")
-	ErrSubPenSeqConflict         = errors.New("penlock/verify: conflicting SubPenPolicies at highest policy_seq")
-	ErrSubPenAccessDenied        = errors.New("penlock/verify: member is not authorized for sub-pen")
-	ErrSubPenNamespaceConflict   = errors.New("penlock/verify: delegated site collides with sub-pen namespace")
+	ErrAuthorityNotReady          = errors.New("penlock/verify: authority snapshot invalid or not ready")
+	ErrPenMismatch                = errors.New("penlock/verify: pen_zone mismatch")
+	ErrStateIDMismatch            = errors.New("penlock/verify: tka_state_id mismatch")
+	ErrKeyPermanentlyRemoved      = errors.New("penlock/verify: signer key was permanently removed")
+	ErrUnknownAuthorityKey        = errors.New("penlock/verify: signer key is not active in authority")
+	ErrOffCanonicalChain          = errors.New("penlock/verify: AUM hash is not on current canonical chain")
+	ErrKeyAddedAUMMismatch        = errors.New("penlock/verify: key_added_aum did not introduce signer_key_id")
+	ErrClockUnsynced              = errors.New("penlock/verify: clock unsynced")
+	ErrExpired                    = errors.New("penlock/verify: artifact expired")
+	ErrRevoked                    = errors.New("penlock/verify: revoked")
+	ErrRevLogGap                  = errors.New("penlock/verify: revlog gap")
+	ErrNodeKeyMismatch            = errors.New("penlock/verify: node_pubkey mismatch")
+	ErrDelegationMismatch         = errors.New("penlock/verify: delegation constraint violation")
+	ErrCoreNodeForbidden          = errors.New("penlock/verify: core node key cannot satisfy SiteAttestation")
+	ErrReservedFQDN               = errors.New("penlock/verify: reserved fqdn cannot be resolved via SiteAttestation")
+	ErrSiteNotFound               = errors.New("penlock/verify: no valid SiteAttestation for fqdn")
+	ErrSiteUnshared               = errors.New("penlock/verify: site is unshared (tombstone)")
+	ErrSiteSeqRollback            = errors.New("penlock/verify: site_seq is below minimum observed sequence")
+	ErrSiteSeqConflict            = errors.New("penlock/verify: conflicting SiteAttestations at highest site_seq")
+	ErrServerDeviceMismatch       = errors.New("penlock/verify: hosting server DeviceAttestation mismatch")
+	ErrServerCallerForbidden      = errors.New("penlock/verify: server device cannot initiate share requests")
+	ErrOwnerOverrideForbidden     = errors.New("penlock/verify: owner_override forbidden on delegated SiteAttestation")
+	ErrDeviceAttestationConflict  = errors.New("penlock/verify: conflicting delegated DeviceAttestations for node_pubkey")
+	ErrSubPenNotFound             = errors.New("penlock/verify: no valid SubPenPolicy for sub-pen")
+	ErrSubPenDeleted              = errors.New("penlock/verify: sub-pen is permanently deleted")
+	ErrSubPenSeqRollback          = errors.New("penlock/verify: sub-pen policy_seq is below minimum observed sequence")
+	ErrSubPenSeqConflict          = errors.New("penlock/verify: conflicting SubPenPolicies at highest policy_seq")
+	ErrSubPenAccessDenied         = errors.New("penlock/verify: member is not authorized for sub-pen")
+	ErrSubPenNamespaceConflict    = errors.New("penlock/verify: delegated site collides with sub-pen namespace")
+	ErrPortShareNotFound          = errors.New("penlock/verify: no valid PortShareAttestation")
+	ErrPortShareUnshared          = errors.New("penlock/verify: port share is unshared (tombstone)")
+	ErrPortShareSeqConflict       = errors.New("penlock/verify: conflicting PortShareAttestations at highest share_seq")
+	ErrPortShareSeqRollback       = errors.New("penlock/verify: share_seq is below minimum observed sequence")
+	ErrPortShareNamespaceConflict = errors.New("penlock/verify: port share collides with sub-pen namespace")
 )
 
 // ChainEntry represents one AUM node in the parent-linked canonical chain.
@@ -165,6 +170,13 @@ type SiteRevocation struct {
 	MinSiteSeq uint64 // highest min_site_seq barrier seen
 }
 
+// PortShareRevocationState records the monotonic revocation state for one
+// canonical port share key ("_/<name>" or "<subpen>/<name>").
+type PortShareRevocationState struct {
+	RevokeAll   bool   // true once any target with min_share_seq == 0 is accepted
+	MinShareSeq uint64 // highest min_share_seq barrier seen
+}
+
 // SubPenRevocationState records the monotonic revocation state for one sub-pen slug.
 type SubPenRevocationState struct {
 	RevokeAll          bool                   // true once any target with min_policy_seq == 0 is accepted (permanent delete)
@@ -203,6 +215,7 @@ type RevocationState struct {
 	RevokedMemberPubKeys map[[penlock.PubKeySize]byte]bool
 	RevokedNodePubKeys   map[[penlock.PubKeySize]byte]bool
 	RevokedSites         map[string]SiteRevocation
+	RevokedPortShares    map[string]PortShareRevocationState
 	RevokedSubPens       map[string]SubPenRevocationState
 }
 
@@ -214,6 +227,7 @@ func NewRevocationState() RevocationState {
 		RevokedMemberPubKeys: make(map[[penlock.PubKeySize]byte]bool),
 		RevokedNodePubKeys:   make(map[[penlock.PubKeySize]byte]bool),
 		RevokedSites:         make(map[string]SiteRevocation),
+		RevokedPortShares:    make(map[string]PortShareRevocationState),
 		RevokedSubPens:       make(map[string]SubPenRevocationState),
 	}
 }
@@ -226,12 +240,14 @@ func (s RevocationState) Clone() RevocationState {
 		RevokedMemberPubKeys: make(map[[penlock.PubKeySize]byte]bool, len(s.RevokedMemberPubKeys)),
 		RevokedNodePubKeys:   make(map[[penlock.PubKeySize]byte]bool, len(s.RevokedNodePubKeys)),
 		RevokedSites:         make(map[string]SiteRevocation, len(s.RevokedSites)),
+		RevokedPortShares:    make(map[string]PortShareRevocationState, len(s.RevokedPortShares)),
 		RevokedSubPens:       make(map[string]SubPenRevocationState, len(s.RevokedSubPens)),
 	}
 	maps.Copy(out.RevokedMembers, s.RevokedMembers)
 	maps.Copy(out.RevokedMemberPubKeys, s.RevokedMemberPubKeys)
 	maps.Copy(out.RevokedNodePubKeys, s.RevokedNodePubKeys)
 	maps.Copy(out.RevokedSites, s.RevokedSites)
+	maps.Copy(out.RevokedPortShares, s.RevokedPortShares)
 	for slug, st := range s.RevokedSubPens {
 		cp := st
 		if st.HashesBySeq != nil {
@@ -339,6 +355,22 @@ func (s RevocationState) IsSiteRevoked(fqdn string, siteSeq uint64) bool {
 		return false
 	}
 	return r.RevokeAll || siteSeq < r.MinSiteSeq
+}
+
+// IsPortShareRevoked reports whether (key, seq) is revoked by a portshare revocation target.
+func (s RevocationState) IsPortShareRevoked(key string, seq uint64) bool {
+	r, ok := s.RevokedPortShares[key]
+	if !ok {
+		return false
+	}
+	return r.RevokeAll || seq < r.MinShareSeq
+}
+
+// IsPortSharePermanentlyRevoked reports whether canonical key was permanently
+// revoked via a RevTargetPortShare entry with MinShareSeq == 0.
+func (s RevocationState) IsPortSharePermanentlyRevoked(key string) bool {
+	r, ok := s.RevokedPortShares[key]
+	return ok && r.RevokeAll
 }
 
 // HasSubPenRevocation reports whether slug has any RevTargetSubPen entry

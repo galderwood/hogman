@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 	"github.com/google/uuid"
 )
 
@@ -31,6 +32,7 @@ const (
 	RevTargetNodePubKey   = "node_pubkey"
 	RevTargetSite         = "site"
 	RevTargetSubPen       = "subpen"
+	RevTargetPortShare    = "portshare"
 
 	// StateIDSize is the exact byte length of StateID1 || StateID2.
 	StateIDSize = 16
@@ -141,6 +143,8 @@ type RevocationTarget struct {
 	MinPolicySeq         uint64   `cbor:"8,keyasint,omitempty"`
 	MinPolicyHash        []byte   `cbor:"9,keyasint,omitempty"`
 	ResolvedPolicyHashes [][]byte `cbor:"10,keyasint,omitempty"`
+	ShareName            string   `cbor:"11,keyasint,omitempty"`
+	MinShareSeq          uint64   `cbor:"12,keyasint,omitempty"`
 }
 
 // SubPenPolicy binds a sub-pen slug inside a locked parent pen to its sorted,
@@ -176,6 +180,30 @@ type SiteAttestation struct {
 	SignerKeyID   []byte `cbor:"12,keyasint"`
 	Delegation    []byte `cbor:"13,keyasint,omitempty"`
 	Sig           []byte `cbor:"23,keyasint,omitempty"`
+}
+
+// PortShareAttestation binds a scoped TCP/UDP port share name (parent pen or
+// sub-pen) to its protocol, sorted unique 1..4 ports, and hosting tag:server
+// WireGuard NodePubKey (or an empty 0-byte NodePubKey + omitted Ports for a
+// signed unshare tombstone).
+type PortShareAttestation struct {
+	Version       uint     `cbor:"1,keyasint"`
+	PenZone       string   `cbor:"2,keyasint"`
+	TKAStateID    []byte   `cbor:"3,keyasint"`
+	SubPenSlug    string   `cbor:"4,keyasint,omitempty"`
+	Name          string   `cbor:"5,keyasint"`
+	Proto         string   `cbor:"6,keyasint"`
+	Ports         []uint16 `cbor:"7,keyasint,omitempty"`
+	NodePubKey    []byte   `cbor:"8,keyasint"`
+	MemberID      string   `cbor:"9,keyasint"`
+	ShareSeq      uint64   `cbor:"10,keyasint"`
+	OwnerOverride bool     `cbor:"11,keyasint,omitempty"`
+	TKAHead       []byte   `cbor:"12,keyasint"`
+	IssuedAt      int64    `cbor:"13,keyasint"`
+	ExpiresAt     int64    `cbor:"14,keyasint"`
+	SignerKeyID   []byte   `cbor:"15,keyasint"`
+	Delegation    []byte   `cbor:"16,keyasint,omitempty"`
+	Sig           []byte   `cbor:"23,keyasint,omitempty"`
 }
 
 // ValidateUUIDv7 enforces a strict canonical lowercase RFC 9562 UUIDv7 string.
@@ -382,6 +410,113 @@ func ValidateSiteFQDNForDelegation(fqdn, penZone, delegationHandle string) error
 	return nil
 }
 
+// PortShareNameLabels parses and validates a port share name of the form
+// "<short>" or "<short>.<handle>".
+func PortShareNameLabels(name string) ([]string, error) {
+	if name == "" || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {
+		return nil, fmt.Errorf("%w: invalid port share name %q", ErrInvalidSchema, name)
+	}
+	labels := strings.Split(name, ".")
+	if len(labels) < 1 || len(labels) > 2 {
+		return nil, fmt.Errorf("%w: port share name %q must be <name> or <name>.<handle>", ErrInvalidSchema, name)
+	}
+	if err := portshare.ValidateName(labels[0]); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidSchema, err)
+	}
+	if len(labels) == 2 {
+		if err := ValidateHandle(labels[1]); err != nil {
+			return nil, fmt.Errorf("%w: invalid handle label %q in port share name", ErrInvalidSchema, labels[1])
+		}
+		if IsReservedSiteLabel(labels[1]) || strings.HasPrefix(labels[1], "xn--") {
+			return nil, fmt.Errorf("%w: port share namespace label %q is reserved", ErrInvalidSchema, labels[1])
+		}
+	}
+	return labels, nil
+}
+
+// ValidatePortShareNameForOwner validates (subPenSlug, name) for a direct
+// Owner-signed PortShareAttestation or RevTargetPortShare:
+//   - when subPenSlug != "": subPenSlug must be a valid sub-pen slug and name
+//     must be a single valid port-share label (no dots).
+//   - when subPenSlug == "": name must be "<short>" or "<short>.<handle>".
+func ValidatePortShareNameForOwner(subPenSlug, name string) error {
+	if subPenSlug != "" {
+		if err := ValidateSubPenSlug(subPenSlug); err != nil {
+			return err
+		}
+		if err := portshare.ValidateName(name); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidSchema, err)
+		}
+		return nil
+	}
+	_, err := PortShareNameLabels(name)
+	return err
+}
+
+// ValidatePortShareNameForDelegation validates (subPenSlug, name) for a
+// member-delegated PortShareAttestation: strictly parent-pen (subPenSlug == "")
+// and strictly "<short>.<delegationHandle>".
+func ValidatePortShareNameForDelegation(subPenSlug, name, delegationHandle string) error {
+	if subPenSlug != "" {
+		return fmt.Errorf("%w: subpen_slug is forbidden on delegated PortShareAttestation", ErrInvalidSchema)
+	}
+	if err := ValidateHandle(delegationHandle); err != nil {
+		return err
+	}
+	if IsReservedSiteLabel(delegationHandle) {
+		return fmt.Errorf("%w: delegation handle %q is reserved", ErrInvalidSchema, delegationHandle)
+	}
+	labels, err := PortShareNameLabels(name)
+	if err != nil {
+		return err
+	}
+	if len(labels) != 2 {
+		return fmt.Errorf("%w: delegated port share name must strictly match <name>.<handle>", ErrInvalidSchema)
+	}
+	if labels[1] != delegationHandle {
+		return fmt.Errorf("%w: delegated port share handle %q does not match delegation handle %q", ErrInvalidSchema, labels[1], delegationHandle)
+	}
+	return nil
+}
+
+// ValidatePortShareProto validates a canonical lowercase port-share protocol
+// ("tcp", "udp", or "tcp+udp").
+func ValidatePortShareProto(proto string) error {
+	if err := portshare.ValidateProto(proto); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidSchema, err)
+	}
+	return nil
+}
+
+// ValidatePortSharePorts validates a canonical sorted contiguous 1..4 port list
+// in 1024..65535 for a PortShareAttestation or PortShare SAS. Confirmation-required
+// ports (such as 25575 or 11434) are allowed here so owners can explicitly
+// confirm and attest them, while hard-blocked, out-of-range, duplicate, and
+// non-contiguous port lists are rejected.
+func ValidatePortSharePorts(ports []uint16) error {
+	if err := portshare.ValidatePortList(ports, true, nil); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidSchema, err)
+	}
+	return nil
+}
+
+// ValidatePortShareCanonicalKey parses and validates a canonical "<scope>/<name>"
+// port-share key, returning (subPenSlug, name, nil) where subPenSlug is "" for
+// parent-pen keys ("_/<name>").
+func ValidatePortShareCanonicalKey(key string) (subPenSlug, name string, err error) {
+	scope, shareName, ok := strings.Cut(key, "/")
+	if !ok || scope == "" || shareName == "" || strings.Contains(shareName, "/") {
+		return "", "", fmt.Errorf("%w: invalid canonical port share key %q", ErrInvalidSchema, key)
+	}
+	if scope != portshare.ParentScope {
+		subPenSlug = scope
+	}
+	if err := ValidatePortShareNameForOwner(subPenSlug, shareName); err != nil {
+		return "", "", err
+	}
+	return subPenSlug, shareName, nil
+}
+
 func validateTTLBounds(issuedAt, expiresAt int64) error {
 	if issuedAt <= 0 {
 		return fmt.Errorf("%w: issued_at must be > 0", ErrInvalidSchema)
@@ -547,8 +682,9 @@ func (t RevocationTarget) ValidateForZone(penZone string) error {
 			return err
 		}
 		if len(t.PubKey) != 0 || t.FQDN != "" || t.MinSiteSeq != 0 ||
-			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 || len(t.ResolvedPolicyHashes) != 0 {
-			return fmt.Errorf("%w: member revocation target must not set pubkey, fqdn, min_site_seq, or subpen fields", ErrInvalidSchema)
+			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 || len(t.ResolvedPolicyHashes) != 0 ||
+			t.ShareName != "" || t.MinShareSeq != 0 {
+			return fmt.Errorf("%w: member revocation target must not set pubkey, fqdn, min_site_seq, subpen, or portshare fields", ErrInvalidSchema)
 		}
 		if t.MinRoleEpoch > math.MaxInt64 {
 			return fmt.Errorf("%w: min_role_epoch exceeds int64 max", ErrInvalidSchema)
@@ -560,8 +696,9 @@ func (t RevocationTarget) ValidateForZone(penZone string) error {
 			return fmt.Errorf("%w: %s revocation target requires 32-byte pubkey", ErrInvalidSchema, t.TargetType)
 		}
 		if t.MemberID != "" || t.FQDN != "" || t.MinRoleEpoch != 0 || t.MinSiteSeq != 0 ||
-			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 || len(t.ResolvedPolicyHashes) != 0 {
-			return fmt.Errorf("%w: %s revocation target must not set member_id, fqdn, min_role_epoch, min_site_seq, or subpen fields", ErrInvalidSchema, t.TargetType)
+			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 || len(t.ResolvedPolicyHashes) != 0 ||
+			t.ShareName != "" || t.MinShareSeq != 0 {
+			return fmt.Errorf("%w: %s revocation target must not set member_id, fqdn, min_role_epoch, min_site_seq, subpen, or portshare fields", ErrInvalidSchema, t.TargetType)
 		}
 		return nil
 
@@ -570,8 +707,9 @@ func (t RevocationTarget) ValidateForZone(penZone string) error {
 			return err
 		}
 		if t.MemberID != "" || len(t.PubKey) != 0 || t.MinRoleEpoch != 0 ||
-			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 || len(t.ResolvedPolicyHashes) != 0 {
-			return fmt.Errorf("%w: site revocation target must not set member_id, pubkey, min_role_epoch, or subpen fields", ErrInvalidSchema)
+			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 || len(t.ResolvedPolicyHashes) != 0 ||
+			t.ShareName != "" || t.MinShareSeq != 0 {
+			return fmt.Errorf("%w: site revocation target must not set member_id, pubkey, min_role_epoch, subpen, or portshare fields", ErrInvalidSchema)
 		}
 		if t.MinSiteSeq > math.MaxInt64 {
 			return fmt.Errorf("%w: min_site_seq exceeds int64 max", ErrInvalidSchema)
@@ -582,8 +720,9 @@ func (t RevocationTarget) ValidateForZone(penZone string) error {
 		if err := ValidateSubPenSlug(t.SubPenSlug); err != nil {
 			return err
 		}
-		if t.MemberID != "" || len(t.PubKey) != 0 || t.FQDN != "" || t.MinRoleEpoch != 0 || t.MinSiteSeq != 0 {
-			return fmt.Errorf("%w: subpen revocation target must not set member_id, pubkey, fqdn, min_role_epoch, or min_site_seq", ErrInvalidSchema)
+		if t.MemberID != "" || len(t.PubKey) != 0 || t.FQDN != "" || t.MinRoleEpoch != 0 || t.MinSiteSeq != 0 ||
+			t.ShareName != "" || t.MinShareSeq != 0 {
+			return fmt.Errorf("%w: subpen revocation target must not set member_id, pubkey, fqdn, min_role_epoch, min_site_seq, or portshare fields", ErrInvalidSchema)
 		}
 		if t.MinPolicySeq > math.MaxInt64 {
 			return fmt.Errorf("%w: min_policy_seq exceeds int64 max", ErrInvalidSchema)
@@ -611,6 +750,19 @@ func (t RevocationTarget) ValidateForZone(penZone string) error {
 					return fmt.Errorf("%w: subpen resolved_policy_hashes must be strictly ascending with no duplicates", ErrInvalidSchema)
 				}
 			}
+		}
+		return nil
+
+	case RevTargetPortShare:
+		if err := ValidatePortShareNameForOwner(t.SubPenSlug, t.ShareName); err != nil {
+			return err
+		}
+		if t.MemberID != "" || len(t.PubKey) != 0 || t.FQDN != "" || t.MinRoleEpoch != 0 || t.MinSiteSeq != 0 ||
+			t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 || len(t.ResolvedPolicyHashes) != 0 {
+			return fmt.Errorf("%w: portshare revocation target must not set member_id, pubkey, fqdn, min_role_epoch, min_site_seq, or subpen policy fields", ErrInvalidSchema)
+		}
+		if t.MinShareSeq > math.MaxInt64 {
+			return fmt.Errorf("%w: min_share_seq exceeds int64 max", ErrInvalidSchema)
 		}
 		return nil
 
@@ -1115,6 +1267,178 @@ func VerifySiteAttestationSignature(raw []byte, pub ed25519.PublicKey) (SiteAtte
 	}
 	if err := msg.VerifySignature(pub); err != nil {
 		return SiteAttestation{}, err
+	}
+	return msg, nil
+}
+
+// Validate checks static schema invariants on a signed PortShareAttestation.
+func (p PortShareAttestation) Validate() error {
+	if err := p.validateUnsigned(); err != nil {
+		return err
+	}
+	if len(p.Sig) != ed25519.SignatureSize {
+		return fmt.Errorf("%w: sig must be %d bytes", ErrInvalidSchema, ed25519.SignatureSize)
+	}
+	return nil
+}
+
+func (p PortShareAttestation) validateUnsigned() error {
+	if p.Version != SchemaVersion {
+		return fmt.Errorf("%w: version must be %d", ErrInvalidSchema, SchemaVersion)
+	}
+	if err := ValidatePenZone(p.PenZone); err != nil {
+		return err
+	}
+	if len(p.TKAStateID) != StateIDSize {
+		return fmt.Errorf("%w: tka_state_id must be %d bytes", ErrInvalidSchema, StateIDSize)
+	}
+	if len(p.Delegation) > 0 {
+		if p.OwnerOverride {
+			return fmt.Errorf("%w: owner_override is forbidden on delegated PortShareAttestation", ErrInvalidSchema)
+		}
+		if p.SubPenSlug != "" {
+			return fmt.Errorf("%w: subpen_slug is forbidden on delegated PortShareAttestation", ErrInvalidSchema)
+		}
+		labels, err := PortShareNameLabels(p.Name)
+		if err != nil {
+			return err
+		}
+		if len(labels) != 2 {
+			return fmt.Errorf("%w: delegated PortShareAttestation requires <name>.<handle>", ErrInvalidSchema)
+		}
+	} else {
+		if err := ValidatePortShareNameForOwner(p.SubPenSlug, p.Name); err != nil {
+			return err
+		}
+	}
+	if err := ValidatePortShareProto(p.Proto); err != nil {
+		return err
+	}
+	if p.NodePubKey == nil || (len(p.NodePubKey) != 0 && len(p.NodePubKey) != PubKeySize) {
+		return fmt.Errorf("%w: node_pubkey must be 32 bytes or empty byte string tombstone", ErrInvalidSchema)
+	}
+	// Strict tombstone invariant: (len(NodePubKey) == 0) == (len(Ports) == 0).
+	if (len(p.NodePubKey) == 0) != (len(p.Ports) == 0) {
+		return fmt.Errorf("%w: tombstone requires both empty node_pubkey and empty ports", ErrInvalidSchema)
+	}
+	if len(p.Ports) > 0 {
+		if err := ValidatePortSharePorts(p.Ports); err != nil {
+			return err
+		}
+	}
+	if err := ValidateUUIDv7(p.MemberID); err != nil {
+		return err
+	}
+	if p.ShareSeq < 1 || p.ShareSeq > math.MaxInt64 {
+		return fmt.Errorf("%w: share_seq must be in 1..%d", ErrInvalidSchema, int64(math.MaxInt64))
+	}
+	if len(p.TKAHead) != HashSize {
+		return fmt.Errorf("%w: tka_head must be %d bytes", ErrInvalidSchema, HashSize)
+	}
+	if err := validateTTLBounds(p.IssuedAt, p.ExpiresAt); err != nil {
+		return err
+	}
+	if len(p.SignerKeyID) != PubKeySize {
+		return fmt.Errorf("%w: signer_key_id must be %d bytes", ErrInvalidSchema, PubKeySize)
+	}
+	return nil
+}
+
+// IsTombstone reports whether this PortShareAttestation is a signed unshare tombstone.
+func (p PortShareAttestation) IsTombstone() bool {
+	return len(p.NodePubKey) == 0
+}
+
+// CanonicalKey returns the canonical "<scope>/<name>" key for this port share.
+func (p PortShareAttestation) CanonicalKey() string {
+	return portshare.CanonicalKey(p.SubPenSlug, p.Name)
+}
+
+// ShareID derives the canonical 16-byte wire ShareID for this port share.
+func (p PortShareAttestation) ShareID() [portshare.ShareIDSize]byte {
+	return portshare.ComputeShareID(p.PenZone, p.SubPenSlug, p.Name)
+}
+
+// SignPortShareAttestation validates, signs, and canonically encodes a
+// PortShareAttestation. A nil NodePubKey is normalized to a non-nil empty byte
+// slice (CBOR h”) for tombstones; an empty Ports slice is normalized to nil
+// so CBOR key 7 is omitted canonically.
+func SignPortShareAttestation(priv ed25519.PrivateKey, msg PortShareAttestation) ([]byte, error) {
+	if msg.Version == 0 {
+		msg.Version = SchemaVersion
+	}
+	if msg.NodePubKey == nil {
+		msg.NodePubKey = []byte{}
+	}
+	if len(msg.Ports) == 0 {
+		msg.Ports = nil
+	}
+	var err error
+	if msg.SignerKeyID, err = resolveSignerKeyID(priv, msg.SignerKeyID); err != nil {
+		return nil, err
+	}
+	msg.Sig = nil
+	if err := msg.validateUnsigned(); err != nil {
+		return nil, err
+	}
+	sig, err := signUnsigned(priv, DomainPortShareAttestation, msg)
+	if err != nil {
+		return nil, err
+	}
+	msg.Sig = sig
+	out, err := cborEncMode.Marshal(msg)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > MaxPortShareAttestationBytes {
+		return nil, fmt.Errorf("%w: encoded port share attestation exceeds %d bytes", ErrInvalidSchema, MaxPortShareAttestationBytes)
+	}
+	return out, nil
+}
+
+// DecodePortShareAttestation strictly decodes, canonical-checks, and validates
+// a PortShareAttestation. Rejects CBOR null or missing key 8 while accepting
+// CBOR empty byte string (h”) tombstones with omitted key 7.
+func DecodePortShareAttestation(raw []byte) (PortShareAttestation, error) {
+	if len(raw) > MaxPortShareAttestationBytes {
+		return PortShareAttestation{}, fmt.Errorf("%w: port share attestation exceeds %d bytes", ErrNonCanonicalCBOR, MaxPortShareAttestationBytes)
+	}
+	var msg PortShareAttestation
+	err := decodeCanonicalStrict(raw, &msg, func() {
+		if msg.NodePubKey == nil {
+			msg.NodePubKey = []byte{}
+		}
+	})
+	if err != nil {
+		return PortShareAttestation{}, err
+	}
+	if err := msg.Validate(); err != nil {
+		return PortShareAttestation{}, err
+	}
+	return msg, nil
+}
+
+// VerifySignature checks that p.SignerKeyID equals pub and verifies the
+// Ed25519 signature over DomainPortShareAttestation || canonical unsigned CBOR.
+// Callers must only invoke this on a struct produced by DecodePortShareAttestation.
+func (p PortShareAttestation) VerifySignature(pub ed25519.PublicKey) error {
+	if !bytes.Equal(p.SignerKeyID, pub) {
+		return fmt.Errorf("%w: signer_key_id does not match verification key", ErrInvalidSignature)
+	}
+	unsigned := p
+	unsigned.Sig = nil
+	return verifyUnsigned(pub, DomainPortShareAttestation, unsigned, p.Sig)
+}
+
+// VerifyPortShareAttestationSignature decodes, canonical-checks, validates,
+// and verifies the Ed25519 signature of a PortShareAttestation under pub.
+func VerifyPortShareAttestationSignature(raw []byte, pub ed25519.PublicKey) (PortShareAttestation, error) {
+	msg, err := DecodePortShareAttestation(raw)
+	if err != nil {
+		return PortShareAttestation{}, err
+	}
+	if err := msg.VerifySignature(pub); err != nil {
+		return PortShareAttestation{}, err
 	}
 	return msg, nil
 }

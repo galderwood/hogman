@@ -16,6 +16,7 @@ import (
 	"github.com/galderwood/hogman/core/internal/clierr"
 	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
 
@@ -237,22 +238,51 @@ type LockRemoveKeyOpts struct {
 	TargetNodePubKeyHex     string
 }
 
+// LockApprovePortShareRequest describes a Pen Lock PortShareAttestation approval request.
+type LockApprovePortShareRequest struct {
+	Name                 string
+	SubPen               string
+	Proto                string
+	Ports                []uint16
+	NodePubKeyHex        string
+	VerifiedPortShareSAS string
+	Rebind               bool
+	ConfirmPort          bool
+}
+
+// LockApprovePortShareResult describes a completed PortShareAttestation approval.
+type LockApprovePortShareResult struct {
+	PenZone       string
+	Name          string
+	SubPen        string
+	Proto         string
+	Ports         []uint16
+	NodePubKeyHex string
+	MemberID      string
+	ShareSeq      uint64
+	OwnerOverride bool
+	Delegated     bool
+	VerifiedSAS   string
+	TKAHead       string
+}
+
 // LockRemoveKeyPlan describes the pre-removal checklist or re-sign plan for an authority key.
 type LockRemoveKeyPlan struct {
-	PenZone                    string
-	KeyID                      string
-	KeyLabel                   string
-	TKAStateID                 [penlock.StateIDSize]byte
-	NodePubKey                 [penlock.PubKeySize]byte
-	SAS                        penlock.SAS
-	LocalRevocationsToCarry    int
-	UnseenServerRevocations    int
-	RevocationEntries          []LockRevEntrySummary
-	AffectedMemberDelegations  []string
-	AffectedDeviceAttestations []string
-	AffectedSiteAttestations   []string
-	AffectedSubPenPolicies     []string
-	AffectedSigCredentials     []string
+	PenZone                       string
+	KeyID                         string
+	KeyLabel                      string
+	TKAStateID                    [penlock.StateIDSize]byte
+	NodePubKey                    [penlock.PubKeySize]byte
+	SAS                           penlock.SAS
+	LocalRevocationsToCarry       int
+	UnseenServerRevocations       int
+	RevocationEntries             []LockRevEntrySummary
+	AffectedMemberDelegations     []string
+	AffectedDeviceAttestations    []string
+	AffectedSiteAttestations      []string
+	AffectedPortShareAttestations []string
+	AffectedSubPenPolicies        []string
+	AffectedSigCredentials        []string
 }
 
 // LockRemoveKeyResult summarizes a completed authority-key removal.
@@ -266,10 +296,12 @@ type LockRemoveKeyResult struct {
 	ResignedDelegations    int
 	ResignedDevices        int
 	ResignedSites          int
+	ResignedPortShares     int
 	ResignedSubPenPolicies int
 	RevokedDelegations     int
 	RevokedDevices         int
 	RevokedSites           int
+	RevokedPortShares      int
 	AffectedSubPenPolicies []string
 	RotatedSigCredentials  int
 	DirectPushAttempted    int
@@ -395,12 +427,23 @@ type LockReviveSubPen struct {
 	ExpiredAt   time.Time
 }
 
+// LockRevivePortShare describes one port share included in a post-180d revival roster.
+type LockRevivePortShare struct {
+	Name      string
+	SubPen    string
+	Proto     string
+	Ports     []uint16
+	NodeKey   string
+	ExpiredAt time.Time
+}
+
 // LockRevivePlan holds the full C8 roster displayed before explicit confirmation.
 type LockRevivePlan struct {
 	PenZone        string
 	Members        []LockReviveMember
 	Devices        []LockReviveDevice
 	Sites          []LockReviveSite
+	PortShares     []LockRevivePortShare
 	SubPenPolicies []LockReviveSubPen
 }
 
@@ -410,6 +453,7 @@ type LockReviveResult struct {
 	ResignedMembers        int
 	ResignedDevices        int
 	ResignedSites          int
+	ResignedPortShares     int
 	ResignedSubPenPolicies int
 	NewExpiresAt           time.Time
 	TKAHead                string
@@ -427,6 +471,7 @@ type lockService interface {
 	Approve(ctx context.Context, pen string, req LockApproveRequest) (*LockApproveResult, error)
 	LookupPendingSiteApproval(ctx context.Context, pen, fqdn, target string) (*LockPendingSite, error)
 	ApproveSite(ctx context.Context, pen string, req LockApproveSiteRequest) (*LockApproveSiteResult, error)
+	ApprovePortShare(ctx context.Context, pen string, req LockApprovePortShareRequest) (*LockApprovePortShareResult, error)
 	UnshareSite(ctx context.Context, pen, fqdn string) (*LockSiteUnshareResult, error)
 	Kick(ctx context.Context, pen, handle, reason string) (*LockKickResult, error)
 	Demote(ctx context.Context, pen, handle string) (*LockDemoteResult, error)
@@ -477,6 +522,9 @@ func (unconfiguredLockService) LookupPendingSiteApproval(context.Context, string
 	return nil, errLockRuntimePending()
 }
 func (unconfiguredLockService) ApproveSite(context.Context, string, LockApproveSiteRequest) (*LockApproveSiteResult, error) {
+	return nil, errLockRuntimePending()
+}
+func (unconfiguredLockService) ApprovePortShare(context.Context, string, LockApprovePortShareRequest) (*LockApprovePortShareResult, error) {
 	return nil, errLockRuntimePending()
 }
 func (unconfiguredLockService) UnshareSite(context.Context, string, string) (*LockSiteUnshareResult, error) {
@@ -2227,12 +2275,135 @@ func newLockCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 		},
 	}
 
+	var (
+		approvePSSubPen      string
+		approvePSTarget      string
+		approvePSNodeKey     string
+		approvePSSAS         string
+		approvePSRebind      bool
+		approvePSConfirmPort bool
+		approvePSJSON        bool
+	)
+	approvePortShareC := &cobra.Command{
+		Use:   "approve-port-share <name>",
+		Short: "Sign a Pen Lock PortShareAttestation approving a pending game/port share",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return r.runApprovePortShare(cmdContext(cmd), lockPen, args[0], approvePSSubPen, approvePSTarget, approvePSNodeKey, approvePSSAS, approvePSRebind, approvePSConfirmPort, approvePSJSON)
+		},
+	}
+	approvePortShareC.Flags().StringVar(&approvePSSubPen, "subpen", "", "sub-pen slug if approving a sub-pen port share")
+	approvePortShareC.Flags().StringVar(&approvePSTarget, "target", "", "optional explicit <proto>:<ports> spec (e.g. tcp:25565, udp:2456-2457)")
+	approvePortShareC.Flags().StringVar(&approvePSNodeKey, "node-key", "", "optional hosting server 64-hex node public key (or nodekey:<hex>)")
+	approvePortShareC.Flags().StringVar(&approvePSSAS, "sas", "", "6-digit out-of-band Port Share SAS fingerprint shown on the server (e.g. 123-456)")
+	approvePortShareC.Flags().BoolVar(&approvePSRebind, "rebind", false, "explicitly allow rebinding an existing attested port share to a different server")
+	approvePortShareC.Flags().BoolVar(&approvePSConfirmPort, "confirm-port", false, "explicitly confirm approving a sensitive port (e.g. RCON 25575, Ollama 11434, or proxy ports)")
+	approvePortShareC.Flags().BoolVar(&approvePSJSON, "json", false, "output result as JSON")
+
 	lockC.AddCommand(
 		statusC,
 		initC,
+		approvePortShareC,
 		removeKeyC,
 		resetClockC,
 		reviveC,
 	)
 	return lockC
+}
+
+func (r *lockRunner) runApprovePortShare(ctx context.Context, pen, rawName, rawSubPen, rawTarget, rawNodeKey, rawSAS string, rebind, confirmPort, asJSON bool) error {
+	for _, arg := range []string{rawName, rawSubPen, rawTarget, rawNodeKey, rawSAS} {
+		if err := RejectSeedBearingArgv(arg); err != nil {
+			return err
+		}
+	}
+	qPen, err := resolveLockPenFlag(pen)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(rawSAS) == "" {
+		return usageErrorf("--sas is required: pass the 6-digit out-of-band Port Share SAS fingerprint shown on the server (e.g. --sas 123-456)")
+	}
+	verifiedSAS, err := normalizeSASDigits(rawSAS)
+	if err != nil {
+		return err
+	}
+	name := strings.ToLower(strings.TrimSpace(rawName))
+	subPen := strings.ToLower(strings.TrimSpace(rawSubPen))
+	if subPen != "" {
+		if err := penlock.ValidateSubPenSlug(subPen); err != nil {
+			return usageErrorf("invalid --subpen %q: %v", redactSecretArg(rawSubPen), err)
+		}
+	}
+	if err := penlock.ValidatePortShareNameForOwner(subPen, name); err != nil {
+		return usageErrorf("invalid port share name %q: %v", redactSecretArg(rawName), err)
+	}
+	var (
+		proto string
+		ports []uint16
+	)
+	if strings.TrimSpace(rawTarget) != "" {
+		spec, err := portshare.ParseTargetSpec(rawTarget)
+		if err != nil {
+			return usageErrorf("invalid --target %q: %v", redactSecretArg(rawTarget), err)
+		}
+		proto = spec.Proto
+		ports = spec.Ports
+	}
+	nodeHex := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rawNodeKey), "nodekey:"))
+	if nodeHex != "" {
+		if b, err := hex.DecodeString(nodeHex); err != nil || len(b) != penlock.PubKeySize {
+			return usageErrorf("invalid --node-key %q (expected 64-hex node public key)", redactSecretArg(rawNodeKey))
+		}
+	}
+	res, err := r.svc.ApprovePortShare(ctx, qPen, LockApprovePortShareRequest{
+		Name:                 name,
+		SubPen:               subPen,
+		Proto:                proto,
+		Ports:                ports,
+		NodePubKeyHex:        nodeHex,
+		VerifiedPortShareSAS: verifiedSAS,
+		Rebind:               rebind,
+		ConfirmPort:          confirmPort,
+	})
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return r.ui.WriteJSON(struct {
+			OK            bool     `json:"ok"`
+			PenZone       string   `json:"pen_zone"`
+			Name          string   `json:"name"`
+			SubPen        string   `json:"subpen,omitempty"`
+			Proto         string   `json:"proto"`
+			Ports         []uint16 `json:"ports"`
+			NodePubKeyHex string   `json:"node_pubkey_hex"`
+			MemberID      string   `json:"member_id"`
+			ShareSeq      uint64   `json:"share_seq"`
+			OwnerOverride bool     `json:"owner_override"`
+			Delegated     bool     `json:"delegated"`
+			VerifiedSAS   string   `json:"verified_sas,omitempty"`
+			TKAHead       string   `json:"tka_head"`
+		}{
+			OK:            true,
+			PenZone:       res.PenZone,
+			Name:          res.Name,
+			SubPen:        res.SubPen,
+			Proto:         res.Proto,
+			Ports:         res.Ports,
+			NodePubKeyHex: res.NodePubKeyHex,
+			MemberID:      res.MemberID,
+			ShareSeq:      res.ShareSeq,
+			OwnerOverride: res.OwnerOverride,
+			Delegated:     res.Delegated,
+			VerifiedSAS:   res.VerifiedSAS,
+			TKAHead:       res.TKAHead,
+		})
+	}
+	scope := res.PenZone
+	if res.SubPen != "" {
+		scope = res.SubPen + " / " + res.PenZone
+	}
+	r.ui.Say("✓ Approved port share %s (%s) in %s (seq %d).", res.Name, portshare.FormatTargetSpec(res.Proto, res.Ports), scope, res.ShareSeq)
+	return nil
 }

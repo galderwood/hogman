@@ -9,6 +9,7 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 	"github.com/galderwood/hogman/core/join/internal/share"
 )
 
@@ -23,6 +24,9 @@ var (
 	ErrInvalidShareFQDN             = errors.New("hostd: invalid share FQDN")
 	ErrShareAlreadyExists           = errors.New("hostd: share already exists")
 	ErrShareNotFound                = errors.New("hostd: share not found")
+	ErrInvalidPortShareSpec         = errors.New("hostd: invalid port share specification")
+	ErrPortShareNotFound            = errors.New("hostd: port share not found")
+	ErrPortShareAlreadyExists       = errors.New("hostd: port share already exists")
 	ErrCannotStopConsoleRoute       = errors.New("hostd: cannot stop the remote console route")
 	ErrSecondaryCannotExposeConsole = errors.New("hostd: secondary pen cannot expose remote console")
 	ErrOwnerMemberUIDRequired       = errors.New("hostd: owner member UID is required for remote console")
@@ -47,6 +51,32 @@ type ShareSpec struct {
 	UpstreamServerName string `json:"upstream_servername,omitempty"`
 }
 
+// PortShareSpec describes one scoped TCP/UDP game server port share served
+// over :41646 on a connected pen.
+type PortShareSpec struct {
+	ID                 int64    `json:"id,omitempty"`
+	Name               string   `json:"name"`
+	SubPen             string   `json:"subpen,omitempty"`
+	Proto              string   `json:"proto"`
+	Ports              []uint16 `json:"ports"`
+	Note               string   `json:"note,omitempty"`
+	AllowFragmentedUDP bool     `json:"allow_fragmented_udp,omitempty"`
+}
+
+// CanonicalKey returns the canonical "<scope>/<name>" identifier for s.
+func (s PortShareSpec) CanonicalKey() string {
+	return portshare.CanonicalKey(s.SubPen, s.Name)
+}
+
+// Clone returns an independent copy of s with a cloned Ports slice.
+func (s PortShareSpec) Clone() PortShareSpec {
+	cp := s
+	if len(s.Ports) > 0 {
+		cp.Ports = append([]uint16(nil), s.Ports...)
+	}
+	return cp
+}
+
 // PenState holds the lifecycle state of a single connected pen inside the
 // multi-pen host daemon.
 type PenState struct {
@@ -56,7 +86,8 @@ type PenState struct {
 	OwnerMemberUID string
 	ConsoleFQDN    string
 	ConsoleEnabled bool
-	Shares         map[string]ShareSpec // keyed by normalized lowercase FQDN
+	Shares         map[string]ShareSpec     // keyed by normalized lowercase FQDN
+	PortShares     map[string]PortShareSpec // keyed by canonical "<scope>/<name>"
 }
 
 // LifecycleState is the pure, zero-I/O state machine governing primary pen
@@ -101,6 +132,10 @@ func (s *LifecycleState) Clone() *LifecycleState {
 		for fqdn, spec := range p.Shares {
 			shares[fqdn] = spec
 		}
+		portShares := make(map[string]PortShareSpec, len(p.PortShares))
+		for key, spec := range p.PortShares {
+			portShares[key] = spec.Clone()
+		}
 		cp.Pens[zone] = &PenState{
 			Zone:           p.Zone,
 			Primary:        p.Primary,
@@ -109,6 +144,7 @@ func (s *LifecycleState) Clone() *LifecycleState {
 			ConsoleFQDN:    p.ConsoleFQDN,
 			ConsoleEnabled: p.ConsoleEnabled,
 			Shares:         shares,
+			PortShares:     portShares,
 		}
 	}
 	return cp
@@ -154,6 +190,7 @@ func (s *LifecycleState) ConnectPen(in ConnectPenInput) (isPrimary bool, err err
 			ConsoleFQDN:    "",
 			ConsoleEnabled: false,
 			Shares:         make(map[string]ShareSpec),
+			PortShares:     make(map[string]PortShareSpec),
 		}
 		return false, nil
 	}
@@ -170,6 +207,7 @@ func (s *LifecycleState) ConnectPen(in ConnectPenInput) (isPrimary bool, err err
 			ConsoleFQDN:    "",
 			ConsoleEnabled: false,
 			Shares:         make(map[string]ShareSpec),
+			PortShares:     make(map[string]PortShareSpec),
 		}
 		return false, nil
 	}
@@ -198,6 +236,7 @@ func (s *LifecycleState) ConnectPen(in ConnectPenInput) (isPrimary bool, err err
 		ConsoleFQDN:    consoleFQDN,
 		ConsoleEnabled: true,
 		Shares:         make(map[string]ShareSpec),
+		PortShares:     make(map[string]PortShareSpec),
 	}
 	s.PrimaryPen = zone
 	return true, nil
@@ -338,6 +377,59 @@ func (s *LifecycleState) StopShare(zone, fqdn string) error {
 	return nil
 }
 
+// UpsertPortShare validates and registers or updates a scoped TCP/UDP port
+// share on a connected pen, keyed uniquely by canonical (SubPen, Name).
+func (s *LifecycleState) UpsertPortShare(zone string, spec PortShareSpec) (PortShareSpec, error) {
+	if s == nil {
+		return PortShareSpec{}, fmt.Errorf("%w: nil lifecycle state", ErrInvariantViolation)
+	}
+	normZone, err := lifecycleNormalizeZone(zone)
+	if err != nil {
+		return PortShareSpec{}, err
+	}
+	p, exists := s.Pens[normZone]
+	if !exists || p == nil {
+		return PortShareSpec{}, fmt.Errorf("%w: %s", ErrPenNotFound, normZone)
+	}
+	norm, err := normalizePortShareSpec(spec, false)
+	if err != nil {
+		return PortShareSpec{}, err
+	}
+	if p.PortShares == nil {
+		p.PortShares = make(map[string]PortShareSpec)
+	}
+	p.PortShares[norm.CanonicalKey()] = norm
+	return norm.Clone(), nil
+}
+
+// StopPortShare removes a scoped TCP/UDP port share from a connected pen by
+// (subPen, name) and returns the removed spec.
+func (s *LifecycleState) StopPortShare(zone, subPen, name string) (PortShareSpec, error) {
+	if s == nil {
+		return PortShareSpec{}, fmt.Errorf("%w: nil lifecycle state", ErrInvariantViolation)
+	}
+	normZone, err := lifecycleNormalizeZone(zone)
+	if err != nil {
+		return PortShareSpec{}, err
+	}
+	p, exists := s.Pens[normZone]
+	if !exists || p == nil {
+		return PortShareSpec{}, fmt.Errorf("%w: %s", ErrPenNotFound, normZone)
+	}
+	normSubPen := strings.ToLower(strings.TrimSpace(subPen))
+	normName := strings.ToLower(strings.TrimSpace(name))
+	if normName == "" {
+		return PortShareSpec{}, fmt.Errorf("%w: empty port share name", ErrPortShareNotFound)
+	}
+	key := portshare.CanonicalKey(normSubPen, normName)
+	removed, ok := p.PortShares[key]
+	if !ok {
+		return PortShareSpec{}, fmt.Errorf("%w: %s", ErrPortShareNotFound, key)
+	}
+	delete(p.PortShares, key)
+	return removed.Clone(), nil
+}
+
 // CheckInvariants exhaustively checks every Option A multi-pen safety invariant:
 //  1. At most one pen has Primary == true and ConsoleEnabled == true, matching PrimaryPen.
 //  2. Any pen with ConsoleEnabled == true has PenLocked == true, non-empty OwnerMemberUID,
@@ -446,6 +538,39 @@ func (s *LifecycleState) CheckInvariants() error {
 				return fmt.Errorf("%w: pen %q ConsoleFQDN %q must not also appear in Shares", ErrInvariantViolation, key, sk)
 			}
 		}
+
+		configuredSubPens := make(map[string]struct{})
+		for _, sh := range p.Shares {
+			if sh.SubPen != "" {
+				configuredSubPens[sh.SubPen] = struct{}{}
+			}
+		}
+		psKeys := make([]string, 0, len(p.PortShares))
+		for pk, spec := range p.PortShares {
+			psKeys = append(psKeys, pk)
+			if spec.SubPen != "" {
+				configuredSubPens[spec.SubPen] = struct{}{}
+			}
+		}
+		sort.Strings(psKeys)
+		for _, pk := range psKeys {
+			spec := p.PortShares[pk]
+			normSpec, err := normalizePortShareSpec(spec, true)
+			if err != nil {
+				return fmt.Errorf("%w: pen %q port share %q invalid: %v", ErrInvariantViolation, key, pk, err)
+			}
+			if normSpec.CanonicalKey() != pk {
+				return fmt.Errorf("%w: pen %q port share map key %q mismatches canonical key %q", ErrInvariantViolation, key, pk, normSpec.CanonicalKey())
+			}
+			if normSpec.SubPen == "" {
+				if err := checkParentPortShareSubPenCollision(normSpec.Name, func(slug string) bool {
+					_, ok := configuredSubPens[slug]
+					return ok
+				}); err != nil {
+					return fmt.Errorf("%w: pen %q port share %q: %v", ErrInvariantViolation, key, pk, err)
+				}
+			}
+		}
 	}
 
 	if primaryCount > 1 || consoleCount > 1 {
@@ -516,4 +641,57 @@ func validateShareSubPenFQDN(rawSubPen, normFQDN, normZone string, strict bool) 
 		return "", fmt.Errorf("invalid subpen share label %q in %q", labels[0], normFQDN)
 	}
 	return subPen, nil
+}
+
+// normalizePortShareSpec validates and canonicalizes a PortShareSpec.
+// When strict is true (on disk load / CheckInvariants), non-canonical casing
+// or whitespace is rejected fail-closed.
+func normalizePortShareSpec(spec PortShareSpec, strict bool) (PortShareSpec, error) {
+	if spec.ID < 0 {
+		return PortShareSpec{}, fmt.Errorf("%w: port share id must be non-negative", ErrInvalidPortShareSpec)
+	}
+	normSubPen := strings.ToLower(strings.TrimSpace(spec.SubPen))
+	if strict && spec.SubPen != normSubPen {
+		return PortShareSpec{}, fmt.Errorf("%w: non-canonical subpen %q", ErrInvalidPortShareSpec, spec.SubPen)
+	}
+	normName := strings.ToLower(strings.TrimSpace(spec.Name))
+	if strict && spec.Name != normName {
+		return PortShareSpec{}, fmt.Errorf("%w: non-canonical name %q", ErrInvalidPortShareSpec, spec.Name)
+	}
+	if err := penlock.ValidatePortShareNameForOwner(normSubPen, normName); err != nil {
+		return PortShareSpec{}, fmt.Errorf("%w: %w", ErrInvalidPortShareSpec, err)
+	}
+	normProto := strings.ToLower(strings.TrimSpace(spec.Proto))
+	if strict && spec.Proto != normProto {
+		return PortShareSpec{}, fmt.Errorf("%w: non-canonical proto %q", ErrInvalidPortShareSpec, spec.Proto)
+	}
+	if err := portshare.ValidateProto(normProto); err != nil {
+		return PortShareSpec{}, fmt.Errorf("%w: %w", ErrInvalidPortShareSpec, err)
+	}
+	if err := portshare.ValidatePortList(spec.Ports, true, nil); err != nil {
+		return PortShareSpec{}, fmt.Errorf("%w: %w", ErrInvalidPortShareSpec, err)
+	}
+	out := spec.Clone()
+	out.Name = normName
+	out.SubPen = normSubPen
+	out.Proto = normProto
+	out.Note = strings.TrimSpace(spec.Note)
+	return out, nil
+}
+
+// checkParentPortShareSubPenCollision rejects a parent-pen (SubPen == "") port
+// share whose name (or delegated second label) collides with a known sub-pen
+// slug so parent shares cannot squat or shadow sub-pen namespaces.
+func checkParentPortShareSubPenCollision(normName string, isKnownSubPen func(slug string) bool) error {
+	if isKnownSubPen == nil || normName == "" {
+		return nil
+	}
+	labels := strings.Split(normName, ".")
+	if len(labels) == 1 && isKnownSubPen(labels[0]) {
+		return fmt.Errorf("%w: port share name %q collides with sub-pen slug", ErrInvalidPortShareSpec, normName)
+	}
+	if len(labels) == 2 && isKnownSubPen(labels[1]) {
+		return fmt.Errorf("%w: port share %q targets sub-pen %q; specify subpen explicitly", ErrInvalidPortShareSpec, normName, labels[1])
+	}
+	return nil
 }

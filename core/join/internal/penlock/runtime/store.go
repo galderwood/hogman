@@ -101,30 +101,33 @@ type PersistedChainEntry struct {
 // PinState is the locally persisted (0600) Pen Lock pin, canonical TKA chain,
 // monotonic watermarks, revocation log, and verified Layer 2 artifact cache.
 type PinState struct {
-	Version                  int                            `json:"version"`
-	Enabled                  bool                           `json:"enabled"`
-	PenZone                  string                         `json:"pen_zone"`
-	GenesisAUMHash           string                         `json:"genesis_aum_hash"`
-	TKAStateID               string                         `json:"tka_state_id"`
-	HeadAUMHash              string                         `json:"head_aum_hash"`
-	CoreNodePubKey           string                         `json:"core_node_pubkey,omitempty"`
-	ActiveKeys               map[string]string              `json:"active_keys,omitempty"`
-	CanonicalChain           map[string]PersistedChainEntry `json:"canonical_chain,omitempty"`
-	PermanentlyRemovedKeyIDs map[string]bool                `json:"permanently_removed_key_ids,omitempty"`
-	OwnerWatermarkUnix       int64                          `json:"owner_watermark_unix,omitempty"`
-	MinObservedSiteSeq       map[string]uint64              `json:"min_observed_site_seq,omitempty"`
-	MinObservedSubPenSeq     map[string]uint64              `json:"min_observed_subpen_seq,omitempty"`
-	RevocationEntries        []string                       `json:"revocation_entries,omitempty"`
-	DeviceAttestations       map[string]string              `json:"device_attestations,omitempty"`
-	MemberDelegations        map[string]string              `json:"member_delegations,omitempty"`
-	SiteAttestations         map[string]string              `json:"site_attestations,omitempty"`
-	SiteAttestationConflicts map[string][]string            `json:"site_attestation_conflicts,omitempty"`
-	SubPenPolicies           map[string]string              `json:"subpen_policies,omitempty"`
-	SubPenPolicyConflicts    map[string][]string            `json:"subpen_policy_conflicts,omitempty"`
-	LastSyncedUnix           int64                          `json:"last_synced_unix,omitempty"`
-	LastAUMKeys              map[string]uint                `json:"last_aum_keys,omitempty"`
-	LastDisablementCount     int                            `json:"last_disablement_count,omitempty"`
-	LastDisablementValues    []string                       `json:"last_disablement_values,omitempty"`
+	Version                       int                            `json:"version"`
+	Enabled                       bool                           `json:"enabled"`
+	PenZone                       string                         `json:"pen_zone"`
+	GenesisAUMHash                string                         `json:"genesis_aum_hash"`
+	TKAStateID                    string                         `json:"tka_state_id"`
+	HeadAUMHash                   string                         `json:"head_aum_hash"`
+	CoreNodePubKey                string                         `json:"core_node_pubkey,omitempty"`
+	ActiveKeys                    map[string]string              `json:"active_keys,omitempty"`
+	CanonicalChain                map[string]PersistedChainEntry `json:"canonical_chain,omitempty"`
+	PermanentlyRemovedKeyIDs      map[string]bool                `json:"permanently_removed_key_ids,omitempty"`
+	OwnerWatermarkUnix            int64                          `json:"owner_watermark_unix,omitempty"`
+	MinObservedSiteSeq            map[string]uint64              `json:"min_observed_site_seq,omitempty"`
+	MinObservedSubPenSeq          map[string]uint64              `json:"min_observed_subpen_seq,omitempty"`
+	MinObservedPortShareSeq       map[string]uint64              `json:"min_observed_port_share_seq,omitempty"`
+	RevocationEntries             []string                       `json:"revocation_entries,omitempty"`
+	DeviceAttestations            map[string]string              `json:"device_attestations,omitempty"`
+	MemberDelegations             map[string]string              `json:"member_delegations,omitempty"`
+	SiteAttestations              map[string]string              `json:"site_attestations,omitempty"`
+	SiteAttestationConflicts      map[string][]string            `json:"site_attestation_conflicts,omitempty"`
+	PortShareAttestations         map[string]string              `json:"port_share_attestations,omitempty"`
+	PortShareAttestationConflicts map[string][]string            `json:"port_share_attestation_conflicts,omitempty"`
+	SubPenPolicies                map[string]string              `json:"subpen_policies,omitempty"`
+	SubPenPolicyConflicts         map[string][]string            `json:"subpen_policy_conflicts,omitempty"`
+	LastSyncedUnix                int64                          `json:"last_synced_unix,omitempty"`
+	LastAUMKeys                   map[string]uint                `json:"last_aum_keys,omitempty"`
+	LastDisablementCount          int                            `json:"last_disablement_count,omitempty"`
+	LastDisablementValues         []string                       `json:"last_disablement_values,omitempty"`
 }
 
 // EncodeTKAStateID encodes Tailscale's (StateID1, StateID2) pair into the exact
@@ -174,6 +177,10 @@ func (st *PinState) Clone() *PinState {
 		cp.MinObservedSubPenSeq = make(map[string]uint64, len(st.MinObservedSubPenSeq))
 		maps.Copy(cp.MinObservedSubPenSeq, st.MinObservedSubPenSeq)
 	}
+	if st.MinObservedPortShareSeq != nil {
+		cp.MinObservedPortShareSeq = make(map[string]uint64, len(st.MinObservedPortShareSeq))
+		maps.Copy(cp.MinObservedPortShareSeq, st.MinObservedPortShareSeq)
+	}
 	if st.RevocationEntries != nil {
 		cp.RevocationEntries = slices.Clone(st.RevocationEntries)
 	}
@@ -193,6 +200,16 @@ func (st *PinState) Clone() *PinState {
 		cp.SiteAttestationConflicts = make(map[string][]string, len(st.SiteAttestationConflicts))
 		for k, v := range st.SiteAttestationConflicts {
 			cp.SiteAttestationConflicts[k] = slices.Clone(v)
+		}
+	}
+	if st.PortShareAttestations != nil {
+		cp.PortShareAttestations = make(map[string]string, len(st.PortShareAttestations))
+		maps.Copy(cp.PortShareAttestations, st.PortShareAttestations)
+	}
+	if st.PortShareAttestationConflicts != nil {
+		cp.PortShareAttestationConflicts = make(map[string][]string, len(st.PortShareAttestationConflicts))
+		for k, v := range st.PortShareAttestationConflicts {
+			cp.PortShareAttestationConflicts[k] = slices.Clone(v)
 		}
 	}
 	if st.SubPenPolicies != nil {
@@ -231,6 +248,9 @@ func (st *PinState) ensureMaps() {
 	if st.MinObservedSubPenSeq == nil {
 		st.MinObservedSubPenSeq = make(map[string]uint64)
 	}
+	if st.MinObservedPortShareSeq == nil {
+		st.MinObservedPortShareSeq = make(map[string]uint64)
+	}
 	if st.DeviceAttestations == nil {
 		st.DeviceAttestations = make(map[string]string)
 	}
@@ -242,6 +262,12 @@ func (st *PinState) ensureMaps() {
 	}
 	if st.SiteAttestationConflicts == nil {
 		st.SiteAttestationConflicts = make(map[string][]string)
+	}
+	if st.PortShareAttestations == nil {
+		st.PortShareAttestations = make(map[string]string)
+	}
+	if st.PortShareAttestationConflicts == nil {
+		st.PortShareAttestationConflicts = make(map[string][]string)
 	}
 	if st.SubPenPolicies == nil {
 		st.SubPenPolicies = make(map[string]string)
@@ -634,6 +660,73 @@ func (st *PinState) Validate() error {
 	for slug := range st.MinObservedSubPenSeq {
 		if err := penlock.ValidateSubPenSlug(slug); err != nil {
 			return fmt.Errorf("%w: min_observed_subpen_seq key %q: %v", ErrInvalidPinState, slug, err)
+		}
+	}
+	for key := range st.MinObservedPortShareSeq {
+		if _, _, err := penlock.ValidatePortShareCanonicalKey(key); err != nil {
+			return fmt.Errorf("%w: min_observed_port_share_seq key %q: %v", ErrInvalidPinState, key, err)
+		}
+	}
+	for k, b64 := range st.PortShareAttestations {
+		var canonicalKey string
+		isMember := false
+		switch {
+		case strings.HasPrefix(k, directKeyPrefix):
+			canonicalKey = strings.TrimPrefix(k, directKeyPrefix)
+		case strings.HasPrefix(k, memberKeyPrefix):
+			canonicalKey = strings.TrimPrefix(k, memberKeyPrefix)
+			isMember = true
+		default:
+			return fmt.Errorf("%w: port_share_attestations key %q must start with %q or %q", ErrInvalidPinState, k, directKeyPrefix, memberKeyPrefix)
+		}
+		subSlug, name, err := penlock.ValidatePortShareCanonicalKey(canonicalKey)
+		if err != nil {
+			return fmt.Errorf("%w: port_share_attestations key %q: %v", ErrInvalidPinState, k, err)
+		}
+		if isMember {
+			labels, lerr := penlock.PortShareNameLabels(name)
+			if lerr != nil || subSlug != "" || len(labels) != 2 {
+				return fmt.Errorf("%w: member port_share_attestations key %q must be parent-pen <name>.<handle>", ErrInvalidPinState, k)
+			}
+		}
+		raw, err := validateBase64Blob(b64)
+		if err != nil {
+			return fmt.Errorf("%w: port_share_attestations[%q]: %v", ErrInvalidPinState, k, err)
+		}
+		if len(raw) > penlock.MaxPortShareAttestationBytes {
+			return fmt.Errorf("%w: port_share_attestations[%q] exceeds %d bytes", ErrInvalidPinState, k, penlock.MaxPortShareAttestationBytes)
+		}
+	}
+	for k, list := range st.PortShareAttestationConflicts {
+		var canonicalKey string
+		isMember := false
+		switch {
+		case strings.HasPrefix(k, directKeyPrefix):
+			canonicalKey = strings.TrimPrefix(k, directKeyPrefix)
+		case strings.HasPrefix(k, memberKeyPrefix):
+			canonicalKey = strings.TrimPrefix(k, memberKeyPrefix)
+			isMember = true
+		default:
+			return fmt.Errorf("%w: port_share_attestation_conflicts key %q must start with %q or %q", ErrInvalidPinState, k, directKeyPrefix, memberKeyPrefix)
+		}
+		subSlug, name, err := penlock.ValidatePortShareCanonicalKey(canonicalKey)
+		if err != nil {
+			return fmt.Errorf("%w: port_share_attestation_conflicts key %q: %v", ErrInvalidPinState, k, err)
+		}
+		if isMember {
+			labels, lerr := penlock.PortShareNameLabels(name)
+			if lerr != nil || subSlug != "" || len(labels) != 2 {
+				return fmt.Errorf("%w: member port_share_attestation_conflicts key %q must be parent-pen <name>.<handle>", ErrInvalidPinState, k)
+			}
+		}
+		for i, b64 := range list {
+			raw, err := validateBase64Blob(b64)
+			if err != nil {
+				return fmt.Errorf("%w: port_share_attestation_conflicts[%q][%d]: %v", ErrInvalidPinState, k, i, err)
+			}
+			if len(raw) > penlock.MaxPortShareAttestationBytes {
+				return fmt.Errorf("%w: port_share_attestation_conflicts[%q][%d] exceeds %d bytes", ErrInvalidPinState, k, i, penlock.MaxPortShareAttestationBytes)
+			}
 		}
 	}
 	for slug, b64 := range st.SubPenPolicies {

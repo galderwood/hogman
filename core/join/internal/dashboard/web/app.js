@@ -5,6 +5,25 @@
   const HOME_POLL_MS = 4000;
   const CONNECT_POLL_MS = 2500;
   const SHARE_PROGRESS_MSG = "Issuing HTTPS certificate and publishing… (usually 10–20 seconds)";
+  const GAME_SHARE_PROGRESS_MSG = "Creating port share…";
+  const PORT_SHARE_NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+  const VALID_PORT_SHARE_PROTOS = new Set(["tcp", "udp", "tcp+udp"]);
+  const RESERVED_PORT_SHARE_NAMES = new Set([
+    "home",
+    "ns",
+    "control",
+    "derp",
+    "api",
+    "gate",
+    "www",
+    "my",
+    "nodes",
+    "registrar",
+    "search",
+    "join",
+    "admin",
+    "_acme-challenge",
+  ]);
   const RESERVED_SITE_NAMES = new Set([
     "home",
     "www",
@@ -82,6 +101,9 @@
     "name.claim": "site added",
     "name.note": "site note updated",
     "name.release": "site removed",
+    "port_share.create": "port share added",
+    "port_share.note": "port share note updated",
+    "port_share.delete": "port share removed",
     "subpen.create": "sub-pen created",
     "subpen.update": "sub-pen updated",
     "subpen.delete": "sub-pen deleted",
@@ -159,11 +181,18 @@
     folderNameDirty: false,
     folderShareInFlight: false,
     // Port share modal state
+    portModalMode: "web",
     portNameDirty: false,
     portShareInFlight: false,
+    // Local tunnel UI state (key -> { code, message })
+    tunnelErrors: Object.create(null),
+    tunnelBusyKeys: new Set(),
     // Dangerous-target 409 confirmation state
     pendingDangerShare: null, // { payload, kind, confirmToken, onSuccess, onReset }
     dangerShareInFlight: false,
+    // Port share Pen Lock SAS approval modal state
+    pendingApprovePortShare: null,
+    approvePortShareInFlight: false,
     // Monotonic request guards
     penReqSeq: 0,
     machineReqSeq: 0,
@@ -231,6 +260,8 @@
     homeServersList: document.getElementById("home-servers-list"),
     sitesHeading: document.getElementById("sites-heading"),
     sitesList: document.getElementById("sites-list"),
+    homePortSharesSection: document.getElementById("home-port-shares-section"),
+    homePortSharesList: document.getElementById("home-port-shares-list"),
     homeSubpensSection: document.getElementById("home-subpens-section"),
     homeSubpenNewBtn: document.getElementById("home-subpen-new-btn"),
     homeSubpensGrid: document.getElementById("home-subpens-grid"),
@@ -257,6 +288,9 @@
     subpenSharesHeading: document.getElementById("subpen-shares-heading"),
     subpenSharesSub: document.getElementById("subpen-shares-sub"),
     subpenSharesList: document.getElementById("subpen-shares-list"),
+    subpenPortSharesSection: document.getElementById("subpen-port-shares-section"),
+    subpenPortSharesSub: document.getElementById("subpen-port-shares-sub"),
+    subpenPortSharesList: document.getElementById("subpen-port-shares-list"),
     subpenPeopleHeading: document.getElementById("subpen-people-heading"),
     subpenLeaveBtn: document.getElementById("subpen-leave-btn"),
     subpenPeopleFeedback: document.getElementById("subpen-people-feedback"),
@@ -419,10 +453,21 @@
     portModal: document.getElementById("port-modal"),
     portModalClose: document.getElementById("port-modal-close"),
     portShareForm: document.getElementById("port-share-form"),
+    portModeWeb: document.getElementById("port-mode-web"),
+    portModeGame: document.getElementById("port-mode-game"),
+    portWebTargetField: document.getElementById("port-web-target-field"),
     portTargetInput: document.getElementById("port-target-input"),
+    portGameFields: document.getElementById("port-game-fields"),
+    portGameSuggestionsField: document.getElementById("port-game-suggestions-field"),
+    portGameSuggestions: document.getElementById("port-game-suggestions"),
+    portGameProto: document.getElementById("port-game-proto"),
+    portGamePorts: document.getElementById("port-game-ports"),
+    portGameFragmentedRow: document.getElementById("port-game-fragmented-row"),
+    portGameFragmented: document.getElementById("port-game-fragmented"),
     sharePortPenField: document.getElementById("share-port-pen-field"),
     sharePortPenLabel: document.getElementById("share-port-pen-label"),
     sharePortPen: document.getElementById("share-port-pen"),
+    portSiteNameLabel: document.getElementById("port-site-name-label"),
     portSiteName: document.getElementById("port-site-name"),
     portUrlPreview: document.getElementById("port-url-preview"),
     portSiteNote: document.getElementById("port-site-note"),
@@ -458,6 +503,27 @@
     createSubpenError: document.getElementById("create-subpen-error"),
     createSubpenCancel: document.getElementById("create-subpen-cancel"),
     createSubpenSubmit: document.getElementById("create-subpen-submit"),
+
+    // Port share Pen Lock SAS approval modal
+    approvePortShareModal: document.getElementById("approve-port-share-modal"),
+    approvePSModalClose: document.getElementById("approve-ps-modal-close"),
+    approvePortShareForm: document.getElementById("approve-port-share-form"),
+    approvePSName: document.getElementById("approve-ps-name"),
+    approvePSScope: document.getElementById("approve-ps-scope"),
+    approvePSTarget: document.getElementById("approve-ps-target"),
+    approvePSServer: document.getElementById("approve-ps-server"),
+    approvePSSASRow: document.getElementById("approve-ps-sas-row"),
+    approvePSSASCode: document.getElementById("approve-ps-sas-code"),
+    approvePSSASWords: document.getElementById("approve-ps-sas-words"),
+    approvePSSASInput: document.getElementById("approve-ps-sas-input"),
+    approvePSConfirmPortWrap: document.getElementById("approve-ps-confirm-port-wrap"),
+    approvePSConfirmPortReason: document.getElementById("approve-ps-confirm-port-reason"),
+    approvePSConfirmPort: document.getElementById("approve-ps-confirm-port"),
+    approvePSRebindWrap: document.getElementById("approve-ps-rebind-wrap"),
+    approvePSRebind: document.getElementById("approve-ps-rebind"),
+    approvePSError: document.getElementById("approve-ps-error"),
+    approvePSCancel: document.getElementById("approve-ps-cancel"),
+    approvePSSubmit: document.getElementById("approve-ps-submit"),
   };
 
   // --- Safe DOM & Formatting Helpers ---
@@ -596,6 +662,113 @@
       return '"' + s + '" is reserved and cannot be used as a sub-pen slug.';
     }
     return "";
+  }
+
+  function validatePortShareNameClient(name) {
+    const s = String(name || "").trim().toLowerCase();
+    if (!s) return "Enter a share name.";
+    if (!PORT_SHARE_NAME_RE.test(s)) {
+      return "Use 1–32 lowercase letters, numbers, and dashes without leading or trailing dashes.";
+    }
+    if (
+      RESERVED_PORT_SHARE_NAMES.has(s) ||
+      /^ns[0-9]*$/.test(s) ||
+      s.startsWith("xn--") ||
+      s.startsWith("admin-")
+    ) {
+      return '"' + s + '" is reserved and cannot be used as a share name.';
+    }
+    return "";
+  }
+
+  function isValidPortShareNameForScope(subpen, name) {
+    const s = String(name || "").trim().toLowerCase();
+    if (!s || s.startsWith(".") || s.endsWith(".")) return false;
+    const labels = s.split(".");
+    if (subpen) {
+      if (labels.length !== 1) return false;
+      return !validatePortShareNameClient(labels[0]);
+    }
+    if (labels.length < 1 || labels.length > 2) return false;
+    if (validatePortShareNameClient(labels[0])) return false;
+    if (labels.length === 2) {
+      const handle = labels[1];
+      if (!SUBPEN_SLUG_RE.test(handle)) return false;
+      if (
+        RESERVED_PORT_SHARE_NAMES.has(handle) ||
+        /^ns[0-9]*$/.test(handle) ||
+        handle.startsWith("xn--") ||
+        handle.startsWith("admin-")
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function portShareKey(subpen, name) {
+    const sp = String(subpen || "").trim().toLowerCase();
+    const nm = String(name || "").trim().toLowerCase();
+    return sp ? sp + "/" + nm : nm;
+  }
+
+  function formatPortRange(ports) {
+    if (!Array.isArray(ports) || !ports.length) return "";
+    if (ports.length === 1) return String(ports[0]);
+    let contiguous = true;
+    for (let i = 1; i < ports.length; i++) {
+      if (ports[i] !== ports[i - 1] + 1) {
+        contiguous = false;
+        break;
+      }
+    }
+    if (contiguous) return ports[0] + "-" + ports[ports.length - 1];
+    return ports.join(",");
+  }
+
+  function formatProtoBadge(proto, ports) {
+    const p = String(proto || "").trim().toUpperCase();
+    const range = formatPortRange(ports);
+    return range ? p + " " + range : p;
+  }
+
+  function parseGamePortsInput(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return { ports: [], error: "Enter a port number (1024–65535) or contiguous range (e.g. 2456-2457)." };
+    const dashIdx = s.indexOf("-");
+    if (dashIdx >= 0) {
+      if (s.indexOf("-", dashIdx + 1) >= 0) {
+        return { ports: [], error: "Enter a single port or one contiguous range like 2456-2457." };
+      }
+      const startStr = s.slice(0, dashIdx).trim();
+      const endStr = s.slice(dashIdx + 1).trim();
+      if (!/^[1-9][0-9]{3,4}$/.test(startStr) || !/^[1-9][0-9]{3,4}$/.test(endStr)) {
+        return { ports: [], error: "Ports must be numbers between 1024 and 65535." };
+      }
+      const start = Number(startStr);
+      const end = Number(endStr);
+      if (start < 1024 || start > 65535 || end < 1024 || end > 65535) {
+        return { ports: [], error: "Ports must be between 1024 and 65535." };
+      }
+      if (end < start) {
+        return { ports: [], error: "End port must be greater than or equal to start port." };
+      }
+      const count = end - start + 1;
+      if (count > 4) {
+        return { ports: [], error: "Port ranges are limited to 4 contiguous ports." };
+      }
+      const out = [];
+      for (let p = start; p <= end; p++) out.push(p);
+      return { ports: out, error: "" };
+    }
+    if (!/^[1-9][0-9]{3,4}$/.test(s)) {
+      return { ports: [], error: "Port must be a number between 1024 and 65535." };
+    }
+    const p = Number(s);
+    if (p < 1024 || p > 65535) {
+      return { ports: [], error: "Port must be between 1024 and 65535." };
+    }
+    return { ports: [p], error: "" };
   }
 
   function formatPlatform(raw) {
@@ -1355,6 +1528,70 @@
     };
   }
 
+  function normalizePortShare(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const rawSubPen = String(raw.subpen || "").trim().toLowerCase();
+    if (rawSubPen && validateSubPenSlugClient(rawSubPen)) return null;
+    const subpen = rawSubPen;
+    const name = String(raw.name || "").trim().toLowerCase();
+    if (!isValidPortShareNameForScope(subpen, name)) return null;
+    const proto = String(raw.proto || "").trim().toLowerCase();
+    if (!VALID_PORT_SHARE_PROTOS.has(proto)) return null;
+    const rawPorts = Array.isArray(raw.ports) ? raw.ports : [];
+    const ports = rawPorts
+      .map((n) => Number(n))
+      .filter((n) => Number.isInteger(n) && n >= 1024 && n <= 65535);
+    if (!ports.length || ports.length > 4 || ports.length !== rawPorts.length) return null;
+
+    let tunnel = null;
+    if (raw.tunnel && typeof raw.tunnel === "object") {
+      const t = raw.tunnel;
+      const localPorts = Array.isArray(t.local_ports)
+        ? t.local_ports.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0 && n <= 65535)
+        : [];
+      tunnel = {
+        key: String(t.key || portShareKey(subpen, name)),
+        localAddr: String(t.local_addr || "").trim(),
+        localPorts: localPorts,
+        direct: Boolean(t.direct),
+        latencyMs: Number.isFinite(Number(t.latency_ms)) ? Number(t.latency_ms) : 0,
+        status: String(t.status || "").trim().toLowerCase(),
+        error: String(t.error || "").trim(),
+        code: String(t.code || "").trim(),
+      };
+    }
+
+    return {
+      raw,
+      id: Number(raw.id || 0),
+      key: portShareKey(subpen, name),
+      name,
+      subpen,
+      subpenName: subpen ? String(raw.subpen_name || "").trim() : "",
+      proto,
+      ports,
+      deviceID: Number(raw.device_id || 0),
+      deviceName: String(raw.device_name || "").trim(),
+      nodePubKeyHex: String(raw.node_pubkey_hex || "").trim().toLowerCase(),
+      member: String(raw.member || raw.member_handle || raw.owner || "").trim(),
+      note: String(raw.note || "").trim(),
+      allowFragmentedUDP: Boolean(raw.allow_fragmented_udp),
+      online: Boolean(raw.online),
+      canManage: raw.can_manage !== false,
+      penLockVerified: raw.pen_lock_verified !== undefined ? Boolean(raw.pen_lock_verified) : true,
+      needsApproval: Boolean(raw.needs_approval),
+      portShareSASCode: String(raw.port_share_sas_code || "").trim(),
+      portShareSASWords: String(raw.port_share_sas_words || "").trim(),
+      tunnel,
+    };
+  }
+
+  function getNormalizedPortShares() {
+    const ov = state.overview || {};
+    const rawList = Array.isArray(ov.port_shares) ? ov.port_shares : [];
+    return rawList.map(normalizePortShare).filter(Boolean);
+  }
+
   function snapshotPendingKeys() {
     if (!state.overview) return null;
     const pendingRaw = Array.isArray(state.overview.pending_approvals) ? state.overview.pending_approvals : [];
@@ -1437,7 +1674,7 @@
     });
   }
 
-  function renderSidebarSubPens(subpens, sites) {
+  function renderSidebarSubPens(subpens, sites, portShares) {
     if (!els.sidebarSubpens) return;
     const me = getMeInfo();
     const list = Array.isArray(subpens) ? subpens : [];
@@ -1459,9 +1696,11 @@
     if (els.sidebarSubpensList) {
       els.sidebarSubpensList.replaceChildren();
       const siteList = Array.isArray(sites) ? sites : [];
+      const portShareList = Array.isArray(portShares) ? portShares : [];
       list.forEach((sp) => {
         const pendingFromSites = siteList.filter((s) => s.subpen === sp.slug && s.needsSiteApproval).length;
-        const pendingCount = Math.max(sp.pendingSiteCount || 0, pendingFromSites);
+        const pendingFromPortShares = portShareList.filter((ps) => ps.subpen === sp.slug && ps.needsApproval).length;
+        const pendingCount = Math.max(sp.pendingSiteCount || 0, pendingFromSites + pendingFromPortShares);
         const isActive = state.activeView === "subpen" && state.activeSubPenSlug === sp.slug;
         const cls =
           "sidebar-subpen-item" +
@@ -1697,11 +1936,14 @@
     els.successBanner.hidden = true;
     state.editingInlineKey = "";
     state.confirmingRejectKeys.clear();
+    state.tunnelErrors = Object.create(null);
+    state.tunnelBusyKeys.clear();
     clearArmedButtons();
     closeFolderModal();
     closePortModal();
     closeDangerConfirmModal();
     closeCreateSubPenModal();
+    closeApprovePortShareModal();
   }
 
   // --- Pending Approval Cards (used on Servers & Devices views) ---
@@ -2177,7 +2419,240 @@
 
   // --- Home / Overview View Renderers ---
 
-  function renderHome(machines, sites, subpens) {
+  function buildPortShareCard(ps, opts) {
+    const o = opts || {};
+    const pen = getPenInfo();
+    const canSign = canPerformPenLockSigning();
+    const hidePlay = Boolean(o.hidePlay);
+    const key = ps.key;
+    const tunnel = ps.tunnel;
+    const isTunnelActive = Boolean(tunnel && (tunnel.status === "active" || tunnel.status === "reconnecting"));
+    const isTunnelLost = Boolean(tunnel && tunnel.status === "lost");
+    const localErr = state.tunnelErrors[key] || null;
+    const isBusy = state.tunnelBusyKeys.has(key);
+
+    const card = el("div", ps.needsApproval ? "row-card row-card-amber" : "row-card");
+    const main = el("div", "row-main");
+    const left = el("div", "row-left");
+    const titleLine = el("div", "row-title-line");
+
+    titleLine.appendChild(el("span", "row-title", ps.name));
+    titleLine.appendChild(makeBadge("gold", formatProtoBadge(ps.proto, ps.ports), false));
+    titleLine.appendChild(makeBadge(ps.online ? "green" : "muted", ps.online ? "Online" : "Offline", true));
+
+    if (ps.needsApproval) {
+      titleLine.appendChild(makeBadge("amber", "Needs approval", false));
+    } else if (pen.penLockEnabled && !ps.penLockVerified) {
+      const unv = makeBadge("muted", "Unverified", false);
+      unv.title = "Not verified by Pen Lock yet";
+      titleLine.appendChild(unv);
+    }
+
+    if (tunnel && tunnel.status === "active") {
+      const rtt = Math.max(0, Math.round(tunnel.latencyMs || 0));
+      titleLine.appendChild(makeBadge("green", "Direct P2P · " + rtt + " ms", true));
+    } else if (tunnel && tunnel.status === "reconnecting") {
+      titleLine.appendChild(makeBadge("amber", "Reconnecting…", true));
+    } else if (isTunnelLost) {
+      titleLine.appendChild(makeBadge("red", "Direct connection lost", false));
+    }
+    left.appendChild(titleLine);
+
+    const meta = el("div", "row-meta");
+    const metaParts = [];
+    if (ps.note) metaParts.push(ps.note);
+    if (ps.deviceName) metaParts.push(ps.deviceName);
+    if (ps.member) metaParts.push("run by " + ps.member);
+    if (metaParts.length) {
+      meta.appendChild(el("span", "", metaParts.join(" · ")));
+      left.appendChild(meta);
+    }
+
+    if (ps.needsApproval && ps.portShareSASCode) {
+      const sasLine = el("div", "sas-line");
+      sasLine.appendChild(el("span", "muted", "Verification code:"));
+      sasLine.appendChild(el("span", "sas-code", ps.portShareSASCode));
+      if (ps.portShareSASWords) {
+        sasLine.appendChild(el("span", "muted", "(" + ps.portShareSASWords + ")"));
+      }
+      left.appendChild(sasLine);
+    }
+
+    if (isTunnelActive && tunnel.localAddr) {
+      const addrRow = el("div", "tunnel-addr-row");
+      addrRow.appendChild(el("span", "muted", "Connect in game to:"));
+      addrRow.appendChild(el("code", "tunnel-addr-code", tunnel.localAddr));
+      if (Array.isArray(tunnel.localPorts) && tunnel.localPorts.length > 1) {
+        addrRow.appendChild(el("span", "muted", "(ports " + formatPortRange(tunnel.localPorts) + ")"));
+      }
+      left.appendChild(addrRow);
+    }
+
+    const activeErr = localErr || (isTunnelLost ? { code: tunnel.code || "direct_connection_lost", message: tunnel.error || "Direct connection lost" } : null);
+    if (activeErr && activeErr.message) {
+      const errBox = el("div", "callout callout-red port-share-err");
+      errBox.setAttribute("role", "alert");
+      const heading =
+        activeErr.code === "direct_connection_required"
+          ? "Direct connection required"
+          : activeErr.code === "direct_connection_lost" || isTunnelLost
+            ? "Direct connection lost"
+            : "Could not start tunnel";
+      errBox.appendChild(el("strong", "", heading));
+      errBox.appendChild(el("span", "", activeErr.message));
+      left.appendChild(errBox);
+    }
+
+    const right = el("div", "row-right");
+    if (ps.needsApproval) {
+      const approveBtn = el("button", "btn btn-primary btn-sm", "Approve");
+      approveBtn.type = "button";
+      if (!canSign) {
+        approveBtn.disabled = true;
+        approveBtn.title = "Use your main device with Pen Lock signing enabled to approve.";
+      } else {
+        approveBtn.addEventListener("click", () => {
+          openApprovePortShareModal(ps);
+        });
+      }
+      right.appendChild(approveBtn);
+    } else if (!hidePlay) {
+      if (isTunnelActive) {
+        if (tunnel.localAddr) {
+          const copyLabel = "Copy " + tunnel.localAddr;
+          const copyBtn = el("button", "btn btn-secondary btn-sm", copyLabel);
+          copyBtn.type = "button";
+          copyBtn.addEventListener("click", () => copyText(tunnel.localAddr, copyBtn, copyLabel));
+          right.appendChild(copyBtn);
+        }
+        const stopBtn = el("button", "btn btn-secondary btn-sm", isBusy ? "Stopping…" : "Stop");
+        stopBtn.type = "button";
+        stopBtn.disabled = isBusy;
+        stopBtn.addEventListener("click", async () => {
+          state.tunnelBusyKeys.add(key);
+          stopBtn.disabled = true;
+          stopBtn.textContent = "Stopping…";
+          try {
+            const payload = { name: ps.name };
+            if (ps.subpen) payload.subpen = ps.subpen;
+            await apiPost(penAPI("/tunnels/stop"), payload);
+            delete state.tunnelErrors[key];
+            showToast("Stopped local tunnel for " + ps.name + ".");
+            await refreshCurrentPen(true);
+          } catch (err) {
+            showToast("Could not stop tunnel: " + err.message, { isError: true });
+          } finally {
+            state.tunnelBusyKeys.delete(key);
+            renderCurrentPortSharesViews();
+          }
+        });
+        right.appendChild(stopBtn);
+      } else {
+        const playBtn = el("button", "btn btn-primary btn-sm", isBusy ? "Connecting…" : "Play");
+        playBtn.type = "button";
+        playBtn.disabled = isBusy || !ps.online;
+        if (!ps.online) {
+          playBtn.title = "Server is offline.";
+        }
+        playBtn.addEventListener("click", async () => {
+          state.tunnelBusyKeys.add(key);
+          delete state.tunnelErrors[key];
+          playBtn.disabled = true;
+          playBtn.textContent = "Connecting…";
+          try {
+            const payload = { name: ps.name };
+            if (ps.subpen) payload.subpen = ps.subpen;
+            const started = await apiPost(penAPI("/tunnels/start"), payload);
+            delete state.tunnelErrors[key];
+            if (state.overview && Array.isArray(state.overview.port_shares)) {
+              const targetRaw = state.overview.port_shares.find(
+                (item) =>
+                  item &&
+                  String(item.name || "").trim().toLowerCase() === ps.name &&
+                  String(item.subpen || "").trim().toLowerCase() === ps.subpen
+              );
+              if (targetRaw && started) {
+                targetRaw.tunnel = started;
+              }
+            }
+            const addr = (started && started.local_addr) || "";
+            showToast(addr ? "Direct P2P ready at " + addr : "Direct P2P tunnel started for " + ps.name + ".");
+            await refreshCurrentPen(true);
+          } catch (err) {
+            const errCode = (err && err.data && err.data.code) || "";
+            state.tunnelErrors[key] = {
+              code: errCode,
+              message: err.message || "Could not start direct P2P tunnel.",
+            };
+            showToast(
+              errCode === "direct_connection_required"
+                ? "Direct connection required for " + ps.name + "."
+                : "Could not start tunnel: " + err.message,
+              { isError: true, durationMs: 9000 }
+            );
+          } finally {
+            state.tunnelBusyKeys.delete(key);
+            renderCurrentPortSharesViews();
+          }
+        });
+        right.appendChild(playBtn);
+      }
+    }
+
+    if (ps.canManage) {
+      const removeBtn = el("button", "btn btn-danger btn-sm", "Remove");
+      removeBtn.type = "button";
+      removeBtn.addEventListener("click", async () => {
+        if (!pressTwice("rm-port-share:" + key, removeBtn, "Click again to remove")) {
+          return;
+        }
+        removeBtn.disabled = true;
+        removeBtn.textContent = "Removing…";
+        try {
+          const payload = { name: ps.name };
+          if (ps.id > 0) payload.id = ps.id;
+          if (ps.subpen) payload.subpen = ps.subpen;
+          await apiPost(penAPI("/remove-port-share"), payload);
+          delete state.tunnelErrors[key];
+          showToast("Removed " + ps.name + ".");
+          await refreshCurrentPen(true);
+        } catch (err) {
+          showToast("Could not remove port share: " + err.message, { isError: true });
+          removeBtn.disabled = false;
+          removeBtn.textContent = "Remove";
+        }
+      });
+      right.appendChild(removeBtn);
+    }
+
+    main.appendChild(left);
+    main.appendChild(right);
+    card.appendChild(main);
+    return card;
+  }
+
+  function renderHomePortShares(portShares) {
+    if (!els.homePortSharesSection || !els.homePortSharesList) return;
+    const parentPortShares = (Array.isArray(portShares) ? portShares : [])
+      .filter((ps) => !ps.subpen)
+      .sort((a, b) => Number(b.needsApproval) - Number(a.needsApproval) || a.name.localeCompare(b.name));
+    els.homePortSharesList.replaceChildren();
+    els.homePortSharesSection.hidden = parentPortShares.length === 0;
+    parentPortShares.forEach((ps) => {
+      els.homePortSharesList.appendChild(buildPortShareCard(ps, { hidePlay: false }));
+    });
+  }
+
+  function renderCurrentPortSharesViews() {
+    if (!state.overview) return;
+    const portShares = getNormalizedPortShares();
+    renderHomePortShares(portShares);
+    if (state.activeView === "subpen") {
+      renderSubPenView();
+    }
+  }
+
+  function renderHome(machines, sites, subpens, portShares) {
     // 1. Servers summary (clutter-free, no pending wall or modals)
     els.homeServersList.replaceChildren();
     if (!machines.length) {
@@ -2210,11 +2685,15 @@
     const parentSites = (Array.isArray(sites) ? sites : []).filter((s) => !s.subpen);
     renderSitesList(parentSites);
 
+    // 2B. Games & Ports (parent-pen port shares)
+    const normalizedPortShares = Array.isArray(portShares) ? portShares : getNormalizedPortShares();
+    renderHomePortShares(normalizedPortShares);
+
     // 3. Sub-pens summary grid
-    renderHomeSubPens(Array.isArray(subpens) ? subpens : getSubPens(), sites);
+    renderHomeSubPens(Array.isArray(subpens) ? subpens : getSubPens(), sites, normalizedPortShares);
   }
 
-  function renderHomeSubPens(subpens, sites) {
+  function renderHomeSubPens(subpens, sites, portShares) {
     if (!els.homeSubpensSection || !els.homeSubpensGrid) return;
     const me = getMeInfo();
     const pen = getPenInfo();
@@ -2259,9 +2738,11 @@
     }
 
     const siteList = Array.isArray(sites) ? sites : [];
+    const portShareList = Array.isArray(portShares) ? portShares : [];
     list.forEach((sp) => {
       const pendingFromSites = siteList.filter((s) => s.subpen === sp.slug && s.needsSiteApproval).length;
-      const pendingCount = Math.max(sp.pendingSiteCount || 0, pendingFromSites);
+      const pendingFromPortShares = portShareList.filter((ps) => ps.subpen === sp.slug && ps.needsApproval).length;
+      const pendingCount = Math.max(sp.pendingSiteCount || 0, pendingFromSites + pendingFromPortShares);
 
       const card = el("button", "subpen-card");
       card.type = "button";
@@ -2978,6 +3459,22 @@
     } else {
       subpenSites.forEach((s) => {
         els.subpenSharesList.appendChild(buildSiteCard(s, { hideOpenLink: false, subpenSlug: sp.slug }));
+      });
+    }
+
+    // Section 1B: Games & Ports in <slug>
+    if (els.subpenPortSharesSection && els.subpenPortSharesList) {
+      const subpenPortShares = getNormalizedPortShares()
+        .filter((ps) => ps.subpen === sp.slug)
+        .sort((a, b) => Number(b.needsApproval) - Number(a.needsApproval) || a.name.localeCompare(b.name));
+      els.subpenPortSharesList.replaceChildren();
+      els.subpenPortSharesSection.hidden = subpenPortShares.length === 0;
+      if (els.subpenPortSharesSub) {
+        els.subpenPortSharesSub.textContent =
+          "Direct peer-to-peer game servers and TCP/UDP ports scoped to " + sp.slug + ".";
+      }
+      subpenPortShares.forEach((ps) => {
+        els.subpenPortSharesList.appendChild(buildPortShareCard(ps, { hidePlay: !sp.isMember }));
       });
     }
 
@@ -4355,7 +4852,8 @@
         const machines = (Array.isArray(ov.machines) ? ov.machines : []).map((m) => normalizeMachine(m, pen.zone));
         const sites = (Array.isArray(ov.sites) ? ov.sites : []).map((s) => normalizeSite(s, pen.zone));
         const subpens = getSubPens();
-        renderHome(machines, sites, subpens);
+        const portShares = getNormalizedPortShares();
+        renderHome(machines, sites, subpens, portShares);
         renderServers(pendingServers, machines);
         if (state.activeView === "subpen" && !state.subpenEditOpen && !state.subpenDeleteOpen && !state.subpenPendingForceRemove && !state.subpenMemberSearch) {
           renderSubPenView();
@@ -4459,15 +4957,18 @@
     return shareable;
   }
 
-  function populateSharePenSelect(selectEl, fieldWrapEl, labelEl) {
+  function populateSharePenSelect(selectEl, fieldWrapEl, labelEl, opts) {
     if (!selectEl) return;
     const m = state.activeMachine;
-    const pens = getShareablePensForActiveMachine();
+    const primaryOnly = Boolean(opts && opts.primaryOnly);
+    const primaryZone = String((m && m.primaryZone) || state.activeZone || "").trim().toLowerCase();
+    const allPens = getShareablePensForActiveMachine();
+    const primaryPens = primaryOnly ? allPens.filter((p) => p.zone === primaryZone || p.primary) : allPens;
+    const pens = primaryPens.length > 0 ? primaryPens : allPens;
     const preferredZone = String((m && (m.defaultTargetZone || m.primaryZone)) || state.activeZone || "")
       .trim()
       .toLowerCase();
     const preferredSubPen = String((m && m.defaultTargetSubPen) || "").trim().toLowerCase();
-    const primaryZone = String((m && m.primaryZone) || state.activeZone || "").trim().toLowerCase();
 
     let totalScopes = 0;
     let hasAnySubPens = false;
@@ -4767,7 +5268,7 @@
       if (cf) consoleFQDNs.add(cf);
     });
 
-    // Show ALL active non-console shares across connected pens.
+    // Show ALL active non-console shares across connected pens, plus active game/TCP-UDP port shares.
     const rawShares = Array.isArray(ov.shares) ? ov.shares : [];
     const shares = rawShares.filter((sh) => {
       const fqdn = String(sh.fqdn || "").trim().toLowerCase().replace(/\.$/, "");
@@ -4775,9 +5276,18 @@
       const shZone = String(sh.zone || primaryZoneLower).trim().toLowerCase().replace(/\.$/, "");
       return Boolean(safePenSiteURL(fqdn, shZone));
     });
+    const rawPortShares = Array.isArray(ov.port_shares) ? ov.port_shares : [];
+    const machinePortShares = rawPortShares
+      .filter((ps) => {
+        if (!ps || typeof ps !== "object") return false;
+        const psZone = String(ps.zone || primaryZoneLower).trim().toLowerCase().replace(/\.$/, "");
+        return psZone === primaryZoneLower;
+      })
+      .map(normalizePortShare)
+      .filter(Boolean);
 
     els.machineSharesList.replaceChildren();
-    if (!shares.length) {
+    if (!shares.length && !machinePortShares.length) {
       const empty = el("div", "empty-state");
       empty.appendChild(
         el("span", "", "Nothing is shared from this server yet. Pick a folder or a running app below.")
@@ -4881,6 +5391,71 @@
         card.appendChild(main);
         els.machineSharesList.appendChild(card);
       });
+
+      machinePortShares.forEach((ps) => {
+        const card = el("div", "row-card");
+        const main = el("div", "row-main");
+        const left = el("div", "row-left");
+        const titleLine = el("div", "row-title-line");
+
+        titleLine.appendChild(el("span", "row-title", ps.name));
+        titleLine.appendChild(makeBadge("gold", formatProtoBadge(ps.proto, ps.ports), false));
+        titleLine.appendChild(makeBadge("muted", "Game / Port", false));
+        const penShort = shortPenLabel(primaryZoneLower);
+        if (penShort && ps.subpen) {
+          titleLine.appendChild(makeBadge("gold", penShort + " / " + ps.subpen, false));
+        } else if (penShort) {
+          titleLine.appendChild(makeBadge("gold", penShort, false));
+        }
+        left.appendChild(titleLine);
+
+        const meta = el("div", "row-meta");
+        meta.appendChild(el("code", "", ps.proto + ":" + formatPortRange(ps.ports)));
+        if (ps.note) meta.appendChild(el("span", "", "· " + ps.note));
+        left.appendChild(meta);
+
+        const right = el("div", "row-right");
+        const stopBtn = el("button", "btn btn-danger btn-sm", "Stop sharing");
+        stopBtn.type = "button";
+        stopBtn.addEventListener("click", async () => {
+          if (!pressTwice("stop-port-share:" + ps.key, stopBtn, "Click again to stop")) {
+            return;
+          }
+          stopBtn.disabled = true;
+          stopBtn.textContent = "Stopping…";
+          try {
+            const stopPayload = {
+              primary_zone: m.primaryZone,
+              console_fqdn: m.consoleFQDN,
+              target_zone: primaryZoneLower,
+              name: ps.name,
+            };
+            if (ps.subpen) stopPayload.subpen = ps.subpen;
+            if (ps.id > 0) stopPayload.id = ps.id;
+            const res = await apiPost("/api/servers/port-share/stop", stopPayload);
+            if (res && res.warning) {
+              showToast("Stopped sharing " + ps.name + ". " + res.warning, {
+                isError: true,
+                durationMs: 9000,
+              });
+            } else {
+              showToast("Stopped sharing " + ps.name + ".");
+            }
+            await loadMachineOverview();
+            loadMyServers(true);
+          } catch (err) {
+            showToast("Could not stop port share: " + err.message, { isError: true });
+            stopBtn.disabled = false;
+            stopBtn.textContent = "Stop sharing";
+          }
+        });
+        right.appendChild(stopBtn);
+
+        main.appendChild(left);
+        main.appendChild(right);
+        card.appendChild(main);
+        els.machineSharesList.appendChild(card);
+      });
     }
 
     // Running apps on this server
@@ -4911,7 +5486,7 @@
     });
     const multiPen = pensList.length > 1;
     const allServers = Array.isArray(ov && ov.servers) ? ov.servers : [];
-    const knownServers = allServers.filter((s) => Boolean(s && s.known_app));
+    const knownServers = allServers.filter((s) => Boolean(s && (s.known_app || s.game_label)));
     const showAll = state.machineAppsFilter === "all";
 
     syncMachineAppsFilterPills(knownServers.length, allServers.length);
@@ -4957,8 +5532,12 @@
       const left = el("div", "row-left");
       const titleLine = el("div", "row-title-line");
 
-      titleLine.appendChild(el("span", "row-title", srv.label || "App on port " + srv.port));
-      titleLine.appendChild(el("code", "", "Port " + srv.port));
+      titleLine.appendChild(el("span", "row-title", srv.game_label || srv.label || "App on port " + srv.port));
+      const srvProto = String(srv.proto || "").trim().toLowerCase();
+      titleLine.appendChild(el("code", "", (srvProto ? srvProto.toUpperCase() + " " : "Port ") + srv.port));
+      if (srv.game_label) {
+        titleLine.appendChild(makeBadge("gold", srv.game_label, false));
+      }
 
       // Plain-English badges — zero IP/bind-address jargon.
       if (srv.blocked) {
@@ -5011,7 +5590,24 @@
         const shareBtn = el("button", "btn btn-primary btn-sm", "Share");
         shareBtn.type = "button";
         shareBtn.addEventListener("click", () => {
+          const rawProto = String(srv.proto || "").trim().toLowerCase();
+          const isGameOrUDP = Boolean(srv.game_label || rawProto === "udp" || rawProto === "tcp+udp");
+          if (isGameOrUDP) {
+            const gameProto = VALID_PORT_SHARE_PROTOS.has(rawProto) ? rawProto : "tcp";
+            const defaultName =
+              srv.suggested_name ||
+              suggestSiteNameFromPath(srv.game_label || srv.label || srv.process || "");
+            openPortModal({
+              mode: "game",
+              proto: gameProto,
+              ports: String(srv.port || ""),
+              name: defaultName,
+              note: srv.game_label || srv.label || "",
+            });
+            return;
+          }
           openPortModal({
+            mode: "web",
             target: srv.target || String(srv.port),
             name: srv.suggested_name || "",
             note: srv.label || "",
@@ -5045,8 +5641,8 @@
     }
   }
 
-  function setShareStatusBusy(statusEl, textEl, busy) {
-    if (textEl) textEl.textContent = busy ? SHARE_PROGRESS_MSG : "";
+  function setShareStatusBusy(statusEl, textEl, busy, msg) {
+    if (textEl) textEl.textContent = busy ? (msg || SHARE_PROGRESS_MSG) : "";
     if (statusEl) statusEl.hidden = !busy;
   }
 
@@ -5205,8 +5801,24 @@
 
   function setPortModalBusy(busy) {
     state.portShareInFlight = busy;
-    setShareStatusBusy(els.portShareStatus, els.portShareStatusText, busy);
+    const isGame = state.portModalMode === "game";
+    setShareStatusBusy(
+      els.portShareStatus,
+      els.portShareStatusText,
+      busy,
+      isGame ? GAME_SHARE_PROGRESS_MSG : SHARE_PROGRESS_MSG
+    );
+    if (els.portModeWeb) els.portModeWeb.disabled = busy;
+    if (els.portModeGame) els.portModeGame.disabled = busy;
     els.portTargetInput.disabled = busy;
+    if (els.portGameProto) els.portGameProto.disabled = busy;
+    if (els.portGamePorts) els.portGamePorts.disabled = busy;
+    if (els.portGameFragmented) els.portGameFragmented.disabled = busy;
+    if (els.portGameSuggestions) {
+      els.portGameSuggestions.querySelectorAll("button").forEach((b) => {
+        b.disabled = busy;
+      });
+    }
     if (els.sharePortPen) els.sharePortPen.disabled = busy;
     els.portSiteName.disabled = busy;
     els.portSiteNote.disabled = busy;
@@ -5216,10 +5828,116 @@
     els.portSubmitBtn.disabled = busy;
   }
 
+  function renderPortGameSuggestions() {
+    if (!els.portGameSuggestionsField || !els.portGameSuggestions) return;
+    els.portGameSuggestions.replaceChildren();
+    const servers =
+      state.machineOverview && Array.isArray(state.machineOverview.servers)
+        ? state.machineOverview.servers
+        : [];
+    const seen = new Set();
+    const suggestions = [];
+    servers.forEach((srv) => {
+      if (!srv || srv.blocked) return;
+      const rawProto = String(srv.proto || "").trim().toLowerCase();
+      const port = Number(srv.port || 0);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) return;
+      if (!srv.game_label && rawProto !== "udp" && rawProto !== "tcp+udp") return;
+      const proto = VALID_PORT_SHARE_PROTOS.has(rawProto) ? rawProto : "tcp";
+      const key = proto + ":" + port;
+      if (seen.has(key)) return;
+      seen.add(key);
+      suggestions.push({
+        label: srv.game_label || srv.label || srv.process || ("Port " + port),
+        proto,
+        ports: String(port),
+        name:
+          srv.suggested_name ||
+          suggestSiteNameFromPath(srv.game_label || srv.label || srv.process || ("game-" + port)),
+      });
+    });
+
+    els.portGameSuggestionsField.hidden = suggestions.length === 0;
+    suggestions.forEach((sg) => {
+      const chip = el("button", "member-chip", sg.label + " (" + sg.proto.toUpperCase() + " " + sg.ports + ")");
+      chip.type = "button";
+      chip.disabled = state.portShareInFlight;
+      chip.addEventListener("click", () => {
+        if (state.portShareInFlight) return;
+        if (els.portGameProto) els.portGameProto.value = sg.proto;
+        if (els.portGamePorts) els.portGamePorts.value = sg.ports;
+        if (els.portGameFragmentedRow) {
+          els.portGameFragmentedRow.hidden = sg.proto === "tcp";
+        }
+        if (!state.portNameDirty && sg.name) {
+          els.portSiteName.value = sg.name;
+        }
+        if (!els.portSiteNote.value.trim() && sg.label) {
+          els.portSiteNote.value = sg.label;
+        }
+        els.portShareError.hidden = true;
+        updatePortPreview();
+      });
+      els.portGameSuggestions.appendChild(chip);
+    });
+  }
+
+  function syncPortGameFragmentedVisibility() {
+    if (!els.portGameFragmentedRow || !els.portGameProto) return;
+    const proto = String(els.portGameProto.value || "udp").trim().toLowerCase();
+    els.portGameFragmentedRow.hidden = proto === "tcp";
+  }
+
+  function setPortModalMode(mode) {
+    const isGame = mode === "game";
+    state.portModalMode = isGame ? "game" : "web";
+    if (els.portModeWeb) {
+      els.portModeWeb.classList.toggle("active", !isGame);
+      els.portModeWeb.setAttribute("aria-pressed", String(!isGame));
+    }
+    if (els.portModeGame) {
+      els.portModeGame.classList.toggle("active", isGame);
+      els.portModeGame.setAttribute("aria-pressed", String(isGame));
+    }
+    if (els.portWebTargetField) els.portWebTargetField.hidden = isGame;
+    if (els.portGameFields) els.portGameFields.hidden = !isGame;
+    if (els.portTargetInput) els.portTargetInput.required = !isGame;
+    if (els.portGamePorts) els.portGamePorts.required = isGame;
+    if (els.portSiteNameLabel) {
+      els.portSiteNameLabel.textContent = isGame ? "Share name" : "Site name";
+    }
+    if (els.portSiteName) {
+      els.portSiteName.placeholder = isGame ? "minecraft, valheim, factorio" : "media, dashboard, wiki";
+    }
+    if (els.portSiteNote) {
+      els.portSiteNote.placeholder = isGame ? "Survival world, Dedicated server" : "Media server, Home dashboard";
+    }
+    populateSharePenSelect(els.sharePortPen, els.sharePortPenField, els.sharePortPenLabel, {
+      primaryOnly: isGame,
+    });
+    if (isGame) {
+      renderPortGameSuggestions();
+      syncPortGameFragmentedVisibility();
+    }
+    els.portShareError.hidden = true;
+    updatePortPreview();
+  }
+
   function updatePortPreview() {
     const targetPen = getSelectedSharePen(els.sharePortPen);
     const zone = targetPen.zone || getPenInfo().zone;
     const clean = els.portSiteName.value.trim().toLowerCase();
+    if (state.portModalMode === "game") {
+      const proto = String((els.portGameProto && els.portGameProto.value) || "udp").trim().toLowerCase();
+      const parsed = parseGamePortsInput(els.portGamePorts ? els.portGamePorts.value : "");
+      const spec = parsed.ports.length
+        ? formatProtoBadge(proto, parsed.ports)
+        : proto.toUpperCase() + " <ports>";
+      const scope = targetPen.subpen ? " in sub-pen " + targetPen.subpen : "";
+      els.portUrlPreview.textContent =
+        "Direct P2P game share" + scope + " · " + spec + " (no HTTPS certificate needed)";
+      return;
+    }
     if (!zone) {
       els.portUrlPreview.textContent = "Letters, numbers, and dashes.";
       return;
@@ -5235,16 +5953,26 @@
   function openPortModal(prefill) {
     if (!state.activeMachine) return;
     const p = prefill || {};
+    const mode = p.mode === "game" ? "game" : "web";
     state.portNameDirty = Boolean(p.name);
     els.portTargetInput.value = p.target || "";
+    if (els.portGameProto) {
+      const proto = String(p.proto || "udp").trim().toLowerCase();
+      els.portGameProto.value = VALID_PORT_SHARE_PROTOS.has(proto) ? proto : "udp";
+    }
+    if (els.portGamePorts) els.portGamePorts.value = p.ports || "";
+    if (els.portGameFragmented) els.portGameFragmented.checked = Boolean(p.allowFragmentedUDP);
     els.portSiteName.value = p.name || "";
     els.portSiteNote.value = p.note || "";
     els.portShareError.hidden = true;
-    populateSharePenSelect(els.sharePortPen, els.sharePortPenField, els.sharePortPenLabel);
+    setPortModalMode(mode);
     setPortModalBusy(false);
-    updatePortPreview();
     els.portModal.hidden = false;
-    (els.portTargetInput.value ? els.portSiteName : els.portTargetInput).focus();
+    if (mode === "game") {
+      (els.portGamePorts && !els.portGamePorts.value ? els.portGamePorts : els.portSiteName).focus();
+    } else {
+      (els.portTargetInput.value ? els.portSiteName : els.portTargetInput).focus();
+    }
   }
 
   function closePortModal() {
@@ -5273,7 +6001,8 @@
       !els.folderModal.hidden ||
       !els.portModal.hidden ||
       !els.dangerConfirmModal.hidden ||
-      (els.createSubpenModal && !els.createSubpenModal.hidden)
+      (els.createSubpenModal && !els.createSubpenModal.hidden) ||
+      Boolean(state.pendingApprovePortShare)
     ) {
       return true;
     }
@@ -5407,6 +6136,17 @@
       const machines = machinesRaw.map((m) => normalizeMachine(m, pen.zone));
       const sitesRaw = Array.isArray(ov.sites) ? ov.sites : [];
       const sites = sitesRaw.map((s) => normalizeSite(s, pen.zone));
+      const portSharesRaw = Array.isArray(ov.port_shares) ? ov.port_shares : [];
+      const portShares = portSharesRaw.map(normalizePortShare).filter(Boolean);
+      const livePortShareKeys = new Set(portShares.map((ps) => ps.key));
+      Object.keys(state.tunnelErrors).forEach((k) => {
+        if (!livePortShareKeys.has(k)) delete state.tunnelErrors[k];
+      });
+      portShares.forEach((ps) => {
+        if (ps.tunnel && ps.tunnel.status === "active") {
+          delete state.tunnelErrors[ps.key];
+        }
+      });
       const subpens = getSubPens();
 
       // Update top-bar pen pill pending badge (deduplicating site approvals matching server.go).
@@ -5430,8 +6170,12 @@
         }
         sitePending++;
       });
+      const portSharePending = portShares.filter((ps) => ps.needsApproval).length;
       const ovPendingCount = Number(ov.pending_count || 0);
-      summary.pending_count = Math.max(pending.length + sitePending, Number.isFinite(ovPendingCount) ? ovPendingCount : 0);
+      summary.pending_count = Math.max(
+        pending.length + sitePending + portSharePending,
+        Number.isFinite(ovPendingCount) ? ovPendingCount : 0
+      );
       renderPenSwitcher();
       renderPenLockHeaderPill();
 
@@ -5440,7 +6184,7 @@
         pendingServers.length + machines.filter((m) => m.needsSiteApproval).length;
       updateSidebarBadge(els.badgeServers, serverActionCount);
       updateSidebarBadge(els.badgeDevices, pendingDevices.length);
-      renderSidebarSubPens(subpens, sites);
+      renderSidebarSubPens(subpens, sites, portShares);
 
       els.penLoading.hidden = true;
       els.penUnavailable.hidden = true;
@@ -5470,7 +6214,7 @@
       } else {
         els.billingBanner.hidden = true;
       }
-      renderHome(machines, sites, subpens);
+      renderHome(machines, sites, subpens, portShares);
       if (state.activeView === "subpen") {
         renderSubPenView();
       }
@@ -5837,7 +6581,13 @@
 
   function setDangerConfirmBusy(busy) {
     state.dangerShareInFlight = busy;
-    setShareStatusBusy(els.dangerConfirmStatus, els.dangerConfirmStatusText, busy);
+    const isPortShare = Boolean(state.pendingDangerShare && state.pendingDangerShare.isPortShare);
+    setShareStatusBusy(
+      els.dangerConfirmStatus,
+      els.dangerConfirmStatusText,
+      busy,
+      isPortShare ? GAME_SHARE_PROGRESS_MSG : SHARE_PROGRESS_MSG
+    );
     els.dangerConfirmCancel.disabled = busy;
     els.dangerConfirmClose.disabled = busy;
     setSubmitButtonBusy(els.dangerConfirmSubmit, busy, "Share anyway", "Sharing…");
@@ -5917,6 +6667,42 @@
     }
   }
 
+  async function executeMachinePortShare(payload, onSuccess, onError) {
+    try {
+      const res = await apiPost("/api/servers/port-share", payload);
+      closeDangerConfirmModal();
+      if (onSuccess) onSuccess();
+      const shareName = (res && res.name) || payload.name || "port share";
+      if (res && res.attest_warning) {
+        showToast("Shared " + shareName + ", but needs Pen Lock approval: " + res.attest_warning, {
+          isError: true,
+          durationMs: 9000,
+        });
+      } else if (res && res.needs_pen_lock_approval) {
+        showToast("Shared " + shareName + " — approve it from Overview before playing.", {
+          durationMs: 9000,
+        });
+      } else {
+        showToast("Shared " + shareName + " (" + formatProtoBadge(payload.proto, payload.ports) + ")!");
+      }
+      await loadMachineOverview();
+      loadMyServers(true);
+    } catch (err) {
+      if (err.status === 409 && err.data && err.data.code === "port_confirmation_required") {
+        if (onError) onError(null);
+        openDangerConfirmModal({
+          isPortShare: true,
+          payload: payload,
+          reason: err.data.reason || err.data.error || err.message,
+          onSuccess: onSuccess,
+          onError: onError,
+        });
+        return;
+      }
+      if (onError) onError(err.message);
+    }
+  }
+
   els.dangerConfirmClose.addEventListener("click", closeDangerConfirmModal);
   els.dangerConfirmCancel.addEventListener("click", closeDangerConfirmModal);
   els.dangerConfirmSubmit.addEventListener("click", async () => {
@@ -5924,6 +6710,23 @@
     if (!p || state.dangerShareInFlight) return;
     els.dangerConfirmError.hidden = true;
     setDangerConfirmBusy(true);
+    if (p.isPortShare) {
+      const confirmedPayload = Object.assign({}, p.payload, {
+        confirm_port: true,
+      });
+      await executeMachinePortShare(
+        confirmedPayload,
+        p.onSuccess,
+        (errMsg) => {
+          if (errMsg) {
+            els.dangerConfirmError.textContent = errMsg;
+            els.dangerConfirmError.hidden = false;
+          }
+          setDangerConfirmBusy(false);
+        }
+      );
+      return;
+    }
     const confirmedPayload = Object.assign({}, p.payload, {
       confirm_dangerous_target: p.confirmToken,
     });
@@ -6024,6 +6827,25 @@
   // Port share modal events
   els.portModalClose.addEventListener("click", closePortModal);
   els.portCancelBtn.addEventListener("click", closePortModal);
+  if (els.portModeWeb) {
+    els.portModeWeb.addEventListener("click", () => {
+      if (!state.portShareInFlight) setPortModalMode("web");
+    });
+  }
+  if (els.portModeGame) {
+    els.portModeGame.addEventListener("click", () => {
+      if (!state.portShareInFlight) setPortModalMode("game");
+    });
+  }
+  if (els.portGameProto) {
+    els.portGameProto.addEventListener("change", () => {
+      syncPortGameFragmentedVisibility();
+      updatePortPreview();
+    });
+  }
+  if (els.portGamePorts) {
+    els.portGamePorts.addEventListener("input", updatePortPreview);
+  }
   if (els.sharePortPen) {
     els.sharePortPen.addEventListener("change", updatePortPreview);
   }
@@ -6034,15 +6856,62 @@
   els.portShareForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!state.activeMachine || state.portShareInFlight) return;
-    const target = els.portTargetInput.value.trim();
     const name = els.portSiteName.value.trim().toLowerCase();
     const note = els.portSiteNote.value.trim();
+    const targetPen = getSelectedSharePen(els.sharePortPen);
+
+    if (state.portModalMode === "game") {
+      const nameErr = validatePortShareNameClient(name);
+      if (nameErr) {
+        els.portShareError.textContent = nameErr;
+        els.portShareError.hidden = false;
+        return;
+      }
+      const proto = String((els.portGameProto && els.portGameProto.value) || "udp").trim().toLowerCase();
+      if (!VALID_PORT_SHARE_PROTOS.has(proto)) {
+        els.portShareError.textContent = "Choose a valid protocol (TCP, UDP, or TCP + UDP).";
+        els.portShareError.hidden = false;
+        return;
+      }
+      const parsed = parseGamePortsInput(els.portGamePorts ? els.portGamePorts.value : "");
+      if (parsed.error) {
+        els.portShareError.textContent = parsed.error;
+        els.portShareError.hidden = false;
+        return;
+      }
+      els.portShareError.hidden = true;
+      setPortModalBusy(true);
+      const gamePayload = {
+        primary_zone: state.activeMachine.primaryZone,
+        console_fqdn: state.activeMachine.consoleFQDN,
+        target_zone: state.activeMachine.primaryZone,
+        name: name,
+        proto: proto,
+        ports: parsed.ports,
+        note: note,
+        allow_fragmented_udp: proto !== "tcp" && Boolean(els.portGameFragmented && els.portGameFragmented.checked),
+      };
+      if (targetPen.subpen) gamePayload.subpen = targetPen.subpen;
+      await executeMachinePortShare(
+        gamePayload,
+        closePortModal,
+        (errMsg) => {
+          if (errMsg) {
+            els.portShareError.textContent = errMsg;
+            els.portShareError.hidden = false;
+          }
+          setPortModalBusy(false);
+        }
+      );
+      return;
+    }
+
+    const target = els.portTargetInput.value.trim();
     if (!target || !name) {
       els.portShareError.textContent = "Enter both a port/address and a site name.";
       els.portShareError.hidden = false;
       return;
     }
-    const targetPen = getSelectedSharePen(els.sharePortPen);
     els.portShareError.hidden = true;
     setPortModalBusy(true);
     const portPayload = {
@@ -6350,9 +7219,170 @@
     });
   }
 
+  const CONFIRMATION_REQUIRED_PORT_LABELS = {
+    1080: "SOCKS proxy",
+    3128: "HTTP proxy",
+    8118: "Privoxy",
+    11434: "Ollama",
+    25575: "Minecraft RCON",
+  };
+
+  function normalizeSASInputClient(raw) {
+    let s = String(raw || "").trim();
+    if (s.length === 7 && s[3] === "-") {
+      s = s.slice(0, 3) + s.slice(4);
+    }
+    if (!/^[0-9]{6}$/.test(s)) return "";
+    return s.slice(0, 3) + "-" + s.slice(3);
+  }
+
+  function findConfirmationPorts(ports) {
+    const out = [];
+    for (const p of Array.isArray(ports) ? ports : []) {
+      const label = CONFIRMATION_REQUIRED_PORT_LABELS[Number(p)];
+      if (label) out.push(String(p) + " (" + label + ")");
+    }
+    return out;
+  }
+
+  function setApprovePortShareBusy(busy) {
+    state.approvePortShareInFlight = busy;
+    if (els.approvePSCancel) els.approvePSCancel.disabled = busy;
+    if (els.approvePSModalClose) els.approvePSModalClose.disabled = busy;
+    if (els.approvePSSubmit) {
+      setSubmitButtonBusy(els.approvePSSubmit, busy, "Approve port share", "Approving…");
+      els.approvePSSubmit.disabled = busy;
+    }
+  }
+
+  function openApprovePortShareModal(ps) {
+    if (!els.approvePortShareModal || !ps) return;
+    state.pendingApprovePortShare = ps;
+    if (els.approvePSName) els.approvePSName.textContent = ps.name;
+    if (els.approvePSScope) {
+      els.approvePSScope.textContent = ps.subpen ? (ps.subpenName ? ps.subpenName + " (" + ps.subpen + ")" : ps.subpen) : "Pen";
+    }
+    if (els.approvePSTarget) els.approvePSTarget.textContent = formatProtoBadge(ps.proto, ps.ports);
+    if (els.approvePSServer) {
+      els.approvePSServer.textContent = ps.deviceName || (ps.nodePubKeyHex ? ps.nodePubKeyHex.slice(0, 12) + "…" : "Unknown server");
+    }
+    if (els.approvePSSASRow) {
+      els.approvePSSASRow.hidden = !ps.portShareSASCode;
+    }
+    if (els.approvePSSASCode) els.approvePSSASCode.textContent = ps.portShareSASCode || "";
+    if (els.approvePSSASWords) {
+      els.approvePSSASWords.textContent = ps.portShareSASWords ? "(" + ps.portShareSASWords + ")" : "";
+    }
+    if (els.approvePSSASInput) els.approvePSSASInput.value = "";
+
+    const sensitive = findConfirmationPorts(ps.ports);
+    if (els.approvePSConfirmPortWrap) {
+      els.approvePSConfirmPortWrap.hidden = sensitive.length === 0;
+    }
+    if (els.approvePSConfirmPortReason && sensitive.length > 0) {
+      els.approvePSConfirmPortReason.textContent =
+        "Sensitive port requires explicit confirmation: " + sensitive.join(", ") + ".";
+    }
+    if (els.approvePSConfirmPort) els.approvePSConfirmPort.checked = false;
+    if (els.approvePSRebindWrap) els.approvePSRebindWrap.hidden = true;
+    if (els.approvePSRebind) els.approvePSRebind.checked = false;
+    if (els.approvePSError) {
+      els.approvePSError.textContent = "";
+      els.approvePSError.hidden = true;
+    }
+    setApprovePortShareBusy(false);
+    els.approvePortShareModal.hidden = false;
+    if (els.approvePSSASInput) els.approvePSSASInput.focus();
+  }
+
+  function closeApprovePortShareModal() {
+    setApprovePortShareBusy(false);
+    if (els.approvePortShareModal) els.approvePortShareModal.hidden = true;
+    state.pendingApprovePortShare = null;
+  }
+
+  if (els.approvePortShareModal) {
+    els.approvePortShareModal.hidden = true;
+  }
+  if (els.approvePSModalClose) {
+    els.approvePSModalClose.addEventListener("click", () => {
+      if (!state.approvePortShareInFlight) closeApprovePortShareModal();
+    });
+  }
+  if (els.approvePSCancel) {
+    els.approvePSCancel.addEventListener("click", () => {
+      if (!state.approvePortShareInFlight) closeApprovePortShareModal();
+    });
+  }
+  if (els.approvePortShareForm) {
+    els.approvePortShareForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (state.approvePortShareInFlight || !state.pendingApprovePortShare) return;
+      const ps = state.pendingApprovePortShare;
+      const showApproveErr = (msg) => {
+        if (els.approvePSError) {
+          els.approvePSError.textContent = msg;
+          els.approvePSError.hidden = false;
+        }
+      };
+      if (els.approvePSError) els.approvePSError.hidden = true;
+
+      const enteredSAS = normalizeSASInputClient(els.approvePSSASInput ? els.approvePSSASInput.value : "");
+      if (!enteredSAS) {
+        showApproveErr("Enter the 6-digit verification code shown on the server (for example: 123-456).");
+        return;
+      }
+      if (ps.portShareSASCode) {
+        const expectedSAS = normalizeSASInputClient(ps.portShareSASCode);
+        if (expectedSAS && enteredSAS !== expectedSAS) {
+          showApproveErr("Verification code does not match. Confirm the code shown on the server before approving.");
+          return;
+        }
+      }
+      const sensitive = findConfirmationPorts(ps.ports);
+      const confirmPortChecked = Boolean(els.approvePSConfirmPort && els.approvePSConfirmPort.checked);
+      if (sensitive.length > 0 && !confirmPortChecked) {
+        if (els.approvePSConfirmPortWrap) els.approvePSConfirmPortWrap.hidden = false;
+        showApproveErr("Confirm the sensitive port warning before approving.");
+        return;
+      }
+      const rebindChecked = Boolean(els.approvePSRebind && els.approvePSRebind.checked);
+
+      setApprovePortShareBusy(true);
+      try {
+        const payload = {
+          name: ps.name,
+          subpen: ps.subpen,
+          proto: ps.proto,
+          ports: ps.ports,
+          node_pubkey_hex: ps.nodePubKeyHex,
+          verified_port_share_sas: enteredSAS,
+        };
+        if (confirmPortChecked) payload.confirm_port = true;
+        if (rebindChecked) payload.rebind = true;
+        await apiPost(penAPI("/approve-port-share"), payload);
+        closeApprovePortShareModal();
+        showToast("Approved " + ps.name + ".");
+        await refreshCurrentPen(true);
+      } catch (err) {
+        const errCode = (err && err.data && err.data.code) || "";
+        if (errCode === "port_confirmation_required" && els.approvePSConfirmPortWrap) {
+          els.approvePSConfirmPortWrap.hidden = false;
+        }
+        if (errCode === "port_share_binding_conflict" && els.approvePSRebindWrap) {
+          els.approvePSRebindWrap.hidden = false;
+        }
+        showApproveErr(err.message || "Could not approve port share.");
+        setApprovePortShareBusy(false);
+      }
+    });
+  }
+
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (!els.dangerConfirmModal.hidden) {
+    if (state.pendingApprovePortShare) {
+      if (!state.approvePortShareInFlight) closeApprovePortShareModal();
+    } else if (!els.dangerConfirmModal.hidden) {
       if (!state.dangerShareInFlight) closeDangerConfirmModal();
     } else if (els.createSubpenModal && !els.createSubpenModal.hidden) {
       if (!state.createSubPenInFlight) closeCreateSubPenModal();

@@ -92,8 +92,9 @@ type SetSubPenMemberRoleRequest struct {
 }
 
 type SubPenDeleteResult struct {
-	OK             bool     `json:"ok"`
-	ReleasedShares []string `json:"released_shares,omitempty"`
+	OK                 bool     `json:"ok"`
+	ReleasedShares     []string `json:"released_shares,omitempty"`
+	ReleasedPortShares []string `json:"released_port_shares,omitempty"`
 }
 
 // ListSubPens calls GET /api/subpens (optionally with ?include_deleted=1).

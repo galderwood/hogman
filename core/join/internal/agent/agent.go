@@ -87,8 +87,16 @@ type Agent struct {
 
 	penLockSyncMu            sync.Mutex
 	penLockLastSyncAt        time.Time
+	penLockLastSyncErr       error
 	penLockSyncInFlight      chan struct{}
 	initialSubPenSeedPending atomic.Bool
+
+	unlockedPSMu        sync.Mutex
+	unlockedPSCheckedAt time.Time
+	unlockedPSInFlight  chan struct{}
+	unlockedPSList      []penapi.PortShareDTO
+	unlockedPSLastCode  int
+	unlockedPSLastErr   error
 
 	localDashMu                 sync.RWMutex
 	adminIdentity               *state.AdminIdentity
@@ -96,6 +104,9 @@ type Agent struct {
 	localDashCertErr            string
 	localDashReady              bool
 	testLocalDashMeshHTTPClient func() (*http.Client, error)
+
+	tunnelMu  sync.Mutex
+	tunnelMgr *TunnelManager
 
 	mu                 sync.Mutex
 	dialCache          *dialCache
@@ -256,6 +267,7 @@ func New(c *state.AgentConfig, node *tsnet.Server) *Agent {
 }
 
 func (a *Agent) closeMesh() {
+	a.CloseTunnels()
 	a.meshMu.Lock()
 	if a.meshClosed {
 		a.meshMu.Unlock()
@@ -380,12 +392,17 @@ func (a *Agent) SetStartupFailure(err error) {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	wasNeedsLogin := a.needsLogin
 	if !a.deleted {
 		a.err = err.Error()
 		a.needsLogin = errors.Is(err, mesh.ErrDeviceRemoved)
 	}
+	nowNeedsLogin := a.needsLogin
 	a.startupFailed = true
+	a.mu.Unlock()
+	if !wasNeedsLogin && nowNeedsLogin {
+		a.CloseTunnels()
+	}
 }
 
 // SetAdminIdentity binds this laptop's persistent local Ed25519 admin identity

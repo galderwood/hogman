@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strings"
+
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 )
 
 // SAS holds an out-of-band Short Authentication String fingerprint rendered as
@@ -47,6 +49,51 @@ func ComputeSiteSAS(penZone string, tkaStateID [StateIDSize]byte, nodePubKey [Pu
 	return computeSAS(penZone, tkaStateID, nodePubKey, KindServer, fqdn), nil
 }
 
+// ComputePortShareSAS computes the domain-separated SAS fingerprint over
+// canonical length-prefixed (pen_zone, tka_state_id, node_pubkey, "server",
+// tag=2, canonical_scope(subpen_slug), name, proto, big_endian_ports) for
+// out-of-band Owner verification of game server TCP/UDP port shares.
+func ComputePortShareSAS(
+	penZone string,
+	tkaStateID [StateIDSize]byte,
+	nodePubKey [PubKeySize]byte,
+	subPenSlug, name, proto string,
+	ports []uint16,
+) (SAS, error) {
+	if err := ValidatePenZone(penZone); err != nil {
+		return SAS{}, err
+	}
+	if err := ValidatePortShareNameForOwner(subPenSlug, name); err != nil {
+		return SAS{}, err
+	}
+	if err := ValidatePortShareProto(proto); err != nil {
+		return SAS{}, err
+	}
+	if err := ValidatePortSharePorts(ports); err != nil {
+		return SAS{}, err
+	}
+
+	scope := portshare.CanonicalScope(subPenSlug)
+	portBytes := make([]byte, 2*len(ports))
+	for i, p := range ports {
+		binary.BigEndian.PutUint16(portBytes[2*i:2*i+2], p)
+	}
+
+	buf := make([]byte, 0, len(DomainSAS)+len(penZone)+StateIDSize+PubKeySize+len(KindServer)+len(scope)+len(name)+len(proto)+len(portBytes)+48)
+	buf = append(buf, DomainSAS...)
+	buf = appendLengthPrefixed(buf, []byte(penZone))
+	buf = appendLengthPrefixed(buf, tkaStateID[:])
+	buf = appendLengthPrefixed(buf, nodePubKey[:])
+	buf = appendLengthPrefixed(buf, []byte(KindServer))
+	buf = append(buf, 2)
+	buf = appendLengthPrefixed(buf, []byte(scope))
+	buf = appendLengthPrefixed(buf, []byte(name))
+	buf = appendLengthPrefixed(buf, []byte(proto))
+	buf = appendLengthPrefixed(buf, portBytes)
+
+	return sasFromDigest(sha256.Sum256(buf)), nil
+}
+
 func computeSAS(penZone string, tkaStateID [StateIDSize]byte, nodePubKey [PubKeySize]byte, kind, fqdn string) SAS {
 	buf := make([]byte, 0, len(DomainSAS)+len(penZone)+StateIDSize+PubKeySize+len(kind)+len(fqdn)+32)
 	buf = append(buf, DomainSAS...)
@@ -61,7 +108,10 @@ func computeSAS(penZone string, tkaStateID [StateIDSize]byte, nodePubKey [PubKey
 		buf = appendLengthPrefixed(buf, []byte(fqdn))
 	}
 
-	digest := sha256.Sum256(buf)
+	return sasFromDigest(sha256.Sum256(buf))
+}
+
+func sasFromDigest(digest [HashSize]byte) SAS {
 	num := binary.BigEndian.Uint64(digest[0:8]) % 1_000_000
 	return SAS{
 		Numeric: fmt.Sprintf("%03d-%03d", num/1000, num%1000),

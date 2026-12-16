@@ -42,6 +42,8 @@ type options struct {
 	allowDowngrade              bool   // update: explicitly allow rolling back to an older signed release
 	pen                         string // share/update: which pen
 	subPen                      string // share / share stop: optional sub-pen slug
+	allowFragmentedUDP          bool   // share (port share): raise UDP payload ceiling from 1228B to 1472B
+	confirmPort                 bool   // share (port share): explicitly confirm sensitive port (e.g., 11434, 25575)
 	foreground                  bool   // join --server: stay attached to the terminal (Ctrl-C to stop)
 	note                        string // share / join --server: one-line note for the pen directory
 	noteSet                     bool

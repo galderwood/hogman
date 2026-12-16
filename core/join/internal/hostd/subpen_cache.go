@@ -81,19 +81,20 @@ type unlockedSubPenCache struct {
 
 	deadlineNotifyCh chan struct{}
 
-	mu                  sync.Mutex
-	membersBySlug       map[string]map[string]struct{}
-	knownSlugs          map[string]struct{}
-	notifyAdmins        map[string]struct{}
-	serverOwnerHandle   string
-	ownerHandleFetched  bool
-	ownerHandleInFlight chan struct{}
-	lastOwnerAttempt    time.Time
-	lastSuccess         time.Time
-	lastMissAttempt     time.Time
-	inFlight            *refreshFlight
-	pendingNotify       *refreshFlight
-	lastErr             error
+	mu                   sync.Mutex
+	membersBySlug        map[string]map[string]struct{}
+	knownSlugs           map[string]struct{}
+	notifyAdmins         map[string]struct{}
+	serverOwnerHandle    string
+	ownerHandleFetched   bool
+	ownerHandleInFlight  chan struct{}
+	lastOwnerAttempt     time.Time
+	lastSuccess          time.Time
+	lastMissAttempt      time.Time
+	sweptPastHardCeiling bool
+	inFlight             *refreshFlight
+	pendingNotify        *refreshFlight
+	lastErr              error
 }
 
 func newUnlockedSubPenCache(
@@ -372,9 +373,7 @@ func (c *unlockedSubPenCache) VerifyUnlockedSubPenAccess(ctx context.Context, su
 
 	status, allowed, canMissRefresh := c.evaluateStateLocked(slug, h)
 	if status == http.StatusServiceUnavailable {
-		if c.onSweep != nil {
-			c.onSweep()
-		}
+		c.sweepOncePastHardCeiling()
 		return http.StatusServiceUnavailable, errUnlockedSubPenUnavailable
 	}
 	if allowed {
@@ -384,9 +383,7 @@ func (c *unlockedSubPenCache) VerifyUnlockedSubPenAccess(ctx context.Context, su
 		_ = c.RefreshCoalesced(ctx, false)
 		status, allowed, _ = c.evaluateStateLocked(slug, h)
 		if status == http.StatusServiceUnavailable {
-			if c.onSweep != nil {
-				c.onSweep()
-			}
+			c.sweepOncePastHardCeiling()
 			return http.StatusServiceUnavailable, errUnlockedSubPenUnavailable
 		}
 		if allowed {
@@ -394,6 +391,27 @@ func (c *unlockedSubPenCache) VerifyUnlockedSubPenAccess(ctx context.Context, su
 		}
 	}
 	return http.StatusForbidden, errUnlockedSubPenDenied
+}
+
+// sweepOncePastHardCeiling invokes onSweep at most once per outage after the
+// cache enters cold-start or >= hardMaxAge fail-closed state; the latch resets
+// on the next successful /api/subpens fetch so repeated 503 probes cannot storm
+// session sweeps or auth cache invalidations.
+func (c *unlockedSubPenCache) sweepOncePastHardCeiling() {
+	if c == nil || c.onSweep == nil {
+		return
+	}
+	now := c.now()
+	hardMax := c.effectiveHardMaxAge()
+	c.mu.Lock()
+	stalePastHard := c.lastSuccess.IsZero() || now.Sub(c.lastSuccess) >= hardMax
+	if !stalePastHard || c.sweptPastHardCeiling {
+		c.mu.Unlock()
+		return
+	}
+	c.sweptPastHardCeiling = true
+	c.mu.Unlock()
+	c.onSweep()
 }
 
 func (c *unlockedSubPenCache) evaluateStateLocked(slug, handle string) (status int, allowed bool, canMissRefresh bool) {
@@ -456,8 +474,12 @@ func (c *unlockedSubPenCache) RefreshCoalesced(ctx context.Context, force bool) 
 	if !force && !c.lastMissAttempt.IsZero() && now.Sub(c.lastMissAttempt) < unlockedSubPenRefreshWindow {
 		err := c.lastErr
 		stalePastHard := c.lastSuccess.IsZero() || now.Sub(c.lastSuccess) >= hardMax
+		shouldSweep := stalePastHard && !c.sweptPastHardCeiling
+		if shouldSweep {
+			c.sweptPastHardCeiling = true
+		}
 		c.mu.Unlock()
-		if stalePastHard && c.onSweep != nil {
+		if shouldSweep && c.onSweep != nil {
 			c.onSweep()
 		}
 		return err
@@ -512,7 +534,11 @@ func (c *unlockedSubPenCache) doSingleFetch(fetchCtx context.Context) (error, bo
 	_, err := penapi.HomeAPICtx(fetchCtx, c.hc, c.zone, http.MethodGet, "/subpens", nil, &resp)
 	if err != nil {
 		c.mu.Lock()
-		shouldSweep := c.lastSuccess.IsZero() || c.now().Sub(c.lastSuccess) >= hardMax
+		stalePastHard := c.lastSuccess.IsZero() || c.now().Sub(c.lastSuccess) >= hardMax
+		shouldSweep := stalePastHard && !c.sweptPastHardCeiling
+		if shouldSweep {
+			c.sweptPastHardCeiling = true
+		}
 		c.mu.Unlock()
 		return err, shouldSweep
 	}
@@ -556,6 +582,7 @@ func (c *unlockedSubPenCache) doSingleFetch(fetchCtx context.Context) (error, bo
 	}
 	c.notifyAdmins = nextAdmins
 	c.lastSuccess = c.now()
+	c.sweptPastHardCeiling = false
 	c.mu.Unlock()
 	c.signalDeadlineReset()
 
@@ -612,8 +639,8 @@ func (c *unlockedSubPenCache) runPeriodic(ctx context.Context) {
 		stopDeadline()
 		remaining := hardMax - c.now().Sub(ls)
 		if remaining <= 0 {
-			if c.onSweep != nil && (c.hasSubPenShare == nil || c.hasSubPenShare()) {
-				c.onSweep()
+			if c.hasSubPenShare == nil || c.hasSubPenShare() {
+				c.sweepOncePastHardCeiling()
 			}
 			return
 		}
@@ -637,9 +664,7 @@ func (c *unlockedSubPenCache) runPeriodic(ctx context.Context) {
 			ls := c.lastSuccess
 			c.mu.Unlock()
 			if !ls.IsZero() && c.now().Sub(ls) >= hardMax {
-				if c.onSweep != nil {
-					c.onSweep()
-				}
+				c.sweepOncePastHardCeiling()
 			} else {
 				rearmDeadline()
 			}

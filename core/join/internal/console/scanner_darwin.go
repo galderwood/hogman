@@ -44,6 +44,22 @@ func DiscoverLocalServers(ctx context.Context, excludePorts map[int]bool, shares
 	return AggregateListeners(raw, excludePorts, shares, includeAll)
 }
 
+// DiscoverLocalUDPServers enumerates unconnected listening UDP endpoints in
+// 1024..49151 on macOS using `lsof -nP -iUDP -F pcn` (no root required).
+func DiscoverLocalUDPServers(ctx context.Context, excludePorts map[int]bool, includeAll bool) []LocalServer {
+	tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	lsofBin := resolveBin("/usr/sbin/lsof", "lsof")
+	out, err := exec.CommandContext(tctx, lsofBin, "-nP", "-iUDP", "-F", "pcn").Output()
+	if err != nil && len(out) == 0 {
+		return []LocalServer{}
+	}
+	raw := ParseLsofUDPOutput(string(out))
+	enrichDarwinCommands(tctx, raw)
+	return AggregateUDPListeners(raw, excludePorts, includeAll)
+}
+
 // ParseLsofOutput parses `lsof -nP -iTCP -sTCP:LISTEN -F pcn` machine-readable output.
 func ParseLsofOutput(text string) []RawListener {
 	var (

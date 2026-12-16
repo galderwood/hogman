@@ -1332,3 +1332,640 @@ test('R2-6 / SP-MED-18: dashboard normalizeSite fails closed (subpen="") when zo
   await flushMicrotasks();
   assert.doesNotMatch(collectText(byId.get('subpen-shares-list')), /evil\.example/);
 });
+
+test('dashboard Port Share modal supports Web vs Game/TCP-UDP toggle, game suggestions, 409 port_confirmation_required retry, and server port share stop', async () => {
+  const zone = 'arcade.pens.example.test';
+  const pubHex = 'cd'.repeat(32);
+  const consoleFQDN = `c987654321ab.${zone}`;
+  const portShareRequests = [];
+  const portShareStopRequests = [];
+  let needConfirm = true;
+  let machinePortShares = [];
+
+  const { byId } = await bootDashboard({
+    defaultZone: zone,
+    machinesByZone: {
+      [zone]: [
+        {
+          console_fqdn: consoleFQDN,
+          short_name: 'c987654321ab',
+          display_name: 'Game Host',
+          device_name: 'game-host',
+          node_pubkey_hex: pubHex,
+          member: 'alice',
+          approved: true,
+          online: true,
+          can_manage: true,
+        },
+      ],
+    },
+    machineServers: [
+      { port: 2456, target: '2456', proto: 'udp', game_label: 'Valheim', label: 'Valheim', suggested_name: 'valheim', process: 'valheim_server', exposure: 'lan', known_app: false },
+      { port: 25575, target: '25575', proto: 'tcp', label: 'Minecraft RCON', suggested_name: 'rcon', process: 'java', exposure: 'loopback', known_app: false },
+    ],
+    onRequest: async ({ method, path: reqPath, body }) => {
+      if (method === 'POST' && reqPath === '/api/servers/overview') {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              hostname: 'game-host',
+              platform: 'linux/amd64',
+              console_fqdn: consoleFQDN,
+              shares: [],
+              port_shares: machinePortShares,
+              servers: [
+                { port: 2456, target: '2456', proto: 'udp', game_label: 'Valheim', label: 'Valheim', suggested_name: 'valheim', process: 'valheim_server', exposure: 'lan', known_app: false },
+                { port: 25575, target: '25575', proto: 'tcp', label: 'Minecraft RCON', suggested_name: 'rcon', process: 'java', exposure: 'loopback', known_app: false },
+              ],
+            };
+          },
+        };
+      }
+      if (method === 'POST' && reqPath === '/api/servers/port-share') {
+        portShareRequests.push(body);
+        if (needConfirm && !body.confirm_port) {
+          needConfirm = false;
+          return {
+            ok: false,
+            status: 409,
+            async json() {
+              return {
+                ok: false,
+                code: 'port_confirmation_required',
+                error: 'Port 25575 (Minecraft RCON) requires explicit confirmation.',
+              };
+            },
+          };
+        }
+        machinePortShares = [
+          {
+            id: 42,
+            name: body.name,
+            proto: body.proto,
+            ports: body.ports,
+            note: body.note || '',
+            online: true,
+          },
+        ];
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true, name: body.name, proto: body.proto, ports: body.ports, attested: true };
+          },
+        };
+      }
+      if (method === 'POST' && reqPath === '/api/servers/port-share/stop') {
+        portShareStopRequests.push(body);
+        machinePortShares = [];
+        return { ok: true, status: 200, async json() { return { ok: true, unshared_penlock: true }; } };
+      }
+      return null;
+    },
+  });
+
+  // Open server detail view: Valheim (game_label) appears under Known apps with UDP badge & game label!
+  await findButton(byId.get('servers-list').children[0], 'Manage shares →').dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('machine-filter-known').textContent, 'Known apps (1)');
+  const appsText = collectText(byId.get('machine-apps-list'));
+  assert.match(appsText, /Valheim/);
+  assert.match(appsText, /UDP 2456/);
+
+  // Open Port modal via header button -> defaults to Web mode -> switch to Game mode via .seg-control.
+  await byId.get('machine-share-port-btn').dispatch('click');
+  assert.equal(byId.get('port-web-target-field').hidden, false);
+  assert.equal(byId.get('port-game-fields').hidden, true);
+
+  await byId.get('port-mode-game').dispatch('click');
+  assert.equal(byId.get('port-web-target-field').hidden, true);
+  assert.equal(byId.get('port-game-fields').hidden, false);
+  assert.equal(byId.get('port-mode-game').getAttribute('aria-pressed'), 'true');
+  assert.equal(byId.get('port-game-suggestions-field').hidden, false);
+
+  // Clicking the Valheim game suggestion chip prefills UDP, port 2456, name "valheim", and note "Valheim".
+  const valheimChip = findButton(byId.get('port-game-suggestions'), 'Valheim (UDP 2456)');
+  assert.ok(valheimChip, 'expected one-click Valheim game suggestion chip');
+  await valheimChip.dispatch('click');
+  assert.equal(byId.get('port-game-proto').value, 'udp');
+  assert.equal(byId.get('port-game-ports').value, '2456');
+  assert.equal(byId.get('port-site-name').value, 'valheim');
+  assert.match(byId.get('port-url-preview').textContent, /Direct P2P game share · UDP 2456/);
+
+  // Edit range to 2456-2457 and submit -> hits 409 port_confirmation_required -> confirm retries with confirm_port: true!
+  byId.get('port-game-ports').value = '2456-2457';
+  await byId.get('port-game-ports').dispatch('input');
+  assert.match(byId.get('port-url-preview').textContent, /UDP 2456-2457/);
+
+  await byId.get('port-share-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(portShareRequests.length, 1);
+  assert.deepEqual(portShareRequests[0].ports, [2456, 2457]);
+  assert.equal(portShareRequests[0].proto, 'udp');
+  assert.equal(byId.get('danger-confirm-modal').hidden, false);
+  assert.match(byId.get('danger-confirm-reason').textContent, /Minecraft RCON/);
+
+  await byId.get('danger-confirm-submit').dispatch('click');
+  await flushMicrotasks();
+  assert.equal(portShareRequests.length, 2);
+  assert.equal(portShareRequests[1].confirm_port, true);
+  assert.equal(byId.get('port-modal').hidden, true);
+  assert.equal(byId.get('danger-confirm-modal').hidden, true);
+
+  // Shared port share appears in #machine-shares-list and Stop sharing posts /api/servers/port-share/stop!
+  const sharesText = collectText(byId.get('machine-shares-list'));
+  assert.match(sharesText, /valheim/);
+  assert.match(sharesText, /UDP 2456-2457/);
+  const stopBtn = findButton(byId.get('machine-shares-list'), 'Stop sharing');
+  assert.ok(stopBtn);
+  await stopBtn.dispatch('click');
+  assert.equal(stopBtn.textContent, 'Click again to stop');
+  await stopBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(portShareStopRequests.length, 1);
+  assert.equal(portShareStopRequests[0].name, 'valheim');
+  assert.equal(portShareStopRequests[0].id, 42);
+});
+
+test('dashboard Overview and Sub-Pen Games & Ports render Play/Stop toggle, Direct P2P RTT, Copy address, Direct connection required error, and Pen Lock approval', async () => {
+  const zone = 'friends.pens.example.test';
+  const tunnelCalls = [];
+  const approveCalls = [];
+  let valheimTunnel = null;
+  let blockSubpenDirect = true;
+
+  const portSharesState = [
+    {
+      id: 1,
+      name: 'valheim',
+      proto: 'udp',
+      ports: [2456, 2457],
+      device_name: 'home-box',
+      node_pubkey_hex: 'aa'.repeat(32),
+      member: 'alice',
+      note: 'Dedicated world',
+      online: true,
+      can_manage: true,
+      pen_lock_verified: true,
+      needs_approval: false,
+    },
+    {
+      id: 2,
+      name: 'pending-mc',
+      proto: 'tcp',
+      ports: [25565],
+      device_name: 'home-box',
+      node_pubkey_hex: 'aa'.repeat(32),
+      member: 'bob',
+      online: true,
+      can_manage: true,
+      pen_lock_verified: false,
+      needs_approval: true,
+      port_share_sas_code: '482-910',
+      port_share_sas_words: 'amber-cedar-falcon-river',
+    },
+    {
+      id: 3,
+      name: 'raid-srv',
+      subpen: 'guild',
+      subpen_name: 'Guild',
+      proto: 'tcp+udp',
+      ports: [7777],
+      device_name: 'home-box',
+      node_pubkey_hex: 'aa'.repeat(32),
+      member: 'alice',
+      online: true,
+      can_manage: true,
+      pen_lock_verified: true,
+      needs_approval: false,
+    },
+  ];
+
+  const { byId } = await bootDashboard({
+    defaultZone: zone,
+    getOverview: () => ({
+      pen: { zone, short_name: 'friends', pen_lock_enabled: true },
+      me: {
+        handle: 'alice',
+        role: 'owner',
+        is_owner: true,
+        is_admin: true,
+        can_sign_penlock: true,
+        can_approve_own_devices: true,
+        can_sign_sites: true,
+        owners: 1,
+      },
+      pending_count: 1,
+      pending_approvals: [],
+      machines: [],
+      sites: [],
+      port_shares: portSharesState.map((ps) =>
+        ps.name === 'valheim' ? Object.assign({}, ps, { tunnel: valheimTunnel }) : ps
+      ),
+      subpens: [
+        {
+          id: 1,
+          slug: 'guild',
+          display_name: 'Guild',
+          is_member: true,
+          my_role: 'admin',
+          member_count: 2,
+          share_count: 1,
+          pending_site_count: 0,
+          members: [{ member_id: 1, uid: 'u1', handle: 'alice', role: 'admin' }],
+        },
+      ],
+      devices: [],
+      members: [{ handle: 'alice', uid: 'u1', role: 'owner', status: 'active', device_count: 1, is_self: true }],
+    }),
+    onRequest: async ({ method, path: reqPath, body }) => {
+      const prefix = `/api/pens/${encodeURIComponent(zone)}`;
+      if (method === 'POST' && reqPath === `${prefix}/tunnels/start`) {
+        tunnelCalls.push({ action: 'start', body });
+        if (body.name === 'raid-srv' && blockSubpenDirect) {
+          return {
+            ok: false,
+            status: 503,
+            async json() {
+              return {
+                ok: false,
+                code: 'direct_connection_required',
+                error: 'Could not establish a direct P2P connection (blocked by symmetric NAT or firewall). Game shares require a direct connection.',
+              };
+            },
+          };
+        }
+        valheimTunnel = {
+          key: 'valheim',
+          name: 'valheim',
+          proto: 'udp',
+          remote_ports: [2456, 2457],
+          local_addr: '127.0.0.1:2456',
+          local_ports: [2456, 2457],
+          direct: true,
+          latency_ms: 18.4,
+          status: 'active',
+        };
+        return { ok: true, status: 200, async json() { return valheimTunnel; } };
+      }
+      if (method === 'POST' && reqPath === `${prefix}/tunnels/stop`) {
+        tunnelCalls.push({ action: 'stop', body });
+        valheimTunnel = null;
+        return { ok: true, status: 200, async json() { return { ok: true, stopped: true }; } };
+      }
+      if (method === 'POST' && reqPath === `${prefix}/approve-port-share`) {
+        approveCalls.push(body);
+        portSharesState[1].needs_approval = false;
+        portSharesState[1].pen_lock_verified = true;
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
+      return null;
+    },
+  });
+
+  // 1. Overview Games & Ports shows ONLY parent-pen port shares (pending-mc first, then valheim; never guild/raid-srv).
+  assert.equal(byId.get('home-port-shares-section').hidden, false);
+  const homeCards = byId.get('home-port-shares-list').children;
+  assert.equal(homeCards.length, 2);
+  assert.doesNotMatch(collectText(byId.get('home-port-shares-list')), /raid-srv/);
+
+  // Approve pending-mc port share via out-of-band SAS confirmation modal (GS-CRIT-01).
+  const pendingCard = homeCards[0];
+  assert.match(collectText(pendingCard), /pending-mc/);
+  assert.match(collectText(pendingCard), /Needs approval/);
+  assert.match(collectText(pendingCard), /482-910/);
+  const approveBtn = findButton(pendingCard, 'Approve');
+  assert.ok(approveBtn);
+  await approveBtn.dispatch('click');
+  await flushMicrotasks();
+  // Clicking Approve opens confirmation modal; does NOT immediately POST without SAS!
+  assert.equal(approveCalls.length, 0);
+  assert.equal(byId.get('approve-port-share-modal').hidden, false);
+  assert.equal(byId.get('approve-ps-name').textContent, 'pending-mc');
+  assert.equal(byId.get('approve-ps-scope').textContent, 'Pen');
+  assert.match(byId.get('approve-ps-target').textContent, /TCP 25565/);
+  assert.equal(byId.get('approve-ps-server').textContent, 'home-box');
+  assert.equal(byId.get('approve-ps-sas-code').textContent, '482-910');
+  assert.match(byId.get('approve-ps-sas-words').textContent, /amber-cedar-falcon-river/);
+
+  // Submitting mismatched SAS is rejected locally with zero API calls.
+  byId.get('approve-ps-sas-input').value = '999-999';
+  await byId.get('approve-port-share-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(approveCalls.length, 0);
+  assert.equal(byId.get('approve-ps-error').hidden, false);
+
+  // Submitting matching 6-digit SAS posts /approve-port-share with verified_port_share_sas.
+  byId.get('approve-ps-sas-input').value = '482910';
+  await byId.get('approve-port-share-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(approveCalls.length, 1);
+  assert.equal(approveCalls[0].name, 'pending-mc');
+  assert.equal(approveCalls[0].verified_port_share_sas, '482-910');
+  assert.equal(byId.get('approve-port-share-modal').hidden, true);
+
+  // Click Play on valheim -> Direct P2P · 18 ms + Copy 127.0.0.1:2456 + Stop!
+  const valheimCard = byId.get('home-port-shares-list').children.find((c) => /valheim/.test(collectText(c)));
+  assert.ok(valheimCard);
+  const playBtn = findButton(valheimCard, 'Play');
+  assert.ok(playBtn);
+  await playBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.deepEqual(tunnelCalls[0], { action: 'start', body: { name: 'valheim' } });
+
+  const activeCard = byId.get('home-port-shares-list').children.find((c) => /valheim/.test(collectText(c)));
+  const activeText = collectText(activeCard);
+  assert.match(activeText, /Direct P2P · 18 ms/);
+  assert.match(activeText, /127\.0\.0\.1:2456/);
+  assert.ok(findButton(activeCard, 'Copy 127.0.0.1:2456'));
+
+  // Stop tunnel -> calls /tunnels/stop and restores Play button.
+  const stopBtn = findButton(activeCard, 'Stop');
+  assert.ok(stopBtn);
+  await stopBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.deepEqual(tunnelCalls[1], { action: 'stop', body: { name: 'valheim' } });
+  const stoppedCard = byId.get('home-port-shares-list').children.find((c) => /valheim/.test(collectText(c)));
+  assert.ok(findButton(stoppedCard, 'Play'));
+
+  // 2. Navigate to Sub-Pen "guild" -> raid-srv Play fails with 503 direct_connection_required -> shows actionable error!
+  await byId.get('sidebar-subpens-list').children[0].dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('subpen-port-shares-section').hidden, false);
+  const subCard = byId.get('subpen-port-shares-list').children[0];
+  assert.match(collectText(subCard), /raid-srv/);
+  assert.match(collectText(subCard), /TCP\+UDP 7777/);
+
+  const subPlayBtn = findButton(subCard, 'Play');
+  assert.ok(subPlayBtn);
+  await subPlayBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.deepEqual(tunnelCalls[2], { action: 'start', body: { name: 'raid-srv', subpen: 'guild' } });
+
+  const errCardText = collectText(byId.get('subpen-port-shares-list').children[0]);
+  assert.match(errCardText, /Direct connection required/);
+  assert.match(errCardText, /symmetric NAT or firewall/);
+  assert.doesNotMatch(errCardText, /127\.0\.0\.1:/);
+});
+
+test('GS-CRIT-01 & GS-HIGH-13: dashboard port-share approval requires sensitive-port confirmation for RCON 25575 and filters spoofed cross-pen port_shares in server view', async () => {
+  const zone = 'ops.pens.example.test';
+  const approveCalls = [];
+
+  const { byId } = await bootDashboard({
+    defaultZone: zone,
+    getOverview: () => ({
+      pen: { zone, short_name: 'ops', pen_lock_enabled: true },
+      me: {
+        handle: 'alice',
+        role: 'owner',
+        is_owner: true,
+        is_admin: true,
+        can_sign_penlock: true,
+        can_approve_own_devices: true,
+        can_sign_sites: true,
+        owners: 1,
+      },
+      pending_count: 1,
+      pending_approvals: [],
+      machines: [
+        {
+          id: 10,
+          short_name: 'gamebox',
+          display_name: 'gamebox',
+          console_fqdn: `gamebox.${zone}`,
+          node_pubkey_hex: 'aa'.repeat(32),
+          online: true,
+          approved: true,
+          can_manage: true,
+        },
+      ],
+      sites: [],
+      port_shares: [
+        {
+          id: 9,
+          name: 'rcon-admin',
+          proto: 'tcp',
+          ports: [25575],
+          device_name: 'gamebox',
+          node_pubkey_hex: 'aa'.repeat(32),
+          member: 'alice',
+          online: true,
+          can_manage: true,
+          pen_lock_verified: false,
+          needs_approval: true,
+          port_share_sas_code: '654-321',
+          port_share_sas_words: 'acorn-badge-cedar-delta',
+        },
+      ],
+      subpens: [],
+      devices: [],
+      members: [{ handle: 'alice', uid: 'u1', role: 'owner', status: 'active', device_count: 1, is_self: true }],
+    }),
+    onRequest: async ({ method, path: reqPath, body }) => {
+      const prefix = `/api/pens/${encodeURIComponent(zone)}`;
+      if (method === 'POST' && reqPath === `${prefix}/approve-port-share`) {
+        approveCalls.push(body);
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
+      if (method === 'POST' && reqPath === '/api/servers/overview') {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              hostname: 'gamebox',
+              platform: 'linux/amd64',
+              console_fqdn: `gamebox.${zone}`,
+              primary_zone: zone,
+              shares: [],
+              servers: [],
+              port_shares: [
+                {
+                  id: 1,
+                  name: 'legit-mc',
+                  zone,
+                  proto: 'tcp',
+                  ports: [25565],
+                },
+                {
+                  id: 2,
+                  name: 'spoofed-other-pen',
+                  zone: 'evil.pens.example.test',
+                  proto: 'tcp',
+                  ports: [25565],
+                },
+              ],
+            };
+          },
+        };
+      }
+      return null;
+    },
+  });
+
+  // 1. Sensitive port 25575 approval requires checkbox confirmation in addition to SAS.
+  const rconCard = byId.get('home-port-shares-list').children[0];
+  await findButton(rconCard, 'Approve').dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('approve-port-share-modal').hidden, false);
+  assert.equal(byId.get('approve-ps-confirm-port-wrap').hidden, false);
+  assert.match(byId.get('approve-ps-confirm-port-reason').textContent, /25575/);
+
+  byId.get('approve-ps-sas-input').value = '654-321';
+  byId.get('approve-ps-confirm-port').checked = false;
+  await byId.get('approve-port-share-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(approveCalls.length, 0);
+  assert.equal(byId.get('approve-ps-error').hidden, false);
+
+  byId.get('approve-ps-confirm-port').checked = true;
+  await byId.get('approve-port-share-form').dispatch('submit', { preventDefault() {} });
+  await flushMicrotasks();
+  assert.equal(approveCalls.length, 1);
+  assert.equal(approveCalls[0].verified_port_share_sas, '654-321');
+  assert.equal(approveCalls[0].confirm_port, true);
+
+  // 2. Server detail view filters out port_shares whose zone != primaryZoneLower.
+  await findButton(byId.get('servers-list').children[0], 'Manage shares →').dispatch('click');
+  await flushMicrotasks();
+  const machineSharesText = collectText(byId.get('machine-shares-list'));
+  assert.match(machineSharesText, /legit-mc/);
+  assert.doesNotMatch(machineSharesText, /spoofed-other-pen/);
+});
+
+test('delegated 2-label parent-pen port shares render in dashboard while subpen 2-label and xn-- are rejected, and pen switch closes approve-port-share-modal', async () => {
+  const zoneA = 'alpha.pens.example.test';
+  const zoneB = 'beta.pens.example.test';
+  const makeOverview = (zone, shortName, portShares, subpens = []) => ({
+    pen: { zone, short_name: shortName, pen_lock_enabled: true },
+    me: {
+      handle: 'alice',
+      role: 'owner',
+      is_owner: true,
+      is_admin: true,
+      can_sign_penlock: true,
+      can_approve_own_devices: true,
+      can_sign_sites: true,
+      owners: 1,
+    },
+    pending_count: 1,
+    pending_approvals: [],
+    machines: [],
+    sites: [],
+    port_shares: portShares,
+    subpens,
+    devices: [],
+    members: [{ handle: 'alice', uid: 'u1', role: 'owner', status: 'active', device_count: 1, is_self: true }],
+  });
+
+  const { byId } = await bootDashboard({
+    defaultZone: zoneA,
+    pens: [
+      { zone: zoneA, short_name: 'alpha', running: true, supports_dashboard: true, pending_count: 1 },
+      { zone: zoneB, short_name: 'beta', running: true, supports_dashboard: true, pending_count: 0 },
+    ],
+    getOverview: (zone) => {
+      if (zone === zoneB) {
+        return makeOverview(zoneB, 'beta', []);
+      }
+      return makeOverview(
+        zoneA,
+        'alpha',
+        [
+          {
+            id: 1,
+            name: 'mc.bob',
+            proto: 'tcp',
+            ports: [25565],
+            device_name: 'bob-box',
+            node_pubkey_hex: 'bb'.repeat(32),
+            member: 'bob',
+            online: true,
+            can_manage: true,
+            pen_lock_verified: false,
+            needs_approval: true,
+            port_share_sas_code: '321-654',
+            port_share_sas_words: 'amber-badge-cedar-delta',
+          },
+          {
+            id: 2,
+            name: 'mc.bob',
+            subpen: 'guild',
+            subpen_name: 'Guild',
+            proto: 'tcp',
+            ports: [25566],
+            device_name: 'bob-box',
+            node_pubkey_hex: 'bb'.repeat(32),
+            member: 'bob',
+            online: true,
+          },
+          {
+            id: 3,
+            name: 'xn--foo.bob',
+            proto: 'tcp',
+            ports: [25567],
+            device_name: 'bob-box',
+            node_pubkey_hex: 'bb'.repeat(32),
+            member: 'bob',
+            online: true,
+          },
+          {
+            id: 4,
+            name: 'mc.admin-evil',
+            proto: 'tcp',
+            ports: [25568],
+            device_name: 'bob-box',
+            node_pubkey_hex: 'bb'.repeat(32),
+            member: 'bob',
+            online: true,
+          },
+        ],
+        [{ slug: 'guild', name: 'Guild', role: 'member', member_count: 1 }]
+      );
+    },
+  });
+
+  // 1. Parent-pen delegated share mc.bob renders; xn--foo.bob and mc.admin-evil are rejected!
+  const homeList = byId.get('home-port-shares-list');
+  assert.equal(homeList.children.length, 1);
+  const homeText = collectText(homeList);
+  assert.match(homeText, /mc\.bob/);
+  assert.doesNotMatch(homeText, /xn--foo\.bob/);
+  assert.doesNotMatch(homeText, /mc\.admin-evil/);
+
+  // 2. Open approve-port-share-modal for mc.bob, then switch to pen beta -> modal MUST close!
+  const approveBtn = findButton(homeList.children[0], 'Approve');
+  assert.ok(approveBtn);
+  await approveBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('approve-port-share-modal').hidden, false);
+  assert.equal(byId.get('approve-ps-name').textContent, 'mc.bob');
+
+  const betaBtn = byId.get('pen-switcher').children.find((c) => /beta/.test(collectText(c)));
+  assert.ok(betaBtn);
+  await betaBtn.dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('approve-port-share-modal').hidden, true);
+
+  // Switch back to alpha and navigate into sub-pen guild -> 2-label mc.bob inside sub-pen MUST be rejected!
+  const alphaBtn = byId.get('pen-switcher').children.find((c) => /alpha/.test(collectText(c)));
+  assert.ok(alphaBtn);
+  await alphaBtn.dispatch('click');
+  await flushMicrotasks();
+  await byId.get('sidebar-subpens-list').children[0].dispatch('click');
+  await flushMicrotasks();
+  assert.equal(byId.get('subpen-port-shares-list').children.length, 0);
+});
+
+test('dashboard web assets enforce strict CSP hygiene (zero innerHTML, eval, or inline HTML handlers)', () => {
+  const htmlPath = path.resolve(__dirname, '../../join/internal/dashboard/web/index.html');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  assert.doesNotMatch(html, /\sstyle\s*=/i, 'dashboard index.html must not contain inline style attributes');
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)[^>]*>/i, 'dashboard index.html must not contain inline scripts');
+  assert.doesNotMatch(html, /\son[a-z]+\s*=/i, 'dashboard index.html must not contain inline on* event handlers');
+  assert.doesNotMatch(DASHBOARD_APP_JS_SOURCE, /\b(innerHTML|outerHTML|insertAdjacentHTML)\b/, 'dashboard app.js must not use innerHTML');
+  assert.doesNotMatch(DASHBOARD_APP_JS_SOURCE, /\beval\s*\(/, 'dashboard app.js must not use eval');
+});

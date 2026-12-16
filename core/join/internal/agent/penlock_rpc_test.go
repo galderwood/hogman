@@ -2157,7 +2157,7 @@ func TestSwinherdDraft26SecurityRegressions_M1_M2_M3_L1_L3(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, _, _, entries, localRevs, unseenRevs := a.inspectKeyRemovalImpact(pinBefore, otherHex, map[string]bool{}, peeked)
+		_, _, _, _, _, entries, localRevs, unseenRevs := a.inspectKeyRemovalImpact(pinBefore, otherHex, map[string]bool{}, peeked)
 		if localRevs != 0 || unseenRevs != 1 || len(entries) != 1 || !entries[0].UnseenServer {
 			t.Fatalf("H2 desktop inspectKeyRemovalImpact = (local=%d unseen=%d entries=%+v), want (0, 1, unseen=true)", localRevs, unseenRevs, entries)
 		}

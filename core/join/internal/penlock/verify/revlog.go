@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/galderwood/hogman/core/join/internal/penlock"
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 )
 
 // RevocationVerdict reports the outcome of applying one RevocationEntry.
@@ -307,6 +308,19 @@ func applyTargets(state *RevocationState, targets []penlock.RevocationTarget) {
 				cur.MinSiteSeq = tgt.MinSiteSeq
 			}
 			state.RevokedSites[tgt.FQDN] = cur
+
+		case penlock.RevTargetPortShare:
+			if state.RevokedPortShares == nil {
+				state.RevokedPortShares = make(map[string]PortShareRevocationState)
+			}
+			key := portshare.CanonicalKey(tgt.SubPenSlug, tgt.ShareName)
+			cur := state.RevokedPortShares[key]
+			if tgt.MinShareSeq == 0 {
+				cur.RevokeAll = true
+			} else if tgt.MinShareSeq > cur.MinShareSeq {
+				cur.MinShareSeq = tgt.MinShareSeq
+			}
+			state.RevokedPortShares[key] = cur
 
 		case penlock.RevTargetSubPen:
 			if state.RevokedSubPens == nil {

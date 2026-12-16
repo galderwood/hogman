@@ -4,22 +4,22 @@ go 1.27.5
 
 require (
 	github.com/caddyserver/certmagic v0.25.6
-	github.com/fxamacker/cbor/v2 v2.9.3
+	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/google/uuid v1.6.0
 	github.com/libdns/libdns v1.1.1
 	github.com/mholt/acmez/v3 v3.1.7
-	github.com/miekg/dns v1.1.73
+	github.com/miekg/dns v1.1.74
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
-	github.com/tailscale/wireguard-go v0.0.0-20261121000637-a8c4fbf26d6c
+	github.com/tailscale/wireguard-go v0.0.0-20261204003109-5d2f71d36889
 	go.uber.org/zap v1.28.0
 	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.64.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.48.0
-	modernc.org/sqlite v1.63.0
+	modernc.org/sqlite v1.64.0
 	rsc.io/qr v0.2.0
-	tailscale.com v1.106.3
+	tailscale.com v1.106.4
 )
 
 require (

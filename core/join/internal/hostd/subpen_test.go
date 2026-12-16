@@ -808,11 +808,11 @@ func (c *customSyncPenRuntime) SyncPenLock(ctx context.Context) error {
 }
 
 // Regression test for SP-HIGH-14 (hostd side) + SP-LOW-06 (Router sweep side):
-// - SweepUnlockedSubPenSessions sweeps 2-label <share>.<label2>.<zone> sessions with subPen == ""
-//   when KnownSubPenForLabel(label2) is true (including reserved label0 like "api.eng.<zone>").
-// - SweepRevokedSessionsWithSelf sweeps "api.eng.<zone>" via ExtractRouteSubPenLabel.
-// - Daemon.AddShare rejects creating a SubPen == "" share whose label2 matches a known sub-pen,
-//   and hasSubPenShares returns true for 2-label shares even when SubPen == "".
+//   - SweepUnlockedSubPenSessions sweeps 2-label <share>.<label2>.<zone> sessions with subPen == ""
+//     when KnownSubPenForLabel(label2) is true (including reserved label0 like "api.eng.<zone>").
+//   - SweepRevokedSessionsWithSelf sweeps "api.eng.<zone>" via ExtractRouteSubPenLabel.
+//   - Daemon.AddShare rejects creating a SubPen == "" share whose label2 matches a known sub-pen,
+//     and hasSubPenShares returns true for 2-label shares even when SubPen == "".
 func TestHostd_SPHigh14AndSPLow06_EmptySubPenSweepAndAddShareRejection(t *testing.T) {
 	t.Parallel()
 	const zone = "demo.example.net"

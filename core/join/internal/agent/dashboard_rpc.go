@@ -910,14 +910,6 @@ func resolveActiveSiteBinding(
 	return res, true, nil
 }
 
-// isValidPrivateShareFQDN verifies fqdn has the exact single top-level random
-// private-name format allocated by registrar (^[a-z][a-z0-9]{11}$ under zone),
-// preventing a compromised remote machine from returning a dotted
-// <app>.<member>.<zone> name and squatting another member's namespace.
-func isValidPrivateShareFQDN(fqdn, zone string) bool {
-	return isValidPrivateShareFQDNForSubPen(fqdn, zone, "")
-}
-
 // isValidPrivateShareFQDNForSubPen verifies fqdn matches either:
 //   - subPen == "": ^[a-z][a-z0-9]{11}\.<zone>$
 //   - subPen != "": ^[a-z][a-z0-9]{11}\.<subPen>\.<zone>$

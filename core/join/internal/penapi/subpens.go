@@ -19,14 +19,14 @@ type SubPenMemberView struct {
 // SubPenView matches the control plane's JSON wire projection returned by
 // /api/subpens and /api/me.
 type SubPenView struct {
-	ID          int64              `json:"id"`
-	Slug        string             `json:"slug"`
-	DisplayName string             `json:"display_name"`
-	Description string             `json:"description,omitempty"`
-	CreatedAt   int64              `json:"created_at"`
-	DeletedAt   *int64             `json:"deleted_at,omitempty"`
-	IsMember    bool               `json:"is_member"`
-	MyRole      string             `json:"my_role,omitempty"`
+	ID               int64              `json:"id"`
+	Slug             string             `json:"slug"`
+	DisplayName      string             `json:"display_name"`
+	Description      string             `json:"description,omitempty"`
+	CreatedAt        int64              `json:"created_at"`
+	DeletedAt        *int64             `json:"deleted_at,omitempty"`
+	IsMember         bool               `json:"is_member"`
+	MyRole           string             `json:"my_role,omitempty"`
 	MemberCount      int                `json:"member_count"`
 	ShareCount       int                `json:"share_count"`
 	Members          []SubPenMemberView `json:"members"`

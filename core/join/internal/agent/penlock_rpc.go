@@ -1182,11 +1182,11 @@ type PenLockReviveSubPenDTO struct {
 }
 
 type PenLockRevivePlanDTO struct {
-	PenZone        string                     `json:"pen_zone"`
-	Members        []PenLockReviveMemberDTO   `json:"members,omitempty"`
-	Devices        []PenLockReviveDeviceDTO   `json:"devices,omitempty"`
-	Sites          []PenLockReviveSiteDTO     `json:"sites,omitempty"`
-	SubPenPolicies []PenLockReviveSubPenDTO   `json:"subpen_policies,omitempty"`
+	PenZone        string                   `json:"pen_zone"`
+	Members        []PenLockReviveMemberDTO `json:"members,omitempty"`
+	Devices        []PenLockReviveDeviceDTO `json:"devices,omitempty"`
+	Sites          []PenLockReviveSiteDTO   `json:"sites,omitempty"`
+	SubPenPolicies []PenLockReviveSubPenDTO `json:"subpen_policies,omitempty"`
 }
 
 type PenLockReviveResp struct {

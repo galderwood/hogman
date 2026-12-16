@@ -586,6 +586,7 @@ func (r *serversRunner) runFolders(ctx context.Context, rawServer, dirPath, prim
 type serverShareCLIOpts struct {
 	TargetPen              string
 	PrimaryPen             string
+	SubPen                 string
 	Note                   string
 	Private                bool
 	Unlisted               bool
@@ -647,6 +648,15 @@ func (r *serversRunner) runShare(ctx context.Context, args []string, opts server
 		return usageErrorf("target is required")
 	}
 
+	subPen := ""
+	if strings.TrimSpace(opts.SubPen) != "" {
+		slug, serr := normalizeSubPenSlugArg(opts.SubPen)
+		if serr != nil {
+			return serr
+		}
+		subPen = slug
+	}
+
 	srv, err := r.resolveServer(ctx, serverArg, opts.PrimaryPen, opts.AsJSON)
 	if err != nil {
 		return err
@@ -664,6 +674,7 @@ func (r *serversRunner) runShare(ctx context.Context, args []string, opts server
 		TargetType:             kind,
 		Target:                 target,
 		Name:                   shareName,
+		SubPen:                 subPen,
 		Note:                   strings.TrimSpace(opts.Note),
 		Private:                opts.Private,
 		Unlisted:               opts.Unlisted,
@@ -941,6 +952,7 @@ func newServersCmd(h cliHandlers, u *ui.UI, o *options) *cobra.Command {
 	}
 	shareC.Flags().StringVar(&shOpts.TargetPen, "pen", "", "target pen to share onto (defaults to the server's primary pen)")
 	shareC.Flags().StringVar(&shOpts.PrimaryPen, "primary", "", "disambiguate server by its primary pen (short name or full zone)")
+	shareC.Flags().StringVar(&shOpts.SubPen, "subpen", "", "share inside a specific sub-pen slug")
 	shareC.Flags().StringVar(&shOpts.Note, "note", "", "short one-line description shown in the pen directory")
 	shareC.Flags().BoolVar(&shOpts.Private, "private", false, "allocate a random private site hostname (omit <name>)")
 	shareC.Flags().BoolVar(&shOpts.Unlisted, "unlisted", false, "hide this site from other members in the pen directory")

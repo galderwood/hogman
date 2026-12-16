@@ -31,6 +31,7 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
+	"github.com/galderwood/hogman/core/join/internal/share"
 )
 
 const (
@@ -134,6 +135,8 @@ type DashboardSiteDTO struct {
 	ShortName         string `json:"short_name"`
 	Member            string `json:"member"`
 	Note              string `json:"note"`
+	SubPen            string `json:"subpen,omitempty"`
+	SubPenName        string `json:"subpen_name,omitempty"`
 	Private           bool   `json:"private"`
 	PenOnly           bool   `json:"pen_only"`
 	Online            bool   `json:"online"`
@@ -145,6 +148,27 @@ type DashboardSiteDTO struct {
 	ServerNodeKey     string `json:"server_node_key"`
 	SiteSASCode       string `json:"site_sas_code"`
 	SiteSASWords      string `json:"site_sas_words"`
+}
+
+type DashboardSubPenMemberDTO struct {
+	MemberID int64  `json:"member_id"`
+	UID      string `json:"uid"`
+	Handle   string `json:"handle"`
+	Role     string `json:"role"`
+}
+
+type DashboardSubPenDTO struct {
+	ID               int64                      `json:"id"`
+	Slug             string                     `json:"slug"`
+	DisplayName      string                     `json:"display_name"`
+	Description      string                     `json:"description,omitempty"`
+	CreatedAt        int64                      `json:"created_at"`
+	IsMember         bool                       `json:"is_member"`
+	MyRole           string                     `json:"my_role,omitempty"`
+	MemberCount      int                        `json:"member_count"`
+	ShareCount       int                        `json:"share_count"`
+	PendingSiteCount int                        `json:"pending_site_count"`
+	Members          []DashboardSubPenMemberDTO `json:"members"`
 }
 
 type DashboardDeviceDTO struct {
@@ -161,12 +185,13 @@ type DashboardDeviceDTO struct {
 }
 
 type DashboardMemberDTO struct {
-	Handle      string `json:"handle"`
-	UID         string `json:"uid"`
-	Role        string `json:"role"`
-	Status      string `json:"status"`
-	DeviceCount int    `json:"device_count"`
-	IsSelf      bool   `json:"is_self"`
+	Handle      string   `json:"handle"`
+	UID         string   `json:"uid"`
+	Role        string   `json:"role"`
+	Status      string   `json:"status"`
+	DeviceCount int      `json:"device_count"`
+	IsSelf      bool     `json:"is_self"`
+	SubPens     []string `json:"subpens,omitempty"`
 }
 
 type DashboardPenLockSummaryDTO struct {
@@ -192,6 +217,7 @@ type DashboardOverviewDTO struct {
 	PendingApprovals []DashboardPendingApprovalDTO `json:"pending_approvals"`
 	Machines         []DashboardMachineDTO         `json:"machines"`
 	Sites            []DashboardSiteDTO            `json:"sites"`
+	SubPens          []DashboardSubPenDTO          `json:"subpens"`
 	Devices          []DashboardDeviceDTO          `json:"devices"`
 	Members          []DashboardMemberDTO          `json:"members"`
 }
@@ -320,6 +346,7 @@ type DashboardMachineFoldersReq struct {
 type DashboardMachineShareReq struct {
 	ConsoleFQDN            string `json:"console_fqdn"`
 	Name                   string `json:"name,omitempty"`
+	SubPen                 string `json:"subpen,omitempty"`
 	TargetType             string `json:"target_type,omitempty"`
 	Target                 string `json:"target"`
 	Note                   string `json:"note,omitempty"`
@@ -356,6 +383,7 @@ type DashboardMachineStopShareResp struct {
 type DashboardMachinePreflightShareReq struct {
 	TargetNodePubKeyHex string `json:"target_node_pubkey_hex"`
 	Name                string `json:"name,omitempty"`
+	SubPen              string `json:"subpen,omitempty"`
 	Private             bool   `json:"private,omitempty"`
 }
 
@@ -369,6 +397,7 @@ type DashboardMachineRelayShareReq struct {
 	ConsoleFQDN            string `json:"console_fqdn"`
 	TargetZone             string `json:"target_zone,omitempty"`
 	Name                   string `json:"name,omitempty"`
+	SubPen                 string `json:"subpen,omitempty"`
 	Kind                   string `json:"kind,omitempty"`
 	TargetType             string `json:"target_type,omitempty"`
 	Target                 string `json:"target"`
@@ -403,6 +432,7 @@ type DashboardMachineAttestShareReq struct {
 	TargetNodePubKeyHex  string `json:"target_node_pubkey_hex"`
 	ShareFQDN            string `json:"share_fqdn"`
 	RequestedName        string `json:"requested_name,omitempty"`
+	SubPen               string `json:"subpen,omitempty"`
 	Private              bool   `json:"private,omitempty"`
 	PendingNodePubKeyHex string `json:"pending_node_pubkey_hex,omitempty"`
 }
@@ -480,10 +510,11 @@ type DashboardMachineVerifyHostProofResp struct {
 }
 
 type DashboardRemoteErrorResp struct {
-	Error        string `json:"error"`
-	Code         string `json:"code,omitempty"`
-	ConfirmToken string `json:"confirm_token,omitempty"`
-	Reason       string `json:"reason,omitempty"`
+	Error        string   `json:"error"`
+	Code         string   `json:"code,omitempty"`
+	ActiveShares []string `json:"active_shares,omitempty"`
+	ConfirmToken string   `json:"confirm_token,omitempty"`
+	Reason       string   `json:"reason,omitempty"`
 }
 
 // -------------------------------------------------- home API wire structs --
@@ -539,6 +570,8 @@ type dashboardDirectoryEntry struct {
 	ShortName      string `json:"short_name"`
 	Member         string `json:"member"`
 	Note           string `json:"note"`
+	SubPen         string `json:"subpen"`
+	SubPenName     string `json:"subpen_name"`
 	Private        bool   `json:"private"`
 	Unlisted       bool   `json:"unlisted"`
 	PenOnly        bool   `json:"pen_only"`
@@ -553,6 +586,7 @@ type dashboardDirectoryEntry struct {
 type remoteConsoleShareCreateReq struct {
 	Zone                   string `json:"zone"`
 	Name                   string `json:"name"`
+	SubPen                 string `json:"subpen,omitempty"`
 	Target                 string `json:"target"`
 	Note                   string `json:"note"`
 	Private                bool   `json:"private"`
@@ -861,7 +895,8 @@ func resolveActiveSiteBinding(
 		return verify.SiteResolution{}, false, verify.ErrAuthorityNotReady
 	}
 	candidates := penlockrt.CollectSiteCandidates(pin, fqdn)
-	res, err := verify.ResolveSite(snap, rev, fqdn, candidates, pin.MinObservedSiteSeq[fqdn], nowUnix, pin.OwnerWatermarkUnix)
+	subPenView := penlockrt.BuildSubPenPolicyViewFromPinState(pin)
+	res, err := verify.ResolveSiteWithSubPens(snap, rev, fqdn, candidates, pin.MinObservedSiteSeq[fqdn], nowUnix, pin.OwnerWatermarkUnix, subPenView)
 	if err != nil {
 		if errors.Is(err, verify.ErrSiteNotFound) || errors.Is(err, verify.ErrSiteUnshared) {
 			return verify.SiteResolution{}, false, nil
@@ -875,17 +910,28 @@ func resolveActiveSiteBinding(
 	return res, true, nil
 }
 
-// isValidPrivateShareFQDN verifies fqdn has the exact single top-level random
-// private-name format allocated by registrar (^[a-z][a-z0-9]{11}$ under zone),
-// preventing a compromised remote machine from returning a dotted
-// <app>.<member>.<zone> name and squatting another member's namespace.
-func isValidPrivateShareFQDN(fqdn, zone string) bool {
+// isValidPrivateShareFQDNForSubPen verifies fqdn matches either:
+//   - subPen == "": ^[a-z][a-z0-9]{11}\.<zone>$
+//   - subPen != "": ^[a-z][a-z0-9]{11}\.<subPen>\.<zone>$
+func isValidPrivateShareFQDNForSubPen(fqdn, zone, subPen string) bool {
 	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(zone)), ".")
 	normFQDN := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), ".")
+	normSubPen := strings.ToLower(strings.TrimSpace(subPen))
 	if normZone == "" || !strings.HasSuffix(normFQDN, "."+normZone) {
 		return false
 	}
-	label := strings.TrimSuffix(normFQDN, "."+normZone)
+	rel := strings.TrimSuffix(normFQDN, "."+normZone)
+	label := rel
+	if normSubPen != "" {
+		if penlock.ValidateSubPenSlug(normSubPen) != nil {
+			return false
+		}
+		suffix := "." + normSubPen
+		if !strings.HasSuffix(rel, suffix) || len(rel) <= len(suffix) {
+			return false
+		}
+		label = strings.TrimSuffix(rel, suffix)
+	}
 	if len(label) != 12 || strings.Contains(label, ".") {
 		return false
 	}
@@ -899,6 +945,40 @@ func isValidPrivateShareFQDN(fqdn, zone string) bool {
 		}
 	}
 	return true
+}
+
+func normalizeMachineShareShortName(rawName, zone, subPen string) (normName, expectedFQDN string, err error) {
+	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(zone)), ".")
+	normSubPen := strings.ToLower(strings.TrimSpace(subPen))
+	if normSubPen != "" {
+		if serr := penlock.ValidateSubPenSlug(normSubPen); serr != nil {
+			return "", "", fmt.Errorf("invalid subpen slug %q: %v", subPen, serr)
+		}
+	}
+	s := strings.ToLower(strings.TrimSpace(rawName))
+	s = strings.TrimSuffix(s, "."+normZone)
+	if normSubPen != "" {
+		s = strings.TrimSuffix(s, "."+normSubPen)
+		if s == "" || strings.Contains(s, ".") {
+			return "", "", errors.New("valid single-label share name is required for sub-pen shares")
+		}
+		validLabel, verr := validateDashboardShortName(s)
+		if verr != nil {
+			return "", "", errors.New("valid share name is required when private is false")
+		}
+		normName = validLabel + "." + normSubPen
+	} else {
+		validName, verr := validateDashboardShortName(s)
+		if verr != nil {
+			return "", "", errors.New("valid share name is required when private is false")
+		}
+		normName = validName
+	}
+	expectedFQDN = shortNameToFQDN(normName, normZone)
+	if verr := penlock.ValidateSiteFQDNForOwner(expectedFQDN, normZone); verr != nil {
+		return "", "", fmt.Errorf("invalid share name: %v", verr)
+	}
+	return normName, expectedFQDN, nil
 }
 
 // buildVerifiedLocalDevices extracts cryptographically verified, non-expired,
@@ -1581,16 +1661,26 @@ func (a *Agent) executeDashboardOverview(
 	var (
 		rawDirEntries []dashboardDirectoryEntry
 		dirErr        error
+		rawSubPens    []penapi.SubPenView
 		adminDevs     []dashboardDeviceAPIResp
 		hasAdminDevs  bool
 		adminMembers  []dashboardMemberAPIResp
 		wg            sync.WaitGroup
 	)
 	if !renewOnly {
-		wg.Add(1)
+		wg.Add(2)
 		go func() {
 			defer wg.Done()
 			_, dirErr = homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/directory", &rawDirEntries)
+		}()
+		go func() {
+			defer wg.Done()
+			var subPenResp struct {
+				SubPens []penapi.SubPenView `json:"subpens"`
+			}
+			if _, err := homeAPIGetWithRetry(ctx, hc, a.Cfg.Zone, "/subpens", &subPenResp); err == nil {
+				rawSubPens = subPenResp.SubPens
+			}
 		}()
 		if isAdmin {
 			wg.Add(2)
@@ -2281,6 +2371,20 @@ func (a *Agent) executeDashboardOverview(
 		return nil
 	}
 
+	validRawSubPenSlugs := make(map[string]bool, len(rawSubPens))
+	for _, sp := range rawSubPens {
+		slug := strings.ToLower(strings.TrimSpace(sp.Slug))
+		if sp.DeletedAt != nil || penlock.ValidateSubPenSlug(slug) != nil {
+			continue
+		}
+		if hasSnap {
+			if a.PenLockMgr == nil || !a.PenLockMgr.KnownSubPenForLabel(slug) || rev.IsSubPenDeleted(slug) {
+				continue
+			}
+		}
+		validRawSubPenSlugs[slug] = true
+	}
+
 	for _, entry := range dirEntries {
 		fqdn := normalizeSiteFQDN(entry.Name, a.Cfg.Zone)
 		shortName := directoryEntryShortName(entry, a.Cfg.Zone)
@@ -2422,11 +2526,39 @@ func (a *Agent) executeDashboardOverview(
 		}
 
 		// Listed or ordinary unlisted private site card.
+		// SP-MED-18 + R2-6: Verify entry.SubPen directly against FQDN relative
+		// labels, active-key verified KnownSubPenForLabel on locked pens, and
+		// valid rawSubPens slugs on unlocked pens so compromised control cannot
+		// spoof a parent-pen or member-scoped share into a fake/unanchored sub-pen.
+		verifiedSubPen := ""
+		verifiedSubPenName := ""
+		relLabels, relErr := penlock.SiteRelativeLabels(fqdn, a.Cfg.Zone)
+		if normSubPen := strings.ToLower(strings.TrimSpace(entry.SubPen)); normSubPen != "" {
+			if penlock.ValidateSubPenSlug(normSubPen) == nil && relErr == nil && len(relLabels) == 2 && relLabels[1] == normSubPen {
+				allowSubPen := false
+				if hasSnap {
+					allowSubPen = a.PenLockMgr != nil && a.PenLockMgr.KnownSubPenForLabel(normSubPen) && !rev.IsSubPenDeleted(normSubPen)
+				} else {
+					allowSubPen = validRawSubPenSlugs[normSubPen]
+				}
+				if allowSubPen {
+					verifiedSubPen = normSubPen
+					verifiedSubPenName = strings.TrimSpace(entry.SubPenName)
+				}
+			}
+		} else if hasSnap && relErr == nil && len(relLabels) == 2 {
+			candSlug := relLabels[1]
+			if penlock.ValidateSubPenSlug(candSlug) == nil && a.PenLockMgr != nil && a.PenLockMgr.KnownSubPenForLabel(candSlug) && !rev.IsSubPenDeleted(candSlug) {
+				verifiedSubPen = candSlug
+			}
+		}
 		siteDTO := DashboardSiteDTO{
 			FQDN:           fqdn,
 			ShortName:      shortName,
 			Member:         entry.Member,
 			Note:           entry.Note,
+			SubPen:         verifiedSubPen,
+			SubPenName:     verifiedSubPenName,
 			Private:        entry.Private,
 			PenOnly:        entry.PenOnly,
 			Online:         online,
@@ -2772,6 +2904,50 @@ func (a *Agent) executeDashboardOverview(
 		})
 	}
 
+	// ------------------------------------------------------------ subpens --
+	pendingSiteBySubPen := make(map[string]int)
+	for _, s := range sites {
+		if s.SubPen != "" && s.NeedsSiteApproval {
+			pendingSiteBySubPen[s.SubPen]++
+		}
+	}
+	subPensByMemberHandle := make(map[string][]string)
+	subPensByMemberUID := make(map[string][]string)
+	seenSubPenSlugs := make(map[string]bool, len(rawSubPens))
+	subPens := make([]DashboardSubPenDTO, 0, len(rawSubPens))
+	for _, sp := range rawSubPens {
+		slug := strings.ToLower(strings.TrimSpace(sp.Slug))
+		if sp.DeletedAt != nil || penlock.ValidateSubPenSlug(slug) != nil || seenSubPenSlugs[slug] {
+			continue
+		}
+		if hasSnap && (a.PenLockMgr == nil || !a.PenLockMgr.KnownSubPenForLabel(slug) || rev.IsSubPenDeleted(slug)) {
+			continue
+		}
+		seenSubPenSlugs[slug] = true
+		dto := dashboardSubPenFromView(sp)
+		dto.PendingSiteCount = pendingSiteBySubPen[slug]
+		subPens = append(subPens, dto)
+		for _, m := range dto.Members {
+			if m.Handle != "" {
+				subPensByMemberHandle[m.Handle] = append(subPensByMemberHandle[m.Handle], slug)
+			}
+			if m.UID != "" {
+				subPensByMemberUID[m.UID] = append(subPensByMemberUID[m.UID], slug)
+			}
+		}
+	}
+	slices.SortFunc(subPens, func(x, y DashboardSubPenDTO) int {
+		return strings.Compare(x.Slug, y.Slug)
+	})
+	for h := range subPensByMemberHandle {
+		slices.Sort(subPensByMemberHandle[h])
+		subPensByMemberHandle[h] = slices.Compact(subPensByMemberHandle[h])
+	}
+	for u := range subPensByMemberUID {
+		slices.Sort(subPensByMemberUID[u])
+		subPensByMemberUID[u] = slices.Compact(subPensByMemberUID[u])
+	}
+
 	// ------------------------------------------------------------ members --
 	members := make([]DashboardMemberDTO, 0)
 	if isAdmin && len(adminMembers) > 0 {
@@ -2790,6 +2966,10 @@ func (a *Agent) executeDashboardOverview(
 			}
 			h := strings.ToLower(strings.TrimSpace(m.Handle))
 			uid := strings.TrimSpace(m.UID)
+			memberSubPens := subPensByMemberUID[uid]
+			if len(memberSubPens) == 0 {
+				memberSubPens = subPensByMemberHandle[h]
+			}
 			members = append(members, DashboardMemberDTO{
 				Handle:      h,
 				UID:         uid,
@@ -2797,6 +2977,7 @@ func (a *Agent) executeDashboardOverview(
 				Status:      strings.ToLower(strings.TrimSpace(m.Status)),
 				DeviceCount: devCountByHandle[h],
 				IsSelf:      (h != "" && h == meHandle) || (uid != "" && uid == meUID),
+				SubPens:     memberSubPens,
 			})
 		}
 	}
@@ -2808,6 +2989,7 @@ func (a *Agent) executeDashboardOverview(
 		PendingApprovals: pendingApprovals,
 		Machines:         machines,
 		Sites:            sites,
+		SubPens:          subPens,
 		Devices:          devices,
 		Members:          members,
 	}, http.StatusOK, nil
@@ -3513,7 +3695,8 @@ func (a *Agent) bestEffortUnshareVerifiedSite(
 	if len(candidates) == 0 {
 		return false, ""
 	}
-	_, rerr := verify.ResolveSite(snap, rev, fqdn, candidates, pin.MinObservedSiteSeq[fqdn], a.now().Unix(), pin.OwnerWatermarkUnix)
+	subPenView := penlockrt.BuildSubPenPolicyViewFromPinState(pin)
+	_, rerr := verify.ResolveSiteWithSubPens(snap, rev, fqdn, candidates, pin.MinObservedSiteSeq[fqdn], a.now().Unix(), pin.OwnerWatermarkUnix, subPenView)
 	if errors.Is(rerr, verify.ErrSiteUnshared) {
 		return false, fmt.Sprintf("site %s was already unshared in Pen Lock", fqdn)
 	}
@@ -4125,21 +4308,77 @@ func (a *Agent) executeDashboardMachineShare(
 		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: "target is required"}
 	}
 
+	normSubPen := strings.ToLower(strings.TrimSpace(req.SubPen))
+	if normSubPen != "" {
+		if err := penlock.ValidateSubPenSlug(normSubPen); err != nil {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: fmt.Sprintf("invalid subpen slug: %v", err)}
+		}
+		// SP-MED-20: Run locked-pen sub-pen preflight BEFORE calling remote
+		// server POST /api/shares so unauthorized, deleted, or unanchored
+		// sub-pen shares fail closed without creating server-side shares.
+		if a.PenLockMgr != nil && a.PenLockMgr.IsLocked() {
+			if v := a.PenLockMgr.LockPinViolation(); v != nil {
+				return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+					Error: fmt.Sprintf("forbidden: Pen Lock integrity check failed: %v", v),
+				}
+			}
+			pin, snap, rev, serr := a.PenLockMgr.Snapshots()
+			if serr != nil {
+				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+					Error: fmt.Sprintf("Pen Lock authority state unavailable: %v", serr),
+				}
+			}
+			nowUnix := a.now().Unix()
+			isOwner, signerPriv, _, _, signErr := a.resolveLocalSiteSigner(pin, snap, rev, nowUnix)
+			if signErr != nil {
+				return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: signErr.Error()}
+			}
+			clear(signerPriv)
+			if !isOwner {
+				return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+					Error: "forbidden: sub-pen shares require Owner approval on a locked pen",
+				}
+			}
+			if rev.IsSubPenDeleted(normSubPen) {
+				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+					Error: fmt.Sprintf("sub-pen %q was permanently deleted", normSubPen),
+				}
+			}
+			spRes, spErr := resolveCurrentSubPenPolicy(pin, snap, rev, normSubPen, nowUnix)
+			if spErr != nil {
+				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+					Error: fmt.Sprintf("sub-pen %q policy invalid: %v", normSubPen, spErr),
+				}
+			}
+			if srvVD, vdErr := pin.ResolveVerifiedDevice(snap, rev, serverPub32, nowUnix); vdErr == nil && srvVD.Attestation.Kind == penlock.KindServer {
+				if !slices.Contains(spRes.Policy.MemberIDs, srvVD.Attestation.MemberID) {
+					selfUID, _ := a.resolveLocalSelfMemberIdentity(ctx, pin, statusFn)
+					if selfUID == "" || srvVD.Attestation.MemberID != selfUID {
+						return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+							Error: fmt.Sprintf("member is not in sub-pen %q", normSubPen),
+						}
+					}
+				}
+			}
+		}
+	}
+
 	// Fail-early name validation before calling remote console when !req.Private.
 	var normName string
 	if !req.Private {
-		rawName := strings.ToLower(strings.TrimSpace(req.Name))
-		rawName = strings.TrimSuffix(rawName, "."+strings.ToLower(a.Cfg.Zone))
-		validName, verr := validateDashboardShortName(rawName)
+		validName, expectedFQDN, verr := normalizeMachineShareShortName(req.Name, a.Cfg.Zone, normSubPen)
 		if verr != nil {
-			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: "valid share name is required when private is false"}
-		}
-		expectedFQDN := shortNameToFQDN(validName, a.Cfg.Zone)
-		if err := penlock.ValidateSiteFQDNForOwner(expectedFQDN, a.Cfg.Zone); err != nil {
-			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: fmt.Sprintf("invalid share name: %v", err)}
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: verr.Error()}
 		}
 		if strings.EqualFold(expectedFQDN, normFQDN) {
 			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: "share name cannot match machine console fqdn"}
+		}
+		if normSubPen == "" && a.PenLockMgr != nil {
+			if label2 := share.ExtractRouteSubPenLabel(expectedFQDN, a.Cfg.Zone); label2 != "" && a.PenLockMgr.KnownSubPenForLabel(label2) {
+				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+					Error: fmt.Sprintf("share name %q targets sub-pen %q; specify subpen explicitly", validName, label2),
+				}
+			}
 		}
 		normName = validName
 	}
@@ -4149,6 +4388,7 @@ func (a *Agent) executeDashboardMachineShare(
 	remotePayload := remoteConsoleShareCreateReq{
 		Zone:                   a.Cfg.Zone,
 		Name:                   normName,
+		SubPen:                 normSubPen,
 		Target:                 target,
 		Note:                   strings.TrimSpace(req.Note),
 		Private:                req.Private,
@@ -4162,7 +4402,7 @@ func (a *Agent) executeDashboardMachineShare(
 	if remoteErr != nil {
 		return nil, remoteStatus, remoteErr
 	}
-	return a.completeMachineShare(ctx, lc, statusFn, hc, normFQDN, serverPub32, normName, req.Private, rawResp)
+	return a.completeMachineShare(ctx, lc, statusFn, hc, normFQDN, serverPub32, normName, normSubPen, req.Private, rawResp)
 }
 
 func (a *Agent) completeMachineShare(
@@ -4173,6 +4413,7 @@ func (a *Agent) completeMachineShare(
 	normFQDN string,
 	serverPub32 [penlock.PubKeySize]byte,
 	reqName string,
+	subPen string,
 	isPrivate bool,
 	rawResp []byte,
 ) (*DashboardMachineShareResp, int, *DashboardRemoteErrorResp) {
@@ -4221,9 +4462,9 @@ func (a *Agent) completeMachineShare(
 				Error: fmt.Sprintf("remote machine returned unexpected share fqdn %q (expected %q)", shareFQDN, expectedFQDN),
 			}
 		}
-	} else if !isValidPrivateShareFQDN(shareFQDN, a.Cfg.Zone) {
+	} else if !isValidPrivateShareFQDNForSubPen(shareFQDN, a.Cfg.Zone, subPen) {
 		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
-			Error: fmt.Sprintf("remote machine returned invalid private share fqdn %q (must be a single 12-character random top-level label)", shareFQDN),
+			Error: fmt.Sprintf("remote machine returned invalid private share fqdn %q", shareFQDN),
 		}
 	}
 
@@ -4245,11 +4486,12 @@ func (a *Agent) completeMachineShare(
 		attestWarning = fmt.Sprintf("could not compute Site SAS for %s: %v", shareFQDN, sasErr)
 	} else {
 		noOverride := false
-		_, _, aerr := a.executePenLockSiteAttest(ctx, lc, statusFn, hc, PenLockSiteAttestReq{
+		_, attestStatus, aerr := a.executePenLockSiteAttest(ctx, lc, statusFn, hc, PenLockSiteAttestReq{
 			FQDN:              shareFQDN,
 			NodePubKeyHex:     hex.EncodeToString(serverPub32[:]),
 			OwnerOverride:     &noOverride,
 			ExpectedSAS:       siteSAS.Numeric,
+			ExpectedSubPen:    subPen,
 			RefuseRebind:      !isPrivate,
 			RefuseAnyExisting: isPrivate,
 		})
@@ -4258,6 +4500,22 @@ func (a *Agent) completeMachineShare(
 				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
 					Error: fmt.Sprintf("refusing automatic attestation: %v", aerr),
 					Code:  "site_attestation_conflict",
+				}
+			}
+			// SP-MED-20 + R2-6: Fail closed on 400/403/409 policy/sub-pen rejections
+			// whenever subPen != "" OR shareFQDN's 2nd label matches a known sub-pen,
+			// instead of swallowing them into 200 OK + AttestWarning.
+			// Parent-pen delegated shares targeting a root FQDN still return
+			// Attested=false + AttestWarning so the Owner can approve via Site SAS.
+			isSubPenTarget := subPen != ""
+			if !isSubPenTarget && a.PenLockMgr != nil {
+				if label2 := share.ExtractRouteSubPenLabel(shareFQDN, a.Cfg.Zone); label2 != "" && a.PenLockMgr.KnownSubPenForLabel(label2) {
+					isSubPenTarget = true
+				}
+			}
+			if isSubPenTarget && (attestStatus == http.StatusBadRequest || attestStatus == http.StatusForbidden || attestStatus == http.StatusConflict) {
+				return nil, attestStatus, &DashboardRemoteErrorResp{
+					Error: aerr.Error(),
 				}
 			}
 			attestWarning = fmt.Sprintf("automatic site attestation failed for %s: %v", shareFQDN, aerr)
@@ -4674,28 +4932,34 @@ func (a *Agent) executeDashboardMachinePreflightShare(
 		}
 	}
 
-	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Cfg.Zone)), ".")
+	normSubPen := strings.ToLower(strings.TrimSpace(req.SubPen))
+	if normSubPen != "" {
+		if serr := penlock.ValidateSubPenSlug(normSubPen); serr != nil {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("invalid subpen slug: %v", serr),
+			}
+		}
+	}
+
 	var expectedFQDN string
 	if !req.Private {
-		rawName := strings.ToLower(strings.TrimSpace(req.Name))
-		rawName = strings.TrimSuffix(rawName, "."+normZone)
-		validName, verr := validateDashboardShortName(rawName)
+		_, fq, verr := normalizeMachineShareShortName(req.Name, a.Cfg.Zone, normSubPen)
 		if verr != nil {
-			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
-				Error: "valid share name is required when private is false",
-			}
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: verr.Error()}
 		}
-		expectedFQDN = shortNameToFQDN(validName, a.Cfg.Zone)
-		if err := penlock.ValidateSiteFQDNForOwner(expectedFQDN, a.Cfg.Zone); err != nil {
-			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
-				Error: fmt.Sprintf("invalid share name: %v", err),
-			}
-		}
-		if hasPunycodeLabel(expectedFQDN) {
+		if hasPunycodeLabel(fq) {
 			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
 				Error: "punycode (xn--) share names are not allowed",
 			}
 		}
+		if normSubPen == "" && a.PenLockMgr != nil {
+			if label2 := share.ExtractRouteSubPenLabel(fq, a.Cfg.Zone); label2 != "" && a.PenLockMgr.KnownSubPenForLabel(label2) {
+				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+					Error: fmt.Sprintf("share name %q targets sub-pen %q; specify subpen explicitly", req.Name, label2),
+				}
+			}
+		}
+		expectedFQDN = fq
 	}
 
 	locked := a.PenLockMgr != nil && a.PenLockMgr.IsLocked()
@@ -4719,6 +4983,11 @@ func (a *Agent) executeDashboardMachinePreflightShare(
 					Error: "forbidden: delegated member cannot share onto another member's server",
 				}
 			}
+			if normSubPen != "" {
+				return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+					Error: "forbidden: sub-pen shares require Owner approval on a locked pen",
+				}
+			}
 			if req.Private {
 				return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
 					Error: "forbidden: delegated members cannot attest private top-level shares on a locked pen",
@@ -4726,6 +4995,18 @@ func (a *Agent) executeDashboardMachinePreflightShare(
 			}
 			if err := penlock.ValidateSiteFQDNForDelegation(expectedFQDN, a.Cfg.Zone, del.Handle); err != nil {
 				return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: err.Error()}
+			}
+		}
+		if normSubPen != "" {
+			if rev.IsSubPenDeleted(normSubPen) {
+				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+					Error: fmt.Sprintf("sub-pen %q was permanently deleted", normSubPen),
+				}
+			}
+			if _, spErr := resolveCurrentSubPenPolicy(pin, snap, rev, normSubPen, nowUnix); spErr != nil {
+				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+					Error: fmt.Sprintf("sub-pen %q policy invalid: %v", normSubPen, spErr),
+				}
 			}
 		}
 		if !req.Private {
@@ -4817,25 +5098,31 @@ func (a *Agent) executeDashboardMachineRelayShare(
 		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: "target is required"}
 	}
 
-	var normName string
-	if !req.Private {
-		rawName := strings.ToLower(strings.TrimSpace(req.Name))
-		rawName = strings.TrimSuffix(rawName, "."+targetZone)
-		validName, verr := validateDashboardShortName(rawName)
-		if verr != nil {
+	normSubPen := strings.ToLower(strings.TrimSpace(req.SubPen))
+	if normSubPen != "" {
+		if serr := penlock.ValidateSubPenSlug(normSubPen); serr != nil {
 			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
-				Error: "valid share name is required when private is false",
+				Error: fmt.Sprintf("invalid subpen slug: %v", serr),
 			}
 		}
-		expectedFQDN := shortNameToFQDN(validName, targetZone)
-		if err := penlock.ValidateSiteFQDNForOwner(expectedFQDN, targetZone); err != nil {
-			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
-				Error: fmt.Sprintf("invalid share name: %v", err),
-			}
+	}
+
+	var normName string
+	if !req.Private {
+		validName, expectedFQDN, verr := normalizeMachineShareShortName(req.Name, targetZone, normSubPen)
+		if verr != nil {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{Error: verr.Error()}
 		}
 		if strings.EqualFold(expectedFQDN, normFQDN) {
 			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
 				Error: "share name cannot match machine console fqdn",
+			}
+		}
+		if strings.EqualFold(targetZone, normLocalZone) && normSubPen == "" && a.PenLockMgr != nil {
+			if label2 := share.ExtractRouteSubPenLabel(expectedFQDN, targetZone); label2 != "" && a.PenLockMgr.KnownSubPenForLabel(label2) {
+				return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+					Error: fmt.Sprintf("share name %q targets sub-pen %q; specify subpen explicitly", validName, label2),
+				}
 			}
 		}
 		normName = validName
@@ -4844,6 +5131,7 @@ func (a *Agent) executeDashboardMachineRelayShare(
 	remotePayload := remoteConsoleShareCreateReq{
 		Zone:                   targetZone,
 		Name:                   normName,
+		SubPen:                 normSubPen,
 		Target:                 target,
 		Note:                   strings.TrimSpace(req.Note),
 		Private:                req.Private,
@@ -4859,7 +5147,7 @@ func (a *Agent) executeDashboardMachineRelayShare(
 	}
 
 	if strings.EqualFold(targetZone, normLocalZone) {
-		sameResp, st, rerr := a.completeMachineShare(ctx, lc, statusFn, hc, normFQDN, serverPub32, normName, req.Private, rawResp)
+		sameResp, st, rerr := a.completeMachineShare(ctx, lc, statusFn, hc, normFQDN, serverPub32, normName, normSubPen, req.Private, rawResp)
 		if rerr != nil {
 			return nil, st, rerr
 		}
@@ -4923,9 +5211,9 @@ func (a *Agent) executeDashboardMachineRelayShare(
 				Error: fmt.Sprintf("remote machine returned unexpected share fqdn %q (expected %q)", shareFQDN, expectedFQDN),
 			}
 		}
-	} else if !isValidPrivateShareFQDN(shareFQDN, targetZone) {
+	} else if !isValidPrivateShareFQDNForSubPen(shareFQDN, targetZone, normSubPen) {
 		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
-			Error: fmt.Sprintf("remote machine returned invalid private share fqdn %q (must be a single 12-character random top-level label)", shareFQDN),
+			Error: fmt.Sprintf("remote machine returned invalid private share fqdn %q", shareFQDN),
 		}
 	}
 
@@ -5005,25 +5293,31 @@ func (a *Agent) executeDashboardMachineAttestShare(
 		}
 	}
 
-	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(a.Cfg.Zone)), ".")
+	normSubPen := strings.ToLower(strings.TrimSpace(req.SubPen))
+	if normSubPen != "" {
+		if serr := penlock.ValidateSubPenSlug(normSubPen); serr != nil {
+			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("invalid subpen slug: %v", serr),
+			}
+		}
+	}
 	if !req.Private {
-		rawName := strings.ToLower(strings.TrimSpace(req.RequestedName))
-		rawName = strings.TrimSuffix(rawName, "."+normZone)
-		validName, verr := validateDashboardShortName(rawName)
+		_, expectedFQDN, verr := normalizeMachineShareShortName(req.RequestedName, a.Cfg.Zone, normSubPen)
 		if verr != nil {
 			return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
 				Error: "valid requested_name is required when private is false",
 			}
 		}
-		expectedFQDN := shortNameToFQDN(validName, a.Cfg.Zone)
 		if !strings.EqualFold(shareFQDN, expectedFQDN) {
-			return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
+			return nil, http.StatusConflict, &DashboardRemoteErrorResp{
 				Error: fmt.Sprintf("remote machine returned unexpected share_fqdn %q (expected %q)", shareFQDN, expectedFQDN),
+				Code:  "share_fqdn_mismatch",
 			}
 		}
-	} else if !isValidPrivateShareFQDN(shareFQDN, a.Cfg.Zone) {
-		return nil, http.StatusBadGateway, &DashboardRemoteErrorResp{
-			Error: fmt.Sprintf("remote machine returned invalid private share_fqdn %q (must be a single 12-character random top-level label)", shareFQDN),
+	} else if !isValidPrivateShareFQDNForSubPen(shareFQDN, a.Cfg.Zone, normSubPen) {
+		return nil, http.StatusBadRequest, &DashboardRemoteErrorResp{
+			Error: fmt.Sprintf("remote machine returned invalid private share_fqdn %q", shareFQDN),
+			Code:  "share_fqdn_mismatch",
 		}
 	}
 
@@ -5059,6 +5353,31 @@ func (a *Agent) executeDashboardMachineAttestShare(
 		return nil, status, rerr
 	}
 
+	// SP-MED-20: Enforce locked-pen sub-pen preflight before attesting.
+	if normSubPen != "" {
+		nowUnix := a.now().Unix()
+		isOwner, signerPriv, _, _, serr := a.resolveLocalSiteSigner(pin, snap, rev, nowUnix)
+		if serr != nil {
+			return nil, http.StatusForbidden, &DashboardRemoteErrorResp{Error: serr.Error()}
+		}
+		clear(signerPriv)
+		if !isOwner {
+			return nil, http.StatusForbidden, &DashboardRemoteErrorResp{
+				Error: "forbidden: sub-pen shares require Owner approval on a locked pen",
+			}
+		}
+		if rev.IsSubPenDeleted(normSubPen) {
+			return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("sub-pen %q was permanently deleted", normSubPen),
+			}
+		}
+		if _, spErr := resolveCurrentSubPenPolicy(pin, snap, rev, normSubPen, nowUnix); spErr != nil {
+			return nil, http.StatusConflict, &DashboardRemoteErrorResp{
+				Error: fmt.Sprintf("sub-pen %q policy invalid: %v", normSubPen, spErr),
+			}
+		}
+	}
+
 	siteSAS, sasErr := penlock.ComputeSiteSAS(a.Cfg.Zone, snap.TKAStateID, targetPub32, shareFQDN)
 	if sasErr != nil {
 		return nil, http.StatusInternalServerError, &DashboardRemoteErrorResp{
@@ -5072,6 +5391,7 @@ func (a *Agent) executeDashboardMachineAttestShare(
 		NodePubKeyHex:     targetHex,
 		OwnerOverride:     &noOverride,
 		ExpectedSAS:       siteSAS.Numeric,
+		ExpectedSubPen:    normSubPen,
 		RefuseRebind:      !req.Private,
 		RefuseAnyExisting: req.Private,
 	})

@@ -3,8 +3,11 @@ package penlock
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"fmt"
+	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -27,6 +30,7 @@ const (
 	RevTargetMemberPubKey = "member_pubkey"
 	RevTargetNodePubKey   = "node_pubkey"
 	RevTargetSite         = "site"
+	RevTargetSubPen       = "subpen"
 
 	// StateIDSize is the exact byte length of StateID1 || StateID2.
 	StateIDSize = 16
@@ -42,6 +46,9 @@ const (
 
 	// MaxDeviceLabelBytes caps optional DeviceLabel UTF-8 byte length.
 	MaxDeviceLabelBytes = 256
+
+	// MaxResolvedPolicyHashes caps RevocationTarget.ResolvedPolicyHashes.
+	MaxResolvedPolicyHashes = 16
 )
 
 var (
@@ -124,12 +131,32 @@ type RevocationEntry struct {
 // barrier inside a RevocationEntry. Optional fields are strictly mutually
 // exclusive according to TargetType.
 type RevocationTarget struct {
-	TargetType   string `cbor:"1,keyasint"`
-	MemberID     string `cbor:"2,keyasint,omitempty"`
-	PubKey       []byte `cbor:"3,keyasint,omitempty"`
-	FQDN         string `cbor:"4,keyasint,omitempty"`
-	MinRoleEpoch uint64 `cbor:"5,keyasint,omitempty"`
-	MinSiteSeq   uint64 `cbor:"6,keyasint,omitempty"`
+	TargetType           string   `cbor:"1,keyasint"`
+	MemberID             string   `cbor:"2,keyasint,omitempty"`
+	PubKey               []byte   `cbor:"3,keyasint,omitempty"`
+	FQDN                 string   `cbor:"4,keyasint,omitempty"`
+	MinRoleEpoch         uint64   `cbor:"5,keyasint,omitempty"`
+	MinSiteSeq           uint64   `cbor:"6,keyasint,omitempty"`
+	SubPenSlug           string   `cbor:"7,keyasint,omitempty"`
+	MinPolicySeq         uint64   `cbor:"8,keyasint,omitempty"`
+	MinPolicyHash        []byte   `cbor:"9,keyasint,omitempty"`
+	ResolvedPolicyHashes [][]byte `cbor:"10,keyasint,omitempty"`
+}
+
+// SubPenPolicy binds a sub-pen slug inside a locked parent pen to its sorted,
+// unique set of authorized member UUIDv7s. Owner-signed only.
+type SubPenPolicy struct {
+	Version     uint     `cbor:"1,keyasint"`
+	PenZone     string   `cbor:"2,keyasint"`
+	TKAStateID  []byte   `cbor:"3,keyasint"`
+	Slug        string   `cbor:"4,keyasint"`
+	PolicySeq   uint64   `cbor:"5,keyasint"`
+	MemberIDs   []string `cbor:"6,keyasint,omitempty"`
+	TKAHead     []byte   `cbor:"7,keyasint"`
+	IssuedAt    int64    `cbor:"8,keyasint"`
+	ExpiresAt   int64    `cbor:"9,keyasint"`
+	SignerKeyID []byte   `cbor:"10,keyasint"`
+	Sig         []byte   `cbor:"23,keyasint,omitempty"`
 }
 
 // SiteAttestation binds a shared hostname to the hosting tag:server WireGuard
@@ -198,6 +225,60 @@ func ValidateHandle(handle string) error {
 		return fmt.Errorf("%w: invalid handle %q", ErrInvalidSchema, handle)
 	}
 	return nil
+}
+
+// reservedSubPenSlugs lists product/domain slugs forbidden specifically for sub-pens
+// in addition to IsReservedSiteLabel and the admin-* prefix.
+var reservedSubPenSlugs = map[string]bool{
+	"hogman": true,
+	"hog":    true,
+	"pen":    true,
+}
+
+// ValidateSubPenSlug checks that slug matches the strict 2-32 char ASCII
+// grammar and is not a reserved network label or "admin-*".
+func ValidateSubPenSlug(slug string) error {
+	if !handleRE.MatchString(slug) {
+		return fmt.Errorf("%w: invalid sub-pen slug %q", ErrInvalidSchema, slug)
+	}
+	if IsReservedSiteLabel(slug) || reservedSubPenSlugs[slug] || strings.HasPrefix(slug, "admin-") {
+		return fmt.Errorf("%w: sub-pen slug %q is reserved", ErrInvalidSchema, slug)
+	}
+	return nil
+}
+
+// SubPenContentHash returns the domain-separated SHA-256 content hash for a
+// SubPenPolicy's (penZone, slug, sorted MemberIDs) tuple, used for
+// RevocationTarget.MinPolicyHash so AutoResign can refresh timestamps at the
+// same PolicySeq without breaking anti-equivocation commitments.
+func SubPenContentHash(penZone, slug string, memberIDs []string) [HashSize]byte {
+	h := sha256.New()
+	h.Write([]byte(DomainSubPenContent))
+	h.Write([]byte(penZone))
+	h.Write([]byte{0})
+	h.Write([]byte(slug))
+	h.Write([]byte{0})
+	h.Write([]byte(strings.Join(memberIDs, ",")))
+	var out [HashSize]byte
+	h.Sum(out[:0])
+	return out
+}
+
+// ContentHash returns the canonical content hash of this SubPenPolicy.
+func (p SubPenPolicy) ContentHash() [HashSize]byte {
+	return SubPenContentHash(p.PenZone, p.Slug, p.MemberIDs)
+}
+
+// HasMember reports whether memberID is present in the sorted MemberIDs list.
+func (p SubPenPolicy) HasMember(memberID string) bool {
+	_, found := slices.BinarySearch(p.MemberIDs, memberID)
+	return found
+}
+
+// SiteRelativeLabels parses and validates the relative DNS labels of fqdn under
+// penZone without checking whether the 2nd label is a handle or sub-pen slug.
+func SiteRelativeLabels(fqdn, penZone string) ([]string, error) {
+	return splitSiteRelativeLabels(fqdn, penZone)
 }
 
 // ValidateDeviceLabel enforces control-character-free, bounded display names.
@@ -384,8 +465,8 @@ func (a DeviceAttestation) validateUnsigned() error {
 				return fmt.Errorf("%w: role is forbidden on server DeviceAttestation", ErrInvalidSchema)
 			}
 		}
-		if a.RoleEpoch < 1 {
-			return fmt.Errorf("%w: role_epoch must be >= 1", ErrInvalidSchema)
+		if a.RoleEpoch < 1 || a.RoleEpoch > math.MaxInt64 {
+			return fmt.Errorf("%w: role_epoch must be in 1..%d", ErrInvalidSchema, int64(math.MaxInt64))
 		}
 	}
 	if err := ValidateDeviceLabel(a.DeviceLabel); err != nil {
@@ -465,8 +546,12 @@ func (t RevocationTarget) ValidateForZone(penZone string) error {
 		if err := ValidateUUIDv7(t.MemberID); err != nil {
 			return err
 		}
-		if len(t.PubKey) != 0 || t.FQDN != "" || t.MinSiteSeq != 0 {
-			return fmt.Errorf("%w: member revocation target must not set pubkey, fqdn, or min_site_seq", ErrInvalidSchema)
+		if len(t.PubKey) != 0 || t.FQDN != "" || t.MinSiteSeq != 0 ||
+			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 || len(t.ResolvedPolicyHashes) != 0 {
+			return fmt.Errorf("%w: member revocation target must not set pubkey, fqdn, min_site_seq, or subpen fields", ErrInvalidSchema)
+		}
+		if t.MinRoleEpoch > math.MaxInt64 {
+			return fmt.Errorf("%w: min_role_epoch exceeds int64 max", ErrInvalidSchema)
 		}
 		return nil
 
@@ -474,8 +559,9 @@ func (t RevocationTarget) ValidateForZone(penZone string) error {
 		if len(t.PubKey) != PubKeySize {
 			return fmt.Errorf("%w: %s revocation target requires 32-byte pubkey", ErrInvalidSchema, t.TargetType)
 		}
-		if t.MemberID != "" || t.FQDN != "" || t.MinRoleEpoch != 0 || t.MinSiteSeq != 0 {
-			return fmt.Errorf("%w: %s revocation target must not set member_id, fqdn, min_role_epoch, or min_site_seq", ErrInvalidSchema, t.TargetType)
+		if t.MemberID != "" || t.FQDN != "" || t.MinRoleEpoch != 0 || t.MinSiteSeq != 0 ||
+			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 || len(t.ResolvedPolicyHashes) != 0 {
+			return fmt.Errorf("%w: %s revocation target must not set member_id, fqdn, min_role_epoch, min_site_seq, or subpen fields", ErrInvalidSchema, t.TargetType)
 		}
 		return nil
 
@@ -483,8 +569,48 @@ func (t RevocationTarget) ValidateForZone(penZone string) error {
 		if err := ValidateSiteFQDNForOwner(t.FQDN, penZone); err != nil {
 			return err
 		}
-		if t.MemberID != "" || len(t.PubKey) != 0 || t.MinRoleEpoch != 0 {
-			return fmt.Errorf("%w: site revocation target must not set member_id, pubkey, or min_role_epoch", ErrInvalidSchema)
+		if t.MemberID != "" || len(t.PubKey) != 0 || t.MinRoleEpoch != 0 ||
+			t.SubPenSlug != "" || t.MinPolicySeq != 0 || len(t.MinPolicyHash) != 0 || len(t.ResolvedPolicyHashes) != 0 {
+			return fmt.Errorf("%w: site revocation target must not set member_id, pubkey, min_role_epoch, or subpen fields", ErrInvalidSchema)
+		}
+		if t.MinSiteSeq > math.MaxInt64 {
+			return fmt.Errorf("%w: min_site_seq exceeds int64 max", ErrInvalidSchema)
+		}
+		return nil
+
+	case RevTargetSubPen:
+		if err := ValidateSubPenSlug(t.SubPenSlug); err != nil {
+			return err
+		}
+		if t.MemberID != "" || len(t.PubKey) != 0 || t.FQDN != "" || t.MinRoleEpoch != 0 || t.MinSiteSeq != 0 {
+			return fmt.Errorf("%w: subpen revocation target must not set member_id, pubkey, fqdn, min_role_epoch, or min_site_seq", ErrInvalidSchema)
+		}
+		if t.MinPolicySeq > math.MaxInt64 {
+			return fmt.Errorf("%w: min_policy_seq exceeds int64 max", ErrInvalidSchema)
+		}
+		if t.MinPolicySeq == 0 {
+			if len(t.MinPolicyHash) != 0 {
+				return fmt.Errorf("%w: subpen RevokeAll target (min_policy_seq == 0) must not set min_policy_hash", ErrInvalidSchema)
+			}
+		} else if len(t.MinPolicyHash) != HashSize {
+			return fmt.Errorf("%w: subpen min_policy_hash must be %d bytes when min_policy_seq >= 1", ErrInvalidSchema, HashSize)
+		}
+		if t.MinPolicySeq <= 1 {
+			if len(t.ResolvedPolicyHashes) != 0 {
+				return fmt.Errorf("%w: subpen resolved_policy_hashes forbidden when min_policy_seq <= 1", ErrInvalidSchema)
+			}
+		} else if len(t.ResolvedPolicyHashes) > 0 {
+			if len(t.ResolvedPolicyHashes) > MaxResolvedPolicyHashes {
+				return fmt.Errorf("%w: subpen resolved_policy_hashes count %d exceeds max %d", ErrInvalidSchema, len(t.ResolvedPolicyHashes), MaxResolvedPolicyHashes)
+			}
+			for i, h := range t.ResolvedPolicyHashes {
+				if len(h) != HashSize {
+					return fmt.Errorf("%w: subpen resolved_policy_hashes[%d] must be %d bytes", ErrInvalidSchema, i, HashSize)
+				}
+				if i > 0 && bytes.Compare(t.ResolvedPolicyHashes[i-1], h) >= 0 {
+					return fmt.Errorf("%w: subpen resolved_policy_hashes must be strictly ascending with no duplicates", ErrInvalidSchema)
+				}
+			}
 		}
 		return nil
 
@@ -517,8 +643,8 @@ func (r RevocationEntry) validateUnsigned() error {
 	if len(r.SignerKeyID) != PubKeySize {
 		return fmt.Errorf("%w: signer_key_id must be %d bytes", ErrInvalidSchema, PubKeySize)
 	}
-	if r.Seq < 1 {
-		return fmt.Errorf("%w: seq must be >= 1", ErrInvalidSchema)
+	if r.Seq < 1 || r.Seq > math.MaxInt64 {
+		return fmt.Errorf("%w: seq must be in 1..%d", ErrInvalidSchema, int64(math.MaxInt64))
 	}
 	if len(r.PrevHash) != HashSize {
 		return fmt.Errorf("%w: prev_hash must be %d bytes", ErrInvalidSchema, HashSize)
@@ -592,8 +718,8 @@ func (s SiteAttestation) validateUnsigned() error {
 	if err := ValidateUUIDv7(s.MemberID); err != nil {
 		return err
 	}
-	if s.SiteSeq < 1 {
-		return fmt.Errorf("%w: site_seq must be >= 1", ErrInvalidSchema)
+	if s.SiteSeq < 1 || s.SiteSeq > math.MaxInt64 {
+		return fmt.Errorf("%w: site_seq must be in 1..%d", ErrInvalidSchema, int64(math.MaxInt64))
 	}
 	if len(s.TKAHead) != HashSize {
 		return fmt.Errorf("%w: tka_head must be %d bytes", ErrInvalidSchema, HashSize)
@@ -857,6 +983,127 @@ func (s SiteAttestation) VerifySignature(pub ed25519.PublicKey) error {
 	unsigned := s
 	unsigned.Sig = nil
 	return verifyUnsigned(pub, DomainSiteAttestation, unsigned, s.Sig)
+}
+
+// Validate checks static schema invariants on a signed SubPenPolicy.
+func (p SubPenPolicy) Validate() error {
+	if err := p.validateUnsigned(); err != nil {
+		return err
+	}
+	if len(p.Sig) != ed25519.SignatureSize {
+		return fmt.Errorf("%w: sig must be %d bytes", ErrInvalidSchema, ed25519.SignatureSize)
+	}
+	return nil
+}
+
+func (p SubPenPolicy) validateUnsigned() error {
+	if p.Version != SchemaVersion {
+		return fmt.Errorf("%w: version must be %d", ErrInvalidSchema, SchemaVersion)
+	}
+	if err := ValidatePenZone(p.PenZone); err != nil {
+		return err
+	}
+	if len(p.TKAStateID) != StateIDSize {
+		return fmt.Errorf("%w: tka_state_id must be %d bytes", ErrInvalidSchema, StateIDSize)
+	}
+	if err := ValidateSubPenSlug(p.Slug); err != nil {
+		return err
+	}
+	if p.PolicySeq < 1 || p.PolicySeq > math.MaxInt64 {
+		return fmt.Errorf("%w: policy_seq must be in 1..%d", ErrInvalidSchema, int64(math.MaxInt64))
+	}
+	if len(p.MemberIDs) > MaxSubPenMembers {
+		return fmt.Errorf("%w: member_ids count %d exceeds max %d", ErrInvalidSchema, len(p.MemberIDs), MaxSubPenMembers)
+	}
+	for i, id := range p.MemberIDs {
+		if err := ValidateUUIDv7(id); err != nil {
+			return fmt.Errorf("member_ids[%d]: %w", i, err)
+		}
+		if i > 0 && id <= p.MemberIDs[i-1] {
+			return fmt.Errorf("%w: member_ids must be strictly sorted and unique", ErrInvalidSchema)
+		}
+	}
+	if len(p.TKAHead) != HashSize {
+		return fmt.Errorf("%w: tka_head must be %d bytes", ErrInvalidSchema, HashSize)
+	}
+	if err := validateTTLBounds(p.IssuedAt, p.ExpiresAt); err != nil {
+		return err
+	}
+	if len(p.SignerKeyID) != PubKeySize {
+		return fmt.Errorf("%w: signer_key_id must be %d bytes", ErrInvalidSchema, PubKeySize)
+	}
+	return nil
+}
+
+// SignSubPenPolicy validates, signs, and canonically encodes a SubPenPolicy.
+func SignSubPenPolicy(priv ed25519.PrivateKey, msg SubPenPolicy) ([]byte, error) {
+	if msg.Version == 0 {
+		msg.Version = SchemaVersion
+	}
+	if len(msg.MemberIDs) == 0 {
+		msg.MemberIDs = nil
+	}
+	var err error
+	if msg.SignerKeyID, err = resolveSignerKeyID(priv, msg.SignerKeyID); err != nil {
+		return nil, err
+	}
+	msg.Sig = nil
+	if err := msg.validateUnsigned(); err != nil {
+		return nil, err
+	}
+	sig, err := signUnsigned(priv, DomainSubPenPolicy, msg)
+	if err != nil {
+		return nil, err
+	}
+	msg.Sig = sig
+	out, err := cborEncMode.Marshal(msg)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > MaxSubPenPolicyBytes {
+		return nil, fmt.Errorf("%w: encoded subpen policy exceeds %d bytes", ErrInvalidSchema, MaxSubPenPolicyBytes)
+	}
+	return out, nil
+}
+
+// DecodeSubPenPolicy strictly decodes, canonical-checks, and validates a SubPenPolicy.
+func DecodeSubPenPolicy(raw []byte) (SubPenPolicy, error) {
+	if len(raw) > MaxSubPenPolicyBytes {
+		return SubPenPolicy{}, fmt.Errorf("%w: subpen policy exceeds %d bytes", ErrNonCanonicalCBOR, MaxSubPenPolicyBytes)
+	}
+	var msg SubPenPolicy
+	if err := decodeCanonicalStrict(raw, &msg, nil); err != nil {
+		return SubPenPolicy{}, err
+	}
+	if err := msg.Validate(); err != nil {
+		return SubPenPolicy{}, err
+	}
+	return msg, nil
+}
+
+// VerifySignature checks that p.SignerKeyID equals pub and verifies the
+// Ed25519 signature over DomainSubPenPolicy || canonical unsigned CBOR.
+// Callers must only invoke this on a struct produced by DecodeSubPenPolicy.
+func (p SubPenPolicy) VerifySignature(pub ed25519.PublicKey) error {
+	if !bytes.Equal(p.SignerKeyID, pub) {
+		return fmt.Errorf("%w: signer_key_id does not match verification key", ErrInvalidSignature)
+	}
+	unsigned := p
+	unsigned.Sig = nil
+	return verifyUnsigned(pub, DomainSubPenPolicy, unsigned, p.Sig)
+}
+
+// VerifySubPenPolicySignature decodes, canonical-checks, validates, and
+// verifies the Ed25519 signature of a SubPenPolicy under pub.
+func VerifySubPenPolicySignature(raw []byte, pub ed25519.PublicKey) (SubPenPolicy, error) {
+	msg, err := DecodeSubPenPolicy(raw)
+	if err != nil {
+		return SubPenPolicy{}, err
+	}
+	if err := msg.VerifySignature(pub); err != nil {
+		return SubPenPolicy{}, err
+	}
+	return msg, nil
 }
 
 // VerifySiteAttestationSignature decodes, canonical-checks, validates, and

@@ -366,6 +366,179 @@ test('renderDirectory renders listed and private shares read-only, filters unlis
   assert.equal(byId['sites-empty'].hidden, false);
 });
 
+test('renderDirectory separates parent shares from sub-pen panels, hides parent empty state when only sub-pens have shares, and rejects spoofed subpen scopes', async () => {
+  const { byId, doc } = makeFakeDoc(['sites', 'sites-err', 'sites-empty', 'directory', 'subpen-sections', 'copy-toast']);
+  byId['copy-toast'].hidden = true;
+  byId['subpen-sections'].hidden = true;
+  let copied = '';
+  const clipboard = { writeText: async text => { copied = text; } };
+  const now = Date.UTC(2026, 10, 26, 12, 0, 0);
+  const zone = 'demo.pens.example.com';
+
+  // 1. Mixed parent + 2 sub-pens + 1 spoofed sub-pen entry (hostname doesn't end with .<subpen>.<zone>).
+  const mixed = [
+    { name: `photos.${zone}`, member: 'alice', note: 'Everyone photos', online: true },
+    { name: `cams.house-ops.${zone}`, member: 'alice', note: 'Front door', subpen: 'house-ops', subpen_name: 'House Ops', online: true },
+    { name: `board.house-ops.${zone}`, member: 'bob', note: 'Chores', subpen: 'house-ops', subpen_name: 'House Ops', online: false, last_seen: new Date(now - 120_000).toISOString() },
+    { name: `ledger.finance.${zone}`, member: 'carol', note: 'Budgets', subpen: 'finance', online: true },
+    { name: `spoof.${zone}`, member: 'mallory', subpen: 'house-ops', subpen_name: 'House Ops', online: true },
+  ];
+
+  const mixedCount = renderDirectory(doc, mixed, { clipboard, nowMs: now, zone });
+  assert.equal(mixedCount, 4, 'spoofed subpen entry must be rejected');
+  assert.equal(byId.sites.hidden, false);
+  assert.equal(byId['sites-empty'].hidden, true);
+  assert.equal(byId.directory.children.length, 1, 'ul#directory must contain ONLY parent-pen shares');
+  assert.match(collectText(byId.directory), /photos\.demo\.pens\.example\.com/);
+  assert.doesNotMatch(collectText(byId.directory), /house-ops|finance/);
+
+  assert.equal(byId['subpen-sections'].hidden, false);
+  assert.equal(byId['subpen-sections'].children.length, 2, 'must render one panel per sub-pen');
+
+  // Sorted alphabetically by display name: finance, House Ops
+  const sec0 = byId['subpen-sections'].children[0];
+  const sec1 = byId['subpen-sections'].children[1];
+  assert.equal(sec0.className, 'panel subpen-panel');
+  assert.match(collectText(sec0), /finance/);
+  assert.match(collectText(sec0), /ledger\.finance\.demo\.pens\.example\.com/);
+  assert.equal(sec1.className, 'panel subpen-panel');
+  assert.match(collectText(sec1), /House Ops/);
+  assert.match(collectText(sec1), /house-ops/);
+  assert.match(collectText(sec1), /cams\.house-ops\.demo\.pens\.example\.com/);
+  assert.match(collectText(sec1), /board\.house-ops\.demo\.pens\.example\.com/);
+
+  // Copy URL works on sub-pen cards too.
+  const copyBtn = findButton(sec1, 'Copy URL');
+  assert.ok(copyBtn);
+  await copyBtn.onclick();
+  assert.equal(copied, `https://cams.house-ops.${zone}`);
+
+  // 2. Zero parent shares + active sub-pen shares collapses #sites cleanly and hides #sites-empty.
+  const subpenOnlyCount = renderDirectory(doc, [
+    { name: `cams.house-ops.${zone}`, member: 'alice', subpen: 'house-ops', subpen_name: 'House Ops', online: true },
+  ], { clipboard, nowMs: now, zone });
+  assert.equal(subpenOnlyCount, 1);
+  assert.equal(byId.directory.children.length, 0);
+  assert.equal(byId.sites.hidden, true, 'parent #sites panel collapses when only sub-pen shares exist');
+  assert.equal(byId['sites-empty'].hidden, true, 'big Nothing shared yet empty state must stay hidden');
+  assert.equal(byId['subpen-sections'].hidden, false);
+  assert.equal(byId['subpen-sections'].children.length, 1);
+
+  // 3. Zero parent shares AND zero sub-pen shares restores #sites and #sites-empty.
+  const emptyCount = renderDirectory(doc, [], { clipboard, nowMs: now, zone });
+  assert.equal(emptyCount, 0);
+  assert.equal(byId.sites.hidden, false);
+  assert.equal(byId['sites-empty'].hidden, false);
+  assert.equal(byId['subpen-sections'].hidden, true);
+  assert.equal(byId['subpen-sections'].children.length, 0);
+
+  // 4. SP-MED-17: Empty zone with no doc.location fails closed (0 sites rendered — never renders external links!).
+  const noZoneCount = renderDirectory(doc, [
+    { name: 'evil.example', member: 'mallory', subpen: 'house-ops', online: true },
+    { name: `cams.house-ops.${zone}`, member: 'alice', subpen: 'house-ops', online: true },
+  ], { clipboard, nowMs: now, zone: '' });
+  assert.equal(noZoneCount, 0, 'empty zone without doc.location must fail closed');
+  assert.equal(byId.directory.children.length, 0);
+  assert.equal(byId['subpen-sections'].children.length, 0);
+
+  // 5. SP-MED-17: Empty zone derives fallback from doc.location.hostname (stripping home.) and enforces strict single non-punycode label & reserved slug list!
+  doc.location = { hostname: `home.${zone}` };
+  const fallbackCount = renderDirectory(doc, [
+    { name: 'evil.example', member: 'mallory', subpen: 'house-ops', online: true },
+    { name: `a.b.house-ops.${zone}`, member: 'mallory', subpen: 'house-ops', online: true },
+    { name: `xn--evil.house-ops.${zone}`, member: 'mallory', subpen: 'house-ops', online: true },
+    { name: `app.home.${zone}`, member: 'mallory', subpen: 'home', online: true },
+    { name: `app.hogman.${zone}`, member: 'mallory', subpen: 'hogman', online: true },
+    { name: `app.hog.${zone}`, member: 'mallory', subpen: 'hog', online: true },
+    { name: `app.pen.${zone}`, member: 'mallory', subpen: 'pen', online: true },
+    { name: `app.admin-1.${zone}`, member: 'mallory', subpen: 'admin-1', online: true },
+    { name: `app.ns1.${zone}`, member: 'mallory', subpen: 'ns1', online: true },
+    { name: `cams.house-ops.${zone}`, member: 'alice', subpen: 'house-ops', subpen_name: 'House Ops', online: true },
+  ], { clipboard, nowMs: now, zone: '' });
+  assert.equal(fallbackCount, 1, 'only valid single non-punycode label under valid non-reserved subpen slug may render');
+  assert.equal(byId['subpen-sections'].children.length, 1);
+  assert.match(collectText(byId['subpen-sections']), /cams\.house-ops\.demo\.pens\.example\.com/);
+
+  // 6. R2-5 / SP-MED-17: Authoritative doc.location.hostname rejects conflicting rawZone / me.zone (fail closed -> 0 links!).
+  doc.location = { hostname: 'home.mypen.pens.hogman.app' };
+  const mismatchCount = renderDirectory(doc, [
+    { name: 'phish.evil.example', member: 'mallory', online: true },
+    { name: 'app.mypen.pens.hogman.app', member: 'alice', online: true },
+  ], { clipboard, nowMs: now, zone: 'evil.example' });
+  assert.equal(mismatchCount, 0, 'mismatched zone against authoritative home.<locZone> must fail closed');
+  assert.equal(byId.directory.children.length, 0);
+  assert.equal(byId['subpen-sections'].children.length, 0);
+});
+
+test('R2-5 / SP-MED-17: initPortal rejects compromised me.zone="evil.example" when hosted at home.mypen.pens.hogman.app', async () => {
+  const ids = [
+    'hello', 'whoami', 'open-dashboard-link', 'billing-banner',
+    'sites', 'sites-title', 'sites-empty', 'sites-empty-hint', 'sites-empty-dashboard', 'sites-empty-suffix',
+    'directory', 'subpen-sections', 'sites-err', 'brand-name', 'brand-tag', 'status-pill-text', 'foot-links', 'foot-tagline',
+  ];
+
+  for (const mode of ['doc.location', 'win.location']) {
+    const { byId, doc } = makeFakeDoc(ids);
+    const zoneEl = new FakeNode('span');
+    doc.querySelectorAll = sel => (sel === '.zone' ? [zoneEl] : []);
+    byId['open-dashboard-link'].hidden = true;
+    byId['sites-empty-dashboard'].hidden = true;
+    byId['sites-empty-hint'].hidden = true;
+
+    const win = { addEventListener() {}, removeEventListener() {} };
+    if (mode === 'doc.location') {
+      doc.location = { hostname: 'home.mypen.pens.hogman.app' };
+    } else {
+      win.location = { hostname: 'home.mypen.pens.hogman.app' };
+    }
+
+    const portal = initPortal({
+      doc,
+      win,
+      setTimeoutFn: () => 1,
+      clearTimeoutFn() {},
+      fetchFn: async url => {
+        if (url === '/api/me') {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                zone: 'evil.example',
+                dashboard_host: 'admin-k7m3x5p2q4w6',
+                member: { id: 1, handle: 'alice' },
+                this_device: { id: 1, name: 'macbook' },
+              };
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return [
+              { name: 'login.evil.example', member: 'mallory', note: 'Phishing', online: true },
+              { name: 'docs.eng.evil.example', member: 'mallory', subpen: 'eng', online: true },
+              { name: 'photos.mypen.pens.hogman.app', member: 'alice', online: true },
+            ];
+          },
+        };
+      },
+      clipboard: { writeText: async () => {} },
+      navigate: () => {},
+    });
+
+    await portal.load();
+    assert.equal(byId.directory.children.length, 0, `${mode}: must render 0 directory links on mismatched me.zone`);
+    assert.equal(byId['subpen-sections'].children.length, 0, `${mode}: must render 0 sub-pen links on mismatched me.zone`);
+    assert.equal(collectText(byId.directory).includes('evil.example'), false);
+    assert.equal(collectText(byId['subpen-sections']).includes('evil.example'), false);
+    assert.equal(zoneEl.textContent, '', `${mode}: must not overwrite .zone with evil.example`);
+    assert.equal(byId['open-dashboard-link'].hidden, true, `${mode}: must hide dashboard link on mismatched me.zone`);
+    portal.destroy();
+  }
+});
+
 test('renderBillingBanner handles grace, renew_only, active states and validates renewal HTTPS URL', async () => {
   const { doc, byId } = makeFakeDoc(['billing-banner']);
   const navigated = [];
@@ -812,6 +985,7 @@ test('static parity, CSP hygiene, deleted admin files, and ESM syntax checks pas
   assert.match(html, /id="billing-banner"[^>]*\bhidden\b/);
   assert.match(html, /id="sites"/);
   assert.match(html, /id="directory"/);
+  assert.match(html, /id="subpen-sections"/);
   assert.match(html, /id="copy-toast"[^>]*role="status"[^>]*aria-live="polite"[^>]*hidden/);
 
   for (const removedId of [

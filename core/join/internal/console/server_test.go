@@ -1018,6 +1018,10 @@ func (v *remoteTestVerifier) VerifyShareCaller(nodePub [penlock.PubKeySize]byte,
 	}
 	return verify.VerifiedDevice{}, errors.New("unverified peer")
 }
+func (v *remoteTestVerifier) VerifySubPenAccess(string, string, int64) error {
+	return verify.ErrSubPenNotFound
+}
+func (v *remoteTestVerifier) KnownSubPenForLabel(string) bool { return false }
 
 func TestRemoteInProcessPenLockAuthAndRouterIntegration(t *testing.T) {
 	const (
@@ -1839,5 +1843,170 @@ func TestRemoteConsolePenHostProofAuthAndValidation(t *testing.T) {
 	if !out.OK || out.PrimaryZone != alphaZone || out.PrimaryNodePubKeyHex != alphaPubHex ||
 		out.TargetZone != betaZone || out.TargetNodePubKeyHex != betaPubHex {
 		t.Fatalf("unexpected response: %+v", out)
+	}
+}
+
+type knownSubPenBackend struct {
+	*fakeBackend
+	knownSubPens map[string]bool
+}
+
+func (b *knownSubPenBackend) KnownSubPenForLabel(_, label string) bool {
+	return b.knownSubPens[strings.ToLower(strings.TrimSpace(label))]
+}
+
+// Regression test for SP-HIGH-14 (console side) & SP-MED-16:
+//   - handleShareCreate normalizes uppercase/trailing-dot zone suffix cleanly (no doubled zone)
+//     and rejects creating a SubPen=="" share whose label2 matches a known sub-pen slug.
+//   - handleShareStop normalizes uppercase/trailing-dot names and expands short req.FQDN
+//     BEFORE self-lockout checks, pendingApprovals pruning, and UnshareSiteCmd generation.
+func TestConsoleShareCreateAndStop_SubPenGuardAndNormalization(t *testing.T) {
+	const zone = "alpha.pen.example.test"
+	const consoleFQDN = "console." + zone
+
+	baseBackend := &fakeBackend{
+		status: hostd.DaemonStatus{
+			PrimaryPen: zone,
+			Pens: []hostd.PenSummary{{
+				Zone:           zone,
+				Primary:        true,
+				PenLocked:      true,
+				ConsoleEnabled: true,
+				ConsoleFQDN:    consoleFQDN,
+				Shares: []hostd.ShareSpec{
+					{FQDN: "photos." + zone, Name: "photos", Target: "http://127.0.0.1:8123"},
+					{FQDN: "docs.eng." + zone, Name: "docs.eng", SubPen: "eng", Target: "http://127.0.0.1:8124"},
+				},
+			}},
+		},
+		pendingOnAdd: &hostd.PendingSiteApproval{
+			NodePubKeyHex: strings.Repeat("aa", 32),
+			SiteSAS:       "111-222",
+			ApproveCmd:    "hogman sites approve ...",
+		},
+	}
+	backend := &knownSubPenBackend{
+		fakeBackend:  baseBackend,
+		knownSubPens: map[string]bool{"eng": true, "secret-team": true},
+	}
+
+	homeDir, _, configBase, _, hostsBase := setupTestHome(t)
+	srv, err := NewServer(ServerOptions{
+		Backend:    backend,
+		ConfigBase: configBase,
+		HostsBase:  hostsBase,
+		HomeDir:    homeDir,
+		Mode:       ModeLocalLoopback,
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	bearer, csrf := exchangeLocalSession(t, srv)
+
+	postJSON := func(path string, payload map[string]any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.Host = srv.Addr()
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "http://"+srv.Addr())
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("X-Hogman-CSRF", csrf)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. SP-HIGH-14: Reject creating SubPen=="" share whose label2 matches known sub-pen slug.
+	for _, badName := range []string{"vault.eng", "vault.secret-team", "VAULT.ENG." + strings.ToUpper(zone) + "."} {
+		rec := postJSON("/api/shares", map[string]any{
+			"zone":   zone,
+			"name":   badName,
+			"subpen": "",
+			"target": "8123",
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST /api/shares(%q, subpen='') = %d (%s), want 400", badName, rec.Code, rec.Body.String())
+		}
+	}
+	if len(baseBackend.addedShares) != 0 {
+		t.Fatalf("AddShare should not have been called for rejected subpen shares; got %+v", baseBackend.addedShares)
+	}
+
+	// 2. SP-MED-16 (create): Uppercase + trailing-dot FQDN strips zone cleanly (no doubled zone!).
+	recCreate := postJSON("/api/shares", map[string]any{
+		"zone":   zone,
+		"name":   "APP.ALPHA.PEN.EXAMPLE.TEST.",
+		"target": "8123",
+	})
+	if recCreate.Code != http.StatusCreated {
+		t.Fatalf("POST /api/shares(uppercase trailing dot) = %d (%s), want 201", recCreate.Code, recCreate.Body.String())
+	}
+	var createResp shareCreateResponse
+	if err := json.Unmarshal(recCreate.Body.Bytes(), &createResp); err != nil {
+		t.Fatal(err)
+	}
+	if createResp.Share.Name != "app" || createResp.Share.FQDN != "app."+zone {
+		t.Fatalf("created share = (%q, %q), want (app, app.%s)", createResp.Share.Name, createResp.Share.FQDN, zone)
+	}
+
+	// 3. SP-MED-16 (stop): Short console req.FQDN ("console" or "CONSOLE.") MUST hit self-lockout 403!
+	for _, shortConsole := range []string{"console", "CONSOLE."} {
+		recLockout := postJSON("/api/shares/stop", map[string]any{
+			"zone": zone,
+			"fqdn": shortConsole,
+		})
+		if recLockout.Code != http.StatusForbidden {
+			t.Fatalf("POST /api/shares/stop(short console fqdn=%q) = %d (%s), want 403", shortConsole, recLockout.Code, recLockout.Body.String())
+		}
+	}
+	if len(baseBackend.stoppedShares) != 0 {
+		t.Fatalf("StopShare must not be invoked for short console FQDN; got %+v", baseBackend.stoppedShares)
+	}
+
+	// 4. SP-MED-16 (stop): Short share req.FQDN ("app") expands to "app.<zone>", prunes
+	//    pendingApprovals, and generates full UnshareSiteCmd.
+	recStopShort := postJSON("/api/shares/stop", map[string]any{
+		"zone": zone,
+		"fqdn": "app",
+	})
+	if recStopShort.Code != http.StatusOK {
+		t.Fatalf("POST /api/shares/stop(short fqdn='app') = %d (%s), want 200", recStopShort.Code, recStopShort.Body.String())
+	}
+	var stopShortResp shareStopResponse
+	if err := json.Unmarshal(recStopShort.Body.Bytes(), &stopShortResp); err != nil {
+		t.Fatal(err)
+	}
+	wantFull := "app." + zone
+	if stopShortResp.FQDN != wantFull || stopShortResp.UnshareSiteCmd != "hogman sites remove "+wantFull {
+		t.Fatalf("stop short FQDN resp = %+v, want fqdn=%q cmd=%q", stopShortResp, wantFull, "hogman sites remove "+wantFull)
+	}
+	srv.mu.Lock()
+	_, stillPending := srv.pendingApprovals[pendingKey(zone, wantFull)]
+	srv.mu.Unlock()
+	if stillPending {
+		t.Fatal("pendingApprovals entry was NOT pruned when stopping via short req.FQDN")
+	}
+
+	// 5. SP-MED-16 (stop): Uppercase + trailing-dot req.Name normalizes cleanly without doubled zone!
+	recStopName := postJSON("/api/shares/stop", map[string]any{
+		"zone": zone,
+		"name": "PHOTOS.ALPHA.PEN.EXAMPLE.TEST.",
+	})
+	if recStopName.Code != http.StatusOK {
+		t.Fatalf("POST /api/shares/stop(uppercase trailing dot name) = %d (%s), want 200", recStopName.Code, recStopName.Body.String())
+	}
+	var stopNameResp shareStopResponse
+	if err := json.Unmarshal(recStopName.Body.Bytes(), &stopNameResp); err != nil {
+		t.Fatal(err)
+	}
+	if stopNameResp.FQDN != "photos."+zone {
+		t.Fatalf("stop uppercase name FQDN = %q, want %q", stopNameResp.FQDN, "photos."+zone)
 	}
 }

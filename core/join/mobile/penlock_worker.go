@@ -44,6 +44,7 @@ const (
 	mobilePenLockDeviceTTLSeconds   = int64(180 * 24 * 60 * 60)
 	mobilePenLockSiteTTLSeconds     = int64(180 * 24 * 60 * 60)
 	mobilePenLockDelegationTTLSecs  = int64(180 * 24 * 60 * 60)
+	mobilePenLockSubPenTTLSeconds   = int64(180 * 24 * 60 * 60)
 	mobileGenesisRetryInterval      = 500 * time.Millisecond
 	mobileGenesisMaxAttempts        = 60
 )

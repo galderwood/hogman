@@ -55,6 +55,7 @@ type shareListJSONItem struct {
 	Name    string `json:"name"`
 	Zone    string `json:"zone"`
 	FQDN    string `json:"fqdn"`
+	SubPen  string `json:"subpen,omitempty"`
 	URL     string `json:"url"`
 	Target  string `json:"target"`
 	Note    string `json:"note,omitempty"`
@@ -83,7 +84,7 @@ type shareRunner struct {
 	openSealedDaemon        func(stateDir string, logger *slog.Logger) (sealedShareDaemon, error)
 	waitSignal              func(ctx context.Context) error
 	localEnsureServerDevice func(ctx context.Context, configBase, zone, nodePubHex, deviceLabel string) (attempted bool, err error)
-	localSiteAttest         func(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string, private bool, requestedName string) (attempted bool, err error)
+	localSiteAttest         func(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel, subPen string, private bool, requestedName string) (attempted bool, err error)
 	localSiteUnshare        func(ctx context.Context, configBase, zone, fqdn string)
 }
 
@@ -128,11 +129,17 @@ func (r *shareRunner) resolveSealedLogger() *slog.Logger {
 
 var privateLabelRE = regexp.MustCompile(`^[a-z][a-z0-9]{11}$`)
 
-func validateAutoAttestShareFQDN(fqdn, zone string, private bool, requestedName string) error {
+func validateAutoAttestShareFQDN(fqdn, zone, subPen string, private bool, requestedName string) error {
 	normZone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(zone)), ".")
 	normFQDN := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), ".")
+	normSubPen := strings.ToLower(strings.TrimSpace(subPen))
 	if normZone == "" || normFQDN == "" {
 		return errors.New("site fqdn and zone are required")
+	}
+	if normSubPen != "" {
+		if err := penlock.ValidateSubPenSlug(normSubPen); err != nil {
+			return err
+		}
 	}
 	if err := penlock.ValidateSiteFQDNForOwner(normFQDN, normZone); err != nil {
 		return err
@@ -148,10 +155,23 @@ func validateAutoAttestShareFQDN(fqdn, zone string, private bool, requestedName 
 		}
 	}
 	if private {
-		if !privateLabelRE.MatchString(label) {
+		privLabel := label
+		if normSubPen != "" {
+			spSuffix := "." + normSubPen
+			if !strings.HasSuffix(label, spSuffix) || len(label) <= len(spSuffix) {
+				return fmt.Errorf("private sub-pen share fqdn %q must be under %s.%s", normFQDN, normSubPen, normZone)
+			}
+			privLabel = strings.TrimSuffix(label, spSuffix)
+		}
+		if !privateLabelRE.MatchString(privLabel) {
 			return fmt.Errorf("private share fqdn %q must use a single 12-character random label", normFQDN)
 		}
 		return nil
+	}
+	if normSubPen != "" {
+		if !strings.HasSuffix(label, "."+normSubPen) || strings.Count(label, ".") != 1 {
+			return fmt.Errorf("sub-pen share fqdn %q must be a single label under %s.%s", normFQDN, normSubPen, normZone)
+		}
 	}
 	wantName := strings.ToLower(strings.TrimSpace(requestedName))
 	if wantName == "" || !strings.EqualFold(normFQDN, wantName+suffix) {
@@ -160,8 +180,8 @@ func validateAutoAttestShareFQDN(fqdn, zone string, private bool, requestedName 
 	return nil
 }
 
-func buildLocalSiteAttestReq(zone, fqdn, nodePubHex, deviceLabel string, private bool, requestedName string) (agent.PenLockSiteAttestReq, error) {
-	if err := validateAutoAttestShareFQDN(fqdn, zone, private, requestedName); err != nil {
+func buildLocalSiteAttestReq(zone, fqdn, nodePubHex, deviceLabel, subPen string, private bool, requestedName string) (agent.PenLockSiteAttestReq, error) {
+	if err := validateAutoAttestShareFQDN(fqdn, zone, subPen, private, requestedName); err != nil {
 		return agent.PenLockSiteAttestReq{}, err
 	}
 	ownerOverride := false
@@ -169,6 +189,7 @@ func buildLocalSiteAttestReq(zone, fqdn, nodePubHex, deviceLabel string, private
 		FQDN:               strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), "."),
 		NodePubKeyHex:      strings.TrimSpace(nodePubHex),
 		OwnerOverride:      &ownerOverride,
+		ExpectedSubPen:     strings.ToLower(strings.TrimSpace(subPen)),
 		DeviceLabel:        strings.TrimSpace(deviceLabel),
 		EnsureServerDevice: true,
 		RefuseRebind:       !private,
@@ -207,15 +228,15 @@ func localEnsureServerDeviceWithRPC(ctx context.Context, configBase, zone, nodeP
 	return true, nil
 }
 
-func defaultLocalSiteAttest(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string, private bool, requestedName string) (bool, error) {
-	return localSiteAttestWithRPC(ctx, configBase, zone, fqdn, nodePubHex, deviceLabel, private, requestedName, agent.CallPenLockRPC)
+func defaultLocalSiteAttest(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel, subPen string, private bool, requestedName string) (bool, error) {
+	return localSiteAttestWithRPC(ctx, configBase, zone, fqdn, nodePubHex, deviceLabel, subPen, private, requestedName, agent.CallPenLockRPC)
 }
 
-func localSiteAttestWithRPC(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel string, private bool, requestedName string, rpcFn penLockRPCCaller) (bool, error) {
+func localSiteAttestWithRPC(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel, subPen string, private bool, requestedName string, rpcFn penLockRPCCaller) (bool, error) {
 	if strings.TrimSpace(configBase) == "" || strings.TrimSpace(zone) == "" || strings.TrimSpace(fqdn) == "" || strings.TrimSpace(nodePubHex) == "" {
 		return false, nil
 	}
-	req, err := buildLocalSiteAttestReq(zone, fqdn, nodePubHex, deviceLabel, private, requestedName)
+	req, err := buildLocalSiteAttestReq(zone, fqdn, nodePubHex, deviceLabel, subPen, private, requestedName)
 	if err != nil {
 		return false, err
 	}
@@ -371,17 +392,36 @@ func resolveServerPenSummary(pens []hostd.PenSummary, rawPen string) (*hostd.Pen
 }
 
 func validateShareStartSpec(name, what string, o options) (hostd.ShareSpec, error) {
+	var subPen string
+	if strings.TrimSpace(o.subPen) != "" {
+		if err := RejectSeedBearingArgv(o.subPen); err != nil {
+			return hostd.ShareSpec{}, err
+		}
+		if mayContainSecretArg(o.subPen) {
+			return hostd.ShareSpec{}, usageErrorf("invalid --subpen")
+		}
+		subPen = strings.ToLower(strings.TrimSpace(o.subPen))
+		if err := penlock.ValidateSubPenSlug(subPen); err != nil {
+			return hostd.ShareSpec{}, usageErrorf("invalid --subpen %q: %v", subPen, err)
+		}
+	}
 	cleanName := strings.ToLower(strings.TrimSpace(name))
 	if o.privateName {
 		if cleanName != "" {
 			return hostd.ShareSpec{}, usageErrorf("cannot pass both a share name (%q) and --private-name", cleanName)
 		}
 	} else {
+		if subPen != "" {
+			cleanName = strings.TrimSuffix(cleanName, "."+subPen)
+		}
 		if !share.NameRE.MatchString(cleanName) || cleanName == "list" || cleanName == "stop" {
 			return hostd.ShareSpec{}, errorf("%q can't be a name: use lowercase letters, digits and dashes, like blog or my-notes", cleanName)
 		}
 		if share.IsReservedName(cleanName) {
 			return hostd.ShareSpec{}, errorf("%q is reserved by the network and can't be used as a share name", cleanName)
+		}
+		if subPen != "" {
+			cleanName = cleanName + "." + subPen
 		}
 	}
 	target, folder, err := share.ParseTarget(what)
@@ -427,6 +467,7 @@ func validateShareStartSpec(name, what string, o options) (hostd.ShareSpec, erro
 	}
 	return hostd.ShareSpec{
 		Name:               cleanName,
+		SubPen:             subPen,
 		Target:             target,
 		Folder:             folder,
 		Private:            o.privateName,
@@ -610,11 +651,11 @@ func (r *shareRunner) start(ctx context.Context, name, what string, o options) e
 		if pending.FQDN != "" && !strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(pending.FQDN), "."), strings.TrimSuffix(strings.TrimSpace(res.Share.FQDN), ".")) {
 			return errorf("refusing automatic Pen Lock approval: pending site FQDN %q does not match share FQDN %q", pending.FQDN, res.Share.FQDN)
 		}
-		if verr := validateAutoAttestShareFQDN(res.Share.FQDN, targetPen.Zone, spec.Private, spec.Name); verr != nil {
+		if verr := validateAutoAttestShareFQDN(res.Share.FQDN, targetPen.Zone, spec.SubPen, spec.Private, spec.Name); verr != nil {
 			return errorf("refusing automatic Pen Lock approval for unexpected share FQDN %q: %v", res.Share.FQDN, verr)
 		}
 		if r.localSiteAttest != nil {
-			attempted, aerr := r.localSiteAttest(ctx, r.configBase(), targetPen.Zone, res.Share.FQDN, pending.NodePubKeyHex, res.Share.Name, spec.Private, spec.Name)
+			attempted, aerr := r.localSiteAttest(ctx, r.configBase(), targetPen.Zone, res.Share.FQDN, pending.NodePubKeyHex, res.Share.Name, spec.SubPen, spec.Private, spec.Name)
 			if attempted && aerr == nil {
 				pending = nil
 			} else if attempted && aerr != nil && r.isVerbose() {
@@ -816,6 +857,7 @@ func collectShareListItems(st hostd.DaemonStatus, penFilter string) ([]shareList
 				Name:    name,
 				Zone:    p.Zone,
 				FQDN:    sh.FQDN,
+				SubPen:  sh.SubPen,
 				URL:     "https://" + sh.FQDN,
 				Target:  sh.Target,
 				Note:    sh.Note,
@@ -908,7 +950,7 @@ func (r *shareRunner) list(ctx context.Context, rawPen string, asJSON bool) erro
 	return nil
 }
 
-func resolveStopTarget(pens []hostd.PenSummary, name, rawPen string) (zone, targetFQDN string, err error) {
+func resolveStopTarget(pens []hostd.PenSummary, name, rawPen, rawSubPen string) (zone, targetFQDN string, err error) {
 	cleanArg := strings.ToLower(strings.TrimSpace(name))
 	cleanArg = strings.TrimPrefix(cleanArg, "https://")
 	cleanArg = strings.TrimPrefix(cleanArg, "http://")
@@ -917,7 +959,20 @@ func resolveStopTarget(pens []hostd.PenSummary, name, rawPen string) (zone, targ
 	}
 	cleanArg = strings.TrimSuffix(cleanArg, ".")
 	if cleanArg == "" {
-		return "", "", usageErrorf("usage: %s share stop <name> [--pen ZONE] [--force]", cliBinaryName())
+		return "", "", usageErrorf("usage: %s share stop <name> [--pen ZONE] [--subpen SLUG] [--force]", cliBinaryName())
+	}
+	var subPen string
+	if strings.TrimSpace(rawSubPen) != "" {
+		if err := RejectSeedBearingArgv(rawSubPen); err != nil {
+			return "", "", err
+		}
+		if mayContainSecretArg(rawSubPen) {
+			return "", "", usageErrorf("invalid --subpen")
+		}
+		subPen = strings.ToLower(strings.TrimSpace(rawSubPen))
+		if err := penlock.ValidateSubPenSlug(subPen); err != nil {
+			return "", "", usageErrorf("invalid --subpen %q: %v", subPen, err)
+		}
 	}
 	q, err := resolveServerPenQuery(rawPen)
 	if err != nil {
@@ -926,14 +981,36 @@ func resolveStopTarget(pens []hostd.PenSummary, name, rawPen string) (zone, targ
 	if len(pens) == 0 {
 		return "", "", errorf("this computer isn't set up as a Hogman server yet")
 	}
+	qualifyForZone := func(arg, z string) (string, error) {
+		normZ := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(z), "."))
+		fqdn := arg
+		if subPen != "" {
+			if strings.HasSuffix(fqdn, "."+normZ) {
+				rel := strings.TrimSuffix(fqdn, "."+normZ)
+				if !strings.HasSuffix(rel, "."+subPen) || strings.Count(rel, ".") != 1 {
+					return "", usageErrorf("share %q does not belong to sub-pen %q", arg, subPen)
+				}
+			} else if strings.Contains(fqdn, ".") {
+				if !strings.HasSuffix(fqdn, "."+subPen) || strings.Count(fqdn, ".") != 1 {
+					return "", usageErrorf("share %q does not belong to sub-pen %q", arg, subPen)
+				}
+			} else {
+				fqdn = fqdn + "." + subPen
+			}
+		}
+		if fqdn != normZ && !strings.HasSuffix(fqdn, "."+normZ) {
+			fqdn = fqdn + "." + normZ
+		}
+		return fqdn, nil
+	}
 	if q != "" || len(pens) == 1 {
 		p, err := resolveServerPenSummary(pens, q)
 		if err != nil {
 			return "", "", err
 		}
-		fqdn := cleanArg
-		if !strings.Contains(fqdn, ".") {
-			fqdn = fqdn + "." + p.Zone
+		fqdn, err := qualifyForZone(cleanArg, p.Zone)
+		if err != nil {
+			return "", "", err
 		}
 		return p.Zone, fqdn, nil
 	}
@@ -944,21 +1021,33 @@ func resolveStopTarget(pens []hostd.PenSummary, name, rawPen string) (zone, targ
 		fqdn string
 	}
 	var hits []hit
+	var firstSubPenErr error
 	for _, p := range pens {
-		candFQDN := cleanArg
-		if !strings.Contains(candFQDN, ".") {
-			candFQDN = candFQDN + "." + p.Zone
+		candFQDN, qerr := qualifyForZone(cleanArg, p.Zone)
+		if qerr != nil {
+			normZ := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(p.Zone), "."))
+			if strings.HasSuffix(cleanArg, "."+normZ) {
+				return "", "", qerr
+			}
+			if firstSubPenErr == nil {
+				firstSubPenErr = qerr
+			}
+			continue
 		}
 		if p.ConsoleEnabled && p.ConsoleFQDN != "" && strings.EqualFold(p.ConsoleFQDN, candFQDN) {
 			hits = append(hits, hit{zone: p.Zone, fqdn: p.ConsoleFQDN})
 			continue
 		}
 		for _, sh := range p.Shares {
-			if strings.EqualFold(sh.FQDN, candFQDN) || strings.EqualFold(shareNameFromSpec(sh, p.Zone), cleanArg) {
+			if strings.EqualFold(sh.FQDN, candFQDN) ||
+				(subPen == "" && strings.EqualFold(shareNameFromSpec(sh, p.Zone), cleanArg)) {
 				hits = append(hits, hit{zone: p.Zone, fqdn: sh.FQDN})
 				break
 			}
 		}
+	}
+	if len(hits) == 0 && firstSubPenErr != nil {
+		return "", "", firstSubPenErr
 	}
 	if len(hits) == 1 {
 		return hits[0].zone, hits[0].fqdn, nil
@@ -1016,7 +1105,7 @@ func (r *shareRunner) stop(ctx context.Context, name string, o options) error {
 	if err != nil {
 		return errorf("could not read server state: %v", err)
 	}
-	zone, targetFQDN, err := resolveStopTarget(st.Pens, name, o.pen)
+	zone, targetFQDN, err := resolveStopTarget(st.Pens, name, o.pen, o.subPen)
 	if err != nil {
 		return err
 	}
@@ -1114,6 +1203,7 @@ func newShareCmd(h cliHandlers, o *options) *cobra.Command {
 	shareC.Flags().BoolVar(&o.privateName, "private-name", false, "use a random hostname so the friendly name stays inside the pen (pair with --note \"Label\" for the portal directory). Does not hide the pen name, site count, or issuance/renewal timing in certificate logs, and does not change certificate caps.")
 	shareC.Flags().StringVar(&o.note, "note", "", "short one-line description shown on the pen's home page (--note \"\" clears it)")
 	shareC.Flags().StringVar(&o.pen, "pen", "", "which connected server pen (short name or full zone; or set HOGMAN_PEN)")
+	shareC.Flags().StringVar(&o.subPen, "subpen", "", "share inside a specific sub-pen slug (e.g. --subpen eng)")
 	shareC.Flags().StringVar(&o.stateDir, "state-dir", "", "run in sealed foreground mode using this enrolled server state directory (for containers/systemd)")
 	shareC.Flags().StringVar(&o.upstreamHost, "upstream-host", "", "optional Host header to send to a unix:// upstream (default: <name>.<zone>)")
 	shareC.Flags().StringVar(&o.upstreamCertSHA256, "upstream-cert-sha256", "", "pin the upstream HTTPS leaf certificate's SPKI SHA-256 fingerprint (64 hex chars; survives cert renewal on the same key)")
@@ -1146,6 +1236,7 @@ func newShareCmd(h cliHandlers, o *options) *cobra.Command {
 		},
 	}
 	shareStopC.Flags().StringVar(&o.pen, "pen", "", "which pen, if the same name is shared on more than one pen")
+	shareStopC.Flags().StringVar(&o.subPen, "subpen", "", "sub-pen slug if stopping a sub-pen share by short name")
 	shareStopC.Flags().BoolVar(&o.force, "force", false, "remove the share locally from pen.json if the host daemon is stopped")
 
 	shareC.AddCommand(shareListC, shareStopC)

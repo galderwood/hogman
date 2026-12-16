@@ -216,6 +216,7 @@ func normalizeRouterConfig(cfg RouterConfig) RouterConfig {
 type shareRoute struct {
 	handler     http.Handler
 	sem         chan struct{}
+	authManaged bool
 	cleanupOnce sync.Once
 	cleanup     func()
 }
@@ -248,6 +249,7 @@ type Router struct {
 
 	mu                 sync.RWMutex
 	closed             bool
+	zone               string
 	consoleFQDN        string
 	consoleHandler     http.Handler
 	consoleAuthManaged bool
@@ -292,10 +294,26 @@ func (rt *Router) SweepRevokedSessions(verifier share.PenLockVerifier, nowUnix i
 	return rt.SweepRevokedSessionsWithSelf(verifier, [penlock.PubKeySize]byte{}, nowUnix)
 }
 
+// SetZone records the normalized pen zone served by this Router so route-aware
+// session sweeps can inspect 2-label sub-pen FQDNs even if a session did not
+// explicitly record a SubPen label.
+func (rt *Router) SetZone(zone string) {
+	if rt == nil {
+		return
+	}
+	rt.mu.Lock()
+	rt.zone = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zone), "."))
+	rt.mu.Unlock()
+}
+
 // SweepRevokedSessionsWithSelf behaves like SweepRevokedSessions and, when
 // selfNodePub is non-zero and verifier supports device attestation checks,
 // also terminates active console sessions if this server's own KindServer
 // attestation is revoked or no longer valid.
+//
+// Sweeps are route- and sub-pen-aware: removing a member from a sub-pen
+// immediately terminates their active sessions on that sub-pen's routes without
+// disturbing their parent-pen sessions.
 func (rt *Router) SweepRevokedSessionsWithSelf(verifier share.PenLockVerifier, selfNodePub [penlock.PubKeySize]byte, nowUnix int64) int {
 	if rt == nil || rt.sessions == nil || verifier == nil || !verifier.IsLocked() {
 		return 0
@@ -303,24 +321,98 @@ func (rt *Router) SweepRevokedSessionsWithSelf(verifier share.PenLockVerifier, s
 	if checkLockPinViolation(verifier) != nil {
 		return rt.sessions.CloseAll()
 	}
-	closed := rt.sessions.SweepRevoked(func(nodePub [penlock.PubKeySize]byte) bool {
-		_, err := verifier.VerifyShareCaller(nodePub, nowUnix)
-		return err == nil
+	rt.mu.RLock()
+	zone := rt.zone
+	consoleFQDN := rt.consoleFQDN
+	rt.mu.RUnlock()
+
+	closed := rt.sessions.Sweep(func(route, subPen string, nodePub [penlock.PubKeySize]byte, _ string) bool {
+		if nodePub == ([penlock.PubKeySize]byte{}) {
+			return true
+		}
+		vd, err := verifier.VerifyShareCaller(nodePub, nowUnix)
+		if err != nil {
+			return false
+		}
+		effSubPen := subPen
+		if effSubPen == "" && zone != "" && route != "" && route != consoleFQDN {
+			if label2 := share.ExtractRouteSubPenLabel(route, zone); label2 != "" && verifier.KnownSubPenForLabel(label2) {
+				effSubPen = label2
+			}
+		}
+		if effSubPen != "" {
+			if err := verifier.VerifySubPenAccess(effSubPen, vd.Attestation.MemberID, nowUnix); err != nil {
+				return false
+			}
+		}
+		return true
 	})
-	if selfNodePub != ([penlock.PubKeySize]byte{}) {
-		rt.mu.RLock()
-		consoleFQDN := rt.consoleFQDN
-		rt.mu.RUnlock()
-		if consoleFQDN != "" {
-			if dv, ok := verifier.(deviceAttestationVerifier); ok {
-				selfDev, err := dv.VerifyDevice(selfNodePub, nowUnix)
-				if err != nil || selfDev.Attestation.Kind != penlock.KindServer {
-					closed += rt.sessions.CloseRoute(consoleFQDN)
-				}
+	if selfNodePub != ([penlock.PubKeySize]byte{}) && consoleFQDN != "" {
+		if dv, ok := verifier.(deviceAttestationVerifier); ok {
+			selfDev, err := dv.VerifyDevice(selfNodePub, nowUnix)
+			if err != nil || selfDev.Attestation.Kind != penlock.KindServer {
+				closed += rt.sessions.CloseRoute(consoleFQDN)
 			}
 		}
 	}
 	return closed
+}
+
+// SweepUnlockedSubPenSessions re-checks every active unlocked sub-pen session
+// against isAllowed(subPen, handle) and immediately terminates sessions whose
+// member was removed from the sub-pen or whose membership cache went stale,
+// without disturbing parent-pen sessions (subPen == "" and not matching a known
+// sub-pen label2).
+func (rt *Router) SweepUnlockedSubPenSessions(isAllowed func(subPen, handle string) bool, knownSubPen func(label string) bool) int {
+	if rt == nil || rt.sessions == nil || isAllowed == nil {
+		return 0
+	}
+	rt.mu.RLock()
+	zone := rt.zone
+	consoleFQDN := rt.consoleFQDN
+	rt.mu.RUnlock()
+
+	return rt.sessions.Sweep(func(route string, subPen string, _ [penlock.PubKeySize]byte, memberID string) bool {
+		effSubPen := subPen
+		if effSubPen == "" && knownSubPen != nil && zone != "" && route != "" && route != consoleFQDN {
+			if label2 := share.ExtractRouteSubPenLabel(route, zone); label2 != "" && knownSubPen(label2) {
+				effSubPen = label2
+			}
+		}
+		if effSubPen == "" {
+			return true
+		}
+		if memberID == "" {
+			return false
+		}
+		return isAllowed(effSubPen, memberID)
+	})
+}
+
+// NewShareConcurrencyMiddleware returns a dedicated per-share concurrency gate
+// middleware sized to RouterConfig.MaxConcurrentPerShare for passing into
+// share.HandlerOptions.PostAuthWrap alongside SetAuthenticatedShareRoute so
+// unauthorized callers waiting on slow Pen Lock / sub-pen checks cannot starve
+// legitimate members with 503 service busy.
+func (rt *Router) NewShareConcurrencyMiddleware() func(http.Handler) http.Handler {
+	if rt == nil {
+		return nil
+	}
+	sem := make(chan struct{}, rt.cfg.MaxConcurrentPerShare)
+	timeout := rt.cfg.ShareAcquireTimeout
+	return func(next http.Handler) http.Handler {
+		if next == nil {
+			return nil
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !acquireSem(r.Context(), sem, timeout) {
+				writeRouterError(w, http.StatusServiceUnavailable, "1", "service busy\n")
+				return
+			}
+			defer func() { <-sem }()
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 // ConsoleSemaphore returns the Router's reserved console concurrency channel
@@ -392,10 +484,21 @@ func (rt *Router) ClearConsoleRoute() {
 }
 
 // SetShareRoute registers or replaces a share route under fqdn with a fresh
-// per-share concurrency semaphore. It rejects collisions with the active console
-// FQDN and terminates any active sessions plus invokes cleanup on a replaced
-// route outside the router lock.
+// per-share concurrency semaphore acquired before h. It rejects collisions with
+// the active console FQDN and terminates any active sessions plus invokes
+// cleanup on a replaced route outside the router lock.
 func (rt *Router) SetShareRoute(fqdn string, h http.Handler, cleanup func()) error {
+	return rt.setShareRoute(fqdn, h, cleanup, false)
+}
+
+// SetAuthenticatedShareRoute registers or replaces a share route whose handler
+// enforces its per-share concurrency semaphore via NewShareConcurrencyMiddleware
+// strictly AFTER Pen Lock / sub-pen authentication succeeds.
+func (rt *Router) SetAuthenticatedShareRoute(fqdn string, h http.Handler, cleanup func()) error {
+	return rt.setShareRoute(fqdn, h, cleanup, true)
+}
+
+func (rt *Router) setShareRoute(fqdn string, h http.Handler, cleanup func(), authManaged bool) error {
 	if h == nil {
 		return ErrNilHandler
 	}
@@ -415,10 +518,15 @@ func (rt *Router) SetShareRoute(fqdn string, h http.Handler, cleanup func()) err
 		return fmt.Errorf("%w: %q is reserved for the remote console", ErrRouteCollision, norm)
 	}
 	prev = rt.shares[norm]
+	var sem chan struct{}
+	if !authManaged {
+		sem = make(chan struct{}, rt.cfg.MaxConcurrentPerShare)
+	}
 	rt.shares[norm] = &shareRoute{
-		handler: h,
-		sem:     make(chan struct{}, rt.cfg.MaxConcurrentPerShare),
-		cleanup: cleanup,
+		handler:     h,
+		sem:         sem,
+		authManaged: authManaged,
+		cleanup:     cleanup,
 	}
 	rt.mu.Unlock()
 
@@ -588,11 +696,13 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if sr != nil {
-		if !acquireSem(r.Context(), sr.sem, rt.cfg.ShareAcquireTimeout) {
-			writeRouterError(w, http.StatusServiceUnavailable, "1", "service busy\n")
-			return
+		if !sr.authManaged {
+			if !acquireSem(r.Context(), sr.sem, rt.cfg.ShareAcquireTimeout) {
+				writeRouterError(w, http.StatusServiceUnavailable, "1", "service busy\n")
+				return
+			}
+			defer func() { <-sr.sem }()
 		}
-		defer func() { <-sr.sem }()
 
 		sctx, cancel := context.WithCancel(r.Context())
 		defer cancel()

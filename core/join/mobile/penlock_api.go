@@ -184,20 +184,29 @@ type PenLockReviveSite struct {
 	ExpiredAtUnix int64  `json:"expired_at_unix"`
 }
 
+type PenLockReviveSubPen struct {
+	Slug          string `json:"slug"`
+	PolicySeq     uint64 `json:"policy_seq"`
+	MemberCount   int    `json:"member_count"`
+	ExpiredAtUnix int64  `json:"expired_at_unix"`
+}
+
 type PenLockRevivePlan struct {
 	PenZone string                `json:"pen_zone"`
 	Members []PenLockReviveMember `json:"members,omitempty"`
 	Devices []PenLockReviveDevice `json:"devices,omitempty"`
 	Sites   []PenLockReviveSite   `json:"sites,omitempty"`
+	SubPens []PenLockReviveSubPen `json:"subpens,omitempty"`
 }
 
 type PenLockReviveResponse struct {
-	PenZone          string `json:"pen_zone"`
-	ResignedMembers  int    `json:"resigned_members"`
-	ResignedDevices  int    `json:"resigned_devices"`
-	ResignedSites    int    `json:"resigned_sites"`
-	NewExpiresAtUnix int64  `json:"new_expires_at_unix"`
-	TKAHead          string `json:"tka_head"`
+	PenZone                string `json:"pen_zone"`
+	ResignedMembers        int    `json:"resigned_members"`
+	ResignedDevices        int    `json:"resigned_devices"`
+	ResignedSites          int    `json:"resigned_sites"`
+	ResignedSubPenPolicies int    `json:"resigned_subpen_policies,omitempty"`
+	NewExpiresAtUnix       int64  `json:"new_expires_at_unix"`
+	TKAHead                string `json:"tka_head"`
 }
 
 type PenLockRevEntrySummary struct {
@@ -223,6 +232,7 @@ type PenLockRemoveKeyPlan struct {
 	AffectedMemberDelegations  []string                 `json:"affected_member_delegations,omitempty"`
 	AffectedDeviceAttestations []string                 `json:"affected_device_attestations,omitempty"`
 	AffectedSiteAttestations   []string                 `json:"affected_site_attestations,omitempty"`
+	AffectedSubPenPolicies     []string                 `json:"affected_subpen_policies,omitempty"`
 }
 
 type PenLockRemoveKeyRequest struct {
@@ -234,19 +244,21 @@ type PenLockRemoveKeyRequest struct {
 }
 
 type PenLockRemoveKeyResponse struct {
-	PenZone             string `json:"pen_zone"`
-	KeyID               string `json:"key_id"`
-	Reason              string `json:"reason"`
-	TKAHead             string `json:"tka_head"`
-	CarriedForwardCount int    `json:"carried_forward_count"`
-	ResignedDelegations int    `json:"resigned_delegations"`
-	ResignedDevices     int    `json:"resigned_devices"`
-	ResignedSites       int    `json:"resigned_sites"`
-	RevokedDelegations  int    `json:"revoked_delegations"`
-	RevokedDevices      int    `json:"revoked_devices"`
-	RevokedSites        int    `json:"revoked_sites"`
-	DirectPushAttempted int    `json:"direct_push_attempted"`
-	DirectPushSucceeded int    `json:"direct_push_succeeded"`
+	PenZone                string   `json:"pen_zone"`
+	KeyID                  string   `json:"key_id"`
+	Reason                 string   `json:"reason"`
+	TKAHead                string   `json:"tka_head"`
+	CarriedForwardCount    int      `json:"carried_forward_count"`
+	ResignedDelegations    int      `json:"resigned_delegations"`
+	ResignedDevices        int      `json:"resigned_devices"`
+	ResignedSites          int      `json:"resigned_sites"`
+	ResignedSubPenPolicies int      `json:"resigned_subpen_policies,omitempty"`
+	AffectedSubPenPolicies []string `json:"affected_subpen_policies,omitempty"`
+	RevokedDelegations     int      `json:"revoked_delegations"`
+	RevokedDevices         int      `json:"revoked_devices"`
+	RevokedSites           int      `json:"revoked_sites"`
+	DirectPushAttempted    int      `json:"direct_push_attempted"`
+	DirectPushSucceeded    int      `json:"direct_push_succeeded"`
 }
 
 type mobileAdminDeviceRecord struct {
@@ -979,6 +991,27 @@ func resolveMobileSelfMemberIdentity(
 	return vd.Attestation.MemberID, vd.Attestation.Handle
 }
 
+func resolveMobileSelfOwnerMemberUID(
+	pin *penlockrt.PinState,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	st *ipnstate.Status,
+	nowUnix int64,
+) string {
+	if st == nil || st.Self == nil || st.Self.PublicKey.IsZero() || pin == nil {
+		return ""
+	}
+	selfRaw := penlock.NodePublicBytes(st.Self.PublicKey)
+	vd, verr := pin.ResolveVerifiedDevice(snap, rev, selfRaw, nowUnix)
+	if verr != nil || vd.IsDelegated || vd.Attestation.Kind != penlock.KindPersonal || vd.EffectiveRole != penlock.RoleOwner {
+		return ""
+	}
+	if penlock.ValidateUUIDv7(vd.Attestation.MemberID) != nil {
+		return ""
+	}
+	return vd.Attestation.MemberID
+}
+
 // ------------------------------------------------ lookup_approval / approve --
 
 func (c *Controller) findMobileApprovalCandidate(
@@ -1643,6 +1676,55 @@ func (c *Controller) penLockOpApproveSite(zone, reqJSON string) (*PenLockApprove
 		return nil, errors.New("cannot attest site for permanently revoked member")
 	}
 
+	// Sub-Pen SiteAttestation enforcement (SP-CRIT-03):
+	// Any 2-label <app>.<subSlug>.<zone> matching a known or deleted sub-pen MUST
+	// be signed directly by the Owner, requires a valid non-deleted SubPenPolicy,
+	// defaults OwnerOverride=false, forces OwnerOverride=false when memberID is in
+	// spRes.Policy.MemberIDs, and permits OwnerOverride=true ONLY when !inSubPen
+	// AND memberID matches this device's locally verified Owner self UID.
+	if relLabels, lerr := penlock.SiteRelativeLabels(fqdn, zone); lerr == nil && len(relLabels) == 2 {
+		subSlug := relLabels[1]
+		subView := penlockrt.BuildSubPenPolicyViewFromPinState(pin)
+		var (
+			spCands  [][]byte
+			spMinObs uint64
+		)
+		if subView != nil {
+			spCands = subView.PoliciesBySlug[subSlug]
+			spMinObs = subView.MinObservedSeq[subSlug]
+		}
+		hasKnownSubPen := len(spCands) > 0 || spMinObs > 0 || rev.HasSubPenRevocation(subSlug)
+		if hasKnownSubPen {
+			if !isOwner {
+				return nil, newCodedError("forbidden", "sub-pen shares require Owner approval on a locked pen")
+			}
+			if rev.IsSubPenDeleted(subSlug) {
+				return nil, newCodedError("subpen_deleted", fmt.Sprintf("cannot attest site in permanently deleted sub-pen %q", subSlug))
+			}
+			spRes, spErr := verify.ResolveSubPenPolicy(
+				snap, rev, subSlug,
+				spCands, spMinObs,
+				nowUnix, pin.OwnerWatermarkUnix,
+			)
+			if spErr != nil {
+				return nil, newCodedError("subpen_policy_invalid", fmt.Sprintf("sub-pen %q policy invalid: %v", subSlug, spErr))
+			}
+			ownerOverride = false
+			inSubPen := spRes.Policy.HasMember(memberID)
+			if !inSubPen {
+				selfOwnerUID := resolveMobileSelfOwnerMemberUID(pin, snap, rev, st, nowUnix)
+				if selfOwnerUID != "" && memberID == selfOwnerUID {
+					if req.OwnerOverride != nil && !*req.OwnerOverride {
+						return nil, newCodedError("forbidden", fmt.Sprintf("member is not in sub-pen %q", subSlug))
+					}
+					ownerOverride = true
+				} else {
+					return nil, newCodedError("forbidden", fmt.Sprintf("member is not in sub-pen %q", subSlug))
+				}
+			}
+		}
+	}
+
 	nextSeq, err := nextMobileSiteSeqForFQDN(pin, rev, fqdn)
 	if err != nil {
 		return nil, err
@@ -1715,6 +1797,83 @@ func verifyMobileRevivableOwnerSigner(snap verify.AuthoritySnapshot, signerKeyID
 		return nil, false
 	}
 	return pub, true
+}
+
+func collectMobileRevivableSubPenPolicies(pin *penlockrt.PinState, snap verify.AuthoritySnapshot, rev verify.RevocationState) []penlock.SubPenPolicy {
+	if pin == nil {
+		return nil
+	}
+	slugSet := make(map[string]struct{}, len(pin.SubPenPolicies)+len(pin.SubPenPolicyConflicts))
+	for slug := range pin.SubPenPolicies {
+		slugSet[slug] = struct{}{}
+	}
+	for slug := range pin.SubPenPolicyConflicts {
+		slugSet[slug] = struct{}{}
+	}
+	slugs := make([]string, 0, len(slugSet))
+	for slug := range slugSet {
+		slugs = append(slugs, slug)
+	}
+	slices.Sort(slugs)
+
+	var out []penlock.SubPenPolicy
+	for _, slug := range slugs {
+		if penlock.ValidateSubPenSlug(slug) != nil || rev.IsSubPenDeleted(slug) {
+			continue
+		}
+		cands := penlockrt.CollectSubPenPolicyCandidates(pin, slug)
+		var valid []penlock.SubPenPolicy
+		for _, raw := range cands {
+			p, err := penlock.DecodeSubPenPolicy(raw)
+			if err != nil || p.Slug != slug || p.PenZone != snap.PenZone || !bytes.Equal(p.TKAStateID, snap.TKAStateID[:]) {
+				continue
+			}
+			var head32 [penlock.HashSize]byte
+			copy(head32[:], p.TKAHead)
+			if !snap.IsOnCanonicalChain(head32) {
+				continue
+			}
+			pub, ok := verifyMobileRevivableOwnerSigner(snap, p.SignerKeyID)
+			if !ok || p.VerifySignature(pub) != nil {
+				continue
+			}
+			if rev.IsSubPenPolicyRevoked(slug, p.PolicySeq, p.ContentHash()) {
+				continue
+			}
+			valid = append(valid, p)
+		}
+		if len(valid) == 0 {
+			continue
+		}
+		best := valid[0]
+		for _, p := range valid[1:] {
+			if p.PolicySeq > best.PolicySeq {
+				best = p
+			}
+		}
+		if best.PolicySeq < pin.MinObservedSubPenSeq[slug] {
+			continue
+		}
+		bestHash := best.ContentHash()
+		conflict := false
+		for _, p := range valid {
+			if p.PolicySeq != best.PolicySeq {
+				continue
+			}
+			if p.ContentHash() != bestHash {
+				conflict = true
+				break
+			}
+			if p.ExpiresAt > best.ExpiresAt || (p.ExpiresAt == best.ExpiresAt && p.IssuedAt > best.IssuedAt) {
+				best = p
+			}
+		}
+		if conflict {
+			continue
+		}
+		out = append(out, best)
+	}
+	return out
 }
 
 func buildMobileRevivePlan(zone string, pin *penlockrt.PinState, snap verify.AuthoritySnapshot, rev verify.RevocationState) PenLockRevivePlan {
@@ -1825,9 +1984,18 @@ func buildMobileRevivePlan(zone string, pin *penlockrt.PinState, snap verify.Aut
 			ExpiredAtUnix: sa.ExpiresAt,
 		})
 	}
+	for _, sp := range collectMobileRevivableSubPenPolicies(pin, snap, rev) {
+		plan.SubPens = append(plan.SubPens, PenLockReviveSubPen{
+			Slug:          sp.Slug,
+			PolicySeq:     sp.PolicySeq,
+			MemberCount:   len(sp.MemberIDs),
+			ExpiredAtUnix: sp.ExpiresAt,
+		})
+	}
 	slices.SortFunc(plan.Members, func(a, b PenLockReviveMember) int { return strings.Compare(a.MemberID, b.MemberID) })
 	slices.SortFunc(plan.Devices, func(a, b PenLockReviveDevice) int { return strings.Compare(a.NodeKey, b.NodeKey) })
 	slices.SortFunc(plan.Sites, func(a, b PenLockReviveSite) int { return strings.Compare(a.FQDN, b.FQDN) })
+	slices.SortFunc(plan.SubPens, func(a, b PenLockReviveSubPen) int { return strings.Compare(a.Slug, b.Slug) })
 	return plan
 }
 
@@ -2031,9 +2199,28 @@ func (c *Controller) penLockOpRevive(zone, reqJSON string) (*PenLockReviveRespon
 		up.SiteAttestations = append(up.SiteAttestations, base64.StdEncoding.EncodeToString(sraw))
 	}
 
-	if len(up.MemberDelegations)+len(up.DeviceAttestations)+len(up.SiteAttestations) > 0 {
+	var revivedSubPenRaws [][]byte
+	for _, prior := range collectMobileRevivableSubPenPolicies(pin, snap, rev) {
+		refreshed, berr := verify.BuildAutoResignedSubPenPolicy(prior, snap.Head, localKeyID, nowUnix, mobilePenLockSubPenTTLSeconds)
+		if berr != nil {
+			return nil, fmt.Errorf("build revived SubPenPolicy for %s: %w", prior.Slug, berr)
+		}
+		sraw, serr := penlock.SignSubPenPolicy(edPriv, refreshed)
+		if serr != nil {
+			return nil, fmt.Errorf("revive SubPenPolicy for %s: %w", prior.Slug, serr)
+		}
+		up.SubPenPolicies = append(up.SubPenPolicies, base64.StdEncoding.EncodeToString(sraw))
+		revivedSubPenRaws = append(revivedSubPenRaws, sraw)
+	}
+
+	if len(up.MemberDelegations)+len(up.DeviceAttestations)+len(up.SiteAttestations)+len(up.SubPenPolicies) > 0 {
 		if err := penlockrt.PushStateToControl(ctx, hc, zone, up); err != nil {
 			return nil, fmt.Errorf("upload revived roster: %w", err)
+		}
+		for _, sraw := range revivedSubPenRaws {
+			if merr := at.penLockMgr.MergeLocalSubPenPolicy(sraw); merr != nil {
+				return nil, fmt.Errorf("merge revived SubPenPolicy locally: %w", merr)
+			}
 		}
 		_, _ = at.penLockMgr.SyncFromControl(ctx, hc, zone)
 	}
@@ -2041,12 +2228,13 @@ func (c *Controller) penLockOpRevive(zone, reqJSON string) (*PenLockReviveRespon
 	c.refreshPenLockSummaryAndMeta(at, at.getTKAClient())
 
 	return &PenLockReviveResponse{
-		PenZone:          zone,
-		ResignedMembers:  len(seenMembers),
-		ResignedDevices:  len(up.DeviceAttestations),
-		ResignedSites:    len(up.SiteAttestations),
-		NewExpiresAtUnix: newExp,
-		TKAHead:          pin.HeadAUMHash,
+		PenZone:                zone,
+		ResignedMembers:        len(seenMembers),
+		ResignedDevices:        len(up.DeviceAttestations),
+		ResignedSites:          len(up.SiteAttestations),
+		ResignedSubPenPolicies: len(up.SubPenPolicies),
+		NewExpiresAtUnix:       newExp,
+		TKAHead:                pin.HeadAUMHash,
 	}, nil
 }
 
@@ -2102,6 +2290,11 @@ func formatMobileRevTargetSummary(t penlock.RevocationTarget) string {
 		return fmt.Sprintf("revoke node_pubkey %x", t.PubKey[:min(6, len(t.PubKey))])
 	case penlock.RevTargetSite:
 		return fmt.Sprintf("revoke site %s (min_site_seq=%d)", t.FQDN, t.MinSiteSeq)
+	case penlock.RevTargetSubPen:
+		if t.MinPolicySeq == 0 {
+			return fmt.Sprintf("delete sub-pen %s (permanent)", t.SubPenSlug)
+		}
+		return fmt.Sprintf("revoke sub-pen %s (min_policy_seq=%d)", t.SubPenSlug, t.MinPolicySeq)
 	default:
 		return t.TargetType
 	}
@@ -2155,7 +2348,43 @@ func resolveMobileRemovedOwnerNodePubKey(pin *penlockrt.PinState, targetKey32, s
 	return zero, false
 }
 
-func inspectMobileKeyRemovalImpact(pin *penlockrt.PinState, targetKeyHex string, prePullHashes map[string]bool, peekedEntries [][]byte) (dels, devs, sites []string, entries []PenLockRevEntrySummary, localRevs, unseenRevs int) {
+func collectMobileAffectedSubPenPolicies(pin *penlockrt.PinState, rev verify.RevocationState, targetKeyHex string) []string {
+	if pin == nil {
+		return nil
+	}
+	targetKeyHex = strings.ToLower(strings.TrimSpace(targetKeyHex))
+	slugSet := make(map[string]struct{}, len(pin.SubPenPolicies)+len(pin.SubPenPolicyConflicts))
+	for slug := range pin.SubPenPolicies {
+		slugSet[slug] = struct{}{}
+	}
+	for slug := range pin.SubPenPolicyConflicts {
+		slugSet[slug] = struct{}{}
+	}
+	var affected []string
+	for slug := range slugSet {
+		if rev.IsSubPenDeleted(slug) {
+			continue
+		}
+		for _, raw := range penlockrt.CollectSubPenPolicyCandidates(pin, slug) {
+			sp, err := penlock.DecodeSubPenPolicy(raw)
+			if err != nil || sp.Slug != slug {
+				continue
+			}
+			if hex.EncodeToString(sp.SignerKeyID) != targetKeyHex {
+				continue
+			}
+			if rev.IsSubPenPolicyRevoked(slug, sp.PolicySeq, sp.ContentHash()) {
+				continue
+			}
+			affected = append(affected, slug)
+			break
+		}
+	}
+	slices.Sort(affected)
+	return affected
+}
+
+func inspectMobileKeyRemovalImpact(pin *penlockrt.PinState, rev verify.RevocationState, targetKeyHex string, prePullHashes map[string]bool, peekedEntries [][]byte) (dels, devs, sites, subpens []string, entries []PenLockRevEntrySummary, localRevs, unseenRevs int) {
 	targetKeyHex = strings.ToLower(strings.TrimSpace(targetKeyHex))
 	for _, b64 := range pin.MemberDelegations {
 		if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
@@ -2178,6 +2407,7 @@ func inspectMobileKeyRemovalImpact(pin *penlockrt.PinState, targetKeyHex string,
 			}
 		}
 	}
+	subpens = collectMobileAffectedSubPenPolicies(pin, rev, targetKeyHex)
 	seenHashes := make(map[string]bool)
 	appendRev := func(raw []byte, isUnseen bool) {
 		rv, err := penlock.DecodeRevocationEntry(raw)
@@ -2231,7 +2461,7 @@ func inspectMobileKeyRemovalImpact(pin *penlockrt.PinState, targetKeyHex string,
 		}
 		return strings.Compare(a.EntryHashHex, b.EntryHashHex)
 	})
-	return dels, devs, sites, entries, localRevs, unseenRevs
+	return dels, devs, sites, subpens, entries, localRevs, unseenRevs
 }
 
 func (c *Controller) appendAndDistributeMobileRevocation(
@@ -2382,7 +2612,7 @@ func (c *Controller) penLockOpLookupRemoveKey(zone, reqJSON string) (*PenLockRem
 		}
 	}
 
-	dels, devs, sites, entries, localRevs, unseenRevs := inspectMobileKeyRemovalImpact(pinBefore, keyHex, prePullHashes, peekedEntries)
+	dels, devs, sites, subpens, entries, localRevs, unseenRevs := inspectMobileKeyRemovalImpact(pinBefore, revBefore, keyHex, prePullHashes, peekedEntries)
 	var targetNodeHex string
 	if targetNodePub, ok := resolveMobileRemovedOwnerNodePubKey(pinBefore, targetKey32, selfRaw32); ok {
 		targetNodeHex = hex.EncodeToString(targetNodePub[:])
@@ -2398,6 +2628,7 @@ func (c *Controller) penLockOpLookupRemoveKey(zone, reqJSON string) (*PenLockRem
 		AffectedMemberDelegations:  dels,
 		AffectedDeviceAttestations: devs,
 		AffectedSiteAttestations:   sites,
+		AffectedSubPenPolicies:     subpens,
 	}, nil
 }
 
@@ -2768,9 +2999,41 @@ func (c *Controller) penLockOpRemoveKey(zone, reqJSON string) (*PenLockRemoveKey
 			up.SiteAttestations = append(up.SiteAttestations, base64.StdEncoding.EncodeToString(sraw))
 			resp.ResignedSites++
 		}
-		if len(up.MemberDelegations)+len(up.DeviceAttestations)+len(up.SiteAttestations) > 0 {
+		subPenSlugs := make([]string, 0, len(pin.SubPenPolicies))
+		for slug := range pin.SubPenPolicies {
+			subPenSlugs = append(subPenSlugs, slug)
+		}
+		slices.Sort(subPenSlugs)
+		var resignedSubPenRaws [][]byte
+		for _, slug := range subPenSlugs {
+			if revCur.IsSubPenDeleted(slug) {
+				continue
+			}
+			cands := penlockrt.CollectSubPenPolicyCandidates(pin, slug)
+			spRes, spErr := verify.ResolveSubPenPolicy(snap, revCur, slug, cands, pin.MinObservedSubPenSeq[slug], nowUnix, pin.OwnerWatermarkUnix)
+			if spErr != nil || !bytes.Equal(spRes.Policy.SignerKeyID, targetKey32[:]) {
+				continue
+			}
+			refreshed, berr := verify.BuildAutoResignedSubPenPolicy(spRes.Policy, snap.Head, localKeyID, nowUnix, mobilePenLockSubPenTTLSeconds)
+			if berr != nil {
+				return nil, fmt.Errorf("build re-signed SubPenPolicy for %s: %w", slug, berr)
+			}
+			sraw, serr := penlock.SignSubPenPolicy(edPriv, refreshed)
+			if serr != nil {
+				return nil, fmt.Errorf("re-sign SubPenPolicy for %s: %w", slug, serr)
+			}
+			up.SubPenPolicies = append(up.SubPenPolicies, base64.StdEncoding.EncodeToString(sraw))
+			resignedSubPenRaws = append(resignedSubPenRaws, sraw)
+			resp.ResignedSubPenPolicies++
+		}
+		if len(up.MemberDelegations)+len(up.DeviceAttestations)+len(up.SiteAttestations)+len(up.SubPenPolicies) > 0 {
 			if perr := penlockrt.PushStateToControl(ctx, hc, zone, up); perr != nil {
 				return nil, fmt.Errorf("upload re-signed artifacts before routine removal: %w", perr)
+			}
+		}
+		for _, sraw := range resignedSubPenRaws {
+			if merr := at.penLockMgr.MergeLocalSubPenPolicy(sraw); merr != nil {
+				return nil, fmt.Errorf("merge re-signed SubPenPolicy locally before routine removal: %w", merr)
 			}
 		}
 
@@ -2842,6 +3105,8 @@ func (c *Controller) penLockOpRemoveKey(zone, reqJSON string) (*PenLockRemoveKey
 				}
 			}
 		}
+
+		resp.AffectedSubPenPolicies = collectMobileAffectedSubPenPolicies(pin, revCur, targetKeyHex)
 
 		// Remove the stolen authority key at Layer 1 TKA and verify convergence + lock-pin.
 		if err := lc.TailnetLockModify(ctx, nil, []tka.Key{{Kind: tka.Key25519, Public: targetKeyBytes}}); err != nil {

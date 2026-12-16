@@ -41,6 +41,7 @@ type options struct {
 	noService, noSystemProxy    bool
 	allowDowngrade              bool   // update: explicitly allow rolling back to an older signed release
 	pen                         string // share/update: which pen
+	subPen                      string // share / share stop: optional sub-pen slug
 	foreground                  bool   // join --server: stay attached to the terminal (Ctrl-C to stop)
 	note                        string // share / join --server: one-line note for the pen directory
 	noteSet                     bool

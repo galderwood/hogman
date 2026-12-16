@@ -111,6 +111,9 @@ func (a *Agent) Dial(ctx context.Context, hostport string) (net.Conn, error) {
 			conn, derr := dialFn(ctx, "tcp", net.JoinHostPort(ip.Unmap().String(), port))
 			if derr != nil {
 				a.evictPeer(ip)
+				if ctx.Err() == nil {
+					a.nudgeReconnect("dial-failure")
+				}
 				return nil, derr
 			}
 			return conn, nil
@@ -187,6 +190,9 @@ func (a *Agent) Dial(ctx context.Context, hostport string) (net.Conn, error) {
 			lastErr = derr
 		}
 	}
+	if ctx.Err() == nil && lastErr != nil {
+		a.nudgeReconnect("dial-failure")
+	}
 	return nil, lastErr
 }
 
@@ -216,7 +222,10 @@ func isRetryablePenLockSiteErr(err error) bool {
 		errors.Is(err, verify.ErrExpired) ||
 		errors.Is(err, verify.ErrUnknownAuthorityKey) ||
 		errors.Is(err, verify.ErrAuthorityNotReady) ||
-		errors.Is(err, penlockrt.ErrTKAStillSyncing)
+		errors.Is(err, penlockrt.ErrTKAStillSyncing) ||
+		errors.Is(err, verify.ErrSubPenNotFound) ||
+		errors.Is(err, verify.ErrSubPenSeqConflict) ||
+		errors.Is(err, verify.ErrSubPenAccessDenied)
 }
 
 func (a *Agent) tryOnDemandPenLockSync(reqCtx context.Context) bool {
@@ -394,6 +403,9 @@ func (a *Agent) dialLocked(ctx context.Context, host, port string) (net.Conn, er
 	}
 	conn, err := dialFn(ctx, "tcp", net.JoinHostPort(targetIP.String(), port))
 	if err != nil {
+		if ctx.Err() == nil {
+			a.nudgeReconnect("dial-failure")
+		}
 		return nil, err
 	}
 	// Post-DialMesh IP-swap TOCTOU guard (spec §4 / H2): re-verify targetIP still

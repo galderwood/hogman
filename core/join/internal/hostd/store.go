@@ -364,6 +364,23 @@ func storeNormalizePenConfig(cfg *PenConfig, strictLoad bool) (*PenConfig, error
 			if strictLoad && sh.FQDN != normFQDN {
 				return nil, fmt.Errorf("%w: non-canonical share fqdn %q", ErrInvalidShareFQDN, sh.FQDN)
 			}
+			expectedName := strings.TrimSuffix(normFQDN, "."+zone)
+			if strictLoad {
+				if sh.Name != expectedName {
+					return nil, fmt.Errorf("%w: share %s has mismatched name %q (expected %q)", ErrInvalidShareSpec, normFQDN, sh.Name, expectedName)
+				}
+			} else {
+				trimmedName := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(sh.Name)), "."), "."+zone)
+				if trimmedName != "" && trimmedName != expectedName {
+					return nil, fmt.Errorf("%w: share %s has mismatched name %q (expected %q)", ErrInvalidShareSpec, normFQDN, sh.Name, expectedName)
+				}
+				sh.Name = expectedName
+			}
+			normSubPen, err := validateShareSubPenFQDN(sh.SubPen, normFQDN, zone, strictLoad)
+			if err != nil {
+				return nil, fmt.Errorf("%w: share %s: %v", ErrInvalidShareSpec, normFQDN, err)
+			}
+			sh.SubPen = normSubPen
 			if out.ConsoleFQDN != "" && strings.EqualFold(normFQDN, out.ConsoleFQDN) {
 				return nil, fmt.Errorf("%w: share %s collides with console_fqdn", ErrShareAlreadyExists, normFQDN)
 			}

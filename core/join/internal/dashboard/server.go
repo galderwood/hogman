@@ -21,11 +21,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
 	"github.com/galderwood/hogman/core/join/internal/state"
 )
 
@@ -136,16 +138,26 @@ type PensResponse struct {
 	Pens       []PenSummary `json:"pens"`
 }
 
+// ServerSubPenSummary describes one active sub-pen available as a share scope
+// on a pen attached to a managed server.
+type ServerSubPenSummary struct {
+	Slug        string `json:"slug"`
+	DisplayName string `json:"display_name"`
+	IsMember    bool   `json:"is_member"`
+	CanShare    bool   `json:"can_share"`
+}
+
 // ServerPenSummary describes one pen attached to a managed physical server.
 type ServerPenSummary struct {
-	Zone          string `json:"zone"`
-	ShortName     string `json:"short_name"`
-	Primary       bool   `json:"primary"`
-	NodePubKeyHex string `json:"node_pubkey_hex"`
-	VerifiedInPen bool   `json:"verified_in_pen"`
-	CanShare      bool   `json:"can_share"`
-	PenLocked     bool   `json:"pen_locked"`
-	ShareCount    int    `json:"share_count"`
+	Zone          string                `json:"zone"`
+	ShortName     string                `json:"short_name"`
+	Primary       bool                  `json:"primary"`
+	NodePubKeyHex string                `json:"node_pubkey_hex"`
+	VerifiedInPen bool                  `json:"verified_in_pen"`
+	CanShare      bool                  `json:"can_share"`
+	PenLocked     bool                  `json:"pen_locked"`
+	ShareCount    int                   `json:"share_count"`
+	SubPens       []ServerSubPenSummary `json:"subpens,omitempty"`
 }
 
 // ServerSummary describes one physical managed server returned by GET /api/servers.
@@ -195,6 +207,7 @@ type ServerShareRequest struct {
 	TargetType             string `json:"target_type,omitempty"`
 	Target                 string `json:"target"`
 	Name                   string `json:"name,omitempty"`
+	SubPen                 string `json:"subpen,omitempty"`
 	Note                   string `json:"note,omitempty"`
 	Private                bool   `json:"private,omitempty"`
 	Unlisted               bool   `json:"unlisted,omitempty"`
@@ -225,11 +238,12 @@ type authExchangeResponse struct {
 }
 
 type errorResponse struct {
-	OK           bool   `json:"ok"`
-	Error        string `json:"error"`
-	Code         string `json:"code,omitempty"`
-	ConfirmToken string `json:"confirm_token,omitempty"`
-	Reason       string `json:"reason,omitempty"`
+	OK           bool     `json:"ok"`
+	Error        string   `json:"error"`
+	Code         string   `json:"code,omitempty"`
+	ActiveShares []string `json:"active_shares,omitempty"`
+	ConfirmToken string   `json:"confirm_token,omitempty"`
+	Reason       string   `json:"reason,omitempty"`
 }
 
 type approveMachineRequest struct {
@@ -297,6 +311,7 @@ type machineFoldersRequest struct {
 type machineShareRequest struct {
 	ConsoleFQDN            string `json:"console_fqdn"`
 	Name                   string `json:"name,omitempty"`
+	SubPen                 string `json:"subpen,omitempty"`
 	TargetType             string `json:"target_type,omitempty"`
 	Target                 string `json:"target"`
 	Note                   string `json:"note,omitempty"`
@@ -305,6 +320,42 @@ type machineShareRequest struct {
 	PenOnly                bool   `json:"pen_only,omitempty"`
 	IdentityHeaders        bool   `json:"identity_headers,omitempty"`
 	ConfirmDangerousTarget string `json:"confirm_dangerous_target,omitempty"`
+}
+
+type subPenCreateRequest struct {
+	Slug          string   `json:"slug"`
+	DisplayName   string   `json:"display_name,omitempty"`
+	Description   string   `json:"description,omitempty"`
+	MemberHandles []string `json:"member_handles,omitempty"`
+}
+
+type subPenUpdateRequest struct {
+	Slug        string  `json:"slug"`
+	DisplayName *string `json:"display_name,omitempty"`
+	Description *string `json:"description,omitempty"`
+}
+
+type subPenDeleteRequest struct {
+	Slug  string `json:"slug"`
+	Force bool   `json:"force,omitempty"`
+}
+
+type subPenAddMemberRequest struct {
+	Slug   string `json:"slug"`
+	Handle string `json:"handle"`
+	Role   string `json:"role,omitempty"`
+}
+
+type subPenRemoveMemberRequest struct {
+	Slug   string `json:"slug"`
+	Handle string `json:"handle"`
+	Force  bool   `json:"force,omitempty"`
+}
+
+type subPenSetRoleRequest struct {
+	Slug   string `json:"slug"`
+	Handle string `json:"handle"`
+	Role   string `json:"role"`
 }
 
 type machineStopShareRequest struct {
@@ -569,6 +620,12 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/pens/{zone}/machine/folders", s.requireAPI(true, s.handleMachineFolders))
 	mux.HandleFunc("POST /api/pens/{zone}/machine/share", s.requireAPI(true, s.handleMachineShare))
 	mux.HandleFunc("POST /api/pens/{zone}/machine/stop-share", s.requireAPI(true, s.handleMachineStopShare))
+	mux.HandleFunc("POST /api/pens/{zone}/subpens/create", s.requireAPI(true, s.handleSubPenCreate))
+	mux.HandleFunc("POST /api/pens/{zone}/subpens/update", s.requireAPI(true, s.handleSubPenUpdate))
+	mux.HandleFunc("POST /api/pens/{zone}/subpens/delete", s.requireAPI(true, s.handleSubPenDelete))
+	mux.HandleFunc("POST /api/pens/{zone}/subpens/add-member", s.requireAPI(true, s.handleSubPenAddMember))
+	mux.HandleFunc("POST /api/pens/{zone}/subpens/remove-member", s.requireAPI(true, s.handleSubPenRemoveMember))
+	mux.HandleFunc("POST /api/pens/{zone}/subpens/set-role", s.requireAPI(true, s.handleSubPenSetRole))
 	mux.HandleFunc("GET /api/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, errorResponse{OK: false, Error: "not found"})
 	})
@@ -1322,10 +1379,20 @@ func (s *Server) rpcToAPIError(rpcPath string, err error) *APIError {
 			(msg == "" || strings.EqualFold(msg, "not found") || strings.Contains(strings.ToLower(msg), "404 page not found")) {
 			msg = "This pen is running an older version of Hogman. Run 'hogman update' to enable the dashboard."
 		}
+		var activeShares []string
+		if len(rpcErr.ActiveShares) > 0 {
+			activeShares = make([]string, 0, len(rpcErr.ActiveShares))
+			for _, s := range rpcErr.ActiveShares {
+				if clean := penapi.SanitizeAPIErrorMsg(s); clean != "" {
+					activeShares = append(activeShares, clean)
+				}
+			}
+		}
 		return &APIError{
 			HTTPStatus:   status,
 			Message:      msg,
 			Code:         penapi.SanitizeAPIErrorMsg(rpcErr.Code),
+			ActiveShares: activeShares,
 			ConfirmToken: penapi.SanitizeAPIErrorMsg(rpcErr.ConfirmToken),
 			Reason:       penapi.SanitizeAPIErrorMsg(rpcErr.Reason),
 		}
@@ -1351,6 +1418,7 @@ func writeAPIError(w http.ResponseWriter, err error) {
 			OK:           false,
 			Error:        apiErr.Message,
 			Code:         apiErr.Code,
+			ActiveShares: apiErr.ActiveShares,
 			ConfirmToken: apiErr.ConfirmToken,
 			Reason:       apiErr.Reason,
 		})
@@ -1702,6 +1770,13 @@ func (s *Server) handleMachineShare(w http.ResponseWriter, r *http.Request) {
 	}
 	req.ConsoleFQDN = fqdn
 	req.Name = strings.TrimSpace(req.Name)
+	req.SubPen = strings.ToLower(strings.TrimSpace(req.SubPen))
+	if req.SubPen != "" {
+		if err := penlock.ValidateSubPenSlug(req.SubPen); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+			return
+		}
+	}
 	req.TargetType = strings.TrimSpace(req.TargetType)
 	if !strings.EqualFold(req.TargetType, "folder") {
 		req.Target = strings.TrimSpace(req.Target)
@@ -1743,6 +1818,234 @@ func (s *Server) handleMachineStopShare(w http.ResponseWriter, r *http.Request) 
 		req.Pen = pen.Zone
 	}
 	s.proxyAgentJSON(w, r, pen, 30*time.Second, http.MethodPost, "/pen-lock/dashboard/machine/stop-share", req)
+}
+
+const (
+	maxSubPenDisplayNameRunes = 64
+	maxSubPenDescriptionRunes = 240
+)
+
+func validateSubPenTextField(field, raw string, maxRunes int) (string, error) {
+	s := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(s) > maxRunes {
+		return "", fmt.Errorf("%s exceeds %d characters", field, maxRunes)
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return "", fmt.Errorf("%s contains disallowed control characters", field)
+		}
+	}
+	return s, nil
+}
+
+func (s *Server) handleSubPenCreate(w http.ResponseWriter, r *http.Request) {
+	pen, ok := s.resolvePen(w, r)
+	if !ok {
+		return
+	}
+	var req subPenCreateRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	req.Slug = strings.ToLower(strings.TrimSpace(req.Slug))
+	if err := penlock.ValidateSubPenSlug(req.Slug); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	var err error
+	if req.DisplayName, err = validateSubPenTextField("display_name", req.DisplayName, maxSubPenDisplayNameRunes); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	if req.Description, err = validateSubPenTextField("description", req.Description, maxSubPenDescriptionRunes); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	if len(req.MemberHandles) > 0 {
+		handles := make([]string, 0, len(req.MemberHandles))
+		for _, h := range req.MemberHandles {
+			h = strings.ToLower(strings.TrimSpace(h))
+			if h == "" {
+				continue
+			}
+			if err := penlock.ValidateHandle(h); err != nil {
+				writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: fmt.Sprintf("invalid member handle %q", h)})
+				return
+			}
+			handles = append(handles, h)
+		}
+		req.MemberHandles = handles
+	}
+	s.proxyAgentJSON(w, r, pen, 30*time.Second, http.MethodPost, "/pen-lock/dashboard/subpens/create", req)
+}
+
+func (s *Server) handleSubPenUpdate(w http.ResponseWriter, r *http.Request) {
+	pen, ok := s.resolvePen(w, r)
+	if !ok {
+		return
+	}
+	var req subPenUpdateRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	req.Slug = strings.ToLower(strings.TrimSpace(req.Slug))
+	if err := penlock.ValidateSubPenSlug(req.Slug); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	if req.DisplayName == nil && req.Description == nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "display_name or description is required"})
+		return
+	}
+	if req.DisplayName != nil {
+		clean, err := validateSubPenTextField("display_name", *req.DisplayName, maxSubPenDisplayNameRunes)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+			return
+		}
+		req.DisplayName = &clean
+	}
+	if req.Description != nil {
+		clean, err := validateSubPenTextField("description", *req.Description, maxSubPenDescriptionRunes)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+			return
+		}
+		req.Description = &clean
+	}
+	s.proxyAgentJSON(w, r, pen, 15*time.Second, http.MethodPost, "/pen-lock/dashboard/subpens/update", req)
+}
+
+func (s *Server) handleSubPenDelete(w http.ResponseWriter, r *http.Request) {
+	pen, ok := s.resolvePen(w, r)
+	if !ok {
+		return
+	}
+	var req subPenDeleteRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	req.Slug = strings.ToLower(strings.TrimSpace(req.Slug))
+	if err := penlock.ValidateSubPenSlug(req.Slug); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	s.proxyAgentJSON(w, r, pen, 30*time.Second, http.MethodPost, "/pen-lock/dashboard/subpens/delete", req)
+}
+
+func (s *Server) handleSubPenAddMember(w http.ResponseWriter, r *http.Request) {
+	pen, ok := s.resolvePen(w, r)
+	if !ok {
+		return
+	}
+	var req subPenAddMemberRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	req.Slug = strings.ToLower(strings.TrimSpace(req.Slug))
+	if err := penlock.ValidateSubPenSlug(req.Slug); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	req.Handle = strings.ToLower(strings.TrimSpace(req.Handle))
+	if err := penlock.ValidateHandle(req.Handle); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "valid handle is required"})
+		return
+	}
+	req.Role = strings.ToLower(strings.TrimSpace(req.Role))
+	if req.Role != "" && req.Role != "member" && req.Role != "admin" {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "role must be member or admin"})
+		return
+	}
+	s.proxyAgentJSON(w, r, pen, 30*time.Second, http.MethodPost, "/pen-lock/dashboard/subpens/add-member", req)
+}
+
+func (s *Server) handleSubPenRemoveMember(w http.ResponseWriter, r *http.Request) {
+	pen, ok := s.resolvePen(w, r)
+	if !ok {
+		return
+	}
+	var req subPenRemoveMemberRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	req.Slug = strings.ToLower(strings.TrimSpace(req.Slug))
+	if err := penlock.ValidateSubPenSlug(req.Slug); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	req.Handle = strings.ToLower(strings.TrimSpace(req.Handle))
+	if err := penlock.ValidateHandle(req.Handle); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "valid handle is required"})
+		return
+	}
+	s.proxyAgentJSON(w, r, pen, 30*time.Second, http.MethodPost, "/pen-lock/dashboard/subpens/remove-member", req)
+}
+
+func (s *Server) handleSubPenSetRole(w http.ResponseWriter, r *http.Request) {
+	pen, ok := s.resolvePen(w, r)
+	if !ok {
+		return
+	}
+	var req subPenSetRoleRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	req.Slug = strings.ToLower(strings.TrimSpace(req.Slug))
+	if err := penlock.ValidateSubPenSlug(req.Slug); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: err.Error()})
+		return
+	}
+	req.Handle = strings.ToLower(strings.TrimSpace(req.Handle))
+	if err := penlock.ValidateHandle(req.Handle); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "valid handle is required"})
+		return
+	}
+	req.Role = strings.ToLower(strings.TrimSpace(req.Role))
+	if req.Role != "member" && req.Role != "admin" {
+		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "role must be member or admin"})
+		return
+	}
+	s.proxyAgentJSON(w, r, pen, 15*time.Second, http.MethodPost, "/pen-lock/dashboard/subpens/set-role", req)
+}
+
+func serverSubPenSummariesForOverview(ov *agent.DashboardOverviewDTO, penCanShare bool) []ServerSubPenSummary {
+	if ov == nil || len(ov.SubPens) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(ov.SubPens))
+	out := make([]ServerSubPenSummary, 0, len(ov.SubPens))
+	for _, sp := range ov.SubPens {
+		slug := strings.ToLower(strings.TrimSpace(sp.Slug))
+		if penlock.ValidateSubPenSlug(slug) != nil || seen[slug] {
+			continue
+		}
+		seen[slug] = true
+		canShare := false
+		if penCanShare {
+			if ov.Pen.PenLockEnabled {
+				canShare = ov.Me.IsOwner && ov.Me.CanSignPenLock
+			} else {
+				canShare = sp.IsMember || ov.Me.IsOwner
+			}
+		}
+		out = append(out, ServerSubPenSummary{
+			Slug:        slug,
+			DisplayName: strings.TrimSpace(sp.DisplayName),
+			IsMember:    sp.IsMember,
+			CanShare:    canShare,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // ------------------------------------- Multi-Pen Server Orchestrator API --
@@ -2137,15 +2440,17 @@ func (s *Server) ListServers(ctx context.Context) (*ServersResponse, error) {
 				label = "Server"
 			}
 			hostname := strings.TrimSpace(c.machine.DeviceName)
+			primaryCanShare := hasPrimaryPub && canShareOnPen(c.penOv, c.machine, false)
 			primaryPenSummary := ServerPenSummary{
 				Zone:          c.pen.Zone,
 				ShortName:     primaryShort,
 				Primary:       true,
 				NodePubKeyHex: primaryPubHex,
 				VerifiedInPen: hasPrimaryPub && c.machine.Approved,
-				CanShare:      hasPrimaryPub && canShareOnPen(c.penOv, c.machine, false),
+				CanShare:      primaryCanShare,
 				PenLocked:     c.penOv.Pen.PenLockEnabled,
 				ShareCount:    0,
+				SubPens:       serverSubPenSummariesForOverview(c.penOv, primaryCanShare),
 			}
 			servers = append(servers, ServerSummary{
 				ID:               serverID,
@@ -2236,6 +2541,7 @@ func (s *Server) ListServers(ctx context.Context) (*ServersResponse, error) {
 				CanShare:      canShare,
 				PenLocked:     penLocked,
 				ShareCount:    shareCount,
+				SubPens:       serverSubPenSummariesForOverview(overviewsByZone[cpZone], canShare),
 			})
 
 			if verifiedInPen && matchedMachine != nil && cpPubHex != "" && (matchedMachine.SharesOnly || cpZone != c.pen.Zone) {
@@ -2251,15 +2557,17 @@ func (s *Server) ListServers(ctx context.Context) (*ServersResponse, error) {
 
 		// Ensure the primary pen is always represented even if a console omitted pens[].
 		if !seenZones[c.pen.Zone] {
+			primaryCanShare := hasPrimaryPub && canShareOnPen(c.penOv, c.machine, false)
 			penSummaries = append(penSummaries, ServerPenSummary{
 				Zone:          c.pen.Zone,
 				ShortName:     primaryShort,
 				Primary:       true,
 				NodePubKeyHex: primaryPubHex,
 				VerifiedInPen: hasPrimaryPub && c.machine.Approved,
-				CanShare:      hasPrimaryPub && canShareOnPen(c.penOv, c.machine, false),
+				CanShare:      primaryCanShare,
 				PenLocked:     c.penOv.Pen.PenLockEnabled,
 				ShareCount:    countNonConsoleShares(cov.Shares, c.pen.Zone, consoleFQDNs),
+				SubPens:       serverSubPenSummariesForOverview(c.penOv, primaryCanShare),
 			})
 		}
 
@@ -2459,6 +2767,8 @@ func (s *Server) ServerOverview(ctx context.Context, primaryZone, consoleFQDN st
 		for k, v := range rp {
 			entry[k] = v
 		}
+		// SP-MED-19: Never preserve untrusted remote server console subpens[].
+		delete(entry, "subpens")
 		entry["zone"] = cpZone
 		entry["short_name"] = link.ShortPenLabel(cpZone)
 		if cpPubHex != "" {
@@ -2470,6 +2780,9 @@ func (s *Server) ServerOverview(ctx context.Context, primaryZone, consoleFQDN st
 		entry["verified_in_pen"] = verifiedInPen
 		entry["can_share"] = canShare
 		entry["pen_locked"] = penLocked
+		if subPens := serverSubPenSummariesForOverview(overviewsByZone[cpZone], canShare); len(subPens) > 0 {
+			entry["subpens"] = subPens
+		}
 		enrichedPens = append(enrichedPens, entry)
 	}
 
@@ -2477,7 +2790,7 @@ func (s *Server) ServerOverview(ctx context.Context, primaryZone, consoleFQDN st
 		primaryOv := overviewsByZone[primaryPen.Zone]
 		penLocked := primaryOv != nil && primaryOv.Pen.PenLockEnabled
 		canShare := primaryMach != nil && hasPrimaryPub && canShareOnPen(primaryOv, *primaryMach, false)
-		enrichedPens = append(enrichedPens, map[string]any{
+		primaryEntry := map[string]any{
 			"zone":            primaryPen.Zone,
 			"short_name":      link.ShortPenLabel(primaryPen.Zone),
 			"primary":         true,
@@ -2486,7 +2799,11 @@ func (s *Server) ServerOverview(ctx context.Context, primaryZone, consoleFQDN st
 			"can_share":       canShare,
 			"pen_locked":      penLocked,
 			"share_count":     0,
-		})
+		}
+		if subPens := serverSubPenSummariesForOverview(primaryOv, canShare); len(subPens) > 0 {
+			primaryEntry["subpens"] = subPens
+		}
+		enrichedPens = append(enrichedPens, primaryEntry)
 	}
 
 	slices.SortFunc(enrichedPens, func(a, b map[string]any) int {
@@ -2604,6 +2921,12 @@ func (s *Server) ServerShare(ctx context.Context, req ServerShareRequest) (*agen
 	}
 
 	req.Name = strings.TrimSpace(req.Name)
+	req.SubPen = strings.ToLower(strings.TrimSpace(req.SubPen))
+	if req.SubPen != "" {
+		if err := penlock.ValidateSubPenSlug(req.SubPen); err != nil {
+			return nil, &APIError{HTTPStatus: http.StatusBadRequest, Message: err.Error()}
+		}
+	}
 	req.Note = strings.TrimSpace(req.Note)
 	req.ConfirmDangerousTarget = strings.TrimSpace(req.ConfirmDangerousTarget)
 	rawTargetZone := strings.ToLower(strings.TrimSpace(req.TargetZone))
@@ -2616,6 +2939,7 @@ func (s *Server) ServerShare(ctx context.Context, req ServerShareRequest) (*agen
 		if err := s.callAgentRPC(callCtx, primaryPen.Dir, primaryPen.Config, http.MethodPost, "/pen-lock/dashboard/machine/share", machineShareRequest{
 			ConsoleFQDN:            fqdn,
 			Name:                   req.Name,
+			SubPen:                 req.SubPen,
 			TargetType:             targetType,
 			Target:                 target,
 			Note:                   req.Note,
@@ -2658,6 +2982,7 @@ func (s *Server) ServerShare(ctx context.Context, req ServerShareRequest) (*agen
 	err = s.callAgentRPC(preCtx, targetPen.Dir, targetPen.Config, http.MethodPost, "/pen-lock/dashboard/machine/preflight-share", agent.DashboardMachinePreflightShareReq{
 		TargetNodePubKeyHex: targetPubHex,
 		Name:                req.Name,
+		SubPen:              req.SubPen,
 		Private:             req.Private,
 	}, &preResp)
 	preCancel()
@@ -2672,6 +2997,7 @@ func (s *Server) ServerShare(ctx context.Context, req ServerShareRequest) (*agen
 		ConsoleFQDN:            fqdn,
 		TargetZone:             targetPen.Zone,
 		Name:                   req.Name,
+		SubPen:                 req.SubPen,
 		Kind:                   targetType,
 		TargetType:             targetType,
 		Target:                 target,
@@ -2707,14 +3033,35 @@ func (s *Server) ServerShare(ctx context.Context, req ServerShareRequest) (*agen
 		TargetNodePubKeyHex:  targetPubHex,
 		ShareFQDN:            shareFQDN,
 		RequestedName:        req.Name,
+		SubPen:               req.SubPen,
 		Private:              req.Private,
 		PendingNodePubKeyHex: pendingPubHex,
 	}, &attestResp)
 	attCancel()
 	if err != nil {
 		status := mapRPCErrorStatus(err)
-		if status == http.StatusBadRequest || status == http.StatusForbidden || status == http.StatusConflict {
+		var rpcErr *agent.PenLockRPCError
+		isFQDNMismatch := errors.As(err, &rpcErr) && rpcErr.Code == "share_fqdn_mismatch"
+		if status == http.StatusBadRequest || status == http.StatusForbidden || status == http.StatusConflict || isFQDNMismatch {
 			return nil, s.rpcToAPIError("/pen-lock/dashboard/machine/attest-share", err)
+		}
+		// SP-LOW-11: Never return 200 OK if relay-share returned a shareFQDN
+		// outside targetPen.Zone or inconsistent with req.SubPen.
+		normReturnedFQDN := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(shareFQDN), "."))
+		if penlock.ValidateSiteFQDNForOwner(normReturnedFQDN, targetPen.Zone) != nil {
+			return nil, &APIError{
+				HTTPStatus: http.StatusBadGateway,
+				Message:    fmt.Sprintf("remote machine returned invalid share fqdn %q for %s", shareFQDN, targetPen.Zone),
+			}
+		}
+		if req.SubPen != "" {
+			if labels, lerr := penlock.SiteRelativeLabels(normReturnedFQDN, targetPen.Zone); lerr != nil || len(labels) != 2 || labels[1] != req.SubPen {
+				return nil, &APIError{
+					HTTPStatus: http.StatusConflict,
+					Message:    fmt.Sprintf("remote machine returned share fqdn %q outside sub-pen %q", shareFQDN, req.SubPen),
+					Code:       "share_fqdn_mismatch",
+				}
+			}
 		}
 		return &agent.DashboardMachineShareResp{
 			OK:            true,

@@ -374,6 +374,7 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 		newDevicesCmd(h, u, &o),
 		newServersCmd(h, u, &o),
 		newSitesCmd(h, u, &o),
+		newSubPensCmd(h, u, &o),
 		newPendingCmd(h, u),
 		newActivityCmd(h, u),
 		newPenCmd(h, u),

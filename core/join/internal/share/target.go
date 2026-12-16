@@ -59,7 +59,8 @@ var (
 	NameRE           = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?){0,3}$`)
 	reservedShareNS  = regexp.MustCompile(`^ns[0-9]*$`)
 	reservedShareTop = map[string]bool{
-		"home": true, "ns": true, "registrar": true,
+		"home": true, "ns": true, "control": true, "derp": true, "api": true,
+		"gate": true, "my": true, "registrar": true,
 		"search": true, "nodes": true, "www": true, "join": true, "admin": true,
 	}
 )

@@ -455,7 +455,7 @@ func ConsoleConnContext(verifier share.PenLockVerifier, lookup PeerLookupFunc) f
 		var remoteAddr string
 		missingAddr := true
 		if c != nil {
-			closeFn = func() { _ = c.Close() }
+			closeFn = func() { share.ForceCloseConn(c) }
 			ctx = withConsoleConnCloser(ctx, closeFn)
 			ctx = share.WithPinnedPeerCloser(ctx, closeFn)
 			if c.RemoteAddr() != nil {

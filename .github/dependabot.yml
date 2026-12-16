@@ -1,22 +1,48 @@
-# Weekly update PRs for Go modules, base images and the Actions we use.
-# Security updates are also on in the repo settings and arrive sooner.
+# Monthly update PRs (1st of the month at 07:00 UTC) targeting `dev` with a
+# 7-day supply-chain cooldown (superseding hogman#33). Dependabot security
+# updates remain enabled on `main` with no cooldown.
 version: 2
 updates:
   - package-ecosystem: gomod
     directories: ["/core", "/core/test/testdns"]
-    schedule: { interval: weekly }
+    target-branch: dev
+    schedule:
+      interval: monthly
+      time: "07:00"
+    cooldown:
+      default-days: 7
     groups:
       go: { patterns: ["*"] }
   - package-ecosystem: docker
     directories: ["/core/join", "/core/registrar"]
-    schedule: { interval: weekly }
+    target-branch: dev
+    schedule:
+      interval: monthly
+      time: "07:00"
+    cooldown:
+      default-days: 7
   # The pens' runtime images (Headscale, Caddy) in compose.
   - package-ecosystem: docker-compose
     directory: "/core"
-    schedule: { interval: weekly }
+    target-branch: dev
+    schedule:
+      interval: monthly
+      time: "07:00"
+    cooldown:
+      default-days: 7
   - package-ecosystem: gradle
     directory: "/mobile/android"
-    schedule: { interval: weekly }
+    target-branch: dev
+    schedule:
+      interval: monthly
+      time: "07:00"
+    cooldown:
+      default-days: 7
   - package-ecosystem: github-actions
     directory: "/"
-    schedule: { interval: weekly }
+    target-branch: dev
+    schedule:
+      interval: monthly
+      time: "07:00"
+    cooldown:
+      default-days: 7

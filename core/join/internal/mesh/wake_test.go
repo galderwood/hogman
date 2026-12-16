@@ -10,6 +10,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"tailscale.com/health"
+	"tailscale.com/net/netmon"
+	"tailscale.com/tsconst"
 )
 
 func TestConnMonitorWakeJumpDetection(t *testing.T) {
@@ -246,5 +250,149 @@ func TestLifecycleLogFilterCuratesAndDedupes(t *testing.T) {
 	}
 	if !strings.Contains(out, "major network link change detected (rebinding)") || !strings.Contains(out, "all network links down") {
 		t.Fatalf("missing sanitized LinkChange events:\n%s", out)
+	}
+}
+
+func TestConnMonitorLinkChangeRefreshesControlAndCooldown(t *testing.T) {
+	t.Parallel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c
+		}
+	}()
+
+	tracker := newSystemConnTracker(nil, nil)
+	c1, err := tracker.DialContext(context.Background(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	mon := NewConnMonitor(nil, "meadow.pens.example.com", nil, tracker)
+	mon.Now = func() time.Time { return now }
+	mon.LinkChangeCooldown = 3 * time.Second
+
+	// Initial state or non-viable interface must be ignored.
+	if mon.handleLinkChange(netmon.ChangeDelta{IsInitialState: true, DefaultInterfaceChanged: true, DefaultInterfaceMaybeViable: true}) {
+		t.Fatal("initial link state must not trigger control refresh")
+	}
+	if mon.handleLinkChange(netmon.ChangeDelta{DefaultInterfaceChanged: true, DefaultInterfaceMaybeViable: false}) {
+		t.Fatal("non-viable link change must not trigger control refresh")
+	}
+	if mon.handleLinkChange(netmon.ChangeDelta{DefaultInterfaceMaybeViable: true}) {
+		t.Fatal("minor link delta without interface/IP/protocol change must not trigger control refresh")
+	}
+
+	// Major viable link change closes tracked control TCP connections immediately.
+	if !mon.handleLinkChange(netmon.ChangeDelta{DefaultInterfaceChanged: true, DefaultInterfaceMaybeViable: true}) {
+		t.Fatal("expected major viable link change to refresh control connections")
+	}
+	if closed := tracker.CloseActive(); closed != 0 {
+		t.Fatalf("expected tracked control conn already closed on link change, still had %d", closed)
+	}
+
+	// Cooldown suppresses immediate flapping within 3s.
+	now = now.Add(1 * time.Second)
+	if mon.handleLinkChange(netmon.ChangeDelta{InterfaceIPsChanged: true, DefaultInterfaceMaybeViable: true}) {
+		t.Fatal("link change within cooldown must be suppressed")
+	}
+
+	// After cooldown elapses, next major link change triggers again.
+	now = now.Add(3 * time.Second)
+	if !mon.handleLinkChange(netmon.ChangeDelta{InterfaceIPsChanged: true, DefaultInterfaceMaybeViable: true}) {
+		t.Fatal("expected link change after cooldown to trigger")
+	}
+	if ws := mon.WakeStats(); ws.LinkChanges != 2 {
+		t.Fatalf("WakeStats().LinkChanges = %d, want 2", ws.LinkChanges)
+	}
+}
+
+func TestConnMonitorControlRecoveryAndDialNudgeI122(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	mon := NewConnMonitor(nil, "meadow.pens.example.com", nil, nil)
+	mon.Now = func() time.Time { return now }
+	mon.DERPNudgeCooldown = 5 * time.Second
+	mon.ControlRecoverMinDown = 3 * time.Second
+
+	var nudges []string
+	mon.OnDERPNudge = func(reason string) {
+		nudges = append(nudges, reason)
+	}
+
+	warnMap := &health.Warnable{Code: tsconst.HealthWarnableNotInMapPoll}
+	warnDERP := &health.Warnable{Code: tsconst.HealthWarnableNoDERPConnection}
+	unhealthy := &health.UnhealthyState{Text: "down"}
+
+	// Healthy state: NudgeReconnect is a safe no-op.
+	if mon.NudgeReconnect("dial-failure") {
+		t.Fatal("NudgeReconnect must not fire when mesh is healthy")
+	}
+
+	// Brief (<3s) control blip with healthy DERP does NOT needlessly tear down DERP.
+	mon.handleHealthChange(health.Change{Warnable: warnMap, WarnableChanged: true, UnhealthyState: unhealthy})
+	now = now.Add(1 * time.Second)
+	mon.handleHealthChange(health.Change{Warnable: warnMap, WarnableChanged: true, UnhealthyState: nil})
+	if len(nudges) != 0 {
+		t.Fatalf("brief control blip with healthy DERP should not nudge DERP: %v", nudges)
+	}
+
+	// Pen sleep/wake scenario (I-122): both control and DERP go unhealthy; when
+	// control recovers while DERP is still unhealthy, DERP is nudged immediately.
+	mon.handleHealthChange(health.Change{Warnable: warnMap, WarnableChanged: true, UnhealthyState: unhealthy})
+	mon.handleHealthChange(health.Change{Warnable: warnDERP, WarnableChanged: true, UnhealthyState: unhealthy})
+	if !mon.IsConnectivityDegraded() {
+		t.Fatal("expected IsConnectivityDegraded() == true")
+	}
+	now = now.Add(2 * time.Second)
+	mon.handleHealthChange(health.Change{Warnable: warnMap, WarnableChanged: true, UnhealthyState: nil})
+	if len(nudges) != 1 || nudges[0] != "control-recovered" {
+		t.Fatalf("expected immediate control-recovered DERP nudge, got %v", nudges)
+	}
+
+	// On-demand dial nudge respects cooldown (suppressed within 5s, fires after 5s while DERP still unhealthy).
+	now = now.Add(2 * time.Second)
+	if mon.NudgeReconnect("dial-failure") {
+		t.Fatal("expected dial nudge to respect cooldown")
+	}
+	now = now.Add(4 * time.Second)
+	if !mon.NudgeReconnect("dial-failure") {
+		t.Fatal("expected dial nudge to fire while DERP is still unhealthy after cooldown")
+	}
+	if len(nudges) != 2 || nudges[1] != "dial-failure" {
+		t.Fatalf("unexpected nudges: %v", nudges)
+	}
+
+	// Once DERP recovers too, mesh is healthy again and dial nudge stops firing.
+	mon.handleHealthChange(health.Change{Warnable: warnDERP, WarnableChanged: true, UnhealthyState: nil})
+	if mon.IsConnectivityDegraded() {
+		t.Fatal("expected IsConnectivityDegraded() == false after all warnables cleared")
+	}
+	now = now.Add(10 * time.Second)
+	if mon.NudgeReconnect("dial-failure") {
+		t.Fatal("NudgeReconnect should not fire once recovered")
+	}
+
+	// Long (>=3s) control outage recovery nudges DERP even if NoDERPConnection hadn't fired yet.
+	mon.handleHealthChange(health.Change{Warnable: warnMap, WarnableChanged: true, UnhealthyState: unhealthy})
+	now = now.Add(5 * time.Second)
+	mon.handleHealthChange(health.Change{Warnable: warnMap, WarnableChanged: true, UnhealthyState: nil})
+	if len(nudges) != 3 || nudges[2] != "control-recovered" {
+		t.Fatalf("expected control-recovered nudge after >=3s outage, got %v", nudges)
+	}
+	if ws := mon.WakeStats(); ws.DERPNudges != 3 {
+		t.Fatalf("WakeStats().DERPNudges = %d, want 3", ws.DERPNudges)
 	}
 }

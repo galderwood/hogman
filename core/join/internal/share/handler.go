@@ -357,7 +357,7 @@ func cleanHeaderToken(raw string) string {
 }
 
 func PeerIdentityFromWhoIs(remoteAddr string, who *apitype.WhoIsResponse) *PeerIdentity {
-	if who == nil || who.Node == nil {
+	if who == nil || who.Node == nil || who.Node.Expired || who.Node.UnsignedPeerAPIOnly {
 		return nil
 	}
 	rawIP := remoteAddr
@@ -419,6 +419,9 @@ func TsnetPeerResolver(node *tsnet.Server) PeerResolver {
 		if err != nil {
 			return nil, err
 		}
+		if who == nil || who.Node == nil || who.Node.Expired || who.Node.UnsignedPeerAPIOnly {
+			return nil, errors.New("unverified or expired mesh peer")
+		}
 		return PeerIdentityFromWhoIs(remoteAddr, who), nil
 	}
 }
@@ -447,15 +450,18 @@ func NewHandlerWithResolver(c *state.ShareConfig, resolve PeerResolver) (http.Ha
 }
 
 // HandlerOptions configures optional Pen Lock verification, per-request peer
-// lookup, clock injection, and isolated upstream transport for
-// NewHandlerWithOptions.
+// lookup, clock injection, isolated upstream transport, pen-scoped on-demand
+// sync coalescing, and post-auth concurrency wrapping for NewHandlerWithOptions.
 type HandlerOptions struct {
-	Resolve   PeerResolver
-	Verifier  PenLockVerifier
-	Lookup    PeerLookupFunc
-	Now       func() time.Time
-	Transport *http.Transport
-	Sessions  *SessionTracker
+	Resolve       PeerResolver
+	Verifier      PenLockVerifier
+	Lookup        PeerLookupFunc
+	Now           func() time.Time
+	Transport     *http.Transport
+	Sessions      *SessionTracker
+	SubPenChecker SubPenAccessChecker
+	OnDemandSync  *PenLockOnDemandSyncGate
+	PostAuthWrap  func(http.Handler) http.Handler
 }
 
 // NewHandlerWithPenLock builds a share handler wrapped unconditionally by the
@@ -486,6 +492,11 @@ func NewHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions) (http.Hand
 func newHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions, dnsLookup func(context.Context, string) ([]net.IPAddr, error)) (http.Handler, func(), error) {
 	resolve := opts.Resolve
 	verifier := opts.Verifier
+	if verifier != nil && opts.OnDemandSync != nil {
+		if _, ok := verifier.(PenLockOnDemandSyncer); !ok {
+			verifier = WrapPenLockOnDemandSyncer(verifier, opts.OnDemandSync)
+		}
+	}
 	lookup := opts.Lookup
 	nowFn := opts.Now
 
@@ -508,7 +519,10 @@ func newHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions, dnsLookup 
 		}
 		fsys := noDotfilesFS{root: root, inner: root.FS()}
 		fileHandler := wrapFolderSecurityHeaders(http.FileServerFS(fsys), fsys)
-		h := wrapWithPenLockAndLookup(fileHandler, false, verifier, lookup, nowFn, opts.Sessions, c.FQDN())
+		if opts.PostAuthWrap != nil {
+			fileHandler = opts.PostAuthWrap(fileHandler)
+		}
+		h := wrapWithPenLockAndLookup(fileHandler, false, verifier, lookup, resolve, nowFn, opts.Sessions, c.FQDN(), c.Zone, c.SubPen, opts.SubPenChecker)
 		return h, func() { _ = root.Close() }, nil
 	}
 
@@ -684,7 +698,11 @@ func newHandlerWithOptions(c *state.ShareConfig, opts HandlerOptions, dnsLookup 
 		}
 		rp.ServeHTTP(w, r)
 	})
-	return wrapWithPenLockAndLookup(inner, c.IdentityHeaders, verifier, lookup, nowFn, opts.Sessions, shareFQDN), func() { tr.CloseIdleConnections() }, nil
+	var downstream http.Handler = inner
+	if opts.PostAuthWrap != nil {
+		downstream = opts.PostAuthWrap(downstream)
+	}
+	return wrapWithPenLockAndLookup(downstream, c.IdentityHeaders, verifier, lookup, resolve, nowFn, opts.Sessions, shareFQDN, c.Zone, c.SubPen, opts.SubPenChecker), func() { tr.CloseIdleConnections() }, nil
 }
 
 // canonicalURLOrigin returns the normalized (scheme, host, port) tuple for an

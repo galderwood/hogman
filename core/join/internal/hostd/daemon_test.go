@@ -351,16 +351,18 @@ type fakePenLockVerifier struct {
 
 	mu       sync.RWMutex
 	rev      verify.RevocationState
-	sites    map[string][]byte // fqdn -> signed SiteAttestation CBOR
+	sites    map[string][]byte   // fqdn -> signed SiteAttestation CBOR
+	subPens  map[string][][]byte // slug -> signed SubPenPolicy CBOR candidates
 	pinError error
 }
 
 func newFakePenLockVerifier(fx *consoleAuthFixture, locked bool) *fakePenLockVerifier {
 	return &fakePenLockVerifier{
-		fx:     fx,
-		locked: locked,
-		rev:    fx.rev.Clone(),
-		sites:  make(map[string][]byte),
+		fx:      fx,
+		locked:  locked,
+		rev:     fx.rev.Clone(),
+		sites:   make(map[string][]byte),
+		subPens: make(map[string][][]byte),
 	}
 }
 
@@ -417,6 +419,34 @@ func (v *fakePenLockVerifier) VerifyDevice(nodePub [penlock.PubKeySize]byte, now
 		return verify.VerifiedDevice{}, penlockrt.ErrAttestationNotFound
 	}
 	return verify.VerifyDeviceAttestation(v.fx.snap, rev, raw, nodePub, nowUnix, v.fx.now-120)
+}
+
+func (v *fakePenLockVerifier) VerifySubPenAccess(slug, memberID string, nowUnix int64) error {
+	if !v.locked {
+		return verify.ErrAuthorityNotReady
+	}
+	v.mu.RLock()
+	rev := v.rev.Clone()
+	pinErr := v.pinError
+	cands := v.subPens[slug]
+	v.mu.RUnlock()
+	if pinErr != nil {
+		return pinErr
+	}
+	_, err := verify.VerifySubPenMemberAccess(v.fx.snap, rev, slug, memberID, cands, 0, nowUnix, v.fx.now-120)
+	return err
+}
+
+func (v *fakePenLockVerifier) KnownSubPenForLabel(label string) bool {
+	if !v.locked || label == "" {
+		return false
+	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if v.rev.HasSubPenRevocation(label) {
+		return true
+	}
+	return len(v.subPens[label]) > 0
 }
 
 func (v *fakePenLockVerifier) ResolveVerifiedSite(fqdn string, nowUnix int64) (verify.SiteResolution, error) {
@@ -500,17 +530,18 @@ type fakePenRuntime struct {
 	verifier *fakePenLockVerifier
 	nodePub  [penlock.PubKeySize]byte
 
-	mu                sync.RWMutex
-	lookupFn          PeerLookupFunc
-	syncFn            func(context.Context) error
-	hostProofHandler  http.Handler
-	meshLn            *meshAddrListener
-	tlsAddr           string
-	seenAuthKey       string
-	revLogStarted     atomic.Int32
-	wgInternalStarted atomic.Int32
-	syncCalls         atomic.Int32
-	closed            atomic.Bool
+	mu                  sync.RWMutex
+	lookupFn            PeerLookupFunc
+	syncFn              func(context.Context) error
+	hostProofHandler    http.Handler
+	subPenNotifyHandler http.Handler
+	meshLn              *meshAddrListener
+	tlsAddr             string
+	seenAuthKey         string
+	revLogStarted       atomic.Int32
+	wgInternalStarted   atomic.Int32
+	syncCalls           atomic.Int32
+	closed              atomic.Bool
 }
 
 func newFakePenRuntime(t *testing.T, zone string, fx *consoleAuthFixture, locked bool) *fakePenRuntime {
@@ -589,10 +620,11 @@ func (r *fakePenRuntime) ListenTLS(tlsCfg *tls.Config) (net.Listener, error) {
 	return tls.NewListener(NewPeerConnLimitListener(ln, DefaultMaxConnsPerPeerIP), tlsCfg), nil
 }
 
-func (r *fakePenRuntime) StartWGInternalServer(_ context.Context, hostProofHandler http.Handler) error {
+func (r *fakePenRuntime) StartWGInternalServer(_ context.Context, hostProofHandler, subPenNotifyHandler http.Handler) error {
 	r.wgInternalStarted.Add(1)
 	r.mu.Lock()
 	r.hostProofHandler = hostProofHandler
+	r.subPenNotifyHandler = subPenNotifyHandler
 	r.mu.Unlock()
 	if r.verifier != nil && r.verifier.IsLocked() {
 		r.revLogStarted.Add(1)

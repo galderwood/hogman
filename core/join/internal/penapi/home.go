@@ -34,13 +34,16 @@ type MeView struct {
 	IsOwner *bool          `json:"is_owner"`
 	Owners  *int           `json:"owners"`
 	Devices []MeDeviceView `json:"devices"`
+	SubPens []SubPenView   `json:"subpens,omitempty"`
 }
 
 // HomeAPIError captures a non-2xx HTTP error returned by the pen's mesh home API.
 type HomeAPIError struct {
-	Status     int
-	Msg        string
-	RetryAfter time.Duration
+	Status       int
+	Msg          string
+	Code         string
+	ActiveShares []string
+	RetryAfter   time.Duration
 }
 
 func (e *HomeAPIError) Error() string { return e.Msg }
@@ -152,10 +155,29 @@ func HomeAPICtx(ctx context.Context, c *http.Client, zone, method, path string, 
 				retryAfter = time.Duration(secs) * time.Second
 			}
 		}
+		var detail struct {
+			Code         string   `json:"code"`
+			ActiveShares []string `json:"active_shares"`
+		}
+		var code string
+		var activeShares []string
+		if json.Unmarshal(data, &detail) == nil {
+			code = SanitizeAPIErrorMsg(detail.Code)
+			if len(detail.ActiveShares) > 0 {
+				activeShares = make([]string, 0, len(detail.ActiveShares))
+				for _, s := range detail.ActiveShares {
+					if clean := SanitizeAPIErrorMsg(s); clean != "" {
+						activeShares = append(activeShares, clean)
+					}
+				}
+			}
+		}
 		return resp.StatusCode, &HomeAPIError{
-			Status:     resp.StatusCode,
-			Msg:        msg,
-			RetryAfter: retryAfter,
+			Status:       resp.StatusCode,
+			Msg:          msg,
+			Code:         code,
+			ActiveShares: activeShares,
+			RetryAfter:   retryAfter,
 		}
 	}
 	if out != nil && len(bytes.TrimSpace(data)) > 0 {

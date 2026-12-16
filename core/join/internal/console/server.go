@@ -25,6 +25,7 @@ import (
 
 	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/penlock"
 	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 )
@@ -133,6 +134,7 @@ type PendingSiteApprovalView struct {
 type ShareView struct {
 	FQDN                string                   `json:"fqdn"`
 	Name                string                   `json:"name"`
+	SubPen              string                   `json:"subpen,omitempty"`
 	Zone                string                   `json:"zone"`
 	PenShort            string                   `json:"pen_short"`
 	URL                 string                   `json:"url"`
@@ -195,6 +197,7 @@ type authExchangeResponse struct {
 type shareCreateRequest struct {
 	Zone                   string `json:"zone"`
 	Name                   string `json:"name"`
+	SubPen                 string `json:"subpen,omitempty"`
 	Target                 string `json:"target"`
 	Note                   string `json:"note"`
 	Private                bool   `json:"private"`
@@ -1139,6 +1142,7 @@ func buildShareView(zone string, penLocked bool, sh hostd.ShareSpec, srvByPort m
 	sv := ShareView{
 		FQDN:            fqdn,
 		Name:            sh.Name,
+		SubPen:          sh.SubPen,
 		Zone:            zone,
 		PenShort:        link.ShortPenLabel(zone),
 		URL:             "https://" + fqdn,
@@ -1201,6 +1205,7 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Zone = strings.TrimSpace(req.Zone)
 	req.Name = strings.TrimSpace(req.Name)
+	req.SubPen = strings.ToLower(strings.TrimSpace(req.SubPen))
 	req.Target = strings.TrimSpace(req.Target)
 	req.Note = strings.TrimSpace(req.Note)
 	req.ConfirmDangerousTarget = strings.TrimSpace(req.ConfirmDangerousTarget)
@@ -1214,6 +1219,12 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: fmt.Sprintf("invalid pen zone %q", req.Zone)})
 		return
 	}
+	if req.SubPen != "" {
+		if err := penlock.ValidateSubPenSlug(req.SubPen); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: fmt.Sprintf("invalid subpen slug %q", req.SubPen)})
+			return
+		}
+	}
 	if !req.Private && (req.Unlisted || req.PenOnly) {
 		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "unlisted and pen_only are only valid on private-name shares"})
 		return
@@ -1225,12 +1236,25 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "share name is required (or enable private random name)"})
 			return
 		}
-		normName = strings.ToLower(strings.TrimSuffix(req.Name, "."+normZone))
-		if !share.NameRE.MatchString(normName) || share.IsReservedName(normName) {
+		normName = strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(req.Name), "."), "."+normZone)
+		if req.SubPen != "" {
+			normName = strings.TrimSuffix(normName, "."+req.SubPen)
+			if normName == "" || strings.Contains(normName, ".") || !share.NameRE.MatchString(normName) || share.IsReservedName(normName) {
+				writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: fmt.Sprintf("invalid sub-pen share name %q", req.Name)})
+				return
+			}
+			normName = normName + "." + req.SubPen
+		} else if !share.NameRE.MatchString(normName) || share.IsReservedName(normName) {
 			writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: fmt.Sprintf("invalid share name %q", req.Name)})
 			return
 		}
 		normFQDN = normName + "." + normZone
+		if req.SubPen == "" {
+			if label2 := share.ExtractRouteSubPenLabel(normFQDN, normZone); label2 != "" && s.isKnownSubPenLabel(normZone, label2) {
+				writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: fmt.Sprintf("share name %q targets sub-pen %q; specify subpen explicitly", req.Name, label2)})
+				return
+			}
+		}
 	}
 
 	internalPorts, portErr := s.ownInternalPorts()
@@ -1310,6 +1334,7 @@ func (s *Server) handleShareCreate(w http.ResponseWriter, r *http.Request) {
 	spec := hostd.ShareSpec{
 		FQDN:            normFQDN,
 		Name:            normName,
+		SubPen:          req.SubPen,
 		Target:          validated.Target,
 		Folder:          validated.Folder,
 		Private:         req.Private,
@@ -1381,12 +1406,21 @@ func (s *Server) handleShareStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawFQDN := req.FQDN
-	if rawFQDN == "" && req.Name != "" {
-		cleanName := strings.ToLower(strings.TrimSuffix(req.Name, "."+normZone))
-		rawFQDN = cleanName + "." + normZone
+	var normFQDN string
+	if req.FQDN != "" {
+		cleanFQDN := strings.TrimSuffix(strings.ToLower(req.FQDN), ".")
+		if cleanFQDN != "" {
+			if cleanFQDN != normZone && !strings.HasSuffix(cleanFQDN, "."+normZone) {
+				cleanFQDN = cleanFQDN + "." + normZone
+			}
+			normFQDN = cleanFQDN
+		}
+	} else if req.Name != "" {
+		cleanName := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(req.Name), "."), "."+normZone)
+		if cleanName != "" {
+			normFQDN = cleanName + "." + normZone
+		}
 	}
-	normFQDN := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rawFQDN)), ".")
 	if normFQDN == "" {
 		writeJSON(w, http.StatusBadRequest, errorResponse{OK: false, Error: "share fqdn or name is required"})
 		return
@@ -1438,6 +1472,28 @@ func (s *Server) handleShareStop(w http.ResponseWriter, r *http.Request) {
 		resp.UnshareSiteCmd = fmt.Sprintf("hogman sites remove %s", normFQDN)
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) isKnownSubPenLabel(normZone, label string) bool {
+	if s == nil || s.opts.Backend == nil || label == "" {
+		return false
+	}
+	if kc, ok := s.opts.Backend.(interface {
+		KnownSubPenForLabel(zone, label string) bool
+	}); ok && kc.KnownSubPenForLabel(normZone, label) {
+		return true
+	}
+	for _, p := range s.opts.Backend.Status().Pens {
+		if !strings.EqualFold(p.Zone, normZone) {
+			continue
+		}
+		for _, sh := range p.Shares {
+			if strings.EqualFold(strings.TrimSpace(sh.SubPen), label) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) handlePenConnect(w http.ResponseWriter, r *http.Request) {

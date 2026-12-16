@@ -124,7 +124,7 @@ func TestShareCLIHostdIPC(t *testing.T) {
 			SiteSAS:       "482-915",
 		}
 
-		makeRunner := func(verbose bool, attestFn func(context.Context, string, string, string, string, string, bool, string) (bool, error)) (*shareRunner, *bytes.Buffer) {
+		makeRunner := func(verbose bool, attestFn func(context.Context, string, string, string, string, string, string, bool, string) (bool, error)) (*shareRunner, *bytes.Buffer) {
 			var outBuf bytes.Buffer
 			r := defaultShareRunner(&ui.UI{Out: &outBuf, Err: &outBuf})
 			r.hostsBase = func() string { return t.TempDir() }
@@ -143,7 +143,7 @@ func TestShareCLIHostdIPC(t *testing.T) {
 
 		// 1. Co-located personal signing agent auto-attests -> zero verification code prompt.
 		var attestCalls int
-		rLocal, outLocal := makeRunner(false, func(_ context.Context, _, z, fqdn, pub, label string, private bool, reqName string) (bool, error) {
+		rLocal, outLocal := makeRunner(false, func(_ context.Context, _, z, fqdn, pub, label, _ string, private bool, reqName string) (bool, error) {
 			attestCalls++
 			if z != zone || fqdn != "app."+zone || pub != nodeHex || label != "app" || private || reqName != "app" {
 				t.Errorf("unexpected localSiteAttest(%q, %q, %q, %q, %v, %q)", z, fqdn, pub, label, private, reqName)
@@ -162,7 +162,7 @@ func TestShareCLIHostdIPC(t *testing.T) {
 
 		// 2. Remote server (no co-located signing agent): shows single Verification code + dashboard hint,
 		//    and omits Machine key / sites approve unless --verbose.
-		rRemote, outRemote := makeRunner(false, func(context.Context, string, string, string, string, string, bool, string) (bool, error) {
+		rRemote, outRemote := makeRunner(false, func(context.Context, string, string, string, string, string, string, bool, string) (bool, error) {
 			return false, nil
 		})
 		if err := rRemote.start(context.Background(), "app", "8080", options{}); err != nil {
@@ -177,7 +177,7 @@ func TestShareCLIHostdIPC(t *testing.T) {
 		}
 
 		// 3. Remote server under --verbose prints Machine key and sites approve CLI command.
-		rVerbose, outVerbose := makeRunner(true, func(context.Context, string, string, string, string, string, bool, string) (bool, error) {
+		rVerbose, outVerbose := makeRunner(true, func(context.Context, string, string, string, string, string, string, bool, string) (bool, error) {
 			return false, nil
 		})
 		if err := rVerbose.start(context.Background(), "app", "8080", options{}); err != nil {
@@ -778,7 +778,7 @@ func TestShareCLIAutoAttestHardeningI123(t *testing.T) {
 						},
 					}, nil
 				}
-				r.localSiteAttest = func(context.Context, string, string, string, string, string, bool, string) (bool, error) {
+				r.localSiteAttest = func(context.Context, string, string, string, string, string, string, bool, string) (bool, error) {
 					attestCalls++
 					return true, nil
 				}
@@ -815,7 +815,7 @@ func TestShareCLIAutoAttestHardeningI123(t *testing.T) {
 
 		// 1. Named share -> OwnerOverride=&false, EnsureServerDevice=true, RefuseRebind=true, RefuseAnyExisting=false.
 		var gotNamed agent.PenLockSiteAttestReq
-		attempted, err := localSiteAttestWithRPC(context.Background(), configBase, zone, "blog."+zone, nodeHex, "blog", false, "blog",
+		attempted, err := localSiteAttestWithRPC(context.Background(), configBase, zone, "blog."+zone, nodeHex, "blog", "", false, "blog",
 			func(_ context.Context, _ string, _ *state.AgentConfig, method, path string, in, _ any) error {
 				if method != "POST" || path != "/pen-lock/site-attest" {
 					t.Fatalf("unexpected RPC call: %s %s", method, path)
@@ -837,7 +837,7 @@ func TestShareCLIAutoAttestHardeningI123(t *testing.T) {
 		// 2. Valid 12-char private share -> OwnerOverride=&false, EnsureServerDevice=true, RefuseRebind=false, RefuseAnyExisting=true.
 		var gotPriv agent.PenLockSiteAttestReq
 		const privLabel = "k7p3m9x2q4v8"
-		attempted, err = localSiteAttestWithRPC(context.Background(), configBase, zone, privLabel+"."+zone, nodeHex, privLabel, true, "",
+		attempted, err = localSiteAttestWithRPC(context.Background(), configBase, zone, privLabel+"."+zone, nodeHex, privLabel, "", true, "",
 			func(_ context.Context, _ string, _ *state.AgentConfig, method, path string, in, _ any) error {
 				if method != "POST" || path != "/pen-lock/site-attest" {
 					t.Fatalf("unexpected RPC call: %s %s", method, path)
@@ -858,7 +858,7 @@ func TestShareCLIAutoAttestHardeningI123(t *testing.T) {
 
 		// 3. Direct call to localSiteAttestWithRPC with bad private label never invokes RPC.
 		rpcCalled := false
-		attempted, err = localSiteAttestWithRPC(context.Background(), configBase, zone, "app.alice."+zone, nodeHex, "app.alice", true, "",
+		attempted, err = localSiteAttestWithRPC(context.Background(), configBase, zone, "app.alice."+zone, nodeHex, "app.alice", "", true, "",
 			func(context.Context, string, *state.AgentConfig, string, string, any, any) error {
 				rpcCalled = true
 				return nil
@@ -1261,7 +1261,7 @@ func TestShareStartEnsuresLocalSharesOnlyServerBeforeIPCAddShare(t *testing.T) {
 				},
 			}, nil
 		}
-		r.localSiteAttest = func(context.Context, string, string, string, string, string, bool, string) (bool, error) {
+		r.localSiteAttest = func(context.Context, string, string, string, string, string, string, bool, string) (bool, error) {
 			order = append(order, "local-site-attest")
 			return true, nil
 		}

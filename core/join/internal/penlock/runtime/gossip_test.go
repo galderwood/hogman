@@ -566,3 +566,99 @@ func TestPeekRevLogsFromServersReadOnlyAndStateGeneration(t *testing.T) {
 		t.Fatal("IsNodePubKeyRevoked must return true after ingesting revocation")
 	}
 }
+
+func TestSP_HIGH_12_RevLogPostCallbackSkipsDuplicatesAndOnlyPassesNewlyAccepted(t *testing.T) {
+	f := newManagerFixture(t, true)
+	callerPeer := makeTestHash(0xf3)
+
+	var (
+		cbCalls        int
+		lastCBEntries  []penlock.RevocationEntry
+		lastCBAccepted int
+	)
+	handler := NewRevLogHandlerWithCallback(
+		f.mgr,
+		func(_ context.Context, _ string) ([32]byte, bool, error) {
+			return callerPeer, false, nil
+		},
+		func(entries []penlock.RevocationEntry, accepted int) {
+			cbCalls++
+			lastCBEntries = entries
+			lastCBAccepted = accepted
+		},
+	)
+
+	postEntries := func(raws ...[]byte) *httptest.ResponseRecorder {
+		b64s := make([]string, len(raws))
+		for i, raw := range raws {
+			b64s[i] = base64.StdEncoding.EncodeToString(raw)
+		}
+		body, _ := json.Marshal(revLogPayload{RevocationEntries: b64s})
+		req := httptest.NewRequest(http.MethodPost, "http://100.64.0.10:41645"+RevLogPath, bytes.NewReader(body))
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// Entry 1: RevTargetSubPen (permanent delete).
+	subPenEntry, err := penlock.SignRevocationEntry(f.ownerPriv, penlock.RevocationEntry{
+		PenZone:     "demo.example.net",
+		TKAStateID:  f.stateID[:],
+		SignerKeyID: f.ownerPub,
+		Seq:         1,
+		PrevHash:    make([]byte, 32),
+		KeyAddedAUM: f.genesis[:],
+		IssuedAt:    f.now,
+		Revocations: []penlock.RevocationTarget{{TargetType: penlock.RevTargetSubPen, SubPenSlug: "eng", MinPolicySeq: 0}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1 := penlock.HashCanonicalEntry(subPenEntry)
+
+	// Entry 2: unrelated member kick.
+	kickMember := mustUUIDv7(t)
+	kickEntry, err := penlock.SignRevocationEntry(f.ownerPriv, penlock.RevocationEntry{
+		PenZone:     "demo.example.net",
+		TKAStateID:  f.stateID[:],
+		SignerKeyID: f.ownerPub,
+		Seq:         2,
+		PrevHash:    h1[:],
+		KeyAddedAUM: f.genesis[:],
+		IssuedAt:    f.now + 1,
+		Revocations: []penlock.RevocationTarget{{TargetType: penlock.RevTargetMember, MemberID: kickMember}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. First POST of subPenEntry -> accepted=1, callback invoked once with 1 entry.
+	rr := postEntries(subPenEntry)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("first POST status=%d, want 200", rr.Code)
+	}
+	if cbCalls != 1 || lastCBAccepted != 1 || len(lastCBEntries) != 1 || lastCBEntries[0].Seq != 1 {
+		t.Fatalf("first POST callback = (calls=%d accepted=%d entries=%d), want (1, 1, seq=1)", cbCalls, lastCBAccepted, len(lastCBEntries))
+	}
+
+	// 2. Duplicate replay of subPenEntry -> accepted=0, callback MUST NOT be invoked!
+	rr = postEntries(subPenEntry)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("duplicate POST status=%d, want 200", rr.Code)
+	}
+	if cbCalls != 1 {
+		t.Fatalf("SP-HIGH-12 VIOLATION: duplicate replay (accepted=0) invoked onPostSuccess (%d calls, want 1)", cbCalls)
+	}
+
+	// 3. Mixed batch [duplicate subPenEntry, new kickEntry] -> accepted=1, callback receives ONLY kickEntry (Seq=2)!
+	rr = postEntries(subPenEntry, kickEntry)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("mixed POST status=%d, want 200", rr.Code)
+	}
+	if cbCalls != 2 || lastCBAccepted != 1 || len(lastCBEntries) != 1 {
+		t.Fatalf("mixed POST callback = (calls=%d accepted=%d entries=%d), want (2, 1, 1)", cbCalls, lastCBAccepted, len(lastCBEntries))
+	}
+	if lastCBEntries[0].Seq != 2 || len(lastCBEntries[0].Revocations) != 1 || lastCBEntries[0].Revocations[0].TargetType != penlock.RevTargetMember {
+		t.Fatalf("SP-HIGH-12 VIOLATION: mixed POST callback leaked duplicate entry: %+v", lastCBEntries)
+	}
+}

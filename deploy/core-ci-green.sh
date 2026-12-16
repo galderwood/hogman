@@ -450,9 +450,12 @@ verify_candidate_run() {
 
   # GitHub clears run.pull_requests to [] after a PR is merged and its branch is
   # deleted (even for same-repo non-fork PRs). When empty on a PR run, verify via
-  # /commits/<pr_head_sha>/pulls that EVERY PR associated with pr_head_sha is
-  # this exact main-targeted PR in $REPO so a run from a competing non-main PR
-  # can never be reused.
+  # /commits/<pr_head_sha>/pulls that PR #$pr_num (base=main, head.sha==target_sha)
+  # is present and that any other associated PR is strictly an already-merged
+  # same-repo PR into dev whose merge_commit_sha == target_sha (and head.sha !=
+  # target_sha, i.e., target_sha was created by squash/merging that PR into dev
+  # and could never have triggered a pull_request run on it). Any competing PR
+  # sharing head.sha == target_sha on another branch still fails closed.
   if [ "$mode" = "pr" ] && [ "$pr_list_len" -eq 0 ]; then
     local head_pulls_raw="$WORK_DIR/head-pulls-${run_id}.raw"
     local head_pulls_file="$WORK_DIR/head-pulls-${run_id}.json"
@@ -464,16 +467,38 @@ verify_candidate_run() {
     local head_pulls_verdict
     if ! head_pulls_verdict="$(jq -r \
       --arg repo "$REPO" \
+      --arg target_sha "$target_sha" \
       --argjson pr_num "$pr_num" \
       '
+      def is_target_main_pr:
+        type == "object"
+        and .number == $pr_num
+        and .base != null
+        and .base.ref == "main"
+        and .base.repo != null
+        and .base.repo.full_name == $repo
+        and .head != null
+        and .head.sha == $target_sha;
+      def is_merged_dev_ancestor_pr:
+        type == "object"
+        and .number != $pr_num
+        and .state == "closed"
+        and (.merged_at | type == "string" and length > 0)
+        and .merge_commit_sha == $target_sha
+        and .base != null
+        and .base.ref == "dev"
+        and .base.repo != null
+        and .base.repo.full_name == $repo
+        and .head != null
+        and .head.sha != $target_sha
+        and .head.repo != null
+        and .head.repo.full_name == $repo
+        and .head.repo.fork == false;
       if (type != "array" or length == 0) then
         "FAIL\tno PRs associated with head commit while run.pull_requests is empty"
-      elif (all(.[]; type == "object"
-                and .number == $pr_num
-                and .base != null
-                and .base.ref == "main"
-                and .base.repo != null
-                and .base.repo.full_name == $repo) | not) then
+      elif (any(.[]; is_target_main_pr) | not) then
+        "FAIL\thead commit pulls do not include target main PR #\($pr_num) while run.pull_requests is empty"
+      elif (all(.[]; is_target_main_pr or is_merged_dev_ancestor_pr) | not) then
         "FAIL\thead commit has competing or non-main PR(s) while run.pull_requests is empty"
       else
         "OK"

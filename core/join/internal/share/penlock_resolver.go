@@ -43,13 +43,143 @@ func ResolveShareCoreNodePubKey(st *ipnstate.Status) ([penlock.PubKeySize]byte, 
 type PenLockVerifier interface {
 	IsLocked() bool
 	VerifyShareCaller(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error)
+	VerifySubPenAccess(slug, memberID string, nowUnix int64) error
+	KnownSubPenForLabel(label string) bool
 	CoreNodePubKey() [penlock.PubKeySize]byte
+}
+
+// SubPenAccessChecker verifies sub-pen membership for unlocked pens on hostd.
+// Implementations return HTTP status 200 on allow, 403 on unauthorized/deleted,
+// and 503 when membership state is unavailable or past its hard staleness cap.
+type SubPenAccessChecker interface {
+	VerifyUnlockedSubPenAccess(ctx context.Context, subPen, handle string) (int, error)
+	KnownSubPenForLabel(label string) bool
+}
+
+// subPenLabelLoader is an optional interface implemented by unlocked sub-pen
+// caches to ensure initial sub-pen metadata has been loaded before deciding
+// whether a 2-label share with empty configuredSubPen targets a sub-pen.
+type subPenLabelLoader interface {
+	EnsureKnownSubPensLoaded(ctx context.Context) error
 }
 
 // PenLockSyncer is an optional interface implemented by PenLockVerifier adapters
 // that support rate-limited on-demand Layer 2 state sync on retryable caller misses.
 type PenLockSyncer interface {
 	SyncPenLock(ctx context.Context) error
+}
+
+// PenLockOnDemandSyncer is an optional interface implemented by pen-scoped
+// PenLockVerifier adapters so all share routes on the same pen share a single
+// 10s on-demand sync coalescer and cooldown.
+type PenLockOnDemandSyncer interface {
+	TryOnDemandSync(ctx context.Context) bool
+}
+
+// PenLockOnDemandSyncGate coalesces concurrent on-demand Pen Lock syncs and
+// enforces a pen-scoped cooldown interval so retryable failures across N share
+// routes cannot amplify control-plane SyncPenLock calls.
+type PenLockOnDemandSyncGate struct {
+	syncFn   func(context.Context) error
+	nowFn    func() time.Time
+	interval time.Duration
+	timeout  time.Duration
+
+	mu         sync.Mutex
+	lastSyncAt time.Time
+	inFlight   chan struct{}
+}
+
+// NewPenLockOnDemandSyncGate constructs a pen-scoped on-demand sync coalescer
+// using shareOnDemandSyncInterval (10s) and shareOnDemandSyncTimeout (10s).
+func NewPenLockOnDemandSyncGate(syncFn func(context.Context) error, nowFn func() time.Time) *PenLockOnDemandSyncGate {
+	return &PenLockOnDemandSyncGate{
+		syncFn:   syncFn,
+		nowFn:    nowFn,
+		interval: shareOnDemandSyncInterval,
+		timeout:  shareOnDemandSyncTimeout,
+	}
+}
+
+// TryOnDemandSync runs at most one coalesced SyncPenLock per cooldown interval.
+// It returns true if a sync completed (either newly started or coalesced onto
+// an in-flight sync) before reqCtx was canceled.
+func (g *PenLockOnDemandSyncGate) TryOnDemandSync(reqCtx context.Context) bool {
+	if g == nil || g.syncFn == nil {
+		return false
+	}
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	g.mu.Lock()
+	if waitCh := g.inFlight; waitCh != nil {
+		g.mu.Unlock()
+		select {
+		case <-waitCh:
+			return true
+		case <-reqCtx.Done():
+			return false
+		}
+	}
+	now := time.Now()
+	if g.nowFn != nil {
+		now = g.nowFn()
+	}
+	if !g.lastSyncAt.IsZero() && now.Sub(g.lastSyncAt) < g.interval {
+		g.mu.Unlock()
+		return false
+	}
+	g.lastSyncAt = now
+	done := make(chan struct{})
+	g.inFlight = done
+	g.mu.Unlock()
+
+	syncCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), g.timeout)
+	go func() {
+		defer func() {
+			cancel()
+			g.mu.Lock()
+			g.inFlight = nil
+			g.mu.Unlock()
+			close(done)
+		}()
+		_ = g.syncFn(syncCtx)
+	}()
+
+	select {
+	case <-done:
+		return true
+	case <-reqCtx.Done():
+		return false
+	}
+}
+
+type penLockOnDemandSyncVerifier struct {
+	PenLockVerifier
+	gate *PenLockOnDemandSyncGate
+}
+
+func (v *penLockOnDemandSyncVerifier) TryOnDemandSync(ctx context.Context) bool {
+	if v == nil || v.gate == nil {
+		return false
+	}
+	return v.gate.TryOnDemandSync(ctx)
+}
+
+func (v *penLockOnDemandSyncVerifier) SyncPenLock(ctx context.Context) error {
+	if v == nil || v.gate == nil || v.gate.syncFn == nil {
+		return nil
+	}
+	return v.gate.syncFn(ctx)
+}
+
+// WrapPenLockOnDemandSyncer attaches a pen-scoped on-demand sync gate to v so
+// all share handlers mounted on the same pen share one 10s sync coalescer.
+func WrapPenLockOnDemandSyncer(v PenLockVerifier, gate *PenLockOnDemandSyncGate) PenLockVerifier {
+	if v == nil || gate == nil {
+		return v
+	}
+	return &penLockOnDemandSyncVerifier{PenLockVerifier: v, gate: gate}
 }
 
 type penLockSyncVerifier struct {
@@ -84,6 +214,39 @@ func isRetryableSharePenLockErr(err error) bool {
 		errors.Is(err, verify.ErrUnknownAuthorityKey) ||
 		errors.Is(err, verify.ErrAuthorityNotReady) ||
 		errors.Is(err, penlockrt.ErrTKAStillSyncing)
+}
+
+func isRetryableSubPenPenLockErr(err error) bool {
+	return isRetryableSharePenLockErr(err) ||
+		errors.Is(err, verify.ErrSubPenNotFound) ||
+		errors.Is(err, verify.ErrSubPenAccessDenied) ||
+		errors.Is(err, verify.ErrSubPenSeqConflict)
+}
+
+// ExtractRouteSubPenLabel returns the 2nd DNS label (<label2>) of a 2-label
+// relative hostname <label0>.<label2>.<zone> directly without rejecting
+// reserved <label0> labels, so KnownSubPenForLabel checks fail closed even if
+// <label0> is a reserved label.
+func ExtractRouteSubPenLabel(route, zone string) string {
+	route = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(route), "."))
+	zone = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zone), "."))
+	if route == "" || zone == "" {
+		return ""
+	}
+	suffix := "." + zone
+	if !strings.HasSuffix(route, suffix) || len(route) <= len(suffix) {
+		return ""
+	}
+	rel := strings.TrimSuffix(route, suffix)
+	labels := strings.Split(rel, ".")
+	if len(labels) != 2 || labels[0] == "" || labels[1] == "" {
+		return ""
+	}
+	return labels[1]
+}
+
+func extractRouteSubPenLabel(route, zone string) string {
+	return ExtractRouteSubPenLabel(route, zone)
 }
 
 type pinnedPeerNodeKeyCtxKey struct{}
@@ -495,11 +658,11 @@ func PenLockConnContext(node *tsnet.Server, verifier PenLockVerifier) func(ctx c
 
 func penLockConnContextWithLookup(verifier PenLockVerifier, lookup peerLookupFunc) func(ctx context.Context, c net.Conn) context.Context {
 	return func(ctx context.Context, c net.Conn) context.Context {
+		if c != nil {
+			ctx = withPinnedPeerCloser(ctx, func() { ForceCloseConn(c) })
+		}
 		if verifier == nil || !verifier.IsLocked() {
 			return ctx
-		}
-		if c != nil {
-			ctx = withPinnedPeerCloser(ctx, func() { _ = c.Close() })
 		}
 		if lookup != nil {
 			ctx = withPinnedPeerLookup(ctx, lookup)
@@ -568,7 +731,22 @@ func rejectPenLock(w http.ResponseWriter, r *http.Request, status int, msg strin
 	closePinnedPeerConn(r.Context())
 }
 
-func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier PenLockVerifier, lookup peerLookupFunc, nowFn func() time.Time, sessions *SessionTracker, route string) http.Handler {
+func wrapWithPenLockAndLookup(
+	inner http.Handler,
+	identityHeaders bool,
+	verifier PenLockVerifier,
+	lookup peerLookupFunc,
+	resolve PeerResolver,
+	nowFn func() time.Time,
+	sessions *SessionTracker,
+	route string,
+	zone string,
+	configuredSubPen string,
+	subPenChecker SubPenAccessChecker,
+) http.Handler {
+	configuredSubPen = strings.ToLower(strings.TrimSpace(configuredSubPen))
+	routeLabel2 := extractRouteSubPenLabel(route, zone)
+
 	wrapSession := func(next http.Handler) http.Handler {
 		if sessions == nil {
 			return next
@@ -586,66 +764,142 @@ func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier
 			next.ServeHTTP(WrapHijackTrackingWriter(w, sess), r)
 		})
 	}
-	if verifier == nil {
+	if verifier == nil && configuredSubPen == "" && (subPenChecker == nil || routeLabel2 == "") {
 		return wrapSession(inner)
 	}
-	var (
-		syncer, _  = verifier.(PenLockSyncer)
-		syncMu     sync.Mutex
-		lastSyncAt time.Time
-		inFlight   chan struct{}
-	)
-	tryOnDemandSync := func(reqCtx context.Context) bool {
-		if syncer == nil {
-			return false
+	var tryOnDemandSync func(context.Context) bool
+	if verifier != nil {
+		if od, ok := verifier.(PenLockOnDemandSyncer); ok {
+			tryOnDemandSync = od.TryOnDemandSync
+		} else if syncer, ok := verifier.(PenLockSyncer); ok {
+			gate := NewPenLockOnDemandSyncGate(syncer.SyncPenLock, nowFn)
+			tryOnDemandSync = gate.TryOnDemandSync
 		}
-		if reqCtx == nil {
-			reqCtx = context.Background()
-		}
-		syncMu.Lock()
-		if waitCh := inFlight; waitCh != nil {
-			syncMu.Unlock()
-			select {
-			case <-waitCh:
-				return true
-			case <-reqCtx.Done():
-				return false
+	}
+	if tryOnDemandSync == nil {
+		tryOnDemandSync = func(context.Context) bool { return false }
+	}
+	rejectShareCallerErr := func(w http.ResponseWriter, r *http.Request, nodePub [penlock.PubKeySize]byte, err error) {
+		switch {
+		case errors.Is(err, verify.ErrRevLogGap):
+			if sessions != nil {
+				sessions.ClosePeer(nodePub)
 			}
-		}
-		now := time.Now()
-		if nowFn != nil {
-			now = nowFn()
-		}
-		if !lastSyncAt.IsZero() && now.Sub(lastSyncAt) < shareOnDemandSyncInterval {
-			syncMu.Unlock()
-			return false
-		}
-		lastSyncAt = now
-		done := make(chan struct{})
-		inFlight = done
-		syncMu.Unlock()
-
-		syncCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), shareOnDemandSyncTimeout)
-		go func() {
-			defer func() {
-				cancel()
-				syncMu.Lock()
-				inFlight = nil
-				syncMu.Unlock()
-				close(done)
-			}()
-			_ = syncer.SyncPenLock(syncCtx)
-		}()
-
-		select {
-		case <-done:
-			return true
-		case <-reqCtx.Done():
-			return false
+			rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable: revocation log gap")
+		case errors.Is(err, verify.ErrClockUnsynced):
+			rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable: clock unsynced")
+		case errors.Is(err, penlockrt.ErrLockPinViolation):
+			if sessions != nil {
+				sessions.CloseAll()
+			}
+			rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable")
+		case errors.Is(err, verify.ErrAuthorityNotReady):
+			rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable")
+		default:
+			if sessions != nil {
+				sessions.ClosePeer(nodePub)
+			}
+			rejectPenLock(w, r, http.StatusForbidden, "forbidden")
 		}
 	}
 	return wrapSession(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !verifier.IsLocked() {
+		if verifier == nil || !verifier.IsLocked() {
+			effSubPen := configuredSubPen
+			if effSubPen == "" && routeLabel2 != "" && subPenChecker != nil {
+				if subPenChecker.KnownSubPenForLabel(routeLabel2) {
+					effSubPen = routeLabel2
+				} else if loader, ok := subPenChecker.(subPenLabelLoader); ok {
+					if lerr := loader.EnsureKnownSubPensLoaded(r.Context()); lerr != nil {
+						rejectPenLock(w, r, http.StatusServiceUnavailable, "sub-pen access verification unavailable")
+						return
+					}
+					if subPenChecker.KnownSubPenForLabel(routeLabel2) {
+						effSubPen = routeLabel2
+					}
+				}
+			}
+			if effSubPen == "" {
+				inner.ServeHTTP(w, r)
+				return
+			}
+			// Unlocked-pen sub-pen enforcement: fail closed on missing checker,
+			// non-mesh or shared core IP, netmap/WhoIs invariants, tagged/server/expired
+			// peer, or empty WhoIs handle.
+			if subPenChecker == nil {
+				rejectPenLock(w, r, http.StatusServiceUnavailable, "sub-pen access verification unavailable")
+				return
+			}
+			remoteIP, rerr := parseRemoteIPv4(r.RemoteAddr)
+			if rerr != nil || remoteIP == penCoreIPv4 || !link.InMeshRanges(remoteIP) {
+				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+			reqLookup := lookup
+			if reqLookup == nil {
+				reqLookup = pinnedPeerLookup(r.Context())
+			}
+			var (
+				id      *PeerIdentity
+				nodePub [penlock.PubKeySize]byte
+			)
+			if reqLookup != nil {
+				qctx, qcancel := context.WithTimeout(r.Context(), 2*time.Second)
+				st, who, lerr := reqLookup(qctx, r.RemoteAddr)
+				qcancel()
+				if lerr != nil || who == nil || who.Node == nil {
+					rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+					return
+				}
+				if st != nil {
+					pub, verr := verifyWhoIsForPeer(st, who, remoteIP, [penlock.PubKeySize]byte{})
+					if verr != nil {
+						rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+						return
+					}
+					nodePub = pub
+				} else {
+					if who.Node.UnsignedPeerAPIOnly || who.Node.IsTagged() || len(who.Node.Tags) > 0 || who.Node.Expired {
+						rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+						return
+					}
+					if !who.Node.Key.IsZero() {
+						nodePub = penlock.NodePublicBytes(who.Node.Key)
+					}
+				}
+				id = PeerIdentityFromWhoIs(r.RemoteAddr, who)
+			} else if resolve != nil {
+				qctx, qcancel := context.WithTimeout(r.Context(), 2*time.Second)
+				rid, rerr := resolve(qctx, r.RemoteAddr)
+				qcancel()
+				if rerr != nil {
+					rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+					return
+				}
+				id = rid
+			}
+			if id == nil || id.Handle == "" || len(id.Tags) > 0 {
+				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+			handle := strings.ToLower(strings.TrimSpace(id.Handle))
+			if sess := TrackedSessionFromContext(r.Context()); sess != nil {
+				if !sess.BindRoutePeer(effSubPen, nodePub, handle) {
+					rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+					return
+				}
+			}
+			status, cerr := subPenChecker.VerifyUnlockedSubPenAccess(r.Context(), effSubPen, handle)
+			if cerr != nil || status != http.StatusOK {
+				if status == http.StatusServiceUnavailable {
+					rejectPenLock(w, r, http.StatusServiceUnavailable, "sub-pen access verification unavailable")
+				} else {
+					rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				}
+				return
+			}
+			if identityHeaders {
+				r = r.WithContext(context.WithValue(r.Context(), shareIdentityCtxKey{}, id))
+			}
 			inner.ServeHTTP(w, r)
 			return
 		}
@@ -712,6 +966,10 @@ func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier
 		}
 		vd, err := verifier.VerifyShareCaller(nodePub, now.Unix())
 		if err != nil && isRetryableSharePenLockErr(err) && tryOnDemandSync(r.Context()) {
+			if !verifier.IsLocked() || r.Context().Err() != nil {
+				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
 			now = time.Now()
 			if nowFn != nil {
 				now = nowFn()
@@ -719,27 +977,7 @@ func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier
 			vd, err = verifier.VerifyShareCaller(nodePub, now.Unix())
 		}
 		if err != nil {
-			switch {
-			case errors.Is(err, verify.ErrRevLogGap):
-				if sessions != nil {
-					sessions.ClosePeer(nodePub)
-				}
-				rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable: revocation log gap")
-			case errors.Is(err, verify.ErrClockUnsynced):
-				rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable: clock unsynced")
-			case errors.Is(err, penlockrt.ErrLockPinViolation):
-				if sessions != nil {
-					sessions.CloseAll()
-				}
-				rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable")
-			case errors.Is(err, verify.ErrAuthorityNotReady):
-				rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable")
-			default:
-				if sessions != nil {
-					sessions.ClosePeer(nodePub)
-				}
-				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
-			}
+			rejectShareCallerErr(w, r, nodePub, err)
 			return
 		}
 		// Unconditionally enforce kind == "personal" and exact 32-byte node_pubkey match.
@@ -762,9 +1000,85 @@ func wrapWithPenLockAndLookup(inner http.Handler, identityHeaders bool, verifier
 			}
 		}
 
+		// Enforce sub-pen membership whenever spec.SubPen is configured OR
+		// label2 of a 2-label FQDN matches any known SubPenPolicy / RevTargetSubPen
+		// (fail-closed even if spec.SubPen == "").
+		effSubPen := configuredSubPen
+		if effSubPen == "" && routeLabel2 != "" && verifier.KnownSubPenForLabel(routeLabel2) {
+			effSubPen = routeLabel2
+		}
+
 		if sess := TrackedSessionFromContext(r.Context()); sess != nil {
-			if !sess.BindPeer(nodePub, vd.Attestation.MemberID) {
+			if !sess.BindRoutePeer(effSubPen, nodePub, vd.Attestation.MemberID) {
 				rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				return
+			}
+		}
+
+		if effSubPen != "" {
+			spNow := time.Now()
+			if nowFn != nil {
+				spNow = nowFn()
+			}
+			spErr := verifier.VerifySubPenAccess(effSubPen, vd.Attestation.MemberID, spNow.Unix())
+			if spErr != nil && isRetryableSubPenPenLockErr(spErr) && tryOnDemandSync(r.Context()) {
+				if !verifier.IsLocked() || r.Context().Err() != nil {
+					rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+					return
+				}
+				spNow = time.Now()
+				if nowFn != nil {
+					spNow = nowFn()
+				}
+				// Re-run VerifyShareCaller after on-demand sync so a newly fetched
+				// device/member revocation or expiry is enforced before admission.
+				reVD, reErr := verifier.VerifyShareCaller(nodePub, spNow.Unix())
+				if reErr != nil {
+					rejectShareCallerErr(w, r, nodePub, reErr)
+					return
+				}
+				if reVD.Attestation.Kind != penlock.KindPersonal ||
+					len(reVD.Attestation.NodePubKey) != penlock.PubKeySize ||
+					!bytes.Equal(reVD.Attestation.NodePubKey, nodePub[:]) {
+					rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+					return
+				}
+				if liveWho != nil && liveWho.UserProfile != nil {
+					whoHandle := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(liveWho.UserProfile.LoginName)), "@")
+					attestedHandle := strings.ToLower(strings.TrimSpace(reVD.Attestation.Handle))
+					if whoHandle != "" && whoHandle != attestedHandle {
+						rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+						return
+					}
+				}
+				vd = reVD
+				if sess := TrackedSessionFromContext(r.Context()); sess != nil {
+					if !sess.BindRoutePeer(effSubPen, nodePub, vd.Attestation.MemberID) {
+						rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+						return
+					}
+				}
+				spErr = verifier.VerifySubPenAccess(effSubPen, vd.Attestation.MemberID, spNow.Unix())
+			}
+			if spErr != nil {
+				switch {
+				case errors.Is(spErr, verify.ErrRevLogGap):
+					if sessions != nil {
+						sessions.ClosePeer(nodePub)
+					}
+					rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable: revocation log gap")
+				case errors.Is(spErr, verify.ErrClockUnsynced):
+					rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable: clock unsynced")
+				case errors.Is(spErr, penlockrt.ErrLockPinViolation):
+					if sessions != nil {
+						sessions.CloseAll()
+					}
+					rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable")
+				case errors.Is(spErr, verify.ErrAuthorityNotReady):
+					rejectPenLock(w, r, http.StatusServiceUnavailable, "pen lock verification unavailable")
+				default:
+					rejectPenLock(w, r, http.StatusForbidden, "forbidden")
+				}
 				return
 			}
 		}

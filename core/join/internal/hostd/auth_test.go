@@ -67,6 +67,10 @@ func (s *consoleStubVerifier) VerifyDevice(nodePub [penlock.PubKeySize]byte, now
 	}
 	return s.VerifyShareCaller(nodePub, nowUnix)
 }
+func (s *consoleStubVerifier) VerifySubPenAccess(string, string, int64) error {
+	return verify.ErrSubPenNotFound
+}
+func (s *consoleStubVerifier) KnownSubPenForLabel(string) bool { return false }
 
 // minimalStubVerifier intentionally implements ONLY share.PenLockVerifier
 // (without LockPinViolation()) to verify ErrLockPinViolation returned from
@@ -84,6 +88,10 @@ func (s *minimalStubVerifier) CoreNodePubKey() [penlock.PubKeySize]byte {
 func (s *minimalStubVerifier) VerifyShareCaller(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
 	return s.fn(nodePub, nowUnix)
 }
+func (s *minimalStubVerifier) VerifySubPenAccess(string, string, int64) error {
+	return verify.ErrSubPenNotFound
+}
+func (s *minimalStubVerifier) KnownSubPenForLabel(string) bool { return false }
 
 func mustTestUUIDv7(t *testing.T) string {
 	t.Helper()

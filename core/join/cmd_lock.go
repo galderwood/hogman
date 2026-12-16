@@ -81,6 +81,7 @@ type LockInitResult struct {
 	SAS                  penlock.SAS
 	DisablementSecretHex string
 	BackupKeyHint        string
+	Warnings             []string
 }
 
 // LockInviteResult describes a newly minted non-URL Pen Lock invite token.
@@ -250,27 +251,30 @@ type LockRemoveKeyPlan struct {
 	AffectedMemberDelegations  []string
 	AffectedDeviceAttestations []string
 	AffectedSiteAttestations   []string
+	AffectedSubPenPolicies     []string
 	AffectedSigCredentials     []string
 }
 
 // LockRemoveKeyResult summarizes a completed authority-key removal.
 type LockRemoveKeyResult struct {
-	PenZone               string
-	KeyID                 string
-	Reason                string
-	TKAHead               string
-	SAS                   penlock.SAS
-	CarriedForwardCount   int
-	ResignedDelegations   int
-	ResignedDevices       int
-	ResignedSites         int
-	RevokedDelegations    int
-	RevokedDevices        int
-	RevokedSites          int
-	RotatedSigCredentials int
-	DirectPushAttempted   int
-	DirectPushSucceeded   int
-	FailedDirectPushHosts []string
+	PenZone                string
+	KeyID                  string
+	Reason                 string
+	TKAHead                string
+	SAS                    penlock.SAS
+	CarriedForwardCount    int
+	ResignedDelegations    int
+	ResignedDevices        int
+	ResignedSites          int
+	ResignedSubPenPolicies int
+	RevokedDelegations     int
+	RevokedDevices         int
+	RevokedSites           int
+	AffectedSubPenPolicies []string
+	RotatedSigCredentials  int
+	DirectPushAttempted    int
+	DirectPushSucceeded    int
+	FailedDirectPushHosts  []string
 }
 
 // LockRelinkServer describes one surviving kind=="server" node displayed for
@@ -383,22 +387,32 @@ type LockReviveSite struct {
 	ExpiredAt time.Time
 }
 
+// LockReviveSubPen describes one sub-pen policy included in a post-180d revival roster.
+type LockReviveSubPen struct {
+	Slug        string
+	PolicySeq   uint64
+	MemberCount int
+	ExpiredAt   time.Time
+}
+
 // LockRevivePlan holds the full C8 roster displayed before explicit confirmation.
 type LockRevivePlan struct {
-	PenZone string
-	Members []LockReviveMember
-	Devices []LockReviveDevice
-	Sites   []LockReviveSite
+	PenZone        string
+	Members        []LockReviveMember
+	Devices        []LockReviveDevice
+	Sites          []LockReviveSite
+	SubPenPolicies []LockReviveSubPen
 }
 
 // LockReviveResult summarizes a completed C8 revival ceremony.
 type LockReviveResult struct {
-	PenZone         string
-	ResignedMembers int
-	ResignedDevices int
-	ResignedSites   int
-	NewExpiresAt    time.Time
-	TKAHead         string
+	PenZone                string
+	ResignedMembers        int
+	ResignedDevices        int
+	ResignedSites          int
+	ResignedSubPenPolicies int
+	NewExpiresAt           time.Time
+	TKAHead                string
 }
 
 // lockService abstracts Pen Lock owner operations so CLI flows can be unit-tested
@@ -799,6 +813,11 @@ func (r *lockRunner) runInit(ctx context.Context, pen string, confirmInit bool) 
 	}
 	r.ui.Say("  • Store your owner disablement secret offline; the control server never stores or recovers it.")
 	r.ui.Say("  • Add a second owner device (phone or second computer) as a backup authority key right away.")
+	for _, w := range res.Warnings {
+		if clean := strings.TrimSpace(w); clean != "" {
+			r.ui.Say("\n⚠ WARNING: %s", clean)
+		}
+	}
 	// M-3 two-phase ack: clear pending_penlock_init.json strictly AFTER the
 	// disablement secret has been displayed to the operator.
 	if ackErr := r.svc.AckInit(ctx, qPen); ackErr != nil {
@@ -1481,7 +1500,11 @@ func (r *lockRunner) runRemoveKey(ctx context.Context, pen, rawKeyID, rawReason,
 			len(plan.AffectedDeviceAttestations), formatListOrNone(plan.AffectedDeviceAttestations))
 		r.ui.Say("  4. Revoke affected SiteAttestations signed by stolen key (%d): %s",
 			len(plan.AffectedSiteAttestations), formatListOrNone(plan.AffectedSiteAttestations))
-		r.ui.Say("  5. Rotate SigCredentials (%d): %s",
+		if len(plan.AffectedSubPenPolicies) > 0 {
+			r.ui.Say("  5. SubPenPolicies signed by stolen key (%d, invalidated on TKA removal): %s",
+				len(plan.AffectedSubPenPolicies), formatListOrNone(plan.AffectedSubPenPolicies))
+		}
+		r.ui.Say("  6. Rotate SigCredentials (%d): %s",
 			len(plan.AffectedSigCredentials), formatListOrNone(plan.AffectedSigCredentials))
 
 		if len(carryHashesFlag) > 0 {
@@ -1507,6 +1530,9 @@ func (r *lockRunner) runRemoveKey(ctx context.Context, pen, rawKeyID, rawReason,
 		r.ui.Say("  • Active MemberDelegations to re-sign:           %d", len(plan.AffectedMemberDelegations))
 		r.ui.Say("  • Active DeviceAttestations to re-sign:          %d", len(plan.AffectedDeviceAttestations))
 		r.ui.Say("  • Active SiteAttestations to re-sign:            %d", len(plan.AffectedSiteAttestations))
+		if len(plan.AffectedSubPenPolicies) > 0 {
+			r.ui.Say("  • Active SubPenPolicies to re-sign:              %d", len(plan.AffectedSubPenPolicies))
+		}
 	}
 
 	sasVerified := false
@@ -1567,10 +1593,16 @@ func (r *lockRunner) runRemoveKey(ctx context.Context, pen, rawKeyID, rawReason,
 	if reason == RemoveKeyReasonStolen {
 		r.ui.Say("  Revoked artifacts: %d MemberDelegation(s), %d DeviceAttestation(s), %d SiteAttestation(s)",
 			res.RevokedDelegations, res.RevokedDevices, res.RevokedSites)
+		if len(res.AffectedSubPenPolicies) > 0 {
+			r.ui.Say("  Affected SubPenPolicies (invalidated on TKA removal): %s", formatListOrNone(res.AffectedSubPenPolicies))
+		}
 		r.ui.Say("  Rotated creds:    %d SigCredential(s)", res.RotatedSigCredentials)
 	} else {
 		r.ui.Say("  Re-signed before removal: %d MemberDelegation(s), %d DeviceAttestation(s), %d SiteAttestation(s)",
 			res.ResignedDelegations, res.ResignedDevices, res.ResignedSites)
+		if res.ResignedSubPenPolicies > 0 {
+			r.ui.Say("  Re-signed SubPenPolicies: %d", res.ResignedSubPenPolicies)
+		}
 	}
 	r.reportDirectWGPush(res.DirectPushAttempted, res.DirectPushSucceeded, res.FailedDirectPushHosts)
 	return nil
@@ -2032,8 +2064,8 @@ func (r *lockRunner) runRevive(ctx context.Context, pen string) error {
 		return errorf("no revival roster returned")
 	}
 
-	if len(plan.Members) == 0 && len(plan.Devices) == 0 && len(plan.Sites) == 0 {
-		r.ui.Say("No expired members, devices, or sites require revival on %s.", lockPenLabel(plan.PenZone))
+	if len(plan.Members) == 0 && len(plan.Devices) == 0 && len(plan.Sites) == 0 && len(plan.SubPenPolicies) == 0 {
+		r.ui.Say("No expired members, devices, sites, or sub-pen policies require revival on %s.", lockPenLabel(plan.PenZone))
 		return nil
 	}
 
@@ -2058,6 +2090,16 @@ func (r *lockRunner) runRevive(ctx context.Context, pen string) error {
 		}
 		r.ui.Say("  - %s (owner: %s, node: %s, expired: %s)", s.FQDN, orDash(s.Handle), orDash(s.NodeKey), exp)
 	}
+	if len(plan.SubPenPolicies) > 0 {
+		r.ui.Say("\nSub-pen policies to re-sign (%d):", len(plan.SubPenPolicies))
+		for _, sp := range plan.SubPenPolicies {
+			exp := "-"
+			if !sp.ExpiredAt.IsZero() {
+				exp = sp.ExpiredAt.UTC().Format(time.RFC3339)
+			}
+			r.ui.Say("  - %s (seq: %d, members: %d, expired: %s)", sp.Slug, sp.PolicySeq, sp.MemberCount, exp)
+		}
+	}
 
 	// C8 explicit confirmation: NEVER silent, NEVER bypassed by --yes.
 	if !r.ui.IsTerminal() {
@@ -2065,6 +2107,10 @@ func (r *lockRunner) runRevive(ctx context.Context, pen string) error {
 	}
 	prompt := fmt.Sprintf("Explicitly re-sign these %d member(s), %d device(s), and %d site(s) on %s?",
 		len(plan.Members), len(plan.Devices), len(plan.Sites), lockPenLabel(plan.PenZone))
+	if len(plan.SubPenPolicies) > 0 {
+		prompt = fmt.Sprintf("Explicitly re-sign these %d member(s), %d device(s), %d site(s), and %d sub-pen policy(ies) on %s?",
+			len(plan.Members), len(plan.Devices), len(plan.Sites), len(plan.SubPenPolicies), lockPenLabel(plan.PenZone))
+	}
 	if !r.ui.Confirm(prompt) {
 		return errorf("aborted: revive cancelled; nothing was re-signed")
 	}
@@ -2076,8 +2122,13 @@ func (r *lockRunner) runRevive(ctx context.Context, pen string) error {
 	if res == nil {
 		return errorf("revive returned empty result")
 	}
-	r.ui.Say("\n✓ Revived %s: re-signed %d member(s), %d device(s), %d site(s)",
-		orDash(res.PenZone), res.ResignedMembers, res.ResignedDevices, res.ResignedSites)
+	if res.ResignedSubPenPolicies > 0 {
+		r.ui.Say("\n✓ Revived %s: re-signed %d member(s), %d device(s), %d site(s), %d sub-pen policy(ies)",
+			orDash(res.PenZone), res.ResignedMembers, res.ResignedDevices, res.ResignedSites, res.ResignedSubPenPolicies)
+	} else {
+		r.ui.Say("\n✓ Revived %s: re-signed %d member(s), %d device(s), %d site(s)",
+			orDash(res.PenZone), res.ResignedMembers, res.ResignedDevices, res.ResignedSites)
+	}
 	if !res.NewExpiresAt.IsZero() {
 		r.ui.Say("  New expiry:       %s", res.NewExpiresAt.UTC().Format(time.RFC3339))
 	}

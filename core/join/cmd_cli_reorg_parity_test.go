@@ -99,7 +99,7 @@ func TestCLIHelpGroupLayoutAndRemovedAliases(t *testing.T) {
 	// Verify expected visible commands appear under root help.
 	for _, cmd := range []string{
 		"join", "ui", "status",
-		"members", "devices", "servers", "sites", "pending", "activity", "pen",
+		"members", "devices", "servers", "sites", "subpens", "pending", "activity", "pen",
 		"share",
 		"start", "restart", "leave", "leave-all", "update", "uninstall", "browser-setup", "version",
 		"lock", "doctor", "peers", "netcheck", "audit-certs",

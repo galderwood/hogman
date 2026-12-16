@@ -21,17 +21,23 @@ import (
 )
 
 type fakePenViewService struct {
-	overview       *agent.DashboardOverviewDTO
-	err            error
-	gotPen         string
-	addDeviceFn    func(ctx context.Context, pen string) (string, *agent.DashboardAddDeviceResp, error)
-	rejectNodeFn   func(ctx context.Context, pen string, req agent.DashboardRejectNodeReq) (string, *agent.DashboardRejectNodeResp, error)
-	removeDeviceFn func(ctx context.Context, pen string, deviceID int64) (string, *agent.DashboardRemoveDeviceResp, error)
-	renameSiteFn   func(ctx context.Context, pen, siteName, note string) (string, *agent.DashboardRenameSiteResp, error)
-	removeSiteFn   func(ctx context.Context, pen string, req agent.DashboardRemoveSiteReq) (string, *agent.DashboardRemoveSiteResp, error)
-	auditFn        func(ctx context.Context, pen string) (string, *agent.DashboardAuditResp, error)
-	billingRenewFn func(ctx context.Context, pen string) (string, *agent.DashboardRedirectURLResp, error)
-	penDeleteFn    func(ctx context.Context, pen, confirm string) (string, *agent.DashboardRedirectURLResp, error)
+	overview              *agent.DashboardOverviewDTO
+	err                   error
+	gotPen                string
+	addDeviceFn           func(ctx context.Context, pen string) (string, *agent.DashboardAddDeviceResp, error)
+	rejectNodeFn          func(ctx context.Context, pen string, req agent.DashboardRejectNodeReq) (string, *agent.DashboardRejectNodeResp, error)
+	removeDeviceFn        func(ctx context.Context, pen string, deviceID int64) (string, *agent.DashboardRemoveDeviceResp, error)
+	renameSiteFn          func(ctx context.Context, pen, siteName, note string) (string, *agent.DashboardRenameSiteResp, error)
+	removeSiteFn          func(ctx context.Context, pen string, req agent.DashboardRemoveSiteReq) (string, *agent.DashboardRemoveSiteResp, error)
+	auditFn               func(ctx context.Context, pen string) (string, *agent.DashboardAuditResp, error)
+	billingRenewFn        func(ctx context.Context, pen string) (string, *agent.DashboardRedirectURLResp, error)
+	penDeleteFn           func(ctx context.Context, pen, confirm string) (string, *agent.DashboardRedirectURLResp, error)
+	createSubPenFn        func(ctx context.Context, pen string, req agent.DashboardSubPenCreateReq) (string, *agent.DashboardSubPenResp, error)
+	updateSubPenFn        func(ctx context.Context, pen string, req agent.DashboardSubPenUpdateReq) (string, *agent.DashboardSubPenResp, error)
+	deleteSubPenFn        func(ctx context.Context, pen string, req agent.DashboardSubPenDeleteReq) (string, *agent.DashboardSubPenMutationResp, error)
+	addSubPenMemberFn     func(ctx context.Context, pen string, req agent.DashboardSubPenAddMemberReq) (string, *agent.DashboardSubPenResp, error)
+	removeSubPenMemberFn  func(ctx context.Context, pen string, req agent.DashboardSubPenRemoveMemberReq) (string, *agent.DashboardSubPenMutationResp, error)
+	setSubPenMemberRoleFn func(ctx context.Context, pen string, req agent.DashboardSubPenSetRoleReq) (string, *agent.DashboardSubPenResp, error)
 }
 
 func (f *fakePenViewService) Overview(_ context.Context, pen string) (*agent.DashboardOverviewDTO, error) {
@@ -104,6 +110,54 @@ func (f *fakePenViewService) PenDelete(ctx context.Context, pen, confirm string)
 		return f.penDeleteFn(ctx, pen, confirm)
 	}
 	return "", nil, errors.New("PenDelete not stubbed")
+}
+
+func (f *fakePenViewService) CreateSubPen(ctx context.Context, pen string, req agent.DashboardSubPenCreateReq) (string, *agent.DashboardSubPenResp, error) {
+	f.gotPen = pen
+	if f.createSubPenFn != nil {
+		return f.createSubPenFn(ctx, pen, req)
+	}
+	return "", nil, errors.New("CreateSubPen not stubbed")
+}
+
+func (f *fakePenViewService) UpdateSubPen(ctx context.Context, pen string, req agent.DashboardSubPenUpdateReq) (string, *agent.DashboardSubPenResp, error) {
+	f.gotPen = pen
+	if f.updateSubPenFn != nil {
+		return f.updateSubPenFn(ctx, pen, req)
+	}
+	return "", nil, errors.New("UpdateSubPen not stubbed")
+}
+
+func (f *fakePenViewService) DeleteSubPen(ctx context.Context, pen string, req agent.DashboardSubPenDeleteReq) (string, *agent.DashboardSubPenMutationResp, error) {
+	f.gotPen = pen
+	if f.deleteSubPenFn != nil {
+		return f.deleteSubPenFn(ctx, pen, req)
+	}
+	return "", nil, errors.New("DeleteSubPen not stubbed")
+}
+
+func (f *fakePenViewService) AddSubPenMember(ctx context.Context, pen string, req agent.DashboardSubPenAddMemberReq) (string, *agent.DashboardSubPenResp, error) {
+	f.gotPen = pen
+	if f.addSubPenMemberFn != nil {
+		return f.addSubPenMemberFn(ctx, pen, req)
+	}
+	return "", nil, errors.New("AddSubPenMember not stubbed")
+}
+
+func (f *fakePenViewService) RemoveSubPenMember(ctx context.Context, pen string, req agent.DashboardSubPenRemoveMemberReq) (string, *agent.DashboardSubPenMutationResp, error) {
+	f.gotPen = pen
+	if f.removeSubPenMemberFn != nil {
+		return f.removeSubPenMemberFn(ctx, pen, req)
+	}
+	return "", nil, errors.New("RemoveSubPenMember not stubbed")
+}
+
+func (f *fakePenViewService) SetSubPenMemberRole(ctx context.Context, pen string, req agent.DashboardSubPenSetRoleReq) (string, *agent.DashboardSubPenResp, error) {
+	f.gotPen = pen
+	if f.setSubPenMemberRoleFn != nil {
+		return f.setSubPenMemberRoleFn(ctx, pen, req)
+	}
+	return "", nil, errors.New("SetSubPenMemberRole not stubbed")
 }
 
 func assertNoSecretKeysInJSON(t *testing.T, raw string) {

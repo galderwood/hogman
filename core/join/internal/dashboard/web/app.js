@@ -34,6 +34,26 @@
   const SAFE_JOIN_ARG_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\/[a-z0-9_-]+(?:\.[a-z0-9_-]+)?$/i;
   const SAFE_DEVICE_JOIN_URL_RE = /^https:\/\/[a-z0-9.-]+\/join#[a-z0-9=_-]+$/i;
   const PUBKEY_HEX64_RE = /^[0-9a-f]{64}$/;
+  const SUBPEN_SLUG_RE = /^[a-z][a-z0-9-]{0,30}[a-z0-9]$/;
+  const RESERVED_SUBPEN_SLUGS = new Set([
+    "home",
+    "ns",
+    "control",
+    "derp",
+    "api",
+    "gate",
+    "www",
+    "my",
+    "nodes",
+    "registrar",
+    "search",
+    "join",
+    "admin",
+    "hogman",
+    "hog",
+    "pen",
+    "_acme-challenge",
+  ]);
 
   const AUDIT_ACTION_LABELS = Object.assign(Object.create(null), {
     "member.add": "member added",
@@ -62,6 +82,12 @@
     "name.claim": "site added",
     "name.note": "site note updated",
     "name.release": "site removed",
+    "subpen.create": "sub-pen created",
+    "subpen.update": "sub-pen updated",
+    "subpen.delete": "sub-pen deleted",
+    "subpen.member_add": "added to sub-pen",
+    "subpen.member_remove": "removed from sub-pen",
+    "subpen.member_role": "sub-pen role changed",
     "acme.eab": "cert fallback issued",
     "pen.delete.token": "delete link created",
     "code_hmac.reconcile": "codes expired after key rotation",
@@ -73,8 +99,23 @@
     pens: [],
     activeZone: "",
     activeView: "home",
+    activeSubPenSlug: "",
     machineReturnView: "home",
+    machineReturnSubPen: "",
     overview: null,
+    // Sub-pen view & modal state
+    subpenEditOpen: false,
+    subpenDeleteOpen: false,
+    subpenDeleteTarget: "",
+    subpenDeleteForce: false,
+    subpenDeleteShownShareCount: 0,
+    subpenMemberSearch: "",
+    subpenPendingForceRemove: null, // { slug, handle, isSelf, activeShares }
+    subpenFeedback: null, // { slug, text }
+    createSubPenSlugDirty: false,
+    createSubPenSelectedMembers: new Set(),
+    createSubPenMemberFilter: "",
+    createSubPenInFlight: false,
     // Unified cross-pen "My Servers" state
     myServers: [],
     myServersById: new Map(),
@@ -165,12 +206,17 @@
     badgeMyServers: document.getElementById("badge-my-servers"),
     badgeServers: document.getElementById("badge-servers"),
     badgeDevices: document.getElementById("badge-devices"),
+    sidebarSubpens: document.getElementById("sidebar-subpens"),
+    sidebarSubpenNewBtn: document.getElementById("sidebar-subpen-new-btn"),
+    sidebarSubpensList: document.getElementById("sidebar-subpens-list"),
+    sidebarSubpenHint: document.getElementById("sidebar-subpen-hint"),
 
     billingBanner: document.getElementById("billing-banner"),
     nonSignerBanner: document.getElementById("non-signer-banner"),
 
     viewMyServers: document.getElementById("view-my-servers"),
     viewHome: document.getElementById("view-home"),
+    viewSubpen: document.getElementById("view-subpen"),
     viewServers: document.getElementById("view-servers"),
     viewDevices: document.getElementById("view-devices"),
     viewMembers: document.getElementById("view-members"),
@@ -181,9 +227,61 @@
     myServersError: document.getElementById("my-servers-error"),
     myServersList: document.getElementById("my-servers-list"),
 
-    // Home view
+    // Home / Overview view
     homeServersList: document.getElementById("home-servers-list"),
+    sitesHeading: document.getElementById("sites-heading"),
     sitesList: document.getElementById("sites-list"),
+    homeSubpensSection: document.getElementById("home-subpens-section"),
+    homeSubpenNewBtn: document.getElementById("home-subpen-new-btn"),
+    homeSubpensGrid: document.getElementById("home-subpens-grid"),
+
+    // Sub-pen detail view
+    subpenBreadcrumbPen: document.getElementById("subpen-breadcrumb-pen"),
+    subpenBreadcrumbSlug: document.getElementById("subpen-breadcrumb-slug"),
+    subpenTitle: document.getElementById("subpen-title"),
+    subpenSlugBadge: document.getElementById("subpen-slug-badge"),
+    subpenLockPill: document.getElementById("subpen-lock-pill"),
+    subpenRoleBadgeSlot: document.getElementById("subpen-role-badge-slot"),
+    subpenDescription: document.getElementById("subpen-description"),
+    subpenShareBtn: document.getElementById("subpen-share-btn"),
+    subpenEditToggleBtn: document.getElementById("subpen-edit-toggle-btn"),
+    subpenEditForm: document.getElementById("subpen-edit-form"),
+    subpenEditName: document.getElementById("subpen-edit-name"),
+    subpenEditDesc: document.getElementById("subpen-edit-desc"),
+    subpenEditError: document.getElementById("subpen-edit-error"),
+    subpenEditSaveBtn: document.getElementById("subpen-edit-save-btn"),
+    subpenEditCancelBtn: document.getElementById("subpen-edit-cancel-btn"),
+    subpenNotMemberCallout: document.getElementById("subpen-not-member-callout"),
+    subpenNotMemberText: document.getElementById("subpen-not-member-text"),
+    subpenJoinBtn: document.getElementById("subpen-join-btn"),
+    subpenSharesHeading: document.getElementById("subpen-shares-heading"),
+    subpenSharesSub: document.getElementById("subpen-shares-sub"),
+    subpenSharesList: document.getElementById("subpen-shares-list"),
+    subpenPeopleHeading: document.getElementById("subpen-people-heading"),
+    subpenLeaveBtn: document.getElementById("subpen-leave-btn"),
+    subpenPeopleFeedback: document.getElementById("subpen-people-feedback"),
+    subpenForceRemoveBox: document.getElementById("subpen-force-remove-box"),
+    subpenMembersList: document.getElementById("subpen-members-list"),
+    subpenAddMemberWrap: document.getElementById("subpen-add-member-wrap"),
+    subpenAddHeading: document.getElementById("subpen-add-heading"),
+    subpenAddNonSignerNote: document.getElementById("subpen-add-nonsigner-note"),
+    subpenMemberSearchWrap: document.getElementById("subpen-member-search-wrap"),
+    subpenMemberSearch: document.getElementById("subpen-member-search"),
+    subpenAddPicker: document.getElementById("subpen-add-picker"),
+    subpenAddError: document.getElementById("subpen-add-error"),
+    subpenPeopleFooter: document.getElementById("subpen-people-footer"),
+    subpenDeleteSection: document.getElementById("subpen-delete-section"),
+    subpenDeleteHeading: document.getElementById("subpen-delete-heading"),
+    subpenDeleteLead: document.getElementById("subpen-delete-lead"),
+    subpenDeleteBullets: document.getElementById("subpen-delete-bullets"),
+    subpenDeleteOpenRow: document.getElementById("subpen-delete-open-row"),
+    subpenDeleteOpenBtn: document.getElementById("subpen-delete-open-btn"),
+    subpenDeleteForm: document.getElementById("subpen-delete-form"),
+    subpenDeleteLabel: document.getElementById("subpen-delete-label"),
+    subpenDeleteInput: document.getElementById("subpen-delete-input"),
+    subpenDeleteError: document.getElementById("subpen-delete-error"),
+    subpenDeleteSubmitBtn: document.getElementById("subpen-delete-submit-btn"),
+    subpenDeleteCancelBtn: document.getElementById("subpen-delete-cancel-btn"),
 
     // Servers view
     serversApprovedBanner: document.getElementById("servers-approved-banner"),
@@ -306,6 +404,7 @@
     folderBrowseError: document.getElementById("folder-browse-error"),
     folderList: document.getElementById("folder-list"),
     shareFolderPenField: document.getElementById("share-folder-pen-field"),
+    shareFolderPenLabel: document.getElementById("share-folder-pen-label"),
     shareFolderPen: document.getElementById("share-folder-pen"),
     folderSiteName: document.getElementById("folder-site-name"),
     folderUrlPreview: document.getElementById("folder-url-preview"),
@@ -322,6 +421,7 @@
     portShareForm: document.getElementById("port-share-form"),
     portTargetInput: document.getElementById("port-target-input"),
     sharePortPenField: document.getElementById("share-port-pen-field"),
+    sharePortPenLabel: document.getElementById("share-port-pen-label"),
     sharePortPen: document.getElementById("share-port-pen"),
     portSiteName: document.getElementById("port-site-name"),
     portUrlPreview: document.getElementById("port-url-preview"),
@@ -336,11 +436,28 @@
     dangerConfirmModal: document.getElementById("danger-confirm-modal"),
     dangerConfirmClose: document.getElementById("danger-confirm-close"),
     dangerConfirmReason: document.getElementById("danger-confirm-reason"),
+    dangerConfirmHint: document.getElementById("danger-confirm-hint"),
     dangerConfirmError: document.getElementById("danger-confirm-error"),
     dangerConfirmStatus: document.getElementById("danger-confirm-status"),
     dangerConfirmStatusText: document.getElementById("danger-confirm-status-text"),
     dangerConfirmCancel: document.getElementById("danger-confirm-cancel"),
     dangerConfirmSubmit: document.getElementById("danger-confirm-submit"),
+
+    // Create sub-pen modal
+    createSubpenModal: document.getElementById("create-subpen-modal"),
+    createSubpenClose: document.getElementById("create-subpen-close"),
+    createSubpenForm: document.getElementById("create-subpen-form"),
+    createSubpenName: document.getElementById("create-subpen-name"),
+    createSubpenSlug: document.getElementById("create-subpen-slug"),
+    createSubpenUrlPreview: document.getElementById("create-subpen-url-preview"),
+    createSubpenDesc: document.getElementById("create-subpen-desc"),
+    createSubpenMembersField: document.getElementById("create-subpen-members-field"),
+    createSubpenMemberFilterWrap: document.getElementById("create-subpen-member-filter-wrap"),
+    createSubpenMemberFilter: document.getElementById("create-subpen-member-filter"),
+    createSubpenMembersPicker: document.getElementById("create-subpen-members-picker"),
+    createSubpenError: document.getElementById("create-subpen-error"),
+    createSubpenCancel: document.getElementById("create-subpen-cancel"),
+    createSubpenSubmit: document.getElementById("create-subpen-submit"),
   };
 
   // --- Safe DOM & Formatting Helpers ---
@@ -450,6 +567,35 @@
       .replace(/-+$/, "");
     if (!clean || RESERVED_SITE_NAMES.has(clean)) return "files";
     return clean;
+  }
+
+  function suggestSubPenSlug(rawName) {
+    return String(rawName || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^[^a-z]+/, "")
+      .slice(0, 32)
+      .replace(/-+$/, "");
+  }
+
+  function isReservedSubPenSlug(slug) {
+    const s = String(slug || "").trim().toLowerCase();
+    if (!s) return false;
+    return RESERVED_SUBPEN_SLUGS.has(s) || /^ns[0-9]+$/.test(s) || s.startsWith("admin-");
+  }
+
+  function validateSubPenSlugClient(slug) {
+    const s = String(slug || "").trim().toLowerCase();
+    if (!s) return "Enter a sub-pen slug.";
+    if (!SUBPEN_SLUG_RE.test(s)) {
+      return "Use 2–32 lowercase letters, numbers, and dashes, starting with a letter and ending with a letter or number.";
+    }
+    if (isReservedSubPenSlug(s)) {
+      return '"' + s + '" is reserved and cannot be used as a sub-pen slug.';
+    }
+    return "";
   }
 
   function formatPlatform(raw) {
@@ -887,6 +1033,195 @@
     return Boolean(pen.penLockEnabled && (me.canSignPenLock || me.canApproveOwnDevices));
   }
 
+  function canCreateOrDeleteSubPen() {
+    const pen = getPenInfo();
+    const me = getMeInfo();
+    return Boolean(me.isOwner && (!pen.penLockEnabled || me.canSignPenLock));
+  }
+
+  function canEditSubPenDetails(sp) {
+    const me = getMeInfo();
+    return Boolean(me.isOwner || (sp && sp.isMember && sp.myRole === "admin"));
+  }
+
+  function canMutateSubPenMembership(sp) {
+    const pen = getPenInfo();
+    const me = getMeInfo();
+    if (pen.penLockEnabled) {
+      return Boolean(me.isOwner && me.canSignPenLock);
+    }
+    return Boolean(me.isOwner || (sp && sp.isMember && sp.myRole === "admin"));
+  }
+
+  function canShareIntoSubPen(sp) {
+    const pen = getPenInfo();
+    const me = getMeInfo();
+    if (pen.penLockEnabled) {
+      return Boolean(me.isOwner && me.canSignPenLock);
+    }
+    return Boolean(me.isOwner || (sp && sp.isMember));
+  }
+
+  function getParentMemberRole(handle) {
+    const h = String(handle || "").trim().toLowerCase();
+    if (!h) return "";
+    const ov = state.overview || {};
+    const members = Array.isArray(ov.members) ? ov.members : [];
+    const hit = members.find((m) => String((m && m.handle) || "").trim().toLowerCase() === h);
+    return hit ? String(hit.role || "member").trim().toLowerCase() : "";
+  }
+
+  function canRemoveSpecificSubPenMember(sp, targetHandle, targetRole) {
+    const pen = getPenInfo();
+    const me = getMeInfo();
+    const h = String(targetHandle || "").trim().toLowerCase();
+    const isSelf = Boolean(me.handle && h === me.handle.toLowerCase());
+    if (pen.penLockEnabled) {
+      return Boolean(me.isOwner && me.canSignPenLock);
+    }
+    if (isSelf) return Boolean(sp && sp.isMember);
+    if (me.isOwner) return true;
+    if (sp && sp.isMember && sp.myRole === "admin") {
+      const parentRole = getParentMemberRole(h);
+      return String(targetRole || "member").toLowerCase() !== "admin" && parentRole !== "owner";
+    }
+    return false;
+  }
+
+  function showSubPenActionToast(baseMsg, res) {
+    const warnings = Array.isArray(res && res.warnings)
+      ? res.warnings.map((w) => String(w || "").trim()).filter(Boolean)
+      : [];
+    if (warnings.length > 0) {
+      showToast(baseMsg + " Warning: " + warnings.join(" "));
+      return;
+    }
+    showToast(baseMsg);
+  }
+
+  function normalizeSubPen(raw) {
+    const rawSlug = String((raw && raw.slug) || "").trim().toLowerCase();
+    const slug = rawSlug && !validateSubPenSlugClient(rawSlug) ? rawSlug : "";
+    const rawDisplayName = String((raw && raw.display_name) || "").trim();
+    const description = String((raw && raw.description) || "").trim();
+    const members = Array.isArray(raw && raw.members)
+      ? raw.members
+          .filter((m) => m && m.handle)
+          .map((m) => ({
+            memberID: Number(m.member_id || 0),
+            uid: String(m.uid || "").trim(),
+            handle: String(m.handle || "").trim().toLowerCase(),
+            role: String(m.role || "member").trim().toLowerCase(),
+          }))
+      : [];
+    const memberCount = typeof raw.member_count === "number" ? raw.member_count : members.length;
+    const shareCount = typeof raw.share_count === "number" ? raw.share_count : 0;
+    const pendingSiteCount = typeof raw.pending_site_count === "number" ? raw.pending_site_count : 0;
+    return {
+      raw,
+      id: Number((raw && raw.id) || 0),
+      slug,
+      displayName: rawDisplayName || slug,
+      rawDisplayName,
+      description,
+      createdAt: Number((raw && raw.created_at) || 0),
+      isMember: Boolean(raw && raw.is_member),
+      myRole: String((raw && raw.my_role) || "").trim().toLowerCase(),
+      memberCount,
+      shareCount,
+      pendingSiteCount,
+      members,
+    };
+  }
+
+  function getSubPens() {
+    const ov = state.overview || {};
+    const raw = Array.isArray(ov.subpens) ? ov.subpens : [];
+    return raw.map(normalizeSubPen).filter((sp) => Boolean(sp.slug));
+  }
+
+  function findSubPen(slug) {
+    const clean = String(slug || "").trim().toLowerCase();
+    if (!clean) return null;
+    return getSubPens().find((sp) => sp.slug === clean) || null;
+  }
+
+  function findManageableServerForCurrentPen() {
+    const zone = String(state.activeZone || "").trim().toLowerCase();
+    if (!zone) return null;
+    const ov = state.overview || {};
+    const machines = (Array.isArray(ov.machines) ? ov.machines : []).map((m) => normalizeMachine(m, zone));
+    const candidates = [];
+    machines.forEach((m) => {
+      if (!m.approved) return;
+      if (!m.sharesOnly && !m.needsSiteApproval && m.consoleFQDN) {
+        const known = findManagedServerByConsole(zone, m.consoleFQDN);
+        candidates.push({
+          primaryZone: zone,
+          consoleFQDN: m.consoleFQDN,
+          shortName: m.shortName,
+          displayName: m.displayName,
+          hostname: m.hostname,
+          nodePubKeyHex: m.nodePubKeyHex,
+          online: m.online,
+          canManage: m.canManage,
+          pens: known && Array.isArray(known.pens) ? known.pens : [],
+          isPrimary: true,
+        });
+        return;
+      }
+      if (m.sharesOnly) {
+        const linked = findLinkedManagedServer(zone, m.nodePubKeyHex);
+        if (linked && linked.console_fqdn && linked.primary_zone) {
+          candidates.push({
+            primaryZone: linked.primary_zone,
+            consoleFQDN: linked.console_fqdn,
+            shortName: linked.short_name || shortNameFromFQDN(linked.console_fqdn, linked.primary_zone),
+            displayName: linked.label || m.displayName,
+            hostname: linked.hostname || m.hostname,
+            nodePubKeyHex: linked.node_pubkey_hex || "",
+            online: Boolean(linked.online || m.online),
+            canManage: linked.can_manage !== false,
+            pens: Array.isArray(linked.pens) ? linked.pens : [],
+            isPrimary: false,
+          });
+        }
+      }
+    });
+    if (!candidates.length && Array.isArray(state.myServers)) {
+      state.myServers.forEach((srv) => {
+        if (!srv || !srv.console_fqdn || !srv.primary_zone) return;
+        const pens = Array.isArray(srv.pens) ? srv.pens : [];
+        const matchPen = pens.find(
+          (p) =>
+            String((p && p.zone) || "").trim().toLowerCase() === zone &&
+            p.verified_in_pen !== false &&
+            p.can_share !== false
+        );
+        if (!matchPen) return;
+        candidates.push({
+          primaryZone: srv.primary_zone,
+          consoleFQDN: srv.console_fqdn,
+          shortName: srv.short_name || shortNameFromFQDN(srv.console_fqdn, srv.primary_zone),
+          displayName: srv.label || srv.hostname || "Server",
+          hostname: srv.hostname || "",
+          nodePubKeyHex: srv.node_pubkey_hex || "",
+          online: Boolean(srv.online),
+          canManage: srv.can_manage !== false,
+          pens,
+          isPrimary: Boolean(matchPen.primary),
+        });
+      });
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+      return String(a.displayName || "").localeCompare(String(b.displayName || ""));
+    });
+    return candidates[0];
+  }
+
   function normalizePendingApproval(raw) {
     const nodePubKeyHex = String(raw.node_pubkey_hex || "").trim();
     const rawDevID = Number(raw.device_id || 0);
@@ -987,11 +1322,25 @@
     const rawRmID = raw.remove_device_id !== undefined ? raw.remove_device_id : raw.device_id;
     const removeDeviceID = rawRmID && Number(rawRmID) > 0 ? Number(rawRmID) : null;
     const url = safePenSiteURL(fqdn, zone) || "";
+    const rawSubPen = String(raw.subpen || "").trim().toLowerCase();
+    const normZone = String(zone || "").trim().toLowerCase().replace(/\.$/, "");
+    const normHost = String(fqdn || "").trim().toLowerCase().replace(/\.$/, "");
+    let subpen = "";
+    if (rawSubPen && normZone && !validateSubPenSlugClient(rawSubPen) && normHost.endsWith("." + normZone)) {
+      const rel = normHost.slice(0, -(normZone.length + 1));
+      const labels = rel.split(".");
+      if (labels.length === 2 && labels[1] === rawSubPen && DNS_LABEL_RE.test(labels[0]) && !labels[0].startsWith("xn--")) {
+        subpen = rawSubPen;
+      }
+    }
+    const subpenName = subpen ? String(raw.subpen_name || "").trim() : "";
     return {
       raw,
       fqdn,
       shortName,
       url,
+      subpen,
+      subpenName,
       note: raw.note || "",
       member: raw.member || raw.owner || raw.handle || "",
       online: Boolean(raw.online),
@@ -1075,13 +1424,130 @@
     }
   }
 
+  function syncSidebarSubPenActiveState() {
+    if (!els.sidebarSubpensList) return;
+    els.sidebarSubpensList.querySelectorAll(".sidebar-subpen-item").forEach((b) => {
+      const active =
+        state.activeView === "subpen" &&
+        Boolean(state.activeSubPenSlug) &&
+        b.dataset.subpen === state.activeSubPenSlug;
+      b.classList.toggle("active", active);
+      if (active) b.setAttribute("aria-current", "page");
+      else b.removeAttribute("aria-current");
+    });
+  }
+
+  function renderSidebarSubPens(subpens, sites) {
+    if (!els.sidebarSubpens) return;
+    const me = getMeInfo();
+    const list = Array.isArray(subpens) ? subpens : [];
+    const showBlock = list.length > 0 || me.isOwner;
+    els.sidebarSubpens.hidden = !showBlock;
+    if (!showBlock) {
+      if (els.sidebarSubpensList) els.sidebarSubpensList.replaceChildren();
+      return;
+    }
+
+    const canCreate = canCreateOrDeleteSubPen();
+    const nonSignerTip = "Use your main device with Pen Lock signing enabled to create sub-pens.";
+    if (els.sidebarSubpenNewBtn) {
+      els.sidebarSubpenNewBtn.hidden = !me.isOwner;
+      els.sidebarSubpenNewBtn.disabled = !canCreate;
+      els.sidebarSubpenNewBtn.title = canCreate ? "" : nonSignerTip;
+    }
+
+    if (els.sidebarSubpensList) {
+      els.sidebarSubpensList.replaceChildren();
+      const siteList = Array.isArray(sites) ? sites : [];
+      list.forEach((sp) => {
+        const pendingFromSites = siteList.filter((s) => s.subpen === sp.slug && s.needsSiteApproval).length;
+        const pendingCount = Math.max(sp.pendingSiteCount || 0, pendingFromSites);
+        const isActive = state.activeView === "subpen" && state.activeSubPenSlug === sp.slug;
+        const cls =
+          "sidebar-subpen-item" +
+          (isActive ? " active" : "") +
+          (!sp.isMember ? " subpen-not-member" : "");
+        const btn = el("button", cls);
+        btn.type = "button";
+        btn.dataset.subpen = sp.slug;
+        if (isActive) btn.setAttribute("aria-current", "page");
+        btn.title =
+          sp.displayName +
+          " (" +
+          sp.slug +
+          ") · " +
+          sp.memberCount +
+          (sp.memberCount === 1 ? " person" : " people") +
+          " · " +
+          sp.shareCount +
+          (sp.shareCount === 1 ? " share" : " shares") +
+          (!sp.isMember ? " · Not a member" : "");
+
+        const glyph = el("span", "subpen-tree-glyph", "↳");
+        glyph.setAttribute("aria-hidden", "true");
+        btn.appendChild(glyph);
+        btn.appendChild(el("span", "subpen-nav-label", sp.displayName));
+
+        if (pendingCount > 0) {
+          const pendBadge = el("span", "nav-badge", String(pendingCount));
+          pendBadge.setAttribute("aria-label", pendingCount + " pending site approval" + (pendingCount === 1 ? "" : "s"));
+          btn.appendChild(pendBadge);
+        }
+        btn.appendChild(el("span", "subpen-count-pill", String(sp.memberCount)));
+        btn.addEventListener("click", () => openSubPenView(sp.slug));
+        els.sidebarSubpensList.appendChild(btn);
+      });
+    }
+
+    if (els.sidebarSubpenHint) {
+      els.sidebarSubpenHint.hidden = !(list.length === 0 && me.isOwner);
+      els.sidebarSubpenHint.disabled = !canCreate;
+      els.sidebarSubpenHint.title = canCreate ? "" : nonSignerTip;
+    }
+  }
+
+  function openSubPenView(slug) {
+    const clean = String(slug || "").trim().toLowerCase();
+    if (!clean) {
+      setActiveView("home");
+      return;
+    }
+    const changed = state.activeSubPenSlug !== clean;
+    state.activeSubPenSlug = clean;
+    if (changed) {
+      state.subpenEditOpen = false;
+      state.subpenDeleteOpen = false;
+      state.subpenDeleteForce = false;
+      state.subpenDeleteShownShareCount = 0;
+      state.subpenMemberSearch = "";
+      state.subpenPendingForceRemove = null;
+      if (state.subpenFeedback && state.subpenFeedback.slug !== clean) {
+        state.subpenFeedback = null;
+      }
+      if (els.subpenEditForm) els.subpenEditForm.hidden = true;
+      if (els.subpenDeleteForm) els.subpenDeleteForm.hidden = true;
+      if (els.subpenDeleteOpenRow) els.subpenDeleteOpenRow.hidden = false;
+      if (els.subpenMemberSearch) els.subpenMemberSearch.value = "";
+    }
+    setActiveView("subpen");
+    renderSubPenView();
+  }
+
   function setActiveView(view) {
     const me = getMeInfo();
-    const validViews = ["my-servers", "home", "servers", "devices", "members", "activity", "settings"];
+    const validViews = ["my-servers", "home", "subpen", "servers", "devices", "members", "activity", "settings"];
     if (!validViews.includes(view)) view = "home";
     if ((view === "members" || view === "activity") && !me.isAdmin) view = "home";
+    if (view === "subpen" && (!state.activeSubPenSlug || !findSubPen(state.activeSubPenSlug))) {
+      view = "home";
+    }
 
     state.activeView = view;
+    if (view !== "subpen") {
+      state.subpenEditOpen = false;
+      state.subpenDeleteOpen = false;
+      state.subpenPendingForceRemove = null;
+    }
     state.editingInlineKey = "";
     state.confirmingRejectKeys.clear();
     clearArmedButtons();
@@ -1092,9 +1558,11 @@
       if (active) b.setAttribute("aria-current", "page");
       else b.removeAttribute("aria-current");
     });
+    syncSidebarSubPenActiveState();
 
     els.viewMyServers.hidden = view !== "my-servers";
     els.viewHome.hidden = view !== "home";
+    if (els.viewSubpen) els.viewSubpen.hidden = view !== "subpen";
     els.viewServers.hidden = view !== "servers";
     els.viewDevices.hidden = view !== "devices";
     els.viewMembers.hidden = view !== "members";
@@ -1112,6 +1580,9 @@
       els.nonSignerBanner.hidden = !(me.isAdmin && !canSign);
     }
 
+    if (view === "subpen") {
+      renderSubPenView();
+    }
     if (view === "servers") {
       renderConnectOSContent();
       syncConnectControls();
@@ -1209,6 +1680,18 @@
     state.auditReqSeq++;
     state.penDeleteTarget = "";
     resetPenDeleteForm();
+    state.activeSubPenSlug = "";
+    if (state.activeView === "subpen") state.activeView = "home";
+    state.subpenEditOpen = false;
+    state.subpenDeleteOpen = false;
+    state.subpenDeleteTarget = "";
+    state.subpenDeleteForce = false;
+    state.subpenDeleteShownShareCount = 0;
+    state.subpenMemberSearch = "";
+    state.subpenPendingForceRemove = null;
+    state.subpenFeedback = null;
+    if (els.viewSubpen) els.viewSubpen.hidden = true;
+    if (els.sidebarSubpens) els.sidebarSubpens.hidden = true;
     els.billingBanner.hidden = true;
     els.nonSignerBanner.hidden = true;
     els.successBanner.hidden = true;
@@ -1218,6 +1701,7 @@
     closeFolderModal();
     closePortModal();
     closeDangerConfirmModal();
+    closeCreateSubPenModal();
   }
 
   // --- Pending Approval Cards (used on Servers & Devices views) ---
@@ -1691,9 +2175,9 @@
     return card;
   }
 
-  // --- Home View Renderers ---
+  // --- Home / Overview View Renderers ---
 
-  function renderHome(machines, sites) {
+  function renderHome(machines, sites, subpens) {
     // 1. Servers summary (clutter-free, no pending wall or modals)
     els.homeServersList.replaceChildren();
     if (!machines.length) {
@@ -1716,8 +2200,274 @@
       });
     }
 
-    // 2. Shared in this pen
-    renderSitesList(sites);
+    // 2. Shared with everyone in <pen> (strictly parent-pen shares; never mix restricted sub-pen shares)
+    const pen = getPenInfo();
+    if (els.sitesHeading) {
+      els.sitesHeading.textContent = pen.shortName
+        ? "Shared with everyone in " + pen.shortName
+        : "Shared with everyone in this pen";
+    }
+    const parentSites = (Array.isArray(sites) ? sites : []).filter((s) => !s.subpen);
+    renderSitesList(parentSites);
+
+    // 3. Sub-pens summary grid
+    renderHomeSubPens(Array.isArray(subpens) ? subpens : getSubPens(), sites);
+  }
+
+  function renderHomeSubPens(subpens, sites) {
+    if (!els.homeSubpensSection || !els.homeSubpensGrid) return;
+    const me = getMeInfo();
+    const pen = getPenInfo();
+    const list = Array.isArray(subpens) ? subpens : [];
+    const showSection = list.length > 0 || me.isOwner;
+    els.homeSubpensSection.hidden = !showSection;
+    if (!showSection) {
+      els.homeSubpensGrid.replaceChildren();
+      return;
+    }
+
+    const canCreate = canCreateOrDeleteSubPen();
+    const nonSignerTip = "Use your main device with Pen Lock signing enabled to create sub-pens.";
+    if (els.homeSubpenNewBtn) {
+      els.homeSubpenNewBtn.hidden = !me.isOwner;
+      els.homeSubpenNewBtn.disabled = !canCreate;
+      els.homeSubpenNewBtn.title = canCreate ? "" : nonSignerTip;
+    }
+
+    els.homeSubpensGrid.replaceChildren();
+    if (!list.length) {
+      const empty = el("div", "empty-state");
+      empty.appendChild(
+        el(
+          "span",
+          "",
+          "No sub-pens yet. Create a sub-pen to share folders or apps with a subset of people in " +
+            (pen.shortName || "this pen") +
+            "."
+        )
+      );
+      if (me.isOwner) {
+        const createBtn = el("button", "btn btn-primary btn-sm", "+ New sub-pen");
+        createBtn.type = "button";
+        createBtn.disabled = !canCreate;
+        createBtn.title = canCreate ? "" : nonSignerTip;
+        createBtn.addEventListener("click", openCreateSubPenModal);
+        empty.appendChild(createBtn);
+      }
+      els.homeSubpensGrid.appendChild(empty);
+      return;
+    }
+
+    const siteList = Array.isArray(sites) ? sites : [];
+    list.forEach((sp) => {
+      const pendingFromSites = siteList.filter((s) => s.subpen === sp.slug && s.needsSiteApproval).length;
+      const pendingCount = Math.max(sp.pendingSiteCount || 0, pendingFromSites);
+
+      const card = el("button", "subpen-card");
+      card.type = "button";
+      card.addEventListener("click", () => openSubPenView(sp.slug));
+
+      const top = el("div", "subpen-card-top");
+      top.appendChild(el("span", "subpen-card-title", sp.displayName));
+
+      const badges = el("div", "subpen-card-badges");
+      if (pendingCount > 0) {
+        badges.appendChild(makeBadge("amber", pendingCount + " pending", false));
+      }
+      if (!sp.isMember) {
+        badges.appendChild(makeBadge("muted", "Not a member", false));
+      }
+      if (badges.childNodes.length > 0) {
+        top.appendChild(badges);
+      }
+      card.appendChild(top);
+
+      card.appendChild(el("div", "subpen-card-slug", sp.slug));
+      if (sp.description) {
+        card.appendChild(el("div", "subpen-card-desc", sp.description));
+      }
+      const statsText =
+        sp.memberCount +
+        (sp.memberCount === 1 ? " person" : " people") +
+        " · " +
+        sp.shareCount +
+        (sp.shareCount === 1 ? " share" : " shares");
+      card.appendChild(el("div", "subpen-card-stats", statsText));
+      els.homeSubpensGrid.appendChild(card);
+    });
+  }
+
+  function buildSiteCard(s, opts) {
+    const o = opts || {};
+    const pen = getPenInfo();
+    const canSign = canPerformPenLockSigning();
+    const hideOpenLink = Boolean(o.hideOpenLink);
+    const subpenSlug = String(o.subpenSlug || "").trim().toLowerCase();
+
+    const card = el("div", s.needsSiteApproval ? "row-card row-card-amber" : "row-card");
+    const main = el("div", "row-main");
+    const left = el("div", "row-left");
+    const titleLine = el("div", "row-title-line");
+
+    let displayLabel = s.shortName || s.fqdn;
+    if (s.note && s.isPrivate) {
+      displayLabel = s.note;
+    } else if (subpenSlug && s.shortName && s.shortName.toLowerCase().endsWith("." + subpenSlug)) {
+      displayLabel = s.shortName.slice(0, s.shortName.length - subpenSlug.length - 1);
+    }
+
+    const linkNode = !hideOpenLink ? makeSafeHttpsLink("row-title-link", displayLabel, s.url) : null;
+    if (linkNode) {
+      titleLine.appendChild(linkNode);
+    } else {
+      titleLine.appendChild(el("span", "row-title", displayLabel));
+    }
+
+    titleLine.appendChild(makeBadge(s.online ? "green" : "muted", s.online ? "Online" : "Offline", true));
+    if (s.needsSiteApproval) {
+      titleLine.appendChild(makeBadge("amber", "Needs approval", false));
+    } else if (pen.penLockEnabled && !s.penLockVerified) {
+      const unv = makeBadge("muted", "Unverified", false);
+      unv.title = "Not verified by Pen Lock yet";
+      titleLine.appendChild(unv);
+    }
+    left.appendChild(titleLine);
+
+    const meta = el("div", "row-meta");
+    if (s.url) meta.appendChild(el("span", "", s.url));
+    if (s.note && !s.isPrivate) meta.appendChild(el("span", "", "· " + s.note));
+    if (s.member) meta.appendChild(el("span", "", "· run by " + s.member));
+    left.appendChild(meta);
+
+    if (s.needsSiteApproval && s.siteSASCode) {
+      const sasLine = el("div", "sas-line");
+      sasLine.appendChild(el("span", "muted", "Verification code:"));
+      sasLine.appendChild(el("span", "sas-code", s.siteSASCode));
+      left.appendChild(sasLine);
+    }
+
+    const right = el("div", "row-right");
+    if (s.needsSiteApproval) {
+      const approveBtn = el("button", "btn btn-primary btn-sm", "Approve site");
+      approveBtn.type = "button";
+      if (!canSign) {
+        approveBtn.disabled = true;
+        approveBtn.title = "Use your main device with Pen Lock signing enabled to approve.";
+      } else {
+        approveBtn.addEventListener("click", async () => {
+          approveBtn.disabled = true;
+          approveBtn.textContent = "Approving…";
+          try {
+            await apiPost(penAPI("/approve-site"), {
+              fqdn: s.fqdn,
+              server_target: s.serverTarget,
+              verified_site_sas: s.siteSASCode,
+            });
+            showToast("Approved " + (s.shortName || s.fqdn) + ".");
+            await refreshCurrentPen(true);
+          } catch (err) {
+            showToast("Could not approve site: " + err.message, { isError: true });
+            approveBtn.disabled = false;
+            approveBtn.textContent = "Approve site";
+          }
+        });
+      }
+      right.appendChild(approveBtn);
+    } else if (!hideOpenLink) {
+      const openA = makeSafeHttpsLink("btn btn-secondary btn-sm", "Open ↗", s.url);
+      if (openA) right.appendChild(openA);
+    }
+
+    if (s.url) {
+      const copyBtn = el("button", "btn btn-secondary btn-sm", "Copy URL");
+      copyBtn.type = "button";
+      copyBtn.addEventListener("click", () => copyText(s.url, copyBtn, "Copy URL"));
+      right.appendChild(copyBtn);
+    }
+
+    let noteForm = null;
+    if (s.shortName && s.canManage) {
+      const editBtn = el("button", "btn btn-secondary btn-sm", "Edit note");
+      editBtn.type = "button";
+      noteForm = el("form", "inline-form");
+      noteForm.hidden = true;
+      const inp = el("input", "input-inline");
+      inp.type = "text";
+      inp.value = s.note;
+      inp.placeholder = "Add a short friendly note";
+      const saveBtn = el("button", "btn btn-primary btn-sm", "Save");
+      saveBtn.type = "submit";
+      const cancelBtn = el("button", "btn btn-secondary btn-sm", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", () => {
+        noteForm.hidden = true;
+        state.editingInlineKey = "";
+      });
+      noteForm.appendChild(inp);
+      noteForm.appendChild(saveBtn);
+      noteForm.appendChild(cancelBtn);
+      noteForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        saveBtn.disabled = true;
+        saveBtn.textContent = "Saving…";
+        try {
+          await apiPost(penAPI("/rename-site"), {
+            short_name: s.shortName,
+            note: inp.value.trim(),
+          });
+          state.editingInlineKey = "";
+          showToast("Updated note.");
+          await refreshCurrentPen(true);
+        } catch (err) {
+          showToast("Could not update note: " + err.message, { isError: true });
+          saveBtn.disabled = false;
+          saveBtn.textContent = "Save";
+        }
+      });
+      editBtn.addEventListener("click", () => {
+        const opening = noteForm.hidden;
+        noteForm.hidden = !opening;
+        state.editingInlineKey = opening ? "site:" + s.shortName : "";
+        if (opening) {
+          inp.value = s.note;
+          inp.focus();
+        }
+      });
+      right.appendChild(editBtn);
+    }
+
+    if (s.canManage) {
+      const removeBtn = el("button", "btn btn-danger btn-sm", "Remove");
+      removeBtn.type = "button";
+      removeBtn.addEventListener("click", async () => {
+        if (!pressTwice("rm-site:" + (s.fqdn || s.shortName), removeBtn, "Click again to remove")) {
+          return;
+        }
+        removeBtn.disabled = true;
+        removeBtn.textContent = "Removing…";
+        try {
+          const payload = {
+            short_name: s.shortName,
+            fqdn: s.fqdn,
+          };
+          if (s.removeDeviceID) payload.remove_device_id = s.removeDeviceID;
+          await apiPost(penAPI("/remove-site"), payload);
+          showToast("Removed " + (s.shortName || s.fqdn) + ".");
+          await refreshCurrentPen(true);
+        } catch (err) {
+          showToast("Could not remove site: " + err.message, { isError: true });
+          removeBtn.disabled = false;
+          removeBtn.textContent = "Remove";
+        }
+      });
+      right.appendChild(removeBtn);
+    }
+
+    main.appendChild(left);
+    main.appendChild(right);
+    card.appendChild(main);
+    if (noteForm) card.appendChild(noteForm);
+    return card;
   }
 
   function renderSitesList(sites) {
@@ -1727,174 +2477,805 @@
         el(
           "div",
           "empty-state",
-          "Nothing shared in this pen yet. Click any server above to share a folder or app."
+          "Nothing shared with everyone in this pen yet. Click any server above to share a folder or app."
         )
       );
       return;
     }
 
-    const pen = getPenInfo();
-    const canSign = canPerformPenLockSigning();
     sites.forEach((s) => {
-      const card = el("div", s.needsSiteApproval ? "row-card row-card-amber" : "row-card");
+      els.sitesList.appendChild(buildSiteCard(s, { hideOpenLink: false, subpenSlug: "" }));
+    });
+  }
+
+  // --- Dedicated Sub-Pen View & Mutations ---
+
+  function openServerForSubPen(slug) {
+    const srv = findManageableServerForCurrentPen();
+    if (!srv) {
+      setActiveView("servers");
+      return;
+    }
+    openMachineDetail(
+      Object.assign({}, srv, {
+        defaultTargetZone: state.activeZone,
+        defaultTargetSubPen: slug,
+      })
+    );
+  }
+
+  function renderSubPenPeopleFeedback(slug) {
+    if (!els.subpenPeopleFeedback) return;
+    if (!state.subpenFeedback || state.subpenFeedback.slug !== slug || !state.subpenFeedback.text) {
+      els.subpenPeopleFeedback.hidden = true;
+      els.subpenPeopleFeedback.replaceChildren();
+      return;
+    }
+    els.subpenPeopleFeedback.replaceChildren();
+    els.subpenPeopleFeedback.appendChild(el("span", "", state.subpenFeedback.text));
+    const actions = el("div", "panel-actions");
+    const dismiss = el("button", "btn btn-secondary btn-sm", "Dismiss");
+    dismiss.type = "button";
+    dismiss.addEventListener("click", () => {
+      state.subpenFeedback = null;
+      els.subpenPeopleFeedback.hidden = true;
+      els.subpenPeopleFeedback.replaceChildren();
+    });
+    actions.appendChild(dismiss);
+    els.subpenPeopleFeedback.appendChild(actions);
+    els.subpenPeopleFeedback.hidden = false;
+  }
+
+  function renderSubPenForceRemoveBox(slug) {
+    if (!els.subpenForceRemoveBox) return;
+    const pending = state.subpenPendingForceRemove;
+    if (!pending || pending.slug !== slug) {
+      els.subpenForceRemoveBox.hidden = true;
+      els.subpenForceRemoveBox.replaceChildren();
+      return;
+    }
+
+    els.subpenForceRemoveBox.replaceChildren();
+    const shares = Array.isArray(pending.activeShares) ? pending.activeShares : [];
+    const subject = pending.isSelf ? "You currently host" : pending.handle + " currently hosts";
+    const countText =
+      shares.length > 0
+        ? shares.length + (shares.length === 1 ? " active share" : " active shares")
+        : "active shares";
+    els.subpenForceRemoveBox.appendChild(
+      el(
+        "div",
+        "",
+        subject +
+          " " +
+          countText +
+          " in " +
+          slug +
+          ". Removing " +
+          (pending.isSelf ? "yourself" : pending.handle) +
+          " will stop those shares immediately:"
+      )
+    );
+
+    if (shares.length > 0) {
+      const shareChips = el("div", "subpen-force-shares");
+      shares.forEach((sh) => {
+        shareChips.appendChild(el("code", "", sh));
+      });
+      els.subpenForceRemoveBox.appendChild(shareChips);
+    }
+
+    const actions = el("div", "panel-actions");
+    const forceBtn = el(
+      "button",
+      "btn btn-danger btn-danger-armed btn-sm",
+      pending.isSelf ? "Leave & stop shares" : "Remove & stop shares"
+    );
+    forceBtn.type = "button";
+    const cancelBtn = el("button", "btn btn-secondary btn-sm", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", () => {
+      state.subpenPendingForceRemove = null;
+      renderSubPenForceRemoveBox(slug);
+    });
+    forceBtn.addEventListener("click", async () => {
+      forceBtn.disabled = true;
+      cancelBtn.disabled = true;
+      forceBtn.textContent = pending.isSelf ? "Leaving…" : "Removing…";
+      try {
+        const res = await apiPost(penAPI("/subpens/remove-member"), {
+          slug: pending.slug,
+          handle: pending.handle,
+          force: true,
+        });
+        state.subpenPendingForceRemove = null;
+        const rel = Array.isArray(res && res.released_shares) ? res.released_shares.length : shares.length;
+        const stoppedMsg = rel > 0 ? " Stopped " + rel + (rel === 1 ? " share." : " shares.") : "";
+        showSubPenActionToast(
+          (pending.isSelf ? "Left " + pending.slug + "." : "Removed " + pending.handle + " from " + pending.slug + ".") +
+            stoppedMsg,
+          res
+        );
+        await refreshCurrentPen(true);
+        loadMyServers(true);
+      } catch (err) {
+        showToast("Could not remove " + pending.handle + ": " + err.message, { isError: true });
+        forceBtn.disabled = false;
+        cancelBtn.disabled = false;
+        forceBtn.textContent = pending.isSelf ? "Leave & stop shares" : "Remove & stop shares";
+      }
+    });
+    actions.appendChild(forceBtn);
+    actions.appendChild(cancelBtn);
+    els.subpenForceRemoveBox.appendChild(actions);
+    els.subpenForceRemoveBox.hidden = false;
+  }
+
+  async function addSubPenMemberAction(slug, handle, role, triggerBtn, feedbackText) {
+    const cleanSlug = String(slug || "").trim().toLowerCase();
+    const cleanHandle = String(handle || "").trim().toLowerCase();
+    if (!cleanSlug || !cleanHandle) return;
+    if (els.subpenAddError) els.subpenAddError.hidden = true;
+    const origLabel = triggerBtn ? triggerBtn.textContent : "";
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "Adding…";
+    }
+    try {
+      const payload = { slug: cleanSlug, handle: cleanHandle };
+      if (role) payload.role = role;
+      const res = await apiPost(penAPI("/subpens/add-member"), payload);
+      state.subpenFeedback = {
+        slug: cleanSlug,
+        text:
+          feedbackText ||
+          cleanHandle + " now has access to " + cleanSlug + " — no setup or code needed on their device.",
+      };
+      if (Array.isArray(res && res.warnings) && res.warnings.length > 0) {
+        showSubPenActionToast("Added " + cleanHandle + " to " + cleanSlug + ".", res);
+      }
+      await refreshCurrentPen(true);
+      loadMyServers(true);
+    } catch (err) {
+      if (els.subpenAddError) {
+        els.subpenAddError.textContent = err.message;
+        els.subpenAddError.hidden = false;
+      }
+      showToast("Could not add " + cleanHandle + ": " + err.message, { isError: true });
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = origLabel;
+      }
+    }
+  }
+
+  async function removeSubPenMemberAction(slug, handle, isSelf, triggerBtn) {
+    const cleanSlug = String(slug || "").trim().toLowerCase();
+    const cleanHandle = String(handle || "").trim().toLowerCase();
+    if (!cleanSlug || !cleanHandle) return;
+    const origLabel = triggerBtn ? triggerBtn.textContent : "";
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = isSelf ? "Leaving…" : "Removing…";
+    }
+    try {
+      const res = await apiPost(penAPI("/subpens/remove-member"), {
+        slug: cleanSlug,
+        handle: cleanHandle,
+      });
+      state.subpenPendingForceRemove = null;
+      showSubPenActionToast(isSelf ? "Left " + cleanSlug + "." : "Removed " + cleanHandle + " from " + cleanSlug + ".", res);
+      await refreshCurrentPen(true);
+      loadMyServers(true);
+    } catch (err) {
+      if (err.status === 409 && err.data && err.data.code === "member_has_subpen_shares") {
+        state.subpenPendingForceRemove = {
+          slug: cleanSlug,
+          handle: cleanHandle,
+          isSelf: Boolean(isSelf),
+          activeShares: Array.isArray(err.data.active_shares) ? err.data.active_shares : [],
+        };
+        renderSubPenForceRemoveBox(cleanSlug);
+      } else {
+        showToast("Could not remove " + cleanHandle + ": " + err.message, { isError: true });
+      }
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = origLabel;
+      }
+    }
+  }
+
+  function renderSubPenAddPicker(sp) {
+    if (!els.subpenAddMemberWrap || !els.subpenAddPicker) return;
+    const pen = getPenInfo();
+    const me = getMeInfo();
+    const showPicker = me.isOwner || (sp.isMember && sp.myRole === "admin");
+    els.subpenAddMemberWrap.hidden = !showPicker;
+    if (!showPicker) {
+      els.subpenAddPicker.replaceChildren();
+      return;
+    }
+
+    if (els.subpenAddHeading) {
+      els.subpenAddHeading.textContent = "Add from " + (pen.shortName || "this pen");
+    }
+    if (els.subpenAddError) els.subpenAddError.hidden = true;
+
+    const canMutate = canMutateSubPenMembership(sp);
+    if (els.subpenAddNonSignerNote) {
+      if (!canMutate && pen.penLockEnabled) {
+        els.subpenAddNonSignerNote.textContent = me.isOwner
+          ? "Use your main device with Pen Lock signing enabled to add or remove sub-pen members."
+          : "Only a pen owner on a signing device can change sub-pen membership while Pen Lock is enabled.";
+        els.subpenAddNonSignerNote.hidden = false;
+      } else {
+        els.subpenAddNonSignerNote.hidden = true;
+      }
+    }
+
+    const ov = state.overview || {};
+    const parentMembers = Array.isArray(ov.members) ? ov.members : [];
+    const existingHandles = new Set(sp.members.map((m) => m.handle.toLowerCase()));
+    const eligible = parentMembers
+      .filter((m) => {
+        const h = String((m && m.handle) || "").trim().toLowerCase();
+        if (!h || existingHandles.has(h)) return false;
+        const st = String((m && m.status) || "active").trim().toLowerCase();
+        return st === "active";
+      })
+      .sort((a, b) => String(a.handle || "").localeCompare(String(b.handle || "")));
+
+    els.subpenAddPicker.replaceChildren();
+    if (!eligible.length) {
+      if (els.subpenMemberSearchWrap) els.subpenMemberSearchWrap.hidden = true;
+      els.subpenAddPicker.className = "member-chip-grid";
+      els.subpenAddPicker.appendChild(
+        el(
+          "span",
+          "muted",
+          parentMembers.length > 0
+            ? "Everyone in " + (pen.shortName || "this pen") + " is already in " + sp.slug + "."
+            : "No other active members available to add."
+        )
+      );
+      return;
+    }
+
+    const nonSignerTip = "Use your main device with Pen Lock signing enabled to add members.";
+    if (eligible.length <= 12) {
+      if (els.subpenMemberSearchWrap) els.subpenMemberSearchWrap.hidden = true;
+      state.subpenMemberSearch = "";
+      els.subpenAddPicker.className = "member-chip-grid";
+      eligible.forEach((m) => {
+        const handle = String(m.handle || "").trim().toLowerCase();
+        const chip = el("button", "member-chip", "+ " + handle);
+        chip.type = "button";
+        chip.disabled = !canMutate;
+        if (!canMutate) chip.title = nonSignerTip;
+        chip.addEventListener("click", () => addSubPenMemberAction(sp.slug, handle, "", chip));
+        els.subpenAddPicker.appendChild(chip);
+      });
+      return;
+    }
+
+    // > 12 eligible parent members: compact live search input + filtered list
+    if (els.subpenMemberSearchWrap) els.subpenMemberSearchWrap.hidden = false;
+    if (els.subpenMemberSearch && els.subpenMemberSearch.value !== state.subpenMemberSearch) {
+      els.subpenMemberSearch.value = state.subpenMemberSearch;
+    }
+    const q = state.subpenMemberSearch.trim().toLowerCase();
+    const filtered = q ? eligible.filter((m) => String(m.handle || "").toLowerCase().includes(q)) : eligible;
+
+    els.subpenAddPicker.className = "member-search-list";
+    if (!filtered.length) {
+      els.subpenAddPicker.appendChild(el("div", "muted", 'No matching members for "' + state.subpenMemberSearch.trim() + '".'));
+      return;
+    }
+    filtered.forEach((m) => {
+      const handle = String(m.handle || "").trim().toLowerCase();
+      const row = el("div", "row-card");
       const main = el("div", "row-main");
       const left = el("div", "row-left");
       const titleLine = el("div", "row-title-line");
-
-      const displayLabel = s.note && s.isPrivate ? s.note : (s.shortName || s.fqdn);
-      const linkNode = makeSafeHttpsLink("row-title-link", displayLabel, s.url);
-      if (linkNode) {
-        titleLine.appendChild(linkNode);
-      } else {
-        titleLine.appendChild(el("span", "row-title", displayLabel));
-      }
-
-      titleLine.appendChild(makeBadge(s.online ? "green" : "muted", s.online ? "Online" : "Offline", true));
-      if (s.needsSiteApproval) {
-        titleLine.appendChild(makeBadge("amber", "Needs approval", false));
-      } else if (pen.penLockEnabled && !s.penLockVerified) {
-        const unv = makeBadge("muted", "Unverified", false);
-        unv.title = "Not verified by Pen Lock yet";
-        titleLine.appendChild(unv);
-      }
+      titleLine.appendChild(el("span", "row-title", handle));
+      const pRole = String(m.role || "member").toLowerCase();
+      if (pRole === "owner") titleLine.appendChild(makeBadge("gold", "Owner", false));
+      else if (pRole === "admin") titleLine.appendChild(makeBadge("amber", "Admin", false));
       left.appendChild(titleLine);
 
-      const meta = el("div", "row-meta");
-      if (s.url) meta.appendChild(el("span", "", s.url));
-      if (s.note && !s.isPrivate) meta.appendChild(el("span", "", "· " + s.note));
-      if (s.member) meta.appendChild(el("span", "", "· run by " + s.member));
-      left.appendChild(meta);
-
-      if (s.needsSiteApproval && s.siteSASCode) {
-        const sasLine = el("div", "sas-line");
-        sasLine.appendChild(el("span", "muted", "Verification code:"));
-        sasLine.appendChild(el("span", "sas-code", s.siteSASCode));
-        left.appendChild(sasLine);
-      }
-
       const right = el("div", "row-right");
-      if (s.needsSiteApproval) {
-        const approveBtn = el("button", "btn btn-primary btn-sm", "Approve site");
-        approveBtn.type = "button";
-        if (!canSign) {
-          approveBtn.disabled = true;
-          approveBtn.title = "Use your main device with Pen Lock signing enabled to approve.";
-        } else {
-          approveBtn.addEventListener("click", async () => {
-            approveBtn.disabled = true;
-            approveBtn.textContent = "Approving…";
-            try {
-              await apiPost(penAPI("/approve-site"), {
-                fqdn: s.fqdn,
-                server_target: s.serverTarget,
-                verified_site_sas: s.siteSASCode,
-              });
-              showToast("Approved " + (s.shortName || s.fqdn) + ".");
-              await refreshCurrentPen(true);
-            } catch (err) {
-              showToast("Could not approve site: " + err.message, { isError: true });
-              approveBtn.disabled = false;
-              approveBtn.textContent = "Approve site";
-            }
-          });
-        }
-        right.appendChild(approveBtn);
-      } else {
-        const openA = makeSafeHttpsLink("btn btn-secondary btn-sm", "Open ↗", s.url);
-        if (openA) right.appendChild(openA);
-      }
-
-      if (s.url) {
-        const copyBtn = el("button", "btn btn-secondary btn-sm", "Copy URL");
-        copyBtn.type = "button";
-        copyBtn.addEventListener("click", () => copyText(s.url, copyBtn, "Copy URL"));
-        right.appendChild(copyBtn);
-      }
-
-      let noteForm = null;
-      if (s.shortName && s.canManage) {
-        const editBtn = el("button", "btn btn-secondary btn-sm", "Edit note");
-        editBtn.type = "button";
-        noteForm = el("form", "inline-form");
-        noteForm.hidden = true;
-        const inp = el("input", "input-inline");
-        inp.type = "text";
-        inp.value = s.note;
-        inp.placeholder = "Add a short friendly note";
-        const saveBtn = el("button", "btn btn-primary btn-sm", "Save");
-        saveBtn.type = "submit";
-        const cancelBtn = el("button", "btn btn-secondary btn-sm", "Cancel");
-        cancelBtn.type = "button";
-        cancelBtn.addEventListener("click", () => {
-          noteForm.hidden = true;
-          state.editingInlineKey = "";
-        });
-        noteForm.appendChild(inp);
-        noteForm.appendChild(saveBtn);
-        noteForm.appendChild(cancelBtn);
-        noteForm.addEventListener("submit", async (e) => {
-          e.preventDefault();
-          saveBtn.disabled = true;
-          saveBtn.textContent = "Saving…";
-          try {
-            await apiPost(penAPI("/rename-site"), {
-              short_name: s.shortName,
-              note: inp.value.trim(),
-            });
-            state.editingInlineKey = "";
-            showToast("Updated note.");
-            await refreshCurrentPen(true);
-          } catch (err) {
-            showToast("Could not update note: " + err.message, { isError: true });
-            saveBtn.disabled = false;
-            saveBtn.textContent = "Save";
-          }
-        });
-        editBtn.addEventListener("click", () => {
-          const opening = noteForm.hidden;
-          noteForm.hidden = !opening;
-          state.editingInlineKey = opening ? "site:" + s.shortName : "";
-          if (opening) {
-            inp.value = s.note;
-            inp.focus();
-          }
-        });
-        right.appendChild(editBtn);
-      }
-
-      if (s.canManage) {
-        const removeBtn = el("button", "btn btn-danger btn-sm", "Remove");
-        removeBtn.type = "button";
-        removeBtn.addEventListener("click", async () => {
-          if (!pressTwice("rm-site:" + (s.fqdn || s.shortName), removeBtn, "Click again to remove")) {
-            return;
-          }
-          removeBtn.disabled = true;
-          removeBtn.textContent = "Removing…";
-          try {
-            const payload = {
-              short_name: s.shortName,
-              fqdn: s.fqdn,
-            };
-            if (s.removeDeviceID) payload.remove_device_id = s.removeDeviceID;
-            await apiPost(penAPI("/remove-site"), payload);
-            showToast("Removed " + (s.shortName || s.fqdn) + ".");
-            await refreshCurrentPen(true);
-          } catch (err) {
-            showToast("Could not remove site: " + err.message, { isError: true });
-            removeBtn.disabled = false;
-            removeBtn.textContent = "Remove";
-          }
-        });
-        right.appendChild(removeBtn);
-      }
+      const addBtn = el("button", "btn btn-secondary btn-sm", "+ Add");
+      addBtn.type = "button";
+      addBtn.disabled = !canMutate;
+      if (!canMutate) addBtn.title = nonSignerTip;
+      addBtn.addEventListener("click", () => addSubPenMemberAction(sp.slug, handle, "", addBtn));
+      right.appendChild(addBtn);
 
       main.appendChild(left);
       main.appendChild(right);
-      card.appendChild(main);
-      if (noteForm) card.appendChild(noteForm);
-      els.sitesList.appendChild(card);
+      row.appendChild(main);
+      els.subpenAddPicker.appendChild(row);
     });
+  }
+
+  function syncSubPenDeleteMatch() {
+    if (!els.subpenDeleteSubmitBtn || !els.subpenDeleteInput) return;
+    const target = state.subpenDeleteTarget;
+    if (!target || !canCreateOrDeleteSubPen()) {
+      els.subpenDeleteSubmitBtn.disabled = true;
+      return;
+    }
+    const val = els.subpenDeleteInput.value.trim().toLowerCase();
+    els.subpenDeleteSubmitBtn.disabled = val !== target;
+  }
+
+  function resetSubPenDeleteForm() {
+    state.subpenDeleteOpen = false;
+    state.subpenDeleteForce = false;
+    state.subpenDeleteShownShareCount = 0;
+    if (els.subpenDeleteForm) els.subpenDeleteForm.hidden = true;
+    if (els.subpenDeleteOpenRow) els.subpenDeleteOpenRow.hidden = false;
+    if (els.subpenDeleteError) els.subpenDeleteError.hidden = true;
+    if (els.subpenDeleteInput) els.subpenDeleteInput.value = "";
+    syncSubPenDeleteMatch();
+  }
+
+  function renderSubPenView() {
+    if (!els.viewSubpen) return;
+    const sp = findSubPen(state.activeSubPenSlug);
+    if (!sp) {
+      if (state.activeView === "subpen") {
+        setActiveView("home");
+      }
+      return;
+    }
+
+    const pen = getPenInfo();
+    const me = getMeInfo();
+    const ov = state.overview || {};
+    const allSites = (Array.isArray(ov.sites) ? ov.sites : []).map((s) => normalizeSite(s, pen.zone));
+    const subpenSites = allSites
+      .filter((s) => s.subpen === sp.slug)
+      .sort((a, b) => Number(b.needsSiteApproval) - Number(a.needsSiteApproval));
+
+    // Breadcrumb & Header
+    if (els.subpenBreadcrumbPen) els.subpenBreadcrumbPen.textContent = pen.shortName || pen.zone || "pen";
+    if (els.subpenBreadcrumbSlug) els.subpenBreadcrumbSlug.textContent = sp.slug;
+    if (els.subpenTitle) els.subpenTitle.textContent = sp.displayName;
+    if (els.subpenSlugBadge) {
+      els.subpenSlugBadge.textContent = sp.slug;
+      els.subpenSlugBadge.hidden = sp.displayName === sp.slug;
+    }
+    if (els.subpenLockPill) els.subpenLockPill.hidden = !pen.penLockEnabled;
+
+    if (els.subpenRoleBadgeSlot) {
+      els.subpenRoleBadgeSlot.replaceChildren();
+      if (!sp.isMember) {
+        els.subpenRoleBadgeSlot.appendChild(makeBadge("muted", "Not a member", false));
+      } else if (sp.myRole === "admin") {
+        els.subpenRoleBadgeSlot.appendChild(makeBadge("amber", "Admin", false));
+      } else {
+        els.subpenRoleBadgeSlot.appendChild(makeBadge("muted", "Member", false));
+      }
+    }
+
+    if (els.subpenDescription) {
+      els.subpenDescription.textContent = sp.description || "";
+      els.subpenDescription.hidden = !sp.description;
+    }
+
+    // Header actions: Share into <slug> & Edit details
+    const manageableServer = findManageableServerForCurrentPen();
+    const canShare = canShareIntoSubPen(sp);
+    const eligibleToSeeShareCTA = Boolean(manageableServer) && (sp.isMember || me.isOwner);
+    if (els.subpenShareBtn) {
+      els.subpenShareBtn.hidden = !eligibleToSeeShareCTA;
+      els.subpenShareBtn.textContent = "Share into " + sp.slug;
+      els.subpenShareBtn.disabled = !canShare;
+      els.subpenShareBtn.title = canShare
+        ? ""
+        : "Use your main device with Pen Lock signing enabled to share into this sub-pen.";
+    }
+
+    const canEdit = canEditSubPenDetails(sp);
+    if (els.subpenEditToggleBtn) {
+      els.subpenEditToggleBtn.hidden = !canEdit;
+      els.subpenEditToggleBtn.textContent = state.subpenEditOpen ? "Close edit" : "Edit details";
+    }
+    if (els.subpenEditForm) {
+      els.subpenEditForm.hidden = !(canEdit && state.subpenEditOpen);
+    }
+
+    // Owner-not-member callout
+    if (els.subpenNotMemberCallout) {
+      const showNotMember = !sp.isMember && me.isOwner;
+      els.subpenNotMemberCallout.hidden = !showNotMember;
+      if (showNotMember) {
+        if (els.subpenNotMemberText) {
+          els.subpenNotMemberText.textContent =
+            "You manage " +
+            sp.slug +
+            " as pen owner, but you aren't a member — its shares aren't accessible from your devices.";
+        }
+        if (els.subpenJoinBtn) {
+          const canJoin = canMutateSubPenMembership(sp);
+          els.subpenJoinBtn.textContent = "Join " + sp.slug;
+          els.subpenJoinBtn.disabled = !canJoin;
+          els.subpenJoinBtn.title = canJoin
+            ? ""
+            : "Use your main device with Pen Lock signing enabled to join this sub-pen.";
+        }
+      }
+    }
+
+    // Section 1: Shared in <slug>
+    if (els.subpenSharesHeading) els.subpenSharesHeading.textContent = "Shared in " + sp.slug;
+    if (els.subpenSharesSub) {
+      els.subpenSharesSub.textContent = pen.zone
+        ? "Available only to members at https://<name>." + sp.slug + "." + pen.zone + "/"
+        : "Private folders and apps scoped to this sub-pen.";
+    }
+
+    els.subpenSharesList.replaceChildren();
+    const pendingSites = subpenSites.filter((s) => s.needsSiteApproval);
+    const activeSites = subpenSites.filter((s) => !s.needsSiteApproval);
+
+    if (!sp.isMember) {
+      pendingSites.forEach((s) => {
+        els.subpenSharesList.appendChild(buildSiteCard(s, { hideOpenLink: true, subpenSlug: sp.slug }));
+      });
+      if (activeSites.length > 0) {
+        activeSites.forEach((s) => {
+          els.subpenSharesList.appendChild(buildSiteCard(s, { hideOpenLink: true, subpenSlug: sp.slug }));
+        });
+      } else if (sp.shareCount > 0) {
+        const summary = el(
+          "div",
+          "empty-state",
+          sp.shareCount +
+            (sp.shareCount === 1 ? " active share" : " active shares") +
+            " in " +
+            sp.slug +
+            ". Join " +
+            sp.slug +
+            " above to open shares from your devices."
+        );
+        els.subpenSharesList.appendChild(summary);
+      } else if (!pendingSites.length) {
+        const empty = el("div", "empty-state");
+        empty.appendChild(el("span", "", "Nothing shared in " + sp.slug + " yet."));
+        if (manageableServer && canShare) {
+          const cta = el("button", "btn btn-primary btn-sm", "Share from " + manageableServer.displayName + " →");
+          cta.type = "button";
+          cta.addEventListener("click", () => openServerForSubPen(sp.slug));
+          empty.appendChild(cta);
+        } else if (!manageableServer) {
+          const cta = el("button", "btn btn-secondary btn-sm", "Connect a server →");
+          cta.type = "button";
+          cta.addEventListener("click", () => setActiveView("servers"));
+          empty.appendChild(cta);
+        }
+        els.subpenSharesList.appendChild(empty);
+      }
+    } else if (!subpenSites.length) {
+      const empty = el("div", "empty-state");
+      empty.appendChild(el("span", "", "Nothing shared in " + sp.slug + " yet."));
+      if (manageableServer) {
+        const cta = el("button", "btn btn-primary btn-sm", "Share from " + manageableServer.displayName + " →");
+        cta.type = "button";
+        cta.disabled = !canShare;
+        cta.title = canShare ? "" : "Use your main device with Pen Lock signing enabled to share into this sub-pen.";
+        cta.addEventListener("click", () => openServerForSubPen(sp.slug));
+        empty.appendChild(cta);
+      } else {
+        const cta = el("button", "btn btn-secondary btn-sm", "Connect a server →");
+        cta.type = "button";
+        cta.addEventListener("click", () => setActiveView("servers"));
+        empty.appendChild(cta);
+      }
+      els.subpenSharesList.appendChild(empty);
+    } else {
+      subpenSites.forEach((s) => {
+        els.subpenSharesList.appendChild(buildSiteCard(s, { hideOpenLink: false, subpenSlug: sp.slug }));
+      });
+    }
+
+    // Section 2: People in <slug>
+    if (els.subpenPeopleHeading) {
+      els.subpenPeopleHeading.textContent = "People in " + sp.slug + " (" + sp.memberCount + ")";
+    }
+    if (els.subpenLeaveBtn) {
+      const showLeave = sp.isMember && (!pen.penLockEnabled || me.isOwner);
+      const canLeave = canRemoveSpecificSubPenMember(sp, me.handle, sp.myRole);
+      els.subpenLeaveBtn.hidden = !showLeave;
+      els.subpenLeaveBtn.textContent = "Leave " + sp.slug;
+      els.subpenLeaveBtn.disabled = !canLeave;
+      els.subpenLeaveBtn.title = canLeave
+        ? ""
+        : "Use your main device with Pen Lock signing enabled to leave this sub-pen.";
+    }
+
+    renderSubPenPeopleFeedback(sp.slug);
+    renderSubPenForceRemoveBox(sp.slug);
+
+    els.subpenMembersList.replaceChildren();
+    if (!sp.members.length) {
+      els.subpenMembersList.appendChild(
+        el("div", "empty-state", "No members in " + sp.slug + " yet.")
+      );
+    } else {
+      sp.members.forEach((m) => {
+        const isSelf = Boolean(me.handle && m.handle === me.handle.toLowerCase());
+        const parentRole = getParentMemberRole(m.handle);
+
+        const card = el("div", "row-card");
+        const main = el("div", "row-main");
+        const left = el("div", "row-left");
+        const titleLine = el("div", "row-title-line");
+
+        titleLine.appendChild(el("span", "row-title", m.handle));
+        titleLine.appendChild(
+          makeBadge(m.role === "admin" ? "amber" : "muted", m.role === "admin" ? "Admin" : "Member", false)
+        );
+        if (parentRole === "owner") {
+          titleLine.appendChild(makeBadge("gold", "Pen owner", false));
+        }
+        if (isSelf) {
+          titleLine.appendChild(makeBadge("green", "You", false));
+        }
+        left.appendChild(titleLine);
+
+        const right = el("div", "row-right");
+        if (me.isOwner) {
+          const canSetRole = canCreateOrDeleteSubPen();
+          const nextRole = m.role === "admin" ? "member" : "admin";
+          const roleBtn = el(
+            "button",
+            "btn btn-secondary btn-sm",
+            m.role === "admin" ? "Make member" : "Make admin"
+          );
+          roleBtn.type = "button";
+          if (!canSetRole) {
+            roleBtn.disabled = true;
+            roleBtn.title = "Use your main device with Pen Lock signing enabled to change sub-pen roles.";
+          } else {
+            roleBtn.addEventListener("click", async () => {
+              roleBtn.disabled = true;
+              roleBtn.textContent = "Updating…";
+              try {
+                const res = await apiPost(penAPI("/subpens/set-role"), {
+                  slug: sp.slug,
+                  handle: m.handle,
+                  role: nextRole,
+                });
+                showSubPenActionToast("Updated " + m.handle + " to " + nextRole + " in " + sp.slug + ".", res);
+                await refreshCurrentPen(true);
+              } catch (err) {
+                showToast("Could not update role: " + err.message, { isError: true });
+                roleBtn.disabled = false;
+                roleBtn.textContent = m.role === "admin" ? "Make member" : "Make admin";
+              }
+            });
+          }
+          right.appendChild(roleBtn);
+        }
+
+        if (!isSelf) {
+          const canRemove = canRemoveSpecificSubPenMember(sp, m.handle, m.role);
+          const showDisabledRemove = !canRemove && me.isOwner && pen.penLockEnabled;
+          if (canRemove || showDisabledRemove) {
+            const rmBtn = el("button", "btn btn-danger btn-sm", "Remove");
+            rmBtn.type = "button";
+            if (!canRemove) {
+              rmBtn.disabled = true;
+              rmBtn.title = "Use your main device with Pen Lock signing enabled to remove members.";
+            } else {
+              rmBtn.addEventListener("click", async () => {
+                if (!pressTwice("rm-sp-member:" + sp.slug + ":" + m.handle, rmBtn, "Click again to remove")) {
+                  return;
+                }
+                await removeSubPenMemberAction(sp.slug, m.handle, false, rmBtn);
+              });
+            }
+            right.appendChild(rmBtn);
+          }
+        }
+
+        main.appendChild(left);
+        main.appendChild(right);
+        card.appendChild(main);
+        els.subpenMembersList.appendChild(card);
+      });
+    }
+
+    renderSubPenAddPicker(sp);
+
+    if (els.subpenPeopleFooter) {
+      const penLabel = pen.shortName || "this pen";
+      els.subpenPeopleFooter.textContent =
+        "People must already be in " +
+        penLabel +
+        ". Removing someone from " +
+        penLabel +
+        " automatically removes them from " +
+        sp.slug +
+        ".";
+    }
+
+    // Section 3: Danger Zone (Owner only)
+    if (els.subpenDeleteSection) {
+      if (!me.isOwner) {
+        els.subpenDeleteSection.hidden = true;
+        state.subpenDeleteTarget = "";
+        resetSubPenDeleteForm();
+      } else {
+        const slugChanged = state.subpenDeleteTarget !== sp.slug;
+        state.subpenDeleteTarget = sp.slug;
+        if (slugChanged) resetSubPenDeleteForm();
+
+        const canDelete = canCreateOrDeleteSubPen();
+        if (els.subpenDeleteHeading) els.subpenDeleteHeading.textContent = "Delete " + sp.slug;
+        if (els.subpenDeleteLead) {
+          els.subpenDeleteLead.textContent =
+            "Permanently delete " + sp.displayName + " (" + sp.slug + ") and retire its slug forever.";
+        }
+        if (els.subpenDeleteBullets) {
+          els.subpenDeleteBullets.replaceChildren();
+          const addBullet = (txt) => els.subpenDeleteBullets.appendChild(el("li", "", txt));
+          if (sp.shareCount > 0) {
+            addBullet(
+              sp.shareCount +
+                (sp.shareCount === 1 ? " active share" : " active shares") +
+                " in " +
+                sp.slug +
+                " will stop immediately and become unreachable."
+            );
+          } else {
+            addBullet("No active shares are currently hosted in " + sp.slug + ".");
+          }
+          addBullet(
+            "All " +
+              sp.memberCount +
+              (sp.memberCount === 1 ? " member" : " members") +
+              " will lose access to " +
+              sp.slug +
+              " right away."
+          );
+          addBullet("The slug " + sp.slug + " is permanently retired and can never be reused.");
+        }
+        if (els.subpenDeleteOpenBtn) {
+          els.subpenDeleteOpenBtn.textContent = "Delete " + sp.slug + "…";
+          els.subpenDeleteOpenBtn.disabled = !canDelete;
+          els.subpenDeleteOpenBtn.title = canDelete
+            ? ""
+            : "Use your main device with Pen Lock signing enabled to delete sub-pens.";
+        }
+        if (els.subpenDeleteLabel) els.subpenDeleteLabel.textContent = "Type " + sp.slug + " to confirm";
+        if (els.subpenDeleteInput) els.subpenDeleteInput.placeholder = sp.slug;
+        if (els.subpenDeleteSubmitBtn) {
+          const forceCount = sp.shareCount > 0 || state.subpenDeleteForce;
+          els.subpenDeleteSubmitBtn.textContent = forceCount
+            ? sp.shareCount > 0
+              ? "Delete & stop " + sp.shareCount + (sp.shareCount === 1 ? " share" : " shares")
+              : "Delete & stop shares"
+            : "Delete " + sp.slug;
+        }
+        syncSubPenDeleteMatch();
+        els.subpenDeleteSection.hidden = false;
+      }
+    }
+  }
+
+  // --- Create Sub-Pen Modal ---
+
+  function updateCreateSubPenUrlPreview() {
+    if (!els.createSubpenUrlPreview || !els.createSubpenSlug) return;
+    const pen = getPenInfo();
+    const raw = els.createSubpenSlug.value.trim().toLowerCase();
+    const err = raw ? validateSubPenSlugClient(raw) : "";
+    if (err) {
+      els.createSubpenUrlPreview.textContent = err;
+      return;
+    }
+    els.createSubpenUrlPreview.textContent = pen.zone
+      ? "Shares will live at https://<share>." + (raw || "<slug>") + "." + pen.zone + "/"
+      : "Lowercase letters, numbers, and dashes (2–32 characters).";
+  }
+
+  function renderCreateSubPenMembersPicker() {
+    if (!els.createSubpenMembersPicker) return;
+    const me = getMeInfo();
+    const ov = state.overview || {};
+    const members = Array.isArray(ov.members) ? ov.members : [];
+    const activeOthers = members
+      .filter((m) => {
+        const h = String((m && m.handle) || "").trim().toLowerCase();
+        if (!h) return false;
+        if (me.handle && h === me.handle.toLowerCase()) return false;
+        const st = String((m && m.status) || "active").trim().toLowerCase();
+        return st === "active";
+      })
+      .sort((a, b) => String(a.handle || "").localeCompare(String(b.handle || "")));
+
+    if (els.createSubpenMemberFilterWrap) {
+      els.createSubpenMemberFilterWrap.hidden = activeOthers.length <= 12;
+    }
+    const q = state.createSubPenMemberFilter.trim().toLowerCase();
+    const visibleOthers = q
+      ? activeOthers.filter((m) => String(m.handle || "").toLowerCase().includes(q))
+      : activeOthers;
+
+    els.createSubpenMembersPicker.replaceChildren();
+    if (me.handle) {
+      const selfChip = el("button", "member-chip member-chip-selected member-chip-locked", me.handle + " (Admin)");
+      selfChip.type = "button";
+      selfChip.disabled = true;
+      selfChip.setAttribute("aria-pressed", "true");
+      els.createSubpenMembersPicker.appendChild(selfChip);
+    }
+
+    visibleOthers.forEach((m) => {
+      const handle = String(m.handle || "").trim().toLowerCase();
+      const selected = state.createSubPenSelectedMembers.has(handle);
+      const chip = el("button", selected ? "member-chip member-chip-selected" : "member-chip", (selected ? "✓ " : "+ ") + handle);
+      chip.type = "button";
+      chip.disabled = state.createSubPenInFlight;
+      chip.setAttribute("aria-pressed", String(selected));
+      chip.addEventListener("click", () => {
+        if (state.createSubPenInFlight) return;
+        if (state.createSubPenSelectedMembers.has(handle)) {
+          state.createSubPenSelectedMembers.delete(handle);
+        } else {
+          state.createSubPenSelectedMembers.add(handle);
+        }
+        renderCreateSubPenMembersPicker();
+      });
+      els.createSubpenMembersPicker.appendChild(chip);
+    });
+  }
+
+  function setCreateSubPenBusy(busy) {
+    state.createSubPenInFlight = busy;
+    if (els.createSubpenName) els.createSubpenName.disabled = busy;
+    if (els.createSubpenSlug) els.createSubpenSlug.disabled = busy;
+    if (els.createSubpenDesc) els.createSubpenDesc.disabled = busy;
+    if (els.createSubpenMemberFilter) els.createSubpenMemberFilter.disabled = busy;
+    if (els.createSubpenCancel) els.createSubpenCancel.disabled = busy;
+    if (els.createSubpenClose) els.createSubpenClose.disabled = busy;
+    if (els.createSubpenSubmit) {
+      els.createSubpenSubmit.disabled = busy;
+      els.createSubpenSubmit.textContent = busy ? "Creating…" : "Create sub-pen";
+    }
+    if (els.createSubpenMembersPicker) {
+      els.createSubpenMembersPicker.querySelectorAll("button").forEach((b) => {
+        if (!b.classList.contains("member-chip-locked")) {
+          b.disabled = busy;
+        }
+      });
+    }
+  }
+
+  function openCreateSubPenModal() {
+    if (!els.createSubpenModal || !canCreateOrDeleteSubPen()) return;
+    state.createSubPenSlugDirty = false;
+    state.createSubPenSelectedMembers = new Set();
+    state.createSubPenMemberFilter = "";
+    if (els.createSubpenName) els.createSubpenName.value = "";
+    if (els.createSubpenSlug) els.createSubpenSlug.value = "";
+    if (els.createSubpenDesc) els.createSubpenDesc.value = "";
+    if (els.createSubpenMemberFilter) els.createSubpenMemberFilter.value = "";
+    if (els.createSubpenError) els.createSubpenError.hidden = true;
+    setCreateSubPenBusy(false);
+    updateCreateSubPenUrlPreview();
+    renderCreateSubPenMembersPicker();
+    els.createSubpenModal.hidden = false;
+    if (els.createSubpenName) els.createSubpenName.focus();
+  }
+
+  function closeCreateSubPenModal() {
+    setCreateSubPenBusy(false);
+    if (els.createSubpenModal) els.createSubpenModal.hidden = true;
   }
 
   // --- Servers View (Pending + Inline Connect + Connected Servers) ---
@@ -2335,20 +3716,47 @@
       meta.appendChild(el("span", "", devCount + (devCount === 1 ? " device" : " devices")));
       left.appendChild(meta);
 
+      const memberSubPens = Array.isArray(m.subpens)
+        ? m.subpens.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean)
+        : [];
+      if (memberSubPens.length > 0) {
+        const spRow = el("div", "member-subpens-row");
+        memberSubPens.forEach((slug) => {
+          const pill = el("button", "member-subpen-pill", "↳ " + slug);
+          pill.type = "button";
+          pill.title = "Open sub-pen " + slug;
+          pill.addEventListener("click", () => {
+            if (findSubPen(slug)) openSubPenView(slug);
+          });
+          spRow.appendChild(pill);
+        });
+        left.appendChild(spRow);
+      }
+
       const right = el("div", "row-right");
       const canKick = canSign && !isSelf && (me.isOwner || role === "member") && role !== "owner";
       if (canKick && handle) {
         const kickBtn = el("button", "btn btn-danger btn-sm", "Kick");
         kickBtn.type = "button";
+        if (memberSubPens.length > 0) {
+          kickBtn.title =
+            "Removes " + handle + " from this pen and its sub-pens (" + memberSubPens.join(", ") + ").";
+        }
         kickBtn.addEventListener("click", async () => {
-          if (!pressTwice("kick:" + handle, kickBtn, "Click again to kick")) {
+          const armedCopy =
+            memberSubPens.length > 0 ? "Kick from pen & sub-pens?" : "Click again to kick";
+          if (!pressTwice("kick:" + handle, kickBtn, armedCopy)) {
             return;
           }
           kickBtn.disabled = true;
           kickBtn.textContent = "Removing…";
           try {
             await apiPost(penAPI("/kick"), { handle: handle, reason: "removed from dashboard" });
-            showToast("Removed " + handle + " from this pen.");
+            showToast(
+              memberSubPens.length > 0
+                ? "Removed " + handle + " from this pen and its sub-pens."
+                : "Removed " + handle + " from this pen."
+            );
             await refreshCurrentPen(true);
           } catch (err) {
             showToast("Could not kick " + handle + ": " + err.message, { isError: true });
@@ -2543,6 +3951,7 @@
         rawAct.includes("revoke") ||
         rawAct.includes("reject") ||
         rawAct.includes("delete") ||
+        rawAct.includes("member_remove") ||
         rawAct.includes("auto_close") ||
         rawAct.includes("brute_force");
       titleLine.appendChild(makeBadge(isWarn ? "amber" : "muted", label, false));
@@ -2945,8 +4354,12 @@
         const pendingServers = pendingRaw.map(normalizePendingApproval).filter((item) => item.isServer);
         const machines = (Array.isArray(ov.machines) ? ov.machines : []).map((m) => normalizeMachine(m, pen.zone));
         const sites = (Array.isArray(ov.sites) ? ov.sites : []).map((s) => normalizeSite(s, pen.zone));
-        renderHome(machines, sites);
+        const subpens = getSubPens();
+        renderHome(machines, sites, subpens);
         renderServers(pendingServers, machines);
+        if (state.activeView === "subpen" && !state.subpenEditOpen && !state.subpenDeleteOpen && !state.subpenPendingForceRemove && !state.subpenMemberSearch) {
+          renderSubPenView();
+        }
       }
     } catch (err) {
       if (reqSeq !== state.myServersReqSeq) return;
@@ -2985,6 +4398,34 @@
     return [];
   }
 
+  function deriveSubPenSummariesForZone(zone, rawPenSubPens) {
+    if (Array.isArray(rawPenSubPens)) {
+      const seen = new Set();
+      const out = [];
+      rawPenSubPens.forEach((sp) => {
+        if (!sp || !sp.slug || sp.can_share === false) return;
+        const slug = String(sp.slug).trim().toLowerCase();
+        if (validateSubPenSlugClient(slug) || seen.has(slug)) return;
+        seen.add(slug);
+        out.push({
+          slug: slug,
+          display_name: String(sp.display_name || "").trim(),
+        });
+      });
+      return out;
+    }
+    const activeZ = String(state.activeZone || "").trim().toLowerCase().replace(/\.$/, "");
+    if (zone && zone === activeZ && state.overview && Array.isArray(state.overview.subpens)) {
+      return getSubPens()
+        .filter((sp) => canShareIntoSubPen(sp))
+        .map((sp) => ({
+          slug: sp.slug,
+          display_name: sp.rawDisplayName || sp.displayName,
+        }));
+    }
+    return [];
+  }
+
   function getShareablePensForActiveMachine() {
     const m = state.activeMachine;
     const primaryZone = String((m && m.primaryZone) || state.activeZone || "").trim().toLowerCase();
@@ -2993,7 +4434,7 @@
     const seen = new Set();
     rawPens.forEach((p) => {
       const z = String((p && p.zone) || "").trim().toLowerCase().replace(/\.$/, "");
-      if (!z || seen.has(z)) return;
+      if (!z || z.includes("|") || seen.has(z)) return;
       const verified = p.verified_in_pen === undefined ? z === primaryZone : Boolean(p.verified_in_pen);
       const canShare = p.can_share === undefined ? verified : Boolean(p.can_share);
       if (!verified || !canShare) return;
@@ -3003,63 +4444,136 @@
         short_name: p.short_name || shortPenLabel(z),
         primary: Boolean(p.primary || z === primaryZone),
         node_pubkey_hex: String(p.node_pubkey_hex || "").trim().toLowerCase(),
+        subpens: deriveSubPenSummariesForZone(z, p.subpens),
       });
     });
-    if (!shareable.length && primaryZone) {
+    if (!shareable.length && primaryZone && !primaryZone.includes("|")) {
       shareable.push({
         zone: primaryZone,
         short_name: shortPenLabel(primaryZone),
         primary: true,
         node_pubkey_hex: String((m && m.nodePubKeyHex) || "").trim().toLowerCase(),
+        subpens: deriveSubPenSummariesForZone(primaryZone, undefined),
       });
     }
     return shareable;
   }
 
-  function populateSharePenSelect(selectEl, fieldWrapEl) {
+  function populateSharePenSelect(selectEl, fieldWrapEl, labelEl) {
     if (!selectEl) return;
     const m = state.activeMachine;
     const pens = getShareablePensForActiveMachine();
     const preferredZone = String((m && (m.defaultTargetZone || m.primaryZone)) || state.activeZone || "")
       .trim()
       .toLowerCase();
+    const preferredSubPen = String((m && m.defaultTargetSubPen) || "").trim().toLowerCase();
     const primaryZone = String((m && m.primaryZone) || state.activeZone || "").trim().toLowerCase();
 
-    let chosenZone = "";
-    if (pens.some((p) => p.zone === preferredZone)) {
-      chosenZone = preferredZone;
-    } else if (pens.some((p) => p.zone === primaryZone)) {
-      chosenZone = primaryZone;
-    } else if (pens.length > 0) {
-      chosenZone = pens[0].zone;
-    }
+    let totalScopes = 0;
+    let hasAnySubPens = false;
+    const validScopes = new Set();
+    const allOptions = [];
 
     selectEl.replaceChildren();
     pens.forEach((p) => {
-      const opt = document.createElement("option");
-      opt.value = p.zone;
-      opt.textContent = p.primary && pens.length > 1
-        ? (p.short_name || p.zone) + " (primary)"
-        : (p.short_name || p.zone);
-      opt.selected = p.zone === chosenZone;
-      selectEl.appendChild(opt);
+      const spList = Array.isArray(p.subpens) ? p.subpens : [];
+      totalScopes += 1 + spList.length;
+      if (spList.length > 0) hasAnySubPens = true;
     });
-    selectEl.value = chosenZone;
+
+    if (hasAnySubPens) {
+      pens.forEach((p) => {
+        const groupLabel = p.primary && pens.length > 1
+          ? (p.short_name || p.zone) + " (primary)"
+          : (p.short_name || p.zone);
+        const og = document.createElement("optgroup");
+        og.label = groupLabel;
+
+        const parentOpt = document.createElement("option");
+        parentOpt.value = p.zone;
+        parentOpt.textContent = "Everyone in " + (p.short_name || p.zone);
+        og.appendChild(parentOpt);
+        validScopes.add(parentOpt.value);
+        allOptions.push(parentOpt);
+
+        (p.subpens || []).forEach((sp) => {
+          const spOpt = document.createElement("option");
+          spOpt.value = p.zone + "|" + sp.slug;
+          const labelSuffix = sp.display_name && sp.display_name !== sp.slug ? " (" + sp.display_name + ")" : "";
+          spOpt.textContent = "↳ " + (p.short_name || p.zone) + " / " + sp.slug + labelSuffix;
+          og.appendChild(spOpt);
+          validScopes.add(spOpt.value);
+          allOptions.push(spOpt);
+        });
+        selectEl.appendChild(og);
+      });
+    } else {
+      pens.forEach((p) => {
+        const opt = document.createElement("option");
+        opt.value = p.zone;
+        opt.textContent = p.primary && pens.length > 1
+          ? (p.short_name || p.zone) + " (primary)"
+          : (p.short_name || p.zone);
+        selectEl.appendChild(opt);
+        validScopes.add(opt.value);
+        allOptions.push(opt);
+      });
+    }
+
+    const preferredScope = preferredZone && preferredSubPen ? preferredZone + "|" + preferredSubPen : preferredZone;
+    let chosenScope = "";
+    if (preferredScope && validScopes.has(preferredScope)) {
+      chosenScope = preferredScope;
+    } else if (preferredZone && validScopes.has(preferredZone)) {
+      chosenScope = preferredZone;
+    } else if (primaryZone && validScopes.has(primaryZone)) {
+      chosenScope = primaryZone;
+    } else if (allOptions.length > 0) {
+      chosenScope = allOptions[0].value;
+    }
+
+    allOptions.forEach((opt) => {
+      opt.selected = opt.value === chosenScope;
+    });
+    selectEl.value = chosenScope;
+
+    if (labelEl) {
+      labelEl.textContent = hasAnySubPens ? "Share into" : "Share into pen";
+    }
     if (fieldWrapEl) {
-      fieldWrapEl.hidden = pens.length <= 1;
+      fieldWrapEl.hidden = totalScopes <= 1;
     }
   }
 
   function getSelectedSharePen(selectEl) {
     const pens = getShareablePensForActiveMachine();
-    const val = String((selectEl && selectEl.value) || "").trim().toLowerCase();
-    const match = pens.find((p) => p.zone === val);
-    if (match) return match;
-    if (pens.length > 0) return pens[0];
+    const rawVal = String((selectEl && selectEl.value) || "").trim().toLowerCase();
+    const sepIdx = rawVal.indexOf("|");
+    const hasExtraSep = sepIdx >= 0 && rawVal.indexOf("|", sepIdx + 1) >= 0;
+    const zoneVal = sepIdx >= 0 ? rawVal.slice(0, sepIdx) : rawVal;
+    const rawSubPenVal = sepIdx >= 0 && !hasExtraSep ? rawVal.slice(sepIdx + 1) : "";
+    const subpenVal = rawSubPenVal && !validateSubPenSlugClient(rawSubPenVal) ? rawSubPenVal : "";
+
+    const match = pens.find((p) => p.zone === zoneVal) || (pens.length > 0 ? pens[0] : null);
+    if (match) {
+      const matchedSubPen = subpenVal
+        ? (match.subpens || []).find((sp) => sp.slug === subpenVal) || null
+        : null;
+      return {
+        zone: match.zone,
+        subpen: matchedSubPen ? matchedSubPen.slug : "",
+        subpen_display_name: matchedSubPen ? matchedSubPen.display_name : "",
+        short_name: match.short_name,
+        primary: match.primary,
+        node_pubkey_hex: match.node_pubkey_hex,
+      };
+    }
     const m = state.activeMachine;
     const fallbackZone = String((m && m.primaryZone) || state.activeZone || "").trim().toLowerCase();
     return {
       zone: fallbackZone,
+      subpen: "",
+      subpen_display_name: "",
       short_name: shortPenLabel(fallbackZone),
       primary: true,
       node_pubkey_hex: String((m && m.nodePubKeyHex) || "").trim().toLowerCase(),
@@ -3092,10 +4606,13 @@
     if (!machine || machine.sharesOnly || !machine.consoleFQDN) return;
     const primaryZone = String(machine.primaryZone || state.activeZone || "").trim().toLowerCase();
     const defaultTargetZone = String(machine.defaultTargetZone || state.activeZone || primaryZone || "").trim().toLowerCase();
+    const defaultTargetSubPen = String(machine.defaultTargetSubPen || "").trim().toLowerCase();
     state.machineReturnView = state.activeView || "home";
+    state.machineReturnSubPen = state.activeView === "subpen" ? state.activeSubPenSlug : "";
     state.activeMachine = Object.assign({}, machine, {
       primaryZone: primaryZone,
       defaultTargetZone: defaultTargetZone,
+      defaultTargetSubPen: defaultTargetSubPen,
       shortName: machine.shortName || shortNameFromFQDN(machine.consoleFQDN, primaryZone),
     });
     state.machineOverview = null;
@@ -3105,12 +4622,16 @@
     clearArmedButtons();
     stopPolling();
 
-    els.machineBackBtn.textContent =
-      state.machineReturnView === "my-servers"
-        ? "← Back to My Servers"
-        : state.machineReturnView === "servers"
-          ? "← Back to Servers"
-          : "← Back to Home";
+    if (state.machineReturnView === "subpen" && state.machineReturnSubPen) {
+      const penLabel = shortPenLabel(state.activeZone || defaultTargetZone);
+      els.machineBackBtn.textContent = "← Back to " + (penLabel ? penLabel + " / " : "") + state.machineReturnSubPen;
+    } else if (state.machineReturnView === "my-servers") {
+      els.machineBackBtn.textContent = "← Back to My Servers";
+    } else if (state.machineReturnView === "servers") {
+      els.machineBackBtn.textContent = "← Back to Servers";
+    } else {
+      els.machineBackBtn.textContent = "← Back to Overview";
+    }
     els.machineDetailName.textContent = machine.displayName || machine.hostname || "Server";
     els.machineDetailStatus.replaceChildren(
       makeBadge(machine.online ? "green" : "muted", machine.online ? "Online" : "Offline", true)
@@ -3133,14 +4654,21 @@
   }
 
   function closeMachineDetail() {
+    const returnView = state.machineReturnView || state.activeView || "home";
+    const returnSubPen = state.machineReturnSubPen || "";
     state.activeMachine = null;
     state.machineOverview = null;
     state.machineAppsFilter = "known";
+    state.machineReturnSubPen = "";
     state.editingInlineKey = "";
     clearArmedButtons();
     els.machineDetailView.hidden = true;
     els.penWorkspace.hidden = false;
-    setActiveView(state.machineReturnView || state.activeView || "home");
+    if (returnView === "subpen" && returnSubPen) {
+      openSubPenView(returnSubPen);
+    } else {
+      setActiveView(returnView);
+    }
     refreshCurrentPen(true);
     loadMyServers(true);
   }
@@ -3280,7 +4808,10 @@
         } else {
           titleLine.appendChild(makeBadge("muted", "App", false));
         }
-        if (penShort) {
+        const shSubPen = String(sh.subpen || "").trim().toLowerCase();
+        if (penShort && shSubPen) {
+          titleLine.appendChild(makeBadge(isPrimaryShare ? "gold" : "muted", penShort + " / " + shSubPen, false));
+        } else if (penShort) {
           titleLine.appendChild(makeBadge(isPrimaryShare ? "gold" : "muted", penShort, false));
         }
         left.appendChild(titleLine);
@@ -3455,12 +4986,22 @@
       if (Array.isArray(srv.shared_as) && srv.shared_as.length) {
         srv.shared_as.forEach((ref) => {
           const refZone = String(ref.zone || primaryZoneLower).trim().toLowerCase().replace(/\.$/, "");
+          const refSubPen = String(ref.subpen || "").trim().toLowerCase();
           const trustedRefZone = isTrustedShareZone(refZone, primaryZoneLower, localPenZones, penByZone) ? refZone : "";
-          const refFQDN = ref.fqdn || (ref.name && trustedRefZone ? ref.name + "." + trustedRefZone : "");
+          const refPrefix =
+            ref.name && refSubPen && !String(ref.name).includes(".")
+              ? ref.name + "." + refSubPen
+              : ref.name;
+          const refFQDN = ref.fqdn || (refPrefix && trustedRefZone ? refPrefix + "." + trustedRefZone : "");
           const safeRefURL = safePenSiteURL(refFQDN, trustedRefZone);
           if (!safeRefURL) return;
-          const refLabel =
-            (ref.name || "Open") + (multiPen && refZone ? " (" + shortPenLabel(refZone) + ")" : "") + " ↗";
+          let scopeSuffix = "";
+          if (multiPen && refZone) {
+            scopeSuffix = " (" + shortPenLabel(refZone) + (refSubPen ? " / " + refSubPen : "") + ")";
+          } else if (refSubPen) {
+            scopeSuffix = " (" + refSubPen + ")";
+          }
+          const refLabel = (ref.name || "Open") + scopeSuffix + " ↗";
           const a = makeSafeHttpsLink("btn btn-secondary btn-sm", refLabel, safeRefURL);
           if (a) right.appendChild(a);
         });
@@ -3538,9 +5079,16 @@
     const targetPen = getSelectedSharePen(els.shareFolderPen);
     const zone = targetPen.zone || getPenInfo().zone;
     const clean = els.folderSiteName.value.trim().toLowerCase();
-    els.folderUrlPreview.textContent = zone
-      ? "Will be available at https://" + (clean || "<name>") + "." + zone
-      : "Letters, numbers, and dashes.";
+    if (!zone) {
+      els.folderUrlPreview.textContent = "Letters, numbers, and dashes.";
+      return;
+    }
+    if (targetPen.subpen) {
+      els.folderUrlPreview.textContent =
+        "Will be available at https://" + (clean || "<name>") + "." + targetPen.subpen + "." + zone + "/";
+    } else {
+      els.folderUrlPreview.textContent = "Will be available at https://" + (clean || "<name>") + "." + zone;
+    }
   }
 
   function isBareHomeRootPath(pathVal) {
@@ -3569,7 +5117,7 @@
     els.folderSiteNote.value = "";
     els.folderBrowseError.hidden = true;
     els.folderShareError.hidden = true;
-    populateSharePenSelect(els.shareFolderPen, els.shareFolderPenField);
+    populateSharePenSelect(els.shareFolderPen, els.shareFolderPenField, els.shareFolderPenLabel);
     setFolderModalBusy(false);
     els.folderSubmitBtn.disabled = true;
     els.folderModal.hidden = false;
@@ -3672,9 +5220,16 @@
     const targetPen = getSelectedSharePen(els.sharePortPen);
     const zone = targetPen.zone || getPenInfo().zone;
     const clean = els.portSiteName.value.trim().toLowerCase();
-    els.portUrlPreview.textContent = zone
-      ? "Will be available at https://" + (clean || "<name>") + "." + zone
-      : "Letters, numbers, and dashes.";
+    if (!zone) {
+      els.portUrlPreview.textContent = "Letters, numbers, and dashes.";
+      return;
+    }
+    if (targetPen.subpen) {
+      els.portUrlPreview.textContent =
+        "Will be available at https://" + (clean || "<name>") + "." + targetPen.subpen + "." + zone + "/";
+    } else {
+      els.portUrlPreview.textContent = "Will be available at https://" + (clean || "<name>") + "." + zone;
+    }
   }
 
   function openPortModal(prefill) {
@@ -3685,7 +5240,7 @@
     els.portSiteName.value = p.name || "";
     els.portSiteNote.value = p.note || "";
     els.portShareError.hidden = true;
-    populateSharePenSelect(els.sharePortPen, els.sharePortPenField);
+    populateSharePenSelect(els.sharePortPen, els.sharePortPenField, els.sharePortPenLabel);
     setPortModalBusy(false);
     updatePortPreview();
     els.portModal.hidden = false;
@@ -3707,9 +5262,18 @@
     if (state.confirmingRejectKeys.size > 0) return true;
     if (state.editingInlineKey !== "") return true;
     if (
+      state.subpenEditOpen ||
+      state.subpenDeleteOpen ||
+      Boolean(state.subpenPendingForceRemove) ||
+      state.subpenMemberSearch !== ""
+    ) {
+      return true;
+    }
+    if (
       !els.folderModal.hidden ||
       !els.portModal.hidden ||
-      !els.dangerConfirmModal.hidden
+      !els.dangerConfirmModal.hidden ||
+      (els.createSubpenModal && !els.createSubpenModal.hidden)
     ) {
       return true;
     }
@@ -3731,7 +5295,11 @@
     stopPolling();
     if (!state.bearerToken || !state.activeZone) return;
     if (els.penWorkspace.hidden || !els.machineDetailView.hidden) return;
-    const liveViews = state.activeView === "home" || state.activeView === "servers" || state.activeView === "devices";
+    const liveViews =
+      state.activeView === "home" ||
+      state.activeView === "subpen" ||
+      state.activeView === "servers" ||
+      state.activeView === "devices";
     if (!liveViews) return;
 
     const waitingForEnrollment =
@@ -3839,6 +5407,7 @@
       const machines = machinesRaw.map((m) => normalizeMachine(m, pen.zone));
       const sitesRaw = Array.isArray(ov.sites) ? ov.sites : [];
       const sites = sitesRaw.map((s) => normalizeSite(s, pen.zone));
+      const subpens = getSubPens();
 
       // Update top-bar pen pill pending badge (deduplicating site approvals matching server.go).
       const seenSiteKeys = new Set();
@@ -3861,15 +5430,17 @@
         }
         sitePending++;
       });
-      summary.pending_count = pending.length + sitePending;
+      const ovPendingCount = Number(ov.pending_count || 0);
+      summary.pending_count = Math.max(pending.length + sitePending, Number.isFinite(ovPendingCount) ? ovPendingCount : 0);
       renderPenSwitcher();
       renderPenLockHeaderPill();
 
-      // Update circular sidebar notification badges.
+      // Update circular sidebar notification badges & sub-pen tree.
       const serverActionCount =
         pendingServers.length + machines.filter((m) => m.needsSiteApproval).length;
       updateSidebarBadge(els.badgeServers, serverActionCount);
       updateSidebarBadge(els.badgeDevices, pendingDevices.length);
+      renderSidebarSubPens(subpens, sites);
 
       els.penLoading.hidden = true;
       els.penUnavailable.hidden = true;
@@ -3886,13 +5457,23 @@
       if ((state.activeView === "members" || state.activeView === "activity") && !me.isAdmin) {
         setActiveView("home");
       }
+      if (state.activeView === "subpen" && !findSubPen(state.activeSubPenSlug)) {
+        state.activeSubPenSlug = "";
+        setActiveView("home");
+      }
+      if (els.viewSubpen) {
+        els.viewSubpen.hidden = state.activeView !== "subpen";
+      }
 
       if (showPenBanners) {
         renderBillingBanner();
       } else {
         els.billingBanner.hidden = true;
       }
-      renderHome(machines, sites);
+      renderHome(machines, sites, subpens);
+      if (state.activeView === "subpen") {
+        renderSubPenView();
+      }
       renderServers(pendingServers, machines);
       renderDevices(pendingDevices);
       renderMembers();
@@ -4267,6 +5848,15 @@
     state.pendingDangerShare = pending;
     els.dangerConfirmReason.textContent =
       pending.reason || "This local service exposes sensitive controls on that server.";
+    if (els.dangerConfirmHint) {
+      const targetSubPen = pending && pending.payload && pending.payload.subpen
+        ? String(pending.payload.subpen).trim().toLowerCase()
+        : "";
+      const targetZone = (pending && pending.payload && (pending.payload.target_zone || pending.payload.primary_zone)) || state.activeZone;
+      const scopeName = targetSubPen || shortPenLabel(targetZone) || "this pen";
+      els.dangerConfirmHint.textContent =
+        "Only continue if you trust everyone in " + scopeName + " with access to this service.";
+    }
     els.dangerConfirmError.hidden = true;
     setDangerConfirmBusy(false);
     els.dangerConfirmModal.hidden = false;
@@ -4284,7 +5874,8 @@
       closeDangerConfirmModal();
       if (onSuccess) onSuccess();
       const targetZone = payload.target_zone || payload.primary_zone || getPenInfo().zone;
-      const candidateFQDN = (res && res.fqdn) || (nameForFallback && targetZone ? nameForFallback + "." + targetZone : "");
+      const fallbackPrefix = payload.subpen ? nameForFallback + "." + payload.subpen : nameForFallback;
+      const candidateFQDN = (res && res.fqdn) || (fallbackPrefix && targetZone ? fallbackPrefix + "." + targetZone : "");
       const safeURL = safePenSiteURL(candidateFQDN, targetZone);
       const label = kind === "folder" ? "Folder" : "App";
       if (res && res.attest_warning) {
@@ -4401,20 +5992,22 @@
     const targetPen = getSelectedSharePen(els.shareFolderPen);
     els.folderShareError.hidden = true;
     setFolderModalBusy(true);
+    const folderPayload = {
+      primary_zone: state.activeMachine.primaryZone,
+      console_fqdn: state.activeMachine.consoleFQDN,
+      target_zone: targetPen.zone,
+      target_node_pubkey_hex: targetPen.node_pubkey_hex || "",
+      kind: "folder",
+      target_type: "folder",
+      name: name,
+      target: target,
+      note: note,
+      private: false,
+      pen_only: false,
+    };
+    if (targetPen.subpen) folderPayload.subpen = targetPen.subpen;
     await executeMachineShare(
-      {
-        primary_zone: state.activeMachine.primaryZone,
-        console_fqdn: state.activeMachine.consoleFQDN,
-        target_zone: targetPen.zone,
-        target_node_pubkey_hex: targetPen.node_pubkey_hex || "",
-        kind: "folder",
-        target_type: "folder",
-        name: name,
-        target: target,
-        note: note,
-        private: false,
-        pen_only: false,
-      },
+      folderPayload,
       "folder",
       name,
       closeFolderModal,
@@ -4452,20 +6045,22 @@
     const targetPen = getSelectedSharePen(els.sharePortPen);
     els.portShareError.hidden = true;
     setPortModalBusy(true);
+    const portPayload = {
+      primary_zone: state.activeMachine.primaryZone,
+      console_fqdn: state.activeMachine.consoleFQDN,
+      target_zone: targetPen.zone,
+      target_node_pubkey_hex: targetPen.node_pubkey_hex || "",
+      kind: "port",
+      target_type: "port",
+      name: name,
+      target: target,
+      note: note,
+      private: false,
+      pen_only: false,
+    };
+    if (targetPen.subpen) portPayload.subpen = targetPen.subpen;
     await executeMachineShare(
-      {
-        primary_zone: state.activeMachine.primaryZone,
-        console_fqdn: state.activeMachine.consoleFQDN,
-        target_zone: targetPen.zone,
-        target_node_pubkey_hex: targetPen.node_pubkey_hex || "",
-        kind: "port",
-        target_type: "port",
-        name: name,
-        target: target,
-        note: note,
-        private: false,
-        pen_only: false,
-      },
+      portPayload,
       "port",
       name,
       closePortModal,
@@ -4479,10 +6074,288 @@
     );
   });
 
+  // --- Sub-Pen View & Create Sub-Pen Modal Events ---
+
+  if (els.sidebarSubpenNewBtn) {
+    els.sidebarSubpenNewBtn.addEventListener("click", openCreateSubPenModal);
+  }
+  if (els.sidebarSubpenHint) {
+    els.sidebarSubpenHint.addEventListener("click", openCreateSubPenModal);
+  }
+  if (els.homeSubpenNewBtn) {
+    els.homeSubpenNewBtn.addEventListener("click", openCreateSubPenModal);
+  }
+
+  if (els.subpenBreadcrumbPen) {
+    els.subpenBreadcrumbPen.addEventListener("click", () => setActiveView("home"));
+  }
+  if (els.subpenShareBtn) {
+    els.subpenShareBtn.addEventListener("click", () => {
+      if (state.activeSubPenSlug) openServerForSubPen(state.activeSubPenSlug);
+    });
+  }
+  if (els.subpenEditToggleBtn) {
+    els.subpenEditToggleBtn.addEventListener("click", () => {
+      const sp = findSubPen(state.activeSubPenSlug);
+      if (!sp || !canEditSubPenDetails(sp)) return;
+      state.subpenEditOpen = !state.subpenEditOpen;
+      if (state.subpenEditOpen) {
+        if (els.subpenEditName) els.subpenEditName.value = sp.rawDisplayName || sp.displayName;
+        if (els.subpenEditDesc) els.subpenEditDesc.value = sp.description || "";
+        if (els.subpenEditError) els.subpenEditError.hidden = true;
+      }
+      renderSubPenView();
+      if (state.subpenEditOpen && els.subpenEditName) {
+        els.subpenEditName.focus();
+      }
+    });
+  }
+  if (els.subpenEditCancelBtn) {
+    els.subpenEditCancelBtn.addEventListener("click", () => {
+      state.subpenEditOpen = false;
+      if (els.subpenEditError) els.subpenEditError.hidden = true;
+      renderSubPenView();
+    });
+  }
+  if (els.subpenEditForm) {
+    els.subpenEditForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const sp = findSubPen(state.activeSubPenSlug);
+      if (!sp) return;
+      const displayName = els.subpenEditName ? els.subpenEditName.value.trim() : "";
+      const description = els.subpenEditDesc ? els.subpenEditDesc.value.trim() : "";
+      if (els.subpenEditError) els.subpenEditError.hidden = true;
+      if (els.subpenEditSaveBtn) {
+        els.subpenEditSaveBtn.disabled = true;
+        els.subpenEditSaveBtn.textContent = "Saving…";
+      }
+      try {
+        const res = await apiPost(penAPI("/subpens/update"), {
+          slug: sp.slug,
+          display_name: displayName,
+          description: description,
+        });
+        state.subpenEditOpen = false;
+        showSubPenActionToast("Updated " + sp.slug + ".", res);
+        await refreshCurrentPen(true);
+        loadMyServers(true);
+      } catch (err) {
+        if (els.subpenEditError) {
+          els.subpenEditError.textContent = err.message;
+          els.subpenEditError.hidden = false;
+        }
+      } finally {
+        if (els.subpenEditSaveBtn) {
+          els.subpenEditSaveBtn.disabled = false;
+          els.subpenEditSaveBtn.textContent = "Save details";
+        }
+      }
+    });
+  }
+  if (els.subpenJoinBtn) {
+    els.subpenJoinBtn.addEventListener("click", async () => {
+      const sp = findSubPen(state.activeSubPenSlug);
+      const me = getMeInfo();
+      if (!sp || !me.handle) return;
+      await addSubPenMemberAction(
+        sp.slug,
+        me.handle,
+        "admin",
+        els.subpenJoinBtn,
+        "You joined " + sp.slug + " — its shares are now accessible from your devices."
+      );
+    });
+  }
+  if (els.subpenLeaveBtn) {
+    els.subpenLeaveBtn.addEventListener("click", async () => {
+      const sp = findSubPen(state.activeSubPenSlug);
+      const me = getMeInfo();
+      if (!sp || !me.handle) return;
+      if (!pressTwice("leave-sp:" + sp.slug, els.subpenLeaveBtn, "Click again to leave")) {
+        return;
+      }
+      await removeSubPenMemberAction(sp.slug, me.handle, true, els.subpenLeaveBtn);
+    });
+  }
+  if (els.subpenMemberSearch) {
+    els.subpenMemberSearch.addEventListener("input", () => {
+      state.subpenMemberSearch = els.subpenMemberSearch.value;
+      const sp = findSubPen(state.activeSubPenSlug);
+      if (sp) renderSubPenAddPicker(sp);
+    });
+  }
+
+  // Sub-pen Danger Zone delete events
+  if (els.subpenDeleteOpenBtn) {
+    els.subpenDeleteOpenBtn.addEventListener("click", () => {
+      if (!canCreateOrDeleteSubPen()) return;
+      const sp = findSubPen(state.activeSubPenSlug);
+      const ov = state.overview || {};
+      const penZone = (getPenInfo() || {}).zone || "";
+      const liveSitesCount = sp
+        ? (Array.isArray(ov.sites) ? ov.sites : [])
+            .map((s) => normalizeSite(s, penZone))
+            .filter((s) => s.subpen === sp.slug).length
+        : 0;
+      state.subpenDeleteShownShareCount = sp ? Math.max(sp.shareCount, liveSitesCount) : 0;
+      state.subpenDeleteOpen = true;
+      if (els.subpenDeleteOpenRow) els.subpenDeleteOpenRow.hidden = true;
+      if (els.subpenDeleteForm) els.subpenDeleteForm.hidden = false;
+      if (els.subpenDeleteError) els.subpenDeleteError.hidden = true;
+      if (els.subpenDeleteInput) {
+        els.subpenDeleteInput.value = "";
+        els.subpenDeleteInput.focus();
+      }
+      syncSubPenDeleteMatch();
+    });
+  }
+  if (els.subpenDeleteCancelBtn) {
+    els.subpenDeleteCancelBtn.addEventListener("click", resetSubPenDeleteForm);
+  }
+  if (els.subpenDeleteInput) {
+    els.subpenDeleteInput.addEventListener("input", () => {
+      if (els.subpenDeleteError) els.subpenDeleteError.hidden = true;
+      syncSubPenDeleteMatch();
+    });
+  }
+  if (els.subpenDeleteForm) {
+    els.subpenDeleteForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const sp = findSubPen(state.activeSubPenSlug);
+      const target = state.subpenDeleteTarget;
+      if (!sp || !target) return;
+      const val = els.subpenDeleteInput ? els.subpenDeleteInput.value.trim().toLowerCase() : "";
+      if (val !== target) {
+        if (els.subpenDeleteError) {
+          els.subpenDeleteError.textContent = "Type " + target + " to confirm.";
+          els.subpenDeleteError.hidden = false;
+        }
+        syncSubPenDeleteMatch();
+        return;
+      }
+      if (els.subpenDeleteError) els.subpenDeleteError.hidden = true;
+      if (els.subpenDeleteSubmitBtn) {
+        els.subpenDeleteSubmitBtn.disabled = true;
+        els.subpenDeleteSubmitBtn.textContent = "Deleting…";
+      }
+      const shouldForce = state.subpenDeleteForce || (state.subpenDeleteShownShareCount > 0 && sp.shareCount > 0);
+      try {
+        const res = await apiPost(penAPI("/subpens/delete"), {
+          slug: sp.slug,
+          force: shouldForce,
+        });
+        const deletedSlug = sp.slug;
+        resetSubPenDeleteForm();
+        state.activeSubPenSlug = "";
+        state.subpenFeedback = null;
+        state.subpenPendingForceRemove = null;
+        showSubPenActionToast("Deleted sub-pen " + deletedSlug + ".", res);
+        setActiveView("home");
+        await refreshCurrentPen(true);
+        loadMyServers(true);
+      } catch (err) {
+        if (err.status === 409 && err.data && err.data.code === "subpen_has_shares") {
+          state.subpenDeleteForce = true;
+          const activeList = Array.isArray(err.data.active_shares) ? err.data.active_shares : [];
+          if (els.subpenDeleteError) {
+            els.subpenDeleteError.textContent =
+              (activeList.length
+                ? "Active shares will stop immediately: " + activeList.join(", ") + ". "
+                : "This sub-pen has active shares. ") + "Click Delete & stop shares to confirm.";
+            els.subpenDeleteError.hidden = false;
+          }
+          if (els.subpenDeleteSubmitBtn) {
+            els.subpenDeleteSubmitBtn.textContent = "Delete & stop shares";
+          }
+          syncSubPenDeleteMatch();
+          return;
+        }
+        if (els.subpenDeleteError) {
+          els.subpenDeleteError.textContent = err.message;
+          els.subpenDeleteError.hidden = false;
+        }
+        if (els.subpenDeleteSubmitBtn) {
+          els.subpenDeleteSubmitBtn.textContent = shouldForce ? "Delete & stop shares" : "Delete " + sp.slug;
+        }
+        syncSubPenDeleteMatch();
+      }
+    });
+  }
+
+  // Create Sub-Pen Modal events
+  if (els.createSubpenClose) {
+    els.createSubpenClose.addEventListener("click", closeCreateSubPenModal);
+  }
+  if (els.createSubpenCancel) {
+    els.createSubpenCancel.addEventListener("click", closeCreateSubPenModal);
+  }
+  if (els.createSubpenName) {
+    els.createSubpenName.addEventListener("input", () => {
+      if (!state.createSubPenSlugDirty && els.createSubpenSlug) {
+        els.createSubpenSlug.value = suggestSubPenSlug(els.createSubpenName.value);
+        updateCreateSubPenUrlPreview();
+      }
+    });
+  }
+  if (els.createSubpenSlug) {
+    els.createSubpenSlug.addEventListener("input", () => {
+      state.createSubPenSlugDirty = els.createSubpenSlug.value.trim() !== "";
+      updateCreateSubPenUrlPreview();
+    });
+  }
+  if (els.createSubpenMemberFilter) {
+    els.createSubpenMemberFilter.addEventListener("input", () => {
+      state.createSubPenMemberFilter = els.createSubpenMemberFilter.value;
+      renderCreateSubPenMembersPicker();
+    });
+  }
+  if (els.createSubpenForm) {
+    els.createSubpenForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (state.createSubPenInFlight) return;
+      const slug = els.createSubpenSlug ? els.createSubpenSlug.value.trim().toLowerCase() : "";
+      const displayName = els.createSubpenName ? els.createSubpenName.value.trim() : "";
+      const description = els.createSubpenDesc ? els.createSubpenDesc.value.trim() : "";
+      const slugErr = validateSubPenSlugClient(slug);
+      if (slugErr) {
+        if (els.createSubpenError) {
+          els.createSubpenError.textContent = slugErr;
+          els.createSubpenError.hidden = false;
+        }
+        return;
+      }
+      if (els.createSubpenError) els.createSubpenError.hidden = true;
+      setCreateSubPenBusy(true);
+      try {
+        const payload = { slug: slug };
+        if (displayName) payload.display_name = displayName;
+        if (description) payload.description = description;
+        const memberHandles = Array.from(state.createSubPenSelectedMembers);
+        if (memberHandles.length > 0) payload.member_handles = memberHandles;
+
+        const res = await apiPost(penAPI("/subpens/create"), payload);
+        const createdSlug = (res && res.subpen && res.subpen.slug) || slug;
+        closeCreateSubPenModal();
+        await refreshCurrentPen(true);
+        loadMyServers(true);
+        openSubPenView(createdSlug);
+        showSubPenActionToast("Created sub-pen " + createdSlug + ".", res);
+      } catch (err) {
+        if (els.createSubpenError) {
+          els.createSubpenError.textContent = err.message;
+          els.createSubpenError.hidden = false;
+        }
+        setCreateSubPenBusy(false);
+      }
+    });
+  }
+
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
     if (!els.dangerConfirmModal.hidden) {
       if (!state.dangerShareInFlight) closeDangerConfirmModal();
+    } else if (els.createSubpenModal && !els.createSubpenModal.hidden) {
+      if (!state.createSubPenInFlight) closeCreateSubPenModal();
     } else if (!els.folderModal.hidden) {
       if (!state.folderShareInFlight) closeFolderModal();
     } else if (!els.portModal.hidden) {

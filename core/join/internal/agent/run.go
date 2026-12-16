@@ -139,6 +139,7 @@ func RunWithOptions(dir string, opts RunOptions) error {
 	a.StateStore = istate
 	a.WakeStats = connMon.WakeStats
 	a.RefreshControl = connMon.RefreshControl
+	a.SetNudgeReconnect(connMon.NudgeReconnect)
 	// Gate ALL proxy traffic fail-closed unconditionally before srv.Serve until
 	// initial Pen Lock join/pin/init OR unlocked TKA verification completes (H2/B-1/L-01).
 	_ = hasPendingLock
@@ -205,6 +206,7 @@ func RunWithOptions(dir string, opts RunOptions) error {
 		a.rebindNode(newNode)
 		a.WakeStats = newMon.WakeStats
 		a.RefreshControl = newMon.RefreshControl
+		a.SetNudgeReconnect(newMon.NudgeReconnect)
 		if _, uerr := mesh.UpNode(rctx, newNode, false); uerr != nil {
 			return uerr
 		}

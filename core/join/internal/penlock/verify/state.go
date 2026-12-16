@@ -39,6 +39,12 @@ var (
 	ErrServerCallerForbidden     = errors.New("penlock/verify: server device cannot initiate share requests")
 	ErrOwnerOverrideForbidden    = errors.New("penlock/verify: owner_override forbidden on delegated SiteAttestation")
 	ErrDeviceAttestationConflict = errors.New("penlock/verify: conflicting delegated DeviceAttestations for node_pubkey")
+	ErrSubPenNotFound            = errors.New("penlock/verify: no valid SubPenPolicy for sub-pen")
+	ErrSubPenDeleted             = errors.New("penlock/verify: sub-pen is permanently deleted")
+	ErrSubPenSeqRollback         = errors.New("penlock/verify: sub-pen policy_seq is below minimum observed sequence")
+	ErrSubPenSeqConflict         = errors.New("penlock/verify: conflicting SubPenPolicies at highest policy_seq")
+	ErrSubPenAccessDenied        = errors.New("penlock/verify: member is not authorized for sub-pen")
+	ErrSubPenNamespaceConflict   = errors.New("penlock/verify: delegated site collides with sub-pen namespace")
 )
 
 // ChainEntry represents one AUM node in the parent-linked canonical chain.
@@ -159,6 +165,17 @@ type SiteRevocation struct {
 	MinSiteSeq uint64 // highest min_site_seq barrier seen
 }
 
+// SubPenRevocationState records the monotonic revocation state for one sub-pen slug.
+type SubPenRevocationState struct {
+	RevokeAll          bool                   // true once any target with min_policy_seq == 0 is accepted (permanent delete)
+	MinPolicySeq       uint64                 // highest min_policy_seq barrier seen
+	MinPolicyHash      [penlock.HashSize]byte // content hash commitment at MinPolicySeq (when HasPolicyHash is true)
+	HasPolicyHash      bool
+	PolicyHashConflict bool // true if any seq has >=2 distinct observed hashes with at least one unacknowledged (MaxAckSeq[h] <= seq)
+	HashesBySeq        map[uint64]map[[penlock.HashSize]byte]struct{}
+	MaxAckSeq          map[[penlock.HashSize]byte]uint64
+}
+
 // BufferedRevEntry tracks an out-of-order or unlinked RevocationEntry waiting
 // for contiguous predecessors matching PrevHash.
 type BufferedRevEntry struct {
@@ -186,6 +203,7 @@ type RevocationState struct {
 	RevokedMemberPubKeys map[[penlock.PubKeySize]byte]bool
 	RevokedNodePubKeys   map[[penlock.PubKeySize]byte]bool
 	RevokedSites         map[string]SiteRevocation
+	RevokedSubPens       map[string]SubPenRevocationState
 }
 
 // NewRevocationState allocates an empty RevocationState with initialized maps.
@@ -196,6 +214,7 @@ func NewRevocationState() RevocationState {
 		RevokedMemberPubKeys: make(map[[penlock.PubKeySize]byte]bool),
 		RevokedNodePubKeys:   make(map[[penlock.PubKeySize]byte]bool),
 		RevokedSites:         make(map[string]SiteRevocation),
+		RevokedSubPens:       make(map[string]SubPenRevocationState),
 	}
 }
 
@@ -207,11 +226,28 @@ func (s RevocationState) Clone() RevocationState {
 		RevokedMemberPubKeys: make(map[[penlock.PubKeySize]byte]bool, len(s.RevokedMemberPubKeys)),
 		RevokedNodePubKeys:   make(map[[penlock.PubKeySize]byte]bool, len(s.RevokedNodePubKeys)),
 		RevokedSites:         make(map[string]SiteRevocation, len(s.RevokedSites)),
+		RevokedSubPens:       make(map[string]SubPenRevocationState, len(s.RevokedSubPens)),
 	}
 	maps.Copy(out.RevokedMembers, s.RevokedMembers)
 	maps.Copy(out.RevokedMemberPubKeys, s.RevokedMemberPubKeys)
 	maps.Copy(out.RevokedNodePubKeys, s.RevokedNodePubKeys)
 	maps.Copy(out.RevokedSites, s.RevokedSites)
+	for slug, st := range s.RevokedSubPens {
+		cp := st
+		if st.HashesBySeq != nil {
+			cp.HashesBySeq = make(map[uint64]map[[penlock.HashSize]byte]struct{}, len(st.HashesBySeq))
+			for seq, hashes := range st.HashesBySeq {
+				hCopy := make(map[[penlock.HashSize]byte]struct{}, len(hashes))
+				maps.Copy(hCopy, hashes)
+				cp.HashesBySeq[seq] = hCopy
+			}
+		}
+		if st.MaxAckSeq != nil {
+			cp.MaxAckSeq = make(map[[penlock.HashSize]byte]uint64, len(st.MaxAckSeq))
+			maps.Copy(cp.MaxAckSeq, st.MaxAckSeq)
+		}
+		out.RevokedSubPens[slug] = cp
+	}
 	for k, v := range s.Signers {
 		if v == nil {
 			continue
@@ -303,6 +339,38 @@ func (s RevocationState) IsSiteRevoked(fqdn string, siteSeq uint64) bool {
 		return false
 	}
 	return r.RevokeAll || siteSeq < r.MinSiteSeq
+}
+
+// HasSubPenRevocation reports whether slug has any RevTargetSubPen entry
+// (active creation/update anchor or permanent RevokeAll tombstone).
+func (s RevocationState) HasSubPenRevocation(slug string) bool {
+	_, ok := s.RevokedSubPens[slug]
+	return ok
+}
+
+// IsSubPenDeleted reports whether slug was permanently deleted (RevokeAll).
+func (s RevocationState) IsSubPenDeleted(slug string) bool {
+	r, ok := s.RevokedSubPens[slug]
+	return ok && r.RevokeAll
+}
+
+// IsSubPenPolicyRevoked reports whether (slug, policySeq, contentHash) is
+// rejected by RevokedSubPens (RevokeAll, unresolved PolicyHashConflict at any
+// seq, sequence below MinPolicySeq, or hash mismatch at exact MinPolicySeq).
+func (s RevocationState) IsSubPenPolicyRevoked(slug string, policySeq uint64, contentHash [penlock.HashSize]byte) bool {
+	r, ok := s.RevokedSubPens[slug]
+	if !ok {
+		return false
+	}
+	if r.RevokeAll || r.PolicyHashConflict || policySeq < r.MinPolicySeq {
+		return true
+	}
+	if policySeq == r.MinPolicySeq && r.MinPolicySeq >= 1 {
+		if r.HasPolicyHash && contentHash != r.MinPolicyHash {
+			return true
+		}
+	}
+	return false
 }
 
 // AdvanceOwnerWatermark computes the monotonic signed owner clock watermark:

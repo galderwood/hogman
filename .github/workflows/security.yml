@@ -1,15 +1,10 @@
-# Repeatable security and correctness scanners. Same input, same answer, so
-# the blocking ones can be required checks on main.
+# Repeatable workflow and supply-chain security scanners for Hogman V2.
 #
-#   staticcheck  Go correctness and deprecated/unsafe API use (blocking)
-#   gofmt        Go formatting (blocking)
-#   zizmor       GitHub Actions workflow security (blocking)
-#   gosec        Go security patterns (advisory: results go to the Security
-#                tab as code scanning alerts and new ones are shown on PRs;
-#                it does not fail the run while its existing findings, mostly
-#                path and URL taint false positives, are triaged)
+#   zizmor      GitHub Actions workflow static security analysis + syntax check
+#   cargo-deny  RustSec advisories, licenses, banned crates (no OpenSSL/native-tls),
+#               and registry source checks via deny.toml
 #
-# Tool versions are pinned; bump them deliberately.
+# Tool binaries are version- and SHA-256-pinned; bump them deliberately.
 name: security
 
 on:
@@ -37,166 +32,46 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      run_go: ${{ steps.changes.outputs.run_go }}
+      run_deny: ${{ steps.changes.outputs.run_deny }}
       run_zizmor: ${{ steps.changes.outputs.run_zizmor }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 0
       - name: Classify changed paths for security scanners
         id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          run_go=false
-          run_zizmor=false
-          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-            changed="$(git diff --name-only HEAD^1 HEAD || true)"
-            if [ -z "$changed" ]; then
-              run_go=true
+          run_deny=true
+          run_zizmor=true
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "$BASE" ] && changed="$(git diff --name-only "$BASE...$TIP" 2>/dev/null)" && [ -n "$changed" ]; then
+            run_deny=false
+            run_zizmor=false
+            if grep -qvE '^docs/|\.md$|^changelog\.d/' <<<"$changed"; then
               run_zizmor=true
-            else
-              # Run zizmor on every non-docs PR (including Go-only PRs; ~12s in
-              # parallel with staticcheck) so code PRs have all required
-              # security.yml jobs green for D-89 PR-CI reuse while docs-only PRs
-              # still skip all scanners.
-              if grep -qvE '^docs/|\.md$|^changelog\.d/' <<<"$changed" || grep -qx 'docs/sealed-server.md' <<<"$changed"; then
-                run_zizmor=true
-              fi
-              while IFS= read -r f; do
-                [ -n "$f" ] || continue
-                case "$f" in
-                  *.go|*/go.mod|*/go.sum|go.mod|go.sum|core/build-tags-allowlist.txt|core/registrar-build-tags-allowlist.txt|core/mobile-build-tags-allowlist.txt|*/build-tags.txt|.github/workflows/security.yml)
-                    run_go=true
-                    run_zizmor=true
-                    ;;
-                esac
-                case "$f" in
-                  .github/workflows/*|.github/actions/*|deploy/check-workflows.py|deploy/verify-working-docs-backstop.py|deploy/test-working-docs-backstop.py|deploy/working-docs-bypass.json)
-                    run_zizmor=true
-                    ;;
-                esac
-              done <<<"$changed"
             fi
-          else
-            run_go=true
-            run_zizmor=true
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              case "$f" in
+                Cargo.toml|Cargo.lock|deny.toml|crates/*/Cargo.toml|.github/workflows/security.yml)
+                  run_deny=true
+                  run_zizmor=true
+                  ;;
+              esac
+              case "$f" in
+                .github/workflows/*|.github/actions/*|deploy/check-workflows.py|deploy/verify-working-docs-backstop.py|deploy/test-working-docs-backstop.py|deploy/working-docs-bypass.json)
+                  run_zizmor=true
+                  ;;
+              esac
+            done <<<"$changed"
           fi
-          echo "run_go=$run_go" >> "$GITHUB_OUTPUT"
+          echo "run_deny=$run_deny" >> "$GITHUB_OUTPUT"
           echo "run_zizmor=$run_zizmor" >> "$GITHUB_OUTPUT"
-          echo "Security path gates: run_go=$run_go run_zizmor=$run_zizmor"
-
-  # Unrolled into explicit job names (not a matrix) so docs-only PRs skipping
-  # staticcheck still report the exact required check names to branch protection.
-  staticcheck-join:
-    name: staticcheck (core/join)
-    needs: changes
-    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.changes.result != 'success' || needs.changes.outputs.run_go != 'false') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Fail closed if changes classifier failed
-        if: needs.changes.result != 'success'
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-        run: |
-          echo "changes job ended with $CHANGES_RESULT; failing closed" >&2
-          exit 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: core/go.mod
-          cache: true
-          cache-dependency-path: core/go.*
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/bin/staticcheck
-          key: tool-staticcheck-v0.8.2-${{ runner.os }}-core/join-${{ hashFiles('core/go.mod') }}
-      - name: gofmt
-        working-directory: core/join
-        run: |
-          unformatted="$(gofmt -l . ../internal)"
-          if [ -n "$unformatted" ]; then
-            echo "not gofmt-formatted (run gofmt -w):" >&2
-            echo "$unformatted" >&2
-            exit 1
-          fi
-      - name: staticcheck
-        working-directory: core/join
-        run: |
-          set -euo pipefail
-          sc="$(go env GOPATH)/bin/staticcheck"
-          if [ ! -x "$sc" ]; then
-            go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
-          fi
-          ts_tags="$(tr -d '\r\n' < build-tags.txt)"
-          export GOFLAGS="-tags=$ts_tags"
-          mkdir -p "$RUNNER_TEMP/sc-logs"
-          pids=()
-          for goos in linux darwin windows; do
-            GOOS="$goos" "$sc" ./... ../internal/... >"$RUNNER_TEMP/sc-logs/$goos.log" 2>&1 &
-            pids+=("$goos:$!")
-          done
-          rc=0
-          for item in "${pids[@]}"; do
-            goos="${item%%:*}"; pid="${item#*:}"
-            echo "== GOOS=$goos"
-            if ! wait "$pid"; then
-              rc=1
-            fi
-            cat "$RUNNER_TEMP/sc-logs/$goos.log"
-          done
-          exit "$rc"
-
-  staticcheck-registrar:
-    name: staticcheck (core/registrar)
-    needs: changes
-    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.changes.result != 'success' || needs.changes.outputs.run_go != 'false') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Fail closed if changes classifier failed
-        if: needs.changes.result != 'success'
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-        run: |
-          echo "changes job ended with $CHANGES_RESULT; failing closed" >&2
-          exit 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: core/go.mod
-          cache: true
-          cache-dependency-path: core/go.*
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/bin/staticcheck
-          key: tool-staticcheck-v0.8.2-${{ runner.os }}-core/registrar-${{ hashFiles('core/go.mod') }}
-      - name: gofmt
-        working-directory: core/registrar
-        run: |
-          unformatted="$(gofmt -l . ../internal)"
-          if [ -n "$unformatted" ]; then
-            echo "not gofmt-formatted (run gofmt -w):" >&2
-            echo "$unformatted" >&2
-            exit 1
-          fi
-      - name: staticcheck
-        working-directory: core/registrar
-        run: |
-          set -euo pipefail
-          sc="$(go env GOPATH)/bin/staticcheck"
-          if [ ! -x "$sc" ]; then
-            go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
-          fi
-          ts_tags="$(tr -d '\r\n' < build-tags.txt)"
-          export GOFLAGS="-tags=$ts_tags"
-          echo "== GOOS=linux"
-          GOOS=linux "$sc" ./... ../internal/...
+          echo "Security path gates: run_deny=$run_deny run_zizmor=$run_zizmor"
 
   zizmor:
     name: zizmor (workflows)
@@ -237,60 +112,35 @@ jobs:
       - name: Validate workflow shell & embedded Python syntax
         run: python3 -IB deploy/check-workflows.py .github/workflows
 
-  gosec:
-    name: gosec (advisory, ${{ matrix.module }})
+  cargo-deny:
+    name: cargo-deny (advisories, licenses, bans)
     needs: changes
-    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_go != 'false' }}
+    if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.changes.result != 'success' || needs.changes.outputs.run_deny != 'false') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      security-events: write   # upload results to code scanning
-    strategy:
-      fail-fast: false
-      matrix:
-        module: [core/join, core/registrar]
+    timeout-minutes: 10
     steps:
+      - name: Fail closed if changes classifier failed
+        if: needs.changes.result != 'success'
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "changes job ended with $CHANGES_RESULT; failing closed" >&2
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: core/go.mod
-          cache: true
-          cache-dependency-path: core/go.*
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/bin/gosec
-          key: tool-gosec-v2.30.0-${{ runner.os }}-${{ matrix.module }}-${{ hashFiles('core/go.mod') }}
-      - name: gosec
-        working-directory: ${{ matrix.module }}
-        env:
-          MODULE: ${{ matrix.module }}
+      - name: Run cargo-deny check (SHA-256 pinned binary)
         run: |
           set -euo pipefail
-          gs="$(go env GOPATH)/bin/gosec"
-          if [ ! -x "$gs" ]; then
-            go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
-          fi
-          tags_args=()
-          case "$MODULE" in
-            core/join|core/registrar)
-              ts_tags="$(tr -d '\r\n' < build-tags.txt)"
-              export GOFLAGS="-tags=$ts_tags"
-              tags_args=(-tags "$ts_tags")
-              ;;
-          esac
-          "$gs" "${tags_args[@]}" -quiet -no-fail -tests=false -fmt sarif -out "$RUNNER_TEMP/gosec.sarif" ./... ../internal/...
-      - name: Category name
-        id: cat
-        env:
-          MODULE: ${{ matrix.module }}
-        run: echo "name=gosec-${MODULE//\//-}" >> "$GITHUB_OUTPUT"
-      - name: Upload to code scanning
-        # Pull requests from forks get a read-only token and can't upload.
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          sarif_file: ${{ runner.temp }}/gosec.sarif
-          category: ${{ steps.cat.outputs.name }}
+          cd_ver="0.22.3"
+          cd_sha256="f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+          cd_pkg="cargo-deny-${cd_ver}-x86_64-unknown-linux-musl"
+          cd_url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${cd_ver}/${cd_pkg}.tar.gz"
+          cd_dir="$RUNNER_TEMP/cargo-deny-${cd_ver}"
+          mkdir -p "$cd_dir"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "$cd_url" -o "$cd_dir/cargo-deny.tar.gz"
+          printf '%s  %s\n' "$cd_sha256" "$cd_dir/cargo-deny.tar.gz" | sha256sum -c -
+          tar -xzf "$cd_dir/cargo-deny.tar.gz" -C "$cd_dir" "${cd_pkg}/cargo-deny"
+          chmod 0755 "$cd_dir/${cd_pkg}/cargo-deny"
+          "$cd_dir/${cd_pkg}/cargo-deny" check

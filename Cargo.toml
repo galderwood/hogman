@@ -17,6 +17,7 @@ edition = "2024"
 rust-version = "1.91"
 license = "AGPL-3.0-only"
 repository = "https://github.com/galderwood/hogman"
+publish = false
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"

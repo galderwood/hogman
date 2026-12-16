@@ -8,7 +8,9 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0 wraps rustls-pki-types with no CVE; track migration to rustls_pki_types::pem::PemObject." },
+]
 
 [licenses]
 version = 2
@@ -22,11 +24,11 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Unicode-3.0",
+    "Unlicense",
     "Zlib",
     "BSL-1.0",
     "CC0-1.0",
     "CDLA-Permissive-2.0",
-    "OpenSSL",
 ]
 
 [[licenses.clarify]]
@@ -37,6 +39,7 @@ license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"

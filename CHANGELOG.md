@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.0.0-alpha.0] - Unreleased
+
+Hogman V2 replaces the V1 Go/`tsnet`/`tka`/gVisor stack (preserved on branch `v1` and tag `v1-final`) with an 8-crate Rust workspace built on direct-first post-quantum QUIC (`iroh` + `aws-lc-rs`) and a payload-blind authority registry.
+
+### Added
+- **Rust workspace (`crates/`):** implemented all 8 V2 crates (`hogman-dag`, `hogman-net`, `hogman-acme`, `hogman-cli`, `hogman-hostd`, `hogman-mobile`, `hogman-registry`, and `hogman-relay`) plus full-stack integration and end-to-end test suites.
+- **Authority log, `GMK` encryption, and recovery (`hogman-dag`):** added canonical RFC 8949 CBOR encoding, a strict linear Layer-0 signed hash-chain, hybrid `X25519 + ML-KEM-768` per-device `GMK` wraps (`aws-lc-rs`), 24-word offline recovery with `RotateOwner` rollback, co-signed `RotateRecoveryKey`, domain-separated 2-step invites, monotonic algorithm floors, and salted Sub-Pen `dns_scope_commit` / `RevokeGrant` bindings.
+- **Formal verification (`formal/hogman_v2.qnt`):** added the Gate 5 Quint specification covering linear-chain equivocation freezing, recovery completeness, theft rollback safety, checkpoint/revocation preservation, and algorithm-floor/DNS-scope invariants, along with unit tests and negative mutant checks.
+- **Direct-first QUIC transport, gaming, and relay (`hogman-net`, `hogman-relay`):** added lazy per-active-pen `iroh` endpoints (`tls-aws-lc-rs`, V3 relay pinning), an authenticated `CONNECT`-only loopback corporate proxy forwarder, a dedicated Direct-Only `ALPN_GAME` connection with a 6-byte UDP framer and 5-second direct-path barrier, a per-`GroupID` `RelayedStream` router (`hogman-relay`), and a standalone `noq` QAD `:7842` listener.
+- **Pure-Rust ACME client (`hogman-acme`):** added single-SAN DNS-01 certificate issuance via `instant-acme` with Let's Encrypt to lazy GTS EAB failover, directory-checked ARI replacement, atomic certificate storage with NFS lockfile fallback, and deleted-share certificate cleanup.
+- **Host daemon and sealed sidecar (`hogman-hostd`, `deploy/sidecar/`):** added RFC 9113 `:authority == Host == SNI == stream_target` triple-lock enforcement, upstream `Set-Cookie` scope stripping, local-only upstream SSRF defenses, `cap-std` confined static folder serving, per-`(peer, scope)` revocation cancellation, and the 3-container `FROM scratch` static musl sidecar/bridge image (`deploy/sidecar/Dockerfile.sidecar`, `compose.sealed.yml`).
+- **Desktop client, mobile C-ABI, and registry (`hogman-cli`, `hogman-mobile`, `hogman-registry`):** added the blind PQ `CONNECT` SNI-pinning proxy, direct `127.0.0.1` pairing-code Admin UI with pre-`hyper` `Cookie:` stripping, read-only Native Messaging host, `hogman doctor`, VPN-free mobile C-ABI library (`libhogman.a` / `libhogman.so`), and the `GroupID`-partitioned SQLite `hogman-registry` with pinned mTLS internal endpoints.
+- **Dedicated pen apex (`p.hogpen.network`) & browser extension (`browser-ext`):** locked the V2 default pen apex to `p.hogpen.network` with flattened `<share>--<pen>.p.hogpen.network` and `<share>--<subpen>--<pen>.p.hogpen.network` single-label routing, multi-label rejection, and pre-PSL multi-pen profile warnings.
+
+### Changed
+- **CI, security, and release workflows (`.github/`):** replaced obsolete V1 Go workflows with path-filtered Rust V2 CI (`ci.yml` covering workspace clippy/tests, macOS `aarch64-apple-ios` check, `browser-ext` tests, Gate 5 Quint verification, sidecar image verification, and privacy scanning while preserving the `docs/ideas/**` and `docs/planning/**` zero-CI gate), supply-chain workflow/dependency scanning (`security.yml` running SHA-256-pinned `zizmor` and `cargo-deny`), tag-triggered multi-platform release builds and SLSA attestations (`release.yml`), and updated `dependabot.yml` (`cargo`, `docker`, `github-actions`) and `CODEOWNERS`.
+
+### Security
+- Addressed 47 red-team audit findings across all 8 Rust crates and `browser-ext` covering authority-log replay/rollback/equivocation, hybrid wrap validation, ACME storage and X.509 parsing, blind-proxy SNI parsing, `hostd` ACL/HTTP/folder/sidecar isolation, Admin UI header/CSRF/auth hardening, mobile FFI/proxy boundaries, registry mTLS/rate-limiting, relay auth/caps, and extension fail-closed PAC/routing rules.
+
 ## [2026.12.14-f943754] - 2026-12-14
 
 ### Changed

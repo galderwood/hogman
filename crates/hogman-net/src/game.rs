@@ -355,6 +355,14 @@ pub fn should_close_on_ip_path_closed(remote_is_ip: bool, direct_still_selected:
     remote_is_ip && !direct_still_selected
 }
 
+/// Returns `true` iff a `PathEvent::Selected` must terminate the `ALPN_GAME` connection
+/// (fail-closed allowlist: ONLY direct IP paths are permitted; relay or any non-IP
+/// transport path triggers immediate closure).
+#[inline]
+pub fn should_close_on_selected_path(remote_is_ip: bool) -> bool {
+    !remote_is_ip
+}
+
 /// Spawns a monitor task watching `conn.path_events()` and immediately closing `conn`
 /// if its selected direct IP path closes (leaving no selected direct IP path) or
 /// transmission falls back to a relay path.
@@ -391,11 +399,13 @@ pub fn watch_direct_only(conn: Connection) -> DirectPathGuard {
                     let _ = loss_tx.send(DirectLossReason::DirectPathClosed);
                     return;
                 }
-                PathEvent::Selected { remote_addr, .. } if remote_addr.is_relay() => {
-                    warn!("ALPN_GAME selected relay path; terminating connection immediately");
+                PathEvent::Selected { remote_addr, .. }
+                    if should_close_on_selected_path(remote_addr.is_ip()) =>
+                {
+                    warn!("ALPN_GAME selected non-IP path; terminating connection immediately");
                     conn.close(
                         VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
-                        b"relay fallback forbidden",
+                        b"direct IP path required",
                     );
                     let _ = loss_tx.send(DirectLossReason::SelectedRelay);
                     return;
@@ -968,6 +978,10 @@ mod tests {
         assert!(!should_close_on_ip_path_closed(false, false));
         // Direct IP path closed leaving NO direct IP path selected -> close immediately!
         assert!(should_close_on_ip_path_closed(true, false));
+
+        // A-L3 fail-closed allowlist: ONLY direct IP paths are allowed on PathEvent::Selected!
+        assert!(!should_close_on_selected_path(true));
+        assert!(should_close_on_selected_path(false));
     }
 
     #[tokio::test]

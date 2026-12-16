@@ -68,6 +68,9 @@ pub const DEFAULT_CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default timeout for reading the initial HTTP `CONNECT` request headers (5 s).
 pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default timeout for dialing the upstream pen share tunnel (10 s).
+pub const DEFAULT_UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Default maximum concurrent `CONNECT` connections per pen proxy.
 pub const DEFAULT_MAX_PROXY_CONNECTIONS: usize = 128;
 
@@ -269,6 +272,8 @@ pub struct BlindProxyConfig {
     pub header_read_timeout: Duration,
     /// Timeout for reading and SNI-pinning the TLS `ClientHello`.
     pub client_hello_timeout: Duration,
+    /// Timeout for dialing the upstream pen share tunnel (default `10 s`).
+    pub upstream_dial_timeout: Duration,
     /// Maximum buffered raw `ClientHello` tee bytes (`<= 16 KiB`).
     pub max_client_hello_bytes: usize,
     /// Maximum TLS Handshake records allowed for `ClientHello` (`<= 16`).
@@ -293,6 +298,7 @@ impl BlindProxyConfig {
             max_connections: DEFAULT_MAX_PROXY_CONNECTIONS,
             header_read_timeout: DEFAULT_HEADER_READ_TIMEOUT,
             client_hello_timeout: DEFAULT_CLIENT_HELLO_TIMEOUT,
+            upstream_dial_timeout: DEFAULT_UPSTREAM_DIAL_TIMEOUT,
             max_client_hello_bytes: MAX_CLIENT_HELLO_BYTES,
             max_client_hello_records: MAX_CLIENT_HELLO_RECORDS,
         })
@@ -713,55 +719,78 @@ async fn handle_blind_connect(
     let tunnel_permit = conn_permit.lock().expect("permit mutex poisoned").take();
     tokio::spawn(async move {
         let _tunnel_permit = tunnel_permit;
-        let upgraded = match hyper::upgrade::on(req).await {
-            Ok(up) => up,
-            Err(err) => {
-                debug!(%err, "CONNECT HTTP upgrade failed");
-                return;
+        let upgraded = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            res = hyper::upgrade::on(req) => match res {
+                Ok(up) => up,
+                Err(err) => {
+                    debug!(%err, "CONNECT HTTP upgrade failed");
+                    return;
+                }
             }
         };
 
         let mut client = TokioIo::new(upgraded);
-        let inspected = match inspect_and_pin_client_hello(
-            &mut client,
-            &target.canonical_fqdn,
-            state.config.max_client_hello_bytes,
-            state.config.max_client_hello_records,
-            state.config.client_hello_timeout,
-        )
-        .await
-        {
-            Ok(info) => info,
-            Err(err) => {
-                debug!(%err, target = %target.canonical_fqdn, "ClientHello SNI pinning rejected tunnel");
-                return;
+        let inspected = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            res = inspect_and_pin_client_hello(
+                &mut client,
+                &target.canonical_fqdn,
+                state.config.max_client_hello_bytes,
+                state.config.max_client_hello_records,
+                state.config.client_hello_timeout,
+            ) => match res {
+                Ok(info) => info,
+                Err(err) => {
+                    debug!(%err, target = %target.canonical_fqdn, "ClientHello SNI pinning rejected tunnel");
+                    return;
+                }
             }
         };
 
-        // 4. SNI matched CONNECT host -> dial upstream pen tunnel and flush the ENTIRE
-        //    raw tee buffer verbatim (preserving trailing / TLS 1.3 0-RTT bytes).
-        let mut upstream = match state
-            .dialer
-            .dial_share(target.label, target.canonical_fqdn.clone())
-            .await
-        {
-            Ok(stream) => stream,
-            Err(err) => {
-                debug!(%err, target = %target.canonical_fqdn, "upstream share dial failed");
-                return;
+        // 4. SNI matched CONNECT host -> dial upstream pen tunnel (bounded by dial timeout
+        //    and shutdown cancellation) and flush the ENTIRE raw tee buffer verbatim
+        //    (preserving trailing / TLS 1.3 0-RTT bytes).
+        let mut upstream = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            res = tokio::time::timeout(
+                state.config.upstream_dial_timeout,
+                state.dialer.dial_share(target.label, target.canonical_fqdn.clone()),
+            ) => match res {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => {
+                    debug!(%err, target = %target.canonical_fqdn, "upstream share dial failed");
+                    return;
+                }
+                Err(_) => {
+                    debug!(
+                        target = %target.canonical_fqdn,
+                        timeout_ms = state.config.upstream_dial_timeout.as_millis(),
+                        "upstream share dial timed out"
+                    );
+                    return;
+                }
             }
         };
 
-        if let Err(err) = upstream.write_all(&inspected.raw_tee_bytes).await {
+        let flush_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            res = async {
+                upstream.write_all(&inspected.raw_tee_bytes).await?;
+                upstream.flush().await
+            } => res,
+        };
+        if let Err(err) = flush_res {
             debug!(%err, "failed flushing raw ClientHello tee buffer upstream");
-            return;
-        }
-        if let Err(err) = upstream.flush().await {
-            debug!(%err, "failed flushing upstream tunnel");
             return;
         }
 
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => {}
             res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
                 if let Err(err) = res {
@@ -825,5 +854,192 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+    }
+
+    fn build_minimal_client_hello_record(sni: &str) -> Vec<u8> {
+        let mut extensions = Vec::new();
+        let sni_bytes = sni.as_bytes();
+        let list_len = 1 + 2 + sni_bytes.len();
+        let ext_len = 2 + list_len;
+        extensions.extend_from_slice(&0x0000u16.to_be_bytes());
+        extensions.extend_from_slice(&(ext_len as u16).to_be_bytes());
+        extensions.extend_from_slice(&(list_len as u16).to_be_bytes());
+        extensions.push(0x00);
+        extensions.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(sni_bytes);
+
+        // supported_versions: TLS 1.3
+        extensions.extend_from_slice(&0x002bu16.to_be_bytes());
+        extensions.extend_from_slice(&3u16.to_be_bytes());
+        extensions.push(2);
+        extensions.extend_from_slice(&0x0304u16.to_be_bytes());
+
+        // supported_groups: X25519 (0x001d)
+        extensions.extend_from_slice(&0x000au16.to_be_bytes());
+        extensions.extend_from_slice(&4u16.to_be_bytes());
+        extensions.extend_from_slice(&2u16.to_be_bytes());
+        extensions.extend_from_slice(&0x001du16.to_be_bytes());
+
+        // signature_algorithms: ed25519 (0x0807)
+        extensions.extend_from_slice(&0x000du16.to_be_bytes());
+        extensions.extend_from_slice(&4u16.to_be_bytes());
+        extensions.extend_from_slice(&2u16.to_be_bytes());
+        extensions.extend_from_slice(&0x0807u16.to_be_bytes());
+
+        // key_share: X25519 (32-byte share)
+        let x25519_share = [0x24u8; 32];
+        let entry_len = 2 + 2 + x25519_share.len();
+        extensions.extend_from_slice(&0x0033u16.to_be_bytes());
+        extensions.extend_from_slice(&((2 + entry_len) as u16).to_be_bytes());
+        extensions.extend_from_slice(&(entry_len as u16).to_be_bytes());
+        extensions.extend_from_slice(&0x001du16.to_be_bytes());
+        extensions.extend_from_slice(&(x25519_share.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&x25519_share);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x0303u16.to_be_bytes());
+        body.extend_from_slice(&[0x11u8; 32]);
+        body.push(0x00);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&0x1301u16.to_be_bytes());
+        body.push(0x01);
+        body.push(0x00);
+        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        body.extend_from_slice(&extensions);
+
+        let mut hs = Vec::with_capacity(4 + body.len());
+        hs.push(0x01);
+        let len_be = (body.len() as u32).to_be_bytes();
+        hs.extend_from_slice(&len_be[1..4]);
+        hs.extend_from_slice(&body);
+
+        let mut rec = Vec::with_capacity(5 + hs.len());
+        rec.push(0x16);
+        rec.extend_from_slice(&[0x03, 0x01]);
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    #[derive(Debug)]
+    struct HangingDialer {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    impl PenTunnelDialer for HangingDialer {
+        fn dial_share(&self, _target: ShareLabel, _fqdn: String) -> DialFuture<'_> {
+            let entered = self.entered.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                std::future::pending::<Result<BoxedPenTunnelStream, BlindProxyError>>().await
+            })
+        }
+    }
+
+    async fn connect_and_read_200(addr: SocketAddr, host: &str) -> tokio::net::TcpStream {
+        let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let req = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+        s.write_all(req.as_bytes()).await.expect("write connect");
+        s.flush().await.expect("flush connect");
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 512];
+        loop {
+            let n = s.read(&mut buf).await.expect("read connect head");
+            assert!(n > 0, "unexpected EOF waiting for 200");
+            resp.extend_from_slice(&buf[..n]);
+            if resp.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"),
+            "unexpected head: {}",
+            String::from_utf8_lossy(&resp)
+        );
+        s
+    }
+
+    #[tokio::test]
+    async fn dial_share_timeout_enforces_limit_and_releases_permit() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let dialer = Arc::new(HangingDialer {
+            entered: entered.clone(),
+        });
+        let mut cfg = BlindProxyConfig::new("myfarm", "pens.example").expect("cfg");
+        cfg.max_connections = 1;
+        cfg.upstream_dial_timeout = Duration::from_millis(80);
+        let proxy = BlindConnectProxy::start(cfg, dialer)
+            .await
+            .expect("start proxy");
+
+        let host = "photos--myfarm.pens.example";
+        let ch = build_minimal_client_hello_record(host);
+
+        let mut s1 = connect_and_read_200(proxy.local_addr(), host).await;
+        s1.write_all(&ch).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), entered.notified())
+            .await
+            .expect("dial_share should be invoked");
+
+        // Must time out around 80ms and close client socket cleanly.
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(1), s1.read(&mut buf))
+            .await
+            .expect("hanging dial_share did not time out")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "timed-out dial_share must close client socket");
+
+        // Because max_connections = 1, a subsequent request proves the permit was released!
+        let mut s2 = connect_and_read_200(proxy.local_addr(), host).await;
+        s2.write_all(&ch).await.unwrap();
+        let n2 = tokio::time::timeout(Duration::from_secs(1), s2.read(&mut buf))
+            .await
+            .expect("second request did not complete after permit release")
+            .unwrap_or(0);
+        assert_eq!(n2, 0);
+
+        proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_in_flight_client_hello_and_upstream_dial_immediately() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let dialer = Arc::new(HangingDialer {
+            entered: entered.clone(),
+        });
+        let mut cfg = BlindProxyConfig::new("myfarm", "pens.example").expect("cfg");
+        cfg.client_hello_timeout = Duration::from_secs(30);
+        cfg.upstream_dial_timeout = Duration::from_secs(30);
+        let proxy = BlindConnectProxy::start(cfg, dialer)
+            .await
+            .expect("start proxy");
+
+        let host = "photos--myfarm.pens.example";
+        // Connection A: stalled waiting for ClientHello bytes (30s timeout).
+        let mut stalled_ch = connect_and_read_200(proxy.local_addr(), host).await;
+
+        // Connection B: sent valid ClientHello, now stalled inside HangingDialer (30s timeout).
+        let mut stalled_dial = connect_and_read_200(proxy.local_addr(), host).await;
+        let ch = build_minimal_client_hello_record(host);
+        stalled_dial.write_all(&ch).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), entered.notified())
+            .await
+            .expect("dial_share should be entered");
+
+        // Shutdown cancels `cancel`, which must immediately tear down BOTH in-flight tasks.
+        proxy.shutdown().await;
+
+        let mut buf = [0u8; 16];
+        let n_ch = tokio::time::timeout(Duration::from_millis(500), stalled_ch.read(&mut buf))
+            .await
+            .expect("stalled ClientHello was not cancelled on shutdown")
+            .unwrap_or(0);
+        assert_eq!(n_ch, 0);
+
+        let n_dial = tokio::time::timeout(Duration::from_millis(500), stalled_dial.read(&mut buf))
+            .await
+            .expect("stalled dial_share was not cancelled on shutdown")
+            .unwrap_or(0);
+        assert_eq!(n_dial, 0);
     }
 }

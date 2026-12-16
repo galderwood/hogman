@@ -54,6 +54,9 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout when dialing upstream relay or corporate proxy.
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Timeout waiting for an HTTP `CONNECT` upgrade to complete.
+const UPSTREAM_UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Bidirectional stream returned by an [`UpstreamConnector`].
 pub trait TunnelIo: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 
@@ -304,7 +307,7 @@ impl UpstreamConnector for HttpUpstreamProxyConnector {
         let direct = self.direct.clone();
 
         Box::pin(async move {
-            if should_bypass_proxy(&host, &no_proxy) {
+            if should_bypass_proxy(&host, port, &no_proxy) {
                 return direct.connect_tunnel(&host, port).await;
             }
 
@@ -374,9 +377,15 @@ impl UpstreamConnector for HttpUpstreamProxyConnector {
                 });
             }
 
-            let upgraded = hyper::upgrade::on(res).await.map_err(|err| {
-                UpstreamConnectError::Io(format!("upstream CONNECT upgrade failed: {err}"))
-            })?;
+            let upgraded =
+                tokio::time::timeout(UPSTREAM_UPGRADE_TIMEOUT, hyper::upgrade::on(res))
+                    .await
+                    .map_err(|_| {
+                        UpstreamConnectError::Io("upstream CONNECT upgrade timed out".to_string())
+                    })?
+                    .map_err(|err| {
+                        UpstreamConnectError::Io(format!("upstream CONNECT upgrade failed: {err}"))
+                    })?;
             Ok(Box::new(TokioIo::new(upgraded)) as BoxedTunnelStream)
         })
     }
@@ -524,6 +533,7 @@ impl LoopbackProxyForwarder {
                                 }
                             });
                             let conn = server_http1::Builder::new()
+                                .keep_alive(false)
                                 .timer(TokioTimer::new())
                                 .header_read_timeout(HEADER_READ_TIMEOUT)
                                 .preserve_header_case(false)
@@ -702,15 +712,18 @@ async fn handle_proxy_request(
     let tunnel_permit = conn_permit.lock().expect("poisoned").take();
     tokio::spawn(async move {
         let _tunnel_permit = tunnel_permit;
-        match hyper::upgrade::on(req).await {
-            Ok(upgraded) => {
+        match tokio::time::timeout(UPSTREAM_UPGRADE_TIMEOUT, hyper::upgrade::on(req)).await {
+            Ok(Ok(upgraded)) => {
                 let mut client = TokioIo::new(upgraded);
                 if let Err(err) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
                     debug!(%err, "CONNECT tunnel closed");
                 }
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 debug!(%err, "CONNECT upgrade failed");
+            }
+            Err(_) => {
+                debug!("CONNECT upgrade timed out");
             }
         }
     });
@@ -852,17 +865,40 @@ fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
-    let seg0 = ip.segments()[0];
+    let s = ip.segments();
+    let is_nat64_well_known =
+        s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0;
+    let is_nat64_local = s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001;
+    let is_ipv4_compatible =
+        s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0;
+    let is_ipv4_translated =
+        s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0;
+    let is_6to4 = s[0] == 0x2002;
+    let is_teredo = s[0] == 0x2001 && s[1] == 0x0000;
+    let is_documentation = s[0] == 0x2001 && s[1] == 0x0db8;
+    let is_discard = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0;
+
     ip.is_loopback()                      // ::1
         || ip.is_unspecified()            // ::
         || ip.is_multicast()              // ff00::/8
-        || (seg0 & 0xfe00) == 0xfc00      // fc00::/7 ULA
-        || (seg0 & 0xffc0) == 0xfe80      // fe80::/10 link-local
-        || (seg0 & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
+        || (s[0] & 0xfe00) == 0xfc00      // fc00::/7 ULA
+        || (s[0] & 0xffc0) == 0xfe80      // fe80::/10 link-local
+        || (s[0] & 0xffc0) == 0xfec0      // fec0::/10 deprecated site-local
+        || is_nat64_well_known            // 64:ff9b::/96 NAT64 well-known prefix
+        || is_nat64_local                 // 64:ff9b:1::/48 NAT64 local-use prefix
+        || is_ipv4_compatible             // ::/96 deprecated IPv4-compatible
+        || is_ipv4_translated             // ::ffff:0:0:0/96 IPv4-translated (SIIT)
+        || is_6to4                        // 2002::/16 6to4
+        || is_teredo                      // 2001::/32 Teredo
+        || is_documentation               // 2001:db8::/32 documentation
+        || is_discard                     // 100::/64 discard-only
 }
 
-/// Evaluates standard `NO_PROXY` rules against `host`.
-pub fn should_bypass_proxy(host: &str, no_proxy: &[String]) -> bool {
+/// Evaluates standard `NO_PROXY` rules against `(host, port)`.
+///
+/// If a `NO_PROXY` entry specifies an explicit `:port` suffix, it only matches
+/// requests targeting that exact `port`.
+pub fn should_bypass_proxy(host: &str, port: u16, no_proxy: &[String]) -> bool {
     let host = host.trim().to_ascii_lowercase();
     for raw_entry in no_proxy {
         for part in raw_entry.split(',') {
@@ -873,11 +909,39 @@ pub fn should_bypass_proxy(host: &str, no_proxy: &[String]) -> bool {
             if entry == "*" {
                 return true;
             }
-            // Strip optional `:port` suffix from NO_PROXY entry.
-            let entry_host = entry
-                .split_once(':')
-                .map_or(entry.as_str(), |(h, _)| h)
-                .trim_start_matches('.');
+            let (raw_host, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
+                let Some((h, after)) = rest.split_once(']') else {
+                    continue;
+                };
+                if after.is_empty() {
+                    (h, None)
+                } else if let Some(p_str) = after.strip_prefix(':') {
+                    let Ok(p) = p_str.parse::<u16>() else {
+                        continue;
+                    };
+                    (h, Some(p))
+                } else {
+                    continue;
+                }
+            } else if let Some((h, p_str)) = entry.rsplit_once(':') {
+                if !h.contains(':') {
+                    let Ok(p) = p_str.parse::<u16>() else {
+                        continue;
+                    };
+                    (h, Some(p))
+                } else {
+                    (entry.as_str(), None)
+                }
+            } else {
+                (entry.as_str(), None)
+            };
+
+            if let Some(ep) = entry_port
+                && ep != port
+            {
+                continue;
+            }
+            let entry_host = raw_host.trim_start_matches('.');
             if entry_host.is_empty() {
                 continue;
             }
@@ -1218,17 +1282,30 @@ mod tests {
         );
         assert!(!upstream_hdr.contains(&lb_secret));
 
-        // Verify NO_PROXY rules
+        // Verify NO_PROXY rules (including port matching!)
         assert!(should_bypass_proxy(
             "relay.bypass.example.com",
+            443,
             &[".bypass.example.com".to_string()]
         ));
         assert!(should_bypass_proxy(
             "bypass.example.com",
+            443,
             &["bypass.example.com".to_string()]
+        ));
+        assert!(should_bypass_proxy(
+            "bypass.example.com",
+            443,
+            &["bypass.example.com:443".to_string()]
+        ));
+        assert!(!should_bypass_proxy(
+            "bypass.example.com",
+            443,
+            &["bypass.example.com:8080".to_string()]
         ));
         assert!(!should_bypass_proxy(
             "notbypass.example.com",
+            443,
             &["bypass.example.com".to_string()]
         ));
 
@@ -1247,8 +1324,66 @@ mod tests {
         assert!(is_forbidden_ip("fe80::1".parse().unwrap()));
         assert!(is_forbidden_ip("fd00::1".parse().unwrap()));
         assert!(is_forbidden_ip("::ffff:169.254.169.254".parse().unwrap()));
+        // Transition, NAT64, 6to4, Teredo, documentation, discard, IPv4-compat/translated:
+        assert!(is_forbidden_ip("64:ff9b::169.254.169.254".parse().unwrap()));
+        assert!(is_forbidden_ip("64:ff9b:1::10.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_ip("::127.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_ip("::ffff:0:169.254.169.254".parse().unwrap()));
+        assert!(is_forbidden_ip("2002:7f00:0001::1".parse().unwrap()));
+        assert!(is_forbidden_ip("2001:0000:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap()));
+        assert!(is_forbidden_ip("2001:db8::1".parse().unwrap()));
+        assert!(is_forbidden_ip("100::1".parse().unwrap()));
         assert!(!is_forbidden_ip("1.1.1.1".parse().unwrap()));
         assert!(!is_forbidden_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_forbidden_ip("2001:4860:4860::8888".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn redteam_a_m6_407_sockets_do_not_hold_keepalive_permits() {
+        let echo_addr = spawn_echo_server().await;
+        let cfg = LoopbackProxyConfig::new(["relay-1.example.com".to_string()])
+            .with_max_concurrent_sockets(2);
+        let forwarder = LoopbackProxyForwarder::start_with_connector(
+            cfg,
+            Arc::new(LocalEchoConnector { echo_addr }),
+        )
+        .await
+        .unwrap();
+
+        let addr = forwarder.local_addr();
+        let unauthed_req =
+            b"CONNECT relay-1.example.com:443 HTTP/1.1\r\nHost: relay-1.example.com:443\r\n\r\n";
+
+        // Hold open client handles to 10 rejected 407 sockets; server MUST close each
+        // immediately (keep_alive = false) so permits are freed and never exhausted!
+        let mut held = Vec::new();
+        for _ in 0..10 {
+            let (resp, mut sock) = send_raw_http(addr, unauthed_req).await;
+            assert!(resp.starts_with("HTTP/1.1 407"), "got: {resp}");
+            // Wait until server closes socket (EOF) confirming connection ended.
+            let mut eof_buf = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut eof_buf))
+                .await
+                .expect("server must close 407 socket promptly")
+                .unwrap();
+            assert_eq!(n, 0, "expected EOF after 407 with keep_alive=false");
+            held.push(sock);
+        }
+
+        // Legitimate authenticated CONNECT still succeeds immediately!
+        let url = forwarder.proxy_url();
+        let auth = basic_proxy_auth_header_from_url(&url)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let req = format!(
+            "CONNECT relay-1.example.com:443 HTTP/1.1\r\nHost: relay-1.example.com:443\r\nProxy-Authorization: {auth}\r\n\r\n"
+        );
+        let (resp, _sock) = send_raw_http(addr, req.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "got: {resp}");
+        drop(held);
+        forwarder.shutdown().await;
     }
 
     #[tokio::test]

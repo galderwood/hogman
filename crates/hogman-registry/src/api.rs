@@ -10,28 +10,34 @@
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use futures_util::stream::{self, Stream, StreamExt};
+use futures_util::stream::{self, Stream};
 use hogman_dag::{
     CanonicalCbor, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash,
-    GroupId, InviteId, InviteSubmission, LogOp, RevocationAck, SignedLogEntry, SubmitToken,
-    SubmitTokenHash, WrapBlobKey,
+    EquivocationOutcome, GroupId, InviteId, InviteSubmission, LogOp, RevocationAck, SignedLogEntry,
+    SubmitToken, SubmitTokenHash, WrapBlobKey,
 };
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::relay_sync::RelaySyncService;
 use crate::store::{RegistryStore, WrapUpload, WritePriority};
-use crate::{CRATE_VERSION, PlanTier, RegistryError, Result, decode_lower_hex_fixed, unix_now_secs};
+use crate::{
+    CRATE_VERSION, PlanTier, RegistryError, Result, decode_lower_hex_fixed, sha256_bytes,
+    unix_now_secs,
+};
 
 /// Domain prefix signed by clients and `hostd` for Ed25519 HTTP request proofs.
 pub const REQUEST_AUTH_DOMAIN: &str = "hogman-registry-auth-v2";
@@ -57,11 +63,76 @@ pub const MAX_REQUEST_CLOCK_SKEW_SECS: i64 = 120;
 /// Maximum request body size on `/v2/pens/{group_id}/entries` (8 MiB).
 const MAX_ENTRY_BODY_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum tracked single-use auth nonces before evicting expired/oldest entries.
-const MAX_NONCE_CACHE_ENTRIES: usize = 65_536;
+/// Default maximum tracked unexpired auth nonces globally (fail-closed 503 when full).
+pub const DEFAULT_MAX_NONCE_CACHE_ENTRIES: usize = 65_536;
+
+/// Default maximum tracked unexpired auth nonces per caller public key (fail-closed 503 when full).
+pub const DEFAULT_MAX_NONCES_PER_CALLER: usize = 1_024;
+
+/// Default sliding window duration (seconds) for `POST /v2/pens` Genesis creation rate limiting.
+pub const DEFAULT_GENESIS_RATE_WINDOW_SECS: i64 = 3_600;
+
+/// Default maximum `POST /v2/pens` Genesis creations allowed per source IP per window.
+pub const DEFAULT_GENESIS_MAX_PER_IP_PER_WINDOW: usize = 20;
+
+/// Default maximum `POST /v2/pens` Genesis creations allowed globally per window.
+pub const DEFAULT_GENESIS_MAX_GLOBAL_PER_WINDOW: usize = 1_000;
 
 /// Clock provider function type (defaults to wall-clock Unix seconds; injectable in tests).
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// Public HTTP API hardening configuration (nonce quotas, Genesis rate limits, admission gate).
+#[derive(Clone)]
+pub struct PublicApiConfig {
+    /// Maximum unexpired auth nonces tracked globally (fails closed with 503 when full).
+    pub max_nonce_cache_entries: usize,
+    /// Maximum unexpired auth nonces tracked per caller public key (fails closed with 503 when full).
+    pub max_nonces_per_caller: usize,
+    /// Sliding window length (seconds) for `POST /v2/pens` Genesis rate limiting.
+    pub genesis_rate_window_secs: i64,
+    /// Maximum `POST /v2/pens` Genesis requests per source IP per window (`0` disables per-IP cap).
+    pub genesis_max_per_ip_per_window: usize,
+    /// Maximum `POST /v2/pens` Genesis requests globally per window (`0` disables global cap).
+    pub genesis_max_global_per_window: usize,
+    /// Optional shared Bearer admission token required on `POST /v2/pens` via
+    /// `Authorization: Bearer <token>` (compared in constant time).
+    pub genesis_admission_token: Option<String>,
+}
+
+impl Default for PublicApiConfig {
+    fn default() -> Self {
+        Self {
+            max_nonce_cache_entries: DEFAULT_MAX_NONCE_CACHE_ENTRIES,
+            max_nonces_per_caller: DEFAULT_MAX_NONCES_PER_CALLER,
+            genesis_rate_window_secs: DEFAULT_GENESIS_RATE_WINDOW_SECS,
+            genesis_max_per_ip_per_window: DEFAULT_GENESIS_MAX_PER_IP_PER_WINDOW,
+            genesis_max_global_per_window: DEFAULT_GENESIS_MAX_GLOBAL_PER_WINDOW,
+            genesis_admission_token: None,
+        }
+    }
+}
+
+impl fmt::Debug for PublicApiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublicApiConfig")
+            .field("max_nonce_cache_entries", &self.max_nonce_cache_entries)
+            .field("max_nonces_per_caller", &self.max_nonces_per_caller)
+            .field("genesis_rate_window_secs", &self.genesis_rate_window_secs)
+            .field(
+                "genesis_max_per_ip_per_window",
+                &self.genesis_max_per_ip_per_window,
+            )
+            .field(
+                "genesis_max_global_per_window",
+                &self.genesis_max_global_per_window,
+            )
+            .field(
+                "has_genesis_admission_token",
+                &self.genesis_admission_token.is_some(),
+            )
+            .finish()
+    }
+}
 
 /// Shared state mounted into the public `axum` [`Router`].
 #[derive(Clone)]
@@ -69,6 +140,8 @@ pub struct PublicApiState {
     pub store: Arc<RegistryStore>,
     pub relay_sync: Arc<RelaySyncService>,
     nonce_cache: Arc<NonceCache>,
+    genesis_rate_limiter: Arc<GenesisRateLimiter>,
+    genesis_admission_token_sha256: Option<[u8; 32]>,
     clock: ClockFn,
 }
 
@@ -77,26 +150,63 @@ impl fmt::Debug for PublicApiState {
         f.debug_struct("PublicApiState")
             .field("store", &self.store)
             .field("relay_sync", &self.relay_sync)
+            .field(
+                "has_genesis_admission_token",
+                &self.genesis_admission_token_sha256.is_some(),
+            )
             .finish()
     }
 }
 
 impl PublicApiState {
-    /// Constructs a new [`PublicApiState`] backed by the wall-clock Unix timer.
+    /// Constructs a new [`PublicApiState`] backed by the wall-clock Unix timer and default config.
     pub fn new(store: Arc<RegistryStore>, relay_sync: Arc<RelaySyncService>) -> Self {
-        Self::with_clock(store, relay_sync, Arc::new(unix_now_secs))
+        Self::with_config(store, relay_sync, PublicApiConfig::default())
     }
 
-    /// Constructs a [`PublicApiState`] with a custom clock (for deterministic time tests).
+    /// Constructs a [`PublicApiState`] with custom [`PublicApiConfig`] and wall-clock Unix timer.
+    pub fn with_config(
+        store: Arc<RegistryStore>,
+        relay_sync: Arc<RelaySyncService>,
+        config: PublicApiConfig,
+    ) -> Self {
+        Self::with_config_and_clock(store, relay_sync, config, Arc::new(unix_now_secs))
+    }
+
+    /// Constructs a [`PublicApiState`] with a custom clock and default config (for deterministic time tests).
     pub fn with_clock(
         store: Arc<RegistryStore>,
         relay_sync: Arc<RelaySyncService>,
         clock: ClockFn,
     ) -> Self {
+        Self::with_config_and_clock(store, relay_sync, PublicApiConfig::default(), clock)
+    }
+
+    /// Constructs a [`PublicApiState`] with both custom [`PublicApiConfig`] and custom clock.
+    pub fn with_config_and_clock(
+        store: Arc<RegistryStore>,
+        relay_sync: Arc<RelaySyncService>,
+        config: PublicApiConfig,
+        clock: ClockFn,
+    ) -> Self {
+        let genesis_admission_token_sha256 = config
+            .genesis_admission_token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .map(|t| sha256_bytes(t.as_bytes()));
         Self {
             store,
             relay_sync,
-            nonce_cache: Arc::new(NonceCache::new(MAX_NONCE_CACHE_ENTRIES)),
+            nonce_cache: Arc::new(NonceCache::new(
+                config.max_nonce_cache_entries,
+                config.max_nonces_per_caller,
+            )),
+            genesis_rate_limiter: Arc::new(GenesisRateLimiter::new(
+                config.genesis_rate_window_secs,
+                config.genesis_max_per_ip_per_window,
+                config.genesis_max_global_per_window,
+            )),
+            genesis_admission_token_sha256,
             clock,
         }
     }
@@ -114,6 +224,10 @@ pub fn build_public_router(state: PublicApiState) -> Router {
         .route(
             "/v2/pens/{group_id}/entries",
             post(handle_append_entry).get(handle_get_entries),
+        )
+        .route(
+            "/v2/pens/{group_id}/equivocation",
+            post(handle_submit_equivocation),
         )
         .route(
             "/v2/pens/{group_id}/wraps/{owner_epoch}/{gmk_epoch}/{device_pubkey}",
@@ -189,23 +303,70 @@ pub fn sign_request_auth(
     }
 }
 
-/// Bounded replay-protection nonce cache for Ed25519 request proofs.
+/// Bounded fail-closed replay-protection nonce cache for Ed25519 request proofs.
+///
+/// Never evicts unexpired nonces; enforces both per-caller and global active caps and
+/// fails closed with `503 Service Unavailable` when capacity is saturated.
 struct NonceCache {
-    max_entries: usize,
+    max_global: usize,
+    max_per_caller: usize,
     inner: Mutex<NonceCacheInner>,
 }
 
 struct NonceCacheInner {
     seen: HashMap<([u8; 32], String), i64>,
+    per_caller: HashMap<[u8; 32], usize>,
     order: VecDeque<(([u8; 32], String), i64)>,
 }
 
+impl NonceCacheInner {
+    fn decrement_caller(&mut self, pubkey: [u8; 32]) {
+        if let Some(cnt) = self.per_caller.get_mut(&pubkey) {
+            if *cnt <= 1 {
+                self.per_caller.remove(&pubkey);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+
+    fn prune_front_expired(&mut self, expiry_cutoff: i64) {
+        while let Some((_, ts)) = self.order.front() {
+            if *ts < expiry_cutoff {
+                if let Some((old_key, _)) = self.order.pop_front()
+                    && self.seen.remove(&old_key).is_some()
+                {
+                    self.decrement_caller(old_key.0);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn prune_all_expired(&mut self, expiry_cutoff: i64) {
+        let mut retained_order = VecDeque::with_capacity(self.order.len());
+        while let Some((k, ts)) = self.order.pop_front() {
+            if ts < expiry_cutoff {
+                if self.seen.remove(&k).is_some() {
+                    self.decrement_caller(k.0);
+                }
+            } else if self.seen.contains_key(&k) {
+                retained_order.push_back((k, ts));
+            }
+        }
+        self.order = retained_order;
+    }
+}
+
 impl NonceCache {
-    fn new(max_entries: usize) -> Self {
+    fn new(max_global: usize, max_per_caller: usize) -> Self {
         Self {
-            max_entries: max_entries.max(64),
+            max_global: max_global.max(1),
+            max_per_caller: max_per_caller.max(1),
             inner: Mutex::new(NonceCacheInner {
                 seen: HashMap::new(),
+                per_caller: HashMap::new(),
                 order: VecDeque::new(),
             }),
         }
@@ -214,16 +375,7 @@ impl NonceCache {
     fn check_and_insert(&self, pubkey: [u8; 32], nonce: String, now_unix: i64) -> Result<()> {
         let mut guard = self.inner.lock().expect("nonce cache lock poisoned");
         let expiry_cutoff = now_unix.saturating_sub(MAX_REQUEST_CLOCK_SKEW_SECS * 2 + 30);
-
-        while let Some((_, ts)) = guard.order.front() {
-            if *ts < expiry_cutoff {
-                if let Some((old_key, _)) = guard.order.pop_front() {
-                    guard.seen.remove(&old_key);
-                }
-            } else {
-                break;
-            }
-        }
+        guard.prune_front_expired(expiry_cutoff);
 
         let key = (pubkey, nonce);
         if guard.seen.contains_key(&key) {
@@ -231,24 +383,147 @@ impl NonceCache {
                 "replayed request auth nonce".to_owned(),
             ));
         }
-        if guard.seen.len() >= self.max_entries
-            && let Some((oldest_key, _)) = guard.order.pop_front()
-        {
-            guard.seen.remove(&oldest_key);
+
+        let caller_count = guard.per_caller.get(&pubkey).copied().unwrap_or(0);
+        if caller_count >= self.max_per_caller || guard.seen.len() >= self.max_global {
+            // Sweep any out-of-order expired entries before failing closed.
+            guard.prune_all_expired(expiry_cutoff);
+            let caller_count = guard.per_caller.get(&pubkey).copied().unwrap_or(0);
+            if caller_count >= self.max_per_caller {
+                return Err(RegistryError::ServiceUnavailable(
+                    "per-caller request nonce quota exhausted; retry shortly".to_owned(),
+                ));
+            }
+            if guard.seen.len() >= self.max_global {
+                return Err(RegistryError::ServiceUnavailable(
+                    "request nonce cache full; retry shortly".to_owned(),
+                ));
+            }
         }
+
         guard.seen.insert(key.clone(), now_unix);
+        *guard.per_caller.entry(pubkey).or_insert(0) += 1;
         guard.order.push_back((key, now_unix));
         Ok(())
     }
 }
 
-fn verify_request_auth(
+/// Sliding-window per-IP and global rate limiter for `POST /v2/pens` Genesis submissions.
+struct GenesisRateLimiter {
+    window_secs: i64,
+    max_per_ip: usize,
+    max_global: usize,
+    inner: Mutex<GenesisRateState>,
+}
+
+struct GenesisRateState {
+    global: VecDeque<i64>,
+    per_ip: HashMap<IpAddr, VecDeque<i64>>,
+}
+
+impl GenesisRateLimiter {
+    fn new(window_secs: i64, max_per_ip: usize, max_global: usize) -> Self {
+        Self {
+            window_secs: window_secs.max(1),
+            max_per_ip,
+            max_global,
+            inner: Mutex::new(GenesisRateState {
+                global: VecDeque::new(),
+                per_ip: HashMap::new(),
+            }),
+        }
+    }
+
+    fn check_and_record(&self, ip: IpAddr, now_unix: i64) -> Result<()> {
+        if self.max_per_ip == 0 && self.max_global == 0 {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock().expect("genesis rate limiter lock poisoned");
+        let cutoff = now_unix.saturating_sub(self.window_secs);
+
+        while let Some(&ts) = guard.global.front() {
+            if ts <= cutoff {
+                guard.global.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.max_global > 0 && guard.global.len() >= self.max_global {
+            return Err(RegistryError::TooManyRequests(
+                "global Genesis creation rate limit exceeded; retry later".to_owned(),
+            ));
+        }
+
+        if self.max_per_ip > 0 {
+            // Bound tracked IP map size by periodically pruning idle IP buckets.
+            if guard.per_ip.len() > 4_096 {
+                guard.per_ip.retain(|_, q| {
+                    while let Some(&ts) = q.front() {
+                        if ts <= cutoff {
+                            q.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                    !q.is_empty()
+                });
+            }
+            let ip_q = guard.per_ip.entry(ip).or_default();
+            while let Some(&ts) = ip_q.front() {
+                if ts <= cutoff {
+                    ip_q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if ip_q.len() >= self.max_per_ip {
+                return Err(RegistryError::TooManyRequests(
+                    "per-IP Genesis creation rate limit exceeded; retry later".to_owned(),
+                ));
+            }
+            ip_q.push_back(now_unix);
+        }
+
+        if self.max_global > 0 {
+            guard.global.push_back(now_unix);
+        }
+        Ok(())
+    }
+}
+
+/// Optional peer IP extracted from `ConnectInfo<SocketAddr>` (defaults to `0.0.0.0` in tests
+/// mounted without `into_make_service_with_connect_info`).
+struct PeerIp(IpAddr);
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerIp {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> std::result::Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        Ok(Self(ip))
+    }
+}
+
+/// Cryptographically verified Ed25519 request proof whose single-use nonce has NOT yet been
+/// committed to [`NonceCache`]. Callers MUST authorize membership/pen existence BEFORE calling
+/// [`record_request_nonce`].
+struct VerifiedRequestAuth {
+    caller: Ed25519PublicKey,
+    nonce: String,
+    now_unix: i64,
+}
+
+fn verify_request_signature(
     state: &PublicApiState,
     headers: &HeaderMap,
     method: &Method,
     path: &str,
     body: &[u8],
-) -> Result<Ed25519PublicKey> {
+) -> Result<VerifiedRequestAuth> {
     let pk_hex = header_str(headers, HEADER_PUBKEY)?;
     let ts_str = header_str(headers, HEADER_TIMESTAMP)?;
     let nonce_hex = header_str(headers, HEADER_NONCE)?;
@@ -264,7 +539,7 @@ fn verify_request_auth(
     validate_nonce_hex(nonce_hex)?;
 
     let now = state.now_unix();
-    if (now - ts).abs() > MAX_REQUEST_CLOCK_SKEW_SECS {
+    if now.abs_diff(ts) > MAX_REQUEST_CLOCK_SKEW_SECS as u64 {
         return Err(RegistryError::Unauthorized(
             "request timestamp outside allowed ±120s skew window".to_owned(),
         ));
@@ -277,10 +552,58 @@ fn verify_request_auth(
         .verify_strict(&msg, &sig)
         .map_err(|_| RegistryError::Unauthorized("invalid Ed25519 request proof signature".to_owned()))?;
 
+    Ok(VerifiedRequestAuth {
+        caller: pubkey,
+        nonce: nonce_hex.to_owned(),
+        now_unix: now,
+    })
+}
+
+fn record_request_nonce(state: &PublicApiState, auth: &VerifiedRequestAuth) -> Result<()> {
     state
         .nonce_cache
-        .check_and_insert(pk_bytes, nonce_hex.to_owned(), now)?;
-    Ok(pubkey)
+        .check_and_insert(*auth.caller.as_bytes(), auth.nonce.clone(), auth.now_unix)
+}
+
+fn verify_genesis_admission_token(state: &PublicApiState, headers: &HeaderMap) -> Result<()> {
+    let Some(expected_sha256) = state.genesis_admission_token_sha256 else {
+        return Ok(());
+    };
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            RegistryError::Unauthorized("missing Genesis admission Bearer token".to_owned())
+        })?;
+    let mut parts = auth.split_ascii_whitespace();
+    let (Some(scheme), Some(tok), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(RegistryError::Unauthorized(
+            "invalid Authorization header for Genesis admission".to_owned(),
+        ));
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err(RegistryError::Unauthorized(
+            "Genesis admission requires Authorization: Bearer <token>".to_owned(),
+        ));
+    }
+    let got_sha256 = sha256_bytes(tok.as_bytes());
+    if !bool::from(got_sha256.ct_eq(&expected_sha256)) {
+        return Err(RegistryError::Unauthorized(
+            "invalid Genesis admission Bearer token".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_since_seq(since_seq: Option<u64>) -> Result<Option<u64>> {
+    if let Some(s) = since_seq
+        && s > i64::MAX as u64
+    {
+        return Err(RegistryError::BadRequest(
+            "since_seq exceeds maximum supported value (i64::MAX)".to_owned(),
+        ));
+    }
+    Ok(since_seq)
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str> {
@@ -325,6 +648,13 @@ pub struct AppendEntryRequest {
     pub checkpoint_blob_cbor_hex: Option<String>,
     #[serde(default)]
     pub wraps: Vec<WrapUpload>,
+}
+
+/// Request body for `POST /v2/pens/{group_id}/equivocation`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitEquivocationRequest {
+    pub entry_cbor_hex: String,
 }
 
 /// Success response for `POST /v2/pens` and `POST /v2/pens/{group_id}/entries`.
@@ -382,11 +712,22 @@ async fn handle_healthz() -> Response {
 
 async fn handle_create_pen(
     State(state): State<PublicApiState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let caller = match verify_request_auth(&state, &headers, &Method::POST, "/v2/pens", &body) {
-        Ok(pk) => pk,
+    if let Err(err) = verify_genesis_admission_token(&state, &headers) {
+        return error_response(err);
+    }
+    if let Err(err) = state
+        .genesis_rate_limiter
+        .check_and_record(peer_ip, state.now_unix())
+    {
+        return error_response(err);
+    }
+
+    let auth = match verify_request_signature(&state, &headers, &Method::POST, "/v2/pens", &body) {
+        Ok(a) => a,
         Err(err) => return error_response(err),
     };
 
@@ -407,7 +748,7 @@ async fn handle_create_pen(
         Err(err) => return error_response(RegistryError::Dag(err)),
     };
     match &entry.body.op {
-        LogOp::Genesis(g) if g.pk_owner == caller => {}
+        LogOp::Genesis(g) if g.pk_owner == auth.caller && entry.body.author == auth.caller => {}
         LogOp::Genesis(_) => {
             return error_response(RegistryError::Forbidden(
                 "Genesis must be submitted by authenticated pk_owner".to_owned(),
@@ -418,6 +759,15 @@ async fn handle_create_pen(
                 "POST /v2/pens requires a Genesis entry".to_owned(),
             ));
         }
+    }
+
+    // Validate Genesis & wraps with StrictV2Verifier BEFORE touching write_gates or NonceCache
+    // so invalid Genesis requests can never leak write_gates entries or pollute nonces.
+    if let Err(err) = state.store.validate_genesis_submission(&entry, &req.wraps) {
+        return error_response(err);
+    }
+    if let Err(err) = record_request_nonce(&state, &auth) {
+        return error_response(err);
     }
 
     let group_id = entry.body.group_id;
@@ -466,10 +816,21 @@ async fn handle_append_entry(
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
     };
-    let caller = match verify_request_auth(&state, &headers, &Method::POST, &path, &body) {
-        Ok(pk) => pk,
+    let auth = match verify_request_signature(&state, &headers, &Method::POST, &path, &body) {
+        Ok(a) => a,
         Err(err) => return error_response(err),
     };
+
+    // Authorize pen existence & caller membership BEFORE recording a nonce or parsing CBOR.
+    let role = match state.store.inspect_caller_role(group_id, &auth.caller) {
+        Ok(r) => r,
+        Err(err) => return error_response(err),
+    };
+    if !role.is_recovery && !role.can_submit_standard_entry() {
+        return error_response(RegistryError::Forbidden(
+            "caller is not an active device, pk_owner, or pk_recovery of this pen".to_owned(),
+        ));
+    }
 
     let req: AppendEntryRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -487,28 +848,11 @@ async fn handle_append_entry(
         Ok(e) => e,
         Err(err) => return error_response(RegistryError::Dag(err)),
     };
-    let cp_blob = match req.checkpoint_blob_cbor_hex {
-        Some(ref hex_str) => {
-            let raw = match hex::decode(hex_str) {
-                Ok(b) => b,
-                Err(err) => {
-                    return error_response(RegistryError::BadRequest(format!(
-                        "invalid checkpoint_blob_cbor_hex: {err}"
-                    )));
-                }
-            };
-            match CheckpointBlob::from_canonical_cbor(&raw) {
-                Ok(b) => Some(b),
-                Err(err) => return error_response(RegistryError::Dag(err)),
-            }
-        }
-        None => None,
-    };
-
-    let role = match state.store.inspect_caller_role(group_id, &caller) {
-        Ok(r) => r,
-        Err(err) => return error_response(err),
-    };
+    if entry.body.author != auth.caller {
+        return error_response(RegistryError::Forbidden(
+            "entry author must match authenticated caller".to_owned(),
+        ));
+    }
 
     let is_rotate_owner = matches!(entry.body.op, LogOp::RotateOwner(_));
     let priority = if is_rotate_owner {
@@ -531,6 +875,28 @@ async fn handle_append_entry(
         }
     };
 
+    if let Err(err) = record_request_nonce(&state, &auth) {
+        return error_response(err);
+    }
+
+    let cp_blob = match req.checkpoint_blob_cbor_hex {
+        Some(ref hex_str) => {
+            let raw = match hex::decode(hex_str) {
+                Ok(b) => b,
+                Err(err) => {
+                    return error_response(RegistryError::BadRequest(format!(
+                        "invalid checkpoint_blob_cbor_hex: {err}"
+                    )));
+                }
+            };
+            match CheckpointBlob::from_canonical_cbor(&raw) {
+                Ok(b) => Some(b),
+                Err(err) => return error_response(RegistryError::Dag(err)),
+            }
+        }
+        None => None,
+    };
+
     let _lane = match state.store.acquire_write_lane(group_id, priority).await {
         Ok(g) => g,
         Err(err) => return error_response(err),
@@ -541,6 +907,24 @@ async fn handle_append_entry(
         .append_entry(group_id, entry, cp_blob, &req.wraps, state.now_unix())
     {
         Ok(o) => o,
+        Err(RegistryError::EquivocationFrozen {
+            owner_epoch,
+            equiv_seq,
+            relay_delta,
+            ns1_notice,
+        }) => {
+            state.relay_sync.push_delta(&relay_delta).await;
+            state.relay_sync.fire_ns1_revokes(vec![*ns1_notice]).await;
+            return json_no_store(
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": "equivocation detected; pen frozen pending RotateOwner",
+                    "frozen": true,
+                    "owner_epoch": owner_epoch,
+                    "equiv_seq": equiv_seq,
+                }),
+            );
+        }
         Err(err) => return error_response(err),
     };
 
@@ -567,6 +951,103 @@ async fn handle_append_entry(
     )
 }
 
+async fn handle_submit_equivocation(
+    State(state): State<PublicApiState>,
+    Path(group_id_hex): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let path = format!("/v2/pens/{group_id_hex}/equivocation");
+    let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(err) => return error_response(err),
+    };
+    let auth = match verify_request_signature(&state, &headers, &Method::POST, &path, &body) {
+        Ok(a) => a,
+        Err(err) => return error_response(err),
+    };
+    let role = match state.store.inspect_caller_role(group_id, &auth.caller) {
+        Ok(r) => r,
+        Err(err) => return error_response(err),
+    };
+    if !role.can_report_equivocation() {
+        return error_response(RegistryError::Forbidden(
+            "only active pen members, pk_owner, or pk_recovery may submit equivocation evidence"
+                .to_owned(),
+        ));
+    }
+    if let Err(err) = record_request_nonce(&state, &auth) {
+        return error_response(err);
+    }
+
+    let cbor_bytes = match extract_cbor_or_json_hex::<SubmitEquivocationRequest, _>(
+        &headers,
+        &body,
+        |j| j.entry_cbor_hex,
+    ) {
+        Ok(b) => b,
+        Err(err) => return error_response(err),
+    };
+    let candidate = match SignedLogEntry::from_canonical_cbor(&cbor_bytes) {
+        Ok(e) => e,
+        Err(err) => return error_response(RegistryError::Dag(err)),
+    };
+
+    let priority = if role.is_owner || role.is_recovery {
+        WritePriority::OwnerOrRecovery
+    } else {
+        WritePriority::Standard
+    };
+    let _lane = match state.store.acquire_write_lane(group_id, priority).await {
+        Ok(g) => g,
+        Err(err) => return error_response(err),
+    };
+
+    match state.store.observe_equivocation(group_id, candidate) {
+        Ok((EquivocationOutcome::Frozen { owner_epoch, seq }, relay_delta, ns1_notice)) => {
+            if let Some(ref delta) = relay_delta {
+                state.relay_sync.push_delta(delta).await;
+            }
+            if let Some(notice) = ns1_notice {
+                state.relay_sync.fire_ns1_revokes(vec![notice]).await;
+            }
+            json_no_store(
+                StatusCode::OK,
+                serde_json::json!({
+                    "outcome": "frozen",
+                    "frozen": true,
+                    "owner_epoch": owner_epoch,
+                    "equiv_seq": seq,
+                }),
+            )
+        }
+        Ok((EquivocationOutcome::Identical, _, _)) => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "outcome": "identical",
+                "frozen": false,
+            }),
+        ),
+        Ok((
+            EquivocationOutcome::IgnoredRetiredEpoch {
+                retired_owner_epoch,
+                seq,
+            },
+            _,
+            _,
+        )) => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "outcome": "ignored_retired_epoch",
+                "frozen": false,
+                "retired_owner_epoch": retired_owner_epoch,
+                "seq": seq,
+            }),
+        ),
+        Err(err) => error_response(err),
+    }
+}
+
 async fn handle_get_entries(
     State(state): State<PublicApiState>,
     Path(group_id_hex): Path<String>,
@@ -578,11 +1059,15 @@ async fn handle_get_entries(
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
     };
-    let caller = match verify_request_auth(&state, &headers, &Method::GET, &path, &[]) {
-        Ok(pk) => pk,
+    let since_seq = match validate_since_seq(query.since_seq) {
+        Ok(s) => s.unwrap_or(0),
         Err(err) => return error_response(err),
     };
-    let role = match state.store.inspect_caller_role(group_id, &caller) {
+    let auth = match verify_request_signature(&state, &headers, &Method::GET, &path, &[]) {
+        Ok(a) => a,
+        Err(err) => return error_response(err),
+    };
+    let role = match state.store.inspect_caller_role(group_id, &auth.caller) {
         Ok(r) => r,
         Err(err) => return error_response(err),
     };
@@ -591,11 +1076,11 @@ async fn handle_get_entries(
             "caller is not an active member, owner, or recovery key of this pen".to_owned(),
         ));
     }
+    if let Err(err) = record_request_nonce(&state, &auth) {
+        return error_response(err);
+    }
 
-    match state
-        .store
-        .get_active_entries(group_id, query.since_seq.unwrap_or(0))
-    {
+    match state.store.get_active_entries(group_id, since_seq) {
         Ok(snap) => json_no_store(StatusCode::OK, snap),
         Err(err) => error_response(err),
     }
@@ -622,19 +1107,22 @@ async fn handle_get_wrap(
         Ok(b) => Ed25519PublicKey(b),
         Err(err) => return error_response(err),
     };
-    let caller = match verify_request_auth(&state, &headers, &Method::GET, &path, &[]) {
-        Ok(pk) => pk,
+    let auth = match verify_request_signature(&state, &headers, &Method::GET, &path, &[]) {
+        Ok(a) => a,
         Err(err) => return error_response(err),
     };
-    let role = match state.store.inspect_caller_role(group_id, &caller) {
+    let role = match state.store.inspect_caller_role(group_id, &auth.caller) {
         Ok(r) => r,
         Err(err) => return error_response(err),
     };
-    // Strictly allow a device to fetch ONLY its own 1.15 KB WrappedGmk blob while active!
-    if !role.is_active_device || caller != target_device {
+    // Strictly allow a device to fetch ONLY its own 1.15 KB WrappedGmk blob while active & unfrozen!
+    if !role.is_active_device || role.is_frozen || auth.caller != target_device {
         return error_response(RegistryError::Forbidden(
             "devices may fetch ONLY their own WrappedGmk blob while active".to_owned(),
         ));
+    }
+    if let Err(err) = record_request_nonce(&state, &auth) {
+        return error_response(err);
     }
 
     let key = WrapBlobKey::new(group_id, owner_epoch, gmk_epoch, target_device);
@@ -658,11 +1146,11 @@ async fn handle_get_checkpoint(
         Ok(b) => EntryHash(b),
         Err(err) => return error_response(err),
     };
-    let caller = match verify_request_auth(&state, &headers, &Method::GET, &path, &[]) {
-        Ok(pk) => pk,
+    let auth = match verify_request_signature(&state, &headers, &Method::GET, &path, &[]) {
+        Ok(a) => a,
         Err(err) => return error_response(err),
     };
-    let role = match state.store.inspect_caller_role(group_id, &caller) {
+    let role = match state.store.inspect_caller_role(group_id, &auth.caller) {
         Ok(r) => r,
         Err(err) => return error_response(err),
     };
@@ -670,6 +1158,9 @@ async fn handle_get_checkpoint(
         return error_response(RegistryError::Forbidden(
             "caller is not authorized to read checkpoints for this pen".to_owned(),
         ));
+    }
+    if let Err(err) = record_request_nonce(&state, &auth) {
+        return error_response(err);
     }
 
     match state.store.get_checkpoint_blob(group_id, blob_hash) {
@@ -690,10 +1181,22 @@ async fn handle_put_revocation_ack(
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
     };
-    let caller = match verify_request_auth(&state, &headers, &method, &path, &body) {
-        Ok(pk) => pk,
+    let auth = match verify_request_signature(&state, &headers, &method, &path, &body) {
+        Ok(a) => a,
         Err(err) => return error_response(err),
     };
+    let role = match state.store.inspect_caller_role(group_id, &auth.caller) {
+        Ok(r) => r,
+        Err(err) => return error_response(err),
+    };
+    if !role.is_active_host || role.is_frozen {
+        return error_response(RegistryError::Forbidden(
+            "RevocationAck signer is not an active host of this pen".to_owned(),
+        ));
+    }
+    if let Err(err) = record_request_nonce(&state, &auth) {
+        return error_response(err);
+    }
 
     let cbor_bytes = match extract_cbor_or_json_hex::<JsonRevocationAckBody, _>(&headers, &body, |j| {
         j.ack_cbor_hex
@@ -705,7 +1208,7 @@ async fn handle_put_revocation_ack(
         Ok(a) => a,
         Err(err) => return error_response(RegistryError::Dag(err)),
     };
-    if ack.body.host_pubkey != caller {
+    if ack.body.host_pubkey != auth.caller {
         return error_response(RegistryError::Forbidden(
             "RevocationAck host_pubkey must match authenticated caller".to_owned(),
         ));
@@ -738,18 +1241,21 @@ async fn handle_list_revocation_acks(
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
     };
-    let caller = match verify_request_auth(&state, &headers, &Method::GET, &path, &[]) {
-        Ok(pk) => pk,
+    let auth = match verify_request_signature(&state, &headers, &Method::GET, &path, &[]) {
+        Ok(a) => a,
         Err(err) => return error_response(err),
     };
-    let role = match state.store.inspect_caller_role(group_id, &caller) {
+    let role = match state.store.inspect_caller_role(group_id, &auth.caller) {
         Ok(r) => r,
         Err(err) => return error_response(err),
     };
-    if !role.is_owner && !role.is_active_host {
+    if (!role.is_owner && !role.is_active_host) || role.is_frozen {
         return error_response(RegistryError::Forbidden(
             "only pk_owner or active hosts may list revocation acks".to_owned(),
         ));
+    }
+    if let Err(err) = record_request_nonce(&state, &auth) {
+        return error_response(err);
     }
 
     match state.store.list_revocation_acks(group_id) {
@@ -769,18 +1275,21 @@ async fn handle_register_invite(
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
     };
-    let caller = match verify_request_auth(&state, &headers, &Method::POST, &path, &body) {
-        Ok(pk) => pk,
+    let auth = match verify_request_signature(&state, &headers, &Method::POST, &path, &body) {
+        Ok(a) => a,
         Err(err) => return error_response(err),
     };
-    let role = match state.store.inspect_caller_role(group_id, &caller) {
+    let role = match state.store.inspect_caller_role(group_id, &auth.caller) {
         Ok(r) => r,
         Err(err) => return error_response(err),
     };
-    if !role.is_owner {
+    if !role.is_owner || role.is_frozen {
         return error_response(RegistryError::Forbidden(
             "only active pk_owner may register invites".to_owned(),
         ));
+    }
+    if let Err(err) = record_request_nonce(&state, &auth) {
+        return error_response(err);
     }
 
     let req: RegisterInviteRequest = match serde_json::from_slice(&body) {
@@ -827,18 +1336,21 @@ async fn handle_get_invite(
         Ok(b) => InviteId(b),
         Err(err) => return error_response(err),
     };
-    let caller = match verify_request_auth(&state, &headers, &Method::GET, &path, &[]) {
-        Ok(pk) => pk,
+    let auth = match verify_request_signature(&state, &headers, &Method::GET, &path, &[]) {
+        Ok(a) => a,
         Err(err) => return error_response(err),
     };
-    let role = match state.store.inspect_caller_role(group_id, &caller) {
+    let role = match state.store.inspect_caller_role(group_id, &auth.caller) {
         Ok(r) => r,
         Err(err) => return error_response(err),
     };
-    if !role.is_owner {
+    if !role.is_owner || role.is_frozen {
         return error_response(RegistryError::Forbidden(
             "only active pk_owner may inspect pending invites".to_owned(),
         ));
+    }
+    if let Err(err) = record_request_nonce(&state, &auth) {
+        return error_response(err);
     }
 
     match state.store.get_invite(group_id, invite_id) {
@@ -905,11 +1417,15 @@ async fn handle_watch_sse(
         Ok(b) => GroupId(b),
         Err(err) => return error_response(err),
     };
-    let caller = match verify_request_auth(&state, &headers, &Method::GET, &path, &[]) {
-        Ok(pk) => pk,
+    let since_seq = match validate_since_seq(query.since_seq) {
+        Ok(s) => s,
         Err(err) => return error_response(err),
     };
-    let role = match state.store.inspect_caller_role(group_id, &caller) {
+    let auth = match verify_request_signature(&state, &headers, &Method::GET, &path, &[]) {
+        Ok(a) => a,
+        Err(err) => return error_response(err),
+    };
+    let role = match state.store.inspect_caller_role(group_id, &auth.caller) {
         Ok(r) => r,
         Err(err) => return error_response(err),
     };
@@ -918,39 +1434,82 @@ async fn handle_watch_sse(
             "caller is not authorized to watch this pen".to_owned(),
         ));
     }
+    if let Err(err) = record_request_nonce(&state, &auth) {
+        return error_response(err);
+    }
 
-    let (backlog, rx) = match state.store.subscribe_watch(group_id, query.since_seq) {
-        Ok(pair) => pair,
+    let (backlog, rx, auth_rx) = match state.store.subscribe_watch_with_auth(group_id, since_seq) {
+        Ok(triple) => triple,
         Err(err) => return error_response(err),
     };
 
-    let backlog_stream = stream::iter(backlog.into_iter().filter_map(|ev| {
-        serde_json::to_string(&ev)
-            .ok()
-            .map(|data| Ok::<Event, Infallible>(Event::default().event("log_entry").data(data)))
-    }));
+    let caller = auth.caller;
+    let store = state.store.clone();
+    let backlog_q: VecDeque<_> = backlog.into_iter().collect();
 
-    let live_stream = stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    if let Ok(data) = serde_json::to_string(&ev) {
-                        return Some((
-                            Ok::<Event, Infallible>(Event::default().event("log_entry").data(data)),
-                            rx,
-                        ));
+    let live_stream = stream::unfold(
+        (store, group_id, caller, backlog_q, rx, auth_rx),
+        |(store, group_id, caller, mut backlog_q, mut rx, mut auth_rx)| async move {
+            let is_still_authorized = || {
+                store
+                    .inspect_caller_role(group_id, &caller)
+                    .is_ok_and(|r| r.can_read_pen())
+            };
+
+            while let Some(ev) = backlog_q.pop_front() {
+                if !is_still_authorized() {
+                    return None;
+                }
+                if let Ok(data) = serde_json::to_string(&ev) {
+                    return Some((
+                        Ok::<Event, Infallible>(Event::default().event("log_entry").data(data)),
+                        (store, group_id, caller, backlog_q, rx, auth_rx),
+                    ));
+                }
+            }
+
+            loop {
+                if !is_still_authorized() {
+                    return None;
+                }
+                tokio::select! {
+                    biased;
+                    changed = auth_rx.changed() => {
+                        if changed.is_err() || !is_still_authorized() {
+                            return None;
+                        }
+                    }
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(ev) => {
+                                if !is_still_authorized() {
+                                    return None;
+                                }
+                                if let Ok(data) = serde_json::to_string(&ev) {
+                                    return Some((
+                                        Ok::<Event, Infallible>(Event::default().event("log_entry").data(data)),
+                                        (store, group_id, caller, backlog_q, rx, auth_rx),
+                                    ));
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => {
+                                if !is_still_authorized() {
+                                    return None;
+                                }
+                                continue;
+                            }
+                            Err(RecvError::Closed) => return None,
+                        }
                     }
                 }
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return None,
             }
-        }
-    });
+        },
+    );
 
-    let combined: std::pin::Pin<Box<dyn Stream<Item = std::result::Result<Event, Infallible>> + Send>> =
-        Box::pin(backlog_stream.chain(live_stream));
+    let boxed: std::pin::Pin<Box<dyn Stream<Item = std::result::Result<Event, Infallible>> + Send>> =
+        Box::pin(live_stream);
 
-    let sse = Sse::new(combined).keep_alive(
+    let sse = Sse::new(boxed).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("keep-alive"),
@@ -1064,6 +1623,19 @@ fn error_response(err: RegistryError) -> Response {
                 "equiv_seq": equiv_seq,
             }),
         ),
+        RegistryError::EquivocationFrozen {
+            owner_epoch,
+            equiv_seq,
+            ..
+        } => json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": "equivocation detected; pen frozen pending RotateOwner",
+                "frozen": true,
+                "owner_epoch": owner_epoch,
+                "equiv_seq": equiv_seq,
+            }),
+        ),
         RegistryError::PlanLimitExceeded { cap, active } => json_no_store(
             StatusCode::FORBIDDEN,
             serde_json::json!({
@@ -1085,6 +1657,14 @@ fn error_response(err: RegistryError) -> Response {
         RegistryError::Conflict(msg) => {
             json_no_store(StatusCode::CONFLICT, serde_json::json!({ "error": msg }))
         }
+        RegistryError::TooManyRequests(msg) => json_no_store(
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({ "error": msg }),
+        ),
+        RegistryError::ServiceUnavailable(msg) => json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": msg }),
+        ),
         RegistryError::BadRequest(msg) | RegistryError::Billing(msg) => json_no_store(
             StatusCode::BAD_REQUEST,
             serde_json::json!({ "error": msg }),

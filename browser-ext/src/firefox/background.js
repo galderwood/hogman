@@ -253,6 +253,7 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
       if (state.paused) return FAIL_CLOSED_FIREFOX;
       let resolved = resolveFirefoxProxy(host, cachedRoutes, cachedAdminRoute, {
         v2EphemeralPorts: cachedV2,
+        v2Only: cachedV2,
       });
       // Only force-refresh for a genuinely unknown pen zone when connected (never
       // bypass nativeErrorBackoffMs when !cachedSnapshot, and never respawn the
@@ -260,7 +261,10 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
       if (
         cachedSnapshot &&
         resolved === FAIL_CLOSED_FIREFOX &&
-        !isKnownPenHost(host, cachedRoutes) &&
+        !isKnownPenHost(host, cachedRoutes, {
+          v2EphemeralPorts: cachedV2,
+          v2Only: cachedV2,
+        }) &&
         host !== state.adminHost &&
         nowFn() - lastUnknownRefreshAt >= unknownRefreshCooldownMs
       ) {
@@ -269,6 +273,7 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
         if (state.paused) return FAIL_CLOSED_FIREFOX;
         resolved = resolveFirefoxProxy(host, cachedRoutes, cachedAdminRoute, {
           v2EphemeralPorts: cachedV2,
+          v2Only: cachedV2,
         });
       }
       return resolved || FAIL_CLOSED_FIREFOX;

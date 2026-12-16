@@ -18,9 +18,9 @@ use hogman_dag::{
     InviteSubmission, LogOp, RevocationAck, SignedLogEntry, StrictV2Verifier, SubmitToken,
     SubmitTokenHash, WrapBlobKey, WrappedGmk, verify_device_pop, verify_submit_token,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, Semaphore, broadcast};
+use tokio::sync::{Notify, Semaphore, broadcast, watch};
 
 use crate::billing::{BillingProofKind, SetPlanTierResponse, VerifiedBillingProof};
 use crate::{
@@ -243,6 +243,7 @@ struct PenRuntime {
     active_sub_id: Option<String>,
     created_at: i64,
     watch_tx: broadcast::Sender<WatchEvent>,
+    watch_auth_tx: watch::Sender<u64>,
 }
 
 impl fmt::Debug for PenRuntime {
@@ -359,6 +360,31 @@ impl RegistryStore {
         &self.config
     }
 
+    /// Returns `true` if a pen with `group_id` is currently loaded in the store.
+    pub fn pen_exists(&self, group_id: GroupId) -> bool {
+        self.pens.contains_key(&group_id)
+    }
+
+    /// Returns the number of per-pen write gates currently allocated (for leak verification).
+    pub fn write_gate_count(&self) -> usize {
+        self.write_gates.len()
+    }
+
+    /// Validates a `Genesis` entry and optional `extra_wraps` using `StrictV2Verifier`
+    /// WITHOUT inserting into `self.write_gates` or mutating SQLite.
+    pub fn validate_genesis_submission(
+        &self,
+        genesis_entry: &SignedLogEntry,
+        extra_wraps: &[WrapUpload],
+    ) -> Result<()> {
+        let group_id = genesis_entry.body.group_id;
+        if self.pens.contains_key(&group_id) {
+            return Err(RegistryError::PenAlreadyExists);
+        }
+        let _ = validate_genesis_and_wraps(genesis_entry, extra_wraps)?;
+        Ok(())
+    }
+
     /// Acquires a priority-aware write guard for `group_id`.
     ///
     /// - `WritePriority::OwnerOrRecovery` acquires a reserved owner permit and signals
@@ -445,7 +471,7 @@ impl RegistryStore {
     }
 
     /// Creates a new pen from a signed `Genesis` entry (seq = 1) and stores its initial
-    /// `WrappedGmk` blob (plus any validated extra wraps for `initial_device_pubkey`).
+    /// `WrappedGmk` blob (plus any validated extra wraps not colliding with `initial_device_pubkey`).
     pub fn create_pen(
         &self,
         genesis_entry: SignedLogEntry,
@@ -458,18 +484,12 @@ impl RegistryStore {
         }
 
         let entry_cbor = genesis_entry.to_canonical_cbor()?;
-        let (initial_dev_pk, initial_dev_wrap_cbor) = match &genesis_entry.body.op {
-            LogOp::Genesis(g) => (g.initial_device_pubkey, g.initial_device_wrap.to_canonical_cbor()?),
-            _ => {
-                return Err(RegistryError::BadRequest(
-                    "create_pen requires a Genesis log entry".to_owned(),
-                ));
-            }
-        };
-
-        let state = AuthorityState::from_genesis_with_verifier(genesis_entry, &StrictV2Verifier)?;
+        let validated = validate_genesis_and_wraps(&genesis_entry, extra_wraps)?;
+        let state = validated.state;
+        let initial_dev_pk = validated.initial_dev_pk;
+        let initial_dev_wrap_cbor = validated.initial_dev_wrap_cbor;
+        let validated_wraps = validated.validated_wraps;
         let entry_hash = state.head_hash();
-        let validated_wraps = validate_wrap_uploads(&state, extra_wraps)?;
 
         let pinned_relay_url = self.choose_pinned_relay_url(&group_id);
         let plan_tier = PlanTier::Free;
@@ -514,31 +534,12 @@ impl RegistryStore {
                 ],
             )?;
 
-            // Store initial device's 1.15 KB WrappedGmk keyed by WrapBlobKey.
-            tx.execute(
-                "INSERT INTO wrap_blobs (
-                    group_id, owner_epoch, gmk_epoch, device_pubkey, cbor_bytes, superseded_at
-                 ) VALUES (?1, 1, 1, ?2, ?3, NULL)",
-                params![
-                    group_id.as_bytes().as_slice(),
-                    initial_dev_pk.as_bytes().as_slice(),
-                    initial_dev_wrap_cbor.as_slice(),
-                ],
-            )?;
+            // Store initial device's 1.15 KB WrappedGmk keyed strictly by WrapBlobKey.
+            let initial_key = WrapBlobKey::new(group_id, 1, 1, initial_dev_pk);
+            insert_wrap_blob_strict(&tx, &initial_key, &initial_dev_wrap_cbor)?;
 
             for (key, wrap_bytes) in &validated_wraps {
-                tx.execute(
-                    "INSERT OR REPLACE INTO wrap_blobs (
-                        group_id, owner_epoch, gmk_epoch, device_pubkey, cbor_bytes, superseded_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-                    params![
-                        key.group_id.as_bytes().as_slice(),
-                        key.owner_epoch as i64,
-                        key.gmk_epoch as i64,
-                        key.device_pubkey.as_bytes().as_slice(),
-                        wrap_bytes.as_slice(),
-                    ],
-                )?;
+                insert_wrap_blob_strict(&tx, key, wrap_bytes)?;
             }
 
             let next_relay_seq = bump_relay_acl_seq(&tx)?;
@@ -547,6 +548,7 @@ impl RegistryStore {
         };
 
         let (watch_tx, _) = broadcast::channel(WATCH_BROADCAST_CAPACITY);
+        let (watch_auth_tx, _) = watch::channel(0u64);
         let upserts = vec![PeerRelayState {
             peer_id: *initial_dev_pk.as_bytes(),
             group_id,
@@ -564,6 +566,7 @@ impl RegistryStore {
             active_sub_id: None,
             created_at: now_unix,
             watch_tx,
+            watch_auth_tx,
         };
         self.pens.insert(group_id, Arc::new(RwLock::new(runtime)));
 
@@ -635,6 +638,8 @@ impl RegistryStore {
         let prev_head_seq = pen.state.head_seq();
         let prev_head_hash = pen.state.head_hash();
         let prev_owner_epoch = pen.state.owner_epoch();
+        let prev_pk_owner = pen.state.pk_owner();
+        let prev_pk_recovery = pen.state.pk_recovery();
         let prev_active_devices: BTreeMap<Ed25519PublicKey, bool> = pen
             .state
             .active_devices()
@@ -643,8 +648,9 @@ impl RegistryStore {
             .collect();
 
         // Linear chain serialization: enforce strict seq == current_seq + 1 BEFORE touching
-        // AuthorityState for non-RotateOwner entries so honest races return 409 Conflict
-        // without mutating state or storing the conflicting entry!
+        // AuthorityState for non-RotateOwner entries. If an entry arrives at seq <= head_seq
+        // in the current owner_epoch with a different canonical entry_hash, evaluate whether it
+        // is a valid active-pk_owner equivocation and freeze immediately if so!
         if !is_rotate_owner {
             if pen.state.is_frozen() {
                 return Err(RegistryError::PenFrozen {
@@ -653,6 +659,28 @@ impl RegistryStore {
             }
             let expected_seq = prev_head_seq + 1;
             if entry.body.seq != expected_seq || entry.body.prev_hash != prev_head_hash {
+                if entry.body.owner_epoch == prev_owner_epoch
+                    && entry.body.seq <= prev_head_seq
+                    && entry.body.author == prev_pk_owner
+                {
+                    let mut eq_staged = pen.state.clone();
+                    if let Ok(EquivocationOutcome::Frozen { owner_epoch, seq }) = eq_staged
+                        .observe_conflicting_entry_with_verifier(&entry, &StrictV2Verifier)
+                    {
+                        let (relay_delta, ns1_notice) = self.persist_equivocation_freeze(
+                            &mut pen,
+                            group_id,
+                            eq_staged,
+                            &entry_cbor,
+                        )?;
+                        return Err(RegistryError::EquivocationFrozen {
+                            owner_epoch,
+                            equiv_seq: seq,
+                            relay_delta: Box::new(relay_delta),
+                            ns1_notice: Box::new(ns1_notice),
+                        });
+                    }
+                }
                 return Err(RegistryError::SequenceConflict {
                     expected: expected_seq,
                     got: entry.body.seq,
@@ -671,6 +699,21 @@ impl RegistryStore {
                     cap: self.config.free_max_devices,
                     active: pen.state.active_devices().len(),
                 });
+            }
+        }
+
+        // Only GMK-bearing ops authored by pk_owner or pk_recovery may carry out-of-line wraps.
+        if !wraps.is_empty() {
+            if !op_allows_wrap_uploads(&entry.body.op) {
+                return Err(RegistryError::Forbidden(format!(
+                    "wrap uploads are not allowed on {} entries",
+                    entry.body.op.op_name()
+                )));
+            }
+            if entry.body.author != prev_pk_owner && entry.body.author != prev_pk_recovery {
+                return Err(RegistryError::Forbidden(
+                    "wrap uploads require pk_owner or pk_recovery author".to_owned(),
+                ));
             }
         }
 
@@ -746,8 +789,18 @@ impl RegistryStore {
         // Validate out-of-line wraps against the post-entry staged state.
         let mut validated_wraps = validate_wrap_uploads(&staged, wraps)?;
 
-        // AddDevice carries its device_wrap inline; extract and store under WrapBlobKey automatically.
+        // AddDevice carries its device_wrap inline; reject any extra wrap targeting the same
+        // device_pubkey, then extract and store the signed inline wrap automatically.
         if let LogOp::AddDevice(ref add_op) = entry.body.op {
+            if validated_wraps
+                .iter()
+                .any(|(key, _)| key.device_pubkey == add_op.device_pubkey)
+            {
+                return Err(RegistryError::BadRequest(
+                    "AddDevice extra wraps must not target device_pubkey (already supplied inline)"
+                        .to_owned(),
+                ));
+            }
             let key = staged.wrap_blob_key_for(add_op.device_pubkey);
             let wrap_bytes = add_op.device_wrap.to_canonical_cbor()?;
             validated_wraps.push((key, wrap_bytes));
@@ -923,20 +976,9 @@ impl RegistryStore {
                 ],
             )?;
 
-            // Insert out-of-line wrap blobs keyed strictly by WrapBlobKey.
+            // Insert out-of-line wrap blobs keyed strictly by WrapBlobKey (never overwrite!).
             for (key, wrap_bytes) in &validated_wraps {
-                tx.execute(
-                    "INSERT OR REPLACE INTO wrap_blobs (
-                        group_id, owner_epoch, gmk_epoch, device_pubkey, cbor_bytes, superseded_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-                    params![
-                        key.group_id.as_bytes().as_slice(),
-                        key.owner_epoch as i64,
-                        key.gmk_epoch as i64,
-                        key.device_pubkey.as_bytes().as_slice(),
-                        wrap_bytes.as_slice(),
-                    ],
-                )?;
+                insert_wrap_blob_strict(&tx, key, wrap_bytes)?;
             }
 
             // Update pen head metadata (unfreezing on RotateOwner).
@@ -964,7 +1006,13 @@ impl RegistryStore {
         };
 
         // Commit staged state into memory and emit live watch event.
+        let auth_changed = !removed_peers.is_empty()
+            || is_rotate_owner
+            || staged.pk_owner() != prev_pk_owner;
         pen.state = staged;
+        if auth_changed {
+            pen.watch_auth_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+        }
         let watch_event = WatchEvent {
             group_id: group_id.to_hex(),
             seq: new_seq,
@@ -1023,49 +1071,69 @@ impl RegistryStore {
 
         let candidate_cbor = candidate.to_canonical_cbor()?;
         let mut pen = pen_arc.write().expect("pen rwlock poisoned");
+        if pen.state.is_frozen() {
+            return Err(RegistryError::PenFrozen {
+                equiv_seq: pen.state.equiv_seq(),
+            });
+        }
         let mut staged = pen.state.clone();
         let outcome = staged.observe_conflicting_entry_with_verifier(&candidate, &StrictV2Verifier)?;
 
         if matches!(outcome, EquivocationOutcome::Frozen { .. }) {
-            let revoked: Vec<[u8; 32]> = staged
-                .active_devices()
-                .keys()
-                .map(|pk| *pk.as_bytes())
-                .collect();
-
-            let relay_seq = {
-                let mut conn = self.db.lock().expect("sqlite lock poisoned");
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute(
-                    "UPDATE pens SET frozen = 1, equiv_entry_cbor = ?1 WHERE group_id = ?2",
-                    params![candidate_cbor.as_slice(), group_id.as_bytes().as_slice()],
-                )?;
-                let seq = bump_relay_acl_seq(&tx)?;
-                tx.commit()?;
-                seq
-            };
-
-            pen.state = staged;
-            let delta = RelayAclDelta {
-                seq: relay_seq,
-                group_id,
-                plan_tier: pen.plan_tier,
-                pinned_relay_url: pen.pinned_relay_url.clone(),
-                upserts: Vec::new(),
-                revocations: revoked,
-                revoke_on_non_pinned_relays: false,
-            };
-            let notice = Ns1RevokeNotice {
-                group_id: group_id.to_hex(),
-                host_pubkey: None,
-                grant_id: None,
-                all_hosts: true,
-            };
+            let (delta, notice) =
+                self.persist_equivocation_freeze(&mut pen, group_id, staged, &candidate_cbor)?;
             Ok((outcome, Some(delta), Some(notice)))
         } else {
             pen.state = staged;
             Ok((outcome, None, None))
         }
+    }
+
+    fn persist_equivocation_freeze(
+        &self,
+        pen: &mut PenRuntime,
+        group_id: GroupId,
+        staged: AuthorityState,
+        candidate_cbor: &[u8],
+    ) -> Result<(RelayAclDelta, Ns1RevokeNotice)> {
+        let revoked: Vec<[u8; 32]> = staged
+            .active_devices()
+            .keys()
+            .map(|pk| *pk.as_bytes())
+            .collect();
+
+        let relay_seq = {
+            let mut conn = self.db.lock().expect("sqlite lock poisoned");
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE pens SET frozen = 1, equiv_entry_cbor = ?1 WHERE group_id = ?2",
+                params![candidate_cbor, group_id.as_bytes().as_slice()],
+            )?;
+            let seq = bump_relay_acl_seq(&tx)?;
+            tx.commit()?;
+            seq
+        };
+
+        pen.state = staged;
+        pen.watch_auth_tx
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+
+        let delta = RelayAclDelta {
+            seq: relay_seq,
+            group_id,
+            plan_tier: pen.plan_tier,
+            pinned_relay_url: pen.pinned_relay_url.clone(),
+            upserts: Vec::new(),
+            revocations: revoked,
+            revoke_on_non_pinned_relays: false,
+        };
+        let notice = Ns1RevokeNotice {
+            group_id: group_id.to_hex(),
+            host_pubkey: None,
+            grant_id: None,
+            all_hosts: true,
+        };
+        Ok((delta, notice))
     }
 
     /// Returns active log entries (`superseded_at IS NULL`, `seq > since_seq`) alongside
@@ -1076,6 +1144,11 @@ impl RegistryStore {
         group_id: GroupId,
         since_seq: u64,
     ) -> Result<PenEntriesSnapshot> {
+        let since_seq_i64 = i64::try_from(since_seq).map_err(|_| {
+            RegistryError::BadRequest(
+                "since_seq exceeds maximum supported value (i64::MAX)".to_owned(),
+            )
+        })?;
         let pen_arc = self
             .pens
             .get(&group_id)
@@ -1092,7 +1165,7 @@ impl RegistryStore {
                  ORDER BY seq ASC",
             )?;
             let rows = stmt.query_map(
-                params![group_id.as_bytes().as_slice(), since_seq as i64],
+                params![group_id.as_bytes().as_slice(), since_seq_i64],
                 |r| {
                     let seq: i64 = r.get(0)?;
                     let owner_epoch: i64 = r.get(1)?;
@@ -1134,6 +1207,30 @@ impl RegistryStore {
         group_id: GroupId,
         since_seq: Option<u64>,
     ) -> Result<(Vec<WatchEvent>, broadcast::Receiver<WatchEvent>)> {
+        let (backlog, rx, _auth_rx) = self.subscribe_watch_with_auth(group_id, since_seq)?;
+        Ok((backlog, rx))
+    }
+
+    /// Subscribes to live watch events and auth/freeze invalidation notifications for `group_id`,
+    /// returning backlog entries with `seq > since_seq`, the broadcast receiver, and the auth-change
+    /// watch receiver.
+    pub fn subscribe_watch_with_auth(
+        &self,
+        group_id: GroupId,
+        since_seq: Option<u64>,
+    ) -> Result<(
+        Vec<WatchEvent>,
+        broadcast::Receiver<WatchEvent>,
+        watch::Receiver<u64>,
+    )> {
+        let since_i64 = match since_seq {
+            Some(s) => Some(i64::try_from(s).map_err(|_| {
+                RegistryError::BadRequest(
+                    "since_seq exceeds maximum supported value (i64::MAX)".to_owned(),
+                )
+            })?),
+            None => None,
+        };
         let pen_arc = self
             .pens
             .get(&group_id)
@@ -1142,8 +1239,9 @@ impl RegistryStore {
 
         let pen = pen_arc.read().expect("pen rwlock poisoned");
         let rx = pen.watch_tx.subscribe();
+        let auth_rx = pen.watch_auth_tx.subscribe();
         let mut backlog = Vec::new();
-        if let Some(since) = since_seq {
+        if let Some(since) = since_i64 {
             let conn = self.db.lock().expect("sqlite lock poisoned");
             let mut stmt = conn.prepare(
                 "SELECT seq, owner_epoch, entry_hash, cbor_bytes
@@ -1152,7 +1250,7 @@ impl RegistryStore {
                  ORDER BY seq ASC",
             )?;
             let rows = stmt.query_map(
-                params![group_id.as_bytes().as_slice(), since as i64],
+                params![group_id.as_bytes().as_slice(), since],
                 |r| {
                     let seq: i64 = r.get(0)?;
                     let owner_epoch: i64 = r.get(1)?;
@@ -1190,12 +1288,18 @@ impl RegistryStore {
                 });
             }
         }
-        Ok((backlog, rx))
+        Ok((backlog, rx, auth_rx))
     }
 
     /// Fetches a single out-of-line `1.15 KB` `WrappedGmk` canonical CBOR blob strictly by
     /// `WrapBlobKey = (group_id, owner_epoch, gmk_epoch, device_pubkey)`.
     pub fn get_wrap_blob(&self, key: WrapBlobKey) -> Result<Vec<u8>> {
+        let owner_epoch_i64 = i64::try_from(key.owner_epoch).map_err(|_| {
+            RegistryError::BadRequest("owner_epoch exceeds i64::MAX".to_owned())
+        })?;
+        let gmk_epoch_i64 = i64::try_from(key.gmk_epoch).map_err(|_| {
+            RegistryError::BadRequest("gmk_epoch exceeds i64::MAX".to_owned())
+        })?;
         let conn = self.db.lock().expect("sqlite lock poisoned");
         let bytes: Option<Vec<u8>> = conn
             .query_row(
@@ -1203,8 +1307,8 @@ impl RegistryStore {
                  WHERE group_id = ?1 AND owner_epoch = ?2 AND gmk_epoch = ?3 AND device_pubkey = ?4",
                 params![
                     key.group_id.as_bytes().as_slice(),
-                    key.owner_epoch as i64,
-                    key.gmk_epoch as i64,
+                    owner_epoch_i64,
+                    gmk_epoch_i64,
                     key.device_pubkey.as_bytes().as_slice(),
                 ],
                 |r| r.get(0),
@@ -1251,18 +1355,64 @@ impl RegistryStore {
             .map(|r| r.value().clone())
             .ok_or(RegistryError::PenNotFound)?;
 
-        {
-            let pen = pen_arc.read().expect("pen rwlock poisoned");
-            if !pen.state.is_host_active(&ack.body.host_pubkey) {
-                return Err(RegistryError::Forbidden(
-                    "RevocationAck signer is not an active host of this pen".to_owned(),
-                ));
-            }
+        // Hold per-pen read lock while verifying bounds & matching log_entries row
+        // (lock order: PenRuntime -> SQLite mutex).
+        let pen = pen_arc.read().expect("pen rwlock poisoned");
+        if !pen.state.is_host_active(&ack.body.host_pubkey) {
+            return Err(RegistryError::Forbidden(
+                "RevocationAck signer is not an active host of this pen".to_owned(),
+            ));
         }
+        let current_owner_epoch = pen.state.owner_epoch();
+        let head_seq = pen.state.head_seq();
+        if ack.body.owner_epoch == 0 || ack.body.owner_epoch > current_owner_epoch {
+            return Err(RegistryError::BadRequest(format!(
+                "RevocationAck owner_epoch {} out of bounds (1..={current_owner_epoch})",
+                ack.body.owner_epoch
+            )));
+        }
+        if ack.body.acked_seq == 0 || ack.body.acked_seq > head_seq {
+            return Err(RegistryError::BadRequest(format!(
+                "RevocationAck acked_seq {} out of bounds (1..={head_seq})",
+                ack.body.acked_seq
+            )));
+        }
+        let ack_owner_epoch_i64 = i64::try_from(ack.body.owner_epoch).map_err(|_| {
+            RegistryError::BadRequest("RevocationAck owner_epoch exceeds i64::MAX".to_owned())
+        })?;
+        let ack_seq_i64 = i64::try_from(ack.body.acked_seq).map_err(|_| {
+            RegistryError::BadRequest("RevocationAck acked_seq exceeds i64::MAX".to_owned())
+        })?;
 
         let ack_cbor = ack.to_canonical_cbor()?;
         let mut conn = self.db.lock().expect("sqlite lock poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Verify the acked (owner_epoch, seq, entry_hash) matches a real retained active entry.
+        let stored_hash: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT entry_hash FROM log_entries
+                 WHERE group_id = ?1 AND owner_epoch = ?2 AND seq = ?3 AND is_rolled_back = 0",
+                params![
+                    group_id.as_bytes().as_slice(),
+                    ack_owner_epoch_i64,
+                    ack_seq_i64,
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(stored_hash_bytes) = stored_hash else {
+            return Err(RegistryError::BadRequest(format!(
+                "RevocationAck references unknown or pruned log entry (owner_epoch={}, seq={})",
+                ack.body.owner_epoch, ack.body.acked_seq
+            )));
+        };
+        if stored_hash_bytes.as_slice() != ack.body.acked_entry_hash.as_bytes() {
+            return Err(RegistryError::BadRequest(format!(
+                "RevocationAck acked_entry_hash does not match stored entry at (owner_epoch={}, seq={})",
+                ack.body.owner_epoch, ack.body.acked_seq
+            )));
+        }
 
         // Reject stale ack regression within the same owner_epoch while allowing
         // higher owner_epoch (after RotateOwner rollback) or higher/equal acked_seq.
@@ -1554,14 +1704,17 @@ impl RegistryStore {
         if grant.host_pubkey != host_pubkey {
             return deny("grant host_pubkey mismatch");
         }
+        if signer_pubkey != grant.issuer_pubkey {
+            return deny("signer_pubkey does not match CertGrant issuer_pubkey");
+        }
 
-        let owner_active = signer_pubkey == state.pk_owner()
+        let issuer_is_active_owner = grant.issuer_pubkey == state.pk_owner()
             && state.owner_key_alg() >= state.min_sig_alg();
 
         match (req.scope.as_str(), &grant.scope) {
             ("root", CertGrantScope::RootPen) => {
-                if !owner_active {
-                    return deny("root scope requires active pk_owner as signer_pubkey");
+                if !issuer_is_active_owner {
+                    return deny("root scope CertGrant issuer_pubkey is not active compliant pk_owner");
                 }
                 Ok(VerifyAcmeGrantResponse {
                     allowed: true,
@@ -1586,9 +1739,11 @@ impl RegistryStore {
                 if !active_commit.ct_eq(dns_scope_commit) {
                     return deny("subpen grant commitment mismatch");
                 }
-                if !owner_active && !state.is_subpen_admin_active(&signer_pubkey, subpen_id) {
+                if !issuer_is_active_owner
+                    && !state.is_subpen_admin_active(&grant.issuer_pubkey, subpen_id)
+                {
                     return deny(
-                        "subpen scope requires active pk_owner or delegated SubPenAdmin as signer_pubkey",
+                        "subpen scope CertGrant issuer_pubkey is no longer active pk_owner or delegated SubPenAdmin",
                     );
                 }
                 Ok(VerifyAcmeGrantResponse {
@@ -1693,14 +1848,22 @@ impl RegistryStore {
                     (proof.target_tier, Some(proof.subscription_id.clone()))
                 }
                 BillingProofKind::Cancel => {
-                    if let Some(ref active_sub) = pen.active_sub_id
-                        && active_sub != &proof.subscription_id
-                    {
+                    if pen.active_sub_id.as_deref() != Some(proof.subscription_id.as_str()) {
                         return Err(RegistryError::Conflict(format!(
-                            "cancel subscription_id {} does not match active subscription {}",
-                            proof.subscription_id, active_sub
+                            "cancel subscription_id {} does not match active subscription {:?}",
+                            proof.subscription_id, pen.active_sub_id
                         )));
                     }
+                    tx.execute(
+                        "INSERT OR IGNORE INTO billing_replaced_subs (
+                            group_id, subscription_id, replaced_at
+                         ) VALUES (?1, ?2, ?3)",
+                        params![
+                            proof.group_id.as_bytes().as_slice(),
+                            &proof.subscription_id,
+                            now_unix,
+                        ],
+                    )?;
                     (PlanTier::Free, None)
                 }
             };
@@ -1803,12 +1966,58 @@ impl RegistryStore {
                    AND (?1 - superseded_at) > ?2",
                 params![now_unix, ROLLBACK_RETENTION_SECS],
             )?;
-            let checkpoint_blobs_deleted = tx.execute(
-                "DELETE FROM checkpoint_blobs
-                 WHERE superseded_at IS NOT NULL
-                   AND (?1 - superseded_at) > ?2",
-                params![now_unix, ROLLBACK_RETENTION_SECS],
-            )?;
+
+            // Collect candidate expired checkpoint_blobs (superseded_at IS NOT NULL AND age > 30d)
+            // and NEVER delete any checkpoint_blob still referenced by a retained EmitCheckpoint
+            // entry in log_entries (or any active checkpoint with superseded_at IS NULL).
+            let candidate_cps: Vec<(Vec<u8>, Vec<u8>)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT group_id, blob_hash
+                     FROM checkpoint_blobs
+                     WHERE superseded_at IS NOT NULL
+                       AND (?1 - superseded_at) > ?2",
+                )?;
+                let rows = stmt.query_map(params![now_unix, ROLLBACK_RETENTION_SECS], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            let mut checkpoint_blobs_deleted = 0usize;
+            if !candidate_cps.is_empty() {
+                let mut group_ids: BTreeSet<Vec<u8>> = BTreeSet::new();
+                for (gid, _) in &candidate_cps {
+                    group_ids.insert(gid.clone());
+                }
+                let mut protected: BTreeSet<(Vec<u8>, Vec<u8>)> = BTreeSet::new();
+                {
+                    let mut stmt =
+                        tx.prepare("SELECT cbor_bytes FROM log_entries WHERE group_id = ?1")?;
+                    for gid in &group_ids {
+                        let rows =
+                            stmt.query_map(params![gid.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+                        for row in rows {
+                            let cbor = row?;
+                            if let Ok(entry) = SignedLogEntry::from_canonical_cbor(&cbor)
+                                && let LogOp::EmitCheckpoint(cp) = entry.body.op
+                            {
+                                protected.insert((
+                                    gid.clone(),
+                                    cp.checkpoint_blob_hash.as_bytes().to_vec(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                for (gid, blob_hash) in candidate_cps {
+                    if !protected.contains(&(gid.clone(), blob_hash.clone())) {
+                        checkpoint_blobs_deleted += tx.execute(
+                            "DELETE FROM checkpoint_blobs
+                             WHERE group_id = ?1 AND blob_hash = ?2 AND superseded_at IS NOT NULL",
+                            params![gid.as_slice(), blob_hash.as_slice()],
+                        )?;
+                    }
+                }
+            }
             let pending_invites_deleted = tx.execute(
                 "DELETE FROM pending_invites WHERE expires_at < ?1",
                 params![now_unix],
@@ -1892,12 +2101,25 @@ impl RegistryStore {
         let is_active_device =
             !state.revoked_pubkeys().contains(caller) && state.active_devices().contains_key(caller);
         let is_active_host = state.is_host_active(caller);
+        let is_frozen = state.is_frozen();
         Ok(CallerAuthInfo {
             is_owner,
             is_recovery,
             is_active_device,
             is_active_host,
+            is_frozen,
         })
+    }
+
+    /// Returns count of stored `billing_applied_events` rows for a pen (useful in tests/metrics).
+    pub fn count_billing_applied_events(&self, group_id: GroupId) -> Result<usize> {
+        let conn = self.db.lock().expect("sqlite lock poisoned");
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM billing_applied_events WHERE group_id = ?1",
+            params![group_id.as_bytes().as_slice()],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
     }
 
     /// Returns count of stored `log_entries` rows (including superseded) for a pen (useful in tests/metrics).
@@ -1984,55 +2206,173 @@ impl RegistryStore {
             let equiv_cbor = row.equiv_cbor;
             let created_at = row.created_at;
 
-            // Replay log entries chronologically across epochs (`owner_epoch ASC, seq ASC`)
-            // so `RotateOwner` rollbacks preserve exact `max_seen_gmk_epoch` and state history.
-            let entries_raw: Vec<(i64, Vec<u8>, Option<i64>)> = {
+            // Load all retained log entries ordered chronologically across epochs
+            // (`owner_epoch ASC, seq ASC`).
+            struct LoadedLogRow {
+                seq: u64,
+                owner_epoch: u64,
+                is_spine: bool,
+                is_rolled_back: bool,
+                entry: SignedLogEntry,
+            }
+
+            let raw_rows: Vec<(i64, i64, Vec<u8>, i64, i64)> = {
                 let conn = self.db.lock().expect("sqlite lock poisoned");
                 let mut stmt = conn.prepare(
-                    "SELECT seq, cbor_bytes, superseded_at
+                    "SELECT seq, owner_epoch, cbor_bytes, is_spine, is_rolled_back
                      FROM log_entries
                      WHERE group_id = ?1
                      ORDER BY owner_epoch ASC, seq ASC",
                 )?;
                 let rows = stmt.query_map(params![group_id.as_bytes().as_slice()], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })?;
                 rows.collect::<std::result::Result<Vec<_>, _>>()?
             };
 
-            if entries_raw.is_empty() {
+            if raw_rows.is_empty() {
                 continue;
             }
 
-            let mut iter = entries_raw.into_iter();
-            let (_first_seq, genesis_cbor, _sup) = iter.next().expect("checked non-empty");
-            let genesis = SignedLogEntry::from_canonical_cbor(&genesis_cbor)?;
-            let mut state = AuthorityState::from_genesis_with_verifier(genesis, &StrictV2Verifier)?;
-
-            for (_seq, cbor, _sup_at) in iter {
+            let mut loaded_rows = Vec::with_capacity(raw_rows.len());
+            for (seq, owner_epoch, cbor, is_spine, is_rolled_back) in raw_rows {
                 let entry = SignedLogEntry::from_canonical_cbor(&cbor)?;
-                let cp_blob = if let LogOp::EmitCheckpoint(ref op) = entry.body.op {
-                    let conn = self.db.lock().expect("sqlite lock poisoned");
-                    let raw: Option<Vec<u8>> = conn
-                        .query_row(
-                            "SELECT cbor_bytes FROM checkpoint_blobs
-                             WHERE group_id = ?1 AND blob_hash = ?2",
-                            params![
-                                group_id.as_bytes().as_slice(),
-                                op.checkpoint_blob_hash.as_bytes().as_slice(),
-                            ],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    match raw {
-                        Some(b) => Some(CheckpointBlob::from_canonical_cbor(&b)?),
-                        None => None,
-                    }
-                } else {
-                    None
-                };
-                state.apply_entry_with_verifier(entry, cp_blob, &StrictV2Verifier)?;
+                loaded_rows.push(LoadedLogRow {
+                    seq: seq as u64,
+                    owner_epoch: owner_epoch as u64,
+                    is_spine: is_spine != 0,
+                    is_rolled_back: is_rolled_back != 0,
+                    entry,
+                });
             }
+
+            let mut active_rows: Vec<&LoadedLogRow> =
+                loaded_rows.iter().filter(|r| !r.is_rolled_back).collect();
+            active_rows.sort_by_key(|r| r.seq);
+
+            let latest_active_cp_idx = active_rows
+                .iter()
+                .rposition(|r| matches!(r.entry.body.op, LogOp::EmitCheckpoint(_)));
+            let has_pre_cp_gap = latest_active_cp_idx.is_some_and(|cp_idx| {
+                let cp_seq = active_rows[cp_idx].seq;
+                (cp_idx as u64 + 1) != cp_seq
+                    || active_rows[..=cp_idx]
+                        .iter()
+                        .enumerate()
+                        .any(|(i, r)| r.seq != (i as u64) + 1)
+            });
+
+            let load_cp_blob = |op_hash: EntryHash| -> Result<Option<CheckpointBlob>> {
+                let conn = self.db.lock().expect("sqlite lock poisoned");
+                let raw: Option<Vec<u8>> = conn
+                    .query_row(
+                        "SELECT cbor_bytes FROM checkpoint_blobs
+                         WHERE group_id = ?1 AND blob_hash = ?2",
+                        params![
+                            group_id.as_bytes().as_slice(),
+                            op_hash.as_bytes().as_slice(),
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match raw {
+                    Some(b) => Ok(Some(CheckpointBlob::from_canonical_cbor(&b)?)),
+                    None => Ok(None),
+                }
+            };
+
+            let mut state = if has_pre_cp_gap {
+                let cp_idx = latest_active_cp_idx.expect("checked has_pre_cp_gap");
+                let genesis_row = active_rows
+                    .first()
+                    .filter(|r| r.seq == 1)
+                    .ok_or_else(|| {
+                        RegistryError::BadRequest(
+                            "missing Genesis entry at seq 1 during cold-start reload".to_owned(),
+                        )
+                    })?;
+                let cp_row = active_rows[cp_idx];
+                let LogOp::EmitCheckpoint(ref cp_op) = cp_row.entry.body.op else {
+                    unreachable!("latest_active_cp_idx points to EmitCheckpoint");
+                };
+                let latest_cp_blob =
+                    load_cp_blob(cp_op.checkpoint_blob_hash)?.ok_or_else(|| {
+                        RegistryError::NotFound(format!(
+                            "missing CheckpointBlob {} for retained EmitCheckpoint seq {}",
+                            cp_op.checkpoint_blob_hash.to_hex(),
+                            cp_row.seq
+                        ))
+                    })?;
+
+                let spine_entries: Vec<SignedLogEntry> = active_rows[1..cp_idx]
+                    .iter()
+                    .filter(|r| r.is_spine)
+                    .map(|r| r.entry.clone())
+                    .collect();
+
+                // Collect all post-checkpoint tail rows in chronological `(owner_epoch, seq)`
+                // order, skipping any rolled-back epoch that was partially GC'd.
+                let mut by_epoch: BTreeMap<u64, Vec<&LoadedLogRow>> = BTreeMap::new();
+                for r in &loaded_rows {
+                    if r.owner_epoch > cp_row.owner_epoch
+                        || (r.owner_epoch == cp_row.owner_epoch && r.seq > cp_row.seq)
+                    {
+                        by_epoch.entry(r.owner_epoch).or_default().push(r);
+                    }
+                }
+                let mut tail_entries: Vec<(SignedLogEntry, Option<CheckpointBlob>)> = Vec::new();
+                for (epoch, epoch_rows) in by_epoch {
+                    let has_rolled_back = epoch_rows.iter().any(|r| r.is_rolled_back);
+                    let contiguous = if epoch == cp_row.owner_epoch {
+                        epoch_rows
+                            .iter()
+                            .enumerate()
+                            .all(|(i, r)| r.seq == cp_row.seq + 1 + (i as u64))
+                    } else if let Some(first) = epoch_rows.first() {
+                        matches!(first.entry.body.op, LogOp::RotateOwner(_))
+                            && epoch_rows
+                                .iter()
+                                .enumerate()
+                                .all(|(i, r)| r.seq == first.seq + (i as u64))
+                    } else {
+                        true
+                    };
+                    for r in epoch_rows {
+                        if has_rolled_back && !contiguous && r.is_rolled_back {
+                            continue;
+                        }
+                        let blob = if let LogOp::EmitCheckpoint(ref op) = r.entry.body.op {
+                            load_cp_blob(op.checkpoint_blob_hash)?
+                        } else {
+                            None
+                        };
+                        tail_entries.push((r.entry.clone(), blob));
+                    }
+                }
+
+                AuthorityState::from_spine_and_checkpoint_strict(
+                    &genesis_row.entry,
+                    &spine_entries,
+                    &cp_row.entry,
+                    &latest_cp_blob,
+                    &tail_entries,
+                )?
+            } else {
+                let mut iter = loaded_rows.into_iter();
+                let first = iter.next().expect("checked non-empty");
+                let mut state =
+                    AuthorityState::from_genesis_with_verifier(first.entry, &StrictV2Verifier)?;
+
+                for row in iter {
+                    let cp_blob = if let LogOp::EmitCheckpoint(ref op) = row.entry.body.op {
+                        load_cp_blob(op.checkpoint_blob_hash)?
+                    } else {
+                        None
+                    };
+                    state.apply_entry_with_verifier(row.entry, cp_blob, &StrictV2Verifier)?;
+                }
+                state
+            };
 
             if frozen_flag != 0
                 && let Some(raw_equiv) = equiv_cbor
@@ -2043,6 +2383,7 @@ impl RegistryStore {
 
             advance_state_clock(&mut state, created_at, now_unix);
             let (watch_tx, _) = broadcast::channel(WATCH_BROADCAST_CAPACITY);
+            let (watch_auth_tx, _) = watch::channel(0u64);
             self.pens.insert(
                 group_id,
                 Arc::new(RwLock::new(PenRuntime {
@@ -2053,6 +2394,7 @@ impl RegistryStore {
                     active_sub_id,
                     created_at,
                     watch_tx,
+                    watch_auth_tx,
                 })),
             );
         }
@@ -2068,12 +2410,24 @@ pub struct CallerAuthInfo {
     pub is_recovery: bool,
     pub is_active_device: bool,
     pub is_active_host: bool,
+    pub is_frozen: bool,
 }
 
 impl CallerAuthInfo {
     /// Returns `true` if caller can read pen entries, checkpoints, and watch stream.
+    /// When a pen is frozen pending `RotateOwner`, only `pk_recovery` retains read/watch access.
     #[inline]
     pub const fn can_read_pen(self) -> bool {
+        if self.is_frozen {
+            self.is_recovery
+        } else {
+            self.is_owner || self.is_recovery || self.is_active_device
+        }
+    }
+
+    /// Returns `true` if caller is allowed to report equivocation evidence on `/equivocation`.
+    #[inline]
+    pub const fn can_report_equivocation(self) -> bool {
         self.is_owner || self.is_recovery || self.is_active_device
     }
 
@@ -2199,6 +2553,92 @@ fn advance_state_clock(state: &mut AuthorityState, created_at: i64, now_unix: i6
     if target_day > state.clock_day() {
         state.advance_day(target_day - state.clock_day());
     }
+}
+
+fn op_allows_wrap_uploads(op: &LogOp) -> bool {
+    matches!(
+        op,
+        LogOp::RevokeDevice(_)
+            | LogOp::Relink(_)
+            | LogOp::RotateOwner(_)
+            | LogOp::RotateRecoveryKey(_)
+            | LogOp::AddDevice(_)
+    )
+}
+
+fn insert_wrap_blob_strict(
+    tx: &rusqlite::Transaction<'_>,
+    key: &WrapBlobKey,
+    wrap_bytes: &[u8],
+) -> Result<()> {
+    let owner_epoch_i64 = i64::try_from(key.owner_epoch)
+        .map_err(|_| RegistryError::BadRequest("wrap owner_epoch exceeds i64::MAX".to_owned()))?;
+    let gmk_epoch_i64 = i64::try_from(key.gmk_epoch)
+        .map_err(|_| RegistryError::BadRequest("wrap gmk_epoch exceeds i64::MAX".to_owned()))?;
+    match tx.execute(
+        "INSERT INTO wrap_blobs (
+            group_id, owner_epoch, gmk_epoch, device_pubkey, cbor_bytes, superseded_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+        params![
+            key.group_id.as_bytes().as_slice(),
+            owner_epoch_i64,
+            gmk_epoch_i64,
+            key.device_pubkey.as_bytes().as_slice(),
+            wrap_bytes,
+        ],
+    ) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if err.code == ErrorCode::ConstraintViolation =>
+        {
+            Err(RegistryError::Conflict(
+                "wrap blob already exists for (group_id, owner_epoch, gmk_epoch, device_pubkey)"
+                    .to_owned(),
+            ))
+        }
+        Err(err) => Err(RegistryError::Database(err)),
+    }
+}
+
+struct ValidatedGenesis {
+    state: AuthorityState,
+    initial_dev_pk: Ed25519PublicKey,
+    initial_dev_wrap_cbor: Vec<u8>,
+    validated_wraps: Vec<(WrapBlobKey, Vec<u8>)>,
+}
+
+fn validate_genesis_and_wraps(
+    genesis_entry: &SignedLogEntry,
+    extra_wraps: &[WrapUpload],
+) -> Result<ValidatedGenesis> {
+    let (initial_dev_pk, initial_dev_wrap_cbor) = match &genesis_entry.body.op {
+        LogOp::Genesis(g) => (
+            g.initial_device_pubkey,
+            g.initial_device_wrap.to_canonical_cbor()?,
+        ),
+        _ => {
+            return Err(RegistryError::BadRequest(
+                "create_pen requires a Genesis log entry".to_owned(),
+            ));
+        }
+    };
+
+    let state = AuthorityState::from_genesis(genesis_entry.clone())?;
+    let validated_wraps = validate_wrap_uploads(&state, extra_wraps)?;
+    if validated_wraps
+        .iter()
+        .any(|(key, _)| key.device_pubkey == initial_dev_pk)
+    {
+        return Err(RegistryError::BadRequest(
+            "create_pen extra_wraps must not target Genesis initial_device_pubkey".to_owned(),
+        ));
+    }
+    Ok(ValidatedGenesis {
+        state,
+        initial_dev_pk,
+        initial_dev_wrap_cbor,
+        validated_wraps,
+    })
 }
 
 fn validate_wrap_uploads(

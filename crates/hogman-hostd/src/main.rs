@@ -9,14 +9,13 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use hogman_acme::AcmeStorage;
-use hogman_dag::{AuthorityState, CanonicalCbor, CheckpointBlob, SignedLogEntry};
 use hogman_hostd::HostdServer;
+use hogman_hostd::acl::load_authority_state_from_file;
 use hogman_hostd::config::HostdConfig;
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::{
     DEFAULT_BRIDGE_MAX_CONNS, SIDECAR_UID, UnixPeerCredPolicy, UnixSocketAccessMode,
 };
-use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -68,14 +67,6 @@ enum Command {
     },
 }
 
-/// Persisted Layer-0 log snapshot format loaded from `config.authority_log_path`.
-#[derive(Debug, Serialize, Deserialize)]
-struct PersistedAuthorityLog {
-    entries_cbor_hex: Vec<String>,
-    #[serde(default)]
-    checkpoints_cbor_hex: std::collections::BTreeMap<u64, String>,
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
@@ -120,7 +111,8 @@ async fn run_hostd(config_path: &Path, force_sealed_sidecar: bool) -> anyhow::Re
     let Some(log_path) = cfg.authority_log_path.clone() else {
         bail!("config must set authority_log_path pointing to persisted Layer-0 authority log");
     };
-    let authority_state = load_authority_state(&log_path)?;
+    let authority_state = load_authority_state_from_file(&log_path)
+        .with_context(|| format!("failed to load authority log {}", log_path.display()))?;
 
     let cert_resolver = ShareCertResolver::new();
     if let Some(acme_dir) = &cfg.acme_storage_dir {
@@ -152,35 +144,6 @@ async fn run_hostd(config_path: &Path, force_sealed_sidecar: bool) -> anyhow::Re
 
     server.run(cancel).await?;
     Ok(())
-}
-
-fn load_authority_state(path: &Path) -> anyhow::Result<AuthorityState> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read authority log {}", path.display()))?;
-    let persisted: PersistedAuthorityLog = serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse authority log {}", path.display()))?;
-
-    let mut iter = persisted.entries_cbor_hex.iter();
-    let Some(genesis_hex) = iter.next() else {
-        bail!("authority log {} is empty (missing Genesis entry)", path.display());
-    };
-    let genesis_bytes = hex::decode(genesis_hex).context("invalid genesis hex")?;
-    let genesis = SignedLogEntry::from_canonical_cbor(&genesis_bytes)?;
-    let mut state = AuthorityState::from_genesis(genesis)?;
-
-    for entry_hex in iter {
-        let entry_bytes = hex::decode(entry_hex).context("invalid log entry hex")?;
-        let entry = SignedLogEntry::from_canonical_cbor(&entry_bytes)?;
-        let blob = match persisted.checkpoints_cbor_hex.get(&entry.body.seq) {
-            Some(bhex) => {
-                let bbytes = hex::decode(bhex).context("invalid checkpoint blob hex")?;
-                Some(CheckpointBlob::from_canonical_cbor(&bbytes)?)
-            }
-            None => None,
-        };
-        state.apply_entry(entry, blob)?;
-    }
-    Ok(state)
 }
 
 async fn run_bridge_cmd(

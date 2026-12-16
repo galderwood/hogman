@@ -7,6 +7,8 @@
 //!   extraction directly from the leaf `CertificateDer`.
 //! - Validity window (`not_before`, `not_after`) and CA basic-constraints check.
 
+use std::collections::HashSet;
+
 use instant_acme::CertificateIdentifier;
 use rustls_pki_types::{CertificateDer, Der};
 
@@ -114,14 +116,24 @@ pub fn parse_leaf_cert(cert_der: &CertificateDer<'_>) -> Result<LeafCertInfo> {
     let mut has_non_dns_san = false;
     let mut is_ca = false;
 
+    let mut seen_extensions_block = false;
+    let mut seen_oids = HashSet::new();
+
     while !tbs.is_eof() {
         let (tag, value) = tbs.read_tlv()?;
         if tag == TAG_CTX_3_CONSTRUCTED {
+            if seen_extensions_block {
+                return Err(AcmeError::Protocol(
+                    "duplicate X.509 extensions block in certificate".into(),
+                ));
+            }
+            seen_extensions_block = true;
             let mut ext_wrap = DerReader::new(value);
             let exts_seq = ext_wrap.read_tag(TAG_SEQUENCE)?;
             ext_wrap.expect_eof()?;
             parse_extensions(
                 exts_seq,
+                &mut seen_oids,
                 &mut authority_key_identifier,
                 &mut dns_sans,
                 &mut has_non_dns_san,
@@ -170,6 +182,7 @@ pub fn parse_csr_sans(csr_der: &[u8]) -> Result<CsrSanInfo> {
     if !cri.is_eof() {
         let attrs_bytes = cri.read_tag(TAG_CTX_0_CONSTRUCTED)?;
         let mut attrs = DerReader::new(attrs_bytes);
+        let mut seen_oids = HashSet::new();
         while !attrs.is_eof() {
             let attr_seq = attrs.read_tag(TAG_SEQUENCE)?;
             let mut attr = DerReader::new(attr_seq);
@@ -183,6 +196,7 @@ pub fn parse_csr_sans(csr_der: &[u8]) -> Result<CsrSanInfo> {
                     let mut ignored_ca = false;
                     parse_extensions(
                         exts_seq,
+                        &mut seen_oids,
                         &mut ignored_aki,
                         &mut dns_sans,
                         &mut has_non_dns_san,
@@ -261,8 +275,9 @@ pub fn parse_pem_private_key(key_pem: &str) -> Result<rustls_pki_types::PrivateK
         .ok_or_else(|| AcmeError::Protocol("private key PEM contained no key".into()))
 }
 
-fn parse_extensions(
-    exts_seq: &[u8],
+fn parse_extensions<'a>(
+    exts_seq: &'a [u8],
+    seen_oids: &mut HashSet<&'a [u8]>,
     aki_out: &mut Option<Vec<u8>>,
     dns_sans: &mut Vec<String>,
     has_non_dns_san: &mut bool,
@@ -281,12 +296,27 @@ fn parse_extensions(
         ext.expect_eof()?;
 
         if oid == OID_SUBJECT_ALT_NAME {
+            if !seen_oids.insert(oid) {
+                return Err(AcmeError::Protocol(
+                    "duplicate SubjectAltName extension in X.509 structure".into(),
+                ));
+            }
             parse_san_extension(extn_value, dns_sans, has_non_dns_san)?;
         } else if oid == OID_AUTHORITY_KEY_IDENTIFIER {
+            if !seen_oids.insert(oid) {
+                return Err(AcmeError::Protocol(
+                    "duplicate AuthorityKeyIdentifier extension in X.509 structure".into(),
+                ));
+            }
             if let Some(kid) = parse_aki_extension(extn_value)? {
                 *aki_out = Some(kid);
             }
         } else if oid == OID_BASIC_CONSTRAINTS {
+            if !seen_oids.insert(oid) {
+                return Err(AcmeError::Protocol(
+                    "duplicate BasicConstraints extension in X.509 structure".into(),
+                ));
+            }
             *is_ca = parse_basic_constraints_is_ca(extn_value)?;
         }
     }
@@ -357,6 +387,11 @@ fn parse_validity(validity_bytes: &[u8]) -> Result<(i64, i64)> {
 fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Result<i64> {
     let s = std::str::from_utf8(bytes)
         .map_err(|_| AcmeError::Protocol("invalid UTF-8 in X.509 time".into()))?;
+    if !s.is_ascii() {
+        return Err(AcmeError::Protocol(format!(
+            "non-ASCII characters in X.509 time {s:?}"
+        )));
+    }
     match tag {
         TAG_UTC_TIME => {
             // YYMMDDHHMMSSZ (13 bytes per DER)
@@ -633,5 +668,138 @@ mod tests {
         assert_eq!(ymdhms_to_unix(2025, 1, 2, 4, 0, 0).unwrap(), 1_735_790_400);
         assert_eq!(ymdhms_to_unix(2024, 2, 29, 12, 0, 0).unwrap(), 1_709_208_000);
         assert!(ymdhms_to_unix(2025, 2, 29, 0, 0, 0).is_err());
+    }
+
+    #[test]
+    fn parse_asn1_time_rejects_multibyte_utf8_without_panic() {
+        // "€€€€Z" is 13 UTF-8 bytes ending with 'Z', matching UTCTime length
+        // while byte offsets 2/4/6/8/10/12 split multi-byte UTF-8 codepoints.
+        assert_eq!("€€€€Z".len(), 13);
+        assert!(matches!(
+            parse_asn1_time(TAG_UTC_TIME, "€€€€Z".as_bytes()),
+            Err(AcmeError::Protocol(_))
+        ));
+
+        // "20€€€€Z" is 15 UTF-8 bytes ending with 'Z', matching GeneralizedTime length.
+        assert_eq!("20€€€€Z".len(), 15);
+        assert!(matches!(
+            parse_asn1_time(TAG_GENERALIZED_TIME, "20€€€€Z".as_bytes()),
+            Err(AcmeError::Protocol(_))
+        ));
+    }
+
+    fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(value.len() + 6);
+        out.push(tag);
+        if value.len() < 0x80 {
+            out.push(value.len() as u8);
+        } else if value.len() <= 0xFF {
+            out.push(0x81);
+            out.push(value.len() as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(value);
+        out
+    }
+
+    fn der_extension(oid: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&der_tlv(TAG_OID, oid));
+        body.extend_from_slice(&der_tlv(TAG_OCTET_STRING, value));
+        der_tlv(TAG_SEQUENCE, &body)
+    }
+
+    fn build_synthetic_leaf_cert(extensions: &[Vec<u8>]) -> CertificateDer<'static> {
+        let mut tbs = Vec::new();
+        // [0] EXPLICIT version = v3 (INTEGER 2)
+        tbs.extend_from_slice(&der_tlv(TAG_CTX_0_CONSTRUCTED, &der_tlv(TAG_INTEGER, &[0x02])));
+        // serialNumber = 0x01
+        tbs.extend_from_slice(&der_tlv(TAG_INTEGER, &[0x01]));
+        // signature AlgorithmIdentifier (empty SEQUENCE)
+        tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &[]));
+        // issuer Name (empty SEQUENCE)
+        tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &[]));
+        // validity SEQUENCE { UTCTime, UTCTime }
+        let mut validity = Vec::new();
+        validity.extend_from_slice(&der_tlv(TAG_UTC_TIME, b"250101000000Z"));
+        validity.extend_from_slice(&der_tlv(TAG_UTC_TIME, b"260101000000Z"));
+        tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &validity));
+        // subject Name (empty SEQUENCE)
+        tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &[]));
+        // subjectPublicKeyInfo (empty SEQUENCE)
+        tbs.extend_from_slice(&der_tlv(TAG_SEQUENCE, &[]));
+        // [3] EXPLICIT Extensions SEQUENCE
+        let mut exts_body = Vec::new();
+        for ext in extensions {
+            exts_body.extend_from_slice(ext);
+        }
+        let exts_seq = der_tlv(TAG_SEQUENCE, &exts_body);
+        tbs.extend_from_slice(&der_tlv(TAG_CTX_3_CONSTRUCTED, &exts_seq));
+
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&der_tlv(TAG_SEQUENCE, &tbs));
+        cert_body.extend_from_slice(&der_tlv(TAG_SEQUENCE, &[])); // signatureAlgorithm
+        cert_body.extend_from_slice(&der_tlv(0x03, &[0x00])); // signatureValue BIT STRING
+        CertificateDer::from(der_tlv(TAG_SEQUENCE, &cert_body))
+    }
+
+    #[test]
+    fn duplicate_critical_x509_extensions_fail_closed() {
+        let expected = ShareFqdn::parse("app--pen.hogmanpens.example", APEX).unwrap();
+        let san_val = der_tlv(
+            TAG_SEQUENCE,
+            &der_tlv(TAG_CTX_2_PRIMITIVE, expected.as_str().as_bytes()),
+        );
+        let aki_val = der_tlv(TAG_SEQUENCE, &der_tlv(TAG_CTX_0_PRIMITIVE, &[0xAA, 0xBB]));
+        let bc_ca_true = der_tlv(TAG_SEQUENCE, &der_tlv(TAG_BOOLEAN, &[0xFF]));
+        let bc_ca_false = der_tlv(TAG_SEQUENCE, &[]);
+
+        // Control: single BasicConstraints(cA=false) + single SAN + single AKI parses cleanly.
+        let valid_cert = build_synthetic_leaf_cert(&[
+            der_extension(OID_BASIC_CONSTRAINTS, &bc_ca_false),
+            der_extension(OID_SUBJECT_ALT_NAME, &san_val),
+            der_extension(OID_AUTHORITY_KEY_IDENTIFIER, &aki_val),
+        ]);
+        let info = verify_leaf_cert_single_san(&valid_cert, &expected).unwrap();
+        assert!(!info.is_ca);
+
+        // Duplicate BasicConstraints (cA=true then cA=false) MUST fail closed instead of
+        // letting the second extension overwrite `is_ca` back to false.
+        let dup_bc_cert = build_synthetic_leaf_cert(&[
+            der_extension(OID_BASIC_CONSTRAINTS, &bc_ca_true),
+            der_extension(OID_BASIC_CONSTRAINTS, &bc_ca_false),
+            der_extension(OID_SUBJECT_ALT_NAME, &san_val),
+        ]);
+        assert!(matches!(
+            parse_leaf_cert(&dup_bc_cert),
+            Err(AcmeError::Protocol(_))
+        ));
+        assert!(matches!(
+            verify_leaf_cert_single_san(&dup_bc_cert, &expected),
+            Err(AcmeError::Protocol(_))
+        ));
+
+        // Duplicate SubjectAltName MUST fail closed.
+        let dup_san_cert = build_synthetic_leaf_cert(&[
+            der_extension(OID_SUBJECT_ALT_NAME, &san_val),
+            der_extension(OID_SUBJECT_ALT_NAME, &san_val),
+        ]);
+        assert!(matches!(
+            parse_leaf_cert(&dup_san_cert),
+            Err(AcmeError::Protocol(_))
+        ));
+
+        // Duplicate AuthorityKeyIdentifier MUST fail closed.
+        let dup_aki_cert = build_synthetic_leaf_cert(&[
+            der_extension(OID_AUTHORITY_KEY_IDENTIFIER, &aki_val),
+            der_extension(OID_AUTHORITY_KEY_IDENTIFIER, &aki_val),
+            der_extension(OID_SUBJECT_ALT_NAME, &san_val),
+        ]);
+        assert!(matches!(
+            parse_leaf_cert(&dup_aki_cert),
+            Err(AcmeError::Protocol(_))
+        ));
     }
 }

@@ -1916,3 +1916,998 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
     ws_cancel.cancel();
     up_cancel.cancel();
 }
+
+// ============================================================================
+// Red Team B Regression Tests (B-H1, B-H3, B-H4, B-H5, B-H6)
+// ============================================================================
+
+#[tokio::test]
+async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_stripping() {
+    let pen = TestPen::new();
+    let ca = TestCa::new();
+    let rfc_ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+
+    // 1. Echo upstream to inspect exact headers forwarded by hostd.
+    let (echo_addr, seen_headers, echo_cancel) = spawn_echo_http_upstream(vec![], None).await;
+
+    // 2. Rogue raw-TCP upstreams that return invalid 101 Switching Protocols responses:
+    //    (a) 101 Upgrade: h2c
+    //    (b) 101 Upgrade: websocket with wrong Sec-WebSocket-Accept
+    let spawn_rogue_101_upstream = |raw_response: &'static str| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let entered_tunnel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_clone = Arc::clone(&entered_tunnel);
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut tcp, _)) = accepted else {
+                    break;
+                };
+                let entered = Arc::clone(&entered_clone);
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let _ = tcp.read(&mut req_buf).await;
+                    let _ = tcp.write_all(raw_response.as_bytes()).await;
+                    let _ = tcp.flush().await;
+                    // If the proxy foolishly entered copy_bidirectional, a post-101 payload
+                    // from the client would arrive here.
+                    let mut probe = [0u8; 16];
+                    if let Ok(Ok(n)) =
+                        tokio::time::timeout(Duration::from_millis(200), tcp.read(&mut probe)).await
+                        && n > 0
+                    {
+                        entered.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                });
+            }
+        });
+        (addr, entered_tunnel, cancel)
+    };
+
+    let (h2c_101_addr, h2c_entered, h2c_cancel) = spawn_rogue_101_upstream(
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n",
+    )
+    .await;
+    let (bad_accept_addr, bad_accept_entered, bad_accept_cancel) = spawn_rogue_101_upstream(
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n",
+    )
+    .await;
+
+    let echo_fqdn = format!("bh1echo--mypen.{PEN_APEX}");
+    let h2c_fqdn = format!("bh1h2c--mypen.{PEN_APEX}");
+    let badacc_fqdn = format!("bh1badacc--mypen.{PEN_APEX}");
+
+    let resolver = ShareCertResolver::new();
+    for fqdn in [&echo_fqdn, &h2c_fqdn, &badacc_fqdn] {
+        resolver.insert_cert(fqdn, ca.issue_single_san(fqdn));
+    }
+
+    let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+    let proxy = HttpProxyServer::new(
+        Arc::clone(&acl),
+        resolver,
+        HttpProxyConfig::default(),
+        RootCertStore::empty(),
+    )
+    .unwrap();
+
+    proxy
+        .register_share(&ShareConfig {
+            fqdn: echo_fqdn.clone(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(echo_addr),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig { enabled: true },
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        })
+        .unwrap();
+    proxy
+        .register_share(&ShareConfig {
+            fqdn: h2c_fqdn.clone(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(h2c_101_addr),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        })
+        .unwrap();
+    proxy
+        .register_share(&ShareConfig {
+            fqdn: badacc_fqdn.clone(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(bad_accept_addr),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        })
+        .unwrap();
+
+    // (a) Upgrade: websocket + Upgrade: h2c + HTTP2-Settings MUST NOT be treated as WS upgrade
+    //     and MUST NEVER forward Upgrade/HTTP2-Settings or enter copy_bidirectional!
+    let smuggle_req = Request::builder()
+        .method(Method::GET)
+        .uri("/smuggle")
+        .version(Version::HTTP_11)
+        .header(header::HOST, &echo_fqdn)
+        .header(header::CONNECTION, "Upgrade, HTTP2-Settings")
+        .header(header::UPGRADE, "websocket")
+        .header(header::UPGRADE, "h2c")
+        .header("http2-settings", "AAMAAABkAARAAAAAAAIAAAAA")
+        .header(header::SEC_WEBSOCKET_KEY, rfc_ws_key)
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .body(Empty::new())
+        .unwrap();
+    let smuggle_resp = send_http1_over_tls(
+        &proxy,
+        &ca,
+        pen.peer_pk,
+        &echo_fqdn,
+        &echo_fqdn,
+        smuggle_req,
+    )
+    .await;
+    assert_eq!(smuggle_resp.status(), StatusCode::OK);
+    let forwarded = seen_headers.lock().await.last().unwrap().clone();
+    assert!(
+        !forwarded.contains_key("upgrade"),
+        "Upgrade header must be stripped on dual Upgrade: websocket + h2c"
+    );
+    assert!(
+        !forwarded.contains_key("http2-settings"),
+        "HTTP2-Settings must never reach upstream"
+    );
+    assert!(
+        !forwarded.contains_key("connection"),
+        "Connection header must be stripped on non-WS request"
+    );
+
+    // Even if a rogue upstream replies `101 Upgrade: h2c` to the smuggled request,
+    // hostd returns 502 Bad Gateway and never enters copy_bidirectional!
+    let smuggle_to_101 = Request::builder()
+        .method(Method::GET)
+        .uri("/smuggle")
+        .version(Version::HTTP_11)
+        .header(header::HOST, &h2c_fqdn)
+        .header(header::CONNECTION, "Upgrade, HTTP2-Settings")
+        .header(header::UPGRADE, "websocket")
+        .header(header::UPGRADE, "h2c")
+        .header("http2-settings", "AAMAAABkAARAAAAAAAIAAAAA")
+        .header(header::SEC_WEBSOCKET_KEY, rfc_ws_key)
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .body(Empty::new())
+        .unwrap();
+    let smuggle_101_resp = send_http1_over_tls(
+        &proxy,
+        &ca,
+        pen.peer_pk,
+        &h2c_fqdn,
+        &h2c_fqdn,
+        smuggle_to_101,
+    )
+    .await;
+    assert_eq!(smuggle_101_resp.status(), StatusCode::BAD_GATEWAY);
+    assert!(!h2c_entered.load(std::sync::atomic::Ordering::Acquire));
+
+    // (b1) Valid WS upgrade request against upstream replying `101 Upgrade: h2c` -> 502 Bad Gateway!
+    let valid_ws_h2c_req = Request::builder()
+        .method(Method::GET)
+        .uri("/ws")
+        .version(Version::HTTP_11)
+        .header(header::HOST, &h2c_fqdn)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_KEY, rfc_ws_key)
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .body(Empty::new())
+        .unwrap();
+    let resp_h2c_101 = send_http1_over_tls(
+        &proxy,
+        &ca,
+        pen.peer_pk,
+        &h2c_fqdn,
+        &h2c_fqdn,
+        valid_ws_h2c_req,
+    )
+    .await;
+    assert_eq!(resp_h2c_101.status(), StatusCode::BAD_GATEWAY);
+    assert!(!h2c_entered.load(std::sync::atomic::Ordering::Acquire));
+
+    // (b2) Valid WS upgrade request against upstream replying wrong Sec-WebSocket-Accept -> 502!
+    let valid_ws_badacc_req = Request::builder()
+        .method(Method::GET)
+        .uri("/ws")
+        .version(Version::HTTP_11)
+        .header(header::HOST, &badacc_fqdn)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_KEY, rfc_ws_key)
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .body(Empty::new())
+        .unwrap();
+    let resp_badacc_101 = send_http1_over_tls(
+        &proxy,
+        &ca,
+        pen.peer_pk,
+        &badacc_fqdn,
+        &badacc_fqdn,
+        valid_ws_badacc_req,
+    )
+    .await;
+    assert_eq!(resp_badacc_101.status(), StatusCode::BAD_GATEWAY);
+    assert!(!bad_accept_entered.load(std::sync::atomic::Ordering::Acquire));
+
+    // (c) `Connection: Upgrade, X-Hogman-Peer-Id` MUST NOT forward `X-Hogman-Peer-Id` inside
+    //     `Connection:` to upstream, AND MUST still inject the verified `X-Hogman-Peer-Id`!
+    let conn_strip_req = Request::builder()
+        .method(Method::GET)
+        .uri("/ws")
+        .version(Version::HTTP_11)
+        .header(header::HOST, &echo_fqdn)
+        .header(header::CONNECTION, "Upgrade, X-Hogman-Peer-Id")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_KEY, rfc_ws_key)
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header("x-hogman-peer-id", "attacker-spoof")
+        .body(Empty::new())
+        .unwrap();
+    let conn_strip_resp = send_http1_over_tls(
+        &proxy,
+        &ca,
+        pen.peer_pk,
+        &echo_fqdn,
+        &echo_fqdn,
+        conn_strip_req,
+    )
+    .await;
+    assert_eq!(conn_strip_resp.status(), StatusCode::OK);
+    let ws_forwarded = seen_headers.lock().await.last().unwrap().clone();
+    assert_eq!(
+        ws_forwarded.get("connection").map(String::as_str),
+        Some("Upgrade"),
+        "Connection header forwarded upstream must be canonical 'Upgrade' only, never listing X-Hogman-Peer-Id"
+    );
+    assert_eq!(
+        ws_forwarded.get("upgrade").map(String::as_str),
+        Some("websocket")
+    );
+    assert_eq!(
+        ws_forwarded.get("x-hogman-peer-id").map(String::as_str),
+        Some(hex::encode(pen.peer_pk.as_bytes()).as_str()),
+        "verified X-Hogman-Peer-Id must remain intact after stripping Connection tokens"
+    );
+
+    echo_cancel.cancel();
+    h2c_cancel.cancel();
+    bad_accept_cancel.cancel();
+}
+
+#[tokio::test]
+async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_is_race_free() {
+    use hogman_dag::DagError;
+    use hogman_hostd::HostdError;
+    use hogman_hostd::acl::{ConnectionCloser, HOSTD_CLOSE_CODE_FROZEN};
+
+    #[derive(Debug, Default)]
+    struct MockCloser {
+        closed_code: std::sync::atomic::AtomicU32,
+    }
+    impl ConnectionCloser for MockCloser {
+        fn close_connection(&self, error_code: u32, _reason: &[u8]) {
+            self.closed_code
+                .store(error_code, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    let pen = TestPen::new();
+    let ca = TestCa::new();
+    let (ws_addr, ws_cancel) = spawn_ws_echo_upstream("equiv").await;
+    let ws_fqdn = format!("equiv--ops--mypen.{PEN_APEX}");
+
+    let resolver = ShareCertResolver::new();
+    resolver.insert_cert(&ws_fqdn, ca.issue_single_san(&ws_fqdn));
+
+    let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+    let proxy = HttpProxyServer::new(
+        Arc::clone(&acl),
+        resolver,
+        HttpProxyConfig::default(),
+        RootCertStore::empty(),
+    )
+    .unwrap();
+    proxy
+        .register_share(&ShareConfig {
+            fqdn: ws_fqdn.clone(),
+            scope: ShareScope::SubPen {
+                subpen_id: pen.ops_subpen_id,
+                subpen_slug: "ops".to_owned(),
+            },
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(ws_addr),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        })
+        .unwrap();
+
+    // Register a mock connection closer AND establish a live active wss:// session.
+    let closer = Arc::new(MockCloser::default());
+    let _conn_guard = acl
+        .register_and_authorize_connection(pen.peer_pk, Arc::clone(&closer) as Arc<dyn ConnectionCloser>)
+        .await
+        .unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let proxy_ws = Arc::clone(&proxy);
+    let ws_fqdn_srv = ws_fqdn.clone();
+    let srv_cancel = CancellationToken::new();
+    tokio::spawn(async move {
+        let _ = proxy_ws
+            .handle_tls_stream(pen.peer_pk, ws_fqdn_srv, server_io, srv_cancel)
+            .await;
+    });
+
+    let tls_client = ca
+        .client_tls_connector(vec![b"http/1.1".to_vec()])
+        .connect(ServerName::try_from(ws_fqdn.clone()).unwrap(), client_io)
+        .await
+        .unwrap();
+    let (mut ws, up_resp) = tokio_websockets::ClientBuilder::new()
+        .uri(&format!("wss://{ws_fqdn}/ws"))
+        .unwrap()
+        .connect_on(tls_client)
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    ws.send(tokio_websockets::Message::text("before-equiv"))
+        .await
+        .unwrap();
+    let msg = ws.next().await.unwrap().unwrap();
+    assert_eq!(msg.as_text(), Some("equiv:before-equiv"));
+
+    // Craft an active-epoch equivocation: conflicting entry signed by active pk_owner at seq 5!
+    let seq4_hash = pen.state.entry_hash(4).unwrap();
+    let conflicting_e5 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen.group_id,
+        seq: 5,
+        prev_hash: seq4_hash,
+        owner_epoch: pen.state.owner_epoch(),
+        recovery_epoch: pen.state.recovery_epoch(),
+        author: pen.owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id: pen.ops_subpen_id,
+            device_pubkey: pen.peer2_sk.public_key(), // conflicts with seq 5 adding peer_pk!
+        }),
+    }
+    .sign(&pen.owner_sk)
+    .unwrap();
+
+    // Direct call to `apply_log_entry` MUST freeze pen AND immediately terminate active sessions!
+    let err = acl.apply_log_entry(conflicting_e5, None).await.unwrap_err();
+    assert!(matches!(
+        err,
+        HostdError::Dag(DagError::Equivocation { owner_epoch: 1, seq: 5 })
+    ));
+    assert!(acl.is_frozen().await);
+    assert_eq!(
+        closer.closed_code.load(std::sync::atomic::Ordering::Acquire),
+        HOSTD_CLOSE_CODE_FROZEN,
+        "active connection must be closed with HOSTD_CLOSE_CODE_FROZEN on equivocation"
+    );
+
+    // Active wss:// session MUST terminate immediately!
+    let terminated = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(m)) = ws.next().await {
+            if m.is_close() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        terminated.is_ok(),
+        "active wss:// session must be terminated immediately on apply_log_entry equivocation"
+    );
+
+    // Part 2: Concurrent `ingest_log_batch` race test — overlapping batches must never abort
+    // valid trailing entries when an earlier entry is concurrently applied!
+    let mut pen2 = TestPen::new();
+    let acl2 =
+        AclController::new(pen2.state.clone(), pen2.host_pk, Some(pen2.host_sk.clone())).unwrap();
+    let e6 = pen2.sign_owner_op(
+        None,
+        LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id: pen2.ops_subpen_id,
+            device_pubkey: pen2.peer2_sk.public_key(),
+        }),
+    );
+    pen2.state.apply_entry(e6.clone(), None).unwrap();
+    let e7 = pen2.sign_subpen_kick(pen2.peer2_sk.public_key());
+
+    let (r1, r2) = tokio::join!(
+        acl2.ingest_log_batch(vec![(e6.clone(), None)]),
+        acl2.ingest_log_batch(vec![(e6.clone(), None), (e7.clone(), None)]),
+    );
+    assert!(r1.is_ok(), "concurrent single-entry push must succeed: {r1:?}");
+    assert!(
+        r2.is_ok(),
+        "concurrent overlapping batch must skip duplicate e6 and still apply e7: {r2:?}"
+    );
+    assert_eq!(acl2.head_seq().await, 7);
+
+    ws_cancel.cancel();
+}
+
+#[tokio::test]
+async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_semaphore_cap() {
+    use hogman_hostd::acl::{
+        MAX_CONCURRENT_REVOCATION_PUSHES, MAX_LOG_PUSH_FRAME_BYTES,
+        handle_direct_log_push_stream_with_timeout, read_bounded_frame_into,
+    };
+
+    let pen = TestPen::new();
+    let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+
+    // 1. Stalled 4 MiB length header: MUST time out promptly AND never allocate 4 MiB!
+    let (mut client_a, mut server_a) = tokio::io::duplex(256);
+    client_a
+        .write_all(&(MAX_LOG_PUSH_FRAME_BYTES as u32).to_be_bytes())
+        .await
+        .unwrap();
+    client_a.write_all(b"partial-16-bytes").await.unwrap();
+    client_a.flush().await.unwrap();
+
+    let mut buf = Vec::new();
+    let start = std::time::Instant::now();
+    let err = read_bounded_frame_into(
+        &mut server_a,
+        &mut buf,
+        MAX_LOG_PUSH_FRAME_BYTES,
+        Duration::from_millis(120),
+    )
+    .await
+    .unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected read timeout error, got: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "timeout took unexpectedly long: {elapsed:?}"
+    );
+    assert!(
+        buf.capacity() <= 8192,
+        "bounded incremental read must NEVER pre-allocate 4 MiB (capacity was {})",
+        buf.capacity()
+    );
+    drop(client_a);
+
+    // 2. Truncated 4 MiB length header (EOF after 8 bytes): rejected without 4 MiB alloc!
+    let (mut client_b, mut server_b) = tokio::io::duplex(256);
+    client_b
+        .write_all(&(MAX_LOG_PUSH_FRAME_BYTES as u32).to_be_bytes())
+        .await
+        .unwrap();
+    client_b.write_all(b"12345678").await.unwrap();
+    drop(client_b);
+
+    let mut buf_trunc = Vec::new();
+    let trunc_err = read_bounded_frame_into(
+        &mut server_b,
+        &mut buf_trunc,
+        MAX_LOG_PUSH_FRAME_BYTES,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        trunc_err.to_string().contains("truncated"),
+        "expected truncated frame error, got: {trunc_err}"
+    );
+    assert!(
+        buf_trunc.capacity() <= 8192,
+        "truncated frame read must never allocate 4 MiB (capacity was {})",
+        buf_trunc.capacity()
+    );
+
+    // 3. `handle_direct_log_push_stream_with_timeout` times out on stalled 4 MiB header!
+    let (mut client_c, server_c) = tokio::io::duplex(256);
+    client_c
+        .write_all(&(MAX_LOG_PUSH_FRAME_BYTES as u32).to_be_bytes())
+        .await
+        .unwrap();
+    let push_err =
+        handle_direct_log_push_stream_with_timeout(&acl, server_c, Duration::from_millis(120))
+            .await
+            .unwrap_err();
+    assert!(push_err.to_string().contains("timed out"));
+    drop(client_c);
+
+    // 4. Real HostdServer ALPN_REVOCATION_PUSH concurrency semaphore cap (16 permits):
+    //    16 stalled pushes occupy all 16 permits; the 17th MUST be rejected immediately!
+    assert_eq!(MAX_CONCURRENT_REVOCATION_PUSHES, 16);
+    let host_cfg = HostdConfig {
+        group_id: pen.group_id,
+        pen_apex: PEN_APEX.to_owned(),
+        host_secret_key_hex: hex::encode(pen.host_sk.as_bytes()),
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+        authority_log_path: None,
+        acme_storage_dir: None,
+        registry_watch: None,
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: Vec::new(),
+        max_streams_per_peer: 32,
+        max_requests_per_share: 32,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+    };
+    let hostd = HostdServer::start(host_cfg, pen.state.clone(), ShareCertResolver::new())
+        .await
+        .unwrap();
+    let host_addr = hostd.local_addr();
+    let host_cancel = CancellationToken::new();
+    let host_run = Arc::clone(&hostd);
+    let host_cancel_clone = host_cancel.clone();
+    let host_task = tokio::spawn(async move {
+        let _ = host_run.run(host_cancel_clone).await;
+    });
+
+    let mut attacker_cfg = PenEndpointConfig::new(
+        *pen.group_id.as_bytes(),
+        *pen.peer_sk.as_bytes(),
+        Vec::new(),
+    );
+    attacker_cfg.allow_relay_disabled = true;
+    attacker_cfg.bind_addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
+    attacker_cfg.ca_mode = CaRootMode::Embedded {
+        extra_roots: Vec::new(),
+    };
+    let attacker_ep = ManagedPenEndpoint::bind(attacker_cfg).await.unwrap();
+
+    // Open 16 concurrent stalled ALPN_REVOCATION_PUSH connections holding all 16 permits.
+    let mut stalled = Vec::with_capacity(MAX_CONCURRENT_REVOCATION_PUSHES);
+    for _ in 0..MAX_CONCURRENT_REVOCATION_PUSHES {
+        let conn = attacker_ep
+            .connect(host_addr.clone(), ALPN_REVOCATION_PUSH)
+            .await
+            .unwrap();
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        send.write_all(&(MAX_LOG_PUSH_FRAME_BYTES as u32).to_be_bytes())
+            .await
+            .unwrap();
+        stalled.push((conn, send, recv));
+    }
+
+    // Give hostd accept loop a brief moment to acquire all 16 permits.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // 17th connection MUST be closed promptly by the 16-permit semaphore guard!
+    let excess_conn = attacker_ep
+        .connect(host_addr.clone(), ALPN_REVOCATION_PUSH)
+        .await
+        .unwrap();
+    let closed_fast = tokio::time::timeout(
+        Duration::from_secs(2),
+        excess_conn.inner().closed(),
+    )
+    .await;
+    assert!(
+        closed_fast.is_ok(),
+        "17th concurrent ALPN_REVOCATION_PUSH connection must be rejected immediately"
+    );
+
+    drop(stalled);
+    host_cancel.cancel();
+    let _ = host_task.await;
+    attacker_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_offline() {
+    use hogman_hostd::acl::{
+        AclScope, load_authority_state_from_file, save_authority_state_to_file,
+    };
+
+    let mut pen = TestPen::new();
+    let base = std::env::temp_dir().join(format!(
+        "hogman-bh5-persist-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&base).unwrap();
+    let log_path = base.join("authority.json");
+
+    // Persist initial state (seq 5) to authority_log_path.
+    save_authority_state_to_file(&log_path, &pen.state).unwrap();
+
+    // Load into AclController wired with durable persistence path.
+    let initial_state = load_authority_state_from_file(&log_path).unwrap();
+    let acl = AclController::with_persistence_path(
+        initial_state,
+        pen.host_pk,
+        Some(pen.host_sk.clone()),
+        Some(log_path.clone()),
+    )
+    .unwrap();
+
+    // Peer is initially authorized.
+    assert!(acl.register_and_authorize(pen.peer_pk, AclScope::RootPen).await.is_ok());
+
+    // Apply a runtime Root-Pen kick via apply_log_entry!
+    let kick_entry = pen.sign_root_kick(pen.peer_pk);
+    let outcome = acl.apply_log_entry(kick_entry, None).await.unwrap();
+    assert!(outcome.ack.is_some(), "RevocationAck must be emitted after persistence");
+    assert_eq!(outcome.seq, 6);
+
+    // Verify file exists with strict 0600 permissions on Unix and zero leftover .tmp files!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "persisted authority log must be 0600 on Unix");
+    }
+    let leftover_tmps: Vec<_> = fs::read_dir(&base)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "atomic rename must leave zero temp files behind"
+    );
+
+    // Simulate an OFFLINE restart: reload fresh AuthorityState + fresh AclController from disk!
+    let reloaded_state = load_authority_state_from_file(&log_path).unwrap();
+    assert_eq!(reloaded_state.head_seq(), 6);
+    let reloaded_acl = AclController::with_persistence_path(
+        reloaded_state,
+        pen.host_pk,
+        Some(pen.host_sk.clone()),
+        Some(log_path.clone()),
+    )
+    .unwrap();
+
+    // Revoked peer MUST still be rejected offline after reload!
+    let denied = reloaded_acl
+        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        .await;
+    assert!(
+        denied.is_err(),
+        "reloaded AclController must still reject peer kicked at runtime offline"
+    );
+    // Unrevoked peer2 MUST still be authorized!
+    assert!(
+        reloaded_acl
+            .register_and_authorize(pen.peer2_sk.public_key(), AclScope::RootPen)
+            .await
+            .is_ok()
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pruning() {
+    use hogman_hostd::acl::AclScope;
+    use tokio::sync::Semaphore;
+
+    let pen = TestPen::new();
+    let ca = TestCa::new();
+
+    // 1. Streaming HTTP proxy body MUST hold `share_permit` until EOF (`max_requests_per_share = 1`).
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let stream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stream_addr = stream_listener.local_addr().unwrap();
+    let stream_up_cancel = CancellationToken::new();
+    let stream_up_cancel_task = stream_up_cancel.clone();
+    let release_rx_clone = Arc::clone(&release_rx);
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = stream_up_cancel_task.cancelled() => break,
+                res = stream_listener.accept() => res,
+            };
+            let Ok((mut tcp, _)) = accepted else {
+                break;
+            };
+            let rx_holder = Arc::clone(&release_rx_clone);
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 2048];
+                let _ = tcp.read(&mut req_buf).await;
+                let maybe_rx = rx_holder.lock().await.take();
+                if let Some(rx) = maybe_rx {
+                    // Send headers + first chunk, then hold body open until released!
+                    let _ = tcp
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n6\r\npart1-\r\n",
+                        )
+                        .await;
+                    let _ = tcp.flush().await;
+                    let _ = rx.await;
+                    let _ = tcp.write_all(b"5\r\npart2\r\n0\r\n\r\n").await;
+                    let _ = tcp.flush().await;
+                } else {
+                    let _ = tcp
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                    let _ = tcp.flush().await;
+                }
+            });
+        }
+    });
+
+    let stream_fqdn = format!("stream--mypen.{PEN_APEX}");
+    let ws_fqdn = format!("wsclose--mypen.{PEN_APEX}");
+    let (ws_addr, ws_cancel) = spawn_ws_echo_upstream("clean").await;
+
+    let resolver = ShareCertResolver::new();
+    resolver.insert_cert(&stream_fqdn, ca.issue_single_san(&stream_fqdn));
+    resolver.insert_cert(&ws_fqdn, ca.issue_single_san(&ws_fqdn));
+
+    let acl = AclController::new(pen.state.clone(), pen.host_pk, Some(pen.host_sk.clone())).unwrap();
+    let proxy = HttpProxyServer::new(
+        Arc::clone(&acl),
+        resolver,
+        HttpProxyConfig {
+            max_requests_per_share: 1, // Strict cap = 1!
+            max_streams_per_peer: 8,
+            ..HttpProxyConfig::default()
+        },
+        RootCertStore::empty(),
+    )
+    .unwrap();
+
+    proxy
+        .register_share(&ShareConfig {
+            fqdn: stream_fqdn.clone(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(stream_addr),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        })
+        .unwrap();
+    proxy
+        .register_share(&ShareConfig {
+            fqdn: ws_fqdn.clone(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(ws_addr),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        })
+        .unwrap();
+
+    // Start streaming request 1 and read headers + first chunk (body still streaming!).
+    let (c1, s1) = tokio::io::duplex(64 * 1024);
+    let p1 = Arc::clone(&proxy);
+    let f1 = stream_fqdn.clone();
+    let srv1 = tokio::spawn(async move {
+        let _ = p1
+            .handle_tls_stream(pen.peer_pk, f1, s1, CancellationToken::new())
+            .await;
+    });
+    let tls1 = ca
+        .client_tls_connector(vec![b"http/1.1".to_vec()])
+        .connect(ServerName::try_from(stream_fqdn.clone()).unwrap(), c1)
+        .await
+        .unwrap();
+    let (mut snd1, conn1) = hyper::client::conn::http1::handshake(TokioIo::new(tls1))
+        .await
+        .unwrap();
+    let conn1_task = tokio::spawn(async move {
+        let _ = conn1.await;
+    });
+
+    let req1 = Request::builder()
+        .method(Method::GET)
+        .uri("/slow")
+        .version(Version::HTTP_11)
+        .header(header::HOST, &stream_fqdn)
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let mut resp1 = snd1.send_request(req1).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let first_frame = resp1.body_mut().frame().await.unwrap().unwrap();
+    assert_eq!(first_frame.into_data().unwrap().as_ref(), b"part1-");
+
+    // While request 1 is STILL streaming its body, request 2 MUST get 503 Service Unavailable!
+    let req2 = Request::builder()
+        .method(Method::GET)
+        .uri("/second")
+        .version(Version::HTTP_11)
+        .header(header::HOST, &stream_fqdn)
+        .body(Empty::new())
+        .unwrap();
+    let resp2 = send_http1_over_tls(
+        &proxy,
+        &ca,
+        pen.peer_pk,
+        &stream_fqdn,
+        &stream_fqdn,
+        req2,
+    )
+    .await;
+    assert_eq!(
+        resp2.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "streaming HTTP proxy body must hold share_permit until EOF"
+    );
+
+    // Release EOF on request 1 and drain body -> share_permit is released!
+    let _ = release_tx.send(());
+    let rest = resp1.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(rest.as_ref(), b"part2");
+    drop(snd1);
+    conn1_task.abort();
+    let _ = srv1.await;
+
+    // Request 3 now succeeds with 200 OK!
+    let req3 = Request::builder()
+        .method(Method::GET)
+        .uri("/third")
+        .version(Version::HTTP_11)
+        .header(header::HOST, &stream_fqdn)
+        .body(Empty::new())
+        .unwrap();
+    let resp3 = send_http1_over_tls(
+        &proxy,
+        &ca,
+        pen.peer_pk,
+        &stream_fqdn,
+        &stream_fqdn,
+        req3,
+    )
+    .await;
+    assert_eq!(resp3.status(), StatusCode::OK);
+    assert_eq!(resp3.body().as_ref(), b"ok");
+
+    // 2. Streaming StaticFolder file MUST hold `share_permit` in unfold state until EOF!
+    let folder_dir = std::env::temp_dir().join(format!(
+        "hogman-bh6-folder-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&folder_dir).unwrap();
+    let big_data = vec![b'Z'; 200 * 1024]; // > 3 x 64 KiB chunks
+    fs::write(folder_dir.join("big.bin"), &big_data).unwrap();
+
+    let folder_srv = ConfinedFolderServer::open(&folder_dir, false).unwrap();
+    let folder_sem = Arc::new(Semaphore::new(1));
+    let folder_permit = Arc::clone(&folder_sem).try_acquire_owned().unwrap();
+    let mut folder_resp = folder_srv
+        .serve_request_with_permit(
+            &Method::GET,
+            "/big.bin",
+            &http::HeaderMap::new(),
+            CancellationToken::new(),
+            Some(folder_permit),
+        )
+        .await;
+    assert_eq!(folder_resp.status(), StatusCode::OK);
+    // Permit MUST still be held right after headers return AND after first 64 KiB chunk!
+    assert_eq!(folder_sem.available_permits(), 0);
+    let chunk1 = folder_resp.body_mut().frame().await.unwrap().unwrap();
+    assert!(!chunk1.into_data().unwrap().is_empty());
+    assert_eq!(
+        folder_sem.available_permits(),
+        0,
+        "stream_bounded_file must hold share_permit until EOF"
+    );
+    // Drain to EOF and drop body -> permit released!
+    let _remaining = folder_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        folder_sem.available_permits(),
+        1,
+        "stream_bounded_file must release share_permit at EOF"
+    );
+    let _ = fs::remove_dir_all(&folder_dir);
+
+    // 3. Normal WS close MUST immediately cancel and exit `bridge_task` (zero leaked tasks)!
+    let (ws_c, ws_s) = tokio::io::duplex(64 * 1024);
+    let p_ws = Arc::clone(&proxy);
+    let f_ws = ws_fqdn.clone();
+    tokio::spawn(async move {
+        let _ = p_ws
+            .handle_tls_stream(pen.peer_pk, f_ws, ws_s, CancellationToken::new())
+            .await;
+    });
+    let tls_ws = ca
+        .client_tls_connector(vec![b"http/1.1".to_vec()])
+        .connect(ServerName::try_from(ws_fqdn.clone()).unwrap(), ws_c)
+        .await
+        .unwrap();
+    let (mut ws, up_resp) = tokio_websockets::ClientBuilder::new()
+        .uri(&format!("wss://{ws_fqdn}/ws"))
+        .unwrap()
+        .connect_on(tls_ws)
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    ws.send(tokio_websockets::Message::text("hello"))
+        .await
+        .unwrap();
+    let reply = ws.next().await.unwrap().unwrap();
+    assert_eq!(reply.as_text(), Some("clean:hello"));
+    assert_eq!(
+        proxy.active_bridge_tasks(),
+        1,
+        "bridge_task must remain active while wss:// is open"
+    );
+
+    // Close WS normally and drop client stream.
+    let _ = ws.close().await;
+    drop(ws);
+
+    let mut bridge_cleaned = false;
+    for _ in 0..40 {
+        if proxy.active_bridge_tasks() == 0 {
+            bridge_cleaned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        bridge_cleaned,
+        "normal wss:// close must immediately exit bridge_task (active={})",
+        proxy.active_bridge_tasks()
+    );
+
+    // 4. `RegisteredSession::attach_abort` MUST prune finished handles!
+    let guard = acl
+        .register_and_authorize(pen.peer_pk, AclScope::RootPen)
+        .await
+        .unwrap();
+    for _ in 0..25 {
+        let h = tokio::spawn(async {});
+        let abort = h.abort_handle();
+        let _ = h.await;
+        guard.attach_abort_handle(abort);
+    }
+    let live_task = tokio::spawn(async {
+        std::future::pending::<()>().await;
+    });
+    guard.attach_abort_handle(live_task.abort_handle());
+    assert_eq!(
+        guard.active_abort_handle_count(),
+        1,
+        "attach_abort must prune finished handles before inserting new ones"
+    );
+    live_task.abort();
+
+    ws_cancel.cancel();
+    stream_up_cancel.cancel();
+}

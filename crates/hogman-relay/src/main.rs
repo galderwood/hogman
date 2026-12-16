@@ -9,10 +9,15 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use clap::Parser;
 use ed25519_dalek::VerifyingKey;
-use hogman_relay::acl::{AclPushAuth, AclStore, notify_systemd_ready};
+use hogman_relay::acl::{
+    AclPushAuth, AclStore, PinnedClientCertAuthorizer, notify_systemd_ready,
+};
 use hogman_relay::metrics::RelayMetrics;
 use hogman_relay::qad::{QadServer, QadServerConfig};
-use hogman_relay::router::{AdminHttpServer, RelayHttpConfig, RelayHttpServer, RelayRouter, RouterConfig};
+use hogman_relay::router::{
+    AdminHttpServer, RelayHttpConfig, RelayHttpServer, RelayRouter, RouterConfig,
+    build_admin_tls_config,
+};
 use hogman_relay::{DEFAULT_QAD_PORT, ensure_crypto_provider};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
@@ -46,13 +51,29 @@ struct Cli {
     #[arg(long, env = "HOGMAN_RELAY_QAD_LISTEN")]
     qad_listen: Option<SocketAddr>,
 
-    /// Internal HTTP bind address for `/internal/acl`, `/internal/acl/status`, and `/metrics`.
+    /// Internal HTTP(S) bind address for `/internal/acl`, `/internal/acl/status`, and `/metrics`.
     #[arg(
         long,
         env = "HOGMAN_RELAY_ADMIN_LISTEN",
         default_value = "127.0.0.1:9090"
     )]
     admin_listen: SocketAddr,
+
+    /// Optional PEM certificate chain enabling HTTPS/mTLS on the internal admin server.
+    #[arg(long, env = "HOGMAN_RELAY_ADMIN_TLS_CERT")]
+    admin_tls_cert: Option<PathBuf>,
+
+    /// Optional PEM private key matching `--admin-tls-cert`.
+    #[arg(long, env = "HOGMAN_RELAY_ADMIN_TLS_KEY")]
+    admin_tls_key: Option<PathBuf>,
+
+    /// Optional PEM CA certificate bundle requiring client certificates (mTLS) on the admin server.
+    #[arg(long, env = "HOGMAN_RELAY_ADMIN_CLIENT_CA")]
+    admin_client_ca: Option<PathBuf>,
+
+    /// Optional hex-encoded SHA-256 leaf fingerprint(s) pinned for mTLS admin pushes (repeatable/comma-separated).
+    #[arg(long = "admin-client-pin", env = "HOGMAN_RELAY_ADMIN_CLIENT_PIN", value_delimiter = ',')]
+    admin_client_pins: Vec<String>,
 
     /// Bearer token authenticating `hogman-registry` ACL pushes on `POST /internal/acl`.
     #[arg(long, env = "HOGMAN_RELAY_ACL_BEARER_TOKEN")]
@@ -119,10 +140,42 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Start internal admin + Prometheus metrics server FIRST so registry can push initial snapshot.
-    let push_auth = Arc::new(AclPushAuth::bearer(cli.acl_bearer_token));
+    let mut push_auth = AclPushAuth::bearer(cli.acl_bearer_token);
+    let admin_tls_config = match (&cli.admin_tls_cert, &cli.admin_tls_key) {
+        (Some(cert_path), Some(key_path)) => {
+            let (certs, key) = load_tls_pem(cert_path, key_path)?;
+            let client_ca_certs = match &cli.admin_client_ca {
+                Some(ca_path) => Some(load_certs_pem(ca_path)?),
+                None => {
+                    if !cli.admin_client_pins.is_empty() {
+                        bail!("--admin-client-pin requires --admin-client-ca for mTLS verification");
+                    }
+                    None
+                }
+            };
+            if !cli.admin_client_pins.is_empty() {
+                let pin_auth = PinnedClientCertAuthorizer::from_hex_pins(&cli.admin_client_pins)
+                    .context("parse --admin-client-pin")?;
+                push_auth = push_auth.with_mtls(Arc::new(pin_auth));
+            }
+            Some(
+                build_admin_tls_config(certs, key, client_ca_certs)
+                    .context("configure admin TLS/mTLS")?,
+            )
+        }
+        (None, None) => {
+            if cli.admin_client_ca.is_some() || !cli.admin_client_pins.is_empty() {
+                bail!("--admin-client-ca and --admin-client-pin require --admin-tls-cert and --admin-tls-key");
+            }
+            None
+        }
+        _ => bail!("both --admin-tls-cert and --admin-tls-key must be specified together"),
+    };
+
+    let push_auth = Arc::new(push_auth);
     let admin_server = AdminHttpServer::spawn(
         cli.admin_listen,
-        None,
+        admin_tls_config,
         acl_store.clone(),
         push_auth,
         metrics.clone(),
@@ -200,10 +253,7 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn load_tls_pem(
-    cert_path: &Path,
-    key_path: &Path,
-) -> anyhow::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+fn load_certs_pem(cert_path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     let mut cert_reader = BufReader::new(
         File::open(cert_path).with_context(|| format!("open cert '{}'", cert_path.display()))?,
     );
@@ -213,6 +263,14 @@ fn load_tls_pem(
     if certs.is_empty() {
         bail!("no certificates found in '{}'", cert_path.display());
     }
+    Ok(certs)
+}
+
+fn load_tls_pem(
+    cert_path: &Path,
+    key_path: &Path,
+) -> anyhow::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let certs = load_certs_pem(cert_path)?;
 
     let mut key_reader = BufReader::new(
         File::open(key_path).with_context(|| format!("open key '{}'", key_path.display()))?,
@@ -241,5 +299,44 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redteam_a_m4_cli_parses_admin_tls_and_mtls_pin_flags() {
+        let pin = "ab".repeat(32);
+        let cli = Cli::try_parse_from([
+            "hogman-relay",
+            "--relay-url",
+            "https://relay.example.com",
+            "--acl-bearer-token",
+            "secret-token",
+            "--admin-tls-cert",
+            "/etc/hogman/admin.crt",
+            "--admin-tls-key",
+            "/etc/hogman/admin.key",
+            "--admin-client-ca",
+            "/etc/hogman/ca.crt",
+            "--admin-client-pin",
+            &pin,
+        ])
+        .expect("CLI should parse admin TLS/mTLS flags");
+        assert_eq!(
+            cli.admin_tls_cert.as_deref(),
+            Some(Path::new("/etc/hogman/admin.crt"))
+        );
+        assert_eq!(
+            cli.admin_tls_key.as_deref(),
+            Some(Path::new("/etc/hogman/admin.key"))
+        );
+        assert_eq!(
+            cli.admin_client_ca.as_deref(),
+            Some(Path::new("/etc/hogman/ca.crt"))
+        );
+        assert_eq!(cli.admin_client_pins, vec![pin]);
     }
 }

@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::metrics::RelayMetrics;
-use crate::{DEFAULT_QAD_PORT, RelayError, Result};
+use crate::{DEFAULT_QAD_PORT, RelayError, Result, normalize_rate_limit_ip};
 
 /// Default `noq::ServerConfig::max_incoming` limit.
 pub const DEFAULT_QAD_MAX_INCOMING: usize = 1024;
@@ -206,7 +206,7 @@ impl QadServer {
                         let Some(incoming) = incoming_opt else {
                             break;
                         };
-                        let remote_ip = incoming.remote_address().ip();
+                        let remote_ip = normalize_rate_limit_ip(incoming.remote_address().ip());
                         let active_now = metrics.qad_connections_active.load(Ordering::Relaxed).max(0) as usize;
 
                         if !incoming.remote_address_validated()

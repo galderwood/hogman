@@ -268,6 +268,11 @@ pub fn should_retry_without_replaces(problem: &Problem) -> bool {
 /// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`) into Unix seconds.
 pub fn parse_rfc3339_unix(input: &str) -> Result<i64> {
     let s = input.trim();
+    if !s.is_ascii() {
+        return Err(AcmeError::Protocol(format!(
+            "non-ASCII RFC 3339 timestamp {input:?}"
+        )));
+    }
     if s.len() < 20 {
         return Err(AcmeError::Protocol(format!("invalid RFC 3339 timestamp {input:?}")));
     }
@@ -401,6 +406,14 @@ mod tests {
             1_735_790_400
         );
         assert!(parse_rfc3339_unix("not-a-timestamp").is_err());
+        assert!(matches!(
+            parse_rfc3339_unix("2025-01-02T04:00:€Z"),
+            Err(AcmeError::Protocol(_))
+        ));
+        assert!(matches!(
+            parse_rfc3339_unix("2025-01-02T04:00:00+00:€"),
+            Err(AcmeError::Protocol(_))
+        ));
     }
 
     #[test]

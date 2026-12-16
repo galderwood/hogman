@@ -103,6 +103,14 @@ pub enum RegistryError {
     #[error("pen is frozen pending RotateOwner (equivocation at seq {equiv_seq:?})")]
     PenFrozen { equiv_seq: Option<u64> },
 
+    #[error("equivocation detected at seq {equiv_seq} in owner_epoch {owner_epoch}; pen frozen")]
+    EquivocationFrozen {
+        owner_epoch: u64,
+        equiv_seq: u64,
+        relay_delta: Box<store::RelayAclDelta>,
+        ns1_notice: Box<store::Ns1RevokeNotice>,
+    },
+
     #[error("free plan active device cap ({cap}) reached; upgrade or remove devices first")]
     PlanLimitExceeded { cap: usize, active: usize },
 
@@ -120,6 +128,12 @@ pub enum RegistryError {
 
     #[error("conflict: {0}")]
     Conflict(String),
+
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
 
     #[error("billing verification error: {0}")]
     Billing(String),

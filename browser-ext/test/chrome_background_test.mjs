@@ -347,3 +347,40 @@ test("Chrome background gates admin PAC route behind per-profile enablement and 
   assert.equal(ctrl.state.adminHost, "");
   assert.equal(ctrl.state.adminPort, 0);
 });
+
+test("Chrome background enforces v2Only fail-closed multi-label routing and supports digit-leading V2 pen 42farm", async (t) => {
+  const vm = await import("node:vm");
+  const { createChromeBackgroundController } = await loadChromeBackgroundModule(t);
+  const fake = makeFakeChrome({
+    initialStorage: {
+      [STORAGE_KEYS.enabledZones]: { "42farm.pens.hogman.network": true },
+    },
+  });
+  const ctrl = createChromeBackgroundController(fake.chromeApi, { refreshWaitTimeoutMs: 100 });
+  t.after(() => ctrl.destroy());
+
+  ctrl.connectWatch();
+  fake.ports[0].emitMessage({
+    ok: true,
+    version: "2",
+    pens: [{ pen: "42farm", apex: "pens.hogman.network", port: 54321, up: true }],
+  });
+  await ctrl.applyProxyConfig();
+
+  const pacData = fake.pacCalls.at(-1).value.pacScript.data;
+  assert.ok(pacData.includes("var V2_ONLY = true;"), "V2 snapshot must enable v2Only in PAC");
+  const ctx = { dnsDomainIs: (h, d) => h.endsWith(d) };
+  vm.runInNewContext(pacData, ctx);
+  assert.equal(
+    ctx.FindProxyForURL("https://app--42farm.pens.hogman.network/", "app--42farm.pens.hogman.network"),
+    "PROXY 127.0.0.1:54321",
+  );
+  assert.equal(
+    ctx.FindProxyForURL("https://home.42farm.pens.hogman.network/", "home.42farm.pens.hogman.network"),
+    "PROXY 127.0.0.1:1",
+  );
+  assert.equal(
+    ctx.FindProxyForURL("https://a.b--42farm.pens.hogman.network/", "a.b--42farm.pens.hogman.network"),
+    "PROXY 127.0.0.1:1",
+  );
+});

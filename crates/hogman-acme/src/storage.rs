@@ -563,51 +563,100 @@ impl AcmeStorage {
 
     fn acquire_exclusive_lockfile(&self, locks_dir: &Path, key: &str) -> Result<StorageLockGuard> {
         let lock_path = locks_dir.join(format!("{key}.excl.lock"));
+        let reclaim_gate_path = locks_dir.join(format!("{key}.excl.reclaim"));
         let owner_nonce = hex::encode(random_bytes(16)?);
         let stale_secs = i64::try_from(self.stale_lock_timeout.as_secs()).unwrap_or(300);
 
-        for attempt in 0..2 {
+        for attempt in 0..3 {
             let now = (self.clock)();
-            match create_new_0600(&lock_path) {
-                Ok(mut file) => {
-                    let payload = ExclusiveLockPayload {
-                        pid: std::process::id(),
-                        acquired_at_unix: now,
-                        owner_nonce: owner_nonce.clone(),
-                    };
-                    let bytes = serde_json::to_vec(&payload).map_err(|e| {
-                        AcmeError::Storage(format!("failed to serialize lockfile payload: {e}"))
-                    })?;
-                    if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-                        let _ = fs::remove_file(&lock_path);
-                        return Err(AcmeError::Io(err));
-                    }
-                    return Ok(StorageLockGuard {
-                        kind: LockGuardKind::ExclusiveFile {
-                            path: lock_path,
-                            owner_nonce,
-                        },
-                    });
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if attempt == 0 && self.is_lockfile_stale(&lock_path, now, stale_secs) {
-                        warn!(
-                            key = %key,
-                            path = %lock_path.display(),
-                            stale_timeout_secs = stale_secs,
-                            "taking over stale exclusive ACME lockfile"
-                        );
-                        match fs::remove_file(&lock_path) {
-                            Ok(()) => continue,
-                            Err(rem_err) if rem_err.kind() == io::ErrorKind::NotFound => continue,
-                            Err(rem_err) => return Err(AcmeError::Io(rem_err)),
+            match create_and_write_exclusive_lock(&lock_path, now, &owner_nonce) {
+                Ok(guard) => return Ok(guard),
+                Err(ExclusiveCreateError::AlreadyExists) => {
+                    match inspect_lockfile_staleness(&lock_path, now, stale_secs) {
+                        LockfileStatus::NotFound => continue,
+                        LockfileStatus::Fresh => {
+                            return Err(AcmeError::Storage(format!(
+                                "exclusive lockfile for {key:?} is already held"
+                            )));
+                        }
+                        LockfileStatus::Stale { .. } => {
+                            if attempt == 2 {
+                                break;
+                            }
+                            let Some(_reclaim_gate) = self.try_acquire_reclaim_gate(
+                                locks_dir,
+                                key,
+                                &reclaim_gate_path,
+                                now,
+                                stale_secs,
+                            )?
+                            else {
+                                return Err(AcmeError::Storage(format!(
+                                    "exclusive lockfile for {key:?} is already held"
+                                )));
+                            };
+
+                            // Re-inspect under the reclaim gate to read the stale owner_nonce
+                            // and confirm no fresh holder took over concurrently.
+                            let expected_nonce =
+                                match inspect_lockfile_staleness(&lock_path, now, stale_secs) {
+                                    LockfileStatus::NotFound => continue,
+                                    LockfileStatus::Fresh => {
+                                        return Err(AcmeError::Storage(format!(
+                                            "exclusive lockfile for {key:?} is already held"
+                                        )));
+                                    }
+                                    LockfileStatus::Stale { owner_nonce } => owner_nonce,
+                                };
+
+                            let reclaim_nonce = hex::encode(random_bytes(8)?);
+                            let unique_reclaim_path = locks_dir.join(format!(
+                                ".{key}.reclaim-{}-{reclaim_nonce}",
+                                std::process::id()
+                            ));
+
+                            // Atomically rename the stale lockfile to a unique reclaim path
+                            // (never raw-unlink `&lock_path`), verify `owner_nonce` inside the
+                            // moved file, and only then unlink `unique_reclaim_path`.
+                            match fs::rename(&lock_path, &unique_reclaim_path) {
+                                Ok(()) => {}
+                                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                                Err(err) => return Err(AcmeError::Io(err)),
+                            }
+
+                            if !verify_reclaimed_lockfile(
+                                &unique_reclaim_path,
+                                expected_nonce.as_deref(),
+                                now,
+                                stale_secs,
+                            ) {
+                                restore_reclaimed_lockfile(&unique_reclaim_path, &lock_path);
+                                return Err(AcmeError::Storage(format!(
+                                    "exclusive lockfile for {key:?} is already held"
+                                )));
+                            }
+
+                            warn!(
+                                key = %key,
+                                path = %lock_path.display(),
+                                stale_timeout_secs = stale_secs,
+                                "taking over stale exclusive ACME lockfile"
+                            );
+                            let _ = fs::remove_file(&unique_reclaim_path);
+
+                            match create_and_write_exclusive_lock(&lock_path, now, &owner_nonce) {
+                                Ok(guard) => return Ok(guard),
+                                Err(ExclusiveCreateError::AlreadyExists) => {
+                                    return Err(AcmeError::Storage(format!(
+                                        "exclusive lockfile for {key:?} is already held"
+                                    )));
+                                }
+                                Err(ExclusiveCreateError::Other(err)) => return Err(err),
+                            }
                         }
                     }
-                    return Err(AcmeError::Storage(format!(
-                        "exclusive lockfile for {key:?} is already held"
-                    )));
                 }
-                Err(e) => return Err(AcmeError::Io(e)),
+                Err(ExclusiveCreateError::Other(err)) => return Err(err),
             }
         }
 
@@ -616,23 +665,170 @@ impl AcmeStorage {
         )))
     }
 
-    fn is_lockfile_stale(&self, lock_path: &Path, now_unix: i64, stale_secs: i64) -> bool {
-        if let Ok(raw) = fs::read(lock_path)
-            && let Ok(payload) = serde_json::from_slice::<ExclusiveLockPayload>(&raw)
-        {
-            return now_unix.saturating_sub(payload.acquired_at_unix) >= stale_secs;
+    fn try_acquire_reclaim_gate(
+        &self,
+        locks_dir: &Path,
+        key: &str,
+        gate_path: &Path,
+        now_unix: i64,
+        stale_secs: i64,
+    ) -> Result<Option<StorageLockGuard>> {
+        let gate_nonce = hex::encode(random_bytes(16)?);
+        for attempt in 0..2 {
+            match create_and_write_exclusive_lock(gate_path, now_unix, &gate_nonce) {
+                Ok(guard) => return Ok(Some(guard)),
+                Err(ExclusiveCreateError::AlreadyExists) => {
+                    match inspect_lockfile_staleness(gate_path, now_unix, stale_secs) {
+                        LockfileStatus::NotFound => continue,
+                        LockfileStatus::Fresh => return Ok(None),
+                        LockfileStatus::Stale { owner_nonce } => {
+                            if attempt > 0 {
+                                return Ok(None);
+                            }
+                            let trash_nonce = hex::encode(random_bytes(8)?);
+                            let trash_path = locks_dir.join(format!(
+                                ".{key}.reclaim-gate-{}-{trash_nonce}",
+                                std::process::id()
+                            ));
+                            match fs::rename(gate_path, &trash_path) {
+                                Ok(()) => {
+                                    if verify_reclaimed_lockfile(
+                                        &trash_path,
+                                        owner_nonce.as_deref(),
+                                        now_unix,
+                                        stale_secs,
+                                    ) {
+                                        let _ = fs::remove_file(&trash_path);
+                                    } else {
+                                        restore_reclaimed_lockfile(&trash_path, gate_path);
+                                        return Ok(None);
+                                    }
+                                }
+                                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                                Err(err) => return Err(AcmeError::Io(err)),
+                            }
+                        }
+                    }
+                }
+                Err(ExclusiveCreateError::Other(err)) => return Err(err),
+            }
         }
+        Ok(None)
+    }
+}
 
-        // Fall back to filesystem mtime if payload was not yet written or unreadable;
-        // treat brand-new empty files as fresh (not stale).
-        if let Ok(meta) = fs::metadata(lock_path)
-            && let Ok(modified) = meta.modified()
-            && let Ok(mod_dur) = modified.duration_since(UNIX_EPOCH)
-        {
-            let mod_unix = i64::try_from(mod_dur.as_secs()).unwrap_or(0);
-            return now_unix.saturating_sub(mod_unix) >= stale_secs;
+enum ExclusiveCreateError {
+    AlreadyExists,
+    Other(AcmeError),
+}
+
+fn create_and_write_exclusive_lock(
+    lock_path: &Path,
+    now_unix: i64,
+    owner_nonce: &str,
+) -> std::result::Result<StorageLockGuard, ExclusiveCreateError> {
+    match create_new_0600(lock_path) {
+        Ok(mut file) => {
+            let payload = ExclusiveLockPayload {
+                pid: std::process::id(),
+                acquired_at_unix: now_unix,
+                owner_nonce: owner_nonce.to_owned(),
+            };
+            let bytes = serde_json::to_vec(&payload).map_err(|e| {
+                ExclusiveCreateError::Other(AcmeError::Storage(format!(
+                    "failed to serialize lockfile payload: {e}"
+                )))
+            })?;
+            if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                let _ = fs::remove_file(lock_path);
+                return Err(ExclusiveCreateError::Other(AcmeError::Io(err)));
+            }
+            Ok(StorageLockGuard {
+                kind: LockGuardKind::ExclusiveFile {
+                    path: lock_path.to_path_buf(),
+                    owner_nonce: owner_nonce.to_owned(),
+                },
+            })
         }
-        false
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            Err(ExclusiveCreateError::AlreadyExists)
+        }
+        Err(e) => Err(ExclusiveCreateError::Other(AcmeError::Io(e))),
+    }
+}
+
+enum LockfileStatus {
+    NotFound,
+    Fresh,
+    Stale { owner_nonce: Option<String> },
+}
+
+fn inspect_lockfile_staleness(lock_path: &Path, now_unix: i64, stale_secs: i64) -> LockfileStatus {
+    let raw = match fs::read(lock_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return LockfileStatus::NotFound,
+        Err(_) => return LockfileStatus::Fresh,
+    };
+
+    if let Ok(payload) = serde_json::from_slice::<ExclusiveLockPayload>(&raw) {
+        if now_unix.saturating_sub(payload.acquired_at_unix) >= stale_secs {
+            return LockfileStatus::Stale {
+                owner_nonce: Some(payload.owner_nonce),
+            };
+        }
+        return LockfileStatus::Fresh;
+    }
+
+    // Fall back to filesystem mtime if payload was not yet written or unreadable;
+    // treat brand-new empty files as fresh (not stale).
+    if let Ok(meta) = fs::metadata(lock_path)
+        && let Ok(modified) = meta.modified()
+        && let Ok(mod_dur) = modified.duration_since(UNIX_EPOCH)
+    {
+        let mod_unix = i64::try_from(mod_dur.as_secs()).unwrap_or(0);
+        if now_unix.saturating_sub(mod_unix) >= stale_secs {
+            return LockfileStatus::Stale { owner_nonce: None };
+        }
+    }
+    LockfileStatus::Fresh
+}
+
+fn verify_reclaimed_lockfile(
+    reclaimed_path: &Path,
+    expected_nonce: Option<&str>,
+    now_unix: i64,
+    stale_secs: i64,
+) -> bool {
+    let Ok(raw) = fs::read(reclaimed_path) else {
+        return false;
+    };
+    match expected_nonce {
+        Some(expected) => serde_json::from_slice::<ExclusiveLockPayload>(&raw)
+            .is_ok_and(|payload| payload.owner_nonce == expected),
+        None => {
+            if let Ok(payload) = serde_json::from_slice::<ExclusiveLockPayload>(&raw) {
+                return now_unix.saturating_sub(payload.acquired_at_unix) >= stale_secs;
+            }
+            true
+        }
+    }
+}
+
+fn restore_reclaimed_lockfile(reclaimed_path: &Path, lock_path: &Path) {
+    match fs::hard_link(reclaimed_path, lock_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(reclaimed_path);
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(reclaimed_path);
+        }
+        Err(_) => {
+            if !lock_path.exists() {
+                let _ = fs::rename(reclaimed_path, lock_path);
+            } else {
+                let _ = fs::remove_file(reclaimed_path);
+            }
+        }
     }
 }
 
@@ -1075,6 +1271,87 @@ tmpfs /var/lib/hogman tmpfs rw,nosuid 0 0
         let retries = storage.load_retry_state().unwrap();
         assert_eq!(retries.entries.len(), 1);
         assert!(retries.entries.contains_key("keep--pen.hogmanpens.example"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_stale_exclusive_lockfile_reclaim_never_allows_two_holders() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = temp_dir("stale-race");
+        let now = Arc::new(AtomicI64::new(1_750_000_000));
+        let now_clone = Arc::clone(&now);
+        let clock: ClockFn = Arc::new(move || now_clone.load(Ordering::SeqCst));
+
+        let storage = AcmeStorage::open_with_options(
+            &dir,
+            LockMode::ForceExclusiveFallback,
+            STALE_LOCK_TIMEOUT,
+            clock,
+            None,
+        )
+        .unwrap();
+
+        const CONTENDERS: usize = 8;
+        const ROUNDS: usize = 20;
+
+        for _round in 0..ROUNDS {
+            // Seed a lockfile and simulate a crashed holder by forgetting its guard
+            // and advancing the clock past STALE_LOCK_TIMEOUT.
+            let abandoned = storage.try_lock("contended-share").unwrap();
+            std::mem::forget(abandoned);
+            now.fetch_add(STALE_LOCK_TIMEOUT.as_secs() as i64 + 1, Ordering::SeqCst);
+
+            let start_barrier = Arc::new(Barrier::new(CONTENDERS));
+            let done_barrier = Arc::new(Barrier::new(CONTENDERS));
+            let active_in_cs = Arc::new(AtomicUsize::new(0));
+            let winners = Arc::new(AtomicUsize::new(0));
+
+            std::thread::scope(|s| {
+                for _ in 0..CONTENDERS {
+                    let st = storage.clone();
+                    let sb = Arc::clone(&start_barrier);
+                    let db = Arc::clone(&done_barrier);
+                    let active = Arc::clone(&active_in_cs);
+                    let wins = Arc::clone(&winners);
+                    s.spawn(move || {
+                        sb.wait();
+                        let acquired = st.try_lock("contended-share");
+                        if let Ok(_guard) = acquired {
+                            let prev = active.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(prev, 0, "two contending reclaimers entered critical section!");
+                            wins.fetch_add(1, Ordering::SeqCst);
+                            // Keep holding the lock while every other contender finishes trying.
+                            std::thread::sleep(Duration::from_millis(2));
+                            db.wait();
+                            assert_eq!(active.fetch_sub(1, Ordering::SeqCst), 1);
+                            // `_guard` drops here, cleanly releasing the lockfile.
+                        } else {
+                            db.wait();
+                        }
+                    });
+                }
+            });
+
+            assert_eq!(
+                winners.load(Ordering::SeqCst),
+                1,
+                "exactly one contender must win each stale takeover round"
+            );
+            assert_eq!(active_in_cs.load(Ordering::SeqCst), 0);
+
+            // Confirm no leaked lockfiles or reclaim artifacts remain in `locks/`.
+            let stray: Vec<_> = fs::read_dir(dir.join("locks"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                stray.is_empty(),
+                "expected clean locks/ dir after guard drop, found {stray:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

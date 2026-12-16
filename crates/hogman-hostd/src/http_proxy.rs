@@ -26,7 +26,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -736,6 +736,7 @@ pub struct HttpProxyServer {
     peer_semaphores: DashMap<Ed25519PublicKey, Arc<Semaphore>>,
     config: HttpProxyConfig,
     default_upstream_roots: Arc<RootCertStore>,
+    active_bridge_tasks: Arc<AtomicUsize>,
 }
 
 impl fmt::Debug for HttpProxyServer {
@@ -764,7 +765,14 @@ impl HttpProxyServer {
             peer_semaphores: DashMap::new(),
             config,
             default_upstream_roots: Arc::new(default_upstream_roots),
+            active_bridge_tasks: Arc::new(AtomicUsize::new(0)),
         }))
+    }
+
+    /// Returns the number of currently active revocation-bridge tasks (zero once all
+    /// HTTP and upgraded `wss://` sessions have closed).
+    pub fn active_bridge_tasks(&self) -> usize {
+        self.active_bridge_tasks.load(Ordering::Acquire)
     }
 
     /// Returns the certificate resolver for adding/rotating single-SAN certs.
@@ -820,12 +828,15 @@ impl HttpProxyServer {
                 upstream_host,
                 access_mode,
                 peer_cred_policy,
-            } => PreparedBackend::UnixSocket {
-                path: path.clone(),
-                upstream_host_header: upstream_host.clone().unwrap_or_else(|| fqdn.clone()),
-                access_mode: *access_mode,
-                peer_cred_policy: *peer_cred_policy,
-            },
+            } => {
+                peer_cred_policy.validate()?;
+                PreparedBackend::UnixSocket {
+                    path: path.clone(),
+                    upstream_host_header: upstream_host.clone().unwrap_or_else(|| fqdn.clone()),
+                    access_mode: *access_mode,
+                    peer_cred_policy: *peer_cred_policy,
+                }
+            }
             UpstreamTarget::StaticFolder {
                 root_dir,
                 allow_directory_listing,
@@ -973,19 +984,34 @@ impl HttpProxyServer {
 
         // Bridge session_guard's token into stream_cancel so any kick immediately fires
         // CancellableIrohBiStream::drop -> send.reset() + recv.stop().
+        // Tied to `shared_bridge_done` so normal HTTP/WS close cancels and exits `bridge_task`
+        // immediately (zero leaked tasks).
         let session_token = session_guard.token();
+        let bridge_done = CancellationToken::new();
+        let shared_bridge_done = Arc::new(CancelOnDrop(bridge_done.clone()));
         let bridge_cancel = stream_cancel.clone();
         let bridge_token = session_token.clone();
-        let bridge_task = tokio::spawn(async move {
-            bridge_token.cancelled().await;
-            bridge_cancel.cancel();
+        let bridge_counter = BridgeTaskCounterGuard::new(Arc::clone(&self.active_bridge_tasks));
+        let _bridge_task = tokio::spawn(async move {
+            let _counter_guard = bridge_counter;
+            tokio::select! {
+                biased;
+                _ = bridge_token.cancelled() => {
+                    bridge_cancel.cancel();
+                }
+                _ = bridge_done.cancelled() => {
+                    if bridge_token.is_cancelled() {
+                        bridge_cancel.cancel();
+                    }
+                }
+            }
         });
 
         // 1. Single-SAN TLS handshake bounded by 5 s timeout and session cancellation.
         let tls_accept = tokio::select! {
             biased;
             _ = session_token.cancelled() => {
-                bridge_task.abort();
+                stream_cancel.cancel();
                 return Err(HostdError::Forbidden("session revoked during TLS handshake".to_owned()));
             }
             res = tokio::time::timeout(self.config.tls_handshake_timeout, self.tls_acceptor.accept(stream)) => res,
@@ -994,30 +1020,28 @@ impl HttpProxyServer {
         let tls_stream = match tls_accept {
             Ok(Ok(s)) => s,
             Ok(Err(err)) => {
-                bridge_task.abort();
                 return Err(HostdError::Tls(format!("TLS handshake failed: {err}")));
             }
             Err(_) => {
-                bridge_task.abort();
                 return Err(HostdError::Tls("TLS handshake timed out".to_owned()));
             }
         };
 
         let Some(tls_sni_raw) = tls_stream.get_ref().1.server_name().map(str::to_owned) else {
-            bridge_task.abort();
             return Err(HostdError::Tls("TLS ClientHello missing SNI".to_owned()));
         };
         let tls_sni = tls_sni_raw.to_ascii_lowercase();
         let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
 
-        // Share peer_permit + session_guard via Arc so upgraded wss:// tasks keep BOTH alive
-        // even after hyper's serve_connection().with_upgrades() returns!
+        // Share peer_permit, session_guard, and bridge_done drop guard via Arc so upgraded
+        // wss:// tasks keep ALL THREE alive until the WebSocket closes or is kicked!
         let shared_peer_permit = Arc::new(peer_permit);
         let server = Arc::clone(self);
         let target_for_svc = norm_target.clone();
         let sni_for_svc = tls_sni.clone();
         let guard_for_svc = Arc::clone(&session_guard);
         let permit_for_svc = Arc::clone(&shared_peer_permit);
+        let bridge_for_svc = Arc::clone(&shared_bridge_done);
 
         let service = service_fn(move |req: Request<Incoming>| {
             let server = Arc::clone(&server);
@@ -1025,10 +1049,11 @@ impl HttpProxyServer {
             let sni = sni_for_svc.clone();
             let guard = Arc::clone(&guard_for_svc);
             let peer_permit = Arc::clone(&permit_for_svc);
+            let bridge_guard = Arc::clone(&bridge_for_svc);
             async move {
                 Ok::<Response<HostdBody>, std::convert::Infallible>(
                     server
-                        .handle_http_request(req, &target, &sni, guard, peer_permit)
+                        .handle_http_request(req, &target, &sni, guard, peer_permit, bridge_guard)
                         .await,
                 )
             }
@@ -1071,16 +1096,11 @@ impl HttpProxyServer {
             }
         }
 
-        // Note: if an HTTP/1.1 WebSocket upgrade occurred, `guard_for_svc` and `permit_for_svc`
-        // were moved into the spawned upgrade task, and `bridge_task` stays alive ONLY while
-        // the guard is needed — wait: if `bridge_task` were aborted on normal `with_upgrades()`
-        // return, then a later kick wouldn't propagate to `stream_cancel`!
-        // Keep `bridge_task` alive until either `session_token` cancels OR `shared_peer_permit`
-        // strong count drops to 1 (meaning no upgraded WS task is holding it).
-        if Arc::strong_count(&shared_peer_permit) == 1 {
-            bridge_task.abort();
-        }
-
+        // Dropping `shared_bridge_done` (and `service` above) either:
+        // - immediately fires `bridge_done.cancel()` if no upgraded WS task holds a clone, OR
+        // - leaves `bridge_task` alive strictly until the upgraded `ws_task` exits and drops its
+        //   clone of `shared_bridge_done`, ensuring zero leaked tasks!
+        drop(shared_bridge_done);
         Ok(())
     }
 
@@ -1091,6 +1111,7 @@ impl HttpProxyServer {
         tls_sni: &str,
         session_guard: Arc<SessionCancellationGuard>,
         peer_permit: Arc<OwnedSemaphorePermit>,
+        bridge_done_guard: Arc<CancelOnDrop>,
     ) -> Response<HostdBody> {
         let cancel = session_guard.token();
         if cancel.is_cancelled() {
@@ -1147,9 +1168,14 @@ impl HttpProxyServer {
         // 5. Dispatch static folder OR reverse proxy (including wss:// upgrade).
         match &route.backend {
             PreparedBackend::StaticFolder(folder) => {
-                let _permit = share_permit;
                 let mut resp = folder
-                    .serve_request(req.method(), req.uri().path(), req.headers(), req_cancel)
+                    .serve_request_with_permit(
+                        req.method(),
+                        req.uri().path(),
+                        req.headers(),
+                        req_cancel,
+                        Some(share_permit),
+                    )
                     .await;
                 // Folder server never sets cookies; enforce hardening as defense-in-depth.
                 let _ = enforce_set_cookie_guard(
@@ -1163,8 +1189,15 @@ impl HttpProxyServer {
             PreparedBackend::Http { .. }
             | PreparedBackend::Https { .. }
             | PreparedBackend::UnixSocket { .. } => {
-                self.proxy_to_upstream(req, route, req_guard, peer_permit, share_permit)
-                    .await
+                self.proxy_to_upstream(
+                    req,
+                    route,
+                    req_guard,
+                    peer_permit,
+                    share_permit,
+                    bridge_done_guard,
+                )
+                .await
             }
         }
     }
@@ -1176,9 +1209,11 @@ impl HttpProxyServer {
         session_guard: Arc<SessionCancellationGuard>,
         peer_permit: Arc<OwnedSemaphorePermit>,
         share_permit: OwnedSemaphorePermit,
+        bridge_done_guard: Arc<CancelOnDrop>,
     ) -> Response<HostdBody> {
         let cancel = session_guard.token();
-        let is_ws_upgrade = is_websocket_upgrade_request(&client_req);
+        let ws_client_key = extract_validated_websocket_key(&client_req);
+        let is_ws_upgrade = ws_client_key.is_some();
 
         // Extract path + query cleanly for upstream HTTP/1.1 request line.
         let path_and_query = client_req
@@ -1252,7 +1287,7 @@ impl HttpProxyServer {
         });
         session_guard.attach_abort_handle(conn_task.abort_handle());
 
-        if is_ws_upgrade {
+        if let Some(ws_client_key) = ws_client_key {
             // Capture client upgrade handle BEFORE sending empty body upstream.
             let client_upgrade = hyper::upgrade::on(&mut client_req);
 
@@ -1290,7 +1325,24 @@ impl HttpProxyServer {
             };
 
             if up_resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+                let expected_accept = compute_websocket_accept(&ws_client_key);
+                if !validate_websocket_upgrade_response(&up_resp, &expected_accept) {
+                    conn_task.abort();
+                    warn!(
+                        share = %route.fqdn,
+                        "rejected invalid upstream 101 Switching Protocols response"
+                    );
+                    return hardened_text_response(
+                        StatusCode::BAD_GATEWAY,
+                        "invalid upstream WebSocket upgrade response\n",
+                    );
+                }
+
                 let mut resp_headers = up_resp.headers().clone();
+                strip_hop_by_hop_headers(&mut resp_headers, true);
+                if let Ok(accept_hv) = HeaderValue::from_str(&expected_accept) {
+                    resp_headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept_hv);
+                }
                 if let Err(msg) =
                     enforce_set_cookie_guard(&mut resp_headers, &route.fqdn, route.set_cookie_guard)
                 {
@@ -1302,15 +1354,18 @@ impl HttpProxyServer {
 
                 let upstream_upgrade = hyper::upgrade::on(&mut up_resp);
 
-                // CRITICAL: Transfer peer_permit, share_permit, AND session_guard into the
-                // spawned bidirectional wss:// task so concurrency caps and live-kick
-                // cancellation stay active after serve_connection().with_upgrades() returns!
+                // CRITICAL: Transfer peer_permit, share_permit, session_guard, AND
+                // bridge_done_guard into the spawned bidirectional wss:// task so concurrency
+                // caps and live-kick cancellation stay active after serve_connection().with_upgrades()
+                // returns — and normal WS close immediately drops bridge_done_guard so bridge_task
+                // exits cleanly with zero leaked tasks!
                 let ws_guard = Arc::clone(&session_guard);
                 let ws_cancel = ws_guard.token();
                 let ws_task = tokio::spawn(async move {
                     let _peer_permit = peer_permit;
                     let _share_permit = share_permit;
                     let _guard = ws_guard;
+                    let _bridge_done_guard = bridge_done_guard;
 
                     let upgrades = tokio::select! {
                         biased;
@@ -1356,14 +1411,20 @@ impl HttpProxyServer {
                     .expect("101 Switching Protocols build");
             }
 
-            // Upstream declined 101 upgrade -> forward its regular HTTP response cleanly.
-            let _permit = share_permit;
-            return finalize_upstream_response(up_resp, &route, cancel, conn_task.abort_handle());
+            // Upstream declined 101 upgrade -> forward its regular HTTP response cleanly,
+            // moving `share_permit` into the streaming body for its entire lifetime.
+            return finalize_upstream_response(
+                up_resp,
+                &route,
+                cancel,
+                conn_task.abort_handle(),
+                share_permit,
+            );
         }
 
         // Standard (non-upgrade) HTTP request forwarding.
-        let _share_permit = share_permit;
         let _peer_permit = peer_permit;
+        let _bridge_done_guard = bridge_done_guard;
         let method = client_req.method().clone();
         let req_body = client_req
             .into_body()
@@ -1410,7 +1471,13 @@ impl HttpProxyServer {
             },
         };
 
-        finalize_upstream_response(up_resp, &route, cancel, conn_task.abort_handle())
+        finalize_upstream_response(
+            up_resp,
+            &route,
+            cancel,
+            conn_task.abort_handle(),
+            share_permit,
+        )
     }
 
     async fn dial_upstream_backend(&self, backend: &PreparedBackend) -> Result<BoxedUpstreamIo> {
@@ -1477,6 +1544,31 @@ impl HttpProxyServer {
     }
 }
 
+/// RAII drop guard cancelling a [`CancellationToken`] when dropped.
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// RAII counter tracking live revocation-bridge tasks.
+struct BridgeTaskCounterGuard(Arc<AtomicUsize>);
+
+impl BridgeTaskCounterGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for BridgeTaskCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 trait UpstreamIo: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> UpstreamIo for T {}
 type BoxedUpstreamIo = Box<dyn UpstreamIo>;
@@ -1486,8 +1578,20 @@ fn finalize_upstream_response(
     route: &ShareRoute,
     cancel: CancellationToken,
     conn_abort: tokio::task::AbortHandle,
+    share_permit: OwnedSemaphorePermit,
 ) -> Response<HostdBody> {
     let status = up_resp.status();
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        conn_abort.abort();
+        warn!(
+            share = %route.fqdn,
+            "rejected unexpected 101 Switching Protocols on non-WebSocket request"
+        );
+        return hardened_text_response(
+            StatusCode::BAD_GATEWAY,
+            "unexpected upstream protocol switch\n",
+        );
+    }
     let mut headers = up_resp.headers().clone();
     strip_hop_by_hop_headers(&mut headers, false);
 
@@ -1502,6 +1606,7 @@ fn finalize_upstream_response(
         inner: up_resp.into_body(),
         cancel,
         conn_abort,
+        _share_permit: share_permit,
     }
     .boxed();
 
@@ -1516,6 +1621,7 @@ struct CancellableIncomingBody {
     inner: Incoming,
     cancel: CancellationToken,
     conn_abort: tokio::task::AbortHandle,
+    _share_permit: OwnedSemaphorePermit,
 }
 
 impl hyper::body::Body for CancellableIncomingBody {
@@ -1546,23 +1652,172 @@ impl hyper::body::Body for CancellableIncomingBody {
     }
 }
 
-fn is_websocket_upgrade_request<B>(req: &Request<B>) -> bool {
-    if *req.method() != Method::GET || req.version() != Version::HTTP_11 {
+/// RFC 6455 Section 1.3 WebSocket accept GUID.
+const WEBSOCKET_ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+fn decode_base64_sextet(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Validates that `raw` is a canonical 24-character RFC 4648 base64 encoding of a
+/// 16-byte WebSocket nonce (RFC 6455 Section 4.1).
+fn is_valid_websocket_key(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 24 || bytes[22] != b'=' || bytes[23] != b'=' {
         return false;
     }
+    for &b in &bytes[..22] {
+        if decode_base64_sextet(b).is_none() {
+            return false;
+        }
+    }
+    // 16 bytes = 128 bits = 21*6 + 2 bits -> the 4 trailing padding bits of char 21 must be zero.
+    matches!(decode_base64_sextet(bytes[21]), Some(v) if (v & 0x0f) == 0)
+}
+
+fn base64_encode_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    let rem = chunks.remainder();
+    match rem.len() {
+        1 => {
+            let n = (rem[0] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Computes the exact RFC 6455 `Sec-WebSocket-Accept` digest:
+/// `base64(SHA-1(client_sec_ws_key || "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))`.
+fn compute_websocket_accept(client_key: &str) -> String {
+    let mut combined = String::with_capacity(client_key.len() + WEBSOCKET_ACCEPT_GUID.len());
+    combined.push_str(client_key);
+    combined.push_str(WEBSOCKET_ACCEPT_GUID);
+    let hash = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, combined.as_bytes());
+    base64_encode_standard(hash.as_ref())
+}
+
+/// Validates an inbound RFC 6455 HTTP/1.1 WebSocket upgrade request and returns its
+/// validated 24-char `Sec-WebSocket-Key` on success.
+///
+/// Strictly requires:
+/// - `GET` + `HTTP/1.1`
+/// - Exactly one `Upgrade` header whose trimmed ASCII value equals `"websocket"`
+///   (case-insensitive; rejects extra `Upgrade: h2c` or comma-separated lists)
+/// - `Connection` header containing the token `upgrade`
+/// - Exactly one valid 16-byte base64 (24-char) `Sec-WebSocket-Key` header
+/// - Exactly one `Sec-WebSocket-Version: 13` header
+fn extract_validated_websocket_key<B>(req: &Request<B>) -> Option<String> {
+    if *req.method() != Method::GET || req.version() != Version::HTTP_11 {
+        return None;
+    }
+
+    let mut upg_iter = req.headers().get_all(header::UPGRADE).iter();
+    let upg_val = upg_iter.next()?.to_str().ok()?.trim();
+    if upg_iter.next().is_some() || !upg_val.eq_ignore_ascii_case("websocket") {
+        return None;
+    }
+
     let has_upgrade_conn = req
         .headers()
         .get_all(header::CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .any(|s| s.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("upgrade")));
-    let has_ws_upgrade = req
-        .headers()
-        .get_all(header::UPGRADE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .any(|s| s.trim().eq_ignore_ascii_case("websocket"));
-    has_upgrade_conn && has_ws_upgrade
+    if !has_upgrade_conn {
+        return None;
+    }
+
+    let mut ver_iter = req.headers().get_all(header::SEC_WEBSOCKET_VERSION).iter();
+    let ver_val = ver_iter.next()?.to_str().ok()?.trim();
+    if ver_iter.next().is_some() || ver_val != "13" {
+        return None;
+    }
+
+    let mut key_iter = req.headers().get_all(header::SEC_WEBSOCKET_KEY).iter();
+    let key_val = key_iter.next()?.to_str().ok()?.trim();
+    if key_iter.next().is_some() || !is_valid_websocket_key(key_val) {
+        return None;
+    }
+
+    Some(key_val.to_owned())
+}
+
+#[cfg(test)]
+fn is_websocket_upgrade_request<B>(req: &Request<B>) -> bool {
+    extract_validated_websocket_key(req).is_some()
+}
+
+/// Strictly validates an upstream `101 Switching Protocols` response against RFC 6455:
+/// - Exactly one `Upgrade` header equal to `"websocket"` (case-insensitive, single token)
+/// - `Connection` header containing token `"upgrade"` (case-insensitive)
+/// - Exactly one `Sec-WebSocket-Accept` header matching `expected_accept`
+fn validate_websocket_upgrade_response<B>(resp: &Response<B>, expected_accept: &str) -> bool {
+    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        return false;
+    }
+
+    let mut upg_iter = resp.headers().get_all(header::UPGRADE).iter();
+    let Some(upg_val) = upg_iter.next().and_then(|v| v.to_str().ok()).map(str::trim) else {
+        return false;
+    };
+    if upg_iter.next().is_some() || !upg_val.eq_ignore_ascii_case("websocket") {
+        return false;
+    }
+
+    let mut has_upgrade_conn = false;
+    for val in resp.headers().get_all(header::CONNECTION) {
+        let Ok(s) = val.to_str() else {
+            return false;
+        };
+        if s.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("upgrade")) {
+            has_upgrade_conn = true;
+        }
+    }
+    if !has_upgrade_conn {
+        return false;
+    }
+
+    let mut accept_iter = resp.headers().get_all(header::SEC_WEBSOCKET_ACCEPT).iter();
+    let Some(accept_val) = accept_iter
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    else {
+        return false;
+    };
+    if accept_iter.next().is_some() || accept_val != expected_accept {
+        return false;
+    }
+
+    true
 }
 
 fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap, preserve_upgrade: bool) {
@@ -1572,9 +1827,6 @@ fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap, preserve_upgrade: boo
             for tok in s.split(',') {
                 let name = tok.trim();
                 if name.is_empty() {
-                    continue;
-                }
-                if preserve_upgrade && name.eq_ignore_ascii_case("upgrade") {
                     continue;
                 }
                 if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
@@ -1588,7 +1840,11 @@ fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap, preserve_upgrade: boo
     }
 
     let static_hop_by_hop = [
-        header::HeaderName::from_static("keep-alive"),
+        header::CONNECTION,
+        header::UPGRADE,
+        HeaderName::from_static("http2-settings"),
+        HeaderName::from_static("keep-alive"),
+        HeaderName::from_static("proxy-connection"),
         header::PROXY_AUTHENTICATE,
         header::PROXY_AUTHORIZATION,
         header::TE,
@@ -1598,9 +1854,10 @@ fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap, preserve_upgrade: boo
     for name in static_hop_by_hop {
         headers.remove(name);
     }
-    if !preserve_upgrade {
-        headers.remove(header::CONNECTION);
-        headers.remove(header::UPGRADE);
+
+    if preserve_upgrade {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     }
 }
 
@@ -1969,5 +2226,149 @@ mod tests {
         assert_eq!(hsts, "max-age=31536000");
         assert!(!hsts.to_ascii_lowercase().contains("includesubdomains"));
         assert!(!hsts.to_ascii_lowercase().contains("preload"));
+    }
+
+    #[test]
+    fn websocket_upgrade_validation_rejects_h2c_smuggling_and_verifies_rfc6455_accept() {
+        // RFC 6455 Section 1.3 canonical test vector.
+        let rfc_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        assert!(is_valid_websocket_key(rfc_key));
+        assert_eq!(
+            compute_websocket_accept(rfc_key),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+
+        // Reject malformed keys (wrong length, non-base64, non-zero pad bits, missing padding).
+        assert!(!is_valid_websocket_key(""));
+        assert!(!is_valid_websocket_key("short=="));
+        assert!(!is_valid_websocket_key("dGhlIHNhbXBsZSBub25jZQ="));
+        assert!(!is_valid_websocket_key("dGhlIHNhbXBsZSBub25jZR==")); // 'R' has non-zero low nibble
+        assert!(!is_valid_websocket_key("dGhlIHNhbXBsZSBub25j*Q=="));
+
+        // Valid RFC 6455 WebSocket upgrade request passes.
+        let valid_req = Request::builder()
+            .method(Method::GET)
+            .version(Version::HTTP_11)
+            .uri("/ws")
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_KEY, rfc_key)
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .body(())
+            .unwrap();
+        assert!(is_websocket_upgrade_request(&valid_req));
+
+        // Smuggling attempt: Upgrade: websocket + Upgrade: h2c + HTTP2-Settings MUST be rejected!
+        let dual_upgrade_req = Request::builder()
+            .method(Method::GET)
+            .version(Version::HTTP_11)
+            .uri("/ws")
+            .header(header::CONNECTION, "Upgrade, HTTP2-Settings")
+            .header(header::UPGRADE, "websocket")
+            .header(header::UPGRADE, "h2c")
+            .header("http2-settings", "AAMAAABkAARAAAAAAAIAAAAA")
+            .header(header::SEC_WEBSOCKET_KEY, rfc_key)
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .body(())
+            .unwrap();
+        assert!(!is_websocket_upgrade_request(&dual_upgrade_req));
+
+        // Comma-list Upgrade: websocket, h2c MUST be rejected!
+        let comma_upgrade_req = Request::builder()
+            .method(Method::GET)
+            .version(Version::HTTP_11)
+            .uri("/ws")
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket, h2c")
+            .header(header::SEC_WEBSOCKET_KEY, rfc_key)
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .body(())
+            .unwrap();
+        assert!(!is_websocket_upgrade_request(&comma_upgrade_req));
+
+        // Missing or wrong Sec-WebSocket-Version MUST be rejected!
+        let bad_ver_req = Request::builder()
+            .method(Method::GET)
+            .version(Version::HTTP_11)
+            .uri("/ws")
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_KEY, rfc_key)
+            .header(header::SEC_WEBSOCKET_VERSION, "8")
+            .body(())
+            .unwrap();
+        assert!(!is_websocket_upgrade_request(&bad_ver_req));
+
+        // strip_hop_by_hop_headers unconditionally strips Connection/Upgrade/HTTP2-Settings and
+        // dynamic Connection tokens; when preserve_upgrade=true it inserts ONLY canonical headers.
+        let mut hdrs = http::HeaderMap::new();
+        hdrs.insert(header::CONNECTION, HeaderValue::from_static("Upgrade, X-Hogman-Peer-Id"));
+        hdrs.append(header::UPGRADE, HeaderValue::from_static("websocket"));
+        hdrs.append(header::UPGRADE, HeaderValue::from_static("h2c"));
+        hdrs.insert(
+            HeaderName::from_static("http2-settings"),
+            HeaderValue::from_static("AAMAAABkAARAAAAAAAIAAAAA"),
+        );
+        hdrs.insert(
+            HeaderName::from_static("x-hogman-peer-id"),
+            HeaderValue::from_static("spoofed"),
+        );
+
+        let mut stripped_plain = hdrs.clone();
+        strip_hop_by_hop_headers(&mut stripped_plain, false);
+        assert!(stripped_plain.get(header::CONNECTION).is_none());
+        assert!(stripped_plain.get(header::UPGRADE).is_none());
+        assert!(stripped_plain.get("http2-settings").is_none());
+        assert!(stripped_plain.get("x-hogman-peer-id").is_none());
+
+        let mut stripped_ws = hdrs;
+        strip_hop_by_hop_headers(&mut stripped_ws, true);
+        assert_eq!(
+            stripped_ws.get_all(header::CONNECTION).iter().count(),
+            1
+        );
+        assert_eq!(stripped_ws.get(header::CONNECTION).unwrap(), "Upgrade");
+        assert_eq!(stripped_ws.get_all(header::UPGRADE).iter().count(), 1);
+        assert_eq!(stripped_ws.get(header::UPGRADE).unwrap(), "websocket");
+        assert!(stripped_ws.get("http2-settings").is_none());
+        assert!(stripped_ws.get("x-hogman-peer-id").is_none());
+
+        // Validate 101 Switching Protocols response checks.
+        let expected_accept = compute_websocket_accept(rfc_key);
+        let good_101 = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_ACCEPT, &expected_accept)
+            .body(())
+            .unwrap();
+        assert!(validate_websocket_upgrade_response(
+            &good_101,
+            &expected_accept
+        ));
+
+        let h2c_101 = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "h2c")
+            .header(header::SEC_WEBSOCKET_ACCEPT, &expected_accept)
+            .body(())
+            .unwrap();
+        assert!(!validate_websocket_upgrade_response(
+            &h2c_101,
+            &expected_accept
+        ));
+
+        let wrong_accept_101 = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_ACCEPT, "AAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+            .body(())
+            .unwrap();
+        assert!(!validate_websocket_upgrade_response(
+            &wrong_accept_101,
+            &expected_accept
+        ));
     }
 }

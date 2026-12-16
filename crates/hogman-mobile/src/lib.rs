@@ -78,8 +78,8 @@ pub use crate::ffi::{
     HogmanEventCallback, HogmanMobileHandle, hogman_mobile_create,
     hogman_mobile_delete_pen_identity, hogman_mobile_destroy, hogman_mobile_free_string,
     hogman_mobile_get_scope_port, hogman_mobile_on_background, hogman_mobile_on_foreground,
-    hogman_mobile_quarantine_scope, hogman_mobile_register_event_cb, hogman_mobile_snapshot_json,
-    hogman_mobile_start_scope, hogman_mobile_stop_scope, hogman_mobile_switch_active_pen,
+    hogman_mobile_quarantine_pen, hogman_mobile_quarantine_scope,
+    hogman_mobile_register_event_cb, hogman_mobile_snapshot_json, hogman_mobile_start_scope, hogman_mobile_stop_scope, hogman_mobile_switch_active_pen,
     hogman_v2_protocol_version, hogman_v2_version,
 };
 pub use crate::proxy::{

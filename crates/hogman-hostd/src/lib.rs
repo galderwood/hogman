@@ -36,12 +36,13 @@ use hogman_dag::{ALPN_GAME, ALPN_WEB, AuthorityState, Ed25519PublicKey, Ed25519S
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::{IrohPeerConnection, PeerConnection, PeerEndpointAddr, PenTransport};
 use thiserror::Error;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::acl::{
-    ALPN_REVOCATION_PUSH, AclController, HOSTD_CLOSE_CODE_REVOKED, handle_direct_log_push_stream,
-    spawn_registry_watch_loop,
+    ALPN_REVOCATION_PUSH, AclController, DEFAULT_LOG_PUSH_READ_TIMEOUT, HOSTD_CLOSE_CODE_REVOKED,
+    MAX_CONCURRENT_REVOCATION_PUSHES, handle_direct_log_push_stream, spawn_registry_watch_loop,
 };
 use crate::config::HostdConfig;
 use crate::game_host::GameHostServer;
@@ -99,6 +100,7 @@ pub struct HostdServer {
     http_proxy: Arc<HttpProxyServer>,
     game_host: Arc<GameHostServer>,
     ca_report: CaBundleReport,
+    revocation_push_sem: Arc<Semaphore>,
 }
 
 impl fmt::Debug for HostdServer {
@@ -149,7 +151,12 @@ impl HostdServer {
         ep_cfg.ca_mode = ca_report.to_net_ca_root_mode(config.sealed_sidecar);
 
         let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
-        let acl = AclController::new(authority_state, host_pubkey, Some(host_sk))?;
+        let acl = AclController::with_persistence_path(
+            authority_state,
+            host_pubkey,
+            Some(host_sk),
+            config.authority_log_path.clone(),
+        )?;
 
         let proxy_cfg = HttpProxyConfig {
             upstream_policy: config.upstream_policy,
@@ -179,6 +186,7 @@ impl HostdServer {
             http_proxy,
             game_host,
             ca_report,
+            revocation_push_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REVOCATION_PUSHES)),
         }))
     }
 
@@ -325,8 +333,19 @@ impl HostdServer {
             ALPN_REVOCATION_PUSH => {
                 // Direct Owner->hostd signed Layer-0 log push (zero cloud kill-switch).
                 // Entries are strictly self-verifying against Layer-0 AuthorityState.
+                // Gate unauthenticated push connections behind a bounded 16-permit semaphore.
+                let Ok(_push_permit) = Arc::clone(&self.revocation_push_sem).try_acquire_owned()
+                else {
+                    warn!(
+                        limit = MAX_CONCURRENT_REVOCATION_PUSHES,
+                        "ALPN_REVOCATION_PUSH concurrency limit reached; rejecting excess push"
+                    );
+                    conn.close(HOSTD_CLOSE_CODE_REVOKED, b"revocation push busy");
+                    return;
+                };
+
                 let accept_res = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
+                    DEFAULT_LOG_PUSH_READ_TIMEOUT,
                     conn.accept_bi(),
                 )
                 .await;
@@ -338,8 +357,13 @@ impl HostdServer {
                         cancel,
                         HOSTD_CLOSE_CODE_REVOKED,
                     );
-                    match handle_direct_log_push_stream(&self.acl, &mut stream).await {
-                        Ok(()) => {
+                    let push_res = tokio::time::timeout(
+                        DEFAULT_LOG_PUSH_READ_TIMEOUT,
+                        handle_direct_log_push_stream(&self.acl, &mut stream),
+                    )
+                    .await;
+                    match push_res {
+                        Ok(Ok(())) => {
                             let _ = stream.shutdown().await;
                             // Wait briefly for peer to read the RevocationAck and close cleanly
                             // before closing the QUIC connection (avoiding aborting unacked data).
@@ -349,11 +373,17 @@ impl HostdServer {
                             )
                             .await;
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             warn!(%err, "direct Layer-0 log push rejected");
                             conn.close(HOSTD_CLOSE_CODE_REVOKED, b"invalid log push");
                         }
+                        Err(_) => {
+                            warn!("direct Layer-0 log push timed out");
+                            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"log push timeout");
+                        }
                     }
+                } else {
+                    conn.close(HOSTD_CLOSE_CODE_REVOKED, b"log push accept timeout");
                 }
             }
             other => {

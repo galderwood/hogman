@@ -7,21 +7,23 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::net::{TcpListener, TcpStream};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
-use hogman_dag::{Ed25519SecretKey, Gmk, GroupId};
+use hogman_dag::{Ed25519SecretKey, Gmk, GroupId, SubPenId};
 use hogman_mobile::{
     CRATE_VERSION, HOGMAN_ERR_ALREADY_EXISTS, HOGMAN_ERR_INVALID_ARG, HOGMAN_ERR_INVALID_JSON,
     HOGMAN_ERR_INVALID_UTF8, HOGMAN_ERR_NOT_FOUND, HOGMAN_ERR_QUARANTINED,
     HOGMAN_EVENT_FOREGROUND_RESUMED, HOGMAN_EVENT_PEN_SWITCHED, HOGMAN_EVENT_SCOPE_PORT_CHANGED,
     HOGMAN_EVENT_SCOPE_QUARANTINED, HOGMAN_EVENT_SCOPE_STARTED, HOGMAN_EVENT_SCOPE_STOPPED,
     HOGMAN_FOREGROUND_ALL_SAME_PORT, HOGMAN_FOREGROUND_ANY_RECREATE_REQUIRED, HOGMAN_OK,
-    RuntimeSnapshot, hogman_mobile_create, hogman_mobile_delete_pen_identity,
+    HogmanMobileHandle, RuntimeSnapshot, hogman_mobile_create, hogman_mobile_delete_pen_identity,
     hogman_mobile_destroy, hogman_mobile_free_string, hogman_mobile_get_scope_port,
-    hogman_mobile_on_background, hogman_mobile_on_foreground, hogman_mobile_quarantine_scope,
-    hogman_mobile_register_event_cb, hogman_mobile_snapshot_json, hogman_mobile_start_scope,
-    hogman_mobile_stop_scope, hogman_mobile_switch_active_pen, hogman_v2_protocol_version,
-    hogman_v2_version,
+    hogman_mobile_on_background, hogman_mobile_on_foreground, hogman_mobile_quarantine_pen,
+    hogman_mobile_quarantine_scope, hogman_mobile_register_event_cb, hogman_mobile_snapshot_json,
+    hogman_mobile_start_scope, hogman_mobile_stop_scope, hogman_mobile_switch_active_pen,
+    hogman_v2_protocol_version, hogman_v2_version,
 };
 
 #[derive(Debug, Default)]
@@ -156,6 +158,15 @@ fn ffi_version_and_null_safety_checks() {
             HOGMAN_ERR_INVALID_ARG
         );
         assert_eq!(
+            hogman_mobile_quarantine_pen(
+                ptr::null_mut(),
+                scope_c.as_ptr(),
+                err_buf.as_mut_ptr(),
+                err_buf.len()
+            ),
+            HOGMAN_ERR_INVALID_ARG
+        );
+        assert_eq!(
             hogman_mobile_register_event_cb(ptr::null_mut(), None, ptr::null_mut()),
             HOGMAN_ERR_INVALID_ARG
         );
@@ -204,6 +215,43 @@ fn ffi_version_and_null_safety_checks() {
         );
         assert_eq!(
             hogman_mobile_quarantine_scope(handle, scope_c.as_ptr()),
+            HOGMAN_ERR_NOT_FOUND
+        );
+        assert_eq!(
+            hogman_mobile_quarantine_pen(
+                handle,
+                ptr::null(),
+                err_buf.as_mut_ptr(),
+                err_buf.len()
+            ),
+            HOGMAN_ERR_INVALID_ARG
+        );
+        assert_eq!(
+            hogman_mobile_quarantine_pen(
+                handle,
+                invalid_utf8.as_ptr().cast::<c_char>(),
+                err_buf.as_mut_ptr(),
+                err_buf.len()
+            ),
+            HOGMAN_ERR_INVALID_UTF8
+        );
+        assert_eq!(
+            hogman_mobile_quarantine_pen(
+                handle,
+                scope_c.as_ptr(),
+                err_buf.as_mut_ptr(),
+                err_buf.len()
+            ),
+            HOGMAN_ERR_INVALID_ARG
+        );
+        let unknown_pen = CString::new(GroupId::generate().unwrap().to_hex()).unwrap();
+        assert_eq!(
+            hogman_mobile_quarantine_pen(
+                handle,
+                unknown_pen.as_ptr(),
+                err_buf.as_mut_ptr(),
+                err_buf.len()
+            ),
             HOGMAN_ERR_NOT_FOUND
         );
         assert_eq!(
@@ -406,4 +454,364 @@ fn ffi_full_lifecycle_foreground_rebind_switch_and_quarantine_callback() {
         );
         hogman_mobile_destroy(handle);
     }
+}
+
+#[test]
+fn ffi_quarantine_pen_handles_subpen_only_and_zero_active_scopes() {
+    let mut err_buf = [0 as c_char; 512];
+    let handle = unsafe { hogman_mobile_create(ptr::null(), err_buf.as_mut_ptr(), err_buf.len()) };
+    assert!(!handle.is_null());
+
+    let collector = Box::new(EventCollector {
+        events: Mutex::new(Vec::new()),
+    });
+    let collector_ptr = (&*collector as *const EventCollector)
+        .cast_mut()
+        .cast::<c_void>();
+    unsafe {
+        assert_eq!(
+            hogman_mobile_register_event_cb(handle, Some(test_event_cb), collector_ptr),
+            HOGMAN_OK
+        );
+    }
+
+    // Case 1: Pen with ONLY a Sub-Pen scope (no active root scope).
+    let pen_sub_only = GroupId::generate().expect("pen id");
+    let pen_sub_only_hex = CString::new(pen_sub_only.to_hex()).unwrap();
+    let subpen_id = SubPenId::generate().expect("subpen id");
+    let sk = Ed25519SecretKey::generate().expect("sk");
+    let rec = Ed25519SecretKey::generate().expect("rec");
+    let gmk = Gmk::generate().expect("gmk");
+    let sub_cfg_json = CString::new(
+        serde_json::json!({
+            "pen_id": pen_sub_only.to_hex(),
+            "pen_slug": "team",
+            "subpen_id": subpen_id.to_hex(),
+            "subpen_slug": "eng",
+            "pen_apex": "pens.example",
+            "transport_secret_key_hex": hex::encode(sk.as_bytes()),
+            "pk_recovery": rec.public_key().to_hex(),
+            "gmk_hex": hex::encode(gmk.as_bytes()),
+            "allow_relay_disabled": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut sub_port: u16 = 0;
+    unsafe {
+        assert_eq!(
+            hogman_mobile_start_scope(
+                handle,
+                sub_cfg_json.as_ptr(),
+                &mut sub_port,
+                err_buf.as_mut_ptr(),
+                err_buf.len()
+            ),
+            HOGMAN_OK
+        );
+        assert_eq!(
+            hogman_mobile_quarantine_pen(
+                handle,
+                pen_sub_only_hex.as_ptr(),
+                err_buf.as_mut_ptr(),
+                err_buf.len()
+            ),
+            HOGMAN_OK,
+            "quarantine_pen failed: {}",
+            read_err_buf(&err_buf)
+        );
+    }
+    assert!(TcpStream::connect(("127.0.0.1", sub_port)).is_err());
+
+    let snap_ptr = unsafe { hogman_mobile_snapshot_json(handle) };
+    let snap_str = unsafe { CStr::from_ptr(snap_ptr) }.to_str().unwrap().to_owned();
+    unsafe { hogman_mobile_free_string(snap_ptr) };
+    let snap: RuntimeSnapshot = serde_json::from_str(&snap_str).unwrap();
+    let sub_scope = snap.scopes.iter().find(|s| s.scope_id == "team/eng").unwrap();
+    assert!(sub_scope.quarantined);
+    assert!(!sub_scope.has_gmk_in_memory);
+    let pen_snap = snap
+        .pen_identities
+        .iter()
+        .find(|p| p.pen_id == pen_sub_only)
+        .unwrap();
+    assert!(pen_snap.pen_quarantined);
+    assert!(!pen_snap.has_gmk_in_memory);
+    assert!(!pen_snap.endpoint_active);
+
+    // Restarting either Sub-Pen or root scope fails closed with HOGMAN_ERR_QUARANTINED.
+    let mut dummy_port: u16 = 0;
+    unsafe {
+        assert_eq!(
+            hogman_mobile_start_scope(
+                handle,
+                sub_cfg_json.as_ptr(),
+                &mut dummy_port,
+                err_buf.as_mut_ptr(),
+                err_buf.len()
+            ),
+            HOGMAN_ERR_QUARANTINED
+        );
+    }
+
+    // Case 2: Pen whose scope was stopped (zero active scopes), then quarantined by pen_id.
+    let pen_idle = GroupId::generate().expect("pen idle");
+    let pen_idle_hex = CString::new(pen_idle.to_hex()).unwrap();
+    let idle_scope_c = CString::new("idlepen").unwrap();
+    let idle_cfg_json = build_scope_json(pen_idle, "idlepen", Some("idlepen"));
+    let mut idle_port: u16 = 0;
+    unsafe {
+        assert_eq!(
+            hogman_mobile_start_scope(
+                handle,
+                idle_cfg_json.as_ptr(),
+                &mut idle_port,
+                err_buf.as_mut_ptr(),
+                err_buf.len()
+            ),
+            HOGMAN_OK
+        );
+        assert_eq!(hogman_mobile_stop_scope(handle, idle_scope_c.as_ptr()), HOGMAN_OK);
+        assert_eq!(
+            hogman_mobile_quarantine_pen(
+                handle,
+                pen_idle_hex.as_ptr(),
+                err_buf.as_mut_ptr(),
+                err_buf.len()
+            ),
+            HOGMAN_OK
+        );
+        assert_eq!(
+            hogman_mobile_start_scope(
+                handle,
+                idle_cfg_json.as_ptr(),
+                &mut dummy_port,
+                err_buf.as_mut_ptr(),
+                err_buf.len()
+            ),
+            HOGMAN_ERR_QUARANTINED
+        );
+    }
+
+    let captured = collector.events.lock().unwrap();
+    assert!(
+        captured
+            .iter()
+            .any(|e| e.kind == HOGMAN_EVENT_SCOPE_QUARANTINED && e.scope_id == "team/eng")
+    );
+    assert!(
+        captured
+            .iter()
+            .any(|e| e.kind == HOGMAN_EVENT_SCOPE_QUARANTINED && e.scope_id == "team")
+    );
+    assert!(
+        captured
+            .iter()
+            .any(|e| e.kind == HOGMAN_EVENT_SCOPE_QUARANTINED && e.scope_id == "idlepen")
+    );
+    drop(captured);
+
+    unsafe {
+        assert_eq!(
+            hogman_mobile_register_event_cb(handle, None, ptr::null_mut()),
+            HOGMAN_OK
+        );
+        hogman_mobile_destroy(handle);
+    }
+}
+
+struct ReentrantCtx {
+    handle: *mut HogmanMobileHandle,
+    pen_id_hex: CString,
+    stop_code: AtomicI32,
+    quarantine_code: AtomicI32,
+    events_seen: Mutex<Vec<(i32, String)>>,
+}
+
+unsafe extern "C" fn reentrant_event_cb(
+    event_kind: i32,
+    scope_id: *const c_char,
+    _payload_json: *const c_char,
+    user_data: *mut c_void,
+) {
+    let ctx = unsafe { &*(user_data as *const ReentrantCtx) };
+    let scope_str = unsafe { CStr::from_ptr(scope_id) }
+        .to_str()
+        .expect("utf8")
+        .to_owned();
+    ctx.events_seen
+        .lock()
+        .unwrap()
+        .push((event_kind, scope_str.clone()));
+
+    if event_kind == HOGMAN_EVENT_SCOPE_STARTED && scope_str == "reent" {
+        let rc = unsafe { hogman_mobile_stop_scope(ctx.handle, scope_id) };
+        ctx.stop_code.store(rc, Ordering::SeqCst);
+    } else if event_kind == HOGMAN_EVENT_SCOPE_STOPPED && scope_str == "reent" {
+        let mut err_buf = [0 as c_char; 128];
+        let rc = unsafe {
+            hogman_mobile_quarantine_pen(
+                ctx.handle,
+                ctx.pen_id_hex.as_ptr(),
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        ctx.quarantine_code.store(rc, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn ffi_reentrant_callback_calls_blocking_ffi_without_tokio_panic() {
+    let mut err_buf = [0 as c_char; 256];
+    let handle = unsafe { hogman_mobile_create(ptr::null(), err_buf.as_mut_ptr(), err_buf.len()) };
+    assert!(!handle.is_null());
+
+    let pen_id = GroupId::generate().expect("pen id");
+    let ctx = Box::new(ReentrantCtx {
+        handle,
+        pen_id_hex: CString::new(pen_id.to_hex()).unwrap(),
+        stop_code: AtomicI32::new(-999),
+        quarantine_code: AtomicI32::new(-999),
+        events_seen: Mutex::new(Vec::new()),
+    });
+    let ctx_ptr = (&*ctx as *const ReentrantCtx).cast_mut().cast::<c_void>();
+
+    unsafe {
+        assert_eq!(
+            hogman_mobile_register_event_cb(handle, Some(reentrant_event_cb), ctx_ptr),
+            HOGMAN_OK
+        );
+    }
+
+    let cfg_json = build_scope_json(pen_id, "reent", Some("reent"));
+    let mut port: u16 = 0;
+    unsafe {
+        assert_eq!(
+            hogman_mobile_start_scope(
+                handle,
+                cfg_json.as_ptr(),
+                &mut port,
+                err_buf.as_mut_ptr(),
+                err_buf.len()
+            ),
+            HOGMAN_OK,
+            "start_scope failed: {}",
+            read_err_buf(&err_buf)
+        );
+    }
+
+    // Both nested re-entrant blocking FFI calls MUST have succeeded cleanly (no HOGMAN_ERR_PANIC).
+    assert_eq!(ctx.stop_code.load(Ordering::SeqCst), HOGMAN_OK);
+    assert_eq!(ctx.quarantine_code.load(Ordering::SeqCst), HOGMAN_OK);
+
+    let events = ctx.events_seen.lock().unwrap();
+    assert!(events.contains(&(HOGMAN_EVENT_SCOPE_STARTED, "reent".to_owned())));
+    assert!(events.contains(&(HOGMAN_EVENT_SCOPE_STOPPED, "reent".to_owned())));
+    assert!(events.contains(&(HOGMAN_EVENT_SCOPE_QUARANTINED, "reent".to_owned())));
+    drop(events);
+
+    unsafe {
+        assert_eq!(
+            hogman_mobile_register_event_cb(handle, None, ptr::null_mut()),
+            HOGMAN_OK
+        );
+        hogman_mobile_destroy(handle);
+    }
+}
+
+struct DrainBarrierCtx {
+    entered: (Mutex<bool>, Condvar),
+    exited: Arc<AtomicBool>,
+    sentinel: AtomicU64,
+}
+
+unsafe extern "C" fn slow_drain_cb(
+    event_kind: i32,
+    _scope_id: *const c_char,
+    _payload_json: *const c_char,
+    user_data: *mut c_void,
+) {
+    if event_kind != HOGMAN_EVENT_SCOPE_STARTED {
+        return;
+    }
+    let ctx = unsafe { &*(user_data as *const DrainBarrierCtx) };
+    {
+        let (lock, cv) = &ctx.entered;
+        let mut entered = lock.lock().unwrap();
+        *entered = true;
+        cv.notify_all();
+    }
+    // Hold the callback active long enough for the unregister/destroy thread to enter the barrier.
+    std::thread::sleep(Duration::from_millis(80));
+    // Touch heap-owned `user_data` right before returning — would UAF if unregister/destroy
+    // returned early and freed `user_data`.
+    ctx.sentinel.store(0xCAFE_BABE_1234_5678, Ordering::SeqCst);
+    ctx.exited.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn ffi_register_event_cb_null_drains_in_flight_callback() {
+    let handle = unsafe { hogman_mobile_create(ptr::null(), ptr::null_mut(), 0) };
+    assert!(!handle.is_null());
+
+    let exited = Arc::new(AtomicBool::new(false));
+    let ctx = Box::new(DrainBarrierCtx {
+        entered: (Mutex::new(false), Condvar::new()),
+        exited: Arc::clone(&exited),
+        sentinel: AtomicU64::new(0),
+    });
+    let ctx_ptr = (&*ctx as *const DrainBarrierCtx).cast_mut().cast::<c_void>();
+    unsafe {
+        assert_eq!(
+            hogman_mobile_register_event_cb(handle, Some(slow_drain_cb), ctx_ptr),
+            HOGMAN_OK
+        );
+    }
+
+    let handle_addr = handle as usize;
+    let pen_id = GroupId::generate().expect("pen id");
+    let cfg_json = build_scope_json(pen_id, "drain", Some("drain"));
+    let worker = std::thread::spawn(move || {
+        let mut port: u16 = 0;
+        let rc = unsafe {
+            hogman_mobile_start_scope(
+                handle_addr as *mut HogmanMobileHandle,
+                cfg_json.as_ptr(),
+                &mut port,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(rc, HOGMAN_OK);
+    });
+
+    // Wait until the worker thread is actively inside `slow_drain_cb`.
+    {
+        let (lock, cv) = &ctx.entered;
+        let guard = lock.lock().unwrap();
+        let (_g, timeout) = cv
+            .wait_timeout_while(guard, Duration::from_secs(5), |e| !*e)
+            .unwrap();
+        assert!(!timeout.timed_out(), "callback did not enter in time");
+    }
+    assert!(!exited.load(Ordering::SeqCst));
+
+    // Unregistering MUST block until `slow_drain_cb` completely exits!
+    unsafe {
+        assert_eq!(
+            hogman_mobile_register_event_cb(handle, None, ptr::null_mut()),
+            HOGMAN_OK
+        );
+    }
+    assert!(
+        exited.load(Ordering::SeqCst),
+        "register_event_cb(NULL, NULL) returned while callback was still in flight!"
+    );
+    assert_eq!(ctx.sentinel.load(Ordering::SeqCst), 0xCAFE_BABE_1234_5678);
+    // Safe to free `ctx` immediately after unregister returns.
+    drop(ctx);
+
+    worker.join().unwrap();
+    unsafe { hogman_mobile_destroy(handle) };
 }

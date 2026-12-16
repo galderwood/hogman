@@ -1,5 +1,6 @@
 //! `clap` command-line interface definition and command execution for `hogman` V2.
 
+use std::ffi::OsStr;
 use std::io::BufRead;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -321,24 +322,57 @@ pub enum BrowserTarget {
     Firefox,
 }
 
-/// Resolves the default local state directory cleanly without embedding personal paths.
-pub fn default_state_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
+fn resolve_default_state_dir(
+    xdg_state_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(xdg) = xdg_state_home
         && !xdg.is_empty()
     {
-        return PathBuf::from(xdg).join("hogman");
+        return Ok(PathBuf::from(xdg).join("hogman"));
     }
-    if let Some(home) = std::env::var_os("HOME")
+    if let Some(home) = home
         && !home.is_empty()
     {
-        return PathBuf::from(home).join(".hogman");
+        return Ok(PathBuf::from(home).join(".hogman"));
     }
-    std::env::temp_dir().join("hogman-state")
+    bail!(
+        "cannot determine local Hogman state directory: neither XDG_STATE_HOME nor HOME is set \
+         (pass --state-dir or set HOGMAN_STATE_DIR explicitly)"
+    )
+}
+
+/// Resolves the default local state directory cleanly without embedding personal paths
+/// or falling back to world-shared `/tmp`.
+pub fn default_state_dir() -> anyhow::Result<PathBuf> {
+    let xdg = std::env::var_os("XDG_STATE_HOME");
+    let home = std::env::var_os("HOME");
+    #[cfg(windows)]
+    {
+        if xdg.as_deref().is_none_or(|v| v.is_empty())
+            && home.as_deref().is_none_or(|v| v.is_empty())
+        {
+            if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+                && !local_app_data.is_empty()
+            {
+                return Ok(PathBuf::from(local_app_data).join("hogman"));
+            }
+            if let Some(user_profile) = std::env::var_os("USERPROFILE")
+                && !user_profile.is_empty()
+            {
+                return Ok(PathBuf::from(user_profile).join(".hogman"));
+            }
+        }
+    }
+    resolve_default_state_dir(xdg.as_deref(), home.as_deref())
 }
 
 /// Executes a parsed [`Cli`] invocation.
 pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
-    let state_dir = cli.state_dir.unwrap_or_else(default_state_dir);
+    let state_dir = match cli.state_dir {
+        Some(dir) => dir,
+        None => default_state_dir()?,
+    };
     let default_sock = state_dir.join("daemon.sock");
 
     match cli.command {
@@ -1007,5 +1041,31 @@ mod tests {
                 "failed parsing {argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn default_state_dir_errors_when_xdg_and_home_unset_without_tmp_fallback() {
+        assert_eq!(
+            resolve_default_state_dir(Some(OsStr::new("/srv/state")), Some(OsStr::new("/srv/home")))
+                .expect("xdg wins"),
+            PathBuf::from("/srv/state/hogman")
+        );
+        assert_eq!(
+            resolve_default_state_dir(None, Some(OsStr::new("/srv/home"))).expect("home fallback"),
+            PathBuf::from("/srv/home/.hogman")
+        );
+        assert_eq!(
+            resolve_default_state_dir(Some(OsStr::new("")), Some(OsStr::new("/srv/home")))
+                .expect("empty xdg falls back to home"),
+            PathBuf::from("/srv/home/.hogman")
+        );
+
+        let err_none = resolve_default_state_dir(None, None)
+            .expect_err("must fail closed when XDG_STATE_HOME and HOME are unset");
+        assert!(err_none.to_string().contains("XDG_STATE_HOME"));
+
+        let err_empty = resolve_default_state_dir(Some(OsStr::new("")), Some(OsStr::new("")))
+            .expect_err("must fail closed when XDG_STATE_HOME and HOME are empty");
+        assert!(err_empty.to_string().contains("HOGMAN_STATE_DIR"));
     }
 }

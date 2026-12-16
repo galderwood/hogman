@@ -17,6 +17,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -50,6 +52,225 @@ pub const HOSTD_CLOSE_CODE_FROZEN: u32 = 0x484F_5302;
 
 /// Maximum canonical CBOR payload size accepted in a direct push / gossip message (4 MiB).
 pub const MAX_LOG_PUSH_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum concurrent unauthenticated `ALPN_REVOCATION_PUSH` streams accepted by `hostd`.
+pub const MAX_CONCURRENT_REVOCATION_PUSHES: usize = 16;
+
+/// Strict read/write timeout applied to `ALPN_REVOCATION_PUSH` streams (`5 s`).
+pub const DEFAULT_LOG_PUSH_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Small initial buffer allocation cap for incremental framed reads (never pre-allocate 4 MiB).
+const LOG_PUSH_INITIAL_BUF_CAP: usize = 4096;
+
+/// Monotonic nonce for atomic temporary persistence files.
+static PERSIST_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Persisted Layer-0 authority log snapshot stored at `config.authority_log_path`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedAuthorityLog {
+    pub entries_cbor_hex: Vec<String>,
+    #[serde(default)]
+    pub checkpoints_cbor_hex: BTreeMap<u64, String>,
+}
+
+/// Loads a verified [`AuthorityState`] and any persisted checkpoint blobs from a JSON
+/// [`PersistedAuthorityLog`] file on disk.
+pub fn load_authority_log_from_file(
+    path: &Path,
+) -> Result<(AuthorityState, BTreeMap<u64, CheckpointBlob>)> {
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        HostdError::Config(format!(
+            "failed to read authority log {}: {err}",
+            path.display()
+        ))
+    })?;
+    let persisted: PersistedAuthorityLog = serde_json::from_str(&raw).map_err(|err| {
+        HostdError::Config(format!(
+            "failed to parse authority log {}: {err}",
+            path.display()
+        ))
+    })?;
+
+    if persisted.entries_cbor_hex.is_empty() {
+        return Err(HostdError::Config(format!(
+            "authority log {} is empty (missing Genesis entry)",
+            path.display()
+        )));
+    }
+
+    let mut decoded_entries = Vec::with_capacity(persisted.entries_cbor_hex.len());
+    for entry_hex in &persisted.entries_cbor_hex {
+        let entry_bytes = hex::decode(entry_hex).map_err(|err| {
+            HostdError::Config(format!("invalid authority log entry hex: {err}"))
+        })?;
+        decoded_entries.push(SignedLogEntry::from_canonical_cbor(&entry_bytes)?);
+    }
+
+    let mut checkpoints = BTreeMap::new();
+    for (&seq, bhex) in &persisted.checkpoints_cbor_hex {
+        let bbytes = hex::decode(bhex).map_err(|err| {
+            HostdError::Config(format!("invalid checkpoint blob hex at seq {seq}: {err}"))
+        })?;
+        checkpoints.insert(seq, CheckpointBlob::from_canonical_cbor(&bbytes)?);
+    }
+
+    let is_contiguous = decoded_entries
+        .iter()
+        .enumerate()
+        .all(|(idx, e)| e.body.seq == (idx as u64) + 1);
+
+    let state = if is_contiguous {
+        let mut iter = decoded_entries.into_iter();
+        let genesis = iter.next().expect("checked non-empty");
+        let mut state = AuthorityState::from_genesis(genesis)?;
+        for entry in iter {
+            let blob = checkpoints.get(&entry.body.seq).cloned();
+            state.apply_entry(entry, blob)?;
+        }
+        state
+    } else {
+        // Compacted spine + checkpoint + tail layout.
+        let genesis = decoded_entries[0].clone();
+        let cp_idx = decoded_entries
+            .iter()
+            .enumerate()
+            .skip(1)
+            .rfind(|(_, e)| {
+                matches!(e.body.op, LogOp::EmitCheckpoint(_))
+                    && checkpoints.contains_key(&e.body.seq)
+            })
+            .map(|(idx, _)| idx)
+            .ok_or_else(|| {
+                HostdError::Config(format!(
+                    "compacted authority log {} missing checkpoint entry/blob",
+                    path.display()
+                ))
+            })?;
+        let spine_entries = &decoded_entries[1..cp_idx];
+        let cp_entry = &decoded_entries[cp_idx];
+        let cp_blob = checkpoints.get(&cp_entry.body.seq).ok_or_else(|| {
+            HostdError::Config(format!(
+                "missing checkpoint blob for seq {}",
+                cp_entry.body.seq
+            ))
+        })?;
+        let tail_entries: Vec<(SignedLogEntry, Option<CheckpointBlob>)> = decoded_entries
+            [cp_idx + 1..]
+            .iter()
+            .cloned()
+            .map(|e| {
+                let b = checkpoints.get(&e.body.seq).cloned();
+                (e, b)
+            })
+            .collect();
+        AuthorityState::from_spine_and_checkpoint_strict(
+            &genesis,
+            spine_entries,
+            cp_entry,
+            cp_blob,
+            &tail_entries,
+        )?
+    };
+
+    Ok((state, checkpoints))
+}
+
+/// Loads a verified [`AuthorityState`] from `path`.
+pub fn load_authority_state_from_file(path: &Path) -> Result<AuthorityState> {
+    load_authority_log_from_file(path).map(|(state, _)| state)
+}
+
+/// Builds a serializable [`PersistedAuthorityLog`] snapshot from `state` and any retained
+/// checkpoint blobs.
+fn build_persisted_authority_log(
+    state: &AuthorityState,
+    extra_checkpoints: &BTreeMap<u64, CheckpointBlob>,
+) -> Result<PersistedAuthorityLog> {
+    let mut entries_cbor_hex = Vec::new();
+    let mut checkpoints_cbor_hex = BTreeMap::new();
+    let latest_cp = state.checkpoint();
+
+    for seq in 1..=state.head_seq() {
+        let Some(entry) = state.entry(seq) else {
+            continue;
+        };
+        entries_cbor_hex.push(hex::encode(entry.to_canonical_cbor()?));
+        if matches!(entry.body.op, LogOp::EmitCheckpoint(_)) {
+            let blob_opt = latest_cp
+                .filter(|cp| cp.blob.seq == seq)
+                .map(|cp| &cp.blob)
+                .or_else(|| extra_checkpoints.get(&seq));
+            if let Some(blob) = blob_opt {
+                checkpoints_cbor_hex.insert(seq, hex::encode(blob.to_canonical_cbor()?));
+            }
+        }
+    }
+
+    Ok(PersistedAuthorityLog {
+        entries_cbor_hex,
+        checkpoints_cbor_hex,
+    })
+}
+
+/// Atomically persists a [`PersistedAuthorityLog`] via `write-temp + fsync + rename`
+/// with strict `0600` file permissions on Unix.
+pub fn save_authority_log_atomic(path: &Path, persisted: &PersistedAuthorityLog) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(persisted).map_err(|err| {
+        HostdError::Protocol(format!("failed to serialize persisted authority log: {err}"))
+    })?;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("authority.log");
+    let nonce = PERSIST_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{base_name}.tmp.{}.{nonce}", std::process::id()));
+
+    let write_res: std::io::Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        #[cfg(unix)]
+        {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(HostdError::Io(err));
+    }
+    Ok(())
+}
+
+/// Atomically writes `state` to `path` (`write-temp + fsync + rename`, `0600` on Unix).
+pub fn save_authority_state_to_file(path: &Path, state: &AuthorityState) -> Result<()> {
+    let persisted = build_persisted_authority_log(state, &BTreeMap::new())?;
+    save_authority_log_atomic(path, &persisted)
+}
 
 /// Access scope enforced by [`AclController`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -123,9 +344,14 @@ impl RegisteredSession {
             if self.token.is_cancelled() {
                 handle.abort();
             } else {
+                handles.retain(|h| !h.is_finished());
                 handles.push(handle);
             }
         }
+    }
+
+    fn abort_handle_count(&self) -> usize {
+        self.abort_handles.lock().map(|h| h.len()).unwrap_or(0)
     }
 }
 
@@ -165,9 +391,14 @@ impl SessionCancellationGuard {
     }
 
     /// Attaches an upstream request `AbortHandle` that will be aborted immediately if
-    /// this session is kicked.
+    /// this session is kicked. Finished handles are pruned before insertion.
     pub fn attach_abort_handle(&self, handle: AbortHandle) {
         self.session.attach_abort(handle);
+    }
+
+    /// Returns the number of currently tracked `AbortHandle`s on this session.
+    pub fn active_abort_handle_count(&self) -> usize {
+        self.session.abort_handle_count()
     }
 
     /// Returns the authenticated peer public key bound to this session.
@@ -223,12 +454,19 @@ pub struct ApplyOutcome {
     pub ack: Option<RevocationAck>,
 }
 
+struct AuthorityRuntimeState {
+    state: AuthorityState,
+    checkpoint_blobs: BTreeMap<u64, CheckpointBlob>,
+}
+
 /// Thread-safe Layer-0 authority & instant revocation controller for one pen.
 pub struct AclController {
     group_id: GroupId,
     host_pubkey: Ed25519PublicKey,
     host_sk: Option<Ed25519SecretKey>,
-    state: RwLock<AuthorityState>,
+    state: RwLock<AuthorityRuntimeState>,
+    authority_log_path: Option<PathBuf>,
+    persist_lock: tokio::sync::Mutex<()>,
     sessions: DashMap<(Ed25519PublicKey, AclScope), DashMap<u64, Arc<RegisteredSession>>>,
     connections: DashMap<Ed25519PublicKey, DashMap<u64, Arc<dyn ConnectionCloser>>>,
     next_id: AtomicU64,
@@ -243,6 +481,7 @@ impl fmt::Debug for AclController {
         f.debug_struct("AclController")
             .field("group_id", &self.group_id)
             .field("host_pubkey", &hex::encode(self.host_pubkey.as_bytes()))
+            .field("authority_log_path", &self.authority_log_path)
             .field("self_revoked", &self.is_self_revoked())
             .field("active_session_buckets", &self.sessions.len())
             .field("active_connection_peers", &self.connections.len())
@@ -260,12 +499,44 @@ impl AclController {
         host_pubkey: Ed25519PublicKey,
         host_sk: Option<Ed25519SecretKey>,
     ) -> Result<Arc<Self>> {
+        Self::with_persistence_path(state, host_pubkey, host_sk, None)
+    }
+
+    /// Creates a new [`AclController`] with an optional durable `authority_log_path`.
+    ///
+    /// When `authority_log_path` is `Some(path)`, every applied Layer-0 entry (from SSE watch,
+    /// direct Owner LAN push, or peer gossip) is atomically persisted via
+    /// `write-temp + fsync + rename` (`0600` on Unix) BEFORE emitting a signed [`RevocationAck`].
+    pub fn with_persistence_path(
+        state: AuthorityState,
+        host_pubkey: Ed25519PublicKey,
+        host_sk: Option<Ed25519SecretKey>,
+        authority_log_path: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
         if let Some(ref sk) = host_sk
             && sk.public_key() != host_pubkey
         {
             return Err(HostdError::Config(
                 "host signing key does not match host_pubkey".to_owned(),
             ));
+        }
+
+        let mut checkpoint_blobs = BTreeMap::new();
+        if let Some(ref path) = authority_log_path
+            && path.exists()
+            && let Ok((_, disk_cps)) = load_authority_log_from_file(path)
+        {
+            for (seq, blob) in disk_cps {
+                if state
+                    .entry(seq)
+                    .is_some_and(|e| matches!(e.body.op, LogOp::EmitCheckpoint(_)))
+                {
+                    checkpoint_blobs.insert(seq, blob);
+                }
+            }
+        }
+        if let Some(cp) = state.checkpoint() {
+            checkpoint_blobs.insert(cp.blob.seq, cp.blob.clone());
         }
 
         let group_id = state.group_id();
@@ -280,7 +551,12 @@ impl AclController {
             group_id,
             host_pubkey,
             host_sk,
-            state: RwLock::new(state),
+            state: RwLock::new(AuthorityRuntimeState {
+                state,
+                checkpoint_blobs,
+            }),
+            authority_log_path,
+            persist_lock: tokio::sync::Mutex::new(()),
             sessions: DashMap::new(),
             connections: DashMap::new(),
             next_id: AtomicU64::new(1),
@@ -289,6 +565,11 @@ impl AclController {
             latest_ack: std::sync::RwLock::new(None),
             ack_tx,
         }))
+    }
+
+    /// Returns the configured durable persistence path, if any.
+    pub fn authority_log_path(&self) -> Option<&Path> {
+        self.authority_log_path.as_deref()
     }
 
     /// Returns this pen's `GroupId`.
@@ -323,12 +604,12 @@ impl AclController {
 
     /// Returns the current applied Layer-0 head `seq`.
     pub async fn head_seq(&self) -> u64 {
-        self.state.read().await.head_seq()
+        self.state.read().await.state.head_seq()
     }
 
     /// Returns whether the pen is currently frozen due to active-epoch equivocation.
     pub async fn is_frozen(&self) -> bool {
-        self.state.read().await.is_frozen()
+        self.state.read().await.state.is_frozen()
     }
 
     /// Checks whether `peer` is currently authorized for `scope` against `AuthorityState`.
@@ -393,8 +674,8 @@ impl AclController {
 
         // Step 2: Acquire read lock and verify ACL.
         let auth_result = {
-            let state = self.state.read().await;
-            self.check_peer_scope_locked(&state, &peer, scope)
+            let runtime = self.state.read().await;
+            self.check_peer_scope_locked(&runtime.state, &peer, scope)
         };
 
         // Step 3: Fail closed if ACL denied OR if a concurrent kick already fired!
@@ -435,8 +716,8 @@ impl AclController {
 
         // Step 2: Check Root-Pen authorization.
         let auth_result = {
-            let state = self.state.read().await;
-            self.check_peer_scope_locked(&state, &peer, AclScope::RootPen)
+            let runtime = self.state.read().await;
+            self.check_peer_scope_locked(&runtime.state, &peer, AclScope::RootPen)
         };
 
         if let Err(err) = auth_result {
@@ -475,13 +756,45 @@ impl AclController {
         }
     }
 
+    /// Atomically persists the latest reduced Layer-0 log to `authority_log_path` if configured.
+    ///
+    /// Serialized behind `persist_lock` and snapshots live state while holding `persist_lock`,
+    /// guaranteeing monotonic disk durability (`write-temp + fsync + rename`, `0600` on Unix).
+    async fn persist_current_state_if_configured(&self) -> Result<()> {
+        let Some(ref path) = self.authority_log_path else {
+            return Ok(());
+        };
+        let _persist_guard = self.persist_lock.lock().await;
+        let persisted = {
+            let runtime = self.state.read().await;
+            build_persisted_authority_log(&runtime.state, &runtime.checkpoint_blobs)?
+        };
+        let target_path = path.clone();
+        tokio::task::spawn_blocking(move || save_authority_log_atomic(&target_path, &persisted))
+            .await
+            .map_err(|err| HostdError::Io(std::io::Error::other(err)))??;
+        Ok(())
+    }
+
     /// Applies one verified Layer-0 [`SignedLogEntry`], immediately enforces any resulting
-    /// Sub-Pen or Root-Pen kicks, and emits a signed [`RevocationAck`] receipt.
+    /// Sub-Pen kicks, Root-Pen kicks, or active-epoch equivocation freeze, atomically persists
+    /// to `authority_log_path` (if configured), and emits a signed [`RevocationAck`] receipt.
     pub async fn apply_log_entry(
         &self,
         entry: SignedLogEntry,
         checkpoint_blob: Option<CheckpointBlob>,
     ) -> Result<ApplyOutcome> {
+        self.apply_log_entry_inner(entry, checkpoint_blob, false)
+            .await?
+            .ok_or_else(|| HostdError::Protocol("unexpected skipped entry".to_owned()))
+    }
+
+    async fn apply_log_entry_inner(
+        &self,
+        entry: SignedLogEntry,
+        checkpoint_blob: Option<CheckpointBlob>,
+        skip_existing_or_retired: bool,
+    ) -> Result<Option<ApplyOutcome>> {
         let (
             seq,
             entry_hash,
@@ -492,7 +805,64 @@ impl AclController {
             is_frozen_now,
             self_revoked_now,
         ) = {
-            let mut state = self.state.write().await;
+            let mut runtime = self.state.write().await;
+            let state = &mut runtime.state;
+            let prev_frozen = state.is_frozen();
+
+            // When called from `ingest_log_batch` (SSE watch, direct push, or peer gossip),
+            // fold the `seq <= head_seq` check inside the SINGLE `state.write()` critical
+            // section so concurrent streams never race or abort valid trailing entries.
+            if skip_existing_or_retired && entry.body.seq <= state.head_seq() {
+                let is_rotate_owner = matches!(entry.body.op, LogOp::RotateOwner(_));
+                let is_duplicate_rotate = is_rotate_owner
+                    && entry.body.owner_epoch == state.owner_epoch()
+                    && entry
+                        .entry_hash()
+                        .ok()
+                        .is_some_and(|h| state.entry_hash(entry.body.seq) == Some(h));
+
+                if !is_rotate_owner || is_duplicate_rotate {
+                    let conflict = state.observe_conflicting_entry(&entry);
+                    let froze_now = !prev_frozen && state.is_frozen();
+                    match conflict {
+                        Ok(EquivocationOutcome::Identical)
+                        | Ok(EquivocationOutcome::IgnoredRetiredEpoch { .. }) => {
+                            return Ok(None);
+                        }
+                        Ok(EquivocationOutcome::Frozen { owner_epoch, seq }) => {
+                            drop(runtime);
+                            warn!(
+                                owner_epoch,
+                                seq, "equivocation proven via gossip/push; freezing pen"
+                            );
+                            self.cancel_all_sessions_and_connections(
+                                HOSTD_CLOSE_CODE_FROZEN,
+                                b"pen frozen due to equivocation",
+                            );
+                            return Err(HostdError::Dag(DagError::Equivocation {
+                                owner_epoch,
+                                seq,
+                            }));
+                        }
+                        Err(err) => {
+                            let should_cancel =
+                                matches!(err, DagError::Equivocation { .. }) || froze_now;
+                            drop(runtime);
+                            if should_cancel {
+                                warn!(
+                                    %err,
+                                    "equivocation detected while inspecting entry; terminating all active peer sessions"
+                                );
+                                self.cancel_all_sessions_and_connections(
+                                    HOSTD_CLOSE_CODE_FROZEN,
+                                    b"pen frozen due to equivocation",
+                                );
+                            }
+                            return Err(HostdError::Dag(err));
+                        }
+                    }
+                }
+            }
 
             // Snapshot authorized peers and Sub-Pen memberships prior to reduction.
             let prev_active: BTreeSet<Ed25519PublicKey> = state
@@ -503,9 +873,27 @@ impl AclController {
                 .collect();
             let prev_subpens: BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>> =
                 state.subpen_members().clone();
-            let prev_frozen = state.is_frozen();
 
-            let entry_hash = state.apply_entry(entry, checkpoint_blob)?;
+            let blob_to_store = checkpoint_blob.clone();
+            let entry_hash = match state.apply_entry(entry, checkpoint_blob) {
+                Ok(h) => h,
+                Err(err) => {
+                    let should_cancel = matches!(err, DagError::Equivocation { .. })
+                        || (!prev_frozen && state.is_frozen());
+                    drop(runtime);
+                    if should_cancel {
+                        warn!(
+                            %err,
+                            "active-epoch equivocation detected in apply_log_entry; terminating all active peer sessions"
+                        );
+                        self.cancel_all_sessions_and_connections(
+                            HOSTD_CLOSE_CODE_FROZEN,
+                            b"pen frozen due to equivocation",
+                        );
+                    }
+                    return Err(HostdError::Dag(err));
+                }
+            };
 
             let post_active: BTreeSet<Ed25519PublicKey> = state
                 .active_devices()
@@ -535,15 +923,38 @@ impl AclController {
                 }
             }
 
+            let head_seq = state.head_seq();
+            let owner_epoch = state.owner_epoch();
             let is_frozen_now = state.is_frozen();
             let became_frozen = !prev_frozen && is_frozen_now;
             let self_revoked_now = state.revoked_pubkeys().contains(&self.host_pubkey)
                 || !state.active_devices().contains_key(&self.host_pubkey);
 
+            let valid_cp_seqs: BTreeSet<u64> = (1..=head_seq)
+                .filter(|&s| {
+                    state
+                        .entry(s)
+                        .is_some_and(|e| matches!(e.body.op, LogOp::EmitCheckpoint(_)))
+                })
+                .collect();
+            let latest_cp = state.checkpoint().map(|cp| (cp.blob.seq, cp.blob.clone()));
+
+            runtime
+                .checkpoint_blobs
+                .retain(|s, _| valid_cp_seqs.contains(s));
+            if let Some(blob) = blob_to_store
+                && valid_cp_seqs.contains(&head_seq)
+            {
+                runtime.checkpoint_blobs.insert(head_seq, blob);
+            }
+            if let Some((cp_seq, cp_blob)) = latest_cp {
+                runtime.checkpoint_blobs.insert(cp_seq, cp_blob);
+            }
+
             (
-                state.head_seq(),
+                head_seq,
                 entry_hash,
-                state.owner_epoch(),
+                owner_epoch,
                 root_kicked,
                 subpen_kicked,
                 became_frozen,
@@ -581,9 +992,13 @@ impl AclController {
             );
         }
 
+        // Atomically persist updated log (write-temp + fsync + rename, 0600 on Unix)
+        // BEFORE signing and emitting RevocationAck!
+        self.persist_current_state_if_configured().await?;
+
         let ack = self.sign_and_publish_ack(owner_epoch, seq, entry_hash)?;
 
-        Ok(ApplyOutcome {
+        Ok(Some(ApplyOutcome {
             seq,
             entry_hash,
             root_kicked_peers,
@@ -591,7 +1006,7 @@ impl AclController {
             pen_frozen: is_frozen_now,
             self_revoked: self_revoked_now,
             ack,
-        })
+        }))
     }
 
     /// Immediately cancels ALL active sessions for `(peer, SubPen(subpen_id))` ONLY.
@@ -705,45 +1120,20 @@ impl AclController {
     ) -> Result<(Vec<ApplyOutcome>, Option<RevocationAck>)> {
         let mut outcomes = Vec::new();
         for (entry, blob) in items {
-            let is_rotate_owner = matches!(entry.body.op, LogOp::RotateOwner(_));
-            let current_seq = self.head_seq().await;
-
-            if !is_rotate_owner && entry.body.seq <= current_seq {
-                let outcome = {
-                    let mut state = self.state.write().await;
-                    state.observe_conflicting_entry(&entry)
-                };
-                match outcome {
-                    Ok(EquivocationOutcome::Identical)
-                    | Ok(EquivocationOutcome::IgnoredRetiredEpoch { .. }) => {
-                        continue;
-                    }
-                    Ok(EquivocationOutcome::Frozen { owner_epoch, seq }) => {
-                        warn!(
-                            owner_epoch,
-                            seq, "equivocation proven via gossip/push; freezing pen"
-                        );
-                        self.cancel_all_sessions_and_connections(
-                            HOSTD_CLOSE_CODE_FROZEN,
-                            b"pen frozen due to equivocation",
-                        );
-                        return Err(HostdError::Dag(DagError::Equivocation { owner_epoch, seq }));
-                    }
-                    Err(err) => {
-                        return Err(HostdError::Dag(err));
-                    }
-                }
+            if let Some(res) = self.apply_log_entry_inner(entry, blob, true).await? {
+                outcomes.push(res);
             }
-
-            let res = self.apply_log_entry(entry, blob).await?;
-            outcomes.push(res);
         }
 
         let ack = if let Some(last) = outcomes.last().and_then(|o| o.ack.clone()) {
             Some(last)
         } else {
-            let state = self.state.read().await;
-            self.sign_and_publish_ack(state.owner_epoch(), state.head_seq(), state.head_hash())?
+            let runtime = self.state.read().await;
+            self.sign_and_publish_ack(
+                runtime.state.owner_epoch(),
+                runtime.state.head_seq(),
+                runtime.state.head_hash(),
+            )?
         };
 
         Ok((outcomes, ack))
@@ -832,23 +1222,72 @@ impl LogPushItem {
     }
 }
 
-/// Handles one direct Owner->`hostd` signed log push stream (LAN or QUIC `ALPN_REVOCATION_PUSH`),
-/// applying self-verifying entries and writing back a signed [`RevocationAck`] receipt.
-pub async fn handle_direct_log_push_stream<S>(acl: &AclController, mut stream: S) -> Result<()>
+/// Reads a `[u32_be frame_len][payload]` frame incrementally into `buf` with a strict
+/// read timeout and small initial capacity (`frame_len.min(4096)`), preventing
+/// unauthenticated 4 MiB pre-allocation DoS on stalled streams.
+pub async fn read_bounded_frame_into<R>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_len: usize,
+    read_timeout: Duration,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    tokio::time::timeout(read_timeout, async {
+        let mut len_buf = [0u8; 4];
+        reader.read_exact(&mut len_buf).await?;
+        let frame_len = u32::from_be_bytes(len_buf) as usize;
+        if frame_len == 0 || frame_len > max_len {
+            return Err(HostdError::Protocol(format!(
+                "invalid direct log push frame length {frame_len}"
+            )));
+        }
+
+        buf.clear();
+        buf.reserve(frame_len.min(LOG_PUSH_INITIAL_BUF_CAP));
+        let mut limited = reader.take(frame_len as u64);
+        limited.read_to_end(buf).await?;
+        if buf.len() != frame_len {
+            return Err(HostdError::Protocol(format!(
+                "truncated direct log push frame: expected {frame_len} bytes, got {}",
+                buf.len()
+            )));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| {
+        HostdError::Protocol(format!(
+            "direct log push read timed out after {} ms",
+            read_timeout.as_millis()
+        ))
+    })?
+}
+
+/// Handles one direct Owner->`hostd` signed log push stream (LAN or QUIC `ALPN_REVOCATION_PUSH`)
+/// with a strict [`DEFAULT_LOG_PUSH_READ_TIMEOUT`] (`5 s`) read timeout and bounded incremental
+/// buffering, applying self-verifying entries and writing back a signed [`RevocationAck`].
+pub async fn handle_direct_log_push_stream<S>(acl: &AclController, stream: S) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let frame_len = u32::from_be_bytes(len_buf) as usize;
-    if frame_len == 0 || frame_len > MAX_LOG_PUSH_FRAME_BYTES {
-        return Err(HostdError::Protocol(format!(
-            "invalid direct log push frame length {frame_len}"
-        )));
-    }
+    handle_direct_log_push_stream_with_timeout(acl, stream, DEFAULT_LOG_PUSH_READ_TIMEOUT).await
+}
 
-    let mut payload = vec![0u8; frame_len];
-    stream.read_exact(&mut payload).await?;
+/// Same as [`handle_direct_log_push_stream`] with a caller-specified read/write timeout.
+pub async fn handle_direct_log_push_stream_with_timeout<S>(
+    acl: &AclController,
+    mut stream: S,
+    read_timeout: Duration,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut payload = Vec::new();
+    read_bounded_frame_into(&mut stream, &mut payload, MAX_LOG_PUSH_FRAME_BYTES, read_timeout)
+        .await?;
+
     let req: LogPushRequest = serde_json::from_slice(&payload)
         .map_err(|err| HostdError::Protocol(format!("invalid LogPushRequest JSON: {err}")))?;
 
@@ -872,9 +1311,14 @@ where
         .map_err(|err| HostdError::Protocol(format!("failed to encode LogPushResponse: {err}")))?;
     let resp_len = u32::try_from(resp_bytes.len())
         .map_err(|_| HostdError::Protocol("LogPushResponse exceeds u32 length".to_owned()))?;
-    stream.write_all(&resp_len.to_be_bytes()).await?;
-    stream.write_all(&resp_bytes).await?;
-    stream.flush().await?;
+    tokio::time::timeout(read_timeout, async {
+        stream.write_all(&resp_len.to_be_bytes()).await?;
+        stream.write_all(&resp_bytes).await?;
+        stream.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| HostdError::Protocol("direct log push response write timed out".to_owned()))??;
     Ok(())
 }
 
@@ -896,16 +1340,14 @@ where
     stream.write_all(&req_bytes).await?;
     stream.flush().await?;
 
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let resp_len = u32::from_be_bytes(len_buf) as usize;
-    if resp_len == 0 || resp_len > MAX_LOG_PUSH_FRAME_BYTES {
-        return Err(HostdError::Protocol(format!(
-            "invalid LogPushResponse frame length {resp_len}"
-        )));
-    }
-    let mut resp_buf = vec![0u8; resp_len];
-    stream.read_exact(&mut resp_buf).await?;
+    let mut resp_buf = Vec::new();
+    read_bounded_frame_into(
+        &mut stream,
+        &mut resp_buf,
+        MAX_LOG_PUSH_FRAME_BYTES,
+        DEFAULT_LOG_PUSH_READ_TIMEOUT,
+    )
+    .await?;
     let resp: LogPushResponse = serde_json::from_slice(&resp_buf)
         .map_err(|err| HostdError::Protocol(format!("invalid LogPushResponse JSON: {err}")))?;
 

@@ -31,6 +31,7 @@ use futures_util::stream;
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::body::Frame;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
@@ -98,6 +99,21 @@ impl ConfinedFolderServer {
         raw_uri_path: &str,
         req_headers: &HeaderMap,
         cancel: CancellationToken,
+    ) -> Response<HostdBody> {
+        self.serve_request_with_permit(method, raw_uri_path, req_headers, cancel, None)
+            .await
+    }
+
+    /// Serves a single `GET` or `HEAD` request against the confined folder, holding
+    /// `share_permit` inside any streaming file body for its entire lifetime until EOF
+    /// or cancellation.
+    pub async fn serve_request_with_permit(
+        &self,
+        method: &Method,
+        raw_uri_path: &str,
+        req_headers: &HeaderMap,
+        cancel: CancellationToken,
+        share_permit: Option<OwnedSemaphorePermit>,
     ) -> Response<HostdBody> {
         if *method != Method::GET && *method != Method::HEAD {
             let mut resp = plain_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
@@ -234,7 +250,7 @@ impl ConfinedFolderServer {
                 let body = if is_head || length == 0 {
                     empty_body()
                 } else {
-                    stream_bounded_file(file, start, length, cancel)
+                    stream_bounded_file(file, start, length, cancel, share_permit)
                 };
 
                 builder.body(body).expect("file response build")
@@ -654,12 +670,14 @@ pub fn parse_single_byte_range(
     }
 }
 
-/// Streams exactly `length` bytes starting at `offset` in bounded `64 KiB` chunks.
+/// Streams exactly `length` bytes starting at `offset` in bounded `64 KiB` chunks,
+/// holding `share_permit` inside the stream state for the entire streaming body lifetime.
 fn stream_bounded_file(
     mut file: std::fs::File,
     offset: u64,
     length: u64,
     cancel: CancellationToken,
+    share_permit: Option<OwnedSemaphorePermit>,
 ) -> HostdBody {
     let seek_res = if offset > 0 {
         file.seek(SeekFrom::Start(offset))
@@ -668,44 +686,53 @@ fn stream_bounded_file(
     };
 
     if let Err(err) = seek_res {
+        drop(share_permit);
         return stream::once(async move { Err(HostdError::Io(err)) })
             .pipe_to_box_body();
     }
 
-    let state = (Some(file), length, cancel);
-    let body_stream = stream::unfold(state, |(file_opt, remaining, cancel)| async move {
-        if remaining == 0 || cancel.is_cancelled() {
-            return None;
-        }
-        let mut file = file_opt?;
-        let to_read = remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
-        let read_res = tokio::task::spawn_blocking(move || {
-            let mut buf = vec![0u8; to_read];
-            let n = file.read(&mut buf)?;
-            buf.truncate(n);
-            Ok::<(std::fs::File, Vec<u8>), io::Error>((file, buf))
-        })
-        .await;
-
-        match read_res {
-            Ok(Ok((file, buf))) => {
-                if buf.is_empty() {
-                    None
-                } else {
-                    let next_rem = remaining.saturating_sub(buf.len() as u64);
-                    Some((
-                        Ok(Frame::data(Bytes::from(buf))),
-                        (Some(file), next_rem, cancel),
-                    ))
-                }
+    let state = (Some(file), length, cancel, share_permit);
+    let body_stream = stream::unfold(
+        state,
+        |(file_opt, remaining, cancel, share_permit)| async move {
+            if remaining == 0 || cancel.is_cancelled() {
+                drop(share_permit);
+                return None;
             }
-            Ok(Err(err)) => Some((Err(HostdError::Io(err)), (None, 0, cancel))),
-            Err(err) => Some((
-                Err(HostdError::Io(io::Error::other(err))),
-                (None, 0, cancel),
-            )),
-        }
-    });
+            let Some(mut file) = file_opt else {
+                drop(share_permit);
+                return None;
+            };
+            let to_read = remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
+            let read_res = tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0u8; to_read];
+                let n = file.read(&mut buf)?;
+                buf.truncate(n);
+                Ok::<(std::fs::File, Vec<u8>), io::Error>((file, buf))
+            })
+            .await;
+
+            match read_res {
+                Ok(Ok((file, buf))) => {
+                    if buf.is_empty() {
+                        drop(share_permit);
+                        None
+                    } else {
+                        let next_rem = remaining.saturating_sub(buf.len() as u64);
+                        Some((
+                            Ok(Frame::data(Bytes::from(buf))),
+                            (Some(file), next_rem, cancel, share_permit),
+                        ))
+                    }
+                }
+                Ok(Err(err)) => Some((Err(HostdError::Io(err)), (None, 0, cancel, share_permit))),
+                Err(err) => Some((
+                    Err(HostdError::Io(io::Error::other(err))),
+                    (None, 0, cancel, share_permit),
+                )),
+            }
+        },
+    );
 
     BodyExt::boxed(StreamBody::new(body_stream))
 }

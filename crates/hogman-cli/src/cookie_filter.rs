@@ -54,13 +54,15 @@ pub struct CookieDiscardStream<S> {
     out_pos: usize,
     prefix: [u8; 7],
     prefix_len: usize,
+    request_line: Vec<u8>,
+    is_ws_upgrade_request_line: bool,
     current_header: Vec<u8>,
     non_cookie_bytes: usize,
     discarded_cookie_bytes: usize,
     total_discarded_cookie_bytes: u64,
     content_length: Option<u64>,
-    saw_upgrade: bool,
-    saw_chunked: bool,
+    upgrade_is_websocket: Option<bool>,
+    saw_connection_upgrade: bool,
 }
 
 impl<S> fmt::Debug for CookieDiscardStream<S> {
@@ -98,13 +100,15 @@ impl<S> CookieDiscardStream<S> {
             out_pos: 0,
             prefix: [0u8; 7],
             prefix_len: 0,
+            request_line: Vec::with_capacity(64),
+            is_ws_upgrade_request_line: false,
             current_header: Vec::with_capacity(256),
             non_cookie_bytes: 0,
             discarded_cookie_bytes: 0,
             total_discarded_cookie_bytes: 0,
             content_length: None,
-            saw_upgrade: false,
-            saw_chunked: false,
+            upgrade_is_websocket: None,
+            saw_connection_upgrade: false,
         }
     }
 
@@ -143,7 +147,11 @@ impl<S> CookieDiscardStream<S> {
     }
 
     fn finish_headers(&mut self) {
-        if self.saw_upgrade || self.saw_chunked {
+        let valid_ws_upgrade = self.is_ws_upgrade_request_line
+            && self.upgrade_is_websocket == Some(true)
+            && self.saw_connection_upgrade
+            && self.content_length.is_none_or(|n| n == 0);
+        if valid_ws_upgrade {
             self.state = FilterState::Passthrough;
         } else if let Some(len) = self.content_length.filter(|&n| n > 0) {
             self.state = FilterState::Body { remaining: len };
@@ -155,24 +163,43 @@ impl<S> CookieDiscardStream<S> {
     fn reset_for_next_request(&mut self) {
         self.state = FilterState::RequestLine;
         self.prefix_len = 0;
+        self.request_line.clear();
+        self.is_ws_upgrade_request_line = false;
         self.current_header.clear();
         self.non_cookie_bytes = 0;
         self.discarded_cookie_bytes = 0;
         self.content_length = None;
-        self.saw_upgrade = false;
-        self.saw_chunked = false;
+        self.upgrade_is_websocket = None;
+        self.saw_connection_upgrade = false;
     }
 
     fn inspect_completed_header(&mut self) -> io::Result<()> {
         let line = trim_line_ending(&self.current_header);
         if let Some(colon) = line.iter().position(|&b| b == b':') {
-            let name = &line[..colon];
+            let raw_name = &line[..colon];
+            let trimmed_name = trim_ascii_ows(raw_name);
             let val_bytes = trim_ascii_ows(&line[colon + 1..]);
-            if name.eq_ignore_ascii_case(b"upgrade") && !val_bytes.is_empty() {
-                self.saw_upgrade = true;
-            } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-                self.saw_chunked = true;
-            } else if name.eq_ignore_ascii_case(b"content-length") {
+            if trimmed_name.eq_ignore_ascii_case(b"transfer-encoding") {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "Transfer-Encoding header is not permitted on local Admin UI requests",
+                ));
+            } else if raw_name.eq_ignore_ascii_case(b"upgrade") {
+                if val_bytes.eq_ignore_ascii_case(b"websocket") {
+                    if self.upgrade_is_websocket.is_none() {
+                        self.upgrade_is_websocket = Some(true);
+                    }
+                } else {
+                    self.upgrade_is_websocket = Some(false);
+                }
+            } else if raw_name.eq_ignore_ascii_case(b"connection") {
+                if val_bytes
+                    .split(|&b| b == b',')
+                    .any(|tok| trim_ascii_ows(tok).eq_ignore_ascii_case(b"upgrade"))
+                {
+                    self.saw_connection_upgrade = true;
+                }
+            } else if trimmed_name.eq_ignore_ascii_case(b"content-length") {
                 let val_str = std::str::from_utf8(val_bytes).map_err(|_| {
                     io::Error::new(ErrorKind::InvalidData, "invalid Content-Length header")
                 })?;
@@ -205,6 +232,11 @@ impl<S> CookieDiscardStream<S> {
                         self.charge_non_cookie(copy_end - start)?;
                         self.out_buf
                             .extend_from_slice(&self.raw_buf[start..copy_end]);
+                        self.request_line
+                            .extend_from_slice(&self.raw_buf[start..copy_end]);
+                        self.is_ws_upgrade_request_line =
+                            is_exact_ws_upgrade_request_line(&self.request_line);
+                        self.request_line.clear();
                         self.raw_pos = copy_end;
                         self.state = FilterState::HeaderLineStart {
                             last_was_cookie: false,
@@ -212,6 +244,7 @@ impl<S> CookieDiscardStream<S> {
                     } else {
                         self.charge_non_cookie(end - start)?;
                         self.out_buf.extend_from_slice(&self.raw_buf[start..end]);
+                        self.request_line.extend_from_slice(&self.raw_buf[start..end]);
                         self.raw_pos = end;
                     }
                 }
@@ -339,6 +372,15 @@ impl<S> CookieDiscardStream<S> {
         }
         Ok(())
     }
+}
+
+fn is_exact_ws_upgrade_request_line(raw_line: &[u8]) -> bool {
+    let line = trim_line_ending(raw_line);
+    let mut parts = line.split(|&b| b == b' ');
+    parts.next() == Some(b"GET")
+        && parts.next() == Some(b"/api/ws")
+        && parts.next() == Some(b"HTTP/1.1")
+        && parts.next().is_none()
 }
 
 fn trim_line_ending(mut line: &[u8]) -> &[u8] {
@@ -543,8 +585,8 @@ mod tests {
             "GET /api/ws HTTP/1.1\r\n",
             "Host: 127.0.0.1:12345\r\n",
             "Cookie: stripme=1\r\n",
-            "Upgrade: websocket\r\n",
-            "Connection: Upgrade\r\n",
+            "Upgrade: WebSocket\r\n",
+            "Connection: keep-alive, Upgrade\r\n",
             "\r\n",
             "RAW_WS_BYTES_INCLUDING_Cookie:_SHOULD_PASS"
         );
@@ -554,5 +596,65 @@ mod tests {
 
         assert!(out.contains("RAW_WS_BYTES_INCLUDING_Cookie:_SHOULD_PASS"));
         assert!(!out.contains("stripme=1"));
+    }
+
+    #[tokio::test]
+    async fn bogus_upgrade_headers_do_not_bypass_cookie_strip_or_header_cap_on_keep_alive() {
+        // Request 1 carries bogus `Upgrade: dummy` (and even `Connection: Upgrade`),
+        // or `Upgrade: websocket` on a non-`/api/ws` endpoint, or missing `Connection: Upgrade`,
+        // or `/api/ws` with a query string. None of them may enter Passthrough!
+        for req1 in [
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nUpgrade: dummy\r\nConnection: Upgrade\r\n\r\n",
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            "GET /api/ws HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nUpgrade: websocket\r\n\r\n",
+            "GET /api/ws?token=abc HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            "GET /api/ws HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nUpgrade: dummy\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        ] {
+            // (a) Keep-alive request 2 MUST still have its `Cookie:` stripped.
+            let req2_cookie =
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nCookie: leaked=secret\r\n\r\n";
+            let combined = format!("{req1}{req2_cookie}");
+            let mut filtered = CookieDiscardStream::new(combined.as_bytes());
+            let mut out = String::new();
+            filtered
+                .read_to_string(&mut out)
+                .await
+                .expect("keep-alive must stay in HTTP framing");
+            assert!(
+                !out.contains("leaked=secret"),
+                "Cookie was not stripped on request 2 after: {req1:?}"
+            );
+
+            // (b) Keep-alive request 2 MUST still enforce the 16 KiB non-Cookie header cap.
+            let big = "x".repeat(20 * 1024);
+            let req2_big =
+                format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nX-Big: {big}\r\n\r\n");
+            let combined_big = format!("{req1}{req2_big}");
+            let mut filtered_big = CookieDiscardStream::new(combined_big.as_bytes());
+            let mut buf = Vec::new();
+            let err = filtered_big
+                .read_to_end(&mut buf)
+                .await
+                .expect_err("16 KiB header cap must still apply on request 2");
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_transfer_encoding_chunked_fail_closed() {
+        let raw = concat!(
+            "POST /api/login HTTP/1.1\r\n",
+            "Host: 127.0.0.1:12345\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "\r\n",
+            "2\r\n{}\r\n0\r\n\r\n"
+        );
+        let mut filtered = CookieDiscardStream::new(raw.as_bytes());
+        let mut out = Vec::new();
+        let err = filtered
+            .read_to_end(&mut out)
+            .await
+            .expect_err("Transfer-Encoding must be rejected fail-closed");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
 }

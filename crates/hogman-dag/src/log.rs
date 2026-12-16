@@ -162,6 +162,7 @@ pub struct CertGrant {
     pub grant_id: GrantId,
     pub host_pubkey: Ed25519PublicKey,
     pub scope: CertGrantScope,
+    pub issuer_pubkey: Ed25519PublicKey,
 }
 
 impl CanonicalCbor for CertGrant {
@@ -169,7 +170,8 @@ impl CanonicalCbor for CertGrant {
         let mut map = CborMapBuilder::new();
         map.insert(0, cbor_bytes(self.grant_id.as_bytes().as_slice()))
             .insert(1, cbor_bytes(self.host_pubkey.as_bytes().as_slice()))
-            .insert(2, self.scope.to_cbor_value()?);
+            .insert(2, self.scope.to_cbor_value()?)
+            .insert(3, cbor_bytes(self.issuer_pubkey.as_bytes().as_slice()));
         Ok(map.build())
     }
 
@@ -179,11 +181,14 @@ impl CanonicalCbor for CertGrant {
         let host_pubkey =
             Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(1)?)?);
         let scope = CertGrantScope::from_cbor_value(r.take_required(2)?)?;
+        let issuer_pubkey =
+            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(3)?)?);
         r.finish()?;
         Ok(Self {
             grant_id,
             host_pubkey,
             scope,
+            issuer_pubkey,
         })
     }
 }
@@ -1155,90 +1160,148 @@ impl CanonicalCbor for CheckpointBlob {
         let key_commit = KeyCommit(expect_fixed_bytes::<32>(r.take_required(14)?)?);
 
         let mut active_devices = BTreeMap::new();
+        let mut prev_dev: Option<Ed25519PublicKey> = None;
         for item in expect_array(r.take_required(15)?)? {
             let rec = DeviceRecord::from_cbor_value(item)?;
-            if active_devices.insert(rec.device_pubkey, rec).is_some() {
+            if let Some(prev) = prev_dev
+                && rec.device_pubkey <= prev
+            {
                 return Err(DagError::CanonicalCbor(
-                    "duplicate device in CheckpointBlob".to_owned(),
+                    "CheckpointBlob active_devices must be strictly sorted and unique".to_owned(),
                 ));
             }
+            prev_dev = Some(rec.device_pubkey);
+            active_devices.insert(rec.device_pubkey, rec);
         }
 
         let mut revoked_pubkeys = BTreeSet::new();
+        let mut prev_rev_pk: Option<Ed25519PublicKey> = None;
         for item in expect_array(r.take_required(16)?)? {
             let pk = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(item)?);
-            if !revoked_pubkeys.insert(pk) {
+            if let Some(prev) = prev_rev_pk
+                && pk <= prev
+            {
                 return Err(DagError::CanonicalCbor(
-                    "duplicate revoked_pubkey in CheckpointBlob".to_owned(),
+                    "CheckpointBlob revoked_pubkeys must be strictly sorted and unique".to_owned(),
                 ));
             }
+            prev_rev_pk = Some(pk);
+            revoked_pubkeys.insert(pk);
         }
 
         let mut subpen_members = BTreeMap::new();
+        let mut prev_sp_members: Option<SubPenId> = None;
         for item in expect_array(r.take_required(17)?)? {
             let mut ir = CborMapReader::new(item)?;
             let sp_id = SubPenId(expect_fixed_bytes::<SUBPEN_ID_LEN>(ir.take_required(0)?)?);
+            if let Some(prev) = prev_sp_members
+                && sp_id <= prev
+            {
+                return Err(DagError::CanonicalCbor(
+                    "CheckpointBlob subpen_members keys must be strictly sorted and unique"
+                        .to_owned(),
+                ));
+            }
+            prev_sp_members = Some(sp_id);
             let mut set = BTreeSet::new();
+            let mut prev_member: Option<Ed25519PublicKey> = None;
             for d in expect_array(ir.take_required(1)?)? {
                 let pk = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(d)?);
+                if let Some(prev) = prev_member
+                    && pk <= prev
+                {
+                    return Err(DagError::CanonicalCbor(
+                        "CheckpointBlob subpen_members elements must be strictly sorted and unique"
+                            .to_owned(),
+                    ));
+                }
+                prev_member = Some(pk);
                 set.insert(pk);
             }
             ir.finish()?;
-            if subpen_members.insert(sp_id, set).is_some() {
-                return Err(DagError::CanonicalCbor(
-                    "duplicate subpen_members key in CheckpointBlob".to_owned(),
-                ));
-            }
+            subpen_members.insert(sp_id, set);
         }
 
         let mut subpen_admins = BTreeMap::new();
+        let mut prev_sp_admins: Option<SubPenId> = None;
         for item in expect_array(r.take_required(18)?)? {
             let mut ir = CborMapReader::new(item)?;
             let sp_id = SubPenId(expect_fixed_bytes::<SUBPEN_ID_LEN>(ir.take_required(0)?)?);
+            if let Some(prev) = prev_sp_admins
+                && sp_id <= prev
+            {
+                return Err(DagError::CanonicalCbor(
+                    "CheckpointBlob subpen_admins keys must be strictly sorted and unique"
+                        .to_owned(),
+                ));
+            }
+            prev_sp_admins = Some(sp_id);
             let mut set = BTreeSet::new();
+            let mut prev_admin: Option<Ed25519PublicKey> = None;
             for d in expect_array(ir.take_required(1)?)? {
                 let pk = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(d)?);
+                if let Some(prev) = prev_admin
+                    && pk <= prev
+                {
+                    return Err(DagError::CanonicalCbor(
+                        "CheckpointBlob subpen_admins elements must be strictly sorted and unique"
+                            .to_owned(),
+                    ));
+                }
+                prev_admin = Some(pk);
                 set.insert(pk);
             }
             ir.finish()?;
-            if subpen_admins.insert(sp_id, set).is_some() {
-                return Err(DagError::CanonicalCbor(
-                    "duplicate subpen_admins key in CheckpointBlob".to_owned(),
-                ));
-            }
+            subpen_admins.insert(sp_id, set);
         }
 
         let mut subpen_commits = BTreeMap::new();
+        let mut prev_sp_commits: Option<SubPenId> = None;
         for item in expect_array(r.take_required(19)?)? {
             let mut ir = CborMapReader::new(item)?;
             let sp_id = SubPenId(expect_fixed_bytes::<SUBPEN_ID_LEN>(ir.take_required(0)?)?);
             let commit = DnsScopeCommit(expect_fixed_bytes::<32>(ir.take_required(1)?)?);
             ir.finish()?;
-            if subpen_commits.insert(sp_id, commit).is_some() {
+            if let Some(prev) = prev_sp_commits
+                && sp_id <= prev
+            {
                 return Err(DagError::CanonicalCbor(
-                    "duplicate subpen_commits key in CheckpointBlob".to_owned(),
+                    "CheckpointBlob subpen_commits keys must be strictly sorted and unique"
+                        .to_owned(),
                 ));
             }
+            prev_sp_commits = Some(sp_id);
+            subpen_commits.insert(sp_id, commit);
         }
 
         let mut active_grants = BTreeMap::new();
+        let mut prev_grant: Option<GrantId> = None;
         for item in expect_array(r.take_required(20)?)? {
             let g = CertGrant::from_cbor_value(item)?;
-            if active_grants.insert(g.grant_id, g).is_some() {
+            if let Some(prev) = prev_grant
+                && g.grant_id <= prev
+            {
                 return Err(DagError::CanonicalCbor(
-                    "duplicate active_grants key in CheckpointBlob".to_owned(),
+                    "CheckpointBlob active_grants must be strictly sorted and unique".to_owned(),
                 ));
             }
+            prev_grant = Some(g.grant_id);
+            active_grants.insert(g.grant_id, g);
         }
 
         let mut revoked_grants = BTreeSet::new();
+        let mut prev_rev_grant: Option<GrantId> = None;
         for item in expect_array(r.take_required(21)?)? {
             let gid = GrantId(expect_fixed_bytes::<GRANT_ID_LEN>(item)?);
-            if !revoked_grants.insert(gid) {
+            if let Some(prev) = prev_rev_grant
+                && gid <= prev
+            {
                 return Err(DagError::CanonicalCbor(
-                    "duplicate revoked_grants key in CheckpointBlob".to_owned(),
+                    "CheckpointBlob revoked_grants must be strictly sorted and unique".to_owned(),
                 ));
             }
+            prev_rev_grant = Some(gid);
+            revoked_grants.insert(gid);
         }
 
         r.finish()?;
@@ -1266,6 +1329,19 @@ impl CanonicalCbor for CheckpointBlob {
             active_grants,
             revoked_grants,
         })
+    }
+
+    fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
+        let value = crate::cbor::decode_canonical_value_int_keys(bytes)?;
+        let decoded = Self::from_cbor_value(&value)?;
+        let reencoded = decoded.to_canonical_cbor()?;
+        if reencoded.as_slice() != bytes {
+            return Err(DagError::CanonicalCbor(
+                "non-canonical CheckpointBlob CBOR encoding rejected by round-trip byte check"
+                    .to_owned(),
+            ));
+        }
+        Ok(decoded)
     }
 }
 

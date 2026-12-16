@@ -133,6 +133,7 @@ pub struct AuthorityState {
     entry_floors: BTreeMap<u64, (SigAlg, WrapAlg)>,
     active_seqs: BTreeSet<u64>,
     checkpoint: Option<ActiveCheckpoint>,
+    anchor_checkpoint_seq: Option<u64>,
     snapshots: BTreeMap<u64, StateSnapshot>,
     archived_at_day: BTreeMap<u64, u64>,
     superseded_retained: Vec<SupersededRecord>,
@@ -187,7 +188,7 @@ impl AuthorityState {
 
     /// Initializes a pen's authority state from a signed `Genesis` entry using a
     /// custom [`EntryVerifier`].
-    pub fn from_genesis_with_verifier<V: EntryVerifier>(
+    pub fn from_genesis_with_verifier<V: EntryVerifier + ?Sized>(
         genesis: SignedLogEntry,
         verifier: &V,
     ) -> Result<Self> {
@@ -267,8 +268,15 @@ impl AuthorityState {
         g.initial_device_wrap.eph_x25519_pk.validate()?;
         g.recovery_wrap.eph_x25519_pk.validate()?;
 
+        verifier.check_sig_alg_supported(g.min_sig_alg)?;
+        verifier.check_wrap_alg_supported(g.min_wrap_alg)?;
+        verifier.check_sig_alg_supported(g.owner_key_alg)?;
+        verifier.check_sig_alg_supported(g.recovery_key_alg)?;
+        verifier.check_sig_alg_supported(g.initial_device_key_alg)?;
         verifier.check_wrap_alg_supported(g.ek_recovery.wrap_alg)?;
         verifier.check_wrap_alg_supported(g.initial_device_ek.wrap_alg)?;
+        verifier.check_wrap_alg_supported(g.initial_device_wrap.wrap_alg)?;
+        verifier.check_wrap_alg_supported(g.recovery_wrap.wrap_alg)?;
         let wrap_alg = genesis.body.wrap_alg.ok_or_else(|| {
             DagError::InvalidLog("Genesis entry must declare wrap_alg".to_owned())
         })?;
@@ -359,6 +367,7 @@ impl AuthorityState {
             entry_floors,
             active_seqs,
             checkpoint: None,
+            anchor_checkpoint_seq: None,
             snapshots,
             archived_at_day: BTreeMap::new(),
             superseded_retained: Vec::new(),
@@ -398,6 +407,591 @@ impl AuthorityState {
         })
     }
 
+    /// Reconstructs a pen's authority state from `Genesis`, all retained spine entries
+    /// (`RotateOwner`, `RotateRecoveryKey`), the latest verified `EmitCheckpoint` entry +
+    /// out-of-line [`CheckpointBlob`], and all post-checkpoint `tail_entries` using
+    /// [`StrictV2Verifier`].
+    ///
+    /// Allows cold-start reconstruction after 30-day archive GC prunes pre-checkpoint
+    /// non-spine entries while preserving full cryptographic verification of the owner
+    /// and recovery key spine from `Genesis`.
+    pub fn from_spine_and_checkpoint_strict(
+        genesis: &SignedLogEntry,
+        spine_entries: &[SignedLogEntry],
+        latest_checkpoint_entry: &SignedLogEntry,
+        latest_checkpoint_blob: &CheckpointBlob,
+        tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
+    ) -> Result<Self> {
+        Self::from_spine_and_checkpoint(
+            genesis,
+            spine_entries,
+            latest_checkpoint_entry,
+            latest_checkpoint_blob,
+            tail_entries,
+            &StrictV2Verifier,
+        )
+    }
+
+    /// Reconstructs a pen's authority state from `Genesis`, all retained spine entries
+    /// (`RotateOwner`, `RotateRecoveryKey`), the latest verified `EmitCheckpoint` entry +
+    /// out-of-line [`CheckpointBlob`], and all post-checkpoint `tail_entries` using a
+    /// custom [`EntryVerifier`].
+    pub fn from_spine_and_checkpoint(
+        genesis: &SignedLogEntry,
+        spine_entries: &[SignedLogEntry],
+        latest_checkpoint_entry: &SignedLogEntry,
+        latest_checkpoint_blob: &CheckpointBlob,
+        tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
+        verifier: &dyn EntryVerifier,
+    ) -> Result<Self> {
+        // 1. Validate Genesis fully via the standard Genesis constructor.
+        let genesis_state = Self::from_genesis_with_verifier(genesis.clone(), verifier)?;
+        let group_id = genesis_state.group_id;
+        let genesis_hash = genesis_state.head_hash();
+        let genesis_min_sig = genesis_state.min_sig_alg;
+        let genesis_min_wrap = genesis_state.min_wrap_alg;
+
+        // 2. Validate latest_checkpoint_entry framing, signature, and blob hash commitment.
+        if latest_checkpoint_entry.body.group_id != group_id {
+            return Err(DagError::InvalidLog(
+                "latest_checkpoint_entry group_id does not match Genesis".to_owned(),
+            ));
+        }
+        let cp_hash = verifier.verify_entry_signatures(latest_checkpoint_entry)?;
+        verifier.check_sig_alg_supported(latest_checkpoint_entry.body.sig_alg)?;
+        if let Some(wa) = latest_checkpoint_entry.body.wrap_alg {
+            verifier.check_wrap_alg_supported(wa)?;
+        }
+        let LogOp::EmitCheckpoint(ref cp_op) = latest_checkpoint_entry.body.op else {
+            return Err(DagError::InvalidLog(
+                "latest_checkpoint_entry must be EmitCheckpoint".to_owned(),
+            ));
+        };
+        let cp_seq = latest_checkpoint_entry.body.seq;
+        if cp_seq <= 1 {
+            return Err(DagError::InvalidLog(
+                "latest_checkpoint_entry seq must be > 1".to_owned(),
+            ));
+        }
+        let computed_blob_hash = latest_checkpoint_blob.blob_hash()?;
+        if computed_blob_hash != cp_op.checkpoint_blob_hash {
+            return Err(DagError::InvalidLog(
+                "latest_checkpoint_blob hash does not match EmitCheckpoint.checkpoint_blob_hash"
+                    .to_owned(),
+            ));
+        }
+
+        // 3. Walk and cryptographically verify the spine from Genesis up to cp_seq.
+        let mut cur_owner_epoch = genesis_state.owner_epoch;
+        let mut cur_pk_owner = genesis_state.pk_owner;
+        let mut cur_owner_key_alg = genesis_state.owner_key_alg;
+        let mut retired_owner_pks = BTreeSet::new();
+        let mut last_owner_rot_seq = 1u64;
+
+        let mut cur_recovery_epoch = genesis_state.recovery_epoch;
+        let mut cur_pk_recovery = genesis_state.pk_recovery;
+        let mut cur_recovery_key_alg = genesis_state.recovery_key_alg;
+        let mut cur_ek_recovery = genesis_state.ek_recovery.clone();
+        let mut cur_enc_dk_recovery = genesis_state.enc_dk_recovery.clone();
+        let mut retired_rec_pks = BTreeSet::new();
+        let mut retired_rec_eks = BTreeSet::new();
+        let mut last_rec_rot_seq = 1u64;
+        let mut cur_max_seen_gmk_epoch = 1u64;
+
+        let mut entries = genesis_state.entries;
+        let mut entry_hashes = genesis_state.entry_hashes;
+        let mut entry_gmk_epochs = genesis_state.entry_gmk_epochs;
+        let mut entry_floors = genesis_state.entry_floors;
+        let mut active_seqs = genesis_state.active_seqs;
+        let mut snapshots = genesis_state.snapshots;
+
+        let mut seen_hashes = BTreeSet::new();
+        seen_hashes.insert(genesis_hash);
+        let mut seen_genesis_in_spine = false;
+        let mut last_spine_seq = 1u64;
+        let mut last_spine_hash = genesis_hash;
+
+        for entry in spine_entries {
+            if entry.body.seq == 1 {
+                if seen_genesis_in_spine || entry != genesis {
+                    return Err(DagError::InvalidLog(
+                        "spine_entries seq 1 must match Genesis and appear at most once".to_owned(),
+                    ));
+                }
+                seen_genesis_in_spine = true;
+                continue;
+            }
+            if entry.body.group_id != group_id {
+                return Err(DagError::InvalidLog(
+                    "spine entry group_id does not match Genesis".to_owned(),
+                ));
+            }
+            if entry.body.seq <= last_spine_seq || entry.body.seq >= cp_seq {
+                return Err(DagError::InvalidLog(format!(
+                    "spine entry seq {} must be strictly increasing in (1, {cp_seq})",
+                    entry.body.seq
+                )));
+            }
+            let hash = verifier.verify_entry_signatures(entry)?;
+            if !seen_hashes.insert(hash) {
+                return Err(DagError::InvalidLog(
+                    "duplicate entry_hash in spine_entries".to_owned(),
+                ));
+            }
+            verifier.check_sig_alg_supported(entry.body.sig_alg)?;
+            let wa = entry.body.wrap_alg.ok_or_else(|| {
+                DagError::InvalidLog(format!(
+                    "spine operation {} requires wrap_alg to be set",
+                    entry.body.op.op_name()
+                ))
+            })?;
+            verifier.check_wrap_alg_supported(wa)?;
+            if entry.body.sig_alg < genesis_min_sig || wa < genesis_min_wrap {
+                return Err(DagError::AlgFloorViolation(
+                    "spine entry algorithm violates Genesis floor".to_owned(),
+                ));
+            }
+            if entry.body.seq == last_spine_seq + 1 && entry.body.prev_hash != last_spine_hash {
+                return Err(DagError::InvalidLog(format!(
+                    "spine hash chain broken at seq {}",
+                    entry.body.seq
+                )));
+            }
+
+            let entry_gmk_epoch = match &entry.body.op {
+                LogOp::RotateOwner(op) => {
+                    if entry.body.author != cur_pk_recovery {
+                        return Err(DagError::Unauthorized(
+                            "spine RotateOwner must be signed by active pk_recovery".to_owned(),
+                        ));
+                    }
+                    let expected_owner_epoch = cur_owner_epoch + 1;
+                    if entry.body.owner_epoch != expected_owner_epoch
+                        || op.new_owner_epoch != expected_owner_epoch
+                    {
+                        return Err(DagError::RollbackRejected(format!(
+                            "spine RotateOwner owner_epoch must be {expected_owner_epoch}"
+                        )));
+                    }
+                    if entry.body.recovery_epoch != cur_recovery_epoch {
+                        return Err(DagError::RollbackRejected(format!(
+                            "spine RotateOwner recovery_epoch must match {cur_recovery_epoch}"
+                        )));
+                    }
+                    verifier.check_sig_alg_supported(op.pk_owner_new_alg)?;
+                    verifier.check_wrap_alg_supported(op.recovery_wrap.wrap_alg)?;
+                    if op.pk_owner_new_alg < genesis_min_sig
+                        || op.recovery_wrap.wrap_alg != cur_ek_recovery.wrap_alg
+                        || wa != op.recovery_wrap.wrap_alg
+                    {
+                        return Err(DagError::AlgFloorViolation(
+                            "spine RotateOwner algorithm mismatch or floor violation".to_owned(),
+                        ));
+                    }
+                    if op.pk_owner_new == cur_pk_owner
+                        || op.pk_owner_new == cur_pk_recovery
+                        || retired_owner_pks.contains(&op.pk_owner_new)
+                    {
+                        return Err(DagError::InvalidKey(
+                            "spine RotateOwner pk_owner_new must be fresh and distinct".to_owned(),
+                        ));
+                    }
+                    op.pk_owner_new.validate()?;
+                    op.recovery_wrap.eph_x25519_pk.validate()?;
+                    if op.directory.ciphertext.len() < 16 {
+                        return Err(DagError::Crypto(
+                            "spine RotateOwner EncryptedDirectory ciphertext shorter than Poly1305 tag"
+                                .to_owned(),
+                        ));
+                    }
+                    if op.rollback_to_seq < last_owner_rot_seq
+                        || op.rollback_to_seq < last_rec_rot_seq
+                        || entry.body.seq != op.rollback_to_seq + 1
+                    {
+                        return Err(DagError::RollbackRejected(format!(
+                            "spine RotateOwner seq/rollback_to_seq invalid at seq {}",
+                            entry.body.seq
+                        )));
+                    }
+                    if op.gmk_epoch <= cur_max_seen_gmk_epoch {
+                        return Err(DagError::RollbackRejected(format!(
+                            "spine RotateOwner gmk_epoch {} must exceed {}",
+                            op.gmk_epoch, cur_max_seen_gmk_epoch
+                        )));
+                    }
+
+                    retired_owner_pks.insert(cur_pk_owner);
+                    cur_owner_epoch = expected_owner_epoch;
+                    cur_pk_owner = op.pk_owner_new;
+                    cur_owner_key_alg = op.pk_owner_new_alg;
+                    last_owner_rot_seq = entry.body.seq;
+                    cur_max_seen_gmk_epoch = op.gmk_epoch;
+                    op.gmk_epoch
+                }
+                LogOp::RotateRecoveryKey(op) => {
+                    if entry.body.owner_epoch != cur_owner_epoch {
+                        return Err(DagError::InvalidLog(format!(
+                            "spine RotateRecoveryKey owner_epoch mismatch: expected {cur_owner_epoch}, got {}",
+                            entry.body.owner_epoch
+                        )));
+                    }
+                    let expected_rec_epoch = cur_recovery_epoch + 1;
+                    if entry.body.recovery_epoch != expected_rec_epoch
+                        || op.new_recovery_epoch != expected_rec_epoch
+                    {
+                        return Err(DagError::InvalidLog(format!(
+                            "spine RotateRecoveryKey recovery_epoch must be {expected_rec_epoch}"
+                        )));
+                    }
+                    if entry.body.author != cur_pk_owner {
+                        return Err(DagError::Unauthorized(
+                            "spine RotateRecoveryKey must be signed by active pk_owner".to_owned(),
+                        ));
+                    }
+                    if entry.body.co_signer != Some(cur_pk_recovery) {
+                        return Err(DagError::Unauthorized(
+                            "spine RotateRecoveryKey must be co-signed by active pk_recovery"
+                                .to_owned(),
+                        ));
+                    }
+                    verifier.check_sig_alg_supported(op.pk_recovery_new_alg)?;
+                    verifier.check_wrap_alg_supported(op.ek_recovery_new.wrap_alg)?;
+                    verifier.check_wrap_alg_supported(op.recovery_wrap.wrap_alg)?;
+                    if op.pk_recovery_new_alg < genesis_min_sig
+                        || op.ek_recovery_new.wrap_alg < genesis_min_wrap
+                        || op.recovery_wrap.wrap_alg != op.ek_recovery_new.wrap_alg
+                        || wa != op.recovery_wrap.wrap_alg
+                    {
+                        return Err(DagError::AlgFloorViolation(
+                            "spine RotateRecoveryKey algorithm mismatch or floor violation"
+                                .to_owned(),
+                        ));
+                    }
+                    if op.pk_recovery_new == cur_pk_recovery
+                        || op.pk_recovery_new == cur_pk_owner
+                        || retired_rec_pks.contains(&op.pk_recovery_new)
+                    {
+                        return Err(DagError::InvalidKey(
+                            "spine RotateRecoveryKey pk_recovery_new must be fresh and distinct"
+                                .to_owned(),
+                        ));
+                    }
+                    if op.ek_recovery_new == cur_ek_recovery
+                        || retired_rec_eks.contains(&op.ek_recovery_new)
+                    {
+                        return Err(DagError::InvalidKey(
+                            "spine RotateRecoveryKey ek_recovery_new must be fresh".to_owned(),
+                        ));
+                    }
+                    op.pk_recovery_new.validate()?;
+                    op.ek_recovery_new.validate()?;
+                    op.recovery_wrap.eph_x25519_pk.validate()?;
+                    if op.enc_dk_recovery_new.ciphertext.len() != RECOVERY_DK_CIPHERTEXT_LEN {
+                        return Err(DagError::InvalidRecovery(
+                            "spine RotateRecoveryKey enc_dk_recovery_new has invalid length"
+                                .to_owned(),
+                        ));
+                    }
+                    if op.directory.ciphertext.len() < 16 {
+                        return Err(DagError::Crypto(
+                            "spine RotateRecoveryKey EncryptedDirectory ciphertext shorter than Poly1305 tag"
+                                .to_owned(),
+                        ));
+                    }
+                    if op.gmk_epoch <= cur_max_seen_gmk_epoch {
+                        return Err(DagError::InvalidLog(format!(
+                            "spine RotateRecoveryKey gmk_epoch {} must exceed {}",
+                            op.gmk_epoch, cur_max_seen_gmk_epoch
+                        )));
+                    }
+
+                    retired_rec_pks.insert(cur_pk_recovery);
+                    retired_rec_eks.insert(cur_ek_recovery);
+                    cur_recovery_epoch = expected_rec_epoch;
+                    cur_pk_recovery = op.pk_recovery_new;
+                    cur_recovery_key_alg = op.pk_recovery_new_alg;
+                    cur_ek_recovery = op.ek_recovery_new.clone();
+                    cur_enc_dk_recovery = op.enc_dk_recovery_new.clone();
+                    last_rec_rot_seq = entry.body.seq;
+                    cur_max_seen_gmk_epoch = op.gmk_epoch;
+                    op.gmk_epoch
+                }
+                _ => {
+                    return Err(DagError::InvalidLog(format!(
+                        "non-spine operation {} is not allowed in spine_entries",
+                        entry.body.op.op_name()
+                    )));
+                }
+            };
+
+            let seq = entry.body.seq;
+            entries.insert(seq, entry.clone());
+            entry_hashes.insert(seq, hash);
+            entry_gmk_epochs.insert(seq, entry_gmk_epoch);
+            entry_floors.insert(seq, (genesis_min_sig, genesis_min_wrap));
+            active_seqs.insert(seq);
+            last_spine_seq = seq;
+            last_spine_hash = hash;
+        }
+
+        // 4. Bind latest_checkpoint_entry and latest_checkpoint_blob to verified spine state.
+        if !seen_hashes.insert(cp_hash) {
+            return Err(DagError::InvalidLog(
+                "duplicate entry_hash at latest_checkpoint_entry".to_owned(),
+            ));
+        }
+        if cp_seq == last_spine_seq + 1 && latest_checkpoint_entry.body.prev_hash != last_spine_hash
+        {
+            return Err(DagError::InvalidLog(
+                "latest_checkpoint_entry prev_hash does not match preceding spine entry".to_owned(),
+            ));
+        }
+        if latest_checkpoint_entry.body.owner_epoch != cur_owner_epoch
+            || latest_checkpoint_entry.body.recovery_epoch != cur_recovery_epoch
+        {
+            return Err(DagError::InvalidLog(
+                "latest_checkpoint_entry epochs do not match verified spine state".to_owned(),
+            ));
+        }
+        if latest_checkpoint_entry.body.author != cur_pk_owner {
+            return Err(DagError::Unauthorized(
+                "latest_checkpoint_entry must be signed by spine-verified active pk_owner"
+                    .to_owned(),
+            ));
+        }
+
+        let blob = latest_checkpoint_blob;
+        if blob.group_id != group_id
+            || blob.seq != cp_seq
+            || blob.prev_hash != latest_checkpoint_entry.body.prev_hash
+            || blob.owner_epoch != cur_owner_epoch
+            || blob.recovery_epoch != cur_recovery_epoch
+            || blob.pk_owner != cur_pk_owner
+            || blob.owner_key_alg != cur_owner_key_alg
+            || blob.pk_recovery != cur_pk_recovery
+            || blob.recovery_key_alg != cur_recovery_key_alg
+            || blob.ek_recovery != cur_ek_recovery
+        {
+            return Err(DagError::InvalidLog(
+                "latest_checkpoint_blob header/authority fields do not match verified spine or EmitCheckpoint entry"
+                    .to_owned(),
+            ));
+        }
+
+        verifier.check_sig_alg_supported(blob.min_sig_alg)?;
+        verifier.check_wrap_alg_supported(blob.min_wrap_alg)?;
+        verifier.check_sig_alg_supported(blob.owner_key_alg)?;
+        verifier.check_sig_alg_supported(blob.recovery_key_alg)?;
+        verifier.check_wrap_alg_supported(blob.ek_recovery.wrap_alg)?;
+
+        if blob.min_sig_alg < genesis_min_sig
+            || blob.min_wrap_alg < genesis_min_wrap
+            || latest_checkpoint_entry.body.sig_alg < blob.min_sig_alg
+            || blob.owner_key_alg < blob.min_sig_alg
+            || blob.recovery_key_alg < blob.min_sig_alg
+            || blob.ek_recovery.wrap_alg < blob.min_wrap_alg
+        {
+            return Err(DagError::AlgFloorViolation(
+                "latest_checkpoint_blob algorithm floors or keys violate monotonicity/floor rules"
+                    .to_owned(),
+            ));
+        }
+        if blob.gmk_epoch < 1
+            || blob.max_seen_gmk_epoch < blob.gmk_epoch
+            || blob.max_seen_gmk_epoch < cur_max_seen_gmk_epoch
+        {
+            return Err(DagError::InvalidLog(
+                "latest_checkpoint_blob gmk_epoch/max_seen_gmk_epoch inconsistent with spine"
+                    .to_owned(),
+            ));
+        }
+
+        // Validate devices, EKs, Sub-Pens, and CertGrants inside CheckpointBlob.
+        let mut seen_x25519 = BTreeSet::new();
+        let mut seen_mlkem = BTreeSet::new();
+        seen_x25519.insert(cur_ek_recovery.ek_x25519);
+        seen_mlkem.insert(cur_ek_recovery.ek_mlkem.clone());
+
+        for (pk, rec) in &blob.active_devices {
+            if rec.device_pubkey != *pk {
+                return Err(DagError::InvalidLog(
+                    "CheckpointBlob active_devices map key does not match DeviceRecord.device_pubkey"
+                        .to_owned(),
+                ));
+            }
+            if blob.revoked_pubkeys.contains(pk) {
+                return Err(DagError::InvalidLog(
+                    "CheckpointBlob active_devices intersects revoked_pubkeys".to_owned(),
+                ));
+            }
+            pk.validate()?;
+            rec.ek.validate()?;
+            verifier.check_sig_alg_supported(rec.key_alg)?;
+            verifier.check_wrap_alg_supported(rec.ek.wrap_alg)?;
+            if !seen_x25519.insert(rec.ek.ek_x25519) || !seen_mlkem.insert(rec.ek.ek_mlkem.clone())
+            {
+                return Err(DagError::InvalidKey(
+                    "CheckpointBlob contains duplicate or recovery-colliding device hybrid EK"
+                        .to_owned(),
+                ));
+            }
+        }
+        for members in blob.subpen_members.values() {
+            for m in members {
+                if !blob.active_devices.contains_key(m) {
+                    return Err(DagError::InvalidLog(
+                        "CheckpointBlob subpen_members references non-active device".to_owned(),
+                    ));
+                }
+            }
+        }
+        for (sp_id, admins) in &blob.subpen_admins {
+            let members = blob.subpen_members.get(sp_id);
+            for a in admins {
+                if !members.is_some_and(|m| m.contains(a)) || !blob.active_devices.contains_key(a) {
+                    return Err(DagError::InvalidLog(
+                        "CheckpointBlob subpen_admins not subset of subpen_members/active_devices"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+        for (gid, g) in &blob.active_grants {
+            if g.grant_id != *gid {
+                return Err(DagError::InvalidLog(
+                    "CheckpointBlob active_grants key does not match CertGrant.grant_id".to_owned(),
+                ));
+            }
+            if blob.revoked_grants.contains(gid) {
+                return Err(DagError::InvalidLog(
+                    "CheckpointBlob active_grants intersects revoked_grants".to_owned(),
+                ));
+            }
+            g.host_pubkey.validate()?;
+            g.issuer_pubkey.validate()?;
+            if let CertGrantScope::SubPen {
+                subpen_id,
+                dns_scope_commit,
+            } = &g.scope
+                && blob.subpen_commits.get(subpen_id) != Some(dns_scope_commit)
+            {
+                return Err(DagError::InvalidLog(
+                    "CheckpointBlob Sub-Pen grant commit does not match subpen_commits".to_owned(),
+                ));
+            }
+        }
+
+        // 5. Hydrate AuthorityState at cp_seq.
+        entries.insert(cp_seq, latest_checkpoint_entry.clone());
+        entry_hashes.insert(cp_seq, cp_hash);
+        entry_gmk_epochs.insert(cp_seq, blob.gmk_epoch);
+        entry_floors.insert(cp_seq, (blob.min_sig_alg, blob.min_wrap_alg));
+        active_seqs.insert(cp_seq);
+
+        let anchor_checkpoint_seq = if entries.len() as u64 == cp_seq {
+            None
+        } else {
+            Some(cp_seq)
+        };
+
+        let active_checkpoint = ActiveCheckpoint {
+            entry_hash: cp_hash,
+            blob: blob.clone(),
+        };
+        let ever_grants: BTreeSet<GrantId> = blob
+            .active_grants
+            .keys()
+            .copied()
+            .chain(blob.revoked_grants.iter().copied())
+            .collect();
+        let quarantined_pins: BTreeMap<Ed25519PublicKey, Ed25519PublicKey> = blob
+            .revoked_pubkeys
+            .iter()
+            .map(|&pk| (pk, cur_pk_recovery))
+            .collect();
+
+        let cp_snap = StateSnapshot {
+            active_devices: blob.active_devices.clone(),
+            revoked_pubkeys: blob.revoked_pubkeys.clone(),
+            subpen_members: blob.subpen_members.clone(),
+            subpen_admins: blob.subpen_admins.clone(),
+            subpen_commits: blob.subpen_commits.clone(),
+            grants: blob.active_grants.clone(),
+            revoked_grants: blob.revoked_grants.clone(),
+            min_sig_alg: blob.min_sig_alg,
+            min_wrap_alg: blob.min_wrap_alg,
+            active_seqs: active_seqs.clone(),
+            checkpoint: Some(active_checkpoint.clone()),
+        };
+        snapshots.insert(cp_seq, cp_snap);
+
+        let mut state = Self {
+            group_id,
+            head_seq: cp_seq,
+            entries,
+            entry_hashes,
+            entry_gmk_epochs,
+            entry_floors,
+            active_seqs,
+            checkpoint: Some(active_checkpoint),
+            anchor_checkpoint_seq,
+            snapshots,
+            archived_at_day: BTreeMap::new(),
+            superseded_retained: Vec::new(),
+            owner_epoch: cur_owner_epoch,
+            pk_owner: cur_pk_owner,
+            owner_key_alg: cur_owner_key_alg,
+            retired_owner_pks,
+            last_owner_rot_seq,
+            recovery_epoch: cur_recovery_epoch,
+            pk_recovery: cur_pk_recovery,
+            recovery_key_alg: cur_recovery_key_alg,
+            ek_recovery: cur_ek_recovery,
+            enc_dk_recovery: cur_enc_dk_recovery,
+            retired_rec_pks,
+            retired_rec_eks,
+            last_rec_rot_seq,
+            frozen: false,
+            equiv_seq: None,
+            frozen_at_head_seq: None,
+            active_equiv_seen: false,
+            retired_equiv_ignored_count: 0,
+            min_sig_alg: blob.min_sig_alg,
+            min_wrap_alg: blob.min_wrap_alg,
+            gmk_epoch: blob.gmk_epoch,
+            max_seen_gmk_epoch: blob.max_seen_gmk_epoch,
+            key_commit: blob.key_commit,
+            active_devices: blob.active_devices.clone(),
+            revoked_pubkeys: blob.revoked_pubkeys.clone(),
+            quarantined_pins,
+            subpen_members: blob.subpen_members.clone(),
+            subpen_admins: blob.subpen_admins.clone(),
+            subpen_commits: blob.subpen_commits.clone(),
+            grants: blob.active_grants.clone(),
+            revoked_grants: blob.revoked_grants.clone(),
+            ever_grants,
+            clock_day: 0,
+        };
+        state.check_invariants()?;
+
+        // 6. Replay all post-checkpoint tail entries cleanly.
+        for (tail_entry, tail_cp_blob) in tail_entries {
+            if tail_entry.body.seq <= cp_seq {
+                return Err(DagError::InvalidLog(format!(
+                    "tail entry seq {} must be greater than checkpoint seq {cp_seq}",
+                    tail_entry.body.seq
+                )));
+            }
+            state.apply_entry_with_verifier(
+                tail_entry.clone(),
+                tail_cp_blob.clone(),
+                verifier,
+            )?;
+        }
+
+        Ok(state)
+    }
+
     /// Applies the next signed Layer-0 entry (or a `RotateOwner` rollback entry)
     /// using [`StrictV2Verifier`].
     ///
@@ -411,7 +1005,7 @@ impl AuthorityState {
     }
 
     /// Applies a signed Layer-0 entry using a custom [`EntryVerifier`].
-    pub fn apply_entry_with_verifier<V: EntryVerifier>(
+    pub fn apply_entry_with_verifier<V: EntryVerifier + ?Sized>(
         &mut self,
         entry: SignedLogEntry,
         checkpoint_blob: Option<CheckpointBlob>,
@@ -507,7 +1101,9 @@ impl AuthorityState {
                 self.require_same_epochs(&entry)?;
                 self.require_owner(&entry)?;
                 let wa = self.require_wrap_alg(&entry)?;
+                verifier.check_sig_alg_supported(op.device_key_alg)?;
                 verifier.check_wrap_alg_supported(op.device_ek.wrap_alg)?;
+                verifier.check_wrap_alg_supported(op.device_wrap.wrap_alg)?;
                 if op.device_key_alg < self.min_sig_alg
                     || op.device_ek.wrap_alg < self.min_wrap_alg
                     || op.device_wrap.wrap_alg != op.device_ek.wrap_alg
@@ -551,6 +1147,7 @@ impl AuthorityState {
                 self.require_same_epochs(&entry)?;
                 self.require_owner(&entry)?;
                 let wa = self.require_wrap_alg(&entry)?;
+                verifier.check_wrap_alg_supported(op.recovery_wrap.wrap_alg)?;
                 if op.recovery_wrap.wrap_alg != self.ek_recovery.wrap_alg
                     || wa != op.recovery_wrap.wrap_alg
                 {
@@ -597,7 +1194,9 @@ impl AuthorityState {
                 self.require_same_epochs(&entry)?;
                 self.require_owner(&entry)?;
                 let wa = self.require_wrap_alg(&entry)?;
+                verifier.check_sig_alg_supported(op.new_device_key_alg)?;
                 verifier.check_wrap_alg_supported(op.new_device_ek.wrap_alg)?;
+                verifier.check_wrap_alg_supported(op.recovery_wrap.wrap_alg)?;
                 if op.recovery_wrap.wrap_alg != self.ek_recovery.wrap_alg
                     || wa != op.recovery_wrap.wrap_alg
                     || op.new_device_key_alg < self.min_sig_alg
@@ -822,6 +1421,7 @@ impl AuthorityState {
                     grant_id: op.grant_id,
                     host_pubkey: op.host_pubkey,
                     scope: op.scope.clone(),
+                    issuer_pubkey: entry.body.author,
                 };
                 self.grants.insert(op.grant_id, grant);
                 self.ever_grants.insert(op.grant_id);
@@ -939,6 +1539,8 @@ impl AuthorityState {
                             .to_owned(),
                     ));
                 }
+                verifier.check_sig_alg_supported(op.new_min_sig_alg)?;
+                verifier.check_wrap_alg_supported(op.new_min_wrap_alg)?;
 
                 self.min_sig_alg = op.new_min_sig_alg;
                 self.min_wrap_alg = op.new_min_wrap_alg;
@@ -969,7 +1571,9 @@ impl AuthorityState {
                 }
 
                 let wa = self.require_wrap_alg(&entry)?;
+                verifier.check_sig_alg_supported(op.pk_recovery_new_alg)?;
                 verifier.check_wrap_alg_supported(op.ek_recovery_new.wrap_alg)?;
+                verifier.check_wrap_alg_supported(op.recovery_wrap.wrap_alg)?;
                 if op.pk_recovery_new_alg < self.min_sig_alg
                     || op.ek_recovery_new.wrap_alg < self.min_wrap_alg
                     || op.recovery_wrap.wrap_alg != op.ek_recovery_new.wrap_alg
@@ -1048,7 +1652,7 @@ impl AuthorityState {
         Ok(hash)
     }
 
-    fn apply_rotate_owner<V: EntryVerifier>(
+    fn apply_rotate_owner<V: EntryVerifier + ?Sized>(
         &mut self,
         entry: SignedLogEntry,
         hash: EntryHash,
@@ -1079,6 +1683,8 @@ impl AuthorityState {
         }
 
         let wa = self.require_wrap_alg(&entry)?;
+        verifier.check_sig_alg_supported(op.pk_owner_new_alg)?;
+        verifier.check_wrap_alg_supported(op.recovery_wrap.wrap_alg)?;
         if entry.body.sig_alg < self.min_sig_alg
             || op.pk_owner_new_alg < self.min_sig_alg
             || op.recovery_wrap.wrap_alg != self.ek_recovery.wrap_alg
@@ -1088,7 +1694,6 @@ impl AuthorityState {
                 "RotateOwner signature or wrap algorithm violates pen floor".to_owned(),
             ));
         }
-        verifier.check_wrap_alg_supported(op.recovery_wrap.wrap_alg)?;
 
         if op.pk_owner_new == self.pk_owner
             || op.pk_owner_new == self.pk_recovery
@@ -1144,7 +1749,17 @@ impl AuthorityState {
         let deps_retained = snap
             .active_seqs
             .iter()
-            .all(|s| self.snapshots.contains_key(s))
+            .all(|s| {
+                self.snapshots.contains_key(s)
+                    || (self
+                        .entries
+                        .get(s)
+                        .is_some_and(|e| e.body.op.is_spine_op())
+                        && snap
+                            .checkpoint
+                            .as_ref()
+                            .is_some_and(|cp| *s < cp.blob.seq))
+            })
             && snap
                 .checkpoint
                 .as_ref()
@@ -1270,6 +1885,9 @@ impl AuthorityState {
         self.head_seq = new_seq;
         self.active_seqs = new_active_seqs;
         self.checkpoint = snap.checkpoint;
+        if self.anchor_checkpoint_seq.is_some_and(|anchor| rb_seq < anchor) {
+            self.anchor_checkpoint_seq = None;
+        }
         self.entries.insert(new_seq, entry);
         self.entry_hashes.insert(new_seq, hash);
         self.entry_gmk_epochs.insert(new_seq, new_gmk_epoch);
@@ -1297,7 +1915,7 @@ impl AuthorityState {
     }
 
     /// Same as [`Self::observe_conflicting_entry`] with a custom [`EntryVerifier`].
-    pub fn observe_conflicting_entry_with_verifier<V: EntryVerifier>(
+    pub fn observe_conflicting_entry_with_verifier<V: EntryVerifier + ?Sized>(
         &mut self,
         candidate: &SignedLogEntry,
         verifier: &V,
@@ -1465,8 +2083,19 @@ impl AuthorityState {
             ));
         }
 
+        let issuer_is_active_owner =
+            grant.issuer_pubkey == self.pk_owner && self.owner_key_alg >= self.min_sig_alg;
+
         match (parsed.subpen(), &grant.scope) {
-            (None, CertGrantScope::RootPen) => Ok(grant),
+            (None, CertGrantScope::RootPen) => {
+                if !issuer_is_active_owner {
+                    return Err(DagError::Unauthorized(
+                        "RootPen ACME CertGrant issuer_pubkey is not the active compliant pk_owner"
+                            .to_owned(),
+                    ));
+                }
+                Ok(grant)
+            }
             (
                 Some(subpen_slug),
                 CertGrantScope::SubPen {
@@ -1494,6 +2123,14 @@ impl AuthorityState {
                 if !active_commit.ct_eq(dns_scope_commit) {
                     return Err(DagError::Unauthorized(
                         "Sub-Pen grant commitment does not match active Layer-0 Sub-Pen commitment"
+                            .to_owned(),
+                    ));
+                }
+                if !issuer_is_active_owner
+                    && !self.is_subpen_admin_active(&grant.issuer_pubkey, subpen_id)
+                {
+                    return Err(DagError::Unauthorized(
+                        "Sub-Pen ACME CertGrant issuer_pubkey is no longer active pk_owner or active SubPenAdmin"
                             .to_owned(),
                     ));
                 }
@@ -1549,10 +2186,45 @@ impl AuthorityState {
     /// Verifies ALL 5 Gate 5 Quint invariants on the current live state.
     pub fn check_invariants(&self) -> Result<()> {
         // Invariant 1: Linear chain & equivocation
-        if self.head_seq < 1 || self.entries.len() as u64 != self.head_seq {
+        if self.head_seq < 1 {
             return Err(DagError::InvalidLog(
-                "Inv1 failed: entry count does not match 1..=head_seq".to_owned(),
+                "Inv1 failed: head_seq < 1".to_owned(),
             ));
+        }
+        match self.anchor_checkpoint_seq {
+            None => {
+                if self.entries.len() as u64 != self.head_seq {
+                    return Err(DagError::InvalidLog(
+                        "Inv1 failed: entry count does not match 1..=head_seq".to_owned(),
+                    ));
+                }
+            }
+            Some(anchor) => {
+                if anchor <= 1 || anchor > self.head_seq {
+                    return Err(DagError::InvalidLog(
+                        "Inv1 failed: invalid anchor_checkpoint_seq".to_owned(),
+                    ));
+                }
+                for s in anchor..=self.head_seq {
+                    if !self.entries.contains_key(&s) {
+                        return Err(DagError::InvalidLog(format!(
+                            "Inv1 failed: missing post-checkpoint seq {s}"
+                        )));
+                    }
+                }
+                for (&s, e) in &self.entries {
+                    if s > self.head_seq {
+                        return Err(DagError::InvalidLog(
+                            "Inv1 failed: entry seq exceeds head_seq".to_owned(),
+                        ));
+                    }
+                    if s > 1 && s < anchor && !e.body.op.is_spine_op() {
+                        return Err(DagError::InvalidLog(format!(
+                            "Inv1 failed: non-spine entry at compacted seq {s}"
+                        )));
+                    }
+                }
+            }
         }
         if !self.active_seqs.iter().all(|&s| s >= 1 && s <= self.head_seq) {
             return Err(DagError::InvalidLog(
@@ -1571,10 +2243,8 @@ impl AuthorityState {
             ));
         }
         let mut seen_hashes = BTreeSet::new();
-        for s in 1..=self.head_seq {
-            let e = self.entries.get(&s).ok_or_else(|| {
-                DagError::InvalidLog(format!("Inv1 failed: missing seq {s}"))
-            })?;
+        let mut prev_seen: Option<(u64, &SignedLogEntry, EntryHash)> = None;
+        for (&s, e) in &self.entries {
             let h = *self.entry_hashes.get(&s).ok_or_else(|| {
                 DagError::InvalidLog(format!("Inv1 failed: missing hash for seq {s}"))
             })?;
@@ -1588,17 +2258,21 @@ impl AuthorityState {
                     "Inv1 failed: seq mismatch".to_owned(),
                 ));
             }
-            if s > 1 {
-                let prev = &self.entries[&(s - 1)];
-                if e.body.prev_hash != self.entry_hashes[&(s - 1)]
-                    || e.body.owner_epoch < prev.body.owner_epoch
-                    || e.body.recovery_epoch < prev.body.recovery_epoch
+            if let Some((prev_s, prev_e, prev_h)) = prev_seen {
+                if e.body.owner_epoch < prev_e.body.owner_epoch
+                    || e.body.recovery_epoch < prev_e.body.recovery_epoch
                 {
                     return Err(DagError::InvalidLog(format!(
-                        "Inv1 failed: chain link or epoch monotonicity broken at seq {s}"
+                        "Inv1 failed: epoch monotonicity broken at seq {s}"
+                    )));
+                }
+                if s == prev_s + 1 && e.body.prev_hash != prev_h {
+                    return Err(DagError::InvalidLog(format!(
+                        "Inv1 failed: chain link broken at seq {s}"
                     )));
                 }
             }
+            prev_seen = Some((s, e, h));
         }
         if self.frozen != self.active_equiv_seen {
             return Err(DagError::InvalidLog(
@@ -1620,25 +2294,27 @@ impl AuthorityState {
                 "Inv2 failed: active ek_recovery in retired_rec_eks".to_owned(),
             ));
         }
-        for s in 1..=self.head_seq {
-            let e = &self.entries[&s];
+        let mut prev_known_gmk_epoch = 0u64;
+        for (&s, e) in &self.entries {
             if e.body.op.is_gmk_rotate_op() && e.body.op.recovery_wrap_info().is_none() {
                 return Err(DagError::InvalidLog(format!(
                     "Inv2 failed: GMK rotate op at seq {s} missing recovery_wrap"
                 )));
             }
+            let cur_gmk = self.entry_gmk_epochs[&s];
             if matches!(e.body.op, LogOp::RotateRecoveryKey(_))
                 && (e.body.co_signer.is_none()
                     || e.co_signature.is_none()
                     || e.body.co_signer == Some(e.body.author)
                     || s <= 1
-                    || self.entry_gmk_epochs[&s] <= self.entry_gmk_epochs[&(s - 1)]
+                    || cur_gmk <= prev_known_gmk_epoch
                     || !self.active_seqs.contains(&s))
             {
                 return Err(DagError::InvalidLog(format!(
                     "Inv2 failed: RotateRecoveryKey invariant broken at seq {s}"
                 )));
             }
+            prev_known_gmk_epoch = cur_gmk;
         }
 
         // Invariant 3: Theft rollback safety
@@ -1647,26 +2323,39 @@ impl AuthorityState {
                 "Inv3 failed: active pk_owner in retired_owner_pks".to_owned(),
             ));
         }
-        for s in 1..=self.head_seq {
-            let e = &self.entries[&s];
-            if let LogOp::RotateOwner(ref ro) = e.body.op
-                && (s != ro.rollback_to_seq + 1
-                    || e.body.prev_hash != self.entry_hashes[&ro.rollback_to_seq]
-                    || ro.gmk_epoch <= self.entry_gmk_epochs[&ro.rollback_to_seq]
+        for (&s, e) in &self.entries {
+            if let LogOp::RotateOwner(ref ro) = e.body.op {
+                let hash_ok = self
+                    .entry_hashes
+                    .get(&ro.rollback_to_seq)
+                    .is_none_or(|&h| e.body.prev_hash == h);
+                let gmk_ok = self
+                    .entry_gmk_epochs
+                    .get(&ro.rollback_to_seq)
+                    .is_none_or(|&g| ro.gmk_epoch > g);
+                if s != ro.rollback_to_seq + 1
+                    || !hash_ok
+                    || !gmk_ok
                     || !self.active_seqs.contains(&s)
-                    || (s..=self.head_seq)
-                        .any(|k| self.entries[&k].body.owner_epoch < e.body.owner_epoch))
-            {
-                return Err(DagError::InvalidLog(format!(
-                    "Inv3 failed: RotateOwner invariant broken at seq {s}"
-                )));
+                    || self
+                        .entries
+                        .range(s..=self.head_seq)
+                        .any(|(_, k_entry)| k_entry.body.owner_epoch < e.body.owner_epoch)
+                {
+                    return Err(DagError::InvalidLog(format!(
+                        "Inv3 failed: RotateOwner invariant broken at seq {s}"
+                    )));
+                }
             }
         }
-        if !self
-            .active_seqs
-            .iter()
-            .all(|s| self.snapshots.contains_key(s))
-        {
+        if !self.active_seqs.iter().all(|&s| {
+            self.snapshots.contains_key(&s)
+                || (self.anchor_checkpoint_seq.is_some_and(|a| s < a)
+                    && self
+                        .entries
+                        .get(&s)
+                        .is_some_and(|e| e.body.op.is_spine_op()))
+        }) {
             return Err(DagError::InvalidLog(
                 "Inv3 failed: active_seqs missing snapshot".to_owned(),
             ));
@@ -1692,8 +2381,8 @@ impl AuthorityState {
         }
 
         // Invariant 4: Checkpoint & revocation safety
-        for s in 1..=self.head_seq {
-            if self.entries[&s].body.op.is_spine_op() && !self.active_seqs.contains(&s) {
+        for (&s, e) in &self.entries {
+            if e.body.op.is_spine_op() && !self.active_seqs.contains(&s) {
                 return Err(DagError::InvalidLog(format!(
                     "Inv4 failed: spine op at seq {s} was compacted"
                 )));
@@ -1759,8 +2448,7 @@ impl AuthorityState {
                 "Inv5 failed: active owner/recovery keys below algorithm floor".to_owned(),
             ));
         }
-        for s in 1..=self.head_seq {
-            let e = &self.entries[&s];
+        for (&s, e) in &self.entries {
             let (floor_sig, floor_wrap) = self.entry_floors[&s];
             if e.body.sig_alg < floor_sig
                 || e.body.wrap_alg.is_some_and(|wa| wa < floor_wrap)

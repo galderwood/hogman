@@ -1566,42 +1566,57 @@ impl CanonicalCbor for DirectorySnapshot {
         let pen_slug = expect_text(r.take_required(1)?)?.to_owned();
 
         let mut members = BTreeMap::new();
+        let mut prev_member: Option<Ed25519PublicKey> = None;
         for item in crate::cbor::expect_array(r.take_required(2)?)? {
             let mut ir = CborMapReader::new(item)?;
             let pk = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(ir.take_required(0)?)?);
             let prof = MemberProfile::from_cbor_value(ir.take_required(1)?)?;
             ir.finish()?;
-            if members.insert(pk, prof).is_some() {
+            if let Some(prev) = prev_member
+                && pk <= prev
+            {
                 return Err(DagError::CanonicalCbor(
-                    "duplicate member pubkey in DirectorySnapshot".to_owned(),
+                    "DirectorySnapshot members must be strictly sorted and unique".to_owned(),
                 ));
             }
+            prev_member = Some(pk);
+            members.insert(pk, prof);
         }
 
         let mut subpens = BTreeMap::new();
+        let mut prev_subpen: Option<SubPenId> = None;
         for item in crate::cbor::expect_array(r.take_required(3)?)? {
             let mut ir = CborMapReader::new(item)?;
             let id = SubPenId(expect_fixed_bytes::<SUBPEN_ID_LEN>(ir.take_required(0)?)?);
             let prof = SubPenProfile::from_cbor_value(ir.take_required(1)?)?;
             ir.finish()?;
-            if subpens.insert(id, prof).is_some() {
+            if let Some(prev) = prev_subpen
+                && id <= prev
+            {
                 return Err(DagError::CanonicalCbor(
-                    "duplicate subpen_id in DirectorySnapshot".to_owned(),
+                    "DirectorySnapshot subpens must be strictly sorted and unique".to_owned(),
                 ));
             }
+            prev_subpen = Some(id);
+            subpens.insert(id, prof);
         }
 
         let mut shares = BTreeMap::new();
+        let mut prev_share: Option<String> = None;
         for item in crate::cbor::expect_array(r.take_required(4)?)? {
             let mut ir = CborMapReader::new(item)?;
             let key = expect_text(ir.take_required(0)?)?.to_owned();
             let def = ShareDefinition::from_cbor_value(ir.take_required(1)?)?;
             ir.finish()?;
-            if shares.insert(key, def).is_some() {
+            if let Some(ref prev) = prev_share
+                && key.as_str() <= prev.as_str()
+            {
                 return Err(DagError::CanonicalCbor(
-                    "duplicate share key in DirectorySnapshot".to_owned(),
+                    "DirectorySnapshot shares must be strictly sorted and unique".to_owned(),
                 ));
             }
+            prev_share = Some(key.clone());
+            shares.insert(key, def);
         }
 
         r.finish()?;
@@ -1612,6 +1627,19 @@ impl CanonicalCbor for DirectorySnapshot {
             subpens,
             shares,
         })
+    }
+
+    fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
+        let value = crate::cbor::decode_canonical_value_int_keys(bytes)?;
+        let decoded = Self::from_cbor_value(&value)?;
+        let reencoded = decoded.to_canonical_cbor()?;
+        if reencoded.as_slice() != bytes {
+            return Err(DagError::CanonicalCbor(
+                "non-canonical DirectorySnapshot CBOR encoding rejected by round-trip byte check"
+                    .to_owned(),
+            ));
+        }
+        Ok(decoded)
     }
 }
 

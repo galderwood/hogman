@@ -45,7 +45,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
-use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_websockets::{CloseCode, Limits, Message, ServerBuilder};
@@ -69,6 +69,9 @@ pub const MAX_GLOBAL_PAIRING_FAILURES: u32 = 5;
 
 /// First-frame Bearer auth timeout on WebSocket `/api/ws` (5 s).
 pub const WS_FIRST_FRAME_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default finite TTL for authenticated Admin UI Bearer sessions (30 minutes).
+pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Maximum JSON request body size accepted by Admin API endpoints (16 KiB).
 const MAX_JSON_BODY_BYTES: usize = 16 * 1024;
@@ -209,6 +212,8 @@ pub struct AdminUiConfig {
     pub header_read_timeout: Duration,
     /// Single-use pairing code TTL (default `120 s`).
     pub pairing_ttl: Duration,
+    /// Authenticated Bearer session TTL (default `30 min`).
+    pub session_ttl: Duration,
     /// WebSocket first-frame auth timeout (default `5 s`).
     pub ws_auth_timeout: Duration,
     /// Explicit CLI/tray confirmation gate for high-privilege Owner mutations.
@@ -223,6 +228,7 @@ impl fmt::Debug for AdminUiConfig {
             .field("max_connections", &self.max_connections)
             .field("header_read_timeout", &self.header_read_timeout)
             .field("pairing_ttl", &self.pairing_ttl)
+            .field("session_ttl", &self.session_ttl)
             .field("ws_auth_timeout", &self.ws_auth_timeout)
             .field("owner_confirm_gate", &self.owner_confirm_gate)
             .finish()
@@ -235,6 +241,7 @@ impl Default for AdminUiConfig {
             max_connections: MAX_ADMIN_CONNECTIONS,
             header_read_timeout: ADMIN_HEADER_READ_TIMEOUT,
             pairing_ttl: DEFAULT_PAIRING_TTL,
+            session_ttl: DEFAULT_SESSION_TTL,
             ws_auth_timeout: WS_FIRST_FRAME_AUTH_TIMEOUT,
             owner_confirm_gate: Arc::new(DenyAllOwnerConfirmGate),
             initial_snapshot: AdminDashboardSnapshot::default(),
@@ -349,17 +356,32 @@ impl PairingCodeManager {
     }
 }
 
-/// Stores active 256-bit Bearer tokens (keyed by BLAKE3 hash of raw token bytes and
-/// verified in constant time).
+struct SessionEntry {
+    created_at: Instant,
+    expires_at: Instant,
+}
+
+/// Stores active 256-bit Bearer tokens (keyed by BLAKE3 hash of raw token bytes,
+/// verified in constant time, bounded by a finite session TTL, and wired to a
+/// revocation watch channel so active WebSockets terminate immediately on logout).
 struct SessionStore {
-    tokens: Mutex<HashMap<[u8; 32], Instant>>,
+    ttl: Duration,
+    tokens: Mutex<HashMap<[u8; 32], SessionEntry>>,
+    revocation_tx: watch::Sender<u64>,
 }
 
 impl SessionStore {
-    fn new() -> Self {
+    fn new(ttl: Duration) -> Self {
+        let (revocation_tx, _rx) = watch::channel(0u64);
         Self {
+            ttl,
             tokens: Mutex::new(HashMap::new()),
+            revocation_tx,
         }
+    }
+
+    fn subscribe_revocations(&self) -> watch::Receiver<u64> {
+        self.revocation_tx.subscribe()
     }
 
     fn issue(&self) -> Result<Zeroizing<String>, AdminUiError> {
@@ -371,30 +393,76 @@ impl SessionStore {
         let digest_key = *blake3::hash(token_hex.as_bytes()).as_bytes();
         raw.zeroize();
 
-        let mut guard = self.tokens.lock().expect("session store lock poisoned");
-        if guard.len() >= MAX_ACTIVE_SESSIONS
-            && let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, created)| *created)
-                .map(|(k, _)| *k)
-        {
-            guard.remove(&oldest_key);
+        let now = Instant::now();
+        let evicted = {
+            let mut guard = self.tokens.lock().expect("session store lock poisoned");
+            guard.retain(|_, entry| entry.expires_at > now);
+            let mut evicted = false;
+            if guard.len() >= MAX_ACTIVE_SESSIONS
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.created_at)
+                    .map(|(k, _)| *k)
+            {
+                guard.remove(&oldest_key);
+                evicted = true;
+            }
+            guard.insert(
+                digest_key,
+                SessionEntry {
+                    created_at: now,
+                    expires_at: now + self.ttl,
+                },
+            );
+            evicted
+        };
+        if evicted {
+            self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
         }
-        guard.insert(digest_key, Instant::now());
         Ok(token_hex)
     }
 
-    fn verify(&self, presented_token: &str) -> bool {
+    fn prune_expired(&self) {
+        let now = Instant::now();
+        let mut guard = self.tokens.lock().expect("session store lock poisoned");
+        guard.retain(|_, entry| entry.expires_at > now);
+    }
+
+    fn verify_hash_with_expiry(&self, presented_hash: &[u8; 32]) -> Option<Instant> {
+        let now = Instant::now();
+        let mut guard = self.tokens.lock().expect("session store lock poisoned");
+        guard.retain(|_, entry| entry.expires_at > now);
+        let mut found = subtle::Choice::from(0u8);
+        let mut matched_expiry: Option<Instant> = None;
+        for (stored_hash, entry) in guard.iter() {
+            let eq = stored_hash.ct_eq(presented_hash);
+            if bool::from(eq) {
+                matched_expiry = Some(entry.expires_at);
+            }
+            found |= eq;
+        }
+        if bool::from(found) {
+            matched_expiry
+        } else {
+            None
+        }
+    }
+
+    fn verify_with_expiry(&self, presented_token: &str) -> Option<([u8; 32], Instant)> {
         if presented_token.len() != 64 {
-            return false;
+            return None;
         }
         let presented_hash = *blake3::hash(presented_token.as_bytes()).as_bytes();
-        let guard = self.tokens.lock().expect("session store lock poisoned");
-        let mut found = subtle::Choice::from(0u8);
-        for stored_hash in guard.keys() {
-            found |= stored_hash.ct_eq(&presented_hash);
-        }
-        bool::from(found)
+        self.verify_hash_with_expiry(&presented_hash)
+            .map(|expires_at| (presented_hash, expires_at))
+    }
+
+    fn verify(&self, presented_token: &str) -> bool {
+        self.verify_with_expiry(presented_token).is_some()
+    }
+
+    fn verify_hash(&self, presented_hash: &[u8; 32]) -> bool {
+        self.verify_hash_with_expiry(presented_hash).is_some()
     }
 
     fn revoke(&self, presented_token: &str) {
@@ -402,8 +470,13 @@ impl SessionStore {
             return;
         }
         let presented_hash = *blake3::hash(presented_token.as_bytes()).as_bytes();
-        let mut guard = self.tokens.lock().expect("session store lock poisoned");
-        guard.remove(&presented_hash);
+        let removed = {
+            let mut guard = self.tokens.lock().expect("session store lock poisoned");
+            guard.remove(&presented_hash).is_some()
+        };
+        if removed {
+            self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
     }
 }
 
@@ -457,7 +530,7 @@ impl AdminUiServer {
             expected_origin,
             csp_header,
             pairing,
-            sessions: SessionStore::new(),
+            sessions: SessionStore::new(config.session_ttl),
             snapshot: RwLock::new(config.initial_snapshot),
             owner_confirm_gate: config.owner_confirm_gate,
             ws_auth_timeout: config.ws_auth_timeout,
@@ -757,6 +830,25 @@ async fn handle_admin_request(
     conn_permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
     cancel: CancellationToken,
 ) -> Response<Full<Bytes>> {
+    // If the request targeted `/api/ws` or carried `Upgrade`, force `Connection: close`
+    // on any non-101 response so the underlying TCP connection can never be reused after
+    // a declined upgrade attempt.
+    let force_close_on_non_upgrade =
+        req.uri().path() == "/api/ws" || req.headers().contains_key(header::UPGRADE);
+    let mut resp = handle_admin_request_inner(req, state, conn_permit, cancel).await;
+    if force_close_on_non_upgrade && resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+        resp.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    resp
+}
+
+async fn handle_admin_request_inner(
+    req: Request<Incoming>,
+    state: Arc<AdminState>,
+    conn_permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+    cancel: CancellationToken,
+) -> Response<Full<Bytes>> {
     // 1. Pin exact `Host == 127.0.0.1:<exact-ephemeral-port>` on EVERY request.
     if !verify_exact_host(&req, &state.expected_host) {
         return json_response(
@@ -988,7 +1080,7 @@ async fn handle_owner_mutate(req: Request<Incoming>, state: &AdminState) -> Resp
             },
         );
     }
-    let Some(token) = extract_bearer_token(&req) else {
+    let Some(token_ref) = extract_bearer_token(&req) else {
         return json_response(
             StatusCode::UNAUTHORIZED,
             state,
@@ -999,7 +1091,8 @@ async fn handle_owner_mutate(req: Request<Incoming>, state: &AdminState) -> Resp
             },
         );
     };
-    if !state.sessions.verify(token) {
+    let token = Zeroizing::new(token_ref.to_owned());
+    if !state.sessions.verify(&token) {
         return json_response(
             StatusCode::UNAUTHORIZED,
             state,
@@ -1042,7 +1135,23 @@ async fn handle_owner_mutate(req: Request<Incoming>, state: &AdminState) -> Resp
     };
 
     // High-privilege Owner mutations ALWAYS require explicit CLI/tray confirmation.
-    match state.owner_confirm_gate.confirm(&mutation).await {
+    let decision = state.owner_confirm_gate.confirm(&mutation).await;
+
+    // Re-verify session AFTER the confirmation prompt in case the user logged out or
+    // the session TTL expired while awaiting CLI/tray confirmation.
+    if !state.sessions.verify(&token) {
+        return json_response(
+            StatusCode::UNAUTHORIZED,
+            state,
+            &ErrorBody {
+                error: "session expired or revoked during owner confirmation".to_string(),
+                remaining_attempts: None,
+                regeneration_required: None,
+            },
+        );
+    }
+
+    match decision {
         OwnerConfirmDecision::Approved => {
             let record = format!(
                 "{:?}:{}:{}",
@@ -1203,15 +1312,19 @@ fn handle_ws_upgrade(
             }
         };
 
-        let authed = first_msg
+        // Subscribe to revocations BEFORE verifying the first-frame token so a concurrent
+        // `POST /api/logout` racing with authentication can never be missed.
+        let mut revocation_rx = ws_state.sessions.subscribe_revocations();
+
+        let authed_session = first_msg
             .as_text()
             .and_then(|txt| serde_json::from_str::<WsClientFrame>(txt).ok())
-            .is_some_and(|frame| match frame {
-                WsClientFrame::Auth { token } => ws_state.sessions.verify(&token),
-                _ => false,
+            .and_then(|frame| match frame {
+                WsClientFrame::Auth { token } => ws_state.sessions.verify_with_expiry(&token),
+                _ => None,
             });
 
-        if !authed {
+        let Some((token_hash, expires_at)) = authed_session else {
             let err_json = serde_json::to_string(&WsServerFrame::Error {
                 message: "first-frame Bearer auth required",
             })
@@ -1224,7 +1337,7 @@ fn handle_ws_upgrade(
                 ))
                 .await;
             return;
-        }
+        };
 
         let initial_snap = ws_state.snapshot.read().await.clone();
         if let Ok(ok_json) = serde_json::to_string(&WsServerFrame::AuthOk {
@@ -1234,17 +1347,51 @@ fn handle_ws_upgrade(
             return;
         }
 
+        let expiry_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(expires_at));
+        tokio::pin!(expiry_sleep);
+
         loop {
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
                     let _ = ws.send(Message::close(Some(CloseCode::GOING_AWAY), "shutdown")).await;
                     break;
+                }
+                _ = &mut expiry_sleep => {
+                    ws_state.sessions.prune_expired();
+                    let _ = ws
+                        .send(Message::close(
+                            Some(CloseCode::POLICY_VIOLATION),
+                            "session expired",
+                        ))
+                        .await;
+                    break;
+                }
+                changed = revocation_rx.changed() => {
+                    if changed.is_err() || !ws_state.sessions.verify_hash(&token_hash) {
+                        let _ = ws
+                            .send(Message::close(
+                                Some(CloseCode::POLICY_VIOLATION),
+                                "session revoked",
+                            ))
+                            .await;
+                        break;
+                    }
                 }
                 next_item = ws.next() => {
                     let Some(Ok(msg)) = next_item else {
                         break;
                     };
                     if msg.is_close() {
+                        break;
+                    }
+                    if !ws_state.sessions.verify_hash(&token_hash) {
+                        let _ = ws
+                            .send(Message::close(
+                                Some(CloseCode::POLICY_VIOLATION),
+                                "session expired",
+                            ))
+                            .await;
                         break;
                     }
                     if let Some(txt) = msg.as_text() {
@@ -1534,5 +1681,266 @@ mod tests {
             compute_ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    async fn http_exchange(addr: SocketAddr, req: &[u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(req).await.expect("write");
+        stream.flush().await.expect("flush");
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    resp.extend_from_slice(&buf[..n]);
+                    if let Some(body_start) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head_str = String::from_utf8_lossy(&resp[..body_start]);
+                        if let Some(cl_line) = head_str
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                            && let Some(val) = cl_line.split_once(':').map(|(_, v)| v.trim())
+                            && let Ok(cl) = val.parse::<usize>()
+                            && resp.len() >= body_start + 4 + cl
+                        {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    async fn login_with_code(addr: SocketAddr, code: &str) -> String {
+        let port = addr.port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let body = format!("{{\"code\":\"{code}\"}}");
+        let req = format!(
+            "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = http_exchange(addr, req.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "login failed: {resp}");
+        let (_, json_str) = resp.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str::<serde_json::Value>(json_str).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn connect_authed_ws(
+        addr: SocketAddr,
+        token: &str,
+    ) -> tokio_websockets::WebSocketStream<tokio_websockets::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let port = addr.port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let uri: http::Uri = format!("ws://127.0.0.1:{port}/api/ws").parse().unwrap();
+        let (mut ws, resp) = tokio_websockets::ClientBuilder::from_uri(uri)
+            .add_header(header::ORIGIN, HeaderValue::from_str(&origin).unwrap())
+            .unwrap()
+            .add_header(HEADER_SEC_FETCH_SITE, HeaderValue::from_static("same-origin"))
+            .unwrap()
+            .connect()
+            .await
+            .expect("ws connect");
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        ws.send(Message::text(format!(
+            "{{\"type\":\"auth\",\"token\":\"{token}\"}}"
+        )))
+        .await
+        .expect("send auth");
+        let first = ws.next().await.expect("auth reply").expect("ws frame");
+        assert!(
+            first.as_text().unwrap_or("").contains("\"auth_ok\""),
+            "expected auth_ok, got: {first:?}"
+        );
+        ws
+    }
+
+    #[tokio::test]
+    async fn session_ttl_expiry_rejects_http_and_terminates_active_websocket() {
+        let server = AdminUiServer::start(AdminUiConfig {
+            session_ttl: Duration::from_millis(80),
+            ..AdminUiConfig::default()
+        })
+        .await
+        .expect("start admin ui");
+        let addr = server.local_addr();
+        let port = addr.port();
+
+        let token = login_with_code(addr, server.initial_pairing_code()).await;
+        let mut ws = connect_authed_ws(addr, &token).await;
+
+        // Before expiry, `/api/status` succeeds.
+        let status_req = format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        let ok_resp = http_exchange(addr, status_req.as_bytes()).await;
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "got: {ok_resp}");
+
+        // Active WebSocket must receive a close frame (or terminate) once session TTL expires.
+        let closed_frame = tokio::time::timeout(Duration::from_secs(1), ws.next())
+            .await
+            .expect("WS did not terminate after session TTL expiry");
+        match closed_frame {
+            None => {}
+            Some(Ok(msg)) => assert!(msg.is_close(), "expected Close frame, got: {msg:?}"),
+            Some(Err(_)) => {}
+        }
+
+        // After expiry, HTTP `/api/status` returns 401 and expired token is pruned.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let expired_resp = http_exchange(addr, status_req.as_bytes()).await;
+        assert!(
+            expired_resp.starts_with("HTTP/1.1 401"),
+            "expected 401 after TTL expiry, got: {expired_resp}"
+        );
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn post_logout_immediately_terminates_active_ws_for_revoked_session_only() {
+        let server = AdminUiServer::start(AdminUiConfig::default())
+            .await
+            .expect("start admin ui");
+        let addr = server.local_addr();
+        let port = addr.port();
+        let origin = format!("http://127.0.0.1:{port}");
+
+        // Session 1
+        let tok1 = login_with_code(addr, server.initial_pairing_code()).await;
+        let mut ws1 = connect_authed_ws(addr, &tok1).await;
+
+        // Session 2 (independent token)
+        let code2 = server.regenerate_pairing_code().expect("regen");
+        let tok2 = login_with_code(addr, &code2).await;
+        let mut ws2 = connect_authed_ws(addr, &tok2).await;
+
+        // Logout Session 1
+        let logout_req = format!(
+            "POST /api/logout HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {tok1}\r\nConnection: close\r\n\r\n"
+        );
+        let logout_resp = http_exchange(addr, logout_req.as_bytes()).await;
+        assert!(logout_resp.starts_with("HTTP/1.1 200 OK"), "got: {logout_resp}");
+
+        // WS 1 MUST immediately close!
+        let ws1_next = tokio::time::timeout(Duration::from_secs(1), ws1.next())
+            .await
+            .expect("WS 1 did not close immediately on logout");
+        match ws1_next {
+            None => {}
+            Some(Ok(msg)) => assert!(msg.is_close(), "expected Close frame on logout, got: {msg:?}"),
+            Some(Err(_)) => {}
+        }
+
+        // WS 2 MUST remain open and responsive to Ping!
+        ws2.send(Message::text(r#"{"type":"ping"}"#))
+            .await
+            .expect("ping ws2");
+        let pong = tokio::time::timeout(Duration::from_secs(1), ws2.next())
+            .await
+            .expect("ws2 pong timeout")
+            .expect("ws2 frame")
+            .expect("ws2 ok");
+        assert!(pong.as_text().unwrap_or("").contains("\"pong\""));
+
+        server.shutdown().await;
+    }
+
+    #[derive(Debug)]
+    struct BlockingApproveGate {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl OwnerConfirmGate for BlockingApproveGate {
+        fn confirm(&self, _request: &OwnerMutationRequest) -> ConfirmFuture<'_> {
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                OwnerConfirmDecision::Approved
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_mutate_rejects_with_401_if_logged_out_during_confirmation_prompt() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(BlockingApproveGate {
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+
+        let server = AdminUiServer::start(AdminUiConfig {
+            owner_confirm_gate: gate,
+            ..AdminUiConfig::default()
+        })
+        .await
+        .expect("start admin ui");
+        let addr = server.local_addr();
+        let port = addr.port();
+        let origin = format!("http://127.0.0.1:{port}");
+
+        let token = login_with_code(addr, server.initial_pairing_code()).await;
+        let payload = serde_json::to_string(&OwnerMutationRequest {
+            kind: OwnerMutationKind::RevokeDevice,
+            pen_slug: "myfarm".to_string(),
+            target: "deadbeef".to_string(),
+            summary: "revoke device".to_string(),
+        })
+        .unwrap();
+        let mutate_req = format!(
+            "POST /api/owner/mutate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+
+        let mutate_task = tokio::spawn(async move { http_exchange(addr, mutate_req.as_bytes()).await });
+
+        // Wait until the handler is blocked inside `owner_confirm_gate.confirm()`.
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("confirm gate not entered");
+
+        // Log out the session while the confirmation prompt is pending.
+        let logout_req = format!(
+            "POST /api/logout HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        let logout_resp = http_exchange(addr, logout_req.as_bytes()).await;
+        assert!(logout_resp.starts_with("HTTP/1.1 200 OK"));
+
+        // Release confirmation prompt as Approved -> handler MUST re-check session and return 401!
+        release.notify_one();
+        let mutate_resp = mutate_task.await.expect("join mutate");
+        assert!(
+            mutate_resp.starts_with("HTTP/1.1 401"),
+            "expected 401 after mid-prompt logout, got: {mutate_resp}"
+        );
+
+        // Verify zero mutations were applied to the snapshot.
+        let fresh_code = server.regenerate_pairing_code().expect("regen");
+        let fresh_tok = login_with_code(addr, &fresh_code).await;
+        let status_req = format!(
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {fresh_tok}\r\nConnection: close\r\n\r\n"
+        );
+        let status_resp = http_exchange(addr, status_req.as_bytes()).await;
+        assert!(status_resp.starts_with("HTTP/1.1 200 OK"));
+        let (_, status_body) = status_resp.split_once("\r\n\r\n").unwrap();
+        let snap: AdminDashboardSnapshot = serde_json::from_str(status_body).unwrap();
+        assert!(
+            snap.applied_mutations.is_empty(),
+            "mutation must not be applied after mid-prompt logout: {:?}",
+            snap.applied_mutations
+        );
+
+        server.shutdown().await;
     }
 }

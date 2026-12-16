@@ -182,8 +182,9 @@ fn decode_canonical_value_inner(input: &[u8], require_int_keys: bool) -> Result<
     }
 
     let mut cursor = input;
-    let parsed: Value = ciborium::de::from_reader(&mut cursor)
-        .map_err(|e| DagError::CanonicalCbor(format!("CBOR parse failed: {e}")))?;
+    let parsed: Value =
+        ciborium::de::from_reader_with_recursion_limit(&mut cursor, MAX_CBOR_DEPTH + 1)
+            .map_err(|e| DagError::CanonicalCbor(format!("CBOR parse failed: {e}")))?;
 
     if !cursor.is_empty() {
         return Err(DagError::CanonicalCbor(format!(

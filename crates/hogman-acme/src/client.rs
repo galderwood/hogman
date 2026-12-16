@@ -325,6 +325,7 @@ impl CertManager {
     pub async fn check_ari_renewal(&self, fqdn: &str) -> Result<RenewalDecision> {
         let parsed = ShareFqdn::parse(fqdn, &self.config.pen_apex)
             .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
+        let _fqdn_lock = self.storage.try_lock(parsed.as_str())?;
         let Some(existing) = self.storage.load_cert(parsed.as_str())? else {
             return Ok(RenewalDecision::RenewNow {
                 reason: "no certificate stored".into(),
@@ -1107,5 +1108,62 @@ mod tests {
         assert!(!should_failover_to_fallback(&AcmeError::DnsChallenge(
             "ns1 returned HTTP 429".into()
         )));
+    }
+
+    struct DummyDnsClient;
+
+    impl crate::ns1::Dns01Client for DummyDnsClient {
+        fn present_txt<'a>(
+            &'a self,
+            _challenge_fqdn: &'a str,
+            _value: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn delete_txt<'a>(
+            &'a self,
+            _challenge_fqdn: &'a str,
+            _value: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn request_gts_eab<'a>(
+            &'a self,
+            _challenge_fqdn: Option<&'a str>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<crate::ns1::GtsEabCredentials>> + Send + 'a>,
+        > {
+            Box::pin(async { Err(AcmeError::Protocol("unused".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn check_ari_renewal_acquires_fqdn_lock_before_reading_or_updating_meta() {
+        let nonce = hex::encode(crate::ns1::random_bytes(6).unwrap());
+        let dir = std::env::temp_dir().join(format!("hogman-acme-ari-lock-{nonce}"));
+        let mut cfg = AcmeConfig::new("hogmanpens.example", &dir);
+        cfg.primary_ca_url = "https://acme.example/directory".into();
+        cfg.fallback_ca_url = None;
+
+        let mgr = CertManager::new(cfg, Arc::new(DummyDnsClient)).unwrap();
+        let fqdn = "app--pen.hogmanpens.example";
+
+        // Hold the per-FQDN lock externally; check_ari_renewal must fail closed with
+        // Storage error instead of locklessly reading/overwriting meta.json.
+        let held_lock = mgr.storage().try_lock(fqdn).unwrap();
+        let err = mgr.check_ari_renewal(fqdn).await.unwrap_err();
+        assert!(
+            matches!(err, AcmeError::Storage(_)),
+            "expected Storage lock contention error, got {err:?}"
+        );
+        drop(held_lock);
+
+        // Once the lock is released, check_ari_renewal succeeds cleanly.
+        let decision = mgr.check_ari_renewal(fqdn).await.unwrap();
+        assert!(matches!(decision, RenewalDecision::RenewNow { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -125,6 +125,16 @@ function extractPenSlugFromZone(zone, apex = ZONE_SUFFIX) {
   return isValidV2PenSlug(candidate) ? candidate : "";
 }
 
+function isValidV2Zone(zone) {
+  if (typeof zone !== "string" || zone.startsWith("admin-")) return false;
+  const penSlug = extractPenSlugFromZone(zone, ZONE_SUFFIX);
+  if (!penSlug) return false;
+  if (V2_RESERVED_SHARE_SLUGS.includes(penSlug) || penSlug.startsWith("ns")) {
+    return false;
+  }
+  return true;
+}
+
 function isValidProxyTarget(val, allowEphemeralPorts) {
   if (val === FAIL_CLOSED_PROXY) return true;
   const m = /^PROXY 127\.0\.0\.1:(\d+)$/.exec(val);
@@ -184,8 +194,8 @@ export function sanitizeNativeSnapshot(raw) {
     if (hasV2Shape) {
       penSlug = normalizeHost(item.pen);
       apex = normalizeHost(item.apex);
-      if (apex !== ZONE_SUFFIX || !isValidV2PenSlug(penSlug)) continue;
       zone = `${penSlug}.${apex}`;
+      if (apex !== ZONE_SUFFIX || !isValidV2Zone(zone)) continue;
       isV2 = true;
       hasV2Entry = true;
     } else {
@@ -297,6 +307,7 @@ export function isDashboardAllowedInProfile(entries, profilePrefs = {}) {
 export function buildPACScript(routes = {}, adminRoute = null, opts = {}) {
   const allowEphemeralPorts = Boolean(opts && opts.v2EphemeralPorts);
   const v2Only = Boolean(opts && opts.v2Only);
+  const allowV2Zones = allowEphemeralPorts || v2Only;
   const safeInput = routes && typeof routes === "object" ? routes : {};
   const zones = Object.keys(safeInput).sort((a, b) => (b.length - a.length) || a.localeCompare(b));
   const table = {};
@@ -305,13 +316,19 @@ export function buildPACScript(routes = {}, adminRoute = null, opts = {}) {
 
   for (const z of zones) {
     const val = safeInput[z];
-    if (!isHostedZone(z)) continue;
+    const v2ZoneOk = isValidV2Zone(z);
+    const v1ZoneOk = isHostedZone(z);
+    if (allowV2Zones ? !(v2ZoneOk || (!v2Only && v1ZoneOk)) : !v1ZoneOk) continue;
     if (!isValidProxyTarget(val, allowEphemeralPorts)) continue;
-    table[z] = val;
-    const penSlug = extractPenSlugFromZone(z, ZONE_SUFFIX);
-    if (penSlug) {
-      v2Pens.push(penSlug);
-      v2Routes[penSlug] = val;
+    if (!v2Only && v1ZoneOk) {
+      table[z] = val;
+    }
+    if (v2ZoneOk) {
+      const penSlug = extractPenSlugFromZone(z, ZONE_SUFFIX);
+      if (penSlug) {
+        v2Pens.push(penSlug);
+        v2Routes[penSlug] = val;
+      }
     }
   }
   const ordered = Object.keys(table);
@@ -333,6 +350,7 @@ export function buildPACScript(routes = {}, adminRoute = null, opts = {}) {
     `var ADMIN_TARGET = ${JSON.stringify(adminTarget)};`,
     `var V2_PENS = ${JSON.stringify(v2Pens)};`,
     `var V2_ROUTES = ${JSON.stringify(v2Routes)};`,
+    `var V2_RESERVED = ${JSON.stringify(V2_RESERVED_SHARE_SLUGS)};`,
     `var ZONES = ${JSON.stringify(ordered)};`,
     `var ROUTES = ${JSON.stringify(table)};`,
     `var FAIL_CLOSED = ${JSON.stringify(FAIL_CLOSED_PROXY)};`,
@@ -341,10 +359,21 @@ export function buildPACScript(routes = {}, adminRoute = null, opts = {}) {
     "  if (ADMIN_HOST && host === ADMIN_HOST) return ADMIN_TARGET;",
     "  if (host.length > APEX_DOT.length && host.slice(-APEX_DOT.length) === APEX_DOT) {",
     "    var label = host.slice(0, host.length - APEX_DOT.length);",
-    '    if (label.indexOf(".") === -1) {',
+    '    if (label.indexOf(".") === -1 && label.length <= 63) {',
     "      for (var j = 0; j < V2_PENS.length; j++) {",
     '        var sfx = "--" + V2_PENS[j];',
-    "        if (label.length >= sfx.length + 3 && label.slice(-sfx.length) === sfx) return V2_ROUTES[V2_PENS[j]];",
+    "        if (label.length >= sfx.length + 3 && label.slice(-sfx.length) === sfx) {",
+    "          var prefix = label.slice(0, label.length - sfx.length);",
+    '          var parts = prefix.split("--");',
+    "          if (parts.length !== 1 && parts.length !== 2) return FAIL_CLOSED;",
+    "          var share = parts[0];",
+    '          if (share.length < 3 || share.length > 20 || share.slice(0, 2) === "ns") return FAIL_CLOSED;',
+    "          for (var k = 0; k < V2_RESERVED.length; k++) {",
+    "            if (share === V2_RESERVED[k]) return FAIL_CLOSED;",
+    "          }",
+    "          if (parts.length === 2 && (parts[1].length < 1 || parts[1].length > 19)) return FAIL_CLOSED;",
+    "          return V2_ROUTES[V2_PENS[j]];",
+    "        }",
     "      }",
     "      if (V2_ONLY) return FAIL_CLOSED;",
     "    } else if (V2_ONLY) {",
@@ -372,14 +401,19 @@ export function buildV2PACScript(routes = {}) {
 
 // isKnownPenHost reports whether rawHost matches a pen already present in routes
 // (either V2 flattened single-label `--<pen>.<apex>` or V1 `<pen>.<apex>`).
-export function isKnownPenHost(rawHost, routes = {}) {
+export function isKnownPenHost(rawHost, routes = {}, opts = {}) {
+  const v2Only = Boolean(opts && opts.v2Only);
   const host = normalizeHost(rawHost);
   if (!host || !routes || typeof routes !== "object") return false;
   for (const z of Object.keys(routes)) {
-    if (!isHostedZone(z)) continue;
-    const penSlug = extractPenSlugFromZone(z, ZONE_SUFFIX);
-    if (penSlug && matchV2FlattenedHost(host, penSlug, ZONE_SUFFIX)) return true;
-    if (host === z || host.endsWith("." + z)) return true;
+    const v2ZoneOk = isValidV2Zone(z);
+    const v1ZoneOk = isHostedZone(z);
+    if (!v2ZoneOk && !v1ZoneOk) continue;
+    if (v2ZoneOk) {
+      const penSlug = extractPenSlugFromZone(z, ZONE_SUFFIX);
+      if (penSlug && matchV2FlattenedHost(host, penSlug, ZONE_SUFFIX)) return true;
+    }
+    if (!v2Only && v1ZoneOk && (host === z || host.endsWith("." + z))) return true;
   }
   return false;
 }
@@ -390,6 +424,7 @@ export function isKnownPenHost(rawHost, routes = {}) {
 export function resolveFirefoxProxy(rawHost, routes = {}, adminRoute = null, opts = {}) {
   const allowEphemeralPorts = Boolean(opts && opts.v2EphemeralPorts);
   const v2Only = Boolean(opts && opts.v2Only);
+  const allowV2Zones = allowEphemeralPorts || v2Only;
   const host = normalizeHost(rawHost);
   if (!host) return FAIL_CLOSED_FIREFOX;
   if (adminRoute && typeof adminRoute === "object") {
@@ -414,7 +449,8 @@ export function resolveFirefoxProxy(rawHost, routes = {}, adminRoute = null, opt
     const label = host.slice(0, host.length - apexDot.length);
     if (!label.includes(".")) {
       for (const z of zones) {
-        if (!isHostedZone(z)) continue;
+        const zoneOk = allowV2Zones ? isValidV2Zone(z) : isHostedZone(z) && isValidV2Zone(z);
+        if (!zoneOk) continue;
         const penSlug = extractPenSlugFromZone(z, ZONE_SUFFIX);
         if (penSlug && matchV2FlattenedHost(host, penSlug, ZONE_SUFFIX)) {
           const port = parseTargetPort(safeRoutes[z]);

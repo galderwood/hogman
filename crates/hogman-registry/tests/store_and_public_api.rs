@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -8,17 +9,18 @@ use std::time::Duration;
 use axum::body::Body;
 use bytes::Bytes;
 use hogman_dag::{
-    AddDeviceOp, AuthorityState, CanonicalCbor, CheckpointBlob, DirectorySnapshot, Ed25519SecretKey,
-    EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId, HybridKemKeyPair,
-    InviteId, InviteSecret, InviteSubmission, LogOp, RevocationAck, RevocationAckBody,
-    RevokeDeviceOp, RotateOwnerOp, RotateRecoveryKeyOp, SigAlg, SignedLogEntry, UnsignedLogEntry,
-    WrapAlg, WrapBlobKey, WrappedGmk, compute_key_commit, encrypt_directory, sign_device_pop,
-    unwrap_gmk, wrap_gmk,
+    AddDeviceOp, AuthorityState, CanonicalCbor, CertGrantScope, CheckpointBlob, DirectorySnapshot,
+    DnsScopeCommit, Ed25519SecretKey, EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle,
+    GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId, HybridKemKeyPair, InviteId, InviteSecret,
+    InviteSubmission, IssueCertGrantOp, LogOp, RevocationAck, RevocationAckBody, RevokeDeviceOp,
+    RotateOwnerOp, RotateRecoveryKeyOp, SigAlg, SignedLogEntry, SubPenAddMemberOp, SubPenId,
+    UnsignedLogEntry, WrapAlg, WrapBlobKey, WrappedGmk, compute_key_commit, encrypt_directory,
+    sign_device_pop, unwrap_gmk, wrap_gmk,
 };
 use hogman_registry::api::{
     AppendEntryRequest, CommitResponse, CreatePenRequest, HEADER_NONCE, HEADER_PUBKEY,
-    HEADER_SIGNATURE, HEADER_SUBMIT_TOKEN, HEADER_TIMESTAMP, PublicApiState, RegisterInviteRequest,
-    build_public_router, sign_request_auth,
+    HEADER_SIGNATURE, HEADER_SUBMIT_TOKEN, HEADER_TIMESTAMP, PublicApiConfig, PublicApiState,
+    RegisterInviteRequest, build_public_router, sign_request_auth,
 };
 use hogman_registry::relay_sync::RelaySyncService;
 use hogman_registry::store::{
@@ -378,7 +380,6 @@ async fn linear_log_409_conflict_no_conflicting_store_and_owner_priority_lane() 
     let dev2 = TestDevice::generate(false);
     let dev3 = TestDevice::generate(false);
     let e2_a = fx.sign_add_device(&dev2, 2, fx.state.head_hash());
-    let e2_conflict = fx.sign_add_device(&dev3, 2, fx.state.head_hash());
     let e4_gap = fx.sign_add_device(&dev3, 4, fx.state.head_hash());
 
     let path = format!("/v2/pens/{}/entries", fx.group_id.to_hex());
@@ -398,10 +399,10 @@ async fn linear_log_409_conflict_no_conflicting_store_and_owner_priority_lane() 
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{}", String::from_utf8_lossy(&resp_bytes));
-    fx.state.apply_entry(e2_a, None).unwrap();
+    fx.state.apply_entry(e2_a.clone(), None).unwrap();
     assert_eq!(store.count_log_rows(fx.group_id).unwrap(), 2);
 
-    // Submitting duplicate seq = 2 MUST return 409 Conflict with current head and NEVER store it!
+    // Re-submitting identical seq = 2 MUST return 409 Conflict with current head and NEVER store it or freeze!
     let (st_dup, body_dup) = client
         .request_authed(
             &fx.sk_owner,
@@ -409,7 +410,7 @@ async fn linear_log_409_conflict_no_conflicting_store_and_owner_priority_lane() 
             &path,
             Some("application/json"),
             serde_json::to_vec(&AppendEntryRequest {
-                entry_cbor_hex: hex::encode(e2_conflict.to_canonical_cbor().unwrap()),
+                entry_cbor_hex: hex::encode(e2_a.to_canonical_cbor().unwrap()),
                 checkpoint_blob_cbor_hex: None,
                 wraps: vec![],
             })
@@ -1409,4 +1410,949 @@ async fn rotate_recovery_key_spine_survives_checkpoint_compaction_and_30d_gc() {
     assert!(active.entries[0].is_spine);
     assert!(active.entries[1].is_spine);
     assert!(!active.entries[2].is_spine);
+}
+
+#[tokio::test]
+async fn cold_start_after_30d_gc_reconstructs_from_spine_and_checkpoint() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "hogman-reg-coldstart-gc-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db_path = tmp_dir.join("registry.sqlite");
+    let cfg = StoreConfig::new(vec!["https://relay-1.example".to_owned()]).unwrap();
+    let base_t = 1_700_000_000_i64;
+
+    let store = RegistryStore::open(&db_path, cfg.clone()).unwrap();
+
+    // Pen 1: Genesis -> AddDevice(dev2) -> AddDevice(dev3) -> EmitCheckpoint
+    let mut fx = PenFixture::new(GroupId([0xC2; 32]));
+    store.create_pen(fx.genesis.clone(), &[], base_t).unwrap();
+
+    let dev2 = TestDevice::generate(false);
+    let e2 = fx.sign_add_device(&dev2, 2, fx.state.head_hash());
+    store
+        .append_entry(fx.group_id, e2.clone(), None, &[], base_t + 10)
+        .unwrap();
+    fx.state.apply_entry(e2, None).unwrap();
+
+    let dev3 = TestDevice::generate(true);
+    let e3 = fx.sign_add_device(&dev3, 3, fx.state.head_hash());
+    store
+        .append_entry(fx.group_id, e3.clone(), None, &[], base_t + 20)
+        .unwrap();
+    fx.state.apply_entry(e3, None).unwrap();
+
+    let (e4_cp, cp_blob) = fx.sign_checkpoint();
+    let cp_hash = cp_blob.blob_hash().unwrap();
+    let cp_ts = base_t + 30;
+    store
+        .append_entry(fx.group_id, e4_cp.clone(), Some(cp_blob.clone()), &[], cp_ts)
+        .unwrap();
+    fx.state.apply_entry(e4_cp, Some(cp_blob.clone())).unwrap();
+
+    // Pen 2: Genesis -> AddDevice -> RotateRecoveryKey (spine!) -> EmitCheckpoint -> AddDevice (tail!)
+    let mut fx2 = PenFixture::new(GroupId([0xC3; 32]));
+    store.create_pen(fx2.genesis.clone(), &[], base_t).unwrap();
+    let p2_dev2 = TestDevice::generate(false);
+    let p2_e2 = fx2.sign_add_device(&p2_dev2, 2, fx2.state.head_hash());
+    store
+        .append_entry(fx2.group_id, p2_e2.clone(), None, &[], base_t + 10)
+        .unwrap();
+    fx2.state.apply_entry(p2_e2, None).unwrap();
+
+    let rec2 =
+        GeneratedRecoveryBundle::generate(&fx2.group_id, 2, WrapAlg::X25519MlKem768).unwrap();
+    let gmk2 = Gmk::generate().unwrap();
+    let kc2 = compute_key_commit(&fx2.group_id, 1, 2, &gmk2);
+    let rw2 = wrap_gmk(
+        &gmk2,
+        &rec2.ek_recovery,
+        &fx2.group_id,
+        1,
+        2,
+        &rec2.pk_recovery,
+    )
+    .unwrap();
+    let dir2 = encrypt_directory(
+        &gmk2,
+        &fx2.group_id,
+        1,
+        2,
+        3,
+        &fx2.sk_owner.public_key(),
+        &DirectorySnapshot::default(),
+    )
+    .unwrap();
+    let p2_e3_rot = UnsignedLogEntry {
+        protocol_version: hogman_dag::PROTOCOL_VERSION,
+        group_id: fx2.group_id,
+        seq: 3,
+        prev_hash: fx2.state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 2,
+        author: fx2.sk_owner.public_key(),
+        co_signer: Some(fx2.recovery.pk_recovery),
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateRecoveryKey(Box::new(RotateRecoveryKeyOp {
+            new_recovery_epoch: 2,
+            pk_recovery_new: rec2.pk_recovery,
+            pk_recovery_new_alg: SigAlg::Ed25519,
+            ek_recovery_new: rec2.ek_recovery.clone(),
+            enc_dk_recovery_new: rec2.enc_dk_recovery.clone(),
+            gmk_epoch: 2,
+            key_commit: kc2,
+            recovery_wrap: rw2,
+            directory: dir2,
+        })),
+    }
+    .co_sign(&fx2.sk_owner, &fx2.recovery.sk_recovery)
+    .unwrap();
+    store
+        .append_entry(fx2.group_id, p2_e3_rot.clone(), None, &[], base_t + 20)
+        .unwrap();
+    fx2.state.apply_entry(p2_e3_rot, None).unwrap();
+    fx2.gmk = gmk2;
+
+    let (p2_e4_cp, p2_cp_blob) = fx2.sign_checkpoint();
+    store
+        .append_entry(
+            fx2.group_id,
+            p2_e4_cp.clone(),
+            Some(p2_cp_blob.clone()),
+            &[],
+            cp_ts,
+        )
+        .unwrap();
+    fx2.state.apply_entry(p2_e4_cp, Some(p2_cp_blob)).unwrap();
+
+    let p2_dev3_tail = TestDevice::generate(false);
+    let p2_e5_tail = fx2.sign_add_device(&p2_dev3_tail, 5, fx2.state.head_hash());
+    store
+        .append_entry(fx2.group_id, p2_e5_tail.clone(), None, &[], cp_ts + 10)
+        .unwrap();
+    fx2.state.apply_entry(p2_e5_tail, None).unwrap();
+
+    // Advance 35 days and run gc_expired()!
+    let after_35d = cp_ts + 35 * 86_400;
+    let gc = store.gc_expired(after_35d).unwrap();
+    assert_eq!(
+        gc.log_entries_deleted, 3,
+        "pre-checkpoint non-spine entries (pen1 seq 2,3 + pen2 seq 2) must be deleted"
+    );
+    assert_eq!(
+        gc.checkpoint_blobs_deleted, 0,
+        "latest active checkpoint_blobs must NEVER be deleted by GC"
+    );
+    assert_eq!(store.count_log_rows(fx.group_id).unwrap(), 2); // seq 1 + seq 4
+    assert_eq!(store.count_checkpoint_rows(fx.group_id).unwrap(), 1);
+    assert_eq!(store.count_log_rows(fx2.group_id).unwrap(), 4); // seq 1, 3, 4, 5
+
+    // Close and reopen RegistryStore from disk (cold-start boot after 30-day GC)!
+    drop(store);
+    let reopened = RegistryStore::open(&db_path, cfg).unwrap();
+
+    // Confirm Pen 1 state matches identically after cold start!
+    let snap1 = reopened.get_active_entries(fx.group_id, 0).unwrap();
+    assert_eq!(snap1.head_seq, 4);
+    assert_eq!(snap1.head_hash, fx.state.head_hash().to_hex());
+    assert_eq!(snap1.owner_epoch, 1);
+    assert_eq!(snap1.gmk_epoch, 1);
+    assert_eq!(
+        snap1.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![1, 4]
+    );
+    assert!(reopened.inspect_caller_role(fx.group_id, &fx.dev1.pk()).unwrap().is_active_device);
+    assert!(reopened.inspect_caller_role(fx.group_id, &dev2.pk()).unwrap().is_active_device);
+    assert!(reopened.inspect_caller_role(fx.group_id, &dev3.pk()).unwrap().is_active_host);
+    let loaded_cp_bytes = reopened.get_checkpoint_blob(fx.group_id, cp_hash).unwrap();
+    assert_eq!(CheckpointBlob::from_canonical_cbor(&loaded_cp_bytes).unwrap(), cp_blob);
+
+    // Confirm Pen 2 state (with RotateRecoveryKey spine + post-checkpoint tail) matches!
+    let snap2 = reopened.get_active_entries(fx2.group_id, 0).unwrap();
+    assert_eq!(snap2.head_seq, 5);
+    assert_eq!(snap2.head_hash, fx2.state.head_hash().to_hex());
+    assert_eq!(snap2.recovery_epoch, 2);
+    assert_eq!(snap2.gmk_epoch, 2);
+    assert!(reopened.inspect_caller_role(fx2.group_id, &p2_dev2.pk()).unwrap().is_active_device);
+    assert!(
+        reopened
+            .inspect_caller_role(fx2.group_id, &p2_dev3_tail.pk())
+            .unwrap()
+            .is_active_device
+    );
+
+    // Confirm subsequent ops succeed cleanly on the cold-started Pen 1!
+    let dev4 = TestDevice::generate(false);
+    let e5 = fx.sign_add_device(&dev4, 5, fx.state.head_hash());
+    let out5 = reopened
+        .append_entry(fx.group_id, e5.clone(), None, &[], after_35d + 10)
+        .unwrap();
+    assert_eq!(out5.seq, 5);
+    fx.state.apply_entry(e5, None).unwrap();
+
+    let new_gmk = Gmk::generate().unwrap();
+    let e6 = fx.sign_revoke_device(&dev2, 6, fx.state.head_hash(), &new_gmk, 2);
+    let out6 = reopened
+        .append_entry(fx.group_id, e6, None, &[], after_35d + 20)
+        .unwrap();
+    assert_eq!(out6.seq, 6);
+    assert_eq!(out6.gmk_epoch, 2);
+    assert!(!reopened.inspect_caller_role(fx.group_id, &dev2.pk()).unwrap().is_active_device);
+    assert!(reopened.inspect_caller_role(fx.group_id, &dev4.pk()).unwrap().is_active_device);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn wrap_upload_hardening_caller_author_binding_and_no_overwrite() {
+    let cfg = StoreConfig::new(vec!["https://relay-1.example".to_owned()]).unwrap();
+    let store = Arc::new(RegistryStore::open_in_memory(cfg).unwrap());
+    let now = 1_700_000_000_i64;
+    let clock = Arc::new(AtomicI64::new(now));
+    let (addr, server) = spawn_public_server(store.clone(), clock.clone()).await;
+    let client = LoopbackClient::new(addr);
+
+    let mut fx = PenFixture::new(GroupId([0xA3; 32]));
+    let bogus_gmk = Gmk::generate().unwrap();
+    let bogus_dev1_wrap = wrap_gmk(
+        &bogus_gmk,
+        &fx.dev1.kem.public_key().unwrap(),
+        &fx.group_id,
+        1,
+        1,
+        &fx.dev1.pk(),
+    )
+    .unwrap();
+    let bogus_dev1_upload = WrapUpload {
+        owner_epoch: 1,
+        gmk_epoch: 1,
+        device_pubkey_hex: fx.dev1.pk().to_hex(),
+        wrapped_gmk_cbor_hex: hex::encode(bogus_dev1_wrap.to_canonical_cbor().unwrap()),
+    };
+
+    // Attack path 3: create_pen with extra_wraps targeting GenesisOp.initial_device_pubkey MUST fail!
+    let (st_clobber_gen, _) = client
+        .request_authed(
+            &fx.sk_owner,
+            Method::POST,
+            "/v2/pens",
+            Some("application/json"),
+            serde_json::to_vec(&CreatePenRequest {
+                entry_cbor_hex: hex::encode(fx.genesis.to_canonical_cbor().unwrap()),
+                wraps: vec![bogus_dev1_upload.clone()],
+            })
+            .unwrap(),
+            now,
+        )
+        .await;
+    assert_eq!(st_clobber_gen, StatusCode::BAD_REQUEST);
+    assert!(!store.pen_exists(fx.group_id));
+    assert!(
+        store
+            .create_pen(fx.genesis.clone(), std::slice::from_ref(&bogus_dev1_upload), now)
+            .is_err()
+    );
+
+    // Create pen cleanly without clobbering wraps.
+    let (st_ok, _) = client
+        .request_authed(
+            &fx.sk_owner,
+            Method::POST,
+            "/v2/pens",
+            Some("application/json"),
+            serde_json::to_vec(&CreatePenRequest {
+                entry_cbor_hex: hex::encode(fx.genesis.to_canonical_cbor().unwrap()),
+                wraps: vec![],
+            })
+            .unwrap(),
+            now,
+        )
+        .await;
+    assert_eq!(st_ok, StatusCode::CREATED);
+
+    let dev1_wrap_key = WrapBlobKey::new(fx.group_id, 1, 1, fx.dev1.pk());
+    let orig_dev1_wrap_bytes = store.get_wrap_blob(dev1_wrap_key).unwrap();
+
+    // Add admin1 + dev3 and grant SubPenAdmin to admin1.
+    let entries_path = format!("/v2/pens/{}/entries", fx.group_id.to_hex());
+    let admin1 = TestDevice::generate(false);
+    let e2 = fx.sign_add_device(&admin1, 2, fx.state.head_hash());
+    let (st, _) = client
+        .request_authed(
+            &fx.sk_owner,
+            Method::POST,
+            &entries_path,
+            Some("application/json"),
+            serde_json::to_vec(&AppendEntryRequest {
+                entry_cbor_hex: hex::encode(e2.to_canonical_cbor().unwrap()),
+                checkpoint_blob_cbor_hex: None,
+                wraps: vec![],
+            })
+            .unwrap(),
+            now,
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    fx.state.apply_entry(e2, None).unwrap();
+
+    let subpen_id = SubPenId([0x42; 16]);
+    let dns_commit = DnsScopeCommit([0x43; 32]);
+    let e3_grant_admin = UnsignedLogEntry {
+        protocol_version: hogman_dag::PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: 3,
+        prev_hash: fx.state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: fx.sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
+            subpen_id,
+            device_pubkey: admin1.pk(),
+            dns_scope_commit: dns_commit,
+        }),
+    }
+    .sign(&fx.sk_owner)
+    .unwrap();
+    let (st, _) = client
+        .request_authed(
+            &fx.sk_owner,
+            Method::POST,
+            &entries_path,
+            Some("application/json"),
+            serde_json::to_vec(&AppendEntryRequest {
+                entry_cbor_hex: hex::encode(e3_grant_admin.to_canonical_cbor().unwrap()),
+                checkpoint_blob_cbor_hex: None,
+                wraps: vec![],
+            })
+            .unwrap(),
+            now,
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    fx.state.apply_entry(e3_grant_admin, None).unwrap();
+
+    // Attack path 1: Authenticated admin1 submits an entry authored by pk_owner (caller != author) -> 403!
+    let dev3 = TestDevice::generate(false);
+    let owner_authored_e4 = fx.sign_add_device(&dev3, 4, fx.state.head_hash());
+    let (st_mismatch, _) = client
+        .request_authed(
+            &admin1.sk,
+            Method::POST,
+            &entries_path,
+            Some("application/json"),
+            serde_json::to_vec(&AppendEntryRequest {
+                entry_cbor_hex: hex::encode(owner_authored_e4.to_canonical_cbor().unwrap()),
+                checkpoint_blob_cbor_hex: None,
+                wraps: vec![],
+            })
+            .unwrap(),
+            now,
+        )
+        .await;
+    assert_eq!(st_mismatch, StatusCode::FORBIDDEN);
+
+    // Attack path 2a: SubPenAdmin submits SubPenAddMember WITH wraps trying to overwrite dev1's GMK wrap -> 403!
+    let e4_subpen_add = UnsignedLogEntry {
+        protocol_version: hogman_dag::PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: 4,
+        prev_hash: fx.state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: admin1.pk(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SubPenAddMember(SubPenAddMemberOp {
+            subpen_id,
+            device_pubkey: fx.dev1.pk(),
+        }),
+    }
+    .sign(&admin1.sk)
+    .unwrap();
+    let (st_subpen_wraps, _) = client
+        .request_authed(
+            &admin1.sk,
+            Method::POST,
+            &entries_path,
+            Some("application/json"),
+            serde_json::to_vec(&AppendEntryRequest {
+                entry_cbor_hex: hex::encode(e4_subpen_add.to_canonical_cbor().unwrap()),
+                checkpoint_blob_cbor_hex: None,
+                wraps: vec![bogus_dev1_upload.clone()],
+            })
+            .unwrap(),
+            now,
+        )
+        .await;
+    assert_eq!(st_subpen_wraps, StatusCode::FORBIDDEN);
+    assert_eq!(store.get_wrap_blob(dev1_wrap_key).unwrap(), orig_dev1_wrap_bytes);
+
+    // Attack path 2b: SubPenAdmin submits IssueCertGrant WITH wraps -> 403!
+    let e4_issue_grant = UnsignedLogEntry {
+        protocol_version: hogman_dag::PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: 4,
+        prev_hash: fx.state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: admin1.pk(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: GrantId([0xEE; 16]),
+            host_pubkey: fx.dev1.pk(),
+            scope: CertGrantScope::SubPen {
+                subpen_id,
+                dns_scope_commit: dns_commit,
+            },
+        }),
+    }
+    .sign(&admin1.sk)
+    .unwrap();
+    let (st_grant_wraps, _) = client
+        .request_authed(
+            &admin1.sk,
+            Method::POST,
+            &entries_path,
+            Some("application/json"),
+            serde_json::to_vec(&AppendEntryRequest {
+                entry_cbor_hex: hex::encode(e4_issue_grant.to_canonical_cbor().unwrap()),
+                checkpoint_blob_cbor_hex: None,
+                wraps: vec![bogus_dev1_upload.clone()],
+            })
+            .unwrap(),
+            now,
+        )
+        .await;
+    assert_eq!(st_grant_wraps, StatusCode::FORBIDDEN);
+    assert_eq!(store.get_wrap_blob(dev1_wrap_key).unwrap(), orig_dev1_wrap_bytes);
+
+    // Attack path 2c: Even pk_owner on AddDevice CANNOT overwrite an existing wrap_blobs row (strict INSERT -> 409)!
+    let (st_overwrite_existing, _) = client
+        .request_authed(
+            &fx.sk_owner,
+            Method::POST,
+            &entries_path,
+            Some("application/json"),
+            serde_json::to_vec(&AppendEntryRequest {
+                entry_cbor_hex: hex::encode(owner_authored_e4.to_canonical_cbor().unwrap()),
+                checkpoint_blob_cbor_hex: None,
+                wraps: vec![bogus_dev1_upload],
+            })
+            .unwrap(),
+            now,
+        )
+        .await;
+    assert_eq!(st_overwrite_existing, StatusCode::CONFLICT);
+    assert_eq!(store.get_wrap_blob(dev1_wrap_key).unwrap(), orig_dev1_wrap_bytes);
+
+    // Same AddDevice without clobbering wraps succeeds cleanly!
+    let (st_clean, _) = client
+        .request_authed(
+            &fx.sk_owner,
+            Method::POST,
+            &entries_path,
+            Some("application/json"),
+            serde_json::to_vec(&AppendEntryRequest {
+                entry_cbor_hex: hex::encode(owner_authored_e4.to_canonical_cbor().unwrap()),
+                checkpoint_blob_cbor_hex: None,
+                wraps: vec![],
+            })
+            .unwrap(),
+            now,
+        )
+        .await;
+    assert_eq!(st_clean, StatusCode::CREATED);
+    assert_eq!(store.get_wrap_blob(dev1_wrap_key).unwrap(), orig_dev1_wrap_bytes);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn timestamp_i64_min_no_panic_and_unauth_nonce_flood_cannot_evict() {
+    let cfg = StoreConfig::new(vec!["https://relay-1.example".to_owned()]).unwrap();
+    let store = Arc::new(RegistryStore::open_in_memory(cfg).unwrap());
+    let now = 1_700_000_000_i64;
+    let clock = Arc::new(AtomicI64::new(now));
+    let clock_clone = clock.clone();
+
+    let relay_sync = Arc::new(RelaySyncService::new(store.clone(), vec![], None));
+    let api_cfg = PublicApiConfig {
+        max_nonce_cache_entries: 6,
+        max_nonces_per_caller: 3,
+        ..PublicApiConfig::default()
+    };
+    let state = PublicApiState::with_config_and_clock(
+        store.clone(),
+        relay_sync,
+        api_cfg,
+        Arc::new(move || clock_clone.load(Ordering::Relaxed)),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_public_router(state)).await;
+    });
+    let client = LoopbackClient::new(addr);
+
+    let mut fx = PenFixture::new(GroupId([0xA4; 32]));
+    store.create_pen(fx.genesis.clone(), &[], now).unwrap();
+    let dev2 = TestDevice::generate(false);
+    let e2 = fx.sign_add_device(&dev2, 2, fx.state.head_hash());
+    store.append_entry(fx.group_id, e2.clone(), None, &[], now).unwrap();
+    fx.state.apply_entry(e2, None).unwrap();
+
+    let path = format!("/v2/pens/{}/entries", fx.group_id.to_hex());
+
+    // 1. Overflow/underflow timestamps (ts = now.wrapping_sub(i64::MIN), i64::MIN, i64::MAX)
+    //    MUST return clean 401 Unauthorized with zero panic!
+    for extreme_ts in [now.wrapping_sub(i64::MIN), i64::MIN, i64::MAX] {
+        let (st, _) = client
+            .request_authed(&fx.dev1.sk, Method::GET, &path, None, vec![], extreme_ts)
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "extreme timestamp {extreme_ts} must return 401 cleanly"
+        );
+    }
+
+    // 2. Active member dev1 consumes nonce N1 -> 200 OK.
+    let n1_auth = sign_request_auth(
+        &fx.dev1.sk,
+        "GET",
+        &path,
+        &[],
+        now,
+        "11111111111111111111111111111111",
+    );
+    let make_n1_req = || {
+        Request::builder()
+            .method(Method::GET)
+            .uri(&path)
+            .header(header::HOST, addr.to_string())
+            .header(HEADER_PUBKEY, n1_auth.pubkey_hex.clone())
+            .header(HEADER_TIMESTAMP, n1_auth.timestamp.to_string())
+            .header(HEADER_NONCE, n1_auth.nonce_hex.clone())
+            .header(HEADER_SIGNATURE, n1_auth.signature_hex.clone())
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    let (st_n1, _) = client.send_raw(make_n1_req()).await;
+    assert_eq!(st_n1, StatusCode::OK);
+
+    // 3. Unauthenticated outsiders flood 20 validly-signed requests against existing & nonexistent
+    //    pens -> all rejected 403/404 BEFORE NonceCache insertion -> cannot evict dev1's N1!
+    let missing_path = format!("/v2/pens/{}/entries", GroupId([0xFF; 32]).to_hex());
+    for i in 0..20 {
+        let outsider = Ed25519SecretKey::generate().unwrap();
+        let target_path = if i % 2 == 0 { &path } else { &missing_path };
+        let (st_out, _) = client
+            .request_authed(&outsider, Method::GET, target_path, None, vec![], now)
+            .await;
+        assert!(
+            st_out == StatusCode::FORBIDDEN || st_out == StatusCode::NOT_FOUND,
+            "unexpected status {st_out}"
+        );
+    }
+
+    // dev1's unexpired nonce N1 MUST STILL reject replay with 401!
+    let (st_replay_after_flood, _) = client.send_raw(make_n1_req()).await;
+    assert_eq!(st_replay_after_flood, StatusCode::UNAUTHORIZED);
+
+    // 4. Per-caller quota (3): dev1 can use 2 more nonces (total 3), 4th fails closed with 503!
+    let (st2, _) = client
+        .request_authed(&fx.dev1.sk, Method::GET, &path, None, vec![], now)
+        .await;
+    let (st3, _) = client
+        .request_authed(&fx.dev1.sk, Method::GET, &path, None, vec![], now)
+        .await;
+    let (st4_quota, _) = client
+        .request_authed(&fx.dev1.sk, Method::GET, &path, None, vec![], now)
+        .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(st3, StatusCode::OK);
+    assert_eq!(st4_quota, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Meanwhile dev2 STILL gets 3 slots (global reaches 6), then pk_owner hits global cap -> 503!
+    for _ in 0..3 {
+        let (st_d2, _) = client
+            .request_authed(&dev2.sk, Method::GET, &path, None, vec![], now)
+            .await;
+        assert_eq!(st_d2, StatusCode::OK);
+    }
+    let (st_global_full, _) = client
+        .request_authed(&fx.sk_owner, Method::GET, &path, None, vec![], now)
+        .await;
+    assert_eq!(st_global_full, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Unexpired N1 was STILL never evicted even under global saturation!
+    let (st_still_replayed, _) = client.send_raw(make_n1_req()).await;
+    assert_eq!(st_still_replayed, StatusCode::UNAUTHORIZED);
+
+    // Advance clock past expiry window -> cache prunes expired entries and accepts fresh requests!
+    let later = now + 300;
+    clock.store(later, Ordering::Relaxed);
+    let (st_recovered, _) = client
+        .request_authed(&fx.sk_owner, Method::GET, &path, None, vec![], later)
+        .await;
+    assert_eq!(st_recovered, StatusCode::OK);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn genesis_spam_rate_limit_admission_token_and_no_write_gates_leak() {
+    let cfg = StoreConfig::new(vec!["https://relay-1.example".to_owned()]).unwrap();
+    let store = Arc::new(RegistryStore::open_in_memory(cfg).unwrap());
+    let now = 1_700_000_000_i64;
+    let clock = Arc::new(AtomicI64::new(now));
+    let clock_clone = clock.clone();
+
+    let relay_sync = Arc::new(RelaySyncService::new(store.clone(), vec![], None));
+    let api_cfg = PublicApiConfig {
+        genesis_rate_window_secs: 600,
+        genesis_max_per_ip_per_window: 2,
+        genesis_max_global_per_window: 3,
+        genesis_admission_token: Some("admission-secret-v2-token".to_owned()),
+        ..PublicApiConfig::default()
+    };
+    let state = PublicApiState::with_config_and_clock(
+        store.clone(),
+        relay_sync,
+        api_cfg,
+        Arc::new(move || clock_clone.load(Ordering::Relaxed)),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            build_public_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let client = LoopbackClient::new(addr);
+    let client_ref = &client;
+
+    let send_create = |fx: &PenFixture, bearer: Option<&str>, body_bytes: Vec<u8>, ts: i64| {
+        let nonce = client_ref.next_nonce();
+        let auth = sign_request_auth(&fx.sk_owner, "POST", "/v2/pens", &body_bytes, ts, nonce);
+        let mut b = Request::builder()
+            .method(Method::POST)
+            .uri("/v2/pens")
+            .header(header::HOST, addr.to_string())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(HEADER_PUBKEY, auth.pubkey_hex)
+            .header(HEADER_TIMESTAMP, auth.timestamp.to_string())
+            .header(HEADER_NONCE, auth.nonce_hex)
+            .header(HEADER_SIGNATURE, auth.signature_hex);
+        if let Some(tok) = bearer {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let req = b.body(Full::new(Bytes::from(body_bytes))).unwrap();
+        async move { client_ref.send_raw(req).await }
+    };
+
+    // 1. Missing or wrong admission Bearer token MUST fail 401 without leaking write_gates!
+    let fx0 = PenFixture::new(GroupId([0x50; 32]));
+    let body0 = serde_json::to_vec(&CreatePenRequest {
+        entry_cbor_hex: hex::encode(fx0.genesis.to_canonical_cbor().unwrap()),
+        wraps: vec![],
+    })
+    .unwrap();
+    let (st_no_tok, _) = send_create(&fx0, None, body0.clone(), now).await;
+    assert_eq!(st_no_tok, StatusCode::UNAUTHORIZED);
+    let (st_bad_tok, _) = send_create(&fx0, Some("wrong-token"), body0.clone(), now).await;
+    assert_eq!(st_bad_tok, StatusCode::UNAUTHORIZED);
+    assert_eq!(store.write_gate_count(), 0);
+
+    // 2. Invalid Genesis (corrupted signature) with valid admission token MUST fail 400 and NEVER
+    //    leak into store.write_gates!
+    let mut bad_genesis = fx0.genesis.clone();
+    bad_genesis.signature.0[0] ^= 0xFF;
+    let bad_body = serde_json::to_vec(&CreatePenRequest {
+        entry_cbor_hex: hex::encode(bad_genesis.to_canonical_cbor().unwrap()),
+        wraps: vec![],
+    })
+    .unwrap();
+    let (st_bad_sig, _) =
+        send_create(&fx0, Some("admission-secret-v2-token"), bad_body, now).await;
+    assert_eq!(st_bad_sig, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        store.write_gate_count(),
+        0,
+        "invalid Genesis must not insert into write_gates"
+    );
+
+    // 3. Per-IP rate limit (2 per 600s window; 1 already consumed above by bad_sig attempt):
+    //    next valid pen succeeds (2/2), subsequent valid pen from same IP hits 429 Too Many Requests!
+    let fx1 = PenFixture::new(GroupId([0x51; 32]));
+    let body1 = serde_json::to_vec(&CreatePenRequest {
+        entry_cbor_hex: hex::encode(fx1.genesis.to_canonical_cbor().unwrap()),
+        wraps: vec![],
+    })
+    .unwrap();
+    let (st_ok1, _) = send_create(&fx1, Some("admission-secret-v2-token"), body1, now).await;
+    assert_eq!(st_ok1, StatusCode::CREATED);
+    assert_eq!(store.write_gate_count(), 1);
+
+    let fx2 = PenFixture::new(GroupId([0x52; 32]));
+    let body2 = serde_json::to_vec(&CreatePenRequest {
+        entry_cbor_hex: hex::encode(fx2.genesis.to_canonical_cbor().unwrap()),
+        wraps: vec![],
+    })
+    .unwrap();
+    let (st_429, _) = send_create(&fx2, Some("admission-secret-v2-token"), body2.clone(), now).await;
+    assert_eq!(st_429, StatusCode::TOO_MANY_REQUESTS);
+    assert!(!store.pen_exists(fx2.group_id));
+    assert_eq!(store.write_gate_count(), 1);
+
+    // Advance clock past window (now + 601s) -> fx2 now succeeds 201 Created!
+    let later = now + 601;
+    clock.store(later, Ordering::Relaxed);
+    let (st_ok2, _) = send_create(&fx2, Some("admission-secret-v2-token"), body2, later).await;
+    assert_eq!(st_ok2, StatusCode::CREATED);
+    assert_eq!(store.write_gate_count(), 2);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn revoked_and_frozen_sse_watch_streams_terminate_immediately() {
+    let cfg = StoreConfig::new(vec!["https://relay-1.example".to_owned()]).unwrap();
+    let store = Arc::new(RegistryStore::open_in_memory(cfg).unwrap());
+    let now = 1_700_000_000_i64;
+    let clock = Arc::new(AtomicI64::new(now));
+    let (addr, server) = spawn_public_server(store.clone(), clock.clone()).await;
+    let client = LoopbackClient::new(addr);
+
+    let mut fx = PenFixture::new(GroupId([0xA6; 32]));
+    store.create_pen(fx.genesis.clone(), &[], now).unwrap();
+
+    let dev2 = TestDevice::generate(false);
+    let e2 = fx.sign_add_device(&dev2, 2, fx.state.head_hash());
+    store.append_entry(fx.group_id, e2.clone(), None, &[], now).unwrap();
+    fx.state.apply_entry(e2, None).unwrap();
+
+    let watch_path = format!("/v2/pens/{}/watch", fx.group_id.to_hex());
+    let watch_uri = format!("{watch_path}?since_seq=2");
+
+    let open_sse = |sk: &Ed25519SecretKey| {
+        let auth = sign_request_auth(sk, "GET", &watch_path, &[], now, client.next_nonce());
+        let uri = watch_uri.clone();
+        async move {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(&uri)
+                .header(header::HOST, addr.to_string())
+                .header(HEADER_PUBKEY, auth.pubkey_hex)
+                .header(HEADER_TIMESTAMP, auth.timestamp.to_string())
+                .header(HEADER_NONCE, auth.nonce_hex)
+                .header(HEADER_SIGNATURE, auth.signature_hex)
+                .body(Body::empty())
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp
+        }
+    };
+
+    let mut dev1_sse = open_sse(&fx.dev1.sk).await;
+    let mut dev2_sse = open_sse(&dev2.sk).await;
+
+    // 1. Append seq=3 (AddDevice dev3): BOTH active dev1 and dev2 receive it!
+    let dev3 = TestDevice::generate(false);
+    let e3 = fx.sign_add_device(&dev3, 3, fx.state.head_hash());
+    let seq3_prev_hash = fx.state.head_hash();
+    store.append_entry(fx.group_id, e3.clone(), None, &[], now + 5).unwrap();
+    fx.state.apply_entry(e3, None).unwrap();
+
+    let f1 = tokio::time::timeout(Duration::from_secs(1), dev1_sse.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let f2 = tokio::time::timeout(Duration::from_secs(1), dev2_sse.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8(f1.into_data().unwrap().to_vec()).unwrap().contains("\"seq\":3"));
+    assert!(String::from_utf8(f2.into_data().unwrap().to_vec()).unwrap().contains("\"seq\":3"));
+
+    // 2. Revoke dev2 at seq=4: dev1 receives seq=4, while dev2's SSE stream MUST terminate (EOF)
+    //    WITHOUT receiving seq=4 or subsequent seq=5!
+    let gmk2 = Gmk::generate().unwrap();
+    let e4_revoke = fx.sign_revoke_device(&dev2, 4, fx.state.head_hash(), &gmk2, 2);
+    store
+        .append_entry(fx.group_id, e4_revoke.clone(), None, &[], now + 10)
+        .unwrap();
+    fx.state.apply_entry(e4_revoke, None).unwrap();
+    fx.gmk = gmk2;
+
+    let f1_rev = tokio::time::timeout(Duration::from_secs(1), dev1_sse.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8(f1_rev.into_data().unwrap().to_vec())
+            .unwrap()
+            .contains("\"seq\":4")
+    );
+
+    let f2_after_kick = tokio::time::timeout(Duration::from_secs(1), dev2_sse.body_mut().frame())
+        .await
+        .expect("revoked SSE stream must close promptly");
+    assert!(
+        f2_after_kick.is_none(),
+        "revoked device SSE stream must terminate at EOF without receiving post-revocation events"
+    );
+
+    // Append seq=5: dev1 continues receiving events normally!
+    let dev4 = TestDevice::generate(false);
+    let e5 = fx.sign_add_device(&dev4, 5, fx.state.head_hash());
+    store.append_entry(fx.group_id, e5.clone(), None, &[], now + 15).unwrap();
+    fx.state.apply_entry(e5, None).unwrap();
+    let f1_seq5 = tokio::time::timeout(Duration::from_secs(1), dev1_sse.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8(f1_seq5.into_data().unwrap().to_vec())
+            .unwrap()
+            .contains("\"seq\":5")
+    );
+
+    // 3. Equivocation freeze MUST ALSO immediately terminate dev1's open SSE stream!
+    let dev_equiv = TestDevice::generate(false);
+    let equiv_entry = fx.sign_add_device(&dev_equiv, 3, seq3_prev_hash);
+    store
+        .observe_equivocation(fx.group_id, equiv_entry)
+        .unwrap();
+
+    let f1_after_freeze = tokio::time::timeout(Duration::from_secs(1), dev1_sse.body_mut().frame())
+        .await
+        .expect("frozen pen SSE stream must terminate promptly");
+    assert!(
+        f1_after_freeze.is_none(),
+        "non-recovery SSE stream must close immediately upon equivocation freeze"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn since_seq_overflow_and_forged_revocation_ack_rejected() {
+    let cfg = StoreConfig::new(vec!["https://relay-1.example".to_owned()]).unwrap();
+    let store = Arc::new(RegistryStore::open_in_memory(cfg).unwrap());
+    let now = 1_700_000_000_i64;
+    let clock = Arc::new(AtomicI64::new(now));
+    let (addr, server) = spawn_public_server(store.clone(), clock.clone()).await;
+    let client = LoopbackClient::new(addr);
+
+    let fx = PenFixture::new(GroupId([0x12; 32]));
+    store.create_pen(fx.genesis.clone(), &[], now).unwrap();
+
+    // 1. since_seq > i64::MAX must be cleanly rejected with 400 (never wrapped negative!).
+    let entries_u64_max = format!("/v2/pens/{}/entries?since_seq={}", fx.group_id.to_hex(), u64::MAX);
+    let (st_entries, _) = client
+        .request_authed(&fx.dev1.sk, Method::GET, &entries_u64_max, None, vec![], now)
+        .await;
+    assert_eq!(st_entries, StatusCode::BAD_REQUEST);
+
+    let watch_overflow = format!(
+        "/v2/pens/{}/watch?since_seq={}",
+        fx.group_id.to_hex(),
+        (i64::MAX as u64) + 1
+    );
+    let (st_watch, _) = client
+        .request_authed(&fx.dev1.sk, Method::GET, &watch_overflow, None, vec![], now)
+        .await;
+    assert_eq!(st_watch, StatusCode::BAD_REQUEST);
+
+    assert!(store.get_active_entries(fx.group_id, u64::MAX).is_err());
+
+    // 2. Forged RevocationAcks (acked_seq = u64::MAX, acked_seq = head + 1, owner_epoch > current,
+    //    or wrong acked_entry_hash) MUST all be rejected 400 Bad Request!
+    let ack_url = format!("/v2/pens/{}/revocation-ack", fx.group_id.to_hex());
+    let real_hash = fx.state.head_hash();
+
+    let forged_cases = [
+        ("acked_seq = u64::MAX", 1u64, u64::MAX, real_hash),
+        ("acked_seq > head_seq", 1u64, 2u64, real_hash),
+        ("acked_seq = 0", 1u64, 0u64, real_hash),
+        ("owner_epoch > current", 2u64, 1u64, real_hash),
+        ("wrong acked_entry_hash", 1u64, 1u64, EntryHash([0xAB; 32])),
+    ];
+    for (label, epoch, seq, hash) in forged_cases {
+        let forged = RevocationAckBody {
+            group_id: fx.group_id,
+            host_pubkey: fx.dev1.pk(),
+            owner_epoch: epoch,
+            acked_seq: seq,
+            acked_entry_hash: hash,
+            timestamp_unix: now as u64,
+        }
+        .sign(&fx.dev1.sk)
+        .unwrap();
+        let (st, _) = client
+            .request_authed(
+                &fx.dev1.sk,
+                Method::PUT,
+                &ack_url,
+                Some("application/cbor"),
+                forged.to_canonical_cbor().unwrap(),
+                now,
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "forged RevocationAck ({label}) must be rejected 400"
+        );
+    }
+
+    // Confirm no forged acks were stored and a real ack for (epoch=1, seq=1, real_hash) still succeeds!
+    assert!(store.list_revocation_acks(fx.group_id).unwrap().is_empty());
+    let valid_ack = RevocationAckBody {
+        group_id: fx.group_id,
+        host_pubkey: fx.dev1.pk(),
+        owner_epoch: 1,
+        acked_seq: 1,
+        acked_entry_hash: real_hash,
+        timestamp_unix: now as u64,
+    }
+    .sign(&fx.dev1.sk)
+    .unwrap();
+    let (st_ok, _) = client
+        .request_authed(
+            &fx.dev1.sk,
+            Method::PUT,
+            &ack_url,
+            Some("application/cbor"),
+            valid_ack.to_canonical_cbor().unwrap(),
+            now,
+        )
+        .await;
+    assert_eq!(st_ok, StatusCode::OK);
+    assert_eq!(store.list_revocation_acks(fx.group_id).unwrap().len(), 1);
+
+    server.abort();
 }

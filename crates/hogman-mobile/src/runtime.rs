@@ -27,8 +27,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex as StdMutex, RwLock as StdRwLock};
 use std::task::{Context, Poll};
+use std::thread::{self, JoinHandle as StdJoinHandle, ThreadId};
 use std::time::Duration;
 
 use hogman_dag::{
@@ -38,6 +40,7 @@ use hogman_dag::{
 use hogman_net::endpoint::{
     CaRootMode, PenEndpointConfig, PenEndpointManager, RevocationAction, RevocationVerifier,
 };
+use hogman_net::preamble::WebStreamPreamble;
 use hogman_net::transport::{
     BoxFuture, IrohPeerConnection, NetRecvStream, NetSendStream, PeerConnection, PeerEndpointAddr,
     PeerId, PenId, PenTransport, peer_id_to_endpoint_id,
@@ -70,6 +73,9 @@ pub const DEFAULT_RELAY_QUIC_PORT: u16 = 7842;
 
 /// Maximum length of an explicit caller-supplied `scope_id`.
 pub const MAX_SCOPE_ID_LEN: usize = 128;
+
+/// Timeout applied to individual `iroh::Endpoint::connect` handshakes in [`IrohScopeDialer`].
+const IROH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn default_worker_threads() -> usize {
     DEFAULT_WORKER_THREADS
@@ -545,8 +551,175 @@ struct ScopeState {
     quarantine_reason: Option<String>,
 }
 
+struct ListenerSlotState {
+    closed: bool,
+    in_flight: usize,
+    active_threads: HashMap<ThreadId, usize>,
+}
+
+struct RegisteredListener {
+    listener: Arc<dyn MobileEventListener>,
+    state: StdMutex<ListenerSlotState>,
+    drained: Condvar,
+}
+
+impl RegisteredListener {
+    fn new(listener: Arc<dyn MobileEventListener>) -> Self {
+        Self {
+            listener,
+            state: StdMutex::new(ListenerSlotState {
+                closed: false,
+                in_flight: 0,
+                active_threads: HashMap::new(),
+            }),
+            drained: Condvar::new(),
+        }
+    }
+
+    fn mark_closed(&self) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.closed = true;
+        self.drained.notify_all();
+    }
+
+    fn invoke(&self, event: &MobileEvent) {
+        let tid = thread::current().id();
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if st.closed {
+                return;
+            }
+            st.in_flight += 1;
+            *st.active_threads.entry(tid).or_insert(0) += 1;
+        }
+
+        struct InFlightGuard<'a> {
+            reg: &'a RegisteredListener,
+            tid: ThreadId,
+        }
+
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self
+                    .reg
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.in_flight = st.in_flight.saturating_sub(1);
+                if let Some(depth) = st.active_threads.get_mut(&self.tid) {
+                    if *depth <= 1 {
+                        st.active_threads.remove(&self.tid);
+                    } else {
+                        *depth -= 1;
+                    }
+                }
+                if st.closed {
+                    self.reg.drained.notify_all();
+                }
+            }
+        }
+
+        let _guard = InFlightGuard { reg: self, tid };
+        self.listener.on_event(event);
+    }
+
+    fn wait_drained(&self) {
+        let tid = thread::current().id();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.closed = true;
+        loop {
+            let own_depth = st.active_threads.get(&tid).copied().unwrap_or(0);
+            if st.in_flight <= own_depth {
+                break;
+            }
+            st = self
+                .drained
+                .wait(st)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn has_in_flight(&self) -> bool {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.in_flight > 0
+    }
+}
+
+#[derive(Default)]
+struct ListenerHubState {
+    current: Option<Arc<RegisteredListener>>,
+    retiring: Vec<Arc<RegisteredListener>>,
+}
+
+/// Thread-safe callback registry with a drain barrier guaranteeing that
+/// unregistering (`None`), replacing, or destroying the runtime never returns
+/// while any earlier callback invocation is still executing on another thread.
+#[derive(Default)]
+struct ListenerHub {
+    state: StdMutex<ListenerHubState>,
+}
+
+impl ListenerHub {
+    fn emit(&self, event: &MobileEvent) {
+        let reg = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.current.clone()
+        };
+        if let Some(reg) = reg {
+            reg.invoke(event);
+        }
+    }
+
+    fn emit_all(&self, events: &[MobileEvent]) {
+        for event in events {
+            self.emit(event);
+        }
+    }
+
+    fn set_and_drain(&self, listener: Option<Arc<dyn MobileEventListener>>) {
+        let new_reg = listener.map(|l| Arc::new(RegisteredListener::new(l)));
+        let to_drain = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(old) = std::mem::replace(&mut guard.current, new_reg) {
+                old.mark_closed();
+                guard.retiring.push(old);
+            }
+            guard.retiring.clone()
+        };
+
+        for reg in to_drain {
+            reg.wait_drained();
+        }
+
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retiring.retain(|reg| reg.has_in_flight());
+    }
+}
+
 #[derive(Default)]
 struct RuntimeState {
+    backgrounded: bool,
     pens: HashMap<GroupId, PenState>,
     identities: HashMap<GroupId, PreservedPenIdentity>,
     scopes: HashMap<String, ScopeState>,
@@ -556,8 +729,9 @@ struct RuntimeInner {
     worker_threads: usize,
     endpoints: Arc<PenEndpointManager>,
     state: StdMutex<RuntimeState>,
-    switch_lock: AsyncMutex<()>,
-    event_listener: StdRwLock<Option<Arc<dyn MobileEventListener>>>,
+    lifecycle_lock: AsyncMutex<()>,
+    event_hub: ListenerHub,
+    bg_event_tx: StdMutex<Option<mpsc::Sender<MobileEvent>>>,
 }
 
 impl fmt::Debug for RuntimeInner {
@@ -570,25 +744,41 @@ impl fmt::Debug for RuntimeInner {
 }
 
 impl RuntimeInner {
-    fn emit(&self, event: MobileEvent) {
-        let listener = {
-            let guard = self
-                .event_listener
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.clone()
-        };
-        if let Some(cb) = listener {
-            cb.on_event(&event);
+    fn emit(&self, event: &MobileEvent) {
+        self.event_hub.emit(event);
+    }
+
+    fn emit_all(&self, events: &[MobileEvent]) {
+        self.event_hub.emit_all(events);
+    }
+
+    fn dispatch_background_events(&self, events: Vec<MobileEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let guard = self
+            .bg_event_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            for ev in events {
+                if tx.send(ev).is_err() {
+                    break;
+                }
+            }
         }
     }
 
     fn set_event_listener(&self, listener: Option<Arc<dyn MobileEventListener>>) {
-        let mut guard = self
-            .event_listener
-            .write()
+        self.event_hub.set_and_drain(listener);
+    }
+
+    fn is_backgrounded(&self) -> bool {
+        let guard = self
+            .state
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = listener;
+        guard.backgrounded
     }
 
     fn cancel_all_proxies_sync(&self) {
@@ -604,6 +794,7 @@ impl RuntimeInner {
     }
 
     async fn shutdown_all(&self) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let proxies: Vec<BlindConnectProxy> = {
             let mut guard = self
                 .state
@@ -625,7 +816,16 @@ impl RuntimeInner {
         self: &Arc<Self>,
         config: ScopeStartConfig,
         custom_dialer: Option<Arc<dyn ScopeUpstreamDialer>>,
-    ) -> Result<(String, u16)> {
+    ) -> Result<((String, u16), Vec<MobileEvent>)> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.start_scope_locked(config, custom_dialer).await
+    }
+
+    async fn start_scope_locked(
+        self: &Arc<Self>,
+        config: ScopeStartConfig,
+        custom_dialer: Option<Arc<dyn ScopeUpstreamDialer>>,
+    ) -> Result<((String, u16), Vec<MobileEvent>)> {
         let decoded = config.validate_and_decode()?;
         let scope_id = decoded.scope_id.clone();
         let pen_id = decoded.pen_id;
@@ -691,7 +891,7 @@ impl RuntimeInner {
         ) {
             Ok(p) => p,
             Err(err) => {
-                // If no other scopes use this pen, cleanly deactivate the newly opened endpoint.
+                // If no other scopes use this pen or it was quarantined, deactivate the endpoint.
                 let should_deactivate = {
                     let guard = self
                         .state
@@ -700,7 +900,7 @@ impl RuntimeInner {
                     guard
                         .pens
                         .get(&pen_id)
-                        .map(|p| p.active_scopes.is_empty())
+                        .map(|p| p.active_scopes.is_empty() || p.quarantined)
                         .unwrap_or(true)
                 };
                 if should_deactivate {
@@ -774,21 +974,40 @@ impl RuntimeInner {
             if let Some(p) = pending_proxy.take() {
                 p.shutdown().await;
             }
+            let should_deactivate = {
+                let guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard
+                    .pens
+                    .get(&pen_id)
+                    .map(|p| p.active_scopes.is_empty() || p.quarantined)
+                    .unwrap_or(true)
+            };
+            if should_deactivate {
+                let _ = self.endpoints.deactivate_pen(pen_id.as_bytes()).await;
+            }
             return Err(err);
         }
 
         info!(scope_id = %scope_id, port = bound_port, "mobile scope started");
-        self.emit(MobileEvent::ScopeStarted {
+        let events = vec![MobileEvent::ScopeStarted {
             scope_id: scope_id.clone(),
             pen_id,
             subpen_id,
             port: bound_port,
-        });
+        }];
 
-        Ok((scope_id, bound_port))
+        Ok(((scope_id, bound_port), events))
     }
 
-    async fn stop_scope(&self, scope_id: &str) -> Result<u16> {
+    async fn stop_scope(&self, scope_id: &str) -> Result<(u16, Vec<MobileEvent>)> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.stop_scope_locked(scope_id).await
+    }
+
+    async fn stop_scope_locked(&self, scope_id: &str) -> Result<(u16, Vec<MobileEvent>)> {
         let (pen_id, port, proxy, deactivate_pen) = {
             let mut guard = self
                 .state
@@ -808,6 +1027,9 @@ impl RuntimeInner {
             if let Some(pen) = guard.pens.get_mut(&pen_id) {
                 pen.active_scopes.remove(scope_id);
                 if pen.active_scopes.is_empty() {
+                    if let Some(mut gmk) = pen.gmk.take() {
+                        gmk.zeroize();
+                    }
                     deactivate_pen = true;
                 }
             }
@@ -823,23 +1045,25 @@ impl RuntimeInner {
         }
 
         info!(scope_id = %scope_id, port, "mobile scope stopped");
-        self.emit(MobileEvent::ScopeStopped {
+        let events = vec![MobileEvent::ScopeStopped {
             scope_id: scope_id.to_owned(),
             pen_id,
             port,
-        });
-        Ok(port)
+        }];
+        Ok((port, events))
     }
 
     /// Gracefully suspends all active loopback proxy listeners (e.g. on
     /// `sceneDidEnterBackground`), preserving each scope's last bound port so
     /// [`on_foreground`] can reclaim the exact same port upon resume.
     async fn on_background(&self) -> usize {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let proxies: Vec<BlindConnectProxy> = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.backgrounded = true;
             guard
                 .scopes
                 .values_mut()
@@ -858,7 +1082,9 @@ impl RuntimeInner {
     /// port first, falling back to an ephemeral port with `requires_webview_recreate = true`
     /// if another process claimed the port) and triggers `iroh` `network_change()`
     /// across all active pen endpoints.
-    async fn on_foreground(&self) -> Result<ForegroundResumeReport> {
+    async fn on_foreground(&self) -> Result<(ForegroundResumeReport, Vec<MobileEvent>)> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+
         struct PendingRebind {
             scope_id: String,
             previous_port: u16,
@@ -872,6 +1098,7 @@ impl RuntimeInner {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.backgrounded = false;
             guard
                 .scopes
                 .values_mut()
@@ -887,7 +1114,7 @@ impl RuntimeInner {
         };
 
         let mut statuses = Vec::with_capacity(pending.len());
-        let mut port_changed_events = Vec::new();
+        let mut events = Vec::new();
 
         for item in pending {
             // Release old socket completely before attempting exact same-port re-bind.
@@ -916,15 +1143,16 @@ impl RuntimeInner {
             let current_port = new_proxy.port();
             let requires_webview_recreate = !rebound_same_port;
 
-            // Re-attach proxy only if scope is still active and non-quarantined.
+            // Re-attach proxy only if runtime is foregrounded and scope is still active & non-quarantined.
             let mut discarded_proxy = None;
             {
                 let mut guard = self
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let is_bg = guard.backgrounded;
                 match guard.scopes.get_mut(&item.scope_id) {
-                    Some(scope) if !scope.quarantined => {
+                    Some(scope) if !is_bg && !scope.quarantined => {
                         scope.bound_port = current_port;
                         scope.proxy = Some(new_proxy);
                     }
@@ -946,7 +1174,7 @@ impl RuntimeInner {
                 requires_webview_recreate,
             };
             if requires_webview_recreate {
-                port_changed_events.push(MobileEvent::ScopePortChanged {
+                events.push(MobileEvent::ScopePortChanged {
                     scope_id: item.scope_id,
                     previous_port: item.previous_port,
                     current_port,
@@ -963,21 +1191,18 @@ impl RuntimeInner {
         let any_webview_recreate_required =
             statuses.iter().any(|s| s.requires_webview_recreate);
 
-        for ev in port_changed_events {
-            self.emit(ev);
-        }
         let report = ForegroundResumeReport {
             scopes: statuses.clone(),
             any_webview_recreate_required,
             network_change_notified_pens: active_pens,
         };
-        self.emit(MobileEvent::ForegroundResumed {
+        events.push(MobileEvent::ForegroundResumed {
             any_webview_recreate_required,
             network_change_notified_pens: active_pens,
             scopes: statuses,
         });
 
-        Ok(report)
+        Ok((report, events))
     }
 
     /// Serialized Android pen switch helper: tears down Pen A's loopback port
@@ -988,12 +1213,16 @@ impl RuntimeInner {
         from_scope_id: Option<&str>,
         to_config: ScopeStartConfig,
         custom_dialer: Option<Arc<dyn ScopeUpstreamDialer>>,
-    ) -> Result<PenSwitchResult> {
-        let _switch_guard = self.switch_lock.lock().await;
+    ) -> (Result<PenSwitchResult>, Vec<MobileEvent>) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let mut events = Vec::new();
 
         // Pre-validate `to_config` before tearing down Pen A so invalid JSON/config
         // does not unnecessarily kill the active pen.
-        let preview = to_config.validate_and_decode()?;
+        let preview = match to_config.validate_and_decode() {
+            Ok(p) => p,
+            Err(err) => return (Err(err), events),
+        };
         let target_scope_id = preview.scope_id.clone();
 
         let scopes_to_stop: Vec<String> = match from_scope_id {
@@ -1006,7 +1235,7 @@ impl RuntimeInner {
                     guard.scopes.contains_key(from_id)
                 };
                 if !exists {
-                    return Err(MobileError::ScopeNotFound(from_id.to_owned()));
+                    return (Err(MobileError::ScopeNotFound(from_id.to_owned())), events);
                 }
                 vec![from_id.to_owned()]
             }
@@ -1026,25 +1255,40 @@ impl RuntimeInner {
 
         let mut stopped_scopes = Vec::with_capacity(scopes_to_stop.len());
         for id in scopes_to_stop {
-            let port = self.stop_scope(&id).await?;
-            stopped_scopes.push((id, port));
+            match self.stop_scope_locked(&id).await {
+                Ok((port, stop_events)) => {
+                    events.extend(stop_events);
+                    stopped_scopes.push((id, port));
+                }
+                Err(err) => return (Err(err), events),
+            }
         }
 
         // Only after Pen A's loopback port(s) and endpoint have fully closed do we
         // bind and expose Pen B's loopback port.
-        let (active_scope_id, active_port) = self.start_scope(to_config, custom_dialer).await?;
+        let (active_scope_id, active_port) =
+            match self.start_scope_locked(to_config, custom_dialer).await {
+                Ok((res, start_events)) => {
+                    events.extend(start_events);
+                    res
+                }
+                Err(err) => return (Err(err), events),
+            };
 
-        self.emit(MobileEvent::PenSwitched {
+        events.push(MobileEvent::PenSwitched {
             stopped_scopes: stopped_scopes.clone(),
             active_scope_id: active_scope_id.clone(),
             active_port,
         });
 
-        Ok(PenSwitchResult {
-            stopped_scopes,
-            active_scope_id,
-            active_port,
-        })
+        (
+            Ok(PenSwitchResult {
+                stopped_scopes,
+                active_scope_id,
+                active_port,
+            }),
+            events,
+        )
     }
 
     /// Quarantines a scope on remote-kick (`RevokeDevice(self)`) or Sub-Pen kick
@@ -1057,7 +1301,12 @@ impl RuntimeInner {
     ///   if no other active scopes remain for the pen).
     /// - Always preserves the pen's identity keypair and `pk_recovery` pin until
     ///   explicit user deletion via [`delete_pen_identity`].
-    async fn on_revoked(&self, scope_id: &str, reason: String) -> Result<QuarantineReport> {
+    async fn on_revoked(
+        &self,
+        scope_id: &str,
+        reason: String,
+    ) -> Result<(QuarantineReport, Vec<MobileEvent>)> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let (pen_id, is_root_pen_scope) = {
             let guard = self
                 .state
@@ -1070,17 +1319,30 @@ impl RuntimeInner {
         };
 
         if is_root_pen_scope {
-            self.on_revoked_pen(pen_id, reason).await
+            self.on_revoked_pen_locked(pen_id, reason).await
         } else {
-            self.on_revoked_subpen(scope_id, reason).await
+            self.on_revoked_subpen_locked(scope_id, reason).await
         }
     }
 
-    /// Quarantines an entire pen (root scope + all Sub-Pen scopes), tearing down
-    /// all loopback proxies and the `iroh` endpoint, explicitly zeroizing `GMK`,
-    /// preserving the pen identity keypair & `pk_recovery` pin, and emitting
-    /// quarantine events for every affected scope.
-    async fn on_revoked_pen(&self, pen_id: GroupId, reason: String) -> Result<QuarantineReport> {
+    /// Quarantines an entire pen (root scope + all Sub-Pen scopes, or even when
+    /// no root scope or no active scopes exist), tearing down all loopback proxies
+    /// and the `iroh` endpoint, explicitly zeroizing `GMK`, preserving the pen
+    /// identity keypair & `pk_recovery` pin, and returning quarantine events to emit.
+    async fn on_revoked_pen(
+        &self,
+        pen_id: GroupId,
+        reason: String,
+    ) -> Result<(QuarantineReport, Vec<MobileEvent>)> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.on_revoked_pen_locked(pen_id, reason).await
+    }
+
+    async fn on_revoked_pen_locked(
+        &self,
+        pen_id: GroupId,
+        reason: String,
+    ) -> Result<(QuarantineReport, Vec<MobileEvent>)> {
         struct AffectedScope {
             scope_id: String,
             subpen_id: Option<SubPenId>,
@@ -1088,7 +1350,7 @@ impl RuntimeInner {
             proxy: Option<BlindConnectProxy>,
         }
 
-        let (affected, pk_recovery, gmk_zeroized) = {
+        let (affected, pen_slug, pk_recovery, gmk_zeroized) = {
             let mut guard = self
                 .state
                 .lock()
@@ -1097,17 +1359,22 @@ impl RuntimeInner {
                 return Err(MobileError::PenNotFound(pen_id));
             };
             let pk_recovery = identity.pk_recovery;
+            let pen_slug = identity.pen_slug.clone();
 
             let mut gmk_zeroized = false;
-            if let Some(pen) = guard.pens.get_mut(&pen_id) {
-                if let Some(mut gmk) = pen.gmk.take() {
-                    gmk.zeroize();
-                    gmk_zeroized = true;
-                }
-                pen.quarantined = true;
-                pen.quarantine_reason = Some(reason.clone());
-                pen.active_scopes.clear();
+            let pen = guard.pens.entry(pen_id).or_insert_with(|| PenState {
+                gmk: None,
+                quarantined: false,
+                quarantine_reason: None,
+                active_scopes: HashSet::new(),
+            });
+            if let Some(mut gmk) = pen.gmk.take() {
+                gmk.zeroize();
+                gmk_zeroized = true;
             }
+            pen.quarantined = true;
+            pen.quarantine_reason = Some(reason.clone());
+            pen.active_scopes.clear();
 
             let mut affected = Vec::new();
             for scope in guard.scopes.values_mut().filter(|s| s.pen_id == pen_id) {
@@ -1129,19 +1396,23 @@ impl RuntimeInner {
                 });
             }
 
-            (affected, pk_recovery, gmk_zeroized)
+            (affected, pen_slug, pk_recovery, gmk_zeroized)
         };
 
         // Tear down every affected loopback listener and the pen's iroh Endpoint
-        // strictly BEFORE invoking the native kick callback.
+        // strictly BEFORE returning events for native kick callback delivery.
         let mut affected = affected;
         affected.sort_by(|a, b| a.scope_id.cmp(&b.scope_id));
 
         let mut quarantined_scopes = Vec::with_capacity(affected.len());
-        let mut events = Vec::with_capacity(affected.len());
+        let mut events = Vec::with_capacity(affected.len() + 1);
+        let mut had_root_pen_event = false;
         for item in affected {
             if let Some(proxy) = item.proxy {
                 proxy.shutdown().await;
+            }
+            if item.scope_kind == "pen" {
+                had_root_pen_event = true;
             }
             quarantined_scopes.push(item.scope_id.clone());
             events.push(MobileEvent::ScopeQuarantined {
@@ -1154,11 +1425,20 @@ impl RuntimeInner {
                 reason: reason.clone(),
             });
         }
-        let _ = self.endpoints.deactivate_pen(pen_id.as_bytes()).await;
-
-        for ev in events {
-            self.emit(ev);
+        // When quarantining a pen with zero active scopes or only Sub-Pen scopes,
+        // also emit a pen-level quarantine event so native hosts purge root pen caches.
+        if !had_root_pen_event {
+            events.push(MobileEvent::ScopeQuarantined {
+                scope_id: pen_slug,
+                pen_id,
+                subpen_id: None,
+                scope_kind: "pen".to_owned(),
+                purge_webview_data: true,
+                identity_preserved: true,
+                reason: reason.clone(),
+            });
         }
+        let _ = self.endpoints.deactivate_pen(pen_id.as_bytes()).await;
 
         info!(
             %pen_id,
@@ -1166,21 +1446,24 @@ impl RuntimeInner {
             "pen quarantined; GMK zeroized and identity + pk_recovery preserved"
         );
 
-        Ok(QuarantineReport {
-            pen_id,
-            quarantined_scopes,
-            gmk_zeroized,
-            identity_preserved: true,
-            pk_recovery,
-            reason,
-        })
+        Ok((
+            QuarantineReport {
+                pen_id,
+                quarantined_scopes,
+                gmk_zeroized,
+                identity_preserved: true,
+                pk_recovery,
+                reason,
+            },
+            events,
+        ))
     }
 
-    async fn on_revoked_subpen(
+    async fn on_revoked_subpen_locked(
         &self,
         scope_id: &str,
         reason: String,
-    ) -> Result<QuarantineReport> {
+    ) -> Result<(QuarantineReport, Vec<MobileEvent>)> {
         let (pen_id, subpen_id, proxy, pk_recovery, gmk_zeroized, deactivate_pen) = {
             let mut guard = self
                 .state
@@ -1235,7 +1518,7 @@ impl RuntimeInner {
             let _ = self.endpoints.deactivate_pen(pen_id.as_bytes()).await;
         }
 
-        self.emit(MobileEvent::ScopeQuarantined {
+        let events = vec![MobileEvent::ScopeQuarantined {
             scope_id: scope_id.to_owned(),
             pen_id,
             subpen_id,
@@ -1243,7 +1526,7 @@ impl RuntimeInner {
             purge_webview_data: true,
             identity_preserved: true,
             reason: reason.clone(),
-        });
+        }];
 
         info!(
             scope_id = %scope_id,
@@ -1251,19 +1534,23 @@ impl RuntimeInner {
             "sub-pen scope quarantined; loopback closed and identity + pk_recovery preserved"
         );
 
-        Ok(QuarantineReport {
-            pen_id,
-            quarantined_scopes: vec![scope_id.to_owned()],
-            gmk_zeroized,
-            identity_preserved: true,
-            pk_recovery,
-            reason,
-        })
+        Ok((
+            QuarantineReport {
+                pen_id,
+                quarantined_scopes: vec![scope_id.to_owned()],
+                gmk_zeroized,
+                identity_preserved: true,
+                pk_recovery,
+                reason,
+            },
+            events,
+        ))
     }
 
     /// Explicitly deletes a pen's preserved identity keypair and `pk_recovery` pin
     /// (called ONLY upon explicit user deletion, never automatically on remote kick).
     async fn delete_pen_identity(&self, pen_id: GroupId) -> bool {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let (proxies, removed_identity) = {
             let mut guard = self
                 .state
@@ -1409,8 +1696,13 @@ impl RevocationVerifier for MobileRevocationVerifier {
         reason: String,
     ) -> BoxFuture<'_, RevocationAction> {
         Box::pin(async move {
-            if let Some(rt) = self.runtime.upgrade() {
-                let _ = rt.on_revoked_pen(GroupId::from_bytes(pen_id), reason).await;
+            if let Some(rt) = self.runtime.upgrade()
+                && let Ok((_report, events)) =
+                    rt.on_revoked_pen(GroupId::from_bytes(pen_id), reason).await
+            {
+                // Dispatch on the dedicated non-Tokio event thread so native callbacks
+                // may safely call blocking FFI APIs re-entrantly without panicking.
+                rt.dispatch_background_events(events);
             }
             RevocationAction::ShutdownEndpoint
         })
@@ -1486,7 +1778,7 @@ impl IrohScopeDialer {
 impl ScopeUpstreamDialer for IrohScopeDialer {
     fn dial_share<'a>(
         &'a self,
-        _fqdn: &'a str,
+        fqdn: &'a str,
         label: &'a ShareLabel,
     ) -> BoxFuture<'a, Result<BoxedUpstreamStream>> {
         Box::pin(async move {
@@ -1505,21 +1797,63 @@ impl ScopeUpstreamDialer for IrohScopeDialer {
                 return Err(MobileError::Net(NetError::Closed));
             };
 
-            // Reuse an existing open QUIC connection to this host peer when available.
-            let conn = {
+            // Reuse an existing open QUIC connection when available, dropping the pool
+            // mutex BEFORE awaiting `ep.connect(...)` so a slow/dead peer never stalls
+            // dials to other hosts.
+            let cached_conn = {
                 let mut pool = self.conns.lock().await;
-                if let Some(existing) = pool.get(&target_addr.peer_id)
-                    && !existing.is_closed()
-                {
-                    existing.clone()
-                } else {
-                    let fresh = ep.connect(target_addr.clone(), ALPN_WEB).await?;
+                match pool.get(&target_addr.peer_id) {
+                    Some(existing) if !existing.is_closed() => Some(existing.clone()),
+                    Some(_) => {
+                        pool.remove(&target_addr.peer_id);
+                        None
+                    }
+                    None => None,
+                }
+            };
+
+            let conn = match cached_conn {
+                Some(existing) => existing,
+                None => {
+                    let fresh = tokio::time::timeout(
+                        IROH_CONNECT_TIMEOUT,
+                        ep.connect(target_addr.clone(), ALPN_WEB),
+                    )
+                    .await
+                    .map_err(|_| {
+                        MobileError::Net(NetError::Connection(format!(
+                            "timed out connecting to host peer for share {:?}",
+                            label.share()
+                        )))
+                    })??;
+                    let mut pool = self.conns.lock().await;
                     pool.insert(target_addr.peer_id, fresh.clone());
                     fresh
                 }
             };
 
-            let (send, recv) = conn.open_bi().await?;
+            let (mut send, recv) = match conn.open_bi().await {
+                Ok(streams) => streams,
+                Err(err) => {
+                    // Evict stale/broken cached connection so the next dial reconnects cleanly.
+                    self.conns.lock().await.remove(&target_addr.peer_id);
+                    return Err(err.into());
+                }
+            };
+
+            // Send the canonical V2 `ALPN_WEB` stream target preamble before handing the
+            // bi-stream back to the blind CONNECT proxy to flush raw TLS ClientHello bytes.
+            if let Err(err) = (WebStreamPreamble {
+                target_fqdn: fqdn.to_owned(),
+                gossip_entries_cbor: Vec::new(),
+            })
+            .write_to(&mut send)
+            .await
+            {
+                self.conns.lock().await.remove(&target_addr.peer_id);
+                return Err(err.into());
+            }
+
             Ok(Box::new(IrohBiStream { send, recv }) as BoxedUpstreamStream)
         })
     }
@@ -1531,6 +1865,7 @@ impl ScopeUpstreamDialer for IrohScopeDialer {
 pub struct MobileRuntime {
     rt: Option<TokioRuntime>,
     inner: Arc<RuntimeInner>,
+    event_thread: Option<StdJoinHandle<()>>,
 }
 
 impl fmt::Debug for MobileRuntime {
@@ -1544,6 +1879,12 @@ impl fmt::Debug for MobileRuntime {
 
 impl Drop for MobileRuntime {
     fn drop(&mut self) {
+        // 1. Clear listener and block until all in-flight C callbacks return completely
+        //    (while `self.rt` is still alive so re-entrant FFI calls finish cleanly).
+        self.inner.set_event_listener(None);
+
+        // 2. Tear down all loopback proxies, endpoints, and Tokio worker tasks so no
+        //    background monitors can emit additional events.
         if let Some(rt) = self.rt.take() {
             if tokio::runtime::Handle::try_current().is_ok() {
                 self.inner.cancel_all_proxies_sync();
@@ -1555,6 +1896,21 @@ impl Drop for MobileRuntime {
                 });
                 rt.shutdown_timeout(Duration::from_secs(2));
             }
+        }
+
+        // 3. Close the background event queue and join the dedicated dispatcher thread.
+        {
+            let mut tx_guard = self
+                .inner
+                .bg_event_tx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = tx_guard.take();
+        }
+        if let Some(jh) = self.event_thread.take()
+            && jh.thread().id() != thread::current().id()
+        {
+            let _ = jh.join();
         }
     }
 }
@@ -1575,17 +1931,38 @@ impl MobileRuntime {
             .build()
             .map_err(|err| MobileError::Runtime(format!("failed to build Tokio runtime: {err}")))?;
 
+        let (event_tx, event_rx) = mpsc::channel::<MobileEvent>();
         let inner = Arc::new(RuntimeInner {
             worker_threads: config.worker_threads,
             endpoints: Arc::new(PenEndpointManager::new()),
             state: StdMutex::new(RuntimeState::default()),
-            switch_lock: AsyncMutex::new(()),
-            event_listener: StdRwLock::new(None),
+            lifecycle_lock: AsyncMutex::new(()),
+            event_hub: ListenerHub::default(),
+            bg_event_tx: StdMutex::new(Some(event_tx)),
         });
+
+        let dispatcher_inner = Arc::downgrade(&inner);
+        let event_thread = thread::Builder::new()
+            .name("hogman-mobile-events".to_owned())
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                while let Ok(event) = event_rx.recv() {
+                    let Some(inner) = dispatcher_inner.upgrade() else {
+                        break;
+                    };
+                    inner.emit(&event);
+                }
+            })
+            .map_err(|err| {
+                MobileError::Runtime(format!(
+                    "failed to spawn mobile event dispatcher thread: {err}"
+                ))
+            })?;
 
         Ok(Self {
             rt: Some(rt),
             inner,
+            event_thread: Some(event_thread),
         })
     }
 
@@ -1596,9 +1973,15 @@ impl MobileRuntime {
             .ok_or_else(|| MobileError::Runtime("mobile runtime already shut down".into()))
     }
 
-    /// Registers (or clears when `None`) the lifecycle and quarantine event listener.
+    /// Registers (or clears when `None`) the lifecycle and quarantine event listener,
+    /// blocking until all in-flight invocations of any previous listener have returned.
     pub fn register_event_listener(&self, listener: Option<Arc<dyn MobileEventListener>>) {
         self.inner.set_event_listener(listener);
+    }
+
+    /// Returns `true` if the runtime is currently marked backgrounded.
+    pub fn is_backgrounded(&self) -> bool {
+        self.inner.is_backgrounded()
     }
 
     /// Synchronously starts a scope on the mobile runtime, returning `(scope_id, loopback_port)`.
@@ -1608,17 +1991,21 @@ impl MobileRuntime {
             .as_ref()
             .ok_or_else(|| MobileError::Runtime("mobile runtime already shut down".into()))?;
         let inner = Arc::clone(&self.inner);
-        rt.block_on(async move { inner.start_scope(config, None).await })
+        let (res, events) = rt.block_on(async move { inner.start_scope(config, None).await })?;
+        self.inner.emit_all(&events);
+        Ok(res)
     }
 
     /// Asynchronously starts a scope on the mobile runtime's capped Tokio pool.
     pub async fn start_scope_async(&self, config: ScopeStartConfig) -> Result<(String, u16)> {
         let handle = self.runtime_handle()?.clone();
         let inner = Arc::clone(&self.inner);
-        handle
+        let (res, events) = handle
             .spawn(async move { inner.start_scope(config, None).await })
             .await
-            .map_err(|err| MobileError::Runtime(format!("start_scope task failed: {err}")))?
+            .map_err(|err| MobileError::Runtime(format!("start_scope task failed: {err}")))??;
+        self.inner.emit_all(&events);
+        Ok(res)
     }
 
     /// Starts a scope using a caller-provided [`ScopeUpstreamDialer`] (used for
@@ -1630,10 +2017,12 @@ impl MobileRuntime {
     ) -> Result<(String, u16)> {
         let handle = self.runtime_handle()?.clone();
         let inner = Arc::clone(&self.inner);
-        handle
+        let (res, events) = handle
             .spawn(async move { inner.start_scope(config, Some(dialer)).await })
             .await
-            .map_err(|err| MobileError::Runtime(format!("start_scope task failed: {err}")))?
+            .map_err(|err| MobileError::Runtime(format!("start_scope task failed: {err}")))??;
+        self.inner.emit_all(&events);
+        Ok(res)
     }
 
     /// Synchronously stops a scope and waits for its loopback listener to close.
@@ -1644,7 +2033,9 @@ impl MobileRuntime {
             .ok_or_else(|| MobileError::Runtime("mobile runtime already shut down".into()))?;
         let inner = Arc::clone(&self.inner);
         let id = scope_id.to_owned();
-        rt.block_on(async move { inner.stop_scope(&id).await })
+        let (port, events) = rt.block_on(async move { inner.stop_scope(&id).await })?;
+        self.inner.emit_all(&events);
+        Ok(port)
     }
 
     /// Asynchronously stops a scope on the mobile runtime's capped Tokio pool.
@@ -1652,10 +2043,12 @@ impl MobileRuntime {
         let handle = self.runtime_handle()?.clone();
         let inner = Arc::clone(&self.inner);
         let id = scope_id.to_owned();
-        handle
+        let (port, events) = handle
             .spawn(async move { inner.stop_scope(&id).await })
             .await
-            .map_err(|err| MobileError::Runtime(format!("stop_scope task failed: {err}")))?
+            .map_err(|err| MobileError::Runtime(format!("stop_scope task failed: {err}")))??;
+        self.inner.emit_all(&events);
+        Ok(port)
     }
 
     /// Synchronously releases active loopback listeners when entering background
@@ -1688,17 +2081,21 @@ impl MobileRuntime {
             .as_ref()
             .ok_or_else(|| MobileError::Runtime("mobile runtime already shut down".into()))?;
         let inner = Arc::clone(&self.inner);
-        rt.block_on(async move { inner.on_foreground().await })
+        let (report, events) = rt.block_on(async move { inner.on_foreground().await })?;
+        self.inner.emit_all(&events);
+        Ok(report)
     }
 
     /// Asynchronously handles foreground resume on the mobile runtime's Tokio pool.
     pub async fn on_foreground_async(&self) -> Result<ForegroundResumeReport> {
         let handle = self.runtime_handle()?.clone();
         let inner = Arc::clone(&self.inner);
-        handle
+        let (report, events) = handle
             .spawn(async move { inner.on_foreground().await })
             .await
-            .map_err(|err| MobileError::Runtime(format!("on_foreground task failed: {err}")))?
+            .map_err(|err| MobileError::Runtime(format!("on_foreground task failed: {err}")))??;
+        self.inner.emit_all(&events);
+        Ok(report)
     }
 
     /// Synchronously performs Android's serialized pen switch: stops Pen A's
@@ -1714,11 +2111,13 @@ impl MobileRuntime {
             .ok_or_else(|| MobileError::Runtime("mobile runtime already shut down".into()))?;
         let inner = Arc::clone(&self.inner);
         let from_owned = from_scope_id.map(str::to_owned);
-        rt.block_on(async move {
+        let (res, events) = rt.block_on(async move {
             inner
                 .switch_active_pen(from_owned.as_deref(), to_config, None)
                 .await
-        })
+        });
+        self.inner.emit_all(&events);
+        res
     }
 
     /// Asynchronously performs Android's serialized pen switch with an optional custom dialer.
@@ -1731,14 +2130,16 @@ impl MobileRuntime {
         let handle = self.runtime_handle()?.clone();
         let inner = Arc::clone(&self.inner);
         let from_owned = from_scope_id.map(str::to_owned);
-        handle
+        let (res, events) = handle
             .spawn(async move {
                 inner
                     .switch_active_pen(from_owned.as_deref(), to_config, dialer)
                     .await
             })
             .await
-            .map_err(|err| MobileError::Runtime(format!("switch_active_pen task failed: {err}")))?
+            .map_err(|err| MobileError::Runtime(format!("switch_active_pen task failed: {err}")))?;
+        self.inner.emit_all(&events);
+        res
     }
 
     /// Synchronously transitions a scope (or entire pen for a root-pen scope) into
@@ -1753,7 +2154,9 @@ impl MobileRuntime {
         let inner = Arc::clone(&self.inner);
         let id = scope_id.to_owned();
         let reason = reason.into();
-        rt.block_on(async move { inner.on_revoked(&id, reason).await })
+        let (report, events) = rt.block_on(async move { inner.on_revoked(&id, reason).await })?;
+        self.inner.emit_all(&events);
+        Ok(report)
     }
 
     /// Asynchronously transitions a scope into Quarantined state.
@@ -1766,10 +2169,50 @@ impl MobileRuntime {
         let inner = Arc::clone(&self.inner);
         let id = scope_id.to_owned();
         let reason = reason.into();
-        handle
+        let (report, events) = handle
             .spawn(async move { inner.on_revoked(&id, reason).await })
             .await
-            .map_err(|err| MobileError::Runtime(format!("on_revoked task failed: {err}")))?
+            .map_err(|err| MobileError::Runtime(format!("on_revoked task failed: {err}")))??;
+        self.inner.emit_all(&events);
+        Ok(report)
+    }
+
+    /// Synchronously quarantines an entire pen by `pen_id` (even when no root-pen
+    /// scope is active or only Sub-Pen scopes exist), zeroizing in-memory `GMK`s,
+    /// shutting down all loopback proxies and the pen's `iroh` endpoint, firing
+    /// quarantine callbacks, and preserving the pen identity + `pk_recovery` pin.
+    pub fn on_revoked_pen(
+        &self,
+        pen_id: GroupId,
+        reason: impl Into<String>,
+    ) -> Result<QuarantineReport> {
+        let rt = self
+            .rt
+            .as_ref()
+            .ok_or_else(|| MobileError::Runtime("mobile runtime already shut down".into()))?;
+        let inner = Arc::clone(&self.inner);
+        let reason = reason.into();
+        let (report, events) =
+            rt.block_on(async move { inner.on_revoked_pen(pen_id, reason).await })?;
+        self.inner.emit_all(&events);
+        Ok(report)
+    }
+
+    /// Asynchronously quarantines an entire pen by `pen_id`.
+    pub async fn on_revoked_pen_async(
+        &self,
+        pen_id: GroupId,
+        reason: impl Into<String>,
+    ) -> Result<QuarantineReport> {
+        let handle = self.runtime_handle()?.clone();
+        let inner = Arc::clone(&self.inner);
+        let reason = reason.into();
+        let (report, events) = handle
+            .spawn(async move { inner.on_revoked_pen(pen_id, reason).await })
+            .await
+            .map_err(|err| MobileError::Runtime(format!("on_revoked_pen task failed: {err}")))??;
+        self.inner.emit_all(&events);
+        Ok(report)
     }
 
     /// Explicitly deletes a pen's preserved identity keypair and `pk_recovery` pin.
@@ -1820,5 +2263,243 @@ impl MobileRuntime {
             .spawn(async move { inner.shutdown_all().await })
             .await
             .map_err(|err| MobileError::Runtime(format!("shutdown task failed: {err}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    fn test_scope_config(pen_id: GroupId, pen_slug: &str) -> ScopeStartConfig {
+        let sk = Ed25519SecretKey::generate().expect("sk");
+        let rec = Ed25519SecretKey::generate().expect("rec");
+        let gmk = Gmk::generate().expect("gmk");
+        ScopeStartConfig {
+            scope_id: None,
+            pen_id,
+            pen_slug: pen_slug.to_owned(),
+            subpen_id: None,
+            subpen_slug: None,
+            pen_apex: "pens.example".to_owned(),
+            transport_secret_key_hex: hex::encode(sk.as_bytes()),
+            pk_recovery: rec.public_key(),
+            gmk_hex: Some(hex::encode(gmk.as_bytes())),
+            allowed_relay_urls: Vec::new(),
+            relay_quic_port: None,
+            preferred_port: 0,
+            share_routes: Vec::new(),
+            allow_relay_disabled: true,
+        }
+    }
+
+    struct ReentrantBgListener {
+        runtime: Arc<OnceLock<Arc<MobileRuntime>>>,
+        ran_outside_tokio: Arc<AtomicBool>,
+        reentrant_stop_ok: Arc<AtomicBool>,
+        done: Arc<(StdMutex<bool>, Condvar)>,
+    }
+
+    impl fmt::Debug for ReentrantBgListener {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("ReentrantBgListener").finish_non_exhaustive()
+        }
+    }
+
+    impl MobileEventListener for ReentrantBgListener {
+        fn on_event(&self, event: &MobileEvent) {
+            if let MobileEvent::ScopeQuarantined { scope_id, .. } = event
+                && scope_id == "alpha"
+            {
+                // Must execute on the dedicated non-Tokio dispatcher thread.
+                let outside_tokio = tokio::runtime::Handle::try_current().is_err();
+                self.ran_outside_tokio
+                    .store(outside_tokio, Ordering::SeqCst);
+
+                if let Some(rt) = self.runtime.get() {
+                    // Blocking FFI-style call from inside a background revocation callback
+                    // MUST NOT panic with "Cannot start a runtime from within a runtime".
+                    let stopped = rt.stop_scope("beta").is_ok();
+                    self.reentrant_stop_ok.store(stopped, Ordering::SeqCst);
+                }
+
+                let (lock, cv) = &*self.done;
+                let mut finished = lock.lock().expect("lock");
+                *finished = true;
+                cv.notify_all();
+            }
+        }
+    }
+
+    #[test]
+    fn background_revocation_verifier_dispatches_outside_tokio_and_allows_reentrant_calls() {
+        let runtime = Arc::new(MobileRuntime::new(MobileRuntimeConfig::default()).expect("rt"));
+        let pen_a = GroupId::generate().expect("pen a");
+        let pen_b = GroupId::generate().expect("pen b");
+
+        runtime
+            .start_scope(test_scope_config(pen_a, "alpha"))
+            .expect("start alpha");
+        runtime
+            .start_scope(test_scope_config(pen_b, "beta"))
+            .expect("start beta");
+
+        let rt_slot = Arc::new(OnceLock::new());
+        rt_slot.set(Arc::clone(&runtime)).expect("set rt");
+        let ran_outside_tokio = Arc::new(AtomicBool::new(false));
+        let reentrant_stop_ok = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((StdMutex::new(false), Condvar::new()));
+
+        runtime.register_event_listener(Some(Arc::new(ReentrantBgListener {
+            runtime: Arc::clone(&rt_slot),
+            ran_outside_tokio: Arc::clone(&ran_outside_tokio),
+            reentrant_stop_ok: Arc::clone(&reentrant_stop_ok),
+            done: Arc::clone(&done),
+        })));
+
+        // Invoke MobileRevocationVerifier from inside the runtime's own Tokio worker pool,
+        // mirroring `hogman-net`'s background relay revocation monitor.
+        let verifier = MobileRevocationVerifier {
+            runtime: Arc::downgrade(&runtime.inner),
+        };
+        let handle = runtime.runtime_handle().expect("handle").clone();
+        let relay = Url::parse("https://relay.example.invalid").expect("url");
+        let action = runtime.rt.as_ref().expect("rt").block_on(async move {
+            handle
+                .spawn(async move {
+                    verifier
+                        .verify_revocation(*pen_a.as_bytes(), relay, "remote-kick".into())
+                        .await
+                })
+                .await
+                .expect("verifier task")
+        });
+        assert_eq!(action, RevocationAction::ShutdownEndpoint);
+
+        let (lock, cv) = &*done;
+        let finished = lock.lock().expect("lock");
+        let (finished, timeout) = cv
+            .wait_timeout_while(finished, Duration::from_secs(5), |f| !*f)
+            .expect("condvar");
+        assert!(!timeout.timed_out(), "background revocation callback timed out");
+        assert!(*finished);
+
+        assert!(
+            ran_outside_tokio.load(Ordering::SeqCst),
+            "background revocation callback must execute on a non-Tokio dispatcher thread"
+        );
+        assert!(
+            reentrant_stop_ok.load(Ordering::SeqCst),
+            "re-entrant blocking stop_scope inside background callback must succeed without panic"
+        );
+        assert!(matches!(
+            runtime.get_scope_port("beta"),
+            Err(MobileError::ScopeNotFound(_))
+        ));
+
+        // Break Arc cycle inside listener before dropping runtime.
+        runtime.register_event_listener(None);
+    }
+
+    #[test]
+    fn start_scope_bind_failure_deactivates_endpoint_without_leaking() {
+        let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("rt");
+        let pen_id = GroupId::generate().expect("pen id");
+
+        // Occupy a loopback port so BlindConnectProxy::bind fails.
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupied");
+        let occupied_port = occupied.local_addr().expect("addr").port();
+
+        let mut cfg = test_scope_config(pen_id, "leakcheck");
+        cfg.preferred_port = occupied_port;
+
+        let err = runtime
+            .start_scope(cfg)
+            .expect_err("occupied port must fail bind");
+        assert!(matches!(err, MobileError::BindFailed { .. }));
+        assert!(
+            runtime.endpoint_manager().get_active(pen_id.as_bytes()).is_none(),
+            "failed start_scope must not leak an active pen endpoint"
+        );
+        drop(occupied);
+    }
+
+    struct SlowBgListener {
+        entered: Arc<(StdMutex<bool>, Condvar)>,
+        exited: Arc<AtomicBool>,
+    }
+
+    impl fmt::Debug for SlowBgListener {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("SlowBgListener").finish_non_exhaustive()
+        }
+    }
+
+    impl MobileEventListener for SlowBgListener {
+        fn on_event(&self, event: &MobileEvent) {
+            if matches!(event, MobileEvent::ScopeQuarantined { .. }) {
+                {
+                    let (lock, cv) = &*self.entered;
+                    let mut flag = lock.lock().expect("lock");
+                    *flag = true;
+                    cv.notify_all();
+                }
+                thread::sleep(Duration::from_millis(80));
+                self.exited.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_runtime_drop_drains_in_flight_background_callback() {
+        let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("rt");
+        let pen_id = GroupId::generate().expect("pen id");
+        runtime
+            .start_scope(test_scope_config(pen_id, "dropdrain"))
+            .expect("start scope");
+
+        let entered = Arc::new((StdMutex::new(false), Condvar::new()));
+        let exited = Arc::new(AtomicBool::new(false));
+        runtime.register_event_listener(Some(Arc::new(SlowBgListener {
+            entered: Arc::clone(&entered),
+            exited: Arc::clone(&exited),
+        })));
+
+        // Trigger a background revocation event onto the dedicated dispatcher thread.
+        let verifier = MobileRevocationVerifier {
+            runtime: Arc::downgrade(&runtime.inner),
+        };
+        let handle = runtime.runtime_handle().expect("handle").clone();
+        let relay = Url::parse("https://relay.example.invalid").expect("url");
+        runtime.rt.as_ref().expect("rt").block_on(async move {
+            handle
+                .spawn(async move {
+                    verifier
+                        .verify_revocation(*pen_id.as_bytes(), relay, "bg-drop-test".into())
+                        .await
+                })
+                .await
+                .expect("verifier");
+        });
+
+        // Wait until the dispatcher thread is actively inside `SlowBgListener::on_event`.
+        {
+            let (lock, cv) = &*entered;
+            let guard = lock.lock().expect("lock");
+            let (_g, timeout) = cv
+                .wait_timeout_while(guard, Duration::from_secs(5), |f| !*f)
+                .expect("wait");
+            assert!(!timeout.timed_out());
+        }
+        assert!(!exited.load(Ordering::SeqCst));
+
+        // Dropping MobileRuntime MUST block until the in-flight background callback exits.
+        drop(runtime);
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "MobileRuntime::drop returned before in-flight background callback completed"
+        );
     }
 }

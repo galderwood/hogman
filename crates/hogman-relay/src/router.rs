@@ -2,14 +2,14 @@
 //! handler, `WsBytesFramed` pong-flood workaround, rate limiters, and outer `hyper`
 //! HTTP(S) server with per-IP connection caps.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
@@ -39,18 +39,33 @@ use iroh_relay::server::streams::RelayedStream;
 use iroh_relay::{ExportKeyingMaterial, KeyCache, MAX_PACKET_SIZE, PingTracker};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
-use crate::acl::{AclPushAuth, AclStore, handle_admin_request};
+use crate::acl::{AclPushAuth, AclStore, AclTable, PeerAcl, handle_admin_request};
 use crate::metrics::RelayMetrics;
-use crate::{GroupId, PeerId, PlanTier, RelayError, Result};
+use crate::{GroupId, PeerId, PlanTier, RelayError, Result, normalize_rate_limit_ip};
 
 /// Maximum WebSocket frame payload length accepted (matches `iroh-relay` `MAX_FRAME_SIZE`).
 const MAX_WS_FRAME_SIZE: usize = 1024 * 1024;
+
+/// RFC 6455 §5.5 maximum payload size for WebSocket control frames (Ping/Pong/Close).
+const MAX_WS_CONTROL_PAYLOAD_BYTES: usize = 125;
+
+/// Timeout for sending the V3 `authorize_if` allow/deny response frame.
+const AUTHORIZE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Number of striped per-`PeerId` locks serializing admission, registration, eviction, and kicks.
+const PEER_LOCK_STRIPES: usize = 256;
+
+/// Maximum concurrent connections accepted by [`AdminHttpServer`].
+pub const MAX_ADMIN_CONCURRENT_CONNECTIONS: usize = 32;
+
+/// Maximum TLS handshake duration on [`AdminHttpServer`].
+const ADMIN_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// RFC 6455 §1.3 WebSocket GUID.
 const WS_ACCEPT_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -145,14 +160,19 @@ impl AsyncWrite for RelayIo {
 }
 
 /// WebSocket byte-frame adapter over `tokio_websockets::WebSocketStream<T>` replicating
-/// `iroh-relay`'s `WsBytesFramed` pong-flood workaround (`has_queued_pong` + dual waker)
-/// and tracking exact received WebSocket payload bytes.
+/// `iroh-relay`'s `WsBytesFramed` pong-flood workaround (`has_queued_pong` + dual waker),
+/// enforcing RFC 6455 control frame size/rate caps, and tracking exact received WebSocket
+/// payload bytes (including Ping/Pong control frames).
 pub struct HogmanWsStream<T> {
     io: tokio_websockets::WebSocketStream<T>,
     has_queued_pong: bool,
     stream_waker: Option<Waker>,
     sink_waker: Option<Waker>,
     last_rx_frame_bytes: Arc<AtomicU64>,
+    control_rx_bytes: Arc<AtomicU64>,
+    ws_control_ping_bucket: TokenBucket,
+    pen_window: Option<Arc<RollingByteWindow>>,
+    metrics: Option<Arc<RelayMetrics>>,
 }
 
 impl<T> fmt::Debug for HogmanWsStream<T> {
@@ -167,6 +187,7 @@ impl<T> HogmanWsStream<T> {
     /// Wraps a server-side `tokio_websockets::WebSocketStream<T>`.
     pub fn new(io: tokio_websockets::WebSocketStream<T>) -> (Self, Arc<AtomicU64>) {
         let last_rx_frame_bytes = Arc::new(AtomicU64::new(0));
+        let control_rx_bytes = Arc::new(AtomicU64::new(0));
         (
             Self {
                 io,
@@ -174,9 +195,31 @@ impl<T> HogmanWsStream<T> {
                 stream_waker: None,
                 sink_waker: None,
                 last_rx_frame_bytes: last_rx_frame_bytes.clone(),
+                control_rx_bytes,
+                ws_control_ping_bucket: TokenBucket::new(10, 2.0),
+                pen_window: None,
+                metrics: None,
             },
             last_rx_frame_bytes,
         )
+    }
+
+    /// Returns the shared counter of WebSocket control frame bytes received since last drain.
+    pub(crate) fn control_rx_bytes(&self) -> Arc<AtomicU64> {
+        self.control_rx_bytes.clone()
+    }
+
+    /// Attaches per-pen byte accounting, metrics, and configured WS Ping/Pong rate limits.
+    fn configure_control_accounting(
+        &mut self,
+        pen_window: Arc<RollingByteWindow>,
+        metrics: Arc<RelayMetrics>,
+        ping_burst: u32,
+        ping_per_sec: f64,
+    ) {
+        self.pen_window = Some(pen_window);
+        self.metrics = Some(metrics);
+        self.ws_control_ping_bucket = TokenBucket::new(u64::from(ping_burst.max(1)), ping_per_sec);
     }
 }
 
@@ -240,6 +283,28 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Stream for HogmanWsStream<T> {
                         return Poll::Ready(None);
                     }
                     if msg.is_ping() || msg.is_pong() {
+                        let payload_len = msg.as_payload().len();
+                        if payload_len > MAX_WS_CONTROL_PAYLOAD_BYTES {
+                            return Poll::Ready(Some(Err(StreamError::from_std(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "websocket control frame payload exceeds RFC 6455 125-byte cap",
+                            )))));
+                        }
+                        let now = Instant::now();
+                        let frame_bytes = (payload_len + 2) as u64;
+                        self.control_rx_bytes
+                            .fetch_add(frame_bytes, Ordering::Relaxed);
+                        if let Some(ref pen_window) = self.pen_window {
+                            pen_window.record_unconditional(frame_bytes, now);
+                        }
+                        if !self.ws_control_ping_bucket.try_consume(1, now) {
+                            if let Some(ref metrics) = self.metrics {
+                                metrics.pings_dropped_total.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return Poll::Ready(Some(Err(StreamError::from_std(io::Error::other(
+                                "websocket ping/pong control frame rate limit exceeded",
+                            )))));
+                        }
                         self.has_queued_pong |= msg.is_ping();
                         continue;
                     }
@@ -539,6 +604,48 @@ impl PeerHandle {
     }
 }
 
+#[derive(Debug, Default)]
+struct AdmissionState {
+    /// Tracks peers currently between capacity admission and final registration so
+    /// concurrent reconnects cannot race on `replacing_existing` or double-count slots.
+    in_flight: HashMap<PeerId, InFlightEntry>,
+    /// Number of in-flight `Paid -> Free` replacements that have pre-reserved a Free slot.
+    pending_free_swaps: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InFlightEntry {
+    ticket_id: u64,
+    mode: InFlightMode,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum InFlightMode {
+    /// Dedicated capacity slot already reflected in `connections_active` + `counted_tier`.
+    Reserved { counted_tier: PlanTier },
+    /// Reusing the slot of currently active `old_conn_id` without double-counting `connections_active`.
+    Replacing {
+        old_conn_id: u64,
+        old_tier: PlanTier,
+        new_tier: PlanTier,
+    },
+}
+
+struct AdmissionTicket {
+    router: Arc<RelayRouter>,
+    peer_id: PeerId,
+    ticket_id: u64,
+    committed: bool,
+}
+
+impl Drop for AdmissionTicket {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.router.abort_admission(self.peer_id, self.ticket_id);
+        }
+    }
+}
+
 /// Core per-`GroupID` routing engine directly over `iroh_relay::server::streams::RelayedStream`.
 pub struct RelayRouter {
     config: RouterConfig,
@@ -546,6 +653,9 @@ pub struct RelayRouter {
     metrics: Arc<RelayMetrics>,
     key_cache: KeyCache,
     next_conn_id: AtomicU64,
+    /// Striped per-`PeerId` locks serializing admission, registration, eviction, kicks, and exit.
+    /// Strict lock hierarchy: `AclStore::apply_lock` -> `peer_locks[stripe]` -> `admission_lock` -> `DashMap`.
+    peer_locks: Box<[Mutex<()>; PEER_LOCK_STRIPES]>,
     /// Strict per-GroupID routing isolation: `GroupId -> (PeerId -> active PeerHandle)`.
     groups: DashMap<GroupId, DashMap<PeerId, PeerHandle>>,
     /// O(1) reverse lookup `PeerId -> (GroupId, conn_id)` for instant ACL kicks & eviction.
@@ -554,8 +664,8 @@ pub struct RelayRouter {
     sent_to: DashMap<(GroupId, PeerId), HashSet<PeerId>>,
     /// Per-GroupID rolling byte windows.
     pen_windows: DashMap<GroupId, Arc<RollingByteWindow>>,
-    /// Serializes connection-admission counter checks so Free/Paid caps cannot race.
-    admission_lock: Mutex<()>,
+    /// Serializes connection-admission counter checks and in-flight tracking so Free/Paid caps cannot race.
+    admission_lock: Mutex<AdmissionState>,
 }
 
 impl fmt::Debug for RelayRouter {
@@ -570,24 +680,28 @@ impl fmt::Debug for RelayRouter {
 }
 
 impl RelayRouter {
-    /// Creates a new [`RelayRouter`] and wires its instant-disconnect revocation hook into `acl_store`.
+    /// Creates a new [`RelayRouter`] and wires its instant-disconnect revocation and
+    /// full-snapshot reconciliation hooks into `acl_store`.
     pub fn new(
         config: RouterConfig,
         acl_store: Arc<AclStore>,
         metrics: Arc<RelayMetrics>,
     ) -> Arc<Self> {
         let key_cache = KeyCache::new(config.key_cache_capacity);
+        let peer_locks: Box<[Mutex<()>; PEER_LOCK_STRIPES]> =
+            Box::new(std::array::from_fn(|_| Mutex::new(())));
         let router = Arc::new(Self {
             config,
             acl_store: acl_store.clone(),
             metrics,
             key_cache,
             next_conn_id: AtomicU64::new(1),
+            peer_locks,
             groups: DashMap::new(),
             peer_index: DashMap::new(),
             sent_to: DashMap::new(),
             pen_windows: DashMap::new(),
-            admission_lock: Mutex::new(()),
+            admission_lock: Mutex::new(AdmissionState::default()),
         });
 
         let weak = Arc::downgrade(&router);
@@ -597,7 +711,21 @@ impl RelayRouter {
             }
         }));
 
+        let weak_reconcile = Arc::downgrade(&router);
+        acl_store.register_reconcile_hook(Arc::new(move |table| {
+            if let Some(r) = weak_reconcile.upgrade() {
+                r.reconcile_connected_peers(table);
+            }
+        }));
+
         router
+    }
+
+    #[inline]
+    fn lock_peer(&self, peer_id: &PeerId) -> MutexGuard<'_, ()> {
+        self.peer_locks[usize::from(peer_id[0])]
+            .lock()
+            .expect("peer lock poisoned")
     }
 
     /// Returns the number of active non-empty `GroupId` buckets (for assertions/metrics).
@@ -610,36 +738,91 @@ impl RelayRouter {
         self.peer_index.len()
     }
 
+    /// Returns the number of reverse `sent_to` tracking entries (for leak assertions).
+    pub fn sent_to_entry_count(&self) -> usize {
+        self.sent_to.len()
+    }
+
+    /// Reconciles ALL currently connected peers in `peer_index` against `table`,
+    /// immediately kicking any peer that is no longer active, changed `GroupId`,
+    /// or was downgraded from `Paid` to `Free`.
+    pub fn reconcile_connected_peers(&self, table: &AclTable) {
+        let connected: Vec<PeerId> = self.peer_index.iter().map(|e| *e.key()).collect();
+        for peer_id in connected {
+            let _peer_guard = self.lock_peer(&peer_id);
+            let Some(idx) = self.peer_index.get(&peer_id) else {
+                continue;
+            };
+            let (group_id, conn_id) = *idx.value();
+            drop(idx);
+
+            let connected_tier = self.groups.get(&group_id).and_then(|map| {
+                map.get(&peer_id)
+                    .filter(|h| h.conn_id == conn_id)
+                    .map(|h| h.tier)
+            });
+            let Some(tier) = connected_tier else {
+                continue;
+            };
+
+            let still_valid = match table.get_active(&peer_id) {
+                Some(new_acl) => {
+                    new_acl.group_id == group_id
+                        && !(tier == PlanTier::Paid && new_acl.tier == PlanTier::Free)
+                }
+                None => false,
+            };
+            if !still_valid {
+                self.kick_peer_locked(peer_id, true);
+            }
+        }
+    }
+
     /// Immediately disconnects and drops any active WebSockets for `peers` (ACL revocation delta).
     pub fn kick_peers(&self, peers: &[PeerId]) {
         for &peer_id in peers {
-            let Some((_, (group_id, conn_id))) = self.peer_index.remove(&peer_id) else {
-                continue;
-            };
-            let mut removed_handle: Option<PeerHandle> = None;
-            let group_reaped = self
-                .groups
-                .remove_if_mut(&group_id, |_, map| {
-                    if let Some((_, h)) = map.remove_if(&peer_id, |_, h| h.conn_id == conn_id) {
-                        removed_handle = Some(h);
-                    }
-                    map.is_empty()
-                })
-                .is_some();
+            let _peer_guard = self.lock_peer(&peer_id);
+            self.kick_peer_locked(peer_id, true);
+        }
+    }
 
-            if group_reaped {
-                self.pen_windows.remove(&group_id);
-                self.metrics.groups_active.fetch_sub(1, Ordering::Relaxed);
-            }
+    fn kick_peer_locked(&self, peer_id: PeerId, count_revocation: bool) {
+        let Some((_, (group_id, conn_id))) = self.peer_index.remove(&peer_id) else {
+            return;
+        };
+        let mut removed_handle: Option<PeerHandle> = None;
+        let group_reaped = self
+            .groups
+            .remove_if_mut(&group_id, |_, map| {
+                if let Some((_, h)) = map.remove_if(&peer_id, |_, h| h.conn_id == conn_id) {
+                    removed_handle = Some(h);
+                }
+                map.is_empty()
+            })
+            .is_some();
 
-            if let Some(handle) = removed_handle {
-                self.release_slot_metrics(&handle);
-                handle.force_disconnect();
+        if group_reaped {
+            self.pen_windows.remove(&group_id);
+            self.sent_to.retain(|(g, _), _| *g != group_id);
+            self.metrics.groups_active.fetch_sub(1, Ordering::Relaxed);
+        }
+
+        if let Some(handle) = removed_handle {
+            self.release_or_transfer_slot_locked(
+                peer_id,
+                handle.conn_id,
+                handle.tier,
+                &handle.slot_released,
+            );
+            handle.force_disconnect();
+            if count_revocation {
                 self.notify_peer_gone_in_group(group_id, peer_id);
                 self.metrics
                     .revocation_kicks_total
                     .fetch_add(1, Ordering::Relaxed);
                 debug!(peer = %hex::encode(&peer_id[..4]), "kicked revoked peer immediately");
+            } else {
+                self.sent_to.remove(&(group_id, peer_id));
             }
         }
     }
@@ -648,27 +831,10 @@ impl RelayRouter {
     pub fn shutdown_all(&self) {
         let all_peers: Vec<PeerId> = self.peer_index.iter().map(|e| *e.key()).collect();
         for peer_id in all_peers {
-            if let Some((_, (group_id, conn_id))) = self.peer_index.remove(&peer_id) {
-                let mut handle_opt = None;
-                let group_reaped = self
-                    .groups
-                    .remove_if_mut(&group_id, |_, map| {
-                        if let Some((_, h)) = map.remove_if(&peer_id, |_, h| h.conn_id == conn_id) {
-                            handle_opt = Some(h);
-                        }
-                        map.is_empty()
-                    })
-                    .is_some();
-                if group_reaped {
-                    self.pen_windows.remove(&group_id);
-                    self.metrics.groups_active.fetch_sub(1, Ordering::Relaxed);
-                }
-                if let Some(h) = handle_opt {
-                    self.release_slot_metrics(&h);
-                    h.force_disconnect();
-                }
-            }
+            let _peer_guard = self.lock_peer(&peer_id);
+            self.kick_peer_locked(peer_id, false);
         }
+        self.sent_to.clear();
     }
 
     /// Completes the V3 URL-bound handshake, authorizes against `ArcSwap` ACL + Free-pool
@@ -694,6 +860,7 @@ impl RelayRouter {
             .limits(tokio_websockets::Limits::default().max_payload_len(Some(MAX_WS_FRAME_SIZE)))
             .serve(io);
         let (mut ws_framed, last_rx_frame_bytes) = HogmanWsStream::new(ws);
+        let control_rx_bytes = ws_framed.control_rx_bytes();
 
         // 1. V3 URL-bound Ed25519 challenge-response (or TLS exporter fast-path).
         let auth = tokio::time::timeout(
@@ -710,50 +877,46 @@ impl RelayRouter {
 
         let peer_id: PeerId = *auth.client_key.as_bytes();
 
-        // 2. Authorize against lock-free ArcSwap ACL table.
-        let Some(acl) = self.acl_store.lookup_active(&peer_id) else {
-            self.metrics.auth_denied_total.fetch_add(1, Ordering::Relaxed);
-            let _ = auth
-                .authorize_if(
-                    Access::Deny {
-                        reason: Some("peer revoked or unauthorized".to_string()),
-                    },
-                    &mut ws_framed,
+        // 2 & 3. Atomically check ACL and admit capacity under per-peer lock + admission lock.
+        let (acl, mut ticket) = match self.try_begin_admission(peer_id) {
+            Ok(pair) => pair,
+            Err(deny_reason) => {
+                self.metrics.auth_denied_total.fetch_add(1, Ordering::Relaxed);
+                let _ = tokio::time::timeout(
+                    AUTHORIZE_RESPONSE_TIMEOUT,
+                    auth.authorize_if(
+                        Access::Deny {
+                            reason: Some(deny_reason.to_owned()),
+                        },
+                        &mut ws_framed,
+                    ),
                 )
                 .await;
-            return Err(RelayError::UnauthorizedPeer);
+                return Err(RelayError::UnauthorizedPeer);
+            }
         };
 
-        // 3. Enforce Free-pool connection cap reserving >= 30% strictly for Paid pens.
-        let slot_released = Arc::new(AtomicBool::new(false));
-        let admitted = self.try_admit_capacity(peer_id, acl.tier);
-        if !admitted {
-            self.metrics.auth_denied_total.fetch_add(1, Ordering::Relaxed);
-            let _ = auth
-                .authorize_if(
-                    Access::Deny {
-                        reason: Some("relay capacity reserved for paid pens".to_string()),
-                    },
-                    &mut ws_framed,
-                )
-                .await;
-            return Err(RelayError::UnauthorizedPeer);
+        // 4. Confirm authorization to the client (bounded by AUTHORIZE_RESPONSE_TIMEOUT).
+        match tokio::time::timeout(
+            AUTHORIZE_RESPONSE_TIMEOUT,
+            auth.authorize_if(Access::Allow, &mut ws_framed),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                drop(ticket);
+                return Err(RelayError::Config(format!(
+                    "failed sending auth confirm: {err}"
+                )));
+            }
+            Err(_) => {
+                drop(ticket);
+                return Err(RelayError::Config("auth confirm timed out".into()));
+            }
         }
 
-        // 4. Confirm authorization to the client before entering relay frame loop.
-        if let Err(err) = auth.authorize_if(Access::Allow, &mut ws_framed).await {
-            self.decrement_tier_counters(acl.tier);
-            return Err(RelayError::Config(format!("failed sending auth confirm: {err}")));
-        }
-
-        // 5. Wrap directly in public `iroh_relay::server::streams::RelayedStream<S>`!
-        let relayed_stream = RelayedStream::new(ws_framed, self.key_cache.clone());
-
-        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        let (packet_tx, packet_rx) = mpsc::channel(self.config.send_queue_depth);
-        let (control_tx, control_rx) = mpsc::channel(64);
-        let cancel = CancellationToken::new();
-
+        // 5. Configure control-frame byte/rate accounting and wrap in `RelayedStream<S>`.
         let limits = match acl.tier {
             PlanTier::Free => self.config.free_limits,
             PlanTier::Paid => self.config.paid_limits,
@@ -763,12 +926,31 @@ impl RelayRouter {
             .entry(acl.group_id)
             .or_insert_with(|| Arc::new(RollingByteWindow::new(limits.pen_rolling_window)))
             .clone();
+        ws_framed.configure_control_accounting(
+            pen_window.clone(),
+            self.metrics.clone(),
+            self.config.client_ping_burst,
+            self.config.client_ping_per_sec,
+        );
+        let relayed_stream = RelayedStream::new(ws_framed, self.key_cache.clone());
+
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let (packet_tx, packet_rx) = mpsc::channel(self.config.send_queue_depth);
+        let (control_tx, control_rx) = mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        let slot_released = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
 
         let router_clone = self.clone();
         let actor_cancel = cancel.clone();
         let actor_released = slot_released.clone();
         let task = tokio::spawn(async move {
             let _tcp_guards = tcp_guards;
+            // Gate actor start until `register_peer_atomic` succeeds so an immediate
+            // stream EOF can never run `unregister_peer` before registration!
+            if ready_rx.await.is_err() {
+                return;
+            }
             router_clone
                 .run_peer_actor(PeerActorArgs {
                     group_id: acl.group_id,
@@ -779,6 +961,7 @@ impl RelayRouter {
                     pen_window,
                     stream: relayed_stream,
                     last_rx_frame_bytes,
+                    control_rx_bytes,
                     packet_rx,
                     control_rx,
                     cancel: actor_cancel,
@@ -797,36 +980,133 @@ impl RelayRouter {
             slot_released,
         };
 
-        // 6. Atomically register & immediately evict any prior active WS for `peer_id`.
-        self.register_peer_atomic(acl.group_id, peer_id, handle);
+        // 6. Re-verify ACL under per-peer lock, commit capacity ticket, register atomically,
+        //    and evict any prior WS for `peer_id` before releasing the actor to run.
+        if let Err(err) = self.register_peer_atomic(acl.group_id, peer_id, handle, &mut ticket) {
+            drop(ready_tx);
+            drop(ticket);
+            self.metrics.auth_denied_total.fetch_add(1, Ordering::Relaxed);
+            return Err(err);
+        }
+        let _ = ready_tx.send(());
         self.metrics.accepts_total.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    fn try_admit_capacity(&self, peer_id: PeerId, tier: PlanTier) -> bool {
-        let _guard = self.admission_lock.lock().expect("poisoned");
+    fn try_begin_admission(
+        self: &Arc<Self>,
+        peer_id: PeerId,
+    ) -> std::result::Result<(PeerAcl, AdmissionTicket), &'static str> {
+        let _peer_guard = self.lock_peer(&peer_id);
 
-        // Reconnecting an already-connected peer replaces its own socket atomically (net 0 slots
-        // unless transitioning Free->Paid or Paid->Free, which we still bound safely).
-        let replacing_existing = self.peer_index.contains_key(&peer_id);
+        let Some(acl) = self.acl_store.lookup_active(&peer_id) else {
+            return Err("peer revoked or unauthorized");
+        };
 
-        let total = self.metrics.connections_active.load(Ordering::Relaxed).max(0) as usize;
+        let existing = self.peer_index.get(&peer_id).and_then(|idx| {
+            let (old_group, old_conn_id) = *idx.value();
+            self.groups.get(&old_group).and_then(|map| {
+                map.get(&peer_id)
+                    .filter(|h| h.conn_id == old_conn_id)
+                    .map(|h| (old_conn_id, h.tier))
+            })
+        });
+
+        let mut adm = self.admission_lock.lock().expect("poisoned");
+
+        // Reject duplicate concurrent handshakes for the same PeerId so a burst of
+        // concurrent Free reconnects cannot all see `replacing_existing == true`.
+        if adm.in_flight.contains_key(&peer_id) {
+            return Err("concurrent handshake already in progress for peer");
+        }
+
+        let total = self
+            .metrics
+            .connections_active
+            .load(Ordering::Relaxed)
+            .max(0) as usize;
         let free = self
             .metrics
             .connections_free_active
             .load(Ordering::Relaxed)
             .max(0) as usize;
+        let effective_free = free.saturating_add(adm.pending_free_swaps);
 
-        if !replacing_existing {
-            if total >= self.config.max_total_connections {
-                return false;
+        let ticket_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let mode = match existing {
+            Some((old_conn_id, old_tier)) => {
+                // Reconnecting an already-connected peer reuses its existing slot without
+                // double-counting `connections_active`. If transitioning Paid -> Free,
+                // verify Free-pool reserve capacity first!
+                if old_tier == PlanTier::Paid && acl.tier == PlanTier::Free {
+                    if effective_free >= self.config.max_free_connections() {
+                        return Err("relay capacity reserved for paid pens");
+                    }
+                    adm.pending_free_swaps += 1;
+                }
+                InFlightMode::Replacing {
+                    old_conn_id,
+                    old_tier,
+                    new_tier: acl.tier,
+                }
             }
-            if tier == PlanTier::Free && free >= self.config.max_free_connections() {
-                return false;
+            None => {
+                if total >= self.config.max_total_connections {
+                    return Err("relay capacity limit reached");
+                }
+                if acl.tier == PlanTier::Free && effective_free >= self.config.max_free_connections()
+                {
+                    return Err("relay capacity reserved for paid pens");
+                }
+                self.increment_tier_counters(acl.tier);
+                InFlightMode::Reserved {
+                    counted_tier: acl.tier,
+                }
+            }
+        };
+
+        adm.in_flight.insert(peer_id, InFlightEntry { ticket_id, mode });
+        Ok((
+            acl,
+            AdmissionTicket {
+                router: self.clone(),
+                peer_id,
+                ticket_id,
+                committed: false,
+            },
+        ))
+    }
+
+    fn abort_admission(&self, peer_id: PeerId, ticket_id: u64) {
+        let _peer_guard = self.lock_peer(&peer_id);
+        let mut adm = self.admission_lock.lock().expect("poisoned");
+        let should_remove = adm
+            .in_flight
+            .get(&peer_id)
+            .is_some_and(|e| e.ticket_id == ticket_id);
+        if !should_remove {
+            return;
+        }
+        if let Some(entry) = adm.in_flight.remove(&peer_id) {
+            match entry.mode {
+                InFlightMode::Reserved { counted_tier } => {
+                    self.decrement_tier_counters(counted_tier);
+                }
+                InFlightMode::Replacing {
+                    old_tier, new_tier, ..
+                } => {
+                    if old_tier == PlanTier::Paid && new_tier == PlanTier::Free {
+                        adm.pending_free_swaps = adm.pending_free_swaps.saturating_sub(1);
+                    }
+                }
             }
         }
+    }
 
-        self.metrics.connections_active.fetch_add(1, Ordering::Relaxed);
+    fn increment_tier_counters(&self, tier: PlanTier) {
+        self.metrics
+            .connections_active
+            .fetch_add(1, Ordering::Relaxed);
         match tier {
             PlanTier::Free => {
                 self.metrics
@@ -839,11 +1119,12 @@ impl RelayRouter {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
-        true
     }
 
     fn decrement_tier_counters(&self, tier: PlanTier) {
-        self.metrics.connections_active.fetch_sub(1, Ordering::Relaxed);
+        self.metrics
+            .connections_active
+            .fetch_sub(1, Ordering::Relaxed);
         match tier {
             PlanTier::Free => {
                 self.metrics
@@ -858,45 +1139,143 @@ impl RelayRouter {
         }
     }
 
-    fn release_slot_metrics(&self, handle: &PeerHandle) {
-        if !handle.slot_released.swap(true, Ordering::AcqRel) {
-            self.decrement_tier_counters(handle.tier);
-            self.metrics.disconnects_total.fetch_add(1, Ordering::Relaxed);
+    /// Releases a live socket's capacity slot — or transfers it atomically to an in-flight
+    /// replacement handshake for the same `peer_id` without ever double-counting.
+    ///
+    /// Caller MUST hold `self.lock_peer(&peer_id)`.
+    fn release_or_transfer_slot_locked(
+        &self,
+        peer_id: PeerId,
+        conn_id: u64,
+        tier: PlanTier,
+        slot_released: &AtomicBool,
+    ) {
+        let mut adm = self.admission_lock.lock().expect("poisoned");
+        if slot_released.swap(true, Ordering::AcqRel) {
+            return;
         }
+        self.metrics
+            .disconnects_total
+            .fetch_add(1, Ordering::Relaxed);
+
+        let adm = &mut *adm;
+        if let Some(in_flight) = adm.in_flight.get_mut(&peer_id)
+            && let InFlightMode::Replacing {
+                old_conn_id,
+                old_tier,
+                new_tier,
+            } = in_flight.mode
+            && old_conn_id == conn_id
+        {
+            if old_tier == PlanTier::Paid && new_tier == PlanTier::Free {
+                adm.pending_free_swaps = adm.pending_free_swaps.saturating_sub(1);
+                self.metrics
+                    .connections_paid_active
+                    .fetch_sub(1, Ordering::Relaxed);
+                self.metrics
+                    .connections_free_active
+                    .fetch_add(1, Ordering::Relaxed);
+            } else if old_tier == PlanTier::Free && new_tier == PlanTier::Paid {
+                self.metrics
+                    .connections_free_active
+                    .fetch_sub(1, Ordering::Relaxed);
+                self.metrics
+                    .connections_paid_active
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            in_flight.mode = InFlightMode::Reserved {
+                counted_tier: new_tier,
+            };
+            return;
+        }
+
+        self.decrement_tier_counters(tier);
     }
 
-    fn register_peer_atomic(&self, group_id: GroupId, peer_id: PeerId, new_handle: PeerHandle) {
+    fn register_peer_atomic(
+        &self,
+        group_id: GroupId,
+        peer_id: PeerId,
+        new_handle: PeerHandle,
+        ticket: &mut AdmissionTicket,
+    ) -> Result<()> {
+        let _peer_guard = self.lock_peer(&peer_id);
+
+        // Re-verify active ACL inside the per-peer lock to close the TOCTOU window
+        // between initial lookup and registration!
+        let Some(current_acl) = self.acl_store.lookup_active(&peer_id) else {
+            return Err(RelayError::UnauthorizedPeer);
+        };
+        if current_acl.group_id != group_id || current_acl.tier != new_handle.tier {
+            return Err(RelayError::UnauthorizedPeer);
+        }
+
         let new_conn_id = new_handle.conn_id;
 
-        // If peer was previously in a DIFFERENT group, evict it there first.
+        // Commit the in-flight admission ticket atomically under `admission_lock`.
+        let was_replacing = {
+            let mut adm = self.admission_lock.lock().expect("poisoned");
+            let Some(entry) = adm.in_flight.remove(&peer_id) else {
+                return Err(RelayError::UnauthorizedPeer);
+            };
+            debug_assert_eq!(entry.ticket_id, ticket.ticket_id);
+            ticket.committed = true;
+
+            match entry.mode {
+                InFlightMode::Replacing {
+                    old_tier, new_tier, ..
+                } => {
+                    if old_tier == PlanTier::Paid && new_tier == PlanTier::Free {
+                        adm.pending_free_swaps = adm.pending_free_swaps.saturating_sub(1);
+                        self.metrics
+                            .connections_paid_active
+                            .fetch_sub(1, Ordering::Relaxed);
+                        self.metrics
+                            .connections_free_active
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else if old_tier == PlanTier::Free && new_tier == PlanTier::Paid {
+                        self.metrics
+                            .connections_free_active
+                            .fetch_sub(1, Ordering::Relaxed);
+                        self.metrics
+                            .connections_paid_active
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    true
+                }
+                InFlightMode::Reserved { .. } => false,
+            }
+        };
+
+        // If peer was previously in a DIFFERENT group, evict it and clear its `sent_to` state first.
+        let mut evicted_old: Option<PeerHandle> = None;
         if let Some(prev) = self.peer_index.get(&peer_id) {
             let (old_group, old_conn_id) = *prev.value();
             drop(prev);
             if old_group != group_id {
-                let mut evicted = None;
                 let reaped = self
                     .groups
                     .remove_if_mut(&old_group, |_, map| {
-                        if let Some((_, h)) = map.remove_if(&peer_id, |_, h| h.conn_id == old_conn_id) {
-                            evicted = Some(h);
+                        if let Some((_, h)) = map.remove_if(&peer_id, |_, h| h.conn_id == old_conn_id)
+                        {
+                            evicted_old = Some(h);
                         }
                         map.is_empty()
                     })
                     .is_some();
                 if reaped {
                     self.pen_windows.remove(&old_group);
+                    self.sent_to.retain(|(g, _), _| *g != old_group);
                     self.metrics.groups_active.fetch_sub(1, Ordering::Relaxed);
+                } else {
+                    self.notify_peer_gone_in_group(old_group, peer_id);
                 }
-                if let Some(old) = evicted {
-                    self.release_slot_metrics(&old);
-                    old.force_disconnect();
-                    self.metrics.evictions_total.fetch_add(1, Ordering::Relaxed);
-                }
+                self.sent_to.remove(&(old_group, peer_id));
             }
         }
 
         let mut is_new_group = false;
-        let replaced = {
+        let replaced_same_group = {
             let group_map = self.groups.entry(group_id).or_insert_with(|| {
                 is_new_group = true;
                 DashMap::new()
@@ -909,13 +1288,28 @@ impl RelayRouter {
 
         self.peer_index.insert(peer_id, (group_id, new_conn_id));
 
-        // Atomic 1-WS eviction: immediately cancel & abort old socket — zero lingering inactive sockets!
-        if let Some(old_handle) = replaced {
-            self.release_slot_metrics(&old_handle);
+        // Atomic 1-WS eviction: immediately cancel & abort old socket — zero lingering sockets!
+        for old_handle in evicted_old.into_iter().chain(replaced_same_group) {
+            if was_replacing {
+                if !old_handle.slot_released.swap(true, Ordering::AcqRel) {
+                    self.metrics
+                        .disconnects_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                self.release_or_transfer_slot_locked(
+                    peer_id,
+                    old_handle.conn_id,
+                    old_handle.tier,
+                    &old_handle.slot_released,
+                );
+            }
             old_handle.force_disconnect();
             self.metrics.evictions_total.fetch_add(1, Ordering::Relaxed);
             debug!(peer = %hex::encode(&peer_id[..4]), "atomically evicted prior WS for EndpointId");
         }
+
+        Ok(())
     }
 
     fn unregister_peer(
@@ -926,10 +1320,7 @@ impl RelayRouter {
         tier: PlanTier,
         slot_released: &AtomicBool,
     ) {
-        if !slot_released.swap(true, Ordering::AcqRel) {
-            self.decrement_tier_counters(tier);
-            self.metrics.disconnects_total.fetch_add(1, Ordering::Relaxed);
-        }
+        let _peer_guard = self.lock_peer(&peer_id);
 
         let mut was_active = false;
         self.peer_index
@@ -947,8 +1338,11 @@ impl RelayRouter {
 
         if group_reaped {
             self.pen_windows.remove(&group_id);
+            self.sent_to.retain(|(g, _), _| *g != group_id);
             self.metrics.groups_active.fetch_sub(1, Ordering::Relaxed);
         }
+
+        self.release_or_transfer_slot_locked(peer_id, conn_id, tier, slot_released);
 
         if was_active {
             self.notify_peer_gone_in_group(group_id, peer_id);
@@ -1020,6 +1414,7 @@ impl RelayRouter {
             pen_window,
             mut stream,
             last_rx_frame_bytes,
+            control_rx_bytes,
             mut packet_rx,
             mut control_rx,
             cancel,
@@ -1062,6 +1457,12 @@ impl RelayRouter {
                     };
                     let now = Instant::now();
                     let raw_ws_bytes = last_rx_frame_bytes.load(Ordering::Relaxed);
+                    let ctrl_ws_bytes = control_rx_bytes.swap(0, Ordering::Relaxed);
+                    if ctrl_ws_bytes > 0 {
+                        // RFC 6455 Ping/Pong control bytes are already recorded in `pen_window`
+                        // inside `HogmanWsStream`; charge them against the per-device bucket too.
+                        device_bucket.charge_unconditional(ctrl_ws_bytes, now);
+                    }
                     ping_interval.reset();
 
                     match msg {
@@ -1176,6 +1577,7 @@ struct PeerActorArgs {
     pen_window: Arc<RollingByteWindow>,
     stream: RelayedStream<HogmanWsStream<RelayIo>>,
     last_rx_frame_bytes: Arc<AtomicU64>,
+    control_rx_bytes: Arc<AtomicU64>,
     packet_rx: mpsc::Receiver<ForwardedPacket>,
     control_rx: mpsc::Receiver<RelayToClientMsg>,
     cancel: CancellationToken,
@@ -1304,7 +1706,11 @@ impl RelayHttpServer {
                             drop(tcp);
                             continue;
                         };
-                        let Some(ip_guard) = TcpIpGuard::try_acquire(per_ip.clone(), peer_addr.ip(), max_per_ip) else {
+                        let Some(ip_guard) = TcpIpGuard::try_acquire(
+                            per_ip.clone(),
+                            normalize_rate_limit_ip(peer_addr.ip()),
+                            max_per_ip,
+                        ) else {
                             metrics.tcp_rejected_ip_cap_total.fetch_add(1, Ordering::Relaxed);
                             drop(global_permit);
                             drop(tcp);
@@ -1346,6 +1752,7 @@ impl RelayHttpServer {
                             });
 
                             let conn = http1::Builder::new()
+                                .keep_alive(false)
                                 .timer(TokioTimer::new())
                                 .header_read_timeout(header_timeout)
                                 .serve_connection(TokioIo::new(io), svc)
@@ -1584,7 +1991,8 @@ impl AdminHttpServer {
         let local_addr = listener.local_addr()?;
         let cancel = CancellationToken::new();
         let loop_cancel = cancel.clone();
-        let tls_acceptor = tls_config.map(TlsAcceptor::from);
+        let tls_acceptor = config_tls_acceptor(tls_config);
+        let permits = Arc::new(Semaphore::new(MAX_ADMIN_CONCURRENT_CONNECTIONS));
 
         info!(%local_addr, tls = tls_acceptor.is_some(), "hogman-relay admin/metrics server listening");
 
@@ -1595,15 +2003,28 @@ impl AdminHttpServer {
                     _ = loop_cancel.cancelled() => break,
                     accepted = listener.accept() => {
                         let Ok((tcp, _)) = accepted else { continue };
+                        let Ok(permit) = permits.clone().try_acquire_owned() else {
+                            debug!("admin server reached max concurrency cap; dropping connection");
+                            drop(tcp);
+                            continue;
+                        };
                         let acceptor = tls_acceptor.clone();
                         let acl = acl_store.clone();
                         let auth = auth.clone();
                         let m = metrics.clone();
                         let c = loop_cancel.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             match acceptor {
                                 Some(acc) => {
-                                    let Ok(tls) = acc.accept(tcp).await else { return };
+                                    let Ok(Ok(tls)) = tokio::time::timeout(
+                                        ADMIN_TLS_HANDSHAKE_TIMEOUT,
+                                        acc.accept(tcp),
+                                    )
+                                    .await
+                                    else {
+                                        return;
+                                    };
                                     let peer_certs = tls
                                         .get_ref()
                                         .1
@@ -1614,6 +2035,7 @@ impl AdminHttpServer {
                                             .map_ok_infallible()
                                     });
                                     let conn = http1::Builder::new()
+                                        .keep_alive(false)
                                         .timer(TokioTimer::new())
                                         .header_read_timeout(Duration::from_secs(10))
                                         .serve_connection(TokioIo::new(tls), svc);
@@ -1628,6 +2050,7 @@ impl AdminHttpServer {
                                             .map_ok_infallible()
                                     });
                                     let conn = http1::Builder::new()
+                                        .keep_alive(false)
                                         .timer(TokioTimer::new())
                                         .header_read_timeout(Duration::from_secs(10))
                                         .serve_connection(TokioIo::new(tcp), svc);
@@ -1662,6 +2085,54 @@ impl AdminHttpServer {
             let _ = t.await;
         }
     }
+}
+
+fn config_tls_acceptor(tls_config: Option<Arc<rustls::ServerConfig>>) -> Option<TlsAcceptor> {
+    tls_config.map(TlsAcceptor::from)
+}
+
+/// Builds a `rustls::ServerConfig` for [`AdminHttpServer`], optionally enforcing
+/// WebPKI client certificate authentication against `client_ca_certs`.
+pub fn build_admin_tls_config(
+    cert_chain: Vec<rustls_pki_types::CertificateDer<'static>>,
+    private_key: rustls_pki_types::PrivateKeyDer<'static>,
+    client_ca_certs: Option<Vec<rustls_pki_types::CertificateDer<'static>>>,
+) -> Result<Arc<rustls::ServerConfig>> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|err| RelayError::Tls(format!("admin TLS versions failed: {err}")))?;
+
+    let server_cfg = if let Some(ca_certs) = client_ca_certs {
+        if ca_certs.is_empty() {
+            return Err(RelayError::Tls(
+                "admin client CA bundle must contain at least one certificate".to_owned(),
+            ));
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in ca_certs {
+            roots
+                .add(cert)
+                .map_err(|err| RelayError::Tls(format!("add admin client CA failed: {err}")))?;
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider,
+        )
+        .build()
+        .map_err(|err| RelayError::Tls(format!("build admin client verifier failed: {err}")))?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(cert_chain, private_key)
+            .map_err(|err| RelayError::Tls(format!("admin mTLS cert/key failed: {err}")))?
+    } else {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, private_key)
+            .map_err(|err| RelayError::Tls(format!("admin TLS cert/key failed: {err}")))?
+    };
+
+    Ok(Arc::new(server_cfg))
 }
 
 trait MapOkInfallible: std::future::Future + Sized {
@@ -1848,17 +2319,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hogman_ws_stream_flushes_ping_flood_before_yielding_binary() {
+    async fn hogman_ws_stream_flushes_ping_burst_and_accounts_bytes() {
         use tokio::io::AsyncWriteExt;
 
         let (server_io, mut client_io) = tokio::io::duplex(2048);
         let ws = tokio_websockets::ServerBuilder::new().serve(server_io);
         let (mut framed, last_bytes) = HogmanWsStream::new(ws);
+        let ctrl_bytes = framed.control_rx_bytes();
 
-        // Send 20 masked WebSocket Ping frames followed by a masked binary frame "ok".
+        // Send 8 masked WebSocket Ping frames (within burst=10) followed by binary frame "ok".
         // Client-to-server frames must be masked per RFC 6455 (mask key = [0,0,0,0]).
         let mut raw = Vec::new();
-        for _ in 0..20 {
+        for _ in 0..8 {
             raw.extend_from_slice(&[0x89, 0x80, 0x00, 0x00, 0x00, 0x00]);
         }
         raw.extend_from_slice(&[0x82, 0x82, 0x00, 0x00, 0x00, 0x00, b'o', b'k']);
@@ -1875,6 +2347,63 @@ mod tests {
             .expect("ok payload");
         assert_eq!(payload.as_ref(), b"ok");
         assert_eq!(last_bytes.load(Ordering::Relaxed), 2);
+        assert_eq!(ctrl_bytes.load(Ordering::Relaxed), 8 * 2);
         drain_task.abort();
+    }
+
+    #[tokio::test]
+    async fn redteam_a_m5_ws_rfc6455_ping_flood_rate_limited_and_byte_accounted() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Ping flood (> burst) terminates stream, accounts bytes in pen_window, and increments pings_dropped_total.
+        let (server_io, mut client_io) = tokio::io::duplex(8192);
+        let ws = tokio_websockets::ServerBuilder::new().serve(server_io);
+        let (mut framed, _last_bytes) = HogmanWsStream::new(ws);
+        let metrics = Arc::new(RelayMetrics::new());
+        let pen_window = Arc::new(RollingByteWindow::new(Duration::from_secs(60)));
+        framed.configure_control_accounting(pen_window.clone(), metrics.clone(), 4, 0.1);
+        let ctrl_bytes = framed.control_rx_bytes();
+
+        let mut raw = Vec::new();
+        // 6 masked Ping frames each with 100-byte payload (within 125B limit, exceeds burst=4).
+        for _ in 0..6 {
+            raw.extend_from_slice(&[0x89, 0x80 | 100, 0x00, 0x00, 0x00, 0x00]);
+            raw.extend_from_slice(&[0x55u8; 100]);
+        }
+
+        let drain_task = tokio::spawn(async move {
+            let _ = client_io.write_all(&raw).await;
+            let _ = tokio::io::copy(&mut client_io, &mut tokio::io::sink()).await;
+        });
+
+        let res = tokio::time::timeout(Duration::from_secs(2), framed.next())
+            .await
+            .expect("ping flood should terminate promptly");
+        assert!(
+            matches!(res, Some(Err(_))),
+            "expected ping flood error, got {res:?}"
+        );
+        assert_eq!(metrics.pings_dropped_total.load(Ordering::Relaxed), 1);
+        // 5 pings processed before 5th tripped burst=4 -> 5 * (100 + 2) = 510 bytes accounted!
+        assert_eq!(ctrl_bytes.load(Ordering::Relaxed), 5 * 102);
+        // Confirm pen_window recorded those bytes too (cap=500 must now fail).
+        assert!(!pen_window.try_consume(1, 500, Instant::now()));
+        drain_task.abort();
+
+        // 2. Oversized RFC 6455 Ping (> 125 bytes, using 16-bit extended len=126) rejected!
+        let (server_io2, mut client_io2) = tokio::io::duplex(2048);
+        let ws2 = tokio_websockets::ServerBuilder::new().serve(server_io2);
+        let (mut framed2, _) = HogmanWsStream::new(ws2);
+        let mut oversized = vec![0x89, 0x80 | 126, 0x00, 126, 0x00, 0x00, 0x00, 0x00];
+        oversized.extend_from_slice(&[0xAAu8; 126]);
+        let drain_task2 = tokio::spawn(async move {
+            let _ = client_io2.write_all(&oversized).await;
+            let _ = tokio::io::copy(&mut client_io2, &mut tokio::io::sink()).await;
+        });
+        let res2 = tokio::time::timeout(Duration::from_secs(2), framed2.next())
+            .await
+            .expect("oversized ping should error promptly");
+        assert!(matches!(res2, Some(Err(_))), "expected error, got {res2:?}");
+        drain_task2.abort();
     }
 }

@@ -68,9 +68,15 @@ typedef struct HogmanMobileHandle HogmanMobileHandle;
  * and quarantine/kick transitions.
  *
  * Threading & lifetime contract:
- * - May be invoked from background Tokio worker threads or the calling thread.
+ * - Synchronous lifecycle events are invoked on the calling thread after the
+ *   internal async transition completes; background revocation events are
+ *   invoked on a dedicated non-Tokio dispatcher thread. Callbacks MAY safely
+ *   invoke `hogman_mobile_*` APIs re-entrantly without triggering runtime panics.
  * - `scope_id` and `payload_json` are borrowed null-terminated UTF-8 strings
  *   valid ONLY for the duration of the callback call; copy them if needed.
+ * - `hogman_mobile_register_event_cb(handle, NULL, NULL)` and
+ *   `hogman_mobile_destroy(handle)` block until all in-flight invocations of
+ *   the previous callback have returned, guaranteeing safe `user_data` cleanup.
  * - Callback implementations MUST be thread-safe, MUST NOT unwind across C,
  *   and SHOULD dispatch UI/WebView teardown work onto the main/UI thread.
  */
@@ -211,7 +217,34 @@ int32_t hogman_mobile_quarantine_scope(
 );
 
 /**
+ * Transitions an entire pen (identified by its 64-character hex `GroupID`)
+ * into Quarantined state, even when no root-pen scope is active or only
+ * Sub-Pen scopes are running:
+ * - Immediately tears down all active loopback listeners for the pen and its
+ *   Sub-Pen scopes and shuts down the pen's `iroh` endpoint.
+ * - Explicitly zeroizes in-memory pen and scope `GMK`s.
+ * - Fires `HOGMAN_EVENT_SCOPE_QUARANTINED` so Swift/Kotlin destroys live
+ *   WebViews and purges `WKWebsiteDataStore` / `Profile` caches.
+ * - Preserves the pen identity keypair and `pk_recovery` pin until explicit
+ *   user deletion via `hogman_mobile_delete_pen_identity`.
+ *
+ * - `handle`: Non-null runtime handle.
+ * - `pen_id_hex`: Required 64-character hex encoding of the 32-byte pen `GroupID`.
+ * - `out_err_buf` / `out_err_len`: Optional error output buffer.
+ *
+ * Returns `HOGMAN_OK` (0) on success or a negative `HOGMAN_ERR_*` code.
+ */
+int32_t hogman_mobile_quarantine_pen(
+    HogmanMobileHandle *handle,
+    const char *pen_id_hex,
+    char *out_err_buf,
+    size_t out_err_len
+);
+
+/**
  * Registers (or unregisters when `cb == NULL`) the event callback for `handle`.
+ * Blocks until all in-flight invocations of any previously registered callback
+ * have completely returned before returning to the caller.
  */
 int32_t hogman_mobile_register_event_cb(
     HogmanMobileHandle *handle,

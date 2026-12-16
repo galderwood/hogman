@@ -78,7 +78,9 @@ export function createPopupController(doc, api) {
     const optInRow = getOptionalById("dashboard-opt-in-row");
     const allowToggle = getOptionalById("allow-dashboard-toggle");
     const entries = Array.isArray(st.entries) ? st.entries : [];
-    const hasEnabledPen = entries.some((e) => Boolean(e && e.allowedByProfile && !e.squatted && !e.deleted));
+    const hasEnabledPen = entries.some((e) =>
+      Boolean(e && e.allowedByProfile && !e.squatted && !e.deleted && !e.quarantined),
+    );
     const dashboardAllowed =
       Boolean(st.dashboardAllowed) || Boolean(st.allowDashboard) || hasEnabledPen;
     const hasValidAdmin =
@@ -210,9 +212,11 @@ export function createPopupController(doc, api) {
       zoneEl.className = "pen-zone";
       const canOpenHome =
         !st.paused &&
+        !e.v2 &&
         e.routeStatus === "active" &&
         !e.squatted &&
         !e.deleted &&
+        !e.quarantined &&
         Boolean(e.allowedByProfile) &&
         typeof e.zone === "string" &&
         HOSTED_ZONE_RE.test(e.zone);

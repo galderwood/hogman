@@ -205,8 +205,10 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     // paused, or all pens disabled in this profile): buildPACScript({}) routes
     // pens.hogman.network and *.pens.hogman.network to 127.0.0.1:1 while keeping
     // ordinary browsing DIRECT.
+    const isV2 = Boolean(snap && snap.v2);
     const pacData = buildPACScript(routes, adminRoute, {
-      v2EphemeralPorts: Boolean(snap && snap.v2),
+      v2EphemeralPorts: isV2,
+      v2Only: isV2,
     });
     await chromeApi.proxy.settings.set({
       value: {

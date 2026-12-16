@@ -432,3 +432,79 @@ test("pre-PSL >1-pen warning triggers when >1 pen enabled in one profile and cle
   assert.equal(shouldWarnMultiPenPrePsl(twoPens, { pslListed: true }), false);
   assert.equal(willExceedSinglePenPrePsl(onePen, "beta.pens.hogman.network", { pslListed: true }), false);
 });
+
+test("V2 accepts digit-leading pen slug 42farm, enforces v2Only fail-closed on multi-label, and rejects reserved slugs", () => {
+  assert.equal(isValidV2PenSlug("42farm"), true);
+  assert.equal(matchV2FlattenedHost("app--42farm.pens.hogman.network", "42farm"), true);
+  assert.equal(matchV2FlattenedHost("app--dev--42farm.pens.hogman.network", "42farm"), true);
+
+  const snap = sanitizeNativeSnapshot({
+    ok: true,
+    version: "2",
+    pens: [
+      { pen: "42farm", apex: "pens.hogman.network", port: 54321, up: true },
+      { pen: "admin", apex: "pens.hogman.network", port: 54322, up: true },
+      { pen: "home", apex: "pens.hogman.network", port: 54323, up: true },
+      { pen: "admin-k7m3x5p2q4w6", apex: "pens.hogman.network", port: 54324, up: true },
+    ],
+  });
+  assert.equal(snap.v2, true);
+  assert.deepEqual(snap.pens.map((p) => p.pen), ["42farm"]);
+
+  const { routes } = computeEffectiveRoutes(snap.pens, {
+    enabledZones: { "42farm.pens.hogman.network": true },
+  });
+  assert.equal(routes["42farm.pens.hogman.network"], "PROXY 127.0.0.1:54321");
+
+  // Also inject reserved zones directly into routes to verify buildPACScript & resolveFirefoxProxy drop them.
+  const injectedRoutes = {
+    ...routes,
+    "admin.pens.hogman.network": "PROXY 127.0.0.1:54322",
+    "home.pens.hogman.network": "PROXY 127.0.0.1:54323",
+    "admin-k7m3x5p2q4w6.pens.hogman.network": "PROXY 127.0.0.1:54324",
+  };
+
+  const pacSrc = buildPACScript(injectedRoutes, null, { v2EphemeralPorts: true, v2Only: true });
+  const findProxy = evalPAC(pacSrc);
+  assert.equal(findProxy("https://app--42farm.pens.hogman.network/", "app--42farm.pens.hogman.network"), "PROXY 127.0.0.1:54321");
+  assert.equal(findProxy("https://app--dev--42farm.pens.hogman.network/", "app--dev--42farm.pens.hogman.network"), "PROXY 127.0.0.1:54321");
+  // Reserved share slugs MUST fail closed even on valid V2 pen `42farm`.
+  assert.equal(findProxy("https://admin--42farm.pens.hogman.network/", "admin--42farm.pens.hogman.network"), FAIL_CLOSED_PROXY);
+  assert.equal(findProxy("https://home--42farm.pens.hogman.network/", "home--42farm.pens.hogman.network"), FAIL_CLOSED_PROXY);
+  assert.equal(findProxy("https://ns1--42farm.pens.hogman.network/", "ns1--42farm.pens.hogman.network"), FAIL_CLOSED_PROXY);
+  // Reserved pen zones MUST be dropped.
+  assert.equal(findProxy("https://app--admin.pens.hogman.network/", "app--admin.pens.hogman.network"), FAIL_CLOSED_PROXY);
+  assert.equal(findProxy("https://app--home.pens.hogman.network/", "app--home.pens.hogman.network"), FAIL_CLOSED_PROXY);
+  // V1 multi-label routes MUST fail closed in v2Only mode.
+  assert.equal(findProxy("https://home.42farm.pens.hogman.network/", "home.42farm.pens.hogman.network"), FAIL_CLOSED_PROXY);
+  assert.equal(findProxy("https://a.b--42farm.pens.hogman.network/", "a.b--42farm.pens.hogman.network"), FAIL_CLOSED_PROXY);
+  assert.equal(findProxy("https://example.com/", "example.com"), "DIRECT");
+
+  const ffOpts = { v2EphemeralPorts: true, v2Only: true };
+  assert.deepEqual(
+    resolveFirefoxProxy("app--42farm.pens.hogman.network", injectedRoutes, null, ffOpts),
+    { type: "http", host: "127.0.0.1", port: 54321 },
+  );
+  assert.deepEqual(
+    resolveFirefoxProxy("app--dev--42farm.pens.hogman.network", injectedRoutes, null, ffOpts),
+    { type: "http", host: "127.0.0.1", port: 54321 },
+  );
+  assert.deepEqual(
+    resolveFirefoxProxy("admin--42farm.pens.hogman.network", injectedRoutes, null, ffOpts),
+    FAIL_CLOSED_FIREFOX,
+  );
+  assert.deepEqual(
+    resolveFirefoxProxy("home--42farm.pens.hogman.network", injectedRoutes, null, ffOpts),
+    FAIL_CLOSED_FIREFOX,
+  );
+  assert.deepEqual(
+    resolveFirefoxProxy("home.42farm.pens.hogman.network", injectedRoutes, null, ffOpts),
+    FAIL_CLOSED_FIREFOX,
+  );
+  assert.deepEqual(
+    resolveFirefoxProxy("app--admin.pens.hogman.network", injectedRoutes, null, ffOpts),
+    FAIL_CLOSED_FIREFOX,
+  );
+  assert.equal(isKnownPenHost("app--42farm.pens.hogman.network", routes, ffOpts), true);
+  assert.equal(isKnownPenHost("home.42farm.pens.hogman.network", routes, ffOpts), false);
+});

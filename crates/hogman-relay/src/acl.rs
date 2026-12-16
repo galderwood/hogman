@@ -134,8 +134,13 @@ impl AclTable {
     }
 }
 
-/// Callback invoked synchronously whenever an ACL update revokes or reassigns active peers.
+/// Callback invoked synchronously whenever an ACL update revokes, reassigns,
+/// or downgrades (`Paid -> Free`) active peers.
 pub type RevocationCallback = Arc<dyn Fn(&[PeerId]) + Send + Sync>;
+
+/// Callback invoked synchronously after an ACL snapshot is stored so the router
+/// can reconcile all currently connected peers against the authoritative table.
+pub type ReconcileCallback = Arc<dyn Fn(&AclTable) + Send + Sync>;
 
 /// Optional persistence configuration for signed on-disk ACL snapshots.
 pub struct SnapshotPersistence {
@@ -160,6 +165,7 @@ pub struct AclStore {
     ready: AtomicBool,
     ready_notify: Notify,
     on_revoke: Mutex<Vec<RevocationCallback>>,
+    on_reconcile: Mutex<Vec<ReconcileCallback>>,
     persistence: Option<SnapshotPersistence>,
     metrics: Arc<RelayMetrics>,
 }
@@ -185,6 +191,7 @@ impl AclStore {
             ready: AtomicBool::new(false),
             ready_notify: Notify::new(),
             on_revoke: Mutex::new(Vec::new()),
+            on_reconcile: Mutex::new(Vec::new()),
             persistence: None,
             metrics,
         }
@@ -201,9 +208,16 @@ impl AclStore {
         }
     }
 
-    /// Registers a hook invoked immediately when active peers are revoked or reassigned.
+    /// Registers a hook invoked immediately when active peers are revoked, reassigned,
+    /// or downgraded from `Paid` to `Free`.
     pub fn register_revocation_hook(&self, hook: RevocationCallback) {
         self.on_revoke.lock().expect("poisoned").push(hook);
+    }
+
+    /// Registers a hook invoked immediately after a full ACL snapshot is applied so
+    /// the router can reconcile every live socket against the new authoritative ACL table.
+    pub fn register_reconcile_hook(&self, hook: ReconcileCallback) {
+        self.on_reconcile.lock().expect("poisoned").push(hook);
     }
 
     /// Lock-free O(1) lookup for incoming V3 relay connections.
@@ -265,6 +279,7 @@ impl AclStore {
         let _guard = self.apply_lock.lock().expect("poisoned");
         let current = self.table.load_full();
 
+        let is_snapshot = matches!(update, AclUpdate::Snapshot { .. });
         let (next_table, revoked_peers) = match update {
             AclUpdate::Snapshot { seq, entries } => {
                 if current.initialized && seq <= current.seq {
@@ -280,14 +295,19 @@ impl AclStore {
                     next_peers.insert(peer_id, acl);
                 }
 
-                // Every previously active peer that is now missing, inactive, or changed GroupID must be kicked.
+                // Every previously active peer that is now missing, inactive, changed GroupID,
+                // or downgraded from Paid -> Free must be kicked immediately.
                 let mut revoked = Vec::new();
                 for (peer_id, old_acl) in &current.peers {
                     if !old_acl.active {
                         continue;
                     }
                     match next_peers.get(peer_id) {
-                        Some(new_acl) if new_acl.active && new_acl.group_id == old_acl.group_id => {}
+                        Some(new_acl)
+                            if new_acl.active
+                                && new_acl.group_id == old_acl.group_id
+                                && !(old_acl.tier == PlanTier::Paid
+                                    && new_acl.tier == PlanTier::Free) => {}
                         _ => revoked.push(*peer_id),
                     }
                 }
@@ -333,7 +353,9 @@ impl AclStore {
                     let (peer_id, new_acl) = entry.into_raw()?;
                     if let Some(old_acl) = next_peers.get(&peer_id)
                         && old_acl.active
-                        && (!new_acl.active || old_acl.group_id != new_acl.group_id)
+                        && (!new_acl.active
+                            || old_acl.group_id != new_acl.group_id
+                            || (old_acl.tier == PlanTier::Paid && new_acl.tier == PlanTier::Free))
                     {
                         revoked.push(peer_id);
                     }
@@ -370,7 +392,8 @@ impl AclStore {
             warn!(%err, "failed to persist signed ACL snapshot to disk");
         }
 
-        self.table.store(Arc::new(next_table));
+        let next_arc = Arc::new(next_table);
+        self.table.store(next_arc.clone());
         self.metrics
             .acl_applied_seq
             .store(applied_seq, Ordering::Relaxed);
@@ -384,6 +407,13 @@ impl AclStore {
             let hooks = self.on_revoke.lock().expect("poisoned").clone();
             for hook in hooks {
                 hook(&revoked_peers);
+            }
+        }
+
+        if is_snapshot {
+            let reconcile_hooks = self.on_reconcile.lock().expect("poisoned").clone();
+            for hook in reconcile_hooks {
+                hook(&next_arc);
             }
         }
 
@@ -498,6 +528,80 @@ pub fn load_verified_snapshot(path: &Path, verifying_key: &VerifyingKey) -> Resu
 pub trait MtlsAuthorizer: fmt::Debug + Send + Sync + 'static {
     /// Returns `true` if the presented peer DER certificate chain is authorized to push ACLs.
     fn authorize_peer_certs(&self, cert_chain_der: &[Vec<u8>]) -> bool;
+}
+
+/// Constant-time SHA-256 leaf-certificate fingerprint authorizer for internal mTLS admin pushes.
+#[derive(Clone)]
+pub struct PinnedClientCertAuthorizer {
+    allowed_pins: Vec<[u8; 32]>,
+}
+
+impl fmt::Debug for PinnedClientCertAuthorizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedClientCertAuthorizer")
+            .field("pin_count", &self.allowed_pins.len())
+            .finish()
+    }
+}
+
+impl PinnedClientCertAuthorizer {
+    /// Constructs a pin authorizer from one or more 32-byte SHA-256 leaf certificate fingerprints.
+    pub fn new(allowed_pins: Vec<[u8; 32]>) -> Result<Self> {
+        if allowed_pins.is_empty() {
+            return Err(RelayError::Tls(
+                "at least one admin client certificate SHA-256 pin is required".to_owned(),
+            ));
+        }
+        Ok(Self { allowed_pins })
+    }
+
+    /// Parses one or more 64-character hex SHA-256 leaf fingerprints (optional `sha256:` prefix).
+    pub fn from_hex_pins(pins_hex: &[String]) -> Result<Self> {
+        let mut parsed = Vec::new();
+        for raw in pins_hex {
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let stripped = trimmed
+                    .strip_prefix("sha256:")
+                    .or_else(|| trimmed.strip_prefix("SHA256:"))
+                    .unwrap_or(trimmed);
+                let pin = decode_hex_32(stripped, "admin_client_pin")?;
+                parsed.push(pin);
+            }
+        }
+        Self::new(parsed)
+    }
+
+    /// Computes the SHA-256 fingerprint of a DER-encoded X.509 certificate.
+    pub fn cert_sha256(cert_der: &[u8]) -> [u8; 32] {
+        let digest = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .expect("TLS13_AES_128_GCM_SHA256 is TLS 1.3")
+            .common
+            .hash_provider
+            .hash(cert_der);
+        digest
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 digest is always 32 bytes")
+    }
+}
+
+impl MtlsAuthorizer for PinnedClientCertAuthorizer {
+    fn authorize_peer_certs(&self, cert_chain_der: &[Vec<u8>]) -> bool {
+        let Some(leaf) = cert_chain_der.first() else {
+            return false;
+        };
+        let fp = Self::cert_sha256(leaf);
+        let mut matched = 0u8;
+        for pin in &self.allowed_pins {
+            matched |= fp.ct_eq(pin).unwrap_u8();
+        }
+        matched == 1
+    }
 }
 
 /// Authentication configuration for the internal ACL push HTTP API.

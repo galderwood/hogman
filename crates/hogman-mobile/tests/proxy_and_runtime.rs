@@ -19,6 +19,7 @@ use std::time::Duration;
 use hogman_dag::{ALPN_WEB, Ed25519SecretKey, Gmk, GroupId, ShareLabel, SubPenId};
 use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::ensure_crypto_provider;
+use hogman_net::preamble::WebStreamPreamble;
 use hogman_net::transport::{BoxFuture, PeerConnection, PenTransport};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -443,7 +444,12 @@ async fn end_to_end_iroh_alpn_web_pq_tls_and_quarantine_teardown() {
             .expect("incoming")
             .expect("accept conn");
         assert_eq!(conn.alpn(), ALPN_WEB);
-        let (send, recv) = conn.accept_bi().await.expect("accept bi");
+        let (send, mut recv) = conn.accept_bi().await.expect("accept bi");
+        let preamble = WebStreamPreamble::read_from(&mut recv)
+            .await
+            .expect("hostd must receive canonical ALPN_WEB WebStreamPreamble");
+        assert_eq!(preamble.target_fqdn, fqdn);
+        assert!(preamble.gossip_entries_cbor.is_empty());
         let io = tokio::io::join(recv, send);
         let mut tls = tls_acceptor.accept(io).await.expect("TLS accept over iroh");
         let mut buf = [0u8; 32];
@@ -597,8 +603,15 @@ async fn android_serialized_pen_switch_closes_pen_a_before_exposing_pen_b() {
     assert!(TcpStream::connect(("127.0.0.1", port_a)).await.is_err());
     assert!(TcpStream::connect(("127.0.0.1", switched.active_port)).await.is_ok());
 
-    // Pen A endpoint deactivated; only Pen B endpoint active.
+    // Pen A endpoint deactivated and Pen A GMK zeroized; only Pen B endpoint active.
     assert!(runtime.endpoint_manager().get_active(pen_a.as_bytes()).is_none());
+    assert!(
+        !runtime
+            .preserved_identity(&pen_a)
+            .expect("pen a preserved identity")
+            .has_gmk_in_memory,
+        "Pen A GMK must be zeroized when switching away to Pen B"
+    );
     assert!(runtime.endpoint_manager().get_active(pen_b.as_bytes()).is_some());
 
     // Verify strict event ordering: ScopeStopped("pena") precedes ScopeStarted("penb") precedes PenSwitched.
@@ -879,4 +892,215 @@ async fn relay_policy_fails_closed_without_allowed_relays_and_pins_custom_relay(
 
     runtime.stop_scope_async(&scope_id).await.expect("stop");
     runtime.shutdown_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn stop_scope_zeroizes_pen_gmk_when_last_scope_stops() {
+    let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime");
+    let pen_id = GroupId::generate().expect("pen id");
+    let subpen_id = SubPenId::generate().expect("subpen id");
+
+    let root_cfg = make_scope_config(pen_id, "family", None, vec![]);
+    let transport_hex = root_cfg.transport_secret_key_hex.clone();
+    let pk_recovery = root_cfg.pk_recovery;
+    let mut sub_cfg = make_scope_config(pen_id, "family", Some((subpen_id, "kids")), vec![]);
+    sub_cfg.transport_secret_key_hex = transport_hex;
+    sub_cfg.pk_recovery = pk_recovery;
+
+    let (root_id, _) = runtime.start_scope_async(root_cfg).await.expect("start root");
+    let (sub_id, _) = runtime.start_scope_async(sub_cfg).await.expect("start sub");
+
+    assert!(runtime.preserved_identity(&pen_id).unwrap().has_gmk_in_memory);
+
+    // Stopping one scope while another remains active keeps the pen endpoint & GMK live.
+    runtime.stop_scope_async(&sub_id).await.expect("stop sub");
+    let mid = runtime.preserved_identity(&pen_id).unwrap();
+    assert!(mid.has_gmk_in_memory);
+    assert!(mid.endpoint_active);
+
+    // Stopping the last active scope MUST zeroize PenState.gmk and deactivate the endpoint.
+    runtime.stop_scope_async(&root_id).await.expect("stop root");
+    let after = runtime.preserved_identity(&pen_id).unwrap();
+    assert!(
+        !after.has_gmk_in_memory,
+        "PenState.gmk must be zeroized when active_scopes becomes empty"
+    );
+    assert!(!after.endpoint_active);
+
+    runtime.shutdown_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn concurrent_background_and_foreground_transitions_never_leave_inconsistent_sockets() {
+    let runtime = Arc::new(MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime"));
+    let pen_id = GroupId::generate().expect("pen id");
+    let cfg = make_scope_config(pen_id, "racepen", None, vec![]);
+    let (scope_id, _) = runtime.start_scope_async(cfg).await.expect("start scope");
+
+    // Race background and foreground concurrently across multiple iterations.
+    for _ in 0..8 {
+        let rt1 = Arc::clone(&runtime);
+        let rt2 = Arc::clone(&runtime);
+        let (bg_res, fg_res) = tokio::join!(rt1.on_background_async(), rt2.on_foreground_async());
+        bg_res.expect("background");
+        fg_res.expect("foreground");
+
+        // After the serialized transitions complete, `backgrounded` MUST strictly agree
+        // with actual loopback listener state (never a live bound socket while backgrounded).
+        let snap = runtime.snapshot();
+        let sc = snap
+            .scopes
+            .iter()
+            .find(|s| s.scope_id == scope_id)
+            .expect("scope present");
+        if runtime.is_backgrounded() {
+            assert!(
+                !sc.listener_running,
+                "loopback proxy must never remain bound when backgrounded"
+            );
+            assert!(TcpStream::connect(("127.0.0.1", sc.bound_port)).await.is_err());
+        } else {
+            assert!(
+                sc.listener_running,
+                "loopback proxy must be running when foregrounded"
+            );
+            assert!(TcpStream::connect(("127.0.0.1", sc.bound_port)).await.is_ok());
+        }
+    }
+
+    runtime.shutdown_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn iroh_dialer_evicts_stale_conn_and_does_not_block_other_hosts_during_connect() {
+    ensure_crypto_provider();
+    let pen_id = GroupId::generate().expect("pen id");
+    let fqdn_ok = "good--home.pens.example";
+    let fqdn_bad = "dead--home.pens.example";
+    let (server_cfg, client_cfg) = generate_leaf_tls_configs(fqdn_ok);
+    let tls_acceptor = TlsAcceptor::from(server_cfg);
+
+    // Healthy mock hostd that accepts 2 sequential connections: closes connection 1 after
+    // serving one request (forcing stale cached connection eviction), then serves connection 2.
+    let host_sk = Ed25519SecretKey::generate().expect("host sk");
+    let mut host_ep_cfg = PenEndpointConfig::new(*pen_id.as_bytes(), *host_sk.as_bytes(), vec![]);
+    host_ep_cfg.allow_relay_disabled = true;
+    host_ep_cfg.alpns = vec![ALPN_WEB.to_vec()];
+    host_ep_cfg.ca_mode = CaRootMode::System {
+        extra_roots: Vec::new(),
+        load_ssl_cert_file: false,
+    };
+    host_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().expect("loopback")];
+    let host_ep = ManagedPenEndpoint::bind(host_ep_cfg).await.expect("bind host ep");
+    let host_addr = host_ep.local_addr();
+
+    let host_ep_clone = Arc::clone(&host_ep);
+    let host_task = tokio::spawn(async move {
+        for expected_msg in [b"req-1".as_slice(), b"req-2".as_slice()] {
+            let conn = host_ep_clone
+                .accept()
+                .await
+                .expect("incoming")
+                .expect("accept conn");
+            let (send, mut recv) = conn.accept_bi().await.expect("accept bi");
+            let preamble = WebStreamPreamble::read_from(&mut recv)
+                .await
+                .expect("read preamble");
+            assert_eq!(preamble.target_fqdn, fqdn_ok);
+            let io = tokio::io::join(recv, send);
+            let mut tls = tls_acceptor.accept(io).await.expect("tls accept");
+            let mut buf = [0u8; 16];
+            let n = tls.read(&mut buf).await.expect("read");
+            assert_eq!(&buf[..n], expected_msg);
+            tls.write_all(b"ok").await.expect("write");
+            tls.flush().await.expect("flush");
+            let _ = tls.shutdown().await;
+            let mut eof = [0u8; 1];
+            let _ = tls.read(&mut eof).await;
+            // Explicitly close this QUIC connection so the mobile dialer must evict and reconnect.
+            conn.close(0, b"rotate");
+        }
+    });
+
+    // Unreachable peer route (unused UDP port on loopback, no peer listening -> connect hangs until timeout).
+    let blackhole_udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind blackhole udp");
+    let blackhole_addr = blackhole_udp.local_addr().expect("blackhole addr");
+    let dead_sk = Ed25519SecretKey::generate().expect("dead sk");
+
+    let routes = vec![
+        ShareRouteConfig {
+            share_slug: "good".to_owned(),
+            host_peer_id_hex: hex::encode(host_addr.peer_id),
+            relay_urls: vec![],
+            direct_addrs: host_addr.direct_addrs.clone(),
+        },
+        ShareRouteConfig {
+            share_slug: "dead".to_owned(),
+            host_peer_id_hex: hex::encode(dead_sk.public_key().as_bytes()),
+            relay_urls: vec![],
+            direct_addrs: vec![blackhole_addr],
+        },
+    ];
+
+    let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime");
+    let cfg = make_scope_config(pen_id, "home", None, routes);
+    let (_scope_id, port) = runtime.start_scope_async(cfg).await.expect("start scope");
+
+    // 1. Start a slow/hanging dial to the unreachable peer in the background.
+    let (_, bad_client_cfg) = generate_leaf_tls_configs(fqdn_bad);
+    let dead_hello = capture_pq_client_hello(fqdn_bad, bad_client_cfg);
+    let slow_dial_task = tokio::spawn(async move {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+        let r = send_connect(
+            &mut s,
+            &format!("CONNECT {fqdn_bad}:443 HTTP/1.1\r\nHost: {fqdn_bad}:443\r\n\r\n"),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 200"));
+        let _ = s.write_all(&dead_hello).await;
+        let _ = s.flush().await;
+        let mut drain = [0u8; 8];
+        let _ = s.read(&mut drain).await;
+    });
+
+    // Give the slow peer dial a moment to enter `ep.connect(...)`.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // 2. Dialing the healthy peer MUST succeed immediately (well under the 10s timeout),
+    // proving `IrohScopeDialer` drops `self.conns` before `ep.connect(...)`.
+    let connector = TlsConnector::from(client_cfg);
+    for msg in [b"req-1".as_slice(), b"req-2".as_slice()] {
+        let res = tokio::time::timeout(Duration::from_secs(4), async {
+            let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+            let r = send_connect(
+                &mut tcp,
+                &format!("CONNECT {fqdn_ok}:443 HTTP/1.1\r\nHost: {fqdn_ok}:443\r\n\r\n"),
+            )
+            .await;
+            assert!(r.starts_with("HTTP/1.1 200"));
+            let mut tls = connector
+                .connect(ServerName::try_from(fqdn_ok.to_owned()).unwrap(), tcp)
+                .await
+                .expect("tls connect");
+            tls.write_all(msg).await.expect("write");
+            tls.flush().await.expect("flush");
+            let mut reply = Vec::new();
+            tls.read_to_end(&mut reply).await.expect("read");
+            assert_eq!(reply, b"ok");
+            let _ = tls.shutdown().await;
+        })
+        .await;
+        assert!(
+            res.is_ok(),
+            "healthy peer dial must not be blocked by hanging peer or stale conn"
+        );
+        // Brief pause after req-1 so the host's conn.close() propagates before req-2.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    host_task.await.expect("host task");
+    slow_dial_task.abort();
+    drop(blackhole_udp);
+    runtime.shutdown_async().await.expect("shutdown");
+    host_ep.shutdown().await;
 }

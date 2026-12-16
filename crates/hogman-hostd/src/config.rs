@@ -223,11 +223,16 @@ pub fn validate_upstream_target(target: &UpstreamTarget, policy: &UpstreamPolicy
                 parse_spki_sha256_pin(pin)?;
             }
         }
-        UpstreamTarget::UnixSocket { path, .. } => {
+        UpstreamTarget::UnixSocket {
+            path,
+            peer_cred_policy,
+            ..
+        } => {
             let raw = path.to_str().ok_or_else(|| {
                 HostdError::Config("UnixSocket path must be valid UTF-8".to_owned())
             })?;
             validate_unix_socket_path(raw)?;
+            peer_cred_policy.validate()?;
         }
         UpstreamTarget::StaticFolder { root_dir, .. } => {
             if root_dir.as_os_str().is_empty() {
@@ -526,5 +531,43 @@ mod tests {
             set_cookie_guard: SetCookieGuardMode::Strip,
         };
         assert!(imds_target.validate("pens.example", &policy).is_err());
+    }
+
+    #[test]
+    fn unix_socket_peer_cred_policy_defaults_to_sealed_uid_and_rejects_none_none() {
+        let policy = UpstreamPolicy::default();
+
+        // B-H2: Omitting `peer_cred_policy` in JSON deserializes to UID 65532 (sealed_default).
+        let omitted_json = r#"{
+            "kind": "unix_socket",
+            "path": "/run/hogman-in/app.sock"
+        }"#;
+        let target_default: UpstreamTarget = serde_json::from_str(omitted_json).unwrap();
+        match &target_default {
+            UpstreamTarget::UnixSocket {
+                peer_cred_policy, ..
+            } => {
+                assert_eq!(*peer_cred_policy, UnixPeerCredPolicy::sealed_default());
+                assert_eq!(peer_cred_policy.expected_uid, Some(crate::sidecar::SIDECAR_UID));
+                assert_eq!(peer_cred_policy.allowed_gid, None);
+            }
+            other => panic!("expected UnixSocket, got {other:?}"),
+        }
+        assert!(validate_upstream_target(&target_default, &policy).is_ok());
+
+        // B-H2: Explicit (None, None) MUST fail closed with Forbidden!
+        let open_json = r#"{
+            "kind": "unix_socket",
+            "path": "/run/hogman-in/app.sock",
+            "peer_cred_policy": {
+                "expected_uid": null,
+                "allowed_gid": null
+            }
+        }"#;
+        let target_open: UpstreamTarget = serde_json::from_str(open_json).unwrap();
+        assert!(matches!(
+            validate_upstream_target(&target_open, &policy),
+            Err(HostdError::Forbidden(_))
+        ));
     }
 }

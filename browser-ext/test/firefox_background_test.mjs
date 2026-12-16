@@ -257,3 +257,27 @@ test("Firefox background gates verified admin_host behind per-profile enablement
   const pausedAdmin = await ctrl.handleProxyRequest({ url: `https://${adminHost}/` });
   assert.deepEqual(pausedAdmin, FAIL_CLOSED_FIREFOX);
 });
+
+test("Firefox background enforces v2Only fail-closed multi-label routing and supports digit-leading V2 pen 42farm", async (t) => {
+  const { createFirefoxBackgroundController } = await loadFirefoxBackgroundModule(t);
+  const fake = makeFakeBrowser({
+    initialStorage: {
+      [STORAGE_KEYS.enabledZones]: { "42farm.pens.hogman.network": true },
+    },
+    sendNativeMessage: async () => ({
+      ok: true,
+      version: "2",
+      pens: [{ pen: "42farm", apex: "pens.hogman.network", port: 54321, up: true }],
+    }),
+  });
+  const ctrl = createFirefoxBackgroundController(fake.browserApi, { nativeTimeoutMs: 200 });
+
+  const okProxy = await ctrl.handleProxyRequest({ url: "https://app--42farm.pens.hogman.network/" });
+  assert.deepEqual(okProxy, { type: "http", host: "127.0.0.1", port: 54321 });
+
+  // V1 multi-label subdomain and multi-label V2 prefix MUST fail closed in V2 snapshots.
+  const v1MultiLabel = await ctrl.handleProxyRequest({ url: "https://home.42farm.pens.hogman.network/" });
+  assert.deepEqual(v1MultiLabel, FAIL_CLOSED_FIREFOX);
+  const badMultiLabel = await ctrl.handleProxyRequest({ url: "https://a.b--42farm.pens.hogman.network/" });
+  assert.deepEqual(badMultiLabel, FAIL_CLOSED_FIREFOX);
+});

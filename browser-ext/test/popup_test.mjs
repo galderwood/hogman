@@ -662,3 +662,94 @@ test("popup renders pre-PSL >1-pen warning banner when >= 2 pens are enabled in 
   await ctrl.load();
   assert.equal(byId["multi-pen-warning"].hidden, true, "PSL-listed apex clears multi-pen warning");
 });
+
+test("quarantined pens do not enable dashboard or clickable links, and V2 pens omit V1 home.* links", async () => {
+  const { doc, byId } = makeFakePopupDOM();
+  let entries = [
+    {
+      zone: "quar.pens.hogman.network",
+      pen: "quar",
+      v2: true,
+      port: 0,
+      allowedByProfile: true,
+      squatted: false,
+      deleted: false,
+      quarantined: true,
+      routeStatus: "quarantined",
+    },
+  ];
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return {
+          state: {
+            browser: "chrome",
+            paused: false,
+            nativeError: "",
+            proxyError: "",
+            conflict: "",
+            conflictDetail: "",
+            incognitoAllowed: true,
+            missingHostPermission: false,
+            allowDashboard: false,
+            dashboardAllowed: false,
+            adminHost: "admin-k7m3x5p2q4w6.pens.hogman.network",
+            adminPort: 18500,
+            entries,
+          },
+        };
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+
+  const ctrl = createPopupController(doc, api);
+  await ctrl.load();
+
+  // Quarantined pen must NOT count as an enabled pen for dashboard gating or opt-in row hiding.
+  assert.equal(byId["open-dashboard"].href, undefined);
+  assert.equal(byId["open-dashboard"].attrs["aria-disabled"], "true");
+  assert.equal(byId["dashboard-opt-in-row"].hidden, false);
+
+  // Quarantined pen renders pill, recovery hint, disabled unchecked checkbox, and zero links.
+  assert.equal(collectMatching(byId["pen-list"], (e) => e.tag === "a").length, 0);
+  const pills = collectMatching(byId["pen-list"], (e) => e.className.includes("pill"));
+  assert.equal(pills.length, 1);
+  assert.equal(pills[0].className, "pill quarantined");
+  assert.equal(pills[0].textContent, "quarantined");
+  const spans = collectMatching(byId["pen-list"], (e) => e.tag === "span");
+  assert.ok(spans.some((s) => s.textContent === "quarantined (run hogman recover)"));
+  const boxes = collectMatching(byId["pen-list"], (e) => e.tag === "input" && e.type === "checkbox");
+  assert.equal(boxes.length, 1);
+  assert.equal(boxes[0].disabled, true);
+  assert.equal(boxes[0].checked, false);
+
+  // Active V2 pen (including digit-leading `42farm`) must NOT generate a V1 `https://home.<zone>` link.
+  entries = [
+    {
+      zone: "42farm.pens.hogman.network",
+      pen: "42farm",
+      v2: true,
+      port: 54321,
+      allowedByProfile: true,
+      squatted: false,
+      deleted: false,
+      quarantined: false,
+      routeStatus: "active",
+    },
+    {
+      zone: "myfarm.pens.hogman.network",
+      pen: "myfarm",
+      v2: true,
+      port: 54322,
+      allowedByProfile: true,
+      squatted: false,
+      deleted: false,
+      quarantined: false,
+      routeStatus: "active",
+    },
+  ];
+  await ctrl.load();
+  const v2Links = collectMatching(byId["pen-list"], (e) => e.tag === "a");
+  assert.equal(v2Links.length, 0, "V2 pens must never generate legacy https://home.<zone> links");
+});

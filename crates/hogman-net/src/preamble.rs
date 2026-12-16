@@ -10,6 +10,8 @@
 //!   replies with a 1-byte [`GameBindStatus`] (`0x00` authorized, `0x01` unknown share,
 //!   `0x02` forbidden).
 
+use std::time::Duration;
+
 use iroh::endpoint::Connection;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -29,6 +31,12 @@ pub const MAX_PREAMBLE_GOSSIP_COUNT: usize = 64;
 
 /// Maximum single gossip entry byte length in a stream preamble (256 KiB).
 pub const MAX_PREAMBLE_GOSSIP_ENTRY_BYTES: usize = 256 * 1024;
+
+/// Maximum cumulative wire bytes accepted in one `ALPN_WEB` stream preamble (512 KiB).
+pub const MAX_PREAMBLE_TOTAL_BYTES: usize = 512 * 1024;
+
+/// Default read timeout for stream preambles (5 seconds).
+pub const DEFAULT_PREAMBLE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Decoded `ALPN_WEB` stream target preamble sent before the TLS `ClientHello`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +67,24 @@ impl WebStreamPreamble {
                 "preamble gossip count exceeds limit".to_owned(),
             ));
         }
+        let mut total_bytes: usize = 4 + 2 + fqdn_bytes.len() + 2;
+        for entry in &self.gossip_entries_cbor {
+            if entry.is_empty() || entry.len() > MAX_PREAMBLE_GOSSIP_ENTRY_BYTES {
+                return Err(NetError::Framing(format!(
+                    "preamble gossip entry length {} out of bounds",
+                    entry.len()
+                )));
+            }
+            total_bytes = total_bytes
+                .checked_add(4)
+                .and_then(|n| n.checked_add(entry.len()))
+                .ok_or_else(|| NetError::Framing("preamble total length overflow".to_owned()))?;
+            if total_bytes > MAX_PREAMBLE_TOTAL_BYTES {
+                return Err(NetError::Framing(format!(
+                    "preamble total bytes {total_bytes} exceeds budget {MAX_PREAMBLE_TOTAL_BYTES}"
+                )));
+            }
+        }
         writer.write_all(WEB_STREAM_PREAMBLE_MAGIC).await?;
         writer
             .write_all(&(fqdn_bytes.len() as u16).to_be_bytes())
@@ -68,12 +94,6 @@ impl WebStreamPreamble {
             .write_all(&(self.gossip_entries_cbor.len() as u16).to_be_bytes())
             .await?;
         for entry in &self.gossip_entries_cbor {
-            if entry.is_empty() || entry.len() > MAX_PREAMBLE_GOSSIP_ENTRY_BYTES {
-                return Err(NetError::Framing(format!(
-                    "preamble gossip entry length {} out of bounds",
-                    entry.len()
-                )));
-            }
             let len = u32::try_from(entry.len())
                 .map_err(|_| NetError::Framing("gossip entry too large".to_owned()))?;
             writer.write_all(&len.to_be_bytes()).await?;
@@ -83,8 +103,30 @@ impl WebStreamPreamble {
         Ok(())
     }
 
-    /// Reads and validates a binary `ALPN_WEB` stream target preamble.
+    /// Reads and validates a binary `ALPN_WEB` stream target preamble using
+    /// [`DEFAULT_PREAMBLE_READ_TIMEOUT`] (5 seconds).
     pub async fn read_from<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
+        Self::read_from_with_timeout(reader, DEFAULT_PREAMBLE_READ_TIMEOUT).await
+    }
+
+    /// Reads and validates a binary `ALPN_WEB` stream target preamble with an explicit
+    /// read timeout, cumulative byte budget (`MAX_PREAMBLE_TOTAL_BYTES`), and incremental
+    /// bounded allocation to prevent OOM attacks from oversized length prefixes.
+    pub async fn read_from_with_timeout<R: AsyncRead + Unpin>(
+        reader: &mut R,
+        timeout: Duration,
+    ) -> Result<Self> {
+        tokio::time::timeout(timeout, Self::read_from_inner(reader))
+            .await
+            .map_err(|_| {
+                NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "ALPN_WEB stream preamble read timed out",
+                ))
+            })?
+    }
+
+    async fn read_from_inner<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
         let mut magic = [0u8; 4];
         reader.read_exact(&mut magic).await?;
         if &magic != WEB_STREAM_PREAMBLE_MAGIC {
@@ -115,7 +157,8 @@ impl WebStreamPreamble {
             )));
         }
 
-        let mut gossip_entries_cbor = Vec::with_capacity(count);
+        let mut total_bytes: usize = 4 + 2 + fqdn_len + 2;
+        let mut gossip_entries_cbor = Vec::with_capacity(count.min(16));
         for _ in 0..count {
             let mut elen_buf = [0u8; 4];
             reader.read_exact(&mut elen_buf).await?;
@@ -125,8 +168,29 @@ impl WebStreamPreamble {
                     "preamble gossip entry length {elen} out of bounds"
                 )));
             }
-            let mut ebuf = vec![0u8; elen];
-            reader.read_exact(&mut ebuf).await?;
+            total_bytes = total_bytes
+                .checked_add(4)
+                .and_then(|n| n.checked_add(elen))
+                .ok_or_else(|| NetError::Framing("preamble total length overflow".to_owned()))?;
+            if total_bytes > MAX_PREAMBLE_TOTAL_BYTES {
+                return Err(NetError::Framing(format!(
+                    "preamble total bytes {total_bytes} exceeds budget {MAX_PREAMBLE_TOTAL_BYTES}"
+                )));
+            }
+            // Read incrementally via AsyncReadExt::take with small initial capacity so an
+            // untrusted peer declaring a huge length followed by EOF cannot force an upfront
+            // 256 KiB heap allocation.
+            let mut ebuf = Vec::with_capacity(elen.min(4096));
+            let n = (&mut *reader)
+                .take(elen as u64)
+                .read_to_end(&mut ebuf)
+                .await?;
+            if n != elen {
+                return Err(NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("truncated preamble gossip entry: expected {elen} bytes, got {n}"),
+                )));
+            }
             gossip_entries_cbor.push(ebuf);
         }
 
@@ -193,8 +257,27 @@ impl GameBindPreamble {
         Ok(())
     }
 
-    /// Reads and validates `b"HGMG" || u16_be(len) || fqdn_utf8`.
+    /// Reads and validates `b"HGMG" || u16_be(len) || fqdn_utf8` with [`DEFAULT_PREAMBLE_READ_TIMEOUT`].
     pub async fn read_from<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
+        Self::read_from_with_timeout(reader, DEFAULT_PREAMBLE_READ_TIMEOUT).await
+    }
+
+    /// Reads and validates `b"HGMG" || u16_be(len) || fqdn_utf8` with an explicit timeout.
+    pub async fn read_from_with_timeout<R: AsyncRead + Unpin>(
+        reader: &mut R,
+        timeout: Duration,
+    ) -> Result<Self> {
+        tokio::time::timeout(timeout, Self::read_from_inner(reader))
+            .await
+            .map_err(|_| {
+                NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "ALPN_GAME bind preamble read timed out",
+                ))
+            })?
+    }
+
+    async fn read_from_inner<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
         let mut magic = [0u8; 4];
         reader.read_exact(&mut magic).await?;
         if &magic != GAME_BIND_MAGIC {
@@ -291,5 +374,50 @@ mod tests {
 
         let bad = b"XXXX\x00\x04test";
         assert!(GameBindPreamble::read_from(&mut bad.as_slice()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn redteam_a_m7_web_preamble_cumulative_budget_truncated_and_timeout() {
+        // 1. Cumulative byte budget (> 512 KiB across 3 x 200 KiB entries) rejected immediately!
+        let mut wire = Vec::new();
+        wire.extend_from_slice(WEB_STREAM_PREAMBLE_MAGIC);
+        wire.extend_from_slice(&(11u16).to_be_bytes());
+        wire.extend_from_slice(b"a.example.x");
+        wire.extend_from_slice(&(3u16).to_be_bytes());
+        for _ in 0..3 {
+            let chunk_len: u32 = 200 * 1024;
+            wire.extend_from_slice(&chunk_len.to_be_bytes());
+            wire.extend(std::iter::repeat_n(0x42u8, chunk_len as usize));
+        }
+        let mut slice = wire.as_slice();
+        assert!(matches!(
+            WebStreamPreamble::read_from(&mut slice).await,
+            Err(NetError::Framing(_))
+        ));
+
+        // 2. Declared 256 KiB entry followed by immediate EOF (no OOM upfront alloc) -> UnexpectedEof!
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(WEB_STREAM_PREAMBLE_MAGIC);
+        truncated.extend_from_slice(&(11u16).to_be_bytes());
+        truncated.extend_from_slice(b"a.example.x");
+        truncated.extend_from_slice(&(1u16).to_be_bytes());
+        truncated.extend_from_slice(&(MAX_PREAMBLE_GOSSIP_ENTRY_BYTES as u32).to_be_bytes());
+        truncated.extend_from_slice(b"short");
+        let mut tslice = truncated.as_slice();
+        let err = WebStreamPreamble::read_from(&mut tslice).await.unwrap_err();
+        assert!(matches!(
+            err,
+            NetError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+
+        // 3. Slow/stalled peer times out promptly under read_from_with_timeout!
+        let (_writer, mut reader) = tokio::io::duplex(64);
+        let err = WebStreamPreamble::read_from_with_timeout(&mut reader, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            NetError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut
+        ));
     }
 }

@@ -9,11 +9,16 @@ use std::time::Duration;
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use hogman_dag::{
-    AddDeviceOp, AuthorityState, CertGrantScope, DirectorySnapshot, DnsScopeCommit,
+    AddDeviceOp, AuthorityState, CanonicalCbor, CertGrantScope, DirectorySnapshot, DnsScopeCommit,
     Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId,
     GrantSubPenAdminOp, GroupId, HybridKemKeyPair, IssueCertGrantOp, LogOp, RevokeDeviceOp,
-    RevokeGrantOp, RotateOwnerOp, SigAlg, SignedLogEntry, SubPenId, UnsignedLogEntry, WrapAlg,
-    compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+    RevokeGrantOp, RevokeSubPenAdminOp, RotateOwnerOp, SigAlg, SignedLogEntry, SubPenId,
+    UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+};
+use hogman_registry::api::{
+    AppendEntryRequest, CreatePenRequest, HEADER_NONCE, HEADER_PUBKEY, HEADER_SIGNATURE,
+    HEADER_TIMESTAMP, PublicApiState, SubmitEquivocationRequest, build_public_router,
+    sign_request_auth,
 };
 use hogman_registry::billing::{
     BillingProofVerifier, SetPlanTierRequest, SetPlanTierResponse,
@@ -1294,13 +1299,60 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     }
     .sign(&fx.recovery.sk_recovery)
     .unwrap();
-    store
-        .append_entry(fx.group_id, e_unfreeze, None, &[], 1_700_000_100)
+    let unfreeze_out = store
+        .append_entry(fx.group_id, e_unfreeze.clone(), None, &[], 1_700_000_100)
         .unwrap();
 
-    // Now valid grant_h2 signed by NEW owner passes immediately!
+    // Old grant_h2 was issued by the retired compromised owner, so it MUST remain DENIED even if
+    // the host spoofs signer_pubkey = new_owner!
+    let h2_old_grant_spoofed = VerifyAcmeGrantRequest {
+        signer_pubkey: new_owner.public_key().to_hex(),
+        ..h2_grant_req.clone()
+    };
+    let (_, raw_old_denied) = post_json_http1(
+        &verify_url,
+        Bytes::from(serde_json::to_vec(&h2_old_grant_spoofed).unwrap()),
+        None,
+        Some(&ns1_tls),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !serde_json::from_slice::<VerifyAcmeGrantResponse>(&raw_old_denied)
+            .unwrap()
+            .allowed,
+        "RootPen CertGrant issued by retired old pk_owner must be rejected after RotateOwner"
+    );
+
+    // Fresh grant issued by NEW owner passes immediately after unfreezing!
+    let grant_h2_new = GrantId([0xE5; 16]);
+    let e_issue_h2_new = UnsignedLogEntry {
+        protocol_version: hogman_dag::PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: unfreeze_out.seq + 1,
+        prev_hash: unfreeze_out.entry_hash,
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: new_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: grant_h2_new,
+            host_pubkey: host2.pk(),
+            scope: CertGrantScope::RootPen,
+        }),
+    }
+    .sign(&new_owner)
+    .unwrap();
+    store
+        .append_entry(fx.group_id, e_issue_h2_new, None, &[], 1_700_000_105)
+        .unwrap();
+
     let h2_grant_new_owner = VerifyAcmeGrantRequest {
         signer_pubkey: new_owner.public_key().to_hex(),
+        grant_id: grant_h2_new.to_hex(),
         ..h2_grant_req
     };
     let (_, raw_unfrozen) = post_json_http1(
@@ -1634,4 +1686,503 @@ async fn end_to_end_push_into_real_hogman_relay_binary() {
     assert_eq!(status_json["ready"], true);
     assert_eq!(status_json["applied_seq"], 3);
     assert_eq!(status_json["active_peers"], 1);
+}
+
+#[tokio::test]
+async fn verify_acme_grant_rejects_revoked_subpen_admin_even_with_spoofed_owner_signer() {
+    let cfg = StoreConfig::new(vec!["https://relay-a.example".to_owned()]).unwrap();
+    let store = Arc::new(RegistryStore::open_in_memory(cfg).unwrap());
+    let now = 1_700_000_000_i64;
+
+    let mut fx = PenHelper::new(GroupId([0xA1; 32]));
+    store.create_pen(fx.genesis.clone(), &[], now).unwrap();
+
+    let admin1 = TestDevice::generate(false);
+    let e_add_admin = fx.add_device_op(&admin1);
+    store
+        .append_entry(fx.group_id, e_add_admin.clone(), None, &[], now + 10)
+        .unwrap();
+    fx.state.apply_entry(e_add_admin, None).unwrap();
+
+    let subpen_id = SubPenId([0x61; 16]);
+    let dns_commit = DnsScopeCommit([0x71; 32]);
+    let e_grant_admin = fx.sign_op(
+        &fx.sk_owner,
+        None,
+        LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
+            subpen_id,
+            device_pubkey: admin1.pk(),
+            dns_scope_commit: dns_commit,
+        }),
+    );
+    store
+        .append_entry(fx.group_id, e_grant_admin.clone(), None, &[], now + 20)
+        .unwrap();
+    fx.state.apply_entry(e_grant_admin, None).unwrap();
+
+    // SubPenAdmin issues a Sub-Pen CertGrant for host1.
+    let grant_sub = GrantId([0xB9; 16]);
+    let e_issue_sub = fx.sign_op(
+        &admin1.sk,
+        None,
+        LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: grant_sub,
+            host_pubkey: fx.host1.pk(),
+            scope: CertGrantScope::SubPen {
+                subpen_id,
+                dns_scope_commit: dns_commit,
+            },
+        }),
+    );
+    store
+        .append_entry(fx.group_id, e_issue_sub.clone(), None, &[], now + 30)
+        .unwrap();
+    fx.state.apply_entry(e_issue_sub, None).unwrap();
+
+    let req_as_admin = VerifyAcmeGrantRequest {
+        group_id: fx.group_id.to_hex(),
+        host_pubkey: fx.host1.pk().to_hex(),
+        signer_pubkey: admin1.pk().to_hex(),
+        grant_id: grant_sub.to_hex(),
+        scope: "subpen".to_owned(),
+        expected_dns_scope_commit: Some(dns_commit.to_hex()),
+    };
+    let req_spoofed_owner = VerifyAcmeGrantRequest {
+        signer_pubkey: fx.sk_owner.public_key().to_hex(),
+        ..req_as_admin.clone()
+    };
+
+    // While admin1 is active: matching signer_pubkey passes, mismatched signer_pubkey fails.
+    assert!(store.verify_acme_grant_live(&req_as_admin).unwrap().allowed);
+    assert!(
+        !store
+            .verify_acme_grant_live(&req_spoofed_owner)
+            .unwrap()
+            .allowed,
+        "signer_pubkey != grant.issuer_pubkey must be rejected"
+    );
+
+    // Owner revokes admin1's SubPenAdmin delegation!
+    let e_revoke_admin = fx.sign_op(
+        &fx.sk_owner,
+        None,
+        LogOp::RevokeSubPenAdmin(RevokeSubPenAdminOp {
+            subpen_id,
+            device_pubkey: admin1.pk(),
+        }),
+    );
+    store
+        .append_entry(fx.group_id, e_revoke_admin.clone(), None, &[], now + 40)
+        .unwrap();
+    fx.state.apply_entry(e_revoke_admin, None).unwrap();
+
+    // Now the grant MUST be rejected both with admin1 AND when spoofing pk_owner as signer_pubkey!
+    let denied_admin = store.verify_acme_grant_live(&req_as_admin).unwrap();
+    assert!(!denied_admin.allowed);
+    let denied_spoof = store.verify_acme_grant_live(&req_spoofed_owner).unwrap();
+    assert!(
+        !denied_spoof.allowed,
+        "CertGrant issued by revoked SubPenAdmin must be rejected even if host passes pk_owner as signer_pubkey"
+    );
+}
+
+#[tokio::test]
+async fn billing_cancel_replay_with_fresh_event_id_rejected_without_side_effects() {
+    let pki = TestMtlsPki::generate();
+    let cfg = StoreConfig::new(vec!["https://relay-a.example".to_owned()]).unwrap();
+    let store = Arc::new(RegistryStore::open_in_memory(cfg).unwrap());
+    let relay_sync = Arc::new(RelaySyncService::new(store.clone(), vec![], None));
+    let pin_registry = Arc::new(RolePinRegistry::new(vec![pki.ns1_pin], vec![pki.billing_pin]).unwrap());
+    let server_tls = build_internal_mtls_server_config(
+        vec![pki.server_cert.clone()],
+        pki.server_key.clone_key(),
+        vec![pki.ca_der.clone()],
+        pin_registry.clone(),
+    )
+    .unwrap();
+    let billing_verifier =
+        Arc::new(BillingProofVerifier::from_pubkey_hex(GOLDEN_PUBKEY_HEX).unwrap());
+    let now = 1_700_000_100_i64;
+    let internal_state = InternalApiState::with_clock(
+        store.clone(),
+        billing_verifier,
+        relay_sync,
+        pin_registry,
+        Arc::new(move || now),
+    );
+    let srv = InternalMtlsServer::spawn(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        server_tls,
+        internal_state,
+    )
+    .await
+    .unwrap();
+    let billing_url = format!(
+        "https://127.0.0.1:{}/internal/v2/set-plan-tier",
+        srv.local_addr().port()
+    );
+    let billing_tls = pki.client_tls(&pki.billing_cert, &pki.billing_key, pki.server_pin);
+
+    let seed = decode_lower_hex_fixed::<32>(GOLDEN_SEED_HEX, "seed").unwrap();
+    let billing_sk = SigningKey::from_bytes(&seed);
+    let fx = PenHelper::new(GroupId([0xB3; 32]));
+    let gid_hex = fx.group_id.to_hex();
+    store.create_pen(fx.genesis.clone(), &[], now - 100).unwrap();
+
+    // Cancel on a pen with NO active subscription MUST return 409 without side effects!
+    let relay_seq_0 = store.current_relay_acl_seq().unwrap();
+    let bad_initial_cancel = sign_cancel_set_plan_tier_request(
+        &billing_sk,
+        &gid_hex,
+        "evt_cancel_no_sub",
+        "sub_never_existed_000",
+        1,
+        1_700_000_000,
+        1_700_000_900,
+    )
+    .unwrap();
+    let (st_init, _) = post_json_http1(
+        &billing_url,
+        Bytes::from(serde_json::to_vec(&bad_initial_cancel).unwrap()),
+        None,
+        Some(&billing_tls),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_init, StatusCode::CONFLICT);
+    assert_eq!(store.count_billing_applied_events(fx.group_id).unwrap(), 0);
+    assert_eq!(store.current_relay_acl_seq().unwrap(), relay_seq_0);
+
+    // 1. Upgrade pen to Paid under sub_cancel_once_001.
+    let pay_req = sign_payment_set_plan_tier_request(
+        &billing_sk,
+        &gid_hex,
+        PlanTier::Paid,
+        "evt_pay_001",
+        "sub_cancel_once_001",
+        1,
+        1_700_000_000,
+        1_700_000_900,
+    )
+    .unwrap();
+    let (st_pay, _) = post_json_http1(
+        &billing_url,
+        Bytes::from(serde_json::to_vec(&pay_req).unwrap()),
+        None,
+        Some(&billing_tls),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_pay, StatusCode::OK);
+
+    // 2. Valid first Cancel for active sub_cancel_once_001 succeeds.
+    let cancel_1 = sign_cancel_set_plan_tier_request(
+        &billing_sk,
+        &gid_hex,
+        "evt_cancel_001",
+        "sub_cancel_once_001",
+        2,
+        1_700_000_000,
+        1_700_000_900,
+    )
+    .unwrap();
+    let (st_c1, _) = post_json_http1(
+        &billing_url,
+        Bytes::from(serde_json::to_vec(&cancel_1).unwrap()),
+        None,
+        Some(&billing_tls),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_c1, StatusCode::OK);
+
+    let applied_before = store.count_billing_applied_events(fx.group_id).unwrap();
+    let relay_seq_before = store.current_relay_acl_seq().unwrap();
+    assert_eq!(applied_before, 2);
+
+    // Exact same cancel event_id remains idempotent (200 already_applied, no relay_acl_seq bump).
+    let (st_dup, raw_dup) = post_json_http1(
+        &billing_url,
+        Bytes::from(serde_json::to_vec(&cancel_1).unwrap()),
+        None,
+        Some(&billing_tls),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_dup, StatusCode::OK);
+    let dup_resp: SetPlanTierResponse = serde_json::from_slice(&raw_dup).unwrap();
+    assert!(dup_resp.already_applied);
+    assert_eq!(store.current_relay_acl_seq().unwrap(), relay_seq_before);
+
+    // 3. Second Cancel for ALREADY-CANCELED sub_cancel_once_001 with FRESH event_id & higher seq
+    //    MUST be rejected 409 WITHOUT inserting into billing_applied_events or bumping relay_acl_seq!
+    let cancel_replay_fresh_evt = sign_cancel_set_plan_tier_request(
+        &billing_sk,
+        &gid_hex,
+        "evt_cancel_replay_fresh_002",
+        "sub_cancel_once_001",
+        3,
+        1_700_000_000,
+        1_700_000_900,
+    )
+    .unwrap();
+    let (st_c2, _) = post_json_http1(
+        &billing_url,
+        Bytes::from(serde_json::to_vec(&cancel_replay_fresh_evt).unwrap()),
+        None,
+        Some(&billing_tls),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_c2, StatusCode::CONFLICT);
+    assert_eq!(
+        store.count_billing_applied_events(fx.group_id).unwrap(),
+        applied_before,
+        "rejected cancel replay must not insert into billing_applied_events"
+    );
+    assert_eq!(
+        store.current_relay_acl_seq().unwrap(),
+        relay_seq_before,
+        "rejected cancel replay must not bump relay_acl_seq"
+    );
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn public_api_equivocation_freezes_pen_and_revokes_relay_and_ns1() {
+    let relay = RelayAclReceiver::spawn("equiv-relay-secret").await;
+    let ns1_rx = Ns1RevokeReceiver::spawn().await;
+
+    let relay_url = "https://relay-eq.example".to_owned();
+    let cfg = StoreConfig::new(vec![relay_url.clone()]).unwrap();
+    let store = Arc::new(RegistryStore::open_in_memory(cfg).unwrap());
+    let relay_sync = Arc::new(RelaySyncService::new(
+        store.clone(),
+        vec![RelayTargetConfig {
+            relay_url,
+            admin_base_url: format!("http://{}", relay.addr),
+            bearer_token: Some("equiv-relay-secret".to_owned()),
+            tls_config: None,
+        }],
+        Some(Ns1TargetConfig {
+            base_url: format!("http://{}", ns1_rx.addr),
+            tls_config: None,
+            timeout: Duration::from_secs(2),
+        }),
+    ));
+
+    let now = 1_700_000_000_i64;
+    let public_state = PublicApiState::with_clock(
+        store.clone(),
+        relay_sync.clone(),
+        Arc::new(move || now),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pub_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_public_router(public_state)).await;
+    });
+
+    let nonce_counter = Arc::new(AtomicI64::new(1));
+    let send_signed = |sk: &Ed25519SecretKey, method: Method, path: String, body: Vec<u8>| {
+        let n = nonce_counter.fetch_add(1, Ordering::Relaxed);
+        let auth = sign_request_auth(
+            sk,
+            method.as_str(),
+            &path,
+            &body,
+            now,
+            format!("{n:032x}"),
+        );
+        async move {
+            let req = Request::builder()
+                .method(method)
+                .uri(&path)
+                .header(header::HOST, pub_addr.to_string())
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(HEADER_PUBKEY, auth.pubkey_hex)
+                .header(HEADER_TIMESTAMP, auth.timestamp.to_string())
+                .header(HEADER_NONCE, auth.nonce_hex)
+                .header(HEADER_SIGNATURE, auth.signature_hex)
+                .body(Full::new(Bytes::from(body)))
+                .unwrap();
+            let tcp = tokio::net::TcpStream::connect(pub_addr).await.unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let resp = sender.send_request(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, bytes)
+        }
+    };
+
+    // --- Path 1: Conflicting active-pk_owner entry sent to POST /v2/pens/{gid}/entries ---
+    let mut fx1 = PenHelper::new(GroupId([0xE1; 32]));
+    let (st, _) = send_signed(
+        &fx1.sk_owner,
+        Method::POST,
+        "/v2/pens".to_owned(),
+        serde_json::to_vec(&CreatePenRequest {
+            entry_cbor_hex: hex::encode(fx1.genesis.to_canonical_cbor().unwrap()),
+            wraps: vec![],
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let dev2 = TestDevice::generate(false);
+    let dev3 = TestDevice::generate(false);
+    let e2_real = fx1.add_device_op(&dev2);
+    let e2_equiv = fx1.add_device_op(&dev3); // SAME seq=2, owner_epoch=1, DIFFERENT entry_hash!
+
+    let entries_path_1 = format!("/v2/pens/{}/entries", fx1.group_id.to_hex());
+    let (st, _) = send_signed(
+        &fx1.sk_owner,
+        Method::POST,
+        entries_path_1.clone(),
+        serde_json::to_vec(&AppendEntryRequest {
+            entry_cbor_hex: hex::encode(e2_real.to_canonical_cbor().unwrap()),
+            checkpoint_blob_cbor_hex: None,
+            wraps: vec![],
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    fx1.state.apply_entry(e2_real, None).unwrap();
+
+    // Confirm both peers are active on the relay before equivocation.
+    {
+        let st = relay.state.lock().unwrap();
+        assert!(st.peers.get(&fx1.host1.pk().to_hex()).unwrap().active);
+        assert!(st.peers.get(&dev2.pk().to_hex()).unwrap().active);
+    }
+
+    // Submit conflicting active-pk_owner entry at seq=2 via public /entries -> FREEZES pen!
+    let (st_eq, eq_body) = send_signed(
+        &fx1.sk_owner,
+        Method::POST,
+        entries_path_1.clone(),
+        serde_json::to_vec(&AppendEntryRequest {
+            entry_cbor_hex: hex::encode(e2_equiv.to_canonical_cbor().unwrap()),
+            checkpoint_blob_cbor_hex: None,
+            wraps: vec![],
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st_eq, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&eq_body));
+    let eq_json: serde_json::Value = serde_json::from_slice(&eq_body).unwrap();
+    assert_eq!(eq_json["frozen"], true);
+    assert_eq!(eq_json["equiv_seq"], 2);
+    assert!(store.get_active_entries(fx1.group_id, 0).unwrap().frozen);
+
+    // Relay peers MUST all be revoked and ns1 MUST receive all_hosts=true!
+    {
+        let st = relay.state.lock().unwrap();
+        assert!(!st.peers.get(&fx1.host1.pk().to_hex()).unwrap().active);
+        assert!(!st.peers.get(&dev2.pk().to_hex()).unwrap().active);
+    }
+    {
+        let notices = ns1_rx.notices.lock().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].group_id, fx1.group_id.to_hex());
+        assert!(notices[0].all_hosts);
+    }
+
+    // Subsequent standard entry on frozen pen -> 423 Locked!
+    let e3_blocked = fx1.add_device_op(&dev3);
+    let (st_locked, _) = send_signed(
+        &fx1.sk_owner,
+        Method::POST,
+        entries_path_1,
+        serde_json::to_vec(&AppendEntryRequest {
+            entry_cbor_hex: hex::encode(e3_blocked.to_canonical_cbor().unwrap()),
+            checkpoint_blob_cbor_hex: None,
+            wraps: vec![],
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st_locked, StatusCode::LOCKED);
+
+    // --- Path 2: Explicit POST /v2/pens/{gid}/equivocation submitted by non-owner member ---
+    let mut fx2 = PenHelper::new(GroupId([0xE2; 32]));
+    let (st, _) = send_signed(
+        &fx2.sk_owner,
+        Method::POST,
+        "/v2/pens".to_owned(),
+        serde_json::to_vec(&CreatePenRequest {
+            entry_cbor_hex: hex::encode(fx2.genesis.to_canonical_cbor().unwrap()),
+            wraps: vec![],
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let member2 = TestDevice::generate(false);
+    let other_dev = TestDevice::generate(false);
+    let p2_e2 = fx2.add_device_op(&member2);
+    let p2_e2_equiv = fx2.add_device_op(&other_dev);
+    let (st, _) = send_signed(
+        &fx2.sk_owner,
+        Method::POST,
+        format!("/v2/pens/{}/entries", fx2.group_id.to_hex()),
+        serde_json::to_vec(&AppendEntryRequest {
+            entry_cbor_hex: hex::encode(p2_e2.to_canonical_cbor().unwrap()),
+            checkpoint_blob_cbor_hex: None,
+            wraps: vec![],
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    fx2.state.apply_entry(p2_e2, None).unwrap();
+
+    // Non-owner active member submits conflicting owner-signed evidence to /equivocation!
+    let equiv_path_2 = format!("/v2/pens/{}/equivocation", fx2.group_id.to_hex());
+    let (st_ev, ev_body) = send_signed(
+        &member2.sk,
+        Method::POST,
+        equiv_path_2,
+        serde_json::to_vec(&SubmitEquivocationRequest {
+            entry_cbor_hex: hex::encode(p2_e2_equiv.to_canonical_cbor().unwrap()),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ev, StatusCode::OK, "{}", String::from_utf8_lossy(&ev_body));
+    let ev_json: serde_json::Value = serde_json::from_slice(&ev_body).unwrap();
+    assert_eq!(ev_json["outcome"], "frozen");
+    assert_eq!(ev_json["frozen"], true);
+    assert_eq!(ev_json["equiv_seq"], 2);
+    assert!(store.get_active_entries(fx2.group_id, 0).unwrap().frozen);
+
+    {
+        let st = relay.state.lock().unwrap();
+        assert!(!st.peers.get(&fx2.host1.pk().to_hex()).unwrap().active);
+        assert!(!st.peers.get(&member2.pk().to_hex()).unwrap().active);
+    }
+    {
+        let notices = ns1_rx.notices.lock().unwrap();
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[1].group_id, fx2.group_id.to_hex());
+        assert!(notices[1].all_hosts);
+    }
+
+    server.abort();
+    relay.task.abort();
+    ns1_rx.task.abort();
 }

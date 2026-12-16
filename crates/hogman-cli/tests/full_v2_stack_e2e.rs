@@ -285,7 +285,10 @@ impl LiveRegistry {
         let cancel = CancellationToken::new();
         let cancel_srv = cancel.clone();
         let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
                 .with_graceful_shutdown(async move { cancel_srv.cancelled().await })
                 .await;
         });
@@ -594,12 +597,7 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
 
     let create_req = CreatePenRequest {
         entry_cbor_hex: hex::encode(genesis.to_canonical_cbor().unwrap()),
-        wraps: vec![WrapUpload {
-            owner_epoch: 1,
-            gmk_epoch: 1,
-            device_pubkey_hex: hostd_dev.pk.to_hex(),
-            wrapped_gmk_cbor_hex: hex::encode(host_wrap1.to_canonical_cbor().unwrap()),
-        }],
+        wraps: Vec::new(),
     };
     let resp = signed_registry_request(
         &http,
@@ -737,12 +735,7 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
         serde_json::to_vec(&AppendEntryRequest {
             entry_cbor_hex: hex::encode(add_bob.to_canonical_cbor().unwrap()),
             checkpoint_blob_cbor_hex: None,
-            wraps: vec![WrapUpload {
-                owner_epoch: 1,
-                gmk_epoch: 1,
-                device_pubkey_hex: bob_dev.pk.to_hex(),
-                wrapped_gmk_cbor_hex: hex::encode(&bob_wrap1_cbor),
-            }],
+            wraps: Vec::new(),
         })
         .unwrap(),
         Some("application/json"),
@@ -1630,12 +1623,7 @@ async fn e2e_03_stolen_laptop_rotate_owner_rollback_rotate_recovery_and_quaranti
         "/v2/pens",
         serde_json::to_vec(&CreatePenRequest {
             entry_cbor_hex: hex::encode(genesis.to_canonical_cbor().unwrap()),
-            wraps: vec![WrapUpload {
-                owner_epoch: 1,
-                gmk_epoch: 1,
-                device_pubkey_hex: hostd_dev.pk.to_hex(),
-                wrapped_gmk_cbor_hex: hex::encode(host_wrap1.to_canonical_cbor().unwrap()),
-            }],
+            wraps: Vec::new(),
         })
         .unwrap(),
         Some("application/json"),
@@ -1720,12 +1708,7 @@ async fn e2e_03_stolen_laptop_rotate_owner_rollback_rotate_recovery_and_quaranti
         serde_json::to_vec(&AppendEntryRequest {
             entry_cbor_hex: hex::encode(add_bob.to_canonical_cbor().unwrap()),
             checkpoint_blob_cbor_hex: None,
-            wraps: vec![WrapUpload {
-                owner_epoch: 1,
-                gmk_epoch: 1,
-                device_pubkey_hex: honest_bob.pk.to_hex(),
-                wrapped_gmk_cbor_hex: hex::encode(bob_wrap1.to_canonical_cbor().unwrap()),
-            }],
+            wraps: Vec::new(),
         })
         .unwrap(),
         Some("application/json"),
@@ -2503,12 +2486,7 @@ async fn e2e_04_live_go_challenge_dns_rust_registry_rust_acme_interop() {
         "/v2/pens",
         serde_json::to_vec(&CreatePenRequest {
             entry_cbor_hex: hex::encode(genesis.to_canonical_cbor().unwrap()),
-            wraps: vec![WrapUpload {
-                owner_epoch: 1,
-                gmk_epoch: 1,
-                device_pubkey_hex: hostd_dev.pk.to_hex(),
-                wrapped_gmk_cbor_hex: hex::encode(host_wrap.to_canonical_cbor().unwrap()),
-            }],
+            wraps: Vec::new(),
         })
         .unwrap(),
         Some("application/json"),

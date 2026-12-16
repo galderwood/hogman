@@ -538,13 +538,88 @@ pub unsafe extern "C" fn hogman_mobile_quarantine_scope(
     .unwrap_or(HOGMAN_ERR_PANIC)
 }
 
+/// Immediately transitions an entire pen (identified by 64-character hex `pen_id_hex`)
+/// into Quarantined state, even if no root-pen scope is currently active or only
+/// Sub-Pen scopes exist: tears down all affected loopback listeners and the pen's
+/// `iroh` endpoint, explicitly zeroizes in-memory `GMK`s, fires quarantine event
+/// callbacks, and preserves the pen identity keypair + `pk_recovery` pin until
+/// explicit user deletion.
+///
+/// # Safety
+/// `handle` must be a live handle, `pen_id_hex` must be a valid NUL-terminated
+/// UTF-8 hex string, and `out_err_buf` (if non-null) must have capacity `out_err_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hogman_mobile_quarantine_pen(
+    handle: *mut HogmanMobileHandle,
+    pen_id_hex: *const c_char,
+    out_err_buf: *mut c_char,
+    out_err_len: usize,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            unsafe { write_err_buf(out_err_buf, out_err_len, "handle must be non-null") };
+            return HOGMAN_ERR_INVALID_ARG;
+        }
+        let hex_str = match unsafe { read_required_cstr(pen_id_hex) } {
+            Ok(s) => s,
+            Err(code) => {
+                let msg = if code == HOGMAN_ERR_INVALID_UTF8 {
+                    "pen_id_hex is not valid UTF-8"
+                } else {
+                    "pen_id_hex must be non-null"
+                };
+                unsafe { write_err_buf(out_err_buf, out_err_len, msg) };
+                return code;
+            }
+        };
+        let pen_id = match GroupId::from_hex(hex_str) {
+            Ok(id) => id,
+            Err(err) => {
+                unsafe {
+                    write_err_buf(
+                        out_err_buf,
+                        out_err_len,
+                        &format!("invalid pen_id_hex: {err}"),
+                    )
+                };
+                return HOGMAN_ERR_INVALID_ARG;
+            }
+        };
+        // SAFETY: `handle` was verified non-null.
+        let rt = unsafe { &(*handle).runtime };
+        match rt.on_revoked_pen(pen_id, "revoked") {
+            Ok(_) => HOGMAN_OK,
+            Err(err) => {
+                let code = map_error(&err);
+                unsafe { write_err_buf(out_err_buf, out_err_len, &err.to_string()) };
+                code
+            }
+        }
+    }));
+
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe {
+                write_err_buf(
+                    out_err_buf,
+                    out_err_len,
+                    "internal panic in hogman_mobile_quarantine_pen",
+                )
+            };
+            HOGMAN_ERR_PANIC
+        }
+    }
+}
+
 /// Registers (or clears when `cb` is `NULL`) the native lifecycle and quarantine
-/// event callback.
+/// event callback, blocking until all in-flight invocations of any previously
+/// registered callback have returned.
 ///
 /// # Safety
 /// `handle` must be a live handle. If `cb` is non-null, `cb` and `user_data` must
-/// remain valid and thread-safe until unregistered or until `hogman_mobile_destroy`
-/// returns.
+/// remain valid and thread-safe until unregistered (via a subsequent
+/// `hogman_mobile_register_event_cb` call) or until `hogman_mobile_destroy` returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hogman_mobile_register_event_cb(
     handle: *mut HogmanMobileHandle,

@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::Parser;
-use hogman_registry::api::{PublicApiState, build_public_router};
+use hogman_registry::api::{
+    DEFAULT_GENESIS_MAX_GLOBAL_PER_WINDOW, DEFAULT_GENESIS_MAX_PER_IP_PER_WINDOW,
+    DEFAULT_GENESIS_RATE_WINDOW_SECS, PublicApiConfig, PublicApiState, build_public_router,
+};
 use hogman_registry::billing::BillingProofVerifier;
 use hogman_registry::internal_api::{
     InternalApiState, InternalMtlsServer, RolePinRegistry, build_internal_mtls_server_config,
@@ -50,6 +53,38 @@ struct Cli {
     /// Optional internal relay ACL push target spec: `<public_relay_url>|<admin_base_url>|<bearer_token>` (repeatable).
     #[arg(long = "relay-target", env = "HOGMAN_REGISTRY_RELAY_TARGETS", value_delimiter = ',')]
     relay_targets: Vec<String>,
+
+    /// Optional client certificate PEM used by registry when calling `https://` relay admin endpoints.
+    #[arg(long = "relay-mtls-cert", env = "HOGMAN_REGISTRY_RELAY_MTLS_CERT")]
+    relay_mtls_cert: Option<PathBuf>,
+
+    /// Optional client private key PEM used by registry when calling `https://` relay admin endpoints.
+    #[arg(long = "relay-mtls-key", env = "HOGMAN_REGISTRY_RELAY_MTLS_KEY")]
+    relay_mtls_key: Option<PathBuf>,
+
+    /// Optional CA PEM verifying `hogman-relay` internal admin server certificates.
+    #[arg(long = "relay-ca", env = "HOGMAN_REGISTRY_RELAY_CA")]
+    relay_ca: Option<PathBuf>,
+
+    /// Optional 64-hex SHA-256 leaf pin(s) for `hogman-relay` internal admin server certs (comma-separated or repeatable).
+    #[arg(long = "relay-pin", env = "HOGMAN_REGISTRY_RELAY_PINS_SHA256", value_delimiter = ',')]
+    relay_pins: Vec<String>,
+
+    /// Optional shared Bearer admission token required on `POST /v2/pens`.
+    #[arg(long, env = "HOGMAN_REGISTRY_GENESIS_ADMISSION_TOKEN")]
+    genesis_admission_token: Option<String>,
+
+    /// Maximum `POST /v2/pens` Genesis creations allowed per source IP per window (`0` disables).
+    #[arg(long, env = "HOGMAN_REGISTRY_GENESIS_MAX_PER_IP", default_value_t = DEFAULT_GENESIS_MAX_PER_IP_PER_WINDOW)]
+    genesis_max_per_ip: usize,
+
+    /// Maximum `POST /v2/pens` Genesis creations allowed globally per window (`0` disables).
+    #[arg(long, env = "HOGMAN_REGISTRY_GENESIS_MAX_GLOBAL", default_value_t = DEFAULT_GENESIS_MAX_GLOBAL_PER_WINDOW)]
+    genesis_max_global: usize,
+
+    /// Sliding window duration (seconds) for `POST /v2/pens` Genesis rate limiting.
+    #[arg(long, env = "HOGMAN_REGISTRY_GENESIS_RATE_WINDOW_SECS", default_value_t = DEFAULT_GENESIS_RATE_WINDOW_SECS)]
+    genesis_rate_window_secs: i64,
 
     /// Optional internal TLS 1.3 pinned mTLS listener bind address (`/internal/v2/...`).
     #[arg(long, env = "HOGMAN_REGISTRY_INTERNAL_LISTEN")]
@@ -128,7 +163,7 @@ async fn main() -> anyhow::Result<()> {
             .with_context(|| format!("open SQLite registry store at {}", cli.db_path.display()))?,
     );
 
-    let relay_targets = parse_relay_targets(&cli.relay_targets)?;
+    let relay_targets = parse_relay_targets(&cli)?;
     let ns1_target = build_ns1_target(&cli)?;
     let relay_sync = Arc::new(RelaySyncService::with_timeout(
         store.clone(),
@@ -208,8 +243,19 @@ async fn main() -> anyhow::Result<()> {
         bg_cancel.clone(),
     );
 
-    // Start public HTTP listener.
-    let public_router = build_public_router(PublicApiState::new(store.clone(), relay_sync.clone()));
+    // Start public HTTP listener with peer ConnectInfo for per-IP Genesis rate limiting.
+    let public_cfg = PublicApiConfig {
+        genesis_rate_window_secs: cli.genesis_rate_window_secs,
+        genesis_max_per_ip_per_window: cli.genesis_max_per_ip,
+        genesis_max_global_per_window: cli.genesis_max_global,
+        genesis_admission_token: cli.genesis_admission_token.clone(),
+        ..PublicApiConfig::default()
+    };
+    let public_router = build_public_router(PublicApiState::with_config(
+        store.clone(),
+        relay_sync.clone(),
+        public_cfg,
+    ));
     let public_listener = TcpListener::bind(cli.listen)
         .await
         .with_context(|| format!("bind public registry listener {}", cli.listen))?;
@@ -219,10 +265,13 @@ async fn main() -> anyhow::Result<()> {
         info!("sent systemd READY=1 notification");
     }
 
-    axum::serve(public_listener, public_router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("public HTTP server failed")?;
+    axum::serve(
+        public_listener,
+        public_router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("public HTTP server failed")?;
 
     info!("graceful shutdown initiated");
     bg_cancel.cancel();
@@ -235,9 +284,9 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn parse_relay_targets(specs: &[String]) -> anyhow::Result<Vec<RelayTargetConfig>> {
-    let mut out = Vec::with_capacity(specs.len());
-    for raw in specs {
+fn parse_relay_targets(cli: &Cli) -> anyhow::Result<Vec<RelayTargetConfig>> {
+    let mut parsed_targets = Vec::with_capacity(cli.relay_targets.len());
+    for raw in &cli.relay_targets {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
@@ -253,13 +302,71 @@ fn parse_relay_targets(specs: &[String]) -> anyhow::Result<Vec<RelayTargetConfig
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        out.push(RelayTargetConfig {
-            relay_url: parts[0].trim().to_owned(),
-            admin_base_url: parts[1].trim().to_owned(),
-            bearer_token: bearer,
-            tls_config: None,
-        });
+        parsed_targets.push((
+            parts[0].trim().to_owned(),
+            parts[1].trim().to_owned(),
+            bearer,
+        ));
     }
+
+    let mut pins = Vec::new();
+    for raw_pin in &cli.relay_pins {
+        pins.extend(parse_sha256_pin_list(raw_pin, "relay_pin").context("parse --relay-pin")?);
+    }
+
+    let any_https = parsed_targets
+        .iter()
+        .any(|(_, admin_url, _)| admin_url.starts_with("https://"));
+    let any_mtls_flag = cli.relay_mtls_cert.is_some()
+        || cli.relay_mtls_key.is_some()
+        || cli.relay_ca.is_some()
+        || !pins.is_empty();
+
+    let relay_tls_cfg = if any_https || any_mtls_flag {
+        let cert = cli
+            .relay_mtls_cert
+            .as_deref()
+            .context("--relay-mtls-cert is required for https --relay-target or relay mTLS")?;
+        let key = cli
+            .relay_mtls_key
+            .as_deref()
+            .context("--relay-mtls-key is required for https --relay-target or relay mTLS")?;
+        let ca = cli
+            .relay_ca
+            .as_deref()
+            .context("--relay-ca is required for https --relay-target or relay mTLS")?;
+        if pins.is_empty() {
+            bail!("--relay-pin is required for https --relay-target or relay mTLS");
+        }
+        Some(
+            build_pinned_mtls_client_config(
+                load_certs_pem(cert).context("load --relay-mtls-cert")?,
+                load_private_key_pem(key).context("load --relay-mtls-key")?,
+                load_certs_pem(ca).context("load --relay-ca")?,
+                pins,
+            )
+            .context("build pinned TLS 1.3 relay mTLS client config")?,
+        )
+    } else {
+        None
+    };
+
+    let out = parsed_targets
+        .into_iter()
+        .map(|(relay_url, admin_base_url, bearer_token)| {
+            let tls_config = if admin_base_url.starts_with("https://") {
+                relay_tls_cfg.clone()
+            } else {
+                None
+            };
+            RelayTargetConfig {
+                relay_url,
+                admin_base_url,
+                bearer_token,
+                tls_config,
+            }
+        })
+        .collect();
     Ok(out)
 }
 
@@ -395,5 +502,123 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+        IsCa, Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType,
+    };
+
+    #[test]
+    fn relay_mtls_cli_flags_build_pinned_tls13_client_config_and_fail_closed() {
+        ensure_crypto_provider();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hogman-reg-main-mtls-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        ca_params.key_identifier_method = KeyIdMethod::PreSpecified(vec![1, 2, 3, 4]);
+        let mut ca_dn = DistinguishedName::new();
+        ca_dn.push(DnType::CommonName, "relay-test-ca");
+        ca_params.distinguished_name = ca_dn;
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let mut issuer_params = CertificateParams::default();
+        issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        issuer_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        issuer_params.key_identifier_method = KeyIdMethod::PreSpecified(vec![1, 2, 3, 4]);
+        let mut issuer_dn = DistinguishedName::new();
+        issuer_dn.push(DnType::CommonName, "relay-test-ca");
+        issuer_params.distinguished_name = issuer_dn;
+        let issuer = Issuer::new(issuer_params, ca_key);
+
+        let srv_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut srv_params = CertificateParams::default();
+        srv_params.subject_alt_names = vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))];
+        srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
+        let srv_pin_hex = hogman_registry::sha256_hex(srv_cert.der().as_ref());
+
+        let cli_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut cli_params = CertificateParams::default();
+        cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cli_cert = cli_params.signed_by(&cli_key, &issuer).unwrap();
+
+        let ca_path = tmp_dir.join("ca.pem");
+        let cert_path = tmp_dir.join("client.pem");
+        let key_path = tmp_dir.join("client.key");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        std::fs::write(&cert_path, cli_cert.pem()).unwrap();
+        std::fs::write(&key_path, cli_key.serialize_pem()).unwrap();
+
+        // 1. Valid https relay target + all 4 --relay-mtls-* flags builds real TLS 1.3 ClientConfig.
+        let cli = Cli::try_parse_from([
+            "hogman-registry",
+            "--fleet-relay-url",
+            "https://relay-1.example",
+            "--relay-target",
+            "https://relay-1.example|https://127.0.0.1:9443|secret-tok",
+            "--relay-mtls-cert",
+            cert_path.to_str().unwrap(),
+            "--relay-mtls-key",
+            key_path.to_str().unwrap(),
+            "--relay-ca",
+            ca_path.to_str().unwrap(),
+            "--relay-pin",
+            &srv_pin_hex,
+        ])
+        .unwrap();
+        let targets = parse_relay_targets(&cli).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].relay_url, "https://relay-1.example");
+        assert_eq!(targets[0].admin_base_url, "https://127.0.0.1:9443");
+        assert_eq!(targets[0].bearer_token.as_deref(), Some("secret-tok"));
+        assert!(
+            targets[0].tls_config.is_some(),
+            "https relay target must carry real pinned TLS 1.3 ClientConfig"
+        );
+
+        // 2. https relay target WITHOUT --relay-mtls-* flags MUST fail closed.
+        let cli_missing = Cli::try_parse_from([
+            "hogman-registry",
+            "--fleet-relay-url",
+            "https://relay-1.example",
+            "--relay-target",
+            "https://relay-1.example|https://127.0.0.1:9443|secret-tok",
+        ])
+        .unwrap();
+        assert!(parse_relay_targets(&cli_missing).is_err());
+
+        // 3. Partial --relay-mtls-* flags (missing --relay-pin) MUST fail closed.
+        let cli_partial = Cli::try_parse_from([
+            "hogman-registry",
+            "--fleet-relay-url",
+            "https://relay-1.example",
+            "--relay-target",
+            "https://relay-1.example|https://127.0.0.1:9443",
+            "--relay-mtls-cert",
+            cert_path.to_str().unwrap(),
+            "--relay-mtls-key",
+            key_path.to_str().unwrap(),
+            "--relay-ca",
+            ca_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(parse_relay_targets(&cli_partial).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

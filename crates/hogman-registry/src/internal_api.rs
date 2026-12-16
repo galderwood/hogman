@@ -512,6 +512,13 @@ pub async fn handle_internal_request(
                 }
             };
 
+            if !state.store.pen_exists(verified.group_id) {
+                return json_no_store(
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({ "error": "unknown group_id" }),
+                );
+            }
+
             let _lane = match state
                 .store
                 .acquire_write_lane(verified.group_id, WritePriority::OwnerOrRecovery)

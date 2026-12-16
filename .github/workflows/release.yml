@@ -263,6 +263,17 @@ jobs:
             done
             exit 1
           fi
+
+          # Gate 3: Working-docs zero-CI release-gate backstop.
+          # Walks every first-parent commit since the prior release tag and fails
+          # closed unless each commit has verified green e2e.yml CI or is a
+          # strictly allowlisted working-docs PR merged by the pinned bypass App.
+          python3 -IB deploy/verify-working-docs-backstop.py \
+            --repo "${GITHUB_REPOSITORY}" \
+            --sha "$full" \
+            --required-workflow e2e.yml \
+            --tag-glob 'v[0-9]*'
+
           sha="${full:0:7}"
           commit_date="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y.%m.%d "$full")"
           ver="$commit_date-$sha"

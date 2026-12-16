@@ -915,6 +915,8 @@ if perms.get("pull-requests") != "read":
     sys.exit(f"release.yml must set pull-requests: read (got {perms.get('pull-requests')!r})")
 if "deploy/core-ci-green.sh" not in raw:
     sys.exit("release.yml does not invoke deploy/core-ci-green.sh")
+if "deploy/verify-working-docs-backstop.py" not in raw:
+    sys.exit("release.yml does not invoke deploy/verify-working-docs-backstop.py")
 if "CI_PROVENANCE_FILE" not in raw:
     sys.exit("release.yml does not pass CI_PROVENANCE_FILE to deploy/release.sh")
 
@@ -978,9 +980,18 @@ git("config", "user.email", "test@example.com")
 (git_repo / "README.md").write_text("hi\n", encoding="utf-8")
 (git_repo / "deploy").mkdir()
 os.symlink(str(repo_dir / "deploy/core-ci-green.sh"), str(git_repo / "deploy/core-ci-green.sh"))
+os.symlink(str(repo_dir / "deploy/verify-working-docs-backstop.py"), str(git_repo / "deploy/verify-working-docs-backstop.py"))
+os.symlink(str(repo_dir / "deploy/working-docs-bypass.json"), str(git_repo / "deploy/working-docs-bypass.json"))
 git("add", "README.md")
 git("commit", "-m", "init")
+prev_rel_sha = git("rev-parse", "HEAD")
+prev_rel_tag = "v2026.12.01-0000001"
+git("tag", prev_rel_tag, prev_rel_sha)
+(git_repo / "README.md").write_text("hi v2\n", encoding="utf-8")
+git("add", "README.md")
+git("commit", "-m", "release candidate")
 rel_sha = git("rev-parse", "HEAD")
+rel_tree = git("rev-parse", f"{rel_sha}^{{tree}}")
 git("update-ref", "refs/remotes/origin/main", rel_sha)
 
 pr_head_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -992,7 +1003,10 @@ mock_gh = mock_bin / "gh"
 mock_gh.write_text(f"""#!/usr/bin/env python3
 import json, os, sys
 REPO = "galderwood/hogman"
+PREV_REL_SHA = {prev_rel_sha!r}
+PREV_REL_TAG = {prev_rel_tag!r}
 REL_SHA = {rel_sha!r}
+REL_TREE = {rel_tree!r}
 PR_SHA = {pr_head_sha!r}
 NOW_ISO = {now_iso!r}
 MODE = os.environ["REL_MOCK_MODE"]
@@ -1027,8 +1041,17 @@ def run_obj(rid, wf, sha, ev, br):
         "head_repository": {{"full_name": REPO, "fork": False}},
         "pull_requests": [{{"number": 46}}] if ev == "pull_request" else [],
     }}
+if path_part == f"repos/{{REPO}}/releases":
+    emit([{{
+        "tag_name": PREV_REL_TAG,
+        "draft": False,
+        "prerelease": False,
+        "published_at": "2026-12-01T10:00:00Z",
+        "target_commitish": PREV_REL_SHA,
+        "author": {{"login": "github-actions[bot]", "type": "Bot", "id": 41898282}},
+    }}])
 if path_part.startswith(f"repos/{{REPO}}/commits/") and not path_part.endswith("/pulls"):
-    emit({{"commit": {{"tree": {{"sha": "1111111111111111111111111111111111111111"}}}}}})
+    emit({{"commit": {{"tree": {{"sha": REL_TREE}}}}}})
 if path_part == f"repos/{{REPO}}/commits/{{REL_SHA}}/pulls":
     emit([{{
         "number": 46, "state": "closed", "draft": False,
@@ -1036,6 +1059,14 @@ if path_part == f"repos/{{REPO}}/commits/{{REL_SHA}}/pulls":
         "base": {{"ref": "main", "repo": {{"full_name": REPO}}}},
         "head": {{"sha": PR_SHA, "ref": "feat/x", "repo": {{"full_name": REPO, "fork": False}}}},
     }}])
+if path_part == f"repos/{{REPO}}/pulls/46":
+    emit({{
+        "number": 46, "state": "closed", "draft": False, "merged": True,
+        "merged_at": NOW_ISO, "merge_commit_sha": REL_SHA,
+        "base": {{"ref": "main", "repo": {{"full_name": REPO}}}},
+        "head": {{"sha": PR_SHA, "ref": "feat/x", "repo": {{"full_name": REPO, "fork": False}}}},
+        "merged_by": {{"login": "maintainer", "type": "User", "id": 1001}},
+    }})
 if path_part.startswith(f"repos/{{REPO}}/actions/workflows/") and path_part.endswith("/runs"):
     wf = path_part.split("/")[-2]
     if wf == "build.yml":
@@ -1174,7 +1205,7 @@ if not any(s.get("name") == "Fail closed on draft pull requests" for s in vuln_s
 
 # HGA-015 & HGA-048: release.yml exports build_id & attests SHA256SUMS/latest; promote.yml binds subject[].name, target_commit, and --version.
 rel_raw = (wf_dir / "release.yml").read_text(encoding="utf-8")
-for needle in ('echo "build_id=$build_id"', "BUILD_RUN_ID:", "SHA256SUMS", "latest", '--source-ref "refs/heads/main"'):
+for needle in ('echo "build_id=$build_id"', "BUILD_RUN_ID:", "SHA256SUMS", "latest", '--source-ref "refs/heads/main"', "deploy/verify-working-docs-backstop.py"):
     if needle not in rel_raw:
         sys.exit(f"release.yml missing required guardrail {needle!r}")
 

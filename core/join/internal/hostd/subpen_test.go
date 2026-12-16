@@ -1,8 +1,12 @@
 package hostd
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -195,6 +199,7 @@ func (s *stubHostdVerifier) VerifyShareCaller(nodePub [penlock.PubKeySize]byte, 
 }
 func (s *stubHostdVerifier) VerifySubPenAccess(string, string, int64) error { return nil }
 func (s *stubHostdVerifier) KnownSubPenForLabel(string) bool                { return false }
+func (s *stubHostdVerifier) IsVerifiedMemberHandle(string) bool             { return false }
 func (s *stubHostdVerifier) VerifyDevice(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
 	return s.fn(nodePub, nowUnix)
 }
@@ -1363,29 +1368,61 @@ func TestUnlockedSubPenCache_ExactHardMaxAgeBoundaryAndDeadlineTimer(t *testing.
 		t.Fatalf("initial access = (%d, %v), want 200", code, err)
 	}
 
-	// Advance to EXACTLY 2m0s (== unlockedSubPenHardMaxAge) with control down.
+	// Advance to 2s BEFORE unlockedSubPenHardMaxAge with control down so a failed
+	// refresh sets lastMissAttempt without sweeping yet; then advance 2s to EXACTLY
+	// == unlockedSubPenHardMaxAge (within the 5s refresh window) and verify the
+	// short-circuited RefreshCoalesced STILL sweeps ONCE (SP-MED-12), while
+	// repeated 503 checks do NOT re-invoke onSweep() (GS-MED-09).
 	mu.Lock()
 	failHTTP = true
-	now = now.Add(unlockedSubPenHardMaxAge)
+	now = now.Add(unlockedSubPenHardMaxAge - 2*time.Second)
+	mu.Unlock()
+	_ = cache.RefreshCoalesced(context.Background(), false)
+
+	mu.Lock()
+	now = now.Add(2 * time.Second)
 	mu.Unlock()
 
 	if cache.IsHandleAllowedCached("eng", "alice") {
 		t.Fatal("IsHandleAllowedCached at exact == unlockedSubPenHardMaxAge MUST return false")
 	}
-	beforeSweeps := sweeps.Load()
-	code, _ := cache.VerifyUnlockedSubPenAccess(context.Background(), "eng", "alice")
-	if code != http.StatusServiceUnavailable {
-		t.Fatalf("VerifyUnlockedSubPenAccess at exact == hardMaxAge = %d, want 503", code)
-	}
-	if sweeps.Load() <= beforeSweeps {
-		t.Fatal("expected onSweep() to run when VerifyUnlockedSubPenAccess hits 503 hard-age ceiling")
-	}
-
-	// Within 5s refresh window, short-circuited stale RefreshCoalesced MUST STILL call onSweep().
 	beforeShortCircuit := sweeps.Load()
 	_ = cache.RefreshCoalesced(context.Background(), false)
-	if sweeps.Load() <= beforeShortCircuit {
-		t.Fatal("expected short-circuited RefreshCoalesced past hardMaxAge to invoke onSweep()")
+	if sweeps.Load() != beforeShortCircuit+1 {
+		t.Fatalf("expected short-circuited RefreshCoalesced crossing hardMaxAge to invoke onSweep() once; got delta=%d", sweeps.Load()-beforeShortCircuit)
+	}
+
+	// Subsequent 503 checks while still in outage MUST NOT re-invoke onSweep() (GS-MED-09 latch).
+	latchedSweeps := sweeps.Load()
+	for range 5 {
+		code, _ := cache.VerifyUnlockedSubPenAccess(context.Background(), "eng", "alice")
+		if code != http.StatusServiceUnavailable {
+			t.Fatalf("VerifyUnlockedSubPenAccess at exact == hardMaxAge = %d, want 503", code)
+		}
+	}
+	if sweeps.Load() != latchedSweeps {
+		t.Fatalf("repeated 503 calls re-invoked onSweep() %d extra times; expected latched 0", sweeps.Load()-latchedSweeps)
+	}
+
+	// Recovery resets the latch so a future hardMaxAge breach sweeps once again.
+	mu.Lock()
+	failHTTP = false
+	now = now.Add(unlockedSubPenRefreshWindow + time.Second)
+	mu.Unlock()
+	if code, err := cache.VerifyUnlockedSubPenAccess(context.Background(), "eng", "alice"); err != nil || code != http.StatusOK {
+		t.Fatalf("recovered access = (%d, %v), want 200", code, err)
+	}
+	mu.Lock()
+	failHTTP = true
+	now = now.Add(unlockedSubPenHardMaxAge)
+	mu.Unlock()
+	beforeSecondOutage := sweeps.Load()
+	code, _ := cache.VerifyUnlockedSubPenAccess(context.Background(), "eng", "alice")
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("VerifyUnlockedSubPenAccess on second outage = %d, want 503", code)
+	}
+	if sweeps.Load() != beforeSecondOutage+1 {
+		t.Fatalf("expected second outage after recovery to invoke onSweep() once; got delta=%d", sweeps.Load()-beforeSecondOutage)
 	}
 
 	// Part 2: Exact deadline timer in runPeriodic fires at hardMaxAge (120ms) WITHOUT
@@ -1694,5 +1731,300 @@ func TestHostd_ShareSpecNameNormalizedAndValidatedAgainstFQDN(t *testing.T) {
 	}
 	if seenFwdHost != "real."+zone {
 		t.Fatalf("X-Forwarded-Host = %q, want %q", seenFwdHost, "real."+zone)
+	}
+}
+
+// Regression test for I-126 #6: on locked pens, an unknown 2nd label
+// (<app>.<label2>.<zone> with SubPen == "") that is NOT a cryptographically
+// verified member handle MUST fail closed (403) on both fresh hosts that have
+// never synced SubPenPolicy(<label2>) and hosts whose MinObservedSubPenSeq was
+// cleared by pruneRemovedKeySubPenSlug — while legitimate delegated parent-pen
+// sites (<app>.<verified-handle>.<zone>) continue to serve cleanly!
+func TestI126_06_FreshHostAndRemovedKeyPruningFailClosedForUnknownLabel2(t *testing.T) {
+	t.Parallel()
+	const zone = "demo.example.net"
+	fx := newZoneFixture(t, zone)
+	now := fx.now
+	nowFn := func() time.Time { return time.Unix(now, 0) }
+
+	// Add a co-owner authority key so we can later permanently remove it and
+	// trigger pruneRemovedKeySubPenSlug clearing MinObservedSubPenSeq["eng"].
+	coPub, coPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coKeyHex := hex.EncodeToString(coPub)
+	ownerKeyHex := hex.EncodeToString(fx.ownerPub)
+	headHex := hex.EncodeToString(fx.head[:])
+
+	// Sign Alice's MemberDelegation so "alice" is a cryptographically verified member handle.
+	aliceMemPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceDelRaw, err := penlock.SignMemberDelegation(fx.ownerPriv, penlock.MemberDelegation{
+		Version:      penlock.SchemaVersion,
+		PenZone:      zone,
+		TKAStateID:   fx.stateID[:],
+		MemberID:     fx.aliceUID,
+		Handle:       "alice",
+		MemberPubKey: aliceMemPub,
+		AllowedKinds: []string{penlock.KindPersonal, penlock.KindServer},
+		TKAHead:      fx.head[:],
+		IssuedAt:     now - 60,
+		ExpiresAt:    now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := penlockrt.NewManager(t.TempDir(), nowFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := &penlockrt.PinState{
+		Version:        penlockrt.PinStateVersion,
+		Enabled:        true,
+		PenZone:        zone,
+		GenesisAUMHash: headHex,
+		TKAStateID:     hex.EncodeToString(fx.stateID[:]),
+		HeadAUMHash:    headHex,
+		CoreNodePubKey: hex.EncodeToString(fx.corePub[:]),
+		ActiveKeys: map[string]string{
+			ownerKeyHex: ownerKeyHex,
+			coKeyHex:    coKeyHex,
+		},
+		CanonicalChain: map[string]penlockrt.PersistedChainEntry{
+			headHex: {Height: 0, AddedKeyIDs: []string{ownerKeyHex, coKeyHex}},
+		},
+		MemberDelegations: map[string]string{
+			hex.EncodeToString(aliceMemPub): base64.StdEncoding.EncodeToString(aliceDelRaw),
+		},
+		DeviceAttestations: map[string]string{
+			penlockrt.DirectDeviceKey(hex.EncodeToString(fx.aliceLaptopPub[:])): base64.StdEncoding.EncodeToString(fx.byNode[fx.aliceLaptopPub]),
+			penlockrt.DirectDeviceKey(hex.EncodeToString(fx.bobPub[:])):         base64.StdEncoding.EncodeToString(fx.byNode[fx.bobPub]),
+		},
+		OwnerWatermarkUnix: now - 120,
+		LastSyncedUnix:     now,
+	}
+	if err := mgr.SetPinState(pin); err != nil {
+		t.Fatalf("SetPinState: %v", err)
+	}
+
+	var syncCalls atomic.Int32
+	gate := share.NewPenLockOnDemandSyncGate(func(context.Context) error {
+		syncCalls.Add(1)
+		return nil
+	}, nowFn)
+	adapter := &penLockManagerAdapter{mgr: mgr, onDemandSync: gate}
+
+	if mgr.KnownSubPenForLabel("eng") {
+		t.Fatal("fresh host must not yet know sub-pen eng")
+	}
+	if mgr.IsVerifiedMemberHandle("eng") {
+		t.Fatal("unknown label eng must not be a verified member handle")
+	}
+	if !mgr.IsVerifiedMemberHandle("alice") || !mgr.IsVerifiedMemberHandle("ALICE") {
+		t.Fatal("expected alice (case-insensitive) to be a verified member handle")
+	}
+
+	// Build handlers for secret.eng.<zone> (unknown label2, SubPen == "") and
+	// blog.alice.<zone> (verified member handle label2, SubPen == "").
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	rt := NewRouter(RouterConfig{})
+	rt.SetZone(zone)
+	d := &Daemon{routerCfg: normalizeRouterConfig(RouterConfig{}), now: nowFn}
+	penRT := &stubNotifyPenRuntime{verifier: adapter}
+
+	buildLockedRoute := func(fqdn string) http.Handler {
+		t.Helper()
+		h, cleanup, err := d.buildShareHandler(zone, ShareSpec{
+			FQDN:   fqdn,
+			SubPen: "", // intentionally omitted!
+			Target: upstream.URL,
+		}, penRT, rt, nil, gate)
+		if err != nil {
+			t.Fatalf("buildShareHandler(%s): %v", fqdn, err)
+		}
+		t.Cleanup(cleanup)
+		return h
+	}
+
+	hEng := buildLockedRoute("secret.eng." + zone)
+	hAlice := buildLockedRoute("blog.alice." + zone)
+
+	reqEng := httptest.NewRequest(http.MethodGet, "https://secret.eng."+zone+"/", nil)
+	reqEng = reqEng.WithContext(share.WithPinnedPeerNodeKey(reqEng.Context(), fx.aliceLaptopPub))
+	reqEng.RemoteAddr = "100.64.0.10:50001"
+	recEng := httptest.NewRecorder()
+	hEng.ServeHTTP(recEng, reqEng)
+	if recEng.Code != http.StatusForbidden {
+		t.Fatalf("fresh host secret.eng.<zone> with SubPen==\"\" status = %d, want 403 fail-closed", recEng.Code)
+	}
+	if syncCalls.Load() != 1 {
+		t.Fatalf("fresh host unknown label2 triggered %d on-demand syncs, want 1", syncCalls.Load())
+	}
+
+	// Legitimate delegated parent-pen site blog.alice.<zone> MUST still serve 200 OK!
+	reqAlice := httptest.NewRequest(http.MethodGet, "https://blog.alice."+zone+"/", nil)
+	reqAlice = reqAlice.WithContext(share.WithPinnedPeerNodeKey(reqAlice.Context(), fx.aliceLaptopPub))
+	reqAlice.RemoteAddr = "100.64.0.10:50002"
+	recAlice := httptest.NewRecorder()
+	hAlice.ServeHTTP(recAlice, reqAlice)
+	if recAlice.Code != http.StatusOK {
+		t.Fatalf("legitimate delegated parent-pen site blog.alice.<zone> status = %d, want 200", recAlice.Code)
+	}
+
+	// Now co-owner signs SubPenPolicy("eng", seq=5), then co-owner is permanently
+	// removed and SyncFromControl runs pruneRemovedKeySubPenSlug clearing
+	// SubPenPolicies["eng"] AND MinObservedSubPenSeq["eng"].
+	engRaw, err := penlock.SignSubPenPolicy(coPriv, penlock.SubPenPolicy{
+		Version:    penlock.SchemaVersion,
+		PenZone:    zone,
+		TKAStateID: fx.stateID[:],
+		Slug:       "eng",
+		PolicySeq:  5,
+		MemberIDs:  []string{fx.aliceUID},
+		TKAHead:    fx.head[:],
+		IssuedAt:   now - 30,
+		ExpiresAt:  now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.MergeLocalSubPenPolicy(engRaw); err != nil {
+		t.Fatalf("MergeLocalSubPenPolicy(co-owner eng): %v", err)
+	}
+	if !mgr.KnownSubPenForLabel("eng") {
+		t.Fatal("expected KnownSubPenForLabel(eng) == true while co-owner active")
+	}
+
+	// Permanently remove co-owner key and sync an empty state so pruneRemovedKeySubPenSlug
+	// deletes both SubPenPolicies["eng"] and MinObservedSubPenSeq["eng"].
+	stRem := mgr.PinStateSnapshot()
+	delete(stRem.ActiveKeys, coKeyHex)
+	if stRem.PermanentlyRemovedKeyIDs == nil {
+		stRem.PermanentlyRemovedKeyIDs = make(map[string]bool)
+	}
+	stRem.PermanentlyRemovedKeyIDs[coKeyHex] = true
+	if err := mgr.SetPinState(&stRem); err != nil {
+		t.Fatalf("SetPinState(remove co-owner): %v", err)
+	}
+	emptySyncHC := &http.Client{Transport: subPenRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, _ := json.Marshal(penlockrt.StateUploadPayload{PenZone: zone})
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader(body)),
+		}, nil
+	})}
+	if _, err := mgr.SyncFromControl(context.Background(), emptySyncHC, zone); err != nil {
+		t.Fatalf("SyncFromControl(prune removed key): %v", err)
+	}
+	postPrunePin := mgr.PinStateSnapshot()
+	if postPrunePin.MinObservedSubPenSeq["eng"] != 0 || mgr.KnownSubPenForLabel("eng") {
+		t.Fatalf("expected pruneRemovedKeySubPenSlug to clear eng watermark & policy, got minSeq=%d known=%v",
+			postPrunePin.MinObservedSubPenSeq["eng"], mgr.KnownSubPenForLabel("eng"))
+	}
+
+	// Even AFTER pruneRemovedKeySubPenSlug cleared MinObservedSubPenSeq["eng"],
+	// secret.eng.<zone> MUST STILL fail closed with 403!
+	reqEngAfterPrune := httptest.NewRequest(http.MethodGet, "https://secret.eng."+zone+"/", nil)
+	reqEngAfterPrune = reqEngAfterPrune.WithContext(share.WithPinnedPeerNodeKey(reqEngAfterPrune.Context(), fx.aliceLaptopPub))
+	reqEngAfterPrune.RemoteAddr = "100.64.0.10:50003"
+	recEngAfterPrune := httptest.NewRecorder()
+	hEng.ServeHTTP(recEngAfterPrune, reqEngAfterPrune)
+	if recEngAfterPrune.Code != http.StatusForbidden {
+		t.Fatalf("post-prune secret.eng.<zone> with SubPen==\"\" status = %d, want 403 fail-closed", recEngAfterPrune.Code)
+	}
+
+	// Router.SweepRevokedSessionsWithSelf MUST also evict an active session on
+	// unknown label2 secret.eng.<zone> while keeping blog.alice.<zone> alive!
+	var engSessClosed, aliceSessClosed atomic.Bool
+	sEng, _ := rt.Sessions().Register("secret.eng."+zone, nil, func() { engSessClosed.Store(true) })
+	sEng.BindRoutePeer("", fx.aliceLaptopPub, fx.aliceUID)
+	sAlice, _ := rt.Sessions().Register("blog.alice."+zone, nil, func() { aliceSessClosed.Store(true) })
+	sAlice.BindRoutePeer("", fx.aliceLaptopPub, fx.aliceUID)
+
+	evicted := rt.SweepRevokedSessionsWithSelf(adapter, [penlock.PubKeySize]byte{}, now)
+	if evicted != 1 || !engSessClosed.Load() || aliceSessClosed.Load() {
+		t.Fatalf("SweepRevokedSessionsWithSelf after prune: evicted=%d engClosed=%v aliceClosed=%v, want (1, true, false)",
+			evicted, engSessClosed.Load(), aliceSessClosed.Load())
+	}
+
+	// Finally, if a known sub-pen slug collides with a handle name, KnownSubPenForLabel
+	// takes precedence and IsVerifiedMemberHandle MUST return false.
+	aliceSubPenRaw, err := penlock.SignSubPenPolicy(fx.ownerPriv, penlock.SubPenPolicy{
+		Version:    penlock.SchemaVersion,
+		PenZone:    zone,
+		TKAStateID: fx.stateID[:],
+		Slug:       "alice",
+		PolicySeq:  1,
+		MemberIDs:  []string{fx.aliceUID},
+		TKAHead:    fx.head[:],
+		IssuedAt:   now,
+		ExpiresAt:  now + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.MergeLocalSubPenPolicy(aliceSubPenRaw); err != nil {
+		t.Fatalf("MergeLocalSubPenPolicy(alice): %v", err)
+	}
+	if mgr.IsVerifiedMemberHandle("alice") {
+		t.Fatal("IsVerifiedMemberHandle must return false whenever KnownSubPenForLabel(label) is true")
+	}
+}
+
+// Regression test for I-126 #8: SweepRevokedSessionsWithSelf MUST evict any
+// sub-pen-bound or 2-label route session whose nodePub is zero instead of
+// letting it survive the sweep.
+func TestI126_08_RouterSweepEvictsZeroNodePubSubPenAndTwoLabelSessions(t *testing.T) {
+	t.Parallel()
+	const zone = "demo.example.net"
+
+	ver := &spTestKnownSubVerifier{
+		stubHostdVerifier: stubHostdVerifier{
+			locked: true,
+			fn: func(nodePub [penlock.PubKeySize]byte, _ int64) (verify.VerifiedDevice, error) {
+				return verify.VerifiedDevice{}, verify.ErrRevoked
+			},
+		},
+		knownLabel: "eng",
+		subPenErr:  nil,
+	}
+
+	// 1. Single sub-pen-bound session with zero nodePub MUST be evicted (closed == 1).
+	rtSingle := NewRouter(RouterConfig{})
+	rtSingle.SetZone(zone)
+	var singleClosed atomic.Bool
+	sSingle, _ := rtSingle.Sessions().Register("app.eng."+zone, nil, func() { singleClosed.Store(true) })
+	sSingle.BindRoutePeer("eng", [penlock.PubKeySize]byte{}, "01950000-0000-7000-8000-000000000001")
+	if closed := rtSingle.SweepRevokedSessionsWithSelf(ver, [penlock.PubKeySize]byte{}, time.Now().Unix()); closed != 1 || !singleClosed.Load() {
+		t.Fatalf("SweepRevokedSessionsWithSelf(zero nodePub sub-pen session): closed=%d callback=%v, want (1, true)", closed, singleClosed.Load())
+	}
+
+	// 2. Mix of zero-nodePub sessions: explicit subPen + empty-subPen 2-label route
+	//    MUST both be evicted, while 1-label parent share session stays alive.
+	rtMix := NewRouter(RouterConfig{})
+	rtMix.SetZone(zone)
+	var subClosed, twoLabelClosed, parentClosed atomic.Bool
+	sSub, _ := rtMix.Sessions().Register("docs.eng."+zone, nil, func() { subClosed.Store(true) })
+	sSub.BindRoutePeer("eng", [penlock.PubKeySize]byte{}, "")
+	_, _ = rtMix.Sessions().Register("secret.unknown."+zone, nil, func() { twoLabelClosed.Store(true) })
+	_, _ = rtMix.Sessions().Register("blog."+zone, nil, func() { parentClosed.Store(true) })
+
+	if closed := rtMix.SweepRevokedSessionsWithSelf(ver, [penlock.PubKeySize]byte{}, time.Now().Unix()); closed != 2 {
+		t.Fatalf("SweepRevokedSessionsWithSelf(mix zero nodePub): closed=%d, want 2", closed)
+	}
+	if !subClosed.Load() || !twoLabelClosed.Load() {
+		t.Fatalf("expected both sub-pen and 2-label zero-nodePub sessions evicted (sub=%v twoLabel=%v)", subClosed.Load(), twoLabelClosed.Load())
+	}
+	if parentClosed.Load() {
+		t.Fatal("1-label parent share session with zero nodePub should not be evicted")
 	}
 }

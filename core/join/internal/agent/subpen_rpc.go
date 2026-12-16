@@ -23,6 +23,7 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 )
 
 const (
@@ -488,6 +489,47 @@ func collectActiveLocalSubPenShares(
 		}
 		active = append(active, fqdn)
 	}
+
+	// GS-HIGH-14: Also inspect active sub-pen PortShareAttestations (including
+	// conflicts) so non-force sub-pen delete / member-remove preflight fails
+	// closed even when a sub-pen holds only game/port shares.
+	seenPS := make(map[string]bool)
+	var psNames []string
+	inspectPS := func(b64 string) {
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return
+		}
+		ps, err := penlock.DecodePortShareAttestation(raw)
+		if err != nil || ps.IsTombstone() || ps.SubPenSlug != slug {
+			return
+		}
+		key := ps.CanonicalKey()
+		if seenPS[key] {
+			return
+		}
+		seenPS[key] = true
+		psNames = append(psNames, ps.Name)
+	}
+	for _, b64 := range pin.PortShareAttestations {
+		inspectPS(b64)
+	}
+	for _, list := range pin.PortShareAttestationConflicts {
+		for _, b64 := range list {
+			inspectPS(b64)
+		}
+	}
+	slices.Sort(psNames)
+	for _, name := range psNames {
+		vp, hasActive, err := resolveActivePortShareBinding(pin, snap, rev, slug, name, nowUnix)
+		if err != nil || !hasActive || vp.IsTombstone {
+			continue
+		}
+		if scopeByMember && vp.Attestation.MemberID != onlyMemberUID {
+			continue
+		}
+		active = append(active, portshare.CanonicalKey(slug, name))
+	}
 	return active
 }
 
@@ -632,6 +674,147 @@ func collectReleasedSiteRevTargets(
 			TargetType: penlock.RevTargetSite,
 			FQDN:       fqdn,
 			MinSiteSeq: next,
+		})
+	}
+	return targets, nil
+}
+
+// collectReleasedPortShareRevTargets mirrors collectReleasedSiteRevTargets for
+// sub-pen PortShareAttestations (GS-HIGH-14): emits deterministic
+// RevTargetPortShare{MinShareSeq: nextSeq} entries strictly corroborated by
+// locally verified PortShareAttestations/conflicts in PinState. Fails closed on
+// sequence errors or overflow — never defaults MinShareSeq to 0 (RevokeAll).
+func collectReleasedPortShareRevTargets(
+	pin *penlockrt.PinState,
+	snap verify.AuthoritySnapshot,
+	rev verify.RevocationState,
+	slug string,
+	scopeByMember bool,
+	onlyMemberUID string,
+) ([]penlock.RevocationTarget, error) {
+	slug = strings.ToLower(strings.TrimSpace(slug))
+	if err := penlock.ValidateSubPenSlug(slug); err != nil {
+		return nil, err
+	}
+	onlyMemberUID = strings.TrimSpace(onlyMemberUID)
+	if scopeByMember {
+		if err := penlock.ValidateUUIDv7(onlyMemberUID); err != nil {
+			return nil, fmt.Errorf("scoped port share revocation requires valid member_uid: %w", err)
+		}
+	}
+
+	type highestPSState struct {
+		name       string
+		highestSeq uint64
+		atHighest  []penlock.PortShareAttestation
+	}
+	byKey := make(map[string]*highestPSState)
+	inspectLocal := func(b64 string) {
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil {
+			return
+		}
+		ps, aerr := penlock.DecodePortShareAttestation(raw)
+		if aerr != nil || len(ps.Delegation) != 0 || ps.PenZone != snap.PenZone || !bytes.Equal(ps.TKAStateID, snap.TKAStateID[:]) {
+			return
+		}
+		if len(ps.TKAHead) != penlock.HashSize || len(ps.SignerKeyID) != penlock.PubKeySize {
+			return
+		}
+		if ps.SubPenSlug != slug || penlock.ValidatePortShareNameForOwner(slug, ps.Name) != nil {
+			return
+		}
+		var head32 [penlock.HashSize]byte
+		copy(head32[:], ps.TKAHead)
+		if !snap.IsOnCanonicalChain(head32) {
+			return
+		}
+		var sk [penlock.PubKeySize]byte
+		copy(sk[:], ps.SignerKeyID)
+		pub, kerr := snap.ActiveKey(sk)
+		if kerr != nil || ps.VerifySignature(pub) != nil {
+			return
+		}
+		key := ps.CanonicalKey()
+		if rev.IsPortShareRevoked(key, ps.ShareSeq) || rev.IsMemberPermanentlyRevoked(ps.MemberID) {
+			return
+		}
+		st := byKey[key]
+		if st == nil {
+			st = &highestPSState{name: ps.Name, highestSeq: ps.ShareSeq, atHighest: []penlock.PortShareAttestation{ps}}
+			byKey[key] = st
+			return
+		}
+		if ps.ShareSeq > st.highestSeq {
+			st.highestSeq = ps.ShareSeq
+			st.atHighest = []penlock.PortShareAttestation{ps}
+		} else if ps.ShareSeq == st.highestSeq {
+			st.atHighest = append(st.atHighest, ps)
+		}
+	}
+
+	if pin != nil {
+		for _, b64 := range pin.PortShareAttestations {
+			inspectLocal(b64)
+		}
+		for _, list := range pin.PortShareAttestationConflicts {
+			for _, b64 := range list {
+				inspectLocal(b64)
+			}
+		}
+	}
+
+	keys := make([]string, 0, len(byKey))
+	for key, st := range byKey {
+		if rp, ok := rev.RevokedPortShares[key]; ok && rp.RevokeAll {
+			continue
+		}
+		matched := false
+		for _, ps := range st.atHighest {
+			if ps.IsTombstone() {
+				continue
+			}
+			if scopeByMember {
+				if ps.MemberID == onlyMemberUID {
+					matched = true
+					break
+				}
+			} else {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			keys = append(keys, key)
+		}
+	}
+
+	slices.Sort(keys)
+	targets := make([]penlock.RevocationTarget, 0, len(keys))
+	for _, key := range keys {
+		st := byKey[key]
+		maxSeq := st.highestSeq
+		if pin != nil && pin.MinObservedPortShareSeq[key] > maxSeq {
+			maxSeq = pin.MinObservedPortShareSeq[key]
+		}
+		if maxSeq >= math.MaxInt64 {
+			return nil, fmt.Errorf("share_seq for %s reached maximum int64 ceiling", key)
+		}
+		next := maxSeq + 1
+		if minRev := rev.RevokedPortShares[key].MinShareSeq; minRev > next {
+			if minRev > math.MaxInt64 {
+				return nil, fmt.Errorf("min_share_seq for %s reached maximum int64 ceiling", key)
+			}
+			next = minRev
+		}
+		if next == 0 || next > math.MaxInt64 {
+			return nil, fmt.Errorf("invalid revocation share_seq %d for %s", next, key)
+		}
+		targets = append(targets, penlock.RevocationTarget{
+			TargetType:  penlock.RevTargetPortShare,
+			SubPenSlug:  slug,
+			ShareName:   st.name,
+			MinShareSeq: next,
 		})
 	}
 	return targets, nil
@@ -1590,13 +1773,17 @@ func (a *Agent) executeDashboardSubPenRemoveMember(
 	slices.Sort(memberIDs)
 	memberIDs = slices.Compact(memberIDs)
 
-	// SP-CRIT-02 + R2-3: Compute site revocation targets strictly from locally
-	// verified SiteAttestations / SiteAttestationConflicts where targetMemberUID
-	// owns the highest non-revoked SiteSeq (fail closed on sequence errors —
-	// never default MinSiteSeq to 0).
+	// SP-CRIT-02 + R2-3 + GS-HIGH-14: Compute site & port-share revocation targets
+	// strictly from locally verified attestations / conflicts where targetMemberUID
+	// owns the highest non-revoked sequence (fail closed on sequence errors —
+	// never default MinSiteSeq / MinShareSeq to 0).
 	siteRevTargets, siteErr := collectReleasedSiteRevTargets(pin, snap, rev, a.Cfg.Zone, slug, true, targetMemberUID)
 	if siteErr != nil {
 		return nil, http.StatusConflict, &DashboardRemoteErrorResp{Error: siteErr.Error()}
+	}
+	portShareRevTargets, psErr := collectReleasedPortShareRevTargets(pin, snap, rev, slug, true, targetMemberUID)
+	if psErr != nil {
+		return nil, http.StatusConflict, &DashboardRemoteErrorResp{Error: psErr.Error()}
 	}
 
 	// R2-4: On non-forced remove, check local verified PinState first (409
@@ -1633,7 +1820,7 @@ func (a *Agent) executeDashboardSubPenRemoveMember(
 	// Commit Pen Lock (MergeLocalSubPenPolicy + revlog + PushStateToControl).
 	// On force==true this runs BEFORE control DELETE ...?force=1; on force==false
 	// this runs AFTER control DELETE ...?force=0 succeeded (or returned 404).
-	if targetWasInPolicy || len(siteRevTargets) > 0 || !slices.Equal(memberIDs, curRes.Policy.MemberIDs) {
+	if targetWasInPolicy || len(siteRevTargets) > 0 || len(portShareRevTargets) > 0 || !slices.Equal(memberIDs, curRes.Policy.MemberIDs) {
 		policySeq = a.PenLockMgr.NextSubPenPolicySeq(slug)
 		var serr error
 		rawPolicy, serr = penlock.SignSubPenPolicy(edPriv, penlock.SubPenPolicy{
@@ -1655,7 +1842,7 @@ func (a *Agent) executeDashboardSubPenRemoveMember(
 		}
 
 		contentHash := penlock.SubPenContentHash(a.Cfg.Zone, slug, memberIDs)
-		revTargets := make([]penlock.RevocationTarget, 0, 1+len(siteRevTargets))
+		revTargets := make([]penlock.RevocationTarget, 0, 1+len(siteRevTargets)+len(portShareRevTargets))
 		revTargets = append(revTargets, penlock.RevocationTarget{
 			TargetType:    penlock.RevTargetSubPen,
 			SubPenSlug:    slug,
@@ -1663,6 +1850,7 @@ func (a *Agent) executeDashboardSubPenRemoveMember(
 			MinPolicyHash: contentHash[:],
 		})
 		revTargets = append(revTargets, siteRevTargets...)
+		revTargets = append(revTargets, portShareRevTargets...)
 
 		allRevSynced := true
 		for i := 0; i < len(revTargets); i += 128 {
@@ -1794,6 +1982,10 @@ func (a *Agent) executeDashboardSubPenDelete(
 	if siteErr != nil {
 		return nil, http.StatusConflict, &DashboardRemoteErrorResp{Error: siteErr.Error()}
 	}
+	portShareRevTargets, psErr := collectReleasedPortShareRevTargets(pin, snap, rev, slug, false, "")
+	if psErr != nil {
+		return nil, http.StatusConflict, &DashboardRemoteErrorResp{Error: psErr.Error()}
+	}
 
 	// R2-4: On non-forced delete, check local verified PinState first (409
 	// mutating nothing). When local PinState has zero active shares, call
@@ -1831,6 +2023,7 @@ func (a *Agent) executeDashboardSubPenDelete(
 		})
 	}
 	revTargets = append(revTargets, siteRevTargets...)
+	revTargets = append(revTargets, portShareRevTargets...)
 
 	// Commit Pen Lock tombstone + local PinState site revocations.
 	// On force==true this runs BEFORE control DELETE ...?force=1; on force==false

@@ -134,6 +134,7 @@ type cliHandlers struct {
 	lock          lockService
 	penView       penViewService
 	servers       serversClient
+	tunnel        tunnelService
 	bridge        func(bo bridge.Options) error
 	agent         func(dir string) error
 	agentLogout   func(dir string)
@@ -199,6 +200,7 @@ func defaultCLIHandlers() cliHandlers {
 		lock:      newDefaultLockService(),
 		penView:   newDefaultPenViewService(),
 		servers:   newDefaultServersClient(),
+		tunnel:    newDefaultTunnelService(),
 		bridge:    bridge.RunCommand,
 		agent: func(dir string) error {
 			return agent.RunWithOptions(dir, agent.RunOptions{
@@ -381,6 +383,7 @@ func newRootCmd(h cliHandlers) *cobra.Command {
 	)
 	inGroup(groupHosting,
 		newShareCmd(h, &o),
+		newTunnelCmd(h, u),
 	)
 	inGroup(groupMachine,
 		newStartCmd(h, &o),

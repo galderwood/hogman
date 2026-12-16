@@ -3,9 +3,12 @@
 /.github/                              @celtiberi
 /deploy/release.sh                     @celtiberi
 /deploy/build-bins.sh                  @celtiberi
-/deploy/check-workflows.py             @celtiberi
-/deploy/core-ci-green.sh               @celtiberi
-/deploy/test-core-ci-green.sh          @celtiberi
+/deploy/check-workflows.py               @celtiberi
+/deploy/core-ci-green.sh                 @celtiberi
+/deploy/test-core-ci-green.sh            @celtiberi
+/deploy/working-docs-bypass.json         @celtiberi
+/deploy/verify-working-docs-backstop.py  @celtiberi
+/deploy/test-working-docs-backstop.py    @celtiberi
 /core/build-tags-allowlist.txt           @celtiberi
 /core/registrar-build-tags-allowlist.txt @celtiberi
 /core/mobile-build-tags-allowlist.txt    @celtiberi

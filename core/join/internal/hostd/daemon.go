@@ -13,25 +13,31 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
+	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 
 	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/bridge"
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
+	"github.com/galderwood/hogman/core/join/internal/link"
 	"github.com/galderwood/hogman/core/join/internal/mesh"
 	"github.com/galderwood/hogman/core/join/internal/peerstatus"
 	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	penlockrt "github.com/galderwood/hogman/core/join/internal/penlock/runtime"
 	"github.com/galderwood/hogman/core/join/internal/penlock/verify"
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 )
@@ -152,6 +158,7 @@ type PenRuntimeOpener func(ctx context.Context, params PenRuntimeOpenParams) (Pe
 // DaemonConfig configures a multi-pen multiplexed hostd Daemon.
 type DaemonConfig struct {
 	HostsBase      string
+	ConfigBase     string
 	ConsoleHandler http.Handler
 	RouterCfg      RouterConfig
 	Logger         *slog.Logger
@@ -195,7 +202,72 @@ type PenSummary struct {
 	DeviceSAS            string                `json:"device_sas,omitempty"`
 	ConsoleSiteSAS       string                `json:"console_site_sas,omitempty"`
 	Shares               []ShareSpec           `json:"shares,omitempty"`
+	PortShares           []PortShareSpec       `json:"port_shares,omitempty"`
 	PendingSiteApprovals []PendingSiteApproval `json:"pending_site_approvals,omitempty"`
+}
+
+// PortConfirmationError is returned when a port share targets a sensitive port
+// (11434, 25575, 1080, 3128, 8118) without ConfirmPort == true.
+type PortConfirmationError struct {
+	Port  uint16
+	Label string
+	Code  string
+	Msg   string
+}
+
+func (e *PortConfirmationError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Msg
+}
+
+func (e *PortConfirmationError) Unwrap() error {
+	return portshare.ErrPortConfirmationRequired
+}
+
+// PortShareRequest carries parameters for Daemon.EnsurePortShare.
+type PortShareRequest struct {
+	Name               string   `json:"name"`
+	SubPen             string   `json:"subpen,omitempty"`
+	Proto              string   `json:"proto"`
+	Ports              []uint16 `json:"ports"`
+	Note               string   `json:"note,omitempty"`
+	AllowFragmentedUDP bool     `json:"allow_fragmented_udp,omitempty"`
+	ConfirmPort        bool     `json:"confirm_port,omitempty"`
+}
+
+// PendingPortShareApproval describes the out-of-band Pen Lock approval required
+// for a newly added port share on a locked pen.
+type PendingPortShareApproval struct {
+	Name              string `json:"name"`
+	SubPen            string `json:"subpen,omitempty"`
+	NodePubKeyHex     string `json:"node_pubkey_hex"`
+	PortShareSAS      string `json:"port_share_sas,omitempty"`
+	PortShareSASCode  string `json:"port_share_sas_code,omitempty"`
+	PortShareSASWords string `json:"port_share_sas_words,omitempty"`
+	ApproveCmd        string `json:"approve_cmd"`
+}
+
+// PortShareEnsureResult is returned by Daemon.EnsurePortShare.
+type PortShareEnsureResult struct {
+	PortShare                PortShareSpec             `json:"port_share"`
+	Running                  bool                      `json:"running"`
+	ActiveFlows              int                       `json:"active_flows"`
+	NeedsPenLockApproval     bool                      `json:"needs_pen_lock_approval,omitempty"`
+	ApproveCmd               string                    `json:"approve_cmd,omitempty"`
+	PendingPortShareApproval *PendingPortShareApproval `json:"pending_port_share_approval,omitempty"`
+}
+
+// PortShareStatus is a live status snapshot for one configured port share.
+type PortShareStatus struct {
+	Zone                 string        `json:"zone"`
+	PortShare            PortShareSpec `json:"port_share"`
+	Running              bool          `json:"running"`
+	ActiveFlows          int           `json:"active_flows"`
+	PenLocked            bool          `json:"pen_locked,omitempty"`
+	NeedsPenLockApproval bool          `json:"needs_pen_lock_approval,omitempty"`
+	ApproveCmd           string        `json:"approve_cmd,omitempty"`
 }
 
 // PendingSiteApproval describes the out-of-band Pen Lock approval required for
@@ -226,17 +298,19 @@ type penRunner struct {
 	runtime      PenRuntime
 	certs        *MultiCertManager
 	router       *Router
+	portShareSrv *portShareServer
 	proofs       *hostProofStore
 	subPenCache  *unlockedSubPenCache
 	onDemandSync *share.PenLockOnDemandSyncGate
 	ln           net.Listener
 	httpSrv      *http.Server
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	serveDone chan struct{}
-	watchDone chan struct{}
-	deferDone chan struct{}
+	ctx        context.Context
+	cancel     context.CancelFunc
+	serveDone  chan struct{}
+	watchDone  chan struct{}
+	deferDone  chan struct{}
+	netmapDone chan struct{}
 
 	stopServingOnce sync.Once
 	closeOnce       sync.Once
@@ -248,6 +322,9 @@ func (r *penRunner) stopServing() {
 		return
 	}
 	r.stopServingOnce.Do(func() {
+		if r.portShareSrv != nil {
+			r.portShareSrv.Close()
+		}
 		if r.httpSrv != nil {
 			_ = r.httpSrv.Close()
 		}
@@ -272,6 +349,9 @@ func (r *penRunner) close() error {
 			r.cancel()
 		}
 		r.stopServing()
+		if r.netmapDone != nil {
+			<-r.netmapDone
+		}
 		if r.watchDone != nil {
 			<-r.watchDone
 		}
@@ -293,6 +373,7 @@ func (r *penRunner) close() error {
 // optional Pen Lock verification + :41645 revlog gossip per connected pen).
 type Daemon struct {
 	hostsBase                   string
+	configBase                  string
 	routerCfg                   RouterConfig
 	logger                      *slog.Logger
 	now                         func() time.Time
@@ -301,6 +382,7 @@ type Daemon struct {
 	newHostCertManager          func(share.ACMEConfig) (HostCertHandle, error)
 	deferredConsoleRetryInitial time.Duration
 	deferredConsoleRetryMax     time.Duration
+	portShareBudget             *portShareBudget
 
 	// Lock hierarchy: opMu MUST always be acquired before mu.
 	// mu is NEVER held across network, filesystem, or PenRuntime calls.
@@ -351,15 +433,24 @@ func NewDaemon(cfg DaemonConfig) (*Daemon, error) {
 		usingDefault = true
 	}
 
+	cleanConfigBase := ""
+	if strings.TrimSpace(cfg.ConfigBase) != "" {
+		cleanConfigBase = filepath.Clean(cfg.ConfigBase)
+	} else if usingDefault {
+		cleanConfigBase = filepath.Clean(state.ConfigBase())
+	}
+
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	return &Daemon{
 		hostsBase:          cleanBase,
+		configBase:         cleanConfigBase,
 		routerCfg:          normalizeRouterConfig(cfg.RouterCfg),
 		logger:             logger,
 		now:                nowFn,
 		openPenRuntime:     opener,
 		usingDefaultRT:     usingDefault,
 		newHostCertManager: cfg.NewHostCertManager,
+		portShareBudget:    newPortShareBudget(defaultMaxDaemonUDPFlows, defaultMaxDaemonTCPConns, currentNofileLimit()),
 		lifeCtx:            lifeCtx,
 		lifeCancel:         lifeCancel,
 		consoleHandler:     cfg.ConsoleHandler,
@@ -636,6 +727,7 @@ func (d *Daemon) startPersistedPenRunner(
 	router.SetZone(cfg.Zone)
 	var subPenCache *unlockedSubPenCache
 	var onDemandSync *share.PenLockOnDemandSyncGate
+	var psSrvPtr atomic.Pointer[portShareServer]
 	if verifier == nil || !verifier.IsLocked() {
 		subPenCache = newUnlockedSubPenCache(
 			cfg.Zone,
@@ -643,6 +735,9 @@ func (d *Daemon) startPersistedPenRunner(
 			d.now,
 			func() {
 				router.SweepUnlockedSubPenSessions(subPenCache.IsHandleAllowedCached, subPenCache.KnownSubPenForLabel)
+				if ps := psSrvPtr.Load(); ps != nil {
+					ps.SweepUnlockedSubPen()
+				}
 			},
 			func() bool {
 				return d.hasSubPenShares(cfg.Zone)
@@ -702,7 +797,7 @@ func (d *Daemon) startPersistedPenRunner(
 		}
 	}
 
-	runner, err := d.launchPenRunner(cfg.Zone, penDir, cfg.OwnerMemberUID, rt, certs, router, subPenCache, onDemandSync)
+	runner, err := d.launchPenRunner(cfg.Zone, penDir, cfg.OwnerMemberUID, cfg.PortShares, rt, certs, router, subPenCache, &psSrvPtr, onDemandSync)
 	if err != nil {
 		cleanupAll()
 		return nil, false, err
@@ -725,6 +820,11 @@ func (d *Daemon) hasSubPenShares(zone string) bool {
 	}
 	for _, sh := range ps.Shares {
 		if sh.SubPen != "" || share.ExtractRouteSubPenLabel(sh.FQDN, zone) != "" {
+			return true
+		}
+	}
+	for _, psh := range ps.PortShares {
+		if psh.SubPen != "" {
 			return true
 		}
 	}
@@ -764,6 +864,14 @@ func (d *Daemon) KnownSubPenForLabel(zone, label string) bool {
 				break
 			}
 		}
+		if !hasConfigured {
+			for _, psh := range ps.PortShares {
+				if strings.EqualFold(psh.SubPen, normLabel) {
+					hasConfigured = true
+					break
+				}
+			}
+		}
 	}
 	d.mu.RUnlock()
 	if hasConfigured {
@@ -786,10 +894,12 @@ func (d *Daemon) launchPenRunner(
 	zone string,
 	penDir string,
 	ownerMemberUID string,
+	initialPortShares []PortShareSpec,
 	rt PenRuntime,
 	certs *MultiCertManager,
 	router *Router,
 	subPenCache *unlockedSubPenCache,
+	psSrvPtr *atomic.Pointer[portShareServer],
 	onDemandSync *share.PenLockOnDemandSyncGate,
 ) (*penRunner, error) {
 	d.mu.RLock()
@@ -810,11 +920,42 @@ func (d *Daemon) launchPenRunner(
 		shareVerifier = verifier
 	}
 	selfPub, _ := rt.NodePublicKey()
+	lookup := rt.PeerLookup()
+
+	psCfg := portShareServerConfig{
+		Zone:            zone,
+		SelfNodePubKey:  selfPub,
+		Verifier:        verifier,
+		Lookup:          lookup,
+		SubPenCache:     subPenCache,
+		OnDemandSync:    onDemandSync,
+		Budget:          d.portShareBudget,
+		InternalPortsFn: d.collectInternalPorts,
+		Now:             d.now,
+		Logger:          d.logger,
+	}
+	psrt, hasPSRT := rt.(portShareRuntime)
+	if hasPSRT {
+		psCfg.StatusFn = psrt.Status
+		psCfg.PingDisco = psrt.PingDisco
+		psCfg.ListenUDP = psrt.ListenPortShareUDP
+	}
+	portShareSrv := newPortShareServer(runCtx, psCfg)
+	for _, ps := range initialPortShares {
+		portShareSrv.SetRoute(ps)
+	}
+	if psSrvPtr != nil {
+		psSrvPtr.Store(portShareSrv)
+	}
+
 	onLockedSweep := func() {
-		router.SweepRevokedSessionsWithSelf(shareVerifier, selfPub, d.now().Unix())
+		nowUnix := d.now().Unix()
+		router.SweepRevokedSessionsWithSelf(shareVerifier, selfPub, nowUnix)
+		portShareSrv.SweepLocked(nowUnix)
 	}
 	subPenNotifyHandler := newSubPenNotifyHTTPHandler(rt, ownerMemberUID, subPenCache, onLockedSweep, d.now)
 	if err := rt.StartWGInternalServer(runCtx, hostProofHandler, subPenNotifyHandler); err != nil {
+		portShareSrv.Close()
 		runCancel()
 		return nil, fmt.Errorf("hostd: start internal WireGuard listener for %s: %w", zone, err)
 	}
@@ -824,17 +965,57 @@ func (d *Daemon) launchPenRunner(
 			onLockedSweep,
 			func() {
 				router.CloseAllSessions()
+				portShareSrv.CloseAllSessions()
 			},
 		)
 	}
+
+	var netmapDone chan struct{}
+	if hasPSRT {
+		psTCP, err := psrt.ListenPortShareTCP()
+		if err != nil {
+			portShareSrv.Close()
+			runCancel()
+			return nil, fmt.Errorf("hostd: listen port-share TCP :%d for %s: %w", portshare.MuxPort, zone, err)
+		}
+		var psUDP net.PacketConn
+		selfV4, hasSelfV4 := psrt.SelfMeshIPv4()
+		if hasSelfV4 {
+			psUDP, err = psrt.ListenPortShareUDP(selfV4)
+			if err != nil {
+				_ = psTCP.Close()
+				portShareSrv.Close()
+				runCancel()
+				return nil, fmt.Errorf("hostd: listen port-share UDP %s:%d for %s: %w", selfV4, portshare.MuxPort, zone, err)
+			}
+		}
+		if err := portShareSrv.Start(psTCP, psUDP, selfV4); err != nil {
+			_ = psTCP.Close()
+			if psUDP != nil {
+				_ = psUDP.Close()
+			}
+			portShareSrv.Close()
+			runCancel()
+			return nil, fmt.Errorf("hostd: start port-share server for %s: %w", zone, err)
+		}
+		netmapDone = make(chan struct{})
+		go func() {
+			defer close(netmapDone)
+			_ = psrt.WatchNetmapChanges(runCtx, portShareSrv.HandleNetmapEvent)
+		}()
+	}
+
 	if subPenCache != nil {
 		go subPenCache.runPeriodic(runCtx)
 	}
-	lookup := rt.PeerLookup()
 	tlsCfg := WrapTLSConfigWithPeerPin(certs.TLSConfig(), shareVerifier, lookup)
 	ln, err := rt.ListenTLS(tlsCfg.Clone())
 	if err != nil {
 		runCancel()
+		portShareSrv.Close()
+		if netmapDone != nil {
+			<-netmapDone
+		}
 		return nil, fmt.Errorf("hostd: listen TLS for %s: %w", zone, err)
 	}
 
@@ -849,6 +1030,7 @@ func (d *Daemon) launchPenRunner(
 		runtime:      rt,
 		certs:        certs,
 		router:       router,
+		portShareSrv: portShareSrv,
 		proofs:       proofs,
 		subPenCache:  subPenCache,
 		onDemandSync: onDemandSync,
@@ -857,6 +1039,7 @@ func (d *Daemon) launchPenRunner(
 		ctx:          runCtx,
 		cancel:       runCancel,
 		serveDone:    serveDone,
+		netmapDone:   netmapDone,
 	}
 
 	go func() {
@@ -1231,6 +1414,7 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 	router.SetZone(normZone)
 	var subPenCache *unlockedSubPenCache
 	var onDemandSync *share.PenLockOnDemandSyncGate
+	var psSrvPtr atomic.Pointer[portShareServer]
 	if verifier == nil || !verifier.IsLocked() {
 		subPenCache = newUnlockedSubPenCache(
 			normZone,
@@ -1238,6 +1422,9 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 			d.now,
 			func() {
 				router.SweepUnlockedSubPenSessions(subPenCache.IsHandleAllowedCached, subPenCache.KnownSubPenForLabel)
+				if ps := psSrvPtr.Load(); ps != nil {
+					ps.SweepUnlockedSubPen()
+				}
 			},
 			func() bool {
 				return d.hasSubPenShares(normZone)
@@ -1264,7 +1451,7 @@ func (d *Daemon) ConnectPen(ctx context.Context, req ConnectRequest) (*PenSummar
 		}
 	}
 
-	runner, err = d.launchPenRunner(normZone, penDir, penCfg.OwnerMemberUID, rt, certs, router, subPenCache, onDemandSync)
+	runner, err = d.launchPenRunner(normZone, penDir, penCfg.OwnerMemberUID, penCfg.PortShares, rt, certs, router, subPenCache, &psSrvPtr, onDemandSync)
 	if err != nil {
 		return nil, err
 	}
@@ -2285,6 +2472,578 @@ func (d *Daemon) StopShare(ctx context.Context, zone, fqdn string) error {
 	return errors.Join(certErr, apiErr)
 }
 
+// collectInternalPorts dynamically gathers currently configured Hogman
+// proxy, console, dashboard, penlock, and hostd IPC loopback ports (never
+// statically banning 17000-26999, which would break Minecraft 25565 and
+// Bedrock 19132). Fails closed if any discovered internal *.addr file is
+// symlinked, non-regular, oversized, unreadable, or malformed.
+func (d *Daemon) collectInternalPorts() (map[uint16]bool, error) {
+	ports := make(map[uint16]bool)
+	if d == nil {
+		return ports, nil
+	}
+	var roots []string
+	if d.hostsBase != "" {
+		roots = append(roots, d.hostsBase)
+	}
+	if d.configBase != "" {
+		roots = append(roots, d.configBase)
+	}
+	if len(roots) > 0 {
+		discovered, err := state.CollectInstalledInternalPortsStrict(roots...)
+		if err != nil {
+			return nil, err
+		}
+		for p := range discovered {
+			ports[p] = true
+		}
+	}
+	if addr := d.IPCAddr(); strings.HasPrefix(addr, "tcp:") {
+		_, pStr, err := net.SplitHostPort(strings.TrimPrefix(addr, "tcp:"))
+		if err == nil {
+			if n, perr := strconv.Atoi(pStr); perr == nil && n >= 1 && n <= 65535 {
+				ports[uint16(n)] = true
+			}
+		}
+	}
+	return ports, nil
+}
+
+// EnsurePortShare validates, registers on control via POST /api/port-shares,
+// persists to pen.json, updates the live :41646 router table, and returns live
+// status plus any required Pen Lock approval command.
+func (d *Daemon) EnsurePortShare(ctx context.Context, zone string, req PortShareRequest) (*PortShareEnsureResult, error) {
+	if d == nil {
+		return nil, ErrDaemonClosed
+	}
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+
+	normZone, err := lifecycleNormalizeZone(zone)
+	if err != nil {
+		return nil, err
+	}
+
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return nil, ErrDaemonClosed
+	}
+	penState, exists := d.state.Pens[normZone]
+	if !exists || penState == nil {
+		d.mu.RUnlock()
+		return nil, fmt.Errorf("%w: %s", ErrPenNotFound, normZone)
+	}
+	penCfg := clonePenConfig(d.configs[normZone])
+	runner := d.runners[normZone]
+	nextState := d.state.Clone()
+	existingPortShares := make(map[string]PortShareSpec, len(penState.PortShares))
+	configuredSubPens := make(map[string]struct{})
+	for _, sh := range penState.Shares {
+		if sh.SubPen != "" {
+			configuredSubPens[strings.ToLower(sh.SubPen)] = struct{}{}
+		}
+	}
+	for k, ps := range penState.PortShares {
+		existingPortShares[k] = ps.Clone()
+		if ps.SubPen != "" {
+			configuredSubPens[strings.ToLower(ps.SubPen)] = struct{}{}
+		}
+	}
+	d.mu.RUnlock()
+
+	if runner == nil || runner.runtime == nil {
+		return nil, ErrDaemonNotStarted
+	}
+
+	normSubPen := strings.ToLower(strings.TrimSpace(req.SubPen))
+	normName := strings.ToLower(strings.TrimSpace(req.Name))
+	normProto := strings.ToLower(strings.TrimSpace(req.Proto))
+	normNote := strings.TrimSpace(req.Note)
+
+	if err := penlock.ValidatePortShareNameForOwner(normSubPen, normName); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidPortShareSpec, err)
+	}
+	isKnownSubPen := func(slug string) bool {
+		if _, ok := configuredSubPens[slug]; ok {
+			return true
+		}
+		if v := runner.runtime.PenLockVerifier(); v != nil && v.IsLocked() {
+			return v.KnownSubPenForLabel(slug)
+		}
+		if runner.subPenCache != nil {
+			if !runner.subPenCache.KnownSubPenForLabel(slug) {
+				qctx, qcancel := d.operationContext(ctx)
+				_ = runner.subPenCache.RefreshCoalesced(qctx, false)
+				qcancel()
+			}
+			return runner.subPenCache.KnownSubPenForLabel(slug)
+		}
+		return false
+	}
+	if normSubPen == "" {
+		if err := checkParentPortShareSubPenCollision(normName, isKnownSubPen); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := portshare.ValidateProto(normProto); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidPortShareSpec, err)
+	}
+
+	ports := append([]uint16(nil), req.Ports...)
+	internalPorts, err := d.collectInternalPorts()
+	if err != nil {
+		return nil, fmt.Errorf("hostd: verify internal ports: %w", err)
+	}
+	if err := portshare.ValidatePortList(ports, req.ConfirmPort, internalPorts); err != nil {
+		if errors.Is(err, portshare.ErrPortConfirmationRequired) {
+			for _, p := range ports {
+				if label, ok := portshare.RequiresPortConfirmation(p); ok {
+					return nil, &PortConfirmationError{
+						Port:  p,
+						Label: label,
+						Code:  "port_confirmation_required",
+						Msg:   err.Error(),
+					}
+				}
+			}
+		}
+		return nil, fmt.Errorf("%w: %w", ErrInvalidPortShareSpec, err)
+	}
+
+	desired := PortShareSpec{
+		Name:               normName,
+		SubPen:             normSubPen,
+		Proto:              normProto,
+		Ports:              ports,
+		Note:               normNote,
+		AllowFragmentedUDP: req.AllowFragmentedUDP,
+	}
+	key := desired.CanonicalKey()
+
+	existing, hasExisting := existingPortShares[key]
+	if hasExisting &&
+		existing.ID > 0 &&
+		existing.Proto == desired.Proto &&
+		slices.Equal(existing.Ports, desired.Ports) &&
+		existing.Note == desired.Note &&
+		existing.AllowFragmentedUDP == desired.AllowFragmentedUDP {
+		if runner.portShareSrv != nil {
+			runner.portShareSrv.SetRoute(existing)
+		}
+		return d.buildPortShareEnsureResult(normZone, existing, runner), nil
+	}
+
+	opCtx, cancel := d.operationContext(ctx)
+	defer cancel()
+
+	var (
+		createdOnControlID int64
+		committed          bool
+	)
+	defer func() {
+		if committed || createdOnControlID <= 0 || runner.runtime.MeshHTTPClient() == nil {
+			return
+		}
+		rctx, rcancel := context.WithTimeout(context.Background(), hostdRollbackAPITimeout)
+		_, _ = penapi.DeletePortShare(rctx, runner.runtime.MeshHTTPClient(), normZone, createdOnControlID)
+		rcancel()
+	}()
+
+	if hc := runner.runtime.MeshHTTPClient(); hc != nil {
+		createReq := penapi.CreatePortShareReq{
+			Name:               desired.Name,
+			SubPen:             desired.SubPen,
+			Proto:              desired.Proto,
+			Ports:              desired.Ports,
+			Note:               desired.Note,
+			AllowFragmentedUDP: desired.AllowFragmentedUDP,
+			ConfirmPort:        req.ConfirmPort,
+		}
+		dto, code, cerr := penapi.CreatePortShare(opCtx, hc, normZone, createReq)
+		if cerr != nil {
+			var he *penapi.HomeAPIError
+			if errors.As(cerr, &he) && he.Status == http.StatusConflict && he.Code == "port_confirmation_required" {
+				var confPort uint16
+				var confLabel string
+				for _, p := range desired.Ports {
+					if lbl, ok := portshare.RequiresPortConfirmation(p); ok {
+						confPort = p
+						confLabel = lbl
+						break
+					}
+				}
+				return nil, &PortConfirmationError{
+					Port:  confPort,
+					Label: confLabel,
+					Code:  "port_confirmation_required",
+					Msg:   he.Msg,
+				}
+			}
+			// If updating an existing port share and control enforces unique (subpen, name),
+			// remove the previous control record and retry CreatePortShare once.
+			if hasExisting && existing.ID > 0 && code == http.StatusConflict {
+				if delCode, derr := penapi.DeletePortShare(opCtx, hc, normZone, existing.ID); derr == nil || delCode == http.StatusNotFound {
+					dto, _, cerr = penapi.CreatePortShare(opCtx, hc, normZone, createReq)
+				}
+			}
+			if cerr != nil {
+				return nil, fmt.Errorf("hostd: register port share %s on %s: %w", key, normZone, cerr)
+			}
+		}
+		if dto.ID > 0 {
+			desired.ID = dto.ID
+			createdOnControlID = dto.ID
+		}
+		if cName := strings.ToLower(strings.TrimSpace(dto.Name)); cName != "" && cName != desired.Name {
+			// Accept a control-returned rename ONLY for the delegated non-owner
+			// handle-suffix form ("<desired.Name>.<handle>") on a single-label
+			// parent-pen share; fail closed on any other rename.
+			delegatedSuffix := desired.SubPen == "" &&
+				!strings.Contains(desired.Name, ".") &&
+				strings.HasPrefix(cName, desired.Name+".")
+			if !delegatedSuffix {
+				return nil, fmt.Errorf("%w: control returned unexpected port share name %q for requested %q", ErrInvalidPortShareSpec, cName, desired.Name)
+			}
+			if err := penlock.ValidatePortShareNameForOwner(desired.SubPen, cName); err != nil {
+				return nil, fmt.Errorf("%w: control returned invalid port share name %q: %w", ErrInvalidPortShareSpec, cName, err)
+			}
+			if err := checkParentPortShareSubPenCollision(cName, isKnownSubPen); err != nil {
+				return nil, err
+			}
+			nextKey := portshare.CanonicalKey(desired.SubPen, cName)
+			if existingCollision, collides := existingPortShares[nextKey]; collides && existingCollision.CanonicalKey() != key {
+				return nil, fmt.Errorf("%w: control returned port share name %q colliding with existing share", ErrPortShareAlreadyExists, cName)
+			}
+			desired.Name = cName
+			key = nextKey
+		}
+	}
+
+	normalized, err := nextState.UpsertPortShare(normZone, desired)
+	if err != nil {
+		return nil, err
+	}
+	if err := nextState.CheckInvariants(); err != nil {
+		return nil, err
+	}
+
+	d.mu.RLock()
+	closedBeforeSave := d.closed
+	d.mu.RUnlock()
+	if closedBeforeSave {
+		return nil, ErrDaemonClosed
+	}
+
+	replaced := false
+	for i := range penCfg.PortShares {
+		if penCfg.PortShares[i].CanonicalKey() == key {
+			penCfg.PortShares[i] = normalized.Clone()
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		penCfg.PortShares = append(penCfg.PortShares, normalized.Clone())
+		sort.Slice(penCfg.PortShares, func(i, j int) bool {
+			return penCfg.PortShares[i].CanonicalKey() < penCfg.PortShares[j].CanonicalKey()
+		})
+	}
+	if err := SavePenConfig(d.hostsBase, penCfg); err != nil {
+		return nil, err
+	}
+
+	if runner.portShareSrv != nil {
+		runner.portShareSrv.SetRoute(normalized)
+	}
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, ErrDaemonClosed
+	}
+	d.state = nextState
+	d.configs[normZone] = clonePenConfig(penCfg)
+	committed = true
+	d.mu.Unlock()
+
+	if normalized.SubPen != "" && runner.subPenCache != nil {
+		go func(c *unlockedSubPenCache, runCtx context.Context) {
+			_ = c.RefreshCoalesced(runCtx, true)
+		}(runner.subPenCache, runner.ctx)
+	}
+
+	return d.buildPortShareEnsureResult(normZone, normalized, runner), nil
+}
+
+// StopPortShare removes a scoped TCP/UDP port share from zone by (subPen, name)
+// or optional control ID, immediately sweeps active TCP/UDP flows on :41646,
+// deletes the record on control via DELETE /api/port-shares/{id}, and persists pen.json.
+func (d *Daemon) StopPortShare(ctx context.Context, zone, subPen, name string, id int64) error {
+	if d == nil {
+		return ErrDaemonClosed
+	}
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+
+	normZone, err := lifecycleNormalizeZone(zone)
+	if err != nil {
+		return err
+	}
+
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return ErrDaemonClosed
+	}
+	nextState := d.state.Clone()
+	penCfg := clonePenConfig(d.configs[normZone])
+	runner := d.runners[normZone]
+	d.mu.RUnlock()
+
+	psState, exists := nextState.Pens[normZone]
+	if !exists || psState == nil {
+		return fmt.Errorf("%w: %s", ErrPenNotFound, normZone)
+	}
+
+	normSubPen := strings.ToLower(strings.TrimSpace(subPen))
+	normName := strings.ToLower(strings.TrimSpace(name))
+	if normName == "" && id > 0 {
+		for _, cand := range psState.PortShares {
+			if cand.ID == id && (normSubPen == "" || cand.SubPen == normSubPen) {
+				normSubPen = cand.SubPen
+				normName = cand.Name
+				break
+			}
+		}
+	}
+	if normName == "" {
+		return fmt.Errorf("%w: port share not found", ErrPortShareNotFound)
+	}
+	key := portshare.CanonicalKey(normSubPen, normName)
+	existing, ok := psState.PortShares[key]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrPortShareNotFound, key)
+	}
+	if id > 0 && existing.ID > 0 && existing.ID != id {
+		return fmt.Errorf("%w: id %d does not match %s", ErrPortShareNotFound, id, key)
+	}
+
+	removed, err := nextState.StopPortShare(normZone, normSubPen, normName)
+	if err != nil {
+		return err
+	}
+	if err := nextState.CheckInvariants(); err != nil {
+		return err
+	}
+
+	// Remove from live :41646 router and sweep all active TCP/UDP flows immediately.
+	if runner != nil && runner.portShareSrv != nil {
+		runner.portShareSrv.RemoveRoute(removed.SubPen, removed.Name)
+	}
+
+	deleteID := removed.ID
+	if deleteID <= 0 && id > 0 {
+		deleteID = id
+	}
+	var apiErr error
+	if deleteID > 0 && runner != nil && runner.runtime != nil && runner.runtime.MeshHTTPClient() != nil {
+		opCtx, cancel := d.operationContext(ctx)
+		code, derr := penapi.DeletePortShare(opCtx, runner.runtime.MeshHTTPClient(), normZone, deleteID)
+		cancel()
+		if derr != nil && code != http.StatusNotFound {
+			apiErr = fmt.Errorf("hostd: delete port share %d on %s: %w", deleteID, normZone, derr)
+		}
+	}
+
+	if penCfg != nil {
+		filtered := make([]PortShareSpec, 0, len(penCfg.PortShares))
+		for _, ps := range penCfg.PortShares {
+			if ps.CanonicalKey() != key {
+				filtered = append(filtered, ps)
+			}
+		}
+		penCfg.PortShares = filtered
+		if err := SavePenConfig(d.hostsBase, penCfg); err != nil {
+			return errors.Join(err, apiErr)
+		}
+	}
+
+	d.mu.Lock()
+	if !d.closed {
+		d.state = nextState
+		if penCfg != nil {
+			d.configs[normZone] = clonePenConfig(penCfg)
+		}
+	}
+	d.mu.Unlock()
+
+	return apiErr
+}
+
+// ListPortShares returns a sorted live snapshot of configured port shares for
+// zone (or across all connected pens when zone is empty).
+func (d *Daemon) ListPortShares(zone string) []PortShareStatus {
+	if d == nil {
+		return []PortShareStatus{}
+	}
+	var filterZone string
+	if strings.TrimSpace(zone) != "" {
+		z, err := lifecycleNormalizeZone(zone)
+		if err != nil {
+			return []PortShareStatus{}
+		}
+		filterZone = z
+	}
+
+	d.mu.RLock()
+	type snapPen struct {
+		zone      string
+		penLocked bool
+		specs     []PortShareSpec
+		runner    *penRunner
+	}
+	var pens []snapPen
+	for z, ps := range d.state.Pens {
+		if ps == nil {
+			continue
+		}
+		if filterZone != "" && z != filterZone {
+			continue
+		}
+		specs := make([]PortShareSpec, 0, len(ps.PortShares))
+		for _, item := range ps.PortShares {
+			specs = append(specs, item.Clone())
+		}
+		sort.Slice(specs, func(i, j int) bool {
+			return specs[i].CanonicalKey() < specs[j].CanonicalKey()
+		})
+		pens = append(pens, snapPen{
+			zone:      z,
+			penLocked: ps.PenLocked,
+			specs:     specs,
+			runner:    d.runners[z],
+		})
+	}
+	d.mu.RUnlock()
+
+	sort.Slice(pens, func(i, j int) bool { return pens[i].zone < pens[j].zone })
+
+	out := make([]PortShareStatus, 0)
+	for _, p := range pens {
+		for _, spec := range p.specs {
+			running := p.runner != nil && (p.runner.portShareSrv != nil && p.runner.portShareSrv.Running() || p.runner.runtime != nil)
+			activeFlows := 0
+			if p.runner != nil && p.runner.portShareSrv != nil {
+				activeFlows = p.runner.portShareSrv.ActiveFlowsForShare(spec.SubPen, spec.Name)
+			}
+			var needsApproval bool
+			var approveCmd string
+			if p.runner != nil && p.runner.runtime != nil {
+				if pending := d.checkPendingPortShareApproval(p.zone, spec, p.runner.runtime); pending != nil {
+					needsApproval = true
+					approveCmd = pending.ApproveCmd
+				}
+			}
+			out = append(out, PortShareStatus{
+				Zone:                 p.zone,
+				PortShare:            spec,
+				Running:              running,
+				ActiveFlows:          activeFlows,
+				PenLocked:            p.penLocked,
+				NeedsPenLockApproval: needsApproval,
+				ApproveCmd:           approveCmd,
+			})
+		}
+	}
+	return out
+}
+
+func (d *Daemon) buildPortShareEnsureResult(zone string, spec PortShareSpec, runner *penRunner) *PortShareEnsureResult {
+	running := runner != nil && (runner.portShareSrv != nil && runner.portShareSrv.Running() || runner.runtime != nil)
+	activeFlows := 0
+	if runner != nil && runner.portShareSrv != nil {
+		activeFlows = runner.portShareSrv.ActiveFlowsForShare(spec.SubPen, spec.Name)
+	}
+	res := &PortShareEnsureResult{
+		PortShare:   spec.Clone(),
+		Running:     running,
+		ActiveFlows: activeFlows,
+	}
+	if runner != nil && runner.runtime != nil {
+		if pending := d.checkPendingPortShareApproval(zone, spec, runner.runtime); pending != nil {
+			res.NeedsPenLockApproval = true
+			res.ApproveCmd = pending.ApproveCmd
+			res.PendingPortShareApproval = pending
+		}
+	}
+	return res
+}
+
+func (d *Daemon) checkPendingPortShareApproval(zone string, spec PortShareSpec, rt PenRuntime) *PendingPortShareApproval {
+	if rt == nil {
+		return nil
+	}
+	verifier := rt.PenLockVerifier()
+	if verifier == nil || !verifier.IsLocked() {
+		return nil
+	}
+	nodePub, err := rt.NodePublicKey()
+	if err != nil || nodePub == ([penlock.PubKeySize]byte{}) {
+		return nil
+	}
+	if resolver, ok := verifier.(portShareAttestationResolver); ok {
+		if vp, rerr := resolver.ResolveVerifiedPortShare(spec.SubPen, spec.Name, d.now().Unix()); rerr == nil &&
+			!vp.IsTombstone &&
+			vp.NodePubKey == nodePub &&
+			vp.Attestation.Proto == spec.Proto &&
+			slices.Equal(vp.Attestation.Ports, spec.Ports) {
+			return nil
+		}
+	}
+	nodePubHex := hex.EncodeToString(nodePub[:])
+	pending := &PendingPortShareApproval{
+		Name:          spec.Name,
+		SubPen:        spec.SubPen,
+		NodePubKeyHex: nodePubHex,
+	}
+	cmd := fmt.Sprintf("hogman lock approve-port-share %s", spec.Name)
+	if spec.SubPen != "" {
+		cmd += " --subpen " + spec.SubPen
+	}
+	if stateID, serr := verifier.TKAStateID(); serr == nil && stateID != ([penlock.StateIDSize]byte{}) {
+		if sas, sasErr := penlock.ComputePortShareSAS(zone, stateID, nodePub, spec.SubPen, spec.Name, spec.Proto, spec.Ports); sasErr == nil {
+			pending.PortShareSAS = sas.String()
+			pending.PortShareSASCode = sas.Numeric
+			pending.PortShareSASWords = sas.WordsString()
+			cmd += " --sas " + sas.Numeric
+		}
+	}
+	if zone != "" {
+		cmd += " --pen " + zone
+	}
+	pending.ApproveCmd = cmd
+	return pending
+}
+
+// FormatPortShareUnshareCmd returns the out-of-band Pen Lock unshare command
+// for removing a port share attestation on a locked pen.
+func FormatPortShareUnshareCmd(zone, subPen, name string) string {
+	normName := strings.ToLower(strings.TrimSpace(name))
+	if normName == "" {
+		return ""
+	}
+	cmd := fmt.Sprintf("hogman share stop %s", normName)
+	if sp := strings.ToLower(strings.TrimSpace(subPen)); sp != "" {
+		cmd += " --subpen " + sp
+	}
+	if z := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zone), ".")); z != "" {
+		cmd += " --pen " + z
+	}
+	return cmd
+}
+
 // Status returns a point-in-time snapshot of all connected pens, primary pen
 // selection, console metadata, SAS codes, and active shares.
 func (d *Daemon) Status() DaemonStatus {
@@ -2405,6 +3164,14 @@ func (d *Daemon) buildPenSummary(ps *PenState, runner *penRunner) *PenSummary {
 	}
 	sort.Slice(shares, func(i, j int) bool { return shares[i].FQDN < shares[j].FQDN })
 
+	portShares := make([]PortShareSpec, 0, len(ps.PortShares))
+	for _, psh := range ps.PortShares {
+		portShares = append(portShares, psh.Clone())
+	}
+	sort.Slice(portShares, func(i, j int) bool {
+		return portShares[i].CanonicalKey() < portShares[j].CanonicalKey()
+	})
+
 	sum := &PenSummary{
 		Zone:           ps.Zone,
 		Running:        runner != nil,
@@ -2415,6 +3182,7 @@ func (d *Daemon) buildPenSummary(ps *PenState, runner *penRunner) *PenSummary {
 		ConsoleEnabled: ps.ConsoleEnabled,
 		PendingConsole: pendingConsole,
 		Shares:         shares,
+		PortShares:     portShares,
 	}
 
 	if runner == nil || runner.runtime == nil {
@@ -3174,6 +3942,12 @@ func clonePenConfig(c *PenConfig) *PenConfig {
 	if len(c.Shares) > 0 {
 		cp.Shares = append([]ShareSpec(nil), c.Shares...)
 	}
+	if len(c.PortShares) > 0 {
+		cp.PortShares = make([]PortShareSpec, len(c.PortShares))
+		for i, ps := range c.PortShares {
+			cp.PortShares[i] = ps.Clone()
+		}
+	}
 	return &cp
 }
 
@@ -3185,6 +3959,10 @@ func clonePenState(ps *PenState) *PenState {
 	cp.Shares = make(map[string]ShareSpec, len(ps.Shares))
 	for k, v := range ps.Shares {
 		cp.Shares[k] = v
+	}
+	cp.PortShares = make(map[string]PortShareSpec, len(ps.PortShares))
+	for k, v := range ps.PortShares {
+		cp.PortShares[k] = v.Clone()
 	}
 	return &cp
 }
@@ -3236,6 +4014,13 @@ func (a *penLockManagerAdapter) KnownSubPenForLabel(label string) bool {
 		return false
 	}
 	return a.mgr.KnownSubPenForLabel(label)
+}
+
+func (a *penLockManagerAdapter) IsVerifiedMemberHandle(label string) bool {
+	if a == nil || a.mgr == nil {
+		return false
+	}
+	return a.mgr.IsVerifiedMemberHandle(label)
 }
 
 func (a *penLockManagerAdapter) VerifyDevice(nodePub [penlock.PubKeySize]byte, nowUnix int64) (verify.VerifiedDevice, error) {
@@ -3291,6 +4076,13 @@ func (a *penLockManagerAdapter) ResolveVerifiedSite(fqdn string, nowUnix int64) 
 	return a.mgr.ResolveVerifiedSite(fqdn, nowUnix)
 }
 
+func (a *penLockManagerAdapter) ResolveVerifiedPortShare(subPenSlug, name string, nowUnix int64) (verify.VerifiedPortShare, error) {
+	if a == nil || a.mgr == nil {
+		return verify.VerifiedPortShare{}, verify.ErrAuthorityNotReady
+	}
+	return a.mgr.ResolveVerifiedPortShare(subPenSlug, name, nowUnix)
+}
+
 type tsnetPenRuntime struct {
 	zone         string
 	penDir       string
@@ -3306,6 +4098,7 @@ type tsnetPenRuntime struct {
 	cancel             context.CancelFunc
 	wg                 sync.WaitGroup
 	mu                 sync.Mutex
+	selfV4             netip.Addr
 	revLogSrv          *http.Server
 	revLogLn           net.Listener
 	onPenLockChange    func()
@@ -3418,6 +4211,7 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 	if st != nil && st.Self != nil && !st.Self.PublicKey.IsZero() {
 		nodePub = penlock.NodePublicBytes(st.Self.PublicKey)
 	}
+	selfV4, _ := extractSelfMeshIPv4FromStatus(st)
 
 	meshAgent := agent.New(ac, node)
 	if mgr.IsLocked() {
@@ -3456,6 +4250,7 @@ func defaultOpenPenRuntime(ctx context.Context, params PenRuntimeOpenParams) (Pe
 		logger:  logger,
 		nowFn:   nowFn,
 		nodePub: nodePub,
+		selfV4:  selfV4,
 		ctx:     rtCtx,
 		cancel:  rtCancel,
 	}
@@ -3687,6 +4482,191 @@ func (r *tsnetPenRuntime) ListenTLS(tlsCfg *tls.Config) (net.Listener, error) {
 		return nil, err
 	}
 	return tls.NewListener(NewPeerConnLimitListener(rawLn, DefaultMaxConnsPerPeerIP), tlsCfg), nil
+}
+
+func extractSelfMeshIPv4FromAddrs(ips []netip.Addr) (netip.Addr, bool) {
+	for _, raw := range ips {
+		ip := raw.Unmap()
+		if ip.IsValid() && ip.Is4() && link.InMeshRanges(ip) {
+			return ip, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+func extractSelfMeshIPv4FromPrefixes(pfxs []netip.Prefix) (netip.Addr, bool) {
+	for _, pfx := range pfxs {
+		if !pfx.IsValid() {
+			continue
+		}
+		ip := pfx.Addr().Unmap()
+		if ip.IsValid() && ip.Is4() && link.InMeshRanges(ip) {
+			return ip, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+func extractSelfMeshIPv4FromStatus(st *ipnstate.Status) (netip.Addr, bool) {
+	if st == nil {
+		return netip.Addr{}, false
+	}
+	if ip, ok := extractSelfMeshIPv4FromAddrs(st.TailscaleIPs); ok {
+		return ip, true
+	}
+	if st.Self != nil {
+		return extractSelfMeshIPv4FromAddrs(st.Self.TailscaleIPs)
+	}
+	return netip.Addr{}, false
+}
+
+func (r *tsnetPenRuntime) SelfMeshIPv4() (netip.Addr, bool) {
+	r.mu.Lock()
+	ip := r.selfV4
+	r.mu.Unlock()
+	if ip.IsValid() && ip.Is4() && link.InMeshRanges(ip) {
+		return ip, true
+	}
+	lc, err := r.node.LocalClient()
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	qctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
+	st, serr := lc.StatusWithoutPeers(qctx)
+	cancel()
+	if serr != nil {
+		return netip.Addr{}, false
+	}
+	ip, ok := extractSelfMeshIPv4FromStatus(st)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	r.mu.Lock()
+	r.selfV4 = ip
+	r.mu.Unlock()
+	return ip, true
+}
+
+func (r *tsnetPenRuntime) ListenPortShareTCP() (net.Listener, error) {
+	rawLn, err := r.node.Listen("tcp", fmt.Sprintf(":%d", portshare.MuxPort))
+	if err != nil {
+		return nil, err
+	}
+	return NewPeerAndGlobalConnLimitListener(rawLn, portShareTCPMaxConnsPerPeer, portShareTCPMaxGlobalConns), nil
+}
+
+// ListenPortShareUDP binds :41646 UDP strictly on the node's explicit mesh IPv4
+// address (tailscale.com@v1.106.3 tsnet.Server.ListenPacket unconditionally
+// rejects an empty host IP like ":41646").
+func (r *tsnetPenRuntime) ListenPortShareUDP(selfV4 netip.Addr) (net.PacketConn, error) {
+	selfV4 = selfV4.Unmap()
+	if !selfV4.IsValid() || !selfV4.Is4() || !link.InMeshRanges(selfV4) {
+		return nil, fmt.Errorf("hostd: invalid mesh IPv4 %v for :%d UDP listener", selfV4, portshare.MuxPort)
+	}
+	return r.node.ListenPacket("udp4", netip.AddrPortFrom(selfV4, portshare.MuxPort).String())
+}
+
+func (r *tsnetPenRuntime) Status(ctx context.Context) (*ipnstate.Status, error) {
+	lc, err := r.node.LocalClient()
+	if err != nil {
+		return nil, err
+	}
+	return lc.Status(ctx)
+}
+
+func (r *tsnetPenRuntime) PingDisco(ctx context.Context, ip netip.Addr) (*ipnstate.PingResult, error) {
+	lc, err := r.node.LocalClient()
+	if err != nil {
+		return nil, err
+	}
+	return lc.Ping(ctx, ip.Unmap(), tailcfg.PingDisco)
+}
+
+// WatchNetmapChanges subscribes to the IPN bus for initial status, self-IP
+// updates, and peer-set deltas so hostd can immediately invalidate peerIP auth
+// caches, sweep changed/removed (peerIP -> nodePub) TCP/UDP flows, and re-bind
+// the :41646 UDP listener if selfV4 changes.
+//
+// Note: in tailscale.com@v1.106.3, NotifyInitialNetMap was replaced by
+// ObsoleteNotifyInitialNetMap (rejected by ValidateNotifyWatchOpt); subscribing
+// to NotifyInitialStatus | NotifyPeerChanges | NotifyPeerPatches delivers the
+// full initial status plus every self-address and peer-set mutation.
+func (r *tsnetPenRuntime) WatchNetmapChanges(ctx context.Context, onEvent func(netmapChangeEvent)) error {
+	if r == nil || r.node == nil || onEvent == nil {
+		<-ctx.Done()
+		return nil
+	}
+	const retryDelay = 2 * time.Second
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		lc, err := r.node.LocalClient()
+		if err == nil {
+			watcher, werr := lc.WatchIPNBus(ctx, ipn.NotifyInitialStatus|ipn.NotifyPeerChanges|ipn.NotifyPeerPatches)
+			if werr == nil {
+				for {
+					n, nerr := watcher.Next()
+					if nerr != nil {
+						_ = watcher.Close()
+						if ctx.Err() != nil {
+							return nil
+						}
+						// Fail-safe invalidation on watch stream reset.
+						onEvent(netmapChangeEvent{PeersChanged: true})
+						break
+					}
+					for _, ev := range notifyToNetmapEvents(n, func(ip netip.Addr) {
+						r.mu.Lock()
+						r.selfV4 = ip
+						r.mu.Unlock()
+					}) {
+						onEvent(ev)
+					}
+				}
+			}
+		}
+		t := time.NewTimer(retryDelay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil
+		case <-t.C:
+		}
+	}
+}
+
+// notifyToNetmapEvents translates an IPN bus Notify message into zero or more
+// netmapChangeEvents. It handles InitialStatus, SelfChange (unconditionally
+// emitting valid mesh IPv4 so previously failed rebindUDP calls retry against
+// portShareServer's bound selfV4), and ALL peer/profile change fields
+// (PeersChanged, PeersRemoved, PeerChangedPatch, UserProfiles).
+func notifyToNetmapEvents(n ipn.Notify, updateSelf func(netip.Addr)) []netmapChangeEvent {
+	var events []netmapChangeEvent
+	if n.InitialStatus != nil {
+		var ev netmapChangeEvent
+		ev.PeersChanged = true
+		ev.Status = n.InitialStatus
+		if ip, ok := extractSelfMeshIPv4FromStatus(n.InitialStatus); ok {
+			if updateSelf != nil {
+				updateSelf(ip)
+			}
+			ev.NewSelfV4 = ip
+		}
+		events = append(events, ev)
+	}
+	if n.SelfChange != nil {
+		if ip, ok := extractSelfMeshIPv4FromPrefixes(n.SelfChange.Addresses); ok {
+			if updateSelf != nil {
+				updateSelf(ip)
+			}
+			events = append(events, netmapChangeEvent{NewSelfV4: ip})
+		}
+	}
+	if len(n.PeersChanged) > 0 || len(n.PeersRemoved) > 0 || len(n.PeerChangedPatch) > 0 || len(n.UserProfiles) > 0 {
+		events = append(events, netmapChangeEvent{PeersChanged: true})
+	}
+	return events
 }
 
 func (r *tsnetPenRuntime) StartWGInternalServer(ctx context.Context, hostProofHandler, subPenNotifyHandler http.Handler) error {

@@ -39,14 +39,15 @@ const (
 	iosStateResponseMaxBytes   = 1 << 20 // 1 MiB GET /api/pen-lock/state cap on iOS (50 MiB Jetsam ceiling)
 	otherStateResponseMaxBytes = 2 << 20
 
-	mobilePenLockSyncInterval       = 5 * time.Minute
-	mobilePenLockAutoResignInterval = 1 * time.Hour
-	mobilePenLockDeviceTTLSeconds   = int64(180 * 24 * 60 * 60)
-	mobilePenLockSiteTTLSeconds     = int64(180 * 24 * 60 * 60)
-	mobilePenLockDelegationTTLSecs  = int64(180 * 24 * 60 * 60)
-	mobilePenLockSubPenTTLSeconds   = int64(180 * 24 * 60 * 60)
-	mobileGenesisRetryInterval      = 500 * time.Millisecond
-	mobileGenesisMaxAttempts        = 60
+	mobilePenLockSyncInterval        = 5 * time.Minute
+	mobilePenLockAutoResignInterval  = 1 * time.Hour
+	mobilePenLockDeviceTTLSeconds    = int64(180 * 24 * 60 * 60)
+	mobilePenLockSiteTTLSeconds      = int64(180 * 24 * 60 * 60)
+	mobilePenLockPortShareTTLSeconds = int64(180 * 24 * 60 * 60)
+	mobilePenLockDelegationTTLSecs   = int64(180 * 24 * 60 * 60)
+	mobilePenLockSubPenTTLSeconds    = int64(180 * 24 * 60 * 60)
+	mobileGenesisRetryInterval       = 500 * time.Millisecond
+	mobileGenesisMaxAttempts         = 60
 )
 
 // mobilePenLockCaps returns the platform-appropriate serialized PinState and
@@ -1310,6 +1311,53 @@ func earliestActiveExpiryUnix(pin *penlockrt.PinState, rev verify.RevocationStat
 			continue
 		}
 		consider(sa.ExpiresAt)
+	}
+	for _, b64 := range pin.PortShareAttestations {
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			continue
+		}
+		ps, err := penlock.DecodePortShareAttestation(raw)
+		if err != nil || len(ps.NodePubKey) != penlock.PubKeySize {
+			continue
+		}
+		if len(ps.Delegation) == 0 {
+			signerHex := hex.EncodeToString(ps.SignerKeyID)
+			if pin.PermanentlyRemovedKeyIDs[signerHex] {
+				continue
+			}
+			if _, active := pin.ActiveKeys[signerHex]; !active {
+				continue
+			}
+		} else {
+			var mp [penlock.PubKeySize]byte
+			copy(mp[:], ps.SignerKeyID)
+			if rev.IsMemberPubKeyRevoked(mp) {
+				continue
+			}
+			del, derr := penlock.DecodeMemberDelegation(ps.Delegation)
+			if derr != nil {
+				continue
+			}
+			ownerHex := hex.EncodeToString(del.SignerKeyID)
+			if pin.PermanentlyRemovedKeyIDs[ownerHex] {
+				continue
+			}
+			if _, active := pin.ActiveKeys[ownerHex]; !active {
+				continue
+			}
+		}
+		var nk [penlock.PubKeySize]byte
+		copy(nk[:], ps.NodePubKey)
+		key := ps.CanonicalKey()
+		if rev.IsMemberPermanentlyRevoked(ps.MemberID) ||
+			rev.IsPortShareRevoked(key, ps.ShareSeq) ||
+			rev.IsNodePubKeyRevoked(nk) ||
+			(ps.SubPenSlug != "" && rev.IsSubPenDeleted(ps.SubPenSlug)) ||
+			pin.MinObservedPortShareSeq[key] > ps.ShareSeq {
+			continue
+		}
+		consider(ps.ExpiresAt)
 	}
 	return earliest
 }

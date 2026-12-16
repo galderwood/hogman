@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -87,20 +88,22 @@ type ServerOptions struct {
 // Server serves the hardened unified Hogman dashboard and proxies authenticated
 // dashboard actions to local joined pen agents over their dedicated Pen Lock IPC sockets.
 type Server struct {
-	opts          ServerOptions
-	mode          ServerMode
-	allowedHostFn func() string
-	configBase    string
-	defaultPen    string
-	logger        *slog.Logger
-	callAgentRPC  func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error
-	nowFn         func() time.Time
-	probeTimeout  time.Duration
+	opts               ServerOptions
+	mode               ServerMode
+	allowedHostFn      func() string
+	configBase         string
+	explicitConfigBase bool
+	defaultPen         string
+	logger             *slog.Logger
+	callAgentRPC       func(ctx context.Context, dir string, cfg *state.AgentConfig, method, path string, in, out any) error
+	nowFn              func() time.Time
+	probeTimeout       time.Duration
 
 	mu               sync.Mutex
 	started          bool
 	closed           bool
 	addr             string
+	addrFilePath     string
 	expectedHost     string
 	port             int
 	launchToken      string
@@ -383,6 +386,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	default:
 		return nil, fmt.Errorf("dashboard: unsupported server mode %q", opts.Mode)
 	}
+	explicitConfigBase := strings.TrimSpace(opts.ConfigBase) != ""
 	configBase := strings.TrimSpace(opts.ConfigBase)
 	if configBase == "" {
 		configBase = state.ConfigBase()
@@ -411,17 +415,18 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	}
 
 	s := &Server{
-		opts:            opts,
-		mode:            opts.Mode,
-		allowedHostFn:   opts.AllowedHostFn,
-		configBase:      configBase,
-		defaultPen:      strings.TrimSpace(opts.DefaultPen),
-		logger:          logger,
-		callAgentRPC:    rpcFn,
-		nowFn:           nowFn,
-		probeTimeout:    defaultProbeWindow,
-		launchToken:     launchTok,
-		launchExpiresAt: launchExpiresAt,
+		opts:               opts,
+		mode:               opts.Mode,
+		allowedHostFn:      opts.AllowedHostFn,
+		configBase:         configBase,
+		explicitConfigBase: explicitConfigBase,
+		defaultPen:         strings.TrimSpace(opts.DefaultPen),
+		logger:             logger,
+		callAgentRPC:       rpcFn,
+		nowFn:              nowFn,
+		probeTimeout:       defaultProbeWindow,
+		launchToken:        launchTok,
+		launchExpiresAt:    launchExpiresAt,
 	}
 	s.mux = s.routes()
 	s.handler = s.wrapSecurity(s.mux)
@@ -485,6 +490,14 @@ func (s *Server) Start(ctx context.Context) error {
 	s.started = true
 	if s.launchToken != "" {
 		s.launchExpiresAt = s.nowFn().Add(launchTokenTTL)
+	}
+	if s.explicitConfigBase && strings.TrimSpace(s.configBase) != "" {
+		cand := filepath.Join(s.configBase, state.DashboardAddrFilename)
+		if werr := state.WriteLoopbackAddrFile(cand, addr); werr != nil {
+			s.logger.Warn("dashboard: failed to record loopback addr file", "path", cand, "err", werr)
+		} else {
+			s.addrFilePath = cand
+		}
 	}
 	s.mu.Unlock()
 
@@ -564,7 +577,16 @@ func (s *Server) Close() error {
 	ln := s.listener
 	serveDone := s.serveDone
 	stopWatch := s.stopWatch
+	addrFile := s.addrFilePath
+	boundAddr := s.addr
+	s.addrFilePath = ""
 	s.mu.Unlock()
+
+	if addrFile != "" {
+		if raw, rerr := os.ReadFile(addrFile); rerr == nil && strings.TrimSpace(string(raw)) == boundAddr {
+			state.RemoveLoopbackAddrFile(addrFile)
+		}
+	}
 
 	if stopWatch != nil {
 		close(stopWatch)
@@ -602,7 +624,15 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/servers/folders", s.requireAPI(true, s.handleServerFolders))
 	mux.HandleFunc("POST /api/servers/share", s.requireAPI(true, s.handleServerShare))
 	mux.HandleFunc("POST /api/servers/stop-share", s.requireAPI(true, s.handleServerStopShare))
+	mux.HandleFunc("POST /api/servers/port-share", s.requireAPI(true, s.handleServerPortShare))
+	mux.HandleFunc("POST /api/servers/port-share/stop", s.requireAPI(true, s.handleServerPortShareStop))
 	mux.HandleFunc("GET /api/pens/{zone}/overview", s.requireAPI(false, s.handlePenOverview))
+	mux.HandleFunc("GET /api/pens/{zone}/port-shares", s.requireAPI(false, s.handlePortShares))
+	mux.HandleFunc("POST /api/pens/{zone}/approve-port-share", s.requireAPI(true, s.handleApprovePortShare))
+	mux.HandleFunc("POST /api/pens/{zone}/remove-port-share", s.requireAPI(true, s.handleRemovePortShare))
+	mux.HandleFunc("GET /api/pens/{zone}/tunnels", s.requireAPI(false, s.handleTunnelsList))
+	mux.HandleFunc("POST /api/pens/{zone}/tunnels/start", s.requireAPI(true, s.handleTunnelsStart))
+	mux.HandleFunc("POST /api/pens/{zone}/tunnels/stop", s.requireAPI(true, s.handleTunnelsStop))
 	mux.HandleFunc("POST /api/pens/{zone}/connect-code", s.requireAPI(true, s.handleConnectCode))
 	mux.HandleFunc("POST /api/pens/{zone}/approve-machine", s.requireAPI(true, s.handleApproveMachine))
 	mux.HandleFunc("POST /api/pens/{zone}/reject-node", s.requireAPI(true, s.handleRejectNode))
@@ -620,6 +650,8 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/pens/{zone}/machine/folders", s.requireAPI(true, s.handleMachineFolders))
 	mux.HandleFunc("POST /api/pens/{zone}/machine/share", s.requireAPI(true, s.handleMachineShare))
 	mux.HandleFunc("POST /api/pens/{zone}/machine/stop-share", s.requireAPI(true, s.handleMachineStopShare))
+	mux.HandleFunc("POST /api/pens/{zone}/machine/port-share", s.requireAPI(true, s.handleMachinePortShare))
+	mux.HandleFunc("POST /api/pens/{zone}/machine/port-share/stop", s.requireAPI(true, s.handleMachinePortShareStop))
 	mux.HandleFunc("POST /api/pens/{zone}/subpens/create", s.requireAPI(true, s.handleSubPenCreate))
 	mux.HandleFunc("POST /api/pens/{zone}/subpens/update", s.requireAPI(true, s.handleSubPenUpdate))
 	mux.HandleFunc("POST /api/pens/{zone}/subpens/delete", s.requireAPI(true, s.handleSubPenDelete))
@@ -1204,6 +1236,11 @@ type overviewProbePayload struct {
 		Name              string `json:"name"`
 		NeedsSiteApproval bool   `json:"needs_site_approval"`
 	} `json:"sites"`
+	PortShares []struct {
+		Name          string `json:"name"`
+		SubPen        string `json:"subpen"`
+		NeedsApproval bool   `json:"needs_approval"`
+	} `json:"port_shares"`
 }
 
 func (p overviewProbePayload) pendingCount() int {
@@ -1235,6 +1272,20 @@ func (p overviewProbePayload) pendingCount() int {
 				continue
 			}
 			seenSites[key] = true
+		}
+		count++
+	}
+	seenPortShares := make(map[string]bool)
+	for _, ps := range p.PortShares {
+		if !ps.NeedsApproval {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(ps.SubPen)) + "/" + strings.ToLower(strings.TrimSpace(ps.Name))
+		if key != "/" {
+			if seenPortShares[key] {
+				continue
+			}
+			seenPortShares[key] = true
 		}
 		count++
 	}
@@ -2767,8 +2818,10 @@ func (s *Server) ServerOverview(ctx context.Context, primaryZone, consoleFQDN st
 		for k, v := range rp {
 			entry[k] = v
 		}
-		// SP-MED-19: Never preserve untrusted remote server console subpens[].
+		// SP-MED-19 + GS-HIGH-13: Never preserve untrusted remote server console
+		// subpens[] or port_shares[].
 		delete(entry, "subpens")
+		delete(entry, "port_shares")
 		entry["zone"] = cpZone
 		entry["short_name"] = link.ShortPenLabel(cpZone)
 		if cpPubHex != "" {
@@ -2825,6 +2878,33 @@ func (s *Server) ServerOverview(ctx context.Context, primaryZone, consoleFQDN st
 	}
 	if b, err := json.Marshal(primaryPen.Zone); err == nil {
 		rawObj["primary_zone"] = b
+	}
+	// GS-HIGH-13: Never trust raw remote-console port_shares; always replace
+	// top-level port_shares strictly from verified primary-pen overview data
+	// matching primaryPubHex (and PenLockVerified on locked pens).
+	type verifiedServerPortShare struct {
+		agent.DashboardPortShareDTO
+		Zone string `json:"zone"`
+	}
+	verifiedPortShares := make([]verifiedServerPortShare, 0)
+	if primaryOv := overviewsByZone[primaryPen.Zone]; primaryOv != nil && hasPrimaryPub {
+		penLocked := primaryOv.Pen.PenLockEnabled
+		for _, ps := range primaryOv.PortShares {
+			psPub, ok := normalizePubKeyHex64(ps.NodePubKeyHex)
+			if !ok || psPub != primaryPubHex {
+				continue
+			}
+			if penLocked && (!ps.PenLockVerified || ps.NeedsApproval) {
+				continue
+			}
+			verifiedPortShares = append(verifiedPortShares, verifiedServerPortShare{
+				DashboardPortShareDTO: ps,
+				Zone:                  primaryPen.Zone,
+			})
+		}
+	}
+	if b, err := json.Marshal(verifiedPortShares); err == nil {
+		rawObj["port_shares"] = b
 	}
 	encoded, err := json.Marshal(rawObj)
 	if err != nil {

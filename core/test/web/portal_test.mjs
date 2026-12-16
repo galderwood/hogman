@@ -693,7 +693,7 @@ test('initPortal loads /api/me + /api/directory, populates dashboard link, ignor
   });
 
   await portal.load();
-  assert.deepEqual(fetched, ['/api/me', '/api/directory']);
+  assert.deepEqual(fetched, ['/api/me', '/api/directory', '/api/port-shares']);
   assert.equal(doc.documentElement.dataset.theme, 'work');
   assert.equal(doc.body.classList.contains('work-theme'), true);
   assert.equal(zoneEl.textContent, 'demo.pens.example.com');
@@ -985,6 +985,8 @@ test('static parity, CSP hygiene, deleted admin files, and ESM syntax checks pas
   assert.match(html, /id="billing-banner"[^>]*\bhidden\b/);
   assert.match(html, /id="sites"/);
   assert.match(html, /id="directory"/);
+  assert.match(html, /id="port-shares"[^>]*\bhidden\b/);
+  assert.match(html, /id="port-shares-grid"/);
   assert.match(html, /id="subpen-sections"/);
   assert.match(html, /id="copy-toast"[^>]*role="status"[^>]*aria-live="polite"[^>]*hidden/);
 
@@ -1013,6 +1015,213 @@ test('static parity, CSP hygiene, deleted admin files, and ESM syntax checks pas
     const src = fs.readFileSync(f, 'utf8');
     assert.doesNotMatch(src, /\b(innerHTML|outerHTML|insertAdjacentHTML)\b/, `${f.pathname} must not use innerHTML`);
     assert.doesNotMatch(src, /\bmaxlength\b/i, `${f.pathname} must not use maxlength`);
+    assert.doesNotMatch(src, /\b(localhost|127\.0\.0\.1)\b/i, `${f.pathname} must remain strictly read-only with zero localhost references`);
     execFileSync(process.execPath, ['--input-type=module', '--check'], { input: src, stdio: ['pipe', 'pipe', 'pipe'] });
   }
+});
+
+test('portal renders read-only Games & Ports cards for parent pen and sub-pens, copies hogman tunnel command, links to Dashboard, and rejects invalid entries', async () => {
+  const ids = [
+    'hello', 'whoami', 'open-dashboard-link', 'billing-banner',
+    'sites', 'sites-title', 'sites-empty', 'sites-empty-hint', 'sites-empty-dashboard', 'sites-empty-suffix',
+    'directory', 'port-shares', 'port-shares-grid', 'subpen-sections', 'sites-err', 'copy-toast',
+  ];
+  const { byId, doc } = makeFakeDoc(ids);
+  byId['copy-toast'].hidden = true;
+  byId['port-shares'].hidden = true;
+  byId['subpen-sections'].hidden = true;
+  doc.location = { hostname: 'home.demo.pens.example.com' };
+
+  const copied = [];
+  const fetched = [];
+  const portal = initPortal({
+    doc,
+    win: { addEventListener() {}, removeEventListener() {} },
+    setTimeoutFn: () => 1,
+    clearTimeoutFn() {},
+    clipboard: { writeText: async text => { copied.push(text); } },
+    navigate: () => {},
+    fetchFn: async url => {
+      fetched.push(url);
+      if (url === '/api/me') {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              zone: 'demo.pens.example.com',
+              dashboard_host: 'admin-k7m3x5p2q4w6',
+              member: { id: 1, handle: 'alice' },
+              this_device: { id: 1, name: 'macbook' },
+              billing: { state: 'active' },
+            };
+          },
+        };
+      }
+      if (url === '/api/directory') {
+        return { ok: true, status: 200, async json() { return []; } };
+      }
+      if (url === '/api/port-shares') {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              port_shares: [
+                {
+                  id: 10,
+                  name: 'valheim',
+                  proto: 'udp',
+                  ports: [2456, 2457],
+                  member_handle: 'alice',
+                  note: 'Viking realm',
+                  online: true,
+                },
+                {
+                  id: 11,
+                  name: 'mc-ops',
+                  subpen: 'house-ops',
+                  subpen_name: 'House Ops',
+                  proto: 'tcp',
+                  ports: [25565],
+                  member_handle: 'bob',
+                  note: 'Private survival',
+                  online: true,
+                },
+                // Invalid entries that MUST be rejected fail-closed:
+                { name: 'admin-evil', proto: 'tcp', ports: [25565], online: true },
+                { name: 'xn--puny', proto: 'tcp', ports: [25565], online: true },
+                { name: 'badproto', proto: 'icmp', ports: [25565], online: true },
+                { name: 'lowport', proto: 'tcp', ports: [80], online: true },
+                { name: 'noncontig', proto: 'udp', ports: [2456, 2458], online: true },
+                { name: 'toomany', proto: 'udp', ports: [2456, 2457, 2458, 2459, 2460], online: true },
+                { name: 'badsub', subpen: 'home', proto: 'tcp', ports: [25565], online: true },
+              ],
+            };
+          },
+        };
+      }
+      throw new Error(`unexpected portal fetch: ${url}`);
+    },
+  });
+
+  await portal.load();
+  assert.deepEqual(fetched, ['/api/me', '/api/directory', '/api/port-shares']);
+  assert.equal(fetched.some(u => /localhost|127\.0\.0\.1/i.test(u)), false, 'portal must never call localhost');
+
+  // Zero web sites + active port shares hides #sites and #sites-empty cleanly.
+  assert.equal(byId.sites.hidden, true);
+  assert.equal(byId['sites-empty'].hidden, true);
+  assert.equal(byId['port-shares'].hidden, false);
+  assert.equal(byId['port-shares-grid'].children.length, 1, 'only valid parent port share should render');
+
+  const valheimItem = byId['port-shares-grid'].children[0];
+  const valheimText = collectText(valheimItem);
+  assert.match(valheimText, /valheim/);
+  assert.match(valheimText, /UDP 2456-2457/);
+  assert.match(valheimText, /Viking realm/);
+  assert.match(valheimText, /online/);
+  assert.match(valheimText, /run by alice/);
+
+  const copyValheim = findButton(valheimItem, "Copy 'hogman tunnel valheim'");
+  assert.ok(copyValheim);
+  await copyValheim.onclick();
+  assert.equal(copied[0], 'hogman tunnel valheim --pen demo');
+
+  const dashLink = findByTag(valheimItem, 'a');
+  assert.ok(dashLink);
+  assert.equal(dashLink.textContent, 'Open in Dashboard \u2192');
+  assert.equal(dashLink.href, 'https://admin-k7m3x5p2q4w6.pens.example.com/');
+  assert.equal(dashLink.rel, 'noopener noreferrer');
+
+  // Sub-pen with ONLY port shares renders its own panel with Games & Ports cards.
+  assert.equal(byId['subpen-sections'].hidden, false);
+  assert.equal(byId['subpen-sections'].children.length, 1);
+  const spPanel = byId['subpen-sections'].children[0];
+  const spText = collectText(spPanel);
+  assert.match(spText, /House Ops/);
+  assert.match(spText, /Games & Ports/);
+  assert.match(spText, /mc-ops/);
+  assert.match(spText, /TCP 25565/);
+
+  const copySub = findButton(spPanel, "Copy 'hogman tunnel mc-ops'");
+  assert.ok(copySub);
+  await copySub.onclick();
+  assert.equal(copied[1], 'hogman tunnel mc-ops --subpen house-ops --pen demo');
+
+  // Fail closed when zone is empty (no doc.location): 0 port shares rendered!
+  const emptyDoc = makeFakeDoc(['sites', 'sites-empty', 'directory', 'port-shares', 'port-shares-grid', 'subpen-sections']);
+  const count = renderDirectory(emptyDoc.doc, [], {
+    zone: '',
+    portShares: [{ name: 'valheim', proto: 'udp', ports: [2456, 2457], online: true }],
+  });
+  assert.equal(count, 0);
+  assert.equal(emptyDoc.byId['port-shares-grid'].children.length, 0);
+  portal.destroy();
+});
+
+test('portal renders delegated 2-label parent-pen port shares (mc.bob) and rejects sub-pen 2-label and xn-- names', async () => {
+  const { doc, byId } = makeFakeDoc([
+    'sites',
+    'sites-empty',
+    'directory',
+    'port-shares',
+    'port-shares-grid',
+    'subpen-sections',
+  ]);
+  const copied = [];
+  const count = renderDirectory(doc, [], {
+    zone: 'demo.pens.example.com',
+    clipboard: { writeText: async text => { copied.push(text); } },
+    portShares: [
+      {
+        name: 'mc.bob',
+        proto: 'tcp',
+        ports: [25565],
+        member: 'bob',
+        online: true,
+      },
+      {
+        name: 'mc.bob',
+        subpen: 'house-ops',
+        subpen_name: 'House Ops',
+        proto: 'tcp',
+        ports: [25566],
+        member: 'bob',
+        online: true,
+      },
+      {
+        name: 'xn--foo.bob',
+        proto: 'tcp',
+        ports: [25567],
+        member: 'bob',
+        online: true,
+      },
+      {
+        name: 'mc.admin-evil',
+        proto: 'tcp',
+        ports: [25568],
+        member: 'bob',
+        online: true,
+      },
+    ],
+  });
+
+  assert.equal(count, 1);
+  assert.equal(byId['port-shares'].hidden, false);
+  assert.equal(byId['port-shares-grid'].children.length, 1);
+  const card = byId['port-shares-grid'].children[0];
+  const cardText = collectText(card);
+  assert.match(cardText, /mc\.bob/);
+  assert.doesNotMatch(cardText, /xn--foo\.bob/);
+  assert.doesNotMatch(cardText, /mc\.admin-evil/);
+
+  const copyBtn = findButton(card, "Copy 'hogman tunnel mc.bob'");
+  assert.ok(copyBtn);
+  await copyBtn.onclick();
+  assert.equal(copied[0], 'hogman tunnel mc.bob --pen demo');
+
+  // Sub-pen section must remain hidden because mc.bob inside house-ops was rejected.
+  assert.equal(byId['subpen-sections'].hidden, true);
+  assert.equal(byId['subpen-sections'].children.length, 0);
 });

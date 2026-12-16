@@ -300,6 +300,44 @@ func (s *desktopLockService) ApproveSite(ctx context.Context, pen string, req Lo
 	}, nil
 }
 
+func (s *desktopLockService) ApprovePortShare(ctx context.Context, pen string, req LockApprovePortShareRequest) (*LockApprovePortShareResult, error) {
+	dir, cfg, err := s.resolvePen(pen)
+	if err != nil {
+		return nil, err
+	}
+	var resp agent.PenLockApprovePortShareResp
+	if err := agent.CallPenLockRPC(ctx, dir, cfg, http.MethodPost, "/pen-lock/dashboard/approve-port-share", agent.PenLockApprovePortShareReq{
+		Name:                 req.Name,
+		SubPen:               req.SubPen,
+		Proto:                req.Proto,
+		Ports:                req.Ports,
+		NodePubKeyHex:        req.NodePubKeyHex,
+		VerifiedPortShareSAS: req.VerifiedPortShareSAS,
+		Rebind:               req.Rebind,
+		ConfirmPort:          req.ConfirmPort,
+	}, &resp); err != nil {
+		return nil, err
+	}
+	if resp.PenLockPortShareAttestResp == nil {
+		return &LockApprovePortShareResult{PenZone: cfg.Zone, Name: req.Name, SubPen: req.SubPen}, nil
+	}
+	a := resp.PenLockPortShareAttestResp
+	return &LockApprovePortShareResult{
+		PenZone:       a.PenZone,
+		Name:          a.Name,
+		SubPen:        a.SubPen,
+		Proto:         a.Proto,
+		Ports:         a.Ports,
+		NodePubKeyHex: a.NodePubKeyHex,
+		MemberID:      a.MemberID,
+		ShareSeq:      a.ShareSeq,
+		OwnerOverride: a.OwnerOverride,
+		Delegated:     a.Delegated,
+		VerifiedSAS:   a.VerifiedSAS,
+		TKAHead:       a.TKAHead,
+	}, nil
+}
+
 func (s *desktopLockService) UnshareSite(ctx context.Context, pen, fqdn string) (*LockSiteUnshareResult, error) {
 	dir, cfg, err := s.resolvePen(pen)
 	if err != nil {
@@ -394,19 +432,20 @@ func (s *desktopLockService) LookupRemoveKeyPlan(ctx context.Context, pen, keyID
 		}
 	}
 	return &LockRemoveKeyPlan{
-		PenZone:                    dto.PenZone,
-		KeyID:                      dto.KeyID,
-		KeyLabel:                   dto.KeyLabel,
-		TKAStateID:                 decodeHex16(dto.TKAStateIDHex),
-		NodePubKey:                 decodeHex32(dto.NodePubKeyHex),
-		LocalRevocationsToCarry:    dto.LocalRevocationsToCarry,
-		UnseenServerRevocations:    dto.UnseenServerRevocations,
-		RevocationEntries:          entries,
-		AffectedMemberDelegations:  dto.AffectedMemberDelegations,
-		AffectedDeviceAttestations: dto.AffectedDeviceAttestations,
-		AffectedSiteAttestations:   dto.AffectedSiteAttestations,
-		AffectedSubPenPolicies:     dto.AffectedSubPenPolicies,
-		AffectedSigCredentials:     dto.AffectedSigCredentials,
+		PenZone:                       dto.PenZone,
+		KeyID:                         dto.KeyID,
+		KeyLabel:                      dto.KeyLabel,
+		TKAStateID:                    decodeHex16(dto.TKAStateIDHex),
+		NodePubKey:                    decodeHex32(dto.NodePubKeyHex),
+		LocalRevocationsToCarry:       dto.LocalRevocationsToCarry,
+		UnseenServerRevocations:       dto.UnseenServerRevocations,
+		RevocationEntries:             entries,
+		AffectedMemberDelegations:     dto.AffectedMemberDelegations,
+		AffectedDeviceAttestations:    dto.AffectedDeviceAttestations,
+		AffectedSiteAttestations:      dto.AffectedSiteAttestations,
+		AffectedPortShareAttestations: dto.AffectedPortShareAttestations,
+		AffectedSubPenPolicies:        dto.AffectedSubPenPolicies,
+		AffectedSigCredentials:        dto.AffectedSigCredentials,
 	}, nil
 }
 
@@ -434,10 +473,12 @@ func (s *desktopLockService) RemoveKey(ctx context.Context, pen, keyID, reason s
 		ResignedDelegations:    resp.ResignedDelegations,
 		ResignedDevices:        resp.ResignedDevices,
 		ResignedSites:          resp.ResignedSites,
+		ResignedPortShares:     resp.ResignedPortShares,
 		ResignedSubPenPolicies: resp.ResignedSubPenPolicies,
 		RevokedDelegations:     resp.RevokedDelegations,
 		RevokedDevices:         resp.RevokedDevices,
 		RevokedSites:           resp.RevokedSites,
+		RevokedPortShares:      resp.RevokedPortShares,
 		AffectedSubPenPolicies: resp.AffectedSubPenPolicies,
 		RotatedSigCredentials:  resp.RotatedSigCredentials,
 		DirectPushAttempted:    resp.DirectPushAttempted,
@@ -580,6 +621,11 @@ func (s *desktopLockService) PlanRevive(ctx context.Context, pen string) (*LockR
 			FQDN: st.FQDN, Handle: st.Handle, NodeKey: st.NodeKey, ExpiredAt: unixToTime(st.ExpiredAtUnix),
 		})
 	}
+	for _, ps := range dto.PortShares {
+		plan.PortShares = append(plan.PortShares, LockRevivePortShare{
+			Name: ps.Name, SubPen: ps.SubPen, Proto: ps.Proto, Ports: ps.Ports, NodeKey: ps.NodeKey, ExpiredAt: unixToTime(ps.ExpiredAtUnix),
+		})
+	}
 	for _, sp := range dto.SubPenPolicies {
 		plan.SubPenPolicies = append(plan.SubPenPolicies, LockReviveSubPen{
 			Slug: sp.Slug, PolicySeq: sp.PolicySeq, MemberCount: sp.MemberCount, ExpiredAt: unixToTime(sp.ExpiredAtUnix),
@@ -602,6 +648,7 @@ func (s *desktopLockService) Revive(ctx context.Context, pen string, confirmed b
 		ResignedMembers:        resp.ResignedMembers,
 		ResignedDevices:        resp.ResignedDevices,
 		ResignedSites:          resp.ResignedSites,
+		ResignedPortShares:     resp.ResignedPortShares,
 		ResignedSubPenPolicies: resp.ResignedSubPenPolicies,
 		NewExpiresAt:           unixToTime(resp.NewExpiresAtUnix),
 		TKAHead:                resp.TKAHead,

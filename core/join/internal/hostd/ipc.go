@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 )
 
 const (
@@ -103,6 +104,14 @@ func (e *IPCError) Unwrap() error {
 		return ErrShareNotFound
 	case "share_already_exists":
 		return ErrShareAlreadyExists
+	case "invalid_port_share_spec":
+		return ErrInvalidPortShareSpec
+	case "port_share_not_found":
+		return ErrPortShareNotFound
+	case "port_share_already_exists":
+		return ErrPortShareAlreadyExists
+	case "port_confirmation_required":
+		return portshare.ErrPortConfirmationRequired
 	case "cannot_stop_console_route":
 		return ErrCannotStopConsoleRoute
 	case "daemon_not_started":
@@ -127,6 +136,24 @@ type IPCAddShareRequest struct {
 type IPCStopShareRequest struct {
 	Zone string `json:"zone"`
 	FQDN string `json:"fqdn"`
+}
+
+// IPCEnsurePortShareRequest is the JSON request payload for POST /hostd/port-shares.
+type IPCEnsurePortShareRequest struct {
+	Zone    string           `json:"zone"`
+	Request PortShareRequest `json:"request"`
+}
+
+// IPCStopPortShareRequest is the JSON request payload for POST /hostd/port-shares/stop.
+type IPCStopPortShareRequest struct {
+	Zone   string `json:"zone"`
+	SubPen string `json:"subpen,omitempty"`
+	Name   string `json:"name,omitempty"`
+	ID     int64  `json:"id,omitempty"`
+}
+
+type ipcPortSharesListResponse struct {
+	PortShares []PortShareStatus `json:"port_shares"`
 }
 
 type ipcOKResponse struct {
@@ -640,6 +667,52 @@ func (s *ipcServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeSignedIPCJSON(w, nonce, http.StatusOK, ipcOKResponse{OK: true})
 
+	case "/hostd/port-shares":
+		switch r.Method {
+		case http.MethodGet:
+			s.writeSignedIPCJSON(w, nonce, http.StatusOK, ipcPortSharesListResponse{
+				PortShares: s.daemon.ListPortShares(""),
+			})
+		case http.MethodPost:
+			var req IPCEnsurePortShareRequest
+			if !s.decodeIPCJSONBody(w, nonce, rawBody, &req) {
+				return
+			}
+			if strings.TrimSpace(req.Zone) == "" {
+				s.writeSignedIPCError(w, nonce, http.StatusBadRequest, "invalid_zone", "zone is required")
+				return
+			}
+			res, err := s.daemon.EnsurePortShare(r.Context(), req.Zone, req.Request)
+			if err != nil {
+				s.writeSignedIPCDaemonError(w, nonce, err)
+				return
+			}
+			s.writeSignedIPCJSON(w, nonce, http.StatusOK, res)
+		default:
+			w.Header().Set("Allow", "GET, POST")
+			s.writeSignedIPCError(w, nonce, http.StatusMethodNotAllowed, "method_not_allowed", "GET or POST required")
+		}
+
+	case "/hostd/port-shares/stop":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			s.writeSignedIPCError(w, nonce, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+			return
+		}
+		var req IPCStopPortShareRequest
+		if !s.decodeIPCJSONBody(w, nonce, rawBody, &req) {
+			return
+		}
+		if strings.TrimSpace(req.Zone) == "" {
+			s.writeSignedIPCError(w, nonce, http.StatusBadRequest, "invalid_zone", "zone is required")
+			return
+		}
+		if err := s.daemon.StopPortShare(r.Context(), req.Zone, req.SubPen, req.Name, req.ID); err != nil {
+			s.writeSignedIPCDaemonError(w, nonce, err)
+			return
+		}
+		s.writeSignedIPCJSON(w, nonce, http.StatusOK, ipcOKResponse{OK: true})
+
 	default:
 		s.writeSignedIPCError(w, nonce, http.StatusNotFound, "not_found", "not found")
 	}
@@ -719,6 +792,14 @@ func mapDaemonErrorToIPC(err error) (int, string) {
 		return http.StatusNotFound, "share_not_found"
 	case errors.Is(err, ErrShareAlreadyExists):
 		return http.StatusConflict, "share_already_exists"
+	case errors.Is(err, portshare.ErrPortConfirmationRequired):
+		return http.StatusConflict, "port_confirmation_required"
+	case errors.Is(err, ErrInvalidPortShareSpec):
+		return http.StatusBadRequest, "invalid_port_share_spec"
+	case errors.Is(err, ErrPortShareNotFound):
+		return http.StatusNotFound, "port_share_not_found"
+	case errors.Is(err, ErrPortShareAlreadyExists):
+		return http.StatusConflict, "port_share_already_exists"
 	case errors.Is(err, ErrCannotStopConsoleRoute):
 		return http.StatusForbidden, "cannot_stop_console_route"
 	case errors.Is(err, ErrDaemonNotStarted):
@@ -764,6 +845,21 @@ func IPCStopShare(ctx context.Context, hostsBase, zone, fqdn string) error {
 	return NewIPCClient(hostsBase).StopShare(ctx, zone, fqdn)
 }
 
+// IPCEnsurePortShare invokes POST /hostd/port-shares on the running hostd daemon.
+func IPCEnsurePortShare(ctx context.Context, hostsBase, zone string, req PortShareRequest) (*PortShareEnsureResult, error) {
+	return NewIPCClient(hostsBase).EnsurePortShare(ctx, zone, req)
+}
+
+// IPCStopPortShare invokes POST /hostd/port-shares/stop on the running hostd daemon.
+func IPCStopPortShare(ctx context.Context, hostsBase, zone, subPen, name string, id int64) error {
+	return NewIPCClient(hostsBase).StopPortShare(ctx, zone, subPen, name, id)
+}
+
+// IPCListPortShares invokes GET /hostd/port-shares on the running hostd daemon.
+func IPCListPortShares(ctx context.Context, hostsBase string) ([]PortShareStatus, error) {
+	return NewIPCClient(hostsBase).ListPortShares(ctx)
+}
+
 // IPCAvailable reports whether a live hostd daemon in hostsBase is accepting
 // authenticated local control IPC requests.
 func IPCAvailable(hostsBase string) bool {
@@ -805,6 +901,40 @@ func (c *IPCClient) AddShare(ctx context.Context, zone string, spec ShareSpec) (
 func (c *IPCClient) StopShare(ctx context.Context, zone, fqdn string) error {
 	req := IPCStopShareRequest{Zone: zone, FQDN: fqdn}
 	return c.doJSON(ctx, http.MethodPost, "/hostd/shares/stop", req, nil)
+}
+
+// EnsurePortShare registers or updates a scoped TCP/UDP port share on hostd.
+func (c *IPCClient) EnsurePortShare(ctx context.Context, zone string, req PortShareRequest) (*PortShareEnsureResult, error) {
+	var out PortShareEnsureResult
+	if err := c.doJSON(ctx, http.MethodPost, "/hostd/port-shares", IPCEnsurePortShareRequest{
+		Zone:    zone,
+		Request: req,
+	}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// StopPortShare removes a scoped TCP/UDP port share from hostd.
+func (c *IPCClient) StopPortShare(ctx context.Context, zone, subPen, name string, id int64) error {
+	return c.doJSON(ctx, http.MethodPost, "/hostd/port-shares/stop", IPCStopPortShareRequest{
+		Zone:   zone,
+		SubPen: subPen,
+		Name:   name,
+		ID:     id,
+	}, nil)
+}
+
+// ListPortShares fetches configured port shares from the running hostd daemon.
+func (c *IPCClient) ListPortShares(ctx context.Context) ([]PortShareStatus, error) {
+	var out ipcPortSharesListResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/hostd/port-shares", nil, &out); err != nil {
+		return nil, err
+	}
+	if out.PortShares == nil {
+		return []PortShareStatus{}, nil
+	}
+	return out.PortShares, nil
 }
 
 func (c *IPCClient) doJSON(ctx context.Context, method, path string, in, out any) error {

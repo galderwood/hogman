@@ -39,11 +39,12 @@ type MeView struct {
 
 // HomeAPIError captures a non-2xx HTTP error returned by the pen's mesh home API.
 type HomeAPIError struct {
-	Status       int
-	Msg          string
-	Code         string
-	ActiveShares []string
-	RetryAfter   time.Duration
+	Status           int
+	Msg              string
+	Code             string
+	ActiveShares     []string
+	ActivePortShares []string
+	RetryAfter       time.Duration
 }
 
 func (e *HomeAPIError) Error() string { return e.Msg }
@@ -156,11 +157,13 @@ func HomeAPICtx(ctx context.Context, c *http.Client, zone, method, path string, 
 			}
 		}
 		var detail struct {
-			Code         string   `json:"code"`
-			ActiveShares []string `json:"active_shares"`
+			Code             string   `json:"code"`
+			ActiveShares     []string `json:"active_shares"`
+			ActivePortShares []string `json:"active_port_shares"`
 		}
 		var code string
 		var activeShares []string
+		var activePortShares []string
 		if json.Unmarshal(data, &detail) == nil {
 			code = SanitizeAPIErrorMsg(detail.Code)
 			if len(detail.ActiveShares) > 0 {
@@ -171,13 +174,22 @@ func HomeAPICtx(ctx context.Context, c *http.Client, zone, method, path string, 
 					}
 				}
 			}
+			if len(detail.ActivePortShares) > 0 {
+				activePortShares = make([]string, 0, len(detail.ActivePortShares))
+				for _, s := range detail.ActivePortShares {
+					if clean := SanitizeAPIErrorMsg(s); clean != "" {
+						activePortShares = append(activePortShares, clean)
+					}
+				}
+			}
 		}
 		return resp.StatusCode, &HomeAPIError{
-			Status:       resp.StatusCode,
-			Msg:          msg,
-			Code:         code,
-			ActiveShares: activeShares,
-			RetryAfter:   retryAfter,
+			Status:           resp.StatusCode,
+			Msg:              msg,
+			Code:             code,
+			ActiveShares:     activeShares,
+			ActivePortShares: activePortShares,
+			RetryAfter:       retryAfter,
 		}
 	}
 	if out != nil && len(bytes.TrimSpace(data)) > 0 {

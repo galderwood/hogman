@@ -29,6 +29,7 @@ export function initPortal({
   const api = createApiClient(fetchFn);
 
   let me = null;
+  let dashboardURL = '';
   let isWork = false;
   let workApplied = false;
   let lastDirectoryJSON = null;
@@ -83,20 +84,45 @@ export function initPortal({
       doc.querySelectorAll('.zone').forEach(node => { node.textContent = effectiveZone; });
     }
     const renewOnly = Boolean(me.billing && me.billing.state === 'renew_only');
-    setDashboardLinks(renewOnly ? '' : buildDashboardURL(me.dashboard_host, effectiveZone));
+    dashboardURL = renewOnly ? '' : buildDashboardURL(me.dashboard_host, effectiveZone);
+    setDashboardLinks(dashboardURL);
+  };
+
+  const fetchPortShares = async () => {
+    try {
+      const raw = await api('GET', '/port-shares');
+      if (Array.isArray(raw)) return raw;
+      if (raw && Array.isArray(raw.port_shares)) return raw.port_shares;
+      return [];
+    } catch (err) {
+      if (err && (err.status === 401 || err.status === 403)) throw err;
+      if (err && (err.status === 404 || err.status === 405 || err.status === 501)) return [];
+      return [];
+    }
   };
 
   const loadDirectory = async ({ force = true } = {}) => {
-    const sites = await api('GET', '/directory');
+    const [sites, portShares] = await Promise.all([
+      api('GET', '/directory'),
+      fetchPortShares(),
+    ]);
     const list = Array.isArray(sites) ? sites : [];
-    const snap = JSON.stringify(list);
+    const psList = Array.isArray(portShares) ? portShares : [];
+    const snap = JSON.stringify({ sites: list, portShares: psList });
     if (!force && snap === lastDirectoryJSON) {
       if ($('sites-err')) $('sites-err').hidden = true;
       return false;
     }
     lastDirectoryJSON = snap;
     const rawZone = me && me.zone ? String(me.zone).trim() : '';
-    renderDirectory(doc, list, { clipboard, nowMs: nowFn(), zone: rawZone, win });
+    renderDirectory(doc, list, {
+      clipboard,
+      nowMs: nowFn(),
+      zone: rawZone,
+      win,
+      portShares: psList,
+      dashboardURL,
+    });
     return true;
   };
 
@@ -226,6 +252,8 @@ export function initPortal({
     }
     if (me.billing && me.billing.state === 'renew_only') {
       if ($('sites')) $('sites').hidden = true;
+      if ($('port-shares')) $('port-shares').hidden = true;
+      if ($('port-shares-grid')) $('port-shares-grid').replaceChildren();
       if ($('subpen-sections')) {
         $('subpen-sections').replaceChildren();
         $('subpen-sections').hidden = true;

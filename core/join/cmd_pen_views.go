@@ -21,7 +21,9 @@ import (
 	"github.com/galderwood/hogman/core/internal/clierr"
 	"github.com/galderwood/hogman/core/join/internal/agent"
 	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
 )
@@ -421,13 +423,26 @@ type cliPendingSiteJSON struct {
 	ApproveHint  string `json:"approve_hint,omitempty"`
 }
 
+type cliPendingPortShareJSON struct {
+	Name              string   `json:"name"`
+	SubPen            string   `json:"subpen,omitempty"`
+	Proto             string   `json:"proto"`
+	Ports             []uint16 `json:"ports"`
+	Server            string   `json:"server,omitempty"`
+	Owner             string   `json:"owner,omitempty"`
+	PortShareSASCode  string   `json:"port_share_sas_code,omitempty"`
+	PortShareSASWords string   `json:"port_share_sas_words,omitempty"`
+	ApproveHint       string   `json:"approve_hint,omitempty"`
+}
+
 type cliPendingOutputJSON struct {
-	Pen            string                 `json:"pen"`
-	Me             cliPenViewMeJSON       `json:"me"`
-	PenLockEnabled bool                   `json:"pen_lock_enabled"`
-	PendingCount   int                    `json:"pending_count"`
-	Devices        []cliPendingDeviceJSON `json:"devices"`
-	Sites          []cliPendingSiteJSON   `json:"sites"`
+	Pen            string                    `json:"pen"`
+	Me             cliPenViewMeJSON          `json:"me"`
+	PenLockEnabled bool                      `json:"pen_lock_enabled"`
+	PendingCount   int                       `json:"pending_count"`
+	Devices        []cliPendingDeviceJSON    `json:"devices"`
+	Sites          []cliPendingSiteJSON      `json:"sites"`
+	PortShares     []cliPendingPortShareJSON `json:"port_shares,omitempty"`
 }
 
 // ------------------------------------------------------------ view runner --
@@ -953,13 +968,44 @@ func (r *penViewRunner) runPending(ctx context.Context, pen string, asJSON bool)
 		return strings.Compare(a.FQDN, b.FQDN)
 	})
 
+	var pendingPortShares []cliPendingPortShareJSON
+	for _, ps := range ov.PortShares {
+		if !ps.NeedsApproval {
+			continue
+		}
+		sasCode := penapi.SanitizeAPIErrorMsg(strings.TrimSpace(ps.PortShareSASCode))
+		sasWords := penapi.SanitizeAPIErrorMsg(strings.TrimSpace(ps.PortShareSASWords))
+		hint := ""
+		if canApproveOwner && shortPen != "" {
+			hint = fmt.Sprintf("%s lock approve-port-share %s", bin, ps.Name)
+			if ps.SubPen != "" {
+				hint += " --subpen " + ps.SubPen
+			}
+			// Never embed the untrusted control-derived sasCode in ApproveHint;
+			// require the owner to copy the 6-digit SAS shown on the hosting server.
+			hint += " --sas <6-digit-code> --pen " + shortPen
+		}
+		pendingPortShares = append(pendingPortShares, cliPendingPortShareJSON{
+			Name:              ps.Name,
+			SubPen:            ps.SubPen,
+			Proto:             ps.Proto,
+			Ports:             ps.Ports,
+			Server:            penapi.SanitizeAPIErrorMsg(strings.TrimSpace(ps.DeviceName)),
+			Owner:             penapi.SanitizeAPIErrorMsg(strings.TrimSpace(ps.Member)),
+			PortShareSASCode:  sasCode,
+			PortShareSASWords: sasWords,
+			ApproveHint:       hint,
+		})
+	}
+
 	out := cliPendingOutputJSON{
 		Pen:            ov.Pen.Zone,
 		Me:             me,
 		PenLockEnabled: ov.Pen.PenLockEnabled,
-		PendingCount:   len(devices) + len(sites),
+		PendingCount:   len(devices) + len(sites) + len(pendingPortShares),
 		Devices:        devices,
 		Sites:          sites,
+		PortShares:     pendingPortShares,
 	}
 	if asJSON {
 		return r.ui.WriteJSON(out)
@@ -1009,6 +1055,36 @@ func (r *penViewRunner) runPending(ctx context.Context, pen string, asJSON bool)
 		renderAlignedTable(r.ui, "  ", []string{"KIND", "FQDN", "SERVER", "OWNER", "SAS", "NODE KEY"}, rows)
 	}
 
+	if len(out.PortShares) > 0 {
+		r.ui.Say("")
+		r.ui.Say("Pending port shares (%d):", len(out.PortShares))
+		rows := make([][]string, 0, len(out.PortShares))
+		for _, ps := range out.PortShares {
+			scope := "pen"
+			if ps.SubPen != "" {
+				scope = ps.SubPen
+			}
+			rows = append(rows, []string{
+				ps.Name,
+				scope,
+				portshare.FormatTargetSpec(ps.Proto, ps.Ports),
+				orDash(ps.Server),
+				orDash(ps.Owner),
+				orDash(ps.PortShareSASCode),
+			})
+		}
+		renderAlignedTable(r.ui, "  ", []string{"NAME", "SCOPE", "TARGET", "SERVER", "OWNER", "SAS"}, rows)
+		for _, ps := range out.PortShares {
+			if ps.PortShareSASCode != "" {
+				if ps.PortShareSASWords != "" {
+					r.ui.Say("  %s (port share SAS: %s / %s)", ps.Name, ps.PortShareSASCode, ps.PortShareSASWords)
+				} else {
+					r.ui.Say("  %s (port share SAS: %s)", ps.Name, ps.PortShareSASCode)
+				}
+			}
+		}
+	}
+
 	// Print actionable approval hints matched to the caller's role & signing key.
 	var hints []string
 	for _, d := range out.Devices {
@@ -1019,6 +1095,11 @@ func (r *penViewRunner) runPending(ctx context.Context, pen string, asJSON bool)
 	for _, s := range out.Sites {
 		if s.ApproveHint != "" {
 			hints = append(hints, s.ApproveHint)
+		}
+	}
+	for _, ps := range out.PortShares {
+		if ps.ApproveHint != "" {
+			hints = append(hints, ps.ApproveHint)
 		}
 	}
 

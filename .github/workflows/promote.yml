@@ -1,11 +1,13 @@
 # Promote a staging-verified Hogman core prerelease to `latest`.
 #
 # Runs only from main inside the protected `release` environment (requiring
-# maintainer approval). Requires an explicit tag (never "newest"), re-verifies
-# release asset SHA-256 sums, GitHub SLSA provenance (`release.yml@refs/heads/main`),
-# and the attested GHCR sidecar digest, asserts `publishedAt` (CORE_SERIAL) stays
-# invariant across promotion, then flips the release to `latest` and moves
-# `ghcr.io/<owner>/hogman-sidecar:latest` to that exact attested digest.
+# maintainer approval). Requires an explicit tag (never "newest") plus
+# format-validated governance references (`decision_ref`, `staging_signoff_ref`),
+# re-verifies release asset SHA-256 sums, GitHub SLSA provenance
+# (`release.yml@refs/heads/main`), and the attested GHCR sidecar digest, asserts
+# `publishedAt` (CORE_SERIAL) stays invariant across promotion, then flips the
+# release to `latest` and moves `ghcr.io/<owner>/hogman-sidecar:latest` to that
+# exact attested digest.
 name: promote
 
 on:
@@ -13,6 +15,14 @@ on:
     inputs:
       tag:
         description: "Verified core prerelease tag to promote to latest (e.g. v2026.12.02-85ea840)."
+        required: true
+        type: string
+      decision_ref:
+        description: "Recorded decision reference authorizing this release/promotion (format: D-<number>, e.g. D-90)."
+        required: true
+        type: string
+      staging_signoff_ref:
+        description: "Recorded independent staging verification sign-off message reference (format: #<number>, e.g. #4064)."
         required: true
         type: string
 
@@ -39,6 +49,44 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG_INPUT: ${{ inputs.tag }}
     steps:
+      - name: Validate promotion governance references
+        id: governance
+        env:
+          DECISION_REF: ${{ inputs.decision_ref }}
+          STAGING_SIGNOFF_REF: ${{ inputs.staging_signoff_ref }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          decision_ref="${DECISION_REF:-}"
+          staging_signoff_ref="${STAGING_SIGNOFF_REF:-}"
+          tag="${TAG_INPUT:-}"
+
+          if ! [[ "$decision_ref" =~ ^D-[1-9][0-9]*$ ]]; then
+            printf 'promote: invalid decision_ref %q (want ^D-[1-9][0-9]*$, e.g. D-90)\n' "$decision_ref" >&2
+            exit 1
+          fi
+          if ! [[ "$staging_signoff_ref" =~ ^#[1-9][0-9]*$ ]]; then
+            printf 'promote: invalid staging_signoff_ref %q (want ^#[1-9][0-9]*$, e.g. #4064)\n' "$staging_signoff_ref" >&2
+            exit 1
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{7}$ ]] || [[ "$tag" == *..* ]]; then
+            printf 'promote: invalid core prerelease tag %q (want vYYYY.MM.DD-<7hex>)\n' "$tag" >&2
+            exit 1
+          fi
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              printf '### Promotion governance\n\n'
+              printf '| Field | Value |\n'
+              printf '| --- | --- |\n'
+              printf '| `tag` | `%s` |\n' "$tag"
+              printf '| `decision_ref` | `%s` |\n' "$decision_ref"
+              printf '| `staging_signoff_ref` | `%s` |\n' "$staging_signoff_ref"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          echo "governance validated: tag=$tag decision_ref=$decision_ref staging_signoff_ref=$staging_signoff_ref"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

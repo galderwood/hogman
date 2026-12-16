@@ -22,8 +22,10 @@ import (
 	"github.com/galderwood/hogman/core/join/internal/fsutil"
 	"github.com/galderwood/hogman/core/join/internal/hostd"
 	"github.com/galderwood/hogman/core/join/internal/link"
+	"github.com/galderwood/hogman/core/join/internal/penapi"
 	"github.com/galderwood/hogman/core/join/internal/penlock"
 	"github.com/galderwood/hogman/core/join/internal/platform"
+	"github.com/galderwood/hogman/core/join/internal/portshare"
 	"github.com/galderwood/hogman/core/join/internal/share"
 	"github.com/galderwood/hogman/core/join/internal/state"
 	"github.com/galderwood/hogman/core/join/internal/ui"
@@ -52,15 +54,18 @@ func isShareLinkOrCodeArg(raw string) bool {
 // shareListJSONItem is the JSON shape emitted by `hogman share list --json`
 // and reused in `hogman status --json`.
 type shareListJSONItem struct {
-	Name    string `json:"name"`
-	Zone    string `json:"zone"`
-	FQDN    string `json:"fqdn"`
-	SubPen  string `json:"subpen,omitempty"`
-	URL     string `json:"url"`
-	Target  string `json:"target"`
-	Note    string `json:"note,omitempty"`
-	Private bool   `json:"private"`
-	Running bool   `json:"running"`
+	Kind    string   `json:"kind,omitempty"` // omitted/web for HTTPS shares, "port" for TCP/UDP port shares
+	Name    string   `json:"name"`
+	Zone    string   `json:"zone"`
+	FQDN    string   `json:"fqdn,omitempty"`
+	SubPen  string   `json:"subpen,omitempty"`
+	URL     string   `json:"url,omitempty"`
+	Proto   string   `json:"proto,omitempty"`
+	Ports   []uint16 `json:"ports,omitempty"`
+	Target  string   `json:"target"`
+	Note    string   `json:"note,omitempty"`
+	Private bool     `json:"private"`
+	Running bool     `json:"running"`
 }
 
 // sealedShareDaemon is the narrow hostd.Daemon surface used by sealed
@@ -86,6 +91,11 @@ type shareRunner struct {
 	localEnsureServerDevice func(ctx context.Context, configBase, zone, nodePubHex, deviceLabel string) (attempted bool, err error)
 	localSiteAttest         func(ctx context.Context, configBase, zone, fqdn, nodePubHex, deviceLabel, subPen string, private bool, requestedName string) (attempted bool, err error)
 	localSiteUnshare        func(ctx context.Context, configBase, zone, fqdn string)
+	ipcAddPortShare         func(ctx context.Context, hostsBase, zone string, spec cliPortShareSpec) (*cliPortShareAddResult, error)
+	ipcStopPortShare        func(ctx context.Context, hostsBase, zone, name, subPen string) error
+	ipcListPortShares       func(ctx context.Context, hostsBase string) ([]cliPenPortShares, error)
+	localPortShareAttest    func(ctx context.Context, configBase, zone, name, subPen, proto string, ports []uint16, nodePubHex string, confirmPort bool) (attempted bool, err error)
+	localPortShareUnshare   func(ctx context.Context, configBase, zone, name, subPen string)
 }
 
 func defaultShareRunner(u *ui.UI) *shareRunner {
@@ -110,6 +120,11 @@ func defaultShareRunner(u *ui.UI) *shareRunner {
 		localEnsureServerDevice: defaultLocalEnsureServerDevice,
 		localSiteAttest:         defaultLocalSiteAttest,
 		localSiteUnshare:        defaultLocalSiteUnshare,
+		ipcAddPortShare:         defaultIPCAddPortShare,
+		ipcStopPortShare:        defaultIPCStopPortShare,
+		ipcListPortShares:       defaultLoadHostdPortShares,
+		localPortShareAttest:    defaultLocalPortShareAttest,
+		localPortShareUnshare:   defaultLocalPortShareUnshare,
 	}
 }
 
@@ -589,6 +604,9 @@ func (r *shareRunner) start(ctx context.Context, name, what string, o options) e
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if isPortShareTargetSpec(what) {
+		return r.startPortShare(ctx, name, what, o)
+	}
 	spec, err := validateShareStartSpec(name, what, o)
 	if err != nil {
 		return err
@@ -928,6 +946,36 @@ func (r *shareRunner) list(ctx context.Context, rawPen string, asJSON bool) erro
 		return errorf("could not read server shares: %v", err)
 	}
 	items, matchedPens := collectShareListItems(st, penFilter)
+	var portSharesByZone map[string][]cliPortShareSpec
+	loadPS := r.ipcListPortShares
+	if loadPS == nil {
+		loadPS = defaultLoadHostdPortShares
+	}
+	if psPens, pErr := loadPS(ctx, r.hostsBase()); pErr == nil {
+		portSharesByZone = make(map[string][]cliPortShareSpec)
+		for _, pp := range psPens {
+			if penFilter != "" && !link.PenMatchesQuery(pp.Zone, "", penFilter) {
+				continue
+			}
+			if len(pp.PortShares) == 0 {
+				continue
+			}
+			portSharesByZone[pp.Zone] = append(portSharesByZone[pp.Zone], pp.PortShares...)
+			for _, ps := range pp.PortShares {
+				items = append(items, shareListJSONItem{
+					Kind:    "port",
+					Name:    ps.Name,
+					Zone:    pp.Zone,
+					SubPen:  ps.SubPen,
+					Proto:   ps.Proto,
+					Ports:   ps.Ports,
+					Target:  portshare.FormatTargetSpec(ps.Proto, ps.Ports),
+					Note:    ps.Note,
+					Running: pp.Running,
+				})
+			}
+		}
+	}
 	if asJSON {
 		return r.ui.WriteJSON(items)
 	}
@@ -947,6 +995,24 @@ func (r *shareRunner) list(ctx context.Context, rawPen string, asJSON bool) erro
 		return nil
 	}
 	formatShareListHuman(r.ui.OutWriter(), matchedPens)
+	for _, p := range matchedPens {
+		psList := portSharesByZone[p.Zone]
+		if len(psList) == 0 {
+			continue
+		}
+		fmt.Fprintf(r.ui.OutWriter(), "\n%s (games & ports)\n", p.Zone)
+		for _, ps := range psList {
+			scope := ""
+			if ps.SubPen != "" {
+				scope = " [" + ps.SubPen + "]"
+			}
+			note := ""
+			if cleanNote := penapi.SanitizeAPIErrorMsg(strings.TrimSpace(ps.Note)); cleanNote != "" {
+				note = "  (" + cleanNote + ")"
+			}
+			fmt.Fprintf(r.ui.OutWriter(), "  %-16s  %s%s%s\n", ps.Name, portshare.FormatTargetSpec(ps.Proto, ps.Ports), scope, note)
+		}
+	}
 	return nil
 }
 
@@ -1101,6 +1167,25 @@ func (r *shareRunner) stop(ctx context.Context, name string, o options) error {
 		ctx = context.Background()
 	}
 	hostsBase := r.hostsBase()
+	if psZone, psMatch, psErr := r.findMatchingPortShare(ctx, hostsBase, name, o.pen, o.subPen); psErr != nil {
+		return psErr
+	} else if psMatch != nil {
+		stopFn := r.ipcStopPortShare
+		if stopFn == nil {
+			stopFn = defaultIPCStopPortShare
+		}
+		if err := stopFn(ctx, hostsBase, psZone, psMatch.Name, psMatch.SubPen); err != nil {
+			if errors.Is(err, hostd.ErrIPCUnavailable) {
+				return errorf("host daemon is not running; run '%s start' first", cliBinaryName())
+			}
+			return errorf("could not stop port share %s: %v", psMatch.Name, err)
+		}
+		if r.localPortShareUnshare != nil {
+			r.localPortShareUnshare(ctx, r.configBase(), psZone, psMatch.Name, psMatch.SubPen)
+		}
+		r.ui.Say("✓ Port share %s (%s) is down.", psMatch.Name, portshare.FormatTargetSpec(psMatch.Proto, psMatch.Ports))
+		return nil
+	}
 	st, _, err := r.loadHostdStatus(ctx, hostsBase)
 	if err != nil {
 		return errorf("could not read server state: %v", err)
@@ -1204,6 +1289,8 @@ func newShareCmd(h cliHandlers, o *options) *cobra.Command {
 	shareC.Flags().StringVar(&o.note, "note", "", "short one-line description shown on the pen's home page (--note \"\" clears it)")
 	shareC.Flags().StringVar(&o.pen, "pen", "", "which connected server pen (short name or full zone; or set HOGMAN_PEN)")
 	shareC.Flags().StringVar(&o.subPen, "subpen", "", "share inside a specific sub-pen slug (e.g. --subpen eng)")
+	shareC.Flags().BoolVar(&o.allowFragmentedUDP, "allow-fragmented-udp", false, "raise UDP port-share payload ceiling from 1228B to 1472B (max 2 IPv4 fragments; off by default)")
+	shareC.Flags().BoolVar(&o.confirmPort, "confirm-port", false, "explicitly confirm sharing a sensitive port (e.g. 11434 Ollama, 25575 RCON, local proxy)")
 	shareC.Flags().StringVar(&o.stateDir, "state-dir", "", "run in sealed foreground mode using this enrolled server state directory (for containers/systemd)")
 	shareC.Flags().StringVar(&o.upstreamHost, "upstream-host", "", "optional Host header to send to a unix:// upstream (default: <name>.<zone>)")
 	shareC.Flags().StringVar(&o.upstreamCertSHA256, "upstream-cert-sha256", "", "pin the upstream HTTPS leaf certificate's SPKI SHA-256 fingerprint (64 hex chars; survives cert renewal on the same key)")

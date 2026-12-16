@@ -992,3 +992,151 @@ func TestPenLockConnContextUnlockedCloserAndRemoveClearsPooledUpstreamClosers(t 
 		t.Fatal("Terminate on finished session closed pooled upstream connection!")
 	}
 }
+
+// Regression test for I-126 #6: on locked pens, 2-label routes (<app>.<label2>.<zone>)
+// with configuredSubPen == "" MUST trigger one on-demand sync when label2 is neither
+// KnownSubPenForLabel nor IsVerifiedMemberHandle, and MUST fail closed (403) if
+// label2 is still not a verified member handle — while legitimate delegated parent-pen
+// sites (<app>.<verified-handle>.<zone>) are served cleanly!
+func TestI126_06_UnknownLabel2FailsClosedOnLockedPen(t *testing.T) {
+	t.Parallel()
+	const zone = "demo.example.net"
+	aliceKey := key.NewNode().Public()
+	alicePub := mustNodePub32(t, aliceKey)
+	aliceUID := mustUUIDv7(t)
+	aliceIP := netip.MustParseAddr("100.64.0.91")
+	st, who := makeSubPenWhoIs(aliceKey, aliceIP, "alice", false)
+	lookup := func(context.Context, string) (*ipnstate.Status, *apitype.WhoIsResponse, error) {
+		return st, who, nil
+	}
+	aliceDevice := verify.VerifiedDevice{
+		Attestation: penlock.DeviceAttestation{
+			NodePubKey: alicePub[:],
+			MemberID:   aliceUID,
+			Handle:     "alice",
+			Kind:       penlock.KindPersonal,
+		},
+	}
+
+	t.Run("fresh host unknown label2 triggers sync once then fails closed 403", func(t *testing.T) {
+		t.Parallel()
+		var syncCalls atomic.Int32
+		verifier := &stubSyncingPenLockVerifier{
+			stubPenLockVerifier: stubPenLockVerifier{
+				locked: true,
+				fn: func(nodePub [penlock.PubKeySize]byte, _ int64) (verify.VerifiedDevice, error) {
+					if nodePub != alicePub {
+						return verify.VerifiedDevice{}, verify.ErrRevoked
+					}
+					return aliceDevice, nil
+				},
+				knownSubFn:    func(string) bool { return false },
+				verifiedMemFn: func(label string) bool { return label == "alice" },
+				subPenFn:      func(string, string, int64) error { return verify.ErrSubPenNotFound },
+			},
+			syncFn: func(context.Context) error { syncCalls.Add(1); return nil },
+		}
+
+		// 1. Unknown label2 "eng" fails closed with 403 after 1 on-demand sync attempt.
+		hEng := wrapWithPenLockAndLookup(
+			http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }),
+			false, verifier, lookup, nil,
+			func() time.Time { return time.Unix(1750000000, 0) },
+			nil, "secret.eng."+zone, zone, "", nil,
+		)
+		reqEng := httptest.NewRequest(http.MethodGet, "https://secret.eng."+zone+"/", nil)
+		reqEng = reqEng.WithContext(WithPinnedPeerNodeKey(reqEng.Context(), alicePub))
+		reqEng.RemoteAddr = aliceIP.String() + ":12345"
+		recEng := httptest.NewRecorder()
+		hEng.ServeHTTP(recEng, reqEng)
+		if recEng.Code != http.StatusForbidden {
+			t.Fatalf("unknown label2 secret.eng.<zone> status = %d, want 403", recEng.Code)
+		}
+		if syncCalls.Load() != 1 {
+			t.Fatalf("syncCalls = %d, want 1", syncCalls.Load())
+		}
+
+		// 2. Legitimate delegated parent-pen site blog.alice.<zone> serves 200 with 0 extra syncs.
+		hAlice := wrapWithPenLockAndLookup(
+			http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }),
+			false, verifier, lookup, nil,
+			func() time.Time { return time.Unix(1750000000, 0) },
+			nil, "blog.alice."+zone, zone, "", nil,
+		)
+		reqAlice := httptest.NewRequest(http.MethodGet, "https://blog.alice."+zone+"/", nil)
+		reqAlice = reqAlice.WithContext(WithPinnedPeerNodeKey(reqAlice.Context(), alicePub))
+		reqAlice.RemoteAddr = aliceIP.String() + ":12346"
+		recAlice := httptest.NewRecorder()
+		hAlice.ServeHTTP(recAlice, reqAlice)
+		if recAlice.Code != http.StatusOK {
+			t.Fatalf("delegated parent-pen site blog.alice.<zone> status = %d, want 200", recAlice.Code)
+		}
+		if syncCalls.Load() != 1 {
+			t.Fatalf("verified member handle unexpectedly triggered sync (syncCalls=%d, want 1)", syncCalls.Load())
+		}
+	})
+
+	t.Run("on-demand sync fetching verified member handle admits valid caller but rejects newly revoked caller", func(t *testing.T) {
+		t.Parallel()
+		var synced, callerRevoked atomic.Bool
+		verifier := &stubSyncingPenLockVerifier{
+			stubPenLockVerifier: stubPenLockVerifier{
+				locked: true,
+				fn: func(nodePub [penlock.PubKeySize]byte, _ int64) (verify.VerifiedDevice, error) {
+					if nodePub != alicePub || callerRevoked.Load() {
+						return verify.VerifiedDevice{}, verify.ErrRevoked
+					}
+					return aliceDevice, nil
+				},
+				knownSubFn:    func(string) bool { return false },
+				verifiedMemFn: func(label string) bool { return synced.Load() && label == "carol" },
+				subPenFn:      func(string, string, int64) error { return verify.ErrSubPenNotFound },
+			},
+			syncFn: func(context.Context) error {
+				synced.Store(true)
+				return nil
+			},
+		}
+
+		// First: sync learns carol is a verified member handle -> 200 OK.
+		hCarol := wrapWithPenLockAndLookup(
+			http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }),
+			false, verifier, lookup, nil,
+			func() time.Time { return time.Unix(1750000000, 0) },
+			nil, "blog.carol."+zone, zone, "", nil,
+		)
+		req1 := httptest.NewRequest(http.MethodGet, "https://blog.carol."+zone+"/", nil)
+		req1 = req1.WithContext(WithPinnedPeerNodeKey(req1.Context(), alicePub))
+		req1.RemoteAddr = aliceIP.String() + ":12347"
+		rec1 := httptest.NewRecorder()
+		hCarol.ServeHTTP(rec1, req1)
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("post-sync verified member handle blog.carol.<zone> status = %d, want 200", rec1.Code)
+		}
+
+		// Second: sync fetches carol's handle AND revokes caller -> post-sync recheck rejects 403!
+		synced.Store(false)
+		verifier2 := &stubSyncingPenLockVerifier{
+			stubPenLockVerifier: verifier.stubPenLockVerifier,
+			syncFn: func(context.Context) error {
+				synced.Store(true)
+				callerRevoked.Store(true)
+				return nil
+			},
+		}
+		hCarol2 := wrapWithPenLockAndLookup(
+			http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }),
+			false, verifier2, lookup, nil,
+			func() time.Time { return time.Unix(1750000000, 0) },
+			nil, "blog.carol."+zone, zone, "", nil,
+		)
+		req2 := httptest.NewRequest(http.MethodGet, "https://blog.carol."+zone+"/", nil)
+		req2 = req2.WithContext(WithPinnedPeerNodeKey(req2.Context(), alicePub))
+		req2.RemoteAddr = aliceIP.String() + ":12348"
+		rec2 := httptest.NewRecorder()
+		hCarol2.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusForbidden {
+			t.Fatalf("caller revoked during unknown-label2 sync status = %d, want 403", rec2.Code)
+		}
+	})
+}

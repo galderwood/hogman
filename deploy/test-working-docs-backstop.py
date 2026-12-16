@@ -5,6 +5,7 @@ and the working-docs zero-CI policy rules in deploy/check-workflows.py.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -23,6 +24,12 @@ BACKSTOP_SCRIPT = DEPLOY_DIR / "verify-working-docs-backstop.py"
 CHECK_WORKFLOWS_SCRIPT = DEPLOY_DIR / "check-workflows.py"
 BYPASS_CONFIG_PATH = DEPLOY_DIR / "working-docs-bypass.json"
 
+# Canonical SHA-256 of standalone deploy/verify-working-docs-backstop.py
+# (kept byte-for-byte identical between galderwood/hogman and galderwood/hogman-ops).
+CANONICAL_BACKSTOP_SHA256 = (
+    "4974de8086ce3774a878b22b33b144deb39333d16733ffea046ee63461414ed1"
+)
+
 REPO = "galderwood/hogman"
 WORKFLOW = "e2e.yml"
 WF_PATH = f".github/workflows/{WORKFLOW}"
@@ -30,6 +37,11 @@ PINNED_APP_ID = 987654
 PINNED_BOT_UID = 12345678
 PINNED_SLUG = "hogman-docs-merge"
 PINNED_BOT_LOGIN = "hogman-docs-merge[bot]"
+DEFAULT_BOT_APPROVERS = [
+    "hogman-hogman[bot]",
+    "hogman-swinherd[bot]",
+    "ops-farmer[bot]",
+]
 
 
 def _load_module(name: str, path: Path):
@@ -48,6 +60,7 @@ class MockGitHubApi:
     """In-memory mock matching verify-working-docs-backstop.py's API interface."""
 
     def __init__(self) -> None:
+        self.releases: list[dict[str, Any]] = []
         self.workflow_runs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
         self.run_details: dict[int, dict[str, Any]] = {}
         self.commit_pulls: dict[str, list[dict[str, Any]]] = {}
@@ -61,6 +74,33 @@ class MockGitHubApi:
     def _maybe_fail(self, method: str) -> None:
         if self.fail_on == method or self.fail_on == "*":
             raise backstop.BackstopError(f"simulated GitHub API error in {method}")
+
+    def add_release(
+        self,
+        tag_name: str,
+        target_sha: str,
+        *,
+        draft: bool = False,
+        prerelease: bool = False,
+        published_at: str | None = "2026-12-01T10:00:00Z",
+        author_login: str = "github-actions[bot]",
+        author_type: str = "Bot",
+        author_id: int = 41898282,
+    ) -> None:
+        self.releases.append(
+            {
+                "tag_name": tag_name,
+                "draft": draft,
+                "prerelease": prerelease,
+                "published_at": published_at,
+                "target_commitish": target_sha,
+                "author": {
+                    "login": author_login,
+                    "type": author_type,
+                    "id": author_id,
+                },
+            }
+        )
 
     def add_direct_main_run(
         self,
@@ -93,16 +133,19 @@ class MockGitHubApi:
         *,
         pr_number: int,
         head_sha: str,
-        tree_sha: str,
+        head_tree_sha: str,
         run_id: int,
-        head_tree_sha: str | None = None,
         status: str = "completed",
         conclusion: str = "success",
+        merged_by_login: str = "maintainer",
+        merged_by_type: str = "User",
+        merged_by_id: int = 1001,
     ) -> None:
         pr = {
             "number": pr_number,
             "state": "closed",
             "draft": False,
+            "merged": True,
             "merged_at": "2026-12-16T09:00:00Z",
             "merge_commit_sha": merge_sha,
             "base": {"ref": "main", "repo": {"full_name": REPO}},
@@ -113,8 +156,14 @@ class MockGitHubApi:
             },
         }
         self.commit_pulls[merge_sha] = [pr]
-        self.commit_trees[merge_sha] = tree_sha
-        self.commit_trees[head_sha] = head_tree_sha or tree_sha
+        detail = dict(pr)
+        detail["merged_by"] = {
+            "login": merged_by_login,
+            "type": merged_by_type,
+            "id": merged_by_id,
+        }
+        self.pull_details[pr_number] = detail
+        self.commit_trees[head_sha] = head_tree_sha
         run = {
             "id": run_id,
             "run_attempt": 1,
@@ -157,8 +206,6 @@ class MockGitHubApi:
             "head": {"sha": h_sha, "ref": f"docs/pr-{pr_number}", "repo": h_repo},
         }
         self.commit_pulls[merge_sha] = [pr]
-        self.commit_trees[merge_sha] = "1" * 40
-        self.commit_trees[h_sha] = "1" * 40
         detail = dict(pr)
         detail["merged_by"] = {
             "login": merged_by_login,
@@ -166,6 +213,10 @@ class MockGitHubApi:
             "id": merged_by_id,
         }
         self.pull_details[pr_number] = detail
+
+    def get_releases(self, repo: str) -> list[dict[str, Any]]:
+        self._maybe_fail("get_releases")
+        return list(self.releases)
 
     def get_workflow_runs(self, repo: str, workflow: str, head_sha: str) -> list[dict[str, Any]]:
         self._maybe_fail("get_workflow_runs")
@@ -212,7 +263,8 @@ class TempGitRepo:
         self.git("config", "commit.gpgsign", "false")
         self.write_file("README.md", "# Example Repo\n")
         self.base_sha = self.commit_all("initial commit")
-        self.git("tag", "v2026.12.01-0000001", self.base_sha)
+        self.base_tag = "v2026.12.01-0000001"
+        self.git("tag", self.base_tag, self.base_sha)
 
     def git(self, *args: str) -> str:
         proc = subprocess.run(
@@ -237,6 +289,9 @@ class TempGitRepo:
         self.git("commit", "-m", msg)
         return self.git("rev-parse", "HEAD")
 
+    def tree(self, ref: str = "HEAD") -> str:
+        return self.git("rev-parse", f"{ref}^{{tree}}")
+
     def write_bypass_config(
         self,
         *,
@@ -245,6 +300,7 @@ class TempGitRepo:
         bot_login: str = PINNED_BOT_LOGIN,
         bot_user_id: int | None = PINNED_BOT_UID,
         allowed_repos: list[str] | None = None,
+        allowed_bot_approvers: list[str] | None = None,
         filename: str = "working-docs-bypass.json",
     ) -> Path:
         cfg = {
@@ -253,7 +309,14 @@ class TempGitRepo:
             "app_slug": app_slug,
             "bot_login": bot_login,
             "bot_user_id": bot_user_id,
-            "allowed_repos": allowed_repos if allowed_repos is not None else [REPO, "galderwood/hogman-ops"],
+            "allowed_repos": (
+                allowed_repos if allowed_repos is not None else [REPO, "galderwood/hogman-ops"]
+            ),
+            "allowed_bot_approvers": (
+                allowed_bot_approvers
+                if allowed_bot_approvers is not None
+                else list(DEFAULT_BOT_APPROVERS)
+            ),
         }
         path = self.root.parent / filename
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -267,21 +330,40 @@ class WorkingDocsBackstopTests(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         self.repo = TempGitRepo(self.tmp / "repo")
         self.api = MockGitHubApi()
+        self.api.add_release(self.repo.base_tag, self.repo.base_sha)
         self.cfg_path = self.repo.write_bypass_config()
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _verify(self, sha: str, *, cfg: Path | None = None, base_ref: str | None = None):
-        return backstop.verify_range(
+    def _verify(
+        self,
+        sha: str,
+        *,
+        cfg: Path | None = None,
+        base_ref: str | None = None,
+        allow_no_base_release: bool = False,
+        repo_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        return backstop.verify_backstop(
             repo=REPO,
             sha=sha,
             required_workflow=WORKFLOW,
-            repo_dir=self.repo.root,
+            repo_dir=repo_dir or self.repo.root,
             bypass_config_path=cfg or self.cfg_path,
             api=self.api,
             tag_glob="v[0-9]*",
             base_ref=base_ref,
+            allow_no_base_release=allow_no_base_release,
+        )
+
+    def test_canonical_backstop_sha256_parity(self) -> None:
+        actual = hashlib.sha256(BACKSTOP_SCRIPT.read_bytes()).hexdigest()
+        self.assertEqual(
+            actual,
+            CANONICAL_BACKSTOP_SHA256,
+            "deploy/verify-working-docs-backstop.py diverged from CANONICAL_BACKSTOP_SHA256; "
+            "sync byte-for-byte with galderwood/hogman-ops and update CANONICAL_BACKSTOP_SHA256 in both repos",
         )
 
     def test_checked_in_bypass_config_valid_and_disabled_by_default(self) -> None:
@@ -292,6 +374,20 @@ class WorkingDocsBackstopTests(unittest.TestCase):
         self.assertEqual(cfg["bot_login"], "hogman-docs-merge[bot]")
         self.assertIsNone(cfg["bot_user_id"])
         self.assertEqual(cfg["allowed_repos"], ["galderwood/hogman", "galderwood/hogman-ops"])
+        self.assertEqual(cfg["allowed_bot_approvers"], DEFAULT_BOT_APPROVERS)
+
+        # Bypass config schema rejects bypass bot in allowed_bot_approvers or invalid bot logins.
+        bad_self_approver = self.repo.write_bypass_config(
+            allowed_bot_approvers=[PINNED_BOT_LOGIN], filename="bad-self.json"
+        )
+        with self.assertRaisesRegex(backstop.BackstopError, "must not appear in allowed_bot_approvers"):
+            backstop.load_bypass_config(bad_self_approver)
+
+        bad_bot_name = self.repo.write_bypass_config(
+            allowed_bot_approvers=["not-a-bot"], filename="bad-bot.json"
+        )
+        with self.assertRaisesRegex(backstop.BackstopError, "invalid bot login"):
+            backstop.load_bypass_config(bad_bot_name)
 
     def test_all_ci_commits_pass_even_with_null_app_id(self) -> None:
         null_cfg = self.repo.write_bypass_config(app_id=None, bot_user_id=None)
@@ -301,16 +397,20 @@ class WorkingDocsBackstopTests(unittest.TestCase):
 
         self.repo.write_file("core/app.go", "package main\n// v2\n")
         c2 = self.repo.commit_all("code commit 2")
-        self.api.add_pr_ci(c2, pr_number=202, head_sha="a" * 40, tree_sha="b" * 40, run_id=102)
+        self.api.add_pr_ci(
+            c2, pr_number=202, head_sha="a" * 40, head_tree_sha=self.repo.tree(c2), run_id=102
+        )
 
         res = self._verify(c2, cfg=null_cfg)
-        self.assertEqual([r["mode"] for r in res], ["direct-main", "pr-ci"])
+        self.assertEqual([r["mode"] for r in res["commits"]], ["direct-main", "pr-ci"])
 
     def test_valid_bypass_commits_and_mixed_ci_range_pass(self) -> None:
         # Commit 1: code commit with PR CI
         self.repo.write_file("core/app.go", "package main\n")
         c1 = self.repo.commit_all("code change")
-        self.api.add_pr_ci(c1, pr_number=10, head_sha="a" * 40, tree_sha="b" * 40, run_id=201)
+        self.api.add_pr_ci(
+            c1, pr_number=10, head_sha="a" * 40, head_tree_sha=self.repo.tree(c1), run_id=201
+        )
 
         # Commit 2: valid working-docs add in ideas + planning nested subdir
         self.repo.write_file("docs/ideas/sketch.md", "# Sketch\n")
@@ -335,7 +435,7 @@ class WorkingDocsBackstopTests(unittest.TestCase):
 
         res = self._verify(c4)
         self.assertEqual(
-            [r["mode"] for r in res],
+            [r["mode"] for r in res["commits"]],
             ["pr-ci", "working-docs-bypass", "working-docs-bypass", "working-docs-bypass"],
         )
 
@@ -345,7 +445,139 @@ class WorkingDocsBackstopTests(unittest.TestCase):
         sha = self.repo.commit_all("add exactly 100 working docs")
         self.api.add_bypass_pr(sha, pr_number=14)
         res = self._verify(sha)
-        self.assertEqual(res[0]["mode"], "working-docs-bypass")
+        self.assertEqual(res["commits"][0]["mode"], "working-docs-bypass")
+
+    def test_reject_tag_and_release_spoofing(self) -> None:
+        # Bypass actor merges malicious code commit c1, followed by clean CI commit c2.
+        self.repo.write_file("core/backdoor.go", "package evil\n")
+        c1 = self.repo.commit_all("malicious bypass code commit")
+        self.api.add_bypass_pr(c1, pr_number=101)
+
+        self.repo.write_file("core/good.go", "package good\n")
+        c2 = self.repo.commit_all("later clean ci commit")
+        self.api.add_direct_main_run(c2, run_id=501)
+
+        # 1. Spoofed git tag pointing at c1 with NO GitHub Release -> ignored, walks from real release, REJECTS c1!
+        self.repo.git("tag", "v9999.01.01-deadbee", c1)
+        with self.assertRaisesRegex(backstop.BackstopError, "outside working-docs allowlist"):
+            self._verify(c2)
+
+        # 2. Spoofed DRAFT GitHub Release pointing at c1 -> ignored, walks from real release, REJECTS c1!
+        self.api.add_release(
+            "v9999.01.01-deadbee",
+            c1,
+            draft=True,
+            author_login="github-actions[bot]",
+            author_type="Bot",
+        )
+        with self.assertRaisesRegex(backstop.BackstopError, "outside working-docs allowlist"):
+            self._verify(c2)
+
+        # 3. Spoofed published GitHub Release authored by bypass App -> fails closed immediately as tampering!
+        self.api.add_release(
+            "v9999.01.02-deadbee",
+            c1,
+            draft=False,
+            author_login=PINNED_BOT_LOGIN,
+            author_type="Bot",
+            author_id=PINNED_BOT_UID,
+        )
+        with self.assertRaisesRegex(backstop.BackstopError, "tampering detected.*bypass identity"):
+            self._verify(c2)
+
+    def test_reject_mutated_local_tag_for_published_release(self) -> None:
+        self.repo.write_file("core/good.go", "package good\n")
+        c1 = self.repo.commit_all("good commit")
+        self.api.add_direct_main_run(c1, run_id=502)
+
+        # Attacker mutates existing github-actions[bot] release tag locally to point elsewhere.
+        self.repo.git("tag", "-f", self.repo.base_tag, c1)
+        with self.assertRaisesRegex(backstop.BackstopError, "tag mismatch"):
+            self._verify(c1)
+
+    def test_closest_first_parent_release_ignores_republished_older_timestamp(self) -> None:
+        # Commit 1: released as v2026.12.02 (older published_at than re-published v2026.12.01!)
+        self.repo.write_file("core/old_unverified.go", "package old\n")
+        c1 = self.repo.commit_all("released commit")
+        self.repo.git("tag", "v2026.12.02-1111111", c1)
+
+        # Commit 2: clean CI commit after v2026.12.02
+        self.repo.write_file("core/new.go", "package new\n")
+        c2 = self.repo.commit_all("new commit")
+        self.api.add_direct_main_run(c2, run_id=503)
+
+        # Re-publish base_tag with a NEWER timestamp than v2026.12.02; closest ancestor c1 MUST still win!
+        self.api.releases = [
+            {
+                "tag_name": self.repo.base_tag,
+                "draft": False,
+                "published_at": "2026-12-20T00:00:00Z",
+                "target_commitish": self.repo.base_sha,
+                "author": {"login": "github-actions[bot]", "type": "Bot", "id": 41898282},
+            },
+            {
+                "tag_name": "v2026.12.02-1111111",
+                "draft": False,
+                "published_at": "2026-12-02T00:00:00Z",
+                "target_commitish": c1,
+                "author": {"login": "github-actions[bot]", "type": "Bot", "id": 41898282},
+            },
+        ]
+        res = self._verify(c2)
+        self.assertEqual(res["base"], "v2026.12.02-1111111")
+        self.assertEqual(res["base_sha"], c1)
+        self.assertEqual(res["total_commits"], 1)
+
+    def test_reject_dispatch_whitewashing_of_bypass_code_commit(self) -> None:
+        # Bypass actor merges a code file PR, AND a green workflow_dispatch run later succeeds on it!
+        self.repo.write_file("core/join/main.go", "package main\n")
+        sha = self.repo.commit_all("bypass merged code")
+        self.api.add_bypass_pr(sha, pr_number=99)
+        self.api.add_direct_main_run(sha, run_id=999, event="workflow_dispatch")
+
+        # Backstop checks merged_by FIRST and MUST reject regardless of green workflow_dispatch run!
+        with self.assertRaisesRegex(backstop.BackstopError, "outside working-docs allowlist"):
+            self._verify(sha)
+
+        # Also rejected if bypass is disabled (app_id is null), even on valid working doc with green dispatch!
+        null_cfg = self.repo.write_bypass_config(app_id=None, bot_user_id=None, filename="null.json")
+        self.repo.write_file("docs/ideas/note.md", "# Note\n")
+        doc_sha = self.repo.commit_all("bypass doc while disabled")
+        self.api.add_bypass_pr(doc_sha, pr_number=100)
+        self.api.add_direct_main_run(doc_sha, run_id=1000, event="workflow_dispatch")
+        with self.assertRaisesRegex(backstop.BackstopError, "app_id is null"):
+            self._verify(doc_sha, cfg=null_cfg, base_ref=sha)
+
+    def test_reject_shallow_clone(self) -> None:
+        self.repo.write_file("core/app.go", "package main\n")
+        c1 = self.repo.commit_all("commit 1")
+        self.repo.write_file("core/app.go", "package main\n// v2\n")
+        c2 = self.repo.commit_all("commit 2")
+        self.api.add_direct_main_run(c1, run_id=601)
+        self.api.add_direct_main_run(c2, run_id=602)
+
+        shallow_dir = self.tmp / "shallow"
+        subprocess.run(
+            ["git", "clone", "--depth=1", f"file://{self.repo.root}", str(shallow_dir)],
+            check=True,
+            capture_output=True,
+        )
+        with self.assertRaisesRegex(backstop.BackstopError, "shallow clone"):
+            self._verify(c2, repo_dir=shallow_dir)
+
+    def test_missing_base_release_fails_closed_unless_allowed(self) -> None:
+        self.api.releases = []
+        self.repo.write_file("core/app.go", "package main\n")
+        c1 = self.repo.commit_all("c1")
+        self.api.add_direct_main_run(self.repo.base_sha, run_id=1)
+        self.api.add_direct_main_run(c1, run_id=2)
+
+        with self.assertRaisesRegex(backstop.BackstopError, "no qualifying published GitHub Release"):
+            self._verify(c1)
+
+        res = self._verify(c1, allow_no_base_release=True)
+        self.assertEqual(res["total_commits"], 2)
+        self.assertEqual(res["ci_verified"], 2)
 
     def test_reject_code_file_without_ci(self) -> None:
         self.repo.write_file("core/join/main.go", "package main\n")
@@ -361,11 +593,10 @@ class WorkingDocsBackstopTests(unittest.TestCase):
             sha,
             pr_number=22,
             head_sha="a" * 40,
-            tree_sha="1" * 40,
             head_tree_sha="2" * 40,
             run_id=222,
         )
-        with self.assertRaisesRegex(backstop.BackstopError, "outside working-docs allowlist"):
+        with self.assertRaisesRegex(backstop.BackstopError, "tree mismatch"):
             self._verify(sha)
 
     def test_reject_octopus_merge_on_bypass(self) -> None:
@@ -409,7 +640,9 @@ class WorkingDocsBackstopTests(unittest.TestCase):
             "docs/ideas/space name.md",
         ]
         for p in bad_paths:
-            self.assertIsNotNone(backstop.validate_working_doc_path(p), f"expected {p!r} to be rejected")
+            self.assertIsNotNone(
+                backstop.validate_working_doc_path(p), f"expected {p!r} to be rejected"
+            )
 
     def test_reject_rename_out_of_allowlist(self) -> None:
         self.repo.write_file("docs/ideas/note.md", "# Note\n")
@@ -440,7 +673,6 @@ class WorkingDocsBackstopTests(unittest.TestCase):
             backstop.parse_and_validate_diff_tree(raw, "unit")
 
     def test_reject_symlink_120000_and_type_change(self) -> None:
-        # Newly added symlink
         target_link = self.repo.root / "docs/ideas/link.md"
         target_link.parent.mkdir(parents=True, exist_ok=True)
         os.symlink("../../README.md", target_link)
@@ -449,7 +681,6 @@ class WorkingDocsBackstopTests(unittest.TestCase):
         with self.assertRaisesRegex(backstop.BackstopError, "disallowed file mode 000000->120000"):
             self._verify(sha)
 
-        # Type change T (100644 -> 120000) in parser
         raw_t = f":100644 120000 {'a'*40} {'b'*40} T\x00docs/ideas/file.md\x00".encode("utf-8")
         with self.assertRaisesRegex(backstop.BackstopError, "disallowed git diff status 'T'"):
             backstop.parse_and_validate_diff_tree(raw_t, "unit")
@@ -500,8 +731,6 @@ class WorkingDocsBackstopTests(unittest.TestCase):
             self._verify(sha)
 
     def test_reject_hidden_non_doc_commit_on_merge_side_branch(self) -> None:
-        # Side branch touches both evil.go and docs/ideas/ok.md, while the merge
-        # commit resolves away evil.go so C^1..C only shows docs/ideas/ok.md.
         self.repo.git("checkout", "-b", "evil-side")
         self.repo.write_file("core/evil.go", "package evil\n")
         self.repo.write_file("docs/ideas/ok.md", "# Looks harmless\n")
@@ -520,8 +749,7 @@ class WorkingDocsBackstopTests(unittest.TestCase):
     def test_reject_direct_push_without_pr(self) -> None:
         self.repo.write_file("docs/ideas/direct.md", "# Direct push\n")
         sha = self.repo.commit_all("direct push working doc")
-        # No entry in api.commit_pulls -> direct push!
-        with self.assertRaisesRegex(backstop.BackstopError, "no merged PR"):
+        with self.assertRaisesRegex(backstop.BackstopError, "direct push without merged PR"):
             self._verify(sha)
 
     def test_reject_wrong_app_id(self) -> None:
@@ -536,19 +764,48 @@ class WorkingDocsBackstopTests(unittest.TestCase):
         self.repo.write_file("docs/ideas/bot-check.md", "# Bot check\n")
         sha = self.repo.commit_all("bypass identity check")
 
-        # Human merger
-        self.api.add_bypass_pr(sha, pr_number=61, merged_by_login="alice", merged_by_type="User")
+        # Human merger without CI -> non-bypass PR cannot excuse itself as working-docs bypass
+        self.api.add_bypass_pr(
+            sha,
+            pr_number=61,
+            head_sha=sha,
+            merged_by_login="alice",
+            merged_by_type="User",
+            merged_by_id=99,
+        )
+        with self.assertRaisesRegex(backstop.BackstopError, "non-bypass"):
+            self._verify(sha)
+
+        # Wrong bot login without CI -> non-bypass PR rejected
+        self.api.add_bypass_pr(
+            sha,
+            pr_number=61,
+            head_sha=sha,
+            merged_by_login="other-bot[bot]",
+            merged_by_type="Bot",
+            merged_by_id=99,
+        )
+        with self.assertRaisesRegex(backstop.BackstopError, "non-bypass"):
+            self._verify(sha)
+
+        # Matching bot login with wrong user type -> bypass check rejects merged_by.type
+        self.api.add_bypass_pr(
+            sha,
+            pr_number=61,
+            merged_by_login=PINNED_BOT_LOGIN,
+            merged_by_type="User",
+            merged_by_id=PINNED_BOT_UID,
+        )
         with self.assertRaisesRegex(backstop.BackstopError, "merged_by.type"):
             self._verify(sha)
 
-        # Wrong bot login
-        self.api.add_bypass_pr(sha, pr_number=61, merged_by_login="other-bot[bot]", merged_by_type="Bot")
-        with self.assertRaisesRegex(backstop.BackstopError, "merged_by.login"):
-            self._verify(sha)
-
-        # Wrong bot user ID
+        # Matching bot login with wrong bot_user_id -> bypass check rejects merged_by.id
         self.api.add_bypass_pr(
-            sha, pr_number=61, merged_by_login=PINNED_BOT_LOGIN, merged_by_type="Bot", merged_by_id=5555
+            sha,
+            pr_number=61,
+            merged_by_login=PINNED_BOT_LOGIN,
+            merged_by_type="Bot",
+            merged_by_id=5555,
         )
         with self.assertRaisesRegex(backstop.BackstopError, "merged_by.id"):
             self._verify(sha)
@@ -562,7 +819,7 @@ class WorkingDocsBackstopTests(unittest.TestCase):
             self._verify(sha, cfg=null_cfg)
 
     def test_reject_disallowed_repo_in_bypass_config(self) -> None:
-        other_cfg = self.repo.write_bypass_config(allowed_repos=["galderwood/other-repo"])
+        other_cfg = self.repo.write_bypass_config(allowed_repos=["galderwood/hogman-ops"])
         self.repo.write_file("docs/ideas/repo-check.md", "# Repo check\n")
         sha = self.repo.commit_all("working doc wrong repo")
         self.api.add_bypass_pr(sha, pr_number=63)
@@ -573,7 +830,7 @@ class WorkingDocsBackstopTests(unittest.TestCase):
         self.repo.write_file("docs/ideas/api-err.md", "# API err\n")
         sha = self.repo.commit_all("working doc api err")
         self.api.add_bypass_pr(sha, pr_number=70)
-        for method in ("get_workflow_runs", "get_commit_pulls", "get_pull_detail", "get_app"):
+        for method in ("get_releases", "get_commit_pulls", "get_pull_detail", "get_app"):
             self.api.fail_on = method
             with self.assertRaisesRegex(backstop.BackstopError, "simulated GitHub API error"):
                 self._verify(sha)
@@ -596,11 +853,19 @@ args = sys.argv[1:]
 ep = args[2] if args[1] == "--paginate" else args[1]
 path = ep.split("?", 1)[0]
 REPO = {REPO!r}
+BASE_SHA = {self.repo.base_sha!r}
+BASE_TAG = {self.repo.base_tag!r}
 SHA = {sha!r}
-if path.endswith("/runs"):
+if path == f"repos/{{REPO}}/releases":
     # Emit two paginated pages to exercise multi-page JSON stream decoding.
-    print(json.dumps({{"workflow_runs": []}}))
-    print(json.dumps({{"workflow_runs": []}}))
+    print(json.dumps([]))
+    print(json.dumps([{{
+        "tag_name": BASE_TAG,
+        "draft": False,
+        "published_at": "2026-12-01T10:00:00Z",
+        "target_commitish": BASE_SHA,
+        "author": {{"login": "github-actions[bot]", "type": "Bot", "id": 41898282}},
+    }}]))
 elif path == f"repos/{{REPO}}/commits/{{SHA}}/pulls":
     print(json.dumps([{{
         "number": 88,
@@ -611,8 +876,6 @@ elif path == f"repos/{{REPO}}/commits/{{SHA}}/pulls":
         "base": {{"ref": "main", "repo": {{"full_name": REPO}}}},
         "head": {{"sha": "{'d'*40}", "ref": "docs/cli", "repo": {{"full_name": REPO, "fork": False}}}},
     }}]))
-elif path == f"repos/{{REPO}}/commits/{{SHA}}" or path == f"repos/{{REPO}}/commits/{'d'*40}":
-    print(json.dumps({{"commit": {{"tree": {{"sha": "{'e'*40}"}}}}}}))
 elif path == f"repos/{{REPO}}/pulls/88":
     print(json.dumps({{
         "number": 88,
@@ -860,7 +1123,6 @@ jobs:
         wfs = self._copy_real_workflows()
         rel = wfs / "release.yml"
         text = rel.read_text(encoding="utf-8")
-        # Even commenting out the invocation must still fail closed.
         text = text.replace(
             "python3 -IB deploy/verify-working-docs-backstop.py",
             "# python3 -IB deploy/verify-working-docs-backstop.py",

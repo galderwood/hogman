@@ -7,5 +7,10 @@
   "allowed_repos": [
     "galderwood/hogman",
     "galderwood/hogman-ops"
+  ],
+  "allowed_bot_approvers": [
+    "hogman-hogman[bot]",
+    "hogman-swinherd[bot]",
+    "ops-farmer[bot]"
   ]
 }

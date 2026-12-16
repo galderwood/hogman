@@ -19,6 +19,8 @@ export function createInitialState(browser) {
     dashboardAllowed: false,
     adminHost: "",
     adminPort: 0,
+    pslListed: false,
+    multiPenWarning: false,
     entries: [],
     incognitoAllowed: browser === "chrome",
     missingHostPermission: false,
@@ -92,6 +94,9 @@ export function describePenDetail(entry) {
   }
   if (entry.deleted) {
     return `run ~/hogman leave ${entry.zone}`;
+  }
+  if (entry.quarantined) {
+    return "quarantined (run hogman recover)";
   }
   if (!entry.allowedByProfile) {
     return "blocked in this profile";

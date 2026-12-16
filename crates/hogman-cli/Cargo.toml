@@ -17,25 +17,32 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 arc-swap.workspace = true
+aws-lc-rs.workspace = true
 axum.workspace = true
+blake3.workspace = true
 bytes.workspace = true
 clap.workspace = true
 dashmap.workspace = true
+data-encoding.workspace = true
+futures-util.workspace = true
+hex.workspace = true
 hogman-dag.workspace = true
 hogman-net = { workspace = true, features = ["portmapper"] }
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+iroh.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "signal", "fs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "fs", "io-std", "process"] }
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 tokio-websockets.workspace = true
@@ -45,4 +52,8 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+hogman-acme.workspace = true
+hogman-hostd = { path = "../hogman-hostd" }
+hogman-registry = { path = "../hogman-registry" }
+hogman-relay = { path = "../hogman-relay" }
 rcgen.workspace = true

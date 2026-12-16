@@ -1,0 +1,1106 @@
+//! Public Client / `hostd` HTTP API (`axum`) for `hogman-registry`:
+//! - Strict Ed25519 request-proof authentication (`verify_strict`, ±120 s skew, single-use nonce cache)
+//! - Owner Priority Write Lane for `pk_owner` / `pk_recovery` mutations
+//! - Linear log serialization (`409 Conflict` with current head on sequence mismatch)
+//! - Self-only `1.15 KB` `WrappedGmk` fetches, out-of-line `CheckpointBlob` fetches
+//! - Overwritten out-of-log `RevocationAck` receipts
+//! - Domain-separated 2-step `submit_token` invites (registry never sees `bind_key`)
+//! - Live `<1s` Server-Sent Events (SSE) watch stream (zero cloud kill-switch)
+
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use futures_util::stream::{self, Stream, StreamExt};
+use hogman_dag::{
+    CanonicalCbor, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash,
+    GroupId, InviteId, InviteSubmission, LogOp, RevocationAck, SignedLogEntry, SubmitToken,
+    SubmitTokenHash, WrapBlobKey,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::relay_sync::RelaySyncService;
+use crate::store::{RegistryStore, WrapUpload, WritePriority};
+use crate::{CRATE_VERSION, PlanTier, RegistryError, Result, decode_lower_hex_fixed, unix_now_secs};
+
+/// Domain prefix signed by clients and `hostd` for Ed25519 HTTP request proofs.
+pub const REQUEST_AUTH_DOMAIN: &str = "hogman-registry-auth-v2";
+
+/// Request header carrying the caller's 64-hex Ed25519 public key.
+pub const HEADER_PUBKEY: &str = "x-hogman-pubkey";
+
+/// Request header carrying the Unix timestamp (seconds) bound into the signature.
+pub const HEADER_TIMESTAMP: &str = "x-hogman-timestamp";
+
+/// Request header carrying a single-use 16..=64 hex nonce.
+pub const HEADER_NONCE: &str = "x-hogman-nonce";
+
+/// Request header carrying the 128-hex Ed25519 signature (`verify_strict`).
+pub const HEADER_SIGNATURE: &str = "x-hogman-signature";
+
+/// Request header carrying a Step-2 invite `submit_token` (alternative to `Authorization: Bearer`).
+pub const HEADER_SUBMIT_TOKEN: &str = "x-hogman-submit-token";
+
+/// Maximum allowed clock skew for signed public HTTP requests (`±120` seconds).
+pub const MAX_REQUEST_CLOCK_SKEW_SECS: i64 = 120;
+
+/// Maximum request body size on `/v2/pens/{group_id}/entries` (8 MiB).
+const MAX_ENTRY_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum tracked single-use auth nonces before evicting expired/oldest entries.
+const MAX_NONCE_CACHE_ENTRIES: usize = 65_536;
+
+/// Clock provider function type (defaults to wall-clock Unix seconds; injectable in tests).
+pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// Shared state mounted into the public `axum` [`Router`].
+#[derive(Clone)]
+pub struct PublicApiState {
+    pub store: Arc<RegistryStore>,
+    pub relay_sync: Arc<RelaySyncService>,
+    nonce_cache: Arc<NonceCache>,
+    clock: ClockFn,
+}
+
+impl fmt::Debug for PublicApiState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublicApiState")
+            .field("store", &self.store)
+            .field("relay_sync", &self.relay_sync)
+            .finish()
+    }
+}
+
+impl PublicApiState {
+    /// Constructs a new [`PublicApiState`] backed by the wall-clock Unix timer.
+    pub fn new(store: Arc<RegistryStore>, relay_sync: Arc<RelaySyncService>) -> Self {
+        Self::with_clock(store, relay_sync, Arc::new(unix_now_secs))
+    }
+
+    /// Constructs a [`PublicApiState`] with a custom clock (for deterministic time tests).
+    pub fn with_clock(
+        store: Arc<RegistryStore>,
+        relay_sync: Arc<RelaySyncService>,
+        clock: ClockFn,
+    ) -> Self {
+        Self {
+            store,
+            relay_sync,
+            nonce_cache: Arc::new(NonceCache::new(MAX_NONCE_CACHE_ENTRIES)),
+            clock,
+        }
+    }
+
+    fn now_unix(&self) -> i64 {
+        (self.clock)()
+    }
+}
+
+/// Builds the complete public client / `hostd` HTTP [`Router`].
+pub fn build_public_router(state: PublicApiState) -> Router {
+    Router::new()
+        .route("/healthz", get(handle_healthz))
+        .route("/v2/pens", post(handle_create_pen))
+        .route(
+            "/v2/pens/{group_id}/entries",
+            post(handle_append_entry).get(handle_get_entries),
+        )
+        .route(
+            "/v2/pens/{group_id}/wraps/{owner_epoch}/{gmk_epoch}/{device_pubkey}",
+            get(handle_get_wrap),
+        )
+        .route(
+            "/v2/pens/{group_id}/checkpoints/{blob_hash}",
+            get(handle_get_checkpoint),
+        )
+        .route(
+            "/v2/pens/{group_id}/revocation-ack",
+            put(handle_put_revocation_ack).post(handle_put_revocation_ack),
+        )
+        .route(
+            "/v2/pens/{group_id}/revocation-acks",
+            get(handle_list_revocation_acks),
+        )
+        .route("/v2/pens/{group_id}/invites", post(handle_register_invite))
+        .route(
+            "/v2/pens/{group_id}/invites/{invite_id}",
+            get(handle_get_invite),
+        )
+        .route(
+            "/v2/pens/{group_id}/invites/{invite_id}/submit",
+            post(handle_submit_invite),
+        )
+        .route("/v2/pens/{group_id}/watch", get(handle_watch_sse))
+        .layer(DefaultBodyLimit::max(MAX_ENTRY_BODY_BYTES))
+        .with_state(state)
+}
+
+/// Signed request proof headers attached to authenticated public HTTP requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestAuthHeaders {
+    pub pubkey_hex: String,
+    pub timestamp: i64,
+    pub nonce_hex: String,
+    pub signature_hex: String,
+}
+
+/// Computes the canonical signing transcript for a public HTTP request proof.
+pub fn canonical_request_auth_message(
+    method: &str,
+    path: &str,
+    timestamp_unix: i64,
+    nonce_hex: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    let body_hash_hex = hex::encode(blake3::hash(body).as_bytes());
+    format!(
+        "{REQUEST_AUTH_DOMAIN}\n{method}\n{path}\n{timestamp_unix}\n{nonce_hex}\n{body_hash_hex}\n"
+    )
+    .into_bytes()
+}
+
+/// Signs a public HTTP request with `sk`, returning the headers to attach.
+pub fn sign_request_auth(
+    sk: &Ed25519SecretKey,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timestamp_unix: i64,
+    nonce_hex: impl Into<String>,
+) -> RequestAuthHeaders {
+    let nonce_hex = nonce_hex.into();
+    let msg = canonical_request_auth_message(method, path, timestamp_unix, &nonce_hex, body);
+    let sig = sk.sign(&msg);
+    RequestAuthHeaders {
+        pubkey_hex: sk.public_key().to_hex(),
+        timestamp: timestamp_unix,
+        nonce_hex,
+        signature_hex: hex::encode(sig.as_bytes()),
+    }
+}
+
+/// Bounded replay-protection nonce cache for Ed25519 request proofs.
+struct NonceCache {
+    max_entries: usize,
+    inner: Mutex<NonceCacheInner>,
+}
+
+struct NonceCacheInner {
+    seen: HashMap<([u8; 32], String), i64>,
+    order: VecDeque<(([u8; 32], String), i64)>,
+}
+
+impl NonceCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(64),
+            inner: Mutex::new(NonceCacheInner {
+                seen: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        }
+    }
+
+    fn check_and_insert(&self, pubkey: [u8; 32], nonce: String, now_unix: i64) -> Result<()> {
+        let mut guard = self.inner.lock().expect("nonce cache lock poisoned");
+        let expiry_cutoff = now_unix.saturating_sub(MAX_REQUEST_CLOCK_SKEW_SECS * 2 + 30);
+
+        while let Some((_, ts)) = guard.order.front() {
+            if *ts < expiry_cutoff {
+                if let Some((old_key, _)) = guard.order.pop_front() {
+                    guard.seen.remove(&old_key);
+                }
+            } else {
+                break;
+            }
+        }
+
+        let key = (pubkey, nonce);
+        if guard.seen.contains_key(&key) {
+            return Err(RegistryError::Unauthorized(
+                "replayed request auth nonce".to_owned(),
+            ));
+        }
+        if guard.seen.len() >= self.max_entries
+            && let Some((oldest_key, _)) = guard.order.pop_front()
+        {
+            guard.seen.remove(&oldest_key);
+        }
+        guard.seen.insert(key.clone(), now_unix);
+        guard.order.push_back((key, now_unix));
+        Ok(())
+    }
+}
+
+fn verify_request_auth(
+    state: &PublicApiState,
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+    body: &[u8],
+) -> Result<Ed25519PublicKey> {
+    let pk_hex = header_str(headers, HEADER_PUBKEY)?;
+    let ts_str = header_str(headers, HEADER_TIMESTAMP)?;
+    let nonce_hex = header_str(headers, HEADER_NONCE)?;
+    let sig_hex = header_str(headers, HEADER_SIGNATURE)?;
+
+    let pk_bytes = decode_lower_hex_fixed::<32>(pk_hex, HEADER_PUBKEY)
+        .map_err(|e| RegistryError::Unauthorized(e.to_string()))?;
+    let sig_bytes = decode_lower_hex_fixed::<64>(sig_hex, HEADER_SIGNATURE)
+        .map_err(|e| RegistryError::Unauthorized(e.to_string()))?;
+    let ts: i64 = ts_str
+        .parse()
+        .map_err(|_| RegistryError::Unauthorized("invalid x-hogman-timestamp".to_owned()))?;
+    validate_nonce_hex(nonce_hex)?;
+
+    let now = state.now_unix();
+    if (now - ts).abs() > MAX_REQUEST_CLOCK_SKEW_SECS {
+        return Err(RegistryError::Unauthorized(
+            "request timestamp outside allowed ±120s skew window".to_owned(),
+        ));
+    }
+
+    let pubkey = Ed25519PublicKey(pk_bytes);
+    let sig = Ed25519Signature(sig_bytes);
+    let msg = canonical_request_auth_message(method.as_str(), path, ts, nonce_hex, body);
+    pubkey
+        .verify_strict(&msg, &sig)
+        .map_err(|_| RegistryError::Unauthorized("invalid Ed25519 request proof signature".to_owned()))?;
+
+    state
+        .nonce_cache
+        .check_and_insert(pk_bytes, nonce_hex.to_owned(), now)?;
+    Ok(pubkey)
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str> {
+    headers
+        .get(name)
+        .ok_or_else(|| RegistryError::Unauthorized(format!("missing header {name}")))?
+        .to_str()
+        .map_err(|_| RegistryError::Unauthorized(format!("invalid UTF-8 in header {name}")))
+}
+
+fn validate_nonce_hex(nonce: &str) -> Result<()> {
+    let len = nonce.len();
+    if !(16..=64).contains(&len)
+        || !nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(RegistryError::Unauthorized(
+            "x-hogman-nonce must be 16..=64 lowercase hex characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+// ---- Wire request & response structs ----
+
+/// Request body for `POST /v2/pens`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePenRequest {
+    pub entry_cbor_hex: String,
+    #[serde(default)]
+    pub wraps: Vec<WrapUpload>,
+}
+
+/// Request body for `POST /v2/pens/{group_id}/entries`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppendEntryRequest {
+    pub entry_cbor_hex: String,
+    #[serde(default)]
+    pub checkpoint_blob_cbor_hex: Option<String>,
+    #[serde(default)]
+    pub wraps: Vec<WrapUpload>,
+}
+
+/// Success response for `POST /v2/pens` and `POST /v2/pens/{group_id}/entries`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitResponse {
+    pub group_id: String,
+    pub seq: u64,
+    pub owner_epoch: u64,
+    pub recovery_epoch: u64,
+    pub gmk_epoch: u64,
+    pub entry_hash: String,
+    pub plan_tier: PlanTier,
+    pub pinned_relay_url: String,
+    pub allowed_relay_urls: Vec<String>,
+}
+
+/// Query string parameters for `GET /v2/pens/{group_id}/entries` and `/watch`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SinceSeqQuery {
+    #[serde(default)]
+    pub since_seq: Option<u64>,
+}
+
+/// Request body for `POST /v2/pens/{group_id}/invites`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterInviteRequest {
+    pub invite_id: String,
+    pub submit_token_hash: String,
+    pub ttl_secs: u64,
+}
+
+/// Optional JSON wrapper accepted on `PUT /v2/pens/{group_id}/revocation-ack`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonRevocationAckBody {
+    ack_cbor_hex: String,
+}
+
+/// Optional JSON wrapper accepted on `POST /v2/pens/{group_id}/invites/{invite_id}/submit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonInviteSubmitBody {
+    submission_cbor_hex: String,
+}
+
+// ---- Handlers ----
+
+async fn handle_healthz() -> Response {
+    json_no_store(
+        StatusCode::OK,
+        serde_json::json!({ "ok": true, "version": CRATE_VERSION }),
+    )
+}
+
+async fn handle_create_pen(
+    State(state): State<PublicApiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let caller = match verify_request_auth(&state, &headers, &Method::POST, "/v2/pens", &body) {
+        Ok(pk) => pk,
+        Err(err) => return error_response(err),
+    };
+
+    let req: CreatePenRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => return error_response(RegistryError::BadRequest(format!("invalid JSON: {err}"))),
+    };
+    let entry_bytes = match hex::decode(&req.entry_cbor_hex) {
+        Ok(b) => b,
+        Err(err) => {
+            return error_response(RegistryError::BadRequest(format!(
+                "invalid entry_cbor_hex: {err}"
+            )));
+        }
+    };
+    let entry = match SignedLogEntry::from_canonical_cbor(&entry_bytes) {
+        Ok(e) => e,
+        Err(err) => return error_response(RegistryError::Dag(err)),
+    };
+    match &entry.body.op {
+        LogOp::Genesis(g) if g.pk_owner == caller => {}
+        LogOp::Genesis(_) => {
+            return error_response(RegistryError::Forbidden(
+                "Genesis must be submitted by authenticated pk_owner".to_owned(),
+            ));
+        }
+        _ => {
+            return error_response(RegistryError::BadRequest(
+                "POST /v2/pens requires a Genesis entry".to_owned(),
+            ));
+        }
+    }
+
+    let group_id = entry.body.group_id;
+    let _lane = match state
+        .store
+        .acquire_write_lane(group_id, WritePriority::OwnerOrRecovery)
+        .await
+    {
+        Ok(g) => g,
+        Err(err) => return error_response(err),
+    };
+
+    let outcome = match state.store.create_pen(entry, &req.wraps, state.now_unix()) {
+        Ok(o) => o,
+        Err(err) => return error_response(err),
+    };
+
+    if let Some(ref delta) = outcome.relay_delta {
+        state.relay_sync.push_delta(delta).await;
+    }
+
+    json_no_store(
+        StatusCode::CREATED,
+        CommitResponse {
+            group_id: outcome.group_id.to_hex(),
+            seq: outcome.seq,
+            owner_epoch: outcome.owner_epoch,
+            recovery_epoch: outcome.recovery_epoch,
+            gmk_epoch: outcome.gmk_epoch,
+            entry_hash: outcome.entry_hash.to_hex(),
+            plan_tier: outcome.plan_tier,
+            pinned_relay_url: outcome.pinned_relay_url,
+            allowed_relay_urls: outcome.allowed_relay_urls,
+        },
+    )
+}
+
+async fn handle_append_entry(
+    State(state): State<PublicApiState>,
+    Path(group_id_hex): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let path = format!("/v2/pens/{group_id_hex}/entries");
+    let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(err) => return error_response(err),
+    };
+    let caller = match verify_request_auth(&state, &headers, &Method::POST, &path, &body) {
+        Ok(pk) => pk,
+        Err(err) => return error_response(err),
+    };
+
+    let req: AppendEntryRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => return error_response(RegistryError::BadRequest(format!("invalid JSON: {err}"))),
+    };
+    let entry_bytes = match hex::decode(&req.entry_cbor_hex) {
+        Ok(b) => b,
+        Err(err) => {
+            return error_response(RegistryError::BadRequest(format!(
+                "invalid entry_cbor_hex: {err}"
+            )));
+        }
+    };
+    let entry = match SignedLogEntry::from_canonical_cbor(&entry_bytes) {
+        Ok(e) => e,
+        Err(err) => return error_response(RegistryError::Dag(err)),
+    };
+    let cp_blob = match req.checkpoint_blob_cbor_hex {
+        Some(ref hex_str) => {
+            let raw = match hex::decode(hex_str) {
+                Ok(b) => b,
+                Err(err) => {
+                    return error_response(RegistryError::BadRequest(format!(
+                        "invalid checkpoint_blob_cbor_hex: {err}"
+                    )));
+                }
+            };
+            match CheckpointBlob::from_canonical_cbor(&raw) {
+                Ok(b) => Some(b),
+                Err(err) => return error_response(RegistryError::Dag(err)),
+            }
+        }
+        None => None,
+    };
+
+    let role = match state.store.inspect_caller_role(group_id, &caller) {
+        Ok(r) => r,
+        Err(err) => return error_response(err),
+    };
+
+    let is_rotate_owner = matches!(entry.body.op, LogOp::RotateOwner(_));
+    let priority = if is_rotate_owner {
+        if !role.is_recovery {
+            return error_response(RegistryError::Forbidden(
+                "RotateOwner requires authenticated pk_recovery".to_owned(),
+            ));
+        }
+        WritePriority::OwnerOrRecovery
+    } else {
+        if !role.can_submit_standard_entry() {
+            return error_response(RegistryError::Forbidden(
+                "caller is not an active device or pk_owner of this pen".to_owned(),
+            ));
+        }
+        if role.is_owner {
+            WritePriority::OwnerOrRecovery
+        } else {
+            WritePriority::Standard
+        }
+    };
+
+    let _lane = match state.store.acquire_write_lane(group_id, priority).await {
+        Ok(g) => g,
+        Err(err) => return error_response(err),
+    };
+
+    let outcome = match state
+        .store
+        .append_entry(group_id, entry, cp_blob, &req.wraps, state.now_unix())
+    {
+        Ok(o) => o,
+        Err(err) => return error_response(err),
+    };
+
+    if let Some(ref delta) = outcome.relay_delta {
+        state.relay_sync.push_delta(delta).await;
+    }
+    if !outcome.ns1_notices.is_empty() {
+        state.relay_sync.fire_ns1_revokes(outcome.ns1_notices).await;
+    }
+
+    json_no_store(
+        StatusCode::CREATED,
+        CommitResponse {
+            group_id: outcome.group_id.to_hex(),
+            seq: outcome.seq,
+            owner_epoch: outcome.owner_epoch,
+            recovery_epoch: outcome.recovery_epoch,
+            gmk_epoch: outcome.gmk_epoch,
+            entry_hash: outcome.entry_hash.to_hex(),
+            plan_tier: outcome.plan_tier,
+            pinned_relay_url: outcome.pinned_relay_url,
+            allowed_relay_urls: outcome.allowed_relay_urls,
+        },
+    )
+}
+
+async fn handle_get_entries(
+    State(state): State<PublicApiState>,
+    Path(group_id_hex): Path<String>,
+    Query(query): Query<SinceSeqQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let path = format!("/v2/pens/{group_id_hex}/entries");
+    let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(err) => return error_response(err),
+    };
+    let caller = match verify_request_auth(&state, &headers, &Method::GET, &path, &[]) {
+        Ok(pk) => pk,
+        Err(err) => return error_response(err),
+    };
+    let role = match state.store.inspect_caller_role(group_id, &caller) {
+        Ok(r) => r,
+        Err(err) => return error_response(err),
+    };
+    if !role.can_read_pen() {
+        return error_response(RegistryError::Forbidden(
+            "caller is not an active member, owner, or recovery key of this pen".to_owned(),
+        ));
+    }
+
+    match state
+        .store
+        .get_active_entries(group_id, query.since_seq.unwrap_or(0))
+    {
+        Ok(snap) => json_no_store(StatusCode::OK, snap),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn handle_get_wrap(
+    State(state): State<PublicApiState>,
+    Path((group_id_hex, owner_epoch, gmk_epoch, device_pubkey_hex)): Path<(
+        String,
+        u64,
+        u64,
+        String,
+    )>,
+    headers: HeaderMap,
+) -> Response {
+    let path = format!(
+        "/v2/pens/{group_id_hex}/wraps/{owner_epoch}/{gmk_epoch}/{device_pubkey_hex}"
+    );
+    let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(err) => return error_response(err),
+    };
+    let target_device = match decode_lower_hex_fixed::<32>(&device_pubkey_hex, "device_pubkey") {
+        Ok(b) => Ed25519PublicKey(b),
+        Err(err) => return error_response(err),
+    };
+    let caller = match verify_request_auth(&state, &headers, &Method::GET, &path, &[]) {
+        Ok(pk) => pk,
+        Err(err) => return error_response(err),
+    };
+    let role = match state.store.inspect_caller_role(group_id, &caller) {
+        Ok(r) => r,
+        Err(err) => return error_response(err),
+    };
+    // Strictly allow a device to fetch ONLY its own 1.15 KB WrappedGmk blob while active!
+    if !role.is_active_device || caller != target_device {
+        return error_response(RegistryError::Forbidden(
+            "devices may fetch ONLY their own WrappedGmk blob while active".to_owned(),
+        ));
+    }
+
+    let key = WrapBlobKey::new(group_id, owner_epoch, gmk_epoch, target_device);
+    match state.store.get_wrap_blob(key) {
+        Ok(bytes) => cbor_no_store(StatusCode::OK, bytes),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn handle_get_checkpoint(
+    State(state): State<PublicApiState>,
+    Path((group_id_hex, blob_hash_hex)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let path = format!("/v2/pens/{group_id_hex}/checkpoints/{blob_hash_hex}");
+    let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(err) => return error_response(err),
+    };
+    let blob_hash = match decode_lower_hex_fixed::<32>(&blob_hash_hex, "blob_hash") {
+        Ok(b) => EntryHash(b),
+        Err(err) => return error_response(err),
+    };
+    let caller = match verify_request_auth(&state, &headers, &Method::GET, &path, &[]) {
+        Ok(pk) => pk,
+        Err(err) => return error_response(err),
+    };
+    let role = match state.store.inspect_caller_role(group_id, &caller) {
+        Ok(r) => r,
+        Err(err) => return error_response(err),
+    };
+    if !role.can_read_pen() {
+        return error_response(RegistryError::Forbidden(
+            "caller is not authorized to read checkpoints for this pen".to_owned(),
+        ));
+    }
+
+    match state.store.get_checkpoint_blob(group_id, blob_hash) {
+        Ok(bytes) => cbor_no_store(StatusCode::OK, bytes),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn handle_put_revocation_ack(
+    State(state): State<PublicApiState>,
+    Path(group_id_hex): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let path = format!("/v2/pens/{group_id_hex}/revocation-ack");
+    let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(err) => return error_response(err),
+    };
+    let caller = match verify_request_auth(&state, &headers, &method, &path, &body) {
+        Ok(pk) => pk,
+        Err(err) => return error_response(err),
+    };
+
+    let cbor_bytes = match extract_cbor_or_json_hex::<JsonRevocationAckBody, _>(&headers, &body, |j| {
+        j.ack_cbor_hex
+    }) {
+        Ok(b) => b,
+        Err(err) => return error_response(err),
+    };
+    let ack = match RevocationAck::from_canonical_cbor(&cbor_bytes) {
+        Ok(a) => a,
+        Err(err) => return error_response(RegistryError::Dag(err)),
+    };
+    if ack.body.host_pubkey != caller {
+        return error_response(RegistryError::Forbidden(
+            "RevocationAck host_pubkey must match authenticated caller".to_owned(),
+        ));
+    }
+
+    match state
+        .store
+        .put_revocation_ack(group_id, &ack, state.now_unix())
+    {
+        Ok(()) => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "host_pubkey": ack.body.host_pubkey.to_hex(),
+                "owner_epoch": ack.body.owner_epoch,
+                "acked_seq": ack.body.acked_seq,
+            }),
+        ),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn handle_list_revocation_acks(
+    State(state): State<PublicApiState>,
+    Path(group_id_hex): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let path = format!("/v2/pens/{group_id_hex}/revocation-acks");
+    let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(err) => return error_response(err),
+    };
+    let caller = match verify_request_auth(&state, &headers, &Method::GET, &path, &[]) {
+        Ok(pk) => pk,
+        Err(err) => return error_response(err),
+    };
+    let role = match state.store.inspect_caller_role(group_id, &caller) {
+        Ok(r) => r,
+        Err(err) => return error_response(err),
+    };
+    if !role.is_owner && !role.is_active_host {
+        return error_response(RegistryError::Forbidden(
+            "only pk_owner or active hosts may list revocation acks".to_owned(),
+        ));
+    }
+
+    match state.store.list_revocation_acks(group_id) {
+        Ok(acks) => json_no_store(StatusCode::OK, serde_json::json!({ "acks": acks })),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn handle_register_invite(
+    State(state): State<PublicApiState>,
+    Path(group_id_hex): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let path = format!("/v2/pens/{group_id_hex}/invites");
+    let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(err) => return error_response(err),
+    };
+    let caller = match verify_request_auth(&state, &headers, &Method::POST, &path, &body) {
+        Ok(pk) => pk,
+        Err(err) => return error_response(err),
+    };
+    let role = match state.store.inspect_caller_role(group_id, &caller) {
+        Ok(r) => r,
+        Err(err) => return error_response(err),
+    };
+    if !role.is_owner {
+        return error_response(RegistryError::Forbidden(
+            "only active pk_owner may register invites".to_owned(),
+        ));
+    }
+
+    let req: RegisterInviteRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => return error_response(RegistryError::BadRequest(format!("invalid JSON: {err}"))),
+    };
+    let invite_id = match decode_lower_hex_fixed::<16>(&req.invite_id, "invite_id") {
+        Ok(b) => InviteId(b),
+        Err(err) => return error_response(err),
+    };
+    let token_hash = match decode_lower_hex_fixed::<32>(&req.submit_token_hash, "submit_token_hash")
+    {
+        Ok(b) => SubmitTokenHash(b),
+        Err(err) => return error_response(err),
+    };
+
+    match state
+        .store
+        .register_invite(group_id, invite_id, token_hash, req.ttl_secs, state.now_unix())
+    {
+        Ok(expires_at) => json_no_store(
+            StatusCode::CREATED,
+            serde_json::json!({
+                "ok": true,
+                "invite_id": req.invite_id,
+                "expires_at": expires_at,
+            }),
+        ),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn handle_get_invite(
+    State(state): State<PublicApiState>,
+    Path((group_id_hex, invite_id_hex)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let path = format!("/v2/pens/{group_id_hex}/invites/{invite_id_hex}");
+    let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(err) => return error_response(err),
+    };
+    let invite_id = match decode_lower_hex_fixed::<16>(&invite_id_hex, "invite_id") {
+        Ok(b) => InviteId(b),
+        Err(err) => return error_response(err),
+    };
+    let caller = match verify_request_auth(&state, &headers, &Method::GET, &path, &[]) {
+        Ok(pk) => pk,
+        Err(err) => return error_response(err),
+    };
+    let role = match state.store.inspect_caller_role(group_id, &caller) {
+        Ok(r) => r,
+        Err(err) => return error_response(err),
+    };
+    if !role.is_owner {
+        return error_response(RegistryError::Forbidden(
+            "only active pk_owner may inspect pending invites".to_owned(),
+        ));
+    }
+
+    match state.store.get_invite(group_id, invite_id) {
+        Ok(view) => json_no_store(StatusCode::OK, view),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn handle_submit_invite(
+    State(state): State<PublicApiState>,
+    Path((group_id_hex, invite_id_hex)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(err) => return error_response(err),
+    };
+    let invite_id = match decode_lower_hex_fixed::<16>(&invite_id_hex, "invite_id") {
+        Ok(b) => InviteId(b),
+        Err(err) => return error_response(err),
+    };
+
+    // Extract Step-2 submit_token from Authorization: Bearer <hex64> or X-Hogman-Submit-Token.
+    let token_hex = match extract_submit_token_hex(&headers) {
+        Ok(h) => h,
+        Err(err) => return error_response(err),
+    };
+    let token_bytes = match decode_lower_hex_fixed::<32>(token_hex, "submit_token") {
+        Ok(b) => b,
+        Err(err) => return error_response(RegistryError::Unauthorized(err.to_string())),
+    };
+    let submit_token = SubmitToken::from_bytes(token_bytes);
+
+    let cbor_bytes =
+        match extract_cbor_or_json_hex::<JsonInviteSubmitBody, _>(&headers, &body, |j| {
+            j.submission_cbor_hex
+        }) {
+            Ok(b) => b,
+            Err(err) => return error_response(err),
+        };
+    let submission = match InviteSubmission::from_canonical_cbor(&cbor_bytes) {
+        Ok(s) => s,
+        Err(err) => return error_response(RegistryError::Dag(err)),
+    };
+
+    match state
+        .store
+        .submit_invite(group_id, invite_id, &submit_token, &submission, state.now_unix())
+    {
+        Ok(()) => json_no_store(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Err(err) => error_response(err),
+    }
+}
+
+async fn handle_watch_sse(
+    State(state): State<PublicApiState>,
+    Path(group_id_hex): Path<String>,
+    Query(query): Query<SinceSeqQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let path = format!("/v2/pens/{group_id_hex}/watch");
+    let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(err) => return error_response(err),
+    };
+    let caller = match verify_request_auth(&state, &headers, &Method::GET, &path, &[]) {
+        Ok(pk) => pk,
+        Err(err) => return error_response(err),
+    };
+    let role = match state.store.inspect_caller_role(group_id, &caller) {
+        Ok(r) => r,
+        Err(err) => return error_response(err),
+    };
+    if !role.can_read_pen() {
+        return error_response(RegistryError::Forbidden(
+            "caller is not authorized to watch this pen".to_owned(),
+        ));
+    }
+
+    let (backlog, rx) = match state.store.subscribe_watch(group_id, query.since_seq) {
+        Ok(pair) => pair,
+        Err(err) => return error_response(err),
+    };
+
+    let backlog_stream = stream::iter(backlog.into_iter().filter_map(|ev| {
+        serde_json::to_string(&ev)
+            .ok()
+            .map(|data| Ok::<Event, Infallible>(Event::default().event("log_entry").data(data)))
+    }));
+
+    let live_stream = stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if let Ok(data) = serde_json::to_string(&ev) {
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().event("log_entry").data(data)),
+                            rx,
+                        ));
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    let combined: std::pin::Pin<Box<dyn Stream<Item = std::result::Result<Event, Infallible>> + Send>> =
+        Box::pin(backlog_stream.chain(live_stream));
+
+    let sse = Sse::new(combined).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keep-alive"),
+    );
+    let mut resp = sse.into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+// ---- Encoding & Error Helpers ----
+
+fn extract_submit_token_hex(headers: &HeaderMap) -> Result<&str> {
+    if let Some(val) = headers.get(HEADER_SUBMIT_TOKEN) {
+        return val
+            .to_str()
+            .map_err(|_| RegistryError::Unauthorized("invalid X-Hogman-Submit-Token".to_owned()));
+    }
+    if let Some(auth) = headers.get(header::AUTHORIZATION) {
+        let s = auth
+            .to_str()
+            .map_err(|_| RegistryError::Unauthorized("invalid Authorization header".to_owned()))?;
+        let mut parts = s.split_ascii_whitespace();
+        if let (Some(scheme), Some(tok), None) = (parts.next(), parts.next(), parts.next())
+            && scheme.eq_ignore_ascii_case("bearer")
+        {
+            return Ok(tok);
+        }
+    }
+    Err(RegistryError::Unauthorized(
+        "missing Step-2 invite submit_token".to_owned(),
+    ))
+}
+
+fn extract_cbor_or_json_hex<T, F>(headers: &HeaderMap, body: &[u8], extract: F) -> Result<Vec<u8>>
+where
+    T: for<'de> Deserialize<'de>,
+    F: FnOnce(T) -> String,
+{
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+    if is_json {
+        let parsed: T = serde_json::from_slice(body)
+            .map_err(|err| RegistryError::BadRequest(format!("invalid JSON body: {err}")))?;
+        let hex_str = extract(parsed);
+        hex::decode(&hex_str)
+            .map_err(|err| RegistryError::BadRequest(format!("invalid CBOR hex: {err}")))
+    } else {
+        Ok(body.to_vec())
+    }
+}
+
+fn json_no_store<T: Serialize>(status: StatusCode, value: T) -> Response {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn cbor_no_store(status: StatusCode, bytes: Vec<u8>) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/cbor")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+fn error_response(err: RegistryError) -> Response {
+    match err {
+        RegistryError::SequenceConflict {
+            expected,
+            got,
+            head_seq,
+            head_hash,
+            owner_epoch,
+        } => json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({
+                "error": "sequence conflict",
+                "expected_seq": expected,
+                "got_seq": got,
+                "head_seq": head_seq,
+                "head_hash": head_hash.to_hex(),
+                "owner_epoch": owner_epoch,
+            }),
+        ),
+        RegistryError::PenAlreadyExists => json_no_store(
+            StatusCode::CONFLICT,
+            serde_json::json!({ "error": "pen already exists" }),
+        ),
+        RegistryError::PenNotFound => json_no_store(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": "pen not found" }),
+        ),
+        RegistryError::PenFrozen { equiv_seq } => json_no_store(
+            StatusCode::LOCKED,
+            serde_json::json!({
+                "error": "pen is frozen pending RotateOwner",
+                "equiv_seq": equiv_seq,
+            }),
+        ),
+        RegistryError::PlanLimitExceeded { cap, active } => json_no_store(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "free plan active device cap reached",
+                "cap": cap,
+                "active": active,
+            }),
+        ),
+        RegistryError::Unauthorized(msg) => json_no_store(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "error": msg }),
+        ),
+        RegistryError::Forbidden(msg) => {
+            json_no_store(StatusCode::FORBIDDEN, serde_json::json!({ "error": msg }))
+        }
+        RegistryError::NotFound(msg) => {
+            json_no_store(StatusCode::NOT_FOUND, serde_json::json!({ "error": msg }))
+        }
+        RegistryError::Conflict(msg) => {
+            json_no_store(StatusCode::CONFLICT, serde_json::json!({ "error": msg }))
+        }
+        RegistryError::BadRequest(msg) | RegistryError::Billing(msg) => json_no_store(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": msg }),
+        ),
+        RegistryError::Dag(dag_err) => {
+            let status = match dag_err {
+                hogman_dag::DagError::Unauthorized(_) => StatusCode::FORBIDDEN,
+                hogman_dag::DagError::Equivocation { .. }
+                | hogman_dag::DagError::RollbackRejected(_) => StatusCode::CONFLICT,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            json_no_store(status, serde_json::json!({ "error": dag_err.to_string() }))
+        }
+        other => json_no_store(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "error": other.to_string() }),
+        ),
+    }
+}

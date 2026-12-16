@@ -7,14 +7,21 @@ import {
   FAIL_CLOSED_FIREFOX,
   FAIL_CLOSED_PROXY,
   buildPACScript,
+  buildV2PACScript,
   computeEffectiveRoutes,
   isDashboardAllowedInProfile,
   isHostedZone,
   isKnownPenHost,
   isValidAdminHost,
   isValidHogmanPort,
+  isValidV2EphemeralPort,
+  isValidV2PenSlug,
+  isValidV2ShareLabel,
+  matchV2FlattenedHost,
   resolveFirefoxProxy,
   sanitizeNativeSnapshot,
+  shouldWarnMultiPenPrePsl,
+  willExceedSinglePenPrePsl,
 } from "../src/shared/pac.js";
 
 function evalPAC(script) {
@@ -316,4 +323,112 @@ test("isDashboardAllowedInProfile fails closed for zero-pen profiles unless expl
     true,
   );
   assert.equal(isDashboardAllowedInProfile([], { allowDashboard: true }), true);
+});
+
+test("V2 flattened single-label grammar, ephemeral ports, exact suffix routing, and multi-label rejection", () => {
+  // Slug & label grammar validation (3..=20 share, 1..=19 subpen, 3..=20 pen, no `--` inside slugs, reserved blocked).
+  assert.equal(isValidV2PenSlug("bar"), true);
+  assert.equal(isValidV2PenSlug("my-farm-1"), true);
+  assert.equal(isValidV2PenSlug("ab"), false); // < 3
+  assert.equal(isValidV2PenSlug("a--b"), false); // `--` inside slug
+
+  assert.equal(isValidV2ShareLabel("app--bar"), true);
+  assert.equal(isValidV2ShareLabel("app--dev--bar"), true);
+  assert.equal(isValidV2ShareLabel("a.b--bar"), false); // multi-label forbidden
+  assert.equal(isValidV2ShareLabel("admin--bar"), false); // reserved share slug
+  assert.equal(isValidV2ShareLabel("home--bar"), false); // reserved share slug
+  assert.equal(isValidV2ShareLabel("ns1--bar"), false); // reserved ns*
+  assert.equal(isValidV2ShareLabel("ab--bar"), false); // share < 3 (prevents R-LDH)
+
+  assert.equal(matchV2FlattenedHost("app--bar.pens.hogman.network", "bar"), true);
+  assert.equal(matchV2FlattenedHost("APP--DEV--BAR.PENS.HOGMAN.NETWORK.", "bar"), true);
+  assert.equal(matchV2FlattenedHost("app--foobar.pens.hogman.network", "bar"), false);
+  assert.equal(matchV2FlattenedHost("a.b--bar.pens.hogman.network", "bar"), false);
+  assert.equal(matchV2FlattenedHost("sub.app--bar.pens.hogman.network", "bar"), false);
+
+  assert.equal(isValidV2EphemeralPort(54321), true);
+  assert.equal(isValidV2EphemeralPort(1024), true);
+  assert.equal(isValidV2EphemeralPort(1023), false);
+
+  // V2 native snapshot shape `{ version: "2", pens: [{ pen, apex, port, up }] }` with ephemeral port > 26999.
+  const snap = sanitizeNativeSnapshot({
+    ok: true,
+    version: "2",
+    psl_listed: false,
+    pens: [
+      { pen: "bar", apex: "pens.hogman.network", port: 54321, up: true },
+      { pen: "quar", apex: "pens.hogman.network", port: 54322, up: true, quarantined: true },
+      { pen: "wrongapex", apex: "other.example", port: 54323, up: true },
+    ],
+  });
+  assert.equal(snap.v2, true);
+  assert.equal(snap.pslListed, false);
+  assert.equal(snap.pens.length, 2);
+  const byPen = Object.fromEntries(snap.pens.map((p) => [p.pen, p]));
+  assert.equal(byPen.bar.port, 54321);
+  assert.equal(byPen.bar.up, true);
+  assert.equal(byPen.quar.port, 0);
+  assert.equal(byPen.quar.quarantined, true);
+
+  const { routes, entries } = computeEffectiveRoutes(snap.pens, {
+    enabledZones: {
+      "bar.pens.hogman.network": true,
+      "quar.pens.hogman.network": true,
+    },
+  });
+  assert.equal(routes["bar.pens.hogman.network"], "PROXY 127.0.0.1:54321");
+  assert.equal(routes["quar.pens.hogman.network"], FAIL_CLOSED_PROXY);
+  assert.equal(entries.find((e) => e.pen === "quar").routeStatus, "quarantined");
+
+  // Strict V2-only PAC script: routes `--bar.<apex>` single-label only, rejects `app--foobar` & `a.b--bar`.
+  const v2Pac = buildV2PACScript(routes);
+  assert.ok(!v2Pac.includes("dnsResolve"));
+  assert.ok(!v2Pac.includes("; DIRECT"));
+  const findV2 = evalPAC(v2Pac);
+  assert.equal(findV2("https://app--bar.pens.hogman.network/", "app--bar.pens.hogman.network"), "PROXY 127.0.0.1:54321");
+  assert.equal(findV2("https://app--dev--bar.pens.hogman.network/", "app--dev--bar.pens.hogman.network"), "PROXY 127.0.0.1:54321");
+  assert.equal(findV2("https://app--foobar.pens.hogman.network/", "app--foobar.pens.hogman.network"), FAIL_CLOSED_PROXY);
+  assert.equal(findV2("https://a.b--bar.pens.hogman.network/", "a.b--bar.pens.hogman.network"), FAIL_CLOSED_PROXY);
+  assert.equal(findV2("https://home.bar.pens.hogman.network/", "home.bar.pens.hogman.network"), FAIL_CLOSED_PROXY);
+  assert.equal(findV2("https://example.com/", "example.com"), "DIRECT");
+
+  // Firefox resolver with v2EphemeralPorts + v2Only mirrors identical behavior.
+  const ffOpts = { v2EphemeralPorts: true, v2Only: true };
+  assert.deepEqual(
+    resolveFirefoxProxy("app--bar.pens.hogman.network", routes, null, ffOpts),
+    { type: "http", host: "127.0.0.1", port: 54321 },
+  );
+  assert.deepEqual(
+    resolveFirefoxProxy("app--dev--bar.pens.hogman.network", routes, null, ffOpts),
+    { type: "http", host: "127.0.0.1", port: 54321 },
+  );
+  assert.deepEqual(
+    resolveFirefoxProxy("app--foobar.pens.hogman.network", routes, null, ffOpts),
+    FAIL_CLOSED_FIREFOX,
+  );
+  assert.deepEqual(
+    resolveFirefoxProxy("a.b--bar.pens.hogman.network", routes, null, ffOpts),
+    FAIL_CLOSED_FIREFOX,
+  );
+  assert.equal(resolveFirefoxProxy("example.com", routes, null, ffOpts), undefined);
+  assert.equal(isKnownPenHost("app--bar.pens.hogman.network", routes), true);
+  assert.equal(isKnownPenHost("app--foobar.pens.hogman.network", routes), false);
+});
+
+test("pre-PSL >1-pen warning triggers when >1 pen enabled in one profile and clears once PSL listed", () => {
+  const onePen = [
+    { zone: "alpha.pens.hogman.network", allowedByProfile: true },
+    { zone: "beta.pens.hogman.network", allowedByProfile: false },
+  ];
+  assert.equal(shouldWarnMultiPenPrePsl(onePen, { pslListed: false }), false);
+  assert.equal(willExceedSinglePenPrePsl(onePen, "beta.pens.hogman.network", { pslListed: false }), true);
+  assert.equal(willExceedSinglePenPrePsl(onePen, "alpha.pens.hogman.network", { pslListed: false }), false);
+
+  const twoPens = [
+    { zone: "alpha.pens.hogman.network", allowedByProfile: true },
+    { zone: "beta.pens.hogman.network", allowedByProfile: true },
+  ];
+  assert.equal(shouldWarnMultiPenPrePsl(twoPens, { pslListed: false }), true);
+  assert.equal(shouldWarnMultiPenPrePsl(twoPens, { pslListed: true }), false);
+  assert.equal(willExceedSinglePenPrePsl(onePen, "beta.pens.hogman.network", { pslListed: true }), false);
 });

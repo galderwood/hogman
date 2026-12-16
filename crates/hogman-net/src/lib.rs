@@ -6,14 +6,22 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Once;
+
 use thiserror::Error;
+use url::Url;
+
+pub mod endpoint;
+pub mod game;
+pub mod preamble;
+pub mod proxy;
+pub mod transport;
 
 pub use hogman_dag::{ALPN_GAME, ALPN_WEB, PROTOCOL_VERSION};
 
 /// Crate semantic version.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Fixed 6-byte UDP fragment header: `[u32 msg_id][u8 idx][u8 total]`.
+/// Fixed 6-byte UDP fragment header: `[u32 msg_id (BE)][u8 idx][u8 total]`.
 pub const UDP_FRAME_HEADER_LEN: usize = 6;
 
 /// Maximum fragment count per app-level UDP datagram (`<= 18 KiB`).
@@ -21,6 +29,40 @@ pub const UDP_FRAME_MAX_FRAGMENTS: u8 = 16;
 
 /// Upper bound on payload bytes per UDP fragment (`min(mds - 6, 1140)`).
 pub const UDP_FRAME_MAX_CHUNK: usize = 1140;
+
+/// Maximum reassembled UDP datagram payload size (`16 * 1140 = 18,240 B <= 18 KiB`).
+pub const UDP_FRAME_MAX_PAYLOAD: usize = (UDP_FRAME_MAX_FRAGMENTS as usize) * UDP_FRAME_MAX_CHUNK;
+
+/// Structured classification for relay preflight `/ping` failures.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PreflightError {
+    #[error("corporate proxy {proxy_host} requires authentication (HTTP 407)")]
+    ProxyAuthRequired {
+        proxy_host: String,
+        authenticate_headers: Vec<String>,
+    },
+
+    #[error("corporate proxy {proxy_host} rejected CONNECT tunnel with HTTP {status}")]
+    ProxyConnectFailed { proxy_host: String, status: u16 },
+
+    #[error("TLS certificate for {relay_host} signed by unknown issuer (corporate SSL inspection?): {detail}")]
+    TlsUnknownIssuer { relay_host: String, detail: String },
+
+    #[error("TLS handshake with {relay_host} failed: {detail}")]
+    TlsHandshakeFailed { relay_host: String, detail: String },
+
+    #[error("network dial to {host} failed: {detail}")]
+    ConnectFailed { host: String, detail: String },
+
+    #[error("relay {relay_host} returned unexpected HTTP {status} on /ping")]
+    UnexpectedStatus { relay_host: String, status: u16 },
+
+    #[error("invalid relay or proxy URL: {0}")]
+    InvalidUrl(String),
+
+    #[error("preflight /ping timed out")]
+    Timeout,
+}
 
 /// Top-level transport error type for `hogman-net`.
 #[derive(Debug, Error)]
@@ -33,6 +75,27 @@ pub enum NetError {
 
     #[error("proxy forwarder error: {0}")]
     Proxy(String),
+
+    #[error("endpoint error: {0}")]
+    Endpoint(String),
+
+    #[error("connection error: {0}")]
+    Connection(String),
+
+    #[error("TLS configuration error: {0}")]
+    Tls(String),
+
+    #[error("UDP framing error: {0}")]
+    Framing(String),
+
+    #[error("preflight diagnostic failed: {0}")]
+    Preflight(#[from] PreflightError),
+
+    #[error("pen endpoint revoked by relay: {reason}")]
+    Revoked { reason: String },
+
+    #[error("transport endpoint or connection is closed")]
+    Closed,
 
     #[error("authority error: {0}")]
     Dag(#[from] hogman_dag::DagError),
@@ -49,4 +112,17 @@ pub fn ensure_crypto_provider() {
     INIT.call_once(|| {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
+}
+
+/// Returns a redacted display representation of a URL that never exposes any
+/// embedded username/password credentials.
+pub fn redact_url(url: &Url) -> String {
+    let mut sanitized = url.clone();
+    if sanitized.password().is_some() {
+        let _ = sanitized.set_password(Some("<redacted>"));
+    }
+    if !sanitized.username().is_empty() {
+        let _ = sanitized.set_username("<redacted>");
+    }
+    sanitized.into()
 }

@@ -1,0 +1,1153 @@
+//! Pre-ACL per-`(peer, scope)` cancellation controller, `AuthorityState` wrapper,
+//! signed `RevocationAck` emitter, and local-first revocation ingestion (registry
+//! watch stream, direct Owner->`hostd` LAN/QUIC push, and peer gossip).
+//!
+//! Concurrency proof (race-free Pre-ACL registration):
+//! 1. `register_and_authorize(peer, scope)` inserts a fresh `CancellationToken` into
+//!    `active_sessions[(peer, scope)]` **BEFORE** acquiring `state.read()`.
+//! 2. `apply_log_entry(...)` acquires `state.write()`, reduces `AuthorityState`, and
+//!    **AFTER** mutating `state` (before returning) scans `active_sessions` and cancels
+//!    every matching `(peer, scope)` token (and closes all connections on Root-Pen kick).
+//! 3. Therefore:
+//!    - If `apply_log_entry` runs before `state.read()`, the ACL check fails closed AND
+//!      the token is discarded.
+//!    - If `state.read()` runs before `apply_log_entry`, the token is already present in
+//!      `active_sessions` when `apply_log_entry` runs, so it is GUARANTEED to be cancelled!
+//!    - No concurrent kick can EVER race past registration.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use dashmap::DashMap;
+use hogman_dag::{
+    AuthorityState, CanonicalCbor, CheckpointBlob, DagError, Ed25519PublicKey, Ed25519SecretKey,
+    EntryHash, EquivocationOutcome, GroupId, LogOp, RevocationAck, RevocationAckBody,
+    SignedLogEntry, SubPenId,
+};
+use hogman_net::transport::{IrohPeerConnection, PeerConnection};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{RwLock, broadcast};
+use tokio::task::AbortHandle;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::config::{RegistryWatchConfig, ShareScope};
+use crate::ssrf::IdentityScope;
+use crate::{HostdError, Result};
+
+/// ALPN for direct Owner->`hostd` LAN/QUIC signed Layer-0 log push (zero cloud kill-switch).
+pub const ALPN_REVOCATION_PUSH: &[u8] = b"hogman-push/2";
+
+/// Application QUIC close code used when closing a revoked peer's connection or stream.
+pub const HOSTD_CLOSE_CODE_REVOKED: u32 = 0x484F_5301;
+
+/// Application QUIC close code used when closing connections during an equivocation freeze.
+pub const HOSTD_CLOSE_CODE_FROZEN: u32 = 0x484F_5302;
+
+/// Maximum canonical CBOR payload size accepted in a direct push / gossip message (4 MiB).
+pub const MAX_LOG_PUSH_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Access scope enforced by [`AclController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AclScope {
+    /// Root-Pen access (any active, non-revoked pen device).
+    RootPen,
+    /// Sub-Pen access (active pen device who is a member of `SubPenId`).
+    SubPen(SubPenId),
+}
+
+impl From<&ShareScope> for AclScope {
+    fn from(scope: &ShareScope) -> Self {
+        match scope {
+            ShareScope::RootPen => Self::RootPen,
+            ShareScope::SubPen { subpen_id, .. } => Self::SubPen(*subpen_id),
+        }
+    }
+}
+
+impl From<AclScope> for IdentityScope {
+    fn from(scope: AclScope) -> Self {
+        match scope {
+            AclScope::RootPen => Self::RootPen,
+            AclScope::SubPen(id) => Self::SubPen(id),
+        }
+    }
+}
+
+/// Abstract handle allowing [`AclController`] to immediately terminate a peer's
+/// active QUIC/`iroh` connection on Root-Pen kick or equivocation freeze.
+pub trait ConnectionCloser: fmt::Debug + Send + Sync + 'static {
+    fn close_connection(&self, error_code: u32, reason: &[u8]);
+}
+
+impl ConnectionCloser for IrohPeerConnection {
+    fn close_connection(&self, error_code: u32, reason: &[u8]) {
+        PeerConnection::close(self, error_code, reason);
+    }
+}
+
+/// Entry stored for one registered active stream/session.
+#[derive(Debug)]
+struct RegisteredSession {
+    token: CancellationToken,
+    abort_handles: std::sync::Mutex<Vec<AbortHandle>>,
+}
+
+impl RegisteredSession {
+    fn new() -> Self {
+        Self {
+            token: CancellationToken::new(),
+            abort_handles: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn cancel_and_abort(&self) {
+        self.token.cancel();
+        if let Ok(mut handles) = self.abort_handles.lock() {
+            for h in handles.drain(..) {
+                h.abort();
+            }
+        }
+    }
+
+    fn attach_abort(&self, handle: AbortHandle) {
+        if self.token.is_cancelled() {
+            handle.abort();
+            return;
+        }
+        if let Ok(mut handles) = self.abort_handles.lock() {
+            if self.token.is_cancelled() {
+                handle.abort();
+            } else {
+                handles.push(handle);
+            }
+        }
+    }
+}
+
+/// RAII guard for a pre-ACL registered `(peer, scope)` session.
+///
+/// Must be kept alive for the entire lifetime of the HTTP request, upgraded `wss://`
+/// bidirectional copy task, or `ALPN_GAME` bridge. Dropping the guard cleans up the
+/// registration automatically.
+pub struct SessionCancellationGuard {
+    controller: Arc<AclController>,
+    peer: Ed25519PublicKey,
+    scope: AclScope,
+    session_id: u64,
+    session: Arc<RegisteredSession>,
+}
+
+impl fmt::Debug for SessionCancellationGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionCancellationGuard")
+            .field("peer", &hex::encode(self.peer.as_bytes()))
+            .field("scope", &self.scope)
+            .field("session_id", &self.session_id)
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl SessionCancellationGuard {
+    /// Returns the `CancellationToken` cancelled immediately when this `(peer, scope)` is kicked.
+    pub fn token(&self) -> CancellationToken {
+        self.session.token.clone()
+    }
+
+    /// Returns `true` if this session has already been cancelled by a revocation.
+    pub fn is_cancelled(&self) -> bool {
+        self.session.token.is_cancelled()
+    }
+
+    /// Attaches an upstream request `AbortHandle` that will be aborted immediately if
+    /// this session is kicked.
+    pub fn attach_abort_handle(&self, handle: AbortHandle) {
+        self.session.attach_abort(handle);
+    }
+
+    /// Returns the authenticated peer public key bound to this session.
+    pub const fn peer(&self) -> Ed25519PublicKey {
+        self.peer
+    }
+
+    /// Returns the ACL scope bound to this session.
+    pub const fn scope(&self) -> AclScope {
+        self.scope
+    }
+}
+
+impl Drop for SessionCancellationGuard {
+    fn drop(&mut self) {
+        self.controller
+            .unregister_session(self.peer, self.scope, self.session_id);
+    }
+}
+
+/// RAII guard for a registered peer connection (`iroh::Connection`), ensuring the
+/// connection is immediately closed on Root-Pen kick and cleaned up on disconnect.
+pub struct PeerConnectionGuard {
+    controller: Arc<AclController>,
+    peer: Ed25519PublicKey,
+    conn_id: u64,
+}
+
+impl fmt::Debug for PeerConnectionGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerConnectionGuard")
+            .field("peer", &hex::encode(self.peer.as_bytes()))
+            .field("conn_id", &self.conn_id)
+            .finish()
+    }
+}
+
+impl Drop for PeerConnectionGuard {
+    fn drop(&mut self) {
+        self.controller.unregister_connection(self.peer, self.conn_id);
+    }
+}
+
+/// Outcome returned when applying one Layer-0 [`SignedLogEntry`] to [`AclController`].
+#[derive(Debug, Clone)]
+pub struct ApplyOutcome {
+    pub seq: u64,
+    pub entry_hash: EntryHash,
+    pub root_kicked_peers: Vec<Ed25519PublicKey>,
+    pub subpen_kicked_peers: Vec<(Ed25519PublicKey, SubPenId)>,
+    pub pen_frozen: bool,
+    pub self_revoked: bool,
+    pub ack: Option<RevocationAck>,
+}
+
+/// Thread-safe Layer-0 authority & instant revocation controller for one pen.
+pub struct AclController {
+    group_id: GroupId,
+    host_pubkey: Ed25519PublicKey,
+    host_sk: Option<Ed25519SecretKey>,
+    state: RwLock<AuthorityState>,
+    sessions: DashMap<(Ed25519PublicKey, AclScope), DashMap<u64, Arc<RegisteredSession>>>,
+    connections: DashMap<Ed25519PublicKey, DashMap<u64, Arc<dyn ConnectionCloser>>>,
+    next_id: AtomicU64,
+    self_revoked: AtomicBool,
+    self_revoked_cancel: CancellationToken,
+    latest_ack: std::sync::RwLock<Option<RevocationAck>>,
+    ack_tx: broadcast::Sender<RevocationAck>,
+}
+
+impl fmt::Debug for AclController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AclController")
+            .field("group_id", &self.group_id)
+            .field("host_pubkey", &hex::encode(self.host_pubkey.as_bytes()))
+            .field("self_revoked", &self.is_self_revoked())
+            .field("active_session_buckets", &self.sessions.len())
+            .field("active_connection_peers", &self.connections.len())
+            .finish()
+    }
+}
+
+impl AclController {
+    /// Creates a new [`AclController`] initialized with a verified [`AuthorityState`].
+    ///
+    /// Pass `host_sk = Some(sk)` so the controller automatically emits signed
+    /// [`RevocationAck`] receipts on every applied log update.
+    pub fn new(
+        state: AuthorityState,
+        host_pubkey: Ed25519PublicKey,
+        host_sk: Option<Ed25519SecretKey>,
+    ) -> Result<Arc<Self>> {
+        if let Some(ref sk) = host_sk
+            && sk.public_key() != host_pubkey
+        {
+            return Err(HostdError::Config(
+                "host signing key does not match host_pubkey".to_owned(),
+            ));
+        }
+
+        let group_id = state.group_id();
+        let initial_self_revoked = state.revoked_pubkeys().contains(&host_pubkey);
+        let self_revoked_cancel = CancellationToken::new();
+        if initial_self_revoked {
+            self_revoked_cancel.cancel();
+        }
+        let (ack_tx, _) = broadcast::channel(64);
+
+        Ok(Arc::new(Self {
+            group_id,
+            host_pubkey,
+            host_sk,
+            state: RwLock::new(state),
+            sessions: DashMap::new(),
+            connections: DashMap::new(),
+            next_id: AtomicU64::new(1),
+            self_revoked: AtomicBool::new(initial_self_revoked),
+            self_revoked_cancel,
+            latest_ack: std::sync::RwLock::new(None),
+            ack_tx,
+        }))
+    }
+
+    /// Returns this pen's `GroupId`.
+    pub const fn group_id(&self) -> GroupId {
+        self.group_id
+    }
+
+    /// Returns this host's Ed25519 public key.
+    pub const fn host_pubkey(&self) -> Ed25519PublicKey {
+        self.host_pubkey
+    }
+
+    /// Returns `true` if this `hostd` itself has been revoked into Quarantined state.
+    pub fn is_self_revoked(&self) -> bool {
+        self.self_revoked.load(Ordering::Acquire)
+    }
+
+    /// Returns a token cancelled immediately if this host itself is revoked.
+    pub fn self_revoked_token(&self) -> CancellationToken {
+        self.self_revoked_cancel.clone()
+    }
+
+    /// Subscribes to signed [`RevocationAck`] receipts emitted after applying log entries.
+    pub fn subscribe_acks(&self) -> broadcast::Receiver<RevocationAck> {
+        self.ack_tx.subscribe()
+    }
+
+    /// Returns the most recently signed [`RevocationAck`], if any.
+    pub fn latest_ack(&self) -> Option<RevocationAck> {
+        self.latest_ack.read().expect("poisoned").clone()
+    }
+
+    /// Returns the current applied Layer-0 head `seq`.
+    pub async fn head_seq(&self) -> u64 {
+        self.state.read().await.head_seq()
+    }
+
+    /// Returns whether the pen is currently frozen due to active-epoch equivocation.
+    pub async fn is_frozen(&self) -> bool {
+        self.state.read().await.is_frozen()
+    }
+
+    /// Checks whether `peer` is currently authorized for `scope` against `AuthorityState`.
+    fn check_peer_scope_locked(
+        &self,
+        state: &AuthorityState,
+        peer: &Ed25519PublicKey,
+        scope: AclScope,
+    ) -> Result<()> {
+        if self.is_self_revoked() {
+            return Err(HostdError::Forbidden(
+                "hostd is quarantined (self revoked)".to_owned(),
+            ));
+        }
+        if state.is_frozen() {
+            return Err(HostdError::Forbidden(
+                "pen is frozen due to active-epoch equivocation".to_owned(),
+            ));
+        }
+        if state.revoked_pubkeys().contains(peer) {
+            return Err(HostdError::Forbidden("peer key has been revoked".to_owned()));
+        }
+        let Some(dev) = state.active_devices().get(peer) else {
+            return Err(HostdError::Forbidden(
+                "peer is not an active device in this pen".to_owned(),
+            ));
+        };
+        if dev.key_alg < state.min_sig_alg() {
+            return Err(HostdError::Forbidden(
+                "peer key_alg is below pen min_sig_alg floor".to_owned(),
+            ));
+        }
+        if let AclScope::SubPen(subpen_id) = scope {
+            let is_member = state
+                .subpen_members()
+                .get(&subpen_id)
+                .is_some_and(|members| members.contains(peer));
+            if !is_member {
+                return Err(HostdError::Forbidden(format!(
+                    "peer is not a member of sub-pen {}",
+                    hex::encode(subpen_id.as_bytes())
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers a per-`(peer, scope)` `CancellationToken` **BEFORE** checking ACL so a
+    /// concurrent kick can never race past registration.
+    pub async fn register_and_authorize(
+        self: &Arc<Self>,
+        peer: Ed25519PublicKey,
+        scope: AclScope,
+    ) -> Result<SessionCancellationGuard> {
+        let session_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let session = Arc::new(RegisteredSession::new());
+
+        // Step 1: Register token BEFORE reading AuthorityState!
+        let bucket = self.sessions.entry((peer, scope)).or_default();
+        bucket.insert(session_id, Arc::clone(&session));
+        drop(bucket);
+
+        // Step 2: Acquire read lock and verify ACL.
+        let auth_result = {
+            let state = self.state.read().await;
+            self.check_peer_scope_locked(&state, &peer, scope)
+        };
+
+        // Step 3: Fail closed if ACL denied OR if a concurrent kick already fired!
+        if let Err(err) = auth_result {
+            session.cancel_and_abort();
+            self.unregister_session(peer, scope, session_id);
+            return Err(err);
+        }
+        if session.token.is_cancelled() {
+            self.unregister_session(peer, scope, session_id);
+            return Err(HostdError::Forbidden(
+                "peer was concurrently revoked during authorization".to_owned(),
+            ));
+        }
+
+        Ok(SessionCancellationGuard {
+            controller: Arc::clone(self),
+            peer,
+            scope,
+            session_id,
+            session,
+        })
+    }
+
+    /// Registers an incoming peer `iroh::Connection` **BEFORE** checking Root-Pen ACL so
+    /// a concurrent Root-Pen kick always closes the connection cleanly.
+    pub async fn register_and_authorize_connection(
+        self: &Arc<Self>,
+        peer: Ed25519PublicKey,
+        closer: Arc<dyn ConnectionCloser>,
+    ) -> Result<PeerConnectionGuard> {
+        let conn_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+
+        // Step 1: Register connection handle BEFORE reading AuthorityState!
+        let bucket = self.connections.entry(peer).or_default();
+        bucket.insert(conn_id, Arc::clone(&closer));
+        drop(bucket);
+
+        // Step 2: Check Root-Pen authorization.
+        let auth_result = {
+            let state = self.state.read().await;
+            self.check_peer_scope_locked(&state, &peer, AclScope::RootPen)
+        };
+
+        if let Err(err) = auth_result {
+            self.unregister_connection(peer, conn_id);
+            closer.close_connection(HOSTD_CLOSE_CODE_REVOKED, b"unauthorized peer");
+            return Err(err);
+        }
+
+        Ok(PeerConnectionGuard {
+            controller: Arc::clone(self),
+            peer,
+            conn_id,
+        })
+    }
+
+    fn unregister_session(&self, peer: Ed25519PublicKey, scope: AclScope, session_id: u64) {
+        if let Some(bucket) = self.sessions.get(&(peer, scope)) {
+            bucket.remove(&session_id);
+            let is_empty = bucket.is_empty();
+            drop(bucket);
+            if is_empty {
+                self.sessions
+                    .remove_if(&(peer, scope), |_, map| map.is_empty());
+            }
+        }
+    }
+
+    fn unregister_connection(&self, peer: Ed25519PublicKey, conn_id: u64) {
+        if let Some(bucket) = self.connections.get(&peer) {
+            bucket.remove(&conn_id);
+            let is_empty = bucket.is_empty();
+            drop(bucket);
+            if is_empty {
+                self.connections.remove_if(&peer, |_, map| map.is_empty());
+            }
+        }
+    }
+
+    /// Applies one verified Layer-0 [`SignedLogEntry`], immediately enforces any resulting
+    /// Sub-Pen or Root-Pen kicks, and emits a signed [`RevocationAck`] receipt.
+    pub async fn apply_log_entry(
+        &self,
+        entry: SignedLogEntry,
+        checkpoint_blob: Option<CheckpointBlob>,
+    ) -> Result<ApplyOutcome> {
+        let (
+            seq,
+            entry_hash,
+            owner_epoch,
+            root_kicked_peers,
+            subpen_kicked_peers,
+            became_frozen,
+            is_frozen_now,
+            self_revoked_now,
+        ) = {
+            let mut state = self.state.write().await;
+
+            // Snapshot authorized peers and Sub-Pen memberships prior to reduction.
+            let prev_active: BTreeSet<Ed25519PublicKey> = state
+                .active_devices()
+                .iter()
+                .filter(|(_, rec)| rec.key_alg >= state.min_sig_alg())
+                .map(|(pk, _)| *pk)
+                .collect();
+            let prev_subpens: BTreeMap<SubPenId, BTreeSet<Ed25519PublicKey>> =
+                state.subpen_members().clone();
+            let prev_frozen = state.is_frozen();
+
+            let entry_hash = state.apply_entry(entry, checkpoint_blob)?;
+
+            let post_active: BTreeSet<Ed25519PublicKey> = state
+                .active_devices()
+                .iter()
+                .filter(|(_, rec)| rec.key_alg >= state.min_sig_alg())
+                .map(|(pk, _)| *pk)
+                .collect();
+
+            // 1. Peers removed from Root-Pen active devices (RevokeDevice, Relink old key,
+            //    RotateOwner rollback, or RaiseAlgFloor).
+            let root_kicked: Vec<Ed25519PublicKey> =
+                prev_active.difference(&post_active).copied().collect();
+            let root_kicked_set: BTreeSet<Ed25519PublicKey> = root_kicked.iter().copied().collect();
+
+            // 2. Peers removed from a specific Sub-Pen while remaining active in Root-Pen.
+            let mut subpen_kicked = Vec::new();
+            for (subpen_id, prev_members) in &prev_subpens {
+                let post_members = state.subpen_members().get(subpen_id);
+                for peer in prev_members {
+                    if root_kicked_set.contains(peer) {
+                        continue; // Already getting full Root-Pen kick!
+                    }
+                    let still_member = post_members.is_some_and(|set| set.contains(peer));
+                    if !still_member {
+                        subpen_kicked.push((*peer, *subpen_id));
+                    }
+                }
+            }
+
+            let is_frozen_now = state.is_frozen();
+            let became_frozen = !prev_frozen && is_frozen_now;
+            let self_revoked_now = state.revoked_pubkeys().contains(&self.host_pubkey)
+                || !state.active_devices().contains_key(&self.host_pubkey);
+
+            (
+                state.head_seq(),
+                entry_hash,
+                state.owner_epoch(),
+                root_kicked,
+                subpen_kicked,
+                became_frozen,
+                is_frozen_now,
+                self_revoked_now,
+            )
+        };
+        // Write lock dropped — NOW execute immediate cancellations and connection closes.
+        // Because any concurrent register_and_authorize either saw the post-mutation state
+        // or already registered its token before we acquired the write lock, cancelling now
+        // is guaranteed race-free!
+
+        for peer in &root_kicked_peers {
+            self.enforce_root_pen_kick(peer);
+        }
+
+        for (peer, subpen_id) in &subpen_kicked_peers {
+            self.enforce_subpen_kick(peer, *subpen_id);
+        }
+
+        if became_frozen {
+            warn!(seq, "pen frozen by equivocation; terminating all active peer sessions");
+            self.cancel_all_sessions_and_connections(
+                HOSTD_CLOSE_CODE_FROZEN,
+                b"pen frozen due to equivocation",
+            );
+        }
+
+        if self_revoked_now && !self.self_revoked.swap(true, Ordering::AcqRel) {
+            warn!(seq, "hostd itself was revoked; entering quarantined state");
+            self.self_revoked_cancel.cancel();
+            self.cancel_all_sessions_and_connections(
+                HOSTD_CLOSE_CODE_REVOKED,
+                b"host quarantined",
+            );
+        }
+
+        let ack = self.sign_and_publish_ack(owner_epoch, seq, entry_hash)?;
+
+        Ok(ApplyOutcome {
+            seq,
+            entry_hash,
+            root_kicked_peers,
+            subpen_kicked_peers,
+            pen_frozen: is_frozen_now,
+            self_revoked: self_revoked_now,
+            ack,
+        })
+    }
+
+    /// Immediately cancels ALL active sessions for `(peer, SubPen(subpen_id))` ONLY.
+    /// Does NOT touch Root-Pen streams, other Sub-Pens, or the peer's `iroh::Connection`.
+    fn enforce_subpen_kick(&self, peer: &Ed25519PublicKey, subpen_id: SubPenId) {
+        let key = (*peer, AclScope::SubPen(subpen_id));
+        let mut cancelled_count = 0usize;
+        if let Some(bucket) = self.sessions.get(&key) {
+            for entry in bucket.iter() {
+                entry.value().cancel_and_abort();
+                cancelled_count += 1;
+            }
+        }
+        info!(
+            peer = %hex::encode(peer.as_bytes()),
+            subpen = %hex::encode(subpen_id.as_bytes()),
+            cancelled_count,
+            "enforced instant Sub-Pen kick"
+        );
+    }
+
+    /// Immediately cancels ALL active sessions for `peer` (Root-Pen + ALL Sub-Pens)
+    /// AND closes EVERY active `iroh::Connection` held by `peer`.
+    fn enforce_root_pen_kick(&self, peer: &Ed25519PublicKey) {
+        let mut cancelled_sessions = 0usize;
+        let matching_keys: Vec<(Ed25519PublicKey, AclScope)> = self
+            .sessions
+            .iter()
+            .filter(|entry| entry.key().0 == *peer)
+            .map(|entry| *entry.key())
+            .collect();
+
+        for key in matching_keys {
+            if let Some(bucket) = self.sessions.get(&key) {
+                for entry in bucket.iter() {
+                    entry.value().cancel_and_abort();
+                    cancelled_sessions += 1;
+                }
+            }
+        }
+
+        let mut closed_conns = 0usize;
+        if let Some(conn_bucket) = self.connections.get(peer) {
+            for entry in conn_bucket.iter() {
+                entry
+                    .value()
+                    .close_connection(HOSTD_CLOSE_CODE_REVOKED, b"peer revoked from pen");
+                closed_conns += 1;
+            }
+        }
+
+        info!(
+            peer = %hex::encode(peer.as_bytes()),
+            cancelled_sessions,
+            closed_conns,
+            "enforced instant Root-Pen kick"
+        );
+    }
+
+    fn cancel_all_sessions_and_connections(&self, close_code: u32, reason: &[u8]) {
+        for bucket in self.sessions.iter() {
+            for entry in bucket.value().iter() {
+                entry.value().cancel_and_abort();
+            }
+        }
+        for bucket in self.connections.iter() {
+            for entry in bucket.value().iter() {
+                entry.value().close_connection(close_code, reason);
+            }
+        }
+    }
+
+    /// Signs and broadcasts an out-of-log [`RevocationAck`] if a host signing key is configured.
+    fn sign_and_publish_ack(
+        &self,
+        owner_epoch: u64,
+        acked_seq: u64,
+        acked_entry_hash: EntryHash,
+    ) -> Result<Option<RevocationAck>> {
+        let Some(ref host_sk) = self.host_sk else {
+            return Ok(None);
+        };
+        let timestamp_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let body = RevocationAckBody {
+            group_id: self.group_id,
+            host_pubkey: self.host_pubkey,
+            owner_epoch,
+            acked_seq,
+            acked_entry_hash,
+            timestamp_unix,
+        };
+        let ack = body.sign(host_sk)?;
+        *self.latest_ack.write().expect("poisoned") = Some(ack.clone());
+        let _ = self.ack_tx.send(ack.clone());
+        Ok(Some(ack))
+    }
+
+    /// Local-first ingestion of a batch of self-verifying Layer-0 entries received via
+    /// **direct Owner->`hostd` push** or **peer gossip**.
+    ///
+    /// - Entries at `seq > head_seq` or `LogOp::RotateOwner` are applied cleanly.
+    /// - Entries at `seq <= head_seq` are checked for equivocation: identical or retired-epoch
+    ///   entries are safely skipped; proven active-epoch `pk_owner` equivocation freezes the pen!
+    /// - Returns the applied outcomes plus the latest signed [`RevocationAck`].
+    pub async fn ingest_log_batch(
+        &self,
+        items: Vec<(SignedLogEntry, Option<CheckpointBlob>)>,
+    ) -> Result<(Vec<ApplyOutcome>, Option<RevocationAck>)> {
+        let mut outcomes = Vec::new();
+        for (entry, blob) in items {
+            let is_rotate_owner = matches!(entry.body.op, LogOp::RotateOwner(_));
+            let current_seq = self.head_seq().await;
+
+            if !is_rotate_owner && entry.body.seq <= current_seq {
+                let outcome = {
+                    let mut state = self.state.write().await;
+                    state.observe_conflicting_entry(&entry)
+                };
+                match outcome {
+                    Ok(EquivocationOutcome::Identical)
+                    | Ok(EquivocationOutcome::IgnoredRetiredEpoch { .. }) => {
+                        continue;
+                    }
+                    Ok(EquivocationOutcome::Frozen { owner_epoch, seq }) => {
+                        warn!(
+                            owner_epoch,
+                            seq, "equivocation proven via gossip/push; freezing pen"
+                        );
+                        self.cancel_all_sessions_and_connections(
+                            HOSTD_CLOSE_CODE_FROZEN,
+                            b"pen frozen due to equivocation",
+                        );
+                        return Err(HostdError::Dag(DagError::Equivocation { owner_epoch, seq }));
+                    }
+                    Err(err) => {
+                        return Err(HostdError::Dag(err));
+                    }
+                }
+            }
+
+            let res = self.apply_log_entry(entry, blob).await?;
+            outcomes.push(res);
+        }
+
+        let ack = if let Some(last) = outcomes.last().and_then(|o| o.ack.clone()) {
+            Some(last)
+        } else {
+            let state = self.state.read().await;
+            self.sign_and_publish_ack(state.owner_epoch(), state.head_seq(), state.head_hash())?
+        };
+
+        Ok((outcomes, ack))
+    }
+
+    /// Convenience wrapper for automatic peer gossip ingestion of raw canonical CBOR
+    /// `SignedLogEntry` blobs presented by any connecting peer.
+    ///
+    /// Never trusts the peer: every entry is cryptographically verified against the
+    /// Layer-0 hash chain. Invalid/forged gossip is rejected without mutating valid state.
+    pub async fn ingest_peer_gossip_cbor(&self, raw_entries: &[Vec<u8>]) -> Result<usize> {
+        let mut decoded = Vec::with_capacity(raw_entries.len());
+        for raw in raw_entries {
+            if raw.len() > MAX_LOG_PUSH_FRAME_BYTES {
+                return Err(HostdError::Protocol(
+                    "gossip entry exceeds maximum frame size".to_owned(),
+                ));
+            }
+            let entry = SignedLogEntry::from_canonical_cbor(raw)?;
+            decoded.push((entry, None));
+        }
+        let (outcomes, _) = self.ingest_log_batch(decoded).await?;
+        Ok(outcomes.len())
+    }
+}
+
+/// Wire envelope for direct Owner->`hostd` LAN/QUIC signed log push (`ALPN_REVOCATION_PUSH`).
+///
+/// Framed over any bidirectional stream as:
+/// `[u32_be payload_len][JSON LogPushRequest]` -> `[u32_be reply_len][JSON LogPushResponse]`.
+/// Inside the JSON envelope, entries and `RevocationAck` are carried as hex-encoded canonical
+/// RFC 8949 CBOR so cryptographic verification operates strictly on exact canonical CBOR bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogPushRequest {
+    pub entries: Vec<LogPushItem>,
+}
+
+/// Single entry + optional out-of-line checkpoint blob inside [`LogPushRequest`] or watch stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogPushItem {
+    pub entry_cbor_hex: String,
+    #[serde(default)]
+    pub checkpoint_blob_cbor_hex: Option<String>,
+}
+
+/// Response to a direct Owner->`hostd` signed log push carrying the signed [`RevocationAck`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogPushResponse {
+    pub applied_count: usize,
+    pub head_seq: u64,
+    pub revocation_ack_cbor_hex: Option<String>,
+}
+
+impl LogPushItem {
+    /// Encodes a `(SignedLogEntry, Option<CheckpointBlob>)` into canonical CBOR hex.
+    pub fn from_entry(
+        entry: &SignedLogEntry,
+        checkpoint_blob: Option<&CheckpointBlob>,
+    ) -> Result<Self> {
+        let entry_cbor_hex = hex::encode(entry.to_canonical_cbor()?);
+        let checkpoint_blob_cbor_hex = match checkpoint_blob {
+            Some(b) => Some(hex::encode(b.to_canonical_cbor()?)),
+            None => None,
+        };
+        Ok(Self {
+            entry_cbor_hex,
+            checkpoint_blob_cbor_hex,
+        })
+    }
+
+    /// Decodes canonical CBOR bytes from hex.
+    pub fn decode(&self) -> Result<(SignedLogEntry, Option<CheckpointBlob>)> {
+        let raw_entry = hex::decode(&self.entry_cbor_hex)
+            .map_err(|err| HostdError::Protocol(format!("invalid entry_cbor_hex: {err}")))?;
+        let entry = SignedLogEntry::from_canonical_cbor(&raw_entry)?;
+        let blob = match &self.checkpoint_blob_cbor_hex {
+            Some(h) => {
+                let raw_blob = hex::decode(h).map_err(|err| {
+                    HostdError::Protocol(format!("invalid checkpoint_blob_cbor_hex: {err}"))
+                })?;
+                Some(CheckpointBlob::from_canonical_cbor(&raw_blob)?)
+            }
+            None => None,
+        };
+        Ok((entry, blob))
+    }
+}
+
+/// Handles one direct Owner->`hostd` signed log push stream (LAN or QUIC `ALPN_REVOCATION_PUSH`),
+/// applying self-verifying entries and writing back a signed [`RevocationAck`] receipt.
+pub async fn handle_direct_log_push_stream<S>(acl: &AclController, mut stream: S) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let frame_len = u32::from_be_bytes(len_buf) as usize;
+    if frame_len == 0 || frame_len > MAX_LOG_PUSH_FRAME_BYTES {
+        return Err(HostdError::Protocol(format!(
+            "invalid direct log push frame length {frame_len}"
+        )));
+    }
+
+    let mut payload = vec![0u8; frame_len];
+    stream.read_exact(&mut payload).await?;
+    let req: LogPushRequest = serde_json::from_slice(&payload)
+        .map_err(|err| HostdError::Protocol(format!("invalid LogPushRequest JSON: {err}")))?;
+
+    let mut decoded = Vec::with_capacity(req.entries.len());
+    for item in &req.entries {
+        decoded.push(item.decode()?);
+    }
+
+    let (outcomes, ack) = acl.ingest_log_batch(decoded).await?;
+    let revocation_ack_cbor_hex = match ack {
+        Some(ref a) => Some(hex::encode(a.to_canonical_cbor()?)),
+        None => None,
+    };
+
+    let resp = LogPushResponse {
+        applied_count: outcomes.len(),
+        head_seq: acl.head_seq().await,
+        revocation_ack_cbor_hex,
+    };
+    let resp_bytes = serde_json::to_vec(&resp)
+        .map_err(|err| HostdError::Protocol(format!("failed to encode LogPushResponse: {err}")))?;
+    let resp_len = u32::try_from(resp_bytes.len())
+        .map_err(|_| HostdError::Protocol("LogPushResponse exceeds u32 length".to_owned()))?;
+    stream.write_all(&resp_len.to_be_bytes()).await?;
+    stream.write_all(&resp_bytes).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+/// Client helper for sending a direct Owner->`hostd` signed log push over any stream
+/// and verifying the returned signed [`RevocationAck`].
+pub async fn send_direct_log_push<S>(
+    mut stream: S,
+    items: Vec<LogPushItem>,
+) -> Result<(LogPushResponse, Option<RevocationAck>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let req = LogPushRequest { entries: items };
+    let req_bytes = serde_json::to_vec(&req)
+        .map_err(|err| HostdError::Protocol(format!("failed to encode LogPushRequest: {err}")))?;
+    let req_len = u32::try_from(req_bytes.len())
+        .map_err(|_| HostdError::Protocol("LogPushRequest exceeds u32 length".to_owned()))?;
+    stream.write_all(&req_len.to_be_bytes()).await?;
+    stream.write_all(&req_bytes).await?;
+    stream.flush().await?;
+
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let resp_len = u32::from_be_bytes(len_buf) as usize;
+    if resp_len == 0 || resp_len > MAX_LOG_PUSH_FRAME_BYTES {
+        return Err(HostdError::Protocol(format!(
+            "invalid LogPushResponse frame length {resp_len}"
+        )));
+    }
+    let mut resp_buf = vec![0u8; resp_len];
+    stream.read_exact(&mut resp_buf).await?;
+    let resp: LogPushResponse = serde_json::from_slice(&resp_buf)
+        .map_err(|err| HostdError::Protocol(format!("invalid LogPushResponse JSON: {err}")))?;
+
+    let ack = match &resp.revocation_ack_cbor_hex {
+        Some(h) => {
+            let raw = hex::decode(h).map_err(|err| {
+                HostdError::Protocol(format!("invalid revocation_ack_cbor_hex: {err}"))
+            })?;
+            let parsed = RevocationAck::from_canonical_cbor(&raw)?;
+            parsed.verify()?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    Ok((resp, ack))
+}
+
+/// Domain prefix for `hogman-registry` Ed25519 HTTP request proofs.
+const REGISTRY_REQUEST_AUTH_DOMAIN: &str = "hogman-registry-auth-v2";
+
+fn attach_registry_auth_headers(
+    req: reqwest::RequestBuilder,
+    host_sk: Option<&Ed25519SecretKey>,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> reqwest::RequestBuilder {
+    let Some(sk) = host_sk else {
+        return req;
+    };
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut nonce_bytes = [0u8; 16];
+    let _ = rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut nonce_bytes);
+    let nonce_hex = hex::encode(nonce_bytes);
+    let body_hash_hex = hex::encode(blake3::hash(body).as_bytes());
+    let msg = format!(
+        "{REGISTRY_REQUEST_AUTH_DOMAIN}\n{method}\n{path}\n{ts}\n{nonce_hex}\n{body_hash_hex}\n"
+    );
+    let sig = sk.sign(msg.as_bytes());
+    req.header("x-hogman-pubkey", sk.public_key().to_hex())
+        .header("x-hogman-timestamp", ts.to_string())
+        .header("x-hogman-nonce", nonce_hex)
+        .header("x-hogman-signature", hex::encode(sig.as_bytes()))
+}
+
+/// Persistent `hogman-registry` SSE watch loop (local-first: zero cloud kill-switch).
+///
+/// Connects to `{registry_url}/v2/pens/{group_id_hex}/watch?since_seq={head_seq}` with
+/// Ed25519 request-proof headers signed by `host_sk`, consumes SSE `data: <WatchEvent JSON>`
+/// frames, applies them through [`AclController`], and sends signed [`RevocationAck`] CBOR
+/// receipts back via `PUT {registry_url}/v2/pens/{group_id_hex}/revocation-ack`.
+///
+/// If the registry is unreachable, logs a warning and retries with bounded exponential
+/// backoff while `hostd` continues serving local peers uninterrupted.
+pub fn spawn_registry_watch_loop(
+    acl: Arc<AclController>,
+    config: RegistryWatchConfig,
+    http_client: reqwest::Client,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let group_hex = hex::encode(acl.group_id().as_bytes());
+        let min_backoff = Duration::from_millis(config.initial_backoff_ms.max(100));
+        let max_backoff = Duration::from_millis(config.max_backoff_ms.max(1_000));
+        let mut backoff = min_backoff;
+
+        loop {
+            if cancel.is_cancelled() || acl.is_self_revoked() {
+                break;
+            }
+
+            let since_seq = acl.head_seq().await;
+            let watch_path = format!("/v2/pens/{group_hex}/watch");
+            let watch_url = format!(
+                "{}{watch_path}?since_seq={since_seq}",
+                config.registry_url.as_str().trim_end_matches('/')
+            );
+
+            debug!(url = %watch_url, since_seq, "connecting to hogman-registry SSE watch stream");
+
+            let req = attach_registry_auth_headers(
+                http_client
+                    .get(&watch_url)
+                    .header(http::header::ACCEPT, "text/event-stream"),
+                acl.host_sk.as_ref(),
+                "GET",
+                &watch_path,
+                &[],
+            );
+            let resp_fut = req.send();
+            let resp = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                r = resp_fut => r,
+            };
+
+            match resp {
+                Ok(mut r) if r.status().is_success() => {
+                    backoff = min_backoff;
+                    let mut line_buf: Vec<u8> = Vec::new();
+
+                    loop {
+                        let next_chunk = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return,
+                            c = r.chunk() => c,
+                        };
+                        match next_chunk {
+                            Ok(Some(bytes)) => {
+                                for &b in &bytes {
+                                    if b == b'\n' {
+                                        if !line_buf.is_empty() {
+                                            process_watch_line(
+                                                &acl,
+                                                &config,
+                                                &http_client,
+                                                &group_hex,
+                                                &line_buf,
+                                            )
+                                            .await;
+                                            line_buf.clear();
+                                        }
+                                    } else if line_buf.len() < MAX_LOG_PUSH_FRAME_BYTES {
+                                        line_buf.push(b);
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                if !line_buf.is_empty() {
+                                    process_watch_line(
+                                        &acl,
+                                        &config,
+                                        &http_client,
+                                        &group_hex,
+                                        &line_buf,
+                                    )
+                                    .await;
+                                    line_buf.clear();
+                                }
+                                break;
+                            }
+                            Err(err) => {
+                                warn!(%err, "registry watch stream read error; will reconnect");
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(r) => {
+                    warn!(
+                        status = %r.status(),
+                        "registry watch stream returned non-2xx; continuing local-first service"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        %err,
+                        "registry watch stream unreachable; continuing local-first service (zero cloud kill-switch)"
+                    );
+                }
+            }
+
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(max_backoff);
+        }
+    })
+}
+
+async fn process_watch_line(
+    acl: &AclController,
+    config: &RegistryWatchConfig,
+    http_client: &reqwest::Client,
+    group_hex: &str,
+    line: &[u8],
+) {
+    let trimmed = match std::str::from_utf8(line) {
+        Ok(s) => s.trim(),
+        Err(_) => return,
+    };
+    if trimmed.is_empty()
+        || trimmed.starts_with(':')
+        || trimmed.starts_with("event:")
+        || trimmed.starts_with("id:")
+        || trimmed.starts_with("retry:")
+    {
+        return;
+    }
+    let json_payload = trimmed
+        .strip_prefix("data:")
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if json_payload.is_empty() {
+        return;
+    }
+    let item: LogPushItem = match serde_json::from_str(json_payload) {
+        Ok(i) => i,
+        Err(err) => {
+            warn!(%err, "ignoring malformed registry watch frame");
+            return;
+        }
+    };
+    let decoded = match item.decode() {
+        Ok(pair) => pair,
+        Err(err) => {
+            warn!(%err, "ignoring invalid CBOR entry from registry watch");
+            return;
+        }
+    };
+
+    match acl.ingest_log_batch(vec![decoded]).await {
+        Ok((outcomes, Some(ack))) if !outcomes.is_empty() => {
+            if let Ok(ack_cbor) = ack.to_canonical_cbor() {
+                let ack_path = format!("/v2/pens/{group_hex}/revocation-ack");
+                let ack_url = format!(
+                    "{}{ack_path}",
+                    config.registry_url.as_str().trim_end_matches('/')
+                );
+                let req = attach_registry_auth_headers(
+                    http_client
+                        .put(&ack_url)
+                        .header(http::header::CONTENT_TYPE, "application/cbor"),
+                    acl.host_sk.as_ref(),
+                    "PUT",
+                    &ack_path,
+                    &ack_cbor,
+                );
+                let _ = req.body(ack_cbor).send().await;
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(%err, "failed to apply Layer-0 entry from registry watch");
+        }
+    }
+}

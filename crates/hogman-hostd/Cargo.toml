@@ -17,10 +17,14 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 arc-swap.workspace = true
+aws-lc-rs.workspace = true
+blake3.workspace = true
 bytes.workspace = true
 cap-std.workspace = true
 clap.workspace = true
 dashmap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
 hogman-acme.workspace = true
 hogman-dag.workspace = true
 hogman-net = { workspace = true, features = ["portmapper"] }
@@ -28,6 +32,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+iroh.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
@@ -46,3 +51,4 @@ webpki-roots.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+tokio-websockets.workspace = true

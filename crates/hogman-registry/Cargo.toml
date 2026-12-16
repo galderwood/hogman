@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 arc-swap.workspace = true
+aws-lc-rs.workspace = true
 axum.workspace = true
 blake3.workspace = true
 bytes.workspace = true
@@ -24,6 +25,7 @@ clap.workspace = true
 dashmap.workspace = true
 data-encoding.workspace = true
 ed25519-dalek.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 hogman-dag.workspace = true
 http.workspace = true
@@ -37,12 +39,15 @@ rustls-pki-types.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "fs"] }
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true

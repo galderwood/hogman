@@ -616,3 +616,49 @@ test("Open Dashboard button requires per-profile enablement (enabled pen or expl
   assert.equal(dash.attrs["aria-disabled"], "true");
   assert.match(dash.title, /permission/i);
 });
+
+test("popup renders pre-PSL >1-pen warning banner when >= 2 pens are enabled in one profile", async () => {
+  const { doc, byId } = makeFakePopupDOM();
+  byId["multi-pen-warning"] = new FakeElement("div", "multi-pen-warning");
+  byId["multi-pen-warning"].hidden = true;
+
+  let pslListed = false;
+  let entries = [
+    { zone: "alpha.pens.hogman.network", port: 54321, allowedByProfile: true, routeStatus: "active" },
+    { zone: "beta.pens.hogman.network", port: 54322, allowedByProfile: false, routeStatus: "disabled" },
+  ];
+  const api = {
+    runtime: {
+      async sendMessage() {
+        return {
+          state: {
+            browser: "chrome",
+            paused: false,
+            nativeError: "",
+            proxyError: "",
+            conflict: "",
+            conflictDetail: "",
+            incognitoAllowed: true,
+            missingHostPermission: false,
+            pslListed,
+            entries,
+          },
+        };
+      },
+    },
+    storage: { local: { async get() { return {}; }, async set() {} } },
+  };
+
+  const ctrl = createPopupController(doc, api);
+  await ctrl.load();
+  assert.equal(byId["multi-pen-warning"].hidden, true, "1 enabled pen should not show warning");
+
+  entries[1].allowedByProfile = true;
+  entries[1].routeStatus = "active";
+  await ctrl.load();
+  assert.equal(byId["multi-pen-warning"].hidden, false, "2 enabled pens pre-PSL must show warning");
+
+  pslListed = true;
+  await ctrl.load();
+  assert.equal(byId["multi-pen-warning"].hidden, true, "PSL-listed apex clears multi-pen warning");
+});

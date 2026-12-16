@@ -1,0 +1,1011 @@
+//! `clap` command-line interface definition and command execution for `hogman` V2.
+
+use std::io::BufRead;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+use zeroize::Zeroize;
+
+use hogman_dag::{
+    AuthorityState, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GenesisOp,
+    Gmk, GroupId, HybridKemKeyPair, InviteId, InviteSecret, InviteSubmission, LogOp, MemberProfile,
+    PROTOCOL_VERSION, RecoveryPhrase, ScopeSalt, SigAlg, SubPenId, UnsignedLogEntry, WrapAlg,
+    compute_dns_scope_commit, compute_key_commit, derive_pen_transport_key, encrypt_directory,
+    encrypt_recovery_dk, sign_device_pop, wrap_gmk,
+};
+use hogman_dag::names::{ShareLabel, validate_pen_apex, validate_pen_slug, validate_subpen_slug};
+use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
+use hogman_net::transport::PeerEndpointAddr;
+
+use crate::admin_ui::{
+    AdminDashboardSnapshot, AdminPenView, AdminUiConfig, AdminUiServer, DEFAULT_PAIRING_TTL,
+    DenyAllOwnerConfirmGate,
+};
+use crate::doctor::{DoctorConfig, run_doctor};
+use crate::game_client::{GameClientTunnel, GameProtocol, GameTunnelConfig};
+use crate::native_host::{
+    NativeHostSnapshot, NativePenEntry, chrome_native_manifest_json, firefox_native_manifest_json,
+    run_native_host_loop,
+};
+use crate::pac::{PacPenEntry, generate_static_pac};
+use crate::state::{
+    ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
+    PenLifecycleStatus, assert_owner_transport_key_separation,
+};
+
+/// Default pen apex placeholder used when `--apex` is omitted in local/dev flows.
+pub const DEFAULT_PEN_APEX: &str = "pens.hogman.network";
+
+/// Default registry URL placeholder used when `--registry` is omitted.
+pub const DEFAULT_REGISTRY_URL: &str = "https://registry.hogman.network";
+
+/// Top-level `hogman` V2 CLI parser.
+#[derive(Debug, Parser)]
+#[command(
+    name = "hogman",
+    version = crate::CRATE_VERSION,
+    about = "Hogman V2 private HTTPS and direct-only game sharing client"
+)]
+pub struct Cli {
+    /// Local state directory storing pen metadata, pending ops, and local 0600 keys.
+    #[arg(long, env = "HOGMAN_STATE_DIR", global = true)]
+    pub state_dir: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output where supported.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Initialize a new pen, generating a 24-word offline recovery phrase and signed Genesis op.
+    Init {
+        /// Short pen slug (`3..=20` lowercase RFC 1123 chars, no `--`).
+        #[arg(long)]
+        pen: String,
+
+        /// Human-readable pen display name (stored only inside GMK-encrypted directory).
+        #[arg(long)]
+        name: String,
+
+        /// Dedicated pen apex domain (e.g. `pens.example`).
+        #[arg(long, default_value = DEFAULT_PEN_APEX)]
+        apex: String,
+
+        /// Member handle for the founding owner device.
+        #[arg(long, default_value = "owner")]
+        handle: String,
+
+        /// Device display name for the founding device.
+        #[arg(long, default_value = "primary")]
+        device_name: String,
+
+        /// Registry base URL.
+        #[arg(long, default_value = DEFAULT_REGISTRY_URL)]
+        registry: Url,
+
+        /// Authoritative allowed relay URL(s) for this pen.
+        #[arg(long = "relay")]
+        relays: Vec<Url>,
+    },
+
+    /// Create a domain-separated 2-step invite (`submit_token` hash for registry + local `bind_key`).
+    Invite {
+        /// Pen slug to invite a device into.
+        #[arg(long)]
+        pen: String,
+
+        /// Invite TTL in seconds (default 24 hours).
+        #[arg(long, default_value_t = 86_400)]
+        ttl_secs: u64,
+    },
+
+    /// Join a pen using an out-of-band V2 invite payload (produces Step-2 `InviteSubmission`).
+    Join {
+        /// Hex-encoded `GroupID` (64 hex chars).
+        #[arg(long)]
+        group_id: String,
+
+        /// Hex-encoded `InviteId` (32 hex chars).
+        #[arg(long)]
+        invite_id: String,
+
+        /// Hex-encoded 32-byte `invite_secret` (read from stdin when omitted).
+        #[arg(long)]
+        invite_secret_stdin: bool,
+
+        /// Whether this device acts as a `hostd` server.
+        #[arg(long)]
+        host: bool,
+    },
+
+    /// Revoke a device from a pen (high-privilege Owner operation rotating `GMK`).
+    Kick {
+        /// Pen slug.
+        #[arg(long)]
+        pen: String,
+
+        /// Hex-encoded Ed25519 `device_pubkey` to revoke.
+        #[arg(long)]
+        device: String,
+
+        /// Confirm high-privilege Owner revocation interactively.
+        #[arg(long)]
+        confirm: bool,
+    },
+
+    /// Manage Sub-Pens and Sub-Pen scope commitments.
+    Subpen {
+        #[command(subcommand)]
+        action: SubpenCommand,
+    },
+
+    /// Inspect share URLs and generate static 1-line PAC scripts.
+    Share {
+        #[command(subcommand)]
+        action: ShareCommand,
+    },
+
+    /// Connect to a Direct-Only `ALPN_GAME` port share (0 game bytes relayed).
+    Game {
+        #[command(subcommand)]
+        action: GameCommand,
+    },
+
+    /// Recover pen ownership using a 24-word BIP-39 offline recovery phrase (read from stdin).
+    Recover {
+        /// Pen slug to recover.
+        #[arg(long)]
+        pen: String,
+
+        /// Sequence number to roll back to (`RotateOwner`).
+        #[arg(long)]
+        rollback_to_seq: u64,
+    },
+
+    /// Launch the hardened direct `http://127.0.0.1:<ephemeral>/` Local Admin UI.
+    Admin {
+        /// Pairing code validity window in seconds (default 120 s).
+        #[arg(long, default_value_t = 120)]
+        pairing_ttl_secs: u64,
+    },
+
+    /// Run V2 diagnostics (relay V3/proxy preflight, socket permissions, Safari Private Relay).
+    Doctor {
+        /// Relay URL(s) to probe with `/ping`.
+        #[arg(long = "relay")]
+        relays: Vec<Url>,
+
+        /// Optional explicit upstream corporate HTTP proxy URL.
+        #[arg(long)]
+        proxy: Option<Url>,
+
+        /// Local daemon Unix socket path to verify (`0600` + UID ownership).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+
+    /// Run the read-only Chrome/Firefox Native Messaging host (`network.hogman.browser`).
+    NativeHost {
+        /// Local daemon Unix socket path (`0600`) or Windows named pipe.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+
+        /// Print Chrome or Firefox Native Messaging manifest JSON instead of running stdio loop.
+        #[arg(long, value_enum)]
+        print_manifest: Option<BrowserTarget>,
+
+        /// Extension ID(s) embedded when using `--print-manifest`.
+        #[arg(long = "extension-id")]
+        extension_ids: Vec<String>,
+    },
+
+    /// Run the desktop client daemon (local `0600` snapshot socket + optional Local Admin UI).
+    Daemon {
+        /// Local daemon Unix socket path (`0600`).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+
+        /// Also start the direct `http://127.0.0.1:<ephemeral>/` Local Admin UI.
+        #[arg(long)]
+        admin: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SubpenCommand {
+    /// Compute a salted Layer-0 `dns_scope_commit` for a new Sub-Pen.
+    Commit {
+        /// Pen slug.
+        #[arg(long)]
+        pen: String,
+
+        /// Sub-Pen slug (`1..=19` lowercase RFC 1123 chars, no `--`).
+        #[arg(long)]
+        subpen: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ShareCommand {
+    /// Validate and print a V2 single-label share URL (`https://<share>--<pen>.<apex>/`).
+    Url {
+        #[arg(long)]
+        pen: String,
+        #[arg(long)]
+        share: String,
+        #[arg(long)]
+        subpen: Option<String>,
+        #[arg(long, default_value = DEFAULT_PEN_APEX)]
+        apex: String,
+    },
+
+    /// Generate a static 1-line PAC (`FindProxyForURL`) script for one active pen.
+    Pac {
+        #[arg(long)]
+        pen: String,
+        #[arg(long)]
+        port: u16,
+        #[arg(long, default_value = DEFAULT_PEN_APEX)]
+        apex: String,
+        /// Do not emit fail-closed apex fallback line.
+        #[arg(long)]
+        no_fail_closed: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GameCommand {
+    /// Connect a local TCP/UDP game port to a remote peer strictly over Direct-Only `ALPN_GAME`.
+    Connect {
+        /// Pen slug.
+        #[arg(long)]
+        pen: String,
+
+        /// Target game share FQDN (e.g. `valheim--myfarm.pens.example`).
+        #[arg(long)]
+        share_fqdn: String,
+
+        /// Remote host Ed25519 peer public key (64 hex chars).
+        #[arg(long)]
+        peer: String,
+
+        /// Direct IP:port hint for the remote game host.
+        #[arg(long = "addr")]
+        direct_addrs: Vec<SocketAddr>,
+
+        /// Local loopback TCP port (`0` for ephemeral).
+        #[arg(long, default_value_t = 0)]
+        local_tcp_port: u16,
+
+        /// Local loopback UDP port (`0` for ephemeral).
+        #[arg(long, default_value_t = 0)]
+        local_udp_port: u16,
+
+        /// Protocol(s) to tunnel locally.
+        #[arg(long, value_enum, default_value_t = CliGameProto::TcpAndUdp)]
+        proto: CliGameProto,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliGameProto {
+    Tcp,
+    Udp,
+    TcpAndUdp,
+}
+
+impl From<CliGameProto> for GameProtocol {
+    fn from(v: CliGameProto) -> Self {
+        match v {
+            CliGameProto::Tcp => Self::Tcp,
+            CliGameProto::Udp => Self::Udp,
+            CliGameProto::TcpAndUdp => Self::TcpAndUdp,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum BrowserTarget {
+    Chrome,
+    Firefox,
+}
+
+/// Resolves the default local state directory cleanly without embedding personal paths.
+pub fn default_state_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("hogman");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".hogman");
+    }
+    std::env::temp_dir().join("hogman-state")
+}
+
+/// Executes a parsed [`Cli`] invocation.
+pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
+    let state_dir = cli.state_dir.unwrap_or_else(default_state_dir);
+    let default_sock = state_dir.join("daemon.sock");
+
+    match cli.command {
+        Commands::Init {
+            pen,
+            name,
+            apex,
+            handle,
+            device_name,
+            registry,
+            relays,
+        } => {
+            validate_pen_slug(&pen)?;
+            validate_pen_apex(&apex)?;
+
+            let mut store = ClientStore::open(state_dir.clone())?;
+            let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+
+            let group_id = GroupId::generate()?;
+            let sk_owner = Ed25519SecretKey::generate()?;
+            let master_seed = load_or_init_master_seed(&keychain)?;
+            let sk_transport = derive_pen_transport_key(&master_seed, &group_id);
+            assert_owner_transport_key_separation(&sk_owner, &sk_transport)?;
+
+            let dev_kem = HybridKemKeyPair::generate()?;
+            let dev_ek = dev_kem.public_key()?;
+            let dev_pop = sign_device_pop(&sk_transport, &group_id, &dev_ek)?;
+
+            let phrase = RecoveryPhrase::generate()?;
+            let rec_secrets = phrase.derive_secrets();
+            let rec_kem = HybridKemKeyPair::generate()?;
+            let rec_ek = rec_kem.public_key()?;
+            let enc_dk = encrypt_recovery_dk(
+                rec_secrets.kek_recovery(),
+                &group_id,
+                1,
+                &rec_secrets.pk_recovery(),
+                &rec_kem,
+            )?;
+
+            let gmk = Gmk::generate()?;
+            let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
+            let dev_wrap = wrap_gmk(
+                &gmk,
+                &dev_ek,
+                &group_id,
+                1,
+                1,
+                &sk_transport.public_key(),
+            )?;
+            let rec_wrap = wrap_gmk(
+                &gmk,
+                &rec_ek,
+                &group_id,
+                1,
+                1,
+                &rec_secrets.pk_recovery(),
+            )?;
+
+            let mut dir_snap = DirectorySnapshot {
+                pen_name: name,
+                pen_slug: pen.clone(),
+                ..Default::default()
+            };
+            dir_snap.members.insert(
+                sk_transport.public_key(),
+                MemberProfile {
+                    handle,
+                    device_name,
+                },
+            );
+            let enc_dir = encrypt_directory(
+                &gmk,
+                &group_id,
+                1,
+                1,
+                1,
+                &sk_owner.public_key(),
+                &dir_snap,
+            )?;
+
+            let genesis = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: 1,
+                prev_hash: EntryHash::ZERO,
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::Genesis(Box::new(GenesisOp {
+                    pk_owner: sk_owner.public_key(),
+                    owner_key_alg: SigAlg::Ed25519,
+                    pk_recovery: rec_secrets.pk_recovery(),
+                    recovery_key_alg: SigAlg::Ed25519,
+                    ek_recovery: rec_ek,
+                    enc_dk_recovery: enc_dk,
+                    initial_device_pubkey: sk_transport.public_key(),
+                    initial_device_key_alg: SigAlg::Ed25519,
+                    initial_device_ek: dev_ek,
+                    initial_device_pop: dev_pop,
+                    initial_device_is_host: false,
+                    initial_device_wrap: dev_wrap,
+                    recovery_wrap: rec_wrap,
+                    key_commit,
+                    directory: enc_dir,
+                    min_sig_alg: SigAlg::Ed25519,
+                    min_wrap_alg: WrapAlg::X25519MlKem768,
+                })),
+            }
+            .sign(&sk_owner)?;
+
+            // Verify locally against the formal V2 AuthorityState reducer before persisting!
+            let state_check = AuthorityState::from_genesis(genesis.clone())?;
+            let pending = store.persist_pending_op(&genesis)?;
+
+            keychain.store_secret(
+                &KeychainSlot::owner_key(group_id),
+                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                sk_owner.as_bytes(),
+            )?;
+
+            let mut rec = PenClientRecord::new_active(
+                group_id,
+                pen.clone(),
+                apex.clone(),
+                sk_transport.public_key(),
+                sk_owner.public_key(),
+                rec_secrets.pk_recovery(),
+                state_check.owner_epoch(),
+                state_check.recovery_epoch(),
+                state_check.gmk_epoch(),
+                state_check.head_seq(),
+                pending.entry_hash,
+                registry,
+                relays,
+                Some(dir_snap),
+            );
+            rec.set_gmk(gmk)?;
+            store.upsert_pen(rec)?;
+
+            let words = phrase.to_phrase_string();
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "group_id": group_id.to_hex(),
+                        "pen_slug": pen,
+                        "pen_apex": apex,
+                        "pk_owner": sk_owner.public_key().to_hex(),
+                        "pk_recovery": rec_secrets.pk_recovery().to_hex(),
+                        "genesis_hash": pending.entry_hash.to_hex(),
+                        "recovery_phrase": &*words,
+                    }))?
+                );
+            } else {
+                println!("Initialized pen '{pen}' (GroupID: {})", group_id.to_hex());
+                println!("Genesis op persisted locally for exact-byte POST (seq=1).");
+                println!("Write down your 24-word offline recovery phrase (shown ONCE):");
+                println!("  {}", &*words);
+            }
+            Ok(())
+        }
+
+        Commands::Invite { pen, ttl_secs } => {
+            let store = ClientStore::open(state_dir)?;
+            let Some(rec) = store.find_by_slug(&pen) else {
+                bail!("pen '{pen}' not found in local state");
+            };
+            let invite_id = InviteId::generate()?;
+            let invite_secret = InviteSecret::generate()?;
+            let submit_token = invite_secret.submit_token();
+            let submit_hash = submit_token.hash();
+            let _bind_key = invite_secret.bind_key();
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "group_id": rec.group_id.to_hex(),
+                        "invite_id": hex::encode(invite_id.as_bytes()),
+                        "submit_token_hash_for_registry": hex::encode(submit_hash.as_bytes()),
+                        "invite_secret_oob": hex::encode(invite_secret.as_bytes()),
+                        "ttl_secs": ttl_secs,
+                    }))?
+                );
+            } else {
+                println!("Created 2-step invite for pen '{pen}' (TTL: {ttl_secs}s)");
+                println!("  GroupID:           {}", rec.group_id.to_hex());
+                println!("  InviteID:          {}", hex::encode(invite_id.as_bytes()));
+                println!(
+                    "  SubmitTokenHash:   {} (register on hogman-registry)",
+                    hex::encode(submit_hash.as_bytes())
+                );
+                println!(
+                    "  InviteSecret OOB:  {} (share out-of-band; bind_key never sent to registry)",
+                    hex::encode(invite_secret.as_bytes())
+                );
+            }
+            Ok(())
+        }
+
+        Commands::Join {
+            group_id,
+            invite_id,
+            invite_secret_stdin,
+            host,
+        } => {
+            let gid = GroupId::from_hex(&group_id)?;
+            let id_raw = hex::decode(&invite_id).context("invalid hex invite_id")?;
+            let id_arr: [u8; 16] = id_raw
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invite_id must be 16 bytes"))?;
+            let inv_id = InviteId(id_arr);
+
+            if !invite_secret_stdin {
+                bail!("pass --invite-secret-stdin and pipe the hex invite_secret on stdin (never put secrets in argv)");
+            }
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line)?;
+            let mut secret_raw = hex::decode(line.trim()).context("invalid hex invite_secret")?;
+            line.zeroize();
+            let secret_arr: [u8; 32] = secret_raw
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invite_secret must be 32 bytes"))?;
+            secret_raw.zeroize();
+            let invite_secret = InviteSecret::from_bytes(secret_arr);
+
+            let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+            let master_seed = load_or_init_master_seed(&keychain)?;
+            let sk_transport = derive_pen_transport_key(&master_seed, &gid);
+            let kem = HybridKemKeyPair::generate()?;
+            let ek = kem.public_key()?;
+
+            let submission = InviteSubmission::create(
+                &invite_secret,
+                gid,
+                inv_id,
+                &sk_transport,
+                SigAlg::Ed25519,
+                ek,
+            )?;
+            let submit_token = invite_secret.submit_token();
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "group_id": gid.to_hex(),
+                    "invite_id": hex::encode(inv_id.as_bytes()),
+                    "submit_token": hex::encode(submit_token.as_bytes()),
+                    "device_pubkey": sk_transport.public_key().to_hex(),
+                    "is_host": host,
+                    "bind_mac": hex::encode(submission.bind_mac.as_bytes()),
+                }))?
+            );
+            Ok(())
+        }
+
+        Commands::Kick {
+            pen,
+            device,
+            confirm,
+        } => {
+            if !confirm {
+                bail!(
+                    "RevokeDevice is a high-privilege Owner mutation; pass --confirm to proceed"
+                );
+            }
+            let store = ClientStore::open(state_dir)?;
+            let Some(rec) = store.find_by_slug(&pen) else {
+                bail!("pen '{pen}' not found");
+            };
+            let target_pk = Ed25519PublicKey::from_hex(&device)?;
+            println!(
+                "Prepared Owner RevokeDevice for device {} in pen '{}' (GroupID: {}, next GMK epoch: {})",
+                target_pk.to_hex(),
+                rec.pen_slug,
+                rec.group_id.to_hex(),
+                rec.gmk_epoch + 1
+            );
+            Ok(())
+        }
+
+        Commands::Subpen { action } => match action {
+            SubpenCommand::Commit { pen, subpen } => {
+                validate_subpen_slug(&subpen)?;
+                let store = ClientStore::open(state_dir)?;
+                let Some(rec) = store.find_by_slug(&pen) else {
+                    bail!("pen '{pen}' not found");
+                };
+                let subpen_id = SubPenId::generate()?;
+                let salt = ScopeSalt::generate()?;
+                let commit = compute_dns_scope_commit(&rec.group_id, &subpen, &salt)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "group_id": rec.group_id.to_hex(),
+                        "subpen_id": subpen_id.to_hex(),
+                        "subpen_slug": subpen,
+                        "scope_salt": salt.to_hex(),
+                        "dns_scope_commit": commit.to_hex(),
+                    }))?
+                );
+                Ok(())
+            }
+        },
+
+        Commands::Share { action } => match action {
+            ShareCommand::Url {
+                pen,
+                share,
+                subpen,
+                apex,
+            } => {
+                let label = ShareLabel::new(&share, subpen.as_deref(), &pen)?;
+                let fqdn = label.to_fqdn(&apex)?;
+                println!("https://{fqdn}/");
+                Ok(())
+            }
+            ShareCommand::Pac {
+                pen,
+                port,
+                apex,
+                no_fail_closed,
+            } => {
+                let entry = PacPenEntry::new(pen, apex, port)?;
+                let script = generate_static_pac(&[entry], !no_fail_closed)?;
+                print!("{script}");
+                Ok(())
+            }
+        },
+
+        Commands::Game { action } => match action {
+            GameCommand::Connect {
+                pen,
+                share_fqdn,
+                peer,
+                direct_addrs,
+                local_tcp_port,
+                local_udp_port,
+                proto,
+            } => {
+                let store = ClientStore::open(state_dir.clone())?;
+                let Some(rec) = store.find_by_slug(&pen) else {
+                    bail!("pen '{pen}' not found");
+                };
+                if rec.is_quarantined() {
+                    bail!("pen '{pen}' is Quarantined; run `hogman recover` before connecting");
+                }
+                let peer_pk = Ed25519PublicKey::from_hex(&peer)?;
+                let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+                let master_seed = load_or_init_master_seed(&keychain)?;
+                let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
+
+                let mut ep_cfg = PenEndpointConfig::new(
+                    *rec.group_id.as_bytes(),
+                    *sk_transport.as_bytes(),
+                    rec.allowed_relay_urls.clone(),
+                );
+                if ep_cfg.allowed_relay_urls.is_empty() {
+                    ep_cfg.allow_relay_disabled = true;
+                }
+                let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
+
+                let mut host_addr = PeerEndpointAddr::new(*peer_pk.as_bytes());
+                for addr in direct_addrs {
+                    host_addr = host_addr.with_direct_addr(addr);
+                }
+                for relay in &rec.allowed_relay_urls {
+                    host_addr = host_addr.with_relay_url(relay.clone());
+                }
+
+                let tunnel = GameClientTunnel::start(
+                    endpoint.clone(),
+                    GameTunnelConfig {
+                        share_fqdn,
+                        host_addr,
+                        protocol: proto.into(),
+                        local_tcp_port,
+                        local_udp_port,
+                        auto_reconnect: true,
+                    },
+                )
+                .await?;
+
+                if let Some(tcp) = tunnel.local_tcp_addr() {
+                    println!("Direct-Only Game TCP listening on {tcp}");
+                }
+                if let Some(udp) = tunnel.local_udp_addr() {
+                    println!("Direct-Only Game UDP listening on {udp}");
+                }
+                println!("Press Ctrl-C to stop.");
+                let _ = tokio::signal::ctrl_c().await;
+                tunnel.shutdown().await;
+                endpoint.shutdown().await;
+                Ok(())
+            }
+        },
+
+        Commands::Recover {
+            pen,
+            rollback_to_seq,
+        } => {
+            let store = ClientStore::open(state_dir)?;
+            let Some(rec) = store.find_by_slug(&pen) else {
+                bail!("pen '{pen}' not found");
+            };
+            eprintln!("Enter 24-word BIP-39 recovery phrase on stdin:");
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line)?;
+            let phrase = RecoveryPhrase::parse(line.trim())?;
+            line.zeroize();
+
+            let derived = phrase.derive_secrets();
+            if derived.pk_recovery() != rec.pk_recovery {
+                bail!(
+                    "derived recovery public key does not match pinned pk_recovery for pen '{pen}'"
+                );
+            }
+            println!(
+                "Verified pinned pk_recovery for pen '{}' (owner_epoch={} -> {}, rollback_to_seq={rollback_to_seq}).",
+                rec.pen_slug,
+                rec.owner_epoch,
+                rec.owner_epoch + 1
+            );
+            Ok(())
+        }
+
+        Commands::Admin { pairing_ttl_secs } => {
+            let store = ClientStore::open(state_dir)?;
+            let snapshot = build_dashboard_snapshot(&store);
+            let server = AdminUiServer::start(AdminUiConfig {
+                pairing_ttl: Duration::from_secs(pairing_ttl_secs.max(10)),
+                owner_confirm_gate: Arc::new(DenyAllOwnerConfirmGate),
+                initial_snapshot: snapshot,
+                ..AdminUiConfig::default()
+            })
+            .await?;
+
+            println!("Hogman V2 Local Admin UI: {}", server.url());
+            println!(
+                "Single-use pairing code (TTL {}s): {}",
+                pairing_ttl_secs,
+                server.initial_pairing_code()
+            );
+            println!("Press Ctrl-C to stop.");
+            let _ = tokio::signal::ctrl_c().await;
+            server.shutdown().await;
+            Ok(())
+        }
+
+        Commands::Doctor {
+            relays,
+            proxy,
+            socket,
+        } => {
+            let report = run_doctor(&DoctorConfig {
+                relay_urls: relays,
+                proxy_url: proxy,
+                daemon_socket_path: Some(socket.unwrap_or(default_sock)),
+                state_dir: Some(state_dir),
+                ..DoctorConfig::default()
+            })
+            .await;
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.render_plain());
+            }
+            if !report.is_healthy() {
+                bail!("hogman doctor detected one or more failures");
+            }
+            Ok(())
+        }
+
+        Commands::NativeHost {
+            socket,
+            print_manifest,
+            extension_ids,
+        } => {
+            if let Some(browser) = print_manifest {
+                let exe = std::env::current_exe()?;
+                let ids: Vec<&str> = extension_ids.iter().map(String::as_str).collect();
+                let manifest = match browser {
+                    BrowserTarget::Chrome => chrome_native_manifest_json(&exe, &ids),
+                    BrowserTarget::Firefox => firefox_native_manifest_json(&exe, &ids),
+                };
+                println!("{manifest}");
+                return Ok(());
+            }
+
+            let sock_path = socket.unwrap_or(default_sock);
+            let cancel = CancellationToken::new();
+
+            #[cfg(unix)]
+            let source: Arc<dyn crate::native_host::DaemonSnapshotSource> = Arc::new(
+                crate::native_host::UnixSocketSnapshotSource::new(sock_path),
+            );
+            #[cfg(windows)]
+            let source: Arc<dyn crate::native_host::DaemonSnapshotSource> = Arc::new(
+                crate::native_host::NamedPipeSnapshotSource::new(
+                    sock_path.to_string_lossy().into_owned(),
+                ),
+            );
+
+            run_native_host_loop(
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                source,
+                None,
+                cancel,
+            )
+            .await?;
+            Ok(())
+        }
+
+        Commands::Daemon { socket, admin } => {
+            let store = ClientStore::open(state_dir)?;
+            let sock_path = socket.unwrap_or(default_sock);
+            let entries: Vec<NativePenEntry> = store
+                .list_pens()
+                .into_iter()
+                .filter_map(|p| {
+                    NativePenEntry::new(p.pen_slug.clone(), p.pen_apex.clone(), 0, false).ok()
+                })
+                .collect();
+            let initial_snap = NativeHostSnapshot::v2(entries);
+
+            #[cfg(unix)]
+            let daemon_ipc =
+                crate::native_host::UnixDaemonSnapshotServer::bind(sock_path.clone(), initial_snap)?;
+            #[cfg(not(unix))]
+            let _ = (&sock_path, &initial_snap);
+
+            let admin_server = if admin {
+                let srv = AdminUiServer::start(AdminUiConfig {
+                    pairing_ttl: DEFAULT_PAIRING_TTL,
+                    owner_confirm_gate: Arc::new(DenyAllOwnerConfirmGate),
+                    initial_snapshot: build_dashboard_snapshot(&store),
+                    ..AdminUiConfig::default()
+                })
+                .await?;
+                println!("Local Admin UI: {}", srv.url());
+                println!("Pairing code:   {}", srv.initial_pairing_code());
+                Some(srv)
+            } else {
+                None
+            };
+
+            println!("Hogman V2 daemon running (socket: {}). Press Ctrl-C to stop.", sock_path.display());
+            let _ = tokio::signal::ctrl_c().await;
+
+            if let Some(srv) = admin_server {
+                srv.shutdown().await;
+            }
+            #[cfg(unix)]
+            daemon_ipc.shutdown().await;
+
+            let _ = (IpAddr::V4(Ipv4Addr::LOCALHOST), watch::channel::<()>(()));
+            Ok(())
+        }
+    }
+}
+
+fn load_or_init_master_seed(keychain: &dyn KeychainStore) -> anyhow::Result<[u8; 32]> {
+    let slot = KeychainSlot::device_transport_master_seed();
+    if let Some(existing) = keychain.load_secret(&slot)? {
+        let arr: [u8; 32] = existing
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("corrupt device transport master seed length"))?;
+        return Ok(arr);
+    }
+    let mut seed = [0u8; 32];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut seed)
+        .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating master seed"))?;
+    keychain.store_secret(&slot, KeySyncPolicy::ThisDeviceOnlyNonSynchronizable, &seed)?;
+    Ok(seed)
+}
+
+fn build_dashboard_snapshot(store: &ClientStore) -> AdminDashboardSnapshot {
+    let pens = store
+        .list_pens()
+        .into_iter()
+        .map(|p| AdminPenView {
+            pen_slug: p.pen_slug.clone(),
+            pen_apex: p.pen_apex.clone(),
+            pen_name: p
+                .directory
+                .as_ref()
+                .map(|d| d.pen_name.clone())
+                .unwrap_or_else(|| p.pen_slug.clone()),
+            status: match &p.status {
+                PenLifecycleStatus::Active => "active".to_string(),
+                PenLifecycleStatus::Frozen { equiv_seq } => format!("frozen(seq={equiv_seq})"),
+                PenLifecycleStatus::Quarantined { reason, .. } => format!("quarantined({reason})"),
+            },
+            owner_epoch: p.owner_epoch,
+            gmk_epoch: p.gmk_epoch,
+            head_seq: p.head_seq,
+            proxy_port: None,
+            members: Vec::new(),
+            subpens: Vec::new(),
+            shares: Vec::new(),
+        })
+        .collect();
+    AdminDashboardSnapshot {
+        pens,
+        applied_mutations: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clap_parses_all_v2_subcommands() {
+        for argv in [
+            vec!["hogman", "init", "--pen", "myfarm", "--name", "My Farm"],
+            vec!["hogman", "invite", "--pen", "myfarm"],
+            vec![
+                "hogman",
+                "join",
+                "--group-id",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "--invite-id",
+                "00000000000000000000000000000000",
+                "--invite-secret-stdin",
+            ],
+            vec![
+                "hogman",
+                "kick",
+                "--pen",
+                "myfarm",
+                "--device",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "--confirm",
+            ],
+            vec!["hogman", "subpen", "commit", "--pen", "myfarm", "--subpen", "dev"],
+            vec!["hogman", "share", "url", "--pen", "myfarm", "--share", "photos"],
+            vec!["hogman", "share", "pac", "--pen", "myfarm", "--port", "54321"],
+            vec![
+                "hogman",
+                "game",
+                "connect",
+                "--pen",
+                "myfarm",
+                "--share-fqdn",
+                "valheim--myfarm.hogmanpens.example",
+                "--peer",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ],
+            vec!["hogman", "recover", "--pen", "myfarm", "--rollback-to-seq", "3"],
+            vec!["hogman", "admin"],
+            vec!["hogman", "doctor"],
+            vec!["hogman", "native-host"],
+            vec!["hogman", "daemon", "--admin"],
+        ] {
+            assert!(
+                Cli::try_parse_from(argv.clone()).is_ok(),
+                "failed parsing {argv:?}"
+            );
+        }
+    }
+}

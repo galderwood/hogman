@@ -4,6 +4,7 @@ import {
   computeEffectiveRoutes,
   isDashboardAllowedInProfile,
   sanitizeNativeSnapshot,
+  shouldWarnMultiPenPrePsl,
 } from "./pac.js";
 import {
   applyBadge,
@@ -145,6 +146,8 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       const computed = computeEffectiveRoutes(snap.pens, prefs);
       nextEntries = computed.entries;
       routes = prefs.paused ? {} : computed.routes;
+      state.pslListed = Boolean(snap.pslListed);
+      state.multiPenWarning = shouldWarnMultiPenPrePsl(nextEntries, { pslListed: state.pslListed });
       dashboardAllowed = isDashboardAllowedInProfile(nextEntries, prefs);
       if (!prefs.paused && dashboardAllowed && snap.adminHost && snap.adminPort > 0) {
         adminRoute = { host: snap.adminHost, port: snap.adminPort };
@@ -154,6 +157,8 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       state.osProxyKind = prefs.lastKnownOSProxyKind;
       state.adminHost = "";
       state.adminPort = 0;
+      state.pslListed = false;
+      state.multiPenWarning = false;
       nextEntries = [];
       routes = {};
       dashboardAllowed = isDashboardAllowedInProfile(nextEntries, prefs);
@@ -200,7 +205,9 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
     // paused, or all pens disabled in this profile): buildPACScript({}) routes
     // pens.hogman.network and *.pens.hogman.network to 127.0.0.1:1 while keeping
     // ordinary browsing DIRECT.
-    const pacData = buildPACScript(routes, adminRoute);
+    const pacData = buildPACScript(routes, adminRoute, {
+      v2EphemeralPorts: Boolean(snap && snap.v2),
+    });
     await chromeApi.proxy.settings.set({
       value: {
         mode: "pac_script",

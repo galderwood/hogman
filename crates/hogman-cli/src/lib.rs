@@ -1,8 +1,21 @@
-//! Hogman V2 desktop client library: blind `CONNECT` PQ SNI-pinning proxy,
-//! direct `127.0.0.1` pairing-code Admin UI with pre-`hyper` `Cookie:` discard
-//! filter, read-only Native Messaging host, game client, and diagnostics.
+//! Hogman V2 desktop client library: hardened blind `CONNECT` PQ SNI-pinning proxy,
+//! direct `http://127.0.0.1:<ephemeral>/` pairing-code Admin UI with pre-`hyper`
+//! streaming `Cookie:` discard filter, read-only Native Messaging host, static 1-line
+//! PAC generator, client state/keychain/quarantine store, direct-only game tunnel
+//! client, and `hogman doctor` diagnostics.
 
 #![forbid(unsafe_code)]
+
+pub mod admin_ui;
+pub mod blind_proxy;
+pub mod cli;
+pub mod cookie_filter;
+pub mod doctor;
+pub mod game_client;
+pub mod native_host;
+pub mod net_bind;
+pub mod pac;
+pub mod state;
 
 use thiserror::Error;
 

@@ -1,0 +1,95 @@
+# Hogman V2 — Zero-Internet 3-Container Sealed Sidecar Topology
+#
+# Security isolation:
+#   1. `app` runs with `network_mode: none` (zero internet or LAN access) and
+#      listens only on loopback (`127.0.0.1:8080`).
+#   2. `hogman-bridge` shares `app`'s zero-internet network namespace
+#      (`network_mode: "service:app"`), binds a private `0700`/`0600` Unix
+#      socket owned by UID `65532:65532`, verifies `SO_PEERCRED` UID `65532`,
+#      and forwards streams strictly to `127.0.0.1:8080`.
+#   3. `hogman-sidecar` has pen/internet egress, connects to `/run/hogman-in/app.sock`
+#      with `O_NOFOLLOW` + `SO_PEERCRED` verification, terminates single-SAN TLS
+#      with RFC 9113 Triple-Lock, and exposes the app only to authorized pen members.
+#
+# Direct Unix-socket apps (optional 2-container variant):
+#   If your app speaks HTTP directly over a Unix socket under a different UID,
+#   pass `--shared-gid <gid>` (0750 dir / 0660 socket) and configure
+#   `access_mode: { "mode": "shared_gid", "gid": <gid> }` + `peer_cred_policy`
+#   in `/etc/hogman/hostd.json`.
+
+services:
+  app:
+    # Replace with any unmodified web application listening on 127.0.0.1:8080.
+    image: ghcr.io/example/internal-app:latest
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+
+  hogman-bridge:
+    image: hogman-sidecar:v2
+    network_mode: "service:app"
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - bridge
+      - --listen-unix
+      - /run/hogman-in/app.sock
+      - --forward-tcp
+      - 127.0.0.1:8080
+      - --peer-uid
+      - "65532"
+    volumes:
+      - hogman_sock:/run/hogman-in
+    healthcheck:
+      test:
+        - CMD
+        - /hogman-hostd
+        - bridge
+        - --check-unix
+        - /run/hogman-in/app.sock
+        - --peer-uid
+        - "65532"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
+
+  hogman-sidecar:
+    image: hogman-sidecar:v2
+    depends_on:
+      hogman-bridge:
+        condition: service_healthy
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - sidecar
+      - --config
+      - /etc/hogman/hostd.json
+    # Optional: override the baked Mozilla CA bundle with a fresh host CA bundle
+    # or corporate inspection CA (always takes precedence over baked CAs):
+    # environment:
+    #   SSL_CERT_FILE: /etc/hogman/ca-certificates.crt
+    volumes:
+      - hogman_sock:/run/hogman-in
+      - hogman_state:/var/lib/hogman
+      - ./hostd.json:/etc/hogman/hostd.json:ro
+      # - /etc/ssl/certs/ca-certificates.crt:/etc/hogman/ca-certificates.crt:ro
+
+volumes:
+  # Private 0700 Unix-socket directory shared strictly between bridge and sidecar.
+  hogman_sock:
+  # Persistent state directory for single-SAN ACME certificates and authority log.
+  hogman_state:

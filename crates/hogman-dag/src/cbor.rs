@@ -1,0 +1,381 @@
+//! Strict deterministic RFC 8949 CBOR codec over `ciborium`.
+//!
+//! Enforces the Hogman V2 Layer-0 canonicalization contract:
+//! - Deterministic shortest-length integer encoding and definite-length items only
+//! - Map keys sorted strictly in RFC 8949 §4.2.1 bytewise lexicographic order of
+//!   their deterministic encodings (and integer-only keys for Layer-0 protocol objects)
+//! - Floats, CBOR tags (including bignum tags), indefinite-length items, duplicate
+//!   map keys, `undefined` simple values, excessive nesting, and trailing bytes are
+//!   all rejected fail-closed
+//! - Decode-time canonical round-trip check: every decoded CBOR payload is
+//!   re-encoded canonically and rejected unless `canonical_bytes == input_bytes`
+//! - Unsigned entry hashing: `BLAKE3("hogman-v2-entry-hash" || canonical_bytes)`
+
+use std::collections::BTreeMap;
+
+use ciborium::Value;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::{DagError, ENTRY_HASH_DOMAIN, Result};
+
+/// Maximum permitted CBOR container nesting depth to bound recursion on untrusted input.
+pub const MAX_CBOR_DEPTH: usize = 32;
+
+/// Minimum integer representable in CBOR major type 1 without a bignum tag (`-2^64`).
+const CBOR_MIN_NON_TAGGED_INT: i128 = -(1i128 << 64);
+/// Maximum integer representable in CBOR major type 0 without a bignum tag (`2^64 - 1`).
+const CBOR_MAX_NON_TAGGED_INT: i128 = u64::MAX as i128;
+
+/// Trait implemented by Hogman V2 wire structs that serialize as compact,
+/// canonical integer-keyed RFC 8949 CBOR maps.
+pub trait CanonicalCbor: Sized {
+    /// Converts `self` into an integer-keyed `ciborium::Value`.
+    fn to_cbor_value(&self) -> Result<Value>;
+
+    /// Decodes `Self` from a validated integer-keyed `ciborium::Value`.
+    fn from_cbor_value(value: &Value) -> Result<Self>;
+
+    /// Encodes `self` into canonical RFC 8949 CBOR bytes with integer map keys.
+    fn to_canonical_cbor(&self) -> Result<Vec<u8>> {
+        let value = self.to_cbor_value()?;
+        encode_canonical_value_int_keys(&value)
+    }
+
+    /// Decodes `Self` from canonical RFC 8949 CBOR bytes with integer map keys,
+    /// enforcing the full decode-time canonical round-trip byte equality check.
+    fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
+        let value = decode_canonical_value_int_keys(bytes)?;
+        Self::from_cbor_value(&value)
+    }
+}
+
+/// Computes the domain-separated Layer-0 unsigned entry hash:
+/// `BLAKE3("hogman-v2-entry-hash" || canonical_unsigned_body_bytes)`.
+pub fn entry_hash(canonical_unsigned_body_bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(ENTRY_HASH_DOMAIN);
+    hasher.update(canonical_unsigned_body_bytes);
+    *hasher.finalize().as_bytes()
+}
+
+/// Canonicalizes a [`Value`] recursively according to RFC 8949 §4.2.1.
+///
+/// Rejects floats, CBOR tags, bignums outside major types 0/1, duplicate map keys,
+/// nesting deeper than [`MAX_CBOR_DEPTH`], and (when `require_int_keys` is `true`)
+/// any map key that is not an integer.
+pub fn canonicalize_value(value: Value, require_int_keys: bool) -> Result<Value> {
+    canonicalize_value_inner(value, require_int_keys, 0)
+}
+
+fn canonicalize_value_inner(
+    value: Value,
+    require_int_keys: bool,
+    depth: usize,
+) -> Result<Value> {
+    if depth > MAX_CBOR_DEPTH {
+        return Err(DagError::CanonicalCbor(format!(
+            "CBOR nesting depth exceeds maximum {MAX_CBOR_DEPTH}"
+        )));
+    }
+
+    match value {
+        Value::Float(_) => Err(DagError::CanonicalCbor(
+            "floating-point values are forbidden in canonical CBOR".to_owned(),
+        )),
+        Value::Tag(tag, _) => Err(DagError::CanonicalCbor(format!(
+            "CBOR tag {tag} is forbidden in canonical CBOR"
+        ))),
+        Value::Integer(int) => {
+            let v = i128::from(int);
+            if !(CBOR_MIN_NON_TAGGED_INT..=CBOR_MAX_NON_TAGGED_INT).contains(&v) {
+                return Err(DagError::CanonicalCbor(
+                    "integer exceeds 64-bit CBOR major type 0/1 range (bignum tags forbidden)"
+                        .to_owned(),
+                ));
+            }
+            Ok(Value::Integer(int))
+        }
+        Value::Bytes(_) | Value::Text(_) | Value::Bool(_) | Value::Null => Ok(value),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(canonicalize_value_inner(item, require_int_keys, depth + 1)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Map(entries) => {
+            let mut encoded_entries: Vec<(Vec<u8>, Value, Value)> =
+                Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                if require_int_keys && !matches!(k, Value::Integer(_)) {
+                    return Err(DagError::CanonicalCbor(
+                        "non-integer map key is forbidden in integer-keyed canonical CBOR"
+                            .to_owned(),
+                    ));
+                }
+                let k_canon = canonicalize_value_inner(k, require_int_keys, depth + 1)?;
+                let v_canon = canonicalize_value_inner(v, require_int_keys, depth + 1)?;
+                let k_bytes = serialize_raw_value(&k_canon)?;
+                encoded_entries.push((k_bytes, k_canon, v_canon));
+            }
+
+            // RFC 8949 §4.2.1 Core Deterministic Encoding: sort map keys in bytewise
+            // lexicographic order of their deterministic encodings.
+            encoded_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for pair in encoded_entries.windows(2) {
+                if pair[0].0 == pair[1].0 {
+                    return Err(DagError::CanonicalCbor(
+                        "duplicate map key in canonical CBOR".to_owned(),
+                    ));
+                }
+            }
+
+            let sorted = encoded_entries
+                .into_iter()
+                .map(|(_, k, v)| (k, v))
+                .collect();
+            Ok(Value::Map(sorted))
+        }
+        _ => Err(DagError::CanonicalCbor(
+            "unsupported CBOR value variant".to_owned(),
+        )),
+    }
+}
+
+fn serialize_raw_value(value: &Value) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    ciborium::ser::into_writer(value, &mut buf)
+        .map_err(|e| DagError::CanonicalCbor(format!("CBOR serialization failed: {e}")))?;
+    Ok(buf)
+}
+
+/// Encodes a [`Value`] into strict RFC 8949 §4.2.1 canonical CBOR bytes.
+pub fn encode_canonical_value(value: &Value) -> Result<Vec<u8>> {
+    let canon = canonicalize_value(value.clone(), false)?;
+    serialize_raw_value(&canon)
+}
+
+/// Encodes a [`Value`] into strict RFC 8949 §4.2.1 canonical CBOR bytes,
+/// requiring every map key at every nesting level to be an integer.
+pub fn encode_canonical_value_int_keys(value: &Value) -> Result<Vec<u8>> {
+    let canon = canonicalize_value(value.clone(), true)?;
+    serialize_raw_value(&canon)
+}
+
+/// Decodes `input` into a [`Value`], enforcing all canonical CBOR constraints
+/// and the fail-closed round-trip byte equality check (`canonical_bytes == input`).
+pub fn decode_canonical_value(input: &[u8]) -> Result<Value> {
+    decode_canonical_value_inner(input, false)
+}
+
+/// Decodes `input` into a [`Value`] with integer-only map keys, enforcing all
+/// canonical CBOR constraints and the round-trip byte equality check.
+pub fn decode_canonical_value_int_keys(input: &[u8]) -> Result<Value> {
+    decode_canonical_value_inner(input, true)
+}
+
+fn decode_canonical_value_inner(input: &[u8], require_int_keys: bool) -> Result<Value> {
+    if input.is_empty() {
+        return Err(DagError::CanonicalCbor("empty CBOR input".to_owned()));
+    }
+
+    let mut cursor = input;
+    let parsed: Value = ciborium::de::from_reader(&mut cursor)
+        .map_err(|e| DagError::CanonicalCbor(format!("CBOR parse failed: {e}")))?;
+
+    if !cursor.is_empty() {
+        return Err(DagError::CanonicalCbor(format!(
+            "trailing bytes after CBOR item ({} extra byte(s))",
+            cursor.len()
+        )));
+    }
+
+    let canon = canonicalize_value(parsed, require_int_keys)?;
+    let reencoded = serialize_raw_value(&canon)?;
+
+    if reencoded.as_slice() != input {
+        return Err(DagError::CanonicalCbor(
+            "non-canonical CBOR encoding rejected by round-trip byte check".to_owned(),
+        ));
+    }
+
+    Ok(canon)
+}
+
+/// Serializes any [`Serialize`] value into canonical RFC 8949 CBOR bytes.
+pub fn encode_canonical<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let cbor_val = Value::serialized(value)
+        .map_err(|e| DagError::CanonicalCbor(format!("failed converting value to CBOR: {e}")))?;
+    encode_canonical_value(&cbor_val)
+}
+
+/// Deserializes any [`DeserializeOwned`] value from canonical RFC 8949 CBOR bytes,
+/// verifying canonical encoding before deserializing into `T`.
+pub fn decode_canonical<T: DeserializeOwned>(input: &[u8]) -> Result<T> {
+    let canon = decode_canonical_value(input)?;
+    canon
+        .deserialized()
+        .map_err(|e| DagError::CanonicalCbor(format!("failed decoding CBOR value: {e}")))
+}
+
+/// Constructs an integer CBOR [`Value`] from a `u64`.
+#[inline]
+pub fn cbor_u64(v: u64) -> Value {
+    Value::Integer(v.into())
+}
+
+/// Constructs an integer CBOR [`Value`] from a `u16`.
+#[inline]
+pub fn cbor_u16(v: u16) -> Value {
+    Value::Integer(v.into())
+}
+
+/// Constructs a byte-string CBOR [`Value`].
+#[inline]
+pub fn cbor_bytes(bytes: impl Into<Vec<u8>>) -> Value {
+    Value::Bytes(bytes.into())
+}
+
+/// Constructs a text-string CBOR [`Value`].
+#[inline]
+pub fn cbor_text(s: impl Into<String>) -> Value {
+    Value::Text(s.into())
+}
+
+/// Helper for building integer-keyed CBOR maps cleanly.
+#[derive(Debug, Default)]
+pub struct CborMapBuilder {
+    entries: Vec<(Value, Value)>,
+}
+
+impl CborMapBuilder {
+    /// Creates an empty integer-keyed CBOR map builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a `(key, value)` pair into the map.
+    pub fn insert(&mut self, key: u64, value: Value) -> &mut Self {
+        self.entries.push((cbor_u64(key), value));
+        self
+    }
+
+    /// Inserts `(key, value)` only when `value` is `Some`.
+    pub fn insert_opt(&mut self, key: u64, value: Option<Value>) -> &mut Self {
+        if let Some(v) = value {
+            self.entries.push((cbor_u64(key), v));
+        }
+        self
+    }
+
+    /// Finalizes the map as a `Value::Map`.
+    pub fn build(self) -> Value {
+        Value::Map(self.entries)
+    }
+}
+
+/// Strict reader for integer-keyed CBOR maps that rejects missing required fields,
+/// non-unsigned keys, duplicate keys, and unexpected/unknown fields.
+#[derive(Debug)]
+pub struct CborMapReader<'a> {
+    fields: BTreeMap<u64, &'a Value>,
+}
+
+impl<'a> CborMapReader<'a> {
+    /// Wraps a `Value::Map` whose keys are unsigned integers.
+    pub fn new(value: &'a Value) -> Result<Self> {
+        let Some(entries) = value.as_map() else {
+            return Err(DagError::CanonicalCbor("expected CBOR map".to_owned()));
+        };
+        let mut fields = BTreeMap::new();
+        for (k, v) in entries {
+            let key = expect_u64(k)?;
+            if fields.insert(key, v).is_some() {
+                return Err(DagError::CanonicalCbor(format!(
+                    "duplicate integer map key {key}"
+                )));
+            }
+        }
+        Ok(Self { fields })
+    }
+
+    /// Consumes a required integer key or returns an error if absent.
+    pub fn take_required(&mut self, key: u64) -> Result<&'a Value> {
+        self.fields
+            .remove(&key)
+            .ok_or_else(|| DagError::CanonicalCbor(format!("missing required map key {key}")))
+    }
+
+    /// Consumes an optional integer key if present.
+    pub fn take_optional(&mut self, key: u64) -> Option<&'a Value> {
+        self.fields.remove(&key)
+    }
+
+    /// Ensures no unconsumed/unknown keys remain in the map.
+    pub fn finish(self) -> Result<()> {
+        if let Some((&extra, _)) = self.fields.iter().next() {
+            return Err(DagError::CanonicalCbor(format!(
+                "unexpected unknown CBOR map key {extra}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Extracts a `u64` from a CBOR [`Value`].
+pub fn expect_u64(value: &Value) -> Result<u64> {
+    let Some(int) = value.as_integer() else {
+        return Err(DagError::CanonicalCbor("expected CBOR integer".to_owned()));
+    };
+    u64::try_from(int)
+        .map_err(|_| DagError::CanonicalCbor("CBOR integer out of u64 range".to_owned()))
+}
+
+/// Extracts a `u16` from a CBOR [`Value`].
+pub fn expect_u16(value: &Value) -> Result<u16> {
+    let v = expect_u64(value)?;
+    u16::try_from(v).map_err(|_| DagError::CanonicalCbor("CBOR integer out of u16 range".to_owned()))
+}
+
+/// Extracts a `bool` from a CBOR [`Value`].
+pub fn expect_bool(value: &Value) -> Result<bool> {
+    value
+        .as_bool()
+        .ok_or_else(|| DagError::CanonicalCbor("expected CBOR bool".to_owned()))
+}
+
+/// Extracts a byte slice from a CBOR [`Value`].
+pub fn expect_bytes(value: &Value) -> Result<&[u8]> {
+    value
+        .as_bytes()
+        .map(Vec::as_slice)
+        .ok_or_else(|| DagError::CanonicalCbor("expected CBOR byte string".to_owned()))
+}
+
+/// Extracts a fixed-size byte array `[u8; N]` from a CBOR [`Value`].
+pub fn expect_fixed_bytes<const N: usize>(value: &Value) -> Result<[u8; N]> {
+    let slice = expect_bytes(value)?;
+    slice.try_into().map_err(|_| {
+        DagError::CanonicalCbor(format!(
+            "expected {N}-byte CBOR byte string, got {} bytes",
+            slice.len()
+        ))
+    })
+}
+
+/// Extracts a UTF-8 string slice from a CBOR [`Value`].
+pub fn expect_text(value: &Value) -> Result<&str> {
+    value
+        .as_text()
+        .ok_or_else(|| DagError::CanonicalCbor("expected CBOR text string".to_owned()))
+}
+
+/// Extracts a CBOR array slice from a CBOR [`Value`].
+pub fn expect_array(value: &Value) -> Result<&[Value]> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| DagError::CanonicalCbor("expected CBOR array".to_owned()))
+}

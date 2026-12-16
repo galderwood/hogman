@@ -4,7 +4,7 @@ import {
   HOST_PERMISSION_ORIGINS,
   STORAGE_KEYS,
 } from "./constants.js";
-import { isValidHogmanPort } from "./pac.js";
+import { isValidHogmanPort, shouldWarnMultiPenPrePsl } from "./pac.js";
 import { describePenDetail } from "./state.js";
 
 // createPopupController isolates popup rendering, storage toggles, and IPC
@@ -156,6 +156,7 @@ export function createPopupController(doc, api) {
     const overrideActiveRow = getOptionalById("override-active-row");
     const overrideActiveText = getOptionalById("override-active-text");
     const incognitoRow = doc.getElementById("incognito-row");
+    const multiPenWarningRow = getOptionalById("multi-pen-warning");
     const pauseBtn = doc.getElementById("pause");
     const list = doc.getElementById("pen-list");
     const empty = doc.getElementById("empty");
@@ -190,6 +191,12 @@ export function createPopupController(doc, api) {
     list.textContent = "";
     renderDashboardButton(st);
     const entries = Array.isArray(st.entries) ? st.entries : [];
+    if (multiPenWarningRow) {
+      const showMultiPenWarn =
+        Boolean(st.multiPenWarning) ||
+        shouldWarnMultiPenPrePsl(entries, { pslListed: Boolean(st.pslListed) });
+      multiPenWarningRow.hidden = !showMultiPenWarn;
+    }
     empty.hidden = entries.length > 0 || Boolean(st.nativeError || st.proxyError);
 
     for (const e of entries) {
@@ -240,8 +247,8 @@ export function createPopupController(doc, api) {
 
       const toggle = doc.createElement("input");
       toggle.type = "checkbox";
-      toggle.checked = Boolean(e.allowedByProfile) && !e.deleted;
-      toggle.disabled = Boolean(e.squatted || e.deleted);
+      toggle.checked = Boolean(e.allowedByProfile) && !e.deleted && !e.quarantined;
+      toggle.disabled = Boolean(e.squatted || e.deleted || e.quarantined);
       toggle.title = `Allow ${e.zone} in this browser profile`;
       toggle.setAttribute("aria-label", `Allow ${e.zone} in this browser profile`);
       toggle.onchange = async () => {

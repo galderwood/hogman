@@ -105,6 +105,10 @@ pub struct GameTunnelConfig {
     pub local_tcp_port: u16,
     /// Local loopback UDP port (`0` selects an ephemeral port).
     pub local_udp_port: u16,
+    /// Optional advisory local loopback port (`>= 1024`) from a verified `SignedHostShares`
+    /// game share entry: attempted on `127.0.0.1` when the corresponding explicit port is `0`,
+    /// falling back cleanly to an ephemeral loopback port (`127.0.0.1:0`) on `AddrInUse` (`#4420`).
+    pub advisory_default_port: Option<u16>,
     /// Automatically call `reconnect_game_direct_only` when the direct path drops.
     pub auto_reconnect: bool,
     /// Optional explicit loopback UDP client address to lock replies to (if `None`, locks
@@ -272,6 +276,13 @@ impl GameClientTunnel {
         config: GameTunnelConfig,
         monitor: Option<LiveHostActivityMonitor>,
     ) -> Result<Self> {
+        if let Some(ca) = config.client_addr
+            && !ca.ip().is_loopback()
+        {
+            return Err(NetError::Connection(format!(
+                "refusing non-loopback game --client-addr {ca}; loopback (127.0.0.1 / ::1) ONLY"
+            )));
+        }
         if let Some(ref mon) = monitor
             && let Err(reason) = check_live_host_activity(mon).await
         {
@@ -290,9 +301,10 @@ impl GameClientTunnel {
         }
 
         let tcp_listener = match config.protocol {
-            GameProtocol::Tcp | GameProtocol::TcpAndUdp => {
-                Some(bind_exclusive_loopback(config.local_tcp_port)?)
-            }
+            GameProtocol::Tcp | GameProtocol::TcpAndUdp => Some(bind_loopback_tcp_with_advisory(
+                config.local_tcp_port,
+                config.advisory_default_port,
+            )?),
             GameProtocol::Udp => None,
         };
         let local_tcp_addr = tcp_listener
@@ -302,8 +314,13 @@ impl GameClientTunnel {
 
         let udp_socket = match config.protocol {
             GameProtocol::Udp | GameProtocol::TcpAndUdp => {
-                let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, config.local_udp_port));
-                Some(Arc::new(UdpSocket::bind(bind).await?))
+                Some(Arc::new(
+                    bind_loopback_udp_with_advisory(
+                        config.local_udp_port,
+                        config.advisory_default_port,
+                    )
+                    .await?,
+                ))
             }
             GameProtocol::Tcp => None,
         };
@@ -719,4 +736,66 @@ async fn run_udp_game_forwarder(
     }
 
     tx_task.abort();
+}
+
+#[inline]
+fn is_advisory_bind_fallback_error(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+    )
+}
+
+/// Binds a strict loopback-only (`127.0.0.1`) TCP listener.
+///
+/// - If `explicit_port != 0`, binds strictly to `127.0.0.1:<explicit_port>` (propagating errors).
+/// - Otherwise if `advisory_port` is `Some(p)` with `p >= 1024`, attempts `127.0.0.1:<p>` and
+///   falls back cleanly to an ephemeral `127.0.0.1:0` port on `AddrInUse` or `PermissionDenied`
+///   (`#4420`).
+pub fn bind_loopback_tcp_with_advisory(
+    explicit_port: u16,
+    advisory_port: Option<u16>,
+) -> std::io::Result<TcpListener> {
+    if explicit_port != 0 {
+        return bind_exclusive_loopback(explicit_port);
+    }
+    if let Some(dp) = advisory_port.filter(|&p| p >= 1024) {
+        match bind_exclusive_loopback(dp) {
+            Ok(listener) => return Ok(listener),
+            Err(err) if is_advisory_bind_fallback_error(err.kind()) => {
+                debug!(
+                    advisory_port = dp,
+                    error_kind = ?err.kind(),
+                    "advisory game TCP default_port unavailable on 127.0.0.1; falling back to ephemeral port"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    bind_exclusive_loopback(0)
+}
+
+/// Binds a strict loopback-only (`127.0.0.1`) UDP socket with advisory `default_port` fallback
+/// to ephemeral `127.0.0.1:0` on `AddrInUse` or `PermissionDenied` (`#4420`).
+pub async fn bind_loopback_udp_with_advisory(
+    explicit_port: u16,
+    advisory_port: Option<u16>,
+) -> std::io::Result<UdpSocket> {
+    if explicit_port != 0 {
+        return UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, explicit_port))).await;
+    }
+    if let Some(dp) = advisory_port.filter(|&p| p >= 1024) {
+        match UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, dp))).await {
+            Ok(sock) => return Ok(sock),
+            Err(err) if is_advisory_bind_fallback_error(err.kind()) => {
+                debug!(
+                    advisory_port = dp,
+                    error_kind = ?err.kind(),
+                    "advisory game UDP default_port unavailable on 127.0.0.1; falling back to ephemeral port"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await
 }

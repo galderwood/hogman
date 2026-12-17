@@ -11,7 +11,8 @@ use url::Url;
 use hogman_dag::names::validate_pen_slug;
 use hogman_dag::{
     AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, Gmk,
-    GroupId, HybridKemKeyPair, SignedDirectorySnapshot, derive_pen_transport_key, unwrap_gmk,
+    GroupId, HybridKemKeyPair, SignedDirectorySnapshot, SignedHostShares,
+    derive_pen_transport_key, unwrap_gmk,
 };
 
 use crate::registry_client::{EntriesMeta, RegistryClient, RegistryClientError};
@@ -20,6 +21,7 @@ use crate::state::{
     validate_control_plane_url,
 };
 
+use super::share_resolve::apply_fetched_host_shares_and_pins;
 pub use super::sync_reconstruct::{
     decrypt_latest_directory, sync_authority_state_from_registry, sync_owner_log_or_local,
 };
@@ -29,7 +31,7 @@ use super::sync_reconstruct::{
 };
 use super::{
     load_device_hybrid_kem, load_or_init_master_seed, load_owner_secret_key, load_pen_gmk,
-    parse_and_validate_relays, resolve_pen, store_pen_gmk,
+    parse_and_validate_relays, resolve_pen, store_pen_gmk, unix_now_secs,
 };
 
 /// Result of a single verified Layer-0 + out-of-log directory sync for one pen.
@@ -87,6 +89,7 @@ pub struct FetchedActivePenSync {
     pub wrapped_gmk_bytes: usize,
     pub resolved_dir: Option<DirectorySnapshot>,
     pub new_dir_seq: u64,
+    pub fetched_host_shares: Vec<SignedHostShares>,
     pub allowed_relays: Vec<Url>,
 }
 
@@ -292,6 +295,12 @@ pub async fn fetch_pen_sync_network(prepared: &PreparedPenSync) -> anyhow::Resul
         }
     };
 
+    let fetched_host_shares = match client.get_host_shares(auth_sk, &rec.group_id).await {
+        Ok(list) => list.hosts.into_iter().map(|h| h.signed).collect(),
+        Err(err) if err.http_status() == Some(404) => Vec::new(),
+        Err(err) => return Err(err.into()),
+    };
+
     let allowed_relays =
         parse_and_validate_relays(&meta.allowed_relay_urls, prepared.allow_insecure_http)?;
 
@@ -302,6 +311,7 @@ pub async fn fetch_pen_sync_network(prepared: &PreparedPenSync) -> anyhow::Resul
         wrapped_gmk_bytes,
         resolved_dir,
         new_dir_seq,
+        fetched_host_shares,
         allowed_relays,
     })))
 }
@@ -317,6 +327,7 @@ pub fn apply_pen_sync_result(
     treat_pending_403_as_pending: bool,
 ) -> anyhow::Result<(SyncPenOutcome, Option<AuthorityState>)> {
     let group_id = prepared.rec.group_id;
+    store.reload()?;
     let latest_rec = store
         .get_pen(&group_id)
         .cloned()
@@ -365,12 +376,14 @@ pub fn apply_pen_sync_result(
         FetchedPenSync::Frozen { state } => {
             latest_rec.verify_authority_state(&state)?;
             keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
-            let mut frozen_rec = latest_rec.clone();
-            frozen_rec.zeroize_gmk_and_caches();
-            frozen_rec.status = PenLifecycleStatus::Frozen {
-                equiv_seq: state.equiv_seq().unwrap_or(state.head_seq()),
-            };
-            store.upsert_pen(frozen_rec)?;
+            store.mutate_pen_atomic(&group_id, |frozen_rec| {
+                frozen_rec.verify_authority_state(&state)?;
+                frozen_rec.zeroize_gmk_and_caches();
+                frozen_rec.status = PenLifecycleStatus::Frozen {
+                    equiv_seq: state.equiv_seq().unwrap_or(state.head_seq()),
+                };
+                Ok(())
+            })?;
             store.save_pen_authority_log(&state)?;
             let outcome = SyncPenOutcome {
                 group_id,
@@ -399,51 +412,73 @@ pub fn apply_pen_sync_result(
                 wrapped_gmk_bytes,
                 resolved_dir,
                 new_dir_seq,
+                fetched_host_shares,
                 allowed_relays,
             } = *active;
             // Re-verify against latest on-disk record (guards against concurrent updates / rollback).
             latest_rec.verify_authority_state(&state)?;
             store_pen_gmk(keychain, group_id, &gmk)?;
 
-            let mut updated_rec = latest_rec.clone();
-            if save_registry {
-                updated_rec.registry_url = prepared.target_registry.clone();
-            }
-            let same_epoch_as_disk = (latest_rec.owner_epoch, latest_rec.gmk_epoch)
-                == (state.owner_epoch(), state.gmk_epoch());
-            let (effective_dir, effective_dir_seq) =
-                if same_epoch_as_disk && new_dir_seq < latest_rec.directory_seq {
-                    (latest_rec.directory.clone(), latest_rec.directory_seq)
-                } else {
-                    (resolved_dir, new_dir_seq)
-                };
-
-            updated_rec.head_seq = state.head_seq();
-            updated_rec.head_hash = state.head_hash();
-            updated_rec.owner_epoch = state.owner_epoch();
-            updated_rec.min_owner_epoch = updated_rec.min_owner_epoch.max(state.owner_epoch());
-            updated_rec.recovery_epoch = state.recovery_epoch();
-            updated_rec.gmk_epoch = state.gmk_epoch();
-            updated_rec.pk_owner = state.pk_owner();
-            updated_rec.pk_recovery = state.pk_recovery();
-            updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
-            updated_rec.directory_seq = effective_dir_seq;
-            updated_rec.pending_invite_expires_at_unix = None;
-            if !allowed_relays.is_empty() {
-                updated_rec.allowed_relay_urls = allowed_relays;
-            }
-            updated_rec.status = PenLifecycleStatus::Active;
-            if let Some(ref dir) = effective_dir {
-                let placeholder_slug = format!("pen-{}", &group_id.to_hex()[..12]);
-                if updated_rec.pen_slug == placeholder_slug
-                    && validate_pen_slug(&dir.pen_slug).is_ok()
-                {
-                    updated_rec.pen_slug = dir.pen_slug.clone();
+            let now_unix = unix_now_secs();
+            let target_registry = prepared.target_registry.clone();
+            let mut outcome_dir = None;
+            let mut outcome_dir_seq = 0u64;
+            let persisted = store.mutate_pen_atomic(&group_id, |updated_rec| {
+                updated_rec.verify_authority_state(&state)?;
+                let prev_owner_epoch = updated_rec.owner_epoch;
+                let prev_gmk_epoch = updated_rec.gmk_epoch;
+                if save_registry {
+                    updated_rec.registry_url = target_registry;
                 }
-                updated_rec.directory = Some(dir.clone());
-            }
-            let final_slug = updated_rec.pen_slug.clone();
-            store.upsert_pen(updated_rec)?;
+                let same_epoch_as_disk =
+                    (prev_owner_epoch, prev_gmk_epoch) == (state.owner_epoch(), state.gmk_epoch());
+                let (effective_dir, effective_dir_seq) =
+                    if same_epoch_as_disk && new_dir_seq < updated_rec.directory_seq {
+                        (updated_rec.directory.clone(), updated_rec.directory_seq)
+                    } else {
+                        (resolved_dir, new_dir_seq)
+                    };
+
+                updated_rec.head_seq = state.head_seq();
+                updated_rec.head_hash = state.head_hash();
+                updated_rec.owner_epoch = state.owner_epoch();
+                updated_rec.min_owner_epoch =
+                    updated_rec.min_owner_epoch.max(state.owner_epoch());
+                updated_rec.recovery_epoch = state.recovery_epoch();
+                updated_rec.gmk_epoch = state.gmk_epoch();
+                updated_rec.pk_owner = state.pk_owner();
+                updated_rec.pk_recovery = state.pk_recovery();
+                updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
+                updated_rec.directory_seq = effective_dir_seq;
+                updated_rec.pending_invite_expires_at_unix = None;
+                if !allowed_relays.is_empty() {
+                    updated_rec.allowed_relay_urls = allowed_relays;
+                }
+                updated_rec.status = PenLifecycleStatus::Active;
+                if let Some(ref dir) = effective_dir {
+                    let placeholder_slug = format!("pen-{}", &group_id.to_hex()[..12]);
+                    if updated_rec.pen_slug == placeholder_slug
+                        && validate_pen_slug(&dir.pen_slug).is_ok()
+                    {
+                        updated_rec.pen_slug = dir.pen_slug.clone();
+                    }
+                    updated_rec.directory = Some(dir.clone());
+                }
+                apply_fetched_host_shares_and_pins(
+                    &state,
+                    prev_owner_epoch,
+                    prev_gmk_epoch,
+                    updated_rec,
+                    &gmk,
+                    fetched_host_shares,
+                    now_unix,
+                )
+                .map_err(|err| crate::CliError::Config(err.to_string()))?;
+                outcome_dir = effective_dir;
+                outcome_dir_seq = effective_dir_seq;
+                Ok(())
+            })?;
+            let final_slug = persisted.pen_slug;
             store.save_pen_authority_log(&state)?;
 
             let outcome = SyncPenOutcome {
@@ -452,7 +487,7 @@ pub fn apply_pen_sync_result(
                 head_seq: state.head_seq(),
                 owner_epoch: state.owner_epoch(),
                 gmk_epoch: state.gmk_epoch(),
-                directory_seq: effective_dir_seq,
+                directory_seq: outcome_dir_seq,
                 device_pubkey: latest_rec.device_pubkey,
                 wrapped_gmk_bytes,
                 gmk_unwrap_ok: true,
@@ -461,7 +496,7 @@ pub fn apply_pen_sync_result(
                 layer0_revocation_confirmed: false,
                 registry_access_denied: false,
                 allowed_relay_urls: meta.allowed_relay_urls,
-                directory: effective_dir,
+                directory: outcome_dir,
             };
             Ok((outcome, Some(state)))
         }
@@ -562,12 +597,13 @@ fn handle_registry_403_local(
         }
         if local_state.is_frozen() {
             keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
-            let mut frozen_rec = rec.clone();
-            frozen_rec.zeroize_gmk_and_caches();
-            frozen_rec.status = PenLifecycleStatus::Frozen {
-                equiv_seq: local_state.equiv_seq().unwrap_or(local_state.head_seq()),
-            };
-            store.upsert_pen(frozen_rec)?;
+            store.mutate_pen_atomic(&rec.group_id, |frozen_rec| {
+                frozen_rec.zeroize_gmk_and_caches();
+                frozen_rec.status = PenLifecycleStatus::Frozen {
+                    equiv_seq: local_state.equiv_seq().unwrap_or(local_state.head_seq()),
+                };
+                Ok(())
+            })?;
             return Ok(SyncPenOutcome {
                 group_id: rec.group_id,
                 pen_slug: rec.pen_slug.clone(),

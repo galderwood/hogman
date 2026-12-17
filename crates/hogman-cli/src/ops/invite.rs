@@ -15,6 +15,7 @@ use hogman_dag::{
 use crate::state::{ClientStore, KeychainStore, PendingInviteRecord};
 
 use super::directory::load_or_hydrate_directory;
+use super::resolve::active_devices_for_handle;
 use super::sync::{decrypt_latest_directory, sync_owner_log_or_local};
 use super::{load_owner_secret_key, load_verified_pen_gmk, resolve_pen, unix_now_secs};
 
@@ -149,6 +150,15 @@ pub async fn create_invite(
                     "handle '{norm}' is not an active member in pen '{}'",
                     rec.pen_slug
                 );
+            }
+            // #4433 #1: One role per handle — servers cannot share a handle via `--for`.
+            if let Some(ref st) = state_opt {
+                let devs = active_devices_for_handle(st, &dir, &norm);
+                if devs.iter().any(|(_, is_host)| *is_host) {
+                    bail!(
+                        "cannot create a --for invite for handle '{norm}': '{norm}' is a server handle (one role per handle; create a separate invite for a new server)"
+                    );
+                }
             }
             Some(norm)
         }

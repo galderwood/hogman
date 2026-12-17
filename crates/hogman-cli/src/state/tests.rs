@@ -61,6 +61,12 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
         directory_seq: 0,
         is_host: false,
         pending_invite_expires_at_unix: None,
+        host_shares_pins: std::collections::BTreeMap::new(),
+        cached_host_shares: std::collections::BTreeMap::new(),
+        local_host_shares_seq: 0,
+        pinned_share_hosts: std::collections::BTreeMap::new(),
+        auto_renew_grants: Vec::new(),
+        auto_renew_audit: Vec::new(),
         gmk: None,
     };
     rec.set_gmk(gmk).expect("set gmk");
@@ -1698,6 +1704,254 @@ fn m3_concurrent_threads_hammering_client_store_preserve_monotonicity_and_zero_c
         assert_eq!(rec.head_seq, steps_per_worker);
         assert_eq!(rec.directory_seq, steps_per_worker - 1);
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn host_shares_pins_and_local_seq_enforce_monotonicity_and_reset_on_gmk_rotation() {
+    let dir = temp_dir("host-shares-pins");
+    let mut store = ClientStore::open(dir.clone()).expect("open store");
+    let gid = GroupId::generate().unwrap();
+    let owner = Ed25519SecretKey::generate().unwrap().public_key();
+    let host_a = Ed25519SecretKey::generate().unwrap().public_key();
+    let rec_pk = Ed25519SecretKey::generate().unwrap().public_key();
+
+    let mut rec = PenClientRecord::new_active(
+        gid,
+        EntryHash([0x22; 32]),
+        "myfarm".to_owned(),
+        "pens.example".to_owned(),
+        host_a,
+        owner,
+        rec_pk,
+        1,
+        1,
+        1,
+        1,
+        EntryHash([0x33; 32]),
+        Url::parse("https://registry.example").unwrap(),
+        Vec::new(),
+        None,
+    );
+    rec.host_shares_pins.insert(host_a, (1, 3));
+    rec.local_host_shares_seq = 3;
+    store.upsert_pen(rec.clone()).expect("initial upsert");
+
+    // Same gmk_epoch with lower host_shares_pins MUST fail closed!
+    let mut regressed_pin = store.get_pen(&gid).unwrap().clone();
+    regressed_pin.host_shares_pins.insert(host_a, (1, 2));
+    assert!(
+        store.upsert_pen(regressed_pin).is_err(),
+        "host_shares_pins regression within same gmk_epoch must fail closed"
+    );
+
+    // Same gmk_epoch with lower local_host_shares_seq MUST fail closed!
+    let mut regressed_local = store.get_pen(&gid).unwrap().clone();
+    regressed_local.local_host_shares_seq = 2;
+    assert!(
+        store.upsert_pen(regressed_local).is_err(),
+        "local_host_shares_seq regression within same gmk_epoch must fail closed"
+    );
+
+    // Advancing gmk_epoch resets cleanly to seq=1 for new epoch.
+    let mut next_epoch = store.get_pen(&gid).unwrap().clone();
+    next_epoch.gmk_epoch = 2;
+    next_epoch.head_seq = 2;
+    next_epoch.head_hash = EntryHash([0x44; 32]);
+    next_epoch.reset_host_shares_for_new_epoch();
+    next_epoch.host_shares_pins.insert(host_a, (2, 1));
+    next_epoch.local_host_shares_seq = 1;
+    store
+        .upsert_pen(next_epoch)
+        .expect("advancing gmk_epoch allows clean reset");
+
+    let saved = store.get_pen(&gid).unwrap();
+    assert_eq!(saved.host_shares_pins.get(&host_a), Some(&(2, 1)));
+    assert_eq!(saved.local_host_shares_seq, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn admin_logout_epoch_increments_atomically_and_rejects_symlinks() {
+    let dir = temp_dir("admin-logout-epoch");
+    assert_eq!(read_admin_logout_epoch(&dir).unwrap(), 0);
+    assert_eq!(bump_admin_logout_epoch(&dir).unwrap(), 1);
+    assert_eq!(read_admin_logout_epoch(&dir).unwrap(), 1);
+    assert_eq!(bump_admin_logout_epoch(&dir).unwrap(), 2);
+    assert_eq!(read_admin_logout_epoch(&dir).unwrap(), 2);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let path = dir.join("admin_logout_epoch");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Overly permissive mode (0644) fails closed on read!
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_admin_logout_epoch(&dir).is_err());
+
+        // Symlink fails closed on both read and bump!
+        std::fs::remove_file(&path).unwrap();
+        let target = dir.join("decoy");
+        std::fs::write(&target, "99\n").unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(read_admin_logout_epoch(&dir).is_err());
+        assert!(bump_admin_logout_epoch(&dir).is_err());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reject_rollback() {
+    use hogman_dag::{GrantId, HostShareEntry, HostShareKind};
+
+    let dir = temp_dir("cross-process-mutate-atomic");
+    let gid = GroupId::generate().unwrap();
+    let owner = Ed25519SecretKey::generate().unwrap().public_key();
+    let host_a = Ed25519SecretKey::generate().unwrap().public_key();
+    let host_b = Ed25519SecretKey::generate().unwrap().public_key();
+    let host_c = Ed25519SecretKey::generate().unwrap().public_key();
+    let rec_pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let grant_b = GrantId::generate().unwrap();
+
+    let init_rec = PenClientRecord::new_active(
+        gid,
+        EntryHash([0x22; 32]),
+        "myfarm".to_owned(),
+        "pens.example".to_owned(),
+        host_a,
+        owner,
+        rec_pk,
+        1,
+        1,
+        1,
+        1,
+        EntryHash([0x33; 32]),
+        Url::parse("https://registry.example").unwrap(),
+        Vec::new(),
+        None,
+    );
+    {
+        let mut init_store = ClientStore::open(dir.clone()).expect("open init store");
+        init_store.upsert_pen(init_rec).expect("seed pen");
+    }
+
+    // Process A and Process B open the same state directory concurrently.
+    let mut store_a = ClientStore::open(dir.clone()).expect("open store A");
+    let mut store_b = ClientStore::open(dir.clone()).expect("open store B");
+
+    // Process B adds HostB pins, cached shares, anti-hijack pin, auto_renew_grants,
+    // and increments local_host_shares_seq.
+    let app_entry = HostShareEntry {
+        slug: "app".to_owned(),
+        subpen_slug: None,
+        kind: HostShareKind::Web,
+        display_name: Some("App".to_owned()),
+        game_proto: None,
+        default_port: None,
+    };
+    store_b
+        .mutate_pen_atomic(&gid, |rec| {
+            rec.host_shares_pins.insert(host_b, (1, 5));
+            rec.cached_host_shares
+                .insert(host_b, vec![app_entry.clone()]);
+            rec.pinned_share_hosts.insert("app".to_owned(), host_b);
+            rec.record_auto_renew_grant(AutoRenewGrantRecord {
+                grant_id: grant_b,
+                host_pubkey: host_b,
+                scope: AutoRenewScope::RootPen,
+                last_renewed_at_unix: 1_750_000_000,
+                expires_at_unix: 1_757_776_000,
+            });
+            rec.local_host_shares_seq = 3;
+            Ok(())
+        })
+        .expect("process B atomic mutation");
+
+    // Process A (still holding stale pre-B in-memory snapshot!) runs an unrelated mutation
+    // via mutate_pen_atomic -> MUST NOT lose ANY of Process B's pins, anti-hijack pins,
+    // auto_renew_grants, or local_host_shares_seq, and MUST NOT falsely reject!
+    let after_a = store_a
+        .mutate_pen_atomic(&gid, |rec| {
+            rec.directory_seq = 2;
+            Ok(())
+        })
+        .expect("process A unrelated atomic mutation must succeed without clobbering B");
+    assert_eq!(after_a.directory_seq, 2);
+    assert_eq!(after_a.host_shares_pins.get(&host_b), Some(&(1, 5)));
+    assert_eq!(
+        after_a.cached_host_shares.get(&host_b),
+        Some(&vec![app_entry.clone()])
+    );
+    assert_eq!(after_a.pinned_share_hosts.get("app"), Some(&host_b));
+    assert_eq!(after_a.auto_renew_grants.len(), 1);
+    assert_eq!(after_a.auto_renew_grants[0].grant_id, grant_b);
+    assert_eq!(after_a.local_host_shares_seq, 3);
+
+    // Also verify upsert_pen at equal head_seq preserves absent existing host_shares_pins,
+    // cached_host_shares, and pinned_share_hosts entries rather than silently dropping them.
+    let mut cand = store_a.get_pen(&gid).unwrap().clone();
+    cand.host_shares_pins.remove(&host_b);
+    cand.cached_host_shares.remove(&host_b);
+    cand.pinned_share_hosts.remove("app");
+    cand.host_shares_pins.insert(host_c, (1, 1));
+    cand.pinned_share_hosts.insert("blog".to_owned(), host_c);
+    store_a
+        .upsert_pen(cand)
+        .expect("upsert_pen at equal head_seq must merge absent pins");
+
+    let persisted = ClientStore::open(dir.clone()).unwrap();
+    let rec = persisted.get_pen(&gid).unwrap();
+    assert_eq!(rec.host_shares_pins.get(&host_b), Some(&(1, 5)));
+    assert_eq!(rec.host_shares_pins.get(&host_c), Some(&(1, 1)));
+    assert_eq!(rec.cached_host_shares.get(&host_b), Some(&vec![app_entry]));
+    assert_eq!(rec.pinned_share_hosts.get("app"), Some(&host_b));
+    assert_eq!(rec.pinned_share_hosts.get("blog"), Some(&host_c));
+    assert_eq!(rec.local_host_shares_seq, 3);
+
+    // Explicit rollback of host_shares_pins[HostB] from seq 5 -> 4 MUST STILL fail closed!
+    let mut rollback_cand = store_a.get_pen(&gid).unwrap().clone();
+    rollback_cand.host_shares_pins.insert(host_b, (1, 4));
+    let err_upsert = store_a
+        .upsert_pen(rollback_cand)
+        .expect_err("explicit host_shares_pins rollback via upsert_pen must fail closed");
+    assert!(
+        err_upsert.to_string().contains("host shares rollback"),
+        "unexpected error: {err_upsert}"
+    );
+    let err_mutate = store_a
+        .mutate_pen_atomic(&gid, |r| {
+            r.host_shares_pins.insert(host_b, (1, 4));
+            Ok(())
+        })
+        .expect_err("explicit host_shares_pins rollback via mutate_pen_atomic must fail closed");
+    assert!(
+        err_mutate.to_string().contains("host shares rollback"),
+        "unexpected error: {err_mutate}"
+    );
+
+    // Explicit rollback of local_host_shares_seq 3 -> 2 MUST STILL fail closed!
+    let err_local = store_a
+        .mutate_pen_atomic(&gid, |r| {
+            r.local_host_shares_seq = 2;
+            Ok(())
+        })
+        .expect_err("explicit local_host_shares_seq rollback must fail closed");
+    assert!(
+        err_local.to_string().contains("local host shares rollback"),
+        "unexpected error: {err_local}"
+    );
+
+    let final_disk = ClientStore::open(dir.clone()).unwrap();
+    let final_rec = final_disk.get_pen(&gid).unwrap();
+    assert_eq!(final_rec.host_shares_pins.get(&host_b), Some(&(1, 5)));
+    assert_eq!(final_rec.local_host_shares_seq, 3);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

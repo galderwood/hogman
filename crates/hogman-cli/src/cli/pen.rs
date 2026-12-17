@@ -1,4 +1,4 @@
-//! Pen lifecycle command handlers: `init`, `kick`, and `recover`.
+//! Pen lifecycle command handlers: `init` and `recover`.
 
 use std::io::BufRead;
 use std::path::PathBuf;
@@ -16,7 +16,6 @@ use hogman_dag::{
     wrap_gmk,
 };
 
-use crate::ops::kick_device;
 use crate::registry_client::RegistryClient;
 use crate::state::{
     ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
@@ -228,54 +227,6 @@ pub(super) async fn run_init(
         }
         println!("Write down your 24-word offline recovery phrase (shown ONCE):");
         println!("  {}", &*words);
-    }
-    Ok(())
-}
-
-pub(super) async fn run_kick(
-    ctx: &CliContext,
-    pen: String,
-    device: String,
-    confirm: bool,
-) -> anyhow::Result<()> {
-    if !confirm {
-        bail!(
-            "RevokeDevice is a high-privilege Owner mutation; pass --confirm to proceed"
-        );
-    }
-    let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
-    let out = kick_device(
-        &mut store,
-        &keychain,
-        &pen,
-        &device,
-        ctx.allow_insecure_http,
-    )
-    .await?;
-
-    if ctx.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "group_id": out.group_id.to_hex(),
-                "revoked_device": out.revoked_device.to_hex(),
-                "gmk_epoch": out.gmk_epoch,
-                "gmk_rotated": out.gmk_rotated,
-                "entry_seq": out.entry_seq,
-                "registry_synced": out.registry_synced,
-            }))?
-        );
-    } else {
-        println!(
-            "Revoked device {} in pen '{}' (GroupID: {}, seq: {}, new GMK epoch: {}, registry_synced: {})",
-            out.revoked_device.to_hex(),
-            out.pen_slug,
-            out.group_id.to_hex(),
-            out.entry_seq,
-            out.gmk_epoch,
-            out.registry_synced,
-        );
     }
     Ok(())
 }

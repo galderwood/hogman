@@ -26,12 +26,14 @@ pub use authority::{
     load_authority_state_from_file_with_pin,
 };
 #[cfg(unix)]
-pub(crate) use fs_security::unix_o_nofollow;
+pub(crate) use fs_security::{unix_o_nofollow, unix_o_nonblock};
+pub use fs_security::{bump_admin_logout_epoch, read_admin_logout_epoch};
 pub use invites::{PendingInviteRecord, list_pending_invites};
 pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
 pub use types::{
-    ENCODED_HYBRID_KEM_KEYPAIR_LEN, KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore,
+    AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, ENCODED_HYBRID_KEM_KEYPAIR_LEN,
+    KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore, MAX_AUTO_RENEW_AUDIT_ENTRIES,
     PenClientRecord, PenLifecycleStatus, PendingSignedOp, ReactivatedDevice,
-    assert_owner_transport_key_separation, decode_hybrid_kem_keypair, encode_hybrid_kem_keypair,
-    is_loopback_control_plane_host, validate_control_plane_url,
+    assert_owner_transport_key_separation, canonical_share_scope_key, decode_hybrid_kem_keypair,
+    encode_hybrid_kem_keypair, is_loopback_control_plane_host, validate_control_plane_url,
 };

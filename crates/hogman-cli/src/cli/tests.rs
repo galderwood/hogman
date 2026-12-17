@@ -103,7 +103,7 @@ fn clap_parses_all_v2_subcommands() {
             "issue-grant",
             "--pen",
             "myfarm",
-            "--host-pubkey",
+            "--server",
             "0000000000000000000000000000000000000000000000000000000000000000",
             "--ttl-days",
             "30",
@@ -112,13 +112,21 @@ fn clap_parses_all_v2_subcommands() {
             "hogman",
             "issue-grant",
             "--pen",
-            "myfarm",
-            "--host-pubkey",
-            "0000000000000000000000000000000000000000000000000000000000000000",
-            "--subpen",
-            "dev",
+            "myfarm/dev",
+            "--server",
+            "nas",
+            "--no-auto-renew",
             "--scope-salt",
             "3333333333333333333333333333333333333333333333333333333333333333",
+        ],
+        vec![
+            "hogman",
+            "kick",
+            "--pen",
+            "myfarm",
+            "alice",
+            "--all",
+            "--confirm",
         ],
         vec![
             "hogman",
@@ -129,10 +137,83 @@ fn clap_parses_all_v2_subcommands() {
             "0000000000000000000000000000000000000000000000000000000000000000",
             "--confirm",
         ],
-        vec!["hogman", "subpen", "commit", "--pen", "myfarm", "--subpen", "dev"],
-        vec!["hogman", "subpen", "create", "--pen", "myfarm", "--subpen", "dev"],
+        vec!["hogman", "subpen", "commit", "myfarm/dev"],
+        vec!["hogman", "subpen", "create", "myfarm/dev", "--admin", "alice"],
+        vec![
+            "hogman",
+            "subpen",
+            "add",
+            "myfarm/dev",
+            "--handle",
+            "nas",
+            "--no-auto-renew",
+            "--yes",
+        ],
+        vec![
+            "hogman",
+            "subpen",
+            "remove",
+            "myfarm/dev",
+            "--handle",
+            "nas",
+            "--yes",
+        ],
+        vec![
+            "hogman",
+            "share",
+            "immich",
+            "http://127.0.0.1:2283",
+            "--pen",
+            "homelab",
+        ],
+        vec![
+            "hogman",
+            "share",
+            "photos",
+            "/srv/photos",
+            "--pen",
+            "homelab/family",
+            "--no-wait",
+        ],
+        vec![
+            "hogman",
+            "share",
+            "mc",
+            "127.0.0.1:25565",
+            "--game",
+            "tcp",
+            "--default-port",
+            "25565",
+            "--pen",
+            "homelab",
+        ],
+        vec!["hogman", "unshare", "immich", "--pen", "homelab"],
         vec!["hogman", "share", "url", "--pen", "myfarm", "--share", "photos"],
+        vec![
+            "hogman",
+            "share",
+            "url",
+            "--pen",
+            "homelab/family",
+            "--share",
+            "immich",
+        ],
         vec!["hogman", "share", "pac", "--pen", "myfarm", "--port", "54321"],
+        vec!["hogman", "share", "list", "--pen", "homelab"],
+        vec!["hogman", "game", "connect", "--pen", "homelab", "mc"],
+        vec!["hogman", "admin", "--logout-all"],
+        vec![
+            "hogman",
+            "approve",
+            "--pen",
+            "homelab",
+            "123-456",
+            "--yes",
+            "--confirm-server",
+            "--no-auto-renew",
+            "--add-to-subpens",
+            "family,dev",
+        ],
         vec![
             "hogman",
             "share",
@@ -280,9 +361,10 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
         Cli::try_parse_from(["hogman", "share", "url", "--pen", "myfarm", "--share", "photos"])
             .expect("parse share url");
     match share_url.command {
-        Commands::Share {
-            action: ShareCommand::Url { apex, .. },
-        } => assert_eq!(apex, "p.hogpen.network"),
+        Commands::Share(ShareArgs {
+            action: Some(ShareCommand::Url { apex, .. }),
+            ..
+        }) => assert_eq!(apex, "p.hogpen.network"),
         other => panic!("unexpected command: {other:?}"),
     }
 
@@ -290,9 +372,10 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
         Cli::try_parse_from(["hogman", "share", "pac", "--pen", "myfarm", "--port", "54321"])
             .expect("parse share pac");
     match share_pac.command {
-        Commands::Share {
-            action: ShareCommand::Pac { apex, .. },
-        } => assert_eq!(apex, "p.hogpen.network"),
+        Commands::Share(ShareArgs {
+            action: Some(ShareCommand::Pac { apex, .. }),
+            ..
+        }) => assert_eq!(apex, "p.hogpen.network"),
         other => panic!("unexpected command: {other:?}"),
     }
 }
@@ -616,7 +699,7 @@ fn pairing_code_suppressed_on_non_tty_stdout_and_shown_on_tty() {
 
 #[test]
 fn share_list_cli_display_sanitizer_escapes_ansi_c1_and_bidi_controls() {
-    use super::share::sanitize_cli_display;
+    use super::terminal::sanitize_cli_display;
 
     let raw = "Legit\x1b[31mRED\r\n\t\u{009b}2K\u{202e}spoof";
     let safe = sanitize_cli_display(raw);
@@ -624,8 +707,8 @@ fn share_list_cli_display_sanitizer_escapes_ansi_c1_and_bidi_controls() {
         safe.bytes().all(|b| (0x20..=0x7E).contains(&b)),
         "sanitized output must contain only printable ASCII: {safe:?}"
     );
-    assert!(safe.contains("\\x1b[31mRED\\r\\n\\t"));
-    assert!(safe.contains("\\x9b2K\\u{202e}spoof"));
+    assert!(safe.contains("\\u{1b}[31mRED\\u{d}\\u{a}\\u{9}"));
+    assert!(safe.contains("\\u{9b}2K\\u{202e}spoof"));
     assert_eq!(sanitize_cli_display("My Clean Share 01"), "My Clean Share 01");
 }
 
@@ -641,6 +724,7 @@ fn approve_verify_code_matching_fails_closed_on_duplicate_code_or_missing() {
         PreparedApproveInvite {
             group_id: GroupId::generate().unwrap(),
             pen_slug: "myfarm".to_owned(),
+            pen_apex: "pens.example".to_owned(),
             invite_id: inv_id,
             invite_id_hex: inv_id.to_hex(),
             submitter_device_pubkey: pk,
@@ -656,6 +740,7 @@ fn approve_verify_code_matching_fails_closed_on_duplicate_code_or_missing() {
             verify_code_formatted: hogman_dag::format_verify_code(code),
             handle_collision: false,
             active_handles: BTreeSet::new(),
+            existing_handle_subpens: Vec::new(),
         }
     };
 
@@ -734,6 +819,7 @@ fn interactive_approve_hides_verify_code_and_requires_exact_server_confirmation(
         PreparedApproveInvite {
             group_id: GroupId::generate().unwrap(),
             pen_slug: "myfarm".to_owned(),
+            pen_apex: "pens.example".to_owned(),
             invite_id: inv_id,
             invite_id_hex: inv_id.to_hex(),
             submitter_device_pubkey: pk,
@@ -749,6 +835,7 @@ fn interactive_approve_hides_verify_code_and_requires_exact_server_confirmation(
             verify_code_formatted: hogman_dag::format_verify_code(code),
             handle_collision: false,
             active_handles: BTreeSet::new(),
+            existing_handle_subpens: Vec::new(),
         }
     };
 
@@ -815,7 +902,7 @@ fn interactive_approve_hides_verify_code_and_requires_exact_server_confirmation(
         );
         assert!(
             io.prompts
-                .contains("Type SERVER to approve server access for 'ops' (nas-1)"),
+                .contains("Type SERVER to approve server access for 'ops' (nas-1) and grant certificates for *.pens.example for 90 days"),
             "unexpected SERVER prompt: {}",
             io.prompts
         );
@@ -878,6 +965,7 @@ fn approve_device_selector_validates_strict_hex_length_and_prefix_matching() {
     let cand = PreparedApproveInvite {
         group_id: GroupId::generate().unwrap(),
         pen_slug: "myfarm".to_owned(),
+        pen_apex: "pens.example".to_owned(),
         invite_id: inv_id,
         invite_id_hex: inv_id.to_hex(),
         submitter_device_pubkey: pk,
@@ -893,6 +981,7 @@ fn approve_device_selector_validates_strict_hex_length_and_prefix_matching() {
         verify_code_formatted: "123-456".to_owned(),
         handle_collision: false,
         active_handles: BTreeSet::new(),
+        existing_handle_subpens: Vec::new(),
     };
 
     super::approve::verify_device_matches(&cand, &pk_hex).expect("full 64-hex must match");

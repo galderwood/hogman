@@ -1,9 +1,9 @@
 //! Signed Server-Sent Events (SSE) `/v2/pens/{group_id}/watch?since_seq={head_seq}`
 //! listener with bounded line/event framing, clean cancellation, and exponential backoff.
 //!
-//! Whenever the registry pushes `event: log_entry`, `event: directory_updated`, or
-//! `event: resync`, this listener immediately wakes the per-pen reconciliation loop via
-//! [`tokio::sync::Notify`].
+//! Whenever the registry pushes `event: log_entry`, `event: directory_updated`,
+//! `event: host_shares`, or `event: resync`, this listener immediately wakes the per-pen
+//! reconciliation loop via [`tokio::sync::Notify`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -179,7 +179,7 @@ pub(super) fn validate_sse_registry_url(
 }
 
 /// Spawns a signed SSE `/v2/pens/{group_id}/watch?since_seq={head_seq}` background listener
-/// that wakes `sync_notify` whenever `log_entry`, `directory_updated`, or `resync` arrives.
+/// that wakes `sync_notify` whenever `log_entry`, `directory_updated`, `host_shares`, or `resync` arrives.
 pub(super) fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()> {
     tokio::spawn(async move {
         if let Err(err) =
@@ -310,10 +310,13 @@ pub(super) fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()>
     })
 }
 
-fn should_wake_sync(ev: &SseEvent) -> bool {
+pub(super) fn should_wake_sync(ev: &SseEvent) -> bool {
     matches!(
         ev.event.as_deref(),
-        None | Some("log_entry") | Some("directory_updated") | Some("resync")
+        None | Some("log_entry")
+            | Some("directory_updated")
+            | Some("host_shares")
+            | Some("resync")
     )
 }
 

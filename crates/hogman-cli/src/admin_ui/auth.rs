@@ -13,10 +13,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{AdminUiError, MAX_GLOBAL_PAIRING_FAILURES};
-
-/// Maximum active Bearer sessions kept in memory.
-const MAX_ACTIVE_SESSIONS: usize = 64;
+use super::{AdminUiError, MAX_CONCURRENT_SESSIONS, MAX_GLOBAL_PAIRING_FAILURES};
 
 /// RFC 6455 §1.3 WebSocket GUID for `Sec-WebSocket-Accept`.
 const WS_ACCEPT_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -133,23 +130,54 @@ impl PairingCodeManager {
 
 struct SessionEntry {
     created_at: Instant,
-    expires_at: Instant,
+    last_active_at: Instant,
+    issued_logout_epoch: u64,
+}
+
+impl SessionEntry {
+    fn is_alive(
+        &self,
+        now: Instant,
+        current_logout_epoch: u64,
+        idle_ttl: Duration,
+        absolute_ttl: Duration,
+    ) -> bool {
+        if current_logout_epoch > self.issued_logout_epoch {
+            return false;
+        }
+        if now.saturating_duration_since(self.created_at) >= absolute_ttl {
+            return false;
+        }
+        if now.saturating_duration_since(self.last_active_at) >= idle_ttl {
+            return false;
+        }
+        true
+    }
+
+    fn effective_expiry(&self, idle_ttl: Duration, absolute_ttl: Duration) -> Instant {
+        let abs_exp = self.created_at + absolute_ttl;
+        let idle_exp = self.last_active_at + idle_ttl;
+        abs_exp.min(idle_exp)
+    }
 }
 
 /// Stores active 256-bit Bearer tokens (keyed by BLAKE3 hash of raw token bytes,
-/// verified in constant time, bounded by a finite session TTL, and wired to a
-/// revocation watch channel so active WebSockets terminate immediately on logout).
+/// verified in constant time, enforcing a 2h sliding idle TTL, 12h hard absolute cap,
+/// max 4 concurrent sessions evicting oldest, cross-process `admin_logout_epoch`, and
+/// revocation watch channel so active WebSockets terminate immediately on logout, `#4423`).
 pub(super) struct SessionStore {
-    ttl: Duration,
+    idle_ttl: Duration,
+    absolute_ttl: Duration,
     tokens: Mutex<HashMap<[u8; 32], SessionEntry>>,
     revocation_tx: watch::Sender<u64>,
 }
 
 impl SessionStore {
-    pub(super) fn new(ttl: Duration) -> Self {
+    pub(super) fn new(idle_ttl: Duration, absolute_ttl: Duration) -> Self {
         let (revocation_tx, _rx) = watch::channel(0u64);
         Self {
-            ttl,
+            idle_ttl,
+            absolute_ttl,
             tokens: Mutex::new(HashMap::new()),
             revocation_tx,
         }
@@ -159,7 +187,10 @@ impl SessionStore {
         self.revocation_tx.subscribe()
     }
 
-    pub(super) fn issue(&self) -> Result<Zeroizing<String>, AdminUiError> {
+    pub(super) fn issue_session(
+        &self,
+        current_logout_epoch: u64,
+    ) -> Result<Zeroizing<String>, AdminUiError> {
         let mut raw = [0u8; 32];
         SystemRandom::new()
             .fill(&mut raw)
@@ -171,14 +202,18 @@ impl SessionStore {
         let now = Instant::now();
         let evicted = {
             let mut guard = self.tokens.lock().expect("session store lock poisoned");
-            guard.retain(|_, entry| entry.expires_at > now);
+            guard.retain(|_, entry| {
+                entry.is_alive(now, current_logout_epoch, self.idle_ttl, self.absolute_ttl)
+            });
             let mut evicted = false;
-            if guard.len() >= MAX_ACTIVE_SESSIONS
-                && let Some(oldest_key) = guard
+            while guard.len() >= MAX_CONCURRENT_SESSIONS {
+                let Some(oldest_key) = guard
                     .iter()
                     .min_by_key(|(_, entry)| entry.created_at)
                     .map(|(k, _)| *k)
-            {
+                else {
+                    break;
+                };
                 guard.remove(&oldest_key);
                 evicted = true;
             }
@@ -186,7 +221,8 @@ impl SessionStore {
                 digest_key,
                 SessionEntry {
                     created_at: now,
-                    expires_at: now + self.ttl,
+                    last_active_at: now,
+                    issued_logout_epoch: current_logout_epoch,
                 },
             );
             evicted
@@ -197,47 +233,58 @@ impl SessionStore {
         Ok(token_hex)
     }
 
-    pub(super) fn prune_expired(&self) {
+    pub(super) fn prune_expired(&self, current_logout_epoch: u64) {
         let now = Instant::now();
         let mut guard = self.tokens.lock().expect("session store lock poisoned");
-        guard.retain(|_, entry| entry.expires_at > now);
+        guard.retain(|_, entry| {
+            entry.is_alive(now, current_logout_epoch, self.idle_ttl, self.absolute_ttl)
+        });
     }
 
-    fn verify_hash_with_expiry(&self, presented_hash: &[u8; 32]) -> Option<Instant> {
+    pub(super) fn validate_hash(
+        &self,
+        presented_hash: &[u8; 32],
+        current_logout_epoch: u64,
+        touch_idle: bool,
+    ) -> Option<Instant> {
         let now = Instant::now();
         let mut guard = self.tokens.lock().expect("session store lock poisoned");
-        guard.retain(|_, entry| entry.expires_at > now);
+        guard.retain(|_, entry| {
+            entry.is_alive(now, current_logout_epoch, self.idle_ttl, self.absolute_ttl)
+        });
         let mut found = subtle::Choice::from(0u8);
-        let mut matched_expiry: Option<Instant> = None;
-        for (stored_hash, entry) in guard.iter() {
+        let mut matched_key: Option<[u8; 32]> = None;
+        for stored_hash in guard.keys() {
             let eq = stored_hash.ct_eq(presented_hash);
             if bool::from(eq) {
-                matched_expiry = Some(entry.expires_at);
+                matched_key = Some(*stored_hash);
             }
             found |= eq;
         }
-        if bool::from(found) {
-            matched_expiry
-        } else {
-            None
+        if bool::from(found)
+            && let Some(key) = matched_key
+            && let Some(entry) = guard.get_mut(&key)
+        {
+            if touch_idle {
+                entry.last_active_at = now;
+            }
+            return Some(entry.effective_expiry(self.idle_ttl, self.absolute_ttl));
         }
+        None
     }
 
-    pub(super) fn verify_with_expiry(&self, presented_token: &str) -> Option<([u8; 32], Instant)> {
+    pub(super) fn validate_session(
+        &self,
+        presented_token: &str,
+        current_logout_epoch: u64,
+        touch_idle: bool,
+    ) -> Option<([u8; 32], Instant)> {
         if presented_token.len() != 64 {
             return None;
         }
         let presented_hash = *blake3::hash(presented_token.as_bytes()).as_bytes();
-        self.verify_hash_with_expiry(&presented_hash)
+        self.validate_hash(&presented_hash, current_logout_epoch, touch_idle)
             .map(|expires_at| (presented_hash, expires_at))
-    }
-
-    pub(super) fn verify(&self, presented_token: &str) -> bool {
-        self.verify_with_expiry(presented_token).is_some()
-    }
-
-    pub(super) fn verify_hash(&self, presented_hash: &[u8; 32]) -> bool {
-        self.verify_hash_with_expiry(presented_hash).is_some()
     }
 
     pub(super) fn revoke(&self, presented_token: &str) {
@@ -250,6 +297,18 @@ impl SessionStore {
             guard.remove(&presented_hash).is_some()
         };
         if removed {
+            self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    pub(super) fn invalidate_all(&self) {
+        let had_any = {
+            let mut guard = self.tokens.lock().expect("session store lock poisoned");
+            let non_empty = !guard.is_empty();
+            guard.clear();
+            non_empty
+        };
+        if had_any {
             self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
         }
     }

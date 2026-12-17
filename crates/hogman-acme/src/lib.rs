@@ -18,6 +18,7 @@ use thiserror::Error;
 pub use crate::ari::{
     AcmeDirectoryInfo, AriRenewalInfo, AriSuggestedWindow, DEFAULT_ARI_RETRY_AFTER_SECS,
     MAX_ARI_RETRY_AFTER_SECS, MIN_ARI_RETRY_AFTER_SECS, clamp_ari_retry_after,
+    parse_http_retry_after_unix,
 };
 pub use crate::client::{
     AcmeConfig, CertManager, DEFAULT_GTS_DIRECTORY_URL, IssuedCertificate, RenewalDecision,
@@ -122,6 +123,16 @@ pub enum AcmeError {
     #[error("ACME CA unavailable or rate-limited (status={status:?}): {message}")]
     CaUnavailable {
         status: Option<u16>,
+        retry_after_unix: Option<i64>,
+        message: String,
+    },
+
+    #[error(
+        "certificate issuance rate-limited (scope={scope}, retry_after_unix={retry_after_unix:?}): {message}"
+    )]
+    RateLimited {
+        retry_after_unix: Option<i64>,
+        scope: String,
         message: String,
     },
 
@@ -149,6 +160,26 @@ pub enum AcmeError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl AcmeError {
+    /// If this error represents an HTTP 429 rate limit carrying a real server/CA
+    /// `Retry-After` timestamp, returns `(retry_after_unix, scope)`.
+    pub fn rate_limit_retry_after(&self) -> Option<(i64, &str)> {
+        match self {
+            Self::RateLimited {
+                retry_after_unix: Some(ts),
+                scope,
+                ..
+            } => Some((*ts, scope.as_str())),
+            Self::CaUnavailable {
+                status: Some(429),
+                retry_after_unix: Some(ts),
+                ..
+            } => Some((*ts, "ca")),
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, AcmeError>;

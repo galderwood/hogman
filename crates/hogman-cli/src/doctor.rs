@@ -357,15 +357,36 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
         }),
     }
 
-    // 4. Local client state & quarantine/equivocation inspection.
+    // 4. Local client state, quarantine/equivocation, & CertGrant expiry (<= 14d) inspection.
     if let Some(state_dir) = &config.state_dir {
         match ClientStore::open(state_dir.clone()) {
-            Ok(store) => {
-                let pens = store.list_pens();
+            Ok(mut store) => {
+                let pens: Vec<_> = store.list_pens().into_iter().cloned().collect();
                 let mut problem_pens = Vec::new();
+                let mut expiring_warnings = Vec::new();
+                let now_unix = crate::ops::unix_now_secs();
                 for pen in &pens {
                     match &pen.status {
-                        PenLifecycleStatus::Active => {}
+                        PenLifecycleStatus::Active => {
+                            if let Ok(Some(state)) = store.load_pen_authority_log(&pen.group_id) {
+                                for exp in crate::daemon::collect_expiring_cert_grants(
+                                    &state, pen, now_unix,
+                                ) {
+                                    let host_fp =
+                                        crate::ops::format_device_fingerprint(&exp.host_pubkey);
+                                    let status_desc = if exp.remaining_secs <= 0 {
+                                        "expired".to_owned()
+                                    } else {
+                                        let days = (exp.remaining_secs + 86_399) / 86_400;
+                                        format!("expires in <= {days}d")
+                                    };
+                                    expiring_warnings.push(format!(
+                                        "{} host {host_fp} ({}) {status_desc}",
+                                        pen.pen_slug, exp.scope_label
+                                    ));
+                                }
+                            }
+                        }
                         PenLifecycleStatus::Quarantined { reason, .. } => {
                             problem_pens.push(format!("{} (quarantined: {reason})", pen.pen_slug));
                         }
@@ -393,6 +414,88 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
                             "Run `hogman recover` with your 24-word phrase after Owner rotation, or remove old revoked pens explicitly."
                                 .to_string(),
                         ),
+                    });
+                }
+
+                if expiring_warnings.is_empty() {
+                    checks.push(DoctorCheck {
+                        name: "cert_grants".to_string(),
+                        status: CheckStatus::Pass,
+                        detail: "no active host CertGrants expiring within 14 days".to_string(),
+                        remediation: None,
+                    });
+                } else {
+                    checks.push(DoctorCheck {
+                        name: "cert_grants".to_string(),
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "CertGrant renewal needed (<= 14d): {}",
+                            expiring_warnings.join("; ")
+                        ),
+                        remediation: Some(
+                            "Ensure `hogman daemon` is running on the owner/SubPenAdmin device for auto-renewal, or run `hogman issue-grant`."
+                                .to_string(),
+                        ),
+                    });
+                }
+
+                // 5. Local `0600` `cert_status.json` health check (#4441, #4442, #4447, #4450).
+                let mut cert_ready_count = 0usize;
+                let mut cert_warnings = Vec::new();
+                for pen in &pens {
+                    if !matches!(pen.status, PenLifecycleStatus::Active) {
+                        continue;
+                    }
+                    let shares_path = crate::ops::default_shares_file_path(state_dir, &pen.group_id);
+                    let status_path = crate::ops::default_cert_status_path(&shares_path);
+                    match crate::ops::load_cert_status_file_optional(&status_path) {
+                        Ok(Some(file)) => {
+                            for (fqdn, st) in &file.shares {
+                                match st {
+                                    crate::ops::ShareCertStatus::Ready { .. } => {
+                                        cert_ready_count += 1;
+                                    }
+                                    crate::ops::ShareCertStatus::Minting { .. }
+                                    | crate::ops::ShareCertStatus::RateLimited { .. }
+                                    | crate::ops::ShareCertStatus::Error { .. } => {
+                                        cert_warnings.push(format!(
+                                            "{fqdn}: {}",
+                                            st.display_summary(now_unix)
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            cert_warnings.push(format!(
+                                "{} cert_status.json rejected ({err})",
+                                pen.pen_slug
+                            ));
+                        }
+                    }
+                }
+                if !cert_warnings.is_empty() {
+                    checks.push(DoctorCheck {
+                        name: "share_certs".to_string(),
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "share certificate attention needed: {}",
+                            cert_warnings.join("; ")
+                        ),
+                        remediation: Some(
+                            "Check `hogman share list` and `hogman-hostd` logs for details."
+                                .to_string(),
+                        ),
+                    });
+                } else if cert_ready_count > 0 {
+                    checks.push(DoctorCheck {
+                        name: "share_certs".to_string(),
+                        status: CheckStatus::Pass,
+                        detail: format!(
+                            "{cert_ready_count} share HTTPS certificate(s) ready"
+                        ),
+                        remediation: None,
                     });
                 }
             }
@@ -475,5 +578,204 @@ mod tests {
             .expect("relay check present");
         assert_eq!(check.status, CheckStatus::Fail);
         assert!(check.detail.contains("https://"));
+    }
+
+    #[tokio::test]
+    async fn doctor_warns_when_active_host_cert_grant_expires_within_14_days() {
+        use hogman_dag::{
+            AuthorityState, CertGrantScope, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+            GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HybridKemKeyPair, IssueCertGrantOp,
+            LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
+            encrypt_directory, sign_acme_root_grant, sign_device_pop, wrap_gmk,
+        };
+        use crate::state::PenClientRecord;
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir = std::env::temp_dir().join(format!("hm-doc-grant-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let host_sk = Ed25519SecretKey::generate().unwrap();
+        let host_kem = HybridKemKeyPair::generate().unwrap();
+        let host_ek = host_kem.public_key().unwrap();
+        let host_pop = sign_device_pop(&host_sk, &group_id, &host_ek).unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
+        let host_wrap = wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_sk.public_key()).unwrap();
+        let rec_wrap = wrap_gmk(
+            &gmk,
+            &rec_bundle.ek_recovery,
+            &group_id,
+            1,
+            1,
+            &rec_bundle.pk_recovery,
+        )
+        .unwrap();
+        let dir = DirectorySnapshot {
+            pen_name: "Doc Pen".to_owned(),
+            pen_slug: "docpen".to_owned(),
+            ..Default::default()
+        };
+        let enc_dir = encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery,
+                enc_dk_recovery: rec_bundle.enc_dk_recovery,
+                initial_device_pubkey: host_sk.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: host_ek,
+                initial_device_pop: host_pop,
+                initial_device_is_host: true,
+                initial_device_wrap: host_wrap,
+                recovery_wrap: rec_wrap,
+                key_commit,
+                directory: enc_dir,
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+        // Issue a RootPen CertGrant expiring in 10 days (<= 14d threshold!).
+        let now = crate::ops::unix_now_secs();
+        let gid1 = GrantId::generate().unwrap();
+        let exp1 = now + 10 * 86_400;
+        let g1_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 2,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id: gid1,
+                host_pubkey: host_sk.public_key(),
+                scope: CertGrantScope::RootPen,
+                expires_at_unix: exp1,
+                ns1_grant_sig: sign_acme_root_grant(
+                    &sk_owner,
+                    &group_id,
+                    1,
+                    &gid1,
+                    &host_sk.public_key(),
+                    exp1,
+                ),
+            }),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(g1_entry, None).unwrap();
+
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let rec = PenClientRecord::new_active(
+            group_id,
+            state.genesis_hash(),
+            "docpen".to_owned(),
+            "pens.example".to_owned(),
+            host_sk.public_key(),
+            sk_owner.public_key(),
+            rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            state.head_seq(),
+            state.head_hash(),
+            Url::parse("https://registry.example.net").unwrap(),
+            Vec::new(),
+            Some(dir),
+        );
+        store.upsert_pen(rec).unwrap();
+        store.save_pen_authority_log(&state).unwrap();
+
+        let cfg = DoctorConfig {
+            state_dir: Some(state_dir.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        };
+        let warn_report = run_doctor(&cfg).await;
+        let warn_check = warn_report
+            .checks
+            .iter()
+            .find(|c| c.name == "cert_grants")
+            .expect("cert_grants check present");
+        assert_eq!(warn_check.status, CheckStatus::Warn);
+        assert!(warn_check.detail.contains("docpen"));
+
+        // Issue a fresh overlapping 90-day grant -> doctor check transitions to Pass!
+        let gid2 = GrantId::generate().unwrap();
+        let exp2 = now + 90 * 86_400;
+        let g2_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 3,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id: gid2,
+                host_pubkey: host_sk.public_key(),
+                scope: CertGrantScope::RootPen,
+                expires_at_unix: exp2,
+                ns1_grant_sig: sign_acme_root_grant(
+                    &sk_owner,
+                    &group_id,
+                    1,
+                    &gid2,
+                    &host_sk.public_key(),
+                    exp2,
+                ),
+            }),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(g2_entry, None).unwrap();
+        let mut rec2 = store.get_pen(&group_id).unwrap().clone();
+        rec2.head_seq = state.head_seq();
+        rec2.head_hash = state.head_hash();
+        store.upsert_pen(rec2).unwrap();
+        store.save_pen_authority_log(&state).unwrap();
+
+        let ok_report = run_doctor(&cfg).await;
+        let ok_check = ok_report
+            .checks
+            .iter()
+            .find(|c| c.name == "cert_grants")
+            .expect("cert_grants check present");
+        assert_eq!(ok_check.status, CheckStatus::Pass);
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

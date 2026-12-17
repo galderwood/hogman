@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use url::Url;
 
 use crate::game_client::GameProtocol;
@@ -181,6 +181,15 @@ pub enum Commands {
         /// Required in non-interactive (`--yes` / non-TTY) mode when approving a SERVER (`--server`) request.
         #[arg(long)]
         confirm_server: bool,
+
+        /// Do not record local `0600` automatic 90-day `CertGrant` renewal when approving a `--server`.
+        #[arg(long)]
+        no_auto_renew: bool,
+
+        /// Explicit comma-separated Sub-Pen slug(s) to enroll an additional `--for <handle>` device into
+        /// (Sub-Pen membership is NEVER inherited implicitly).
+        #[arg(long)]
+        add_to_subpens: Option<String>,
     },
 
     /// Catch up the Layer-0 authority log from `hogman-registry` and unwrap hybrid PQ `GMK`.
@@ -204,25 +213,25 @@ pub enum Commands {
 
     /// Issue a Layer-0 ACME `CertGrant` (Root-Pen or Sub-Pen scope) with zero-CBOR `ns1` attestation.
     IssueGrant {
-        /// Pen slug.
+        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
         #[arg(long)]
         pen: String,
 
-        /// Target active host Ed25519 public key (64 hex chars).
+        /// Target active host (`<handle|machine|64-hex>`).
         #[arg(long)]
-        host_pubkey: String,
+        server: String,
 
-        /// Optional Sub-Pen slug for Sub-Pen-scoped grants (omit for Root-Pen scope).
-        #[arg(long)]
-        subpen: Option<String>,
-
-        /// Hex-encoded 32-byte Sub-Pen `scope_salt` (required with `--subpen` unless cached locally).
+        /// Optional hex-encoded 32-byte Sub-Pen `scope_salt` override (auto-loaded from verified local directory when omitted).
         #[arg(long)]
         scope_salt: Option<String>,
 
-        /// Grant validity duration in days (`1..=90`, default 30).
-        #[arg(long, default_value_t = 30)]
+        /// Grant validity duration in days (`1..=90`, default 90).
+        #[arg(long, default_value_t = 90)]
         ttl_days: u64,
+
+        /// Do not record local `0600` automatic `CertGrant` renewal for this grant.
+        #[arg(long)]
+        no_auto_renew: bool,
 
         /// Append grant locally without POSTing to `hogman-registry`.
         #[arg(long)]
@@ -236,25 +245,52 @@ pub enum Commands {
         #[arg(long)]
         pen: String,
 
-        /// Hex-encoded Ed25519 `device_pubkey` to revoke.
-        #[arg(long)]
-        device: String,
+        /// Target member handle, unique machine name, or 64-hex `device_pubkey`.
+        target: Option<String>,
 
-        /// Confirm high-privilege Owner revocation interactively.
+        /// Narrow a multi-device handle or select a device directly (`<machine-name|64-hex>`).
+        #[arg(long)]
+        device: Option<String>,
+
+        /// Revoke all active devices belonging to the target handle (excluding owner's own device).
+        #[arg(long)]
+        all: bool,
+
+        /// Confirm high-privilege Owner revocation non-interactively.
         #[arg(long)]
         confirm: bool,
     },
 
-    /// Manage Sub-Pens and Sub-Pen scope commitments.
+    /// Manage Sub-Pens, Sub-Pen membership, and Sub-Pen scope commitments (`<pen>/<subpen>`).
     Subpen {
         #[command(subcommand)]
         action: SubpenCommand,
     },
 
-    /// Inspect share URLs, manage directory shares, and generate static 1-line PAC scripts.
-    Share {
-        #[command(subcommand)]
-        action: ShareCommand,
+    /// Publish a local web/folder/game share (`hogman share <name> <target>`) or inspect shares (`list`, `url`, `pac`).
+    Share(ShareArgs),
+
+    /// Remove a local host share from `shares.json`, publish updated `SignedHostShares`, and `SIGHUP` `hogman-hostd`.
+    Unshare {
+        /// Share slug to remove (`3..=20` lowercase RFC 1123 chars).
+        name: String,
+
+        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`). Omit if this host belongs to
+        /// exactly one active pen where it is an active host.
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Optional override path to the local `0600` `shares.json` file.
+        #[arg(long)]
+        shares_file: Option<PathBuf>,
+
+        /// Optional override path to the local `0600` `hostd.pid` file.
+        #[arg(long)]
+        pid_file: Option<PathBuf>,
+
+        /// Update local `shares.json` without uploading `SignedHostShares` to `hogman-registry`.
+        #[arg(long)]
+        offline: bool,
     },
 
     /// Generate and manage `hogman-hostd` host daemon configuration files.
@@ -285,14 +321,18 @@ pub enum Commands {
         authority_log: Option<PathBuf>,
     },
 
-    /// Launch the hardened direct `http://127.0.0.1:<ephemeral>/` Local Admin UI.
+    /// Launch the hardened direct `http://127.0.0.1:<ephemeral>/` Local Admin UI (or invalidate all sessions).
     Admin {
         /// Pairing code validity window in seconds (default 120 s).
         #[arg(long, default_value_t = 120)]
         pairing_ttl_secs: u64,
+
+        /// Immediately invalidate all active Local Admin UI Bearer sessions across running processes and exit.
+        #[arg(long)]
+        logout_all: bool,
     },
 
-    /// Run V2 diagnostics (relay V3/proxy preflight, socket permissions, Safari Private Relay).
+    /// Run V2 diagnostics (relay V3/proxy preflight, socket permissions, Safari Private Relay, certs).
     Doctor {
         /// Relay URL(s) to probe with `/ping`.
         #[arg(long = "relay")]
@@ -334,34 +374,118 @@ pub enum Commands {
     },
 }
 
+/// Arguments for `hogman share <name> <target>` OR `hogman share <list|url|pac|add|remove>`.
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct ShareArgs {
+    #[command(subcommand)]
+    pub action: Option<ShareCommand>,
+
+    /// Share slug (`3..=20` lowercase RFC 1123 chars, no `--`).
+    pub name: Option<String>,
+
+    /// Local target to share (`http(s)://...`, `host:port`, existing directory path, or
+    /// `<ip>:<port>` / `localhost:<port>` with `--game`).
+    pub target: Option<String>,
+
+    /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`). Omit if this host belongs to
+    /// exactly one active pen where it is an active host.
+    #[arg(long)]
+    pub pen: Option<String>,
+
+    /// Publish as a Direct-Only `ALPN_GAME` port share (`tcp`, `udp`, or `tcp_udp`).
+    #[arg(long, value_enum)]
+    pub game: Option<CliGameProto>,
+
+    /// Advisory local loopback port hint for `hogman game connect` (`>= 1024`, non-denylisted).
+    #[arg(long)]
+    pub default_port: Option<u16>,
+
+    /// Optional human-readable display name.
+    #[arg(long)]
+    pub display_name: Option<String>,
+
+    /// Allow sandboxed directory listing for folder shares without an index file.
+    #[arg(long)]
+    pub allow_dir_listing: bool,
+
+    /// Optional override path to the local `0600` `shares.json` file.
+    #[arg(long)]
+    pub shares_file: Option<PathBuf>,
+
+    /// Optional override path to the local `0600` `hostd.pid` file.
+    #[arg(long)]
+    pub pid_file: Option<PathBuf>,
+
+    /// Skip waiting for HTTPS certificate readiness after signaling `hogman-hostd`.
+    #[arg(long)]
+    pub no_wait: bool,
+
+    /// Update local `shares.json` without uploading `SignedHostShares` to `hogman-registry`.
+    #[arg(long)]
+    pub offline: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum SubpenCommand {
-    /// Compute a salted Layer-0 `dns_scope_commit` for a new Sub-Pen.
+    /// Compute a salted Layer-0 `dns_scope_commit` for a new Sub-Pen (`<pen>/<subpen>`).
     Commit {
-        /// Pen slug.
-        #[arg(long)]
-        pen: String,
-
-        /// Sub-Pen slug (`1..=19` lowercase RFC 1123 chars, no `--`).
-        #[arg(long)]
-        subpen: String,
+        /// Target `<pen>/<subpen>`.
+        target: String,
     },
 
     /// Create a Sub-Pen on Layer-0 (`GrantSubPenAdmin` with salted `dns_scope_commit`).
     Create {
-        /// Pen slug.
-        #[arg(long)]
-        pen: String,
+        /// Target `<pen>/<subpen>`.
+        target: String,
 
-        /// Sub-Pen slug (`1..=19` lowercase RFC 1123 chars, no `--`).
+        /// Optional active device granted `SubPenAdmin` (`<handle|machine|64-hex>`, defaults to this device).
         #[arg(long)]
-        subpen: String,
-
-        /// Optional active device pubkey (64 hex chars) granted `SubPenAdmin` (defaults to this device).
-        #[arg(long)]
-        admin_device: Option<String>,
+        admin: Option<String>,
 
         /// Record Sub-Pen creation locally without POSTing to `hogman-registry`.
+        #[arg(long)]
+        offline: bool,
+    },
+
+    /// Add a member handle or server (`<handle|machine|64-hex>`) to `<pen>/<subpen>`
+    /// (automatically chains a 90-day Sub-Pen `CertGrant` for servers).
+    Add {
+        /// Target `<pen>/<subpen>`.
+        target: String,
+
+        /// Member handle, unique machine name, or 64-hex device public key.
+        #[arg(long)]
+        handle: String,
+
+        /// Do not record local `0600` automatic `CertGrant` renewal for added servers.
+        #[arg(long)]
+        no_auto_renew: bool,
+
+        /// Skip interactive `[y/N]` confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+
+        /// Record locally without POSTing to `hogman-registry`.
+        #[arg(long)]
+        offline: bool,
+    },
+
+    /// Remove a member handle or server (`<handle|machine|64-hex>`) from `<pen>/<subpen>`
+    /// (revokes all active Sub-Pen `CertGrant`s for removed servers).
+    Remove {
+        /// Target `<pen>/<subpen>`.
+        target: String,
+
+        /// Member handle, unique machine name, or 64-hex device public key.
+        #[arg(long)]
+        handle: String,
+
+        /// Skip interactive `[y/N]` confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+
+        /// Record locally without POSTing to `hogman-registry`.
         #[arg(long)]
         offline: bool,
     },
@@ -371,6 +495,7 @@ pub enum SubpenCommand {
 pub enum ShareCommand {
     /// Validate and print a V2 single-label share URL (`https://<share>--<pen>.<apex>/`).
     Url {
+        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
         #[arg(long)]
         pen: String,
         #[arg(long)]
@@ -394,7 +519,7 @@ pub enum ShareCommand {
         no_fail_closed: bool,
     },
 
-    /// Add or update a share entry in the pen's GMK-encrypted directory snapshot.
+    /// Add or update an Owner-authoritative share entry in the pen's GMK-encrypted directory snapshot.
     Add {
         /// Pen slug.
         #[arg(long)]
@@ -419,7 +544,7 @@ pub enum ShareCommand {
         offline: bool,
     },
 
-    /// Remove a share entry from the pen's GMK-encrypted directory snapshot.
+    /// Remove an Owner-authoritative share entry from the pen's GMK-encrypted directory snapshot.
     Remove {
         /// Pen slug.
         #[arg(long)]
@@ -435,11 +560,12 @@ pub enum ShareCommand {
         offline: bool,
     },
 
-    /// List shares present in the pen's locally decrypted directory snapshot.
+    /// List verified shares in a pen (with live HTTPS certificate status when available).
     List {
-        /// Pen slug or 64-hex `GroupID`.
+        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`, or 64-hex `GroupID`).
+        /// Omit when exactly one active pen exists locally.
         #[arg(long)]
-        pen: String,
+        pen: Option<String>,
     },
 }
 
@@ -479,29 +605,32 @@ pub enum HostdCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum GameCommand {
-    /// Connect a local TCP/UDP game port to a remote peer strictly over Direct-Only `ALPN_GAME`.
+    /// Connect a local loopback TCP/UDP game port to a remote peer strictly over Direct-Only `ALPN_GAME`.
     Connect {
-        /// Pen slug.
+        /// Pen or Sub-Pen target (`<pen>` or `<pen>/<subpen>`).
         #[arg(long)]
         pen: String,
 
-        /// Target game share FQDN (e.g. `valheim--myfarm.pens.example`).
-        #[arg(long)]
-        share_fqdn: String,
+        /// Verified game share slug from `SignedHostShares` / `DirectorySnapshot` (resolves host, FQDN, protocol, and advisory default port).
+        share_name: Option<String>,
 
-        /// Remote host Ed25519 peer public key (64 hex chars).
+        /// Explicit target game share FQDN override (required if `share_name` is omitted).
         #[arg(long)]
-        peer: String,
+        share_fqdn: Option<String>,
+
+        /// Explicit remote host Ed25519 peer public key (64 hex chars; required if `share_name` is omitted).
+        #[arg(long)]
+        peer: Option<String>,
 
         /// Direct IP:port hint for the remote game host.
         #[arg(long = "addr")]
         direct_addrs: Vec<SocketAddr>,
 
-        /// Local loopback TCP port (`0` for ephemeral).
+        /// Explicit local loopback (`127.0.0.1`) TCP port (`0` uses advisory default_port or ephemeral).
         #[arg(long, default_value_t = 0)]
         local_tcp_port: u16,
 
-        /// Local loopback UDP port (`0` for ephemeral).
+        /// Explicit local loopback (`127.0.0.1`) UDP port (`0` uses advisory default_port or ephemeral).
         #[arg(long, default_value_t = 0)]
         local_udp_port: u16,
 
@@ -509,16 +638,17 @@ pub enum GameCommand {
         #[arg(long)]
         client_addr: Option<SocketAddr>,
 
-        /// Protocol(s) to tunnel locally.
-        #[arg(long, value_enum, default_value_t = CliGameProto::TcpAndUdp)]
-        proto: CliGameProto,
+        /// Protocol(s) to tunnel locally (defaults to share's declared protocol, or `tcp_udp` when connecting explicitly).
+        #[arg(long, value_enum)]
+        proto: Option<CliGameProto>,
     },
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliGameProto {
     Tcp,
     Udp,
+    #[value(name = "tcp_udp", alias = "tcp-and-udp")]
     TcpAndUdp,
 }
 
@@ -528,6 +658,26 @@ impl From<CliGameProto> for GameProtocol {
             CliGameProto::Tcp => Self::Tcp,
             CliGameProto::Udp => Self::Udp,
             CliGameProto::TcpAndUdp => Self::TcpAndUdp,
+        }
+    }
+}
+
+impl From<CliGameProto> for hogman_dag::GameProtocol {
+    fn from(v: CliGameProto) -> Self {
+        match v {
+            CliGameProto::Tcp => Self::Tcp,
+            CliGameProto::Udp => Self::Udp,
+            CliGameProto::TcpAndUdp => Self::TcpUdp,
+        }
+    }
+}
+
+impl From<hogman_dag::GameProtocol> for GameProtocol {
+    fn from(v: hogman_dag::GameProtocol) -> Self {
+        match v {
+            hogman_dag::GameProtocol::Tcp => Self::Tcp,
+            hogman_dag::GameProtocol::Udp => Self::Udp,
+            hogman_dag::GameProtocol::TcpUdp => Self::TcpAndUdp,
         }
     }
 }

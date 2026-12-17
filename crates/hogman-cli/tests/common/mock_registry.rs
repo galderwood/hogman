@@ -24,9 +24,9 @@ use futures_util::stream::{self, Stream};
 use hogman_dag::{
     AuthorityState, CanonicalCbor, CheckpointBlob, Ed25519PublicKey, Ed25519Signature,
     EncryptedInviteBundle, EntryHash, EquivocationOutcome, FetchToken, FetchTokenHash, GroupId,
-    INVITE_BUNDLE_MAX_BYTES, InviteId, InviteSubmission, LogOp, RevocationAck,
-    SignedDirectorySnapshot, SignedLogEntry, StrictV2Verifier, SubmitToken, SubmitTokenHash,
-    WrapBlobKey, WrappedGmk, hash_fetch_token, verify_submit_token,
+    HOST_SHARES_MAX_BYTES, INVITE_BUNDLE_MAX_BYTES, InviteId, InviteSubmission, LogOp,
+    RevocationAck, SignedDirectorySnapshot, SignedHostShares, SignedLogEntry, StrictV2Verifier,
+    SubmitToken, SubmitTokenHash, WrapBlobKey, WrappedGmk, hash_fetch_token, verify_submit_token,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -46,6 +46,7 @@ const MAX_INVITE_TTL_SECS: u64 = 7 * 86_400;
 const DEFAULT_ENTRIES_PAGE_LIMIT: usize = 200;
 const MAX_ENTRIES_PAGE_LIMIT: usize = 500;
 const MAX_DIRECTORY_BODY_BYTES: usize = 256 * 1024;
+const MAX_HOST_SHARES_HTTP_BODY_BYTES: usize = HOST_SHARES_MAX_BYTES * 2 + 4096;
 const WATCH_BROADCAST_CAPACITY: usize = 256;
 
 /// Default relay URL advertised by [`MockRegistry::start`].
@@ -101,6 +102,28 @@ struct DirectoryUpdateEvent {
     dir_seq: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct HostSharesUpdateEvent {
+    host_pubkey: String,
+    gmk_epoch: u64,
+    shares_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StoredHostShares {
+    host_pubkey: String,
+    gmk_epoch: u64,
+    shares_seq: u64,
+    signed_host_shares_cbor_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HostSharesListResponse {
+    group_id: String,
+    gmk_epoch: u64,
+    hosts: Vec<StoredHostShares>,
+}
+
 struct MockPen {
     state: AuthorityState,
     /// Complete history of non-rolled-back entries by `seq` (for `RotateOwner` restoration).
@@ -111,9 +134,12 @@ struct MockPen {
     checkpoints: HashMap<EntryHash, Vec<u8>>,
     /// `(owner_epoch, gmk_epoch, dir_seq, raw_cbor)`
     directory: Option<(u64, u64, u64, Vec<u8>)>,
+    /// `host_pubkey -> (gmk_epoch, shares_seq, canonical_cbor)`
+    host_shares: HashMap<Ed25519PublicKey, (u64, u64, Vec<u8>)>,
     revocation_acks: HashMap<Ed25519PublicKey, (i64, Vec<u8>)>,
     watch_tx: broadcast::Sender<WatchEvent>,
     dir_watch_tx: watch::Sender<Option<DirectoryUpdateEvent>>,
+    host_shares_watch_tx: watch::Sender<Option<HostSharesUpdateEvent>>,
     watch_auth_tx: watch::Sender<u64>,
 }
 
@@ -283,6 +309,16 @@ impl MockRegistry {
             .is_some_and(|i| i.enc_bundle_cbor.is_some() || i.fetch_token_hash.is_some())
     }
 
+    /// Returns the number of stored `SignedHostShares` blobs currently held for `group_id`.
+    pub fn count_host_shares(&self, group_id: GroupId) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .pens
+            .get(&group_id)
+            .map_or(0, |p| p.host_shares.len())
+    }
+
     /// Shuts down the loopback mock registry server cleanly.
     pub async fn shutdown(self) {
         self.cancel.cancel();
@@ -313,6 +349,14 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/v2/pens/{group_id}/directory",
             put(handle_put_directory).get(handle_get_directory),
+        )
+        .route(
+            "/v2/pens/{group_id}/hosts/shares",
+            get(handle_get_host_shares),
+        )
+        .route(
+            "/v2/pens/{group_id}/hosts/{host_pubkey}/shares",
+            put(handle_put_host_shares),
         )
         .route(
             "/v2/pens/{group_id}/revocation-ack",
@@ -414,6 +458,12 @@ struct JsonRevocationAckBody {
 #[derive(Debug, Deserialize)]
 struct JsonInviteSubmitBody {
     submission_cbor_hex: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutHostSharesRequest {
+    signed_host_shares_cbor_hex: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -814,6 +864,7 @@ async fn handle_create_pen(
 
     let (watch_tx, _) = broadcast::channel(WATCH_BROADCAST_CAPACITY);
     let (dir_watch_tx, _) = watch::channel(None);
+    let (host_shares_watch_tx, _) = watch::channel(None);
     let (watch_auth_tx, _) = watch::channel(0u64);
 
     let resp_json = commit_response_json(&state, entry_hash, &guard.fleet_relay_urls);
@@ -826,9 +877,11 @@ async fn handle_create_pen(
             wraps,
             checkpoints: HashMap::new(),
             directory: None,
+            host_shares: HashMap::new(),
             revocation_acks: HashMap::new(),
             watch_tx,
             dir_watch_tx,
+            host_shares_watch_tx,
             watch_auth_tx,
         },
     );
@@ -928,6 +981,7 @@ async fn handle_append_entry(
                 {
                     pen.state = eq_staged;
                     pen.directory = None;
+                    pen.host_shares.clear();
                     let cur = *pen.watch_auth_tx.borrow();
                     let _ = pen.watch_auth_tx.send(cur.saturating_add(1));
                     return json_resp(
@@ -1024,6 +1078,10 @@ async fn handle_append_entry(
         || staged.is_frozen()
     {
         pen.directory = None;
+        pen.host_shares.clear();
+    }
+    if let LogOp::RevokeDevice(ref op) = entry.body.op {
+        pen.host_shares.remove(&op.device_pubkey);
     }
 
     let auth_changed = staged.active_devices().len() != prev_active_len
@@ -1101,6 +1159,7 @@ async fn handle_submit_equivocation(
     {
         Ok(EquivocationOutcome::Frozen { owner_epoch, seq }) => {
             pen.directory = None;
+            pen.host_shares.clear();
             let cur = *pen.watch_auth_tx.borrow();
             let _ = pen.watch_auth_tx.send(cur.saturating_add(1));
             json_resp(
@@ -1391,6 +1450,196 @@ async fn handle_get_directory(
         }
         _ => err_resp(StatusCode::NOT_FOUND, "directory snapshot not found"),
     }
+}
+
+async fn handle_put_host_shares(
+    State(st): State<AppState>,
+    Path((group_id_hex, host_pubkey_hex)): Path<(String, String)>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(r) => return r,
+    };
+    let host_pubkey = match decode_hex_fixed::<32>(&host_pubkey_hex, "host_pubkey") {
+        Ok(b) => Ed25519PublicKey(b),
+        Err(r) => return r,
+    };
+    if body.len() > MAX_HOST_SHARES_HTTP_BODY_BYTES {
+        return err_resp(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "host shares HTTP body exceeds maximum allowed size",
+        );
+    }
+    let caller = match verify_request_auth(&headers, &Method::PUT, &uri, &body) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    if caller != host_pubkey {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "authenticated signer must match path host_pubkey",
+        );
+    }
+
+    let req: PutHostSharesRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+    };
+    if req.signed_host_shares_cbor_hex.len() > HOST_SHARES_MAX_BYTES * 2 {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("signed_host_shares_cbor_hex exceeds maximum {HOST_SHARES_MAX_BYTES} byte limit"),
+        );
+    }
+    let cbor_bytes = match hex::decode(&req.signed_host_shares_cbor_hex) {
+        Ok(b) => b,
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                format!("invalid signed_host_shares_cbor_hex: {e}"),
+            );
+        }
+    };
+    if cbor_bytes.len() > HOST_SHARES_MAX_BYTES {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("SignedHostShares exceeds maximum size of {HOST_SHARES_MAX_BYTES} bytes"),
+        );
+    }
+    let signed = match SignedHostShares::from_canonical_cbor(&cbor_bytes) {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    if signed.group_id != group_id {
+        return err_resp(StatusCode::BAD_REQUEST, "SignedHostShares group_id mismatch");
+    }
+    if signed.host_pubkey != host_pubkey {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "SignedHostShares host_pubkey mismatch",
+        );
+    }
+    if let Err(e) = signed.verify_signature_only() {
+        return err_resp(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    let canonical_cbor = match signed.to_canonical_cbor() {
+        Ok(b) => b,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    if canonical_cbor.len() > HOST_SHARES_MAX_BYTES {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("SignedHostShares exceeds maximum size of {HOST_SHARES_MAX_BYTES} bytes"),
+        );
+    }
+
+    let mut guard = st.inner.lock().unwrap();
+    let Some(pen) = guard.pens.get_mut(&group_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "pen not found");
+    };
+    let role = CallerRole::inspect(&pen.state, &caller);
+    if !role.is_active_host || role.is_frozen {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "caller is not an active host of an unfrozen pen",
+        );
+    }
+    let current_gmk_epoch = pen.state.gmk_epoch();
+    if signed.gmk_epoch != current_gmk_epoch {
+        return err_resp(
+            StatusCode::CONFLICT,
+            format!(
+                "SignedHostShares gmk_epoch {} does not match current gmk_epoch {current_gmk_epoch}",
+                signed.gmk_epoch
+            ),
+        );
+    }
+    if let Some((ex_gmk, ex_seq, _)) = pen.host_shares.get(&host_pubkey)
+        && (signed.gmk_epoch, signed.shares_seq) <= (*ex_gmk, *ex_seq)
+    {
+        return err_resp(
+            StatusCode::CONFLICT,
+            format!(
+                "host_shares (gmk_epoch={}, shares_seq={}) must strictly exceed existing ({ex_gmk}, {ex_seq})",
+                signed.gmk_epoch, signed.shares_seq
+            ),
+        );
+    }
+
+    let host_pubkey_hex = host_pubkey.to_hex();
+    pen.host_shares.insert(
+        host_pubkey,
+        (signed.gmk_epoch, signed.shares_seq, canonical_cbor),
+    );
+    let _ = pen
+        .host_shares_watch_tx
+        .send_replace(Some(HostSharesUpdateEvent {
+            host_pubkey: host_pubkey_hex.clone(),
+            gmk_epoch: signed.gmk_epoch,
+            shares_seq: signed.shares_seq,
+        }));
+
+    json_resp(
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "host_pubkey": host_pubkey_hex,
+            "gmk_epoch": signed.gmk_epoch,
+            "shares_seq": signed.shares_seq,
+        }),
+    )
+}
+
+async fn handle_get_host_shares(
+    State(st): State<AppState>,
+    Path(group_id_hex): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(r) => return r,
+    };
+    let caller = match verify_request_auth(&headers, &Method::GET, &uri, &[]) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let guard = st.inner.lock().unwrap();
+    let Some(pen) = guard.pens.get(&group_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "pen not found");
+    };
+    if !CallerRole::inspect(&pen.state, &caller).can_read_pen() {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "caller is not authorized to read host shares for this pen",
+        );
+    }
+    let current_gmk_epoch = pen.state.gmk_epoch();
+    let mut hosts = Vec::new();
+    if !pen.state.is_frozen() {
+        for (pk, (gmk_epoch, shares_seq, cbor)) in &pen.host_shares {
+            if pen.state.is_host_active(pk) && *gmk_epoch == current_gmk_epoch {
+                hosts.push(StoredHostShares {
+                    host_pubkey: pk.to_hex(),
+                    gmk_epoch: *gmk_epoch,
+                    shares_seq: *shares_seq,
+                    signed_host_shares_cbor_hex: hex::encode(cbor),
+                });
+            }
+        }
+        hosts.sort_by(|a, b| a.host_pubkey.cmp(&b.host_pubkey));
+    }
+    json_resp(
+        StatusCode::OK,
+        HostSharesListResponse {
+            group_id: group_id.to_hex(),
+            gmk_epoch: current_gmk_epoch,
+            hosts,
+        },
+    )
 }
 
 async fn handle_register_invite(
@@ -1785,6 +2034,7 @@ struct SseState {
     backlog: VecDeque<WatchEvent>,
     log_rx: broadcast::Receiver<WatchEvent>,
     dir_rx: watch::Receiver<Option<DirectoryUpdateEvent>>,
+    host_shares_rx: watch::Receiver<Option<HostSharesUpdateEvent>>,
     auth_rx: watch::Receiver<u64>,
     closing: bool,
 }
@@ -1845,6 +2095,7 @@ async fn handle_watch_sse(
             backlog,
             log_rx: pen.watch_tx.subscribe(),
             dir_rx: pen.dir_watch_tx.subscribe(),
+            host_shares_rx: pen.host_shares_watch_tx.subscribe(),
             auth_rx: pen.watch_auth_tx.subscribe(),
             closing: false,
         }
@@ -1930,6 +2181,27 @@ async fn handle_watch_sse(
                                 return Some((
                                     Ok::<Event, Infallible>(
                                         Event::default().event("directory_updated").data(data),
+                                    ),
+                                    s,
+                                ));
+                            }
+                        }
+                        Err(_) => return None,
+                    }
+                }
+                hs_changed = s.host_shares_rx.changed() => {
+                    match hs_changed {
+                        Ok(()) => {
+                            if !is_authorized(&s) {
+                                return None;
+                            }
+                            let maybe_ev = s.host_shares_rx.borrow_and_update().clone();
+                            if let Some(ev) = maybe_ev
+                                && let Ok(data) = serde_json::to_string(&ev)
+                            {
+                                return Some((
+                                    Ok::<Event, Infallible>(
+                                        Event::default().event("host_shares").data(data),
                                     ),
                                     s,
                                 ));

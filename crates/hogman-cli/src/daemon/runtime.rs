@@ -130,7 +130,7 @@ impl DaemonRuntime {
                 continue;
             }
             match inner.sync_pen_lock_free(group_id, is_pending).await {
-                Ok((out, _, _, _)) => {
+                Ok((out, _, _, _, _)) => {
                     if is_pending && out.registry_access_denied && !out.revoked {
                         debug!(
                             group_id = %group_id.to_hex(),

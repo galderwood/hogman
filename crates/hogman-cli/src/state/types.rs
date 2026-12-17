@@ -1,6 +1,7 @@
 //! Core client state data structures, URL validation, keychain policies/slots,
 //! and hybrid KEM keypair encoding.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -10,8 +11,9 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use hogman_dag::{
-    DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash, Gmk, GroupId,
-    HybridKemKeyPair, ML_KEM_768_DK_LEN, ML_KEM_768_EK_LEN, WrapAlg, X25519_KEY_LEN,
+    AuthorityState, CertGrantScope, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
+    EntryHash, Gmk, GrantId, GroupId, HostShareEntry, HybridKemKeyPair, ML_KEM_768_DK_LEN,
+    ML_KEM_768_EK_LEN, ScopeSalt, SubPenId, WrapAlg, X25519_KEY_LEN,
 };
 
 use crate::{CliError, Result};
@@ -262,6 +264,79 @@ pub enum PenLifecycleStatus {
     },
 }
 
+/// Maximum number of local `auto_renew_audit` entries retained per pen (`#4416`).
+pub const MAX_AUTO_RENEW_AUDIT_ENTRIES: usize = 64;
+
+/// Builds the canonical anti-hijack share scope key (`"<slug>"` for Root-Pen shares,
+/// `"<subpen>/<slug>"` for Sub-Pen shares).
+pub fn canonical_share_scope_key(subpen_slug: Option<&str>, share_slug: &str) -> String {
+    match subpen_slug {
+        Some(sp) => format!("{sp}/{share_slug}"),
+        None => share_slug.to_owned(),
+    }
+}
+
+/// Narrow Layer-0 `CertGrant` scope eligible for local `0600` automatic 90-day renewal (`#4416`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AutoRenewScope {
+    RootPen,
+    SubPen {
+        subpen_id: SubPenId,
+        subpen_slug: String,
+        scope_salt: ScopeSalt,
+    },
+}
+
+impl AutoRenewScope {
+    /// Human-readable scope label for audit logs and dashboard snapshots.
+    pub fn label(&self) -> String {
+        match self {
+            Self::RootPen => "root".to_owned(),
+            Self::SubPen { subpen_slug, .. } => format!("subpen:{subpen_slug}"),
+        }
+    }
+
+    /// Returns `true` iff this local scope matches the Layer-0 [`CertGrantScope`].
+    pub fn matches_cert_grant_scope(&self, grant_scope: &CertGrantScope) -> bool {
+        match (self, grant_scope) {
+            (Self::RootPen, CertGrantScope::RootPen) => true,
+            (
+                Self::SubPen { subpen_id, .. },
+                CertGrantScope::SubPen {
+                    subpen_id: g_sp, ..
+                },
+            ) => subpen_id == g_sp,
+            _ => false,
+        }
+    }
+}
+
+/// Strictly local `0600` owner/SubPenAdmin auto-renew grant entry (`#4402`, `#4416`, `#4433`).
+///
+/// NEVER populated from `hogman-registry` or the Local Admin UI — written strictly by local
+/// owner/SubPenAdmin CLI flows (`approve --server`, `issue-grant`, `subpen add` for servers)
+/// unless `--no-auto-renew` is passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRenewGrantRecord {
+    pub grant_id: GrantId,
+    pub host_pubkey: Ed25519PublicKey,
+    pub scope: AutoRenewScope,
+    pub last_renewed_at_unix: i64,
+    pub expires_at_unix: i64,
+}
+
+/// Structured audit record emitted on every automatic 90-day `CertGrant` renewal (`#4416`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRenewAuditEntry {
+    pub timestamp_unix: i64,
+    pub old_grant_id: GrantId,
+    pub new_grant_id: GrantId,
+    pub host_pubkey: Ed25519PublicKey,
+    pub scope_label: String,
+    pub expires_at_unix: i64,
+}
+
 /// Persisted metadata and runtime key state for one joined/owned pen.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PenClientRecord {
@@ -301,6 +376,26 @@ pub struct PenClientRecord {
     /// used by `DaemonRuntime` to clean up expired pending joins automatically (`#4392`, `#4395`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_invite_expires_at_unix: Option<i64>,
+    /// Monotonic `(gmk_epoch, shares_seq)` rollback pin per active host (`SignedHostShares`).
+    #[serde(default)]
+    pub host_shares_pins: BTreeMap<Ed25519PublicKey, (u64, u64)>,
+    /// Verified decrypted `SignedHostShares` entries per active host.
+    #[serde(default)]
+    pub cached_host_shares: BTreeMap<Ed25519PublicKey, Vec<HostShareEntry>>,
+    /// Monotonic local sequence counter for `hogman share` publications on this host.
+    #[serde(default)]
+    pub local_host_shares_seq: u64,
+    /// Anti-hijack pin mapping canonical share scope key (`"<slug>"` or `"<subpen>/<slug>"`)
+    /// to its pinned owning `host_pubkey` (`#4395`). Never silently transferred when a host drops a slug.
+    #[serde(default)]
+    pub pinned_share_hosts: BTreeMap<String, Ed25519PublicKey>,
+    /// Local-only `0600` auto-renew grant list (`#4402`, `#4416`, `#4433`). Never populated
+    /// from registry or Admin UI.
+    #[serde(default)]
+    pub auto_renew_grants: Vec<AutoRenewGrantRecord>,
+    /// Bounded audit trail of local automatic 90-day `CertGrant` renewals (last 64 entries).
+    #[serde(default)]
+    pub auto_renew_audit: Vec<AutoRenewAuditEntry>,
     /// Live in-memory `GMK` (never serialized to cleartext disk JSON; zeroized on drop or quarantine).
     #[serde(skip)]
     pub(super) gmk: Option<Gmk>,
@@ -320,6 +415,8 @@ impl fmt::Debug for PenClientRecord {
             .field("gmk_epoch", &self.gmk_epoch)
             .field("head_seq", &self.head_seq)
             .field("directory_seq", &self.directory_seq)
+            .field("local_host_shares_seq", &self.local_host_shares_seq)
+            .field("auto_renew_grants_count", &self.auto_renew_grants.len())
             .field("status", &self.status)
             .field("has_gmk", &self.gmk.is_some())
             .finish()
@@ -369,6 +466,12 @@ impl PenClientRecord {
             directory,
             directory_seq: 0,
             pending_invite_expires_at_unix: None,
+            host_shares_pins: BTreeMap::new(),
+            cached_host_shares: BTreeMap::new(),
+            local_host_shares_seq: 0,
+            pinned_share_hosts: BTreeMap::new(),
+            auto_renew_grants: Vec::new(),
+            auto_renew_audit: Vec::new(),
             gmk: None,
         }
     }
@@ -406,6 +509,12 @@ impl PenClientRecord {
             directory: None,
             directory_seq: 0,
             pending_invite_expires_at_unix: None,
+            host_shares_pins: BTreeMap::new(),
+            cached_host_shares: BTreeMap::new(),
+            local_host_shares_seq: 0,
+            pinned_share_hosts: BTreeMap::new(),
+            auto_renew_grants: Vec::new(),
+            auto_renew_audit: Vec::new(),
             gmk: None,
         }
     }
@@ -431,11 +540,101 @@ impl PenClientRecord {
         matches!(self.status, PenLifecycleStatus::Quarantined { .. })
     }
 
-    /// Zeroes and drops any in-memory `GMK` and cached directory snapshot.
+    /// Zeroes and drops any in-memory `GMK`, cached directory/host shares, and local auto-renew grants.
     pub fn zeroize_gmk_and_caches(&mut self) {
         // Dropping `Gmk` executes its `ZeroizeOnDrop` implementation.
         let _ = self.gmk.take();
         self.directory = None;
+        self.host_shares_pins.clear();
+        self.cached_host_shares.clear();
+        self.auto_renew_grants.clear();
+    }
+
+    /// Clears epoch-scoped host share pins, cached shares, and local publication seq on GMK/owner rotation.
+    pub fn reset_host_shares_for_new_epoch(&mut self) {
+        self.host_shares_pins.clear();
+        self.cached_host_shares.clear();
+        self.local_host_shares_seq = 0;
+    }
+
+    /// Upserts a local `0600` auto-renew grant record, replacing any prior grant for the same
+    /// `(host_pubkey, scope)` or `grant_id`.
+    pub fn record_auto_renew_grant(&mut self, record: AutoRenewGrantRecord) {
+        self.auto_renew_grants.retain(|existing| {
+            existing.grant_id != record.grant_id
+                && !(existing.host_pubkey == record.host_pubkey && existing.scope == record.scope)
+        });
+        self.auto_renew_grants.push(record);
+    }
+
+    /// Appends an auto-renew audit entry, capping history to [`MAX_AUTO_RENEW_AUDIT_ENTRIES`].
+    pub fn push_auto_renew_audit(&mut self, entry: AutoRenewAuditEntry) {
+        self.auto_renew_audit.push(entry);
+        if self.auto_renew_audit.len() > MAX_AUTO_RENEW_AUDIT_ENTRIES {
+            let excess = self.auto_renew_audit.len() - MAX_AUTO_RENEW_AUDIT_ENTRIES;
+            self.auto_renew_audit.drain(..excess);
+        }
+    }
+
+    /// Removes all local auto-renew entries targeting `host_pubkey`.
+    pub fn remove_auto_renew_for_host(&mut self, host_pubkey: &Ed25519PublicKey) {
+        self.auto_renew_grants
+            .retain(|g| g.host_pubkey != *host_pubkey);
+    }
+
+    /// Removes any local auto-renew entry matching `grant_id`.
+    pub fn remove_auto_renew_for_grant(&mut self, grant_id: &GrantId) {
+        self.auto_renew_grants.retain(|g| g.grant_id != *grant_id);
+    }
+
+    /// Removes any local auto-renew entry targeting `(host_pubkey, subpen_id)`.
+    pub fn remove_auto_renew_for_host_subpen(
+        &mut self,
+        host_pubkey: &Ed25519PublicKey,
+        subpen_id: &SubPenId,
+    ) {
+        self.auto_renew_grants.retain(|g| {
+            !(g.host_pubkey == *host_pubkey
+                && matches!(
+                    g.scope,
+                    AutoRenewScope::SubPen {
+                        subpen_id: sp_id, ..
+                    } if sp_id == *subpen_id
+                ))
+        });
+    }
+
+    /// Prunes local `auto_renew_grants` against a verified Layer-0 [`AuthorityState`]:
+    /// clears ALL grants if the pen is frozen or `owner_epoch` rotated, and removes any grant
+    /// that was revoked, whose host is no longer active, or whose Sub-Pen no longer exists.
+    pub fn prune_auto_renew_against_state(&mut self, state: &AuthorityState) {
+        if state.is_frozen() || state.owner_epoch() != self.owner_epoch {
+            self.auto_renew_grants.clear();
+            return;
+        }
+        self.auto_renew_grants.retain(|g| {
+            if !state.is_host_active(&g.host_pubkey) {
+                return false;
+            }
+            if state.revoked_grants().contains(&g.grant_id) {
+                return false;
+            }
+            let Some(live) = state.active_grants().get(&g.grant_id) else {
+                return false;
+            };
+            if live.host_pubkey != g.host_pubkey
+                || live.owner_epoch != state.owner_epoch()
+                || !g.scope.matches_cert_grant_scope(&live.scope)
+            {
+                return false;
+            }
+            if let AutoRenewScope::SubPen { subpen_id, .. } = &g.scope
+                && !state.subpen_commits().contains_key(subpen_id)
+            {
+                return false;
+            }
+            true
+        });
     }
 }
 

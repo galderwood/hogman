@@ -52,6 +52,7 @@ pub fn classify_acme_problem(problem: Problem) -> AcmeError {
     if is_rate_limited || is_server_error {
         return AcmeError::CaUnavailable {
             status: problem.status,
+            retry_after_unix: None,
             message: problem.to_string(),
         };
     }
@@ -68,15 +69,18 @@ pub(super) fn classify_instant_acme_error(err: instant_acme::Error) -> AcmeError
         instant_acme::Error::Api(problem) => classify_acme_problem(problem),
         instant_acme::Error::Timeout(_) => AcmeError::CaUnavailable {
             status: None,
+            retry_after_unix: None,
             message: "timed out waiting for ACME CA response".into(),
         },
         instant_acme::Error::Hyper(e) => AcmeError::CaUnavailable {
             status: None,
+            retry_after_unix: None,
             message: format!("ACME transport error: {e}"),
         },
         instant_acme::Error::Str("error response from newNonce resource") => {
             AcmeError::CaUnavailable {
                 status: None,
+                retry_after_unix: None,
                 message: "ACME CA newNonce resource unavailable".into(),
             }
         }
@@ -87,6 +91,7 @@ pub(super) fn classify_instant_acme_error(err: instant_acme::Error) -> AcmeError
             } else {
                 AcmeError::CaUnavailable {
                     status: None,
+                    retry_after_unix: None,
                     message: format!("ACME CA transport/outage error: {msg}"),
                 }
             }

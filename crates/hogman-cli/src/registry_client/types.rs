@@ -2,7 +2,10 @@
 
 use std::fmt;
 
-use hogman_dag::{CanonicalCbor, Ed25519PublicKey, EntryHash, GroupId, SignedLogEntry, WrappedGmk};
+use hogman_dag::{
+    CanonicalCbor, Ed25519PublicKey, EntryHash, GroupId, SignedHostShares, SignedLogEntry,
+    WrappedGmk,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -147,6 +150,54 @@ pub struct DirectoryPutResponse {
     pub owner_epoch: u64,
     pub gmk_epoch: u64,
     pub dir_seq: u64,
+}
+
+/// Wire request body for `PUT /v2/pens/{group_id}/hosts/{host_pubkey}/shares`.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct PutHostSharesRequest {
+    pub(super) signed_host_shares_cbor_hex: String,
+}
+
+/// Success response returned by `PUT /v2/pens/{group_id}/hosts/{host_pubkey}/shares`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutHostSharesResponse {
+    pub ok: bool,
+    pub host_pubkey: String,
+    pub gmk_epoch: u64,
+    pub shares_seq: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct WireStoredHostShares {
+    pub(super) host_pubkey: String,
+    pub(super) gmk_epoch: u64,
+    pub(super) shares_seq: u64,
+    pub(super) signed_host_shares_cbor_hex: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct WireHostSharesListResponse {
+    pub(super) group_id: String,
+    pub(super) gmk_epoch: u64,
+    pub(super) hosts: Vec<WireStoredHostShares>,
+}
+
+/// Envelope-signature-verified per-host share catalog item returned by
+/// `GET /v2/pens/{group_id}/hosts/shares`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredHostSharesItem {
+    pub host_pubkey: Ed25519PublicKey,
+    pub gmk_epoch: u64,
+    pub shares_seq: u64,
+    pub signed: SignedHostShares,
+}
+
+/// Verified response returned by `GET /v2/pens/{group_id}/hosts/shares`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListHostSharesResponse {
+    pub group_id: GroupId,
+    pub gmk_epoch: u64,
+    pub hosts: Vec<StoredHostSharesItem>,
 }
 
 #[derive(Debug, Deserialize)]

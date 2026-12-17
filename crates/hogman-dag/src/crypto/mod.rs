@@ -3,8 +3,10 @@
 //! wrapping, `key_commit`, and Layer-1 `GMK` directory encryption.
 
 mod directory;
+mod host_shares;
 mod hybrid_kem;
 mod keys;
+mod padding;
 mod signed_directory;
 mod types;
 mod wrap;
@@ -20,7 +22,13 @@ pub use directory::{
     decrypt_directory_bytes, encrypt_directory, encrypt_directory_bytes,
     validate_directory_display_str,
 };
-pub use signed_directory::{DirectorySnapshotBody, SignedDirectorySnapshot};
+pub use host_shares::{
+    GameProtocol, HOST_SHARES_AAD_DOMAIN, HOST_SHARES_AEAD_KEY_CONTEXT, HOST_SHARES_MAX_BYTES,
+    HOST_SHARES_MAX_ENTRIES, HOST_SHARES_MIN_GAME_PORT, HOST_SHARES_PAD_BUCKETS,
+    HOST_SHARES_SIGNING_CONTEXT, HOST_SHARES_VERSION_V1, HostShareEntry, HostShareKind,
+    HostSharesPayload, SignedHostShares, derive_host_shares_key, encrypt_and_sign_host_shares,
+    verify_and_decrypt_host_shares,
+};
 pub use hybrid_kem::{
     HybridKemKeyPair, HybridKemPublicKey, MlKem768KeyPair, X25519SecretKey, validate_mlkem_ek,
     validate_x25519_public_key,
@@ -28,6 +36,8 @@ pub use hybrid_kem::{
 pub use keys::{
     DeviceKeyPop, Ed25519SecretKey, derive_pen_transport_key, sign_device_pop, verify_device_pop,
 };
+pub use padding::{PAD_LEN_PREFIX_BYTES, pad_to_buckets, unpad_from_buckets};
+pub use signed_directory::{DirectorySnapshotBody, SignedDirectorySnapshot};
 pub use types::{
     DnsScopeCommit, Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId, KeyCommit,
     MlKem768EncapsulationKey, ScopeSalt, SigAlg, SubPenId, WrapAlg, X25519PublicKey,

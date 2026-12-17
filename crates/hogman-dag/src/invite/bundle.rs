@@ -7,16 +7,18 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::{
-    INVITE_BUNDLE_AAD_DOMAIN, INVITE_BUNDLE_MAX_BYTES, INVITE_TOKEN_VERSION_V1, InviteId,
-    InviteSecret, MAX_INVITE_TTL_SECS, derive_invite_meta_key, serde_fixed,
-    validate_canonical_handle,
+    INVITE_BUNDLE_AAD_DOMAIN, INVITE_BUNDLE_MAX_BYTES, INVITE_BUNDLE_PAD_BUCKETS,
+    INVITE_TOKEN_VERSION_V1, InviteId, InviteSecret, MAX_INVITE_TTL_SECS, derive_invite_meta_key,
+    serde_fixed, validate_canonical_handle,
 };
 use crate::cbor::{
     CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_text, cbor_u64,
     decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array, expect_bytes,
     expect_fixed_bytes, expect_i64, expect_text, expect_u64,
 };
-use crate::crypto::{Ed25519PublicKey, EntryHash, GroupId, random_bytes};
+use crate::crypto::{
+    Ed25519PublicKey, EntryHash, GroupId, pad_to_buckets, random_bytes, unpad_from_buckets,
+};
 use crate::names::{validate_pen_apex, validate_pen_slug};
 use crate::{
     DagError, ED25519_PK_LEN, GROUP_ID_LEN, INVITE_ID_LEN, Result, XCHACHA20_NONCE_LEN,
@@ -269,7 +271,11 @@ pub fn encrypt_invite_bundle(
     now_unix: i64,
 ) -> Result<EncryptedInviteBundle> {
     validate_bundle_expiry(bundle.expires_at_unix, now_unix)?;
-    let plaintext = Zeroizing::new(bundle.to_canonical_cbor()?);
+    let raw_cbor = Zeroizing::new(bundle.to_canonical_cbor()?);
+    let plaintext = Zeroizing::new(pad_to_buckets(
+        raw_cbor.as_slice(),
+        INVITE_BUNDLE_PAD_BUCKETS,
+    )?);
     let meta_key = Zeroizing::new(derive_invite_meta_key(secret));
     let nonce: [u8; XCHACHA20_NONCE_LEN] = random_bytes()?;
     let aad = invite_bundle_aad(invite_id);
@@ -297,7 +303,8 @@ pub fn encrypt_invite_bundle(
 }
 
 /// Verifies envelope bounds, decrypts an [`EncryptedInviteBundle`] under `derive_invite_meta_key(secret)`,
-/// decodes canonical CBOR with zero unknown fields, and enforces expiry/TTL bounds against `now_unix`.
+/// unpads its fixed-bucket plaintext, decodes canonical CBOR with zero unknown fields, and enforces
+/// expiry/TTL bounds against `now_unix`.
 pub fn decrypt_invite_bundle(
     secret: &InviteSecret,
     invite_id: &InviteId,
@@ -311,7 +318,7 @@ pub fn decrypt_invite_bundle(
     let aad = invite_bundle_aad(invite_id);
     let cipher = XChaCha20Poly1305::new_from_slice(&*meta_key)
         .map_err(|_| DagError::Crypto("XChaCha20-Poly1305 key init failed".to_owned()))?;
-    let plaintext = Zeroizing::new(
+    let padded = Zeroizing::new(
         cipher
             .decrypt(
                 &XNonce::from(enc.nonce),
@@ -322,6 +329,10 @@ pub fn decrypt_invite_bundle(
             )
             .map_err(|_| DagError::Crypto("InviteBundle AEAD decryption failed".to_owned()))?,
     );
+    let plaintext = Zeroizing::new(unpad_from_buckets(
+        padded.as_slice(),
+        INVITE_BUNDLE_PAD_BUCKETS,
+    )?);
 
     let bundle = InviteBundle::from_canonical_cbor(plaintext.as_slice())?;
     validate_bundle_expiry(bundle.expires_at_unix, now_unix)?;

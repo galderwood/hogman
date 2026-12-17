@@ -20,7 +20,9 @@ use super::websocket::{
 };
 use crate::acl::SessionCancellationGuard;
 use crate::folder::{HostdBody, empty_body};
-use crate::ssrf::{IdentityScope, resolve_and_dial_tcp, sanitize_and_inject_identity_headers};
+use crate::ssrf::{
+    IdentityScope, UpstreamPolicy, resolve_and_dial_tcp, sanitize_and_inject_identity_headers,
+};
 use crate::{HostdError, Result};
 
 impl HttpProxyServer {
@@ -78,7 +80,10 @@ impl HttpProxyServer {
 
         // Dial validated local upstream (SSRF / DNS-rebinding checked inside resolve_and_dial_tcp,
         // or O_NOFOLLOW + SO_PEERCRED checked for unix://).
-        let upstream_io = match self.dial_upstream_backend(&route.backend).await {
+        let upstream_io = match self
+            .dial_upstream_backend(&route.backend, &route.upstream_policy)
+            .await
+        {
             Ok(io) => io,
             Err(HostdError::Ssrf(msg)) => {
                 warn!(%msg, "blocked SSRF upstream dial");
@@ -323,13 +328,17 @@ impl HttpProxyServer {
         )
     }
 
-    async fn dial_upstream_backend(&self, backend: &PreparedBackend) -> Result<BoxedUpstreamIo> {
+    async fn dial_upstream_backend(
+        &self,
+        backend: &PreparedBackend,
+        upstream_policy: &UpstreamPolicy,
+    ) -> Result<BoxedUpstreamIo> {
         match backend {
             PreparedBackend::Http { host, port, .. } => {
                 let (tcp, _addr) = resolve_and_dial_tcp(
                     host,
                     *port,
-                    &self.config.upstream_policy,
+                    upstream_policy,
                     self.config.upstream_dial_timeout,
                 )
                 .await?;
@@ -345,7 +354,7 @@ impl HttpProxyServer {
                 let (tcp, _addr) = resolve_and_dial_tcp(
                     host,
                     *port,
-                    &self.config.upstream_policy,
+                    upstream_policy,
                     self.config.upstream_dial_timeout,
                 )
                 .await?;

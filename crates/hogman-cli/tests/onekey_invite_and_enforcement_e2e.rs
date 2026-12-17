@@ -322,10 +322,11 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
     assert_eq!(approve2["handle"], "bob2");
     assert_eq!(approve2["verify_code"], bob2_code);
 
-    // 5. #4391 + #4375 + #4385 + #4386 `--for <handle>` multi-device & `--server` gating:
-    //    `--for nonexistent` fails closed; `--for alice` rejects conflicting --handle on join
-    //    BEFORE Step-2 submit; joining without --handle + --server succeeds; approve without
-    //    --confirm-server fails closed; approve WITH --confirm-server succeeds with is_host=true!
+    // 5. #4391 + #4375 + #4385 + #4386 + #4433 #1 `--for <handle>` multi-device & `--server` gating:
+    //    `--for nonexistent` fails closed; `--for alice` rejects conflicting --handle AND rejects
+    //    `--server` BEFORE Step-2 submit (one role per handle!); joining without --handle as personal
+    //    device succeeds; separate server invite enforces `--confirm-server` and auto-grants 90d cert;
+    //    `invite --for <server-handle>` fails closed!
     let (bad_for_ok, _, _) = run_hogman(
         &owner_dir,
         &[
@@ -368,7 +369,6 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
             "join",
             "--handle",
             "eve",
-            "--server",
             "--registry",
             reg_url,
             "--stdin",
@@ -381,8 +381,8 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
         "join with conflicting --handle against --for alice MUST fail closed"
     );
 
-    // Retrying WITHOUT --handle (and with --server) succeeds because invite was NOT burned!
-    let join_alice_srv = run_hogman_json(
+    // #4433 #1: Joining with --server on a --for personal-handle invite MUST fail closed BEFORE burning!
+    let (for_srv_ok, _, for_srv_err) = run_hogman(
         &alice_srv_dir,
         &[
             "--allow-insecure-http",
@@ -398,9 +398,84 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
         Some(&format!("{tok_alice}\n")),
     )
     .await;
-    assert_eq!(join_alice_srv["handle"], "alice");
-    assert_eq!(join_alice_srv["requested_server"], true);
-    let alice_srv_code = join_alice_srv["verify_code"].as_str().unwrap().to_owned();
+    assert!(
+        !for_srv_ok,
+        "join --server on a --for pinned invite MUST fail closed (one role per handle)"
+    );
+    assert!(
+        for_srv_err.contains("one role per handle"),
+        "expected one-role-per-handle diagnostic, got: {for_srv_err}"
+    );
+
+    // Retrying WITHOUT --handle (as a personal device) succeeds because invite was NOT burned!
+    let alice_phone_dir = tmp.join("alice-phone");
+    std::fs::create_dir_all(&alice_phone_dir).unwrap();
+    let join_alice_phone = run_hogman_json(
+        &alice_phone_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "join",
+            "--device-name",
+            "alice-phone",
+            "--registry",
+            reg_url,
+            "--stdin",
+        ],
+        Some(&format!("{tok_alice}\n")),
+    )
+    .await;
+    assert_eq!(join_alice_phone["handle"], "alice");
+    assert_eq!(join_alice_phone["requested_server"], false);
+    let alice_phone_code = join_alice_phone["verify_code"].as_str().unwrap().to_owned();
+
+    let approve_alice_phone = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            "myfarm",
+            &alice_phone_code,
+            "--yes",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(approve_alice_phone["handle"], "alice");
+    assert_eq!(approve_alice_phone["is_host"], false);
+    assert_eq!(approve_alice_phone["is_additional_device"], true);
+
+    // Separate regular invite for a dedicated SERVER handle (`nas`):
+    let inv_nas = run_hogman_json(
+        &owner_dir,
+        &["--allow-insecure-http", "--json", "invite", "--pen", "myfarm"],
+        None,
+    )
+    .await;
+    let tok_nas = inv_nas["invite_token_oob"].as_str().unwrap().to_owned();
+    let join_nas = run_hogman_json(
+        &alice_srv_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "join",
+            "--handle",
+            "nas",
+            "--server",
+            "--device-name",
+            "nas-1",
+            "--registry",
+            reg_url,
+            "--stdin",
+        ],
+        Some(&format!("{tok_nas}\n")),
+    )
+    .await;
+    assert_eq!(join_nas["handle"], "nas");
+    assert_eq!(join_nas["requested_server"], true);
+    let nas_code = join_nas["verify_code"].as_str().unwrap().to_owned();
 
     // Non-interactive `approve --yes` WITHOUT `--confirm-server` MUST fail closed for SERVER!
     let (no_confirm_srv_ok, _, no_confirm_srv_err) = run_hogman(
@@ -411,7 +486,7 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
             "approve",
             "--pen",
             "myfarm",
-            &alice_srv_code,
+            &nas_code,
             "--yes",
         ],
         None,
@@ -426,7 +501,7 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
         "expected --confirm-server diagnostic, got: {no_confirm_srv_err}"
     );
 
-    // With `--confirm-server`, approval succeeds as SERVER + ADDITIONAL device for alice!
+    // With `--confirm-server`, approval succeeds as SERVER + auto-issues 90-day RootPen CertGrant!
     let approve_srv = run_hogman_json(
         &owner_dir,
         &[
@@ -435,16 +510,42 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
             "approve",
             "--pen",
             "myfarm",
-            &alice_srv_code,
+            &nas_code,
             "--yes",
             "--confirm-server",
         ],
         None,
     )
     .await;
-    assert_eq!(approve_srv["handle"], "alice");
+    assert_eq!(approve_srv["handle"], "nas");
     assert_eq!(approve_srv["is_host"], true);
-    assert_eq!(approve_srv["is_additional_device"], true);
+    assert_eq!(approve_srv["is_additional_device"], false);
+    assert!(approve_srv["auto_cert_grant_id"].is_string());
+    assert_eq!(approve_srv["auto_renew_enabled"], true);
+
+    // #4433 #1: `hogman invite --for nas` MUST fail closed because `nas` is a SERVER handle!
+    let (for_server_handle_ok, _, for_server_handle_err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "invite",
+            "--pen",
+            "myfarm",
+            "--for",
+            "nas",
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !for_server_handle_ok,
+        "invite --for <server-handle> MUST fail closed (one role per handle)"
+    );
+    assert!(
+        for_server_handle_err.contains("one role per handle"),
+        "expected one-role-per-handle error, got: {for_server_handle_err}"
+    );
 
     // 6. #4395 Adversarial `--for alice`: crafted Step-2 submission injects handle="mallory"
     //    inside enc_meta -> `hogman approve` MUST ignore "mallory" and assign "alice"!
@@ -1173,8 +1274,8 @@ async fn interactive_approve_enforces_sas_code_entry_and_exact_server_confirmati
         assert!(
             cancel_io
                 .stderr_prompts
-                .contains("Type SERVER to approve server access for 'ops' (nas-box)"),
-            "missing exact SERVER prompt: {}",
+                .contains("Type SERVER to approve server access for 'ops' (nas-box) and grant certificates for *.p.hogpen.network for 90 days"),
+            "missing exact SERVER 90-day wildcard cert prompt: {}",
             cancel_io.stderr_prompts
         );
         assert!(cancel_io.stdout_out.is_empty());

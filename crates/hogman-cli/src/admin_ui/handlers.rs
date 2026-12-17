@@ -262,21 +262,31 @@ async fn handle_login(req: Request<Incoming>, state: &AdminState) -> Response<Fu
     };
 
     match state.pairing.verify_and_consume(&parsed.code) {
-        PairingVerifyResult::Valid => match state.sessions.issue() {
-            Ok(token) => json_response(
-                StatusCode::OK,
-                state,
-                &LoginResponse {
-                    token: token.to_string(),
-                    token_type: "Bearer",
-                },
-            ),
-            Err(_) => error_json(
-                state,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed generating session token",
-            ),
-        },
+        PairingVerifyResult::Valid => {
+            let logout_epoch = state.current_logout_epoch();
+            if logout_epoch == u64::MAX {
+                return error_json(
+                    state,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "admin_logout_epoch state file failed security validation",
+                );
+            }
+            match state.sessions.issue_session(logout_epoch) {
+                Ok(token) => json_response(
+                    StatusCode::OK,
+                    state,
+                    &LoginResponse {
+                        token: token.to_string(),
+                        token_type: "Bearer",
+                    },
+                ),
+                Err(_) => error_json(
+                    state,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed generating session token",
+                ),
+            }
+        }
         PairingVerifyResult::Invalid { remaining_attempts } => json_response(
             StatusCode::UNAUTHORIZED,
             state,
@@ -316,7 +326,7 @@ fn handle_logout(req: Request<Incoming>, state: &AdminState) -> Response<Full<By
     let Some(token) = extract_bearer_token(&req) else {
         return error_json(state, StatusCode::UNAUTHORIZED, "missing Bearer token");
     };
-    if !state.sessions.verify(token) {
+    if !state.validate_token(token, false) {
         return error_json(state, StatusCode::UNAUTHORIZED, "invalid Bearer token");
     }
     state.sessions.revoke(token);
@@ -331,7 +341,8 @@ fn handle_status(req: &Request<Incoming>, state: &AdminState) -> Response<Full<B
             "Authorization: Bearer token required",
         );
     };
-    if !state.sessions.verify(token) {
+    // Authenticated non-SSE, non-WS HTTP API call extends the 2h sliding idle window (#4423).
+    if !state.validate_token(token, true) {
         return error_json(
             state,
             StatusCode::UNAUTHORIZED,
@@ -375,7 +386,8 @@ async fn parse_authenticated_json_post<T: DeserializeOwned>(
         ));
     };
     let token = Zeroizing::new(token_ref.to_owned());
-    if !state.sessions.verify(&token) {
+    // Authenticated non-SSE, non-WS HTTP API call extends the 2h sliding idle window (#4423).
+    if !state.validate_token(&token, true) {
         return Err(error_json(
             state,
             StatusCode::UNAUTHORIZED,
@@ -469,7 +481,7 @@ where
 
     // Re-verify session AFTER the confirmation prompt in case the user logged out or
     // the session TTL expired while awaiting CLI/tray confirmation.
-    if !state.sessions.verify(&token) {
+    if !state.validate_token(&token, false) {
         return error_json(
             state,
             StatusCode::UNAUTHORIZED,
@@ -537,7 +549,7 @@ async fn handle_owner_mutate(req: Request<Incoming>, state: &AdminState) -> Resp
 
     // Re-verify session AFTER the confirmation prompt in case the user logged out or
     // the session TTL expired while awaiting CLI/tray confirmation.
-    if !state.sessions.verify(&token) {
+    if !state.validate_token(&token, false) {
         return error_json(
             state,
             StatusCode::UNAUTHORIZED,

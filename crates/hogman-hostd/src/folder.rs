@@ -78,14 +78,10 @@ impl fmt::Debug for ConfinedFolderServer {
 }
 
 impl ConfinedFolderServer {
-    /// Opens `root_dir` via `cap-std` ambient authority and returns a confined handler.
+    /// Validates `root_dir` against symlink traversal (component-wise + `O_NOFOLLOW` on Unix)
+    /// and returns a confined `cap-std` folder handler.
     pub fn open(root_dir: &Path, allow_directory_listing: bool) -> Result<Self> {
-        let dir = Dir::open_ambient_dir(root_dir, cap_std::ambient_authority()).map_err(|err| {
-            HostdError::Config(format!(
-                "failed to open static folder root {}: {err}",
-                root_dir.display()
-            ))
-        })?;
+        let dir = crate::config::open_validated_folder_dir(root_dir)?;
         Ok(Self {
             root: Arc::new(dir),
             allow_directory_listing,

@@ -3,7 +3,7 @@
 
 use hogman_dag::{
     CanonicalCbor, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GroupId,
-    SignedLogEntry, WrappedGmk,
+    HOST_SHARES_MAX_BYTES, SignedHostShares, SignedLogEntry, WrappedGmk,
 };
 use http::{Method, StatusCode, header};
 use url::Url;
@@ -17,12 +17,16 @@ use super::wire::{
     canonical_request_auth_message, generate_nonce_hex, normalized_url_authority,
     read_bounded_response, redact_invite_tokens, unix_now_secs,
 };
-use super::types::{AppendEntryRequest, CreatePenRequest, WireEntriesPage};
+use super::types::{
+    AppendEntryRequest, CreatePenRequest, PutHostSharesRequest, WireEntriesPage,
+    WireHostSharesListResponse,
+};
 use super::{
     AppendEntryResponse, CreatePenResponse, DEFAULT_ENTRIES_PAGE_LIMIT, DEFAULT_REQUEST_TIMEOUT,
     DirectoryPutResponse, EntriesMeta, HEADER_NONCE, HEADER_PUBKEY, HEADER_SIGNATURE,
-    HEADER_TIMESTAMP, MAX_DIRECTORY_BODY_BYTES, MAX_RESPONSE_BYTES, MAX_TOTAL_SYNC_BYTES,
-    MAX_TOTAL_SYNC_ENTRIES, RegistryClientError, Result, StoredEntry, WrapUpload,
+    HEADER_TIMESTAMP, ListHostSharesResponse, MAX_DIRECTORY_BODY_BYTES, MAX_RESPONSE_BYTES,
+    MAX_TOTAL_SYNC_BYTES, MAX_TOTAL_SYNC_ENTRIES, PutHostSharesResponse, RegistryClientError,
+    Result, StoredEntry, StoredHostSharesItem, WrapUpload,
 };
 
 /// Maximum number of pages fetched during a single paginated entries sync (infinite-loop guard).
@@ -525,5 +529,123 @@ impl RegistryClient {
         }
         ensure_success_status(status, &resp_bytes)?;
         Ok(Some(resp_bytes))
+    }
+
+    /// Uploads a host-signed, GMK-encrypted [`SignedHostShares`] blob (`<= 32 KiB`) to
+    /// `PUT /v2/pens/{group_id}/hosts/{host_pubkey}/shares`.
+    pub async fn put_host_shares(
+        &self,
+        sk_host: &Ed25519SecretKey,
+        group_id: &GroupId,
+        signed: &SignedHostShares,
+    ) -> Result<PutHostSharesResponse> {
+        let host_pk = sk_host.public_key();
+        if signed.group_id != *group_id {
+            return Err(RegistryClientError::Protocol(
+                "SignedHostShares group_id does not match target pen".to_owned(),
+            ));
+        }
+        if signed.host_pubkey != host_pk {
+            return Err(RegistryClientError::Protocol(
+                "SignedHostShares host_pubkey does not match signing host key".to_owned(),
+            ));
+        }
+        signed.verify_signature_only()?;
+        let cbor = signed.to_canonical_cbor()?;
+        if cbor.len() > HOST_SHARES_MAX_BYTES {
+            return Err(RegistryClientError::Protocol(format!(
+                "SignedHostShares ({} bytes) exceeds maximum {HOST_SHARES_MAX_BYTES} byte limit",
+                cbor.len()
+            )));
+        }
+
+        let payload = PutHostSharesRequest {
+            signed_host_shares_cbor_hex: hex::encode(&cbor),
+        };
+        let body = serde_json::to_vec(&payload).map_err(|err| {
+            RegistryClientError::Protocol(format!("failed serializing PutHostSharesRequest: {err}"))
+        })?;
+        let rel_path = format!(
+            "/v2/pens/{}/hosts/{}/shares",
+            group_id.to_hex(),
+            host_pk.to_hex()
+        );
+        let (status, resp_bytes) = self
+            .send_signed(sk_host, Method::PUT, &rel_path, body, Some("application/json"))
+            .await?;
+        ensure_success_status(status, &resp_bytes)?;
+        serde_json::from_slice(&resp_bytes).map_err(|err| {
+            RegistryClientError::Protocol(format!("invalid PutHostSharesResponse JSON: {err}"))
+        })
+    }
+
+    /// Fetches all encrypted per-host [`SignedHostShares`] blobs for `group_id` from
+    /// `GET /v2/pens/{group_id}/hosts/shares`, verifying each blob's canonical CBOR bounds,
+    /// envelope headers, and strict Ed25519 host signature fail-closed.
+    pub async fn get_host_shares(
+        &self,
+        sk_device: &Ed25519SecretKey,
+        group_id: &GroupId,
+    ) -> Result<ListHostSharesResponse> {
+        let rel_path = format!("/v2/pens/{}/hosts/shares", group_id.to_hex());
+        let (status, resp_bytes) = self
+            .send_signed(sk_device, Method::GET, &rel_path, Vec::new(), None)
+            .await?;
+        ensure_success_status(status, &resp_bytes)?;
+
+        let wire: WireHostSharesListResponse =
+            serde_json::from_slice(&resp_bytes).map_err(|err| {
+                RegistryClientError::Protocol(format!(
+                    "invalid /hosts/shares JSON response: {err}"
+                ))
+            })?;
+        let resp_gid = GroupId::from_hex(&wire.group_id)?;
+        if resp_gid != *group_id {
+            return Err(RegistryClientError::Protocol(format!(
+                "registry /hosts/shares returned mismatched group_id {}",
+                wire.group_id
+            )));
+        }
+
+        let mut hosts = Vec::with_capacity(wire.hosts.len());
+        for item in wire.hosts {
+            let host_pubkey = Ed25519PublicKey::from_hex(&item.host_pubkey)?;
+            if item.signed_host_shares_cbor_hex.len() > HOST_SHARES_MAX_BYTES * 2 {
+                return Err(RegistryClientError::Protocol(format!(
+                    "SignedHostShares hex for host {} exceeds {HOST_SHARES_MAX_BYTES} byte limit",
+                    item.host_pubkey
+                )));
+            }
+            let cbor_bytes = hex::decode(&item.signed_host_shares_cbor_hex).map_err(|err| {
+                RegistryClientError::Protocol(format!(
+                    "invalid signed_host_shares_cbor_hex for host {}: {err}",
+                    item.host_pubkey
+                ))
+            })?;
+            let signed = SignedHostShares::from_canonical_cbor(&cbor_bytes)?;
+            signed.verify_signature_only()?;
+            if signed.group_id != *group_id
+                || signed.host_pubkey != host_pubkey
+                || signed.gmk_epoch != item.gmk_epoch
+                || signed.shares_seq != item.shares_seq
+            {
+                return Err(RegistryClientError::Protocol(format!(
+                    "SignedHostShares envelope headers mismatch wire metadata for host {}",
+                    item.host_pubkey
+                )));
+            }
+            hosts.push(StoredHostSharesItem {
+                host_pubkey,
+                gmk_epoch: item.gmk_epoch,
+                shares_seq: item.shares_seq,
+                signed,
+            });
+        }
+
+        Ok(ListHostSharesResponse {
+            group_id: resp_gid,
+            gmk_epoch: wire.gmk_epoch,
+            hosts,
+        })
     }
 }

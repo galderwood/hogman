@@ -191,6 +191,12 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
     // Step 3: Resolve handle BEFORE Step-2 submit (handle collisions are resolved at owner `approve`, #4395).
     let resolved_handle = match bundle.pinned_handle {
         Some(ref pinned) => {
+            // #4433 #1: Fail closed BEFORE burning the invite if `--server` is used on a `--for` invite.
+            if args.server {
+                bail!(
+                    "cannot join with --server on a --for '{pinned}' invite (one role per handle; ask the pen owner for a regular invite to add a server; your invite key was not used)"
+                );
+            }
             if let Some(ref raw_h) = args.handle {
                 let norm = normalize_member_handle(raw_h)?;
                 if norm != *pinned {

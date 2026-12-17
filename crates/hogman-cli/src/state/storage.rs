@@ -232,6 +232,52 @@ fn validate_and_merge_pen_transition(
                 existing.gmk_epoch
             )));
         }
+        if existing.owner_epoch == candidate.owner_epoch
+            && existing.gmk_epoch == candidate.gmk_epoch
+        {
+            if candidate.local_host_shares_seq < existing.local_host_shares_seq {
+                return Err(CliError::Config(format!(
+                    "local host shares rollback detected: refusing to regress local_host_shares_seq {} -> {} within (owner_epoch={}, gmk_epoch={})",
+                    existing.local_host_shares_seq,
+                    candidate.local_host_shares_seq,
+                    existing.owner_epoch,
+                    existing.gmk_epoch
+                )));
+            }
+            for (host_pk, &(cand_ep, cand_seq)) in &candidate.host_shares_pins {
+                if let Some(&(ex_ep, ex_seq)) = existing.host_shares_pins.get(host_pk)
+                    && (cand_ep, cand_seq) < (ex_ep, ex_seq)
+                {
+                    return Err(CliError::Config(format!(
+                        "host shares rollback detected for host {}: refusing to regress (gmk_epoch={}, shares_seq={}) -> ({}, {})",
+                        host_pk.to_hex(),
+                        ex_ep,
+                        ex_seq,
+                        cand_ep,
+                        cand_seq
+                    )));
+                }
+            }
+            if candidate.head_seq == existing.head_seq
+                && matches!(candidate.status, PenLifecycleStatus::Active)
+            {
+                for (&host_pk, &pin) in &existing.host_shares_pins {
+                    candidate.host_shares_pins.entry(host_pk).or_insert(pin);
+                }
+                for (host_pk, shares) in &existing.cached_host_shares {
+                    candidate
+                        .cached_host_shares
+                        .entry(*host_pk)
+                        .or_insert_with(|| shares.clone());
+                }
+                for (scope_key, &host_pk) in &existing.pinned_share_hosts {
+                    candidate
+                        .pinned_share_hosts
+                        .entry(scope_key.clone())
+                        .or_insert(host_pk);
+                }
+            }
+        }
     }
     Ok(candidate)
 }
@@ -386,6 +432,49 @@ impl ClientStore {
         Ok(())
     }
 
+    /// Atomically reloads the latest on-disk `client_state.json` under an exclusive advisory
+    /// lock, applies `f` to the pen record for `group_id`, validates every monotonic pin
+    /// invariant against the pre-mutation on-disk record, writes `client_state.json`
+    /// atomically, and refreshes `self.pens`.
+    ///
+    /// Prevents concurrent cross-process writers from clobbering unrelated fields
+    /// (`host_shares_pins`, `cached_host_shares`, `pinned_share_hosts`, `auto_renew_grants`,
+    /// `auto_renew_audit`, `local_host_shares_seq`) while still failing closed on any
+    /// monotonic pin regression performed by `f`.
+    pub fn mutate_pen_atomic<F>(
+        &mut self,
+        group_id: &GroupId,
+        f: F,
+    ) -> Result<PenClientRecord>
+    where
+        F: FnOnce(&mut PenClientRecord) -> Result<()>,
+    {
+        let _lock = acquire_state_lock_exclusive(&self.root_dir)?;
+        let mut merged = read_persisted_pens(&self.root_dir)?;
+        self.apply_pending_dirty_mutations_to(&mut merged)?;
+
+        let existing = merged.get(group_id).cloned().ok_or_else(|| {
+            CliError::Config(format!("pen {} not found in client store", group_id.to_hex()))
+        })?;
+        let mut candidate = existing.clone();
+        f(&mut candidate)?;
+        if candidate.group_id != *group_id {
+            return Err(CliError::Config(
+                "mutate_pen_atomic closure must not alter pen group_id".to_string(),
+            ));
+        }
+        let validated = validate_and_merge_pen_transition(Some(&existing), candidate)?;
+        merged.insert(*group_id, validated.clone());
+        write_persisted_pens(&self.root_dir, &merged)?;
+
+        restore_live_gmks(&mut self.pens, &mut merged);
+        let returned = merged.get(group_id).cloned().unwrap_or(validated);
+        self.pens = merged;
+        self.dirty_pens.clear();
+        self.removed_pens.clear();
+        Ok(returned)
+    }
+
     /// Looks up a pen record by `GroupId`.
     pub fn get_pen(&self, group_id: &GroupId) -> Option<&PenClientRecord> {
         self.pens.get(group_id)
@@ -489,6 +578,8 @@ impl ClientStore {
         rec.status = PenLifecycleStatus::Active;
         rec.directory = Some(new_directory);
         rec.directory_seq = 0;
+        rec.reset_host_shares_for_new_epoch();
+        rec.auto_renew_grants.clear();
         rec.set_gmk(new_gmk)?;
         write_persisted_pens(&self.root_dir, &merged)?;
 

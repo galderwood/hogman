@@ -559,6 +559,8 @@ async fn gate3_admin_ui_security_headers_host_pin_lockout_ws_first_frame_and_own
             members: Vec::new(),
             subpens: Vec::new(),
             shares: Vec::new(),
+            expiring_cert_grants: Vec::new(),
+            auto_renew_audit: Vec::new(),
         }],
         applied_mutations: Vec::new(),
     };
@@ -1023,6 +1025,7 @@ async fn gate3_game_client_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopb
             protocol: GameProtocol::TcpAndUdp,
             local_tcp_port: 0,
             local_udp_port: 0,
+            advisory_default_port: None,
             auto_reconnect: false,
             client_addr: None,
             udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,

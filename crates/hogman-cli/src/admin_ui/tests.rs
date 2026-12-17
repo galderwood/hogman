@@ -140,7 +140,8 @@ async fn connect_authed_ws(
 #[tokio::test]
 async fn session_ttl_expiry_rejects_http_and_terminates_active_websocket() {
     let server = AdminUiServer::start(AdminUiConfig {
-        session_ttl: Duration::from_millis(80),
+        session_idle_ttl: Duration::from_millis(80),
+        session_absolute_ttl: Duration::from_millis(250),
         ..AdminUiConfig::default()
     })
     .await
@@ -344,6 +345,8 @@ async fn update_snapshot_pushes_live_status_frame_over_authenticated_ws() {
             members: Vec::new(),
             subpens: Vec::new(),
             shares: Vec::new(),
+            expiring_cert_grants: Vec::new(),
+            auto_renew_audit: Vec::new(),
         }],
         applied_mutations: Vec::new(),
     };

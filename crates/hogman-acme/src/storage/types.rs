@@ -102,6 +102,8 @@ pub struct RetryEntry {
     pub last_error: String,
     #[serde(default)]
     pub explicit_retry_after: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_scope: Option<String>,
 }
 
 /// On-disk `retry.json` schema.

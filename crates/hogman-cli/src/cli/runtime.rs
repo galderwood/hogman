@@ -27,13 +27,17 @@ use crate::daemon::{
 use crate::doctor::{DoctorConfig, run_doctor};
 use crate::game_client::{
     DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel,
-    GameTunnelConfig, LiveHostActivityMonitor, verify_game_host_active,
+    GameProtocol, GameTunnelConfig, LiveHostActivityMonitor, verify_game_host_active,
 };
 use crate::native_host::{
     DaemonSnapshotSource, NativeHostSnapshot, chrome_native_manifest_json,
     firefox_native_manifest_json, run_native_host_loop,
 };
-use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord, validate_control_plane_url};
+use crate::ops::{parse_pen_target, resolve_game_share, resolve_pen, unix_now_secs};
+use crate::state::{
+    ClientStore, LocalFileKeychain, PenClientRecord, bump_admin_logout_epoch,
+    validate_control_plane_url,
+};
 
 use super::{BrowserTarget, CliContext, GameCommand, load_or_init_master_seed};
 
@@ -68,6 +72,7 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
     match action {
         GameCommand::Connect {
             pen,
+            share_name,
             share_fqdn,
             peer,
             direct_addrs,
@@ -76,10 +81,66 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             client_addr,
             proto,
         } => {
+            if let Some(ca) = client_addr
+                && !ca.ip().is_loopback()
+            {
+                bail!(
+                    "refusing non-loopback --client-addr {ca}; game tunnel binds loopback (127.0.0.1 / ::1) ONLY"
+                );
+            }
+            let pen_target = parse_pen_target(&pen)?;
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let peer_pk = Ed25519PublicKey::from_hex(&peer)?;
-            peer_pk.validate()?;
-            let (rec, state) = verify_pen_game_host(&mut store, &pen, &peer_pk)?;
+
+            let (resolved_fqdn, peer_pk, effective_proto, advisory_default_port) =
+                if let Some(ref name) = share_name {
+                    let rec = resolve_pen(&store, &pen_target.pen_slug)?.clone();
+                    if rec.is_quarantined() {
+                        bail!(
+                            "pen '{}' is Quarantined; run `hogman recover` before connecting",
+                            rec.pen_slug
+                        );
+                    }
+                    let state = store.load_pen_authority_log(&rec.group_id)?.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no verified local Layer-0 authority log found for pen '{}'; run `hogman sync --pen {}` first",
+                            rec.pen_slug,
+                            rec.pen_slug
+                        )
+                    })?;
+                    let resolved =
+                        resolve_game_share(&store, &state, &pen_target, name, unix_now_secs())?;
+                    let fqdn = share_fqdn.unwrap_or(resolved.fqdn);
+                    let pk = match peer {
+                        Some(ref hex_pk) => {
+                            let parsed = Ed25519PublicKey::from_hex(hex_pk)?;
+                            parsed.validate()?;
+                            parsed
+                        }
+                        None => resolved.host_pubkey,
+                    };
+                    let game_proto: GameProtocol = proto
+                        .map(Into::into)
+                        .unwrap_or_else(|| resolved.game_proto.into());
+                    (fqdn, pk, game_proto, resolved.default_port)
+                } else {
+                    let fqdn = share_fqdn.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "pass positional <SHARE_NAME> or explicit --share-fqdn and --peer"
+                        )
+                    })?;
+                    let peer_hex = peer.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "pass positional <SHARE_NAME> or explicit --peer <64-hex>"
+                        )
+                    })?;
+                    let pk = Ed25519PublicKey::from_hex(&peer_hex)?;
+                    pk.validate()?;
+                    let game_proto: GameProtocol =
+                        proto.map(Into::into).unwrap_or(GameProtocol::TcpAndUdp);
+                    (fqdn, pk, game_proto, None)
+                };
+
+            let (rec, state) = verify_pen_game_host(&mut store, &pen_target.pen_slug, &peer_pk)?;
             for relay in &rec.allowed_relay_urls {
                 validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
             }
@@ -107,7 +168,7 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             }
 
             let monitor_state_dir = ctx.state_dir.clone();
-            let monitor_pen = pen.clone();
+            let monitor_pen = pen_target.pen_slug.clone();
             let monitor_peer_pk = peer_pk;
             let host_monitor = LiveHostActivityMonitor {
                 check_host_active: Arc::new(move || {
@@ -121,11 +182,12 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             let tunnel = GameClientTunnel::start_verified(
                 endpoint.clone(),
                 GameTunnelConfig {
-                    share_fqdn,
+                    share_fqdn: resolved_fqdn,
                     host_addr,
-                    protocol: proto.into(),
+                    protocol: effective_proto,
                     local_tcp_port,
                     local_udp_port,
+                    advisory_default_port,
                     auto_reconnect: true,
                     client_addr,
                     udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
@@ -171,7 +233,29 @@ pub(crate) fn render_pairing_code_notice(
     }
 }
 
-pub(super) async fn run_admin(ctx: &CliContext, pairing_ttl_secs: u64) -> anyhow::Result<()> {
+pub(super) async fn run_admin(
+    ctx: &CliContext,
+    pairing_ttl_secs: u64,
+    logout_all: bool,
+) -> anyhow::Result<()> {
+    if logout_all {
+        let logout_epoch = bump_admin_logout_epoch(&ctx.state_dir)?;
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "logout_epoch": logout_epoch,
+                }))?
+            );
+        } else {
+            println!(
+                "Invalidated all active Local Admin UI sessions (logout_epoch={logout_epoch})."
+            );
+        }
+        return Ok(());
+    }
+
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let snapshot = build_admin_dashboard_snapshot(&mut store, &HashMap::new());
     let executor = Arc::new(LiveAdminActionExecutor::standalone(
@@ -181,6 +265,7 @@ pub(super) async fn run_admin(ctx: &CliContext, pairing_ttl_secs: u64) -> anyhow
     let server = Arc::new(
         AdminUiServer::start(AdminUiConfig {
             pairing_ttl: Duration::from_secs(pairing_ttl_secs.max(10)),
+            state_dir: Some(ctx.state_dir.clone()),
             owner_confirm_gate: Arc::new(TerminalOwnerConfirmGate::new()),
             initial_snapshot: snapshot,
             action_executor: Some(Arc::clone(&executor) as _),
@@ -360,6 +445,7 @@ pub(super) async fn run_daemon(
         let admin_srv = Arc::new(
             AdminUiServer::start(AdminUiConfig {
                 pairing_ttl: DEFAULT_PAIRING_TTL,
+                state_dir: Some(ctx.state_dir.clone()),
                 owner_confirm_gate: Arc::new(TerminalOwnerConfirmGate::new()),
                 initial_snapshot: initial_admin_snap,
                 action_executor: Some(executor),

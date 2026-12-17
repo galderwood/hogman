@@ -206,7 +206,16 @@ impl CertManager {
                 Ok(issued)
             }
             Err(err) => {
-                let _ = self.storage.record_failure(canonical, &err.to_string(), None);
+                let (retry_after_secs, scope) = match err.rate_limit_retry_after() {
+                    Some((ts, sc)) => (Some(ts.saturating_sub(now).max(1) as u64), Some(sc)),
+                    None => (None, None),
+                };
+                let _ = self.storage.record_failure_with_scope(
+                    canonical,
+                    &err.to_string(),
+                    retry_after_secs,
+                    scope,
+                );
                 Err(err)
             }
         }
@@ -234,7 +243,17 @@ impl CertManager {
                 Ok(issued)
             }
             Err(err) => {
-                let _ = self.storage.record_failure(canonical, &err.to_string(), None);
+                let now = (self.clock)();
+                let (retry_after_secs, scope) = match err.rate_limit_retry_after() {
+                    Some((ts, sc)) => (Some(ts.saturating_sub(now).max(1) as u64), Some(sc)),
+                    None => (None, None),
+                };
+                let _ = self.storage.record_failure_with_scope(
+                    canonical,
+                    &err.to_string(),
+                    retry_after_secs,
+                    scope,
+                );
                 Err(err)
             }
         }

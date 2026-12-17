@@ -30,6 +30,8 @@ pub mod sidecar;
 pub mod ssrf;
 
 use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -37,7 +39,7 @@ use hogman_dag::{ALPN_GAME, ALPN_WEB, AuthorityState, Ed25519PublicKey, Ed25519S
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::{IrohPeerConnection, PeerConnection, PeerEndpointAddr, PenTransport};
 use thiserror::Error;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -46,7 +48,9 @@ use crate::acl::{
     MAX_CONCURRENT_REVOCATION_PUSHES, handle_direct_log_push_stream, spawn_registry_watch_loop,
 };
 use crate::acme_worker::{AcmeWorkerParams, spawn_acme_worker};
-use crate::config::HostdConfig;
+use crate::config::{
+    HostdConfig, PidFileGuard, ShareConfig, TargetValidationPolicy, write_pid_file,
+};
 use crate::game_host::GameHostServer;
 use crate::http_proxy::{CancellableIrohBiStream, HttpProxyConfig, HttpProxyServer, ShareCertResolver};
 use crate::sidecar::{CaBundleReport, load_ca_bundle};
@@ -97,7 +101,8 @@ pub enum HostdError {
 pub type Result<T> = std::result::Result<T, HostdError>;
 
 /// Top-level Hogman V2 host daemon wiring `hogman-dag`, `hogman-net`, `hogman-acme`,
-/// Triple-Lock HTTPS/folder proxy, Direct-Only `ALPN_GAME` host, and local-first revocation.
+/// Triple-Lock HTTPS/folder proxy, Direct-Only `ALPN_GAME` host, local-first revocation,
+/// and live `SIGHUP` share reloading.
 pub struct HostdServer {
     config: HostdConfig,
     endpoint: Arc<ManagedPenEndpoint>,
@@ -106,6 +111,11 @@ pub struct HostdServer {
     game_host: Arc<GameHostServer>,
     ca_report: CaBundleReport,
     revocation_push_sem: Arc<Semaphore>,
+    shares_tx: watch::Sender<Vec<ShareConfig>>,
+    reload_lock: Mutex<()>,
+    #[cfg(unix)]
+    sighup: Mutex<Option<tokio::signal::unix::Signal>>,
+    pid_file_guard: std::sync::Mutex<Option<PidFileGuard>>,
 }
 
 impl fmt::Debug for HostdServer {
@@ -204,10 +214,24 @@ impl HostdServer {
         )?;
         let game_host = GameHostServer::new(Arc::clone(&acl), config.upstream_policy);
 
-        for share in &config.shares {
-            http_proxy.register_share(share)?;
-            game_host.register_share(share)?;
-        }
+        let target_policy = build_hostd_target_policy(&endpoint, &config);
+        let effective_shares = config.resolve_effective_shares(&target_policy)?;
+        let prepared_http = http_proxy.prepare_shares_with_policy(&effective_shares)?;
+        let prepared_game = game_host.prepare_shares_with_policy(&effective_shares)?;
+        let _ = http_proxy.commit_prepared_shares(prepared_http);
+        game_host.commit_prepared_shares(prepared_game);
+
+        let initial_share_configs: Vec<ShareConfig> =
+            effective_shares.into_iter().map(|(s, _)| s).collect();
+        let (shares_tx, _) = watch::channel(initial_share_configs);
+
+        #[cfg(unix)]
+        let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+
+        let pid_file_guard = match config.effective_pid_file() {
+            Some(pid_path) => Some(write_pid_file(&pid_path)?),
+            None => None,
+        };
 
         Ok(Arc::new(Self {
             config,
@@ -217,6 +241,11 @@ impl HostdServer {
             game_host,
             ca_report,
             revocation_push_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REVOCATION_PUSHES)),
+            shares_tx,
+            reload_lock: Mutex::new(()),
+            #[cfg(unix)]
+            sighup: Mutex::new(Some(sighup)),
+            pid_file_guard: std::sync::Mutex::new(pid_file_guard),
         }))
     }
 
@@ -248,6 +277,78 @@ impl HostdServer {
     /// Returns the startup CA bundle resolution report.
     pub fn ca_report(&self) -> &CaBundleReport {
         &self.ca_report
+    }
+
+    /// Returns a snapshot of the currently active verified local share table.
+    pub fn active_shares(&self) -> Vec<ShareConfig> {
+        self.shares_tx.borrow().clone()
+    }
+
+    /// Returns the list of `hostd`'s own bound/configured ports that are always refused
+    /// as loopback/local share targets.
+    pub fn forbidden_self_ports(&self) -> Vec<u16> {
+        build_hostd_target_policy(&self.endpoint, &self.config).forbidden_self_ports
+    }
+
+    /// Returns the active PID file path if a PID file was written for this daemon.
+    pub fn pid_file_path(&self) -> Option<PathBuf> {
+        self.pid_file_guard
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|p| p.path().to_path_buf()))
+    }
+
+    /// Returns the effective `cert_status.json` path configured for this daemon.
+    pub fn cert_status_file_path(&self) -> Option<PathBuf> {
+        self.config.effective_cert_status_file()
+    }
+
+    /// Atomically reloads local shares from `config.shares_file` (merged with inline
+    /// `config.shares`), enforcing `0600`/`0400` + `O_NOFOLLOW` file security and full
+    /// target validation (SSRF allowlist, D-92 game ports, folder symlink rejection, and
+    /// forbidden `hostd` self-ports).
+    ///
+    /// Fails closed WITHOUT modifying existing live HTTP/Folder/Game routes or ACME
+    /// state if reading, parsing, validating, or preparing any share fails.
+    ///
+    /// Returns the new total number of active shares on success.
+    pub async fn reload_shares(&self) -> Result<usize> {
+        let _guard = self.reload_lock.lock().await;
+        let target_policy = build_hostd_target_policy(&self.endpoint, &self.config);
+        let config = self.config.clone();
+        let http_proxy = Arc::clone(&self.http_proxy);
+        let game_host = Arc::clone(&self.game_host);
+
+        let prepared = tokio::task::spawn_blocking(move || {
+            let effective = config.resolve_effective_shares(&target_policy)?;
+            let prepared_http = http_proxy.prepare_shares_with_policy(&effective)?;
+            let prepared_game = game_host.prepare_shares_with_policy(&effective)?;
+            let share_configs: Vec<ShareConfig> = effective.into_iter().map(|(s, _)| s).collect();
+            Ok::<_, HostdError>((share_configs, prepared_http, prepared_game))
+        })
+        .await
+        .map_err(|err| HostdError::Config(format!("share reload task panicked: {err}")))??;
+
+        let (share_configs, prepared_http, prepared_game) = prepared;
+        let removed_http = self.http_proxy.commit_prepared_shares(prepared_http);
+        self.game_host.commit_prepared_shares(prepared_game);
+        let count = share_configs.len();
+        self.shares_tx.send_replace(share_configs);
+
+        info!(
+            shares = count,
+            removed_http = removed_http.len(),
+            "reloaded hogman-hostd local shares"
+        );
+        Ok(count)
+    }
+
+    fn cleanup_pid_file(&self) {
+        if let Ok(mut guard) = self.pid_file_guard.lock()
+            && let Some(mut pid_guard) = guard.take()
+        {
+            pid_guard.remove();
+        }
     }
 
     /// Checks whether `peer` is a known non-revoked active member/owner/recovery key in the
@@ -302,6 +403,7 @@ impl HostdServer {
             None
         };
 
+        let initial_shares = self.shares_tx.borrow().clone();
         let acme_handle = if let (Some(acme_cfg), Some(storage_dir)) =
             (&self.config.acme, &self.config.acme_storage_dir)
         {
@@ -312,8 +414,10 @@ impl HostdServer {
                     cert_resolver: Arc::clone(self.http_proxy.cert_resolver()),
                     pen_apex: self.config.pen_apex.clone(),
                     storage_dir: storage_dir.clone(),
+                    cert_status_file: self.config.effective_cert_status_file(),
                     acme_config: acme_cfg.clone(),
-                    shares: self.config.shares.clone(),
+                    shares: initial_shares.clone(),
+                    shares_watch: Some(self.shares_tx.subscribe()),
                     host_secret_key_bytes,
                     allow_insecure_http: self.config.allow_insecure_http,
                     clock: None,
@@ -324,10 +428,18 @@ impl HostdServer {
             None
         };
 
+        #[cfg(unix)]
+        let mut sighup_watcher = SighupWatcher(Some(match self.sighup.lock().await.take() {
+            Some(sig) => sig,
+            None => tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?,
+        }));
+        #[cfg(not(unix))]
+        let mut sighup_watcher = SighupWatcher;
+
         let self_revoked = self.acl.self_revoked_token();
         info!(
             peer_id = %hex::encode(self.endpoint.local_peer_id()),
-            shares = self.config.shares.len(),
+            shares = initial_shares.len(),
             sealed_sidecar = self.config.sealed_sidecar,
             acme_enabled = acme_handle.is_some(),
             "hogman-hostd serving pen endpoint"
@@ -346,6 +458,21 @@ impl HostdServer {
                     break;
                 }
                 _ = cancel.cancelled() => break,
+                _ = sighup_watcher.recv() => {
+                    info!("SIGHUP received; reloading hogman-hostd local shares");
+                    match self.reload_shares().await {
+                        Ok(count) => {
+                            info!(shares = count, "SIGHUP live share reload succeeded");
+                        }
+                        Err(err) => {
+                            warn!(
+                                %err,
+                                "SIGHUP share reload failed validation; keeping existing verified share table"
+                            );
+                        }
+                    }
+                    continue;
+                }
                 inc = self.endpoint.endpoint().accept() => inc,
             };
 
@@ -395,6 +522,7 @@ impl HostdServer {
             }
         }
         self.endpoint.shutdown().await;
+        self.cleanup_pid_file();
         Ok(())
     }
 
@@ -572,5 +700,42 @@ async fn clear_acme_disk_certs_on_quarantine(storage_dir: std::path::PathBuf) {
                 "ACME disk certificate cleanup task panicked on host demotion/revocation"
             );
         }
+    }
+}
+
+fn build_hostd_target_policy(
+    endpoint: &ManagedPenEndpoint,
+    config: &HostdConfig,
+) -> TargetValidationPolicy {
+    let mut addrs: Vec<SocketAddr> = endpoint.local_addr().direct_addrs;
+    addrs.extend(config.bind_addrs.iter().copied());
+    TargetValidationPolicy::with_self_listeners(std::iter::empty(), addrs)
+}
+
+#[cfg(unix)]
+struct SighupWatcher(Option<tokio::signal::unix::Signal>);
+
+#[cfg(unix)]
+impl SighupWatcher {
+    async fn recv(&mut self) {
+        match self.0.as_mut() {
+            Some(sig) => {
+                if sig.recv().await.is_none() {
+                    self.0 = None;
+                    std::future::pending::<()>().await;
+                }
+            }
+            None => std::future::pending::<()>().await,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct SighupWatcher;
+
+#[cfg(not(unix))]
+impl SighupWatcher {
+    async fn recv(&mut self) {
+        std::future::pending::<()>().await
     }
 }

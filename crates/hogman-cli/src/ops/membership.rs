@@ -13,6 +13,7 @@ use crate::registry_client::{RegistryClient, WrapUpload};
 use crate::state::{ClientStore, KeychainStore};
 
 use super::directory::load_or_hydrate_directory;
+use super::resolve::{ResolveDeviceOpts, ResolvedDeviceMatch, resolve_target_devices};
 use super::sync::sync_authority_state_from_registry;
 use super::{load_owner_secret_key, resolve_pen, store_pen_gmk};
 
@@ -39,6 +40,34 @@ pub struct KickDeviceOutcome {
     pub gmk_rotated: bool,
     pub entry_seq: u64,
     pub registry_synced: bool,
+}
+
+/// Resolves `<handle|machine-name|64-hex>` against live Layer-0 verified state + directory
+/// for `hogman kick`, excluding the owner's own device on handle/name matches unless explicitly
+/// specified by exact 64-hex pubkey (`#4416`, `#4429`).
+pub async fn prepare_kick_targets(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    query: &str,
+    allow_insecure_http: bool,
+) -> anyhow::Result<ResolvedDeviceMatch> {
+    let rec = resolve_pen(store, pen_slug)?.clone();
+    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let client = RegistryClient::new(rec.registry_url.clone(), allow_insecure_http)?;
+    let (state, _meta) =
+        sync_authority_state_from_registry(store, &client, &sk_owner, &rec.group_id).await?;
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, Some(&client), &sk_owner).await?;
+    resolve_target_devices(
+        &state,
+        &hydrated.snapshot,
+        query,
+        ResolveDeviceOpts {
+            require_host: false,
+            exclude_device: Some(rec.device_pubkey),
+        },
+    )
 }
 
 /// Revokes `device_pubkey_hex` from `pen_slug`, atomically rotating `GMK` and uploading fresh
@@ -147,16 +176,16 @@ pub async fn kick_device(
     store.clear_pending_op(&rec.group_id, revoke_entry.body.seq)?;
 
     store_pen_gmk(keychain, rec.group_id, &new_gmk)?;
-    let mut updated_rec = store
-        .get_pen(&rec.group_id)
-        .cloned()
-        .unwrap_or_else(|| rec.clone());
-    updated_rec.head_seq = state.head_seq();
-    updated_rec.head_hash = state.head_hash();
-    updated_rec.gmk_epoch = state.gmk_epoch();
-    updated_rec.directory_seq = 0;
-    updated_rec.directory = Some(dir_snap);
-    store.upsert_pen(updated_rec)?;
+    store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
+        updated_rec.head_seq = state.head_seq();
+        updated_rec.head_hash = state.head_hash();
+        updated_rec.gmk_epoch = state.gmk_epoch();
+        updated_rec.directory_seq = 0;
+        updated_rec.directory = Some(dir_snap);
+        updated_rec.reset_host_shares_for_new_epoch();
+        updated_rec.remove_auto_renew_for_host(&target_pk);
+        Ok(())
+    })?;
     store.save_pen_authority_log(&state)?;
 
     Ok(KickDeviceOutcome {

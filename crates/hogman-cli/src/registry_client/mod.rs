@@ -22,7 +22,8 @@ use std::time::Duration;
 pub use client::RegistryClient;
 pub use types::{
     AppendEntryResponse, CommitResponse, CreatePenResponse, DirectoryPutResponse, EntriesMeta,
-    RegisterInviteResponse, RegistryClientError, Result, StoredEntry, WrapUpload,
+    ListHostSharesResponse, PutHostSharesResponse, RegisterInviteResponse, RegistryClientError,
+    Result, StoredEntry, StoredHostSharesItem, WrapUpload,
 };
 pub use wire::{canonical_request_auth_message, normalized_url_authority, redact_invite_tokens};
 

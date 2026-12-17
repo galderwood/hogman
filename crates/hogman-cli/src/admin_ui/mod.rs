@@ -30,6 +30,8 @@ mod html;
 mod ws;
 
 #[cfg(test)]
+mod session_tests;
+#[cfg(test)]
 mod tests;
 
 pub use actions::{
@@ -45,9 +47,11 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::{HeaderValue, Request};
 use hyper::body::Incoming;
@@ -84,8 +88,16 @@ pub const MAX_GLOBAL_PAIRING_FAILURES: u32 = 5;
 /// First-frame Bearer auth timeout on WebSocket `/api/ws` (5 s).
 pub const WS_FIRST_FRAME_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Default finite TTL for authenticated Admin UI Bearer sessions (30 minutes).
-pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
+/// Default sliding idle TTL for authenticated Admin UI Bearer sessions (2 hours, `#4423`).
+/// Extended ONLY by authenticated non-SSE, non-WebSocket HTTP API calls.
+pub const DEFAULT_SESSION_IDLE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Default hard absolute lifetime cap for authenticated Admin UI Bearer sessions (12 hours, `#4423`).
+/// NEVER extendable by activity.
+pub const DEFAULT_SESSION_ABSOLUTE_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// Hard maximum concurrent authenticated Admin UI sessions (`#4423`); a new pairing evicts the oldest.
+pub const MAX_CONCURRENT_SESSIONS: usize = 4;
 
 /// Errors produced by the Local Admin UI server.
 #[derive(Debug, Error)]
@@ -191,6 +203,33 @@ pub struct AdminPenView {
     pub members: Vec<AdminMemberView>,
     pub subpens: Vec<AdminSubPenView>,
     pub shares: Vec<AdminShareView>,
+    /// Active host `CertGrant`s expiring within `<= 14d` (`#4416`).
+    #[serde(default)]
+    pub expiring_cert_grants: Vec<AdminExpiringGrantView>,
+    /// Recent local automatic `CertGrant` renewal audit entries (`#4416`).
+    #[serde(default)]
+    pub auto_renew_audit: Vec<AdminAutoRenewAuditView>,
+}
+
+/// Soon-expiring (`<= 14d`) active host `CertGrant` surfaced in the Local Admin UI (`#4416`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminExpiringGrantView {
+    pub grant_id_hex: String,
+    pub host_pubkey_hex: String,
+    pub scope: String,
+    pub expires_at_unix: i64,
+    pub remaining_secs: i64,
+}
+
+/// Recent automatic `CertGrant` renewal audit entry surfaced in the Local Admin UI (`#4416`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAutoRenewAuditView {
+    pub timestamp_unix: i64,
+    pub old_grant_id_hex: String,
+    pub new_grant_id_hex: String,
+    pub host_pubkey_hex: String,
+    pub scope: String,
+    pub expires_at_unix: i64,
 }
 
 /// Member summary shown in the Local Admin UI.
@@ -217,6 +256,9 @@ pub struct AdminShareView {
     pub subpen_slug: Option<String>,
     pub fqdn: String,
     pub display_name: String,
+    /// Optional validated HTTPS certificate status read from `0600` `cert_status.json` (`#4441`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_status: Option<String>,
 }
 
 /// Configuration for [`AdminUiServer`].
@@ -228,10 +270,15 @@ pub struct AdminUiConfig {
     pub header_read_timeout: Duration,
     /// Single-use pairing code TTL (default `120 s`).
     pub pairing_ttl: Duration,
-    /// Authenticated Bearer session TTL (default `30 min`).
-    pub session_ttl: Duration,
+    /// Authenticated Bearer session sliding idle TTL (default `2 hours`, `#4423`).
+    pub session_idle_ttl: Duration,
+    /// Authenticated Bearer session hard absolute TTL cap (default `12 hours`, `#4423`).
+    pub session_absolute_ttl: Duration,
     /// WebSocket first-frame auth timeout (default `5 s`).
     pub ws_auth_timeout: Duration,
+    /// Optional local client state directory for cross-process `admin_logout_epoch` enforcement
+    /// (`hogman admin --logout-all`, `#4423`).
+    pub state_dir: Option<PathBuf>,
     /// Explicit CLI/tray confirmation gate for high-privilege Owner mutations.
     pub owner_confirm_gate: Arc<dyn OwnerConfirmGate>,
     /// Initial pen/member/Sub-Pen/share snapshot rendered by the Admin UI.
@@ -247,8 +294,10 @@ impl fmt::Debug for AdminUiConfig {
             .field("max_connections", &self.max_connections)
             .field("header_read_timeout", &self.header_read_timeout)
             .field("pairing_ttl", &self.pairing_ttl)
-            .field("session_ttl", &self.session_ttl)
+            .field("session_idle_ttl", &self.session_idle_ttl)
+            .field("session_absolute_ttl", &self.session_absolute_ttl)
             .field("ws_auth_timeout", &self.ws_auth_timeout)
+            .field("has_state_dir", &self.state_dir.is_some())
             .field("owner_confirm_gate", &self.owner_confirm_gate)
             .field("has_action_executor", &self.action_executor.is_some())
             .finish()
@@ -261,8 +310,10 @@ impl Default for AdminUiConfig {
             max_connections: MAX_ADMIN_CONNECTIONS,
             header_read_timeout: ADMIN_HEADER_READ_TIMEOUT,
             pairing_ttl: DEFAULT_PAIRING_TTL,
-            session_ttl: DEFAULT_SESSION_TTL,
+            session_idle_ttl: DEFAULT_SESSION_IDLE_TTL,
+            session_absolute_ttl: DEFAULT_SESSION_ABSOLUTE_TTL,
             ws_auth_timeout: WS_FIRST_FRAME_AUTH_TIMEOUT,
+            state_dir: None,
             owner_confirm_gate: Arc::new(DenyAllOwnerConfirmGate),
             initial_snapshot: AdminDashboardSnapshot::default(),
             action_executor: None,
@@ -276,10 +327,65 @@ struct AdminState {
     csp_header: HeaderValue,
     pairing: PairingCodeManager,
     sessions: SessionStore,
+    state_dir: Option<PathBuf>,
+    in_process_logout_epoch: AtomicU64,
     snapshot_tx: watch::Sender<AdminDashboardSnapshot>,
     owner_confirm_gate: Arc<dyn OwnerConfirmGate>,
     action_executor: Option<Arc<dyn AdminActionExecutor>>,
     ws_auth_timeout: Duration,
+}
+
+impl AdminState {
+    /// Reads the effective monotonic Admin UI logout epoch combining in-process invalidation and
+    /// `<state_dir>/admin_logout_epoch` (`#4423`). Fails closed (`u64::MAX`) if the on-disk epoch
+    /// file fails `0600`/`O_NOFOLLOW`/UID or parse validation.
+    pub(super) fn current_logout_epoch(&self) -> u64 {
+        let local = self.in_process_logout_epoch.load(Ordering::Acquire);
+        let Some(ref dir) = self.state_dir else {
+            return local;
+        };
+        match crate::state::read_admin_logout_epoch(dir) {
+            Ok(disk_epoch) => local.max(disk_epoch),
+            Err(_) => u64::MAX,
+        }
+    }
+
+    pub(super) fn validate_token(&self, token: &str, touch_idle: bool) -> bool {
+        let epoch = self.current_logout_epoch();
+        if epoch == u64::MAX {
+            self.sessions.invalidate_all();
+            return false;
+        }
+        self.sessions
+            .validate_session(token, epoch, touch_idle)
+            .is_some()
+    }
+
+    pub(super) fn validate_token_with_expiry(
+        &self,
+        token: &str,
+        touch_idle: bool,
+    ) -> Option<([u8; 32], Instant)> {
+        let epoch = self.current_logout_epoch();
+        if epoch == u64::MAX {
+            self.sessions.invalidate_all();
+            return None;
+        }
+        self.sessions.validate_session(token, epoch, touch_idle)
+    }
+
+    pub(super) fn validate_hash_with_expiry(
+        &self,
+        hash: &[u8; 32],
+        touch_idle: bool,
+    ) -> Option<Instant> {
+        let epoch = self.current_logout_epoch();
+        if epoch == u64::MAX {
+            self.sessions.invalidate_all();
+            return None;
+        }
+        self.sessions.validate_hash(hash, epoch, touch_idle)
+    }
 }
 
 /// Running hardened Local Admin UI server bound to `http://127.0.0.1:<ephemeral>/`.
@@ -317,12 +423,19 @@ impl AdminUiServer {
 
         let (pairing, initial_pairing_code) = PairingCodeManager::new(config.pairing_ttl)?;
         let (snapshot_tx, _snapshot_rx) = watch::channel(config.initial_snapshot);
+        let initial_logout_epoch = config
+            .state_dir
+            .as_deref()
+            .and_then(|dir| crate::state::read_admin_logout_epoch(dir).ok())
+            .unwrap_or(0);
         let state = Arc::new(AdminState {
             expected_host,
             expected_origin,
             csp_header,
             pairing,
-            sessions: SessionStore::new(config.session_ttl),
+            sessions: SessionStore::new(config.session_idle_ttl, config.session_absolute_ttl),
+            state_dir: config.state_dir,
+            in_process_logout_epoch: AtomicU64::new(initial_logout_epoch),
             snapshot_tx,
             owner_confirm_gate: config.owner_confirm_gate,
             action_executor: config.action_executor,
@@ -435,6 +548,26 @@ impl AdminUiServer {
     /// Forces regeneration of a fresh single-use 80-bit pairing code and clears lockout state.
     pub fn regenerate_pairing_code(&self) -> Result<Zeroizing<String>, AdminUiError> {
         self.state.pairing.regenerate()
+    }
+
+    /// Immediately invalidates ALL active Admin UI Bearer sessions (both in-process and,
+    /// when `state_dir` is configured, cross-process via `<state_dir>/admin_logout_epoch`, `#4423`).
+    pub fn invalidate_all_sessions(&self) -> Result<u64, AdminUiError> {
+        let next = if let Some(ref dir) = self.state.state_dir {
+            let bumped = crate::state::bump_admin_logout_epoch(dir)
+                .map_err(|e| AdminUiError::Io(std::io::Error::other(e.to_string())))?;
+            self.state
+                .in_process_logout_epoch
+                .fetch_max(bumped, Ordering::AcqRel);
+            bumped
+        } else {
+            self.state
+                .in_process_logout_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1)
+        };
+        self.state.sessions.invalidate_all();
+        Ok(next)
     }
 
     /// Returns `true` if the pairing code was invalidated by hitting the global 5-failure lockout.

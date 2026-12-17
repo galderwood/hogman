@@ -1,35 +1,36 @@
 //! Reusable 6-digit verify-code verification, owner-side handle collision resolution
 //! (`#4391`, `#4395`), and Step-3 Owner approval (`#4367`, `#4375`, `#4385`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::bail;
 use serde::Serialize;
 use tracing::warn;
 
 use hogman_dag::{
-    AddDeviceOp, CanonicalCbor, Ed25519PublicKey, GroupId, InviteId, LogOp, MemberProfile,
-    PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, derive_invite_verify_code, format_verify_code,
-    normalize_member_handle, wrap_gmk,
+    AuthorityState, DirectorySnapshot, Ed25519PublicKey, GrantId, GroupId, InviteId, SubPenId,
+    derive_invite_verify_code, format_verify_code, normalize_member_handle,
 };
 
 use crate::registry_client::RegistryClient;
 use crate::state::{ClientStore, KeychainStore, PendingInviteRecord};
 
-use super::directory::{load_or_hydrate_directory, publish_directory_with_state};
+use super::directory::load_or_hydrate_directory;
 use super::invite::collect_active_member_handles;
 use super::membership::format_device_fingerprint;
+use super::resolve::active_devices_for_handle;
 use super::sync::sync_authority_state_from_registry;
-use super::{
-    load_owner_secret_key, load_verified_pen_gmk, parse_and_validate_relays, parse_invite_id_hex,
-    resolve_pen, unix_now_secs,
-};
+use super::{load_owner_secret_key, parse_invite_id_hex, resolve_pen, unix_now_secs};
+
+/// Automatic Root-Pen ACME `CertGrant` validity issued on `--server` approval (`#4393`, `#4402`).
+pub const AUTO_SERVER_CERT_GRANT_TTL_DAYS: i64 = 90;
 
 /// Verified Step-2 invite submission ready for operator confirmation and Step-3 signing.
 #[derive(Debug, Clone)]
 pub struct PreparedApproveInvite {
     pub group_id: GroupId,
     pub pen_slug: String,
+    pub pen_apex: String,
     pub invite_id: InviteId,
     pub invite_id_hex: String,
     pub submitter_device_pubkey: Ed25519PublicKey,
@@ -51,6 +52,9 @@ pub struct PreparedApproveInvite {
     pub handle_collision: bool,
     /// Active normalized member handles in the pen's live decrypted `DirectorySnapshot`.
     pub active_handles: BTreeSet<String>,
+    /// Sub-Pens where existing devices of `handle` are currently members (populated only for
+    /// `--for <handle>` additional devices; NEVER inherited implicitly per `#4433` #2).
+    pub existing_handle_subpens: Vec<(SubPenId, String)>,
 }
 
 impl PreparedApproveInvite {
@@ -89,7 +93,19 @@ impl PreparedApproveInvite {
     }
 }
 
-/// Result of Step-3 Owner invite approval (`AddDevice` + mandatory directory profile publish).
+/// Options controlling Step-3 Owner invite approval commit behavior (`#4416`, `#4433`).
+#[derive(Debug, Clone, Default)]
+pub struct ApproveCommitOptions {
+    /// Explicit Sub-Pen IDs confirmed by the owner to add an additional device (`--for`) into.
+    /// NEVER inherited implicitly (`#4433` #2).
+    pub add_to_subpens: Vec<SubPenId>,
+    /// Disable local `0600` automatic 90-day CertGrant renewal for `--server` approvals.
+    /// MUST be `true` when invoked via the Local Admin UI (`#4416`).
+    pub no_auto_renew: bool,
+}
+
+/// Result of Step-3 Owner invite approval (`AddDevice` + optional auto 90-day `IssueCertGrant`
+/// + optional explicit `SubPenAddMember`s + mandatory directory profile publish).
 #[derive(Debug, Clone, Serialize)]
 pub struct ApproveInviteOutcome {
     pub group_id: GroupId,
@@ -107,9 +123,82 @@ pub struct ApproveInviteOutcome {
     pub wrapped_gmk_bytes: usize,
     pub directory_seq: u64,
     pub directory_published: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_cert_grant_id: Option<GrantId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_cert_grant_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_cert_expires_at_unix: Option<i64>,
+    pub auto_renew_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_to_subpens: Vec<SubPenId>,
 }
 
-fn resolve_owner_assigned_handle(
+pub(super) fn enforce_handle_role_consistency(
+    pen_slug: &str,
+    state: &AuthorityState,
+    dir: &DirectorySnapshot,
+    pending: &PendingInviteRecord,
+    requested_server: bool,
+    effective_handle: &str,
+    approved_is_host: bool,
+) -> anyhow::Result<()> {
+    if pending.pinned_handle.is_some() && requested_server {
+        bail!(
+            "cannot approve a --server join request on a --for pinned invite in pen '{pen_slug}' (one role per handle; servers must use a separate invite)"
+        );
+    }
+    let existing = active_devices_for_handle(state, dir, effective_handle);
+    if !existing.is_empty() && existing.iter().any(|(_, dev_host)| *dev_host != approved_is_host) {
+        let existing_role = if existing.iter().any(|(_, dev_host)| *dev_host) {
+            "SERVER"
+        } else {
+            "PERSONAL DEVICE"
+        };
+        let incoming_role = if approved_is_host {
+            "SERVER"
+        } else {
+            "PERSONAL DEVICE"
+        };
+        bail!(
+            "handle '{effective_handle}' in pen '{pen_slug}' already has active {existing_role} device(s) and cannot also add a {incoming_role} (one role per handle)"
+        );
+    }
+    Ok(())
+}
+
+fn collect_handle_subpens(
+    state: &AuthorityState,
+    dir: &DirectorySnapshot,
+    norm_handle: &str,
+) -> Vec<(SubPenId, String)> {
+    let dev_pks: BTreeSet<Ed25519PublicKey> = active_devices_for_handle(state, dir, norm_handle)
+        .into_iter()
+        .map(|(pk, _)| pk)
+        .collect();
+    if dev_pks.is_empty() {
+        return Vec::new();
+    }
+    let mut found: BTreeMap<SubPenId, String> = BTreeMap::new();
+    for (sp_id, members) in state.subpen_members() {
+        if !state.subpen_commits().contains_key(sp_id) {
+            continue;
+        }
+        if members.iter().any(|pk| dev_pks.contains(pk)) {
+            let slug = dir
+                .subpens
+                .get(sp_id)
+                .map(|p| p.slug.clone())
+                .unwrap_or_else(|| sp_id.to_hex()[..12].to_owned());
+            found.insert(*sp_id, slug);
+        }
+    }
+    let mut out: Vec<(SubPenId, String)> = found.into_iter().collect();
+    out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+pub(super) fn resolve_owner_assigned_handle(
     pen_slug: &str,
     pending: &PendingInviteRecord,
     submitted_handle: &str,
@@ -225,6 +314,29 @@ pub async fn prepare_approve_invite_with_options(
         );
     }
 
+    let approved_is_host = meta.requested_server && !downgrade_to_personal;
+    if !handle_collision {
+        enforce_handle_role_consistency(
+            &rec.pen_slug,
+            &state,
+            &hydrated.snapshot,
+            &pending,
+            meta.requested_server,
+            &assigned_handle,
+            approved_is_host,
+        )?;
+    } else if pending.pinned_handle.is_some() && meta.requested_server {
+        bail!(
+            "cannot approve a --server join request on a --for pinned invite in pen '{}' (one role per handle)",
+            rec.pen_slug
+        );
+    }
+    let existing_handle_subpens = if pending.pinned_handle.is_some() {
+        collect_handle_subpens(&state, &hydrated.snapshot, &assigned_handle)
+    } else {
+        Vec::new()
+    };
+
     // SAS code ALWAYS commits to the joiner's submitted meta.handle so it matches their screen.
     let verify_code = derive_invite_verify_code(
         &pending.bind_key,
@@ -232,11 +344,11 @@ pub async fn prepare_approve_invite_with_options(
         &meta.handle,
         meta.requested_server,
     );
-    let approved_is_host = meta.requested_server && !downgrade_to_personal;
 
     Ok(PreparedApproveInvite {
         group_id: rec.group_id,
         pen_slug: rec.pen_slug,
+        pen_apex: rec.pen_apex,
         invite_id: inv_id,
         invite_id_hex: inv_id.to_hex(),
         submitter_device_pubkey: submission.device_pubkey,
@@ -252,6 +364,7 @@ pub async fn prepare_approve_invite_with_options(
         verify_code_formatted: format_verify_code(verify_code),
         handle_collision,
         active_handles,
+        existing_handle_subpens,
     })
 }
 
@@ -368,6 +481,29 @@ pub async fn list_verified_pending_approvals(
             }
         };
 
+        if let Err(err) = enforce_handle_role_consistency(
+            &rec.pen_slug,
+            &state,
+            &hydrated.snapshot,
+            &pending,
+            meta.requested_server,
+            &assigned_handle,
+            meta.requested_server,
+        ) && (!handle_collision || (pending.pinned_handle.is_some() && meta.requested_server))
+        {
+            warn!(
+                invite_id = %inv_id.to_hex(),
+                %err,
+                "skipping pending invite submission that violates one-role-per-handle confinement"
+            );
+            continue;
+        }
+        let existing_handle_subpens = if pending.pinned_handle.is_some() {
+            collect_handle_subpens(&state, &hydrated.snapshot, &assigned_handle)
+        } else {
+            Vec::new()
+        };
+
         let verify_code = derive_invite_verify_code(
             &pending.bind_key,
             &submission.device_pubkey,
@@ -378,6 +514,7 @@ pub async fn list_verified_pending_approvals(
         candidates.push(PreparedApproveInvite {
             group_id: rec.group_id,
             pen_slug: rec.pen_slug.clone(),
+            pen_apex: rec.pen_apex.clone(),
             invite_id: inv_id,
             invite_id_hex: inv_id.to_hex(),
             submitter_device_pubkey: submission.device_pubkey,
@@ -393,229 +530,9 @@ pub async fn list_verified_pending_approvals(
             verify_code_formatted: format_verify_code(verify_code),
             handle_collision,
             active_handles: active_handles.clone(),
+            existing_handle_subpens,
         });
     }
 
     Ok(candidates)
-}
-
-/// Owner Step 3 (commit/sign phase): re-verifies the pending Step-2 `InviteSubmission` against
-/// the local `0600` [`PendingInviteRecord`], enforces device-key & metadata pinning and live
-/// handle uniqueness (`#4391`, `#4395`), appends `AddDevice { is_host }`, wipes the local
-/// `PendingInviteRecord`, and publishes the updated GMK-encrypted `DirectorySnapshot`.
-pub async fn commit_approve_invite(
-    store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
-    prepared: &PreparedApproveInvite,
-    allow_insecure_http: bool,
-) -> anyhow::Result<ApproveInviteOutcome> {
-    if prepared.handle_collision {
-        bail!(
-            "handle '{}' is already taken in pen '{}'; re-run with --handle <new-handle> (submission remains pending)",
-            prepared.handle,
-            prepared.pen_slug
-        );
-    }
-
-    let rec = resolve_pen(store, &prepared.pen_slug)?.clone();
-    let inv_id = prepared.invite_id;
-    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
-    let pending = store
-        .load_pending_invite(&rec.group_id, &inv_id)?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "pending invite record not found locally for invite_id {}",
-                prepared.invite_id_hex
-            )
-        })?;
-    if unix_now_secs() >= pending.expires_at_unix {
-        bail!("pending invite {} has expired", prepared.invite_id_hex);
-    }
-
-    let client = RegistryClient::new(rec.registry_url.clone(), allow_insecure_http)?;
-    let submission = client
-        .get_invite_submission(&sk_owner, &rec.group_id, &inv_id)
-        .await?;
-    submission.verify(
-        &pending.bind_key,
-        &rec.group_id,
-        &rec.genesis_hash,
-        &rec.genesis_pk_owner,
-        &inv_id,
-    )?;
-    if submission.device_pubkey != prepared.submitter_device_pubkey {
-        bail!(
-            "pending invite submission device_pubkey changed during confirmation (expected {}, got {})",
-            prepared.submitter_device_pubkey.to_hex(),
-            submission.device_pubkey.to_hex()
-        );
-    }
-
-    let meta = submission.decrypt_meta(&pending.invite_meta_key)?;
-    if meta.handle != prepared.submitted_handle
-        || meta.device_name != prepared.device_name
-        || meta.requested_server != prepared.requested_server
-    {
-        bail!("pending invite submission metadata changed during confirmation");
-    }
-
-    // Defense in depth: NEVER upgrade a PERSONAL DEVICE request into SERVER.
-    let approved_is_host = meta.requested_server && prepared.approved_is_host;
-
-    let (mut state, entries_meta) =
-        sync_authority_state_from_registry(store, &client, &sk_owner, &rec.group_id).await?;
-    if state.active_devices().contains_key(&submission.device_pubkey) {
-        bail!(
-            "device {} is already an active device in pen '{}'",
-            submission.device_pubkey.to_hex(),
-            rec.pen_slug
-        );
-    }
-    if state.revoked_pubkeys().contains(&submission.device_pubkey) {
-        bail!(
-            "device {} was previously revoked in pen '{}'",
-            submission.device_pubkey.to_hex(),
-            rec.pen_slug
-        );
-    }
-
-    let hydrated =
-        load_or_hydrate_directory(store, keychain, &state, Some(&client), &sk_owner).await?;
-    let active_handles = collect_active_member_handles(&hydrated.snapshot, Some(&state));
-    let (final_handle, live_collision) = resolve_owner_assigned_handle(
-        &rec.pen_slug,
-        &pending,
-        &meta.handle,
-        (prepared.handle != meta.handle).then_some(prepared.handle.as_str()),
-        &active_handles,
-    )?;
-    if live_collision {
-        bail!(
-            "handle '{}' is already taken in pen '{}'; re-run with --handle <new-handle> (submission remains pending)",
-            final_handle,
-            rec.pen_slug
-        );
-    }
-
-    let current_gmk = load_verified_pen_gmk(keychain, &state)?;
-    let device_wrap = wrap_gmk(
-        &current_gmk,
-        &submission.device_ek,
-        &rec.group_id,
-        state.owner_epoch(),
-        state.gmk_epoch(),
-        &submission.device_pubkey,
-    )?;
-    let wrapped_gmk_bytes = device_wrap.to_canonical_cbor()?.len();
-
-    let next_seq = state.head_seq() + 1;
-    let approved_pk = submission.device_pubkey;
-    let add_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: rec.group_id,
-        seq: next_seq,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(device_wrap.wrap_alg),
-        op: LogOp::AddDevice(Box::new(AddDeviceOp {
-            device_pubkey: approved_pk,
-            device_key_alg: submission.device_key_alg,
-            device_ek: submission.device_ek,
-            device_pop: submission.device_pop,
-            is_host: approved_is_host,
-            device_wrap,
-        })),
-    }
-    .sign(&sk_owner)?;
-
-    state.apply_entry(add_entry.clone(), None)?;
-    store.persist_pending_op(&add_entry)?;
-    let commit = client
-        .append_entry(&sk_owner, &rec.group_id, &add_entry, None, &[])
-        .await?;
-    store.clear_pending_op(&rec.group_id, add_entry.body.seq)?;
-    store.delete_pending_invite(&rec.group_id, &inv_id)?;
-
-    let mut updated_rec = store
-        .get_pen(&rec.group_id)
-        .cloned()
-        .unwrap_or_else(|| rec.clone());
-    updated_rec.head_seq = state.head_seq();
-    updated_rec.head_hash = state.head_hash();
-    updated_rec.owner_epoch = state.owner_epoch();
-    updated_rec.recovery_epoch = state.recovery_epoch();
-    updated_rec.gmk_epoch = state.gmk_epoch();
-    let relays = parse_and_validate_relays(&commit.allowed_relay_urls, allow_insecure_http)
-        .or_else(|_| {
-            parse_and_validate_relays(&entries_meta.allowed_relay_urls, allow_insecure_http)
-        })?;
-    if !relays.is_empty() {
-        updated_rec.allowed_relay_urls = relays;
-    }
-    store.upsert_pen(updated_rec)?;
-    store.save_pen_authority_log(&state)?;
-
-    let mut dir = hydrated.snapshot;
-    dir.members.insert(
-        approved_pk,
-        MemberProfile {
-            handle: final_handle.clone(),
-            device_name: meta.device_name.clone(),
-        },
-    );
-    let pub_out = publish_directory_with_state(
-        store,
-        keychain,
-        &state,
-        Some(&client),
-        &sk_owner,
-        dir,
-        hydrated.dir_seq,
-    )
-    .await?;
-
-    Ok(ApproveInviteOutcome {
-        group_id: rec.group_id,
-        pen_slug: rec.pen_slug,
-        invite_id: inv_id.to_hex(),
-        approved_device_pubkey: approved_pk,
-        handle: final_handle,
-        device_name: meta.device_name,
-        requested_server: meta.requested_server,
-        is_host: approved_is_host,
-        is_additional_device: pending.pinned_handle.is_some(),
-        verify_code: prepared.verify_code_formatted.clone(),
-        entry_seq: commit.seq,
-        gmk_epoch: commit.gmk_epoch,
-        wrapped_gmk_bytes,
-        directory_seq: pub_out.dir_seq,
-        directory_published: pub_out.registry_synced,
-    })
-}
-
-/// Convenience one-shot approval by `invite_id_hex` (prepares + commits).
-pub async fn approve_invite(
-    store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
-    pen_slug: &str,
-    invite_id_hex: &str,
-    override_handle: Option<&str>,
-    downgrade_to_personal: bool,
-    allow_insecure_http: bool,
-) -> anyhow::Result<ApproveInviteOutcome> {
-    let prepared = prepare_approve_invite(
-        store,
-        keychain,
-        pen_slug,
-        invite_id_hex,
-        override_handle,
-        downgrade_to_personal,
-        allow_insecure_http,
-    )
-    .await?;
-    commit_approve_invite(store, keychain, &prepared, allow_insecure_http).await
 }

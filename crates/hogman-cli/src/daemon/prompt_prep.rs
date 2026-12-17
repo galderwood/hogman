@@ -124,8 +124,15 @@ pub(super) async fn prepare_live_action_prompt(
             let pk_hex = prepared.submitter_device_pubkey.to_hex();
             // M2: NEVER reveal the expected 6-digit SAS verify code in `summary` or `target`;
             // store it strictly in non-serialized `expected_verify_code` for interactive verification.
+            // #4393, #4402: explicitly warn on `--server` approvals that approving also grants
+            // wildcard certificates for `*.<pen_apex>` for 90 days.
+            let cert_grant_note = if prepared.approved_is_host {
+                format!(" and grant certificates for *.{} for 90 days", prepared.pen_apex)
+            } else {
+                String::new()
+            };
             let summary = format!(
-                "Approve {membership} {role}{downgrade_note} handle={} device={} in {}",
+                "Approve {membership} {role}{downgrade_note} handle={} device={} in {}{cert_grant_note}",
                 prepared.handle, prepared.device_name, prepared.pen_slug
             );
             Ok(PreparedAdminPrompt {

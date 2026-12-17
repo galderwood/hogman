@@ -1,0 +1,573 @@
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use dashmap::DashMap;
+use hogman_dag::Ed25519PublicKey;
+use hogman_net::preamble::WebStreamPreamble;
+use hogman_net::transport::{NetRecvStream, NetSendStream};
+use http::{Request, Response, StatusCode};
+use hyper::body::Incoming;
+use hyper::server::conn::{http1 as server_http1, http2 as server_http2};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls::RootCertStore;
+use rustls_pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+
+use super::headers::{
+    enforce_set_cookie_guard, extract_url_host_port, harden_response_headers,
+    hardened_text_response, verify_triple_lock,
+};
+use super::stream::{BridgeTaskCounterGuard, CancelOnDrop, CancellableIrohBiStream};
+use super::tls::{ShareCertResolver, build_tls_acceptor, build_upstream_tls_connector};
+use crate::acl::{AclController, AclScope, HOSTD_CLOSE_CODE_REVOKED, SessionCancellationGuard};
+use crate::config::{
+    DEFAULT_HTTP_HEADER_TIMEOUT, DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER,
+    DEFAULT_TLS_HANDSHAKE_TIMEOUT, SetCookieGuardMode, ShareConfig, UpstreamTarget,
+};
+use crate::folder::{ConfinedFolderServer, HostdBody};
+use crate::sidecar::{UnixPeerCredPolicy, UnixSocketAccessMode};
+use crate::ssrf::{DEFAULT_UPSTREAM_DIAL_TIMEOUT, IdentityHeaderConfig, UpstreamPolicy};
+use crate::{HostdError, Result};
+
+/// Prepared backend route stored inside [`HttpProxyServer`].
+pub(super) enum PreparedBackend {
+    Http {
+        host: String,
+        port: u16,
+        upstream_host_header: String,
+    },
+    Https {
+        host: String,
+        port: u16,
+        upstream_host_header: String,
+        server_name: ServerName<'static>,
+        tls_connector: TlsConnector,
+    },
+    UnixSocket {
+        path: std::path::PathBuf,
+        upstream_host_header: String,
+        access_mode: UnixSocketAccessMode,
+        peer_cred_policy: UnixPeerCredPolicy,
+    },
+    StaticFolder(Arc<ConfinedFolderServer>),
+}
+
+pub(super) struct ShareRoute {
+    pub(super) fqdn: String,
+    pub(super) scope: AclScope,
+    pub(super) backend: PreparedBackend,
+    pub(super) identity_headers: IdentityHeaderConfig,
+    pub(super) set_cookie_guard: SetCookieGuardMode,
+    pub(super) concurrency: Arc<Semaphore>,
+}
+
+/// Tuning parameters for [`HttpProxyServer`].
+#[derive(Debug, Clone)]
+pub struct HttpProxyConfig {
+    pub upstream_policy: UpstreamPolicy,
+    pub max_streams_per_peer: usize,
+    pub max_requests_per_share: usize,
+    pub tls_handshake_timeout: Duration,
+    pub http_header_timeout: Duration,
+    pub upstream_dial_timeout: Duration,
+}
+
+impl Default for HttpProxyConfig {
+    fn default() -> Self {
+        Self {
+            upstream_policy: UpstreamPolicy::default(),
+            max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
+            max_requests_per_share: DEFAULT_MAX_REQUESTS_PER_SHARE,
+            tls_handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+            http_header_timeout: DEFAULT_HTTP_HEADER_TIMEOUT,
+            upstream_dial_timeout: DEFAULT_UPSTREAM_DIAL_TIMEOUT,
+        }
+    }
+}
+
+/// Triple-Lock HTTPS + `wss://` reverse proxy & confined folder host.
+pub struct HttpProxyServer {
+    pub(super) acl: Arc<AclController>,
+    pub(super) tls_acceptor: TlsAcceptor,
+    pub(super) cert_resolver: Arc<ShareCertResolver>,
+    pub(super) routes: DashMap<String, Arc<ShareRoute>>,
+    pub(super) peer_semaphores: DashMap<Ed25519PublicKey, Arc<Semaphore>>,
+    pub(super) config: HttpProxyConfig,
+    pub(super) default_upstream_roots: Arc<RootCertStore>,
+    pub(super) active_bridge_tasks: Arc<AtomicUsize>,
+}
+
+impl fmt::Debug for HttpProxyServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpProxyServer")
+            .field("routes_count", &self.routes.len())
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl HttpProxyServer {
+    /// Creates a new [`HttpProxyServer`] bound to `acl`, `cert_resolver`, and local share routes.
+    pub fn new(
+        acl: Arc<AclController>,
+        cert_resolver: Arc<ShareCertResolver>,
+        config: HttpProxyConfig,
+        default_upstream_roots: RootCertStore,
+    ) -> Result<Arc<Self>> {
+        let tls_acceptor = build_tls_acceptor(Arc::clone(&cert_resolver))?;
+        Ok(Arc::new(Self {
+            acl,
+            tls_acceptor,
+            cert_resolver,
+            routes: DashMap::new(),
+            peer_semaphores: DashMap::new(),
+            config,
+            default_upstream_roots: Arc::new(default_upstream_roots),
+            active_bridge_tasks: Arc::new(AtomicUsize::new(0)),
+        }))
+    }
+
+    /// Returns the number of currently active revocation-bridge tasks (zero once all
+    /// HTTP and upgraded `wss://` sessions have closed).
+    pub fn active_bridge_tasks(&self) -> usize {
+        self.active_bridge_tasks.load(Ordering::Acquire)
+    }
+
+    /// Returns the certificate resolver for adding/rotating single-SAN certs.
+    pub fn cert_resolver(&self) -> &Arc<ShareCertResolver> {
+        &self.cert_resolver
+    }
+
+    /// Registers a locally configured HTTP/HTTPS/Unix/StaticFolder share route.
+    ///
+    /// Game shares are ignored here (handled by `game_host.rs`).
+    pub fn register_share(&self, share: &ShareConfig) -> Result<()> {
+        let fqdn = share.fqdn.trim().to_ascii_lowercase();
+        let scope = AclScope::from(&share.scope);
+
+        let backend = match &share.target {
+            UpstreamTarget::Http { url, upstream_host } => {
+                let (host, port, default_host_hdr) = extract_url_host_port(url, 80)?;
+                PreparedBackend::Http {
+                    host,
+                    port,
+                    upstream_host_header: upstream_host.clone().unwrap_or(default_host_hdr),
+                }
+            }
+            UpstreamTarget::Https {
+                url,
+                upstream_host,
+                upstream_ca_pem,
+                upstream_cert_sha256,
+                upstream_server_name,
+            } => {
+                let (host, port, default_host_hdr) = extract_url_host_port(url, 443)?;
+                let tls_name_str = upstream_server_name.as_deref().unwrap_or(&host);
+                let server_name = ServerName::try_from(tls_name_str.to_owned()).map_err(|_| {
+                    HostdError::Config(format!(
+                        "invalid upstream TLS server name {tls_name_str:?}"
+                    ))
+                })?;
+                let tls_connector = build_upstream_tls_connector(
+                    upstream_ca_pem.as_deref(),
+                    upstream_cert_sha256.as_deref(),
+                    &self.default_upstream_roots,
+                )?;
+                PreparedBackend::Https {
+                    host,
+                    port,
+                    upstream_host_header: upstream_host.clone().unwrap_or(default_host_hdr),
+                    server_name,
+                    tls_connector,
+                }
+            }
+            UpstreamTarget::UnixSocket {
+                path,
+                upstream_host,
+                access_mode,
+                peer_cred_policy,
+            } => {
+                peer_cred_policy.validate()?;
+                PreparedBackend::UnixSocket {
+                    path: path.clone(),
+                    upstream_host_header: upstream_host.clone().unwrap_or_else(|| fqdn.clone()),
+                    access_mode: *access_mode,
+                    peer_cred_policy: *peer_cred_policy,
+                }
+            }
+            UpstreamTarget::StaticFolder {
+                root_dir,
+                allow_directory_listing,
+            } => {
+                let folder = ConfinedFolderServer::open(root_dir, *allow_directory_listing)?;
+                PreparedBackend::StaticFolder(Arc::new(folder))
+            }
+            UpstreamTarget::Game { .. } => {
+                return Ok(());
+            }
+        };
+
+        let route = Arc::new(ShareRoute {
+            fqdn: fqdn.clone(),
+            scope,
+            backend,
+            identity_headers: share.identity_headers,
+            set_cookie_guard: share.set_cookie_guard,
+            concurrency: Arc::new(Semaphore::new(self.config.max_requests_per_share)),
+        });
+        self.routes.insert(fqdn, route);
+        Ok(())
+    }
+
+    /// Removes a share route and its certificate.
+    pub fn remove_share(&self, fqdn: &str) {
+        let key = fqdn.trim().to_ascii_lowercase();
+        self.routes.remove(&key);
+        self.cert_resolver.remove_cert(&key);
+    }
+
+    fn acquire_peer_permit(&self, peer: Ed25519PublicKey) -> Result<OwnedSemaphorePermit> {
+        let sem = self
+            .peer_semaphores
+            .entry(peer)
+            .or_insert_with(|| Arc::new(Semaphore::new(self.config.max_streams_per_peer)))
+            .clone();
+        sem.try_acquire_owned().map_err(|_| {
+            HostdError::Forbidden("per-peer concurrent stream cap exceeded".to_owned())
+        })
+    }
+
+    /// Handles one framed `ALPN_WEB` `iroh` bidirectional stream (`WebStreamPreamble`
+    /// followed by single-SAN TLS + HTTP/1.1 / HTTP/2 / `wss://`).
+    ///
+    /// Automatically ingests any self-verifying Layer-0 gossip entries carried in the
+    /// stream preamble BEFORE checking ACL, and wires revocation cancellation directly
+    /// to `send.reset()` / `recv.stop()`.
+    pub async fn handle_iroh_web_stream(
+        self: &Arc<Self>,
+        peer_pubkey: Ed25519PublicKey,
+        send: NetSendStream,
+        mut recv: NetRecvStream,
+    ) -> Result<()> {
+        let peer_permit = self.acquire_peer_permit(peer_pubkey)?;
+
+        let preamble = tokio::time::timeout(
+            self.config.tls_handshake_timeout,
+            WebStreamPreamble::read_from(&mut recv),
+        )
+        .await
+        .map_err(|_| HostdError::Protocol("timed out reading ALPN_WEB preamble".to_owned()))??;
+
+        // Local-first automatic peer gossip ingestion before ACL enforcement!
+        if !preamble.gossip_entries_cbor.is_empty()
+            && let Err(err) = self
+                .acl
+                .ingest_peer_gossip_cbor(&preamble.gossip_entries_cbor)
+                .await
+        {
+            debug!(%err, "ignored invalid peer gossip entry on ALPN_WEB preamble");
+        }
+
+        let stream_cancel = CancellationToken::new();
+        let bi_stream = CancellableIrohBiStream::new(
+            send,
+            recv,
+            stream_cancel.clone(),
+            HOSTD_CLOSE_CODE_REVOKED,
+        );
+
+        self.serve_tls_stream_inner(
+            peer_pubkey,
+            preamble.target_fqdn,
+            bi_stream,
+            stream_cancel,
+            peer_permit,
+        )
+        .await
+    }
+
+    /// Serves a raw TLS stream (e.g. loopback/Gate 3 test or pre-framed `ALPN_WEB` stream)
+    /// with an explicit `stream_target_fqdn` and cancellation token bound to the stream.
+    pub async fn handle_tls_stream<S>(
+        self: &Arc<Self>,
+        peer_pubkey: Ed25519PublicKey,
+        stream_target_fqdn: String,
+        stream: S,
+        stream_cancel: CancellationToken,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let peer_permit = self.acquire_peer_permit(peer_pubkey)?;
+        self.serve_tls_stream_inner(
+            peer_pubkey,
+            stream_target_fqdn,
+            stream,
+            stream_cancel,
+            peer_permit,
+        )
+        .await
+    }
+
+    async fn serve_tls_stream_inner<S>(
+        self: &Arc<Self>,
+        peer_pubkey: Ed25519PublicKey,
+        stream_target_fqdn: String,
+        stream: S,
+        stream_cancel: CancellationToken,
+        peer_permit: OwnedSemaphorePermit,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let norm_target = stream_target_fqdn.trim().to_ascii_lowercase();
+
+        // Pre-ACL check for Root-Pen / known target scope BEFORE spending TLS CPU if already revoked!
+        // Note: if the route exists for norm_target, register with its exact scope right now
+        // (and if stream_target != SNI, Triple-Lock will still return 421 cleanly!).
+        let initial_scope = self
+            .routes
+            .get(&norm_target)
+            .map(|r| r.scope)
+            .unwrap_or(AclScope::RootPen);
+
+        // CRITICAL: Register per-(peer, scope) CancellationToken BEFORE checking ACL!
+        let session_guard = match self.acl.register_and_authorize(peer_pubkey, initial_scope).await {
+            Ok(g) => Arc::new(g),
+            Err(err) => {
+                stream_cancel.cancel();
+                return Err(err);
+            }
+        };
+
+        // Bridge session_guard's token into stream_cancel so any kick immediately fires
+        // CancellableIrohBiStream::drop -> send.reset() + recv.stop().
+        // Tied to `shared_bridge_done` so normal HTTP/WS close cancels and exits `bridge_task`
+        // immediately (zero leaked tasks).
+        let session_token = session_guard.token();
+        let bridge_done = CancellationToken::new();
+        let shared_bridge_done = Arc::new(CancelOnDrop(bridge_done.clone()));
+        let bridge_cancel = stream_cancel.clone();
+        let bridge_token = session_token.clone();
+        let bridge_counter = BridgeTaskCounterGuard::new(Arc::clone(&self.active_bridge_tasks));
+        let _bridge_task = tokio::spawn(async move {
+            let _counter_guard = bridge_counter;
+            tokio::select! {
+                biased;
+                _ = bridge_token.cancelled() => {
+                    bridge_cancel.cancel();
+                }
+                _ = bridge_done.cancelled() => {
+                    if bridge_token.is_cancelled() {
+                        bridge_cancel.cancel();
+                    }
+                }
+            }
+        });
+
+        // 1. Single-SAN TLS handshake bounded by 5 s timeout and session cancellation.
+        let tls_accept = tokio::select! {
+            biased;
+            _ = session_token.cancelled() => {
+                stream_cancel.cancel();
+                return Err(HostdError::Forbidden("session revoked during TLS handshake".to_owned()));
+            }
+            res = tokio::time::timeout(self.config.tls_handshake_timeout, self.tls_acceptor.accept(stream)) => res,
+        };
+
+        let tls_stream = match tls_accept {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                return Err(HostdError::Tls(format!("TLS handshake failed: {err}")));
+            }
+            Err(_) => {
+                return Err(HostdError::Tls("TLS handshake timed out".to_owned()));
+            }
+        };
+
+        let Some(tls_sni_raw) = tls_stream.get_ref().1.server_name().map(str::to_owned) else {
+            return Err(HostdError::Tls("TLS ClientHello missing SNI".to_owned()));
+        };
+        let tls_sni = tls_sni_raw.to_ascii_lowercase();
+        let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+
+        // Share peer_permit, session_guard, and bridge_done drop guard via Arc so upgraded
+        // wss:// tasks keep ALL THREE alive until the WebSocket closes or is kicked!
+        let shared_peer_permit = Arc::new(peer_permit);
+        let server = Arc::clone(self);
+        let target_for_svc = norm_target.clone();
+        let sni_for_svc = tls_sni.clone();
+        let guard_for_svc = Arc::clone(&session_guard);
+        let permit_for_svc = Arc::clone(&shared_peer_permit);
+        let bridge_for_svc = Arc::clone(&shared_bridge_done);
+
+        let service = service_fn(move |req: Request<Incoming>| {
+            let server = Arc::clone(&server);
+            let target = target_for_svc.clone();
+            let sni = sni_for_svc.clone();
+            let guard = Arc::clone(&guard_for_svc);
+            let peer_permit = Arc::clone(&permit_for_svc);
+            let bridge_guard = Arc::clone(&bridge_for_svc);
+            async move {
+                Ok::<Response<HostdBody>, std::convert::Infallible>(
+                    server
+                        .handle_http_request(req, &target, &sni, guard, peer_permit, bridge_guard)
+                        .await,
+                )
+            }
+        });
+
+        let io = TokioIo::new(tls_stream);
+
+        if negotiated_h2 {
+            let conn = server_http2::Builder::new(TokioExecutor::new())
+                .timer(TokioTimer::new())
+                .serve_connection(io, service);
+            tokio::select! {
+                biased;
+                _ = session_token.cancelled() => {
+                    // Dropping `conn` drops `tls_stream` -> triggers send.reset()/recv.stop()!
+                }
+                res = conn => {
+                    if let Err(err) = res {
+                        debug!(%err, "HTTP/2 connection ended");
+                    }
+                }
+            }
+        } else {
+            // CRITICAL hyper 1.x gotcha: ALWAYS configure TokioTimer alongside header_read_timeout!
+            let conn = server_http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(self.config.http_header_timeout)
+                .serve_connection(io, service)
+                .with_upgrades();
+            tokio::select! {
+                biased;
+                _ = session_token.cancelled() => {
+                    // Dropping `conn` drops `tls_stream` -> triggers send.reset()/recv.stop()!
+                }
+                res = conn => {
+                    if let Err(err) = res {
+                        debug!(%err, "HTTP/1.1 connection ended");
+                    }
+                }
+            }
+        }
+
+        // Dropping `shared_bridge_done` (and `service` above) either:
+        // - immediately fires `bridge_done.cancel()` if no upgraded WS task holds a clone, OR
+        // - leaves `bridge_task` alive strictly until the upgraded `ws_task` exits and drops its
+        //   clone of `shared_bridge_done`, ensuring zero leaked tasks!
+        drop(shared_bridge_done);
+        Ok(())
+    }
+
+    async fn handle_http_request(
+        self: &Arc<Self>,
+        req: Request<Incoming>,
+        stream_target_fqdn: &str,
+        tls_sni: &str,
+        session_guard: Arc<SessionCancellationGuard>,
+        peer_permit: Arc<OwnedSemaphorePermit>,
+        bridge_done_guard: Arc<CancelOnDrop>,
+    ) -> Response<HostdBody> {
+        let cancel = session_guard.token();
+        if cancel.is_cancelled() {
+            return hardened_text_response(StatusCode::FORBIDDEN, "access revoked\n");
+        }
+
+        // 1. RFC 9113 strict Triple-Lock: stream_target == SNI == Host == :authority!
+        let verified_fqdn = match verify_triple_lock(&req, stream_target_fqdn, tls_sni) {
+            Ok(fqdn) => fqdn,
+            Err(err) => {
+                warn!(
+                    reason = err.message(),
+                    "Triple-Lock rejected HTTP request"
+                );
+                debug!(
+                    stream_target = %stream_target_fqdn,
+                    tls_sni = %tls_sni,
+                    reason = err.message(),
+                    "Triple-Lock rejection target details"
+                );
+                return hardened_text_response(
+                    err.status_code(),
+                    &format!("{}\n", err.message()),
+                );
+            }
+        };
+
+        // 2. Resolve locally configured share route.
+        let Some(route) = self.routes.get(&verified_fqdn).map(|r| Arc::clone(r.value())) else {
+            return hardened_text_response(StatusCode::NOT_FOUND, "share not found\n");
+        };
+
+        // 3. Ensure session_guard matches this exact route's ACL scope (defense-in-depth).
+        let req_guard = if session_guard.scope() == route.scope {
+            session_guard
+        } else {
+            match self
+                .acl
+                .register_and_authorize(session_guard.peer(), route.scope)
+                .await
+            {
+                Ok(g) => Arc::new(g),
+                Err(_) => {
+                    return hardened_text_response(StatusCode::FORBIDDEN, "forbidden\n");
+                }
+            }
+        };
+        let req_cancel = req_guard.token();
+        if req_cancel.is_cancelled() {
+            return hardened_text_response(StatusCode::FORBIDDEN, "access revoked\n");
+        }
+
+        // 4. Acquire per-share concurrency slot.
+        let Ok(share_permit) = Arc::clone(&route.concurrency).try_acquire_owned() else {
+            return hardened_text_response(StatusCode::SERVICE_UNAVAILABLE, "share busy\n");
+        };
+
+        // 5. Dispatch static folder OR reverse proxy (including wss:// upgrade).
+        match &route.backend {
+            PreparedBackend::StaticFolder(folder) => {
+                let mut resp = folder
+                    .serve_request_with_permit(
+                        req.method(),
+                        req.uri().path(),
+                        req.headers(),
+                        req_cancel,
+                        Some(share_permit),
+                    )
+                    .await;
+                // Folder server never sets cookies; enforce hardening as defense-in-depth.
+                let _ = enforce_set_cookie_guard(
+                    resp.headers_mut(),
+                    &route.fqdn,
+                    SetCookieGuardMode::Strip,
+                );
+                harden_response_headers(resp.headers_mut());
+                resp
+            }
+            PreparedBackend::Http { .. }
+            | PreparedBackend::Https { .. }
+            | PreparedBackend::UnixSocket { .. } => {
+                self.proxy_to_upstream(
+                    req,
+                    route,
+                    req_guard,
+                    peer_permit,
+                    share_permit,
+                    bridge_done_guard,
+                )
+                .await
+            }
+        }
+    }
+}

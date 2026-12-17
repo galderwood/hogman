@@ -1,0 +1,426 @@
+use http::{StatusCode, header};
+use url::Url;
+
+use super::client::{MAX_ERROR_BODY_BYTES, ensure_success_status};
+use super::*;
+
+#[test]
+fn enforces_https_by_default_and_loopback_only_insecure_opt_in() {
+    assert!(
+        RegistryClient::new(Url::parse("https://registry.example.net").unwrap(), false).is_ok()
+    );
+    assert!(
+        RegistryClient::new(Url::parse("http://127.0.0.1:8080").unwrap(), false).is_err(),
+        "loopback http:// must fail without allow_insecure_http"
+    );
+    assert!(
+        RegistryClient::new(Url::parse("http://127.0.0.1:8080").unwrap(), true).is_ok(),
+        "loopback http:// succeeds with allow_insecure_http=true"
+    );
+    assert!(
+        RegistryClient::new(Url::parse("http://[::1]:8080").unwrap(), true).is_ok(),
+        "IPv6 loopback http:// succeeds with allow_insecure_http=true"
+    );
+    assert!(
+        RegistryClient::new(Url::parse("http://localhost:8080").unwrap(), true).is_ok(),
+        "localhost http:// succeeds with allow_insecure_http=true"
+    );
+    assert!(
+        RegistryClient::new(Url::parse("http://registry.example.net").unwrap(), true).is_err(),
+        "non-loopback http:// MUST fail even with allow_insecure_http=true"
+    );
+    assert!(
+        RegistryClient::new(Url::parse("https://registry.example.net/?a=1").unwrap(), false)
+            .is_err(),
+        "base URL with query string must be rejected"
+    );
+    assert!(
+        RegistryClient::new(Url::parse("https://user:pass@registry.example.net").unwrap(), false)
+            .is_err(),
+        "base URL with credentials must be rejected"
+    );
+}
+
+#[test]
+fn normalized_url_authority_matches_registry_rules() {
+    assert_eq!(
+        normalized_url_authority(&Url::parse("https://Registry.Example.Net:443").unwrap())
+            .unwrap(),
+        "registry.example.net"
+    );
+    assert_eq!(
+        normalized_url_authority(&Url::parse("https://Registry.Example.Net:8443").unwrap())
+            .unwrap(),
+        "registry.example.net:8443"
+    );
+    assert_eq!(
+        normalized_url_authority(&Url::parse("http://127.0.0.1:80").unwrap()).unwrap(),
+        "127.0.0.1"
+    );
+    assert_eq!(
+        normalized_url_authority(&Url::parse("http://127.0.0.1:18080").unwrap()).unwrap(),
+        "127.0.0.1:18080"
+    );
+    assert_eq!(
+        normalized_url_authority(&Url::parse("http://[::1]:8080").unwrap()).unwrap(),
+        "[::1]:8080"
+    );
+    assert_eq!(
+        normalized_url_authority(&Url::parse("https://[::1]:443").unwrap()).unwrap(),
+        "[::1]"
+    );
+}
+
+#[test]
+fn canonical_auth_message_matches_7_line_registry_v2_transcript() {
+    let body = br#"{"hello":"world"}"#;
+    let expected_hash = hex::encode(blake3::hash(body).as_bytes());
+    let msg = canonical_request_auth_message(
+        "registry.example.net",
+        "POST",
+        "/v2/pens/abc/entries?since_seq=0&limit=200",
+        1_750_000_000,
+        "00112233445566778899aabbccddeeff",
+        body,
+    );
+    let text = String::from_utf8(msg).expect("UTF-8");
+    let expected = format!(
+        "hogman-registry-auth-v2\nregistry.example.net\nPOST\n/v2/pens/abc/entries?since_seq=0&limit=200\n1750000000\n00112233445566778899aabbccddeeff\n{expected_hash}\n"
+    );
+    assert_eq!(text, expected);
+    assert_eq!(text.lines().count(), 7);
+}
+
+#[test]
+fn ensure_success_status_sanitizes_control_chars_and_oversized_error_bodies() {
+    // 2xx always succeeds.
+    assert!(ensure_success_status(StatusCode::OK, b"\x1b[31mignored").is_ok());
+
+    // Safe printable ASCII JSON error <= 1024 bytes is preserved verbatim.
+    let ok_json = br#"{"error":"invite has expired"}"#;
+    let err = ensure_success_status(StatusCode::GONE, ok_json).unwrap_err();
+    match err {
+        RegistryClientError::HttpStatus { status, message } => {
+            assert_eq!(status, 410);
+            assert_eq!(message, "invite has expired");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // Control chars / terminal escape sequences / CR / LF / NUL / BiDi Unicode in JSON
+    // MUST fall back to canonical reason phrase only (ZERO untrusted bytes echoed!).
+    for malicious in [
+        r#"{"error":"bad \u001b[31mANSI\u001b[0m"}"#.as_bytes().to_vec(),
+        r#"{"error":"line1\nforged log line"}"#.as_bytes().to_vec(),
+        r#"{"error":"line1\rforged"}"#.as_bytes().to_vec(),
+        r#"{"error":"tab\there"}"#.as_bytes().to_vec(),
+        r#"{"error":"nul\u0000byte"}"#.as_bytes().to_vec(),
+        "{\"error\":\"bidi \u{202e}spoof\"}".as_bytes().to_vec(),
+        br#"{"error":""}"#.to_vec(),
+    ] {
+        let err = ensure_success_status(StatusCode::BAD_REQUEST, &malicious).unwrap_err();
+        match err {
+            RegistryClientError::HttpStatus { status, message } => {
+                assert_eq!(status, 400);
+                assert_eq!(
+                    message, "Bad Request",
+                    "malicious JSON body must not leak into error message: {message:?}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    // Oversized JSON error (> 1024 bytes) MUST NOT be truncated; falls back to canonical reason.
+    let long_msg = "A".repeat(MAX_ERROR_BODY_BYTES + 64);
+    let oversized_json = format!(r#"{{"error":"{long_msg}"}}"#);
+    assert!(oversized_json.len() > MAX_ERROR_BODY_BYTES);
+    let err = ensure_success_status(StatusCode::BAD_GATEWAY, oversized_json.as_bytes())
+        .unwrap_err();
+    match err {
+        RegistryClientError::HttpStatus { status, message } => {
+            assert_eq!(status, 502);
+            assert_eq!(message, "Bad Gateway");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // Raw non-JSON error body (HTML / plaintext / ANSI escapes) MUST NOT be echoed or truncated.
+    let raw_body = b"\x1b]0;pwned-title\x07<html><body>secret raw proxy dump</body></html>";
+    let err = ensure_success_status(StatusCode::INTERNAL_SERVER_ERROR, raw_body).unwrap_err();
+    match err {
+        RegistryClientError::HttpStatus { status, message } => {
+            assert_eq!(status, 500);
+            assert_eq!(message, "Internal Server Error");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
+    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+
+    use axum::Router;
+    use axum::extract::{Query, State};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use hogman_dag::{
+        AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+        GeneratedRecoveryBundle, GenesisOp, Gmk, GrantSubPenAdminOp, HybridKemKeyPair, LogOp,
+        PROTOCOL_VERSION, ScopeSalt, SigAlg, SubPenId, UnsignedLogEntry, WrapAlg,
+        compute_dns_scope_commit, compute_key_commit, encrypt_directory,
+        sign_acme_subpen_delegation, sign_device_pop, wrap_gmk,
+    };
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    assert_eq!(MAX_TOTAL_SYNC_BYTES, 32 * 1024 * 1024);
+    assert_eq!(MAX_TOTAL_SYNC_ENTRIES, 100_000);
+
+    // Build 6 valid signed entries (Genesis + 5 GrantSubPenAdmin) for paginated mock serving.
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let dev_sk = Ed25519SecretKey::generate().unwrap();
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_ek = dev_kem.public_key().unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery.clone(),
+            enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+            initial_device_pubkey: dev_sk.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: dev_ek.clone(),
+            initial_device_pop: sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap(),
+            initial_device_is_host: false,
+            initial_device_wrap: wrap_gmk(
+                &gmk,
+                &dev_ek,
+                &group_id,
+                1,
+                1,
+                &dev_sk.public_key(),
+            )
+            .unwrap(),
+            recovery_wrap: wrap_gmk(
+                &gmk,
+                &rec_bundle.ek_recovery,
+                &group_id,
+                1,
+                1,
+                &rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+            directory: encrypt_directory(
+                &gmk,
+                &group_id,
+                1,
+                1,
+                1,
+                &sk_owner.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+
+    let mut state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    let mut wire_entries = vec![serde_json::json!({
+        "seq": 1,
+        "owner_epoch": 1,
+        "entry_hash": genesis.entry_hash().unwrap().to_hex(),
+        "is_spine": true,
+        "entry_cbor_hex": hex::encode(genesis.to_canonical_cbor().unwrap()),
+    })];
+    for idx in 2..=6u64 {
+        let sp_id = SubPenId::generate().unwrap();
+        let salt = ScopeSalt::generate().unwrap();
+        let commit = compute_dns_scope_commit(&group_id, &format!("sp{idx}"), &salt).unwrap();
+        let sig = sign_acme_subpen_delegation(
+            &sk_owner,
+            &group_id,
+            1,
+            &sp_id,
+            &dev_sk.public_key(),
+            &commit,
+        );
+        let entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: idx,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
+                subpen_id: sp_id,
+                device_pubkey: dev_sk.public_key(),
+                dns_scope_commit: commit,
+                ns1_delegation_sig: sig,
+            }),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let hash = state.apply_entry(entry.clone(), None).unwrap();
+        wire_entries.push(serde_json::json!({
+            "seq": idx,
+            "owner_epoch": 1,
+            "entry_hash": hash.to_hex(),
+            "is_spine": false,
+            "entry_cbor_hex": hex::encode(entry.to_canonical_cbor().unwrap()),
+        }));
+    }
+
+    #[derive(Clone)]
+    struct MockState {
+        group_id_hex: String,
+        head_seq: u64,
+        head_hash_hex: String,
+        entries: Arc<Vec<serde_json::Value>>,
+        pad_page_bytes: usize,
+    }
+
+    let serve_pages = |State(st): State<MockState>,
+                       Query(params): Query<HashMap<String, String>>| async move {
+        let since_seq: u64 = params
+            .get("since_seq")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let limit: usize = params
+            .get("limit")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        let start = since_seq as usize;
+        let end = (start + limit).min(st.entries.len());
+        let slice = if start < st.entries.len() {
+            st.entries[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        let has_more = end < st.entries.len();
+        let next_since_seq = end as u64;
+        let body_val = serde_json::json!({
+            "group_id": st.group_id_hex,
+            "head_seq": st.head_seq,
+            "head_hash": st.head_hash_hex,
+            "owner_epoch": 1,
+            "recovery_epoch": 1,
+            "gmk_epoch": 1,
+            "frozen": false,
+            "plan_tier": "free",
+            "pinned_relay_url": "https://relay.example.net",
+            "allowed_relay_urls": ["https://relay.example.net"],
+            "entries": slice,
+            "has_more": has_more,
+            "next_since_seq": next_since_seq,
+        });
+        let mut body = serde_json::to_vec(&body_val).unwrap();
+        if st.pad_page_bytes > body.len() {
+            body.resize(st.pad_page_bytes, b' ');
+        }
+        (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+    };
+
+    // 1. Entry count cap: 6 entries across pages of 2 -> cap 3 MUST fail closed; cap 6 succeeds.
+    let entry_cap_state = MockState {
+        group_id_hex: group_id.to_hex(),
+        head_seq: state.head_seq(),
+        head_hash_hex: state.head_hash().to_hex(),
+        entries: Arc::new(wire_entries.clone()),
+        pad_page_bytes: 0,
+    };
+    let app1 = Router::new()
+        .route("/v2/pens/{group_id}/entries", get(serve_pages))
+        .with_state(entry_cap_state);
+    let l1 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr1 = l1.local_addr().unwrap();
+    let cancel1 = CancellationToken::new();
+    let c1 = cancel1.clone();
+    let t1 = tokio::spawn(async move {
+        let _ = axum::serve(l1, app1)
+            .with_graceful_shutdown(async move { c1.cancelled().await })
+            .await;
+    });
+
+    let client1 =
+        RegistryClient::new(Url::parse(&format!("http://{addr1}")).unwrap(), true).unwrap();
+    let entry_err = client1
+        .fetch_entries_paginated_with_bounds(&sk_owner, &group_id, 0, 2, MAX_TOTAL_SYNC_BYTES, 3)
+        .await
+        .expect_err("exceeding cumulative entry limit across pages MUST fail closed");
+    assert!(
+        entry_err.to_string().contains("cumulative entry limit"),
+        "expected cumulative entry limit error, got: {entry_err}"
+    );
+    let (ok_entries, _) = client1
+        .fetch_entries_paginated_with_bounds(&sk_owner, &group_id, 0, 2, MAX_TOTAL_SYNC_BYTES, 6)
+        .await
+        .expect("sync within cumulative entry limit must succeed");
+    assert_eq!(ok_entries.len(), 6);
+    cancel1.cancel();
+    let _ = t1.await;
+
+    // 2. Real 32 MiB MAX_TOTAL_SYNC_BYTES cap: 6 pages x 7 MiB = 42 MiB (> 32 MiB),
+    //    each page individually < 8 MiB MAX_RESPONSE_BYTES -> MUST fail closed on page 5!
+    let byte_cap_state = MockState {
+        group_id_hex: group_id.to_hex(),
+        head_seq: state.head_seq(),
+        head_hash_hex: state.head_hash().to_hex(),
+        entries: Arc::new(wire_entries),
+        pad_page_bytes: 7 * 1024 * 1024,
+    };
+    let app2 = Router::new()
+        .route("/v2/pens/{group_id}/entries", get(serve_pages))
+        .with_state(byte_cap_state);
+    let l2 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let cancel2 = CancellationToken::new();
+    let c2 = cancel2.clone();
+    let t2 = tokio::spawn(async move {
+        let _ = axum::serve(l2, app2)
+            .with_graceful_shutdown(async move { c2.cancelled().await })
+            .await;
+    });
+
+    let client2 =
+        RegistryClient::new(Url::parse(&format!("http://{addr2}")).unwrap(), true).unwrap();
+    let byte_err = client2
+        .fetch_entries_paginated_with_limit(&sk_owner, &group_id, 0, 1)
+        .await
+        .expect_err("exceeding 32 MiB MAX_TOTAL_SYNC_BYTES across pages MUST fail closed");
+    assert!(
+        byte_err.to_string().contains("cumulative byte limit"),
+        "expected cumulative byte limit error, got: {byte_err}"
+    );
+    cancel2.cancel();
+    let _ = t2.await;
+}

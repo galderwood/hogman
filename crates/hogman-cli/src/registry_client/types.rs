@@ -1,0 +1,184 @@
+//! Request, response, verified entry, and error types for `hogman-registry`.
+
+use hogman_dag::{CanonicalCbor, Ed25519PublicKey, EntryHash, GroupId, SignedLogEntry, WrappedGmk};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Errors returned by [`super::RegistryClient`].
+#[derive(Debug, Error)]
+pub enum RegistryClientError {
+    #[error("invalid registry URL or configuration: {0}")]
+    Config(String),
+
+    #[error("registry HTTP transport error: {0}")]
+    Transport(String),
+
+    #[error("registry returned HTTP {status}: {message}")]
+    HttpStatus { status: u16, message: String },
+
+    #[error("registry protocol error: {0}")]
+    Protocol(String),
+
+    #[error("authority verification error: {0}")]
+    Dag(#[from] hogman_dag::DagError),
+}
+
+impl RegistryClientError {
+    /// Returns the HTTP status code if this error originated from a non-2xx registry response.
+    #[inline]
+    pub const fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::HttpStatus { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, RegistryClientError>;
+
+/// Out-of-line `WrappedGmk` upload attached to `POST /v2/pens` or `POST /v2/pens/{group_id}/entries`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrapUpload {
+    pub owner_epoch: u64,
+    pub gmk_epoch: u64,
+    pub device_pubkey_hex: String,
+    pub wrapped_gmk_cbor_hex: String,
+}
+
+impl WrapUpload {
+    /// Constructs a [`WrapUpload`] from a [`WrappedGmk`] and its target coordinates.
+    pub fn from_wrapped_gmk(
+        owner_epoch: u64,
+        gmk_epoch: u64,
+        device_pubkey: &Ed25519PublicKey,
+        wrapped: &WrappedGmk,
+    ) -> Result<Self> {
+        Ok(Self {
+            owner_epoch,
+            gmk_epoch,
+            device_pubkey_hex: device_pubkey.to_hex(),
+            wrapped_gmk_cbor_hex: hex::encode(wrapped.to_canonical_cbor()?),
+        })
+    }
+}
+
+/// Wire request body for `POST /v2/pens`.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct CreatePenRequest<'a> {
+    pub(super) entry_cbor_hex: String,
+    pub(super) wraps: &'a [WrapUpload],
+}
+
+/// Wire request body for `POST /v2/pens/{group_id}/entries`.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct AppendEntryRequest<'a> {
+    pub(super) entry_cbor_hex: String,
+    pub(super) checkpoint_blob_cbor_hex: Option<String>,
+    pub(super) wraps: &'a [WrapUpload],
+}
+
+/// Wire request body for `POST /v2/pens/{group_id}/invites`.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct RegisterInviteRequest {
+    pub(super) invite_id: String,
+    pub(super) submit_token_hash: String,
+    pub(super) ttl_secs: u64,
+}
+
+/// Success response returned by `POST /v2/pens` and `POST /v2/pens/{group_id}/entries`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitResponse {
+    pub group_id: String,
+    pub seq: u64,
+    pub owner_epoch: u64,
+    pub recovery_epoch: u64,
+    pub gmk_epoch: u64,
+    pub entry_hash: String,
+    pub plan_tier: String,
+    pub pinned_relay_url: String,
+    pub allowed_relay_urls: Vec<String>,
+}
+
+/// Success response returned by `POST /v2/pens`.
+pub type CreatePenResponse = CommitResponse;
+
+/// Success response returned by `POST /v2/pens/{group_id}/entries`.
+pub type AppendEntryResponse = CommitResponse;
+
+/// Success response returned by `POST /v2/pens/{group_id}/invites`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterInviteResponse {
+    pub ok: bool,
+    pub invite_id: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct PendingInviteView {
+    #[allow(dead_code)]
+    pub(super) invite_id: String,
+    #[allow(dead_code)]
+    pub(super) expires_at: i64,
+    pub(super) submitted: bool,
+    #[serde(default)]
+    pub(super) submission_cbor_hex: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct WireStoredEntry {
+    pub(super) seq: u64,
+    pub(super) owner_epoch: u64,
+    pub(super) entry_hash: String,
+    pub(super) is_spine: bool,
+    pub(super) entry_cbor_hex: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct WireEntriesPage {
+    pub(super) group_id: String,
+    pub(super) head_seq: u64,
+    pub(super) head_hash: String,
+    pub(super) owner_epoch: u64,
+    pub(super) recovery_epoch: u64,
+    pub(super) gmk_epoch: u64,
+    pub(super) frozen: bool,
+    pub(super) plan_tier: String,
+    pub(super) pinned_relay_url: String,
+    pub(super) allowed_relay_urls: Vec<String>,
+    pub(super) entries: Vec<WireStoredEntry>,
+    #[serde(default)]
+    pub(super) has_more: bool,
+    #[serde(default)]
+    pub(super) next_since_seq: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct WireErrorBody {
+    pub(super) error: String,
+}
+
+/// Cryptographically verified active Layer-0 entry fetched from `GET /v2/pens/{group_id}/entries`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredEntry {
+    pub seq: u64,
+    pub owner_epoch: u64,
+    pub entry_hash: EntryHash,
+    pub is_spine: bool,
+    pub entry_cbor_hex: String,
+    pub entry: SignedLogEntry,
+}
+
+/// Pen-level metadata returned alongside paginated Layer-0 entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntriesMeta {
+    pub group_id: GroupId,
+    pub head_seq: u64,
+    pub head_hash: EntryHash,
+    pub owner_epoch: u64,
+    pub recovery_epoch: u64,
+    pub gmk_epoch: u64,
+    pub frozen: bool,
+    pub plan_tier: String,
+    pub pinned_relay_url: String,
+    pub allowed_relay_urls: Vec<String>,
+}

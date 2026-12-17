@@ -1,0 +1,33 @@
+//! Local client state store, Quarantined revocation handling, exact-byte pending
+//! signed-op retry persistence, and non-syncable OS Keychain abstraction.
+//!
+//! Contracts implemented (V2 Blueprint Section 4.1.3):
+//! - `sk_owner` is strictly device-local, non-syncable OS Keychain material
+//!   (`kSecAttrSynchronizable = false` / `ThisDeviceOnly` on Apple; non-roaming local
+//!   DPAPI on Windows), strictly separate from hot per-pen HKDF `sk_transport`.
+//! - Before POSTing any signed Layer-0 op to `hogman-registry`, the client persists the
+//!   exact canonical CBOR bytes locally so retries are byte-identical.
+//! - On `RevokeDevice(self)`, the client immediately disconnects, zeroes `GMK`, purges
+//!   cached directory/WebView state, and enters [`PenLifecycleStatus::Quarantined`]
+//!   *without* deleting its pen identity keypair or `pk_recovery` pin until explicit user
+//!   removal — allowing seamless recovery after `RotateOwner`.
+
+mod authority;
+mod fs_security;
+mod storage;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use authority::{
+    find_reactivated_devices_on_rollback, format_reactivated_devices_warning,
+    load_authority_state_from_file_with_pin,
+};
+pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
+pub use types::{
+    ENCODED_HYBRID_KEM_KEYPAIR_LEN, KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore,
+    PenClientRecord, PenLifecycleStatus, PendingSignedOp, ReactivatedDevice,
+    assert_owner_transport_key_separation, decode_hybrid_kem_keypair, encode_hybrid_kem_keypair,
+    is_loopback_control_plane_host, validate_control_plane_url,
+};

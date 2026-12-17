@@ -1,0 +1,318 @@
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use hogman_dag::{
+    AuthorityState, CanonicalCbor, CheckpointBlob, Ed25519PublicKey, EntryHash, LogOp,
+    SignedLogEntry,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{HostdError, Result};
+
+/// Monotonic nonce for atomic temporary persistence files.
+pub(super) static PERSIST_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+const fn default_persisted_min_owner_epoch() -> u64 {
+    1
+}
+
+/// Persisted Layer-0 authority log snapshot stored at `config.authority_log_path`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedAuthorityLog {
+    pub entries_cbor_hex: Vec<String>,
+    #[serde(default)]
+    pub checkpoints_cbor_hex: BTreeMap<u64, String>,
+    /// Pinned Genesis entry hash (`#4322 #1`, `#4324 #2b`) verified fail-closed on reload.
+    #[serde(default)]
+    pub pinned_genesis_hash: Option<EntryHash>,
+    /// Pinned Genesis `pk_owner` (`#4322 #1`, `#4324 #2b`) verified fail-closed on reload.
+    #[serde(default)]
+    pub pinned_pk_owner: Option<Ed25519PublicKey>,
+    /// Monotonic high-water `owner_epoch` floor (`>= 1`, never lowered, `#4324 #3`).
+    #[serde(default = "default_persisted_min_owner_epoch")]
+    pub min_owner_epoch: u64,
+}
+
+/// Loads a verified [`AuthorityState`], retained checkpoint blobs, and the effective
+/// monotonic `min_owner_epoch` floor from disk, ALWAYS enforcing
+/// `verify_genesis_and_epoch_pin(expected_genesis_hash, expected_genesis_pk_owner, effective_min_owner_epoch)`
+/// and `from_spine_and_checkpoint_with_pin` fail-closed against fake-pen Genesis swaps
+/// and retired-owner epoch downgrades (`#4324 #2b, #3`).
+pub fn load_authority_log_from_file_with_pin(
+    path: &Path,
+    expected_genesis_hash: &EntryHash,
+    expected_genesis_pk_owner: &Ed25519PublicKey,
+    min_owner_epoch: u64,
+) -> Result<(AuthorityState, BTreeMap<u64, CheckpointBlob>, u64)> {
+    if min_owner_epoch < 1 {
+        return Err(HostdError::Config(
+            "min_owner_epoch must be >= 1".to_owned(),
+        ));
+    }
+    if *expected_genesis_hash == EntryHash::ZERO {
+        return Err(HostdError::Config(
+            "expected_genesis_hash pin must be non-zero".to_owned(),
+        ));
+    }
+    expected_genesis_pk_owner
+        .validate()
+        .map_err(|err| HostdError::Config(format!("invalid expected_genesis_pk_owner: {err}")))?;
+
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        HostdError::Config(format!(
+            "failed to read authority log {}: {err}",
+            path.display()
+        ))
+    })?;
+    let persisted: PersistedAuthorityLog = serde_json::from_str(&raw).map_err(|err| {
+        HostdError::Config(format!(
+            "failed to parse authority log {}: {err}",
+            path.display()
+        ))
+    })?;
+
+    if persisted.entries_cbor_hex.is_empty() {
+        return Err(HostdError::Config(format!(
+            "authority log {} is empty (missing Genesis entry)",
+            path.display()
+        )));
+    }
+    if persisted.min_owner_epoch < 1 {
+        return Err(HostdError::Config(format!(
+            "authority log {} has invalid min_owner_epoch 0",
+            path.display()
+        )));
+    }
+    match (persisted.pinned_genesis_hash, persisted.pinned_pk_owner) {
+        (Some(hash), Some(pk)) => {
+            if hash != *expected_genesis_hash || pk != *expected_genesis_pk_owner {
+                return Err(HostdError::Forbidden(format!(
+                    "authority log {} persisted Genesis pin does not match configured pin",
+                    path.display()
+                )));
+            }
+        }
+        _ => {
+            return Err(HostdError::Config(format!(
+                "authority log {} is missing mandatory Genesis pin metadata",
+                path.display()
+            )));
+        }
+    }
+
+    let effective_min_owner_epoch = min_owner_epoch.max(persisted.min_owner_epoch);
+
+    let mut decoded_entries = Vec::with_capacity(persisted.entries_cbor_hex.len());
+    for entry_hex in &persisted.entries_cbor_hex {
+        let entry_bytes = hex::decode(entry_hex).map_err(|err| {
+            HostdError::Config(format!("invalid authority log entry hex: {err}"))
+        })?;
+        decoded_entries.push(SignedLogEntry::from_canonical_cbor(&entry_bytes)?);
+    }
+
+    let mut checkpoints = BTreeMap::new();
+    for (&seq, bhex) in &persisted.checkpoints_cbor_hex {
+        let bbytes = hex::decode(bhex).map_err(|err| {
+            HostdError::Config(format!("invalid checkpoint blob hex at seq {seq}: {err}"))
+        })?;
+        checkpoints.insert(seq, CheckpointBlob::from_canonical_cbor(&bbytes)?);
+    }
+
+    let is_contiguous = decoded_entries
+        .iter()
+        .enumerate()
+        .all(|(idx, e)| e.body.seq == (idx as u64) + 1);
+
+    let state = if is_contiguous {
+        let mut iter = decoded_entries.into_iter();
+        let genesis = iter.next().expect("checked non-empty");
+        let mut state = AuthorityState::from_genesis(genesis)?;
+        state.verify_genesis_and_epoch_pin(
+            expected_genesis_hash,
+            expected_genesis_pk_owner,
+            1,
+        )?;
+        for entry in iter {
+            let blob = checkpoints.get(&entry.body.seq).cloned();
+            state.apply_entry(entry, blob)?;
+        }
+        state.verify_genesis_and_epoch_pin(
+            expected_genesis_hash,
+            expected_genesis_pk_owner,
+            effective_min_owner_epoch,
+        )?;
+        state
+    } else {
+        // Compacted spine + checkpoint + tail layout: enforce Genesis pin and min_owner_epoch
+        // directly inside `AuthorityState::from_spine_and_checkpoint_with_pin` (#4324 #3).
+        let cp_idx = decoded_entries
+            .iter()
+            .enumerate()
+            .skip(1)
+            .rfind(|(_, e)| {
+                matches!(e.body.op, LogOp::EmitCheckpoint(_))
+                    && checkpoints.contains_key(&e.body.seq)
+            })
+            .map(|(idx, _)| idx)
+            .ok_or_else(|| {
+                HostdError::Config(format!(
+                    "compacted authority log {} missing checkpoint entry/blob",
+                    path.display()
+                ))
+            })?;
+        let spine_entries = &decoded_entries[..cp_idx];
+        let cp_entry = &decoded_entries[cp_idx];
+        let cp_blob = checkpoints.get(&cp_entry.body.seq).ok_or_else(|| {
+            HostdError::Config(format!(
+                "missing checkpoint blob for seq {}",
+                cp_entry.body.seq
+            ))
+        })?;
+        let tail_entries: Vec<(SignedLogEntry, Option<CheckpointBlob>)> = decoded_entries
+            [cp_idx + 1..]
+            .iter()
+            .cloned()
+            .map(|e| {
+                let b = checkpoints.get(&e.body.seq).cloned();
+                (e, b)
+            })
+            .collect();
+        AuthorityState::from_spine_and_checkpoint_with_pin(
+            spine_entries,
+            Some(cp_entry),
+            Some(cp_blob),
+            expected_genesis_hash,
+            expected_genesis_pk_owner,
+            effective_min_owner_epoch,
+            &tail_entries,
+        )?
+    };
+
+    let observed_min_owner_epoch = effective_min_owner_epoch.max(state.owner_epoch());
+    Ok((state, checkpoints, observed_min_owner_epoch))
+}
+
+/// Loads a verified [`AuthorityState`] and effective monotonic `min_owner_epoch` from `path`
+/// under a mandatory `(expected_genesis_hash, expected_genesis_pk_owner, min_owner_epoch)` pin.
+pub fn load_authority_state_from_file_with_pin(
+    path: &Path,
+    expected_genesis_hash: &EntryHash,
+    expected_genesis_pk_owner: &Ed25519PublicKey,
+    min_owner_epoch: u64,
+) -> Result<(AuthorityState, u64)> {
+    load_authority_log_from_file_with_pin(
+        path,
+        expected_genesis_hash,
+        expected_genesis_pk_owner,
+        min_owner_epoch,
+    )
+    .map(|(state, _, observed_min_owner_epoch)| (state, observed_min_owner_epoch))
+}
+
+/// Builds a serializable [`PersistedAuthorityLog`] snapshot from `state`, any retained
+/// checkpoint blobs, and the monotonic `min_owner_epoch` high-water floor.
+pub(super) fn build_persisted_authority_log(
+    state: &AuthorityState,
+    extra_checkpoints: &BTreeMap<u64, CheckpointBlob>,
+    min_owner_epoch: u64,
+) -> Result<PersistedAuthorityLog> {
+    let mut entries_cbor_hex = Vec::new();
+    let mut checkpoints_cbor_hex = BTreeMap::new();
+    let latest_cp = state.checkpoint();
+
+    for seq in 1..=state.head_seq() {
+        let Some(entry) = state.entry(seq) else {
+            continue;
+        };
+        entries_cbor_hex.push(hex::encode(entry.to_canonical_cbor()?));
+        if matches!(entry.body.op, LogOp::EmitCheckpoint(_)) {
+            let blob_opt = latest_cp
+                .filter(|cp| cp.blob.seq == seq)
+                .map(|cp| &cp.blob)
+                .or_else(|| extra_checkpoints.get(&seq));
+            if let Some(blob) = blob_opt {
+                checkpoints_cbor_hex.insert(seq, hex::encode(blob.to_canonical_cbor()?));
+            }
+        }
+    }
+
+    Ok(PersistedAuthorityLog {
+        entries_cbor_hex,
+        checkpoints_cbor_hex,
+        pinned_genesis_hash: Some(state.genesis_hash()),
+        pinned_pk_owner: Some(state.genesis_pk_owner()),
+        min_owner_epoch: min_owner_epoch.max(state.owner_epoch()).max(1),
+    })
+}
+
+/// Atomically persists a [`PersistedAuthorityLog`] via `write-temp + fsync + rename`
+/// with strict `0600` file permissions on Unix.
+pub fn save_authority_log_atomic(path: &Path, persisted: &PersistedAuthorityLog) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(persisted).map_err(|err| {
+        HostdError::Protocol(format!("failed to serialize persisted authority log: {err}"))
+    })?;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("authority.log");
+    let nonce = PERSIST_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{base_name}.tmp.{}.{nonce}", std::process::id()));
+
+    let write_res: std::io::Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        #[cfg(unix)]
+        {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(HostdError::Io(err));
+    }
+    Ok(())
+}
+
+/// Atomically writes `state` to `path` (`write-temp + fsync + rename`, `0600` on Unix).
+pub fn save_authority_state_to_file(path: &Path, state: &AuthorityState) -> Result<()> {
+    save_authority_state_with_min_epoch(path, state, state.owner_epoch().max(1))
+}
+
+/// Atomically writes `state` to `path` preserving an explicit monotonic `min_owner_epoch`
+/// floor (`>= state.owner_epoch()`, `>= 1`).
+pub fn save_authority_state_with_min_epoch(
+    path: &Path,
+    state: &AuthorityState,
+    min_owner_epoch: u64,
+) -> Result<()> {
+    let persisted = build_persisted_authority_log(state, &BTreeMap::new(), min_owner_epoch)?;
+    save_authority_log_atomic(path, &persisted)
+}

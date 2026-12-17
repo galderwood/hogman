@@ -1,0 +1,22 @@
+//! Layer-0 linear hash-chained authority log wire types, canonical CBOR codecs,
+//! `CheckpointBlob`, `WrapBlobKey`, `CertGrant`, and out-of-log `RevocationAck`.
+//!
+//! Layer-0 cleartext spine contains ZERO human names (no member handles, pen names,
+//! Sub-Pen names, or share names). All human-readable metadata lives in the `GMK`-encrypted
+//! Layer-1 `EncryptedDirectory`.
+
+mod checkpoint;
+mod entry;
+mod ops;
+mod records;
+mod revocation_ack;
+
+pub use checkpoint::CheckpointBlob;
+pub use entry::{SignedLogEntry, UnsignedLogEntry};
+pub use ops::{
+    AddDeviceOp, EmitCheckpointOp, GenesisOp, GrantSubPenAdminOp, IssueCertGrantOp, LogOp,
+    RaiseAlgFloorOp, RelinkOp, RevokeDeviceOp, RevokeGrantOp, RevokeSubPenAdminOp, RotateOwnerOp,
+    RotateRecoveryKeyOp, SubPenAddMemberOp, SubPenRemoveMemberOp,
+};
+pub use records::{CertGrant, CertGrantScope, DeviceRecord, SubPenAdminDelegation, WrapBlobKey};
+pub use revocation_ack::{RevocationAck, RevocationAckBody};

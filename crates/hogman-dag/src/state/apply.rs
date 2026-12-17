@@ -1,0 +1,602 @@
+use std::sync::Arc;
+
+use super::{
+    ActiveCheckpoint, AuthorityState, EntryVerifier, EquivocationOutcome, StrictV2Verifier,
+    checked_next, remove_from_all_subpens,
+};
+use crate::acme_proof::{KeyRotationProof, verify_acme_recovery_rotate};
+use crate::crypto::{EntryHash, SigAlg, WrapAlg, verify_device_pop};
+use crate::log::{CheckpointBlob, DeviceRecord, LogOp, SignedLogEntry};
+use crate::recovery::RECOVERY_DK_CIPHERTEXT_LEN;
+use crate::{DagError, Result};
+
+impl AuthorityState {
+    /// Applies the next signed Layer-0 entry (or a `RotateOwner` rollback entry)
+    /// using [`StrictV2Verifier`].
+    ///
+    /// Pass `checkpoint_blob = Some(blob)` when applying `EmitCheckpoint`.
+    pub fn apply_entry(
+        &mut self,
+        entry: SignedLogEntry,
+        checkpoint_blob: Option<CheckpointBlob>,
+    ) -> Result<EntryHash> {
+        self.apply_entry_with_verifier(entry, checkpoint_blob, &StrictV2Verifier)
+    }
+
+    /// Applies a signed Layer-0 entry using a custom [`EntryVerifier`].
+    pub fn apply_entry_with_verifier<V: EntryVerifier + ?Sized>(
+        &mut self,
+        entry: SignedLogEntry,
+        checkpoint_blob: Option<CheckpointBlob>,
+        verifier: &V,
+    ) -> Result<EntryHash> {
+        if entry.body.group_id != self.group_id {
+            return Err(DagError::InvalidLog(
+                "entry group_id does not match pen state".to_owned(),
+            ));
+        }
+
+        let hash = verifier.verify_entry_signatures(&entry)?;
+        verifier.check_sig_alg_supported(entry.body.sig_alg)?;
+        if let Some(wa) = entry.body.wrap_alg {
+            verifier.check_wrap_alg_supported(wa)?;
+        }
+
+        // RotateOwner is handled on its own rollback path (allowed while frozen,
+        // and sets seq = rollback_to_seq + 1 <= head_seq + 1).
+        if matches!(entry.body.op, LogOp::RotateOwner(_)) {
+            return self.apply_rotate_owner(entry, hash, verifier);
+        }
+
+        // If a conflicting entry arrives for an already-committed seq, run scoped
+        // equivocation detection.
+        if entry.body.seq <= self.head_seq {
+            match self.classify_conflicting_entry(&entry, hash)? {
+                EquivocationOutcome::Frozen { owner_epoch, seq } => {
+                    return Err(DagError::Equivocation { owner_epoch, seq });
+                }
+                EquivocationOutcome::IgnoredRetiredEpoch {
+                    retired_owner_epoch,
+                    seq,
+                } => {
+                    return Err(DagError::InvalidLog(format!(
+                        "ignored retired-epoch fork at seq {seq} from epoch {retired_owner_epoch}"
+                    )));
+                }
+                EquivocationOutcome::Identical => {
+                    return Err(DagError::InvalidLog(format!(
+                        "entry at seq {} already applied",
+                        entry.body.seq
+                    )));
+                }
+            }
+        }
+
+        // All non-RotateOwner entries are blocked while the pen is frozen.
+        if self.frozen {
+            return Err(DagError::Equivocation {
+                owner_epoch: self.owner_epoch,
+                seq: self.equiv_seq.unwrap_or(self.head_seq),
+            });
+        }
+
+        // Strict linear chain seq == head_seq + 1 and prev_hash == head_hash.
+        let expected_seq = checked_next(self.head_seq, "head_seq")?;
+        if entry.body.seq != expected_seq {
+            return Err(DagError::InvalidLog(format!(
+                "linear chain violation: expected seq {expected_seq}, got {}",
+                entry.body.seq
+            )));
+        }
+        let expected_prev = self.head_hash();
+        if entry.body.prev_hash != expected_prev {
+            return Err(DagError::InvalidLog(
+                "linear chain violation: prev_hash mismatch".to_owned(),
+            ));
+        }
+        if self.entry_hash_set.contains(&hash) {
+            return Err(DagError::InvalidLog(
+                "duplicate entry_hash in chain".to_owned(),
+            ));
+        }
+
+        // Algorithm floor check for writer signature.
+        if entry.body.sig_alg < self.min_sig_alg {
+            return Err(DagError::AlgFloorViolation(format!(
+                "entry sig_alg {:?} below floor {:?}",
+                entry.body.sig_alg, self.min_sig_alg
+            )));
+        }
+
+        let floor_at_write = (self.min_sig_alg, self.min_wrap_alg);
+
+        match &entry.body.op {
+            LogOp::Genesis(_) => {
+                return Err(DagError::InvalidLog(
+                    "Genesis is only valid at seq = 1".to_owned(),
+                ));
+            }
+            LogOp::AddDevice(_) => self.apply_add_device(entry, hash, floor_at_write, verifier)?,
+            LogOp::RevokeDevice(_) => {
+                self.apply_revoke_device(entry, hash, floor_at_write, verifier)?
+            }
+            LogOp::Relink(_) => self.apply_relink(entry, hash, floor_at_write, verifier)?,
+            LogOp::GrantSubPenAdmin(_) => {
+                self.apply_grant_subpen_admin(entry, hash, floor_at_write)?
+            }
+            LogOp::RevokeSubPenAdmin(_) => {
+                self.apply_revoke_subpen_admin(entry, hash, floor_at_write)?
+            }
+            LogOp::SubPenAddMember(_) => {
+                self.apply_subpen_add_member(entry, hash, floor_at_write)?
+            }
+            LogOp::SubPenRemoveMember(_) => {
+                self.apply_subpen_remove_member(entry, hash, floor_at_write)?
+            }
+            LogOp::IssueCertGrant(_) => {
+                self.apply_issue_cert_grant(entry, hash, floor_at_write)?
+            }
+            LogOp::RevokeGrant(_) => self.apply_revoke_grant(entry, hash, floor_at_write)?,
+            LogOp::EmitCheckpoint(_) => {
+                self.apply_emit_checkpoint(entry, hash, floor_at_write, checkpoint_blob)?
+            }
+            LogOp::RaiseAlgFloor(_) => {
+                self.apply_raise_alg_floor(entry, hash, floor_at_write, verifier)?
+            }
+            LogOp::RotateRecoveryKey(_) => {
+                self.apply_rotate_recovery_key(entry, hash, floor_at_write, verifier)?
+            }
+            LogOp::RotateOwner(_) => unreachable!("handled above"),
+        }
+
+        Ok(hash)
+    }
+
+    fn apply_add_device<V: EntryVerifier + ?Sized>(
+        &mut self,
+        entry: SignedLogEntry,
+        hash: EntryHash,
+        floor_at_write: (SigAlg, WrapAlg),
+        verifier: &V,
+    ) -> Result<()> {
+        let LogOp::AddDevice(ref op) = entry.body.op else {
+            unreachable!();
+        };
+        self.require_same_epochs(&entry)?;
+        self.require_owner(&entry)?;
+        let wa = self.require_wrap_alg(&entry)?;
+        verifier.check_sig_alg_supported(op.device_key_alg)?;
+        verifier.check_wrap_alg_supported(op.device_ek.wrap_alg)?;
+        verifier.check_wrap_alg_supported(op.device_wrap.wrap_alg)?;
+        if op.device_key_alg < self.min_sig_alg
+            || op.device_ek.wrap_alg < self.min_wrap_alg
+            || op.device_wrap.wrap_alg != op.device_ek.wrap_alg
+            || wa != op.device_wrap.wrap_alg
+        {
+            return Err(DagError::AlgFloorViolation(
+                "AddDevice key/wrap algorithm violates pen floor".to_owned(),
+            ));
+        }
+        if self.active_devices.contains_key(&op.device_pubkey)
+            || self.revoked_pubkeys.contains(&op.device_pubkey)
+        {
+            return Err(DagError::InvalidLog(
+                "device already active or previously revoked (never resurrect without rollback)"
+                    .to_owned(),
+            ));
+        }
+        op.device_pubkey.validate()?;
+        op.device_ek.validate()?;
+        op.device_wrap.eph_x25519_pk.validate()?;
+        self.ensure_unique_device_ek(&op.device_ek, None)?;
+        verify_device_pop(
+            &op.device_pubkey,
+            &self.group_id,
+            &op.device_ek,
+            &op.device_pop,
+        )?;
+
+        self.active_devices.insert(
+            op.device_pubkey,
+            DeviceRecord {
+                device_pubkey: op.device_pubkey,
+                key_alg: op.device_key_alg,
+                ek: op.device_ek.clone(),
+                is_host: op.is_host,
+            },
+        );
+        self.commit_append(entry, hash, floor_at_write);
+        Ok(())
+    }
+
+    fn apply_revoke_device<V: EntryVerifier + ?Sized>(
+        &mut self,
+        entry: SignedLogEntry,
+        hash: EntryHash,
+        floor_at_write: (SigAlg, WrapAlg),
+        verifier: &V,
+    ) -> Result<()> {
+        let LogOp::RevokeDevice(ref op) = entry.body.op else {
+            unreachable!();
+        };
+        self.require_same_epochs(&entry)?;
+        self.require_owner(&entry)?;
+        let wa = self.require_wrap_alg(&entry)?;
+        verifier.check_wrap_alg_supported(op.recovery_wrap.wrap_alg)?;
+        if op.recovery_wrap.wrap_alg != self.ek_recovery.wrap_alg
+            || wa != op.recovery_wrap.wrap_alg
+        {
+            return Err(DagError::AlgFloorViolation(
+                "RevokeDevice recovery_wrap alg mismatch".to_owned(),
+            ));
+        }
+        if !self.active_devices.contains_key(&op.device_pubkey) {
+            return Err(DagError::InvalidLog(
+                "cannot revoke device that is not active".to_owned(),
+            ));
+        }
+        if op.directory.ciphertext.len() < 16 {
+            return Err(DagError::Crypto(
+                "RevokeDevice EncryptedDirectory ciphertext shorter than Poly1305 tag".to_owned(),
+            ));
+        }
+        op.recovery_wrap.eph_x25519_pk.validate()?;
+        let expected_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;
+        if op.gmk_epoch != expected_gmk_epoch {
+            return Err(DagError::InvalidLog(format!(
+                "RevokeDevice gmk_epoch must be {expected_gmk_epoch}, got {}",
+                op.gmk_epoch
+            )));
+        }
+
+        let dev = op.device_pubkey;
+        let gmk_epoch = op.gmk_epoch;
+        let key_commit = op.key_commit;
+
+        self.active_devices.remove(&dev);
+        self.revoked_pubkeys.insert(dev);
+        self.quarantined_pins.insert(dev, self.pk_recovery);
+        remove_from_all_subpens(&mut self.subpen_members, &dev);
+        remove_from_all_subpens(&mut self.subpen_admins, &dev);
+        self.subpen_admin_delegations
+            .retain(|&(_, pk), _| pk != dev);
+        self.gmk_epoch = gmk_epoch;
+        self.max_seen_gmk_epoch = gmk_epoch;
+        self.key_commit = key_commit;
+
+        self.commit_append(entry, hash, floor_at_write);
+        Ok(())
+    }
+
+    fn apply_relink<V: EntryVerifier + ?Sized>(
+        &mut self,
+        entry: SignedLogEntry,
+        hash: EntryHash,
+        floor_at_write: (SigAlg, WrapAlg),
+        verifier: &V,
+    ) -> Result<()> {
+        let LogOp::Relink(ref op) = entry.body.op else {
+            unreachable!();
+        };
+        self.require_same_epochs(&entry)?;
+        self.require_owner(&entry)?;
+        let wa = self.require_wrap_alg(&entry)?;
+        verifier.check_sig_alg_supported(op.new_device_key_alg)?;
+        verifier.check_wrap_alg_supported(op.new_device_ek.wrap_alg)?;
+        verifier.check_wrap_alg_supported(op.recovery_wrap.wrap_alg)?;
+        if op.recovery_wrap.wrap_alg != self.ek_recovery.wrap_alg
+            || wa != op.recovery_wrap.wrap_alg
+            || op.new_device_key_alg < self.min_sig_alg
+            || op.new_device_ek.wrap_alg < self.min_wrap_alg
+        {
+            return Err(DagError::AlgFloorViolation(
+                "Relink algorithm violates pen floor".to_owned(),
+            ));
+        }
+        if !self.active_devices.contains_key(&op.old_device_pubkey) {
+            return Err(DagError::InvalidLog(
+                "Relink old_device_pubkey is not active".to_owned(),
+            ));
+        }
+        if op.new_device_pubkey == op.old_device_pubkey
+            || self.active_devices.contains_key(&op.new_device_pubkey)
+            || self.revoked_pubkeys.contains(&op.new_device_pubkey)
+        {
+            return Err(DagError::InvalidLog(
+                "Relink new_device_pubkey must be fresh and unrevoked".to_owned(),
+            ));
+        }
+        op.new_device_pubkey.validate()?;
+        op.new_device_ek.validate()?;
+        op.recovery_wrap.eph_x25519_pk.validate()?;
+        if op.directory.ciphertext.len() < 16 {
+            return Err(DagError::Crypto(
+                "Relink EncryptedDirectory ciphertext shorter than Poly1305 tag".to_owned(),
+            ));
+        }
+        self.ensure_unique_device_ek(&op.new_device_ek, None)?;
+        verify_device_pop(
+            &op.new_device_pubkey,
+            &self.group_id,
+            &op.new_device_ek,
+            &op.new_device_pop,
+        )?;
+        let expected_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;
+        if op.gmk_epoch != expected_gmk_epoch {
+            return Err(DagError::InvalidLog(format!(
+                "Relink gmk_epoch must be {expected_gmk_epoch}, got {}",
+                op.gmk_epoch
+            )));
+        }
+
+        let old_dev = op.old_device_pubkey;
+        let new_rec = DeviceRecord {
+            device_pubkey: op.new_device_pubkey,
+            key_alg: op.new_device_key_alg,
+            ek: op.new_device_ek.clone(),
+            is_host: op.is_host,
+        };
+        let gmk_epoch = op.gmk_epoch;
+        let key_commit = op.key_commit;
+
+        self.active_devices.remove(&old_dev);
+        self.revoked_pubkeys.insert(old_dev);
+        self.quarantined_pins.insert(old_dev, self.pk_recovery);
+        remove_from_all_subpens(&mut self.subpen_members, &old_dev);
+        remove_from_all_subpens(&mut self.subpen_admins, &old_dev);
+        self.subpen_admin_delegations
+            .retain(|&(_, pk), _| pk != old_dev);
+        self.active_devices.insert(new_rec.device_pubkey, new_rec);
+        self.gmk_epoch = gmk_epoch;
+        self.max_seen_gmk_epoch = gmk_epoch;
+        self.key_commit = key_commit;
+
+        self.commit_append(entry, hash, floor_at_write);
+        Ok(())
+    }
+
+    fn apply_emit_checkpoint(
+        &mut self,
+        entry: SignedLogEntry,
+        hash: EntryHash,
+        floor_at_write: (SigAlg, WrapAlg),
+        checkpoint_blob: Option<CheckpointBlob>,
+    ) -> Result<()> {
+        let LogOp::EmitCheckpoint(ref op) = entry.body.op else {
+            unreachable!();
+        };
+        self.require_same_epochs(&entry)?;
+        self.require_owner(&entry)?;
+        let blob = checkpoint_blob.ok_or_else(|| {
+            DagError::InvalidLog(
+                "EmitCheckpoint requires matching out-of-line CheckpointBlob".to_owned(),
+            )
+        })?;
+        let computed_blob_hash = blob.blob_hash()?;
+        if computed_blob_hash != op.checkpoint_blob_hash {
+            return Err(DagError::InvalidLog(
+                "CheckpointBlob hash does not match EmitCheckpoint.checkpoint_blob_hash".to_owned(),
+            ));
+        }
+        let expected_blob = self.build_checkpoint_blob()?;
+        if blob != expected_blob {
+            return Err(DagError::InvalidLog(
+                "CheckpointBlob contents do not match live reduced Layer-0 state".to_owned(),
+            ));
+        }
+
+        // Compact all non-spine entries from active_seqs, NEVER pruning
+        // Genesis, RotateOwner, or RotateRecoveryKey.
+        let compacted: Vec<u64> = self
+            .active_seqs
+            .iter()
+            .copied()
+            .filter(|&k| {
+                self.entries
+                    .get(&k)
+                    .is_some_and(|e| !e.body.op.is_spine_op())
+            })
+            .collect();
+        for k in &compacted {
+            self.active_seqs.remove(k);
+            self.archived_at_day.insert(*k, self.clock_day);
+        }
+
+        let seq = entry.body.seq;
+        self.head_seq = seq;
+        self.entries.insert(seq, entry);
+        self.entry_hashes.insert(seq, hash);
+        self.entry_hash_set.insert(hash);
+        self.entry_gmk_epochs.insert(seq, self.gmk_epoch);
+        self.entry_floors.insert(seq, floor_at_write);
+        self.active_seqs.insert(seq);
+        self.checkpoint = Some(Arc::new(ActiveCheckpoint {
+            entry_hash: hash,
+            blob,
+        }));
+        let snap = self.take_snapshot();
+        self.snapshots.insert(seq, snap);
+        self.prune_excess_snapshots();
+        Ok(())
+    }
+
+    fn apply_raise_alg_floor<V: EntryVerifier + ?Sized>(
+        &mut self,
+        entry: SignedLogEntry,
+        hash: EntryHash,
+        floor_at_write: (SigAlg, WrapAlg),
+        verifier: &V,
+    ) -> Result<()> {
+        let LogOp::RaiseAlgFloor(ref op) = entry.body.op else {
+            unreachable!();
+        };
+        self.require_same_epochs(&entry)?;
+        self.require_owner(&entry)?;
+        if op.new_min_sig_alg < self.min_sig_alg
+            || op.new_min_wrap_alg < self.min_wrap_alg
+            || (op.new_min_sig_alg == self.min_sig_alg && op.new_min_wrap_alg == self.min_wrap_alg)
+        {
+            return Err(DagError::AlgFloorViolation(
+                "RaiseAlgFloor must strictly raise at least one floor without lowering either"
+                    .to_owned(),
+            ));
+        }
+        // Quint Edge Case #4: prevent owner or recovery key lockout!
+        if self.owner_key_alg < op.new_min_sig_alg {
+            return Err(DagError::AlgFloorViolation(
+                "RaiseAlgFloor rejected: active pk_owner does not satisfy new min_sig_alg"
+                    .to_owned(),
+            ));
+        }
+        if self.recovery_key_alg < op.new_min_sig_alg {
+            return Err(DagError::AlgFloorViolation(
+                "RaiseAlgFloor rejected: active pk_recovery does not satisfy new min_sig_alg (recovery lockout prevented)"
+                    .to_owned(),
+            ));
+        }
+        if self.ek_recovery.wrap_alg < op.new_min_wrap_alg {
+            return Err(DagError::AlgFloorViolation(
+                "RaiseAlgFloor rejected: active ek_recovery does not satisfy new min_wrap_alg (recovery lockout prevented)"
+                    .to_owned(),
+            ));
+        }
+        verifier.check_sig_alg_supported(op.new_min_sig_alg)?;
+        verifier.check_wrap_alg_supported(op.new_min_wrap_alg)?;
+
+        self.min_sig_alg = op.new_min_sig_alg;
+        self.min_wrap_alg = op.new_min_wrap_alg;
+        self.commit_append(entry, hash, floor_at_write);
+        Ok(())
+    }
+
+    fn apply_rotate_recovery_key<V: EntryVerifier + ?Sized>(
+        &mut self,
+        entry: SignedLogEntry,
+        hash: EntryHash,
+        floor_at_write: (SigAlg, WrapAlg),
+        verifier: &V,
+    ) -> Result<()> {
+        let LogOp::RotateRecoveryKey(ref op) = entry.body.op else {
+            unreachable!();
+        };
+        // Strictly requires BOTH pk_owner (author) AND pk_recovery (co_signer).
+        // Cryptographic co-signature was already strictly verified by `verifier`.
+        if entry.body.owner_epoch != self.owner_epoch {
+            return Err(DagError::InvalidLog(format!(
+                "RotateRecoveryKey owner_epoch mismatch: expected {}, got {}",
+                self.owner_epoch, entry.body.owner_epoch
+            )));
+        }
+        let expected_rec_epoch = checked_next(self.recovery_epoch, "recovery_epoch")?;
+        if entry.body.recovery_epoch != expected_rec_epoch
+            || op.new_recovery_epoch != expected_rec_epoch
+        {
+            return Err(DagError::InvalidLog(format!(
+                "RotateRecoveryKey recovery_epoch must be {expected_rec_epoch}"
+            )));
+        }
+        self.require_owner(&entry)?;
+        if entry.body.co_signer != Some(self.pk_recovery) {
+            return Err(DagError::Unauthorized(
+                "RotateRecoveryKey must be co-signed by active pk_recovery".to_owned(),
+            ));
+        }
+
+        let wa = self.require_wrap_alg(&entry)?;
+        verifier.check_sig_alg_supported(op.pk_recovery_new_alg)?;
+        verifier.check_wrap_alg_supported(op.ek_recovery_new.wrap_alg)?;
+        verifier.check_wrap_alg_supported(op.recovery_wrap.wrap_alg)?;
+        if op.pk_recovery_new_alg < self.min_sig_alg
+            || op.ek_recovery_new.wrap_alg < self.min_wrap_alg
+            || op.recovery_wrap.wrap_alg != op.ek_recovery_new.wrap_alg
+            || wa != op.recovery_wrap.wrap_alg
+        {
+            return Err(DagError::AlgFloorViolation(
+                "RotateRecoveryKey new recovery key/wrap violates pen floor".to_owned(),
+            ));
+        }
+
+        if op.pk_recovery_new == self.pk_recovery
+            || op.pk_recovery_new == self.pk_owner
+            || self.retired_rec_pks.contains(&op.pk_recovery_new)
+            || self.retired_owner_pks.contains(&op.pk_recovery_new)
+        {
+            return Err(DagError::InvalidKey(
+                "RotateRecoveryKey pk_recovery_new must be fresh and distinct".to_owned(),
+            ));
+        }
+        if op.ek_recovery_new == self.ek_recovery
+            || self.retired_rec_eks.contains(&op.ek_recovery_new)
+        {
+            return Err(DagError::InvalidKey(
+                "RotateRecoveryKey ek_recovery_new must be fresh".to_owned(),
+            ));
+        }
+        op.pk_recovery_new.validate()?;
+        op.ek_recovery_new.validate()?;
+        self.ensure_unique_device_ek(&op.ek_recovery_new, None)?;
+        if op.enc_dk_recovery_new.ciphertext.len() != RECOVERY_DK_CIPHERTEXT_LEN {
+            return Err(DagError::InvalidRecovery(
+                "RotateRecoveryKey enc_dk_recovery_new has invalid length".to_owned(),
+            ));
+        }
+        if op.directory.ciphertext.len() < 16 {
+            return Err(DagError::Crypto(
+                "RotateRecoveryKey EncryptedDirectory ciphertext shorter than Poly1305 tag"
+                    .to_owned(),
+            ));
+        }
+        op.recovery_wrap.eph_x25519_pk.validate()?;
+
+        let expected_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;
+        if op.gmk_epoch != expected_gmk_epoch {
+            return Err(DagError::InvalidLog(format!(
+                "RotateRecoveryKey gmk_epoch must be {expected_gmk_epoch}, got {}",
+                op.gmk_epoch
+            )));
+        }
+        verify_acme_recovery_rotate(
+            &self.pk_owner,
+            &self.pk_recovery,
+            &self.group_id,
+            self.owner_epoch,
+            op.new_recovery_epoch,
+            &op.pk_recovery_new,
+            &op.ns1_recovery_rotate_owner_sig,
+            &op.ns1_recovery_rotate_old_sig,
+        )?;
+
+        let new_rec_epoch = op.new_recovery_epoch;
+        let new_pk_rec = op.pk_recovery_new;
+        let new_pk_rec_alg = op.pk_recovery_new_alg;
+        let new_ek_rec = op.ek_recovery_new.clone();
+        let new_enc_dk = op.enc_dk_recovery_new.clone();
+        let new_gmk_epoch = op.gmk_epoch;
+        let new_key_commit = op.key_commit;
+        let new_owner_sig = op.ns1_recovery_rotate_owner_sig;
+        let new_old_rec_sig = op.ns1_recovery_rotate_old_sig;
+        let new_seq = entry.body.seq;
+
+        self.retired_rec_pks.insert(self.pk_recovery);
+        self.retired_rec_eks.insert(self.ek_recovery.clone());
+        self.recovery_epoch = new_rec_epoch;
+        self.pk_recovery = new_pk_rec;
+        self.recovery_key_alg = new_pk_rec_alg;
+        self.ek_recovery = new_ek_rec;
+        self.enc_dk_recovery = new_enc_dk;
+        self.key_rotations.push(KeyRotationProof::Recovery {
+            owner_epoch: self.owner_epoch,
+            recovery_epoch: new_rec_epoch,
+            new_pk_recovery: new_pk_rec,
+            owner_sig: new_owner_sig,
+            old_recovery_sig: new_old_rec_sig,
+        });
+        self.last_rec_rot_seq = new_seq;
+        self.gmk_epoch = new_gmk_epoch;
+        self.max_seen_gmk_epoch = new_gmk_epoch;
+        self.key_commit = new_key_commit;
+
+        self.commit_append(entry, hash, floor_at_write);
+        Ok(())
+    }
+}

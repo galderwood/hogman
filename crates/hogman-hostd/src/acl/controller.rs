@@ -1,0 +1,493 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use dashmap::DashMap;
+use hogman_dag::{
+    AuthorityState, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GroupId, LogOp,
+    RevocationAck, SignedLogEntry,
+};
+use tokio::sync::{RwLock, broadcast};
+use tokio_util::sync::CancellationToken;
+
+use super::persistence::{
+    build_persisted_authority_log, load_authority_log_from_file_with_pin, save_authority_log_atomic,
+};
+use super::session::{
+    AclScope, ConnectionCloser, HOSTD_CLOSE_CODE_REVOKED, PeerConnectionGuard, RegisteredSession,
+    SessionCancellationGuard,
+};
+use crate::{HostdError, Result};
+
+pub(super) struct AuthorityRuntimeState {
+    pub(super) state: AuthorityState,
+    pub(super) checkpoint_blobs: BTreeMap<u64, CheckpointBlob>,
+}
+
+/// Thread-safe Layer-0 authority & instant revocation controller for one pen.
+pub struct AclController {
+    pub(super) group_id: GroupId,
+    pub(super) pinned_genesis_hash: EntryHash,
+    pub(super) pinned_pk_owner: Ed25519PublicKey,
+    pub(super) min_owner_epoch: AtomicU64,
+    pub(super) host_pubkey: Ed25519PublicKey,
+    pub(super) host_sk: Option<Ed25519SecretKey>,
+    pub(super) state: RwLock<AuthorityRuntimeState>,
+    authority_log_path: Option<PathBuf>,
+    persist_lock: tokio::sync::Mutex<()>,
+    pub(super) sessions:
+        DashMap<(Ed25519PublicKey, AclScope), DashMap<u64, Arc<RegisteredSession>>>,
+    pub(super) connections: DashMap<Ed25519PublicKey, DashMap<u64, Arc<dyn ConnectionCloser>>>,
+    next_id: AtomicU64,
+    pub(super) self_revoked: AtomicBool,
+    pub(super) self_revoked_cancel: CancellationToken,
+    pub(super) latest_ack: std::sync::RwLock<Option<RevocationAck>>,
+    pub(super) ack_tx: broadcast::Sender<RevocationAck>,
+}
+
+impl fmt::Debug for AclController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AclController")
+            .field("group_id", &self.group_id)
+            .field("min_owner_epoch", &self.min_owner_epoch())
+            .field("host_pubkey", &hex::encode(self.host_pubkey.as_bytes()))
+            .field("authority_log_path", &self.authority_log_path)
+            .field("self_revoked", &self.is_self_revoked())
+            .field("active_session_buckets", &self.sessions.len())
+            .field("active_connection_peers", &self.connections.len())
+            .finish()
+    }
+}
+
+impl AclController {
+    /// Creates a new [`AclController`] initialized with a verified [`AuthorityState`].
+    ///
+    /// Pass `host_sk = Some(sk)` so the controller automatically emits signed
+    /// [`RevocationAck`] receipts on every applied log update.
+    pub fn new(
+        state: AuthorityState,
+        host_pubkey: Ed25519PublicKey,
+        host_sk: Option<Ed25519SecretKey>,
+    ) -> Result<Arc<Self>> {
+        Self::with_persistence_path(state, host_pubkey, host_sk, None)
+    }
+
+    /// Creates a new [`AclController`] with an optional durable `authority_log_path`,
+    /// pinning `state`'s Genesis `(genesis_hash, genesis_pk_owner, owner_epoch)` (and
+    /// verifying against any existing persisted log at `authority_log_path` fail-closed).
+    pub fn with_persistence_path(
+        state: AuthorityState,
+        host_pubkey: Ed25519PublicKey,
+        host_sk: Option<Ed25519SecretKey>,
+        authority_log_path: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
+        let pinned_genesis_hash = state.genesis_hash();
+        let pinned_pk_owner = state.genesis_pk_owner();
+        let min_owner_epoch = state.owner_epoch().max(1);
+        Self::with_pin_and_persistence(
+            state,
+            host_pubkey,
+            host_sk,
+            pinned_genesis_hash,
+            pinned_pk_owner,
+            min_owner_epoch,
+            authority_log_path,
+        )
+    }
+
+    /// Creates a new [`AclController`] enforcing an explicit mandatory Genesis pin
+    /// `(pinned_genesis_hash, pinned_pk_owner)` and monotonic `min_owner_epoch` floor
+    /// (`#4324 #2b, #3`), plus optional durable `authority_log_path` persistence.
+    ///
+    /// When `authority_log_path` exists on disk, it is loaded and verified fail-closed
+    /// under the same pin so a persisted higher `min_owner_epoch` can NEVER be lowered.
+    pub fn with_pin_and_persistence(
+        state: AuthorityState,
+        host_pubkey: Ed25519PublicKey,
+        host_sk: Option<Ed25519SecretKey>,
+        pinned_genesis_hash: EntryHash,
+        pinned_pk_owner: Ed25519PublicKey,
+        min_owner_epoch: u64,
+        authority_log_path: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
+        if min_owner_epoch < 1 {
+            return Err(HostdError::Config(
+                "min_owner_epoch must be >= 1".to_owned(),
+            ));
+        }
+        if let Some(ref sk) = host_sk
+            && sk.public_key() != host_pubkey
+        {
+            return Err(HostdError::Config(
+                "host signing key does not match host_pubkey".to_owned(),
+            ));
+        }
+
+        let mut effective_min_owner_epoch = min_owner_epoch;
+        let mut checkpoint_blobs = BTreeMap::new();
+        if let Some(ref path) = authority_log_path
+            && path.exists()
+        {
+            let (_, disk_cps, disk_min_epoch) = load_authority_log_from_file_with_pin(
+                path,
+                &pinned_genesis_hash,
+                &pinned_pk_owner,
+                effective_min_owner_epoch,
+            )?;
+            effective_min_owner_epoch = effective_min_owner_epoch.max(disk_min_epoch);
+            for (seq, blob) in disk_cps {
+                if state
+                    .entry(seq)
+                    .is_some_and(|e| matches!(e.body.op, LogOp::EmitCheckpoint(_)))
+                {
+                    checkpoint_blobs.insert(seq, blob);
+                }
+            }
+        }
+
+        // Enforce mandatory Genesis pin AND monotonic min_owner_epoch fail-closed!
+        state.verify_genesis_and_epoch_pin(
+            &pinned_genesis_hash,
+            &pinned_pk_owner,
+            effective_min_owner_epoch,
+        )?;
+
+        if let Some(cp) = state.checkpoint() {
+            checkpoint_blobs.insert(cp.blob.seq, cp.blob.clone());
+        }
+
+        let group_id = state.group_id();
+        let initial_min_owner_epoch = effective_min_owner_epoch.max(state.owner_epoch());
+        let initial_self_revoked = state.revoked_pubkeys().contains(&host_pubkey);
+        let self_revoked_cancel = CancellationToken::new();
+        if initial_self_revoked {
+            self_revoked_cancel.cancel();
+        }
+        let (ack_tx, _) = broadcast::channel(64);
+
+        Ok(Arc::new(Self {
+            group_id,
+            pinned_genesis_hash,
+            pinned_pk_owner,
+            min_owner_epoch: AtomicU64::new(initial_min_owner_epoch),
+            host_pubkey,
+            host_sk,
+            state: RwLock::new(AuthorityRuntimeState {
+                state,
+                checkpoint_blobs,
+            }),
+            authority_log_path,
+            persist_lock: tokio::sync::Mutex::new(()),
+            sessions: DashMap::new(),
+            connections: DashMap::new(),
+            next_id: AtomicU64::new(1),
+            self_revoked: AtomicBool::new(initial_self_revoked),
+            self_revoked_cancel,
+            latest_ack: std::sync::RwLock::new(None),
+            ack_tx,
+        }))
+    }
+
+    /// Returns the configured durable persistence path, if any.
+    pub fn authority_log_path(&self) -> Option<&Path> {
+        self.authority_log_path.as_deref()
+    }
+
+    /// Returns this pen's `GroupId`.
+    pub const fn group_id(&self) -> GroupId {
+        self.group_id
+    }
+
+    /// Returns this pen's pinned Genesis entry hash (`#4322 #1`, `#4324 #2b`).
+    pub const fn pinned_genesis_hash(&self) -> EntryHash {
+        self.pinned_genesis_hash
+    }
+
+    /// Returns this pen's pinned Genesis `pk_owner` (`#4322 #1`, `#4324 #2b`).
+    pub const fn pinned_pk_owner(&self) -> Ed25519PublicKey {
+        self.pinned_pk_owner
+    }
+
+    /// Returns this controller's monotonic `min_owner_epoch` high-water floor (`>= 1`).
+    pub fn min_owner_epoch(&self) -> u64 {
+        self.min_owner_epoch.load(Ordering::Acquire)
+    }
+
+    /// Verifies that the current `AuthorityState` matches the pinned
+    /// `(pinned_genesis_hash, pinned_pk_owner)` AND monotonic `min_owner_epoch`.
+    pub async fn verify_pinned_state(&self) -> Result<()> {
+        let runtime = self.state.read().await;
+        runtime.state.verify_genesis_and_epoch_pin(
+            &self.pinned_genesis_hash,
+            &self.pinned_pk_owner,
+            self.min_owner_epoch(),
+        )?;
+        Ok(())
+    }
+
+    /// Verifies that the current `AuthorityState` matches an expected
+    /// `(expected_genesis_hash, expected_genesis_pk_owner, min_owner_epoch)` pin.
+    pub async fn verify_genesis_and_epoch_pin(
+        &self,
+        expected_genesis_hash: &EntryHash,
+        expected_genesis_pk_owner: &Ed25519PublicKey,
+        min_owner_epoch: u64,
+    ) -> Result<()> {
+        let runtime = self.state.read().await;
+        runtime.state.verify_genesis_and_epoch_pin(
+            expected_genesis_hash,
+            expected_genesis_pk_owner,
+            min_owner_epoch.max(self.min_owner_epoch()),
+        )?;
+        Ok(())
+    }
+
+    /// Verifies that a remote `seq = 1` Genesis entry matches this pen's pinned
+    /// `(genesis_hash, genesis_pk_owner)` before accepting any synced entries (`#4324 #2b`).
+    pub fn verify_genesis_entry_matches_pin(&self, genesis_entry: &SignedLogEntry) -> Result<()> {
+        let candidate = AuthorityState::from_genesis(genesis_entry.clone())?;
+        if candidate.group_id() != self.group_id {
+            return Err(HostdError::Forbidden(
+                "synced Genesis group_id does not match hosted pen".to_owned(),
+            ));
+        }
+        candidate.verify_genesis_and_epoch_pin(
+            &self.pinned_genesis_hash,
+            &self.pinned_pk_owner,
+            1,
+        )?;
+        Ok(())
+    }
+
+    /// Returns `true` iff `peer` is a known non-revoked active device, active `pk_owner`,
+    /// or active `pk_recovery` in this pen's Layer-0 `AuthorityState`.
+    ///
+    /// Used to reject unknown peers BEFORE consuming a global `ALPN_REVOCATION_PUSH`
+    /// semaphore permit (`#4322` Low).
+    pub async fn is_known_push_peer(&self, peer: &Ed25519PublicKey) -> bool {
+        let runtime = self.state.read().await;
+        let state = &runtime.state;
+        if state.revoked_pubkeys().contains(peer) {
+            return false;
+        }
+        state.active_devices().contains_key(peer)
+            || *peer == state.pk_owner()
+            || *peer == state.pk_recovery()
+    }
+
+    /// Returns the current applied Layer-0 `(head_seq, head_hash)`.
+    pub async fn head_seq_and_hash(&self) -> (u64, EntryHash) {
+        let runtime = self.state.read().await;
+        (runtime.state.head_seq(), runtime.state.head_hash())
+    }
+
+    /// Returns this host's Ed25519 public key.
+    pub const fn host_pubkey(&self) -> Ed25519PublicKey {
+        self.host_pubkey
+    }
+
+    /// Returns `true` if this `hostd` itself has been revoked into Quarantined state.
+    pub fn is_self_revoked(&self) -> bool {
+        self.self_revoked.load(Ordering::Acquire)
+    }
+
+    /// Returns a token cancelled immediately if this host itself is revoked.
+    pub fn self_revoked_token(&self) -> CancellationToken {
+        self.self_revoked_cancel.clone()
+    }
+
+    /// Subscribes to signed [`RevocationAck`] receipts emitted after applying log entries.
+    pub fn subscribe_acks(&self) -> broadcast::Receiver<RevocationAck> {
+        self.ack_tx.subscribe()
+    }
+
+    /// Returns the most recently signed [`RevocationAck`], if any.
+    pub fn latest_ack(&self) -> Option<RevocationAck> {
+        self.latest_ack.read().expect("poisoned").clone()
+    }
+
+    /// Returns the current applied Layer-0 head `seq`.
+    pub async fn head_seq(&self) -> u64 {
+        self.state.read().await.state.head_seq()
+    }
+
+    /// Returns whether the pen is currently frozen due to active-epoch equivocation.
+    pub async fn is_frozen(&self) -> bool {
+        self.state.read().await.state.is_frozen()
+    }
+
+    /// Checks whether `peer` is currently authorized for `scope` against `AuthorityState`.
+    fn check_peer_scope_locked(
+        &self,
+        state: &AuthorityState,
+        peer: &Ed25519PublicKey,
+        scope: AclScope,
+    ) -> Result<()> {
+        if self.is_self_revoked() {
+            return Err(HostdError::Forbidden(
+                "hostd is quarantined (self revoked)".to_owned(),
+            ));
+        }
+        if state.is_frozen() {
+            return Err(HostdError::Forbidden(
+                "pen is frozen due to active-epoch equivocation".to_owned(),
+            ));
+        }
+        if state.revoked_pubkeys().contains(peer) {
+            return Err(HostdError::Forbidden("peer key has been revoked".to_owned()));
+        }
+        let Some(dev) = state.active_devices().get(peer) else {
+            return Err(HostdError::Forbidden(
+                "peer is not an active device in this pen".to_owned(),
+            ));
+        };
+        if dev.key_alg < state.min_sig_alg() {
+            return Err(HostdError::Forbidden(
+                "peer key_alg is below pen min_sig_alg floor".to_owned(),
+            ));
+        }
+        if let AclScope::SubPen(subpen_id) = scope {
+            let is_member = state
+                .subpen_members()
+                .get(&subpen_id)
+                .is_some_and(|members| members.contains(peer));
+            if !is_member {
+                return Err(HostdError::Forbidden(format!(
+                    "peer is not a member of sub-pen {}",
+                    hex::encode(subpen_id.as_bytes())
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers a per-`(peer, scope)` `CancellationToken` **BEFORE** checking ACL so a
+    /// concurrent kick can never race past registration.
+    pub async fn register_and_authorize(
+        self: &Arc<Self>,
+        peer: Ed25519PublicKey,
+        scope: AclScope,
+    ) -> Result<SessionCancellationGuard> {
+        let session_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let session = Arc::new(RegisteredSession::new());
+
+        // Step 1: Register token BEFORE reading AuthorityState!
+        let bucket = self.sessions.entry((peer, scope)).or_default();
+        bucket.insert(session_id, Arc::clone(&session));
+        drop(bucket);
+
+        // Step 2: Acquire read lock and verify ACL.
+        let auth_result = {
+            let runtime = self.state.read().await;
+            self.check_peer_scope_locked(&runtime.state, &peer, scope)
+        };
+
+        // Step 3: Fail closed if ACL denied OR if a concurrent kick already fired!
+        if let Err(err) = auth_result {
+            session.cancel_and_abort();
+            self.unregister_session(peer, scope, session_id);
+            return Err(err);
+        }
+        if session.token.is_cancelled() {
+            self.unregister_session(peer, scope, session_id);
+            return Err(HostdError::Forbidden(
+                "peer was concurrently revoked during authorization".to_owned(),
+            ));
+        }
+
+        Ok(SessionCancellationGuard {
+            controller: Arc::clone(self),
+            peer,
+            scope,
+            session_id,
+            session,
+        })
+    }
+
+    /// Registers an incoming peer `iroh::Connection` **BEFORE** checking Root-Pen ACL so
+    /// a concurrent Root-Pen kick always closes the connection cleanly.
+    pub async fn register_and_authorize_connection(
+        self: &Arc<Self>,
+        peer: Ed25519PublicKey,
+        closer: Arc<dyn ConnectionCloser>,
+    ) -> Result<PeerConnectionGuard> {
+        let conn_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+
+        // Step 1: Register connection handle BEFORE reading AuthorityState!
+        let bucket = self.connections.entry(peer).or_default();
+        bucket.insert(conn_id, Arc::clone(&closer));
+        drop(bucket);
+
+        // Step 2: Check Root-Pen authorization.
+        let auth_result = {
+            let runtime = self.state.read().await;
+            self.check_peer_scope_locked(&runtime.state, &peer, AclScope::RootPen)
+        };
+
+        if let Err(err) = auth_result {
+            self.unregister_connection(peer, conn_id);
+            closer.close_connection(HOSTD_CLOSE_CODE_REVOKED, b"unauthorized peer");
+            return Err(err);
+        }
+
+        Ok(PeerConnectionGuard {
+            controller: Arc::clone(self),
+            peer,
+            conn_id,
+        })
+    }
+
+    pub(super) fn unregister_session(
+        &self,
+        peer: Ed25519PublicKey,
+        scope: AclScope,
+        session_id: u64,
+    ) {
+        if let Some(bucket) = self.sessions.get(&(peer, scope)) {
+            bucket.remove(&session_id);
+            let is_empty = bucket.is_empty();
+            drop(bucket);
+            if is_empty {
+                self.sessions
+                    .remove_if(&(peer, scope), |_, map| map.is_empty());
+            }
+        }
+    }
+
+    pub(super) fn unregister_connection(&self, peer: Ed25519PublicKey, conn_id: u64) {
+        if let Some(bucket) = self.connections.get(&peer) {
+            bucket.remove(&conn_id);
+            let is_empty = bucket.is_empty();
+            drop(bucket);
+            if is_empty {
+                self.connections.remove_if(&peer, |_, map| map.is_empty());
+            }
+        }
+    }
+
+    /// Atomically persists the latest reduced Layer-0 log to `authority_log_path` if configured.
+    ///
+    /// Serialized behind `persist_lock` and snapshots live state while holding `persist_lock`,
+    /// guaranteeing monotonic disk durability (`write-temp + fsync + rename`, `0600` on Unix).
+    pub(super) async fn persist_current_state_if_configured(&self) -> Result<()> {
+        let Some(ref path) = self.authority_log_path else {
+            return Ok(());
+        };
+        let _persist_guard = self.persist_lock.lock().await;
+        let persisted = {
+            let runtime = self.state.read().await;
+            build_persisted_authority_log(
+                &runtime.state,
+                &runtime.checkpoint_blobs,
+                self.min_owner_epoch(),
+            )?
+        };
+        let target_path = path.clone();
+        tokio::task::spawn_blocking(move || save_authority_log_atomic(&target_path, &persisted))
+            .await
+            .map_err(|err| HostdError::Io(std::io::Error::other(err)))??;
+        Ok(())
+    }
+}

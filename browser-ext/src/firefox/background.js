@@ -11,6 +11,7 @@ import {
   normalizeHost,
   resolveFirefoxProxy,
   sanitizeNativeSnapshot,
+  shouldWarnMultiPenPrePsl,
 } from "./pac.js";
 import {
   applyBadge,
@@ -34,6 +35,7 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
   let cachedSnapshot = null;
   let cachedRoutes = {};
   let cachedAdminRoute = null;
+  let cachedV2 = false;
   let prefsLoaded = false;
   let lastFetchAt = 0;
   let lastFailedFetchAt = 0;
@@ -143,7 +145,10 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     if (!cachedSnapshot) {
       cachedRoutes = {};
       cachedAdminRoute = null;
+      cachedV2 = false;
       state.dashboardAllowed = isDashboardAllowedInProfile([], prefs);
+      state.pslListed = false;
+      state.multiPenWarning = false;
       state.adminHost = "";
       state.adminPort = 0;
       state.entries = [];
@@ -156,6 +161,9 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     const { routes, entries } = computeEffectiveRoutes(snap.pens, prefs);
     const dashboardAllowed = isDashboardAllowedInProfile(entries, prefs);
     cachedRoutes = prefs.paused ? {} : routes;
+    cachedV2 = Boolean(snap.v2);
+    state.pslListed = Boolean(snap.pslListed);
+    state.multiPenWarning = shouldWarnMultiPenPrePsl(entries, { pslListed: state.pslListed });
     state.dashboardAllowed = dashboardAllowed;
     state.adminHost = snap.adminHost;
     state.adminPort = snap.adminPort;
@@ -243,21 +251,30 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
         await refreshSnapshot(false);
       }
       if (state.paused) return FAIL_CLOSED_FIREFOX;
-      let resolved = resolveFirefoxProxy(host, cachedRoutes, cachedAdminRoute);
+      let resolved = resolveFirefoxProxy(host, cachedRoutes, cachedAdminRoute, {
+        v2EphemeralPorts: cachedV2,
+        v2Only: cachedV2,
+      });
       // Only force-refresh for a genuinely unknown pen zone when connected (never
       // bypass nativeErrorBackoffMs when !cachedSnapshot, and never respawn the
       // native host for a pen already known disabled/squatted/down).
       if (
         cachedSnapshot &&
         resolved === FAIL_CLOSED_FIREFOX &&
-        !isKnownPenHost(host, cachedRoutes) &&
+        !isKnownPenHost(host, cachedRoutes, {
+          v2EphemeralPorts: cachedV2,
+          v2Only: cachedV2,
+        }) &&
         host !== state.adminHost &&
         nowFn() - lastUnknownRefreshAt >= unknownRefreshCooldownMs
       ) {
         lastUnknownRefreshAt = nowFn();
         await refreshSnapshot(true);
         if (state.paused) return FAIL_CLOSED_FIREFOX;
-        resolved = resolveFirefoxProxy(host, cachedRoutes, cachedAdminRoute);
+        resolved = resolveFirefoxProxy(host, cachedRoutes, cachedAdminRoute, {
+          v2EphemeralPorts: cachedV2,
+          v2Only: cachedV2,
+        });
       }
       return resolved || FAIL_CLOSED_FIREFOX;
     } catch (_) {

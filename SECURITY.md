@@ -13,10 +13,10 @@ If you find a security vulnerability in Hogman, please report it privately:
 
 This policy covers:
 
-- [`core/`](core/) — the `hogman` client CLI, registrar, and pen configuration
+- [`crates/`](crates/) — the Hogman V2 Rust workspace (`hogman-dag`, `hogman-net`, `hogman-acme`, `hogman-cli`, `hogman-hostd`, `hogman-mobile`, `hogman-registry`, `hogman-relay`)
 - [`browser-ext/`](browser-ext/) — the Chrome and Firefox browser extension
-- [`mobile/`](mobile/) and [`core/join/mobile/`](core/join/mobile/) — the iOS and Android mobile apps and shared mobile Go core
-- Official released client binaries and the `ghcr.io/galderwood/hogman-sidecar` container image
+- [`mobile/`](mobile/) — the iOS and Android mobile apps
+- Official released client binaries and container images
 
 ## What to expect
 

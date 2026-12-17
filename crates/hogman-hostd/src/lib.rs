@@ -1,0 +1,462 @@
+//! Hogman V2 host daemon (`hogman-hostd`) and zero-internet 3-container sealed sidecar.
+//!
+//! Core modules:
+//! - [`config`]: Strictly local-only share, upstream target, and runtime limit config.
+//! - [`ssrf`]: V1-parity SSRF, post-DNS rebinding dial guard, and unconditional
+//!   `X-Hogman-*` / `X_Hogman_*` ingress header stripping + opt-in identity injection.
+//! - [`acl`]: Pre-ACL per-`(peer, scope)` cancellation controller, `AuthorityState`
+//!   wrapper, signed `RevocationAck` receipts, and local-first revocation ingestion
+//!   (persistent registry watch stream, direct Owner->`hostd` LAN/QUIC push, peer gossip).
+//! - [`http_proxy`]: Single-SAN TLS (`rustls` + `aws-lc-rs`), RFC 9113 strict Triple-Lock
+//!   (`stream_target == SNI == Host == :authority`), Pre-PSL `Set-Cookie` wider-domain
+//!   guard, `Origin-Agent-Cluster: ?1`, HSTS sanitization, and live-kick `wss://` proxy.
+//! - [`folder`]: `cap-std 4.0.3` confined static folder server with `noDotfiles`,
+//!   Unix `O_NONBLOCK | O_NOFOLLOW` + `file_type().is_file()` FIFO defense,
+//!   mandatory `Content-Disposition: attachment` + sandbox CSP, and single-range `Range:`.
+//! - [`game_host`]: Direct-Only `ALPN_GAME` server barrier (`enforce_server_direct_only`
+//!   post-`incoming.await` + `watch_direct_only`) and TCP / 6-byte framed UDP bridge.
+//! - [`sidecar`]: 3-container sealed sidecar Unix socket security (`O_NOFOLLOW`,
+//!   `SO_PEERCRED`), zero-internet `bridge` mode, and CA bundle freshness loader.
+
+#![forbid(unsafe_code)]
+
+pub mod acl;
+pub mod config;
+pub mod folder;
+pub mod game_host;
+pub mod http_proxy;
+pub mod sidecar;
+pub mod ssrf;
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use hogman_dag::{ALPN_GAME, ALPN_WEB, AuthorityState, Ed25519PublicKey, Ed25519SecretKey};
+use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
+use hogman_net::transport::{IrohPeerConnection, PeerConnection, PeerEndpointAddr, PenTransport};
+use thiserror::Error;
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+use crate::acl::{
+    ALPN_REVOCATION_PUSH, AclController, DEFAULT_LOG_PUSH_READ_TIMEOUT, HOSTD_CLOSE_CODE_REVOKED,
+    MAX_CONCURRENT_REVOCATION_PUSHES, handle_direct_log_push_stream, spawn_registry_watch_loop,
+};
+use crate::config::HostdConfig;
+use crate::game_host::GameHostServer;
+use crate::http_proxy::{CancellableIrohBiStream, HttpProxyConfig, HttpProxyServer, ShareCertResolver};
+use crate::sidecar::{CaBundleReport, load_ca_bundle};
+
+/// Crate semantic version.
+pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Production Hogman V2 dedicated pen apex domain (`p.hogpen.network`).
+pub use hogman_dag::DEFAULT_PEN_APEX;
+
+/// Top-level error type for `hogman-hostd`.
+#[derive(Debug, Error)]
+pub enum HostdError {
+    #[error("configuration error: {0}")]
+    Config(String),
+
+    #[error("SSRF / egress policy violation: {0}")]
+    Ssrf(String),
+
+    #[error("access forbidden: {0}")]
+    Forbidden(String),
+
+    #[error("TLS error: {0}")]
+    Tls(String),
+
+    #[error("protocol error: {0}")]
+    Protocol(String),
+
+    #[error("upstream error: {0}")]
+    Upstream(String),
+
+    #[error("sidecar / Unix socket error: {0}")]
+    Sidecar(String),
+
+    #[error("ACME error: {0}")]
+    Acme(#[from] hogman_acme::AcmeError),
+
+    #[error("transport error: {0}")]
+    Net(#[from] hogman_net::NetError),
+
+    #[error("authority error: {0}")]
+    Dag(#[from] hogman_dag::DagError),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, HostdError>;
+
+/// Top-level Hogman V2 host daemon wiring `hogman-dag`, `hogman-net`, `hogman-acme`,
+/// Triple-Lock HTTPS/folder proxy, Direct-Only `ALPN_GAME` host, and local-first revocation.
+pub struct HostdServer {
+    config: HostdConfig,
+    endpoint: Arc<ManagedPenEndpoint>,
+    acl: Arc<AclController>,
+    http_proxy: Arc<HttpProxyServer>,
+    game_host: Arc<GameHostServer>,
+    ca_report: CaBundleReport,
+    revocation_push_sem: Arc<Semaphore>,
+}
+
+impl fmt::Debug for HostdServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostdServer")
+            .field("config", &self.config)
+            .field("acl", &self.acl)
+            .field("http_proxy", &self.http_proxy)
+            .field("game_host", &self.game_host)
+            .finish()
+    }
+}
+
+impl HostdServer {
+    /// Initializes a [`HostdServer`] from local [`HostdConfig`], an initial verified
+    /// Layer-0 [`AuthorityState`], and a [`ShareCertResolver`] (populated from
+    /// `hogman-acme::CertManager` or local single-SAN certs).
+    pub async fn start(
+        config: HostdConfig,
+        authority_state: AuthorityState,
+        cert_resolver: Arc<ShareCertResolver>,
+    ) -> Result<Arc<Self>> {
+        hogman_net::ensure_crypto_provider();
+        config.validate()?;
+
+        if authority_state.group_id() != config.group_id {
+            return Err(HostdError::Config(format!(
+                "authority_state group_id {} does not match hostd config group_id {}",
+                authority_state.group_id().to_hex(),
+                config.group_id.to_hex()
+            )));
+        }
+        let (expected_genesis_hash, expected_pk_owner) = config.pinned_genesis()?;
+        authority_state.verify_genesis_and_epoch_pin(
+            &expected_genesis_hash,
+            &expected_pk_owner,
+            config.min_owner_epoch,
+        )?;
+
+        let secret_bytes = config.secret_key_bytes()?;
+        let host_sk = Ed25519SecretKey::from_bytes(secret_bytes);
+        let host_pubkey = host_sk.public_key();
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let ca_report = load_ca_bundle(&config.ca_bundle, None, now_unix)?;
+
+        let mut ep_cfg = PenEndpointConfig::new(
+            *config.group_id.as_bytes(),
+            secret_bytes,
+            config.allowed_relay_urls.clone(),
+        );
+        ep_cfg.allow_relay_disabled = config.allow_relay_disabled;
+        ep_cfg.allow_insecure_http = config.allow_insecure_http;
+        ep_cfg.bind_addrs = config.bind_addrs.clone();
+        ep_cfg.alpns = vec![
+            ALPN_WEB.to_vec(),
+            ALPN_GAME.to_vec(),
+            ALPN_REVOCATION_PUSH.to_vec(),
+        ];
+        ep_cfg.ca_mode = ca_report.to_net_ca_root_mode(config.sealed_sidecar);
+
+        let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
+        let acl = AclController::with_pin_and_persistence(
+            authority_state,
+            host_pubkey,
+            Some(host_sk),
+            expected_genesis_hash,
+            expected_pk_owner,
+            config.min_owner_epoch,
+            config.authority_log_path.clone(),
+        )?;
+
+        let proxy_cfg = HttpProxyConfig {
+            upstream_policy: config.upstream_policy,
+            max_streams_per_peer: config.max_streams_per_peer,
+            max_requests_per_share: config.max_requests_per_share,
+            tls_handshake_timeout: config.tls_handshake_timeout(),
+            http_header_timeout: config.http_header_timeout(),
+            upstream_dial_timeout: crate::ssrf::DEFAULT_UPSTREAM_DIAL_TIMEOUT,
+        };
+        let http_proxy = HttpProxyServer::new(
+            Arc::clone(&acl),
+            cert_resolver,
+            proxy_cfg,
+            ca_report.to_root_cert_store(),
+        )?;
+        let game_host = GameHostServer::new(Arc::clone(&acl), config.upstream_policy);
+
+        for share in &config.shares {
+            http_proxy.register_share(share)?;
+            game_host.register_share(share)?;
+        }
+
+        Ok(Arc::new(Self {
+            config,
+            endpoint,
+            acl,
+            http_proxy,
+            game_host,
+            ca_report,
+            revocation_push_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REVOCATION_PUSHES)),
+        }))
+    }
+
+    /// Returns this host's local `PeerEndpointAddr` (Ed25519 peer ID + direct & relay addrs).
+    pub fn local_addr(&self) -> PeerEndpointAddr {
+        self.endpoint.local_addr()
+    }
+
+    /// Returns the underlying `ManagedPenEndpoint`.
+    pub fn endpoint(&self) -> &Arc<ManagedPenEndpoint> {
+        &self.endpoint
+    }
+
+    /// Returns the [`AclController`] for revocation ingestion and session inspection.
+    pub fn acl(&self) -> &Arc<AclController> {
+        &self.acl
+    }
+
+    /// Returns the [`HttpProxyServer`].
+    pub fn http_proxy(&self) -> &Arc<HttpProxyServer> {
+        &self.http_proxy
+    }
+
+    /// Returns the [`GameHostServer`].
+    pub fn game_host(&self) -> &Arc<GameHostServer> {
+        &self.game_host
+    }
+
+    /// Returns the startup CA bundle resolution report.
+    pub fn ca_report(&self) -> &CaBundleReport {
+        &self.ca_report
+    }
+
+    /// Checks whether `peer` is a known non-revoked active member/owner/recovery key in the
+    /// pen's `AuthorityState` **BEFORE** acquiring one of the 16 global `ALPN_REVOCATION_PUSH`
+    /// semaphore slots (`#4322` Low). Unknown peers are rejected immediately with zero permit
+    /// consumption.
+    pub async fn try_acquire_revocation_push_permit(
+        &self,
+        peer: &Ed25519PublicKey,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        if !self.acl.is_known_push_peer(peer).await {
+            return Err(HostdError::Forbidden(
+                "unknown or revoked peer rejected before revocation-push semaphore".to_owned(),
+            ));
+        }
+        Arc::clone(&self.revocation_push_sem)
+            .try_acquire_owned()
+            .map_err(|_| {
+                HostdError::Protocol(format!(
+                    "ALPN_REVOCATION_PUSH concurrency limit ({MAX_CONCURRENT_REVOCATION_PUSHES}) reached"
+                ))
+            })
+    }
+
+    /// Returns the number of currently available `ALPN_REVOCATION_PUSH` semaphore slots.
+    pub fn available_revocation_push_permits(&self) -> usize {
+        self.revocation_push_sem.available_permits()
+    }
+
+    /// Runs the accept loop and optional `hogman-registry` watch loop until `cancel` fires
+    /// or this host itself is revoked into Quarantined state.
+    pub async fn run(self: &Arc<Self>, cancel: CancellationToken) -> Result<()> {
+        let watch_handle = if let Some(mut watch_cfg) = self.config.registry_watch.clone() {
+            if self.config.allow_insecure_http {
+                watch_cfg.allow_insecure_http = true;
+            }
+            watch_cfg.validate(self.config.allow_insecure_http)?;
+            let mut client_builder =
+                reqwest::Client::builder().https_only(!watch_cfg.allow_insecure_http);
+            for cert in &self.ca_report.loaded_pem_certs {
+                if let Ok(req_cert) = reqwest::Certificate::from_der(cert.as_ref()) {
+                    client_builder = client_builder.add_root_certificate(req_cert);
+                }
+            }
+            let http_client = client_builder.build().map_err(|err| {
+                HostdError::Tls(format!("failed to build registry HTTP client: {err}"))
+            })?;
+            Some(spawn_registry_watch_loop(
+                Arc::clone(&self.acl),
+                watch_cfg,
+                http_client,
+                cancel.clone(),
+            ))
+        } else {
+            None
+        };
+
+        let self_revoked = self.acl.self_revoked_token();
+        info!(
+            peer_id = %hex::encode(self.endpoint.local_peer_id()),
+            shares = self.config.shares.len(),
+            sealed_sidecar = self.config.sealed_sidecar,
+            "hogman-hostd serving pen endpoint"
+        );
+
+        loop {
+            let incoming_opt = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = self_revoked.cancelled() => {
+                    warn!("hogman-hostd quarantined by Layer-0 revocation; shutting down endpoint");
+                    break;
+                }
+                inc = self.endpoint.endpoint().accept() => inc,
+            };
+
+            let Some(incoming) = incoming_opt else {
+                break;
+            };
+
+            let server = Arc::clone(self);
+            let conn_cancel = cancel.child_token();
+            tokio::spawn(async move {
+                let conn = match incoming.await {
+                    Ok(c) => IrohPeerConnection::new(c),
+                    Err(err) => {
+                        debug!(%err, "incoming QUIC handshake failed");
+                        return;
+                    }
+                };
+                server.dispatch_connection(conn, conn_cancel).await;
+            });
+        }
+
+        if let Some(h) = watch_handle {
+            h.abort();
+        }
+        self.endpoint.shutdown().await;
+        Ok(())
+    }
+
+    async fn dispatch_connection(
+        self: &Arc<Self>,
+        conn: IrohPeerConnection,
+        cancel: CancellationToken,
+    ) {
+        let alpn = conn.alpn().to_vec();
+        match alpn.as_slice() {
+            ALPN_WEB => {
+                let peer = Ed25519PublicKey(conn.remote_peer_id());
+                let Ok(_conn_guard) = self
+                    .acl
+                    .register_and_authorize_connection(peer, Arc::new(conn.clone()))
+                    .await
+                else {
+                    return;
+                };
+
+                loop {
+                    let accepted = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        res = conn.accept_bi() => res,
+                    };
+                    let (send, recv) = match accepted {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            debug!(%err, "ALPN_WEB connection ended");
+                            break;
+                        }
+                    };
+                    let proxy = Arc::clone(&self.http_proxy);
+                    tokio::spawn(async move {
+                        if let Err(err) = proxy.handle_iroh_web_stream(peer, send, recv).await {
+                            debug!(%err, "ALPN_WEB stream finished with error");
+                        }
+                    });
+                }
+            }
+            ALPN_GAME => {
+                if let Err(err) = self.game_host.handle_connection(conn).await {
+                    debug!(%err, "ALPN_GAME connection finished with error");
+                }
+            }
+            ALPN_REVOCATION_PUSH => {
+                // Direct Owner/member->hostd signed Layer-0 log push (zero cloud kill-switch).
+                // Reject unknown/revoked peers BEFORE taking one of the 16 global semaphore slots
+                // so unauthenticated peers cannot exhaust revocation-push capacity (#4322).
+                let peer = Ed25519PublicKey(conn.remote_peer_id());
+                let _push_permit = match self.try_acquire_revocation_push_permit(&peer).await {
+                    Ok(permit) => permit,
+                    Err(HostdError::Forbidden(_)) => {
+                        debug!(
+                            peer = %hex::encode(peer.as_bytes()),
+                            "rejecting ALPN_REVOCATION_PUSH from unknown/revoked peer before semaphore"
+                        );
+                        conn.close(HOSTD_CLOSE_CODE_REVOKED, b"unknown push peer");
+                        return;
+                    }
+                    Err(_) => {
+                        warn!(
+                            limit = MAX_CONCURRENT_REVOCATION_PUSHES,
+                            "ALPN_REVOCATION_PUSH concurrency limit reached; rejecting excess push"
+                        );
+                        conn.close(HOSTD_CLOSE_CODE_REVOKED, b"revocation push busy");
+                        return;
+                    }
+                };
+
+                let accept_res = tokio::time::timeout(
+                    DEFAULT_LOG_PUSH_READ_TIMEOUT,
+                    conn.accept_bi(),
+                )
+                .await;
+                if let Ok(Ok((send, recv))) = accept_res {
+                    use tokio::io::AsyncWriteExt;
+                    let mut stream = CancellableIrohBiStream::new(
+                        send,
+                        recv,
+                        cancel,
+                        HOSTD_CLOSE_CODE_REVOKED,
+                    );
+                    let push_res = tokio::time::timeout(
+                        DEFAULT_LOG_PUSH_READ_TIMEOUT,
+                        handle_direct_log_push_stream(&self.acl, &mut stream),
+                    )
+                    .await;
+                    match push_res {
+                        Ok(Ok(())) => {
+                            let _ = stream.shutdown().await;
+                            // Wait briefly for peer to read the RevocationAck and close cleanly
+                            // before closing the QUIC connection (avoiding aborting unacked data).
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                conn.inner().closed(),
+                            )
+                            .await;
+                        }
+                        Ok(Err(err)) => {
+                            warn!(%err, "direct Layer-0 log push rejected");
+                            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"invalid log push");
+                        }
+                        Err(_) => {
+                            warn!("direct Layer-0 log push timed out");
+                            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"log push timeout");
+                        }
+                    }
+                } else {
+                    conn.close(HOSTD_CLOSE_CODE_REVOKED, b"log push accept timeout");
+                }
+            }
+            other => {
+                warn!(
+                    alpn = %String::from_utf8_lossy(other),
+                    "rejecting connection with unsupported ALPN"
+                );
+                conn.close(HOSTD_CLOSE_CODE_REVOKED, b"unsupported ALPN");
+            }
+        }
+    }
+}

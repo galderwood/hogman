@@ -1,0 +1,218 @@
+//! Canonical RFC 8949 CBOR codec, linear Layer-0 signed authority log,
+//! hybrid `X25519 + ML-KEM-768` (`aws-lc-rs`) `GMK` wrapping, 24-word
+//! offline recovery, domain-separated 2-step invites, and strict V2 URL
+//! validation for Hogman V2.
+
+#![forbid(unsafe_code)]
+
+pub mod acme_proof;
+pub mod cbor;
+pub mod crypto;
+pub mod invite;
+pub mod log;
+pub mod names;
+pub mod recovery;
+pub mod state;
+
+use thiserror::Error;
+
+/// Hogman V2 wire/authority protocol version.
+pub const PROTOCOL_VERSION: u16 = 2;
+
+/// Crate semantic version compiled into binaries and telemetry.
+pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// ALPN for HTTPS/WebSocket streams over per-pen `iroh` connections.
+pub const ALPN_WEB: &[u8] = b"hogman-web/2";
+
+/// ALPN for dedicated direct-only game port sharing connections.
+pub const ALPN_GAME: &[u8] = b"hogman-game/2";
+
+/// Domain separator for unsigned Layer-0 authority log entry hashes.
+pub const ENTRY_HASH_DOMAIN: &[u8] = b"hogman-v2-entry-hash";
+
+/// Domain separator for deterministic `GroupId` derivation bound to Genesis root keys.
+pub const GROUP_ID_DOMAIN: &[u8] = b"hogman-v2-group-id";
+
+/// Domain separator for the X-Wing-style hybrid `X25519 + ML-KEM-768` KEM combiner.
+pub const HYBRID_KEM_DOMAIN: &[u8] = b"hogman-v2-hybrid-kem";
+
+/// Domain separator for `WrappedGmk` AEAD Associated Data (AAD).
+pub const WRAPPED_GMK_AAD_DOMAIN: &[u8] = b"hogman-v2-wrapped-gmk-aad";
+
+/// Domain separator for `GMK` key commitment hashes.
+pub const KEY_COMMIT_DOMAIN: &[u8] = b"hogman-v2-key-commit";
+
+/// Domain separator for Layer-1 `GMK` directory AEAD Associated Data (AAD).
+pub const DIRECTORY_AAD_DOMAIN: &[u8] = b"hogman-v2-directory-aad";
+
+/// Domain separator for device key Proof-of-Possession signatures.
+pub const DEVICE_POP_DOMAIN: &[u8] = b"hogman-v2-device-pop";
+
+/// BLAKE3 `derive_key` context string for per-pen HKDF transport signing keys.
+pub const PEN_TRANSPORT_KEY_CONTEXT: &str = "hogman-v2-pen-transport-key";
+
+/// Domain separator for BIP-39 24-word recovery Ed25519 signing key derivation.
+pub const RECOVERY_SIG_DOMAIN: &[u8] = b"hogman-v2-recovery-sig";
+
+/// Domain separator for BIP-39 24-word recovery `KEK_recovery` derivation.
+pub const RECOVERY_KEK_DOMAIN: &[u8] = b"hogman-v2-recovery-kek";
+
+/// Domain separator for `enc_dk_recovery` AEAD Associated Data (AAD).
+pub const RECOVERY_DK_AAD_DOMAIN: &[u8] = b"hogman-v2-recovery-dk-aad";
+
+/// Domain separator for salted Layer-0 Sub-Pen DNS scope commitments (`ns1` parity).
+pub const DNS_SCOPE_DOMAIN: &[u8] = b"hogman-v2-dns-scope";
+
+/// Domain separator for out-of-line `CheckpointBlob` hashes.
+pub const CHECKPOINT_BLOB_DOMAIN: &[u8] = b"hogman-v2-checkpoint-blob";
+
+/// Domain separator for out-of-log `RevocationAck` signed host receipts.
+pub const REVOCATION_ACK_DOMAIN: &[u8] = b"hogman-v2-revocation-ack";
+
+/// Domain separator for 2-step invite submission tokens.
+pub const INVITE_SUBMIT_DOMAIN: &[u8] = b"hogman-v2-invite-submit";
+
+/// Domain separator for 2-step invite binding keys.
+pub const INVITE_BIND_DOMAIN: &[u8] = b"hogman-v2-invite-bind";
+
+/// Domain separator for 2-step invitee Ed25519 Proof-of-Possession signatures.
+pub const INVITE_POP_DOMAIN: &[u8] = b"hogman-v2-invite-pop";
+
+/// Domain separator for V2 `GroupID`-bound billing proofs.
+pub const PAYMENT_PROOF_V2_DOMAIN: &[u8] = b"hogman-payment-proof-v2";
+
+/// Domain separator for V2 `GroupID`-bound cancellation proofs.
+pub const CANCEL_CONFIRMED_V2_DOMAIN: &[u8] = b"hogman-cancel-confirmed/v2";
+
+/// Retention window (in days) for archived snapshots & superseded history supporting
+/// `RotateOwner` theft rollback.
+pub const ROLLBACK_RETENTION_DAYS: u64 = 30;
+
+/// NIST FIPS 203 ML-KEM-768 raw public encapsulation key size in bytes.
+pub const ML_KEM_768_EK_LEN: usize = 1184;
+
+/// NIST FIPS 203 ML-KEM-768 raw secret decapsulation key size in bytes.
+pub const ML_KEM_768_DK_LEN: usize = 2400;
+
+/// NIST FIPS 203 ML-KEM-768 ciphertext size in bytes.
+pub const ML_KEM_768_CT_LEN: usize = 1088;
+
+/// X25519 raw public/private key size in bytes.
+pub const X25519_KEY_LEN: usize = 32;
+
+/// Ed25519 public/seed key size in bytes.
+pub const ED25519_PK_LEN: usize = 32;
+
+/// Ed25519 signature size in bytes.
+pub const ED25519_SIG_LEN: usize = 64;
+
+/// Pen `GroupID` size in bytes.
+pub const GROUP_ID_LEN: usize = 32;
+
+/// Group Metadata Key (`GMK`) size in bytes.
+pub const GMK_LEN: usize = 32;
+
+/// `XChaCha20-Poly1305` random nonce size in bytes (192 bits).
+pub const XCHACHA20_NONCE_LEN: usize = 24;
+
+/// Unique Layer-0 `CertGrant` identifier size in bytes (128 bits).
+pub const GRANT_ID_LEN: usize = 16;
+
+/// Opaque Layer-0 Sub-Pen identifier size in bytes (128 bits).
+pub const SUBPEN_ID_LEN: usize = 16;
+
+/// Sub-Pen `dns_scope_commit` salt size in bytes (256 bits).
+pub const SCOPE_SALT_LEN: usize = 32;
+
+/// 2-step invite identifier size in bytes (128 bits).
+pub const INVITE_ID_LEN: usize = 16;
+
+/// Top-level error type for `hogman-dag` authority and cryptographic operations.
+#[derive(Debug, Error)]
+pub enum DagError {
+    #[error("invalid canonical CBOR encoding: {0}")]
+    CanonicalCbor(String),
+
+    #[error("cryptographic operation failed: {0}")]
+    Crypto(String),
+
+    #[error("invalid key material: {0}")]
+    InvalidKey(String),
+
+    #[error("authority log invariant violated: {0}")]
+    InvalidLog(String),
+
+    #[error("equivocation detected at seq {seq} in owner_epoch {owner_epoch}")]
+    Equivocation { owner_epoch: u64, seq: u64 },
+
+    #[error("sequence conflict at seq {seq} in owner_epoch {owner_epoch} (not owner equivocation)")]
+    SequenceConflict { owner_epoch: u64, seq: u64 },
+
+    #[error("unauthorized authority operation: {0}")]
+    Unauthorized(String),
+
+    #[error("algorithm floor violation: {0}")]
+    AlgFloorViolation(String),
+
+    #[error("rollback rejected: {0}")]
+    RollbackRejected(String),
+
+    #[error("invalid V2 share/pen name: {0}")]
+    InvalidName(String),
+
+    #[error("invalid invite payload: {0}")]
+    InvalidInvite(String),
+
+    #[error("recovery operation failed: {0}")]
+    InvalidRecovery(String),
+}
+
+pub type Result<T> = std::result::Result<T, DagError>;
+
+// Ergonomic top-level re-exports for downstream crates (`hogman-registry`, `hogman-hostd`, `hogman-cli`, `hogman-mobile`).
+pub use crate::acme_proof::{
+    ACME_GRANT_ATTESTATION_DOMAIN, ACME_OWNER_ROTATE_ATTESTATION_DOMAIN,
+    ACME_RECOVERY_ROTATE_ATTESTATION_DOMAIN, ACME_SUBPEN_DELEGATE_ATTESTATION_DOMAIN,
+    AcmeGrantProofBundle, KeyRotationProof, acme_owner_rotate_payload,
+    acme_recovery_rotate_payload, acme_root_grant_payload, acme_subpen_delegation_payload,
+    acme_subpen_grant_payload, sign_acme_owner_rotate, sign_acme_recovery_rotate,
+    sign_acme_root_grant, sign_acme_subpen_delegation, sign_acme_subpen_grant,
+    verify_acme_owner_rotate, verify_acme_recovery_rotate, verify_acme_root_grant,
+    verify_acme_subpen_delegation, verify_acme_subpen_grant,
+};
+pub use crate::cbor::CanonicalCbor;
+pub use crate::crypto::{
+    DeviceKeyPop, DirectorySnapshot, DnsScopeCommit, Ed25519PublicKey, Ed25519SecretKey,
+    Ed25519Signature, EncryptedDirectory, EntryHash, Gmk, GrantId, GroupId, HybridKemKeyPair,
+    HybridKemPublicKey, KeyCommit, MemberProfile, MlKem768EncapsulationKey, MlKem768KeyPair,
+    ScopeSalt, ShareDefinition, SigAlg, SubPenId, SubPenProfile, WrapAlg, WrappedGmk,
+    X25519PublicKey, X25519SecretKey, compute_key_commit, decrypt_directory, decrypt_directory_bytes,
+    derive_pen_transport_key, encrypt_directory, encrypt_directory_bytes, sign_device_pop,
+    unwrap_gmk, validate_mlkem_ek, validate_x25519_public_key, verify_device_pop, wrap_gmk,
+};
+pub use crate::invite::{
+    BindKey, InviteBindMac, InviteId, InviteSecret, InviteSubmission, SubmitToken, SubmitTokenHash,
+    compute_bind_mac, compute_submit_token_hash, derive_bind_key, derive_submit_token,
+    verify_submit_token,
+};
+pub use crate::log::{
+    AddDeviceOp, CertGrant, CertGrantScope, CheckpointBlob, DeviceRecord, EmitCheckpointOp,
+    GenesisOp, GrantSubPenAdminOp, IssueCertGrantOp, LogOp, RaiseAlgFloorOp, RelinkOp,
+    RevocationAck, RevocationAckBody, RevokeDeviceOp, RevokeGrantOp, RevokeSubPenAdminOp,
+    RotateOwnerOp, RotateRecoveryKeyOp, SignedLogEntry, SubPenAddMemberOp, SubPenAdminDelegation,
+    SubPenRemoveMemberOp, UnsignedLogEntry, WrapBlobKey,
+};
+pub use crate::names::{
+    DEFAULT_PEN_APEX, ShareLabel, compute_dns_scope_commit, is_reserved_share_slug,
+    validate_pen_apex, validate_pen_slug, validate_share_slug, validate_subpen_slug,
+};
+pub use crate::recovery::{
+    EncryptedRecoveryDk, GeneratedRecoveryBundle, RecoveredAuthority, RecoveryDerivedSecrets,
+    RecoveryPhrase, decrypt_recovery_dk, encrypt_recovery_dk, recover_from_entry,
+    recover_gmk_from_entries,
+};
+pub use crate::state::{
+    AcmeGrantCheck, ActiveCheckpoint, AuthorityState, EntryVerifier, EquivocationOutcome,
+    MAX_IN_MEMORY_SNAPSHOTS, StateSnapshot, StrictV2Verifier, SupersededRecord,
+};

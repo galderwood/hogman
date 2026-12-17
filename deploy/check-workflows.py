@@ -31,7 +31,7 @@ PY_HEREDOC_RE = re.compile(
 )
 GH_STATUS_SUCCESS_RE = re.compile(r"\bgh\s+run\s+list\b[^\n]*--status(?:=|\s+)success\b")
 WORKING_DOCS_PATHS_IGNORE = ["docs/ideas/**", "docs/planning/**"]
-REQUIRED_CHECK_WORKFLOWS = ("e2e.yml", "security.yml", "vuln.yml")
+REQUIRED_CHECK_WORKFLOWS = ("ci.yml", "security.yml")
 WORKING_DOCS_SAMPLE_PATHS = (
     "docs/ideas/test.md",
     "docs/ideas/sub/test.md",
@@ -267,7 +267,7 @@ def _workflow_invokes_backstop(data: dict) -> bool:
 
 
 def check_working_docs_workflow_set(parsed: dict[Path, dict], errors: list[str]) -> None:
-    """When checking the real workflow set (e2e/security/vuln/release all present),
+    """When checking the real workflow set (ci/security/release all present),
     enforce complete zero-CI coverage for working docs and release backstop wiring.
     """
     by_name: dict[str, tuple[Path, dict]] = {p.name: (p, d) for p, d in parsed.items()}

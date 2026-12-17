@@ -4,6 +4,7 @@ import {
   computeEffectiveRoutes,
   isDashboardAllowedInProfile,
   sanitizeNativeSnapshot,
+  shouldWarnMultiPenPrePsl,
 } from "./pac.js";
 import {
   applyBadge,
@@ -145,6 +146,8 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       const computed = computeEffectiveRoutes(snap.pens, prefs);
       nextEntries = computed.entries;
       routes = prefs.paused ? {} : computed.routes;
+      state.pslListed = Boolean(snap.pslListed);
+      state.multiPenWarning = shouldWarnMultiPenPrePsl(nextEntries, { pslListed: state.pslListed });
       dashboardAllowed = isDashboardAllowedInProfile(nextEntries, prefs);
       if (!prefs.paused && dashboardAllowed && snap.adminHost && snap.adminPort > 0) {
         adminRoute = { host: snap.adminHost, port: snap.adminPort };
@@ -154,6 +157,8 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
       state.osProxyKind = prefs.lastKnownOSProxyKind;
       state.adminHost = "";
       state.adminPort = 0;
+      state.pslListed = false;
+      state.multiPenWarning = false;
       nextEntries = [];
       routes = {};
       dashboardAllowed = isDashboardAllowedInProfile(nextEntries, prefs);
@@ -198,9 +203,13 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
 
     // Always fail closed in every controllable state (including no host, zero pens,
     // paused, or all pens disabled in this profile): buildPACScript({}) routes
-    // pens.hogman.network and *.pens.hogman.network to 127.0.0.1:1 while keeping
+    // p.hogpen.network and *.p.hogpen.network to 127.0.0.1:1 while keeping
     // ordinary browsing DIRECT.
-    const pacData = buildPACScript(routes, adminRoute);
+    const isV2 = Boolean(snap && snap.v2);
+    const pacData = buildPACScript(routes, adminRoute, {
+      v2EphemeralPorts: isV2,
+      v2Only: isV2,
+    });
     await chromeApi.proxy.settings.set({
       value: {
         mode: "pac_script",
@@ -356,7 +365,7 @@ export function createChromeBackgroundController(chromeApi, opts = {}) {
   }
 
   function handleProxyError() {
-    // Wakes a sleeping worker when an unmapped *.pens.hogman.network hits fail-closed,
+    // Wakes a sleeping worker when an unmapped *.p.hogpen.network hits fail-closed,
     // throttled so repeated subresource errors do not hammer the native host.
     const now = nowFn();
     if (now - lastProxyErrorRefreshAt < proxyErrorCooldownMs) return;

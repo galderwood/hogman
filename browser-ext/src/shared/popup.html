@@ -20,11 +20,11 @@
 
 <div id="banner" class="banner" role="alert" hidden></div>
 <div id="perm-row" class="banner" role="status" hidden>
-  <p>Firefox has not granted access to <code>*.pens.hogman.network</code>. Pen sites cannot be routed or blocked until permission is granted.</p>
+  <p>Firefox has not granted access to <code>*.p.hogpen.network</code>. Pen sites cannot be routed or blocked until permission is granted.</p>
   <button id="perm-btn" type="button">Grant host permission</button>
 </div>
 <div id="paused-row" class="banner warn" role="status" hidden>
-  Paused: pen sites (<code>*.pens.hogman.network</code>) are blocked until resumed. Ordinary browsing is unaffected.
+  Paused: pen sites (<code>*.p.hogpen.network</code>) are blocked until resumed. Ordinary browsing is unaffected.
 </div>
 <div id="override-row" class="banner warn" role="status" hidden>
   <p id="override-text"></p>
@@ -36,6 +36,9 @@
 </div>
 <div id="incognito-row" class="banner warn" role="status" hidden>
   Private Windows send pen names to public DNS unless you enable "Run in Private Windows" for Hogman in Add-ons.
+</div>
+<div id="multi-pen-warning" class="banner warn" role="status" hidden>
+  Multiple pens are enabled in this browser profile before <code>*.p.hogpen.network</code> is on the Public Suffix List. Use separate browser profiles for strict cross-pen cookie isolation.
 </div>
 
 <div class="dashboard-bar">
@@ -56,7 +59,7 @@
 </section>
 
 <footer class="ftr muted">
-  Routes enabled <code>*.pens.hogman.network</code> pens to your local <code>hogman</code> proxy; disabled pens stay blocked, and everything else goes direct (through your VPN if active).
+  Routes enabled <code>*.p.hogpen.network</code> pens to your local <code>hogman</code> proxy; disabled pens stay blocked, and everything else goes direct (through your VPN if active).
 </footer>
 
 <script type="module" src="popup.js"></script>

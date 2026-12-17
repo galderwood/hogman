@@ -1,40 +1,26 @@
-# Monthly update PRs (1st of the month at 07:00 UTC) targeting `dev` with a
-# 7-day supply-chain cooldown (superseding hogman#33). Dependabot security
-# updates remain enabled on `main` with no cooldown.
+# Weekly update PRs (Mondays at 07:00 UTC) targeting `dev` with a 7-day
+# supply-chain cooldown. Dependabot security updates remain enabled on `main`
+# with no cooldown.
 version: 2
 updates:
-  - package-ecosystem: gomod
-    directories: ["/core", "/core/test/testdns"]
+  - package-ecosystem: cargo
+    directory: "/"
     target-branch: dev
     schedule:
-      interval: monthly
+      interval: weekly
+      day: monday
       time: "07:00"
     cooldown:
       default-days: 7
     groups:
-      go: { patterns: ["*"] }
+      rust:
+        patterns: ["*"]
   - package-ecosystem: docker
-    directories: ["/core/join", "/core/registrar"]
+    directory: "/deploy/sidecar"
     target-branch: dev
     schedule:
-      interval: monthly
-      time: "07:00"
-    cooldown:
-      default-days: 7
-  # The pens' runtime images (Headscale, Caddy) in compose.
-  - package-ecosystem: docker-compose
-    directory: "/core"
-    target-branch: dev
-    schedule:
-      interval: monthly
-      time: "07:00"
-    cooldown:
-      default-days: 7
-  - package-ecosystem: gradle
-    directory: "/mobile/android"
-    target-branch: dev
-    schedule:
-      interval: monthly
+      interval: weekly
+      day: monday
       time: "07:00"
     cooldown:
       default-days: 7
@@ -42,7 +28,11 @@ updates:
     directory: "/"
     target-branch: dev
     schedule:
-      interval: monthly
+      interval: weekly
+      day: monday
       time: "07:00"
     cooldown:
       default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

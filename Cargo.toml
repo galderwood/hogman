@@ -1,0 +1,92 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hogman-dag",
+    "crates/hogman-net",
+    "crates/hogman-acme",
+    "crates/hogman-cli",
+    "crates/hogman-hostd",
+    "crates/hogman-mobile",
+    "crates/hogman-registry",
+    "crates/hogman-relay",
+]
+
+[workspace.package]
+version = "2.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.91"
+license = "AGPL-3.0-only"
+repository = "https://github.com/galderwood/hogman"
+publish = false
+
+[workspace.lints.rust]
+missing_debug_implementations = "warn"
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+# Internal workspace crates
+hogman-dag = { path = "crates/hogman-dag" }
+hogman-net = { path = "crates/hogman-net" }
+hogman-acme = { path = "crates/hogman-acme" }
+
+# Direct-first QUIC transport & relay (aligned 1.7.0 family, single noq stack)
+iroh = { version = "1.7.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier", "fast-apple-datapath", "metrics"] }
+iroh-relay = { version = "1.7.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier", "metrics"] }
+noq = { version = "1.7.0", default-features = false, features = ["aws-lc-rs", "rustls", "runtime-tokio", "platform-verifier"] }
+
+# Cryptography (post-quantum hybrid ML-KEM-768 + X25519 via aws-lc-rs)
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc", "ring-io", "ring-sig-verify"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "rand_core", "zeroize"] }
+blake3 = "1.8.9"
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "getrandom", "rand_core", "zeroize"] }
+bip39 = { version = "3.0.0", default-features = false, features = ["std", "zeroize"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+subtle = "2.6.1"
+rand = "0.10.5"
+
+# Serialization & encoding
+ciborium = "0.2.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_bytes = "0.11.19"
+data-encoding = "2.11.1"
+hex = "0.4.3"
+bytes = "1.12.2"
+url = { version = "2.5.9", features = ["serde"] }
+
+# Async runtime, HTTP, WebSockets & TLS
+tokio = { version = "1.54.2", features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+tokio-util = { version = "0.7.20", features = ["io", "codec", "rt"] }
+futures-util = "0.3.34"
+http = "1.6.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["http1", "http2", "client", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "http1", "http2", "server", "server-auto", "client", "client-legacy"] }
+axum = { version = "0.8.9", features = ["ws", "json", "http1", "http2"] }
+tokio-websockets = { version = "0.13.4", default-features = false, features = ["aws_lc_rs", "getrandom", "rand", "server", "client", "sha1_smol", "rustls-bring-your-own-connector"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "logging", "std", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
+rustls-pki-types = "1.16.0"
+rustls-pemfile = "2.2.0"
+rustls-platform-verifier = "0.7.1"
+webpki-roots = "1.0.12"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json"] }
+socket2 = "0.6.7"
+
+# ACME, storage, concurrency, sandboxing, CLI & observability
+instant-acme = { version = "0.8.6", default-features = false, features = ["aws-lc-rs", "hyper-rustls", "rcgen"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
+cap-std = "4.0.3"
+dashmap = "6.2.1"
+arc-swap = "1.9.5"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "json"] }
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+
+# Test & certificate generation helpers (strictly aws-lc-rs, no ring)
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }

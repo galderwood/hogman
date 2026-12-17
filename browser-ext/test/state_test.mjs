@@ -14,8 +14,8 @@ import {
 test("shared constants and initial state defaults", () => {
   assert.equal(NATIVE_HOST, "network.hogman.browser");
   assert.deepEqual([...HOST_PERMISSION_ORIGINS], [
-    "*://*.pens.hogman.network/*",
-    "*://pens.hogman.network/*",
+    "*://*.p.hogpen.network/*",
+    "*://p.hogpen.network/*",
   ]);
   assert.equal(STORAGE_KEYS.enabledZones, "enabledZones");
   assert.equal(STORAGE_KEYS.allowDashboard, "allowDashboard");
@@ -151,8 +151,8 @@ test("createSerializedRunner coalesces overlapping calls into one trailing rerun
 test("describePenDetail and formatErrorMessage cover all states", () => {
   assert.equal(describePenDetail({ squatted: true, port: 0, allowedByProfile: true }), "blocked (unverified port listener)");
   assert.equal(
-    describePenDetail({ deleted: true, zone: "gone.pens.hogman.network", port: 0, allowedByProfile: true }),
-    "run ~/hogman leave gone.pens.hogman.network",
+    describePenDetail({ deleted: true, zone: "gone.p.hogpen.network", port: 0, allowedByProfile: true }),
+    "run ~/hogman leave gone.p.hogpen.network",
   );
   assert.equal(describePenDetail({ squatted: false, port: 18000, allowedByProfile: false }), "blocked in this profile");
   assert.equal(describePenDetail({ squatted: false, port: 18000, allowedByProfile: true }), "127.0.0.1:18000");
@@ -165,7 +165,7 @@ test("describePenDetail and formatErrorMessage cover all states", () => {
       nativeError: "",
       proxyError: "",
       missingHostPermission: false,
-      entries: [{ zone: "gone.pens.hogman.network", routeStatus: "deleted" }],
+      entries: [{ zone: "gone.p.hogpen.network", routeStatus: "deleted" }],
     }),
     { text: "", color: "#15803d" },
   );

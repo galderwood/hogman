@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1
+# Builds the minimal FROM scratch Hogman V2 sidecar & bridge image
+# (static musl Rust binary, UID 65532:65532, zero shell, baked Mozilla CAs).
+#
+# Serves both:
+#   - `hogman-hostd sidecar --config /etc/hogman/hostd.json` (pen-facing egress)
+#   - `hogman-hostd bridge  --listen-unix /run/hogman-in/app.sock --forward-tcp 127.0.0.1:8080`
+#     (`network_mode: service:app` zero-internet Unix-socket <-> loopback-TCP forwarder)
+#
+# Build from the repository root:
+#   docker build -f deploy/sidecar/Dockerfile.sidecar -t hogman-sidecar:v2 .
+
+FROM rust:1.96.0-alpine@sha256:f87aa870663e2b57ec8c69de82c7eedf7383bee987eef7612c0359635eaadb41 AS build
+RUN apk add --no-cache musl-dev cmake make perl clang ca-certificates
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
+
+ARG TARGETARCH
+RUN set -eu; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) RUST_TARGET="x86_64-unknown-linux-musl" ;; \
+      arm64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    rustup target add "${RUST_TARGET}"; \
+    RUSTFLAGS="-C target-feature=+crt-static" \
+      cargo build --release --locked --target "${RUST_TARGET}" -p hogman-hostd --bin hogman-hostd; \
+    mkdir -p /rootfs/var/lib/hogman /rootfs/run/hogman-in /rootfs/etc/hogman /rootfs/etc/ssl/certs; \
+    cp "target/${RUST_TARGET}/release/hogman-hostd" /rootfs/hogman-hostd; \
+    chmod 0555 /rootfs/hogman-hostd; \
+    cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt; \
+    date -u +%s > /rootfs/etc/ssl/certs/ca-certificates.timestamp; \
+    chmod 0444 /rootfs/etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.timestamp; \
+    printf 'nonroot:x:65532:65532:nonroot:/nonexistent:/sbin/nologin\n' > /rootfs/etc/passwd; \
+    printf 'nonroot:x:65532:\n' > /rootfs/etc/group; \
+    chown -R 65532:65532 /rootfs/var/lib/hogman /rootfs/run/hogman-in /rootfs/etc/hogman; \
+    chmod 0700 /rootfs/var/lib/hogman /rootfs/run/hogman-in /rootfs/etc/hogman
+
+FROM scratch
+COPY --from=build /rootfs/ /
+USER 65532:65532
+ENTRYPOINT ["/hogman-hostd"]

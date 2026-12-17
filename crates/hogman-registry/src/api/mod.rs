@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::relay_sync::RelaySyncService;
 pub use crate::store::{
-    DEFAULT_ENTRIES_PAGE_LIMIT, EntriesResponse, MAX_ENTRIES_PAGE_BYTES, MAX_ENTRIES_PAGE_LIMIT,
+    DEFAULT_ENTRIES_PAGE_LIMIT, DirectorySnapshotMeta, DirectoryUpdateEvent, EntriesResponse,
+    MAX_DIRECTORY_BODY_BYTES, MAX_ENTRIES_PAGE_BYTES, MAX_ENTRIES_PAGE_LIMIT,
 };
 use crate::store::{RegistryStore, WrapUpload};
 use crate::{PlanTier, sha256_bytes, unix_now_secs};
@@ -51,8 +52,9 @@ use handlers::{
 };
 use rate_limit::{GenesisRateLimiter, NonceCache, SseConnectionTracker};
 use resources::{
-    handle_get_checkpoint, handle_get_invite, handle_get_wrap, handle_list_revocation_acks,
-    handle_put_revocation_ack, handle_register_invite, handle_submit_invite,
+    handle_get_checkpoint, handle_get_directory, handle_get_invite, handle_get_wrap,
+    handle_list_revocation_acks, handle_put_directory, handle_put_revocation_ack,
+    handle_register_invite, handle_submit_invite,
 };
 use watch::handle_watch_sse;
 
@@ -345,6 +347,11 @@ pub fn build_public_router(state: PublicApiState) -> Router {
         .route(
             "/v2/pens/{group_id}/checkpoints/{blob_hash}",
             get(handle_get_checkpoint),
+        )
+        .route(
+            "/v2/pens/{group_id}/directory",
+            put(handle_put_directory.layer(DefaultBodyLimit::max(MAX_DIRECTORY_BODY_BYTES)))
+                .get(handle_get_directory),
         )
         .route(
             "/v2/pens/{group_id}/revocation-ack",

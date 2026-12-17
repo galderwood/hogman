@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use hogman_acme::ShareFqdn;
-use hogman_dag::SubPenId;
+use hogman_dag::{ScopeSalt, SubPenId};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -64,6 +64,9 @@ pub enum ShareScope {
         subpen_id: SubPenId,
         /// Local human slug matching the middle label of `<share>--<subpen>--<pen>.<apex>`.
         subpen_slug: String,
+        /// Optional 32-byte Sub-Pen `dns_scope_commit` salt required for Sub-Pen ACME issuance.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_salt: Option<ScopeSalt>,
     },
 }
 

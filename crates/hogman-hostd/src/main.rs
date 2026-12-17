@@ -10,8 +10,10 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use hogman_acme::AcmeStorage;
 use hogman_hostd::HostdServer;
-use hogman_hostd::acl::load_authority_log_from_file_with_pin;
-use hogman_hostd::config::HostdConfig;
+use hogman_hostd::acl::{
+    bootstrap_authority_log_from_registry, load_authority_log_from_file_with_pin,
+};
+use hogman_hostd::config::{HostdConfig, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::{
     DEFAULT_BRIDGE_MAX_CONNS, SIDECAR_UID, UnixPeerCredPolicy, UnixSocketAccessMode,
@@ -151,13 +153,34 @@ async fn run_hostd(
     let Some(log_path) = cfg.authority_log_path.clone() else {
         bail!("config must set authority_log_path pointing to persisted Layer-0 authority log");
     };
-    let (authority_state, _, disk_min_owner_epoch) = load_authority_log_from_file_with_pin(
-        &log_path,
-        &expected_genesis_hash,
-        &expected_pk_owner,
-        cfg.min_owner_epoch,
-    )
-    .with_context(|| format!("failed to load authority log {}", log_path.display()))?;
+    let (authority_state, disk_min_owner_epoch) = if log_path.exists() {
+        let (state, _, min_epoch) = load_authority_log_from_file_with_pin(
+            &log_path,
+            &expected_genesis_hash,
+            &expected_pk_owner,
+            cfg.min_owner_epoch,
+        )
+        .with_context(|| format!("failed to load authority log {}", log_path.display()))?;
+        (state, min_epoch)
+    } else if cfg.registry_watch.is_some() {
+        info!(
+            path = %log_path.display(),
+            "authority log not found on disk; bootstrapping pinned Layer-0 authority log from registry"
+        );
+        bootstrap_authority_log_from_registry(&cfg, &log_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to bootstrap authority log {} from registry",
+                    log_path.display()
+                )
+            })?
+    } else {
+        bail!(
+            "authority log {} does not exist and registry_watch is not configured for cold-start bootstrap",
+            log_path.display()
+        );
+    };
     cfg.min_owner_epoch = cfg.min_owner_epoch.max(disk_min_owner_epoch);
 
     let cert_resolver = ShareCertResolver::new();
@@ -165,10 +188,18 @@ async fn run_hostd(
         let storage = AcmeStorage::open(acme_dir)
             .with_context(|| format!("failed to open ACME storage {}", acme_dir.display()))?;
         for share in &cfg.shares {
+            if matches!(share.target, UpstreamTarget::Game { .. }) {
+                continue;
+            }
             if let Some(stored) = storage.load_cert(&share.fqdn)? {
                 let certified_key =
                     hogman_acme::build_certified_key(&stored.cert_pem, &stored.key_pem)?;
                 cert_resolver.insert_cert(&share.fqdn, certified_key);
+            } else if cfg.acme.is_some() {
+                info!(
+                    fqdn = %share.fqdn,
+                    "no cached single-SAN certificate yet; background ACME worker will issue once Layer-0 CertGrant is active"
+                );
             } else {
                 warn!("no cached single-SAN certificate found in ACME storage for configured share");
                 debug!(

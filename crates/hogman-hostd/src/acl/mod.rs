@@ -16,6 +16,7 @@
 //!    - No concurrent kick can EVER race past registration.
 
 mod apply;
+mod bootstrap;
 mod controller;
 mod persistence;
 mod push;
@@ -39,8 +40,10 @@ pub use push::{
     read_bounded_frame_into, send_direct_log_push,
 };
 pub use registry_watch::{
-    DEFAULT_REGISTRY_ENTRIES_PAGE_LIMIT, refetch_entries_from_registry,
-    refetch_entries_from_registry_with_limit, spawn_registry_watch_loop,
+    DEFAULT_REGISTRY_ENTRIES_PAGE_LIMIT, MAX_TOTAL_BOOTSTRAP_BYTES, MAX_TOTAL_BOOTSTRAP_ENTRIES,
+    bootstrap_authority_log_from_registry, bootstrap_authority_log_from_registry_with_limit,
+    refetch_entries_from_registry, refetch_entries_from_registry_with_limit,
+    spawn_registry_watch_loop,
 };
 pub use session::{
     AclScope, ApplyOutcome, ConnectionCloser, HOSTD_CLOSE_CODE_FROZEN, HOSTD_CLOSE_CODE_REVOKED,

@@ -1,0 +1,1438 @@
+//! End-to-end integration tests for `hogman-hostd` background ACME worker,
+//! `AclBackedNs1Client`, live `state_rev_rx` wakeup, zero-backoff missing-grant preflight,
+//! and live `ShareCertResolver` hot-reload without restarting `hostd`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use hogman_acme::ns1::{IssuedCertRequest, TxtRecordRequest};
+use hogman_acme::{AcmeStorage, HostPoP, Ns1Action, compute_chain_pem_digest, verify_host_pop};
+use hogman_dag::{
+    AuthorityState, CertGrantScope, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+    GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId,
+    HybridKemKeyPair, IssueCertGrantOp, LogOp, PROTOCOL_VERSION, ScopeSalt, SigAlg, SignedLogEntry,
+    SubPenId, UnsignedLogEntry, WrapAlg, compute_dns_scope_commit, compute_key_commit,
+    encrypt_directory, sign_acme_root_grant, sign_acme_subpen_delegation, sign_acme_subpen_grant,
+    sign_device_pop, wrap_gmk,
+};
+use hogman_hostd::acl::AclController;
+use hogman_hostd::acme_worker::{AcmeWorkerParams, spawn_acme_worker};
+use hogman_hostd::config::{
+    AcmeHostdConfig, GameProtocol, SetCookieGuardMode, ShareConfig, ShareScope, UpstreamTarget,
+};
+use hogman_hostd::http_proxy::ShareCertResolver;
+use hogman_hostd::ssrf::IdentityHeaderConfig;
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, IsCa, Issuer, KeyIdMethod, KeyPair,
+    PKCS_ECDSA_P256_SHA256, SerialNumber,
+};
+use rustls::ServerConfig;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+const TEST_APEX: &str = "pens.example";
+
+// ---------------------------------------------------------------------------
+// Test PKI & Minimal HTTPS/1.1 Server Harness
+// ---------------------------------------------------------------------------
+
+struct TestPki {
+    ca_pem: String,
+    ca_pem_path: PathBuf,
+    ca_issuer: Issuer<'static, KeyPair>,
+    server_tls_config: Arc<ServerConfig>,
+    temp_dir: PathBuf,
+}
+
+impl TestPki {
+    fn new(name: &str) -> Self {
+        hogman_net::ensure_crypto_provider();
+        let mut rand_buf = [0u8; 6];
+        rustls::crypto::aws_lc_rs::default_provider()
+            .secure_random
+            .fill(&mut rand_buf)
+            .unwrap();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "hogman-hostd-acme-worker-{name}-{}",
+            hex::encode(rand_buf)
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_identifier_method = KeyIdMethod::PreSpecified(vec![0xCA, 0xFE, 0xBA, 0xBE]);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+
+        let ca_pem_path = temp_dir.join("test-root-ca.pem");
+        fs::write(&ca_pem_path, &ca_pem).unwrap();
+
+        let mut issuer_params = CertificateParams::default();
+        issuer_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        issuer_params.key_identifier_method =
+            KeyIdMethod::PreSpecified(vec![0xCA, 0xFE, 0xBA, 0xBE]);
+        let ca_issuer = Issuer::new(issuer_params, ca_key);
+
+        let srv_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut srv_params = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        srv_params.distinguished_name = DistinguishedName::new();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+        let cert_chain = vec![
+            CertificateDer::from(srv_cert.der().to_vec()),
+            CertificateDer::from(ca_cert.der().to_vec()),
+        ];
+        let key_der = PrivateKeyDer::Pkcs8(srv_key.serialize_der().into());
+        let server_tls_config = Arc::new(
+            ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, key_der)
+            .unwrap(),
+        );
+
+        Self {
+            ca_pem,
+            ca_pem_path,
+            ca_issuer,
+            server_tls_config,
+            temp_dir,
+        }
+    }
+
+    fn issue_leaf_from_csr_pem(&self, csr_der: &[u8], serial_num: u64) -> String {
+        struct RawP256PubKey(Vec<u8>);
+        impl rcgen::PublicKeyData for RawP256PubKey {
+            fn der_bytes(&self) -> &[u8] {
+                &self.0
+            }
+            fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+                &PKCS_ECDSA_P256_SHA256
+            }
+        }
+
+        let csr_info = hogman_acme::x509::parse_csr_sans(csr_der).unwrap();
+        let mut params = CertificateParams::new(csr_info.dns_sans).unwrap();
+        params.distinguished_name = DistinguishedName::new();
+        params.serial_number = Some(SerialNumber::from(serial_num));
+        params.use_authority_key_identifier_extension = true;
+        let pub_key = RawP256PubKey(csr_info.subject_public_key_bytes);
+        let cert = params.signed_by(&pub_key, &self.ca_issuer).unwrap();
+        format!("{}\n{}", cert.pem(), self.ca_pem)
+    }
+}
+
+impl Drop for TestPki {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+struct HttpReq {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+struct HttpResp {
+    status: u16,
+    reason: &'static str,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpResp {
+    fn json(status: u16, reason: &'static str, value: &Value) -> Self {
+        Self {
+            status,
+            reason,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: serde_json::to_vec(value).unwrap(),
+        }
+    }
+
+    fn problem(status: u16, reason: &'static str, ty: &str, detail: &str) -> Self {
+        Self {
+            status,
+            reason,
+            headers: vec![("Content-Type".into(), "application/problem+json".into())],
+            body: serde_json::to_vec(&json!({
+                "type": ty,
+                "detail": detail,
+                "status": status,
+            }))
+            .unwrap(),
+        }
+    }
+
+    fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+        self.headers.push((k.into(), v.into()));
+        self
+    }
+}
+
+async fn spawn_https_server<F>(
+    tls_cfg: Arc<ServerConfig>,
+    handler: F,
+) -> (SocketAddr, tokio::task::JoinHandle<()>)
+where
+    F: Fn(HttpReq) -> HttpResp + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(tls_cfg);
+    let handler = Arc::new(handler);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                loop {
+                    let Some(req) = read_http_request(&mut stream).await else {
+                        break;
+                    };
+                    let resp = handler(req);
+                    if write_http_response(&mut stream, &resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (addr, handle)
+}
+
+async fn read_http_request<S: AsyncReadExt + Unpin>(stream: &mut S) -> Option<HttpReq> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let header_end;
+    loop {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+    let header_str = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = header_str.split("\r\n");
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let path = parts.next()?.to_owned();
+
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse::<usize>().unwrap_or(0);
+        }
+    }
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_length);
+    Some(HttpReq { method, path, body })
+}
+
+async fn write_http_response<S: AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    resp: &HttpResp,
+) -> std::io::Result<()> {
+    let mut out = format!("HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
+    for (k, v) in &resp.headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        resp.body.len()
+    ));
+    stream.write_all(out.as_bytes()).await?;
+    stream.write_all(&resp.body).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+fn decode_base64url_nopad(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut acc = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        let val: u8 = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => break,
+            _ => panic!("invalid base64url byte {b}"),
+        };
+        acc = (acc << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    out
+}
+
+fn decode_jws_payload(body: &[u8]) -> Value {
+    let jws: Value = serde_json::from_slice(body).unwrap();
+    let payload_b64 = jws["payload"].as_str().unwrap();
+    if payload_b64.is_empty() {
+        return Value::Null;
+    }
+    let decoded = decode_base64url_nopad(payload_b64);
+    serde_json::from_slice(&decoded).unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Mock ns1 Server (Strict Ed25519 PoP + Nonce Replay + Grant Verification)
+// ---------------------------------------------------------------------------
+
+struct MockNs1State {
+    expected_group_id: String,
+    expected_host_pubkey: [u8; 32],
+    now_unix: Arc<AtomicI64>,
+    seen_nonces: HashSet<String>,
+    active_txt: HashMap<String, String>,
+    seen_grants: Vec<(String, String, Option<String>)>,
+    present_count: usize,
+    delete_count: usize,
+    issued_fqdns: Vec<String>,
+}
+
+struct MockNs1Server {
+    base_url: Url,
+    state: Arc<Mutex<MockNs1State>>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl MockNs1Server {
+    async fn start(
+        pki: &TestPki,
+        group_id: &GroupId,
+        host_pubkey: [u8; 32],
+        now_unix: Arc<AtomicI64>,
+    ) -> Self {
+        let state = Arc::new(Mutex::new(MockNs1State {
+            expected_group_id: group_id.to_hex(),
+            expected_host_pubkey: host_pubkey,
+            now_unix,
+            seen_nonces: HashSet::new(),
+            active_txt: HashMap::new(),
+            seen_grants: Vec::new(),
+            present_count: 0,
+            delete_count: 0,
+            issued_fqdns: Vec::new(),
+        }));
+
+        let st_clone = Arc::clone(&state);
+        let (addr, task) = spawn_https_server(Arc::clone(&pki.server_tls_config), move |req| {
+            let mut st = st_clone.lock().unwrap();
+            let now = st.now_unix.load(Ordering::SeqCst);
+
+            let mut verify =
+                |auth: &HostPoP, action: Ns1Action, fqdn: &str, value: &str| -> Result<(), String> {
+                    let pk = verify_host_pop(auth, action, fqdn, value, now)
+                        .map_err(|e| e.to_string())?;
+                    if pk != st.expected_host_pubkey {
+                        return Err("unexpected host_pubkey".into());
+                    }
+                    if auth.group_id != st.expected_group_id {
+                        return Err("unexpected group_id".into());
+                    }
+                    if !st.seen_nonces.insert(auth.nonce.clone()) {
+                        return Err("replayed nonce".into());
+                    }
+                    st.seen_grants.push((
+                        auth.grant_id.clone(),
+                        auth.signer_pubkey.clone(),
+                        auth.scope_salt.clone(),
+                    ));
+                    Ok(())
+                };
+
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/v1/txt") => {
+                    let body: TxtRecordRequest = serde_json::from_slice(&req.body).unwrap();
+                    if let Err(e) = verify(&body.auth, Ns1Action::PutTxt, &body.fqdn, &body.value) {
+                        return HttpResp::json(403, "Forbidden", &json!({"error": e}));
+                    }
+                    st.active_txt.insert(body.fqdn, body.value);
+                    st.present_count += 1;
+                    HttpResp::json(201, "Created", &json!({"ok": true}))
+                }
+                ("DELETE", "/v1/txt") => {
+                    let body: TxtRecordRequest = serde_json::from_slice(&req.body).unwrap();
+                    if let Err(e) =
+                        verify(&body.auth, Ns1Action::DeleteTxt, &body.fqdn, &body.value)
+                    {
+                        return HttpResp::json(403, "Forbidden", &json!({"error": e}));
+                    }
+                    st.active_txt.remove(&body.fqdn);
+                    st.delete_count += 1;
+                    HttpResp::json(204, "No Content", &json!({}))
+                }
+                ("POST", "/v1/issued") => {
+                    let body: IssuedCertRequest = serde_json::from_slice(&req.body).unwrap();
+                    let challenge_fqdn = format!("_acme-challenge.{}", body.fqdn);
+                    let digest = compute_chain_pem_digest(body.chain_pem.as_bytes());
+                    if let Err(e) =
+                        verify(&body.auth, Ns1Action::RecordIssued, &challenge_fqdn, &digest)
+                    {
+                        return HttpResp::json(403, "Forbidden", &json!({"error": e}));
+                    }
+                    st.issued_fqdns.push(body.fqdn);
+                    HttpResp::json(200, "OK", &json!({"ok": true}))
+                }
+                _ => HttpResp::json(404, "Not Found", &json!({"error": "not found"})),
+            }
+        })
+        .await;
+
+        Self {
+            base_url: Url::parse(&format!("https://{addr}")).unwrap(),
+            state,
+            _task: task,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mock ACME v2 Server (RFC 8555)
+// ---------------------------------------------------------------------------
+
+struct MockOrderRecord {
+    fqdn: String,
+    status: String,
+    authz_status: String,
+    cert_pem: Option<String>,
+}
+
+struct MockAcmeState {
+    base_url: String,
+    fail_new_order: bool,
+    directory_requests: usize,
+    account_count: usize,
+    order_count: usize,
+    next_order_id: usize,
+    next_serial: u64,
+    orders: HashMap<usize, MockOrderRecord>,
+    ns1_state: Arc<Mutex<MockNs1State>>,
+    txt_seen_at_validation: Vec<String>,
+}
+
+struct MockAcmeServer {
+    directory_url: Url,
+    state: Arc<Mutex<MockAcmeState>>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl MockAcmeServer {
+    async fn start(
+        pki: Arc<TestPki>,
+        ns1_state: Arc<Mutex<MockNs1State>>,
+        fail_new_order: bool,
+    ) -> Self {
+        let state = Arc::new(Mutex::new(MockAcmeState {
+            base_url: String::new(),
+            fail_new_order,
+            directory_requests: 0,
+            account_count: 0,
+            order_count: 0,
+            next_order_id: 1,
+            next_serial: 5000,
+            orders: HashMap::new(),
+            ns1_state,
+            txt_seen_at_validation: Vec::new(),
+        }));
+        let nonce_counter = Arc::new(AtomicUsize::new(1));
+        let st_clone = Arc::clone(&state);
+        let pki_clone = Arc::clone(&pki);
+
+        let (addr, task) = spawn_https_server(Arc::clone(&pki.server_tls_config), move |req| {
+            let nonce = format!("nonce-{}", nonce_counter.fetch_add(1, Ordering::SeqCst));
+            let mut st = st_clone.lock().unwrap();
+            let base = st.base_url.clone();
+
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/directory") => {
+                    st.directory_requests += 1;
+                    HttpResp::json(
+                        200,
+                        "OK",
+                        &json!({
+                            "newNonce": format!("{base}/new-nonce"),
+                            "newAccount": format!("{base}/new-account"),
+                            "newOrder": format!("{base}/new-order"),
+                        }),
+                    )
+                }
+                ("HEAD", "/new-nonce") => HttpResp {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![("Replay-Nonce".into(), nonce)],
+                    body: Vec::new(),
+                },
+                ("POST", "/new-account") => {
+                    st.account_count += 1;
+                    let acct_url = format!("{base}/acct/{}", st.account_count);
+                    HttpResp::json(201, "Created", &json!({"status": "valid"}))
+                        .with_header("Location", acct_url)
+                        .with_header("Replay-Nonce", nonce)
+                }
+                ("POST", "/new-order") => {
+                    st.order_count += 1;
+                    if st.fail_new_order {
+                        return HttpResp::problem(
+                            400,
+                            "Bad Request",
+                            "urn:ietf:params:acme:error:malformed",
+                            "simulated CA order rejection",
+                        )
+                        .with_header("Replay-Nonce", nonce);
+                    }
+                    let payload = decode_jws_payload(&req.body);
+                    let fqdn = payload["identifiers"][0]["value"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    let oid = st.next_order_id;
+                    st.next_order_id += 1;
+                    st.orders.insert(
+                        oid,
+                        MockOrderRecord {
+                            fqdn,
+                            status: "pending".into(),
+                            authz_status: "pending".into(),
+                            cert_pem: None,
+                        },
+                    );
+                    HttpResp::json(
+                        201,
+                        "Created",
+                        &json!({
+                            "status": "pending",
+                            "authorizations": [format!("{base}/authz/{oid}")],
+                            "finalize": format!("{base}/finalize/{oid}"),
+                        }),
+                    )
+                    .with_header("Location", format!("{base}/order/{oid}"))
+                    .with_header("Replay-Nonce", nonce)
+                }
+                ("POST", p) if p.starts_with("/authz/") => {
+                    let oid: usize = p.trim_start_matches("/authz/").parse().unwrap();
+                    let ord = st.orders.get(&oid).unwrap();
+                    HttpResp::json(
+                        200,
+                        "OK",
+                        &json!({
+                            "identifier": { "type": "dns", "value": ord.fqdn },
+                            "status": ord.authz_status,
+                            "challenges": [{
+                                "type": "dns-01",
+                                "url": format!("{base}/chall/{oid}"),
+                                "status": "pending",
+                                "token": format!("tok-worker-{oid}-0123456789abcdef"),
+                            }],
+                        }),
+                    )
+                    .with_header("Replay-Nonce", nonce)
+                }
+                ("POST", p) if p.starts_with("/chall/") => {
+                    let oid: usize = p.trim_start_matches("/chall/").parse().unwrap();
+                    let fqdn = st.orders.get(&oid).unwrap().fqdn.clone();
+                    let challenge_name = format!("_acme-challenge.{fqdn}");
+                    let txt_live = st
+                        .ns1_state
+                        .lock()
+                        .unwrap()
+                        .active_txt
+                        .contains_key(&challenge_name);
+                    if txt_live {
+                        st.txt_seen_at_validation.push(challenge_name);
+                    }
+                    let ord = st.orders.get_mut(&oid).unwrap();
+                    ord.status = "ready".into();
+                    ord.authz_status = "valid".into();
+                    HttpResp::json(
+                        200,
+                        "OK",
+                        &json!({
+                            "type": "dns-01",
+                            "url": format!("{base}/chall/{oid}"),
+                            "status": "valid",
+                            "token": format!("tok-worker-{oid}-0123456789abcdef"),
+                        }),
+                    )
+                    .with_header("Replay-Nonce", nonce)
+                }
+                ("POST", p) if p.starts_with("/order/") => {
+                    let oid: usize = p.trim_start_matches("/order/").parse().unwrap();
+                    let ord = st.orders.get(&oid).unwrap();
+                    let mut body = json!({
+                        "status": ord.status,
+                        "authorizations": [format!("{base}/authz/{oid}")],
+                        "finalize": format!("{base}/finalize/{oid}"),
+                    });
+                    if ord.cert_pem.is_some() {
+                        body["certificate"] = json!(format!("{base}/cert/{oid}"));
+                    }
+                    HttpResp::json(200, "OK", &body).with_header("Replay-Nonce", nonce)
+                }
+                ("POST", p) if p.starts_with("/finalize/") => {
+                    let oid: usize = p.trim_start_matches("/finalize/").parse().unwrap();
+                    let payload = decode_jws_payload(&req.body);
+                    let csr_der = decode_base64url_nopad(payload["csr"].as_str().unwrap());
+                    let serial = st.next_serial;
+                    st.next_serial += 1;
+                    let cert_pem = pki_clone.issue_leaf_from_csr_pem(&csr_der, serial);
+                    let ord = st.orders.get_mut(&oid).unwrap();
+                    ord.status = "valid".into();
+                    ord.cert_pem = Some(cert_pem);
+                    HttpResp::json(
+                        200,
+                        "OK",
+                        &json!({
+                            "status": "valid",
+                            "authorizations": [format!("{base}/authz/{oid}")],
+                            "finalize": format!("{base}/finalize/{oid}"),
+                            "certificate": format!("{base}/cert/{oid}"),
+                        }),
+                    )
+                    .with_header("Replay-Nonce", nonce)
+                }
+                ("POST", p) if p.starts_with("/cert/") => {
+                    let oid: usize = p.trim_start_matches("/cert/").parse().unwrap();
+                    let pem = st.orders.get(&oid).unwrap().cert_pem.clone().unwrap();
+                    HttpResp {
+                        status: 200,
+                        reason: "OK",
+                        headers: vec![
+                            (
+                                "Content-Type".into(),
+                                "application/pem-certificate-chain".into(),
+                            ),
+                            ("Replay-Nonce".into(), nonce),
+                        ],
+                        body: pem.into_bytes(),
+                    }
+                }
+                _ => HttpResp::json(404, "Not Found", &json!({"error": "not found"})),
+            }
+        })
+        .await;
+
+        let base_url = format!("https://{addr}");
+        state.lock().unwrap().base_url = base_url.clone();
+
+        Self {
+            directory_url: Url::parse(&format!("{base_url}/directory")).unwrap(),
+            state,
+            _task: task,
+        }
+    }
+}
+
+fn make_test_pen(
+    owner_sk: &Ed25519SecretKey,
+    host_sk: &Ed25519SecretKey,
+) -> (GroupId, AuthorityState) {
+    let (group_id, rec) = GeneratedRecoveryBundle::generate_for_genesis(
+        &owner_sk.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let host_pk = host_sk.public_key();
+    let host_kem = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+    let host_ek = host_kem.public_key().unwrap();
+    let host_pop = sign_device_pop(host_sk, &group_id, &host_ek).unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let genesis: SignedLogEntry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: owner_sk.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec.ek_recovery.clone(),
+            enc_dk_recovery: rec.enc_dk_recovery.clone(),
+            initial_device_pubkey: host_pk,
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: host_ek.clone(),
+            initial_device_pop: host_pop,
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_pk).unwrap(),
+            recovery_wrap: wrap_gmk(&gmk, &rec.ek_recovery, &group_id, 1, 1, &rec.pk_recovery)
+                .unwrap(),
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+            directory: encrypt_directory(
+                &gmk,
+                &group_id,
+                1,
+                1,
+                1,
+                &owner_sk.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+        })),
+    }
+    .sign(owner_sk)
+    .unwrap();
+    let state = AuthorityState::from_genesis(genesis).unwrap();
+    (group_id, state)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn acme_worker_waits_for_grant_without_backoff_then_wakes_and_hot_reloads_live() {
+    let pki = Arc::new(TestPki::new("live-wake"));
+    let storage_dir = pki.temp_dir.join("acme-storage");
+    let now_unix = Arc::new(AtomicI64::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64,
+    ));
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let (group_id, mut mirror_state) = make_test_pen(&owner_sk, &host_sk);
+
+    let acl = AclController::new(mirror_state.clone(), host_pk, Some(host_sk.clone())).unwrap();
+    let cert_resolver = ShareCertResolver::new();
+
+    let ns1 = MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_unix)).await;
+    let acme = MockAcmeServer::start(Arc::clone(&pki), Arc::clone(&ns1.state), false).await;
+
+    // Pre-populate a stale certificate directory for a deleted share to verify startup GC.
+    let stale_dir = storage_dir.join("certs").join("stale--mypen.pens.example");
+    fs::create_dir_all(&stale_dir).unwrap();
+    fs::write(stale_dir.join("meta.json"), b"{}").unwrap();
+
+    let root_fqdn = "app--mypen.pens.example";
+    let subpen_fqdn = "dash--ops--mypen.pens.example";
+    let game_fqdn = "mc--mypen.pens.example";
+    let subpen_id = SubPenId([0x55; 16]);
+    let scope_salt = ScopeSalt([0x99; 32]);
+
+    let shares = vec![
+        ShareConfig {
+            fqdn: root_fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: Url::parse("http://127.0.0.1:8080").unwrap(),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        },
+        ShareConfig {
+            fqdn: subpen_fqdn.to_owned(),
+            scope: ShareScope::SubPen {
+                subpen_id,
+                subpen_slug: "ops".to_owned(),
+                scope_salt: Some(scope_salt),
+            },
+            target: UpstreamTarget::Http {
+                url: Url::parse("http://127.0.0.1:8081").unwrap(),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        },
+        ShareConfig {
+            fqdn: game_fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Game {
+                protocol: GameProtocol::TcpUdp,
+                target: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25565),
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        },
+    ];
+
+    let acme_cfg = AcmeHostdConfig {
+        ns1_url: ns1.base_url.clone(),
+        directory_url: Some(acme.directory_url.clone()),
+        fallback_directory_url: None,
+        disable_gts_fallback: true,
+        contact_email: Some("mailto:ops@example.com".to_owned()),
+        custom_root_pem_path: Some(pki.ca_pem_path.clone()),
+        // Long 1-hour interval proves wakeup is driven by `state_rev_rx`, NOT polling!
+        renewal_check_interval_secs: 3_600,
+        propagation_delay_ms: 0,
+    };
+
+    let cancel = CancellationToken::new();
+    let now_clk = Arc::clone(&now_unix);
+    let worker_handle = spawn_acme_worker(
+        AcmeWorkerParams {
+            acl: Arc::clone(&acl),
+            cert_resolver: Arc::clone(&cert_resolver),
+            pen_apex: TEST_APEX.to_owned(),
+            storage_dir: storage_dir.clone(),
+            acme_config: acme_cfg,
+            shares,
+            host_secret_key_bytes: *host_sk.as_bytes(),
+            allow_insecure_http: false,
+            clock: Some(Arc::new(move || now_clk.load(Ordering::SeqCst))),
+        },
+        cancel.clone(),
+    )
+    .expect("ACME worker must start cleanly");
+
+    // Startup GC must have removed the stale deleted-share directory.
+    assert!(
+        !stale_dir.exists(),
+        "startup gc_deleted_shares must remove stale deleted share cert dir"
+    );
+
+    // Phase 1: Wait briefly while NO CertGrant exists -> ZERO ACME requests & ZERO retry.json!
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    {
+        let acme_st = acme.state.lock().unwrap();
+        assert_eq!(
+            acme_st.directory_requests, 0,
+            "missing grant MUST NOT contact ACME CA"
+        );
+        assert_eq!(acme_st.order_count, 0);
+    }
+    assert_eq!(ns1.state.lock().unwrap().present_count, 0);
+    assert!(
+        !storage_dir.join("retry.json").exists(),
+        "missing grant MUST NOT write retry.json backoff"
+    );
+    assert!(!cert_resolver.has_cert(root_fqdn));
+    assert!(!cert_resolver.has_cert(subpen_fqdn));
+
+    // Phase 2: Dynamically apply Root-Pen IssueCertGrant -> immediate wakeup & live hot-reload!
+    let now_val = now_unix.load(Ordering::SeqCst);
+    let root_grant_id = GrantId([0xA1; 16]);
+    let root_exp = now_val + 86_400;
+    let issue_root = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: mirror_state.head_seq() + 1,
+        prev_hash: mirror_state.head_hash(),
+        owner_epoch: mirror_state.owner_epoch(),
+        recovery_epoch: mirror_state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: root_grant_id,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: root_exp,
+            ns1_grant_sig: sign_acme_root_grant(
+                &owner_sk,
+                &group_id,
+                mirror_state.owner_epoch(),
+                &root_grant_id,
+                &host_pk,
+                root_exp,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    mirror_state.apply_entry(issue_root.clone(), None).unwrap();
+    acl.apply_log_entry(issue_root, None).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !cert_resolver.has_cert(root_fqdn)
+            || ns1.state.lock().unwrap().issued_fqdns.is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("state_rev_rx wakeup must issue and hot-reload Root-Pen cert without restart");
+
+    assert!(cert_resolver.has_cert(root_fqdn));
+    assert!(
+        !cert_resolver.has_cert(game_fqdn),
+        "UpstreamTarget::Game shares MUST NEVER receive ACME TLS certs"
+    );
+    assert!(
+        !cert_resolver.has_cert(subpen_fqdn),
+        "Sub-Pen share must still wait for Sub-Pen CertGrant"
+    );
+    assert!(
+        !storage_dir.join("retry.json").exists(),
+        "Sub-Pen share waiting for grant must NOT write retry.json"
+    );
+
+    // Phase 3: Dynamically establish Sub-Pen commitment + issue Sub-Pen CertGrant!
+    let dns_scope_commit = compute_dns_scope_commit(&group_id, "ops", &scope_salt).unwrap();
+    let grant_admin = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: mirror_state.head_seq() + 1,
+        prev_hash: mirror_state.head_hash(),
+        owner_epoch: mirror_state.owner_epoch(),
+        recovery_epoch: mirror_state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
+            subpen_id,
+            device_pubkey: host_pk,
+            dns_scope_commit,
+            ns1_delegation_sig: sign_acme_subpen_delegation(
+                &owner_sk,
+                &group_id,
+                mirror_state.owner_epoch(),
+                &subpen_id,
+                &host_pk,
+                &dns_scope_commit,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    mirror_state.apply_entry(grant_admin.clone(), None).unwrap();
+    acl.apply_log_entry(grant_admin, None).await.unwrap();
+
+    let sub_grant_id = GrantId([0xB2; 16]);
+    let sub_exp = now_val + 86_400;
+    let issue_sub = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: mirror_state.head_seq() + 1,
+        prev_hash: mirror_state.head_hash(),
+        owner_epoch: mirror_state.owner_epoch(),
+        recovery_epoch: mirror_state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: sub_grant_id,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::SubPen {
+                subpen_id,
+                dns_scope_commit,
+            },
+            expires_at_unix: sub_exp,
+            ns1_grant_sig: sign_acme_subpen_grant(
+                &owner_sk,
+                &group_id,
+                mirror_state.owner_epoch(),
+                &sub_grant_id,
+                &host_pk,
+                &dns_scope_commit,
+                sub_exp,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    mirror_state.apply_entry(issue_sub.clone(), None).unwrap();
+    acl.apply_log_entry(issue_sub, None).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !cert_resolver.has_cert(subpen_fqdn)
+            || ns1.state.lock().unwrap().issued_fqdns.len() < 2
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("state_rev_rx wakeup must issue and hot-reload Sub-Pen cert with scope_salt");
+
+    // Verify 1 LE account per hostd, immediate TXT cleanup, and exact ns1 grants/salts.
+    {
+        let acme_st = acme.state.lock().unwrap();
+        assert_eq!(
+            acme_st.account_count, 1,
+            "ONE CertManager must reuse a single LE account across all shares"
+        );
+        assert_eq!(acme_st.order_count, 2);
+        assert_eq!(acme_st.txt_seen_at_validation.len(), 2);
+    }
+    {
+        let ns1_st = ns1.state.lock().unwrap();
+        assert_eq!(ns1_st.present_count, 2);
+        assert_eq!(ns1_st.delete_count, 2);
+        assert!(
+            ns1_st.active_txt.is_empty(),
+            "all DNS-01 TXT records must be immediately deleted after validation"
+        );
+        assert!(ns1_st.issued_fqdns.contains(&root_fqdn.to_owned()));
+        assert!(ns1_st.issued_fqdns.contains(&subpen_fqdn.to_owned()));
+        assert!(
+            ns1_st
+                .seen_grants
+                .iter()
+                .any(|(gid, _, salt)| gid == &root_grant_id.to_hex() && salt.is_none()),
+            "Root-Pen ns1 auth must carry Root-Pen grant_id and scope_salt=None"
+        );
+        assert!(
+            ns1_st.seen_grants.iter().any(|(gid, _, salt)| {
+                gid == &sub_grant_id.to_hex() && salt.as_deref() == Some(&scope_salt.to_hex())
+            }),
+            "Sub-Pen ns1 auth must carry Sub-Pen grant_id and exact scope_salt hex"
+        );
+    }
+    assert!(!cert_resolver.has_cert(game_fqdn));
+
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), worker_handle).await;
+}
+
+#[tokio::test]
+async fn acme_worker_ca_failure_records_retry_backoff_without_crashing() {
+    let pki = Arc::new(TestPki::new("backoff"));
+    let storage_dir = pki.temp_dir.join("acme-storage");
+    let now_unix = Arc::new(AtomicI64::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64,
+    ));
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let (group_id, mut state) = make_test_pen(&owner_sk, &host_sk);
+
+    // Pre-issue an active Root-Pen CertGrant so the worker immediately attempts ACME.
+    let now_val = now_unix.load(Ordering::SeqCst);
+    let gid = GrantId([0xCC; 16]);
+    let exp = now_val + 86_400;
+    let issue_root = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: gid,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: exp,
+            ns1_grant_sig: sign_acme_root_grant(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &gid,
+                &host_pk,
+                exp,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(issue_root, None).unwrap();
+
+    let acl = AclController::new(state, host_pk, Some(host_sk.clone())).unwrap();
+    let cert_resolver = ShareCertResolver::new();
+    let ns1 = MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_unix)).await;
+    let acme = MockAcmeServer::start(Arc::clone(&pki), Arc::clone(&ns1.state), true).await;
+
+    let fqdn = "fail--mypen.pens.example";
+    let acme_cfg = AcmeHostdConfig {
+        ns1_url: ns1.base_url.clone(),
+        directory_url: Some(acme.directory_url.clone()),
+        fallback_directory_url: None,
+        disable_gts_fallback: true,
+        contact_email: None,
+        custom_root_pem_path: Some(pki.ca_pem_path.clone()),
+        renewal_check_interval_secs: 60,
+        propagation_delay_ms: 0,
+    };
+
+    let cancel = CancellationToken::new();
+    let now_clk = Arc::clone(&now_unix);
+    let worker_handle = spawn_acme_worker(
+        AcmeWorkerParams {
+            acl: Arc::clone(&acl),
+            cert_resolver: Arc::clone(&cert_resolver),
+            pen_apex: TEST_APEX.to_owned(),
+            storage_dir: storage_dir.clone(),
+            acme_config: acme_cfg,
+            shares: vec![ShareConfig {
+                fqdn: fqdn.to_owned(),
+                scope: ShareScope::RootPen,
+                target: UpstreamTarget::Http {
+                    url: Url::parse("http://127.0.0.1:8080").unwrap(),
+                    upstream_host: None,
+                },
+                identity_headers: IdentityHeaderConfig::default(),
+                set_cookie_guard: SetCookieGuardMode::Strip,
+            }],
+            host_secret_key_bytes: *host_sk.as_bytes(),
+            allow_insecure_http: false,
+            clock: Some(Arc::new(move || now_clk.load(Ordering::SeqCst))),
+        },
+        cancel.clone(),
+    )
+    .unwrap();
+
+    let storage = AcmeStorage::open(&storage_dir).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(rs) = storage.load_retry_state()
+                && rs.entries.get(fqdn).is_some_and(|e| e.failures >= 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("CA order failure must persist retry.json backoff");
+
+    let rs = storage.load_retry_state().unwrap();
+    let entry = rs.entries.get(fqdn).unwrap();
+    assert!(entry.next_attempt_unix > now_val);
+    assert!(
+        !worker_handle.is_finished(),
+        "ACME CA error must not crash the background worker"
+    );
+    assert!(!cert_resolver.has_cert(fqdn));
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), worker_handle)
+        .await
+        .expect("worker must exit cleanly on cancel")
+        .expect("worker task must not panic");
+}
+
+#[tokio::test]
+async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restarts() {
+    use hogman_hostd::HostdServer;
+    use hogman_hostd::config::HostdConfig;
+    use hogman_hostd::sidecar::CaBundleConfig;
+    use hogman_hostd::ssrf::UpstreamPolicy;
+
+    let pki = Arc::new(TestPki::new("hostd-server-run"));
+    let storage_dir = pki.temp_dir.join("acme-storage");
+    let now_unix = Arc::new(AtomicI64::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64,
+    ));
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let (group_id, mut state) = make_test_pen(&owner_sk, &host_sk);
+
+    let ns1 = MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_unix)).await;
+    let acme = MockAcmeServer::start(Arc::clone(&pki), Arc::clone(&ns1.state), false).await;
+
+    let fqdn = "web--mypen.pens.example";
+    let cfg = HostdConfig {
+        group_id,
+        pen_apex: TEST_APEX.to_owned(),
+        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(state.genesis_hash()),
+        pinned_pk_owner: Some(owner_sk.public_key()),
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: false,
+        bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+        authority_log_path: None,
+        acme_storage_dir: Some(storage_dir.clone()),
+        acme: Some(AcmeHostdConfig {
+            ns1_url: ns1.base_url.clone(),
+            directory_url: Some(acme.directory_url.clone()),
+            fallback_directory_url: None,
+            disable_gts_fallback: true,
+            contact_email: Some("mailto:ops@example.com".to_owned()),
+            custom_root_pem_path: Some(pki.ca_pem_path.clone()),
+            renewal_check_interval_secs: 3_600,
+            propagation_delay_ms: 0,
+        }),
+        registry_watch: None,
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: vec![ShareConfig {
+            fqdn: fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: Url::parse("http://127.0.0.1:8080").unwrap(),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        }],
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+    };
+
+    // Start HostdServer with empty ShareCertResolver and no CertGrant yet.
+    let server1 = HostdServer::start(cfg.clone(), state.clone(), ShareCertResolver::new())
+        .await
+        .unwrap();
+    let cancel1 = CancellationToken::new();
+    let run1 = {
+        let srv = Arc::clone(&server1);
+        let c = cancel1.clone();
+        tokio::spawn(async move { srv.run(c).await })
+    };
+
+    // Issue Root-Pen CertGrant dynamically while HostdServer is running.
+    let now_val = now_unix.load(Ordering::SeqCst);
+    let gid = GrantId([0xDD; 16]);
+    let exp = now_val + 86_400;
+    let issue_root = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: gid,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: exp,
+            ns1_grant_sig: sign_acme_root_grant(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &gid,
+                &host_pk,
+                exp,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(issue_root.clone(), None).unwrap();
+    server1.acl().apply_log_entry(issue_root, None).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !server1.http_proxy().cert_resolver().has_cert(fqdn) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("HostdServer::run ACME worker must issue and hot-swap cert into ShareCertResolver");
+
+    assert_eq!(acme.state.lock().unwrap().order_count, 1);
+    cancel1.cancel();
+    tokio::time::timeout(Duration::from_secs(5), run1)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // Restart a fresh HostdServer with an EMPTY ShareCertResolver against the same storage_dir:
+    // the worker must load the cached valid cert into ShareCertResolver with ZERO new ACME orders!
+    let server2 = HostdServer::start(cfg, state, ShareCertResolver::new())
+        .await
+        .unwrap();
+    let cancel2 = CancellationToken::new();
+    let run2 = {
+        let srv = Arc::clone(&server2);
+        let c = cancel2.clone();
+        tokio::spawn(async move { srv.run(c).await })
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !server2.http_proxy().cert_resolver().has_cert(fqdn) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("restarted HostdServer ACME worker must load cached UpToDate cert into ShareCertResolver");
+
+    assert_eq!(
+        acme.state.lock().unwrap().order_count,
+        1,
+        "cached UpToDate cert must be loaded without creating a second ACME order"
+    );
+    cancel2.cancel();
+    tokio::time::timeout(Duration::from_secs(5), run2)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn acme_worker_never_reopens_custom_root_pem_path_after_startup_validation() {
+    let pki = Arc::new(TestPki::new("no-toctou-pem"));
+    let now_unix = Arc::new(AtomicI64::new(1_750_000_000));
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let (group_id, mut state) = make_test_pen(&owner_sk, &host_sk);
+    let acl = AclController::new(state.clone(), host_pk, Some(host_sk.clone())).unwrap();
+    let cert_resolver = ShareCertResolver::new();
+
+    let ns1 =
+        MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_unix)).await;
+    let acme = MockAcmeServer::start(Arc::clone(&pki), Arc::clone(&ns1.state), false).await;
+
+    let fqdn = "toctou--mypen.pens.example";
+    let storage_dir = pki.temp_dir.join("acme-storage");
+    // Copy CA PEM to a dedicated file that we will DELETE right after spawn_acme_worker!
+    let ephemeral_ca_path = pki.temp_dir.join("ephemeral-ca-copy.pem");
+    std::fs::copy(&pki.ca_pem_path, &ephemeral_ca_path).unwrap();
+
+    let shares = vec![ShareConfig {
+        fqdn: fqdn.to_owned(),
+        scope: ShareScope::RootPen,
+        target: UpstreamTarget::Http {
+            url: Url::parse("http://127.0.0.1:8080").unwrap(),
+            upstream_host: None,
+        },
+        identity_headers: IdentityHeaderConfig::default(),
+        set_cookie_guard: SetCookieGuardMode::Strip,
+    }];
+
+    let acme_cfg = AcmeHostdConfig {
+        ns1_url: ns1.base_url.clone(),
+        directory_url: Some(acme.directory_url.clone()),
+        fallback_directory_url: None,
+        disable_gts_fallback: true,
+        contact_email: Some("mailto:ops@example.com".to_owned()),
+        custom_root_pem_path: Some(ephemeral_ca_path.clone()),
+        renewal_check_interval_secs: 3_600,
+        propagation_delay_ms: 0,
+    };
+
+    let cancel = CancellationToken::new();
+    let now_clk = Arc::clone(&now_unix);
+    let worker_handle = spawn_acme_worker(
+        AcmeWorkerParams {
+            acl: Arc::clone(&acl),
+            cert_resolver: Arc::clone(&cert_resolver),
+            pen_apex: TEST_APEX.to_owned(),
+            storage_dir,
+            acme_config: acme_cfg,
+            shares,
+            host_secret_key_bytes: *host_sk.as_bytes(),
+            allow_insecure_http: false,
+            clock: Some(Arc::new(move || now_clk.load(Ordering::SeqCst))),
+        },
+        cancel.clone(),
+    )
+    .expect("ACME worker must start cleanly");
+
+    // Delete the original PEM file BEFORE any CertGrant exists or any ACME HTTP/TLS call runs!
+    // Because acme_worker passes validated in-memory `custom_root_pem` bytes and sets
+    // `custom_root_pem_path = None`, hogman-acme must NEVER re-open `ephemeral_ca_path`.
+    std::fs::remove_file(&ephemeral_ca_path).unwrap();
+    assert!(!ephemeral_ca_path.exists());
+
+    let now_val = now_unix.load(Ordering::SeqCst);
+    let gid = GrantId([0xEE; 16]);
+    let exp = now_val + 86_400;
+    let issue_root = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: gid,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: exp,
+            ns1_grant_sig: sign_acme_root_grant(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &gid,
+                &host_pk,
+                exp,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(issue_root.clone(), None).unwrap();
+    acl.apply_log_entry(issue_root, None).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !cert_resolver.has_cert(fqdn) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("ACME issuance MUST succeed using in-memory custom_root_pem after original file is deleted");
+
+    assert_eq!(acme.state.lock().unwrap().order_count, 1);
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), worker_handle).await;
+}

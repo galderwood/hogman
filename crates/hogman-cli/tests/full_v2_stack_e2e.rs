@@ -922,6 +922,7 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
         bind_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
         authority_log_path: None,
         acme_storage_dir: None,
+        acme: None,
         registry_watch: Some(RegistryWatchConfig {
             registry_url: registry.base_url.clone(),
             initial_backoff_ms: 100,
@@ -957,6 +958,7 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
                 scope: ShareScope::SubPen {
                     subpen_id: eng_subpen_id,
                     subpen_slug: "eng".to_owned(),
+                    scope_salt: None,
                 },
                 target: UpstreamTarget::Http {
                     url: Url::parse(&format!("http://{eng_upstream_addr}")).unwrap(),
@@ -1474,6 +1476,7 @@ async fn e2e_02_direct_only_alpn_game_tcp_and_1300b_4000b_udp_echo() {
         bind_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
         authority_log_path: None,
         acme_storage_dir: None,
+        acme: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -1701,6 +1704,7 @@ async fn e2e_03_stolen_laptop_rotate_owner_rollback_rotate_recovery_and_quaranti
         bind_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
         authority_log_path: None,
         acme_storage_dir: None,
+        acme: None,
         registry_watch: Some(RegistryWatchConfig {
             registry_url: registry.base_url.clone(),
             initial_backoff_ms: 50,

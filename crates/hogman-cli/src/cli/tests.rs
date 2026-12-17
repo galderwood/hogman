@@ -47,6 +47,10 @@ fn clap_parses_all_v2_subcommands() {
             "--invite-id",
             "00000000000000000000000000000000",
             "--is-host",
+            "--handle",
+            "host1",
+            "--device-name",
+            "nas-box",
         ],
         vec![
             "hogman",
@@ -109,6 +113,59 @@ fn clap_parses_all_v2_subcommands() {
         vec!["hogman", "share", "pac", "--pen", "myfarm", "--port", "54321"],
         vec![
             "hogman",
+            "share",
+            "add",
+            "--pen",
+            "myfarm",
+            "--share",
+            "photos",
+            "--host-pubkey",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--display-name",
+            "Family Photos",
+            "--subpen",
+            "dev",
+            "--grant-id",
+            "00000000000000000000000000000000",
+            "--offline",
+        ],
+        vec![
+            "hogman",
+            "share",
+            "remove",
+            "--pen",
+            "myfarm",
+            "--share",
+            "photos",
+            "--subpen",
+            "dev",
+            "--offline",
+        ],
+        vec!["hogman", "share", "list", "--pen", "myfarm"],
+        vec![
+            "hogman",
+            "hostd",
+            "init-config",
+            "--pen",
+            "myfarm",
+            "--out",
+            "/tmp/hostd.json",
+            "--key-out",
+            "/tmp/hostd.key",
+            "--acme-ns1",
+            "https://ns1.example.net",
+            "--acme-dir",
+            "https://acme-staging-v02.api.letsencrypt.org/directory",
+            "--acme-storage-dir",
+            "/tmp/acme",
+            "--acme-contact",
+            "mailto:ops@example.net",
+            "--bind-addr",
+            "127.0.0.1:0",
+            "--force",
+        ],
+        vec![
+            "hogman",
             "game",
             "connect",
             "--pen",
@@ -157,7 +214,20 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
     let init = Cli::try_parse_from(["hogman", "init", "--pen", "myfarm", "--name", "My Farm"])
         .expect("parse init");
     match init.command {
-        Commands::Init { apex, .. } => assert_eq!(apex, "p.hogpen.network"),
+        Commands::Init { apex, name, .. } => {
+            assert_eq!(apex, "p.hogpen.network");
+            assert_eq!(name.as_deref(), Some("My Farm"));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let init_default_name =
+        Cli::try_parse_from(["hogman", "init", "--pen", "homelab"]).expect("parse init without --name");
+    match init_default_name.command {
+        Commands::Init { pen, name, .. } => {
+            assert_eq!(pen, "homelab");
+            assert_eq!(name, None);
+        }
         other => panic!("unexpected command: {other:?}"),
     }
 

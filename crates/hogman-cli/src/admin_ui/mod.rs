@@ -22,13 +22,23 @@
 //! - High-privilege Owner mutations (`RotateOwner`, `RotateRecoveryKey`, `RevokeDevice`,
 //!   `GrantSubPenAdmin`) require explicit approval via [`OwnerConfirmGate`].
 
+mod actions;
 mod auth;
+mod confirm;
 mod handlers;
 mod html;
 mod ws;
 
 #[cfg(test)]
 mod tests;
+
+pub use actions::{
+    ActionFuture, AddShareActionRequest, AdminActionError, AdminActionExecutor,
+    ApproveInviteActionRequest, CreateInviteActionRequest, CreateInviteActionResponse,
+    CreateSubpenActionRequest, IssueCertGrantActionRequest, RemoveShareActionRequest,
+    SyncPenActionRequest,
+};
+pub use confirm::{DEFAULT_CONFIRM_TIMEOUT, TerminalOwnerConfirmGate};
 
 use std::convert::Infallible;
 use std::fmt;
@@ -45,7 +55,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -209,6 +219,9 @@ pub struct AdminUiConfig {
     pub owner_confirm_gate: Arc<dyn OwnerConfirmGate>,
     /// Initial pen/member/Sub-Pen/share snapshot rendered by the Admin UI.
     pub initial_snapshot: AdminDashboardSnapshot,
+    /// Optional action executor powering authenticated `POST /api/actions/*` and
+    /// `POST /api/owner/mutate` operations (defaults to `None`).
+    pub action_executor: Option<Arc<dyn AdminActionExecutor>>,
 }
 
 impl fmt::Debug for AdminUiConfig {
@@ -220,6 +233,7 @@ impl fmt::Debug for AdminUiConfig {
             .field("session_ttl", &self.session_ttl)
             .field("ws_auth_timeout", &self.ws_auth_timeout)
             .field("owner_confirm_gate", &self.owner_confirm_gate)
+            .field("has_action_executor", &self.action_executor.is_some())
             .finish()
     }
 }
@@ -234,6 +248,7 @@ impl Default for AdminUiConfig {
             ws_auth_timeout: WS_FIRST_FRAME_AUTH_TIMEOUT,
             owner_confirm_gate: Arc::new(DenyAllOwnerConfirmGate),
             initial_snapshot: AdminDashboardSnapshot::default(),
+            action_executor: None,
         }
     }
 }
@@ -244,8 +259,9 @@ struct AdminState {
     csp_header: HeaderValue,
     pairing: PairingCodeManager,
     sessions: SessionStore,
-    snapshot: RwLock<AdminDashboardSnapshot>,
+    snapshot_tx: watch::Sender<AdminDashboardSnapshot>,
     owner_confirm_gate: Arc<dyn OwnerConfirmGate>,
+    action_executor: Option<Arc<dyn AdminActionExecutor>>,
     ws_auth_timeout: Duration,
 }
 
@@ -255,7 +271,7 @@ pub struct AdminUiServer {
     initial_pairing_code: Zeroizing<String>,
     state: Arc<AdminState>,
     cancel: CancellationToken,
-    server_task: Option<JoinHandle<()>>,
+    server_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl fmt::Debug for AdminUiServer {
@@ -278,19 +294,21 @@ impl AdminUiServer {
         let expected_host = format!("127.0.0.1:{port}");
         let expected_origin = format!("http://127.0.0.1:{port}");
         let csp = format!(
-            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; connect-src 'self' ws://127.0.0.1:{port}"
+            "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; connect-src 'self' ws://127.0.0.1:{port}"
         );
         let csp_header = HeaderValue::from_str(&csp).expect("valid static CSP header");
 
         let (pairing, initial_pairing_code) = PairingCodeManager::new(config.pairing_ttl)?;
+        let (snapshot_tx, _snapshot_rx) = watch::channel(config.initial_snapshot);
         let state = Arc::new(AdminState {
             expected_host,
             expected_origin,
             csp_header,
             pairing,
             sessions: SessionStore::new(config.session_ttl),
-            snapshot: RwLock::new(config.initial_snapshot),
+            snapshot_tx,
             owner_confirm_gate: config.owner_confirm_gate,
+            action_executor: config.action_executor,
             ws_auth_timeout: config.ws_auth_timeout,
         });
 
@@ -378,7 +396,7 @@ impl AdminUiServer {
             initial_pairing_code,
             state,
             cancel,
-            server_task: Some(server_task),
+            server_task: Mutex::new(Some(server_task)),
         })
     }
 
@@ -412,17 +430,38 @@ impl AdminUiServer {
         self.state.pairing.has_active_code()
     }
 
-    /// Updates the live pen/member/Sub-Pen/share snapshot served by `/api/status` and `/api/ws`.
-    pub async fn update_snapshot(&self, snapshot: AdminDashboardSnapshot) {
-        *self.state.snapshot.write().await = snapshot;
+    /// Returns a clone of the current dashboard snapshot.
+    pub fn current_snapshot(&self) -> AdminDashboardSnapshot {
+        self.state.snapshot_tx.borrow().clone()
+    }
+
+    /// Updates the live pen/member/Sub-Pen/share snapshot served by `/api/status` and
+    /// pushed live to all authenticated `/api/ws` sessions.
+    pub async fn update_snapshot(&self, mut snapshot: AdminDashboardSnapshot) {
+        self.state.snapshot_tx.send_modify(|cur| {
+            if snapshot.applied_mutations.is_empty() && !cur.applied_mutations.is_empty() {
+                snapshot.applied_mutations = cur.applied_mutations.clone();
+            }
+            *cur = snapshot;
+        });
+    }
+
+    /// Gracefully stops the Admin UI server and active WebSocket sessions when held via `Arc`.
+    pub async fn shutdown_ref(&self) {
+        self.cancel.cancel();
+        let task = self
+            .server_task
+            .lock()
+            .expect("admin UI task mutex poisoned")
+            .take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
     }
 
     /// Gracefully stops the Admin UI server and active WebSocket sessions.
-    pub async fn shutdown(mut self) {
-        self.cancel.cancel();
-        if let Some(task) = self.server_task.take() {
-            let _ = task.await;
-        }
+    pub async fn shutdown(self) {
+        self.shutdown_ref().await;
     }
 }
 

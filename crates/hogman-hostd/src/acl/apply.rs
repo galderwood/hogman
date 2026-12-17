@@ -254,6 +254,8 @@ impl AclController {
         self.persist_current_state_if_configured().await?;
 
         let ack = self.sign_and_publish_ack(owner_epoch, seq, entry_hash)?;
+        self.state_rev_tx
+            .send_modify(|rev| *rev = rev.saturating_add(1));
 
         Ok(Some(ApplyOutcome {
             seq,

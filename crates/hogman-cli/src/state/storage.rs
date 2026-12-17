@@ -248,6 +248,18 @@ impl ClientStore {
                     )));
                 }
             }
+            if existing.owner_epoch == record.owner_epoch
+                && existing.gmk_epoch == record.gmk_epoch
+                && record.directory_seq < existing.directory_seq
+            {
+                return Err(CliError::Config(format!(
+                    "directory rollback detected: refusing to regress directory_seq {} -> {} within (owner_epoch={}, gmk_epoch={})",
+                    existing.directory_seq,
+                    record.directory_seq,
+                    existing.owner_epoch,
+                    existing.gmk_epoch
+                )));
+            }
         }
         self.pens.insert(record.group_id, record);
         self.save()
@@ -331,6 +343,7 @@ impl ClientStore {
         rec.head_hash = new_head_hash;
         rec.status = PenLifecycleStatus::Active;
         rec.directory = Some(new_directory);
+        rec.directory_seq = 0;
         rec.set_gmk(new_gmk)?;
         self.save()
     }

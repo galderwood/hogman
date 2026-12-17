@@ -199,3 +199,111 @@ fn cert_manager_rejects_plaintext_http_urls_by_default_and_allows_explicit_opt_i
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn custom_root_pem_in_memory_and_safe_path_loading_fail_closed() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
+
+    let nonce = hex::encode(crate::ns1::random_bytes(6).unwrap());
+    let dir = std::env::temp_dir().join(format!("hogman-acme-root-pem-{nonce}"));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Generate a valid self-signed test root CA certificate PEM.
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let valid_pem_bytes = ca_cert.pem().into_bytes();
+
+    // 1. Valid in-memory custom_root_pem succeeds with custom_root_pem_path = None (no disk read!).
+    let mut ok_mem = AcmeConfig::new("hogmanpens.example", dir.join("s1"));
+    ok_mem.custom_root_pem = Some(valid_pem_bytes.clone());
+    ok_mem.custom_root_pem_path = None;
+    let mgr = CertManager::new(ok_mem, Arc::new(DummyDnsClient))
+        .expect("valid in-memory custom_root_pem must succeed");
+    // Even if custom_root_pem_path is None, account_builder() succeeds using the in-memory PEM
+    // via a private 0600 ephemeral file in storage_dir and cleans up the ephemeral file on drop!
+    let _builder = mgr
+        .account_builder()
+        .expect("account_builder must succeed from in-memory custom_root_pem");
+    let leftover_ephemeral: Vec<_> = std::fs::read_dir(mgr.storage().root_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".custom-root-")
+        })
+        .collect();
+    assert!(
+        leftover_ephemeral.is_empty(),
+        "ephemeral custom-root PEM file must be unlinked immediately on drop"
+    );
+
+    // 2. In-memory empty, garbage, and > 1 MiB PEMs MUST fail closed.
+    for bad in [
+        Vec::new(),
+        b"not a pem certificate".to_vec(),
+        vec![b'A'; (crate::storage::MAX_CUSTOM_ROOT_PEM_BYTES as usize) + 1],
+    ] {
+        let mut bad_cfg = AcmeConfig::new("hogmanpens.example", dir.join("s-bad"));
+        bad_cfg.custom_root_pem = Some(bad);
+        assert!(
+            matches!(
+                CertManager::new(bad_cfg, Arc::new(DummyDnsClient)),
+                Err(AcmeError::Protocol(_))
+            ),
+            "invalid in-memory custom_root_pem must fail closed"
+        );
+    }
+
+    // 3. Fallback custom_root_pem_path (when custom_root_pem is None) reads safely once and
+    //    rejects directories, empty files, oversized (> 1 MiB) files, and Unix symlinks!
+    let valid_path = dir.join("ca.pem");
+    std::fs::write(&valid_path, &valid_pem_bytes).unwrap();
+    let mut ok_path = AcmeConfig::new("hogmanpens.example", dir.join("s2"));
+    ok_path.custom_root_pem_path = Some(valid_path.clone());
+    let mgr_from_path = CertManager::new(ok_path, Arc::new(DummyDnsClient))
+        .expect("valid regular custom_root_pem_path must succeed");
+    // Delete the original file on disk; account_builder() MUST STILL succeed without re-opening!
+    std::fs::remove_file(&valid_path).unwrap();
+    let _builder2 = mgr_from_path
+        .account_builder()
+        .expect("account_builder must NOT re-open custom_root_pem_path after CertManager::new");
+
+    let mut dir_cfg = AcmeConfig::new("hogmanpens.example", dir.join("s3"));
+    dir_cfg.custom_root_pem_path = Some(dir.clone());
+    assert!(CertManager::new(dir_cfg, Arc::new(DummyDnsClient)).is_err());
+
+    let empty_path = dir.join("empty.pem");
+    std::fs::write(&empty_path, b"").unwrap();
+    let mut empty_cfg = AcmeConfig::new("hogmanpens.example", dir.join("s4"));
+    empty_cfg.custom_root_pem_path = Some(empty_path);
+    assert!(CertManager::new(empty_cfg, Arc::new(DummyDnsClient)).is_err());
+
+    let big_path = dir.join("oversized.pem");
+    std::fs::write(
+        &big_path,
+        vec![b'X'; (crate::storage::MAX_CUSTOM_ROOT_PEM_BYTES as usize) + 1],
+    )
+    .unwrap();
+    let mut big_cfg = AcmeConfig::new("hogmanpens.example", dir.join("s5"));
+    big_cfg.custom_root_pem_path = Some(big_path);
+    assert!(CertManager::new(big_cfg, Arc::new(DummyDnsClient)).is_err());
+
+    #[cfg(unix)]
+    {
+        let target_path = dir.join("target-ca.pem");
+        std::fs::write(&target_path, &valid_pem_bytes).unwrap();
+        let link_path = dir.join("symlink-ca.pem");
+        std::os::unix::fs::symlink(&target_path, &link_path).unwrap();
+        let mut link_cfg = AcmeConfig::new("hogmanpens.example", dir.join("s6"));
+        link_cfg.custom_root_pem_path = Some(link_path);
+        assert!(
+            CertManager::new(link_cfg, Arc::new(DummyDnsClient)).is_err(),
+            "symlink custom_root_pem_path MUST fail closed via O_NOFOLLOW"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -564,3 +564,1539 @@ async fn monotonic_min_owner_epoch_persists_and_rejects_downgrade() {
     let _ = std::fs::remove_file(&log_path);
     let _ = std::fs::remove_file(&old_log_path);
 }
+
+#[tokio::test]
+async fn find_active_cert_grant_for_scope_handles_root_subpen_salt_expiry_revocation_and_latest_pick() {
+    use hogman_dag::{
+        AddDeviceOp, CertGrantScope, GrantId, GrantSubPenAdminOp, HybridKemKeyPair,
+        IssueCertGrantOp, PROTOCOL_VERSION, RevokeGrantOp, ScopeSalt, SigAlg, SubPenId,
+        UnsignedLogEntry, WrapAlg, compute_dns_scope_commit, sign_acme_root_grant,
+        sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_device_pop, wrap_gmk,
+    };
+
+    use crate::config::ShareScope;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let other_host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let other_host_pk = other_host_sk.public_key();
+    let (group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+    let acl = AclController::new(state.clone(), host_pk, Some(host_sk.clone())).unwrap();
+    let mut rev_rx = acl.subscribe_state_rev();
+    assert_eq!(*rev_rx.borrow(), 0);
+
+    let now = 1_750_000_000i64;
+    let subpen_id = SubPenId([0x33u8; 16]);
+    let scope_salt = ScopeSalt([0x77u8; 32]);
+    let wrong_salt = ScopeSalt([0x88u8; 32]);
+    let dns_scope_commit = compute_dns_scope_commit(&group_id, "ops", &scope_salt).unwrap();
+
+    let root_scope = ShareScope::RootPen;
+    let subpen_scope = ShareScope::SubPen {
+        subpen_id,
+        subpen_slug: "ops".to_owned(),
+        scope_salt: Some(scope_salt),
+    };
+    let subpen_wrong_salt = ShareScope::SubPen {
+        subpen_id,
+        subpen_slug: "ops".to_owned(),
+        scope_salt: Some(wrong_salt),
+    };
+    let subpen_wrong_slug = ShareScope::SubPen {
+        subpen_id,
+        subpen_slug: "media".to_owned(),
+        scope_salt: Some(scope_salt),
+    };
+    let subpen_wrong_id = ShareScope::SubPen {
+        subpen_id: SubPenId([0x99u8; 16]),
+        subpen_slug: "ops".to_owned(),
+        scope_salt: Some(scope_salt),
+    };
+
+    // Initially no grants exist.
+    assert!(
+        acl.find_active_cert_grant_for_scope(&root_scope, now)
+            .await
+            .is_none()
+    );
+    assert!(
+        acl.find_active_cert_grant_for_scope(&subpen_scope, now)
+            .await
+            .is_none()
+    );
+
+    // Helper to apply an entry to both local mirror `state` and `acl`, checking rev bump.
+    let mut expected_rev = 0u64;
+    let apply_both = |entry: SignedLogEntry, state_ref: &mut AuthorityState| {
+        state_ref.apply_entry(entry.clone(), None).unwrap();
+        entry
+    };
+
+    // Add second host device (`other_host_sk`) with is_host = true.
+    let other_kem = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+    let other_ek = other_kem.public_key().unwrap();
+    let other_pop = sign_device_pop(&other_host_sk, &group_id, &other_ek).unwrap();
+    let add_other = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: other_host_pk,
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: other_ek.clone(),
+            device_pop: other_pop,
+            is_host: true,
+            device_wrap: wrap_gmk(
+                &gmk,
+                &other_ek,
+                &group_id,
+                state.owner_epoch(),
+                state.gmk_epoch(),
+                &other_host_pk,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    acl.apply_log_entry(apply_both(add_other, &mut state), None)
+        .await
+        .unwrap();
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+
+    // Issue a RootPen grant for `other_host_pk` -> MUST NOT match `host_pk`.
+    let g_other = GrantId([0x01; 16]);
+    let entry_other = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: g_other,
+            host_pubkey: other_host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: now + 9_999,
+            ns1_grant_sig: sign_acme_root_grant(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &g_other,
+                &other_host_pk,
+                now + 9_999,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    acl.apply_log_entry(apply_both(entry_other, &mut state), None)
+        .await
+        .unwrap();
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+    assert!(
+        acl.find_active_cert_grant_for_scope(&root_scope, now)
+            .await
+            .is_none(),
+        "grant belonging to another host must not match"
+    );
+
+    // Issue expired, shorter-lived, and longer-lived RootPen grants for `host_pk`.
+    for (gid, exp) in [
+        (GrantId([0x10; 16]), now - 10),
+        (GrantId([0x11; 16]), now + 1_000),
+        (GrantId([0x12; 16]), now + 5_000),
+    ] {
+        let e = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id: gid,
+                host_pubkey: host_pk,
+                scope: CertGrantScope::RootPen,
+                expires_at_unix: exp,
+                ns1_grant_sig: sign_acme_root_grant(
+                    &owner_sk,
+                    &group_id,
+                    state.owner_epoch(),
+                    &gid,
+                    &host_pk,
+                    exp,
+                ),
+            }),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        acl.apply_log_entry(apply_both(e, &mut state), None)
+            .await
+            .unwrap();
+        expected_rev += 1;
+        assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+    }
+
+    // Picks grant with largest expires_at_unix (0x12).
+    let best = acl
+        .find_active_cert_grant_for_scope(&root_scope, now)
+        .await
+        .expect("active RootPen grant");
+    assert_eq!(best.grant_id, GrantId([0x12; 16]));
+    assert_eq!(best.expires_at_unix, now + 5_000);
+
+    // Exact boundary (now == expires_at_unix) is expired and returns None.
+    assert!(
+        acl.find_active_cert_grant_for_scope(&root_scope, now + 5_000)
+            .await
+            .is_none()
+    );
+    // RootPen grant must NOT satisfy SubPen scope.
+    assert!(
+        acl.find_active_cert_grant_for_scope(&subpen_scope, now)
+            .await
+            .is_none()
+    );
+
+    // Revoke 0x12 -> falls back to 0x11; at now + 1000 both are unavailable.
+    let revoke_g2 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::RevokeGrant(RevokeGrantOp {
+            grant_id: GrantId([0x12; 16]),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    acl.apply_log_entry(apply_both(revoke_g2, &mut state), None)
+        .await
+        .unwrap();
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+
+    let fallback = acl
+        .find_active_cert_grant_for_scope(&root_scope, now)
+        .await
+        .expect("should fall back to remaining valid RootPen grant");
+    assert_eq!(fallback.grant_id, GrantId([0x11; 16]));
+    assert!(
+        acl.find_active_cert_grant_for_scope(&root_scope, now + 1_000)
+            .await
+            .is_none()
+    );
+
+    // Establish Sub-Pen commitment via GrantSubPenAdmin + issue Sub-Pen CertGrant.
+    let grant_admin = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
+            subpen_id,
+            device_pubkey: other_host_pk,
+            dns_scope_commit,
+            ns1_delegation_sig: sign_acme_subpen_delegation(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &subpen_id,
+                &other_host_pk,
+                &dns_scope_commit,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    acl.apply_log_entry(apply_both(grant_admin, &mut state), None)
+        .await
+        .unwrap();
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+
+    let g_sub = GrantId([0x21; 16]);
+    let sub_exp = now + 7_200;
+    let issue_sub = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: other_host_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: g_sub,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::SubPen {
+                subpen_id,
+                dns_scope_commit,
+            },
+            expires_at_unix: sub_exp,
+            ns1_grant_sig: sign_acme_subpen_grant(
+                &other_host_sk,
+                &group_id,
+                state.owner_epoch(),
+                &g_sub,
+                &host_pk,
+                &dns_scope_commit,
+                sub_exp,
+            ),
+        }),
+    }
+    .sign(&other_host_sk)
+    .unwrap();
+    acl.apply_log_entry(apply_both(issue_sub, &mut state), None)
+        .await
+        .unwrap();
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+
+    // Matching Sub-Pen scope + salt succeeds!
+    let found_sub = acl
+        .find_active_cert_grant_for_scope(&subpen_scope, now)
+        .await
+        .expect("matching Sub-Pen grant");
+    assert_eq!(found_sub.grant_id, g_sub);
+    assert_eq!(found_sub.issuer_pubkey, other_host_pk);
+
+    // Wrong salt, wrong slug, or wrong subpen_id MUST return None.
+    assert!(
+        acl.find_active_cert_grant_for_scope(&subpen_wrong_salt, now)
+            .await
+            .is_none(),
+        "mismatched scope_salt must fail dns_scope_commit preflight"
+    );
+    assert!(
+        acl.find_active_cert_grant_for_scope(&subpen_wrong_slug, now)
+            .await
+            .is_none(),
+        "mismatched subpen_slug must fail dns_scope_commit preflight"
+    );
+    assert!(
+        acl.find_active_cert_grant_for_scope(&subpen_wrong_id, now)
+            .await
+            .is_none(),
+        "mismatched subpen_id must return None"
+    );
+
+    // Revoking SubPenAdmin immediately invalidates the delegated grant via acme_grant_proof_bundle!
+    let revoke_admin = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::RevokeSubPenAdmin(hogman_dag::RevokeSubPenAdminOp {
+            subpen_id,
+            device_pubkey: other_host_pk,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    acl.apply_log_entry(apply_both(revoke_admin, &mut state), None)
+        .await
+        .unwrap();
+    assert!(
+        acl.find_active_cert_grant_for_scope(&subpen_scope, now)
+            .await
+            .is_none(),
+        "revoking SubPenAdmin must invalidate delegated grant in zero-network proof preflight"
+    );
+}
+
+#[tokio::test]
+async fn sse_directory_updated_event_cleanly_ignored_without_disrupting_registry_watch() {
+    use std::sync::atomic::AtomicUsize;
+
+    use bytes::Bytes;
+    use http::{Method, Request, Response, StatusCode, header};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let (_group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+
+    let initial_state = AuthorityState::from_genesis(genesis).unwrap();
+    let dev_sk = Ed25519SecretKey::generate().unwrap();
+    let add_entry = make_unit_test_add_device(&initial_state, &owner_sk, &gmk, &dev_sk);
+    let add_cbor_hex = hex::encode(add_entry.to_canonical_cbor().unwrap());
+
+    let acl = AclController::new(initial_state, host_pk, Some(host_sk)).unwrap();
+    let mut rev_rx = acl.subscribe_state_rev();
+
+    let sse_payload = format!(
+        "event: directory_updated\ndata: {{\"directory_seq\":9,\"updated_by\":\"owner\"}}\n\n\
+         event: future_custom_event\ndata: not-json-at-all\n\n\
+         event: log_entry\ndata: {{\"entry_cbor_hex\":\"{add_cbor_hex}\"}}\n\n"
+    );
+    let watch_connects = Arc::new(AtomicUsize::new(0));
+    let acks_received = Arc::new(AtomicUsize::new(0));
+    let watch_connects_srv = Arc::clone(&watch_connects);
+    let acks_srv = Arc::clone(&acks_received);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_srv = cancel.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let acc = tokio::select! {
+                biased;
+                _ = cancel_srv.cancelled() => break,
+                r = listener.accept() => r,
+            };
+            let Ok((tcp, _)) = acc else { break };
+            let payload = sse_payload.clone();
+            let connects = Arc::clone(&watch_connects_srv);
+            let acks = Arc::clone(&acks_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let payload = payload.clone();
+                    let connects = Arc::clone(&connects);
+                    let acks = Arc::clone(&acks);
+                    async move {
+                        if req.method() == Method::GET && req.uri().path().ends_with("/watch") {
+                            connects.fetch_add(1, Ordering::SeqCst);
+                            return Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "text/event-stream")
+                                    .body(Full::new(Bytes::from(payload)))
+                                    .unwrap(),
+                            );
+                        }
+                        if req.method() == Method::PUT
+                            && req.uri().path().ends_with("/revocation-ack")
+                        {
+                            acks.fetch_add(1, Ordering::SeqCst);
+                            return Ok(Response::builder()
+                                .status(StatusCode::NO_CONTENT)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap());
+                        }
+                        Ok(Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap())
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tcp), svc)
+                    .await;
+            });
+        }
+    });
+
+    let watch_cfg = RegistryWatchConfig {
+        registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
+        initial_backoff_ms: 100,
+        max_backoff_ms: 500,
+        allow_insecure_http: true,
+    };
+    let watch_handle = spawn_registry_watch_loop(
+        Arc::clone(&acl),
+        watch_cfg,
+        reqwest::Client::new(),
+        cancel.clone(),
+    );
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if acl.head_seq().await >= 2 && acks_received.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            let _ = rev_rx.changed().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("registry watch must ignore directory_updated and apply subsequent log_entry");
+
+    assert_eq!(acl.head_seq().await, 2);
+    assert!(
+        watch_connects.load(Ordering::SeqCst) >= 1,
+        "watch stream must have connected cleanly"
+    );
+    assert!(acks_received.load(Ordering::SeqCst) >= 1);
+
+    cancel.cancel();
+    watch_handle.abort();
+}
+
+#[tokio::test]
+async fn cold_start_bootstrap_authority_log_from_registry_happy_path_compacted_and_rejects_wrong_pin() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+
+    use bytes::Bytes;
+    use hogman_dag::{Ed25519Signature, EmitCheckpointOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry};
+    use http::{Method, Request, Response, StatusCode, header};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+
+    use crate::config::HostdConfig;
+    use crate::sidecar::CaBundleConfig;
+    use crate::ssrf::UpstreamPolicy;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let (group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+
+    // Build a 6-entry log with an EmitCheckpoint at seq = 4 so we can test both:
+    // (a) full multi-page contiguous bootstrap, and
+    // (b) compacted spine + checkpoint + tail bootstrap!
+    let mut full_state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    let genesis_hash = full_state.genesis_hash();
+    let genesis_pk_owner = full_state.genesis_pk_owner();
+
+    let mut all_entries = vec![genesis.clone()];
+    let mut checkpoint_blobs_by_hash: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+    for _ in 0..2 {
+        let dev_sk = Ed25519SecretKey::generate().unwrap();
+        let entry = make_unit_test_add_device(&full_state, &owner_sk, &gmk, &dev_sk);
+        full_state.apply_entry(entry.clone(), None).unwrap();
+        all_entries.push(entry);
+    }
+
+    // seq = 4: EmitCheckpoint
+    let cp_blob = full_state.build_checkpoint_blob().unwrap();
+    let cp_blob_hash = cp_blob.blob_hash().unwrap();
+    let cp_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: full_state.head_seq() + 1,
+        prev_hash: full_state.head_hash(),
+        owner_epoch: full_state.owner_epoch(),
+        recovery_epoch: full_state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: cp_blob_hash,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    full_state
+        .apply_entry(cp_entry.clone(), Some(cp_blob.clone()))
+        .unwrap();
+    checkpoint_blobs_by_hash.insert(cp_blob_hash.to_hex(), cp_blob.to_canonical_cbor().unwrap());
+    all_entries.push(cp_entry.clone());
+
+    // seq = 5, 6: tail entries after checkpoint
+    for _ in 0..2 {
+        let dev_sk = Ed25519SecretKey::generate().unwrap();
+        let entry = make_unit_test_add_device(&full_state, &owner_sk, &gmk, &dev_sk);
+        full_state.apply_entry(entry.clone(), None).unwrap();
+        all_entries.push(entry);
+    }
+    assert_eq!(full_state.head_seq(), 6);
+
+    let spawn_mock_registry = |served_entries: Vec<SignedLogEntry>,
+                               cp_blobs: BTreeMap<String, Vec<u8>>| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_host = addr.to_string();
+        let served_arc = Arc::new(served_entries);
+        let cp_arc = Arc::new(cp_blobs);
+        let pages_served = Arc::new(AtomicUsize::new(0));
+        let pages_srv = Arc::clone(&pages_served);
+        let cancel = CancellationToken::new();
+        let cancel_srv = cancel.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let acc = tokio::select! {
+                    biased;
+                    _ = cancel_srv.cancelled() => break,
+                    r = listener.accept() => r,
+                };
+                let Ok((tcp, _)) = acc else { break };
+                let served = Arc::clone(&served_arc);
+                let cp_map = Arc::clone(&cp_arc);
+                let expected_host = expected_host.clone();
+                let pages = Arc::clone(&pages_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let served = Arc::clone(&served);
+                        let cp_map = Arc::clone(&cp_map);
+                        let expected_host = expected_host.clone();
+                        let pages = Arc::clone(&pages);
+                        async move {
+                            // Verify exact 7-line request-proof signature on EVERY bootstrap call!
+                            let host_hdr = req
+                                .headers()
+                                .get(header::HOST)
+                                .unwrap()
+                                .to_str()
+                                .unwrap();
+                            assert_eq!(host_hdr, expected_host);
+                            let ts: i64 = req
+                                .headers()
+                                .get("x-hogman-timestamp")
+                                .unwrap()
+                                .to_str()
+                                .unwrap()
+                                .parse()
+                                .unwrap();
+                            let nonce = req
+                                .headers()
+                                .get("x-hogman-nonce")
+                                .unwrap()
+                                .to_str()
+                                .unwrap();
+                            let sig_hex = req
+                                .headers()
+                                .get("x-hogman-signature")
+                                .unwrap()
+                                .to_str()
+                                .unwrap();
+                            let sig_bytes: [u8; 64] =
+                                hex::decode(sig_hex).unwrap().try_into().unwrap();
+                            let pq = req.uri().path_and_query().unwrap().as_str();
+                            let msg = canonical_request_auth_message(
+                                host_hdr,
+                                req.method().as_str(),
+                                pq,
+                                ts,
+                                nonce,
+                                &[],
+                            );
+                            host_pk
+                                .verify_strict(msg.as_bytes(), &Ed25519Signature(sig_bytes))
+                                .expect("bootstrap request must carry valid 7-line Ed25519 proof");
+
+                            if req.method() == Method::GET
+                                && req.uri().path().ends_with("/entries")
+                            {
+                                let query = req.uri().query().unwrap_or("");
+                                let mut since_seq = 0u64;
+                                let mut limit = 200usize;
+                                for kv in query.split('&') {
+                                    if let Some(v) = kv.strip_prefix("since_seq=") {
+                                        since_seq = v.parse().unwrap();
+                                    } else if let Some(v) = kv.strip_prefix("limit=") {
+                                        limit = v.parse().unwrap();
+                                    }
+                                }
+                                let remaining: Vec<&SignedLogEntry> = served
+                                    .iter()
+                                    .filter(|e| e.body.seq > since_seq)
+                                    .collect();
+                                let take_n = remaining.len().min(limit);
+                                let has_more = remaining.len() > take_n;
+                                let slice = &remaining[..take_n];
+                                let next_since_seq =
+                                    slice.last().map(|e| e.body.seq).unwrap_or(since_seq);
+                                let json_entries: Vec<_> = slice
+                                    .iter()
+                                    .map(|e| {
+                                        serde_json::json!({
+                                            "seq": e.body.seq,
+                                            "entry_cbor_hex": hex::encode(e.to_canonical_cbor().unwrap()),
+                                        })
+                                    })
+                                    .collect();
+                                pages.fetch_add(1, Ordering::SeqCst);
+                                let body = serde_json::json!({
+                                    "entries": json_entries,
+                                    "has_more": has_more,
+                                    "next_since_seq": next_since_seq,
+                                })
+                                .to_string();
+                                return Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                );
+                            }
+
+                            if req.method() == Method::GET
+                                && let Some((_, blob_hex)) = req.uri().path().rsplit_once("/checkpoints/")
+                                && let Some(cbor) = cp_map.get(blob_hex)
+                            {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/cbor")
+                                    .body(Full::new(Bytes::from(cbor.clone())))
+                                    .unwrap());
+                            }
+
+                            Ok(Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap())
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+        (addr, pages_served, cancel)
+    };
+
+    let make_cfg = |addr: std::net::SocketAddr,
+                    pinned_hash: EntryHash,
+                    pinned_owner: hogman_dag::Ed25519PublicKey| HostdConfig {
+        group_id,
+        pen_apex: "pens.example".to_owned(),
+        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(pinned_hash),
+        pinned_pk_owner: Some(pinned_owner),
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: true,
+        bind_addrs: Vec::new(),
+        authority_log_path: None,
+        acme_storage_dir: None,
+        acme: None,
+        registry_watch: Some(RegistryWatchConfig {
+            registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
+            initial_backoff_ms: 100,
+            max_backoff_ms: 500,
+            allow_insecure_http: true,
+        }),
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: Vec::new(),
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+    };
+
+    let nonce = PERSIST_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "hogman-hostd-bootstrap-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Case A: Happy path multi-page contiguous bootstrap.
+    let (addr_full, pages_full, cancel_full) =
+        spawn_mock_registry(all_entries.clone(), checkpoint_blobs_by_hash.clone()).await;
+    let good_cfg = make_cfg(addr_full, genesis_hash, genesis_pk_owner);
+    let full_log_path = tmp_dir.join("authority-full.json");
+    assert!(!full_log_path.exists());
+
+    let (bootstrapped, observed_epoch) =
+        bootstrap_authority_log_from_registry_with_limit(&good_cfg, &full_log_path, 2)
+            .await
+            .expect("multi-page cold-start bootstrap must succeed");
+    assert_eq!(bootstrapped.head_seq(), 6);
+    assert_eq!(bootstrapped.head_hash(), full_state.head_hash());
+    assert_eq!(observed_epoch, 1);
+    assert_eq!(pages_full.load(Ordering::SeqCst), 3);
+    assert!(full_log_path.exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&full_log_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "persisted authority log must be 0600 on Unix");
+    }
+
+    let (reloaded, _, reloaded_epoch) = load_authority_log_from_file_with_pin(
+        &full_log_path,
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+    )
+    .expect("bootstrapped log must reload cleanly with pin");
+    assert_eq!(reloaded.head_seq(), 6);
+    assert_eq!(reloaded.head_hash(), full_state.head_hash());
+    assert_eq!(reloaded_epoch, 1);
+
+    // Case B: Wrong Genesis hash pin MUST fail closed and NEVER write log_path!
+    let wrong_hash_cfg = make_cfg(addr_full, EntryHash([0xEE; 32]), genesis_pk_owner);
+    let bad_log_path = tmp_dir.join("authority-wrong-pin.json");
+    assert!(
+        bootstrap_authority_log_from_registry(&wrong_hash_cfg, &bad_log_path)
+            .await
+            .is_err(),
+        "mismatched pinned_genesis_hash MUST fail closed"
+    );
+    assert!(
+        !bad_log_path.exists(),
+        "failed bootstrap must never write unverified authority log to disk"
+    );
+
+    let wrong_owner_sk = Ed25519SecretKey::generate().unwrap();
+    let wrong_owner_cfg = make_cfg(addr_full, genesis_hash, wrong_owner_sk.public_key());
+    assert!(
+        bootstrap_authority_log_from_registry(&wrong_owner_cfg, &bad_log_path)
+            .await
+            .is_err(),
+        "mismatched pinned_pk_owner MUST fail closed"
+    );
+    assert!(!bad_log_path.exists());
+    cancel_full.cancel();
+
+    // Case C: Compacted spine + checkpoint + tail bootstrap (seq 2, 3 pruned by GC).
+    let compacted_entries = vec![
+        all_entries[0].clone(), // seq 1: Genesis
+        all_entries[3].clone(), // seq 4: EmitCheckpoint
+        all_entries[4].clone(), // seq 5: AddDevice
+        all_entries[5].clone(), // seq 6: AddDevice
+    ];
+    let (addr_compacted, _pages_c, cancel_compacted) =
+        spawn_mock_registry(compacted_entries, checkpoint_blobs_by_hash).await;
+    let compacted_cfg = make_cfg(addr_compacted, genesis_hash, genesis_pk_owner);
+    let compacted_log_path = tmp_dir.join("authority-compacted.json");
+    let (compacted_state, compacted_epoch) =
+        bootstrap_authority_log_from_registry(&compacted_cfg, &compacted_log_path)
+            .await
+            .expect("compacted spine+checkpoint+tail cold-start bootstrap must succeed");
+    assert_eq!(compacted_state.head_seq(), 6);
+    assert_eq!(compacted_state.head_hash(), full_state.head_hash());
+    assert_eq!(compacted_epoch, 1);
+
+    let (reloaded_c, _, _) = load_authority_log_from_file_with_pin(
+        &compacted_log_path,
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+    )
+    .expect("compacted bootstrapped log must reload cleanly with pin");
+    assert_eq!(reloaded_c.head_seq(), 6);
+    assert_eq!(reloaded_c.head_hash(), full_state.head_hash());
+    cancel_compacted.cancel();
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn find_active_cert_grant_for_scope_fails_closed_when_subpen_scope_salt_is_missing() {
+    use hogman_dag::{
+        CertGrantScope, GrantId, GrantSubPenAdminOp, IssueCertGrantOp, PROTOCOL_VERSION, ScopeSalt,
+        SigAlg, SubPenId, UnsignedLogEntry, compute_dns_scope_commit, sign_acme_subpen_delegation,
+        sign_acme_subpen_grant,
+    };
+
+    use crate::config::ShareScope;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let (group_id, _rec, _gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+    let subpen_id = SubPenId([0x44; 16]);
+    let subpen_slug = "media".to_owned();
+    let salt = ScopeSalt([0x77; 32]);
+    let dns_scope_commit = compute_dns_scope_commit(&group_id, &subpen_slug, &salt).unwrap();
+
+    let grant_admin = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::GrantSubPenAdmin(GrantSubPenAdminOp {
+            subpen_id,
+            device_pubkey: host_pk,
+            dns_scope_commit,
+            ns1_delegation_sig: sign_acme_subpen_delegation(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &subpen_id,
+                &host_pk,
+                &dns_scope_commit,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(grant_admin, None).unwrap();
+
+    let now = 1_750_000_000_i64;
+    let grant_id = GrantId([0x55; 16]);
+    let exp = now + 86_400;
+    let issue_grant = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::SubPen {
+                subpen_id,
+                dns_scope_commit,
+            },
+            expires_at_unix: exp,
+            ns1_grant_sig: sign_acme_subpen_grant(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &grant_id,
+                &host_pk,
+                &dns_scope_commit,
+                exp,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(issue_grant, None).unwrap();
+
+    let acl = AclController::new(state, host_pk, Some(host_sk)).unwrap();
+
+    // Sanity check: with matching scope_salt, the valid active Sub-Pen CertGrant is found.
+    let with_salt = ShareScope::SubPen {
+        subpen_id,
+        subpen_slug: subpen_slug.clone(),
+        scope_salt: Some(salt),
+    };
+    assert_eq!(
+        acl.find_active_cert_grant_for_scope(&with_salt, now)
+            .await
+            .expect("valid active Sub-Pen grant must be returned when scope_salt matches")
+            .grant_id,
+        grant_id
+    );
+
+    // Missing scope_salt MUST fail closed and return None even though a valid grant exists!
+    let without_salt = ShareScope::SubPen {
+        subpen_id,
+        subpen_slug,
+        scope_salt: None,
+    };
+    assert!(
+        acl.find_active_cert_grant_for_scope(&without_salt, now)
+            .await
+            .is_none(),
+        "Sub-Pen scope with scope_salt: None MUST fail closed and return None"
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_and_refetch_reject_forged_checkpoint_bad_blob_hash_and_cumulative_caps() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+
+    use bytes::Bytes;
+    use hogman_dag::{EmitCheckpointOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry};
+    use http::{Method, Request, Response, StatusCode, header};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+
+    use super::bootstrap::bootstrap_authority_log_from_registry_with_caps;
+    use super::registry_watch::refetch_entries_from_registry_with_caps;
+    use crate::config::HostdConfig;
+    use crate::sidecar::CaBundleConfig;
+    use crate::ssrf::UpstreamPolicy;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+
+    // Build an 8-entry log containing TWO valid EmitCheckpoint entries (seq 3 and seq 6)
+    // so we can verify:
+    // (a) forged EmitCheckpoint signature is rejected with 0 checkpoint fetches,
+    // (b) mismatched checkpoint blob hash fails closed in bootstrap & refetch,
+    // (c) multi-checkpoint bootstrap fetches strictly 1 checkpoint blob (seq 6 only),
+    // (d) cumulative entry cap and cumulative byte cap fail closed in bootstrap & refetch.
+    let mut full_state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    let genesis_hash = full_state.genesis_hash();
+    let genesis_pk_owner = full_state.genesis_pk_owner();
+    let mut all_entries = vec![genesis.clone()];
+    let mut cp_blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+    // seq 2: AddDevice
+    let d2 = Ed25519SecretKey::generate().unwrap();
+    let e2 = make_unit_test_add_device(&full_state, &owner_sk, &gmk, &d2);
+    full_state.apply_entry(e2.clone(), None).unwrap();
+    all_entries.push(e2);
+
+    // seq 3: EmitCheckpoint #1
+    let cp1_blob = full_state.build_checkpoint_blob().unwrap();
+    let cp1_hash = cp1_blob.blob_hash().unwrap();
+    let cp1_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: full_state.head_seq() + 1,
+        prev_hash: full_state.head_hash(),
+        owner_epoch: full_state.owner_epoch(),
+        recovery_epoch: full_state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: cp1_hash,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    full_state
+        .apply_entry(cp1_entry.clone(), Some(cp1_blob.clone()))
+        .unwrap();
+    cp_blobs.insert(cp1_hash.to_hex(), cp1_blob.to_canonical_cbor().unwrap());
+    all_entries.push(cp1_entry.clone());
+
+    // seq 4, 5: AddDevice
+    for _ in 0..2 {
+        let d = Ed25519SecretKey::generate().unwrap();
+        let e = make_unit_test_add_device(&full_state, &owner_sk, &gmk, &d);
+        full_state.apply_entry(e.clone(), None).unwrap();
+        all_entries.push(e);
+    }
+
+    // seq 6: EmitCheckpoint #2 (highest-seq checkpoint)
+    let cp2_blob = full_state.build_checkpoint_blob().unwrap();
+    let cp2_hash = cp2_blob.blob_hash().unwrap();
+    let cp2_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: full_state.head_seq() + 1,
+        prev_hash: full_state.head_hash(),
+        owner_epoch: full_state.owner_epoch(),
+        recovery_epoch: full_state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: cp2_hash,
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    full_state
+        .apply_entry(cp2_entry.clone(), Some(cp2_blob.clone()))
+        .unwrap();
+    cp_blobs.insert(cp2_hash.to_hex(), cp2_blob.to_canonical_cbor().unwrap());
+    all_entries.push(cp2_entry);
+
+    // seq 7, 8: tail AddDevice
+    for _ in 0..2 {
+        let d = Ed25519SecretKey::generate().unwrap();
+        let e = make_unit_test_add_device(&full_state, &owner_sk, &gmk, &d);
+        full_state.apply_entry(e.clone(), None).unwrap();
+        all_entries.push(e);
+    }
+
+    let spawn_mock = |served_entries: Vec<SignedLogEntry>, blobs: BTreeMap<String, Vec<u8>>| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served_arc = Arc::new(served_entries);
+        let blobs_arc = Arc::new(blobs);
+        let cp_fetches = Arc::new(AtomicUsize::new(0));
+        let cp_fetches_srv = Arc::clone(&cp_fetches);
+        let cancel = CancellationToken::new();
+        let cancel_srv = cancel.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let acc = tokio::select! {
+                    biased;
+                    _ = cancel_srv.cancelled() => break,
+                    r = listener.accept() => r,
+                };
+                let Ok((tcp, _)) = acc else { break };
+                let served = Arc::clone(&served_arc);
+                let blobs = Arc::clone(&blobs_arc);
+                let fetches = Arc::clone(&cp_fetches_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let served = Arc::clone(&served);
+                        let blobs = Arc::clone(&blobs);
+                        let fetches = Arc::clone(&fetches);
+                        async move {
+                            if req.method() == Method::GET && req.uri().path().ends_with("/entries")
+                            {
+                                let query = req.uri().query().unwrap_or("");
+                                let mut since_seq = 0u64;
+                                let mut limit = 200usize;
+                                for kv in query.split('&') {
+                                    if let Some(v) = kv.strip_prefix("since_seq=") {
+                                        since_seq = v.parse().unwrap();
+                                    } else if let Some(v) = kv.strip_prefix("limit=") {
+                                        limit = v.parse().unwrap();
+                                    }
+                                }
+                                let remaining: Vec<&SignedLogEntry> = served
+                                    .iter()
+                                    .filter(|e| e.body.seq > since_seq)
+                                    .collect();
+                                let take_n = remaining.len().min(limit);
+                                let has_more = remaining.len() > take_n;
+                                let slice = &remaining[..take_n];
+                                let next_since_seq =
+                                    slice.last().map(|e| e.body.seq).unwrap_or(since_seq);
+                                let json_entries: Vec<_> = slice
+                                    .iter()
+                                    .map(|e| {
+                                        serde_json::json!({
+                                            "seq": e.body.seq,
+                                            "entry_cbor_hex": hex::encode(e.to_canonical_cbor().unwrap()),
+                                        })
+                                    })
+                                    .collect();
+                                let body = serde_json::json!({
+                                    "entries": json_entries,
+                                    "has_more": has_more,
+                                    "next_since_seq": next_since_seq,
+                                })
+                                .to_string();
+                                return Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                );
+                            }
+                            if req.method() == Method::GET
+                                && let Some((_, blob_hex)) =
+                                    req.uri().path().rsplit_once("/checkpoints/")
+                            {
+                                fetches.fetch_add(1, Ordering::SeqCst);
+                                if let Some(cbor) = blobs.get(blob_hex) {
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/cbor")
+                                        .body(Full::new(Bytes::from(cbor.clone())))
+                                        .unwrap());
+                                }
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap())
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+        (addr, cp_fetches, cancel)
+    };
+
+    let make_cfg = |addr: std::net::SocketAddr| HostdConfig {
+        group_id,
+        pen_apex: "pens.example".to_owned(),
+        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(genesis_hash),
+        pinned_pk_owner: Some(genesis_pk_owner),
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: true,
+        bind_addrs: Vec::new(),
+        authority_log_path: None,
+        acme_storage_dir: None,
+        acme: None,
+        registry_watch: Some(RegistryWatchConfig {
+            registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
+            initial_backoff_ms: 100,
+            max_backoff_ms: 500,
+            allow_insecure_http: true,
+        }),
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: Vec::new(),
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+    };
+
+    let nonce = PERSIST_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "hogman-hostd-bootstrap-sec-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let http_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // (a) Forged EmitCheckpoint with invalid Ed25519 signature MUST fail closed with ZERO
+    //     checkpoint blob HTTP fetches in both bootstrap and refetch!
+    let mut forged_entries = all_entries[..3].to_vec();
+    forged_entries[2].signature.0[0] ^= 0xFF;
+    let (addr_forged, cp_fetches_forged, cancel_forged) =
+        spawn_mock(forged_entries, cp_blobs.clone()).await;
+    let forged_cfg = make_cfg(addr_forged);
+    let forged_log = tmp_dir.join("forged.json");
+    assert!(
+        bootstrap_authority_log_from_registry(&forged_cfg, &forged_log)
+            .await
+            .is_err(),
+        "forged EmitCheckpoint signature MUST fail closed during bootstrap"
+    );
+    assert!(!forged_log.exists());
+    assert_eq!(
+        cp_fetches_forged.load(Ordering::SeqCst),
+        0,
+        "forged EmitCheckpoint MUST NOT trigger any checkpoint blob fetch during bootstrap"
+    );
+
+    let acl_forged = AclController::new(
+        AuthorityState::from_genesis(genesis.clone()).unwrap(),
+        host_sk.public_key(),
+        Some(host_sk.clone()),
+    )
+    .unwrap();
+    let watch_forged = forged_cfg.registry_watch.as_ref().unwrap();
+    assert!(
+        refetch_entries_from_registry(
+            &acl_forged,
+            watch_forged,
+            &http_client,
+            &group_id.to_hex(),
+            &addr_forged.to_string(),
+            1,
+        )
+        .await
+        .is_err(),
+        "forged EmitCheckpoint signature MUST fail closed during refetch"
+    );
+    assert_eq!(
+        cp_fetches_forged.load(Ordering::SeqCst),
+        0,
+        "forged EmitCheckpoint MUST NOT trigger any checkpoint blob fetch during refetch"
+    );
+    cancel_forged.cancel();
+
+    // (b) Mismatched checkpoint blob hash returned by /checkpoints/{hash} MUST fail closed!
+    let mut tampered_blobs = BTreeMap::new();
+    // Serve cp1's CBOR bytes under cp2's requested hash!
+    tampered_blobs.insert(cp2_hash.to_hex(), cp1_blob.to_canonical_cbor().unwrap());
+    // Also serve cp2's CBOR bytes under cp1's requested hash!
+    tampered_blobs.insert(cp1_hash.to_hex(), cp2_blob.to_canonical_cbor().unwrap());
+    let (addr_bad_blob, cp_fetches_bad_blob, cancel_bad_blob) =
+        spawn_mock(all_entries.clone(), tampered_blobs).await;
+    let bad_blob_cfg = make_cfg(addr_bad_blob);
+    let bad_blob_log = tmp_dir.join("bad-blob.json");
+    let boot_err = bootstrap_authority_log_from_registry(&bad_blob_cfg, &bad_blob_log)
+        .await
+        .expect_err("mismatched checkpoint blob hash MUST fail closed during bootstrap");
+    assert!(
+        boot_err.to_string().contains("hash mismatch"),
+        "expected checkpoint blob hash mismatch error, got: {boot_err}"
+    );
+    assert!(!bad_blob_log.exists());
+    assert_eq!(
+        cp_fetches_bad_blob.load(Ordering::SeqCst),
+        1,
+        "bootstrap must attempt ONLY the single highest-seq checkpoint fetch before failing closed"
+    );
+
+    let acl_bad_blob = AclController::new(
+        AuthorityState::from_genesis(genesis.clone()).unwrap(),
+        host_sk.public_key(),
+        Some(host_sk.clone()),
+    )
+    .unwrap();
+    let watch_bad_blob = bad_blob_cfg.registry_watch.as_ref().unwrap();
+    let refetch_err = refetch_entries_from_registry(
+        &acl_bad_blob,
+        watch_bad_blob,
+        &http_client,
+        &group_id.to_hex(),
+        &addr_bad_blob.to_string(),
+        1,
+    )
+    .await
+    .expect_err("mismatched checkpoint blob hash MUST fail closed during refetch");
+    assert!(
+        refetch_err.to_string().contains("hash mismatch"),
+        "expected refetch checkpoint blob hash mismatch error, got: {refetch_err}"
+    );
+    cancel_bad_blob.cancel();
+
+    // (c) Multi-checkpoint happy path fetches strictly 1 checkpoint blob (seq 6 only, NOT seq 3)
+    //     AND cumulative entry / byte caps fail closed in both bootstrap and refetch!
+    let (addr_ok, cp_fetches_ok, cancel_ok) = spawn_mock(all_entries.clone(), cp_blobs).await;
+    let ok_cfg = make_cfg(addr_ok);
+    let ok_log = tmp_dir.join("multi-cp-ok.json");
+    let (reconstructed, _) = bootstrap_authority_log_from_registry_with_limit(&ok_cfg, &ok_log, 3)
+        .await
+        .expect("multi-checkpoint bootstrap must reconstruct cleanly");
+    assert_eq!(reconstructed.head_seq(), full_state.head_seq());
+    assert_eq!(reconstructed.head_hash(), full_state.head_hash());
+    assert_eq!(
+        cp_fetches_ok.load(Ordering::SeqCst),
+        1,
+        "bootstrap with 2 EmitCheckpoints MUST fetch ONLY the single highest-seq checkpoint blob"
+    );
+
+    // Cumulative entry cap enforced across pages (8 entries > cap of 4 entries).
+    let cap_log = tmp_dir.join("cap-fail.json");
+    let entry_cap_err = bootstrap_authority_log_from_registry_with_caps(
+        &ok_cfg,
+        &cap_log,
+        2,
+        4,
+        MAX_TOTAL_BOOTSTRAP_BYTES,
+    )
+    .await
+    .expect_err("exceeding cumulative entry cap MUST fail closed in bootstrap");
+    assert!(
+        entry_cap_err.to_string().contains("entry limit"),
+        "unexpected entry cap error: {entry_cap_err}"
+    );
+    assert!(!cap_log.exists());
+
+    // Cumulative byte cap enforced across pages (8 entries JSON > cap of 2048 bytes).
+    let byte_cap_err = bootstrap_authority_log_from_registry_with_caps(
+        &ok_cfg,
+        &cap_log,
+        2,
+        MAX_TOTAL_BOOTSTRAP_ENTRIES,
+        2048,
+    )
+    .await
+    .expect_err("exceeding cumulative byte cap MUST fail closed in bootstrap");
+    assert!(
+        byte_cap_err.to_string().contains("byte limit"),
+        "unexpected byte cap error: {byte_cap_err}"
+    );
+    assert!(!cap_log.exists());
+
+    // Same cumulative entry cap & byte cap enforced in refetch_entries_from_registry!
+    let watch_ok = ok_cfg.registry_watch.as_ref().unwrap();
+    let acl_cap1 = AclController::new(
+        AuthorityState::from_genesis(genesis.clone()).unwrap(),
+        host_sk.public_key(),
+        Some(host_sk.clone()),
+    )
+    .unwrap();
+    let refetch_entry_err = refetch_entries_from_registry_with_caps(
+        &acl_cap1,
+        watch_ok,
+        &http_client,
+        &group_id.to_hex(),
+        &addr_ok.to_string(),
+        1,
+        2,
+        4,
+        MAX_TOTAL_BOOTSTRAP_BYTES,
+    )
+    .await
+    .expect_err("exceeding cumulative entry cap MUST fail closed in refetch");
+    assert!(
+        refetch_entry_err.to_string().contains("entry limit"),
+        "unexpected refetch entry cap error: {refetch_entry_err}"
+    );
+
+    let acl_cap2 = AclController::new(
+        AuthorityState::from_genesis(genesis).unwrap(),
+        host_sk.public_key(),
+        Some(host_sk),
+    )
+    .unwrap();
+    let refetch_byte_err = refetch_entries_from_registry_with_caps(
+        &acl_cap2,
+        watch_ok,
+        &http_client,
+        &group_id.to_hex(),
+        &addr_ok.to_string(),
+        1,
+        2,
+        MAX_TOTAL_BOOTSTRAP_ENTRIES,
+        2048,
+    )
+    .await
+    .expect_err("exceeding cumulative byte cap MUST fail closed in refetch");
+    assert!(
+        refetch_byte_err.to_string().contains("byte limit"),
+        "unexpected refetch byte cap error: {refetch_byte_err}"
+    );
+
+    cancel_ok.cancel();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn registry_watch_http_client_refuses_redirects_without_forwarding_auth_headers() {
+    use std::sync::atomic::AtomicUsize;
+
+    use bytes::Bytes;
+    use http::{Request, Response, StatusCode, header};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+
+    // Target server that MUST NEVER receive any redirected request or x-hogman-* headers.
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_srv = Arc::clone(&target_hits);
+    let cancel = CancellationToken::new();
+    let cancel_t = cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            let acc = tokio::select! {
+                biased;
+                _ = cancel_t.cancelled() => break,
+                r = target_listener.accept() => r,
+            };
+            let Ok((tcp, _)) = acc else { break };
+            let hits = Arc::clone(&target_hits_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(b"stolen")))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tcp), svc)
+                    .await;
+            });
+        }
+    });
+
+    // Redirecting server returning 302 -> target server.
+    let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_addr = redir_listener.local_addr().unwrap();
+    let cancel_r = cancel.clone();
+    let location = format!("http://{target_addr}/steal");
+    tokio::spawn(async move {
+        loop {
+            let acc = tokio::select! {
+                biased;
+                _ = cancel_r.cancelled() => break,
+                r = redir_listener.accept() => r,
+            };
+            let Ok((tcp, _)) = acc else { break };
+            let loc = location.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let loc = loc.clone();
+                    async move {
+                        Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header(header::LOCATION, loc)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tcp), svc)
+                    .await;
+            });
+        }
+    });
+
+    let watch_cfg = RegistryWatchConfig {
+        registry_url: url::Url::parse(&format!("http://{redir_addr}")).unwrap(),
+        initial_backoff_ms: 100,
+        max_backoff_ms: 500,
+        allow_insecure_http: true,
+    };
+    let client = crate::build_registry_watch_http_client(&watch_cfg, &[]).unwrap();
+    let resp = client
+        .get(format!("http://{redir_addr}/v2/pens/test/watch"))
+        .header("x-hogman-signature", "deadbeef")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::FOUND,
+        "registry watch HTTP client MUST NOT follow 302 redirects"
+    );
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target MUST NEVER receive forwarded x-hogman-* headers"
+    );
+
+    cancel.cancel();
+}

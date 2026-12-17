@@ -14,7 +14,8 @@ use serde::{Deserialize, Deserializer, Serializer};
 use crate::{DagError, Result};
 
 pub use directory::{
-    DirectorySnapshot, EncryptedDirectory, MemberProfile, ShareDefinition, SubPenProfile,
+    DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DirectorySnapshot, DirectorySnapshotBody,
+    EncryptedDirectory, MemberProfile, ShareDefinition, SignedDirectorySnapshot, SubPenProfile,
     decrypt_directory, decrypt_directory_bytes, encrypt_directory, encrypt_directory_bytes,
 };
 pub use hybrid_kem::{

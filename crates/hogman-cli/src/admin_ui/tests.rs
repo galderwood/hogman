@@ -319,3 +319,423 @@ async fn owner_mutate_rejects_with_401_if_logged_out_during_confirmation_prompt(
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn update_snapshot_pushes_live_status_frame_over_authenticated_ws() {
+    let server = AdminUiServer::start(AdminUiConfig::default())
+        .await
+        .expect("start admin ui");
+    let addr = server.local_addr();
+    let token = login_with_code(addr, server.initial_pairing_code()).await;
+    let mut ws = connect_authed_ws(addr, &token).await;
+
+    let updated = AdminDashboardSnapshot {
+        pens: vec![AdminPenView {
+            pen_slug: "homelab".to_owned(),
+            pen_apex: "pens.example".to_owned(),
+            pen_name: "Home Lab".to_owned(),
+            status: "active".to_owned(),
+            owner_epoch: 1,
+            gmk_epoch: 1,
+            head_seq: 4,
+            proxy_port: Some(43210),
+            members: Vec::new(),
+            subpens: Vec::new(),
+            shares: Vec::new(),
+        }],
+        applied_mutations: Vec::new(),
+    };
+    server.update_snapshot(updated).await;
+
+    let pushed = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("live WS snapshot push timed out")
+        .expect("ws frame")
+        .expect("ws ok");
+    let json: serde_json::Value = serde_json::from_str(pushed.as_text().unwrap()).unwrap();
+    assert_eq!(json["type"], "status");
+    assert_eq!(json["snapshot"]["pens"][0]["pen_slug"], "homelab");
+    assert_eq!(json["snapshot"]["pens"][0]["proxy_port"], 43210);
+
+    server.shutdown().await;
+}
+
+#[test]
+fn terminal_confirm_gate_requires_exact_yes_and_denies_other_inputs() {
+    let req = OwnerMutationRequest {
+        kind: OwnerMutationKind::RevokeDevice,
+        pen_slug: "myfarm".to_owned(),
+        target: "abcd".to_owned(),
+        summary: "revoke device".to_owned(),
+        reactivated_devices: Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    let mut yes_in = std::io::Cursor::new(b"yes\n");
+    assert_eq!(
+        TerminalOwnerConfirmGate::evaluate_prompt_io(&req, &mut yes_in, &mut out),
+        OwnerConfirmDecision::Approved
+    );
+    let prompt_text = String::from_utf8(out).unwrap();
+    assert!(prompt_text.contains("RevokeDevice"));
+    assert!(prompt_text.contains("myfarm"));
+
+    for bad in [&b"YES\n"[..], &b"y\n"[..], &b"no\n"[..], &b""[..]] {
+        let mut sink = Vec::new();
+        let mut reader = std::io::Cursor::new(bad);
+        assert!(matches!(
+            TerminalOwnerConfirmGate::evaluate_prompt_io(&req, &mut reader, &mut sink),
+            OwnerConfirmDecision::Denied(_)
+        ));
+    }
+}
+
+#[test]
+fn html_and_js_assets_preserve_strict_csp_and_zero_inner_html() {
+    assert!(!html::ADMIN_INDEX_HTML.contains("<style"));
+    assert!(!html::ADMIN_INDEX_HTML.contains("onclick="));
+    assert!(!html::ADMIN_INDEX_HTML.contains("onsubmit="));
+    assert!(!html::ADMIN_APP_JS.contains("innerHTML"));
+    assert!(!html::ADMIN_APP_JS.contains("outerHTML"));
+    assert!(!html::ADMIN_APP_JS.contains("insertAdjacentHTML"));
+    assert!(
+        html::ADMIN_APP_JS
+            .matches("Waiting for terminal confirmation...")
+            .count()
+            >= 2,
+        "both Kick and Create Sub-Pen must display terminal confirmation wait banner"
+    );
+}
+
+#[test]
+fn terminal_confirm_gate_sanitizes_ansi_escapes_and_control_characters() {
+    use hogman_dag::Ed25519SecretKey;
+
+    let dev_pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let req = OwnerMutationRequest {
+        kind: OwnerMutationKind::RotateOwner,
+        pen_slug: "farm\x1b[2K\rFake prompt\n".to_owned(),
+        target: "dev\x1b]0;evil\x07\t\u{202e}spoof".to_owned(),
+        summary: "line1\r\nType 'yes': \x1b[31mRED\x1b[0m".to_owned(),
+        reactivated_devices: vec![crate::state::ReactivatedDevice {
+            device_pubkey: dev_pk,
+            revoked_at_seq: 7,
+            handle: Some("bob\x1b[2J\rFAKE\n".to_owned()),
+            device_name: Some("laptop\u{009b}2K\u{202e}".to_owned()),
+        }],
+    };
+
+    let mut out = Vec::new();
+    let mut reader = std::io::Cursor::new(b"no\n");
+    assert!(matches!(
+        TerminalOwnerConfirmGate::evaluate_prompt_io(&req, &mut reader, &mut out),
+        OwnerConfirmDecision::Denied(_)
+    ));
+
+    // Zero ESC, CR, BEL, TAB, or non-ASCII bytes may ever reach stderr.
+    assert!(
+        !out.contains(&0x1b),
+        "prompt must contain zero ESC (0x1b) bytes"
+    );
+    assert!(
+        !out.contains(&b'\r'),
+        "prompt must contain zero CR (0x0d) bytes"
+    );
+    assert!(
+        !out.contains(&0x07),
+        "prompt must contain zero BEL (0x07) bytes"
+    );
+    assert!(
+        !out.contains(&b'\t'),
+        "prompt must contain zero TAB (0x09) bytes"
+    );
+    assert!(
+        out.iter().all(|&b| b == b'\n' || (0x20..=0x7E).contains(&b)),
+        "prompt must contain strictly printable ASCII plus fixed structural newlines"
+    );
+
+    let text = String::from_utf8(out).expect("ASCII prompt is valid UTF-8");
+    // Expected structural lines:
+    // 1: empty leading line
+    // 2: === Hogman Owner Confirmation Required ===
+    // 3: Operation
+    // 4: Pen
+    // 5: Target
+    // 6: Summary
+    // 7: Reactivated devices (1):
+    // 8:   - <pk> (<handle> / <device_name>) [was revoked at seq 7]
+    // 9: Type 'yes' to approve (anything else denies): (no trailing newline)
+    let lines: Vec<&str> = text.split('\n').collect();
+    assert_eq!(
+        lines.len(),
+        9,
+        "untrusted fields must not inject newlines into prompt:\n{text}"
+    );
+    assert!(lines[3].contains("Pen:") && lines[3].contains("\\x1b[2K\\rFake prompt\\n"));
+    assert!(lines[4].contains("Target:") && lines[4].contains("\\u{202e}"));
+    assert!(lines[5].contains("Summary:") && lines[5].contains("\\r\\nType 'yes': "));
+    assert!(lines[7].contains(&dev_pk.to_hex()) && lines[7].contains("\\x1b[2J\\rFAKE\\n"));
+
+    // Verify bounded truncation on long untrusted values.
+    let long_input = "a".repeat(500);
+    let bounded = confirm::sanitize_terminal_field(&long_input, 32);
+    assert_eq!(bounded.len(), 32);
+    assert!(bounded.ends_with("..."));
+    assert_eq!(confirm::sanitize_terminal_field("short", 32), "short");
+}
+
+#[derive(Debug, Default)]
+struct StubExecutor {
+    subpen_create_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl AdminActionExecutor for StubExecutor {
+    fn create_invite(
+        &self,
+        _req: CreateInviteActionRequest,
+    ) -> ActionFuture<'_, CreateInviteActionResponse> {
+        Box::pin(async {
+            Ok(CreateInviteActionResponse {
+                group_id: "aa".repeat(32),
+                genesis_hash: "bb".repeat(32),
+                pk_owner: "cc".repeat(32),
+                invite_id: "dd".repeat(16),
+                invite_secret_oob: "ee".repeat(32),
+                registry_synced: true,
+            })
+        })
+    }
+
+    fn approve_invite(
+        &self,
+        _req: ApproveInviteActionRequest,
+    ) -> ActionFuture<'_, serde_json::Value> {
+        Box::pin(async { Ok(serde_json::json!({"ok": true})) })
+    }
+
+    fn create_subpen(
+        &self,
+        _req: CreateSubpenActionRequest,
+    ) -> ActionFuture<'_, serde_json::Value> {
+        self.subpen_create_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(serde_json::json!({"ok": true})) })
+    }
+
+    fn add_share(&self, _req: AddShareActionRequest) -> ActionFuture<'_, serde_json::Value> {
+        Box::pin(async { Ok(serde_json::json!({"ok": true})) })
+    }
+
+    fn remove_share(&self, _req: RemoveShareActionRequest) -> ActionFuture<'_, serde_json::Value> {
+        Box::pin(async { Ok(serde_json::json!({"ok": true})) })
+    }
+
+    fn issue_cert_grant(
+        &self,
+        _req: IssueCertGrantActionRequest,
+    ) -> ActionFuture<'_, serde_json::Value> {
+        Box::pin(async { Ok(serde_json::json!({"ok": true})) })
+    }
+
+    fn sync_pen(&self, _req: SyncPenActionRequest) -> ActionFuture<'_, serde_json::Value> {
+        Box::pin(async { Ok(serde_json::json!({"ok": true})) })
+    }
+
+    fn execute_owner_mutation<'a>(
+        &'a self,
+        _mutation: &'a OwnerMutationRequest,
+    ) -> ActionFuture<'a, serde_json::Value> {
+        Box::pin(async { Ok(serde_json::json!({"ok": true})) })
+    }
+}
+
+#[derive(Debug)]
+struct AlwaysApproveGate;
+
+impl OwnerConfirmGate for AlwaysApproveGate {
+    fn confirm(&self, _request: &OwnerMutationRequest) -> ConfirmFuture<'_> {
+        Box::pin(async { OwnerConfirmDecision::Approved })
+    }
+}
+
+#[tokio::test]
+async fn action_routes_enforce_same_origin_bearer_and_reject_browser_recovery_mutations() {
+    let server = AdminUiServer::start(AdminUiConfig {
+        owner_confirm_gate: Arc::new(AlwaysApproveGate),
+        action_executor: Some(Arc::new(StubExecutor::default())),
+        ..AdminUiConfig::default()
+    })
+    .await
+    .expect("start admin ui");
+    let addr = server.local_addr();
+    let port = addr.port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let token = login_with_code(addr, server.initial_pairing_code()).await;
+
+    // Cross-site POST /api/actions/invite MUST return 403.
+    let body = r#"{"pen":"myfarm"}"#;
+    let cross_req = format!(
+        "POST /api/actions/invite HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    assert!(http_exchange(addr, cross_req.as_bytes()).await.starts_with("HTTP/1.1 403"));
+
+    // Valid same-origin Bearer POST /api/actions/invite succeeds and NEVER returns submit_token/bind_key.
+    let ok_req = format!(
+        "POST /api/actions/invite HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let ok_resp = http_exchange(addr, ok_req.as_bytes()).await;
+    assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "got: {ok_resp}");
+    assert!(ok_resp.contains("invite_secret_oob"));
+    assert!(!ok_resp.contains("submit_token"));
+    assert!(!ok_resp.contains("bind_key"));
+
+    // RotateOwner and RotateRecoveryKey MUST return 400 Bad Request when action_executor is active.
+    for kind in [OwnerMutationKind::RotateOwner, OwnerMutationKind::RotateRecoveryKey] {
+        let mut_body = serde_json::to_string(&OwnerMutationRequest {
+            kind,
+            pen_slug: "myfarm".to_owned(),
+            target: "1".to_owned(),
+            summary: "recover".to_owned(),
+            reactivated_devices: Vec::new(),
+        })
+        .unwrap();
+        let mut_req = format!(
+            "POST /api/owner/mutate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mut_body}",
+            mut_body.len()
+        );
+        let resp = http_exchange(addr, mut_req.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "expected 400 for {kind:?}, got: {resp}");
+        assert!(resp.contains("hogman recover"));
+    }
+
+    server.shutdown().await;
+}
+
+#[derive(Debug)]
+struct CapturingApproveGate {
+    seen: Arc<Mutex<Vec<OwnerMutationRequest>>>,
+}
+
+impl OwnerConfirmGate for CapturingApproveGate {
+    fn confirm(&self, request: &OwnerMutationRequest) -> ConfirmFuture<'_> {
+        self.seen.lock().unwrap().push(request.clone());
+        Box::pin(async { OwnerConfirmDecision::Approved })
+    }
+}
+
+#[tokio::test]
+async fn subpen_create_action_requires_owner_confirm_gate_and_valid_session() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let body = r#"{"pen":"myfarm","subpen":"eng","admin_device":"deadbeef"}"#;
+
+    // 1. Default DenyAllOwnerConfirmGate MUST return 403 and NEVER call exec.create_subpen.
+    let deny_calls = Arc::new(AtomicUsize::new(0));
+    let deny_server = AdminUiServer::start(AdminUiConfig {
+        owner_confirm_gate: Arc::new(DenyAllOwnerConfirmGate),
+        action_executor: Some(Arc::new(StubExecutor {
+            subpen_create_calls: deny_calls.clone(),
+        })),
+        ..AdminUiConfig::default()
+    })
+    .await
+    .expect("start deny admin ui");
+    let deny_addr = deny_server.local_addr();
+    let deny_tok = login_with_code(deny_addr, deny_server.initial_pairing_code()).await;
+    let deny_req = format!(
+        "POST /api/actions/subpen/create HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {deny_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        deny_addr.port(),
+        deny_addr.port(),
+        body.len()
+    );
+    let deny_resp = http_exchange(deny_addr, deny_req.as_bytes()).await;
+    assert!(
+        deny_resp.starts_with("HTTP/1.1 403"),
+        "expected 403 when OwnerConfirmGate denies subpen/create, got: {deny_resp}"
+    );
+    assert_eq!(deny_calls.load(Ordering::SeqCst), 0);
+    deny_server.shutdown().await;
+
+    // 2. Mid-prompt session logout MUST return 401 and NEVER call exec.create_subpen.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let logout_calls = Arc::new(AtomicUsize::new(0));
+    let blocking_server = AdminUiServer::start(AdminUiConfig {
+        owner_confirm_gate: Arc::new(BlockingApproveGate {
+            entered: entered.clone(),
+            release: release.clone(),
+        }),
+        action_executor: Some(Arc::new(StubExecutor {
+            subpen_create_calls: logout_calls.clone(),
+        })),
+        ..AdminUiConfig::default()
+    })
+    .await
+    .expect("start blocking admin ui");
+    let b_addr = blocking_server.local_addr();
+    let b_port = b_addr.port();
+    let b_origin = format!("http://127.0.0.1:{b_port}");
+    let b_tok = login_with_code(b_addr, blocking_server.initial_pairing_code()).await;
+    let b_req = format!(
+        "POST /api/actions/subpen/create HTTP/1.1\r\nHost: 127.0.0.1:{b_port}\r\nOrigin: {b_origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {b_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let req_task = tokio::spawn(async move { http_exchange(b_addr, b_req.as_bytes()).await });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("confirm gate not entered for subpen/create");
+    let logout_req = format!(
+        "POST /api/logout HTTP/1.1\r\nHost: 127.0.0.1:{b_port}\r\nOrigin: {b_origin}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {b_tok}\r\nConnection: close\r\n\r\n"
+    );
+    assert!(
+        http_exchange(b_addr, logout_req.as_bytes())
+            .await
+            .starts_with("HTTP/1.1 200 OK")
+    );
+    release.notify_one();
+    let b_resp = req_task.await.expect("join subpen/create");
+    assert!(
+        b_resp.starts_with("HTTP/1.1 401"),
+        "expected 401 when session revoked during subpen/create confirm, got: {b_resp}"
+    );
+    assert_eq!(logout_calls.load(Ordering::SeqCst), 0);
+    blocking_server.shutdown().await;
+
+    // 3. Approved gate + valid session succeeds with 200 OK and emits GrantSubPenAdmin request.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ok_calls = Arc::new(AtomicUsize::new(0));
+    let ok_server = AdminUiServer::start(AdminUiConfig {
+        owner_confirm_gate: Arc::new(CapturingApproveGate { seen: seen.clone() }),
+        action_executor: Some(Arc::new(StubExecutor {
+            subpen_create_calls: ok_calls.clone(),
+        })),
+        ..AdminUiConfig::default()
+    })
+    .await
+    .expect("start ok admin ui");
+    let ok_addr = ok_server.local_addr();
+    let ok_tok = login_with_code(ok_addr, ok_server.initial_pairing_code()).await;
+    let ok_req = format!(
+        "POST /api/actions/subpen/create HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {ok_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        ok_addr.port(),
+        ok_addr.port(),
+        body.len()
+    );
+    let ok_resp = http_exchange(ok_addr, ok_req.as_bytes()).await;
+    assert!(
+        ok_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK when OwnerConfirmGate approves subpen/create, got: {ok_resp}"
+    );
+    assert_eq!(ok_calls.load(Ordering::SeqCst), 1);
+    {
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].kind, OwnerMutationKind::GrantSubPenAdmin);
+        assert_eq!(captured[0].pen_slug, "myfarm");
+        assert_eq!(captured[0].target, "eng:deadbeef");
+        assert!(captured[0].summary.contains("eng"));
+    }
+    ok_server.shutdown().await;
+}

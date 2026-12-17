@@ -189,7 +189,8 @@ pub(super) fn handle_ws_upgrade(
             return;
         };
 
-        let initial_snap = ws_state.snapshot.read().await.clone();
+        let mut snapshot_rx = ws_state.snapshot_tx.subscribe();
+        let initial_snap = snapshot_rx.borrow_and_update().clone();
         if let Ok(ok_json) = serde_json::to_string(&WsServerFrame::AuthOk {
             snapshot: &initial_snap,
         }) && ws.send(Message::text(ok_json)).await.is_err()
@@ -228,6 +229,26 @@ pub(super) fn handle_ws_upgrade(
                         break;
                     }
                 }
+                snap_changed = snapshot_rx.changed() => {
+                    if snap_changed.is_err() {
+                        break;
+                    }
+                    if !ws_state.sessions.verify_hash(&token_hash) {
+                        let _ = ws
+                            .send(Message::close(
+                                Some(CloseCode::POLICY_VIOLATION),
+                                "session expired",
+                            ))
+                            .await;
+                        break;
+                    }
+                    let snap = snapshot_rx.borrow_and_update().clone();
+                    if let Ok(payload) = serde_json::to_string(&WsServerFrame::Status { snapshot: &snap })
+                        && ws.send(Message::text(payload)).await.is_err()
+                    {
+                        break;
+                    }
+                }
                 next_item = ws.next() => {
                     let Some(Ok(msg)) = next_item else {
                         break;
@@ -247,7 +268,7 @@ pub(super) fn handle_ws_upgrade(
                     if let Some(txt) = msg.as_text() {
                         match serde_json::from_str::<WsClientFrame>(txt) {
                             Ok(WsClientFrame::GetStatus) => {
-                                let snap = ws_state.snapshot.read().await.clone();
+                                let snap = snapshot_rx.borrow_and_update().clone();
                                 if let Ok(payload) = serde_json::to_string(&WsServerFrame::Status { snapshot: &snap })
                                     && ws.send(Message::text(payload)).await.is_err()
                                 {

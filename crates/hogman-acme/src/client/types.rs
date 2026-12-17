@@ -27,7 +27,11 @@ pub struct AcmeConfig {
     pub fallback_ca_url: Option<String>,
     /// Optional contact `mailto:` URI for Let's Encrypt account registration.
     pub primary_contact_mailto: Option<String>,
-    /// Optional path to a custom root CA PEM file (used by both `instant-acme` and `reqwest`).
+    /// Optional in-memory custom root CA PEM bundle (preferred over `custom_root_pem_path`
+    /// to avoid disk TOCTOU re-reads; used by both `instant-acme` and `reqwest`).
+    pub custom_root_pem: Option<Vec<u8>>,
+    /// Optional path to a custom root CA PEM file (read once via `O_NOFOLLOW | O_NONBLOCK`
+    /// when `custom_root_pem` is `None`).
     pub custom_root_pem_path: Option<PathBuf>,
     /// ACME order polling policy (`instant_acme::RetryPolicy`).
     pub order_retry_policy: RetryPolicy,
@@ -51,6 +55,7 @@ impl fmt::Debug for AcmeConfig {
             .field("primary_ca_url", &self.primary_ca_url)
             .field("fallback_ca_url", &self.fallback_ca_url)
             .field("primary_contact_mailto", &self.primary_contact_mailto)
+            .field("has_custom_root_pem", &self.custom_root_pem.is_some())
             .field("custom_root_pem_path", &self.custom_root_pem_path)
             .field("propagation_delay", &self.propagation_delay)
             .field("lock_mode", &self.lock_mode)
@@ -70,6 +75,7 @@ impl AcmeConfig {
             primary_ca_url: LetsEncrypt::Production.url().to_owned(),
             fallback_ca_url: Some(DEFAULT_GTS_DIRECTORY_URL.to_owned()),
             primary_contact_mailto: None,
+            custom_root_pem: None,
             custom_root_pem_path: None,
             order_retry_policy: RetryPolicy::new()
                 .initial_delay(Duration::from_secs(1))

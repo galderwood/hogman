@@ -243,6 +243,7 @@ impl RegistryStore {
 
             advance_state_clock(&mut state, created_at, now_unix);
             let (watch_tx, _) = broadcast::channel(WATCH_BROADCAST_CAPACITY);
+            let (dir_watch_tx, _) = watch::channel(None);
             let (watch_auth_tx, _) = watch::channel(0u64);
             self.pens.insert(
                 group_id,
@@ -254,6 +255,7 @@ impl RegistryStore {
                     active_sub_id,
                     created_at,
                     watch_tx,
+                    dir_watch_tx,
                     watch_auth_tx,
                 })),
             );
@@ -328,6 +330,15 @@ pub(super) fn init_schema(conn: &Connection) -> Result<()> {
             cbor_bytes  BLOB NOT NULL,
             updated_at  INTEGER NOT NULL,
             PRIMARY KEY (group_id, host_pubkey)
+        );
+
+        CREATE TABLE IF NOT EXISTS directory_snapshots (
+            group_id    BLOB PRIMARY KEY,
+            owner_epoch INTEGER NOT NULL,
+            gmk_epoch   INTEGER NOT NULL,
+            dir_seq     INTEGER NOT NULL,
+            cbor_bytes  BLOB NOT NULL,
+            updated_at  INTEGER NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS pending_invites (

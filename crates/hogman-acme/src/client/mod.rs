@@ -44,7 +44,10 @@ use crate::ari::{
 };
 use crate::fqdn::{ShareFqdn, validate_pen_apex};
 use crate::ns1::{ClockFn, Dns01Client, system_unix_secs, validate_contact_mailto};
-use crate::storage::{AcmeStorage, StoragePersistenceStatus, StoredCertificate};
+use crate::storage::{
+    AcmeStorage, MAX_CUSTOM_ROOT_PEM_BYTES, StoragePersistenceStatus, StoredCertificate,
+    read_bounded_regular_file,
+};
 use crate::x509::{parse_pem_cert_chain, parse_pem_private_key};
 use crate::{AcmeError, Result};
 
@@ -63,6 +66,7 @@ pub struct CertManager {
     storage: AcmeStorage,
     dns_client: Arc<dyn Dns01Client>,
     http: reqwest::Client,
+    resolved_custom_root_pem: Option<Vec<u8>>,
     clock: ClockFn,
     accounts: Mutex<CachedAccounts>,
     directories: Mutex<HashMap<String, AcmeDirectoryInfo>>,
@@ -83,6 +87,7 @@ impl CertManager {
     pub fn new(config: AcmeConfig, dns_client: Arc<dyn Dns01Client>) -> Result<Self> {
         validate_pen_apex(&config.pen_apex)
             .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         validate_ca_url(
             "primary_ca_url",
             &config.primary_ca_url,
@@ -108,8 +113,23 @@ impl CertManager {
             None,
         )?;
 
+        let resolved_custom_root_pem =
+            match (&config.custom_root_pem, &config.custom_root_pem_path) {
+                (Some(pem_bytes), _) => {
+                    validate_custom_root_pem_bytes(pem_bytes)?;
+                    Some(pem_bytes.clone())
+                }
+                (None, Some(pem_path)) => {
+                    let pem_bytes =
+                        read_bounded_regular_file(pem_path, MAX_CUSTOM_ROOT_PEM_BYTES)?;
+                    validate_custom_root_pem_bytes(&pem_bytes)?;
+                    Some(pem_bytes)
+                }
+                (None, None) => None,
+            };
+
         let http = build_ca_http_client(
-            config.custom_root_pem_path.as_deref(),
+            resolved_custom_root_pem.as_deref(),
             config.allow_insecure_http,
         )?;
 
@@ -118,6 +138,7 @@ impl CertManager {
             storage,
             dns_client,
             http,
+            resolved_custom_root_pem,
             clock,
             accounts: Mutex::new(CachedAccounts::default()),
             directories: Mutex::new(HashMap::new()),
@@ -389,8 +410,40 @@ fn validate_ca_url(label: &str, raw: &str, allow_insecure_http: bool) -> Result<
     Ok(())
 }
 
+fn validate_custom_root_pem_bytes(pem_bytes: &[u8]) -> Result<()> {
+    if pem_bytes.is_empty() {
+        return Err(AcmeError::Protocol(
+            "custom ACME root CA PEM must not be empty".to_owned(),
+        ));
+    }
+    if (pem_bytes.len() as u64) > MAX_CUSTOM_ROOT_PEM_BYTES {
+        return Err(AcmeError::Protocol(format!(
+            "custom ACME root CA PEM exceeds maximum allowed size of {MAX_CUSTOM_ROOT_PEM_BYTES} bytes"
+        )));
+    }
+    let mut cursor = std::io::Cursor::new(pem_bytes);
+    let mut cert_count = 0usize;
+    for item in rustls_pemfile::certs(&mut cursor) {
+        item.map_err(|e| AcmeError::Protocol(format!("invalid custom ACME root CA PEM: {e}")))?;
+        cert_count = cert_count.saturating_add(1);
+    }
+    if cert_count == 0 {
+        return Err(AcmeError::Protocol(
+            "custom ACME root CA PEM contains zero valid certificates".to_owned(),
+        ));
+    }
+    let bundle = Certificate::from_pem_bundle(pem_bytes)
+        .map_err(|e| AcmeError::Protocol(format!("failed to parse custom ACME root CA: {e}")))?;
+    if bundle.is_empty() {
+        return Err(AcmeError::Protocol(
+            "custom ACME root CA PEM bundle contains zero certificates".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn build_ca_http_client(
-    custom_root_pem_path: Option<&std::path::Path>,
+    custom_root_pem: Option<&[u8]>,
     allow_insecure_http: bool,
 ) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
@@ -400,14 +453,9 @@ fn build_ca_http_client(
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30));
 
-    if let Some(pem_path) = custom_root_pem_path {
-        let pem_bytes = std::fs::read(pem_path)?;
-        let certs = Certificate::from_pem_bundle(&pem_bytes).map_err(|e| {
-            AcmeError::Protocol(format!(
-                "failed to parse custom ACME root CA {}: {e}",
-                pem_path.display()
-            ))
-        })?;
+    if let Some(pem_bytes) = custom_root_pem {
+        let certs = Certificate::from_pem_bundle(pem_bytes)
+            .map_err(|e| AcmeError::Protocol(format!("failed to parse custom ACME root CA: {e}")))?;
         builder = builder.tls_certs_only(certs);
     }
 

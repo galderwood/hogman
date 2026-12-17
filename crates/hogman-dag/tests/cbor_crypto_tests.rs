@@ -9,12 +9,12 @@ use hogman_dag::cbor::{
     encode_canonical_value, encode_canonical_value_int_keys, entry_hash,
 };
 use hogman_dag::crypto::{
-    DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash, Gmk,
-    GroupId, HybridKemKeyPair, KeyCommit, MemberProfile, MlKem768EncapsulationKey,
-    MlKem768KeyPair, ScopeSalt, ShareDefinition, SubPenId, SubPenProfile, WrapAlg,
-    X25519PublicKey, compute_key_commit, decrypt_directory, derive_pen_transport_key,
-    encrypt_directory, sign_device_pop, unwrap_gmk, validate_mlkem_ek, validate_x25519_public_key,
-    verify_device_pop, wrap_gmk,
+    DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DirectorySnapshot, DirectorySnapshotBody, Ed25519PublicKey,
+    Ed25519SecretKey, Ed25519Signature, EntryHash, Gmk, GroupId, HybridKemKeyPair, KeyCommit,
+    MemberProfile, MlKem768EncapsulationKey, MlKem768KeyPair, ScopeSalt, ShareDefinition,
+    SignedDirectorySnapshot, SubPenId, SubPenProfile, WrapAlg, X25519PublicKey, compute_key_commit,
+    decrypt_directory, derive_pen_transport_key, encrypt_directory, sign_device_pop, unwrap_gmk,
+    validate_mlkem_ek, validate_x25519_public_key, verify_device_pop, wrap_gmk,
 };
 use hogman_dag::log::{RevocationAck, RevocationAckBody, WrapBlobKey};
 use hogman_dag::{DagError, ML_KEM_768_EK_LEN};
@@ -559,4 +559,128 @@ fn directory_encryption_device_pop_and_revocation_ack() {
     let mut bad_ack = ack_dec;
     bad_ack.body.acked_seq += 1;
     assert!(bad_ack.verify().is_err());
+}
+
+#[test]
+fn signed_directory_snapshot_roundtrip_and_rejections() {
+    assert_eq!(
+        DIRECTORY_SNAPSHOT_SIGNING_CONTEXT,
+        b"hogman-v2-directory-snapshot"
+    );
+
+    let group_id = GroupId::generate().unwrap();
+    let other_group_id = GroupId::generate().unwrap();
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let owner_pk = owner_sk.public_key();
+    let other_owner_sk = Ed25519SecretKey::generate().unwrap();
+    let other_owner_pk = other_owner_sk.public_key();
+    let host_pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let gmk = Gmk::generate().unwrap();
+    let wrong_gmk = Gmk::generate().unwrap();
+
+    let mut shares = BTreeMap::new();
+    shares.insert(
+        "photos--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "photos".to_owned(),
+            display_name: "Photos".to_owned(),
+            subpen_id: None,
+            host_pubkey: host_pk,
+            grant_id: None,
+        },
+    );
+    let snapshot = DirectorySnapshot {
+        pen_name: "My Farm".to_owned(),
+        pen_slug: "myfarm".to_owned(),
+        members: BTreeMap::new(),
+        subpens: BTreeMap::new(),
+        shares,
+    };
+
+    // dir_seq == 0 rejected at sign time
+    assert!(
+        SignedDirectorySnapshot::sign(&owner_sk, group_id, 1, 1, 0, &gmk, &snapshot).is_err(),
+        "dir_seq == 0 must be rejected at sign time"
+    );
+
+    let signed = SignedDirectorySnapshot::sign(&owner_sk, group_id, 1, 2, 3, &gmk, &snapshot)
+        .expect("sign directory snapshot");
+    let cbor = signed.to_canonical_cbor().expect("canonical encode");
+    let decoded = SignedDirectorySnapshot::from_canonical_cbor(&cbor).expect("canonical decode");
+    assert_eq!(decoded, signed);
+
+    // Valid verify_signature & verify_and_decrypt round-trip
+    decoded.verify_signature(&owner_pk).expect("valid sig");
+    let plain = decoded
+        .verify_and_decrypt(&group_id, &owner_pk, 1, 2, &gmk)
+        .expect("valid verify_and_decrypt");
+    assert_eq!(plain, snapshot);
+
+    // Wrong owner rejected
+    assert!(decoded.verify_signature(&other_owner_pk).is_err());
+    assert!(
+        decoded
+            .verify_and_decrypt(&group_id, &other_owner_pk, 1, 2, &gmk)
+            .is_err()
+    );
+
+    // Wrong group_id / owner_epoch / gmk_epoch / gmk rejected
+    assert!(
+        decoded
+            .verify_and_decrypt(&other_group_id, &owner_pk, 1, 2, &gmk)
+            .is_err()
+    );
+    assert!(
+        decoded
+            .verify_and_decrypt(&group_id, &owner_pk, 2, 2, &gmk)
+            .is_err()
+    );
+    assert!(
+        decoded
+            .verify_and_decrypt(&group_id, &owner_pk, 1, 3, &gmk)
+            .is_err()
+    );
+    assert!(
+        decoded
+            .verify_and_decrypt(&group_id, &owner_pk, 1, 2, &wrong_gmk)
+            .is_err()
+    );
+
+    // Tampered CBOR bytes rejected (either canonical CBOR error or signature failure)
+    let mut tampered_cbor = cbor.clone();
+    let last_idx = tampered_cbor.len() - 1;
+    tampered_cbor[last_idx] ^= 0x01;
+    if let Ok(tampered_decoded) = SignedDirectorySnapshot::from_canonical_cbor(&tampered_cbor) {
+        assert!(tampered_decoded.verify_signature(&owner_pk).is_err());
+    }
+
+    // Tampered body field rejected by verify_signature
+    let mut tampered_body = decoded.clone();
+    tampered_body.body.dir_seq = 4;
+    assert!(tampered_body.verify_signature(&owner_pk).is_err());
+
+    // Mutated dir_seq == 0 rejected by verify_signature & to_canonical_cbor
+    let mut zero_seq = decoded.clone();
+    zero_seq.body.dir_seq = 0;
+    assert!(zero_seq.verify_signature(&owner_pk).is_err());
+    assert!(zero_seq.to_canonical_cbor().is_err());
+
+    // Manually crafted CBOR with dir_seq == 0 rejected on decode
+    let raw_zero_body = Value::Map(vec![
+        (cbor_u64(0), cbor_bytes(group_id.as_bytes().as_slice())),
+        (cbor_u64(1), cbor_u64(1)),
+        (cbor_u64(2), cbor_u64(2)),
+        (cbor_u64(3), cbor_u64(0)),
+        (cbor_u64(4), cbor_bytes(owner_pk.as_bytes().as_slice())),
+        (cbor_u64(5), decoded.body.directory.to_cbor_value().unwrap()),
+    ]);
+    let raw_zero_body_cbor = encode_canonical_value_int_keys(&raw_zero_body).unwrap();
+    assert!(DirectorySnapshotBody::from_canonical_cbor(&raw_zero_body_cbor).is_err());
+
+    let raw_zero_signed = Value::Map(vec![
+        (cbor_u64(0), raw_zero_body),
+        (cbor_u64(1), cbor_bytes(decoded.signature.as_bytes().as_slice())),
+    ]);
+    let raw_zero_signed_cbor = encode_canonical_value_int_keys(&raw_zero_signed).unwrap();
+    assert!(SignedDirectorySnapshot::from_canonical_cbor(&raw_zero_signed_cbor).is_err());
 }

@@ -23,6 +23,9 @@ pub const MAX_ENTRIES_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Broadcast channel capacity per pen for live SSE watch subscribers.
 pub(super) const WATCH_BROADCAST_CAPACITY: usize = 256;
 
+/// Maximum serialized byte size of an out-of-log [`hogman_dag::SignedDirectorySnapshot`] (256 KiB).
+pub const MAX_DIRECTORY_BODY_BYTES: usize = 256 * 1024;
+
 /// Configuration for [`super::RegistryStore`].
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
@@ -93,6 +96,23 @@ pub struct WatchEvent {
     pub entry_cbor_hex: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint_blob_cbor_hex: Option<String>,
+}
+
+/// Metadata returned after committing an out-of-log [`hogman_dag::SignedDirectorySnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectorySnapshotMeta {
+    pub owner_epoch: u64,
+    pub gmk_epoch: u64,
+    pub dir_seq: u64,
+}
+
+/// Live SSE notification pushed when an owner updates `/v2/pens/{group_id}/directory`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryUpdateEvent {
+    pub group_id: String,
+    pub owner_epoch: u64,
+    pub gmk_epoch: u64,
+    pub dir_seq: u64,
 }
 
 /// Single peer ACL record exported to `relay_sync`.

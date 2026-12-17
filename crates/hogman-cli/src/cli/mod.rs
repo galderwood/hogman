@@ -12,25 +12,21 @@ mod tests;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use tracing::warn;
-use url::Url;
 
-use hogman_dag::{
-    AuthorityState, Ed25519SecretKey, Gmk, GroupId, HybridKemKeyPair, compute_key_commit,
-};
-
-use crate::state::{
-    KeySyncPolicy, KeychainSlot, KeychainStore, decode_hybrid_kem_keypair,
-    encode_hybrid_kem_keypair, validate_control_plane_url,
+use crate::ops::{
+    load_or_init_master_seed, parse_and_validate_relays, store_device_hybrid_kem, store_pen_gmk,
 };
 
 pub use args::{
-    BrowserTarget, Cli, CliGameProto, Commands, GameCommand, ShareCommand, SubpenCommand,
+    BrowserTarget, Cli, CliGameProto, Commands, GameCommand, HostdCommand, ShareCommand,
+    SubpenCommand,
 };
 pub use invite::execute_join_with_secret;
+#[cfg(test)]
+pub(crate) use runtime::spawn_native_snapshot_watcher;
 
 /// Production Hogman V2 dedicated pen apex domain (`p.hogpen.network`).
 pub use hogman_dag::DEFAULT_PEN_APEX;
@@ -119,10 +115,11 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             is_host,
             offline,
         } => {
+            let display_name = name.unwrap_or_else(|| pen.clone());
             pen::run_init(
                 &ctx,
                 pen,
-                name,
+                display_name,
                 apex,
                 handle,
                 device_name,
@@ -171,7 +168,9 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             pen,
             invite_id,
             is_host,
-        } => invite::run_approve(&ctx, pen, invite_id, is_host).await,
+            handle,
+            device_name,
+        } => invite::run_approve(&ctx, pen, invite_id, is_host, handle, device_name).await,
         Commands::Sync {
             group_id,
             pen,
@@ -192,7 +191,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             confirm,
         } => pen::run_kick(&ctx, pen, device, confirm).await,
         Commands::Subpen { action } => share::run_subpen(&ctx, action).await,
-        Commands::Share { action } => share::run_share(&ctx, action),
+        Commands::Share { action } => share::run_share(&ctx, action).await,
+        Commands::Hostd { action } => share::run_hostd(&ctx, action),
         Commands::Game { action } => runtime::run_game(&ctx, action).await,
         Commands::Recover {
             pen,
@@ -212,138 +212,4 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         } => runtime::run_native_host(&ctx, default_sock, socket, print_manifest, extension_ids).await,
         Commands::Daemon { socket, admin } => runtime::run_daemon(&ctx, default_sock, socket, admin).await,
     }
-}
-
-fn unix_now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-fn load_owner_secret_key(
-    keychain: &dyn KeychainStore,
-    group_id: GroupId,
-) -> anyhow::Result<Ed25519SecretKey> {
-    let raw = keychain
-        .load_secret(&KeychainSlot::owner_key(group_id))?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "owner signing key sk_owner not found in local keychain for pen {}",
-                group_id.to_hex()
-            )
-        })?;
-    let arr: [u8; 32] = raw
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("corrupt sk_owner length in local keychain"))?;
-    Ok(Ed25519SecretKey::from_bytes(arr))
-}
-
-fn store_device_hybrid_kem(
-    keychain: &dyn KeychainStore,
-    group_id: GroupId,
-    kem: &HybridKemKeyPair,
-) -> anyhow::Result<()> {
-    let encoded = encode_hybrid_kem_keypair(kem)?;
-    keychain.store_secret(
-        &KeychainSlot::device_hybrid_kem(group_id),
-        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-        &encoded,
-    )?;
-    Ok(())
-}
-
-fn load_device_hybrid_kem(
-    keychain: &dyn KeychainStore,
-    group_id: GroupId,
-) -> anyhow::Result<HybridKemKeyPair> {
-    let raw = keychain
-        .load_secret(&KeychainSlot::device_hybrid_kem(group_id))?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "device hybrid PQ KEM keypair not found in local keychain for pen {}",
-                group_id.to_hex()
-            )
-        })?;
-    Ok(decode_hybrid_kem_keypair(&raw)?)
-}
-
-fn store_pen_gmk(
-    keychain: &dyn KeychainStore,
-    group_id: GroupId,
-    gmk: &Gmk,
-) -> anyhow::Result<()> {
-    keychain.store_secret(
-        &KeychainSlot::pen_gmk(group_id),
-        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-        gmk.as_bytes(),
-    )?;
-    Ok(())
-}
-
-fn load_pen_gmk(keychain: &dyn KeychainStore, group_id: GroupId) -> anyhow::Result<Option<Gmk>> {
-    let Some(raw) = keychain.load_secret(&KeychainSlot::pen_gmk(group_id))? else {
-        return Ok(None);
-    };
-    let arr: [u8; 32] = raw
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("corrupt persisted GMK length in local keychain"))?;
-    Ok(Some(Gmk::from_bytes(arr)))
-}
-
-fn load_verified_pen_gmk(
-    keychain: &dyn KeychainStore,
-    state: &AuthorityState,
-) -> anyhow::Result<Gmk> {
-    let gmk = load_pen_gmk(keychain, state.group_id())?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "current GMK not found in local keychain for pen {} (run `hogman sync` first)",
-            state.group_id().to_hex()
-        )
-    })?;
-    let commit = compute_key_commit(
-        &state.group_id(),
-        state.owner_epoch(),
-        state.gmk_epoch(),
-        &gmk,
-    );
-    if !commit.ct_eq(&state.key_commit()) {
-        bail!(
-            "local persisted GMK does not match Layer-0 key_commit at owner_epoch={}, gmk_epoch={} (run `hogman sync`)",
-            state.owner_epoch(),
-            state.gmk_epoch()
-        );
-    }
-    Ok(gmk)
-}
-
-fn parse_and_validate_relays(
-    raw_urls: &[String],
-    allow_insecure_http: bool,
-) -> anyhow::Result<Vec<Url>> {
-    let mut out = Vec::with_capacity(raw_urls.len());
-    for raw in raw_urls {
-        let u = Url::parse(raw).with_context(|| format!("invalid relay URL {raw:?}"))?;
-        validate_control_plane_url("relay", &u, allow_insecure_http)?;
-        out.push(u);
-    }
-    Ok(out)
-}
-
-fn load_or_init_master_seed(keychain: &dyn KeychainStore) -> anyhow::Result<[u8; 32]> {
-    let slot = KeychainSlot::device_transport_master_seed();
-    if let Some(existing) = keychain.load_secret(&slot)? {
-        let arr: [u8; 32] = existing
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("corrupt device transport master seed length"))?;
-        return Ok(arr);
-    }
-    let mut seed = [0u8; 32];
-    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut seed)
-        .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating master seed"))?;
-    keychain.store_secret(&slot, KeySyncPolicy::ThisDeviceOnlyNonSynchronizable, &seed)?;
-    Ok(seed)
 }

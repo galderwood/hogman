@@ -39,6 +39,9 @@ use fs_helpers::{ensure_dir_0700, validate_storage_segment};
 use crate::ns1::{ClockFn, system_unix_secs};
 use crate::{AcmeError, AcmeProvider, Result};
 
+pub(crate) use fs_helpers::{
+    MAX_CUSTOM_ROOT_PEM_BYTES, create_ephemeral_0600_file, read_bounded_regular_file,
+};
 pub use fs_helpers::{
     atomic_write_file, check_ephemeral_storage, detect_ephemeral_from_mountinfo,
     detect_ephemeral_from_proc_mounts,

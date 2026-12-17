@@ -6,11 +6,17 @@ use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+use super::actions::{
+    AddShareActionRequest, AdminActionExecutor, ApproveInviteActionRequest,
+    CreateInviteActionRequest, CreateSubpenActionRequest, IssueCertGrantActionRequest,
+    RemoveShareActionRequest, SyncPenActionRequest,
+};
 use super::auth::{
     PairingVerifyResult, extract_bearer_token, verify_exact_host,
     verify_same_origin_browser_headers,
@@ -156,8 +162,47 @@ async fn handle_admin_request_inner(
         ),
         (Method::POST, "/api/login") => handle_login(req, &state).await,
         (Method::POST, "/api/logout") => handle_logout(req, &state),
-        (Method::GET, "/api/status") => handle_status(&req, &state).await,
+        (Method::GET, "/api/status") => handle_status(&req, &state),
         (Method::POST, "/api/owner/mutate") => handle_owner_mutate(req, &state).await,
+        (Method::POST, "/api/actions/invite") => {
+            handle_action(req, &state, "CreateInviteActionRequest", |exec, p: CreateInviteActionRequest| {
+                exec.create_invite(p)
+            })
+            .await
+        }
+        (Method::POST, "/api/actions/approve") => {
+            handle_action(req, &state, "ApproveInviteActionRequest", |exec, p: ApproveInviteActionRequest| {
+                exec.approve_invite(p)
+            })
+            .await
+        }
+        (Method::POST, "/api/actions/subpen/create") => {
+            handle_action_subpen_create(req, &state).await
+        }
+        (Method::POST, "/api/actions/share/add") => {
+            handle_action(req, &state, "AddShareActionRequest", |exec, p: AddShareActionRequest| {
+                exec.add_share(p)
+            })
+            .await
+        }
+        (Method::POST, "/api/actions/share/remove") => {
+            handle_action(req, &state, "RemoveShareActionRequest", |exec, p: RemoveShareActionRequest| {
+                exec.remove_share(p)
+            })
+            .await
+        }
+        (Method::POST, "/api/actions/grant/issue") => {
+            handle_action(req, &state, "IssueCertGrantActionRequest", |exec, p: IssueCertGrantActionRequest| {
+                exec.issue_cert_grant(p)
+            })
+            .await
+        }
+        (Method::POST, "/api/actions/sync") => {
+            handle_action(req, &state, "SyncPenActionRequest", |exec, p: SyncPenActionRequest| {
+                exec.sync_pen(p)
+            })
+            .await
+        }
         (Method::GET, "/api/ws") => handle_ws_upgrade(req, state, conn_permit, cancel),
         _ => json_response(
             StatusCode::NOT_FOUND,
@@ -309,7 +354,7 @@ fn handle_logout(req: Request<Incoming>, state: &AdminState) -> Response<Full<By
     )
 }
 
-async fn handle_status(req: &Request<Incoming>, state: &AdminState) -> Response<Full<Bytes>> {
+fn handle_status(req: &Request<Incoming>, state: &AdminState) -> Response<Full<Bytes>> {
     let Some(token) = extract_bearer_token(req) else {
         return json_response(
             StatusCode::UNAUTHORIZED,
@@ -333,76 +378,180 @@ async fn handle_status(req: &Request<Incoming>, state: &AdminState) -> Response<
         );
     }
 
-    let snapshot = state.snapshot.read().await.clone();
+    let snapshot = state.snapshot_tx.borrow().clone();
     json_response(StatusCode::OK, state, &snapshot)
 }
 
-async fn handle_owner_mutate(req: Request<Incoming>, state: &AdminState) -> Response<Full<Bytes>> {
+fn error_json(state: &AdminState, status: StatusCode, msg: impl Into<String>) -> Response<Full<Bytes>> {
+    json_response(
+        status,
+        state,
+        &ErrorBody {
+            error: msg.into(),
+            remaining_attempts: None,
+            regeneration_required: None,
+        },
+    )
+}
+
+async fn parse_authenticated_json_post<T: DeserializeOwned>(
+    req: Request<Incoming>,
+    state: &AdminState,
+    label: &str,
+) -> Result<(Zeroizing<String>, T), Response<Full<Bytes>>> {
     if !verify_same_origin_browser_headers(&req, &state.expected_origin) {
-        return json_response(
-            StatusCode::FORBIDDEN,
+        return Err(error_json(
             state,
-            &ErrorBody {
-                error: "Owner mutations require Sec-Fetch-Site: same-origin and exact Origin"
-                    .to_string(),
-                remaining_attempts: None,
-                regeneration_required: None,
-            },
-        );
+            StatusCode::FORBIDDEN,
+            "mutating Admin API routes require Sec-Fetch-Site: same-origin and exact Origin",
+        ));
     }
     let Some(token_ref) = extract_bearer_token(&req) else {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
+        return Err(error_json(
             state,
-            &ErrorBody {
-                error: "Authorization: Bearer token required".to_string(),
-                remaining_attempts: None,
-                regeneration_required: None,
-            },
-        );
+            StatusCode::UNAUTHORIZED,
+            "Authorization: Bearer token required",
+        ));
     };
     let token = Zeroizing::new(token_ref.to_owned());
     if !state.sessions.verify(&token) {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
+        return Err(error_json(
             state,
-            &ErrorBody {
-                error: "invalid Bearer token".to_string(),
-                remaining_attempts: None,
-                regeneration_required: None,
-            },
-        );
+            StatusCode::UNAUTHORIZED,
+            "invalid Bearer token",
+        ));
     }
 
     let body_bytes = match Limited::new(req.into_body(), MAX_JSON_BODY_BYTES).collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
-            return json_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
+            return Err(error_json(
                 state,
-                &ErrorBody {
-                    error: "mutation payload too large".to_string(),
-                    remaining_attempts: None,
-                    regeneration_required: None,
-                },
-            );
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request payload too large",
+            ));
         }
     };
 
-    let mutation: OwnerMutationRequest = match serde_json::from_slice(&body_bytes) {
-        Ok(m) => m,
+    let parsed: T = match serde_json::from_slice(&body_bytes) {
+        Ok(v) => v,
         Err(_) => {
-            return json_response(
-                StatusCode::BAD_REQUEST,
+            return Err(error_json(
                 state,
-                &ErrorBody {
-                    error: "invalid OwnerMutationRequest JSON".to_string(),
-                    remaining_attempts: None,
-                    regeneration_required: None,
-                },
-            );
+                StatusCode::BAD_REQUEST,
+                format!("invalid {label} JSON"),
+            ));
         }
     };
+    Ok((token, parsed))
+}
+
+async fn handle_action<Req, Resp, F>(
+    req: Request<Incoming>,
+    state: &AdminState,
+    label: &str,
+    call: F,
+) -> Response<Full<Bytes>>
+where
+    Req: DeserializeOwned,
+    Resp: Serialize,
+    F: for<'a> FnOnce(&'a dyn AdminActionExecutor, Req) -> super::actions::ActionFuture<'a, Resp>,
+{
+    let (_token, payload) = match parse_authenticated_json_post::<Req>(req, state, label).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    let Some(ref exec) = state.action_executor else {
+        return error_json(
+            state,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Admin UI action executor is not configured",
+        );
+    };
+    match call(exec.as_ref(), payload).await {
+        Ok(result) => json_response(StatusCode::OK, state, &result),
+        Err(err) => error_json(state, err.status_code(), err.message()),
+    }
+}
+
+async fn handle_action_subpen_create(
+    req: Request<Incoming>,
+    state: &AdminState,
+) -> Response<Full<Bytes>> {
+    let (token, payload) = match parse_authenticated_json_post::<CreateSubpenActionRequest>(
+        req,
+        state,
+        "CreateSubpenActionRequest",
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+
+    // `create_subpen` always signs and submits a Layer-0 `GrantSubPenAdmin` entry
+    // including an owner-signed ACME DNS-01 delegation (`ns1_delegation_sig`), so it
+    // MUST pass through the exact same fail-closed `OwnerConfirmGate` + post-prompt
+    // session re-verification sequence as `POST /api/owner/mutate`.
+    let admin_target = payload
+        .admin_device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("owner-device");
+    let mutation = OwnerMutationRequest {
+        kind: OwnerMutationKind::GrantSubPenAdmin,
+        pen_slug: payload.pen.clone(),
+        target: format!("{}:{admin_target}", payload.subpen),
+        summary: format!(
+            "Create Sub-Pen '{}' and grant SubPenAdmin + ACME DNS-01 delegation to {admin_target}",
+            payload.subpen
+        ),
+        reactivated_devices: Vec::new(),
+    };
+
+    let decision = state.owner_confirm_gate.confirm(&mutation).await;
+
+    // Re-verify session AFTER the confirmation prompt in case the user logged out or
+    // the session TTL expired while awaiting CLI/tray confirmation.
+    if !state.sessions.verify(&token) {
+        return error_json(
+            state,
+            StatusCode::UNAUTHORIZED,
+            "session expired or revoked during owner confirmation",
+        );
+    }
+
+    match decision {
+        OwnerConfirmDecision::Approved => {
+            let Some(ref exec) = state.action_executor else {
+                return error_json(
+                    state,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Admin UI action executor is not configured",
+                );
+            };
+            match exec.create_subpen(payload).await {
+                Ok(result) => json_response(StatusCode::OK, state, &result),
+                Err(err) => error_json(state, err.status_code(), err.message()),
+            }
+        }
+        OwnerConfirmDecision::Denied(reason) => error_json(
+            state,
+            StatusCode::FORBIDDEN,
+            format!("owner confirmation denied: {reason}"),
+        ),
+    }
+}
+
+async fn handle_owner_mutate(req: Request<Incoming>, state: &AdminState) -> Response<Full<Bytes>> {
+    let (token, mutation) =
+        match parse_authenticated_json_post::<OwnerMutationRequest>(req, state, "OwnerMutationRequest")
+            .await
+        {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
+        };
 
     // High-privilege Owner mutations ALWAYS require explicit CLI/tray confirmation.
     let decision = state.owner_confirm_gate.confirm(&mutation).await;
@@ -410,14 +559,10 @@ async fn handle_owner_mutate(req: Request<Incoming>, state: &AdminState) -> Resp
     // Re-verify session AFTER the confirmation prompt in case the user logged out or
     // the session TTL expired while awaiting CLI/tray confirmation.
     if !state.sessions.verify(&token) {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
+        return error_json(
             state,
-            &ErrorBody {
-                error: "session expired or revoked during owner confirmation".to_string(),
-                remaining_attempts: None,
-                regeneration_required: None,
-            },
+            StatusCode::UNAUTHORIZED,
+            "session expired or revoked during owner confirmation",
         );
     }
 
@@ -427,39 +572,60 @@ async fn handle_owner_mutate(req: Request<Incoming>, state: &AdminState) -> Resp
                 "{:?}:{}:{}",
                 mutation.kind, mutation.pen_slug, mutation.target
             );
-            state
-                .snapshot
-                .write()
-                .await
-                .applied_mutations
-                .push(record.clone());
-            let mut body = serde_json::json!({
-                "ok": true,
-                "approved": true,
-                "mutation": record,
-            });
-            if mutation.kind == OwnerMutationKind::RotateOwner
-                && !mutation.reactivated_devices.is_empty()
-            {
-                let rollback_seq = mutation.target.parse::<u64>().unwrap_or(0);
-                let warning = crate::state::format_reactivated_devices_warning(
-                    &mutation.reactivated_devices,
-                    rollback_seq,
-                );
-                body["reactivated_devices"] =
-                    serde_json::to_value(&mutation.reactivated_devices).unwrap_or_default();
-                body["warning"] = serde_json::to_value(warning).unwrap_or_default();
+            if let Some(ref exec) = state.action_executor {
+                if matches!(
+                    mutation.kind,
+                    OwnerMutationKind::RotateOwner | OwnerMutationKind::RotateRecoveryKey
+                ) {
+                    return error_json(
+                        state,
+                        StatusCode::BAD_REQUEST,
+                        "recovery operations require the CLI (`hogman recover`) so 24-word phrases never enter the browser",
+                    );
+                }
+                match exec.execute_owner_mutation(&mutation).await {
+                    Ok(result) => {
+                        state
+                            .snapshot_tx
+                            .send_modify(|s| s.applied_mutations.push(record.clone()));
+                        let body = serde_json::json!({
+                            "ok": true,
+                            "approved": true,
+                            "mutation": record,
+                            "result": result,
+                        });
+                        json_response(StatusCode::OK, state, &body)
+                    }
+                    Err(err) => error_json(state, err.status_code(), err.message()),
+                }
+            } else {
+                state
+                    .snapshot_tx
+                    .send_modify(|s| s.applied_mutations.push(record.clone()));
+                let mut body = serde_json::json!({
+                    "ok": true,
+                    "approved": true,
+                    "mutation": record,
+                });
+                if mutation.kind == OwnerMutationKind::RotateOwner
+                    && !mutation.reactivated_devices.is_empty()
+                {
+                    let rollback_seq = mutation.target.parse::<u64>().unwrap_or(0);
+                    let warning = crate::state::format_reactivated_devices_warning(
+                        &mutation.reactivated_devices,
+                        rollback_seq,
+                    );
+                    body["reactivated_devices"] =
+                        serde_json::to_value(&mutation.reactivated_devices).unwrap_or_default();
+                    body["warning"] = serde_json::to_value(warning).unwrap_or_default();
+                }
+                json_response(StatusCode::OK, state, &body)
             }
-            json_response(StatusCode::OK, state, &body)
         }
-        OwnerConfirmDecision::Denied(reason) => json_response(
-            StatusCode::FORBIDDEN,
+        OwnerConfirmDecision::Denied(reason) => error_json(
             state,
-            &ErrorBody {
-                error: format!("owner confirmation denied: {reason}"),
-                remaining_attempts: None,
-                regeneration_required: None,
-            },
+            StatusCode::FORBIDDEN,
+            format!("owner confirmation denied: {reason}"),
         ),
     }
 }

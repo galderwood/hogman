@@ -333,3 +333,84 @@ pub(super) async fn handle_submit_invite(
         Err(err) => error_response(err),
     }
 }
+
+pub(super) async fn handle_put_directory(
+    State(state): State<PublicApiState>,
+    Path(group_id_hex): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(err) => return error_response(err),
+    };
+    let auth = match verify_request_signature(&state, &headers, &Method::PUT, &uri, &body) {
+        Ok(a) => a,
+        Err(err) => return error_response(err),
+    };
+    let role = match state.store.inspect_caller_role(group_id, &auth.caller) {
+        Ok(r) => r,
+        Err(err) => return error_response(err),
+    };
+    if !role.is_owner || role.is_frozen {
+        return error_response(RegistryError::Forbidden(
+            "only active pk_owner may update pen directory".to_owned(),
+        ));
+    }
+    if let Err(err) = record_request_nonce(&state, &auth) {
+        return error_response(err);
+    }
+
+    match state
+        .store
+        .put_directory_snapshot_at(&group_id, &body, state.now_unix())
+    {
+        Ok(meta) => json_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "owner_epoch": meta.owner_epoch,
+                "gmk_epoch": meta.gmk_epoch,
+                "dir_seq": meta.dir_seq,
+            }),
+        ),
+        Err(err) => error_response(err),
+    }
+}
+
+pub(super) async fn handle_get_directory(
+    State(state): State<PublicApiState>,
+    Path(group_id_hex): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    let group_id = match decode_lower_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(err) => return error_response(err),
+    };
+    let auth = match verify_request_signature(&state, &headers, &Method::GET, &uri, &[]) {
+        Ok(a) => a,
+        Err(err) => return error_response(err),
+    };
+    let role = match state.store.inspect_caller_role(group_id, &auth.caller) {
+        Ok(r) => r,
+        Err(err) => return error_response(err),
+    };
+    if !role.can_read_pen() {
+        return error_response(RegistryError::Forbidden(
+            "caller is not authorized to read pen directory".to_owned(),
+        ));
+    }
+    if let Err(err) = record_request_nonce(&state, &auth) {
+        return error_response(err);
+    }
+
+    match state.store.get_directory_snapshot(&group_id) {
+        Ok(Some(bytes)) => cbor_no_store(StatusCode::OK, bytes),
+        Ok(None) => error_response(RegistryError::NotFound(
+            "directory snapshot not found".to_owned(),
+        )),
+        Err(err) => error_response(err),
+    }
+}

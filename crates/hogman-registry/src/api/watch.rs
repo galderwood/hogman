@@ -26,6 +26,7 @@ struct SseWatchStreamState {
     caller: Ed25519PublicKey,
     backlog_q: VecDeque<crate::store::WatchEvent>,
     rx: tokio::sync::broadcast::Receiver<crate::store::WatchEvent>,
+    dir_rx: tokio::sync::watch::Receiver<Option<crate::store::DirectoryUpdateEvent>>,
     auth_rx: tokio::sync::watch::Receiver<u64>,
     _sse_guard: SseConnectionGuard,
     closing: bool,
@@ -68,8 +69,8 @@ pub(super) async fn handle_watch_sse(
         Err(err) => return error_response(err),
     };
 
-    let (backlog, rx, auth_rx) = match state.store.subscribe_watch_with_auth(group_id, since_seq) {
-        Ok(triple) => triple,
+    let sub = match state.store.subscribe_watch_full(group_id, since_seq) {
+        Ok(s) => s,
         Err(err) => return error_response(err),
     };
 
@@ -77,9 +78,10 @@ pub(super) async fn handle_watch_sse(
         store: state.store.clone(),
         group_id,
         caller: auth.caller,
-        backlog_q: backlog.into_iter().collect(),
-        rx,
-        auth_rx,
+        backlog_q: sub.backlog.into_iter().collect(),
+        rx: sub.log_rx,
+        dir_rx: sub.dir_rx,
+        auth_rx: sub.auth_rx,
         _sse_guard: sse_guard,
         closing: false,
     };
@@ -149,6 +151,27 @@ pub(super) async fn handle_watch_sse(
                             ));
                         }
                         Err(RecvError::Closed) => return None,
+                    }
+                }
+                dir_changed = st.dir_rx.changed() => {
+                    match dir_changed {
+                        Ok(()) => {
+                            if !is_still_authorized(&st) {
+                                return None;
+                            }
+                            let maybe_ev = st.dir_rx.borrow_and_update().clone();
+                            if let Some(ev) = maybe_ev
+                                && let Ok(data) = serde_json::to_string(&ev)
+                            {
+                                return Some((
+                                    Ok::<Event, Infallible>(
+                                        Event::default().event("directory_updated").data(data),
+                                    ),
+                                    st,
+                                ));
+                            }
+                        }
+                        Err(_) => return None,
                     }
                 }
             }

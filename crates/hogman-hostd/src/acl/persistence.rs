@@ -120,20 +120,57 @@ pub fn load_authority_log_from_file_with_pin(
         checkpoints.insert(seq, CheckpointBlob::from_canonical_cbor(&bbytes)?);
     }
 
+    let state = reconstruct_authority_state_with_pin(
+        decoded_entries,
+        &checkpoints,
+        expected_genesis_hash,
+        expected_genesis_pk_owner,
+        effective_min_owner_epoch,
+        &path.display().to_string(),
+    )?;
+
+    let observed_min_owner_epoch = effective_min_owner_epoch.max(state.owner_epoch());
+    Ok((state, checkpoints, observed_min_owner_epoch))
+}
+
+/// Reconstructs and verifies an [`AuthorityState`] from either a contiguous Layer-0 log
+/// (`seq = 1..=N`) or a compacted spine + checkpoint + tail sequence, enforcing the
+/// mandatory `(expected_genesis_hash, expected_genesis_pk_owner, min_owner_epoch)` pin
+/// fail-closed.
+pub(super) fn reconstruct_authority_state_with_pin(
+    decoded_entries: Vec<SignedLogEntry>,
+    checkpoints: &BTreeMap<u64, CheckpointBlob>,
+    expected_genesis_hash: &EntryHash,
+    expected_genesis_pk_owner: &Ed25519PublicKey,
+    min_owner_epoch: u64,
+    source_label: &str,
+) -> Result<AuthorityState> {
+    if decoded_entries.is_empty() {
+        return Err(HostdError::Config(format!(
+            "authority log {source_label} is empty (missing Genesis entry)"
+        )));
+    }
+    if min_owner_epoch < 1 {
+        return Err(HostdError::Config(
+            "min_owner_epoch must be >= 1".to_owned(),
+        ));
+    }
+
     let is_contiguous = decoded_entries
         .iter()
         .enumerate()
         .all(|(idx, e)| e.body.seq == (idx as u64) + 1);
+    let has_all_contiguous_checkpoints = is_contiguous
+        && decoded_entries
+            .iter()
+            .filter(|e| matches!(e.body.op, LogOp::EmitCheckpoint(_)))
+            .all(|e| checkpoints.contains_key(&e.body.seq));
 
-    let state = if is_contiguous {
+    if has_all_contiguous_checkpoints {
         let mut iter = decoded_entries.into_iter();
         let genesis = iter.next().expect("checked non-empty");
         let mut state = AuthorityState::from_genesis(genesis)?;
-        state.verify_genesis_and_epoch_pin(
-            expected_genesis_hash,
-            expected_genesis_pk_owner,
-            1,
-        )?;
+        state.verify_genesis_and_epoch_pin(expected_genesis_hash, expected_genesis_pk_owner, 1)?;
         for entry in iter {
             let blob = checkpoints.get(&entry.body.seq).cloned();
             state.apply_entry(entry, blob)?;
@@ -141,9 +178,9 @@ pub fn load_authority_log_from_file_with_pin(
         state.verify_genesis_and_epoch_pin(
             expected_genesis_hash,
             expected_genesis_pk_owner,
-            effective_min_owner_epoch,
+            min_owner_epoch,
         )?;
-        state
+        Ok(state)
     } else {
         // Compacted spine + checkpoint + tail layout: enforce Genesis pin and min_owner_epoch
         // directly inside `AuthorityState::from_spine_and_checkpoint_with_pin` (#4324 #3).
@@ -158,11 +195,20 @@ pub fn load_authority_log_from_file_with_pin(
             .map(|(idx, _)| idx)
             .ok_or_else(|| {
                 HostdError::Config(format!(
-                    "compacted authority log {} missing checkpoint entry/blob",
-                    path.display()
+                    "compacted authority log {source_label} missing checkpoint entry/blob"
                 ))
             })?;
-        let spine_entries = &decoded_entries[..cp_idx];
+        let spine_entries: Vec<SignedLogEntry> = decoded_entries[..cp_idx]
+            .iter()
+            .filter(|e| {
+                e.body.seq == 1
+                    || matches!(
+                        e.body.op,
+                        LogOp::RotateOwner(_) | LogOp::RotateRecoveryKey(_)
+                    )
+            })
+            .cloned()
+            .collect();
         let cp_entry = &decoded_entries[cp_idx];
         let cp_blob = checkpoints.get(&cp_entry.body.seq).ok_or_else(|| {
             HostdError::Config(format!(
@@ -179,19 +225,16 @@ pub fn load_authority_log_from_file_with_pin(
                 (e, b)
             })
             .collect();
-        AuthorityState::from_spine_and_checkpoint_with_pin(
-            spine_entries,
+        Ok(AuthorityState::from_spine_and_checkpoint_with_pin(
+            &spine_entries,
             Some(cp_entry),
             Some(cp_blob),
             expected_genesis_hash,
             expected_genesis_pk_owner,
-            effective_min_owner_epoch,
+            min_owner_epoch,
             &tail_entries,
-        )?
-    };
-
-    let observed_min_owner_epoch = effective_min_owner_epoch.max(state.owner_epoch());
-    Ok((state, checkpoints, observed_min_owner_epoch))
+        )?)
+    }
 }
 
 /// Loads a verified [`AuthorityState`] and effective monotonic `min_owner_epoch` from `path`

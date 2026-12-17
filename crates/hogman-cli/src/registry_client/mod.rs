@@ -11,17 +11,19 @@
 
 mod client;
 mod types;
+mod wire;
 
 #[cfg(test)]
 mod tests;
 
 use std::time::Duration;
 
-pub use client::{RegistryClient, canonical_request_auth_message, normalized_url_authority};
+pub use client::RegistryClient;
 pub use types::{
-    AppendEntryResponse, CommitResponse, CreatePenResponse, EntriesMeta, RegisterInviteResponse,
-    RegistryClientError, Result, StoredEntry, WrapUpload,
+    AppendEntryResponse, CommitResponse, CreatePenResponse, DirectoryPutResponse, EntriesMeta,
+    RegisterInviteResponse, RegistryClientError, Result, StoredEntry, WrapUpload,
 };
+pub use wire::{canonical_request_auth_message, normalized_url_authority};
 
 /// Domain prefix signed by clients for `hogman-registry` Ed25519 HTTP request proofs.
 pub const REQUEST_AUTH_DOMAIN: &str = "hogman-registry-auth-v2";
@@ -40,6 +42,9 @@ pub const HEADER_SIGNATURE: &str = "x-hogman-signature";
 
 /// Hard upper bound on any HTTP response body read from `hogman-registry` (8 MiB).
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Hard upper bound on out-of-log `SignedDirectorySnapshot` CBOR payloads (256 KiB).
+pub const MAX_DIRECTORY_BODY_BYTES: usize = 256 * 1024;
 
 /// Hard cumulative upper bound on total HTTP response bytes read across all pagination
 /// pages during a single entries sync (32 MiB).

@@ -58,6 +58,7 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
             pen_slug: "myfarm".to_string(),
             ..Default::default()
         }),
+        directory_seq: 0,
         gmk: None,
     };
     rec.set_gmk(gmk).expect("set gmk");

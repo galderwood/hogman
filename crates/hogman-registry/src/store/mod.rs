@@ -19,17 +19,21 @@ use crate::{PlanTier, RegistryError, Result};
 
 mod acme_billing;
 mod blobs;
+mod directory;
 mod entries;
+mod equivocation;
 mod invites;
 mod log;
 mod schema;
 mod types;
 
+pub use entries::WatchSubscription;
 pub use types::{
     BillingApplyOutcome, CallerAuthInfo, CommitOutcome, DEFAULT_ENTRIES_PAGE_LIMIT,
-    EntriesResponse, GcReport, MAX_ENTRIES_PAGE_BYTES, MAX_ENTRIES_PAGE_LIMIT,
-    MAX_INVITE_TTL_SECS, Ns1RevokeNotice, PeerRelayState, PenEntriesSnapshot, PendingInviteView,
-    RelayAclDelta, StoreConfig, StoredLogEntry, StoredRevocationAck, VerifyAcmeGrantRequest,
+    DirectorySnapshotMeta, DirectoryUpdateEvent, EntriesResponse, GcReport,
+    MAX_DIRECTORY_BODY_BYTES, MAX_ENTRIES_PAGE_BYTES, MAX_ENTRIES_PAGE_LIMIT, MAX_INVITE_TTL_SECS,
+    Ns1RevokeNotice, PeerRelayState, PenEntriesSnapshot, PendingInviteView, RelayAclDelta,
+    StoreConfig, StoredLogEntry, StoredRevocationAck, VerifyAcmeGrantRequest,
     VerifyAcmeGrantResponse, VerifyAcmeKeyRotation, WatchEvent, WrapUpload, WritePriority,
 };
 
@@ -42,6 +46,7 @@ pub(super) struct PenRuntime {
     pub(super) active_sub_id: Option<String>,
     pub(super) created_at: i64,
     pub(super) watch_tx: broadcast::Sender<WatchEvent>,
+    pub(super) dir_watch_tx: watch::Sender<Option<DirectoryUpdateEvent>>,
     pub(super) watch_auth_tx: watch::Sender<u64>,
 }
 

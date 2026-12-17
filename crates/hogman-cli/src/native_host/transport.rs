@@ -388,6 +388,15 @@ impl UnixDaemonSnapshotServer {
                                 async {
                                     let _ = stream.write_all(&payload).await;
                                     let _ = stream.shutdown().await;
+                                    // Keep the peer socket alive briefly after half-closing the
+                                    // write side so macOS clients calling `peer_cred()` do not
+                                    // race immediate server close (`ENOTCONN`).
+                                    let mut drain = [0u8; 1];
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(500),
+                                        stream.read(&mut drain),
+                                    )
+                                    .await;
                                 },
                             )
                             .await;

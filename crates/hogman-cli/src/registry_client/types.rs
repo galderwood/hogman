@@ -113,6 +113,15 @@ pub struct RegisterInviteResponse {
     pub expires_at: i64,
 }
 
+/// Success response returned by `PUT /v2/pens/{group_id}/directory`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryPutResponse {
+    pub ok: bool,
+    pub owner_epoch: u64,
+    pub gmk_epoch: u64,
+    pub dir_seq: u64,
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct PendingInviteView {
     #[allow(dead_code)]

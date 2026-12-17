@@ -9,20 +9,18 @@ use zeroize::Zeroize;
 
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 use hogman_dag::{
-    AddDeviceOp, CanonicalCbor, Ed25519PublicKey, EntryHash, GroupId, HybridKemKeyPair, InviteId,
-    InviteSecret, InviteSubmission, LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
-    derive_pen_transport_key, wrap_gmk,
+    CanonicalCbor, Ed25519PublicKey, EntryHash, GroupId, HybridKemKeyPair, InviteId, InviteSecret,
+    InviteSubmission, SigAlg, derive_pen_transport_key,
 };
 
+use crate::ops::{approve_invite, create_invite, parse_invite_id_hex};
 use crate::registry_client::RegistryClient;
 use crate::state::{
     ClientStore, LocalFileKeychain, PenClientRecord, validate_control_plane_url,
 };
 
-use super::sync::sync_authority_state_from_registry;
 use super::{
     CliContext, DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, load_or_init_master_seed,
-    load_owner_secret_key, load_verified_pen_gmk, parse_and_validate_relays,
     store_device_hybrid_kem,
 };
 
@@ -58,52 +56,41 @@ pub(super) async fn run_invite(
     offline: bool,
 ) -> anyhow::Result<()> {
     let store = ClientStore::open(ctx.state_dir.clone())?;
-    let Some(rec) = store.find_by_slug(&pen).cloned() else {
-        bail!("pen '{pen}' not found in local state");
-    };
-    let invite_id = InviteId::generate()?;
-    let invite_secret = InviteSecret::generate()?;
-    let submit_token = invite_secret.submit_token();
-    let submit_hash = submit_token.hash();
-    let bind_key = invite_secret.bind_key();
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let out = create_invite(
+        &store,
+        &keychain,
+        &pen,
+        ttl_secs,
+        offline,
+        ctx.allow_insecure_http,
+    )
+    .await?;
 
-    let mut registry_synced = false;
-    if !offline {
-        let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
-        let sk_owner = load_owner_secret_key(&keychain, rec.group_id)?;
-        let client = RegistryClient::new(rec.registry_url.clone(), ctx.allow_insecure_http)?;
-        client
-            .register_invite(&sk_owner, &rec.group_id, &invite_id, &submit_hash, ttl_secs)
-            .await?;
-        registry_synced = true;
-    }
-    store.save_pending_invite_bind_key(&rec.group_id, &invite_id, &bind_key)?;
-
-    let invite_secret_hex = zeroize::Zeroizing::new(hex::encode(invite_secret.as_bytes()));
     if ctx.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "group_id": rec.group_id.to_hex(),
-                "genesis_hash": rec.genesis_hash.to_hex(),
-                "pk_owner": rec.genesis_pk_owner.to_hex(),
-                "invite_id": hex::encode(invite_id.as_bytes()),
-                "invite_secret_oob": &*invite_secret_hex,
-                "submit_token_hash_for_registry": hex::encode(submit_hash.as_bytes()),
-                "ttl_secs": ttl_secs,
-                "registry_synced": registry_synced,
+                "group_id": out.group_id.to_hex(),
+                "genesis_hash": out.genesis_hash.to_hex(),
+                "pk_owner": out.pk_owner.to_hex(),
+                "invite_id": hex::encode(out.invite_id.as_bytes()),
+                "invite_secret_oob": &*out.invite_secret_oob,
+                "submit_token_hash_for_registry": hex::encode(out.submit_token_hash.as_bytes()),
+                "ttl_secs": out.ttl_secs,
+                "registry_synced": out.registry_synced,
             }))?
         );
     } else {
         println!("Created 2-step invite for pen '{pen}' (TTL: {ttl_secs}s)");
-        println!("  GroupID:           {}", rec.group_id.to_hex());
-        println!("  GenesisHash:       {}", rec.genesis_hash.to_hex());
-        println!("  OwnerPubkey:       {}", rec.genesis_pk_owner.to_hex());
-        println!("  InviteID:          {}", hex::encode(invite_id.as_bytes()));
+        println!("  GroupID:           {}", out.group_id.to_hex());
+        println!("  GenesisHash:       {}", out.genesis_hash.to_hex());
+        println!("  OwnerPubkey:       {}", out.pk_owner.to_hex());
+        println!("  InviteID:          {}", hex::encode(out.invite_id.as_bytes()));
         println!(
             "  SubmitTokenHash:   {} ({})",
-            hex::encode(submit_hash.as_bytes()),
-            if registry_synced {
+            hex::encode(out.submit_token_hash.as_bytes()),
+            if out.registry_synced {
                 "registered on hogman-registry"
             } else {
                 "offline - register on hogman-registry"
@@ -111,7 +98,7 @@ pub(super) async fn run_invite(
         );
         println!(
             "  InviteSecret OOB:  {} (share out-of-band; bind_key never sent to registry)",
-            &*invite_secret_hex
+            &*out.invite_secret_oob
         );
     }
     Ok(())
@@ -206,120 +193,46 @@ pub(super) async fn run_approve(
     pen: String,
     invite_id: String,
     is_host: bool,
+    handle: Option<String>,
+    device_name: Option<String>,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let Some(rec) = store.find_by_slug(&pen).cloned() else {
-        bail!("pen '{pen}' not found in local state");
-    };
-    let inv_id = parse_invite_id_hex(&invite_id)?;
     let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
-    let sk_owner = load_owner_secret_key(&keychain, rec.group_id)?;
-    let bind_key = store
-        .load_pending_invite_bind_key(&rec.group_id, &inv_id)?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "pending invite bind_key not found locally for invite_id {invite_id}"
-            )
-        })?;
-
-    let client = RegistryClient::new(rec.registry_url.clone(), ctx.allow_insecure_http)?;
-    let submission = client
-        .get_invite_submission(&sk_owner, &rec.group_id, &inv_id)
-        .await?;
-    // Fail-closed cryptographic verification using local registry-blind bind_key.
-    submission.verify(
-        &bind_key,
-        &rec.group_id,
-        &rec.genesis_hash,
-        &rec.genesis_pk_owner,
-        &inv_id,
-    )?;
-
-    // Sync latest authoritative Layer-0 state before signing AddDevice.
-    let (mut state, meta) =
-        sync_authority_state_from_registry(&mut store, &client, &sk_owner, &rec.group_id).await?;
-    let current_gmk = load_verified_pen_gmk(&keychain, &state)?;
-    let device_wrap = wrap_gmk(
-        &current_gmk,
-        &submission.device_ek,
-        &rec.group_id,
-        state.owner_epoch(),
-        state.gmk_epoch(),
-        &submission.device_pubkey,
-    )?;
-    let wrapped_gmk_bytes = device_wrap.to_canonical_cbor()?.len();
-
-    let next_seq = state.head_seq() + 1;
-    let add_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id: rec.group_id,
-        seq: next_seq,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(device_wrap.wrap_alg),
-        op: LogOp::AddDevice(Box::new(AddDeviceOp {
-            device_pubkey: submission.device_pubkey,
-            device_key_alg: submission.device_key_alg,
-            device_ek: submission.device_ek,
-            device_pop: submission.device_pop,
-            is_host,
-            device_wrap,
-        })),
-    }
-    .sign(&sk_owner)?;
-
-    state.apply_entry(add_entry.clone(), None)?;
-    store.persist_pending_op(&add_entry)?;
-    let commit = client
-        .append_entry(&sk_owner, &rec.group_id, &add_entry, None, &[])
-        .await?;
-    store.clear_pending_op(&rec.group_id, add_entry.body.seq)?;
-    store.delete_pending_invite_bind_key(&rec.group_id, &inv_id)?;
-
-    let mut updated_rec = store
-        .get_pen(&rec.group_id)
-        .cloned()
-        .unwrap_or_else(|| rec.clone());
-    updated_rec.head_seq = state.head_seq();
-    updated_rec.head_hash = state.head_hash();
-    updated_rec.owner_epoch = state.owner_epoch();
-    updated_rec.recovery_epoch = state.recovery_epoch();
-    updated_rec.gmk_epoch = state.gmk_epoch();
-    let relays = parse_and_validate_relays(
-        &commit.allowed_relay_urls,
+    let out = approve_invite(
+        &mut store,
+        &keychain,
+        &pen,
+        &invite_id,
+        is_host,
+        handle,
+        device_name,
         ctx.allow_insecure_http,
     )
-    .or_else(|_| parse_and_validate_relays(&meta.allowed_relay_urls, ctx.allow_insecure_http))?;
-    if !relays.is_empty() {
-        updated_rec.allowed_relay_urls = relays;
-    }
-    store.upsert_pen(updated_rec)?;
-    store.save_pen_authority_log(&state)?;
+    .await?;
 
     if ctx.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "group_id": rec.group_id.to_hex(),
-                "invite_id": hex::encode(inv_id.as_bytes()),
-                "approved_device_pubkey": submission.device_pubkey.to_hex(),
-                "entry_seq": commit.seq,
-                "gmk_epoch": commit.gmk_epoch,
-                "wrapped_gmk_bytes": wrapped_gmk_bytes,
+                "group_id": out.group_id.to_hex(),
+                "invite_id": out.invite_id,
+                "approved_device_pubkey": out.approved_device_pubkey.to_hex(),
+                "is_host": out.is_host,
+                "entry_seq": out.entry_seq,
+                "gmk_epoch": out.gmk_epoch,
+                "wrapped_gmk_bytes": out.wrapped_gmk_bytes,
+                "directory_seq": out.directory_seq,
+                "directory_published": out.directory_published,
             }))?
         );
     } else {
         println!(
             "Approved device {} for pen '{}' (seq={}, gmk_epoch={}, wrap={} B).",
-            submission.device_pubkey.to_hex(),
-            rec.pen_slug,
-            commit.seq,
-            commit.gmk_epoch,
-            wrapped_gmk_bytes,
+            out.approved_device_pubkey.to_hex(),
+            out.pen_slug,
+            out.entry_seq,
+            out.gmk_epoch,
+            out.wrapped_gmk_bytes,
         );
     }
     Ok(())
@@ -436,12 +349,4 @@ pub fn execute_join_with_secret(
         registry_synced: false,
         submit_token: Some(hex::encode(prepared.submit_token.as_bytes())),
     })?)
-}
-
-fn parse_invite_id_hex(raw: &str) -> anyhow::Result<InviteId> {
-    let id_raw = hex::decode(raw).context("invalid hex invite_id")?;
-    let id_arr: [u8; 16] = id_raw
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invite_id must be 16 bytes (32 hex chars)"))?;
-    Ok(InviteId(id_arr))
 }

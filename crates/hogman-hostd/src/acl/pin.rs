@@ -1,3 +1,21 @@
+//! Companion authority pin file (`<authority_log_path>.pin.json`) persistence and rollback
+//! verification (`A3`, `#4388`).
+//!
+//! # Threat Boundary
+//!
+//! The companion `.pin.json` file sits beside `authority_log_path` in the same host directory.
+//!
+//! - **Protected against:** partial log loss or corruption, truncated or divergent same-epoch
+//!   log replacement, epoch downgrade, and accidental deletion of `authority_log_path` alone.
+//!   When `.pin.json` is present without the log, `hogman-hostd` refuses a silent cold-start
+//!   rebootstrap unless `--rebootstrap` is passed explicitly.
+//! - **Not protected against:** deleting **both** `authority_log_path` and
+//!   `<authority_log_path>.pin.json` together. When neither file exists, `hogman-hostd`
+//!   permits a fresh Genesis-pinned cold start (still pinned to the configured
+//!   `(group_id, genesis_hash, pk_owner)`). Enforcing rollback resistance against an attacker
+//!   who can unlink files across the entire state directory requires storing the pin
+//!   out-of-band in a separate protected directory or OS keychain.
+
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;

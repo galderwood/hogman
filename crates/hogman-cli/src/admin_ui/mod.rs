@@ -129,6 +129,12 @@ pub struct OwnerMutationRequest {
     /// instead of `yes` in [`TerminalOwnerConfirmGate`]. Never accepted from browser JSON.
     #[serde(skip)]
     pub requires_server_confirm: bool,
+    /// Server-derived expected 6-digit SAS verify code set strictly by `prepare_action_prompt`
+    /// for [`OwnerMutationKind::ApproveDevice`]. Never serialized to/from browser JSON and
+    /// NEVER displayed in terminal confirmation prompts; [`TerminalOwnerConfirmGate`] requires
+    /// the operator to type this code out-of-band before confirming.
+    #[serde(skip)]
+    pub expected_verify_code: Option<u32>,
 }
 
 /// Outcome of an [`OwnerConfirmGate`] confirmation check.

@@ -58,11 +58,13 @@ impl ApprovePromptIo for StdApproveIo {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_approve(
     ctx: &CliContext,
     pen: String,
     verify_code: Option<String>,
     invite_id: Option<String>,
+    device: Option<String>,
     handle_override: Option<String>,
     yes: bool,
     confirm_server: bool,
@@ -74,6 +76,7 @@ pub(super) async fn run_approve(
         pen,
         verify_code,
         invite_id,
+        device,
         handle_override,
         yes,
         confirm_server,
@@ -94,6 +97,7 @@ pub async fn execute_approve_with_io<IO: ApprovePromptIo>(
     pen: String,
     verify_code: Option<String>,
     invite_id: Option<String>,
+    device: Option<String>,
     handle_override: Option<String>,
     yes: bool,
     confirm_server: bool,
@@ -110,6 +114,7 @@ pub async fn execute_approve_with_io<IO: ApprovePromptIo>(
         pen,
         verify_code,
         invite_id,
+        device,
         handle_override,
         yes,
         confirm_server,
@@ -125,6 +130,7 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
     pen: String,
     verify_code: Option<String>,
     invite_id: Option<String>,
+    device: Option<String>,
     handle_override: Option<String>,
     yes: bool,
     confirm_server: bool,
@@ -141,6 +147,7 @@ async fn run_approve_with_io<IO: ApprovePromptIo>(
         &pen,
         verify_code.as_deref(),
         invite_id.as_deref(),
+        device.as_deref(),
         handle_override.as_deref(),
         interactive_flow,
         yes,
@@ -266,12 +273,21 @@ async fn select_pending_approval<IO: ApprovePromptIo>(
     pen: &str,
     verify_code: Option<&str>,
     invite_id: Option<&str>,
+    device: Option<&str>,
     handle_override: Option<&str>,
     interactive_flow: bool,
     yes: bool,
     allow_insecure_http: bool,
     io: &mut IO,
 ) -> anyhow::Result<(PreparedApproveInvite, bool)> {
+    let parsed_device = device.map(parse_device_selector).transpose()?;
+
+    if yes && verify_code.is_none() && parsed_device.is_none() {
+        bail!(
+            "non-interactive --yes requires either the 6-digit verify code or --device <pubkey/fingerprint> to verify the joining device"
+        );
+    }
+
     if let Some(inv_hex) = invite_id {
         let prepared = prepare_approve_invite_with_options(
             store,
@@ -284,30 +300,46 @@ async fn select_pending_approval<IO: ApprovePromptIo>(
             allow_insecure_http,
         )
         .await?;
+        if let Some(dev_hex) = parsed_device.as_deref() {
+            verify_device_matches(&prepared, dev_hex)?;
+        }
         if let Some(raw_code) = verify_code {
             verify_entered_code_for_invite(&prepared, raw_code)?;
+            return Ok((prepared, false));
+        }
+        if parsed_device.is_some() {
+            if !interactive_flow && !yes {
+                bail!(
+                    "non-interactive approval requires --yes (and --confirm-server when approving a SERVER request)"
+                );
+            }
             return Ok((prepared, false));
         }
         if interactive_flow {
             verify_selected_code_interactive_io(&prepared, io)?;
             return Ok((prepared, true));
         }
-        if !yes {
-            bail!(
-                "non-interactive approval requires --yes (and --confirm-server when approving a SERVER request)"
-            );
-        }
-        return Ok((prepared, false));
+        bail!(
+            "non-interactive approval requires --yes together with either the 6-digit verify code or --device <pubkey/fingerprint> (and --confirm-server when approving a SERVER request)"
+        );
     }
 
     let candidates =
         list_verified_pending_approvals(store, keychain, pen, allow_insecure_http).await?;
 
     let (mut chosen, prompted_sas_warning) = if let Some(raw_code) = verify_code {
-        (match_candidate_by_verify_code(candidates, raw_code)?, false)
+        let matched = match_candidate_by_verify_code(candidates, raw_code)?;
+        if let Some(dev_hex) = parsed_device.as_deref() {
+            verify_device_matches(&matched, dev_hex)?;
+        }
+        (matched, false)
+    } else if let Some(dev_hex) = parsed_device.as_deref() {
+        (match_candidate_by_device(candidates, dev_hex)?, false)
     } else {
         if !interactive_flow {
-            bail!("pass a 6-digit verify code or --invite-id in non-interactive mode");
+            bail!(
+                "pass a 6-digit verify code or --device <pubkey/fingerprint> in non-interactive mode"
+            );
         }
         (select_candidate_interactive_io(pen, candidates, io)?, true)
     };
@@ -317,6 +349,57 @@ async fn select_pending_approval<IO: ApprovePromptIo>(
     }
 
     Ok((chosen, prompted_sas_warning))
+}
+
+/// Validates and normalizes a `--device` pubkey or prefix fingerprint selector:
+/// strictly `16..=64` ASCII hex characters (case-insensitive), normalized to lowercase.
+pub(super) fn parse_device_selector(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if !(16..=64).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!(
+            "invalid --device selector: expected a 64-hex Ed25519 public key or 16..=64 hex prefix fingerprint"
+        );
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Verifies that `prepared.submitter_device_pubkey` matches the normalized lowercase hex
+/// `--device` selector (full 64-hex key or `16..=64`-hex prefix).
+pub(super) fn verify_device_matches(
+    prepared: &PreparedApproveInvite,
+    normalized_device_hex: &str,
+) -> anyhow::Result<()> {
+    let actual_hex = prepared.submitter_device_pubkey.to_hex();
+    if !actual_hex.starts_with(normalized_device_hex) {
+        bail!(
+            "--device selector does not match pending invite {} device {} ({})",
+            invite_id_prefix(&prepared.invite_id_hex),
+            prepared.submitter_fingerprint,
+            actual_hex,
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn match_candidate_by_device(
+    candidates: Vec<PreparedApproveInvite>,
+    normalized_device_hex: &str,
+) -> anyhow::Result<PreparedApproveInvite> {
+    let mut matches: Vec<PreparedApproveInvite> = candidates
+        .into_iter()
+        .filter(|c| {
+            c.submitter_device_pubkey
+                .to_hex()
+                .starts_with(normalized_device_hex)
+        })
+        .collect();
+    match matches.len() {
+        0 => bail!("no pending invite submission matches --device selector"),
+        1 => Ok(matches.remove(0)),
+        _ => bail!(
+            "multiple pending invites match --device prefix; pass the full 64-hex pubkey or disambiguate with --invite-id"
+        ),
+    }
 }
 
 fn invite_id_prefix(invite_id_hex: &str) -> &str {

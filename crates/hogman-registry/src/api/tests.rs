@@ -176,3 +176,66 @@ fn fetch_invite_bundle_request_debug_redacts_fetch_token() {
         "Debug output MUST NOT leak fetch_token_hex: {dbg}"
     );
 }
+
+#[test]
+fn invite_bundle_rate_limiter_enforces_hard_cap_on_tracked_ips_and_invites() {
+    let lim = InviteBundleRateLimiter::with_max_entries(600, 10, 10, 4);
+    let now = 1_700_000_000i64;
+    let base_ip: IpAddr = "198.51.100.1".parse().unwrap();
+
+    // 1. Single-window flood of distinct invite_ids MUST cap per_invite at max_entries=4 and return 429!
+    for i in 0..4u8 {
+        let iid = hogman_dag::InviteId([i + 1; 16]);
+        lim.check_and_record(base_ip, Some(iid), now)
+            .expect("within max_entries cap");
+    }
+    assert_eq!(lim.tracked_counts(), (1, 4));
+
+    let overflow_iid = hogman_dag::InviteId([0x99; 16]);
+    assert!(
+        matches!(
+            lim.check_and_record(base_ip, Some(overflow_iid), now),
+            Err(RegistryError::TooManyRequests(_))
+        ),
+        "85a-L1: 5th distinct invite_id in same window must fail closed with 429"
+    );
+    assert_eq!(
+        lim.tracked_counts(),
+        (1, 4),
+        "per_invite map must stay strictly capped at 4"
+    );
+
+    // Existing tracked invite_id still allowed within its per-invite limit without growing the map!
+    let existing_iid = hogman_dag::InviteId([1; 16]);
+    lim.check_and_record(base_ip, Some(existing_iid), now)
+        .expect("existing tracked invite_id stays allowed within per-invite limit");
+    assert_eq!(lim.tracked_counts(), (1, 4));
+
+    // 2. Single-window flood of distinct IPv6 /64 prefixes MUST cap per_ip at max_entries=4 and return 429!
+    for seg in 1..=3u16 {
+        let v6: IpAddr = format!("2001:db8:abcd:{seg:04x}::1").parse().unwrap();
+        lim.check_and_record(v6, None, now)
+            .expect("distinct /64 within max_entries cap");
+    }
+    assert_eq!(lim.tracked_counts(), (4, 4));
+
+    let overflow_v6: IpAddr = "2001:db8:abcd:0099::1".parse().unwrap();
+    assert!(
+        matches!(
+            lim.check_and_record(overflow_v6, None, now),
+            Err(RegistryError::TooManyRequests(_))
+        ),
+        "85a-L1: 5th distinct IPv6 /64 in same window must fail closed with 429"
+    );
+    assert_eq!(
+        lim.tracked_counts(),
+        (4, 4),
+        "per_ip map must stay strictly capped at 4"
+    );
+
+    // 3. Once the sliding window expires, expired buckets are pruned and new IPs/invites succeed!
+    let after_window = now + 601;
+    lim.check_and_record(overflow_v6, Some(overflow_iid), after_window)
+        .expect("after window expiry, expired buckets are pruned and new keys succeed");
+    assert_eq!(lim.tracked_counts(), (1, 1));
+}

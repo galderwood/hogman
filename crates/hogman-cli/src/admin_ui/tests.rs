@@ -273,6 +273,7 @@ async fn owner_mutate_rejects_with_401_if_logged_out_during_confirmation_prompt(
         summary: "revoke device".to_string(),
         reactivated_devices: Vec::new(),
         requires_server_confirm: false,
+        expected_verify_code: None,
     })
     .unwrap();
     let mutate_req = format!(
@@ -370,6 +371,7 @@ fn terminal_confirm_gate_requires_exact_yes_and_denies_other_inputs() {
         summary: "revoke device".to_owned(),
         reactivated_devices: Vec::new(),
         requires_server_confirm: false,
+        expected_verify_code: None,
     };
 
     let mut out = Vec::new();
@@ -393,30 +395,109 @@ fn terminal_confirm_gate_requires_exact_yes_and_denies_other_inputs() {
 }
 
 #[test]
-fn terminal_confirm_gate_requires_exact_server_for_server_approval_and_prints_sas_warning_once() {
+fn terminal_confirm_gate_hides_verify_code_requires_sas_entry_and_exact_server_confirm() {
+    // 0. Missing expected_verify_code on ApproveDevice MUST fail closed BEFORE printing prompt!
+    let missing_code_req = OwnerMutationRequest {
+        kind: OwnerMutationKind::ApproveDevice,
+        pen_slug: "myfarm".to_owned(),
+        target: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+        summary: "Approve NEW MEMBER PERSONAL DEVICE handle=bob device=laptop in myfarm"
+            .to_owned(),
+        reactivated_devices: Vec::new(),
+        requires_server_confirm: false,
+        expected_verify_code: None,
+    };
+    let mut missing_out = Vec::new();
+    let mut missing_in = std::io::Cursor::new(b"482-917\nyes\n");
+    assert!(matches!(
+        TerminalOwnerConfirmGate::evaluate_prompt_io(
+            &missing_code_req,
+            &mut missing_in,
+            &mut missing_out
+        ),
+        OwnerConfirmDecision::Denied(_)
+    ));
+    assert!(
+        missing_out.is_empty(),
+        "missing expected_verify_code must fail closed before writing any prompt"
+    );
+
+    // 1. SERVER approval: NEVER prints expected code, requires typing exact 6-digit code,
+    //    and THEN requires exact case-sensitive "SERVER"!
     let srv_req = OwnerMutationRequest {
         kind: OwnerMutationKind::ApproveDevice,
         pen_slug: "myfarm".to_owned(),
-        target: "code=482-917 AAAA-BBBB".to_owned(),
-        summary: "Approve NEW MEMBER SERVER handle=ops device=nas-1 code=482-917 in myfarm"
-            .to_owned(),
+        target: "AAAA-BBBB-CCCC-DDDD (0123456789abcdef)".to_owned(),
+        summary: "Approve NEW MEMBER SERVER handle=ops device=nas-1 in myfarm".to_owned(),
         reactivated_devices: Vec::new(),
         requires_server_confirm: true,
+        expected_verify_code: Some(482_917),
     };
 
-    // Typing y, yes, server, or empty MUST deny server approval!
-    for bad in [&b"y\n"[..], &b"yes\n"[..], &b"server\n"[..], &b"no\n"[..], &b""[..]] {
+    // Wrong code, malformed code, empty line, or EOF MUST deny WITHOUT echoing expected code!
+    for bad_code in [
+        &b"111-111\nSERVER\n"[..],
+        &b"not-a-code\nSERVER\n"[..],
+        &b"\nSERVER\n"[..],
+        &b""[..],
+    ] {
         let mut out = Vec::new();
-        let mut reader = std::io::Cursor::new(bad);
+        let mut reader = std::io::Cursor::new(bad_code);
+        let decision = TerminalOwnerConfirmGate::evaluate_prompt_io(&srv_req, &mut reader, &mut out);
+        match decision {
+            OwnerConfirmDecision::Denied(reason) => {
+                assert!(
+                    !reason.contains("482-917") && !reason.contains("482917"),
+                    "denial reason MUST NEVER echo expected verify code: {reason}"
+                );
+            }
+            OwnerConfirmDecision::Approved => {
+                panic!("wrong/missing verify code MUST deny approval");
+            }
+        }
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            !text.contains("482-917") && !text.contains("482917"),
+            "M2: TerminalOwnerConfirmGate MUST NEVER print expected verify code:\n{text}"
+        );
+        assert!(
+            text.contains(crate::cli::VERIFY_CODE_PROMPT),
+            "must prompt for 6-digit verify code:\n{text}"
+        );
+        assert!(
+            !text.contains("Type SERVER to approve"),
+            "must NOT advance to SERVER confirmation after wrong verify code:\n{text}"
+        );
+        assert_eq!(
+            text.matches(crate::ops::SAS_VERIFY_CODE_WARNING).count(),
+            1,
+            "SAS_VERIFY_CODE_WARNING must appear exactly once:\n{text}"
+        );
+    }
+
+    // Right code + weak confirmation (y, yes, server, no, EOF) MUST deny SERVER approval!
+    for bad_confirm in [
+        &b"482-917\ny\n"[..],
+        &b"482-917\nyes\n"[..],
+        &b"482-917\nserver\n"[..],
+        &b"482-917\nno\n"[..],
+        &b"482-917\n"[..],
+    ] {
+        let mut out = Vec::new();
+        let mut reader = std::io::Cursor::new(bad_confirm);
         assert!(
             matches!(
                 TerminalOwnerConfirmGate::evaluate_prompt_io(&srv_req, &mut reader, &mut out),
                 OwnerConfirmDecision::Denied(_)
             ),
             "SERVER approval in TerminalOwnerConfirmGate MUST refuse {:?}",
-            String::from_utf8_lossy(bad)
+            String::from_utf8_lossy(bad_confirm)
         );
         let text = String::from_utf8(out).unwrap();
+        assert!(
+            !text.contains("482-917") && !text.contains("482917"),
+            "M2: prompt output MUST NEVER contain expected verify code:\n{text}"
+        );
         assert!(
             text.contains("Type SERVER to approve"),
             "SERVER prompt must clearly instruct typing SERVER:\n{text}"
@@ -424,40 +505,55 @@ fn terminal_confirm_gate_requires_exact_server_for_server_approval_and_prints_sa
         assert_eq!(
             text.matches(crate::ops::SAS_VERIFY_CODE_WARNING).count(),
             1,
-            "L2: SAS_VERIFY_CODE_WARNING must appear exactly once:\n{text}"
+            "SAS_VERIFY_CODE_WARNING must appear exactly once:\n{text}"
         );
     }
 
-    // Typing exact SERVER MUST approve!
-    let mut ok_out = Vec::new();
-    let mut ok_in = std::io::Cursor::new(b"SERVER\n");
-    assert_eq!(
-        TerminalOwnerConfirmGate::evaluate_prompt_io(&srv_req, &mut ok_in, &mut ok_out),
-        OwnerConfirmDecision::Approved
-    );
+    // Right code (with or without hyphen) + exact "SERVER" MUST approve!
+    for good_srv in [&b"482-917\nSERVER\n"[..], &b"482917\nSERVER\n"[..]] {
+        let mut ok_out = Vec::new();
+        let mut ok_in = std::io::Cursor::new(good_srv);
+        assert_eq!(
+            TerminalOwnerConfirmGate::evaluate_prompt_io(&srv_req, &mut ok_in, &mut ok_out),
+            OwnerConfirmDecision::Approved
+        );
+        let ok_text = String::from_utf8(ok_out).unwrap();
+        assert!(!ok_text.contains("482-917") && !ok_text.contains("482917"));
+    }
 
-    // Personal (or downgraded-to-personal) ApproveDevice requires 'yes' and prints SAS warning once.
+    // 2. Personal (or downgraded-to-personal) ApproveDevice: hides code, requires code,
+    //    rejects right code + "no", approves right code + "yes".
     let personal_req = OwnerMutationRequest {
         kind: OwnerMutationKind::ApproveDevice,
         pen_slug: "myfarm".to_owned(),
-        target: "code=123-456 CCCC-DDDD".to_owned(),
-        summary: "Approve NEW MEMBER PERSONAL DEVICE handle=bob device=laptop code=123-456 in myfarm"
+        target: "CCCC-DDDD-EEEE-FFFF (fedcba9876543210)".to_owned(),
+        summary: "Approve NEW MEMBER PERSONAL DEVICE handle=bob device=laptop in myfarm"
             .to_owned(),
         reactivated_devices: Vec::new(),
         requires_server_confirm: false,
+        expected_verify_code: Some(123_456),
     };
+    let mut p_no_out = Vec::new();
+    let mut p_no_in = std::io::Cursor::new(b"123-456\nno\n");
+    assert!(matches!(
+        TerminalOwnerConfirmGate::evaluate_prompt_io(&personal_req, &mut p_no_in, &mut p_no_out),
+        OwnerConfirmDecision::Denied(_)
+    ));
+
     let mut p_out = Vec::new();
-    let mut p_in = std::io::Cursor::new(b"yes\n");
+    let mut p_in = std::io::Cursor::new(b"123-456\nyes\n");
     assert_eq!(
         TerminalOwnerConfirmGate::evaluate_prompt_io(&personal_req, &mut p_in, &mut p_out),
         OwnerConfirmDecision::Approved
     );
     let p_text = String::from_utf8(p_out).unwrap();
+    assert!(!p_text.contains("123-456") && !p_text.contains("123456"));
+    assert!(p_text.contains(crate::cli::VERIFY_CODE_PROMPT));
     assert!(p_text.contains("Type 'yes' to approve"));
     assert_eq!(
         p_text.matches(crate::ops::SAS_VERIFY_CODE_WARNING).count(),
         1,
-        "L2: SAS_VERIFY_CODE_WARNING must appear exactly once:\n{p_text}"
+        "SAS_VERIFY_CODE_WARNING must appear exactly once:\n{p_text}"
     );
 }
 
@@ -500,6 +596,7 @@ fn terminal_confirm_gate_sanitizes_ansi_escapes_and_control_characters() {
             device_name: Some("laptop\u{009b}2K\u{202e}".to_owned()),
         }],
         requires_server_confirm: false,
+        expected_verify_code: None,
     };
 
     let mut out = Vec::new();
@@ -576,6 +673,7 @@ fn terminal_confirm_gate_sanitizes_ansi_escapes_and_control_characters() {
         summary: "x".repeat(257),
         reactivated_devices: Vec::new(),
         requires_server_confirm: false,
+        expected_verify_code: None,
     };
     let mut overlong_out = Vec::new();
     let mut yes_reader = std::io::Cursor::new(b"yes\n");
@@ -750,6 +848,7 @@ async fn action_routes_enforce_same_origin_bearer_and_reject_browser_recovery_mu
             summary: "recover".to_owned(),
             reactivated_devices: Vec::new(),
             requires_server_confirm: false,
+            expected_verify_code: None,
         })
         .unwrap();
         let mut_req = format!(
@@ -1005,6 +1104,7 @@ async fn c2_owner_mutate_ignores_browser_summary_and_reactivated_devices_even_wi
             device_name: Some("forged".to_owned()),
         }],
         requires_server_confirm: false,
+        expected_verify_code: None,
     })
     .unwrap();
     let req = format!(

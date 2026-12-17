@@ -850,6 +850,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
             device_name: Some("fake".to_owned()),
         }],
         requires_server_confirm: false,
+        expected_verify_code: None,
     })
     .unwrap();
     let hostile_req = format!(
@@ -983,6 +984,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         assert_eq!(captured.len(), 1);
         let prompt = &captured[0];
         let invitee_fp = format_device_fingerprint(&invitee_pk);
+        let expected_digits = tampered_prepared.verify_code_formatted.replace('-', "");
         assert_eq!(prompt.kind, OwnerMutationKind::ApproveDevice);
         assert_eq!(prompt.pen_slug, "myfarm");
         assert!(prompt.target.contains(&invitee_fp));
@@ -990,10 +992,34 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         assert!(prompt.summary.contains("SERVER"));
         assert!(prompt.summary.contains("new-srv"));
         assert!(prompt.summary.contains("box-1"));
-        assert!(prompt.summary.contains(&tampered_prepared.verify_code_formatted));
+        // M2: prepare_action_prompt MUST NEVER include the expected 6-digit verify code in
+        // `summary` or `target`, storing it strictly in non-serialized `expected_verify_code`.
+        assert!(
+            !prompt.summary.contains(&tampered_prepared.verify_code_formatted)
+                && !prompt.summary.contains(&expected_digits),
+            "M2: prompt.summary MUST NOT leak expected verify code: {}",
+            prompt.summary
+        );
+        assert!(
+            !prompt.target.contains(&tampered_prepared.verify_code_formatted)
+                && !prompt.target.contains(&expected_digits),
+            "M2: prompt.target MUST NOT leak expected verify code: {}",
+            prompt.target
+        );
+        assert_eq!(
+            prompt.expected_verify_code,
+            Some(tampered_prepared.verify_code),
+            "M2: server-side expected_verify_code must be populated from verified submission"
+        );
         assert!(
             prompt.requires_server_confirm,
             "SERVER approval prompt MUST require typing SERVER in TerminalOwnerConfirmGate"
+        );
+        let serialized_prompt = serde_json::to_string(prompt).unwrap();
+        assert!(
+            !serialized_prompt.contains("expected_verify_code")
+                && !serialized_prompt.contains("requires_server_confirm"),
+            "server-only confirmation fields must be #[serde(skip)]: {serialized_prompt}"
         );
         assert!(
             !prompt.summary.contains(crate::ops::SAS_VERIFY_CODE_WARNING),

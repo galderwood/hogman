@@ -1426,6 +1426,7 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_admin_ui_and_re
         summary: "kick member bob".to_owned(),
         reactivated_devices: Vec::new(),
         requires_server_confirm: false,
+        expected_verify_code: None,
     })
     .unwrap();
     let kick_req = format!(
@@ -1678,6 +1679,7 @@ async fn milestone1_unsigned_403_preserves_proxy_and_gmk_and_terminal_gate_fails
         summary: "test revoke".to_owned(),
         reactivated_devices: Vec::new(),
         requires_server_confirm: false,
+        expected_verify_code: None,
     };
     let decision = non_tty_gate.confirm(&revoke_req).await;
     match decision {

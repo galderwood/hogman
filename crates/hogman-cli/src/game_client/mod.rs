@@ -18,6 +18,7 @@ use iroh::endpoint::Connection;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{RwLock, watch};
 use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -42,6 +43,46 @@ use udp_lock::authorize_udp_sender_with_verifier;
 
 /// Default fallback QUIC `max_datagram_size` if peer does not report one explicitly.
 const FALLBACK_MAX_DATAGRAM_SIZE: usize = 1200;
+
+/// Default interval between live Layer-0 `is_host_active` checks for an active [`GameClientTunnel`].
+pub const DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Live host-activity verification callback invoked periodically during the lifetime of a
+/// [`GameClientTunnel`] AND immediately before every direct-only reconnect attempt (`L3`).
+///
+/// Returning `Ok(false)` or `Err(_)` fails closed: the tunnel immediately closes its active
+/// `ALPN_GAME` QUIC connection, stops local TCP/UDP forwarders, and refuses reconnect.
+pub type HostActivityChecker = Arc<dyn Fn() -> std::result::Result<bool, String> + Send + Sync>;
+
+/// Live host-activity enforcement configuration attached to a [`GameClientTunnel`].
+#[derive(Clone)]
+pub struct LiveHostActivityMonitor {
+    /// Callback returning `Ok(true)` iff the remote game host is still an active server
+    /// (`is_host == true`) in an unfrozen, non-quarantined pen.
+    pub check_host_active: HostActivityChecker,
+    /// How often to re-verify host authority while the tunnel remains open.
+    pub check_interval: Duration,
+}
+
+impl fmt::Debug for LiveHostActivityMonitor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveHostActivityMonitor")
+            .field("check_interval", &self.check_interval)
+            .finish()
+    }
+}
+
+async fn check_live_host_activity(monitor: &LiveHostActivityMonitor) -> std::result::Result<(), String> {
+    let checker = Arc::clone(&monitor.check_host_active);
+    match tokio::task::spawn_blocking(move || checker()).await {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => {
+            Err("remote game host is no longer an active server (is_host=true)".to_owned())
+        }
+        Ok(Err(err)) => Err(format!("live host-activity check failed closed: {err}")),
+        Err(err) => Err(format!("live host-activity check task failed closed: {err}")),
+    }
+}
 
 /// Transport protocols forwarded by [`GameClientTunnel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,15 +243,17 @@ impl fmt::Debug for GameClientTunnel {
 impl GameClientTunnel {
     /// Verifies `config.host_addr.peer_id` against `authority_state` (`is_host_active` +
     /// unfrozen pen) BEFORE dialing `ALPN_GAME` (`C4`, `#4371`, `#4375`), then starts
-    /// the Direct-Only game tunnel.
+    /// the Direct-Only game tunnel with optional live [`LiveHostActivityMonitor`] enforcement
+    /// for the entire lifetime of the tunnel and before every reconnect (`L3`).
     pub async fn start_verified(
         endpoint: Arc<ManagedPenEndpoint>,
         config: GameTunnelConfig,
         authority_state: &AuthorityState,
+        monitor: Option<LiveHostActivityMonitor>,
     ) -> Result<Self> {
         let peer_pk = Ed25519PublicKey(config.host_addr.peer_id);
         verify_game_host_active(authority_state, &peer_pk)?;
-        Self::start(endpoint, config).await
+        Self::start_inner(endpoint, config, monitor).await
     }
 
     /// Connects to the game host strictly over a direct P2P `ALPN_GAME` path (failing closed
@@ -221,6 +264,22 @@ impl GameClientTunnel {
         endpoint: Arc<ManagedPenEndpoint>,
         config: GameTunnelConfig,
     ) -> Result<Self> {
+        Self::start_inner(endpoint, config, None).await
+    }
+
+    async fn start_inner(
+        endpoint: Arc<ManagedPenEndpoint>,
+        config: GameTunnelConfig,
+        monitor: Option<LiveHostActivityMonitor>,
+    ) -> Result<Self> {
+        if let Some(ref mon) = monitor
+            && let Err(reason) = check_live_host_activity(mon).await
+        {
+            return Err(NetError::Connection(format!(
+                "refusing ALPN_GAME dial: {reason}"
+            )));
+        }
+
         let target_addr = config.host_addr.to_iroh_addr()?;
         let initial_conn = connect_game_direct_only(endpoint.endpoint(), target_addr.clone()).await?;
         let initial_guard: DirectPathGuard = watch_direct_only(initial_conn.clone());
@@ -258,25 +317,68 @@ impl GameClientTunnel {
         let cancel = CancellationToken::new();
         let mut tasks = Vec::new();
 
-        // 1. Direct-path monitor + reconnect supervisor task.
+        // 1. Direct-path monitor + live host-activity watchdog + reconnect supervisor task.
         let sup_cancel = cancel.clone();
         let sup_endpoint = endpoint.clone();
         let sup_stats = stats.clone();
         let sup_auto_reconnect = config.auto_reconnect;
         let sup_share = config.share_fqdn.clone();
+        let sup_monitor = monitor;
         tasks.push(tokio::spawn(async move {
             let mut guard = initial_guard;
-            loop {
-                let (loss_rx, guard_abort) = guard.into_parts();
-                let loss_reason = tokio::select! {
-                    biased;
-                    _ = sup_cancel.cancelled() => {
-                        guard_abort.abort();
-                        break;
-                    }
-                    reason = loss_rx => {
-                        guard_abort.abort();
-                        reason.ok()
+            let mut host_check_ticker = sup_monitor.as_ref().map(|mon| {
+                let mut ticker =
+                    tokio::time::interval(mon.check_interval.max(Duration::from_millis(20)));
+                ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                ticker
+            });
+            if let Some(ref mut ticker) = host_check_ticker {
+                // Consume the immediate initial tick (already verified before dialing).
+                ticker.tick().await;
+            }
+
+            'outer: loop {
+                let (mut loss_rx, guard_abort) = guard.into_parts();
+                let loss_reason = loop {
+                    tokio::select! {
+                        biased;
+                        _ = sup_cancel.cancelled() => {
+                            guard_abort.abort();
+                            if let Some(conn) = conn_tx.borrow().clone() {
+                                conn.close(0u32.into(), b"game tunnel closed");
+                            }
+                            let _ = conn_tx.send(None);
+                            break 'outer;
+                        }
+                        _ = async {
+                            match host_check_ticker.as_mut() {
+                                Some(ticker) => {
+                                    ticker.tick().await;
+                                }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            if let Some(ref mon) = sup_monitor
+                                && let Err(reason) = check_live_host_activity(mon).await
+                            {
+                                warn!(
+                                    %reason,
+                                    "ALPN_GAME host authority revoked/inactive; tearing down active game tunnel"
+                                );
+                                debug!(share = %sup_share, %reason, "ALPN_GAME live host-activity failure details");
+                                guard_abort.abort();
+                                if let Some(conn) = conn_tx.borrow().clone() {
+                                    conn.close(0u32.into(), b"host authority revoked");
+                                }
+                                let _ = conn_tx.send(None);
+                                sup_cancel.cancel();
+                                break 'outer;
+                            }
+                        }
+                        reason = &mut loss_rx => {
+                            guard_abort.abort();
+                            break reason.ok();
+                        }
                     }
                 };
 
@@ -300,6 +402,25 @@ impl GameClientTunnel {
                     || matches!(reason, DirectLossReason::ConnectionClosed)
                     || sup_cancel.is_cancelled()
                 {
+                    if let Some(conn) = prev {
+                        conn.close(0u32.into(), b"game tunnel closed");
+                    }
+                    sup_cancel.cancel();
+                    break;
+                }
+
+                // Re-verify live host authority fail-closed IMMEDIATELY before every reconnect!
+                if let Some(ref mon) = sup_monitor
+                    && let Err(deny_reason) = check_live_host_activity(mon).await
+                {
+                    warn!(
+                        reason = %deny_reason,
+                        "refusing ALPN_GAME reconnect: remote host is no longer an active server"
+                    );
+                    if let Some(conn) = prev {
+                        conn.close(0u32.into(), b"host authority revoked");
+                    }
+                    sup_cancel.cancel();
                     break;
                 }
 
@@ -317,6 +438,7 @@ impl GameClientTunnel {
                             fresh_conn.close(0u32.into(), b"game bind rejected");
                             warn!(%err, "direct-only game reconnect bind failed closed");
                             debug!(share = %sup_share, %err, "direct-only game reconnect bind failure details");
+                            sup_cancel.cancel();
                             break;
                         }
                         sup_stats.direct_reconnects.fetch_add(1, Ordering::Relaxed);
@@ -327,6 +449,7 @@ impl GameClientTunnel {
                     Err(err) => {
                         warn!(%err, "direct-only game reconnect failed closed");
                         debug!(share = %sup_share, %err, "direct-only game reconnect failure details");
+                        sup_cancel.cancel();
                         break;
                     }
                 }
@@ -390,6 +513,18 @@ impl GameClientTunnel {
     /// Returns a snapshot of current game tunnel counters.
     pub fn stats(&self) -> GameTunnelStatsSnapshot {
         self.stats.snapshot()
+    }
+
+    /// Returns `true` once the game tunnel has shut down (either explicitly, on direct-path
+    /// termination, or because live host-activity verification failed closed).
+    pub fn is_closed(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Resolves once the game tunnel closes (for example when the remote host is demoted or
+    /// revoked in verified Layer-0 authority state).
+    pub async fn closed(&self) {
+        self.cancel.cancelled().await;
     }
 
     /// Gracefully stops the game tunnel and all forwarding tasks.

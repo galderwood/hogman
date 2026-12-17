@@ -28,8 +28,8 @@ use super::{
     parse_and_validate_relays, store_device_hybrid_kem,
 };
 
-/// Exact `#4380` warning emitted when a positional `hoginv_` invite key is passed via argv.
-pub const POSITIONAL_INVITE_ARGV_WARNING: &str = "Warning: passing invite key on the command line exposes it to local process listings. Run `hogman join` without the key to paste it privately.";
+/// Exact `#4380` / `#4419` warning emitted when a positional `hoginv_` invite key is passed via argv.
+pub const POSITIONAL_INVITE_ARGV_WARNING: &str = "Warning: passing invite key on the command line is visible to other users of this machine and saved in shell history. Run `hogman join` without the key or use `--stdin` on shared machines.";
 
 #[derive(serde::Serialize)]
 struct JoinOutput {
@@ -146,7 +146,7 @@ pub(super) async fn run_join(ctx: &CliContext, args: JoinCommandArgs) -> anyhow:
 }
 
 async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::Result<()> {
-    let raw_token = read_invite_token(args.invite_token.take(), args.stdin)?;
+    let raw_token = read_invite_token(args.invite_token.take(), args.stdin).await?;
     let secret = parse_invite_token(&raw_token).context("invalid 1-key invite token")?;
     drop(raw_token);
 
@@ -340,7 +340,7 @@ fn run_join_offline(
     emit_join_output(ctx, &prepared, false)
 }
 
-fn read_invite_token(
+async fn read_invite_token(
     positional: Option<String>,
     stdin_flag: bool,
 ) -> anyhow::Result<Zeroizing<String>> {
@@ -357,7 +357,7 @@ fn read_invite_token(
         }
         return Ok(Zeroizing::new(trimmed));
     }
-    let token = read_secret_line_no_echo("Paste invite key: ")?;
+    let token = read_secret_line_no_echo("Paste invite key: ").await?;
     if token.is_empty() {
         bail!("no invite key entered");
     }

@@ -1459,3 +1459,245 @@ fn pending_invite_record_and_wipe_enforce_nofollow_mode_and_size_bounds() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m3_client_store_reload_merge_preserves_disjoint_updates_and_blocks_pin_regressions() {
+    let dir = temp_dir("m3-dual-handle");
+    let make_pen = |slug: &str, head_seq: u64, head_hash_byte: u8| {
+        let gid = GroupId::generate().unwrap();
+        let owner = Ed25519SecretKey::generate().unwrap().public_key();
+        let dev = Ed25519SecretKey::generate().unwrap().public_key();
+        let rec_pk = Ed25519SecretKey::generate().unwrap().public_key();
+        PenClientRecord::new_active(
+            gid,
+            EntryHash([head_hash_byte.wrapping_add(1).max(1); 32]),
+            slug.to_owned(),
+            "pens.example".to_owned(),
+            dev,
+            owner,
+            rec_pk,
+            1,
+            1,
+            1,
+            head_seq,
+            EntryHash([head_hash_byte; 32]),
+            Url::parse("https://registry.example").unwrap(),
+            vec![Url::parse("https://relay.example").unwrap()],
+            None,
+        )
+    };
+
+    let pen1 = make_pen("penone", 1, 0x11);
+    let pen2 = make_pen("pentwo", 1, 0x22);
+    let gid1 = pen1.group_id;
+    let gid2 = pen2.group_id;
+
+    // Seed both pens on disk.
+    {
+        let mut init_store = ClientStore::open(dir.clone()).unwrap();
+        init_store.upsert_pen(pen1.clone()).unwrap();
+        init_store.upsert_pen(pen2.clone()).unwrap();
+    }
+
+    // 1. Disjoint concurrent writers:
+    //    Store A opens with Pen 1 (head_seq=1) & Pen 2 (head_seq=1).
+    //    Store B opens, advances Pen 2 to head_seq=5, directory_seq=3, and saves.
+    //    Store A updates Pen 1 to head_seq=2 and saves.
+    //    Reloading from disk MUST preserve Pen 1 (head_seq=2) AND Pen 2 (head_seq=5, dir_seq=3)!
+    let mut store_a = ClientStore::open(dir.clone()).unwrap();
+    let mut store_b = ClientStore::open(dir.clone()).unwrap();
+
+    let mut pen2_b = store_b.get_pen(&gid2).unwrap().clone();
+    pen2_b.head_seq = 5;
+    pen2_b.head_hash = EntryHash([0x55; 32]);
+    pen2_b.directory_seq = 3;
+    store_b.upsert_pen(pen2_b).unwrap();
+
+    let mut pen1_a = store_a.get_pen(&gid1).unwrap().clone();
+    pen1_a.head_seq = 2;
+    pen1_a.head_hash = EntryHash([0x21; 32]);
+    store_a.upsert_pen(pen1_a).unwrap();
+
+    let reloaded = ClientStore::open(dir.clone()).unwrap();
+    assert_eq!(reloaded.get_pen(&gid1).unwrap().head_seq, 2);
+    assert_eq!(reloaded.get_pen(&gid1).unwrap().head_hash, EntryHash([0x21; 32]));
+    assert_eq!(reloaded.get_pen(&gid2).unwrap().head_seq, 5);
+    assert_eq!(reloaded.get_pen(&gid2).unwrap().head_hash, EntryHash([0x55; 32]));
+    assert_eq!(reloaded.get_pen(&gid2).unwrap().directory_seq, 3);
+
+    // 2. Conflicting same-pen rollback:
+    //    Store A (stale view: Pen 1 head_seq=2) vs Store B (advances Pen 1 to head_seq=5, dir_seq=4).
+    //    Store A trying to upsert Pen 1 at head_seq=3 MUST FAIL CLOSED without clobbering disk!
+    let mut stale_a = ClientStore::open(dir.clone()).unwrap();
+    let mut writer_b = ClientStore::open(dir.clone()).unwrap();
+
+    let mut pen1_b = writer_b.get_pen(&gid1).unwrap().clone();
+    pen1_b.head_seq = 5;
+    pen1_b.head_hash = EntryHash([0x51; 32]);
+    pen1_b.directory_seq = 4;
+    writer_b.upsert_pen(pen1_b).unwrap();
+
+    let mut pen1_stale = stale_a.get_pen(&gid1).unwrap().clone();
+    pen1_stale.head_seq = 3;
+    pen1_stale.head_hash = EntryHash([0x31; 32]);
+    let rollback_err = stale_a
+        .upsert_pen(pen1_stale)
+        .expect_err("M3: stale writer attempting head_seq rollback MUST fail closed");
+    assert!(
+        rollback_err.to_string().contains("rollback"),
+        "expected rollback diagnostic, got: {rollback_err}"
+    );
+    assert_eq!(
+        ClientStore::open(dir.clone()).unwrap().get_pen(&gid1).unwrap().head_seq,
+        5,
+        "on-disk head_seq must remain 5 after rejected rollback"
+    );
+
+    // Also refuse directory_seq regression at matching head_seq=5!
+    let mut pen1_dir_stale = stale_a.get_pen(&gid1).unwrap().clone();
+    pen1_dir_stale.head_seq = 5;
+    pen1_dir_stale.head_hash = EntryHash([0x51; 32]);
+    pen1_dir_stale.directory_seq = 2;
+    let dir_err = stale_a
+        .upsert_pen(pen1_dir_stale)
+        .expect_err("M3: stale writer attempting directory_seq rollback MUST fail closed");
+    assert!(
+        dir_err.to_string().contains("directory rollback"),
+        "expected directory rollback diagnostic, got: {dir_err}"
+    );
+    assert_eq!(
+        ClientStore::open(dir.clone())
+            .unwrap()
+            .get_pen(&gid1)
+            .unwrap()
+            .directory_seq,
+        4
+    );
+
+    // Also refuse stale Active overwrite after another process Quarantined the pen!
+    writer_b
+        .quarantine_pen(&gid1, "revoked", Some(6))
+        .expect("quarantine pen1");
+    let mut pen1_active_stale = stale_a.get_pen(&gid1).unwrap().clone();
+    pen1_active_stale.head_seq = 6;
+    pen1_active_stale.head_hash = EntryHash([0x61; 32]);
+    pen1_active_stale.status = PenLifecycleStatus::Active;
+    let q_err = stale_a
+        .upsert_pen(pen1_active_stale)
+        .expect_err("M3: stale Active upsert MUST NOT clear concurrent Quarantine");
+    assert!(
+        q_err.to_string().contains("Quarantined/Frozen"),
+        "got: {q_err}"
+    );
+    assert!(
+        ClientStore::open(dir.clone())
+            .unwrap()
+            .get_pen(&gid1)
+            .unwrap()
+            .is_quarantined()
+    );
+
+    // 3. Pending-pen TTL cleanup race:
+    //    If another process activates a pending pen (head_seq 0 -> 2),
+    //    remove_pending_pen_if_still_pending MUST NOT delete it!
+    let mut pending_pen = make_pen("pendpen", 0, 0x00);
+    pending_pen.head_hash = EntryHash::ZERO;
+    pending_pen.pending_invite_expires_at_unix = Some(100);
+    let gid_pend = pending_pen.group_id;
+    let mut cleaner = ClientStore::open(dir.clone()).unwrap();
+    cleaner.upsert_pen(pending_pen).unwrap();
+
+    let mut activator = ClientStore::open(dir.clone()).unwrap();
+    let mut activated = activator.get_pen(&gid_pend).unwrap().clone();
+    activated.head_seq = 2;
+    activated.head_hash = EntryHash([0x77; 32]);
+    activated.pending_invite_expires_at_unix = None;
+    activator.upsert_pen(activated).unwrap();
+
+    let removed = cleaner
+        .remove_pending_pen_if_still_pending(&gid_pend, 200)
+        .expect("conditional cleanup should succeed without error");
+    assert!(
+        !removed,
+        "M3: remove_pending_pen_if_still_pending MUST NOT delete a pen activated concurrently"
+    );
+    assert_eq!(
+        ClientStore::open(dir.clone())
+            .unwrap()
+            .get_pen(&gid_pend)
+            .expect("activated pen must survive")
+            .head_seq,
+        2
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m3_concurrent_threads_hammering_client_store_preserve_monotonicity_and_zero_corruption() {
+    use std::sync::Arc;
+
+    let dir = temp_dir("m3-thread-hammer");
+    let worker_count = 6usize;
+    let steps_per_worker = 15u64;
+
+    let mut pen_ids = Vec::with_capacity(worker_count);
+    {
+        let mut init = ClientStore::open(dir.clone()).unwrap();
+        for idx in 0..worker_count {
+            let gid = GroupId::generate().unwrap();
+            let owner = Ed25519SecretKey::generate().unwrap().public_key();
+            let dev = Ed25519SecretKey::generate().unwrap().public_key();
+            let rec_pk = Ed25519SecretKey::generate().unwrap().public_key();
+            let rec = PenClientRecord::new_active(
+                gid,
+                EntryHash([(idx as u8) + 1; 32]),
+                format!("tpen{idx}"),
+                "pens.example".to_owned(),
+                dev,
+                owner,
+                rec_pk,
+                1,
+                1,
+                1,
+                1,
+                EntryHash([0x10; 32]),
+                Url::parse("https://registry.example").unwrap(),
+                vec![Url::parse("https://relay.example").unwrap()],
+                None,
+            );
+            init.upsert_pen(rec).unwrap();
+            pen_ids.push(gid);
+        }
+    }
+
+    let shared_dir = Arc::new(dir.clone());
+    let mut threads = Vec::with_capacity(worker_count);
+    for (idx, gid) in pen_ids.iter().copied().enumerate() {
+        let d = Arc::clone(&shared_dir);
+        threads.push(std::thread::spawn(move || {
+            let mut store = ClientStore::open((*d).clone()).expect("thread open");
+            for step in 2..=steps_per_worker {
+                let mut rec = store.get_pen(&gid).expect("pen present").clone();
+                rec.head_seq = step;
+                rec.head_hash = EntryHash([(idx as u8).wrapping_mul(17).wrapping_add(step as u8); 32]);
+                rec.directory_seq = step - 1;
+                store.upsert_pen(rec).expect("monotonic upsert");
+            }
+        }));
+    }
+
+    for t in threads {
+        t.join().expect("worker thread panicked");
+    }
+
+    let final_store = ClientStore::open(dir.clone()).expect("final open");
+    assert_eq!(final_store.list_pens().len(), worker_count);
+    for gid in pen_ids {
+        let rec = final_store.get_pen(&gid).expect("pen survived");
+        assert_eq!(rec.head_seq, steps_per_worker);
+        assert_eq!(rec.directory_seq, steps_per_worker - 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

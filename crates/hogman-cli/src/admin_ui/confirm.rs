@@ -7,10 +7,12 @@
 //!   if stdin is non-interactive (redirected, daemonized, or CI).
 //! - Serializes concurrent prompts behind a `tokio::sync::Mutex<()>` so overlapping
 //!   HTTP requests never interleave stderr prompts.
-//! - Bounds each prompt to a 30-second timeout and approves strictly on exact
-//!   `line.trim() == "SERVER"` for server approvals (`ApproveDevice` with
-//!   `requires_server_confirm = true`) or `line.trim() == "yes"` for all other
-//!   mutations, denying all other inputs, EOF, errors, or timeouts.
+//! - Bounds each prompt to a 30-second timeout. For `ApproveDevice`, NEVER prints the
+//!   expected 6-digit verify code: fails closed if `expected_verify_code` is missing,
+//!   requires the operator to enter the matching 6-digit SAS code shown on the joining
+//!   device, and THEN requires exact `line.trim() == "SERVER"` (when
+//!   `requires_server_confirm = true`) or `line.trim() == "yes"`. All other mutations
+//!   require exact `line.trim() == "yes"`. Denies all other inputs, EOF, errors, or timeouts.
 //! - Uses a single reusable OS stdin reader thread + bounded channel so a timed-out
 //!   prompt never deadlocks subsequent prompts on `stdin.lock()` or hangs Tokio
 //!   runtime shutdown.
@@ -21,7 +23,11 @@ use std::time::Duration;
 
 use tokio::sync::{Mutex, mpsc};
 
-use super::{ConfirmFuture, OwnerConfirmDecision, OwnerConfirmGate, OwnerMutationRequest};
+use hogman_dag::parse_verify_code;
+
+use crate::cli::VERIFY_CODE_PROMPT;
+
+use super::{ConfirmFuture, OwnerConfirmDecision, OwnerConfirmGate, OwnerMutationKind, OwnerMutationRequest};
 
 /// Default timeout waiting for interactive terminal confirmation (30 seconds).
 pub const DEFAULT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
@@ -93,11 +99,39 @@ struct StdinReaderState {
 
 /// Returns the exact confirmation token required from the operator for `request`.
 fn expected_confirmation_token(request: &OwnerMutationRequest) -> &'static str {
-    if request.kind == super::OwnerMutationKind::ApproveDevice && request.requires_server_confirm {
+    if request.kind == OwnerMutationKind::ApproveDevice && request.requires_server_confirm {
         "SERVER"
     } else {
         "yes"
     }
+}
+
+/// Validates a typed 6-digit SAS verify code line against `expected_code` without ever
+/// echoing `expected_code` in error messages.
+fn verify_entered_sas_code(line: &str, expected_code: u32) -> Result<(), String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err("verify code not entered".to_owned());
+    }
+    let parsed = parse_verify_code(trimmed)
+        .map_err(|_| "invalid 6-digit verify code format (expected NNN-NNN)".to_owned())?;
+    if parsed != expected_code {
+        return Err("verify code does not match joining device".to_owned());
+    }
+    Ok(())
+}
+
+/// Writes the final confirmation action prompt (`SERVER` for server approvals, `yes` otherwise).
+fn write_final_confirm_prompt(request: &OwnerMutationRequest, writer: &mut impl Write) {
+    if expected_confirmation_token(request) == "SERVER" {
+        let _ = write!(
+            writer,
+            "Type SERVER to approve server access (grants hosting & ACME rights; anything else denies): "
+        );
+    } else {
+        let _ = write!(writer, "Type 'yes' to approve (anything else denies): ");
+    }
+    let _ = writer.flush();
 }
 
 /// Interactive terminal [`OwnerConfirmGate`] prompting the operator on `stderr`
@@ -149,7 +183,27 @@ impl TerminalOwnerConfirmGate {
             .unwrap_or_else(|| io::stdin().is_terminal())
     }
 
-    fn format_prompt(request: &OwnerMutationRequest, writer: &mut impl Write) -> Result<(), String> {
+    /// Validates request fields and writes the initial prompt header + first input prompt
+    /// (for `ApproveDevice`: the 6-digit SAS verify code prompt, NEVER revealing the expected
+    /// code; for all other actions: the final `'yes'` confirmation prompt).
+    ///
+    /// Returns `Ok(Some(expected_verify_code))` for `ApproveDevice` (failing closed if missing)
+    /// and `Ok(None)` for all other mutation kinds.
+    fn format_initial_prompt(
+        request: &OwnerMutationRequest,
+        writer: &mut impl Write,
+    ) -> Result<Option<u32>, String> {
+        let required_verify_code = if request.kind == OwnerMutationKind::ApproveDevice {
+            let Some(code) = request.expected_verify_code else {
+                return Err(
+                    "approval confirmation missing server-verified expected verify code".to_owned(),
+                );
+            };
+            Some(code)
+        } else {
+            None
+        };
+
         let pen_slug = sanitize_terminal_field(&request.pen_slug, MAX_TERMINAL_FIELD_LEN)?;
         let target = sanitize_terminal_field(&request.target, MAX_TERMINAL_FIELD_LEN)?;
         let summary = sanitize_terminal_field(&request.summary, MAX_TERMINAL_FIELD_LEN)?;
@@ -179,7 +233,7 @@ impl TerminalOwnerConfirmGate {
         if !summary.is_empty() {
             let _ = writeln!(writer, "  Summary:   {summary}");
         }
-        if request.kind == super::OwnerMutationKind::ApproveDevice {
+        if request.kind == OwnerMutationKind::ApproveDevice {
             let _ = writeln!(writer, "  WARNING:   {}", crate::ops::SAS_VERIFY_CODE_WARNING);
         }
         if !sanitized_reactivated.is_empty() {
@@ -217,29 +271,49 @@ impl TerminalOwnerConfirmGate {
                 }
             }
         }
-        if expected_confirmation_token(request) == "SERVER" {
-            let _ = write!(
-                writer,
-                "Type SERVER to approve server access (grants hosting & ACME rights; anything else denies): "
-            );
+        if required_verify_code.is_some() {
+            let _ = write!(writer, "{VERIFY_CODE_PROMPT}");
+            let _ = writer.flush();
         } else {
-            let _ = write!(writer, "Type 'yes' to approve (anything else denies): ");
+            write_final_confirm_prompt(request, writer);
         }
-        let _ = writer.flush();
-        Ok(())
+        Ok(required_verify_code)
     }
 
     /// Evaluates an interactive confirmation prompt against an explicit `BufRead` + `Write`
-    /// pair (used directly by unit tests to verify strict `"SERVER"` / `"yes"` matching and denial paths).
+    /// pair (used directly by unit tests to verify strict SAS verify-code entry, `"SERVER"` /
+    /// `"yes"` matching, and denial paths).
     #[cfg(test)]
     pub(crate) fn evaluate_prompt_io<R: BufRead, W: Write>(
         request: &OwnerMutationRequest,
         reader: &mut R,
         writer: &mut W,
     ) -> OwnerConfirmDecision {
-        if let Err(reason) = Self::format_prompt(request, writer) {
-            return OwnerConfirmDecision::Denied(reason);
+        let required_code = match Self::format_initial_prompt(request, writer) {
+            Ok(code) => code,
+            Err(reason) => return OwnerConfirmDecision::Denied(reason),
+        };
+
+        if let Some(expected_code) = required_code {
+            let mut code_line = String::new();
+            match reader.read_line(&mut code_line) {
+                Ok(0) => {
+                    return OwnerConfirmDecision::Denied("confirmation canceled (EOF)".to_owned());
+                }
+                Ok(_) => {
+                    if let Err(reason) = verify_entered_sas_code(&code_line, expected_code) {
+                        return OwnerConfirmDecision::Denied(reason);
+                    }
+                }
+                Err(err) => {
+                    return OwnerConfirmDecision::Denied(format!(
+                        "failed reading verify code input: {err}"
+                    ));
+                }
+            }
+            write_final_confirm_prompt(request, writer);
         }
+
         let expected = expected_confirmation_token(request);
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -284,14 +358,25 @@ fn spawn_stdin_line_reader() -> io::Result<mpsc::Receiver<LineResult>> {
     Ok(rx)
 }
 
+async fn write_stderr_bytes(buf: Vec<u8>) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let stderr = io::stderr();
+        let mut stderr_lock = stderr.lock();
+        let _ = stderr_lock.write_all(&buf);
+        let _ = stderr_lock.flush();
+    })
+    .await;
+}
+
 impl OwnerConfirmGate for TerminalOwnerConfirmGate {
     fn confirm(&self, request: &OwnerMutationRequest) -> ConfirmFuture<'_> {
         let req = request.clone();
         Box::pin(async move {
             let mut prompt_buf = Vec::new();
-            if let Err(reason) = Self::format_prompt(&req, &mut prompt_buf) {
-                return OwnerConfirmDecision::Denied(reason);
-            }
+            let required_code = match Self::format_initial_prompt(&req, &mut prompt_buf) {
+                Ok(code) => code,
+                Err(reason) => return OwnerConfirmDecision::Denied(reason),
+            };
             if !self.is_interactive() {
                 return OwnerConfirmDecision::Denied(NON_INTERACTIVE_DENIAL_MSG.to_owned());
             }
@@ -318,16 +403,43 @@ impl OwnerConfirmGate for TerminalOwnerConfirmGate {
             // Drain any stale buffered lines entered before this prompt appeared.
             while rx.try_recv().is_ok() {}
 
-            let _ = tokio::task::spawn_blocking(move || {
-                let stderr = io::stderr();
-                let mut stderr_lock = stderr.lock();
-                let _ = stderr_lock.write_all(&prompt_buf);
-                let _ = stderr_lock.flush();
-            })
-            .await;
+            write_stderr_bytes(prompt_buf).await;
+            let deadline = tokio::time::Instant::now() + self.timeout;
+
+            if let Some(expected_code) = required_code {
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(Some(Ok(Some(line)))) => {
+                        if let Err(reason) = verify_entered_sas_code(&line, expected_code) {
+                            return OwnerConfirmDecision::Denied(reason);
+                        }
+                    }
+                    Ok(Some(Ok(None))) | Ok(None) => {
+                        guard.rx = None;
+                        return OwnerConfirmDecision::Denied(
+                            "confirmation canceled (EOF)".to_owned(),
+                        );
+                    }
+                    Ok(Some(Err(err))) => {
+                        guard.rx = None;
+                        return OwnerConfirmDecision::Denied(format!(
+                            "failed reading verify code input: {err}"
+                        ));
+                    }
+                    Err(_) => {
+                        return OwnerConfirmDecision::Denied(format!(
+                            "terminal confirmation timed out after {}s",
+                            self.timeout.as_secs()
+                        ));
+                    }
+                }
+
+                let mut confirm_prompt_buf = Vec::new();
+                write_final_confirm_prompt(&req, &mut confirm_prompt_buf);
+                write_stderr_bytes(confirm_prompt_buf).await;
+            }
 
             let expected = expected_confirmation_token(&req);
-            match tokio::time::timeout(self.timeout, rx.recv()).await {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some(Ok(Some(line)))) if line.trim() == expected => {
                     OwnerConfirmDecision::Approved
                 }

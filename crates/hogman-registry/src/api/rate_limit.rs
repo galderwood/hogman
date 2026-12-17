@@ -315,12 +315,18 @@ impl GenesisRateLimiter {
     }
 }
 
+/// Hard upper bound on simultaneously tracked keys in each map (`per_ip` and `per_invite`)
+/// of [`InviteBundleRateLimiter`] so a single-window flood of random `invite_id`s or IPv6
+/// `/64` prefixes cannot cause unbounded memory growth (`85a-L1`).
+pub(super) const MAX_TRACKED_ENTRIES: usize = 16_384;
+
 /// Sliding-window per-IP (`/32` IPv4, `/64` IPv6) and per-`invite_id` rate limiter
-/// for public `POST /v2/invites/{invite_id}/bundle` fetches (`#4369` #2).
+/// for public `POST /v2/invites/{invite_id}/bundle` fetches (`#4369` #2, `85a-L1`).
 pub(super) struct InviteBundleRateLimiter {
     window_secs: i64,
     max_per_ip: usize,
     max_per_invite: usize,
+    max_entries: usize,
     inner: Mutex<InviteBundleRateState>,
 }
 
@@ -329,17 +335,49 @@ struct InviteBundleRateState {
     per_invite: HashMap<InviteId, VecDeque<i64>>,
 }
 
+fn prune_expired_buckets<K>(map: &mut HashMap<K, VecDeque<i64>>, cutoff: i64) {
+    map.retain(|_, q| {
+        while let Some(&ts) = q.front() {
+            if ts <= cutoff {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        !q.is_empty()
+    });
+}
+
 impl InviteBundleRateLimiter {
     pub(super) fn new(window_secs: i64, max_per_ip: usize, max_per_invite: usize) -> Self {
+        Self::with_max_entries(window_secs, max_per_ip, max_per_invite, MAX_TRACKED_ENTRIES)
+    }
+
+    pub(super) fn with_max_entries(
+        window_secs: i64,
+        max_per_ip: usize,
+        max_per_invite: usize,
+        max_entries: usize,
+    ) -> Self {
         Self {
             window_secs: window_secs.max(1),
             max_per_ip,
             max_per_invite,
+            max_entries: max_entries.max(1),
             inner: Mutex::new(InviteBundleRateState {
                 per_ip: HashMap::new(),
                 per_invite: HashMap::new(),
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn tracked_counts(&self) -> (usize, usize) {
+        let guard = self
+            .inner
+            .lock()
+            .expect("invite bundle rate limiter lock poisoned");
+        (guard.per_ip.len(), guard.per_invite.len())
     }
 
     pub(super) fn check_and_record(
@@ -359,18 +397,6 @@ impl InviteBundleRateLimiter {
         let cutoff = now_unix.saturating_sub(self.window_secs);
 
         if self.max_per_ip > 0 {
-            if guard.per_ip.len() > 4_096 {
-                guard.per_ip.retain(|_, q| {
-                    while let Some(&ts) = q.front() {
-                        if ts <= cutoff {
-                            q.pop_front();
-                        } else {
-                            break;
-                        }
-                    }
-                    !q.is_empty()
-                });
-            }
             if let Some(ip_q) = guard.per_ip.get_mut(&ip) {
                 while let Some(&ts) = ip_q.front() {
                     if ts <= cutoff {
@@ -384,24 +410,21 @@ impl InviteBundleRateLimiter {
                         "per-IP invite bundle fetch rate limit exceeded; retry later".to_owned(),
                     ));
                 }
+            } else if guard.per_ip.len() >= self.max_entries {
+                prune_expired_buckets(&mut guard.per_ip, cutoff);
+                if guard.per_ip.len() >= self.max_entries {
+                    return Err(RegistryError::TooManyRequests(
+                        "invite bundle IP rate limiter capacity reached; retry later".to_owned(),
+                    ));
+                }
+            } else if guard.per_ip.len() > 4_096 {
+                prune_expired_buckets(&mut guard.per_ip, cutoff);
             }
         }
 
         if self.max_per_invite > 0
             && let Some(iid) = invite_id
         {
-            if guard.per_invite.len() > 4_096 {
-                guard.per_invite.retain(|_, q| {
-                    while let Some(&ts) = q.front() {
-                        if ts <= cutoff {
-                            q.pop_front();
-                        } else {
-                            break;
-                        }
-                    }
-                    !q.is_empty()
-                });
-            }
             if let Some(id_q) = guard.per_invite.get_mut(&iid) {
                 while let Some(&ts) = id_q.front() {
                     if ts <= cutoff {
@@ -415,6 +438,15 @@ impl InviteBundleRateLimiter {
                         "per-invite bundle fetch attempt limit exceeded; retry later".to_owned(),
                     ));
                 }
+            } else if guard.per_invite.len() >= self.max_entries {
+                prune_expired_buckets(&mut guard.per_invite, cutoff);
+                if guard.per_invite.len() >= self.max_entries {
+                    return Err(RegistryError::TooManyRequests(
+                        "invite bundle rate limiter capacity reached; retry later".to_owned(),
+                    ));
+                }
+            } else if guard.per_invite.len() > 4_096 {
+                prune_expired_buckets(&mut guard.per_invite, cutoff);
             }
         }
 

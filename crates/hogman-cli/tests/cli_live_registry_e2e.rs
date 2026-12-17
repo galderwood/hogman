@@ -473,6 +473,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_subpen_g
             "myfarm",
             "--invite-id",
             &bob_invite_id,
+            &bob_verify_code,
             "--yes",
             "--confirm-server",
         ],
@@ -1128,6 +1129,7 @@ async fn cli_live_registry_rejects_mitm_key_substitution_and_unpinned_sync_and_h
         .await
         .expect("registry is blind to bind_key and accepts valid submit_token + rogue PoP");
 
+    let rogue_pk_hex = rogue_sk.public_key().to_hex();
     let (mitm_approve_ok, _, mitm_stderr) = run_hogman(
         &owner_dir,
         &[
@@ -1138,6 +1140,8 @@ async fn cli_live_registry_rejects_mitm_key_substitution_and_unpinned_sync_and_h
             "secpen",
             "--invite-id",
             &iid_hex,
+            "--device",
+            &rogue_pk_hex,
             "--yes",
         ],
         None,
@@ -1703,6 +1707,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         owner_store.upsert_pen(rec).unwrap();
     }
 
+    let dave_pk_hex = dave_sub.device_pubkey.to_hex();
     let (owner_approve_ok, _, owner_approve_err) = run_hogman(
         &owner_dir,
         &[
@@ -1713,6 +1718,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
             "rbpen",
             "--invite-id",
             &dave_iid_hex,
+            "--device",
+            &dave_pk_hex,
             "--yes",
         ],
         None,

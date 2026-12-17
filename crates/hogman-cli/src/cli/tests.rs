@@ -70,6 +70,8 @@ fn clap_parses_all_v2_subcommands() {
             "myfarm",
             "--invite-id",
             "00000000000000000000000000000000",
+            "--device",
+            "0123456789abcdef",
             "--yes",
         ],
         vec![
@@ -835,4 +837,126 @@ fn interactive_approve_hides_verify_code_and_requires_exact_server_confirmation(
         let mut io = ScriptedIo::new(&[no_ans]);
         assert!(super::approve::confirm_approval_interactive_io(&personal, &mut io).is_err());
     }
+}
+
+#[test]
+fn approve_device_selector_validates_strict_hex_length_and_prefix_matching() {
+    use std::collections::BTreeSet;
+    use hogman_dag::{Ed25519SecretKey, GroupId, InviteId};
+    use crate::ops::PreparedApproveInvite;
+
+    // Reject < 16 chars, > 64 chars, and any non-hex characters (including hyphens/spaces).
+    for bad in [
+        "",
+        "0123456789abcde",
+        "0123456789abcdefg",
+        "0123-4567-89ab-cdef",
+        "zzzzzzzzzzzzzzzz",
+        &"a".repeat(65),
+    ] {
+        assert!(
+            super::approve::parse_device_selector(bad).is_err(),
+            "M1: invalid --device selector {bad:?} must fail closed"
+        );
+    }
+
+    let pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let other_pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let pk_hex = pk.to_hex();
+    let prefix_16_upper = pk_hex[..16].to_ascii_uppercase();
+
+    assert_eq!(
+        super::approve::parse_device_selector(&prefix_16_upper).unwrap(),
+        pk_hex[..16]
+    );
+    assert_eq!(
+        super::approve::parse_device_selector(&pk_hex.to_ascii_uppercase()).unwrap(),
+        pk_hex
+    );
+
+    let inv_id = InviteId::generate().unwrap();
+    let cand = PreparedApproveInvite {
+        group_id: GroupId::generate().unwrap(),
+        pen_slug: "myfarm".to_owned(),
+        invite_id: inv_id,
+        invite_id_hex: inv_id.to_hex(),
+        submitter_device_pubkey: pk,
+        submitter_fingerprint: crate::ops::format_device_fingerprint(&pk),
+        submitted_handle: "bob".to_owned(),
+        handle: "bob".to_owned(),
+        device_name: "laptop".to_owned(),
+        requested_server: false,
+        approved_is_host: false,
+        pinned_handle: None,
+        is_additional_device: false,
+        verify_code: 123_456,
+        verify_code_formatted: "123-456".to_owned(),
+        handle_collision: false,
+        active_handles: BTreeSet::new(),
+    };
+
+    super::approve::verify_device_matches(&cand, &pk_hex).expect("full 64-hex must match");
+    super::approve::verify_device_matches(&cand, &pk_hex[..16]).expect("16-hex prefix must match");
+    assert!(
+        super::approve::verify_device_matches(&cand, &other_pk.to_hex()).is_err(),
+        "wrong pubkey must fail closed"
+    );
+}
+
+#[tokio::test]
+async fn terminal_no_echo_fails_closed_without_path_fallback_and_restores_guard_on_cancel() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(unix)]
+    {
+        // Bare "stty" (relative PATH lookup) MUST NEVER be accepted.
+        assert_eq!(
+            super::terminal::resolve_trusted_stty_path_in(&["stty", "/nonexistent/stty"]),
+            None
+        );
+        for bad_bin in ["stty", "/nonexistent/hogman-missing-stty"] {
+            let err = super::terminal::NoEchoGuard::disable_echo_with_bin(bad_bin)
+                .err()
+                .expect("missing/relative stty path must fail closed");
+            assert!(
+                err.to_string().contains("--stdin"),
+                "expected actionable --stdin error, got: {err}"
+            );
+        }
+
+        // A failing absolute binary (/usr/bin/false or /bin/false) MUST fail closed instead of
+        // silently reading the invite key with echo ON.
+        let false_bin = ["/usr/bin/false", "/bin/false"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).is_file())
+            .expect("Unix system must have /usr/bin/false or /bin/false");
+        let err = super::terminal::NoEchoGuard::disable_echo_with_bin(false_bin)
+            .err()
+            .expect("non-zero stty exit must fail closed");
+        assert_eq!(err.to_string(), super::terminal::UNIX_NO_ECHO_FAIL_MSG);
+    }
+
+    // Verify Ctrl-C / cancellation drops the no-echo guard BEFORE returning so terminal echo is restored!
+    struct TrackingGuard(Arc<AtomicBool>);
+    impl Drop for TrackingGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let restored = Arc::new(AtomicBool::new(false));
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    let err = super::terminal::read_secret_with_guard_and_cancel(
+        TrackingGuard(Arc::clone(&restored)),
+        rx,
+        std::future::ready(()),
+    )
+    .await
+    .expect_err("interrupt cancellation must return error");
+    assert!(err.to_string().contains("canceled"));
+    assert!(
+        restored.load(Ordering::SeqCst),
+        "L1: NoEchoGuard Drop MUST run on Ctrl-C interrupt before returning"
+    );
 }

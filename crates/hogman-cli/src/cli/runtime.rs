@@ -26,7 +26,8 @@ use crate::daemon::{
 };
 use crate::doctor::{DoctorConfig, run_doctor};
 use crate::game_client::{
-    DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel, GameTunnelConfig, verify_game_host_active,
+    DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel,
+    GameTunnelConfig, LiveHostActivityMonitor, verify_game_host_active,
 };
 use crate::native_host::{
     DaemonSnapshotSource, NativeHostSnapshot, chrome_native_manifest_json,
@@ -105,6 +106,18 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 host_addr = host_addr.with_relay_url(relay.clone());
             }
 
+            let monitor_state_dir = ctx.state_dir.clone();
+            let monitor_pen = pen.clone();
+            let monitor_peer_pk = peer_pk;
+            let host_monitor = LiveHostActivityMonitor {
+                check_host_active: Arc::new(move || {
+                    let mut live_store = ClientStore::open(monitor_state_dir.clone())
+                        .map_err(|err| err.to_string())?;
+                    Ok(verify_pen_game_host(&mut live_store, &monitor_pen, &monitor_peer_pk).is_ok())
+                }),
+                check_interval: DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL,
+            };
+
             let tunnel = GameClientTunnel::start_verified(
                 endpoint.clone(),
                 GameTunnelConfig {
@@ -118,6 +131,7 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                     udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
                 },
                 &state,
+                Some(host_monitor),
             )
             .await?;
 
@@ -128,7 +142,12 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 println!("Direct-Only Game UDP listening on {udp}");
             }
             println!("Press Ctrl-C to stop.");
-            wait_for_shutdown_signal().await;
+            tokio::select! {
+                _ = wait_for_shutdown_signal() => {}
+                _ = tunnel.closed() => {
+                    eprintln!("Direct-Only Game tunnel closed (remote host is no longer an active server or connection ended).");
+                }
+            }
             tunnel.shutdown().await;
             endpoint.shutdown().await;
             Ok(())

@@ -25,21 +25,17 @@ impl DaemonInner {
             let Ok(mut store) = ClientStore::open(self.config.state_dir.clone()) else {
                 return;
             };
-            let is_expired_pending = store.get_pen(group_id).is_some_and(|rec| {
-                matches!(rec.status, PenLifecycleStatus::Active)
-                    && rec.head_seq == 0
-                    && rec
-                        .pending_invite_expires_at_unix
-                        .is_some_and(|exp| ops::unix_now_secs() >= exp)
-            });
-            if !is_expired_pending {
+            let removed_pending = store
+                .remove_pending_pen_if_still_pending(group_id, ops::unix_now_secs())
+                .unwrap_or(false);
+            if !removed_pending {
                 return;
             }
             if let Ok(keychain) = LocalFileKeychain::open(self.config.state_dir.join("keys")) {
                 let _ = keychain.delete_secret(&KeychainSlot::device_hybrid_kem(*group_id));
                 let _ = keychain.delete_secret(&KeychainSlot::pen_gmk(*group_id));
             }
-            store.remove_pen(group_id).unwrap_or(false)
+            true
         };
         if removed {
             info!(

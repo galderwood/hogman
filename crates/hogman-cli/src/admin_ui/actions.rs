@@ -242,6 +242,7 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
                     ),
                     reactivated_devices: Vec::new(),
                     requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: None,
             }
@@ -263,6 +264,7 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
                     ),
                     reactivated_devices: Vec::new(),
                     requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: None,
             }
@@ -285,6 +287,7 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
                     ),
                     reactivated_devices: Vec::new(),
                     requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: None,
             }
@@ -305,6 +308,7 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
                     ),
                     reactivated_devices: Vec::new(),
                     requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: None,
             }
@@ -322,6 +326,7 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
                     summary: format!("Remove share {share_desc} from pen {}", req.pen),
                     reactivated_devices: Vec::new(),
                     requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: None,
             }
@@ -343,6 +348,7 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
                     ),
                     reactivated_devices: Vec::new(),
                     requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: None,
             }
@@ -358,6 +364,7 @@ pub fn build_fallback_action_prompt(input: AdminActionPromptInput<'_>) -> Prepar
                 ),
                 reactivated_devices: Vec::new(),
                 requires_server_confirm: false,
+                expected_verify_code: None,
             },
             pinned_target: Some(req.target.clone()),
         },

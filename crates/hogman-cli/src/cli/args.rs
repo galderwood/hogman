@@ -165,6 +165,11 @@ pub enum Commands {
         #[arg(long)]
         invite_id: Option<String>,
 
+        /// Optional Ed25519 device public key (64 hex chars) or prefix fingerprint (`16..=64` hex chars)
+        /// verifying the joining device (required in `--yes` mode if no 6-digit verify code is given).
+        #[arg(long)]
+        device: Option<String>,
+
         /// Optional alternate handle assigned by the Owner to resolve a new-member handle collision (`#4395`).
         #[arg(long)]
         handle: Option<String>,

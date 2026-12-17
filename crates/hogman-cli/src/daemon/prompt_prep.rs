@@ -87,6 +87,7 @@ pub(super) async fn prepare_live_action_prompt(
                     ),
                     reactivated_devices: Vec::new(),
                     requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: None,
             })
@@ -121,24 +122,21 @@ pub(super) async fn prepare_live_action_prompt(
                 ""
             };
             let pk_hex = prepared.submitter_device_pubkey.to_hex();
+            // M2: NEVER reveal the expected 6-digit SAS verify code in `summary` or `target`;
+            // store it strictly in non-serialized `expected_verify_code` for interactive verification.
             let summary = format!(
-                "Approve {membership} {role}{downgrade_note} handle={} device={} code={} in {}",
-                prepared.handle,
-                prepared.device_name,
-                prepared.verify_code_formatted,
-                prepared.pen_slug
+                "Approve {membership} {role}{downgrade_note} handle={} device={} in {}",
+                prepared.handle, prepared.device_name, prepared.pen_slug
             );
             Ok(PreparedAdminPrompt {
                 prompt: OwnerMutationRequest {
                     kind: OwnerMutationKind::ApproveDevice,
                     pen_slug: prepared.pen_slug.clone(),
-                    target: format!(
-                        "code={} {} ({pk_hex})",
-                        prepared.verify_code_formatted, prepared.submitter_fingerprint
-                    ),
+                    target: format!("{} ({pk_hex})", prepared.submitter_fingerprint),
                     summary,
                     reactivated_devices: Vec::new(),
                     requires_server_confirm: prepared.approved_is_host,
+                    expected_verify_code: Some(prepared.verify_code),
                 },
                 pinned_target: Some(pk_hex),
             })
@@ -192,6 +190,7 @@ pub(super) async fn prepare_live_action_prompt(
                     ),
                     reactivated_devices: Vec::new(),
                     requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: Some(format!("{}:{}", req.subpen, admin_pk.to_hex())),
             })
@@ -237,6 +236,7 @@ pub(super) async fn prepare_live_action_prompt(
                     ),
                     reactivated_devices: Vec::new(),
                     requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: Some(fqdn),
             })
@@ -273,6 +273,7 @@ pub(super) async fn prepare_live_action_prompt(
                     ),
                     reactivated_devices: Vec::new(),
                     requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: Some(fqdn),
             })
@@ -322,6 +323,7 @@ pub(super) async fn prepare_live_action_prompt(
                     ),
                     reactivated_devices: Vec::new(),
                     requires_server_confirm: false,
+                    expected_verify_code: None,
                 },
                 pinned_target: Some(host_pk.to_hex()),
             })
@@ -361,6 +363,7 @@ pub(super) async fn prepare_live_action_prompt(
                         ),
                         reactivated_devices: Vec::new(),
                         requires_server_confirm: false,
+                        expected_verify_code: None,
                     },
                     pinned_target: Some(pk_hex),
                 })
@@ -428,6 +431,7 @@ pub(super) async fn prepare_live_action_prompt(
                         ),
                         reactivated_devices: Vec::new(),
                         requires_server_confirm: false,
+                        expected_verify_code: None,
                     },
                     pinned_target: Some(format!("{subpen_slug}:{pk_hex}")),
                 })

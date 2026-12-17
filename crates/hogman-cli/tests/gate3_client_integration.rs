@@ -734,6 +734,7 @@ async fn gate3_admin_ui_security_headers_host_pin_lockout_ws_first_frame_and_own
         summary: "revoke stolen laptop".to_string(),
         reactivated_devices: Vec::new(),
         requires_server_confirm: false,
+        expected_verify_code: None,
     })
     .unwrap();
     let mutate_req = format!(

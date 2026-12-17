@@ -233,8 +233,10 @@ async fn onekey_invite_verify_code_handle_collision_for_pinning_and_server_gates
     .await;
     assert!(join1_ok, "positional join failed: {join1_stderr}");
     assert!(
-        join1_stderr.contains("Warning: passing invite key on the command line exposes it to local process listings. Run `hogman join` without the key to paste it privately."),
-        "missing exact #4380 CLI argv warning in stderr: {join1_stderr}"
+        join1_stderr.contains(hogman_cli::cli::POSITIONAL_INVITE_ARGV_WARNING)
+            && join1_stderr.contains("shell history")
+            && join1_stderr.contains("--stdin"),
+        "missing exact #4380/#4419 L2 CLI argv warning in stderr: {join1_stderr}"
     );
     assert!(!join1_stdout.contains(&tok1), "stdout leaked hoginv_ token");
     assert!(!join1_stderr.contains(&tok1), "stderr leaked hoginv_ token");
@@ -1170,6 +1172,7 @@ async fn interactive_approve_enforces_sas_code_entry_and_exact_server_confirmati
         None,
         None,
         None,
+        None,
         false,
         false,
         true,
@@ -1199,6 +1202,7 @@ async fn interactive_approve_enforces_sas_code_entry_and_exact_server_confirmati
             true,
             false,
             "sasfarm".to_owned(),
+            None,
             None,
             None,
             None,
@@ -1233,6 +1237,7 @@ async fn interactive_approve_enforces_sas_code_entry_and_exact_server_confirmati
         None,
         None,
         None,
+        None,
         false,
         false,
         true,
@@ -1261,6 +1266,7 @@ async fn interactive_approve_enforces_sas_code_entry_and_exact_server_confirmati
         None,
         None,
         None,
+        None,
         false,
         false,
         true,
@@ -1271,5 +1277,338 @@ async fn interactive_approve_enforces_sas_code_entry_and_exact_server_confirmati
     assert!(bob_ok_io.stdout_out.contains("Approved PERSONAL DEVICE 'bob' (bob-phone"));
 
     registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m1_approve_invite_id_yes_requires_verify_code_or_matching_device() {
+    let tmp = make_temp_dir("m1-approve-invite-id-device");
+    let owner_dir = tmp.join("owner");
+    let bob_dir = tmp.join("bob");
+    let carol_dir = tmp.join("carol");
+    let dave_dir = tmp.join("dave");
+    let registry = SimpleRegistry::start(tmp.join("reg.sqlite")).await;
+    let reg_url = registry.public_url.as_str().trim_end_matches('/');
+
+    let _ = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "m1farm",
+            "--handle",
+            "alice",
+            "--registry",
+            reg_url,
+        ],
+        None,
+    )
+    .await;
+
+    // 1. Bob joins via invite 1.
+    let inv_bob = run_hogman_json(
+        &owner_dir,
+        &["--allow-insecure-http", "--json", "invite", "--pen", "m1farm"],
+        None,
+    )
+    .await;
+    let bob_iid = inv_bob["invite_id"].as_str().unwrap().to_owned();
+    let bob_tok = inv_bob["invite_token_oob"].as_str().unwrap().to_owned();
+    let join_bob = run_hogman_json(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "join",
+            "--handle",
+            "bob",
+            "--device-name",
+            "bob-laptop",
+            "--registry",
+            reg_url,
+            "--stdin",
+        ],
+        Some(&format!("{bob_tok}\n")),
+    )
+    .await;
+    let bob_pk_hex = join_bob["device_pubkey"].as_str().unwrap().to_owned();
+    let bob_code = join_bob["verify_code"].as_str().unwrap().to_owned();
+    let wrong_pk_hex = Ed25519SecretKey::generate().unwrap().public_key().to_hex();
+
+    // 1a. `hogman approve --pen m1farm --invite-id <id> --yes` ALONE MUST BE REFUSED!
+    let (alone_ok, _, alone_err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            "m1farm",
+            "--invite-id",
+            &bob_iid,
+            "--yes",
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !alone_ok,
+        "M1: --invite-id --yes without verify code or --device MUST be refused"
+    );
+    assert!(
+        alone_err.contains("--device") && alone_err.contains("verify code"),
+        "expected actionable M1 refusal error, got: {alone_err}"
+    );
+
+    // 1b. `--invite-id <id> --device <wrong_pubkey> --yes` MUST BE REFUSED!
+    let (wrong_dev_ok, _, wrong_dev_err) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            "m1farm",
+            "--invite-id",
+            &bob_iid,
+            "--device",
+            &wrong_pk_hex,
+            "--yes",
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !wrong_dev_ok,
+        "M1: --invite-id --device <wrong_pubkey> --yes MUST be refused"
+    );
+    assert!(
+        wrong_dev_err.contains("does not match"),
+        "expected device mismatch error, got: {wrong_dev_err}"
+    );
+
+    // 1c. `--invite-id <id> <CODE> --device <wrong_pubkey> --yes` MUST BE REFUSED!
+    let (code_wrong_dev_ok, _, _) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            "m1farm",
+            "--invite-id",
+            &bob_iid,
+            &bob_code,
+            "--device",
+            &wrong_pk_hex,
+            "--yes",
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !code_wrong_dev_ok,
+        "M1: wrong --device MUST fail closed even when CODE matches"
+    );
+
+    // 1d. Too-short (< 16 hex) --device selector MUST BE REFUSED!
+    let (short_dev_ok, _, _) = run_hogman(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            "m1farm",
+            "--invite-id",
+            &bob_iid,
+            "--device",
+            &bob_pk_hex[..15],
+            "--yes",
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        !short_dev_ok,
+        "M1: --device prefix shorter than 16 hex chars MUST be refused"
+    );
+
+    // 1e. `--invite-id <id> --device <real_pubkey> --yes` SUCCEEDS!
+    let approve_bob = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            "m1farm",
+            "--invite-id",
+            &bob_iid,
+            "--device",
+            &bob_pk_hex,
+            "--yes",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(approve_bob["approved_device_pubkey"], bob_pk_hex);
+    assert_eq!(approve_bob["handle"], "bob");
+
+    // 2. Carol joins via invite 2 -> `--invite-id <id> <CODE> --yes` SUCCEEDS!
+    let inv_carol = run_hogman_json(
+        &owner_dir,
+        &["--allow-insecure-http", "--json", "invite", "--pen", "m1farm"],
+        None,
+    )
+    .await;
+    let carol_iid = inv_carol["invite_id"].as_str().unwrap().to_owned();
+    let carol_tok = inv_carol["invite_token_oob"].as_str().unwrap().to_owned();
+    let join_carol = run_hogman_json(
+        &carol_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "join",
+            "--handle",
+            "carol",
+            "--device-name",
+            "carol-phone",
+            "--registry",
+            reg_url,
+            "--stdin",
+        ],
+        Some(&format!("{carol_tok}\n")),
+    )
+    .await;
+    let carol_code = join_carol["verify_code"].as_str().unwrap().to_owned();
+    let carol_pk_hex = join_carol["device_pubkey"].as_str().unwrap().to_owned();
+
+    let approve_carol = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            "m1farm",
+            "--invite-id",
+            &carol_iid,
+            &carol_code,
+            "--yes",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(approve_carol["approved_device_pubkey"], carol_pk_hex);
+    assert_eq!(approve_carol["handle"], "carol");
+
+    // 3. Dave joins via invite 3 -> `--invite-id <id> --device <16-char uppercase prefix> --yes` SUCCEEDS!
+    let inv_dave = run_hogman_json(
+        &owner_dir,
+        &["--allow-insecure-http", "--json", "invite", "--pen", "m1farm"],
+        None,
+    )
+    .await;
+    let dave_iid = inv_dave["invite_id"].as_str().unwrap().to_owned();
+    let dave_tok = inv_dave["invite_token_oob"].as_str().unwrap().to_owned();
+    let join_dave = run_hogman_json(
+        &dave_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "join",
+            "--handle",
+            "dave",
+            "--device-name",
+            "dave-desktop",
+            "--registry",
+            reg_url,
+            "--stdin",
+        ],
+        Some(&format!("{dave_tok}\n")),
+    )
+    .await;
+    let dave_pk_hex = join_dave["device_pubkey"].as_str().unwrap().to_owned();
+    let dave_prefix_16 = dave_pk_hex[..16].to_ascii_uppercase();
+
+    let approve_dave = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "approve",
+            "--pen",
+            "m1farm",
+            "--invite-id",
+            &dave_iid,
+            "--device",
+            &dave_prefix_16,
+            "--yes",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(approve_dave["approved_device_pubkey"], dave_pk_hex);
+    assert_eq!(approve_dave["handle"], "dave");
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn m3_multiprocess_concurrent_cli_writes_preserve_all_pens_without_corruption() {
+    let tmp = make_temp_dir("m3-multiprocess-lock");
+    let shared_state_dir = tmp.join("shared-state");
+
+    // Spawn 4 concurrent OS child `hogman` processes initializing distinct pens against the
+    // exact same `--state-dir` simultaneously. Cross-process advisory locking + reload-and-merge
+    // MUST preserve all 4 pens with zero lost updates and zero JSON corruption.
+    let mut handles = Vec::new();
+    for i in 0..4u8 {
+        let state_dir = shared_state_dir.clone();
+        let slug = format!("mpen{i}");
+        handles.push(tokio::spawn(async move {
+            run_hogman(
+                &state_dir,
+                &[
+                    "--json",
+                    "init",
+                    "--pen",
+                    &slug,
+                    "--handle",
+                    "alice",
+                    "--offline",
+                ],
+                None,
+            )
+            .await
+        }));
+    }
+
+    for (i, h) in handles.into_iter().enumerate() {
+        let (ok, stdout, stderr) = h.await.expect("child join");
+        assert!(
+            ok,
+            "concurrent child hogman init mpen{i} failed: stdout={stdout} stderr={stderr}"
+        );
+    }
+
+    let store = ClientStore::open(shared_state_dir.clone()).expect("open merged ClientStore");
+    assert_eq!(
+        store.list_pens().len(),
+        4,
+        "all 4 pens created by concurrent OS processes must survive in client_state.json"
+    );
+    for i in 0..4u8 {
+        let slug = format!("mpen{i}");
+        let rec = store
+            .find_by_slug(&slug)
+            .unwrap_or_else(|| panic!("missing pen {slug} after concurrent multi-process init"));
+        assert_eq!(rec.head_seq, 1);
+    }
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

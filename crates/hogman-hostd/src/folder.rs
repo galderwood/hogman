@@ -78,10 +78,26 @@ impl fmt::Debug for ConfinedFolderServer {
 }
 
 impl ConfinedFolderServer {
-    /// Validates `root_dir` against symlink traversal (component-wise + `O_NOFOLLOW` on Unix)
-    /// and returns a confined `cap-std` folder handler.
+    /// Validates `root_dir` against sensitive/dot-prefixed root bans and symlink traversal
+    /// (component-wise + `O_NOFOLLOW` on Unix) using default policy and returns a confined
+    /// `cap-std` folder handler.
     pub fn open(root_dir: &Path, allow_directory_listing: bool) -> Result<Self> {
-        let dir = crate::config::open_validated_folder_dir(root_dir)?;
+        Self::open_with_policy(
+            root_dir,
+            allow_directory_listing,
+            &crate::config::TargetValidationPolicy::default(),
+        )
+    }
+
+    /// Validates `root_dir` against `policy` (including `forbidden_folder_roots`, dot-prefixed
+    /// components, `$HOME`, system sensitive dirs, and symlink traversal) and returns a
+    /// confined `cap-std` folder handler.
+    pub fn open_with_policy(
+        root_dir: &Path,
+        allow_directory_listing: bool,
+        policy: &crate::config::TargetValidationPolicy,
+    ) -> Result<Self> {
+        let dir = crate::config::open_validated_folder_dir(root_dir, policy)?;
         Ok(Self {
             root: Arc::new(dir),
             allow_directory_listing,

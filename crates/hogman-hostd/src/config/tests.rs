@@ -876,18 +876,20 @@ fn target_validation_folder_rejects_relative_files_traversal_and_symlinks() {
     let regular_file = base.join("plain.txt");
     std::fs::write(&regular_file, b"hello").unwrap();
 
+    let policy = TargetValidationPolicy::default();
+
     // Valid absolute real directory succeeds (including under macOS /var -> /private/var).
-    assert!(validate_folder_target(&real_dir).is_ok());
+    assert!(validate_folder_target(&real_dir, &policy).is_ok());
     assert!(crate::folder::ConfinedFolderServer::open(&real_dir, false).is_ok());
 
     // Relative, empty, root, missing, file, and '..'/'.' traversal paths are rejected.
-    assert!(validate_folder_target(std::path::Path::new("")).is_err());
-    assert!(validate_folder_target(std::path::Path::new("relative/dir")).is_err());
-    assert!(validate_folder_target(std::path::Path::new("/")).is_err());
-    assert!(validate_folder_target(&base.join("does-not-exist")).is_err());
-    assert!(validate_folder_target(&regular_file).is_err());
-    assert!(validate_folder_target(&nested_dir.join("..")).is_err());
-    assert!(validate_folder_target(&real_dir.join(".")).is_err());
+    assert!(validate_folder_target(std::path::Path::new(""), &policy).is_err());
+    assert!(validate_folder_target(std::path::Path::new("relative/dir"), &policy).is_err());
+    assert!(validate_folder_target(std::path::Path::new("/"), &policy).is_err());
+    assert!(validate_folder_target(&base.join("does-not-exist"), &policy).is_err());
+    assert!(validate_folder_target(&regular_file, &policy).is_err());
+    assert!(validate_folder_target(&nested_dir.join(".."), &policy).is_err());
+    assert!(validate_folder_target(&real_dir.join("."), &policy).is_err());
 
     #[cfg(unix)]
     {
@@ -895,7 +897,7 @@ fn target_validation_folder_rejects_relative_files_traversal_and_symlinks() {
         let link_root = base.join("link-root");
         std::os::unix::fs::symlink(&real_dir, &link_root).unwrap();
         assert!(
-            validate_folder_target(&link_root).is_err(),
+            validate_folder_target(&link_root, &policy).is_err(),
             "symlinked share root must be refused"
         );
         assert!(
@@ -906,11 +908,179 @@ fn target_validation_folder_rejects_relative_files_traversal_and_symlinks() {
         // Symlink as an intermediate path component MUST fail closed.
         let via_mid_link = link_root.join("child");
         assert!(
-            validate_folder_target(&via_mid_link).is_err(),
+            validate_folder_target(&via_mid_link, &policy).is_err(),
             "intermediate symlink component in folder target must be refused"
         );
     }
 
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn target_validation_folder_refuses_dotfiles_home_system_sensitive_and_forbidden_roots() {
+    use super::target_validation::validate_folder_target_with_home;
+
+    let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!(
+        "hogman-hostd-sensitive-folder-{}-{nonce}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+
+    let fake_home = base.join("fake-home");
+    let home_hogman = fake_home.join(".hogman");
+    let home_ssh = fake_home.join(".ssh");
+    let home_media_photos = fake_home.join("Media").join("Photos");
+    let dot_secret = base.join(".secret");
+    let dot_secret_child = dot_secret.join("nested");
+    let hostd_state = base.join("hostd-state");
+    let hostd_keys = hostd_state.join("keys");
+    let hostd_acme = hostd_state.join("acme");
+    let hostd_logs = hostd_state.join("logs");
+    let hostd_shares_dir = hostd_state.join("shares");
+    let hostd_pid_dir = hostd_state.join("run");
+    let hostd_cert_dir = hostd_state.join("certs");
+    let hostd_acme_child = hostd_acme.join("inner");
+    let safe_share = base.join("public-share");
+
+    for dir in [
+        &fake_home,
+        &home_hogman,
+        &home_ssh,
+        &home_media_photos,
+        &dot_secret_child,
+        &hostd_keys,
+        &hostd_acme_child,
+        &hostd_logs,
+        &hostd_shares_dir,
+        &hostd_pid_dir,
+        &hostd_cert_dir,
+        &safe_share,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let mut cfg = base_test_config(&"aa".repeat(32));
+    cfg.authority_log_path = Some(hostd_logs.join("authority.log"));
+    cfg.host_secret_key_file = Some(hostd_keys.join("hostd.key"));
+    cfg.acme_storage_dir = Some(hostd_acme.clone());
+    cfg.shares_file = Some(hostd_shares_dir.join("shares.json"));
+    cfg.cert_status_file = Some(hostd_cert_dir.join("cert_status.json"));
+    cfg.pid_file = Some(hostd_pid_dir.join("hostd.pid"));
+
+    let policy = cfg.target_validation_policy(std::iter::empty());
+
+    // 1. Safe non-dot subdirectory under $HOME and under temp_dir MUST remain allowed.
+    assert!(
+        validate_folder_target_with_home(&home_media_photos, &policy, Some(&fake_home)).is_ok(),
+        "$HOME/Media/Photos must remain allowed"
+    );
+    assert!(
+        validate_folder_target_with_home(&safe_share, &policy, Some(&fake_home)).is_ok(),
+        "sibling non-sensitive temp directory must remain allowed"
+    );
+
+    // 2. Dot-prefixed components (~/.hogman, ~/.ssh, .secret, .secret/nested) MUST fail closed.
+    for dot_path in [&home_hogman, &home_ssh, &dot_secret, &dot_secret_child] {
+        assert!(
+            validate_folder_target_with_home(dot_path, &policy, Some(&fake_home)).is_err(),
+            "dot-prefixed path {} MUST be refused",
+            dot_path.display()
+        );
+    }
+
+    // 3. $HOME itself (both synthetic and real env $HOME) MUST fail closed.
+    assert!(
+        validate_folder_target_with_home(&fake_home, &policy, Some(&fake_home)).is_err(),
+        "synthetic $HOME itself MUST be refused"
+    );
+    if let Some(real_home) = std::env::var_os("HOME") {
+        let real_home_path = PathBuf::from(real_home);
+        if real_home_path.is_absolute() && real_home_path.is_dir() {
+            assert!(
+                validate_folder_target(&real_home_path, &policy).is_err(),
+                "real $HOME {} MUST be refused",
+                real_home_path.display()
+            );
+            assert!(
+                validate_folder_target(&real_home_path.join(".hogman"), &policy).is_err(),
+                "real ~/.hogman MUST be refused"
+            );
+        }
+    }
+
+    // 4. System sensitive directories MUST fail closed.
+    for sys_dir in [
+        "/etc",
+        "/private/etc",
+        "/etc/ssh",
+        "/root",
+        "/var/lib",
+        "/private/var/lib",
+        "/var/lib/hogman",
+        "/proc",
+        "/sys",
+        "/dev",
+    ] {
+        assert!(
+            validate_folder_target_with_home(
+                std::path::Path::new(sys_dir),
+                &policy,
+                Some(&fake_home)
+            )
+            .is_err(),
+            "system sensitive directory {sys_dir} MUST be refused"
+        );
+    }
+
+    // 5. Directories equal to, inside, or containing any HostdConfig state/key/ACME/config/PID dir MUST fail closed.
+    for forbidden_target in [
+        &hostd_state,       // ancestor containing keys/acme/logs/shares/pid/certs
+        &base,              // ancestor containing hostd_state
+        &hostd_keys,        // host_secret_key_file parent
+        &hostd_acme,        // acme_storage_dir itself
+        &hostd_acme_child,  // inside acme_storage_dir
+        &hostd_logs,        // authority_log_path parent
+        &hostd_shares_dir,  // shares_file parent
+        &hostd_cert_dir,    // cert_status_file parent
+        &hostd_pid_dir,     // pid_file parent
+    ] {
+        assert!(
+            validate_folder_target_with_home(forbidden_target, &policy, Some(&fake_home)).is_err(),
+            "hostd sensitive directory {} MUST be refused",
+            forbidden_target.display()
+        );
+    }
+
+    // 6. OS prefix symlink normalization (/tmp vs /private/tmp on macOS):
+    let tmp_alias_base = PathBuf::from(format!(
+        "/tmp/hogman-hostd-alias-{}-{nonce}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_alias_base);
+    let tmp_state = tmp_alias_base.join("state");
+    std::fs::create_dir_all(&tmp_state).unwrap();
+    if let Ok(canon_state) = std::fs::canonicalize(&tmp_state) {
+        let alias_policy = TargetValidationPolicy::default()
+            .with_forbidden_folder_roots([tmp_state.clone()]);
+        assert!(
+            validate_folder_target_with_home(&canon_state, &alias_policy, Some(&fake_home))
+                .is_err(),
+            "canonicalized {} must match /tmp forbidden root {}",
+            canon_state.display(),
+            tmp_state.display()
+        );
+        let reverse_policy = TargetValidationPolicy::default()
+            .with_forbidden_folder_roots([canon_state]);
+        assert!(
+            validate_folder_target_with_home(&tmp_state, &reverse_policy, Some(&fake_home))
+                .is_err(),
+            "/tmp root {} must match canonicalized forbidden root",
+            tmp_state.display()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp_alias_base);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -1044,8 +1214,9 @@ fn local_shares_file_and_pid_file_enforce_0600_o_nofollow_symlink_and_size_caps(
     );
     assert!(dup_file.to_share_configs("pens.example", &policy).is_err());
 
-    // 8. PID file write (0600), read, symlink rejection, and clean removal on Drop!
+    // 8. PID file write (0600), exclusive hostd.pid.lock flock, symlink rejection, and clean removal on Drop!
     let pid_path = dir.join("hostd.pid");
+    let pid_lock = pid_lock_path(&pid_path);
     {
         let guard = write_pid_file(&pid_path).unwrap();
         let pid_mode = std::fs::symlink_metadata(&pid_path)
@@ -1054,17 +1225,52 @@ fn local_shares_file_and_pid_file_enforce_0600_o_nofollow_symlink_and_size_caps(
             .mode()
             & 0o7777;
         assert_eq!(pid_mode, 0o600);
+        let lock_mode = std::fs::symlink_metadata(&pid_lock)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(lock_mode, 0o600);
         assert_eq!(read_pid_file(&pid_path).unwrap(), std::process::id());
         assert_eq!(guard.pid(), std::process::id());
+        assert_eq!(guard.lock_path(), pid_lock.as_path());
+
+        // Probing `<pid_path>.lock` on a fresh FD MUST report WouldBlock while guard is held.
+        let probe = std::fs::File::open(&pid_lock).unwrap();
+        assert!(
+            matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "PidFileGuard MUST hold an exclusive flock on hostd.pid.lock"
+        );
+        // Second concurrent write_pid_file against the same path MUST fail closed instead of blocking.
+        assert!(
+            write_pid_file(&pid_path).is_err(),
+            "second write_pid_file while lock is held MUST fail closed"
+        );
 
         let pid_link = dir.join("hostd-link.pid");
         std::os::unix::fs::symlink(&pid_path, &pid_link).unwrap();
         assert!(read_pid_file(&pid_link).is_err());
         assert!(write_pid_file(&pid_link).is_err());
+        assert!(
+            !pid_lock_path(&pid_link).exists(),
+            "failed write_pid_file on symlink must not leave stray lock file behind"
+        );
+
+        // Symlink at `<pid>.lock` MUST fail closed via O_NOFOLLOW!
+        let bad_lock_pid = dir.join("bad-lock.pid");
+        std::os::unix::fs::symlink(&pid_lock, pid_lock_path(&bad_lock_pid)).unwrap();
+        assert!(
+            write_pid_file(&bad_lock_pid).is_err(),
+            "symlinked hostd.pid.lock MUST fail closed"
+        );
     }
     assert!(
         !pid_path.exists(),
         "PidFileGuard drop must remove hostd.pid cleanly"
+    );
+    assert!(
+        !pid_lock.exists(),
+        "PidFileGuard drop must remove hostd.pid.lock cleanly"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

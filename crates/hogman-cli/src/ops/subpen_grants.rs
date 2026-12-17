@@ -393,7 +393,8 @@ pub async fn prepare_issue_grant_target(
 /// Accepts `<pen>` or `<pen>/<subpen>` via [`PenTarget`], resolves `server_query` (`<handle|machine|64-hex>`)
 /// strictly against Layer-0 active hosts, auto-loads verified `scope_salt` from `DirectorySnapshot`
 /// (allowing explicit `scope_salt_hex` override for `--offline`), and records a local-only `0600`
-/// [`AutoRenewGrantRecord`] unless `no_auto_renew == true` (`#4416`, `#4424`, `#4433`).
+/// [`AutoRenewGrantRecord`] ONLY when opt-in `auto_renew == true` (preserving exact `ttl_days`
+/// `1..=90` so renewals never widen short explicit grants; `#4416`, `#4424`, `#4433`, `B-M1`).
 #[allow(clippy::too_many_arguments)]
 pub async fn issue_cert_grant(
     store: &mut ClientStore,
@@ -402,7 +403,7 @@ pub async fn issue_cert_grant(
     server_query: &str,
     scope_salt_hex: Option<String>,
     ttl_days: u64,
-    no_auto_renew: bool,
+    auto_renew: bool,
     offline: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<IssueCertGrantOutcome> {
@@ -571,7 +572,7 @@ pub async fn issue_cert_grant(
         registry_synced = true;
     }
 
-    let auto_renew_enabled = !no_auto_renew;
+    let auto_renew_enabled = auto_renew;
     store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
         updated_rec.head_seq = state.head_seq();
         updated_rec.head_hash = state.head_hash();
@@ -589,6 +590,7 @@ pub async fn issue_cert_grant(
                 grant_id,
                 host_pubkey: host_pk,
                 scope: auto_renew_scope,
+                ttl_days,
                 last_renewed_at_unix: now_unix,
                 expires_at_unix,
             });

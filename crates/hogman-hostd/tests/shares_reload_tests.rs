@@ -19,8 +19,8 @@ use hogman_dag::{
 };
 use hogman_hostd::HostdServer;
 use hogman_hostd::config::{
-    HostdConfig, LocalShareSpec, LocalSharesFile, MAX_LOCAL_SHARES_FILE_BYTES, read_pid_file,
-    write_strict_owner_file,
+    HostdConfig, LocalShareSpec, LocalSharesFile, MAX_LOCAL_SHARES_FILE_BYTES, pid_lock_path,
+    read_pid_file, write_strict_owner_file,
 };
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::CaBundleConfig;
@@ -297,6 +297,7 @@ async fn hostd_missing_shares_file_starts_cleanly_writes_pid_file_and_cleans_up_
     let tmp = TempTestDir::new("missing-file");
     let shares_path = tmp.0.join("shares.json");
     let pid_path = tmp.0.join("hostd.pid");
+    let lock_path = pid_lock_path(&pid_path);
     assert!(!shares_path.exists());
 
     let (group_id, owner_sk, host_sk, state) = make_test_pen();
@@ -331,6 +332,17 @@ async fn hostd_missing_shares_file_starts_cleanly_writes_pid_file_and_cleans_up_
             .mode()
             & 0o7777;
         assert_eq!(mode, 0o600);
+        let lock_mode = fs::symlink_metadata(&lock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(lock_mode, 0o600);
+        let probe = fs::File::open(&lock_path).expect("open hostd.pid.lock");
+        assert!(
+            matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "live HostdServer MUST hold exclusive flock on hostd.pid.lock"
+        );
     }
 
     let cancel = CancellationToken::new();
@@ -347,12 +359,18 @@ async fn hostd_missing_shares_file_starts_cleanly_writes_pid_file_and_cleans_up_
         !pid_path.exists(),
         "hostd.pid must be removed cleanly on shutdown"
     );
+    assert!(
+        !lock_path.exists(),
+        "hostd.pid.lock must be removed cleanly on shutdown"
+    );
 }
 
 #[tokio::test]
 async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_on_invalid_edit() {
     let tmp = TempTestDir::new("direct-reload");
-    let shares_path = tmp.0.join("shares.json");
+    let state_dir = tmp.0.join("hostd-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let shares_path = state_dir.join("shares.json");
     let folder_dir = tmp.0.join("static-docs");
     fs::create_dir_all(&folder_dir).unwrap();
     fs::write(folder_dir.join("hello.txt"), b"folder-payload-v1").unwrap();
@@ -384,7 +402,7 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
         &host_sk,
         &state,
         Some(shares_path.clone()),
-        Some(tmp.0.join("custom.pid")),
+        Some(state_dir.join("custom.pid")),
     );
     let hostd = HostdServer::start(cfg, state, Arc::clone(&cert_resolver))
         .await
@@ -477,6 +495,15 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
             hostd.reload_shares().await.is_err(),
             "symlinked folder target must fail closed on reload"
         );
+
+        // 3g. Folder target overlapping hostd's own shares/PID state dir or dot-prefixed dir MUST fail closed!
+        let mut bad_state_share = LocalSharesFile::empty(Some("mypen".to_owned()));
+        bad_state_share.upsert_share(LocalShareSpec::folder("steal", &state_dir, false));
+        bad_state_share.save_to_file(&shares_path).unwrap();
+        assert!(
+            hostd.reload_shares().await.is_err(),
+            "folder share pointing at hostd state dir must fail closed on reload"
+        );
     }
 
     // Confirm ALL 4 previous valid shares are STILL alive and serving traffic!
@@ -562,6 +589,15 @@ async fn hostd_live_sighup_reloads_shares_from_pid_file_and_serves_new_share_liv
     let (st2_before, _) = send_https_get(&hostd, &ca, host_pk, fqdn2, "/").await;
     assert_eq!(st2_before, StatusCode::NOT_FOUND);
 
+    // Verify live HostdServer holds `<pid_path>.lock` before delivering SIGHUP.
+    let lock_path = pid_lock_path(&pid_path);
+    let probe = fs::File::open(&lock_path).expect("open live hostd.pid.lock");
+    assert!(
+        matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "live HostdServer must hold exclusive flock on hostd.pid.lock prior to SIGHUP"
+    );
+    drop(probe);
+
     // Write 2nd share into shares.json and deliver real SIGHUP to PID from hostd.pid.
     file.upsert_share(LocalShareSpec::web("two", format!("http://{up2_addr}")));
     file.save_to_file(&shares_path).unwrap();
@@ -605,6 +641,7 @@ async fn hostd_live_sighup_reloads_shares_from_pid_file_and_serves_new_share_liv
     cancel.cancel();
     run_task.await.unwrap().unwrap();
     assert!(!pid_path.exists());
+    assert!(!lock_path.exists());
     up1_cancel.cancel();
     up2_cancel.cancel();
 }

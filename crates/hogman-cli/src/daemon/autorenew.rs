@@ -3,12 +3,14 @@
 //!
 //! Guardrails enforced fail-closed on EVERY renewal:
 //! 1. Reads ONLY local `0600` `rec.auto_renew_grants` (NEVER populated from registry or Admin UI).
-//! 2. Renews ONLY when remaining lifetime is `<= 30 days`.
+//! 2. Renews ONLY when remaining lifetime is `<= max(ttl / 3, 1 hour)` (exact `30d` for a `90d`
+//!    grant; `2d 8h` for a `7d` grant — never immediately due on the first tick).
 //! 3. Syncs & re-verifies Layer-0 `AuthorityState` before signing (and re-checks under `store_lock`
 //!    per `C5`): pen active & not frozen/quarantined, `state.is_host_active`, grant still active
 //!    and unrevoked, exact scope & `dns_scope_commit` match, and signer still holds authority
 //!    (`pk_owner` for `RootPen`; `pk_owner` or active `SubPenAdmin` for exact `subpen_id`).
-//! 4. Issues an IDENTICAL narrow 90-day `IssueCertGrantOp` (never widens scope, never adds a host).
+//! 4. Issues an IDENTICAL narrow `IssueCertGrantOp` preserving the original `ttl_days` (`1..=90`)
+//!    (never widens scope, never adds a host, never widens a short TTL to 90 days).
 //! 5. Prunes revoked/demoted/unauthorized tracked grants instead of renewing.
 //! 6. Records every renewal in `rec.auto_renew_audit` and emits a structured `tracing::info!` line.
 
@@ -31,10 +33,10 @@ use crate::state::{
     LocalFileKeychain, PenClientRecord, PenLifecycleStatus,
 };
 
-/// Renew tracked grants when remaining lifetime is `<= 30 days`.
+/// Default renewal trigger window for a 90-day tracked grant (`<= 30 days`, i.e. `1/3` of TTL).
 pub const AUTO_RENEW_THRESHOLD_SECS: i64 = 30 * 86_400;
 
-/// Renewal TTL issued for every automatic `CertGrant` renewal (`90 days`).
+/// Default renewal TTL for automatic server `CertGrant`s (`90 days`).
 pub const AUTO_RENEW_TTL_DAYS: i64 = 90;
 
 /// Surface expiry warnings in Admin UI snapshots and `hogman doctor` when `<= 14 days` remain.
@@ -147,6 +149,7 @@ pub(super) struct PreparedRenewalOp {
     pub(super) host_pubkey: Ed25519PublicKey,
     pub(super) scope: AutoRenewScope,
     pub(super) scope_label: String,
+    pub(super) ttl_days: u64,
     pub(super) expires_at_unix: i64,
     pub(super) signer_sk: hogman_dag::Ed25519SecretKey,
     pub(super) registry_url: url::Url,
@@ -260,14 +263,17 @@ pub(super) fn evaluate_candidate_under_lock(
         }
     };
 
+    let ttl_days = cand.ttl_days.clamp(1, AUTO_RENEW_TTL_DAYS as u64);
+    let ttl_secs = (ttl_days as i64).saturating_mul(86_400);
+    let renew_window_secs = (ttl_secs / 3).max(3_600);
     let remaining = live_grant.expires_at_unix.saturating_sub(now_unix);
-    if remaining > AUTO_RENEW_THRESHOLD_SECS {
+    if remaining > renew_window_secs {
         return Ok(CandidateDecision::NotDue);
     }
 
     let new_grant_id = GrantId::generate()?;
     let new_expires_at = now_unix
-        .checked_add(AUTO_RENEW_TTL_DAYS.saturating_mul(86_400))
+        .checked_add(ttl_secs)
         .ok_or_else(|| anyhow::anyhow!("auto-renew expires_at_unix overflow"))?;
     let ns1_grant_sig = match &expected_scope {
         CertGrantScope::RootPen => sign_acme_root_grant(
@@ -322,6 +328,7 @@ pub(super) fn evaluate_candidate_under_lock(
         host_pubkey: cand.host_pubkey,
         scope: cand.scope.clone(),
         scope_label,
+        ttl_days,
         expires_at_unix: new_expires_at,
         signer_sk,
         registry_url: rec.registry_url.clone(),
@@ -375,6 +382,7 @@ pub(super) fn apply_committed_renewal_locally(
     let new_grant_id = decision.new_grant_id;
     let host_pubkey = decision.host_pubkey;
     let scope = decision.scope;
+    let ttl_days = decision.ttl_days;
     let expires_at_unix = decision.expires_at_unix;
     let audit_clone = audit_entry.clone();
     let state_head_seq = state.head_seq();
@@ -400,6 +408,7 @@ pub(super) fn apply_committed_renewal_locally(
                 grant_id: new_grant_id,
                 host_pubkey,
                 scope,
+                ttl_days,
                 last_renewed_at_unix: now_unix,
                 expires_at_unix,
             });

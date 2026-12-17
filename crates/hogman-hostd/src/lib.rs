@@ -30,7 +30,6 @@ pub mod sidecar;
 pub mod ssrf;
 
 use std::fmt;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -216,7 +215,8 @@ impl HostdServer {
 
         let target_policy = build_hostd_target_policy(&endpoint, &config);
         let effective_shares = config.resolve_effective_shares(&target_policy)?;
-        let prepared_http = http_proxy.prepare_shares_with_policy(&effective_shares)?;
+        let prepared_http =
+            http_proxy.prepare_shares_with_policy(&effective_shares, &target_policy)?;
         let prepared_game = game_host.prepare_shares_with_policy(&effective_shares)?;
         let _ = http_proxy.commit_prepared_shares(prepared_http);
         game_host.commit_prepared_shares(prepared_game);
@@ -321,7 +321,7 @@ impl HostdServer {
 
         let prepared = tokio::task::spawn_blocking(move || {
             let effective = config.resolve_effective_shares(&target_policy)?;
-            let prepared_http = http_proxy.prepare_shares_with_policy(&effective)?;
+            let prepared_http = http_proxy.prepare_shares_with_policy(&effective, &target_policy)?;
             let prepared_game = game_host.prepare_shares_with_policy(&effective)?;
             let share_configs: Vec<ShareConfig> = effective.into_iter().map(|(s, _)| s).collect();
             Ok::<_, HostdError>((share_configs, prepared_http, prepared_game))
@@ -707,9 +707,7 @@ fn build_hostd_target_policy(
     endpoint: &ManagedPenEndpoint,
     config: &HostdConfig,
 ) -> TargetValidationPolicy {
-    let mut addrs: Vec<SocketAddr> = endpoint.local_addr().direct_addrs;
-    addrs.extend(config.bind_addrs.iter().copied());
-    TargetValidationPolicy::with_self_listeners(std::iter::empty(), addrs)
+    config.target_validation_policy(endpoint.local_addr().direct_addrs)
 }
 
 #[cfg(unix)]

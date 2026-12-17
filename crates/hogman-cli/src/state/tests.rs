@@ -1866,6 +1866,7 @@ fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reje
                 grant_id: grant_b,
                 host_pubkey: host_b,
                 scope: AutoRenewScope::RootPen,
+                ttl_days: 90,
                 last_renewed_at_unix: 1_750_000_000,
                 expires_at_unix: 1_757_776_000,
             });
@@ -1952,6 +1953,17 @@ fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reje
     let final_rec = final_disk.get_pen(&gid).unwrap();
     assert_eq!(final_rec.host_shares_pins.get(&host_b), Some(&(1, 5)));
     assert_eq!(final_rec.local_host_shares_seq, 3);
+
+    // Verify AutoRenewGrantRecord deserializes legacy JSON without `ttl_days` using default 90.
+    let legacy_ar_json = serde_json::json!({
+        "grant_id": grant_b,
+        "host_pubkey": host_b,
+        "scope": { "kind": "root_pen" },
+        "last_renewed_at_unix": 1_750_000_000i64,
+        "expires_at_unix": 1_757_776_000i64,
+    });
+    let parsed_ar: AutoRenewGrantRecord = serde_json::from_value(legacy_ar_json).unwrap();
+    assert_eq!(parsed_ar.ttl_days, 90);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

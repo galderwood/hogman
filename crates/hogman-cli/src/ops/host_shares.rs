@@ -18,6 +18,7 @@ use hogman_dag::{
 use crate::registry_client::RegistryClient;
 use crate::state::{ClientStore, KeychainStore, PenClientRecord, canonical_share_scope_key};
 
+use super::cert_status::default_cert_status_path;
 use super::local_shares_io::{
     HostdSignalOutcome, load_local_shares_file_optional, save_local_shares_file,
     signal_hostd_sighup,
@@ -406,7 +407,25 @@ pub async fn publish_host_share(
         &rec.pen_slug,
     )?;
     let fqdn = label.to_fqdn(&rec.pen_apex)?;
-    let policy = TargetValidationPolicy::with_forbidden_self_ports(req.forbidden_self_ports);
+    let shares_path = req
+        .shares_file_override
+        .unwrap_or_else(|| default_shares_file_path(store.root_dir(), &rec.group_id));
+    let pid_path = req
+        .pid_file_override
+        .unwrap_or_else(|| default_hostd_pid_path(&shares_path));
+    let cert_status_path = default_cert_status_path(&shares_path);
+
+    let mut forbidden_folder_roots = vec![
+        store.root_dir().to_path_buf(),
+        store.root_dir().join("keys"),
+    ];
+    for file_path in [&shares_path, &cert_status_path, &pid_path] {
+        if let Some(parent) = file_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            forbidden_folder_roots.push(parent.to_path_buf());
+        }
+    }
+    let policy = TargetValidationPolicy::with_forbidden_self_ports(req.forbidden_self_ports)
+        .with_forbidden_folder_roots(forbidden_folder_roots);
 
     let (spec, share_kind, explicit_game_port) = match req.target {
         PublishShareTarget::Web {
@@ -452,7 +471,7 @@ pub async fn publish_host_share(
             root_dir,
             allow_directory_listing,
         } => {
-            let validated_dir = validate_folder_target(&root_dir)?;
+            let validated_dir = validate_folder_target(&root_dir, &policy)?;
             (
                 LocalShareSpec {
                     slug: req.slug.clone(),
@@ -516,13 +535,6 @@ pub async fn publish_host_share(
             )
         }
     };
-
-    let shares_path = req
-        .shares_file_override
-        .unwrap_or_else(|| default_shares_file_path(store.root_dir(), &rec.group_id));
-    let pid_path = req
-        .pid_file_override
-        .unwrap_or_else(|| default_hostd_pid_path(&shares_path));
 
     let mut local_file = load_local_shares_file_optional(&shares_path)?
         .unwrap_or_else(|| LocalSharesFile::empty(Some(rec.pen_slug.clone())));

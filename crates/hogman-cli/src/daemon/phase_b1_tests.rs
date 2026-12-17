@@ -469,6 +469,7 @@ async fn autorenew_renews_due_root_and_subpen_grants_and_refuses_revoked_or_unau
             grant_id: renewed_root_id,
             host_pubkey: host_pk,
             scope: AutoRenewScope::RootPen,
+            ttl_days: 90,
             last_renewed_at_unix: now_due,
             expires_at_unix: now_due + 100,
         });
@@ -523,6 +524,7 @@ async fn autorenew_renews_due_root_and_subpen_grants_and_refuses_revoked_or_unau
             grant_id: initial_root_grant_id,
             host_pubkey: host_pk,
             scope: AutoRenewScope::RootPen,
+            ttl_days: 90,
             last_renewed_at_unix: 1,
             expires_at_unix: initial_root_exp,
         });
@@ -677,7 +679,7 @@ async fn server_approve_prompt_warns_90d_wildcard_certs_and_admin_ui_never_sets_
     assert_eq!(expiring.len(), 1);
     assert_eq!(expiring[0].host_pubkey, srv_pk);
 
-    // Issue a fresh 90-day grant via CLI ops (with no_auto_renew=true) and verify at `now` it is NOT expiring.
+    // Issue a fresh 90-day grant via CLI ops (default auto_renew=false) and verify at `now` it is NOT expiring.
     let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
     let _ = issue_cert_grant(
         &mut store,
@@ -689,7 +691,7 @@ async fn server_approve_prompt_warns_90d_wildcard_certs_and_admin_ui_never_sets_
         &srv_pk.to_hex(),
         None,
         90,
-        true,
+        false,
         false,
         true,
     )
@@ -993,6 +995,158 @@ async fn autorenew_post_commit_handles_concurrent_sync_without_duplicate_grant()
         2,
         "only initial + single renewed grant should exist (zero duplicates)"
     );
+
+    fx.shutdown().await;
+}
+
+/// Regression test for B-M1:
+/// 1. Explicit `issue_cert_grant` with `ttl_days = 7` and `auto_renew = false` (default)
+///    records ZERO `auto_renew_grants` entry and `run_autorenew_pass_for_pen` NEVER renews
+///    or widens it to 90 days.
+/// 2. Explicit `issue_cert_grant` with `ttl_days = 7` and `auto_renew = true` (opt-in)
+///    records `ttl_days = 7`, does NOT renew on day 1 (`> 1/3` TTL remaining), and once
+///    `<= 1/3` TTL remains (~2 days left) renews ONLY for 7 days (never 90 days!).
+#[tokio::test]
+async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_widening_to_90d() {
+    let fx = DaemonFixture::setup().await;
+    let (_host_dir, host_sk, approve_host) = fx.enroll("host", "nas", "nas-1", true).await;
+    let host_pk = host_sk.public_key();
+    let initial_root_gid = approve_host.auto_cert_grant_id.unwrap();
+
+    // Clear the automatic 90d RootPen auto-renew so we test explicit `issue_cert_grant` in isolation.
+    {
+        let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+        let _ = create_subpen(&mut store, &kc, "myfarm", "short", None, false, true)
+            .await
+            .unwrap();
+        let _ = revoke_cert_grant(
+            &mut store,
+            &kc,
+            "myfarm",
+            &initial_root_gid.to_hex(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            store
+                .get_pen(&fx.group_id)
+                .unwrap()
+                .auto_renew_grants
+                .is_empty()
+        );
+    }
+
+    let lock = Mutex::new(());
+    let sp_target = PenTarget {
+        pen_slug: "myfarm".to_owned(),
+        subpen_slug: Some("short".to_owned()),
+    };
+
+    // 1. Default `issue_cert_grant` (`ttl_days = 7`, `auto_renew = false`):
+    //    records ZERO `auto_renew_grants` and NEVER gets renewed or widened to 90 days!
+    let g_default = {
+        let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+        let out = issue_cert_grant(
+            &mut store,
+            &kc,
+            &sp_target,
+            &host_pk.to_hex(),
+            None,
+            7,
+            false,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(!out.auto_renew_enabled);
+        assert!(
+            store
+                .get_pen(&fx.group_id)
+                .unwrap()
+                .auto_renew_grants
+                .is_empty(),
+            "B-M1: default issue-grant without --auto-renew MUST record zero auto_renew_grants"
+        );
+        out
+    };
+
+    // Even when < 1 day remains, auto-renew MUST NOT renew or widen the opt-out 7d grant!
+    let r_optout = run_autorenew_pass_for_pen(
+        &fx.owner_dir,
+        fx.group_id,
+        &lock,
+        true,
+        g_default.expires_at_unix - 12 * 3_600,
+    )
+    .await
+    .unwrap();
+    assert!(r_optout.renewed.is_empty());
+
+    // 2. Opt-in `issue_cert_grant` (`ttl_days = 7`, `auto_renew = true`):
+    //    records `ttl_days == 7`, skips day 1 (`> 1/3` TTL left), and renews ONLY for 7 days
+    //    once `<= 1/3` TTL remains (~2 days left)!
+    let g_optin = {
+        let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+        let out = issue_cert_grant(
+            &mut store,
+            &kc,
+            &sp_target,
+            &host_pk.to_hex(),
+            None,
+            7,
+            true,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(out.auto_renew_enabled);
+        let rec = store.get_pen(&fx.group_id).unwrap();
+        assert_eq!(rec.auto_renew_grants.len(), 1);
+        assert_eq!(rec.auto_renew_grants[0].grant_id, out.grant_id);
+        assert_eq!(rec.auto_renew_grants[0].ttl_days, 7);
+        out
+    };
+
+    // Day 1 (6 days remaining > 7d/3 = 2d 8h): MUST NOT renew on first tick!
+    let day1_now = g_optin.expires_at_unix - 6 * 86_400;
+    let r_day1 = run_autorenew_pass_for_pen(&fx.owner_dir, fx.group_id, &lock, true, day1_now)
+        .await
+        .unwrap();
+    assert!(
+        r_day1.renewed.is_empty(),
+        "7-day grant MUST NOT renew on day 1 (> 1/3 TTL remaining)"
+    );
+    assert_eq!(r_day1.skipped_not_due, 1);
+
+    // 2 days remaining (<= 7d/3 = 2d 8h): MUST renew for EXACTLY 7 days (NEVER 90 days)!
+    let due_now = g_optin.expires_at_unix - 2 * 86_400;
+    let r_due = run_autorenew_pass_for_pen(&fx.owner_dir, fx.group_id, &lock, true, due_now)
+        .await
+        .unwrap();
+    assert_eq!(r_due.renewed.len(), 1);
+    assert_eq!(r_due.renewed[0].old_grant_id, g_optin.grant_id);
+    assert_eq!(
+        r_due.renewed[0].expires_at_unix,
+        due_now + 7 * 86_400,
+        "B-M1: auto-renew MUST preserve exact 7-day TTL and NEVER widen to 90 days"
+    );
+
+    // Verify replacement local record ALSO retains `ttl_days == 7` and Layer-0 grant matches!
+    let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let rec = store.get_pen(&fx.group_id).unwrap();
+    assert_eq!(rec.auto_renew_grants.len(), 1);
+    assert_eq!(rec.auto_renew_grants[0].grant_id, r_due.renewed[0].new_grant_id);
+    assert_eq!(rec.auto_renew_grants[0].ttl_days, 7);
+    let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
+    let live_renewed = st.active_grants().get(&r_due.renewed[0].new_grant_id).unwrap();
+    assert_eq!(live_renewed.expires_at_unix, due_now + 7 * 86_400);
 
     fx.shutdown().await;
 }

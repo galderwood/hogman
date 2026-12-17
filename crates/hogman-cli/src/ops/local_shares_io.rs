@@ -261,9 +261,18 @@ pub struct HostdSignalOutcome {
     pub note: Option<String>,
 }
 
-/// Safely reads `<pid_path>` (`0600`/`0400`, `O_NOFOLLOW`, same UID, PID `> 1`), verifies the
-/// target process belongs to the current effective UID, and invokes `/bin/kill -HUP <pid>`
-/// (zero `unsafe`).
+/// Returns the sibling exclusive lock file path for a `hostd.pid` file (`<pid_path>.lock`).
+pub fn pid_lock_path(pid_path: &Path) -> PathBuf {
+    let mut os = pid_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Safely reads `<pid_path>` (`0600`/`0400`, `O_NOFOLLOW`, same UID, PID `> 1`), probes the
+/// validated sibling `<pid_path>.lock` (`0600`, `O_NOFOLLOW`, regular file, same UID) with
+/// `File::try_lock()` to prove `hogman-hostd` is actively holding the lock (preventing stale
+/// recycled-PID `SIGHUP`), verifies the target process belongs to the current effective UID,
+/// and invokes `/bin/kill -HUP <pid>` (zero `unsafe`).
 pub fn signal_hostd_sighup(pid_path: &Path) -> anyhow::Result<HostdSignalOutcome> {
     let Some(raw) = read_strict_owner_file_optional(pid_path, MAX_HOSTD_PID_FILE_BYTES)? else {
         return Ok(HostdSignalOutcome {
@@ -289,7 +298,93 @@ pub fn signal_hostd_sighup(pid_path: &Path) -> anyhow::Result<HostdSignalOutcome
 
     #[cfg(unix)]
     {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
         let my_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let lock_path = pid_lock_path(pid_path);
+        if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty())
+            && !verify_ancestors_no_symlinks(parent)?
+        {
+            return Ok(HostdSignalOutcome {
+                signaled: false,
+                pid: Some(pid),
+                note: Some(format!(
+                    "hogman-hostd PID {pid} is not running (missing PID lock file {})",
+                    lock_path.display()
+                )),
+            });
+        }
+
+        let mut lock_opts = std::fs::OpenOptions::new();
+        lock_opts.read(true).custom_flags(
+            crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock(),
+        );
+        let lock_file = match lock_opts.open(&lock_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(HostdSignalOutcome {
+                    signaled: false,
+                    pid: Some(pid),
+                    note: Some(format!(
+                        "hogman-hostd PID {pid} is not running (missing PID lock file {}; refusing to signal stale PID)",
+                        lock_path.display()
+                    )),
+                });
+            }
+            Err(err) => {
+                bail!(
+                    "failed opening PID lock file {} with O_NOFOLLOW: {err}",
+                    lock_path.display()
+                );
+            }
+        };
+        let lock_meta = lock_file.metadata()?;
+        if !lock_meta.file_type().is_file() {
+            bail!(
+                "PID lock path {} must be a regular file",
+                lock_path.display()
+            );
+        }
+        let lock_mode = lock_meta.permissions().mode() & 0o7777;
+        if (lock_mode & 0o7177) != 0 {
+            bail!(
+                "PID lock file {} has unsafe permissions {:04o}; require 0600 or 0400",
+                lock_path.display(),
+                lock_mode
+            );
+        }
+        if lock_meta.uid() != my_uid {
+            bail!(
+                "PID lock file {} is owned by UID {}, expected current UID {my_uid}",
+                lock_path.display(),
+                lock_meta.uid()
+            );
+        }
+        match lock_file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => {
+                // Live hogman-hostd holds the exclusive flock on `<pid_path>.lock`.
+            }
+            Ok(()) => {
+                let _ = lock_file.unlock();
+                drop(lock_file);
+                return Ok(HostdSignalOutcome {
+                    signaled: false,
+                    pid: Some(pid),
+                    note: Some(format!(
+                        "hogman-hostd PID {pid} is not running (PID lock {} is not held; refusing to signal stale PID)",
+                        lock_path.display()
+                    )),
+                });
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                bail!(
+                    "failed probing PID lock file {}: {err}",
+                    lock_path.display()
+                );
+            }
+        }
+        drop(lock_file);
+
         let Some(proc_uid) = lookup_process_uid(pid)? else {
             return Ok(HostdSignalOutcome {
                 signaled: false,

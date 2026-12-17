@@ -299,6 +299,7 @@ pub async fn subpen_add_handle(
                         subpen_slug: subpen_slug.to_owned(),
                         scope_salt,
                     },
+                    ttl_days: AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
                     last_renewed_at_unix: now_unix,
                     expires_at_unix,
                 });
@@ -400,7 +401,8 @@ pub async fn subpen_remove_handle(
         target_devices.push(cand.device_pubkey);
 
         // If this is a host (or holds any active Sub-Pen CertGrants for this Sub-Pen), revoke ALL
-        // active grants in this Sub-Pen first.
+        // active grants in this Sub-Pen first. If 0 active grants remain (e.g. re-running after
+        // a prior partial failure or manual revocation), proceed idempotently to member removal.
         let mut grants_to_revoke: Vec<GrantId> = state
             .active_grants()
             .values()
@@ -430,15 +432,58 @@ pub async fn subpen_remove_handle(
                 op: LogOp::RevokeGrant(RevokeGrantOp { grant_id }),
             }
             .sign(&signer_sk)?;
-            state.apply_entry(revoke_entry.clone(), None)?;
+
+            let mut next_state = state.clone();
+            if let Err(err) = next_state.apply_entry(revoke_entry.clone(), None) {
+                if !revoked_grants.is_empty() || !removed_devices.is_empty() {
+                    let _ = persist_subpen_remove_state(
+                        store,
+                        &rec.group_id,
+                        &subpen_id,
+                        &state,
+                        &removed_devices,
+                        &revoked_grants,
+                    );
+                }
+                if !revoked_grants.is_empty() {
+                    bail!(
+                        "revoked {} Sub-Pen grant(s), but failed to revoke grant {} ({err}); re-run command to complete removal",
+                        revoked_grants.len(),
+                        grant_id.to_hex(),
+                    );
+                }
+                return Err(err.into());
+            }
             store.persist_pending_op(&revoke_entry)?;
             if let Some(ref client) = client_opt {
-                client
+                if let Err(err) = client
                     .append_entry(&signer_sk, &rec.group_id, &revoke_entry, None, &[])
-                    .await?;
+                    .await
+                {
+                    let _ = store.clear_pending_op(&rec.group_id, revoke_entry.body.seq);
+                    if !revoked_grants.is_empty() || !removed_devices.is_empty() {
+                        let _ = persist_subpen_remove_state(
+                            store,
+                            &rec.group_id,
+                            &subpen_id,
+                            &state,
+                            &removed_devices,
+                            &revoked_grants,
+                        );
+                    }
+                    if !revoked_grants.is_empty() {
+                        bail!(
+                            "revoked {} Sub-Pen grant(s), but failed to revoke grant {} ({err}); re-run command to complete removal",
+                            revoked_grants.len(),
+                            grant_id.to_hex(),
+                        );
+                    }
+                    return Err(err.into());
+                }
                 store.clear_pending_op(&rec.group_id, revoke_entry.body.seq)?;
                 registry_synced = true;
             }
+            state = next_state;
             revoked_grants.push(grant_id);
         }
 
@@ -464,15 +509,58 @@ pub async fn subpen_remove_handle(
                 }),
             }
             .sign(&signer_sk)?;
-            state.apply_entry(remove_entry.clone(), None)?;
+
+            let mut next_state = state.clone();
+            if let Err(err) = next_state.apply_entry(remove_entry.clone(), None) {
+                if !revoked_grants.is_empty() || !removed_devices.is_empty() {
+                    let _ = persist_subpen_remove_state(
+                        store,
+                        &rec.group_id,
+                        &subpen_id,
+                        &state,
+                        &removed_devices,
+                        &revoked_grants,
+                    );
+                }
+                if !revoked_grants.is_empty() {
+                    bail!(
+                        "revoked {} Sub-Pen grant(s), but failed to remove member ({}: {err}); re-run command to complete removal",
+                        revoked_grants.len(),
+                        cand.device_pubkey.to_hex(),
+                    );
+                }
+                return Err(err.into());
+            }
             store.persist_pending_op(&remove_entry)?;
             if let Some(ref client) = client_opt {
-                client
+                if let Err(err) = client
                     .append_entry(&signer_sk, &rec.group_id, &remove_entry, None, &[])
-                    .await?;
+                    .await
+                {
+                    let _ = store.clear_pending_op(&rec.group_id, remove_entry.body.seq);
+                    if !revoked_grants.is_empty() || !removed_devices.is_empty() {
+                        let _ = persist_subpen_remove_state(
+                            store,
+                            &rec.group_id,
+                            &subpen_id,
+                            &state,
+                            &removed_devices,
+                            &revoked_grants,
+                        );
+                    }
+                    if !revoked_grants.is_empty() {
+                        bail!(
+                            "revoked {} Sub-Pen grant(s), but failed to remove member ({}: {err}); re-run command to complete removal",
+                            revoked_grants.len(),
+                            cand.device_pubkey.to_hex(),
+                        );
+                    }
+                    return Err(err.into());
+                }
                 store.clear_pending_op(&rec.group_id, remove_entry.body.seq)?;
                 registry_synced = true;
             }
+            state = next_state;
             removed_devices.push(cand.device_pubkey);
         }
     }
@@ -483,19 +571,14 @@ pub async fn subpen_remove_handle(
         );
     }
 
-    store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.head_seq = state.head_seq();
-        updated_rec.head_hash = state.head_hash();
-        updated_rec.owner_epoch = state.owner_epoch();
-        for dev_pk in &target_devices {
-            updated_rec.remove_auto_renew_for_host_subpen(dev_pk, &subpen_id);
-        }
-        for gid in &revoked_grants {
-            updated_rec.remove_auto_renew_for_grant(gid);
-        }
-        Ok(())
-    })?;
-    store.save_pen_authority_log(&state)?;
+    persist_subpen_remove_state(
+        store,
+        &rec.group_id,
+        &subpen_id,
+        &state,
+        &target_devices,
+        &revoked_grants,
+    )?;
 
     Ok(SubpenRemoveOutcome {
         group_id: rec.group_id,
@@ -508,4 +591,28 @@ pub async fn subpen_remove_handle(
         head_seq: state.head_seq(),
         registry_synced,
     })
+}
+
+fn persist_subpen_remove_state(
+    store: &mut ClientStore,
+    group_id: &GroupId,
+    subpen_id: &SubPenId,
+    state: &AuthorityState,
+    devices_to_clear: &[Ed25519PublicKey],
+    revoked_grants: &[GrantId],
+) -> anyhow::Result<()> {
+    store.mutate_pen_atomic(group_id, |updated_rec| {
+        updated_rec.head_seq = state.head_seq();
+        updated_rec.head_hash = state.head_hash();
+        updated_rec.owner_epoch = state.owner_epoch();
+        for dev_pk in devices_to_clear {
+            updated_rec.remove_auto_renew_for_host_subpen(dev_pk, subpen_id);
+        }
+        for gid in revoked_grants {
+            updated_rec.remove_auto_renew_for_grant(gid);
+        }
+        Ok(())
+    })?;
+    store.save_pen_authority_log(state)?;
+    Ok(())
 }

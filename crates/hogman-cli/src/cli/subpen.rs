@@ -27,7 +27,7 @@ pub(super) async fn run_issue_grant(
     server: String,
     scope_salt: Option<String>,
     ttl_days: u64,
-    no_auto_renew: bool,
+    auto_renew: bool,
     offline: bool,
 ) -> anyhow::Result<()> {
     let pen_target = parse_pen_target(&pen)?;
@@ -63,7 +63,7 @@ pub(super) async fn run_issue_grant(
         &server,
         scope_salt,
         ttl_days,
-        no_auto_renew,
+        auto_renew,
         offline,
         ctx.allow_insecure_http,
     )

@@ -229,9 +229,9 @@ pub enum Commands {
         #[arg(long, default_value_t = 90)]
         ttl_days: u64,
 
-        /// Do not record local `0600` automatic `CertGrant` renewal for this grant.
+        /// Opt in to local `0600` automatic `CertGrant` renewal for this grant (preserving `--ttl-days`).
         #[arg(long)]
-        no_auto_renew: bool,
+        auto_renew: bool,
 
         /// Append grant locally without POSTing to `hogman-registry`.
         #[arg(long)]

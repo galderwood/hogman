@@ -20,7 +20,10 @@ use super::secret_io::{
 };
 use super::share::{ShareConfig, UpstreamTarget};
 use super::shares_file::LocalSharesFile;
-use super::target_validation::{TargetValidationPolicy, check_forbidden_self_target};
+use super::target_validation::{
+    TargetValidationPolicy, check_forbidden_self_target, validate_folder_path_policy,
+    validate_folder_target,
+};
 use crate::sidecar::CaBundleConfig;
 use crate::ssrf::{UpstreamPolicy, unmap_ip};
 use crate::{HostdError, Result};
@@ -499,6 +502,53 @@ impl HostdConfig {
             .map(|dir| dir.join("cert_status.json"))
     }
 
+    /// Collects sensitive daemon/state directories from this `HostdConfig` that MUST NEVER
+    /// be exposed as a folder share root (nor contained inside one):
+    /// `authority_log_path` parent, `host_secret_key_file` parent, `acme_storage_dir`,
+    /// `shares_file` parent, `cert_status_file` (and effective) parent, and `pid_file`
+    /// (and effective) parent.
+    pub fn forbidden_folder_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        let push_dir = |roots: &mut Vec<PathBuf>, p: PathBuf| {
+            if !p.as_os_str().is_empty() && !roots.contains(&p) {
+                roots.push(p);
+            }
+        };
+        let push_parent = |roots: &mut Vec<PathBuf>, opt: Option<&PathBuf>| {
+            if let Some(p) = opt
+                && let Some(parent) = p.parent().filter(|par| !par.as_os_str().is_empty())
+            {
+                push_dir(roots, parent.to_path_buf());
+            }
+        };
+        push_parent(&mut roots, self.authority_log_path.as_ref());
+        push_parent(&mut roots, self.host_secret_key_file.as_ref());
+        if let Some(ref acme_dir) = self.acme_storage_dir {
+            push_dir(&mut roots, acme_dir.clone());
+        }
+        push_parent(&mut roots, self.shares_file.as_ref());
+        let eff_cert_status = self.effective_cert_status_file();
+        push_parent(&mut roots, self.cert_status_file.as_ref());
+        push_parent(&mut roots, eff_cert_status.as_ref());
+        let eff_pid = self.effective_pid_file();
+        push_parent(&mut roots, self.pid_file.as_ref());
+        push_parent(&mut roots, eff_pid.as_ref());
+        roots
+    }
+
+    /// Builds a [`TargetValidationPolicy`] combining `bind_addrs` + `extra_addrs` and all
+    /// sensitive [`Self::forbidden_folder_roots`].
+    pub fn target_validation_policy(
+        &self,
+        extra_addrs: impl IntoIterator<Item = SocketAddr>,
+    ) -> TargetValidationPolicy {
+        TargetValidationPolicy::with_self_listeners(
+            std::iter::empty(),
+            self.bind_addrs.iter().copied().chain(extra_addrs),
+        )
+        .with_forbidden_folder_roots(self.forbidden_folder_roots())
+    }
+
     /// Loads and strictly validates all active shares (inline `self.shares` merged with
     /// optional `self.shares_file`) against `target_policy` (including forbidden `hostd`
     /// self-ports/addresses, `0600`/`0400` `O_NOFOLLOW` file security, SSRF allowlist,
@@ -520,7 +570,7 @@ impl HostdConfig {
                 )));
             }
             let parsed = share.validate(&self.pen_apex, &self.upstream_policy)?;
-            enforce_inline_share_self_ports(share, target_policy)?;
+            enforce_inline_share_policy(share, target_policy, true)?;
             if !seen_fqdns.insert(parsed.as_str().to_owned()) {
                 return Err(HostdError::Config(format!(
                     "duplicate share FQDN {:?} in local hostd config",
@@ -628,8 +678,7 @@ impl HostdConfig {
             ));
         }
 
-        let self_policy =
-            TargetValidationPolicy::with_self_listeners(std::iter::empty(), self.bind_addrs.iter().copied());
+        let self_policy = self.target_validation_policy(std::iter::empty());
         let mut seen_fqdns = HashSet::new();
         for share in &self.shares {
             if self.sealed_sidecar && !matches!(share.target, UpstreamTarget::UnixSocket { .. }) {
@@ -639,7 +688,7 @@ impl HostdConfig {
                 )));
             }
             let parsed = share.validate(&self.pen_apex, &self.upstream_policy)?;
-            enforce_inline_share_self_ports(share, &self_policy)?;
+            enforce_inline_share_policy(share, &self_policy, false)?;
             if !seen_fqdns.insert(parsed.as_str().to_owned()) {
                 return Err(HostdError::Config(format!(
                     "duplicate share FQDN {:?} in local hostd config",
@@ -651,9 +700,10 @@ impl HostdConfig {
     }
 }
 
-fn enforce_inline_share_self_ports(
+fn enforce_inline_share_policy(
     share: &ShareConfig,
     policy: &TargetValidationPolicy,
+    require_folder_on_disk: bool,
 ) -> Result<()> {
     match &share.target {
         UpstreamTarget::Http { url, .. } | UpstreamTarget::Https { url, .. } => {
@@ -678,7 +728,14 @@ fn enforce_inline_share_self_ports(
             let ip = unmap_ip(target.ip());
             check_forbidden_self_target(Some(ip), ip.is_loopback(), target.port(), policy)?;
         }
-        UpstreamTarget::UnixSocket { .. } | UpstreamTarget::StaticFolder { .. } => {}
+        UpstreamTarget::StaticFolder { root_dir, .. } => {
+            if require_folder_on_disk {
+                let _ = validate_folder_target(root_dir, policy)?;
+            } else {
+                validate_folder_path_policy(root_dir, policy)?;
+            }
+        }
+        UpstreamTarget::UnixSocket { .. } => {}
     }
     Ok(())
 }

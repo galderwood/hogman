@@ -153,6 +153,7 @@ pub struct TargetValidationPolicy {
     pub allow_lan: bool,
     pub forbidden_self_ports: Vec<u16>,
     pub forbidden_self_addrs: Vec<SocketAddr>,
+    pub forbidden_folder_roots: Vec<PathBuf>,
 }
 
 impl Default for TargetValidationPolicy {
@@ -161,6 +162,7 @@ impl Default for TargetValidationPolicy {
             allow_lan: true,
             forbidden_self_ports: Vec::new(),
             forbidden_self_addrs: Vec::new(),
+            forbidden_folder_roots: Vec::new(),
         }
     }
 }
@@ -174,6 +176,7 @@ impl TargetValidationPolicy {
             allow_lan: true,
             forbidden_self_ports,
             forbidden_self_addrs: Vec::new(),
+            forbidden_folder_roots: Vec::new(),
         }
     }
 
@@ -194,7 +197,20 @@ impl TargetValidationPolicy {
             allow_lan: true,
             forbidden_self_ports,
             forbidden_self_addrs,
+            forbidden_folder_roots: Vec::new(),
         }
+    }
+
+    pub fn with_forbidden_folder_roots(
+        mut self,
+        roots: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        for root in roots {
+            if !root.as_os_str().is_empty() && !self.forbidden_folder_roots.contains(&root) {
+                self.forbidden_folder_roots.push(root);
+            }
+        }
+        self
     }
 }
 
@@ -439,10 +455,84 @@ pub(super) fn is_allowed_os_compat_symlink(cur: &Path, parent_dir: &Path, lmeta:
     Ok(lmeta.uid() == 0 && pmeta.uid() == 0 && (pmode & 0o022) == 0)
 }
 
-/// Strictly validates a static folder share target path (absolute, no `.`/`..`/NUL, zero
-/// symlinks along path or root dir except trusted root-owned OS compat prefixes for ancestors,
-/// and `O_NOFOLLOW | O_NONBLOCK` `fstat` directory check on Unix).
-pub fn validate_folder_target(path: &Path) -> anyhow::Result<PathBuf> {
+#[cfg(unix)]
+const SENSITIVE_SYSTEM_DIRS: &[&str] = &[
+    "/etc",
+    "/private/etc",
+    "/root",
+    "/var/lib",
+    "/private/var/lib",
+    "/proc",
+    "/sys",
+    "/dev",
+];
+
+#[cfg(unix)]
+fn normalize_path_for_policy(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => clean.push(p.as_os_str()),
+            Component::RootDir => clean.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            Component::Normal(seg) => clean.push(seg),
+        }
+    }
+
+    let mut tail = Vec::new();
+    let mut probe = clean.as_path();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(probe) {
+            let mut out = canon;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        match (probe.file_name(), probe.parent()) {
+            (Some(name), Some(parent)) if parent != probe => {
+                tail.push(name.to_os_string());
+                probe = parent;
+            }
+            _ => break,
+        }
+    }
+    clean
+}
+
+#[cfg(unix)]
+fn check_no_dot_components(path: &Path, display_target: &Path) -> anyhow::Result<()> {
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp
+            && seg.as_encoded_bytes().starts_with(b".")
+        {
+            bail!(
+                "folder target {} contains forbidden dot-prefixed path component {:?}",
+                display_target.display(),
+                seg.to_string_lossy()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_folder_path_policy(
+    path: &Path,
+    policy: &TargetValidationPolicy,
+    home_dir: Option<&Path>,
+) -> anyhow::Result<()> {
     if path.as_os_str().is_empty() {
         bail!("folder target path must not be empty");
     }
@@ -462,99 +552,154 @@ pub fn validate_folder_target(path: &Path) -> anyhow::Result<PathBuf> {
         }
     }
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut normal_segments = Vec::new();
-        for comp in path.components() {
-            match comp {
-                Component::RootDir => {}
-                Component::Normal(seg) => normal_segments.push(seg),
-                _ => bail!("folder target {} contains forbidden path component", path.display()),
-            }
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(_) => has_normal = true,
+            _ => bail!("folder target {} contains forbidden path component", path.display()),
         }
-        if normal_segments.is_empty() {
-            bail!("folder target must not be the filesystem root '/'");
+    }
+    if !has_normal {
+        bail!("folder target must not be the filesystem root '/'");
+    }
+
+    check_no_dot_components(path, path)?;
+    let norm_root = normalize_path_for_policy(path);
+    if norm_root == Path::new("/") {
+        bail!("folder target must not be the filesystem root '/'");
+    }
+    check_no_dot_components(&norm_root, path)?;
+
+    if let Some(home) = home_dir.filter(|h| !h.as_os_str().is_empty()) {
+        let norm_home = normalize_path_for_policy(home);
+        if norm_home != Path::new("/")
+            && (norm_root == norm_home || norm_home.starts_with(&norm_root))
+        {
+            bail!(
+                "folder target {} must not be or contain $HOME ({})",
+                path.display(),
+                home.display()
+            );
         }
-        let mut cur = PathBuf::from("/");
-        for (idx, seg) in normal_segments.iter().enumerate() {
-            let parent_dir = cur.clone();
-            cur.push(seg);
-            let is_final = idx + 1 == normal_segments.len();
-            let lmeta = std::fs::symlink_metadata(&cur)?;
-            if lmeta.file_type().is_symlink() {
-                if !is_final && is_allowed_os_compat_symlink(&cur, &parent_dir, &lmeta)? {
-                    if !std::fs::metadata(&cur)?.is_dir() {
-                        bail!("folder target ancestor {} is not a directory", cur.display());
-                    }
-                    continue;
-                }
+    }
+
+    for &raw_sens in SENSITIVE_SYSTEM_DIRS {
+        let sens = Path::new(raw_sens);
+        let norm_sens = normalize_path_for_policy(sens);
+        for candidate in [sens, norm_sens.as_path()] {
+            if norm_root == candidate
+                || norm_root.starts_with(candidate)
+                || candidate.starts_with(&norm_root)
+            {
                 bail!(
-                    "folder target {} traverses forbidden symlink component {}",
-                    path.display(),
-                    cur.display()
+                    "folder target {} overlaps forbidden system sensitive directory {raw_sens}",
+                    path.display()
                 );
             }
-            if !lmeta.is_dir() {
-                bail!("folder target component {} is not a real directory", cur.display());
-            }
         }
-        let dir_file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock())
-            .open(path)?;
-        if !dir_file.metadata()?.is_dir() {
-            bail!("folder target {} is not a directory", path.display());
+    }
+
+    for forb in &policy.forbidden_folder_roots {
+        if forb.as_os_str().is_empty() {
+            continue;
         }
+        let norm_forb = normalize_path_for_policy(forb);
+        if norm_root == norm_forb
+            || norm_root.starts_with(&norm_forb)
+            || norm_forb.starts_with(&norm_root)
+        {
+            bail!(
+                "folder target {} overlaps forbidden host/state directory {}",
+                path.display(),
+                forb.display()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Strictly validates a static folder share target path (absolute, no `.`/`..`/NUL or
+/// dot-prefixed components, not `$HOME`/ancestor, not overlapping system sensitive directories
+/// or `policy.forbidden_folder_roots`, zero symlinks along path or root dir except trusted
+/// root-owned OS compat prefixes for ancestors, and `O_NOFOLLOW | O_NONBLOCK` `fstat`
+/// directory check on Unix). Fails closed on non-Unix platforms.
+pub fn validate_folder_target(
+    path: &Path,
+    policy: &TargetValidationPolicy,
+) -> anyhow::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        validate_folder_target_with_home(path, policy, home.as_deref())
     }
     #[cfg(not(unix))]
     {
-        let mut cur = PathBuf::new();
-        let mut normal_count = 0usize;
-        for comp in path.components() {
-            match comp {
-                Component::Prefix(p) => cur.push(p.as_os_str()),
-                Component::RootDir => cur.push(Component::RootDir.as_os_str()),
-                Component::Normal(seg) => {
-                    normal_count += 1;
-                    cur.push(seg);
-                    let lmeta = std::fs::symlink_metadata(&cur).map_err(|err| {
-                        anyhow::anyhow!(
-                            "folder target component {} cannot be accessed: {err}",
-                            cur.display()
-                        )
-                    })?;
-                    if lmeta.file_type().is_symlink() {
-                        bail!(
-                            "folder target {} traverses forbidden symlink component {}",
-                            path.display(),
-                            cur.display()
-                        );
-                    }
-                    if !lmeta.is_dir() {
-                        bail!(
-                            "folder target component {} is not a real directory",
-                            cur.display()
-                        );
-                    }
-                }
-                Component::ParentDir | Component::CurDir => {
-                    bail!(
-                        "folder target {} contains forbidden path component",
-                        path.display()
-                    );
-                }
-            }
-        }
-        if normal_count == 0 {
-            bail!("folder target must not be the filesystem root");
-        }
-        let meta = std::fs::metadata(path).map_err(|err| {
-            anyhow::anyhow!("failed to stat folder target {}: {err}", path.display())
-        })?;
-        if !meta.is_dir() {
-            bail!("folder target {} is not a directory", path.display());
+        let _ = (path, policy);
+        bail!(
+            "folder shares are not yet supported on non-Unix platforms (pending native reparse-point confinement)"
+        );
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn validate_folder_target_with_home(
+    path: &Path,
+    policy: &TargetValidationPolicy,
+    home_dir: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    check_folder_path_policy(path, policy, home_dir)?;
+
+    let mut normal_segments = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(seg) => normal_segments.push(seg),
+            _ => bail!("folder target {} contains forbidden path component", path.display()),
         }
     }
+    if normal_segments.is_empty() {
+        bail!("folder target must not be the filesystem root '/'");
+    }
+
+    let mut cur = PathBuf::from("/");
+    for (idx, seg) in normal_segments.iter().enumerate() {
+        let parent_dir = cur.clone();
+        cur.push(seg);
+        let is_final = idx + 1 == normal_segments.len();
+        let lmeta = std::fs::symlink_metadata(&cur)?;
+        if lmeta.file_type().is_symlink() {
+            if !is_final && is_allowed_os_compat_symlink(&cur, &parent_dir, &lmeta)? {
+                if !std::fs::metadata(&cur)?.is_dir() {
+                    bail!("folder target ancestor {} is not a directory", cur.display());
+                }
+                continue;
+            }
+            bail!(
+                "folder target {} traverses forbidden symlink component {}",
+                path.display(),
+                cur.display()
+            );
+        }
+        if !lmeta.is_dir() {
+            bail!("folder target component {} is not a real directory", cur.display());
+        }
+    }
+
+    let dir_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock())
+        .open(path)?;
+    if !dir_file.metadata()?.is_dir() {
+        bail!("folder target {} is not a directory", path.display());
+    }
+
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        check_folder_path_policy(&canon, policy, home_dir)?;
+    }
+
     Ok(path.to_path_buf())
 }

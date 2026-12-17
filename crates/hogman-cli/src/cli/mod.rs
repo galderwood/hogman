@@ -219,7 +219,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             server,
             scope_salt,
             ttl_days,
-            no_auto_renew,
+            auto_renew,
             offline,
         } => {
             subpen::run_issue_grant(
@@ -228,7 +228,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 server,
                 scope_salt,
                 ttl_days,
-                no_auto_renew,
+                auto_renew,
                 offline,
             )
             .await

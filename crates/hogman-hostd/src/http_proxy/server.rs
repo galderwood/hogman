@@ -178,6 +178,7 @@ impl HttpProxyServer {
         &self,
         share: &ShareConfig,
         upstream_policy: UpstreamPolicy,
+        folder_policy: &crate::config::TargetValidationPolicy,
     ) -> Result<Option<(String, Arc<ShareRoute>)>> {
         let fqdn = share.fqdn.trim().to_ascii_lowercase();
         let scope = AclScope::from(&share.scope);
@@ -236,7 +237,11 @@ impl HttpProxyServer {
                 root_dir,
                 allow_directory_listing,
             } => {
-                let folder = ConfinedFolderServer::open(root_dir, *allow_directory_listing)?;
+                let folder = ConfinedFolderServer::open_with_policy(
+                    root_dir,
+                    *allow_directory_listing,
+                    folder_policy,
+                )?;
                 PreparedBackend::StaticFolder(Arc::new(folder))
             }
             UpstreamTarget::Game { .. } => {
@@ -263,10 +268,11 @@ impl HttpProxyServer {
     pub fn prepare_shares_with_policy(
         &self,
         shares: &[(ShareConfig, UpstreamPolicy)],
+        folder_policy: &crate::config::TargetValidationPolicy,
     ) -> Result<PreparedHttpShareTable> {
         let mut routes = HashMap::new();
         for (share, policy) in shares {
-            if let Some((fqdn, route)) = self.build_route(share, *policy)? {
+            if let Some((fqdn, route)) = self.build_route(share, *policy, folder_policy)? {
                 routes.insert(fqdn, route);
             }
         }
@@ -298,7 +304,8 @@ impl HttpProxyServer {
             .cloned()
             .map(|s| (s, self.config.upstream_policy))
             .collect();
-        let prepared = self.prepare_shares_with_policy(&paired)?;
+        let default_folder_policy = crate::config::TargetValidationPolicy::default();
+        let prepared = self.prepare_shares_with_policy(&paired, &default_folder_policy)?;
         Ok(self.commit_prepared_shares(prepared))
     }
 
@@ -306,7 +313,10 @@ impl HttpProxyServer {
     ///
     /// Game shares are ignored here (handled by `game_host.rs`).
     pub fn register_share(&self, share: &ShareConfig) -> Result<()> {
-        let Some((fqdn, route)) = self.build_route(share, self.config.upstream_policy)? else {
+        let default_folder_policy = crate::config::TargetValidationPolicy::default();
+        let Some((fqdn, route)) =
+            self.build_route(share, self.config.upstream_policy, &default_folder_policy)?
+        else {
             return Ok(());
         };
         self.routes.rcu(|current| {

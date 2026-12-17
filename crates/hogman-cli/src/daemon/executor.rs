@@ -389,7 +389,7 @@ impl AdminActionExecutor for LiveAdminActionExecutor {
                     &req.host_pubkey,
                     req.scope_salt,
                     req.ttl_days.unwrap_or(DEFAULT_ADMIN_GRANT_TTL_DAYS),
-                    true,
+                    false,
                     req.offline.unwrap_or(false),
                     self.allow_insecure_http,
                 )

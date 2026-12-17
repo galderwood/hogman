@@ -1210,7 +1210,7 @@ async fn c1_c2_live_executor_builds_server_verified_prompts_and_pins_approve_pub
         &sk_host.public_key().to_hex(),
         None,
         30,
-        true,
+        false,
         false,
         true,
     )

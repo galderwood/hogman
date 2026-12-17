@@ -312,16 +312,26 @@ impl AutoRenewScope {
     }
 }
 
+/// Default renewal TTL (in days) for legacy `AutoRenewGrantRecord` entries missing `ttl_days`.
+pub const DEFAULT_AUTO_RENEW_TTL_DAYS: u64 = 90;
+
+const fn default_auto_renew_ttl_days() -> u64 {
+    DEFAULT_AUTO_RENEW_TTL_DAYS
+}
+
 /// Strictly local `0600` owner/SubPenAdmin auto-renew grant entry (`#4402`, `#4416`, `#4433`).
 ///
 /// NEVER populated from `hogman-registry` or the Local Admin UI — written strictly by local
-/// owner/SubPenAdmin CLI flows (`approve --server`, `issue-grant`, `subpen add` for servers)
-/// unless `--no-auto-renew` is passed.
+/// owner/SubPenAdmin CLI flows (`approve --server` / `subpen add` for servers unless
+/// `--no-auto-renew` is passed, or explicit `issue-grant --auto-renew` opt-in). Preserves
+/// the original grant's `ttl_days` (`1..=90`) so renewals never widen short-TTL grants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoRenewGrantRecord {
     pub grant_id: GrantId,
     pub host_pubkey: Ed25519PublicKey,
     pub scope: AutoRenewScope,
+    #[serde(default = "default_auto_renew_ttl_days")]
+    pub ttl_days: u64,
     pub last_renewed_at_unix: i64,
     pub expires_at_unix: i64,
 }

@@ -115,7 +115,7 @@ fn clap_parses_all_v2_subcommands() {
             "myfarm/dev",
             "--server",
             "nas",
-            "--no-auto-renew",
+            "--auto-renew",
             "--scope-salt",
             "3333333333333333333333333333333333333333333333333333333333333333",
         ],
@@ -309,11 +309,68 @@ fn clap_parses_all_v2_subcommands() {
             "--offline",
         ],
         vec!["hogman", "sync", "--pen", "myfarm", "--save-registry"],
+        // B-M1: explicit `issue-grant` is opt-in (`--auto-renew`, default false), never `--no-auto-renew`.
+        vec![
+            "hogman",
+            "issue-grant",
+            "--pen",
+            "myfarm",
+            "--server",
+            "nas",
+            "--no-auto-renew",
+        ],
     ] {
         assert!(
             Cli::try_parse_from(argv.clone()).is_err(),
             "expected invalid CLI invocation to fail closed: {argv:?}"
         );
+    }
+
+    // Verify `issue-grant` defaults `auto_renew` to false and opts in via `--auto-renew`.
+    let ig_default = Cli::try_parse_from([
+        "hogman",
+        "issue-grant",
+        "--pen",
+        "myfarm",
+        "--server",
+        "nas",
+        "--ttl-days",
+        "7",
+    ])
+    .expect("parse default issue-grant");
+    match ig_default.command {
+        Commands::IssueGrant {
+            ttl_days,
+            auto_renew,
+            ..
+        } => {
+            assert_eq!(ttl_days, 7);
+            assert!(!auto_renew, "issue-grant must default auto_renew=false");
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    let ig_opt_in = Cli::try_parse_from([
+        "hogman",
+        "issue-grant",
+        "--pen",
+        "myfarm",
+        "--server",
+        "nas",
+        "--ttl-days",
+        "7",
+        "--auto-renew",
+    ])
+    .expect("parse opt-in issue-grant");
+    match ig_opt_in.command {
+        Commands::IssueGrant {
+            ttl_days,
+            auto_renew,
+            ..
+        } => {
+            assert_eq!(ttl_days, 7);
+            assert!(auto_renew, "issue-grant --auto-renew must opt in");
+        }
+        other => panic!("unexpected command: {other:?}"),
     }
 }
 

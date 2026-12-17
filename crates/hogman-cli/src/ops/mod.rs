@@ -63,7 +63,7 @@ pub use host_shares::{
 pub use hostd_config::{InitHostdConfigOutcome, InitHostdConfigRequest, init_hostd_config};
 pub use invite::{CreateInviteOutcome, SAS_VERIFY_CODE_WARNING, create_invite};
 pub use local_shares_io::{
-    HostdSignalOutcome, load_local_shares_file_optional, save_local_shares_file,
+    HostdSignalOutcome, load_local_shares_file_optional, pid_lock_path, save_local_shares_file,
     signal_hostd_sighup,
 };
 pub use membership::{

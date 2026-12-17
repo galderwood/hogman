@@ -238,6 +238,7 @@ pub async fn commit_approve_invite_with_options(
                 grant_id,
                 host_pubkey: approved_pk,
                 scope: AutoRenewScope::RootPen,
+                ttl_days: AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64,
                 last_renewed_at_unix: now_unix,
                 expires_at_unix,
             });

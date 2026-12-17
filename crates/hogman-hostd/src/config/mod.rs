@@ -44,8 +44,8 @@ pub use share::{
 };
 pub use shares_file::{
     LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec, LocalSharesFile,
-    MAX_HOSTD_PID_FILE_BYTES, MAX_LOCAL_SHARES_FILE_BYTES, PidFileGuard, read_pid_file,
-    read_strict_owner_file, read_strict_owner_file_optional, write_pid_file,
+    MAX_HOSTD_PID_FILE_BYTES, MAX_LOCAL_SHARES_FILE_BYTES, PidFileGuard, pid_lock_path,
+    read_pid_file, read_strict_owner_file, read_strict_owner_file_optional, write_pid_file,
     write_strict_owner_file,
 };
 pub use target_validation::{

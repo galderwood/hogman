@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 use hogman_acme::AcmeStorage;
 use hogman_hostd::HostdServer;
 use hogman_hostd::acl::{find_active_cert_grant_in_state, load_or_bootstrap_authority_state};
-use hogman_hostd::config::{HostdConfig, TargetValidationPolicy, UpstreamTarget};
+use hogman_hostd::config::{HostdConfig, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::{
     DEFAULT_BRIDGE_MAX_CONNS, SIDECAR_UID, UnixPeerCredPolicy, UnixSocketAccessMode,
@@ -228,10 +228,7 @@ async fn run_hostd(
     if let Some(acme_dir) = &cfg.acme_storage_dir {
         let storage = AcmeStorage::open(acme_dir)
             .with_context(|| format!("failed to open ACME storage {}", acme_dir.display()))?;
-        let startup_policy = TargetValidationPolicy::with_self_listeners(
-            std::iter::empty(),
-            cfg.bind_addrs.iter().copied(),
-        );
+        let startup_policy = cfg.target_validation_policy(std::iter::empty());
         let initial_shares = cfg
             .resolve_effective_shares(&startup_policy)
             .context("failed to load initial local shares")?;

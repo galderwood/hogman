@@ -364,7 +364,7 @@ impl LocalShareSpec {
                 let root_dir = self.root_dir.as_deref().ok_or_else(|| {
                     HostdError::Config(format!("folder share {:?} missing root_dir", self.slug))
                 })?;
-                let validated_dir = validate_folder_target(root_dir)?;
+                let validated_dir = validate_folder_target(root_dir, policy)?;
                 UpstreamTarget::StaticFolder {
                     root_dir: validated_dir,
                     allow_directory_listing: self.allow_directory_listing,
@@ -531,12 +531,22 @@ fn parse_local_shares_json(path: &Path, raw: &str) -> Result<LocalSharesFile> {
     Ok(parsed)
 }
 
-/// RAII guard for a `0600` `O_NOFOLLOW` `hostd.pid` file written while `hogman-hostd` is
-/// running and removed cleanly on shutdown or drop.
+/// Returns the sibling exclusive lock file path for a `hostd.pid` file (`<pid_path>.lock`).
+pub fn pid_lock_path(pid_path: &Path) -> PathBuf {
+    let mut os = pid_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// RAII guard for a `0600` `O_NOFOLLOW` `hostd.pid` file and its exclusively `flock`-locked
+/// sibling `<pid_file>.lock` file held for the entire lifetime of `hogman-hostd` and removed
+/// cleanly on shutdown or drop (`87a-L2`).
 #[derive(Debug)]
 pub struct PidFileGuard {
     path: PathBuf,
+    lock_path: PathBuf,
     pid: u32,
+    lock_file: Option<std::fs::File>,
     removed: bool,
 }
 
@@ -546,13 +556,18 @@ impl PidFileGuard {
         &self.path
     }
 
+    /// Returns the sibling `<pid_file>.lock` path held by this guard.
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
+
     /// Returns the PID recorded in this PID file.
     pub fn pid(&self) -> u32 {
         self.pid
     }
 
-    /// Removes the PID file if it still belongs to this process (non-symlink, owner-only,
-    /// matching PID). Safe to call multiple times.
+    /// Removes `hostd.pid` (if it still belongs to this process) and then removes and unlocks
+    /// the sibling `<pid_file>.lock` file. Safe to call multiple times.
     pub fn remove(&mut self) {
         if self.removed {
             return;
@@ -562,6 +577,22 @@ impl PidFileGuard {
             && recorded == self.pid
         {
             let _ = std::fs::remove_file(&self.path);
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.lock_path);
+            if let Some(lock_file) = self.lock_file.take() {
+                let _ = lock_file.unlock();
+                drop(lock_file);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Some(lock_file) = self.lock_file.take() {
+                let _ = lock_file.unlock();
+                drop(lock_file);
+            }
+            let _ = std::fs::remove_file(&self.lock_path);
         }
     }
 }
@@ -573,15 +604,142 @@ impl Drop for PidFileGuard {
 }
 
 /// Atomically writes the current process's PID to `path` with `0600` permissions and
-/// `O_NOFOLLOW` symlink defense, returning a [`PidFileGuard`] that removes it cleanly on
-/// shutdown.
+/// `O_NOFOLLOW` symlink defense, acquiring and holding an exclusive `flock` on sibling
+/// `<path>.lock` (`0600`, `O_NOFOLLOW`, owner-UID verified) for the lifetime of the returned
+/// [`PidFileGuard`] so callers (`hogman share`) can prove liveness before sending `SIGHUP`.
 pub fn write_pid_file(path: &Path) -> Result<PidFileGuard> {
+    validate_file_path_basic(path)?;
+    let lock_path = pid_lock_path(path);
+    validate_file_path_basic(&lock_path)?;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let _ = verify_ancestors_no_symlinks(parent)?;
+    create_dir_all_owner_only(parent)?;
+    let _ = verify_ancestors_no_symlinks(parent)?;
+
+    // Refuse overwriting an existing symlink, non-regular file, or foreign-owned PID file
+    // before touching `<path>.lock`.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(HostdError::Config(format!(
+                    "refusing to write {}: destination is a symlink",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(HostdError::Config(format!(
+                    "refusing to write {}: destination is not a regular file",
+                    path.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let expected_uid = current_effective_uid()?;
+                if meta.uid() != expected_uid {
+                    return Err(HostdError::Config(format!(
+                        "refusing to overwrite {}: owned by UID {}, expected current UID {expected_uid}",
+                        path.display(),
+                        meta.uid()
+                    )));
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(HostdError::Config(format!(
+                "failed to stat destination {}: {err}",
+                path.display()
+            )));
+        }
+    }
+
+    let mut lock_opts = std::fs::OpenOptions::new();
+    lock_opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600);
+        lock_opts.custom_flags(
+            crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_nonblock(),
+        );
+    }
+    let lock_file = lock_opts.open(&lock_path).map_err(|err| {
+        HostdError::Config(format!(
+            "failed to open PID lock file {} with O_NOFOLLOW: {err}",
+            lock_path.display()
+        ))
+    })?;
+    let lock_meta = lock_file.metadata().map_err(|err| {
+        HostdError::Config(format!(
+            "failed to fstat PID lock file {}: {err}",
+            lock_path.display()
+        ))
+    })?;
+    if !lock_meta.file_type().is_file() {
+        return Err(HostdError::Config(format!(
+            "PID lock path {} must be a regular file",
+            lock_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = lock_meta.permissions().mode() & 0o7777;
+        if (mode & 0o7177) != 0 {
+            return Err(HostdError::Config(format!(
+                "PID lock file {} has unsafe permissions {:04o}; require 0600",
+                lock_path.display(),
+                mode
+            )));
+        }
+        let expected_uid = current_effective_uid()?;
+        if lock_meta.uid() != expected_uid {
+            return Err(HostdError::Config(format!(
+                "PID lock file {} is owned by UID {}, expected current UID {expected_uid}",
+                lock_path.display(),
+                lock_meta.uid()
+            )));
+        }
+        if mode != 0o600 {
+            lock_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(HostdError::Config(format!(
+                "PID lock file {} is already held by another running hogman-hostd instance",
+                lock_path.display()
+            )));
+        }
+        Err(std::fs::TryLockError::Error(err)) => {
+            return Err(HostdError::Config(format!(
+                "failed to lock PID lock file {}: {err}",
+                lock_path.display()
+            )));
+        }
+    }
+
     let pid = std::process::id();
     let payload = format!("{pid}\n");
-    write_strict_owner_file(path, payload.as_bytes(), MAX_HOSTD_PID_FILE_BYTES)?;
+    if let Err(err) = write_strict_owner_file(path, payload.as_bytes(), MAX_HOSTD_PID_FILE_BYTES) {
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = lock_file.unlock();
+        return Err(err);
+    }
+
     Ok(PidFileGuard {
         path: path.to_path_buf(),
+        lock_path,
         pid,
+        lock_file: Some(lock_file),
         removed: false,
     })
 }

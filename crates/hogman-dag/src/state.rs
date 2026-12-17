@@ -8,14 +8,14 @@
 //! 4. `RaiseAlgFloor` recovery-lockout guard + monotonic carry-forward across rollback
 //! 5. Active-epoch equivocation scoping, co-signed `RotateRecoveryKey`, and compaction spine protection
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::acme_proof::{
-    AcmeGrantProofBundle, verify_acme_owner_rotate, verify_acme_root_grant,
-    verify_acme_subpen_delegation, verify_acme_subpen_grant,
+    AcmeGrantProofBundle, KeyRotationProof, verify_acme_owner_rotate, verify_acme_recovery_rotate,
+    verify_acme_root_grant, verify_acme_subpen_delegation, verify_acme_subpen_grant,
 };
 use crate::crypto::{
     DnsScopeCommit, Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId,
@@ -182,6 +182,7 @@ pub struct AuthorityState {
     head_seq: u64,
     entries: BTreeMap<u64, SignedLogEntry>,
     entry_hashes: BTreeMap<u64, EntryHash>,
+    entry_hash_set: HashSet<EntryHash>,
     entry_gmk_epochs: BTreeMap<u64, u64>,
     entry_floors: BTreeMap<u64, (SigAlg, WrapAlg)>,
     active_seqs: BTreeSet<u64>,
@@ -193,9 +194,11 @@ pub struct AuthorityState {
 
     owner_epoch: u64,
     genesis_pk_owner: Ed25519PublicKey,
+    genesis_pk_recovery: Ed25519PublicKey,
     pk_owner: Ed25519PublicKey,
     owner_key_alg: SigAlg,
     owner_rotate_sig: Option<Ed25519Signature>,
+    key_rotations: Vec<KeyRotationProof>,
     retired_owner_pks: BTreeSet<Ed25519PublicKey>,
     last_owner_rot_seq: u64,
 
@@ -284,6 +287,13 @@ impl AuthorityState {
                 "seq = 1 entry must be Genesis".to_owned(),
             ));
         };
+
+        if genesis.body.group_id != g.expected_group_id() {
+            return Err(DagError::InvalidLog(
+                "Genesis group_id does not match deterministic BLAKE3(pk_owner, pk_recovery)"
+                    .to_owned(),
+            ));
+        }
 
         if genesis.body.author != g.pk_owner {
             return Err(DagError::Unauthorized(
@@ -391,6 +401,8 @@ impl AuthorityState {
         entries.insert(1, genesis);
         let mut entry_hashes = BTreeMap::new();
         entry_hashes.insert(1, hash);
+        let mut entry_hash_set = HashSet::new();
+        entry_hash_set.insert(hash);
         let mut entry_gmk_epochs = BTreeMap::new();
         entry_gmk_epochs.insert(1, 1);
         let mut entry_floors = BTreeMap::new();
@@ -422,6 +434,7 @@ impl AuthorityState {
             head_seq: 1,
             entries,
             entry_hashes,
+            entry_hash_set,
             entry_gmk_epochs,
             entry_floors,
             active_seqs,
@@ -432,9 +445,11 @@ impl AuthorityState {
             superseded_retained: Vec::new(),
             owner_epoch: 1,
             genesis_pk_owner: pk_owner,
+            genesis_pk_recovery: pk_recovery,
             pk_owner,
             owner_key_alg,
             owner_rotate_sig: None,
+            key_rotations: Vec::new(),
             retired_owner_pks: BTreeSet::new(),
             last_owner_rot_seq: 1,
             recovery_epoch: 1,
@@ -467,6 +482,65 @@ impl AuthorityState {
             ever_grants: BTreeSet::new(),
             clock_day: 0,
         })
+    }
+
+    /// Reconstructs a pen's authority state from a complete Genesis-anchored key-rotation
+    /// `spine` (`spine[0]` MUST be `Genesis` with `seq = 1` and deterministic `group_id`),
+    /// an optional latest verified `EmitCheckpoint` entry + [`CheckpointBlob`], and any
+    /// post-checkpoint `tail_entries` using [`StrictV2Verifier`], enforcing pinned
+    /// `(expected_genesis_hash, expected_genesis_pk_owner)` and monotonic
+    /// `state.owner_epoch() >= min_owner_epoch` (`#4324 #3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_spine_and_checkpoint_with_pin(
+        spine: &[SignedLogEntry],
+        checkpoint: Option<&SignedLogEntry>,
+        checkpoint_blob: Option<&CheckpointBlob>,
+        expected_genesis_hash: &EntryHash,
+        expected_genesis_pk_owner: &Ed25519PublicKey,
+        min_owner_epoch: u64,
+        tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
+    ) -> Result<Self> {
+        Self::from_spine_and_checkpoint_with_pin_and_verifier(
+            spine,
+            checkpoint,
+            checkpoint_blob,
+            expected_genesis_hash,
+            expected_genesis_pk_owner,
+            min_owner_epoch,
+            tail_entries,
+            &StrictV2Verifier,
+        )
+    }
+
+    /// Same as [`Self::from_spine_and_checkpoint_with_pin`] using a custom [`EntryVerifier`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_spine_and_checkpoint_with_pin_and_verifier(
+        spine: &[SignedLogEntry],
+        checkpoint: Option<&SignedLogEntry>,
+        checkpoint_blob: Option<&CheckpointBlob>,
+        expected_genesis_hash: &EntryHash,
+        expected_genesis_pk_owner: &Ed25519PublicKey,
+        min_owner_epoch: u64,
+        tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
+        verifier: &dyn EntryVerifier,
+    ) -> Result<Self> {
+        let checkpoint_pair = match (checkpoint, checkpoint_blob) {
+            (Some(entry), Some(blob)) => Some((entry, blob)),
+            (None, None) => None,
+            _ => {
+                return Err(DagError::InvalidLog(
+                    "checkpoint entry and checkpoint_blob must both be Some or both be None"
+                        .to_owned(),
+                ));
+            }
+        };
+        Self::from_spine_and_checkpoint_inner(
+            spine,
+            checkpoint_pair,
+            Some((expected_genesis_hash, expected_genesis_pk_owner, min_owner_epoch)),
+            tail_entries,
+            verifier,
+        )
     }
 
     /// Reconstructs a pen's authority state from `Genesis`, all retained spine entries
@@ -506,8 +580,113 @@ impl AuthorityState {
         tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
         verifier: &dyn EntryVerifier,
     ) -> Result<Self> {
-        // 1. Validate Genesis fully via the standard Genesis constructor.
+        let mut full_spine = Vec::with_capacity(spine_entries.len() + 1);
+        full_spine.push(genesis.clone());
+        if spine_entries.first() == Some(genesis) {
+            full_spine.extend_from_slice(&spine_entries[1..]);
+        } else {
+            full_spine.extend_from_slice(spine_entries);
+        }
+        Self::from_spine_and_checkpoint_inner(
+            &full_spine,
+            Some((latest_checkpoint_entry, latest_checkpoint_blob)),
+            None,
+            tail_entries,
+            verifier,
+        )
+    }
+
+    fn from_spine_and_checkpoint_inner(
+        spine: &[SignedLogEntry],
+        checkpoint: Option<(&SignedLogEntry, &CheckpointBlob)>,
+        pin: Option<(&EntryHash, &Ed25519PublicKey, u64)>,
+        tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
+        verifier: &dyn EntryVerifier,
+    ) -> Result<Self> {
+        let Some(genesis) = spine.first() else {
+            return Err(DagError::InvalidLog(
+                "spine must not be empty (missing Genesis at seq = 1)".to_owned(),
+            ));
+        };
+        if genesis.body.seq != 1 {
+            return Err(DagError::InvalidLog(format!(
+                "spine[0] must be Genesis with seq = 1, got {}",
+                genesis.body.seq
+            )));
+        }
+
+        // 1. Validate Genesis fully via the standard Genesis constructor (including deterministic group_id).
         let genesis_state = Self::from_genesis_with_verifier(genesis.clone(), verifier)?;
+        if let Some((expected_genesis_hash, expected_genesis_pk_owner, _)) = pin {
+            if *expected_genesis_hash == EntryHash::ZERO {
+                return Err(DagError::Unauthorized(
+                    "expected genesis_hash pin must be non-zero".to_owned(),
+                ));
+            }
+            expected_genesis_pk_owner.validate()?;
+            if genesis_state.genesis_hash() != *expected_genesis_hash {
+                return Err(DagError::Unauthorized(
+                    "Genesis entry hash mismatch against pinned genesis_hash (possible fake-pen swap)"
+                        .to_owned(),
+                ));
+            }
+            if genesis_state.genesis_pk_owner() != *expected_genesis_pk_owner {
+                return Err(DagError::Unauthorized(
+                    "Genesis pk_owner mismatch against pinned genesis_pk_owner (possible fake-pen swap)"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        // Fast path when no checkpoint is provided: spine must be a contiguous key-rotation
+        // chain starting from Genesis, followed by post-spine tail_entries.
+        let Some((latest_checkpoint_entry, latest_checkpoint_blob)) = checkpoint else {
+            let mut state = genesis_state;
+            for entry in &spine[1..] {
+                if !matches!(
+                    entry.body.op,
+                    LogOp::RotateOwner(_) | LogOp::RotateRecoveryKey(_)
+                ) {
+                    return Err(DagError::InvalidLog(format!(
+                        "non-rotation operation {} is not allowed in spine[1..]",
+                        entry.body.op.op_name()
+                    )));
+                }
+                if entry.body.group_id != state.group_id {
+                    return Err(DagError::InvalidLog(
+                        "spine entry group_id does not match Genesis".to_owned(),
+                    ));
+                }
+                let expected_seq = checked_next(state.head_seq, "spine seq")?;
+                if entry.body.seq != expected_seq || entry.body.prev_hash != state.head_hash() {
+                    return Err(DagError::InvalidLog(format!(
+                        "without a CheckpointBlob, spine entry at seq {} must be contiguous with prev seq {}",
+                        entry.body.seq, state.head_seq
+                    )));
+                }
+                state.apply_entry_with_verifier(entry.clone(), None, verifier)?;
+            }
+            let base_seq = state.head_seq;
+            for (tail_entry, tail_cp_blob) in tail_entries {
+                if tail_entry.body.seq <= base_seq {
+                    return Err(DagError::InvalidLog(format!(
+                        "tail entry seq {} must be greater than spine head seq {base_seq}",
+                        tail_entry.body.seq
+                    )));
+                }
+                state.apply_entry_with_verifier(
+                    tail_entry.clone(),
+                    tail_cp_blob.clone(),
+                    verifier,
+                )?;
+            }
+            if let Some((eh, epk, min_owner_epoch)) = pin {
+                state.verify_genesis_and_epoch_pin(eh, epk, min_owner_epoch)?;
+            }
+            state.check_invariants()?;
+            return Ok(state);
+        };
+
         let group_id = genesis_state.group_id;
         let genesis_hash = genesis_state.head_hash();
         let genesis_min_sig = genesis_state.min_sig_alg;
@@ -543,12 +722,14 @@ impl AuthorityState {
             ));
         }
 
-        // 3. Walk and cryptographically verify the spine from Genesis up to cp_seq.
+        // 3. Walk and cryptographically verify the complete key-rotation spine from Genesis up to cp_seq.
         let genesis_pk_owner = genesis_state.genesis_pk_owner;
+        let genesis_pk_recovery = genesis_state.genesis_pk_recovery;
         let mut cur_owner_epoch = genesis_state.owner_epoch;
         let mut cur_pk_owner = genesis_state.pk_owner;
         let mut cur_owner_key_alg = genesis_state.owner_key_alg;
         let mut cur_owner_rotate_sig: Option<Ed25519Signature> = None;
+        let mut cur_key_rotations: Vec<KeyRotationProof> = Vec::new();
         let mut retired_owner_pks = BTreeSet::new();
         let mut last_owner_rot_seq = 1u64;
 
@@ -564,27 +745,16 @@ impl AuthorityState {
 
         let mut entries = genesis_state.entries;
         let mut entry_hashes = genesis_state.entry_hashes;
+        let mut entry_hash_set = genesis_state.entry_hash_set;
         let mut entry_gmk_epochs = genesis_state.entry_gmk_epochs;
         let mut entry_floors = genesis_state.entry_floors;
         let mut active_seqs = genesis_state.active_seqs;
         let mut snapshots = genesis_state.snapshots;
 
-        let mut seen_hashes = BTreeSet::new();
-        seen_hashes.insert(genesis_hash);
-        let mut seen_genesis_in_spine = false;
         let mut last_spine_seq = 1u64;
         let mut last_spine_hash = genesis_hash;
 
-        for entry in spine_entries {
-            if entry.body.seq == 1 {
-                if seen_genesis_in_spine || entry != genesis {
-                    return Err(DagError::InvalidLog(
-                        "spine_entries seq 1 must match Genesis and appear at most once".to_owned(),
-                    ));
-                }
-                seen_genesis_in_spine = true;
-                continue;
-            }
+        for entry in &spine[1..] {
             if entry.body.group_id != group_id {
                 return Err(DagError::InvalidLog(
                     "spine entry group_id does not match Genesis".to_owned(),
@@ -597,7 +767,7 @@ impl AuthorityState {
                 )));
             }
             let hash = verifier.verify_entry_signatures(entry)?;
-            if !seen_hashes.insert(hash) {
+            if !entry_hash_set.insert(hash) {
                 return Err(DagError::InvalidLog(
                     "duplicate entry_hash in spine_entries".to_owned(),
                 ));
@@ -657,6 +827,7 @@ impl AuthorityState {
                     if op.pk_owner_new == cur_pk_owner
                         || op.pk_owner_new == cur_pk_recovery
                         || retired_owner_pks.contains(&op.pk_owner_new)
+                        || retired_rec_pks.contains(&op.pk_owner_new)
                     {
                         return Err(DagError::InvalidKey(
                             "spine RotateOwner pk_owner_new must be fresh and distinct".to_owned(),
@@ -699,6 +870,11 @@ impl AuthorityState {
                     cur_pk_owner = op.pk_owner_new;
                     cur_owner_key_alg = op.pk_owner_new_alg;
                     cur_owner_rotate_sig = Some(op.ns1_rotate_sig);
+                    cur_key_rotations.push(KeyRotationProof::Owner {
+                        owner_epoch: op.new_owner_epoch,
+                        new_pk_owner: op.pk_owner_new,
+                        recovery_sig: op.ns1_rotate_sig,
+                    });
                     last_owner_rot_seq = entry.body.seq;
                     cur_max_seen_gmk_epoch = op.gmk_epoch;
                     op.gmk_epoch
@@ -745,6 +921,7 @@ impl AuthorityState {
                     if op.pk_recovery_new == cur_pk_recovery
                         || op.pk_recovery_new == cur_pk_owner
                         || retired_rec_pks.contains(&op.pk_recovery_new)
+                        || retired_owner_pks.contains(&op.pk_recovery_new)
                     {
                         return Err(DagError::InvalidKey(
                             "spine RotateRecoveryKey pk_recovery_new must be fresh and distinct"
@@ -779,6 +956,16 @@ impl AuthorityState {
                             op.gmk_epoch, cur_max_seen_gmk_epoch
                         )));
                     }
+                    verify_acme_recovery_rotate(
+                        &cur_pk_owner,
+                        &cur_pk_recovery,
+                        &group_id,
+                        cur_owner_epoch,
+                        op.new_recovery_epoch,
+                        &op.pk_recovery_new,
+                        &op.ns1_recovery_rotate_owner_sig,
+                        &op.ns1_recovery_rotate_old_sig,
+                    )?;
 
                     retired_rec_pks.insert(cur_pk_recovery);
                     retired_rec_eks.insert(cur_ek_recovery);
@@ -787,6 +974,13 @@ impl AuthorityState {
                     cur_recovery_key_alg = op.pk_recovery_new_alg;
                     cur_ek_recovery = op.ek_recovery_new.clone();
                     cur_enc_dk_recovery = op.enc_dk_recovery_new.clone();
+                    cur_key_rotations.push(KeyRotationProof::Recovery {
+                        owner_epoch: cur_owner_epoch,
+                        recovery_epoch: op.new_recovery_epoch,
+                        new_pk_recovery: op.pk_recovery_new,
+                        owner_sig: op.ns1_recovery_rotate_owner_sig,
+                        old_recovery_sig: op.ns1_recovery_rotate_old_sig,
+                    });
                     last_rec_rot_seq = entry.body.seq;
                     cur_max_seen_gmk_epoch = op.gmk_epoch;
                     op.gmk_epoch
@@ -810,7 +1004,7 @@ impl AuthorityState {
         }
 
         // 4. Bind latest_checkpoint_entry and latest_checkpoint_blob to verified spine state.
-        if !seen_hashes.insert(cp_hash) {
+        if !entry_hash_set.insert(cp_hash) {
             return Err(DagError::InvalidLog(
                 "duplicate entry_hash at latest_checkpoint_entry".to_owned(),
             ));
@@ -847,6 +1041,9 @@ impl AuthorityState {
             || blob.pk_recovery != cur_pk_recovery
             || blob.recovery_key_alg != cur_recovery_key_alg
             || blob.ek_recovery != cur_ek_recovery
+            || blob.genesis_pk_owner != genesis_pk_owner
+            || blob.genesis_pk_recovery != genesis_pk_recovery
+            || blob.key_rotations != cur_key_rotations
         {
             return Err(DagError::InvalidLog(
                 "latest_checkpoint_blob header/authority fields do not match verified spine or EmitCheckpoint entry"
@@ -982,17 +1179,29 @@ impl AuthorityState {
                     "CheckpointBlob CertGrant has out-of-range owner_epoch".to_owned(),
                 ));
             }
+            if g.expires_at_unix <= 0 {
+                return Err(DagError::InvalidLog(
+                    "CheckpointBlob CertGrant expires_at_unix must be > 0".to_owned(),
+                ));
+            }
             g.host_pubkey.validate()?;
             g.issuer_pubkey.validate()?;
             match &g.scope {
                 CertGrantScope::RootPen => {
-                    if g.owner_epoch == cur_owner_epoch && g.issuer_pubkey == cur_pk_owner {
+                    if g.owner_epoch == cur_owner_epoch {
+                        if g.issuer_pubkey != cur_pk_owner {
+                            return Err(DagError::Unauthorized(
+                                "CheckpointBlob active-epoch RootPen CertGrant issuer must be active pk_owner"
+                                    .to_owned(),
+                            ));
+                        }
                         verify_acme_root_grant(
                             &g.issuer_pubkey,
                             &group_id,
                             g.owner_epoch,
                             &g.grant_id,
                             &g.host_pubkey,
+                            g.expires_at_unix,
                             &g.ns1_grant_sig,
                         )?;
                     }
@@ -1015,6 +1224,7 @@ impl AuthorityState {
                             &g.grant_id,
                             &g.host_pubkey,
                             dns_scope_commit,
+                            g.expires_at_unix,
                             &g.ns1_grant_sig,
                         )?;
                     }
@@ -1079,6 +1289,7 @@ impl AuthorityState {
             head_seq: cp_seq,
             entries,
             entry_hashes,
+            entry_hash_set,
             entry_gmk_epochs,
             entry_floors,
             active_seqs,
@@ -1089,9 +1300,11 @@ impl AuthorityState {
             superseded_retained: Vec::new(),
             owner_epoch: cur_owner_epoch,
             genesis_pk_owner,
+            genesis_pk_recovery,
             pk_owner: cur_pk_owner,
             owner_key_alg: cur_owner_key_alg,
             owner_rotate_sig: cur_owner_rotate_sig,
+            key_rotations: cur_key_rotations,
             retired_owner_pks,
             last_owner_rot_seq,
             recovery_epoch: cur_recovery_epoch,
@@ -1140,6 +1353,10 @@ impl AuthorityState {
                 tail_cp_blob.clone(),
                 verifier,
             )?;
+        }
+
+        if let Some((eh, epk, min_owner_epoch)) = pin {
+            state.verify_genesis_and_epoch_pin(eh, epk, min_owner_epoch)?;
         }
 
         Ok(state)
@@ -1228,7 +1445,7 @@ impl AuthorityState {
                 "linear chain violation: prev_hash mismatch".to_owned(),
             ));
         }
-        if self.entry_hashes.values().any(|h| *h == hash) {
+        if self.entry_hash_set.contains(&hash) {
             return Err(DagError::InvalidLog(
                 "duplicate entry_hash in chain".to_owned(),
             ));
@@ -1557,6 +1774,11 @@ impl AuthorityState {
                         "CertGrant grant_id has already been used and cannot be reused".to_owned(),
                     ));
                 }
+                if op.expires_at_unix <= 0 {
+                    return Err(DagError::InvalidLog(
+                        "IssueCertGrant expires_at_unix must be > 0".to_owned(),
+                    ));
+                }
                 if !self.is_host_active(&op.host_pubkey) {
                     return Err(DagError::InvalidLog(
                         "IssueCertGrant target host_pubkey is not an active compliant host"
@@ -1572,6 +1794,7 @@ impl AuthorityState {
                             self.owner_epoch,
                             &op.grant_id,
                             &op.host_pubkey,
+                            op.expires_at_unix,
                             &op.ns1_grant_sig,
                         )?;
                     }
@@ -1605,6 +1828,7 @@ impl AuthorityState {
                             &op.grant_id,
                             &op.host_pubkey,
                             dns_scope_commit,
+                            op.expires_at_unix,
                             &op.ns1_grant_sig,
                         )?;
                     }
@@ -1616,6 +1840,7 @@ impl AuthorityState {
                     issuer_pubkey: entry.body.author,
                     owner_epoch: self.owner_epoch,
                     ns1_grant_sig: op.ns1_grant_sig,
+                    expires_at_unix: op.expires_at_unix,
                 };
                 self.grants.insert(op.grant_id, grant);
                 self.ever_grants.insert(op.grant_id);
@@ -1691,6 +1916,7 @@ impl AuthorityState {
                 self.head_seq = seq;
                 self.entries.insert(seq, entry);
                 self.entry_hashes.insert(seq, hash);
+                self.entry_hash_set.insert(hash);
                 self.entry_gmk_epochs.insert(seq, self.gmk_epoch);
                 self.entry_floors.insert(seq, floor_at_write);
                 self.active_seqs.insert(seq);
@@ -1782,6 +2008,7 @@ impl AuthorityState {
                 if op.pk_recovery_new == self.pk_recovery
                     || op.pk_recovery_new == self.pk_owner
                     || self.retired_rec_pks.contains(&op.pk_recovery_new)
+                    || self.retired_owner_pks.contains(&op.pk_recovery_new)
                 {
                     return Err(DagError::InvalidKey(
                         "RotateRecoveryKey pk_recovery_new must be fresh and distinct".to_owned(),
@@ -1817,6 +2044,16 @@ impl AuthorityState {
                         op.gmk_epoch
                     )));
                 }
+                verify_acme_recovery_rotate(
+                    &self.pk_owner,
+                    &self.pk_recovery,
+                    &self.group_id,
+                    self.owner_epoch,
+                    op.new_recovery_epoch,
+                    &op.pk_recovery_new,
+                    &op.ns1_recovery_rotate_owner_sig,
+                    &op.ns1_recovery_rotate_old_sig,
+                )?;
 
                 let new_rec_epoch = op.new_recovery_epoch;
                 let new_pk_rec = op.pk_recovery_new;
@@ -1825,6 +2062,8 @@ impl AuthorityState {
                 let new_enc_dk = op.enc_dk_recovery_new.clone();
                 let new_gmk_epoch = op.gmk_epoch;
                 let new_key_commit = op.key_commit;
+                let new_owner_sig = op.ns1_recovery_rotate_owner_sig;
+                let new_old_rec_sig = op.ns1_recovery_rotate_old_sig;
                 let new_seq = entry.body.seq;
 
                 self.retired_rec_pks.insert(self.pk_recovery);
@@ -1834,6 +2073,13 @@ impl AuthorityState {
                 self.recovery_key_alg = new_pk_rec_alg;
                 self.ek_recovery = new_ek_rec;
                 self.enc_dk_recovery = new_enc_dk;
+                self.key_rotations.push(KeyRotationProof::Recovery {
+                    owner_epoch: self.owner_epoch,
+                    recovery_epoch: new_rec_epoch,
+                    new_pk_recovery: new_pk_rec,
+                    owner_sig: new_owner_sig,
+                    old_recovery_sig: new_old_rec_sig,
+                });
                 self.last_rec_rot_seq = new_seq;
                 self.gmk_epoch = new_gmk_epoch;
                 self.max_seen_gmk_epoch = new_gmk_epoch;
@@ -1893,6 +2139,7 @@ impl AuthorityState {
         if op.pk_owner_new == self.pk_owner
             || op.pk_owner_new == self.pk_recovery
             || self.retired_owner_pks.contains(&op.pk_owner_new)
+            || self.retired_rec_pks.contains(&op.pk_owner_new)
         {
             return Err(DagError::InvalidKey(
                 "RotateOwner pk_owner_new must be fresh and distinct from active/retired owners"
@@ -2002,7 +2249,8 @@ impl AuthorityState {
             .filter(|&k| k > rb_seq)
             .collect();
         for k in &superseded_keys {
-            if let Some(&h) = self.entry_hashes.get(k) {
+            if let Some(h) = self.entry_hashes.remove(k) {
+                self.entry_hash_set.remove(&h);
                 self.superseded_retained.push(SupersededRecord {
                     seq: *k,
                     entry_hash: h,
@@ -2010,7 +2258,6 @@ impl AuthorityState {
                 });
             }
             self.entries.remove(k);
-            self.entry_hashes.remove(k);
             self.entry_gmk_epochs.remove(k);
             self.entry_floors.remove(k);
             self.snapshots.remove(k);
@@ -2061,6 +2308,11 @@ impl AuthorityState {
         self.pk_owner = new_pk_owner;
         self.owner_key_alg = new_pk_owner_alg;
         self.owner_rotate_sig = Some(new_owner_rotate_sig);
+        self.key_rotations.push(KeyRotationProof::Owner {
+            owner_epoch: expected_owner_epoch,
+            new_pk_owner,
+            recovery_sig: new_owner_rotate_sig,
+        });
         self.last_owner_rot_seq = new_seq;
 
         // Unfreeze pen!
@@ -2102,6 +2354,7 @@ impl AuthorityState {
         }
         self.entries.insert(new_seq, entry);
         self.entry_hashes.insert(new_seq, hash);
+        self.entry_hash_set.insert(hash);
         self.entry_gmk_epochs.insert(new_seq, new_gmk_epoch);
         self.entry_floors.insert(new_seq, floor_at_write);
 
@@ -2248,6 +2501,9 @@ impl AuthorityState {
             subpen_admin_delegations: self.subpen_admin_delegations.clone(),
             active_grants: self.grants.clone(),
             revoked_grants: self.revoked_grants.clone(),
+            genesis_pk_owner: self.genesis_pk_owner,
+            genesis_pk_recovery: self.genesis_pk_recovery,
+            key_rotations: self.key_rotations.clone(),
         })
     }
 
@@ -2314,6 +2570,11 @@ impl AuthorityState {
         if grant.owner_epoch != self.owner_epoch {
             return Err(DagError::Unauthorized(
                 "ACME CertGrant was issued in a superseded owner_epoch".to_owned(),
+            ));
+        }
+        if grant.expires_at_unix <= 0 {
+            return Err(DagError::Unauthorized(
+                "ACME CertGrant expires_at_unix must be > 0".to_owned(),
             ));
         }
         if !self.is_host_active(&req.host_pubkey) {
@@ -2404,9 +2665,26 @@ impl AuthorityState {
         }
     }
 
-    /// Builds the zero-CBOR cryptographic `ns1` proof bundle for an active `CertGrant`
-    /// (`#4322 #3`) so `hogman-registry` can return verifiable Ed25519 attestations to
-    /// Go `challenge-dns` without any CBOR parsing.
+    /// Live ACME grant verification with explicit wall-clock expiry enforcement
+    /// (`grant.expires_at_unix > now_unix`) (`#4324 #4`).
+    pub fn verify_acme_grant_at(
+        &self,
+        req: &AcmeGrantCheck<'_>,
+        now_unix: i64,
+    ) -> Result<&CertGrant> {
+        let grant = self.verify_acme_grant(req)?;
+        if grant.expires_at_unix <= now_unix {
+            return Err(DagError::Unauthorized(format!(
+                "ACME CertGrant expired at {} (now {})",
+                grant.expires_at_unix, now_unix
+            )));
+        }
+        Ok(grant)
+    }
+
+    /// Builds the Genesis-anchored zero-CBOR cryptographic `ns1` proof bundle for an active
+    /// `CertGrant` (`#4322 #3`, `#4324 #4`) so `hogman-registry` can return verifiable Ed25519
+    /// attestations + ordered key-rotation history to Go `challenge-dns` without any CBOR parsing.
     pub fn acme_grant_proof_bundle(&self, grant_id: &GrantId) -> Result<AcmeGrantProofBundle> {
         if self.frozen {
             return Err(DagError::Equivocation {
@@ -2427,6 +2705,11 @@ impl AuthorityState {
         if grant.owner_epoch != self.owner_epoch {
             return Err(DagError::Unauthorized(
                 "ACME CertGrant was issued in a superseded owner_epoch".to_owned(),
+            ));
+        }
+        if grant.expires_at_unix <= 0 {
+            return Err(DagError::Unauthorized(
+                "ACME CertGrant expires_at_unix must be > 0".to_owned(),
             ));
         }
         if !self.is_host_active(&grant.host_pubkey) {
@@ -2490,21 +2773,27 @@ impl AuthorityState {
             }
         };
 
-        if self.owner_epoch > 1 && self.owner_rotate_sig.is_none() {
+        let expected_rotations = (self.owner_epoch.saturating_sub(1))
+            .saturating_add(self.recovery_epoch.saturating_sub(1));
+        if self.key_rotations.len() as u64 != expected_rotations {
             return Err(DagError::InvalidLog(
-                "missing ns1 owner rotation attestation signature for owner_epoch > 1".to_owned(),
+                "key_rotations chain length does not match active owner/recovery epochs".to_owned(),
             ));
         }
 
         Ok(AcmeGrantProofBundle {
             owner_epoch: self.owner_epoch,
+            recovery_epoch: self.recovery_epoch,
+            genesis_pk_owner: self.genesis_pk_owner,
+            genesis_pk_recovery: self.genesis_pk_recovery,
             pk_owner: self.pk_owner,
             pk_recovery: self.pk_recovery,
             issuer_pubkey: grant.issuer_pubkey,
+            expires_at_unix: grant.expires_at_unix,
             grant_sig: grant.ns1_grant_sig,
             subpen_id,
             delegation_sig,
-            owner_rotate_sig: self.owner_rotate_sig,
+            key_rotations: self.key_rotations.clone(),
         })
     }
 
@@ -2533,6 +2822,43 @@ impl AuthorityState {
                 "owner public key mismatch against pinned pk_owner (possible fake-pen swap)"
                     .to_owned(),
             ));
+        }
+        Ok(())
+    }
+
+    /// Strictly verifies that this pen's Layer-0 authority state matches the pinned
+    /// `(expected_genesis_hash, expected_genesis_pk_owner)` AND has reached at least the
+    /// client's monotonic high-water mark `min_owner_epoch` (`#4324 #3`), rejecting both
+    /// fake-pen Genesis swaps and retired-owner epoch downgrades fail-closed.
+    pub fn verify_genesis_and_epoch_pin(
+        &self,
+        expected_genesis_hash: &EntryHash,
+        expected_genesis_pk_owner: &Ed25519PublicKey,
+        min_owner_epoch: u64,
+    ) -> Result<()> {
+        if *expected_genesis_hash == EntryHash::ZERO {
+            return Err(DagError::Unauthorized(
+                "expected genesis_hash pin must be non-zero".to_owned(),
+            ));
+        }
+        expected_genesis_pk_owner.validate()?;
+        if self.genesis_hash() != *expected_genesis_hash {
+            return Err(DagError::Unauthorized(
+                "Genesis entry hash mismatch against pinned genesis_hash (possible fake-pen swap)"
+                    .to_owned(),
+            ));
+        }
+        if self.genesis_pk_owner != *expected_genesis_pk_owner {
+            return Err(DagError::Unauthorized(
+                "Genesis pk_owner mismatch against pinned genesis_pk_owner (possible fake-pen swap)"
+                    .to_owned(),
+            ));
+        }
+        if self.owner_epoch < min_owner_epoch {
+            return Err(DagError::RollbackRejected(format!(
+                "owner_epoch {} is below pinned min_owner_epoch {} (possible retired-owner fork or epoch downgrade)",
+                self.owner_epoch, min_owner_epoch
+            )));
         }
         Ok(())
     }
@@ -2627,11 +2953,31 @@ impl AuthorityState {
             .entries
             .get(&1)
             .ok_or_else(|| DagError::InvalidLog("Inv1 failed: missing seq 1".to_owned()))?;
-        if !matches!(genesis.body.op, LogOp::Genesis(_))
-            || genesis.body.prev_hash != EntryHash::ZERO
-        {
+        let LogOp::Genesis(ref g) = genesis.body.op else {
             return Err(DagError::InvalidLog(
                 "Inv1 failed: seq 1 is not valid Genesis".to_owned(),
+            ));
+        };
+        if genesis.body.prev_hash != EntryHash::ZERO
+            || genesis.body.group_id != g.expected_group_id()
+            || self.group_id != g.expected_group_id()
+            || self.genesis_pk_owner != g.pk_owner
+            || self.genesis_pk_recovery != g.pk_recovery
+        {
+            return Err(DagError::InvalidLog(
+                "Inv1 failed: seq 1 Genesis group_id or root keys invariant broken".to_owned(),
+            ));
+        }
+        let expected_rot_len = (self.owner_epoch.saturating_sub(1))
+            .saturating_add(self.recovery_epoch.saturating_sub(1));
+        if self.key_rotations.len() as u64 != expected_rot_len {
+            return Err(DagError::InvalidLog(
+                "Inv1 failed: key_rotations length does not match active epochs".to_owned(),
+            ));
+        }
+        if self.entry_hash_set.len() != self.entry_hashes.len() {
+            return Err(DagError::InvalidLog(
+                "Inv1 failed: entry_hash_set size diverges from entry_hashes".to_owned(),
             ));
         }
         let mut seen_hashes = BTreeSet::new();
@@ -2640,6 +2986,11 @@ impl AuthorityState {
             let h = *self.entry_hashes.get(&s).ok_or_else(|| {
                 DagError::InvalidLog(format!("Inv1 failed: missing hash for seq {s}"))
             })?;
+            if !self.entry_hash_set.contains(&h) {
+                return Err(DagError::InvalidLog(format!(
+                    "Inv1 failed: entry_hash_set missing hash for seq {s}"
+                )));
+            }
             if !seen_hashes.insert(h) {
                 return Err(DagError::InvalidLog(
                     "Inv1 failed: duplicate entry_hash".to_owned(),
@@ -2919,6 +3270,19 @@ impl AuthorityState {
         self.genesis_pk_owner
     }
 
+    /// Returns the initial `pk_recovery` committed in the pen's `Genesis` entry (`seq = 1`).
+    #[inline]
+    pub const fn genesis_pk_recovery(&self) -> Ed25519PublicKey {
+        self.genesis_pk_recovery
+    }
+
+    /// Returns the complete ordered chain of verified `RotateOwner` and `RotateRecoveryKey`
+    /// zero-CBOR rotation proofs from Genesis up to the current active authority keys.
+    #[inline]
+    pub fn key_rotations(&self) -> &[KeyRotationProof] {
+        &self.key_rotations
+    }
+
     #[inline]
     pub const fn owner_epoch(&self) -> u64 {
         self.owner_epoch
@@ -3180,6 +3544,7 @@ impl AuthorityState {
         self.head_seq = seq;
         self.entries.insert(seq, entry);
         self.entry_hashes.insert(seq, hash);
+        self.entry_hash_set.insert(hash);
         self.entry_gmk_epochs.insert(seq, self.gmk_epoch);
         self.entry_floors.insert(seq, floor_at_write);
         self.active_seqs.insert(seq);
@@ -3368,6 +3733,7 @@ impl AuthorityState {
                             issuer_pubkey: entry.body.author,
                             owner_epoch: entry.body.owner_epoch,
                             ns1_grant_sig: op.ns1_grant_sig,
+                            expires_at_unix: op.expires_at_unix,
                         },
                     );
                 }
@@ -3404,6 +3770,9 @@ impl AuthorityState {
                         subpen_admin_delegations: snap.subpen_admin_delegations.clone(),
                         active_grants: snap.grants.clone(),
                         revoked_grants: snap.revoked_grants.clone(),
+                        genesis_pk_owner: self.genesis_pk_owner,
+                        genesis_pk_recovery: self.genesis_pk_recovery,
+                        key_rotations: self.key_rotations.clone(),
                     };
                     if blob.blob_hash().ok()? != op.checkpoint_blob_hash {
                         return None;

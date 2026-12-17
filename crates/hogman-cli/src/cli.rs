@@ -11,6 +11,7 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 use url::Url;
 use zeroize::Zeroize;
 
@@ -41,7 +42,8 @@ use crate::pac::{PacPenEntry, generate_static_pac};
 use crate::state::{
     ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
     PenLifecycleStatus, assert_owner_transport_key_separation, find_reactivated_devices_on_rollback,
-    format_reactivated_devices_warning, load_authority_state_from_file, validate_control_plane_url,
+    format_reactivated_devices_warning, load_authority_state_from_file_with_pin,
+    validate_control_plane_url,
 };
 
 /// Production Hogman V2 dedicated pen apex domain (`p.hogpen.network`).
@@ -393,6 +395,11 @@ pub fn default_state_dir() -> anyhow::Result<PathBuf> {
 
 /// Executes a parsed [`Cli`] invocation.
 pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
+    if cli.allow_insecure_http {
+        warn!(
+            "--allow-insecure-http is active; plaintext http:// control-plane URLs are restricted strictly to loopback hosts and must not be used in production"
+        );
+    }
     let state_dir = match cli.state_dir {
         Some(dir) => dir,
         None => default_state_dir()?,
@@ -509,7 +516,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             // Verify locally against the formal V2 AuthorityState reducer before persisting!
             let state_check = AuthorityState::from_genesis(genesis.clone())?;
             let genesis_hash = state_check.genesis_hash();
-            state_check.verify_genesis_pin(&genesis_hash, &sk_owner.public_key())?;
+            state_check.verify_genesis_and_epoch_pin(&genesis_hash, &sk_owner.public_key(), 1)?;
             let pending = store.persist_pending_op(&genesis)?;
 
             keychain.store_secret(
@@ -579,7 +586,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     serde_json::to_string_pretty(&serde_json::json!({
                         "group_id": rec.group_id.to_hex(),
                         "genesis_hash": rec.genesis_hash.to_hex(),
-                        "pk_owner": rec.pk_owner.to_hex(),
+                        "pk_owner": rec.genesis_pk_owner.to_hex(),
                         "invite_id": hex::encode(invite_id.as_bytes()),
                         "submit_token_hash_for_registry": hex::encode(submit_hash.as_bytes()),
                         "invite_secret_oob": hex::encode(invite_secret.as_bytes()),
@@ -590,7 +597,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 println!("Created 2-step invite for pen '{pen}' (TTL: {ttl_secs}s)");
                 println!("  GroupID:           {}", rec.group_id.to_hex());
                 println!("  GenesisHash:       {}", rec.genesis_hash.to_hex());
-                println!("  OwnerPubkey:       {}", rec.pk_owner.to_hex());
+                println!("  OwnerPubkey:       {}", rec.genesis_pk_owner.to_hex());
                 println!("  InviteID:          {}", hex::encode(invite_id.as_bytes()));
                 println!(
                     "  SubmitTokenHash:   {} (register on hogman-registry)",
@@ -612,20 +619,6 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             invite_secret_stdin,
             host,
         } => {
-            let gid = GroupId::from_hex(&group_id)?;
-            let pinned_genesis_hash = EntryHash::from_hex(&genesis_hash)?;
-            if pinned_genesis_hash == EntryHash::ZERO {
-                bail!("--genesis-hash must be a non-zero 64-hex Genesis entry hash");
-            }
-            let pinned_pk_owner = Ed25519PublicKey::from_hex(&pk_owner)?;
-            pinned_pk_owner.validate()?;
-
-            let id_raw = hex::decode(&invite_id).context("invalid hex invite_id")?;
-            let id_arr: [u8; 16] = id_raw
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invite_id must be 16 bytes"))?;
-            let inv_id = InviteId(id_arr);
-
             if !invite_secret_stdin {
                 bail!("pass --invite-secret-stdin and pipe the hex invite_secret on stdin (never put secrets in argv)");
             }
@@ -640,37 +633,16 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             secret_raw.zeroize();
             let invite_secret = InviteSecret::from_bytes(secret_arr);
 
-            let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
-            let master_seed = load_or_init_master_seed(&keychain)?;
-            let sk_transport = derive_pen_transport_key(&master_seed, &gid);
-            let kem = HybridKemKeyPair::generate()?;
-            let ek = kem.public_key()?;
-
-            let submission = InviteSubmission::create(
+            let out = execute_join_with_secret(
+                &state_dir,
+                &group_id,
+                &genesis_hash,
+                &pk_owner,
+                &invite_id,
                 &invite_secret,
-                gid,
-                pinned_genesis_hash,
-                pinned_pk_owner,
-                inv_id,
-                &sk_transport,
-                SigAlg::Ed25519,
-                ek,
+                host,
             )?;
-            let submit_token = invite_secret.submit_token();
-
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "group_id": gid.to_hex(),
-                    "genesis_hash": pinned_genesis_hash.to_hex(),
-                    "pk_owner": pinned_pk_owner.to_hex(),
-                    "invite_id": hex::encode(inv_id.as_bytes()),
-                    "submit_token": hex::encode(submit_token.as_bytes()),
-                    "device_pubkey": sk_transport.public_key().to_hex(),
-                    "is_host": host,
-                    "bind_mac": hex::encode(submission.bind_mac.as_bytes()),
-                }))?
-            );
+            println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
 
@@ -827,8 +799,8 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             rollback_to_seq,
             authority_log,
         } => {
-            let store = ClientStore::open(state_dir)?;
-            let Some(rec) = store.find_by_slug(&pen) else {
+            let mut store = ClientStore::open(state_dir)?;
+            let Some(rec) = store.find_by_slug(&pen).cloned() else {
                 bail!("pen '{pen}' not found");
             };
             eprintln!("Enter 24-word BIP-39 recovery phrase on stdin:");
@@ -846,7 +818,12 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
 
             let loaded_state = match authority_log {
                 Some(ref path) => {
-                    let st = load_authority_state_from_file(path)?;
+                    let st = load_authority_state_from_file_with_pin(
+                        path,
+                        &rec.genesis_hash,
+                        &rec.genesis_pk_owner,
+                        rec.min_owner_epoch,
+                    )?;
                     rec.verify_authority_state(&st)?;
                     Some(st)
                 }
@@ -1027,6 +1004,74 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
+/// Executes Step-2 `hogman join`, creating the MAC-bound [`InviteSubmission`] AND
+/// immediately persisting a pinned [`PenClientRecord`] (`group_id`, `genesis_hash`,
+/// `genesis_pk_owner`, `min_owner_epoch = 1`) into [`ClientStore`] (`#4324 #2c`).
+pub fn execute_join_with_secret(
+    state_dir: &std::path::Path,
+    group_id: &str,
+    genesis_hash: &str,
+    pk_owner: &str,
+    invite_id: &str,
+    invite_secret: &InviteSecret,
+    host: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let gid = GroupId::from_hex(group_id)?;
+    let pinned_genesis_hash = EntryHash::from_hex(genesis_hash)?;
+    if pinned_genesis_hash == EntryHash::ZERO {
+        bail!("--genesis-hash must be a non-zero 64-hex Genesis entry hash");
+    }
+    let pinned_pk_owner = Ed25519PublicKey::from_hex(pk_owner)?;
+    pinned_pk_owner.validate()?;
+
+    let id_raw = hex::decode(invite_id).context("invalid hex invite_id")?;
+    let id_arr: [u8; 16] = id_raw
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invite_id must be 16 bytes"))?;
+    let inv_id = InviteId(id_arr);
+
+    let mut store = ClientStore::open(state_dir.to_path_buf())?;
+    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let master_seed = load_or_init_master_seed(&keychain)?;
+    let sk_transport = derive_pen_transport_key(&master_seed, &gid);
+    let kem = HybridKemKeyPair::generate()?;
+    let ek = kem.public_key()?;
+
+    let submission = InviteSubmission::create(
+        invite_secret,
+        gid,
+        pinned_genesis_hash,
+        pinned_pk_owner,
+        inv_id,
+        &sk_transport,
+        SigAlg::Ed25519,
+        ek,
+    )?;
+    let submit_token = invite_secret.submit_token();
+
+    // Immediately persist the verified Genesis pin into ClientStore before any log sync!
+    let rec = PenClientRecord::new_joined_pin(
+        gid,
+        pinned_genesis_hash,
+        pinned_pk_owner,
+        sk_transport.public_key(),
+    );
+    store.upsert_pen(rec)?;
+    let persisted = store.get_pen(&gid).expect("just upserted");
+
+    Ok(serde_json::json!({
+        "group_id": gid.to_hex(),
+        "genesis_hash": pinned_genesis_hash.to_hex(),
+        "pk_owner": pinned_pk_owner.to_hex(),
+        "min_owner_epoch": persisted.min_owner_epoch,
+        "invite_id": hex::encode(inv_id.as_bytes()),
+        "submit_token": hex::encode(submit_token.as_bytes()),
+        "device_pubkey": sk_transport.public_key().to_hex(),
+        "is_host": host,
+        "bind_mac": hex::encode(submission.bind_mac.as_bytes()),
+    }))
+}
+
 fn load_or_init_master_seed(keychain: &dyn KeychainStore) -> anyhow::Result<[u8; 32]> {
     let slot = KeychainSlot::device_transport_master_seed();
     if let Some(existing) = keychain.load_secret(&slot)? {
@@ -1078,6 +1123,7 @@ fn build_dashboard_snapshot(store: &ClientStore) -> AdminDashboardSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hogman_dag::CanonicalCbor;
 
     #[test]
     fn clap_parses_all_v2_subcommands() {
@@ -1236,7 +1282,27 @@ mod tests {
             "http:// relay must be refused without --allow-insecure-http"
         );
 
-        // Explicit --allow-insecure-http succeeds and pins deterministic GroupId + genesis_hash.
+        // Non-loopback http:// MUST STILL be rejected even with --allow-insecure-http (#4324)!
+        let cli_remote_http_denied = Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "init",
+            "--pen",
+            "myfarm",
+            "--name",
+            "My Farm",
+            "--registry",
+            "http://registry.example.com",
+        ])
+        .unwrap();
+        assert!(
+            run_cli(cli_remote_http_denied).await.is_err(),
+            "non-loopback http:// registry MUST be rejected even with --allow-insecure-http"
+        );
+
+        // Explicit --allow-insecure-http succeeds for loopback and pins deterministic GroupId + genesis_hash.
         let cli_ok = Cli::try_parse_from([
             "hogman",
             "--state-dir",
@@ -1255,22 +1321,164 @@ mod tests {
         .unwrap();
         run_cli(cli_ok).await.expect("init with opt-in succeeds");
 
-        let store = ClientStore::open(dir.clone()).unwrap();
-        let rec = store.find_by_slug("myfarm").expect("pen stored");
+        let mut store = ClientStore::open(dir.clone()).unwrap();
+        let rec = store.find_by_slug("myfarm").expect("pen stored").clone();
         assert_eq!(
             rec.group_id,
             GenesisOp::deterministic_group_id(&rec.pk_owner, &rec.pk_recovery),
             "hogman init must derive deterministic GroupId bound to (pk_owner, pk_recovery)"
         );
         assert_ne!(rec.genesis_hash, EntryHash::ZERO);
+        assert_eq!(rec.min_owner_epoch, 1);
 
         let loaded = store
             .load_pen_authority_log(&rec.group_id)
             .unwrap()
             .expect("genesis log saved");
         loaded
-            .verify_genesis_pin(&rec.genesis_hash, &rec.pk_owner)
+            .verify_genesis_and_epoch_pin(&rec.genesis_hash, &rec.genesis_pk_owner, rec.min_owner_epoch)
             .expect("saved genesis passes pin check");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn join_persists_genesis_pin_and_load_enforces_it_fail_closed() {
+        let mut r = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut r)
+            .expect("rng");
+        let dir = std::env::temp_dir().join(format!("hogman-cli-join-pin-{}", hex::encode(r)));
+
+        let owner_sk = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &owner_sk.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let dev_sk = Ed25519SecretKey::generate().unwrap();
+        let dev_kem = HybridKemKeyPair::generate().unwrap();
+        let dev_ek = dev_kem.public_key().unwrap();
+        let gmk1 = Gmk::generate().unwrap();
+        let make_genesis = |gmk: &Gmk| {
+            UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: 1,
+                prev_hash: EntryHash::ZERO,
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: owner_sk.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::Genesis(Box::new(GenesisOp {
+                    pk_owner: owner_sk.public_key(),
+                    owner_key_alg: SigAlg::Ed25519,
+                    pk_recovery: rec_bundle.pk_recovery,
+                    recovery_key_alg: SigAlg::Ed25519,
+                    ek_recovery: rec_bundle.ek_recovery.clone(),
+                    enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                    initial_device_pubkey: dev_sk.public_key(),
+                    initial_device_key_alg: SigAlg::Ed25519,
+                    initial_device_ek: dev_ek.clone(),
+                    initial_device_pop: sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap(),
+                    initial_device_is_host: false,
+                    initial_device_wrap: wrap_gmk(
+                        gmk,
+                        &dev_ek,
+                        &group_id,
+                        1,
+                        1,
+                        &dev_sk.public_key(),
+                    )
+                    .unwrap(),
+                    recovery_wrap: wrap_gmk(
+                        gmk,
+                        &rec_bundle.ek_recovery,
+                        &group_id,
+                        1,
+                        1,
+                        &rec_bundle.pk_recovery,
+                    )
+                    .unwrap(),
+                    key_commit: compute_key_commit(&group_id, 1, 1, gmk),
+                    directory: encrypt_directory(
+                        gmk,
+                        &group_id,
+                        1,
+                        1,
+                        1,
+                        &owner_sk.public_key(),
+                        &DirectorySnapshot::default(),
+                    )
+                    .unwrap(),
+                    min_sig_alg: SigAlg::Ed25519,
+                    min_wrap_alg: WrapAlg::X25519MlKem768,
+                })),
+            }
+            .sign(&owner_sk)
+            .unwrap()
+        };
+
+        let real_state = AuthorityState::from_genesis(make_genesis(&gmk1)).unwrap();
+        let real_genesis_hash = real_state.genesis_hash();
+        let invite_id = InviteId::generate().unwrap();
+        let invite_secret = InviteSecret::generate().unwrap();
+
+        let join_out = execute_join_with_secret(
+            &dir,
+            &group_id.to_hex(),
+            &real_genesis_hash.to_hex(),
+            &owner_sk.public_key().to_hex(),
+            &hex::encode(invite_id.as_bytes()),
+            &invite_secret,
+            false,
+        )
+        .expect("hogman join must succeed and persist Genesis pin");
+        assert_eq!(join_out["min_owner_epoch"], 1);
+
+        // Verify ClientStore immediately holds the pinned PenClientRecord!
+        let mut store = ClientStore::open(dir.clone()).unwrap();
+        let pinned = store
+            .get_pen(&group_id)
+            .expect("hogman join must immediately persist PenClientRecord pin");
+        assert_eq!(pinned.genesis_hash, real_genesis_hash);
+        assert_eq!(pinned.genesis_pk_owner, owner_sk.public_key());
+        assert_eq!(pinned.min_owner_epoch, 1);
+
+        // Matching Genesis saves and reloads cleanly under the join pin.
+        store
+            .save_pen_authority_log(&real_state)
+            .expect("matching Genesis log passes join pin");
+        let reloaded = store
+            .load_pen_authority_log(&group_id)
+            .expect("load_pen_authority_log passes matching Genesis")
+            .expect("log file exists");
+        assert_eq!(reloaded.genesis_hash(), real_genesis_hash);
+
+        // Swapped Genesis with different genesis_hash under same group_id MUST fail closed!
+        let alt_gmk = Gmk::generate().unwrap();
+        let alt_state = AuthorityState::from_genesis(make_genesis(&alt_gmk)).unwrap();
+        assert_ne!(alt_state.genesis_hash(), real_genesis_hash);
+        assert!(
+            store.save_pen_authority_log(&alt_state).is_err(),
+            "swapped Genesis MUST be rejected by join pin"
+        );
+
+        // Overwriting disk log with swapped Genesis MUST fail closed on load_pen_authority_log!
+        let tampered_log = serde_json::json!({
+            "entries_cbor_hex": [hex::encode(alt_state.entry(1).unwrap().to_canonical_cbor().unwrap())],
+            "checkpoints_cbor_hex": {},
+        });
+        std::fs::write(
+            dir.join("logs").join(format!("{}.json", group_id.to_hex())),
+            serde_json::to_vec(&tampered_log).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            store.load_pen_authority_log(&group_id).is_err(),
+            "tampered disk log violating join pin MUST fail load_pen_authority_log closed"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

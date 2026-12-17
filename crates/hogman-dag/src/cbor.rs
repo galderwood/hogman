@@ -227,6 +227,12 @@ pub fn cbor_u64(v: u64) -> Value {
     Value::Integer(v.into())
 }
 
+/// Constructs an integer CBOR [`Value`] from an `i64`.
+#[inline]
+pub fn cbor_i64(v: i64) -> Value {
+    Value::Integer(v.into())
+}
+
 /// Constructs an integer CBOR [`Value`] from a `u16`.
 #[inline]
 pub fn cbor_u16(v: u16) -> Value {
@@ -332,6 +338,15 @@ pub fn expect_u64(value: &Value) -> Result<u64> {
     };
     u64::try_from(int)
         .map_err(|_| DagError::CanonicalCbor("CBOR integer out of u64 range".to_owned()))
+}
+
+/// Extracts an `i64` from a CBOR [`Value`].
+pub fn expect_i64(value: &Value) -> Result<i64> {
+    let Some(int) = value.as_integer() else {
+        return Err(DagError::CanonicalCbor("expected CBOR integer".to_owned()));
+    };
+    i64::try_from(int)
+        .map_err(|_| DagError::CanonicalCbor("CBOR integer out of i64 range".to_owned()))
 }
 
 /// Extracts a `u16` from a CBOR [`Value`].

@@ -15,8 +15,8 @@ use hogman_dag::{
     InviteSubmission, IssueCertGrantOp, LogOp, RevocationAck, RevocationAckBody, RevokeDeviceOp,
     RotateOwnerOp, RotateRecoveryKeyOp, SigAlg, SignedLogEntry, SubPenAddMemberOp, SubPenId,
     UnsignedLogEntry, WrapAlg, WrapBlobKey, WrappedGmk, compute_key_commit, encrypt_directory,
-    sign_acme_owner_rotate, sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_device_pop,
-    unwrap_gmk, wrap_gmk,
+    sign_acme_owner_rotate, sign_acme_recovery_rotate, sign_acme_subpen_delegation,
+    sign_acme_subpen_grant, sign_device_pop, unwrap_gmk, wrap_gmk,
 };
 use hogman_registry::api::{
     AppendEntryRequest, CommitResponse, CreatePenRequest, HEADER_NONCE, HEADER_PUBKEY,
@@ -1335,6 +1335,14 @@ async fn rotate_recovery_key_spine_survives_checkpoint_compaction_and_30d_gc() {
         &DirectorySnapshot::default(),
     )
     .unwrap();
+    let (ns1_rec_owner_sig, ns1_rec_old_sig) = sign_acme_recovery_rotate(
+        &fx.sk_owner,
+        &fx.recovery.sk_recovery,
+        &fx.group_id,
+        1,
+        2,
+        &rec2.pk_recovery,
+    );
     let e3_rot_rec = UnsignedLogEntry {
         protocol_version: hogman_dag::PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1356,6 +1364,8 @@ async fn rotate_recovery_key_spine_survives_checkpoint_compaction_and_30d_gc() {
             key_commit: kc2,
             recovery_wrap: rw2,
             directory: dir2,
+            ns1_recovery_rotate_owner_sig: ns1_rec_owner_sig,
+            ns1_recovery_rotate_old_sig: ns1_rec_old_sig,
         })),
     }
     .co_sign(&fx.sk_owner, &fx.recovery.sk_recovery)
@@ -1505,6 +1515,14 @@ async fn cold_start_after_30d_gc_reconstructs_from_spine_and_checkpoint() {
         &DirectorySnapshot::default(),
     )
     .unwrap();
+    let (p2_rec_owner_sig, p2_rec_old_sig) = sign_acme_recovery_rotate(
+        &fx2.sk_owner,
+        &fx2.recovery.sk_recovery,
+        &fx2.group_id,
+        1,
+        2,
+        &rec2.pk_recovery,
+    );
     let p2_e3_rot = UnsignedLogEntry {
         protocol_version: hogman_dag::PROTOCOL_VERSION,
         group_id: fx2.group_id,
@@ -1526,6 +1544,8 @@ async fn cold_start_after_30d_gc_reconstructs_from_spine_and_checkpoint() {
             key_commit: kc2,
             recovery_wrap: rw2,
             directory: dir2,
+            ns1_recovery_rotate_owner_sig: p2_rec_owner_sig,
+            ns1_recovery_rotate_old_sig: p2_rec_old_sig,
         })),
     }
     .co_sign(&fx2.sk_owner, &fx2.recovery.sk_recovery)
@@ -1825,6 +1845,7 @@ async fn wrap_upload_hardening_caller_author_binding_and_no_overwrite() {
 
     // Attack path 2b: SubPenAdmin submits IssueCertGrant WITH wraps -> 403!
     let grant_id_2b = GrantId([0xEE; 16]);
+    let grant_exp_2b = now + 86_400;
     let ns1_grant_sig_2b = sign_acme_subpen_grant(
         &admin1.sk,
         &fx.group_id,
@@ -1832,6 +1853,7 @@ async fn wrap_upload_hardening_caller_author_binding_and_no_overwrite() {
         &grant_id_2b,
         &fx.dev1.pk(),
         &dns_commit,
+        grant_exp_2b,
     );
     let e4_issue_grant = UnsignedLogEntry {
         protocol_version: hogman_dag::PROTOCOL_VERSION,
@@ -1851,6 +1873,7 @@ async fn wrap_upload_hardening_caller_author_binding_and_no_overwrite() {
                 subpen_id,
                 dns_scope_commit: dns_commit,
             },
+            expires_at_unix: grant_exp_2b,
             ns1_grant_sig: ns1_grant_sig_2b,
         }),
     }

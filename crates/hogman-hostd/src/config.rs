@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +19,7 @@ use std::time::Duration;
 use hogman_acme::{ShareFqdn, validate_pen_apex};
 use hogman_dag::{Ed25519PublicKey, EntryHash, GroupId, SubPenId};
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 use url::Url;
 
 use crate::sidecar::{
@@ -103,22 +104,38 @@ pub fn current_effective_uid() -> Result<u32> {
     Ok(uid)
 }
 
-/// Verifies that a sensitive local file (`hostd.json` or `host_secret_key_file`) is a
-/// non-symlink regular file with owner-only permissions (`mode & 0o077 == 0`, e.g. `0600`
-/// or `0400`) owned by the current effective UID (`#4322 #11`).
-pub fn verify_private_secret_file(path: &Path) -> Result<()> {
-    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+/// Maximum size accepted when reading a local `hostd.json` config file (`1 MiB`).
+pub const MAX_HOSTD_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Maximum size accepted when reading a local `host_secret_key_file` (`4096 bytes`).
+pub const MAX_HOSTD_KEY_FILE_BYTES: u64 = 4096;
+
+/// Opens a sensitive local file (`hostd.json` or `host_secret_key_file`) atomically with
+/// `O_NOFOLLOW` on Unix (eliminating path-swap TOCTOU), verifies `fstat` (`file.metadata()`)
+/// on the ALREADY-OPEN file descriptor (`is_file()`, `(mode & 0o077) == 0`, and
+/// `uid == current_effective_uid()`), and reads bounded up to `max_bytes` from THAT SAME
+/// open file handle — failing closed without truncation if the file exceeds `max_bytes` (`#4324`).
+pub fn read_private_secret_file(path: &Path, max_bytes: u64) -> Result<String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_nonblock());
+    }
+    let file = opts.open(path).map_err(|err| {
         HostdError::Config(format!(
-            "failed to stat sensitive file {}: {err}",
+            "failed to open sensitive file {} with O_NOFOLLOW: {err}",
             path.display()
         ))
     })?;
-    if meta.file_type().is_symlink() {
-        return Err(HostdError::Config(format!(
-            "refusing symlink for sensitive file {}",
+
+    let meta = file.metadata().map_err(|err| {
+        HostdError::Config(format!(
+            "failed to fstat sensitive file {}: {err}",
             path.display()
-        )));
-    }
+        ))
+    })?;
     if !meta.file_type().is_file() {
         return Err(HostdError::Config(format!(
             "sensitive path {} must be a regular file",
@@ -147,24 +164,48 @@ pub fn verify_private_secret_file(path: &Path) -> Result<()> {
         }
     }
 
-    Ok(())
+    let limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).map_err(|err| {
+        HostdError::Config(format!(
+            "failed to read sensitive file {}: {err}",
+            path.display()
+        ))
+    })?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(HostdError::Config(format!(
+            "sensitive file {} exceeds maximum allowed size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+
+    String::from_utf8(bytes).map_err(|err| {
+        HostdError::Config(format!(
+            "sensitive file {} is not valid UTF-8: {err}",
+            path.display()
+        ))
+    })
+}
+
+/// Returns `true` iff `url`'s host is strictly a local loopback host
+/// (`127.0.0.0/8`, `::1`, or `localhost`).
+pub fn is_loopback_control_plane_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
 }
 
 /// Validates a remote control-plane URL (`registry_url`, `allowed_relay_urls`),
-/// refusing plaintext `http://` unless `allow_insecure_http` is explicitly enabled (`#4322 #12`).
+/// refusing plaintext `http://` unless `allow_insecure_http` is explicitly enabled AND the
+/// target host is strictly loopback (`127.0.0.1`, `::1`, `localhost`) (`#4322 #12`, `#4324`).
 pub fn validate_control_plane_url(
     label: &str,
     url: &Url,
     allow_insecure_http: bool,
 ) -> Result<()> {
-    let scheme_ok =
-        url.scheme() == "https" || (allow_insecure_http && url.scheme() == "http");
-    if !scheme_ok {
-        return Err(HostdError::Config(format!(
-            "{label} must use https:// (got {}://; enable allow_insecure_http explicitly for local tests)",
-            url.scheme()
-        )));
-    }
     if url.host_str().is_none() {
         return Err(HostdError::Config(format!("{label} missing host")));
     }
@@ -173,7 +214,24 @@ pub fn validate_control_plane_url(
             "{label} must not embed username/password credentials"
         )));
     }
-    Ok(())
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if allow_insecure_http => {
+            if !is_loopback_control_plane_host(url) {
+                return Err(HostdError::Config(format!(
+                    "{label} plaintext http:// is restricted strictly to loopback hosts (127.0.0.1, ::1, localhost) even with allow_insecure_http"
+                )));
+            }
+            warn!(
+                label,
+                "allow_insecure_http enabled for loopback plaintext http:// control-plane URL; do not use in production"
+            );
+            Ok(())
+        }
+        other => Err(HostdError::Config(format!(
+            "{label} must use https:// (got {other}://; enable allow_insecure_http explicitly for local loopback tests)"
+        ))),
+    }
 }
 
 /// Default per-peer concurrent HTTP/WebSocket stream ceiling.
@@ -394,12 +452,12 @@ pub fn validate_upstream_target(target: &UpstreamTarget, policy: &UpstreamPolicy
         }
         UpstreamTarget::Game { target, .. } => {
             let port = target.port();
-            if port < GAME_PORT_MIN {
-                return Err(HostdError::Config(format!(
-                    "Game target port {port} is privileged/invalid; must be in {GAME_PORT_MIN}..=65535"
-                )));
-            }
-            if GAME_PORT_DENYLIST.contains(&port) {
+            if is_denied_game_port(port) {
+                if port < GAME_PORT_MIN {
+                    return Err(HostdError::Config(format!(
+                        "Game target port {port} is privileged/invalid; must be in {GAME_PORT_MIN}..=65535"
+                    )));
+                }
                 return Err(HostdError::Config(format!(
                     "Game target port {port} is forbidden by the D-92 sensitive-service denylist"
                 )));
@@ -498,12 +556,15 @@ pub struct HostdConfig {
     /// secret key (e.g. Docker secret `/run/secrets/hostd_key` in sealed sidecar mode).
     #[serde(default)]
     pub host_secret_key_file: Option<PathBuf>,
-    /// Optional pinned Genesis entry hash verified fail-closed on startup and sync (`#4322 #1`).
+    /// Mandatory pinned Genesis entry hash verified fail-closed on startup and sync (`#4324 #2b`).
     #[serde(default)]
     pub pinned_genesis_hash: Option<EntryHash>,
-    /// Optional pinned Genesis `pk_owner` verified alongside `pinned_genesis_hash` (`#4322 #1`).
+    /// Mandatory pinned Genesis `pk_owner` verified alongside `pinned_genesis_hash` (`#4324 #2b`).
     #[serde(default)]
     pub pinned_pk_owner: Option<Ed25519PublicKey>,
+    /// Monotonic minimum `owner_epoch` floor enforced on startup and sync (`>= 1`, default `1`, `#4324 #3`).
+    #[serde(default = "default_min_owner_epoch")]
+    pub min_owner_epoch: u64,
     /// Authoritative list of allowed relay URLs for `hogman-net`.
     #[serde(default)]
     pub allowed_relay_urls: Vec<Url>,
@@ -553,6 +614,10 @@ pub struct HostdConfig {
     pub http_header_timeout_ms: u64,
 }
 
+const fn default_min_owner_epoch() -> u64 {
+    1
+}
+
 const fn default_max_streams_per_peer() -> usize {
     DEFAULT_MAX_STREAMS_PER_PEER
 }
@@ -578,6 +643,7 @@ impl fmt::Debug for HostdConfig {
             .field("host_secret_key_file", &self.host_secret_key_file)
             .field("pinned_genesis_hash", &self.pinned_genesis_hash)
             .field("pinned_pk_owner", &self.pinned_pk_owner)
+            .field("min_owner_epoch", &self.min_owner_epoch)
             .field("allowed_relay_urls", &self.allowed_relay_urls)
             .field("allow_relay_disabled", &self.allow_relay_disabled)
             .field("allow_insecure_http", &self.allow_insecure_http)
@@ -599,16 +665,11 @@ impl HostdConfig {
         Ok(cfg)
     }
 
-    /// Loads a local JSON `HostdConfig` file after verifying `0600`/`0400` + owner UID
-    /// without running `validate()` yet (for CLI flag overrides such as `--key-file` or `sidecar`).
+    /// Loads a local JSON `HostdConfig` file atomically via `O_NOFOLLOW` + `fstat` (`0600`/`0400`,
+    /// owner UID, 1 MiB cap) without running `validate()` yet (for CLI flag overrides such as
+    /// `--key-file` or `sidecar`).
     pub fn load_from_file_unvalidated(path: &Path) -> Result<Self> {
-        verify_private_secret_file(path)?;
-        let raw = std::fs::read_to_string(path).map_err(|err| {
-            HostdError::Config(format!(
-                "failed to read hostd config {}: {err}",
-                path.display()
-            ))
-        })?;
+        let raw = read_private_secret_file(path, MAX_HOSTD_CONFIG_FILE_BYTES)?;
         serde_json::from_str(&raw).map_err(|err| {
             HostdError::Config(format!(
                 "failed to parse hostd config {}: {err}",
@@ -662,27 +723,37 @@ impl HostdConfig {
         Ok(())
     }
 
-    /// Returns the configured `(pinned_genesis_hash, pinned_pk_owner)` pair when both are set.
-    pub fn pinned_genesis(&self) -> Option<(EntryHash, Ed25519PublicKey)> {
-        match (self.pinned_genesis_hash, self.pinned_pk_owner) {
-            (Some(hash), Some(pk)) => Some((hash, pk)),
-            _ => None,
+    /// Returns the mandatory validated `(pinned_genesis_hash, pinned_pk_owner)` pin pair,
+    /// failing closed if either field is missing, zero, or invalid (`#4324 #2b`).
+    pub fn pinned_genesis(&self) -> Result<(EntryHash, Ed25519PublicKey)> {
+        let Some(hash) = self.pinned_genesis_hash else {
+            return Err(HostdError::Config(
+                "pinned_genesis_hash is mandatory and must be configured".to_owned(),
+            ));
+        };
+        if hash == EntryHash::ZERO {
+            return Err(HostdError::Config(
+                "pinned_genesis_hash must be non-zero".to_owned(),
+            ));
         }
+        let Some(pk) = self.pinned_pk_owner else {
+            return Err(HostdError::Config(
+                "pinned_pk_owner is mandatory and must be configured".to_owned(),
+            ));
+        };
+        pk.validate()
+            .map_err(|err| HostdError::Config(format!("invalid pinned_pk_owner: {err}")))?;
+        Ok((hash, pk))
     }
 
-    /// Parses the 32-byte host secret key seed from `host_secret_key_file` (enforcing
-    /// `0600`/`0400` + owner UID) or inline `host_secret_key_hex`.
+    /// Parses the 32-byte host secret key seed from `host_secret_key_file` (opened atomically
+    /// with `O_NOFOLLOW` + `fstat` `0600`/`0400` + owner UID + 4096 B cap) or inline
+    /// `host_secret_key_hex`.
     pub fn secret_key_bytes(&self) -> Result<[u8; 32]> {
         let inline_trimmed = self.host_secret_key_hex.trim();
         let hex_source = match (&self.host_secret_key_file, inline_trimmed.is_empty()) {
             (Some(key_path), true) => {
-                verify_private_secret_file(key_path)?;
-                std::fs::read_to_string(key_path).map_err(|err| {
-                    HostdError::Config(format!(
-                        "failed to read host_secret_key_file {}: {err}",
-                        key_path.display()
-                    ))
-                })?
+                read_private_secret_file(key_path, MAX_HOSTD_KEY_FILE_BYTES)?
             }
             (Some(_), false) => {
                 return Err(HostdError::Config(
@@ -730,24 +801,22 @@ impl HostdConfig {
             .map_err(|err| HostdError::Config(format!("invalid pen_apex: {err}")))?;
         let _ = self.secret_key_bytes()?;
 
-        match (self.pinned_genesis_hash, self.pinned_pk_owner) {
-            (Some(hash), Some(pk)) => {
-                if hash == EntryHash::ZERO {
-                    return Err(HostdError::Config(
-                        "pinned_genesis_hash must be non-zero".to_owned(),
-                    ));
-                }
-                pk.validate().map_err(|err| {
-                    HostdError::Config(format!("invalid pinned_pk_owner: {err}"))
-                })?;
-            }
-            (None, None) => {}
-            _ => {
-                return Err(HostdError::Config(
-                    "pinned_genesis_hash and pinned_pk_owner must either both be set or both omitted"
-                        .to_owned(),
-                ));
-            }
+        let _ = self.pinned_genesis()?;
+        if self.min_owner_epoch < 1 {
+            return Err(HostdError::Config(
+                "min_owner_epoch must be >= 1".to_owned(),
+            ));
+        }
+
+        if self.allow_insecure_http
+            || self
+                .registry_watch
+                .as_ref()
+                .is_some_and(|w| w.allow_insecure_http)
+        {
+            warn!(
+                "allow_insecure_http is enabled; plaintext http:// control-plane URLs are restricted strictly to loopback hosts and must not be used in production"
+            );
         }
 
         if self.allowed_relay_urls.is_empty() && !self.allow_relay_disabled {
@@ -974,13 +1043,15 @@ mod tests {
     }
 
     fn base_test_config(key_hex: &str) -> HostdConfig {
+        let owner_pk = hogman_dag::Ed25519SecretKey::from_bytes([0x55u8; 32]).public_key();
         HostdConfig {
             group_id: GroupId([0x11; 32]),
             pen_apex: "pens.example".to_owned(),
             host_secret_key_hex: key_hex.to_owned(),
             host_secret_key_file: None,
-            pinned_genesis_hash: None,
-            pinned_pk_owner: None,
+            pinned_genesis_hash: Some(EntryHash([0xAA; 32])),
+            pinned_pk_owner: Some(owner_pk),
+            min_owner_epoch: 1,
             allowed_relay_urls: vec![Url::parse("https://relay.example").unwrap()],
             allow_relay_disabled: false,
             allow_insecure_http: false,
@@ -1005,7 +1076,45 @@ mod tests {
     }
 
     #[test]
-    fn refuses_plaintext_http_control_plane_urls_by_default() {
+    fn mandatory_genesis_pin_and_min_owner_epoch_fail_closed() {
+        let key_hex = hex::encode([0x21u8; 32]);
+        let base = base_test_config(&key_hex);
+        assert!(base.validate().is_ok());
+        assert!(base.pinned_genesis().is_ok());
+
+        // (None, None) MUST fail closed!
+        let mut missing_both = base.clone();
+        missing_both.pinned_genesis_hash = None;
+        missing_both.pinned_pk_owner = None;
+        assert!(
+            missing_both.validate().is_err(),
+            "(None, None) Genesis pin MUST fail HostdConfig::validate() closed"
+        );
+        assert!(missing_both.pinned_genesis().is_err());
+
+        // Missing genesis_hash alone fails closed.
+        let mut missing_hash = base.clone();
+        missing_hash.pinned_genesis_hash = None;
+        assert!(missing_hash.validate().is_err());
+
+        // Missing pk_owner alone fails closed.
+        let mut missing_pk = base.clone();
+        missing_pk.pinned_pk_owner = None;
+        assert!(missing_pk.validate().is_err());
+
+        // Zero genesis_hash fails closed.
+        let mut zero_hash = base.clone();
+        zero_hash.pinned_genesis_hash = Some(EntryHash::ZERO);
+        assert!(zero_hash.validate().is_err());
+
+        // min_owner_epoch == 0 fails closed.
+        let mut zero_epoch = base.clone();
+        zero_epoch.min_owner_epoch = 0;
+        assert!(zero_epoch.validate().is_err());
+    }
+
+    #[test]
+    fn refuses_plaintext_http_control_plane_urls_by_default_and_restricts_opt_in_to_loopback() {
         let key_hex = hex::encode([0x22u8; 32]);
         let mut cfg = base_test_config(&key_hex);
         assert!(cfg.validate().is_ok());
@@ -1020,11 +1129,44 @@ mod tests {
             Url::parse("http://127.0.0.1:8080").unwrap();
         assert!(cfg_reg.validate().is_err());
 
-        // Explicit opt-in permits http:// for local tests.
+        // Explicit opt-in permits loopback http:// (127.0.0.1, ::1, localhost) for local tests.
         cfg.allow_insecure_http = true;
+        assert!(cfg.validate().is_ok());
+        cfg.allowed_relay_urls = vec![
+            Url::parse("http://127.0.0.1:3340").unwrap(),
+            Url::parse("http://[::1]:3340").unwrap(),
+            Url::parse("http://localhost:3340").unwrap(),
+        ];
         assert!(cfg.validate().is_ok());
         cfg_reg.allow_insecure_http = true;
         assert!(cfg_reg.validate().is_ok());
+
+        // Non-loopback http:// MUST STILL be rejected even when allow_insecure_http=true (#4324)!
+        for non_loopback in [
+            "http://registry.example.com",
+            "http://192.168.1.10:8080",
+            "http://10.0.0.5:8080",
+            "http://0.0.0.0:8080",
+            "http://localhost.example.com:8080",
+        ] {
+            let mut bad_reg = base_test_config(&key_hex);
+            bad_reg.allow_insecure_http = true;
+            bad_reg.registry_watch.as_mut().unwrap().allow_insecure_http = true;
+            bad_reg.registry_watch.as_mut().unwrap().registry_url =
+                Url::parse(non_loopback).unwrap();
+            assert!(
+                bad_reg.validate().is_err(),
+                "non-loopback {non_loopback} MUST be rejected even with allow_insecure_http=true"
+            );
+
+            let mut bad_relay = base_test_config(&key_hex);
+            bad_relay.allow_insecure_http = true;
+            bad_relay.allowed_relay_urls = vec![Url::parse(non_loopback).unwrap()];
+            assert!(
+                bad_relay.validate().is_err(),
+                "non-loopback relay {non_loopback} MUST be rejected even with allow_insecure_http=true"
+            );
+        }
     }
 
     #[test]
@@ -1123,11 +1265,27 @@ mod tests {
         std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(HostdConfig::load_from_file(&cfg_path).is_err());
 
-        // Restore 0600 on hostd.json; symlink to hostd.json must fail closed!
+        // Restore 0600 on hostd.json; symlink to hostd.json must fail closed via O_NOFOLLOW!
         std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let symlink_cfg = dir.join("hostd-link.json");
         std::os::unix::fs::symlink(&cfg_path, &symlink_cfg).unwrap();
         assert!(HostdConfig::load_from_file(&symlink_cfg).is_err());
+
+        // Symlink to key file must also fail closed via O_NOFOLLOW!
+        let symlink_key = dir.join("hostd-key-link");
+        std::os::unix::fs::symlink(&key_path, &symlink_key).unwrap();
+        assert!(read_private_secret_file(&symlink_key, MAX_HOSTD_KEY_FILE_BYTES).is_err());
+
+        // Oversized key file (> MAX_HOSTD_KEY_FILE_BYTES) must fail closed without truncation!
+        let oversized_key = dir.join("oversized_key");
+        std::fs::write(&oversized_key, "a".repeat((MAX_HOSTD_KEY_FILE_BYTES as usize) + 1))
+            .unwrap();
+        std::fs::set_permissions(&oversized_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_private_secret_file(&oversized_key, MAX_HOSTD_KEY_FILE_BYTES).is_err());
+
+        // Directory path must fail closed (not a regular file).
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(read_private_secret_file(&dir, MAX_HOSTD_CONFIG_FILE_BYTES).is_err());
 
         // Restore writable mode on key_path before cleanup.
         let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));

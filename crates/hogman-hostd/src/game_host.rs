@@ -34,7 +34,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::acl::{AclController, AclScope, HOSTD_CLOSE_CODE_REVOKED};
-use crate::config::{GameProtocol, ShareConfig, UpstreamTarget};
+use crate::config::{
+    GAME_PORT_MIN, GameProtocol, ShareConfig, UpstreamTarget, is_denied_game_port,
+};
 use crate::http_proxy::CancellableIrohBiStream;
 use crate::ssrf::{UpstreamPolicy, validate_upstream_ip};
 use crate::{HostdError, Result};
@@ -84,25 +86,33 @@ impl GameHostServer {
         })
     }
 
-    /// Registers a locally configured game share (`UpstreamTarget::Game`).
+    /// Registers a locally configured game share (`UpstreamTarget::Game`), directly
+    /// enforcing V1 D-92 unprivileged/denylisted game port checks and `UpstreamPolicy`
+    /// loopback/LAN restrictions (`#4324`).
     ///
     /// Non-game shares are ignored cleanly.
     pub fn register_share(&self, share: &ShareConfig) -> Result<()> {
         let UpstreamTarget::Game { protocol, target } = share.target else {
             return Ok(());
         };
-        let canonical_ip = validate_upstream_ip(target.ip(), &self.upstream_policy)?;
-        if target.port() == 0 {
-            return Err(HostdError::Config(
-                "game share target port must be non-zero".to_owned(),
-            ));
+        let port = target.port();
+        if is_denied_game_port(port) {
+            if port < GAME_PORT_MIN {
+                return Err(HostdError::Config(format!(
+                    "game share target port {port} is privileged/invalid; must be in {GAME_PORT_MIN}..=65535"
+                )));
+            }
+            return Err(HostdError::Config(format!(
+                "game share target port {port} is forbidden by the D-92 sensitive-service denylist"
+            )));
         }
+        let canonical_ip = validate_upstream_ip(target.ip(), &self.upstream_policy)?;
         let fqdn = share.fqdn.trim().to_ascii_lowercase();
         let route = Arc::new(GameShareRoute {
             fqdn: fqdn.clone(),
             scope: AclScope::from(&share.scope),
             protocol,
-            target: SocketAddr::new(canonical_ip, target.port()),
+            target: SocketAddr::new(canonical_ip, port),
         });
         self.shares.insert(fqdn, route);
         Ok(())
@@ -499,5 +509,145 @@ async fn bridge_udp_datagrams(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{SetCookieGuardMode, ShareScope};
+    use crate::ssrf::IdentityHeaderConfig;
+    use hogman_dag::{
+        AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
+        GenesisOp, Gmk, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
+        WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+    };
+
+    fn test_acl() -> Arc<AclController> {
+        let owner_sk = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rec) = GeneratedRecoveryBundle::generate_for_genesis(
+            &owner_sk.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let host_sk = Ed25519SecretKey::generate().unwrap();
+        let host_pk = host_sk.public_key();
+        let host_kem = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+        let host_ek = host_kem.public_key().unwrap();
+        let host_pop = sign_device_pop(&host_sk, &group_id, &host_ek).unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_sk.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec.ek_recovery.clone(),
+                enc_dk_recovery: rec.enc_dk_recovery.clone(),
+                initial_device_pubkey: host_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: host_ek.clone(),
+                initial_device_pop: host_pop,
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_pk).unwrap(),
+                recovery_wrap: wrap_gmk(&gmk, &rec.ek_recovery, &group_id, 1, 1, &rec.pk_recovery)
+                    .unwrap(),
+                key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+                directory: encrypt_directory(
+                    &gmk,
+                    &group_id,
+                    1,
+                    1,
+                    1,
+                    &owner_sk.public_key(),
+                    &DirectorySnapshot::default(),
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        let state = AuthorityState::from_genesis(genesis).unwrap();
+        AclController::new(state, host_pk, Some(host_sk)).unwrap()
+    }
+
+    fn game_share(addr: SocketAddr) -> ShareConfig {
+        ShareConfig {
+            fqdn: "mc--mypen.pens.example".to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Game {
+                protocol: GameProtocol::TcpUdp,
+                target: addr,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        }
+    }
+
+    #[test]
+    fn register_share_enforces_d92_game_ports_and_loopback_policy_directly() {
+        let acl = test_acl();
+        let server = GameHostServer::new(Arc::clone(&acl), UpstreamPolicy::default());
+
+        // Privileged ports (< 1024) must fail closed directly in register_share.
+        for port in [0u16, 22, 80, 443, 1023] {
+            let share = game_share(SocketAddr::from(([127, 0, 0, 1], port)));
+            assert!(
+                server.register_share(&share).is_err(),
+                "privileged port {port} must be rejected directly by GameHostServer::register_share"
+            );
+        }
+
+        // D-92 denylisted administrative/database ports must fail closed directly in register_share.
+        for port in [2375u16, 2376, 3306, 5432, 6379, 6443, 27017] {
+            let share = game_share(SocketAddr::from(([127, 0, 0, 1], port)));
+            assert!(
+                server.register_share(&share).is_err(),
+                "D-92 denylisted port {port} must be rejected directly by GameHostServer::register_share"
+            );
+        }
+
+        // LAN target rejected when allow_lan_upstreams = false (default).
+        let lan_share = game_share(SocketAddr::from(([192, 168, 1, 42], 25565)));
+        assert!(
+            server.register_share(&lan_share).is_err(),
+            "LAN game target must be rejected when allow_lan_upstreams = false"
+        );
+        assert_eq!(server.share_count(), 0);
+
+        // Legitimate loopback unprivileged game port succeeds.
+        let ok_share = game_share(SocketAddr::from(([127, 0, 0, 1], 25565)));
+        server
+            .register_share(&ok_share)
+            .expect("valid loopback game port must register cleanly");
+        assert_eq!(server.share_count(), 1);
+
+        // LAN target succeeds when allow_lan_upstreams = true (still rejecting D-92 ports!).
+        let lan_server = GameHostServer::new(
+            acl,
+            UpstreamPolicy {
+                allow_lan_upstreams: true,
+                allow_public_upstreams: false,
+            },
+        );
+        assert!(lan_server.register_share(&lan_share).is_ok());
+        assert!(
+            lan_server
+                .register_share(&game_share(SocketAddr::from(([192, 168, 1, 42], 5432))))
+                .is_err(),
+            "D-92 port must still be rejected even with allow_lan_upstreams = true"
+        );
     }
 }

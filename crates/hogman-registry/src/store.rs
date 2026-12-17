@@ -15,8 +15,9 @@ use dashmap::DashMap;
 use hogman_dag::{
     AuthorityState, CanonicalCbor, CertGrantScope, CheckpointBlob, DnsScopeCommit,
     Ed25519PublicKey, EntryHash, EquivocationOutcome, GrantId, GroupId, INVITE_POP_DOMAIN,
-    InviteId, InviteSubmission, LogOp, RevocationAck, SignedLogEntry, StrictV2Verifier,
-    SubmitToken, SubmitTokenHash, WrapBlobKey, WrappedGmk, verify_device_pop, verify_submit_token,
+    InviteId, InviteSubmission, KeyRotationProof, LogOp, RevocationAck, SignedLogEntry,
+    StrictV2Verifier, SubmitToken, SubmitTokenHash, WrapBlobKey, WrappedGmk, verify_device_pop,
+    verify_submit_token,
 };
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,17 @@ use crate::{
 
 /// Maximum TTL allowed when registering a 2-step invite (7 days).
 pub const MAX_INVITE_TTL_SECS: u64 = 7 * 86_400;
+
+/// Default maximum number of entries returned per page on `GET /v2/pens/{group_id}/entries`.
+pub const DEFAULT_ENTRIES_PAGE_LIMIT: usize = 200;
+
+/// Maximum `limit` accepted per page on `GET /v2/pens/{group_id}/entries`.
+pub const MAX_ENTRIES_PAGE_LIMIT: usize = 500;
+
+/// Cumulative serialized entry byte budget per page (`4 MiB`) so clients with an `8 MiB`
+/// response cap can always paginate through arbitrary gaps (`#4324`).
+/// Always includes at least 1 entry when available so forward progress is guaranteed.
+pub const MAX_ENTRIES_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Broadcast channel capacity per pen for live SSE watch subscribers.
 const WATCH_BROADCAST_CAPACITY: usize = 256;
@@ -161,7 +173,7 @@ pub struct CommitOutcome {
     pub ns1_notices: Vec<Ns1RevokeNotice>,
 }
 
-/// Authoritative pen sync response for `GET /v2/pens/{group_id}/entries`.
+/// Authoritative paginated pen sync response for `GET /v2/pens/{group_id}/entries`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PenEntriesSnapshot {
     pub group_id: String,
@@ -175,7 +187,14 @@ pub struct PenEntriesSnapshot {
     pub pinned_relay_url: String,
     pub allowed_relay_urls: Vec<String>,
     pub entries: Vec<StoredLogEntry>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_since_seq: u64,
 }
+
+/// Wire response type alias for `GET /v2/pens/{group_id}/entries`.
+pub type EntriesResponse = PenEntriesSnapshot;
 
 /// Result of `gc_expired(now_unix)` reporting deleted row counts per table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -217,11 +236,33 @@ pub struct VerifyAcmeGrantRequest {
     pub expected_dns_scope_commit: Option<String>,
 }
 
+/// Single ordered key-rotation step in [`VerifyAcmeGrantResponse`] linking Genesis root
+/// keys (`genesis_pk_owner`, `genesis_pk_recovery`) to the active `(pk_owner, pk_recovery)`
+/// (`#4324 #4`), matching Go `challenge-dns` (`DisallowUnknownFields()`) byte-for-byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyAcmeKeyRotation {
+    pub kind: String, // "owner" or "recovery"
+    pub owner_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_pk_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_sig: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_pk_recovery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_sig: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_recovery_sig: Option<String>,
+}
+
 /// Response payload for live `POST /internal/v2/verify-acme-grant` (`ns1` role ONLY).
 ///
 /// Matches Go `challenge-dns` `VerifyACMEGrantResponse` (which enables
-/// `DisallowUnknownFields()`) 100% byte-for-byte, carrying zero-CBOR Ed25519
-/// cryptographic authorization evidence (`#4322 #3`).
+/// `DisallowUnknownFields()`) 100% byte-for-byte, carrying Genesis-anchored zero-CBOR
+/// Ed25519 cryptographic authorization evidence + ordered key rotation proofs (`#4322 #3`, `#4324 #4`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifyAcmeGrantResponse {
@@ -231,6 +272,12 @@ pub struct VerifyAcmeGrantResponse {
     pub reason: Option<String>,
     #[serde(default)]
     pub owner_epoch: u64,
+    #[serde(default)]
+    pub recovery_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_pk_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_pk_recovery: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pk_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,13 +285,15 @@ pub struct VerifyAcmeGrantResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer_pubkey: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_sig: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subpen_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_sig: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_rotate_sig: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_rotations: Vec<VerifyAcmeKeyRotation>,
 }
 
 impl VerifyAcmeGrantResponse {
@@ -254,13 +303,17 @@ impl VerifyAcmeGrantResponse {
             tier,
             reason: Some(reason.into()),
             owner_epoch: 0,
+            recovery_epoch: 0,
+            genesis_pk_owner: None,
+            genesis_pk_recovery: None,
             pk_owner: None,
             pk_recovery: None,
             issuer_pubkey: None,
+            expires_at_unix: None,
             grant_sig: None,
             subpen_id: None,
             delegation_sig: None,
-            owner_rotate_sig: None,
+            key_rotations: Vec::new(),
         }
     }
 }
@@ -1174,19 +1227,55 @@ impl RegistryStore {
         Ok((delta, notice))
     }
 
-    /// Returns active log entries (`superseded_at IS NULL`, `seq > since_seq`) alongside
-    /// authoritative `allowed_relay_urls` (`[pinned_relay]` for Free, full fleet for Paid/Work)
-    /// and `plan_tier`.
+    /// Returns a paginated slice of active log entries (`superseded_at IS NULL`, `seq > since_seq`)
+    /// using the default page limit ([`DEFAULT_ENTRIES_PAGE_LIMIT`]) and byte budget
+    /// ([`MAX_ENTRIES_PAGE_BYTES`]), alongside authoritative `allowed_relay_urls` and `plan_tier`.
     pub fn get_active_entries(
         &self,
         group_id: GroupId,
         since_seq: u64,
+    ) -> Result<PenEntriesSnapshot> {
+        self.get_active_entries_paginated(group_id, since_seq, None)
+    }
+
+    /// Returns a paginated slice of active log entries (`superseded_at IS NULL`, `seq > since_seq`)
+    /// bounded by `limit` (default [`DEFAULT_ENTRIES_PAGE_LIMIT`], max [`MAX_ENTRIES_PAGE_LIMIT`],
+    /// `0` rejected with `400 Bad Request`) and cumulative payload byte budget
+    /// ([`MAX_ENTRIES_PAGE_BYTES`]) (`#4324`).
+    pub fn get_active_entries_paginated(
+        &self,
+        group_id: GroupId,
+        since_seq: u64,
+        limit: Option<usize>,
+    ) -> Result<PenEntriesSnapshot> {
+        self.get_active_entries_with_budget(group_id, since_seq, limit, MAX_ENTRIES_PAGE_BYTES)
+    }
+
+    /// Paginated active entries query with an explicit cumulative byte budget (always includes
+    /// at least 1 entry when available so catch-up is guaranteed to make forward progress).
+    pub fn get_active_entries_with_budget(
+        &self,
+        group_id: GroupId,
+        since_seq: u64,
+        limit: Option<usize>,
+        max_page_bytes: usize,
     ) -> Result<PenEntriesSnapshot> {
         let since_seq_i64 = i64::try_from(since_seq).map_err(|_| {
             RegistryError::BadRequest(
                 "since_seq exceeds maximum supported value (i64::MAX)".to_owned(),
             )
         })?;
+        let effective_limit = match limit {
+            Some(0) => {
+                return Err(RegistryError::BadRequest(
+                    "limit must be at least 1".to_owned(),
+                ));
+            }
+            Some(n) => n.min(MAX_ENTRIES_PAGE_LIMIT),
+            None => DEFAULT_ENTRIES_PAGE_LIMIT,
+        };
+        let fetch_limit_i64 = (effective_limit as i64) + 1;
+
         let pen_arc = self
             .pens
             .get(&group_id)
@@ -1194,16 +1283,17 @@ impl RegistryStore {
             .ok_or(RegistryError::PenNotFound)?;
 
         let pen = pen_arc.read().expect("pen rwlock poisoned");
-        let entries = {
+        let (entries, has_more) = {
             let conn = self.db.lock().expect("sqlite lock poisoned");
             let mut stmt = conn.prepare(
                 "SELECT seq, owner_epoch, entry_hash, is_spine, cbor_bytes
                  FROM log_entries
                  WHERE group_id = ?1 AND is_rolled_back = 0 AND superseded_at IS NULL AND seq > ?2
-                 ORDER BY seq ASC",
+                 ORDER BY seq ASC
+                 LIMIT ?3",
             )?;
             let rows = stmt.query_map(
-                params![group_id.as_bytes().as_slice(), since_seq_i64],
+                params![group_id.as_bytes().as_slice(), since_seq_i64, fetch_limit_i64],
                 |r| {
                     let seq: i64 = r.get(0)?;
                     let owner_epoch: i64 = r.get(1)?;
@@ -1219,9 +1309,34 @@ impl RegistryStore {
                     })
                 },
             )?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
+
+            let mut out = Vec::with_capacity(effective_limit.min(256));
+            let mut more = false;
+            let mut page_bytes: usize = 0;
+
+            for row_res in rows {
+                let entry = row_res?;
+                if out.len() >= effective_limit {
+                    more = true;
+                    break;
+                }
+                // Conservative serialized JSON size of this StoredLogEntry element.
+                let entry_bytes = entry
+                    .entry_cbor_hex
+                    .len()
+                    .saturating_add(entry.entry_hash.len())
+                    .saturating_add(192);
+                if !out.is_empty() && page_bytes.saturating_add(entry_bytes) > max_page_bytes {
+                    more = true;
+                    break;
+                }
+                page_bytes = page_bytes.saturating_add(entry_bytes);
+                out.push(entry);
+            }
+            (out, more)
         };
 
+        let next_since_seq = entries.last().map_or(since_seq, |e| e.seq);
         let allowed_relay_urls = self.allowed_relay_urls_for(pen.plan_tier, &pen.pinned_relay_url);
         Ok(PenEntriesSnapshot {
             group_id: group_id.to_hex(),
@@ -1235,6 +1350,8 @@ impl RegistryStore {
             pinned_relay_url: pen.pinned_relay_url.clone(),
             allowed_relay_urls,
             entries,
+            has_more,
+            next_since_seq,
         })
     }
 
@@ -1684,11 +1801,24 @@ impl RegistryStore {
         })
     }
 
-    /// Live ACME grant verification (`POST /internal/v2/verify-acme-grant`, `ns1` role ONLY).
+    /// Live ACME grant verification (`POST /internal/v2/verify-acme-grant`, `ns1` role ONLY)
+    /// using the current wall-clock Unix timestamp.
     /// Zero positive caching — evaluates directly against live persisted [`AuthorityState`].
     pub fn verify_acme_grant_live(
         &self,
         req: &VerifyAcmeGrantRequest,
+    ) -> Result<VerifyAcmeGrantResponse> {
+        self.verify_acme_grant_live_at(req, unix_now_secs())
+    }
+
+    /// Live ACME grant verification at explicit wall-clock `now_unix` (`#4324 #4`), enforcing
+    /// mandatory positive `expires_at_unix > now_unix` fail-closed and returning the complete
+    /// Genesis-anchored zero-CBOR cryptographic proof bundle (`genesis_pk_owner`,
+    /// `genesis_pk_recovery`, ordered `key_rotations`, `expires_at_unix`, `grant_sig`, etc.).
+    pub fn verify_acme_grant_live_at(
+        &self,
+        req: &VerifyAcmeGrantRequest,
+        now_unix: i64,
     ) -> Result<VerifyAcmeGrantResponse> {
         let group_id = GroupId(decode_lower_hex_fixed::<32>(&req.group_id, "group_id")?);
         let host_pubkey =
@@ -1753,6 +1883,12 @@ impl RegistryStore {
         if grant.owner_epoch != state.owner_epoch() {
             return deny("grant_id was issued in a superseded owner_epoch");
         }
+        if grant.expires_at_unix <= 0 {
+            return deny("grant expires_at_unix must be positive");
+        }
+        if grant.expires_at_unix <= now_unix {
+            return deny("grant_id has expired");
+        }
         if !state.is_host_active(&host_pubkey) {
             return deny("host_pubkey is not an active compliant host");
         }
@@ -1812,21 +1948,69 @@ impl RegistryStore {
             Ok(bundle) => bundle,
             Err(err) => return deny(&err.to_string()),
         };
+        if let Err(err) = proof.verify(
+            &group_id,
+            &grant_id,
+            &host_pubkey,
+            expected_commit.as_ref(),
+            Some(now_unix),
+        ) {
+            return deny(&err.to_string());
+        }
+
+        let key_rotations = proof
+            .key_rotations
+            .into_iter()
+            .map(|step| match step {
+                KeyRotationProof::Owner {
+                    owner_epoch,
+                    new_pk_owner,
+                    recovery_sig,
+                } => VerifyAcmeKeyRotation {
+                    kind: "owner".to_owned(),
+                    owner_epoch,
+                    recovery_epoch: None,
+                    new_pk_owner: Some(new_pk_owner.to_hex()),
+                    recovery_sig: Some(hex::encode(recovery_sig.as_bytes())),
+                    new_pk_recovery: None,
+                    owner_sig: None,
+                    old_recovery_sig: None,
+                },
+                KeyRotationProof::Recovery {
+                    owner_epoch,
+                    recovery_epoch,
+                    new_pk_recovery,
+                    owner_sig,
+                    old_recovery_sig,
+                } => VerifyAcmeKeyRotation {
+                    kind: "recovery".to_owned(),
+                    owner_epoch,
+                    recovery_epoch: Some(recovery_epoch),
+                    new_pk_owner: None,
+                    recovery_sig: None,
+                    new_pk_recovery: Some(new_pk_recovery.to_hex()),
+                    owner_sig: Some(hex::encode(owner_sig.as_bytes())),
+                    old_recovery_sig: Some(hex::encode(old_recovery_sig.as_bytes())),
+                },
+            })
+            .collect();
 
         Ok(VerifyAcmeGrantResponse {
             allowed: true,
             tier,
             reason: None,
             owner_epoch: proof.owner_epoch,
+            recovery_epoch: proof.recovery_epoch,
+            genesis_pk_owner: Some(proof.genesis_pk_owner.to_hex()),
+            genesis_pk_recovery: Some(proof.genesis_pk_recovery.to_hex()),
             pk_owner: Some(proof.pk_owner.to_hex()),
             pk_recovery: Some(proof.pk_recovery.to_hex()),
             issuer_pubkey: Some(proof.issuer_pubkey.to_hex()),
+            expires_at_unix: Some(proof.expires_at_unix),
             grant_sig: Some(hex::encode(proof.grant_sig.as_bytes())),
             subpen_id: proof.subpen_id.map(|id| id.to_hex()),
             delegation_sig: proof.delegation_sig.map(|sig| hex::encode(sig.as_bytes())),
-            owner_rotate_sig: proof
-                .owner_rotate_sig
-                .map(|sig| hex::encode(sig.as_bytes())),
+            key_rotations,
         })
     }
 

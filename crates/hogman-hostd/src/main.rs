@@ -10,14 +10,14 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
 use hogman_acme::AcmeStorage;
 use hogman_hostd::HostdServer;
-use hogman_hostd::acl::load_authority_state_from_file;
+use hogman_hostd::acl::load_authority_log_from_file_with_pin;
 use hogman_hostd::config::HostdConfig;
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::{
     DEFAULT_BRIDGE_MAX_CONNS, SIDECAR_UID, UnixPeerCredPolicy, UnixSocketAccessMode,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -137,21 +137,28 @@ async fn run_hostd(
         cfg.host_secret_key_file = Some(kf);
     }
     if allow_insecure_http {
+        warn!(
+            "--allow-insecure-http enabled; plaintext http:// control-plane URLs are restricted strictly to loopback hosts and must not be used in production"
+        );
         cfg.allow_insecure_http = true;
     }
     cfg.validate()
         .with_context(|| format!("invalid hostd config {}", config_path.display()))?;
 
+    let (expected_genesis_hash, expected_pk_owner) = cfg
+        .pinned_genesis()
+        .context("hostd config missing mandatory Genesis pin")?;
     let Some(log_path) = cfg.authority_log_path.clone() else {
         bail!("config must set authority_log_path pointing to persisted Layer-0 authority log");
     };
-    let authority_state = load_authority_state_from_file(&log_path)
-        .with_context(|| format!("failed to load authority log {}", log_path.display()))?;
-    if let Some((expected_genesis_hash, expected_pk_owner)) = cfg.pinned_genesis() {
-        authority_state
-            .verify_genesis_pin(&expected_genesis_hash, &expected_pk_owner)
-            .context("loaded authority log failed pinned Genesis verification")?;
-    }
+    let (authority_state, _, disk_min_owner_epoch) = load_authority_log_from_file_with_pin(
+        &log_path,
+        &expected_genesis_hash,
+        &expected_pk_owner,
+        cfg.min_owner_epoch,
+    )
+    .with_context(|| format!("failed to load authority log {}", log_path.display()))?;
+    cfg.min_owner_epoch = cfg.min_owner_epoch.max(disk_min_owner_epoch);
 
     let cert_resolver = ShareCertResolver::new();
     if let Some(acme_dir) = &cfg.acme_storage_dir {
@@ -163,9 +170,10 @@ async fn run_hostd(
                     hogman_acme::build_certified_key(&stored.cert_pem, &stored.key_pem)?;
                 cert_resolver.insert_cert(&share.fqdn, certified_key);
             } else {
-                warn!(
+                warn!("no cached single-SAN certificate found in ACME storage for configured share");
+                debug!(
                     fqdn = %share.fqdn,
-                    "no cached single-SAN certificate found in ACME storage for share"
+                    "missing cached single-SAN certificate in ACME storage for share"
                 );
             }
         }

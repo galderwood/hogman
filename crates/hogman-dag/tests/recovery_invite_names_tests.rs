@@ -23,17 +23,17 @@ use hogman_dag::PROTOCOL_VERSION;
 
 #[test]
 fn recovery_24_word_phrase_and_gmk_unwrapping_from_genesis() {
-    let group_id = GroupId::generate().unwrap();
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let owner_pk = owner_sk.public_key();
+    let (group_id, rec_bundle) =
+        GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768)
+            .expect("generate recovery bundle");
     let dev_sk = Ed25519SecretKey::generate().unwrap();
     let dev_pk = dev_sk.public_key();
     let dev_kp = HybridKemKeyPair::generate().unwrap();
     let dev_ek = dev_kp.public_key().unwrap();
     let dev_pop = sign_device_pop(&dev_sk, &group_id, &dev_ek).unwrap();
 
-    let rec_bundle = GeneratedRecoveryBundle::generate(&group_id, 1, WrapAlg::X25519MlKem768)
-        .expect("generate recovery bundle");
     let phrase_str = rec_bundle.phrase.to_phrase_string();
     assert_eq!(phrase_str.split_whitespace().count(), 24);
 

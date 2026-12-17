@@ -6,9 +6,11 @@
 use std::collections::BTreeSet;
 
 use hogman_dag::acme_proof::{
-    sign_acme_owner_rotate, sign_acme_root_grant, sign_acme_subpen_delegation,
-    sign_acme_subpen_grant,
+    sign_acme_owner_rotate, sign_acme_recovery_rotate, sign_acme_root_grant,
+    sign_acme_subpen_delegation, sign_acme_subpen_grant,
 };
+
+const TEST_GRANT_EXPIRY_UNIX: i64 = 1_800_000_000;
 use hogman_dag::cbor::CanonicalCbor;
 use hogman_dag::crypto::{
     DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash, Gmk, GrantId, GroupId,
@@ -121,10 +123,10 @@ impl PenFixture {
         d1_wrap_alg: WrapAlg,
         verifier: &V,
     ) -> Self {
-        let group_id = GroupId::generate().unwrap();
         let owner_sk = Ed25519SecretKey::generate().unwrap();
         let owner_pk = owner_sk.public_key();
-        let rec_bundle = GeneratedRecoveryBundle::generate(&group_id, 1, rec_wrap_alg).unwrap();
+        let (group_id, rec_bundle) =
+            GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, rec_wrap_alg).unwrap();
         let d1 = TestDevice::new(d1_key_alg, d1_wrap_alg);
         let d1_ek = d1.kp.public_key().unwrap();
         let d1_pop = sign_device_pop(&d1.sk, &group_id, &d1_ek).unwrap();
@@ -383,6 +385,7 @@ fn quint_01_happy_path_and_recovery_rotation() {
                 subpen_id: sub1,
                 dns_scope_commit: commit1,
             },
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_subpen_grant(
                 &d2.sk,
                 &fx.group_id,
@@ -390,6 +393,7 @@ fn quint_01_happy_path_and_recovery_rotation() {
                 &g1,
                 &h1.pk,
                 &commit1,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );
@@ -433,6 +437,14 @@ fn quint_01_happy_path_and_recovery_rotation() {
     )
     .unwrap();
 
+    let (rot_owner_sig, rot_old_rec_sig) = sign_acme_recovery_rotate(
+        &fx.owner_sk,
+        &fx.rec_bundle.sk_recovery,
+        &fx.group_id,
+        1,
+        2,
+        &rec2.pk_recovery,
+    );
     let rot_op = RotateRecoveryKeyOp {
         new_recovery_epoch: 2,
         pk_recovery_new: rec2.pk_recovery,
@@ -443,6 +455,8 @@ fn quint_01_happy_path_and_recovery_rotation() {
         key_commit: kc2,
         recovery_wrap: rec2_wrap,
         directory: dir2,
+        ns1_recovery_rotate_owner_sig: rot_owner_sig,
+        ns1_recovery_rotate_old_sig: rot_old_rec_sig,
     };
 
     // Owner-only (no co_signer) MUST be rejected!
@@ -840,6 +854,14 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
         &DirectorySnapshot::default(),
     )
     .unwrap();
+    let (rot_rec_owner_sig, rot_rec_old_sig) = sign_acme_recovery_rotate(
+        &fx.owner_sk,
+        &fx.rec_bundle.sk_recovery,
+        &fx.group_id,
+        1,
+        2,
+        &rec2.pk_recovery,
+    );
     let rot_rec = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -861,6 +883,8 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
             key_commit: kc2,
             recovery_wrap: rec2_wrap,
             directory: dir2,
+            ns1_recovery_rotate_owner_sig: rot_rec_owner_sig,
+            ns1_recovery_rotate_old_sig: rot_rec_old_sig,
         })),
     }
     .co_sign(&fx.owner_sk, &fx.rec_bundle.sk_recovery)
@@ -1096,12 +1120,14 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
             grant_id: g1,
             host_pubkey: h1.pk,
             scope: CertGrantScope::RootPen,
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &d2.sk,
                 &fx.group_id,
                 fx.state.owner_epoch(),
                 &g1,
                 &h1.pk,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );
@@ -1119,6 +1145,7 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
                 subpen_id: sub2,
                 dns_scope_commit: commit2,
             },
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_subpen_grant(
                 &d2.sk,
                 &fx.group_id,
@@ -1126,6 +1153,7 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
                 &g1,
                 &h1.pk,
                 &commit2,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );
@@ -1143,6 +1171,7 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
                 subpen_id: sub1,
                 dns_scope_commit: commit2,
             },
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_subpen_grant(
                 &d2.sk,
                 &fx.group_id,
@@ -1150,6 +1179,7 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
                 &g1,
                 &h1.pk,
                 &commit2,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );
@@ -1167,6 +1197,7 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
                 subpen_id: sub1,
                 dns_scope_commit: commit1,
             },
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_subpen_grant(
                 &d2.sk,
                 &fx.group_id,
@@ -1174,6 +1205,7 @@ fn quint_05_malicious_subpen_admin_and_dns_scope_hijack_rejected() {
                 &g1,
                 &h1.pk,
                 &commit1,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );
@@ -1517,6 +1549,14 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
         &DirectorySnapshot::default(),
     )
     .unwrap();
+    let (rot_rec_owner_sig, rot_rec_old_sig) = sign_acme_recovery_rotate(
+        &fx.owner_sk,
+        &fx.rec_bundle.sk_recovery,
+        &fx.group_id,
+        1,
+        2,
+        &rec2.pk_recovery,
+    );
     let rot_rec = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1538,6 +1578,8 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
             key_commit: kc2,
             recovery_wrap: rec2_wrap,
             directory: dir2,
+            ns1_recovery_rotate_owner_sig: rot_rec_owner_sig,
+            ns1_recovery_rotate_old_sig: rot_rec_old_sig,
         })),
     }
     .co_sign(&fx.owner_sk, &fx.rec_bundle.sk_recovery)
@@ -1709,12 +1751,14 @@ fn quint_08_neg_forged_equivocation_and_frozen_acme_blocked() {
             grant_id: root_g,
             host_pubkey: h1.pk,
             scope: CertGrantScope::RootPen,
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &fx.owner_sk,
                 &fx.group_id,
                 fx.state.owner_epoch(),
                 &root_g,
                 &h1.pk,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );
@@ -2112,12 +2156,14 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
             grant_id: root_g,
             host_pubkey: h1.pk,
             scope: CertGrantScope::RootPen,
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &fx.owner_sk,
                 &fx.group_id,
                 fx.state.owner_epoch(),
                 &root_g,
                 &h1.pk,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );
@@ -2198,12 +2244,14 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
             grant_id: root_g,
             host_pubkey: h1.pk,
             scope: CertGrantScope::RootPen,
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &own2_sk,
                 &fx.group_id,
                 fx.state.owner_epoch(),
                 &root_g,
                 &h1.pk,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );
@@ -2219,12 +2267,14 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
             grant_id: fresh_g,
             host_pubkey: h1.pk,
             scope: CertGrantScope::RootPen,
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &own2_sk,
                 &fx.group_id,
                 fx.state.owner_epoch(),
                 &fresh_g,
                 &h1.pk,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );

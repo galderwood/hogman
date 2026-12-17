@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
+use tracing::warn;
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -32,22 +33,25 @@ use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 
 use crate::{CliError, Result};
 
+/// Returns `true` iff `url`'s host is strictly a local loopback host
+/// (`127.0.0.0/8`, `::1`, or `localhost`).
+pub fn is_loopback_control_plane_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
 /// Validates a remote control-plane URL (`registry_url`, `allowed_relay_urls`, `ns1_url`),
-/// refusing plaintext `http://` by default unless `allow_insecure_http` is explicitly set
-/// (`#4322 #12`).
+/// refusing plaintext `http://` unless `allow_insecure_http` is explicitly set AND the
+/// target host is strictly loopback (`127.0.0.1`, `::1`, `localhost`) (`#4322 #12`, `#4324`).
 pub fn validate_control_plane_url(
     label: &str,
     url: &Url,
     allow_insecure_http: bool,
 ) -> Result<()> {
-    let scheme_ok =
-        url.scheme() == "https" || (allow_insecure_http && url.scheme() == "http");
-    if !scheme_ok {
-        return Err(CliError::Config(format!(
-            "{label} must use https:// (got {}://; pass --allow-insecure-http explicitly for local tests)",
-            url.scheme()
-        )));
-    }
     if url.host_str().is_none() {
         return Err(CliError::Config(format!("{label} missing host")));
     }
@@ -56,7 +60,24 @@ pub fn validate_control_plane_url(
             "{label} must not embed username/password credentials"
         )));
     }
-    Ok(())
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if allow_insecure_http => {
+            if !is_loopback_control_plane_host(url) {
+                return Err(CliError::Config(format!(
+                    "{label} plaintext http:// is restricted strictly to loopback hosts (127.0.0.1, ::1, localhost) even with --allow-insecure-http"
+                )));
+            }
+            warn!(
+                label,
+                "--allow-insecure-http enabled for loopback plaintext http:// control-plane URL; do not use in production"
+            );
+            Ok(())
+        }
+        other => Err(CliError::Config(format!(
+            "{label} must use https:// (got {other}://; pass --allow-insecure-http explicitly for local loopback tests)"
+        ))),
+    }
 }
 
 /// Device that was revoked after `rollback_to_seq` and is therefore reactivated when
@@ -422,15 +443,20 @@ pub enum PenLifecycleStatus {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PenClientRecord {
     pub group_id: GroupId,
-    /// Pinned Layer-0 Genesis entry hash verified fail-closed on join, sync, and cold start (`#4322 #1`).
+    /// Pinned Layer-0 Genesis entry hash verified fail-closed on join, sync, and cold start (`#4322 #1`, `#4324 #2c`).
     pub genesis_hash: EntryHash,
+    /// Pinned immutable Layer-0 Genesis `pk_owner` (epoch 1), never overwritten by `RotateOwner` (`#4324 #2c, #3`).
+    pub genesis_pk_owner: Ed25519PublicKey,
     pub pen_slug: String,
     pub pen_apex: String,
     pub device_pubkey: Ed25519PublicKey,
+    /// Current active `pk_owner` (equals `genesis_pk_owner` at epoch 1; updated on `RotateOwner`).
     pub pk_owner: Ed25519PublicKey,
     /// Pinned Layer-0 recovery public key (preserved across Quarantine for `RotateOwner`).
     pub pk_recovery: Ed25519PublicKey,
     pub owner_epoch: u64,
+    /// Monotonic high-water `owner_epoch` floor (`>= 1`, never lowered, `#4324 #3`).
+    pub min_owner_epoch: u64,
     pub recovery_epoch: u64,
     pub gmk_epoch: u64,
     pub head_seq: u64,
@@ -449,9 +475,11 @@ impl fmt::Debug for PenClientRecord {
         f.debug_struct("PenClientRecord")
             .field("group_id", &self.group_id)
             .field("genesis_hash", &self.genesis_hash)
+            .field("genesis_pk_owner", &self.genesis_pk_owner)
             .field("pen_slug", &self.pen_slug)
             .field("pen_apex", &self.pen_apex)
             .field("owner_epoch", &self.owner_epoch)
+            .field("min_owner_epoch", &self.min_owner_epoch)
             .field("gmk_epoch", &self.gmk_epoch)
             .field("head_seq", &self.head_seq)
             .field("status", &self.status)
@@ -480,15 +508,18 @@ impl PenClientRecord {
         allowed_relay_urls: Vec<Url>,
         directory: Option<DirectorySnapshot>,
     ) -> Self {
+        let min_owner_epoch = owner_epoch.max(1);
         Self {
             group_id,
             genesis_hash,
+            genesis_pk_owner: pk_owner,
             pen_slug,
             pen_apex,
             device_pubkey,
             pk_owner,
             pk_recovery,
             owner_epoch,
+            min_owner_epoch,
             recovery_epoch,
             gmk_epoch,
             head_seq,
@@ -501,16 +532,55 @@ impl PenClientRecord {
         }
     }
 
+    /// Constructs a pinned [`PenClientRecord`] immediately on `hogman join` from the
+    /// out-of-band verified `(group_id, genesis_hash, genesis_pk_owner)` with
+    /// `min_owner_epoch = 1` (`#4324 #2c`).
+    pub fn new_joined_pin(
+        group_id: GroupId,
+        genesis_hash: EntryHash,
+        genesis_pk_owner: Ed25519PublicKey,
+        device_pubkey: Ed25519PublicKey,
+    ) -> Self {
+        let placeholder_slug = format!("pen-{}", &group_id.to_hex()[..12]);
+        Self {
+            group_id,
+            genesis_hash,
+            genesis_pk_owner,
+            pen_slug: placeholder_slug,
+            pen_apex: hogman_dag::DEFAULT_PEN_APEX.to_string(),
+            device_pubkey,
+            pk_owner: genesis_pk_owner,
+            pk_recovery: Ed25519PublicKey([0u8; 32]),
+            owner_epoch: 1,
+            min_owner_epoch: 1,
+            recovery_epoch: 1,
+            gmk_epoch: 0,
+            head_seq: 0,
+            head_hash: EntryHash::ZERO,
+            registry_url: Url::parse(crate::cli::DEFAULT_REGISTRY_URL)
+                .expect("default registry URL is valid"),
+            allowed_relay_urls: Vec::new(),
+            status: PenLifecycleStatus::Active,
+            directory: None,
+            gmk: None,
+        }
+    }
+
     /// Verifies that an [`AuthorityState`] loaded from disk or synced from `hogman-registry`
-    /// strictly matches this record's `group_id` and pinned `(genesis_hash, pk_owner)`
-    /// (`#4322 #1`), rejecting fake-pen Genesis or cold-start spine swaps fail-closed.
+    /// strictly matches this record's `group_id`, pinned `(genesis_hash, genesis_pk_owner)`,
+    /// AND monotonic `min_owner_epoch` (`#4324 #2c, #3`), rejecting both fake-pen Genesis swaps
+    /// and retired-owner epoch downgrades fail-closed.
     pub fn verify_authority_state(&self, state: &AuthorityState) -> Result<()> {
         if state.group_id() != self.group_id {
             return Err(CliError::Config(
                 "authority state group_id does not match pinned pen record".to_string(),
             ));
         }
-        state.verify_genesis_pin(&self.genesis_hash, &self.pk_owner)?;
+        state.verify_genesis_and_epoch_pin(
+            &self.genesis_hash,
+            &self.genesis_pk_owner,
+            self.min_owner_epoch.max(1),
+        )?;
         Ok(())
     }
 
@@ -589,6 +659,19 @@ impl ClientStore {
             let parsed: PersistedStoreFile = serde_json::from_slice(&bytes)
                 .map_err(|err| CliError::Config(format!("corrupt client_state.json: {err}")))?;
             for (_key, rec) in parsed.pens {
+                if rec.genesis_hash == EntryHash::ZERO {
+                    return Err(CliError::Config(
+                        "corrupt client_state.json: PenClientRecord genesis_hash must be non-zero"
+                            .to_string(),
+                    ));
+                }
+                rec.genesis_pk_owner.validate()?;
+                if rec.min_owner_epoch < 1 {
+                    return Err(CliError::Config(
+                        "corrupt client_state.json: PenClientRecord min_owner_epoch must be >= 1"
+                            .to_string(),
+                    ));
+                }
                 pens.insert(rec.group_id, rec);
             }
         }
@@ -602,7 +685,10 @@ impl ClientStore {
     }
 
     /// Inserts or updates a pen record and atomically persists `client_state.json`.
-    pub fn upsert_pen(&mut self, record: PenClientRecord) -> Result<()> {
+    ///
+    /// Refuses replacing an existing pen's pinned `(genesis_hash, genesis_pk_owner)` and
+    /// never lowers an existing record's monotonic `min_owner_epoch`.
+    pub fn upsert_pen(&mut self, mut record: PenClientRecord) -> Result<()> {
         validate_pen_slug(&record.pen_slug)?;
         validate_pen_apex(&record.pen_apex)?;
         if record.genesis_hash == EntryHash::ZERO {
@@ -610,16 +696,62 @@ impl ClientStore {
                 "PenClientRecord genesis_hash must be non-zero".to_string(),
             ));
         }
+        record.genesis_pk_owner.validate()?;
         record.pk_owner.validate()?;
+        if record.min_owner_epoch < 1 {
+            return Err(CliError::Config(
+                "PenClientRecord min_owner_epoch must be >= 1".to_string(),
+            ));
+        }
+        if let Some(existing) = self.pens.get(&record.group_id) {
+            if existing.genesis_hash != record.genesis_hash
+                || existing.genesis_pk_owner != record.genesis_pk_owner
+            {
+                return Err(CliError::Config(
+                    "refusing to overwrite existing pen Genesis pin with mismatched (genesis_hash, genesis_pk_owner)"
+                        .to_string(),
+                ));
+            }
+            record.min_owner_epoch = record.min_owner_epoch.max(existing.min_owner_epoch);
+        }
+        record.min_owner_epoch = record.min_owner_epoch.max(record.owner_epoch).max(1);
         self.pens.insert(record.group_id, record);
         self.save()
     }
 
+    /// Monotonically advances a pinned pen record's `min_owner_epoch` (and synced active
+    /// authority metadata) whenever a higher verified `owner_epoch` is observed.
+    fn record_verified_state_progress(&mut self, state: &AuthorityState) -> Result<()> {
+        let mut dirty = false;
+        if let Some(rec) = self.pens.get_mut(&state.group_id()) {
+            let observed_epoch = state.owner_epoch();
+            if observed_epoch > rec.min_owner_epoch {
+                rec.min_owner_epoch = observed_epoch;
+                dirty = true;
+            }
+            if observed_epoch > rec.owner_epoch {
+                rec.owner_epoch = observed_epoch;
+                rec.pk_owner = state.pk_owner();
+                dirty = true;
+            }
+            if rec.pk_recovery == Ed25519PublicKey([0u8; 32]) {
+                rec.pk_recovery = state.pk_recovery();
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.save()?;
+        }
+        Ok(())
+    }
+
     /// Reconstructs and verifies a pen's [`AuthorityState`] from a cold-start spine +
-    /// checkpoint returned by `hogman-registry`, enforcing `verify_genesis_pin` against the
-    /// locally pinned `(genesis_hash, pk_owner)` BEFORE accepting any entries (`#4322 #1`).
+    /// checkpoint returned by `hogman-registry`, enforcing
+    /// `AuthorityState::from_spine_and_checkpoint_with_pin` against the locally pinned
+    /// `(genesis_hash, genesis_pk_owner, min_owner_epoch)` BEFORE accepting any entries
+    /// (`#4322 #1`, `#4324 #3`), and monotonically bumping `min_owner_epoch` on higher epochs.
     pub fn verify_and_load_cold_start_spine(
-        &self,
+        &mut self,
         group_id: &GroupId,
         genesis: &SignedLogEntry,
         spine_entries: &[SignedLogEntry],
@@ -627,30 +759,47 @@ impl ClientStore {
         latest_checkpoint_blob: &CheckpointBlob,
         tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
     ) -> Result<AuthorityState> {
-        let Some(rec) = self.pens.get(group_id) else {
-            return Err(CliError::Config("pen not found in client store".to_string()));
+        let (genesis_hash, genesis_pk_owner, min_owner_epoch) = {
+            let Some(rec) = self.pens.get(group_id) else {
+                return Err(CliError::Config("pen not found in client store".to_string()));
+            };
+            (rec.genesis_hash, rec.genesis_pk_owner, rec.min_owner_epoch.max(1))
         };
-        let state = AuthorityState::from_spine_and_checkpoint_strict(
-            genesis,
-            spine_entries,
-            latest_checkpoint_entry,
-            latest_checkpoint_blob,
+        let mut full_spine = Vec::with_capacity(1 + spine_entries.len());
+        full_spine.push(genesis.clone());
+        full_spine.extend_from_slice(spine_entries);
+
+        let state = AuthorityState::from_spine_and_checkpoint_with_pin(
+            &full_spine,
+            Some(latest_checkpoint_entry),
+            Some(latest_checkpoint_blob),
+            &genesis_hash,
+            &genesis_pk_owner,
+            min_owner_epoch,
             tail_entries,
         )?;
-        rec.verify_authority_state(&state)?;
+        self.pens
+            .get(group_id)
+            .expect("checked present")
+            .verify_authority_state(&state)?;
+        self.record_verified_state_progress(&state)?;
         Ok(state)
     }
 
     /// Replays a contiguous list of synced Layer-0 entries from `hogman-registry`, enforcing
-    /// `verify_genesis_pin` against the pinned `(genesis_hash, pk_owner)` BEFORE accepting
-    /// any entries or returning the reduced [`AuthorityState`] (`#4322 #1`).
+    /// `verify_genesis_and_epoch_pin` against the pinned `(genesis_hash, genesis_pk_owner,
+    /// min_owner_epoch)` BEFORE accepting any entries (`#4322 #1`, `#4324 #3`) and
+    /// monotonically bumping `min_owner_epoch` on higher epochs.
     pub fn verify_and_sync_entries(
-        &self,
+        &mut self,
         group_id: &GroupId,
         entries: Vec<(SignedLogEntry, Option<CheckpointBlob>)>,
     ) -> Result<AuthorityState> {
-        let Some(rec) = self.pens.get(group_id) else {
-            return Err(CliError::Config("pen not found in client store".to_string()));
+        let (genesis_hash, genesis_pk_owner) = {
+            let Some(rec) = self.pens.get(group_id) else {
+                return Err(CliError::Config("pen not found in client store".to_string()));
+            };
+            (rec.genesis_hash, rec.genesis_pk_owner)
         };
         let mut iter = entries.into_iter();
         let Some((genesis, _)) = iter.next() else {
@@ -659,20 +808,36 @@ impl ClientStore {
             ));
         };
         let mut state = AuthorityState::from_genesis(genesis)?;
-        rec.verify_authority_state(&state)?;
+        if state.group_id() != *group_id {
+            return Err(CliError::Config(
+                "synced Genesis group_id does not match pinned pen record".to_string(),
+            ));
+        }
+        state.verify_genesis_and_epoch_pin(&genesis_hash, &genesis_pk_owner, 1)?;
         for (entry, blob) in iter {
             state.apply_entry(entry, blob)?;
         }
-        rec.verify_authority_state(&state)?;
+        self.pens
+            .get(group_id)
+            .expect("checked present")
+            .verify_authority_state(&state)?;
+        self.record_verified_state_progress(&state)?;
         Ok(state)
     }
 
     /// Atomically persists a verified pen's Layer-0 authority log to `logs/<group_id>.json`
     /// with `0600` permissions on Unix.
-    pub fn save_pen_authority_log(&self, state: &AuthorityState) -> Result<()> {
-        if let Some(rec) = self.pens.get(&state.group_id()) {
-            rec.verify_authority_state(state)?;
-        }
+    ///
+    /// ALWAYS requires a matching pinned [`PenClientRecord`] (fails closed if unpinned),
+    /// enforces `verify_genesis_and_epoch_pin`, and monotonically bumps `min_owner_epoch`
+    /// when a higher verified `owner_epoch` is observed (`#4324 #2c, #3`).
+    pub fn save_pen_authority_log(&mut self, state: &AuthorityState) -> Result<()> {
+        let Some(rec) = self.pens.get(&state.group_id()) else {
+            return Err(CliError::Config(
+                "cannot save authority log for unpinned pen; init or join pen first".to_string(),
+            ));
+        };
+        rec.verify_authority_state(state)?;
         let mut entries_cbor_hex = Vec::new();
         let mut checkpoints_cbor_hex = BTreeMap::new();
         let latest_cp = state.checkpoint();
@@ -693,20 +858,41 @@ impl ClientStore {
         };
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|err| CliError::Config(format!("failed serializing authority log: {err}")))?;
-        atomic_write_private(&self.authority_log_path(&state.group_id()), &bytes)
+        atomic_write_private(&self.authority_log_path(&state.group_id()), &bytes)?;
+        self.record_verified_state_progress(state)?;
+        Ok(())
     }
 
-    /// Loads and cryptographically verifies a persisted pen authority log from disk,
-    /// enforcing `verify_genesis_pin` against the stored `PenClientRecord`.
-    pub fn load_pen_authority_log(&self, group_id: &GroupId) -> Result<Option<AuthorityState>> {
+    /// Loads and cryptographically verifies a persisted pen authority log from disk.
+    ///
+    /// ALWAYS requires a matching pinned [`PenClientRecord`] (fails closed if unpinned),
+    /// enforces `verify_genesis_and_epoch_pin` / `from_spine_and_checkpoint_with_pin`, and
+    /// monotonically bumps `min_owner_epoch` when a higher verified `owner_epoch` is observed
+    /// (`#4324 #2c, #3`).
+    pub fn load_pen_authority_log(&mut self, group_id: &GroupId) -> Result<Option<AuthorityState>> {
+        let (genesis_hash, genesis_pk_owner, min_owner_epoch) = {
+            let Some(rec) = self.pens.get(group_id) else {
+                return Err(CliError::Config(
+                    "cannot load authority log for unpinned pen; init or join pen first".to_string(),
+                ));
+            };
+            (rec.genesis_hash, rec.genesis_pk_owner, rec.min_owner_epoch.max(1))
+        };
         let path = self.authority_log_path(group_id);
         if !path.exists() {
             return Ok(None);
         }
-        let state = load_authority_state_from_file(&path)?;
-        if let Some(rec) = self.pens.get(group_id) {
-            rec.verify_authority_state(&state)?;
-        }
+        let state = load_authority_state_from_file_with_pin(
+            &path,
+            &genesis_hash,
+            &genesis_pk_owner,
+            min_owner_epoch,
+        )?;
+        self.pens
+            .get(group_id)
+            .expect("checked present")
+            .verify_authority_state(&state)?;
+        self.record_verified_state_progress(&state)?;
         Ok(Some(state))
     }
 
@@ -787,6 +973,7 @@ impl ClientStore {
             ));
         }
         rec.owner_epoch = new_owner_epoch;
+        rec.min_owner_epoch = rec.min_owner_epoch.max(new_owner_epoch);
         rec.pk_owner = new_pk_owner;
         rec.gmk_epoch = new_gmk_epoch;
         rec.head_seq = new_head_seq;
@@ -937,8 +1124,27 @@ fn open_private_new_file(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Loads and cryptographically verifies a persisted JSON Layer-0 authority log file
-/// (either contiguous from Genesis or compacted spine + checkpoint + tail).
-pub fn load_authority_state_from_file(path: &Path) -> Result<AuthorityState> {
+/// (either contiguous from Genesis or compacted spine + checkpoint + tail), enforcing
+/// mandatory `(expected_genesis_hash, expected_genesis_pk_owner, min_owner_epoch)` pin
+/// verification fail-closed (`#4324 #2c, #3`).
+pub fn load_authority_state_from_file_with_pin(
+    path: &Path,
+    expected_genesis_hash: &EntryHash,
+    expected_genesis_pk_owner: &Ed25519PublicKey,
+    min_owner_epoch: u64,
+) -> Result<AuthorityState> {
+    if min_owner_epoch < 1 {
+        return Err(CliError::Config(
+            "min_owner_epoch must be >= 1".to_string(),
+        ));
+    }
+    if *expected_genesis_hash == EntryHash::ZERO {
+        return Err(CliError::Config(
+            "expected_genesis_hash pin must be non-zero".to_string(),
+        ));
+    }
+    expected_genesis_pk_owner.validate()?;
+
     let raw = std::fs::read_to_string(path)?;
     let persisted: PersistedClientAuthorityLog = serde_json::from_str(&raw)
         .map_err(|err| CliError::Config(format!("invalid authority log {}: {err}", path.display())))?;
@@ -968,13 +1174,18 @@ pub fn load_authority_state_from_file(path: &Path) -> Result<AuthorityState> {
         let mut iter = entries.into_iter();
         let genesis = iter.next().expect("checked non-empty");
         let mut state = AuthorityState::from_genesis(genesis)?;
+        state.verify_genesis_and_epoch_pin(expected_genesis_hash, expected_genesis_pk_owner, 1)?;
         for entry in iter {
             let blob = checkpoints.get(&entry.body.seq).cloned();
             state.apply_entry(entry, blob)?;
         }
+        state.verify_genesis_and_epoch_pin(
+            expected_genesis_hash,
+            expected_genesis_pk_owner,
+            min_owner_epoch,
+        )?;
         Ok(state)
     } else {
-        let genesis = entries[0].clone();
         let cp_idx = entries
             .iter()
             .enumerate()
@@ -987,7 +1198,7 @@ pub fn load_authority_state_from_file(path: &Path) -> Result<AuthorityState> {
             .ok_or_else(|| {
                 CliError::Config("compacted authority log missing checkpoint entry/blob".to_string())
             })?;
-        let spine = &entries[1..cp_idx];
+        let spine = &entries[..cp_idx];
         let cp_entry = &entries[cp_idx];
         let cp_blob = checkpoints.get(&cp_entry.body.seq).ok_or_else(|| {
             CliError::Config("missing checkpoint blob for compacted log".to_string())
@@ -1000,8 +1211,14 @@ pub fn load_authority_state_from_file(path: &Path) -> Result<AuthorityState> {
                 (e, b)
             })
             .collect();
-        Ok(AuthorityState::from_spine_and_checkpoint_strict(
-            &genesis, spine, cp_entry, cp_blob, &tail,
+        Ok(AuthorityState::from_spine_and_checkpoint_with_pin(
+            spine,
+            Some(cp_entry),
+            Some(cp_blob),
+            expected_genesis_hash,
+            expected_genesis_pk_owner,
+            min_owner_epoch,
+            &tail,
         )?)
     }
 }
@@ -1040,12 +1257,14 @@ mod tests {
         let mut rec = PenClientRecord {
             group_id,
             genesis_hash: EntryHash([0x11; 32]),
+            genesis_pk_owner: sk_owner.public_key(),
             pen_slug: "myfarm".to_string(),
             pen_apex: "pens.example".to_string(),
             device_pubkey: sk_transport.public_key(),
             pk_owner: sk_owner.public_key(),
             pk_recovery,
             owner_epoch: 1,
+            min_owner_epoch: 1,
             recovery_epoch: 1,
             gmk_epoch: 1,
             head_seq: 1,
@@ -1123,6 +1342,12 @@ mod tests {
         let active = store.get_pen(&group_id).expect("recovered");
         assert_eq!(active.status, PenLifecycleStatus::Active);
         assert_eq!(active.gmk(), Some(&new_gmk));
+        assert_eq!(active.min_owner_epoch, 2);
+        assert_eq!(
+            active.genesis_pk_owner,
+            sk_owner.public_key(),
+            "immutable genesis_pk_owner pin must stay anchored to Genesis epoch 1"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1375,7 +1600,7 @@ mod tests {
             )
             .expect("genuine cold-start spine passes");
 
-        // Attacker forges an alternate Genesis + Checkpoint under the EXACT SAME group_id!
+        // 1. Wave-1 deterministic group_id check rejects forging a Genesis with different root keys under group_id!
         let fake_owner = Ed25519SecretKey::generate().unwrap();
         let fake_rec =
             GeneratedRecoveryBundle::generate(&group_id, 1, WrapAlg::X25519MlKem768).unwrap();
@@ -1384,40 +1609,57 @@ mod tests {
         let fake_gmk = Gmk::generate().unwrap();
         let fake_genesis =
             make_genesis_for_test(group_id, &fake_owner, &fake_rec, &fake_dev, &fake_kem, &fake_gmk);
-        let fake_state = AuthorityState::from_genesis(fake_genesis.clone()).unwrap();
-        let fake_cp_blob = fake_state.build_checkpoint_blob().unwrap();
-        let fake_cp_entry = UnsignedLogEntry {
+        assert!(
+            AuthorityState::from_genesis(fake_genesis.clone()).is_err(),
+            "forged Genesis with mismatched root keys MUST be rejected by deterministic group_id check"
+        );
+        assert!(
+            store
+                .verify_and_sync_entries(&group_id, vec![(fake_genesis, None)])
+                .is_err(),
+            "forged Genesis under same group_id MUST be rejected fail-closed"
+        );
+
+        // 2. Alternate valid Genesis under the SAME (real_owner, real_rec) -> SAME group_id
+        //    but DIFFERENT genesis_hash MUST still be rejected by Genesis hash pin!
+        let alt_gmk = Gmk::generate().unwrap();
+        let alt_genesis =
+            make_genesis_for_test(group_id, &real_owner, &real_rec, &real_dev, &real_kem, &alt_gmk);
+        let alt_state = AuthorityState::from_genesis(alt_genesis.clone()).unwrap();
+        assert_ne!(alt_state.genesis_hash(), real_state.genesis_hash());
+        let alt_cp_blob = alt_state.build_checkpoint_blob().unwrap();
+        let alt_cp_entry = UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
             group_id,
             seq: 2,
-            prev_hash: fake_state.head_hash(),
+            prev_hash: alt_state.head_hash(),
             owner_epoch: 1,
             recovery_epoch: 1,
-            author: fake_owner.public_key(),
+            author: real_owner.public_key(),
             co_signer: None,
             sig_alg: SigAlg::Ed25519,
             wrap_alg: None,
             op: LogOp::EmitCheckpoint(EmitCheckpointOp {
-                checkpoint_blob_hash: fake_cp_blob.blob_hash().unwrap(),
+                checkpoint_blob_hash: alt_cp_blob.blob_hash().unwrap(),
             }),
         }
-        .sign(&fake_owner)
+        .sign(&real_owner)
         .unwrap();
 
         assert!(
             store
-                .verify_and_sync_entries(&group_id, vec![(fake_genesis.clone(), None)])
+                .verify_and_sync_entries(&group_id, vec![(alt_genesis.clone(), None)])
                 .is_err(),
-            "forged Genesis under same group_id MUST be rejected fail-closed"
+            "swapped Genesis with different genesis_hash MUST be rejected fail-closed"
         );
         assert!(
             store
                 .verify_and_load_cold_start_spine(
                     &group_id,
-                    &fake_genesis,
+                    &alt_genesis,
                     &[],
-                    &fake_cp_entry,
-                    &fake_cp_blob,
+                    &alt_cp_entry,
+                    &alt_cp_blob,
                     &[],
                 )
                 .is_err(),
@@ -1428,12 +1670,229 @@ mod tests {
     }
 
     #[test]
-    fn control_plane_url_refuses_plaintext_http_by_default() {
+    fn unpinned_authority_log_and_retired_owner_cold_start_fork_fail_closed() {
+        use hogman_dag::{RotateOwnerOp, sign_acme_owner_rotate};
+
+        let dir = temp_dir("unpinned-and-epoch-pin");
+        let mut store = ClientStore::open(dir.clone()).expect("open store");
+
+        let owner1 = Ed25519SecretKey::generate().unwrap();
+        let owner2 = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &owner1.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let dev = derive_pen_transport_key(&[0x33; 32], &group_id);
+        let dev_kem = HybridKemKeyPair::generate().unwrap();
+        let gmk1 = Gmk::generate().unwrap();
+        let genesis =
+            make_genesis_for_test(group_id, &owner1, &rec_bundle, &dev, &dev_kem, &gmk1);
+        let mut state_epoch1 = AuthorityState::from_genesis(genesis.clone()).unwrap();
+
+        // 1. Calling save_pen_authority_log / load_pen_authority_log for an UNPINNED group_id MUST fail closed!
+        assert!(
+            store.save_pen_authority_log(&state_epoch1).is_err(),
+            "save_pen_authority_log MUST fail closed when no PenClientRecord pin exists"
+        );
+        assert!(
+            store.load_pen_authority_log(&group_id).is_err(),
+            "load_pen_authority_log MUST fail closed when no PenClientRecord pin exists"
+        );
+
+        // Build an epoch-1 checkpoint (which a malicious registry might try to serve after RotateOwner!).
+        let epoch1_cp_blob = state_epoch1.build_checkpoint_blob().unwrap();
+        let epoch1_cp_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 2,
+            prev_hash: state_epoch1.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner1.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+                checkpoint_blob_hash: epoch1_cp_blob.blob_hash().unwrap(),
+            }),
+        }
+        .sign(&owner1)
+        .unwrap();
+        state_epoch1
+            .apply_entry(epoch1_cp_entry.clone(), Some(epoch1_cp_blob.clone()))
+            .unwrap();
+
+        // Pin the pen at epoch 1.
+        let rec = PenClientRecord::new_active(
+            group_id,
+            state_epoch1.genesis_hash(),
+            "epochpen".to_string(),
+            "pens.example".to_string(),
+            dev.public_key(),
+            owner1.public_key(),
+            rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            state_epoch1.head_seq(),
+            state_epoch1.head_hash(),
+            Url::parse("https://registry.example").unwrap(),
+            vec![Url::parse("https://relay.example").unwrap()],
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+        store.save_pen_authority_log(&state_epoch1).unwrap();
+        assert_eq!(store.get_pen(&group_id).unwrap().min_owner_epoch, 1);
+
+        // Advance to owner_epoch = 2 via RotateOwner (seq 3) and checkpoint (seq 4).
+        let mut state_epoch2 = state_epoch1.clone();
+        let rec_secrets = rec_bundle.phrase.derive_secrets();
+        let rec_sk = rec_secrets.sk_recovery();
+        let gmk2 = Gmk::generate().unwrap();
+        let rotate_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 3,
+            prev_hash: state_epoch2.head_hash(),
+            owner_epoch: 2,
+            recovery_epoch: 1,
+            author: rec_bundle.pk_recovery,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+                new_owner_epoch: 2,
+                pk_owner_new: owner2.public_key(),
+                pk_owner_new_alg: SigAlg::Ed25519,
+                rollback_to_seq: 2,
+                revoked_device_pubkeys: BTreeSet::new(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
+                recovery_wrap: wrap_gmk(
+                    &gmk2,
+                    &rec_bundle.ek_recovery,
+                    &group_id,
+                    2,
+                    2,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                directory: encrypt_directory(
+                    &gmk2,
+                    &group_id,
+                    3,
+                    2,
+                    2,
+                    &owner2.public_key(),
+                    &DirectorySnapshot::default(),
+                )
+                .unwrap(),
+                ns1_rotate_sig: sign_acme_owner_rotate(
+                    rec_sk,
+                    &group_id,
+                    2,
+                    &owner2.public_key(),
+                ),
+            })),
+        }
+        .sign(rec_sk)
+        .unwrap();
+        state_epoch2.apply_entry(rotate_entry.clone(), None).unwrap();
+
+        let epoch2_cp_blob = state_epoch2.build_checkpoint_blob().unwrap();
+        let epoch2_cp_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 4,
+            prev_hash: state_epoch2.head_hash(),
+            owner_epoch: 2,
+            recovery_epoch: 1,
+            author: owner2.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+                checkpoint_blob_hash: epoch2_cp_blob.blob_hash().unwrap(),
+            }),
+        }
+        .sign(&owner2)
+        .unwrap();
+        state_epoch2
+            .apply_entry(epoch2_cp_entry.clone(), Some(epoch2_cp_blob.clone()))
+            .unwrap();
+
+        // Saving epoch-2 state monotonically bumps min_owner_epoch from 1 -> 2 and persists it!
+        store.save_pen_authority_log(&state_epoch2).unwrap();
+        assert_eq!(store.get_pen(&group_id).unwrap().min_owner_epoch, 2);
+
+        // Reload store from disk to prove min_owner_epoch=2 persisted!
+        let mut reopened = ClientStore::open(dir.clone()).unwrap();
+        assert_eq!(reopened.get_pen(&group_id).unwrap().min_owner_epoch, 2);
+
+        // Legitimate epoch-2 cold-start spine succeeds!
+        let loaded_epoch2 = reopened
+            .verify_and_load_cold_start_spine(
+                &group_id,
+                &genesis,
+                std::slice::from_ref(&rotate_entry),
+                &epoch2_cp_entry,
+                &epoch2_cp_blob,
+                &[],
+            )
+            .expect("valid epoch-2 cold-start spine must pass");
+        assert_eq!(loaded_epoch2.owner_epoch(), 2);
+
+        // Retired-owner cold-start fork (owner_epoch=1 < min_owner_epoch=2) MUST FAIL CLOSED!
+        assert!(
+            reopened
+                .verify_and_load_cold_start_spine(
+                    &group_id,
+                    &genesis,
+                    &[],
+                    &epoch1_cp_entry,
+                    &epoch1_cp_blob,
+                    &[],
+                )
+                .is_err(),
+            "retired-owner cold-start fork with owner_epoch=1 < min_owner_epoch=2 MUST fail closed"
+        );
+
+        // Attempting to save older epoch-1 state back to disk MUST ALSO fail closed!
+        assert!(
+            reopened.save_pen_authority_log(&state_epoch1).is_err(),
+            "saving downgraded owner_epoch=1 state after min_owner_epoch=2 MUST fail closed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_plane_url_refuses_plaintext_http_by_default_and_restricts_opt_in_to_loopback() {
         let https_url = Url::parse("https://registry.example").unwrap();
-        let http_url = Url::parse("http://127.0.0.1:8080").unwrap();
+        let loopback_v4 = Url::parse("http://127.0.0.1:8080").unwrap();
+        let loopback_v6 = Url::parse("http://[::1]:8080").unwrap();
+        let loopback_host = Url::parse("http://localhost:8080").unwrap();
+
         assert!(validate_control_plane_url("registry", &https_url, false).is_ok());
-        assert!(validate_control_plane_url("registry", &http_url, false).is_err());
-        assert!(validate_control_plane_url("registry", &http_url, true).is_ok());
+        assert!(validate_control_plane_url("registry", &loopback_v4, false).is_err());
+        assert!(validate_control_plane_url("registry", &loopback_v4, true).is_ok());
+        assert!(validate_control_plane_url("registry", &loopback_v6, true).is_ok());
+        assert!(validate_control_plane_url("registry", &loopback_host, true).is_ok());
+
+        for non_loopback in [
+            "http://registry.example.com",
+            "http://192.168.1.50:8080",
+            "http://10.0.0.1:8080",
+            "http://0.0.0.0:8080",
+            "http://localhost.example.com:8080",
+        ] {
+            let url = Url::parse(non_loopback).unwrap();
+            assert!(
+                validate_control_plane_url("registry", &url, true).is_err(),
+                "non-loopback {non_loopback} MUST be rejected even with allow_insecure_http=true"
+            );
+        }
     }
 
     #[test]

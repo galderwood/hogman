@@ -192,8 +192,20 @@ impl fmt::Debug for Ns1TargetConfig {
     }
 }
 
+/// Returns `true` iff `parsed` targets a strict loopback host (`127.0.0.1`, `::1`, or `localhost`).
+fn is_loopback_url_host(parsed: &Url) -> bool {
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => v4 == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(v6)) => v6 == std::net::Ipv6Addr::LOCALHOST,
+        Some(url::Host::Domain(dom)) => dom.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
 /// Parses and validates an outbound internal target URL (`relay` admin or `ns1` revoke).
-/// Refuses plaintext `http://` by default unless `allow_insecure_http == true` (`#4322 #12`).
+/// Refuses plaintext `http://` by default; even when `allow_insecure_http == true`,
+/// plaintext `http://` is restricted strictly to loopback hosts (`127.0.0.1`, `::1`, `localhost`)
+/// (`#4322 #12`, `#4324`).
 pub fn validate_target_url(raw_url: &str, allow_insecure_http: bool, label: &str) -> Result<Url> {
     let parsed = Url::parse(raw_url)
         .map_err(|err| RegistryError::Sync(format!("invalid {label} {raw_url:?}: {err}")))?;
@@ -203,6 +215,11 @@ pub fn validate_target_url(raw_url: &str, allow_insecure_http: bool, label: &str
             if !allow_insecure_http {
                 return Err(RegistryError::Tls(format!(
                     "refusing plaintext http:// {label} {raw_url:?}: configure https:// with pinned mTLS or pass --allow-insecure-http explicitly"
+                )));
+            }
+            if !is_loopback_url_host(&parsed) {
+                return Err(RegistryError::Tls(format!(
+                    "refusing non-loopback plaintext http:// {label} {raw_url:?}: --allow-insecure-http is restricted strictly to loopback hosts (127.0.0.1, ::1, localhost)"
                 )));
             }
         }
@@ -825,11 +842,30 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn refuses_plaintext_http_by_default_and_allows_explicit_opt_in() {
+    async fn refuses_plaintext_http_by_default_and_allows_loopback_only_opt_in() {
         assert!(validate_target_url("http://127.0.0.1:9090", false, "relay").is_err());
         assert!(validate_target_url("http://127.0.0.1:9090", true, "relay").is_ok());
+        assert!(validate_target_url("http://[::1]:9090", true, "relay").is_ok());
+        assert!(validate_target_url("http://localhost:9090", true, "relay").is_ok());
         assert!(validate_target_url("https://127.0.0.1:9443", false, "relay").is_ok());
+        assert!(validate_target_url("https://relay.example:9443", false, "relay").is_ok());
         assert!(validate_target_url("ftp://127.0.0.1:21", true, "relay").is_err());
+
+        // Non-loopback plaintext http:// MUST be rejected even when allow_insecure_http == true (#4324).
+        for non_loopback in [
+            "http://10.0.0.1:9090",
+            "http://192.168.1.10:9090",
+            "http://0.0.0.0:9090",
+            "http://127.0.0.2:9090",
+            "http://relay.example:9090",
+            "http://localhost.evil.example:9090",
+            "http://[::ffff:127.0.0.1]:9090",
+        ] {
+            assert!(
+                validate_target_url(non_loopback, true, "relay").is_err(),
+                "non-loopback plaintext URL {non_loopback} must be rejected even with allow_insecure_http"
+            );
+        }
 
         let relay_http_default = RelayTargetConfig {
             relay_url: "https://relay-1.example".to_owned(),

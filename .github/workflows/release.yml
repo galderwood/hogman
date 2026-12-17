@@ -468,7 +468,7 @@ jobs:
           )
 
           const (
-          	sigContext = "hogman-client-release-v1"
+          	sigContext = "hogman-client-release-v2"
           	pinnedEdPEM = `-----BEGIN PUBLIC KEY-----
           MCowBQYDK2VwAyEAr8KUkcvnezl/nkTO/zIih1byfLYN62hNhtI0lQzUN3g=
           -----END PUBLIC KEY-----

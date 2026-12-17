@@ -27,9 +27,10 @@ use hogman_dag::{
     GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId, HybridKemKeyPair, InviteId, InviteSecret,
     InviteSubmission, IssueCertGrantOp, LogOp, RotateOwnerOp, ScopeSalt, SigAlg, SignedLogEntry,
     SubPenAddMemberOp, SubPenId, UnsignedLogEntry, WrapAlg, compute_dns_scope_commit,
-    compute_key_commit, encrypt_directory, sign_acme_owner_rotate, sign_acme_root_grant,
-    sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_device_pop, verify_acme_owner_rotate,
-    verify_acme_root_grant, verify_acme_subpen_delegation, verify_acme_subpen_grant, wrap_gmk,
+    compute_key_commit, encrypt_directory, sign_acme_owner_rotate, sign_acme_recovery_rotate,
+    sign_acme_root_grant, sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_device_pop,
+    verify_acme_owner_rotate, verify_acme_recovery_rotate, verify_acme_root_grant,
+    verify_acme_subpen_delegation, verify_acme_subpen_grant, wrap_gmk,
 };
 use hogman_registry::api::{
     AppendEntryRequest, BoundedTcpListener, CreatePenRequest, HEADER_NONCE, HEADER_PUBKEY,
@@ -102,11 +103,71 @@ impl PenFixture {
         Self::with_keys(group_id, sk_owner, recovery)
     }
 
-    fn with_arbitrary_group_id(group_id: GroupId) -> Self {
+    fn build_arbitrary_group_id_genesis(
+        group_id: GroupId,
+    ) -> (GroupId, Ed25519SecretKey, SignedLogEntry) {
         let sk_owner = Ed25519SecretKey::generate().unwrap();
         let recovery =
             GeneratedRecoveryBundle::generate(&group_id, 1, WrapAlg::X25519MlKem768).unwrap();
-        Self::with_keys(group_id, sk_owner, recovery)
+        let host1 = TestDevice::generate(true);
+        let gmk = Gmk::generate().unwrap();
+        let kc = compute_key_commit(&group_id, 1, 1, &gmk);
+        let h_ek = host1.kem.public_key().unwrap();
+        let h_pop = sign_device_pop(&host1.sk, &group_id, &h_ek).unwrap();
+        let h_wrap = wrap_gmk(&gmk, &h_ek, &group_id, 1, 1, &host1.pk()).unwrap();
+        let r_wrap = wrap_gmk(
+            &gmk,
+            &recovery.ek_recovery,
+            &group_id,
+            1,
+            1,
+            &recovery.pk_recovery,
+        )
+        .unwrap();
+        let dir = encrypt_directory(
+            &gmk,
+            &group_id,
+            1,
+            1,
+            1,
+            &sk_owner.public_key(),
+            &DirectorySnapshot::default(),
+        )
+        .unwrap();
+        let genesis = UnsignedLogEntry {
+            protocol_version: hogman_dag::PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: recovery.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: recovery.ek_recovery.clone(),
+                enc_dk_recovery: recovery.enc_dk_recovery.clone(),
+                initial_device_pubkey: host1.pk(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: h_ek,
+                initial_device_pop: h_pop,
+                initial_device_is_host: true,
+                initial_device_wrap: h_wrap,
+                recovery_wrap: r_wrap,
+                key_commit: kc,
+                directory: dir,
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        (group_id, sk_owner, genesis)
     }
 
     fn with_keys(
@@ -481,16 +542,18 @@ async fn swinherd_4322_1_deterministic_group_id_and_pinned_invite_roundtrip() {
     let (addr, server) = spawn_public(store.clone(), PublicApiConfig::default(), now).await;
     let client = TestClient::new(addr);
 
-    // 1. Random / non-deterministic GroupId MUST be rejected by POST /v2/pens (400) AND store!
-    let bad_fx = PenFixture::with_arbitrary_group_id(GroupId([0x99; 32]));
+    // 1. Random / non-deterministic GroupId MUST be rejected by AuthorityState, POST /v2/pens (400) AND store!
+    let (bad_gid, bad_owner_sk, bad_genesis) =
+        PenFixture::build_arbitrary_group_id_genesis(GroupId([0x99; 32]));
+    assert!(AuthorityState::from_genesis(bad_genesis.clone()).is_err());
     let bad_body = serde_json::to_vec(&CreatePenRequest {
-        entry_cbor_hex: hex::encode(bad_fx.genesis.to_canonical_cbor().unwrap()),
+        entry_cbor_hex: hex::encode(bad_genesis.to_canonical_cbor().unwrap()),
         wraps: vec![],
     })
     .unwrap();
     let (st_bad, _) = client
         .send_authed(
-            &bad_fx.sk_owner,
+            &bad_owner_sk,
             Method::POST,
             "/v2/pens",
             Some("application/json"),
@@ -499,9 +562,9 @@ async fn swinherd_4322_1_deterministic_group_id_and_pinned_invite_roundtrip() {
         )
         .await;
     assert_eq!(st_bad, StatusCode::BAD_REQUEST);
-    assert!(!store.pen_exists(bad_fx.group_id));
+    assert!(!store.pen_exists(bad_gid));
     assert_eq!(store.write_gate_count(), 0);
-    assert!(store.create_pen(bad_fx.genesis.clone(), &[], now).is_err());
+    assert!(store.create_pen(bad_genesis, &[], now).is_err());
 
     // 2. Deterministic GroupId succeeds 201 Created!
     let fx = PenFixture::new();
@@ -664,7 +727,8 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
     );
 
     let issuer_seed: [u8; 32] = std::array::from_fn(|i| 0x41 + (i as u8));
-    let issuer_pk = Ed25519SecretKey::from_bytes(issuer_seed).public_key();
+    let issuer_sk = Ed25519SecretKey::from_bytes(issuer_seed);
+    let issuer_pk = issuer_sk.public_key();
     assert_eq!(
         issuer_pk.to_hex(),
         "adc14011f82d1c56d956aa4f9d73d8858361a606048525e0d08c638dc75dd8c7"
@@ -681,6 +745,7 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
     let golden_grant_id = GrantId([0xAA; 16]);
     let golden_subpen_id = SubPenId([0xBB; 16]);
     let golden_scope_salt = ScopeSalt([0x33; 32]);
+    let golden_expiry_unix: i64 = 1_800_000_000;
     let golden_commit =
         compute_dns_scope_commit(&golden_group_id, "kids", &golden_scope_salt).unwrap();
     assert_eq!(
@@ -688,31 +753,33 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
         "e66654063d2097c88798d9a69e3e17faf9814724625244c4f49653f62d53b23c"
     );
 
-    // 1. Root grant (owner_epoch=0)
+    // 1. Root grant (owner_epoch=1, expires_at_unix=1800000000)
     let sig_root = sign_acme_root_grant(
         &primary_sk,
         &golden_group_id,
-        0,
+        1,
         &golden_grant_id,
         &host_pk,
+        golden_expiry_unix,
     );
     assert_eq!(
         hex::encode(sig_root.as_bytes()),
-        "375181eb61f6cac57856416174df9f6832c5acb4c0ca8d02528ac8a63faa967819b545681021641f3ff06f40b61dfd6931ddc7041aeed059d1c5a0241c92a703"
+        "2bde5110f78aa418f344754a8c1db18f58154b6d43f6fdbe0a539b36fcb135452629dff5d7b3f7359316c714f410a7648978ca700ac4094c969e83ecaf2ece08"
     );
 
-    // 2. Sub-Pen grant (owner_epoch=0)
+    // 2. Sub-Pen grant (owner_epoch=1, expires_at_unix=1800000000)
     let sig_subpen = sign_acme_subpen_grant(
         &primary_sk,
         &golden_group_id,
-        0,
+        1,
         &golden_grant_id,
         &host_pk,
         &golden_commit,
+        golden_expiry_unix,
     );
     assert_eq!(
         hex::encode(sig_subpen.as_bytes()),
-        "df733200adab39d296f7d046fc843d54d0b10cd68e3933c42f1612d109e25dead762d67f0ca6332f983c7055ea34c45ba478fc29eeb146cf355b89759f47bc0e"
+        "3e81eceabad4e8c70ac584864c522a0fd5bd5f604e67e27e5dba5fa00e261191ffea216e591d0e32d6bddaea07909492b2d2c43020be6cd431eb2f5e353d5801"
     );
 
     // 3. Sub-Pen Admin delegation (owner_epoch=0)
@@ -741,6 +808,35 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
         "5a1f729cc97b763d280acf901b7fa56ca13eca3b9ef444249db395e35500349b5e515f97f004532ab102c4cd131965ca4ee5c03417f6c88d51ac1f1043c7c00a"
     );
 
+    // 5. Dual-signed Recovery key rotation (owner_epoch=1, recovery_epoch=2)
+    let (sig_rec_owner, sig_rec_old) = sign_acme_recovery_rotate(
+        &primary_sk,
+        &issuer_sk,
+        &golden_group_id,
+        1,
+        2,
+        &new_pk_owner,
+    );
+    assert_eq!(
+        hex::encode(sig_rec_owner.as_bytes()),
+        "1effe6d8018f591d2e5cf8ea57843e2ff472730d8d2a0a28cb1880b9171ffcda9d2eb57b732401f87eeb4a63f861c62e5275b00bc78f57bc1defa2db651a4b00"
+    );
+    assert_eq!(
+        hex::encode(sig_rec_old.as_bytes()),
+        "0454a513a5ef1baf6647fe446c7c46b7bfe5a9eb6c507d9094ffd85ab9846e14400471ebe4e6aa67a2605bed82515ee6d3a9b49bfb5117472ee6844faec0160c"
+    );
+    verify_acme_recovery_rotate(
+        &primary_sk.public_key(),
+        &issuer_pk,
+        &golden_group_id,
+        1,
+        2,
+        &new_pk_owner,
+        &sig_rec_owner,
+        &sig_rec_old,
+    )
+    .unwrap();
+
     // -----------------------------------------------------------------------
     // Part B: Full Live mTLS POST /internal/v2/verify-acme-grant Round-Trips
     // -----------------------------------------------------------------------
@@ -759,10 +855,18 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
     let billing_verifier = Arc::new(
         BillingProofVerifier::from_pubkey_hex(&primary_sk.public_key().to_hex()).unwrap(),
     );
+    let now = 1_700_000_000_i64;
+    let grant_exp = golden_expiry_unix;
     let srv = InternalMtlsServer::spawn(
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         server_tls,
-        InternalApiState::new(store.clone(), billing_verifier, relay_sync, pins),
+        InternalApiState::with_clock(
+            store.clone(),
+            billing_verifier,
+            relay_sync,
+            pins,
+            Arc::new(move || now + 60),
+        ),
     )
     .await
     .unwrap();
@@ -772,7 +876,6 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
     );
     let ns1_tls = pki.client_tls(&pki.ns1_cert, &pki.ns1_key);
 
-    let now = 1_700_000_000_i64;
     let mut fx = PenFixture::new();
     store.create_pen(fx.genesis.clone(), &[], now).unwrap();
 
@@ -811,7 +914,8 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
 
     // Case 1: Owner root grant (owner_epoch=1)
     let g_root = GrantId([0x10; 16]);
-    let g_root_sig = sign_acme_root_grant(&fx.sk_owner, &fx.group_id, 1, &g_root, &fx.host1.pk());
+    let g_root_sig =
+        sign_acme_root_grant(&fx.sk_owner, &fx.group_id, 1, &g_root, &fx.host1.pk(), grant_exp);
     let e_root = fx.sign_op(
         &fx.sk_owner,
         None,
@@ -819,6 +923,7 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
             grant_id: g_root,
             host_pubkey: fx.host1.pk(),
             scope: CertGrantScope::RootPen,
+            expires_at_unix: grant_exp,
             ns1_grant_sig: g_root_sig,
         }),
     );
@@ -836,6 +941,7 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
         &g_owner_sub,
         &fx.host1.pk(),
         &dns_commit,
+        grant_exp,
     );
     let e_owner_sub = fx.sign_op(
         &fx.sk_owner,
@@ -847,6 +953,7 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
                 subpen_id,
                 dns_scope_commit: dns_commit,
             },
+            expires_at_unix: grant_exp,
             ns1_grant_sig: g_owner_sub_sig,
         }),
     );
@@ -864,6 +971,7 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
         &g_admin_sub,
         &fx.host1.pk(),
         &dns_commit,
+        grant_exp,
     );
     let e_admin_sub = fx.sign_op(
         &admin.sk,
@@ -875,6 +983,7 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
                 subpen_id,
                 dns_scope_commit: dns_commit,
             },
+            expires_at_unix: grant_exp,
             ns1_grant_sig: g_admin_sub_sig,
         }),
     );
@@ -914,15 +1023,21 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
     .await;
     assert!(r1.allowed);
     assert_eq!(r1.owner_epoch, 1);
+    assert_eq!(r1.recovery_epoch, 1);
+    assert_eq!(r1.expires_at_unix, Some(grant_exp));
     assert_eq!(
         json_keys(&v1),
         HashSet::from([
             "allowed".to_owned(),
             "tier".to_owned(),
             "owner_epoch".to_owned(),
+            "recovery_epoch".to_owned(),
+            "genesis_pk_owner".to_owned(),
+            "genesis_pk_recovery".to_owned(),
             "pk_owner".to_owned(),
             "pk_recovery".to_owned(),
             "issuer_pubkey".to_owned(),
+            "expires_at_unix".to_owned(),
             "grant_sig".to_owned(),
         ])
     );
@@ -932,8 +1047,16 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
     let r1_pk_owner = Ed25519PublicKey(
         decode_lower_hex_fixed::<32>(r1.pk_owner.as_deref().unwrap(), "pk_owner").unwrap(),
     );
-    verify_acme_root_grant(&r1_pk_owner, &fx.group_id, r1.owner_epoch, &g_root, &fx.host1.pk(), &r1_sig)
-        .unwrap();
+    verify_acme_root_grant(
+        &r1_pk_owner,
+        &fx.group_id,
+        r1.owner_epoch,
+        &g_root,
+        &fx.host1.pk(),
+        r1.expires_at_unix.unwrap(),
+        &r1_sig,
+    )
+    .unwrap();
 
     // Verify Case 2 (Owner SubPen: has subpen_id, NO delegation_sig)
     let (v2, r2) = call_verify(&VerifyAcmeGrantRequest {
@@ -959,6 +1082,7 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
         &g_owner_sub,
         &fx.host1.pk(),
         &dns_commit,
+        r2.expires_at_unix.unwrap(),
         &r2_sig,
     )
     .unwrap();
@@ -980,9 +1104,13 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
             "allowed".to_owned(),
             "tier".to_owned(),
             "owner_epoch".to_owned(),
+            "recovery_epoch".to_owned(),
+            "genesis_pk_owner".to_owned(),
+            "genesis_pk_recovery".to_owned(),
             "pk_owner".to_owned(),
             "pk_recovery".to_owned(),
             "issuer_pubkey".to_owned(),
+            "expires_at_unix".to_owned(),
             "grant_sig".to_owned(),
             "subpen_id".to_owned(),
             "delegation_sig".to_owned(),
@@ -1012,11 +1140,12 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
         &g_admin_sub,
         &fx.host1.pk(),
         &dns_commit,
+        r3.expires_at_unix.unwrap(),
         &r3_grant_sig,
     )
     .unwrap();
 
-    // Case 4: RotateOwner (owner_epoch=2) + new grant -> includes owner_rotate_sig verified under pk_recovery!
+    // Case 4: RotateOwner (owner_epoch=2) + new grant -> includes key_rotations verified under genesis pk_recovery!
     let new_owner_sk = Ed25519SecretKey::generate().unwrap();
     let gmk2 = Gmk::generate().unwrap();
     let kc2 = compute_key_commit(&fx.group_id, 2, 2, &gmk2);
@@ -1076,7 +1205,7 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
         .unwrap();
     fx.state.apply_entry(e_rot, None).unwrap();
 
-    // Superseded epoch-1 SubPenAdmin grant MUST be denied with owner_epoch=0 and NO crypto fields!
+    // Superseded epoch-1 SubPenAdmin grant MUST be denied with owner_epoch=0, recovery_epoch=0 and NO crypto fields!
     let (v_denied, r_denied) = call_verify(&VerifyAcmeGrantRequest {
         group_id: fx.group_id.to_hex(),
         host_pubkey: fx.host1.pk().to_hex(),
@@ -1088,7 +1217,9 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
     .await;
     assert!(!r_denied.allowed);
     assert_eq!(r_denied.owner_epoch, 0);
+    assert_eq!(r_denied.recovery_epoch, 0);
     assert!(r_denied.reason.is_some());
+    assert!(r_denied.key_rotations.is_empty());
     assert_eq!(
         json_keys(&v_denied),
         HashSet::from([
@@ -1096,12 +1227,20 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
             "tier".to_owned(),
             "reason".to_owned(),
             "owner_epoch".to_owned(),
+            "recovery_epoch".to_owned(),
         ])
     );
 
-    // New epoch-2 grant issued by new_owner_sk includes owner_rotate_sig!
+    // New epoch-2 grant issued by new_owner_sk includes Genesis-anchored key_rotations!
     let g_epoch2 = GrantId([0x40; 16]);
-    let g_epoch2_sig = sign_acme_root_grant(&new_owner_sk, &fx.group_id, 2, &g_epoch2, &fx.host1.pk());
+    let g_epoch2_sig = sign_acme_root_grant(
+        &new_owner_sk,
+        &fx.group_id,
+        2,
+        &g_epoch2,
+        &fx.host1.pk(),
+        grant_exp,
+    );
     let e_epoch2 = UnsignedLogEntry {
         protocol_version: hogman_dag::PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1117,6 +1256,7 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
             grant_id: g_epoch2,
             host_pubkey: fx.host1.pk(),
             scope: CertGrantScope::RootPen,
+            expires_at_unix: grant_exp,
             ns1_grant_sig: g_epoch2_sig,
         }),
     }
@@ -1137,23 +1277,32 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
     .await;
     assert!(r4.allowed);
     assert_eq!(r4.owner_epoch, 2);
+    assert_eq!(r4.recovery_epoch, 1);
+    assert_eq!(r4.expires_at_unix, Some(grant_exp));
+    assert_eq!(r4.key_rotations.len(), 1);
+    assert_eq!(r4.key_rotations[0].kind, "owner");
+    assert_eq!(r4.key_rotations[0].owner_epoch, 2);
     assert_eq!(
         json_keys(&v4),
         HashSet::from([
             "allowed".to_owned(),
             "tier".to_owned(),
             "owner_epoch".to_owned(),
+            "recovery_epoch".to_owned(),
+            "genesis_pk_owner".to_owned(),
+            "genesis_pk_recovery".to_owned(),
             "pk_owner".to_owned(),
             "pk_recovery".to_owned(),
             "issuer_pubkey".to_owned(),
+            "expires_at_unix".to_owned(),
             "grant_sig".to_owned(),
-            "owner_rotate_sig".to_owned(),
+            "key_rotations".to_owned(),
         ])
     );
     let r4_rot_sig = Ed25519Signature(
         decode_lower_hex_fixed::<64>(
-            r4.owner_rotate_sig.as_deref().unwrap(),
-            "owner_rotate_sig",
+            r4.key_rotations[0].recovery_sig.as_deref().unwrap(),
+            "recovery_sig",
         )
         .unwrap(),
     );
@@ -1174,6 +1323,7 @@ async fn swinherd_4322_3_golden_go_rust_acme_proof_vectors_and_mtls_roundtrip() 
         2,
         &g_epoch2,
         &fx.host1.pk(),
+        r4.expires_at_unix.unwrap(),
         &r4_grant_sig,
     )
     .unwrap();
@@ -1203,7 +1353,15 @@ async fn swinherd_4322_4_sse_watch_lagged_emits_resync_and_closes_without_silent
         let mut gid_bytes = [0u8; 16];
         gid_bytes[..4].copy_from_slice(&i.to_be_bytes());
         let grant_id = GrantId(gid_bytes);
-        let sig = sign_acme_root_grant(&fx.sk_owner, &fx.group_id, 1, &grant_id, &fx.host1.pk());
+        let grant_exp = now + 86_400;
+        let sig = sign_acme_root_grant(
+            &fx.sk_owner,
+            &fx.group_id,
+            1,
+            &grant_id,
+            &fx.host1.pk(),
+            grant_exp,
+        );
         let entry = fx.sign_op(
             &fx.sk_owner,
             None,
@@ -1211,6 +1369,7 @@ async fn swinherd_4322_4_sse_watch_lagged_emits_resync_and_closes_without_silent
                 grant_id,
                 host_pubkey: fx.host1.pk(),
                 scope: CertGrantScope::RootPen,
+                expires_at_unix: grant_exp,
                 ns1_grant_sig: sig,
             }),
         );

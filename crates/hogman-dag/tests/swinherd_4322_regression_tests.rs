@@ -14,8 +14,8 @@ use hogman_dag::{
     AcmeGrantCheck, AddDeviceOp, AuthorityState, CanonicalCbor, CertGrantScope, DagError,
     DirectorySnapshot, Ed25519SecretKey, EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle,
     GenesisOp, Gmk, GrantId, GrantSubPenAdminOp, GroupId, HybridKemKeyPair, InviteId, InviteSecret,
-    InviteSubmission, IssueCertGrantOp, LogOp, MAX_IN_MEMORY_SNAPSHOTS, PROTOCOL_VERSION,
-    RevokeGrantOp, RotateOwnerOp, ScopeSalt, SigAlg, StrictV2Verifier, SubPenId,
+    InviteSubmission, IssueCertGrantOp, KeyRotationProof, LogOp, MAX_IN_MEMORY_SNAPSHOTS,
+    PROTOCOL_VERSION, RevokeGrantOp, RotateOwnerOp, ScopeSalt, SigAlg, StrictV2Verifier, SubPenId,
     UnsignedLogEntry, WrapAlg, acme_owner_rotate_payload, acme_root_grant_payload,
     acme_subpen_delegation_payload, acme_subpen_grant_payload, compute_bind_mac,
     compute_dns_scope_commit, compute_key_commit, encrypt_directory, sign_acme_owner_rotate,
@@ -23,6 +23,8 @@ use hogman_dag::{
     verify_acme_owner_rotate, verify_acme_root_grant, verify_acme_subpen_delegation,
     verify_acme_subpen_grant, wrap_gmk,
 };
+
+const TEST_GRANT_EXPIRY_UNIX: i64 = 1_800_000_000;
 
 struct TestPen {
     group_id: GroupId,
@@ -316,17 +318,78 @@ fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
             .is_err()
     );
 
-    // Fake pen using identical GroupId fails verify_genesis_pin against real pen's pin!
-    let shared_gid = GroupId([0x99; 32]);
-    let fake_pen = new_test_pen(Some(shared_gid));
-    let real_pen = new_test_pen(Some(shared_gid));
-    assert_eq!(fake_pen.group_id, real_pen.group_id);
-    assert_ne!(fake_pen.genesis_hash, real_pen.genesis_hash);
+    // #4324 #2a: Genesis with a non-deterministic / mismatched GroupId is rejected fail-closed by AuthorityState::from_genesis!
+    let mismatched_gid = GroupId([0x99; 32]);
+    let bad_owner_sk = Ed25519SecretKey::generate().unwrap();
+    let bad_owner_pk = bad_owner_sk.public_key();
+    let bad_rec =
+        GeneratedRecoveryBundle::generate(&mismatched_gid, 1, WrapAlg::X25519MlKem768).unwrap();
+    let bad_init_sk = Ed25519SecretKey::generate().unwrap();
+    let bad_init_pk = bad_init_sk.public_key();
+    let bad_init_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+    let bad_init_pop = sign_device_pop(&bad_init_sk, &mismatched_gid, &bad_init_ek).unwrap();
+    let bad_gmk = Gmk::generate().unwrap();
+    let bad_genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: mismatched_gid,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: bad_owner_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: bad_owner_pk,
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: bad_rec.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: bad_rec.ek_recovery.clone(),
+            enc_dk_recovery: bad_rec.enc_dk_recovery.clone(),
+            initial_device_pubkey: bad_init_pk,
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: bad_init_ek.clone(),
+            initial_device_pop: bad_init_pop,
+            initial_device_is_host: false,
+            initial_device_wrap: wrap_gmk(
+                &bad_gmk,
+                &bad_init_ek,
+                &mismatched_gid,
+                1,
+                1,
+                &bad_init_pk,
+            )
+            .unwrap(),
+            recovery_wrap: wrap_gmk(
+                &bad_gmk,
+                &bad_rec.ek_recovery,
+                &mismatched_gid,
+                1,
+                1,
+                &bad_rec.pk_recovery,
+            )
+            .unwrap(),
+            key_commit: compute_key_commit(&mismatched_gid, 1, 1, &bad_gmk),
+            directory: encrypt_directory(
+                &bad_gmk,
+                &mismatched_gid,
+                1,
+                1,
+                1,
+                &bad_owner_pk,
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+        })),
+    }
+    .sign(&bad_owner_sk)
+    .unwrap();
     assert!(
-        fake_pen
-            .state
-            .verify_genesis_pin(&real_pen.genesis_hash, &real_pen.sk_owner.public_key())
-            .is_err()
+        matches!(AuthorityState::from_genesis(bad_genesis), Err(DagError::InvalidLog(_))),
+        "Genesis with mismatched non-deterministic group_id must fail closed"
     );
 }
 
@@ -348,27 +411,41 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     let subpen_grant_id = GrantId([0x02; 16]);
 
     // 1. Verify exact canonical UTF-8 `\n`-terminated byte payloads (matching Go challenge-dns).
-    let root_payload = acme_root_grant_payload(&pen.group_id, 1, &root_grant_id, &host_pk);
+    let root_payload = acme_root_grant_payload(
+        &pen.group_id,
+        1,
+        &root_grant_id,
+        &host_pk,
+        TEST_GRANT_EXPIRY_UNIX,
+    );
     let expected_root = format!(
-        "hogman-v2-acme-grant\n{}\n1\n{}\n{}\nroot\n",
+        "hogman-v2-acme-grant\n{}\n1\n{}\n{}\nroot\n{}\n",
         pen.group_id.to_hex(),
         root_grant_id.to_hex(),
         host_pk.to_hex(),
+        TEST_GRANT_EXPIRY_UNIX,
     );
     assert_eq!(root_payload, expected_root.as_bytes());
-    assert_eq!(root_payload.iter().filter(|&&b| b == b'\n').count(), 6);
+    assert_eq!(root_payload.iter().filter(|&&b| b == b'\n').count(), 7);
 
-    let subpen_payload =
-        acme_subpen_grant_payload(&pen.group_id, 1, &subpen_grant_id, &host_pk, &commit);
+    let subpen_payload = acme_subpen_grant_payload(
+        &pen.group_id,
+        1,
+        &subpen_grant_id,
+        &host_pk,
+        &commit,
+        TEST_GRANT_EXPIRY_UNIX,
+    );
     let expected_subpen = format!(
-        "hogman-v2-acme-grant\n{}\n1\n{}\n{}\nsubpen\n{}\n",
+        "hogman-v2-acme-grant\n{}\n1\n{}\n{}\nsubpen\n{}\n{}\n",
         pen.group_id.to_hex(),
         subpen_grant_id.to_hex(),
         host_pk.to_hex(),
         commit.to_hex(),
+        TEST_GRANT_EXPIRY_UNIX,
     );
     assert_eq!(subpen_payload, expected_subpen.as_bytes());
-    assert_eq!(subpen_payload.iter().filter(|&&b| b == b'\n').count(), 7);
+    assert_eq!(subpen_payload.iter().filter(|&&b| b == b'\n').count(), 8);
 
     let del_payload =
         acme_subpen_delegation_payload(&pen.group_id, 1, &subpen_id, &admin_pk, &commit);
@@ -459,7 +536,14 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     pen.state.apply_entry(del_entry, None).unwrap();
 
     // 3. Forged ns1_grant_sig on IssueCertGrant is rejected; valid Root + SubPen grants succeed.
-    let bad_root_sig = sign_acme_root_grant(&sk_admin, &pen.group_id, 1, &root_grant_id, &host_pk);
+    let bad_root_sig = sign_acme_root_grant(
+        &sk_admin,
+        &pen.group_id,
+        1,
+        &root_grant_id,
+        &host_pk,
+        TEST_GRANT_EXPIRY_UNIX,
+    );
     let bad_root_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: pen.group_id,
@@ -475,6 +559,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
             grant_id: root_grant_id,
             host_pubkey: host_pk,
             scope: CertGrantScope::RootPen,
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: bad_root_sig,
         }),
     }
@@ -485,8 +570,14 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
         Err(DagError::Unauthorized(_))
     ));
 
-    let good_root_sig =
-        sign_acme_root_grant(&pen.sk_owner, &pen.group_id, 1, &root_grant_id, &host_pk);
+    let good_root_sig = sign_acme_root_grant(
+        &pen.sk_owner,
+        &pen.group_id,
+        1,
+        &root_grant_id,
+        &host_pk,
+        TEST_GRANT_EXPIRY_UNIX,
+    );
     let root_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: pen.group_id,
@@ -502,6 +593,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
             grant_id: root_grant_id,
             host_pubkey: host_pk,
             scope: CertGrantScope::RootPen,
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: good_root_sig,
         }),
     }
@@ -516,6 +608,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
         &subpen_grant_id,
         &host_pk,
         &commit,
+        TEST_GRANT_EXPIRY_UNIX,
     );
     let subpen_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
@@ -535,6 +628,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
                 subpen_id,
                 dns_scope_commit: commit,
             },
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: good_subpen_sig,
         }),
     }
@@ -545,18 +639,23 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     // Verify Root proof bundle.
     let root_bundle = pen.state.acme_grant_proof_bundle(&root_grant_id).unwrap();
     assert_eq!(root_bundle.owner_epoch, 1);
+    assert_eq!(root_bundle.recovery_epoch, 1);
+    assert_eq!(root_bundle.genesis_pk_owner, owner_pk);
+    assert_eq!(root_bundle.genesis_pk_recovery, rec_pk);
     assert_eq!(root_bundle.pk_owner, owner_pk);
     assert_eq!(root_bundle.pk_recovery, rec_pk);
     assert_eq!(root_bundle.issuer_pubkey, owner_pk);
+    assert_eq!(root_bundle.expires_at_unix, TEST_GRANT_EXPIRY_UNIX);
     assert_eq!(root_bundle.subpen_id, None);
     assert_eq!(root_bundle.delegation_sig, None);
-    assert_eq!(root_bundle.owner_rotate_sig, None);
+    assert!(root_bundle.key_rotations.is_empty());
     verify_acme_root_grant(
         &root_bundle.pk_owner,
         &pen.group_id,
         root_bundle.owner_epoch,
         &root_grant_id,
         &host_pk,
+        root_bundle.expires_at_unix,
         &root_bundle.grant_sig,
     )
     .unwrap();
@@ -564,10 +663,12 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     // Verify SubPenAdmin proof bundle (2-link chain: pk_owner -> admin_pk -> grant).
     let sub_bundle = pen.state.acme_grant_proof_bundle(&subpen_grant_id).unwrap();
     assert_eq!(sub_bundle.owner_epoch, 1);
+    assert_eq!(sub_bundle.recovery_epoch, 1);
     assert_eq!(sub_bundle.issuer_pubkey, admin_pk);
+    assert_eq!(sub_bundle.expires_at_unix, TEST_GRANT_EXPIRY_UNIX);
     assert_eq!(sub_bundle.subpen_id, Some(subpen_id));
     assert!(sub_bundle.delegation_sig.is_some());
-    assert_eq!(sub_bundle.owner_rotate_sig, None);
+    assert!(sub_bundle.key_rotations.is_empty());
     verify_acme_subpen_delegation(
         &sub_bundle.pk_owner,
         &pen.group_id,
@@ -585,6 +686,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
         &subpen_grant_id,
         &host_pk,
         &commit,
+        sub_bundle.expires_at_unix,
         &sub_bundle.grant_sig,
     )
     .unwrap();
@@ -720,8 +822,15 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     pen.state.apply_entry(del2_entry, None).unwrap();
 
     let grant2_id = GrantId([0x22; 16]);
-    let grant2_sig =
-        sign_acme_subpen_grant(&sk_admin, &pen.group_id, 2, &grant2_id, &host_pk, &commit);
+    let grant2_sig = sign_acme_subpen_grant(
+        &sk_admin,
+        &pen.group_id,
+        2,
+        &grant2_id,
+        &host_pk,
+        &commit,
+        TEST_GRANT_EXPIRY_UNIX,
+    );
     let grant2_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: pen.group_id,
@@ -740,6 +849,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
                 subpen_id,
                 dns_scope_commit: commit,
             },
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: grant2_sig,
         }),
     }
@@ -749,19 +859,26 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
 
     let bundle2 = pen.state.acme_grant_proof_bundle(&grant2_id).unwrap();
     assert_eq!(bundle2.owner_epoch, 2);
+    assert_eq!(bundle2.recovery_epoch, 1);
+    assert_eq!(bundle2.genesis_pk_owner, owner_pk);
+    assert_eq!(bundle2.genesis_pk_recovery, rec_pk);
     assert_eq!(bundle2.pk_owner, owner2_pk);
     assert_eq!(bundle2.pk_recovery, rec_pk);
     assert_eq!(bundle2.issuer_pubkey, admin_pk);
-    assert!(bundle2.owner_rotate_sig.is_some());
+    assert_eq!(bundle2.expires_at_unix, TEST_GRANT_EXPIRY_UNIX);
+    assert_eq!(bundle2.key_rotations.len(), 1);
     assert!(bundle2.delegation_sig.is_some());
 
     // Verify all 3 links end-to-end with zero CBOR parsing!
+    let KeyRotationProof::Owner { recovery_sig, .. } = &bundle2.key_rotations[0] else {
+        panic!("expected Owner key rotation proof");
+    };
     verify_acme_owner_rotate(
         &bundle2.pk_recovery,
         &pen.group_id,
         bundle2.owner_epoch,
         &bundle2.pk_owner,
-        bundle2.owner_rotate_sig.as_ref().unwrap(),
+        recovery_sig,
     )
     .unwrap();
     verify_acme_subpen_delegation(
@@ -781,6 +898,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
         &grant2_id,
         &host_pk,
         &commit,
+        bundle2.expires_at_unix,
         &bundle2.grant_sig,
     )
     .unwrap();
@@ -863,6 +981,7 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
                 subpen_id,
                 dns_scope_commit: commit,
             },
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_subpen_grant(
                 &sk_admin,
                 &pen.group_id,
@@ -870,6 +989,7 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
                 &g_admin,
                 &host_pk,
                 &commit,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     }
@@ -893,12 +1013,14 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
             grant_id: g_owner,
             host_pubkey: host_pk,
             scope: CertGrantScope::RootPen,
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &pen.sk_owner,
                 &pen.group_id,
                 1,
                 &g_owner,
                 &host_pk,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     }
@@ -941,12 +1063,14 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
             grant_id: g_owner,
             host_pubkey: host_pk,
             scope: CertGrantScope::RootPen,
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &pen.sk_owner,
                 &pen.group_id,
                 1,
                 &g_owner,
                 &host_pk,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     }
@@ -974,6 +1098,7 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
                 subpen_id,
                 dns_scope_commit: commit,
             },
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_subpen_grant(
                 &sk_admin,
                 &pen.group_id,
@@ -981,6 +1106,7 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
                 &g_admin2,
                 &host_pk,
                 &commit,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     }
@@ -1012,12 +1138,14 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
             grant_id: g_equiv,
             host_pubkey: host_pk,
             scope: CertGrantScope::RootPen,
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &pen.sk_owner,
                 &pen.group_id,
                 1,
                 &g_equiv,
                 &host_pk,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     }
@@ -1072,12 +1200,14 @@ fn swinherd_4322_9_bounded_snapshots_over_2000_entries_and_deep_rollback_reconst
                 grant_id,
                 host_pubkey: host_pk,
                 scope: CertGrantScope::RootPen,
+                expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
                 ns1_grant_sig: sign_acme_root_grant(
                     &pen.sk_owner,
                     &pen.group_id,
                     1,
                     &grant_id,
                     &host_pk,
+                    TEST_GRANT_EXPIRY_UNIX,
                 ),
             }),
         }

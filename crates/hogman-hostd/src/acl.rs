@@ -65,35 +65,52 @@ const LOG_PUSH_INITIAL_BUF_CAP: usize = 4096;
 /// Monotonic nonce for atomic temporary persistence files.
 static PERSIST_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
+const fn default_persisted_min_owner_epoch() -> u64 {
+    1
+}
+
 /// Persisted Layer-0 authority log snapshot stored at `config.authority_log_path`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedAuthorityLog {
     pub entries_cbor_hex: Vec<String>,
     #[serde(default)]
     pub checkpoints_cbor_hex: BTreeMap<u64, String>,
-    /// Pinned Genesis entry hash (`#4322 #1`) verified fail-closed on reload.
+    /// Pinned Genesis entry hash (`#4322 #1`, `#4324 #2b`) verified fail-closed on reload.
     #[serde(default)]
     pub pinned_genesis_hash: Option<EntryHash>,
-    /// Pinned Genesis `pk_owner` (`#4322 #1`) verified fail-closed on reload.
+    /// Pinned Genesis `pk_owner` (`#4322 #1`, `#4324 #2b`) verified fail-closed on reload.
     #[serde(default)]
     pub pinned_pk_owner: Option<Ed25519PublicKey>,
+    /// Monotonic high-water `owner_epoch` floor (`>= 1`, never lowered, `#4324 #3`).
+    #[serde(default = "default_persisted_min_owner_epoch")]
+    pub min_owner_epoch: u64,
 }
 
-/// Loads a verified [`AuthorityState`] and any persisted checkpoint blobs from a JSON
-/// [`PersistedAuthorityLog`] file on disk.
-pub fn load_authority_log_from_file(
-    path: &Path,
-) -> Result<(AuthorityState, BTreeMap<u64, CheckpointBlob>)> {
-    load_authority_log_from_file_with_pin(path, None)
-}
-
-/// Loads a verified [`AuthorityState`] and any persisted checkpoint blobs from disk,
-/// enforcing both any persisted `(pinned_genesis_hash, pinned_pk_owner)` AND an optional
-/// caller-supplied `expected_pin` fail-closed against fake-pen Genesis/spine swaps (`#4322 #1`).
+/// Loads a verified [`AuthorityState`], retained checkpoint blobs, and the effective
+/// monotonic `min_owner_epoch` floor from disk, ALWAYS enforcing
+/// `verify_genesis_and_epoch_pin(expected_genesis_hash, expected_genesis_pk_owner, effective_min_owner_epoch)`
+/// and `from_spine_and_checkpoint_with_pin` fail-closed against fake-pen Genesis swaps
+/// and retired-owner epoch downgrades (`#4324 #2b, #3`).
 pub fn load_authority_log_from_file_with_pin(
     path: &Path,
-    expected_pin: Option<(EntryHash, Ed25519PublicKey)>,
-) -> Result<(AuthorityState, BTreeMap<u64, CheckpointBlob>)> {
+    expected_genesis_hash: &EntryHash,
+    expected_genesis_pk_owner: &Ed25519PublicKey,
+    min_owner_epoch: u64,
+) -> Result<(AuthorityState, BTreeMap<u64, CheckpointBlob>, u64)> {
+    if min_owner_epoch < 1 {
+        return Err(HostdError::Config(
+            "min_owner_epoch must be >= 1".to_owned(),
+        ));
+    }
+    if *expected_genesis_hash == EntryHash::ZERO {
+        return Err(HostdError::Config(
+            "expected_genesis_hash pin must be non-zero".to_owned(),
+        ));
+    }
+    expected_genesis_pk_owner
+        .validate()
+        .map_err(|err| HostdError::Config(format!("invalid expected_genesis_pk_owner: {err}")))?;
+
     let raw = std::fs::read_to_string(path).map_err(|err| {
         HostdError::Config(format!(
             "failed to read authority log {}: {err}",
@@ -113,6 +130,30 @@ pub fn load_authority_log_from_file_with_pin(
             path.display()
         )));
     }
+    if persisted.min_owner_epoch < 1 {
+        return Err(HostdError::Config(format!(
+            "authority log {} has invalid min_owner_epoch 0",
+            path.display()
+        )));
+    }
+    match (persisted.pinned_genesis_hash, persisted.pinned_pk_owner) {
+        (Some(hash), Some(pk)) => {
+            if hash != *expected_genesis_hash || pk != *expected_genesis_pk_owner {
+                return Err(HostdError::Forbidden(format!(
+                    "authority log {} persisted Genesis pin does not match configured pin",
+                    path.display()
+                )));
+            }
+        }
+        _ => {
+            return Err(HostdError::Config(format!(
+                "authority log {} is missing mandatory Genesis pin metadata",
+                path.display()
+            )));
+        }
+    }
+
+    let effective_min_owner_epoch = min_owner_epoch.max(persisted.min_owner_epoch);
 
     let mut decoded_entries = Vec::with_capacity(persisted.entries_cbor_hex.len());
     for entry_hex in &persisted.entries_cbor_hex {
@@ -139,14 +180,24 @@ pub fn load_authority_log_from_file_with_pin(
         let mut iter = decoded_entries.into_iter();
         let genesis = iter.next().expect("checked non-empty");
         let mut state = AuthorityState::from_genesis(genesis)?;
+        state.verify_genesis_and_epoch_pin(
+            expected_genesis_hash,
+            expected_genesis_pk_owner,
+            1,
+        )?;
         for entry in iter {
             let blob = checkpoints.get(&entry.body.seq).cloned();
             state.apply_entry(entry, blob)?;
         }
+        state.verify_genesis_and_epoch_pin(
+            expected_genesis_hash,
+            expected_genesis_pk_owner,
+            effective_min_owner_epoch,
+        )?;
         state
     } else {
-        // Compacted spine + checkpoint + tail layout.
-        let genesis = decoded_entries[0].clone();
+        // Compacted spine + checkpoint + tail layout: enforce Genesis pin and min_owner_epoch
+        // directly inside `AuthorityState::from_spine_and_checkpoint_with_pin` (#4324 #3).
         let cp_idx = decoded_entries
             .iter()
             .enumerate()
@@ -162,7 +213,7 @@ pub fn load_authority_log_from_file_with_pin(
                     path.display()
                 ))
             })?;
-        let spine_entries = &decoded_entries[1..cp_idx];
+        let spine_entries = &decoded_entries[..cp_idx];
         let cp_entry = &decoded_entries[cp_idx];
         let cp_blob = checkpoints.get(&cp_entry.body.seq).ok_or_else(|| {
             HostdError::Config(format!(
@@ -179,44 +230,44 @@ pub fn load_authority_log_from_file_with_pin(
                 (e, b)
             })
             .collect();
-        AuthorityState::from_spine_and_checkpoint_strict(
-            &genesis,
+        AuthorityState::from_spine_and_checkpoint_with_pin(
             spine_entries,
-            cp_entry,
-            cp_blob,
+            Some(cp_entry),
+            Some(cp_blob),
+            expected_genesis_hash,
+            expected_genesis_pk_owner,
+            effective_min_owner_epoch,
             &tail_entries,
         )?
     };
 
-    match (persisted.pinned_genesis_hash, persisted.pinned_pk_owner) {
-        (Some(hash), Some(pk)) => {
-            state.verify_genesis_pin(&hash, &pk)?;
-        }
-        (None, None) => {}
-        _ => {
-            return Err(HostdError::Config(format!(
-                "authority log {} has incomplete Genesis pin metadata",
-                path.display()
-            )));
-        }
-    }
-    if let Some((expected_hash, expected_pk)) = expected_pin {
-        state.verify_genesis_pin(&expected_hash, &expected_pk)?;
-    }
-
-    Ok((state, checkpoints))
+    let observed_min_owner_epoch = effective_min_owner_epoch.max(state.owner_epoch());
+    Ok((state, checkpoints, observed_min_owner_epoch))
 }
 
-/// Loads a verified [`AuthorityState`] from `path`.
-pub fn load_authority_state_from_file(path: &Path) -> Result<AuthorityState> {
-    load_authority_log_from_file(path).map(|(state, _)| state)
+/// Loads a verified [`AuthorityState`] and effective monotonic `min_owner_epoch` from `path`
+/// under a mandatory `(expected_genesis_hash, expected_genesis_pk_owner, min_owner_epoch)` pin.
+pub fn load_authority_state_from_file_with_pin(
+    path: &Path,
+    expected_genesis_hash: &EntryHash,
+    expected_genesis_pk_owner: &Ed25519PublicKey,
+    min_owner_epoch: u64,
+) -> Result<(AuthorityState, u64)> {
+    load_authority_log_from_file_with_pin(
+        path,
+        expected_genesis_hash,
+        expected_genesis_pk_owner,
+        min_owner_epoch,
+    )
+    .map(|(state, _, observed_min_owner_epoch)| (state, observed_min_owner_epoch))
 }
 
-/// Builds a serializable [`PersistedAuthorityLog`] snapshot from `state` and any retained
-/// checkpoint blobs.
+/// Builds a serializable [`PersistedAuthorityLog`] snapshot from `state`, any retained
+/// checkpoint blobs, and the monotonic `min_owner_epoch` high-water floor.
 fn build_persisted_authority_log(
     state: &AuthorityState,
     extra_checkpoints: &BTreeMap<u64, CheckpointBlob>,
+    min_owner_epoch: u64,
 ) -> Result<PersistedAuthorityLog> {
     let mut entries_cbor_hex = Vec::new();
     let mut checkpoints_cbor_hex = BTreeMap::new();
@@ -243,6 +294,7 @@ fn build_persisted_authority_log(
         checkpoints_cbor_hex,
         pinned_genesis_hash: Some(state.genesis_hash()),
         pinned_pk_owner: Some(state.genesis_pk_owner()),
+        min_owner_epoch: min_owner_epoch.max(state.owner_epoch()).max(1),
     })
 }
 
@@ -302,7 +354,17 @@ pub fn save_authority_log_atomic(path: &Path, persisted: &PersistedAuthorityLog)
 
 /// Atomically writes `state` to `path` (`write-temp + fsync + rename`, `0600` on Unix).
 pub fn save_authority_state_to_file(path: &Path, state: &AuthorityState) -> Result<()> {
-    let persisted = build_persisted_authority_log(state, &BTreeMap::new())?;
+    save_authority_state_with_min_epoch(path, state, state.owner_epoch().max(1))
+}
+
+/// Atomically writes `state` to `path` preserving an explicit monotonic `min_owner_epoch`
+/// floor (`>= state.owner_epoch()`, `>= 1`).
+pub fn save_authority_state_with_min_epoch(
+    path: &Path,
+    state: &AuthorityState,
+    min_owner_epoch: u64,
+) -> Result<()> {
+    let persisted = build_persisted_authority_log(state, &BTreeMap::new(), min_owner_epoch)?;
     save_authority_log_atomic(path, &persisted)
 }
 
@@ -498,6 +560,7 @@ pub struct AclController {
     group_id: GroupId,
     pinned_genesis_hash: EntryHash,
     pinned_pk_owner: Ed25519PublicKey,
+    min_owner_epoch: AtomicU64,
     host_pubkey: Ed25519PublicKey,
     host_sk: Option<Ed25519SecretKey>,
     state: RwLock<AuthorityRuntimeState>,
@@ -516,6 +579,7 @@ impl fmt::Debug for AclController {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AclController")
             .field("group_id", &self.group_id)
+            .field("min_owner_epoch", &self.min_owner_epoch())
             .field("host_pubkey", &hex::encode(self.host_pubkey.as_bytes()))
             .field("authority_log_path", &self.authority_log_path)
             .field("self_revoked", &self.is_self_revoked())
@@ -538,17 +602,49 @@ impl AclController {
         Self::with_persistence_path(state, host_pubkey, host_sk, None)
     }
 
-    /// Creates a new [`AclController`] with an optional durable `authority_log_path`.
-    ///
-    /// When `authority_log_path` is `Some(path)`, every applied Layer-0 entry (from SSE watch,
-    /// direct Owner LAN push, or peer gossip) is atomically persisted via
-    /// `write-temp + fsync + rename` (`0600` on Unix) BEFORE emitting a signed [`RevocationAck`].
+    /// Creates a new [`AclController`] with an optional durable `authority_log_path`,
+    /// pinning `state`'s Genesis `(genesis_hash, genesis_pk_owner, owner_epoch)` (and
+    /// verifying against any existing persisted log at `authority_log_path` fail-closed).
     pub fn with_persistence_path(
         state: AuthorityState,
         host_pubkey: Ed25519PublicKey,
         host_sk: Option<Ed25519SecretKey>,
         authority_log_path: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
+        let pinned_genesis_hash = state.genesis_hash();
+        let pinned_pk_owner = state.genesis_pk_owner();
+        let min_owner_epoch = state.owner_epoch().max(1);
+        Self::with_pin_and_persistence(
+            state,
+            host_pubkey,
+            host_sk,
+            pinned_genesis_hash,
+            pinned_pk_owner,
+            min_owner_epoch,
+            authority_log_path,
+        )
+    }
+
+    /// Creates a new [`AclController`] enforcing an explicit mandatory Genesis pin
+    /// `(pinned_genesis_hash, pinned_pk_owner)` and monotonic `min_owner_epoch` floor
+    /// (`#4324 #2b, #3`), plus optional durable `authority_log_path` persistence.
+    ///
+    /// When `authority_log_path` exists on disk, it is loaded and verified fail-closed
+    /// under the same pin so a persisted higher `min_owner_epoch` can NEVER be lowered.
+    pub fn with_pin_and_persistence(
+        state: AuthorityState,
+        host_pubkey: Ed25519PublicKey,
+        host_sk: Option<Ed25519SecretKey>,
+        pinned_genesis_hash: EntryHash,
+        pinned_pk_owner: Ed25519PublicKey,
+        min_owner_epoch: u64,
+        authority_log_path: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
+        if min_owner_epoch < 1 {
+            return Err(HostdError::Config(
+                "min_owner_epoch must be >= 1".to_owned(),
+            ));
+        }
         if let Some(ref sk) = host_sk
             && sk.public_key() != host_pubkey
         {
@@ -557,11 +653,18 @@ impl AclController {
             ));
         }
 
+        let mut effective_min_owner_epoch = min_owner_epoch;
         let mut checkpoint_blobs = BTreeMap::new();
         if let Some(ref path) = authority_log_path
             && path.exists()
-            && let Ok((_, disk_cps)) = load_authority_log_from_file(path)
         {
+            let (_, disk_cps, disk_min_epoch) = load_authority_log_from_file_with_pin(
+                path,
+                &pinned_genesis_hash,
+                &pinned_pk_owner,
+                effective_min_owner_epoch,
+            )?;
+            effective_min_owner_epoch = effective_min_owner_epoch.max(disk_min_epoch);
             for (seq, blob) in disk_cps {
                 if state
                     .entry(seq)
@@ -571,13 +674,20 @@ impl AclController {
                 }
             }
         }
+
+        // Enforce mandatory Genesis pin AND monotonic min_owner_epoch fail-closed!
+        state.verify_genesis_and_epoch_pin(
+            &pinned_genesis_hash,
+            &pinned_pk_owner,
+            effective_min_owner_epoch,
+        )?;
+
         if let Some(cp) = state.checkpoint() {
             checkpoint_blobs.insert(cp.blob.seq, cp.blob.clone());
         }
 
         let group_id = state.group_id();
-        let pinned_genesis_hash = state.genesis_hash();
-        let pinned_pk_owner = state.genesis_pk_owner();
+        let initial_min_owner_epoch = effective_min_owner_epoch.max(state.owner_epoch());
         let initial_self_revoked = state.revoked_pubkeys().contains(&host_pubkey);
         let self_revoked_cancel = CancellationToken::new();
         if initial_self_revoked {
@@ -589,6 +699,7 @@ impl AclController {
             group_id,
             pinned_genesis_hash,
             pinned_pk_owner,
+            min_owner_epoch: AtomicU64::new(initial_min_owner_epoch),
             host_pubkey,
             host_sk,
             state: RwLock::new(AuthorityRuntimeState {
@@ -617,31 +728,52 @@ impl AclController {
         self.group_id
     }
 
-    /// Returns this pen's pinned Genesis entry hash (`#4322 #1`).
+    /// Returns this pen's pinned Genesis entry hash (`#4322 #1`, `#4324 #2b`).
     pub const fn pinned_genesis_hash(&self) -> EntryHash {
         self.pinned_genesis_hash
     }
 
-    /// Returns this pen's pinned Genesis `pk_owner` (`#4322 #1`).
+    /// Returns this pen's pinned Genesis `pk_owner` (`#4322 #1`, `#4324 #2b`).
     pub const fn pinned_pk_owner(&self) -> Ed25519PublicKey {
         self.pinned_pk_owner
     }
 
-    /// Verifies that the current `AuthorityState` matches an expected `(genesis_hash, pk_owner)` pin.
-    pub async fn verify_genesis_pin(
+    /// Returns this controller's monotonic `min_owner_epoch` high-water floor (`>= 1`).
+    pub fn min_owner_epoch(&self) -> u64 {
+        self.min_owner_epoch.load(Ordering::Acquire)
+    }
+
+    /// Verifies that the current `AuthorityState` matches the pinned
+    /// `(pinned_genesis_hash, pinned_pk_owner)` AND monotonic `min_owner_epoch`.
+    pub async fn verify_pinned_state(&self) -> Result<()> {
+        let runtime = self.state.read().await;
+        runtime.state.verify_genesis_and_epoch_pin(
+            &self.pinned_genesis_hash,
+            &self.pinned_pk_owner,
+            self.min_owner_epoch(),
+        )?;
+        Ok(())
+    }
+
+    /// Verifies that the current `AuthorityState` matches an expected
+    /// `(expected_genesis_hash, expected_genesis_pk_owner, min_owner_epoch)` pin.
+    pub async fn verify_genesis_and_epoch_pin(
         &self,
         expected_genesis_hash: &EntryHash,
-        expected_pk_owner: &Ed25519PublicKey,
+        expected_genesis_pk_owner: &Ed25519PublicKey,
+        min_owner_epoch: u64,
     ) -> Result<()> {
         let runtime = self.state.read().await;
-        runtime
-            .state
-            .verify_genesis_pin(expected_genesis_hash, expected_pk_owner)?;
+        runtime.state.verify_genesis_and_epoch_pin(
+            expected_genesis_hash,
+            expected_genesis_pk_owner,
+            min_owner_epoch.max(self.min_owner_epoch()),
+        )?;
         Ok(())
     }
 
     /// Verifies that a remote `seq = 1` Genesis entry matches this pen's pinned
-    /// `(genesis_hash, pk_owner)` before accepting any synced entries (`#4322 #1`).
+    /// `(genesis_hash, genesis_pk_owner)` before accepting any synced entries (`#4324 #2b`).
     pub fn verify_genesis_entry_matches_pin(&self, genesis_entry: &SignedLogEntry) -> Result<()> {
         let candidate = AuthorityState::from_genesis(genesis_entry.clone())?;
         if candidate.group_id() != self.group_id {
@@ -649,7 +781,11 @@ impl AclController {
                 "synced Genesis group_id does not match hosted pen".to_owned(),
             ));
         }
-        candidate.verify_genesis_pin(&self.pinned_genesis_hash, &self.pinned_pk_owner)?;
+        candidate.verify_genesis_and_epoch_pin(
+            &self.pinned_genesis_hash,
+            &self.pinned_pk_owner,
+            1,
+        )?;
         Ok(())
     }
 
@@ -865,7 +1001,11 @@ impl AclController {
         let _persist_guard = self.persist_lock.lock().await;
         let persisted = {
             let runtime = self.state.read().await;
-            build_persisted_authority_log(&runtime.state, &runtime.checkpoint_blobs)?
+            build_persisted_authority_log(
+                &runtime.state,
+                &runtime.checkpoint_blobs,
+                self.min_owner_epoch(),
+            )?
         };
         let target_path = path.clone();
         tokio::task::spawn_blocking(move || save_authority_log_atomic(&target_path, &persisted))
@@ -962,6 +1102,14 @@ impl AclController {
                 }
             }
 
+            let current_min_epoch = self.min_owner_epoch();
+            if entry.body.seq > state.head_seq() && entry.body.owner_epoch < current_min_epoch {
+                return Err(HostdError::Dag(DagError::RollbackRejected(format!(
+                    "entry owner_epoch {} is below pinned min_owner_epoch {}",
+                    entry.body.owner_epoch, current_min_epoch
+                ))));
+            }
+
             // Snapshot authorized peers and Sub-Pen memberships prior to reduction.
             let prev_active: BTreeSet<Ed25519PublicKey> = state
                 .active_devices()
@@ -1023,6 +1171,15 @@ impl AclController {
 
             let head_seq = state.head_seq();
             let owner_epoch = state.owner_epoch();
+            let next_min_epoch = self
+                .min_owner_epoch
+                .fetch_max(owner_epoch, Ordering::AcqRel)
+                .max(owner_epoch);
+            state.verify_genesis_and_epoch_pin(
+                &self.pinned_genesis_hash,
+                &self.pinned_pk_owner,
+                next_min_epoch,
+            )?;
             let is_frozen_now = state.is_frozen();
             let became_frozen = !prev_frozen && is_frozen_now;
             let self_revoked_now = state.revoked_pubkeys().contains(&self.host_pubkey)
@@ -1672,9 +1829,19 @@ impl SseStreamParser {
     }
 }
 
+/// Default page size requested from `GET /v2/pens/{group_id}/entries?since_seq=<cursor>&limit=<n>`.
+pub const DEFAULT_REGISTRY_ENTRIES_PAGE_LIMIT: usize = 200;
+
+/// Maximum number of paginated `/entries` pages fetched in a single catch-up sync (infinite-loop guard).
+const MAX_REGISTRY_ENTRIES_PAGES: usize = 10_000;
+
 #[derive(Debug, Deserialize)]
 struct RegistryEntriesResponse {
     entries: Vec<RegistryFetchedEntry>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    next_since_seq: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1763,11 +1930,14 @@ async fn fetch_checkpoint_blob_from_registry(
     Ok(CheckpointBlob::from_canonical_cbor(&bytes)?)
 }
 
-/// Performs a full catch-up refetch via `GET /v2/pens/{group_id}/entries?since_seq=<head_seq>`
-/// and applies every fetched entry in strict sequence order (`#4322 #4`).
+/// Performs a paginated catch-up refetch via
+/// `GET /v2/pens/{group_id}/entries?since_seq=<cursor>&limit=200` and applies every
+/// fetched page in strict sequence order (`#4322 #4`, `#4324`).
 ///
-/// Verifies Genesis pin fail-closed if `seq == 1` is returned, fetches out-of-line checkpoint
-/// blobs when needed, and posts the resulting signed [`RevocationAck`].
+/// Signs each page's exact `authority` + `path_and_query`, verifies Genesis pin and
+/// monotonic `min_owner_epoch` fail-closed, guards against pagination stalls/infinite
+/// loops, fetches out-of-line checkpoint blobs when needed, and posts the resulting
+/// signed [`RevocationAck`].
 pub async fn refetch_entries_from_registry(
     acl: &AclController,
     config: &RegistryWatchConfig,
@@ -1776,81 +1946,157 @@ pub async fn refetch_entries_from_registry(
     authority: &str,
     since_seq: u64,
 ) -> Result<usize> {
-    let path_and_query = format!("/v2/pens/{group_hex}/entries?since_seq={since_seq}");
-    let url = format!(
-        "{}{path_and_query}",
-        config.registry_url.as_str().trim_end_matches('/')
-    );
-    let req = attach_registry_auth_headers(
-        http_client.get(&url),
-        acl.host_sk.as_ref(),
+    refetch_entries_from_registry_with_limit(
+        acl,
+        config,
+        http_client,
+        group_hex,
         authority,
-        "GET",
-        &path_and_query,
-        &[],
-    );
-    let resp = req.send().await.map_err(|err| {
-        HostdError::Upstream(format!("registry resync /entries fetch failed: {err}"))
-    })?;
-    if !resp.status().is_success() {
-        return Err(HostdError::Upstream(format!(
-            "registry resync /entries returned HTTP {}",
-            resp.status()
-        )));
-    }
-    let body = read_bounded_http_body(resp, MAX_REGISTRY_ENTRIES_RESPONSE_BYTES).await?;
-    let mut parsed: RegistryEntriesResponse = serde_json::from_slice(&body).map_err(|err| {
-        HostdError::Protocol(format!("invalid registry /entries JSON response: {err}"))
-    })?;
-    parsed.entries.sort_by_key(|e| e.seq);
+        since_seq,
+        DEFAULT_REGISTRY_ENTRIES_PAGE_LIMIT,
+    )
+    .await
+}
 
-    let mut batch: Vec<(SignedLogEntry, Option<CheckpointBlob>)> =
-        Vec::with_capacity(parsed.entries.len());
-    for item in parsed.entries {
-        let raw_entry = hex::decode(&item.entry_cbor_hex).map_err(|err| {
-            HostdError::Protocol(format!("invalid entry_cbor_hex at seq {}: {err}", item.seq))
+/// Same as [`refetch_entries_from_registry`] with an explicit per-page `limit` (`1..=500`).
+pub async fn refetch_entries_from_registry_with_limit(
+    acl: &AclController,
+    config: &RegistryWatchConfig,
+    http_client: &reqwest::Client,
+    group_hex: &str,
+    authority: &str,
+    since_seq: u64,
+    page_limit: usize,
+) -> Result<usize> {
+    let limit = page_limit.clamp(1, 500);
+    let mut cursor = since_seq;
+    let mut total_applied = 0usize;
+    let mut last_ack: Option<RevocationAck> = None;
+    let mut saw_any_entry = false;
+    let mut max_fetched_owner_epoch = 0u64;
+
+    for page_idx in 0..MAX_REGISTRY_ENTRIES_PAGES {
+        let path_and_query =
+            format!("/v2/pens/{group_hex}/entries?since_seq={cursor}&limit={limit}");
+        let url = format!(
+            "{}{path_and_query}",
+            config.registry_url.as_str().trim_end_matches('/')
+        );
+        let req = attach_registry_auth_headers(
+            http_client.get(&url),
+            acl.host_sk.as_ref(),
+            authority,
+            "GET",
+            &path_and_query,
+            &[],
+        );
+        let resp = req.send().await.map_err(|err| {
+            HostdError::Upstream(format!("registry resync /entries fetch failed: {err}"))
         })?;
-        let entry = SignedLogEntry::from_canonical_cbor(&raw_entry)?;
-        if entry.body.seq == 1 {
-            acl.verify_genesis_entry_matches_pin(&entry)?;
+        if !resp.status().is_success() {
+            return Err(HostdError::Upstream(format!(
+                "registry resync /entries returned HTTP {}",
+                resp.status()
+            )));
         }
-        let blob = if let Some(ref bhex) = item.checkpoint_blob_cbor_hex {
-            let raw_blob = hex::decode(bhex).map_err(|err| {
-                HostdError::Protocol(format!(
-                    "invalid checkpoint_blob_cbor_hex at seq {}: {err}",
-                    item.seq
-                ))
+        let body = read_bounded_http_body(resp, MAX_REGISTRY_ENTRIES_RESPONSE_BYTES).await?;
+        let mut parsed: RegistryEntriesResponse = serde_json::from_slice(&body).map_err(|err| {
+            HostdError::Protocol(format!("invalid registry /entries JSON response: {err}"))
+        })?;
+        parsed.entries.sort_by_key(|e| e.seq);
+
+        let max_page_seq = parsed.entries.last().map(|e| e.seq);
+        let mut batch: Vec<(SignedLogEntry, Option<CheckpointBlob>)> =
+            Vec::with_capacity(parsed.entries.len());
+        for item in parsed.entries {
+            let raw_entry = hex::decode(&item.entry_cbor_hex).map_err(|err| {
+                HostdError::Protocol(format!("invalid entry_cbor_hex at seq {}: {err}", item.seq))
             })?;
-            Some(CheckpointBlob::from_canonical_cbor(&raw_blob)?)
-        } else if let LogOp::EmitCheckpoint(ref cp_op) = entry.body.op {
-            Some(
-                fetch_checkpoint_blob_from_registry(
-                    acl,
-                    config,
-                    http_client,
-                    group_hex,
-                    authority,
-                    &cp_op.checkpoint_blob_hash,
+            let entry = SignedLogEntry::from_canonical_cbor(&raw_entry)?;
+            if entry.body.seq == 1 {
+                acl.verify_genesis_entry_matches_pin(&entry)?;
+            }
+            saw_any_entry = true;
+            max_fetched_owner_epoch = max_fetched_owner_epoch.max(entry.body.owner_epoch);
+            let blob = if let Some(ref bhex) = item.checkpoint_blob_cbor_hex {
+                let raw_blob = hex::decode(bhex).map_err(|err| {
+                    HostdError::Protocol(format!(
+                        "invalid checkpoint_blob_cbor_hex at seq {}: {err}",
+                        item.seq
+                    ))
+                })?;
+                Some(CheckpointBlob::from_canonical_cbor(&raw_blob)?)
+            } else if let LogOp::EmitCheckpoint(ref cp_op) = entry.body.op {
+                Some(
+                    fetch_checkpoint_blob_from_registry(
+                        acl,
+                        config,
+                        http_client,
+                        group_hex,
+                        authority,
+                        &cp_op.checkpoint_blob_hash,
+                    )
+                    .await?,
                 )
-                .await?,
-            )
-        } else {
-            None
+            } else {
+                None
+            };
+            batch.push((entry, blob));
+        }
+
+        if !batch.is_empty() {
+            let (outcomes, ack) = acl.ingest_log_batch(batch).await?;
+            total_applied = total_applied.saturating_add(outcomes.len());
+            if !outcomes.is_empty() && ack.is_some() {
+                last_ack = ack;
+            }
+        }
+
+        if !parsed.has_more {
+            break;
+        }
+
+        // Guard against stalled or infinite pagination loops: require a non-empty page
+        // and a strictly advancing cursor on every continuation page.
+        let Some(page_max) = max_page_seq else {
+            return Err(HostdError::Protocol(format!(
+                "registry /entries returned empty page with has_more=true at cursor {cursor}"
+            )));
         };
-        batch.push((entry, blob));
+        let next_cursor = if parsed.next_since_seq > cursor {
+            parsed.next_since_seq
+        } else if page_max > cursor {
+            page_max
+        } else {
+            return Err(HostdError::Protocol(format!(
+                "registry /entries pagination cursor stalled at {cursor} with has_more=true"
+            )));
+        };
+        if page_idx + 1 >= MAX_REGISTRY_ENTRIES_PAGES {
+            return Err(HostdError::Protocol(format!(
+                "registry /entries pagination exceeded maximum {MAX_REGISTRY_ENTRIES_PAGES} pages"
+            )));
+        }
+        cursor = next_cursor;
     }
 
-    if batch.is_empty() {
-        return Ok(0);
+    // If a full since_seq=0 sync completed with entries whose highest owner_epoch is below
+    // our monotonic floor, reject the retired-owner fork fail-closed!
+    if since_seq == 0 && saw_any_entry && max_fetched_owner_epoch < acl.min_owner_epoch() {
+        return Err(HostdError::Dag(DagError::RollbackRejected(format!(
+            "registry full sync max owner_epoch {max_fetched_owner_epoch} is below pinned min_owner_epoch {}",
+            acl.min_owner_epoch()
+        ))));
     }
 
-    let (outcomes, ack) = acl.ingest_log_batch(batch).await?;
-    if !outcomes.is_empty()
-        && let Some(ref ack) = ack
+    acl.verify_pinned_state().await?;
+
+    if total_applied > 0
+        && let Some(ref ack) = last_ack
     {
         send_revocation_ack_to_registry(acl, config, http_client, group_hex, authority, ack).await;
     }
-    Ok(outcomes.len())
+    Ok(total_applied)
 }
 
 async fn trigger_catchup_resync(
@@ -2238,5 +2484,492 @@ mod tests {
                 "hogman-registry-auth-v2\n127.0.0.1:8080\nGET\n/v2/pens/abcd/entries?since_seq=5\n1750000000\n00112233\n{body_hash}\n"
             )
         );
+    }
+
+    fn make_unit_test_genesis(
+        owner_sk: &Ed25519SecretKey,
+        host_sk: &Ed25519SecretKey,
+    ) -> (
+        GroupId,
+        hogman_dag::GeneratedRecoveryBundle,
+        hogman_dag::Gmk,
+        SignedLogEntry,
+    ) {
+        use hogman_dag::{
+            DirectorySnapshot, GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair,
+            PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
+            encrypt_directory, sign_device_pop, wrap_gmk,
+        };
+        let (group_id, rec) = GeneratedRecoveryBundle::generate_for_genesis(
+            &owner_sk.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let host_pk = host_sk.public_key();
+        let host_kem = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+        let host_ek = host_kem.public_key().unwrap();
+        let host_pop = sign_device_pop(host_sk, &group_id, &host_ek).unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_sk.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec.ek_recovery.clone(),
+                enc_dk_recovery: rec.enc_dk_recovery.clone(),
+                initial_device_pubkey: host_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: host_ek.clone(),
+                initial_device_pop: host_pop,
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_pk).unwrap(),
+                recovery_wrap: wrap_gmk(&gmk, &rec.ek_recovery, &group_id, 1, 1, &rec.pk_recovery)
+                    .unwrap(),
+                key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+                directory: encrypt_directory(
+                    &gmk,
+                    &group_id,
+                    1,
+                    1,
+                    1,
+                    &owner_sk.public_key(),
+                    &DirectorySnapshot::default(),
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+            })),
+        }
+        .sign(owner_sk)
+        .unwrap();
+        (group_id, rec, gmk, genesis)
+    }
+
+    fn make_unit_test_add_device(
+        state: &AuthorityState,
+        owner_sk: &Ed25519SecretKey,
+        gmk: &hogman_dag::Gmk,
+        dev_sk: &Ed25519SecretKey,
+    ) -> SignedLogEntry {
+        use hogman_dag::{
+            AddDeviceOp, HybridKemKeyPair, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg,
+            sign_device_pop, wrap_gmk,
+        };
+        let group_id = state.group_id();
+        let kem = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+        let ek = kem.public_key().unwrap();
+        let pop = sign_device_pop(dev_sk, &group_id, &ek).unwrap();
+        let wrap = wrap_gmk(
+            gmk,
+            &ek,
+            &group_id,
+            state.owner_epoch(),
+            state.gmk_epoch(),
+            &dev_sk.public_key(),
+        )
+        .unwrap();
+        UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: dev_sk.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: ek,
+                device_pop: pop,
+                is_host: false,
+                device_wrap: wrap,
+            })),
+        }
+        .sign(owner_sk)
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn paginated_entries_catchup_fetches_all_pages_and_guards_stalled_cursor() {
+        use bytes::Bytes;
+        use hogman_dag::Ed25519Signature;
+        use http::{Method, Request, Response, StatusCode, header};
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let owner_sk = Ed25519SecretKey::generate().unwrap();
+        let host_sk = Ed25519SecretKey::generate().unwrap();
+        let host_pk = host_sk.public_key();
+        let (group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+
+        let initial_state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+        let mut full_state = initial_state.clone();
+        let mut extra_entries = Vec::new();
+        for _ in 0..5 {
+            let dev_sk = Ed25519SecretKey::generate().unwrap();
+            let entry = make_unit_test_add_device(&full_state, &owner_sk, &gmk, &dev_sk);
+            full_state.apply_entry(entry.clone(), None).unwrap();
+            extra_entries.push(entry);
+        }
+        assert_eq!(full_state.head_seq(), 6);
+
+        let acl = AclController::new(initial_state, host_pk, Some(host_sk.clone())).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_host = addr.to_string();
+        let pages_served = Arc::new(AtomicUsize::new(0));
+        let pages_served_srv = Arc::clone(&pages_served);
+        let extra_arc = Arc::new(extra_entries);
+        let cancel = CancellationToken::new();
+        let cancel_srv = cancel.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let acc = tokio::select! {
+                    biased;
+                    _ = cancel_srv.cancelled() => break,
+                    r = listener.accept() => r,
+                };
+                let Ok((tcp, _)) = acc else { break };
+                let extra = Arc::clone(&extra_arc);
+                let expected_host = expected_host.clone();
+                let pages = Arc::clone(&pages_served_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let extra = Arc::clone(&extra);
+                        let expected_host = expected_host.clone();
+                        let pages = Arc::clone(&pages);
+                        async move {
+                            if req.method() == Method::GET && req.uri().path().ends_with("/entries")
+                            {
+                                // Verify exact 7-line request-proof signature over authority + path_and_query!
+                                let host_hdr = req
+                                    .headers()
+                                    .get(header::HOST)
+                                    .unwrap()
+                                    .to_str()
+                                    .unwrap();
+                                assert_eq!(host_hdr, expected_host);
+                                let ts: i64 = req
+                                    .headers()
+                                    .get("x-hogman-timestamp")
+                                    .unwrap()
+                                    .to_str()
+                                    .unwrap()
+                                    .parse()
+                                    .unwrap();
+                                let nonce = req
+                                    .headers()
+                                    .get("x-hogman-nonce")
+                                    .unwrap()
+                                    .to_str()
+                                    .unwrap();
+                                let sig_hex = req
+                                    .headers()
+                                    .get("x-hogman-signature")
+                                    .unwrap()
+                                    .to_str()
+                                    .unwrap();
+                                let sig_bytes: [u8; 64] =
+                                    hex::decode(sig_hex).unwrap().try_into().unwrap();
+                                let pq = req.uri().path_and_query().unwrap().as_str();
+                                let msg = canonical_request_auth_message(
+                                    host_hdr, "GET", pq, ts, nonce, &[],
+                                );
+                                host_pk
+                                    .verify_strict(msg.as_bytes(), &Ed25519Signature(sig_bytes))
+                                    .expect("every paginated /entries page must carry valid 7-line sig");
+
+                                let query = req.uri().query().unwrap_or("");
+                                let mut since_seq = 0u64;
+                                let mut limit = 2usize;
+                                for kv in query.split('&') {
+                                    if let Some(v) = kv.strip_prefix("since_seq=") {
+                                        since_seq = v.parse().unwrap();
+                                    } else if let Some(v) = kv.strip_prefix("limit=") {
+                                        limit = v.parse().unwrap();
+                                    }
+                                }
+
+                                let remaining: Vec<&SignedLogEntry> = extra
+                                    .iter()
+                                    .filter(|e| e.body.seq > since_seq)
+                                    .collect();
+                                let take_n = remaining.len().min(limit);
+                                let has_more = remaining.len() > take_n;
+                                let slice = &remaining[..take_n];
+                                let next_since_seq =
+                                    slice.last().map(|e| e.body.seq).unwrap_or(since_seq);
+                                let json_entries: Vec<_> = slice
+                                    .iter()
+                                    .map(|e| {
+                                        serde_json::json!({
+                                            "seq": e.body.seq,
+                                            "entry_cbor_hex": hex::encode(e.to_canonical_cbor().unwrap()),
+                                        })
+                                    })
+                                    .collect();
+                                pages.fetch_add(1, Ordering::SeqCst);
+                                let body = serde_json::json!({
+                                    "entries": json_entries,
+                                    "has_more": has_more,
+                                    "next_since_seq": next_since_seq,
+                                })
+                                .to_string();
+                                return Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                );
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::NO_CONTENT)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap())
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+
+        let watch_cfg = RegistryWatchConfig {
+            registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
+            initial_backoff_ms: 100,
+            max_backoff_ms: 500,
+            allow_insecure_http: true,
+        };
+        let group_hex = group_id.to_hex();
+        let authority = normalized_url_authority(&watch_cfg.registry_url).unwrap();
+        let applied = refetch_entries_from_registry_with_limit(
+            &acl,
+            &watch_cfg,
+            &reqwest::Client::new(),
+            &group_hex,
+            &authority,
+            1,
+            2,
+        )
+        .await
+        .expect("paginated catch-up must fetch all 3 pages cleanly");
+
+        assert_eq!(applied, 5, "all 5 entries across 3 pages must be applied");
+        assert_eq!(acl.head_seq().await, 6);
+        assert_eq!(pages_served.load(Ordering::SeqCst), 3);
+
+        cancel.cancel();
+
+        // Also test infinite-loop guard when server returns has_more=true with empty page!
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall_listener.local_addr().unwrap();
+        let stall_cancel = CancellationToken::new();
+        let stall_c = stall_cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                let acc = tokio::select! {
+                    biased;
+                    _ = stall_c.cancelled() => break,
+                    r = stall_listener.accept() => r,
+                };
+                let Ok((tcp, _)) = acc else { break };
+                tokio::spawn(async move {
+                    let svc = service_fn(move |_req: Request<Incoming>| async move {
+                        let body = serde_json::json!({
+                            "entries": [],
+                            "has_more": true,
+                            "next_since_seq": 6,
+                        })
+                        .to_string();
+                        Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+        let stall_cfg = RegistryWatchConfig {
+            registry_url: url::Url::parse(&format!("http://{stall_addr}")).unwrap(),
+            initial_backoff_ms: 100,
+            max_backoff_ms: 500,
+            allow_insecure_http: true,
+        };
+        let stall_auth = normalized_url_authority(&stall_cfg.registry_url).unwrap();
+        assert!(
+            refetch_entries_from_registry_with_limit(
+                &acl,
+                &stall_cfg,
+                &reqwest::Client::new(),
+                &group_hex,
+                &stall_auth,
+                6,
+                2,
+            )
+            .await
+            .is_err(),
+            "empty page with has_more=true MUST fail closed instead of looping"
+        );
+        stall_cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn monotonic_min_owner_epoch_persists_and_rejects_downgrade() {
+        use hogman_dag::{
+            DirectorySnapshot, Gmk, PROTOCOL_VERSION, RotateOwnerOp, SigAlg, UnsignedLogEntry,
+            WrapAlg, compute_key_commit, encrypt_directory, sign_acme_owner_rotate, wrap_gmk,
+        };
+
+        let owner1_sk = Ed25519SecretKey::generate().unwrap();
+        let owner2_sk = Ed25519SecretKey::generate().unwrap();
+        let host_sk = Ed25519SecretKey::generate().unwrap();
+        let host_pk = host_sk.public_key();
+        let (group_id, rec, _gmk1, genesis) = make_unit_test_genesis(&owner1_sk, &host_sk);
+        let state_epoch1 = AuthorityState::from_genesis(genesis).unwrap();
+        let genesis_hash = state_epoch1.genesis_hash();
+        let genesis_pk_owner = state_epoch1.genesis_pk_owner();
+
+        let nonce = PERSIST_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let log_path = std::env::temp_dir().join(format!(
+            "hogman-hostd-epoch-pin-{}-{nonce}.json",
+            std::process::id()
+        ));
+
+        // Start controller at epoch 1 with durable persistence.
+        let acl = AclController::with_pin_and_persistence(
+            state_epoch1.clone(),
+            host_pk,
+            Some(host_sk.clone()),
+            genesis_hash,
+            genesis_pk_owner,
+            1,
+            Some(log_path.clone()),
+        )
+        .unwrap();
+        assert_eq!(acl.min_owner_epoch(), 1);
+
+        // Apply RotateOwner advancing owner_epoch 1 -> 2.
+        let rec_secrets = rec.phrase.derive_secrets();
+        let rec_sk = rec_secrets.sk_recovery();
+        let gmk2 = Gmk::generate().unwrap();
+        let ns1_rotate_sig =
+            sign_acme_owner_rotate(rec_sk, &group_id, 2, &owner2_sk.public_key());
+        let rotate_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 2,
+            prev_hash: state_epoch1.head_hash(),
+            owner_epoch: 2,
+            recovery_epoch: 1,
+            author: rec.pk_recovery,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+                new_owner_epoch: 2,
+                pk_owner_new: owner2_sk.public_key(),
+                pk_owner_new_alg: SigAlg::Ed25519,
+                rollback_to_seq: 1,
+                revoked_device_pubkeys: BTreeSet::new(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
+                recovery_wrap: wrap_gmk(&gmk2, &rec.ek_recovery, &group_id, 2, 2, &rec.pk_recovery)
+                    .unwrap(),
+                directory: encrypt_directory(
+                    &gmk2,
+                    &group_id,
+                    2,
+                    2,
+                    2,
+                    &owner2_sk.public_key(),
+                    &DirectorySnapshot::default(),
+                )
+                .unwrap(),
+                ns1_rotate_sig,
+            })),
+        }
+        .sign(rec_sk)
+        .unwrap();
+
+        acl.apply_log_entry(rotate_entry, None).await.unwrap();
+        assert_eq!(
+            acl.min_owner_epoch(),
+            2,
+            "min_owner_epoch must advance monotonically to 2"
+        );
+
+        // Reloading persisted log returns observed min_owner_epoch = 2.
+        let (reloaded, _, observed_min) = load_authority_log_from_file_with_pin(
+            &log_path,
+            &genesis_hash,
+            &genesis_pk_owner,
+            1,
+        )
+        .unwrap();
+        assert_eq!(reloaded.owner_epoch(), 2);
+        assert_eq!(observed_min, 2);
+
+        // Attempting to initialize AclController with older epoch-1 state against persisted epoch-2 log MUST fail closed!
+        assert!(
+            AclController::with_pin_and_persistence(
+                state_epoch1.clone(),
+                host_pk,
+                Some(host_sk.clone()),
+                genesis_hash,
+                genesis_pk_owner,
+                1,
+                Some(log_path.clone()),
+            )
+            .is_err(),
+            "starting with older owner_epoch=1 against persisted min_owner_epoch=2 MUST fail closed"
+        );
+
+        // Explicitly requiring min_owner_epoch=2 against epoch-1 persisted file MUST fail closed!
+        let old_log_path = std::env::temp_dir().join(format!(
+            "hogman-hostd-epoch-old-{}-{nonce}.json",
+            std::process::id()
+        ));
+        save_authority_state_to_file(&old_log_path, &state_epoch1).unwrap();
+        assert!(
+            load_authority_log_from_file_with_pin(
+                &old_log_path,
+                &genesis_hash,
+                &genesis_pk_owner,
+                2,
+            )
+            .is_err(),
+            "reloading epoch-1 log with min_owner_epoch=2 MUST fail closed"
+        );
+
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_file(&old_log_path);
     }
 }

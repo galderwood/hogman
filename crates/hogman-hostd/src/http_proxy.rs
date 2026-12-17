@@ -613,8 +613,11 @@ pub fn enforce_set_cookie_guard(
                 return Err("upstream Set-Cookie Domain attribute wider than share FQDN");
             }
             warn!(
-                share = %exact_share_fqdn,
                 "stripped upstream Set-Cookie with Domain attribute wider than exact share FQDN"
+            );
+            debug!(
+                share = %exact_share_fqdn,
+                "stripped wider-domain upstream Set-Cookie for share"
             );
         }
     }
@@ -1123,10 +1126,14 @@ impl HttpProxyServer {
             Ok(fqdn) => fqdn,
             Err(err) => {
                 warn!(
+                    reason = err.message(),
+                    "Triple-Lock rejected HTTP request"
+                );
+                debug!(
                     stream_target = %stream_target_fqdn,
                     tls_sni = %tls_sni,
                     reason = err.message(),
-                    "Triple-Lock rejected HTTP request"
+                    "Triple-Lock rejection target details"
                 );
                 return hardened_text_response(
                     err.status_code(),
@@ -1259,15 +1266,18 @@ impl HttpProxyServer {
         let upstream_io = match self.dial_upstream_backend(&route.backend).await {
             Ok(io) => io,
             Err(HostdError::Ssrf(msg)) => {
-                warn!(share = %route.fqdn, %msg, "blocked SSRF upstream dial");
+                warn!(%msg, "blocked SSRF upstream dial");
+                debug!(share = %route.fqdn, %msg, "blocked SSRF upstream dial details");
                 return hardened_text_response(StatusCode::FORBIDDEN, "upstream blocked by SSRF policy\n");
             }
             Err(HostdError::Forbidden(msg)) => {
-                warn!(share = %route.fqdn, %msg, "blocked upstream by peer cred / policy");
+                warn!(%msg, "blocked upstream by peer cred / policy");
+                debug!(share = %route.fqdn, %msg, "blocked upstream peer cred / policy details");
                 return hardened_text_response(StatusCode::BAD_GATEWAY, "upstream access denied\n");
             }
             Err(err) => {
-                warn!(share = %route.fqdn, %err, "upstream dial failed");
+                warn!(%err, "upstream dial failed");
+                debug!(share = %route.fqdn, %err, "upstream dial failure details");
                 return hardened_text_response(StatusCode::BAD_GATEWAY, "upstream unavailable\n");
             }
         };
@@ -1275,7 +1285,8 @@ impl HttpProxyServer {
         let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(upstream_io)).await {
             Ok(pair) => pair,
             Err(err) => {
-                warn!(share = %route.fqdn, %err, "upstream HTTP/1.1 handshake failed");
+                warn!(%err, "upstream HTTP/1.1 handshake failed");
+                debug!(share = %route.fqdn, %err, "upstream HTTP/1.1 handshake failure details");
                 return hardened_text_response(StatusCode::BAD_GATEWAY, "upstream handshake failed\n");
             }
         };
@@ -1319,7 +1330,8 @@ impl HttpProxyServer {
                 Ok(r) => r,
                 Err(err) => {
                     conn_task.abort();
-                    warn!(share = %route.fqdn, %err, "upstream WebSocket upgrade request failed");
+                    warn!(%err, "upstream WebSocket upgrade request failed");
+                    debug!(share = %route.fqdn, %err, "upstream WebSocket upgrade failure details");
                     return hardened_text_response(StatusCode::BAD_GATEWAY, "upstream upgrade failed\n");
                 }
             };
@@ -1328,9 +1340,10 @@ impl HttpProxyServer {
                 let expected_accept = compute_websocket_accept(&ws_client_key);
                 if !validate_websocket_upgrade_response(&up_resp, &expected_accept) {
                     conn_task.abort();
-                    warn!(
+                    warn!("rejected invalid upstream 101 Switching Protocols response");
+                    debug!(
                         share = %route.fqdn,
-                        "rejected invalid upstream 101 Switching Protocols response"
+                        "rejected invalid upstream 101 Switching Protocols response for share"
                     );
                     return hardened_text_response(
                         StatusCode::BAD_GATEWAY,
@@ -1347,7 +1360,8 @@ impl HttpProxyServer {
                     enforce_set_cookie_guard(&mut resp_headers, &route.fqdn, route.set_cookie_guard)
                 {
                     conn_task.abort();
-                    warn!(share = %route.fqdn, %msg, "rejected 101 Set-Cookie");
+                    warn!(%msg, "rejected 101 Set-Cookie");
+                    debug!(share = %route.fqdn, %msg, "rejected 101 Set-Cookie for share");
                     return hardened_text_response(StatusCode::BAD_GATEWAY, "blocked upstream cookie\n");
                 }
                 harden_response_headers(&mut resp_headers);
@@ -1461,7 +1475,8 @@ impl HttpProxyServer {
                 Ok(Ok(r)) => r,
                 Ok(Err(err)) => {
                     conn_task.abort();
-                    warn!(share = %route.fqdn, %err, "upstream request failed");
+                    warn!(%err, "upstream request failed");
+                    debug!(share = %route.fqdn, %err, "upstream request failure details");
                     return hardened_text_response(StatusCode::BAD_GATEWAY, "upstream error\n");
                 }
                 Err(_) => {
@@ -1583,9 +1598,10 @@ fn finalize_upstream_response(
     let status = up_resp.status();
     if status == StatusCode::SWITCHING_PROTOCOLS {
         conn_abort.abort();
-        warn!(
+        warn!("rejected unexpected 101 Switching Protocols on non-WebSocket request");
+        debug!(
             share = %route.fqdn,
-            "rejected unexpected 101 Switching Protocols on non-WebSocket request"
+            "rejected unexpected 101 Switching Protocols for share"
         );
         return hardened_text_response(
             StatusCode::BAD_GATEWAY,
@@ -1597,7 +1613,8 @@ fn finalize_upstream_response(
 
     if let Err(msg) = enforce_set_cookie_guard(&mut headers, &route.fqdn, route.set_cookie_guard) {
         conn_abort.abort();
-        warn!(share = %route.fqdn, %msg, "rejected upstream Set-Cookie");
+        warn!(%msg, "rejected upstream Set-Cookie");
+        debug!(share = %route.fqdn, %msg, "rejected upstream Set-Cookie for share");
         return hardened_text_response(StatusCode::BAD_GATEWAY, "blocked upstream cookie\n");
     }
     harden_response_headers(&mut headers);

@@ -1,19 +1,21 @@
 #![forbid(unsafe_code)]
 
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::Parser;
 use hogman_registry::api::{
-    BoundedTcpListener, DEFAULT_GENESIS_MAX_GLOBAL_PER_WINDOW,
-    DEFAULT_GENESIS_MAX_PER_IP_PER_WINDOW, DEFAULT_GENESIS_RATE_WINDOW_SECS,
-    DEFAULT_MAX_PUBLIC_CONNECTIONS, DEFAULT_MAX_SSE_GLOBAL, DEFAULT_MAX_SSE_PER_PEN,
-    PublicApiConfig, PublicApiState, PublicConnectInfo, build_public_router, normalize_authority,
+    DEFAULT_GENESIS_MAX_GLOBAL_PER_WINDOW, DEFAULT_GENESIS_MAX_PER_IP_PER_WINDOW,
+    DEFAULT_GENESIS_RATE_WINDOW_SECS, DEFAULT_MAX_PUBLIC_CONNECTIONS, DEFAULT_MAX_SSE_GLOBAL,
+    DEFAULT_MAX_SSE_PER_CALLER, DEFAULT_MAX_SSE_PER_PEN, PublicApiConfig, PublicApiState,
+    PublicHttpServer, PublicServerConfig, build_public_router, normalize_authority,
 };
 use hogman_registry::billing::BillingProofVerifier;
 use hogman_registry::internal_api::{
@@ -65,7 +67,8 @@ struct Cli {
     acl_bearer_token_file: Option<PathBuf>,
 
     /// Explicitly permit plaintext `http://` URLs for `--relay-target` admin endpoints and
-    /// `--ns1-revoke-url` (refused by default; `#4322 #12`).
+    /// `--ns1-revoke-url`, restricted strictly to loopback hosts (`127.0.0.1`, `::1`, `localhost`)
+    /// (refused by default; `#4322 #12`, `#4324`).
     #[arg(long = "allow-insecure-http", env = "HOGMAN_REGISTRY_ALLOW_INSECURE_HTTP", default_value_t = false)]
     allow_insecure_http: bool,
 
@@ -98,10 +101,10 @@ struct Cli {
     )]
     genesis_admission_token_file: Option<PathBuf>,
 
-    /// Optional canonical public registry authority (`host` or `host:port`) enforced in Ed25519
-    /// request-proof signatures to prevent staging↔prod replay (`#4322`).
+    /// Required canonical public registry authority (`host` or `host:port`) enforced in Ed25519
+    /// request-proof signatures to prevent staging↔prod replay (`#4322`, `#4324`).
     #[arg(long = "public-authority", env = "HOGMAN_REGISTRY_PUBLIC_AUTHORITY")]
-    public_authority: Option<String>,
+    public_authority: String,
 
     /// Maximum concurrent public TCP connections accepted on `--listen` (`#4322 #10`).
     #[arg(
@@ -119,7 +122,16 @@ struct Cli {
     )]
     max_sse_per_pen: usize,
 
-    /// Maximum concurrent SSE `/watch` streams allowed globally (`#4322 #10`).
+    /// Maximum concurrent SSE `/watch` streams allowed per verified caller public key (`#4324`).
+    #[arg(
+        long = "max-sse-per-caller",
+        env = "HOGMAN_REGISTRY_MAX_SSE_PER_CALLER",
+        default_value_t = DEFAULT_MAX_SSE_PER_CALLER
+    )]
+    max_sse_per_caller: usize,
+
+    /// Maximum concurrent SSE `/watch` streams allowed globally (`#4322 #10`, `#4324`).
+    /// Must be strictly less than `--max-public-connections`.
     #[arg(
         long = "max-sse-global",
         env = "HOGMAN_REGISTRY_MAX_SSE_GLOBAL",
@@ -213,6 +225,18 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     if cli.fleet_relay_urls.is_empty() {
         bail!("at least one --fleet-relay-url is required");
+    }
+    let public_authority = validate_public_authority(&cli.public_authority)?;
+    validate_public_limits(
+        cli.max_public_connections,
+        cli.max_sse_global,
+        cli.max_sse_per_pen,
+        cli.max_sse_per_caller,
+    )?;
+    if cli.allow_insecure_http {
+        warn!(
+            "--allow-insecure-http enabled; plaintext http:// targets are restricted strictly to loopback hosts (127.0.0.1, ::1, localhost)"
+        );
     }
 
     let mut store_cfg = StoreConfig::new(cli.fleet_relay_urls.clone())
@@ -308,25 +332,19 @@ async fn main() -> anyhow::Result<()> {
         cli.genesis_admission_token.as_deref(),
         cli.genesis_admission_token_file.as_deref(),
     )?;
-    let public_authority = match cli.public_authority.as_deref() {
-        Some(raw) => Some(
-            normalize_authority(raw)
-                .with_context(|| format!("invalid --public-authority {raw:?}"))?,
-        ),
-        None => None,
-    };
 
-    // Start public HTTP listener with bounded concurrent connections and peer ConnectInfo
-    // for per-IP (`/32` IPv4, `/64` IPv6) Genesis rate limiting.
+    // Start hardened public HTTP/1.1 listener with bounded concurrent connections,
+    // 10s header-read timeout, 60s idle timeout, and peer ConnectInfo injection (#4324).
     let public_cfg = PublicApiConfig {
         genesis_rate_window_secs: cli.genesis_rate_window_secs,
         genesis_max_per_ip_per_window: cli.genesis_max_per_ip,
         genesis_max_global_per_window: cli.genesis_max_global,
         genesis_admission_token,
         max_sse_per_pen: cli.max_sse_per_pen,
+        max_sse_per_caller: cli.max_sse_per_caller,
         max_sse_global: cli.max_sse_global,
         request_timeout: Duration::from_secs(cli.public_request_timeout_secs.max(1)),
-        public_authority,
+        public_authority: Some(public_authority),
         ..PublicApiConfig::default()
     };
     let public_router = build_public_router(PublicApiState::with_config(
@@ -337,22 +355,26 @@ async fn main() -> anyhow::Result<()> {
     let public_listener = TcpListener::bind(cli.listen)
         .await
         .with_context(|| format!("bind public registry listener {}", cli.listen))?;
-    info!(listen = %public_listener.local_addr()?, "hogman-registry public API listening");
-    let bounded_listener = BoundedTcpListener::new(public_listener, cli.max_public_connections);
+    let bound_addr = public_listener.local_addr()?;
+    let public_server = PublicHttpServer::spawn_with_listener(
+        public_listener,
+        public_router,
+        PublicServerConfig {
+            max_connections: cli.max_public_connections,
+            ..PublicServerConfig::default()
+        },
+    )
+    .context("start hardened public HTTP server")?;
+    info!(listen = %bound_addr, "hogman-registry public API listening");
 
     if notify_systemd_ready().unwrap_or(false) {
         info!("sent systemd READY=1 notification");
     }
 
-    axum::serve(
-        bounded_listener,
-        public_router.into_make_service_with_connect_info::<PublicConnectInfo>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .context("public HTTP server failed")?;
+    shutdown_signal().await;
 
     info!("graceful shutdown initiated");
+    public_server.shutdown().await;
     bg_cancel.cancel();
     let _ = reconcile_handle.await;
     let _ = gc_handle.await;
@@ -363,59 +385,201 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn read_secret_file(path: &Path, label: &str) -> anyhow::Result<String> {
-    let lstat = std::fs::symlink_metadata(path)
-        .with_context(|| format!("stat {label} file '{}'", path.display()))?;
-    if !lstat.file_type().is_file() {
+/// Maximum permitted size (in bytes) for secret token files (`#4324`).
+/// Files exceeding this cap fail closed instead of being silently truncated.
+const MAX_TOKEN_FILE_BYTES: usize = 4096;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const OPEN_NOFOLLOW_FLAG: i32 = 0x0100;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const OPEN_NOFOLLOW_FLAG: i32 = 0o100_000; // 0x8000 (Linux ARM/AArch64 O_NOFOLLOW)
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const OPEN_NOFOLLOW_FLAG: i32 = 0o400_000; // 0x20000 (Linux x86_64 O_NOFOLLOW)
+
+fn validate_public_authority(raw: &str) -> anyhow::Result<String> {
+    if raw.trim().is_empty() {
+        bail!("--public-authority (HOGMAN_REGISTRY_PUBLIC_AUTHORITY) is required and must not be empty");
+    }
+    normalize_authority(raw).with_context(|| format!("invalid --public-authority {raw:?}"))
+}
+
+fn validate_public_limits(
+    max_public_connections: usize,
+    max_sse_global: usize,
+    max_sse_per_pen: usize,
+    max_sse_per_caller: usize,
+) -> anyhow::Result<()> {
+    if max_public_connections == 0 {
+        bail!("--max-public-connections must be >= 1");
+    }
+    if max_sse_global == 0 {
+        bail!("--max-sse-global must be >= 1");
+    }
+    if max_sse_per_pen == 0 {
+        bail!("--max-sse-per-pen must be >= 1");
+    }
+    if max_sse_per_caller == 0 {
+        bail!("--max-sse-per-caller must be >= 1");
+    }
+    if max_sse_global >= max_public_connections {
+        bail!(
+            "--max-sse-global ({max_sse_global}) must be strictly less than --max-public-connections ({max_public_connections}) so SSE watch streams cannot starve normal API traffic"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn current_uid() -> anyhow::Result<u32> {
+    static CACHED_UID: OnceLock<u32> = OnceLock::new();
+    if let Some(&uid) = CACHED_UID.get() {
+        return Ok(uid);
+    }
+
+    #[cfg(target_os = "linux")]
+    let uid: u32 = {
+        let status = std::fs::read_to_string("/proc/self/status")
+            .context("read /proc/self/status to determine effective uid")?;
+        let line = status
+            .lines()
+            .find(|l| l.starts_with("Uid:"))
+            .ok_or_else(|| anyhow::anyhow!("missing Uid: line in /proc/self/status"))?;
+        let mut fields = line.trim_start_matches("Uid:").split_whitespace();
+        let _real = fields
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("malformed Uid: line in /proc/self/status"))?;
+        let eff = fields
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing effective uid in /proc/self/status"))?;
+        eff.parse::<u32>()
+            .context("parse effective uid from /proc/self/status")?
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let uid: u32 = {
+        let out = std::process::Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .context("run /usr/bin/id -u to determine current uid")?;
+        if !out.status.success() {
+            bail!("/usr/bin/id -u failed with status {}", out.status);
+        }
+        let s = String::from_utf8(out.stdout).context("parse /usr/bin/id -u output as UTF-8")?;
+        s.trim()
+            .parse::<u32>()
+            .context("parse numeric uid from /usr/bin/id -u")?
+    };
+
+    let _ = CACHED_UID.set(uid);
+    Ok(uid)
+}
+
+#[cfg(unix)]
+fn validate_secret_file_metadata(
+    path: &Path,
+    label: &str,
+    is_file: bool,
+    raw_mode: u32,
+    file_uid: u32,
+    expected_uid: u32,
+) -> anyhow::Result<()> {
+    if !is_file {
         bail!(
             "{label} file '{}' must be a regular file (symlinks and directories refused)",
             path.display()
         );
     }
+    let mode = raw_mode & 0o777;
+    if (mode & 0o077) != 0 || (mode != 0o600 && mode != 0o400) {
+        bail!(
+            "{label} file '{}' has insecure permissions {:04o}; expected 0600 or 0400",
+            path.display(),
+            mode
+        );
+    }
+    if file_uid != expected_uid {
+        bail!(
+            "{label} file '{}' is owned by uid {}, expected current process uid {}",
+            path.display(),
+            file_uid,
+            expected_uid
+        );
+    }
+    Ok(())
+}
 
+fn read_secret_file(path: &Path, label: &str) -> anyhow::Result<String> {
+    // TOCTOU-free open: refuse symlinks atomically in the kernel via O_NOFOLLOW, then
+    // validate fstat metadata on the exact open file descriptor before reading (#4324).
+    let mut opts = OpenOptions::new();
+    opts.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = lstat.permissions().mode() & 0o777;
-        if mode != 0o600 && mode != 0o400 {
-            bail!(
-                "{label} file '{}' has insecure permissions {:04o}; expected 0600 or 0400",
-                path.display(),
-                mode
-            );
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(OPEN_NOFOLLOW_FLAG);
     }
+    let mut file = opts.open(path).with_context(|| {
+        format!(
+            "open {label} file '{}' (symlinks refused via O_NOFOLLOW)",
+            path.display()
+        )
+    })?;
 
-    let mut file =
-        File::open(path).with_context(|| format!("open {label} file '{}'", path.display()))?;
     let fstat = file
         .metadata()
         .with_context(|| format!("fstat {label} file '{}'", path.display()))?;
-    if !fstat.file_type().is_file() {
-        bail!("{label} file '{}' is not a regular file", path.display());
-    }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if lstat.dev() != fstat.dev() || lstat.ino() != fstat.ino() {
-            bail!("{label} file '{}' changed while opening", path.display());
-        }
-        let mode = fstat.permissions().mode() & 0o777;
-        if mode != 0o600 && mode != 0o400 {
-            bail!(
-                "{label} file '{}' has insecure permissions {:04o}; expected 0600 or 0400",
-                path.display(),
-                mode
-            );
+        let expected_uid = current_uid()?;
+        validate_secret_file_metadata(
+            path,
+            label,
+            fstat.file_type().is_file(),
+            fstat.permissions().mode(),
+            fstat.uid(),
+            expected_uid,
+        )?;
+    }
+    #[cfg(not(unix))]
+    {
+        if !fstat.file_type().is_file() {
+            bail!("{label} file '{}' must be a regular file", path.display());
         }
     }
 
-    let mut buf = String::new();
+    if fstat.len() > MAX_TOKEN_FILE_BYTES as u64 {
+        bail!(
+            "{label} file '{}' exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_TOKEN_FILE_BYTES
+        );
+    }
+
+    let mut raw = Vec::new();
     file.by_ref()
-        .take(4096)
-        .read_to_string(&mut buf)
+        .take((MAX_TOKEN_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut raw)
         .with_context(|| format!("read {label} file '{}'", path.display()))?;
+    if raw.len() > MAX_TOKEN_FILE_BYTES {
+        bail!(
+            "{label} file '{}' exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_TOKEN_FILE_BYTES
+        );
+    }
+    let buf = String::from_utf8(raw)
+        .with_context(|| format!("{label} file '{}' is not valid UTF-8", path.display()))?;
     let token = buf.trim_end_matches(&['\r', '\n'][..]);
     if token.trim().is_empty() {
         bail!("{label} file '{}' must not be empty", path.display());
@@ -771,6 +935,8 @@ mod tests {
         // 1. Valid https relay target + all 4 --relay-mtls-* flags builds real TLS 1.3 ClientConfig.
         let cli = Cli::try_parse_from([
             "hogman-registry",
+            "--public-authority",
+            "registry.example",
             "--fleet-relay-url",
             "https://relay-1.example",
             "--relay-target",
@@ -798,6 +964,8 @@ mod tests {
         // 2. https relay target WITHOUT --relay-mtls-* flags MUST fail closed.
         let cli_missing = Cli::try_parse_from([
             "hogman-registry",
+            "--public-authority",
+            "registry.example",
             "--fleet-relay-url",
             "https://relay-1.example",
             "--relay-target",
@@ -809,6 +977,8 @@ mod tests {
         // 3. Partial --relay-mtls-* flags (missing --relay-pin) MUST fail closed.
         let cli_partial = Cli::try_parse_from([
             "hogman-registry",
+            "--public-authority",
+            "registry.example",
             "--fleet-relay-url",
             "https://relay-1.example",
             "--relay-target",
@@ -827,12 +997,49 @@ mod tests {
     }
 
     #[test]
-    fn swinherd_4322_12_refuses_plaintext_http_by_default_and_validates_token_files() {
+    fn swinherd_4322_12_and_4324_cli_hardening_loopback_http_and_token_files() {
+        use std::fs::File;
         use std::io::Write;
+
+        // 0. --public-authority is REQUIRED on CLI startup (#4324).
+        assert!(
+            Cli::try_parse_from([
+                "hogman-registry",
+                "--fleet-relay-url",
+                "https://relay-1.example",
+            ])
+            .is_err(),
+            "missing --public-authority must fail closed"
+        );
+        assert!(validate_public_authority("").is_err());
+        assert!(validate_public_authority("   ").is_err());
+        assert_eq!(
+            validate_public_authority("Registry.Example:443").unwrap(),
+            "registry.example"
+        );
+
+        // 0b. max_sse_global MUST be strictly less than max_public_connections (#4324).
+        assert!(
+            validate_public_limits(
+                DEFAULT_MAX_PUBLIC_CONNECTIONS,
+                DEFAULT_MAX_SSE_GLOBAL,
+                DEFAULT_MAX_SSE_PER_PEN,
+                DEFAULT_MAX_SSE_PER_CALLER,
+            )
+            .is_ok()
+        );
+        assert_eq!(DEFAULT_MAX_SSE_GLOBAL, 512);
+        assert_eq!(DEFAULT_MAX_SSE_PER_CALLER, 8);
+        assert!(validate_public_limits(512, 512, 64, 8).is_err());
+        assert!(validate_public_limits(512, 600, 64, 8).is_err());
+        assert!(validate_public_limits(2048, 512, 0, 8).is_err());
+        assert!(validate_public_limits(2048, 512, 64, 0).is_err());
 
         // 1. Plaintext http:// relay target & ns1 revoke URL refused by default.
         let cli_http_relay = Cli::try_parse_from([
             "hogman-registry",
+            "--public-authority",
+            "registry.example",
             "--fleet-relay-url",
             "https://relay-1.example",
             "--relay-target",
@@ -844,6 +1051,8 @@ mod tests {
 
         let cli_http_ns1 = Cli::try_parse_from([
             "hogman-registry",
+            "--public-authority",
+            "registry.example",
             "--fleet-relay-url",
             "https://relay-1.example",
             "--ns1-revoke-url",
@@ -852,25 +1061,73 @@ mod tests {
         .unwrap();
         assert!(build_ns1_target(&cli_http_ns1).is_err());
 
-        // 2. Explicit --allow-insecure-http permits loopback plaintext http:// targets.
-        let cli_http_opt_in = Cli::try_parse_from([
-            "hogman-registry",
-            "--fleet-relay-url",
-            "https://relay-1.example",
-            "--relay-target",
-            "https://relay-1.example|http://127.0.0.1:9090",
-            "--ns1-revoke-url",
-            "http://127.0.0.1:9091",
-            "--allow-insecure-http",
-        ])
-        .unwrap();
-        let targets = parse_relay_targets(&cli_http_opt_in).unwrap();
-        assert_eq!(targets.len(), 1);
-        assert!(targets[0].allow_insecure_http);
-        let ns1 = build_ns1_target(&cli_http_opt_in).unwrap().unwrap();
-        assert!(ns1.allow_insecure_http);
+        // 2. Explicit --allow-insecure-http permits loopback plaintext http:// targets (127.0.0.1, ::1, localhost)...
+        for (relay_http, ns1_http) in [
+            ("http://127.0.0.1:9090", "http://127.0.0.1:9091"),
+            ("http://[::1]:9090", "http://[::1]:9091"),
+            ("http://localhost:9090", "http://localhost:9091"),
+        ] {
+            let cli_http_opt_in = Cli::try_parse_from([
+                "hogman-registry",
+                "--public-authority",
+                "registry.example",
+                "--fleet-relay-url",
+                "https://relay-1.example",
+                "--relay-target",
+                &format!("https://relay-1.example|{relay_http}"),
+                "--ns1-revoke-url",
+                ns1_http,
+                "--allow-insecure-http",
+            ])
+            .unwrap();
+            let targets = parse_relay_targets(&cli_http_opt_in).unwrap();
+            assert_eq!(targets.len(), 1);
+            assert!(targets[0].allow_insecure_http);
+            let ns1 = build_ns1_target(&cli_http_opt_in).unwrap().unwrap();
+            assert!(ns1.allow_insecure_http);
+        }
 
-        // 3. Token file validation (0600/0400 accepted; 0644/0700/symlink/empty/both rejected).
+        // 2b. ...and REJECTS non-loopback plaintext http:// targets even with --allow-insecure-http (#4324)!
+        for bad_http in [
+            "http://10.0.0.5:9090",
+            "http://relay.example:9090",
+            "http://0.0.0.0:9090",
+            "http://127.0.0.2:9090",
+        ] {
+            let cli_non_loopback_relay = Cli::try_parse_from([
+                "hogman-registry",
+                "--public-authority",
+                "registry.example",
+                "--fleet-relay-url",
+                "https://relay-1.example",
+                "--relay-target",
+                &format!("https://relay-1.example|{bad_http}"),
+                "--allow-insecure-http",
+            ])
+            .unwrap();
+            assert!(
+                parse_relay_targets(&cli_non_loopback_relay).is_err(),
+                "non-loopback relay target {bad_http} must fail closed"
+            );
+
+            let cli_non_loopback_ns1 = Cli::try_parse_from([
+                "hogman-registry",
+                "--public-authority",
+                "registry.example",
+                "--fleet-relay-url",
+                "https://relay-1.example",
+                "--ns1-revoke-url",
+                bad_http,
+                "--allow-insecure-http",
+            ])
+            .unwrap();
+            assert!(
+                build_ns1_target(&cli_non_loopback_ns1).is_err(),
+                "non-loopback ns1 URL {bad_http} must fail closed"
+            );
+        }
+
+        // 3. Token file validation (0600/0400 + exact <=4096 accepted; >4096/0644/0700/symlink/wrong-uid/empty/both rejected).
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -883,6 +1140,8 @@ mod tests {
         let acl_path = tmp_dir.join("acl.token");
         let gen_path = tmp_dir.join("genesis.token");
         let empty_path = tmp_dir.join("empty.token");
+        let exact_path = tmp_dir.join("exact-4096.token");
+        let oversize_path = tmp_dir.join("oversize-4097.token");
         {
             let mut f = File::create(&acl_path).unwrap();
             writeln!(f, "acl-secret-from-file").unwrap();
@@ -890,6 +1149,12 @@ mod tests {
             writeln!(g, "genesis-secret-from-file").unwrap();
             let mut e = File::create(&empty_path).unwrap();
             writeln!(e, "   ").unwrap();
+            let mut ex = File::create(&exact_path).unwrap();
+            ex.write_all("a".repeat(MAX_TOKEN_FILE_BYTES).as_bytes())
+                .unwrap();
+            let mut ov = File::create(&oversize_path).unwrap();
+            ov.write_all("b".repeat(MAX_TOKEN_FILE_BYTES + 1).as_bytes())
+                .unwrap();
         }
 
         #[cfg(unix)]
@@ -902,18 +1167,56 @@ mod tests {
             std::fs::set_permissions(&acl_path, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert!(read_secret_file(&acl_path, "ACL bearer token").is_err());
 
-            // Symlink pointing to 0600 file must be rejected.
+            // Exact 4096 bytes succeeds; 4097 bytes MUST fail closed (never silently truncate; #4324)!
+            std::fs::set_permissions(&exact_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&oversize_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            let exact_loaded = read_secret_file(&exact_path, "ACL bearer token").unwrap();
+            assert_eq!(exact_loaded.len(), MAX_TOKEN_FILE_BYTES);
+            let over_err = read_secret_file(&oversize_path, "ACL bearer token")
+                .expect_err("4097-byte token file must fail closed instead of truncating");
+            assert!(
+                over_err.to_string().contains("exceeds maximum size"),
+                "unexpected oversize error: {over_err}"
+            );
+
+            // Symlink pointing to 0600 file must be rejected atomically via O_NOFOLLOW.
             std::fs::set_permissions(&acl_path, std::fs::Permissions::from_mode(0o600)).unwrap();
             std::fs::set_permissions(&gen_path, std::fs::Permissions::from_mode(0o400)).unwrap();
             std::fs::set_permissions(&empty_path, std::fs::Permissions::from_mode(0o600)).unwrap();
             let link_path = tmp_dir.join("acl-link.token");
             std::os::unix::fs::symlink(&acl_path, &link_path).unwrap();
-            assert!(read_secret_file(&link_path, "ACL bearer token").is_err());
+            let link_err = read_secret_file(&link_path, "ACL bearer token")
+                .expect_err("symlink must be rejected via O_NOFOLLOW");
+            assert!(
+                link_err.to_string().contains("O_NOFOLLOW"),
+                "unexpected symlink error: {link_err}"
+            );
             assert!(read_secret_file(&empty_path, "ACL bearer token").is_err());
+
+            // UID ownership mismatch must fail closed.
+            let my_uid = current_uid().expect("current_uid should succeed");
+            assert!(
+                validate_secret_file_metadata(&acl_path, "ACL bearer token", true, 0o600, my_uid, my_uid)
+                    .is_ok()
+            );
+            assert!(
+                validate_secret_file_metadata(
+                    &acl_path,
+                    "ACL bearer token",
+                    true,
+                    0o600,
+                    my_uid.wrapping_add(1),
+                    my_uid,
+                )
+                .is_err()
+            );
 
             // 0600 ACL token file applied to --relay-target cleanly.
             let cli_file = Cli::try_parse_from([
                 "hogman-registry",
+                "--public-authority",
+                "registry.example",
                 "--fleet-relay-url",
                 "https://relay-1.example",
                 "--relay-target",
@@ -940,6 +1243,8 @@ mod tests {
             // Mutually exclusive: inline bearer + --acl-bearer-token-file rejected!
             let cli_both_acl = Cli::try_parse_from([
                 "hogman-registry",
+                "--public-authority",
+                "registry.example",
                 "--fleet-relay-url",
                 "https://relay-1.example",
                 "--relay-target",

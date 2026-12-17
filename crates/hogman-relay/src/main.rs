@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::OnceLock;
 
 use anyhow::{Context, bail};
 use clap::Parser;
@@ -265,6 +267,31 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Maximum permitted size (in bytes) for `--acl-bearer-token-file` (`#4324`).
+/// Files exceeding this cap fail closed instead of being silently truncated.
+const MAX_TOKEN_FILE_BYTES: usize = 4096;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const OPEN_NOFOLLOW_FLAG: i32 = 0x0100;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const OPEN_NOFOLLOW_FLAG: i32 = 0o100_000; // 0x8000 (Linux ARM/AArch64 O_NOFOLLOW)
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const OPEN_NOFOLLOW_FLAG: i32 = 0o400_000; // 0x20000 (Linux x86_64 O_NOFOLLOW)
+
+fn is_strict_loopback_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if v4 == Ipv4Addr::LOCALHOST)
+        || matches!(ip, IpAddr::V6(v6) if v6 == Ipv6Addr::LOCALHOST)
+}
+
 fn validate_admin_tls_args(cli: &Cli) -> anyhow::Result<()> {
     match (&cli.admin_tls_cert, &cli.admin_tls_key) {
         (Some(_), Some(_)) => {
@@ -284,6 +311,16 @@ fn validate_admin_tls_args(cli: &Cli) -> anyhow::Result<()> {
                     "refusing plaintext HTTP on admin server: specify --admin-tls-cert and --admin-tls-key (or pass --allow-insecure-admin-http explicitly)"
                 );
             }
+            if !is_strict_loopback_ip(cli.admin_listen.ip()) {
+                bail!(
+                    "refusing --allow-insecure-admin-http on non-loopback --admin-listen '{}': plaintext admin HTTP is restricted to loopback (127.0.0.1 / ::1)",
+                    cli.admin_listen
+                );
+            }
+            warn!(
+                admin_listen = %cli.admin_listen,
+                "--allow-insecure-admin-http enabled; internal admin server will serve plaintext HTTP on loopback only"
+            );
             Ok(())
         }
         _ => bail!("both --admin-tls-cert and --admin-tls-key must be specified together"),
@@ -302,6 +339,9 @@ fn load_acl_bearer_token(
             bail!("one of --acl-bearer-token-file or --acl-bearer-token is required");
         }
         (Some(raw), None) => {
+            warn!(
+                "ACL bearer token supplied via --acl-bearer-token / HOGMAN_RELAY_ACL_BEARER_TOKEN (argv/env); prefer --acl-bearer-token-file in production"
+            );
             let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
             if trimmed.trim().is_empty() {
                 bail!("--acl-bearer-token must not be empty");
@@ -312,64 +352,149 @@ fn load_acl_bearer_token(
     }
 }
 
-fn read_bearer_token_file(path: &Path) -> anyhow::Result<String> {
-    let lstat = std::fs::symlink_metadata(path)
-        .with_context(|| format!("stat ACL bearer token file '{}'", path.display()))?;
-    if !lstat.file_type().is_file() {
+#[cfg(unix)]
+fn current_uid() -> anyhow::Result<u32> {
+    static CACHED_UID: OnceLock<u32> = OnceLock::new();
+    if let Some(&uid) = CACHED_UID.get() {
+        return Ok(uid);
+    }
+
+    #[cfg(target_os = "linux")]
+    let uid: u32 = {
+        let status = std::fs::read_to_string("/proc/self/status")
+            .context("read /proc/self/status to determine effective uid")?;
+        let line = status
+            .lines()
+            .find(|l| l.starts_with("Uid:"))
+            .ok_or_else(|| anyhow::anyhow!("missing Uid: line in /proc/self/status"))?;
+        let mut fields = line.trim_start_matches("Uid:").split_whitespace();
+        let _real = fields
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("malformed Uid: line in /proc/self/status"))?;
+        let eff = fields
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing effective uid in /proc/self/status"))?;
+        eff.parse::<u32>()
+            .context("parse effective uid from /proc/self/status")?
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let uid: u32 = {
+        let out = std::process::Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .context("run /usr/bin/id -u to determine current uid")?;
+        if !out.status.success() {
+            bail!("/usr/bin/id -u failed with status {}", out.status);
+        }
+        let s = String::from_utf8(out.stdout).context("parse /usr/bin/id -u output as UTF-8")?;
+        s.trim()
+            .parse::<u32>()
+            .context("parse numeric uid from /usr/bin/id -u")?
+    };
+
+    let _ = CACHED_UID.set(uid);
+    Ok(uid)
+}
+
+#[cfg(unix)]
+fn validate_token_file_metadata(
+    path: &Path,
+    is_file: bool,
+    raw_mode: u32,
+    file_uid: u32,
+    expected_uid: u32,
+) -> anyhow::Result<()> {
+    if !is_file {
         bail!(
             "ACL bearer token file '{}' must be a regular file (symlinks and directories refused)",
             path.display()
         );
     }
+    let mode = raw_mode & 0o777;
+    if (mode & 0o077) != 0 || (mode != 0o600 && mode != 0o400) {
+        bail!(
+            "ACL bearer token file '{}' has insecure permissions {:04o}; expected 0600 or 0400",
+            path.display(),
+            mode
+        );
+    }
+    if file_uid != expected_uid {
+        bail!(
+            "ACL bearer token file '{}' is owned by uid {}, expected current process uid {}",
+            path.display(),
+            file_uid,
+            expected_uid
+        );
+    }
+    Ok(())
+}
 
+fn read_bearer_token_file(path: &Path) -> anyhow::Result<String> {
+    // TOCTOU-free open: refuse symlinks atomically in the kernel via O_NOFOLLOW, then
+    // validate fstat metadata on the exact open file descriptor before reading (`#4324`).
+    let mut opts = OpenOptions::new();
+    opts.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = lstat.permissions().mode() & 0o777;
-        if mode != 0o600 && mode != 0o400 {
-            bail!(
-                "ACL bearer token file '{}' has insecure permissions {:04o}; expected 0600",
-                path.display(),
-                mode
-            );
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(OPEN_NOFOLLOW_FLAG);
     }
+    let mut file = opts.open(path).with_context(|| {
+        format!(
+            "open ACL bearer token file '{}' (symlinks refused via O_NOFOLLOW)",
+            path.display()
+        )
+    })?;
 
-    let mut file = File::open(path)
-        .with_context(|| format!("open ACL bearer token file '{}'", path.display()))?;
     let fstat = file
         .metadata()
         .with_context(|| format!("fstat ACL bearer token file '{}'", path.display()))?;
-    if !fstat.file_type().is_file() {
-        bail!(
-            "ACL bearer token file '{}' is not a regular file",
-            path.display()
-        );
-    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if lstat.dev() != fstat.dev() || lstat.ino() != fstat.ino() {
+        let expected_uid = current_uid()?;
+        validate_token_file_metadata(
+            path,
+            fstat.file_type().is_file(),
+            fstat.permissions().mode(),
+            fstat.uid(),
+            expected_uid,
+        )?;
+    }
+    #[cfg(not(unix))]
+    {
+        if !fstat.file_type().is_file() {
             bail!(
-                "ACL bearer token file '{}' changed while opening",
+                "ACL bearer token file '{}' must be a regular file",
                 path.display()
-            );
-        }
-        let mode = fstat.permissions().mode() & 0o777;
-        if mode != 0o600 && mode != 0o400 {
-            bail!(
-                "ACL bearer token file '{}' has insecure permissions {:04o}; expected 0600",
-                path.display(),
-                mode
             );
         }
     }
 
-    let mut buf = String::new();
+    if fstat.len() > MAX_TOKEN_FILE_BYTES as u64 {
+        bail!(
+            "ACL bearer token file '{}' exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_TOKEN_FILE_BYTES
+        );
+    }
+
+    let mut raw = Vec::new();
     file.by_ref()
-        .take(4096)
-        .read_to_string(&mut buf)
+        .take((MAX_TOKEN_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut raw)
         .with_context(|| format!("read ACL bearer token file '{}'", path.display()))?;
+    if raw.len() > MAX_TOKEN_FILE_BYTES {
+        bail!(
+            "ACL bearer token file '{}' exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_TOKEN_FILE_BYTES
+        );
+    }
+    let buf = String::from_utf8(raw)
+        .with_context(|| format!("ACL bearer token file '{}' is not valid UTF-8", path.display()))?;
     let token = buf.trim_end_matches(&['\r', '\n'][..]);
     if token.trim().is_empty() {
         bail!(
@@ -551,5 +676,137 @@ mod tests {
         assert!(load_acl_bearer_token(None, None).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swinherd_4324_rejects_oversized_token_file_and_enforces_uid_and_nofollow() {
+        use std::io::Write;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "hogman-relay-4324-token-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Exact 4096-byte regular 0600 token file succeeds (no silent truncation).
+        let exact_path = dir.join("exact-4096.token");
+        let exact_tok = "a".repeat(MAX_TOKEN_FILE_BYTES);
+        {
+            let mut f = File::create(&exact_path).unwrap();
+            f.write_all(exact_tok.as_bytes()).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exact_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let loaded_exact = load_acl_bearer_token(None, Some(&exact_path))
+            .expect("exact 4096-byte token file should load");
+        assert_eq!(loaded_exact.len(), MAX_TOKEN_FILE_BYTES);
+
+        // 2. 4097-byte (> MAX_TOKEN_FILE_BYTES) token file MUST fail closed!
+        let oversized_path = dir.join("oversized-4097.token");
+        {
+            let mut f = File::create(&oversized_path).unwrap();
+            f.write_all("b".repeat(MAX_TOKEN_FILE_BYTES + 1).as_bytes())
+                .unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&oversized_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let err = load_acl_bearer_token(None, Some(&oversized_path))
+            .expect_err("oversized >4096-byte token file must fail closed");
+        assert!(
+            err.to_string().contains("exceeds maximum size of 4096 bytes"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Symlink refused atomically via O_NOFOLLOW (even when target is valid 0600) +
+        //    directory refused + UID mismatch refused.
+        #[cfg(unix)]
+        {
+            let link = dir.join("nofollow-link.token");
+            std::os::unix::fs::symlink(&exact_path, &link).unwrap();
+            let link_err = load_acl_bearer_token(None, Some(&link))
+                .expect_err("symlink must be refused via O_NOFOLLOW");
+            assert!(
+                link_err.to_string().contains("O_NOFOLLOW"),
+                "unexpected symlink error: {link_err}"
+            );
+
+            assert!(
+                load_acl_bearer_token(None, Some(&dir)).is_err(),
+                "directory must be refused"
+            );
+
+            let uid = current_uid().expect("current_uid should succeed");
+            let uid_err = validate_token_file_metadata(
+                &exact_path,
+                true,
+                0o600,
+                uid.wrapping_add(1),
+                uid,
+            )
+            .expect_err("mismatched owner uid must be rejected");
+            assert!(
+                uid_err.to_string().contains("owned by uid"),
+                "unexpected uid error: {uid_err}"
+            );
+            validate_token_file_metadata(&exact_path, true, 0o400, uid, uid)
+                .expect("0400 owned by current uid should succeed");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swinherd_4324_allow_insecure_admin_http_restricted_to_loopback() {
+        for bad_addr in [
+            "0.0.0.0:9090",
+            "[::]:9090",
+            "192.168.1.10:9090",
+            "10.0.0.5:9090",
+            "127.0.0.2:9090",
+        ] {
+            let cli = Cli::try_parse_from([
+                "hogman-relay",
+                "--relay-url",
+                "https://relay.example.com",
+                "--acl-bearer-token-file",
+                "/etc/hogman/acl.token",
+                "--allow-insecure-admin-http",
+                "--admin-listen",
+                bad_addr,
+            ])
+            .expect("CLI parses non-loopback admin-listen");
+            let err = validate_admin_tls_args(&cli)
+                .expect_err("non-loopback --allow-insecure-admin-http must fail closed");
+            assert!(
+                err.to_string().contains("loopback"),
+                "unexpected error for {bad_addr}: {err}"
+            );
+        }
+
+        for good_addr in ["127.0.0.1:9090", "[::1]:9090"] {
+            let cli = Cli::try_parse_from([
+                "hogman-relay",
+                "--relay-url",
+                "https://relay.example.com",
+                "--acl-bearer-token-file",
+                "/etc/hogman/acl.token",
+                "--allow-insecure-admin-http",
+                "--admin-listen",
+                good_addr,
+            ])
+            .expect("CLI parses loopback admin-listen");
+            validate_admin_tls_args(&cli)
+                .unwrap_or_else(|e| panic!("loopback {good_addr} should be allowed: {e}"));
+        }
     }
 }

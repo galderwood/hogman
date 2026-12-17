@@ -91,8 +91,9 @@ pub use crate::proxy::{
     ScopeProxyPolicy, ScopeUpstreamDialer,
 };
 pub use crate::runtime::{
-    DEFAULT_WORKER_THREADS, ForegroundResumeReport, MAX_WORKER_THREADS, MIN_WORKER_THREADS,
-    MobileEvent, MobileEventListener, MobileRuntime, MobileRuntimeConfig, PenIdentitySnapshot,
+    AuthorityLogSyncer, AuthoritySyncBatch, AuthorityUpdateOutcome, DEFAULT_WORKER_THREADS,
+    ForegroundResumeReport, MAX_WORKER_THREADS, MIN_WORKER_THREADS, MobileEvent,
+    MobileEventListener, MobileRuntime, MobileRuntimeConfig, PenGenesisPin, PenIdentitySnapshot,
     PenSwitchResult, PreservedPenIdentity, QuarantineReport, RuntimeSnapshot,
     ScopeForegroundStatus, ScopeSnapshot, ScopeStartConfig, ShareRouteConfig,
 };

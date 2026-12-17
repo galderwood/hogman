@@ -10,9 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
+use crate::acme_proof::KeyRotationProof;
 use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_u16, cbor_u64, entry_hash,
-    expect_array, expect_bool, expect_fixed_bytes, expect_u16, expect_u64,
+    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_u16, cbor_u64,
+    entry_hash, expect_array, expect_bool, expect_fixed_bytes, expect_i64, expect_u16, expect_u64,
 };
 use crate::crypto::{
     DeviceKeyPop, DnsScopeCommit, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature,
@@ -157,7 +158,7 @@ impl CanonicalCbor for CertGrantScope {
 }
 
 /// Long-lived Layer-0-revocable ACME certificate issuance grant with zero-CBOR `ns1`
-/// cryptographic attestation (`#4322 #3`).
+/// cryptographic attestation and mandatory positive expiry timestamp (`#4322 #3`, `#4324 #4`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CertGrant {
     pub grant_id: GrantId,
@@ -166,6 +167,7 @@ pub struct CertGrant {
     pub issuer_pubkey: Ed25519PublicKey,
     pub owner_epoch: u64,
     pub ns1_grant_sig: Ed25519Signature,
+    pub expires_at_unix: i64,
 }
 
 impl CanonicalCbor for CertGrant {
@@ -176,7 +178,8 @@ impl CanonicalCbor for CertGrant {
             .insert(2, self.scope.to_cbor_value()?)
             .insert(3, cbor_bytes(self.issuer_pubkey.as_bytes().as_slice()))
             .insert(4, cbor_u64(self.owner_epoch))
-            .insert(5, cbor_bytes(self.ns1_grant_sig.as_bytes().as_slice()));
+            .insert(5, cbor_bytes(self.ns1_grant_sig.as_bytes().as_slice()))
+            .insert(6, cbor_i64(self.expires_at_unix));
         Ok(map.build())
     }
 
@@ -191,6 +194,12 @@ impl CanonicalCbor for CertGrant {
         let owner_epoch = expect_u64(r.take_required(4)?)?;
         let ns1_grant_sig =
             Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(5)?)?);
+        let expires_at_unix = expect_i64(r.take_required(6)?)?;
+        if expires_at_unix <= 0 {
+            return Err(DagError::CanonicalCbor(
+                "CertGrant expires_at_unix must be > 0".to_owned(),
+            ));
+        }
         r.finish()?;
         Ok(Self {
             grant_id,
@@ -199,6 +208,7 @@ impl CanonicalCbor for CertGrant {
             issuer_pubkey,
             owner_epoch,
             ns1_grant_sig,
+            expires_at_unix,
         })
     }
 }
@@ -385,12 +395,13 @@ pub struct SubPenRemoveMemberOp {
 }
 
 /// `IssueCertGrant` operation payload (RootPen = Owner-only; SubPen = Owner or SubPenAdmin;
-/// carries mandatory zero-CBOR `ns1` grant attestation signature).
+/// carries mandatory positive `expires_at_unix` and zero-CBOR `ns1` grant attestation signature).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueCertGrantOp {
     pub grant_id: GrantId,
     pub host_pubkey: Ed25519PublicKey,
     pub scope: CertGrantScope,
+    pub expires_at_unix: i64,
     pub ns1_grant_sig: Ed25519Signature,
 }
 
@@ -431,7 +442,8 @@ pub struct RotateOwnerOp {
 }
 
 /// `RotateRecoveryKey` operation payload (co-signed by BOTH `pk_owner` AND `pk_recovery`;
-/// spine op, never compacted; atomically rotates `GMK` wrapped to `ek_recovery_new`).
+/// spine op, never compacted; atomically rotates `GMK` wrapped to `ek_recovery_new` and carries
+/// mandatory dual zero-CBOR `ns1` recovery-rotation attestation signatures).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RotateRecoveryKeyOp {
     pub new_recovery_epoch: u64,
@@ -443,6 +455,8 @@ pub struct RotateRecoveryKeyOp {
     pub key_commit: KeyCommit,
     pub recovery_wrap: WrappedGmk,
     pub directory: EncryptedDirectory,
+    pub ns1_recovery_rotate_owner_sig: Ed25519Signature,
+    pub ns1_recovery_rotate_old_sig: Ed25519Signature,
 }
 
 /// All 14 Layer-0 linear authority log operations matching `formal/hogman_v2.qnt`.
@@ -607,7 +621,8 @@ impl CanonicalCbor for LogOp {
                     .insert(1, cbor_bytes(i.grant_id.as_bytes().as_slice()))
                     .insert(2, cbor_bytes(i.host_pubkey.as_bytes().as_slice()))
                     .insert(3, i.scope.to_cbor_value()?)
-                    .insert(4, cbor_bytes(i.ns1_grant_sig.as_bytes().as_slice()));
+                    .insert(4, cbor_i64(i.expires_at_unix))
+                    .insert(5, cbor_bytes(i.ns1_grant_sig.as_bytes().as_slice()));
             }
             Self::RevokeGrant(r) => {
                 map.insert(0, cbor_u64(10))
@@ -650,7 +665,15 @@ impl CanonicalCbor for LogOp {
                     .insert(6, cbor_u64(r.gmk_epoch))
                     .insert(7, cbor_bytes(r.key_commit.as_bytes().as_slice()))
                     .insert(8, r.recovery_wrap.to_cbor_value()?)
-                    .insert(9, r.directory.to_cbor_value()?);
+                    .insert(9, r.directory.to_cbor_value()?)
+                    .insert(
+                        10,
+                        cbor_bytes(r.ns1_recovery_rotate_owner_sig.as_bytes().as_slice()),
+                    )
+                    .insert(
+                        11,
+                        cbor_bytes(r.ns1_recovery_rotate_old_sig.as_bytes().as_slice()),
+                    );
             }
         }
         Ok(map.build())
@@ -772,16 +795,25 @@ impl CanonicalCbor for LogOp {
                     r.take_required(2)?,
                 )?),
             }),
-            9 => Self::IssueCertGrant(IssueCertGrantOp {
-                grant_id: GrantId(expect_fixed_bytes::<GRANT_ID_LEN>(r.take_required(1)?)?),
-                host_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
-                    r.take_required(2)?,
-                )?),
-                scope: CertGrantScope::from_cbor_value(r.take_required(3)?)?,
-                ns1_grant_sig: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
-                    r.take_required(4)?,
-                )?),
-            }),
+            9 => {
+                let expires_at_unix = expect_i64(r.take_required(4)?)?;
+                if expires_at_unix <= 0 {
+                    return Err(DagError::CanonicalCbor(
+                        "IssueCertGrant expires_at_unix must be > 0".to_owned(),
+                    ));
+                }
+                Self::IssueCertGrant(IssueCertGrantOp {
+                    grant_id: GrantId(expect_fixed_bytes::<GRANT_ID_LEN>(r.take_required(1)?)?),
+                    host_pubkey: Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(
+                        r.take_required(2)?,
+                    )?),
+                    scope: CertGrantScope::from_cbor_value(r.take_required(3)?)?,
+                    expires_at_unix,
+                    ns1_grant_sig: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
+                        r.take_required(5)?,
+                    )?),
+                })
+            }
             10 => Self::RevokeGrant(RevokeGrantOp {
                 grant_id: GrantId(expect_fixed_bytes::<GRANT_ID_LEN>(r.take_required(1)?)?),
             }),
@@ -840,6 +872,12 @@ impl CanonicalCbor for LogOp {
                     key_commit: KeyCommit(expect_fixed_bytes::<32>(r.take_required(7)?)?),
                     recovery_wrap: WrappedGmk::from_cbor_value(r.take_required(8)?)?,
                     directory: EncryptedDirectory::from_cbor_value(r.take_required(9)?)?,
+                    ns1_recovery_rotate_owner_sig: Ed25519Signature(
+                        expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(10)?)?,
+                    ),
+                    ns1_recovery_rotate_old_sig: Ed25519Signature(
+                        expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(11)?)?,
+                    ),
                 };
                 Self::RotateRecoveryKey(Box::new(op))
             }
@@ -1128,6 +1166,9 @@ pub struct CheckpointBlob {
     pub subpen_admin_delegations: BTreeMap<(SubPenId, Ed25519PublicKey), SubPenAdminDelegation>,
     pub active_grants: BTreeMap<GrantId, CertGrant>,
     pub revoked_grants: BTreeSet<GrantId>,
+    pub genesis_pk_owner: Ed25519PublicKey,
+    pub genesis_pk_recovery: Ed25519PublicKey,
+    pub key_rotations: Vec<KeyRotationProof>,
 }
 
 mod serde_subpen_delegations {
@@ -1249,6 +1290,11 @@ impl CanonicalCbor for CheckpointBlob {
             sp_delegations_arr.push(item.build());
         }
 
+        let mut key_rotations_arr = Vec::with_capacity(self.key_rotations.len());
+        for rot in &self.key_rotations {
+            key_rotations_arr.push(rot.to_cbor_value()?);
+        }
+
         let mut map = CborMapBuilder::new();
         map.insert(0, cbor_bytes(self.group_id.as_bytes().as_slice()))
             .insert(1, cbor_u64(self.seq))
@@ -1272,7 +1318,13 @@ impl CanonicalCbor for CheckpointBlob {
             .insert(19, Value::Array(sp_commits_arr))
             .insert(20, Value::Array(active_grants_arr))
             .insert(21, Value::Array(revoked_grants_arr))
-            .insert(22, Value::Array(sp_delegations_arr));
+            .insert(22, Value::Array(sp_delegations_arr))
+            .insert(23, cbor_bytes(self.genesis_pk_owner.as_bytes().as_slice()))
+            .insert(
+                24,
+                cbor_bytes(self.genesis_pk_recovery.as_bytes().as_slice()),
+            )
+            .insert(25, Value::Array(key_rotations_arr));
         Ok(map.build())
     }
 
@@ -1461,6 +1513,15 @@ impl CanonicalCbor for CheckpointBlob {
             subpen_admin_delegations.insert(key, delegation);
         }
 
+        let genesis_pk_owner =
+            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(23)?)?);
+        let genesis_pk_recovery =
+            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(24)?)?);
+        let mut key_rotations = Vec::new();
+        for item in expect_array(r.take_required(25)?)? {
+            key_rotations.push(KeyRotationProof::from_cbor_value(item)?);
+        }
+
         r.finish()?;
         Ok(Self {
             group_id,
@@ -1486,6 +1547,9 @@ impl CanonicalCbor for CheckpointBlob {
             subpen_admin_delegations,
             active_grants,
             revoked_grants,
+            genesis_pk_owner,
+            genesis_pk_recovery,
+            key_rotations,
         })
     }
 

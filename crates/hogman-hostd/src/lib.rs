@@ -136,9 +136,12 @@ impl HostdServer {
                 config.group_id.to_hex()
             )));
         }
-        if let Some((expected_genesis_hash, expected_pk_owner)) = config.pinned_genesis() {
-            authority_state.verify_genesis_pin(&expected_genesis_hash, &expected_pk_owner)?;
-        }
+        let (expected_genesis_hash, expected_pk_owner) = config.pinned_genesis()?;
+        authority_state.verify_genesis_and_epoch_pin(
+            &expected_genesis_hash,
+            &expected_pk_owner,
+            config.min_owner_epoch,
+        )?;
 
         let secret_bytes = config.secret_key_bytes()?;
         let host_sk = Ed25519SecretKey::from_bytes(secret_bytes);
@@ -166,10 +169,13 @@ impl HostdServer {
         ep_cfg.ca_mode = ca_report.to_net_ca_root_mode(config.sealed_sidecar);
 
         let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
-        let acl = AclController::with_persistence_path(
+        let acl = AclController::with_pin_and_persistence(
             authority_state,
             host_pubkey,
             Some(host_sk),
+            expected_genesis_hash,
+            expected_pk_owner,
+            config.min_owner_epoch,
             config.authority_log_path.clone(),
         )?;
 

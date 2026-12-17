@@ -16,20 +16,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hogman_dag::{ALPN_WEB, Ed25519SecretKey, Gmk, GroupId, ShareLabel, SubPenId};
-use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
-use hogman_net::ensure_crypto_provider;
+use hogman_dag::{
+    ALPN_WEB, AddDeviceOp, AuthorityState, DagError, DirectorySnapshot, Ed25519SecretKey,
+    EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId, HybridKemKeyPair, LogOp,
+    PROTOCOL_VERSION, RevokeDeviceOp, ShareLabel, SigAlg, SignedLogEntry, SubPenId,
+    UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+};
+use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig, RevocationAction};
+use hogman_net::{NetError, ensure_crypto_provider};
 use hogman_net::preamble::WebStreamPreamble;
 use hogman_net::transport::{BoxFuture, PeerConnection, PenTransport};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+use url::Url;
 
 use hogman_mobile::{
-    BlindConnectProxy, BoxedUpstreamStream, MobileError, MobileEvent, MobileEventListener,
-    MobileRuntime, MobileRuntimeConfig, ScopeProxyPolicy, ScopeStartConfig, ScopeUpstreamDialer,
-    ShareRouteConfig,
+    AuthorityLogSyncer, AuthoritySyncBatch, BlindConnectProxy, BoxedUpstreamStream, MobileError,
+    MobileEvent, MobileEventListener, MobileRuntime, MobileRuntimeConfig, PenGenesisPin,
+    ScopeProxyPolicy, ScopeStartConfig, ScopeUpstreamDialer, ShareRouteConfig,
 };
 
 const TEST_APEX: &str = "pens.example";
@@ -1103,4 +1109,707 @@ async fn iroh_dialer_evicts_stale_conn_and_does_not_block_other_hosts_during_con
     drop(blackhole_udp);
     runtime.shutdown_async().await.expect("shutdown");
     host_ep.shutdown().await;
+}
+
+// ============================================================================
+// #4324 Blocker #1 Regression Tests — Mobile Layer-0 Revocation Verification
+// ============================================================================
+
+struct Layer0PenFixture {
+    pen_id: GroupId,
+    genesis_hash: EntryHash,
+    sk_owner: Ed25519SecretKey,
+    rec_bundle: GeneratedRecoveryBundle,
+    mobile_sk: Ed25519SecretKey,
+    gmk: Gmk,
+    state: AuthorityState,
+}
+
+impl Layer0PenFixture {
+    fn create() -> Self {
+        let sk_owner = Ed25519SecretKey::generate().expect("sk_owner");
+        let pk_owner = sk_owner.public_key();
+        let (pen_id, rec_bundle) =
+            GeneratedRecoveryBundle::generate_for_genesis(&pk_owner, WrapAlg::X25519MlKem768)
+                .expect("genesis recovery bundle");
+
+        let init_sk = Ed25519SecretKey::generate().expect("init_sk");
+        let init_pk = init_sk.public_key();
+        let init_kem = HybridKemKeyPair::generate().expect("init_kem");
+        let init_ek = init_kem.public_key().expect("init_ek");
+        let init_pop = sign_device_pop(&init_sk, &pen_id, &init_ek).expect("init_pop");
+
+        let gmk = Gmk::generate().expect("gmk");
+        let key_commit = compute_key_commit(&pen_id, 1, 1, &gmk);
+        let init_wrap = wrap_gmk(&gmk, &init_ek, &pen_id, 1, 1, &init_pk).expect("init_wrap");
+        let rec_wrap = wrap_gmk(
+            &gmk,
+            &rec_bundle.ek_recovery,
+            &pen_id,
+            1,
+            1,
+            &rec_bundle.pk_recovery,
+        )
+        .expect("rec_wrap");
+        let dir = encrypt_directory(
+            &gmk,
+            &pen_id,
+            1,
+            1,
+            1,
+            &pk_owner,
+            &DirectorySnapshot::default(),
+        )
+        .expect("dir");
+
+        let genesis_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: pen_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: pk_owner,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner,
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                initial_device_pubkey: init_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: init_ek,
+                initial_device_pop: init_pop,
+                initial_device_is_host: false,
+                initial_device_wrap: init_wrap,
+                recovery_wrap: rec_wrap,
+                key_commit,
+                directory: dir,
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+            })),
+        }
+        .sign(&sk_owner)
+        .expect("sign genesis");
+
+        let genesis_hash = genesis_entry.entry_hash().expect("genesis hash");
+        let mut state = AuthorityState::from_genesis(genesis_entry.clone()).expect("from_genesis");
+
+        // Add mobile device as active member (seq = 2).
+        let mobile_sk = Ed25519SecretKey::generate().expect("mobile_sk");
+        let mobile_pk = mobile_sk.public_key();
+        let mobile_kem = HybridKemKeyPair::generate().expect("mobile_kem");
+        let mobile_ek = mobile_kem.public_key().expect("mobile_ek");
+        let mobile_pop = sign_device_pop(&mobile_sk, &pen_id, &mobile_ek).expect("mobile_pop");
+        let mobile_wrap =
+            wrap_gmk(&gmk, &mobile_ek, &pen_id, 1, 1, &mobile_pk).expect("mobile_wrap");
+        let add_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: pen_id,
+            seq: 2,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: pk_owner,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: mobile_pk,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: mobile_ek,
+                device_pop: mobile_pop,
+                is_host: false,
+                device_wrap: mobile_wrap,
+            })),
+        }
+        .sign(&sk_owner)
+        .expect("sign add_device");
+        state.apply_entry(add_entry, None).expect("apply add_device");
+
+        Self {
+            pen_id,
+            genesis_hash,
+            sk_owner,
+            rec_bundle,
+            mobile_sk,
+            gmk,
+            state,
+        }
+    }
+
+    /// Builds a valid alternate `Genesis` under the SAME deterministic `GroupId`
+    /// (same `pk_owner` and `pk_recovery`) with a different `initial_device` & `GMK`,
+    /// yielding a different `genesis_hash` that omits our mobile device.
+    fn alternate_genesis_same_group(&self) -> (SignedLogEntry, AuthorityState) {
+        let pk_owner = self.sk_owner.public_key();
+        let alt_sk = Ed25519SecretKey::generate().expect("alt_sk");
+        let alt_pk = alt_sk.public_key();
+        let alt_kem = HybridKemKeyPair::generate().expect("alt_kem");
+        let alt_ek = alt_kem.public_key().expect("alt_ek");
+        let alt_pop = sign_device_pop(&alt_sk, &self.pen_id, &alt_ek).expect("alt_pop");
+        let alt_gmk = Gmk::generate().expect("alt_gmk");
+        let kc = compute_key_commit(&self.pen_id, 1, 1, &alt_gmk);
+        let alt_wrap = wrap_gmk(&alt_gmk, &alt_ek, &self.pen_id, 1, 1, &alt_pk).expect("wrap");
+        let rec_wrap = wrap_gmk(
+            &alt_gmk,
+            &self.rec_bundle.ek_recovery,
+            &self.pen_id,
+            1,
+            1,
+            &self.rec_bundle.pk_recovery,
+        )
+        .expect("rec_wrap");
+        let dir = encrypt_directory(
+            &alt_gmk,
+            &self.pen_id,
+            1,
+            1,
+            1,
+            &pk_owner,
+            &DirectorySnapshot::default(),
+        )
+        .expect("dir");
+
+        let alt_genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: self.pen_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: pk_owner,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner,
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: self.rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: self.rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: self.rec_bundle.enc_dk_recovery.clone(),
+                initial_device_pubkey: alt_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: alt_ek,
+                initial_device_pop: alt_pop,
+                initial_device_is_host: false,
+                initial_device_wrap: alt_wrap,
+                recovery_wrap: rec_wrap,
+                key_commit: kc,
+                directory: dir,
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+            })),
+        }
+        .sign(&self.sk_owner)
+        .expect("sign alt genesis");
+        assert_ne!(
+            alt_genesis.entry_hash().expect("alt hash"),
+            self.genesis_hash
+        );
+        let alt_state = AuthorityState::from_genesis(alt_genesis.clone()).expect("alt from_genesis");
+        (alt_genesis, alt_state)
+    }
+
+    fn scope_config(&self, pen_slug: &str) -> ScopeStartConfig {
+        ScopeStartConfig {
+            scope_id: None,
+            pen_id: self.pen_id,
+            pen_slug: pen_slug.to_owned(),
+            subpen_id: None,
+            subpen_slug: None,
+            pen_apex: TEST_APEX.to_owned(),
+            transport_secret_key_hex: hex::encode(self.mobile_sk.as_bytes()),
+            pk_recovery: self.rec_bundle.pk_recovery,
+            gmk_hex: Some(hex::encode(self.gmk.as_bytes())),
+            allowed_relay_urls: Vec::new(),
+            relay_quic_port: None,
+            preferred_port: 0,
+            share_routes: Vec::new(),
+            allow_relay_disabled: true,
+        }
+    }
+
+    fn sign_revoke_mobile(&self) -> SignedLogEntry {
+        let new_gmk = Gmk::generate().expect("new_gmk");
+        let next_gmk_epoch = self.state.max_seen_gmk_epoch() + 1;
+        let owner_epoch = self.state.owner_epoch();
+        let next_seq = self.state.head_seq() + 1;
+        let pk_owner = self.sk_owner.public_key();
+        let kc = compute_key_commit(&self.pen_id, owner_epoch, next_gmk_epoch, &new_gmk);
+        let rec_wrap = wrap_gmk(
+            &new_gmk,
+            &self.rec_bundle.ek_recovery,
+            &self.pen_id,
+            owner_epoch,
+            next_gmk_epoch,
+            &self.rec_bundle.pk_recovery,
+        )
+        .expect("rec_wrap");
+        let dir = encrypt_directory(
+            &new_gmk,
+            &self.pen_id,
+            next_seq,
+            owner_epoch,
+            next_gmk_epoch,
+            &pk_owner,
+            &DirectorySnapshot::default(),
+        )
+        .expect("dir");
+
+        UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: self.pen_id,
+            seq: next_seq,
+            prev_hash: self.state.head_hash(),
+            owner_epoch,
+            recovery_epoch: self.state.recovery_epoch(),
+            author: pk_owner,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: self.mobile_sk.public_key(),
+                gmk_epoch: next_gmk_epoch,
+                key_commit: kc,
+                recovery_wrap: rec_wrap,
+                directory: dir,
+            })),
+        }
+        .sign(&self.sk_owner)
+        .expect("sign revoke_device")
+    }
+
+    /// Builds a conflicting owner-signed entry at `seq = 2` (same active `owner_epoch`)
+    /// proving active-epoch `pk_owner` equivocation and freezing the pen.
+    fn sign_active_epoch_equivocation_at_seq_2(&self) -> SignedLogEntry {
+        let rival_sk = Ed25519SecretKey::generate().expect("rival_sk");
+        let rival_pk = rival_sk.public_key();
+        let rival_kem = HybridKemKeyPair::generate().expect("rival_kem");
+        let rival_ek = rival_kem.public_key().expect("rival_ek");
+        let rival_pop = sign_device_pop(&rival_sk, &self.pen_id, &rival_ek).expect("rival_pop");
+        let rival_wrap =
+            wrap_gmk(&self.gmk, &rival_ek, &self.pen_id, 1, 1, &rival_pk).expect("rival_wrap");
+        UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: self.pen_id,
+            seq: 2,
+            prev_hash: self.genesis_hash,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: self.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: rival_pk,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: rival_ek,
+                device_pop: rival_pop,
+                is_host: false,
+                device_wrap: rival_wrap,
+            })),
+        }
+        .sign(&self.sk_owner)
+        .expect("sign equivocating seq 2")
+    }
+}
+
+#[derive(Debug)]
+struct StaticSyncer {
+    calls: Arc<AtomicUsize>,
+    response: Mutex<std::result::Result<AuthoritySyncBatch, String>>,
+}
+
+impl AuthorityLogSyncer for StaticSyncer {
+    fn fetch_authority_updates(
+        &self,
+        _pen_id: GroupId,
+        _known_head_seq: u64,
+        _relay_url: Url,
+    ) -> BoxFuture<'_, hogman_mobile::Result<AuthoritySyncBatch>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let res = self
+            .response
+            .lock()
+            .expect("lock")
+            .clone()
+            .map_err(|msg| MobileError::Net(NetError::Connection(msg)));
+        Box::pin(async move { res })
+    }
+}
+
+#[tokio::test]
+async fn swinherd_4324_1_bare_relay_deny_keeps_active_member_running_and_preserves_gmk() {
+    let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime");
+    let recorder = Arc::new(RecordingEvents::default());
+    runtime.register_event_listener(Some(Arc::clone(&recorder) as Arc<dyn MobileEventListener>));
+
+    // Case 1: Active member pen with verified Layer-0 AuthorityState.
+    let pen = Layer0PenFixture::create();
+    let (scope_id, port) = runtime
+        .start_scope_async(pen.scope_config("activepen"))
+        .await
+        .expect("start scope");
+    runtime
+        .set_pen_authority_state(pen.pen_id, pen.state.clone())
+        .expect("install verified Layer-0 state");
+
+    let verifier = runtime.revocation_verifier();
+    let relay = Url::parse("https://relay-evil.example.invalid").expect("relay url");
+    let action = verifier
+        .verify_revocation(
+            *pen.pen_id.as_bytes(),
+            relay.clone(),
+            "malicious-relay-kill-switch".to_owned(),
+        )
+        .await;
+    assert_eq!(
+        action,
+        RevocationAction::KeepRunning,
+        "bare relay Access::Deny MUST return KeepRunning while device is active in Layer-0"
+    );
+
+    // GMK MUST remain intact in RAM, pen & scope MUST NOT be quarantined, and proxy stays alive.
+    let snap = runtime.snapshot();
+    let sc = snap
+        .scopes
+        .iter()
+        .find(|s| s.scope_id == scope_id)
+        .expect("scope snapshot");
+    assert!(!sc.quarantined, "active member scope must NOT be quarantined");
+    assert!(sc.has_gmk_in_memory, "scope GMK must remain intact in RAM");
+    assert!(sc.listener_running, "loopback proxy must stay running");
+
+    let pen_snap = runtime
+        .preserved_identity(&pen.pen_id)
+        .expect("pen identity snapshot");
+    assert!(!pen_snap.pen_quarantined, "active pen must NOT be quarantined");
+    assert!(pen_snap.has_gmk_in_memory, "pen GMK must remain intact in RAM");
+    assert!(pen_snap.endpoint_active, "pen endpoint must stay active");
+    assert!(
+        TcpStream::connect(("127.0.0.1", port)).await.is_ok(),
+        "loopback proxy port must stay reachable"
+    );
+
+    // Case 2: Pen with NO verified Layer-0 state loaded yet also MUST NOT wipe on bare relay Deny.
+    let unseeded_pen = GroupId::generate().expect("unseeded pen");
+    let (_unseeded_scope, unseeded_port) = runtime
+        .start_scope_async(make_scope_config(unseeded_pen, "unseeded", None, vec![]))
+        .await
+        .expect("start unseeded");
+    let action_unseeded = verifier
+        .verify_revocation(
+            *unseeded_pen.as_bytes(),
+            relay,
+            "bare-relay-deny-no-dag".to_owned(),
+        )
+        .await;
+    assert_eq!(
+        action_unseeded,
+        RevocationAction::KeepRunning,
+        "bare relay Access::Deny without verified Layer-0 revocation MUST return KeepRunning"
+    );
+    let unseeded_snap = runtime
+        .preserved_identity(&unseeded_pen)
+        .expect("unseeded identity");
+    assert!(!unseeded_snap.pen_quarantined);
+    assert!(unseeded_snap.has_gmk_in_memory);
+    assert!(TcpStream::connect(("127.0.0.1", unseeded_port)).await.is_ok());
+
+    // ZERO ScopeQuarantined events may have been emitted.
+    let events = recorder.events.lock().expect("lock").clone();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, MobileEvent::ScopeQuarantined { .. })),
+        "bare relay Access::Deny must never emit ScopeQuarantined: {events:?}"
+    );
+
+    runtime.shutdown_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn swinherd_4324_1_layer0_revoke_device_wipes_gmk_quarantines_and_shuts_down() {
+    let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime");
+    let recorder = Arc::new(RecordingEvents::default());
+    runtime.register_event_listener(Some(Arc::clone(&recorder) as Arc<dyn MobileEventListener>));
+
+    let pen = Layer0PenFixture::create();
+    let (scope_id, port) = runtime
+        .start_scope_async(pen.scope_config("kickedpen"))
+        .await
+        .expect("start scope");
+    runtime
+        .set_pen_authority_state(pen.pen_id, pen.state.clone())
+        .expect("install verified Layer-0 state");
+
+    let verifier = runtime.revocation_verifier();
+    let relay = Url::parse("https://relay-1.example.invalid").expect("relay url");
+
+    // Before Layer-0 RevokeDevice: relay Deny is ignored (KeepRunning).
+    assert_eq!(
+        verifier
+            .verify_revocation(*pen.pen_id.as_bytes(), relay.clone(), "early-deny".to_owned())
+            .await,
+        RevocationAction::KeepRunning
+    );
+    assert!(runtime.preserved_identity(&pen.pen_id).unwrap().has_gmk_in_memory);
+
+    // Apply a real owner-signed Layer-0 RevokeDevice entry for this mobile device.
+    let revoke_entry = pen.sign_revoke_mobile();
+    let outcome = runtime
+        .apply_pen_authority_entry(pen.pen_id, revoke_entry, None)
+        .expect("apply real RevokeDevice");
+    assert!(outcome.self_revoked);
+    assert_eq!(outcome.head_seq, 3);
+
+    // Now MobileRevocationVerifier MUST confirm revocation, wipe GMK, quarantine, and ShutdownEndpoint!
+    let action = verifier
+        .verify_revocation(*pen.pen_id.as_bytes(), relay, "revoked-in-layer0".to_owned())
+        .await;
+    assert_eq!(action, RevocationAction::ShutdownEndpoint);
+
+    let snap = runtime.snapshot();
+    let sc = snap
+        .scopes
+        .iter()
+        .find(|s| s.scope_id == scope_id)
+        .expect("scope snapshot");
+    assert!(sc.quarantined, "scope must be quarantined after Layer-0 RevokeDevice");
+    assert!(!sc.has_gmk_in_memory, "scope GMK must be zeroized");
+    assert!(!sc.listener_running, "loopback proxy must be torn down");
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+
+    let pen_snap = runtime
+        .preserved_identity(&pen.pen_id)
+        .expect("preserved identity must remain intact");
+    assert!(pen_snap.pen_quarantined);
+    assert!(!pen_snap.has_gmk_in_memory, "pen GMK must be zeroized");
+    assert!(!pen_snap.endpoint_active, "pen endpoint must be deactivated");
+    assert_eq!(pen_snap.device_public_key, pen.mobile_sk.public_key());
+    assert_eq!(pen_snap.pk_recovery, pen.rec_bundle.pk_recovery);
+
+    // Wait briefly for the dedicated non-Tokio event thread to deliver ScopeQuarantined.
+    let mut saw_quarantined = false;
+    for _ in 0..40 {
+        let events = recorder.events.lock().expect("lock").clone();
+        if events.iter().any(|e| {
+            matches!(
+                e,
+                MobileEvent::ScopeQuarantined {
+                    scope_id: sid,
+                    purge_webview_data: true,
+                    identity_preserved: true,
+                    ..
+                } if sid == &scope_id
+            )
+        }) {
+            saw_quarantined = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        saw_quarantined,
+        "ScopeQuarantined event must be dispatched after verified Layer-0 revocation"
+    );
+
+    runtime.shutdown_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn swinherd_4324_1_authority_syncer_fetches_revocation_and_rejects_offline_or_fake_pen_swap() {
+    let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime");
+    let pen = Layer0PenFixture::create();
+    let (_scope_id, port) = runtime
+        .start_scope_async(pen.scope_config("syncpen"))
+        .await
+        .expect("start scope");
+    runtime
+        .set_pen_authority_state(pen.pen_id, pen.state.clone())
+        .expect("install active Layer-0 state");
+
+    let verifier = runtime.revocation_verifier();
+    let relay = Url::parse("https://relay-1.example.invalid").expect("relay url");
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    // Case A: Offline / failing syncer -> falls back to verified local active state (KeepRunning).
+    runtime.set_authority_syncer(Some(Arc::new(StaticSyncer {
+        calls: Arc::clone(&calls),
+        response: Mutex::new(Err("registry unreachable (offline)".to_owned())),
+    })));
+    assert_eq!(
+        verifier
+            .verify_revocation(*pen.pen_id.as_bytes(), relay.clone(), "offline-deny".to_owned())
+            .await,
+        RevocationAction::KeepRunning
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(runtime.preserved_identity(&pen.pen_id).unwrap().has_gmk_in_memory);
+    assert!(!runtime.preserved_identity(&pen.pen_id).unwrap().pen_quarantined);
+
+    // Case B: Compromised syncer serving an alternate Genesis under the SAME deterministic
+    // GroupId (different genesis_hash that omits our mobile device) -> REJECTED by pin check!
+    // Use a separate runtime pinned to `pen` (cold-start sync) AND verify the active pen too.
+    let (alt_genesis, _alt_state) = pen.alternate_genesis_same_group();
+    let cold_runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("cold runtime");
+    cold_runtime
+        .start_scope_async(pen.scope_config("coldpin"))
+        .await
+        .expect("start cold scope");
+    cold_runtime
+        .set_pen_genesis_pin(
+            pen.pen_id,
+            PenGenesisPin::new(pen.genesis_hash, pen.sk_owner.public_key(), 1).expect("pin"),
+        )
+        .expect("set pin");
+    cold_runtime.set_authority_syncer(Some(Arc::new(StaticSyncer {
+        calls: Arc::clone(&calls),
+        response: Mutex::new(Ok(AuthoritySyncBatch::Entries(vec![(
+            alt_genesis.clone(),
+            None,
+        )]))),
+    })));
+    assert_eq!(
+        cold_runtime
+            .revocation_verifier()
+            .verify_revocation(
+                *pen.pen_id.as_bytes(),
+                relay.clone(),
+                "fake-genesis-swap".to_owned(),
+            )
+            .await,
+        RevocationAction::KeepRunning,
+        "alternate Genesis violating pinned genesis_hash MUST NOT quarantine active pen"
+    );
+    assert!(cold_runtime.preserved_identity(&pen.pen_id).unwrap().has_gmk_in_memory);
+    assert!(!cold_runtime.preserved_identity(&pen.pen_id).unwrap().pen_quarantined);
+    cold_runtime.shutdown_async().await.expect("shutdown cold");
+
+    // Also test a forged/invalid-signature RevokeDevice entry delivered by a compromised syncer
+    // to the active runtime holding verified Layer-0 state.
+    let mut forged_revoke = pen.sign_revoke_mobile();
+    forged_revoke.signature.0[0] ^= 0xFF;
+    runtime.set_authority_syncer(Some(Arc::new(StaticSyncer {
+        calls: Arc::clone(&calls),
+        response: Mutex::new(Ok(AuthoritySyncBatch::Entries(vec![(forged_revoke, None)]))),
+    })));
+    assert_eq!(
+        verifier
+            .verify_revocation(*pen.pen_id.as_bytes(), relay.clone(), "forged-revoke".to_owned())
+            .await,
+        RevocationAction::KeepRunning,
+        "forged RevokeDevice from compromised syncer MUST NOT quarantine active pen"
+    );
+    assert!(runtime.preserved_identity(&pen.pen_id).unwrap().has_gmk_in_memory);
+    assert!(!runtime.preserved_identity(&pen.pen_id).unwrap().pen_quarantined);
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+
+    // Case C: Syncer delivers a REAL owner-signed Layer-0 RevokeDevice entry -> verified, wipes GMK, shuts down!
+    let revoke_entry = pen.sign_revoke_mobile();
+    runtime.set_authority_syncer(Some(Arc::new(StaticSyncer {
+        calls: Arc::clone(&calls),
+        response: Mutex::new(Ok(AuthoritySyncBatch::Entries(vec![(revoke_entry, None)]))),
+    })));
+    assert_eq!(
+        verifier
+            .verify_revocation(*pen.pen_id.as_bytes(), relay, "synced-kick".to_owned())
+            .await,
+        RevocationAction::ShutdownEndpoint
+    );
+
+    let after = runtime.preserved_identity(&pen.pen_id).expect("identity");
+    assert!(after.pen_quarantined);
+    assert!(!after.has_gmk_in_memory);
+    assert!(!after.endpoint_active);
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+
+    runtime.shutdown_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn swinherd_4324_1_layer0_frozen_pen_and_genesis_pin_min_owner_epoch() {
+    let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime");
+    let pen = Layer0PenFixture::create();
+    let pk_owner = pen.sk_owner.public_key();
+
+    // Zero genesis_hash and min_owner_epoch == 0 fail closed.
+    assert!(PenGenesisPin::new(EntryHash::ZERO, pk_owner, 1).is_err());
+    assert!(PenGenesisPin::new(pen.genesis_hash, pk_owner, 0).is_err());
+
+    // Pin requiring min_owner_epoch = 2 rejects an epoch-1 AuthorityState (anti-rollback).
+    let high_epoch_pin = PenGenesisPin::new(pen.genesis_hash, pk_owner, 2).expect("pin");
+    let err = high_epoch_pin
+        .verify_state(pen.pen_id, &pen.state)
+        .expect_err("epoch 1 must be rejected against min_owner_epoch = 2");
+    assert!(matches!(err, MobileError::Dag(DagError::RollbackRejected(_))));
+
+    // Wrong Genesis hash (alternate Genesis under same deterministic GroupId) and wrong
+    // pk_owner pin MUST both be rejected via verify_genesis_and_epoch_pin.
+    let (_alt_genesis, alt_state) = pen.alternate_genesis_same_group();
+    let wrong_owner = Ed25519SecretKey::generate().expect("wrong owner").public_key();
+    let wrong_owner_pin = PenGenesisPin::new(pen.genesis_hash, wrong_owner, 1).expect("pin");
+    assert!(matches!(
+        wrong_owner_pin.verify_state(pen.pen_id, &pen.state),
+        Err(MobileError::Dag(DagError::Unauthorized(_)))
+    ));
+
+    let real_pin = PenGenesisPin::new(pen.genesis_hash, pk_owner, 1).expect("real pin");
+    runtime
+        .set_pen_genesis_pin(pen.pen_id, real_pin)
+        .expect("set real pin");
+    let swap_err = runtime
+        .set_pen_authority_state(pen.pen_id, alt_state)
+        .expect_err("alternate Genesis state must fail verify_genesis_and_epoch_pin");
+    assert!(matches!(swap_err, MobileError::Dag(DagError::Unauthorized(_))));
+
+    // Real pen state passes pin verification and starts active.
+    let (_scope_id, port) = runtime
+        .start_scope_async(pen.scope_config("frozenpen"))
+        .await
+        .expect("start scope");
+    runtime
+        .set_pen_authority_state(pen.pen_id, pen.state.clone())
+        .expect("set real state");
+
+    // Verified active-epoch pk_owner equivocation freezes the pen in Layer-0.
+    let equiv_entry = pen.sign_active_epoch_equivocation_at_seq_2();
+    let equiv_err = runtime
+        .apply_pen_authority_entry(pen.pen_id, equiv_entry, None)
+        .expect_err("active-epoch equivocation must return DagError::Equivocation");
+    assert!(matches!(
+        equiv_err,
+        MobileError::Dag(DagError::Equivocation { owner_epoch: 1, seq: 2 })
+    ));
+    assert!(
+        runtime
+            .pen_authority_state(&pen.pen_id)
+            .expect("state")
+            .is_frozen(),
+        "proven active-epoch equivocation must persist frozen state"
+    );
+
+    // MobileRevocationVerifier MUST wipe GMK, quarantine, and shut down on a frozen pen!
+    let verifier = runtime.revocation_verifier();
+    let relay = Url::parse("https://relay-1.example.invalid").expect("relay url");
+    assert_eq!(
+        verifier
+            .verify_revocation(*pen.pen_id.as_bytes(), relay, "frozen-pen".to_owned())
+            .await,
+        RevocationAction::ShutdownEndpoint
+    );
+
+    let after = runtime.preserved_identity(&pen.pen_id).expect("identity");
+    assert!(after.pen_quarantined);
+    assert!(!after.has_gmk_in_memory);
+    assert!(!after.endpoint_active);
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+
+    runtime.shutdown_async().await.expect("shutdown");
 }

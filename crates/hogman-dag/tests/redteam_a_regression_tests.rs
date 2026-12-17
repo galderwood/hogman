@@ -9,10 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ciborium::Value;
 use hogman_dag::acme_proof::{
-    sign_acme_owner_rotate, sign_acme_root_grant, sign_acme_subpen_delegation,
-    sign_acme_subpen_grant, verify_acme_owner_rotate, verify_acme_subpen_delegation,
-    verify_acme_subpen_grant,
+    KeyRotationProof, sign_acme_owner_rotate, sign_acme_recovery_rotate, sign_acme_root_grant,
+    sign_acme_subpen_delegation, sign_acme_subpen_grant, verify_acme_owner_rotate,
+    verify_acme_subpen_delegation, verify_acme_subpen_grant,
 };
+
+const TEST_GRANT_EXPIRY_UNIX: i64 = 1_800_000_000;
 use hogman_dag::cbor::{
     CanonicalCbor, MAX_CBOR_DEPTH, cbor_bytes, cbor_text, cbor_u64, decode_canonical_value,
     decode_canonical_value_int_keys, encode_canonical_value_int_keys,
@@ -93,11 +95,11 @@ struct PenHarness {
 
 impl PenHarness {
     fn new_v2() -> Self {
-        let group_id = GroupId::generate().unwrap();
         let owner_sk = Ed25519SecretKey::generate().unwrap();
         let owner_pk = owner_sk.public_key();
-        let rec_bundle =
-            GeneratedRecoveryBundle::generate(&group_id, 1, WrapAlg::X25519MlKem768).unwrap();
+        let (group_id, rec_bundle) =
+            GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768)
+                .unwrap();
         let d1 = TestDevice::new(WrapAlg::X25519MlKem768);
         let d1_ek = d1.kp.public_key().unwrap();
         let d1_pop = sign_device_pop(&d1.sk, &group_id, &d1_ek).unwrap();
@@ -332,6 +334,7 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
                 subpen_id: sub1,
                 dns_scope_commit: commit1,
             },
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_subpen_grant(
                 &admin.sk,
                 &fx.group_id,
@@ -339,6 +342,7 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
                 &g_admin,
                 &host.pk,
                 &commit1,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );
@@ -359,6 +363,7 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
                 subpen_id: sub1,
                 dns_scope_commit: commit1,
             },
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_subpen_grant(
                 &fx.owner_sk,
                 &fx.group_id,
@@ -366,6 +371,7 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
                 &g_owner_sub,
                 &host.pk,
                 &commit1,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );
@@ -383,12 +389,14 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
             grant_id: g_root,
             host_pubkey: host.pk,
             scope: CertGrantScope::RootPen,
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_root_grant(
                 &fx.owner_sk,
                 &fx.group_id,
                 fx.state.owner_epoch(),
                 &g_root,
                 &host.pk,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );
@@ -586,6 +594,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
                 subpen_id: sub1,
                 dns_scope_commit: commit1,
             },
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_subpen_grant(
                 &admin.sk,
                 &fx.group_id,
@@ -593,6 +602,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
                 &g1,
                 &host.pk,
                 &commit1,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );
@@ -622,6 +632,14 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
         &DirectorySnapshot::default(),
     )
     .unwrap();
+    let (e6_owner_sig, e6_old_rec_sig) = sign_acme_recovery_rotate(
+        &fx.owner_sk,
+        &fx.rec_bundle.sk_recovery,
+        &fx.group_id,
+        1,
+        2,
+        &rec2.pk_recovery,
+    );
     let e6_rot_rec = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -643,6 +661,8 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
             key_commit: kc2,
             recovery_wrap: rec2_wrap,
             directory: dir2,
+            ns1_recovery_rotate_owner_sig: e6_owner_sig,
+            ns1_recovery_rotate_old_sig: e6_old_rec_sig,
         })),
     }
     .co_sign(&fx.owner_sk, &fx.rec_bundle.sk_recovery)
@@ -750,6 +770,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
                 subpen_id: sub1,
                 dns_scope_commit: commit1,
             },
+            expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
             ns1_grant_sig: sign_acme_subpen_grant(
                 &admin.sk,
                 &fx.group_id,
@@ -757,6 +778,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
                 &g2,
                 &host.pk,
                 &commit1,
+                TEST_GRANT_EXPIRY_UNIX,
             ),
         }),
     );
@@ -843,15 +865,33 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     .expect("reconstructed epoch-2 ACME grant valid");
     let proof = cold.acme_grant_proof_bundle(&g2).expect("proof bundle");
     assert_eq!(proof.owner_epoch, 2);
+    assert_eq!(proof.recovery_epoch, 2);
+    assert_eq!(proof.genesis_pk_owner, fx.owner_sk.public_key());
+    assert_eq!(proof.genesis_pk_recovery, fx.rec_bundle.pk_recovery);
     assert_eq!(proof.pk_owner, own2_sk.public_key());
+    assert_eq!(proof.pk_recovery, rec2.pk_recovery);
     assert_eq!(proof.issuer_pubkey, admin.pk);
+    assert_eq!(proof.expires_at_unix, TEST_GRANT_EXPIRY_UNIX);
     assert_eq!(proof.subpen_id, Some(sub1));
+    assert_eq!(proof.key_rotations.len(), 2);
+    proof
+        .verify(
+            &fx.group_id,
+            &g2,
+            &host.pk,
+            Some(&commit1),
+            Some(TEST_GRANT_EXPIRY_UNIX - 1),
+        )
+        .expect("full Genesis-anchored proof bundle verifies after cold-start GC");
+    let KeyRotationProof::Owner { recovery_sig, .. } = &proof.key_rotations[1] else {
+        panic!("expected Owner rotation at index 1");
+    };
     verify_acme_owner_rotate(
         &proof.pk_recovery,
         &fx.group_id,
         proof.owner_epoch,
         &proof.pk_owner,
-        &proof.owner_rotate_sig.expect("rotate sig"),
+        recovery_sig,
     )
     .expect("verify ns1 owner rotate sig");
     verify_acme_subpen_delegation(
@@ -871,6 +911,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
         &g2,
         &host.pk,
         &commit1,
+        proof.expires_at_unix,
         &proof.grant_sig,
     )
     .expect("verify ns1 subpen grant sig");
@@ -1166,6 +1207,14 @@ fn redteam_a_m1_alg_support_checked_on_all_ops_and_cannot_brick_v2_pen() {
         &DirectorySnapshot::default(),
     )
     .unwrap();
+    let (bad_rr_owner_sig, bad_rr_old_sig) = sign_acme_recovery_rotate(
+        &fx.owner_sk,
+        &fx.rec_bundle.sk_recovery,
+        &fx.group_id,
+        1,
+        2,
+        &rec2.pk_recovery,
+    );
     let bad_rot_rec = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1187,6 +1236,8 @@ fn redteam_a_m1_alg_support_checked_on_all_ops_and_cannot_brick_v2_pen() {
             key_commit: kc_rr,
             recovery_wrap: rec_wrap_rr,
             directory: dir_rr,
+            ns1_recovery_rotate_owner_sig: bad_rr_owner_sig,
+            ns1_recovery_rotate_old_sig: bad_rr_old_sig,
         })),
     }
     .co_sign(&fx.owner_sk, &fx.rec_bundle.sk_recovery)
@@ -1419,12 +1470,14 @@ fn redteam_a_m2_canonical_uniqueness_checkpoint_and_directory() {
                 grant_id: gid,
                 host_pubkey: d_a.pk,
                 scope: CertGrantScope::RootPen,
+                expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
                 ns1_grant_sig: sign_acme_root_grant(
                     &fx.owner_sk,
                     &fx.group_id,
                     fx.state.owner_epoch(),
                     &gid,
                     &d_a.pk,
+                    TEST_GRANT_EXPIRY_UNIX,
                 ),
             }),
         );
@@ -1516,14 +1569,22 @@ fn redteam_a_m2_canonical_uniqueness_checkpoint_and_directory() {
         ));
     }
 
-    // Direct CertGrant round-trip includes issuer_pubkey, owner_epoch, and ns1_grant_sig.
+    // Direct CertGrant round-trip includes issuer_pubkey, owner_epoch, ns1_grant_sig, and expires_at_unix.
     let grant = CertGrant {
         grant_id: g_a,
         host_pubkey: d_a.pk,
         scope: CertGrantScope::RootPen,
         issuer_pubkey: fx.owner_sk.public_key(),
         owner_epoch: 1,
-        ns1_grant_sig: sign_acme_root_grant(&fx.owner_sk, &fx.group_id, 1, &g_a, &d_a.pk),
+        ns1_grant_sig: sign_acme_root_grant(
+            &fx.owner_sk,
+            &fx.group_id,
+            1,
+            &g_a,
+            &d_a.pk,
+            TEST_GRANT_EXPIRY_UNIX,
+        ),
+        expires_at_unix: TEST_GRANT_EXPIRY_UNIX,
     };
     let g_bytes = grant.to_canonical_cbor().unwrap();
     assert_eq!(CertGrant::from_canonical_cbor(&g_bytes).unwrap(), grant);

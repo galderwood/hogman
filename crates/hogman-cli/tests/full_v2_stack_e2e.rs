@@ -37,8 +37,8 @@ use hogman_dag::{
     SubPenId, SubPenRemoveMemberOp, UnsignedLogEntry, WrapAlg, WrappedGmk,
     compute_dns_scope_commit, compute_key_commit, compute_submit_token_hash, decrypt_directory,
     derive_bind_key, derive_submit_token, encrypt_directory, recover_gmk_from_entries,
-    sign_acme_owner_rotate, sign_acme_root_grant, sign_acme_subpen_delegation,
-    sign_acme_subpen_grant, sign_device_pop, unwrap_gmk, wrap_gmk,
+    sign_acme_owner_rotate, sign_acme_recovery_rotate, sign_acme_root_grant,
+    sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_device_pop, unwrap_gmk, wrap_gmk,
 };
 use hogman_hostd::HostdServer;
 use hogman_hostd::acl::AclScope;
@@ -915,6 +915,7 @@ async fn e2e_01_full_stack_genesis_relay_invite_blind_proxy_wss_folder_and_revoc
         host_secret_key_file: None,
         pinned_genesis_hash: Some(genesis_hash),
         pinned_pk_owner: Some(owner_pk),
+        min_owner_epoch: 1,
         allowed_relay_urls: vec![relay.relay_url.clone()],
         allow_relay_disabled: false,
         allow_insecure_http: true,
@@ -1466,6 +1467,7 @@ async fn e2e_02_direct_only_alpn_game_tcp_and_1300b_4000b_udp_echo() {
         host_secret_key_file: None,
         pinned_genesis_hash: Some(state.genesis_hash()),
         pinned_pk_owner: Some(owner_sk.public_key()),
+        min_owner_epoch: 1,
         allowed_relay_urls: Vec::new(),
         allow_relay_disabled: true,
         allow_insecure_http: false,
@@ -1692,6 +1694,7 @@ async fn e2e_03_stolen_laptop_rotate_owner_rollback_rotate_recovery_and_quaranti
         host_secret_key_file: None,
         pinned_genesis_hash: Some(genesis_hash),
         pinned_pk_owner: Some(stolen_owner_pk),
+        min_owner_epoch: 1,
         allowed_relay_urls: Vec::new(),
         allow_relay_disabled: true,
         allow_insecure_http: true,
@@ -2142,6 +2145,14 @@ async fn e2e_03_stolen_laptop_rotate_owner_rollback_rotate_recovery_and_quaranti
         &dir3,
     )
     .unwrap();
+    let (ns1_recovery_rotate_owner_sig, ns1_recovery_rotate_old_sig) = sign_acme_recovery_rotate(
+        &new_owner_sk,
+        &recovered1.sk_recovery,
+        &group_id,
+        new_owner_epoch,
+        2,
+        &rec2.pk_recovery,
+    );
     let rotate_rec = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -2171,6 +2182,8 @@ async fn e2e_03_stolen_laptop_rotate_owner_rollback_rotate_recovery_and_quaranti
             )
             .unwrap(),
             directory: enc_dir4,
+            ns1_recovery_rotate_owner_sig,
+            ns1_recovery_rotate_old_sig,
         })),
     }
     .co_sign(&new_owner_sk, &recovered1.sk_recovery)
@@ -2562,9 +2575,16 @@ async fn e2e_04_live_go_challenge_dns_rust_registry_rust_acme_interop() {
     let entries_path = format!("/v2/pens/{}/entries", group_id.to_hex());
 
     // Seq 2: IssueCertGrant(RootPen)
+    let grant_expires = unix_now() + 30 * 86_400;
     let root_grant_id = GrantId::generate().unwrap();
-    let root_grant_sig =
-        sign_acme_root_grant(&owner_sk, &group_id, 1, &root_grant_id, &hostd_dev.pk);
+    let root_grant_sig = sign_acme_root_grant(
+        &owner_sk,
+        &group_id,
+        1,
+        &root_grant_id,
+        &hostd_dev.pk,
+        grant_expires,
+    );
     let issue_root = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -2580,6 +2600,7 @@ async fn e2e_04_live_go_challenge_dns_rust_registry_rust_acme_interop() {
             grant_id: root_grant_id,
             host_pubkey: hostd_dev.pk,
             scope: CertGrantScope::RootPen,
+            expires_at_unix: grant_expires,
             ns1_grant_sig: root_grant_sig,
         }),
     }
@@ -2662,6 +2683,7 @@ async fn e2e_04_live_go_challenge_dns_rust_registry_rust_acme_interop() {
         &eng_grant_id,
         &hostd_dev.pk,
         &eng_commit,
+        grant_expires,
     );
     let issue_eng = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
@@ -2681,6 +2703,7 @@ async fn e2e_04_live_go_challenge_dns_rust_registry_rust_acme_interop() {
                 subpen_id: eng_subpen_id,
                 dns_scope_commit: eng_commit,
             },
+            expires_at_unix: grant_expires,
             ns1_grant_sig: eng_grant_sig,
         }),
     }

@@ -10,9 +10,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -35,15 +37,25 @@ use hogman_dag::{
     EquivocationOutcome, GroupId, InviteId, InviteSubmission, LogOp, RevocationAck, SignedLogEntry,
     SubmitToken, SubmitTokenHash, WrapBlobKey,
 };
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::{Service as HyperService, service_fn};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::error;
 
 use crate::relay_sync::RelaySyncService;
+pub use crate::store::{
+    DEFAULT_ENTRIES_PAGE_LIMIT, EntriesResponse, MAX_ENTRIES_PAGE_BYTES, MAX_ENTRIES_PAGE_LIMIT,
+};
 use crate::store::{RegistryStore, WrapUpload, WritePriority};
 use crate::{
     CRATE_VERSION, PlanTier, RegistryError, Result, decode_lower_hex_fixed, sha256_bytes,
@@ -80,14 +92,28 @@ pub const MAX_LARGE_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Default maximum concurrent public TCP connections accepted by the HTTP listener.
 pub const DEFAULT_MAX_PUBLIC_CONNECTIONS: usize = 2_048;
 
+/// Default HTTP/1.1 header-read timeout on the public listener (`10 s`, `#4324`).
+/// Bounds both initial slowloris header reads and idle HTTP/1.1 keep-alive sockets.
+pub const DEFAULT_PUBLIC_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default socket I/O idle timeout on the public listener (`60 s`, `#4324`).
+/// Strictly exceeds the `15 s` SSE keep-alive interval so healthy `/watch` streams stay open
+/// indefinitely while stalled or half-open sockets are reclaimed cleanly.
+pub const DEFAULT_PUBLIC_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Default per-request handler timeout on non-SSE public HTTP routes (30 s).
 pub const DEFAULT_PUBLIC_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default maximum concurrent SSE watch streams per pen (`503` when exceeded).
 pub const DEFAULT_MAX_SSE_PER_PEN: usize = 64;
 
-/// Default maximum concurrent SSE watch streams globally (`503` when exceeded).
-pub const DEFAULT_MAX_SSE_GLOBAL: usize = 2_048;
+/// Default maximum concurrent SSE watch streams per verified caller public key (`503` when exceeded; `#4324`).
+pub const DEFAULT_MAX_SSE_PER_CALLER: usize = 8;
+
+/// Default maximum concurrent SSE watch streams globally (`503` when exceeded; `#4324`).
+/// Strictly less than [`DEFAULT_MAX_PUBLIC_CONNECTIONS`] (`2048`), reserving 1,536 TCP slots
+/// for normal API traffic even under peak SSE load.
+pub const DEFAULT_MAX_SSE_GLOBAL: usize = 512;
 
 /// Default maximum tracked unexpired auth nonces globally (fail-closed 503 when full).
 pub const DEFAULT_MAX_NONCE_CACHE_ENTRIES: usize = 65_536;
@@ -126,6 +152,8 @@ pub struct PublicApiConfig {
     pub genesis_admission_token: Option<String>,
     /// Maximum concurrent SSE watch streams per pen (`503` when exceeded).
     pub max_sse_per_pen: usize,
+    /// Maximum concurrent SSE watch streams per verified caller `Ed25519PublicKey` (`503` when exceeded; `#4324`).
+    pub max_sse_per_caller: usize,
     /// Maximum concurrent SSE watch streams globally (`503` when exceeded).
     pub max_sse_global: usize,
     /// Per-request handler timeout for non-SSE public routes (never applied to SSE `/watch`).
@@ -146,6 +174,7 @@ impl Default for PublicApiConfig {
             genesis_max_global_per_window: DEFAULT_GENESIS_MAX_GLOBAL_PER_WINDOW,
             genesis_admission_token: None,
             max_sse_per_pen: DEFAULT_MAX_SSE_PER_PEN,
+            max_sse_per_caller: DEFAULT_MAX_SSE_PER_CALLER,
             max_sse_global: DEFAULT_MAX_SSE_GLOBAL,
             request_timeout: DEFAULT_PUBLIC_REQUEST_TIMEOUT,
             public_authority: None,
@@ -172,6 +201,7 @@ impl fmt::Debug for PublicApiConfig {
                 &self.genesis_admission_token.is_some(),
             )
             .field("max_sse_per_pen", &self.max_sse_per_pen)
+            .field("max_sse_per_caller", &self.max_sse_per_caller)
             .field("max_sse_global", &self.max_sse_global)
             .field("request_timeout", &self.request_timeout)
             .field("public_authority", &self.public_authority)
@@ -263,6 +293,7 @@ impl PublicApiState {
             genesis_admission_token_sha256,
             sse_tracker: Arc::new(SseConnectionTracker::new(
                 config.max_sse_per_pen,
+                config.max_sse_per_caller,
                 config.max_sse_global,
             )),
             request_timeout: if config.request_timeout.is_zero() {
@@ -397,6 +428,288 @@ impl axum::serve::Listener for BoundedTcpListener {
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
         self.listener.local_addr()
+    }
+}
+
+/// Transport-level hardening configuration for [`PublicHttpServer`] (`#4324`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicServerConfig {
+    /// Maximum concurrent public TCP connections accepted (semaphore-bounded).
+    pub max_connections: usize,
+    /// HTTP/1.1 header-read timeout (bounds slowloris initial headers AND idle keep-alive sockets).
+    pub header_read_timeout: Duration,
+    /// Socket I/O idle timeout (reset on every non-empty read or write; must exceed SSE keep-alive).
+    pub idle_timeout: Duration,
+}
+
+impl Default for PublicServerConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: DEFAULT_MAX_PUBLIC_CONNECTIONS,
+            header_read_timeout: DEFAULT_PUBLIC_HEADER_READ_TIMEOUT,
+            idle_timeout: DEFAULT_PUBLIC_IDLE_TIMEOUT,
+        }
+    }
+}
+
+/// `AsyncRead` / `AsyncWrite` wrapper enforcing a shared per-connection I/O idle timeout.
+///
+/// Every non-empty read OR write resets the shared deadline and immediately re-arms the
+/// timer with the active task waker, so healthy SSE streams emitting keep-alive comments
+/// every `15 s` remain open indefinitely while completely stalled/half-open sockets fail
+/// with `io::ErrorKind::TimedOut` and release their permits.
+struct IdleTimeoutStream<T> {
+    inner: T,
+    idle_timeout: Duration,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<T> IdleTimeoutStream<T> {
+    fn new(inner: T, idle_timeout: Duration) -> Self {
+        let dur = if idle_timeout.is_zero() {
+            DEFAULT_PUBLIC_IDLE_TIMEOUT
+        } else {
+            idle_timeout
+        };
+        Self {
+            inner,
+            idle_timeout: dur,
+            sleep: Box::pin(tokio::time::sleep(dur)),
+        }
+    }
+
+    fn reset_and_arm(&mut self, cx: &mut Context<'_>) {
+        self.sleep
+            .as_mut()
+            .reset(tokio::time::Instant::now() + self.idle_timeout);
+        let _ = self.sleep.as_mut().poll(cx);
+    }
+
+    fn poll_idle_expired(&mut self, cx: &mut Context<'_>) -> bool {
+        self.sleep.as_mut().poll(cx).is_ready()
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for IdleTimeoutStream<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    self.reset_and_arm(cx);
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => {
+                if self.poll_idle_expired(cx) {
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "public HTTP connection idle timeout exceeded",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutStream<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    self.reset_and_arm(cx);
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => {
+                if self.poll_idle_expired(cx) {
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "public HTTP connection write idle timeout exceeded",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(res) => Poll::Ready(res),
+            Poll::Pending => {
+                if self.poll_idle_expired(cx) {
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "public HTTP connection flush idle timeout exceeded",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Hardened public HTTP/1.1 server with bounded concurrency semaphore, `TokioTimer`-backed
+/// `header_read_timeout`, and per-socket idle timeout (`#4324`).
+pub struct PublicHttpServer {
+    local_addr: SocketAddr,
+    conn_sem: Arc<Semaphore>,
+    active_conns: Arc<AtomicUsize>,
+    cancel: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for PublicHttpServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublicHttpServer")
+            .field("local_addr", &self.local_addr)
+            .field("active_connections", &self.active_connections())
+            .field("available_permits", &self.conn_sem.available_permits())
+            .finish()
+    }
+}
+
+impl Drop for PublicHttpServer {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl PublicHttpServer {
+    /// Spawns the hardened public HTTP/1.1 server on an already-bound [`TcpListener`].
+    pub fn spawn_with_listener(
+        listener: TcpListener,
+        router: Router,
+        config: PublicServerConfig,
+    ) -> io::Result<Self> {
+        let local_addr = listener.local_addr()?;
+        let cancel = CancellationToken::new();
+        let loop_cancel = cancel.clone();
+        let conn_sem = Arc::new(Semaphore::new(config.max_connections.max(1)));
+        let loop_sem = Arc::clone(&conn_sem);
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let loop_active = Arc::clone(&active_conns);
+        let header_read_timeout = if config.header_read_timeout.is_zero() {
+            DEFAULT_PUBLIC_HEADER_READ_TIMEOUT
+        } else {
+            config.header_read_timeout
+        };
+        let idle_timeout = if config.idle_timeout.is_zero() {
+            DEFAULT_PUBLIC_IDLE_TIMEOUT
+        } else {
+            config.idle_timeout
+        };
+
+        let task = tokio::spawn(async move {
+            loop {
+                let permit = tokio::select! {
+                    biased;
+                    _ = loop_cancel.cancelled() => break,
+                    p = loop_sem.clone().acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
+
+                let accepted = tokio::select! {
+                    biased;
+                    _ = loop_cancel.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((tcp, peer_addr)) = accepted else {
+                    drop(permit);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                };
+                let _ = tcp.set_nodelay(true);
+
+                loop_active.fetch_add(1, Ordering::AcqRel);
+                let active_guard = ActiveConnGuard(Arc::clone(&loop_active));
+                let router_clone = router.clone();
+                let conn_cancel = loop_cancel.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _active_guard = active_guard;
+                    let io = TokioIo::new(IdleTimeoutStream::new(tcp, idle_timeout));
+                    let router_svc = TowerToHyperService::new(router_clone);
+                    let svc = service_fn(move |mut req: http::Request<Incoming>| {
+                        req.extensions_mut()
+                            .insert(ConnectInfo(PublicConnectInfo(peer_addr)));
+                        HyperService::call(&router_svc, req)
+                    });
+
+                    let mut builder = http1::Builder::new();
+                    builder
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(header_read_timeout);
+
+                    let conn = builder.serve_connection(io, svc);
+                    tokio::select! {
+                        biased;
+                        _ = conn_cancel.cancelled() => {}
+                        _ = conn => {}
+                    }
+                });
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            conn_sem,
+            active_conns,
+            cancel,
+            task: Some(task),
+        })
+    }
+
+    /// Returns the bound local socket address.
+    #[inline]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Returns the exact count of currently active public TCP connections.
+    pub fn active_connections(&self) -> usize {
+        self.active_conns.load(Ordering::Acquire)
+    }
+
+    /// Returns the currently available connection semaphore permits.
+    pub fn available_permits(&self) -> usize {
+        self.conn_sem.available_permits()
+    }
+
+    /// Stops accepting new connections, cancels active connection tasks, and awaits loop exit.
+    pub async fn shutdown(mut self) {
+        self.cancel.cancel();
+        if let Some(t) = self.task.take() {
+            let _ = t.await;
+        }
     }
 }
 
@@ -655,9 +968,11 @@ pub fn normalize_rate_limit_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Concurrent SSE `/watch` stream cap tracker (per-pen and global) with RAII slot release (`#4322 #10`).
+/// Concurrent SSE `/watch` stream cap tracker (per-pen, per-caller, and global) with RAII slot
+/// release (`#4322 #10`, `#4324`).
 struct SseConnectionTracker {
     max_per_pen: usize,
+    max_per_caller: usize,
     max_global: usize,
     inner: Mutex<SseTrackerState>,
 }
@@ -665,11 +980,13 @@ struct SseConnectionTracker {
 struct SseTrackerState {
     global: usize,
     per_pen: HashMap<GroupId, usize>,
+    per_caller: HashMap<Ed25519PublicKey, usize>,
 }
 
 struct SseConnectionGuard {
     tracker: Arc<SseConnectionTracker>,
     group_id: GroupId,
+    caller: Ed25519PublicKey,
 }
 
 impl Drop for SseConnectionGuard {
@@ -683,22 +1000,35 @@ impl Drop for SseConnectionGuard {
                 *cnt -= 1;
             }
         }
+        if let Some(cnt) = guard.per_caller.get_mut(&self.caller) {
+            if *cnt <= 1 {
+                guard.per_caller.remove(&self.caller);
+            } else {
+                *cnt -= 1;
+            }
+        }
     }
 }
 
 impl SseConnectionTracker {
-    fn new(max_per_pen: usize, max_global: usize) -> Self {
+    fn new(max_per_pen: usize, max_per_caller: usize, max_global: usize) -> Self {
         Self {
             max_per_pen: max_per_pen.max(1),
+            max_per_caller: max_per_caller.max(1),
             max_global: max_global.max(1),
             inner: Mutex::new(SseTrackerState {
                 global: 0,
                 per_pen: HashMap::new(),
+                per_caller: HashMap::new(),
             }),
         }
     }
 
-    fn try_acquire(self: &Arc<Self>, group_id: GroupId) -> Result<SseConnectionGuard> {
+    fn try_acquire(
+        self: &Arc<Self>,
+        group_id: GroupId,
+        caller: Ed25519PublicKey,
+    ) -> Result<SseConnectionGuard> {
         let mut guard = self.inner.lock().expect("sse tracker lock poisoned");
         if guard.global >= self.max_global {
             return Err(RegistryError::ServiceUnavailable(
@@ -711,11 +1041,19 @@ impl SseConnectionTracker {
                 "per-pen SSE watch stream limit reached; retry shortly".to_owned(),
             ));
         }
+        let caller_cnt = guard.per_caller.get(&caller).copied().unwrap_or(0);
+        if caller_cnt >= self.max_per_caller {
+            return Err(RegistryError::ServiceUnavailable(
+                "per-caller SSE watch stream limit reached; retry shortly".to_owned(),
+            ));
+        }
         guard.global += 1;
         *guard.per_pen.entry(group_id).or_insert(0) += 1;
+        *guard.per_caller.entry(caller).or_insert(0) += 1;
         Ok(SseConnectionGuard {
             tracker: Arc::clone(self),
             group_id,
+            caller,
         })
     }
 }
@@ -1164,11 +1502,20 @@ pub struct CommitResponse {
     pub allowed_relay_urls: Vec<String>,
 }
 
-/// Query string parameters for `GET /v2/pens/{group_id}/entries` and `/watch`.
+/// Query string parameters for `GET /v2/pens/{group_id}/watch`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SinceSeqQuery {
     #[serde(default)]
     pub since_seq: Option<u64>,
+}
+
+/// Query string parameters for paginated `GET /v2/pens/{group_id}/entries`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct EntriesQuery {
+    #[serde(default)]
+    pub since_seq: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 /// Request body for `POST /v2/pens/{group_id}/invites`.
@@ -1546,7 +1893,7 @@ async fn handle_submit_equivocation(
 async fn handle_get_entries(
     State(state): State<PublicApiState>,
     Path(group_id_hex): Path<String>,
-    Query(query): Query<SinceSeqQuery>,
+    Query(query): Query<EntriesQuery>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
@@ -1558,6 +1905,11 @@ async fn handle_get_entries(
         Ok(s) => s.unwrap_or(0),
         Err(err) => return error_response(err),
     };
+    if let Some(0) = query.limit {
+        return error_response(RegistryError::BadRequest(
+            "limit must be at least 1".to_owned(),
+        ));
+    }
     let auth = match verify_request_signature(&state, &headers, &Method::GET, &uri, &[]) {
         Ok(a) => a,
         Err(err) => return error_response(err),
@@ -1575,7 +1927,10 @@ async fn handle_get_entries(
         return error_response(err);
     }
 
-    match state.store.get_active_entries(group_id, since_seq) {
+    match state
+        .store
+        .get_active_entries_paginated(group_id, since_seq, query.limit)
+    {
         Ok(snap) => json_no_store(StatusCode::OK, snap),
         Err(err) => error_response(err),
     }
@@ -1942,7 +2297,7 @@ async fn handle_watch_sse(
         return error_response(err);
     }
 
-    let sse_guard = match state.sse_tracker.try_acquire(group_id) {
+    let sse_guard = match state.sse_tracker.try_acquire(group_id, auth.caller) {
         Ok(g) => g,
         Err(err) => return error_response(err),
     };
@@ -2336,5 +2691,31 @@ mod tests {
             String::from_utf8(body2.to_vec()).unwrap(),
             r#"{"error":"internal server error"}"#
         );
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_stream_resets_on_writes_and_times_out_when_stalled() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, server) = tokio::io::duplex(256);
+        let mut wrapped = IdleTimeoutStream::new(server, Duration::from_millis(90));
+        let mut peer = client;
+
+        // Periodic keep-alive writes every 35ms MUST keep a 90ms idle-timeout stream alive for 210ms!
+        for i in 0u8..6 {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            wrapped.write_all(&[b'k', i]).await.unwrap();
+            let mut got = [0u8; 2];
+            peer.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, [b'k', i]);
+        }
+
+        // Once both sides go completely silent, reading MUST fail with TimedOut after ~90ms!
+        let mut buf = [0u8; 16];
+        let err = wrapped
+            .read(&mut buf)
+            .await
+            .expect_err("stalled IdleTimeoutStream must fail with TimedOut");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }

@@ -504,7 +504,10 @@ pub async fn handle_internal_request(
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            match state.store.verify_acme_grant_live(&parsed) {
+            match state
+                .store
+                .verify_acme_grant_live_at(&parsed, state.now_unix())
+            {
                 Ok(out) => json_no_store(StatusCode::OK, out),
                 Err(RegistryError::BadRequest(msg)) => json_no_store(
                     StatusCode::BAD_REQUEST,

@@ -850,6 +850,7 @@ async fn gate3_pre_acl_live_wss_teardown_subpen_vs_rootpen_and_direct_push_and_g
         host_secret_key_file: None,
         pinned_genesis_hash: Some(pen.state.genesis_hash()),
         pinned_pk_owner: Some(pen.owner_sk.public_key()),
+        min_owner_epoch: 1,
         allowed_relay_urls: Vec::new(),
         allow_relay_disabled: true,
         allow_insecure_http: false,
@@ -1329,6 +1330,7 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         host_secret_key_file: None,
         pinned_genesis_hash: Some(pen.state.genesis_hash()),
         pinned_pk_owner: Some(pen.owner_sk.public_key()),
+        min_owner_epoch: 1,
         allowed_relay_urls: Vec::new(),
         allow_relay_disabled: true,
         allow_insecure_http: false,
@@ -2471,6 +2473,7 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
         host_secret_key_file: None,
         pinned_genesis_hash: Some(pen.state.genesis_hash()),
         pinned_pk_owner: Some(pen.owner_sk.public_key()),
+        min_owner_epoch: 1,
         allowed_relay_urls: Vec::new(),
         allow_relay_disabled: true,
         allow_insecure_http: false,
@@ -2551,10 +2554,12 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
 #[tokio::test]
 async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_offline() {
     use hogman_hostd::acl::{
-        AclScope, load_authority_state_from_file, save_authority_state_to_file,
+        AclScope, load_authority_state_from_file_with_pin, save_authority_state_to_file,
     };
 
     let mut pen = TestPen::new();
+    let genesis_hash = pen.state.genesis_hash();
+    let genesis_pk_owner = pen.owner_sk.public_key();
     let base = std::env::temp_dir().join(format!(
         "hogman-bh5-persist-{}",
         SystemTime::now()
@@ -2569,7 +2574,10 @@ async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_off
     save_authority_state_to_file(&log_path, &pen.state).unwrap();
 
     // Load into AclController wired with durable persistence path.
-    let initial_state = load_authority_state_from_file(&log_path).unwrap();
+    let (initial_state, min_epoch) =
+        load_authority_state_from_file_with_pin(&log_path, &genesis_hash, &genesis_pk_owner, 1)
+            .unwrap();
+    assert_eq!(min_epoch, 1);
     let acl = AclController::with_persistence_path(
         initial_state,
         pen.host_pk,
@@ -2605,7 +2613,9 @@ async fn regression_bh5_runtime_revocation_persisted_atomically_and_enforced_off
     );
 
     // Simulate an OFFLINE restart: reload fresh AuthorityState + fresh AclController from disk!
-    let reloaded_state = load_authority_state_from_file(&log_path).unwrap();
+    let (reloaded_state, _) =
+        load_authority_state_from_file_with_pin(&log_path, &genesis_hash, &genesis_pk_owner, 1)
+            .unwrap();
     assert_eq!(reloaded_state.head_seq(), 6);
     let reloaded_acl = AclController::with_persistence_path(
         reloaded_state,
@@ -2946,7 +2956,7 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
     let real_genesis_hash = pen.state.genesis_hash();
     let real_pk_owner = pen.owner_sk.public_key();
 
-    // Attacker forges an alternate Genesis under the EXACT SAME group_id.
+    // 1. Wave-1 deterministic group_id check rejects forging a Genesis with different root keys under pen.group_id!
     let fake_owner = Ed25519SecretKey::generate().unwrap();
     let fake_rec =
         GeneratedRecoveryBundle::generate(&pen.group_id, 1, WrapAlg::X25519MlKem768).unwrap();
@@ -3013,9 +3023,75 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
     }
     .sign(&fake_owner)
     .unwrap();
-    let mut fake_state = AuthorityState::from_genesis(fake_genesis.clone()).unwrap();
+    assert!(
+        AuthorityState::from_genesis(fake_genesis).is_err(),
+        "forged Genesis with mismatched root keys under pen.group_id MUST be rejected by deterministic group_id check"
+    );
 
-    // 1. HostdServer::start rejects swapped Genesis when configured with real pin!
+    // 2. Construct an alternate valid Genesis with the SAME (pk_owner, pk_recovery) -> same group_id
+    //    but different GMK/host EK -> DIFFERENT genesis_hash!
+    let alt_genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen.group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: real_pk_owner,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: real_pk_owner,
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: pen.rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: pen.rec_bundle.ek_recovery.clone(),
+            enc_dk_recovery: pen.rec_bundle.enc_dk_recovery.clone(),
+            initial_device_pubkey: pen.host_pk,
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: fake_host_ek.clone(),
+            initial_device_pop: fake_host_pop,
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(
+                &fake_gmk,
+                &fake_host_ek,
+                &pen.group_id,
+                1,
+                1,
+                &pen.host_pk,
+            )
+            .unwrap(),
+            recovery_wrap: wrap_gmk(
+                &fake_gmk,
+                &pen.rec_bundle.ek_recovery,
+                &pen.group_id,
+                1,
+                1,
+                &pen.rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            key_commit: fake_kc,
+            directory: encrypt_directory(
+                &fake_gmk,
+                &pen.group_id,
+                1,
+                1,
+                1,
+                &real_pk_owner,
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+        })),
+    }
+    .sign(&pen.owner_sk)
+    .unwrap();
+    let mut fake_state = AuthorityState::from_genesis(alt_genesis).unwrap();
+    assert_ne!(fake_state.genesis_hash(), real_genesis_hash);
+
+    // 3. HostdServer::start rejects swapped Genesis when configured with real pin!
     let host_cfg = HostdConfig {
         group_id: pen.group_id,
         pen_apex: PEN_APEX.to_owned(),
@@ -3023,6 +3099,7 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
         host_secret_key_file: None,
         pinned_genesis_hash: Some(real_genesis_hash),
         pinned_pk_owner: Some(real_pk_owner),
+        min_owner_epoch: 1,
         allowed_relay_urls: Vec::new(),
         allow_relay_disabled: true,
         allow_insecure_http: false,
@@ -3040,13 +3117,23 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
         http_header_timeout_ms: 10_000,
     };
     assert!(
-        HostdServer::start(host_cfg, fake_state.clone(), ShareCertResolver::new())
+        HostdServer::start(host_cfg.clone(), fake_state.clone(), ShareCertResolver::new())
             .await
             .is_err(),
         "HostdServer::start MUST fail closed when AuthorityState violates pinned (genesis_hash, pk_owner)"
     );
 
-    // 2. Persisted cold-start compacted spine with swapped Genesis fails pin check!
+    // 3b. HostdServer::start also rejects serving an older owner_epoch < min_owner_epoch (#4324 #3)!
+    let mut higher_epoch_cfg = host_cfg;
+    higher_epoch_cfg.min_owner_epoch = 2;
+    assert!(
+        HostdServer::start(higher_epoch_cfg, pen.state.clone(), ShareCertResolver::new())
+            .await
+            .is_err(),
+        "HostdServer::start MUST fail closed when AuthorityState owner_epoch (1) < min_owner_epoch (2)"
+    );
+
+    // 4. Persisted cold-start compacted spine with swapped Genesis fails pin check!
     let fake_cp_blob = fake_state.build_checkpoint_blob().unwrap();
     let fake_cp = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
@@ -3055,7 +3142,7 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
         prev_hash: fake_state.head_hash(),
         owner_epoch: 1,
         recovery_epoch: 1,
-        author: fake_owner.public_key(),
+        author: real_pk_owner,
         co_signer: None,
         sig_alg: SigAlg::Ed25519,
         wrap_alg: None,
@@ -3063,7 +3150,7 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
             checkpoint_blob_hash: fake_cp_blob.blob_hash().unwrap(),
         }),
     }
-    .sign(&fake_owner)
+    .sign(&pen.owner_sk)
     .unwrap();
     fake_state
         .apply_entry(fake_cp, Some(fake_cp_blob))
@@ -3075,7 +3162,7 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
     ));
     save_authority_state_to_file(&log_path, &fake_state).unwrap();
     assert!(
-        load_authority_log_from_file_with_pin(&log_path, Some((real_genesis_hash, real_pk_owner)))
+        load_authority_log_from_file_with_pin(&log_path, &real_genesis_hash, &real_pk_owner, 1)
             .is_err(),
         "swapped persisted spine MUST fail closed against expected Genesis pin"
     );
@@ -3441,6 +3528,7 @@ async fn swinherd_4322_unknown_peers_rejected_before_revocation_push_semaphore()
         host_secret_key_file: None,
         pinned_genesis_hash: Some(pen.state.genesis_hash()),
         pinned_pk_owner: Some(pen.owner_sk.public_key()),
+        min_owner_epoch: 1,
         allowed_relay_urls: Vec::new(),
         allow_relay_disabled: true,
         allow_insecure_http: false,

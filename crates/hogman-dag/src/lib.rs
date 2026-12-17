@@ -173,10 +173,12 @@ pub type Result<T> = std::result::Result<T, DagError>;
 // Ergonomic top-level re-exports for downstream crates (`hogman-registry`, `hogman-hostd`, `hogman-cli`, `hogman-mobile`).
 pub use crate::acme_proof::{
     ACME_GRANT_ATTESTATION_DOMAIN, ACME_OWNER_ROTATE_ATTESTATION_DOMAIN,
-    ACME_SUBPEN_DELEGATE_ATTESTATION_DOMAIN, AcmeGrantProofBundle, acme_owner_rotate_payload,
-    acme_root_grant_payload, acme_subpen_delegation_payload, acme_subpen_grant_payload,
-    sign_acme_owner_rotate, sign_acme_root_grant, sign_acme_subpen_delegation,
-    sign_acme_subpen_grant, verify_acme_owner_rotate, verify_acme_root_grant,
+    ACME_RECOVERY_ROTATE_ATTESTATION_DOMAIN, ACME_SUBPEN_DELEGATE_ATTESTATION_DOMAIN,
+    AcmeGrantProofBundle, KeyRotationProof, acme_owner_rotate_payload,
+    acme_recovery_rotate_payload, acme_root_grant_payload, acme_subpen_delegation_payload,
+    acme_subpen_grant_payload, sign_acme_owner_rotate, sign_acme_recovery_rotate,
+    sign_acme_root_grant, sign_acme_subpen_delegation, sign_acme_subpen_grant,
+    verify_acme_owner_rotate, verify_acme_recovery_rotate, verify_acme_root_grant,
     verify_acme_subpen_delegation, verify_acme_subpen_grant,
 };
 pub use crate::cbor::CanonicalCbor;

@@ -914,6 +914,20 @@ pub fn load_ca_bundle(
     ssl_cert_file_override: Option<&Path>,
     now_unix: u64,
 ) -> Result<CaBundleReport> {
+    let env_path = std::env::var_os("SSL_CERT_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    load_ca_bundle_with_env(config, ssl_cert_file_override, env_path.as_deref(), now_unix)
+}
+
+/// Internal deterministic implementation of [`load_ca_bundle`] accepting an explicit
+/// `env_ssl_cert_file` value instead of reading the host process's `SSL_CERT_FILE` env var.
+pub(crate) fn load_ca_bundle_with_env(
+    config: &CaBundleConfig,
+    ssl_cert_file_override: Option<&Path>,
+    env_ssl_cert_file: Option<&Path>,
+    now_unix: u64,
+) -> Result<CaBundleReport> {
     let (baked_bundle_stale, baked_bundle_age_days) =
         check_baked_ca_staleness(&config.baked_ca_path, &config.baked_ca_timestamp_path, now_unix);
 
@@ -926,12 +940,10 @@ pub fn load_ca_bundle(
     }
 
     // 1. Runtime SSL_CERT_FILE takes highest precedence.
-    let env_path = match ssl_cert_file_override {
-        Some(p) => Some(p.to_path_buf()),
-        None => std::env::var_os("SSL_CERT_FILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from),
-    };
+    let env_path = ssl_cert_file_override
+        .or(env_ssl_cert_file)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
     if let Some(path) = env_path {
         let certs = read_pem_certs(&path)?;
         return Ok(CaBundleReport {
@@ -1203,14 +1215,18 @@ mod tests {
             baked_ca_timestamp_path: ts_path.clone(),
         };
 
-        // 1. SSL_CERT_FILE wins over mount and baked.
-        let r1 = load_ca_bundle(&cfg, Some(&env_path), now_unix).unwrap();
-        assert_eq!(r1.source, CaBundleSource::SslCertFileEnv(env_path));
+        // 1. SSL_CERT_FILE (explicit override or env) wins over mount and baked.
+        let r1 = load_ca_bundle_with_env(&cfg, Some(&env_path), None, now_unix).unwrap();
+        assert_eq!(r1.source, CaBundleSource::SslCertFileEnv(env_path.clone()));
         assert!(r1.baked_bundle_stale);
         assert_eq!(r1.baked_bundle_age_days, Some(400));
 
-        // 2. Host CA mount wins over baked when SSL_CERT_FILE unset.
-        let r2 = load_ca_bundle(&cfg, None, now_unix).unwrap();
+        let r1_env = load_ca_bundle_with_env(&cfg, None, Some(&env_path), now_unix).unwrap();
+        assert_eq!(r1_env.source, CaBundleSource::SslCertFileEnv(env_path));
+        assert!(r1_env.baked_bundle_stale);
+
+        // 2. Host CA mount wins over baked when SSL_CERT_FILE unset (deterministic even on Ubuntu GHA).
+        let r2 = load_ca_bundle_with_env(&cfg, None, None, now_unix).unwrap();
         assert_eq!(r2.source, CaBundleSource::HostCaMount(mount_path));
         assert!(r2.baked_bundle_stale);
 
@@ -1221,10 +1237,20 @@ mod tests {
             baked_ca_path: baked_path.clone(),
             baked_ca_timestamp_path: ts_path,
         };
-        let r3 = load_ca_bundle(&cfg_baked_only, None, now_unix).unwrap();
+        let r3 = load_ca_bundle_with_env(&cfg_baked_only, None, None, now_unix).unwrap();
         assert_eq!(r3.source, CaBundleSource::BakedBundle(baked_path));
         assert!(!r3.baked_bundle_stale);
         assert_eq!(r3.baked_bundle_age_days, Some(10));
+
+        // 4. Fallback to webpki-roots when no CA bundle file exists.
+        let cfg_none = CaBundleConfig {
+            host_ca_mount_path: None,
+            baked_ca_path: base.join("missing.crt"),
+            baked_ca_timestamp_path: base.join("missing.ts"),
+        };
+        let r4 = load_ca_bundle_with_env(&cfg_none, None, None, now_unix).unwrap();
+        assert_eq!(r4.source, CaBundleSource::WebpkiRootsOnly);
+        assert!(!r4.baked_bundle_stale);
 
         let _ = fs::remove_dir_all(&base);
     }

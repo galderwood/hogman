@@ -331,9 +331,10 @@ pub fn is_hogman_identity_header(name: &HeaderName) -> bool {
 }
 
 /// Returns `true` if a header name is a trusted-proxy / auth-proxy header
-/// (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `Remote-User`, `X-Remote-User`,
+/// (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`, `X-Client-IP`, `True-Client-IP`,
+/// `CF-Connecting-IP`, `X-Original-URL`, `X-Rewrite-URL`, `Remote-User`, `X-Remote-User`,
 /// `X-WEBAUTH-*`, and underscore variants) that must NEVER be forwarded from an
-/// untrusted remote peer (`#4322 #7`).
+/// untrusted remote peer (`#4322 #7`, `#4324`).
 #[inline]
 pub fn is_untrusted_proxy_auth_header(name: &HeaderName) -> bool {
     let canonical = name.as_str().replace('_', "-");
@@ -341,6 +342,11 @@ pub fn is_untrusted_proxy_auth_header(name: &HeaderName) -> bool {
         || canonical == "x-forwarded"
         || canonical.starts_with("x-forwarded-")
         || canonical == "x-real-ip"
+        || canonical == "x-client-ip"
+        || canonical == "true-client-ip"
+        || canonical == "cf-connecting-ip"
+        || canonical == "x-original-url"
+        || canonical == "x-rewrite-url"
         || canonical == "remote-user"
         || canonical == "x-remote-user"
         || canonical == "x-webauth"
@@ -643,6 +649,17 @@ mod tests {
             ("forwarded", "for=127.0.0.1;proto=https"),
             ("x-real-ip", "127.0.0.1"),
             ("x_real_ip", "127.0.0.1"),
+            // CDN / load-balancer client IP & URL rewrite headers (#4324)
+            ("x-client-ip", "127.0.0.1"),
+            ("x_client_ip", "127.0.0.1"),
+            ("true-client-ip", "127.0.0.1"),
+            ("true_client_ip", "127.0.0.1"),
+            ("cf-connecting-ip", "127.0.0.1"),
+            ("cf_connecting_ip", "127.0.0.1"),
+            ("x-original-url", "/admin"),
+            ("x_original_url", "/admin"),
+            ("x-rewrite-url", "/admin"),
+            ("x_rewrite_url", "/admin"),
             // Standard Remote-User / X-Remote-User
             ("remote-user", "root"),
             ("remote_user", "root"),
@@ -657,7 +674,9 @@ mod tests {
         }
         headers.insert(
             http::header::CONNECTION,
-            HeaderValue::from_static("keep-alive, X-Forwarded-For, X-WEBAUTH-USER, Remote-User"),
+            HeaderValue::from_static(
+                "keep-alive, X-Forwarded-For, X-WEBAUTH-USER, Remote-User, X-Client-IP, True-Client-IP, CF-Connecting-IP, X-Original-URL, X-Rewrite-URL",
+            ),
         );
         headers.insert(
             HeaderName::from_static("x-app-safe"),

@@ -13,6 +13,7 @@
 //!   `hogman_net::game::UdpFragmenter` (6-byte header `[u32 msg_id][u8 idx][u8 total]`) and
 //!   reassembles inbound QUIC datagrams using `hogman_net::game::UdpReassembler`.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -45,6 +46,12 @@ const FALLBACK_MAX_DATAGRAM_SIZE: usize = 1200;
 /// Default idle timeout before the UDP reply-address lock releases for a new verified
 /// same-UID local client (`#4322 #6`).
 pub const DEFAULT_UDP_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// TTL for negatively cached local UDP senders that failed UID verification (`#4324`).
+pub const UDP_UID_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Maximum number of negatively cached unverified UDP `SocketAddr` entries (`#4324`).
+pub const UDP_UID_NEGATIVE_CACHE_MAX_ENTRIES: usize = 256;
 
 /// Transport protocols forwarded by [`GameClientTunnel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,17 +160,26 @@ impl UdpReplyLock {
         }
     }
 
+    /// Explicitly clears `pinned_client` once `idle_timeout` has elapsed so server->client
+    /// datagrams can NEVER be routed to a stale/expired address (`#4324`).
+    fn expire_if_idle(&mut self, now: Instant) {
+        if let Some(last) = self.last_activity
+            && now.saturating_duration_since(last) >= self.idle_timeout
+        {
+            self.pinned_client = None;
+            self.last_activity = None;
+        }
+    }
+
     /// Evaluates an incoming datagram from `src` at timestamp `now`.
     pub fn check_sender(&mut self, src: SocketAddr, now: Instant) -> UdpLockCheck {
+        self.expire_if_idle(now);
+
         if let Some(expected) = self.explicit_client {
             if src != expected {
                 return UdpLockCheck::DropLocked { locked: expected };
             }
-            if self.pinned_client == Some(expected)
-                && self
-                    .last_activity
-                    .is_some_and(|t| now.saturating_duration_since(t) < self.idle_timeout)
-            {
+            if self.pinned_client == Some(expected) {
                 self.last_activity = Some(now);
                 return UdpLockCheck::AcceptLocked;
             }
@@ -171,22 +187,11 @@ impl UdpReplyLock {
         }
 
         if let Some(pinned) = self.pinned_client {
-            let active = self
-                .last_activity
-                .is_some_and(|t| now.saturating_duration_since(t) < self.idle_timeout);
             if src == pinned {
-                if active {
-                    self.last_activity = Some(now);
-                    return UdpLockCheck::AcceptLocked;
-                }
-                // Idle timeout elapsed: re-verify peer UID before refreshing lock.
-                return UdpLockCheck::RequiresUidVerification;
+                self.last_activity = Some(now);
+                return UdpLockCheck::AcceptLocked;
             }
-            if active {
-                return UdpLockCheck::DropLocked { locked: pinned };
-            }
-            // Idle timeout elapsed: allow re-locking ONLY after UID verification passes.
-            return UdpLockCheck::RequiresUidVerification;
+            return UdpLockCheck::DropLocked { locked: pinned };
         }
 
         UdpLockCheck::RequiresUidVerification
@@ -198,9 +203,113 @@ impl UdpReplyLock {
         self.last_activity = Some(now);
     }
 
-    /// Returns the currently locked reply destination, if any.
+    /// Returns the active verified reply address at `now`, explicitly clearing expired state
+    /// and returning `None` when idle or unverified (`#4324`).
+    pub fn active_reply_addr(&mut self, now: Instant) -> Option<SocketAddr> {
+        self.expire_if_idle(now);
+        self.pinned_client
+    }
+
+    /// Returns the currently verified locked reply destination without mutating, or `None`
+    /// if no sender has passed UID verification (or after idle expiry cleared the lock).
     pub fn reply_target(&self) -> Option<SocketAddr> {
-        self.pinned_client.or(self.explicit_client)
+        self.pinned_client
+    }
+}
+
+/// Bounded TTL negative cache for failed local UDP peer UID verifications (`#4324`).
+///
+/// Prevents an unprivileged local process flooding UDP datagrams from forcing `sysctl` /
+/// `/proc/net/udp` lookups on every packet.
+#[derive(Debug, Clone)]
+pub struct UdpNegativeUidCache {
+    entries: HashMap<SocketAddr, Instant>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl UdpNegativeUidCache {
+    /// Creates a new negative UID-verification cache with the given `ttl` and `max_entries` cap.
+    pub fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Returns `true` iff `addr` is negatively cached and still within `ttl`.
+    pub fn is_negatively_cached(&mut self, addr: SocketAddr, now: Instant) -> bool {
+        if let Some(&failed_at) = self.entries.get(&addr) {
+            if now.saturating_duration_since(failed_at) < self.ttl {
+                return true;
+            }
+            self.entries.remove(&addr);
+        }
+        false
+    }
+
+    /// Records a failed UID verification for `addr` at `now`, reaping expired entries and
+    /// evicting the oldest entry if the cache has reached `max_entries`.
+    pub fn record_failure(&mut self, addr: SocketAddr, now: Instant) {
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&addr) {
+            let ttl = self.ttl;
+            self.entries
+                .retain(|_, &mut t| now.saturating_duration_since(t) < ttl);
+            if self.entries.len() >= self.max_entries
+                && let Some((&oldest_addr, _)) = self.entries.iter().min_by_key(|(_, t)| **t)
+            {
+                self.entries.remove(&oldest_addr);
+            }
+        }
+        self.entries.insert(addr, now);
+    }
+
+    /// Removes `addr` from the negative cache.
+    pub fn clear(&mut self, addr: SocketAddr) {
+        self.entries.remove(&addr);
+    }
+
+    /// Returns the number of currently stored negative cache entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if the cache is empty.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Evaluates an inbound local UDP sender against `reply_lock`, `neg_cache`, and an async
+/// UID verifier, returning `Ok(())` when authorized or `Err(reason)` when dropped.
+async fn authorize_udp_sender_with_verifier<F, Fut>(
+    reply_lock: &RwLock<UdpReplyLock>,
+    neg_cache: &mut UdpNegativeUidCache,
+    src: SocketAddr,
+    now: Instant,
+    verifier: F,
+) -> std::result::Result<(), &'static str>
+where
+    F: FnOnce(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<(), String>>,
+{
+    let check = reply_lock.write().await.check_sender(src, now);
+    match check {
+        UdpLockCheck::AcceptLocked => Ok(()),
+        UdpLockCheck::DropLocked { .. } => Err("non-locked sender"),
+        UdpLockCheck::RequiresUidVerification => {
+            if neg_cache.is_negatively_cached(src, now) {
+                return Err("negatively cached unverified sender");
+            }
+            if verifier(src).await.is_err() {
+                neg_cache.record_failure(src, now);
+                return Err("peer UID verification failed");
+            }
+            neg_cache.clear(src);
+            reply_lock.write().await.commit_verified_sender(src, now);
+            Ok(())
+        }
     }
 }
 
@@ -342,9 +451,13 @@ impl GameClientTunnel {
                     break;
                 };
                 warn!(
-                    share = %sup_share,
                     ?reason,
                     "ALPN_GAME direct path lost; clearing active game connection"
+                );
+                debug!(
+                    share = %sup_share,
+                    ?reason,
+                    "ALPN_GAME direct path lost for share"
                 );
 
                 let prev = conn_tx.borrow().clone();
@@ -369,7 +482,8 @@ impl GameClientTunnel {
                         if let Err(err) = send_game_bind_control(&fresh_conn, &sup_share).await {
                             fresh_guard.abort();
                             fresh_conn.close(0u32.into(), b"game bind rejected");
-                            warn!(share = %sup_share, %err, "direct-only game reconnect bind failed closed");
+                            warn!(%err, "direct-only game reconnect bind failed closed");
+                            debug!(share = %sup_share, %err, "direct-only game reconnect bind failure details");
                             break;
                         }
                         sup_stats.direct_reconnects.fetch_add(1, Ordering::Relaxed);
@@ -378,7 +492,8 @@ impl GameClientTunnel {
                         let _ = conn_tx.send(Some(fresh_conn));
                     }
                     Err(err) => {
-                        warn!(share = %sup_share, %err, "direct-only game reconnect failed closed");
+                        warn!(%err, "direct-only game reconnect failed closed");
+                        debug!(share = %sup_share, %err, "direct-only game reconnect failure details");
                         break;
                     }
                 }
@@ -542,6 +657,10 @@ async fn run_udp_game_forwarder(
     let tx_cancel = cancel.clone();
     let tx_task = tokio::spawn(async move {
         let mut fragmenter = UdpFragmenter::new();
+        let mut neg_cache = UdpNegativeUidCache::new(
+            UDP_UID_NEGATIVE_CACHE_TTL,
+            UDP_UID_NEGATIVE_CACHE_MAX_ENTRIES,
+        );
         let mut buf = vec![0u8; hogman_net::UDP_FRAME_MAX_PAYLOAD + 64];
         loop {
             tokio::select! {
@@ -557,27 +676,18 @@ async fn run_udp_game_forwarder(
                     };
 
                     let now = Instant::now();
-                    let check = tx_reply_lock.write().await.check_sender(src, now);
-                    match check {
-                        UdpLockCheck::AcceptLocked => {}
-                        UdpLockCheck::DropLocked { locked } => {
-                            tx_stats.udp_rejected_senders.fetch_add(1, Ordering::Relaxed);
-                            debug!(%src, %locked, "dropped local UDP datagram from non-locked sender");
-                            continue;
-                        }
-                        UdpLockCheck::RequiresUidVerification => {
-                            if let Err(err) =
-                                verify_loopback_udp_peer_uid_async(local_udp_addr, src).await
-                            {
-                                tx_stats.udp_rejected_senders.fetch_add(1, Ordering::Relaxed);
-                                debug!(%src, %err, "dropped local UDP datagram failing peer UID verification");
-                                continue;
-                            }
-                            tx_reply_lock
-                                .write()
-                                .await
-                                .commit_verified_sender(src, Instant::now());
-                        }
+                    if let Err(reason) = authorize_udp_sender_with_verifier(
+                        &tx_reply_lock,
+                        &mut neg_cache,
+                        src,
+                        now,
+                        |peer_src| verify_loopback_udp_peer_uid_async(local_udp_addr, peer_src),
+                    )
+                    .await
+                    {
+                        tx_stats.udp_rejected_senders.fetch_add(1, Ordering::Relaxed);
+                        debug!(%src, reason, "dropped local UDP datagram");
+                        continue;
                     }
 
                     let Some(conn) = tx_conn_rx.borrow().clone() else {
@@ -629,7 +739,8 @@ async fn run_udp_game_forwarder(
                 match payload_res {
                     Ok(payload) => {
                         stats.udp_rx_datagrams.fetch_add(1, Ordering::Relaxed);
-                        if let Some(dst) = reply_lock.read().await.reply_target() {
+                        if let Some(dst) = reply_lock.write().await.active_reply_addr(Instant::now())
+                        {
                             let _ = socket.send_to(&payload, dst).await;
                         }
                     }
@@ -681,16 +792,24 @@ mod tests {
         assert_eq!(lock.reply_target(), Some(client_a));
 
         // After idle timeout elapses (30s past last activity at t0+5s -> t0+36s),
-        // a new sender requires fresh UID verification before replacing the lock.
+        // the expired lock MUST be cleared so server->client replies return None
+        // (dropped instead of replying to a stale address) and any sender requires fresh UID verification!
+        assert_eq!(lock.active_reply_addr(t0 + Duration::from_secs(36)), None);
+        assert_eq!(lock.reply_target(), None);
         assert_eq!(
             lock.check_sender(hijacker_b, t0 + Duration::from_secs(36)),
             UdpLockCheck::RequiresUidVerification
         );
-        // Until commit_verified_sender is called (after UID passes), reply_target does NOT flip!
-        assert_eq!(lock.reply_target(), Some(client_a));
+        assert_eq!(lock.active_reply_addr(t0 + Duration::from_secs(36)), None);
 
-        // Explicit client_addr lock rejects all other ports unconditionally even after idle timeout.
+        // Explicit client_addr lock rejects all other ports unconditionally even after idle timeout,
+        // and NEVER returns an unverified explicit_client address for server->client replies!
         let mut explicit_lock = UdpReplyLock::new(Some(client_a), idle);
+        assert_eq!(
+            explicit_lock.active_reply_addr(t0),
+            None,
+            "unverified explicit client_addr must not receive server->client replies"
+        );
         assert_eq!(
             explicit_lock.check_sender(hijacker_b, t0 + Duration::from_secs(120)),
             UdpLockCheck::DropLocked { locked: client_a }
@@ -698,6 +817,84 @@ mod tests {
         assert_eq!(
             explicit_lock.check_sender(client_a, t0),
             UdpLockCheck::RequiresUidVerification
+        );
+        explicit_lock.commit_verified_sender(client_a, t0);
+        assert_eq!(
+            explicit_lock.active_reply_addr(t0 + Duration::from_secs(5)),
+            Some(client_a)
+        );
+        // Once explicit_lock expires past idle_timeout, active_reply_addr MUST clear and return None!
+        assert_eq!(
+            explicit_lock.active_reply_addr(t0 + Duration::from_secs(35)),
+            None
+        );
+        assert_eq!(explicit_lock.reply_target(), None);
+    }
+
+    #[tokio::test]
+    async fn negative_uid_cache_throttles_repeated_unverified_udp_flood_and_bounds_entries() {
+        use std::sync::atomic::AtomicUsize;
+
+        let reply_lock = RwLock::new(UdpReplyLock::new(None, Duration::from_secs(30)));
+        let mut neg_cache = UdpNegativeUidCache::new(
+            UDP_UID_NEGATIVE_CACHE_TTL,
+            UDP_UID_NEGATIVE_CACHE_MAX_ENTRIES,
+        );
+        let attacker = SocketAddr::from((Ipv4Addr::LOCALHOST, 55555));
+        let verifier_calls = Arc::new(AtomicUsize::new(0));
+        let t0 = Instant::now();
+
+        // Simulate a 50-packet UDP flood from an unverified local user within the 5s negative TTL.
+        for i in 0..50u64 {
+            let calls = Arc::clone(&verifier_calls);
+            let res = authorize_udp_sender_with_verifier(
+                &reply_lock,
+                &mut neg_cache,
+                attacker,
+                t0 + Duration::from_millis(i * 10),
+                move |_| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err("UID mismatch".to_owned())
+                },
+            )
+            .await;
+            assert!(res.is_err());
+        }
+        assert_eq!(
+            verifier_calls.load(Ordering::SeqCst),
+            1,
+            "negative UID cache MUST prevent repeated sysctl/UID checks during 5s TTL"
+        );
+        assert_eq!(reply_lock.write().await.active_reply_addr(t0), None);
+
+        // Once TTL expires (t0 + 6s), a fresh check is permitted and re-caches on failure.
+        let calls = Arc::clone(&verifier_calls);
+        assert!(
+            authorize_udp_sender_with_verifier(
+                &reply_lock,
+                &mut neg_cache,
+                attacker,
+                t0 + Duration::from_secs(6),
+                move |_| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err("UID mismatch".to_owned())
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(verifier_calls.load(Ordering::SeqCst), 2);
+
+        // Verify cache enforces its 256-entry hard capacity bound under multi-port floods.
+        for port in 20_000u16..20_400u16 {
+            let src = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            neg_cache.record_failure(src, t0 + Duration::from_secs(7));
+        }
+        assert!(
+            neg_cache.len() <= UDP_UID_NEGATIVE_CACHE_MAX_ENTRIES,
+            "negative UID cache size {} exceeded cap {}",
+            neg_cache.len(),
+            UDP_UID_NEGATIVE_CACHE_MAX_ENTRIES
         );
     }
 }

@@ -674,8 +674,16 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
         .unwrap();
     fx.state.apply_entry(e_grant_admin, None).unwrap();
 
+    let test_grant_exp = 1_800_000_000_i64;
     let grant_root = GrantId([0xA1; 16]);
-    let ns1_root_sig = sign_acme_root_grant(&fx.sk_owner, &fx.group_id, 1, &grant_root, &fx.host1.pk());
+    let ns1_root_sig = sign_acme_root_grant(
+        &fx.sk_owner,
+        &fx.group_id,
+        1,
+        &grant_root,
+        &fx.host1.pk(),
+        test_grant_exp,
+    );
     let e_issue_root = fx.sign_op(
         &fx.sk_owner,
         None,
@@ -683,6 +691,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
             grant_id: grant_root,
             host_pubkey: fx.host1.pk(),
             scope: CertGrantScope::RootPen,
+            expires_at_unix: test_grant_exp,
             ns1_grant_sig: ns1_root_sig,
         }),
     );
@@ -699,6 +708,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
         &grant_sub,
         &fx.host1.pk(),
         &dns_commit,
+        test_grant_exp,
     );
     let e_issue_sub = fx.sign_op(
         &admin1.sk,
@@ -710,6 +720,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
                 subpen_id,
                 dns_scope_commit: dns_commit,
             },
+            expires_at_unix: test_grant_exp,
             ns1_grant_sig: ns1_sub_sig,
         }),
     );
@@ -810,13 +821,17 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     assert!(resp_root.allowed);
     assert_eq!(resp_root.tier, "free");
     assert_eq!(resp_root.owner_epoch, 1);
+    assert_eq!(resp_root.recovery_epoch, 1);
+    assert_eq!(resp_root.genesis_pk_owner.as_deref(), Some(fx.sk_owner.public_key().to_hex().as_str()));
+    assert_eq!(resp_root.genesis_pk_recovery.as_deref(), Some(fx.recovery.pk_recovery.to_hex().as_str()));
     assert_eq!(resp_root.pk_owner.as_deref(), Some(fx.sk_owner.public_key().to_hex().as_str()));
     assert_eq!(resp_root.pk_recovery.as_deref(), Some(fx.recovery.pk_recovery.to_hex().as_str()));
     assert_eq!(resp_root.issuer_pubkey.as_deref(), Some(fx.sk_owner.public_key().to_hex().as_str()));
+    assert_eq!(resp_root.expires_at_unix, Some(test_grant_exp));
     assert_eq!(resp_root.grant_sig.as_deref(), Some(hex::encode(ns1_root_sig.as_bytes()).as_str()));
     assert!(resp_root.subpen_id.is_none());
     assert!(resp_root.delegation_sig.is_none());
-    assert!(resp_root.owner_rotate_sig.is_none());
+    assert!(resp_root.key_rotations.is_empty());
 
     let valid_sub_req = VerifyAcmeGrantRequest {
         group_id: pen_gid_hex.clone(),
@@ -840,10 +855,12 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     assert!(resp_sub.allowed);
     assert_eq!(resp_sub.tier, "free");
     assert_eq!(resp_sub.owner_epoch, 1);
+    assert_eq!(resp_sub.recovery_epoch, 1);
+    assert_eq!(resp_sub.expires_at_unix, Some(test_grant_exp));
     assert_eq!(resp_sub.subpen_id.as_deref(), Some(subpen_id.to_hex().as_str()));
     assert_eq!(resp_sub.delegation_sig.as_deref(), Some(hex::encode(ns1_delegation_sig.as_bytes()).as_str()));
     assert_eq!(resp_sub.grant_sig.as_deref(), Some(hex::encode(ns1_sub_sig.as_bytes()).as_str()));
-    assert!(resp_sub.owner_rotate_sig.is_none());
+    assert!(resp_sub.key_rotations.is_empty());
 
     // Wrong dns_scope_commit MUST be denied!
     let mut bad_commit_req = valid_sub_req.clone();
@@ -1248,7 +1265,14 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     let grant_h2 = GrantId([0xC3; 16]);
     let seq_before_h2_grant = fx.state.head_seq();
     let hash_before_h2_grant = fx.state.head_hash();
-    let ns1_h2_sig = sign_acme_root_grant(&fx.sk_owner, &fx.group_id, 1, &grant_h2, &host2.pk());
+    let ns1_h2_sig = sign_acme_root_grant(
+        &fx.sk_owner,
+        &fx.group_id,
+        1,
+        &grant_h2,
+        &host2.pk(),
+        test_grant_exp,
+    );
     let e_issue_h2 = fx.sign_op(
         &fx.sk_owner,
         None,
@@ -1256,6 +1280,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
             grant_id: grant_h2,
             host_pubkey: host2.pk(),
             scope: CertGrantScope::RootPen,
+            expires_at_unix: test_grant_exp,
             ns1_grant_sig: ns1_h2_sig,
         }),
     );
@@ -1285,7 +1310,14 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
 
     // Equivocate at seq = seq_before_h2_grant + 1 with a conflicting owner-signed entry -> FREEZES pen!
     let conflict_gid = GrantId([0xD4; 16]);
-    let conflict_sig = sign_acme_root_grant(&fx.sk_owner, &fx.group_id, 1, &conflict_gid, &host2.pk());
+    let conflict_sig = sign_acme_root_grant(
+        &fx.sk_owner,
+        &fx.group_id,
+        1,
+        &conflict_gid,
+        &host2.pk(),
+        test_grant_exp,
+    );
     let conflicting_grant = UnsignedLogEntry {
         protocol_version: hogman_dag::PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1301,6 +1333,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
             grant_id: conflict_gid,
             host_pubkey: host2.pk(),
             scope: CertGrantScope::RootPen,
+            expires_at_unix: test_grant_exp,
             ns1_grant_sig: conflict_sig,
         }),
     }
@@ -1407,9 +1440,16 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
         "RootPen CertGrant issued by retired old pk_owner must be rejected after RotateOwner"
     );
 
-    // Fresh grant issued by NEW owner passes immediately after unfreezing and carries owner_rotate_sig!
+    // Fresh grant issued by NEW owner passes immediately after unfreezing and carries key_rotations!
     let grant_h2_new = GrantId([0xE5; 16]);
-    let ns1_h2_new_sig = sign_acme_root_grant(&new_owner, &fx.group_id, 2, &grant_h2_new, &host2.pk());
+    let ns1_h2_new_sig = sign_acme_root_grant(
+        &new_owner,
+        &fx.group_id,
+        2,
+        &grant_h2_new,
+        &host2.pk(),
+        test_grant_exp,
+    );
     let e_issue_h2_new = UnsignedLogEntry {
         protocol_version: hogman_dag::PROTOCOL_VERSION,
         group_id: fx.group_id,
@@ -1425,6 +1465,7 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
             grant_id: grant_h2_new,
             host_pubkey: host2.pk(),
             scope: CertGrantScope::RootPen,
+            expires_at_unix: test_grant_exp,
             ns1_grant_sig: ns1_h2_new_sig,
         }),
     }
@@ -1451,8 +1492,25 @@ async fn pinned_tls13_mtls_roles_live_acme_grants_golden_billing_and_relay_sync(
     let unfrozen_resp: VerifyAcmeGrantResponse = serde_json::from_slice(&raw_unfrozen).unwrap();
     assert!(unfrozen_resp.allowed);
     assert_eq!(unfrozen_resp.owner_epoch, 2);
+    assert_eq!(unfrozen_resp.recovery_epoch, 1);
     assert_eq!(
-        unfrozen_resp.owner_rotate_sig.as_deref(),
+        unfrozen_resp.genesis_pk_owner.as_deref(),
+        Some(fx.sk_owner.public_key().to_hex().as_str())
+    );
+    assert_eq!(
+        unfrozen_resp.genesis_pk_recovery.as_deref(),
+        Some(fx.recovery.pk_recovery.to_hex().as_str())
+    );
+    assert_eq!(unfrozen_resp.expires_at_unix, Some(test_grant_exp));
+    assert_eq!(unfrozen_resp.key_rotations.len(), 1);
+    assert_eq!(unfrozen_resp.key_rotations[0].kind, "owner");
+    assert_eq!(unfrozen_resp.key_rotations[0].owner_epoch, 2);
+    assert_eq!(
+        unfrozen_resp.key_rotations[0].new_pk_owner.as_deref(),
+        Some(new_owner.public_key().to_hex().as_str())
+    );
+    assert_eq!(
+        unfrozen_resp.key_rotations[0].recovery_sig.as_deref(),
         Some(hex::encode(ns1_rotate_sig.as_bytes()).as_str())
     );
     assert_eq!(
@@ -1824,6 +1882,7 @@ async fn verify_acme_grant_rejects_revoked_subpen_admin_even_with_spoofed_owner_
 
     // SubPenAdmin issues a Sub-Pen CertGrant for host1.
     let grant_sub = GrantId([0xB9; 16]);
+    let grant_sub_exp = now + 86_400;
     let ns1_sub_sig = sign_acme_subpen_grant(
         &admin1.sk,
         &fx.group_id,
@@ -1831,6 +1890,7 @@ async fn verify_acme_grant_rejects_revoked_subpen_admin_even_with_spoofed_owner_
         &grant_sub,
         &fx.host1.pk(),
         &dns_commit,
+        grant_sub_exp,
     );
     let e_issue_sub = fx.sign_op(
         &admin1.sk,
@@ -1842,6 +1902,7 @@ async fn verify_acme_grant_rejects_revoked_subpen_admin_even_with_spoofed_owner_
                 subpen_id,
                 dns_scope_commit: dns_commit,
             },
+            expires_at_unix: grant_sub_exp,
             ns1_grant_sig: ns1_sub_sig,
         }),
     );
@@ -1864,10 +1925,15 @@ async fn verify_acme_grant_rejects_revoked_subpen_admin_even_with_spoofed_owner_
     };
 
     // While admin1 is active: matching signer_pubkey passes, mismatched signer_pubkey fails.
-    assert!(store.verify_acme_grant_live(&req_as_admin).unwrap().allowed);
+    assert!(
+        store
+            .verify_acme_grant_live_at(&req_as_admin, now + 60)
+            .unwrap()
+            .allowed
+    );
     assert!(
         !store
-            .verify_acme_grant_live(&req_spoofed_owner)
+            .verify_acme_grant_live_at(&req_spoofed_owner, now + 60)
             .unwrap()
             .allowed,
         "signer_pubkey != grant.issuer_pubkey must be rejected"
@@ -1888,9 +1954,13 @@ async fn verify_acme_grant_rejects_revoked_subpen_admin_even_with_spoofed_owner_
     fx.state.apply_entry(e_revoke_admin, None).unwrap();
 
     // Now the grant MUST be rejected both with admin1 AND when spoofing pk_owner as signer_pubkey!
-    let denied_admin = store.verify_acme_grant_live(&req_as_admin).unwrap();
+    let denied_admin = store
+        .verify_acme_grant_live_at(&req_as_admin, now + 60)
+        .unwrap();
     assert!(!denied_admin.allowed);
-    let denied_spoof = store.verify_acme_grant_live(&req_spoofed_owner).unwrap();
+    let denied_spoof = store
+        .verify_acme_grant_live_at(&req_spoofed_owner, now + 60)
+        .unwrap();
     assert!(
         !denied_spoof.allowed,
         "CertGrant issued by revoked SubPenAdmin must be rejected even if host passes pk_owner as signer_pubkey"

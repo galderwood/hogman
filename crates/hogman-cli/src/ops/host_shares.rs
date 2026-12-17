@@ -327,8 +327,7 @@ async fn sign_save_upload_and_signal(
             || (state.owner_epoch() == updated_rec.owner_epoch
                 && state.head_seq() >= updated_rec.head_seq)
         {
-            updated_rec.head_seq = state.head_seq();
-            updated_rec.head_hash = state.head_hash();
+            updated_rec.record_verified_authority_head(state);
             updated_rec.owner_epoch = state.owner_epoch();
         }
         updated_rec.gmk_epoch = current_gmk_epoch;

@@ -14,6 +14,7 @@
 //! - Pushes strictly read-only port-discovery snapshots:
 //!   `{ "ok": true, "version": "2", "pens": [{ "pen": "...", "apex": "...", "port": 54321, "up": true }] }`.
 
+mod origin;
 mod protocol;
 mod transport;
 
@@ -24,6 +25,13 @@ use std::io;
 use std::path::Path;
 
 use thiserror::Error;
+
+pub use origin::{
+    AllowedOrigins, BrowserCallerOrigin, NATIVE_HOST_LAUNCHER_NAME, NATIVE_HOST_MANIFEST_FILENAME,
+    OFFICIAL_CHROME_EXTENSION_IDS, OFFICIAL_CHROME_WEB_STORE_URL, OFFICIAL_EDGE_EXTENSION_IDS,
+    OFFICIAL_FIREFOX_ADDONS_URL, OFFICIAL_FIREFOX_EXTENSION_IDS, is_native_host_argv0,
+    validate_chrome_extension_id, validate_firefox_extension_id, verify_browser_caller_origin,
+};
 
 pub use protocol::{
     DaemonSnapshotSource, NativeErrorResponse, NativeHostSnapshot, NativePenEntry, SnapshotFuture,
@@ -59,6 +67,12 @@ pub enum NativeHostError {
     #[error("daemon socket security check failed: {0}")]
     InsecureDaemonSocket(String),
 
+    #[error("unauthorized native messaging caller origin: {0}")]
+    UnauthorizedCallerOrigin(String),
+
+    #[error("invalid native messaging extension ID: {0}")]
+    InvalidExtensionId(String),
+
     #[error("invalid snapshot data: {0}")]
     InvalidSnapshot(String),
 
@@ -69,30 +83,84 @@ pub enum NativeHostError {
     Io(#[from] io::Error),
 }
 
-/// Generates a Chrome Native Messaging manifest JSON for `network.hogman.browser`.
-pub fn chrome_native_manifest_json(binary_path: &Path, extension_ids: &[&str]) -> String {
-    let origins: Vec<String> = extension_ids
-        .iter()
-        .map(|id| format!("chrome-extension://{id}/"))
-        .collect();
-    serde_json::to_string_pretty(&serde_json::json!({
-        "name": NATIVE_HOST_NAME,
-        "description": "Hogman V2 read-only local proxy port discovery host",
-        "path": binary_path,
-        "type": "stdio",
-        "allowed_origins": origins,
-    }))
-    .expect("valid manifest JSON")
+fn is_absolute_manifest_path_str(path: &Path, path_str: &str) -> bool {
+    if path.is_absolute() {
+        return true;
+    }
+    let b = path_str.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
 }
 
-/// Generates a Firefox Native Messaging manifest JSON for `network.hogman.browser`.
-pub fn firefox_native_manifest_json(binary_path: &Path, extension_ids: &[&str]) -> String {
-    serde_json::to_string_pretty(&serde_json::json!({
+fn validate_manifest_binary_path(binary_path: &Path) -> Result<String, NativeHostError> {
+    let clean = crate::service::strip_windows_verbatim_prefix(binary_path);
+    let path_str = clean.to_str().ok_or_else(|| {
+        NativeHostError::InvalidSnapshot(
+            "native messaging host binary path must be valid UTF-8".to_owned(),
+        )
+    })?;
+    if path_str.is_empty()
+        || !is_absolute_manifest_path_str(&clean, path_str)
+        || path_str.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(NativeHostError::InvalidSnapshot(format!(
+            "native messaging host binary path must be an absolute path without control characters (got {path_str:?})"
+        )));
+    }
+    Ok(path_str.to_owned())
+}
+
+/// Generates a Chrome/Chromium/Brave/Edge/Arc/Vivaldi Native Messaging manifest JSON for
+/// `network.hogman.browser`, strictly validating the absolute path and every extension ID
+/// (never allowing wildcards or empty allowlists).
+pub fn chrome_native_manifest_json(
+    binary_path: &Path,
+    extension_ids: &[&str],
+) -> Result<String, NativeHostError> {
+    let path_str = validate_manifest_binary_path(binary_path)?;
+    if extension_ids.is_empty() {
+        return Err(NativeHostError::InvalidExtensionId(
+            "Chrome Native Messaging manifest requires at least one validated extension ID"
+                .to_owned(),
+        ));
+    }
+    let mut origins = Vec::with_capacity(extension_ids.len());
+    for &id in extension_ids {
+        validate_chrome_extension_id(id)?;
+        origins.push(format!("chrome-extension://{id}/"));
+    }
+    let json = serde_json::to_string_pretty(&serde_json::json!({
         "name": NATIVE_HOST_NAME,
         "description": "Hogman V2 read-only local proxy port discovery host",
-        "path": binary_path,
+        "path": path_str,
+        "type": "stdio",
+        "allowed_origins": origins,
+    }))?;
+    Ok(format!("{json}\n"))
+}
+
+/// Generates a Firefox/LibreWolf Native Messaging manifest JSON for `network.hogman.browser`,
+/// strictly validating the absolute path and every Gecko extension ID (never allowing wildcards
+/// or empty allowlists).
+pub fn firefox_native_manifest_json(
+    binary_path: &Path,
+    extension_ids: &[&str],
+) -> Result<String, NativeHostError> {
+    let path_str = validate_manifest_binary_path(binary_path)?;
+    if extension_ids.is_empty() {
+        return Err(NativeHostError::InvalidExtensionId(
+            "Firefox Native Messaging manifest requires at least one validated extension ID"
+                .to_owned(),
+        ));
+    }
+    for &id in extension_ids {
+        validate_firefox_extension_id(id)?;
+    }
+    let json = serde_json::to_string_pretty(&serde_json::json!({
+        "name": NATIVE_HOST_NAME,
+        "description": "Hogman V2 read-only local proxy port discovery host",
+        "path": path_str,
         "type": "stdio",
         "allowed_extensions": extension_ids,
-    }))
-    .expect("valid manifest JSON")
+    }))?;
+    Ok(format!("{json}\n"))
 }

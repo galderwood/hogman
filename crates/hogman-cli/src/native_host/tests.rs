@@ -341,3 +341,212 @@ async fn unix_daemon_socket_bind_uses_atomic_staging_and_refuses_non_sockets_or_
     srv1.shutdown().await;
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn official_extension_allowlist_and_caller_origin_verification_fail_closed() {
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    let allowed = AllowedOrigins::official();
+    assert_eq!(allowed.chrome_ids(), &["mgokdogedagoejnjmjpmbcmicbmhplkk"]);
+    assert_eq!(allowed.firefox_ids(), &["hogman-browser@hogman.network"]);
+
+    // Official Chrome origin accepted (macOS/Linux + Windows --parent-window ordering).
+    let chrome_ok = verify_browser_caller_origin(
+        &["chrome-extension://mgokdogedagoejnjmjpmbcmicbmhplkk/".to_owned()],
+        &allowed,
+    )
+    .expect("official Chrome origin");
+    assert_eq!(
+        chrome_ok,
+        BrowserCallerOrigin::Chrome {
+            extension_id: "mgokdogedagoejnjmjpmbcmicbmhplkk".to_owned(),
+            parent_window: None,
+        }
+    );
+
+    let chrome_win = verify_browser_caller_origin(
+        &[
+            "--parent-window=987654".to_owned(),
+            "chrome-extension://mgokdogedagoejnjmjpmbcmicbmhplkk/".to_owned(),
+        ],
+        &allowed,
+    )
+    .expect("official Chrome Windows origin with --parent-window");
+    assert_eq!(
+        chrome_win,
+        BrowserCallerOrigin::Chrome {
+            extension_id: "mgokdogedagoejnjmjpmbcmicbmhplkk".to_owned(),
+            parent_window: Some("987654".to_owned()),
+        }
+    );
+
+    // Official Firefox origin accepted.
+    #[cfg(unix)]
+    let ff_manifest = "/usr/local/share/mozilla/native-messaging-hosts/network.hogman.browser.json";
+    #[cfg(windows)]
+    let ff_manifest = r"C:\ProgramData\hogman\firefox\network.hogman.browser.json";
+    let ff_ok = verify_browser_caller_origin(
+        &[
+            ff_manifest.to_owned(),
+            "hogman-browser@hogman.network".to_owned(),
+        ],
+        &allowed,
+    )
+    .expect("official Firefox origin");
+    assert_eq!(
+        ff_ok,
+        BrowserCallerOrigin::Firefox {
+            manifest_path: ff_manifest.to_owned(),
+            extension_id: "hogman-browser@hogman.network".to_owned(),
+        }
+    );
+
+    // Fail-closed rejections: missing, unknown, wildcard, malformed, extra args, traversal.
+    let rejected: Vec<Vec<&str>> = vec![
+        vec![],
+        vec!["chrome-extension://*/"],
+        vec!["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"],
+        vec!["chrome-extension://mgokdogedagoejnjmjpmbcmicbmhplkk"], // missing trailing slash
+        vec!["chrome-extension://mgokdogedagoejnjmjpmbcmicbmhplkk/popup.html"], // extra path
+        vec!["chrome-extension://MGOKDOGEDAGOEJNJMJPMBCMICBMHPLKK/"], // uppercase
+        vec!["--parent-window=123"], // missing origin
+        vec![
+            "chrome-extension://mgokdogedagoejnjmjpmbcmicbmhplkk/",
+            "--parent-window=notanumber",
+        ],
+        vec![
+            "chrome-extension://mgokdogedagoejnjmjpmbcmicbmhplkk/",
+            "--evil-flag",
+        ],
+        vec![
+            "chrome-extension://mgokdogedagoejnjmjpmbcmicbmhplkk/",
+            "--parent-window=1",
+            "extra",
+        ],
+        vec![
+            "network.hogman.browser.json", // relative path
+            "hogman-browser@hogman.network",
+        ],
+        vec![
+            "/tmp/../etc/network.hogman.browser.json", // traversal
+            "hogman-browser@hogman.network",
+        ],
+        vec![
+            "/tmp/other.json", // wrong manifest basename
+            "hogman-browser@hogman.network",
+        ],
+        vec![
+            "/tmp/network.hogman.browser.v2.json", // forbidden V2 suffix
+            "hogman-browser@hogman.network",
+        ],
+        vec![ff_manifest, "evil@attacker.example"],
+        vec![ff_manifest, "*"],
+        vec![ff_manifest, "hogman-browser@hogman.network", "extra"],
+        vec!["chrome-extension://mgokdogedagoejnjmjpmbcmicbmhplkk/\n"],
+    ];
+    for case in rejected {
+        let owned: Vec<String> = case.iter().map(|s| (*s).to_owned()).collect();
+        let err = verify_browser_caller_origin(&owned, &allowed)
+            .expect_err(&format!("must fail closed for {case:?}"));
+        assert!(
+            matches!(err, NativeHostError::UnauthorizedCallerOrigin(_)),
+            "expected UnauthorizedCallerOrigin for {case:?}, got {err:?}"
+        );
+    }
+
+    // On Unix, backslash is a literal filename char (NOT a path separator), so a crafted path
+    // like `/tmp/foo\network.hogman.browser.json` MUST be rejected!
+    #[cfg(unix)]
+    {
+        let err = verify_browser_caller_origin(
+            &[
+                r"/tmp/foo\network.hogman.browser.json".to_owned(),
+                "hogman-browser@hogman.network".to_owned(),
+            ],
+            &allowed,
+        )
+        .expect_err("Unix must not split Firefox manifest path on backslash");
+        assert!(
+            matches!(err, NativeHostError::UnauthorizedCallerOrigin(_)),
+            "expected UnauthorizedCallerOrigin, got {err:?}"
+        );
+    }
+
+    // argv[0] multi-call launcher detection.
+    assert!(is_native_host_argv0(OsStr::new("hogman-native-host")));
+    assert!(is_native_host_argv0(OsStr::new("/var/lib/hogman/bin/hogman-native-host")));
+    assert!(is_native_host_argv0(OsStr::new(r"C:\hogman\bin\hogman-native-host.exe")));
+    assert!(is_native_host_argv0(OsStr::new("HOGMAN-NATIVE-HOST.EXE")));
+    assert!(!is_native_host_argv0(OsStr::new("hogman")));
+    assert!(!is_native_host_argv0(OsStr::new("/usr/local/bin/hogman")));
+    assert!(!is_native_host_argv0(OsStr::new("hogman-native-host-v2")));
+
+    // Manifest builders reject wildcards, invalid IDs, empty lists, and relative paths.
+    #[cfg(unix)]
+    let abs_bin = Path::new("/opt/hogman/bin/hogman-native-host");
+    #[cfg(windows)]
+    let abs_bin = Path::new(r"C:\hogman\bin\hogman-native-host.exe");
+
+    let chrome_json = chrome_native_manifest_json(abs_bin, OFFICIAL_CHROME_EXTENSION_IDS)
+        .expect("official chrome manifest");
+    let chrome_val: serde_json::Value = serde_json::from_str(&chrome_json).unwrap();
+    assert_eq!(chrome_val["name"], "network.hogman.browser");
+    assert_eq!(
+        chrome_val["allowed_origins"],
+        serde_json::json!(["chrome-extension://mgokdogedagoejnjmjpmbcmicbmhplkk/"])
+    );
+
+    let ff_json = firefox_native_manifest_json(abs_bin, OFFICIAL_FIREFOX_EXTENSION_IDS)
+        .expect("official firefox manifest");
+    let ff_val: serde_json::Value = serde_json::from_str(&ff_json).unwrap();
+    assert_eq!(ff_val["name"], "network.hogman.browser");
+    assert_eq!(
+        ff_val["allowed_extensions"],
+        serde_json::json!(["hogman-browser@hogman.network"])
+    );
+
+    assert!(chrome_native_manifest_json(abs_bin, &[]).is_err());
+    assert!(chrome_native_manifest_json(abs_bin, &["*"]).is_err());
+    assert!(chrome_native_manifest_json(Path::new("relative/hogman-native-host"), OFFICIAL_CHROME_EXTENSION_IDS).is_err());
+    assert!(firefox_native_manifest_json(abs_bin, &[]).is_err());
+    assert!(firefox_native_manifest_json(abs_bin, &["*"]).is_err());
+    assert!(firefox_native_manifest_json(Path::new("relative/hogman-native-host"), OFFICIAL_FIREFOX_EXTENSION_IDS).is_err());
+
+    // Windows verbatim prefix `\\?\` is stripped cleanly in Chrome and Firefox manifest `path`.
+    let win_verbatim = Path::new(r"\\?\C:\ProgramData\hogman\bin\hogman-native-host.exe");
+    let win_chrome: serde_json::Value = serde_json::from_str(
+        &chrome_native_manifest_json(win_verbatim, OFFICIAL_CHROME_EXTENSION_IDS).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        win_chrome["path"],
+        r"C:\ProgramData\hogman\bin\hogman-native-host.exe"
+    );
+    let win_ff: serde_json::Value = serde_json::from_str(
+        &firefox_native_manifest_json(win_verbatim, OFFICIAL_FIREFOX_EXTENSION_IDS).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        win_ff["path"],
+        r"C:\ProgramData\hogman\bin\hogman-native-host.exe"
+    );
+
+    // Debug/test `HOGMAN_DEV_EXT_IDS` parser accepts valid Chrome + Firefox IDs and rejects wildcards.
+    let dev_allowed = AllowedOrigins::from_dev_env_str(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, hogman-browser-staging@pens.staging.example",
+    )
+    .expect("valid dev env IDs parse");
+    assert!(
+        dev_allowed
+            .chrome_ids()
+            .contains(&"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned())
+    );
+    assert!(
+        dev_allowed
+            .firefox_ids()
+            .contains(&"hogman-browser-staging@pens.staging.example".to_owned())
+    );
+    assert!(AllowedOrigins::from_dev_env_str("*").is_err());
+    assert!(AllowedOrigins::from_dev_env_str("not-valid").is_err());
+}

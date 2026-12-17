@@ -4,9 +4,11 @@ use super::{
     ActiveCheckpoint, AuthorityState, EntryVerifier, EquivocationOutcome, StrictV2Verifier,
     checked_next, remove_from_all_subpens,
 };
-use crate::acme_proof::{KeyRotationProof, verify_acme_recovery_rotate};
+use crate::acme_proof::{
+    KeyRotationProof, verify_acme_recovery_rotate, verify_embedded_freshness_attestation,
+};
 use crate::crypto::{EntryHash, SigAlg, WrapAlg, verify_device_pop};
-use crate::log::{CheckpointBlob, DeviceRecord, LogOp, SignedLogEntry};
+use crate::log::{CheckpointBlob, DeviceRecord, LogOp, SignedLogEntry, next_prefix_chain_hash};
 use crate::recovery::RECOVERY_DK_CIPHERTEXT_LEN;
 use crate::{DagError, Result};
 
@@ -404,6 +406,9 @@ impl AuthorityState {
 
         let seq = entry.body.seq;
         self.head_seq = seq;
+        self.prefix_chain_hash = next_prefix_chain_hash(&self.prefix_chain_hash, &hash);
+        self.last_checkpoint_seq = Some(seq);
+        self.last_checkpoint_hash = Some(hash);
         self.entries.insert(seq, entry);
         self.entry_hashes.insert(seq, hash);
         self.entry_hash_set.insert(hash);
@@ -565,6 +570,15 @@ impl AuthorityState {
             &op.ns1_recovery_rotate_owner_sig,
             &op.ns1_recovery_rotate_old_sig,
         )?;
+        verify_embedded_freshness_attestation(
+            &op.pk_recovery_new,
+            &self.group_id,
+            self.owner_epoch,
+            op.new_recovery_epoch,
+            self.head_seq,
+            entry.body.prev_hash.as_bytes(),
+            &op.freshness_attestation,
+        )?;
 
         let new_rec_epoch = op.new_recovery_epoch;
         let new_pk_rec = op.pk_recovery_new;
@@ -575,6 +589,7 @@ impl AuthorityState {
         let new_key_commit = op.key_commit;
         let new_owner_sig = op.ns1_recovery_rotate_owner_sig;
         let new_old_rec_sig = op.ns1_recovery_rotate_old_sig;
+        let new_freshness_att = op.freshness_attestation.clone();
         let new_seq = entry.body.seq;
 
         self.retired_rec_pks.insert(self.pk_recovery);
@@ -592,6 +607,7 @@ impl AuthorityState {
             old_recovery_sig: new_old_rec_sig,
         });
         self.last_rec_rot_seq = new_seq;
+        self.latest_freshness_attestation = new_freshness_att;
         self.gmk_epoch = new_gmk_epoch;
         self.max_seen_gmk_epoch = new_gmk_epoch;
         self.key_commit = new_key_commit;

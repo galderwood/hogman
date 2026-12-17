@@ -1,0 +1,948 @@
+use std::collections::VecDeque;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use super::launchd::{launchd_label, render_launchd_plist, xml_escape_plist_string};
+use super::systemd::{escape_systemd_arg, render_systemd_unit, systemd_unit_name};
+use super::windows::{format_schtasks_command, windows_task_name};
+use super::*;
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let dir = std::env::temp_dir().join(format!("hm-svc-{label}-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
+fn create_test_binary(dir: &Path, name: &str, mode: u32) -> PathBuf {
+    let bin = dir.join(name);
+    std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    bin
+}
+
+#[derive(Default)]
+struct MockRunner {
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+    responses: Mutex<VecDeque<io::Result<CmdOutput>>>,
+}
+
+impl MockRunner {
+    fn with_outputs(outputs: Vec<io::Result<CmdOutput>>) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            responses: Mutex::new(outputs.into()),
+        }
+    }
+
+    fn ok(stdout: &str) -> io::Result<CmdOutput> {
+        Ok(CmdOutput {
+            success: true,
+            exit_code: Some(0),
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+        })
+    }
+
+    fn err(code: i32, stderr: &str) -> io::Result<CmdOutput> {
+        Ok(CmdOutput {
+            success: false,
+            exit_code: Some(code),
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+        })
+    }
+
+    fn recorded_calls(&self) -> Vec<(String, Vec<String>)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl CommandRunner for MockRunner {
+    fn run(&self, program: &str, args: &[String]) -> io::Result<CmdOutput> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((program.to_owned(), args.to_vec()));
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Self::ok(""))
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_executable_binary_enforces_4401_permissions_ownership_and_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = make_temp_dir("bin-check");
+    let bin_dir = tmp.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Valid 0755 & 0700 binaries succeed and return canonical absolute paths.
+    let ok_755 = create_test_binary(&bin_dir, "hogman-755", 0o755);
+    let canon = verify_executable_binary(&ok_755).expect("0755 user binary must pass");
+    assert!(canon.is_absolute());
+    let ok_700 = create_test_binary(&bin_dir, "hogman-700", 0o700);
+    verify_executable_binary(&ok_700).expect("0700 user binary must pass");
+
+    // 1. Refuse group-writable 0775.
+    let bad_775 = create_test_binary(&bin_dir, "hogman-775", 0o775);
+    let err_775 = verify_executable_binary(&bad_775).expect_err("must refuse 0775");
+    assert!(err_775.to_string().contains("writable"), "{err_775}");
+
+    // 2. Refuse world-writable 0777.
+    let bad_777 = create_test_binary(&bin_dir, "hogman-777", 0o777);
+    let err_777 = verify_executable_binary(&bad_777).expect_err("must refuse 0777");
+    assert!(err_777.to_string().contains("writable"), "{err_777}");
+
+    // 3. Refuse relative path.
+    let rel_err = verify_executable_binary(Path::new("./hogman")).expect_err("must refuse relative");
+    assert!(rel_err.to_string().contains("absolute"), "{rel_err}");
+
+    // 4. Refuse symlink pointing to a group- or world-writable binary.
+    let link_to_775 = bin_dir.join("link-775");
+    std::os::unix::fs::symlink(&bad_775, &link_to_775).unwrap();
+    assert!(
+        verify_executable_binary(&link_to_775).is_err(),
+        "symlink to 0775 binary MUST be refused"
+    );
+
+    let link_to_777 = bin_dir.join("link-777");
+    std::os::unix::fs::symlink(&bad_777, &link_to_777).unwrap();
+    assert!(
+        verify_executable_binary(&link_to_777).is_err(),
+        "symlink to 0777 binary MUST be refused"
+    );
+
+    // 5. Refuse non-regular file (directory).
+    let dir_err = verify_executable_binary(&bin_dir).expect_err("must refuse directory");
+    assert!(dir_err.to_string().contains("regular file"), "{dir_err}");
+
+    // 6. Refuse non-executable file (0644).
+    let bad_644 = create_test_binary(&bin_dir, "hogman-644", 0o644);
+    assert!(verify_executable_binary(&bad_644).is_err());
+
+    // 7. Refuse foreign UID ownership via explicit UID gate.
+    let my_uid = crate::peer_uid::current_uid().unwrap();
+    let other_uid = if my_uid == 99_999 { 99_998 } else { 99_999 };
+    let uid_err = verify_executable_binary_for_uid(&ok_755, other_uid)
+        .expect_err("must refuse binary not owned by expected UID or root");
+    assert!(uid_err.to_string().contains("owned by UID"), "{uid_err}");
+
+    // 8. Refuse binary inside world-writable directory without sticky bit (0777).
+    let ww_dir = tmp.join("world-writable");
+    std::fs::create_dir_all(&ww_dir).unwrap();
+    std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let nested = ww_dir.join("sub");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let nested_bin = create_test_binary(&nested, "hogman", 0o755);
+    let anc_err = verify_executable_binary(&nested_bin)
+        .expect_err("must refuse binary beneath world-writable ancestor without sticky bit");
+    assert!(anc_err.to_string().contains("world-writable"), "{anc_err}");
+
+    // 8b. B5: Refuse group-writable 0775 immediate parent directory AND 0775 ancestor directory!
+    let gw_parent = tmp.join("gw-parent");
+    std::fs::create_dir_all(&gw_parent).unwrap();
+    std::fs::set_permissions(&gw_parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let gw_parent_bin = create_test_binary(&gw_parent, "hogman", 0o755);
+    let gw_parent_err = verify_executable_binary(&gw_parent_bin)
+        .expect_err("B5: must refuse binary inside group-writable 0775 immediate parent directory");
+    assert!(
+        gw_parent_err.to_string().contains("group- or world-writable"),
+        "unexpected error: {gw_parent_err}"
+    );
+
+    let gw_anc = tmp.join("gw-ancestor");
+    std::fs::create_dir_all(&gw_anc).unwrap();
+    std::fs::set_permissions(&gw_anc, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let gw_sub = gw_anc.join("safe-sub");
+    std::fs::create_dir_all(&gw_sub).unwrap();
+    std::fs::set_permissions(&gw_sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let gw_anc_bin = create_test_binary(&gw_sub, "hogman", 0o755);
+    let gw_anc_err = verify_executable_binary(&gw_anc_bin)
+        .expect_err("B5: must refuse binary beneath group-writable 0775 ancestor directory");
+    assert!(
+        gw_anc_err.to_string().contains("group- or world-writable"),
+        "unexpected error: {gw_anc_err}"
+    );
+    let _ = std::fs::set_permissions(&gw_parent, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::set_permissions(&gw_anc, std::fs::Permissions::from_mode(0o700));
+
+    // 9. Refuse control characters in path.
+    assert!(verify_executable_binary(Path::new("/tmp/bad\nbin")).is_err());
+
+    // 10. Refuse non-root-owned 1777 sticky ancestor directory (and foreign-UID ancestor dir!).
+    if my_uid != 0 {
+        let user_sticky = tmp.join("user-sticky");
+        std::fs::create_dir_all(&user_sticky).unwrap();
+        std::fs::set_permissions(&user_sticky, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let sticky_sub = user_sticky.join("sub");
+        std::fs::create_dir_all(&sticky_sub).unwrap();
+        std::fs::set_permissions(&sticky_sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sticky_bin = create_test_binary(&sticky_sub, "hogman", 0o755);
+        let sticky_err = verify_executable_binary(&sticky_bin)
+            .expect_err("must refuse binary beneath non-root-owned 1777 sticky ancestor dir");
+        assert!(
+            sticky_err.to_string().contains("root-owned sticky"),
+            "unexpected error: {sticky_err}"
+        );
+        let _ = std::fs::set_permissions(&user_sticky, std::fs::Permissions::from_mode(0o700));
+    }
+    // Policy check: foreign-UID non-parent ancestor directory MUST be refused even with 0755 or 1777;
+    // symlink ancestor MUST be refused; root-owned 1777 sticky ancestor is allowed.
+    let sample_bin = Path::new("/opt/other/sub/hogman");
+    let foreign_err = verify_ancestor_dir_policy(
+        sample_bin,
+        Path::new("/opt/other"),
+        false,
+        true,
+        false,
+        other_uid,
+        0o755,
+        my_uid,
+    )
+    .expect_err("must refuse non-parent ancestor owned by foreign UID");
+    assert!(
+        foreign_err.to_string().contains("ancestor directory")
+            && foreign_err.to_string().contains("owned by UID"),
+        "unexpected error: {foreign_err}"
+    );
+    let foreign_sticky_err = verify_ancestor_dir_policy(
+        sample_bin,
+        Path::new("/opt/other"),
+        false,
+        true,
+        false,
+        other_uid,
+        0o1777,
+        my_uid,
+    )
+    .expect_err("must refuse 1777 ancestor owned by foreign UID");
+    assert!(
+        foreign_sticky_err.to_string().contains("owned by UID"),
+        "unexpected error: {foreign_sticky_err}"
+    );
+    assert!(
+        verify_ancestor_dir_policy(
+            sample_bin,
+            Path::new("/opt/sym"),
+            false,
+            false,
+            true,
+            0,
+            0o755,
+            my_uid,
+        )
+        .is_err(),
+        "must refuse symlink ancestor directory"
+    );
+    verify_ancestor_dir_policy(
+        sample_bin,
+        Path::new("/tmp"),
+        false,
+        true,
+        false,
+        0,
+        0o1777,
+        my_uid,
+    )
+    .expect("root-owned 1777 sticky ancestor (/tmp) must be allowed");
+
+    // Cleanup (restore permissions first so remove_dir_all succeeds cleanly).
+    let _ = std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
+    let tmp = make_temp_dir("launchd");
+    let bin_dir = tmp.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let hogman_bin = create_test_binary(&bin_dir, "hogman", 0o755);
+    let hostd_bin = create_test_binary(&bin_dir, "hogman-hostd", 0o755);
+    let agents_dir = tmp.join("LaunchAgents");
+    let state_dir = tmp.join("state");
+
+    // XML escaping & control char rejection.
+    assert_eq!(
+        xml_escape_plist_string("test", "a&b<c>d\"e'f").unwrap(),
+        "a&amp;b&lt;c&gt;d&quot;e&apos;f"
+    );
+    assert!(xml_escape_plist_string("test", "bad\nline").is_err());
+    assert!(xml_escape_plist_string("test", "bad\rline").is_err());
+    assert!(xml_escape_plist_string("test", "bad\0nul").is_err());
+    assert!(render_launchd_plist(ServiceKind::Daemon, &["/a\nb".to_owned()]).is_err());
+    assert!(
+        render_launchd_plist(ServiceKind::Hostd, &["/usr/local/bin/hogman-hostd".to_owned()])
+            .is_err(),
+        "Hostd plist without --config MUST fail closed"
+    );
+
+    let env = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: state_dir.clone(),
+        service_dir_override: Some(agents_dir.clone()),
+        uid: Some(501),
+    };
+
+    // Install daemon.
+    let runner = MockRunner::with_outputs(vec![
+        MockRunner::err(3, "Could not find service"),
+        MockRunner::ok(""),
+    ]);
+    let out = install_service(
+        &env,
+        &runner,
+        &ServiceInstallRequest {
+            kind: ServiceKind::Daemon,
+            binary_path: hogman_bin.clone(),
+            hostd_config: None,
+        },
+    )
+    .expect("install launchd daemon");
+
+    let plist_file = agents_dir.join("network.hogman.daemon.plist");
+    assert!(matches!(
+        out,
+        ServiceInstallOutcome::Installed {
+            kind: ServiceKind::Daemon,
+            platform: ServicePlatform::Launchd,
+            ref label,
+            started: true,
+            ..
+        } if label == launchd_label(ServiceKind::Daemon)
+    ));
+    let plist_text = std::fs::read_to_string(&plist_file).unwrap();
+    assert!(plist_text.contains("<string>network.hogman.daemon</string>"));
+    assert!(plist_text.contains("<key>RunAtLoad</key>\n    <true/>"));
+    assert!(plist_text.contains("<key>KeepAlive</key>\n    <true/>"));
+    assert!(plist_text.contains("<string>--state-dir</string>"));
+    assert!(plist_text.contains("<string>daemon</string>"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&plist_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "launchd plist must be 0600");
+    }
+    let calls = runner.recorded_calls();
+    assert_eq!(calls[1].0, "/bin/launchctl");
+    assert_eq!(calls[1].1[0], "bootstrap");
+    assert_eq!(calls[1].1[1], "gui/501");
+
+    // Status parses running PID.
+    let status_runner = MockRunner::with_outputs(vec![MockRunner::ok(
+        "gui/501/network.hogman.daemon = {\n  state = running\n  pid = 4242\n}\n",
+    )]);
+    let st = service_status(&env, &status_runner, ServiceKind::Daemon).unwrap();
+    assert!(st.installed);
+    assert!(st.running);
+    assert!(st.enabled);
+    assert_eq!(st.pid, Some(4242));
+
+    // Install hostd.
+    let hostd_runner = MockRunner::with_outputs(vec![
+        MockRunner::err(3, "Could not find service"),
+        MockRunner::ok(""),
+    ]);
+    let hostd_out = install_service(
+        &env,
+        &hostd_runner,
+        &ServiceInstallRequest {
+            kind: ServiceKind::Hostd,
+            binary_path: hostd_bin,
+            hostd_config: None,
+        },
+    )
+    .expect("install launchd hostd");
+    assert!(matches!(
+        hostd_out,
+        ServiceInstallOutcome::Installed {
+            kind: ServiceKind::Hostd,
+            ..
+        }
+    ));
+    let hostd_plist = std::fs::read_to_string(agents_dir.join("network.hogman.hostd.plist")).unwrap();
+    let expected_hostd_cfg =
+        super::resolve_clean_absolute_path(&state_dir.join("hostd.json")).unwrap();
+    let expected_keepalive_xml = format!(
+        "    <key>KeepAlive</key>\n    <dict>\n        <key>PathState</key>\n        <dict>\n            <key>{}</key>\n            <true/>\n        </dict>\n    </dict>",
+        xml_escape_plist_string("expected hostd.json", expected_hostd_cfg.to_str().unwrap())
+            .unwrap()
+    );
+    assert!(hostd_plist.contains("<string>network.hogman.hostd</string>"));
+    assert!(hostd_plist.contains("<string>serve</string>"));
+    assert!(hostd_plist.contains("<string>--config</string>"));
+    assert!(
+        hostd_plist.contains(&expected_keepalive_xml),
+        "Hostd launchd plist MUST gate KeepAlive on PathState of hostd.json:\n{hostd_plist}"
+    );
+    assert!(
+        !hostd_plist.contains("<key>KeepAlive</key>\n    <true/>"),
+        "Hostd launchd plist MUST NOT use unconditional KeepAlive=true:\n{hostd_plist}"
+    );
+    assert!(
+        !hostd_plist.contains("<key>RunAtLoad</key>"),
+        "Hostd launchd plist MUST NOT crash-loop via RunAtLoad before hostd.json exists:\n{hostd_plist}"
+    );
+
+    // Also verify XML escaping inside Hostd PathState key when path contains special XML chars.
+    let escaped_hostd = render_launchd_plist(
+        ServiceKind::Hostd,
+        &[
+            "/opt/hogman-hostd".to_owned(),
+            "serve".to_owned(),
+            "--config".to_owned(),
+            "/opt/a&b<c>/hostd.json".to_owned(),
+        ],
+    )
+    .unwrap();
+    assert!(escaped_hostd.contains("<key>/opt/a&amp;b&lt;c&gt;/hostd.json</key>\n            <true/>"));
+
+    // Refuse overwriting a symlink at plist target.
+    #[cfg(unix)]
+    {
+        let decoy = tmp.join("decoy.txt");
+        std::fs::write(&decoy, b"keep").unwrap();
+        std::fs::remove_file(&plist_file).unwrap();
+        std::os::unix::fs::symlink(&decoy, &plist_file).unwrap();
+        let sym_err = install_service(
+            &env,
+            &MockRunner::default(),
+            &ServiceInstallRequest {
+                kind: ServiceKind::Daemon,
+                binary_path: hogman_bin.clone(),
+                hostd_config: None,
+            },
+        )
+        .expect_err("must refuse overwriting symlink plist");
+        assert!(sym_err.to_string().contains("symlink"), "{sym_err}");
+        assert_eq!(std::fs::read(&decoy).unwrap(), b"keep");
+        std::fs::remove_file(&plist_file).unwrap();
+    }
+
+    // Uninstall removes hostd plist cleanly.
+    let un_runner = MockRunner::with_outputs(vec![MockRunner::ok("")]);
+    let un = uninstall_service(&env, &un_runner, ServiceKind::Hostd).unwrap();
+    assert!(un.removed);
+    assert!(!agents_dir.join("network.hogman.hostd.plist").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn systemd_unit_rendering_lifecycle_and_quiet_skip_without_user_bus() {
+    let tmp = make_temp_dir("systemd");
+    let bin_dir = tmp.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let hogman_bin = create_test_binary(&bin_dir, "hogman", 0o755);
+    let hostd_bin = create_test_binary(&bin_dir, "hogman-hostd", 0o755);
+    let unit_dir = tmp.join("systemd-user");
+    let state_dir = tmp.join("state");
+
+    // Escaping tests.
+    assert_eq!(
+        escape_systemd_arg("a", "/usr/local/bin/hogman").unwrap(),
+        "/usr/local/bin/hogman"
+    );
+    assert_eq!(
+        escape_systemd_arg("a", "/opt/my app/100%/hog\"man").unwrap(),
+        "\"/opt/my app/100%%/hog\\\"man\""
+    );
+    assert_eq!(
+        escape_systemd_arg("a", "/opt/$HOME/bin/${USER}/hogman").unwrap(),
+        "\"/opt/$$HOME/bin/$${USER}/hogman\""
+    );
+    assert!(escape_systemd_arg("a", "bad\narg").is_err());
+    assert!(escape_systemd_arg("a", "bad\rarg").is_err());
+    assert!(escape_systemd_arg("a", "bad\0arg").is_err());
+
+    let unit_preview = render_systemd_unit(
+        ServiceKind::Daemon,
+        &["/usr/local/bin/hogman".to_owned(), "daemon".to_owned()],
+    )
+    .unwrap();
+    assert!(unit_preview.contains("UMask=0077"));
+    assert!(unit_preview.contains("NoNewPrivileges=yes"));
+    assert!(unit_preview.contains("PrivateTmp=yes"));
+    assert!(unit_preview.contains("Restart=on-failure"));
+    assert!(unit_preview.contains("RestartSec=5"));
+
+    // 1. Quiet skip when systemd --user is unavailable (e.g. minimal container/CI).
+    let env_headless = ServiceEnv {
+        platform: ServicePlatform::Systemd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: state_dir.clone(),
+        service_dir_override: Some(unit_dir.clone()),
+        uid: Some(1000),
+    };
+    let no_systemd = MockRunner::with_outputs(vec![MockRunner::err(
+        1,
+        "Failed to connect to bus: No medium found",
+    )]);
+    let skip_out = install_service(
+        &env_headless,
+        &no_systemd,
+        &ServiceInstallRequest {
+            kind: ServiceKind::Daemon,
+            binary_path: hogman_bin.clone(),
+            hostd_config: None,
+        },
+    )
+    .expect("quiet skip must return Ok(Skipped)");
+    match skip_out {
+        ServiceInstallOutcome::Skipped { hint, .. } => {
+            assert_eq!(
+                hint,
+                "systemd --user is not available here; run 'hogman daemon' in the foreground when needed."
+            );
+        }
+        other => panic!("expected Skipped, got {other:?}"),
+    }
+    assert!(
+        !unit_dir.join(systemd_unit_name(ServiceKind::Daemon)).exists(),
+        "skipped install must not leave unit files behind"
+    );
+
+    // 2. Full install + status + uninstall when user systemd bus is active.
+    let env_active = ServiceEnv {
+        xdg_runtime_dir: Some(tmp.join("run")),
+        ..env_headless
+    };
+    let ok_runner = MockRunner::with_outputs(vec![
+        MockRunner::ok("PATH=/usr/bin"), // show-environment
+        MockRunner::ok(""),              // daemon-reload
+        MockRunner::ok(""),              // enable --now
+    ]);
+    let inst = install_service(
+        &env_active,
+        &ok_runner,
+        &ServiceInstallRequest {
+            kind: ServiceKind::Hostd,
+            binary_path: hostd_bin,
+            hostd_config: None,
+        },
+    )
+    .expect("install systemd hostd");
+    let expected_wants = systemd::wants_symlink_path(&env_active, ServiceKind::Hostd).unwrap();
+    assert!(matches!(
+        inst,
+        ServiceInstallOutcome::Installed {
+            started: true,
+            wants_symlink_path: Some(ref w),
+            ..
+        } if w == &expected_wants.display().to_string()
+    ));
+    let hostd_unit_path = unit_dir.join("hogman-hostd.service");
+    let hostd_unit_text = std::fs::read_to_string(&hostd_unit_path).unwrap();
+    assert!(hostd_unit_text.contains("serve --config"));
+    assert!(hostd_unit_text.contains("ConditionPathExists="));
+    assert!(hostd_unit_text.contains("hostd.json"));
+    assert!(hostd_unit_text.contains("UMask=0077"));
+
+    // Also install daemon unit and verify `--state-dir` is always baked into ExecStart!
+    let daemon_runner = MockRunner::with_outputs(vec![
+        MockRunner::ok("PATH=/usr/bin"),
+        MockRunner::ok(""),
+        MockRunner::ok(""),
+    ]);
+    install_service(
+        &env_active,
+        &daemon_runner,
+        &ServiceInstallRequest {
+            kind: ServiceKind::Daemon,
+            binary_path: hogman_bin.clone(),
+            hostd_config: None,
+        },
+    )
+    .expect("install systemd daemon");
+    let daemon_unit_text =
+        std::fs::read_to_string(unit_dir.join("hogman-daemon.service")).unwrap();
+    assert!(daemon_unit_text.contains("--state-dir"));
+    assert!(daemon_unit_text.contains("daemon"));
+    assert!(!daemon_unit_text.contains("ConditionPathExists="));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&hostd_unit_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644, "systemd unit must be 0644");
+    }
+
+    let status_runner = MockRunner::with_outputs(vec![
+        MockRunner::ok("PATH=/usr/bin"),
+        MockRunner::ok("active\nenabled\n7777\n"),
+    ]);
+    let st = service_status(&env_active, &status_runner, ServiceKind::Hostd).unwrap();
+    assert!(st.installed && st.running && st.enabled);
+    assert_eq!(st.pid, Some(7777));
+
+    let un_runner = MockRunner::with_outputs(vec![
+        MockRunner::ok("PATH=/usr/bin"),
+        MockRunner::ok(""),
+        MockRunner::ok(""),
+    ]);
+    let un = uninstall_service(&env_active, &un_runner, ServiceKind::Hostd).unwrap();
+    assert!(un.removed);
+    assert!(!hostd_unit_path.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn windows_schtasks_uses_direct_argv_without_cmd_or_elevation() {
+    let tmp = make_temp_dir("windows");
+    let bin_dir = tmp.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let hogman_bin = create_test_binary(&bin_dir, "hogman", 0o755);
+
+    assert_eq!(windows_task_name(ServiceKind::Daemon), r"\HogmanDaemon");
+    assert_eq!(windows_task_name(ServiceKind::Hostd), r"\HogmanHostd");
+    assert_eq!(
+        format_schtasks_command(&[
+            r"C:\Program Files\hogman\hogman.exe".to_owned(),
+            "--state-dir".to_owned(),
+            r"C:\ProgramData\hogman\state\".to_owned(),
+            "daemon".to_owned(),
+        ])
+        .unwrap(),
+        r#""C:\Program Files\hogman\hogman.exe" --state-dir "C:\ProgramData\hogman\state\\" daemon"#
+    );
+    assert_eq!(
+        format_schtasks_command(&[
+            r"C:\hogman\hogman.exe".to_owned(),
+            r"C:\trailing\\".to_owned(),
+        ])
+        .unwrap(),
+        r#""C:\hogman\hogman.exe" "C:\trailing\\\\""#
+    );
+    assert!(format_schtasks_command(&["C:\\bad\"quote\\hogman.exe".to_owned()]).is_err());
+    assert!(format_schtasks_command(&["C:\\bad\nline\\hogman.exe".to_owned()]).is_err());
+
+    let env = ServiceEnv {
+        platform: ServicePlatform::Windows,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: tmp.join("state"),
+        service_dir_override: None,
+        uid: None,
+    };
+
+    let runner = MockRunner::with_outputs(vec![MockRunner::ok(""), MockRunner::ok("")]);
+    let inst = install_service(
+        &env,
+        &runner,
+        &ServiceInstallRequest {
+            kind: ServiceKind::Daemon,
+            binary_path: hogman_bin,
+            hostd_config: None,
+        },
+    )
+    .expect("install windows scheduled task");
+    assert!(matches!(inst, ServiceInstallOutcome::Installed { started: true, .. }));
+
+    let calls = runner.recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "schtasks.exe");
+    assert!(!calls[0].1.iter().any(|a| a.eq_ignore_ascii_case("cmd") || a == "/c"));
+    assert!(!calls[0].1.iter().any(|a| a.eq_ignore_ascii_case("HIGHEST")));
+    assert!(calls[0].1.contains(&"ONLOGON".to_owned()));
+    assert!(calls[0].1.contains(&r"\HogmanDaemon".to_owned()));
+    let tr_idx = calls[0]
+        .1
+        .iter()
+        .position(|a| a == "/TR")
+        .expect("/TR present");
+    assert!(
+        calls[0].1[tr_idx + 1].contains("--state-dir"),
+        "Windows /TR must always bake --state-dir: {}",
+        calls[0].1[tr_idx + 1]
+    );
+    assert_eq!(calls[1].0, "schtasks.exe");
+    assert_eq!(calls[1].1, vec!["/Run", "/TN", r"\HogmanDaemon"]);
+
+    let status_runner = MockRunner::with_outputs(vec![MockRunner::ok(
+        "TaskName: \\HogmanDaemon\nStatus: Running\n",
+    )]);
+    let st = service_status(&env, &status_runner, ServiceKind::Daemon).unwrap();
+    assert!(st.installed && st.running && st.enabled);
+
+    let un_runner = MockRunner::with_outputs(vec![MockRunner::ok(""), MockRunner::ok("")]);
+    let un = uninstall_service(&env, &un_runner, ServiceKind::Daemon).unwrap();
+    assert!(un.removed);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn b6_systemd_uninstall_unlinks_wants_symlink_and_warns_when_systemctl_fails_or_bus_unreachable() {
+    let tmp = make_temp_dir("b6-systemd-uninstall");
+    let unit_dir = tmp.join("systemd-user");
+    let wants_dir = unit_dir.join("default.target.wants");
+    std::fs::create_dir_all(&wants_dir).unwrap();
+
+    let env_bus_down = ServiceEnv {
+        platform: ServicePlatform::Systemd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: tmp.join("state"),
+        service_dir_override: Some(unit_dir.clone()),
+        uid: Some(1000),
+    };
+
+    // Case 1: User systemd bus unreachable -> uninstall STILL unlinks wants symlink & unit file,
+    // and surfaces an explicit warning rather than claiming "disabled and removed".
+    let daemon_unit = unit_dir.join("hogman-daemon.service");
+    let daemon_wants = wants_dir.join("hogman-daemon.service");
+    std::fs::write(&daemon_unit, b"[Unit]\nDescription=test\n").unwrap();
+    std::os::unix::fs::symlink(&daemon_unit, &daemon_wants).unwrap();
+
+    let down_runner = MockRunner::with_outputs(vec![MockRunner::err(
+        1,
+        "Failed to connect to bus: No medium found",
+    )]);
+    let out_down = uninstall_service(&env_bus_down, &down_runner, ServiceKind::Daemon)
+        .expect("uninstall succeeds while surfacing warning");
+    assert!(out_down.removed);
+    assert!(!daemon_unit.exists(), "unit file must be removed");
+    assert!(
+        std::fs::symlink_metadata(&daemon_wants).is_err(),
+        "default.target.wants symlink MUST be unlinked even when systemd bus is unreachable"
+    );
+    assert!(
+        !out_down.warnings.is_empty(),
+        "must record warning when systemd bus is unreachable"
+    );
+    assert!(
+        !out_down.detail.starts_with("disabled and removed"),
+        "must NEVER claim 'disabled and removed' when bus is unreachable: {}",
+        out_down.detail
+    );
+
+    // Case 2: Systemd bus reachable, but `systemctl --user disable --now` fails -> still unlinks
+    // wants symlink & unit file and surfaces an explicit warning!
+    let hostd_unit = unit_dir.join("hogman-hostd.service");
+    let hostd_wants = wants_dir.join("hogman-hostd.service");
+    std::fs::write(&hostd_unit, b"[Unit]\nDescription=test\n").unwrap();
+    std::os::unix::fs::symlink(&hostd_unit, &hostd_wants).unwrap();
+
+    let env_bus_up = ServiceEnv {
+        xdg_runtime_dir: Some(tmp.join("run")),
+        ..env_bus_down
+    };
+    let fail_disable_runner = MockRunner::with_outputs(vec![
+        MockRunner::ok("PATH=/usr/bin"),               // show-environment
+        MockRunner::err(1, "Unit failed to disable"),  // disable --now fails!
+        MockRunner::ok(""),                            // daemon-reload
+    ]);
+    let out_fail = uninstall_service(&env_bus_up, &fail_disable_runner, ServiceKind::Hostd)
+        .expect("uninstall succeeds while surfacing disable warning");
+    assert!(out_fail.removed);
+    assert!(!hostd_unit.exists());
+    assert!(std::fs::symlink_metadata(&hostd_wants).is_err());
+    assert!(
+        out_fail
+            .warnings
+            .iter()
+            .any(|w| w.contains("disable --now")),
+        "expected disable warning, got {:?}",
+        out_fail.warnings
+    );
+    assert!(
+        !out_fail.detail.starts_with("disabled and removed"),
+        "must NEVER claim 'disabled and removed' when disable failed: {}",
+        out_fail.detail
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn c2_windows_sddl_security_verifier_and_tr_escaping_and_verbatim_prefix() {
+    let me = "S-1-5-21-1000-2000-3000-1001";
+    let foreign = "S-1-5-21-1000-2000-3000-1002";
+
+    // 1. Safe owner (current user, SYSTEM, Administrators, TrustedInstaller) + read-only Users/Everyone passes!
+    let safe_user = format!(
+        "O:{me}G:DUD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;{me})(A;ID;0x1200a9;;;BU)"
+    );
+    verify_windows_sddl_security(&safe_user, me, false).expect("safe user-owned binary must pass");
+
+    let safe_program_files = format!(
+        "O:{WINDOWS_TRUSTED_INSTALLER_SID}G:SYD:PAI(A;OICI;FA;;;{WINDOWS_TRUSTED_INSTALLER_SID})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;GRGX;;;WD)(A;OICIIO;GA;;;CO)"
+    );
+    verify_windows_sddl_security(&safe_program_files, me, false)
+        .expect("standard Program Files TrustedInstaller + Users RX SDDL must pass");
+
+    let safe_admin = "O:BAG:SYD:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FR;;;AU)";
+    verify_windows_sddl_security(safe_admin, me, false)
+        .expect("Admin-owned with AU file-read only must pass");
+
+    // 2. Untrusted/foreign owner SID rejected!
+    let foreign_owner = format!("O:{foreign}G:DUD:P(A;;FA;;;SY)(A;;FA;;;BA)");
+    assert!(
+        verify_windows_sddl_security(&foreign_owner, me, false).is_err(),
+        "foreign owner SID must be rejected"
+    );
+
+    // 3. Missing owner rejected when allow_missing_owner=false, allowed when true.
+    let no_owner = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+    assert!(verify_windows_sddl_security(no_owner, me, false).is_err());
+    verify_windows_sddl_security(no_owner, me, true).expect("allow_missing_owner=true passes");
+
+    // 4. Missing / empty / NO_DACL rejected!
+    assert!(verify_windows_sddl_security(&format!("O:{me}G:DU"), me, false).is_err());
+    assert!(verify_windows_sddl_security(&format!("O:{me}D:P"), me, false).is_err());
+    assert!(verify_windows_sddl_security(&format!("O:{me}D:NO_DACL"), me, false).is_err());
+
+    // 5. Everyone (WD / S-1-1-0) with GW / FA / 0x00040000 (WRITE_DAC) rejected!
+    for bad_right in ["GW", "FA", "0x00040000", "0x10000000", "0x40000000"] {
+        let sddl = format!("O:{me}D:P(A;;FA;;;{me})(A;;{bad_right};;;WD)");
+        assert!(
+            verify_windows_sddl_security(&sddl, me, false).is_err(),
+            "Everyone with {bad_right} must be rejected"
+        );
+    }
+    let wd_sid = format!("O:{me}D:P(A;;FA;;;{me})(A;;0x00080000;;;S-1-1-0)");
+    assert!(verify_windows_sddl_security(&wd_sid, me, false).is_err());
+
+    // 6. Users (BU / S-1-5-32-545) with FW / WD / WO / SD / CC / DC / LC / RP / LCRC / RPRC / WP / SW / hex write bits rejected!
+    for bad_right in [
+        "FW",
+        "WD",
+        "WO",
+        "SD",
+        "CC",
+        "DC",
+        "LC",
+        "RP",
+        "LCRC",
+        "RPRC",
+        "DT",
+        "CR",
+        "WP",
+        "SW",
+        "0x00000002",
+        "0x00000004",
+        "0x00000010",
+        "0x00000040",
+        "0x00000100",
+        "0x00010000",
+    ] {
+        let sddl = format!("O:{me}D:P(A;;FA;;;{me})(A;;{bad_right};;;BU)");
+        assert!(
+            verify_windows_sddl_security(&sddl, me, false).is_err(),
+            "Users (BU) with {bad_right} must be rejected"
+        );
+    }
+
+    // 6b. Callback object allow ACE (`ZA`) MUST be enforced as an Allow ACE!
+    let za_write = format!("O:{me}D:P(A;;FA;;;{me})(ZA;;FW;;;BU)");
+    assert!(
+        verify_windows_sddl_security(&za_write, me, false).is_err(),
+        "ZA callback object allow ACE with write rights MUST be rejected"
+    );
+    let za_lcrc = format!("O:{me}D:P(A;;FA;;;{me})(ZA;;LCRC;;;WD)");
+    assert!(
+        verify_windows_sddl_security(&za_lcrc, me, false).is_err(),
+        "ZA callback object allow ACE with LCRC MUST be rejected"
+    );
+    let za_ro = format!("O:{me}D:P(A;;FA;;;{me})(ZA;;FRFX;;;BU)");
+    verify_windows_sddl_security(&za_ro, me, false)
+        .expect("ZA callback object allow ACE with read/execute only passes");
+
+    // 6c. Creator Owner (`CO`) `IO` flag MUST be parsed in exact 2-char chunks (no substring false-positive)!
+    let co_fake_io = format!("O:{me}D:P(A;;FA;;;{me})(A;XIOY;GA;;;CO)");
+    assert!(
+        verify_windows_sddl_security(&co_fake_io, me, false).is_err(),
+        "CO ACE with 'IO' straddling 2-char flag boundary ('XIOY') MUST be rejected"
+    );
+    let co_no_io = format!("O:{me}D:P(A;;FA;;;{me})(A;OICI;GA;;;CO)");
+    assert!(
+        verify_windows_sddl_security(&co_no_io, me, false).is_err(),
+        "CO ACE without IO flag MUST be rejected"
+    );
+
+    // 7. Authenticated Users (AU / S-1-5-11) with GA / modify rejected!
+    for bad_sddl in [
+        format!("O:{me}D:P(A;;FA;;;{me})(A;;GA;;;AU)"),
+        format!("O:{me}D:P(A;;FA;;;{me})(OA;;0x001301bf;;;S-1-5-11)"),
+    ] {
+        assert!(
+            verify_windows_sddl_security(&bad_sddl, me, false).is_err(),
+            "Authenticated Users write/GA ACE must be rejected: {bad_sddl}"
+        );
+    }
+
+    // 8. Foreign user SID granted write access rejected!
+    let foreign_write = format!("O:{me}D:P(A;;FA;;;{me})(A;;FW;;;{foreign})");
+    assert!(verify_windows_sddl_security(&foreign_write, me, false).is_err());
+
+    // 9. Windows verbatim `\\?\` prefix stripping AND `%` rejection in `/TR`!
+    assert_eq!(
+        strip_windows_verbatim_prefix_str(r"\\?\C:\Program Files\hogman\hogman.exe"),
+        r"C:\Program Files\hogman\hogman.exe"
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix_str(r"\\?\UNC\filesrv\share\hogman.exe"),
+        r"\\filesrv\share\hogman.exe"
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix_str("/usr/local/bin/hogman"),
+        "/usr/local/bin/hogman"
+    );
+    assert_eq!(
+        format_schtasks_command(&[
+            r"\\?\C:\Program Files\hogman\hogman.exe".to_owned(),
+            "--state-dir".to_owned(),
+            r"\\?\C:\ProgramData\hogman\state".to_owned(),
+            "daemon".to_owned(),
+        ])
+        .unwrap(),
+        r#""C:\Program Files\hogman\hogman.exe" --state-dir "C:\ProgramData\hogman\state" daemon"#
+    );
+    assert!(
+        format_schtasks_command(&[r"C:\ProgramData\%USERNAME%\hogman.exe".to_owned()]).is_err(),
+        "Windows /TR MUST reject '%' to prevent Task Scheduler %VAR% expansion"
+    );
+    assert!(
+        format_schtasks_command(&[
+            r"C:\hogman\hogman.exe".to_owned(),
+            "--state-dir".to_owned(),
+            r"C:\ProgramData\100%\state".to_owned(),
+        ])
+        .is_err()
+    );
+}

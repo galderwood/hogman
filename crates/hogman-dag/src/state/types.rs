@@ -31,6 +31,13 @@ pub trait EntryVerifier {
 
     /// Validates whether `wrap_alg` is supported by this verifier.
     fn check_wrap_alg_supported(&self, wrap_alg: WrapAlg) -> Result<()>;
+
+    /// Returns the current Unix timestamp (seconds) for time-aware verification hooks.
+    fn current_unix_secs(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    }
 }
 
 /// Default production V2.0 verifier: strictly enforces Ed25519 `verify_strict`
@@ -99,6 +106,9 @@ pub struct StateSnapshot {
     pub active_from_seq: u64,
     pub spine_seqs: Vec<u64>,
     pub checkpoint: Option<Arc<ActiveCheckpoint>>,
+    pub last_spine_seq: u64,
+    pub last_spine_hash: EntryHash,
+    pub prefix_chain_hash: EntryHash,
 }
 
 impl StateSnapshot {

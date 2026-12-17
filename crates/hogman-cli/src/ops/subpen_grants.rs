@@ -298,8 +298,7 @@ pub async fn grant_subpen_admin(
     let hydrated_dir = hydrated.snapshot;
     let hydrated_dir_seq = hydrated.dir_seq;
     store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.head_seq = state.head_seq();
-        updated_rec.head_hash = state.head_hash();
+        updated_rec.record_verified_authority_head(&state);
         if (updated_rec.owner_epoch, updated_rec.gmk_epoch)
             == (state.owner_epoch(), state.gmk_epoch())
             && hydrated_dir_seq >= updated_rec.directory_seq
@@ -574,8 +573,7 @@ pub async fn issue_cert_grant(
 
     let auto_renew_enabled = auto_renew;
     store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.head_seq = state.head_seq();
-        updated_rec.head_hash = state.head_hash();
+        updated_rec.record_verified_authority_head(&state);
         updated_rec.owner_epoch = state.owner_epoch();
         if let Some(hydrated) = hydrated_opt
             && (updated_rec.owner_epoch, updated_rec.gmk_epoch)
@@ -686,8 +684,7 @@ pub async fn revoke_cert_grant(
     }
 
     store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.head_seq = state.head_seq();
-        updated_rec.head_hash = state.head_hash();
+        updated_rec.record_verified_authority_head(&state);
         updated_rec.owner_epoch = state.owner_epoch();
         updated_rec.remove_auto_renew_for_grant(&grant_id);
         Ok(())

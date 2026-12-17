@@ -11,7 +11,7 @@ mod ops;
 mod records;
 mod revocation_ack;
 
-pub use checkpoint::CheckpointBlob;
+pub use checkpoint::{CheckpointBlob, genesis_prefix_chain_hash, next_prefix_chain_hash};
 pub use entry::{SignedLogEntry, UnsignedLogEntry};
 pub use ops::{
     AddDeviceOp, EmitCheckpointOp, GenesisOp, GrantSubPenAdminOp, IssueCertGrantOp, LogOp,

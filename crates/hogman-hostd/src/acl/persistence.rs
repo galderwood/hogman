@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 
 use hogman_dag::{
-    AuthorityState, CanonicalCbor, CheckpointBlob, Ed25519PublicKey, EntryHash, LogOp,
-    SignedLogEntry,
+    AuthorityState, CanonicalCbor, CheckpointBlob, Ed25519PublicKey, EntryHash, GrantId, LogOp,
+    SigAlg, SignedLogEntry, WrapAlg,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,27 @@ pub struct PersistedAuthorityLog {
     /// Monotonic high-water `owner_epoch` floor (`>= 1`, never lowered, `#4324 #3`).
     #[serde(default = "default_persisted_min_owner_epoch")]
     pub min_owner_epoch: u64,
+    /// Cumulative rolling BLAKE3 prefix commitment at the persisted head entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_chain_hash: Option<EntryHash>,
+    /// Monotonic high-water `owner_epoch` observed on a verified `FreshnessAttestation` (`M1`).
+    #[serde(default)]
+    pub max_attestation_owner_epoch: u64,
+    /// Monotonic high-water `recovery_epoch` observed on a verified `FreshnessAttestation` (`M1`).
+    #[serde(default)]
+    pub max_attestation_recovery_epoch: u64,
+    /// Monotonic minimum signature algorithm floor observed across this pen's history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_sig_alg: Option<SigAlg>,
+    /// Monotonic minimum wrap algorithm floor observed across this pen's history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wrap_alg: Option<WrapAlg>,
+    /// Revoked device public keys observed at head_seq within min_owner_epoch.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub revoked_pubkeys: BTreeSet<Ed25519PublicKey>,
+    /// Revoked CertGrant IDs observed at head_seq within min_owner_epoch.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub revoked_grants: BTreeSet<GrantId>,
 }
 
 /// Loads a verified [`AuthorityState`], retained checkpoint blobs, and the effective
@@ -333,12 +354,20 @@ pub(super) fn build_persisted_authority_log(
         }
     }
 
+    let att = state.latest_freshness_attestation();
     Ok(PersistedAuthorityLog {
         entries_cbor_hex,
         checkpoints_cbor_hex,
         pinned_genesis_hash: Some(state.genesis_hash()),
         pinned_pk_owner: Some(state.genesis_pk_owner()),
         min_owner_epoch: min_owner_epoch.max(state.owner_epoch()).max(1),
+        prefix_chain_hash: Some(state.prefix_chain_hash()),
+        max_attestation_owner_epoch: att.owner_epoch.max(state.owner_epoch()),
+        max_attestation_recovery_epoch: att.recovery_epoch.max(state.recovery_epoch()),
+        min_sig_alg: Some(state.min_sig_alg()),
+        min_wrap_alg: Some(state.min_wrap_alg()),
+        revoked_pubkeys: state.revoked_pubkeys().clone(),
+        revoked_grants: state.revoked_grants().clone(),
     })
 }
 
@@ -358,17 +387,31 @@ fn extract_pin_record(persisted: &PersistedAuthorityLog) -> Result<AuthorityPinR
     })?;
     let head_entry = SignedLogEntry::from_canonical_cbor(&last_bytes)?;
     let head_hash = head_entry.entry_hash()?;
+    let min_owner_epoch = persisted
+        .min_owner_epoch
+        .max(head_entry.body.owner_epoch)
+        .max(1);
     let candidate = AuthorityPinRecord {
         version: AUTHORITY_PIN_VERSION,
         group_id: head_entry.body.group_id,
         pinned_genesis_hash,
         pinned_pk_owner,
-        min_owner_epoch: persisted
-            .min_owner_epoch
-            .max(head_entry.body.owner_epoch)
-            .max(1),
+        min_owner_epoch,
         head_seq: head_entry.body.seq,
         head_hash,
+        head_is_checkpoint: matches!(head_entry.body.op, LogOp::EmitCheckpoint(_)),
+        prefix_chain_hash: persisted.prefix_chain_hash,
+        max_attestation_owner_epoch: persisted
+            .max_attestation_owner_epoch
+            .max(min_owner_epoch),
+        max_attestation_recovery_epoch: persisted
+            .max_attestation_recovery_epoch
+            .max(head_entry.body.recovery_epoch)
+            .max(1),
+        min_sig_alg: persisted.min_sig_alg,
+        min_wrap_alg: persisted.min_wrap_alg,
+        revoked_pubkeys: persisted.revoked_pubkeys.clone(),
+        revoked_grants: persisted.revoked_grants.clone(),
     };
     candidate.validate()?;
     Ok(candidate)

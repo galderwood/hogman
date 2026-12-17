@@ -213,6 +213,7 @@ fn base_test_config(key_hex: &str) -> HostdConfig {
         authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
+        pen_slug_binding: None,
         registry_watch: Some(RegistryWatchConfig {
             registry_url: Url::parse("https://registry.example").unwrap(),
             initial_backoff_ms: 1_000,
@@ -230,6 +231,7 @@ fn base_test_config(key_hex: &str) -> HostdConfig {
         max_requests_per_share: DEFAULT_MAX_REQUESTS_PER_SHARE,
         tls_handshake_timeout_ms: 5_000,
         http_header_timeout_ms: 10_000,
+        config_path: None,
     }
 }
 
@@ -1480,4 +1482,54 @@ fn wildcard_self_listener_blocks_rfc1918_and_ula_web_and_game_targets() {
     assert!(validate_web_target("http://192.168.1.50:8080", &policy).is_ok());
     assert!(validate_web_target("http://[fd00::1]:8080", &policy).is_ok());
     assert!(validate_game_target("udp", "192.168.1.50:25565", &policy).is_ok());
+}
+
+#[test]
+fn hostd_config_validates_pen_slug_binding_and_round_trips_json() {
+    use hogman_dag::{Ed25519SecretKey, PenSlugBinding, sign_pen_slug_binding};
+
+    let key_hex = hex::encode([0x66u8; 32]);
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let mut cfg = base_test_config(&key_hex);
+    let binding = sign_pen_slug_binding(&owner_sk, cfg.group_id, 1, "myfarm").unwrap();
+
+    cfg.pen_slug_binding = Some(binding.clone());
+    cfg.validate()
+        .expect("valid pen_slug_binding matching group_id must pass HostdConfig::validate");
+
+    // JSON round-trip preserves pen_slug_binding cleanly.
+    let json_str = serde_json::to_string(&cfg).unwrap();
+    let parsed: HostdConfig = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(parsed.pen_slug_binding, Some(binding.clone()));
+
+    // Wrong group_id fails closed.
+    let mut wrong_gid = cfg.clone();
+    wrong_gid.pen_slug_binding.as_mut().unwrap().group_id = GroupId([0x99; 32]);
+    assert!(wrong_gid.validate().is_err());
+
+    // Zero owner_epoch fails closed.
+    let mut zero_ep = cfg.clone();
+    zero_ep.pen_slug_binding.as_mut().unwrap().owner_epoch = 0;
+    assert!(zero_ep.validate().is_err());
+
+    // Invalid pen_slug (newline / uppercase / empty) fails closed.
+    for bad_slug in ["", "MYFARM", "bad\nslug", "bad--slug"] {
+        let mut bad = cfg.clone();
+        bad.pen_slug_binding.as_mut().unwrap().pen_slug = bad_slug.to_owned();
+        assert!(
+            bad.validate().is_err(),
+            "invalid pen_slug {bad_slug:?} MUST fail HostdConfig::validate"
+        );
+    }
+
+    // Truncated signature fails closed.
+    let mut bad_sig = cfg.clone();
+    bad_sig
+        .pen_slug_binding
+        .as_mut()
+        .unwrap()
+        .signature
+        .truncate(32);
+    assert!(bad_sig.validate().is_err());
+    let _: PenSlugBinding = binding;
 }

@@ -10,6 +10,7 @@ mod hostd_config;
 mod invite;
 mod local_shares_io;
 mod membership;
+mod recovery;
 mod resolve;
 mod share_resolve;
 mod share_target_validation;
@@ -53,14 +54,17 @@ pub use cert_status::{
     poll_share_cert_status, sanitize_cert_status_error, sanitize_rate_limit_scope,
 };
 pub use directory::{
-    AddShareOutcome, ListedShare, PublishDirectoryOutcome, RemoveShareOutcome, add_share,
-    list_shares, publish_directory, remove_share,
+    AddShareOutcome, ListedShare, PublishDirectoryOutcome, RemoveShareOutcome, SetPenRelaysOutcome,
+    add_share, list_shares, publish_directory, remove_share, set_pen_relays,
 };
 pub use host_shares::{
     PublishHostShareOutcome, PublishHostShareRequest, PublishShareTarget, RemoveHostShareOutcome,
     default_hostd_pid_path, default_shares_file_path, publish_host_share, remove_host_share,
 };
-pub use hostd_config::{InitHostdConfigOutcome, InitHostdConfigRequest, init_hostd_config};
+pub use hostd_config::{
+    InitHostdConfigOutcome, InitHostdConfigRequest, init_hostd_config,
+    refresh_hostd_config_pen_slug_binding, strip_stale_hostd_config_pen_slug_binding,
+};
 pub use invite::{CreateInviteOutcome, SAS_VERIFY_CODE_WARNING, create_invite};
 pub use local_shares_io::{
     HostdSignalOutcome, load_local_shares_file_optional, pid_lock_path, save_local_shares_file,
@@ -68,6 +72,10 @@ pub use local_shares_io::{
 };
 pub use membership::{
     KickDeviceOutcome, format_device_fingerprint, kick_device, prepare_kick_targets,
+};
+pub use recovery::{
+    mint_and_store_freshness_attestation, mint_freshness_attestation_for_state,
+    sign_rotate_owner_cutover_artifacts, sign_rotate_recovery_freshness,
 };
 pub use resolve::{
     PenTarget, ResolveDeviceOpts, ResolvedDeviceCandidate, ResolvedDeviceMatch,
@@ -233,6 +241,68 @@ pub fn load_verified_pen_gmk(
         );
     }
     Ok(gmk)
+}
+
+/// Formats a relay [`Url`] into its canonical string form (trimming a lone root trailing `/`
+/// so `"https://relay.example/"` normalizes to `"https://relay.example"`).
+pub fn canonical_relay_url_str(url: &Url) -> String {
+    let raw = url.as_str();
+    if url.path() == "/" && url.query().is_none() && url.fragment().is_none() {
+        raw.trim_end_matches('/').to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Strictly validates and deduplicates HTTPS DNS relay URLs for embedding inside an
+/// owner-signed [`hogman_dag::DirectorySnapshot::allowed_relay_urls`] (`L4`, `D-56`).
+///
+/// Fails closed (zero silent drops or truncation) if `relays.len() > MAX_DIRECTORY_RELAY_URLS` (8),
+/// if any URL fails [`hogman_dag::validate_relay_url`], or if duplicate URLs exist after
+/// case/trailing-slash normalization.
+pub fn collect_directory_relay_urls(relays: &[Url]) -> anyhow::Result<Vec<String>> {
+    if relays.len() > hogman_dag::MAX_DIRECTORY_RELAY_URLS {
+        bail!(
+            "too many relay URLs: got {}, maximum allowed is {}",
+            relays.len(),
+            hogman_dag::MAX_DIRECTORY_RELAY_URLS
+        );
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(relays.len());
+    for url in relays {
+        let s = canonical_relay_url_str(url);
+        hogman_dag::validate_relay_url(&s)
+            .with_context(|| format!("invalid owner-signed relay URL {s:?}"))?;
+        let norm = s.to_ascii_lowercase();
+        let norm = norm.trim_end_matches('/').to_owned();
+        if !seen.insert(norm) {
+            bail!("duplicate relay URL {s:?}");
+        }
+        out.push(s);
+    }
+    Ok(out)
+}
+
+/// Prioritizes an advisory `pinned_relay_url` hint ONLY when it is already a member of the
+/// validated `relays` slice; logs a warning and ignores any untrusted hint outside `relays` (`L4`).
+pub fn apply_pinned_relay_hint(relays: &mut [Url], pinned_relay_url: &str) {
+    let hint = pinned_relay_url.trim().trim_end_matches('/');
+    if hint.is_empty() || relays.is_empty() {
+        return;
+    }
+    if let Some(pos) = relays
+        .iter()
+        .position(|u| canonical_relay_url_str(u).trim_end_matches('/') == hint)
+    {
+        if pos > 0 {
+            relays[..=pos].rotate_right(1);
+        }
+    } else {
+        tracing::warn!(
+            "ignoring unsigned registry pinned_relay_url not present in owner-signed allowed_relay_urls"
+        );
+    }
 }
 
 /// Parses and validates a list of relay URLs against the HTTPS / loopback-only policy.

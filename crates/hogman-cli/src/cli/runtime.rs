@@ -2,6 +2,7 @@
 //! `daemon`, `admin`, `native-host`, `game`, and `doctor`.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +22,7 @@ use hogman_net::transport::PeerEndpointAddr;
 use crate::admin_ui::{
     AdminUiConfig, AdminUiServer, DEFAULT_PAIRING_TTL, TerminalOwnerConfirmGate,
 };
+use crate::browser_setup::BrowserSetupEnv;
 use crate::daemon::{
     DaemonConfig, DaemonRuntime, LiveAdminActionExecutor, build_admin_dashboard_snapshot,
 };
@@ -30,10 +32,11 @@ use crate::game_client::{
     GameProtocol, GameTunnelConfig, LiveHostActivityMonitor, verify_game_host_active,
 };
 use crate::native_host::{
-    DaemonSnapshotSource, NativeHostSnapshot, chrome_native_manifest_json,
-    firefox_native_manifest_json, run_native_host_loop,
+    AllowedOrigins, DaemonSnapshotSource, NativeHostSnapshot, chrome_native_manifest_json,
+    firefox_native_manifest_json, run_native_host_loop, verify_browser_caller_origin,
 };
 use crate::ops::{parse_pen_target, resolve_game_share, resolve_pen, unix_now_secs};
+use crate::service::ServiceEnv;
 use crate::state::{
     ClientStore, LocalFileKeychain, PenClientRecord, bump_admin_logout_epoch,
     validate_control_plane_url,
@@ -297,11 +300,21 @@ pub(super) async fn run_doctor_cmd(
     proxy: Option<Url>,
     socket: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    let (service_env, browser_setup_env) = if ctx.using_default_state_dir {
+        (
+            Some(ServiceEnv::from_system(ctx.state_dir.clone())),
+            Some(BrowserSetupEnv::from_system(ctx.state_dir.clone())),
+        )
+    } else {
+        (None, None)
+    };
     let report = run_doctor(&DoctorConfig {
         relay_urls: relays,
         proxy_url: proxy,
         daemon_socket_path: Some(socket.unwrap_or(default_sock)),
         state_dir: Some(ctx.state_dir.clone()),
+        service_env,
+        browser_setup_env,
         allow_insecure_http: ctx.allow_insecure_http,
         ..DoctorConfig::default()
     })
@@ -355,25 +368,19 @@ pub(crate) async fn spawn_native_snapshot_watcher(
     (rx, handle)
 }
 
-pub(super) async fn run_native_host(
-    _ctx: &CliContext,
-    default_sock: PathBuf,
-    socket: Option<PathBuf>,
-    print_manifest: Option<BrowserTarget>,
-    extension_ids: Vec<String>,
-) -> anyhow::Result<()> {
-    if let Some(browser) = print_manifest {
-        let exe = std::env::current_exe()?;
-        let ids: Vec<&str> = extension_ids.iter().map(String::as_str).collect();
-        let manifest = match browser {
-            BrowserTarget::Chrome => chrome_native_manifest_json(&exe, &ids),
-            BrowserTarget::Firefox => firefox_native_manifest_json(&exe, &ids),
-        };
-        println!("{manifest}");
-        return Ok(());
-    }
+pub(super) struct NativeHostCommandArgs {
+    pub default_sock: PathBuf,
+    pub socket: Option<PathBuf>,
+    pub print_manifest: Option<BrowserTarget>,
+    pub parent_window: Option<String>,
+    #[cfg(any(test, debug_assertions))]
+    pub extension_ids: Vec<String>,
+    #[cfg(any(test, debug_assertions))]
+    pub insecure_allow_no_origin: bool,
+    pub origin_args: Vec<String>,
+}
 
-    let sock_path = socket.unwrap_or(default_sock);
+async fn run_native_host_stdio_loop(sock_path: PathBuf) -> anyhow::Result<()> {
     let cancel = CancellationToken::new();
 
     #[cfg(unix)]
@@ -407,6 +414,86 @@ pub(super) async fn run_native_host(
     let _ = watcher_task.await;
     res?;
     Ok(())
+}
+
+/// Multi-call entry point invoked when `argv[0]` names `hogman-native-host` (or `.exe`).
+///
+/// Enforces compiled-in official browser caller origin verification BEFORE touching the
+/// state directory, daemon socket, stdin, or stdout (`#4401`).
+pub async fn run_native_host_multicall(raw_args: &[OsString]) -> anyhow::Result<()> {
+    let mut parsed_args = Vec::with_capacity(raw_args.len());
+    for arg in raw_args {
+        let s = arg.to_str().ok_or_else(|| {
+            anyhow::anyhow!("unauthorized native messaging caller origin: non-UTF-8 argument")
+        })?;
+        parsed_args.push(s.to_owned());
+    }
+
+    let allowed = AllowedOrigins::for_runtime()?;
+    let _verified_origin = verify_browser_caller_origin(&parsed_args, &allowed)?;
+
+    let state_dir = match std::env::var_os("HOGMAN_STATE_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => super::default_state_dir()?,
+    };
+    let sock_path = state_dir.join("daemon.sock");
+    run_native_host_stdio_loop(sock_path).await
+}
+
+pub(super) async fn run_native_host(
+    ctx: &CliContext,
+    args: NativeHostCommandArgs,
+) -> anyhow::Result<()> {
+    if let Some(browser) = args.print_manifest {
+        let launcher_path = BrowserSetupEnv::from_system(ctx.state_dir.clone()).launcher_path()?;
+        let allowed = AllowedOrigins::official();
+        let manifest = match browser {
+            BrowserTarget::Chrome => {
+                #[cfg(any(test, debug_assertions))]
+                let ids_owned: Vec<String> = if args.extension_ids.is_empty() {
+                    allowed.chrome_ids().to_vec()
+                } else {
+                    args.extension_ids
+                };
+                #[cfg(not(any(test, debug_assertions)))]
+                let ids_owned: Vec<String> = allowed.chrome_ids().to_vec();
+                let ids: Vec<&str> = ids_owned.iter().map(String::as_str).collect();
+                chrome_native_manifest_json(&launcher_path, &ids)?
+            }
+            BrowserTarget::Firefox => {
+                #[cfg(any(test, debug_assertions))]
+                let ids_owned: Vec<String> = if args.extension_ids.is_empty() {
+                    allowed.firefox_ids().to_vec()
+                } else {
+                    args.extension_ids
+                };
+                #[cfg(not(any(test, debug_assertions)))]
+                let ids_owned: Vec<String> = allowed.firefox_ids().to_vec();
+                let ids: Vec<&str> = ids_owned.iter().map(String::as_str).collect();
+                firefox_native_manifest_json(&launcher_path, &ids)?
+            }
+        };
+        print!("{manifest}");
+        return Ok(());
+    }
+
+    let mut raw_origin_args = args.origin_args;
+    if let Some(pw) = args.parent_window {
+        raw_origin_args.push(format!("--parent-window={pw}"));
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    let skip_origin_check = args.insecure_allow_no_origin;
+    #[cfg(not(any(test, debug_assertions)))]
+    let skip_origin_check = false;
+
+    if !skip_origin_check {
+        let allowed = AllowedOrigins::for_runtime()?;
+        let _verified_origin = verify_browser_caller_origin(&raw_origin_args, &allowed)?;
+    }
+
+    let sock_path = args.socket.unwrap_or(args.default_sock);
+    run_native_host_stdio_loop(sock_path).await
 }
 
 pub(super) async fn run_daemon(

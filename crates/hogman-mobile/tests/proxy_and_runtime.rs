@@ -1122,6 +1122,8 @@ struct Layer0PenFixture {
     rec_bundle: GeneratedRecoveryBundle,
     mobile_sk: Ed25519SecretKey,
     gmk: Gmk,
+    genesis_entry: SignedLogEntry,
+    add_mobile_entry: SignedLogEntry,
     state: AuthorityState,
 }
 
@@ -1191,6 +1193,16 @@ impl Layer0PenFixture {
                 directory: dir,
                 min_sig_alg: SigAlg::Ed25519,
                 min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    pen_id,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        - 60,
+                )
+                .expect("genesis freshness"),
             })),
         }
         .sign(&sk_owner)
@@ -1229,7 +1241,9 @@ impl Layer0PenFixture {
         }
         .sign(&sk_owner)
         .expect("sign add_device");
-        state.apply_entry(add_entry, None).expect("apply add_device");
+        state
+            .apply_entry(add_entry.clone(), None)
+            .expect("apply add_device");
 
         Self {
             pen_id,
@@ -1238,6 +1252,8 @@ impl Layer0PenFixture {
             rec_bundle,
             mobile_sk,
             gmk,
+            genesis_entry,
+            add_mobile_entry: add_entry,
             state,
         }
     }
@@ -1304,6 +1320,16 @@ impl Layer0PenFixture {
                 directory: dir,
                 min_sig_alg: SigAlg::Ed25519,
                 min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                    &self.rec_bundle.sk_recovery,
+                    self.pen_id,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        - 60,
+                )
+                .expect("alt genesis freshness"),
             })),
         }
         .sign(&self.sk_owner)
@@ -1801,6 +1827,151 @@ async fn swinherd_4324_1_layer0_frozen_pen_and_genesis_pin_min_owner_epoch() {
     assert_eq!(
         verifier
             .verify_revocation(*pen.pen_id.as_bytes(), relay, "frozen-pen".to_owned())
+            .await,
+        RevocationAction::ShutdownEndpoint
+    );
+
+    let after = runtime.preserved_identity(&pen.pen_id).expect("identity");
+    assert!(after.pen_quarantined);
+    assert!(!after.has_gmk_in_memory);
+    assert!(!after.endpoint_active);
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+
+    runtime.shutdown_async().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn i127_m2_absent_device_preserves_gmk_and_keeps_running_while_revoked_and_frozen_wipe() {
+    let runtime = MobileRuntime::new(MobileRuntimeConfig::default()).expect("runtime");
+    let recorder = Arc::new(RecordingEvents::default());
+    runtime.register_event_listener(Some(Arc::clone(&recorder) as Arc<dyn MobileEventListener>));
+
+    let pen = Layer0PenFixture::create();
+    let genesis_entry = pen.genesis_entry.clone();
+    let add_mobile_entry = pen.add_mobile_entry.clone();
+    let genesis_only = AuthorityState::from_genesis(genesis_entry.clone()).expect("genesis only");
+
+    let (scope_id, port) = runtime
+        .start_scope_async(pen.scope_config("m2pen"))
+        .await
+        .expect("start scope");
+    runtime
+        .set_pen_genesis_pin(
+            pen.pen_id,
+            PenGenesisPin::new(pen.genesis_hash, pen.sk_owner.public_key(), 1).expect("pin"),
+        )
+        .expect("set pin");
+
+    // Syncer returns ONLY Genesis (seq = 1), where mobile device is ABSENT (neither active nor revoked).
+    let calls = Arc::new(AtomicUsize::new(0));
+    runtime.set_authority_syncer(Some(Arc::new(StaticSyncer {
+        calls: Arc::clone(&calls),
+        response: Mutex::new(Ok(AuthoritySyncBatch::Entries(vec![(
+            genesis_entry.clone(),
+            None,
+        )]))),
+    })));
+
+    let verifier = runtime.revocation_verifier();
+    let relay = Url::parse("https://relay-1.example.invalid").expect("relay url");
+    let action_absent = verifier
+        .verify_revocation(
+            *pen.pen_id.as_bytes(),
+            relay.clone(),
+            "stale-or-lagging-absent".to_owned(),
+        )
+        .await;
+    assert_eq!(
+        action_absent,
+        RevocationAction::KeepRunning,
+        "M2: device absent from active_devices (not revoked, not frozen) + relay Deny MUST return KeepRunning"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // GMK must remain intact, pen/scope NOT quarantined, loopback proxy STILL reachable!
+    let snap = runtime.snapshot();
+    let sc = snap
+        .scopes
+        .iter()
+        .find(|s| s.scope_id == scope_id)
+        .expect("scope snapshot");
+    assert!(!sc.quarantined);
+    assert!(sc.has_gmk_in_memory);
+    assert!(sc.listener_running);
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_ok());
+
+    let pen_snap = runtime.preserved_identity(&pen.pen_id).expect("identity");
+    assert!(!pen_snap.pen_quarantined);
+    assert!(pen_snap.has_gmk_in_memory);
+    assert!(pen_snap.endpoint_active);
+    assert_eq!(
+        runtime.pen_authority_state(&pen.pen_id).unwrap().head_seq(),
+        genesis_only.head_seq()
+    );
+
+    // Also verify ColdStartSpine without any pin fails closed on a separate runtime.
+    let cp_blob = pen.state.build_checkpoint_blob().expect("checkpoint blob");
+    let cp_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen.pen_id,
+        seq: pen.state.head_seq() + 1,
+        prev_hash: pen.state.head_hash(),
+        owner_epoch: pen.state.owner_epoch(),
+        recovery_epoch: pen.state.recovery_epoch(),
+        author: pen.sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(hogman_dag::EmitCheckpointOp {
+            checkpoint_blob_hash: cp_blob.blob_hash().expect("blob hash"),
+        }),
+    }
+    .sign(&pen.sk_owner)
+    .expect("sign checkpoint");
+    let unpinned_rt = MobileRuntime::new(MobileRuntimeConfig::default()).expect("unpinned rt");
+    unpinned_rt
+        .start_scope_async(pen.scope_config("unpinned"))
+        .await
+        .expect("start unpinned");
+    unpinned_rt.set_authority_syncer(Some(Arc::new(StaticSyncer {
+        calls: Arc::clone(&calls),
+        response: Mutex::new(Ok(AuthoritySyncBatch::ColdStartSpine {
+            genesis: Box::new(genesis_entry),
+            spine_entries: Vec::new(),
+            latest_checkpoint_entry: Box::new(cp_entry),
+            latest_checkpoint_blob: Box::new(cp_blob),
+            tail_entries: Vec::new(),
+        })),
+    })));
+    assert_eq!(
+        unpinned_rt
+            .revocation_verifier()
+            .verify_revocation(
+                *pen.pen_id.as_bytes(),
+                relay.clone(),
+                "unpinned-cold-start".to_owned(),
+            )
+            .await,
+        RevocationAction::KeepRunning
+    );
+    assert!(
+        unpinned_rt.pen_authority_state(&pen.pen_id).is_none(),
+        "ColdStartSpine without a Genesis pin MUST fail closed and not install unpinned state"
+    );
+    unpinned_rt.shutdown_async().await.expect("shutdown unpinned");
+
+    // Now syncer delivers AddDevice (seq 2) + RevokeDevice (seq 3) -> MUST wipe GMK and ShutdownEndpoint!
+    let revoke_entry = pen.sign_revoke_mobile();
+    runtime.set_authority_syncer(Some(Arc::new(StaticSyncer {
+        calls: Arc::clone(&calls),
+        response: Mutex::new(Ok(AuthoritySyncBatch::Entries(vec![
+            (add_mobile_entry, None),
+            (revoke_entry, None),
+        ]))),
+    })));
+    assert_eq!(
+        verifier
+            .verify_revocation(*pen.pen_id.as_bytes(), relay, "genuine-revoke".to_owned())
             .await,
         RevocationAction::ShutdownEndpoint
     );

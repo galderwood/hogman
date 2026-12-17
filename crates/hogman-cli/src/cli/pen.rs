@@ -12,22 +12,27 @@ use hogman_dag::{
     AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
     GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, RecoveryPhrase,
     SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, derive_pen_transport_key,
-    encrypt_directory, normalize_member_handle, sign_device_pop, validate_directory_display_str,
+    encrypt_directory, normalize_member_handle, sign_device_pop,
+    sign_genesis_freshness_attestation, sign_pen_slug_binding, validate_directory_display_str,
     wrap_gmk,
 };
 
+use crate::ops::{
+    canonical_relay_url_str, collect_directory_relay_urls, mint_and_store_freshness_attestation,
+    mint_freshness_attestation_for_state, resolve_pen, set_pen_relays, unix_now_secs,
+};
 use crate::registry_client::RegistryClient;
 use crate::state::{
     ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
     assert_owner_transport_key_separation, find_reactivated_devices_on_rollback,
-    format_reactivated_devices_warning, load_authority_state_from_file_with_pin,
-    validate_control_plane_url,
+    format_reactivated_devices_warning, is_loopback_control_plane_host,
+    load_authority_state_from_file_with_pin, validate_control_plane_url,
 };
 
 use super::terminal::default_device_name;
 use super::{
-    CliContext, load_or_init_master_seed, parse_and_validate_relays, store_device_hybrid_kem,
-    store_pen_gmk,
+    CliContext, PenCommand, load_or_init_master_seed, parse_and_validate_relays,
+    store_device_hybrid_kem, store_pen_gmk,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -42,6 +47,8 @@ pub(super) async fn run_init(
     relays: Vec<Url>,
     server: bool,
     offline: bool,
+    no_service: bool,
+    no_browser_setup: bool,
 ) -> anyhow::Result<()> {
     validate_pen_slug(&pen)?;
     validate_pen_apex(&apex)?;
@@ -89,9 +96,29 @@ pub(super) async fn run_init(
         &rec_bundle.pk_recovery,
     )?;
 
+    if relays.len() > hogman_dag::MAX_DIRECTORY_RELAY_URLS {
+        bail!(
+            "too many --relay URLs: got {}, maximum allowed is {}",
+            relays.len(),
+            hogman_dag::MAX_DIRECTORY_RELAY_URLS
+        );
+    }
+    let dir_relay_urls = if ctx.allow_insecure_http {
+        let signable: Vec<Url> = relays
+            .iter()
+            .filter(|u| !(u.scheme() == "http" && is_loopback_control_plane_host(u)))
+            .cloned()
+            .collect();
+        collect_directory_relay_urls(&signable)?
+    } else {
+        collect_directory_relay_urls(&relays)?
+    };
+    let pen_slug_binding = sign_pen_slug_binding(&sk_owner, group_id, 1, &pen)?;
     let mut dir_snap = DirectorySnapshot {
         pen_name: name,
         pen_slug: pen.clone(),
+        pen_slug_binding: Some(pen_slug_binding.clone()),
+        allowed_relay_urls: dir_relay_urls.clone(),
         ..Default::default()
     };
     dir_snap.members.insert(
@@ -111,6 +138,8 @@ pub(super) async fn run_init(
         &dir_snap,
     )?;
 
+    let genesis_freshness =
+        sign_genesis_freshness_attestation(&rec_bundle.sk_recovery, group_id, unix_now_secs())?;
     let genesis = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -140,6 +169,7 @@ pub(super) async fn run_init(
             directory: enc_dir,
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: genesis_freshness,
         })),
     }
     .sign(&sk_owner)?;
@@ -148,6 +178,10 @@ pub(super) async fn run_init(
     let state_check = AuthorityState::from_genesis(genesis.clone())?;
     let genesis_hash = state_check.genesis_hash();
     state_check.verify_genesis_and_epoch_pin(&genesis_hash, &sk_owner.public_key(), 1)?;
+    state_check.verify_pen_slug_binding(&pen_slug_binding)?;
+    // M1: Mint a fresh 90-day recovery-signed FreshnessAttestation while `sk_recovery` is live.
+    let freshness_att =
+        mint_freshness_attestation_for_state(&rec_bundle.sk_recovery, &state_check, unix_now_secs())?;
     let pending = store.persist_pending_op(&genesis)?;
 
     keychain.store_secret(
@@ -175,6 +209,11 @@ pub(super) async fn run_init(
     }
 
     let relay_url_out = effective_relays.first().map(Url::to_string);
+    let owner_signed_relays = if dir_relay_urls.is_empty() {
+        Vec::new()
+    } else {
+        parse_and_validate_relays(&dir_relay_urls, false)?
+    };
     let mut rec = PenClientRecord::new_active(
         group_id,
         genesis_hash,
@@ -192,6 +231,10 @@ pub(super) async fn run_init(
         effective_relays,
         Some(dir_snap),
     );
+    rec.record_verified_authority_head(&state_check);
+    rec.owner_signed_relay_urls = owner_signed_relays;
+    rec.pen_slug_binding = Some(pen_slug_binding);
+    rec.freshness_attestation = Some(freshness_att);
     rec.is_host = server;
     rec.set_gmk(gmk)?;
     store.upsert_pen(rec)?;
@@ -228,6 +271,15 @@ pub(super) async fn run_init(
         println!("Write down your 24-word offline recovery phrase (shown ONCE):");
         println!("  {}", &*words);
     }
+
+    super::service::maybe_auto_setup_after_enrollment(
+        ctx,
+        offline,
+        no_service,
+        no_browser_setup,
+        true,
+        server,
+    );
     Ok(())
 }
 
@@ -267,6 +319,17 @@ pub(super) fn run_recover(
         }
         None => store.load_pen_authority_log(&rec.group_id)?,
     };
+    if let Some(ref st) = loaded_state
+        && derived.pk_recovery() == st.pk_recovery()
+    {
+        let _ = mint_and_store_freshness_attestation(
+            &mut store,
+            &rec.group_id,
+            derived.sk_recovery(),
+            st,
+            unix_now_secs(),
+        )?;
+    }
     let reactivated = match loaded_state {
         Some(ref st) => find_reactivated_devices_on_rollback(
             st,
@@ -302,4 +365,123 @@ pub(super) fn run_recover(
         }
     }
     Ok(())
+}
+
+pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Result<()> {
+    match action {
+        PenCommand::Relays { pen } => {
+            let store = ClientStore::open(ctx.state_dir.clone())?;
+            let rec = resolve_pen(&store, &pen)?;
+            let owner_signed: Vec<String> = rec
+                .owner_signed_relay_urls
+                .iter()
+                .map(canonical_relay_url_str)
+                .collect();
+            let active: Vec<String> = rec
+                .allowed_relay_urls
+                .iter()
+                .map(canonical_relay_url_str)
+                .collect();
+            let using_owner_signed = !owner_signed.is_empty();
+
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "group_id": rec.group_id.to_hex(),
+                        "pen_slug": rec.pen_slug,
+                        "owner_signed_relay_urls": owner_signed,
+                        "active_relay_urls": active,
+                        "using_owner_signed_relays": using_owner_signed,
+                    }))?
+                );
+            } else {
+                println!("Pen '{}' (GroupID: {}):", rec.pen_slug, rec.group_id.to_hex());
+                if owner_signed.is_empty() {
+                    println!("  Owner-signed relays: (none — using unsigned registry relays)");
+                } else {
+                    println!("  Owner-signed relays (authoritative):");
+                    for url in &owner_signed {
+                        println!("    - {url}");
+                    }
+                }
+                if active.is_empty() {
+                    println!("  Active/registry relays: (none)");
+                } else {
+                    println!("  Active/registry relays:");
+                    for url in &active {
+                        println!("    - {url}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        PenCommand::SetRelays {
+            pen,
+            relays,
+            clear,
+            offline,
+        } => {
+            if !clear && relays.is_empty() {
+                bail!("pass at least one --relay <https-url> or pass --clear to clear owner-signed relays");
+            }
+            let validated_display = if clear {
+                Vec::new()
+            } else {
+                collect_directory_relay_urls(&relays)?
+            };
+            if !ctx.json {
+                if clear {
+                    println!(
+                        "Clearing owner-signed relay URL allowlist for pen '{pen}' (signing empty list)."
+                    );
+                } else {
+                    println!("Signing owner-authoritative relay URL allowlist for pen '{pen}':");
+                    for url in &validated_display {
+                        println!("  - {url}");
+                    }
+                }
+            }
+
+            let mut store = ClientStore::open(ctx.state_dir.clone())?;
+            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let out = set_pen_relays(
+                &mut store,
+                &keychain,
+                &pen,
+                if clear { &[] } else { &relays },
+                offline,
+                ctx.allow_insecure_http,
+            )
+            .await?;
+
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else if out.owner_signed_relay_urls.is_empty() {
+                println!(
+                    "Published cleared owner-signed relay list for pen '{}' (dir_seq={}, {}).",
+                    out.pen_slug,
+                    out.dir_seq,
+                    if out.registry_synced {
+                        "synced to registry"
+                    } else {
+                        "offline"
+                    }
+                );
+            } else {
+                println!(
+                    "Published {} owner-signed relay URL(s) for pen '{}' (dir_seq={}, {}).",
+                    out.owner_signed_relay_urls.len(),
+                    out.pen_slug,
+                    out.dir_seq,
+                    if out.registry_synced {
+                        "synced to registry"
+                    } else {
+                        "offline"
+                    }
+                );
+            }
+            Ok(())
+        }
+    }
 }

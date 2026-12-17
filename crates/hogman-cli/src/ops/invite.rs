@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use anyhow::bail;
-use url::Url;
 use zeroize::Zeroizing;
 
 use hogman_dag::{
@@ -94,7 +93,7 @@ pub async fn create_invite(
     }
 
     let initial_rec = resolve_pen(store, pen_slug)?.clone();
-    let (state_opt, client_opt, sk_owner_opt, dir) = if !offline {
+    let (state_opt, client_opt, sk_owner_opt, dir, hydrated_dir_seq) = if !offline {
         let sk_owner = load_owner_secret_key(keychain, initial_rec.group_id)?;
         let (state, client_opt) = sync_owner_log_or_local(
             store,
@@ -107,7 +106,13 @@ pub async fn create_invite(
         let hydrated =
             load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner)
                 .await?;
-        (Some(state), client_opt, Some(sk_owner), hydrated.snapshot)
+        (
+            Some(state),
+            client_opt,
+            Some(sk_owner),
+            hydrated.snapshot,
+            hydrated.dir_seq,
+        )
     } else {
         let state_opt = store.load_pen_authority_log(&initial_rec.group_id)?;
         let dir = if let Some(ref existing) = initial_rec.directory {
@@ -124,7 +129,8 @@ pub async fn create_invite(
                 ..Default::default()
             }
         };
-        (state_opt, None, None, dir)
+        let sk_owner_opt = load_owner_secret_key(keychain, initial_rec.group_id).ok();
+        (state_opt, None, sk_owner_opt, dir, initial_rec.directory_seq)
     };
 
     let rec = store
@@ -171,7 +177,32 @@ pub async fn create_invite(
         .ok_or_else(|| anyhow::anyhow!("invite expires_at_unix overflow"))?;
 
     // #4395: NEVER disclose active member handles or counts inside the pre-approval InviteBundle.
-    let bundle = InviteBundle {
+    // L4 (B3) + R2-1: Copy ONLY `rec.owner_signed_relay_urls` (never unsigned registry
+    // `rec.allowed_relay_urls`), bind current `(owner_epoch, owner_dir_seq, active_pk_owner)`,
+    // and attach an owner Ed25519 signature over the bundle + `invite_id` when this device holds
+    // the active `sk_owner` for `owner_epoch`.
+    let bundle_relay_urls = if rec.owner_signed_relay_urls.is_empty() {
+        Vec::new()
+    } else {
+        super::collect_directory_relay_urls(&rec.owner_signed_relay_urls)?
+    };
+    let active_owner_epoch = state_opt
+        .as_ref()
+        .map_or(rec.owner_epoch, AuthorityState::owner_epoch)
+        .max(1);
+    let active_pk_owner = state_opt
+        .as_ref()
+        .map_or(rec.pk_owner, AuthorityState::pk_owner);
+    let active_gmk_epoch = state_opt
+        .as_ref()
+        .map_or(rec.gmk_epoch, AuthorityState::gmk_epoch);
+    let owner_dir_seq =
+        if (rec.owner_epoch, rec.gmk_epoch) == (active_owner_epoch, active_gmk_epoch) {
+            hydrated_dir_seq.max(rec.directory_seq)
+        } else {
+            hydrated_dir_seq
+        };
+    let mut bundle = InviteBundle {
         group_id: rec.group_id,
         genesis_hash: rec.genesis_hash,
         pk_owner: rec.genesis_pk_owner,
@@ -179,9 +210,18 @@ pub async fn create_invite(
         pen_apex: rec.pen_apex.clone(),
         expires_at_unix,
         registry_url: Some(rec.registry_url.to_string()),
-        relay_urls: rec.allowed_relay_urls.iter().map(Url::to_string).collect(),
+        relay_urls: bundle_relay_urls,
         pinned_handle: pinned_handle.clone(),
+        owner_sig: None,
+        owner_epoch: active_owner_epoch,
+        owner_dir_seq,
+        active_pk_owner: Some(active_pk_owner),
     };
+    if let Some(ref sk_owner) = sk_owner_opt
+        && sk_owner.public_key() == bundle.effective_active_pk_owner()
+    {
+        bundle.sign_by_owner(sk_owner, &invite_id)?;
+    }
     let enc_bundle = encrypt_invite_bundle(&invite_secret, &invite_id, &bundle, now_unix)?;
 
     let mut registry_synced = false;

@@ -142,6 +142,16 @@ fn build_active_host_pen_fixture(
             directory: enc_dir,
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&sk_owner)
@@ -863,4 +873,644 @@ async fn b_l2_load_or_hydrate_directory_fails_closed_on_404_and_filters_revoked_
 
     cancel.cancel();
     let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn l4_rogue_registry_cannot_override_owner_signed_relay_urls_or_inject_pinned_hint() {
+    use super::{publish_directory, sync_pen_once};
+
+    let work = TempDirGuard::new("l4-rogue-relay");
+    // Rogue registry advertises an attacker-controlled relay URL in unsigned metadata!
+    let rogue_registry =
+        MockRegistry::start_with_relays(vec!["https://evil-relay.example".to_owned()]).await;
+    let rogue_url = rogue_registry.public_url().clone();
+
+    let mut store = ClientStore::open(work.path().join("state")).unwrap();
+    let keychain = InMemoryKeychain::new();
+    let fix = build_active_host_pen_fixture(&mut store, &keychain, rogue_url.clone());
+
+    // Register Genesis on the rogue registry so sync can fetch entries & directory.
+    let client = RegistryClient::new(rogue_url, true).unwrap();
+    let genesis = fix.state.entry(1).unwrap().clone();
+    client
+        .create_pen(&fix.sk_owner, &genesis, &[])
+        .await
+        .expect("register genesis");
+
+    // Owner pins authoritative HTTPS relay URLs in PenClientRecord & publishes owner-signed DirectorySnapshot.
+    let r1 = Url::parse("https://relay-a.hogman.example").unwrap();
+    let r2 = Url::parse("https://relay-b.hogman.example").unwrap();
+    store
+        .mutate_pen_atomic(&fix.group_id, |rec| {
+            rec.allowed_relay_urls = vec![r1.clone(), r2.clone()];
+            rec.owner_signed_relay_urls = vec![r1.clone(), r2.clone()];
+            Ok(())
+        })
+        .unwrap();
+
+    let mut snap = store
+        .get_pen(&fix.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    snap.allowed_relay_urls = vec![
+        "https://relay-a.hogman.example".to_owned(),
+        "https://relay-b.hogman.example".to_owned(),
+    ];
+    publish_directory(&mut store, &keychain, "myfarm", snap, false, true)
+        .await
+        .expect("publish owner-signed directory with allowed_relay_urls");
+
+    // Sync against the rogue registry returning `allowed_relay_urls = ["https://evil-relay.example"]`
+    // and `pinned_relay_url = "https://evil-relay.example"` -> MUST IGNORE unsigned rogue relay!
+    let outcome = sync_pen_once(&mut store, &keychain, "myfarm", None, false, true)
+        .await
+        .expect("sync succeeds while ignoring rogue unsigned relays");
+    assert_eq!(
+        outcome.allowed_relay_urls,
+        vec![
+            "https://relay-a.hogman.example".to_owned(),
+            "https://relay-b.hogman.example".to_owned(),
+        ],
+        "SyncPenOutcome MUST report owner-signed relays, never rogue unsigned registry relays"
+    );
+    let saved = store.get_pen(&fix.group_id).unwrap();
+    assert_eq!(saved.allowed_relay_urls, vec![r1.clone(), r2.clone()]);
+    assert_eq!(saved.owner_signed_relay_urls, vec![r1, r2]);
+    assert!(
+        !saved
+            .allowed_relay_urls
+            .iter()
+            .any(|u| u.as_str().contains("evil-relay.example")),
+        "rogue registry relay URL MUST NEVER enter PenClientRecord.allowed_relay_urls"
+    );
+
+    // Also verify prioritizing a registry `pinned_relay_url` ONLY when it is ALREADY inside
+    // the owner-signed relay set!
+    let mut relays_for_hint = vec![
+        Url::parse("https://relay-a.hogman.example").unwrap(),
+        Url::parse("https://relay-b.hogman.example").unwrap(),
+    ];
+    super::apply_pinned_relay_hint(&mut relays_for_hint, "https://evil-relay.example");
+    assert_eq!(
+        relays_for_hint[0].as_str().trim_end_matches('/'),
+        "https://relay-a.hogman.example",
+        "untrusted pinned_relay_url hint outside owner-signed set must be ignored"
+    );
+    super::apply_pinned_relay_hint(&mut relays_for_hint, "https://relay-b.hogman.example");
+    assert_eq!(
+        relays_for_hint[0].as_str().trim_end_matches('/'),
+        "https://relay-b.hogman.example",
+        "pinned_relay_url hint inside owner-signed set should be prioritized"
+    );
+}
+
+#[tokio::test]
+async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_refreshes_hostd_config()
+{
+    use clap::Parser;
+    use hogman_dag::{RotateOwnerOp, sign_acme_owner_rotate};
+
+    use crate::cli::{Cli, run_cli};
+    use crate::state::LocalFileKeychain;
+
+    use super::{
+        refresh_hostd_config_pen_slug_binding, sign_rotate_owner_cutover_artifacts,
+        sign_rotate_recovery_freshness, unix_now_secs,
+    };
+
+    let work = TempDirGuard::new("r3-ops2-m1");
+    let state_dir = work.path().join("state");
+    let hostd_cfg_path = work.path().join("hostd.json");
+    let hostd_key_path = work.path().join("hostd.key");
+
+    // 1. `hogman init` signs PenSlugBinding (R3-ops-2), embeds allowed_relay_urls (L4),
+    //    and mints a 90-day recovery-signed FreshnessAttestation (M1)!
+    let cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "init",
+        "--pen",
+        "myfarm",
+        "--handle",
+        "alice",
+        "--relay",
+        "https://relay-owner.hogman.example",
+        "--server",
+        "--offline",
+        "--no-service",
+        "--no-browser-setup",
+    ])
+    .unwrap();
+    run_cli(cli).await.expect("hogman init --offline succeeds");
+
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let rec = store.find_by_slug("myfarm").unwrap().clone();
+    let state = store
+        .load_pen_authority_log(&rec.group_id)
+        .unwrap()
+        .expect("authority log saved on init");
+
+    // Verify R3-ops-2 PenSlugBinding on record AND inside DirectorySnapshot (both cached and Genesis inline).
+    let binding = rec
+        .pen_slug_binding
+        .as_ref()
+        .expect("hogman init must sign and store PenSlugBinding");
+    assert_eq!(binding.group_id, rec.group_id);
+    assert_eq!(binding.owner_epoch, 1);
+    assert_eq!(binding.pen_slug, "myfarm");
+    state
+        .verify_pen_slug_binding(binding)
+        .expect("init PenSlugBinding must verify against Layer-0 AuthorityState");
+
+    let dir = rec.directory.as_ref().expect("directory present");
+    assert_eq!(dir.pen_slug_binding.as_ref(), Some(binding));
+    assert_eq!(
+        dir.allowed_relay_urls,
+        vec!["https://relay-owner.hogman.example".to_owned()]
+    );
+    assert_eq!(
+        rec.owner_signed_relay_urls,
+        vec![Url::parse("https://relay-owner.hogman.example").unwrap()]
+    );
+    assert!(rec.prefix_chain_hash.is_some());
+
+    // Verify M1 FreshnessAttestation minted on init.
+    let att = rec
+        .freshness_attestation
+        .as_ref()
+        .expect("hogman init must mint and store FreshnessAttestation");
+    assert_eq!(att.group_id, rec.group_id);
+    assert_eq!(att.owner_epoch, 1);
+    assert_eq!(att.recovery_epoch, 1);
+    assert_eq!(att.head_seq, 1);
+    state
+        .verify_freshness_attestation(att, unix_now_secs())
+        .expect("init FreshnessAttestation must verify against Layer-0 AuthorityState");
+
+    // 2. `init_hostd_config` embeds verified `pen_slug_binding` into `hostd.json` and parses cleanly
+    //    under `hogman_hostd::HostdConfig`!
+    init_hostd_config(
+        &mut store,
+        &keychain,
+        InitHostdConfigRequest {
+            pen: "myfarm".to_owned(),
+            out_path: hostd_cfg_path.clone(),
+            key_out_path: hostd_key_path.clone(),
+            acme_ns1: None,
+            acme_dir: None,
+            acme_storage_dir: None,
+            acme_contact: None,
+            bind_addrs: Vec::new(),
+            allow_insecure_http: false,
+            force: false,
+        },
+    )
+    .expect("init_hostd_config succeeds");
+
+    let cfg_bytes = std::fs::read(&hostd_cfg_path).unwrap();
+    let parsed_hostd: hogman_hostd::config::HostdConfig = serde_json::from_slice(&cfg_bytes)
+        .expect("hostd.json with pen_slug_binding must parse cleanly as hogman_hostd::HostdConfig");
+    assert_eq!(parsed_hostd.pen_slug_binding.as_ref(), Some(binding));
+
+    // 3. Simulate RotateOwner (owner_epoch 1 -> 2) with sign_rotate_owner_cutover_artifacts +
+    //    refresh_hostd_config_pen_slug_binding and verify hostd.json updates cleanly to epoch 2!
+    let owner1 = Ed25519SecretKey::generate().unwrap();
+    let owner2 = Ed25519SecretKey::generate().unwrap();
+    let (gid_r, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+        &owner1.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let dev = Ed25519SecretKey::generate().unwrap();
+    let kem = HybridKemKeyPair::generate().unwrap();
+    let ek = kem.public_key().unwrap();
+    let gmk1 = Gmk::generate().unwrap();
+    let genesis_r = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid_r,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner1.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: owner1.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rb.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rb.ek_recovery.clone(),
+            enc_dk_recovery: rb.enc_dk_recovery.clone(),
+            initial_device_pubkey: dev.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: ek.clone(),
+            initial_device_pop: sign_device_pop(&dev, &gid_r, &ek).unwrap(),
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(&gmk1, &ek, &gid_r, 1, 1, &dev.public_key()).unwrap(),
+            recovery_wrap: wrap_gmk(&gmk1, &rb.ek_recovery, &gid_r, 1, 1, &rb.pk_recovery).unwrap(),
+            key_commit: compute_key_commit(&gid_r, 1, 1, &gmk1),
+            directory: encrypt_directory(
+                &gmk1,
+                &gid_r,
+                1,
+                1,
+                1,
+                &owner1.public_key(),
+                &DirectorySnapshot {
+                    pen_name: "Rot Pen".to_owned(),
+                    pen_slug: "rotpen".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rb.sk_recovery,
+                gid_r,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&owner1)
+    .unwrap();
+    let mut rot_state = AuthorityState::from_genesis(genesis_r).unwrap();
+    let gmk2 = Gmk::generate().unwrap();
+    let rot_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid_r,
+        seq: 2,
+        prev_hash: rot_state.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: rb.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: owner2.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            rollback_to_seq: 1,
+            revoked_device_pubkeys: std::collections::BTreeSet::new(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&gid_r, 2, 2, &gmk2),
+            recovery_wrap: wrap_gmk(&gmk2, &rb.ek_recovery, &gid_r, 2, 2, &rb.pk_recovery).unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &gid_r,
+                2,
+                2,
+                2,
+                &owner2.public_key(),
+                &DirectorySnapshot {
+                    pen_name: "Rot Pen".to_owned(),
+                    pen_slug: "rotpen".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &rb.sk_recovery,
+                &gid_r,
+                2,
+                &owner2.public_key(),
+            ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &rb.sk_recovery,
+                gid_r,
+                2,
+                1,
+                1,
+                *rot_state.head_hash().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&rb.sk_recovery)
+    .unwrap();
+    rot_state.apply_entry(rot_entry, None).unwrap();
+
+    let now = unix_now_secs();
+    let (att2, binding2) =
+        sign_rotate_owner_cutover_artifacts(&rb.sk_recovery, &owner2, &rot_state, "rotpen", now)
+            .expect("rotate-owner cutover artifacts must sign and self-verify");
+    assert_eq!(att2.owner_epoch, 2);
+    assert_eq!(binding2.owner_epoch, 2);
+    let att_rec = sign_rotate_recovery_freshness(&rb.sk_recovery, &rot_state, now)
+        .expect("rotate-recovery freshness helper must verify");
+    assert_eq!(att_rec.owner_epoch, 2);
+
+    // Verify refresh_hostd_config_pen_slug_binding updates hostd.json cleanly for matching group_id
+    // and never downgrades owner_epoch.
+    let rot_cfg_path = work.path().join("rot-hostd.json");
+    let binding1 = hogman_dag::sign_pen_slug_binding(&owner1, gid_r, 1, "rotpen").unwrap();
+    std::fs::write(
+        &rot_cfg_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "group_id": gid_r.to_hex(),
+            "pen_slug_binding": binding1,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        refresh_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, &binding2).unwrap(),
+        "newer epoch pen_slug_binding must update hostd.json"
+    );
+    let updated_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&rot_cfg_path).unwrap()).unwrap();
+    assert_eq!(updated_json["pen_slug_binding"]["owner_epoch"], 2);
+    assert!(
+        !refresh_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, &binding1).unwrap(),
+        "older epoch pen_slug_binding must NOT downgrade hostd.json"
+    );
+
+    // C5: strip_stale_hostd_config_pen_slug_binding strips stale epoch-1 binding when
+    // owner_epoch advances without a current-epoch binding, while leaving current-epoch
+    // or other-pen configs untouched.
+    use super::strip_stale_hostd_config_pen_slug_binding;
+    assert!(
+        !strip_stale_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, 2).unwrap(),
+        "current epoch-2 pen_slug_binding must NOT be stripped"
+    );
+    assert!(
+        strip_stale_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, 3).unwrap(),
+        "stale epoch-2 pen_slug_binding MUST be stripped when active_owner_epoch=3"
+    );
+    let stripped_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&rot_cfg_path).unwrap()).unwrap();
+    assert!(
+        stripped_json.get("pen_slug_binding").is_none(),
+        "pen_slug_binding key must be removed cleanly from hostd.json"
+    );
+    assert!(
+        !strip_stale_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, 3).unwrap(),
+        "second strip call when already absent returns Ok(false)"
+    );
+}
+
+#[tokio::test]
+async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() {
+    use clap::Parser;
+    use crate::cli::{Cli, run_cli};
+    use crate::state::LocalFileKeychain;
+    use super::{collect_directory_relay_urls, create_invite, set_pen_relays, sync_pen_once};
+
+    // 1. B4 (D-56): collect_directory_relay_urls strictly rejects >8, invalid URLs, and duplicates.
+    let nine_relays: Vec<Url> = (1..=9)
+        .map(|i| Url::parse(&format!("https://relay-{i}.hogman.example")).unwrap())
+        .collect();
+    let too_many_err = collect_directory_relay_urls(&nine_relays)
+        .expect_err("more than 8 relay URLs must fail closed (zero silent truncation)");
+    assert!(too_many_err.to_string().contains("maximum"), "{too_many_err}");
+
+    let invalid_http = vec![Url::parse("http://127.0.0.1:3340").unwrap()];
+    assert!(
+        collect_directory_relay_urls(&invalid_http).is_err(),
+        "plaintext/IP relay URL must fail closed (zero silent drop)"
+    );
+    let invalid_ip_https = vec![Url::parse("https://127.0.0.1:3340").unwrap()];
+    assert!(
+        collect_directory_relay_urls(&invalid_ip_https).is_err(),
+        "raw IP https relay URL must fail closed"
+    );
+    let invalid_query = vec![Url::parse("https://relay.hogman.example/?foo=bar").unwrap()];
+    assert!(
+        collect_directory_relay_urls(&invalid_query).is_err(),
+        "relay URL with query string must fail closed"
+    );
+    let dup_case_slash = vec![
+        Url::parse("https://relay-a.hogman.example/").unwrap(),
+        Url::parse("https://RELAY-A.hogman.example").unwrap(),
+    ];
+    let dup_err = collect_directory_relay_urls(&dup_case_slash)
+        .expect_err("case/trailing-slash duplicate relay URLs must fail closed");
+    assert!(dup_err.to_string().contains("duplicate"), "{dup_err}");
+
+    let eight_relays: Vec<Url> = (1..=8)
+        .map(|i| Url::parse(&format!("https://relay-{i}.hogman.example/")).unwrap())
+        .collect();
+    let collected = collect_directory_relay_urls(&eight_relays).expect("8 valid relays pass");
+    assert_eq!(collected.len(), 8);
+    assert_eq!(collected[0], "https://relay-1.hogman.example");
+
+    // 2. B3: Default `hogman init` (no --relay) against a registry advertising an unsigned relay
+    //    followed by directory publishes (`add_share`, `publish_directory`, `kick_device`) MUST
+    //    keep `DirectorySnapshot.allowed_relay_urls == []` and NEVER launder unsigned registry relays!
+    let work = TempDirGuard::new("b3-b4-relays");
+    let state_dir = work.path().join("state");
+    let mock_reg =
+        MockRegistry::start_with_relays(vec!["https://unsigned-registry-relay.example".to_owned()])
+            .await;
+    let reg_url = mock_reg.public_url().clone();
+
+    let init_cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--allow-insecure-http",
+        "init",
+        "--pen",
+        "cleanfarm",
+        "--handle",
+        "alice",
+        "--registry",
+        reg_url.as_str(),
+        "--server",
+        "--no-service",
+        "--no-browser-setup",
+    ])
+    .unwrap();
+    run_cli(init_cli).await.expect("default init without --relay succeeds");
+
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let rec = store.find_by_slug("cleanfarm").unwrap().clone();
+    assert!(
+        rec.owner_signed_relay_urls.is_empty(),
+        "default init without --relay must NOT populate owner_signed_relay_urls"
+    );
+    assert_eq!(
+        rec.allowed_relay_urls,
+        vec![Url::parse("https://unsigned-registry-relay.example").unwrap()],
+        "unsigned registry relay stays active/advisory only"
+    );
+    assert!(
+        rec.directory.as_ref().unwrap().allowed_relay_urls.is_empty(),
+        "Genesis directory must NOT embed unsigned registry relays"
+    );
+
+    // Subsequent directory publish (`add_share`) MUST publish `allowed_relay_urls == []` (zero laundering!).
+    add_share(
+        &mut store,
+        &keychain,
+        "cleanfarm",
+        "docs",
+        &rec.device_pubkey.to_hex(),
+        Some("Docs".to_owned()),
+        None,
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("add_share succeeds");
+    let rec_after_share = store.find_by_slug("cleanfarm").unwrap().clone();
+    assert!(
+        rec_after_share.owner_signed_relay_urls.is_empty(),
+        "add_share must NOT launder unsigned registry relay into owner_signed_relay_urls"
+    );
+    assert!(
+        rec_after_share
+            .directory
+            .as_ref()
+            .unwrap()
+            .allowed_relay_urls
+            .is_empty(),
+        "DirectorySnapshot published by add_share must have allowed_relay_urls == []"
+    );
+
+    // Also verify `create_invite` with empty `owner_signed_relay_urls` does NOT leak unsigned registry relays!
+    let inv_unsigned = create_invite(&mut store, &keychain, "cleanfarm", None, 3600, false, true)
+        .await
+        .expect("create_invite succeeds");
+    let inv_secret = hogman_dag::parse_invite_token(&inv_unsigned.invite_token_oob).unwrap();
+    let fetch_client = RegistryClient::new(reg_url.clone(), true).unwrap();
+    let enc_bundle = fetch_client
+        .fetch_invite_bundle(&inv_secret.invite_id(), &inv_secret.fetch_token())
+        .await
+        .unwrap();
+    let dec_bundle = hogman_dag::decrypt_invite_bundle(
+        &inv_secret,
+        &inv_secret.invite_id(),
+        &enc_bundle,
+        super::unix_now_secs(),
+    )
+    .unwrap();
+    assert!(
+        dec_bundle.relay_urls.is_empty(),
+        "InviteBundle must NOT copy unsigned registry relays when owner_signed_relay_urls is empty"
+    );
+    assert!(
+        dec_bundle.has_verified_owner_signature(&inv_secret.invite_id()),
+        "owner-created InviteBundle carries verified pk_owner signature bound to invite_id"
+    );
+
+    // 3. `hogman pen set-relays` validates, signs, and publishes explicit HTTPS relays, and rejects >8 or invalid URLs!
+    assert!(
+        set_pen_relays(&mut store, &keychain, "cleanfarm", &nine_relays, false, true)
+            .await
+            .is_err(),
+        "set_pen_relays with >8 relays must return explicit error"
+    );
+    assert!(
+        set_pen_relays(&mut store, &keychain, "cleanfarm", &invalid_http, false, true)
+            .await
+            .is_err(),
+        "set_pen_relays with invalid http relay must return explicit error"
+    );
+
+    let set_cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--allow-insecure-http",
+        "pen",
+        "set-relays",
+        "cleanfarm",
+        "--relay",
+        "https://relay-one.hogman.example/",
+        "--relay",
+        "https://relay-two.hogman.example",
+    ])
+    .unwrap();
+    run_cli(set_cli)
+        .await
+        .expect("hogman pen set-relays succeeds");
+
+    store.reload().unwrap();
+    let rec_signed = store.find_by_slug("cleanfarm").unwrap().clone();
+    assert_eq!(
+        rec_signed.owner_signed_relay_urls,
+        vec![
+            Url::parse("https://relay-one.hogman.example").unwrap(),
+            Url::parse("https://relay-two.hogman.example").unwrap(),
+        ]
+    );
+    assert_eq!(
+        rec_signed.directory.as_ref().unwrap().allowed_relay_urls,
+        vec![
+            "https://relay-one.hogman.example".to_owned(),
+            "https://relay-two.hogman.example".to_owned(),
+        ]
+    );
+
+    // `hogman pen relays` succeeds cleanly (human and JSON).
+    let show_cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "pen",
+        "relays",
+        "cleanfarm",
+        "--json",
+    ])
+    .unwrap();
+    run_cli(show_cli).await.expect("hogman pen relays --json succeeds");
+
+    // Syncing ignores the unsigned registry relay while owner-signed relays are set.
+    let sync_signed = sync_pen_once(&mut store, &keychain, "cleanfarm", None, false, true)
+        .await
+        .expect("sync with owner-signed relays succeeds");
+    assert_eq!(
+        sync_signed.allowed_relay_urls,
+        vec![
+            "https://relay-one.hogman.example".to_owned(),
+            "https://relay-two.hogman.example".to_owned(),
+        ]
+    );
+
+    // `hogman pen set-relays --clear` clears owner_signed_relay_urls and publishes [].
+    let clear_cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--allow-insecure-http",
+        "pen",
+        "set-relays",
+        "cleanfarm",
+        "--clear",
+    ])
+    .unwrap();
+    run_cli(clear_cli)
+        .await
+        .expect("hogman pen set-relays --clear succeeds");
+    store.reload().unwrap();
+    let rec_cleared = store.find_by_slug("cleanfarm").unwrap().clone();
+    assert!(rec_cleared.owner_signed_relay_urls.is_empty());
+    assert!(
+        rec_cleared
+            .directory
+            .as_ref()
+            .unwrap()
+            .allowed_relay_urls
+            .is_empty()
+    );
 }

@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{AuthorityState, EntryVerifier, StateSnapshot, StrictV2Verifier};
+use crate::acme_proof::verify_embedded_freshness_attestation;
 use crate::crypto::{EntryHash, verify_device_pop};
-use crate::log::{DeviceRecord, LogOp, SignedLogEntry};
+use crate::log::{DeviceRecord, LogOp, SignedLogEntry, genesis_prefix_chain_hash};
 use crate::recovery::RECOVERY_DK_CIPHERTEXT_LEN;
 use crate::{DagError, PROTOCOL_VERSION, Result};
 
@@ -142,6 +143,15 @@ impl AuthorityState {
             &g.initial_device_ek,
             &g.initial_device_pop,
         )?;
+        verify_embedded_freshness_attestation(
+            &g.pk_recovery,
+            &genesis.body.group_id,
+            1,
+            1,
+            0,
+            &[0u8; 32],
+            &g.freshness_attestation,
+        )?;
 
         let mut active_devices = BTreeMap::new();
         active_devices.insert(
@@ -164,6 +174,7 @@ impl AuthorityState {
         let min_sig_alg = g.min_sig_alg;
         let min_wrap_alg = g.min_wrap_alg;
         let key_commit = g.key_commit;
+        let latest_freshness_attestation = g.freshness_attestation.clone();
 
         let mut entries = BTreeMap::new();
         entries.insert(1, genesis);
@@ -178,6 +189,7 @@ impl AuthorityState {
         let mut active_seqs = BTreeSet::new();
         active_seqs.insert(1);
 
+        let prefix_chain_hash = genesis_prefix_chain_hash(&hash);
         let snap = StateSnapshot {
             active_devices: active_devices.clone(),
             revoked_pubkeys: BTreeSet::new(),
@@ -193,13 +205,22 @@ impl AuthorityState {
             active_from_seq: 1,
             spine_seqs: Vec::new(),
             checkpoint: None,
+            last_spine_seq: 1,
+            last_spine_hash: hash,
+            prefix_chain_hash,
         };
         let mut snapshots = BTreeMap::new();
         snapshots.insert(1, snap);
 
         Ok(Self {
             group_id,
+            genesis_hash: hash,
             head_seq: 1,
+            last_spine_seq: 1,
+            last_spine_hash: hash,
+            last_checkpoint_seq: None,
+            last_checkpoint_hash: None,
+            prefix_chain_hash,
             entries,
             entry_hashes,
             entry_hash_set,
@@ -228,6 +249,7 @@ impl AuthorityState {
             retired_rec_pks: BTreeSet::new(),
             retired_rec_eks: BTreeSet::new(),
             last_rec_rot_seq: 1,
+            latest_freshness_attestation,
             frozen: false,
             equiv_seq: None,
             frozen_at_head_seq: None,

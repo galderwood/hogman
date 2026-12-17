@@ -8,6 +8,7 @@
 
 pub mod admin_ui;
 pub mod blind_proxy;
+pub mod browser_setup;
 pub mod cli;
 pub mod cookie_filter;
 pub mod daemon;
@@ -19,7 +20,9 @@ pub mod ops;
 pub mod pac;
 pub mod peer_uid;
 pub mod registry_client;
+pub mod service;
 pub mod state;
+pub mod update;
 
 #[cfg(test)]
 #[path = "../tests/common/mock_registry.rs"]

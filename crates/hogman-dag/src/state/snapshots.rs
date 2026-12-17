@@ -5,7 +5,9 @@ use super::{
     remove_from_all_subpens,
 };
 use crate::crypto::KeyCommit;
-use crate::log::{CertGrant, CheckpointBlob, DeviceRecord, LogOp, SubPenAdminDelegation};
+use crate::log::{
+    CertGrant, CheckpointBlob, DeviceRecord, LogOp, SubPenAdminDelegation, next_prefix_chain_hash,
+};
 use crate::{ROLLBACK_RETENTION_DAYS, Result};
 
 impl AuthorityState {
@@ -40,6 +42,13 @@ impl AuthorityState {
             genesis_pk_owner: self.genesis_pk_owner,
             genesis_pk_recovery: self.genesis_pk_recovery,
             key_rotations: self.key_rotations.clone(),
+            genesis_hash: self.genesis_hash,
+            last_spine_seq: self.last_spine_seq,
+            last_spine_hash: self.last_spine_hash,
+            prev_checkpoint_seq: self.last_checkpoint_seq,
+            prev_checkpoint_hash: self.last_checkpoint_hash,
+            prefix_chain_hash: self.prefix_chain_hash,
+            freshness_attestation: self.latest_freshness_attestation.clone(),
         })
     }
 
@@ -95,6 +104,9 @@ impl AuthorityState {
             active_from_seq,
             spine_seqs,
             checkpoint: self.checkpoint.clone(),
+            last_spine_seq: self.last_spine_seq,
+            last_spine_hash: self.last_spine_hash,
+            prefix_chain_hash: self.prefix_chain_hash,
         }
     }
 
@@ -289,6 +301,13 @@ impl AuthorityState {
                         genesis_pk_owner: self.genesis_pk_owner,
                         genesis_pk_recovery: self.genesis_pk_recovery,
                         key_rotations: self.key_rotations.clone(),
+                        genesis_hash: self.genesis_hash,
+                        last_spine_seq: snap.last_spine_seq,
+                        last_spine_hash: snap.last_spine_hash,
+                        prev_checkpoint_seq: snap.checkpoint.as_ref().map(|cp| cp.blob.seq),
+                        prev_checkpoint_hash: snap.checkpoint.as_ref().map(|cp| cp.entry_hash),
+                        prefix_chain_hash: snap.prefix_chain_hash,
+                        freshness_attestation: self.latest_freshness_attestation.clone(),
                     };
                     if blob.blob_hash().ok()? != op.checkpoint_blob_hash {
                         return None;
@@ -319,6 +338,7 @@ impl AuthorityState {
                     return None;
                 }
             }
+            snap.prefix_chain_hash = next_prefix_chain_hash(&snap.prefix_chain_hash, &hash);
             snap.snapshot_seq = s;
         }
         Some(snap)

@@ -45,6 +45,26 @@ use url::Url;
 
 const TEST_APEX: &str = "pens.example";
 
+fn test_pinned_acl(
+    state: AuthorityState,
+    host_pk: hogman_dag::Ed25519PublicKey,
+    host_sk: Option<Ed25519SecretKey>,
+) -> Arc<AclController> {
+    let genesis_hash = state.genesis_hash();
+    let genesis_pk_owner = state.genesis_pk_owner();
+    let min_owner_epoch = state.owner_epoch().max(1);
+    AclController::with_pin_and_persistence(
+        state,
+        host_pk,
+        host_sk,
+        genesis_hash,
+        genesis_pk_owner,
+        min_owner_epoch,
+        None,
+    )
+    .unwrap()
+}
+
 // ---------------------------------------------------------------------------
 // Test PKI & Minimal HTTPS/1.1 Server Harness
 // ---------------------------------------------------------------------------
@@ -340,6 +360,7 @@ struct MockNs1State {
     present_count: usize,
     delete_count: usize,
     issued_fqdns: Vec<String>,
+    seen_pen_slug_bindings: Vec<Option<hogman_dag::PenSlugBinding>>,
     /// Optional `(retry_after_secs, scope)` injected HTTP 429 response on `POST /v1/txt`.
     rate_limit_txt: Option<(Option<u64>, String)>,
 }
@@ -367,6 +388,7 @@ impl MockNs1Server {
             present_count: 0,
             delete_count: 0,
             issued_fqdns: Vec::new(),
+            seen_pen_slug_bindings: Vec::new(),
             rate_limit_txt: None,
         }));
 
@@ -413,6 +435,7 @@ impl MockNs1Server {
                         }
                         return resp;
                     }
+                    st.seen_pen_slug_bindings.push(body.pen_slug_binding);
                     st.active_txt.insert(body.fqdn, body.value);
                     st.present_count += 1;
                     HttpResp::json(201, "Created", &json!({"ok": true}))
@@ -689,10 +712,10 @@ impl MockAcmeServer {
     }
 }
 
-fn make_test_pen(
+fn make_test_pen_with_rec(
     owner_sk: &Ed25519SecretKey,
     host_sk: &Ed25519SecretKey,
-) -> (GroupId, AuthorityState) {
+) -> (GroupId, GeneratedRecoveryBundle, AuthorityState) {
     let (group_id, rec) = GeneratedRecoveryBundle::generate_for_genesis(
         &owner_sk.public_key(),
         WrapAlg::X25519MlKem768,
@@ -742,11 +765,29 @@ fn make_test_pen(
             .unwrap(),
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec.sk_recovery,
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(owner_sk)
     .unwrap();
     let state = AuthorityState::from_genesis(genesis).unwrap();
+    (group_id, rec, state)
+}
+
+fn make_test_pen(
+    owner_sk: &Ed25519SecretKey,
+    host_sk: &Ed25519SecretKey,
+) -> (GroupId, AuthorityState) {
+    let (group_id, _rec, state) = make_test_pen_with_rec(owner_sk, host_sk);
     (group_id, state)
 }
 
@@ -770,7 +811,7 @@ async fn acme_worker_waits_for_grant_without_backoff_then_wakes_and_hot_reloads_
     let host_pk = host_sk.public_key();
     let (group_id, mut mirror_state) = make_test_pen(&owner_sk, &host_sk);
 
-    let acl = AclController::new(mirror_state.clone(), host_pk, Some(host_sk.clone())).unwrap();
+    let acl = test_pinned_acl(mirror_state.clone(), host_pk, Some(host_sk.clone()));
     let cert_resolver = ShareCertResolver::new();
 
     let ns1 = MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_unix)).await;
@@ -846,6 +887,7 @@ async fn acme_worker_waits_for_grant_without_backoff_then_wakes_and_hot_reloads_
             storage_dir: storage_dir.clone(),
             cert_status_file: None,
             acme_config: acme_cfg,
+            pen_slug_binding: hogman_hostd::acme_worker::new_pen_slug_binding_slot(None),
             shares,
             shares_watch: None,
             host_secret_key_bytes: *host_sk.as_bytes(),
@@ -1108,7 +1150,7 @@ async fn acme_worker_ca_failure_records_retry_backoff_without_crashing() {
     .unwrap();
     state.apply_entry(issue_root, None).unwrap();
 
-    let acl = AclController::new(state, host_pk, Some(host_sk.clone())).unwrap();
+    let acl = test_pinned_acl(state, host_pk, Some(host_sk.clone()));
     let cert_resolver = ShareCertResolver::new();
     let ns1 = MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_unix)).await;
     let acme = MockAcmeServer::start(Arc::clone(&pki), Arc::clone(&ns1.state), true).await;
@@ -1135,6 +1177,7 @@ async fn acme_worker_ca_failure_records_retry_backoff_without_crashing() {
             storage_dir: storage_dir.clone(),
             cert_status_file: None,
             acme_config: acme_cfg,
+            pen_slug_binding: hogman_hostd::acme_worker::new_pen_slug_binding_slot(None),
             shares: vec![ShareConfig {
                 fqdn: fqdn.to_owned(),
                 scope: ShareScope::RootPen,
@@ -1233,6 +1276,7 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
             renewal_check_interval_secs: 3_600,
             propagation_delay_ms: 0,
         }),
+        pen_slug_binding: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -1254,6 +1298,7 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
         shares_file: None,
         pid_file: None,
         cert_status_file: None,
+        config_path: None,
     };
 
     // Start HostdServer with empty ShareCertResolver and no CertGrant yet.
@@ -1359,7 +1404,7 @@ async fn acme_worker_never_reopens_custom_root_pem_path_after_startup_validation
     let host_sk = Ed25519SecretKey::generate().unwrap();
     let host_pk = host_sk.public_key();
     let (group_id, mut state) = make_test_pen(&owner_sk, &host_sk);
-    let acl = AclController::new(state.clone(), host_pk, Some(host_sk.clone())).unwrap();
+    let acl = test_pinned_acl(state.clone(), host_pk, Some(host_sk.clone()));
     let cert_resolver = ShareCertResolver::new();
 
     let ns1 =
@@ -1404,6 +1449,7 @@ async fn acme_worker_never_reopens_custom_root_pem_path_after_startup_validation
             storage_dir,
             cert_status_file: None,
             acme_config: acme_cfg,
+            pen_slug_binding: hogman_hostd::acme_worker::new_pen_slug_binding_slot(None),
             shares,
             shares_watch: None,
             host_secret_key_bytes: *host_sk.as_bytes(),
@@ -1591,7 +1637,7 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
     .unwrap();
     mirror_state.apply_entry(issue_sub, None).unwrap();
 
-    let acl = AclController::new(mirror_state.clone(), host_pk, Some(host_sk.clone())).unwrap();
+    let acl = test_pinned_acl(mirror_state.clone(), host_pk, Some(host_sk.clone()));
     let cert_resolver = ShareCertResolver::new();
     let ns1 =
         MockNs1Server::start(&pki, &group_id, *host_pk.as_bytes(), Arc::clone(&now_unix)).await;
@@ -1645,6 +1691,7 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
             storage_dir: storage_dir.clone(),
             cert_status_file: None,
             acme_config: acme_cfg,
+            pen_slug_binding: hogman_hostd::acme_worker::new_pen_slug_binding_slot(None),
             shares,
             shares_watch: None,
             host_secret_key_bytes: *host_sk.as_bytes(),
@@ -1835,6 +1882,7 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
             renewal_check_interval_secs: 3_600,
             propagation_delay_ms: 0,
         }),
+        pen_slug_binding: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -1856,6 +1904,7 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
         shares_file: None,
         pid_file: None,
         cert_status_file: None,
+        config_path: None,
     };
 
     let cert_resolver = ShareCertResolver::new();
@@ -2042,6 +2091,7 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
             renewal_check_interval_secs: 3_600,
             propagation_delay_ms: 0,
         }),
+        pen_slug_binding: None,
         registry_watch: None,
         ca_bundle: CaBundleConfig::default(),
         sealed_sidecar: false,
@@ -2054,6 +2104,7 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
         max_requests_per_share: 16,
         tls_handshake_timeout_ms: 5_000,
         http_header_timeout_ms: 10_000,
+        config_path: None,
     };
 
     let cert_resolver = ShareCertResolver::new();
@@ -2265,7 +2316,7 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
 
     let storage_dir = pki.temp_dir.join("acme-storage");
     let cert_status_path = pki.temp_dir.join("cert_status.json");
-    let acl = AclController::new(state, host_pk, None).unwrap();
+    let acl = test_pinned_acl(state, host_pk, None);
     let cert_resolver = ShareCertResolver::new();
     let cancel = CancellationToken::new();
 
@@ -2287,6 +2338,7 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
                 renewal_check_interval_secs: 3_600,
                 propagation_delay_ms: 0,
             },
+            pen_slug_binding: hogman_hostd::acme_worker::new_pen_slug_binding_slot(None),
             shares: vec![mk_share(fqdn_rl)],
             shares_watch: None,
             host_secret_key_bytes: *host_sk.as_bytes(),
@@ -2346,6 +2398,7 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
                 renewal_check_interval_secs: 3_600,
                 propagation_delay_ms: 0,
             },
+            pen_slug_binding: hogman_hostd::acme_worker::new_pen_slug_binding_slot(None),
             shares: vec![mk_share(fqdn_no_ra)],
             shares_watch: None,
             host_secret_key_bytes: *host_sk.as_bytes(),
@@ -2373,4 +2426,338 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
     assert!(!raw_no_ra.contains("retry_after_unix"));
     cancel2.cancel();
     let _ = worker2.await;
+}
+
+#[tokio::test]
+async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rejects_forged_binding()
+{
+    use hogman_dag::sign_pen_slug_binding;
+
+    let pki = Arc::new(TestPki::new("pen-slug-binding"));
+    let now_unix = 1_750_000_000_i64;
+    let clock_val = Arc::new(AtomicI64::new(now_unix));
+    let clock_fn: hogman_acme::ns1::ClockFn = {
+        let c = Arc::clone(&clock_val);
+        Arc::new(move || c.load(Ordering::SeqCst))
+    };
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let (group_id, mut state) = make_test_pen(&owner_sk, &host_sk);
+
+    let root_grant_id = GrantId([0x88; 16]);
+    let root_exp = now_unix + 3_600;
+    let grant_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: root_grant_id,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: root_exp,
+            ns1_grant_sig: sign_acme_root_grant(
+                &owner_sk,
+                &group_id,
+                state.owner_epoch(),
+                &root_grant_id,
+                &host_pk,
+                root_exp,
+            ),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    state.apply_entry(grant_entry, None).unwrap();
+
+    let binding =
+        sign_pen_slug_binding(&owner_sk, group_id, state.owner_epoch(), "mypen").unwrap();
+    state
+        .verify_pen_slug_binding(&binding)
+        .expect("valid owner-signed PenSlugBinding verifies against AuthorityState");
+
+    let fqdn = "bound--mypen.pens.example";
+    let share = ShareConfig {
+        fqdn: fqdn.to_owned(),
+        scope: ShareScope::RootPen,
+        target: UpstreamTarget::Http {
+            url: Url::parse("http://127.0.0.1:8080").unwrap(),
+            upstream_host: None,
+        },
+        identity_headers: IdentityHeaderConfig::default(),
+        set_cookie_guard: SetCookieGuardMode::Strip,
+    };
+
+    let ns1 = MockNs1Server::start(
+        &pki,
+        &group_id,
+        *host_pk.as_bytes(),
+        Arc::clone(&clock_val),
+    )
+    .await;
+    let acme = MockAcmeServer::start(Arc::clone(&pki), Arc::clone(&ns1.state), false).await;
+
+    let storage_dir = pki.temp_dir.join("acme-binding-storage");
+    let acl = test_pinned_acl(state.clone(), host_pk, Some(host_sk.clone()));
+    let cert_resolver = ShareCertResolver::new();
+    let cancel = CancellationToken::new();
+
+    let worker = spawn_acme_worker(
+        AcmeWorkerParams {
+            acl: Arc::clone(&acl),
+            cert_resolver: Arc::clone(&cert_resolver),
+            pen_apex: TEST_APEX.to_owned(),
+            storage_dir,
+            cert_status_file: None,
+            acme_config: AcmeHostdConfig {
+                ns1_url: ns1.base_url.clone(),
+                directory_url: Some(acme.directory_url.clone()),
+                fallback_directory_url: None,
+                disable_gts_fallback: true,
+                contact_email: Some("mailto:ops@example.com".to_owned()),
+                custom_root_pem_path: Some(pki.ca_pem_path.clone()),
+                renewal_check_interval_secs: 3_600,
+                propagation_delay_ms: 0,
+            },
+            pen_slug_binding: hogman_hostd::acme_worker::new_pen_slug_binding_slot(Some(
+                binding.clone(),
+            )),
+            shares: vec![share],
+            shares_watch: None,
+            host_secret_key_bytes: *host_sk.as_bytes(),
+            allow_insecure_http: false,
+            clock: Some(clock_fn),
+        },
+        cancel.clone(),
+    )
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !cert_resolver.has_cert(fqdn) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("ACME worker must issue cert while forwarding pen_slug_binding");
+
+    cancel.cancel();
+    let _ = worker.await;
+
+    let seen = ns1.state.lock().unwrap().seen_pen_slug_bindings.clone();
+    assert!(
+        !seen.is_empty(),
+        "mock ns1 must receive at least one POST /v1/txt"
+    );
+    assert!(
+        seen.iter().all(|b| b.as_ref() == Some(&binding)),
+        "every POST /v1/txt must carry the configured owner-signed pen_slug_binding: {seen:?}"
+    );
+
+    // Forged pen_slug_binding (signed by a non-owner key) MUST fail HostdServer::start!
+    let attacker_sk = Ed25519SecretKey::generate().unwrap();
+    let forged =
+        sign_pen_slug_binding(&attacker_sk, group_id, state.owner_epoch(), "mypen").unwrap();
+    let bad_cfg = hogman_hostd::config::HostdConfig {
+        group_id,
+        pen_apex: TEST_APEX.to_owned(),
+        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(state.genesis_hash()),
+        pinned_pk_owner: Some(state.genesis_pk_owner()),
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: false,
+        bind_addrs: Vec::new(),
+        authority_log_path: None,
+        acme_storage_dir: None,
+        acme: None,
+        pen_slug_binding: Some(forged),
+        registry_watch: None,
+        ca_bundle: hogman_hostd::sidecar::CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: hogman_hostd::ssrf::UpstreamPolicy::default(),
+        shares: Vec::new(),
+        shares_file: None,
+        pid_file: None,
+        cert_status_file: None,
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+        config_path: None,
+    };
+    let err = hogman_hostd::HostdServer::start(bad_cfg, state, ShareCertResolver::new())
+        .await
+        .expect_err("HostdServer::start MUST reject forged pen_slug_binding");
+    assert!(
+        err.to_string().contains("PenSlugBinding"),
+        "unexpected error for forged pen_slug_binding: {err}"
+    );
+}
+
+#[tokio::test]
+async fn c5_stale_pen_slug_binding_allows_startup_while_forged_stale_and_future_fail_closed() {
+    use std::collections::BTreeSet;
+    use hogman_dag::{
+        RotateOwnerOp, sign_acme_owner_rotate, sign_epoch_freshness_attestation,
+        sign_pen_slug_binding,
+    };
+    use hogman_hostd::HostdServer;
+    use hogman_hostd::config::HostdConfig;
+    use hogman_hostd::sidecar::CaBundleConfig;
+    use hogman_hostd::ssrf::UpstreamPolicy;
+
+    let owner1_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec, mut state) = make_test_pen_with_rec(&owner1_sk, &host_sk);
+    let binding_ep1 = sign_pen_slug_binding(&owner1_sk, group_id, 1, "mypen").unwrap();
+
+    // RotateOwner -> epoch 2.
+    let owner2_sk = Ed25519SecretKey::generate().unwrap();
+    let gmk2 = Gmk::generate().unwrap();
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 60;
+    let rot_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: state.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: rec.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: owner2_sk.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            rollback_to_seq: 1,
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
+            recovery_wrap: wrap_gmk(&gmk2, &rec.ek_recovery, &group_id, 2, 2, &rec.pk_recovery)
+                .unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &group_id,
+                2,
+                2,
+                2,
+                &owner2_sk.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &rec.sk_recovery,
+                &group_id,
+                2,
+                &owner2_sk.public_key(),
+            ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &rec.sk_recovery,
+                group_id,
+                2,
+                1,
+                1,
+                *state.head_hash().as_bytes(),
+                now_unix,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&rec.sk_recovery)
+    .unwrap();
+    state.apply_entry(rot_entry, None).unwrap();
+
+    let make_cfg = |binding: Option<hogman_dag::PenSlugBinding>| HostdConfig {
+        group_id,
+        pen_apex: TEST_APEX.to_owned(),
+        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(state.genesis_hash()),
+        pinned_pk_owner: Some(state.genesis_pk_owner()),
+        min_owner_epoch: 1,
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: false,
+        bind_addrs: Vec::new(),
+        authority_log_path: None,
+        acme_storage_dir: None,
+        acme: None,
+        pen_slug_binding: binding,
+        registry_watch: None,
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: Vec::new(),
+        shares_file: None,
+        pid_file: None,
+        cert_status_file: None,
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 10_000,
+        config_path: None,
+    };
+
+    // 1. Genuinely signed stale epoch-1 binding MUST NOT prevent HostdServer::start; drops to None!
+    let srv = HostdServer::start(
+        make_cfg(Some(binding_ep1.clone())),
+        state.clone(),
+        ShareCertResolver::new(),
+    )
+    .await
+    .expect("HostdServer::start MUST succeed with stale epoch-1 pen_slug_binding");
+    assert_eq!(srv.active_pen_slug_binding(), None);
+
+    // 2. Forged stale epoch-1 binding MUST still fail closed!
+    let mut forged_stale = binding_ep1;
+    forged_stale.signature[0] ^= 0xFF;
+    assert!(
+        HostdServer::start(
+            make_cfg(Some(forged_stale)),
+            state.clone(),
+            ShareCertResolver::new(),
+        )
+        .await
+        .is_err(),
+        "forged stale-epoch pen_slug_binding MUST fail HostdServer::start"
+    );
+
+    // 3. Future-epoch (epoch 3 > active 2) binding MUST fail closed!
+    let future_binding = sign_pen_slug_binding(&owner2_sk, group_id, 3, "mypen").unwrap();
+    assert!(
+        HostdServer::start(
+            make_cfg(Some(future_binding)),
+            state.clone(),
+            ShareCertResolver::new(),
+        )
+        .await
+        .is_err(),
+        "future-epoch pen_slug_binding MUST fail HostdServer::start"
+    );
+
+    // 4. Current epoch-2 binding starts cleanly and remains active!
+    let binding_ep2 = sign_pen_slug_binding(&owner2_sk, group_id, 2, "mypen").unwrap();
+    let srv2 = HostdServer::start(
+        make_cfg(Some(binding_ep2.clone())),
+        state,
+        ShareCertResolver::new(),
+    )
+    .await
+    .expect("HostdServer::start with current epoch-2 binding succeeds");
+    assert_eq!(srv2.active_pen_slug_binding(), Some(binding_ep2));
 }

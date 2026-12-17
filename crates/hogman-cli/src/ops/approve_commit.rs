@@ -282,17 +282,21 @@ pub async fn commit_approve_invite_with_options(
     let relays = parse_and_validate_relays(&commit.allowed_relay_urls, allow_insecure_http)
         .or_else(|_| {
             parse_and_validate_relays(&entries_meta.allowed_relay_urls, allow_insecure_http)
-        })?;
+        })
+        .unwrap_or_default();
     store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.head_seq = state.head_seq();
-        updated_rec.head_hash = state.head_hash();
+        updated_rec.record_verified_authority_head(&state);
         updated_rec.owner_epoch = state.owner_epoch();
         updated_rec.recovery_epoch = state.recovery_epoch();
         updated_rec.gmk_epoch = state.gmk_epoch();
         if let Some(ar) = auto_renew_record {
             updated_rec.record_auto_renew_grant(ar);
         }
-        if !relays.is_empty() {
+        // L4: Never overwrite owner-signed relay URLs with unsigned registry commit metadata.
+        if !relays.is_empty()
+            && updated_rec.owner_signed_relay_urls.is_empty()
+            && updated_rec.allowed_relay_urls.is_empty()
+        {
             updated_rec.allowed_relay_urls = relays;
         }
         Ok(())

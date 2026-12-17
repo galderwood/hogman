@@ -10,7 +10,7 @@ use super::persistence::{
     reconstruct_authority_state_with_pin, save_authority_log_atomic,
 };
 use super::pin::{
-    AUTHORITY_PIN_VERSION, AuthorityPinRecord, load_authority_pin_file, save_authority_pin_atomic,
+    AuthorityPinRecord, load_authority_pin_file, save_authority_pin_atomic,
     verify_pin_matches_genesis, verify_state_against_pin,
 };
 use super::registry_watch::{DEFAULT_REGISTRY_ENTRIES_PAGE_LIMIT, fetch_checkpoint_blob_with_sk};
@@ -535,15 +535,7 @@ pub async fn load_or_bootstrap_authority_state(
         if let Some(ref pin) = existing_pin {
             verify_state_against_pin(&state, pin)?;
         } else {
-            let backfill_pin = AuthorityPinRecord {
-                version: AUTHORITY_PIN_VERSION,
-                group_id: state.group_id(),
-                pinned_genesis_hash: state.genesis_hash(),
-                pinned_pk_owner: state.genesis_pk_owner(),
-                min_owner_epoch: min_epoch.max(state.owner_epoch()).max(1),
-                head_seq: state.head_seq(),
-                head_hash: state.head_hash(),
-            };
+            let backfill_pin = AuthorityPinRecord::from_state(&state, min_epoch);
             let target_path = log_path.to_path_buf();
             tokio::task::spawn_blocking(move || {
                 save_authority_pin_atomic(&target_path, &backfill_pin)

@@ -1,8 +1,9 @@
 //! Core client state data structures, URL validation, keychain policies/slots,
 //! and hybrid KEM keypair encoding.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -12,8 +13,9 @@ use zeroize::Zeroizing;
 
 use hogman_dag::{
     AuthorityState, CertGrantScope, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
-    EntryHash, Gmk, GrantId, GroupId, HostShareEntry, HybridKemKeyPair, ML_KEM_768_DK_LEN,
-    ML_KEM_768_EK_LEN, ScopeSalt, SubPenId, WrapAlg, X25519_KEY_LEN,
+    EntryHash, FreshnessAttestation, Gmk, GrantId, GroupId, HostShareEntry, HybridKemKeyPair,
+    LogOp, ML_KEM_768_DK_LEN, ML_KEM_768_EK_LEN, PenSlugBinding, ScopeSalt, SigAlg, SubPenId,
+    WrapAlg, X25519_KEY_LEN,
 };
 
 use crate::{CliError, Result};
@@ -347,6 +349,19 @@ pub struct AutoRenewAuditEntry {
     pub expires_at_unix: i64,
 }
 
+/// Pending owner-authenticated invite pin recorded on `hogman join` when an
+/// `InviteBundle`'s `owner_sig` verified against `active_pk_owner` and `invite_id` (`R2-1`).
+///
+/// Cross-checked against the verified Layer-0 [`AuthorityState`] on the joiner's first sync
+/// (rejecting epoch downgrades or mismatched `active_pk_owner` at `owner_epoch`) and cleared
+/// once reconciled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingInviteOwnerPin {
+    pub owner_epoch: u64,
+    pub active_pk_owner: Ed25519PublicKey,
+    pub owner_dir_seq: u64,
+}
+
 /// Persisted metadata and runtime key state for one joined/owned pen.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PenClientRecord {
@@ -372,8 +387,54 @@ pub struct PenClientRecord {
     pub gmk_epoch: u64,
     pub head_seq: u64,
     pub head_hash: EntryHash,
+    /// Whether `head_seq` itself was an `EmitCheckpoint` entry (checkpoint prefix pin).
+    #[serde(default)]
+    pub head_is_checkpoint: bool,
+    /// Rolling prefix-chain commitment at `head_seq`, if recorded (checkpoint prefix pin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_chain_hash: Option<[u8; 32]>,
+    /// Monotonic high-water `owner_epoch` observed on verified recovery-signed
+    /// [`FreshnessAttestation`]s (`M1`, prevents replaying older-epoch attestations).
+    #[serde(default)]
+    pub max_attestation_owner_epoch: u64,
+    /// Monotonic high-water `recovery_epoch` observed on verified recovery-signed
+    /// [`FreshnessAttestation`]s (`M1`, prevents replaying older recovery-epoch attestations).
+    #[serde(default)]
+    pub max_attestation_recovery_epoch: u64,
+    /// Monotonic minimum signature algorithm floor observed on verified authority states.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_sig_alg: Option<SigAlg>,
+    /// Monotonic minimum wrap algorithm floor observed on verified authority states.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wrap_alg: Option<WrapAlg>,
+    /// Revoked device public keys pinned within the current `owner_epoch` (monotonic
+    /// non-decreasing on same-epoch updates and `+1` checkpoints; cleared on `RotateOwner`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub revoked_pubkeys: BTreeSet<Ed25519PublicKey>,
+    /// Revoked `CertGrant` IDs pinned within the current `owner_epoch` (monotonic
+    /// non-decreasing on same-epoch updates and `+1` checkpoints; cleared on `RotateOwner`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub revoked_grants: BTreeSet<GrantId>,
     pub registry_url: Url,
     pub allowed_relay_urls: Vec<Url>,
+    /// Owner-authenticated relay URLs (`L4`), populated from `hogman init --relay`,
+    /// owner-encrypted `InviteBundle.relay_urls`, or verified owner-signed
+    /// `DirectorySnapshot.allowed_relay_urls`. Once non-empty, unsigned registry
+    /// `meta.allowed_relay_urls` MUST NEVER overwrite `allowed_relay_urls`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owner_signed_relay_urls: Vec<Url>,
+    /// Latest verified owner-signed `PenSlugBinding` tying `(group_id, owner_epoch, pen_slug)`
+    /// for `ns1` (`challenge-dns`) ACME DNS-01 issuance (`R3-ops-2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pen_slug_binding: Option<PenSlugBinding>,
+    /// Latest recovery-signed zero-CBOR [`FreshnessAttestation`] (`M1`, 90-day TTL)
+    /// proving minimum `(owner_epoch, recovery_epoch, head_seq, head_hash)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness_attestation: Option<FreshnessAttestation>,
+    /// Optional persisted `hostd.json` output path written by `hogman hostd init-config`,
+    /// updated automatically on sync when a newer epoch's verified `pen_slug_binding` arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostd_config_path: Option<PathBuf>,
     pub status: PenLifecycleStatus,
     pub directory: Option<DirectorySnapshot>,
     /// Monotonic out-of-log directory sequence pin within `(owner_epoch, gmk_epoch)`.
@@ -386,6 +447,11 @@ pub struct PenClientRecord {
     /// used by `DaemonRuntime` to clean up expired pending joins automatically (`#4392`, `#4395`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_invite_expires_at_unix: Option<i64>,
+    /// Pending owner-authenticated invite pin recorded on `hogman join` (`R2-1`),
+    /// cross-checked against Layer-0 `AuthorityState` on the first verified sync and cleared
+    /// once reconciled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_invite_owner_pin: Option<PendingInviteOwnerPin>,
     /// Monotonic `(gmk_epoch, shares_seq)` rollback pin per active host (`SignedHostShares`).
     #[serde(default)]
     pub host_shares_pins: BTreeMap<Ed25519PublicKey, (u64, u64)>,
@@ -424,6 +490,29 @@ impl fmt::Debug for PenClientRecord {
             .field("min_owner_epoch", &self.min_owner_epoch)
             .field("gmk_epoch", &self.gmk_epoch)
             .field("head_seq", &self.head_seq)
+            .field("head_is_checkpoint", &self.head_is_checkpoint)
+            .field("has_prefix_chain_hash", &self.prefix_chain_hash.is_some())
+            .field(
+                "max_attestation_owner_epoch",
+                &self.max_attestation_owner_epoch,
+            )
+            .field(
+                "max_attestation_recovery_epoch",
+                &self.max_attestation_recovery_epoch,
+            )
+            .field("min_sig_alg", &self.min_sig_alg)
+            .field("min_wrap_alg", &self.min_wrap_alg)
+            .field("revoked_pubkeys_count", &self.revoked_pubkeys.len())
+            .field("revoked_grants_count", &self.revoked_grants.len())
+            .field(
+                "owner_signed_relay_urls_count",
+                &self.owner_signed_relay_urls.len(),
+            )
+            .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
+            .field(
+                "has_freshness_attestation",
+                &self.freshness_attestation.is_some(),
+            )
             .field("directory_seq", &self.directory_seq)
             .field("local_host_shares_seq", &self.local_host_shares_seq)
             .field("auto_renew_grants_count", &self.auto_renew_grants.len())
@@ -470,12 +559,25 @@ impl PenClientRecord {
             gmk_epoch,
             head_seq,
             head_hash,
+            head_is_checkpoint: false,
+            prefix_chain_hash: None,
+            max_attestation_owner_epoch: min_owner_epoch,
+            max_attestation_recovery_epoch: recovery_epoch.max(1),
+            min_sig_alg: None,
+            min_wrap_alg: None,
+            revoked_pubkeys: BTreeSet::new(),
+            revoked_grants: BTreeSet::new(),
             registry_url,
             allowed_relay_urls,
+            owner_signed_relay_urls: Vec::new(),
+            pen_slug_binding: None,
+            freshness_attestation: None,
+            hostd_config_path: None,
             status: PenLifecycleStatus::Active,
             directory,
             directory_seq: 0,
             pending_invite_expires_at_unix: None,
+            pending_invite_owner_pin: None,
             host_shares_pins: BTreeMap::new(),
             cached_host_shares: BTreeMap::new(),
             local_host_shares_seq: 0,
@@ -512,13 +614,26 @@ impl PenClientRecord {
             gmk_epoch: 0,
             head_seq: 0,
             head_hash: EntryHash::ZERO,
+            head_is_checkpoint: false,
+            prefix_chain_hash: None,
+            max_attestation_owner_epoch: 1,
+            max_attestation_recovery_epoch: 1,
+            min_sig_alg: None,
+            min_wrap_alg: None,
+            revoked_pubkeys: BTreeSet::new(),
+            revoked_grants: BTreeSet::new(),
             registry_url: Url::parse(crate::cli::DEFAULT_REGISTRY_URL)
                 .expect("default registry URL is valid"),
             allowed_relay_urls: Vec::new(),
+            owner_signed_relay_urls: Vec::new(),
+            pen_slug_binding: None,
+            freshness_attestation: None,
+            hostd_config_path: None,
             status: PenLifecycleStatus::Active,
             directory: None,
             directory_seq: 0,
             pending_invite_expires_at_unix: None,
+            pending_invite_owner_pin: None,
             host_shares_pins: BTreeMap::new(),
             cached_host_shares: BTreeMap::new(),
             local_host_shares_seq: 0,
@@ -526,6 +641,53 @@ impl PenClientRecord {
             auto_renew_grants: Vec::new(),
             auto_renew_audit: Vec::new(),
             gmk: None,
+        }
+    }
+
+    /// Updates `(head_seq, head_hash, head_is_checkpoint, prefix_chain_hash)`,
+    /// recovery freshness attestation high-water marks (`M1`), monotonic algorithm floors,
+    /// and intra-epoch revocation sets from a cryptographically verified Layer-0
+    /// [`AuthorityState`].
+    pub fn record_verified_authority_head(&mut self, state: &AuthorityState) {
+        let head_seq = state.head_seq();
+        self.head_seq = head_seq;
+        self.head_hash = state.head_hash();
+        self.head_is_checkpoint = state
+            .checkpoint()
+            .is_some_and(|cp| cp.blob.seq == head_seq)
+            || state
+                .entry(head_seq)
+                .is_some_and(|e| matches!(e.body.op, LogOp::EmitCheckpoint(_)));
+        let pch = state.prefix_chain_hash();
+        self.prefix_chain_hash = if pch == EntryHash::ZERO {
+            None
+        } else {
+            Some(pch.0)
+        };
+        let att = state.latest_freshness_attestation();
+        self.max_attestation_owner_epoch = self
+            .max_attestation_owner_epoch
+            .max(att.owner_epoch)
+            .max(state.owner_epoch());
+        self.max_attestation_recovery_epoch = self
+            .max_attestation_recovery_epoch
+            .max(att.recovery_epoch)
+            .max(state.recovery_epoch());
+        self.min_sig_alg = Some(
+            self.min_sig_alg
+                .map_or(state.min_sig_alg(), |prev| prev.max(state.min_sig_alg())),
+        );
+        self.min_wrap_alg = Some(
+            self.min_wrap_alg
+                .map_or(state.min_wrap_alg(), |prev| prev.max(state.min_wrap_alg())),
+        );
+        self.revoked_pubkeys = state.revoked_pubkeys().clone();
+        self.revoked_grants = state.revoked_grants().clone();
+        let should_update_att = self.freshness_attestation.as_ref().is_none_or(|prev| {
+            prev.owner_epoch < att.owner_epoch || prev.recovery_epoch < att.recovery_epoch
+        });
+        if should_update_att {
+            self.freshness_attestation = Some(att.clone());
         }
     }
 

@@ -245,6 +245,16 @@ async fn fetch_entries_paginated_enforces_cumulative_byte_and_entry_caps() {
             .unwrap(),
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&sk_owner)
@@ -593,6 +603,16 @@ async fn mock_registry_enforces_uniform_404_bundle_single_use_409_submit_and_dir
             .unwrap(),
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&sk_owner)
@@ -618,6 +638,10 @@ async fn mock_registry_enforces_uniform_404_bundle_single_use_409_submit_and_dir
         relay_urls: vec!["https://relay1.hogman.example".to_owned()],
         pinned_handle: None,
         expires_at_unix: now + 3600,
+        owner_sig: None,
+        owner_epoch: 1,
+        owner_dir_seq: 0,
+        active_pk_owner: None,
     };
     let enc_bundle = encrypt_invite_bundle(&secret, &invite_id, &bundle, now).unwrap();
     let fth = hash_fetch_token(&secret.fetch_token());
@@ -792,6 +816,16 @@ async fn put_and_get_host_shares_roundtrip_against_mock_registry() {
             directory: enc_dir,
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&sk_owner)

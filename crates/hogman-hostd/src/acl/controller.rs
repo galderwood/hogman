@@ -3,11 +3,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use hogman_dag::{
     AuthorityState, CertGrant, CertGrantScope, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey,
-    EntryHash, GroupId, LogOp, RevocationAck, SignedLogEntry, compute_dns_scope_commit,
+    EntryHash, GroupId, LogOp, PenSlugBinding, PenSlugBindingStatus, RevocationAck, SignedLogEntry,
+    compute_dns_scope_commit,
 };
 use tokio::sync::{RwLock, broadcast, watch};
 use tokio_util::sync::CancellationToken;
@@ -37,6 +39,8 @@ pub struct AclController {
     pub(super) pinned_genesis_hash: EntryHash,
     pub(super) pinned_pk_owner: Ed25519PublicKey,
     pub(super) min_owner_epoch: AtomicU64,
+    pub(super) max_attestation_owner_epoch: AtomicU64,
+    pub(super) max_attestation_recovery_epoch: AtomicU64,
     pub(super) host_pubkey: Ed25519PublicKey,
     pub(super) host_sk: Option<Ed25519SecretKey>,
     pub(super) state: RwLock<AuthorityRuntimeState>,
@@ -69,11 +73,11 @@ impl fmt::Debug for AclController {
 }
 
 impl AclController {
-    /// Creates a new [`AclController`] initialized with a verified [`AuthorityState`].
-    ///
-    /// Pass `host_sk = Some(sk)` so the controller automatically emits signed
-    /// [`RevocationAck`] receipts on every applied log update.
-    pub fn new(
+    /// Test-only helper creating an [`AclController`] pinned to `state`'s own Genesis.
+    /// Production callers MUST use [`Self::with_pin_and_persistence`] with an explicit
+    /// out-of-band `(pinned_genesis_hash, pinned_pk_owner, min_owner_epoch)` pin (`#4330 L`).
+    #[cfg(test)]
+    pub(crate) fn new(
         state: AuthorityState,
         host_pubkey: Ed25519PublicKey,
         host_sk: Option<Ed25519SecretKey>,
@@ -81,10 +85,10 @@ impl AclController {
         Self::with_persistence_path(state, host_pubkey, host_sk, None)
     }
 
-    /// Creates a new [`AclController`] with an optional durable `authority_log_path`,
-    /// pinning `state`'s Genesis `(genesis_hash, genesis_pk_owner, owner_epoch)` (and
-    /// verifying against any existing persisted log at `authority_log_path` fail-closed).
-    pub fn with_persistence_path(
+    /// Test-only helper creating an [`AclController`] pinned to `state`'s own Genesis
+    /// with an optional durable `authority_log_path` (`#4330 L`).
+    #[cfg(test)]
+    pub(crate) fn with_persistence_path(
         state: AuthorityState,
         host_pubkey: Ed25519PublicKey,
         host_sk: Option<Ed25519SecretKey>,
@@ -133,6 +137,8 @@ impl AclController {
         }
 
         let mut effective_min_owner_epoch = min_owner_epoch;
+        let mut effective_min_att_owner_epoch = min_owner_epoch;
+        let mut effective_min_att_recovery_epoch = 1u64;
         let mut checkpoint_blobs = BTreeMap::new();
         if let Some(ref path) = authority_log_path {
             if let Some(pin) = load_authority_pin_file(path)? {
@@ -143,6 +149,10 @@ impl AclController {
                     &pinned_pk_owner,
                 )?;
                 effective_min_owner_epoch = effective_min_owner_epoch.max(pin.min_owner_epoch);
+                effective_min_att_owner_epoch =
+                    effective_min_att_owner_epoch.max(pin.max_attestation_owner_epoch);
+                effective_min_att_recovery_epoch =
+                    effective_min_att_recovery_epoch.max(pin.max_attestation_recovery_epoch);
                 verify_state_against_pin(&state, &pin)?;
             }
             if path.exists() {
@@ -164,11 +174,20 @@ impl AclController {
             }
         }
 
-        // Enforce mandatory Genesis pin AND monotonic min_owner_epoch fail-closed!
+        // Enforce mandatory Genesis pin, monotonic min_owner_epoch, AND embedded spine
+        // FreshnessAttestation high-water mark fail-closed!
         state.verify_genesis_and_epoch_pin(
             &pinned_genesis_hash,
             &pinned_pk_owner,
             effective_min_owner_epoch,
+        )?;
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        state.verify_latest_freshness_attestation_pinned(
+            now_unix,
+            effective_min_att_owner_epoch.max(effective_min_owner_epoch),
+            effective_min_att_recovery_epoch,
         )?;
 
         if let Some(cp) = state.checkpoint() {
@@ -177,6 +196,12 @@ impl AclController {
 
         let group_id = state.group_id();
         let initial_min_owner_epoch = effective_min_owner_epoch.max(state.owner_epoch());
+        let initial_att_owner_epoch = effective_min_att_owner_epoch
+            .max(state.latest_freshness_attestation().owner_epoch)
+            .max(initial_min_owner_epoch);
+        let initial_att_recovery_epoch = effective_min_att_recovery_epoch
+            .max(state.latest_freshness_attestation().recovery_epoch)
+            .max(state.recovery_epoch());
         let initial_self_revoked = !state.is_host_active(&host_pubkey);
         let self_revoked_cancel = CancellationToken::new();
         if initial_self_revoked {
@@ -190,6 +215,8 @@ impl AclController {
             pinned_genesis_hash,
             pinned_pk_owner,
             min_owner_epoch: AtomicU64::new(initial_min_owner_epoch),
+            max_attestation_owner_epoch: AtomicU64::new(initial_att_owner_epoch),
+            max_attestation_recovery_epoch: AtomicU64::new(initial_att_recovery_epoch),
             host_pubkey,
             host_sk,
             state: RwLock::new(AuthorityRuntimeState {
@@ -250,16 +277,54 @@ impl AclController {
         self.min_owner_epoch.load(Ordering::Acquire)
     }
 
+    /// Returns this controller's monotonic `max_attestation_owner_epoch` high-water floor (`>= 1`).
+    pub fn max_attestation_owner_epoch(&self) -> u64 {
+        self.max_attestation_owner_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns this controller's monotonic `max_attestation_recovery_epoch` high-water floor (`>= 1`).
+    pub fn max_attestation_recovery_epoch(&self) -> u64 {
+        self.max_attestation_recovery_epoch.load(Ordering::Acquire)
+    }
+
     /// Verifies that the current `AuthorityState` matches the pinned
-    /// `(pinned_genesis_hash, pinned_pk_owner)` AND monotonic `min_owner_epoch`.
+    /// `(pinned_genesis_hash, pinned_pk_owner)`, monotonic `min_owner_epoch`, and
+    /// monotonic freshness attestation high-water marks (`M1`).
     pub async fn verify_pinned_state(&self) -> Result<()> {
         let runtime = self.state.read().await;
+        let min_owner_epoch = self.min_owner_epoch();
         runtime.state.verify_genesis_and_epoch_pin(
             &self.pinned_genesis_hash,
             &self.pinned_pk_owner,
-            self.min_owner_epoch(),
+            min_owner_epoch,
+        )?;
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        runtime.state.verify_latest_freshness_attestation_pinned(
+            now_unix,
+            self.max_attestation_owner_epoch().max(min_owner_epoch),
+            self.max_attestation_recovery_epoch().max(1),
         )?;
         Ok(())
+    }
+
+    /// Verifies a [`PenSlugBinding`] against the current live Layer-0 [`AuthorityState`],
+    /// returning `Active` for the current `owner_epoch`, `Stale` for a legitimately signed
+    /// prior epoch, or `Err` on forgery / wrong `group_id` / invalid slug / future epoch (`C5`).
+    pub async fn verify_pen_slug_binding_status(
+        &self,
+        binding: &PenSlugBinding,
+    ) -> Result<PenSlugBindingStatus> {
+        let runtime = self.state.read().await;
+        Ok(runtime.state.verify_pen_slug_binding_status(binding)?)
+    }
+
+    /// Wakes watchers (e.g. background ACME worker) after a live configuration reload such as
+    /// updating `pen_slug_binding` on `SIGHUP`.
+    pub fn notify_state_changed(&self) {
+        self.state_rev_tx
+            .send_modify(|rev| *rev = rev.saturating_add(1));
     }
 
     /// Verifies that the current `AuthorityState` matches an expected

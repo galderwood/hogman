@@ -386,7 +386,6 @@ pub(super) fn apply_committed_renewal_locally(
     let expires_at_unix = decision.expires_at_unix;
     let audit_clone = audit_entry.clone();
     let state_head_seq = state.head_seq();
-    let state_head_hash = state.head_hash();
     let state_owner_epoch = state.owner_epoch();
 
     store.mutate_pen_atomic(&group_id, |rec| {
@@ -394,8 +393,7 @@ pub(super) fn apply_committed_renewal_locally(
             && (state_owner_epoch > rec.owner_epoch
                 || (state_owner_epoch == rec.owner_epoch && state_head_seq >= rec.head_seq))
         {
-            rec.head_seq = state_head_seq;
-            rec.head_hash = state_head_hash;
+            rec.record_verified_authority_head(&state);
             rec.owner_epoch = state_owner_epoch;
         }
         rec.remove_auto_renew_for_grant(&old_grant_id);

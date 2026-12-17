@@ -1688,6 +1688,20 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
                 2,
                 &new_owner_sk.public_key(),
             ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                sk_recovery,
+                gid,
+                2,
+                1,
+                3,
+                *owner_state_6.entry_hash(3).unwrap().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(sk_recovery)

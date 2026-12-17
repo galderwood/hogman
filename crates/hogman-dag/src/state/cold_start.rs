@@ -4,6 +4,7 @@ use super::checkpoint_verify::{VerifiedSpineState, validate_and_hydrate_checkpoi
 use super::{AuthorityState, EntryVerifier, StrictV2Verifier, checked_next};
 use crate::acme_proof::{
     KeyRotationProof, verify_acme_owner_rotate, verify_acme_recovery_rotate,
+    verify_embedded_freshness_attestation,
 };
 use crate::crypto::{Ed25519PublicKey, Ed25519Signature, EntryHash};
 use crate::log::{CheckpointBlob, LogOp, SignedLogEntry};
@@ -64,64 +65,11 @@ impl AuthorityState {
         Self::from_spine_and_checkpoint_inner(
             spine,
             checkpoint_pair,
-            Some((
+            (
                 expected_genesis_hash,
                 expected_genesis_pk_owner,
                 min_owner_epoch,
-            )),
-            tail_entries,
-            verifier,
-        )
-    }
-
-    /// Reconstructs a pen's authority state from `Genesis`, all retained spine entries
-    /// (`RotateOwner`, `RotateRecoveryKey`), the latest verified `EmitCheckpoint` entry +
-    /// out-of-line [`CheckpointBlob`], and all post-checkpoint `tail_entries` using
-    /// [`StrictV2Verifier`].
-    ///
-    /// Allows cold-start reconstruction after 30-day archive GC prunes pre-checkpoint
-    /// non-spine entries while preserving full cryptographic verification of the owner
-    /// and recovery key spine from `Genesis`.
-    pub fn from_spine_and_checkpoint_strict(
-        genesis: &SignedLogEntry,
-        spine_entries: &[SignedLogEntry],
-        latest_checkpoint_entry: &SignedLogEntry,
-        latest_checkpoint_blob: &CheckpointBlob,
-        tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
-    ) -> Result<Self> {
-        Self::from_spine_and_checkpoint(
-            genesis,
-            spine_entries,
-            latest_checkpoint_entry,
-            latest_checkpoint_blob,
-            tail_entries,
-            &StrictV2Verifier,
-        )
-    }
-
-    /// Reconstructs a pen's authority state from `Genesis`, all retained spine entries
-    /// (`RotateOwner`, `RotateRecoveryKey`), the latest verified `EmitCheckpoint` entry +
-    /// out-of-line [`CheckpointBlob`], and all post-checkpoint `tail_entries` using a
-    /// custom [`EntryVerifier`].
-    pub fn from_spine_and_checkpoint(
-        genesis: &SignedLogEntry,
-        spine_entries: &[SignedLogEntry],
-        latest_checkpoint_entry: &SignedLogEntry,
-        latest_checkpoint_blob: &CheckpointBlob,
-        tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
-        verifier: &dyn EntryVerifier,
-    ) -> Result<Self> {
-        let mut full_spine = Vec::with_capacity(spine_entries.len() + 1);
-        full_spine.push(genesis.clone());
-        if spine_entries.first() == Some(genesis) {
-            full_spine.extend_from_slice(&spine_entries[1..]);
-        } else {
-            full_spine.extend_from_slice(spine_entries);
-        }
-        Self::from_spine_and_checkpoint_inner(
-            &full_spine,
-            Some((latest_checkpoint_entry, latest_checkpoint_blob)),
-            None,
+            ),
             tail_entries,
             verifier,
         )
@@ -130,7 +78,7 @@ impl AuthorityState {
     fn from_spine_and_checkpoint_inner(
         spine: &[SignedLogEntry],
         checkpoint: Option<(&SignedLogEntry, &CheckpointBlob)>,
-        pin: Option<(&EntryHash, &Ed25519PublicKey, u64)>,
+        pin: (&EntryHash, &Ed25519PublicKey, u64),
         tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
         verifier: &dyn EntryVerifier,
     ) -> Result<Self> {
@@ -148,25 +96,24 @@ impl AuthorityState {
 
         // 1. Validate Genesis fully via the standard Genesis constructor (including deterministic group_id).
         let genesis_state = Self::from_genesis_with_verifier(genesis.clone(), verifier)?;
-        if let Some((expected_genesis_hash, expected_genesis_pk_owner, _)) = pin {
-            if *expected_genesis_hash == EntryHash::ZERO {
-                return Err(DagError::Unauthorized(
-                    "expected genesis_hash pin must be non-zero".to_owned(),
-                ));
-            }
-            expected_genesis_pk_owner.validate()?;
-            if genesis_state.genesis_hash() != *expected_genesis_hash {
-                return Err(DagError::Unauthorized(
-                    "Genesis entry hash mismatch against pinned genesis_hash (possible fake-pen swap)"
-                        .to_owned(),
-                ));
-            }
-            if genesis_state.genesis_pk_owner() != *expected_genesis_pk_owner {
-                return Err(DagError::Unauthorized(
-                    "Genesis pk_owner mismatch against pinned genesis_pk_owner (possible fake-pen swap)"
-                        .to_owned(),
-                ));
-            }
+        let (expected_genesis_hash, expected_genesis_pk_owner, min_owner_epoch) = pin;
+        if *expected_genesis_hash == EntryHash::ZERO {
+            return Err(DagError::Unauthorized(
+                "expected genesis_hash pin must be non-zero".to_owned(),
+            ));
+        }
+        expected_genesis_pk_owner.validate()?;
+        if genesis_state.genesis_hash() != *expected_genesis_hash {
+            return Err(DagError::Unauthorized(
+                "Genesis entry hash mismatch against pinned genesis_hash (possible fake-pen swap)"
+                    .to_owned(),
+            ));
+        }
+        if genesis_state.genesis_pk_owner() != *expected_genesis_pk_owner {
+            return Err(DagError::Unauthorized(
+                "Genesis pk_owner mismatch against pinned genesis_pk_owner (possible fake-pen swap)"
+                    .to_owned(),
+            ));
         }
 
         // Fast path when no checkpoint is provided: spine must be a contiguous key-rotation
@@ -211,9 +158,16 @@ impl AuthorityState {
                     verifier,
                 )?;
             }
-            if let Some((eh, epk, min_owner_epoch)) = pin {
-                state.verify_genesis_and_epoch_pin(eh, epk, min_owner_epoch)?;
-            }
+            state.verify_genesis_and_epoch_pin(
+                expected_genesis_hash,
+                expected_genesis_pk_owner,
+                min_owner_epoch,
+            )?;
+            state.verify_latest_freshness_attestation_pinned(
+                verifier.current_unix_secs(),
+                min_owner_epoch,
+                1,
+            )?;
             state.check_invariants()?;
             return Ok(state);
         };
@@ -273,6 +227,7 @@ impl AuthorityState {
         let mut retired_rec_eks = BTreeSet::new();
         let mut last_rec_rot_seq = 1u64;
         let mut cur_max_seen_gmk_epoch = 1u64;
+        let mut cur_freshness_attestation = genesis_state.latest_freshness_attestation.clone();
 
         let mut entries = genesis_state.entries;
         let mut entry_hashes = genesis_state.entry_hashes;
@@ -395,6 +350,15 @@ impl AuthorityState {
                         &op.pk_owner_new,
                         &op.ns1_rotate_sig,
                     )?;
+                    verify_embedded_freshness_attestation(
+                        &cur_pk_recovery,
+                        &group_id,
+                        op.new_owner_epoch,
+                        cur_recovery_epoch,
+                        op.rollback_to_seq,
+                        entry.body.prev_hash.as_bytes(),
+                        &op.freshness_attestation,
+                    )?;
 
                     retired_owner_pks.insert(cur_pk_owner);
                     cur_owner_epoch = expected_owner_epoch;
@@ -408,6 +372,7 @@ impl AuthorityState {
                     });
                     last_owner_rot_seq = entry.body.seq;
                     cur_max_seen_gmk_epoch = op.gmk_epoch;
+                    cur_freshness_attestation = op.freshness_attestation.clone();
                     op.gmk_epoch
                 }
                 LogOp::RotateRecoveryKey(op) => {
@@ -497,6 +462,15 @@ impl AuthorityState {
                         &op.ns1_recovery_rotate_owner_sig,
                         &op.ns1_recovery_rotate_old_sig,
                     )?;
+                    verify_embedded_freshness_attestation(
+                        &op.pk_recovery_new,
+                        &group_id,
+                        cur_owner_epoch,
+                        op.new_recovery_epoch,
+                        entry.body.seq.saturating_sub(1),
+                        entry.body.prev_hash.as_bytes(),
+                        &op.freshness_attestation,
+                    )?;
 
                     retired_rec_pks.insert(cur_pk_recovery);
                     retired_rec_eks.insert(cur_ek_recovery);
@@ -514,6 +488,7 @@ impl AuthorityState {
                     });
                     last_rec_rot_seq = entry.body.seq;
                     cur_max_seen_gmk_epoch = op.gmk_epoch;
+                    cur_freshness_attestation = op.freshness_attestation.clone();
                     op.gmk_epoch
                 }
                 _ => {
@@ -538,6 +513,7 @@ impl AuthorityState {
         let mut state = validate_and_hydrate_checkpoint(
             VerifiedSpineState {
                 group_id,
+                genesis_hash,
                 genesis_min_sig,
                 genesis_min_wrap,
                 genesis_pk_owner,
@@ -557,6 +533,7 @@ impl AuthorityState {
                 retired_rec_pks,
                 retired_rec_eks,
                 last_rec_rot_seq,
+                latest_freshness_attestation: cur_freshness_attestation,
                 max_seen_gmk_epoch: cur_max_seen_gmk_epoch,
                 entries,
                 entry_hashes,
@@ -589,9 +566,16 @@ impl AuthorityState {
             )?;
         }
 
-        if let Some((eh, epk, min_owner_epoch)) = pin {
-            state.verify_genesis_and_epoch_pin(eh, epk, min_owner_epoch)?;
-        }
+        state.verify_genesis_and_epoch_pin(
+            expected_genesis_hash,
+            expected_genesis_pk_owner,
+            min_owner_epoch,
+        )?;
+        state.verify_latest_freshness_attestation_pinned(
+            verifier.current_unix_secs(),
+            min_owner_epoch,
+            1,
+        )?;
 
         Ok(state)
     }

@@ -1,20 +1,24 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
-use super::types::{Ed25519PublicKey, GrantId, GroupId, ScopeSalt, SubPenId};
+use super::types::{Ed25519PublicKey, GrantId, GroupId, ScopeSalt, SigAlg, SubPenId};
 use super::wrap::Gmk;
 use super::{deserialize_fixed_bytes, random_bytes, serialize_fixed_bytes};
+use crate::acme_proof::PenSlugBinding;
 use crate::cbor::{
     CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_text, expect_bytes,
     expect_fixed_bytes, expect_text,
 };
+use crate::names::{
+    MAX_DNS_LABEL_LEN, MAX_FQDN_LEN, is_rfc1123_lower_label, validate_pen_slug,
+};
 use crate::{
-    DIRECTORY_AAD_DOMAIN, DagError, ED25519_PK_LEN, GRANT_ID_LEN, GROUP_ID_LEN, Result,
-    SCOPE_SALT_LEN, SUBPEN_ID_LEN, XCHACHA20_NONCE_LEN,
+    DIRECTORY_AAD_DOMAIN, DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_LEN,
+    Result, SCOPE_SALT_LEN, SUBPEN_ID_LEN, XCHACHA20_NONCE_LEN,
 };
 
 /// Domain separator for out-of-log owner-signed [`SignedDirectorySnapshot`] payloads.
@@ -22,6 +26,134 @@ pub const DIRECTORY_SNAPSHOT_SIGNING_CONTEXT: &[u8] = b"hogman-v2-directory-snap
 
 /// Maximum length (in Unicode scalar values) of a human-readable directory display string.
 pub const MAX_DIRECTORY_DISPLAY_LEN: usize = 64;
+
+/// Maximum number of owner-signed relay URLs permitted in a [`DirectorySnapshot`] (`L4`).
+pub const MAX_DIRECTORY_RELAY_URLS: usize = 8;
+
+/// Maximum UTF-8 byte length of a single owner-signed relay URL in a [`DirectorySnapshot`] (`L4`).
+pub const MAX_DIRECTORY_RELAY_URL_BYTES: usize = 256;
+
+/// Strictly validates a single owner-signed relay URL (`L4`):
+/// - non-empty and `<= 256` bytes, printable ASCII without whitespace or control characters
+/// - strictly `https://` scheme
+/// - zero userinfo (`@`), query (`?`), fragment (`#`), or backslash (`\`)
+/// - valid lowercase RFC 1123 multi-label DNS hostname (`>= 2` labels, no trailing dot,
+///   zero raw IPv4/IPv6 literals or numeric-only final label)
+/// - optional canonical port (`1..=65535`)
+/// - optional clean URL path (no `..` traversal or empty `//` segments).
+pub fn validate_relay_url(raw: &str) -> Result<()> {
+    if raw.is_empty() || raw.len() > MAX_DIRECTORY_RELAY_URL_BYTES {
+        return Err(DagError::InvalidName(format!(
+            "allowed_relay_url must be 1..={MAX_DIRECTORY_RELAY_URL_BYTES} bytes, got {}",
+            raw.len()
+        )));
+    }
+    if raw
+        .bytes()
+        .any(|b| !b.is_ascii() || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(DagError::InvalidName(
+            "allowed_relay_url contains forbidden whitespace, control, or non-ASCII characters"
+                .to_owned(),
+        ));
+    }
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return Err(DagError::InvalidName(format!(
+            "allowed_relay_url {raw:?} must use the https:// scheme"
+        )));
+    };
+    if rest.is_empty()
+        || rest.contains('@')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('\\')
+    {
+        return Err(DagError::InvalidName(format!(
+            "allowed_relay_url {raw:?} must not contain userinfo, query, fragment, or backslashes"
+        )));
+    }
+
+    let (authority, path_opt) = match rest.split_once('/') {
+        Some((auth, path_tail)) => (auth, Some(path_tail)),
+        None => (rest, None),
+    };
+    if authority.is_empty() || authority.contains('[') || authority.contains(']') {
+        return Err(DagError::InvalidName(format!(
+            "allowed_relay_url {raw:?} must specify a DNS hostname (raw IP literals forbidden)"
+        )));
+    }
+
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(port_str) = port_opt {
+        if port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.starts_with('0')
+        {
+            return Err(DagError::InvalidName(format!(
+                "allowed_relay_url {raw:?} has invalid port {port_str:?}"
+            )));
+        }
+        let port: u16 = port_str.parse().map_err(|_| {
+            DagError::InvalidName(format!(
+                "allowed_relay_url {raw:?} port {port_str:?} out of range 1..=65535"
+            ))
+        })?;
+        if port == 0 {
+            return Err(DagError::InvalidName(format!(
+                "allowed_relay_url {raw:?} port must be >= 1"
+            )));
+        }
+    }
+
+    if host.is_empty()
+        || host.len() > MAX_FQDN_LEN
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return Err(DagError::InvalidName(format!(
+            "allowed_relay_url {raw:?} must specify a valid canonical DNS hostname"
+        )));
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return Err(DagError::InvalidName(format!(
+            "allowed_relay_url {raw:?} hostname must contain at least two DNS labels"
+        )));
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > MAX_DNS_LABEL_LEN || !is_rfc1123_lower_label(label) {
+            return Err(DagError::InvalidName(format!(
+                "allowed_relay_url {raw:?} has invalid DNS hostname label {label:?}"
+            )));
+        }
+    }
+    if let Some(tld) = labels.last()
+        && (tld.bytes().all(|b| b.is_ascii_digit()) || tld.starts_with("0x"))
+    {
+        return Err(DagError::InvalidName(format!(
+            "allowed_relay_url {raw:?} must not use a numeric or IP-like hostname"
+        )));
+    }
+
+    if let Some(path_tail) = path_opt
+        && !path_tail.is_empty()
+    {
+        let trimmed = path_tail.strip_suffix('/').unwrap_or(path_tail);
+        for seg in trimmed.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(DagError::InvalidName(format!(
+                    "allowed_relay_url {raw:?} contains invalid path segment"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
 
 /// Validates a human-readable Layer-1 directory display string (`pen_name`, `handle`,
 /// `device_name`, `subpen.name`, `share.display_name`): `<= 64` chars, printable, rejecting
@@ -168,8 +300,9 @@ impl CanonicalCbor for ShareDefinition {
 /// Complete Layer-1 pen directory snapshot encrypted under `GMK`.
 ///
 /// Contains ALL human-readable names (pen name, member handles, device display
-/// names, Sub-Pen names/slugs/salts, and share definitions) so `hogman-registry`
-/// remains provably payload-blind.
+/// names, Sub-Pen names/slugs/salts, and share definitions) plus optional
+/// owner-signed `pen_slug_binding` (`R3-ops-2`) and `allowed_relay_urls` (`L4`)
+/// so `hogman-registry` remains provably payload-blind.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectorySnapshot {
     pub pen_name: String,
@@ -177,11 +310,15 @@ pub struct DirectorySnapshot {
     pub members: BTreeMap<Ed25519PublicKey, MemberProfile>,
     pub subpens: BTreeMap<SubPenId, SubPenProfile>,
     pub shares: BTreeMap<String, ShareDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pen_slug_binding: Option<PenSlugBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_relay_urls: Vec<String>,
 }
 
 impl DirectorySnapshot {
-    /// Validates all human-readable display fields in this snapshot against
-    /// [`validate_directory_display_str`].
+    /// Validates all human-readable display fields, optional `pen_slug_binding`, and
+    /// `allowed_relay_urls` in this snapshot.
     pub fn validate_display_fields(&self) -> Result<()> {
         validate_directory_display_str("pen_name", &self.pen_name)?;
         validate_directory_display_str("pen_slug", &self.pen_slug)?;
@@ -197,6 +334,62 @@ impl DirectorySnapshot {
             validate_directory_display_str("share.key", key)?;
             validate_directory_display_str("share.share_slug", &share.share_slug)?;
             validate_directory_display_str("share.display_name", &share.display_name)?;
+        }
+        self.validate_pen_slug_binding_shape()?;
+        self.validate_allowed_relay_urls()?;
+        Ok(())
+    }
+
+    /// Validates structural well-formedness of `pen_slug_binding` when present
+    /// (slug grammar, positive `owner_epoch`, supported `sig_alg`, 64-byte signature,
+    /// and equality with `self.pen_slug` whenever `self.pen_slug` is non-empty).
+    pub fn validate_pen_slug_binding_shape(&self) -> Result<()> {
+        if let Some(ref binding) = self.pen_slug_binding {
+            validate_pen_slug(&binding.pen_slug)?;
+            if !self.pen_slug.is_empty() && binding.pen_slug != self.pen_slug {
+                return Err(DagError::InvalidName(format!(
+                    "pen_slug_binding.pen_slug {:?} does not match directory pen_slug {:?}",
+                    binding.pen_slug, self.pen_slug
+                )));
+            }
+            if binding.owner_epoch < 1 {
+                return Err(DagError::InvalidLog(
+                    "pen_slug_binding owner_epoch must be >= 1".to_owned(),
+                ));
+            }
+            if binding.sig_alg != SigAlg::Ed25519 {
+                return Err(DagError::Crypto(format!(
+                    "unsupported pen_slug_binding sig_alg {:?}",
+                    binding.sig_alg
+                )));
+            }
+            if binding.signature.len() != ED25519_SIG_LEN {
+                return Err(DagError::InvalidKey(format!(
+                    "pen_slug_binding signature must be {ED25519_SIG_LEN} bytes, got {}",
+                    binding.signature.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates `allowed_relay_urls` (`<= 8` unique strictly `https://` DNS relay URLs, `L4`).
+    pub fn validate_allowed_relay_urls(&self) -> Result<()> {
+        if self.allowed_relay_urls.len() > MAX_DIRECTORY_RELAY_URLS {
+            return Err(DagError::InvalidName(format!(
+                "allowed_relay_urls exceeds maximum of {MAX_DIRECTORY_RELAY_URLS} URLs (got {})",
+                self.allowed_relay_urls.len()
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for url in &self.allowed_relay_urls {
+            validate_relay_url(url)?;
+            let normalized = url.trim_end_matches('/');
+            if !seen.insert(normalized) {
+                return Err(DagError::InvalidName(format!(
+                    "duplicate relay URL {url:?} in DirectorySnapshot.allowed_relay_urls"
+                )));
+            }
         }
         Ok(())
     }
@@ -228,12 +421,26 @@ impl CanonicalCbor for DirectorySnapshot {
             shares_arr.push(item.build());
         }
 
+        let binding_val = match &self.pen_slug_binding {
+            Some(b) => Some(b.to_cbor_value()?),
+            None => None,
+        };
+        let relays_val = if self.allowed_relay_urls.is_empty() {
+            None
+        } else {
+            Some(Value::Array(
+                self.allowed_relay_urls.iter().map(cbor_text).collect(),
+            ))
+        };
+
         let mut map = CborMapBuilder::new();
         map.insert(0, cbor_text(&self.pen_name))
             .insert(1, cbor_text(&self.pen_slug))
             .insert(2, Value::Array(members_arr))
             .insert(3, Value::Array(subpens_arr))
-            .insert(4, Value::Array(shares_arr));
+            .insert(4, Value::Array(shares_arr))
+            .insert_opt(5, binding_val)
+            .insert_opt(6, relays_val);
         Ok(map.build())
     }
 
@@ -296,6 +503,18 @@ impl CanonicalCbor for DirectorySnapshot {
             shares.insert(key, def);
         }
 
+        let pen_slug_binding = match r.take_optional(5) {
+            Some(v) => Some(PenSlugBinding::from_cbor_value(v)?),
+            None => None,
+        };
+
+        let mut allowed_relay_urls = Vec::new();
+        if let Some(relays_val) = r.take_optional(6) {
+            for item in crate::cbor::expect_array(relays_val)? {
+                allowed_relay_urls.push(expect_text(item)?.to_owned());
+            }
+        }
+
         r.finish()?;
         Ok(Self {
             pen_name,
@@ -303,6 +522,8 @@ impl CanonicalCbor for DirectorySnapshot {
             members,
             subpens,
             shares,
+            pen_slug_binding,
+            allowed_relay_urls,
         })
     }
 

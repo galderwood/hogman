@@ -267,6 +267,10 @@ fn encrypted_invite_bundle_roundtrip_expiry_aad_unknown_keys_and_size_bounds() {
         registry_url: Some("https://registry.example.net".to_owned()),
         relay_urls: vec!["https://relay1.example.net".to_owned()],
         pinned_handle: Some("alice".to_owned()),
+        owner_sig: None,
+        owner_epoch: 1,
+        owner_dir_seq: 5,
+        active_pk_owner: Some(owner_sk.public_key()),
     };
 
     let enc = encrypt_invite_bundle(&secret, &invite_id, &bundle, now).unwrap();
@@ -337,6 +341,8 @@ fn encrypted_invite_bundle_roundtrip_expiry_aad_unknown_keys_and_size_bounds() {
         .insert(4, cbor_text(&bundle.pen_apex))
         .insert(5, cbor_i64(bundle.expires_at_unix))
         .insert(7, Value::Array(vec![]))
+        .insert(10, cbor_u64(1))
+        .insert(11, cbor_u64(0))
         .insert(42, cbor_text("unknown"));
     let bad_bundle_cbor = encode_canonical_value_int_keys(&bad_bundle_map.build()).unwrap();
     assert!(InviteBundle::from_canonical_cbor(&bad_bundle_cbor).is_err());
@@ -556,6 +562,10 @@ fn invite_bundle_and_submission_meta_padding_hide_lengths_and_bind_mac_uses_doma
         registry_url: None,
         relay_urls: vec![],
         pinned_handle: None,
+        owner_sig: None,
+        owner_epoch: 1,
+        owner_dir_seq: 0,
+        active_pk_owner: Some(owner_pk),
     };
     let bundle_longer = InviteBundle {
         group_id,
@@ -570,6 +580,10 @@ fn invite_bundle_and_submission_meta_padding_hide_lengths_and_bind_mac_uses_doma
             "https://relay-2.example.net".to_owned(),
         ],
         pinned_handle: Some("alice_long_member_handle".to_owned()),
+        owner_sig: None,
+        owner_epoch: 1,
+        owner_dir_seq: 42,
+        active_pk_owner: Some(owner_pk),
     };
     let enc_b_short = encrypt_invite_bundle(&secret, &invite_id, &bundle_short, now).unwrap();
     let enc_b_longer = encrypt_invite_bundle(&secret, &invite_id, &bundle_longer, now).unwrap();
@@ -622,4 +636,113 @@ fn invite_bundle_and_submission_meta_padding_hide_lengths_and_bind_mac_uses_doma
     manual.update(&(enc_meta_cbor.len() as u32).to_be_bytes());
     manual.update(&enc_meta_cbor);
     assert_eq!(computed_mac.as_bytes(), manual.finalize().as_bytes());
+}
+
+#[test]
+fn r2_1_invite_bundle_owner_sig_binds_invite_id_owner_epoch_dir_seq_and_active_pk_owner() {
+    let genesis_owner_sk = Ed25519SecretKey::generate().unwrap();
+    let epoch2_owner_sk = Ed25519SecretKey::generate().unwrap();
+    let secret_a = InviteSecret::generate().unwrap();
+    let secret_b = InviteSecret::generate().unwrap();
+    let invite_id_a = secret_a.invite_id();
+    let invite_id_b = secret_b.invite_id();
+    let now = 1_750_000_000i64;
+
+    // 1. Epoch-1 bundle signed for invite_id_a MUST verify under invite_id_a,
+    //    and MUST FAIL if re-wrapped under invite_id_b or if owner_dir_seq is tampered!
+    let mut bundle_ep1 = InviteBundle {
+        group_id: GroupId::generate().unwrap(),
+        genesis_hash: EntryHash([0x22; 32]),
+        pk_owner: genesis_owner_sk.public_key(),
+        pen_slug: "homelab".to_owned(),
+        pen_apex: DEFAULT_PEN_APEX.to_owned(),
+        expires_at_unix: now + 3600,
+        registry_url: Some("https://registry.example.net".to_owned()),
+        relay_urls: vec!["https://relay.example.net".to_owned()],
+        pinned_handle: None,
+        owner_sig: None,
+        owner_epoch: 1,
+        owner_dir_seq: 5,
+        active_pk_owner: Some(genesis_owner_sk.public_key()),
+    };
+    bundle_ep1
+        .sign_by_owner(&genesis_owner_sk, &invite_id_a)
+        .expect("epoch-1 owner signs bundle");
+    bundle_ep1
+        .verify_owner_signature(&genesis_owner_sk.public_key(), &invite_id_a)
+        .expect("signature verifies for original invite_id_a");
+    assert!(bundle_ep1.has_verified_owner_signature(&invite_id_a));
+
+    assert!(
+        bundle_ep1
+            .verify_owner_signature(&genesis_owner_sk.public_key(), &invite_id_b)
+            .is_err(),
+        "re-wrapping owner_sig under a different invite_id MUST fail verify_owner_signature"
+    );
+    assert!(
+        !bundle_ep1.has_verified_owner_signature(&invite_id_b),
+        "re-wrapping owner_sig under a different invite_id MUST fail has_verified_owner_signature"
+    );
+
+    let mut tampered_dir_seq = bundle_ep1.clone();
+    tampered_dir_seq.owner_dir_seq = 0;
+    assert!(
+        tampered_dir_seq
+            .verify_owner_signature(&genesis_owner_sk.public_key(), &invite_id_a)
+            .is_err(),
+        "tampering with owner_dir_seq MUST invalidate owner_sig"
+    );
+
+    // 2. Epoch-2 (post-RotateOwner) bundle MUST be signed by epoch-2 active_pk_owner,
+    //    and retired epoch-1 genesis key MUST NOT verify against epoch-2 pk_owner!
+    let mut bundle_ep2 = InviteBundle {
+        group_id: bundle_ep1.group_id,
+        genesis_hash: bundle_ep1.genesis_hash,
+        pk_owner: genesis_owner_sk.public_key(),
+        pen_slug: "homelab".to_owned(),
+        pen_apex: DEFAULT_PEN_APEX.to_owned(),
+        expires_at_unix: now + 3600,
+        registry_url: Some("https://registry.example.net".to_owned()),
+        relay_urls: vec!["https://relay2.example.net".to_owned()],
+        pinned_handle: None,
+        owner_sig: None,
+        owner_epoch: 2,
+        owner_dir_seq: 9,
+        active_pk_owner: Some(epoch2_owner_sk.public_key()),
+    };
+    assert!(
+        bundle_ep2
+            .sign_by_owner(&genesis_owner_sk, &invite_id_a)
+            .is_err(),
+        "retired epoch-1 genesis key MUST NOT sign an epoch-2 InviteBundle"
+    );
+    bundle_ep2
+        .sign_by_owner(&epoch2_owner_sk, &invite_id_a)
+        .expect("epoch-2 active owner signs epoch-2 InviteBundle");
+    bundle_ep2
+        .verify_owner_signature(&epoch2_owner_sk.public_key(), &invite_id_a)
+        .expect("epoch-2 active owner signature verifies");
+    assert!(
+        bundle_ep1
+            .verify_owner_signature(&epoch2_owner_sk.public_key(), &invite_id_a)
+            .is_err(),
+        "retired epoch-1 bundle MUST NOT verify against epoch-2 active pk_owner"
+    );
+
+    // 3. Structural owner_epoch / active_pk_owner invariants fail closed.
+    let mut bad_zero_epoch = bundle_ep1.clone();
+    bad_zero_epoch.owner_epoch = 0;
+    assert!(bad_zero_epoch.validate().is_err());
+
+    let mut bad_ep2_no_active = bundle_ep2.clone();
+    bad_ep2_no_active.active_pk_owner = None;
+    assert!(bad_ep2_no_active.validate().is_err());
+
+    let mut bad_ep2_genesis_active = bundle_ep2.clone();
+    bad_ep2_genesis_active.active_pk_owner = Some(genesis_owner_sk.public_key());
+    assert!(bad_ep2_genesis_active.validate().is_err());
+
+    let mut bad_ep1_wrong_active = bundle_ep1;
+    bad_ep1_wrong_active.active_pk_owner = Some(epoch2_owner_sk.public_key());
+    assert!(bad_ep1_wrong_active.validate().is_err());
 }

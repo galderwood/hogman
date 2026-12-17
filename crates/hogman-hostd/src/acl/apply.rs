@@ -173,14 +173,34 @@ impl AclController {
 
             let head_seq = state.head_seq();
             let owner_epoch = state.owner_epoch();
+            let att_owner_epoch = state.latest_freshness_attestation().owner_epoch;
+            let att_recovery_epoch = state.latest_freshness_attestation().recovery_epoch;
             let next_min_epoch = self
                 .min_owner_epoch
                 .fetch_max(owner_epoch, Ordering::AcqRel)
                 .max(owner_epoch);
+            let next_att_owner_epoch = self
+                .max_attestation_owner_epoch
+                .fetch_max(att_owner_epoch, Ordering::AcqRel)
+                .max(att_owner_epoch)
+                .max(next_min_epoch);
+            let next_att_recovery_epoch = self
+                .max_attestation_recovery_epoch
+                .fetch_max(att_recovery_epoch, Ordering::AcqRel)
+                .max(att_recovery_epoch)
+                .max(1);
             state.verify_genesis_and_epoch_pin(
                 &self.pinned_genesis_hash,
                 &self.pinned_pk_owner,
                 next_min_epoch,
+            )?;
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+            state.verify_latest_freshness_attestation_pinned(
+                now_unix,
+                next_att_owner_epoch,
+                next_att_recovery_epoch,
             )?;
             let is_frozen_now = state.is_frozen();
             let became_frozen = !prev_frozen && is_frozen_now;

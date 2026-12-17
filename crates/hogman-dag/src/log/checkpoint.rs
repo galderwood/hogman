@@ -4,7 +4,7 @@ use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
 use super::records::{CertGrant, DeviceRecord, SubPenAdminDelegation};
-use crate::acme_proof::KeyRotationProof;
+use crate::acme_proof::{FreshnessAttestation, KeyRotationProof};
 use crate::cbor::{
     CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_u16, cbor_u64, expect_array,
     expect_fixed_bytes, expect_u16, expect_u64,
@@ -14,16 +14,37 @@ use crate::crypto::{
     SigAlg, SubPenId, WrapAlg,
 };
 use crate::{
-    CHECKPOINT_BLOB_DOMAIN, DagError, ED25519_PK_LEN, GRANT_ID_LEN, GROUP_ID_LEN, Result,
-    SUBPEN_ID_LEN,
+    CHECKPOINT_BLOB_DOMAIN, DagError, ED25519_PK_LEN, GRANT_ID_LEN, GROUP_ID_LEN,
+    PREFIX_CHAIN_DOMAIN, Result, SUBPEN_ID_LEN,
 };
+
+/// Computes the initial rolling prefix commitment at `Genesis` (`seq = 1`):
+/// `BLAKE3("hogman-v2-prefix-chain/v1" || genesis_hash)`.
+pub fn genesis_prefix_chain_hash(genesis_hash: &EntryHash) -> EntryHash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(PREFIX_CHAIN_DOMAIN);
+    hasher.update(genesis_hash.as_bytes());
+    EntryHash(*hasher.finalize().as_bytes())
+}
+
+/// Advances the rolling prefix commitment by one applied Layer-0 entry:
+/// `BLAKE3("hogman-v2-prefix-chain/v1" || prev_prefix_chain_hash || entry_hash)`.
+pub fn next_prefix_chain_hash(prev_prefix_chain_hash: &EntryHash, entry_hash: &EntryHash) -> EntryHash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(PREFIX_CHAIN_DOMAIN);
+    hasher.update(prev_prefix_chain_hash.as_bytes());
+    hasher.update(entry_hash.as_bytes());
+    EntryHash(*hasher.finalize().as_bytes())
+}
 
 /// Out-of-line Checkpoint blob committed by hash in `EmitCheckpoint`.
 ///
 /// Preserves the complete active roster, monotonic `revoked_pubkeys`, monotonic
-/// `revoked_grants`, Sub-Pen delegations, active algorithm floors, and active
-/// recovery parameters so clients can compact pre-checkpoint non-spine history
-/// without losing revocation or recovery safety.
+/// `revoked_grants`, Sub-Pen delegations, active algorithm floors, active
+/// recovery parameters, and cryptographic prefix bindings (`genesis_hash`,
+/// `last_spine_seq`/`last_spine_hash`, `prev_checkpoint_seq`/`prev_checkpoint_hash`,
+/// and cumulative `prefix_chain_hash`) so clients can compact pre-checkpoint
+/// non-spine history without losing revocation, prefix-continuity, or recovery safety.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointBlob {
     pub group_id: GroupId,
@@ -53,6 +74,26 @@ pub struct CheckpointBlob {
     pub genesis_pk_owner: Ed25519PublicKey,
     pub genesis_pk_recovery: Ed25519PublicKey,
     pub key_rotations: Vec<KeyRotationProof>,
+    /// Canonical `EntryHash` of the pen's `Genesis` entry (`seq = 1`), binding this
+    /// checkpoint cryptographically to the exact Genesis anchor.
+    pub genesis_hash: EntryHash,
+    /// Sequence number of the latest spine entry (`Genesis`, `RotateOwner`, or
+    /// `RotateRecoveryKey`) strictly preceding this checkpoint (`< self.seq`).
+    pub last_spine_seq: u64,
+    /// Canonical `EntryHash` of the spine entry at `last_spine_seq`.
+    pub last_spine_hash: EntryHash,
+    /// Sequence number of the immediately preceding `EmitCheckpoint`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_checkpoint_seq: Option<u64>,
+    /// Canonical `EntryHash` of the immediately preceding `EmitCheckpoint`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_checkpoint_hash: Option<EntryHash>,
+    /// Cumulative rolling BLAKE3 prefix commitment over `seq = 1..=(self.seq - 1)`:
+    /// `BLAKE3("hogman-v2-prefix-chain/v1" || prev_prefix_chain_hash || entry_hash)`.
+    pub prefix_chain_hash: EntryHash,
+    /// Mandatory recovery-signed freshness attestation (`M1`) carried from the latest spine
+    /// op (`Genesis`, `RotateOwner`, or `RotateRecoveryKey`) for `(owner_epoch, recovery_epoch)`.
+    pub freshness_attestation: FreshnessAttestation,
 }
 
 mod serde_subpen_delegations {
@@ -208,7 +249,18 @@ impl CanonicalCbor for CheckpointBlob {
                 24,
                 cbor_bytes(self.genesis_pk_recovery.as_bytes().as_slice()),
             )
-            .insert(25, Value::Array(key_rotations_arr));
+            .insert(25, Value::Array(key_rotations_arr))
+            .insert(26, cbor_bytes(self.genesis_hash.as_bytes().as_slice()))
+            .insert(27, cbor_u64(self.last_spine_seq))
+            .insert(28, cbor_bytes(self.last_spine_hash.as_bytes().as_slice()))
+            .insert_opt(29, self.prev_checkpoint_seq.map(cbor_u64))
+            .insert_opt(
+                30,
+                self.prev_checkpoint_hash
+                    .map(|h| cbor_bytes(h.as_bytes().as_slice())),
+            )
+            .insert(31, cbor_bytes(self.prefix_chain_hash.as_bytes().as_slice()))
+            .insert(32, self.freshness_attestation.to_cbor_value()?);
         Ok(map.build())
     }
 
@@ -405,6 +457,25 @@ impl CanonicalCbor for CheckpointBlob {
         for item in expect_array(r.take_required(25)?)? {
             key_rotations.push(KeyRotationProof::from_cbor_value(item)?);
         }
+        let genesis_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(26)?)?);
+        let last_spine_seq = expect_u64(r.take_required(27)?)?;
+        let last_spine_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(28)?)?);
+        let prev_checkpoint_seq = match r.take_optional(29) {
+            Some(v) => Some(expect_u64(v)?),
+            None => None,
+        };
+        let prev_checkpoint_hash = match r.take_optional(30) {
+            Some(v) => Some(EntryHash(expect_fixed_bytes::<32>(v)?)),
+            None => None,
+        };
+        if prev_checkpoint_seq.is_some() != prev_checkpoint_hash.is_some() {
+            return Err(DagError::CanonicalCbor(
+                "CheckpointBlob prev_checkpoint_seq and prev_checkpoint_hash must both be present or both absent"
+                    .to_owned(),
+            ));
+        }
+        let prefix_chain_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(31)?)?);
+        let freshness_attestation = FreshnessAttestation::from_cbor_value(r.take_required(32)?)?;
 
         r.finish()?;
         Ok(Self {
@@ -434,6 +505,13 @@ impl CanonicalCbor for CheckpointBlob {
             genesis_pk_owner,
             genesis_pk_recovery,
             key_rotations,
+            genesis_hash,
+            last_spine_seq,
+            last_spine_hash,
+            prev_checkpoint_seq,
+            prev_checkpoint_hash,
+            prefix_chain_hash,
+            freshness_attestation,
         })
     }
 

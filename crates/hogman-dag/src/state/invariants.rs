@@ -103,6 +103,15 @@ impl AuthorityState {
                 "Inv1 failed: key_rotations length does not match active epochs".to_owned(),
             ));
         }
+        if self.latest_freshness_attestation.group_id != self.group_id
+            || self.latest_freshness_attestation.owner_epoch != self.owner_epoch
+            || self.latest_freshness_attestation.recovery_epoch != self.recovery_epoch
+        {
+            return Err(DagError::InvalidLog(
+                "Inv1 failed: latest_freshness_attestation does not match active group_id/epochs"
+                    .to_owned(),
+            ));
+        }
         if self.entry_hash_set.len() != self.entry_hashes.len() {
             return Err(DagError::InvalidLog(
                 "Inv1 failed: entry_hash_set size diverges from entry_hashes".to_owned(),
@@ -265,6 +274,9 @@ impl AuthorityState {
                 || cp.blob.genesis_hash != self.genesis_hash
                 || cp.blob.last_spine_seq >= cp.blob.seq
                 || cp.blob.prefix_chain_hash == EntryHash::ZERO
+                || cp.blob.freshness_attestation.group_id != self.group_id
+                || cp.blob.freshness_attestation.owner_epoch != cp.blob.owner_epoch
+                || cp.blob.freshness_attestation.recovery_epoch != cp.blob.recovery_epoch
                 || !self.snapshots.contains_key(&cp.blob.seq)
                 || self.entry_hashes.get(&cp.blob.seq) != Some(&cp.entry_hash))
         {

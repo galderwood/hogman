@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -122,13 +123,24 @@ pub fn format_reactivated_devices_warning(
     Some(out)
 }
 
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 impl PenClientRecord {
     /// Verifies that an [`AuthorityState`] loaded from disk or synced from `hogman-registry`
     /// strictly matches this record's `group_id`, pinned `(genesis_hash, genesis_pk_owner)`,
-    /// monotonic `min_owner_epoch` (`#4324 #2c, #3`), AND monotonic intra-epoch `(head_seq,
-    /// head_hash, prefix_chain_hash)` prefix/checkpoint pin (`R8-82-1`), rejecting fake-pen
-    /// Genesis swaps, retired-owner epoch downgrades, intra-epoch log truncation/rollback,
-    /// intra-epoch forks, and unlinked same-epoch fork-then-compact jumps fail-closed.
+    /// monotonic `min_owner_epoch` (`#4324 #2c, #3`), embedded recovery-signed
+    /// [`FreshnessAttestation`] + persisted `(max_attestation_owner_epoch,
+    /// max_attestation_recovery_epoch)` high-water marks (`M1`), monotonic algorithm floors,
+    /// AND monotonic intra-epoch `(head_seq, head_hash, prefix_chain_hash, revoked_pubkeys,
+    /// revoked_grants)` prefix/checkpoint pin (`R8-82-1`), rejecting fake-pen Genesis swaps,
+    /// retired-owner epoch downgrades, old-epoch attestation replay, intra-epoch log
+    /// truncation/rollback, intra-epoch forks, and unlinked same-epoch fork-then-compact jumps
+    /// fail-closed.
     pub fn verify_authority_state(&self, state: &AuthorityState) -> Result<()> {
         self.verify_authority_state_with_freshness(state, None)
     }
@@ -153,9 +165,34 @@ impl PenClientRecord {
             &self.genesis_pk_owner,
             pinned_min_epoch,
         )?;
+        let min_att_owner_epoch = self.max_attestation_owner_epoch.max(pinned_min_epoch);
+        let min_att_recovery_epoch = self.max_attestation_recovery_epoch.max(1);
+        state.verify_latest_freshness_attestation_pinned(
+            current_unix_secs(),
+            min_att_owner_epoch,
+            min_att_recovery_epoch,
+        )?;
+        if let Some(pin_min_sig) = self.min_sig_alg
+            && state.min_sig_alg() < pin_min_sig
+        {
+            return Err(CliError::Config(format!(
+                "authority log min_sig_alg {:?} regressed below pinned {:?}",
+                state.min_sig_alg(),
+                pin_min_sig
+            )));
+        }
+        if let Some(pin_min_wrap) = self.min_wrap_alg
+            && state.min_wrap_alg() < pin_min_wrap
+        {
+            return Err(CliError::Config(format!(
+                "authority log min_wrap_alg {:?} regressed below pinned {:?}",
+                state.min_wrap_alg(),
+                pin_min_wrap
+            )));
+        }
         // Monotonic intra-epoch prefix pin: within the same owner_epoch, the authority log
-        // MUST NEVER regress in head_seq or diverge at the pinned (head_seq, head_hash,
-        // prefix_chain_hash). A verified RotateOwner advances `state.owner_epoch() >
+        // MUST NEVER regress in head_seq, revocations, or diverge at the pinned (head_seq,
+        // head_hash, prefix_chain_hash). A verified RotateOwner advances `state.owner_epoch() >
         // pinned_min_epoch` and is legitimately permitted to roll back head_seq.
         if self.head_seq > 0 && state.owner_epoch() == pinned_min_epoch {
             if state.head_seq() < self.head_seq {
@@ -264,6 +301,43 @@ impl PenClientRecord {
                             hex::encode(pin_pch)
                         )));
                     }
+                    if self.head_is_checkpoint
+                        && (cp.blob.prev_checkpoint_seq != Some(self.head_seq)
+                            || cp.blob.prev_checkpoint_hash != Some(self.head_hash))
+                    {
+                        return Err(CliError::Config(format!(
+                            "authority log intra-epoch fork/equivocation detected: checkpoint at seq {} prev_checkpoint link does not match pinned checkpoint at seq {}",
+                            cp.blob.seq, self.head_seq
+                        )));
+                    }
+                    if let Some(pin_min_sig) = self.min_sig_alg
+                        && cp.blob.min_sig_alg < pin_min_sig
+                    {
+                        return Err(CliError::Config(format!(
+                            "checkpoint at seq {} regressed min_sig_alg {:?} below pinned {:?}",
+                            cp.blob.seq, cp.blob.min_sig_alg, pin_min_sig
+                        )));
+                    }
+                    if let Some(pin_min_wrap) = self.min_wrap_alg
+                        && cp.blob.min_wrap_alg < pin_min_wrap
+                    {
+                        return Err(CliError::Config(format!(
+                            "checkpoint at seq {} regressed min_wrap_alg {:?} below pinned {:?}",
+                            cp.blob.seq, cp.blob.min_wrap_alg, pin_min_wrap
+                        )));
+                    }
+                    if !self.revoked_pubkeys.is_subset(&cp.blob.revoked_pubkeys) {
+                        return Err(CliError::Config(format!(
+                            "checkpoint at seq {} dropped pinned revoked_pubkeys within owner_epoch {pinned_min_epoch}",
+                            cp.blob.seq
+                        )));
+                    }
+                    if !self.revoked_grants.is_subset(&cp.blob.revoked_grants) {
+                        return Err(CliError::Config(format!(
+                            "checkpoint at seq {} dropped pinned revoked_grants within owner_epoch {pinned_min_epoch}",
+                            cp.blob.seq
+                        )));
+                    }
                 } else if self.head_is_checkpoint
                     && cp.blob.prev_checkpoint_seq == Some(self.head_seq)
                 {
@@ -275,11 +349,19 @@ impl PenClientRecord {
                     }
                 } else if let Some((att, now_unix)) = freshness {
                     state.verify_freshness_attestation(att, now_unix)?;
-                    if att.owner_epoch != state.owner_epoch() {
+                    if att.owner_epoch != state.owner_epoch()
+                        || att.owner_epoch < min_att_owner_epoch
+                        || att.recovery_epoch != state.recovery_epoch()
+                        || att.recovery_epoch < min_att_recovery_epoch
+                    {
                         return Err(CliError::Config(format!(
-                            "recovery freshness attestation owner_epoch {} does not match compacted checkpoint owner_epoch {}",
+                            "recovery freshness attestation epochs (owner={}, recovery={}) do not satisfy compacted checkpoint epochs ({}, {}) / high-water marks ({}, {})",
                             att.owner_epoch,
-                            state.owner_epoch()
+                            att.recovery_epoch,
+                            state.owner_epoch(),
+                            state.recovery_epoch(),
+                            min_att_owner_epoch,
+                            min_att_recovery_epoch
                         )));
                     }
                     if att.head_seq < cp.blob.seq {
@@ -294,6 +376,16 @@ impl PenClientRecord {
                         self.head_seq, cp.blob.seq, pinned_min_epoch
                     )));
                 }
+            }
+            if !self.revoked_pubkeys.is_subset(state.revoked_pubkeys()) {
+                return Err(CliError::Config(format!(
+                    "authority log revoked_pubkeys regressed within owner_epoch {pinned_min_epoch}"
+                )));
+            }
+            if !self.revoked_grants.is_subset(state.revoked_grants()) {
+                return Err(CliError::Config(format!(
+                    "authority log revoked_grants regressed within owner_epoch {pinned_min_epoch}"
+                )));
             }
         }
         Ok(())
@@ -350,7 +442,11 @@ fn apply_verified_state_progress_to_record(
         if observed_seq > rec.head_seq
             || (observed_seq == rec.head_seq
                 && observed_seq > 0
-                && (rec.head_hash == EntryHash::ZERO || rec.prefix_chain_hash.is_none()))
+                && (rec.head_hash == EntryHash::ZERO
+                    || rec.prefix_chain_hash.is_none()
+                    || rec.min_sig_alg.is_none()
+                    || rec.min_wrap_alg.is_none()
+                    || rec.freshness_attestation.is_none()))
         {
             if state.gmk_epoch() != rec.gmk_epoch {
                 rec.directory_seq = 0;
@@ -362,6 +458,39 @@ fn apply_verified_state_progress_to_record(
             rec.gmk_epoch = state.gmk_epoch();
             dirty = true;
         }
+    }
+    let att = state.latest_freshness_attestation();
+    let next_att_owner = rec
+        .max_attestation_owner_epoch
+        .max(att.owner_epoch)
+        .max(state.owner_epoch());
+    if next_att_owner != rec.max_attestation_owner_epoch {
+        rec.max_attestation_owner_epoch = next_att_owner;
+        dirty = true;
+    }
+    let next_att_recovery = rec
+        .max_attestation_recovery_epoch
+        .max(att.recovery_epoch)
+        .max(state.recovery_epoch());
+    if next_att_recovery != rec.max_attestation_recovery_epoch {
+        rec.max_attestation_recovery_epoch = next_att_recovery;
+        dirty = true;
+    }
+    let next_min_sig = Some(
+        rec.min_sig_alg
+            .map_or(state.min_sig_alg(), |prev| prev.max(state.min_sig_alg())),
+    );
+    if next_min_sig != rec.min_sig_alg {
+        rec.min_sig_alg = next_min_sig;
+        dirty = true;
+    }
+    let next_min_wrap = Some(
+        rec.min_wrap_alg
+            .map_or(state.min_wrap_alg(), |prev| prev.max(state.min_wrap_alg())),
+    );
+    if next_min_wrap != rec.min_wrap_alg {
+        rec.min_wrap_alg = next_min_wrap;
+        dirty = true;
     }
     if rec.pk_recovery == Ed25519PublicKey([0u8; 32]) {
         rec.pk_recovery = state.pk_recovery();

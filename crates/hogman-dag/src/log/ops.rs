@@ -4,6 +4,7 @@ use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
 use super::records::CertGrantScope;
+use crate::acme_proof::FreshnessAttestation;
 use crate::cbor::{
     CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_u16, cbor_u64,
     expect_array, expect_bool, expect_fixed_bytes, expect_i64, expect_u16, expect_u64,
@@ -38,6 +39,9 @@ pub struct GenesisOp {
     pub directory: EncryptedDirectory,
     pub min_sig_alg: SigAlg,
     pub min_wrap_alg: WrapAlg,
+    /// Mandatory recovery-signed freshness attestation for Genesis `(owner_epoch=1,
+    /// recovery_epoch=1, head_seq=0, head_hash=0)` (`M1`).
+    pub freshness_attestation: FreshnessAttestation,
 }
 
 impl GenesisOp {
@@ -180,6 +184,9 @@ pub struct RotateOwnerOp {
     pub recovery_wrap: WrappedGmk,
     pub directory: EncryptedDirectory,
     pub ns1_rotate_sig: Ed25519Signature,
+    /// Mandatory recovery-signed freshness attestation bound to `(group_id, new_owner_epoch,
+    /// active_recovery_epoch, rollback_to_seq, prev_hash)` (`M1`).
+    pub freshness_attestation: FreshnessAttestation,
 }
 
 /// `RotateRecoveryKey` operation payload (co-signed by BOTH `pk_owner` AND `pk_recovery`;
@@ -198,6 +205,9 @@ pub struct RotateRecoveryKeyOp {
     pub directory: EncryptedDirectory,
     pub ns1_recovery_rotate_owner_sig: Ed25519Signature,
     pub ns1_recovery_rotate_old_sig: Ed25519Signature,
+    /// Mandatory freshness attestation signed by `sk_recovery_new` bound to
+    /// `(group_id, active_owner_epoch, new_recovery_epoch, prev_seq, prev_hash)` (`M1`).
+    pub freshness_attestation: FreshnessAttestation,
 }
 
 /// All 14 Layer-0 linear authority log operations matching `formal/hogman_v2.qnt`.
@@ -300,7 +310,8 @@ impl CanonicalCbor for LogOp {
                     .insert(14, cbor_bytes(g.key_commit.as_bytes().as_slice()))
                     .insert(15, g.directory.to_cbor_value()?)
                     .insert(16, cbor_u16(g.min_sig_alg.as_u16()))
-                    .insert(17, cbor_u16(g.min_wrap_alg.as_u16()));
+                    .insert(17, cbor_u16(g.min_wrap_alg.as_u16()))
+                    .insert(18, g.freshness_attestation.to_cbor_value()?);
             }
             Self::AddDevice(a) => {
                 map.insert(0, cbor_u64(2))
@@ -394,7 +405,8 @@ impl CanonicalCbor for LogOp {
                     .insert(7, cbor_bytes(r.key_commit.as_bytes().as_slice()))
                     .insert(8, r.recovery_wrap.to_cbor_value()?)
                     .insert(9, r.directory.to_cbor_value()?)
-                    .insert(10, cbor_bytes(r.ns1_rotate_sig.as_bytes().as_slice()));
+                    .insert(10, cbor_bytes(r.ns1_rotate_sig.as_bytes().as_slice()))
+                    .insert(11, r.freshness_attestation.to_cbor_value()?);
             }
             Self::RotateRecoveryKey(r) => {
                 map.insert(0, cbor_u64(14))
@@ -414,7 +426,8 @@ impl CanonicalCbor for LogOp {
                     .insert(
                         11,
                         cbor_bytes(r.ns1_recovery_rotate_old_sig.as_bytes().as_slice()),
-                    );
+                    )
+                    .insert(12, r.freshness_attestation.to_cbor_value()?);
             }
         }
         Ok(map.build())
@@ -453,6 +466,9 @@ impl CanonicalCbor for LogOp {
                     directory: EncryptedDirectory::from_cbor_value(r.take_required(15)?)?,
                     min_sig_alg: SigAlg::from_u16(expect_u16(r.take_required(16)?)?)?,
                     min_wrap_alg: WrapAlg::from_u16(expect_u16(r.take_required(17)?)?)?,
+                    freshness_attestation: FreshnessAttestation::from_cbor_value(
+                        r.take_required(18)?,
+                    )?,
                 };
                 Self::Genesis(Box::new(g))
             }
@@ -595,6 +611,9 @@ impl CanonicalCbor for LogOp {
                     ns1_rotate_sig: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
                         r.take_required(10)?,
                     )?),
+                    freshness_attestation: FreshnessAttestation::from_cbor_value(
+                        r.take_required(11)?,
+                    )?,
                 };
                 Self::RotateOwner(Box::new(op))
             }
@@ -619,6 +638,9 @@ impl CanonicalCbor for LogOp {
                     ns1_recovery_rotate_old_sig: Ed25519Signature(
                         expect_fixed_bytes::<ED25519_SIG_LEN>(r.take_required(11)?)?,
                     ),
+                    freshness_attestation: FreshnessAttestation::from_cbor_value(
+                        r.take_required(12)?,
+                    )?,
                 };
                 Self::RotateRecoveryKey(Box::new(op))
             }

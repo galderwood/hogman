@@ -142,6 +142,16 @@ fn build_active_host_pen_fixture(
             directory: enc_dir,
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&sk_owner)
@@ -1121,6 +1131,16 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
             .unwrap(),
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rb.sk_recovery,
+                gid_r,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&owner1)
@@ -1167,6 +1187,20 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
                 2,
                 &owner2.public_key(),
             ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &rb.sk_recovery,
+                gid_r,
+                2,
+                1,
+                1,
+                *rot_state.head_hash().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&rb.sk_recovery)
@@ -1206,5 +1240,28 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
     assert!(
         !refresh_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, &binding1).unwrap(),
         "older epoch pen_slug_binding must NOT downgrade hostd.json"
+    );
+
+    // C5: strip_stale_hostd_config_pen_slug_binding strips stale epoch-1 binding when
+    // owner_epoch advances without a current-epoch binding, while leaving current-epoch
+    // or other-pen configs untouched.
+    use super::strip_stale_hostd_config_pen_slug_binding;
+    assert!(
+        !strip_stale_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, 2).unwrap(),
+        "current epoch-2 pen_slug_binding must NOT be stripped"
+    );
+    assert!(
+        strip_stale_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, 3).unwrap(),
+        "stale epoch-2 pen_slug_binding MUST be stripped when active_owner_epoch=3"
+    );
+    let stripped_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&rot_cfg_path).unwrap()).unwrap();
+    assert!(
+        stripped_json.get("pen_slug_binding").is_none(),
+        "pen_slug_binding key must be removed cleanly from hostd.json"
+    );
+    assert!(
+        !strip_stale_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, 3).unwrap(),
+        "second strip call when already absent returns Ok(false)"
     );
 }

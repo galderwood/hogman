@@ -7,10 +7,19 @@ use std::collections::BTreeSet;
 
 use hogman_dag::acme_proof::{
     sign_acme_owner_rotate, sign_acme_recovery_rotate, sign_acme_root_grant,
-    sign_acme_subpen_delegation, sign_acme_subpen_grant,
+    sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_epoch_freshness_attestation,
+    sign_genesis_freshness_attestation,
 };
 
 const TEST_GRANT_EXPIRY_UNIX: i64 = 1_800_000_000;
+
+fn test_now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 60
+}
 use hogman_dag::cbor::CanonicalCbor;
 use hogman_dag::crypto::{
     DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash, Gmk, GrantId, GroupId,
@@ -183,6 +192,12 @@ impl PenFixture {
                 directory: dir,
                 min_sig_alg: SigAlg::Ed25519,
                 min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    group_id,
+                    test_now_unix(),
+                )
+                .unwrap(),
             })),
         }
         .sign(&owner_sk)
@@ -460,6 +475,16 @@ fn quint_01_happy_path_and_recovery_rotation() {
         directory: dir2,
         ns1_recovery_rotate_owner_sig: rot_owner_sig,
         ns1_recovery_rotate_old_sig: rot_old_rec_sig,
+        freshness_attestation: sign_epoch_freshness_attestation(
+            &rec2.sk_recovery,
+            fx.group_id,
+            1,
+            2,
+            fx.state.head_seq(),
+            *fx.state.head_hash().as_bytes(),
+            test_now_unix(),
+        )
+        .unwrap(),
     };
 
     // Owner-only (no co_signer) MUST be rejected!
@@ -654,6 +679,16 @@ fn quint_02_stolen_laptop_rollback_through_thief_checkpoint() {
                 new_owner_epoch,
                 &own2_pk,
             ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &recovered.sk_recovery,
+                fx.group_id,
+                new_owner_epoch,
+                1,
+                3,
+                *fx.state.entry_hash(3).unwrap().as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
         })),
     }
     .sign(&recovered.sk_recovery)
@@ -793,6 +828,16 @@ fn quint_03_equivocation_freeze_unfreeze_and_retired_epoch_ignored() {
                 2,
                 &own2_sk.public_key(),
             ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &fx.rec_bundle.sk_recovery,
+                fx.group_id,
+                2,
+                1,
+                2,
+                *fx.state.entry_hash(2).unwrap().as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -888,6 +933,16 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
             directory: dir2,
             ns1_recovery_rotate_owner_sig: rot_rec_owner_sig,
             ns1_recovery_rotate_old_sig: rot_rec_old_sig,
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &rec2.sk_recovery,
+                fx.group_id,
+                1,
+                2,
+                fx.state.head_seq(),
+                *fx.state.head_hash().as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
         })),
     }
     .co_sign(&fx.owner_sk, &fx.rec_bundle.sk_recovery)
@@ -965,6 +1020,16 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
                 2,
                 &own2_sk.public_key(),
             ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &rec2.sk_recovery,
+                fx.group_id,
+                2,
+                2,
+                2,
+                *fx.state.entry_hash(2).unwrap().as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -1003,6 +1068,16 @@ fn quint_04_equivocation_on_rotate_recovery_key_recoverable_via_pinning() {
                 2,
                 &own2_sk.public_key(),
             ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &rec2.sk_recovery,
+                fx.group_id,
+                2,
+                2,
+                3,
+                *fx.state.entry_hash(3).unwrap().as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -1457,6 +1532,16 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
                 2,
                 &own2_sk.public_key(),
             ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &fx.rec_bundle.sk_recovery,
+                fx.group_id,
+                2,
+                1,
+                2,
+                *fx.state.entry_hash(2).unwrap().as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -1519,6 +1604,16 @@ fn quint_06_alg_floor_downgrade_relink_and_retention_expiry() {
                 2,
                 &own2_sk.public_key(),
             ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &fx.rec_bundle.sk_recovery,
+                fx.group_id,
+                2,
+                1,
+                5,
+                *fx.state.entry_hash(5).unwrap().as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -1589,6 +1684,16 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
             directory: dir2,
             ns1_recovery_rotate_owner_sig: rot_rec_owner_sig,
             ns1_recovery_rotate_old_sig: rot_rec_old_sig,
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &rec2.sk_recovery,
+                fx.group_id,
+                1,
+                2,
+                fx.state.head_seq(),
+                *fx.state.head_hash().as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
         })),
     }
     .co_sign(&fx.owner_sk, &fx.rec_bundle.sk_recovery)
@@ -1677,6 +1782,16 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
                 2,
                 &own2_sk.public_key(),
             ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &rec2.sk_recovery,
+                fx.group_id,
+                2,
+                2,
+                3,
+                *fx.state.entry_hash(3).unwrap().as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -1725,6 +1840,16 @@ fn quint_07_rotate_owner_never_resurrects_gc_checkpoint() {
                 2,
                 &own2_sk.public_key(),
             ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &rec2.sk_recovery,
+                fx.group_id,
+                2,
+                2,
+                4,
+                *fx.state.entry_hash(4).unwrap().as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -2033,6 +2158,16 @@ fn quint_10_neg_malformed_rotate_owner_rejected() {
                 2,
                 &own2_sk.public_key(),
             ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &fx.rec_bundle.sk_recovery,
+                fx.group_id,
+                2,
+                1,
+                2,
+                *fx.state.head_hash().as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -2070,6 +2205,16 @@ fn quint_10_neg_malformed_rotate_owner_rejected() {
                 2,
                 &own2_sk.public_key(),
             ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &fx.owner_sk,
+                fx.group_id,
+                2,
+                1,
+                2,
+                *fx.state.head_hash().as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
         })),
     }
     .sign(&fx.owner_sk)
@@ -2107,6 +2252,16 @@ fn quint_10_neg_malformed_rotate_owner_rejected() {
                 2,
                 &own2_sk.public_key(),
             ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &fx.rec_bundle.sk_recovery,
+                fx.group_id,
+                2,
+                1,
+                2,
+                *fx.state.head_hash().as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -2244,6 +2399,16 @@ fn quint_12_neg_revoked_host_and_rolled_back_grant_replay_rejected() {
                 2,
                 &own2_sk.public_key(),
             ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &fx.rec_bundle.sk_recovery,
+                fx.group_id,
+                2,
+                1,
+                2,
+                *fx.state.entry_hash(2).unwrap().as_bytes(),
+                test_now_unix(),
+            )
+            .unwrap(),
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)

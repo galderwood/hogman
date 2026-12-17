@@ -173,14 +173,17 @@ pub use crate::acme_proof::{
     ACME_PEN_SLUG_BINDING_DOMAIN, ACME_RECOVERY_ROTATE_ATTESTATION_DOMAIN,
     ACME_SUBPEN_DELEGATE_ATTESTATION_DOMAIN, AcmeGrantProofBundle, FRESHNESS_ATTESTATION_DOMAIN,
     FRESHNESS_MAX_FUTURE_SKEW_SECS, FRESHNESS_MAX_TTL_SECS, FreshnessAttestation,
-    KeyRotationProof, PenSlugBinding, acme_owner_rotate_payload, acme_pen_slug_binding_payload,
-    acme_recovery_rotate_payload, acme_root_grant_payload, acme_subpen_delegation_payload,
-    acme_subpen_grant_payload, freshness_attestation_payload, sign_acme_owner_rotate,
-    sign_acme_recovery_rotate, sign_acme_root_grant, sign_acme_subpen_delegation,
-    sign_acme_subpen_grant, sign_freshness_attestation, sign_pen_slug_binding,
+    KeyRotationProof, PenSlugBinding, PenSlugBindingStatus, acme_owner_rotate_payload,
+    acme_pen_slug_binding_payload, acme_recovery_rotate_payload, acme_root_grant_payload,
+    acme_subpen_delegation_payload, acme_subpen_grant_payload, freshness_attestation_payload,
+    sign_acme_owner_rotate, sign_acme_recovery_rotate, sign_acme_root_grant,
+    sign_acme_subpen_delegation, sign_acme_subpen_grant, sign_epoch_freshness_attestation,
+    sign_freshness_attestation, sign_genesis_freshness_attestation, sign_pen_slug_binding,
     verify_acme_grant_proof_bundle_with_freshness, verify_acme_owner_rotate,
     verify_acme_recovery_rotate, verify_acme_root_grant, verify_acme_subpen_delegation,
-    verify_acme_subpen_grant, verify_freshness_attestation, verify_pen_slug_binding,
+    verify_acme_subpen_grant, verify_freshness_attestation, verify_freshness_attestation_pinned,
+    verify_freshness_attestation_with_expiry, verify_pen_slug_binding,
+    verify_pen_slug_binding_status,
 };
 pub use crate::cbor::CanonicalCbor;
 pub use crate::crypto::{

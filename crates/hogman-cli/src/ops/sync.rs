@@ -21,7 +21,9 @@ use crate::state::{
     validate_control_plane_url,
 };
 
-use super::hostd_config::refresh_hostd_config_pen_slug_binding;
+use super::hostd_config::{
+    refresh_hostd_config_pen_slug_binding, strip_stale_hostd_config_pen_slug_binding,
+};
 use super::share_resolve::apply_fetched_host_shares_and_pins;
 pub use super::sync_reconstruct::{
     decrypt_latest_directory, sync_authority_state_from_registry, sync_owner_log_or_local,
@@ -621,6 +623,33 @@ pub fn apply_pen_sync_result(
                     warn!(
                         group_id = %group_id.to_hex(),
                         "failed refreshing pen_slug_binding in default hostd.json: {err}"
+                    );
+                }
+            } else if persisted.pen_slug_binding.is_none() {
+                if let Some(ref cfg_path) = persisted.hostd_config_path
+                    && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
+                        cfg_path,
+                        &group_id,
+                        state.owner_epoch(),
+                    )
+                {
+                    warn!(
+                        group_id = %group_id.to_hex(),
+                        "failed stripping stale pen_slug_binding from hostd config '{}': {err}",
+                        cfg_path.display()
+                    );
+                }
+                let default_hostd_cfg = store.root_dir().join("hostd.json");
+                if persisted.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
+                    && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
+                        &default_hostd_cfg,
+                        &group_id,
+                        state.owner_epoch(),
+                    )
+                {
+                    warn!(
+                        group_id = %group_id.to_hex(),
+                        "failed stripping stale pen_slug_binding from default hostd.json: {err}"
                     );
                 }
             }

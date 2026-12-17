@@ -108,6 +108,16 @@ fn new_test_pen(fixed_group_id: Option<GroupId>) -> TestPen {
             directory: dir,
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&sk_owner)
@@ -394,6 +404,16 @@ fn swinherd_4322_1_deterministic_group_id_and_invite_genesis_pinning() {
             .unwrap(),
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &bad_rec.sk_recovery,
+                mismatched_gid,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&bad_owner_sk)
@@ -750,6 +770,20 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
             recovery_wrap: rec_wrap2.clone(),
             directory: dir2.clone(),
             ns1_rotate_sig: forged_rot_sig,
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &pen.rec_bundle.sk_recovery,
+                pen.group_id,
+                2,
+                1,
+                rollback_seq,
+                *pen.state.head_hash().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&pen.rec_bundle.sk_recovery)
@@ -783,6 +817,20 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
             recovery_wrap: rec_wrap2,
             directory: dir2,
             ns1_rotate_sig: good_rot_sig,
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &pen.rec_bundle.sk_recovery,
+                pen.group_id,
+                2,
+                1,
+                rollback_seq,
+                *pen.state.head_hash().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&pen.rec_bundle.sk_recovery)
@@ -1349,6 +1397,20 @@ fn swinherd_4322_9_bounded_snapshots_over_2000_entries_and_deep_rollback_reconst
             recovery_wrap: rec_wrap2,
             directory: dir2,
             ns1_rotate_sig: rot_sig,
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &pen.rec_bundle.sk_recovery,
+                pen.group_id,
+                2,
+                1,
+                rollback_seq,
+                *pen.state.entry_hash(rollback_seq).unwrap().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&pen.rec_bundle.sk_recovery)

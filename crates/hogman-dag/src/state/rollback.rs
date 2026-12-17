@@ -2,7 +2,9 @@ use super::{
     AuthorityState, EntryVerifier, EquivocationOutcome, StrictV2Verifier, SupersededRecord,
     checked_next, remove_from_all_subpens,
 };
-use crate::acme_proof::{KeyRotationProof, verify_acme_owner_rotate};
+use crate::acme_proof::{
+    KeyRotationProof, verify_acme_owner_rotate, verify_embedded_freshness_attestation,
+};
 use crate::crypto::EntryHash;
 use crate::log::{LogOp, SignedLogEntry, next_prefix_chain_hash};
 use crate::{DagError, ROLLBACK_RETENTION_DAYS, Result};
@@ -146,6 +148,16 @@ impl AuthorityState {
                 "RotateOwner prev_hash does not match rollback_to_seq entry_hash".to_owned(),
             ));
         }
+        verify_embedded_freshness_attestation(
+            &self.pk_recovery,
+            &self.group_id,
+            expected_owner_epoch,
+            self.recovery_epoch,
+            rb_seq,
+            expected_prev.as_bytes(),
+            &op.freshness_attestation,
+            verifier.current_unix_secs(),
+        )?;
 
         // Monotonic GMK epoch across rollback (Quint Edge Case #3).
         let expected_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;
@@ -216,6 +228,7 @@ impl AuthorityState {
         let new_gmk_epoch = op.gmk_epoch;
         let new_key_commit = op.key_commit;
         let new_owner_rotate_sig = op.ns1_rotate_sig;
+        let new_freshness_att = op.freshness_attestation.clone();
 
         // Commit state updates.
         self.retired_owner_pks.insert(self.pk_owner);
@@ -229,6 +242,7 @@ impl AuthorityState {
             recovery_sig: new_owner_rotate_sig,
         });
         self.last_owner_rot_seq = new_seq;
+        self.latest_freshness_attestation = new_freshness_att;
 
         // Unfreeze pen!
         self.frozen = false;

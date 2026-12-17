@@ -4,7 +4,7 @@ use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
 use super::records::{CertGrant, DeviceRecord, SubPenAdminDelegation};
-use crate::acme_proof::KeyRotationProof;
+use crate::acme_proof::{FreshnessAttestation, KeyRotationProof};
 use crate::cbor::{
     CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_u16, cbor_u64, expect_array,
     expect_fixed_bytes, expect_u16, expect_u64,
@@ -91,6 +91,9 @@ pub struct CheckpointBlob {
     /// Cumulative rolling BLAKE3 prefix commitment over `seq = 1..=(self.seq - 1)`:
     /// `BLAKE3("hogman-v2-prefix-chain/v1" || prev_prefix_chain_hash || entry_hash)`.
     pub prefix_chain_hash: EntryHash,
+    /// Mandatory recovery-signed freshness attestation (`M1`) carried from the latest spine
+    /// op (`Genesis`, `RotateOwner`, or `RotateRecoveryKey`) for `(owner_epoch, recovery_epoch)`.
+    pub freshness_attestation: FreshnessAttestation,
 }
 
 mod serde_subpen_delegations {
@@ -256,7 +259,8 @@ impl CanonicalCbor for CheckpointBlob {
                 self.prev_checkpoint_hash
                     .map(|h| cbor_bytes(h.as_bytes().as_slice())),
             )
-            .insert(31, cbor_bytes(self.prefix_chain_hash.as_bytes().as_slice()));
+            .insert(31, cbor_bytes(self.prefix_chain_hash.as_bytes().as_slice()))
+            .insert(32, self.freshness_attestation.to_cbor_value()?);
         Ok(map.build())
     }
 
@@ -471,6 +475,7 @@ impl CanonicalCbor for CheckpointBlob {
             ));
         }
         let prefix_chain_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(31)?)?);
+        let freshness_attestation = FreshnessAttestation::from_cbor_value(r.take_required(32)?)?;
 
         r.finish()?;
         Ok(Self {
@@ -506,6 +511,7 @@ impl CanonicalCbor for CheckpointBlob {
             prev_checkpoint_seq,
             prev_checkpoint_hash,
             prefix_chain_hash,
+            freshness_attestation,
         })
     }
 

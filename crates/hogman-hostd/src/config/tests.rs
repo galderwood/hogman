@@ -231,6 +231,7 @@ fn base_test_config(key_hex: &str) -> HostdConfig {
         max_requests_per_share: DEFAULT_MAX_REQUESTS_PER_SHARE,
         tls_handshake_timeout_ms: 5_000,
         http_header_timeout_ms: 10_000,
+        config_path: None,
     }
 }
 

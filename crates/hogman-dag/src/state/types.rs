@@ -31,6 +31,14 @@ pub trait EntryVerifier {
 
     /// Validates whether `wrap_alg` is supported by this verifier.
     fn check_wrap_alg_supported(&self, wrap_alg: WrapAlg) -> Result<()>;
+
+    /// Returns the current Unix timestamp (seconds) used for validating
+    /// `FreshnessAttestation.issued_at_unix <= now + FRESHNESS_MAX_FUTURE_SKEW_SECS`.
+    fn current_unix_secs(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    }
 }
 
 /// Default production V2.0 verifier: strictly enforces Ed25519 `verify_strict`

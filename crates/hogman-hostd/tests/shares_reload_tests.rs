@@ -169,6 +169,16 @@ fn make_test_pen() -> (
             .unwrap(),
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec.sk_recovery,
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&owner_sk)
@@ -214,6 +224,7 @@ fn make_hostd_config(
         max_requests_per_share: 16,
         tls_handshake_timeout_ms: 5_000,
         http_header_timeout_ms: 10_000,
+        config_path: None,
     }
 }
 
@@ -645,4 +656,243 @@ async fn hostd_live_sighup_reloads_shares_from_pid_file_and_serves_new_share_liv
     assert!(!lock_path.exists());
     up1_cancel.cancel();
     up2_cancel.cancel();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn c5_stale_pen_slug_binding_starts_cleanly_and_sighup_reloads_new_epoch_binding_live() {
+    use std::collections::BTreeSet;
+    use hogman_dag::{
+        RotateOwnerOp, sign_acme_owner_rotate, sign_epoch_freshness_attestation,
+        sign_genesis_freshness_attestation, sign_pen_slug_binding,
+    };
+
+    let tmp = TempTestDir::new("c5-sighup-binding");
+    let shares_path = tmp.0.join("shares.json");
+    let pid_path = tmp.0.join("hostd.pid");
+    let cfg_path = tmp.0.join("hostd.json");
+    let key_path = tmp.0.join("hostd.key");
+
+    let (up_addr, up_cancel) = spawn_static_http_upstream("c5-share-live").await;
+    let fqdn = "app--mypen.pens.example";
+    let mut file = LocalSharesFile::empty(Some("mypen".to_owned()));
+    file.upsert_share(LocalShareSpec::web("app", format!("http://{up_addr}")));
+    file.save_to_file(&shares_path).unwrap();
+
+    // Build a pen with Genesis (epoch 1) + RotateOwner (epoch 2).
+    let owner1_sk = Ed25519SecretKey::generate().unwrap();
+    let owner1_pk = owner1_sk.public_key();
+    let (group_id, rec) =
+        GeneratedRecoveryBundle::generate_for_genesis(&owner1_pk, WrapAlg::X25519MlKem768).unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let host_ek = HybridKemKeyPair::generate()
+        .unwrap()
+        .public_key()
+        .unwrap();
+    let host_pop = sign_device_pop(&host_sk, &group_id, &host_ek).unwrap();
+    let gmk1 = Gmk::generate().unwrap();
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 60;
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner1_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: owner1_pk,
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec.ek_recovery.clone(),
+            enc_dk_recovery: rec.enc_dk_recovery.clone(),
+            initial_device_pubkey: host_pk,
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: host_ek.clone(),
+            initial_device_pop: host_pop,
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(&gmk1, &host_ek, &group_id, 1, 1, &host_pk).unwrap(),
+            recovery_wrap: wrap_gmk(&gmk1, &rec.ek_recovery, &group_id, 1, 1, &rec.pk_recovery)
+                .unwrap(),
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk1),
+            directory: encrypt_directory(
+                &gmk1,
+                &group_id,
+                1,
+                1,
+                1,
+                &owner1_pk,
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: sign_genesis_freshness_attestation(
+                &rec.sk_recovery,
+                group_id,
+                now_unix,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&owner1_sk)
+    .unwrap();
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+    let binding_ep1 = sign_pen_slug_binding(&owner1_sk, group_id, 1, "mypen").unwrap();
+
+    // RotateOwner -> epoch 2.
+    let owner2_sk = Ed25519SecretKey::generate().unwrap();
+    let gmk2 = Gmk::generate().unwrap();
+    let rot_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: state.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: rec.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: owner2_sk.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            rollback_to_seq: 1,
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
+            recovery_wrap: wrap_gmk(&gmk2, &rec.ek_recovery, &group_id, 2, 2, &rec.pk_recovery)
+                .unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &group_id,
+                2,
+                2,
+                2,
+                &owner2_sk.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &rec.sk_recovery,
+                &group_id,
+                2,
+                &owner2_sk.public_key(),
+            ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &rec.sk_recovery,
+                group_id,
+                2,
+                1,
+                1,
+                *state.head_hash().as_bytes(),
+                now_unix,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&rec.sk_recovery)
+    .unwrap();
+    state.apply_entry(rot_entry, None).unwrap();
+    let binding_ep2 = sign_pen_slug_binding(&owner2_sk, group_id, 2, "mypen").unwrap();
+
+    // Write 0600 hostd.key and hostd.json carrying the STALE epoch-1 pen_slug_binding.
+    write_strict_owner_file(
+        &key_path,
+        format!("{}\n", hex::encode(host_sk.as_bytes())).as_bytes(),
+        4096,
+    )
+    .unwrap();
+    let genesis_hash_hex = state.genesis_hash().to_hex();
+    let write_cfg_json = |binding: Option<&hogman_dag::PenSlugBinding>| {
+        let json = serde_json::json!({
+            "group_id": group_id.to_hex(),
+            "pen_apex": TEST_APEX,
+            "host_secret_key_file": key_path,
+            "pinned_genesis_hash": genesis_hash_hex,
+            "pinned_pk_owner": owner1_pk.to_hex(),
+            "min_owner_epoch": 1,
+            "allowed_relay_urls": [],
+            "allow_relay_disabled": true,
+            "allow_insecure_http": false,
+            "bind_addrs": ["127.0.0.1:0"],
+            "pen_slug_binding": binding,
+            "shares": [],
+            "shares_file": shares_path,
+            "pid_file": pid_path,
+        });
+        write_strict_owner_file(&cfg_path, serde_json::to_vec_pretty(&json).unwrap().as_slice(), 1024 * 1024)
+            .unwrap();
+    };
+    write_cfg_json(Some(&binding_ep1));
+
+    // 1. HostdServer::start MUST succeed with stale epoch-1 binding, dropping it to None
+    //    while keeping shares online!
+    let loaded_cfg = HostdConfig::load_from_file(&cfg_path).expect("load hostd.json");
+    let ca = TestCa::new();
+    let cert_resolver = ShareCertResolver::new();
+    cert_resolver.insert_cert(fqdn, ca.issue_single_san(fqdn));
+    let hostd = HostdServer::start(loaded_cfg, state, Arc::clone(&cert_resolver))
+        .await
+        .expect("hostd MUST start cleanly with stale epoch-1 pen_slug_binding");
+    assert_eq!(
+        hostd.active_pen_slug_binding(),
+        None,
+        "stale epoch-1 pen_slug_binding must be dropped to None on startup"
+    );
+
+    let cancel = CancellationToken::new();
+    let run_task = {
+        let srv = Arc::clone(&hostd);
+        let c = cancel.clone();
+        tokio::spawn(async move { srv.run(c).await })
+    };
+    let (st, body) = send_https_get(&hostd, &ca, host_pk, fqdn, "/").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, "c5-share-live");
+
+    // 2. Write fresh epoch-2 binding into hostd.json and send real SIGHUP -> reloads live!
+    write_cfg_json(Some(&binding_ep2));
+    let pid = read_pid_file(&pid_path).expect("read hostd.pid");
+    let status = std::process::Command::new("/bin/kill")
+        .args(["-HUP", &pid.to_string()])
+        .status()
+        .expect("send SIGHUP");
+    assert!(status.success());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hostd.active_pen_slug_binding().as_ref() != Some(&binding_ep2) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("SIGHUP MUST reload updated epoch-2 pen_slug_binding live");
+
+    // 3. Forged binding in hostd.json on SIGHUP MUST fail closed without clearing valid binding!
+    let attacker_sk = Ed25519SecretKey::generate().unwrap();
+    let forged_ep2 = sign_pen_slug_binding(&attacker_sk, group_id, 2, "mypen").unwrap();
+    write_cfg_json(Some(&forged_ep2));
+    assert!(
+        hostd.reload_pen_slug_binding().await.is_err(),
+        "forged pen_slug_binding MUST fail closed on reload"
+    );
+    assert_eq!(
+        hostd.active_pen_slug_binding().as_ref(),
+        Some(&binding_ep2),
+        "forged reload MUST preserve previously active valid epoch-2 binding"
+    );
+
+    cancel.cancel();
+    run_task.await.unwrap().unwrap();
+    up_cancel.cancel();
 }

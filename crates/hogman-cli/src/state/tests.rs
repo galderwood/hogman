@@ -52,6 +52,12 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
         head_hash: EntryHash::ZERO,
         head_is_checkpoint: false,
         prefix_chain_hash: None,
+        max_attestation_owner_epoch: 1,
+        max_attestation_recovery_epoch: 1,
+        min_sig_alg: None,
+        min_wrap_alg: None,
+        revoked_pubkeys: std::collections::BTreeSet::new(),
+        revoked_grants: std::collections::BTreeSet::new(),
         registry_url: Url::parse("https://registry.example").unwrap(),
         allowed_relay_urls: vec![Url::parse("https://relay.example").unwrap()],
         owner_signed_relay_urls: Vec::new(),
@@ -217,6 +223,16 @@ fn pending_signed_op_persists_exact_canonical_cbor_bytes() {
             directory: dir_enc,
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                rec_secrets.sk_recovery(),
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&sk_owner)
@@ -317,6 +333,16 @@ fn make_genesis_for_test(
             directory: dir,
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(sk_owner)
@@ -604,6 +630,20 @@ fn unpinned_authority_log_and_retired_owner_cold_start_fork_fail_closed() {
                 2,
                 &owner2.public_key(),
             ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                rec_sk,
+                group_id,
+                2,
+                1,
+                2,
+                *state_epoch2.head_hash().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(rec_sk)
@@ -1348,6 +1388,20 @@ fn monotonic_intra_epoch_prefix_pin_blocks_rollback_and_fork_and_allows_rotate_o
                 2,
                 &owner2.public_key(),
             ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                rec_sk,
+                group_id,
+                2,
+                1,
+                1,
+                *state_seq1.head_hash().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(rec_sk)
@@ -2309,6 +2363,16 @@ fn security_preaudit_h1_h2_m7_checkpoint_freshness_epoch_prev_cp_gate_and_quaran
             .unwrap(),
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&owner1)
@@ -2497,6 +2561,20 @@ fn security_preaudit_h1_h2_m7_checkpoint_freshness_epoch_prev_cp_gate_and_quaran
                 2,
                 &owner2.public_key(),
             ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                2,
+                1,
+                1,
+                *genesis_hash.as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&rec_bundle.sk_recovery)
@@ -2599,4 +2677,689 @@ fn security_preaudit_h1_h2_m7_checkpoint_freshness_epoch_prev_cp_gate_and_quaran
         .expect("post-recovery record must verify cleanly against new-epoch AuthorityState");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn b1_b2_cli_record_verifies_embedded_freshness_advances_high_water_mark_and_rejects_replay() {
+    use hogman_dag::{
+        RotateOwnerOp, RotateRecoveryKeyOp, sign_acme_owner_rotate, sign_acme_recovery_rotate,
+        sign_epoch_freshness_attestation,
+    };
+
+    let dir = temp_dir("b1-b2-cli-freshness");
+    let mut store = ClientStore::open(dir.clone()).expect("open store");
+    let owner1 = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec1) =
+        GeneratedRecoveryBundle::generate_for_genesis(&owner1.public_key(), WrapAlg::X25519MlKem768)
+            .unwrap();
+    let dev1 = derive_pen_transport_key(&[0x33; 32], &group_id);
+    let dev1_kem = HybridKemKeyPair::generate().unwrap();
+    let gmk1 = Gmk::generate().unwrap();
+    let genesis = make_genesis_for_test(group_id, &owner1, &rec1, &dev1, &dev1_kem, &gmk1);
+    let genesis_hash = genesis.entry_hash().unwrap();
+    let ep1_state = AuthorityState::from_genesis(genesis).unwrap();
+
+    let mut rec = PenClientRecord::new_active(
+        group_id,
+        genesis_hash,
+        "freshpen".to_owned(),
+        "pens.example".to_owned(),
+        dev1.public_key(),
+        owner1.public_key(),
+        rec1.pk_recovery,
+        1,
+        1,
+        1,
+        1,
+        genesis_hash,
+        Url::parse("https://registry.example").unwrap(),
+        vec![],
+        None,
+    );
+    rec.record_verified_authority_head(&ep1_state);
+    store.upsert_pen(rec).unwrap();
+    store.save_pen_authority_log(&ep1_state).unwrap();
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 60;
+
+    // RotateOwner (1 -> 2)
+    let mut state = ep1_state.clone();
+    let owner2 = Ed25519SecretKey::generate().unwrap();
+    let gmk2 = Gmk::generate().unwrap();
+    let rot_own = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: genesis_hash,
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: rec1.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: owner2.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            rollback_to_seq: 1,
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
+            recovery_wrap: wrap_gmk(&gmk2, &rec1.ek_recovery, &group_id, 2, 2, &rec1.pk_recovery)
+                .unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &group_id,
+                2,
+                2,
+                2,
+                &owner2.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &rec1.sk_recovery,
+                &group_id,
+                2,
+                &owner2.public_key(),
+            ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &rec1.sk_recovery,
+                group_id,
+                2,
+                1,
+                1,
+                *genesis_hash.as_bytes(),
+                now_unix,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&rec1.sk_recovery)
+    .unwrap();
+    let rot_own_hash = rot_own.entry_hash().unwrap();
+    state.apply_entry(rot_own, None).unwrap();
+
+    // RotateRecoveryKey (1 -> 2)
+    let rec2 = GeneratedRecoveryBundle::generate(&group_id, 2, WrapAlg::X25519MlKem768).unwrap();
+    let gmk3 = Gmk::generate().unwrap();
+    let (owner_sig, old_rec_sig) = sign_acme_recovery_rotate(
+        &owner2,
+        &rec1.sk_recovery,
+        &group_id,
+        2,
+        2,
+        &rec2.pk_recovery,
+    );
+    let rot_rec = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 3,
+        prev_hash: rot_own_hash,
+        owner_epoch: 2,
+        recovery_epoch: 2,
+        author: owner2.public_key(),
+        co_signer: Some(rec1.pk_recovery),
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateRecoveryKey(Box::new(RotateRecoveryKeyOp {
+            new_recovery_epoch: 2,
+            pk_recovery_new: rec2.pk_recovery,
+            pk_recovery_new_alg: SigAlg::Ed25519,
+            ek_recovery_new: rec2.ek_recovery.clone(),
+            enc_dk_recovery_new: rec2.enc_dk_recovery.clone(),
+            gmk_epoch: 3,
+            key_commit: compute_key_commit(&group_id, 2, 3, &gmk3),
+            recovery_wrap: wrap_gmk(&gmk3, &rec2.ek_recovery, &group_id, 2, 3, &rec2.pk_recovery)
+                .unwrap(),
+            directory: encrypt_directory(
+                &gmk3,
+                &group_id,
+                2,
+                3,
+                3,
+                &owner2.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            ns1_recovery_rotate_owner_sig: owner_sig,
+            ns1_recovery_rotate_old_sig: old_rec_sig,
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &rec2.sk_recovery,
+                group_id,
+                2,
+                2,
+                2,
+                *rot_own_hash.as_bytes(),
+                now_unix,
+            )
+            .unwrap(),
+        })),
+    }
+    .co_sign(&owner2, &rec1.sk_recovery)
+    .unwrap();
+    state.apply_entry(rot_rec, None).unwrap();
+
+    store.save_pen_authority_log(&state).unwrap();
+    let updated = store.get_pen(&group_id).unwrap();
+    assert_eq!(updated.max_attestation_owner_epoch, 2);
+    assert_eq!(updated.max_attestation_recovery_epoch, 2);
+
+    // Replaying epoch-1 state against updated persisted record MUST fail closed!
+    assert!(
+        updated.verify_authority_state(&ep1_state).is_err(),
+        "replaying epoch-1 state against epoch-2 CLI record MUST fail closed"
+    );
+    let mut hwm_only = PenClientRecord::new_active(
+        group_id,
+        genesis_hash,
+        "freshpen".to_owned(),
+        "pens.example".to_owned(),
+        dev1.public_key(),
+        owner1.public_key(),
+        rec1.pk_recovery,
+        1,
+        1,
+        1,
+        1,
+        genesis_hash,
+        Url::parse("https://registry.example").unwrap(),
+        vec![],
+        None,
+    );
+    hwm_only.max_attestation_owner_epoch = 2;
+    assert!(
+        hwm_only.verify_authority_state(&ep1_state).is_err(),
+        "max_attestation_owner_epoch=2 MUST reject epoch-1 attestation unconditionally"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lower_cli_plus_one_checkpoint_rejects_dropped_revocations_and_lowered_alg_floors() {
+    use hogman_dag::{
+        AddDeviceOp, CertGrantScope, CheckpointBlob, EntryVerifier, GrantId, IssueCertGrantOp,
+        RaiseAlgFloorOp, RevokeDeviceOp, RevokeGrantOp, sign_acme_root_grant,
+    };
+
+    struct PermissiveVerifier;
+    impl EntryVerifier for PermissiveVerifier {
+        fn verify_entry_signatures(&self, entry: &SignedLogEntry) -> hogman_dag::Result<EntryHash> {
+            let hash = entry.body.entry_hash()?;
+            entry
+                .body
+                .author
+                .verify_strict(hash.as_bytes(), &entry.signature)?;
+            Ok(hash)
+        }
+        fn check_sig_alg_supported(&self, _sig_alg: SigAlg) -> hogman_dag::Result<()> {
+            Ok(())
+        }
+        fn check_wrap_alg_supported(&self, _wrap_alg: WrapAlg) -> hogman_dag::Result<()> {
+            Ok(())
+        }
+    }
+
+    let owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle) =
+        GeneratedRecoveryBundle::generate_for_genesis(&owner.public_key(), WrapAlg::X25519MlKem768)
+            .unwrap();
+    let host = Ed25519SecretKey::generate().unwrap();
+    let host_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+    let gmk1 = Gmk::generate().unwrap();
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery.clone(),
+            enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+            initial_device_pubkey: host.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: host_ek.clone(),
+            initial_device_pop: sign_device_pop(&host, &group_id, &host_ek).unwrap(),
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(&gmk1, &host_ek, &group_id, 1, 1, &host.public_key())
+                .unwrap(),
+            recovery_wrap: wrap_gmk(
+                &gmk1,
+                &rec_bundle.ek_recovery,
+                &group_id,
+                1,
+                1,
+                &rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk1),
+            directory: encrypt_directory(
+                &gmk1,
+                &group_id,
+                1,
+                1,
+                1,
+                &owner.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&owner)
+    .unwrap();
+    let genesis_hash = genesis.entry_hash().unwrap();
+    let mut state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+
+    // Add peer, revoke peer, issue grant, revoke grant.
+    let peer = Ed25519SecretKey::generate().unwrap();
+    let peer_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+    let add_peer = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 2,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: peer.public_key(),
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: peer_ek.clone(),
+            device_pop: sign_device_pop(&peer, &group_id, &peer_ek).unwrap(),
+            is_host: false,
+            device_wrap: wrap_gmk(&gmk1, &peer_ek, &group_id, 1, 1, &peer.public_key()).unwrap(),
+        })),
+    }
+    .sign(&owner)
+    .unwrap();
+    state.apply_entry(add_peer, None).unwrap();
+
+    let gmk2 = Gmk::generate().unwrap();
+    let rev_peer = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 3,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+            device_pubkey: peer.public_key(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&group_id, 1, 2, &gmk2),
+            recovery_wrap: wrap_gmk(
+                &gmk2,
+                &rec_bundle.ek_recovery,
+                &group_id,
+                1,
+                2,
+                &rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &group_id,
+                1,
+                2,
+                3,
+                &owner.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&owner)
+    .unwrap();
+    state.apply_entry(rev_peer, None).unwrap();
+
+    let grant_id = GrantId([0x88; 16]);
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 86_400;
+    let issue_grant = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 4,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id,
+            host_pubkey: host.public_key(),
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: exp,
+            ns1_grant_sig: sign_acme_root_grant(
+                &owner,
+                &group_id,
+                1,
+                &grant_id,
+                &host.public_key(),
+                exp,
+            ),
+        }),
+    }
+    .sign(&owner)
+    .unwrap();
+    state.apply_entry(issue_grant, None).unwrap();
+
+    let rev_grant = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 5,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::RevokeGrant(RevokeGrantOp { grant_id }),
+    }
+    .sign(&owner)
+    .unwrap();
+    state.apply_entry(rev_grant, None).unwrap();
+
+    let mut pin_rec = PenClientRecord::new_active(
+        group_id,
+        genesis_hash,
+        "cpcheck".to_owned(),
+        "pens.example".to_owned(),
+        host.public_key(),
+        owner.public_key(),
+        rec_bundle.pk_recovery,
+        1,
+        1,
+        2,
+        state.head_seq(),
+        state.head_hash(),
+        Url::parse("https://registry.example").unwrap(),
+        vec![],
+        None,
+    );
+    pin_rec.record_verified_authority_head(&state);
+
+    let emit_cp = |blob: &CheckpointBlob| -> SignedLogEntry {
+        UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: blob.seq,
+            prev_hash: blob.prev_hash,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+                checkpoint_blob_hash: blob.blob_hash().unwrap(),
+            }),
+        }
+        .sign(&owner)
+        .unwrap()
+    };
+
+    // 1. Forged +1 checkpoint dropping revoked_pubkeys MUST be rejected!
+    let mut drop_pk_blob = state.build_checkpoint_blob().unwrap();
+    drop_pk_blob.revoked_pubkeys.remove(&peer.public_key());
+    let drop_pk_cp = emit_cp(&drop_pk_blob);
+    let cold_drop_pk = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&drop_pk_cp),
+        Some(&drop_pk_blob),
+        &genesis_hash,
+        &owner.public_key(),
+        1,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        pin_rec.verify_authority_state(&cold_drop_pk).is_err(),
+        "+1 checkpoint dropping revoked_pubkeys MUST be rejected by CLI"
+    );
+
+    // 2. Forged +1 checkpoint dropping revoked_grants MUST be rejected!
+    let mut drop_gr_blob = state.build_checkpoint_blob().unwrap();
+    drop_gr_blob.revoked_grants.remove(&grant_id);
+    let drop_gr_cp = emit_cp(&drop_gr_blob);
+    let cold_drop_gr = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&drop_gr_cp),
+        Some(&drop_gr_blob),
+        &genesis_hash,
+        &owner.public_key(),
+        1,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        pin_rec.verify_authority_state(&cold_drop_gr).is_err(),
+        "+1 checkpoint dropping revoked_grants MUST be rejected by CLI"
+    );
+
+    // 3. Forged +1 checkpoint lowering min_sig_alg or min_wrap_alg MUST be rejected!
+    let (alg_gid, alg_rec) = GeneratedRecoveryBundle::generate_for_genesis(
+        &owner.public_key(),
+        WrapAlg::ReservedHybridTier2,
+    )
+    .unwrap();
+    let mut alg_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+    alg_ek.wrap_alg = WrapAlg::ReservedHybridTier2;
+    let alg_pop = sign_device_pop(&host, &alg_gid, &alg_ek).unwrap();
+    let alg_gmk = Gmk::generate().unwrap();
+    let mut alg_host_wrap =
+        wrap_gmk(&alg_gmk, &alg_ek, &alg_gid, 1, 1, &host.public_key()).unwrap();
+    alg_host_wrap.wrap_alg = WrapAlg::ReservedHybridTier2;
+    let mut alg_rec_wrap = wrap_gmk(
+        &alg_gmk,
+        &alg_rec.ek_recovery,
+        &alg_gid,
+        1,
+        1,
+        &alg_rec.pk_recovery,
+    )
+    .unwrap();
+    alg_rec_wrap.wrap_alg = WrapAlg::ReservedHybridTier2;
+    let alg_genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: alg_gid,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::HybridEd25519MlDsa65,
+        wrap_alg: Some(WrapAlg::ReservedHybridTier2),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: owner.public_key(),
+            owner_key_alg: SigAlg::HybridEd25519MlDsa65,
+            pk_recovery: alg_rec.pk_recovery,
+            recovery_key_alg: SigAlg::HybridEd25519MlDsa65,
+            ek_recovery: alg_rec.ek_recovery.clone(),
+            enc_dk_recovery: alg_rec.enc_dk_recovery.clone(),
+            initial_device_pubkey: host.public_key(),
+            initial_device_key_alg: SigAlg::HybridEd25519MlDsa65,
+            initial_device_ek: alg_ek,
+            initial_device_pop: alg_pop,
+            initial_device_is_host: true,
+            initial_device_wrap: alg_host_wrap,
+            recovery_wrap: alg_rec_wrap,
+            key_commit: compute_key_commit(&alg_gid, 1, 1, &alg_gmk),
+            directory: encrypt_directory(
+                &alg_gmk,
+                &alg_gid,
+                1,
+                1,
+                1,
+                &owner.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &alg_rec.sk_recovery,
+                alg_gid,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&owner)
+    .unwrap();
+    let mut alg_state =
+        AuthorityState::from_genesis_with_verifier(alg_genesis.clone(), &PermissiveVerifier)
+            .unwrap();
+    let raise = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: alg_gid,
+        seq: 2,
+        prev_hash: alg_state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::HybridEd25519MlDsa65,
+        wrap_alg: None,
+        op: LogOp::RaiseAlgFloor(RaiseAlgFloorOp {
+            new_min_sig_alg: SigAlg::HybridEd25519MlDsa65,
+            new_min_wrap_alg: WrapAlg::ReservedHybridTier2,
+        }),
+    }
+    .sign(&owner)
+    .unwrap();
+    alg_state
+        .apply_entry_with_verifier(raise, None, &PermissiveVerifier)
+        .unwrap();
+    let mut alg_pin_rec = PenClientRecord::new_active(
+        alg_gid,
+        alg_state.genesis_hash(),
+        "algcheck".to_owned(),
+        "pens.example".to_owned(),
+        host.public_key(),
+        owner.public_key(),
+        alg_rec.pk_recovery,
+        1,
+        1,
+        1,
+        alg_state.head_seq(),
+        alg_state.head_hash(),
+        Url::parse("https://registry.example").unwrap(),
+        vec![],
+        None,
+    );
+    alg_pin_rec.record_verified_authority_head(&alg_state);
+
+    let mut lower_sig_blob = alg_state.build_checkpoint_blob().unwrap();
+    lower_sig_blob.min_sig_alg = SigAlg::Ed25519;
+    let lower_sig_cp = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: alg_gid,
+        seq: lower_sig_blob.seq,
+        prev_hash: lower_sig_blob.prev_hash,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: lower_sig_blob.blob_hash().unwrap(),
+        }),
+    }
+    .sign(&owner)
+    .unwrap();
+    let cold_lower_sig = AuthorityState::from_spine_and_checkpoint_with_pin_and_verifier(
+        std::slice::from_ref(&alg_genesis),
+        Some(&lower_sig_cp),
+        Some(&lower_sig_blob),
+        &alg_state.genesis_hash(),
+        &alg_state.genesis_pk_owner(),
+        1,
+        &[],
+        &PermissiveVerifier,
+    )
+    .unwrap();
+    assert!(
+        alg_pin_rec.verify_authority_state(&cold_lower_sig).is_err(),
+        "+1 checkpoint lowering min_sig_alg MUST be rejected by CLI"
+    );
+
+    let mut lower_wrap_blob = alg_state.build_checkpoint_blob().unwrap();
+    lower_wrap_blob.min_wrap_alg = WrapAlg::X25519MlKem768;
+    let lower_wrap_cp = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: alg_gid,
+        seq: lower_wrap_blob.seq,
+        prev_hash: lower_wrap_blob.prev_hash,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::HybridEd25519MlDsa65,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: lower_wrap_blob.blob_hash().unwrap(),
+        }),
+    }
+    .sign(&owner)
+    .unwrap();
+    let cold_lower_wrap = AuthorityState::from_spine_and_checkpoint_with_pin_and_verifier(
+        std::slice::from_ref(&alg_genesis),
+        Some(&lower_wrap_cp),
+        Some(&lower_wrap_blob),
+        &alg_state.genesis_hash(),
+        &alg_state.genesis_pk_owner(),
+        1,
+        &[],
+        &PermissiveVerifier,
+    )
+    .unwrap();
+    assert!(
+        alg_pin_rec
+            .verify_authority_state(&cold_lower_wrap)
+            .is_err(),
+        "+1 checkpoint lowering min_wrap_alg MUST be rejected by CLI"
+    );
 }

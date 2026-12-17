@@ -1,13 +1,14 @@
 //! Public configuration, snapshot, event, authority sync, and identity types for [`super::MobileRuntime`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::net::SocketAddr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hogman_dag::{
-    AuthorityState, CheckpointBlob, DagError, Ed25519PublicKey, Ed25519SecretKey, EntryHash, Gmk,
-    GroupId, SignedLogEntry, SubPenId, validate_pen_apex, validate_pen_slug, validate_share_slug,
-    validate_subpen_slug,
+    AuthorityState, CheckpointBlob, DagError, Ed25519PublicKey, Ed25519SecretKey, EntryHash,
+    FreshnessAttestation, Gmk, GrantId, GroupId, LogOp, SigAlg, SignedLogEntry, SubPenId, WrapAlg,
+    validate_pen_apex, validate_pen_slug, validate_share_slug, validate_subpen_slug,
 };
 use hogman_net::transport::{BoxFuture, PeerEndpointAddr, peer_id_to_endpoint_id};
 use serde::{Deserialize, Serialize};
@@ -44,11 +45,22 @@ fn default_min_owner_epoch() -> u64 {
     1
 }
 
-/// Cryptographic Genesis pin for a pen's Layer-0 authority log (`#4322 #1`).
+pub(super) fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Cryptographic Genesis and monotonic head/attestation pin for a pen's Layer-0 authority log
+/// (`#4322 #1`, `C3`, `M1`).
 ///
 /// Enforced whenever a pen's Layer-0 [`AuthorityState`] is loaded, replaced, or
-/// synced so a compromised registry or relay cannot substitute a fake pen under
-/// the same `GroupId` or roll back `owner_epoch` to a superseded epoch.
+/// synced (including cold starts after an app restart when in-memory state is empty)
+/// so a compromised registry or relay cannot substitute a fake pen under the same
+/// `GroupId`, roll back `owner_epoch`, serve an older same-epoch spine from before a
+/// `RevokeDevice` or `RaiseAlgFloor`, fork at `head_seq`, jump over unlinked
+/// compaction, or replay an older-epoch recovery [`FreshnessAttestation`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PenGenesisPin {
     /// Pinned non-zero BLAKE3 hash of the pen's `seq = 1` `Genesis` entry.
@@ -58,6 +70,38 @@ pub struct PenGenesisPin {
     /// Monotonic minimum `owner_epoch` floor (`>= 1`).
     #[serde(default = "default_min_owner_epoch")]
     pub min_owner_epoch: u64,
+    /// Monotonic verified `head_seq` pinned within `min_owner_epoch` (`0` before first verified sync).
+    #[serde(default)]
+    pub head_seq: u64,
+    /// Pinned 32-byte `head_hash` at `head_seq` within `min_owner_epoch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_hash: Option<[u8; 32]>,
+    /// Whether `head_seq` itself was an `EmitCheckpoint` entry.
+    #[serde(default)]
+    pub head_is_checkpoint: bool,
+    /// Rolling prefix-chain commitment at `head_seq`, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_chain_hash: Option<[u8; 32]>,
+    /// Monotonic high-water `owner_epoch` observed on verified recovery-signed
+    /// [`FreshnessAttestation`]s (`M1`).
+    #[serde(default)]
+    pub max_attestation_owner_epoch: u64,
+    /// Monotonic high-water `recovery_epoch` observed on verified recovery-signed
+    /// [`FreshnessAttestation`]s (`M1`).
+    #[serde(default)]
+    pub max_attestation_recovery_epoch: u64,
+    /// Monotonic minimum signature algorithm floor observed on verified authority states.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_sig_alg: Option<SigAlg>,
+    /// Monotonic minimum wrap algorithm floor observed on verified authority states.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wrap_alg: Option<WrapAlg>,
+    /// Revoked device public keys pinned within `min_owner_epoch` (cleared on `RotateOwner`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub revoked_pubkeys: BTreeSet<Ed25519PublicKey>,
+    /// Revoked `CertGrant` IDs pinned within `min_owner_epoch` (cleared on `RotateOwner`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub revoked_grants: BTreeSet<GrantId>,
 }
 
 impl PenGenesisPin {
@@ -71,22 +115,130 @@ impl PenGenesisPin {
             genesis_hash,
             pk_owner,
             min_owner_epoch,
+            head_seq: 0,
+            head_hash: None,
+            head_is_checkpoint: false,
+            prefix_chain_hash: None,
+            max_attestation_owner_epoch: min_owner_epoch,
+            max_attestation_recovery_epoch: 1,
+            min_sig_alg: None,
+            min_wrap_alg: None,
+            revoked_pubkeys: BTreeSet::new(),
+            revoked_grants: BTreeSet::new(),
         };
         pin.validate()?;
         Ok(pin)
     }
 
-    /// Derives a Genesis pin from an already-verified [`AuthorityState`].
+    /// Derives a full Genesis + head/checkpoint/attestation pin from an already-verified
+    /// [`AuthorityState`].
     pub fn from_authority_state(state: &AuthorityState) -> Self {
+        let head_seq = state.head_seq();
+        let head_hash = if head_seq > 0 {
+            Some(state.head_hash().0)
+        } else {
+            None
+        };
+        let head_is_checkpoint = state
+            .checkpoint()
+            .is_some_and(|cp| cp.blob.seq == head_seq)
+            || state
+                .entry(head_seq)
+                .is_some_and(|e| matches!(e.body.op, LogOp::EmitCheckpoint(_)));
+        let pch = state.prefix_chain_hash();
+        let prefix_chain_hash = if pch == EntryHash::ZERO {
+            None
+        } else {
+            Some(pch.0)
+        };
+        let att = state.latest_freshness_attestation();
         Self {
             genesis_hash: state.genesis_hash(),
             pk_owner: state.genesis_pk_owner(),
             min_owner_epoch: state.owner_epoch(),
+            head_seq,
+            head_hash,
+            head_is_checkpoint,
+            prefix_chain_hash,
+            max_attestation_owner_epoch: att.owner_epoch.max(state.owner_epoch()),
+            max_attestation_recovery_epoch: att.recovery_epoch.max(state.recovery_epoch()),
+            min_sig_alg: Some(state.min_sig_alg()),
+            min_wrap_alg: Some(state.min_wrap_alg()),
+            revoked_pubkeys: state.revoked_pubkeys().clone(),
+            revoked_grants: state.revoked_grants().clone(),
+        }
+    }
+
+    /// Returns a monotonically advanced copy of this pin after verifying `state`.
+    pub fn advance_from_state(&self, state: &AuthorityState) -> Self {
+        let from_state = Self::from_authority_state(state);
+        let new_min_owner_epoch = self.min_owner_epoch.max(state.owner_epoch());
+        let (head_seq, head_hash, head_is_checkpoint, prefix_chain_hash, revoked_pubkeys, revoked_grants) =
+            if state.owner_epoch() > self.min_owner_epoch {
+                (
+                    from_state.head_seq,
+                    from_state.head_hash,
+                    from_state.head_is_checkpoint,
+                    from_state.prefix_chain_hash,
+                    from_state.revoked_pubkeys,
+                    from_state.revoked_grants,
+                )
+            } else if state.owner_epoch() == self.min_owner_epoch
+                && (self.head_seq == 0 || state.head_seq() >= self.head_seq)
+            {
+                let mut merged_revoked_pubkeys = self.revoked_pubkeys.clone();
+                merged_revoked_pubkeys.extend(from_state.revoked_pubkeys);
+                let mut merged_revoked_grants = self.revoked_grants.clone();
+                merged_revoked_grants.extend(from_state.revoked_grants);
+                (
+                    from_state.head_seq,
+                    from_state.head_hash,
+                    from_state.head_is_checkpoint,
+                    from_state.prefix_chain_hash.or(self.prefix_chain_hash),
+                    merged_revoked_pubkeys,
+                    merged_revoked_grants,
+                )
+            } else {
+                (
+                    self.head_seq,
+                    self.head_hash,
+                    self.head_is_checkpoint,
+                    self.prefix_chain_hash,
+                    self.revoked_pubkeys.clone(),
+                    self.revoked_grants.clone(),
+                )
+            };
+        Self {
+            genesis_hash: self.genesis_hash,
+            pk_owner: self.pk_owner,
+            min_owner_epoch: new_min_owner_epoch,
+            head_seq,
+            head_hash,
+            head_is_checkpoint,
+            prefix_chain_hash,
+            max_attestation_owner_epoch: self
+                .max_attestation_owner_epoch
+                .max(from_state.max_attestation_owner_epoch)
+                .max(new_min_owner_epoch),
+            max_attestation_recovery_epoch: self
+                .max_attestation_recovery_epoch
+                .max(from_state.max_attestation_recovery_epoch)
+                .max(1),
+            min_sig_alg: match (self.min_sig_alg, from_state.min_sig_alg) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            },
+            min_wrap_alg: match (self.min_wrap_alg, from_state.min_wrap_alg) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            },
+            revoked_pubkeys,
+            revoked_grants,
         }
     }
 
     /// Validates pin invariants (non-zero `genesis_hash`, valid Ed25519
-    /// `pk_owner`, and `min_owner_epoch >= 1`).
+    /// `pk_owner`, `min_owner_epoch >= 1`, and non-zero `head_hash` when `head_seq > 0`).
     pub fn validate(&self) -> Result<()> {
         if self.genesis_hash == EntryHash::ZERO {
             return Err(MobileError::Dag(DagError::Unauthorized(
@@ -99,13 +251,39 @@ impl PenGenesisPin {
                 "min_owner_epoch must be >= 1".to_owned(),
             ));
         }
+        if self.head_seq > 0 {
+            match self.head_hash {
+                Some(h) if h != [0u8; 32] => {}
+                _ => {
+                    return Err(MobileError::InvalidArgument(
+                        "head_hash must be present and non-zero when head_seq > 0".to_owned(),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
     /// Verifies that `state` belongs to `expected_pen_id`, matches this Genesis
-    /// pin (`genesis_hash`, `pk_owner`), and satisfies `owner_epoch >= min_owner_epoch`
-    /// via [`AuthorityState::verify_genesis_and_epoch_pin`].
+    /// pin (`genesis_hash`, `pk_owner`), satisfies `owner_epoch >= min_owner_epoch`,
+    /// carries a valid embedded recovery [`FreshnessAttestation`] satisfying the
+    /// persisted `(max_attestation_owner_epoch, max_attestation_recovery_epoch)`
+    /// high-water marks (`M1`), respects monotonic algorithm floors, and satisfies
+    /// the persisted intra-epoch `(head_seq, head_hash, head_is_checkpoint,
+    /// prefix_chain_hash, revoked_pubkeys, revoked_grants)` pin (`C3`).
     pub fn verify_state(&self, expected_pen_id: GroupId, state: &AuthorityState) -> Result<()> {
+        self.verify_state_with_freshness(expected_pen_id, state, None)
+    }
+
+    /// Same as [`Self::verify_state`], additionally accepting an optional recovery-signed
+    /// [`FreshnessAttestation`] `(attestation, now_unix)` to authorize same-epoch compacted
+    /// checkpoint jumps (`cp.blob.seq >= self.head_seq + 2`).
+    pub fn verify_state_with_freshness(
+        &self,
+        expected_pen_id: GroupId,
+        state: &AuthorityState,
+        freshness: Option<(&FreshnessAttestation, i64)>,
+    ) -> Result<()> {
         self.validate()?;
         if state.group_id() != expected_pen_id {
             return Err(MobileError::Dag(DagError::InvalidLog(
@@ -117,6 +295,192 @@ impl PenGenesisPin {
             &self.pk_owner,
             self.min_owner_epoch,
         )?;
+        let min_att_owner_epoch = self.max_attestation_owner_epoch.max(self.min_owner_epoch);
+        let min_att_recovery_epoch = self.max_attestation_recovery_epoch.max(1);
+        state.verify_latest_freshness_attestation_pinned(
+            current_unix_secs(),
+            min_att_owner_epoch,
+            min_att_recovery_epoch,
+        )?;
+        if let Some(pin_min_sig) = self.min_sig_alg
+            && state.min_sig_alg() < pin_min_sig
+        {
+            return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+                "candidate authority state lowered min_sig_alg from {:?} to {:?}",
+                pin_min_sig,
+                state.min_sig_alg()
+            ))));
+        }
+        if let Some(pin_min_wrap) = self.min_wrap_alg
+            && state.min_wrap_alg() < pin_min_wrap
+        {
+            return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+                "candidate authority state lowered min_wrap_alg from {:?} to {:?}",
+                pin_min_wrap,
+                state.min_wrap_alg()
+            ))));
+        }
+
+        if self.head_seq > 0 && state.owner_epoch() == self.min_owner_epoch {
+            if state.head_seq() < self.head_seq {
+                return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+                    "cannot roll back head_seq from pinned {} to {} within owner_epoch {}",
+                    self.head_seq,
+                    state.head_seq(),
+                    self.min_owner_epoch
+                ))));
+            }
+            let pinned_head_hash = EntryHash(self.head_hash.ok_or_else(|| {
+                MobileError::InvalidArgument(
+                    "head_hash missing on pin with head_seq > 0".to_owned(),
+                )
+            })?);
+            if state.head_seq() == self.head_seq {
+                if state.head_hash() != pinned_head_hash {
+                    return Err(MobileError::Dag(DagError::InvalidLog(format!(
+                        "intra-epoch fork/equivocation detected at pinned head seq {} within owner_epoch {}",
+                        self.head_seq, self.min_owner_epoch
+                    ))));
+                }
+                if let Some(pin_pch) = self.prefix_chain_hash
+                    && state.prefix_chain_hash().0 != pin_pch
+                {
+                    return Err(MobileError::Dag(DagError::InvalidLog(format!(
+                        "intra-epoch fork/equivocation detected: prefix_chain_hash mismatch at pinned head seq {} within owner_epoch {}",
+                        self.head_seq, self.min_owner_epoch
+                    ))));
+                }
+            } else if let Some(observed_hash) = state.entry_hash(self.head_seq) {
+                if observed_hash != pinned_head_hash {
+                    return Err(MobileError::Dag(DagError::InvalidLog(format!(
+                        "intra-epoch fork/equivocation detected at pinned seq {} within owner_epoch {}",
+                        self.head_seq, self.min_owner_epoch
+                    ))));
+                }
+            } else {
+                let Some(cp) = state.checkpoint() else {
+                    return Err(MobileError::Dag(DagError::InvalidLog(format!(
+                        "authority state omits pinned seq {} without a covering checkpoint",
+                        self.head_seq
+                    ))));
+                };
+                if cp.blob.seq <= self.head_seq || state.head_seq() <= self.head_seq {
+                    return Err(MobileError::Dag(DagError::InvalidLog(format!(
+                        "authority state omits pinned seq {} despite checkpoint seq {}",
+                        self.head_seq, cp.blob.seq
+                    ))));
+                }
+                if cp.blob.genesis_hash != self.genesis_hash {
+                    return Err(MobileError::Dag(DagError::Unauthorized(
+                        "checkpoint blob genesis_hash does not match pinned genesis_hash"
+                            .to_owned(),
+                    )));
+                }
+                if cp.blob.last_spine_seq == self.head_seq
+                    && cp.blob.last_spine_hash != pinned_head_hash
+                {
+                    return Err(MobileError::Dag(DagError::InvalidLog(
+                        "checkpoint blob last_spine_hash diverges from pinned head_hash".to_owned(),
+                    )));
+                }
+                if cp.blob.seq == self.head_seq.saturating_add(1) {
+                    if cp.blob.prev_hash != pinned_head_hash {
+                        return Err(MobileError::Dag(DagError::InvalidLog(
+                            "checkpoint prev_hash does not match pinned head_hash".to_owned(),
+                        )));
+                    }
+                    if let Some(pin_pch) = self.prefix_chain_hash
+                        && cp.blob.prefix_chain_hash.0 != pin_pch
+                    {
+                        return Err(MobileError::Dag(DagError::InvalidLog(
+                            "checkpoint prefix_chain_hash does not match pinned prefix_chain_hash"
+                                .to_owned(),
+                        )));
+                    }
+                    if self.head_is_checkpoint
+                        && (cp.blob.prev_checkpoint_seq != Some(self.head_seq)
+                            || cp.blob.prev_checkpoint_hash != Some(pinned_head_hash))
+                    {
+                        return Err(MobileError::Dag(DagError::InvalidLog(
+                            "checkpoint prev_checkpoint link does not match pinned checkpoint"
+                                .to_owned(),
+                        )));
+                    }
+                    if let Some(pin_min_sig) = self.min_sig_alg
+                        && cp.blob.min_sig_alg < pin_min_sig
+                    {
+                        return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+                            "checkpoint lowered min_sig_alg from {:?} to {:?}",
+                            pin_min_sig, cp.blob.min_sig_alg
+                        ))));
+                    }
+                    if let Some(pin_min_wrap) = self.min_wrap_alg
+                        && cp.blob.min_wrap_alg < pin_min_wrap
+                    {
+                        return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+                            "checkpoint lowered min_wrap_alg from {:?} to {:?}",
+                            pin_min_wrap, cp.blob.min_wrap_alg
+                        ))));
+                    }
+                    if !self.revoked_pubkeys.is_subset(&cp.blob.revoked_pubkeys) {
+                        return Err(MobileError::Dag(DagError::RollbackRejected(
+                            "checkpoint dropped pinned revoked_pubkeys within the same owner_epoch"
+                                .to_owned(),
+                        )));
+                    }
+                    if !self.revoked_grants.is_subset(&cp.blob.revoked_grants) {
+                        return Err(MobileError::Dag(DagError::RollbackRejected(
+                            "checkpoint dropped pinned revoked_grants within the same owner_epoch"
+                                .to_owned(),
+                        )));
+                    }
+                } else if self.head_is_checkpoint
+                    && cp.blob.prev_checkpoint_seq == Some(self.head_seq)
+                {
+                    if cp.blob.prev_checkpoint_hash != Some(pinned_head_hash) {
+                        return Err(MobileError::Dag(DagError::InvalidLog(
+                            "checkpoint prev_checkpoint_hash diverges from pinned checkpoint head_hash"
+                                .to_owned(),
+                        )));
+                    }
+                } else if let Some((att, now_unix)) = freshness {
+                    state.verify_freshness_attestation(att, now_unix)?;
+                    if att.owner_epoch != state.owner_epoch()
+                        || att.owner_epoch < min_att_owner_epoch
+                        || att.recovery_epoch != state.recovery_epoch()
+                        || att.recovery_epoch < min_att_recovery_epoch
+                    {
+                        return Err(MobileError::Dag(DagError::Unauthorized(
+                            "recovery freshness attestation epochs do not satisfy compacted checkpoint epochs/high-water marks"
+                                .to_owned(),
+                        )));
+                    }
+                    if att.head_seq < cp.blob.seq {
+                        return Err(MobileError::Dag(DagError::Unauthorized(
+                            "recovery freshness attestation head_seq does not cover compacted checkpoint seq"
+                                .to_owned(),
+                        )));
+                    }
+                } else {
+                    return Err(MobileError::Dag(DagError::InvalidLog(format!(
+                        "pinned seq {} was compacted behind checkpoint seq {} on the same owner_epoch {} without a direct prev_hash/prev_checkpoint link or recovery freshness attestation",
+                        self.head_seq, cp.blob.seq, self.min_owner_epoch
+                    ))));
+                }
+            }
+            if !self.revoked_pubkeys.is_subset(state.revoked_pubkeys()) {
+                return Err(MobileError::Dag(DagError::RollbackRejected(
+                    "candidate authority state dropped pinned revoked device(s) within the same owner_epoch"
+                        .to_owned(),
+                )));
+            }
+            if !self.revoked_grants.is_subset(state.revoked_grants()) {
+                return Err(MobileError::Dag(DagError::RollbackRejected(
+                    "candidate authority state dropped pinned revoked CertGrant(s) within the same owner_epoch"
+                        .to_owned(),
+                )));
+            }
+        }
         Ok(())
     }
 }

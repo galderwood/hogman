@@ -709,6 +709,16 @@ fn join_persists_genesis_pin_and_load_enforces_it_fail_closed() {
                 .unwrap(),
                 min_sig_alg: SigAlg::Ed25519,
                 min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    group_id,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        - 60,
+                )
+                .unwrap(),
             })),
         }
         .sign(&owner_sk)

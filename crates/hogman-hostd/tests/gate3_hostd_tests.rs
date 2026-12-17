@@ -193,6 +193,16 @@ impl TestPen {
                 directory: dir,
                 min_sig_alg: SigAlg::Ed25519,
                 min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    group_id,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        - 60,
+                )
+                .unwrap(),
             })),
         }
         .sign(&owner_sk)
@@ -917,6 +927,7 @@ async fn gate3_pre_acl_live_wss_teardown_subpen_vs_rootpen_and_direct_push_and_g
         shares_file: None,
         pid_file: None,
         cert_status_file: None,
+        config_path: None,
     };
 
     let host = HostdServer::start(host_cfg, pen.state.clone(), resolver)
@@ -1379,6 +1390,7 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         shares_file: None,
         pid_file: None,
         cert_status_file: None,
+        config_path: None,
     };
 
     let host = HostdServer::start(host_cfg, pen.state.clone(), ShareCertResolver::new())
@@ -2529,6 +2541,7 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
         shares_file: None,
         pid_file: None,
         cert_status_file: None,
+        config_path: None,
     };
     let hostd = HostdServer::start(host_cfg, pen.state.clone(), ShareCertResolver::new())
         .await
@@ -3057,6 +3070,16 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
             .unwrap(),
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &fake_rec.sk_recovery,
+                pen.group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&fake_owner)
@@ -3122,6 +3145,16 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
             .unwrap(),
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &pen.rec_bundle.sk_recovery,
+                pen.group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&pen.owner_sk)
@@ -3158,6 +3191,7 @@ async fn swinherd_4322_fake_pen_genesis_pin_and_swapped_spine_rejected() {
         shares_file: None,
         pid_file: None,
         cert_status_file: None,
+        config_path: None,
     };
     assert!(
         HostdServer::start(host_cfg.clone(), fake_state.clone(), ShareCertResolver::new())
@@ -3592,6 +3626,7 @@ async fn swinherd_4322_unknown_peers_rejected_before_revocation_push_semaphore()
         shares_file: None,
         pid_file: None,
         cert_status_file: None,
+        config_path: None,
     };
     let hostd = HostdServer::start(host_cfg, pen.state.clone(), ShareCertResolver::new())
         .await
@@ -3727,6 +3762,7 @@ async fn hostd_start_refuses_personal_non_server_unknown_and_revoked_keys_fail_c
         shares_file: None,
         pid_file: None,
         cert_status_file: None,
+        config_path: None,
     };
 
     // 1. Personal (non-server, is_host=false) enrolled device MUST fail closed!
@@ -3829,6 +3865,7 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
         shares_file: None,
         pid_file: None,
         cert_status_file: None,
+        config_path: None,
     };
 
     // --- Case A: RotateOwner rollback evicts host2 without revoking it explicitly ---
@@ -3905,6 +3942,20 @@ async fn hostd_live_revocation_and_rotate_owner_rollback_cancel_listeners_and_cl
                 2,
                 &owner2_sk.public_key(),
             ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                rec_sk,
+                pen.group_id,
+                2,
+                1,
+                rollback_seq,
+                *pen.state.entry_hash(rollback_seq).unwrap().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(rec_sk)
@@ -4064,6 +4115,7 @@ async fn hostd_live_revocation_clears_acme_disk_certs_and_preserves_ca_accounts(
         shares_file: None,
         pid_file: None,
         cert_status_file: None,
+        config_path: None,
     };
 
     let hostd = HostdServer::start(cfg, pen.state.clone(), Arc::clone(&resolver))

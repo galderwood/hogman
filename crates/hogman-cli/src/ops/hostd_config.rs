@@ -264,10 +264,13 @@ pub fn init_hostd_config(
 
     let cfg_path_for_store = resolved_cfg_path.clone();
     let binding_for_store = pen_slug_binding;
+    let verified_against_state = local_state.is_some();
     let _ = store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
         updated_rec.hostd_config_path = Some(cfg_path_for_store);
         if let Some(binding) = binding_for_store {
             updated_rec.pen_slug_binding = Some(binding);
+        } else if verified_against_state {
+            updated_rec.pen_slug_binding = None;
         }
         Ok(())
     });
@@ -350,6 +353,72 @@ pub fn refresh_hostd_config_pen_slug_binding(
         return Ok(false);
     }
     obj.insert("pen_slug_binding".to_owned(), serde_json::to_value(binding)?);
+    let updated_bytes = serde_json::to_vec_pretty(&doc)?;
+    atomic_write_0600(config_path, &updated_bytes)?;
+    Ok(true)
+}
+
+/// Removes a stale `pen_slug_binding` (`owner_epoch < active_owner_epoch`, mismatched
+/// `group_id`, or unparseable value) from an existing `0600` `hostd.json` file for
+/// `group_id` when `owner_epoch` advances after `RotateOwner` and no current-epoch binding
+/// is available yet (`C5`).
+///
+/// Returns `Ok(true)` if a stale binding was stripped, `Ok(false)` if the file does not
+/// exist, belongs to another pen, has no binding, or already carries a current-epoch binding.
+pub fn strip_stale_hostd_config_pen_slug_binding(
+    config_path: &Path,
+    group_id: &GroupId,
+    active_owner_epoch: u64,
+) -> anyhow::Result<bool> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
+    }
+    let file = match opts.open(config_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "refusing to update non-regular hostd config '{}'",
+            config_path.display()
+        );
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_HOSTD_CONFIG_UPDATE_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if (raw.len() as u64) > MAX_HOSTD_CONFIG_UPDATE_BYTES {
+        bail!(
+            "hostd config '{}' exceeds {MAX_HOSTD_CONFIG_UPDATE_BYTES}-byte limit",
+            config_path.display()
+        );
+    }
+    let mut doc: serde_json::Value = serde_json::from_slice(&raw)?;
+    let Some(obj) = doc.as_object_mut() else {
+        bail!("hostd config '{}' must be a JSON object", config_path.display());
+    };
+    let cfg_gid = obj
+        .get("group_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if cfg_gid != group_id.to_hex() {
+        return Ok(false);
+    }
+    let Some(existing_val) = obj.get("pen_slug_binding") else {
+        return Ok(false);
+    };
+    if let Ok(existing) = serde_json::from_value::<PenSlugBinding>(existing_val.clone())
+        && existing.group_id == *group_id
+        && existing.owner_epoch >= active_owner_epoch
+    {
+        return Ok(false);
+    }
+    obj.remove("pen_slug_binding");
     let updated_bytes = serde_json::to_vec_pretty(&doc)?;
     atomic_write_0600(config_path, &updated_bytes)?;
     Ok(true)

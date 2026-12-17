@@ -100,6 +100,16 @@ fn new_pen() -> TestPen {
             directory: dir,
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&sk_owner)
@@ -220,6 +230,20 @@ fn rotate_owner(
                 new_owner_epoch,
                 &new_owner_sk.public_key(),
             ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                rec_sk,
+                pen.group_id,
+                new_owner_epoch,
+                pen.state.recovery_epoch(),
+                rollback_to_seq,
+                *pen.state.entry_hash(rollback_to_seq).unwrap().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(rec_sk)
@@ -296,6 +320,20 @@ fn rotate_recovery(
             directory: dir,
             ns1_recovery_rotate_owner_sig: owner_sig,
             ns1_recovery_rotate_old_sig: old_rec_sig,
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &new_rec.sk_recovery,
+                pen.group_id,
+                pen.state.owner_epoch(),
+                new_rec_epoch,
+                pen.state.head_seq(),
+                *pen.state.head_hash().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .co_sign(owner_sk, old_rec_sk)
@@ -662,6 +700,20 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
                     directory: tmp_dir.clone(),
                     ns1_recovery_rotate_owner_sig: o_sig,
                     ns1_recovery_rotate_old_sig: r_sig,
+                    freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                        &tmp_rec.sk_recovery,
+                        pen.group_id,
+                        2,
+                        2,
+                        pen.state.head_seq(),
+                        *pen.state.head_hash().as_bytes(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs() as i64
+                            - 60,
+                    )
+                    .unwrap(),
                 })),
             }
             .co_sign(&o2_sk, &r1_sk)

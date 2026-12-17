@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use super::{ActiveCheckpoint, AuthorityState, EntryVerifier, StateSnapshot};
 use crate::acme_proof::{
-    KeyRotationProof, verify_acme_root_grant, verify_acme_subpen_delegation,
-    verify_acme_subpen_grant,
+    FreshnessAttestation, KeyRotationProof, verify_acme_root_grant, verify_acme_subpen_delegation,
+    verify_acme_subpen_grant, verify_freshness_attestation_pinned,
 };
 use crate::crypto::{
     Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId, HybridKemPublicKey, SigAlg,
@@ -39,6 +39,7 @@ pub(super) struct VerifiedSpineState {
     pub retired_rec_pks: BTreeSet<Ed25519PublicKey>,
     pub retired_rec_eks: BTreeSet<HybridKemPublicKey>,
     pub last_rec_rot_seq: u64,
+    pub latest_freshness_attestation: FreshnessAttestation,
     pub max_seen_gmk_epoch: u64,
     pub entries: BTreeMap<u64, SignedLogEntry>,
     pub entry_hashes: BTreeMap<u64, EntryHash>,
@@ -108,6 +109,27 @@ pub(super) fn validate_and_hydrate_checkpoint(
     {
         return Err(DagError::InvalidLog(
             "latest_checkpoint_blob header/authority/prefix-binding fields do not match verified spine or EmitCheckpoint entry"
+                .to_owned(),
+        ));
+    }
+
+    if blob.freshness_attestation.group_id != spine.group_id {
+        return Err(DagError::Unauthorized(
+            "latest_checkpoint_blob freshness_attestation group_id mismatch".to_owned(),
+        ));
+    }
+    verify_freshness_attestation_pinned(
+        &spine.genesis_pk_owner,
+        &spine.genesis_pk_recovery,
+        &spine.key_rotations,
+        &blob.freshness_attestation,
+        verifier.current_unix_secs(),
+        spine.owner_epoch,
+        spine.recovery_epoch,
+    )?;
+    if blob.freshness_attestation != spine.latest_freshness_attestation {
+        return Err(DagError::InvalidLog(
+            "latest_checkpoint_blob freshness_attestation does not match verified spine attestation"
                 .to_owned(),
         ));
     }
@@ -450,6 +472,7 @@ pub(super) fn validate_and_hydrate_checkpoint(
         retired_rec_pks: spine.retired_rec_pks,
         retired_rec_eks: spine.retired_rec_eks,
         last_rec_rot_seq: spine.last_rec_rot_seq,
+        latest_freshness_attestation: blob.freshness_attestation.clone(),
         frozen: false,
         equiv_seq: None,
         frozen_at_head_seq: None,

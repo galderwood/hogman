@@ -25,7 +25,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use crate::acme_proof::KeyRotationProof;
+use crate::acme_proof::{FreshnessAttestation, KeyRotationProof};
 use crate::crypto::{
     DnsScopeCommit, Ed25519PublicKey, Ed25519Signature, EntryHash, GrantId, GroupId,
     HybridKemPublicKey, KeyCommit, SigAlg, SubPenId, WrapAlg,
@@ -83,6 +83,7 @@ pub struct AuthorityState {
     retired_rec_pks: BTreeSet<Ed25519PublicKey>,
     retired_rec_eks: BTreeSet<HybridKemPublicKey>,
     last_rec_rot_seq: u64,
+    latest_freshness_attestation: FreshnessAttestation,
 
     frozen: bool,
     equiv_seq: Option<u64>,
@@ -281,6 +282,13 @@ impl AuthorityState {
     #[inline]
     pub const fn last_rec_rot_seq(&self) -> u64 {
         self.last_rec_rot_seq
+    }
+
+    /// Returns the latest verified recovery-signed [`FreshnessAttestation`] (`M1`)
+    /// carried from the active spine (`Genesis`, `RotateOwner`, or `RotateRecoveryKey`).
+    #[inline]
+    pub const fn latest_freshness_attestation(&self) -> &FreshnessAttestation {
+        &self.latest_freshness_attestation
     }
 
     #[inline]

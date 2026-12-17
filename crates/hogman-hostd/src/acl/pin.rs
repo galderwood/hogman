@@ -16,11 +16,16 @@
 //!   who can unlink files across the entire state directory requires storing the pin
 //!   out-of-band in a separate protected directory or OS keychain.
 
+use std::collections::BTreeSet;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use hogman_dag::{AuthorityState, Ed25519PublicKey, EntryHash, FreshnessAttestation, GroupId};
+use hogman_dag::{
+    AuthorityState, Ed25519PublicKey, EntryHash, FreshnessAttestation, GrantId, GroupId, SigAlg,
+    WrapAlg,
+};
 use serde::{Deserialize, Serialize};
 
 use super::persistence::PERSIST_TMP_NONCE;
@@ -35,8 +40,9 @@ pub const MAX_AUTHORITY_PIN_FILE_BYTES: u64 = 64 * 1024;
 /// Durable companion pin record written atomically alongside `authority_log_path` (`#4388`).
 ///
 /// Survives deletion of the authority log file so `hogman-hostd` refuses silent cold-start
-/// rebootstrap without `--rebootstrap` and rejects rollbacks to an older `owner_epoch` or
-/// truncated/divergent same-epoch `(head_seq, head_hash)`.
+/// rebootstrap without `--rebootstrap` and rejects rollbacks to an older `owner_epoch`,
+/// older freshness attestation epoch (`M1`), lowered algorithm floors, dropped revocations,
+/// or truncated/divergent same-epoch `(head_seq, head_hash)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorityPinRecord {
     pub version: u8,
@@ -52,9 +58,49 @@ pub struct AuthorityPinRecord {
     /// Rolling prefix-chain commitment at `head_seq`, if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_chain_hash: Option<EntryHash>,
+    /// Monotonic high-water `owner_epoch` observed on a verified `FreshnessAttestation` (`M1`).
+    #[serde(default)]
+    pub max_attestation_owner_epoch: u64,
+    /// Monotonic high-water `recovery_epoch` observed on a verified `FreshnessAttestation` (`M1`).
+    #[serde(default)]
+    pub max_attestation_recovery_epoch: u64,
+    /// Monotonic minimum signature algorithm floor observed across this pen's history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_sig_alg: Option<SigAlg>,
+    /// Monotonic minimum wrap algorithm floor observed across this pen's history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wrap_alg: Option<WrapAlg>,
+    /// Revoked device public keys observed at `head_seq` (monotonic within `min_owner_epoch`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub revoked_pubkeys: BTreeSet<Ed25519PublicKey>,
+    /// Revoked CertGrant IDs observed at `head_seq` (monotonic within `min_owner_epoch`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub revoked_grants: BTreeSet<GrantId>,
 }
 
 impl AuthorityPinRecord {
+    /// Builds a complete [`AuthorityPinRecord`] from a verified [`AuthorityState`].
+    pub fn from_state(state: &AuthorityState, min_owner_epoch: u64) -> Self {
+        let att = state.latest_freshness_attestation();
+        Self {
+            version: AUTHORITY_PIN_VERSION,
+            group_id: state.group_id(),
+            pinned_genesis_hash: state.genesis_hash(),
+            pinned_pk_owner: state.genesis_pk_owner(),
+            min_owner_epoch: min_owner_epoch.max(state.owner_epoch()).max(1),
+            head_seq: state.head_seq(),
+            head_hash: state.head_hash(),
+            head_is_checkpoint: state.last_checkpoint_seq() == Some(state.head_seq()),
+            prefix_chain_hash: Some(state.prefix_chain_hash()),
+            max_attestation_owner_epoch: att.owner_epoch.max(state.owner_epoch()),
+            max_attestation_recovery_epoch: att.recovery_epoch.max(state.recovery_epoch()),
+            min_sig_alg: Some(state.min_sig_alg()),
+            min_wrap_alg: Some(state.min_wrap_alg()),
+            revoked_pubkeys: state.revoked_pubkeys().clone(),
+            revoked_grants: state.revoked_grants().clone(),
+        }
+    }
+
     /// Validates basic structural invariants on a loaded or newly constructed pin record.
     pub fn validate(&self) -> Result<()> {
         if self.version != AUTHORITY_PIN_VERSION {
@@ -213,10 +259,20 @@ pub fn verify_pin_matches_genesis(
     Ok(())
 }
 
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
 /// Enforces that `state` does not violate `pin`:
 /// - `group_id`, `genesis_hash`, `genesis_pk_owner` match fail-closed,
 /// - `state.owner_epoch() >= pin.min_owner_epoch`,
-/// - and when at the same `owner_epoch == pin.min_owner_epoch`, `head_seq >= pin.head_seq`
+/// - `state.latest_freshness_attestation()` strictly verifies against the Genesis-anchored
+///   rotation chain and persisted `(max_attestation_owner_epoch, max_attestation_recovery_epoch)` (`M1`),
+/// - `min_sig_alg` / `min_wrap_alg` never regress,
+/// - and when at the same `owner_epoch == pin.min_owner_epoch`, `revoked_pubkeys` and
+///   `revoked_grants` are monotonically non-decreasing and `head_seq >= pin.head_seq`
 ///   with cryptographic prefix/checkpoint continuity at `pin.head_seq` (blocking silent
 ///   truncation, same-epoch forks, and same-epoch fork-then-compact attacks).
 pub fn verify_state_against_pin(state: &AuthorityState, pin: &AuthorityPinRecord) -> Result<()> {
@@ -245,6 +301,35 @@ pub fn verify_state_against_pin_with_freshness(
         &pin.pinned_pk_owner,
         pin.min_owner_epoch,
     )?;
+
+    // M1: Unconditionally verify the embedded spine FreshnessAttestation against the
+    // Genesis-anchored rotation chain and persisted monotonic high-water marks.
+    let min_att_owner_epoch = pin.max_attestation_owner_epoch.max(pin.min_owner_epoch);
+    let min_att_recovery_epoch = pin.max_attestation_recovery_epoch.max(1);
+    state.verify_latest_freshness_attestation_pinned(
+        current_unix_secs(),
+        min_att_owner_epoch,
+        min_att_recovery_epoch,
+    )?;
+
+    // Algorithm floors are strictly monotonic across all epochs (never downgrade even on rollback).
+    if let Some(pin_min_sig) = pin.min_sig_alg
+        && state.min_sig_alg() < pin_min_sig
+    {
+        return Err(HostdError::Forbidden(format!(
+            "authority state lowered min_sig_alg from {pin_min_sig:?} to {:?}",
+            state.min_sig_alg()
+        )));
+    }
+    if let Some(pin_min_wrap) = pin.min_wrap_alg
+        && state.min_wrap_alg() < pin_min_wrap
+    {
+        return Err(HostdError::Forbidden(format!(
+            "authority state lowered min_wrap_alg from {pin_min_wrap:?} to {:?}",
+            state.min_wrap_alg()
+        )));
+    }
+
     if state.owner_epoch() == pin.min_owner_epoch {
         if state.head_seq() < pin.head_seq {
             return Err(HostdError::Forbidden(format!(
@@ -332,6 +417,42 @@ pub fn verify_state_against_pin_with_freshness(
                         pin_pch.to_hex()
                     )));
                 }
+                if cp.blob.prev_checkpoint_seq == Some(pin.head_seq)
+                    && (!pin.head_is_checkpoint || cp.blob.prev_checkpoint_hash != Some(pin.head_hash))
+                {
+                    return Err(HostdError::Forbidden(format!(
+                        "checkpoint at seq {} has inconsistent prev_checkpoint linkage to pinned seq {}",
+                        cp.blob.seq, pin.head_seq
+                    )));
+                }
+                if !pin.revoked_pubkeys.is_subset(&cp.blob.revoked_pubkeys) {
+                    return Err(HostdError::Forbidden(format!(
+                        "checkpoint at seq {} dropped previously revoked device(s) within owner_epoch {}",
+                        cp.blob.seq, pin.min_owner_epoch
+                    )));
+                }
+                if !pin.revoked_grants.is_subset(&cp.blob.revoked_grants) {
+                    return Err(HostdError::Forbidden(format!(
+                        "checkpoint at seq {} dropped previously revoked CertGrant(s) within owner_epoch {}",
+                        cp.blob.seq, pin.min_owner_epoch
+                    )));
+                }
+                if let Some(pin_min_sig) = pin.min_sig_alg
+                    && cp.blob.min_sig_alg < pin_min_sig
+                {
+                    return Err(HostdError::Forbidden(format!(
+                        "checkpoint at seq {} lowered min_sig_alg from {pin_min_sig:?} to {:?}",
+                        cp.blob.seq, cp.blob.min_sig_alg
+                    )));
+                }
+                if let Some(pin_min_wrap) = pin.min_wrap_alg
+                    && cp.blob.min_wrap_alg < pin_min_wrap
+                {
+                    return Err(HostdError::Forbidden(format!(
+                        "checkpoint at seq {} lowered min_wrap_alg from {pin_min_wrap:?} to {:?}",
+                        cp.blob.seq, cp.blob.min_wrap_alg
+                    )));
+                }
             } else if pin.head_is_checkpoint && cp.blob.prev_checkpoint_seq == Some(pin.head_seq) {
                 if cp.blob.prev_checkpoint_hash != Some(pin.head_hash) {
                     return Err(HostdError::Forbidden(format!(
@@ -341,6 +462,14 @@ pub fn verify_state_against_pin_with_freshness(
                 }
             } else if let Some((att, now_unix)) = freshness {
                 state.verify_freshness_attestation(att, now_unix)?;
+                if att.owner_epoch < min_att_owner_epoch
+                    || att.recovery_epoch < min_att_recovery_epoch
+                {
+                    return Err(HostdError::Forbidden(format!(
+                        "recovery freshness attestation ({}, {}) is below persisted high-water mark ({min_att_owner_epoch}, {min_att_recovery_epoch})",
+                        att.owner_epoch, att.recovery_epoch
+                    )));
+                }
                 if att.owner_epoch != state.owner_epoch() {
                     return Err(HostdError::Forbidden(format!(
                         "recovery freshness attestation owner_epoch {} does not match compacted checkpoint owner_epoch {}",
@@ -360,6 +489,18 @@ pub fn verify_state_against_pin_with_freshness(
                     pin.head_seq, cp.blob.seq, pin.min_owner_epoch
                 )));
             }
+        }
+        if !pin.revoked_pubkeys.is_subset(state.revoked_pubkeys()) {
+            return Err(HostdError::Forbidden(
+                "authority state dropped previously revoked device(s) within the same owner_epoch"
+                    .to_owned(),
+            ));
+        }
+        if !pin.revoked_grants.is_subset(state.revoked_grants()) {
+            return Err(HostdError::Forbidden(
+                "authority state dropped previously revoked CertGrant(s) within the same owner_epoch"
+                    .to_owned(),
+            ));
         }
     }
     Ok(())
@@ -387,6 +528,38 @@ pub(super) fn merge_pin_record(
         return Err(HostdError::Forbidden(format!(
             "refusing to downgrade authority pin min_owner_epoch {} below {}",
             candidate.min_owner_epoch, prev.min_owner_epoch
+        )));
+    }
+    if candidate.max_attestation_owner_epoch > 0
+        && prev.max_attestation_owner_epoch > 0
+        && candidate.max_attestation_owner_epoch < prev.max_attestation_owner_epoch
+    {
+        return Err(HostdError::Forbidden(format!(
+            "refusing to downgrade authority pin max_attestation_owner_epoch {} below {}",
+            candidate.max_attestation_owner_epoch, prev.max_attestation_owner_epoch
+        )));
+    }
+    if candidate.max_attestation_recovery_epoch > 0
+        && prev.max_attestation_recovery_epoch > 0
+        && candidate.max_attestation_recovery_epoch < prev.max_attestation_recovery_epoch
+    {
+        return Err(HostdError::Forbidden(format!(
+            "refusing to downgrade authority pin max_attestation_recovery_epoch {} below {}",
+            candidate.max_attestation_recovery_epoch, prev.max_attestation_recovery_epoch
+        )));
+    }
+    if let (Some(prev_sig), Some(cand_sig)) = (prev.min_sig_alg, candidate.min_sig_alg)
+        && cand_sig < prev_sig
+    {
+        return Err(HostdError::Forbidden(format!(
+            "refusing to downgrade authority pin min_sig_alg from {prev_sig:?} to {cand_sig:?}"
+        )));
+    }
+    if let (Some(prev_wrap), Some(cand_wrap)) = (prev.min_wrap_alg, candidate.min_wrap_alg)
+        && cand_wrap < prev_wrap
+    {
+        return Err(HostdError::Forbidden(format!(
+            "refusing to downgrade authority pin min_wrap_alg from {prev_wrap:?} to {cand_wrap:?}"
         )));
     }
     if candidate.min_owner_epoch == prev.min_owner_epoch {
@@ -420,16 +593,47 @@ pub(super) fn merge_pin_record(
     } else {
         candidate.prefix_chain_hash
     };
+    let merged_min_sig = match (prev.min_sig_alg, candidate.min_sig_alg) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let merged_min_wrap = match (prev.min_wrap_alg, candidate.min_wrap_alg) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let (merged_revoked_pubkeys, merged_revoked_grants) =
+        if candidate.min_owner_epoch == prev.min_owner_epoch {
+            let mut pks = prev.revoked_pubkeys.clone();
+            pks.extend(candidate.revoked_pubkeys);
+            let mut grants = prev.revoked_grants.clone();
+            grants.extend(candidate.revoked_grants);
+            (pks, grants)
+        } else {
+            (candidate.revoked_pubkeys, candidate.revoked_grants)
+        };
+    let merged_min_owner_epoch = prev.min_owner_epoch.max(candidate.min_owner_epoch);
     Ok(AuthorityPinRecord {
         version: AUTHORITY_PIN_VERSION,
         group_id: candidate.group_id,
         pinned_genesis_hash: candidate.pinned_genesis_hash,
         pinned_pk_owner: candidate.pinned_pk_owner,
-        min_owner_epoch: prev.min_owner_epoch.max(candidate.min_owner_epoch),
+        min_owner_epoch: merged_min_owner_epoch,
         head_seq: candidate.head_seq,
         head_hash: candidate.head_hash,
         head_is_checkpoint: candidate.head_is_checkpoint,
         prefix_chain_hash: merged_pch,
+        max_attestation_owner_epoch: prev
+            .max_attestation_owner_epoch
+            .max(candidate.max_attestation_owner_epoch)
+            .max(merged_min_owner_epoch),
+        max_attestation_recovery_epoch: prev
+            .max_attestation_recovery_epoch
+            .max(candidate.max_attestation_recovery_epoch)
+            .max(1),
+        min_sig_alg: merged_min_sig,
+        min_wrap_alg: merged_min_wrap,
+        revoked_pubkeys: merged_revoked_pubkeys,
+        revoked_grants: merged_revoked_grants,
     })
 }
 

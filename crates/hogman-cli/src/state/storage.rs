@@ -191,12 +191,64 @@ fn validate_and_merge_pen_transition(
             )));
         }
         candidate.min_owner_epoch = candidate.min_owner_epoch.max(existing.min_owner_epoch);
+        if existing.max_attestation_owner_epoch > 0
+            && candidate.max_attestation_owner_epoch > 0
+            && candidate.max_attestation_owner_epoch < existing.max_attestation_owner_epoch
+        {
+            return Err(CliError::Config(format!(
+                "freshness attestation rollback detected: refusing to regress max_attestation_owner_epoch {} -> {}",
+                existing.max_attestation_owner_epoch, candidate.max_attestation_owner_epoch
+            )));
+        }
+        candidate.max_attestation_owner_epoch = candidate
+            .max_attestation_owner_epoch
+            .max(candidate.min_owner_epoch)
+            .max(existing.max_attestation_owner_epoch);
+        if existing.max_attestation_recovery_epoch > 0
+            && candidate.max_attestation_recovery_epoch > 0
+            && candidate.max_attestation_recovery_epoch < existing.max_attestation_recovery_epoch
+        {
+            return Err(CliError::Config(format!(
+                "freshness attestation rollback detected: refusing to regress max_attestation_recovery_epoch {} -> {}",
+                existing.max_attestation_recovery_epoch, candidate.max_attestation_recovery_epoch
+            )));
+        }
+        candidate.max_attestation_recovery_epoch = candidate
+            .max_attestation_recovery_epoch
+            .max(candidate.recovery_epoch.max(1))
+            .max(existing.max_attestation_recovery_epoch);
+        if let (Some(ex_sig), Some(cand_sig)) = (existing.min_sig_alg, candidate.min_sig_alg)
+            && cand_sig < ex_sig
+        {
+            return Err(CliError::Config(format!(
+                "algorithm floor rollback detected: refusing to regress min_sig_alg {:?} -> {:?}",
+                ex_sig, cand_sig
+            )));
+        }
+        candidate.min_sig_alg = match (existing.min_sig_alg, candidate.min_sig_alg) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if let (Some(ex_wrap), Some(cand_wrap)) = (existing.min_wrap_alg, candidate.min_wrap_alg)
+            && cand_wrap < ex_wrap
+        {
+            return Err(CliError::Config(format!(
+                "algorithm floor rollback detected: refusing to regress min_wrap_alg {:?} -> {:?}",
+                ex_wrap, cand_wrap
+            )));
+        }
+        candidate.min_wrap_alg = match (existing.min_wrap_alg, candidate.min_wrap_alg) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         if existing.head_seq > 0 && candidate.min_owner_epoch == existing.min_owner_epoch {
             if candidate.head_seq == 0 && candidate.head_hash == EntryHash::ZERO {
                 candidate.head_seq = existing.head_seq;
                 candidate.head_hash = existing.head_hash;
                 candidate.head_is_checkpoint = existing.head_is_checkpoint;
                 candidate.prefix_chain_hash = existing.prefix_chain_hash;
+                candidate.revoked_pubkeys = existing.revoked_pubkeys.clone();
+                candidate.revoked_grants = existing.revoked_grants.clone();
             } else if candidate.head_seq < existing.head_seq {
                 return Err(CliError::Config(format!(
                     "authority log rollback detected: refusing to regress pinned head_seq {} -> {} within owner_epoch {}",
@@ -586,12 +638,15 @@ impl ClientStore {
         }
         rec.owner_epoch = new_owner_epoch;
         rec.min_owner_epoch = rec.min_owner_epoch.max(new_owner_epoch);
+        rec.max_attestation_owner_epoch = rec.max_attestation_owner_epoch.max(new_owner_epoch);
         rec.pk_owner = new_pk_owner;
         rec.gmk_epoch = new_gmk_epoch;
         rec.head_seq = new_head_seq;
         rec.head_hash = new_head_hash;
         rec.head_is_checkpoint = false;
         rec.prefix_chain_hash = None;
+        rec.revoked_pubkeys.clear();
+        rec.revoked_grants.clear();
         rec.pen_slug_binding = None;
         rec.freshness_attestation = None;
         rec.status = PenLifecycleStatus::Active;

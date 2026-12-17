@@ -51,6 +51,12 @@ pub fn mint_and_store_freshness_attestation(
     let att = mint_freshness_attestation_for_state(sk_recovery, state, now_unix)?;
     let att_clone = att.clone();
     store.mutate_pen_atomic(group_id, |rec| {
+        rec.max_attestation_owner_epoch = rec
+            .max_attestation_owner_epoch
+            .max(att_clone.owner_epoch);
+        rec.max_attestation_recovery_epoch = rec
+            .max_attestation_recovery_epoch
+            .max(att_clone.recovery_epoch);
         rec.freshness_attestation = Some(att_clone);
         Ok(())
     })?;

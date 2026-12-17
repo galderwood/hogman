@@ -21,13 +21,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use hogman_acme::ns1::{ClockFn, system_unix_secs};
 use hogman_acme::{
     AcmeConfig, AcmeError, CertManager, Dns01Client, Ed25519HostSigner, GtsEabCredentials,
     HostKeySigner, Ns1ClientConfig, Ns1HttpClient, RenewalDecision, ShareFqdn,
 };
-use hogman_dag::PenSlugBinding;
+use hogman_dag::{PenSlugBinding, PenSlugBindingStatus};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -42,6 +42,14 @@ use crate::{HostdError, Result};
 /// Default per-request HTTP timeout for `ns1` (`challenge-dns`) requests.
 const DEFAULT_NS1_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Constructs a shared reloadable `pen_slug_binding` slot for `HostdServer` and
+/// [`spawn_acme_worker`] (`SIGHUP` live reload after `RotateOwner`).
+pub fn new_pen_slug_binding_slot(
+    binding: Option<PenSlugBinding>,
+) -> Arc<ArcSwapOption<PenSlugBinding>> {
+    Arc::new(ArcSwapOption::new(binding.map(Arc::new)))
+}
+
 /// Live Layer-0-backed [`Dns01Client`] adapter over [`Ns1HttpClient`].
 ///
 /// Resolves each share FQDN's [`ShareScope`], selects the active verified Layer-0
@@ -53,7 +61,7 @@ pub struct AclBackedNs1Client {
     host_signer: Arc<Ed25519HostSigner>,
     share_scopes: ArcSwap<HashMap<String, ShareScope>>,
     acme_config: AcmeHostdConfig,
-    pen_slug_binding: Option<PenSlugBinding>,
+    pen_slug_binding: Arc<ArcSwapOption<PenSlugBinding>>,
     allow_insecure_http: bool,
     custom_root_pem: Option<Vec<u8>>,
     clock: Option<ClockFn>,
@@ -67,7 +75,10 @@ impl fmt::Debug for AclBackedNs1Client {
             .field("host_pubkey", &hex::encode(self.host_signer.public_key_bytes()))
             .field("shares_count", &self.share_scopes.load().len())
             .field("ns1_url", &self.acme_config.ns1_url.as_str())
-            .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
+            .field(
+                "has_pen_slug_binding",
+                &self.pen_slug_binding.load().is_some(),
+            )
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("has_custom_root_pem", &self.custom_root_pem.is_some())
             .finish()
@@ -84,7 +95,7 @@ impl AclBackedNs1Client {
         host_signer: Arc<Ed25519HostSigner>,
         share_scopes: HashMap<String, ShareScope>,
         acme_config: AcmeHostdConfig,
-        pen_slug_binding: Option<PenSlugBinding>,
+        pen_slug_binding: Arc<ArcSwapOption<PenSlugBinding>>,
         allow_insecure_http: bool,
         custom_root_pem: Option<Vec<u8>>,
         clock: Option<ClockFn>,
@@ -113,6 +124,16 @@ impl AclBackedNs1Client {
     pub fn update_share_scopes(&self, share_scopes: HashMap<String, ShareScope>) {
         self.share_scopes
             .store(Arc::new(normalize_share_scopes(share_scopes)));
+    }
+
+    /// Atomically replaces the active `pen_slug_binding` forwarded to `ns1`.
+    pub fn update_pen_slug_binding(&self, binding: Option<PenSlugBinding>) {
+        self.pen_slug_binding.store(binding.map(Arc::new));
+    }
+
+    /// Returns a clone of the currently loaded `pen_slug_binding`, if any.
+    pub fn current_pen_slug_binding(&self) -> Option<PenSlugBinding> {
+        self.pen_slug_binding.load().as_deref().cloned()
     }
 
     fn now_unix(&self) -> i64 {
@@ -205,6 +226,30 @@ impl AclBackedNs1Client {
             }
         };
 
+        let active_binding = match self.pen_slug_binding.load().as_deref().cloned() {
+            Some(binding) => match self.acl.verify_pen_slug_binding_status(&binding).await {
+                Ok(PenSlugBindingStatus::Active) => Some(binding),
+                Ok(PenSlugBindingStatus::Stale {
+                    binding_owner_epoch,
+                    active_owner_epoch,
+                }) => {
+                    warn!(
+                        binding_owner_epoch,
+                        active_owner_epoch,
+                        "dropping stale pen_slug_binding in ACME worker after RotateOwner; waiting for SIGHUP reload of current-epoch binding"
+                    );
+                    self.pen_slug_binding.store(None);
+                    None
+                }
+                Err(err) => {
+                    return Err(AcmeError::DnsChallenge(format!(
+                        "loaded pen_slug_binding failed Layer-0 verification: {err}"
+                    )));
+                }
+            },
+            None => None,
+        };
+
         let cfg = Ns1ClientConfig {
             base_url: self.acme_config.ns1_url.to_string(),
             pen_apex: self.pen_apex.clone(),
@@ -212,7 +257,7 @@ impl AclBackedNs1Client {
             signer_pubkey: grant.issuer_pubkey.to_hex(),
             grant_id: grant.grant_id.to_hex(),
             scope_salt,
-            pen_slug_binding: self.pen_slug_binding.clone(),
+            pen_slug_binding: active_binding,
             host_signer: Arc::clone(&self.host_signer) as Arc<dyn HostKeySigner>,
             custom_root_pem: self.custom_root_pem.clone(),
             request_timeout: DEFAULT_NS1_REQUEST_TIMEOUT,
@@ -287,8 +332,9 @@ pub struct AcmeWorkerParams {
     /// When `None`, defaults to `<storage_dir>/cert_status.json`.
     pub cert_status_file: Option<PathBuf>,
     pub acme_config: AcmeHostdConfig,
-    /// Optional owner-signed zero-CBOR `pen_slug` binding forwarded to `ns1` (`R3-ops-2`).
-    pub pen_slug_binding: Option<PenSlugBinding>,
+    /// Shared reloadable owner-signed zero-CBOR `pen_slug` binding slot forwarded to `ns1`
+    /// (`R3-ops-2`), updated live on `SIGHUP` when `hostd.json` refreshes after `RotateOwner`.
+    pub pen_slug_binding: Arc<ArcSwapOption<PenSlugBinding>>,
     pub shares: Vec<ShareConfig>,
     /// Optional watch channel publishing dynamically reloaded share tables from `HostdServer`
     /// (`SIGHUP` / `reload_shares`). When `Some`, the worker stays alive even with 0 initial
@@ -307,7 +353,10 @@ impl fmt::Debug for AcmeWorkerParams {
             .field("storage_dir", &self.storage_dir)
             .field("cert_status_file", &self.cert_status_file)
             .field("acme_config", &self.acme_config)
-            .field("has_pen_slug_binding", &self.pen_slug_binding.is_some())
+            .field(
+                "has_pen_slug_binding",
+                &self.pen_slug_binding.load().is_some(),
+            )
             .field("shares_count", &self.shares.len())
             .field("has_shares_watch", &self.shares_watch.is_some())
             .field("host_secret_key_bytes", &"<redacted>")

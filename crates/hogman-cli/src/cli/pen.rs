@@ -12,8 +12,9 @@ use hogman_dag::{
     AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
     GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, RecoveryPhrase,
     SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, derive_pen_transport_key,
-    encrypt_directory, normalize_member_handle, sign_device_pop, sign_pen_slug_binding,
-    validate_directory_display_str, wrap_gmk,
+    encrypt_directory, normalize_member_handle, sign_device_pop,
+    sign_genesis_freshness_attestation, sign_pen_slug_binding, validate_directory_display_str,
+    wrap_gmk,
 };
 
 use crate::ops::{
@@ -121,6 +122,8 @@ pub(super) async fn run_init(
         &dir_snap,
     )?;
 
+    let genesis_freshness =
+        sign_genesis_freshness_attestation(&rec_bundle.sk_recovery, group_id, unix_now_secs())?;
     let genesis = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -150,6 +153,7 @@ pub(super) async fn run_init(
             directory: enc_dir,
             min_sig_alg: SigAlg::Ed25519,
             min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: genesis_freshness,
         })),
     }
     .sign(&sk_owner)?;

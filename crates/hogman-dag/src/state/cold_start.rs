@@ -4,6 +4,7 @@ use super::checkpoint_verify::{VerifiedSpineState, validate_and_hydrate_checkpoi
 use super::{AuthorityState, EntryVerifier, StrictV2Verifier, checked_next};
 use crate::acme_proof::{
     KeyRotationProof, verify_acme_owner_rotate, verify_acme_recovery_rotate,
+    verify_embedded_freshness_attestation,
 };
 use crate::crypto::{Ed25519PublicKey, Ed25519Signature, EntryHash};
 use crate::log::{CheckpointBlob, LogOp, SignedLogEntry};
@@ -162,6 +163,11 @@ impl AuthorityState {
                 expected_genesis_pk_owner,
                 min_owner_epoch,
             )?;
+            state.verify_latest_freshness_attestation_pinned(
+                verifier.current_unix_secs(),
+                min_owner_epoch,
+                1,
+            )?;
             state.check_invariants()?;
             return Ok(state);
         };
@@ -221,6 +227,7 @@ impl AuthorityState {
         let mut retired_rec_eks = BTreeSet::new();
         let mut last_rec_rot_seq = 1u64;
         let mut cur_max_seen_gmk_epoch = 1u64;
+        let mut cur_freshness_attestation = genesis_state.latest_freshness_attestation.clone();
 
         let mut entries = genesis_state.entries;
         let mut entry_hashes = genesis_state.entry_hashes;
@@ -343,6 +350,16 @@ impl AuthorityState {
                         &op.pk_owner_new,
                         &op.ns1_rotate_sig,
                     )?;
+                    verify_embedded_freshness_attestation(
+                        &cur_pk_recovery,
+                        &group_id,
+                        op.new_owner_epoch,
+                        cur_recovery_epoch,
+                        op.rollback_to_seq,
+                        entry.body.prev_hash.as_bytes(),
+                        &op.freshness_attestation,
+                        verifier.current_unix_secs(),
+                    )?;
 
                     retired_owner_pks.insert(cur_pk_owner);
                     cur_owner_epoch = expected_owner_epoch;
@@ -356,6 +373,7 @@ impl AuthorityState {
                     });
                     last_owner_rot_seq = entry.body.seq;
                     cur_max_seen_gmk_epoch = op.gmk_epoch;
+                    cur_freshness_attestation = op.freshness_attestation.clone();
                     op.gmk_epoch
                 }
                 LogOp::RotateRecoveryKey(op) => {
@@ -445,6 +463,16 @@ impl AuthorityState {
                         &op.ns1_recovery_rotate_owner_sig,
                         &op.ns1_recovery_rotate_old_sig,
                     )?;
+                    verify_embedded_freshness_attestation(
+                        &op.pk_recovery_new,
+                        &group_id,
+                        cur_owner_epoch,
+                        op.new_recovery_epoch,
+                        entry.body.seq.saturating_sub(1),
+                        entry.body.prev_hash.as_bytes(),
+                        &op.freshness_attestation,
+                        verifier.current_unix_secs(),
+                    )?;
 
                     retired_rec_pks.insert(cur_pk_recovery);
                     retired_rec_eks.insert(cur_ek_recovery);
@@ -462,6 +490,7 @@ impl AuthorityState {
                     });
                     last_rec_rot_seq = entry.body.seq;
                     cur_max_seen_gmk_epoch = op.gmk_epoch;
+                    cur_freshness_attestation = op.freshness_attestation.clone();
                     op.gmk_epoch
                 }
                 _ => {
@@ -506,6 +535,7 @@ impl AuthorityState {
                 retired_rec_pks,
                 retired_rec_eks,
                 last_rec_rot_seq,
+                latest_freshness_attestation: cur_freshness_attestation,
                 max_seen_gmk_epoch: cur_max_seen_gmk_epoch,
                 entries,
                 entry_hashes,
@@ -542,6 +572,11 @@ impl AuthorityState {
             expected_genesis_hash,
             expected_genesis_pk_owner,
             min_owner_epoch,
+        )?;
+        state.verify_latest_freshness_attestation_pinned(
+            verifier.current_unix_secs(),
+            min_owner_epoch,
+            1,
         )?;
 
         Ok(state)

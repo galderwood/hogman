@@ -1,7 +1,7 @@
 //! Core client state data structures, URL validation, keychain policies/slots,
 //! and hybrid KEM keypair encoding.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 use hogman_dag::{
     AuthorityState, CertGrantScope, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
     EntryHash, FreshnessAttestation, Gmk, GrantId, GroupId, HostShareEntry, HybridKemKeyPair,
-    LogOp, ML_KEM_768_DK_LEN, ML_KEM_768_EK_LEN, PenSlugBinding, ScopeSalt, SubPenId, WrapAlg,
-    X25519_KEY_LEN,
+    LogOp, ML_KEM_768_DK_LEN, ML_KEM_768_EK_LEN, PenSlugBinding, ScopeSalt, SigAlg, SubPenId,
+    WrapAlg, X25519_KEY_LEN,
 };
 
 use crate::{CliError, Result};
@@ -380,6 +380,28 @@ pub struct PenClientRecord {
     /// Rolling prefix-chain commitment at `head_seq`, if recorded (checkpoint prefix pin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_chain_hash: Option<[u8; 32]>,
+    /// Monotonic high-water `owner_epoch` observed on verified recovery-signed
+    /// [`FreshnessAttestation`]s (`M1`, prevents replaying older-epoch attestations).
+    #[serde(default)]
+    pub max_attestation_owner_epoch: u64,
+    /// Monotonic high-water `recovery_epoch` observed on verified recovery-signed
+    /// [`FreshnessAttestation`]s (`M1`, prevents replaying older recovery-epoch attestations).
+    #[serde(default)]
+    pub max_attestation_recovery_epoch: u64,
+    /// Monotonic minimum signature algorithm floor observed on verified authority states.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_sig_alg: Option<SigAlg>,
+    /// Monotonic minimum wrap algorithm floor observed on verified authority states.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wrap_alg: Option<WrapAlg>,
+    /// Revoked device public keys pinned within the current `owner_epoch` (monotonic
+    /// non-decreasing on same-epoch updates and `+1` checkpoints; cleared on `RotateOwner`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub revoked_pubkeys: BTreeSet<Ed25519PublicKey>,
+    /// Revoked `CertGrant` IDs pinned within the current `owner_epoch` (monotonic
+    /// non-decreasing on same-epoch updates and `+1` checkpoints; cleared on `RotateOwner`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub revoked_grants: BTreeSet<GrantId>,
     pub registry_url: Url,
     pub allowed_relay_urls: Vec<Url>,
     /// Owner-authenticated relay URLs (`L4`), populated from `hogman init --relay`,
@@ -453,6 +475,18 @@ impl fmt::Debug for PenClientRecord {
             .field("head_is_checkpoint", &self.head_is_checkpoint)
             .field("has_prefix_chain_hash", &self.prefix_chain_hash.is_some())
             .field(
+                "max_attestation_owner_epoch",
+                &self.max_attestation_owner_epoch,
+            )
+            .field(
+                "max_attestation_recovery_epoch",
+                &self.max_attestation_recovery_epoch,
+            )
+            .field("min_sig_alg", &self.min_sig_alg)
+            .field("min_wrap_alg", &self.min_wrap_alg)
+            .field("revoked_pubkeys_count", &self.revoked_pubkeys.len())
+            .field("revoked_grants_count", &self.revoked_grants.len())
+            .field(
                 "owner_signed_relay_urls_count",
                 &self.owner_signed_relay_urls.len(),
             )
@@ -509,6 +543,12 @@ impl PenClientRecord {
             head_hash,
             head_is_checkpoint: false,
             prefix_chain_hash: None,
+            max_attestation_owner_epoch: min_owner_epoch,
+            max_attestation_recovery_epoch: recovery_epoch.max(1),
+            min_sig_alg: None,
+            min_wrap_alg: None,
+            revoked_pubkeys: BTreeSet::new(),
+            revoked_grants: BTreeSet::new(),
             registry_url,
             allowed_relay_urls,
             owner_signed_relay_urls: Vec::new(),
@@ -557,6 +597,12 @@ impl PenClientRecord {
             head_hash: EntryHash::ZERO,
             head_is_checkpoint: false,
             prefix_chain_hash: None,
+            max_attestation_owner_epoch: 1,
+            max_attestation_recovery_epoch: 1,
+            min_sig_alg: None,
+            min_wrap_alg: None,
+            revoked_pubkeys: BTreeSet::new(),
+            revoked_grants: BTreeSet::new(),
             registry_url: Url::parse(crate::cli::DEFAULT_REGISTRY_URL)
                 .expect("default registry URL is valid"),
             allowed_relay_urls: Vec::new(),
@@ -578,8 +624,10 @@ impl PenClientRecord {
         }
     }
 
-    /// Updates `(head_seq, head_hash, head_is_checkpoint, prefix_chain_hash)` from a
-    /// cryptographically verified Layer-0 [`AuthorityState`].
+    /// Updates `(head_seq, head_hash, head_is_checkpoint, prefix_chain_hash)`,
+    /// recovery freshness attestation high-water marks (`M1`), monotonic algorithm floors,
+    /// and intra-epoch revocation sets from a cryptographically verified Layer-0
+    /// [`AuthorityState`].
     pub fn record_verified_authority_head(&mut self, state: &AuthorityState) {
         let head_seq = state.head_seq();
         self.head_seq = head_seq;
@@ -596,6 +644,31 @@ impl PenClientRecord {
         } else {
             Some(pch.0)
         };
+        let att = state.latest_freshness_attestation();
+        self.max_attestation_owner_epoch = self
+            .max_attestation_owner_epoch
+            .max(att.owner_epoch)
+            .max(state.owner_epoch());
+        self.max_attestation_recovery_epoch = self
+            .max_attestation_recovery_epoch
+            .max(att.recovery_epoch)
+            .max(state.recovery_epoch());
+        self.min_sig_alg = Some(
+            self.min_sig_alg
+                .map_or(state.min_sig_alg(), |prev| prev.max(state.min_sig_alg())),
+        );
+        self.min_wrap_alg = Some(
+            self.min_wrap_alg
+                .map_or(state.min_wrap_alg(), |prev| prev.max(state.min_wrap_alg())),
+        );
+        self.revoked_pubkeys = state.revoked_pubkeys().clone();
+        self.revoked_grants = state.revoked_grants().clone();
+        let should_update_att = self.freshness_attestation.as_ref().is_none_or(|prev| {
+            prev.owner_epoch < att.owner_epoch || prev.recovery_epoch < att.recovery_epoch
+        });
+        if should_update_att {
+            self.freshness_attestation = Some(att.clone());
+        }
     }
 
     /// Sets the live in-memory `GMK` (rejected while quarantined).

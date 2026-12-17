@@ -155,6 +155,16 @@ impl PenHarness {
                 directory: dir,
                 min_sig_alg: SigAlg::Ed25519,
                 min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    group_id,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        - 60,
+                )
+                .unwrap(),
             })),
         }
         .sign(&owner_sk)
@@ -536,6 +546,20 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
                 2,
                 &own2_sk.public_key(),
             ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &fx.rec_bundle.sk_recovery,
+                fx.group_id,
+                2,
+                1,
+                fx.state.head_seq(),
+                *fx.state.head_hash().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)
@@ -678,6 +702,20 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
             directory: dir2,
             ns1_recovery_rotate_owner_sig: e6_owner_sig,
             ns1_recovery_rotate_old_sig: e6_old_rec_sig,
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &rec2.sk_recovery,
+                fx.group_id,
+                1,
+                2,
+                fx.state.head_seq(),
+                *fx.state.head_hash().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .co_sign(&fx.owner_sk, &fx.rec_bundle.sk_recovery)
@@ -742,6 +780,20 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
                 2,
                 &own2_sk.public_key(),
             ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &rec2.sk_recovery,
+                fx.group_id,
+                2,
+                2,
+                7,
+                *fx.state.head_hash().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -983,6 +1035,20 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
                 3,
                 &own3_sk.public_key(),
             ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &rec2.sk_recovery,
+                fx.group_id,
+                3,
+                2,
+                cp_seq,
+                *cold.entry_hash(cp_seq).unwrap().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&rec2.sk_recovery)
@@ -1264,6 +1330,20 @@ fn redteam_a_m1_alg_support_checked_on_all_ops_and_cannot_brick_v2_pen() {
             directory: dir_rr,
             ns1_recovery_rotate_owner_sig: bad_rr_owner_sig,
             ns1_recovery_rotate_old_sig: bad_rr_old_sig,
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &rec2.sk_recovery,
+                fx.group_id,
+                1,
+                2,
+                fx.state.head_seq(),
+                *fx.state.head_hash().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .co_sign(&fx.owner_sk, &fx.rec_bundle.sk_recovery)
@@ -1323,6 +1403,20 @@ fn redteam_a_m1_alg_support_checked_on_all_ops_and_cannot_brick_v2_pen() {
                 2,
                 &own2_sk.public_key(),
             ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &fx.rec_bundle.sk_recovery,
+                fx.group_id,
+                2,
+                1,
+                2,
+                *fx.state.head_hash().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
         })),
     }
     .sign(&fx.rec_bundle.sk_recovery)

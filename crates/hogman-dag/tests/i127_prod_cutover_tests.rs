@@ -9,24 +9,32 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hogman_dag::{
-    ACME_PEN_SLUG_BINDING_DOMAIN, AddDeviceOp, AuthorityState, CanonicalCbor, CertGrantScope,
-    DagError, DirectorySnapshot, DirectorySnapshotBody, Ed25519SecretKey, EmitCheckpointOp,
-    EntryHash, FRESHNESS_ATTESTATION_DOMAIN, FRESHNESS_MAX_FUTURE_SKEW_SECS,
-    FRESHNESS_MAX_TTL_SECS, FreshnessAttestation, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId,
-    GroupId, HybridKemKeyPair, IssueCertGrantOp, LogOp, PROTOCOL_VERSION, PenSlugBinding,
-    RotateOwnerOp, RotateRecoveryKeyOp, SigAlg, SignedDirectorySnapshot, SignedLogEntry,
-    UnsignedLogEntry, WrapAlg, acme_pen_slug_binding_payload, compute_key_commit,
-    decrypt_directory, encrypt_directory, encrypt_directory_bytes, freshness_attestation_payload,
+    ACME_PEN_SLUG_BINDING_DOMAIN, AcmeGrantProofBundle, AddDeviceOp, AuthorityState, CanonicalCbor,
+    CertGrantScope, CheckpointBlob, DagError, DirectorySnapshot, DirectorySnapshotBody,
+    Ed25519SecretKey, EmitCheckpointOp, EntryHash, FRESHNESS_ATTESTATION_DOMAIN,
+    FRESHNESS_MAX_FUTURE_SKEW_SECS, FRESHNESS_MAX_TTL_SECS, FreshnessAttestation,
+    GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GroupId, HybridKemKeyPair, IssueCertGrantOp,
+    LogOp, PROTOCOL_VERSION, PenSlugBinding, PenSlugBindingStatus, RotateOwnerOp,
+    RotateRecoveryKeyOp, SigAlg, SignedDirectorySnapshot, SignedLogEntry, UnsignedLogEntry,
+    WrapAlg, acme_pen_slug_binding_payload, compute_key_commit, decrypt_directory,
+    encrypt_directory, encrypt_directory_bytes, freshness_attestation_payload,
     genesis_prefix_chain_hash, next_prefix_chain_hash, sign_acme_owner_rotate,
-    sign_acme_recovery_rotate, sign_acme_root_grant, sign_device_pop, sign_freshness_attestation,
-    sign_pen_slug_binding, validate_relay_url, verify_acme_grant_proof_bundle_with_freshness,
-    verify_freshness_attestation, verify_pen_slug_binding, wrap_gmk,
+    sign_acme_recovery_rotate, sign_acme_root_grant, sign_device_pop,
+    sign_epoch_freshness_attestation, sign_freshness_attestation,
+    sign_genesis_freshness_attestation, sign_pen_slug_binding, validate_relay_url,
+    verify_acme_grant_proof_bundle_with_freshness, verify_freshness_attestation,
+    verify_freshness_attestation_pinned, verify_pen_slug_binding, wrap_gmk,
 };
 
-const NOW_UNIX: i64 = 1_780_000_000;
-const GRANT_EXPIRY_UNIX: i64 = NOW_UNIX + 7 * 86_400;
+fn test_now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(1_780_000_000)
+}
 
 struct TestPen {
     group_id: GroupId,
@@ -74,6 +82,12 @@ impl TestPen {
         )
         .unwrap();
 
+        let genesis_att = sign_genesis_freshness_attestation(
+            &rec_bundle.sk_recovery,
+            group_id,
+            test_now_unix() - 60,
+        )
+        .unwrap();
         let genesis = UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
             group_id,
@@ -103,6 +117,7 @@ impl TestPen {
                 directory: dir,
                 min_sig_alg: SigAlg::Ed25519,
                 min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: genesis_att,
             })),
         }
         .sign(&owner_sk)
@@ -215,6 +230,16 @@ impl TestPen {
             &DirectorySnapshot::default(),
         )
         .unwrap();
+        let rotate_att = sign_epoch_freshness_attestation(
+            &self.rec_bundle.sk_recovery,
+            self.group_id,
+            next_owner_epoch,
+            self.state.recovery_epoch(),
+            self.state.head_seq(),
+            *self.state.head_hash().as_bytes(),
+            test_now_unix() - 60,
+        )
+        .unwrap();
         let entry = UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
             group_id: self.group_id,
@@ -242,6 +267,7 @@ impl TestPen {
                     next_owner_epoch,
                     &new_owner_pk,
                 ),
+                freshness_attestation: rotate_att,
             })),
         }
         .sign(&self.rec_bundle.sk_recovery)
@@ -295,6 +321,16 @@ impl TestPen {
             new_rec_epoch,
             &new_rec.pk_recovery,
         );
+        let rotate_rec_att = sign_epoch_freshness_attestation(
+            &new_rec.sk_recovery,
+            self.group_id,
+            self.state.owner_epoch(),
+            new_rec_epoch,
+            self.state.head_seq(),
+            *self.state.head_hash().as_bytes(),
+            test_now_unix() - 60,
+        )
+        .unwrap();
         let entry = UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
             group_id: self.group_id,
@@ -318,6 +354,7 @@ impl TestPen {
                 directory: dir,
                 ns1_recovery_rotate_owner_sig: owner_sig,
                 ns1_recovery_rotate_old_sig: old_rec_sig,
+                freshness_attestation: rotate_rec_att,
             })),
         }
         .co_sign(&self.owner_sk, &self.rec_bundle.sk_recovery)
@@ -329,6 +366,7 @@ impl TestPen {
     }
 
     fn issue_root_grant(&mut self, host_pk: hogman_dag::Ed25519PublicKey, grant_id: GrantId) {
+        let grant_expiry_unix = test_now_unix() + 7 * 86_400;
         let entry = UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
             group_id: self.group_id,
@@ -344,14 +382,14 @@ impl TestPen {
                 grant_id,
                 host_pubkey: host_pk,
                 scope: CertGrantScope::RootPen,
-                expires_at_unix: GRANT_EXPIRY_UNIX,
+                expires_at_unix: grant_expiry_unix,
                 ns1_grant_sig: sign_acme_root_grant(
                     &self.owner_sk,
                     &self.group_id,
                     self.state.owner_epoch(),
                     &grant_id,
                     &host_pk,
-                    GRANT_EXPIRY_UNIX,
+                    grant_expiry_unix,
                 ),
             }),
         }
@@ -363,6 +401,7 @@ impl TestPen {
 
 #[test]
 fn m1_freshness_attestation_signing_verification_and_negative_cases() {
+    let now_unix = test_now_unix();
     let mut pen = TestPen::new();
     let (host_sk, _) = pen.add_device(true);
     let host_pk = host_sk.public_key();
@@ -379,8 +418,8 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
 
     let head_seq = pen.state.head_seq();
     let head_hash = *pen.state.head_hash().as_bytes();
-    let issued_at = NOW_UNIX - 60;
-    let expires_at = NOW_UNIX + 30 * 86_400;
+    let issued_at = now_unix - 60;
+    let expires_at = now_unix + 30 * 86_400;
 
     // Exact canonical zero-CBOR UTF-8 line-delimited message parity for Go `challenge-dns`.
     let expected_msg = format!(
@@ -428,44 +467,45 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
         &pen.state.genesis_pk_recovery(),
         pen.state.key_rotations(),
         &att,
-        NOW_UNIX,
+        now_unix,
     )
     .expect("valid attestation verifies");
     pen.state
-        .verify_freshness_attestation(&att, NOW_UNIX)
+        .verify_freshness_attestation(&att, now_unix)
         .expect("AuthorityState::verify_freshness_attestation succeeds");
 
-    // Valid AcmeGrantProofBundle with attached freshness attestation.
+    // Valid AcmeGrantProofBundle automatically carries mandatory embedded freshness attestation!
     let mut ep2_bundle = pen.state.acme_grant_proof_bundle(&grant_ep2).unwrap();
-    // Without freshness: verify() succeeds, verify_with_freshness() fails closed!
+    assert_eq!(ep2_bundle.freshness_attestation.owner_epoch, 2);
+    assert_eq!(ep2_bundle.freshness_attestation.recovery_epoch, 2);
     ep2_bundle
-        .verify(&pen.group_id, &grant_ep2, &host_pk, None, Some(NOW_UNIX))
-        .unwrap();
-    assert!(
-        verify_acme_grant_proof_bundle_with_freshness(
-            &ep2_bundle,
-            &pen.group_id,
-            &grant_ep2,
-            &host_pk,
-            None,
-            NOW_UNIX,
-        )
-        .is_err()
-    );
-    ep2_bundle.freshness_attestation = Some(att.clone());
-    ep2_bundle
-        .verify(&pen.group_id, &grant_ep2, &host_pk, None, Some(NOW_UNIX))
-        .expect("bundle with valid freshness verifies");
+        .verify(&pen.group_id, &grant_ep2, &host_pk, None, Some(now_unix))
+        .expect("bundle automatically verifies with embedded Layer-0 freshness attestation");
     verify_acme_grant_proof_bundle_with_freshness(
         &ep2_bundle,
         &pen.group_id,
         &grant_ep2,
         &host_pk,
         None,
-        NOW_UNIX,
+        now_unix,
+    )
+    .expect("verify_acme_grant_proof_bundle_with_freshness succeeds automatically");
+
+    // Replacing with head-anchored attestation also verifies.
+    ep2_bundle.freshness_attestation = att.clone();
+    ep2_bundle
+        .verify(&pen.group_id, &grant_ep2, &host_pk, None, Some(now_unix))
+        .expect("bundle with head-anchored freshness verifies");
+    verify_acme_grant_proof_bundle_with_freshness(
+        &ep2_bundle,
+        &pen.group_id,
+        &grant_ep2,
+        &host_pk,
+        None,
+        now_unix,
     )
     .expect("verify_acme_grant_proof_bundle_with_freshness succeeds");
-    // When freshness_attestation is present, now_unix = None MUST fail closed!
+    // Unpinned verify MUST fail closed when now_unix is None!
     assert!(
         ep2_bundle
             .verify(&pen.group_id, &grant_ep2, &host_pk, None, None)
@@ -473,8 +513,6 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
     );
 
     // Negative 1: Retired-owner truncated rotation chain (owner_epoch 1 < att.owner_epoch 2) REJECTED!
-    // Build an epoch-2 attestation signed by genesis recovery key (before recovery rotated)
-    // and try presenting a truncated epoch-1 chain!
     let mut pen_trunc = TestPen::new();
     let (h_trunc, _) = pen_trunc.add_device(true);
     let g_trunc = GrantId([0x33; 16]);
@@ -498,33 +536,33 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
         &trunc_ep1_state.genesis_pk_recovery(),
         trunc_ep1_state.key_rotations(),
         &att_ep2_rec1,
-        NOW_UNIX,
+        now_unix,
     )
     .expect_err("truncated epoch-1 chain MUST be rejected against epoch-2 freshness attestation");
     assert!(matches!(trunc_err, DagError::RollbackRejected(_)));
     assert!(matches!(
-        trunc_ep1_state.verify_freshness_attestation(&att_ep2_rec1, NOW_UNIX),
+        trunc_ep1_state.verify_freshness_attestation(&att_ep2_rec1, now_unix),
         Err(DagError::RollbackRejected(_))
     ));
-    trunc_ep1_bundle.freshness_attestation = Some(att_ep2_rec1);
+    trunc_ep1_bundle.freshness_attestation = att_ep2_rec1;
     assert!(matches!(
         trunc_ep1_bundle.verify(
             &pen_trunc.group_id,
             &g_trunc,
             &h_trunc.public_key(),
             None,
-            Some(NOW_UNIX),
+            Some(now_unix),
         ),
         Err(DagError::RollbackRejected(_))
     ));
 
     // Also reject epoch-1 state/bundle against epoch-2/rec-2 attestation (recovery_epoch mismatch).
-    assert!(ep1_state.verify_freshness_attestation(&att, NOW_UNIX).is_err());
+    assert!(ep1_state.verify_freshness_attestation(&att, now_unix).is_err());
     let mut bad_ep1_bundle = ep1_bundle;
-    bad_ep1_bundle.freshness_attestation = Some(att.clone());
+    bad_ep1_bundle.freshness_attestation = att.clone();
     assert!(
         bad_ep1_bundle
-            .verify(&pen.group_id, &grant_ep1, &host_pk, None, Some(NOW_UNIX))
+            .verify(&pen.group_id, &grant_ep1, &host_pk, None, Some(now_unix))
             .is_err()
     );
 
@@ -609,7 +647,7 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
             &pen.state.genesis_pk_recovery(),
             pen.state.key_rotations(),
             &over_ttl,
-            NOW_UNIX,
+            now_unix,
         )
         .is_err()
     );
@@ -623,7 +661,7 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
             &pen.state.genesis_pk_recovery(),
             pen.state.key_rotations(),
             &wrong_gid,
-            NOW_UNIX,
+            now_unix,
         )
         .is_err()
     );
@@ -636,7 +674,7 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
             &pen.state.genesis_pk_recovery(),
             pen.state.key_rotations(),
             &forged_sig,
-            NOW_UNIX,
+            now_unix,
         )
         .is_err()
     );
@@ -654,7 +692,7 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
     )
     .unwrap();
     assert!(matches!(
-        pen.state.verify_freshness_attestation(&ahead_att, NOW_UNIX),
+        pen.state.verify_freshness_attestation(&ahead_att, now_unix),
         Err(DagError::RollbackRejected(_))
     ));
 
@@ -673,7 +711,7 @@ fn m1_freshness_attestation_signing_verification_and_negative_cases() {
     )
     .unwrap();
     assert!(matches!(
-        pen.state.verify_freshness_attestation(&diverged_att, NOW_UNIX),
+        pen.state.verify_freshness_attestation(&diverged_att, now_unix),
         Err(DagError::RollbackRejected(_))
     ));
 }
@@ -1081,6 +1119,7 @@ fn l4_owner_signed_directory_allowed_relay_urls_validation() {
 
 #[test]
 fn verify_freshness_attestation_fails_closed_on_unlinked_same_epoch_compaction_past_att_seq() {
+    let now_unix = test_now_unix();
     let mut pen = TestPen::new();
     let (_d2, e2) = pen.add_device(false); // seq 2
     let att_seq2 = sign_freshness_attestation(
@@ -1090,8 +1129,8 @@ fn verify_freshness_attestation_fails_closed_on_unlinked_same_epoch_compaction_p
         1,
         e2.body.seq,
         e2.entry_hash().unwrap().0,
-        NOW_UNIX - 60,
-        NOW_UNIX + FRESHNESS_MAX_TTL_SECS - 60,
+        now_unix - 60,
+        now_unix + FRESHNESS_MAX_TTL_SECS - 60,
     )
     .unwrap();
 
@@ -1113,7 +1152,7 @@ fn verify_freshness_attestation_fails_closed_on_unlinked_same_epoch_compaction_p
 
     // Unlinked same-epoch compaction past att.head_seq MUST fail closed with RollbackRejected!
     let err = cold_unlinked
-        .verify_freshness_attestation(&att_seq2, NOW_UNIX)
+        .verify_freshness_attestation(&att_seq2, now_unix)
         .expect_err("unlinked same-epoch compaction past att.head_seq must fail closed");
     assert!(
         matches!(err, DagError::RollbackRejected(_)),
@@ -1130,8 +1169,8 @@ fn verify_freshness_attestation_fails_closed_on_unlinked_same_epoch_compaction_p
         1,
         de2.body.seq,
         de2.entry_hash().unwrap().0,
-        NOW_UNIX - 60,
-        NOW_UNIX + FRESHNESS_MAX_TTL_SECS - 60,
+        now_unix - 60,
+        now_unix + FRESHNESS_MAX_TTL_SECS - 60,
     )
     .unwrap();
     let (cp3_entry, cp3_blob) = pen_direct.emit_checkpoint(); // seq 3
@@ -1146,7 +1185,7 @@ fn verify_freshness_attestation_fails_closed_on_unlinked_same_epoch_compaction_p
     )
     .unwrap();
     cold_direct
-        .verify_freshness_attestation(&att_direct, NOW_UNIX)
+        .verify_freshness_attestation(&att_direct, now_unix)
         .expect("directly linked +1 checkpoint matching prev_hash must succeed");
 
     // Control 2: Chained checkpoint (prev_checkpoint_seq == Some(att.head_seq) && matching hash) MUST succeed.
@@ -1157,8 +1196,8 @@ fn verify_freshness_attestation_fails_closed_on_unlinked_same_epoch_compaction_p
         1,
         cp3_entry.body.seq,
         cp3_entry.entry_hash().unwrap().0,
-        NOW_UNIX - 60,
-        NOW_UNIX + FRESHNESS_MAX_TTL_SECS - 60,
+        now_unix - 60,
+        now_unix + FRESHNESS_MAX_TTL_SECS - 60,
     )
     .unwrap();
     let (_dd4, _de4) = pen_direct.add_device(false); // seq 4
@@ -1174,6 +1213,279 @@ fn verify_freshness_attestation_fails_closed_on_unlinked_same_epoch_compaction_p
     )
     .unwrap();
     cold_chained
-        .verify_freshness_attestation(&att_cp3, NOW_UNIX)
+        .verify_freshness_attestation(&att_cp3, now_unix)
         .expect("chained checkpoint matching prev_checkpoint_seq/hash must succeed");
+}
+
+#[test]
+fn b1_b2_embedded_freshness_strict_epoch_replay_missing_fields_and_day91_pinned() {
+    let now_unix = test_now_unix();
+    let mut pen = TestPen::new();
+    let (host_sk, _) = pen.add_device(true);
+    let host_pk = host_sk.public_key();
+    let grant_ep1 = GrantId([0x41; 16]);
+    pen.issue_root_grant(host_pk, grant_ep1);
+
+    let att_ep1 = pen.state.latest_freshness_attestation().clone();
+    assert_eq!(att_ep1.owner_epoch, 1);
+    assert_eq!(att_ep1.recovery_epoch, 1);
+    let ep1_bundle = pen.state.acme_grant_proof_bundle(&grant_ep1).unwrap();
+
+    // RotateOwner (1 -> 2) automatically mints & embeds epoch (2, 1) attestation.
+    let (_old_owner_sk, rot_o2) = pen.rotate_owner();
+    assert_eq!(pen.state.latest_freshness_attestation().owner_epoch, 2);
+    assert_eq!(pen.state.latest_freshness_attestation().recovery_epoch, 1);
+    let att_ep2_rec1 = pen.state.latest_freshness_attestation().clone();
+
+    // B2: Replaying epoch-1 attestation against epoch-2 chain MUST be REJECTED (strict equality)!
+    assert!(matches!(
+        verify_freshness_attestation(
+            &pen.state.genesis_pk_owner(),
+            &pen.state.genesis_pk_recovery(),
+            pen.state.key_rotations(),
+            &att_ep1,
+            now_unix,
+        ),
+        Err(DagError::RollbackRejected(_))
+    ));
+    assert!(matches!(
+        pen.state.verify_freshness_attestation(&att_ep1, now_unix),
+        Err(DagError::RollbackRejected(_))
+    ));
+
+    // RotateRecoveryKey (1 -> 2) automatically mints & embeds epoch (2, 2) attestation.
+    let rot_r2 = pen.rotate_recovery();
+    assert_eq!(pen.state.latest_freshness_attestation().owner_epoch, 2);
+    assert_eq!(pen.state.latest_freshness_attestation().recovery_epoch, 2);
+    // Replaying (owner=2, recovery=1) attestation against (2, 2) chain MUST be REJECTED!
+    assert!(matches!(
+        verify_freshness_attestation(
+            &pen.state.genesis_pk_owner(),
+            &pen.state.genesis_pk_recovery(),
+            pen.state.key_rotations(),
+            &att_ep2_rec1,
+            now_unix,
+        ),
+        Err(DagError::RollbackRejected(_))
+    ));
+    assert!(matches!(
+        verify_freshness_attestation_pinned(
+            &pen.state.genesis_pk_owner(),
+            &pen.state.genesis_pk_recovery(),
+            pen.state.key_rotations(),
+            &att_ep2_rec1,
+            now_unix,
+            2,
+            2,
+        ),
+        Err(DagError::RollbackRejected(_))
+    ));
+
+    // Simulate Day-91 steady-state cert renewal: owner renews the CertGrant (valid through Day 98)
+    // while the offline recovery key stays in cold storage and the rotation attestation is 91d old!
+    let day_91 = pen.state.latest_freshness_attestation().expires_at_unix + 86_400;
+    let grant_ep2 = GrantId([0x42; 16]);
+    let renewed_grant_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen.group_id,
+        seq: pen.state.head_seq() + 1,
+        prev_hash: pen.state.head_hash(),
+        owner_epoch: pen.state.owner_epoch(),
+        recovery_epoch: pen.state.recovery_epoch(),
+        author: pen.owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: grant_ep2,
+            host_pubkey: host_pk,
+            scope: CertGrantScope::RootPen,
+            expires_at_unix: day_91 + 7 * 86_400,
+            ns1_grant_sig: sign_acme_root_grant(
+                &pen.owner_sk,
+                &pen.group_id,
+                pen.state.owner_epoch(),
+                &grant_ep2,
+                &host_pk,
+                day_91 + 7 * 86_400,
+            ),
+        }),
+    }
+    .sign(&pen.owner_sk)
+    .unwrap();
+    pen.state.apply_entry(renewed_grant_entry, None).unwrap();
+    let ep2_bundle = pen.state.acme_grant_proof_bundle(&grant_ep2).unwrap();
+
+    // Day-91+ steady-state renewal: unpinned verify rejects expired attestation,
+    // while pinned verify succeeds without requiring the offline recovery phrase!
+    assert!(
+        ep2_bundle
+            .verify(&pen.group_id, &grant_ep2, &host_pk, None, Some(day_91))
+            .is_err(),
+        "unpinned verify MUST reject expired attestation at Day 91+"
+    );
+    ep2_bundle
+        .verify_pinned(&pen.group_id, &grant_ep2, &host_pk, None, day_91, 2, 2)
+        .expect("pinned steady-state verify MUST succeed past Day 90 without offline recovery");
+    // Pinned verifier at high-water mark (2, 1) MUST reject old epoch-1 bundle even before expiry!
+    assert!(matches!(
+        ep1_bundle.verify_pinned(&pen.group_id, &grant_ep1, &host_pk, None, now_unix, 2, 1),
+        Err(DagError::RollbackRejected(_))
+    ));
+
+    // Omitted freshness_attestation in AcmeGrantProofBundle serialized map MUST fail closed!
+    let mut bundle_val = ciborium::Value::serialized(&ep2_bundle).unwrap();
+    if let ciborium::Value::Map(ref mut entries) = bundle_val {
+        entries.retain(|(k, _)| *k != ciborium::Value::Text("freshness_attestation".to_owned()));
+    }
+    assert!(
+        bundle_val.deserialized::<AcmeGrantProofBundle>().is_err(),
+        "AcmeGrantProofBundle missing freshness_attestation MUST fail closed"
+    );
+
+    // CheckpointBlob carries mandatory freshness_attestation; omitting key 32 or swapping an
+    // old-epoch attestation into a cold-start checkpoint MUST fail closed!
+    let (cp_entry, cp_blob) = pen.emit_checkpoint();
+    assert_eq!(cp_blob.freshness_attestation.owner_epoch, 2);
+    assert_eq!(cp_blob.freshness_attestation.recovery_epoch, 2);
+
+    let mut cp_val = cp_blob.to_cbor_value().unwrap();
+    if let ciborium::Value::Map(ref mut entries) = cp_val {
+        entries.retain(|(k, _)| *k != ciborium::Value::Integer(32.into()));
+    }
+    assert!(
+        CheckpointBlob::from_cbor_value(&cp_val).is_err(),
+        "CheckpointBlob missing CBOR key 32 (freshness_attestation) MUST fail closed"
+    );
+
+    let mut stale_att_blob = cp_blob.clone();
+    stale_att_blob.freshness_attestation = att_ep1;
+    let stale_att_cp = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pen.group_id,
+        seq: cp_entry.body.seq,
+        prev_hash: cp_entry.body.prev_hash,
+        owner_epoch: cp_entry.body.owner_epoch,
+        recovery_epoch: cp_entry.body.recovery_epoch,
+        author: pen.owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: stale_att_blob.blob_hash().unwrap(),
+        }),
+    }
+    .sign(&pen.owner_sk)
+    .unwrap();
+    assert!(
+        AuthorityState::from_spine_and_checkpoint_with_pin(
+            &[pen.genesis.clone(), rot_o2, rot_r2],
+            Some(&stale_att_cp),
+            Some(&stale_att_blob),
+            &pen.genesis_hash,
+            &pen.genesis_pk_owner,
+            2,
+            &[],
+        )
+        .is_err(),
+        "cold-start checkpoint carrying old-epoch freshness_attestation MUST fail closed"
+    );
+}
+
+#[test]
+fn c5_pen_slug_binding_status_distinguishes_active_stale_and_forged() {
+    let mut pen = TestPen::new();
+    let binding_ep1 = sign_pen_slug_binding(&pen.owner_sk, pen.group_id, 1, "myfarm").unwrap();
+    assert_eq!(
+        pen.state.verify_pen_slug_binding_status(&binding_ep1).unwrap(),
+        PenSlugBindingStatus::Active
+    );
+
+    // RotateOwner (1 -> 2): genuinely epoch-1-signed binding is Stale (not forged!),
+    // while forged epoch-1 signature, forged epoch-2 signature, and future epoch fail closed.
+    let (_old_owner_sk, _) = pen.rotate_owner();
+    assert_eq!(
+        pen.state.verify_pen_slug_binding_status(&binding_ep1).unwrap(),
+        PenSlugBindingStatus::Stale {
+            binding_owner_epoch: 1,
+            active_owner_epoch: 2,
+        }
+    );
+
+    let mut forged_stale = binding_ep1;
+    forged_stale.signature[0] ^= 0x55;
+    assert!(
+        pen.state
+            .verify_pen_slug_binding_status(&forged_stale)
+            .is_err(),
+        "forged stale-epoch PenSlugBinding MUST still fail closed"
+    );
+
+    let future_binding = sign_pen_slug_binding(&pen.owner_sk, pen.group_id, 3, "myfarm").unwrap();
+    assert!(
+        pen.state
+            .verify_pen_slug_binding_status(&future_binding)
+            .is_err(),
+        "future-epoch PenSlugBinding MUST fail closed"
+    );
+
+    let binding_ep2 = sign_pen_slug_binding(&pen.owner_sk, pen.group_id, 2, "myfarm").unwrap();
+    assert_eq!(
+        pen.state.verify_pen_slug_binding_status(&binding_ep2).unwrap(),
+        PenSlugBindingStatus::Active
+    );
+}
+
+#[test]
+fn lower_directory_snapshot_legacy_cbor_without_key_6_decodes_cleanly() {
+    let legacy_map = ciborium::Value::Map(vec![
+        (
+            ciborium::Value::Integer(0.into()),
+            ciborium::Value::Text("Legacy Pen".to_owned()),
+        ),
+        (
+            ciborium::Value::Integer(1.into()),
+            ciborium::Value::Text("legacypen".to_owned()),
+        ),
+        (
+            ciborium::Value::Integer(2.into()),
+            ciborium::Value::Array(vec![]),
+        ),
+        (
+            ciborium::Value::Integer(3.into()),
+            ciborium::Value::Array(vec![]),
+        ),
+        (
+            ciborium::Value::Integer(4.into()),
+            ciborium::Value::Array(vec![]),
+        ),
+    ]);
+    let mut legacy_bytes = Vec::new();
+    ciborium::into_writer(&legacy_map, &mut legacy_bytes).unwrap();
+    let decoded = DirectorySnapshot::from_canonical_cbor(&legacy_bytes)
+        .expect("legacy V2 DirectorySnapshot without CBOR key 6 MUST decode cleanly");
+    assert_eq!(decoded.pen_name, "Legacy Pen");
+    assert_eq!(decoded.pen_slug, "legacypen");
+    assert!(decoded.allowed_relay_urls.is_empty());
+
+    // When key 6 IS present with an invalid relay URL, validation MUST still fail closed!
+    let mut bad_entries = match legacy_map {
+        ciborium::Value::Map(e) => e,
+        _ => unreachable!(),
+    };
+    bad_entries.push((
+        ciborium::Value::Integer(6.into()),
+        ciborium::Value::Array(vec![ciborium::Value::Text(
+            "http://insecure-relay.example".to_owned(),
+        )]),
+    ));
+    let bad_decoded = DirectorySnapshot::from_cbor_value(&ciborium::Value::Map(bad_entries))
+        .expect("raw CBOR shape decodes");
+    let gmk = Gmk::generate().unwrap();
+    let group_id = GroupId::generate().unwrap();
+    let owner_pk = Ed25519SecretKey::generate().unwrap().public_key();
+    assert!(
+        encrypt_directory(&gmk, &group_id, 1, 1, 1, &owner_pk, &bad_decoded).is_err(),
+        "invalid relay URL present in key 6 MUST fail closed"
+    );
 }

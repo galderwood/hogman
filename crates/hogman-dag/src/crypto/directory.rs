@@ -425,7 +425,13 @@ impl CanonicalCbor for DirectorySnapshot {
             Some(b) => Some(b.to_cbor_value()?),
             None => None,
         };
-        let relays_arr: Vec<Value> = self.allowed_relay_urls.iter().map(cbor_text).collect();
+        let relays_val = if self.allowed_relay_urls.is_empty() {
+            None
+        } else {
+            Some(Value::Array(
+                self.allowed_relay_urls.iter().map(cbor_text).collect(),
+            ))
+        };
 
         let mut map = CborMapBuilder::new();
         map.insert(0, cbor_text(&self.pen_name))
@@ -434,7 +440,7 @@ impl CanonicalCbor for DirectorySnapshot {
             .insert(3, Value::Array(subpens_arr))
             .insert(4, Value::Array(shares_arr))
             .insert_opt(5, binding_val)
-            .insert(6, Value::Array(relays_arr));
+            .insert_opt(6, relays_val);
         Ok(map.build())
     }
 
@@ -503,8 +509,10 @@ impl CanonicalCbor for DirectorySnapshot {
         };
 
         let mut allowed_relay_urls = Vec::new();
-        for item in crate::cbor::expect_array(r.take_required(6)?)? {
-            allowed_relay_urls.push(expect_text(item)?.to_owned());
+        if let Some(relays_val) = r.take_optional(6) {
+            for item in crate::cbor::expect_array(relays_val)? {
+                allowed_relay_urls.push(expect_text(item)?.to_owned());
+            }
         }
 
         r.finish()?;

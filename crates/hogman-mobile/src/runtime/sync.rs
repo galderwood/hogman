@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use hogman_dag::{
     AuthorityState, CheckpointBlob, DagError, Ed25519PublicKey, EquivocationOutcome, GroupId,
-    LogOp, SignedLogEntry,
+    LogOp, SigAlg, SignedLogEntry,
 };
 use hogman_net::endpoint::{RevocationAction, RevocationVerifier};
 use hogman_net::transport::{BoxFuture, PenId};
@@ -17,12 +17,12 @@ use super::RuntimeInner;
 use super::storage::PenState;
 use super::types::{
     AuthorityLogSyncer, AuthoritySyncBatch, AuthorityUpdateOutcome, PenGenesisPin,
-    PreservedPenIdentity,
+    PreservedPenIdentity, current_unix_secs,
 };
 use crate::{MobileError, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Layer0RevocationVerdict {
+pub(super) enum Layer0RevocationVerdict {
     /// Device remains an active, eligible member (or active owner) and pen is not frozen.
     StillActive,
     /// Device is absent from `active_devices` without an explicit Layer-0 `RevokeDevice`
@@ -33,32 +33,55 @@ enum Layer0RevocationVerdict {
     ConfirmedRevoked(String),
 }
 
-fn evaluate_layer0_revocation(
-    state: &AuthorityState,
-    device_pubkey: &Ed25519PublicKey,
+pub(super) fn evaluate_layer0_revocation_parts(
+    is_frozen: bool,
+    is_revoked: bool,
+    active_device_alg: Option<SigAlg>,
+    is_owner: bool,
+    owner_key_alg: SigAlg,
+    min_sig_alg: SigAlg,
 ) -> Layer0RevocationVerdict {
-    if state.is_frozen() {
+    if is_frozen {
         return Layer0RevocationVerdict::ConfirmedRevoked(
             "pen is frozen in Layer-0 authority log due to active-epoch equivocation".to_owned(),
         );
     }
-    if state.revoked_pubkeys().contains(device_pubkey) {
+    if is_revoked {
         return Layer0RevocationVerdict::ConfirmedRevoked(
             "device revoked in Layer-0 authority log".to_owned(),
         );
     }
-    if let Some(record) = state.active_devices().get(device_pubkey) {
-        if record.key_alg < state.min_sig_alg() {
+    if let Some(key_alg) = active_device_alg {
+        if key_alg < min_sig_alg {
             return Layer0RevocationVerdict::ConfirmedRevoked(
                 "device key algorithm is below Layer-0 min_sig_alg floor".to_owned(),
             );
         }
         return Layer0RevocationVerdict::StillActive;
     }
-    if *device_pubkey == state.pk_owner() && state.owner_key_alg() >= state.min_sig_alg() {
+    if is_owner {
+        if owner_key_alg < min_sig_alg {
+            return Layer0RevocationVerdict::ConfirmedRevoked(
+                "owner key algorithm is below Layer-0 min_sig_alg floor".to_owned(),
+            );
+        }
         return Layer0RevocationVerdict::StillActive;
     }
     Layer0RevocationVerdict::NotInActiveLog
+}
+
+pub(super) fn evaluate_layer0_revocation(
+    state: &AuthorityState,
+    device_pubkey: &Ed25519PublicKey,
+) -> Layer0RevocationVerdict {
+    evaluate_layer0_revocation_parts(
+        state.is_frozen(),
+        state.revoked_pubkeys().contains(device_pubkey),
+        state.active_devices().get(device_pubkey).map(|r| r.key_alg),
+        *device_pubkey == state.pk_owner(),
+        state.owner_key_alg(),
+        state.min_sig_alg(),
+    )
 }
 
 fn verify_monotonic_replacement(
@@ -82,6 +105,33 @@ fn verify_monotonic_replacement(
             candidate.owner_epoch()
         ))));
     }
+    let min_att_owner_epoch = existing
+        .latest_freshness_attestation()
+        .owner_epoch
+        .max(existing.owner_epoch());
+    let min_att_recovery_epoch = existing
+        .latest_freshness_attestation()
+        .recovery_epoch
+        .max(existing.recovery_epoch());
+    candidate.verify_latest_freshness_attestation_pinned(
+        current_unix_secs(),
+        min_att_owner_epoch,
+        min_att_recovery_epoch,
+    )?;
+    if candidate.min_sig_alg() < existing.min_sig_alg() {
+        return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+            "candidate authority state lowered min_sig_alg from {:?} to {:?}",
+            existing.min_sig_alg(),
+            candidate.min_sig_alg()
+        ))));
+    }
+    if candidate.min_wrap_alg() < existing.min_wrap_alg() {
+        return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+            "candidate authority state lowered min_wrap_alg from {:?} to {:?}",
+            existing.min_wrap_alg(),
+            candidate.min_wrap_alg()
+        ))));
+    }
     if candidate.owner_epoch() == existing.owner_epoch() {
         if !existing.revoked_pubkeys().is_subset(candidate.revoked_pubkeys()) {
             return Err(MobileError::Dag(DagError::RollbackRejected(
@@ -94,22 +144,6 @@ fn verify_monotonic_replacement(
                 "candidate authority state dropped previously revoked CertGrant(s) within the same owner_epoch"
                     .to_owned(),
             )));
-        }
-        if candidate.min_sig_alg() < existing.min_sig_alg() {
-            return Err(MobileError::Dag(DagError::RollbackRejected(format!(
-                "candidate authority state lowered min_sig_alg from {:?} to {:?} within owner_epoch {}",
-                existing.min_sig_alg(),
-                candidate.min_sig_alg(),
-                existing.owner_epoch()
-            ))));
-        }
-        if candidate.min_wrap_alg() < existing.min_wrap_alg() {
-            return Err(MobileError::Dag(DagError::RollbackRejected(format!(
-                "candidate authority state lowered min_wrap_alg from {:?} to {:?} within owner_epoch {}",
-                existing.min_wrap_alg(),
-                candidate.min_wrap_alg(),
-                existing.owner_epoch()
-            ))));
         }
         if candidate.head_seq() < existing.head_seq() {
             return Err(MobileError::Dag(DagError::RollbackRejected(format!(
@@ -212,11 +246,7 @@ fn updated_pin_after_verified_state(
     state: &AuthorityState,
 ) -> PenGenesisPin {
     match existing_pin {
-        Some(pin) => PenGenesisPin {
-            genesis_hash: pin.genesis_hash,
-            pk_owner: pin.pk_owner,
-            min_owner_epoch: pin.min_owner_epoch.max(state.owner_epoch()),
-        },
+        Some(pin) => pin.advance_from_state(state),
         None => PenGenesisPin::from_authority_state(state),
     }
 }
@@ -339,22 +369,11 @@ fn verify_and_stage_batch(
             if let Some(existing) = existing_state {
                 let mut staged = existing.clone();
                 let equivocation_err = apply_entries_to_staged(pen_id, &mut staged, entries)?;
-                let pin = updated_pin_after_verified_state(existing_pin, &staged);
                 if let Some(orig_pin) = existing_pin {
-                    orig_pin.validate()?;
-                    if staged.genesis_hash() != orig_pin.genesis_hash {
-                        return Err(MobileError::Dag(DagError::Unauthorized(
-                            "Genesis entry hash mismatch against pinned genesis_hash".to_owned(),
-                        )));
-                    }
-                    if staged.owner_epoch() < orig_pin.min_owner_epoch {
-                        return Err(MobileError::Dag(DagError::RollbackRejected(format!(
-                            "authority state owner_epoch {} is below pinned min_owner_epoch {}",
-                            staged.owner_epoch(),
-                            orig_pin.min_owner_epoch
-                        ))));
-                    }
+                    orig_pin.verify_state(pen_id, &staged)?;
                 }
+                verify_monotonic_replacement(existing, &staged)?;
+                let pin = updated_pin_after_verified_state(existing_pin, &staged);
                 pin.verify_state(pen_id, &staged)?;
                 Ok(StagedAuthorityUpdate {
                     state: staged,
@@ -535,6 +554,12 @@ impl RuntimeInner {
         };
         if let Some(ref pin) = existing_pin {
             pin.verify_state(pen_id, &state)?;
+        } else {
+            state.verify_latest_freshness_attestation_pinned(
+                current_unix_secs(),
+                state.owner_epoch(),
+                state.recovery_epoch(),
+            )?;
         }
         if let Some(ref existing) = existing_state {
             verify_monotonic_replacement(existing, &state)?;

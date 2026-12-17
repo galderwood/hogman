@@ -1,7 +1,8 @@
 use super::{AcmeGrantCheck, AuthorityState};
 use crate::acme_proof::{
-    AcmeGrantProofBundle, FreshnessAttestation, PenSlugBinding, verify_freshness_attestation,
-    verify_pen_slug_binding,
+    AcmeGrantProofBundle, FreshnessAttestation, PenSlugBinding, PenSlugBindingStatus,
+    verify_freshness_attestation_pinned, verify_freshness_attestation_with_expiry,
+    verify_pen_slug_binding, verify_pen_slug_binding_status,
 };
 use crate::crypto::{Ed25519PublicKey, EntryHash, GrantId};
 use crate::log::{CertGrant, CertGrantScope};
@@ -271,20 +272,69 @@ impl AuthorityState {
             subpen_id,
             delegation_sig,
             key_rotations: self.key_rotations.clone(),
-            freshness_attestation: None,
+            freshness_attestation: self.latest_freshness_attestation.clone(),
         })
     }
 
     /// Strictly verifies a recovery-signed [`FreshnessAttestation`] against this pen's
-    /// Genesis-anchored authority state at `now_unix` (`M1`).
+    /// Genesis-anchored authority state at `now_unix` (`M1`, enforcing `now_unix < expires_at_unix`).
     ///
     /// Rejects expired/future-skew/oversized-TTL attestations, forged signatures, wrong
-    /// `group_id` or `recovery_epoch`, retired-owner truncated states (`self.owner_epoch < att.owner_epoch`),
+    /// `group_id`, ANY epoch mismatch (`owner_epoch` or `recovery_epoch` replay/truncation),
     /// and same-epoch rollbacks or head/entry hash divergences!
     pub fn verify_freshness_attestation(
         &self,
         att: &FreshnessAttestation,
         now_unix: i64,
+    ) -> Result<()> {
+        self.verify_freshness_attestation_inner(att, now_unix, true, 1, 1)
+    }
+
+    /// Strictly verifies a recovery-signed [`FreshnessAttestation`] against this pen's
+    /// Genesis-anchored authority state for an already-pinned verifier (`hostd`, `hogman-cli`,
+    /// `hogman-mobile`, pinned `ns1`), enforcing strict `(owner_epoch, recovery_epoch)` equality,
+    /// persisted monotonic high-water marks `(min_att_owner_epoch, min_att_recovery_epoch)`, and
+    /// chain continuity without rejecting Day-91+ steady-state attestations.
+    pub fn verify_freshness_attestation_pinned(
+        &self,
+        att: &FreshnessAttestation,
+        now_unix: i64,
+        min_att_owner_epoch: u64,
+        min_att_recovery_epoch: u64,
+    ) -> Result<()> {
+        self.verify_freshness_attestation_inner(
+            att,
+            now_unix,
+            false,
+            min_att_owner_epoch,
+            min_att_recovery_epoch,
+        )
+    }
+
+    /// Strictly verifies this state's own embedded [`Self::latest_freshness_attestation`]
+    /// against the Genesis-anchored rotation chain and persisted monotonic high-water marks
+    /// `(min_att_owner_epoch, min_att_recovery_epoch)`.
+    pub fn verify_latest_freshness_attestation_pinned(
+        &self,
+        now_unix: i64,
+        min_att_owner_epoch: u64,
+        min_att_recovery_epoch: u64,
+    ) -> Result<()> {
+        self.verify_freshness_attestation_pinned(
+            &self.latest_freshness_attestation,
+            now_unix,
+            min_att_owner_epoch,
+            min_att_recovery_epoch,
+        )
+    }
+
+    fn verify_freshness_attestation_inner(
+        &self,
+        att: &FreshnessAttestation,
+        now_unix: i64,
+        enforce_expiry: bool,
+        min_att_owner_epoch: u64,
+        min_att_recovery_epoch: u64,
     ) -> Result<()> {
         if att.group_id != self.group_id {
             return Err(DagError::Unauthorized(format!(
@@ -293,70 +343,93 @@ impl AuthorityState {
                 self.group_id.to_hex()
             )));
         }
-        verify_freshness_attestation(
-            &self.genesis_pk_owner,
-            &self.genesis_pk_recovery,
-            &self.key_rotations,
-            att,
-            now_unix,
-        )?;
-        if self.owner_epoch == att.owner_epoch {
-            if self.head_seq < att.head_seq {
+        if enforce_expiry {
+            verify_freshness_attestation_with_expiry(
+                &self.genesis_pk_owner,
+                &self.genesis_pk_recovery,
+                &self.key_rotations,
+                att,
+                now_unix,
+                true,
+            )?;
+        } else {
+            verify_freshness_attestation_pinned(
+                &self.genesis_pk_owner,
+                &self.genesis_pk_recovery,
+                &self.key_rotations,
+                att,
+                now_unix,
+                min_att_owner_epoch,
+                min_att_recovery_epoch,
+            )?;
+        }
+
+        // Strict epoch equality was enforced above; now verify chain anchoring of
+        // `(att.head_seq, att.head_hash)` against this AuthorityState.
+        if att.head_seq == 0 {
+            // Genesis-embedded attestation (validated owner_epoch=1, recovery_epoch=1, head_hash=0).
+            return Ok(());
+        }
+        if self.head_seq < att.head_seq {
+            return Err(DagError::RollbackRejected(format!(
+                "authority state head_seq {} is behind recovery-attested head_seq {} at owner_epoch {}",
+                self.head_seq, att.head_seq, self.owner_epoch
+            )));
+        }
+        let att_hash = EntryHash(att.head_hash);
+        if self.head_seq == att.head_seq {
+            if self.head_hash() != att_hash {
+                return Err(DagError::RollbackRejected(
+                    "authority state head_hash diverges from recovery-signed freshness attestation"
+                        .to_owned(),
+                ));
+            }
+        } else if let Some(observed) = self.entry_hash(att.head_seq) {
+            if observed != att_hash {
                 return Err(DagError::RollbackRejected(format!(
-                    "authority state head_seq {} is behind recovery-attested head_seq {} at owner_epoch {}",
-                    self.head_seq, att.head_seq, self.owner_epoch
+                    "authority state entry_hash at seq {} diverges from recovery-signed freshness attestation",
+                    att.head_seq
                 )));
             }
-            let att_hash = EntryHash(att.head_hash);
-            if self.head_seq == att.head_seq {
-                if self.head_hash() != att_hash {
+        } else if let Some(next_entry) = self.entry(att.head_seq.saturating_add(1)) {
+            // `att.head_seq` was compacted away, but its immediate successor (`att.head_seq + 1`,
+            // e.g., a never-compacted spine op like `RotateOwner`/`RotateRecoveryKey` OR the
+            // active `EmitCheckpoint`) is present and directly commits `prev_hash`!
+            if next_entry.body.prev_hash != att_hash {
+                return Err(DagError::RollbackRejected(format!(
+                    "entry at seq {} prev_hash diverges from recovery-signed freshness attestation at seq {}",
+                    next_entry.body.seq, att.head_seq
+                )));
+            }
+            if let Some(cp) = self.checkpoint()
+                && cp.blob.seq == next_entry.body.seq
+                && cp.blob.prev_checkpoint_seq == Some(att.head_seq)
+                && cp.blob.prev_checkpoint_hash != Some(att_hash)
+            {
+                return Err(DagError::RollbackRejected(
+                    "checkpoint prev_checkpoint_hash diverges from recovery-signed freshness attestation"
+                        .to_owned(),
+                ));
+            }
+        } else {
+            let Some(cp) = self.checkpoint() else {
+                return Err(DagError::RollbackRejected(format!(
+                    "authority state is missing recovery-attested seq {} at owner_epoch {} without a covering checkpoint",
+                    att.head_seq, self.owner_epoch
+                )));
+            };
+            if cp.blob.prev_checkpoint_seq == Some(att.head_seq) {
+                if cp.blob.prev_checkpoint_hash != Some(att_hash) {
                     return Err(DagError::RollbackRejected(
-                        "authority state head_hash diverges from recovery-signed freshness attestation"
+                        "checkpoint prev_checkpoint_hash diverges from recovery-signed freshness attestation"
                             .to_owned(),
                     ));
                 }
-            } else if let Some(observed) = self.entry_hash(att.head_seq) {
-                if observed != att_hash {
-                    return Err(DagError::RollbackRejected(format!(
-                        "authority state entry_hash at seq {} diverges from recovery-signed freshness attestation",
-                        att.head_seq
-                    )));
-                }
             } else {
-                let Some(cp) = self.checkpoint() else {
-                    return Err(DagError::RollbackRejected(format!(
-                        "authority state is missing recovery-attested seq {} at owner_epoch {} without a covering checkpoint",
-                        att.head_seq, self.owner_epoch
-                    )));
-                };
-                if cp.blob.seq == att.head_seq.saturating_add(1) {
-                    if cp.blob.prev_hash != att_hash {
-                        return Err(DagError::RollbackRejected(
-                            "checkpoint prev_hash diverges from recovery-signed freshness attestation"
-                                .to_owned(),
-                        ));
-                    }
-                    if cp.blob.prev_checkpoint_seq == Some(att.head_seq)
-                        && cp.blob.prev_checkpoint_hash != Some(att_hash)
-                    {
-                        return Err(DagError::RollbackRejected(
-                            "checkpoint prev_checkpoint_hash diverges from recovery-signed freshness attestation"
-                                .to_owned(),
-                        ));
-                    }
-                } else if cp.blob.prev_checkpoint_seq == Some(att.head_seq) {
-                    if cp.blob.prev_checkpoint_hash != Some(att_hash) {
-                        return Err(DagError::RollbackRejected(
-                            "checkpoint prev_checkpoint_hash diverges from recovery-signed freshness attestation"
-                                .to_owned(),
-                        ));
-                    }
-                } else {
-                    return Err(DagError::RollbackRejected(format!(
-                        "authority state compacted past recovery-attested seq {} behind unlinked checkpoint seq {} at owner_epoch {}",
-                        att.head_seq, cp.blob.seq, self.owner_epoch
-                    )));
-                }
+                return Err(DagError::RollbackRejected(format!(
+                    "authority state compacted past recovery-attested seq {} behind unlinked checkpoint seq {} at owner_epoch {}",
+                    att.head_seq, cp.blob.seq, self.owner_epoch
+                )));
             }
         }
         Ok(())
@@ -366,6 +439,22 @@ impl AuthorityState {
     /// active `pk_owner` and `owner_epoch` (`R3-ops-2`).
     pub fn verify_pen_slug_binding(&self, binding: &PenSlugBinding) -> Result<()> {
         verify_pen_slug_binding(
+            &self.genesis_pk_owner,
+            &self.genesis_pk_recovery,
+            &self.key_rotations,
+            binding,
+        )
+    }
+
+    /// Verifies an owner-signed [`PenSlugBinding`] against this pen's Genesis-anchored key
+    /// rotation chain, distinguishing an active current-epoch binding from a legitimately
+    /// signed stale prior-epoch binding while failing closed on any forgery, wrong `group_id`,
+    /// invalid slug, or future `owner_epoch`.
+    pub fn verify_pen_slug_binding_status(
+        &self,
+        binding: &PenSlugBinding,
+    ) -> Result<PenSlugBindingStatus> {
+        verify_pen_slug_binding_status(
             &self.genesis_pk_owner,
             &self.genesis_pk_recovery,
             &self.key_rotations,

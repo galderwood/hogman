@@ -70,28 +70,114 @@ impl RuntimeInner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let pen = guard.pens.entry(pen_id).or_insert_with(PenState::new);
+        let mut final_pin = pin;
         if let Some(ref existing_pin) = pen.genesis_pin {
-            if existing_pin.genesis_hash != pin.genesis_hash {
+            if existing_pin.genesis_hash != final_pin.genesis_hash {
                 return Err(MobileError::Dag(DagError::Unauthorized(
                     "cannot replace pinned genesis_hash with a different Genesis root".to_owned(),
                 )));
             }
-            if pin.min_owner_epoch < existing_pin.min_owner_epoch {
+            if final_pin.min_owner_epoch < existing_pin.min_owner_epoch {
                 return Err(MobileError::Dag(DagError::RollbackRejected(format!(
                     "cannot lower pinned min_owner_epoch from {} to {}",
-                    existing_pin.min_owner_epoch, pin.min_owner_epoch
+                    existing_pin.min_owner_epoch, final_pin.min_owner_epoch
                 ))));
             }
-            if existing_pin.pk_owner != pin.pk_owner {
+            if existing_pin.pk_owner != final_pin.pk_owner {
                 return Err(MobileError::Dag(DagError::Unauthorized(
                     "cannot replace pinned Genesis pk_owner with a different key".to_owned(),
                 )));
             }
+            if existing_pin.max_attestation_owner_epoch > 0
+                && final_pin.max_attestation_owner_epoch > 0
+                && final_pin.max_attestation_owner_epoch < existing_pin.max_attestation_owner_epoch
+            {
+                return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+                    "cannot lower pinned max_attestation_owner_epoch from {} to {}",
+                    existing_pin.max_attestation_owner_epoch, final_pin.max_attestation_owner_epoch
+                ))));
+            }
+            final_pin.max_attestation_owner_epoch = final_pin
+                .max_attestation_owner_epoch
+                .max(existing_pin.max_attestation_owner_epoch)
+                .max(final_pin.min_owner_epoch);
+            if existing_pin.max_attestation_recovery_epoch > 0
+                && final_pin.max_attestation_recovery_epoch > 0
+                && final_pin.max_attestation_recovery_epoch
+                    < existing_pin.max_attestation_recovery_epoch
+            {
+                return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+                    "cannot lower pinned max_attestation_recovery_epoch from {} to {}",
+                    existing_pin.max_attestation_recovery_epoch,
+                    final_pin.max_attestation_recovery_epoch
+                ))));
+            }
+            final_pin.max_attestation_recovery_epoch = final_pin
+                .max_attestation_recovery_epoch
+                .max(existing_pin.max_attestation_recovery_epoch)
+                .max(1);
+            if let (Some(ex_sig), Some(new_sig)) = (existing_pin.min_sig_alg, final_pin.min_sig_alg)
+                && new_sig < ex_sig
+            {
+                return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+                    "cannot lower pinned min_sig_alg from {:?} to {:?}",
+                    ex_sig, new_sig
+                ))));
+            }
+            final_pin.min_sig_alg = match (existing_pin.min_sig_alg, final_pin.min_sig_alg) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if let (Some(ex_wrap), Some(new_wrap)) =
+                (existing_pin.min_wrap_alg, final_pin.min_wrap_alg)
+                && new_wrap < ex_wrap
+            {
+                return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+                    "cannot lower pinned min_wrap_alg from {:?} to {:?}",
+                    ex_wrap, new_wrap
+                ))));
+            }
+            final_pin.min_wrap_alg = match (existing_pin.min_wrap_alg, final_pin.min_wrap_alg) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if existing_pin.head_seq > 0 && final_pin.min_owner_epoch == existing_pin.min_owner_epoch
+            {
+                if final_pin.head_seq == 0 {
+                    final_pin.head_seq = existing_pin.head_seq;
+                    final_pin.head_hash = existing_pin.head_hash;
+                    final_pin.head_is_checkpoint = existing_pin.head_is_checkpoint;
+                    final_pin.prefix_chain_hash = existing_pin.prefix_chain_hash;
+                    final_pin.revoked_pubkeys = existing_pin.revoked_pubkeys.clone();
+                    final_pin.revoked_grants = existing_pin.revoked_grants.clone();
+                } else if final_pin.head_seq < existing_pin.head_seq {
+                    return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+                        "cannot lower pinned head_seq from {} to {} within owner_epoch {}",
+                        existing_pin.head_seq, final_pin.head_seq, existing_pin.min_owner_epoch
+                    ))));
+                } else if final_pin.head_seq == existing_pin.head_seq {
+                    if final_pin.head_hash != existing_pin.head_hash {
+                        return Err(MobileError::Dag(DagError::InvalidLog(format!(
+                            "cannot replace pinned head_hash at seq {} within owner_epoch {}",
+                            existing_pin.head_seq, existing_pin.min_owner_epoch
+                        ))));
+                    }
+                    final_pin.head_is_checkpoint =
+                        final_pin.head_is_checkpoint || existing_pin.head_is_checkpoint;
+                    final_pin.prefix_chain_hash =
+                        final_pin.prefix_chain_hash.or(existing_pin.prefix_chain_hash);
+                    final_pin
+                        .revoked_pubkeys
+                        .extend(existing_pin.revoked_pubkeys.iter().copied());
+                    final_pin
+                        .revoked_grants
+                        .extend(existing_pin.revoked_grants.iter().copied());
+                }
+            }
         }
-        let mut final_pin = pin;
         if let Some(ref state) = pen.authority_state {
             final_pin.verify_state(pen_id, state)?;
-            final_pin.min_owner_epoch = final_pin.min_owner_epoch.max(state.owner_epoch());
+            final_pin = final_pin.advance_from_state(state);
         }
         pen.genesis_pin = Some(final_pin);
         Ok(())

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{AuthorityState, EntryVerifier, StateSnapshot, StrictV2Verifier};
+use crate::acme_proof::verify_embedded_freshness_attestation;
 use crate::crypto::{EntryHash, verify_device_pop};
 use crate::log::{DeviceRecord, LogOp, SignedLogEntry, genesis_prefix_chain_hash};
 use crate::recovery::RECOVERY_DK_CIPHERTEXT_LEN;
@@ -142,6 +143,16 @@ impl AuthorityState {
             &g.initial_device_ek,
             &g.initial_device_pop,
         )?;
+        verify_embedded_freshness_attestation(
+            &g.pk_recovery,
+            &genesis.body.group_id,
+            1,
+            1,
+            0,
+            &[0u8; 32],
+            &g.freshness_attestation,
+            verifier.current_unix_secs(),
+        )?;
 
         let mut active_devices = BTreeMap::new();
         active_devices.insert(
@@ -164,6 +175,7 @@ impl AuthorityState {
         let min_sig_alg = g.min_sig_alg;
         let min_wrap_alg = g.min_wrap_alg;
         let key_commit = g.key_commit;
+        let latest_freshness_attestation = g.freshness_attestation.clone();
 
         let mut entries = BTreeMap::new();
         entries.insert(1, genesis);
@@ -238,6 +250,7 @@ impl AuthorityState {
             retired_rec_pks: BTreeSet::new(),
             retired_rec_eks: BTreeSet::new(),
             last_rec_rot_seq: 1,
+            latest_freshness_attestation,
             frozen: false,
             equiv_seq: None,
             frozen_at_head_seq: None,

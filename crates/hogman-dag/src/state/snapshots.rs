@@ -48,6 +48,7 @@ impl AuthorityState {
             prev_checkpoint_seq: self.last_checkpoint_seq,
             prev_checkpoint_hash: self.last_checkpoint_hash,
             prefix_chain_hash: self.prefix_chain_hash,
+            freshness_attestation: self.latest_freshness_attestation.clone(),
         })
     }
 
@@ -306,6 +307,7 @@ impl AuthorityState {
                         prev_checkpoint_seq: snap.checkpoint.as_ref().map(|cp| cp.blob.seq),
                         prev_checkpoint_hash: snap.checkpoint.as_ref().map(|cp| cp.entry_hash),
                         prefix_chain_hash: snap.prefix_chain_hash,
+                        freshness_attestation: self.latest_freshness_attestation.clone(),
                     };
                     if blob.blob_hash().ok()? != op.checkpoint_blob_hash {
                         return None;

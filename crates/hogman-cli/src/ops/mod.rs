@@ -63,7 +63,7 @@ pub use host_shares::{
 };
 pub use hostd_config::{
     InitHostdConfigOutcome, InitHostdConfigRequest, init_hostd_config,
-    refresh_hostd_config_pen_slug_binding,
+    refresh_hostd_config_pen_slug_binding, strip_stale_hostd_config_pen_slug_binding,
 };
 pub use invite::{CreateInviteOutcome, SAS_VERIFY_CODE_WARNING, create_invite};
 pub use local_shares_io::{

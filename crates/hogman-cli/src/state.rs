@@ -687,11 +687,21 @@ struct PersistedStoreFile {
     pens: BTreeMap<String, PenClientRecord>,
 }
 
+fn default_client_log_min_owner_epoch() -> u64 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedClientAuthorityLog {
     entries_cbor_hex: Vec<String>,
     #[serde(default)]
     checkpoints_cbor_hex: BTreeMap<u64, String>,
+    #[serde(default)]
+    pinned_genesis_hash: Option<EntryHash>,
+    #[serde(default)]
+    pinned_pk_owner: Option<Ed25519PublicKey>,
+    #[serde(default = "default_client_log_min_owner_epoch")]
+    min_owner_epoch: u64,
 }
 
 /// Plain-file local client store managing pen records, Quarantined state transitions,
@@ -910,9 +920,13 @@ impl ClientStore {
                 checkpoints_cbor_hex.insert(seq, hex::encode(cp.blob.to_canonical_cbor()?));
             }
         }
+        let effective_min_owner_epoch = rec.min_owner_epoch.max(state.owner_epoch()).max(1);
         let payload = PersistedClientAuthorityLog {
             entries_cbor_hex,
             checkpoints_cbor_hex,
+            pinned_genesis_hash: Some(state.genesis_hash()),
+            pinned_pk_owner: Some(state.genesis_pk_owner()),
+            min_owner_epoch: effective_min_owner_epoch,
         };
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|err| CliError::Config(format!("failed serializing authority log: {err}")))?;
@@ -1280,6 +1294,23 @@ pub fn load_authority_state_from_file_with_pin(
     let raw = std::fs::read_to_string(path)?;
     let persisted: PersistedClientAuthorityLog = serde_json::from_str(&raw)
         .map_err(|err| CliError::Config(format!("invalid authority log {}: {err}", path.display())))?;
+    if let Some(file_gh) = persisted.pinned_genesis_hash
+        && file_gh != *expected_genesis_hash
+    {
+        return Err(CliError::Config(format!(
+            "authority log {} pinned_genesis_hash mismatch",
+            path.display()
+        )));
+    }
+    if let Some(file_pk) = persisted.pinned_pk_owner
+        && file_pk != *expected_genesis_pk_owner
+    {
+        return Err(CliError::Config(format!(
+            "authority log {} pinned_pk_owner mismatch",
+            path.display()
+        )));
+    }
+    let effective_min_owner_epoch = min_owner_epoch.max(persisted.min_owner_epoch.max(1));
     if persisted.entries_cbor_hex.is_empty() {
         return Err(CliError::Config(format!(
             "authority log {} is empty",
@@ -1314,7 +1345,7 @@ pub fn load_authority_state_from_file_with_pin(
         state.verify_genesis_and_epoch_pin(
             expected_genesis_hash,
             expected_genesis_pk_owner,
-            min_owner_epoch,
+            effective_min_owner_epoch,
         )?;
         Ok(state)
     } else {
@@ -1349,7 +1380,7 @@ pub fn load_authority_state_from_file_with_pin(
             Some(cp_blob),
             expected_genesis_hash,
             expected_genesis_pk_owner,
-            min_owner_epoch,
+            effective_min_owner_epoch,
             &tail,
         )?)
     }

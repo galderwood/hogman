@@ -16,6 +16,7 @@ pub mod native_host;
 pub mod net_bind;
 pub mod pac;
 pub mod peer_uid;
+pub mod registry_client;
 pub mod state;
 
 use thiserror::Error;

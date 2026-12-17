@@ -26,8 +26,9 @@ use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 use hogman_dag::{
-    AuthorityState, CanonicalCbor, CheckpointBlob, DirectorySnapshot, Ed25519PublicKey,
-    Ed25519SecretKey, EntryHash, Gmk, GroupId, LogOp, SignedLogEntry,
+    AuthorityState, BindKey, CanonicalCbor, CheckpointBlob, DirectorySnapshot, Ed25519PublicKey,
+    Ed25519SecretKey, EntryHash, Gmk, GroupId, HybridKemKeyPair, InviteId, LogOp,
+    ML_KEM_768_DK_LEN, ML_KEM_768_EK_LEN, SignedLogEntry, WrapAlg, X25519_KEY_LEN,
 };
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
 
@@ -219,6 +220,57 @@ pub enum KeyKind {
     DeviceTransportMasterSeed,
     /// Device hybrid `X25519 + ML-KEM-768` decapsulation keypair for unwrapping `GMK`.
     DeviceHybridKemKey,
+    /// Per-pen 32-byte Group Metadata Key (`GMK`), stored `0600` in keychain and wiped on quarantine.
+    PenGroupMetadataKey,
+}
+
+/// Exact serialized byte length of a persisted [`HybridKemKeyPair`]:
+/// `wrap_alg(2) + dk_mlkem(2400) + ek_mlkem(1184) + sk_x25519(32) + ek_x25519(32)`.
+pub const ENCODED_HYBRID_KEM_KEYPAIR_LEN: usize =
+    2 + ML_KEM_768_DK_LEN + ML_KEM_768_EK_LEN + X25519_KEY_LEN + X25519_KEY_LEN;
+
+/// Encodes a [`HybridKemKeyPair`] into a fixed-length zeroizing byte buffer for `0600` keychain storage.
+pub fn encode_hybrid_kem_keypair(kp: &HybridKemKeyPair) -> Result<Zeroizing<Vec<u8>>> {
+    let ek = kp.public_key()?;
+    let mut out = Zeroizing::new(Vec::with_capacity(ENCODED_HYBRID_KEM_KEYPAIR_LEN));
+    out.extend_from_slice(&kp.wrap_alg().as_u16().to_be_bytes());
+    out.extend_from_slice(kp.mlkem().dk_bytes());
+    out.extend_from_slice(kp.mlkem().ek().as_bytes());
+    out.extend_from_slice(kp.x25519_secret().as_bytes());
+    out.extend_from_slice(ek.ek_x25519.as_bytes());
+    debug_assert_eq!(out.len(), ENCODED_HYBRID_KEM_KEYPAIR_LEN);
+    Ok(out)
+}
+
+/// Decodes and cryptographically verifies a persisted [`HybridKemKeyPair`] from keychain bytes.
+pub fn decode_hybrid_kem_keypair(bytes: &[u8]) -> Result<HybridKemKeyPair> {
+    if bytes.len() != ENCODED_HYBRID_KEM_KEYPAIR_LEN {
+        return Err(CliError::Config(format!(
+            "corrupt persisted HybridKemKeyPair length: expected {ENCODED_HYBRID_KEM_KEYPAIR_LEN}, got {}",
+            bytes.len()
+        )));
+    }
+    let wrap_alg = WrapAlg::from_u16(u16::from_be_bytes([bytes[0], bytes[1]]))?;
+    let mut cursor = 2usize;
+
+    let mut dk_mlkem = Zeroizing::new([0u8; ML_KEM_768_DK_LEN]);
+    dk_mlkem.copy_from_slice(&bytes[cursor..cursor + ML_KEM_768_DK_LEN]);
+    cursor += ML_KEM_768_DK_LEN;
+
+    let mut ek_mlkem = [0u8; ML_KEM_768_EK_LEN];
+    ek_mlkem.copy_from_slice(&bytes[cursor..cursor + ML_KEM_768_EK_LEN]);
+    cursor += ML_KEM_768_EK_LEN;
+
+    let mut sk_x25519 = Zeroizing::new([0u8; X25519_KEY_LEN]);
+    sk_x25519.copy_from_slice(&bytes[cursor..cursor + X25519_KEY_LEN]);
+    cursor += X25519_KEY_LEN;
+
+    let mut ek_x25519 = [0u8; X25519_KEY_LEN];
+    ek_x25519.copy_from_slice(&bytes[cursor..cursor + X25519_KEY_LEN]);
+
+    Ok(HybridKemKeyPair::from_raw_parts(
+        wrap_alg, *dk_mlkem, ek_mlkem, *sk_x25519, ek_x25519,
+    )?)
 }
 
 /// Keychain storage slot identifier scoping keys by kind and pen `GroupId`.
@@ -253,12 +305,21 @@ impl KeychainSlot {
         }
     }
 
+    /// Slot for a pen's current 32-byte Group Metadata Key (`GMK`).
+    pub const fn pen_gmk(group_id: GroupId) -> Self {
+        Self {
+            kind: KeyKind::PenGroupMetadataKey,
+            group_id: Some(group_id),
+        }
+    }
+
     /// Canonical filename-safe identifier for this slot.
     pub fn slot_id(&self) -> String {
         let prefix = match self.kind {
             KeyKind::OwnerSigningKey => "owner-sk",
             KeyKind::DeviceTransportMasterSeed => "transport-master-seed",
             KeyKind::DeviceHybridKemKey => "device-hybrid-kem",
+            KeyKind::PenGroupMetadataKey => "pen-gmk",
         };
         match self.group_id {
             Some(gid) => format!("{prefix}-{}", gid.to_hex()),
@@ -413,11 +474,7 @@ impl KeychainStore for LocalFileKeychain {
 
     fn delete_secret(&self, slot: &KeychainSlot) -> Result<()> {
         let path = self.slot_path(slot);
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(CliError::Io(err)),
-        }
+        wipe_and_remove_private_file(&path)
     }
 }
 
@@ -651,6 +708,7 @@ impl ClientStore {
         ensure_private_dir(&root_dir)?;
         ensure_private_dir(&root_dir.join("pending"))?;
         ensure_private_dir(&root_dir.join("logs"))?;
+        ensure_private_dir(&root_dir.join("invites"))?;
 
         let state_path = root_dir.join("client_state.json");
         let mut pens = BTreeMap::new();
@@ -1056,6 +1114,61 @@ impl ClientStore {
             .join(format!("{}-seq{seq}.json", group_id.to_hex()))
     }
 
+    /// Persists the one-time registry-blind 32-byte `bind_key` for an Owner-created invite
+    /// with `0600` permissions so `hogman approve` can authenticate the invitee's Step-2 submission.
+    pub fn save_pending_invite_bind_key(
+        &self,
+        group_id: &GroupId,
+        invite_id: &InviteId,
+        bind_key: &BindKey,
+    ) -> Result<()> {
+        ensure_private_dir(&self.root_dir.join("invites"))?;
+        atomic_write_private(
+            &self.pending_invite_bind_key_path(group_id, invite_id),
+            bind_key.as_bytes(),
+        )
+    }
+
+    /// Loads a persisted one-time invite `bind_key`, verifying exact 32-byte length.
+    pub fn load_pending_invite_bind_key(
+        &self,
+        group_id: &GroupId,
+        invite_id: &InviteId,
+    ) -> Result<Option<BindKey>> {
+        let path = self.pending_invite_bind_key_path(group_id, invite_id);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let bytes = Zeroizing::new(bytes);
+                let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                    CliError::Config(format!(
+                        "corrupt pending invite bind_key length (expected 32, got {})",
+                        bytes.len()
+                    ))
+                })?;
+                Ok(Some(BindKey::from_bytes(arr)))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(CliError::Io(err)),
+        }
+    }
+
+    /// Overwrites and deletes a one-time invite `bind_key` immediately after Owner approval.
+    pub fn delete_pending_invite_bind_key(
+        &self,
+        group_id: &GroupId,
+        invite_id: &InviteId,
+    ) -> Result<()> {
+        wipe_and_remove_private_file(&self.pending_invite_bind_key_path(group_id, invite_id))
+    }
+
+    fn pending_invite_bind_key_path(&self, group_id: &GroupId, invite_id: &InviteId) -> PathBuf {
+        self.root_dir.join("invites").join(format!(
+            "{}-{}.bind",
+            group_id.to_hex(),
+            hex::encode(invite_id.as_bytes())
+        ))
+    }
+
     fn save(&self) -> Result<()> {
         let mut by_hex = BTreeMap::new();
         for (gid, rec) in &self.pens {
@@ -1080,6 +1193,25 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let len = meta.len() as usize;
+        if len > 0
+            && len <= 1024 * 1024
+            && let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path)
+        {
+            let zeros = vec![0u8; len];
+            let _ = file.write_all(&zeros);
+            let _ = file.sync_all();
+        }
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CliError::Io(err)),
+    }
 }
 
 fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
@@ -2104,5 +2236,86 @@ mod tests {
         assert!(warning.contains("alice / laptop"));
         assert!(warning.contains(&bob_old_sk.public_key().to_hex()));
         assert!(warning.contains("hogman kick"));
+    }
+
+    #[test]
+    fn hybrid_kem_gmk_and_pending_invite_bind_key_roundtrip_and_wipe() {
+        use hogman_dag::{InviteSecret, unwrap_gmk};
+
+        let dir = temp_dir("kem-bind-gmk");
+        let store = ClientStore::open(dir.clone()).expect("open store");
+        let kc = LocalFileKeychain::open(dir.join("keys")).expect("open keychain");
+        let gid = GroupId::generate().expect("gid");
+        let dev_sk = Ed25519SecretKey::generate().expect("dev");
+        let kem = HybridKemKeyPair::generate().expect("kem");
+        let ek = kem.public_key().expect("ek");
+
+        // Hybrid KEM keypair encode/store/load/decode + PQ unwrap_gmk proof.
+        let encoded = encode_hybrid_kem_keypair(&kem).expect("encode kem");
+        assert_eq!(encoded.len(), ENCODED_HYBRID_KEM_KEYPAIR_LEN);
+        kc.store_secret(
+            &KeychainSlot::device_hybrid_kem(gid),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            &encoded,
+        )
+        .expect("store kem");
+        let loaded_bytes = kc
+            .load_secret(&KeychainSlot::device_hybrid_kem(gid))
+            .expect("load kem")
+            .expect("present");
+        let decoded = decode_hybrid_kem_keypair(&loaded_bytes).expect("decode kem");
+        assert_eq!(decoded.public_key().expect("decoded ek"), ek);
+
+        let gmk = Gmk::generate().expect("gmk");
+        let kc_commit = compute_key_commit(&gid, 1, 1, &gmk);
+        let wrapped = wrap_gmk(&gmk, &ek, &gid, 1, 1, &dev_sk.public_key()).expect("wrap");
+        let unwrapped = unwrap_gmk(&wrapped, &decoded, &gid, 1, 1, &dev_sk.public_key(), &kc_commit)
+            .expect("unwrap with restored keypair");
+        assert_eq!(unwrapped, gmk);
+
+        // Tampered byte in persisted HybridKemKeyPair fails closed.
+        let mut bad = loaded_bytes.to_vec();
+        bad[10] ^= 0xff;
+        assert!(decode_hybrid_kem_keypair(&bad).is_err());
+        assert!(decode_hybrid_kem_keypair(&[0u8; 16]).is_err());
+
+        // GMK persistence + wipe.
+        let gmk_slot = KeychainSlot::pen_gmk(gid);
+        kc.store_secret(
+            &gmk_slot,
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            gmk.as_bytes(),
+        )
+        .expect("store gmk");
+        assert_eq!(
+            kc.load_secret(&gmk_slot).expect("load gmk").expect("present").as_slice(),
+            gmk.as_bytes()
+        );
+        kc.delete_secret(&gmk_slot).expect("wipe gmk");
+        assert!(kc.load_secret(&gmk_slot).expect("after wipe").is_none());
+
+        // Pending invite bind_key save/load/delete.
+        let inv_id = InviteId::generate().expect("inv");
+        let inv_secret = InviteSecret::generate().expect("secret");
+        let bind_key = inv_secret.bind_key();
+        store
+            .save_pending_invite_bind_key(&gid, &inv_id, &bind_key)
+            .expect("save bind_key");
+        let loaded_bk = store
+            .load_pending_invite_bind_key(&gid, &inv_id)
+            .expect("load bind_key")
+            .expect("present");
+        assert_eq!(loaded_bk.as_bytes(), bind_key.as_bytes());
+        store
+            .delete_pending_invite_bind_key(&gid, &inv_id)
+            .expect("delete bind_key");
+        assert!(
+            store
+                .load_pending_invite_bind_key(&gid, &inv_id)
+                .expect("after delete")
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

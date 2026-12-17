@@ -80,6 +80,10 @@ jobs:
             printf 'promote: invalid cutover_decision_ref %q (want ^D-[1-9][0-9]*$, e.g. D-99)\n' "$cutover_decision_ref" >&2
             exit 1
           fi
+          if [ "$cutover_decision_ref" = "$decision_ref" ]; then
+            printf 'promote: cutover_decision_ref (%s) must differ from decision_ref (%s)\n' "$cutover_decision_ref" "$decision_ref" >&2
+            exit 1
+          fi
           if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || [[ "$tag" == *..* ]]; then
             printf 'promote: invalid V2 prerelease tag %q (want vX.Y.Z or vX.Y.Z-pre)\n' "$tag" >&2
             exit 1
@@ -684,22 +688,304 @@ jobs:
             || { echo "promote: sidecar --version '$ctr_ver_out' != expected '$ver'" >&2; exit 1; }
           echo "verified GHCR $image:$tag == $sidecar_digest (API + OCI provenance + UID 65532 + --version '$ctr_ver_out')"
 
+          sha256sums_sha256="$(sha256sum "$work/hogman-SHA256SUMS" | awk '{print $1}')"
+          [[ "$sha256sums_sha256" =~ ^[0-9a-f]{64}$ ]] \
+            || { echo "promote: failed computing SHA-256 of hogman-SHA256SUMS" >&2; exit 1; }
+
           {
             echo "tag=$tag"
             echo "ver=$ver"
+            echo "cand_serial=$cand_serial"
+            echo "sha256sums_sha256=$sha256sums_sha256"
             echo "image=$image"
             echo "digest=$sidecar_digest"
             echo "published_at_before=$published_at_before"
             echo "target_commit=$target_commit"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Promote GitHub Release to latest and check publishedAt invariance
+      # Signing secrets are isolated strictly to this step; promotion upload,
+      # GitHub Release edits, and GHCR sidecar tagging never see them.
+      - name: Sign and self-verify promotion statement (Ed25519 + ML-DSA-87)
+        env:
+          TAG: ${{ steps.verify.outputs.tag }}
+          CAND_SERIAL: ${{ steps.verify.outputs.cand_serial }}
+          SHA256SUMS_SHA256: ${{ steps.verify.outputs.sha256sums_sha256 }}
+          DECISION_REF: ${{ inputs.decision_ref }}
+          STAGING_SIGNOFF_REF: ${{ inputs.staging_signoff_ref }}
+          CUTOVER_DECISION_REF: ${{ inputs.cutover_decision_ref }}
+          CORE_RELEASE_SIGNING_KEY: ${{ secrets.CORE_RELEASE_SIGNING_KEY }}
+          CORE_RELEASE_MLDSA87_KEY: ${{ secrets.CORE_RELEASE_MLDSA87_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "${CORE_RELEASE_SIGNING_KEY:-}" ] || { echo "promote: missing CORE_RELEASE_SIGNING_KEY secret" >&2; exit 1; }
+          [ -n "${CORE_RELEASE_MLDSA87_KEY:-}" ] || { echo "promote: missing CORE_RELEASE_MLDSA87_KEY secret" >&2; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && [[ "$TAG" != *..* ]] \
+            || { echo "promote: invalid TAG '$TAG'" >&2; exit 1; }
+          [[ "$CAND_SERIAL" =~ ^[1-9][0-9]*$ ]] \
+            || { echo "promote: invalid CAND_SERIAL '$CAND_SERIAL'" >&2; exit 1; }
+          [[ "$SHA256SUMS_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+            || { echo "promote: invalid SHA256SUMS_SHA256 '$SHA256SUMS_SHA256'" >&2; exit 1; }
+          [[ "$DECISION_REF" =~ ^D-[1-9][0-9]*$ ]] \
+            || { echo "promote: invalid DECISION_REF '$DECISION_REF'" >&2; exit 1; }
+          [[ "$STAGING_SIGNOFF_REF" =~ ^#[1-9][0-9]*$ ]] \
+            || { echo "promote: invalid STAGING_SIGNOFF_REF '$STAGING_SIGNOFF_REF'" >&2; exit 1; }
+          [[ "$CUTOVER_DECISION_REF" =~ ^D-[1-9][0-9]*$ ]] \
+            || { echo "promote: invalid CUTOVER_DECISION_REF '$CUTOVER_DECISION_REF'" >&2; exit 1; }
+          [ "$CUTOVER_DECISION_REF" != "$DECISION_REF" ] \
+            || { echo "promote: CUTOVER_DECISION_REF must differ from DECISION_REF" >&2; exit 1; }
+
+          out_dir="$RUNNER_TEMP/promote-attest"
+          rm -rf "$out_dir"
+          mkdir -p "$out_dir"
+          promo_file="$out_dir/hogman-PROMOTION"
+          printf 'hogman-client-promote-v2\nversion=%s\nserial=%s\nsha256sums_sha256=%s\ndecision_ref=%s\nstaging_signoff_ref=%s\ncutover_decision_ref=%s\n' \
+            "$TAG" \
+            "$CAND_SERIAL" \
+            "$SHA256SUMS_SHA256" \
+            "$DECISION_REF" \
+            "$STAGING_SIGNOFF_REF" \
+            "$CUTOVER_DECISION_REF" > "$promo_file"
+
+          ptool="$RUNNER_TEMP/promote-sig-tool"
+          rm -rf "$ptool"
+          mkdir -p "$ptool"
+          cat > "$ptool/go.mod" <<'GOMOD'
+          module promote-sig
+
+          go 1.27.5
+          GOMOD
+          cat > "$ptool/main.go" <<'GOEOF'
+          package main
+
+          import (
+          	"bytes"
+          	"crypto/ed25519"
+          	"crypto/mldsa"
+          	"crypto/x509"
+          	"encoding/base64"
+          	"encoding/pem"
+          	"errors"
+          	"fmt"
+          	"os"
+          )
+
+          const (
+          	promoteContext = "hogman-client-promote-v2"
+          	pinnedEdPEM    = `-----BEGIN PUBLIC KEY-----
+          MCowBQYDK2VwAyEAr8KUkcvnezl/nkTO/zIih1byfLYN62hNhtI0lQzUN3g=
+          -----END PUBLIC KEY-----
+          `
+          	pinnedPQPEM = `-----BEGIN ML-DSA-87 PUBLIC KEY-----
+          JKB2h7o8yQWiMrHyrMWJNRRBHudD1ZpEaZDxX/PvtCSuGyI6KTqIdkjOKbjBRmVq
+          e66eHZlG8JuXzDfeoeimt2in7uCD5a3jF2LXmYgQpPsICdfDil7+SnMXkdt1+0Md
+          VtgfxkY3BO7A0IGKcJp3nzwm7vyaoWjoGuMdB31/MO+ZwE+8FkVd4n4x8+2i2xCx
+          lSCCb6RVsOFHF3faR6A9Lj4cK8BJtGRGskTUetdfaeUJ3NYP8jDLgqQUMLK4849Z
+          5oO0TursrQIa1r3Irw1rjdKEPJXzjjLF97WDEBh8TwWpjiuT/G+lUegSIToy6Kev
+          egsc2B6TmpyZfZsHEjttqdPV7WBnbycH8G1MfIq9J0UEJ2ZsWGKskWORksrWvtYI
+          lcJedbICVS+qXIut6hAYyvNtYVxpMqkRqX8zxEWkOlZHvDcRWORMHKt9QLk4rF5K
+          oMi5xZeNO1NeT20EojRyMotziO3HXG5u3HJQmfo1C4gvDV5UIgh2z4e73uNmHZq9
+          m+Kpa1sfuUqaHrA9w6eLu8lotiaxOU8b4Ruig146Hv/rCKr6MbLL1isYZ6x+TefJ
+          1V63n0fAkFwBjedh358bgTMJCMxwpYaoZl3zFaQwgxUYVrCklWaVoDwSfr7mfQBl
+          ExyWibSXzmW3Za7Lx7fTzQo8SlPEmhuzCUS6lVvpj05/+YugNOZrLsT6suJ+Oh2/
+          JsXP3nYT2Ilg/9MqvZ8RRBXCIlls9Vl3ksjDpwtGLbPDWkvEAYI7et1xV63jjA95
+          hugXMnWwekWgBpbK8Gu+QUsJwD3I61Tlhwi+ZRXmSScovv2GJAcjH/JoHFBYjAA7
+          4E2E+XX93tzhibkjrhLDlDeU7znx1lar3iaJYCz3k87vG7GudyQYLC8CSO9hp2oO
+          SKBZvj41Ki+nTCr2TSb7NO2j5b3feWv+XroGOqpYfxRjAsXZpPhoXNZHe2gTj9dy
+          m+iSs70qZEnVP5ApPhWPgC8nXLBaD0VDvY9MZF8/ZCMtOcRyoqxKKAHDAJumH2ZC
+          RctWhbMjOC0/EABa1/couWUDtUtmiSJXlufbiXwk+LTFRHVTdOcMX/bxo11kgxMq
+          oM3leKg12qkUc/bVUIy57CnsWMtQBlsIn8CRGl41H88wktFyM+llJLAM4ZEQIexd
+          E5vZ16DpTLSP6PLL2u0P83hVLrmoAgzOgQD+dk0lvw4VK3OgemtkO6vlokZcanhz
+          N7rkXwIo/lw6kGlducR3XB4nf7W+4H/Q33/8qu6IyK8mrsn3AAFwjzBi5n/NG4bE
+          +sq7PZTqiXWw26NZlkhTGsS5agPlhke16VowheDToPlrhqPXv7o4APlzZWcSwXDs
+          nH/kA61M2vKjjZa9RuHcZg2JaoRc54j3/iWDTrAQd6SvNTM/SbJhDsU3x7Mlom3a
+          cyBBnmSzETsF+OElu6iUTmn/893wwOMh4YL0VcGWH4f5xkjVxebazlx9pKSjxxBj
+          tj4EwKhCE6wkRncNdCpgAZaz3P1AQBt6P8PGJTArUMs8CRfzo98p18bXLPSMSHH6
+          hTjBVKr7jKWGDOs02bIC/NQI8g2DH1COoVQNF94RiFw2xhxMY4agqU+qI6TnQ+js
+          w5J8WNT0ERE964Rdow9kQdKogrXQcBjOpeC1XF6eso7flntw8mmi2/eSTI7VekTi
+          jJEUEbkVwD+6yDoRsrLZ30JU8XdokUZ7+Cenxfm2AuN4q+CuO7w2BOzPnOB1sf2M
+          JuNEUFMH0v5kCRcwCALWGga9uXOHWN8VFpaM07CGDyRi7WD4YjpaKuGWi3Py1tZs
+          58AROjk/8GW9bWrRquzUn/PPCOhIiyR1NXr4A2mEwJs0y+s4ogS91UN579jGXNyf
+          j8BAWZAbqOyFBwOZLaDoafZatphybF8fQGRBlqXpW07H6zS2lAPiBzKg2wH/5kIW
+          67ojwgp5dw6dQ+GahNVLRDsLIRRPDP06N1cRGyyNnT68gvyZvCasmOiSESyxoJRg
+          bwm02T/Lro8P0+RriqMZEJubC10+84kIkLPJlQ3AmVqfhb85hZCSVSwNAVwVZd2R
+          Rtkpug9b7r7b4ulyIzpObEmOxEIamF0EqSJ+Me0sFK4wa9fCW5LDr3le2H9287Jc
+          NGcS3kseNghYm9nKne12OW1xJT2B+T/iU/j6g0MRWOGqiEgw+lXrlaE4zXrz9QeG
+          iZqQdsdZnN7TVHtUQ2OsDSRCoCvo/PfVmKwKrZUzLKu3obFgV/MZ/JcLoRnAlCqZ
+          fbb4ul++8FCybz/1XvyDh0tZU9k4zjYnJx+oEQ6mztLS5VtNc7UxCJYZ3XTw8cw4
+          MOvXIp81I2zVxu0a/Z1YcqIn17TW/Hzey4gqfTy97EvvMiy713byw40pGWW+jLn7
+          zKBRrCRYRh0YR559l+vkPOWOZbPdr1WtmdMvX1ruiQvb71tK0U4AV2el9d4jVYOk
+          KLdJ/yLoO2lDVKJt/aTEp/Co5G88ckPoy7ui/6lO7zhrr+HVEQZWRC2c3dao0l0+
+          SwNj8Kk0DRNk7D6JrzN9g0XM3sAVlUq3LqIVbJWWO+0rasxiYzOk8cmobt7LUqh6
+          mqpadeMJNM5O3QTDtd053dWi2owBcdcpGH6W0TaXFxMPej8G9kEZuXAV7Jxj0ztv
+          87s8Q5cenUdQD+emb3gMkPyw0EQ7QiLzZfgMZYKFVY3ihlbrAOeSu7yQOoBEFw1s
+          t/FlisnEeSfV2/IHYDSTFF4eNbdRfUHjEda9tQXMw3evg6KwpEPGS7W+HiR5WC+5
+          BmUXagzBpRRV/m42qeruIDmeRU3IOap6SNMPe0lobFB5J/dcdWaxG/4nY9kSauq9
+          YLc3LocDYODVr5fXuobXd4LtsgoDZwA9kd+ht7dNC7ozHPMRT0w9EDRF6Ga14Ens
+          F+SX3JoOhJippV4LSeR2oEQgJoN3CjXtwxfMPV1rNJD3n9M0ellkAIp9fDnYvLa3
+          yomRf6nTCVtsSfXMOXPS+m1a0c7PJtdMZle/NJDXJNzyKptMbRR66XMO8TZhGQEL
+          qQEBPgNLiaeHxezBcoExq9EONlh18nllQVuSMqZ6lPUxF6mu/ZD3Ft7Amp1GRV7y
+          Mhb9FK7DLIBclpBPvRcdQbTdlMiGjU9+byLL8mze0uKjZtpWYU4HNdIIZhzGl7JW
+          jhFaXBUyWZrB+urzbLCpIenIh4i4rHjjZi7tC5XlyVe6Qhcwm+OXB0eAPXmm4mC6
+          zQ6Z1AttMgSx1dkPtj1Ergzhb9DZnekR10qGs4Wkdi5FuWEc7mtcG9twI1sDghg4
+          qw5QDqDt1PXnQHYPvySip1PH5AZBVdhHOOocpy+CWCYczac6pVNLfIaZhagbB+wC
+          zNAfItWfjVl7w+AzVog3QdzhUuiZKBeEHrCPAi322+H/CDJVVN5OcLXTFJ2pZxaZ
+          yAgVe9KxLsphffRJnIdn//IJgbya3nBPWgh+8DuWz1oUonrWTdon+nyU0N1h7yyh
+          -----END ML-DSA-87 PUBLIC KEY-----
+          `
+          )
+
+          func die(err error) {
+          	fmt.Fprintf(os.Stderr, "promote-sig: %v\n", err)
+          	os.Exit(1)
+          }
+
+          func parseEdPriv(raw []byte) (ed25519.PrivateKey, error) {
+          	blk, rest := pem.Decode(raw)
+          	if blk == nil || blk.Type != "PRIVATE KEY" || len(bytes.TrimSpace(rest)) != 0 {
+          		return nil, errors.New("invalid Ed25519 PRIVATE KEY PEM")
+          	}
+          	k, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
+          	if err != nil {
+          		return nil, err
+          	}
+          	sk, ok := k.(ed25519.PrivateKey)
+          	if !ok || len(sk) != ed25519.PrivateKeySize {
+          		return nil, errors.New("PKCS#8 key is not Ed25519")
+          	}
+          	return sk, nil
+          }
+
+          func parsePQPriv(raw []byte) (*mldsa.PrivateKey, error) {
+          	blk, rest := pem.Decode(raw)
+          	if blk == nil || blk.Type != "ML-DSA-87 PRIVATE SEED" || len(bytes.TrimSpace(rest)) != 0 {
+          		return nil, errors.New("invalid ML-DSA-87 PRIVATE SEED PEM")
+          	}
+          	if len(blk.Bytes) != mldsa.PrivateKeySize {
+          		return nil, fmt.Errorf("invalid ML-DSA-87 seed len %d", len(blk.Bytes))
+          	}
+          	return mldsa.NewPrivateKey(mldsa.MLDSA87(), blk.Bytes)
+          }
+
+          func parsePinnedKeys() ([]ed25519.PublicKey, []*mldsa.PublicKey, error) {
+          	var edKeys []ed25519.PublicKey
+          	for rest := []byte(pinnedEdPEM); ; {
+          		var blk *pem.Block
+          		blk, rest = pem.Decode(rest)
+          		if blk == nil {
+          			break
+          		}
+          		k, err := x509.ParsePKIXPublicKey(blk.Bytes)
+          		if err != nil {
+          			return nil, nil, err
+          		}
+          		edKeys = append(edKeys, k.(ed25519.PublicKey))
+          	}
+          	var pqKeys []*mldsa.PublicKey
+          	for rest := []byte(pinnedPQPEM); ; {
+          		var blk *pem.Block
+          		blk, rest = pem.Decode(rest)
+          		if blk == nil {
+          			break
+          		}
+          		k, err := mldsa.NewPublicKey(mldsa.MLDSA87(), blk.Bytes)
+          		if err != nil {
+          			return nil, nil, err
+          		}
+          		pqKeys = append(pqKeys, k)
+          	}
+          	return edKeys, pqKeys, nil
+          }
+
+          func main() {
+          	if len(os.Args) != 4 {
+          		die(errors.New("usage: promote-sig <promo-file> <ed-sig-out> <pq-sig-out>"))
+          	}
+          	promo, err := os.ReadFile(os.Args[1])
+          	if err != nil {
+          		die(err)
+          	}
+          	if bytes.ContainsRune(promo, '\r') {
+          		die(errors.New("promotion statement must use strict LF line endings"))
+          	}
+          	edPriv, err := parseEdPriv([]byte(os.Getenv("CORE_RELEASE_SIGNING_KEY")))
+          	if err != nil {
+          		die(err)
+          	}
+          	pqPriv, err := parsePQPriv([]byte(os.Getenv("CORE_RELEASE_MLDSA87_KEY")))
+          	if err != nil {
+          		die(err)
+          	}
+
+          	edMsg := make([]byte, 0, len(promoteContext)+1+len(promo))
+          	edMsg = append(edMsg, promoteContext...)
+          	edMsg = append(edMsg, '\n')
+          	edMsg = append(edMsg, promo...)
+          	edSig := ed25519.Sign(edPriv, edMsg)
+          	pqSig, err := pqPriv.Sign(nil, promo, &mldsa.Options{Context: promoteContext})
+          	if err != nil {
+          		die(err)
+          	}
+          	pqEnv := []byte("alg=ml-dsa-87\ncontext=" + promoteContext + "\nsig=" + base64.StdEncoding.EncodeToString(pqSig) + "\n")
+
+          	// Self-verify against pinned production public keyrings (strict AND).
+          	edKeys, pqKeys, err := parsePinnedKeys()
+          	if err != nil {
+          		die(err)
+          	}
+          	edOK := false
+          	for _, pk := range edKeys {
+          		if ed25519.Verify(pk, edMsg, edSig) {
+          			edOK = true
+          			break
+          		}
+          	}
+          	if !edOK {
+          		die(errors.New("Ed25519 promotion signature did not verify against pinned public keyring"))
+          	}
+          	pqOK := false
+          	for _, pk := range pqKeys {
+          		if mldsa.Verify(pk, promo, pqSig, &mldsa.Options{Context: promoteContext}) == nil {
+          			pqOK = true
+          			break
+          		}
+          	}
+          	if !pqOK {
+          		die(errors.New("ML-DSA-87 promotion signature did not verify against pinned public keyring"))
+          	}
+
+          	if err := os.WriteFile(os.Args[2], edSig, 0644); err != nil {
+          		die(err)
+          	}
+          	if err := os.WriteFile(os.Args[3], pqEnv, 0644); err != nil {
+          		die(err)
+          	}
+          	fmt.Printf("dual-signed and verified hogman-PROMOTION (ed25519=%dB mldsa87=%dB)\n", len(edSig), len(pqSig))
+          }
+          GOEOF
+
+          (
+            cd "$ptool"
+            GOPROXY=off CGO_ENABLED=0 go run . \
+              "$promo_file" \
+              "$out_dir/hogman-PROMOTION.sig" \
+              "$out_dir/hogman-PROMOTION.ml-dsa-87.sig"
+          )
+          rm -rf "$ptool"
+          ls -lh "$out_dir"/hogman-PROMOTION*
+
+      - name: Upload promotion attestation, promote GitHub Release to latest, and check publishedAt invariance
         env:
           TAG: ${{ steps.verify.outputs.tag }}
           VER: ${{ steps.verify.outputs.ver }}
           PUBLISHED_AT_BEFORE: ${{ steps.verify.outputs.published_at_before }}
         run: |
           set -euo pipefail
+          gh release upload "$TAG" \
+            "$RUNNER_TEMP/promote-attest/hogman-PROMOTION" \
+            "$RUNNER_TEMP/promote-attest/hogman-PROMOTION.sig" \
+            "$RUNNER_TEMP/promote-attest/hogman-PROMOTION.ml-dsa-87.sig" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
 
           after="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,publishedAt)"

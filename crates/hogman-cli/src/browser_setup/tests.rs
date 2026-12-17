@@ -341,6 +341,116 @@ fn linux_browser_setup_uses_xdg_config_and_register_all() {
             .join(NATIVE_HOST_MANIFEST_FILENAME)
             .is_file()
     );
+    // Lower #12: Newly created missing browser profile roots MUST have mode 0700 on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for created_root in [
+            xdg.join("google-chrome"),
+            xdg.join("google-chrome").join("NativeMessagingHosts"),
+            home.join(".mozilla"),
+            home.join(".mozilla").join("native-messaging-hosts"),
+        ] {
+            let mode = std::fs::symlink_metadata(&created_root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode,
+                0o700,
+                "created browser profile root '{}' must have mode 0700 (got {:04o})",
+                created_root.display(),
+                mode
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn inspect_manifest_requires_exact_official_allowlist_and_strips_windows_verbatim_path() {
+    let tmp = make_temp_dir("manifest-allowlist");
+    let launcher = tmp.join("hogman-native-host");
+    let manifest_path = tmp.join(NATIVE_HOST_MANIFEST_FILENAME);
+
+    // 1. Exact official Chrome manifest passes.
+    let ok_json = render_manifest_for_format(
+        ManifestFormat::Chrome,
+        &launcher,
+        &AllowedOrigins::official(),
+    )
+    .unwrap();
+    std::fs::write(&manifest_path, &ok_json).unwrap();
+    let (reg, valid, _) = inspect_manifest_file(&manifest_path, ManifestFormat::Chrome, &launcher);
+    assert!(reg && valid);
+
+    // 2. Unofficial extension ID MUST fail inspection (`valid == false`).
+    let unofficial = serde_json::json!({
+        "name": "network.hogman.browser",
+        "path": launcher.display().to_string(),
+        "type": "stdio",
+        "allowed_origins": ["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"]
+    });
+    std::fs::write(&manifest_path, serde_json::to_vec(&unofficial).unwrap()).unwrap();
+    let (reg, valid, detail) =
+        inspect_manifest_file(&manifest_path, ManifestFormat::Chrome, &launcher);
+    assert!(reg && !valid, "unofficial ID must fail inspection: {detail}");
+
+    // 3. Official + extra unofficial ID MUST fail inspection (`valid == false`).
+    let extra = serde_json::json!({
+        "name": "network.hogman.browser",
+        "path": launcher.display().to_string(),
+        "type": "stdio",
+        "allowed_origins": [
+            format!("chrome-extension://{}/", OFFICIAL_CHROME_EXTENSION_IDS[0]),
+            "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/"
+        ]
+    });
+    std::fs::write(&manifest_path, serde_json::to_vec(&extra).unwrap()).unwrap();
+    let (reg, valid, detail) =
+        inspect_manifest_file(&manifest_path, ManifestFormat::Chrome, &launcher);
+    assert!(reg && !valid, "extra unofficial ID must fail inspection: {detail}");
+
+    // 4. Exact official Firefox manifest passes; extra Firefox ID fails.
+    let ok_ff = render_manifest_for_format(
+        ManifestFormat::Firefox,
+        &launcher,
+        &AllowedOrigins::official(),
+    )
+    .unwrap();
+    std::fs::write(&manifest_path, &ok_ff).unwrap();
+    let (reg, valid, _) = inspect_manifest_file(&manifest_path, ManifestFormat::Firefox, &launcher);
+    assert!(reg && valid);
+
+    let extra_ff = serde_json::json!({
+        "name": "network.hogman.browser",
+        "path": launcher.display().to_string(),
+        "type": "stdio",
+        "allowed_extensions": [
+            OFFICIAL_FIREFOX_EXTENSION_IDS[0],
+            "rogue@evil.example"
+        ]
+    });
+    std::fs::write(&manifest_path, serde_json::to_vec(&extra_ff).unwrap()).unwrap();
+    let (reg, valid, detail) =
+        inspect_manifest_file(&manifest_path, ManifestFormat::Firefox, &launcher);
+    assert!(reg && !valid, "extra Firefox ID must fail inspection: {detail}");
+
+    // 5. Windows verbatim `\\?\` prefix is stripped in rendered manifest `"path"`.
+    let verbatim_win = Path::new(r"\\?\C:\ProgramData\hogman\bin\hogman-native-host.exe");
+    let win_chrome = render_manifest_for_format(
+        ManifestFormat::Chrome,
+        verbatim_win,
+        &AllowedOrigins::official(),
+    )
+    .expect("Windows verbatim path renders cleanly");
+    let win_val: serde_json::Value = serde_json::from_str(&win_chrome).unwrap();
+    assert_eq!(
+        win_val["path"],
+        r"C:\ProgramData\hogman\bin\hogman-native-host.exe"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

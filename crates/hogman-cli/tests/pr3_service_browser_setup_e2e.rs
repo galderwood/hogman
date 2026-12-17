@@ -475,7 +475,6 @@ fn post_enrollment_auto_setup_handles_personal_server_and_non_fatal_fallbacks() 
         xdg_config_home: None,
         xdg_runtime_dir: None,
         state_dir: state_dir.clone(),
-        explicit_state_dir: false,
         service_dir_override: Some(agents_dir.clone()),
         uid: Some(501),
     };

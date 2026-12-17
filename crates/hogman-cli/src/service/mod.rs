@@ -13,9 +13,16 @@
 pub mod launchd;
 pub mod systemd;
 pub mod windows;
+pub mod windows_acl;
 
 #[cfg(test)]
 mod tests;
+
+pub use windows_acl::{
+    WINDOWS_FORBIDDEN_WRITE_MASK, WINDOWS_TRUSTED_INSTALLER_SID, strip_windows_verbatim_prefix,
+    strip_windows_verbatim_prefix_str, verify_windows_sddl_security,
+};
+pub(crate) use windows_acl::verify_windows_staging_dir_acl;
 
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -138,8 +145,6 @@ pub struct ServiceEnv {
     pub xdg_config_home: Option<PathBuf>,
     pub xdg_runtime_dir: Option<PathBuf>,
     pub state_dir: PathBuf,
-    /// When `true`, passes `--state-dir <abs-state-dir>` explicitly to `hogman daemon`.
-    pub explicit_state_dir: bool,
     /// Optional explicit directory overriding `~/Library/LaunchAgents` or `~/.config/systemd/user`.
     pub service_dir_override: Option<PathBuf>,
     /// Current effective Unix UID (`None` on Windows).
@@ -148,7 +153,7 @@ pub struct ServiceEnv {
 
 impl ServiceEnv {
     /// Builds a [`ServiceEnv`] from the current OS environment.
-    pub fn from_system(state_dir: PathBuf, explicit_state_dir: bool) -> Self {
+    pub fn from_system(state_dir: PathBuf) -> Self {
         let home_dir = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
@@ -169,7 +174,6 @@ impl ServiceEnv {
             xdg_config_home,
             xdg_runtime_dir,
             state_dir,
-            explicit_state_dir,
             service_dir_override: None,
             uid,
         }
@@ -210,6 +214,8 @@ pub enum ServiceInstallOutcome {
         platform: ServicePlatform,
         label: String,
         unit_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wants_symlink_path: Option<String>,
         binary_path: String,
         started: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -247,6 +253,8 @@ pub struct ServiceUninstallOutcome {
     pub unit_path: String,
     pub removed: bool,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Rejects NUL or any ASCII control characters (`\r`, `\n`, `< 0x20`, `0x7f`) in interpolated strings.
@@ -304,9 +312,9 @@ pub(crate) fn resolve_clean_absolute_path(path: &Path) -> anyhow::Result<PathBuf
         for seg in tail.into_iter().rev() {
             canon.push(seg);
         }
-        return Ok(canon);
+        return Ok(strip_windows_verbatim_prefix(&canon));
     }
-    Ok(normalized)
+    Ok(strip_windows_verbatim_prefix(&normalized))
 }
 
 /// Enforces `#4401` binary security invariants on Unix and Windows before writing a service
@@ -317,8 +325,13 @@ pub(crate) fn resolve_clean_absolute_path(path: &Path) -> anyhow::Result<PathBuf
 ///   - Owned by `current_uid()` (or UID `0` for system-wide root-installed binaries).
 ///   - Executable and NOT setuid/setgid (`(mode & 0o6000) == 0`).
 ///   - NOT group- or world-writable (`(mode & 0o022) == 0`).
-///   - Immediate parent directory is not world-writable (`(mode & 0o002) == 0`), and no ancestor
-///     directory is world-writable without the sticky bit (`(mode & 0o002) != 0 && (mode & 0o1000) == 0`).
+///   - Immediate parent directory is neither group- nor world-writable (`(mode & 0o022) == 0`),
+///     and no ancestor directory is group- or world-writable unless root-owned and sticky
+///     (`duid == 0 && (mode & 0o1000) != 0`).
+/// - On Windows:
+///   - Strips `\\?\` verbatim prefix and verifies owner SID + DACL (rejecting untrusted owners,
+///     null/empty DACLs, and non-read-only Allow ACEs for Everyone, Authenticated Users, Users, or
+///     foreign SIDs) on the binary and every non-root ancestor directory.
 pub fn verify_executable_binary(raw_path: &Path) -> anyhow::Result<PathBuf> {
     #[cfg(unix)]
     {
@@ -345,14 +358,14 @@ pub(crate) fn verify_executable_binary_for_uid(
         );
     }
 
-    // Check raw_path's immediate parent directory too before following any symlink.
+    // Check raw_path's immediate parent directory too before following any symlink (B5).
     if let Some(raw_parent) = raw_path.parent().filter(|p| !p.as_os_str().is_empty())
         && let Ok(pmeta) = std::fs::metadata(raw_parent)
     {
         let pmode = pmeta.permissions().mode() & 0o7777;
-        if (pmode & 0o002) != 0 && (pmode & 0o1000) == 0 {
+        if (pmode & 0o022) != 0 {
             bail!(
-                "refusing binary '{}': parent directory '{}' is world-writable without sticky bit (mode {:04o})",
+                "refusing binary '{}': parent directory '{}' is group- or world-writable (mode {:04o})",
                 raw_path.display(),
                 raw_parent.display(),
                 pmode
@@ -504,17 +517,17 @@ pub(crate) fn verify_ancestor_dir_policy(
         );
     }
     if is_immediate_parent {
-        if (dmode & 0o002) != 0 {
+        if (dmode & 0o022) != 0 {
             bail!(
-                "refusing binary '{}': parent directory '{}' is world-writable (mode {:04o})",
+                "refusing binary '{}': parent directory '{}' is group- or world-writable (mode {:04o})",
                 canon.display(),
                 dir.display(),
                 dmode
             );
         }
-    } else if (dmode & 0o002) != 0 && !(duid == 0 && (dmode & 0o1000) != 0) {
+    } else if (dmode & 0o022) != 0 && !(duid == 0 && (dmode & 0o1000) != 0) {
         bail!(
-            "refusing binary '{}': ancestor directory '{}' is world-writable without root-owned sticky bit (mode {:04o}, uid {duid})",
+            "refusing binary '{}': ancestor directory '{}' is group- or world-writable without root-owned sticky bit (mode {:04o}, uid {duid})",
             canon.display(),
             dir.display(),
             dmode
@@ -531,9 +544,9 @@ fn verify_executable_binary_non_unix(raw_path: &Path) -> anyhow::Result<PathBuf>
             "refusing non-absolute binary path '{raw_str}': service and native-host binaries must use an absolute path"
         );
     }
-    let canon = std::fs::canonicalize(raw_path).with_context(|| {
-        format!("cannot resolve binary path '{}'", raw_path.display())
-    })?;
+    let canon = strip_windows_verbatim_prefix(&std::fs::canonicalize(raw_path).with_context(
+        || format!("cannot resolve binary path '{}'", raw_path.display()),
+    )?);
     let _ = path_to_safe_utf8("canonical binary", &canon)?;
     let meta = std::fs::metadata(&canon)?;
     if !meta.is_file() {
@@ -542,6 +555,8 @@ fn verify_executable_binary_non_unix(raw_path: &Path) -> anyhow::Result<PathBuf>
             canon.display()
         );
     }
+    #[cfg(windows)]
+    windows_acl::verify_windows_path_and_ancestors_acl(&canon, true)?;
     Ok(canon)
 }
 
@@ -795,21 +810,23 @@ pub(crate) fn remove_verified_regular_file(target: &Path) -> anyhow::Result<bool
 }
 
 /// Builds the validated argv vector `[abs_binary, args...]` for the requested service.
+///
+/// Always bakes the resolved `--state-dir <abs>` into `hogman daemon` invocations to avoid
+/// XDG / environment divergence between interactive login shells and launchd/systemd/Task Scheduler.
 pub(crate) fn build_service_program_args(
     env: &ServiceEnv,
     req: &ServiceInstallRequest,
     verified_binary: &Path,
 ) -> anyhow::Result<Vec<String>> {
-    let bin_str = path_to_safe_utf8("service binary", verified_binary)?.to_owned();
+    let clean_bin = strip_windows_verbatim_prefix(verified_binary);
+    let bin_str = path_to_safe_utf8("service binary", &clean_bin)?.to_owned();
     let mut argv = vec![bin_str];
     match req.kind {
         ServiceKind::Daemon => {
-            if env.explicit_state_dir {
-                let abs_state = resolve_clean_absolute_path(&env.state_dir)?;
-                let state_str = path_to_safe_utf8("state_dir", &abs_state)?.to_owned();
-                argv.push("--state-dir".to_owned());
-                argv.push(state_str);
-            }
+            let abs_state = resolve_clean_absolute_path(&env.state_dir)?;
+            let state_str = path_to_safe_utf8("state_dir", &abs_state)?.to_owned();
+            argv.push("--state-dir".to_owned());
+            argv.push(state_str);
             argv.push("daemon".to_owned());
         }
         ServiceKind::Hostd => {

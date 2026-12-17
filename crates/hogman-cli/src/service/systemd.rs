@@ -2,7 +2,7 @@
 //! quiet skip when no user systemd session bus is available).
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 
@@ -13,7 +13,16 @@ use super::{
     validate_no_control_chars, verify_executable_binary,
 };
 
-const SYSTEMCTL_PROGRAM: &str = "systemctl";
+/// Resolves an absolute system `systemctl` path (`/usr/bin/systemctl` or `/bin/systemctl`)
+/// when present so PATH hijacking cannot intercept user systemd management.
+pub(crate) fn resolve_systemctl_program() -> &'static str {
+    for candidate in ["/usr/bin/systemctl", "/bin/systemctl"] {
+        if Path::new(candidate).is_file() {
+            return candidate;
+        }
+    }
+    "systemctl"
+}
 
 /// Linux systemd user unit filename (`hogman-daemon.service` or `hogman-hostd.service`).
 pub const fn systemd_unit_name(kind: ServiceKind) -> &'static str {
@@ -23,21 +32,33 @@ pub const fn systemd_unit_name(kind: ServiceKind) -> &'static str {
     }
 }
 
-/// Resolves the systemd user unit path (`~/.config/systemd/user/<unit>`).
-pub fn unit_path(env: &ServiceEnv, kind: ServiceKind) -> anyhow::Result<PathBuf> {
-    let dir = if let Some(ref override_dir) = env.service_dir_override {
-        override_dir.clone()
+/// Resolves the systemd user unit directory (`~/.config/systemd/user`).
+fn unit_dir(env: &ServiceEnv) -> anyhow::Result<PathBuf> {
+    if let Some(ref override_dir) = env.service_dir_override {
+        Ok(override_dir.clone())
     } else if let Some(ref xdg) = env.xdg_config_home {
-        xdg.join("systemd").join("user")
+        Ok(xdg.join("systemd").join("user"))
     } else {
         let home = env.home_dir.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
                 "cannot determine systemd user unit directory: neither XDG_CONFIG_HOME nor HOME is set"
             )
         })?;
-        home.join(".config").join("systemd").join("user")
-    };
-    Ok(dir.join(systemd_unit_name(kind)))
+        Ok(home.join(".config").join("systemd").join("user"))
+    }
+}
+
+/// Resolves the systemd user unit path (`~/.config/systemd/user/<unit>`).
+pub fn unit_path(env: &ServiceEnv, kind: ServiceKind) -> anyhow::Result<PathBuf> {
+    Ok(unit_dir(env)?.join(systemd_unit_name(kind)))
+}
+
+/// Resolves the exact systemd `default.target.wants` symlink path
+/// (`~/.config/systemd/user/default.target.wants/<unit>`).
+pub fn wants_symlink_path(env: &ServiceEnv, kind: ServiceKind) -> anyhow::Result<PathBuf> {
+    Ok(unit_dir(env)?
+        .join("default.target.wants")
+        .join(systemd_unit_name(kind)))
 }
 
 /// Escapes one `ExecStart` argument according to `systemd.syntax(7)`, rejecting control chars
@@ -67,8 +88,14 @@ pub fn escape_systemd_arg(label: &str, arg: &str) -> anyhow::Result<String> {
     Ok(out)
 }
 
+fn escape_systemd_condition_path(label: &str, value: &str) -> anyhow::Result<String> {
+    validate_no_control_chars(label, value)?;
+    Ok(value.replace('%', "%%"))
+}
+
 /// Renders a hardened `systemd --user` unit (`UMask=0077`, `NoNewPrivileges=yes`,
-/// `PrivateTmp=yes`, `Restart=on-failure`, `RestartSec=5`).
+/// `PrivateTmp=yes`, `Restart=on-failure`, `RestartSec=5`, plus `ConditionPathExists=` for
+/// `hogman-hostd.service` so `hostd` does not crash-loop before owner approval).
 pub fn render_systemd_unit(kind: ServiceKind, program_args: &[String]) -> anyhow::Result<String> {
     if program_args.is_empty() {
         bail!("systemd ExecStart arguments must not be empty");
@@ -80,11 +107,27 @@ pub fn render_systemd_unit(kind: ServiceKind, program_args: &[String]) -> anyhow
     let exec_start = escaped_parts.join(" ");
     let desc = kind.description();
 
+    let condition_line = if kind == ServiceKind::Hostd {
+        let cfg_arg = program_args
+            .windows(2)
+            .find(|pair| pair[0] == "--config")
+            .map(|pair| pair[1].as_str());
+        if let Some(cfg_path) = cfg_arg {
+            let escaped_cfg = escape_systemd_condition_path("ConditionPathExists", cfg_path)?;
+            format!("ConditionPathExists={escaped_cfg}\n")
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
     Ok(format!(
         "[Unit]\n\
          Description={desc}\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
+         {condition_line}\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -108,7 +151,7 @@ enum SystemdAvailability {
 
 fn run_systemctl(runner: &dyn CommandRunner, args: &[&str]) -> io::Result<CmdOutput> {
     let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    runner.run(SYSTEMCTL_PROGRAM, &owned)
+    runner.run(resolve_systemctl_program(), &owned)
 }
 
 fn check_systemd_user_available(
@@ -202,6 +245,7 @@ pub(super) fn install(
     let program_args = build_service_program_args(env, req, &verified_bin)?;
     let unit_contents = render_systemd_unit(req.kind, &program_args)?;
     let path = unit_path(env, req.kind)?;
+    let wants_path = wants_symlink_path(env, req.kind)?;
     let unit_name = systemd_unit_name(req.kind);
 
     atomic_write_verified_file(&path, unit_contents.as_bytes(), 0o644, 0o755)?;
@@ -246,6 +290,7 @@ pub(super) fn install(
         platform: ServicePlatform::Systemd,
         label: unit_name.to_owned(),
         unit_path: path.display().to_string(),
+        wants_symlink_path: Some(wants_path.display().to_string()),
         binary_path: verified_bin.display().to_string(),
         started: true,
         note,
@@ -402,6 +447,68 @@ pub(super) fn restart(
     Ok(format!("Restarted systemd user service {unit_name}."))
 }
 
+/// Safely removes `<unit_dir>/default.target.wants/<unit_name>` if present, strictly verifying
+/// that `default.target.wants` is a user-owned non-symlink directory and the target itself is a
+/// user-owned symlink (B6).
+fn remove_verified_wants_symlink(wants_path: &Path) -> anyhow::Result<bool> {
+    let Some(wants_dir) = wants_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(false);
+    };
+    let dir_meta = match std::fs::symlink_metadata(wants_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        bail!(
+            "refusing to unlink '{}': parent '{}' is a symlink or not a directory",
+            wants_path.display(),
+            wants_dir.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if dir_meta.uid() != expected_uid {
+            bail!(
+                "refusing to unlink '{}': directory '{}' is owned by UID {} (expected {expected_uid})",
+                wants_path.display(),
+                wants_dir.display(),
+                dir_meta.uid()
+            );
+        }
+    }
+
+    match std::fs::symlink_metadata(wants_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to unlink '{}': expected a systemd wants symlink",
+                    wants_path.display()
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let expected_uid =
+                    crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+                if meta.uid() != expected_uid {
+                    bail!(
+                        "refusing to unlink symlink '{}' owned by UID {} (expected {expected_uid})",
+                        wants_path.display(),
+                        meta.uid()
+                    );
+                }
+            }
+            std::fs::remove_file(wants_path)?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub(super) fn uninstall(
     env: &ServiceEnv,
     runner: &dyn CommandRunner,
@@ -409,22 +516,89 @@ pub(super) fn uninstall(
 ) -> anyhow::Result<ServiceUninstallOutcome> {
     let unit_name = systemd_unit_name(kind);
     let path = unit_path(env, kind)?;
-    let systemd_ok =
-        matches!(check_systemd_user_available(env, runner), SystemdAvailability::Available);
+    let wants_path = wants_symlink_path(env, kind)?;
+
+    let availability = check_systemd_user_available(env, runner);
+    let systemd_ok = matches!(availability, SystemdAvailability::Available);
+    let mut warnings: Vec<String> = Vec::new();
+    let mut disable_succeeded = false;
 
     if systemd_ok {
-        let _ = run_systemctl(runner, &["--user", "disable", "--now", unit_name]);
-    }
-    let removed = remove_verified_regular_file(&path)?;
-    if systemd_ok {
-        let _ = run_systemctl(runner, &["--user", "daemon-reload"]);
+        match run_systemctl(runner, &["--user", "disable", "--now", unit_name]) {
+            Ok(out) if out.success => {
+                disable_succeeded = true;
+            }
+            Ok(out) => {
+                let msg = out.stderr.trim();
+                let detail = if msg.is_empty() {
+                    format!("exit code {:?}", out.exit_code)
+                } else {
+                    msg.to_owned()
+                };
+                warnings.push(format!(
+                    "systemctl --user disable --now {unit_name} failed ({detail}); removed unit/wants files directly"
+                ));
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "failed executing systemctl --user disable --now {unit_name} ({err}); removed unit/wants files directly"
+                ));
+            }
+        }
     }
 
+    let removed_wants = remove_verified_wants_symlink(&wants_path)?;
+    let removed_unit = remove_verified_regular_file(&path)?;
+    let removed = removed_unit || removed_wants;
+
+    if let SystemdAvailability::Unavailable(reason) = availability
+        && removed
+    {
+        warnings.push(format!(
+            "systemd --user bus unavailable ({reason}); removed unit/wants files directly without stopping any running process via systemctl"
+        ));
+    }
+
+    if systemd_ok {
+        match run_systemctl(runner, &["--user", "daemon-reload"]) {
+            Ok(out) if out.success => {}
+            Ok(out) => {
+                let msg = out.stderr.trim();
+                warnings.push(format!(
+                    "systemctl --user daemon-reload failed: {}",
+                    if msg.is_empty() { "non-zero exit" } else { msg }
+                ));
+            }
+            Err(err) => {
+                warnings.push(format!("failed executing systemctl --user daemon-reload: {err}"));
+            }
+        }
+    }
+
+    let mut removed_paths = Vec::new();
+    if removed_unit {
+        removed_paths.push(path.display().to_string());
+    }
+    if removed_wants {
+        removed_paths.push(wants_path.display().to_string());
+    }
     let detail = if removed {
-        format!("disabled and removed {}", path.display())
-    } else {
+        let joined = removed_paths.join(" and ");
+        if disable_succeeded && warnings.is_empty() {
+            format!("disabled and removed {joined}")
+        } else {
+            format!("removed {joined} (warning: {})", warnings.join("; "))
+        }
+    } else if warnings.is_empty() {
         format!("already absent ({})", path.display())
+    } else {
+        format!(
+            "already absent ({}; warning: {})",
+            path.display(),
+            warnings.join("; ")
+        )
     };
+
     Ok(ServiceUninstallOutcome {
         kind,
         platform: ServicePlatform::Systemd,
@@ -432,5 +606,6 @@ pub(super) fn uninstall(
         unit_path: path.display().to_string(),
         removed,
         detail,
+        warnings,
     })
 }

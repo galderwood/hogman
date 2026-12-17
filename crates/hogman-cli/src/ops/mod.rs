@@ -54,8 +54,8 @@ pub use cert_status::{
     poll_share_cert_status, sanitize_cert_status_error, sanitize_rate_limit_scope,
 };
 pub use directory::{
-    AddShareOutcome, ListedShare, PublishDirectoryOutcome, RemoveShareOutcome, add_share,
-    list_shares, publish_directory, remove_share,
+    AddShareOutcome, ListedShare, PublishDirectoryOutcome, RemoveShareOutcome, SetPenRelaysOutcome,
+    add_share, list_shares, publish_directory, remove_share, set_pen_relays,
 };
 pub use host_shares::{
     PublishHostShareOutcome, PublishHostShareRequest, PublishShareTarget, RemoveHostShareOutcome,
@@ -254,27 +254,34 @@ pub fn canonical_relay_url_str(url: &Url) -> String {
     }
 }
 
-/// Filters and deduplicates validated HTTPS DNS relay URLs suitable for embedding inside an
-/// owner-signed [`hogman_dag::DirectorySnapshot::allowed_relay_urls`] (`L4`).
+/// Strictly validates and deduplicates HTTPS DNS relay URLs for embedding inside an
+/// owner-signed [`hogman_dag::DirectorySnapshot::allowed_relay_urls`] (`L4`, `D-56`).
 ///
-/// Local loopback test relays (`http://127.0.0.1:...` / raw IP literals) are skipped here so
-/// local E2E test relays keep working without failing `hogman_dag::validate_relay_url`.
-pub fn collect_directory_relay_urls(relays: &[Url]) -> Vec<String> {
+/// Fails closed (zero silent drops or truncation) if `relays.len() > MAX_DIRECTORY_RELAY_URLS` (8),
+/// if any URL fails [`hogman_dag::validate_relay_url`], or if duplicate URLs exist after
+/// case/trailing-slash normalization.
+pub fn collect_directory_relay_urls(relays: &[Url]) -> anyhow::Result<Vec<String>> {
+    if relays.len() > hogman_dag::MAX_DIRECTORY_RELAY_URLS {
+        bail!(
+            "too many relay URLs: got {}, maximum allowed is {}",
+            relays.len(),
+            hogman_dag::MAX_DIRECTORY_RELAY_URLS
+        );
+    }
     let mut seen = std::collections::BTreeSet::new();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(relays.len());
     for url in relays {
         let s = canonical_relay_url_str(url);
-        if hogman_dag::validate_relay_url(&s).is_ok() {
-            let norm = s.trim_end_matches('/').to_owned();
-            if seen.insert(norm) {
-                out.push(s);
-                if out.len() >= hogman_dag::MAX_DIRECTORY_RELAY_URLS {
-                    break;
-                }
-            }
+        hogman_dag::validate_relay_url(&s)
+            .with_context(|| format!("invalid owner-signed relay URL {s:?}"))?;
+        let norm = s.to_ascii_lowercase();
+        let norm = norm.trim_end_matches('/').to_owned();
+        if !seen.insert(norm) {
+            bail!("duplicate relay URL {s:?}");
         }
+        out.push(s);
     }
-    out
+    Ok(out)
 }
 
 /// Prioritizes an advisory `pinned_relay_url` hint ONLY when it is already a member of the

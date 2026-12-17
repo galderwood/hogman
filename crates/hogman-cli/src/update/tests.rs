@@ -17,11 +17,16 @@ use data_encoding::BASE64;
 use tokio::net::TcpListener;
 use url::Url;
 
-use super::download::{apply_update, check_for_update, platform_asset_name, validate_releases_base_url};
+use super::download::{
+    apply_update, check_for_update, cleanup_stale_windows_backups, platform_asset_name,
+    refresh_windows_native_host_copy_if_present, validate_redirect_target,
+    validate_releases_base_url,
+};
 use super::verifier::{
     MAX_MANIFEST_BYTES, ML_DSA_87_SIG_LEN, PINNED_ED25519_SPKI_B64, PINNED_MLDSA87_PUB_B64,
-    RELEASE_SIG_CONTEXT, ReleaseKeyring, build_v2_ed25519_message, parse_ed25519_spki_b64,
-    parse_mldsa87_pub_b64, verify_sha256_bytes,
+    PROMOTE_SIG_CONTEXT, RELEASE_SIG_CONTEXT, ReleaseKeyring, build_v2_ed25519_message,
+    build_v2_promote_ed25519_message, parse_ed25519_spki_b64, parse_mldsa87_pub_b64,
+    parse_semver, validate_release_version, verify_promotion_statement, verify_sha256_bytes,
 };
 use super::{read_update_serial, write_update_serial};
 
@@ -67,6 +72,11 @@ impl EphemeralSigner {
         self.ed.sign(&msg).as_ref().to_vec()
     }
 
+    fn sign_ed25519_promote_v2(&self, promo: &[u8]) -> Vec<u8> {
+        let msg = build_v2_promote_ed25519_message(promo);
+        self.ed.sign(&msg).as_ref().to_vec()
+    }
+
     fn sign_ed25519_v1_raw(&self, manifest: &[u8]) -> Vec<u8> {
         self.ed.sign(manifest).as_ref().to_vec()
     }
@@ -84,6 +94,39 @@ impl EphemeralSigner {
         )
         .into_bytes()
     }
+}
+
+fn build_promotion(
+    tag: &str,
+    serial: u64,
+    manifest_bytes: &[u8],
+    decision_ref: &str,
+    staging_signoff_ref: &str,
+    cutover_decision_ref: &str,
+) -> Vec<u8> {
+    let manifest_sha = hex::encode(digest(&SHA256, manifest_bytes).as_ref());
+    format!(
+        "hogman-client-promote-v2\nversion={tag}\nserial={serial}\nsha256sums_sha256={manifest_sha}\ndecision_ref={decision_ref}\nstaging_signoff_ref={staging_signoff_ref}\ncutover_decision_ref={cutover_decision_ref}\n"
+    )
+    .into_bytes()
+}
+
+fn insert_signed_promotion(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    signer: &EphemeralSigner,
+    tag: &str,
+    serial: u64,
+    manifest_bytes: &[u8],
+) {
+    let promo = build_promotion(tag, serial, manifest_bytes, "D-90", "#4064", "D-99");
+    let ed_sig = signer.sign_ed25519_promote_v2(&promo);
+    let pq_env = signer.sign_mldsa87_env(&promo, PROMOTE_SIG_CONTEXT);
+    files.insert(format!("download/{tag}/hogman-PROMOTION"), promo);
+    files.insert(format!("download/{tag}/hogman-PROMOTION.sig"), ed_sig);
+    files.insert(
+        format!("download/{tag}/hogman-PROMOTION.ml-dsa-87.sig"),
+        pq_env,
+    );
 }
 
 fn build_manifest(version: &str, serial: u64, files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -466,12 +509,16 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
 
     let mut files = BTreeMap::new();
     files.insert("latest/download/latest".to_owned(), b"2.0.1\n".to_vec());
-    files.insert("download/v2.0.1/hogman-SHA256SUMS".to_owned(), manifest_v2);
+    files.insert(
+        "download/v2.0.1/hogman-SHA256SUMS".to_owned(),
+        manifest_v2.clone(),
+    );
     files.insert("download/v2.0.1/hogman-SHA256SUMS.sig".to_owned(), ed_v2);
     files.insert(
         "download/v2.0.1/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
         pq_v2,
     );
+    insert_signed_promotion(&mut files, &signer, "v2.0.1", 500, &manifest_v2);
     files.insert(format!("download/v2.0.1/{asset}"), new_bin_v2.clone());
 
     // Also host an older serial=400 release v2.0.0 to test anti-rollback rejection!
@@ -489,6 +536,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
         "download/v2.0.0/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
         signer.sign_mldsa87_env(&manifest_old, RELEASE_SIG_CONTEXT),
     );
+    insert_signed_promotion(&mut files, &signer, "v2.0.0", 400, &manifest_old);
     files.insert(format!("download/v2.0.0/{asset}"), old_bin);
 
     // Also host a checksum-tampered release v2.0.2 (serial=600) where served binary != manifest SHA!
@@ -505,6 +553,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
         "download/v2.0.2/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
         signer.sign_mldsa87_env(&manifest_tampered, RELEASE_SIG_CONTEXT),
     );
+    insert_signed_promotion(&mut files, &signer, "v2.0.2", 600, &manifest_tampered);
     files.insert(format!("download/v2.0.2/{asset}"), b"WRONG BYTES".to_vec());
 
     // Also host a redirect to an untrusted external host (SSRF attempt) under v2.0.3!
@@ -521,6 +570,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
         "download/v2.0.3/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
         signer.sign_mldsa87_env(&manifest_ssrf, RELEASE_SIG_CONTEXT),
     );
+    insert_signed_promotion(&mut files, &signer, "v2.0.3", 700, &manifest_ssrf);
     let mut redirects = BTreeMap::new();
     redirects.insert(
         format!("download/v2.0.3/{asset}"),
@@ -625,9 +675,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
 
 #[tokio::test]
 async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_serial_race() {
-    use super::download::parse_semver;
-
-    // 1. Strict SemVer 2.0 precedence & parser edge cases.
+    // 1. Strict SemVer 2.0 precedence & parser edge cases (parse_semver fails closed!).
     let ordered = [
         "1.0.0-alpha",
         "1.0.0-alpha.1",
@@ -643,8 +691,8 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
         "2.1.0",
     ];
     for pair in ordered.windows(2) {
-        let a = parse_semver(pair[0]).unwrap_or_else(|| panic!("parse {}", pair[0]));
-        let b = parse_semver(pair[1]).unwrap_or_else(|| panic!("parse {}", pair[1]));
+        let a = parse_semver(pair[0]).unwrap_or_else(|e| panic!("parse {}: {e}", pair[0]));
+        let b = parse_semver(pair[1]).unwrap_or_else(|e| panic!("parse {}: {e}", pair[1]));
         assert!(a < b, "expected {} < {}", pair[0], pair[1]);
     }
     assert_eq!(
@@ -652,9 +700,14 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
         parse_semver("2.0.0+other.99").unwrap(),
         "+build metadata must be ignored for SemVer 2.0 precedence"
     );
-    assert!(parse_semver("02.0.0").is_none());
-    assert!(parse_semver("2.0.0-01").is_none());
-    assert!(parse_semver("2.0.0+").is_none());
+    assert!(parse_semver("02.0.0").is_err());
+    assert!(parse_semver("2.0.0-01").is_err());
+    assert!(parse_semver("2.0.0+").is_err());
+    assert!(validate_release_version("02.0.0").is_err());
+    assert!(validate_release_version("2.0.0-01").is_err());
+    assert!(validate_release_version("2.0.0+build").is_err());
+    assert!(validate_release_version("v2.0.0").is_err());
+    validate_release_version("2.0.0-alpha.0").expect("valid release version passes");
 
     // 2. Cold-start (no update_serial file!) SemVer downgrade & same-version tests.
     let signer = EphemeralSigner::generate();
@@ -689,6 +742,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
         "download/v2.0.0/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
         signer.sign_mldsa87_env(&manifest_v200, RELEASE_SIG_CONTEXT),
     );
+    insert_signed_promotion(&mut files, &signer, "v2.0.0", 400, &manifest_v200);
     files.insert(format!("download/v2.0.0/{asset}"), bin_v200);
 
     let bin_v220 = b"#!/bin/sh\necho signed-v2.2.0\n".to_vec();
@@ -705,6 +759,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
         "download/v2.2.0/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
         signer.sign_mldsa87_env(&manifest_v220, RELEASE_SIG_CONTEXT),
     );
+    insert_signed_promotion(&mut files, &signer, "v2.2.0", 600, &manifest_v220);
     files.insert(format!("download/v2.2.0/{asset}"), bin_v220.clone());
 
     let base_url = spawn_mock_release_server(MockReleaseServerState {
@@ -739,12 +794,27 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
     assert_eq!(std::fs::read(&target_bin).unwrap(), installed_bytes);
     assert_eq!(read_update_serial(&state_dir).unwrap(), 0);
 
-    // 2b. Cold-start (update_serial absent => 0): v2.0.0 with signed v2.0.0 reports up_to_date without overwriting!
+    // 2b. Cold-start (update_serial absent => 0): v2.0.0 with signed v2.0.0 reports up_to_date
+    //     without overwriting binary, AND `apply_update` pins the serial watermark (400)!
     let chk_eq = check_for_update(&state_dir, Some(&base_url), Some("v2.0.0"), "2.0.0", &signer.keyring)
         .await
         .expect("cold-start same-version check_for_update must succeed");
     assert!(chk_eq.up_to_date);
     assert!(!chk_eq.updated);
+    assert_eq!(
+        read_update_serial(&state_dir).unwrap(),
+        0,
+        "--check-only must stay read-only"
+    );
+
+    // Malformed installed version MUST return an error (never silently skip downgrade check!).
+    assert!(
+        check_for_update(&state_dir, Some(&base_url), Some("v2.0.0"), "not-a-semver", &signer.keyring)
+            .await
+            .is_err(),
+        "malformed current_version must fail closed"
+    );
+
     let app_eq = apply_update(
         &state_dir,
         &target_bin,
@@ -758,7 +828,11 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
     assert!(app_eq.up_to_date);
     assert!(!app_eq.updated);
     assert_eq!(std::fs::read(&target_bin).unwrap(), installed_bytes);
-    assert_eq!(read_update_serial(&state_dir).unwrap(), 0);
+    assert_eq!(
+        read_update_serial(&state_dir).unwrap(),
+        400,
+        "fresh install up-to-date apply_update MUST pin update_serial watermark"
+    );
 
     // 2c. Legitimate upgrade v2.1.0 -> v2.2.0 succeeds under single exclusive state lock!
     let up = apply_update(
@@ -794,6 +868,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
         "download/v2.3.0/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
         signer.sign_mldsa87_env(&manifest_v230, RELEASE_SIG_CONTEXT),
     );
+    insert_signed_promotion(&mut race_files, &signer, "v2.3.0", 700, &manifest_v230);
     race_files.insert(format!("download/v2.3.0/{asset}"), bin_v230);
 
     race_files.insert("download/v2.4.0/hogman-SHA256SUMS".to_owned(), manifest_v240.clone());
@@ -805,6 +880,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
         "download/v2.4.0/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
         signer.sign_mldsa87_env(&manifest_v240, RELEASE_SIG_CONTEXT),
     );
+    insert_signed_promotion(&mut race_files, &signer, "v2.4.0", 800, &manifest_v240);
     race_files.insert(format!("download/v2.4.0/{asset}"), bin_v240.clone());
 
     let started_v230_dl = Arc::new(tokio::sync::Notify::new());
@@ -900,6 +976,337 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
         "lower-serial update MUST NOT overwrite higher-serial binary"
     );
     assert_eq!(read_update_serial(&state_dir).unwrap(), 800);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn c1_signed_promotion_statement_verification_and_domain_separation() {
+    let signer = EphemeralSigner::generate();
+    let asset = platform_asset_name().unwrap();
+    let bin = b"#!/bin/sh\necho promoted-v2.0.5\n".to_vec();
+    let manifest = build_manifest("2.0.5", 900, &[(asset, &bin)]);
+
+    // 1. Valid promotion statement passes.
+    let valid_promo = build_promotion("v2.0.5", 900, &manifest, "D-90", "#4064", "D-99");
+    let valid_ed = signer.sign_ed25519_promote_v2(&valid_promo);
+    let valid_pq = signer.sign_mldsa87_env(&valid_promo, PROMOTE_SIG_CONTEXT);
+    let verified = verify_promotion_statement(
+        &valid_promo,
+        &valid_ed,
+        &valid_pq,
+        &manifest,
+        "v2.0.5",
+        900,
+        &signer.keyring,
+    )
+    .expect("valid signed promotion statement must verify");
+    assert_eq!(verified.version, "v2.0.5");
+    assert_eq!(verified.serial, 900);
+    assert_eq!(verified.decision_ref, "D-90");
+    assert_eq!(verified.staging_signoff_ref, "#4064");
+    assert_eq!(verified.cutover_decision_ref, "D-99");
+
+    // 2. Release-context signature (`hogman-client-release-v2`) replayed as promotion MUST fail closed!
+    let rel_ed = signer.sign_ed25519_v2(&valid_promo);
+    let rel_pq = signer.sign_mldsa87_env(&valid_promo, RELEASE_SIG_CONTEXT);
+    assert!(
+        verify_promotion_statement(
+            &valid_promo,
+            &rel_ed,
+            &valid_pq,
+            &manifest,
+            "v2.0.5",
+            900,
+            &signer.keyring,
+        )
+        .is_err(),
+        "release-context Ed25519 sig replayed as promotion MUST fail closed"
+    );
+    assert!(
+        verify_promotion_statement(
+            &valid_promo,
+            &valid_ed,
+            &rel_pq,
+            &manifest,
+            "v2.0.5",
+            900,
+            &signer.keyring,
+        )
+        .is_err(),
+        "release-context ML-DSA-87 sig replayed as promotion MUST fail closed"
+    );
+
+    // 3. Mismatched manifest hash, serial, version MUST fail closed!
+    assert!(
+        verify_promotion_statement(
+            &valid_promo,
+            &valid_ed,
+            &valid_pq,
+            b"other manifest bytes",
+            "v2.0.5",
+            900,
+            &signer.keyring,
+        )
+        .is_err(),
+        "mismatched manifest SHA-256 MUST fail closed"
+    );
+    assert!(
+        verify_promotion_statement(
+            &valid_promo,
+            &valid_ed,
+            &valid_pq,
+            &manifest,
+            "v2.0.5",
+            901,
+            &signer.keyring,
+        )
+        .is_err(),
+        "mismatched serial MUST fail closed"
+    );
+    assert!(
+        verify_promotion_statement(
+            &valid_promo,
+            &valid_ed,
+            &valid_pq,
+            &manifest,
+            "v2.0.6",
+            900,
+            &signer.keyring,
+        )
+        .is_err(),
+        "mismatched version MUST fail closed"
+    );
+
+    // 4. decision_ref == cutover_decision_ref MUST fail closed even if dual-signed!
+    let eq_refs_promo = build_promotion("v2.0.5", 900, &manifest, "D-99", "#4064", "D-99");
+    let eq_ed = signer.sign_ed25519_promote_v2(&eq_refs_promo);
+    let eq_pq = signer.sign_mldsa87_env(&eq_refs_promo, PROMOTE_SIG_CONTEXT);
+    let eq_err = verify_promotion_statement(
+        &eq_refs_promo,
+        &eq_ed,
+        &eq_pq,
+        &manifest,
+        "v2.0.5",
+        900,
+        &signer.keyring,
+    )
+    .expect_err("decision_ref == cutover_decision_ref MUST fail closed");
+    assert!(eq_err.to_string().contains("must differ"), "{eq_err}");
+
+    // 5. CR/LF smuggling MUST fail closed!
+    let crlf_promo = String::from_utf8(valid_promo.clone())
+        .unwrap()
+        .replace('\n', "\r\n")
+        .into_bytes();
+    assert!(
+        verify_promotion_statement(
+            &crlf_promo,
+            &signer.sign_ed25519_promote_v2(&crlf_promo),
+            &signer.sign_mldsa87_env(&crlf_promo, PROMOTE_SIG_CONTEXT),
+            &manifest,
+            "v2.0.5",
+            900,
+            &signer.keyring,
+        )
+        .is_err(),
+        "CRLF promotion statement MUST fail closed"
+    );
+
+    // 6. Unpromoted prerelease (missing hogman-PROMOTION) MUST fail closed in both check_for_update and apply_update!
+    let dir = temp_dir("c1-unpromoted");
+    let state_dir = dir.join("state");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let target_bin = bin_dir.join("hogman");
+    std::fs::write(&target_bin, b"#!/bin/sh\necho old\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut files = BTreeMap::new();
+    files.insert("latest/download/latest".to_owned(), b"2.0.5\n".to_vec());
+    files.insert("download/v2.0.5/hogman-SHA256SUMS".to_owned(), manifest.clone());
+    files.insert(
+        "download/v2.0.5/hogman-SHA256SUMS.sig".to_owned(),
+        signer.sign_ed25519_v2(&manifest),
+    );
+    files.insert(
+        "download/v2.0.5/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
+        signer.sign_mldsa87_env(&manifest, RELEASE_SIG_CONTEXT),
+    );
+    files.insert(format!("download/v2.0.5/{asset}"), bin);
+    let base_url = spawn_mock_release_server(MockReleaseServerState {
+        files,
+        redirects: BTreeMap::new(),
+    })
+    .await;
+
+    let chk_err = check_for_update(&state_dir, Some(&base_url), None, "2.0.0", &signer.keyring)
+        .await
+        .expect_err("unpromoted prerelease without hogman-PROMOTION MUST fail check_for_update");
+    assert!(chk_err.to_string().contains("hogman-PROMOTION"), "{chk_err}");
+
+    let app_err = apply_update(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        None,
+        "2.0.0",
+        &signer.keyring,
+    )
+    .await
+    .expect_err("unpromoted prerelease without hogman-PROMOTION MUST fail apply_update");
+    assert!(app_err.to_string().contains("hogman-PROMOTION"), "{app_err}");
+    assert_eq!(std::fs::read(&target_bin).unwrap(), b"#!/bin/sh\necho old\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn redirect_policy_lookalike_downgrade_hop_cap_oversized_body_and_windows_helpers() {
+    // 1. Direct redirect policy checks: lookalike host, https->http downgrade, >5 hops, valid CDN.
+    assert!(
+        validate_redirect_target(
+            "github.com",
+            false,
+            0,
+            &Url::parse("https://github.com.evil.example/malware").unwrap()
+        )
+        .is_err(),
+        "lookalike host github.com.evil.example MUST be rejected"
+    );
+    assert!(
+        validate_redirect_target(
+            "github.com",
+            false,
+            0,
+            &Url::parse("http://github.com/galderwood/hogman/releases/download/v2.0.1/bin").unwrap()
+        )
+        .is_err(),
+        "https -> http downgrade redirect MUST be rejected even for github.com"
+    );
+    assert!(
+        validate_redirect_target(
+            "github.com",
+            false,
+            5,
+            &Url::parse("https://objects.githubusercontent.com/asset").unwrap()
+        )
+        .is_err(),
+        "> 5 redirect hops MUST be rejected"
+    );
+    validate_redirect_target(
+        "github.com",
+        false,
+        4,
+        &Url::parse("https://objects.githubusercontent.com/asset").unwrap(),
+    )
+    .expect("allowed GitHub CDN host within 5 hops passes");
+
+    // 2. Live mock server tests: lookalike redirect, >5 hop redirect chain, oversized manifest body!
+    let signer = EphemeralSigner::generate();
+    let asset = platform_asset_name().unwrap();
+    let dir = temp_dir("redirect-and-body");
+    let state_dir = dir.join("state");
+
+    let mut files = BTreeMap::new();
+    let mut redirects = BTreeMap::new();
+
+    // 2a. Lookalike host redirect on manifest fetch.
+    redirects.insert(
+        "download/v2.1.0/hogman-SHA256SUMS".to_owned(),
+        "https://github.com.evil.example/hogman-SHA256SUMS".to_owned(),
+    );
+
+    // 2b. Oversized manifest (> MAX_MANIFEST_BYTES = 256 KiB).
+    files.insert(
+        "download/v2.1.1/hogman-SHA256SUMS".to_owned(),
+        vec![b'x'; MAX_MANIFEST_BYTES + 1024],
+    );
+
+    let base_url = spawn_mock_release_server(MockReleaseServerState { files, redirects }).await;
+
+    let lookalike_err =
+        check_for_update(&state_dir, Some(&base_url), Some("v2.1.0"), "2.0.0", &signer.keyring)
+            .await
+            .expect_err("lookalike host redirect must fail closed");
+    assert!(
+        lookalike_err.to_string().contains("hogman-SHA256SUMS"),
+        "{lookalike_err}"
+    );
+
+    let oversize_err =
+        check_for_update(&state_dir, Some(&base_url), Some("v2.1.1"), "2.0.0", &signer.keyring)
+            .await
+            .expect_err("oversized manifest response body must fail closed");
+    assert!(
+        oversize_err.to_string().contains("exceeds limit")
+            || oversize_err.to_string().contains("exceeded maximum limit"),
+        "{oversize_err}"
+    );
+
+    // 2c. Live 6-hop redirect loop on the same loopback host -> exceeds MAX_REDIRECT_HOPS (5)!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hop_addr = listener.local_addr().unwrap();
+    let hop_base = Url::parse(&format!("http://{hop_addr}/releases")).unwrap();
+    let mut hop_redirects = BTreeMap::new();
+    hop_redirects.insert(
+        "download/v2.1.2/hogman-SHA256SUMS".to_owned(),
+        format!("http://{hop_addr}/releases/hop/1"),
+    );
+    for i in 1..=6 {
+        hop_redirects.insert(
+            format!("hop/{i}"),
+            format!("http://{hop_addr}/releases/hop/{}", i + 1),
+        );
+    }
+    let hop_app = Router::new()
+        .route("/releases/{*path}", get(serve_mock_release))
+        .with_state(Arc::new(MockReleaseServerState {
+            files: BTreeMap::new(),
+            redirects: hop_redirects,
+        }));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, hop_app).await;
+    });
+    let hop_err =
+        check_for_update(&state_dir, Some(&hop_base), Some("v2.1.2"), "2.0.0", &signer.keyring)
+            .await
+            .expect_err(">5 redirect hops must fail closed");
+    assert!(
+        hop_err.to_string().contains("hogman-SHA256SUMS"),
+        "{hop_err}"
+    );
+
+    // 3. Stale Windows `.hogman-old-*.exe` backup cleanup & native-host copy refresh helpers!
+    let win_parent = dir.join("win-bin");
+    std::fs::create_dir_all(&win_parent).unwrap();
+    let stale_old = win_parent.join(".hogman-old-deadbeef.exe");
+    let unrelated = win_parent.join("keep-me.exe");
+    std::fs::write(&stale_old, b"stale").unwrap();
+    std::fs::write(&unrelated, b"keep").unwrap();
+    cleanup_stale_windows_backups(&win_parent);
+    assert!(!stale_old.exists(), "stale .hogman-old-*.exe must be removed");
+    assert!(unrelated.exists(), "unrelated executable must stay intact");
+
+    let win_state = dir.join("win-state");
+    let win_nh_dir = win_state.join("bin");
+    std::fs::create_dir_all(&win_nh_dir).unwrap();
+    let nh_copy = win_nh_dir.join("hogman-native-host.exe");
+    std::fs::write(&nh_copy, b"old-native-host").unwrap();
+    let updated_bin = win_parent.join("hogman.exe");
+    let updated_bytes = b"new-updated-hogman-binary";
+    std::fs::write(&updated_bin, updated_bytes).unwrap();
+    let expected_sha: [u8; 32] = digest(&SHA256, updated_bytes).as_ref().try_into().unwrap();
+    let refreshed =
+        refresh_windows_native_host_copy_if_present(&win_state, &updated_bin, &expected_sha)
+            .expect("refresh native-host copy succeeds");
+    assert!(refreshed);
+    assert_eq!(std::fs::read(&nh_copy).unwrap(), updated_bytes);
+    let _ = asset;
 
     let _ = std::fs::remove_dir_all(&dir);
 }

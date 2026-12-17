@@ -30,7 +30,7 @@ use crate::native_host::{
 };
 use crate::service::{
     CommandRunner, create_dir_all_with_mode, path_to_safe_utf8, resolve_clean_absolute_path,
-    verify_executable_binary,
+    strip_windows_verbatim_prefix, verify_executable_binary,
 };
 
 /// Supported desktop browser families for Native Messaging host registration.
@@ -155,7 +155,7 @@ impl BrowserSetupEnv {
                 NATIVE_HOST_LAUNCHER_NAME.to_owned()
             }
         };
-        Ok(abs_state.join("bin").join(bin_name))
+        Ok(strip_windows_verbatim_prefix(&abs_state.join("bin").join(bin_name)))
     }
 }
 
@@ -271,12 +271,13 @@ pub(crate) fn install_native_host_launcher(
         std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700))?;
     }
 
-    let canon_bin_dir = std::fs::canonicalize(&bin_dir).unwrap_or(bin_dir);
+    let canon_bin_dir =
+        strip_windows_verbatim_prefix(&std::fs::canonicalize(&bin_dir).unwrap_or(bin_dir));
     let launcher_name = match env.platform {
         BrowserPlatform::Windows => format!("{NATIVE_HOST_LAUNCHER_NAME}.exe"),
         BrowserPlatform::MacOs | BrowserPlatform::Linux => NATIVE_HOST_LAUNCHER_NAME.to_owned(),
     };
-    let launcher_path = canon_bin_dir.join(&launcher_name);
+    let launcher_path = strip_windows_verbatim_prefix(&canon_bin_dir.join(&launcher_name));
     let _ = path_to_safe_utf8("native-host launcher", &launcher_path)?;
 
     verify_replaceable_launcher(&launcher_path)?;
@@ -501,7 +502,8 @@ pub(crate) fn inspect_manifest_file(
         return (true, false, "manifest type is not 'stdio'".to_owned());
     }
     let manifest_bin = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let expected_str = expected_launcher.to_string_lossy();
+    let expected_clean = strip_windows_verbatim_prefix(expected_launcher);
+    let expected_str = expected_clean.to_string_lossy();
     if manifest_bin != expected_str {
         return (
             true,
@@ -516,15 +518,42 @@ pub(crate) fn inspect_manifest_file(
     let Some(items) = val.get(list_key).and_then(|v| v.as_array()) else {
         return (true, false, format!("missing '{list_key}' array"));
     };
-    if items.is_empty()
-        || items
+    let mut actual_entries = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(s) = item.as_str() else {
+            return (
+                true,
+                false,
+                format!("non-string entry in '{list_key}'"),
+            );
+        };
+        if s.is_empty() || s.contains('*') {
+            return (
+                true,
+                false,
+                format!("invalid or wildcard entries in '{list_key}'"),
+            );
+        }
+        actual_entries.push(s.to_owned());
+    }
+    let official = AllowedOrigins::official();
+    let expected_entries: Vec<String> = match format {
+        ManifestFormat::Chrome => official
+            .chrome_ids()
             .iter()
-            .any(|v| v.as_str().is_none_or(|s| s.contains('*') || s.is_empty()))
-    {
+            .map(|id| format!("chrome-extension://{id}/"))
+            .collect(),
+        ManifestFormat::Firefox => official.firefox_ids().to_vec(),
+    };
+    let actual_set: std::collections::BTreeSet<&str> =
+        actual_entries.iter().map(String::as_str).collect();
+    let expected_set: std::collections::BTreeSet<&str> =
+        expected_entries.iter().map(String::as_str).collect();
+    if actual_entries.len() != expected_entries.len() || actual_set != expected_set {
         return (
             true,
             false,
-            format!("invalid or wildcard entries in '{list_key}'"),
+            format!("'{list_key}' does not match the official Hogman extension allowlist"),
         );
     }
     (true, true, "registered (V2 verified)".to_owned())

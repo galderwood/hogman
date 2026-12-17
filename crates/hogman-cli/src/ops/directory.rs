@@ -3,6 +3,7 @@
 
 use anyhow::bail;
 use serde::Serialize;
+use url::Url;
 
 use hogman_dag::names::{ShareLabel, validate_subpen_slug};
 use hogman_dag::{
@@ -26,6 +27,18 @@ use super::{
 pub struct PublishDirectoryOutcome {
     pub group_id: GroupId,
     pub pen_slug: String,
+    pub owner_epoch: u64,
+    pub gmk_epoch: u64,
+    pub dir_seq: u64,
+    pub registry_synced: bool,
+}
+
+/// Result of updating and signing a pen's owner-authoritative relay URL allowlist (`L4`).
+#[derive(Debug, Clone, Serialize)]
+pub struct SetPenRelaysOutcome {
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub owner_signed_relay_urls: Vec<String>,
     pub owner_epoch: u64,
     pub gmk_epoch: u64,
     pub dir_seq: u64,
@@ -106,7 +119,73 @@ pub async fn publish_directory(
     .await
 }
 
+/// Strictly validates `relays` (zero silent drops or truncation), updates the pen's
+/// owner-signed `DirectorySnapshot.allowed_relay_urls` (or clears it when `relays` is empty),
+/// signs and publishes the updated `SignedDirectorySnapshot`, and persists `owner_signed_relay_urls`.
+pub async fn set_pen_relays(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    relays: &[Url],
+    offline: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<SetPenRelaysOutcome> {
+    let dir_relay_urls = collect_directory_relay_urls(relays)?;
+    let rec = resolve_pen(store, pen_slug)?.clone();
+    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let (state, client_opt) =
+        sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+    let mut dir = hydrated.snapshot;
+    dir.allowed_relay_urls = dir_relay_urls.clone();
+    let published = publish_directory_with_state_inner(
+        store,
+        keychain,
+        &state,
+        client_opt.as_ref(),
+        &sk_owner,
+        dir,
+        hydrated.dir_seq,
+        true,
+    )
+    .await?;
+
+    Ok(SetPenRelaysOutcome {
+        group_id: published.group_id,
+        pen_slug: published.pen_slug,
+        owner_signed_relay_urls: dir_relay_urls,
+        owner_epoch: published.owner_epoch,
+        gmk_epoch: published.gmk_epoch,
+        dir_seq: published.dir_seq,
+        registry_synced: published.registry_synced,
+    })
+}
+
 pub(super) async fn publish_directory_with_state(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    state: &AuthorityState,
+    client_opt: Option<&RegistryClient>,
+    sk_owner: &Ed25519SecretKey,
+    snapshot: DirectorySnapshot,
+    min_base_dir_seq: u64,
+) -> anyhow::Result<PublishDirectoryOutcome> {
+    publish_directory_with_state_inner(
+        store,
+        keychain,
+        state,
+        client_opt,
+        sk_owner,
+        snapshot,
+        min_base_dir_seq,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_directory_with_state_inner(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     state: &AuthorityState,
@@ -114,6 +193,7 @@ pub(super) async fn publish_directory_with_state(
     sk_owner: &Ed25519SecretKey,
     mut snapshot: DirectorySnapshot,
     min_base_dir_seq: u64,
+    explicit_relay_update: bool,
 ) -> anyhow::Result<PublishDirectoryOutcome> {
     if state.is_frozen() {
         bail!("cannot publish directory while pen is frozen pending RotateOwner");
@@ -148,14 +228,14 @@ pub(super) async fn publish_directory_with_state(
         snapshot.pen_slug_binding = Some(fresh_binding);
     }
 
-    // L4: Populate owner-signed HTTPS relay URLs in DirectorySnapshot whenever available.
-    if snapshot.allowed_relay_urls.is_empty() {
-        let candidate_relays = if !rec.owner_signed_relay_urls.is_empty() {
-            &rec.owner_signed_relay_urls
-        } else {
-            &rec.allowed_relay_urls
-        };
-        snapshot.allowed_relay_urls = collect_directory_relay_urls(candidate_relays);
+    // L4 (B3): Sign ONLY explicitly owner-authenticated `rec.owner_signed_relay_urls` — NEVER
+    // fall back to unsigned registry `rec.allowed_relay_urls` (prevents relay laundering).
+    if !explicit_relay_update
+        && snapshot.allowed_relay_urls.is_empty()
+        && !rec.owner_signed_relay_urls.is_empty()
+    {
+        snapshot.allowed_relay_urls =
+            collect_directory_relay_urls(&rec.owner_signed_relay_urls)?;
     }
 
     let local_seq = if (rec.owner_epoch, rec.gmk_epoch) == (state.owner_epoch(), state.gmk_epoch())
@@ -206,7 +286,12 @@ pub(super) async fn publish_directory_with_state(
         if let Some(ref b) = published_binding {
             updated_rec.pen_slug_binding = Some(b.clone());
         }
-        if !owner_signed_relays.is_empty() {
+        if explicit_relay_update {
+            updated_rec.owner_signed_relay_urls = owner_signed_relays.clone();
+            if !owner_signed_relays.is_empty() {
+                updated_rec.allowed_relay_urls = owner_signed_relays;
+            }
+        } else if !owner_signed_relays.is_empty() {
             updated_rec.owner_signed_relay_urls = owner_signed_relays.clone();
             updated_rec.allowed_relay_urls = owner_signed_relays;
         }

@@ -302,7 +302,7 @@ pub(super) async fn run_doctor_cmd(
 ) -> anyhow::Result<()> {
     let (service_env, browser_setup_env) = if ctx.using_default_state_dir {
         (
-            Some(ServiceEnv::from_system(ctx.state_dir.clone(), false)),
+            Some(ServiceEnv::from_system(ctx.state_dir.clone())),
             Some(BrowserSetupEnv::from_system(ctx.state_dir.clone())),
         )
     } else {
@@ -429,7 +429,7 @@ pub async fn run_native_host_multicall(raw_args: &[OsString]) -> anyhow::Result<
         parsed_args.push(s.to_owned());
     }
 
-    let allowed = AllowedOrigins::official();
+    let allowed = AllowedOrigins::for_runtime()?;
     let _verified_origin = verify_browser_caller_origin(&parsed_args, &allowed)?;
 
     let state_dir = match std::env::var_os("HOGMAN_STATE_DIR").filter(|v| !v.is_empty()) {
@@ -488,7 +488,7 @@ pub(super) async fn run_native_host(
     let skip_origin_check = false;
 
     if !skip_origin_check {
-        let allowed = AllowedOrigins::official();
+        let allowed = AllowedOrigins::for_runtime()?;
         let _verified_origin = verify_browser_caller_origin(&raw_origin_args, &allowed)?;
     }
 

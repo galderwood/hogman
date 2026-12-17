@@ -512,4 +512,41 @@ fn official_extension_allowlist_and_caller_origin_verification_fail_closed() {
     assert!(firefox_native_manifest_json(abs_bin, &[]).is_err());
     assert!(firefox_native_manifest_json(abs_bin, &["*"]).is_err());
     assert!(firefox_native_manifest_json(Path::new("relative/hogman-native-host"), OFFICIAL_FIREFOX_EXTENSION_IDS).is_err());
+
+    // Windows verbatim prefix `\\?\` is stripped cleanly in Chrome and Firefox manifest `path`.
+    let win_verbatim = Path::new(r"\\?\C:\ProgramData\hogman\bin\hogman-native-host.exe");
+    let win_chrome: serde_json::Value = serde_json::from_str(
+        &chrome_native_manifest_json(win_verbatim, OFFICIAL_CHROME_EXTENSION_IDS).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        win_chrome["path"],
+        r"C:\ProgramData\hogman\bin\hogman-native-host.exe"
+    );
+    let win_ff: serde_json::Value = serde_json::from_str(
+        &firefox_native_manifest_json(win_verbatim, OFFICIAL_FIREFOX_EXTENSION_IDS).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        win_ff["path"],
+        r"C:\ProgramData\hogman\bin\hogman-native-host.exe"
+    );
+
+    // Debug/test `HOGMAN_DEV_EXT_IDS` parser accepts valid Chrome + Firefox IDs and rejects wildcards.
+    let dev_allowed = AllowedOrigins::from_dev_env_str(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, hogman-browser-staging@pens.staging.example",
+    )
+    .expect("valid dev env IDs parse");
+    assert!(
+        dev_allowed
+            .chrome_ids()
+            .contains(&"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned())
+    );
+    assert!(
+        dev_allowed
+            .firefox_ids()
+            .contains(&"hogman-browser-staging@pens.staging.example".to_owned())
+    );
+    assert!(AllowedOrigins::from_dev_env_str("*").is_err());
+    assert!(AllowedOrigins::from_dev_env_str("not-valid").is_err());
 }

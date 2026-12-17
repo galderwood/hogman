@@ -59,10 +59,17 @@ pub fn run_post_enrollment_setup(
             },
         ) {
             Ok(ServiceInstallOutcome::Installed {
-                label, unit_path, ..
+                label,
+                unit_path,
+                wants_symlink_path,
+                ..
             }) => {
+                let extra = match wants_symlink_path {
+                    Some(wants) => format!(", wants symlink: {wants}"),
+                    None => String::new(),
+                };
                 report.info_lines.push(format!(
-                    "Background service installed: {label} ({unit_path}) — manage with `hogman service status|stop|uninstall`."
+                    "Background service installed: {label} ({unit_path}{extra}) — manage with `hogman service status|stop|uninstall`."
                 ));
             }
             Ok(ServiceInstallOutcome::Skipped { hint, .. }) => {
@@ -88,10 +95,17 @@ pub fn run_post_enrollment_setup(
                 },
             ) {
                 Ok(ServiceInstallOutcome::Installed {
-                    label, unit_path, ..
+                    label,
+                    unit_path,
+                    wants_symlink_path,
+                    ..
                 }) => {
+                    let extra = match wants_symlink_path {
+                        Some(wants) => format!(", wants symlink: {wants}"),
+                        None => String::new(),
+                    };
                     report.info_lines.push(format!(
-                        "Background service installed: {label} ({unit_path}) — manage with `hogman service status --hostd|stop --hostd|uninstall --hostd`."
+                        "Background service installed: {label} ({unit_path}{extra}) — manage with `hogman service status --hostd|stop --hostd|uninstall --hostd`."
                     ));
                 }
                 Ok(ServiceInstallOutcome::Skipped { hint, .. }) => {
@@ -178,7 +192,7 @@ pub(super) fn maybe_auto_setup_after_enrollment(
     } else {
         None
     };
-    let svc_env = ServiceEnv::from_system(ctx.state_dir.clone(), false);
+    let svc_env = ServiceEnv::from_system(ctx.state_dir.clone());
     let browser_env = BrowserSetupEnv::from_system(ctx.state_dir.clone());
     let runner = SystemCommandRunner;
     let run_browser = install_daemon && !no_browser_setup;
@@ -210,7 +224,7 @@ pub(super) fn maybe_auto_setup_after_enrollment(
 }
 
 pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::Result<()> {
-    let env = ServiceEnv::from_system(ctx.state_dir.clone(), !ctx.using_default_state_dir);
+    let env = ServiceEnv::from_system(ctx.state_dir.clone());
     let runner = SystemCommandRunner;
 
     match action {
@@ -242,6 +256,7 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
                     ServiceInstallOutcome::Installed {
                         label,
                         unit_path,
+                        wants_symlink_path,
                         started,
                         note,
                         ..
@@ -256,6 +271,9 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
                             "{verb} {} service ({label}) at {unit_path}. Manage with: hogman service status{flag} | stop{flag} | uninstall{flag}",
                             kind.service_name()
                         );
+                        if let Some(wants) = wants_symlink_path {
+                            println!("  Wants symlink: {wants}");
+                        }
                         if let Some(msg) = note {
                             println!("Note: {msg}");
                         }

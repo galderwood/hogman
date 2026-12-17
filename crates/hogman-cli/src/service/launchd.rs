@@ -197,6 +197,7 @@ pub(super) fn install(
         platform: ServicePlatform::Launchd,
         label: label.to_owned(),
         unit_path: path_str,
+        wants_symlink_path: None,
         binary_path: verified_bin.display().to_string(),
         started: true,
         note,
@@ -348,5 +349,6 @@ pub(super) fn uninstall(
         unit_path: path.display().to_string(),
         removed,
         detail,
+        warnings: Vec::new(),
     })
 }

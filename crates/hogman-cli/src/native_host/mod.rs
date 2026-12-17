@@ -83,21 +83,30 @@ pub enum NativeHostError {
     Io(#[from] io::Error),
 }
 
-fn validate_manifest_binary_path(binary_path: &Path) -> Result<&str, NativeHostError> {
-    let path_str = binary_path.to_str().ok_or_else(|| {
+fn is_absolute_manifest_path_str(path: &Path, path_str: &str) -> bool {
+    if path.is_absolute() {
+        return true;
+    }
+    let b = path_str.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+fn validate_manifest_binary_path(binary_path: &Path) -> Result<String, NativeHostError> {
+    let clean = crate::service::strip_windows_verbatim_prefix(binary_path);
+    let path_str = clean.to_str().ok_or_else(|| {
         NativeHostError::InvalidSnapshot(
             "native messaging host binary path must be valid UTF-8".to_owned(),
         )
     })?;
     if path_str.is_empty()
-        || !binary_path.is_absolute()
+        || !is_absolute_manifest_path_str(&clean, path_str)
         || path_str.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err(NativeHostError::InvalidSnapshot(format!(
             "native messaging host binary path must be an absolute path without control characters (got {path_str:?})"
         )));
     }
-    Ok(path_str)
+    Ok(path_str.to_owned())
 }
 
 /// Generates a Chrome/Chromium/Brave/Edge/Arc/Vivaldi Native Messaging manifest JSON for

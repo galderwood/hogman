@@ -113,13 +113,11 @@ pub async fn kick_device(
     {
         dir_snap.pen_slug_binding = Some(binding);
     }
-    if dir_snap.allowed_relay_urls.is_empty() {
-        let candidates = if !rec.owner_signed_relay_urls.is_empty() {
-            &rec.owner_signed_relay_urls
-        } else {
-            &rec.allowed_relay_urls
-        };
-        dir_snap.allowed_relay_urls = super::collect_directory_relay_urls(candidates);
+    // L4 (B3): Sign ONLY owner-authenticated `rec.owner_signed_relay_urls` (never launder unsigned
+    // registry `rec.allowed_relay_urls` into the owner-signed DirectorySnapshot).
+    if dir_snap.allowed_relay_urls.is_empty() && !rec.owner_signed_relay_urls.is_empty() {
+        dir_snap.allowed_relay_urls =
+            super::collect_directory_relay_urls(&rec.owner_signed_relay_urls)?;
     }
 
     let new_gmk = Gmk::generate()?;

@@ -217,9 +217,9 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Built unpacked-only staging extensions for *.{suffix} (never publish):")
         print(f"  Chrome:  {chrome_dir}")
         print(f"  Firefox: {firefox_dir} (id: hogman-browser-staging@{suffix})")
-        print("Load into a separate browser profile and explicitly register the ID:")
-        print("  ~/hogman browser-setup --chrome-id <32-char-unpacked-id>")
-        print(f"  ~/hogman browser-setup --firefox-id hogman-browser-staging@{suffix}")
+        print("Load into a separate browser profile using a debug build of hogman (register ID + set HOGMAN_DEV_EXT_IDS):")
+        print("  hogman browser-setup --chrome-id <32-char-unpacked-id>   # + HOGMAN_DEV_EXT_IDS=<32-char-unpacked-id>")
+        print(f"  hogman browser-setup --firefox-id hogman-browser-staging@{suffix}   # + HOGMAN_DEV_EXT_IDS=hogman-browser-staging@{suffix}")
         return
 
     DIST.mkdir(parents=True, exist_ok=True)

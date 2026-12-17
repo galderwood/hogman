@@ -170,7 +170,7 @@ pub(super) fn install(
             &req.allowed_origins,
         )?;
         let manifest_path = target.manifest_path();
-        atomic_write_verified_file(&manifest_path, manifest_json.as_bytes(), 0o644, 0o755)?;
+        atomic_write_verified_file(&manifest_path, manifest_json.as_bytes(), 0o644, 0o700)?;
         registered.push(RegisteredBrowserEntry {
             browser: target.browser,
             display_name: target.browser.display_name().to_owned(),

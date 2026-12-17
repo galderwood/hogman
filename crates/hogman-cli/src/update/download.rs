@@ -1,7 +1,7 @@
 //! Safe HTTPS download, host-allowlisted redirects, streaming SHA-256 verification,
 //! and atomic self-binary replacement for `hogman update` (`M3`, `#4330`).
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,157 +12,21 @@ use serde::Serialize;
 use subtle::ConstantTimeEq;
 use url::Url;
 
-use crate::service::verify_executable_binary;
+use crate::service::{verify_executable_binary, verify_windows_staging_dir_acl};
 
 use super::verifier::{
-    MAX_BINARY_BYTES, MAX_MANIFEST_BYTES, MAX_SIG_BYTES, ReleaseKeyring, VerifiedReleaseManifest,
-    validate_release_version,
+    MAX_BINARY_BYTES, MAX_MANIFEST_BYTES, MAX_PROMOTION_BYTES, MAX_SIG_BYTES, ReleaseKeyring,
+    VerifiedReleaseManifest, parse_semver, validate_release_version, verify_promotion_statement,
 };
 use super::{
     ensure_update_serial_not_symlink, read_update_serial, read_update_serial_unlocked,
     write_update_serial_unlocked,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PreReleaseIdent {
-    Numeric(String),
-    AlphaNum(String),
-}
-
-impl Ord for PreReleaseIdent {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        match (self, other) {
-            (Self::Numeric(a), Self::Numeric(b)) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
-            (Self::Numeric(_), Self::AlphaNum(_)) => Ordering::Less,
-            (Self::AlphaNum(_), Self::Numeric(_)) => Ordering::Greater,
-            (Self::AlphaNum(a), Self::AlphaNum(b)) => a.cmp(b),
-        }
-    }
-}
-
-impl PartialOrd for PreReleaseIdent {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Strict SemVer 2.0.0 representation (optional leading `v`, `MAJOR.MINOR.PATCH`, optional
-/// `-pre` precedence identifiers; `+build` metadata validated and ignored for precedence).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SemVer {
-    major: u64,
-    minor: u64,
-    patch: u64,
-    pre: Vec<PreReleaseIdent>,
-}
-
-impl Ord for SemVer {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        self.major
-            .cmp(&other.major)
-            .then_with(|| self.minor.cmp(&other.minor))
-            .then_with(|| self.patch.cmp(&other.patch))
-            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                (false, false) => {
-                    for (a, b) in self.pre.iter().zip(other.pre.iter()) {
-                        let ord = a.cmp(b);
-                        if ord != Ordering::Equal {
-                            return ord;
-                        }
-                    }
-                    self.pre.len().cmp(&other.pre.len())
-                }
-            })
-    }
-}
-
-impl PartialOrd for SemVer {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn parse_semver_core_num(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if s.len() > 1 && s.starts_with('0') {
-        return None;
-    }
-    s.parse::<u64>().ok()
-}
-
-/// Parses a strict SemVer 2.0.0 string (accepting an optional leading `v`).
-pub(super) fn parse_semver(raw: &str) -> Option<SemVer> {
-    let trimmed = raw.trim();
-    let without_v = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    let core_and_pre = if let Some((head, build)) = without_v.split_once('+') {
-        if build.is_empty() {
-            return None;
-        }
-        for ident in build.split('.') {
-            if ident.is_empty()
-                || !ident
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
-                return None;
-            }
-        }
-        head
-    } else {
-        without_v
-    };
-    let (core, pre_opt) = match core_and_pre.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (core_and_pre, None),
-    };
-    let mut core_parts = core.split('.');
-    let major = parse_semver_core_num(core_parts.next()?)?;
-    let minor = parse_semver_core_num(core_parts.next()?)?;
-    let patch = parse_semver_core_num(core_parts.next()?)?;
-    if core_parts.next().is_some() {
-        return None;
-    }
-    let mut pre = Vec::new();
-    if let Some(pre_str) = pre_opt {
-        if pre_str.is_empty() {
-            return None;
-        }
-        for ident in pre_str.split('.') {
-            if ident.is_empty()
-                || !ident
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
-                return None;
-            }
-            if ident.bytes().all(|b| b.is_ascii_digit()) {
-                if ident.len() > 1 && ident.starts_with('0') {
-                    return None;
-                }
-                pre.push(PreReleaseIdent::Numeric(ident.to_owned()));
-            } else {
-                pre.push(PreReleaseIdent::AlphaNum(ident.to_owned()));
-            }
-        }
-    }
-    Some(SemVer {
-        major,
-        minor,
-        patch,
-        pre,
-    })
-}
-
-/// Evaluates anti-rollback serial watermark + SemVer 2.0 anti-downgrade rules, returning
+/// Evaluates anti-rollback serial watermark + strict SemVer 2.0 anti-downgrade rules, returning
 /// `Ok(true)` when already up to date, `Ok(false)` when an upgrade should proceed, or `Err`
-/// on serial rollback/replay or SemVer downgrade (including cold-start `last_seen_serial == 0`).
+/// on serial rollback/replay, malformed SemVer (never silently skipped), or SemVer downgrade
+/// (including cold-start `last_seen_serial == 0`).
 fn evaluate_update_eligibility(
     verified_version: &str,
     verified_serial: u64,
@@ -174,28 +38,16 @@ fn evaluate_update_eligibility(
             "release rollback detected: manifest serial {verified_serial} < persisted serial watermark {last_seen_serial}"
         );
     }
-    let parsed_pair = parse_semver(verified_version).zip(parse_semver(current_version));
-    if let Some((ref verified_sv, ref current_sv)) = parsed_pair
-        && verified_sv < current_sv
-    {
+    let verified_sv = parse_semver(verified_version)
+        .with_context(|| format!("invalid manifest release version {verified_version:?}"))?;
+    let current_sv = parse_semver(current_version)
+        .with_context(|| format!("invalid installed version {current_version:?}"))?;
+    if verified_sv < current_sv {
         bail!(
             "release rollback/downgrade detected: manifest version '{verified_version}' < installed version '{current_version}'"
         );
     }
-    let versions_equal = match parsed_pair {
-        Some((verified_sv, current_sv)) => verified_sv == current_sv,
-        None => {
-            let v_norm = verified_version
-                .trim()
-                .strip_prefix('v')
-                .unwrap_or(verified_version.trim());
-            let c_norm = current_version
-                .trim()
-                .strip_prefix('v')
-                .unwrap_or(current_version.trim());
-            v_norm == c_norm
-        }
-    };
+    let versions_equal = verified_sv == current_sv;
     if verified_serial == last_seen_serial {
         if versions_equal {
             return Ok(true);
@@ -277,8 +129,50 @@ pub fn validate_releases_base_url(url: &Url) -> anyhow::Result<()> {
     }
 }
 
+pub(super) fn validate_redirect_target(
+    base_host: &str,
+    allow_loopback_http: bool,
+    hops_so_far: usize,
+    next: &Url,
+) -> Result<(), String> {
+    if hops_so_far >= MAX_REDIRECT_HOPS {
+        return Err("too many redirects while downloading release asset".to_owned());
+    }
+    if !next.username().is_empty() || next.password().is_some() {
+        return Err("refusing redirect URL containing userinfo credentials".to_owned());
+    }
+    let Some(host) = next.host_str() else {
+        return Err("refusing redirect URL without host".to_owned());
+    };
+    let host_lc = host.to_ascii_lowercase();
+    let scheme = next.scheme();
+    let scheme_ok = match scheme {
+        "https" => true,
+        "http" if allow_loopback_http => {
+            crate::state::is_loopback_control_plane_host(next) && host_lc == base_host
+        }
+        _ => false,
+    };
+    if !scheme_ok {
+        return Err(format!(
+            "refusing redirect to disallowed scheme/origin '{scheme}'"
+        ));
+    }
+    let host_allowed = host_lc == base_host
+        || GITHUB_ALLOWED_REDIRECT_HOSTS
+            .iter()
+            .any(|allowed| host_lc == *allowed);
+    if !host_allowed {
+        return Err(format!(
+            "refusing redirect to untrusted host '{host_lc}' (outside release host allowlist)"
+        ));
+    }
+    Ok(())
+}
+
 /// Builds a hardened `reqwest::Client` whose redirect policy enforces the strict host allowlist
-/// and forbids any `https:// -> http://` downgrade.
+/// and forbids any `https:// -> http://` downgrade, using an idle read timeout (`30s`) instead
+/// of a fixed total timeout so slow connections do not abort active downloads prematurely.
 pub fn build_update_http_client(base_url: &Url) -> anyhow::Result<reqwest::Client> {
     validate_releases_base_url(base_url)?;
     let base_host = base_url
@@ -297,46 +191,21 @@ pub fn build_update_http_client(base_url: &Url) -> anyhow::Result<reqwest::Clien
     };
 
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
-            return attempt.error("too many redirects while downloading release asset");
+        match validate_redirect_target(
+            &base_host,
+            allow_loopback_http,
+            attempt.previous().len(),
+            attempt.url(),
+        ) {
+            Ok(()) => attempt.follow(),
+            Err(msg) => attempt.error(msg),
         }
-        let next = attempt.url();
-        if !next.username().is_empty() || next.password().is_some() {
-            return attempt.error("refusing redirect URL containing userinfo credentials");
-        }
-        let Some(host) = next.host_str() else {
-            return attempt.error("refusing redirect URL without host");
-        };
-        let host_lc = host.to_ascii_lowercase();
-        let scheme = next.scheme().to_owned();
-        let scheme_ok = match scheme.as_str() {
-            "https" => true,
-            "http" if allow_loopback_http => {
-                crate::state::is_loopback_control_plane_host(next) && host_lc == base_host
-            }
-            _ => false,
-        };
-        if !scheme_ok {
-            return attempt.error(format!(
-                "refusing redirect to disallowed scheme/origin '{scheme}'"
-            ));
-        }
-        let host_allowed = host_lc == base_host
-            || GITHUB_ALLOWED_REDIRECT_HOSTS
-                .iter()
-                .any(|allowed| host_lc == *allowed);
-        if !host_allowed {
-            return attempt.error(format!(
-                "refusing redirect to untrusted host '{host_lc}' (outside release host allowlist)"
-            ));
-        }
-        attempt.follow()
     });
 
     reqwest::Client::builder()
         .redirect(policy)
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120))
+        .read_timeout(Duration::from_secs(30))
         .user_agent(format!("hogman/{}", crate::CRATE_VERSION))
         .build()
         .context("failed building update HTTP client")
@@ -437,6 +306,40 @@ async fn fetch_and_verify_manifest(
         &pq_env,
         Some(expected_ver.as_str()),
     )?;
+
+    // C1: Unconditionally require dual-signed `hogman-PROMOTION` statement binding this exact
+    // manifest hash, version tag, and serial under `hogman-client-promote-v2` so an attacker who
+    // flips `--latest` on an unpromoted prerelease cannot trick `hogman update`.
+    let promo_url = join_release_url(base_url, &format!("download/{tag}/hogman-PROMOTION"))?;
+    let promo_ed_url =
+        join_release_url(base_url, &format!("download/{tag}/hogman-PROMOTION.sig"))?;
+    let promo_pq_url = join_release_url(
+        base_url,
+        &format!("download/{tag}/hogman-PROMOTION.ml-dsa-87.sig"),
+    )?;
+
+    let promo_bytes =
+        fetch_bounded_bytes(client, &promo_url, MAX_PROMOTION_BYTES, "hogman-PROMOTION").await?;
+    let promo_ed_sig =
+        fetch_bounded_bytes(client, &promo_ed_url, MAX_SIG_BYTES, "hogman-PROMOTION.sig").await?;
+    let promo_pq_env = fetch_bounded_bytes(
+        client,
+        &promo_pq_url,
+        MAX_SIG_BYTES,
+        "hogman-PROMOTION.ml-dsa-87.sig",
+    )
+    .await?;
+
+    verify_promotion_statement(
+        &promo_bytes,
+        &promo_ed_sig,
+        &promo_pq_env,
+        &manifest_bytes,
+        &tag,
+        verified.serial,
+        keyring,
+    )?;
+
     Ok((tag, verified))
 }
 
@@ -521,11 +424,28 @@ pub async fn apply_update(
         current_version,
         last_seen_serial,
     )? {
+        // Fresh install (`last_seen_serial == 0`): pin the verified release serial watermark
+        // immediately even when `verified.version == current_version` so future rollbacks fail closed.
+        let mut reported_prev_serial = last_seen_serial;
+        if last_seen_serial == 0 {
+            crate::state::ensure_private_dir(state_dir)?;
+            let _lock = crate::state::acquire_state_lock_exclusive(state_dir)?;
+            let cur_serial = read_update_serial_unlocked(state_dir)?;
+            reported_prev_serial = cur_serial;
+            if cur_serial == 0 {
+                write_update_serial_unlocked(state_dir, verified.serial)?;
+            } else if verified.serial < cur_serial {
+                bail!(
+                    "release rollback detected: manifest serial {} < persisted serial watermark {cur_serial}",
+                    verified.serial
+                );
+            }
+        }
         return Ok(UpdateOutcome {
             current_version: current_version.to_owned(),
             available_version: verified.version,
             release_serial: verified.serial,
-            last_seen_serial,
+            last_seen_serial: reported_prev_serial,
             asset_name: asset_name.to_owned(),
             sha256: hex::encode(expected_sha),
             check_only: false,
@@ -574,6 +494,9 @@ async fn download_verify_and_commit_binary(
             verified_target.display()
         )
     })?;
+    // C2: On Windows, enforce owner SID + DACL security on the staging parent directory
+    // before creating temporary update files for atomic rename.
+    verify_windows_staging_dir_acl(parent)?;
 
     let mut resp = client
         .get(asset_url.clone())
@@ -661,7 +584,8 @@ async fn download_verify_and_commit_binary(
             );
         }
 
-        // Re-verify target is still not a symlink before atomic rename.
+        // Re-verify target is still not a symlink and re-hash the staged temp binary under
+        // `.state.lock` immediately before atomic rename (defeats TOCTOU staging tamper).
         let target_lmeta = std::fs::symlink_metadata(verified_target)?;
         if target_lmeta.file_type().is_symlink() || !target_lmeta.file_type().is_file() {
             bail!(
@@ -669,8 +593,22 @@ async fn download_verify_and_commit_binary(
                 verified_target.display()
             );
         }
+        verify_staged_file_sha256(&tmp_path, expected_sha256)?;
 
         replace_binary_atomic(&tmp_path, verified_target, parent)?;
+        #[cfg(windows)]
+        {
+            cleanup_stale_windows_backups(parent);
+            if let Err(err) = refresh_windows_native_host_copy_if_present(
+                state_dir,
+                verified_target,
+                expected_sha256,
+            ) {
+                tracing::warn!(
+                    "failed refreshing Windows hogman-native-host.exe copy after update: {err}"
+                );
+            }
+        }
         write_update_serial_unlocked(state_dir, new_serial)?;
         Ok(latest_serial)
     }
@@ -683,6 +621,121 @@ async fn download_verify_and_commit_binary(
             Err(err)
         }
     }
+}
+
+fn verify_staged_file_sha256(path: &Path, expected_sha256: &[u8; 32]) -> anyhow::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("failed opening staged binary '{}' for re-hash", path.display()))?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "refusing non-regular staged binary '{}'",
+            path.display()
+        );
+    }
+    let mut hasher = DigestContext::new(&SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total
+            .checked_add(n as u64)
+            .ok_or_else(|| anyhow::anyhow!("staged binary size overflow"))?;
+        if total > MAX_BINARY_BYTES {
+            bail!("staged binary exceeds maximum limit of {MAX_BINARY_BYTES} bytes");
+        }
+        hasher.update(&buf[..n]);
+    }
+    if total == 0 {
+        bail!("staged binary '{}' is empty", path.display());
+    }
+    let digest = hasher.finish();
+    if !bool::from(digest.as_ref().ct_eq(expected_sha256.as_slice())) {
+        bail!(
+            "staged binary SHA-256 mismatch before commit (expected {}, got {})",
+            hex::encode(expected_sha256),
+            hex::encode(digest.as_ref())
+        );
+    }
+    Ok(())
+}
+
+/// Best-effort cleanup of stale `.hogman-old-*.exe` backup binaries left behind from previous
+/// Windows in-use self-updates.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn cleanup_stale_windows_backups(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !(name_str.starts_with(".hogman-old-") && name_str.ends_with(".exe")) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Refreshes `<state_dir>/bin/hogman-native-host.exe` when present as a regular file copy on
+/// Windows so the browser Native Messaging launcher stays in sync with the updated `hogman.exe`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn refresh_windows_native_host_copy_if_present(
+    state_dir: &Path,
+    updated_binary: &Path,
+    expected_sha256: &[u8; 32],
+) -> anyhow::Result<bool> {
+    let bin_dir = state_dir.join("bin");
+    let native_host = bin_dir.join(format!("{}.exe", crate::native_host::NATIVE_HOST_LAUNCHER_NAME));
+    let meta = match std::fs::symlink_metadata(&native_host) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    verify_windows_staging_dir_acl(&bin_dir)?;
+
+    let mut rand_suffix = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut rand_suffix)
+        .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating native-host temp filename"))?;
+    let tmp_copy = bin_dir.join(format!(
+        ".hogman-native-host-update-{}.tmp",
+        hex::encode(rand_suffix)
+    ));
+    let copy_res: anyhow::Result<()> = (|| {
+        std::fs::copy(updated_binary, &tmp_copy)?;
+        verify_staged_file_sha256(&tmp_copy, expected_sha256)?;
+        replace_binary_atomic(&tmp_copy, &native_host, &bin_dir)?;
+        cleanup_stale_windows_backups(&bin_dir);
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        let _ = std::fs::remove_file(&tmp_copy);
+        return Err(err);
+    }
+    Ok(true)
 }
 
 #[cfg(unix)]
@@ -708,6 +761,7 @@ fn replace_binary_atomic(tmp_path: &Path, target: &Path, parent: &Path) -> anyho
 
 #[cfg(not(unix))]
 fn replace_binary_atomic(tmp_path: &Path, target: &Path, parent: &Path) -> anyhow::Result<()> {
+    cleanup_stale_windows_backups(parent);
     // On Windows a running executable cannot be overwritten directly, but it can be renamed aside.
     let mut rand_suffix = [0u8; 4];
     SystemRandom::new()

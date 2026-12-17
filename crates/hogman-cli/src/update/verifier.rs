@@ -1,5 +1,15 @@
 //! Strict-AND dual `Ed25519` (domain-separated) + FIPS 204 `ML-DSA-87` release manifest
-//! verifier and anti-rollback header parser (`M3`, `#4330`).
+//! and promotion-statement verifier and anti-rollback header parser (`M3`, `#4330`, `C1`).
+//!
+//! ## Manifest Freeze-Attack Deviation Note
+//!
+//! Static signed GitHub Releases (`hogman-SHA256SUMS` + `hogman-PROMOTION`) do not carry
+//! short-lived online timestamp/expiry headers (unlike TUF timestamp metadata), so an active
+//! network adversary or compromised GitHub mirror can withhold newer releases (freeze attack).
+//! Rollback, version downgrade, and unpromoted-prerelease substitution are prevented fail-closed
+//! by strict monotonic `# hogman-release-serial:` watermarks (`0600` `<state_dir>/update_serial`),
+//! strict SemVer 2.0 anti-downgrade comparison, and dual-signed `hogman-PROMOTION` attestations
+//! domain-separated under `hogman-client-promote-v2`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,6 +29,19 @@ pub const RELEASE_SIG_CONTEXT: &str = "hogman-client-release-v2";
 
 /// Exact prefix prepended to `manifest_bytes` before V2 `Ed25519` signing/verification.
 pub const RELEASE_ED25519_PREFIX: &[u8] = b"hogman-client-release-v2\n";
+
+/// Domain-separation context for Hogman V2 signed promotion statements (`C1`).
+///
+/// - `ML-DSA-87` uses this exact string as the FIPS 204 `ctx` parameter.
+/// - `Ed25519` signs `b"hogman-client-promote-v2\n" || promo_bytes` so a release-manifest
+///   signature (`hogman-client-release-v2`) can NEVER replay as a promotion attestation.
+pub const PROMOTE_SIG_CONTEXT: &str = "hogman-client-promote-v2";
+
+/// Exact prefix prepended to `promo_bytes` before V2 `Ed25519` promotion signing/verification.
+pub const PROMOTE_ED25519_PREFIX: &[u8] = b"hogman-client-promote-v2\n";
+
+/// Maximum permitted byte size of `hogman-PROMOTION` (`16 KiB`).
+pub const MAX_PROMOTION_BYTES: usize = 16 * 1024;
 
 /// Expected raw byte length of an Ed25519 signature.
 pub const ED25519_SIG_LEN: usize = 64;
@@ -120,6 +143,171 @@ pub struct VerifiedReleaseManifest {
     pub version: String,
     pub serial: u64,
     pub checksums: BTreeMap<String, [u8; 32]>,
+}
+
+/// Parsed, dual-signature-verified Hogman V2 promotion statement (`hogman-PROMOTION`, `C1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPromotionStatement {
+    pub version: String,
+    pub serial: u64,
+    pub sha256sums_sha256: String,
+    pub decision_ref: String,
+    pub staging_signoff_ref: String,
+    pub cutover_decision_ref: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreReleaseIdent {
+    Numeric(String),
+    AlphaNum(String),
+}
+
+impl Ord for PreReleaseIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+            (Self::Numeric(_), Self::AlphaNum(_)) => Ordering::Less,
+            (Self::AlphaNum(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::AlphaNum(a), Self::AlphaNum(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Strict SemVer 2.0.0 representation (optional leading `v`, `MAJOR.MINOR.PATCH`, optional
+/// `-pre` precedence identifiers; `+build` metadata validated and ignored for precedence).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<PreReleaseIdent>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        self.major
+            .cmp(&other.major)
+            .then_with(|| self.minor.cmp(&other.minor))
+            .then_with(|| self.patch.cmp(&other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    for (a, b) in self.pre.iter().zip(other.pre.iter()) {
+                        let ord = a.cmp(b);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    self.pre.len().cmp(&other.pre.len())
+                }
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver_core_num(s: &str) -> anyhow::Result<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("invalid numeric SemVer component {s:?}");
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        bail!("leading zero forbidden in SemVer component {s:?}");
+    }
+    s.parse::<u64>()
+        .with_context(|| format!("SemVer numeric component {s:?} out of range"))
+}
+
+/// Parses a strict SemVer 2.0.0 string (accepting an optional leading `v`), failing closed on
+/// any malformed version instead of silently skipping downgrade checks.
+pub(super) fn parse_semver(raw: &str) -> anyhow::Result<SemVer> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        bail!("invalid SemVer string {raw:?}");
+    }
+    let without_v = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let core_and_pre = if let Some((head, build)) = without_v.split_once('+') {
+        if build.is_empty() {
+            bail!("empty SemVer build metadata in {raw:?}");
+        }
+        for ident in build.split('.') {
+            if ident.is_empty()
+                || !ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                bail!("invalid SemVer build identifier {ident:?} in {raw:?}");
+            }
+        }
+        head
+    } else {
+        without_v
+    };
+    let (core, pre_opt) = match core_and_pre.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (core_and_pre, None),
+    };
+    let mut core_parts = core.split('.');
+    let major = parse_semver_core_num(
+        core_parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing major version in {raw:?}"))?,
+    )?;
+    let minor = parse_semver_core_num(
+        core_parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing minor version in {raw:?}"))?,
+    )?;
+    let patch = parse_semver_core_num(
+        core_parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing patch version in {raw:?}"))?,
+    )?;
+    if core_parts.next().is_some() {
+        bail!("too many dot-separated components in SemVer {raw:?}");
+    }
+    let mut pre = Vec::new();
+    if let Some(pre_str) = pre_opt {
+        if pre_str.is_empty() {
+            bail!("empty SemVer prerelease suffix in {raw:?}");
+        }
+        for ident in pre_str.split('.') {
+            if ident.is_empty()
+                || !ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                bail!("invalid SemVer prerelease identifier {ident:?} in {raw:?}");
+            }
+            if ident.bytes().all(|b| b.is_ascii_digit()) {
+                if ident.len() > 1 && ident.starts_with('0') {
+                    bail!("leading zero forbidden in numeric SemVer prerelease {ident:?}");
+                }
+                pre.push(PreReleaseIdent::Numeric(ident.to_owned()));
+            } else {
+                pre.push(PreReleaseIdent::AlphaNum(ident.to_owned()));
+            }
+        }
+    }
+    Ok(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
 }
 
 /// Pinned production (or test) dual-signature release verification keyring.
@@ -256,6 +444,80 @@ impl ReleaseKeyring {
         }
         Ok(parsed)
     }
+
+    /// Verifies BOTH the domain-separated V2 promotion Ed25519 signature
+    /// (`b"hogman-client-promote-v2\n" || promo_bytes`) AND the FIPS 204 ML-DSA-87 signature
+    /// (`ctx = "hogman-client-promote-v2"`) in strict AND mode, then strictly parses and binds
+    /// `hogman-PROMOTION` to `(expected_manifest_bytes, expected_version, expected_serial)`.
+    pub fn verify_promotion_statement(
+        &self,
+        promo_bytes: &[u8],
+        ed_sig: &[u8],
+        mldsa_sig: &[u8],
+        expected_manifest_bytes: &[u8],
+        expected_version: &str,
+        expected_serial: u64,
+    ) -> anyhow::Result<VerifiedPromotionStatement> {
+        if promo_bytes.is_empty() {
+            bail!("promotion statement is empty");
+        }
+        if promo_bytes.len() > MAX_PROMOTION_BYTES {
+            bail!(
+                "promotion statement exceeds maximum size of {MAX_PROMOTION_BYTES} bytes (got {})",
+                promo_bytes.len()
+            );
+        }
+        if ed_sig.len() != ED25519_SIG_LEN {
+            bail!(
+                "invalid Ed25519 promotion signature length {} (expected {ED25519_SIG_LEN})",
+                ed_sig.len()
+            );
+        }
+        if mldsa_sig.len() > MAX_SIG_BYTES {
+            bail!(
+                "ML-DSA-87 promotion signature envelope exceeds maximum size of {MAX_SIG_BYTES} bytes (got {})",
+                mldsa_sig.len()
+            );
+        }
+
+        // 1. Ed25519 domain-separated verification (`b"hogman-client-promote-v2\n" || promo_bytes`).
+        let ed_msg = build_v2_promote_ed25519_message(promo_bytes);
+        let mut ed_ok = false;
+        for raw_pk in &self.ed25519_keys {
+            let pk = UnparsedPublicKey::new(&ED25519, raw_pk);
+            if pk.verify(&ed_msg, ed_sig).is_ok() {
+                ed_ok = true;
+                break;
+            }
+        }
+        if !ed_ok {
+            bail!("Ed25519 V2 promotion signature verification failed against pinned keyring");
+        }
+
+        // 2. ML-DSA-87 FIPS 204 verification (`ctx = "hogman-client-promote-v2"`).
+        let pq_sig = parse_mldsa87_sig_envelope_with_context(mldsa_sig, PROMOTE_SIG_CONTEXT)?;
+        let mut pq_ok = false;
+        for verifier in &self.mldsa87_verifiers {
+            if verifier
+                .verify_with_context(promo_bytes, PROMOTE_SIG_CONTEXT.as_bytes(), &pq_sig)
+                .is_ok()
+            {
+                pq_ok = true;
+                break;
+            }
+        }
+        if !pq_ok {
+            bail!("ML-DSA-87 V2 promotion signature verification failed against pinned keyring");
+        }
+
+        // 3. Parse and strictly bind every canonical LF line.
+        parse_and_validate_promotion_statement(
+            promo_bytes,
+            expected_manifest_bytes,
+            expected_version,
+            expected_serial,
+        )
+    }
 }
 
 /// Builds the domain-separated V2 Ed25519 message `b"hogman-client-release-v2\n" || manifest`.
@@ -264,6 +526,213 @@ pub fn build_v2_ed25519_message(manifest_bytes: &[u8]) -> Vec<u8> {
     out.extend_from_slice(RELEASE_ED25519_PREFIX);
     out.extend_from_slice(manifest_bytes);
     out
+}
+
+/// Builds the domain-separated V2 promotion Ed25519 message
+/// `b"hogman-client-promote-v2\n" || promo_bytes` (`C1`).
+pub fn build_v2_promote_ed25519_message(promo_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PROMOTE_ED25519_PREFIX.len() + promo_bytes.len());
+    out.extend_from_slice(PROMOTE_ED25519_PREFIX);
+    out.extend_from_slice(promo_bytes);
+    out
+}
+
+/// Verifies a signed `hogman-PROMOTION` statement against `keyring` and binds it strictly to
+/// `(expected_manifest_bytes, expected_version, expected_serial)` (`C1`).
+pub fn verify_promotion_statement(
+    promo_bytes: &[u8],
+    ed_sig: &[u8],
+    mldsa_sig: &[u8],
+    expected_manifest_bytes: &[u8],
+    expected_version: &str,
+    expected_serial: u64,
+    keyring: &ReleaseKeyring,
+) -> anyhow::Result<VerifiedPromotionStatement> {
+    keyring.verify_promotion_statement(
+        promo_bytes,
+        ed_sig,
+        mldsa_sig,
+        expected_manifest_bytes,
+        expected_version,
+        expected_serial,
+    )
+}
+
+fn is_valid_decision_ref(s: &str) -> bool {
+    let Some(num) = s.strip_prefix("D-") else {
+        return false;
+    };
+    !num.is_empty() && !num.starts_with('0') && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_staging_signoff_ref(s: &str) -> bool {
+    let Some(num) = s.strip_prefix('#') else {
+        return false;
+    };
+    !num.is_empty() && !num.starts_with('0') && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_and_validate_promotion_statement(
+    promo_bytes: &[u8],
+    expected_manifest_bytes: &[u8],
+    expected_version: &str,
+    expected_serial: u64,
+) -> anyhow::Result<VerifiedPromotionStatement> {
+    if !promo_bytes.ends_with(b"\n") {
+        bail!("promotion statement must be LF-terminated");
+    }
+    if promo_bytes.contains(&b'\r') {
+        bail!("promotion statement must use strict LF line endings (CR forbidden)");
+    }
+    if promo_bytes
+        .iter()
+        .any(|&b| (b < 0x20 && b != b'\n') || b == 0x7f)
+    {
+        bail!("promotion statement contains forbidden control characters");
+    }
+    let text =
+        std::str::from_utf8(promo_bytes).context("promotion statement is not valid UTF-8")?;
+    let body = &text[..text.len() - 1];
+    let lines: Vec<&str> = body.split('\n').collect();
+    if lines.len() != 7 {
+        bail!(
+            "malformed promotion statement: expected 7 lines, got {}",
+            lines.len()
+        );
+    }
+    if lines[0] != PROMOTE_SIG_CONTEXT {
+        bail!(
+            "promotion statement header {:?} != expected {:?}",
+            lines[0],
+            PROMOTE_SIG_CONTEXT
+        );
+    }
+
+    let mut version: Option<String> = None;
+    let mut serial: Option<u64> = None;
+    let mut sha256sums_sha256: Option<String> = None;
+    let mut decision_ref: Option<String> = None;
+    let mut staging_signoff_ref: Option<String> = None;
+    let mut cutover_decision_ref: Option<String> = None;
+
+    for line in &lines[1..] {
+        if line.bytes().any(|b| b.is_ascii_whitespace()) {
+            bail!("promotion statement line contains forbidden whitespace: {line:?}");
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            bail!("malformed key=value line in promotion statement: {line:?}");
+        };
+        if v.is_empty() {
+            bail!("empty value for '{k}' in promotion statement");
+        }
+        match k {
+            "version" => {
+                let Some(ver_no_v) = v.strip_prefix('v') else {
+                    bail!("promotion statement version {v:?} must start with 'v'");
+                };
+                validate_release_version(ver_no_v)?;
+                if version.replace(v.to_owned()).is_some() {
+                    bail!("duplicate 'version' field in promotion statement");
+                }
+            }
+            "serial" => {
+                if v.starts_with('0') || !v.bytes().all(|b| b.is_ascii_digit()) {
+                    bail!("invalid 'serial' field {v:?} in promotion statement");
+                }
+                let parsed = v
+                    .parse::<u64>()
+                    .with_context(|| format!("invalid u64 serial {v:?} in promotion statement"))?;
+                if parsed == 0 {
+                    bail!("promotion statement serial must be > 0");
+                }
+                if serial.replace(parsed).is_some() {
+                    bail!("duplicate 'serial' field in promotion statement");
+                }
+            }
+            "sha256sums_sha256" => {
+                if v.len() != 64 || !v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    bail!("invalid 'sha256sums_sha256' in promotion statement (must be 64 lowercase hex chars)");
+                }
+                if sha256sums_sha256.replace(v.to_owned()).is_some() {
+                    bail!("duplicate 'sha256sums_sha256' field in promotion statement");
+                }
+            }
+            "decision_ref" => {
+                if !is_valid_decision_ref(v) {
+                    bail!("invalid 'decision_ref' {v:?} in promotion statement (expected ^D-[1-9][0-9]*$)");
+                }
+                if decision_ref.replace(v.to_owned()).is_some() {
+                    bail!("duplicate 'decision_ref' field in promotion statement");
+                }
+            }
+            "staging_signoff_ref" => {
+                if !is_valid_staging_signoff_ref(v) {
+                    bail!("invalid 'staging_signoff_ref' {v:?} in promotion statement (expected ^#[1-9][0-9]*$)");
+                }
+                if staging_signoff_ref.replace(v.to_owned()).is_some() {
+                    bail!("duplicate 'staging_signoff_ref' field in promotion statement");
+                }
+            }
+            "cutover_decision_ref" => {
+                if !is_valid_decision_ref(v) {
+                    bail!("invalid 'cutover_decision_ref' {v:?} in promotion statement (expected ^D-[1-9][0-9]*$)");
+                }
+                if cutover_decision_ref.replace(v.to_owned()).is_some() {
+                    bail!("duplicate 'cutover_decision_ref' field in promotion statement");
+                }
+            }
+            other => bail!("unexpected field '{other}' in promotion statement"),
+        }
+    }
+
+    let version = version.ok_or_else(|| anyhow::anyhow!("promotion statement missing 'version'"))?;
+    let serial = serial.ok_or_else(|| anyhow::anyhow!("promotion statement missing 'serial'"))?;
+    let sha256sums_sha256 = sha256sums_sha256
+        .ok_or_else(|| anyhow::anyhow!("promotion statement missing 'sha256sums_sha256'"))?;
+    let decision_ref =
+        decision_ref.ok_or_else(|| anyhow::anyhow!("promotion statement missing 'decision_ref'"))?;
+    let staging_signoff_ref = staging_signoff_ref
+        .ok_or_else(|| anyhow::anyhow!("promotion statement missing 'staging_signoff_ref'"))?;
+    let cutover_decision_ref = cutover_decision_ref
+        .ok_or_else(|| anyhow::anyhow!("promotion statement missing 'cutover_decision_ref'"))?;
+
+    if decision_ref == cutover_decision_ref {
+        bail!(
+            "promotion statement cutover_decision_ref ({cutover_decision_ref}) must differ from decision_ref ({decision_ref})"
+        );
+    }
+
+    let expected_tag = if expected_version.starts_with('v') {
+        expected_version.to_owned()
+    } else {
+        format!("v{expected_version}")
+    };
+    if version != expected_tag {
+        bail!(
+            "promotion statement version '{version}' does not match expected '{expected_tag}'"
+        );
+    }
+    if serial != expected_serial {
+        bail!(
+            "promotion statement serial {serial} does not match expected manifest serial {expected_serial}"
+        );
+    }
+
+    let actual_manifest_sha = hex::encode(digest(&SHA256, expected_manifest_bytes).as_ref());
+    if !bool::from(sha256sums_sha256.as_bytes().ct_eq(actual_manifest_sha.as_bytes())) {
+        bail!(
+            "promotion statement sha256sums_sha256 mismatch (promotion={sha256sums_sha256}, manifest={actual_manifest_sha})"
+        );
+    }
+
+    Ok(VerifiedPromotionStatement {
+        version,
+        serial,
+        sha256sums_sha256,
+        decision_ref,
+        staging_signoff_ref,
+        cutover_decision_ref,
+    })
 }
 
 /// Validates a 32-byte raw Ed25519 public key (rejecting small-order / invalid curve points).
@@ -317,13 +786,17 @@ pub fn parse_mldsa87_raw_pubkey(raw: &[u8]) -> anyhow::Result<PqdsaVerifier> {
         .map_err(|_| anyhow::anyhow!("aws-lc-rs failed constructing ML-DSA-87 PqdsaVerifier"))
 }
 
-/// Parses the strict 3-line ML-DSA-87 detached signature envelope produced by `release.yml`:
-/// ```text
-/// alg=ml-dsa-87
-/// context=hogman-client-release-v2
-/// sig=<std-base64>
-/// ```
+/// Parses the strict 3-line ML-DSA-87 detached signature envelope for `RELEASE_SIG_CONTEXT`.
 pub fn parse_mldsa87_sig_envelope(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    parse_mldsa87_sig_envelope_with_context(raw, RELEASE_SIG_CONTEXT)
+}
+
+/// Parses a strict 3-line ML-DSA-87 detached signature envelope (`alg=ml-dsa-87`,
+/// `context=<expected_context>`, `sig=<std-base64>`).
+pub fn parse_mldsa87_sig_envelope_with_context(
+    raw: &[u8],
+    expected_context: &str,
+) -> anyhow::Result<Vec<u8>> {
     if raw.len() > MAX_SIG_BYTES {
         bail!(
             "ML-DSA-87 signature envelope exceeds maximum size of {MAX_SIG_BYTES} bytes (got {})",
@@ -371,9 +844,9 @@ pub fn parse_mldsa87_sig_envelope(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
     if alg != Some("ml-dsa-87") {
         bail!("unexpected ML-DSA-87 envelope alg={alg:?} (expected \"ml-dsa-87\")");
     }
-    if ctx != Some(RELEASE_SIG_CONTEXT) {
+    if ctx != Some(expected_context) {
         bail!(
-            "unexpected ML-DSA-87 envelope context={ctx:?} (expected \"{RELEASE_SIG_CONTEXT}\")"
+            "unexpected ML-DSA-87 envelope context={ctx:?} (expected \"{expected_context}\")"
         );
     }
     let sig_str = sig_b64.ok_or_else(|| anyhow::anyhow!("missing 'sig' field in ML-DSA-87 envelope"))?;
@@ -389,34 +862,19 @@ pub fn parse_mldsa87_sig_envelope(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(sig)
 }
 
-/// Validates a strict Hogman V2 semver string (without leading `v`), e.g. `2.0.0` or `2.0.0-alpha.0`.
+/// Validates a strict Hogman V2 SemVer 2.0 string (without leading `v` or `+build`),
+/// e.g. `2.0.0` or `2.0.0-alpha.0`, delegating to [`parse_semver`].
 pub fn validate_release_version(ver: &str) -> anyhow::Result<()> {
-    if ver.is_empty() || ver.len() > 64 || ver.contains("..") {
+    if ver.is_empty()
+        || ver.len() > 64
+        || ver.starts_with('v')
+        || ver.contains('+')
+        || ver.contains("..")
+        || ver.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
         bail!("invalid release version {ver:?}");
     }
-    let (core, pre) = match ver.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (ver, None),
-    };
-    let parts: Vec<&str> = core.split('.').collect();
-    if parts.len() != 3 {
-        bail!("invalid release version {ver:?} (expected X.Y.Z)");
-    }
-    for part in parts {
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-            bail!("invalid numeric component {part:?} in release version {ver:?}");
-        }
-    }
-    if let Some(pre_str) = pre
-        && (pre_str.is_empty()
-            || pre_str.starts_with('.')
-            || pre_str.ends_with('.')
-            || !pre_str
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
-    {
-        bail!("invalid prerelease suffix {pre_str:?} in release version {ver:?}");
-    }
+    parse_semver(ver)?;
     Ok(())
 }
 

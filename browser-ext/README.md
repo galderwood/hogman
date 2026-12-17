@@ -17,7 +17,7 @@ Ordinary browsing is never routed through Hogman: non-pen traffic returns `DIREC
 5. **Per-profile allowlist by default:** each browser profile starts with an empty allowlist (`enabledZones: {}`). No pen routes in a browser profile until you explicitly enable that pen in that profile's popup, keeping mutually untrusted pens isolated across browser profiles.
 6. **Proxy conflict safety:** on Chromium, the extension checks `chrome.proxy.settings.get({})` (`levelOfControl`) and the native host's OS-proxy check before applying its PAC, refusing to silently overwrite another VPN/proxy extension or corporate OS proxy.
 7. **Firefox Private Windows:** Firefox disables extensions in Private Windows by default. Pen names opened in a Private Window go to public DNS unless you enable **"Run in Private Windows"** for Hogman in Add-ons.
-8. **Clean removal:** run `hogman browser-setup --uninstall` and `hogman service uninstall --all` (or `hogman leave` when leaving a pen) to remove manifests, launcher symlinks, and per-user background services cleanly.
+8. **Clean removal:** run `hogman leave <pen>` to leave a single pen. If you are fully removing Hogman from this machine, also run `hogman service uninstall --all` and `hogman browser-setup --uninstall` to stop and remove the per-user background services, launcher symlink, and browser Native Messaging manifests.
 
 ## Permissions
 
@@ -38,18 +38,19 @@ python3 browser-ext/build.py
 
 ## Local developer install
 
-Production/release builds of `hogman` strictly allow **only** the compiled-in official Chrome Web Store (`mgokdogedagoejnjmjpmbcmicbmhplkk`) and Firefox AMO (`hogman-browser@hogman.network`) extension IDs. Testing an unpacked local build requires a debug build of `hogman` (`cargo build -p hogman-cli`):
+Production/release builds of `hogman` strictly allow **only** the compiled-in official Chrome Web Store (`mgokdogedagoejnjmjpmbcmicbmhplkk`) and Firefox AMO (`hogman-browser@hogman.network`) extension IDs via `hogman browser-setup`. Testing an unpacked local build requires a debug build of `hogman` (`cargo build -p hogman-cli`), which adds debug-only manifest flags and `HOGMAN_DEV_EXT_IDS` caller verification (both compiled completely out of release builds):
 
 1. Run `python3 browser-ext/build.py`.
 2. **Chrome / Brave / Edge:**
    - Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `browser-ext/dist/chrome/`.
-   - Copy the assigned 32-character extension ID and register it using a debug build:
+   - Copy the assigned 32-character extension ID and register it in the browser manifest using a debug build:
      ```bash
      hogman browser-setup --chrome-id <32-char-id>
      ```
+   - Launch Chrome with `HOGMAN_DEV_EXT_IDS=<32-char-id>` in its environment so the debug `hogman-native-host` accepts that unpacked caller origin.
    - Open the Hogman extension popup and toggle ON the pen(s) you want in that browser profile.
 3. **Firefox (140+) / LibreWolf:**
-   - Ensure the native messaging host is registered (`hogman-browser@hogman.network` is included in `hogman`'s compiled-in Firefox allowlist):
+   - Ensure the native messaging host is registered (`hogman-browser@hogman.network` is included in `hogman`'s compiled-in official Firefox allowlist):
      ```bash
      hogman browser-setup
      ```
@@ -67,12 +68,14 @@ python3 browser-ext/build.py --zone-suffix pens.staging.example
 This creates **unpacked-only** builds (`Hogman (staging)`) under `browser-ext/dist/staging/chrome/` and `browser-ext/dist/staging/firefox/` — no `.zip` archives or `SHA256SUMS` are produced, and `browser-ext/src/` is never modified. Its `HOSTED_ZONE_RE`, Firefox `host_permissions`, fail-closed PAC rule, and popup labels are scoped exclusively to `*.<zone-suffix>`.
 
 1. Load the unpacked directory into a **separate browser profile** so staging pens stay isolated from production profiles.
-2. Using a debug build of `hogman`, explicitly register the staging extension ID (staging and unpacked IDs are compiled out of release builds):
+2. Using a debug build of `hogman`, register the staging extension ID in the manifest AND launch the browser with `HOGMAN_DEV_EXT_IDS` set to that exact ID (both mechanisms are compiled out of release builds):
    - Chrome / Chromium: copy the 32-character unpacked ID from `chrome://extensions` and run:
      ```bash
      hogman browser-setup --chrome-id <32-char-id>
+     # Launch Chrome with HOGMAN_DEV_EXT_IDS=<32-char-id>
      ```
    - Firefox: register the staging Gecko ID printed by `build.py`:
      ```bash
      hogman browser-setup --firefox-id hogman-browser-staging@pens.staging.example
+     # Launch Firefox with HOGMAN_DEV_EXT_IDS=hogman-browser-staging@pens.staging.example
      ```

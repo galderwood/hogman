@@ -190,6 +190,13 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
     };
     let effective_registry = bundle_registry_url.unwrap_or(args.registry);
     let validated_relays = parse_and_validate_relays(&bundle.relay_urls, ctx.allow_insecure_http)?;
+    let relays_owner_verified = bundle.has_verified_owner_signature();
+    if !validated_relays.is_empty() && !relays_owner_verified {
+        tracing::warn!(
+            group_id = %bundle.group_id.to_hex(),
+            "InviteBundle relay_urls are not signed by pk_owner; treating as advisory bootstrap relays only"
+        );
+    }
 
     // Step 3: Resolve handle BEFORE Step-2 submit (handle collisions are resolved at owner `approve`, #4395).
     let resolved_handle = match bundle.pinned_handle {
@@ -234,6 +241,7 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
         &meta,
         effective_registry.clone(),
         validated_relays.clone(),
+        relays_owner_verified,
         bundle.pen_slug.clone(),
         bundle.pen_apex.clone(),
         false,
@@ -275,6 +283,7 @@ async fn run_join_inner(ctx: &CliContext, mut args: JoinCommandArgs) -> anyhow::
         prepared.requested_server,
         submit_client.base_url().clone(),
         validated_relays,
+        relays_owner_verified,
         bundle.pen_slug,
         bundle.pen_apex,
         Some(bundle.expires_at_unix),
@@ -353,6 +362,7 @@ fn run_join_offline(
         &meta,
         args.registry,
         args.relays,
+        false,
         pen_slug,
         args.apex,
         true,
@@ -513,6 +523,7 @@ fn prepare_join_submission(
     meta: &InviteSubmissionMeta,
     registry: Url,
     relays: Vec<Url>,
+    relays_owner_verified: bool,
     pen_slug: String,
     apex: String,
     persist_record_immediately: bool,
@@ -563,6 +574,7 @@ fn prepare_join_submission(
             meta.requested_server,
             registry,
             relays,
+            relays_owner_verified,
             pen_slug.clone(),
             apex,
             None,
@@ -599,6 +611,7 @@ fn persist_joined_pen_record(
     requested_server: bool,
     registry: Url,
     relays: Vec<Url>,
+    relays_owner_verified: bool,
     pen_slug: String,
     apex: String,
     pending_invite_expires_at_unix: Option<i64>,
@@ -612,7 +625,7 @@ fn persist_joined_pen_record(
         device_pubkey,
     );
     rec.registry_url = registry;
-    if !relays.is_empty() {
+    if relays_owner_verified && !relays.is_empty() {
         rec.owner_signed_relay_urls = relays.clone();
     }
     rec.allowed_relay_urls = relays;
@@ -665,6 +678,7 @@ pub fn execute_join_with_secret(
         &meta,
         Url::parse(DEFAULT_REGISTRY_URL).expect("default registry URL is valid"),
         Vec::new(),
+        false,
         format!("pen-{}", &gid.to_hex()[..12]),
         DEFAULT_PEN_APEX.to_string(),
         true,

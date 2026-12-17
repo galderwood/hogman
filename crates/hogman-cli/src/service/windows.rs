@@ -6,7 +6,8 @@ use anyhow::{Context, bail};
 use super::{
     CmdOutput, CommandRunner, ServiceEnv, ServiceInstallOutcome, ServiceInstallRequest,
     ServiceKind, ServicePlatform, ServiceStatus, ServiceUninstallOutcome,
-    build_service_program_args, validate_no_control_chars, verify_executable_binary,
+    build_service_program_args, strip_windows_verbatim_prefix_str, validate_no_control_chars,
+    verify_executable_binary,
 };
 
 const SCHTASKS_PROGRAM: &str = "schtasks.exe";
@@ -20,18 +21,25 @@ pub const fn windows_task_name(kind: ServiceKind) -> &'static str {
 }
 
 /// Formats the `/TR` command string passed as a direct argv element to `schtasks.exe`
-/// (rejecting NUL, control chars, and embedded double quotes, and escaping trailing
-/// backslashes per Windows `CommandLineToArgvW` rules; never invokes `cmd /c`).
+/// (rejecting NUL, control chars, `%` environment-expansion markers, and embedded double quotes,
+/// stripping any Windows `\\?\` verbatim path prefix, and escaping trailing backslashes per
+/// Windows `CommandLineToArgvW` rules; never invokes `cmd /c`).
 pub fn format_schtasks_command(program_args: &[String]) -> anyhow::Result<String> {
     if program_args.is_empty() {
         bail!("Scheduled Task command arguments must not be empty");
     }
     let mut parts = Vec::with_capacity(program_args.len());
-    for (idx, arg) in program_args.iter().enumerate() {
-        validate_no_control_chars(&format!("schtasks arg[{idx}]"), arg)?;
+    for (idx, raw_arg) in program_args.iter().enumerate() {
+        let arg = strip_windows_verbatim_prefix_str(raw_arg);
+        validate_no_control_chars(&format!("schtasks arg[{idx}]"), &arg)?;
         if arg.contains('"') {
             bail!(
                 "refusing double-quote character in Scheduled Task argument[{idx}] ({arg:?})"
+            );
+        }
+        if arg.contains('%') {
+            bail!(
+                "refusing '%' character in Scheduled Task argument[{idx}] ({arg:?}): Windows Task Scheduler expands %VAR% references"
             );
         }
         if idx == 0
@@ -70,7 +78,7 @@ pub fn format_schtasks_command(program_args: &[String]) -> anyhow::Result<String
             quoted.push('"');
             parts.push(quoted);
         } else {
-            parts.push(arg.clone());
+            parts.push(arg);
         }
     }
     Ok(parts.join(" "))
@@ -152,6 +160,7 @@ pub(super) fn install(
         platform: ServicePlatform::Windows,
         label: task_name.to_owned(),
         unit_path: format!("Task Scheduler ({task_name})"),
+        wants_symlink_path: None,
         binary_path: verified_bin.display().to_string(),
         started,
         note,
@@ -262,5 +271,6 @@ pub(super) fn uninstall(
         unit_path: format!("Task Scheduler ({task_name})"),
         removed,
         detail,
+        warnings: Vec::new(),
     })
 }

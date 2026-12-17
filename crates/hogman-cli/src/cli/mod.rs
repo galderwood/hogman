@@ -31,8 +31,8 @@ pub use approve::{
     ApprovePromptIo, VERIFY_CODE_PROMPT, execute_approve_with_io, execute_approve_with_options_io,
 };
 pub use args::{
-    BrowserTarget, Cli, CliGameProto, Commands, GameCommand, HostdCommand, ServiceCommand,
-    ShareArgs, ShareCommand, SubpenCommand,
+    BrowserTarget, Cli, CliGameProto, Commands, GameCommand, HostdCommand, PenCommand,
+    ServiceCommand, ShareArgs, ShareCommand, SubpenCommand,
 };
 pub use invite::{POSITIONAL_INVITE_ARGV_WARNING, execute_join_with_secret};
 pub use kick::execute_kick_with_io;
@@ -256,6 +256,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             all,
             confirm,
         } => kick::run_kick(&ctx, pen, target, device, all, confirm).await,
+        Commands::Pen { action } => pen::run_pen(&ctx, action).await,
         Commands::Subpen { action } => subpen::run_subpen(&ctx, action).await,
         Commands::Share(args) => share::run_share(&ctx, args).await,
         Commands::Unshare {

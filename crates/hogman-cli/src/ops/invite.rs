@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use anyhow::bail;
-use url::Url;
 use zeroize::Zeroizing;
 
 use hogman_dag::{
@@ -124,7 +123,8 @@ pub async fn create_invite(
                 ..Default::default()
             }
         };
-        (state_opt, None, None, dir)
+        let sk_owner_opt = load_owner_secret_key(keychain, initial_rec.group_id).ok();
+        (state_opt, None, sk_owner_opt, dir)
     };
 
     let rec = store
@@ -171,7 +171,14 @@ pub async fn create_invite(
         .ok_or_else(|| anyhow::anyhow!("invite expires_at_unix overflow"))?;
 
     // #4395: NEVER disclose active member handles or counts inside the pre-approval InviteBundle.
-    let bundle = InviteBundle {
+    // L4 (B3): Copy ONLY `rec.owner_signed_relay_urls` (never unsigned registry `rec.allowed_relay_urls`)
+    // and attach an owner Ed25519 signature when this device holds `sk_owner` matching `pk_owner`.
+    let bundle_relay_urls = if rec.owner_signed_relay_urls.is_empty() {
+        Vec::new()
+    } else {
+        super::collect_directory_relay_urls(&rec.owner_signed_relay_urls)?
+    };
+    let mut bundle = InviteBundle {
         group_id: rec.group_id,
         genesis_hash: rec.genesis_hash,
         pk_owner: rec.genesis_pk_owner,
@@ -179,9 +186,15 @@ pub async fn create_invite(
         pen_apex: rec.pen_apex.clone(),
         expires_at_unix,
         registry_url: Some(rec.registry_url.to_string()),
-        relay_urls: rec.allowed_relay_urls.iter().map(Url::to_string).collect(),
+        relay_urls: bundle_relay_urls,
         pinned_handle: pinned_handle.clone(),
+        owner_sig: None,
     };
+    if let Some(ref sk_owner) = sk_owner_opt
+        && sk_owner.public_key() == bundle.pk_owner
+    {
+        bundle.sign_by_owner(sk_owner)?;
+    }
     let enc_bundle = encrypt_invite_bundle(&invite_secret, &invite_id, &bundle, now_unix)?;
 
     let mut registry_synced = false;

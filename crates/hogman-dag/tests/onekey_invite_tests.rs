@@ -267,6 +267,7 @@ fn encrypted_invite_bundle_roundtrip_expiry_aad_unknown_keys_and_size_bounds() {
         registry_url: Some("https://registry.example.net".to_owned()),
         relay_urls: vec!["https://relay1.example.net".to_owned()],
         pinned_handle: Some("alice".to_owned()),
+        owner_sig: None,
     };
 
     let enc = encrypt_invite_bundle(&secret, &invite_id, &bundle, now).unwrap();
@@ -556,6 +557,7 @@ fn invite_bundle_and_submission_meta_padding_hide_lengths_and_bind_mac_uses_doma
         registry_url: None,
         relay_urls: vec![],
         pinned_handle: None,
+        owner_sig: None,
     };
     let bundle_longer = InviteBundle {
         group_id,
@@ -570,6 +572,7 @@ fn invite_bundle_and_submission_meta_padding_hide_lengths_and_bind_mac_uses_doma
             "https://relay-2.example.net".to_owned(),
         ],
         pinned_handle: Some("alice_long_member_handle".to_owned()),
+        owner_sig: None,
     };
     let enc_b_short = encrypt_invite_bundle(&secret, &invite_id, &bundle_short, now).unwrap();
     let enc_b_longer = encrypt_invite_bundle(&secret, &invite_id, &bundle_longer, now).unwrap();

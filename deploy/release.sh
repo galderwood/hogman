@@ -35,7 +35,7 @@ ver="${tag#v}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO"
 
-git fetch --no-tags origin main "refs/tags/${tag}:refs/tags/${tag}" >/dev/null 2>&1 || true
+git fetch --no-tags origin main "refs/tags/${tag}:refs/tags/${tag}"
 full="$(git rev-parse --verify "refs/tags/${tag}^{commit}" 2>/dev/null)" \
   || { echo "release.sh: git tag '$tag' not found (create and push an annotated tag on main first)" >&2; exit 1; }
 git merge-base --is-ancestor "$full" origin/main \
@@ -58,8 +58,11 @@ fi
 "$REPO/deploy/changelog-fold.sh" --check
 python3 -IB "$REPO/deploy/check-workflows.py" "$REPO/.github/workflows"
 
-repo_slug="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || echo "galderwood/hogman")"
-if command -v gh >/dev/null 2>&1 && gh release view "$tag" --repo "$repo_slug" >/dev/null 2>&1; then
+command -v gh >/dev/null 2>&1 \
+  || { echo "release.sh: required 'gh' CLI not found on PATH" >&2; exit 1; }
+repo_slug="$(gh repo view --json nameWithOwner -q .nameWithOwner)" \
+  || { echo "release.sh: failed resolving GitHub repository via 'gh repo view'" >&2; exit 1; }
+if gh release view "$tag" --repo "$repo_slug" >/dev/null 2>&1; then
   echo "release.sh: GitHub Release '$tag' already exists on $repo_slug" >&2
   exit 1
 fi

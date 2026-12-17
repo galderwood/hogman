@@ -28,6 +28,17 @@ fn clap_parses_all_v2_subcommands() {
         ],
         vec!["hogman", "invite", "--pen", "myfarm"],
         vec!["hogman", "invite", "--pen", "myfarm", "--for", "alice", "--offline"],
+        vec!["hogman", "pen", "relays", "myfarm"],
+        vec!["hogman", "pen", "relays", "myfarm", "--json"],
+        vec![
+            "hogman",
+            "pen",
+            "set-relays",
+            "myfarm",
+            "--relay",
+            "https://relay.example.net",
+        ],
+        vec!["hogman", "pen", "set-relays", "myfarm", "--clear", "--offline"],
         vec![
             "hogman",
             "join",
@@ -1175,4 +1186,217 @@ async fn terminal_no_echo_fails_closed_without_path_fallback_and_restores_guard_
         restored.load(Ordering::SeqCst),
         "L1: NoEchoGuard Drop MUST run on Ctrl-C interrupt before returning"
     );
+}
+
+#[tokio::test]
+async fn b3_join_only_pins_owner_signed_invite_relays_not_non_owner_invites() {
+    use hogman_dag::{InviteBundle, compute_submit_token_hash, encrypt_invite_bundle, hash_fetch_token};
+    use url::Url;
+
+    use crate::mock_registry::MockRegistry;
+    use crate::registry_client::RegistryClient;
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-b3-join-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&work).unwrap();
+
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.public_url().clone();
+
+    // 1. Initialize an owner pen with an owner-signed relay URL.
+    let owner_dir = work.join("owner");
+    let init_cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        owner_dir.to_str().unwrap(),
+        "--allow-insecure-http",
+        "init",
+        "--pen",
+        "trustpen",
+        "--handle",
+        "alice",
+        "--registry",
+        reg_url.as_str(),
+        "--relay",
+        "https://owner-relay.hogman.example",
+        "--no-service",
+        "--no-browser-setup",
+    ])
+    .unwrap();
+    run_cli(init_cli).await.expect("owner init succeeds");
+
+    let owner_store = ClientStore::open(owner_dir.clone()).unwrap();
+    let owner_rec = owner_store.find_by_slug("trustpen").unwrap().clone();
+    let owner_kc = crate::state::LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let sk_owner = crate::ops::load_owner_secret_key(&owner_kc, owner_rec.group_id).unwrap();
+    let reg_client = RegistryClient::new(reg_url.clone(), true).unwrap();
+    let now = crate::ops::unix_now_secs();
+
+    // 2. Owner-signed invite (`bundle.sign_by_owner(&sk_owner)`) -> joiner MUST pin `owner_signed_relay_urls`!
+    let owner_inv = crate::ops::create_invite(
+        &mut ClientStore::open(owner_dir.clone()).unwrap(),
+        &owner_kc,
+        "trustpen",
+        None,
+        3600,
+        false,
+        true,
+    )
+    .await
+    .expect("create owner-signed invite");
+    let owner_join_dir = work.join("joiner-owner-inv");
+    let join_owner_cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        owner_join_dir.to_str().unwrap(),
+        "--allow-insecure-http",
+        "join",
+        &*owner_inv.invite_token_oob,
+        "--handle",
+        "bob",
+        "--registry",
+        reg_url.as_str(),
+        "--no-service",
+        "--no-browser-setup",
+    ])
+    .unwrap();
+    run_cli(join_owner_cli)
+        .await
+        .expect("join with owner-signed invite succeeds");
+    let joiner_owner_store = ClientStore::open(owner_join_dir).unwrap();
+    let joiner_owner_rec = joiner_owner_store.get_pen(&owner_rec.group_id).unwrap();
+    assert_eq!(
+        joiner_owner_rec.owner_signed_relay_urls,
+        vec![Url::parse("https://owner-relay.hogman.example").unwrap()],
+        "owner-signed InviteBundle relay_urls MUST be stored in owner_signed_relay_urls"
+    );
+
+    // 3. Non-owner invite (signed by a non-owner / Sub-Pen Admin key != pk_owner) -> MUST NOT pin `owner_signed_relay_urls`!
+    let non_owner_sk = Ed25519SecretKey::generate().unwrap();
+    let non_owner_secret = InviteSecret::generate().unwrap();
+    let non_owner_id = non_owner_secret.invite_id();
+    let mut non_owner_bundle = InviteBundle {
+        group_id: owner_rec.group_id,
+        genesis_hash: owner_rec.genesis_hash,
+        pk_owner: owner_rec.genesis_pk_owner,
+        pen_slug: owner_rec.pen_slug.clone(),
+        pen_apex: owner_rec.pen_apex.clone(),
+        expires_at_unix: now + 3600,
+        registry_url: Some(reg_url.to_string()),
+        relay_urls: vec!["https://subpen-admin-relay.hogman.example".to_owned()],
+        pinned_handle: None,
+        owner_sig: None,
+    };
+    let non_owner_msg = non_owner_bundle.owner_signing_bytes().unwrap();
+    non_owner_bundle.owner_sig = Some(non_owner_sk.sign(&non_owner_msg));
+    assert!(
+        !non_owner_bundle.has_verified_owner_signature(),
+        "signature from non-owner key MUST NOT verify as pk_owner"
+    );
+    let enc_non_owner =
+        encrypt_invite_bundle(&non_owner_secret, &non_owner_id, &non_owner_bundle, now).unwrap();
+    let fth = hash_fetch_token(&non_owner_secret.fetch_token());
+    let sth = compute_submit_token_hash(&non_owner_secret.submit_token());
+    reg_client
+        .register_invite(
+            &sk_owner,
+            &owner_rec.group_id,
+            &non_owner_id,
+            &sth,
+            3600,
+            Some((&fth, &enc_non_owner)),
+        )
+        .await
+        .unwrap();
+
+    let non_owner_join_dir = work.join("joiner-non-owner-inv");
+    let join_non_owner_cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        non_owner_join_dir.to_str().unwrap(),
+        "--allow-insecure-http",
+        "join",
+        &non_owner_secret.to_token_string(),
+        "--handle",
+        "carol",
+        "--registry",
+        reg_url.as_str(),
+        "--no-service",
+        "--no-browser-setup",
+    ])
+    .unwrap();
+    run_cli(join_non_owner_cli)
+        .await
+        .expect("join with non-owner invite succeeds");
+    let joiner_non_owner_store = ClientStore::open(non_owner_join_dir).unwrap();
+    let joiner_non_owner_rec = joiner_non_owner_store.get_pen(&owner_rec.group_id).unwrap();
+    assert!(
+        joiner_non_owner_rec.owner_signed_relay_urls.is_empty(),
+        "non-owner InviteBundle relay_urls MUST NOT be stored in owner_signed_relay_urls"
+    );
+    assert_eq!(
+        joiner_non_owner_rec.allowed_relay_urls,
+        vec![Url::parse("https://subpen-admin-relay.hogman.example").unwrap()],
+        "non-owner invite relay_urls remain advisory only until owner-signed DirectorySnapshot syncs"
+    );
+
+    // 4. Unsigned InviteBundle (`owner_sig: None`) ALSO MUST NOT pin `owner_signed_relay_urls`!
+    let unsigned_secret = InviteSecret::generate().unwrap();
+    let unsigned_id = unsigned_secret.invite_id();
+    let unsigned_bundle = InviteBundle {
+        group_id: owner_rec.group_id,
+        genesis_hash: owner_rec.genesis_hash,
+        pk_owner: owner_rec.genesis_pk_owner,
+        pen_slug: owner_rec.pen_slug.clone(),
+        pen_apex: owner_rec.pen_apex.clone(),
+        expires_at_unix: now + 3600,
+        registry_url: Some(reg_url.to_string()),
+        relay_urls: vec!["https://unsigned-bundle-relay.hogman.example".to_owned()],
+        pinned_handle: None,
+        owner_sig: None,
+    };
+    let enc_unsigned =
+        encrypt_invite_bundle(&unsigned_secret, &unsigned_id, &unsigned_bundle, now).unwrap();
+    let fth2 = hash_fetch_token(&unsigned_secret.fetch_token());
+    let sth2 = compute_submit_token_hash(&unsigned_secret.submit_token());
+    reg_client
+        .register_invite(
+            &sk_owner,
+            &owner_rec.group_id,
+            &unsigned_id,
+            &sth2,
+            3600,
+            Some((&fth2, &enc_unsigned)),
+        )
+        .await
+        .unwrap();
+
+    let unsigned_join_dir = work.join("joiner-unsigned-inv");
+    let join_unsigned_cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        unsigned_join_dir.to_str().unwrap(),
+        "--allow-insecure-http",
+        "join",
+        &unsigned_secret.to_token_string(),
+        "--handle",
+        "dave",
+        "--registry",
+        reg_url.as_str(),
+        "--no-service",
+        "--no-browser-setup",
+    ])
+    .unwrap();
+    run_cli(join_unsigned_cli)
+        .await
+        .expect("join with unsigned invite succeeds");
+    let joiner_unsigned_store = ClientStore::open(unsigned_join_dir).unwrap();
+    let joiner_unsigned_rec = joiner_unsigned_store.get_pen(&owner_rec.group_id).unwrap();
+    assert!(
+        joiner_unsigned_rec.owner_signed_relay_urls.is_empty(),
+        "unsigned InviteBundle relay_urls MUST NOT be stored in owner_signed_relay_urls"
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
 }

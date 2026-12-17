@@ -277,6 +277,12 @@ pub enum Commands {
         confirm: bool,
     },
 
+    /// Manage pen-level settings (owner-signed relay URL allowlists).
+    Pen {
+        #[command(subcommand)]
+        action: PenCommand,
+    },
+
     /// Manage Sub-Pens, Sub-Pen membership, and Sub-Pen scope commitments (`<pen>/<subpen>`).
     Subpen {
         #[command(subcommand)]
@@ -508,6 +514,33 @@ pub struct ShareArgs {
     /// Update local `shares.json` without uploading `SignedHostShares` to `hogman-registry`.
     #[arg(long)]
     pub offline: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PenCommand {
+    /// Display owner-signed and active/registry relay URLs for a pen.
+    Relays {
+        /// Pen slug or 64-hex `GroupID`.
+        pen: String,
+    },
+
+    /// Sign and publish an authoritative owner-signed relay URL allowlist (`DirectorySnapshot.allowed_relay_urls`).
+    SetRelays {
+        /// Pen slug or 64-hex `GroupID`.
+        pen: String,
+
+        /// Authoritative HTTPS DNS relay URL(s) to sign (`1..=8` unique URLs; zero silent drops or truncation).
+        #[arg(long = "relay", conflicts_with = "clear")]
+        relays: Vec<Url>,
+
+        /// Clear the owner-signed relay URL allowlist (publishes an empty list in `DirectorySnapshot`).
+        #[arg(long, conflicts_with = "relays")]
+        clear: bool,
+
+        /// Persist locally without PUTting the signed `DirectorySnapshot` to `hogman-registry`.
+        #[arg(long)]
+        offline: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

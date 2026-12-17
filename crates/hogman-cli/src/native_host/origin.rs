@@ -68,6 +68,12 @@ pub struct AllowedOrigins {
     firefox_ids: Vec<String>,
 }
 
+/// Debug/test-only environment variable naming comma-separated unpacked Chrome/Firefox
+/// extension IDs to merge into the runtime caller allowlist (compiled completely out of
+/// release builds).
+#[cfg(any(test, debug_assertions))]
+pub const DEV_EXT_IDS_ENV: &str = "HOGMAN_DEV_EXT_IDS";
+
 impl AllowedOrigins {
     /// Returns the compiled-in official Chrome/Edge/Firefox allowlist (used exclusively in
     /// release builds and by default everywhere).
@@ -114,6 +120,45 @@ impl AllowedOrigins {
             }
         }
         Ok(allowed)
+    }
+
+    /// Debug/test-only parser for `HOGMAN_DEV_EXT_IDS` (comma-separated validated Chrome 32-char
+    /// IDs and/or Firefox Gecko IDs). Compiled completely out of release builds (`#4401`).
+    #[cfg(any(test, debug_assertions))]
+    pub fn from_dev_env_str(raw: &str) -> Result<Self, NativeHostError> {
+        let mut extra_chrome = Vec::new();
+        let mut extra_firefox = Vec::new();
+        for token in raw.split(',') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if validate_chrome_extension_id(trimmed).is_ok() {
+                extra_chrome.push(trimmed.to_owned());
+            } else if validate_firefox_extension_id(trimmed).is_ok() {
+                extra_firefox.push(trimmed.to_owned());
+            } else {
+                return Err(NativeHostError::InvalidExtensionId(format!(
+                    "invalid extension ID {trimmed:?} in {DEV_EXT_IDS_ENV}"
+                )));
+            }
+        }
+        Self::with_dev_overrides(&extra_chrome, &extra_firefox)
+    }
+
+    /// Returns the active runtime allowlist for `hogman-native-host`:
+    /// - Release builds: ALWAYS returns [`Self::official()`] (zero env overrides).
+    /// - Debug/test builds: merges validated `HOGMAN_DEV_EXT_IDS` when set.
+    pub fn for_runtime() -> Result<Self, NativeHostError> {
+        #[cfg(any(test, debug_assertions))]
+        {
+            if let Ok(raw) = std::env::var(DEV_EXT_IDS_ENV)
+                && !raw.trim().is_empty()
+            {
+                return Self::from_dev_env_str(&raw);
+            }
+        }
+        Ok(Self::official())
     }
 
     /// Permitted Chromium-family 32-character extension IDs.

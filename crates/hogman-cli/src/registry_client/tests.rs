@@ -638,6 +638,7 @@ async fn mock_registry_enforces_uniform_404_bundle_single_use_409_submit_and_dir
         relay_urls: vec!["https://relay1.hogman.example".to_owned()],
         pinned_handle: None,
         expires_at_unix: now + 3600,
+        owner_sig: None,
     };
     let enc_bundle = encrypt_invite_bundle(&secret, &invite_id, &bundle, now).unwrap();
     let fth = hash_fetch_token(&secret.fetch_token());

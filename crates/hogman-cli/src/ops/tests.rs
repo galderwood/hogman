@@ -1265,3 +1265,252 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
         "second strip call when already absent returns Ok(false)"
     );
 }
+
+#[tokio::test]
+async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() {
+    use clap::Parser;
+    use crate::cli::{Cli, run_cli};
+    use crate::state::LocalFileKeychain;
+    use super::{collect_directory_relay_urls, create_invite, set_pen_relays, sync_pen_once};
+
+    // 1. B4 (D-56): collect_directory_relay_urls strictly rejects >8, invalid URLs, and duplicates.
+    let nine_relays: Vec<Url> = (1..=9)
+        .map(|i| Url::parse(&format!("https://relay-{i}.hogman.example")).unwrap())
+        .collect();
+    let too_many_err = collect_directory_relay_urls(&nine_relays)
+        .expect_err("more than 8 relay URLs must fail closed (zero silent truncation)");
+    assert!(too_many_err.to_string().contains("maximum"), "{too_many_err}");
+
+    let invalid_http = vec![Url::parse("http://127.0.0.1:3340").unwrap()];
+    assert!(
+        collect_directory_relay_urls(&invalid_http).is_err(),
+        "plaintext/IP relay URL must fail closed (zero silent drop)"
+    );
+    let invalid_ip_https = vec![Url::parse("https://127.0.0.1:3340").unwrap()];
+    assert!(
+        collect_directory_relay_urls(&invalid_ip_https).is_err(),
+        "raw IP https relay URL must fail closed"
+    );
+    let invalid_query = vec![Url::parse("https://relay.hogman.example/?foo=bar").unwrap()];
+    assert!(
+        collect_directory_relay_urls(&invalid_query).is_err(),
+        "relay URL with query string must fail closed"
+    );
+    let dup_case_slash = vec![
+        Url::parse("https://relay-a.hogman.example/").unwrap(),
+        Url::parse("https://RELAY-A.hogman.example").unwrap(),
+    ];
+    let dup_err = collect_directory_relay_urls(&dup_case_slash)
+        .expect_err("case/trailing-slash duplicate relay URLs must fail closed");
+    assert!(dup_err.to_string().contains("duplicate"), "{dup_err}");
+
+    let eight_relays: Vec<Url> = (1..=8)
+        .map(|i| Url::parse(&format!("https://relay-{i}.hogman.example/")).unwrap())
+        .collect();
+    let collected = collect_directory_relay_urls(&eight_relays).expect("8 valid relays pass");
+    assert_eq!(collected.len(), 8);
+    assert_eq!(collected[0], "https://relay-1.hogman.example");
+
+    // 2. B3: Default `hogman init` (no --relay) against a registry advertising an unsigned relay
+    //    followed by directory publishes (`add_share`, `publish_directory`, `kick_device`) MUST
+    //    keep `DirectorySnapshot.allowed_relay_urls == []` and NEVER launder unsigned registry relays!
+    let work = TempDirGuard::new("b3-b4-relays");
+    let state_dir = work.path().join("state");
+    let mock_reg =
+        MockRegistry::start_with_relays(vec!["https://unsigned-registry-relay.example".to_owned()])
+            .await;
+    let reg_url = mock_reg.public_url().clone();
+
+    let init_cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--allow-insecure-http",
+        "init",
+        "--pen",
+        "cleanfarm",
+        "--handle",
+        "alice",
+        "--registry",
+        reg_url.as_str(),
+        "--server",
+        "--no-service",
+        "--no-browser-setup",
+    ])
+    .unwrap();
+    run_cli(init_cli).await.expect("default init without --relay succeeds");
+
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let rec = store.find_by_slug("cleanfarm").unwrap().clone();
+    assert!(
+        rec.owner_signed_relay_urls.is_empty(),
+        "default init without --relay must NOT populate owner_signed_relay_urls"
+    );
+    assert_eq!(
+        rec.allowed_relay_urls,
+        vec![Url::parse("https://unsigned-registry-relay.example").unwrap()],
+        "unsigned registry relay stays active/advisory only"
+    );
+    assert!(
+        rec.directory.as_ref().unwrap().allowed_relay_urls.is_empty(),
+        "Genesis directory must NOT embed unsigned registry relays"
+    );
+
+    // Subsequent directory publish (`add_share`) MUST publish `allowed_relay_urls == []` (zero laundering!).
+    add_share(
+        &mut store,
+        &keychain,
+        "cleanfarm",
+        "docs",
+        &rec.device_pubkey.to_hex(),
+        Some("Docs".to_owned()),
+        None,
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("add_share succeeds");
+    let rec_after_share = store.find_by_slug("cleanfarm").unwrap().clone();
+    assert!(
+        rec_after_share.owner_signed_relay_urls.is_empty(),
+        "add_share must NOT launder unsigned registry relay into owner_signed_relay_urls"
+    );
+    assert!(
+        rec_after_share
+            .directory
+            .as_ref()
+            .unwrap()
+            .allowed_relay_urls
+            .is_empty(),
+        "DirectorySnapshot published by add_share must have allowed_relay_urls == []"
+    );
+
+    // Also verify `create_invite` with empty `owner_signed_relay_urls` does NOT leak unsigned registry relays!
+    let inv_unsigned = create_invite(&mut store, &keychain, "cleanfarm", None, 3600, false, true)
+        .await
+        .expect("create_invite succeeds");
+    let inv_secret = hogman_dag::parse_invite_token(&inv_unsigned.invite_token_oob).unwrap();
+    let fetch_client = RegistryClient::new(reg_url.clone(), true).unwrap();
+    let enc_bundle = fetch_client
+        .fetch_invite_bundle(&inv_secret.invite_id(), &inv_secret.fetch_token())
+        .await
+        .unwrap();
+    let dec_bundle = hogman_dag::decrypt_invite_bundle(
+        &inv_secret,
+        &inv_secret.invite_id(),
+        &enc_bundle,
+        super::unix_now_secs(),
+    )
+    .unwrap();
+    assert!(
+        dec_bundle.relay_urls.is_empty(),
+        "InviteBundle must NOT copy unsigned registry relays when owner_signed_relay_urls is empty"
+    );
+    assert!(
+        dec_bundle.has_verified_owner_signature(),
+        "owner-created InviteBundle carries verified pk_owner signature"
+    );
+
+    // 3. `hogman pen set-relays` validates, signs, and publishes explicit HTTPS relays, and rejects >8 or invalid URLs!
+    assert!(
+        set_pen_relays(&mut store, &keychain, "cleanfarm", &nine_relays, false, true)
+            .await
+            .is_err(),
+        "set_pen_relays with >8 relays must return explicit error"
+    );
+    assert!(
+        set_pen_relays(&mut store, &keychain, "cleanfarm", &invalid_http, false, true)
+            .await
+            .is_err(),
+        "set_pen_relays with invalid http relay must return explicit error"
+    );
+
+    let set_cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--allow-insecure-http",
+        "pen",
+        "set-relays",
+        "cleanfarm",
+        "--relay",
+        "https://relay-one.hogman.example/",
+        "--relay",
+        "https://relay-two.hogman.example",
+    ])
+    .unwrap();
+    run_cli(set_cli)
+        .await
+        .expect("hogman pen set-relays succeeds");
+
+    store.reload().unwrap();
+    let rec_signed = store.find_by_slug("cleanfarm").unwrap().clone();
+    assert_eq!(
+        rec_signed.owner_signed_relay_urls,
+        vec![
+            Url::parse("https://relay-one.hogman.example").unwrap(),
+            Url::parse("https://relay-two.hogman.example").unwrap(),
+        ]
+    );
+    assert_eq!(
+        rec_signed.directory.as_ref().unwrap().allowed_relay_urls,
+        vec![
+            "https://relay-one.hogman.example".to_owned(),
+            "https://relay-two.hogman.example".to_owned(),
+        ]
+    );
+
+    // `hogman pen relays` succeeds cleanly (human and JSON).
+    let show_cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "pen",
+        "relays",
+        "cleanfarm",
+        "--json",
+    ])
+    .unwrap();
+    run_cli(show_cli).await.expect("hogman pen relays --json succeeds");
+
+    // Syncing ignores the unsigned registry relay while owner-signed relays are set.
+    let sync_signed = sync_pen_once(&mut store, &keychain, "cleanfarm", None, false, true)
+        .await
+        .expect("sync with owner-signed relays succeeds");
+    assert_eq!(
+        sync_signed.allowed_relay_urls,
+        vec![
+            "https://relay-one.hogman.example".to_owned(),
+            "https://relay-two.hogman.example".to_owned(),
+        ]
+    );
+
+    // `hogman pen set-relays --clear` clears owner_signed_relay_urls and publishes [].
+    let clear_cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--allow-insecure-http",
+        "pen",
+        "set-relays",
+        "cleanfarm",
+        "--clear",
+    ])
+    .unwrap();
+    run_cli(clear_cli)
+        .await
+        .expect("hogman pen set-relays --clear succeeds");
+    store.reload().unwrap();
+    let rec_cleared = store.find_by_slug("cleanfarm").unwrap().clone();
+    assert!(rec_cleared.owner_signed_relay_urls.is_empty());
+    assert!(
+        rec_cleared
+            .directory
+            .as_ref()
+            .unwrap()
+            .allowed_relay_urls
+            .is_empty()
+    );
+}

@@ -450,6 +450,7 @@ pub fn apply_pen_sync_result(
                 updated_rec.verify_authority_state(&state)?;
                 let prev_owner_epoch = updated_rec.owner_epoch;
                 let prev_gmk_epoch = updated_rec.gmk_epoch;
+                let prev_dir_seq = updated_rec.directory_seq;
                 if save_registry {
                     updated_rec.registry_url = target_registry;
                 }
@@ -461,6 +462,11 @@ pub fn apply_pen_sync_result(
                     } else {
                         (resolved_dir, new_dir_seq)
                     };
+                let signed_dir_advanced = effective_dir.is_some()
+                    && effective_dir_seq > 0
+                    && ((state.owner_epoch(), state.gmk_epoch())
+                        > (prev_owner_epoch, prev_gmk_epoch)
+                        || effective_dir_seq > prev_dir_seq);
 
                 updated_rec.record_verified_authority_head(&state);
                 updated_rec.owner_epoch = state.owner_epoch();
@@ -514,6 +520,15 @@ pub fn apply_pen_sync_result(
                     updated_rec.owner_signed_relay_urls = dir_relays.clone();
                     apply_pinned_relay_hint(&mut dir_relays, &meta.pinned_relay_url);
                     updated_rec.allowed_relay_urls = dir_relays;
+                } else if signed_dir_advanced {
+                    // Owner explicitly published a newer SignedDirectorySnapshot with an empty
+                    // `allowed_relay_urls` list (e.g. `hogman pen set-relays --clear`).
+                    updated_rec.owner_signed_relay_urls.clear();
+                    if !allowed_relays.is_empty() {
+                        let mut fallback = allowed_relays;
+                        apply_pinned_relay_hint(&mut fallback, &meta.pinned_relay_url);
+                        updated_rec.allowed_relay_urls = fallback;
+                    }
                 } else if !updated_rec.owner_signed_relay_urls.is_empty() {
                     if !meta.allowed_relay_urls.is_empty() {
                         let owner_set: std::collections::BTreeSet<String> = updated_rec

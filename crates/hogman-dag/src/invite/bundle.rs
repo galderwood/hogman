@@ -17,14 +17,19 @@ use crate::cbor::{
     expect_fixed_bytes, expect_i64, expect_text, expect_u64,
 };
 use crate::crypto::{
-    Ed25519PublicKey, EntryHash, GroupId, pad_to_buckets, random_bytes, unpad_from_buckets,
+    Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash, GroupId, pad_to_buckets,
+    random_bytes, unpad_from_buckets,
 };
 use crate::names::{validate_pen_apex, validate_pen_slug};
 use crate::{
-    DagError, ED25519_PK_LEN, GROUP_ID_LEN, INVITE_ID_LEN, Result, XCHACHA20_NONCE_LEN,
+    DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, INVITE_ID_LEN, Result,
+    XCHACHA20_NONCE_LEN,
 };
 
 const MAX_BUNDLE_URL_LEN: usize = 512;
+
+/// Domain-separation prefix for optional Pen Owner Ed25519 signature over [`InviteBundle`].
+pub const INVITE_BUNDLE_OWNER_SIG_DOMAIN: &[u8] = b"hogman-v2-invite-bundle-owner-sig\x01";
 
 /// Plaintext pen bootstrap bundle encrypted end-to-end under `invite_meta_key`
 /// and fetched read-only from `hogman-registry` using `fetch_token`.
@@ -43,9 +48,49 @@ pub struct InviteBundle {
     /// Optional canonical normalized handle pinned by `hogman invite --for <handle>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_handle: Option<String>,
+    /// Optional Pen Owner (`sk_owner`) Ed25519 signature authenticating the unsigned bundle
+    /// fields (including owner-signed `relay_urls`) against `pk_owner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_sig: Option<Ed25519Signature>,
 }
 
 impl InviteBundle {
+    /// Returns the domain-separated canonical signing bytes authenticated by [`Self::owner_sig`].
+    pub fn owner_signing_bytes(&self) -> Result<Vec<u8>> {
+        let mut unsigned = self.clone();
+        unsigned.owner_sig = None;
+        let cbor = unsigned.to_canonical_cbor()?;
+        let mut out = Vec::with_capacity(INVITE_BUNDLE_OWNER_SIG_DOMAIN.len() + cbor.len());
+        out.extend_from_slice(INVITE_BUNDLE_OWNER_SIG_DOMAIN);
+        out.extend_from_slice(&cbor);
+        Ok(out)
+    }
+
+    /// Signs this [`InviteBundle`] with the Pen Owner's Ed25519 secret key (`sk_owner`),
+    /// failing closed if `sk_owner.public_key() != self.pk_owner`.
+    pub fn sign_by_owner(&mut self, sk_owner: &Ed25519SecretKey) -> Result<()> {
+        if sk_owner.public_key() != self.pk_owner {
+            return Err(DagError::InvalidInvite(
+                "cannot sign InviteBundle as owner: sk_owner does not match bundle.pk_owner"
+                    .to_owned(),
+            ));
+        }
+        let msg = self.owner_signing_bytes()?;
+        self.owner_sig = Some(sk_owner.sign(&msg));
+        Ok(())
+    }
+
+    /// Returns `true` ONLY when `self.owner_sig` is present and strictly verifies against
+    /// `self.pk_owner` over [`Self::owner_signing_bytes`].
+    pub fn has_verified_owner_signature(&self) -> bool {
+        let Some(ref sig) = self.owner_sig else {
+            return false;
+        };
+        let Ok(msg) = self.owner_signing_bytes() else {
+            return false;
+        };
+        self.pk_owner.verify_strict(&msg, sig).is_ok()
+    }
     /// Strictly validates all bundle fields, names, keys, and pinned handle.
     pub fn validate(&self) -> Result<()> {
         if self.genesis_hash == EntryHash::ZERO {
@@ -88,7 +133,8 @@ impl CanonicalCbor for InviteBundle {
             .insert(5, cbor_i64(self.expires_at_unix))
             .insert_opt(6, self.registry_url.as_deref().map(cbor_text))
             .insert(7, Value::Array(relay_arr))
-            .insert_opt(8, self.pinned_handle.as_deref().map(cbor_text));
+            .insert_opt(8, self.pinned_handle.as_deref().map(cbor_text))
+            .insert_opt(9, self.owner_sig.as_ref().map(|s| cbor_bytes(s.as_bytes().as_slice())));
         Ok(map.build())
     }
 
@@ -114,6 +160,10 @@ impl CanonicalCbor for InviteBundle {
             Some(v) => Some(expect_text(v)?.to_owned()),
             None => None,
         };
+        let owner_sig = match r.take_optional(9) {
+            Some(v) => Some(Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(v)?)),
+            None => None,
+        };
         r.finish()?;
 
         let bundle = Self {
@@ -126,6 +176,7 @@ impl CanonicalCbor for InviteBundle {
             registry_url,
             relay_urls,
             pinned_handle,
+            owner_sig,
         };
         bundle.validate()?;
         Ok(bundle)

@@ -1003,7 +1003,6 @@ mod tests {
             xdg_config_home: None,
             xdg_runtime_dir: None,
             state_dir: state_dir.clone(),
-            explicit_state_dir: false,
             service_dir_override: Some(agents_dir),
             uid: Some(501),
         };
